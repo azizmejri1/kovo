@@ -1,16 +1,11 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import type { Stats } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { accessSync, chmodSync, constants, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { and, desc, eq } from 'drizzle-orm'
 import type { z } from 'zod'
 import { providerSettings } from '../../../domain.ts'
 import type { ProviderSettings, PublicModelProfile, RoleAffinity } from '../../../domain.ts'
-import {
-  CONSERVATIVE_FALLBACK_PRICING,
-  isDefaultFlashModel,
-  resolveProfilePricing,
-} from '../../provider-runtime-policy.ts'
+import { resolveProfilePricing } from '../../provider-runtime-policy.ts'
 import { classifyProviderFailure, testProvider } from './provider.ts'
 import { decideProfileCooldown } from './failure-policy.ts'
 import { consumeProfileCooldownHandoff } from './provider-stream.ts'
@@ -18,12 +13,28 @@ import { redact } from '../../redact.ts'
 import {
   consumeLatestProviderFailureForProfile,
   isProviderFailureCode,
-  type PersistedProviderFailureMeta,
   type ProviderFailureCode,
 } from './retry-backoff.ts'
+import {
+  assertNotSymlinkIfExists,
+  assertSafeCredentialId,
+  computeCredentialEndpointPin,
+  credentialPathInDir,
+  credentialPinPath,
+  ensureCredentialsDir,
+  pinsEqual,
+  readCredentialPinFromDir,
+  readPinLedgerFromDir,
+  updatePinLedger,
+  writeCredentialPin,
+} from './model-settings-credentials.ts'
+import { normalizeModelProfilePricingInput } from './model-settings-pricing.ts'
+import { persistWorkspaceProfileFailureMeta, readWorkspaceProfileFailureMap } from './model-settings-profile-failures.ts'
 import { modelProfiles } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
 import { store } from '../../store.ts'
+
+export { computeCredentialEndpointPin, normalizeModelEndpoint } from './model-settings-credentials.ts'
 
 export interface ResolvedModelProfile extends ProviderSettings {
   id: string
@@ -35,98 +46,9 @@ export interface ResolvedModelProfile extends ProviderSettings {
   failureStatus?: number | null
 }
 
-interface PersistedProfileFailureRecord extends PersistedProviderFailureMeta {
-  readonly retryAfterMs?: number | null
-  readonly cooldownUntilMs?: number | null
-}
-
 let lastTest: { digest: string; expires: number } | undefined
 let latestTestAttempt = 0
 const transientFailures = new Map<string, number>()
-const PROFILE_FAILURE_META_FILENAME = '.model-profile-failures.json'
-const profileFailureCache = new Map<string, Record<string, PersistedProfileFailureRecord>>()
-
-function profileFailureCacheKey(storage: Store): string {
-  return `${storage.directory}\0${storage.workspace.id}`
-}
-
-function profileFailureMetaPath(storage: Store): string {
-  return join(storage.directory, PROFILE_FAILURE_META_FILENAME)
-}
-
-function readWorkspaceProfileFailureMap(storage: Store): Record<string, PersistedProfileFailureRecord> {
-  const cacheKey = profileFailureCacheKey(storage)
-  const filePath = profileFailureMetaPath(storage)
-  if (existsSync(filePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, Record<string, unknown>>
-      const wsMap = parsed?.[storage.workspace.id]
-      if (wsMap && typeof wsMap === 'object' && !Array.isArray(wsMap)) {
-        const clean: Record<string, PersistedProfileFailureRecord> = {}
-        for (const [id, raw] of Object.entries(wsMap)) {
-          if (!raw || typeof raw !== 'object') continue
-          const rec = raw as {
-            kind?: unknown
-            hard?: unknown
-            status?: unknown
-            retryAfterMs?: unknown
-            cooldownUntilMs?: unknown
-            recordedAt?: unknown
-          }
-          if (!isProviderFailureCode(rec.kind)) continue
-          clean[id] = {
-            kind: rec.kind,
-            hard: Boolean(rec.hard),
-            status: typeof rec.status === 'number' && Number.isFinite(rec.status) ? rec.status : null,
-            retryAfterMs: typeof rec.retryAfterMs === 'number' && Number.isFinite(rec.retryAfterMs) ? rec.retryAfterMs : null,
-            cooldownUntilMs: typeof rec.cooldownUntilMs === 'number' && Number.isFinite(rec.cooldownUntilMs) ? rec.cooldownUntilMs : null,
-            recordedAt: typeof rec.recordedAt === 'number' && Number.isFinite(rec.recordedAt) ? rec.recordedAt : 0,
-          }
-        }
-        profileFailureCache.set(cacheKey, clean)
-        return clean
-      }
-    } catch {
-      return profileFailureCache.get(cacheKey) ?? {}
-    }
-  }
-  return profileFailureCache.get(cacheKey) ?? {}
-}
-
-function persistWorkspaceProfileFailureMeta(
-  storage: Store,
-  profileId: string,
-  meta: PersistedProfileFailureRecord | null,
-): void {
-  const cacheKey = profileFailureCacheKey(storage)
-  const current = { ...readWorkspaceProfileFailureMap(storage) }
-  if (meta) current[profileId] = meta
-  else delete current[profileId]
-  profileFailureCache.set(cacheKey, current)
-  if (!storage.directory || !existsSync(storage.directory)) return
-  const filePath = profileFailureMetaPath(storage)
-  let rootDoc: Record<string, Record<string, PersistedProfileFailureRecord>> = {}
-  if (existsSync(filePath)) {
-    try {
-      const existing = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
-      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-        rootDoc = existing as Record<string, Record<string, PersistedProfileFailureRecord>>
-      }
-    } catch {
-      rootDoc = {}
-    }
-  }
-  rootDoc[storage.workspace.id] = current
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-  try {
-    writeFileSync(tmpPath, JSON.stringify(rootDoc), { mode: 0o600 })
-    renameSync(tmpPath, filePath)
-  } catch {
-    if (existsSync(tmpPath)) {
-      try { unlinkSync(tmpPath) } catch { /* ignore temp cleanup failure */ }
-    }
-  }
-}
 
 const hash = (settings: Pick<ProviderSettings, 'endpoint' | 'model' | 'protocol' | 'key'>) =>
   createHash('sha256').update(JSON.stringify({
@@ -136,64 +58,11 @@ const hash = (settings: Pick<ProviderSettings, 'endpoint' | 'model' | 'protocol'
     key: settings.key,
   })).digest('hex')
 
-export function normalizeModelEndpoint(endpoint: string): string {
-  const trimmed = endpoint.trim()
-  try {
-    const url = new URL(trimmed)
-    return `${url.origin.toLowerCase()}${url.pathname.replace(/\/+$/, '')}`
-  } catch {
-    return trimmed.replace(/\/+$/, '')
-  }
-}
-
-/**
- * Compute a SHA-256 binding pin for `(normalizedEndpoint, protocol)` so a stored
- * API key cannot be silently redirected to another host or protocol (M-15).
- */
-export function computeCredentialEndpointPin(
-  endpoint: string,
-  protocol: ProviderSettings['protocol'],
-): string {
-  const normalizedEndpoint = normalizeModelEndpoint(endpoint)
-  return createHash('sha256')
-    .update(`kovo.model-credential-pin.v1\0${normalizedEndpoint}\0${protocol}`, 'utf8')
-    .digest('hex')
-}
-
-function pinsEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a.toLowerCase(), 'utf8')
-  const bb = Buffer.from(b.toLowerCase(), 'utf8')
-  return ab.length === bb.length && timingSafeEqual(ab, bb)
-}
-
-const SAFE_CREDENTIAL_ID_RE = /^[A-Za-z0-9._-]{1,128}$/
-const PIN_LEDGER_FILENAME = '.pin-ledger.json'
-const PIN_HMAC_KEY_FILENAME = '.pin-hmac.key'
 export const CREDENTIALS_DIR_ENV = 'KOVO_CREDENTIALS_DIR'
 
 export interface ResolvedCredentialsDir {
   dir: string
   isOverride: boolean
-}
-
-function assertSafeCredentialId(credentialId: string): string {
-  if (typeof credentialId !== 'string' || !SAFE_CREDENTIAL_ID_RE.test(credentialId) || credentialId === '.' || credentialId === '..') {
-    throw new Error('The workspace credential identifier is invalid.')
-  }
-  return credentialId
-}
-
-function assertNotSymlinkIfExists(path: string, label: string): Stats | null {
-  try {
-    const st = lstatSync(path)
-    if (st.isSymbolicLink()) {
-      throw new Error(`The workspace ${label} must not be a symbolic link.`)
-    }
-    return st
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw err
-  }
 }
 
 /**
@@ -233,218 +102,6 @@ export function resolveCredentialsDir(
   return { dir, isOverride: false }
 }
 
-function ensureCredentialsDir(directory: string): string {
-  const dir = join(directory, 'credentials')
-  const existing = assertNotSymlinkIfExists(dir, 'credentials directory')
-  if (existing && !existing.isDirectory()) {
-    throw new Error('The workspace credentials path is not a directory.')
-  }
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  chmodSync(dir, 0o700)
-  const st = lstatSync(dir)
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error('The workspace credentials directory is invalid.')
-  }
-  return dir
-}
-
-function readPinHmacKeyFromDir(credDir: string): Buffer | null {
-  const keyPath = join(credDir, PIN_HMAC_KEY_FILENAME)
-  const st = assertNotSymlinkIfExists(keyPath, 'credential pin key')
-  if (!st) return null
-  if (!st.isFile() || (st.mode & 0o077) !== 0) {
-    throw new Error('The workspace credential pin key has invalid permissions.')
-  }
-  const raw = readFileSync(keyPath, 'utf8').trim()
-  if (!/^[0-9a-f]{64}$/i.test(raw)) {
-    throw new Error('The workspace credential pin key is malformed.')
-  }
-  return Buffer.from(raw, 'hex')
-}
-
-function loadOrCreatePinHmacKey(directory: string, createIfMissing: boolean): Buffer | null {
-  const dir = join(directory, 'credentials')
-  const existing = readPinHmacKeyFromDir(dir)
-  if (existing) return existing
-  if (!createIfMissing) return null
-  ensureCredentialsDir(directory)
-  const keyPath = join(dir, PIN_HMAC_KEY_FILENAME)
-  const secret = randomBytes(32)
-  const tmpPath = `${keyPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-  try {
-    writeFileSync(tmpPath, secret.toString('hex'), { mode: 0o600, flag: 'wx' })
-    chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, keyPath)
-    chmodSync(keyPath, 0o600)
-  } catch (err) {
-    try { unlinkSync(tmpPath) } catch { /* ignore */ }
-    throw err
-  }
-  return secret
-}
-
-function computePinLedgerHmac(key: Buffer, pins: Record<string, string>): string {
-  const sortedEntries = Object.keys(pins).sort().map(k => [k, pins[k]!.toLowerCase()])
-  return createHmac('sha256', key)
-    .update(`kovo.model-pin-ledger.v1\0${JSON.stringify(sortedEntries)}`, 'utf8')
-    .digest('hex')
-}
-
-function readPinLedgerFromDir(credDir: string): Map<string, string> {
-  const dirSt = assertNotSymlinkIfExists(credDir, 'credentials directory')
-  if (dirSt && !dirSt.isDirectory()) {
-    throw new Error('The workspace credentials path is not a directory.')
-  }
-  const ledgerPath = join(credDir, PIN_LEDGER_FILENAME)
-  const st = assertNotSymlinkIfExists(ledgerPath, 'credential pin ledger')
-  if (!st) {
-    return new Map()
-  }
-  if (!st.isFile() || (st.mode & 0o077) !== 0) {
-    throw new Error('The workspace credential pin ledger has invalid permissions.')
-  }
-  const key = readPinHmacKeyFromDir(credDir)
-  if (!key) {
-    throw new Error('The workspace credential pin key is missing.')
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(readFileSync(ledgerPath, 'utf8'))
-  } catch {
-    throw new Error('The workspace credential pin ledger is unreadable.')
-  }
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('The workspace credential pin ledger is malformed.')
-  }
-  const rec = parsed as { version?: unknown; pins?: unknown; hmac?: unknown }
-  if (rec.version !== 1 || !rec.pins || typeof rec.pins !== 'object' || Array.isArray(rec.pins) || typeof rec.hmac !== 'string' || !/^[0-9a-f]{64}$/i.test(rec.hmac)) {
-    throw new Error('The workspace credential pin ledger is malformed.')
-  }
-  const pinsObj: Record<string, string> = {}
-  for (const [k, v] of Object.entries(rec.pins as Record<string, unknown>)) {
-    if (!SAFE_CREDENTIAL_ID_RE.test(k) || typeof v !== 'string' || !/^[0-9a-f]{64}$/i.test(v)) {
-      throw new Error('The workspace credential pin ledger contains invalid entries.')
-    }
-    pinsObj[k] = v.toLowerCase()
-  }
-  const expectedHmac = computePinLedgerHmac(key, pinsObj)
-  if (!pinsEqual(rec.hmac, expectedHmac)) {
-    throw new Error('The workspace credential pin ledger integrity check failed.')
-  }
-  return new Map(Object.entries(pinsObj))
-}
-
-function updatePinLedger(
-  directory: string,
-  mutate: (pins: Map<string, string>) => void,
-): void {
-  const dir = ensureCredentialsDir(directory)
-  const ledgerPath = join(dir, PIN_LEDGER_FILENAME)
-  assertNotSymlinkIfExists(ledgerPath, 'credential pin ledger')
-  const existing = readPinLedgerFromDir(dir)
-  mutate(existing)
-  const key = loadOrCreatePinHmacKey(directory, true)!
-  const pinsObj: Record<string, string> = {}
-  for (const [k, v] of existing.entries()) {
-    pinsObj[k] = v.toLowerCase()
-  }
-  const payload = JSON.stringify({
-    version: 1,
-    pins: pinsObj,
-    hmac: computePinLedgerHmac(key, pinsObj),
-  })
-  const tmpPath = `${ledgerPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-  try {
-    writeFileSync(tmpPath, payload, { mode: 0o600, flag: 'wx' })
-    chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, ledgerPath)
-    chmodSync(ledgerPath, 0o600)
-  } catch (err) {
-    try { unlinkSync(tmpPath) } catch { /* ignore */ }
-    throw err
-  }
-}
-
-function credentialPinPath(directory: string, credentialId: string): string {
-  const safeId = assertSafeCredentialId(credentialId)
-  return join(directory, 'credentials', `${safeId}.pin`)
-}
-
-function readCredentialPinFromDir(
-  credDir: string,
-  credentialId: string,
-): { present: false; pinSha256: null } | { present: true; pinSha256: string } {
-  const dirSt = assertNotSymlinkIfExists(credDir, 'credentials directory')
-  if (dirSt && !dirSt.isDirectory()) {
-    throw new Error('The workspace credentials path is not a directory.')
-  }
-  const safeId = assertSafeCredentialId(credentialId)
-  const path = join(credDir, `${safeId}.pin`)
-  const st = assertNotSymlinkIfExists(path, 'credential pin metadata')
-  if (!st) {
-    return { present: false, pinSha256: null }
-  }
-  if (!st.isFile() || (st.mode & 0o077) !== 0) {
-    throw new Error('The workspace credential pin metadata has invalid permissions.')
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'))
-  } catch {
-    throw new Error('The workspace credential pin metadata is unreadable.')
-  }
-  const pinSha256 = (parsed && typeof parsed === 'object' ? (parsed as { pinSha256?: unknown }).pinSha256 : null)
-  if (typeof pinSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(pinSha256)) {
-    throw new Error('The workspace credential pin metadata is malformed.')
-  }
-  return { present: true, pinSha256: pinSha256.toLowerCase() }
-}
-
-function writeCredentialPin(
-  directory: string,
-  credentialId: string,
-  endpoint: string,
-  protocol: ProviderSettings['protocol'],
-): string {
-  ensureCredentialsDir(directory)
-  const path = credentialPinPath(directory, credentialId)
-  assertNotSymlinkIfExists(path, 'credential pin metadata')
-  const pinSha256 = computeCredentialEndpointPin(endpoint, protocol)
-  const payload = JSON.stringify({
-    version: 1,
-    pinSha256,
-    pinnedAt: Date.now(),
-  })
-  const tmpPath = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-  try {
-    writeFileSync(tmpPath, payload, { mode: 0o600, flag: 'wx' })
-    chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, path)
-    chmodSync(path, 0o600)
-  } catch (err) {
-    try { unlinkSync(tmpPath) } catch { /* ignore */ }
-    throw err
-  }
-  updatePinLedger(directory, pins => {
-    pins.set(assertSafeCredentialId(credentialId), pinSha256)
-  })
-  return path
-}
-
-function credentialPathInDir(credDir: string, credentialId: string): string {
-  const safeId = assertSafeCredentialId(credentialId)
-  const dirSt = assertNotSymlinkIfExists(credDir, 'credentials directory')
-  if (dirSt && !dirSt.isDirectory()) {
-    throw new Error('The workspace credentials path is not a directory.')
-  }
-  const path = join(credDir, safeId)
-  const file = lstatSync(path)
-  if (file.isSymbolicLink()) throw new Error('The workspace credential must not be a symbolic link.')
-  if ((file.mode & 0o077) !== 0) throw new Error('The workspace credential must have owner-only permissions.')
-  if (!file.isFile() || file.size === 0) throw new Error('The workspace credential is unavailable.')
-  accessSync(path, constants.R_OK)
-  return path
-}
 
 function toPublicProfile(row: typeof modelProfiles.$inferSelect): PublicModelProfile {
   const now = Date.now()
@@ -853,79 +510,6 @@ function resolveEffectiveKey(
   return readFileSync(credentialPathInDir(credTarget.dir, existing.credentialId), 'utf8').trim()
 }
 
-function assertNoNullOrNegativePricing(raw: Record<string, unknown>): void {
-  for (const field of ['inputCostPerMtok', 'cachedInputCostPerMtok', 'outputCostPerMtok'] as const) {
-    if (!Object.prototype.hasOwnProperty.call(raw, field)) continue
-    const val = raw[field]
-    if (val === undefined) continue
-    if (val === null || typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
-      throw new Error(
-        `Invalid ${field}: pricing must be a finite non-negative number (null pricing is forbidden because it would disable the hard USD cap).`,
-      )
-    }
-  }
-}
-
-function normalizeModelProfilePricingInput(
-  input: z.input<typeof providerSettings>,
-  opts: {
-    existing?: typeof modelProfiles.$inferSelect
-    requireExplicitPricing?: boolean
-  } = {},
-): z.input<typeof providerSettings> {
-  const raw = input as Record<string, unknown>
-  assertNoNullOrNegativePricing(raw)
-
-  const model = typeof input.model === 'string' ? input.model.trim() : ''
-  if (isDefaultFlashModel(model)) {
-    return input
-  }
-
-  const hasExplicitInput = typeof input.inputCostPerMtok === 'number'
-  const hasExplicitOutput = typeof input.outputCostPerMtok === 'number'
-  const hasExplicitCached = typeof input.cachedInputCostPerMtok === 'number'
-
-  if (hasExplicitInput && hasExplicitOutput) {
-    return {
-      ...input,
-      cachedInputCostPerMtok: hasExplicitCached ? input.cachedInputCostPerMtok : input.inputCostPerMtok,
-    }
-  }
-
-  const sameModelUpdate = Boolean(
-    opts.existing && opts.existing.model.trim().toLowerCase() === model.toLowerCase(),
-  )
-  if (sameModelUpdate && opts.existing) {
-    const preserved = resolveProfilePricing(opts.existing)
-    return {
-      ...input,
-      inputCostPerMtok: hasExplicitInput ? input.inputCostPerMtok : preserved.inputCostPerMtok,
-      cachedInputCostPerMtok: hasExplicitCached ? input.cachedInputCostPerMtok : preserved.cachedInputCostPerMtok,
-      outputCostPerMtok: hasExplicitOutput ? input.outputCostPerMtok : preserved.outputCostPerMtok,
-    }
-  }
-
-  if (opts.requireExplicitPricing) {
-    throw new Error(
-      `Explicit inputCostPerMtok and outputCostPerMtok are required for non-default model profile '${model || 'unknown'}'.`,
-    )
-  }
-
-  // Non-default model without explicit pricing: apply conservatively high fallback pricing
-  // instead of silently inheriting cheap Flash defaults (and never disable the USD cap).
-  const fallbackInput = hasExplicitInput ? input.inputCostPerMtok! : CONSERVATIVE_FALLBACK_PRICING.inputCostPerMtok
-  const fallbackOutput = hasExplicitOutput ? input.outputCostPerMtok! : CONSERVATIVE_FALLBACK_PRICING.outputCostPerMtok
-  const fallbackCached = hasExplicitCached
-    ? input.cachedInputCostPerMtok!
-    : Math.min(fallbackInput, CONSERVATIVE_FALLBACK_PRICING.cachedInputCostPerMtok)
-
-  return {
-    ...input,
-    inputCostPerMtok: fallbackInput,
-    cachedInputCostPerMtok: fallbackCached,
-    outputCostPerMtok: fallbackOutput,
-  }
-}
 
 export async function checkModelConnection(
   input: z.input<typeof providerSettings>,
