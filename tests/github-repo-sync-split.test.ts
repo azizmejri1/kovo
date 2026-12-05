@@ -105,7 +105,8 @@ test('facade re-exports are the sub-module definitions (identity, no clones)', (
     `expected most public symbols to live in sub-modules, got ${reexported}`,
   )
   assert.equal(
-    new facade.RepoWorkspaceBusyError('owner/repo') instanceof types.RepoWorkspaceBusyError,
+    new facade.RepoWorkspaceBusyError('REPO_SYNC_IN_PROGRESS', 'owner/repo busy') instanceof
+      types.RepoWorkspaceBusyError,
     true,
   )
 })

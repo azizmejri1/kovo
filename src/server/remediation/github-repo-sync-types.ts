@@ -102,7 +102,9 @@ export interface RepoCommitDiffMining {
 export const DEFAULT_CLONE_DEPTH = 1
 export const DEFAULT_MAX_REPO_DISK_BYTES = 1024 * 1024 * 1024
 export const DEFAULT_MAX_PROJECT_DISK_BYTES = 1024 * 1024 * 1024
+// kovo-cap: physical:REPO_FILE_COUNT_INODE_GUARD — regular-file quota bounds checkout inodes per repo.
 export const DEFAULT_MAX_REPO_FILES = 50_000
+// kovo-cap: physical:REPO_FILE_COUNT_INODE_GUARD — regular-file quota bounds mounted-repo inodes per project.
 export const DEFAULT_MAX_PROJECT_FILES = 200_000
 export const DEFAULT_MAX_REPO_DEPTH = 32
 

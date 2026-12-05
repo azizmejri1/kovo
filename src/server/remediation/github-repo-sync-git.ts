@@ -402,6 +402,7 @@ export function verifyAndStripRepoSymlinks(
 
   if (options.rejectEscaping !== false && escapingSymlinks.length > 0) {
     throw new Error(
+      // kovo-cap: render:error message names the first 5 escaping symlinks
       `Rejected repository containing symlink escaping checkout root: ${escapingSymlinks.slice(0, 5).join(', ')}`,
     )
   }

@@ -1,4 +1,4 @@
-/** Pre-checkout tree inspection, bounded working-tree materialization and cloned-tree walk (split from `github-repo-sync.ts`). */
+/** Pre-checkout tree inspection and bounded working-tree materialization (split from `github-repo-sync.ts`). */
 import { spawn } from 'node:child_process'
 import {
   chmodSync,
@@ -26,17 +26,7 @@ import {
   writeNeutralizedGitAttributes,
 } from './github-repo-sync-git.ts'
 
-/**
- * Materialize a `--no-checkout` staging repository via ONE attribute-neutralized, streaming
- * byte-accounted primitive (R4-H-18):
- *   1. Re-writes `.git/info/attributes` neutralizing `* -text -crlf -ident -working-tree-encoding -filter -eol`.
- *   2. Populates `.git/index` via `git read-tree HEAD` (with `-c core.attributesFile=/dev/null -c core.autocrlf=false -c core.eol=lf`)
- *      so downstream symlink/index inspection works identically without running checkout filters.
- *   3. Streams raw object bytes via `git cat-file --batch` directly to disk with hard per-chunk
- *      byte accounting against `maxRepoDiskBytes` and `maxProjectDiskBytes`, aborting immediately
- *      before disk writes can ever exceed quota.
- */
-export async function materializeGitTreeBounded(input: {
+interface MaterializeGitTreeInput {
   stagingDir: string
   fullName: string
   gitEnv: NodeJS.ProcessEnv
@@ -48,7 +38,231 @@ export async function materializeGitTreeBounded(input: {
   baseGitBytes: number
   signal?: AbortSignal
   timeoutMs: number
-}): Promise<{ bytesWritten: number; filesWritten: number }> {
+}
+
+/** Mutable decoder state for one `git cat-file --batch` materialization stream. */
+interface CatFileStreamState {
+  entryIndex: number
+  phase: 'header' | 'body' | 'trailing_lf'
+  headerBuf: Buffer
+  remaining: number
+  currentFd: number | null
+  currentDestPath: string | null
+  currentFileMode: number
+  totalBytesWritten: number
+  abortError: Error | null
+}
+
+interface CatFileStreamHooks {
+  input: MaterializeGitTreeInput
+  resolvedStaging: string
+  failEarly: (err: Error) => void
+  checkBudget: (nextBytesWritten: number) => boolean
+  closeCurrentFd: () => void
+}
+
+const maxCatFileHeaderBytes = 4096
+
+/** Repo/project disk-quota error for a projected write total, or `null` while within both quotas. */
+function catFileQuotaError(
+  input: MaterializeGitTreeInput,
+  nextBytesWritten: number,
+): RepoDiskQuotaExceededError | null {
+  const projectedRepoBytes = input.baseGitBytes + nextBytesWritten
+  if (projectedRepoBytes > input.maxRepoDiskBytes) {
+    return new RepoDiskQuotaExceededError(
+      'repo',
+      input.fullName,
+      projectedRepoBytes,
+      input.maxRepoDiskBytes,
+    )
+  }
+  const projectedProjectBytes = input.existingProjectBytes + projectedRepoBytes
+  if (projectedProjectBytes > input.maxProjectDiskBytes) {
+    return new RepoDiskQuotaExceededError(
+      'project',
+      input.fullName,
+      projectedProjectBytes,
+      input.maxProjectDiskBytes,
+    )
+  }
+  return null
+}
+
+function ensureSafeParentDirs(resolvedStaging: string, fullName: string, destPath: string): void {
+  const relDir = relative(resolvedStaging, dirname(destPath))
+  if (!relDir || relDir === '.') return
+  const parts = relDir.split(sep).filter(Boolean)
+  let cur = resolvedStaging
+  for (const part of parts) {
+    cur = join(cur, part)
+    if (existsSync(cur)) {
+      const st = lstatSync(cur)
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(
+          `Unsafe non-directory or symlink component while checking out "${fullName}".`,
+        )
+      }
+    } else {
+      mkdirSync(cur, { mode: 0o755 })
+      chmodSync(cur, 0o755)
+    }
+  }
+}
+
+/** Decode one stdout chunk of `git cat-file --batch`, streaming blob bodies to disk under quota. */
+function consumeCatFileChunk(
+  st: CatFileStreamState,
+  hooks: CatFileStreamHooks,
+  chunk: Buffer,
+): void {
+  const { input, resolvedStaging, failEarly, checkBudget, closeCurrentFd } = hooks
+  if (st.abortError) return
+  let offset = 0
+  while (offset < chunk.length && !st.abortError) {
+    if (st.phase === 'header') {
+      const nlIdx = chunk.indexOf(0x0a, offset)
+      if (nlIdx < 0) {
+        const slice = chunk.subarray(offset)
+        if (st.headerBuf.length + slice.length > maxCatFileHeaderBytes) {
+          failEarly(
+            new Error(`Malformed git cat-file header while checking out "${input.fullName}".`),
+          )
+          return
+        }
+        st.headerBuf =
+          st.headerBuf.length > 0 ? Buffer.concat([st.headerBuf, slice]) : Buffer.from(slice)
+        offset = chunk.length
+        break
+      }
+      const lineBuf =
+        st.headerBuf.length > 0
+          ? Buffer.concat([st.headerBuf, chunk.subarray(offset, nlIdx)])
+          : chunk.subarray(offset, nlIdx)
+      st.headerBuf = Buffer.alloc(0)
+      offset = nlIdx + 1
+
+      if (st.entryIndex >= input.blobs.length) {
+        failEarly(
+          new Error(`Unexpected extra git cat-file object while checking out "${input.fullName}".`),
+        )
+        return
+      }
+      const expected = input.blobs[st.entryIndex]!
+      const headerLine = lineBuf.toString('utf8').trim()
+      const parts = headerLine.split(' ')
+      if (parts.length !== 3 || parts[1] !== 'blob' || parts[0] !== expected.oid) {
+        failEarly(
+          new Error(
+            `Unexpected git cat-file header "${headerLine.slice(0, 120)}" for "${input.fullName}".`,
+          ),
+        )
+        return
+      }
+      const actualSize = Number(parts[2])
+      if (!Number.isFinite(actualSize) || actualSize < 0) {
+        failEarly(new Error(`Invalid git blob byte count "${parts[2]}" for "${input.fullName}".`))
+        return
+      }
+      if (!checkBudget(st.totalBytesWritten + actualSize)) return
+
+      const destPath = resolve(resolvedStaging, expected.relPath)
+      if (!destPath.startsWith(resolvedStaging + sep)) {
+        failEarly(
+          new Error(
+            `Checkout path escapes staging directory in "${input.fullName}": ${expected.relPath}`,
+          ),
+        )
+        return
+      }
+      try {
+        ensureSafeParentDirs(resolvedStaging, input.fullName, destPath)
+        st.currentFileMode = expected.mode === '100755' ? 0o755 : 0o644
+        st.currentDestPath = destPath
+        const openFlags =
+          fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_TRUNC |
+          (fsConstants.O_NOFOLLOW ?? 0)
+        st.currentFd = openSync(destPath, openFlags, st.currentFileMode)
+      } catch (err) {
+        failEarly(err instanceof Error ? err : new Error(String(err)))
+        return
+      }
+
+      if (actualSize === 0) {
+        closeCurrentFd()
+        try {
+          chmodSync(destPath, st.currentFileMode)
+        } catch {
+          /* best-effort */
+        }
+        st.currentDestPath = null
+        st.remaining = 0
+        st.phase = 'trailing_lf'
+      } else {
+        st.remaining = actualSize
+        st.phase = 'body'
+      }
+      continue
+    }
+
+    if (st.phase === 'body') {
+      const take = Math.min(st.remaining, chunk.length - offset)
+      if (!checkBudget(st.totalBytesWritten + take)) return
+      try {
+        let written = 0
+        while (written < take) {
+          const n = writeSync(st.currentFd!, chunk, offset + written, take - written)
+          if (n <= 0) throw new Error(`Short write while checking out "${input.fullName}".`)
+          written += n
+        }
+      } catch (err) {
+        failEarly(err instanceof Error ? err : new Error(String(err)))
+        return
+      }
+      st.totalBytesWritten += take
+      st.remaining -= take
+      offset += take
+      if (st.remaining === 0) {
+        closeCurrentFd()
+        if (st.currentDestPath) {
+          try {
+            chmodSync(st.currentDestPath, st.currentFileMode)
+          } catch {
+            /* best-effort */
+          }
+          st.currentDestPath = null
+        }
+        st.phase = 'trailing_lf'
+      }
+      continue
+    }
+
+    // st.phase === 'trailing_lf'
+    if (chunk[offset] !== 0x0a) {
+      failEarly(new Error(`Malformed git cat-file framing while checking out "${input.fullName}".`))
+      return
+    }
+    offset += 1
+    st.entryIndex += 1
+    st.phase = 'header'
+  }
+}
+
+/**
+ * Materialize a `--no-checkout` staging repository via ONE attribute-neutralized, streaming
+ * byte-accounted primitive (R4-H-18):
+ *   1. Re-writes `.git/info/attributes` neutralizing `* -text -crlf -ident -working-tree-encoding -filter -eol`.
+ *   2. Populates `.git/index` via `git read-tree HEAD` (with `-c core.attributesFile=/dev/null -c core.autocrlf=false -c core.eol=lf`)
+ *      so downstream symlink/index inspection works identically without running checkout filters.
+ *   3. Streams raw object bytes via `git cat-file --batch` directly to disk with hard per-chunk
+ *      byte accounting against `maxRepoDiskBytes` and `maxProjectDiskBytes`, aborting immediately
+ *      before disk writes can ever exceed quota.
+ */
+export async function materializeGitTreeBounded(
+  input: MaterializeGitTreeInput,
+): Promise<{ bytesWritten: number; filesWritten: number }> {
   input.signal?.throwIfAborted()
   const gitDirPath = join(input.stagingDir, '.git')
   writeNeutralizedGitAttributes(gitDirPath)
@@ -79,24 +293,25 @@ export async function materializeGitTreeBounded(input: {
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
-    let entryIndex = 0
-    let state: 'header' | 'body' | 'trailing_lf' = 'header'
-    let headerBuf: Buffer = Buffer.alloc(0)
-    let remaining = 0
-    let currentFd: number | null = null
-    let currentDestPath: string | null = null
-    let currentFileMode = 0o644
-    let totalBytesWritten = 0
-    let abortError: Error | null = null
+    const st: CatFileStreamState = {
+      entryIndex: 0,
+      phase: 'header',
+      headerBuf: Buffer.alloc(0),
+      remaining: 0,
+      currentFd: null,
+      currentDestPath: null,
+      currentFileMode: 0o644,
+      totalBytesWritten: 0,
+      abortError: null,
+    }
     const errChunks: Buffer[] = []
     let errLen = 0
     const errCap = 64 * 1024
-    const maxHeaderBytes = 4096
 
     const closeCurrentFd = () => {
-      if (currentFd !== null) {
-        const fd = currentFd
-        currentFd = null
+      if (st.currentFd !== null) {
+        const fd = st.currentFd
+        st.currentFd = null
         try {
           closeSync(fd)
         } catch {
@@ -106,8 +321,8 @@ export async function materializeGitTreeBounded(input: {
     }
 
     const failEarly = (err: Error) => {
-      if (abortError) return
-      abortError = err
+      if (st.abortError) return
+      st.abortError = err
       closeCurrentFd()
       try {
         child.stdin.destroy()
@@ -127,58 +342,25 @@ export async function materializeGitTreeBounded(input: {
     }
 
     const checkBudget = (nextBytesWritten: number): boolean => {
-      const projectedRepoBytes = input.baseGitBytes + nextBytesWritten
-      if (projectedRepoBytes > input.maxRepoDiskBytes) {
-        failEarly(
-          new RepoDiskQuotaExceededError(
-            'repo',
-            input.fullName,
-            projectedRepoBytes,
-            input.maxRepoDiskBytes,
-          ),
-        )
-        return false
-      }
-      const projectedProjectBytes = input.existingProjectBytes + projectedRepoBytes
-      if (projectedProjectBytes > input.maxProjectDiskBytes) {
-        failEarly(
-          new RepoDiskQuotaExceededError(
-            'project',
-            input.fullName,
-            projectedProjectBytes,
-            input.maxProjectDiskBytes,
-          ),
-        )
+      const quotaError = catFileQuotaError(input, nextBytesWritten)
+      if (quotaError) {
+        failEarly(quotaError)
         return false
       }
       return true
     }
-
-    const ensureSafeParentDirs = (destPath: string) => {
-      const relDir = relative(resolvedStaging, dirname(destPath))
-      if (!relDir || relDir === '.') return
-      const parts = relDir.split(sep).filter(Boolean)
-      let cur = resolvedStaging
-      for (const part of parts) {
-        cur = join(cur, part)
-        if (existsSync(cur)) {
-          const st = lstatSync(cur)
-          if (st.isSymbolicLink() || !st.isDirectory()) {
-            throw new Error(
-              `Unsafe non-directory or symlink component while checking out "${input.fullName}".`,
-            )
-          }
-        } else {
-          mkdirSync(cur, { mode: 0o755 })
-          chmodSync(cur, 0o755)
-        }
-      }
+    const hooks: CatFileStreamHooks = {
+      input,
+      resolvedStaging,
+      failEarly,
+      checkBudget,
+      closeCurrentFd,
     }
 
     // Feed blob OIDs to `git cat-file --batch` stdin with stream backpressure.
     let feedIndex = 0
     const pumpStdin = () => {
-      while (!abortError && feedIndex < input.blobs.length) {
+      while (!st.abortError && feedIndex < input.blobs.length) {
         const line = `${input.blobs[feedIndex]!.oid}\n`
         feedIndex += 1
         if (!child.stdin.write(line)) {
@@ -186,7 +368,7 @@ export async function materializeGitTreeBounded(input: {
           return
         }
       }
-      if (!abortError) {
+      if (!st.abortError) {
         child.stdin.end()
       }
     }
@@ -195,145 +377,7 @@ export async function materializeGitTreeBounded(input: {
     })
     pumpStdin()
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (abortError) return
-      let offset = 0
-      while (offset < chunk.length && !abortError) {
-        if (state === 'header') {
-          const nlIdx = chunk.indexOf(0x0a, offset)
-          if (nlIdx < 0) {
-            const slice = chunk.subarray(offset)
-            if (headerBuf.length + slice.length > maxHeaderBytes) {
-              failEarly(
-                new Error(`Malformed git cat-file header while checking out "${input.fullName}".`),
-              )
-              return
-            }
-            headerBuf =
-              headerBuf.length > 0 ? Buffer.concat([headerBuf, slice]) : Buffer.from(slice)
-            offset = chunk.length
-            break
-          }
-          const lineBuf =
-            headerBuf.length > 0
-              ? Buffer.concat([headerBuf, chunk.subarray(offset, nlIdx)])
-              : chunk.subarray(offset, nlIdx)
-          headerBuf = Buffer.alloc(0)
-          offset = nlIdx + 1
-
-          if (entryIndex >= input.blobs.length) {
-            failEarly(
-              new Error(
-                `Unexpected extra git cat-file object while checking out "${input.fullName}".`,
-              ),
-            )
-            return
-          }
-          const expected = input.blobs[entryIndex]!
-          const headerLine = lineBuf.toString('utf8').trim()
-          const parts = headerLine.split(' ')
-          if (parts.length !== 3 || parts[1] !== 'blob' || parts[0] !== expected.oid) {
-            failEarly(
-              new Error(
-                `Unexpected git cat-file header "${headerLine.slice(0, 120)}" for "${input.fullName}".`,
-              ),
-            )
-            return
-          }
-          const actualSize = Number(parts[2])
-          if (!Number.isFinite(actualSize) || actualSize < 0) {
-            failEarly(
-              new Error(`Invalid git blob byte count "${parts[2]}" for "${input.fullName}".`),
-            )
-            return
-          }
-          if (!checkBudget(totalBytesWritten + actualSize)) return
-
-          const destPath = resolve(resolvedStaging, expected.relPath)
-          if (!destPath.startsWith(resolvedStaging + sep)) {
-            failEarly(
-              new Error(
-                `Checkout path escapes staging directory in "${input.fullName}": ${expected.relPath}`,
-              ),
-            )
-            return
-          }
-          try {
-            ensureSafeParentDirs(destPath)
-            currentFileMode = expected.mode === '100755' ? 0o755 : 0o644
-            currentDestPath = destPath
-            const openFlags =
-              fsConstants.O_WRONLY |
-              fsConstants.O_CREAT |
-              fsConstants.O_TRUNC |
-              (fsConstants.O_NOFOLLOW ?? 0)
-            currentFd = openSync(destPath, openFlags, currentFileMode)
-          } catch (err) {
-            failEarly(err instanceof Error ? err : new Error(String(err)))
-            return
-          }
-
-          if (actualSize === 0) {
-            closeCurrentFd()
-            try {
-              chmodSync(destPath, currentFileMode)
-            } catch {
-              /* best-effort */
-            }
-            currentDestPath = null
-            remaining = 0
-            state = 'trailing_lf'
-          } else {
-            remaining = actualSize
-            state = 'body'
-          }
-          continue
-        }
-
-        if (state === 'body') {
-          const take = Math.min(remaining, chunk.length - offset)
-          if (!checkBudget(totalBytesWritten + take)) return
-          try {
-            let written = 0
-            while (written < take) {
-              const n = writeSync(currentFd!, chunk, offset + written, take - written)
-              if (n <= 0) throw new Error(`Short write while checking out "${input.fullName}".`)
-              written += n
-            }
-          } catch (err) {
-            failEarly(err instanceof Error ? err : new Error(String(err)))
-            return
-          }
-          totalBytesWritten += take
-          remaining -= take
-          offset += take
-          if (remaining === 0) {
-            closeCurrentFd()
-            if (currentDestPath) {
-              try {
-                chmodSync(currentDestPath, currentFileMode)
-              } catch {
-                /* best-effort */
-              }
-              currentDestPath = null
-            }
-            state = 'trailing_lf'
-          }
-          continue
-        }
-
-        // state === 'trailing_lf'
-        if (chunk[offset] !== 0x0a) {
-          failEarly(
-            new Error(`Malformed git cat-file framing while checking out "${input.fullName}".`),
-          )
-          return
-        }
-        offset += 1
-        entryIndex += 1
-        state = 'header'
-      }
-    })
+    child.stdout.on('data', (chunk: Buffer) => consumeCatFileChunk(st, hooks, chunk))
 
     child.stderr.on('data', (chunk: Buffer) => {
       if (errLen < errCap) {
@@ -344,8 +388,8 @@ export async function materializeGitTreeBounded(input: {
 
     child.once('error', err => {
       closeCurrentFd()
-      if (abortError) {
-        rejectPromise(abortError)
+      if (st.abortError) {
+        rejectPromise(st.abortError)
         return
       }
       if (deadline.aborted) {
@@ -359,8 +403,8 @@ export async function materializeGitTreeBounded(input: {
 
     child.once('close', code => {
       closeCurrentFd()
-      if (abortError) {
-        rejectPromise(abortError)
+      if (st.abortError) {
+        rejectPromise(st.abortError)
         return
       }
       if (code !== 0) {
@@ -374,15 +418,19 @@ export async function materializeGitTreeBounded(input: {
         )
         return
       }
-      if (entryIndex !== input.blobs.length || state !== 'header' || headerBuf.length > 0) {
+      if (
+        st.entryIndex !== input.blobs.length ||
+        st.phase !== 'header' ||
+        st.headerBuf.length > 0
+      ) {
         rejectPromise(
           new Error(
-            `Truncated git cat-file checkout stream for "${input.fullName}" (${entryIndex}/${input.blobs.length} files).`,
+            `Truncated git cat-file checkout stream for "${input.fullName}" (${st.entryIndex}/${input.blobs.length} files).`,
           ),
         )
         return
       }
-      resolvePromise({ bytesWritten: totalBytesWritten, filesWritten: entryIndex })
+      resolvePromise({ bytesWritten: st.totalBytesWritten, filesWritten: st.entryIndex })
     })
   })
 }
