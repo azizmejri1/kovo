@@ -68,6 +68,21 @@ const KOVO_CONFIG_KEYS = Object.freeze({
     summary: 'Kovo data directory (credentials, sqlite); defaults to ".kovo".',
   },
   ...TARGET_LOAD_DESCRIPTORS,
+  maxDurationMs: {
+    env: 'KOVO_MAX_DURATION_MS',
+    kind: 'operational',
+    summary: 'Host-level run wall-clock window in ms (positive finite; else unset).',
+  },
+  llmCassettePlayback: {
+    env: 'KOVO_LLM_CASSETTE_PLAYBACK',
+    kind: 'operational',
+    summary: 'LLM cassette file to replay ($0 inner loop); wins over recording.',
+  },
+  llmCassetteRecord: {
+    env: 'KOVO_LLM_CASSETTE_RECORD',
+    kind: 'operational',
+    summary: 'LLM cassette file to record live turns into (ignored while playback is set).',
+  },
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
 export interface SafetyConfig {
@@ -91,6 +106,19 @@ interface OperationalConfig {
 export interface KovoConfig {
   readonly safety: SafetyConfig
   readonly operational: OperationalConfig
+}
+
+/**
+ * Engine run-control slice (C15 G5). Built separately from `KovoConfig` so the frozen app-level shape
+ * stays pinned; engine callers read it through `readEngineRunConfig()` in `index.ts`.
+ */
+export interface EngineRunConfig {
+  /** Positive finite `KOVO_MAX_DURATION_MS`, else `undefined`. */
+  readonly maxDurationMs: number | undefined
+  /** Trimmed playback path, or `''` when unset. */
+  readonly llmCassettePlaybackPath: string
+  /** Trimmed record path, or `''` when unset OR when playback is active (playback wins). */
+  readonly llmCassetteRecordPath: string
 }
 
 // ---------------------------------------------------------------------------
@@ -129,9 +157,26 @@ function parseTargetLoadKnob(knob: TargetLoadKnob, raw: string): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+/** Positive finite number (`Number` semantics: `' 5 '` → 5, `''` / `'0'` / `'abc'` → `undefined`). */
+function parsePositiveNumber(raw: string | undefined): number | undefined {
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+
 // ---------------------------------------------------------------------------
 // Builders
 // ---------------------------------------------------------------------------
+
+/** Parse only the engine run-control slice. */
+export function buildEngineRunConfig(env: ConfigEnv): Readonly<EngineRunConfig> {
+  const playback = env[KOVO_CONFIG_KEYS.llmCassettePlayback.env]?.trim() || ''
+  const record = playback ? '' : env[KOVO_CONFIG_KEYS.llmCassetteRecord.env]?.trim() || ''
+  return Object.freeze({
+    maxDurationMs: parsePositiveNumber(env[KOVO_CONFIG_KEYS.maxDurationMs.env]),
+    llmCassettePlaybackPath: playback,
+    llmCassetteRecordPath: record,
+  })
+}
 
 /** Parse only the safety slice (hot-path friendly: touches three keys). */
 export function buildSafetyConfig(env: ConfigEnv): Readonly<SafetyConfig> {

@@ -21,6 +21,8 @@
  */
 
 /** Canonical deterministic proposer ids. */
+import { runtimeConfigEnv } from '../core/config/index.ts'
+
 export type DeterministicProposerId = 'matrix-sweep-confirm' | 'world-builder' | 'auto-choreograph'
 
 export const DETERMINISTIC_PROPOSER_IDS: readonly DeterministicProposerId[] = [
@@ -83,7 +85,7 @@ export interface RunProposerSandboxedOptions<T> {
   readonly isEmpty?: (value: T) => boolean
   /** Return a short detail string when the value is inconclusive because of a wire-dialect mismatch. */
   readonly dialectMismatch?: (value: T) => string | null
-  /** Environment used to resolve chaos faults (defaults to `process.env`). */
+  /** Environment used to resolve chaos faults (defaults to the live runtime config env). */
   readonly env?: Readonly<Record<string, string | undefined>>
 }
 
@@ -152,7 +154,7 @@ export function parseChaosFailProposers(raw: string | undefined): ReadonlyMap<De
 /** Resolve the active chaos fault for `proposer`; always `null` under `NODE_ENV=production`. */
 export function resolveChaosProposerFault(
   proposer: DeterministicProposerId,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: Readonly<Record<string, string | undefined>> = runtimeConfigEnv(),
 ): ChaosProposerMode | null {
   if (env.NODE_ENV === 'production') return null
   return parseChaosFailProposers(env.KOVO_CHAOS_FAIL_PROPOSERS).get(proposer) ?? null
@@ -212,7 +214,7 @@ async function runWithTimeout<T>(fn: (signal: AbortSignal) => T | Promise<T>, ti
  */
 export async function runProposerSandboxed<T>(opts: RunProposerSandboxedOptions<T>): Promise<ProposerSandboxResult<T>> {
   const { proposer, opKey, stage } = opts
-  const chaos = resolveChaosProposerFault(proposer, opts.env ?? process.env)
+  const chaos = resolveChaosProposerFault(proposer, opts.env ?? runtimeConfigEnv())
 
   let value: T | null = null
   let reasonCode: HelperFaultReasonCode | null = null

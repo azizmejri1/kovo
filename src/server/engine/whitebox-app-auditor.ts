@@ -25,6 +25,7 @@ import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothe
 
 import { belongsToApp, normalizeOrigins, parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
 import { extractPolicyModel, type ExtractedRolePremise, type GuardLevelLead, type MissingRoleGuardLead, type NextServerActionBinding } from '../discovery/audit/policy-model-extractor.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
 export { parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
@@ -288,7 +289,7 @@ export function resolveShardedAuditBudgets(input: {
   readonly maxAppShards?: number; readonly maxFollowUpTurns?: number; readonly maxParallelShards?: number
   readonly env?: Readonly<Record<string, string | undefined>>
 }): ResolvedShardedBudgets {
-  const env = input.env ?? process.env, n = Math.max(1, Math.floor(input.appCount))
+  const env = input.env ?? runtimeConfigEnv(), n = Math.max(1, Math.floor(input.appCount))
   const maxFilesPerApp = clampInt(input.maxFilesPerApp ?? parseBoundedBudgetEnv('KOVO_WB_PER_APP_FILES', env), 1, HARD_MAX_FILES_PER_APP, DEFAULT_MAX_FILES_PER_APP)
   const maxCharsPerApp = clampInt(input.maxCharsPerApp ?? parseBoundedBudgetEnv('KOVO_WB_PER_APP_CHARS', env), 4_000, HARD_MAX_CHARS_PER_APP, DEFAULT_MAX_CHARS_PER_APP)
   const defaultShards = DEFAULT_MAX_APP_SHARDS
@@ -613,7 +614,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
   // v10 P3: whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
-  const policy = extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env, input.runtimeServerActions)
+  const policy = extractPolicyLeadsFailSafe(repoRoot, input.env ?? runtimeConfigEnv(), input.runtimeServerActions)
   const policyLeads = policy.leads, guardLevelDossiers = guardLevelRecallDossiers(policy.guardLevelLeads, normOrigins)
   const deterministicHypotheses = promoteDeterministicHypotheses({
     units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins, policyLeads,

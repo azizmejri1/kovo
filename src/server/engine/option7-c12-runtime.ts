@@ -33,6 +33,7 @@ import { startStartupLanes, type StartupLanesHandle, type StartupTimingMetrics }
 import { normalizeVerdictOpKey, VerdictGate, type VerdictGateDecision, type VerdictGateStats, type VerdictGateTripRecord } from './verdict-gate.ts'
 import { parseToolSummary, toolOutcomeOf, VERDICT_TOOLS } from './tools/index.ts'
 import { disposeWorldEscrow, getOrCreateWorldEscrow, type WorldEscrow, type WorldEscrowOutcome, type WorldEscrowStats, type WorldRequirement } from './world-escrow.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 /** Requirement Lane B fulfills once the World Builder settled (branches park on it until then). */
 export const WORLD_READY_REQUIREMENT: WorldRequirement = Object.freeze({ kind: 'handle', id: 'world_builder' })
@@ -204,7 +205,7 @@ export class Option7C12Runtime {
 
   constructor(options: Option7C12RuntimeOptions) {
     this.runId = options.runId
-    this.#env = options.env ?? process.env
+    this.#env = options.env ?? runtimeConfigEnv()
     this.#onNote = options.onNote ?? (() => undefined)
     this.#resolveExchangeOp = options.resolveExchangeOp
     this.gate = new VerdictGate({ env: this.#env, onTrip: record => this.#recordTrip(record) })
