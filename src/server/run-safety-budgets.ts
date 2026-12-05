@@ -520,8 +520,14 @@ export const WORLD_BUILDER_WALL_CLOCK_STOP_REASON = 'wall_clock_cap'
  * guidance; reject #2 halts that line so the branch advances the frontier instead of replaying a 26x loop.
  */
 export const MAX_IDENTICAL_REJECTS_PER_BRANCH = 2
-/** Total verify rejects (any key) a branch may spend before it halts, so cycling through distinct broken attempts ends too. */
+/** Total verify rejects (any key) a branch may spend before every key cools down, so distinct broken attempts pivot too. */
 export const MAX_TOTAL_REJECTS_PER_BRANCH = 6
+/**
+ * Run-wide OOM bound on retained VerdictGate cooldown records + their run notes (`Option7C12Runtime`). A cooldown never
+ * ends a branch (C17) and each new evidence epoch can cool a key again, so records grow with run evidence: past this
+ * ceiling the newest records are kept and every evicted one is counted in `verdictGate.tripsDropped` (never silent).
+ */
+export const MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN = 256
 /** C11 Proof Compiler: request/response exchanges one compiled proof plan may carry. */
 export const MAX_PLAN_EXCHANGES = 64
 /** C11 Proof Compiler: echo/readback leaves one compiled plan may assert. */

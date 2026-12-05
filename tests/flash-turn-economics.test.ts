@@ -11,7 +11,7 @@ import { describe, it } from 'node:test'
 import { Option7C12Runtime, verdictRejectSignal, WORLD_READY_REQUIREMENT } from '../src/server/engine/option7-c12-runtime.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { BRANCH_ECONOMY_HARD_CEILINGS, resolveBranchMaxTurns } from '../src/server/run-safety-budgets.ts'
+import { BRANCH_ECONOMY_HARD_CEILINGS, MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN, resolveBranchMaxTurns } from '../src/server/run-safety-budgets.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://app.c12-economics.test'
@@ -60,6 +60,20 @@ describe('VerdictGate wired into the Option 7 branch loop', () => {
     const cooledResult = JSON.parse(cooledText) as { verdictGate?: { nextValidAction?: string } }
     assert.equal(cooledResult.verdictGate?.nextValidAction, 'pivot_to_new_evidence')
     assert.ok(result.notes.some(n => n.includes('key_cooldown')), 'cooldown is surfaced as a structured note')
+  })
+
+  it('cooldown records are bounded run-wide: the newest are kept and evicted ones are counted', () => {
+    const notes: string[] = []
+    const rt = new Option7C12Runtime({ runId: 'run_c12_trip_cap', env: EMPTY_ENV, onNote: n => notes.push(n) })
+    const summary = JSON.stringify({ verified: false, directOracle: 'tenancy_canary', reason: 'victim_anchor_public_or_shared' })
+    const input = { tool: 'verify_chain', args: { terminalExchangeId: 'ex_1' }, summary, resolveExchangeOp: () => 'GET /api/docs/7' }
+    const branches = MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN + 5
+    for (let b = 0; b < branches; b += 1) for (let i = 0; i < 2; i += 1) rt.gateVerdict(`b${b}`, input)
+    const gate = rt.snapshot().verdictGate
+    assert.equal(gate.trips.length, MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN)
+    assert.equal(gate.tripsDropped, 5)
+    assert.equal(gate.trips.at(-1)?.branchId, `b${branches - 1}`, 'newest record kept')
+    assert.equal(notes.filter(n => n.includes('tripsDropped')).length, 1, 'the overflow is noted once')
   })
 
   it('a retry after new evidence is a repair (fresh evidence epoch), not an identical strike', () => {

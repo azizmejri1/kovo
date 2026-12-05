@@ -26,7 +26,7 @@
  *
  * Everything recorded here is secret-free (operation templates, oracle classes, reason codes, counters).
  */
-import { resolveBranchMaxTurns } from '../run-safety-budgets.ts'
+import { MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN, resolveBranchMaxTurns } from '../run-safety-budgets.ts'
 import { applyLiveWorldStateAndDigest } from './confirmed-endpoint-ledger.ts'
 import { disposeCodeMemo, getOrCreateCodeMemo, HUNTER_LENS_DESCRIPTORS, HUNTER_LENSES, type CodeMemo, type CodeMemoStats, type HunterLens } from './code-memo.ts'
 import { startStartupLanes, type StartupLanesHandle, type StartupTimingMetrics } from './startup-lanes.ts'
@@ -143,7 +143,8 @@ export interface Option7StartupInput {
 }
 
 export interface Option7TurnEconomicsSnapshot {
-  readonly verdictGate: VerdictGateStats & { readonly trips: readonly VerdictGateTripRecord[] }
+  /** `trips` keeps the newest `MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN` records; `tripsDropped` counts the evicted ones. */
+  readonly verdictGate: VerdictGateStats & { readonly trips: readonly VerdictGateTripRecord[]; readonly tripsDropped: number }
   readonly codeMemo: CodeMemoStats
   readonly escrow: WorldEscrowStats
   readonly startup: StartupTimingMetrics | null
@@ -198,6 +199,7 @@ export class Option7C12Runtime {
   readonly #economies = new Map<string, BranchEconomy>()
   /** One record per cooled key / spent branch budget per evidence epoch (each needs fresh model-issued evidence). */
   readonly #trips: VerdictGateTripRecord[] = []
+  #tripsDropped = 0
   #startup: StartupLanesHandle<number, number, number, StartupLaneBWorld | undefined> | null = null
 
   constructor(options: Option7C12RuntimeOptions) {
@@ -341,7 +343,7 @@ export class Option7C12Runtime {
 
   snapshot(): Option7TurnEconomicsSnapshot {
     return {
-      verdictGate: { ...this.gate.stats(), trips: [...this.#trips] },
+      verdictGate: { ...this.gate.stats(), trips: [...this.#trips], tripsDropped: this.#tripsDropped },
       codeMemo: this.memo.stats(),
       escrow: this.escrow.stats(),
       startup: this.#startup ? this.#startup.metrics() : null,
@@ -362,6 +364,12 @@ export class Option7C12Runtime {
 
   #recordTrip(record: VerdictGateTripRecord): void {
     this.#trips.push(record)
+    if (this.#trips.length > MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN) {
+      this.#trips.shift()
+      const cap = MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN
+      if (++this.#tripsDropped === 1) this.#onNote(`verdict gate: over ${cap} cooldown records; older ones are counted in tripsDropped`)
+      return
+    }
     this.#onNote(`verdict gate: branch ${record.branchId} ${record.haltCode} on ${record.opKey}`
       + ` [${record.oracleClass}/${record.reasonCode}] after ${record.attempt} identical / ${record.totalRejects} total reject(s)`
       + ` (evidence epoch ${record.evidenceEpoch}); cooling down until new evidence`)
