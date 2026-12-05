@@ -204,6 +204,8 @@ export function createSandboxReplPool(options: SandboxReplPoolOptions): SandboxR
     options,
     async acquire(signal) {
       if (closed) throw new Error('Sandbox REPL pool is closed.')
+      // BH7: a pre-aborted signal never fires 'abort' again — refuse up front instead of parking a waiter forever.
+      if (signal.aborted) throw new Error('Sandbox REPL acquire aborted.')
       const warm = idle.pop()
       if (warm) return lease(warm)
       if (live < capacity) {
@@ -452,8 +454,9 @@ export async function runSandboxScript(
       { runtime: 'ts', code, nonce: server.nonce, timeoutMs },
       signal,
     )
-    broken = exec.timedOut
-    await server.drainPending(500)
+    // BH7: handlers still in flight after the drain would attribute their exchanges to the next leaseholder — evict.
+    const stillPending = await server.drainPending(500)
+    broken = exec.timedOut || stillPending > 0
     const envelope = (exec.result && typeof exec.result === 'object' ? exec.result : {}) as Record<
       string,
       unknown

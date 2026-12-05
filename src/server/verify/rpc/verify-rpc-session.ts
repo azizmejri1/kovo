@@ -57,6 +57,8 @@ const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024
 
 export abstract class VerifyRpcSessionBase {
   protected abstract dispatch(payload: RpcPayload, nonce: string): Promise<unknown>
+  /** Deep Plane-2 `CanaryVault` scrub (implemented where the vault lives); every worker-facing view passes through it. */
+  protected abstract scrubPlane2View<T>(value: T, depth?: number): T
 
   readonly nonce: string
   readonly transcript: TranscriptStore
@@ -438,12 +440,15 @@ export abstract class VerifyRpcSessionBase {
             }
           : {}),
       }
-      return this.scrubRecord({
-        record: safeRecord,
-        body: respDig ? respDig.scrubbedBody : null,
-        digest: this.transcript.digest(),
-        signaturesValid: this.transcript.verifySignatures(),
-      })
+      // BH7: transcript reads cross into Plane-2 like any exchange view — reflected canary plaintext maps back to handles.
+      return this.scrubPlane2View(
+        this.scrubRecord({
+          record: safeRecord,
+          body: respDig ? respDig.scrubbedBody : null,
+          digest: this.transcript.digest(),
+          signaturesValid: this.transcript.verifySignatures(),
+        }),
+      )
     }
     if (action === 'digest') {
       return {
@@ -452,13 +457,15 @@ export abstract class VerifyRpcSessionBase {
         count: this.transcript.size,
       }
     }
-    return this.scrubRecord({
-      exchanges: this.transcript.summaries(),
-      digest: this.transcript.digest(),
-      signaturesValid: this.transcript.verifySignatures(),
-      nonce: this.nonce,
-      runId: this.options.runId,
-    })
+    return this.scrubPlane2View(
+      this.scrubRecord({
+        exchanges: this.transcript.summaries(),
+        digest: this.transcript.digest(),
+        signaturesValid: this.transcript.verifySignatures(),
+        nonce: this.nonce,
+        runId: this.options.runId,
+      }),
+    )
   }
 
   protected scopeOrigin(raw: unknown): { origin: string; url: URL } {

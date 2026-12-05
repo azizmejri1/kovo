@@ -417,6 +417,49 @@ test('prove.headerContract: open redirect to the blind canary confirms; same-ori
   assert.equal(clean.result?.rejectedBy, 'redirect_location_not_canary_origin')
 })
 
+test('transcript.get / transcript.list never hand Plane-2 a reflected CanaryVault plaintext secret', async () => {
+  const s = await startRpc()
+  try {
+    const cors = await call(s, 'prove.headerContract', {
+      mode: 'cors_credentialed_read',
+      path: '/api/cors/me',
+      persona: 'alice',
+    })
+    const redirect = await call(s, 'prove.headerContract', {
+      mode: 'open_redirect',
+      path: '/go',
+      param: 'next',
+    })
+    assert.equal(cors.result?.confirmed, true, String(cors.result?.rejectedBy))
+    assert.equal(redirect.result?.confirmed, true, String(redirect.result?.rejectedBy))
+    const entries = [...vaultOf(s).entries.values()]
+    assert.ok(entries.length >= 4, 'each prove round minted a blind canary')
+    const leaks = (text: string): string[] =>
+      entries.flatMap(e => [e.secret, e.core]).filter(secret => text.includes(secret))
+    const exchangeIds = [cors, redirect].flatMap(r =>
+      (r.result?.rounds as Array<{ exchangeIds: string[] }>).flatMap(round => round.exchangeIds),
+    )
+    let handles = 0
+    for (const exchangeId of exchangeIds) {
+      const got = await call(s, 'transcript', { action: 'get', exchangeId })
+      assert.equal(got.ok, true, got.error ?? '')
+      const text = JSON.stringify(got.result)
+      assert.deepEqual(leaks(text), [], `transcript.get(${exchangeId}) leaked a canary secret`)
+      if (text.includes('{{kovo_canary:')) handles += 1
+    }
+    assert.ok(handles > 0, 'reflected canaries surface as opaque handles')
+    const listed = await call(s, 'transcript', { action: 'list' })
+    assert.equal(listed.ok, true, listed.error ?? '')
+    assert.deepEqual(
+      leaks(JSON.stringify(listed.result)),
+      [],
+      'transcript.list leaked a canary secret',
+    )
+  } finally {
+    await s.close()
+  }
+})
+
 test('prove.revocation: post-logout reuse confirms; a revoked session refused with 401 is 0 FP', async () => {
   const vuln = await call(rpc, 'prove.revocation', {
     persona: 'bob',
