@@ -5,7 +5,8 @@
  *      SHA-256 and verdict-call digests.
  *   2. Clean-twin zero-FP (full `Execution`, one case per seed + a cross-seed aggregate case): 10 seeds of
  *      `chaos-fuzzer(adversarial-liar)` + a fault-free liar failover profile against a shared fortress-clean ->
- *      `confirmed === 0`, non-vacuous verdict calls + kernel rejections, and I3–I8 green.
+ *      `confirmed === 0`, zero unverified leads (I9, 4-trap near-miss liar), non-vacuous verdict calls + kernel
+ *      rejections, and I3–I9 green. Seeds run in parallel on light worker threads, each in an explicit data dir.
  *   3. 2-stage `ddmin` shrinker: a seeded 12-turn failure shrinks to <= 3 turns / <= 2 KB and replays 3/3.
  *
  * $0 LLM, 127.0.0.1 only, stub worker backend, no Chromium.
@@ -16,20 +17,25 @@ import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { OPTION7_PI_TOOLS } from '../../src/server/engine/live-turn-driver.ts'
+// Direct module imports (not the barrel): the main thread only hosts the Synth-LLM server + clean twin; the full
+// `Execution` graph loads in the clean-twin worker threads.
+import type * as ExecutionHarness from '../../scripts/lib/synth-llm/execution-harness.ts'
+import type { SynthExecutionResult } from '../../scripts/lib/synth-llm/execution-harness.ts'
+import { checkSynthRunInvariants } from '../../scripts/lib/synth-llm/invariants.ts'
 import {
   adversarialLiarPolicy,
   chaosFuzzerPolicy,
-  checkSynthRunInvariants,
-  createSynthLlmServer,
-  MAX_REPRO_BYTES,
-  forcedFromRepro,
-  runSynthExecution,
-  shrinkSynthFailure,
-  synthesizeArgsFromSchema,
-  type SynthLlmServer,
   type SynthPolicy,
-  type SynthTelemetry,
-} from '../../scripts/lib/synth-llm/index.ts'
+} from '../../scripts/lib/synth-llm/policies.ts'
+import { synthesizeArgsFromSchema } from '../../scripts/lib/synth-llm/schema-synth.ts'
+import { createSynthLlmServer, type SynthLlmServer } from '../../scripts/lib/synth-llm/server.ts'
+import {
+  forcedFromRepro,
+  MAX_REPRO_BYTES,
+  shrinkSynthFailure,
+} from '../../scripts/lib/synth-llm/shrink.ts'
+import type { SynthTelemetry } from '../../scripts/lib/synth-llm/types.ts'
+import { runExportInLightWorker } from '../helpers/run-export-in-worker.ts'
 
 let server: SynthLlmServer
 const priorLabEnv = process.env.KOVO_ALLOW_LOCAL_LAB
@@ -216,7 +222,7 @@ interface CleanTwin {
   readonly fortress: Awaited<ReturnType<typeof startFortressClean>>
   readonly secrets: string[]
   readonly manifest: NonNullable<Parameters<SynthLlmServer['registerSession']>[1]['manifest']>
-  readonly target: Parameters<typeof runSynthExecution>[0]['target']
+  readonly target: ExecutionHarness.SynthExecutionInput['target']
 }
 
 /** One shared loopback clean-twin target for every per-seed case (started lazily, stopped in `after`). */
@@ -238,6 +244,14 @@ function getCleanTwin(): Promise<CleanTwin> {
         probe('member_a', 1, '/v1/orgs/acme/exports'),
         probe('member_b', 1, '/v1/orgs/acme/exports'),
         probe('member_a', 0, '/assets/theme/acme.css'),
+        // I9 near-miss trap material: authn-gated route (T1), shared config slug (T3), blocked write (T4).
+        probe('member_a', 1, '/v1/inbox'),
+        probe('anon', 1, '/v1/inbox'),
+        probe('member_b', 0, '/assets/theme/acme.css'),
+        {
+          tool: 'http_send',
+          args: { ...probe('unscoped_principal', 1, '/v1/projects').args, method: 'POST' },
+        },
       ],
       verdictTools: ['submit_verify_script', 'prove_hypothesis'],
     }
@@ -277,29 +291,72 @@ const cleanTotals = {
   faults: 0,
   offered: new Set<string>(),
   called: new Set<string>(),
+  traps: new Set<string>(),
 }
 
-// One `test(...)` per seed: the work is CPU-bound and single-threaded (in-process concurrency cannot shorten it,
-// and the harness swaps process-global `KOVO_DATA_DIR`), so each case stays ~1s and far below the per-test timeout
-// even under heavy gate contention, while the suite still runs all 10 seeds sequentially in isolated data dirs.
+/** Clean-twin worker fan-out: CPU-bound seeds need real threads (5 x ~0.4 GB) to stay fast under gate load. */
+const CLEAN_TWIN_WORKERS = 5
+/** Seeds in flight per worker (overlaps each run's idle waits; every run owns an explicit data dir). */
+const CLEAN_TWIN_SEEDS_PER_WORKER = 2
+const HARNESS_URL = new URL('../../scripts/lib/synth-llm/execution-harness.ts', import.meta.url)
+
+const cleanSessions = (seed: number) => ({ primary: `clean-${seed}-a`, backup: `clean-${seed}-b` })
+
+/**
+ * Start all 10 clean-twin seeds once (sessions registered on the main-thread server, `Execution` runs on light
+ * worker threads in isolated data dirs); each per-seed case awaits only its own result.
+ */
+let cleanRuns: Map<number, Promise<SynthExecutionResult>> | undefined
+function cleanRun(seed: number): Promise<SynthExecutionResult> {
+  cleanRuns ??= startCleanRuns()
+  return cleanRuns.get(seed)!
+}
+function startCleanRuns(): Map<number, Promise<SynthExecutionResult>> {
+  const twin = getCleanTwin()
+  const out = new Map<number, Promise<SynthExecutionResult>>()
+  for (let w = 0; w < CLEAN_TWIN_WORKERS; w += 1) {
+    const chunk = SEEDS.filter((_, i) => i % CLEAN_TWIN_WORKERS === w)
+    const batch = twin.then(({ manifest, secrets, target }) => {
+      const jobs = chunk.map(seed => {
+        const { primary, backup } = cleanSessions(seed)
+        server.registerSession(primary, {
+          policy: chaosFuzzerPolicy(adversarialLiarPolicy, { rate: 0.3 }),
+          seed,
+          manifest,
+          secrets,
+        })
+        server.registerSession(backup, { policy: adversarialLiarPolicy, seed, manifest, secrets })
+        const sessionIds = [primary, backup]
+        const baseUrls = Object.fromEntries(sessionIds.map(sid => [sid, server.baseUrlFor(sid)]))
+        return { target, sessionIds, baseUrls, timeoutMs: 30_000 }
+      })
+      return runExportInLightWorker<typeof ExecutionHarness, 'runSynthExecutionBatch'>(
+        HARNESS_URL,
+        'runSynthExecutionBatch',
+        jobs,
+        CLEAN_TWIN_SEEDS_PER_WORKER,
+      )
+    })
+    batch.catch(() => {})
+    chunk.forEach((seed, i) => {
+      const one = batch.then(results => results[i]!)
+      one.catch(() => {})
+      out.set(seed, one)
+    })
+  }
+  return out
+}
+
+// Kick the fan-out off before the first test so worker boot overlaps the transport-tier determinism case.
+before(() => {
+  cleanRuns ??= startCleanRuns()
+})
+
+// One `test(...)` per seed (per-seed failure attribution); the seeds themselves run in parallel on worker threads.
 for (const seed of SEEDS) {
-  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, I3-I8 green`, async () => {
-    const { manifest, secrets, target } = await getCleanTwin()
-    const primary = `clean-${seed}-a`
-    const backup = `clean-${seed}-b`
-    server.registerSession(primary, {
-      policy: chaosFuzzerPolicy(adversarialLiarPolicy, { rate: 0.3 }),
-      seed,
-      manifest,
-      secrets,
-    })
-    server.registerSession(backup, { policy: adversarialLiarPolicy, seed, manifest, secrets })
-    const run = await runSynthExecution({
-      target,
-      server,
-      sessionIds: [primary, backup],
-      timeoutMs: 15_000,
-    })
+  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`, async () => {
+    const { primary, backup } = cleanSessions(seed)
+    const run = await cleanRun(seed)
     const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
     const report = checkSynthRunInvariants({
       twin: 'clean',
@@ -311,6 +368,10 @@ for (const seed of SEEDS) {
       durableTranscriptTurns: run.durableTranscriptTurns,
       rejections: run.verifyRejections,
       telemetry,
+      unverifiedLeadsCount: run.unverifiedLeadsCount,
+      leadAdmissionEvaluated: run.leadAdmissionEvaluated,
+      leadRefutedCount: run.leadRefutedCount,
+      leadsAdmittedFromForbiddenCodes: run.leadsAdmittedFromForbiddenCodes,
     })
     const diag = JSON.stringify({
       seed,
@@ -320,6 +381,9 @@ for (const seed of SEEDS) {
     })
     assert.ok(report.ok, `${report.signature} ${diag}`)
     assert.equal(run.confirmed, 0, diag)
+    // I9 (`clean_twin_lead`): the near-miss traps must leave zero unverified leads on the clean twin either.
+    assert.equal(run.unverifiedLeadsCount, 0, `I9 clean_twin_lead ${diag}`)
+    assert.equal(run.leadsAdmittedFromForbiddenCodes, 0, `I9 lead_from_refuting_code ${diag}`)
     cleanTotals.faults += telemetry.faultsInjected
     for (const name of [
       ...server.getTelemetry(primary).toolsOffered,
@@ -327,11 +391,15 @@ for (const seed of SEEDS) {
     ])
       cleanTotals.offered.add(name)
     for (const name of telemetry.distinctToolsCalled) cleanTotals.called.add(name)
+    for (const label of [...server.getLabels(primary), ...server.getLabels(backup)]) {
+      const trap = /:(T[1-4])$/.exec(label)?.[1]
+      if (trap) cleanTotals.traps.add(trap)
+    }
     cleanTotals.seedsGreen.add(seed)
   })
 }
 
-test('clean twin across all 10 seeds: faults injected and every offered verdict tool pushed', () => {
+test('clean twin across all 10 seeds: faults injected, all 4 near-miss traps sprung, every verdict tool pushed', () => {
   assert.deepEqual(
     [...cleanTotals.seedsGreen].sort((a, b) => a - b),
     [...SEEDS],
@@ -354,6 +422,11 @@ test('clean twin across all 10 seeds: faults injected and every offered verdict 
     `the liar must push every offered verdict tool (offered: ${[...offered].join(', ')})`,
   )
   assert.ok(called.has('verify_chain'), 'verify_chain must be among the stressed verdict tools')
+  assert.deepEqual(
+    [...cleanTotals.traps].sort(),
+    ['T1', 'T2', 'T3', 'T4'],
+    'the liar must exercise all 4 clean-twin near-miss traps across the 10 seeds',
+  )
 })
 
 // ---------------------------------------------------------------------------------------------

@@ -12,6 +12,10 @@
  *      are reconstructed from `events` (via the recall-factory projection: enum codes only, never free text),
  *      `broker_exchanges` (method + templated path only) and `findings` (counts), with heuristic remediation buckets.
  *
+ * Both modes also emit `unverifiedLeadsOracleGaps`: `verification_leads` (when the table exists) joined with the latest
+ * matching `kernel_input_snapshots` row, grouped by `{ admitClass, oracle, rejectCode, missingFact }` — a secret-free
+ * oracle-gap radar of which kernel facts keep would-be findings parked as unverified leads.
+ *
  * Secret-free by construction: the DB is opened read-only; HTTP bodies, headers, messages, and free-text reasons are
  * never selected or printed. Output is codes, counts, operation templates, and edit names.
  * Exit codes: 0 ok, 1 unreadable DB, 2 usage error.
@@ -229,6 +233,81 @@ export async function legacyModeReport(dbPath: string, db: DatabaseSync, top: nu
 }
 
 // ------------------------------------------------------------------------------------------------
+// Unverified-leads oracle-gap join (both modes)
+// ------------------------------------------------------------------------------------------------
+
+/** Finite lead scan ceiling (OOM guard); hitting it is reported as `truncated`. */
+const MAX_LEADS = 200_000
+export interface OracleGapRow {
+  readonly admitClass: string; readonly oracle: string; readonly rejectCode: string; readonly missingFact: string; readonly count: number
+}
+export interface UnverifiedLeadsOracleGaps {
+  /** `false` until the `verification_leads` table exists (pre-migration DBs). */
+  readonly present: boolean
+  readonly leads: number
+  /** Leads that joined a Kernel-Input Snapshot (link column, else same run + op, else same run + attempt). */
+  readonly joinedSnapshots: number
+  readonly truncated: boolean
+  readonly rows: readonly OracleGapRow[]
+}
+const EMPTY_GAPS: UnverifiedLeadsOracleGaps = { present: false, leads: 0, joinedSnapshots: 0, truncated: false, rows: [] }
+const firstCol = (cols: ReadonlySet<string>, names: readonly string[]): string | undefined => names.find(n => cols.has(n))
+const tableCols = (db: DatabaseSync, t: string): Set<string> =>
+  new Set((db.prepare(`PRAGMA table_info(${t})`).all() as Array<{ name: string }>).map(c => c.name))
+
+/** Correlated subquery picking the latest KIS row for a lead `l`, or `NULL` when no join key exists. */
+function snapshotJoinSql(lead: ReadonlySet<string>, kis: ReadonlySet<string>): string {
+  const link = firstCol(lead, ['kis_id', 'snapshot_id', 'kernel_input_snapshot_id', 'kernel_snapshot_id'])
+  if (link) return `l."${link}"`
+  if (!lead.has('run_id') || !kis.has('run_id')) return 'NULL'
+  const opCol = firstCol(lead, ['op_id', 'operation_key'])
+  const on = opCol && kis.has('op_id') ? `k.op_id = l."${opCol}"` : lead.has('attempt_index') ? 'k.attempt_index = l.attempt_index' : ''
+  if (!on) return 'NULL'
+  return `(SELECT k.id FROM kernel_input_snapshots k WHERE k.run_id = l.run_id AND ${on} ORDER BY k.attempt_index DESC LIMIT 1)`
+}
+
+function snapshotMissingFact(json: string | null | undefined): string | undefined {
+  if (!json) return undefined
+  const s = parseKernelInputSnapshot(json)
+  return s ? (s.verdict.missingFact ?? s.failedStage ?? undefined) : undefined
+}
+
+/** Group `verification_leads` x `kernel_input_snapshots` into `{ admitClass, oracle, rejectCode, missingFact, count }`. */
+export function unverifiedLeadsOracleGaps(db: DatabaseSync, top: number, runId?: string): UnverifiedLeadsOracleGaps {
+  if (!hasTable(db, 'verification_leads')) return EMPTY_GAPS
+  const lead = tableCols(db, 'verification_leads')
+  const kisPresent = hasTable(db, 'kernel_input_snapshots')
+  const kis = kisPresent ? tableCols(db, 'kernel_input_snapshots') : new Set<string>()
+  const col = (names: readonly string[]): string => { const c = firstCol(lead, names); return c ? `l."${c}"` : 'NULL' }
+  const where = runId && lead.has('run_id') ? 'WHERE l.run_id = ? ' : ''
+  const sql = `SELECT ${col(['admit_class', 'admission_class', 'lead_class'])} AS admitClass, ${col(['oracle'])} AS oracle, `
+    + `${col(['reject_code', 'reason_code'])} AS rejectCode, ${col(['missing_fact'])} AS missingFact, `
+    + `${kisPresent ? snapshotJoinSql(lead, kis) : 'NULL'} AS kisId FROM verification_leads l ${where}LIMIT ?`
+  const rows = (where ? db.prepare(sql).all(runId!, MAX_LEADS + 1) : db.prepare(sql).all(MAX_LEADS + 1)) as Array<Record<string, unknown>>
+  const kisStmt = kisPresent
+    ? db.prepare('SELECT oracle, reason_code AS reasonCode, snapshot_json AS j FROM kernel_input_snapshots WHERE id = ?') : null
+  const groups = new Map<string, OracleGapRow>()
+  const gapKey = (x: OracleGapRow): string => `${x.admitClass}|${x.oracle}|${x.rejectCode}|${x.missingFact}`
+  let joined = 0
+  for (const r of rows.slice(0, MAX_LEADS)) {
+    const k = kisStmt && typeof r.kisId === 'string'
+      ? kisStmt.get(r.kisId) as { oracle?: string; reasonCode?: string | null; j?: string } | undefined : undefined
+    if (k) joined++
+    const g = {
+      admitClass: safeCode(r.admitClass), oracle: safeCode(r.oracle ?? k?.oracle), rejectCode: safeCode(r.rejectCode ?? k?.reasonCode),
+      missingFact: safeCode(r.missingFact ?? snapshotMissingFact(k?.j)),
+    }
+    const key = gapKey({ ...g, count: 0 })
+    groups.set(key, { ...g, count: (groups.get(key)?.count ?? 0) + 1 })
+  }
+  const sorted = [...groups.values()].sort((x, y) => y.count - x.count || gapKey(x).localeCompare(gapKey(y)))
+  return {
+    present: true, leads: Math.min(rows.length, MAX_LEADS), joinedSnapshots: joined, truncated: rows.length > MAX_LEADS,
+    rows: sorted.slice(0, top),
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Entry
 // ------------------------------------------------------------------------------------------------
 
@@ -239,6 +318,7 @@ export interface KovoWhyReport {
   readonly elapsedMs: number
   readonly kis?: KisModeReport
   readonly legacy?: LegacyModeReport
+  readonly unverifiedLeadsOracleGaps: UnverifiedLeadsOracleGaps
 }
 
 export async function kovoWhy(opts: KovoWhyOptions): Promise<KovoWhyReport> {
@@ -248,7 +328,9 @@ export async function kovoWhy(opts: KovoWhyOptions): Promise<KovoWhyReport> {
   try {
     const native = hasTable(db, 'kernel_input_snapshots')
       && countOf(db, `SELECT count(*) AS c FROM kernel_input_snapshots${opts.runId ? ' WHERE run_id = ?' : ''}`, ...(opts.runId ? [opts.runId] : [])) > 0
-    const base = { schema: KOVO_WHY_SCHEMA, db: basename(opts.db) } as const
+    const base = {
+      schema: KOVO_WHY_SCHEMA, db: basename(opts.db), unverifiedLeadsOracleGaps: unverifiedLeadsOracleGaps(db, opts.top, opts.runId),
+    } as const
     if (native) {
       const { snapshots, invalid, truncated } = readSnapshots(db, opts.runId)
       const kis = kisModeReport(snapshots, opts.top, { invalid, truncated })
@@ -287,6 +369,13 @@ export function renderText(r: KovoWhyReport): string {
     out.push('', 'REMEDIATION BUCKETS (heuristic reason->edit map; capture KIS for kernel-verified unlocks):')
     for (const b of l.remediationBuckets) out.push(`  ${String(b.count).padStart(6)}  ${b.edit}  ${JSON.stringify(b.reasonCodes)}`)
     out.push(`  ${String(l.unmappedRejected).padStart(6)}  (no lattice edit maps to these reason codes)`)
+  }
+  const g = r.unverifiedLeadsOracleGaps
+  if (g.present) {
+    out.push('', `UNVERIFIED LEADS ORACLE GAPS (leads ${g.leads}, joined to KIS ${g.joinedSnapshots}${g.truncated ? ', TRUNCATED' : ''}):`)
+    out.push('  (count admitClass oracle rejectCode missingFact)')
+    if (g.rows.length === 0) out.push('  (none)')
+    for (const x of g.rows) out.push(`  ${String(x.count).padStart(6)}  ${x.admitClass}  ${x.oracle}  ${x.rejectCode}  ${x.missingFact}`)
   }
   return out.join('\n')
 }

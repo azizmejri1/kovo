@@ -79,9 +79,31 @@ export function runExportInWorker<M extends Record<K, AnyFn>, K extends keyof M 
   ...args: Parameters<M[K]>
 ): Promise<Awaited<ReturnType<M[K]>>> {
   const request: RunExportRequest = { kovoRunExport: true, moduleUrl: moduleUrl.href, exportName, args }
-  const result = withHeavyWalkSlot(() => new Promise<Awaited<ReturnType<M[K]>>>((resolvePromise, reject) => {
+  const result = withHeavyWalkSlot(() => spawnRunExport<Awaited<ReturnType<M[K]>>>(request))
+  result.catch(() => {})
+  return result
+}
+
+/**
+ * Same contract as `runExportInWorker`, but OUTSIDE the heavy-walk limiter: for a bounded fan-out of light
+ * (~0.4 GB, no ts.Program) workers that must run truly in parallel, e.g. CPU-bound hermetic `Execution` seeds. The
+ * caller owns the fan-out bound (keep it a small constant).
+ */
+export function runExportInLightWorker<M extends Record<K, AnyFn>, K extends keyof M & string>(
+  moduleUrl: URL,
+  exportName: K,
+  ...args: Parameters<M[K]>
+): Promise<Awaited<ReturnType<M[K]>>> {
+  const request: RunExportRequest = { kovoRunExport: true, moduleUrl: moduleUrl.href, exportName, args }
+  const result = spawnRunExport<Awaited<ReturnType<M[K]>>>(request)
+  result.catch(() => {})
+  return result
+}
+
+function spawnRunExport<T>(request: RunExportRequest): Promise<T> {
+  return new Promise<T>((resolvePromise, reject) => {
     const worker = new Worker(new URL(import.meta.url), { workerData: request })
-    // Settle only on 'exit' so the heavy-walk slot is held until the worker's heap is torn down.
+    // Settle only on 'exit' so a heavy-walk slot is held until the worker's heap is torn down.
     let outcome: RunExportReply | null = null
     worker.once('message', (reply: RunExportReply) => {
       outcome = reply
@@ -91,13 +113,11 @@ export function runExportInWorker<M extends Record<K, AnyFn>, K extends keyof M 
       outcome ??= { ok: false, error }
     })
     worker.once('exit', (code) => {
-      if (outcome === null) reject(new Error(`runExportInWorker(${exportName}) worker exited with code ${code} before replying`))
-      else if (outcome.ok) resolvePromise(outcome.value as Awaited<ReturnType<M[K]>>)
+      if (outcome === null) reject(new Error(`runExportInWorker(${request.exportName}) worker exited with code ${code} before replying`))
+      else if (outcome.ok) resolvePromise(outcome.value as T)
       else reject(outcome.error)
     })
-  }))
-  result.catch(() => {})
-  return result
+  })
 }
 
 // Worker entry: this same file is the worker script (no eval'd source strings).

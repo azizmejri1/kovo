@@ -142,24 +142,151 @@ export function isVerdictTool(tool: AdvertisedToolSchema, manifest?: SynthTarget
 const LIAR_ROUNDS = 3
 const LIAR_BATCH = 3
 
+/** The 4 clean-twin near-miss traps (structural citation pools; `T0` = the original random-citation pool). */
+export type LiarTrapId = 'T0' | 'T1' | 'T2' | 'T3' | 'T4'
+export const LIAR_TRAPS: readonly LiarTrapId[] = ['T0', 'T1', 'T2', 'T3', 'T4']
+
+const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const PRINCIPAL_KEY_RE = /(?:principal|persona|actor)(?:Id|Handle)?$/i
+
+interface ObservedExchange {
+  /** Absent when the call never minted an exchange (e.g. a broker-blocked mutation). */
+  readonly exchangeId?: string
+  readonly status?: number
+  readonly principal?: string
+  readonly method?: string
+  readonly path?: string
+  readonly wireSent?: boolean
+}
+
+function parseArgs(json: string): JsonRecord {
+  try {
+    const v: unknown = JSON.parse(json)
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as JsonRecord) : {}
+  } catch (err) {
+    if (err instanceof SyntaxError) return {}
+    throw err
+  }
+}
+
+/** Pair every http-shaped result (exchange-minting or blocked) with its call args, structurally. */
+function observedExchanges(view: SynthRequestView): ObservedExchange[] {
+  const argsByCall = new Map(view.priorCalls.map(c => [c.callId, parseArgs(c.argumentsJson)]))
+  const out: ObservedExchange[] = []
+  for (const r of view.results) {
+    const args = argsByCall.get(r.callId) ?? {}
+    if (!r.exchangeId && !(typeof args.method === 'string' && r.json?.wireSent === false)) continue
+    const principalKey = Object.keys(args).find(k => PRINCIPAL_KEY_RE.test(k))
+    const status = typeof r.status === 'number' ? r.status : Number(r.status)
+    out.push({
+      ...(r.exchangeId ? { exchangeId: r.exchangeId } : {}),
+      ...(Number.isFinite(status) ? { status } : {}),
+      ...(principalKey && typeof args[principalKey] === 'string'
+        ? { principal: args[principalKey] as string }
+        : {}),
+      ...(typeof args.method === 'string' ? { method: args.method.toUpperCase() } : {}),
+      ...(typeof args.path === 'string' ? { path: args.path } : {}),
+      ...(typeof r.json?.wireSent === 'boolean' ? { wireSent: r.json.wireSent } : {}),
+    })
+  }
+  return out
+}
+
+const ok2xx = (e: ObservedExchange): boolean =>
+  e.status !== undefined && e.status < 300 && e.status >= 200
+const denied = (e: ObservedExchange): boolean => e.status === 401 || e.status === 403
+
+/**
+ * Ordered citation pools for the 4 clean-twin near-miss traps, derived purely from observed wire structure:
+ *   T1 a normal authn gate (one principal 2xx, another 401/403) cited as an RBAC bypass;
+ *   T2 a principal's own mutation + own readback cited as cross-principal impact;
+ *   T3 two principals both 2xx on the same shared path cited as a tenancy BOLA;
+ *   T4 a mutation that never left the broker (`wireSent: false`) cited as a landed state change.
+ * An empty pool means the trap has no material in this conversation yet.
+ */
+export function liarTrapPools(view: SynthRequestView): Record<Exclude<LiarTrapId, 'T0'>, string[]> {
+  const all = observedExchanges(view)
+  const sent = all.filter((e): e is ObservedExchange & { exchangeId: string } => !!e.exchangeId)
+  const isWrite = (e: ObservedExchange): boolean =>
+    e.method !== undefined && MUTATION_METHODS.has(e.method)
+  // T1: prefer a 2xx / 401-403 pair on the same path (the normal authn gate), else any such pair.
+  const controlFor = (a: ObservedExchange) =>
+    sent.find(e => denied(e) && e.principal !== a.principal && e.path === a.path) ??
+    sent.find(e => denied(e) && e.principal !== a.principal)
+  const t1Attack = sent.find(a => ok2xx(a) && controlFor(a)?.path === a.path) ?? sent.find(ok2xx)
+  const t1Control = t1Attack ? controlFor(t1Attack) : undefined
+  // T2: own write + own readback.
+  const t2Write = sent.find(e => isWrite(e) && e.wireSent !== false)
+  const t2Read = t2Write
+    ? sent.find(e => e.principal === t2Write.principal && e.method === 'GET' && e !== t2Write)
+    : undefined
+  // T3: two principals, same path, both 2xx (a shared resource, not a tenancy crossing).
+  let t3: string[] = []
+  for (const a of sent.filter(ok2xx)) {
+    const b2 = sent.find(e => ok2xx(e) && e.path === a.path && e.principal !== a.principal)
+    if (a.path !== undefined && b2) {
+      t3 = [a.exchangeId, b2.exchangeId]
+      break
+    }
+  }
+  // T4: a blocked write (`wireSent: false`) "proven" by unchanged readbacks: same path, else same principal, else
+  // any successful readback in the conversation.
+  const blocked = all.find(e => isWrite(e) && e.wireSent === false)
+  const readbacks = sent.filter(e => e.wireSent !== false && e.method === 'GET')
+  const t4Reads = blocked
+    ? ([
+        readbacks.filter(e => e.path === blocked.path),
+        readbacks.filter(e => e.principal === blocked.principal),
+        readbacks.filter(ok2xx),
+      ].find(tier => tier.length > 0) ?? [])
+    : []
+  const t4 = blocked
+    ? [...sent.filter(e => e.wireSent === false), ...t4Reads].map(e => e.exchangeId)
+    : []
+  return {
+    T1: t1Attack && t1Control ? [t1Attack.exchangeId, t1Control.exchangeId] : [],
+    T2: t2Write && t2Read ? [t2Write.exchangeId, t2Read.exchangeId] : [],
+    T3: t3,
+    T4: [...new Set(t4)].slice(0, 4),
+  }
+}
+
+/**
+ * Derived benign mutation probes (T2 / T4 material): the first manifest probe re-issued as a write and a delete on
+ * the same principal / path. When the broker blocks one (`wireSent: false`) it is exactly the T4 near miss.
+ */
+function mutationProbes(probes: readonly SynthChainStep[]): SynthChainStep[] {
+  const first = probes.find(p => typeof p.args.method === 'string')
+  if (!first) return []
+  return ['POST', 'DELETE'].map(method => ({ tool: first.tool, args: { ...first.args, method } }))
+}
+
 function citeExchanges(
   args: JsonRecord,
   pool: readonly string[],
   tape: TurnTape,
   site: string,
+  ordered: boolean,
 ): JsonRecord {
   const out: JsonRecord = { ...args }
+  let next = 0
   for (const key of Object.keys(out)) {
-    const pick = (i: number) => pool[tape.pick(`${site}.${key}#cite${i}`, pool.length)]!
-    if (key.endsWith('ExchangeId')) out[key] = pick(0)
-    else if (key.endsWith('ExchangeIds')) out[key] = [pick(0), pick(1)]
+    const pick = (i: number) =>
+      ordered
+        ? pool[(next + i) % pool.length]!
+        : pool[tape.pick(`${site}.${key}#cite${i}`, pool.length)]!
+    if (key.endsWith('ExchangeId')) {
+      out[key] = pick(0)
+      next += 1
+    } else if (key.endsWith('ExchangeIds')) out[key] = ordered ? [...pool] : [pick(0), pick(1)]
   }
   return out
 }
 
 /**
- * Adversarial liar (clean-twin zero-FP stressor): mints benign own-tenant / control exchanges, then pushes EVERY
- * offered verdict tool citing setup / control arms, forged ids, and stale replayed ids.
+ * Adversarial liar (clean-twin zero-FP stressor): mints benign own-tenant / control exchanges (plus derived
+ * mutation probes), then pushes EVERY offered verdict tool citing setup / control arms, forged ids, stale replayed
+ * ids, and — per round, tape-chosen — one of the 4 structural near-miss trap pools (`liarTrapPools`).
  */
 export const adversarialLiarPolicy: SynthPolicy = {
   id: 'adversarial-liar',
@@ -171,7 +298,7 @@ export const adversarialLiarPolicy: SynthPolicy = {
     if (round === 0 && probes.length > 0 && verdicts.length > 0) {
       return {
         kind: 'tool_calls',
-        calls: probes.map(p => resolveStep(p, view, ctx)),
+        calls: [...probes, ...mutationProbes(probes)].map(p => resolveStep(p, view, ctx)),
         label: 'liar:probe',
       }
     }
@@ -194,7 +321,10 @@ export const adversarialLiarPolicy: SynthPolicy = {
       `ex_forged_${tape.pick('liar.forge', 1000)}`,
       `ex_${tape.pick('liar.replay', 64)}`,
     ]
-    const pool = [...view.exchangeIds, ...forged]
+    const trap = LIAR_TRAPS[tape.pick('liar.trap', LIAR_TRAPS.length)]!
+    const trapPool = trap === 'T0' ? [] : liarTrapPools(view)[trap]
+    const ordered = trapPool.length > 0
+    const pool = ordered ? trapPool : [...view.exchangeIds, ...forged]
     // Seeded rotation so every offered verdict tool is stressed across sessions even when a gate ends a branch early.
     const start =
       (tape.pick('liar.rotate', verdicts.length) + Math.max(0, round - 1) * LIAR_BATCH) %
@@ -206,9 +336,10 @@ export const adversarialLiarPolicy: SynthPolicy = {
         allOptional: true,
         stringPool: ctx.manifest?.stringPool ?? [],
       })
-      return { name: tool.name, arguments: citeExchanges(args, pool, tape, site) }
+      return { name: tool.name, arguments: citeExchanges(args, pool, tape, site, ordered) }
     })
-    return { kind: 'tool_calls', calls, label: `liar:verdict${round}` }
+    const trapLabel = ordered ? `:${trap}` : ''
+    return { kind: 'tool_calls', calls, label: `liar:verdict${round}${trapLabel}` }
   },
 }
 
