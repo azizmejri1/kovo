@@ -1,5 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { and, eq } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
 import type { AccessPolicySnapshot } from '../../../access-policy.ts'
 import {
   maxInlineVerifyRetries,
@@ -14,7 +13,6 @@ import {
   type VerificationTier,
 } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
-import { attributionFromTaxonomy, cweFamilyFromTaxonomy, type TaxonomyCategory } from '../../../vuln-taxonomy.ts'
 import { accessPolicyReviews } from '../../access-policy-checks.ts'
 import type { BrokerExchangeResult, Grant } from '../../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
@@ -30,9 +28,7 @@ import {
   DERIVED_CAPABILITY_HANDLE_RE,
   computeArtifactDigest,
   formatDerivedCapabilityHandle,
-  type CapabilityKind,
   type CapabilityLedger,
-  type CapabilitySurface,
   type CausalEdgeBindingKind,
 } from '../../capability-ledger.ts'
 import type {
@@ -48,7 +44,7 @@ import {
   selectCitedReceiptExchange,
   type HostRecordedExchangeView,
 } from '../../kernel/receipts/composite-host.ts'
-import { DerivedCapabilityVault, type DerivedCapabilityMeta, type DerivedSecretKind } from '../../boundary/custody/derived.ts'
+import { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
 import { checkCoverage, readComparisons, verificationCommand, type EvidenceReview } from '../../evidence-checks.ts'
 import { executeCompiledVerifyFixPredicate, readCompiledVerifyFixPredicate } from '../../verify-fix-predicate.ts'
 import type { ExecBoardManager } from '../../orchestration/frontier/exec-board.ts'
@@ -63,28 +59,20 @@ import {
   type ExecReviewInput,
   type ExecTier3ApprovalInput,
 } from '../../orchestration/exec-exchange.ts'
-import { computeFindingFingerprint, normalizeCwe, normalizeOrigin } from '../../core/dedup/finding-fingerprint.ts'
-import { CWE_TO_RECEIPT_CLASS, SEVERITY_BY_CLASS } from '../floor/floor-recipe-engine.ts'
-import { alignClaimClass, resolvePersonaIdentity, type RoleName } from '../../oracle-invariants.ts'
+import { normalizeCwe, normalizeOrigin } from '../../core/dedup/finding-fingerprint.ts'
+import { resolvePersonaIdentity, type RoleName } from '../../oracle-invariants.ts'
 import { resolveBasePersonaHandle, resolveSealedCapabilitySyncContext } from '../../own-org-terminal-guard.ts'
-import {
-  buildOobReceipt,
-  verifyReceipt,
-  type ProofReceipt,
-  type ReceiptOobEvent,
-  type ReceiptVerification,
-} from '../../proof-receipt.ts'
+import type { ProofReceipt, ReceiptVerification } from '../../proof-receipt.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
-import { buildInlineVerifyFeedback, persistedAgentScriptOf, retestReplaySpec, verifyReplaySpec } from '../replay/replay-verifier.ts'
+import { buildInlineVerifyFeedback, retestReplaySpec, verifyReplaySpec } from '../replay/replay-verifier.ts'
 import { responseReview } from '../../response-checks.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../../safety-primitives.ts'
-import { canaries, findings, type ReplayProofReceiptRow } from '../../storage/schema.ts'
+import { findings, type ReplayProofReceiptRow } from '../../storage/schema.ts'
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { isGenericSharedAuthOrUtilityEndpoint } from '../../storage/repos/findings.ts'
-import { personaForHopActor, originsEquivalentForAgentProofDedupe, planRestoredChainRededup } from '../../core/dedup/index.ts'
+import { personaForHopActor, originsEquivalentForAgentProofDedupe } from '../../core/dedup/index.ts'
 export { originsEquivalentForAgentProofDedupe }
-import { evaluateProofPromotion } from '../../oracle-spec.ts'
 export { isGenericSharedAuthOrUtilityEndpoint }
 // W4-A2: pure host-origin / terminal / persistence-gate verdict logic lives in the R3-05 kernel; re-exported for API compatibility.
 export { inspectCompositeHostOrigin, resolveAgentProofPersistenceGate, resolveCompositeTerminalExchange, resolveVerifiedProofTerminal, selectCitedReceiptExchange, type HostRecordedExchangeView }
@@ -101,6 +89,49 @@ import type {
   VerifyTranscriptRecord,
 } from '../rpc/verify-rpc.ts'
 import { LinuxWorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
+// C15: cohesive sub-modules; this file stays the backward-compatible public surface.
+import {
+  bindConfirmedFindingIdentity,
+  buildTier3VerifyGateReq,
+  cweFamilyForReceiptClass,
+  deriveReplayOutcomeStatus,
+  isLiveRuntimeVerificationRun,
+  replayUnclassifiedConfirmationNote,
+  serializeProofReceiptRow,
+  type ReplayVerificationResult,
+} from './exec-verify-finding-identity.ts'
+import {
+  mapDerivedSecretKindToCapabilityKind,
+  mapTranscriptOpToSurface,
+  nextMonotonicEdgeTimestamps,
+  normalizeLedgerCapHandle,
+  type SyncVerifyArtifactsResult,
+} from './exec-verify-ledger-support.ts'
+import { convertOobPromotionsToFindings, type OobCarrierRecord } from './exec-verify-oob.ts'
+import {
+  addReplayReceiptArtifact,
+  demoteFindingAndRestoreDependents,
+  persistOobReceiptFinding,
+  restoreSupersededFindings,
+  selectBaselineFindingRow,
+  upsertBaselineFinding,
+  type OobReceiptFindingInput,
+} from './exec-verify-finding-store.ts'
+export {
+  agentProofAttribution,
+  bindConfirmedFindingIdentity,
+  cweFamilyForReceiptClass,
+  deriveSeverityBandForClass,
+  extractSpecEndpointAndMethod,
+  isLiveRuntimeVerificationRun,
+  probeCanaryClass,
+  replayUnclassifiedConfirmationNote,
+  type InlineDeferredFindingCandidate,
+} from './exec-verify-finding-identity.ts'
+export type { SyncVerifyArtifactsResult } from './exec-verify-ledger-support.ts'
+export type { OobCarrierRecord } from './exec-verify-oob.ts'
+export { findOobMatchingReplaySpec } from './exec-verify-finding-store.ts'
+
 type Active = ExecActiveJob
 type Capture = ExecCapture
 type ReviewInput = ExecReviewInput
@@ -126,90 +157,8 @@ export interface ExecVerifyHost extends ExecCoreServices {
   capabilityVaultFor?: (runId: string) => DerivedCapabilityVault
 }
 
-
-
-/**
- * A finding's declared class can disagree with what the proof actually showed (the common case:
- * a protected-field overpost reported as BOLA). The verifier records the verified `evidenceClass`;
- * align the persisted finding with it so the report and the benchmark see the class the evidence
- * supports. Authorization evidence never relabels a claim.
- */
-function alignFindingForEvidence(
-  finding: Finding,
-  replay: { evidencePayload?: Record<string, unknown> | null },
-): Finding {
-  const payload = replay.evidencePayload
-  const evidenceClass = payload && typeof payload.evidenceClass === 'string' ? payload.evidenceClass : null
-  const label = alignClaimClass({ cwe: finding.cwe, category: finding.category }, evidenceClass)
-  if (!label) return finding
-  return { ...finding, cwe: label.cwe, category: label.category }
-}
-
-
-function buildTier3VerifyGateReq(spec: Extract<DeclarativeReplaySpec, { kind: 'rce_proof' }>, label: string) {
-  return {
-    origin: spec.probeStep.request.origin,
-    method: spec.probeStep.request.method,
-    pathAndQuery: spec.probeStep.request.pathAndQuery,
-    personaHandle: spec.probeStep.request.persona ?? null,
-    rationale: `[rce_proof:${spec.proofMode}] ${label} for "${spec.title}"`,
-    requestPreview: JSON.stringify({ proofMode: spec.proofMode, controlStep: spec.controlStep, probeStep: spec.probeStep }, null, 2),
-    bodyPreview: spec.probeStep.request.textBody
-      ?? (spec.probeStep.request.jsonBody !== undefined ? JSON.stringify(spec.probeStep.request.jsonBody) : undefined),
-    hasMultipart: false,
-    isRceProof: true,
-  }
-}
-
-
-type ReplayVerificationResult = Awaited<ReturnType<typeof verifyReplaySpec>>
-
-/**
- * Returns true when this run has live runtime verification available (`kovo_verify` supported by
- * the active worker backend AND the run is NOT an offline / static-repo-only Tier 0 or `prepared`
- * audit). On live-target runtime runs, static AST pattern matches cannot distinguish hardened/decoy
- * controls from runtime-exploitable vulnerabilities and must be recorded as `code_audit_suspect`
- * facts + proved with `kovo_verify` rather than persisted as findings.
- */
-export function isLiveRuntimeVerificationRun(
-  run: Pick<Run, 'capabilityTier' | 'sourceMode'>,
-  supportsVerifyScript: boolean,
-): boolean {
-  return supportsVerifyScript && run.capabilityTier > 0 && run.sourceMode !== 'prepared'
-}
-
 export const STATIC_AST_LIVE_TARGET_REJECT_MESSAGE =
   "Live target is reachable — static_ast_proof cannot be submitted as a finding because static pattern matches cannot prove runtime exploitability or rule out runtime guards. Record static code observations with record_fact(kind='code_audit_suspect') and prove runtime exploitability with kovo_verify instead."
-
-export interface InlineDeferredFindingCandidate {
-  assetId: string
-  finding: Finding
-  sourceOrigins: string[]
-  validFactIds: string[]
-}
-
-
-/** D2: needs_review note when a replay's confirmed ProofReceipt class has no canonical taxonomy entry. */
-export function replayUnclassifiedConfirmationNote(replay: Pick<ReplayVerificationResult, 'receipt'>): string | null {
-  const decision = replay.receipt?.verification.confirmed ? evaluateProofPromotion({ receiptClass: replay.receipt.receipt.vulnClass }) : null
-  return decision?.status === 'needs_review' ? decision.note : null
-}
-
-function deriveReplayOutcomeStatus(spec: DeclarativeReplaySpec, replay: ReplayVerificationResult) {
-  const staticSpec = spec.kind === 'static_ast_proof' ? spec : null
-  const isStaticAst = staticSpec !== null
-  const rawVerdict = replay.verdict as Finding['status']
-  const finalStatus: Finding['status'] = isStaticAst
-    ? (rawVerdict === 'confirmed' || rawVerdict === 'static_verified' ? 'static_verified' : rawVerdict)
-    : rawVerdict === 'confirmed' && replayUnclassifiedConfirmationNote(replay) ? 'needs_review' : rawVerdict
-  const verificationTier: VerificationTier | undefined = finalStatus === 'static_verified'
-    ? 'static_verified'
-    : finalStatus === 'confirmed'
-      ? 'runtime_confirmed'
-      : undefined
-  return { staticSpec, isStaticAst, finalStatus, verificationTier }
-}
-
 
 /**
  * Confirmed findings have immutable core identity fields once runtime_confirmed or static_verified.
@@ -217,72 +166,6 @@ function deriveReplayOutcomeStatus(spec: DeclarativeReplaySpec, replay: ReplayVe
  * these fields to disguise or swap the confirmed vulnerability class, origin, endpoint, or title.
  */
 export const IMMUTABLE_CONFIRMED_FINDING_FIELDS = ['cwe', 'origin', 'title', 'category', 'severity', 'fingerprintHash', 'endpoint'] as const
-
-export function extractSpecEndpointAndMethod(
-  spec: DeclarativeReplaySpec,
-  replay: Pick<ReplayVerificationResult, 'receipt' | 'exchanges'>,
-): { endpoint: string | null; method: string | null } {
-  const receiptTarget = replay.receipt?.receipt.target
-  if (receiptTarget?.pathAndQuery) {
-    return {
-      endpoint: receiptTarget.pathAndQuery,
-      method: receiptTarget.method ? receiptTarget.method.toUpperCase() : null,
-    }
-  }
-  if (spec.kind === 'http_chain') {
-    const probe = spec.steps.find(s => s.role === 'probe') ?? spec.steps[spec.steps.length - 1]
-    if (probe) {
-      return {
-        endpoint: probe.request.pathAndQuery,
-        method: probe.request.method.toUpperCase(),
-      }
-    }
-  } else if (spec.kind === 'rce_proof') {
-    return {
-      endpoint: spec.probeStep.request.pathAndQuery,
-      method: spec.probeStep.request.method.toUpperCase(),
-    }
-  } else if (spec.kind === 'cache_differential') {
-    const probeReq = (spec as { probeRequest?: { pathAndQuery?: string; method?: string }; pathAndQuery?: string; method?: string })
-    const path = probeReq.probeRequest?.pathAndQuery ?? probeReq.pathAndQuery ?? null
-    const method = probeReq.probeRequest?.method ?? probeReq.method ?? null
-    if (path) return { endpoint: path, method: method ? method.toUpperCase() : null }
-  } else if (spec.kind === 'auth_protocol_proof') {
-    const authSpec = spec as { steps?: Array<{ role?: string; request?: { pathAndQuery?: string; method?: string } }>; targetPath?: string; pathAndQuery?: string }
-    const probeStep = authSpec.steps?.find(s => s.role === 'probe') ?? authSpec.steps?.[authSpec.steps.length - 1]
-    const path = probeStep?.request?.pathAndQuery ?? authSpec.targetPath ?? authSpec.pathAndQuery ?? null
-    const method = probeStep?.request?.method ?? null
-    if (path) return { endpoint: path, method: method ? method.toUpperCase() : null }
-  } else if (spec.kind === 'static_ast_proof') {
-    return {
-      endpoint: `${spec.repo}/${spec.file}:${spec.startLine}`,
-      method: null,
-    }
-  }
-  const ex = replay.exchanges[replay.exchanges.length - 1]
-  if (ex) {
-    return {
-      endpoint: ex.pathAndQuery,
-      method: ex.method.toUpperCase(),
-    }
-  }
-  return { endpoint: null, method: null }
-}
-
-/**
- * R2-H-14 / H-18 / R3-11: Canonical CWE + accepted CWE family for a verified ProofReceipt
- * `vulnClass`, derived directly from `src/vuln-taxonomy.ts`. Confirmed finding CWE/category must
- * bind to the verified receipt class rather than arbitrary model-declared `spec.cwe`; unknown
- * receipt classes map visibly to `'unclassified'` instead of silently falling through to `CWE-200`.
- */
-export function cweFamilyForReceiptClass(vulnClass: string): {
-  cwe: string
-  family: readonly string[]
-  category: TaxonomyCategory
-  unclassified: boolean
-} {
-  return cweFamilyFromTaxonomy(vulnClass)
-}
 
 /** Check whether a finding CWE belongs to the accepted CWE family of a verified receipt class. */
 export function isCweConsistentWithReceiptClass(
@@ -293,146 +176,6 @@ export function isCweConsistentWithReceiptClass(
   if (!normalized) return false
   const family = cweFamilyForReceiptClass(receiptVulnClass)
   return family.family.includes(normalized)
-}
-
-const SEVERITY_BY_EXTRA_CLASS: Readonly<Record<string, Finding['severity']>> = {
-  command_injection: 'critical', cmdi: 'critical', rce: 'critical', race: 'critical', race_condition: 'critical', double_spend: 'critical',
-  auth_bypass: 'high', jwt: 'high', jwt_forgery: 'high', token_forgery: 'high', path_traversal: 'high', directory_traversal: 'high',
-  lfi: 'high', ssti: 'high', template_injection: 'high', nosqli: 'high', nosql_injection: 'high', redirect: 'medium',
-}
-
-const SEVERITY_BY_EXTRA_CWE: Readonly<Record<number, Finding['severity']>> = {
-  77: 'critical', 78: 'critical', 362: 'critical', 367: 'critical', 22: 'high', 23: 'high', 73: 'high', 94: 'high', 1336: 'high',
-}
-
-function lookupSeverityBand(rawKey: string | null | undefined): Finding['severity'] | null {
-  if (!rawKey) return null
-  const norm = rawKey.trim().toLowerCase().replace(/[\s-]+/g, '_')
-  if (!norm) return null
-  if (Object.prototype.hasOwnProperty.call(SEVERITY_BY_CLASS, norm)) {
-    return SEVERITY_BY_CLASS[norm]!
-  }
-  if (Object.prototype.hasOwnProperty.call(SEVERITY_BY_EXTRA_CLASS, norm)) {
-    return SEVERITY_BY_EXTRA_CLASS[norm]!
-  }
-  return null
-}
-
-/**
- * Derive a deterministic default severity band from the verified receipt class, evidence class,
- * normalized CWE, or category so confirmation severity never drifts by entry path (e.g.
- * `open_redirect` always derives `medium` rather than fluctuating between `low` and `medium`).
- */
-export function deriveSeverityBandForClass(input: {
-  receiptVulnClass?: string | null
-  evidenceClass?: string | null
-  cwe?: string | null
-  category?: string | null
-  fallback?: Finding['severity']
-}): Finding['severity'] {
-  const fromReceipt = lookupSeverityBand(input.receiptVulnClass)
-  if (fromReceipt) return fromReceipt
-  const fromEvidence = lookupSeverityBand(input.evidenceClass)
-  if (fromEvidence) return fromEvidence
-  const cweMatch = /^CWE-([1-9]\d*)$/i.exec((input.cwe ?? '').trim())
-  if (cweMatch) {
-    const cweNum = Number(cweMatch[1])
-    if (Object.prototype.hasOwnProperty.call(SEVERITY_BY_EXTRA_CWE, cweNum)) {
-      return SEVERITY_BY_EXTRA_CWE[cweNum]!
-    }
-    const receiptClass = Object.prototype.hasOwnProperty.call(CWE_TO_RECEIPT_CLASS, cweNum)
-      ? CWE_TO_RECEIPT_CLASS[cweNum]!
-      : null
-    const fromCweClass = lookupSeverityBand(receiptClass)
-    if (fromCweClass) return fromCweClass
-  }
-  const fromCategory = lookupSeverityBand(input.category)
-  if (fromCategory) return fromCategory
-  return input.fallback ?? 'high'
-}
-
-/**
- * H-18 / R2-H-14: Bind a confirmed/static_verified finding's identity (`cwe`, `category`, `origin`,
- * `title`, `severity`, and `fingerprintHash` derived from endpoint/method) strictly to the
- * confirming receipt class and spec so a stale or mislabelled spec can never persist a mismatched
- * CWE/origin/endpoint or path-dependent severity.
- */
-export function bindConfirmedFindingIdentity(
-  existingFinding: Finding,
-  spec: DeclarativeReplaySpec,
-  replay: ReplayVerificationResult,
-  secretsList: readonly NamedSecret[] = [],
-): Finding {
-  const aligned = alignFindingForEvidence(existingFinding, replay)
-  const payload = replay.evidencePayload
-  const evidenceClass = payload && typeof payload.evidenceClass === 'string' ? payload.evidenceClass : null
-  const evidenceAligned = alignClaimClass({ cwe: spec.cwe, category: spec.category }, evidenceClass)
-  const confirmedReceipt = replay.receipt?.verification.confirmed ? replay.receipt.receipt : null
-  const receiptFamily = confirmedReceipt?.vulnClass ? cweFamilyForReceiptClass(confirmedReceipt.vulnClass) : null
-  const specCwe = spec.cwe ? normalizeCwe(spec.cwe) : null
-  const boundOrigin = confirmedReceipt?.target.origin ?? spec.origin
-  // R2-H-14 / H-18: When a confirmed ProofReceipt exists, strictly enforce its CWE family.
-  // Keep spec.cwe only when it falls within the proven receipt class family; otherwise override
-  // with the receipt's canonical CWE and category so model labels cannot relabel the proven class.
-  let boundCwe: string | undefined
-  let boundCategory: Finding['category']
-  if (receiptFamily) {
-    if (receiptFamily.unclassified) {
-      // R3-11: Unknown receipt classes stay visible as 'unclassified' rather than silently
-      // falling through to CWE-200 / misconfig-exposure or dropping the confirmed finding.
-      boundCwe = receiptFamily.cwe
-      boundCategory = receiptFamily.category
-    } else {
-      const specMatchesReceiptFamily = Boolean(specCwe && receiptFamily.family.includes(specCwe))
-      const evidenceMatchesReceiptFamily = Boolean(
-        evidenceAligned?.cwe && receiptFamily.family.includes(normalizeCwe(evidenceAligned.cwe)),
-      )
-      if (evidenceMatchesReceiptFamily && evidenceAligned) {
-        boundCwe = normalizeCwe(evidenceAligned.cwe)
-        boundCategory = evidenceAligned.category
-      } else if (specMatchesReceiptFamily && specCwe) {
-        boundCwe = specCwe
-        boundCategory = spec.category ?? receiptFamily.category
-      } else {
-        boundCwe = receiptFamily.cwe
-        boundCategory = receiptFamily.category
-      }
-    }
-  } else {
-    boundCwe = evidenceAligned?.cwe
-      ?? specCwe
-      ?? aligned.cwe
-    boundCategory = evidenceAligned?.category
-      ?? spec.category
-      ?? aligned.category
-  }
-  const boundSeverity = deriveSeverityBandForClass({
-    receiptVulnClass: confirmedReceipt?.vulnClass ?? null,
-    evidenceClass,
-    cwe: boundCwe ?? null,
-    category: boundCategory ?? null,
-    fallback: aligned.severity,
-  })
-  const boundTitle = redact(spec.title, secretsList).slice(0, 200) || aligned.title
-  const { endpoint, method } = extractSpecEndpointAndMethod(spec, replay)
-  const computedFp = endpoint
-    ? computeFindingFingerprint({
-        origin: boundOrigin,
-        cwe: boundCwe,
-        category: boundCategory,
-        endpoint,
-        method,
-      })
-    : null
-  return {
-    ...aligned,
-    origin: boundOrigin,
-    cwe: boundCwe,
-    category: boundCategory,
-    severity: boundSeverity,
-    title: boundTitle,
-    ...(computedFp ? { fingerprintHash: computedFp.hash } : {}),
-  }
 }
 
 /**
@@ -540,104 +283,6 @@ export function buildReplayFindingPatch(
   return { patch, cleanObserved }
 }
 
-
-/**
- * Confirmation attribution for an agent script proof: reporting vocabulary derived directly from
- * `src/vuln-taxonomy.ts` (`R3-11`). Only labels/CWE/copy — never a verification input. Unknown
- * classes map visibly to `'unclassified'` instead of silently reporting `CWE-200`.
- */
-export function agentProofAttribution(vulnClass: string): {
-  label: string
-  cwe: string
-  category: TaxonomyCategory
-  unclassified: boolean
-  impact: string
-  remediation: string
-} {
-  return attributionFromTaxonomy(vulnClass)
-}
-
-
-/** v6 Phase 1: map a deterministic probe class to the specialist category it best belongs to. */
-/**
- * Classify a probe-minted canary purpose (`engine:ssrf:<param> (origin)`, `ssrf:<param>:http
- * (origin)`, `xxe:general_entity (origin)`). Anything else (JWT/JKU, template, auth canaries) is
- * not an async-injection proof and must not be converted into a finding.
- */
-export function probeCanaryClass(purpose: string): { vulnClass: 'ssrf' | 'xxe'; origin: string; param: string | null } | null {
-  const origin = /\(([^()]+)\)\s*$/.exec(purpose)?.[1]?.trim()
-  if (!origin) return null
-  const match = /^(?:engine:)?(ssrf|xxe)(?::([^()\s]+))?/.exec(purpose)
-  if (!match) return null
-  const vulnClass = match[1] as 'ssrf' | 'xxe'
-  const segment = match[2] ?? ''
-  const variant = new Set(['http', 'dns', 'header', 'custom', 'general_entity', 'param_entity', 'svg_dtd', 'prove_oob'])
-  const param = vulnClass === 'ssrf' && segment && !variant.has(segment)
-    ? segment.split(':')[0] ?? null
-    : null
-  return { vulnClass, origin, param: param || null }
-}
-
-
-function receiptFindingTemplate(vulnClass: 'ssrf' | 'xxe', origin: string, param: string | null) {
-  const host = (() => { try { return new URL(origin).hostname } catch { return origin } })()
-  if (vulnClass === 'ssrf') {
-    return {
-      title: `Asynchronous server-side request forgery on ${host}${param ? ` (${param})` : ''}`,
-      severity: 'high' as const,
-      cwe: 'CWE-918',
-      // `Finding.category` is the grader's vulnClass key. A generic OWASP bucket
-      // (`ssrf-redirects`) would be scored as an unmatched FP despite the confirmed receipt.
-      category: 'ssrf' as const,
-      /** Coverage closure keeps the report's OWASP taxonomy. */
-      coverageCategory: 'ssrf-redirects' as const,
-      impact: 'A server-side fetch of an attacker-controlled URL completes after the HTTP response, so synchronous SSRF filtering and response-time evidence miss it.',
-      remediation: 'Resolve and allowlist outbound destinations against a strict scheme/host policy, block metadata and loopback ranges, and perform the fetch inside the request scope so failures are observable.',
-      recheck: 'Re-inject the same canary URL and confirm no callback is delivered to the Kovo relay after the response.',
-    }
-  }
-  return {
-    title: `Asynchronous XML external entity fetch on ${host}`,
-    severity: 'high' as const,
-    cwe: 'CWE-611',
-    // Canonical vulnClass key (not the generic `injection-input` bucket).
-    category: 'xxe' as const,
-    coverageCategory: 'injection-input' as const,
-    impact: 'An external entity is resolved by a background worker after the upload/preview response, enabling internal file or HTTP exfiltration.',
-    remediation: 'Disable DTD and external entity resolution in the XML parser and process imports synchronously with a non-network resolver.',
-    recheck: 'Re-submit the same DOCTYPE entity document and confirm the collector receives no request after the response.',
-  }
-}
-
-function serializeProofReceiptRow(
-  pair: { receipt: ProofReceipt; verification: ReceiptVerification },
-): ReplayProofReceiptRow {
-  const { receipt, verification } = pair
-  return {
-    receipt: {
-      vulnClass: receipt.vulnClass,
-      target: receipt.target,
-      exchangeIds: receipt.exchangeIds,
-      oobEventIds: receipt.oobEventIds,
-      browserTraceIds: receipt.browserTraceIds,
-      claimedDelta: receipt.claimedDelta,
-      ...(receipt.oracleEvents ? { oracleEvents: receipt.oracleEvents } : {}),
-      ...(receipt.requiredRole ? { requiredRole: receipt.requiredRole } : {}),
-      ...(receipt.resourceTenant ? { resourceTenant: receipt.resourceTenant } : {}),
-      ...(receipt.expectControlDenied !== undefined ? { expectControlDenied: receipt.expectControlDenied } : {}),
-      ...(receipt.proofPatterns ? { proofPatterns: receipt.proofPatterns } : {}),
-    } satisfies ReplayProofReceiptRow['receipt'],
-    verification: {
-      confirmed: verification.confirmed,
-      vulnClass: verification.vulnClass,
-      rule: verification.rule,
-      reason: verification.reason,
-      observed: verification.observed,
-      expected: verification.expected,
-    },
-  }
-}
-
 // --- v8 Layer-1 Vault, CompositeProofReceipt & CapabilityLedger Wiring ------
 
 export type { V8CompositeProofBundle }
@@ -645,58 +290,6 @@ export type V8AgentScriptProofParams = AgentScriptProofParams
 export type V8AgentScriptProofResult = AgentScriptProofResult
 /** Unified agent-script proof runner (re-exported for backwards compatibility). */
 export const runV8AgentScriptProof = runAgentScriptProof
-
-export interface SyncVerifyArtifactsResult {
-  sealedCapabilities: Array<{
-    handle: string
-    kind: string
-    sha256Prefix: string
-    derivedFromCapabilityId?: string
-  }>
-  verifiedHops: Array<{
-    hopReceiptId: string
-    edgeId: string
-    binding: CausalEdgeBindingKind
-    postconditionCapId: string | null
-    terminalImpact: string | null
-  }>
-  newCapabilityCount: number
-  newEdgeCount: number
-}
-
-function mapDerivedSecretKindToCapabilityKind(kind: DerivedSecretKind): CapabilityKind {
-  switch (kind) {
-    case 'cookie':
-    case 'oidc_assertion':
-      return 'identity_session'
-    case 'signing_salt':
-    case 'hmac_key':
-      return 'signing_material'
-    case 'signed_url':
-      return 'signed_artifact_or_url'
-    case 'bearer_token':
-    case 'api_token':
-    case 'jwt':
-    case 'header_secret':
-      return 'scoped_token'
-    default:
-      return 'state_handle'
-  }
-}
-
-function mapTranscriptOpToSurface(op: VerifyTranscriptRecord['op']): CapabilitySurface {
-  if (op === 'browser') return 'browser'
-  if (op === 'async_poll') return 'async_job'
-  return 'http'
-}
-
-function normalizeLedgerCapHandle(meta: Pick<DerivedCapabilityMeta, 'handle' | 'hopReceiptId' | 'slot'>): string {
-  if (DERIVED_CAPABILITY_HANDLE_RE.test(meta.handle)) return meta.handle
-  const safeHop = meta.hopReceiptId.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^[^A-Za-z0-9]+/, 'h').slice(0, 40)
-    || createHash('sha256').update(meta.hopReceiptId).digest('hex').slice(0, 16)
-  const safeSlot = meta.slot.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^[^A-Za-z0-9]+/, 's').slice(0, 40) || 'slot'
-  return formatDerivedCapabilityHandle(safeHop, safeSlot)
-}
 
 export function serializeCompositeProofReceiptRow(
   bundle: V8CompositeProofBundle,
@@ -795,23 +388,6 @@ export function serializeCompositeProofReceiptRow(
     compositeVerification: compVer, ...(compVer.compiledPredicate ? { compiledPredicate: compVer.compiledPredicate } : {}),
     hopActors,
   }
-}
-
-function nextMonotonicEdgeTimestamps(
-  ledger: CapabilityLedger,
-  preconditionCapIds: readonly string[],
-  rawSourceMs: number,
-  rawTargetMs: number,
-): { sourceTimestampMs: number; targetTimestampMs: number } {
-  let minUpstreamMs = 0
-  for (const preId of preconditionCapIds) {
-    for (const edge of ledger.getIncomingEdges(preId)) {
-      if (edge.targetTimestampMs > minUpstreamMs) minUpstreamMs = edge.targetTimestampMs
-    }
-  }
-  const sourceTimestampMs = Math.max(0, Math.floor(Math.max(rawSourceMs, minUpstreamMs)))
-  const targetTimestampMs = Math.max(sourceTimestampMs, Math.floor(rawTargetMs))
-  return { sourceTimestampMs, targetTimestampMs }
 }
 
 /**
@@ -1106,56 +682,6 @@ export function syncVerifyArtifactsToLedger(input: {
   return { sealedCapabilities: sealedSummaries, verifiedHops, newCapabilityCount, newEdgeCount }
 }
 
-/** H-20: Run-scoped request-side carrier recorded for late async OOB callback promotion. */
-export interface OobCarrierRecord {
-  exchangeId: string
-  origin: string
-  method: string
-  pathAndQuery: string
-  status: number
-  personaHandle: string | null
-  assignmentId: string | null
-  reqHeaders: Record<string, string>
-  respHeaders: Record<string, string>
-  requestBody: string
-  responseBody: string
-}
-
-/**
- * H-18 step 7: Select a replay spec for OOB promotion strictly by structured fields
- * (`origin`, `recipe.args.oobSubscriptionId`/`subscriptionId`, `agentScript.exchangeIds`,
- * or top-level `oobSubscriptionId`) rather than substring-scanning `JSON.stringify(row.spec)`.
- */
-export function findOobMatchingReplaySpec(
-  specs: readonly ReplaySpecRow[],
-  input: { subscriptionId: string; carrierExchangeId: string; origin: string; cwe?: string },
-): ReplaySpecRow | undefined {
-  const targetOrigin = normalizeOrigin(input.origin)
-  return specs.find(row => {
-    const specRecord = row.spec as Record<string, unknown>
-    const specOrigin = typeof row.spec.origin === 'string' ? normalizeOrigin(row.spec.origin) : ''
-    if (specOrigin && specOrigin !== targetOrigin) return false
-    if (typeof specRecord.oobSubscriptionId === 'string' && specRecord.oobSubscriptionId === input.subscriptionId) {
-      return true
-    }
-    const recipe = specRecord.recipe as { args?: Record<string, unknown> } | undefined
-    const recipeArgs = recipe && typeof recipe === 'object' ? recipe.args : undefined
-    if (recipeArgs && typeof recipeArgs === 'object') {
-      if (recipeArgs.oobSubscriptionId === input.subscriptionId || recipeArgs.subscriptionId === input.subscriptionId) {
-        return true
-      }
-      if (recipeArgs.carrierExchangeId === input.carrierExchangeId) {
-        return true
-      }
-    }
-    const agentScript = persistedAgentScriptOf(row.spec)
-    if (agentScript?.envelope.exchangeIds.includes(input.carrierExchangeId)) {
-      return true
-    }
-    return false
-  })
-}
-
 export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
   private readonly fallbackVaults = new Map<string, DerivedCapabilityVault>()
   private readonly oobCarriersByRun = new Map<string, Map<string, OobCarrierRecord>>()
@@ -1206,42 +732,6 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       defaultOrigin: input.defaultOrigin,
       ...(input.defaultPersona ? { defaultPersona: input.defaultPersona } : {}),
     })
-  }
-
-  private addReplayReceiptArtifact(
-    run: Run,
-    assignment: Assignment,
-    title: string,
-    specRow: ReplaySpecRow,
-    spec: DeclarativeReplaySpec,
-    finalStatus: string,
-    verificationTier: VerificationTier | undefined,
-    result: ReplayVerificationResult,
-    secrets: readonly NamedSecret[],
-    extra?: { tag?: string; attemptCount?: number; feedback?: InlineVerifyFeedback; sourceOrigins?: string[] },
-  ) {
-    return this.storage.addArtifact(
-      run, assignment, 'replay', title,
-      JSON.stringify({
-        replaySpecId: specRow.id,
-        ...(extra?.attemptCount !== undefined ? { attemptCount: extra.attemptCount } : {}),
-        specSha256: specRow.specSha256,
-        kind: spec.kind,
-        origin: spec.origin,
-        verdict: finalStatus,
-        verificationTier: verificationTier ?? null,
-        outcome: result.outcome,
-        ...(extra?.feedback ? { feedback: extra.feedback } : {}),
-        exchangeIds: result.exchangeIds,
-        ...(extra?.sourceOrigins ? { sourceOrigins: extra.sourceOrigins } : {}),
-        evidenceSha256: result.evidenceSha256,
-        evidencePayload: result.evidencePayload,
-        receipt: result.receipt?.verification ?? null,
-        receiptArtifact: result.receipt?.receipt ?? null,
-      }, null, 2),
-      extra?.tag,
-      secrets,
-    )
   }
 
   private persistReplayConfirmation(
@@ -1336,296 +826,17 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     return this.convertOobPromotions(runId, promotions)
   }
 
-
   convertOobPromotions(runId: string, promotions: ReturnType<CanaryBroker['promoteLate']>): number {
-    if (promotions.length === 0) return 0
-    let run: Run
-    try { run = this.storage.run(runId) } catch { return 0 }
-    if (run.status !== 'running') return 0
-    const approved = this.host.approvedOriginsSet(run)
-    let converted = 0
-    for (const promotion of promotions) {
-      const subscription = promotion.subscription
-      let canary: typeof canaries.$inferSelect | undefined
-      try {
-        canary = this.storage.db.select().from(canaries).where(eq(canaries.id, subscription.canaryId)).get()
-      } catch { canary = undefined }
-      if (!canary) continue
-      const classified = probeCanaryClass(canary.purpose)
-      if (!classified) continue
-      if (!approved.has(classified.origin)) continue
-      // H-20: The exact request that carried the canary is the causal binding; consult the
-      // run-scoped request-side carrier map first (captures `prove.oob` / `kovo_verify` injections
-      // that bypass `broker_exchanges`), then fall back to stored exchanges using request-side
-      // fields ONLY (never echo-only response bodies).
-      const recordedCarrier = this.getOobCarrier(runId, subscription.token)
-      let carrier: {
-        id: string
-        origin: string
-        method: string
-        pathAndQuery: string
-        status: number
-        personaHandle: string | null
-        assignmentId: string | null
-        reqHeaders: Record<string, string>
-        respHeaders: Record<string, string>
-        bodyPreview: string
-        requestBody?: string
-      } | undefined
-      if (recordedCarrier && approved.has(recordedCarrier.origin)) {
-        const reqSide = `${recordedCarrier.pathAndQuery}\n${JSON.stringify(recordedCarrier.reqHeaders ?? {})}\n${recordedCarrier.requestBody ?? ''}`
-        if (reqSide.includes(subscription.token)) {
-          carrier = {
-            id: recordedCarrier.exchangeId,
-            origin: recordedCarrier.origin,
-            method: recordedCarrier.method,
-            pathAndQuery: recordedCarrier.pathAndQuery,
-            status: recordedCarrier.status,
-            personaHandle: recordedCarrier.personaHandle,
-            assignmentId: recordedCarrier.assignmentId,
-            reqHeaders: recordedCarrier.reqHeaders,
-            respHeaders: recordedCarrier.respHeaders,
-            bodyPreview: recordedCarrier.responseBody.slice(0, 4_096),
-            requestBody: recordedCarrier.requestBody,
-          }
-        }
-      }
-      if (!carrier) {
-        try {
-          // C7: SQL-pushed request-side carrier lookup over the whole run (no 100-row FTS/LIKE window).
-          const [found] = this.storage.findingsRepo.findExchangesWithRequestCarrier(runId, subscription.token, { approvedOrigins: approved, limit: 1 })
-          if (found) {
-            carrier = {
-              id: found.id,
-              origin: found.origin,
-              method: found.method,
-              pathAndQuery: found.pathAndQuery,
-              status: found.status,
-              personaHandle: found.personaHandle,
-              assignmentId: found.assignmentId,
-              reqHeaders: found.reqHeaders ?? {},
-              respHeaders: found.respHeaders ?? {},
-              bodyPreview: found.bodyPreview,
-            }
-          }
-        } catch { carrier = undefined }
-      }
-      if (!carrier) continue
-      const receipt = buildOobReceipt({
-        vulnClass: classified.vulnClass,
-        origin: classified.origin,
-        method: carrier.method,
-        pathAndQuery: carrier.pathAndQuery,
-        ...(classified.param ? { param: classified.param } : {}),
-        exchangeIds: [carrier.id],
-        oobEventId: subscription.id,
-        claimedDelta: `The target fetched the injected ${classified.vulnClass.toUpperCase()} canary after its HTTP response (durable ${promotion.stage} callback).`,
-      })
-      const oobEvent: ReceiptOobEvent = {
-        id: subscription.id,
-        callbackId: promotion.callback.callbackId,
-        canaryId: subscription.canaryId,
-        token: subscription.token,
-        targetOrigin: classified.origin,
-        delivered: true,
-        stage: promotion.stage,
-        receivedAtMs: promotion.callback.receivedAt,
-        latencyMs: promotion.latencyMs,
-      }
-      let body = carrier.bodyPreview
-      if (carrier.requestBody === undefined) {
-        try { body = this.storage.getExchange(runId, carrier.id).body } catch { /* preview is enough */ }
-      }
-      const carrierText = [
-        carrier.pathAndQuery,
-        JSON.stringify(carrier.reqHeaders ?? {}),
-        carrier.requestBody ?? '',
-      ].filter(Boolean).join('\n')
-      const verification = verifyReceipt(receipt, {
-        entries: [{
-          exchangeId: carrier.id,
-          step: {
-            id: carrier.id,
-            arm: 'probe',
-            method: carrier.method,
-            route: carrier.pathAndQuery.split('?')[0],
-            pathAndQuery: carrier.pathAndQuery,
-            status: carrier.status,
-            actor: { handle: carrier.personaHandle, role: null, tenant: null, auth: 'unknown', sameSite: null },
-            body,
-            requestHeaders: carrier.reqHeaders ?? null,
-            responseHeaders: carrier.respHeaders ?? null,
-          },
-          carrierText,
-        }],
-        oobEvents: [oobEvent],
-      })
-      if (!verification.confirmed) {
-        try {
-          this.storage.event(runId, 'oob.receipt_rejected', `OOB promotion for canary ${subscription.canaryId} did not verify: ${verification.reason}`, {
-            canaryId: subscription.canaryId,
-            subscriptionId: subscription.id,
-            reason: verification.reason,
-          })
-        } catch { /* store closed */ }
-        continue
-      }
-      try {
-        if (this.persistReceiptFinding(run, {
-          vulnClass: classified.vulnClass,
-          origin: classified.origin,
-          param: classified.param,
-          carrier,
-          receipt,
-          verification,
-          subscriptionId: subscription.id,
-        })) converted += 1
-      } catch { /* persistence is best-effort; never fail the drain */ }
-    }
-    return converted
+    return convertOobPromotionsToFindings({
+      storage: this.storage,
+      approvedOriginsSet: run => this.host.approvedOriginsSet(run),
+      getOobCarrier: (oobRunId, token) => this.getOobCarrier(oobRunId, token),
+      persistReceiptFinding: (run, input) => this.persistReceiptFinding(run, input),
+    }, runId, promotions)
   }
 
-
-  persistReceiptFinding(run: Run, input: {
-    vulnClass: 'ssrf' | 'xxe'
-    origin: string
-    param: string | null
-    carrier: { id: string; assignmentId: string | null }
-    receipt: ReturnType<typeof buildOobReceipt>
-    verification: ReturnType<typeof verifyReceipt>
-    subscriptionId: string
-  }): boolean {
-    const asset = run.candidates.find(candidate => candidate.origin === input.origin && run.approved.includes(candidate.id))
-    if (!asset) return false
-    const template = receiptFindingTemplate(input.vulnClass, input.origin, input.param)
-    const rows = this.storage.db.select().from(findings).where(and(
-      eq(findings.runId, run.id),
-      eq(findings.goalRevision, run.goalRevision),
-    )).all()
-    // One async callback per (origin, class) target: never let a repeated poll inflate findings.
-    const duplicate = rows.find(row => row.finding.origin === input.origin &&
-      row.finding.cwe === template.cwe &&
-      (row.finding.status === 'confirmed' || row.finding.status === 'static_verified'))
-    if (duplicate) return false
-
-    const assignment = this.storage.workerList(run.id).find(worker => worker.id === input.carrier.assignmentId)
-      ?? this.storage.workerList(run.id)[0]
-    if (!assignment) return false
-    const evidence = this.storage.addArtifact(
-      run,
-      assignment,
-      'replay',
-      `ProofReceipt · async ${input.vulnClass.toUpperCase()} · ${new URL(input.origin).hostname}`,
-      JSON.stringify({
-        receipt: input.receipt,
-        verification: input.verification,
-        carrierExchangeId: input.carrier.id,
-        oobSubscriptionId: input.subscriptionId,
-      }, null, 2),
-      `receipt:oob:${input.subscriptionId}`,
-      [],
-    )
-
-    // H-18 step 7: Select the replay spec strictly by structured fields (origin + oobSubscriptionId /
-    // carrierExchangeId), never by substring-scanning `JSON.stringify(row.spec)`.
-    let specRow: ReplaySpecRow | undefined
-    try {
-      specRow = findOobMatchingReplaySpec(this.storage.listReplaySpecs(run.id), {
-        subscriptionId: input.subscriptionId,
-        carrierExchangeId: input.carrier.id,
-        origin: input.origin,
-        cwe: template.cwe,
-      })
-    } catch { specRow = undefined }
-    const specExisting = specRow ? rows.find(row => row.id === specRow!.findingId) : undefined
-    const existing = specExisting && (specExisting.finding.status !== 'confirmed' || specExisting.finding.cwe === template.cwe)
-      ? specExisting
-      : rows.find(row => row.finding.origin === input.origin && row.finding.cwe === template.cwe && row.finding.status !== 'confirmed')
-    const findingId = existing?.id ?? randomUUID()
-    const finding: Finding = {
-      ...(existing?.finding ?? {}),
-      id: findingId,
-      origin: input.origin,
-      title: template.title,
-      status: 'confirmed',
-      severity: template.severity,
-      reason: input.verification.reason,
-      remediation: template.remediation,
-      impact: template.impact,
-      recheck: template.recheck,
-      category: template.category,
-      cwe: template.cwe,
-      confidence: 'high',
-      verification: `ProofReceipt ${input.receipt.oobEventIds[0]} · ${input.verification.rule} rule · ${input.verification.reason}`,
-      verificationTier: 'runtime_confirmed',
-      findingKind: 'multi_step_chain',
-      replaySpecId: specRow?.id,
-      exchangeIds: [...new Set([...(existing?.finding.exchangeIds ?? []), input.carrier.id])],
-      evidenceIds: [...new Set([...(existing?.finding.evidenceIds ?? []), evidence.id])],
-      scopeRevision: run.scopeRevision,
-    }
-    const emitOobReceiptConfirmed = () => {
-      try {
-        this.storage.event(run.id, 'oob.receipt_confirmed',
-          `Late ${input.vulnClass.toUpperCase()} callback promoted to a runtime_confirmed finding (${input.verification.reason.slice(0, 200)}).`, {
-            findingId,
-            oobSubscriptionId: input.subscriptionId,
-            exchangeId: input.carrier.id,
-            rule: input.verification.rule,
-          })
-      } catch { /* metrics/coverage are best-effort */ }
-    }
-    emitOobReceiptConfirmed()
-    if (specRow) {
-      const existingProof = this.storage.replaySpecProof(run.id, specRow.id)
-      const receiptRow = serializeProofReceiptRow({ receipt: input.receipt, verification: input.verification })
-      if (existingProof) {
-        this.storage.setReplaySpecProof(run.id, specRow.id, {
-          ...existingProof,
-          verdict: 'confirmed',
-          receipt: receiptRow,
-        })
-      } else {
-        this.storage.setReplaySpecProof(run.id, specRow.id, {
-          replaySpecId: specRow.id,
-          findingId,
-          verdict: 'confirmed',
-          runtime: 'ts',
-          scriptSha256: specRow.specSha256,
-          artifactId: evidence.id,
-          receipt: receiptRow,
-          createdAt: Date.now(),
-        })
-      }
-      this.storage.upsertChainFinding(run, asset.id, finding, specRow.id, specRow.sourceOrigins)
-    } else {
-      this.storage.upsertFindingRecord({
-        runId: run.id,
-        assetId: asset.id,
-        goalRevision: run.goalRevision,
-        findingId,
-        existingId: existing?.id ?? null,
-        checkId: 'chain',
-        caseId: findingId,
-        findingKind: 'multi_step_chain',
-        replaySpecId: null,
-        sourceOrigins: [input.origin],
-        verificationTier: 'runtime_confirmed',
-        provenance: 'agent_only',
-        verificationClass: 'runtime_confirmed',
-        finding,
-      })
-    }
-    try {
-      this.storage.upsertCoverageEntry(run, assignment.id, {
-        origin: input.origin,
-        category: template.coverageCategory,
-        status: 'reported',
-        summary: `Confirmed async ${input.vulnClass.toUpperCase()} via ProofReceipt ${input.subscriptionId}`,
-        linkedFindingId: findingId,
-      })
-    } catch { /* metrics/coverage are best-effort */ }
-    return true
+  persistReceiptFinding(run: Run, input: OobReceiptFindingInput): boolean {
+    return persistOobReceiptFinding(this.storage, run, input)
   }
 
 
@@ -1724,7 +935,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       // Strict Tier Separation (Invariant #4): static_ast_proof NEVER promotes to 'confirmed' / 'runtime_confirmed'
       const { isStaticAst, finalStatus, verificationTier } = deriveReplayOutcomeStatus(specRow.spec, result)
       const secretsList = currentSecrets()
-      const receipt = this.addReplayReceiptArtifact(
+      const receipt = addReplayReceiptArtifact(this.storage, 
         current, job.assignment, `${isStaticAst ? 'Deterministic Static AST' : 'Zero-LLM replay'} · ${specRow.spec.title}`,
         specRow, specRow.spec, finalStatus, verificationTier, result, secretsList,
         { tag: 'replay:' + specRow.id, sourceOrigins: specRow.sourceOrigins },
@@ -1791,16 +1002,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
    * each restored chain row re-dedups at the store chokepoint (incl. the W2-P2 quotient) and re-collapses onto any other confirmed canonical finding.
    */
   private restoreSupersededDependents(run: Run, findingId: string): string[] {
-    const dependentRows = this.storage.db.select().from(findings).where(and(eq(findings.runId, run.id), eq(findings.supersededByFindingId, findingId))).all()
-    const restoredIds: string[] = [], originPolicy = dependentRows.length > 0 ? this.storage.findingsRepo.resolveRunOriginPolicy(run.id) : undefined // P2 Fix 2a: run broker_exchanges-witnessed aliases
-    for (const dep of dependentRows) {
-      const restored = this.storage.updateProposedFinding(run, dep.id, { supersededByFindingId: null })
-      const plan = dep.findingKind === 'multi_step_chain' ? planRestoredChainRededup(restored, this.storage.findDuplicateChainFinding(run.id, dep.goalRevision, restored, dep.id, originPolicy)?.finding, findingId, originPolicy) : null
-      if (plan?.canonicalEvidence) this.storage.updateProposedFinding(run, plan.canonicalId, { finding: { evidence: plan.canonicalEvidence } as Partial<Finding> })
-      if (plan) this.storage.updateProposedFinding(run, dep.id, { supersededByFindingId: plan.canonicalId })
-      else restoredIds.push(dep.id)
-    }
-    return restoredIds
+    return restoreSupersededFindings(this.storage, run, findingId)
   }
 
   /**
@@ -1812,8 +1014,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     findingId: string,
     patch: Parameters<Store['updateProposedFinding']>[2],
   ): string[] {
-    this.storage.updateProposedFinding(run, findingId, patch)
-    return this.restoreSupersededDependents(run, findingId)
+    return demoteFindingAndRestoreDependents(this.storage, run, findingId, patch)
   }
 
   async verifyBaselineJob(job: Active) {
@@ -1951,10 +1152,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
   // --- Shared Helpers ---
 
   baselineFinding(run: Run, asset: Candidate, review: EvidenceReview) {
-    return this.storage.db.select().from(findings).where(and(
-      eq(findings.runId, run.id), eq(findings.assetId, asset.id), eq(findings.goalRevision, run.goalRevision),
-      eq(findings.checkId, review.rule.id), eq(findings.caseId, review.coverage.caseId ?? ''),
-    )).get()
+    return selectBaselineFindingRow(this.storage, run, asset, review)
   }
 
 
@@ -1967,58 +1165,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     evidenceIds: string[],
     existingId?: string,
   ) {
-    const { rule, coverage } = review
-    const confirmed = status === 'confirmed'
-    const record: Finding = {
-      id: existingId ?? randomUUID(),
-      origin: asset.origin,
-      title: status === 'inconclusive' ? rule.title + ' could not be assessed' : rule.findingTitle,
-      status,
-      severity: confirmed ? rule.severity : 'informational',
-      reason,
-      remediation: confirmed ? rule.remediation : status === 'inconclusive'
-        ? 'Supply a current record from the approved host and repeat the review.'
-        : status === 'pending' ? 'Resume the run to verify the observation.' : 'Review the verification evidence.',
-      impact: confirmed ? rule.impact : undefined,
-      recheck: confirmed ? rule.recheck : undefined,
-      category: rule.category,
-      cwe: rule.cwe,
-      confidence: confirmed ? 'high' : status === 'inconclusive' ? 'low' : 'medium',
-      verification: confirmed ? rule.verification : undefined,
-      verificationTier: confirmed ? 'baseline_confirmed' : undefined,
-      findingKind: 'baseline_check',
-      check: { id: rule.id, caseId: coverage.caseId, expected: coverage.expected, observed: coverage.observed },
-      evidenceIds,
-      scopeRevision: run.scopeRevision,
-    }
-    const verificationClass = confirmed
-      ? 'runtime_confirmed'
-      : status === 'dismissed'
-        ? 'dismissed'
-        : status === 'inconclusive' || status === 'pending' || status === 'needs_review'
-          ? 'open_proof_gap'
-          : 'static_advisory'
-    const persistedRecord = {
-      ...record,
-      provenance: 'agent_only',
-      verificationStatus: verificationClass,
-    } as typeof record
-    this.storage.upsertFindingRecord({
-      runId: run.id,
-      assetId: asset.id,
-      goalRevision: run.goalRevision,
-      findingId: record.id,
-      existingId: existingId ?? null,
-      checkId: rule.id,
-      caseId: coverage.caseId ?? '',
-      findingKind: 'baseline_check',
-      replaySpecId: null,
-      sourceOrigins: [asset.origin],
-      verificationTier: confirmed ? 'baseline_confirmed' : null,
-      provenance: 'agent_only',
-      verificationClass,
-      finding: persistedRecord,
-    })
+    return upsertBaselineFinding(this.storage, run, asset, review, status, reason, evidenceIds, existingId)
   }
 
 }
