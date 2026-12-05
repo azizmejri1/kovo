@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { after, test } from 'node:test'
+import { test } from 'node:test'
 
 import { buildTurnDeltaMessage, compactBranchDeltaMessages, createKvPrefixGuard } from '../src/server/engine/branch-compaction.ts'
 import { applyLiveWorldStateAndDigest } from '../src/server/engine/confirmed-endpoint-ledger.ts'
@@ -23,14 +23,11 @@ import { ContextForkManager, hashContextPrefix, type ContextMessage } from '../s
 import { createV9TurnDriver, type V9TurnDriverMetrics } from '../src/server/engine/live-turn-driver.ts'
 import type { Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { withEnv } from './helpers/with-env.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 
-const dataDir = mkdtempSync(join(tmpdir(), 'kovo-kv-prefix-'))
-process.env.KOVO_DATA_DIR = dataDir
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-delete process.env.KOVO_OFFLINE
-after(() => rmSync(dataDir, { recursive: true, force: true }))
 
 const TURNS = 15
 const COMPACT_THRESHOLD = 12
@@ -121,7 +118,10 @@ test('pure guard: turn 1 re-freezes a reused branch key; role changes count as h
   assert.equal(short.messages.length, 1)
 })
 
-test('live driver seam: 15 turns send byte-identical instructions + first input item and expose kvPrefix metrics', async () => {
+test('live driver seam: 15 turns send byte-identical instructions + first input item and expose kvPrefix metrics', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-kv-prefix-'))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  using _env = withEnv({ KOVO_DATA_DIR: dataDir, KOVO_OFFLINE: undefined })
   const server = await createMockResponsesServer({ strategy: () => ({ kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'ok' } }] }) })
   const events: string[] = []
   const metrics: V9TurnDriverMetrics = { costUsd: 0, tokens: 0, terminationReason: 'completed' }
