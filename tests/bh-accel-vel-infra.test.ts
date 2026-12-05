@@ -8,7 +8,15 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -97,8 +105,18 @@ describe('BH7-01 red main: classified distinctly, DAG waits for the lock then re
     const lockFile = join(dir, 'main-red.lock')
     writeFileSync(lockFile, 'red\n')
     const nodes = dag.validateDag([
-      { id: 'a', kind: 'job', job: { stream: 'a', mode: 'implement', model: 'opus' }, dependsOn: [] },
-      { id: 'b', kind: 'job', job: { stream: 'b', mode: 'implement', model: 'opus' }, dependsOn: ['a'] },
+      {
+        id: 'a',
+        kind: 'job',
+        job: { stream: 'a', mode: 'implement', model: 'opus' },
+        dependsOn: [],
+      },
+      {
+        id: 'b',
+        kind: 'job',
+        job: { stream: 'b', mode: 'implement', model: 'opus' },
+        dependsOn: ['a'],
+      },
     ])
     const ran: string[] = []
     const executePlan = async (_p: unknown, o: any) => {
@@ -136,14 +154,20 @@ describe('BH7-01 red main: classified distinctly, DAG waits for the lock then re
   })
 
   it('--red-lock-wait-sec parses and is bounded', () => {
-    const opts = cli.parseDispatchArgs(['--stream', 's', '--prompt-file', '/dev/null', '--red-lock-wait-sec', '60'], {
-      readFile: () => 'x',
-    })
+    const opts = cli.parseDispatchArgs(
+      ['--stream', 's', '--prompt-file', '/dev/null', '--red-lock-wait-sec', '60'],
+      {
+        readFile: () => 'x',
+      },
+    )
     assert.equal(opts.redLockWaitSec, 60)
     assert.throws(() =>
-      cli.parseDispatchArgs(['--stream', 's', '--prompt-file', '/dev/null', '--red-lock-wait-sec', '-1'], {
-        readFile: () => 'x',
-      }),
+      cli.parseDispatchArgs(
+        ['--stream', 's', '--prompt-file', '/dev/null', '--red-lock-wait-sec', '-1'],
+        {
+          readFile: () => 'x',
+        },
+      ),
     )
   })
 })
@@ -185,7 +209,10 @@ describe('BH7-03 shared inflight ledger: one POOL_FLOOR token across concurrent 
     })
     const e1 = sink()
     const e2 = sink()
-    const [a, b] = await Promise.all([rb.runBatch(batch('a'), deps(e1.w)), rb.runBatch(batch('b'), deps(e2.w))])
+    const [a, b] = await Promise.all([
+      rb.runBatch(batch('a'), deps(e1.w)),
+      rb.runBatch(batch('b'), deps(e2.w)),
+    ])
     const ja = a.jobs[0]
     const jb = b.jobs[0]
     assert.equal(ja.exit, 0)
@@ -194,7 +221,10 @@ describe('BH7-03 shared inflight ledger: one POOL_FLOOR token across concurrent 
     assert.equal(floors.length, 2, 'each batch floors only once the whole ledger is idle')
     assert.match(e1.o.text + e2.o.text, /POOL_WAIT/)
     const [first, second] = ja.startedAt <= jb.startedAt ? [ja, jb] : [jb, ja]
-    assert.ok(second.startedAt >= first.endedAt, 'second job waited (release wakes it, not the 5s poll)')
+    assert.ok(
+      second.startedAt >= first.endedAt,
+      'second job waited (release wakes it, not the 5s poll)',
+    )
     assert.equal(ledger.size, 0)
   })
 })
@@ -203,27 +233,49 @@ describe('BH7-04 merge-batch rows carry logPath -> summary; deferred conflicts r
   it('parseMergeBatchResult reads the failed row log into a secret-free summary', () => {
     const dir = tmp()
     const logPath = join(dir, 'gate.log')
-    writeFileSync(logPath, 'noise\n  | check-unwired: FAIL new unwired export foo\ntoken=abcdef123456\n')
+    writeFileSync(
+      logPath,
+      'noise\n  | check-unwired: FAIL new unwired export foo\ntoken=abcdef123456\n',
+    )
     const stdout = JSON.stringify({
       results: [
-        { branch: 'agents/a', status: 'GATE_FAILED', sha: 'a'.repeat(40), note: 'gate failed', logPath },
+        {
+          branch: 'agents/a',
+          status: 'GATE_FAILED',
+          sha: 'a'.repeat(40),
+          note: 'gate failed',
+          logPath,
+        },
         { branch: 'agents/b', status: 'CONFLICT_DEFERRED', sha: 'b'.repeat(40), note: 'conflicts' },
         { branch: 'agents/c', status: 'MERGED', sha: 'c'.repeat(40), note: '' },
       ],
     })
-    const r = results.parseMergeBatchResult({ status: 1, stdout, stderr: '' }, ['agents/a', 'agents/b', 'agents/c'])
+    const r = results.parseMergeBatchResult({ status: 1, stdout, stderr: '' }, [
+      'agents/a',
+      'agents/b',
+      'agents/c',
+    ])
     assert.equal(r['agents/a'].logPath, logPath)
     assert.match(r['agents/a'].summary, /check-unwired: FAIL/)
     assert.doesNotMatch(r['agents/a'].summary, /abcdef123456/)
-    assert.deepEqual(results.classifyMergeFailure(r['agents/a'].summary), { repairable: true, reason: 'unwired' })
-    assert.deepEqual(results.classifyMergeFailure(r['agents/b'].summary), { repairable: true, reason: 'conflict' })
+    assert.deepEqual(results.classifyMergeFailure(r['agents/a'].summary), {
+      repairable: true,
+      reason: 'unwired',
+    })
+    assert.deepEqual(results.classifyMergeFailure(r['agents/b'].summary), {
+      repairable: true,
+      reason: 'conflict',
+    })
     assert.equal(r['agents/c'].summary, undefined)
   })
 
   it('BLOCKED_KERNEL_REVIEW / BLOCKED_OPUS_REVIEW are hard stops', () => {
     const c = results.classifyMergeFailure as Fn
     assert.equal(c('merge-batch: BLOCKED_KERNEL_REVIEW agents/k').repairable, false)
-    assert.equal(c('merge-batch: BLOCKED_OPUS_REVIEW agents/o — opus P0 ... oxfmt').repairable, false)
+    assert.equal(
+      c('merge-batch: BLOCKED_OPUS_REVIEW agents/o — opus P0 ... oxfmt').repairable,
+      false,
+    )
   })
 })
 
@@ -241,16 +293,25 @@ describe('BH7-07 a clean job whose job-done hook crashed fails closed', () => {
     writeFileSync(brief, 'do the thing\n')
     const out = sink()
     const err = sink()
-    const code = await cli.runKovoDispatch(['--stream', 'h', '--prompt-file', brief, '--auto-merge', '--pool', 'local'], {
-      cwd: repo,
-      env: { ...process.env, KOVO_POOL_OFF: '', CI: '' },
-      loadPoolConfig: () => [],
-      runBatch: async (opts: any) => ({
-        jobs: opts.jobs.map((j: any) => ({ name: j.name, exit: 0, node: 'local', logPath: join(root, 'none.log'), endedAt: 1 })),
-      }),
-      stdout: out.w,
-      stderr: err.w,
-    })
+    const code = await cli.runKovoDispatch(
+      ['--stream', 'h', '--prompt-file', brief, '--auto-merge', '--pool', 'local'],
+      {
+        cwd: repo,
+        env: { ...process.env, KOVO_POOL_OFF: '', CI: '' },
+        loadPoolConfig: () => [],
+        runBatch: async (opts: any) => ({
+          jobs: opts.jobs.map((j: any) => ({
+            name: j.name,
+            exit: 0,
+            node: 'local',
+            logPath: join(root, 'none.log'),
+            endedAt: 1,
+          })),
+        }),
+        stdout: out.w,
+        stderr: err.w,
+      },
+    )
     assert.equal(code, 1, err.o.text)
     assert.match(out.o.text, /h \| implement \| opus \| local \| 1 \| job-done-hook-failed/)
     assert.match(err.o.text, /JOB_DONE_HOOK_FAILED job=h/)
@@ -263,7 +324,11 @@ describe('BH7-09 ci-auto-heal: atomic PID lock + atomic state save', () => {
     const paths = { stateDir, pidFile: join(stateDir, 'ci-heal.pid') }
     assert.equal(heal.acquirePidLock(paths, { pid: 111, isAlive: () => true }), true)
     assert.equal(heal.acquirePidLock(paths, { pid: 222, isAlive: () => true }), false)
-    assert.equal(heal.acquirePidLock(paths, { pid: 222, isAlive: () => false }), true, 'dead holder reclaimed')
+    assert.equal(
+      heal.acquirePidLock(paths, { pid: 222, isAlive: () => false }),
+      true,
+      'dead holder reclaimed',
+    )
     heal.releasePidLock(paths, { pid: 111 })
     assert.ok(existsSync(paths.pidFile), 'a non-owner never releases')
     heal.releasePidLock(paths, { pid: 222 })
@@ -273,7 +338,12 @@ describe('BH7-09 ci-auto-heal: atomic PID lock + atomic state save', () => {
   it('saveState is atomic: no temp files left; round-trips', () => {
     const stateDir = tmp()
     const paths = { stateDir, stateFile: join(stateDir, 'ci-heal-state.json') }
-    heal.saveState(paths, { version: 1, consecutive: 2, runs: { r1: { attempts: 1 } }, lastGreen: null })
+    heal.saveState(paths, {
+      version: 1,
+      consecutive: 2,
+      runs: { r1: { attempts: 1 } },
+      lastGreen: null,
+    })
     assert.deepEqual(readdirSync(stateDir), ['ci-heal-state.json'])
     assert.equal(heal.loadState(paths).consecutive, 2)
     assert.equal(heal.loadState(paths).runs.r1.attempts, 1)
@@ -294,7 +364,12 @@ describe('BH7-10 DAG cmd nodes honor --timeout-sec and abort', () => {
   it('an aborted DAG never starts a cmd', async () => {
     const r = await dag.runDagCmd(
       { id: 'x', cmd: 'exit 0' },
-      { repoRoot: tmp(), env: process.env, stderr: sink().w, abort: { aborted: true, children: new Set() } },
+      {
+        repoRoot: tmp(),
+        env: process.env,
+        stderr: sink().w,
+        abort: { aborted: true, children: new Set() },
+      },
     )
     assert.equal(r.detail, 'aborted')
   })

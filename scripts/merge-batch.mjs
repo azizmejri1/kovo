@@ -274,7 +274,9 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   const order = branchNames // summary rows follow input order, not landing order
   const results = new Map()
   // `logPath` (gate log of a failed row) lets kovo-dispatch --auto-repair summarize + classify the bounce.
-  const set = (name, status, sha = '', note = '', logPath = '') => { results.set(name, { branch: name, status, sha, elapsedMs: now() - t0, note, ...(logPath ? { logPath } : {}) }) }
+  const set = (name, status, sha = '', note = '', logPath = '') => {
+    results.set(name, { branch: name, status, sha, elapsedMs: now() - t0, note, ...(logPath ? { logPath } : {}) })
+  }
   let gateCalls = 0
   let landings = 0
   const summary = () => ({ base: opts.base, baseSha: revParse(repo, opts.base), dryRun: opts.dryRun, gateCalls, landings, elapsedMs: now() - t0,
@@ -392,7 +394,11 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     for (const b of res.group) set(b.name, ff.status, b.sha, ff.reason || `${opts.base} moved during gate`)
   }
   function fail(res) {
-    for (const b of res.group) set(b.name, res.unavailable ? 'GATE_UNAVAILABLE' : 'GATE_FAILED', b.sha, res.unavailable ? `remote gate unreachable (${res.host})` : `gate failed${res.host ? ` @${res.host}` : ''}; log: ${res.logPath || '-'}`, res.logPath)
+    const status = res.unavailable ? 'GATE_UNAVAILABLE' : 'GATE_FAILED'
+    const note = res.unavailable
+      ? `remote gate unreachable (${res.host})`
+      : `gate failed${res.host ? ` @${res.host}` : ''}; log: ${res.logPath || '-'}`
+    for (const b of res.group) set(b.name, status, b.sha, note, res.logPath)
   }
   async function bisect(group, retries) {
     const mid = Math.ceil(group.length / 2)

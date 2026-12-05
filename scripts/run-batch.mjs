@@ -657,7 +657,9 @@ export function runBatch(opts, deps = {}) {
         if (!node) {
           if (!waiting) {
             const best = decision.bestNode ? ` best=${decision.bestNode}:${Math.round(decision.bestHeadroom * 100)}%` : ''
-            stderr.write(`[run-batch] POOL_WAIT reason=${decision.reason}${best} running=${live.length + others.length} pending=${jobs.filter((j) => j.state === 'pending').length} retry=${pool.pollMs / 1000}s\n`)
+            const pendingN = jobs.filter((j) => j.state === 'pending').length
+            const counts = `running=${live.length + others.length} pending=${pendingN} retry=${pool.pollMs / 1000}s`
+            stderr.write(`[run-batch] POOL_WAIT reason=${decision.reason}${best} ${counts}\n`)
           }
           waiting = true
           if (!waitTimer) {

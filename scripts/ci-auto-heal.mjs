@@ -434,7 +434,9 @@ export function runCiAutoHeal(opts, deps = {}) {
   state.runs[runId] = rs
   const summary = (d) => ({ failedJobs: d.failedJobs.map((j) => j.jobName), failingTests: d.failingTests })
   if (!dry && !existsSync(paths.lockFile)) {
-    writeFileAtomic(paths.lockFile, `locked_at=${now()}\nbase=${opts.branch}\nsha=${run.headSha}\nreason=CI ${opts.workflow} run #${runId} concluded ${run.conclusion} on ${opts.branch}\nsource=ci_auto_heal\n`, 0o644)
+    const reason = `CI ${opts.workflow} run #${runId} concluded ${run.conclusion} on ${opts.branch}`
+    const lockBody = `locked_at=${now()}\nbase=${opts.branch}\nsha=${run.headSha}\nreason=${reason}\nsource=ci_auto_heal\n`
+    writeFileAtomic(paths.lockFile, lockBody, 0o644)
   }
   const persist = () => { if (!dry) saveState(paths, state) }
   if (opts.mode === 'check') {

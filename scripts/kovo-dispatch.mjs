@@ -200,7 +200,8 @@ function readManifest(flag, file, { readFile, cwd }) {
 /** Parse dispatcher argv. `readFile` and `env` are injectable (env only picks the default pool). */
 export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env = {}, cwd = process.cwd() } = {}) {
   const opts = {
-    jobs: [], dag: null, pool: undefined, autoMerge: false, autoRepair: undefined, timeoutSec: undefined, redLockWaitSec: undefined, dryRun: false, help: false,
+    jobs: [], dag: null, pool: undefined, autoMerge: false, autoRepair: undefined,
+    timeoutSec: undefined, redLockWaitSec: undefined, dryRun: false, help: false,
   }
   const single = {}
   let batch
@@ -659,7 +660,11 @@ async function executePlan(plan, opts, deps) {
         detail = 'job-done-hook-failed'
         stderr.write(`[kovo-dispatch] JOB_DONE_HOOK_FAILED job=${bj.name} (no result; ${p.autoMerge ? 'merge' : '--out'} did not run)\n`)
       }
-      return { stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending), node: bj.node ?? hook?.node, exit, detail, merge: hook?.merge ?? null, out: hook?.out ?? null, worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '' }
+      return {
+        stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending),
+        node: bj.node ?? hook?.node, exit, detail, merge: hook?.merge ?? null, out: hook?.out ?? null,
+        worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '',
+      }
     })
     const pending = rows.filter((r) => r.mergePending && r.exit === 0)
     if (pending.length > 0) {

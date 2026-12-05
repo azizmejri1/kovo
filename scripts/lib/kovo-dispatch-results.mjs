@@ -233,7 +233,11 @@ export function runMergeStream(
  * (unparseable -> every branch fails). Failed rows carry a secret-free `summary` (status line + the
  * gate log excerpt from the row's `logPath`) so `--auto-repair` can classify the bounce.
  */
-export function parseMergeBatchResult(r, branches, { readFile = p => readFileSync(p, 'utf8') } = {}) {
+export function parseMergeBatchResult(
+  r,
+  branches,
+  { readFile = p => readFileSync(p, 'utf8') } = {},
+) {
   let summary = null
   try {
     summary = JSON.parse(
