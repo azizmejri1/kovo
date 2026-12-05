@@ -85,7 +85,7 @@ const DELETE_OP_RE = /(?:delete|destroy|purge)/i
 const PRIVILEGED_GUARD_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'maintainer', 'moderator', 'staff'])
 /** A `:id` premise segment binds only dynamic/ID-shaped probe segments (digit-bearing, non-version), never static nouns like `companies`. */
 const idLikeSeg = (seg: string): boolean => seg === ':id' || DYNAMIC_PARAM_SEG_RE.test(seg) || (/\d/.test(seg) && !/^v\d+(?:\.\d+)*$/i.test(seg))
-const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, string>> = Object.freeze({
+export const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, string>> = Object.freeze({
   org_delete: 'deleted', owner_invite_or_remove: 'membership', api_key_rotation: 'keys',
   role_change: 'role', billing_change: 'plan', sso_config_change: 'sso_config',
 })

@@ -32,6 +32,7 @@ import {
   createLeadRejectionTap,
   leadOperationCovers,
   leadOperationKey,
+  readbackRoleEffect,
 } from '../src/server/verify/leads/rejection-tap.ts'
 import { captureIntraTenantRbacSnapshot } from '../src/server/verify/replay/kernel-input-snapshot.ts'
 
@@ -413,4 +414,56 @@ test('stored lead export: no severity, superseded and dismissed leads excluded f
   const doc = buildUnverifiedLeadsDocument('run-1', [], stored)
   assert.equal(doc.confirmed, false)
   assert.equal(doc.unverifiedLeadsCount, 1)
+})
+
+test('premise-stripped live shape: with NO host premise the readback-observed effect still admits (fail-closed otherwise)', () => {
+  const graph = { storage: fakeLeadStorage(), trace: createSeamTrace() }
+  const escrow = createRunSessionLeadEscrow(graph as never, { id: 'run-3' }, 4)
+  const row = strippedSnapshotRow()
+  createLeadRejectionTap({
+    escrow,
+    runId: 'run-3',
+    kisStore: { listKernelInputSnapshots: () => [row] },
+    recordedExchanges: () => RECORDED,
+    personas: PERSONAS,
+  }).observe({
+    family: 'privilege_escalation',
+    oracle: 'intra_tenant_rbac_bfla',
+    reasonCode: 'missing_role_restriction_premise',
+    exchangeIds: ['prb'],
+  })
+  assert.equal(settleRunSessionLeads(graph as never, { id: 'run-3' }, escrow).persisted, 1)
+  assert.equal(graph.storage.rows[0]!.admitClass, 'premise_gap')
+
+  const snap = JSON.parse(row.snapshotJson)
+  assert.deepEqual(readbackRoleEffect(snap), {
+    effectKind: 'api_key_rotation',
+    changedField: 'keys',
+  })
+  const withFacts = (before: unknown, after: unknown) => ({
+    ...snap,
+    facts: snap.facts.map((f: { exchangeId: string }) =>
+      f.exchangeId === 'before'
+        ? { ...f, responseJson: before }
+        : f.exchangeId === 'after'
+          ? { ...f, responseJson: after }
+          : f,
+    ),
+  })
+  assert.equal(
+    readbackRoleEffect(withFacts({ keys: [1] }, { keys: [1] })),
+    undefined,
+    'nothing changed',
+  )
+  assert.equal(
+    readbackRoleEffect(withFacts({ label: 'a' }, { label: 'b' })),
+    undefined,
+    'no canonical effect field',
+  )
+  assert.equal(
+    readbackRoleEffect(withFacts({ keys: [1], role: 'a' }, { keys: [2], role: 'b' })),
+    undefined,
+    'ambiguous across effect kinds',
+  )
+  assert.equal(readbackRoleEffect(null), undefined)
 })

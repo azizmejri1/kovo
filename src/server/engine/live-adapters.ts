@@ -68,9 +68,9 @@ import type { RunCanaryRegistry } from './entity-factory.ts'
 import type { AssetFrontierStoreOptions } from './option7-frontier-wiring.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
-import { settleV9RejectedVerify } from './verify-reject-leads.ts'
+import { createSessionLeadTap, settleV9RejectedVerify } from './verify-reject-leads.ts'
 import type { ReviewLeadEscrow } from '../verify/leads/lead-escrow.ts'
-import { createLeadRejectionTap, type LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
+import type { LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
 import type { ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, NonProbeArm, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -567,14 +567,9 @@ export function createV9KernelVerifier(
       const rejectCodes = verified ? null : classifyV9VerifyRejection({ gap, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy }) // enum-safe failedStage/rejectedBy, never reason text
       try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, outcome: verified ? 'confirmed' : 'rejected', ...(oracleId ? { oracleId } : {}), reason: cleanReason, ...(rejectCodes ?? {}), ...(kernelVerdict.compositeFailedStage ? { compositeFailedStage: kernelVerdict.compositeFailedStage } : {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), ...(!verified && missingFact ? { missingFacts: [missingFact] } : {}), ...(choreo ?? {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
-      if (!verified) {
-        settleV9RejectedVerify(coverage, opts?.leadTap, {
-          origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, vulnClass, cleanReason, gap,
-          category: agentProofAttribution(vulnClass).category, kernelRan, kernelReason: kernelVerdict.reason,
-          kernelRejectedBy: kernelVerdict.rejectedBy, oracle: oracleId, terminalExchangeId: termEx?.exchangeId ?? terminalExchangeId,
-          terminalRecorded: !!termEx, exchangeIds: matched.exchangeIds,
-        })
-      }
+      if (!verified) settleV9RejectedVerify(coverage, opts?.leadTap, { ...draft.terminal, vulnClass, cleanReason, gap, kernelRan,
+        category: agentProofAttribution(vulnClass).category, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy,
+        oracle: oracleId, terminalExchangeId: termEx?.exchangeId ?? terminalExchangeId, terminalRecorded: !!termEx, exchangeIds: matched.exchangeIds })
       const rejectClass = gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight'
       const reject = rejectCodes ? { rejectClass, ...rejectCodes } : {} // C17
       const mf: Record<string, string> = !verified && missingFact ? { missingFact } : {}
@@ -727,12 +722,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     persistFinding: input =>
       persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, sink: findingSink, ...input }),
     onEvent })
-  const leadTap = createLeadRejectionTap({
-    escrow: session.reviewLeadEscrow, runId: run.id, kisStore: host.storage, recordedExchanges: () => recordedExchanges,
-    personas: grant.personas, policyLeads, hostRolePremises, runWorkload: routes.length,
-    onTapped: () => host.trace.count('seam.lead.tapped'),
-    onTapFailed: errorName => onEvent('v9.lead.tap_failed', 'Review lead tap failed.', { errorName }),
-  })
+  const leadTap = createSessionLeadTap(session, recordedExchanges, onEvent) // C19 W1 silent rejection tap
   const baseOracleHandlers = createV9LiveOracleHandlers({
     host, run, assignment, grant, secrets, metrics, approvedOrigins: [...approvedOrigins], repoRoot: v9RepoDir, proveHypothesis,
     findingSink,

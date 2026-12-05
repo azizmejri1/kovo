@@ -8,7 +8,9 @@
  * nothing here changes the tool response returned to the model.
  */
 import { classifyKernelRejectCode, isClassifiedRejectCode } from '../verify/leads/reject-lattice.ts'
-import type { LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
+import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
+import { createLeadRejectionTap, type LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
+import type { LiveRunSession } from './live-adapters.ts'
 import type { V9CoverageLedger } from './live-seam-helpers.ts'
 
 export interface V9RejectedVerify {
@@ -94,5 +96,71 @@ export function tapAdjudicatedRejection(
     reasonCode: codes.find(isClassifiedRejectCode) ?? codes[0] ?? null,
     ...(op ? { method: op[1]!, path: op[2]! } : {}),
     exchangeIds: r.exchangeIds,
+  })
+}
+
+/** `verify_claim` / `run_experiment` host-adjudicated rejection (unpersisted outcome) -> silent tap. */
+export function tapAdjudicationOutcome(
+  tap: LeadRejectionTap | null | undefined,
+  out: {
+    readonly vulnClass: string
+    readonly oracleId: string
+    readonly rejectedBy: string | null
+    readonly operationKey: string | null
+    readonly exchangeIds: readonly string[]
+  },
+): void {
+  tapAdjudicatedRejection(tap, {
+    family: out.vulnClass,
+    oracle: out.oracleId,
+    codes: [out.rejectedBy],
+    operationKey: out.operationKey,
+    exchangeIds: out.exchangeIds,
+  })
+}
+
+/** `submit_verify_script` kernel rejection (script proof + optional host adjudication) -> silent tap. */
+export function tapScriptProofRejection(
+  tap: LeadRejectionTap | null | undefined,
+  adj: Parameters<typeof tapAdjudicationOutcome>[1] | null | undefined,
+  proof: {
+    readonly verdict: { readonly reason?: string | null; readonly rejectedBy?: string | null }
+    readonly hostTranscript?: {
+      readonly entries?: ReadonlyArray<{ readonly exchangeId: string }>
+    } | null
+  },
+  vulnClassHint: string | null | undefined,
+): void {
+  tapAdjudicatedRejection(tap, {
+    family: adj?.vulnClass ?? vulnClassHint ?? 'unknown',
+    oracle: adj?.oracleId ?? 'submit_verify_script',
+    codes: [adj?.rejectedBy, proof.verdict.rejectedBy, proof.verdict.reason],
+    operationKey: adj?.operationKey,
+    exchangeIds: adj?.exchangeIds ?? (proof.hostTranscript?.entries ?? []).map(e => e.exchangeId),
+  })
+}
+
+/** The live seam's ONE rejection tap over its brokered exchanges + session statics (C19-E1). */
+export function createSessionLeadTap(
+  session: Pick<
+    LiveRunSession,
+    'reviewLeadEscrow' | 'run' | 'graph' | 'grant' | 'policyLeads' | 'hostRolePremises' | 'routes'
+  >,
+  recordedExchanges: readonly RecordedRequestExchange[],
+  onEvent: (kind: string, message: string, detail: Record<string, unknown>) => void,
+): LeadRejectionTap {
+  const { graph } = session
+  return createLeadRejectionTap({
+    escrow: session.reviewLeadEscrow,
+    runId: session.run.id,
+    kisStore: graph.storage,
+    recordedExchanges: () => recordedExchanges,
+    ...(session.grant.personas ? { personas: session.grant.personas } : {}),
+    policyLeads: session.policyLeads,
+    hostRolePremises: session.hostRolePremises,
+    runWorkload: session.routes.length,
+    onTapped: () => graph.trace.count('seam.lead.tapped'),
+    onTapFailed: errorName =>
+      onEvent('v9.lead.tap_failed', 'Review lead tap failed.', { errorName }),
   })
 }

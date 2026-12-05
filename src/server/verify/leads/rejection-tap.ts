@@ -14,6 +14,7 @@ import { normalizePathTemplate } from '../../core/url/path-shape.ts'
 import type { IntraTenantRolePremise } from '../../kernel/oracles/intra-tenant-rbac.ts'
 import { resolveReviewLeadRunBudget } from '../../run-safety-budgets.ts'
 import type { RecordedRequestExchange } from '../compiler/trace-proof-compiler-types.ts'
+import { DEFAULT_EFFECT_FIELD } from '../inline/live-tenancy-verifier.ts'
 import {
   parseKernelInputSnapshot,
   type KernelInputSnapshotV1,
@@ -162,6 +163,34 @@ function kisExchanges(s: KernelInputSnapshotV1, probeId: string): LeadHostExchan
   })
 }
 
+/** Inverse of the canonical `DEFAULT_EFFECT_FIELD` (changed readback field -> role-defining effect kind). */
+const ROLE_EFFECT_KIND_BY_FIELD: ReadonlyMap<string, string> = new Map(
+  Object.entries(DEFAULT_EFFECT_FIELD).map(([kind, field]) => [field, kind]),
+)
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/**
+ * Role-defining effect observed by the HOST: the rejected attempt's own before/after readback (kernel input facts)
+ * changed exactly the canonical field of one effect kind (`ROLE_EFFECT_KIND_BY_FIELD`). Fails closed (`undefined`)
+ * when the readbacks are missing / non-object, nothing changed, or the change is ambiguous across effect kinds.
+ */
+export function readbackRoleEffect(s: KernelInputSnapshotV1 | null): LeadCandidate['hostEffect'] {
+  const fact = (id: string | null | undefined) =>
+    id ? s?.facts.find(f => f.exchangeId === id) : undefined
+  const before = fact(s?.claims.before)?.responseJson,
+    after = fact(s?.claims.after)?.responseJson
+  if (!isRecord(before) || !isRecord(after)) return undefined
+  const hits = [...ROLE_EFFECT_KIND_BY_FIELD].filter(
+    ([field]) =>
+      field in before &&
+      field in after &&
+      JSON.stringify(before[field]) !== JSON.stringify(after[field]),
+  )
+  return hits.length === 1 ? { effectKind: hits[0]![1], changedField: hits[0]![0] } : undefined
+}
+
 const hintOpKey = (hint: string | undefined): string | null => {
   const m = hint ? OP_HINT_RE.exec(hint.trim()) : null
   return m ? leadOperationKey(m[1]!, m[2]!.split('#')[0]!) : null
@@ -263,7 +292,7 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
       for (const e of kisExchanges(snapshot, probeId))
         if (!seen.has(e.exchangeId)) exchanges.push(e)
     }
-    const hostEffect = hostEffectFor(operationKey)
+    const hostEffect = hostEffectFor(operationKey) ?? readbackRoleEffect(snapshot)
     return {
       origin: base,
       operationKey,
