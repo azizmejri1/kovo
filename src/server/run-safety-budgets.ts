@@ -1423,3 +1423,95 @@ export function resolveBranchEconomyBudgets(input: BranchEconomyBudgetInput = {}
     maxProofMints: resolveBoundedBudgetCap(o.maxProofMints, keys.maxProofMints, mintFloor, hard.maxProofMints, env),
   }
 }
+
+// ---------------------------------------------------------------------------
+// Pre-investigator request share (Phase-0 live recon + the $0-LLM matrix sweep / baseline seeder)
+// ---------------------------------------------------------------------------
+
+/**
+ * Deterministic pre-investigator stages (Phase-0 live recon, then the agentic run's $0-LLM matrix sweep + baseline
+ * seeder) may together spend at most `share` of the run's `budgetRequests`, measured on the run-total request
+ * counter. The remainder is reserved for agentic investigation and kernel verification, so a large static surface can
+ * never exhaust the run before the investigator takes a turn. `budgetRequests <= 0` (unlimited) => no ceiling.
+ */
+export const PREPASS_REQUEST_SHARE_DEFAULTS = { share: 0.5 } as const
+
+/** Stop reason a pre-investigator stage records when the run-share ceiling halts it. */
+export const PREPASS_REQUEST_CEILING_STOP_REASON = 'prepass_request_ceiling'
+
+export interface ResolvedPrepassRequestCeiling {
+  /** Run-total `spentRequests` at which pre-investigator stages stop. */
+  readonly ceiling: number
+  readonly runBudgetRequests: number
+  readonly share: number
+  /** Requests always left for agentic investigation + kernel verification. */
+  readonly reservedForAgent: number
+}
+
+/** `ceiling = floor(budgetRequests * share)`; `null` for unlimited / unknown budgets. */
+export function resolvePrepassRequestCeiling(
+  input: { readonly runBudgetRequests?: number | undefined },
+): ResolvedPrepassRequestCeiling | null {
+  const budget = Number(input.runBudgetRequests)
+  if (!Number.isFinite(budget) || budget <= 0) return null
+  const runBudgetRequests = Math.floor(budget), share = PREPASS_REQUEST_SHARE_DEFAULTS.share
+  const ceiling = Math.floor(runBudgetRequests * share)
+  return { ceiling, runBudgetRequests, share, reservedForAgent: runBudgetRequests - ceiling }
+}
+
+export interface PrepassRequestStopInput {
+  /** Stage label for telemetry (`matrix_sweep`, ...). */
+  readonly stage: string
+  readonly runBudgetRequests?: number | undefined
+  /** Live run-total request counter (includes Phase-0 and every earlier stage). */
+  readonly spentRequests?: (() => number) | undefined
+  /** Host stop seam; an upstream stop always wins. */
+  readonly shouldStop?: (() => string | null) | undefined
+  readonly onEvent?: ((kind: string, message: string, detail: Record<string, unknown>) => void) | undefined
+}
+
+/**
+ * Compose a stage's `shouldStop` with the pre-investigator run-share ceiling. Spreadable: returns `{}` when there is
+ * neither a host stop seam nor a ceiling. Emits ONE structured `run.prepass_request_ceiling` event when it trips.
+ */
+export function withPrepassRequestCeiling(input: PrepassRequestStopInput): { readonly shouldStop?: () => string | null } {
+  const resolved = resolvePrepassRequestCeiling({ runBudgetRequests: input.runBudgetRequests })
+  const spent = input.spentRequests, upstream = input.shouldStop
+  if (!resolved || !spent) return upstream ? { shouldStop: upstream } : {}
+  let reported = false
+  return {
+    shouldStop: () => {
+      const hostStop = upstream?.() ?? null
+      if (hostStop !== null) return hostStop
+      const used = spent()
+      if (!Number.isFinite(used) || used < resolved.ceiling) return null
+      if (!reported) {
+        reported = true
+        input.onEvent?.(
+          'run.prepass_request_ceiling',
+          `${input.stage} stopped at ${used}/${resolved.runBudgetRequests} run requests; ${resolved.reservedForAgent} reserved for agentic investigation.`,
+          {
+            stage: input.stage, spentRequests: used, ceiling: resolved.ceiling, runBudgetRequests: resolved.runBudgetRequests,
+            share: resolved.share, reservedForAgent: resolved.reservedForAgent,
+          },
+        )
+      }
+      return PREPASS_REQUEST_CEILING_STOP_REASON
+    },
+  }
+}
+
+/**
+ * Matrix-sweep "unbound" fallback slots: a single-param read template with NO ledger entity match is hydrated with the
+ * victim's primary id purely speculatively (no evidence the id belongs to that route). Such slots run after every
+ * evidence-bound slot and never outnumber them: `cap = min(ceiling, max(floor, boundSlots * perBoundSlot))` per frame.
+ */
+export const MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS = { floor: 4, perBoundSlot: 1, ceiling: 32 } as const
+
+/** Reason-suffix marking a speculative (no ledger entity match) matrix-sweep fallback slot. */
+export const MATRIX_SWEEP_UNBOUND_FALLBACK_TAG = '[unbound]'
+
+export function resolveMatrixSweepUnboundFallbackCap(boundSlots: number): number {
+  const d = MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS, bound = Number.isFinite(boundSlots) ? Math.max(0, Math.floor(boundSlots)) : 0
+  return Math.min(d.ceiling, Math.max(d.floor, bound * d.perBoundSlot))
+}

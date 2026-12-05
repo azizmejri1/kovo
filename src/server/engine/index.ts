@@ -95,7 +95,10 @@ export interface V9Option7RunRef {
 export interface V9Option7StorageSeam {
   event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>): unknown
   listEndpoints(runId: string, filter?: { limit?: number }): ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>
-  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number; budgetRequests?: number }
+  run(runId: string): {
+    id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number
+    budgetRequests?: number; spentRequests?: number
+  }
   listFacts?(runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }): ReadonlyArray<{
     id: string; kind: string; origin?: string | null; summary: string; data?: Record<string, unknown> | null; tainted?: boolean
   }>
@@ -203,7 +206,7 @@ const positiveNum = (v: unknown): number | undefined => (typeof v === 'number' &
  */
 function resolveV9RunBudget(
   seam: V9Option7ExecutionSeam, runId: string, fallbackStartedAt: number,
-): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget'> {
+): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget' | 'spentRequests'> {
   const elapsed = seam.getMetrics?.().elapsedMs
   const runStartedAtMs = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? Date.now() - elapsed : fallbackStartedAt
   const durationMs = positiveNum(seam.maxDurationMs) ?? positiveNum(Number(process.env.KOVO_MAX_DURATION_MS))
@@ -216,7 +219,10 @@ function resolveV9RunBudget(
   return {
     ...(deadlineMs !== undefined ? { deadlineMs, runStartedAtMs } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd, spentUsd } : {}),
-    ...(requestBudget !== undefined ? { requestBudget: Math.floor(requestBudget) } : {}),
+    // Live run-total counter (Phase-0 + every earlier stage): arms the pre-investigator request ceiling on the sweep.
+    ...(requestBudget !== undefined
+      ? { requestBudget: Math.floor(requestBudget), spentRequests: () => readRun()?.spentRequests ?? 0 }
+      : {}),
   }
 }
 

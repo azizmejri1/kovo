@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'; import { resolvePrepassRequestCeiling } from '../../run-safety-budgets.ts'
 import { closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, sep } from 'node:path'
 import type { CapabilityTier, CodeLocation, EndpointSource, ParamLocation } from '../../../domain.ts'
@@ -4370,6 +4370,10 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   // Navigation gets a small overflow lane, but only when the cap is large enough that 16 extra
   // requests cannot violate a deliberately tight budget.
   const navOverflow = perOriginCap >= 40 ? 16 : 0
+  // Run-total share for pre-investigator stages (unlimited / unknown budgets => no ceiling; per-origin caps still apply).
+  const knownBudget = params.budgetRequests ?? (() => { try { return storage.run(runId).budgetRequests } catch { return 0 } })()
+  const prepassCeiling = resolvePrepassRequestCeiling({ runBudgetRequests: knownBudget })?.ceiling ?? Number.POSITIVE_INFINITY
+  let prepassBlocked = 0
   const requestTimeoutMs = resolvePhase0RequestTimeoutMs(params.requestTimeoutMs)
 
   let requestsUsed = 0
@@ -5151,6 +5155,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       if (originHalted || signal.aborted) return null
       const effectiveCap = opts?.exceedCap ? perOriginCap + navOverflow : perOriginCap
       if (originUsed >= effectiveCap) return null
+      if (requestsUsed >= prepassCeiling) { prepassBlocked += 1; return null }
       if (!grant.canRead(origin)) {
         originHalted = true
         stoppedReason = 'scope_revoked'
@@ -6989,6 +6994,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   nextActionLedger.flush(storage, runId, params.assignmentId)
   noteTruncation('dynamic_wordlist_paths', 500, dynamicPaths.size)
   noteTruncation('dynamic_wordlist_params', 250, dynamicParams.size)
+  if (prepassBlocked > 0) noteTruncation('prepass_request_ceiling', prepassCeiling, requestsUsed + prepassBlocked)
   if (truncations.length > 0) {
     storage.event(runId, 'phase0.truncation', `Phase-0 hit ${truncations.length} finite discovery cap(s).`, { truncations })
   }

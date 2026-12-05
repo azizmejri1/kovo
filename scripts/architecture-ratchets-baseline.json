@@ -201,10 +201,10 @@
     "src/server/engine/matrix-sweep-confirm-helpers.ts": 3,
     "src/server/engine/matrix-sweep-confirm.ts": 44,
     "src/server/engine/matrix-sweep-protocol-slots.ts": 17,
-    "src/server/engine/matrix-sweep.ts": 29,
+    "src/server/engine/matrix-sweep.ts": 28,
     "src/server/engine/multi-lens-hunters.ts": 3,
     "src/server/engine/next-action-hydrate.ts": 3,
-    "src/server/engine/option7-coordinator.ts": 29,
+    "src/server/engine/option7-coordinator.ts": 28,
     "src/server/engine/option7-helpers.ts": 6,
     "src/server/engine/option7-prove-boundary.ts": 3,
     "src/server/engine/option7-prove-hypothesis.ts": 7,
@@ -277,7 +277,7 @@
     "src/server/engine/live-adapters.ts": 921,
     "src/server/engine/matrix-sweep-confirm.ts": 982,
     "src/server/engine/matrix-sweep.ts": 865,
-    "src/server/engine/option7-coordinator.ts": 871,
-    "src/server/engine/option7-tools.ts": 1001
+    "src/server/engine/option7-coordinator.ts": 850,
+    "src/server/engine/option7-tools.ts": 1000
   }
 }

@@ -3,7 +3,8 @@
  * Plans signal-prioritized defensive-QA differential slots across REST, tRPC, GraphQL SDL, and Next.js Server Actions
  * over the 4-persona matrix (`org-a:owner`, `org-a:member`, `org-b:owner`, `anon`), governed by run request + wall-clock budgets.
  */
-import { createHash } from 'node:crypto'
+import { createHash } from 'node:crypto'; import { MATRIX_SWEEP_UNBOUND_FALLBACK_TAG as UNBOUND_TAG, resolveMatrixSweepUnboundFallbackCap } from '../run-safety-budgets.ts'
+import { sendWithTimeout } from './matrix-sweep-transport.ts'
 import { extractNextActionFlightData } from '../core/http/next-flight.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import { bindServerActionsToPolicyLeads, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
@@ -167,7 +168,11 @@ function findExemplar(exemplars: readonly WireExemplar[], tenant: string, entity
 function ledgerEntries(ledger: PersonaObjectLedger | null | undefined): readonly PersonaObjectEntry[] {
   return ledger ? ledger.list().filter(e => { const t = e.tenant.trim().toLowerCase(); return t.length > 0 && t !== 'public' && t !== 'anon' && t !== 'anonymous' }).sort((a, b) => a.tenant.localeCompare(b.tenant) || a.entityKind.localeCompare(b.entityKind) || a.fieldName.localeCompare(b.fieldName) || a.resourceId.localeCompare(b.resourceId)) : []
 }
-const routeEntityMatch = (pathTemplate: string, entityKind: string): boolean => { const k = entityKind.trim().toLowerCase().replace(/s$/, ''); return k.length >= 2 && pathTemplate.split('?')[0]!.toLowerCase().split('/').filter(Boolean).some(s => s.replace(/s$/, '') === k || s.includes(k)) }
+// Placeholder segments are never entity evidence (an `id`-kind ledger entry must not bind every `/:id` route).
+const routeEntityMatch = (pathTemplate: string, entityKind: string): boolean => {
+  const k = entityKind.trim().toLowerCase().replace(/s$/, ''), segs = pathTemplate.split('?')[0]!.toLowerCase().split('/')
+  return k.length >= 2 && segs.some(s => s !== '' && !TEMPLATE_PARAM_RE.test(s) && (s.replace(/s$/, '') === k || s.includes(k)))
+}
 function findHydratedRoute(routes: readonly GridRoute[], entityKind: string | null, mutating: boolean, requireParam = false, preferTrpc?: boolean): GridRoute | undefined {
   return routes.filter(r => !r.isAuthInfra && MUTATING_METHODS.has(r.method.toUpperCase()) === mutating && r.pathTemplate.startsWith('/') && (!requireParam || TEMPLATE_PARAM_RE.test(r.pathTemplate)) && (preferTrpc === undefined || isTrpcPath(r.pathTemplate) === preferTrpc) && (!entityKind || routeEntityMatch(r.pathTemplate, entityKind)))
     .sort((a, b) => (TEMPLATE_PARAM_RE.test(b.pathTemplate) ? 1 : 0) - (TEMPLATE_PARAM_RE.test(a.pathTemplate) ? 1 : 0) || a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))[0]
@@ -314,7 +319,7 @@ function planHydratedFallbacks(
   routes: readonly GridRoute[], policyLeads: readonly MissingRoleGuardLead[], victimEntries: readonly PersonaObjectEntry[],
   victimExemplarCount: number, victimTenant: string, victimOwner: MatrixSweepPersona | undefined,
   crossAttacker: MatrixSweepPersona | undefined, intraActor: MatrixSweepPersona | undefined, slots: MatrixSweepSlot[],
-): void {
+  skipped: MatrixSweepSkip[]): void {
   const findEntry = (hint: string | null): PersonaObjectEntry | undefined =>
     (hint ? victimEntries.find(e => routeEntityMatch(`/${e.entityKind}`, hint) || normKey(e.fieldName).replace(/id$/, '') === normKey(hint).replace(/s$/, '')) : undefined) ?? victimEntries[0]
   if (intraActor) {
@@ -341,19 +346,26 @@ function planHydratedFallbacks(
     return alt && altPath ? { leaf: alt, path: altPath } : null
   }
   if (crossAttacker && victimEntries.length > 0) {
-    const primaryFallback = victimEntries.find(e => isPrimaryIdField(e.fieldName)) ?? victimEntries[0]
+    const primaryFallback = victimEntries.find(e => isPrimaryIdField(e.fieldName)) ?? victimEntries[0], unbound: MatrixSweepSlot[] = []
     for (const r of [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate))) {
       if (r.isAuthInfra || MUTATING_METHODS.has(r.method.toUpperCase()) || !TEMPLATE_PARAM_RE.test(r.pathTemplate)) continue
       const normTpl = normRouteTemplate(r.pathTemplate)
-      const entry = findLeafRouteEntry(normTpl, victimEntries)
+      const bound = findLeafRouteEntry(normTpl, victimEntries)
         ?? victimEntries.find(e => routeEntityMatch(normTpl, e.entityKind) || routeEntityMatch(normTpl, e.fieldName.replace(/(_?id)$/i, '')))
-        ?? (normTpl.split('/').filter(s => TEMPLATE_PARAM_RE.test(s)).length === 1 ? primaryFallback : undefined)
+      const entry = bound ?? (normTpl.split('/').filter(s => TEMPLATE_PARAM_RE.test(s)).length === 1 ? primaryFallback : undefined)
       if (!entry) continue
-      const res = resolveLeafPath(normTpl, entry)
-      if (!res) continue
-      const rSlot = inferIdSlotFromRequest({ transport: 'rest', method: r.method, path: res.path, pathTemplate: normTpl, originalValue: res.leaf.resourceId, fieldName: res.leaf.fieldName })
-      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', ['route', crossAttacker.persona, res.leaf.resourceId, r.pathTemplate]), crossAttacker, res.leaf.ownerPersona.trim() || victimOwner?.persona || null, victimTenant, requestFor(r.method, res.path, undefined, undefined, rSlot), `hydrated parameterized route ${r.method} ${r.pathTemplate} with ${victimTenant} ${res.leaf.entityKind} ${res.leaf.resourceId}`))
+      const res = resolveLeafPath(normTpl, entry); if (!res) continue
+      const { resourceId, fieldName, entityKind } = res.leaf, tag = bound ? '' : ` ${UNBOUND_TAG}`
+      const req = requestFor(r.method, res.path, undefined, undefined, inferIdSlotFromRequest({ transport: 'rest', method: r.method,
+        path: res.path, pathTemplate: normTpl, originalValue: resourceId, fieldName }))
+      const why = `hydrated parameterized route ${r.method} ${r.pathTemplate} with ${victimTenant} ${entityKind} ${resourceId}${tag}`
+      const slotId = makeSlotId('cross_tenant_primary_id', ['route', crossAttacker.persona, resourceId, r.pathTemplate])
+      const slot = makeReadSlot(slotId, crossAttacker, res.leaf.ownerPersona.trim() || victimOwner?.persona || null, victimTenant, req, why)
+      ;(bound ? slots : unbound).push(slot)
     }
+    const unboundCap = resolveMatrixSweepUnboundFallbackCap(slots.length), dropped = unbound.length - unboundCap
+    slots.push(...unbound.slice(0, unboundCap))
+    if (dropped > 0) skipped.push({ kind: 'cross_tenant_primary_id', subject: `${dropped} route(s)`, reason: 'unbound_fallback_cap' })
   }
   if (intraActor && (victimExemplarCount > 0 || victimEntries.length > 0)) {
     for (const r of [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))) {
@@ -373,7 +385,7 @@ function slotPriority(slot: MatrixSweepSlot): number {
   if (slot.kind === 'permissive_mass_assignment' || slot.reason.startsWith('white-box policy lead ') || slot.reason.startsWith('unscoped ') || slot.reason.startsWith('unverified secondary-FK ')) return 0
   if (slot.request.method === 'DELETE') return 6
   if (slot.tenantHeaderSwap) return 4
-  if (slot.kind === 'cross_tenant_primary_id') return slot.reason.includes('[collection]') ? 5 : 1
+  if (slot.kind === 'cross_tenant_primary_id') return slot.reason.includes('[collection]') || slot.reason.endsWith(UNBOUND_TAG) ? 5 : 1
   if (slot.kind === 'intra_tenant_role_premise') return 2
   return 3
 }
@@ -465,7 +477,8 @@ function planFrameSlots(ctx: SweepPlanCtx, frame: SweepFrameActors): { readonly 
     slots.push(makeIntraSlot(makeSlotId('intra_tenant_role_premise', [req.operationKey]), intraActor, victimTenant, req, id.role, 'owner-observed mutation; member-vs-owner confirmation requires an explicit host premise (never inferred)'))
   }
   const boundLeads = bindServerActionsToPolicyLeads(input.policyLeads ?? [], input.runtimeServerActions)
-  planHydratedFallbacks(routes, boundLeads, victimEntries, victimExemplarCount, victimTenant, victimOwner, crossAttacker, intraActor, slots)
+  planHydratedFallbacks(routes, boundLeads, victimEntries, victimExemplarCount, victimTenant, victimOwner, crossAttacker, intraActor, slots,
+    skipped)
   planProtocolMatrixSlots({ sdlOperations: input.sdlOperations ?? [], routes, victimEntries, victimTenant, crossAttacker, intraActor, policyLeads: boundLeads, obligations, exemplars, ...(input.runtimeServerActions ? { runtimeServerActions: input.runtimeServerActions } : {}), slots, slotScores })
   planExpandedProtocolSlots({ routes, sdlOperations: input.sdlOperations ?? [], exemplars, victimEntries, victimTenant, victimOwner, crossAttacker, intraActor, policyLeads: boundLeads, runtimeServerActions: input.runtimeServerActions ?? [], slots })
   slots.push(...planTenantHeaderSwapSlots({ ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries, ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}), ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}), maxSlots: Math.min(12, maxSlots) }))
@@ -645,18 +658,6 @@ function leadFromSweepAnomaly(
     vulnClass: SLOT_VULN_CLASS[slot.kind], targetOracle: 'authz', missingCheck, requiredPersonas, evidenceStrength: 0.95, specialistId: 'matrix_sweep',
     summary: `[matrix-sweep] Live authorization differential on ${decodedReq.operationKey}: ${slot.attackerPersona} got HTTP ${variantRes.status} (${variantDecoded.outcome}) while ${anonId} got HTTP ${anonRes.status} (${anonDecoded.outcome}); ${slot.reason}`,
   }
-}
-async function sendWithTimeout(transport: MatrixSweepTransport, req: MatrixSweepHttpRequest, timeoutMs: number, signal?: AbortSignal): Promise<MatrixSweepHttpResponse> {
-  if (signal?.aborted) throw Object.assign(new Error('matrix sweep aborted'), { name: 'AbortError' })
-  let timer: ReturnType<typeof setTimeout> | undefined, onAbort: (() => void) | undefined
-  try {
-    return await new Promise<MatrixSweepHttpResponse>((resolve, reject) => {
-      timer = setTimeout(() => reject(Object.assign(new Error(`matrix sweep request timed out after ${timeoutMs}ms`), { name: 'TimeoutError' })), timeoutMs)
-      timer.unref?.()
-      if (signal) { onAbort = () => reject(Object.assign(new Error('matrix sweep aborted'), { name: 'AbortError' })); signal.addEventListener('abort', onAbort, { once: true }) }
-      transport(req).then(resolve, reject)
-    })
-  } finally { if (timer !== undefined) clearTimeout(timer); if (signal && onAbort) signal.removeEventListener('abort', onAbort) }
 }
 function decodeSweepRespText(res: MatrixSweepHttpResponse, origin: string): string | undefined {
   if (tryParseJsonAny(res.bodyText) !== null) return res.bodyText

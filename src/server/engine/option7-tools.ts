@@ -464,7 +464,7 @@ async function executeRaceBurst(ctx: Option7ToolContext, branchId: string, asset
   }
   ctx.ledger.registerResource({ investigatorId: branchId, resourceType: 'race_burst_target', resourceId, origin, createdAt: ctx.now() })
   try {
-    const requestedCount = action.count ?? ctx.deps.raceBurstCount ?? 4
+    const requestedCount = action.count ?? 4
     const count = Math.min(20, Math.max(2, Math.floor(Number.isFinite(requestedCount) ? requestedCount : 4)))
     const race = ctx.deps.raceTransport ?? fanOutRace(ctx.deps.transport)
     const responses = await race({ origin: target.origin, method, path: sub.path, headers: sub.headers, ...(sub.body !== undefined ? { body: sub.body } : {}), principalId, ...(capabilityId !== undefined ? { capabilityId } : {}), count, ...(ctx.deps.raceTimeoutMs !== undefined ? { timeoutMs: ctx.deps.raceTimeoutMs } : {}) })
