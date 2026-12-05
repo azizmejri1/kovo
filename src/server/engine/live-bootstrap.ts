@@ -23,6 +23,7 @@ import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import type { recordWireExchange } from '../verify/exchange-recorder.ts'
 import type { createFindingSink, FindingSink } from '../verify/finding-sink.ts'
 import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
+import type { TenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
 import type { ReviewLeadEscrow } from '../verify/leads/lead-escrow.ts'
 import type { AssetFrontierStoreOptions, CrownJewelAsset } from './engine-types.ts'
 import type { RunCanaryRegistry } from './entity-factory.ts'
@@ -84,6 +85,7 @@ export type LiveRunGraph = RunGraph<{
   readonly frontierStore: AssetFrontierStoreOptions
   readonly findingSink: RunFindingSinkSlot
   readonly exchangeRecorder: RunExchangeRecorder
+  readonly tenantCustodyLease: TenantCustodyLease
 }>
 export interface LiveRunSessionClose {
   readonly workerStatus: 'complete' | 'failed'

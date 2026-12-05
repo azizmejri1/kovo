@@ -146,6 +146,7 @@ interface RunGraphBindings {
   readonly frontierStore: unknown
   readonly findingSink: unknown
   readonly exchangeRecorder: unknown
+  readonly tenantCustodyLease: unknown
 }
 
 /** The frozen, zero-optional per-run service graph built once by `composeRun`. */
@@ -170,6 +171,8 @@ export interface RunGraph<T extends RunGraphBindings> {
   readonly frontierStore: T['frontierStore']
   readonly findingSink: T['findingSink']
   readonly exchangeRecorder: T['exchangeRecorder']
+  /** C20: the run's ONE per-tenant custody lease, held by every proof pass's `seed -> probe -> anon` window. */
+  readonly tenantCustodyLease: T['tenantCustodyLease']
   readonly scope: RunScope
   readonly trace: SeamTrace
 }

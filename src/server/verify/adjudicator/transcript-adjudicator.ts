@@ -34,7 +34,9 @@ import {
   type ChoreographResponse, type ChoreographSendAsPersona,
 } from '../inline/verify-auto-choreograph.ts'
 import { experimentActorFacts, planForReplayPass, ReplayCreatedObjectBinder } from './experiment-replay-pass.ts'
-import { evaluateV11Claim, parseJsonSafe, type V11KisSink, type V11OracleClaim } from './v11-claim-adjudicator.ts'
+import { tenantCustodyKeysForArms, withOptionalTenantCustody, type TenantCustodyLease } from '../inline/tenant-custody-lease.ts'
+import { evaluateV11Claim, hostTenantMembershipsFromFactLog, parseJsonSafe } from './v11-claim-adjudicator.ts'
+import type { V11KisSink, V11OracleClaim } from './v11-claim-adjudicator.ts'
 
 export { choreographMissingControls, mergePathAndQuery }
 export type {
@@ -446,6 +448,9 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
   const ordered = factLog.orderedExchanges()
+  const v11Ctx = { kernel, factLog, personas, hostTenantMemberships: hostTenantMembershipsFromFactLog(factLog), kisSink: input.kisSink,
+    hostMintLedger: input.hostMintLedger, ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}),
+    hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint }
   // Default terminal = the LAST host-recorded probe-arm exchange (unlabeled exchanges default to `probe`), so a
   // reproducer that closes with a trailing anon/denied control still adjudicates its real attacker probe.
   const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined)
@@ -461,9 +466,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
 
   // 0) Recall v11 explicit oracle claims (K2a / K3 / K4 / AntiAbuseParity) over the full host-signed fact log.
   if (input.v11Claim) {
-    const v = evaluateV11Claim(input.v11Claim, {
-      kernel, factLog, personas, hostMintLedger: input.hostMintLedger, ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink,
-    })
+    const v = evaluateV11Claim(input.v11Claim, v11Ctx)
     const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
     return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact,
       ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
@@ -475,7 +478,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   if (bugClass === 'authz_tenancy' || bugClass === 'authz_rbac') {
     const opaqueClaim = bugClass === 'authz_rbac' ? buildOpaqueRoleRbacClaim({ factLog, ordered, termFact, operationKey, personas, ownerExchangeId: input.ownerExchangeId, hostRolePremises: input.hostRolePremises }) : null
     if (opaqueClaim) {
-      const v = evaluateV11Claim(opaqueClaim, { kernel, factLog, personas, hostMintLedger: input.hostMintLedger, ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint, kisSink: input.kisSink })
+      const v = evaluateV11Claim(opaqueClaim, v11Ctx)
       const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
       return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
     }
@@ -651,7 +654,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
 export interface AdjudicateWithChoreographyInput extends AdjudicateTranscriptInput {
   readonly sendAsPersona?: ChoreographSendAsPersona; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
   readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly victimSeedCandidates?: readonly ExperimentArm[]
-  readonly maxChoreographExchanges?: number
+  readonly maxChoreographExchanges?: number; readonly custodyLease?: TenantCustodyLease; readonly signal?: AbortSignal // C20 run custody
 }
 
 /** Adjudicate a host transcript and auto-choreograph missing differential controls once on typed rejects. */
@@ -665,12 +668,15 @@ export async function adjudicateTranscriptWithChoreography(input: AdjudicateWith
     : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance, input.exchangeOrigins) : [])
   const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
-  return runChoreographedAdjudication({
+  const custodyArms = [factLog.orderedExchanges().map(ex => ({ origin: ex.origin, principalId: ex.actor })), // C20 (sends only)
+    input.privilegedWitnessCandidates, input.baselineCollectionCandidates, input.victimSeedCandidates]
+  return withOptionalTenantCustody(input.sendAsPersona ? input.custodyLease : null,
+    () => tenantCustodyKeysForArms(custodyArms, personas, input.credentialProvenance), () => runChoreographedAdjudication({
     baseInput: { ...input, factLog, recordedExchanges: undefined, personas }, factLog, personas, adjudicate: adjudicateTranscript,
     sendAsPersona: input.sendAsPersona, privilegedWitnessCandidates: input.privilegedWitnessCandidates,
     baselineCollectionCandidates: input.baselineCollectionCandidates, victimSeedCandidates: input.victimSeedCandidates,
     maxChoreographExchanges: input.maxChoreographExchanges,
-  })
+  }), input.signal)
 }
 
 /**
@@ -682,14 +688,14 @@ export async function executeExperimentPlan(params: {
   readonly credentialProvenance?: CredentialProvenanceStore | null; readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean; readonly kisSink?: V11KisSink
   readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
-  readonly victimSeedCandidates?: readonly ExperimentArm[]
+  readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly custodyLease?: TenantCustodyLease; readonly signal?: AbortSignal
 }): Promise<TranscriptAdjudicationOutcome> {
   const { transport, personas } = params
   const replayCount = Math.max(1, Math.min(3, Math.floor(params.plan.replayCount ?? 2)))
   const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? true
   // Each pass mints + proves its OWN fresh canary on its OWN created object in its OWN fresh fact log (never a pass-1 anchor).
   const createdObjects = new ReplayCreatedObjectBinder()
-  const runOnce = async (passIndex: number): Promise<TranscriptAdjudicationOutcome> => {
+  const runPass = async (passIndex: number): Promise<TranscriptAdjudicationOutcome> => {
     const plan = planForReplayPass({
       ...params.plan, ...(params.privilegedWitnessCandidates ? { privilegedWitnessCandidates: params.privilegedWitnessCandidates } : {}),
       ...(params.baselineCollectionCandidates ? { baselineCollectionCandidates: params.baselineCollectionCandidates } : {}),
@@ -755,6 +761,10 @@ export async function executeExperimentPlan(params: {
     })
   }
 
+  const ep = params.plan, custodyArms = [ep.arms, ep.privilegedWitnessCandidates, ep.baselineCollectionCandidates, ep.victimSeedCandidates,
+    params.privilegedWitnessCandidates, params.baselineCollectionCandidates, params.victimSeedCandidates] // C20: every pass actor's tenant
+  const runOnce = (pass: number) => withOptionalTenantCustody(params.custodyLease,
+    () => tenantCustodyKeysForArms(custodyArms, personas, params.credentialProvenance), () => runPass(pass), params.signal)
   // The receipt stays anchored on pass 1 (the plan's own run-ledger mint); later passes only add independent replays.
   const first = await runOnce(0)
   if (!first.confirmed) return { ...first, replayVerifiedCount: 0 }

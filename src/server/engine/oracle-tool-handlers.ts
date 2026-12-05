@@ -222,7 +222,13 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
   const brokerFor = buildLiveExperimentTransport(deps), personas = deps.grant.personas ?? new Map(), credentialProvenance = deps.credentialProvenance ?? null
   const hostHints = { ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}) }
   return {
-    runExperiment: (plan: ExperimentPlan, steps: ReplayTranscriptExchange[], recorded: RecordedRequestExchange[]): Promise<TranscriptAdjudicationOutcome> => executeExperimentPlan({ plan: { ...hostHints, ...plan }, personas, credentialProvenance, transport: brokerFor(steps, recorded), kisSink: liveKisSink(deps.host.storage, deps.run.id) }),
+    runExperiment: (
+      plan: ExperimentPlan, steps: ReplayTranscriptExchange[], recorded: RecordedRequestExchange[],
+    ): Promise<TranscriptAdjudicationOutcome> =>
+      executeExperimentPlan({
+        plan: { ...hostHints, ...plan }, personas, credentialProvenance, transport: brokerFor(steps, recorded),
+        kisSink: liveKisSink(deps.host.storage, deps.run.id), custodyLease: deps.host.tenantCustodyLease, signal: deps.host.signal,
+      }),
     // LIVE transcript; choreographed controls are brokered, persisted + cited like arms
     async adjudicateLiveClaim(
       claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string,
@@ -231,7 +237,8 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
       const choreoRecorded: RecordedRequestExchange[] = [], broker = brokerFor([], choreoRecorded)
       const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas,
         kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
-        ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
+        ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }),
+        custodyLease: deps.host.tenantCustodyLease, signal: deps.host.signal })
       const cited = [...recorded, ...choreoRecorded].filter(ex => out.exchangeIds.includes(ex.exchangeId))
       const hostSteps = roleTaggedClaimSteps(cited, {
         probeExchangeId: claimProbeExchangeId(claim), targetPathAndQuery: out.receiptRow?.receipt.target.pathAndQuery ?? null,
