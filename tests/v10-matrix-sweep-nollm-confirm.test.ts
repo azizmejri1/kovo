@@ -48,6 +48,8 @@ import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
 import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
+import { createGqlRepairCache } from '../src/server/engine/matrix-sweep-gql-repair.ts'
+import { formatMatrixSweepSummary } from '../src/server/engine/matrix-sweep.ts'
 import { runCoordinatorMatrixSweep, type MatrixSweepStageHost } from '../src/server/engine/option7-matrix-sweep-stage.ts'
 import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -1296,4 +1298,86 @@ test('matrix sweep yields a confirmation grace window before the run deadline: f
   assert.equal(clean.summary?.stopReason, 'confirm_grace_reserved')
   assert.equal(clean.out.confirm.confirmed.length, 0, 'clean twin: 0 FP')
   assert.ok(Number(clean.summary?.confirmAttempted) > 0, 'clean twin still reaches the kernel (fail-closed reject)')
+})
+
+const gqlErrors = (...messages: string[]): string =>
+  JSON.stringify({ errors: messages.map(message => ({ message, extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } })) })
+
+test('GraphQL SDL slot repair: shapes connection (edges { node }) and scalar selections, negative-caches unsatisfiable docs, never poisons on authz errors', () => {
+  const cache = createGqlRepairCache(), scope = 'http://o /graphql'
+  const gql = (query: string, variables: Record<string, unknown> = {}) => JSON.stringify({ query, variables })
+  const conn = gql('query MatrixList_people { people { id } }')
+  const connFix = cache.repair(conn, scope, gqlErrors('Cannot query field "id" on type "PersonConnection".'))
+  assert.equal(JSON.parse(connFix!).query, 'query MatrixList_people { people { edges { node { id } } } }')
+  // Same document under another operation name: the learned repair applies BEFORE sending (no second invalid probe).
+  const rbacConn = JSON.parse(cache.prepare(gql('query MatrixRbacRead_people { people { id } }'), scope)!)
+  assert.equal(rbacConn.query, 'query MatrixRbacRead_people { people { edges { node { id } } } }')
+
+  const scalar = gql('query MatrixList_peopleCount { peopleCount { id } }')
+  const scalarErr = gqlErrors('Field "peopleCount" must not have a selection since type "Int" has no subfields.')
+  const scalarFix = cache.repair(scalar, scope, scalarErr)
+  assert.equal(JSON.parse(scalarFix!).query, 'query MatrixList_peopleCount { peopleCount }')
+
+  const typed = gql('query MatrixRead_note($id: ID!) { note(id: $id) { id title } }', { id: 'n1' })
+  const typedFix = cache.repair(typed, scope, gqlErrors('Variable "$id" of type "ID!" used in position expecting type "UUID!".'))
+  assert.equal(JSON.parse(typedFix!).query, 'query MatrixRead_note($id: UUID!) { note(id: $id) { id title } }')
+  const dropped = cache.repair(typed, scope, gqlErrors('Cannot query field "title" on type "Note".'))
+  assert.equal(JSON.parse(dropped!).query, 'query MatrixRead_note($id: UUID!) { note(id: $id) { id } }', 'edits accumulate per document')
+
+  // Required non-null argument the planner cannot satisfy: skip every later slot on this document.
+  const required = gql('query MatrixRead_person($id: ID!) { person(id: $id) { id } }', { id: 'p1' })
+  const reqErr = gqlErrors(
+    'Unknown argument "id" on field "Query.person".',
+    'Field "person" argument "filter" of type "PersonFilterInput!" is required, but it was not provided.',
+  )
+  assert.equal(cache.repair(required, scope, reqErr), null)
+  assert.equal(cache.prepare(required, scope), null)
+  assert.equal(cache.prepare(required, 'http://other /graphql'), required, 'negative cache is scoped per origin+path')
+
+  // Authorization / data errors are persona-dependent: never repaired, never negative-cached.
+  const authz = gql('query MatrixRead_task($id: ID!) { task(id: $id) { id } }', { id: 't1' })
+  const forbidden = JSON.stringify({ errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' } }] })
+  assert.equal(cache.repair(authz, scope, forbidden), null)
+  assert.equal(cache.prepare(authz, scope), authz)
+  assert.deepEqual({ ...cache.stats }, { repaired: 4, skipped: 1, unsatisfiable: 1 })
+})
+
+test('matrix sweep GraphQL SDL slots: validation failures are repaired or skipped once per document instead of re-sent per slot', async t => {
+  const srv = await startMultiMechanismTwin(t, 'vulnerable')
+  const fx = makeFixtures(srv.origin), inner = makeLoopbackTransport()
+  const invalid = new Map<string, number>(), sent = new Map<string, number>(), apiKeyDocs = new Map<string, number>()
+  const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1)
+  const transport: MatrixSweepTransport = async req => {
+    const parsed = req.path === '/graphql' && req.body ? (JSON.parse(req.body) as { query?: unknown }) : {}
+    const q = String(parsed.query ?? '')
+    const field = ['auditLogs', 'apiKey'].find(f => q.includes(`{ ${f}`))
+    if (!field) return inner(req)
+    bump(sent, field)
+    if (field === 'apiKey') bump(apiKeyDocs, q.replace(/^query \w+/, 'query'))
+    let body: string
+    const required = 'Field "apiKey" argument "filter" of type "ApiKeyFilter!" is required, but it was not provided.'
+    if (field === 'apiKey') body = gqlErrors(required)
+    else if (!q.includes('edges')) body = gqlErrors('Cannot query field "id" on type "AuditLogConnection".')
+    else body = JSON.stringify({ data: { auditLogs: { edges: [] } } })
+    if (body.includes('errors')) bump(invalid, field)
+    const headers = { 'content-type': 'application/json' }
+    return { status: 200, exchangeId: `ex_gql_${field}_${sent.get(field)}`, headers, bodyText: body }
+  }
+  const sdlOperations: GraphqlSdlOperation[] = [
+    ...fx.sdlOperations,
+    { type: 'Query', field: 'auditLogs', file: 'schema.graphql', line: 20 },
+    { type: 'Query', field: 'apiKey', file: 'schema.graphql', line: 21 },
+  ]
+  const sweep = await executeMatrixSweep({
+    allowedOrigins: [srv.origin], routes: fx.routes, principals: PRINCIPALS, transport,
+    wireCatalog: fx.catalog, personaLedger: fx.ledger, obligations: fx.obligations, sdlOperations,
+  })
+  assert.ok((sent.get('auditLogs') ?? 0) >= 3, `cross + privileged read slots must both probe auditLogs, got ${sent.get('auditLogs')}`)
+  assert.equal(invalid.get('auditLogs'), 1, 'connection selection is learned after ONE validation failure')
+  const perDoc = [...apiKeyDocs.values()]
+  assert.ok(perDoc.length >= 1 && perDoc.every(n => n === 1), `each unsatisfiable document is sent once: ${perDoc}`)
+  const stats = sweep.gqlRepair
+  assert.ok(stats && stats.repaired >= 1 && stats.skipped >= 1 && stats.unsatisfiable >= 1, JSON.stringify(stats))
+  const fact = formatMatrixSweepSummary(sweep, srv.origin).fact.data
+  assert.deepEqual(fact.gqlRepair, sweep.gqlRepair, 'repair/skip counts surface as structured telemetry')
 })

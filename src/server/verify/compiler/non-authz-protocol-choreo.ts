@@ -245,6 +245,19 @@ function pickRestrictedLeaves(
   return [best]
 }
 
+const prefixOverlap = (a: readonly string[], b: readonly string[]): boolean =>
+  a.slice(0, b.length).every((seg, i) => seg === b[i]) ||
+  b.slice(0, a.length).every((seg, i) => seg === a[i])
+/** Benign leaf is path-disjoint from every restricted path (no equal/ancestor/descendant, no re-rooted twin). */
+const disjointBenign =
+  (restricted: readonly (readonly string[])[], attackerValue: unknown) =>
+  ([p, v]: ScalarLeaf): boolean =>
+    v !== attackerValue && restricted.every(r => !prefixOverlap(p, r) && p.at(-1) !== r.at(-1))
+const MISSING_BENIGN = unavailable(
+  'mass_assignment: mass_assign_missing_benign_field',
+  'Cite a write containing at least one ordinary writable field alongside the restricted field.',
+)
+
 function synthesizeControlBody(
   variantBody: Record<string, unknown>,
   restrictedLeaves: readonly ScalarLeaf[],
@@ -268,7 +281,7 @@ function synthesizeControlBody(
         typeof v === 'string' &&
         v.trim().length > 0 &&
         !p.some(isProtoSeg) &&
-        !restrictedPaths.some(rp => samePath(rp, p)) &&
+        !restrictedPaths.some(rp => rp.at(-1) === p.at(-1)) &&
         !restrictedValues.has(v),
     )
     const chosen = beforeLeaves.find(([, v]) => !EMAIL_SHAPE_RE.test(String(v))) ?? beforeLeaves[0]
@@ -345,6 +358,8 @@ export async function choreographMassAssignment(
     restrictedLeaves.map(([p]) => p),
   )
 
+  const benignOk = disjointBenign([writePath], attackerValue)
+  if (!scalarLeaves(ctrl.body).filter(inScope(scope)).some(benignOk)) return MISSING_BENIGN
   let benignFact = await runWrite(ctrl.body)
   if (!benignFact) return null
   // 409 Conflict retry for non-email unique keys: append fresh suffix to first string leaf.
@@ -389,18 +404,16 @@ export async function choreographMassAssignment(
         scalarLeaves(cleanJson).find(([p]) => p.at(-1) === leafName && !p.some(isProtoSeg))?.[0] ??
         writePath.filter(seg => !isProtoSeg(seg)))
 
-  const benignLeaves = scalarLeaves(ctrl.body).filter(inScope(scope))
-  const [benignPath, benignValue] = benignLeaves.find(([p, v]) => {
-    if (samePath(p, writePath) || samePath(p, restrictedReadPath) || v === attackerValue)
-      return false
-    const echoed = readJsonPath(cleanJson, p)
-    return echoed.found && echoed.value === v
-  }) ??
-    benignLeaves.find(
-      ([p, v]) =>
-        !samePath(p, writePath) && !samePath(p, restrictedReadPath) && v !== attackerValue,
-    ) ??
-    benignLeaves[0] ?? [['benign'], '']
+  const benignLeaves = scalarLeaves(ctrl.body)
+    .filter(inScope(scope))
+    .filter(disjointBenign([writePath, restrictedReadPath], attackerValue))
+  const echoed = ([p, v]: ScalarLeaf) => {
+    const r = readJsonPath(cleanJson, p)
+    return r.found && r.value === v
+  }
+  const benignLeaf = benignLeaves.find(echoed) ?? benignLeaves[0]
+  if (!benignLeaf) return MISSING_BENIGN
+  const [benignPath, benignValue] = benignLeaf
 
   return {
     ok: true,

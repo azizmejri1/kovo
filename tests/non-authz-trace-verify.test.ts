@@ -117,6 +117,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
   }
 
   const accounts = new Map<string, AccountState>()
+  const wrapped = new Map<string, { role: string; name: string }>()
   const signupsByFam = new Map<string, Map<string, SignupRecord>>()
   const observedSignupEmails: string[] = []
   const observedProfileBios: string[] = []
@@ -189,6 +190,21 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
             rec ?? { email: 'seed@example.com', name: 'Seed', isAdmin: false },
           )
         }
+      }
+      if (route === 'wusers') {
+        // Envelope-wrapped profile: the restricted field is listed first in the readback (re-rooted under `data`).
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const acct = wrapped.get(fam!) ?? { role: 'user', name: 'Victim' }
+        wrapped.set(fam!, acct)
+        const view = () => (fam!.endsWith('-bare') ? { role: acct.role } : { ...acct })
+        if (req.method === 'GET') return sendJson(res, 200, { data: view() })
+        const body = await readJsonBody(req)
+        const inner = (body.data ?? {}) as Record<string, unknown>
+        const pick = (k: string) => (typeof body[k] === 'string' ? body[k] : inner[k]) as unknown
+        if (typeof pick('name') === 'string') acct.name = pick('name') as string
+        if (fam!.startsWith('v') && typeof pick('role') === 'string')
+          acct.role = pick('role') as string
+        return sendJson(res, 200, { data: view() })
       }
       if (route === 'signup' && req.method === 'POST') {
         if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
@@ -474,6 +490,80 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         assert.equal(verdict.verified, false)
         assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
       }
+    }
+  })
+
+  const rejectWhy = (v: Awaited<ReturnType<typeof verifyNonAuthzFinding>>): string =>
+    v.verified ? '' : `${v.failureCode} ${v.reason ?? ''}`
+  const runWrapped = async (fam: string, body: Record<string, unknown>) => {
+    wrapped.delete(fam)
+    const log = new HostFactLog()
+    log.recordExchange({
+      exchangeId: `ex-ma-wrap-${fam}`,
+      origin,
+      method: 'PATCH',
+      pathAndQuery: `/${fam}/wusers/me`,
+      status: 200,
+      requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify(body),
+      rawResponseBody: JSON.stringify({ data: { role: 'user', name: 'Victim' } }),
+      actor: 'user-a',
+    })
+    return verifyNonAuthzFinding({
+      oracle: 'mass_assignment',
+      factLog: log,
+      exchangeIds: [`ex-ma-wrap-${fam}`],
+      transport: makeTransport(),
+    })
+  }
+
+  test('mass_assignment: benign twin never reuses the restricted field re-rooted in the readback envelope (benign_not_distinct class) — TP confirms, 0 FP', async () => {
+    const vuln = await runWrapped('v-wrap', { role: 'admin' })
+    assert.equal(vuln.verified, true, rejectWhy(vuln))
+    assert.equal(vuln.oracleId, 'authority_twin_mass_assign')
+    const clean = await runWrapped('c-wrap', { role: 'admin' })
+    assert.equal(clean.verified, false)
+    assert.equal(clean.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
+  })
+
+  test('mass_assignment: restricted value equal to another field value gets a strictly distinct benign value — TP confirms, 0 FP', async () => {
+    for (const fam of ['v', 'c'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-ma-dupval-${fam}`,
+        origin,
+        method: 'PATCH',
+        pathAndQuery: `/${fam}/users/me`,
+        status: 200,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: JSON.stringify({ name: 'admin', role: 'admin' }),
+        rawResponseBody: JSON.stringify({ name: 'admin', role: fam === 'v' ? 'admin' : 'user' }),
+        actor: 'user-a',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: log,
+        exchangeIds: [`ex-ma-dupval-${fam}`],
+        transport: makeTransport(),
+      })
+      if (fam === 'v') assert.equal(verdict.verified, true, rejectWhy(verdict))
+      else {
+        assert.equal(verdict.verified, false)
+        assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
+      }
+    }
+  })
+
+  test('mass_assignment: no disjoint writable benign field fails closed with mass_assign_missing_benign_field before any write', async () => {
+    for (const fam of ['v-bare', 'c-bare']) {
+      const verdict = await runWrapped(fam, { role: 'admin' })
+      assert.equal(verdict.verified, false)
+      assert.equal(verdict.failureCode, 'mass_assignment_choreography_unavailable')
+      assert.match(verdict.reason ?? '', /mass_assign_missing_benign_field/)
+      assert.equal(wrapped.get(fam)?.role, 'user', 'preflight must not send the restricted write')
     }
   })
 
