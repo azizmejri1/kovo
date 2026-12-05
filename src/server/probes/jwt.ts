@@ -1,5 +1,6 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
 import type { BrokerHttpRequest, Grant } from '../boundary/transport/broker.ts'
+import { grantAllowsLocalLab } from '../core/config/index.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { randToken, redirectBaseFromLocation, responseSimilarity } from './context.ts'
 import type { DiffContext, DiffOutcome, InjectedRequest } from './context.ts'
@@ -13,7 +14,7 @@ export async function diffAuthProtocolAudit(
   grant: Grant,
 ): Promise<DiffOutcome> {
   const { req, runner, send, anomalies } = ctx
-  const localLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+  const localLab = grantAllowsLocalLab(grant)
   const tier = grant.tier ?? 1
   const checks: Array<Record<string, unknown>> = []
 

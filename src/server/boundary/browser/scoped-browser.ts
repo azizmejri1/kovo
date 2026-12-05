@@ -31,6 +31,7 @@ import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { evaluateBrowserScopeRequest, isRouteDenylisted } from '../../core/scope/policy.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
+import { grantAllowsLocalLab } from '../../core/config/index.ts'
 
 export interface BrowserSameSiteFetchRequest {
   origin: string
@@ -2827,7 +2828,7 @@ export class ScopedBrowser implements AsyncDisposable {
     if (tier === 0) throw new BrokerDenied('Scoped browser inspection is disabled in Tier 0 (offline prepared mode).')
     if (!Array.isArray(requests) || requests.length === 0) return []
     const results: BrowserVisitResult[] = []
-    const allowLocalLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+    const allowLocalLab = grantAllowsLocalLab(grant)
 
     for (const req of requests) {
       signal.throwIfAborted()
@@ -3205,7 +3206,7 @@ export class ScopedBrowser implements AsyncDisposable {
     deadline.throwIfAborted()
 
     const secrets = [...collectSecrets(req, grant), ...this.broker.getRegisteredSecrets()]
-    const allowLocalLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+    const allowLocalLab = grantAllowsLocalLab(grant)
     const secondOrderStorage = this.options.storage ?? grant.storage ?? this.broker.getStorage()
     const exchanges: BrokerExchangeResult[] = []
     const exchangeIds: string[] = []
@@ -3885,7 +3886,7 @@ export class ScopedBrowser implements AsyncDisposable {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(sessionTimeoutMs)])
     deadline.throwIfAborted()
 
-    const allowLocalLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+    const allowLocalLab = grantAllowsLocalLab(grant)
     const secondOrderStorage = this.options.storage ?? grant.storage ?? this.broker.getStorage()
     let stepBlockedOrigins = new Set<string>()
     const sessionWireVault = new BrowserWirePlaceholderVault()

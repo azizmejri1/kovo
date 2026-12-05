@@ -40,6 +40,8 @@ import {
   originRoleFor,
 } from '../../core/scope/policy.ts'
 import type { EnvironmentMode, ScopeHook, ScopePolicy, ScopeSurface } from '../../core/scope/policy.ts'
+import { grantAllowsLocalLab, resolveSafetyConfig, runtimeEnv } from '../../core/config/index.ts'
+import type { ConfigEnv } from '../../core/config/index.ts'
 
 export const MAX_ADMISSION_PATH_LENGTH = 8192
 const MAX_JSONRPC_CLASSIFICATION_CHARS = 64 * 1024
@@ -308,7 +310,7 @@ export interface RequestAdmissionEngineOptions {
   killSwitchCheck?: (tenantId: string | null) => { active: boolean; reason?: string }
   explicitDenylist?: AdmissionExplicitDenylist
   scopeHopValidator?: AdmissionScopeHopValidator
-  env?: NodeJS.ProcessEnv
+  env?: ConfigEnv
 }
 
 export interface GrantApprovalDegradation {
@@ -353,26 +355,19 @@ export function capabilityTierToAdmissionTier(tier: CapabilityTier | AdmissionTi
 // URL, port, origin scope, header & denylist primitives
 // ---------------------------------------------------------------------------
 
-export function isLocalLabEnabled(grant: Pick<AdmissionGrant, 'allowLocalLab'>, env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(grant.allowLocalLab && env.KOVO_ALLOW_LOCAL_LAB === '1')
+export function isLocalLabEnabled(grant: Pick<AdmissionGrant, 'allowLocalLab'>, env: ConfigEnv = runtimeEnv()): boolean {
+  return grantAllowsLocalLab(grant, env)
 }
 
-export function operatorApprovedPorts(env: NodeJS.ProcessEnv = process.env): number[] {
-  const raw = env.KOVO_ALLOWED_PORTS
-  if (!raw) return []
-  const out: number[] = []
-  for (const part of raw.split(',')) {
-    const n = Number(part.trim())
-    if (Number.isInteger(n) && n > 0 && n <= 65535) out.push(n)
-  }
-  return out
+export function operatorApprovedPorts(env: ConfigEnv = runtimeEnv()): readonly number[] {
+  return resolveSafetyConfig(env).allowedPorts
 }
 
 export function isPortAllowed(
   port: string,
   protocol: string,
   allowedPorts?: readonly number[],
-  env: NodeJS.ProcessEnv = process.env,
+  env: ConfigEnv = runtimeEnv(),
 ): boolean {
   if (!port) return true
   const defaultPort = protocol === 'https:' ? '443' : '80'
@@ -387,7 +382,7 @@ export function isSafeAdmissionUrl(
   allowQuery: boolean,
   localLab: boolean,
   allowedPorts?: readonly number[],
-  env: NodeJS.ProcessEnv = process.env,
+  env: ConfigEnv = runtimeEnv(),
 ): boolean {
   const validProtocol = url.protocol === 'https:' || (localLab && url.protocol === 'http:')
   if (!validProtocol || url.username || url.password || url.hash) return false
@@ -1112,8 +1107,8 @@ export class RequestAdmissionEngine {
     this.options = options
   }
 
-  private env(): NodeJS.ProcessEnv {
-    return this.options.env ?? process.env
+  private env(): ConfigEnv {
+    return this.options.env ?? runtimeEnv()
   }
 
   private checkExplicitDenylist(origin: string, pathAndQuery: string): { matchedRule: string; reason: string } | null {

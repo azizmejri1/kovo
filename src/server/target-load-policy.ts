@@ -11,6 +11,8 @@
 import ipaddr from 'ipaddr.js'
 import { defaultMaxRpsPerOrigin, maxWorkerConcurrency } from '../domain.ts'
 import { EgressGateway } from './boundary/egress/gateway.ts'
+import { parseClampedInt, runtimeEnv, TARGET_LOAD_ENV_KEYS } from './core/config/index.ts'
+import type { ConfigEnv } from './core/config/index.ts'
 import { isIpLiteralHost, registrableApex } from './public-suffix.ts'
 
 export type TargetClass = 'external' | 'loopback' | 'local_lab'
@@ -92,17 +94,8 @@ export const TARGET_LOAD_POLICY_HARD_CEILINGS = {
   phaseBConcurrency: maxWorkerConcurrency,
 } as const
 
-export const TARGET_LOAD_POLICY_ENV_KEYS = {
-  loopbackOriginMaxInFlight: 'KOVO_BROKER_LOOPBACK_IN_FLIGHT',
-  externalApexMaxRps: 'KOVO_EXTERNAL_APEX_MAX_RPS',
-  externalIpMaxRps: 'KOVO_EXTERNAL_IP_MAX_RPS',
-  externalIpMaxInFlight: 'KOVO_EXTERNAL_IP_MAX_IN_FLIGHT',
-  phase0OriginConcurrency: 'KOVO_PHASE0_ORIGIN_CONCURRENCY',
-  phase0BrowserConcurrency: 'KOVO_PHASE0_BROWSER_CONCURRENCY',
-  baselineCaptureConcurrency: 'KOVO_BASELINE_CAPTURE_CONCURRENCY',
-  phaseBConcurrency: 'KOVO_PHASE_B_CONCURRENCY',
-  workerConcurrency: 'KOVO_WORKER_CONCURRENCY',
-} as const
+/** Env knob names; single source of truth is the typed `KovoConfig` key registry. */
+export const TARGET_LOAD_POLICY_ENV_KEYS = TARGET_LOAD_ENV_KEYS
 
 /**
  * ONE authoritative HTTP target-load status taxonomy:
@@ -192,13 +185,9 @@ function parseClampedIntEnv(
   fallback: number,
   min: number,
   max: number,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: ConfigEnv = runtimeEnv(),
 ): number {
-  const raw = env[envKey]
-  if (raw === undefined || raw.trim() === '') return fallback
-  const parsed = Number(raw.trim())
-  if (!Number.isFinite(parsed) || parsed < min) return fallback
-  return Math.max(min, Math.min(max, Math.floor(parsed)))
+  return parseClampedInt(env[envKey], fallback, min, max)
 }
 
 /**
@@ -208,7 +197,7 @@ function parseClampedIntEnv(
 export function resolveBrokerPerOriginConcurrencyCap(
   origin: string,
   allowLocalLabOrigin = false,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: ConfigEnv = runtimeEnv(),
   targetClassOverride?: TargetClass,
 ): number {
   const targetClass = classifyTargetClass(origin, {
@@ -250,7 +239,7 @@ export function resolveBrokerPerOriginRpsCap(
  * Configurable via `KOVO_EXTERNAL_APEX_MAX_RPS` (clamped to `[1, 200]`, default `45` req/s).
  */
 export function resolveExternalApexRpsCap(
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: ConfigEnv = runtimeEnv(),
   overrideRps?: number,
 ): number {
   if (typeof overrideRps === 'number' && Number.isFinite(overrideRps) && overrideRps >= 1) {
@@ -271,7 +260,7 @@ export function resolveExternalApexRpsCap(
  * Configurable via `KOVO_EXTERNAL_IP_MAX_RPS` (clamped to `[1, 200]`, default `45` req/s).
  */
 export function resolveExternalIpRpsCap(
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: ConfigEnv = runtimeEnv(),
   overrideRps?: number,
 ): number {
   if (typeof overrideRps === 'number' && Number.isFinite(overrideRps) && overrideRps >= 1) {
@@ -291,7 +280,7 @@ export function resolveExternalIpRpsCap(
  * Configurable via `KOVO_EXTERNAL_IP_MAX_IN_FLIGHT` (clamped to `[1, 32]`, default `8`).
  */
 export function resolveExternalIpConcurrencyCap(
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: ConfigEnv = runtimeEnv(),
   overrideInFlight?: number,
 ): number {
   if (typeof overrideInFlight === 'number' && Number.isFinite(overrideInFlight) && overrideInFlight >= 1) {
@@ -396,7 +385,7 @@ export interface EffectiveTargetLoadPolicy {
 }
 
 export interface ResolveTargetLoadPolicyOptions {
-  env?: Readonly<Record<string, string | undefined>>
+  env?: ConfigEnv
   origins?: readonly string[]
   allowLocalLab?: boolean
   targetClassOverride?: TargetClass
@@ -420,7 +409,7 @@ function parsePhase0LaneEnv(
   envKey: string,
   fallback: number,
   ceiling: number,
-  env: Readonly<Record<string, string | undefined>>,
+  env: ConfigEnv,
 ): number {
   const parsed = Number.parseInt((env[envKey] ?? '').trim(), 10)
   if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, ceiling))
@@ -436,7 +425,7 @@ function parseBaselineCaptureLaneEnv(
   envKey: string,
   fallback: number,
   ceiling: number,
-  env: Readonly<Record<string, string | undefined>>,
+  env: ConfigEnv,
 ): number {
   const raw = env[envKey]
   if (raw === undefined || raw.trim() === '') return fallback
@@ -445,7 +434,7 @@ function parseBaselineCaptureLaneEnv(
   return Math.max(1, Math.min(ceiling, Math.floor(parsed)))
 }
 
-function parseOptionalPhaseBOverride(env: Readonly<Record<string, string | undefined>>): number | null {
+function parseOptionalPhaseBOverride(env: ConfigEnv): number | null {
   const raw = env[TARGET_LOAD_POLICY_ENV_KEYS.phaseBConcurrency] ?? env[TARGET_LOAD_POLICY_ENV_KEYS.workerConcurrency]
   if (raw === undefined || raw.trim() === '') return null
   const parsed = Number(raw.trim())
@@ -460,7 +449,7 @@ function parseOptionalPhaseBOverride(env: Readonly<Record<string, string | undef
 export function resolveTargetLoadPolicy(
   options: ResolveTargetLoadPolicyOptions = {},
 ): EffectiveTargetLoadPolicy {
-  const env = options.env ?? process.env
+  const env = options.env ?? runtimeEnv()
   const allowLocalLab = Boolean(options.allowLocalLab)
   const targetClassOverride = options.targetClassOverride
   const requestedRps = options.requestedMaxRpsPerOrigin ?? TARGET_LOAD_POLICY_DEFAULTS.defaultMaxRpsPerOrigin

@@ -1,5 +1,6 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
 import { matchesApprovedEndpointPattern } from '../boundary/transport/approval-judge.ts'
+import { grantAllowsLocalLab } from '../core/config/index.ts'
 import type { BrokerExchangeResult, Grant } from '../boundary/transport/broker.ts'
 import { responseSimilarity, setQueryParam } from './context.ts'
 import type { DiffContext, DiffOutcome, InjectedRequest, ProbeDifferentialRequest } from './context.ts'
@@ -258,7 +259,7 @@ export async function resolveGraphqlArgQuery(
 
 export async function diffGraphqlSurface(ctx: DiffContext, grant: Grant): Promise<DiffOutcome> {
   const { req, send, notes, anomalies } = ctx
-  const localLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+  const localLab = grantAllowsLocalLab(grant)
   const tier = grant.tier ?? 1
   const useGet = req.method === 'GET'
   const gql = (

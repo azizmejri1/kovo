@@ -1,5 +1,6 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
 import { randomInt } from 'node:crypto'
+import { grantAllowsLocalLab } from '../core/config/index.ts'
 import { BrokerApprovalRequired, BrokerDenied } from '../boundary/transport/broker.ts'
 import type { BrokerExchangeResult, Grant } from '../boundary/transport/broker.ts'
 import { dbErrorDialect, injectParam, randToken, responseSimilarity } from './context.ts'
@@ -505,7 +506,7 @@ export function assessTimingDifferential(sample: TimingDifferentialSample): Timi
 
 export async function diffSqlTimeDifferential(ctx: DiffContext, grant: Grant): Promise<DiffOutcome> {
   const { req, send, anomalies } = ctx
-  const localLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+  const localLab = grantAllowsLocalLab(grant)
   const tier = grant.tier ?? 1
   const location: SurfaceParamLocation = req.paramLocation ?? (req.method && req.method !== 'GET' ? 'json' : 'query')
   const method = req.method ?? (['json', 'form', 'xml', 'graphql_var'].includes(location) ? 'POST' : 'GET')
