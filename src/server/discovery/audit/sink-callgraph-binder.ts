@@ -15,36 +15,39 @@ import { MAX_SINK_CALL_DEPTH } from '../../run-safety-budgets.ts'
 import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
 import type { RouteIRSourceFile } from '../route-ir/types.ts'
 
-/** Space-separated vocabulary table (keeps grammar token tables one line each). */
-export const words = (s: string): readonly string[] => s.split(' ')
-
 // ---- privilege-tier lattice -------------------------------------------------------------------------------------
 
 /** Ordered privilege tiers (weakest first): `public < authenticated < tenant_member < tenant_admin_or_owner < step_up_mfa`. */
-const PRIVILEGE_TIERS = [
-  'public',
-  'authenticated',
-  'tenant_member',
-  'tenant_admin_or_owner',
-  'step_up_mfa',
-] as const
-export type PrivilegeTier = (typeof PRIVILEGE_TIERS)[number]
-export const tierRank = (t: PrivilegeTier): number => PRIVILEGE_TIERS.indexOf(t)
+const TIER_RANK = {
+  public: 0,
+  authenticated: 1,
+  tenant_member: 2,
+  tenant_admin_or_owner: 3,
+  step_up_mfa: 4,
+} as const
+export type PrivilegeTier = keyof typeof TIER_RANK
+export const tierRank = (t: PrivilegeTier): number => TIER_RANK[t]
 
-const STEP_UP_TOKENS: readonly string[] = words(
-  'totp otp mfa 2fa twofactor stepup reauthenticat webauthn',
-)
-const ADMIN_TOKENS: readonly string[] = words('admin owner superuser superadmin isstaff')
-const MEMBER_TOKENS: readonly string[] = words(
-  'member membership manager maintainer teamaccess orgaccess tenantaccess belongsto',
-)
-const AUTHN_TOKENS: readonly string[] = words(
-  'protected authenticated requireauth requireuser getsession getserversession currentuser withauth authed session requirelogin loginrequired jwt',
-)
+const STEP_UP_TOKENS: readonly string[] =
+  'totp otp mfa 2fa twofactor stepup reauthenticat webauthn'.split(' ')
+const MEMBER_TOKENS: readonly string[] =
+  'member membership manager maintainer teamaccess orgaccess tenantaccess belongsto'.split(' ')
+const AUTHN_TOKENS: readonly string[] =
+  'protected authenticated requireauth requireuser getsession getserversession currentuser withauth authed session requirelogin loginrequired jwt'.split(
+    ' ',
+  )
 const norm = (s: string): string => s.toLowerCase().split('_').join('').split('-').join('')
 
-/** Strongest privilege tier evidenced by guard identifiers / guard call text (lexical, vocabulary of the guard grammar only). */
-export function privilegeTierOf(guardTexts: readonly string[]): PrivilegeTier {
+/**
+ * Strongest privilege tier evidenced by guard identifiers / guard call text. Role words come from the caller's
+ * canonical role ladder (most privileged first, e.g. the policy extractor's `ROLE_RANK`): roles ranked at or above
+ * `admin` are `tenant_admin_or_owner`, every lower role is `tenant_member` (no second role vocabulary here).
+ */
+export function privilegeTierOf(
+  guardTexts: readonly string[],
+  roleLadder: readonly string[],
+): PrivilegeTier {
+  const adminAt = roleLadder.indexOf('admin')
   let best: PrivilegeTier = 'public'
   const raise = (t: PrivilegeTier): void => {
     if (tierRank(t) > tierRank(best)) best = t
@@ -56,8 +59,13 @@ export function privilegeTierOf(guardTexts: readonly string[]): PrivilegeTier {
       (t.includes('verify') || t.includes('require') || t.includes('assert') || t.includes('check'))
     )
       raise('step_up_mfa')
-    else if (ADMIN_TOKENS.some(k => t.includes(k))) raise('tenant_admin_or_owner')
-    else if (MEMBER_TOKENS.some(k => t.includes(k))) raise('tenant_member')
+    else if (roleLadder.some((k, i) => i <= adminAt && t.includes(k)))
+      raise('tenant_admin_or_owner')
+    else if (
+      roleLadder.some((k, i) => i > adminAt && t.includes(k)) ||
+      MEMBER_TOKENS.some(k => t.includes(k))
+    )
+      raise('tenant_member')
     else if (AUTHN_TOKENS.some(k => t.includes(k))) raise('authenticated')
   }
   return best
@@ -96,7 +104,7 @@ interface ImportRef {
   readonly imported: string
 }
 const NON_CALLER_PARAMS: ReadonlySet<string> = new Set(
-  words('ctx context res reply response next session info h c'),
+  'ctx context res reply response next session info h c'.split(' '),
 )
 // kovo-cap: physical:SINK_REACH_FANOUT
 const REACH_FANOUT_PER_ENTRY = 64

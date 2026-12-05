@@ -21,6 +21,7 @@ import {
 } from '../../run-safety-budgets.ts'
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
+import { ROLE_RANK } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
 
 export type SinkFamily =
@@ -90,7 +91,6 @@ export interface CompiledSinkReport {
   readonly slicesDropped: number
 }
 
-const w = cg.words
 /** kind -> [family, suggested kernel oracle]. */
 const KIND_META: Readonly<Record<SinkHypothesisKind, readonly [SinkFamily, string]>> = {
   unscoped_orm_access: ['orm_tenant_scope', 'tenancy-visibility'],
@@ -102,50 +102,57 @@ const KIND_META: Readonly<Record<SinkHypothesisKind, readonly [SinkFamily, strin
   unverified_identity_merge: ['identity_merge', 'identity-binding'],
 }
 const PK_OPS = new Set(
-  w(
-    'findUnique findUniqueOrThrow findFirst findFirstOrThrow update upsert delete findOne findOneBy',
-  ).concat(w('findOneOrFail findOneByOrFail softDelete remove')),
+  'findUnique findUniqueOrThrow findFirst findFirstOrThrow update upsert delete findOne findOneBy'
+    .split(' ')
+    .concat('findOneOrFail findOneByOrFail softDelete remove'.split(' ')),
 )
-const WRITE_OPS = new Set(w('create createMany update updateMany upsert save insert'))
-const OWNER_CALL = w(
-  'assert ensure check verify authoriz can require guard permission access ismember belongs',
+const WRITE_OPS = new Set('create createMany update updateMany upsert save insert'.split(' '))
+/** Ownership / membership check callee grammar (dominance also accepts {@link MEMBER_CALL} callees). */
+const OWNER_CALL = 'assert ensure check verify authoriz can require access belongs'.split(' ')
+const MEMBER_CALL = 'member membership access belong assert ensure verify check authoriz can'.split(
+  ' ',
 )
-const MEMBER_CALL = w('member membership access belong assert ensure verify check authoriz can')
 const OUTBOUND = new Set(
-  w(
-    'fetch axios axios.get axios.post axios.put axios.patch axios.request got got.get got.post',
-  ).concat(
-    w('http.request http.get https.request https.get ky ky.get undici.request request needle'),
-  ),
+  'fetch axios axios.get axios.post axios.put axios.patch axios.request got got.get got.post'
+    .split(' ')
+    .concat(
+      'http.request http.get https.request https.get ky ky.get undici.request request needle'.split(
+        ' ',
+      ),
+    ),
 )
-const URL_GUARD = w(
-  'allowlist allowedhost allowedorigin isallowed validateurl safeurl isprivate ssrf',
-).concat(w('assertpublic hostallow whitelist pinned'))
+const URL_GUARD = 'allowlist allowedhost allowedorigin isallowed validateurl safeurl isprivate ssrf'
+  .split(' ')
+  .concat('assertpublic hostallow whitelist pinned'.split(' '))
 /** Matched against CALLEE names only (a `totpSecret: null` data key is the sink, never the check). */
-const STEP_UP_CALL = w(
-  'totp otp authenticator verifytwofactor verify2fa verifycode reauthenticat',
-).concat(
-  w('verifypassword comparepassword checkpassword bcryptcompare argon2verify stepup webauthn'),
+const STEP_UP_CALL = 'totp otp authenticator verifytwofactor verify2fa verifycode reauthenticat'
+  .split(' ')
+  .concat(
+    'verifypassword comparepassword checkpassword bcryptcompare argon2verify stepup webauthn'.split(
+      ' ',
+    ),
+  )
+const FACTOR_KEYS = 'twofactorenabled mfaenabled totpenabled otpenabled twofactorsecret totpsecret'
+  .split(' ')
+  .concat('mfasecret otpsecret'.split(' '))
+const FACTOR_CALLS = 'disable2fa disabletwofactor disablemfa removemfa disabletotp removetwofactor'
+  .split(' ')
+  .concat('deleteuser deleteaccount'.split(' '))
+const VERIFIED = 'emailverified verifiedemail isverified emailverifiedat verified'.split(' ')
+const IDENTITY_CTX = 'auth sso oauth callback invite signin login link saml oidc provider'.split(
+  ' ',
 )
-const FACTOR_KEYS = w(
-  'twofactorenabled mfaenabled totpenabled otpenabled twofactorsecret totpsecret',
-).concat(w('mfasecret otpsecret'))
-const FACTOR_CALLS = w(
-  'disable2fa disabletwofactor disablemfa removemfa disabletotp removetwofactor',
-).concat(w('deleteuser deleteaccount'))
-const VERIFIED = w('emailverified verifiedemail isverified emailverifiedat verified')
-const IDENTITY_CTX = w('auth sso oauth callback invite signin login link saml oidc provider')
-const LINK_MODELS = w('account identity membership member oauthaccount provider')
-const POLY_OUTBOUND = w(
-  'requests.get( requests.post( httpx.get( httpx.post( urlopen( http.Get(',
-).concat(
-  w(
-    'http.Post( http.NewRequest( Net::HTTP.get( HTTParty.get( Faraday.get( getForObject( URI.open(',
-  ),
-)
-const POLY_REQUEST = w(
-  'request.args request.GET request.json request.data request.form params[',
-).concat(w('r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'))
+const LINK_MODELS = 'account identity membership member oauthaccount provider'.split(' ')
+const POLY_OUTBOUND = 'requests.get( requests.post( httpx.get( httpx.post( urlopen( http.Get('
+  .split(' ')
+  .concat(
+    'http.Post( http.NewRequest( Net::HTTP.get( HTTParty.get( Faraday.get( getForObject( URI.open('.split(
+      ' ',
+    ),
+  )
+const POLY_REQUEST = 'request.args request.GET request.json request.data request.form params['
+  .split(' ')
+  .concat('r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'.split(' '))
 const EQ_OPS = new Set([
   ts.SyntaxKind.EqualsEqualsEqualsToken,
   ts.SyntaxKind.ExclamationEqualsEqualsToken,
@@ -268,7 +275,8 @@ function dominated(
         const where = propOf(objArg(n), 'where', sf)
         const scoped =
           where && dao.tenantStemsIn(keysOf(where, sf).join(' ')).length > 0 && hits(where)
-        found = has(norm(calleeOf(n, sf).split('.').pop() ?? ''), OWNER_CALL) || Boolean(scoped)
+        const last = norm(calleeOf(n, sf).split('.').pop() ?? '')
+        found = has(last, OWNER_CALL) || has(last, MEMBER_CALL) || Boolean(scoped)
       } else if (ts.isBinaryExpression(n) && EQ_OPS.has(n.operatorToken.kind) && hits(n)) {
         found = dao.tenantStemsIn(n.getText(sf)).length > 0
       }
@@ -397,7 +405,11 @@ function headerFamily(e: Entry, g: cg.SinkCallGraph, extra: ReadonlySet<string>,
         n,
         x => ts.isCallExpression(x) || ts.isElementAccessExpression(x),
       )
-      if (!owner || !/header/i.test(owner.getText(sf).slice(0, 80))) return
+      const reader =
+        owner && (ts.isCallExpression(owner) || ts.isElementAccessExpression(owner))
+          ? owner.expression
+          : undefined
+      if (!owner || !reader || !/header/i.test(reader.getText(sf))) return
       const decl = ts.findAncestor(owner, ts.isVariableDeclaration)
       const names = new Set(decl ? dao.identifiersIn(decl.name.getText(sf)) : [])
       const h = n.text.toLowerCase()
@@ -480,22 +492,25 @@ function entryTier(e: Entry, g: cg.SinkCallGraph): cg.PrivilegeTier {
   const lits = (ns: readonly ts.Node[]): string[] =>
     ns.filter(ts.isStringLiteralLike).map(x => x.text)
   for (const s of sitesOf(e, g)) {
-    const guardish = has(norm(s.op), OWNER_CALL) || /role/i.test(s.c.getText(s.sf).slice(0, 200))
+    const roleArgs = s.c.arguments.some(a => /role/i.test(a.getText(s.sf)))
+    const guardish = has(norm(s.op), OWNER_CALL) || /role/i.test(s.callee) || roleArgs
     if (s.r.depth <= 1 && guardish) texts.push(s.callee, ...lits(s.c.arguments))
   }
   for (const r of e.reached.filter(x => x.depth <= 1)) {
     const sf = g.sourceFile(r.file)!
+    const holderText = (n: ts.Node): string =>
+      (ts.isCallExpression(n.parent) ? n.parent.expression : n.parent).getText(sf)
     const visit = (n: ts.Node): void => {
       if (ts.isBinaryExpression(n) && /role/i.test(n.left.getText(sf)))
         texts.push(...lits([n.right]))
-      if (ts.isArrayLiteralExpression(n) && /role/i.test(n.parent.getText(sf).slice(0, 200))) {
+      if (ts.isArrayLiteralExpression(n) && /role/i.test(holderText(n))) {
         texts.push(...lits(n.elements))
       }
       ts.forEachChild(n, visit)
     }
     if (r.node.body) visit(r.node.body)
   }
-  return cg.privilegeTierOf(texts)
+  return cg.privilegeTierOf(texts, ROLE_RANK)
 }
 
 function roleTierFamily(entries: readonly Entry[], mk: (e: Entry) => Emit): void {
@@ -684,7 +699,9 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       rec,
       kind: poly ? ('polyglot_controller' as const) : rec.protocol,
       operationKey: bound ? `${page}#next-action:${bound.actionId.toLowerCase()}` : rec.opKey,
-      mutation: !w('GET HEAD OPTIONS QUERY SUBSCRIPTION').includes(rec.method.toUpperCase()),
+      mutation: !'GET HEAD OPTIONS QUERY SUBSCRIPTION'
+        .split(' ')
+        .includes(rec.method.toUpperCase()),
       tier: 'public' as cg.PrivilegeTier,
     }
     if (poly) {

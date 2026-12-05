@@ -12,6 +12,7 @@ import {
   type CompiledSinkHypothesis,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import { privilegeTierOf } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
+import { ROLE_RANK } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 
 const roots: string[] = []
@@ -374,11 +375,11 @@ describe('sink hypothesis compiler', () => {
   })
 
   it('classifies guards into the privilege-tier lattice', () => {
-    assert.equal(privilegeTierOf([]), 'public')
-    assert.equal(privilegeTierOf(['requireAuth']), 'authenticated')
-    assert.equal(privilegeTierOf(['MANAGER']), 'tenant_member')
-    assert.equal(privilegeTierOf(['requireAuth', 'OWNER']), 'tenant_admin_or_owner')
-    assert.equal(privilegeTierOf(['verifyTotpCode']), 'step_up_mfa')
+    assert.equal(privilegeTierOf([], ROLE_RANK), 'public')
+    assert.equal(privilegeTierOf(['requireAuth'], ROLE_RANK), 'authenticated')
+    assert.equal(privilegeTierOf(['MANAGER'], ROLE_RANK), 'tenant_member')
+    assert.equal(privilegeTierOf(['requireAuth', 'OWNER'], ROLE_RANK), 'tenant_admin_or_owner')
+    assert.equal(privilegeTierOf(['verifyTotpCode'], ROLE_RANK), 'step_up_mfa')
   })
 })
 

@@ -254,7 +254,7 @@ const DENY_SIGNAL_RE =
 /** Deny lines (+ their condition line) classified on the tier lattice: a member / authn-only deny is a weak guard, not a veto. */
 const opaqueDeny = (body: readonly string[]): boolean => {
   const at = body.flatMap((l, k) => (DENY_SIGNAL_RE.test(l) ? [body[k - 1] ?? '', l] : []))
-  const tier = privilegeTierOf(at.flatMap(l => identifiersIn(stripStrings(l)).concat(/["'`](\w+)["'`]/.exec(l)?.[1] ?? '')))
+  const tier = privilegeTierOf(at.flatMap(l => [...identifiersIn(stripStrings(l)), /["'`](\w+)["'`]/.exec(l)?.[1] ?? '']), ROLE_RANK)
   return at.length > 0 && tier !== 'authenticated' && tier !== 'tenant_member'
 }
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
