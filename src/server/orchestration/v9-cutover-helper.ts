@@ -24,6 +24,8 @@ import type { NamedSecret } from '../redact.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { Run, Store } from '../store.ts'
 import { persistMatrixTenancyFinding } from '../verify/inline/matrix-tenancy-corroborator.ts'
+import { recordWireExchange } from '../verify/exchange-recorder.ts'
+import { createFindingSink } from '../verify/finding-sink.ts'
 import { stripNamedSecrets } from '../engine/corroborated-verify-helpers.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
 import {
@@ -164,13 +166,15 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
   hydratePersonaLedgerFromStorage(personaLedger, host.storage, run.id, secrets)
   const coverage = createV9CoverageLedger(host, run, assignment.id), repoDir = resolveV9RepoDir(host.storage, run.projectId)
   const runtimeServerActions: RuntimeServerAction[] = loadRuntimeServerActionsFromStorage(host.storage, run.id)
-  let probesSent = 0, confirmedPersisted = 0
+  let probesSent = 0
+  const findingSink = createFindingSink({ storage: host.storage, run, assignment, secrets, coverage })
   const shouldStop = (): string | null => (host.signal.aborted ? 'aborted' : Date.now() >= deadlineMs ? 'timed_out' : null)
   const brokerTransport: MatrixSweepTransport = async req => {
     const { brokerReq } = toBrokerRequest({ run, assignmentId: assignment.id, grant, secrets }, req, () => undefined, breaker.requestTimeoutMs)
     const res: BrokerExchangeResult = await sendThroughHostBreaker(breaker, req.origin, { aborted: () => host.signal.aborted, emitQuarantined: (msg, detail) => { try { host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail }) } catch { /* ignore */ } } }, () => host.broker.executeHttp(brokerReq, grant, host.signal))
     probesSent += 1
-    const saved = host.storage.recordExchange({ runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery, personaHandle: res.personaHandle ?? req.principalId ?? null, status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders, body: res.body, durationMs: res.durationMs, secrets })
+    const saved = recordWireExchange(host.storage, { run, assignmentId: assignment.id, exchange: res, secrets,
+      requestedPersona: req.principalId })
     host.storage.noteEndpointProbe({ runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, testedClass: 'v10_matrix_sweep', source: 'surface_probe', status: res.status })
     const finalPath = res.finalPathAndQuery ?? res.pathAndQuery
     const finalUrl = res.finalOrigin && finalPath ? `${res.finalOrigin}${finalPath}` : undefined
@@ -194,7 +198,8 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
     const runtimeCatalogs = loadPhase0RuntimeCatalogsFromStorage(host.storage, run.id), sdlOperations = mergeGraphqlSdlOperations(diskSdlOperations, runtimeCatalogs.sdlOperations)
     const baseRoutes = mergePhase0CatalogRoutes(bootstrapV9Routes(host.storage, run), runtimeCatalogs, approvedOrigins)
     if (primaryOrigin && approvedOrigins.length > 0 && !host.signal.aborted) {
-      const onConfirmed = (outcome: Parameters<typeof persistMatrixTenancyFinding>[0]['outcome']) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) confirmedPersisted += 1; return p }
+      const onConfirmed = (outcome: Parameters<typeof persistMatrixTenancyFinding>[0]['outcome']) =>
+        persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, sink: findingSink })
       const onEvent = (kind: string, message: string, detail: Record<string, unknown>) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore */ } }
       // ONE authoritative pipeline for BOTH modes (enrich -> seed -> pre-sweep FK confirm -> sweep -> kernel confirm), run-scoped canary registry + breaker.
       const out = await runOption7MatrixSweepPipeline({
@@ -202,13 +207,18 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
         ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}), repoDir, hostBreaker: breaker, canaryRunId: run.id, signal: host.signal, shouldStop, onConfirmed, onEvent,
       })
       sweep = out.result; confirm = out.confirm
+      const confirmedPersisted = findingSink.confirmedPersisted
       const tel = out.telemetry, seededObjectsCount = sweep.seededObjectsCount ?? 0, enrichedRoutesCount = sweep.enrichedRoutesCount ?? 0
       try { host.storage.addFact(run, assignment, { kind: tel.fact.kind, origin: tel.fact.origin, summary: tel.fact.summary.slice(0, 320), data: tel.fact.data, secrets }) } catch { /* ignore */ }
       try { host.storage.event(run.id, 'v10.matrix_sweep.completed', tel.note, { mode: 'no_llm', sweepId: sweep.sweepId, slotsPlanned: sweep.slotsPlanned, slotsExecuted: sweep.slotsExecuted, anomaliesFound: sweep.anomaliesFound, confirmAttempted: confirm.attempted, confirmRejected: confirm.rejected, confirmedPersisted, seededObjectsCount, enrichedRoutesCount, probesSent, obligationsCount: obligations.length, policyLeadsCount: policyLeads.length, elapsedMs: Date.now() - startedAt }) } catch { /* ignore */ }
     }
     completedCleanly = !sweep.aborted && shouldStop() === null
-  } finally { closeMatrixNoLlmRun(host, run, assignment.id, wireCatalog, breaker, secrets, disposeClones, releaseLiveClaim, confirmedPersisted, probesSent, completedCleanly) }
-  return { sweep, confirm, probesSent, confirmedPersisted }
+  } finally {
+    const confirmedPersisted = findingSink.confirmedPersisted
+    closeMatrixNoLlmRun(host, run, assignment.id, wireCatalog, breaker, secrets, disposeClones, releaseLiveClaim, confirmedPersisted,
+      probesSent, completedCleanly)
+  }
+  return { sweep, confirm, probesSent, confirmedPersisted: findingSink.confirmedPersisted }
 }
 
 /**
