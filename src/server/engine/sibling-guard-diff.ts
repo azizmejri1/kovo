@@ -92,6 +92,10 @@ interface RouteFacts {
   readonly headerOnly: boolean
   readonly privileged: boolean
   readonly exempt: boolean
+  /** `isCredentialEndpoint(r.path)`, computed once per route (cohort votes read it O(routes x siblings) times). */
+  readonly credential: boolean
+  /** Carries an auth-family role (auth / admin / gateway); also read O(routes x siblings) times. */
+  readonly authFamily: boolean
 }
 
 function factsOf(r: StaticRouteEntry): RouteFacts {
@@ -102,12 +106,13 @@ function factsOf(r: StaticRouteEntry): RouteFacts {
   const authCalls = r.authCalls.filter(a => AUTH_FAMILY.has(a.role))
   const headerOnly = authGuards.length > 0 && authGuards.every(g => g.strength === 'header_presence_only') && !authCalls.some(a => a.validates)
   return {
+    credential: isCredentialEndpoint(r.path), authFamily: [...roles].some(x => AUTH_FAMILY.has(x)),
     r, roles, headerOnly, authStrong: (authGuards.length > 0 || authCalls.length > 0) && !headerOnly,
     privileged: r.sinks.some(s => PRIVILEGED_SINKS.has(s.tag)), exempt: isPublicInfra(r.path) || r.declaredPublic === true || r.kind === 'agent_skill',
   }
 }
 
-const hasAuthFamily = (f: RouteFacts): boolean => [...f.roles].some(x => AUTH_FAMILY.has(x))
+const hasAuthFamily = (f: RouteFacts): boolean => f.authFamily
 
 function firstSegments(path: string): string {
   const segs = path.split('/').filter(s => s && !s.startsWith(':') && s !== '*')
@@ -151,72 +156,135 @@ function anomaly(
   }
 }
 
-interface CohortHit { readonly key: string; readonly with: RouteFacts[]; readonly withGuard: number; readonly total: number }
+interface CohortHit { readonly key: string; readonly with: readonly RouteFacts[]; readonly withGuard: number; readonly total: number }
+
+/** One cohort vote: which siblings count (`eligible`) and which of those carry the guard (`has`). */
+interface Vote { readonly eligible: (s: RouteFacts) => boolean; readonly has: (s: RouteFacts) => boolean }
+const comparable = (s: RouteFacts): boolean => !s.exempt && !s.credential
+const VOTE_AUTH: Vote = { eligible: comparable, has: hasAuthFamily }
+const VOTE_GATEWAY: Vote = { eligible: comparable, has: s => s.roles.has('gateway') }
+const VOTE_STRONG: Vote = { eligible: comparable, has: s => s.authStrong }
+const VOTE_ADMIN: Vote = { eligible: comparable, has: s => s.roles.has('admin') }
+const VOTE_RATE_LIMIT: Vote = { eligible: s => !s.exempt, has: s => s.roles.has('rate_limit') }
+
+/** Eligible / guarded members of one router group inside a wider cohort. */
+interface GroupTally { eligible: number; readonly with: RouteFacts[] }
+/**
+ * Tallies of one (vote, cohort) pair, built once in cohort order. Each route's vote then subtracts its own
+ * contribution in O(1) instead of rescanning the cohort (O(routes x cohort) blocked the host event loop at run scale).
+ */
+interface CohortTally {
+  readonly eligible: number
+  readonly with: readonly RouteFacts[]
+  /** Per router group, in first-eligible-member order. */
+  readonly groups: ReadonlyMap<string, GroupTally>
+  /** Groups whose guarded share is >= MAJORITY, and their guarded members concatenated in group order. */
+  readonly voters: number
+  readonly voterWith: readonly RouteFacts[]
+}
+type CohortIndex = (key: string, vote: Vote) => CohortTally
+
+function tallyCohort(members: readonly RouteFacts[], vote: Vote): CohortTally {
+  let eligible = 0
+  const withGuard: RouteFacts[] = [], groups = new Map<string, GroupTally>()
+  for (const m of members) {
+    if (!vote.eligible(m)) continue
+    eligible += 1
+    let g = groups.get(m.r.routerGroup)
+    if (!g) { g = { eligible: 0, with: [] }; groups.set(m.r.routerGroup, g) }
+    g.eligible += 1
+    if (vote.has(m)) { withGuard.push(m); g.with.push(m) }
+  }
+  let voters = 0
+  const voterWith: RouteFacts[] = []
+  for (const g of groups.values()) {
+    if (g.with.length / g.eligible < MAJORITY) continue
+    voters += 1
+    for (const m of g.with) voterWith.push(m)
+  }
+  return { eligible, with: withGuard, groups, voters, voterWith }
+}
+
+function cohortIndex(cohorts: ReadonlyMap<string, readonly RouteFacts[]>): CohortIndex {
+  const memo = new Map<Vote, Map<string, CohortTally>>()
+  return (key, vote) => {
+    let byKey = memo.get(vote)
+    if (!byKey) { byKey = new Map(); memo.set(vote, byKey) }
+    let t = byKey.get(key)
+    if (!t) { t = tallyCohort(cohorts.get(key) ?? [], vote); byKey.set(key, t) }
+    return t
+  }
+}
+
+/** Hit whose sibling list is materialized only when a caller reads it (most hits on guarded routes are discarded). */
+function cohortHit(key: string, withGuard: number, total: number, members: () => readonly RouteFacts[]): CohortHit {
+  let cached: readonly RouteFacts[] | undefined
+  return { key, withGuard, total, get with() { return (cached ??= members()) } }
+}
 
 /**
  * Narrowest-first sibling majority test. The route's own router group votes per route; when that group already
  * has >= MIN_SIBLINGS comparable siblings and `decisiveOwnGroup` is set, its verdict is final (a router whose
  * routes are mostly unauthenticated is intentionally public, never escalated against other routers). Wider
  * cohorts (directory / path prefix / kind) vote per OTHER router group, so a router sharing one mount-level
- * deficit across all its routes cannot outvote itself.
+ * deficit across all its routes cannot outvote itself. The route itself never votes (it is a member of every
+ * cohort it is keyed into, so its own contribution is subtracted from the precomputed tallies).
  */
-function majorityCohort(
-  f: RouteFacts, cohorts: ReadonlyMap<string, RouteFacts[]>, eligible: (s: RouteFacts) => boolean, has: (s: RouteFacts) => boolean,
-  decisiveOwnGroup: boolean,
-): CohortHit | undefined {
+function majorityCohort(f: RouteFacts, index: CohortIndex, vote: Vote, decisiveOwnGroup: boolean): CohortHit | undefined {
   for (const key of cohortKeys(f.r)) {
-    const members = (cohorts.get(key) ?? []).filter(s => s !== f && eligible(s))
+    const t = index(key, vote)
     if (key.startsWith('group:') || key.startsWith('kind:')) {
-      if (members.length < MIN_SIBLINGS) continue
-      const withGuard = members.filter(has)
-      if (withGuard.length / members.length >= MAJORITY && withGuard.length >= MIN_SIBLINGS) return { key, with: withGuard, withGuard: withGuard.length, total: members.length }
+      const selfEligible = vote.eligible(f), selfHas = selfEligible && vote.has(f)
+      const total = t.eligible - (selfEligible ? 1 : 0)
+      if (total < MIN_SIBLINGS) continue
+      const withGuard = t.with.length - (selfHas ? 1 : 0)
+      if (withGuard / total >= MAJORITY && withGuard >= MIN_SIBLINGS) {
+        return cohortHit(key, withGuard, total, () => (selfHas ? t.with.filter(s => s !== f) : t.with))
+      }
       if (decisiveOwnGroup) return undefined
       continue
     }
-    const byGroup = new Map<string, RouteFacts[]>()
-    for (const m of members) {
-      if (m.r.routerGroup === f.r.routerGroup) continue
-      const arr = byGroup.get(m.r.routerGroup); if (arr) arr.push(m); else byGroup.set(m.r.routerGroup, [m])
-    }
-    if (byGroup.size < MIN_SIBLINGS) continue
-    const voters = [...byGroup.values()].filter(g => g.filter(has).length / g.length >= MAJORITY)
-    if (voters.length / byGroup.size >= MAJORITY && voters.length >= MIN_SIBLINGS) {
-      return { key, with: voters.flatMap(g => g.filter(has)), withGuard: voters.length, total: byGroup.size }
+    const own = t.groups.get(f.r.routerGroup)
+    const ownVotes = own !== undefined && own.with.length / own.eligible >= MAJORITY
+    const total = t.groups.size - (own ? 1 : 0)
+    if (total < MIN_SIBLINGS) continue
+    const voters = t.voters - (ownVotes ? 1 : 0)
+    if (voters / total >= MAJORITY && voters >= MIN_SIBLINGS) {
+      return cohortHit(key, voters, total, () => (ownVotes ? t.voterWith.filter(s => s.r.routerGroup !== f.r.routerGroup) : t.voterWith))
     }
   }
   return undefined
 }
 
-function guardDiffs(f: RouteFacts, cohorts: ReadonlyMap<string, RouteFacts[]>, out: SiblingGuardAnomaly[]): void {
+function guardDiffs(f: RouteFacts, index: CohortIndex, out: SiblingGuardAnomaly[]): void {
   if (f.exempt || !f.privileged) return
-  const comparable = (s: RouteFacts): boolean => !s.exempt && !isCredentialEndpoint(s.r.path)
   const cohortOf = (c: CohortHit): SiblingGuardAnomaly['cohort'] => ({ key: c.key, withGuard: c.withGuard, total: c.total })
   if (!hasAuthFamily(f)) {
-    if (isCredentialEndpoint(f.r.path) || f.r.kind === 'webhook_handler') return
-    const c = majorityCohort(f, cohorts, comparable, hasAuthFamily, true)
+    if (f.credential || f.r.kind === 'webhook_handler') return
+    const c = majorityCohort(f, index, VOTE_AUTH, true)
     if (c) out.push(anomaly(f, 'missing_auth_vs_siblings', 'high', [...new Set(c.with.flatMap(s => s.r.guards.filter(g => g.role && AUTH_FAMILY.has(g.role)).map(g => g.name)))].slice(0, 4).concat(c.with.some(s => s.r.authCalls.length > 0) ? ['handler_auth_call'] : []), 'anonymous', c.with, cohortOf(c)))
     return
   }
-  const gw = majorityCohort(f, cohorts, comparable, s => s.roles.has('gateway'), false)
+  const gw = majorityCohort(f, index, VOTE_GATEWAY, false)
   if (!f.roles.has('gateway') && gw) {
     out.push(anomaly(f, 'missing_gateway_vs_siblings', 'high', [...new Set(gw.with.flatMap(s => s.r.guards.filter(g => g.role === 'gateway').map(g => g.name)))].slice(0, 4), f.headerOnly ? 'forged_header_only' : 'authenticated_low_priv', gw.with, cohortOf(gw)))
     return
   }
   if (f.headerOnly) {
-    const strong = majorityCohort(f, cohorts, comparable, s => s.authStrong, false)
+    const strong = majorityCohort(f, index, VOTE_STRONG, false)
     if (strong) { out.push(anomaly(f, 'weak_guard_vs_siblings', 'high', ['validating_auth_guard'], 'forged_header_only', strong.with, cohortOf(strong))); return }
   }
-  const adm = majorityCohort(f, cohorts, comparable, s => s.roles.has('admin'), false)
+  const adm = majorityCohort(f, index, VOTE_ADMIN, false)
   if (!f.roles.has('admin') && adm) {
     out.push(anomaly(f, 'missing_admin_vs_siblings', 'medium', [...new Set(adm.with.flatMap(s => s.r.guards.filter(g => g.role === 'admin').map(g => g.name)))].slice(0, 4), 'authenticated_low_priv', adm.with, cohortOf(adm)))
   }
 }
 
-function rateLimitDiff(f: RouteFacts, cohorts: ReadonlyMap<string, RouteFacts[]>, out: SiblingGuardAnomaly[]): void {
+function rateLimitDiff(f: RouteFacts, index: CohortIndex, out: SiblingGuardAnomaly[]): void {
   if (f.exempt || hasAuthFamily(f) || f.roles.has('rate_limit')) return
-  const abuse = f.r.sinks.some(s => ABUSE_SINKS.has(s.tag)) || (isCredentialEndpoint(f.r.path) && f.r.method !== 'GET')
+  const abuse = f.r.sinks.some(s => ABUSE_SINKS.has(s.tag)) || (f.credential && f.r.method !== 'GET')
   if (!abuse) return
-  const c = majorityCohort(f, cohorts, s => !s.exempt, s => s.roles.has('rate_limit'), true)
+  const c = majorityCohort(f, index, VOTE_RATE_LIMIT, true)
   if (c) out.push(anomaly(f, 'missing_rate_limit_vs_siblings', 'medium', ['rate_limit'], 'anonymous', c.with, { key: c.key, withGuard: c.withGuard, total: c.total }))
 }
 
@@ -277,10 +345,10 @@ export function diffSiblingGuards(routes: readonly StaticRouteEntry[], appSignal
   const facts = routes.map(factsOf)
   const cohorts = new Map<string, RouteFacts[]>()
   for (const f of facts) for (const k of cohortKeys(f.r)) { const arr = cohorts.get(k); if (arr) arr.push(f); else cohorts.set(k, [f]) }
-  const out: SiblingGuardAnomaly[] = []
+  const out: SiblingGuardAnomaly[] = [], index = cohortIndex(cohorts)
   for (const f of facts) {
-    guardDiffs(f, cohorts, out)
-    rateLimitDiff(f, cohorts, out)
+    guardDiffs(f, index, out)
+    rateLimitDiff(f, index, out)
     structuralDiffs(f, out)
   }
   trustProxyDiff(facts, appSignals, out)

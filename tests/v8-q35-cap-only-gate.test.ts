@@ -43,6 +43,7 @@ import {
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -445,13 +446,13 @@ test('end-to-end VerifyRpcServer + VerifyContext rejects 201 draft parser-differ
   await rpcServer.start()
   t.after(() => rpcServer.close())
 
-  const keys = [VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_CONTEXT_ENV, VERIFY_NONCE_ENV] as const
-  const prev = keys.map(k => process.env[k])
-  process.env[VERIFY_RPC_SOCKET_ENV] = rpcServer.socketPath
-  process.env[VERIFY_RPC_TOKEN_ENV] = join(rpcServer.hostDir, 'token')
-  process.env[VERIFY_RPC_CONTEXT_ENV] = join(rpcServer.hostDir, 'context.json')
-  process.env[VERIFY_NONCE_ENV] = rpcServer.nonce
-  t.after(() => keys.forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i] }))
+  const env = withEnv({
+    [VERIFY_RPC_SOCKET_ENV]: rpcServer.socketPath,
+    [VERIFY_RPC_TOKEN_ENV]: join(rpcServer.hostDir, 'token'),
+    [VERIFY_RPC_CONTEXT_ENV]: join(rpcServer.hostDir, 'context.json'),
+    [VERIFY_NONCE_ENV]: rpcServer.nonce,
+  })
+  t.after(() => env[Symbol.dispose]())
 
   const ctx = new VerifyContext()
   const boundaryProof = await ctx.prove_access_boundary({

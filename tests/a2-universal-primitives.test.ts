@@ -41,6 +41,7 @@ import { findUnhandledServerError5xx } from '../src/server/verify/script/verify-
 import { VerifyRpcServer, VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER } from '../src/server/verify/rpc/verify-rpc.ts'
 import * as sdk from '../worker/kovo_verify/kovo_verify.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const SIG = 'host-sig-0123456789abcdef'
@@ -298,11 +299,10 @@ test('own-scope guard: own-tenant collection listings fail closed unless a chain
 
 test('SDK: explicit primitive helpers name slots by role; synthOracleInput and positional hop guessing are gone', t => {
   const dir = mkdtempSync(join(tmpdir(), 'a2-sdk-'))
-  const prev = { ctx: process.env.KOVO_RPC_CONTEXT_FILE, tok: process.env.KOVO_RPC_TOKEN_FILE }
-  t.after(() => { process.env.KOVO_RPC_CONTEXT_FILE = prev.ctx; process.env.KOVO_RPC_TOKEN_FILE = prev.tok; rmSync(dir, { recursive: true, force: true }) })
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
   writeFileSync(join(dir, 'context.json'), JSON.stringify({ nonce: 'nonce-a2', runId: 'run-a2', targetOrigins: ['https://api.example.test'], sdkVersion: sdk.KOVO_VERIFY_SDK_VERSION }))
   writeFileSync(join(dir, 'token'), 'test-rpc-token')
-  process.env.KOVO_RPC_CONTEXT_FILE = join(dir, 'context.json'); process.env.KOVO_RPC_TOKEN_FILE = join(dir, 'token')
+  using _env = withEnv({ KOVO_RPC_CONTEXT_FILE: join(dir, 'context.json'), KOVO_RPC_TOKEN_FILE: join(dir, 'token') })
   assert.equal('synthOracleInput' in sdk.ChainBuilder.prototype, false)
 
   const ch = new sdk.VerifyContext().chain('a2-crypto-extra-login-hop', 'cryptographic_scope_replay')

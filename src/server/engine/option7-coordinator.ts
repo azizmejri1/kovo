@@ -76,7 +76,7 @@ export interface Option7TurnRequest {
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
 export interface Option7VerifyVerdict { readonly verified: boolean; readonly reason: string; readonly evidence?: Readonly<Record<string, string | number | boolean>> }
-export type Option7Verifier = ((request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>) & { readonly credentialProvenance?: CredentialProvenanceStore | null } // live seam attaches its run store
+export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict> // the run's provenance store rides on `deps.credentialProvenance`, never on the verifier
 export interface Option7ModelClient { requestTurn(input: { system: string; messages: readonly ContextMessage[] }): Promise<readonly InvestigatorAction[]> }
 export interface Option7BrowserLaunch {
   readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
@@ -190,7 +190,8 @@ class Option7Engine implements Option7ToolContext {
   constructor(deps: Option7EngineDeps) {
     this.deps = deps; this.now = deps.now ?? (() => Date.now())
     if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
-    this.allowedOrigins = normalizeApprovedOrigins(deps); this.credentialProvenance = deps.credentialProvenance ?? deps.verifier?.credentialProvenance ?? new CredentialProvenanceStore() // share the verifier/adjudicator store
+    this.allowedOrigins = normalizeApprovedOrigins(deps)
+    this.credentialProvenance = deps.credentialProvenance ?? new CredentialProvenanceStore() // the RunGraph store (composeRun) on live runs
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const source = this.hasSourceTools, oracle = deps.oracleHandlers
     this.activeToolNames = investigatorToolNames({

@@ -16,19 +16,18 @@
  * Set `KOVO_UI_ONBOARD_SCREENSHOT_DIR=<dir>` to capture the review screenshots.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import type { ChildProcess } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer as createNetServer } from 'node:net'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
+import { HARDENED_NODE_FLAGS, spawnKovoServer } from '../helpers/kovo-server.ts'
+import type { KovoServerProcess } from '../helpers/kovo-server.ts'
 
 const GITHUB_MOCK_ENV = 'KOVO_UI_ONBOARD_GITHUB_MOCK'
 const APPROVE_FILE_ENV = 'KOVO_UI_ONBOARD_APPROVE_FILE'
@@ -51,7 +50,8 @@ function mockRepos() {
   }))
 }
 
-function installGithubFetchMock(): void {
+/** Install the GitHub REST mock; returns a restore that puts the original `fetch` back. */
+function installGithubFetchMock(): () => void {
   const original = globalThis.fetch
   const approveFile = process.env[APPROVE_FILE_ENV] ?? ''
   globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -90,17 +90,16 @@ function installGithubFetchMock(): void {
     if (url.pathname === '/user/repos') return json(Number(url.searchParams.get('page') ?? '1') > 1 ? [] : mockRepos())
     return json({ message: 'Not Found' }, 404)
   }) as typeof fetch
+  const mock = globalThis.fetch
+  return () => {
+    if (globalThis.fetch === mock) globalThis.fetch = original
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Harness (mirrors tests/ui-polish-projects.test.ts)
 // ---------------------------------------------------------------------------
 
-const HARDENED_FLAGS = [
-  '--disable-proto=delete',
-  '--enable-experimental-regexp-engine-on-excessive-backtracks',
-  '--regexp-backtracks-before-fallback=10000',
-]
 const SYSTEM_CHROMIUM = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
 
 interface PlaywrightModule {
@@ -129,15 +128,6 @@ async function loadPlaywright(): Promise<{ pw: PlaywrightModule; executablePath:
   return null
 }
 
-async function findFreePort(): Promise<number> {
-  const srv = createNetServer().listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  const addr = srv.address()
-  if (!addr || typeof addr === 'string') throw new Error('Could not allocate an ephemeral port.')
-  await new Promise<void>(done => srv.close(() => done()))
-  return addr.port
-}
-
 interface KovoServer {
   origin: string
   cookies: { name: string; value: string }[]
@@ -145,49 +135,30 @@ interface KovoServer {
 }
 
 async function startKovo(dataDir: string, extraEnv: Record<string, string>): Promise<KovoServer> {
-  const port = await findFreePort()
-  const origin = `http://127.0.0.1:${port}`
-  let output = ''
-  const child: ChildProcess = spawn(process.execPath, [...HARDENED_FLAGS, '--import', THIS_FILE, 'scripts/serve.ts'], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      KOVO_DATA_DIR: dataDir,
-      KOVO_OFFLINE: '',
-      KOVO_PUBLIC_ORIGIN: '',
-      KOVO_ALLOW_FIXTURE_GITHUB_PAT: '',
-      KOVO_GITHUB_CLIENT_ID: '',
-      [GITHUB_MOCK_ENV]: '1',
-      ...extraEnv,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  child.stdout?.on('data', chunk => { output += String(chunk) })
-  child.stderr?.on('data', chunk => { output += String(chunk) })
+  let server: KovoServerProcess
+  try {
+    server = await spawnKovoServer({
+      dataDir,
+      nodeArgs: [...HARDENED_NODE_FLAGS, '--import', THIS_FILE],
+      env: {
+        KOVO_OFFLINE: '',
+        KOVO_PUBLIC_ORIGIN: '',
+        KOVO_ALLOW_FIXTURE_GITHUB_PAT: '',
+        KOVO_GITHUB_CLIENT_ID: '',
+        [GITHUB_MOCK_ENV]: '1',
+        ...extraEnv,
+      },
+    })
+  } catch (error) {
+    await rm(dataDir, { recursive: true, force: true })
+    throw error
+  }
+  const { origin } = server
   const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)])) {
-        child.kill('SIGKILL')
-        await once(child, 'exit')
-      }
-    }
+    await server.stop()
     await rm(dataDir, { recursive: true, force: true })
   }
-  let healthy = false
-  for (let attempt = 0; attempt < 200 && child.exitCode === null; attempt += 1) {
-    try {
-      if ((await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })).ok) { healthy = true; break }
-    } catch { /* not bound yet */ }
-    await delay(70)
-  }
-  if (!healthy) { await stop(); throw new Error(`serve.ts failed to start on ${origin}.\n${output.slice(-2000)}`) }
-  let secret = ''
-  for (let i = 0; i < 40 && !secret; i += 1) {
-    try { secret = (await readFile(join(dataDir, 'bootstrap'), 'utf8')).trim() } catch { await delay(50) }
-  }
+  const secret = await server.readBootstrapSecret().catch(() => '')
   if (!secret) { await stop(); throw new Error('bootstrap secret was not written') }
   const res = await fetch(`${origin}/?bootstrap=${encodeURIComponent(secret)}`, { redirect: 'manual' })
   const cookies = res.headers.getSetCookie().map(raw => {
@@ -482,7 +453,8 @@ function defineSuite(): void {
 
 // Entry point (kept last so every module-level constant above is initialised).
 if (process.env[GITHUB_MOCK_ENV] === '1') {
-  installGithubFetchMock()
+  // Preload mode: the mock lives exactly as long as the spawned server and is restored on exit.
+  process.once('exit', installGithubFetchMock())
 } else {
   defineSuite()
 }

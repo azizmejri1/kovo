@@ -7,22 +7,21 @@
 //
 // Set KOVO_UI_SHOTS_DIR=<dir> to also write the visual-QA screenshots.
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import type { ChildProcess } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdirSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
-import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test'
-import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { spawnKovoServer } from '../helpers/kovo-server.ts'
+import type { KovoServerProcess } from '../helpers/kovo-server.ts'
 
 type Theme = 'light' | 'dark'
 type Motion = 'reduce' | 'no-preference'
@@ -69,15 +68,6 @@ async function loadPlaywright(): Promise<{ pw: PlaywrightModule; executablePath:
   return null
 }
 
-async function findFreePort(): Promise<number> {
-  const srv = createNetServer().listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  const addr = srv.address()
-  if (!addr || typeof addr === 'string') throw new Error('Could not allocate an ephemeral port.')
-  await new Promise<void>(done => srv.close(() => done()))
-  return addr.port
-}
-
 function ensureBuilt(): void {
   if (existsSync(resolve('build/server/server.js')) && existsSync(resolve('build/client'))) return
   execFileSync('npm', ['run', 'build'], { cwd: process.cwd(), stdio: 'pipe' })
@@ -93,53 +83,27 @@ interface KovoServer {
 
 async function startKovoServer(): Promise<KovoServer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-ui-polish-'))
-  const port = await findFreePort()
-  const origin = `http://127.0.0.1:${port}`
-  let output = ''
-  const child: ChildProcess = spawn(process.execPath, [...HARDENED_NODE_FLAGS, 'scripts/serve.ts'], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      KOVO_DATA_DIR: dataDir,
-      KOVO_ALLOW_LOCAL_LAB: '1',
-      KOVO_ALLOW_LOCAL_MODEL: '1',
-      KOVO_OFFLINE: '',
-      KOVO_PUBLIC_ORIGIN: '',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  child.stdout?.on('data', chunk => { output += String(chunk) })
-  child.stderr?.on('data', chunk => { output += String(chunk) })
+  let server: KovoServerProcess
+  try {
+    server = await spawnKovoServer({
+      dataDir,
+      cwd: process.cwd(),
+      env: { KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_OFFLINE: '', KOVO_PUBLIC_ORIGIN: '' },
+    })
+  } catch (error) {
+    await rm(dataDir, { recursive: true, force: true })
+    throw error
+  }
   const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3_000).then(() => true)])) {
-        child.kill('SIGKILL')
-        await once(child, 'exit')
-      }
-    }
+    await server.stop()
     await rm(dataDir, { recursive: true, force: true })
   }
-  for (let attempt = 0; attempt < 150; attempt += 1) {
-    if (child.exitCode !== null) break
-    try {
-      if ((await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })).ok) {
-        let bootstrapSecret = ''
-        for (let read = 0; read < 40 && !bootstrapSecret; read += 1) {
-          try { bootstrapSecret = (await readFile(join(dataDir, 'bootstrap'), 'utf8')).trim() } catch { await delay(50) }
-        }
-        if (!bootstrapSecret) break
-        return { origin, dataDir, bootstrapSecret, output: () => output, stop }
-      }
-    } catch {
-      // Not bound yet.
-    }
-    await delay(70)
+  const bootstrapSecret = await server.readBootstrapSecret().catch(() => '')
+  if (!bootstrapSecret) {
+    await stop()
+    throw new Error(`scripts/serve.ts failed to start on ${server.origin}.\n${server.output()}`)
   }
-  await stop()
-  throw new Error(`scripts/serve.ts failed to start on ${origin}.\n${output}`)
+  return { origin: server.origin, dataDir, bootstrapSecret, output: () => server.output(), stop }
 }
 
 /** Minimal local target so a local-lab project can be created through the real form. */

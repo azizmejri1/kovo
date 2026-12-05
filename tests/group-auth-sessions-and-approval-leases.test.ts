@@ -58,6 +58,19 @@ import * as tables from '../src/server/storage/schema.ts'
 import { Store, STORE_SCHEMA_VERSION } from '../src/server/store.ts'
 import { testPersonaAuth } from '../src/server/worker-session-reader.ts'
 
+/** Await an event-driven promise, failing with `message` (instead of hanging) after `ms`. */
+async function raceDeadline<T>(promise: Promise<T>, message: string, ms = 5_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms)
+  })
+  try {
+    return await Promise.race([promise, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 describe('R2-09 bounded scoped approval leases (formerly r2-09-lease-bounds)', () => {
   /**
    * Regression & behavioral suite for R2-09 (Bounded Scoped Approval Leases):
@@ -1112,6 +1125,8 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
     let inFlightAborted = false
     let releaseInFlight: (() => void) | null = null
     let blockNextRefresh = false
+    const inFlightStarted = Promise.withResolvers<void>()
+    const inFlightAbortSeen = Promise.withResolvers<void>()
 
     const mgr = new PersonaAuthManager({
       killSwitch: ks,
@@ -1132,8 +1147,10 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
               releaseInFlight = resolve
               init?.signal?.addEventListener('abort', () => {
                 inFlightAborted = true
+                inFlightAbortSeen.resolve()
                 reject(init.signal?.reason ?? new Error('aborted'))
               }, { once: true })
+              inFlightStarted.resolve()
             })
           }
           return new Response(JSON.stringify({
@@ -1153,18 +1170,16 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
     await mgr.startRunRefreshers(storage, runId, projectId, [persona.id])
     blockNextRefresh = true
 
-    // Wait until one refresh fetch is in-flight, then trip the tenant kill switch!
-    const waitStart = Date.now()
-    while (refreshFetchCalls === 0 && Date.now() - waitStart < 2_000) {
-      await new Promise(r => setTimeout(r, 15))
-    }
+    // Wait (event-driven) until one refresh fetch is in-flight, then trip the tenant kill switch!
+    await raceDeadline(inFlightStarted.promise, 'scheduled refresher tick never started a refresh fetch')
     assert.equal(refreshFetchCalls, 1, 'Expected scheduled refresher tick to start')
 
     ks.trip({ reason: 'Tenant emergency stop', tenantId: 'tenant-refresh' })
-    await new Promise(r => setTimeout(r, 160))
+    await raceDeadline(inFlightAbortSeen.promise, 'in-flight refresh fetch was never aborted')
 
     assert.equal(inFlightAborted, true, 'In-flight refresher fetch must abort immediately on kill-switch trip')
     const countAfterTrip = refreshFetchCalls
+    // Negative check: several 50ms refresher intervals pass with no further refresh fetch.
     await new Promise(r => setTimeout(r, 180))
     assert.equal(refreshFetchCalls, countAfterTrip, 'Refresher fetch count MUST remain zero after kill-switch trip')
     assert.equal(await mgr.requestReauth('refresh_user', undefined, runId), false)
@@ -1283,6 +1298,9 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
     let maxConcurrentRefreshPosts = 0
     let currentExpectedRefreshTok = 'rt_1'
     let tokenVersion = 1
+    const firstRefreshPost = Promise.withResolvers<void>()
+    // Holds every refresh POST in flight until the concurrent 401 reauths have been issued.
+    const refreshPostGate = Promise.withResolvers<void>()
 
     const mgr = new PersonaAuthManager({
       killSwitch: new GlobalKillSwitch(),
@@ -1301,7 +1319,8 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
           maxConcurrentRefreshPosts = Math.max(maxConcurrentRefreshPosts, activeRefreshPosts)
           const parsed = JSON.parse(String(init?.body ?? '{}')) as { refresh_token?: string }
           seenRefreshTokens.push(parsed.refresh_token ?? '')
-          await new Promise(r => setTimeout(r, 80))
+          firstRefreshPost.resolve()
+          await refreshPostGate.promise
           activeRefreshPosts -= 1
           // Simulate strict single-use rotating refresh token family!
           if (parsed.refresh_token !== currentExpectedRefreshTok) {
@@ -1322,16 +1341,16 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
 
     await mgr.startRunRefreshers(storage, runId, projectId, [persona.id])
 
-    // Wait until the first timer tick starts its 80ms refresh POST, then fire concurrent 401 reauths!
-    const start = Date.now()
-    while (seenRefreshTokens.length === 0 && Date.now() - start < 2_000) {
-      await new Promise(r => setTimeout(r, 10))
-    }
+    // Wait until the first timer tick's refresh POST is in flight (held open by the gate), then
+    // fire concurrent 401 reauths. They join or bypass the single-flight synchronously on call.
+    await raceDeadline(firstRefreshPost.promise, 'scheduled refresher tick never posted a refresh')
     assert.equal(seenRefreshTokens.length, 1)
-    const [r1, r2] = await Promise.all([
+    const reauths = Promise.all([
       mgr.requestReauth('rot_user', 1, runId),
       mgr.requestReauth('rot_user', 1, runId),
     ])
+    refreshPostGate.resolve()
+    const [r1, r2] = await reauths
     assert.equal(r1, true)
     assert.equal(r2, true)
     assert.equal(maxConcurrentRefreshPosts, 1, 'Timer and 401 reauth MUST share one single-flight upstream POST')

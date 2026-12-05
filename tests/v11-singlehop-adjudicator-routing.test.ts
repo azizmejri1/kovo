@@ -12,6 +12,7 @@
  *   4. `submit_verify_script` empty-transcript `claims_missing` (bfla / tenant_isolation / race) becomes a structured
  *      HostTranscriptAdjudicator outcome — confirmed on vulnerable transcripts, typed rejection on clean twins (0 FP).
  */
+import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -27,7 +28,7 @@ import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { compileCausalReplayDraft, type BrokerExchangeRecord, type CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
-import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9KernelVerifier, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7VerifyVerdict } from '../src/server/engine/option7-coordinator.ts'
 import { isGenuineMultiHopDraft, withRecordedTranscriptAdjudication } from '../src/server/engine/option7-tools.ts'
@@ -141,10 +142,10 @@ async function setupHarness(t: { after: (fn: () => void | Promise<void>) => void
     audit: () => undefined, allowLocalLab: true, maxRpsPerOrigin: 100, tier: 3, isStateChangeApproved: () => true, personas, secrets,
   }
   const ac = new AbortController()
-  const host: V9LiveSeamHost = {
+  const host = composeRun({
     storage, broker, personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker({ storage }),
     maxDurationMs: 60_000, profiles: [], signal: ac.signal, permitted: () => true,
-  }
+  }, run)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
   const recordedExchanges: RecordedRequestExchange[] = [], brokerRecords: BrokerExchangeRecord[] = []

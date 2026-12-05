@@ -188,12 +188,27 @@ test('Contract 2: Execution.buildGrant() and Execution/createBroker wire guardra
     (node): node is ts.ConstructorDeclaration => ts.isConstructorDeclaration(node),
   )
   assert.ok(ctorDecl?.body, 'Execution constructor not found in src/server/execution.ts')
-  const ctorBody = ctorDecl.body.getText(execSf)
-  assert.ok(ctorBody.includes('createBroker('), 'Execution constructor must call createBroker()')
-  assert.match(
-    ctorBody,
-    /this\.broker\.setReauth\([\s\S]*?this\.personaAuth\.requestReauth/,
-    'Execution constructor must wire this.broker.setReauth() to this.personaAuth.requestReauth()',
+  const passesFactory = findFirstAstNode(
+    ctorDecl.body,
+    (node): node is ts.Identifier => ts.isIdentifier(node) && node.text === 'createBroker',
+  )
+  assert.ok(passesFactory, 'Execution constructor must hand createBroker to the app composition root')
+
+  // The owned-broker re-auth wiring lives in the app composition root (compose-app.ts:wireOwnedBroker).
+  const { sf: composeSf } = parseTs('src/server/app/compose/compose-app.ts')
+  const wireFn = findFirstAstNode(
+    composeSf,
+    (node): node is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(node) && node.name?.text === 'wireOwnedBroker',
+  )
+  assert.ok(wireFn?.body, 'wireOwnedBroker() not found in src/server/app/compose/compose-app.ts')
+  const isMemberCall = (node: ts.Node, member: string): node is ts.CallExpression =>
+    ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === member
+  const setReauthCall = findFirstAstNode(wireFn.body, (node): node is ts.CallExpression => isMemberCall(node, 'setReauth'))
+  assert.ok(setReauthCall, 'composition root must wire broker.setReauth()')
+  assert.ok(
+    findFirstAstNode(setReauthCall, (node): node is ts.CallExpression => isMemberCall(node, 'requestReauth')),
+    'broker.setReauth() must delegate to personaAuth.requestReauth()',
   )
 
   // Behavioral check: instantiate Execution without custom broker and verify buildGrant + setReauth live wiring.

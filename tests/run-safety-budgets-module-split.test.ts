@@ -18,6 +18,7 @@ import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safe
 import { resolveWhiteBoxHypothesisCapWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
 import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
 import * as budgets from '../src/server/run-safety-budgets.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const FACADE_RUNTIME_EXPORTS = [
   'BRANCH_ECONOMY_DEFAULTS',
@@ -130,16 +131,8 @@ const FACADE_RUNTIME_EXPORTS = [
 ]
 
 function withLiveEnv<T>(vars: Record<string, string>, fn: () => T): T {
-  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]))
-  Object.assign(process.env, vars)
-  try {
-    return fn()
-  } finally {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
+  using _env = withEnv(vars)
+  return fn()
 }
 
 test('facade keeps the exact pre-split runtime export surface', () => {

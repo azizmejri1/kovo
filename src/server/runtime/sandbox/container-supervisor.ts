@@ -13,7 +13,7 @@
  * `-records` (crash-recovery record files), `-signals` (signal/exit reaping hooks), and the class
  * chain `-registry` -> `-reaper` -> `ContainerSupervisor` (option resolution, label scans, recovery).
  */
-import { readdirSync, readFileSync, readlinkSync } from 'node:fs'
+import { readFileSync, readlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -38,7 +38,12 @@ import type {
   PersistedLabContainerRef,
 } from './container-supervisor-contract.ts'
 import { ContainerSupervisorReaper, isMissingContainerError } from './container-supervisor-reaper.ts'
-import { labRunRecordPath, removeLabRunRecord } from './container-supervisor-records.ts'
+import {
+  labRunRecordPath,
+  readTrustedLabRunRecordText,
+  removeLabRunRecord,
+  scanTrustedLabRunRecords,
+} from './container-supervisor-records.ts'
 
 export {
   LAB_OWNER_PID_LABEL,
@@ -107,7 +112,9 @@ export function labStateDir(env: NodeJS.ProcessEnv = process.env): string {
 export function readLabRunRecord(stateDir: string, runId: string): LabRunRecord | null {
   const recordPath = labRunRecordPath(stateDir, runId)
   try {
-    const raw = readFileSync(recordPath, 'utf8')
+    const read = readTrustedLabRunRecordText(recordPath)
+    if (!read.ok) return null
+    const raw = read.text
     const parsed = JSON.parse(raw) as Partial<LabRunRecord>
     if (!parsed || parsed.version !== 1 || parsed.runId !== runId) return null
     if (!Array.isArray(parsed.containerNames) || !Array.isArray(parsed.containerIds)) return null
@@ -408,11 +415,17 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
     }
 
     // 1. Persisted JSON crash-recovery records
+    // Foreign-owned / world-writable / symlinked state dirs and records are refused fail-closed.
+    const recordScan = scanTrustedLabRunRecords(this.stateDir)
+    if (recordScan.refused.length > 0) {
+      console.warn(
+        `[container-supervisor] refused ${recordScan.refused.length} untrusted lab state record path(s): ${[...new Set(recordScan.refused.map(r => r.reason))].join(',')}`,
+      )
+    }
     try {
-      for (const entry of readdirSync(this.stateDir)) {
-        if (!entry.endsWith('.json')) continue
+      for (const { text } of recordScan.records) {
         try {
-          const parsed = JSON.parse(readFileSync(join(this.stateDir, entry), 'utf8')) as {
+          const parsed = JSON.parse(text) as {
             runId?: unknown
             pid?: unknown
             pidNs?: unknown

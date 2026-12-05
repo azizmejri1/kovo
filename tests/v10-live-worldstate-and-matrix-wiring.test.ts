@@ -10,6 +10,7 @@
  *      tool calls still records one host note, so `turnsUsed > 0 => durableTranscriptTurns > 0` always holds.
  * Hermetic: fake transports/drivers only, no network, no LLM.
  */
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -24,7 +25,7 @@ import type { CodeGraphToolArgs, CodeGraphToolOutcome, CodeGraphToolSession } fr
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { buildV9LiveSeam, enrichMatrixSweepRoutes, maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
+import { enrichMatrixSweepRoutes, maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
 import { seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
@@ -33,6 +34,7 @@ import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://127.0.0.1:4555'
 const HEADER = '## Persona World State'
@@ -179,8 +181,7 @@ test('2b: code_graph JSON schema is registered and the live seam binds the run r
   for (const key of ['action', 'symbol', 'language', 'routeHint', 'file', 'maxResults']) assert.ok(props.includes(key), `schema must expose ${key}`)
 
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v10-codegraph-seam-'))
-  const prevEnv = { KOVO_DATA_DIR: process.env.KOVO_DATA_DIR, KOVO_ALLOW_LOCAL_LAB: process.env.KOVO_ALLOW_LOCAL_LAB, KOVO_ALLOW_LOCAL_MODEL: process.env.KOVO_ALLOW_LOCAL_MODEL }
-  Object.assign(process.env, { KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1' })
+  const env = withEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1' })
   const storage = new Store(dataDir)
   try {
     await saveModelProfile({
@@ -192,7 +193,7 @@ test('2b: code_graph JSON schema is registered and the live seam binds the run r
     const appDir = join(projectReposDir(dataDir, setup.projectId), 'acme', 'orders')
     mkdirSync(appDir, { recursive: true })
     writeFileSync(join(appDir, 'orders.ts'), 'export function loadOrder(id: string) { return { id } }\n', 'utf8')
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage, broker: {} as never, canaryBroker: {} as never, maxDurationMs: 600_000, permitted: () => true,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
       profiles: privateModelProfiles(storage), signal: new AbortController().signal,
@@ -203,7 +204,7 @@ test('2b: code_graph JSON schema is registered and the live seam binds the run r
     seam.v9OracleHandlers?.codeGraph?.dispose()
   } finally {
     try { storage.close() } catch { /* ignore */ }
-    for (const [k, v] of Object.entries(prevEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
@@ -246,8 +247,7 @@ test('3b: a turn with no tool calls still records one durable host note (turnsUs
 })
 
 test('4: maybeRunV9Option7Engine threads dataAccessObligations to Option7Engine and emits matrixSweep/leadMarket/spendController counts', async () => {
-  const prevMatrix = process.env.KOVO_V10_MATRIX_SWEEP
-  process.env.KOVO_V10_MATRIX_SWEEP = '1'
+  const env = withEnv({ KOVO_V10_MATRIX_SWEEP: '1' })
   try {
     let completedDetail: Record<string, unknown> | undefined
     const seenSpecialistUsers: string[] = []
@@ -287,8 +287,7 @@ test('4: maybeRunV9Option7Engine threads dataAccessObligations to Option7Engine 
     assert.ok(completedDetail!.leadMarket && typeof completedDetail!.leadMarket === 'object', 'completed event must include leadMarket counts')
     assert.ok(completedDetail!.spendController && typeof completedDetail!.spendController === 'object', 'completed event must include spendController stats')
   } finally {
-    if (prevMatrix === undefined) delete process.env.KOVO_V10_MATRIX_SWEEP
-    else process.env.KOVO_V10_MATRIX_SWEEP = prevMatrix
+    env[Symbol.dispose]()
   }
 })
 
@@ -457,10 +456,10 @@ test('6: maybeRunV9Option7Engine forwards onMatrixConfirmed, policyLeads, sdlOpe
     severityHint: 'high' as const, summary: 'Task lookup missing organizationId predicate',
   }]
 
-  const prevMatrix = process.env.KOVO_V10_MATRIX_SWEEP
+  let env: Disposable | undefined
   try {
     // 1) Even with env flag explicitly OFF, seam.matrixSweepEnabled=true MUST run the sweep and forward all 4 live seam fields + onEvent.
-    process.env.KOVO_V10_MATRIX_SWEEP = '0'
+    env = withEnv({ KOVO_V10_MATRIX_SWEEP: '0' })
     const confirmedOutcomes: MatrixTenancyCorroborationOutcome[] = []
     const emittedEvents: Array<{ kind: string; detail?: Record<string, unknown> }> = []
     let completedDetail: Record<string, unknown> | undefined
@@ -505,7 +504,8 @@ test('6: maybeRunV9Option7Engine forwards onMatrixConfirmed, policyLeads, sdlOpe
     assert.ok((msSummary?.confirmedCount ?? 0) >= 2, `expected completedDetail.matrixSweep.confirmedCount >= 2, got ${JSON.stringify(msSummary)}`)
 
     // 2) Explicit seam.matrixSweepEnabled=false MUST override KOVO_V10_MATRIX_SWEEP=1 (proving boolean forwarding in both directions).
-    process.env.KOVO_V10_MATRIX_SWEEP = '1'
+    env[Symbol.dispose]()
+    env = withEnv({ KOVO_V10_MATRIX_SWEEP: '1' })
     const hitsBefore = totalHttpHits
     let disabledDetail: Record<string, unknown> | undefined
     const okOff = await maybeRunV9Option7Engine({
@@ -527,8 +527,7 @@ test('6: maybeRunV9Option7Engine forwards onMatrixConfirmed, policyLeads, sdlOpe
     assert.equal(disabledDetail?.matrixSweep, undefined, 'matrixSweepEnabled=false must suppress matrix sweep even when env is 1')
     assert.equal(totalHttpHits, hitsBefore, 'zero HTTP requests should be sent when matrixSweepEnabled=false')
   } finally {
-    if (prevMatrix === undefined) delete process.env.KOVO_V10_MATRIX_SWEEP
-    else process.env.KOVO_V10_MATRIX_SWEEP = prevMatrix
+    env?.[Symbol.dispose]()
   }
 })
 

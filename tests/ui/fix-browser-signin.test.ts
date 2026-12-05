@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import type { ChildProcess } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createServer as createNetServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -29,7 +27,7 @@ import { PersonaAuthManager } from '../../src/server/boundary/auth/persona-auth.
 import { listProjectPersonas, resolveRunPersonas } from '../../src/server/boundary/custody/vault.ts'
 import { projects } from '../../src/server/storage/schema.ts'
 import { Store } from '../../src/server/store.ts'
-import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { allocatePort, spawnKovoServer } from '../helpers/kovo-server.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB ??= '1'
 
@@ -44,14 +42,6 @@ function makeFakeJwt(payload: Record<string, unknown>, sigSuffix: string): strin
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
   return `${header}.${body}.sig_${sigSuffix}_9988776655`
-}
-
-async function findFreePort(): Promise<number> {
-  const srv = createNetServer().listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  const addr = srv.address() as AddressInfo
-  await new Promise<void>(done => srv.close(() => done()))
-  return addr.port
 }
 
 interface PlaywrightModule {
@@ -500,7 +490,7 @@ describe('live Chromium sign-in flows', { concurrency: true }, () => {
   })
 
   test('Interactive capture surfaces navigation errors cleanly instead of swallowing into a blank page', async t => {
-    const closedPort = await findFreePort()
+    const closedPort = await allocatePort()
     const closedOrigin = `http://127.0.0.1:${closedPort}`
 
     const capture = await startInteractiveLoginCapture({
@@ -648,8 +638,6 @@ fetch(${JSON.stringify(`${idpOrigin}/token`)}, { method: 'POST', credentials: 'i
 
     // Spawn real Kovo server with HARDENED_NODE_FLAGS
     const dataDir = await mkdtemp(join(tmpdir(), 'kovo-signin-e2e-'))
-    const port = await findFreePort()
-    const kovoOrigin = `http://127.0.0.1:${port}`
     let serverOut = ''
 
     // Seed a project with both landingOrigin (seed) and appOrigin (approved inventory asset in defaultScope)
@@ -673,32 +661,14 @@ fetch(${JSON.stringify(`${idpOrigin}/token`)}, { method: 'POST', credentials: 'i
       .run()
     seedStore.close()
 
-    const child: ChildProcess = spawn(process.execPath, [...HARDENED_NODE_FLAGS, 'scripts/serve.ts'], {
+    const starting = spawnKovoServer({
+      dataDir,
       cwd: process.cwd(),
-      env: {
-        ...process.env,
-        PORT: String(port),
-        KOVO_DATA_DIR: dataDir,
-        KOVO_ALLOW_LOCAL_LAB: '1',
-        KOVO_ALLOW_LOCAL_MODEL: '1',
-        KOVO_OFFLINE: '',
-        KOVO_PUBLIC_ORIGIN: '',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_OFFLINE: '', KOVO_PUBLIC_ORIGIN: '' },
     })
-    child.stdout?.on('data', c => { serverOut += String(c) })
-    child.stderr?.on('data', c => { serverOut += String(c) })
 
     t.after(async () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        const exited = once(child, 'exit')
-        child.kill('SIGTERM')
-        const timedOut = await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)])
-        if (timedOut && child.exitCode === null) {
-          child.kill('SIGKILL')
-          await once(child, 'exit')
-        }
-      }
+      await (await starting.catch(() => undefined))?.stop()
       await rm(dataDir, { recursive: true, force: true })
     })
 
@@ -710,18 +680,15 @@ fetch(${JSON.stringify(`${idpOrigin}/token`)}, { method: 'POST', credentials: 'i
     })
     t.after(async () => { await (await launching.catch(() => undefined))?.close() })
 
-    let healthy = false
-    for (let i = 0; i < 150; i += 1) {
-      if (child.exitCode !== null) break
-      try {
-        const r = await fetch(`${kovoOrigin}/health`, { signal: AbortSignal.timeout(300) })
-        if (r.ok) { healthy = true; break }
-      } catch { /* retry */ }
-      await delay(70)
-    }
-    assert.ok(healthy, `scripts/serve.ts failed to start:\n${serverOut}`)
+    // The helper's startup error carries the child's full output.
+    const server = await starting.catch((error: unknown) => {
+      serverOut = error instanceof Error ? error.message : String(error)
+      return undefined
+    })
+    assert.ok(server, `scripts/serve.ts failed to start:\n${serverOut}`)
+    const kovoOrigin = server.origin
 
-    const bootstrapSecret = (await readFile(join(dataDir, 'bootstrap'), 'utf8')).trim()
+    const bootstrapSecret = await server.readBootstrapSecret()
     const browser = await launching
 
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
@@ -842,17 +809,24 @@ fetch(${JSON.stringify(`${idpOrigin}/token`)}, { method: 'POST', credentials: 'i
     await dialog.getByRole('button', { name: 'Save test account', exact: true }).click()
     await dialog.waitFor({ state: 'hidden', timeout: 10_000 })
 
-    // Click Verify sign-in -> must succeed cleanly!
-    const verifyBtn = page.getByRole('button', { name: 'Verify sign-in' })
+    // Click Verify sign-in -> must succeed cleanly! The label stays "Verify sign-in"; the
+    // data-verify-status attribute and the "Verified" badge carry the verdict.
+    const verifyBtn = page.getByRole('button', { name: 'Verify sign-in', exact: true })
     await verifyBtn.waitFor({ state: 'visible', timeout: 10_000 })
     await verifyBtn.click()
     const okOrCallout = await Promise.race([
-      page.getByRole('button', { name: 'Verify sign-in ✓' }).waitFor({ state: 'visible', timeout: 25_000 }).then(() => ({ ok: true as const })),
+      page
+        .locator('[data-slot="persona-verify"][data-verify-status="ok"]')
+        .waitFor({ state: 'visible', timeout: 25_000 })
+        .then(() => ({ ok: true as const })),
       page.locator('[data-slot="persona-error-callout"]').waitFor({ state: 'visible', timeout: 25_000 }).then(async () => ({
         ok: false as const,
         text: await page.locator('[data-slot="persona-error-callout"]').innerText(),
       })),
     ])
     assert.equal(okOrCallout.ok, true, `Verify sign-in failed with callout: ${okOrCallout.ok ? '' : okOrCallout.text}`)
+    await page.getByText('Verified', { exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
+    assert.equal(await verifyBtn.innerText(), 'Verify sign-in', 'Verify button label must stay stable after success')
+    assert.equal(await verifyBtn.getAttribute('aria-busy'), null, 'Verify button must not stay busy after success')
   })
 })

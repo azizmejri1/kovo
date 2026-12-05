@@ -70,7 +70,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "f934d9491b16d74f971854fe77ac11ca68a06dc0af0b86504a307e31c345dac3"
+      "astFingerprint": "55d3a75c09bef4cd99943e0779e0932fe6ff70518cc9461ab2fb8967aff89738"
     },
     {
       "from": "src/server/world-graph.ts",
@@ -272,7 +272,7 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "e5931b146f52c13746677c9a19a64190f406cc733760794e827a4b7fb6f7fb9e"
+      "astFingerprint": "a2f75156cfd281a08adb37aec477b74fb55f56b329a33f8c412056a775f1eb3b"
     },
     {
       "from": "src/server/request-admission.ts",

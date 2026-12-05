@@ -1,47 +1,19 @@
-import { createHash, randomUUID } from 'node:crypto'
 import { extname } from 'node:path'
 import { z } from 'zod'
-import {
-  type CodeLocation,
-  type Finding,
-  type SpecialistProfile,
-} from '../../../domain.ts'
-import type { LlmJudgeStreamOptions, UsageCallback } from '../../core/ports/llm-judge.ts'
-import type {
-  SemanticAuditCallGraphResult,
-  SemanticAuditLlmPort,
-  SemanticAuditSastFinding,
-  SemanticAuditWorkerBackend,
-  SemanticAuditWorkerSession,
-} from '../../core/ports/semantic-audit-runtime.ts'
-import { type NamedSecret, redact } from '../../redact.ts'
-import {
-  diffMiddlewarePolicies,
-  resolveRouteForLocation,
-} from '../graph/program-graph.ts'
-import type {
-  ProgramGraph,
-  ProgramNode,
-  ProgramRoute,
-  StaticCodeLead,
-} from '../graph/program-graph.ts'
+import type { SemanticAuditWorkerSession } from '../../core/ports/semantic-audit-runtime.ts'
+import type { ProgramGraph, StaticCodeLead } from '../graph/program-graph.ts'
 import {
   SNAPSHOT_SEMANTIC_SOURCE_EXTS,
   snapshotSourceFiles,
   type StaticWorkspaceSnapshot,
 } from '../../static-workspace-snapshot.ts'
-import type { Assignment, Run, Store } from '../../store.ts'
 import {
   type AuditSinkKind,
-  type CodeAuditSuspectData,
-  type HostTier,
-  type CallGraphEdge,
   type CallGraphIndex,
-  type CallGraphNode,
-  type GitSecurityCommitSignal,
+  type GitHistoryMiningResult,
   type RepoContextSummary,
-  type ResolvedEntrypoint,
-  type SemanticAuditLlmCall,
+  type SemanticAuditContext,
+  type SemanticAuditSuspect,
   type SemanticAuditWarning,
   type SinkBackwardPath,
   projectSecuritySpecInvariantSchema,
@@ -50,47 +22,22 @@ import {
   projectSecuritySpecSourceSchema,
 } from './semantic-audit-types.ts'
 import {
-  type DynamicRuleSpec,
-  FORBIDDEN_RULE_TEXT_RE,
   MAX_REGEX_LENGTH,
   type ValidatedDynamicRule,
-  type VariantSweepQuery,
   YAML_ANCHOR_ALIAS_RE,
   YAML_TAG_RE,
-  checkPatternSafety,
-  dynamicRuleSpecSchema,
   normalizeRepoIdentifier,
-  sanitizeGitDiffBase,
-  serializeAstGrepRule,
-  serializeOpengrepRule,
-  stripJsonFences,
 } from './semantic-audit-rules.ts'
-import {
-  EXT_TO_LANG,
-  PROGRAM_SINK_KIND_MAP,
-  SAFE_TAGGED_SQL_RE,
-  type SinkQualification,
-  UNSAFE_RAW_SQL_RE,
-  combineCallGraphs,
-  dedupeGuards,
-  detectRepoStackFromSnippets,
-  evidenceForCallGraphChain,
-  evidenceForProgramRoute,
-  extractBalancedParen,
-  formatAuditError,
-  hasDynamicConcat,
-  isConstantExpr,
-  isStringLiteral,
-  lookupSource,
-  makeSuspectFingerprint,
-  mapSinkToSpecialist,
-  pickApprovedOrigin,
-  reconcileSuspectWithEndpoints,
-  routeTemplateParamNames,
-  splitTopLevelArgs,
-} from './semantic-audit-helpers.ts'
+import { EXT_TO_LANG, detectRepoStackFromSnippets, formatAuditError } from './semantic-audit-helpers.ts'
+import { type CallGraphCustomPatterns, bindSemanticAuditHost } from './semantic-audit-host.ts'
+import { extractProjectSecuritySpecAndRules as extractSpecAndRulesStage } from './semantic-audit-spec.ts'
+import { analyzeSinkBackwardPaths as analyzeSinkBackwardPathsStage } from './semantic-audit-taint.ts'
+import { buildRepoCallGraph as buildRepoCallGraphStage } from './semantic-audit-callgraph.ts'
+import { scoreAndBuildSuspects as scoreAndBuildSuspectsStage } from './semantic-audit-suspects.ts'
+import { mineGitSecurityHistory as mineGitSecurityHistoryStage } from './semantic-audit-git-miner.ts'
 
 // Public surface split into cohesive sub-modules; re-exported here so every importer keeps one stable path.
+// Stage sub-modules reach the ratchet-bounded primitives below through the host port bound at the end of this file.
 export {
   auditSinkKindSchema,
   projectSecuritySpecInvariantSchema,
@@ -103,14 +50,19 @@ export type {
   CallGraphEdge,
   CallGraphIndex,
   CallGraphNode,
+  GitHistoryMiningResult,
   GitSecurityCommitSignal,
   RepoContextSummary,
   ResolvedEntrypoint,
   ResolvedEntrypointHop,
+  SemanticAuditContext,
   SemanticAuditLlmCall,
   SemanticAuditPipelineOptions,
+  SemanticAuditPipelineResult,
+  SemanticAuditSuspect,
   SemanticAuditWarning,
   SinkBackwardPath,
+  VariantSweepResult,
 } from './semantic-audit-types.ts'
 export {
   MAX_REGEX_LENGTH,
@@ -127,6 +79,17 @@ export {
   reconcileSuspectWithEndpoints,
   routeTemplateParamNames,
 } from './semantic-audit-helpers.ts'
+export {
+  createReasoningLlmCall,
+  inferProjectSecuritySpecDeterministic,
+  validateAndSerializeDynamicRule,
+} from './semantic-audit-spec.ts'
+export { callGraphFromProgramGraph, resolveSuspectEntrypoint } from './semantic-audit-callgraph.ts'
+export {
+  generateVariantSweepQueries,
+  runValidatedDynamicRulesInWorker,
+  runVariantSweepForFinding,
+} from './semantic-audit-variant-sweep.ts'
 
 // ============================================================================
 // Constants & Security Guardrails
@@ -178,38 +141,6 @@ function pushAuditWarning(
   warnings.push(warning)
 }
 
-export interface SemanticAuditSuspect {
-  id: string
-  fingerprint: string
-  stage: 'stage1_dynamic_rule' | 'stage2_backward_taint' | 'stage3_git_miner' | 'stage3_variant_sweep'
-  origin: string
-  repo: string
-  file: string
-  line: number
-  endLine?: number
-  routeOrAction: string
-  httpMethod?: string
-  authCheck: string
-  ownershipCheck: string
-  sinkKind: AuditSinkKind
-  cwe?: string
-  severity: 'critical' | 'high' | 'medium' | 'low'
-  priorityScore: number
-  recommendedTier: 1 | 2 | 3
-  specialistProfile: SpecialistProfile
-  hypothesis: string
-  sourceToSinkTrace?: string
-  invariantId?: string
-  ruleId?: string
-  /** Param names parsed from the enclosing route template (`:id`, `{order_id}`, `<int:id>`). */
-  paramNames?: string[]
-  /** Symbol of the resolved enclosing HTTP entrypoint. */
-  entrypointSymbol?: string
-  /** Phase-0 live endpoint that this suspect reconciles to (when discovered). */
-  reconciledEndpoint?: string
-  data: CodeAuditSuspectData
-}
-
 const REMOVED_GUARD_RE = /\b(?:auth|authorize|authenticate|require[A-Z_]|require\s*\(|session|permission|ownership|tenant(?:Id|_id)?|org(?:Id|_id)?|csrf|xsrf|sanitiz|escape|validate|validateOrThrow|allowlist|whitelist|isAdmin|role|roles|acl|rbac|policy|req\.user|currentUser)\b/i
 
 /** Parse `git show --unified=3` output for removed authorization/sanitizer lines. */
@@ -243,68 +174,6 @@ export function extractRemovedGuardsFromDiff(
   return out
 }
 
-export interface GitHistoryMiningResult {
-  repo: string
-  available: boolean
-  reason?: string
-  commitsScanned: number
-  securityCommits: GitSecurityCommitSignal[]
-  suspects: SemanticAuditSuspect[]
-  warnings?: SemanticAuditWarning[]
-}
-
-export interface VariantSweepResult {
-  findingId: string
-  repo: string
-  queriesExecuted: number
-  rejectedQueries: Array<{ id: string; reason: string }>
-  rawMatches: SemanticAuditSastFinding[]
-  newSuspects: SemanticAuditSuspect[]
-  warnings?: SemanticAuditWarning[]
-  durationMs: number
-}
-
-export interface SemanticAuditContext {
-  run: Pick<Run, 'id' | 'projectId' | 'goal' | 'goalRevision' | 'scopeRevision' | 'capabilityTier' | 'budgetUsd' | 'spentUsd' | 'budgetRequests' | 'spentRequests'>
-  approvedOrigins: readonly string[]
-  reposDir: string
-  mountedRepos: readonly string[]
-  backend: SemanticAuditWorkerBackend
-  session?: SemanticAuditWorkerSession
-  /** Reasoning-role LLM adapter bound to the caller's routed profiles (omit for the deterministic-only audit). */
-  reasoningLlm?: SemanticAuditLlmPort
-  llmCall?: SemanticAuditLlmCall
-  /** Host value tiers keyed by origin; unlisted origins score as `standard` (no crown-jewel boost, no static penalty). */
-  hostTiers?: Record<string, HostTier>
-  secrets?: readonly NamedSecret[]
-  storage?: Store
-  assignment?: Assignment
-  onUsage?: UsageCallback
-  /** Live Phase-0 endpoints for reconciling code-derived routes to runnable HTTP targets. */
-  liveEndpoints?: ReadonlyArray<{ method: string; path: string }>
-  /** Mounted Program Graph for interprocedural AST/RBAC policy diffing & static leads (v7 M2). */
-  programGraph?: ProgramGraph
-  /** Optional Phase A StaticWorkspaceSnapshot (reuses file list, source cache, and ProgramGraph). */
-  staticSnapshot?: StaticWorkspaceSnapshot
-  signal: AbortSignal
-}
-
-export interface SemanticAuditPipelineResult {
-  specsByRepo: Record<string, ProjectSecuritySpec>
-  dynamicRulesCount: number
-  rejectedDynamicRules: Array<{ ruleId: string; reason: string }>
-  callGraphsByRepo: Record<string, { filesScanned: number; nodes: number; edges: number; source: CallGraphIndex['analyzerSource'] }>
-  backwardPathsEvaluated: number
-  gitMiningByRepo: Record<string, GitHistoryMiningResult>
-  allSuspectsCount: number
-  rankedSuspects: SemanticAuditSuspect[]
-  persistedFactIds: string[]
-  persistedEndpointIds: string[]
-  /** Structured warnings emitted when any stage/analyzer degraded instead of failing silently. */
-  warnings?: SemanticAuditWarning[]
-  durationMs: number
-}
-
 // ============================================================================
 // Validation & Sanitization Layer
 // ============================================================================
@@ -324,52 +193,6 @@ export function validateSafeRegex(pattern: string): { ok: true } | { ok: false; 
     return { ok: false, reason: 'Invalid regular expression syntax.' }
   }
   return { ok: true }
-}
-
-export function validateAndSerializeDynamicRule(
-  raw: unknown,
-): { ok: true; value: ValidatedDynamicRule } | { ok: false; reason: string } {
-  const parsed = dynamicRuleSpecSchema.safeParse(raw)
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0]
-    return { ok: false, reason: `${issue?.path.join('.') || 'rule'}: ${issue?.message ?? 'invalid schema'}` }
-  }
-  const spec = parsed.data
-
-  if (FORBIDDEN_RULE_TEXT_RE.test(spec.id) || FORBIDDEN_RULE_TEXT_RE.test(spec.message)) {
-    return { ok: false, reason: 'Rule metadata contains forbidden directives or URLs.' }
-  }
-
-  if (spec.mode === 'taint') {
-    if (spec.engine !== 'opengrep') return { ok: false, reason: 'Taint mode is only supported for opengrep.' }
-    if (!spec.taintSources?.length || !spec.taintSinks?.length) {
-      return { ok: false, reason: 'Taint rules require non-empty taintSources and taintSinks.' }
-    }
-    for (const p of [...spec.taintSources, ...spec.taintSinks, ...(spec.taintSanitizers ?? [])]) {
-      const err = checkPatternSafety(p)
-      if (err) return { ok: false, reason: err }
-    }
-  } else {
-    if (!spec.patterns?.length) {
-      return { ok: false, reason: 'Pattern rules require at least one pattern.' }
-    }
-    for (const p of [...spec.patterns, ...(spec.excludePatterns ?? [])]) {
-      const err = checkPatternSafety(p)
-      if (err) return { ok: false, reason: err }
-    }
-  }
-
-  for (const [mvar, re] of Object.entries(spec.metavariableRegex ?? {})) {
-    const check = validateSafeRegex(re)
-    if (!check.ok) return { ok: false, reason: `metavariableRegex.${mvar}: ${check.reason}` }
-  }
-
-  const yaml = spec.engine === 'opengrep' ? serializeOpengrepRule(spec) : serializeAstGrepRule(spec)
-  if (Buffer.byteLength(yaml, 'utf8') > 16 * 1024) {
-    return { ok: false, reason: 'Serialized rule YAML exceeds 16 KiB limit.' }
-  }
-  const sha256 = createHash('sha256').update(yaml).digest('hex')
-  return { ok: true, value: { spec, yaml, sha256 } }
 }
 
 export function validateRawRuleYaml(yamlText: string, engine: 'opengrep' | 'ast-grep'): { ok: boolean; reason?: string } {
@@ -399,41 +222,6 @@ export function validateRawRuleYaml(yamlText: string, engine: 'opengrep' | 'ast-
 // ============================================================================
 // Stage 1: IRIS-Style ProjectSecuritySpec + Dynamic Rule Generation
 // ============================================================================
-
-/** Wrap the injected reasoning port as a redacting single-shot text call (prompts never leave unredacted). */
-export function createReasoningLlmCall(
-  port: SemanticAuditLlmPort,
-  options: Omit<LlmJudgeStreamOptions, 'fetch'> = {},
-): SemanticAuditLlmCall {
-  return async ({ systemPrompt, userPrompt }) => {
-    const stream = port.openReasoningStream(
-      {
-        systemPrompt: redact(systemPrompt, options.secrets),
-        messages: [{ role: 'user', content: redact(userPrompt, options.secrets), timestamp: Date.now() }],
-        tools: [],
-      },
-      options,
-    )
-    let out = ''
-    for await (const ev of stream) {
-      if (ev.type === 'text_delta' && typeof ev.delta === 'string') out += ev.delta
-    }
-    const res = await stream.result()
-    if (!out && Array.isArray(res.content)) {
-      out = res.content
-        .filter((p): p is { type: 'text'; text: string } => p.type === 'text' && typeof p.text === 'string')
-        .map(p => p.text)
-        .join('')
-    }
-    return out.trim()
-  }
-}
-
-function reasoningCallFor(ctx: SemanticAuditContext): SemanticAuditLlmCall | undefined {
-  if (ctx.llmCall) return ctx.llmCall
-  if (!ctx.reasoningLlm) return undefined
-  return createReasoningLlmCall(ctx.reasoningLlm, { runId: ctx.run.id, signal: ctx.signal, secrets: ctx.secrets, onUsage: ctx.onUsage })
-}
 
 function fileSecurityRelevance(relPath: string): number {
   const rel = relPath.toLowerCase()
@@ -541,214 +329,24 @@ process.stdout.write(JSON.stringify({ filesScanned: files.length, languages: [..
   }
 }
 
-export function inferProjectSecuritySpecDeterministic(
-  repo: string,
-  context: RepoContextSummary,
-): { spec: ProjectSecuritySpec; candidateRules: DynamicRuleSpec[] } {
-  const combined = context.snippets.map(s => s.excerpt).join('\n')
-  const sources: ProjectSecuritySpec['sources'] = [
-    { name: 'HTTP Request Params/Body', kind: 'http_param', patterns: ['req.query', 'req.body', 'req.params', 'request.args', 'request.json'] },
-  ]
-  const authTenantGuards: ProjectSecuritySpec['authTenantGuards'] = []
-  const sanitizers: ProjectSecuritySpec['sanitizers'] = [
-    { name: 'Numeric Coercion', protectsAgainst: ['sqli', 'idor'], patterns: ['parseInt', 'Number', 'int'] },
-  ]
-  const sinks: ProjectSecuritySpec['sinks'] = [
-    { name: 'Raw SQL Query', sinkKind: 'db_query', cwe: 'CWE-89', patterns: ['db.query', 'db.execute', '$queryRawUnsafe', '$executeRawUnsafe'], severity: 'critical' },
-    { name: 'Outbound HTTP Fetch', sinkKind: 'outbound_fetch', cwe: 'CWE-918', patterns: ['fetch(', 'axios.get', 'requests.get'], severity: 'high' },
-  ]
-  const businessInvariants: ProjectSecuritySpec['businessInvariants'] = []
-  const candidateRules: DynamicRuleSpec[] = []
-
-  // Detect custom auth / tenant guard helper functions exported in repo
-  const guardMatches = new Set<string>()
-  for (const m of combined.matchAll(/\b(?:export\s+(?:async\s+)?function|function|const)\s+((?:require|check|assert|verify|ensure)[A-Z][A-Za-z0-9_]{2,48})/g)) {
-    guardMatches.add(m[1])
-  }
-  for (const g of guardMatches) {
-    const isTenant = /org|tenant|owner|member/i.test(g)
-    authTenantGuards.push({
-      name: g,
-      kind: isTenant ? 'tenant_scope' : 'auth_middleware',
-      patterns: [g],
-      enforces: isTenant ? `Tenant/org isolation via ${g}` : `Authentication check via ${g}`,
-    })
-  }
-  if (authTenantGuards.length === 0) {
-    authTenantGuards.push({
-      name: 'Session/Auth Guard',
-      kind: 'session_check',
-      patterns: ['requireAuth', 'requireSession', 'getServerSession'],
-      enforces: 'Authenticated user session',
-    })
-  }
-
-  // Detect custom DB / ORM wrapper functions (e.g., customDb.unsafeExec, prisma.$queryRawUnsafe, runUnsafe)
-  const customSinkCalls = new Set<string>()
-  for (const m of combined.matchAll(/\b([a-zA-Z_$][A-Za-z0-9_$]*\.(?:unsafeExec|rawExec|queryRaw|execSql|\$queryRawUnsafe|\$executeRawUnsafe))\s*\(/g)) {
-    customSinkCalls.add(m[1])
-  }
-  const ogLangs = context.languages.filter(l => ['javascript', 'typescript', 'python', 'go', 'java', 'php', 'ruby'].includes(l))
-  const effectiveLangs = ogLangs.length ? ogLangs : ['typescript', 'javascript']
-
-  for (const call of customSinkCalls) {
-    const parts = call.split('.')
-    const method = parts[parts.length - 1]
-    sinks.push({
-      name: `Custom DB Sink (${call})`,
-      sinkKind: 'db_query',
-      cwe: 'CWE-89',
-      patterns: [call],
-      severity: 'critical',
-    })
-    const ruleId = `kovo.dynamic.custom-sink-${method.replace(/[^a-z0-9]/gi, '').toLowerCase()}`
-    candidateRules.push({
-      id: ruleId,
-      engine: 'opengrep',
-      languages: effectiveLangs.filter(l => l === 'typescript' || l === 'javascript').length ? ['typescript', 'javascript'] : effectiveLangs.slice(0, 2),
-      severity: 'critical',
-      cwe: 'CWE-89',
-      sinkKind: 'db_query',
-      message: `Dynamic rule: potential SQL injection via ${call}(...)`,
-      mode: 'pattern',
-      patterns: [`$OBJ.${method}($QUERY, ...)`, `$OBJ.${method}($QUERY)`],
-    })
-  }
-
-  if (authTenantGuards.length > 0) {
-    businessInvariants.push({
-      id: 'inv-tenant-guard',
-      description: `All privileged API routes and DB mutations must be dominated by ${authTenantGuards[0].name}.`,
-      appliesTo: 'api_route,db_query,server_action',
-      requiredGuard: authTenantGuards[0].name,
-      cwe: 'CWE-862',
-      severity: 'high',
-    })
-  }
-
-  const spec = projectSecuritySpecSchema.parse({
-    repo,
-    languages: context.languages,
-    frameworks: context.frameworks,
-    ormLibraries: context.ormLibraries,
-    authLibraries: context.authLibraries,
-    sources,
-    authTenantGuards,
-    sanitizers,
-    sinks,
-    businessInvariants,
-    generatedAt: Date.now(),
-    usedLlm: false,
-  })
-
-  return { spec, candidateRules }
-}
-
-export async function extractProjectSecuritySpecAndRules(
+export function extractProjectSecuritySpecAndRules(
   ctx: SemanticAuditContext,
   repo: string,
   session: SemanticAuditWorkerSession,
   options: { enableLlm?: boolean; staticSnapshot?: StaticWorkspaceSnapshot } = {},
-): Promise<{
-  spec: ProjectSecuritySpec
-  rules: ValidatedDynamicRule[]
-  rejectedRules: Array<{ ruleId: string; reason: string }>
-  warnings?: SemanticAuditWarning[]
-}> {
-  const context = await collectRepoContextForSpec(session, repo, ctx.signal, options.staticSnapshot ?? ctx.staticSnapshot)
-  const warnings: SemanticAuditWarning[] = [...(context.warnings ?? [])]
-  const deterministic = inferProjectSecuritySpecDeterministic(context.repo, context)
-  let spec = deterministic.spec
-  const rawRuleCandidates: unknown[] = [...deterministic.candidateRules]
-
-  const llmCall = options.enableLlm !== false ? reasoningCallFor(ctx) : undefined
-
-  if (llmCall && context.snippets.length > 0) {
-    try {
-      const snippetText = context.snippets
-        .slice(0, 16)
-        .map(s => `### ${s.file}\n${s.excerpt.slice(0, 900)}`)
-        .join('\n\n')
-      const systemPrompt = [
-        'You are a white-box security architect extracting a ProjectSecuritySpec and targeted Opengrep/ast-grep dynamic rules.',
-        'Output ONLY valid JSON matching { "spec": { ... }, "dynamicRules": [ ... ] }.',
-        'Never emit fix: directives, YAML anchors (&/*), URLs, or wildcard-only patterns like $X.',
-      ].join(' ')
-      const userPrompt = [
-        `Repository: ${context.repo}`,
-        `Languages: ${context.languages.join(', ')}`,
-        `Detected frameworks: ${context.frameworks.join(', ') || 'unknown'}`,
-        'Excerpts:',
-        snippetText,
-      ].join('\n')
-
-      const rawResp = await llmCall({ systemPrompt, userPrompt })
-      const parsedJson = JSON.parse(stripJsonFences(rawResp)) as { spec?: Record<string, unknown>; dynamicRules?: unknown[] }
-      if (parsedJson.spec && typeof parsedJson.spec === 'object') {
-        const merged = projectSecuritySpecSchema.safeParse({
-          ...deterministic.spec,
-          ...parsedJson.spec,
-          repo: context.repo,
-          generatedAt: Date.now(),
-          usedLlm: true,
-        })
-        if (merged.success) spec = merged.data
-      }
-      if (Array.isArray(parsedJson.dynamicRules)) {
-        rawRuleCandidates.push(...parsedJson.dynamicRules)
-      }
-    } catch (err) {
-      // Deterministic baseline remains active on LLM failure/malformed JSON; record structured diagnostic.
-      pushAuditWarning(warnings, {
-        stage: 'stage1_spec_llm',
-        repo: context.repo,
-        analyzer: 'spec_llm',
-        message: `Stage-1 LLM spec/rule synthesis degraded to deterministic baseline: ${formatAuditError(err, ctx.secrets)}`,
-      })
-    }
-  }
-
-  const rules: ValidatedDynamicRule[] = []
-  const rejectedRules: Array<{ ruleId: string; reason: string }> = []
-  const seenRuleIds = new Set<string>()
-  for (const cand of rawRuleCandidates) {
-    if (rules.length >= MAX_DYNAMIC_RULES_PER_STAGE) break
-    const res = validateAndSerializeDynamicRule(cand)
-    if (!res.ok) {
-      const id = (cand && typeof cand === 'object' && typeof (cand as { id?: unknown }).id === 'string')
-        ? (cand as { id: string }).id
-        : 'invalid-rule'
-      rejectedRules.push({ ruleId: id, reason: res.reason })
-      continue
-    }
-    if (seenRuleIds.has(res.value.spec.id)) continue
-    seenRuleIds.add(res.value.spec.id)
-    rules.push(res.value)
-  }
-
-  return { spec, rules, rejectedRules, ...(warnings.length > 0 ? { warnings } : {}) }
+): ReturnType<typeof extractSpecAndRulesStage> {
+  return extractSpecAndRulesStage(ctx, repo, session, options)
 }
 
-export async function runValidatedDynamicRulesInWorker(
-  session: SemanticAuditWorkerSession,
-  repo: string,
-  rules: readonly ValidatedDynamicRule[],
-  signal: AbortSignal,
-  secrets: readonly NamedSecret[] = [],
-  warningsOut?: SemanticAuditWarning[],
-): Promise<SemanticAuditSastFinding[]> {
-  if (rules.length === 0) return []
-  const cleanRepo = normalizeRepoIdentifier(repo)
-  const ogRules = rules.filter(r => r.spec.engine === 'opengrep')
-  const sgRules = rules.filter(r => r.spec.engine === 'ast-grep')
-
-  const buildScript = (
-    engine: 'opengrep' | 'ast-grep',
-    engineRules: ReadonlyArray<ValidatedDynamicRule>,
-  ): string => {
-    const items = engineRules.map(r => ({ id: r.spec.id, cwe: r.spec.cwe, yaml: r.yaml }))
-    const isOg = engine === 'opengrep'
-    return `
+/** Sandboxed opengrep / ast-grep runner script for one engine's validated rules (bounded, temp files unlinked). */
+function buildDynamicRuleWorkerScript(
+  cleanRepo: string,
+  engine: 'opengrep' | 'ast-grep',
+  engineRules: ReadonlyArray<ValidatedDynamicRule>,
+): string {
+  const items = engineRules.map(r => ({ id: r.spec.id, cwe: r.spec.cwe, yaml: r.yaml }))
+  const isOg = engine === 'opengrep'
+  return `
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -808,51 +406,6 @@ try {
 }
 process.stdout.write(JSON.stringify({ findings, errors }));
 `
-  }
-
-  type SastHit = SemanticAuditSastFinding
-  const runOne = async (engine: 'opengrep' | 'ast-grep', engineRules: ReadonlyArray<ValidatedDynamicRule>): Promise<SastHit[]> => {
-    if (engineRules.length === 0) return []
-    try {
-      // Reuse the warm session; each engine runs independently (never short-circuited by grep).
-      const res = await session.runScript({ runtime: 'node', code: buildScript(engine, engineRules), timeoutMs: 60_000 }, signal)
-      const parsed = JSON.parse(res.stdout || '[]') as
-        SastHit[] | { findings?: SastHit[]; errors?: Array<{ ruleId?: string; message?: string }> }
-      const raw = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.findings) ? parsed.findings : [])
-      if (!Array.isArray(parsed) && Array.isArray(parsed?.errors) && warningsOut) {
-        for (const e of parsed.errors) {
-          pushAuditWarning(warningsOut, {
-            stage: 'stage1_dynamic_rules',
-            repo: cleanRepo,
-            analyzer: engine,
-            message: `Rule ${e.ruleId ?? 'unknown'} failed: ${formatAuditError(e.message, secrets)}`,
-          })
-        }
-      }
-      return raw.map(f => ({
-        ...f,
-        message: redact(f.message, secrets),
-        maskedPreview: redact(f.maskedPreview, secrets),
-      }))
-    } catch (err) {
-      if (warningsOut) {
-        pushAuditWarning(warningsOut, {
-          stage: 'stage1_dynamic_rules',
-          repo: cleanRepo,
-          analyzer: engine,
-          message: `${engine} worker execution failed: ${formatAuditError(err, secrets)}`,
-        })
-      }
-      return []
-    }
-  }
-
-  // opengrep and ast-grep rules run on the same warm worker session; the session
-  // protocol is single-flight, so execute engines sequentially but never gate one on
-  // literal grep results. Both always run for the requested rule set.
-  const ogFindings = await runOne('opengrep', ogRules)
-  const sgFindings = await runOne('ast-grep', sgRules)
-  return [...ogFindings, ...sgFindings]
 }
 
 // ============================================================================
@@ -870,119 +423,7 @@ const UNTRUSTED_INPUT_RE = /\b(?:req\.(?:params|query|body|headers|cookies|url|o
 const SANITIZER_CALL_RE = /\b(parseInt|Number|parseFloat|Boolean|encodeURIComponent|path\.basename|DOMPurify\.sanitize|escapeHtml|int|float|strconv\.Atoi|Integer\.parseInt|UUID\.fromString)\s*\(/g
 const DIRECT_SANITIZER_WRAP_RE = /^(?:parseInt|Number|parseFloat|Boolean|encodeURIComponent|path\.basename|int|float|strconv\.Atoi|Integer\.parseInt|UUID\.fromString)\s*\(/
 
-function qualifySinkCallSite(source: string, line: number, sinkKind: AuditSinkKind): SinkQualification {
-  const lines = source.split('\n')
-  const startIdx = Math.max(0, line - 1)
-  const windowText = lines.slice(startIdx, Math.min(lines.length, startIdx + 6)).join('\n')
-  const lineText = lines[startIdx] ?? ''
-
-  if (sinkKind === 'db_query' && SAFE_TAGGED_SQL_RE.test(windowText) && !UNSAFE_RAW_SQL_RE.test(windowText)) {
-    return { qualified: false, sanitizers: [], directInput: false }
-  }
-
-  const match = SINK_CALL_PATTERNS[sinkKind]?.exec(windowText)
-  if (!match) {
-    const dynamic = hasDynamicConcat(lineText)
-    return { qualified: dynamic, ...(dynamic ? { reason: `dynamic ${sinkKind} expression` } : {}), sanitizers: [], directInput: UNTRUSTED_INPUT_RE.test(lineText) }
-  }
-
-  const argList = extractBalancedParen(windowText, match.index + match[0].length - 1)
-  const args = argList !== null ? splitTopLevelArgs(argList) : []
-  if (args.length === 0) return { qualified: false, sanitizers: [], directInput: false }
-
-  let targetArg = args[0]!
-  const callee = match[0]
-  if (sinkKind === 'outbound_fetch') {
-    if (/(?:NewRequest|requests\.request)\s*\($/.test(callee) && args.length >= 2) targetArg = args[1]!
-    else if (targetArg.startsWith('{')) targetArg = targetArg.match(/\burl\s*:\s*([^,}]+)/)?.[1]?.trim() ?? targetArg
-  } else if (sinkKind === 'redirect' && args.length >= 2 && /^\d{3}$/.test(targetArg)) {
-    targetArg = args[1]!
-  }
-
-  if (isConstantExpr(targetArg)) return { qualified: false, sanitizers: [], directInput: false }
-  if (sinkKind === 'db_query' && (/^[A-Z][A-Za-z0-9_]*$/.test(targetArg) || targetArg.startsWith('{'))) {
-    return { qualified: false, sanitizers: [], directInput: false }
-  }
-
-  const sanitizers = [...new Set([...targetArg.matchAll(SANITIZER_CALL_RE)].map(m => m[1]!))]
-  if (DIRECT_SANITIZER_WRAP_RE.test(targetArg) || (sinkKind === 'upload_storage' && /\bpath\.basename\s*\(/.test(targetArg))) {
-    return { qualified: false, sanitizers, directInput: false }
-  }
-
-  let effectiveExpr = targetArg
-  let referencedParam: string | undefined
-  if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(targetArg)) {
-    let rhs: string | undefined
-    for (let i = Math.min(lines.length - 1, line - 2); i >= Math.max(0, line - 80); i -= 1) {
-      const m = lines[i]!.match(/^\s*(?:(?:export\s+)?(?:const|let|var)|final\s+\w+)?\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?::[^=\n]+)?=\s*(.+)$/)
-      if (m && m[1] === targetArg && !m[2]!.startsWith('=')) { rhs = m[2]!.replace(/;\s*$/, '').trim(); break }
-    }
-    if (rhs !== undefined) {
-      if (isConstantExpr(rhs)) return { qualified: false, sanitizers, directInput: false }
-      effectiveExpr = rhs
-    } else {
-      referencedParam = targetArg
-    }
-  }
-
-  const directInput = UNTRUSTED_INPUT_RE.test(effectiveExpr) || UNTRUSTED_INPUT_RE.test(targetArg)
-  if (sinkKind === 'db_query') {
-    if (hasDynamicConcat(effectiveExpr) || directInput || UNSAFE_RAW_SQL_RE.test(callee)) {
-      return { qualified: true, reason: 'dynamic SQL query construction', sanitizers, directInput, referencedParam }
-    }
-    return referencedParam
-      ? { qualified: true, reason: 'caller-supplied SQL argument', sanitizers, directInput: false, referencedParam }
-      : { qualified: false, sanitizers, directInput: false }
-  }
-
-  const reason = sinkKind === 'outbound_fetch' ? 'dynamic outbound URL'
-    : sinkKind === 'redirect' ? 'dynamic redirect target'
-      : sinkKind === 'upload_storage' ? 'dynamic file path' : 'dynamic command/template argument'
-  return { qualified: true, reason, sanitizers, directInput, referencedParam }
-}
-
-function chainHasUntrustedInput(chain: readonly CallGraphNode[], sourceByPath: ReadonlyMap<string, string>, repo?: string): boolean {
-  for (const node of chain) {
-    if (node.routePath && routeTemplateParamNames(node.routePath).length > 0) return true
-    const src = lookupSource(sourceByPath, node.file, repo)
-    if (!src) continue
-    const lines = src.split('\n')
-    const start = Math.max(0, node.line - 1)
-    // Bound span strictly to the node's own lines (never spill into adjacent handlers in the same file).
-    const defaultSpan = node.kind === 'sink' || node.kind === 'entrypoint' ? 4 : 25
-    const end = Math.min(lines.length, node.endLine ? Math.max(start + 1, node.endLine) : start + defaultSpan)
-    const slice = lines.slice(start, end).join('\n')
-    if (UNTRUSTED_INPUT_RE.test(slice)) return true
-    if (node.kind === 'function' && /\bdef\s+\w+\s*\(\s*[a-zA-Z_]/.test(lines[start] ?? '') && !/\bdef\s+\w+\s*\(\s*(?:self|cls)?\s*\)/.test(lines[start] ?? '')) {
-      return true
-    }
-  }
-  return false
-}
-
-function callerPassesOnlyConstants(caller: CallGraphNode, calleeSymbol: string, sourceByPath: ReadonlyMap<string, string>, repo?: string): boolean {
-  const src = lookupSource(sourceByPath, caller.file, repo)
-  if (!src) return false
-  const lines = src.split('\n')
-  const start = Math.max(0, caller.line - 1)
-  const end = Math.min(lines.length, caller.endLine ? Math.max(start + 1, caller.endLine) : start + 25)
-  const slice = lines.slice(start, end).join('\n')
-  let idx = slice.indexOf(calleeSymbol)
-  while (idx >= 0) {
-    const prev = idx > 0 ? slice[idx - 1]! : ' '
-    let after = idx + calleeSymbol.length
-    while (after < slice.length && (slice[after] === ' ' || slice[after] === '\t')) after += 1
-    if (!/[A-Za-z0-9_$]/.test(prev) && slice[after] === '(') {
-      const argList = extractBalancedParen(slice, after)
-      if (!argList || hasDynamicConcat(argList) || UNTRUSTED_INPUT_RE.test(argList)) return false
-      return splitTopLevelArgs(argList).some(isStringLiteral)
-    }
-    idx = slice.indexOf(calleeSymbol, idx + 1)
-  }
-  return false
-}
-
-export async function buildRepoCallGraph(
+export function buildRepoCallGraph(
   session: SemanticAuditWorkerSession | undefined,
   repo: string,
   spec: ProjectSecuritySpec,
@@ -990,63 +431,7 @@ export async function buildRepoCallGraph(
   staticSnapshot?: StaticWorkspaceSnapshot,
   programGraph?: ProgramGraph,
 ): Promise<CallGraphIndex> {
-  const cleanRepo = normalizeRepoIdentifier(repo)
-  const req = {
-    repo: cleanRepo,
-    maxDepth: 6,
-    customGuardPatterns: spec.authTenantGuards.flatMap(g => g.patterns).slice(0, 40),
-    customSanitizerPatterns: spec.sanitizers.flatMap(s => s.patterns).slice(0, 40),
-    customSinkPatterns: spec.sinks.flatMap(sk => sk.patterns.map(p => ({ pattern: p, sinkKind: sk.sinkKind }))).slice(0, 40),
-  }
-  const effectivePg = programGraph ?? staticSnapshot?.programGraph
-  const programCallGraph = effectivePg && effectivePg.nodes.length > 0
-    ? callGraphFromProgramGraph(effectivePg, { repo: cleanRepo, sourceByPath: staticSnapshot?.sourceByPath })
-    : undefined
-
-  // Never silently bypass AST/worker call-graph analyzers when a worker session provides them.
-  let workerGraph: CallGraphIndex | undefined
-  const warnings: SemanticAuditWarning[] = []
-  if (session && typeof session.callGraph === 'function') {
-    try {
-      const res: SemanticAuditCallGraphResult = await session.callGraph(req, signal)
-      workerGraph = { repo: cleanRepo, filesScanned: res.filesScanned, nodes: res.nodes as CallGraphNode[], edges: res.edges, analyzerSource: 'worker_analyzer' }
-    } catch (err) {
-      pushAuditWarning(warnings, {
-        stage: 'stage2_call_graph',
-        repo: cleanRepo,
-        analyzer: 'session.callGraph',
-        message: `Worker callGraph analyzer failed; falling back: ${formatAuditError(err)}`,
-      })
-    }
-  }
-  if (!workerGraph && session && typeof session.analyze === 'function') {
-    try {
-      const analyzed = await session.analyze('call-graph', req, signal)
-      if (Array.isArray(analyzed.nodes) && Array.isArray(analyzed.edges)) {
-        workerGraph = {
-          repo: cleanRepo,
-          filesScanned: Number(analyzed.filesScanned ?? 0),
-          nodes: analyzed.nodes as CallGraphNode[],
-          edges: analyzed.edges as CallGraphEdge[],
-          analyzerSource: 'worker_analyzer',
-        }
-      }
-    } catch (err) {
-      pushAuditWarning(warnings, {
-        stage: 'stage2_call_graph',
-        repo: cleanRepo,
-        analyzer: 'session.analyze',
-        message: `Worker analyze('call-graph') failed; falling back to ProgramGraph: ${formatAuditError(err)}`,
-      })
-    }
-  }
-
-  const combined = combineCallGraphs(workerGraph, programCallGraph)
-    ?? { repo: cleanRepo, filesScanned: 0, nodes: [], edges: [], analyzerSource: 'offline_script_fallback' }
-  if (warnings.length > 0) {
-    return { ...combined, warnings: [...(combined.warnings ?? []), ...warnings] }
-  }
-  return combined
+  return buildRepoCallGraphStage(session, repo, spec, signal, staticSnapshot, programGraph)
 }
 
 export function analyzeSinkBackwardPaths(
@@ -1054,876 +439,113 @@ export function analyzeSinkBackwardPaths(
   spec: ProjectSecuritySpec,
   options: { maxDepth?: number; sourceByPath?: ReadonlyMap<string, string> } = {},
 ): SinkBackwardPath[] {
-  const nodeById = new Map<string, CallGraphNode>(graph.nodes.map(n => [n.id, n]))
-  const callersOf = new Map<string, CallGraphNode[]>()
-  for (const edge of graph.edges) {
-    const caller = nodeById.get(edge.fromId)
-    if (!caller) continue
-    const list = callersOf.get(edge.toId) ?? []
-    list.push(caller)
-    callersOf.set(edge.toId, list)
-  }
-
-  const sinkNodes = graph.nodes.filter(n =>
-    n.kind === 'sink' || n.sinkKind !== undefined
-    || spec.sinks.some(s => s.patterns.some(p => n.calls.includes(p) || n.symbol.includes(p))),
-  )
-  const grouped = new Map<string, Array<{ ep: CallGraphNode; sink: CallGraphNode; chain: CallGraphNode[] }>>()
-  const maxDepth = Math.max(1, Math.min(options.maxDepth ?? 7, 16))
-  let totalPaths = 0
-  for (const sink of sinkNodes) {
-    const dfs = (cur: CallGraphNode, visited: Set<string>, chainRev: CallGraphNode[]) => {
-      if (totalPaths >= 400) return
-      // Only route/handler entrypoints terminate a valid backward taint path (never unreached utility helpers).
-      if (cur.kind === 'entrypoint') {
-        totalPaths += 1
-        const key = `${cur.id}::${sink.id}`
-        const arr = grouped.get(key) ?? []
-        arr.push({ ep: cur, sink, chain: [...chainRev].reverse() })
-        grouped.set(key, arr)
-        return
-      }
-      if (chainRev.length >= maxDepth) return
-      for (const caller of callersOf.get(cur.id) ?? []) {
-        if (visited.has(caller.id)) continue
-        visited.add(caller.id)
-        chainRev.push(caller)
-        dfs(caller, visited, chainRev)
-        chainRev.pop()
-        visited.delete(caller.id)
-      }
-    }
-    dfs(sink, new Set<string>([sink.id]), [sink])
-  }
-
-  const results: SinkBackwardPath[] = []
-  for (const group of grouped.values()) {
-    const { ep, sink, chain } = group[0]
-    const sinkKind: AuditSinkKind = sink.sinkKind ?? 'other'
-    let taintQualified: boolean | undefined = sink.taintQualified
-    let taintReason: string | undefined = sink.taintReason
-    const extraSanitizers: string[] = []
-    if (options.sourceByPath) {
-      const sinkSource = lookupSource(options.sourceByPath, sink.file, graph.repo)
-      if (sinkSource !== undefined) {
-        const qual = qualifySinkCallSite(sinkSource, sink.line, sinkKind)
-        extraSanitizers.push(...qual.sanitizers)
-        if (!qual.qualified) {
-          taintQualified = false
-          taintReason = undefined
-        } else {
-          const hasInput = qual.directInput || chainHasUntrustedInput(chain, options.sourceByPath, graph.repo)
-          const enclosingFn = chain.length >= 2 ? chain[chain.length - 2] : undefined
-          const callerOfEnclosing = chain.length >= 3 ? chain[chain.length - 3] : undefined
-          const constantAtCaller = Boolean(
-            !qual.directInput && enclosingFn && callerOfEnclosing
-            && callerPassesOnlyConstants(callerOfEnclosing, enclosingFn.symbol, options.sourceByPath, graph.repo),
-          )
-          taintQualified = hasInput && !constantAtCaller
-          taintReason = taintQualified ? qual.reason : undefined
-        }
-      }
-    }
-
-    const guardSets = group.map(g => new Set(g.chain.flatMap(n => n.guards)))
-    const sanSets = group.map(g => new Set([...g.chain.flatMap(n => n.sanitizers), ...extraSanitizers]))
-    const allGuards = [...new Set(guardSets.flatMap(s => [...s]))]
-    const dominatingGuards = allGuards.filter(g => guardSets.every(s => s.has(g)))
-    const partialGuards = allGuards.filter(g => !dominatingGuards.includes(g))
-    const dominatingSanitizers = [...new Set(sanSets.flatMap(s => [...s]))].filter(sn => sanSets.every(s => s.has(sn)))
-
-    const authSensitive = ['api_route', 'server_action', 'webhook', 'auth_config', 'db_query'].includes(sinkKind)
-    const injectionSink = ['db_query', 'outbound_fetch', 'redirect', 'postmessage_iframe', 'upload_storage', 'other'].includes(sinkKind)
-    const isAuthUnguarded = taintQualified === false ? false : (authSensitive && dominatingGuards.length === 0)
-    const isInjectionUnsanitized = taintQualified === false ? false : (injectionSink && dominatingSanitizers.length === 0)
-    results.push({
-      entrypointId: ep.id, entrypointSymbol: ep.symbol, entrypointFile: ep.file, entrypointLine: ep.line,
-      routeOrAction: ep.routePath ?? ep.symbol, ...(ep.httpMethod ? { httpMethod: ep.httpMethod } : {}),
-      sinkId: sink.id, sinkSymbol: sink.symbol, sinkFile: sink.file, sinkLine: sink.line, sinkKind,
-      callChain: chain.map(n => n.symbol), dominatingGuards, partialGuards, dominatingSanitizers,
-      isAuthUnguarded, isInjectionUnsanitized, isUnguardedPath: isAuthUnguarded || isInjectionUnsanitized,
-      ...(taintQualified !== undefined ? { taintQualified } : {}), ...(taintReason ? { taintReason } : {}),
-    })
-  }
-  return results
+  return analyzeSinkBackwardPathsStage(graph, spec, options)
 }
 
-function programNodeToCallGraphNode(
-  node: ProgramNode,
-  routeById: ReadonlyMap<string, ProgramRoute>,
-  stripPrefix: string,
-  sourceByPath?: ReadonlyMap<string, string>,
-  repo?: string,
-): CallGraphNode {
-  const file = stripPrefix && node.file.startsWith(stripPrefix) ? node.file.slice(stripPrefix.length) : node.file
-  const base = {
-    id: node.id,
-    file,
-    line: node.line,
-    ...(node.endLine !== undefined ? { endLine: node.endLine } : {}),
-    guards: [...node.guards],
-    sanitizers: [] as string[],
-    calls: [...node.calls],
-  }
-  if (node.kind === 'route') {
-    const route = routeById.get(node.id)
-    return {
-      ...base,
-      symbol: route?.handler ?? node.symbol,
-      kind: 'entrypoint',
-      ...(route?.method ? { httpMethod: route.method } : {}),
-      ...(route?.path ? { routePath: route.path } : {}),
-    }
-  }
-  const sinkKind = node.sinkKind ? (PROGRAM_SINK_KIND_MAP[node.sinkKind] ?? 'other') : undefined
-  let taintQualified: boolean | undefined
-  let taintReason: string | undefined
-  let sanitizers: string[] = []
-  if (node.kind === 'sink' && sinkKind && sourceByPath) {
-    const src = lookupSource(sourceByPath, node.file, repo) ?? lookupSource(sourceByPath, file, repo)
-    if (src !== undefined) {
-      const qual = qualifySinkCallSite(src, node.line, sinkKind)
-      taintQualified = qual.qualified
-      taintReason = qual.reason
-      sanitizers = qual.sanitizers
-    }
-  }
-  const mappedKind: CallGraphNode['kind'] =
-    node.kind === 'service_endpoint' || node.kind === 'async_channel'
-      ? 'function'
-      : node.kind
-  return {
-    ...base,
-    symbol: node.symbol,
-    kind: mappedKind,
-    ...(node.httpMethod ? { httpMethod: node.httpMethod } : {}),
-    ...(node.routePath ? { routePath: node.routePath } : {}),
-    ...(sinkKind ? { sinkKind } : {}),
-    sanitizers,
-    ...(taintQualified !== undefined ? { taintQualified } : {}),
-    ...(taintReason ? { taintReason } : {}),
-  }
-}
-
-/** Adapt a mounted Program Graph into the Stage-2 call-graph shape (route/sink edges preserved). */
-export function callGraphFromProgramGraph(
-  graph: ProgramGraph,
-  options: { repo?: string; sourceByPath?: ReadonlyMap<string, string> } = {},
-): CallGraphIndex {
-  const repo = options.repo ?? graph.repo ?? 'unknown'
-  const prefix = options.repo ? `${options.repo.replace(/^\/+|\/+$/g, '')}/` : ''
-  const hasPrefixed = Boolean(prefix && graph.nodes.some(n => n.file.startsWith(prefix)))
-  const stripPrefix = hasPrefixed ? prefix : ''
-  const filteredNodes = hasPrefixed ? graph.nodes.filter(n => n.file.startsWith(stripPrefix)) : graph.nodes
-  const keptIds = new Set(filteredNodes.map(n => n.id))
-  const routeById = new Map(graph.routes.map(r => [r.id, r]))
-  const nodes = filteredNodes.map(node => programNodeToCallGraphNode(node, routeById, stripPrefix, options.sourceByPath, options.repo))
-  const edges = graph.edges
-    .filter(edge => !hasPrefixed || (keptIds.has(edge.fromId) && keptIds.has(edge.toId)))
-    .map(edge => ({
-      fromId: edge.fromId,
-      toId: edge.toId,
-      file: stripPrefix && edge.file.startsWith(stripPrefix) ? edge.file.slice(stripPrefix.length) : edge.file,
-      line: edge.line,
-    }))
-  const filesScanned = hasPrefixed ? new Set(nodes.map(n => n.file)).size : graph.filesScanned
-  return {
-    repo,
-    filesScanned,
-    nodes,
-    edges,
-    analyzerSource: 'offline_script_fallback',
-  }
-}
-
-/** Map a `file:line` suspect backwards to its enclosing HTTP entrypoint with route->sink chain evidence. */
-export function resolveSuspectEntrypoint(
-  graph: CallGraphIndex | undefined,
-  target: { file: string; line: number },
-  liveEndpoints?: ReadonlyArray<{ method: string; path: string }>,
-  options: { maxHops?: number; programGraph?: ProgramGraph } = {},
-): ResolvedEntrypoint | null {
-  const effectiveGraph = combineCallGraphs(
-    graph,
-    options.programGraph ? callGraphFromProgramGraph(options.programGraph, { ...(graph?.repo ? { repo: graph.repo } : {}) }) : undefined,
-  )
-  if (!effectiveGraph) return null
-  const maxHops = Math.max(1, Math.min(options.maxHops ?? (options.programGraph ? 8 : 7), 16))
-  let best: { node: CallGraphNode; matchedBy: 'range' | 'nearest' | 'reverse'; chainNodes?: CallGraphNode[] } | null = null
-  for (const node of effectiveGraph.nodes.filter(n => n.kind === 'entrypoint' && n.routePath && n.file === target.file).sort((a, b) => a.line - b.line)) {
-    if (target.line >= node.line && target.line <= (node.endLine ?? node.line)) { best = { node, matchedBy: 'range' }; break }
-    if (node.line <= target.line) best = { node, matchedBy: 'nearest' }
-  }
-  if (!best) {
-    const nodeById = new Map(effectiveGraph.nodes.map(n => [n.id, n]))
-    const incoming = new Map<string, CallGraphEdge[]>()
-    for (const edge of effectiveGraph.edges) {
-      const list = incoming.get(edge.toId) ?? []
-      list.push(edge)
-      incoming.set(edge.toId, list)
-    }
-    const sameFile = effectiveGraph.nodes
-      .filter(n => n.file === target.file && n.kind !== 'entrypoint')
-      .sort((a, b) => (a.kind === 'sink' ? -1 : 1) - (b.kind === 'sink' ? -1 : 1) || b.line - a.line)
-    const start = sameFile.find(n => target.line >= n.line && target.line <= (n.endLine ?? n.line)) ?? sameFile.find(n => n.line <= target.line)
-    if (start) {
-      let found: { node: CallGraphNode; hops: number; stack: CallGraphNode[] } | null = null
-      const walk = (cur: CallGraphNode, hops: number, visited: Set<string>, stack: CallGraphNode[]) => {
-        if (found && hops >= found.hops) return
-        if (cur.kind === 'entrypoint' && cur.routePath) { found = { node: cur, hops, stack }; return }
-        if (hops >= maxHops) return
-        for (const edge of incoming.get(cur.id) ?? []) {
-          const caller = nodeById.get(edge.fromId)
-          if (!caller || visited.has(caller.id)) continue
-          visited.add(caller.id); walk(caller, hops + 1, visited, [...stack, caller]); visited.delete(caller.id)
-        }
-      }
-      walk(start, 0, new Set([start.id]), [start])
-      if (found) {
-        const res = found as { node: CallGraphNode; hops: number; stack: CallGraphNode[] }
-        best = { node: res.node, matchedBy: 'reverse', chainNodes: [...res.stack].reverse() }
-      }
-    }
-    if (!best && options.programGraph) {
-      const routed = resolveRouteForLocation(options.programGraph, target, { maxDepth: maxHops })
-      if (routed) {
-        const reconciled = reconcileSuspectWithEndpoints(routed.route.method, routed.route.path, liveEndpoints)
-        return {
-          routePath: routed.route.path, ...(routed.route.method ? { httpMethod: routed.route.method } : {}),
-          symbol: routed.route.handler, file: routed.route.file, line: routed.route.line,
-          paramNames: routeTemplateParamNames(routed.route.path),
-          matchedBy: routed.matchedBy === 'nearest' ? 'nearest' : 'reverse',
-          ...evidenceForProgramRoute(options.programGraph, routed.route, maxHops),
-          ...(reconciled ? { reconciledEndpoint: reconciled } : {}),
-        }
-      }
-    }
-    if (!best) return null
-  }
-  const routePath = best.node.routePath ?? best.node.symbol
-  const reconciled = reconcileSuspectWithEndpoints(best.node.httpMethod, routePath, liveEndpoints)
-  const programRoute = options.programGraph?.routes.find(r =>
-    r.path === best!.node.routePath && (!best!.node.httpMethod || r.method.toUpperCase() === best!.node.httpMethod.toUpperCase()))
-  const evidence = best.chainNodes
-    ? evidenceForCallGraphChain(best.chainNodes)
-    : programRoute
-      ? evidenceForProgramRoute(options.programGraph!, programRoute, maxHops)
-      : { chain: [{ symbol: best.node.symbol, file: best.node.file, line: best.node.line, kind: 'route' as const }], guards: dedupeGuards(best.node.guards), depth: 0 }
-  return {
-    routePath, ...(best.node.httpMethod ? { httpMethod: best.node.httpMethod } : {}),
-    symbol: best.node.symbol, file: best.node.file, line: best.node.line,
-    paramNames: routeTemplateParamNames(routePath), matchedBy: best.matchedBy,
-    ...evidence, ...(reconciled ? { reconciledEndpoint: reconciled } : {}),
-  }
-}
-
-function inferSinkKindFromFinding(f: SemanticAuditSastFinding): AuditSinkKind {
-  const hay = `${f.ruleId} ${f.message} ${f.cwe ?? ''}`.toLowerCase()
-  if (hay.includes('sql') || hay.includes('cwe-89') || hay.includes('query')) return 'db_query'
-  if (hay.includes('ssrf') || hay.includes('cwe-918') || hay.includes('fetch')) return 'outbound_fetch'
-  if (hay.includes('redirect') || hay.includes('cwe-601')) return 'redirect'
-  if (hay.includes('xss') || hay.includes('innerhtml') || hay.includes('postmessage')) return 'postmessage_iframe'
-  if (hay.includes('traversal') || hay.includes('upload') || hay.includes('cwe-22')) return 'upload_storage'
-  if (hay.includes('jwt') || hay.includes('auth') || hay.includes('cors')) return 'auth_config'
-  if (hay.includes('webhook')) return 'webhook'
-  return 'api_route'
-}
-
-function computePriorityScore(params: {
-  severity: 'critical' | 'high' | 'medium' | 'low'
-  isUnguarded: boolean
-  hasPartialGuards: boolean
-  sinkKind: AuditSinkKind
-  origin: string
-  hostTiers?: Record<string, HostTier>
-  corroborated?: boolean
-}): number {
-  const base = params.severity === 'critical' ? 35 : params.severity === 'high' ? 26 : params.severity === 'medium' ? 16 : 8
-  let score = base
-  if (params.isUnguarded) score += 28
-  if (params.hasPartialGuards) score += 15
-  if (['db_query', 'server_action', 'webhook', 'outbound_fetch', 'auth_config'].includes(params.sinkKind)) score += 12
-  const tier = params.hostTiers?.[params.origin] ?? 'standard'
-  if (tier === 'crown_jewel') score += 10
-  else if (tier === 'low_value_static') score -= 20
-  if (params.corroborated) score += 8
-  return Math.max(0, Math.min(100, score))
-}
-
-function buildSuspect(
-  input: Omit<SemanticAuditSuspect, 'id' | 'fingerprint' | 'data'> & { fingerprintKind?: string },
-): SemanticAuditSuspect {
-  const { fingerprintKind, ...fields } = input
-  const line = Math.max(1, fields.line)
-  const data: CodeAuditSuspectData = {
-    subkind: 'code_audit_suspect',
-    repo: fields.repo,
-    file: fields.file,
-    line,
-    routeOrAction: fields.routeOrAction,
-    authCheck: fields.authCheck,
-    ownershipCheck: fields.ownershipCheck,
-    sinkKind: fields.sinkKind,
-    hypothesis: fields.hypothesis,
-    recommendedTier: fields.recommendedTier,
-  }
-  const optional = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
-  return {
-    ...(optional as Omit<SemanticAuditSuspect, 'id' | 'fingerprint' | 'data'>),
-    id: randomUUID(),
-    fingerprint: makeSuspectFingerprint(fields.origin, fields.repo, fields.file, line, fingerprintKind ?? fields.sinkKind, fields.routeOrAction),
-    line,
-    data,
-  }
-}
-
-export function scoreAndBuildSuspects(params: {
-  repo: string
-  approvedOrigins: readonly string[]
-  spec: ProjectSecuritySpec
-  dynamicFindings: readonly SemanticAuditSastFinding[]
-  backwardPaths: readonly SinkBackwardPath[]
-  hostTiers?: Record<string, HostTier>
-  callGraph?: CallGraphIndex
-  /** Mounted Program Graph used to extend reverse route binding, RBAC policy diffing, and static leads. */
-  programGraph?: ProgramGraph
-  /** Optional explicit static secrets/IaC leads (falls back to `programGraph.staticLeads`). */
-  staticLeads?: readonly StaticCodeLead[]
-  liveEndpoints?: ReadonlyArray<{ method: string; path: string }>
-}): SemanticAuditSuspect[] {
-  const suspects: SemanticAuditSuspect[] = []
-  if (params.approvedOrigins.length === 0) return suspects
-
-  const backwardByFile = new Set(
-    params.backwardPaths.filter(bp => bp.taintQualified !== false).map(bp => `${bp.sinkFile}:${bp.sinkLine}`),
-  )
-
-  for (const f of params.dynamicFindings) {
-    const origin = pickApprovedOrigin(params.approvedOrigins, `${params.repo} ${f.file}`)
-    if (!origin) continue
-    const sinkKind = inferSinkKindFromFinding(f)
-    const severity: SemanticAuditSuspect['severity'] = f.severity === 'info' ? 'low' : f.severity
-    const resolved = resolveSuspectEntrypoint(params.callGraph, { file: f.file, line: f.line }, params.liveEndpoints, {
-      ...(params.programGraph ? { programGraph: params.programGraph } : {}),
-    })
-    suspects.push(buildSuspect({
-      stage: 'stage1_dynamic_rule', origin, repo: params.repo, file: f.file, line: f.line, endLine: f.endLine,
-      routeOrAction: resolved?.routePath ?? f.file, httpMethod: resolved?.httpMethod,
-      paramNames: resolved?.paramNames, entrypointSymbol: resolved?.symbol, reconciledEndpoint: resolved?.reconciledEndpoint,
-      authCheck: 'unknown', ownershipCheck: 'unknown', sinkKind, cwe: f.cwe, severity, ruleId: f.ruleId,
-      priorityScore: computePriorityScore({
-        severity, isUnguarded: true, hasPartialGuards: false, sinkKind, origin,
-        hostTiers: params.hostTiers, corroborated: backwardByFile.has(`${f.file}:${f.line}`),
-      }),
-      recommendedTier: sinkKind === 'db_query' || sinkKind === 'outbound_fetch' ? 1 : 2,
-      specialistProfile: mapSinkToSpecialist(sinkKind, f.cwe),
-      hypothesis: `${f.message}${f.maskedPreview ? ` (${f.maskedPreview})` : ''}${resolved && resolved.matchedBy !== 'none' ? ` [entrypoint ${resolved.httpMethod ?? 'ANY'} ${resolved.routePath}${resolved.paramNames.length ? ` params: ${resolved.paramNames.join(', ')}` : ''}]` : ''}`,
-    }))
-  }
-
-  for (const bp of params.backwardPaths) {
-    // Gate stage2_backward_taint emission on taint-qualified sinks (never bare safe/constant/parameterized sinks).
-    if (bp.taintQualified === false || (!bp.isUnguardedPath && bp.partialGuards.length === 0)) continue
-    const origin = pickApprovedOrigin(params.approvedOrigins, `${params.repo} ${bp.routeOrAction}`)
-    if (!origin) continue
-    const severity: SemanticAuditSuspect['severity'] = bp.isUnguardedPath
-      ? (bp.sinkKind === 'db_query' || bp.sinkKind === 'other' ? 'critical' : 'high') : 'medium'
-    const authCheck = bp.dominatingGuards.length
-      ? `present (${bp.dominatingGuards.join(', ')})`
-      : bp.partialGuards.length ? `partial (${bp.partialGuards.join(', ')})` : 'missing'
-    const ownershipCheck = bp.dominatingGuards.some(g => /org|tenant|owner|member/i.test(g)) ? 'present' : 'missing'
-    const trace = bp.callChain.join(' -> ')
-    const missingControls = [bp.isAuthUnguarded ? 'auth/tenant guard' : null, bp.isInjectionUnsanitized ? 'input sanitizer' : null]
-      .filter((v): v is string => v !== null)
-    suspects.push(buildSuspect({
-      stage: 'stage2_backward_taint', origin, repo: params.repo, file: bp.sinkFile, line: bp.sinkLine,
-      routeOrAction: bp.routeOrAction, httpMethod: bp.httpMethod, paramNames: routeTemplateParamNames(bp.routeOrAction),
-      entrypointSymbol: bp.entrypointSymbol, reconciledEndpoint: reconcileSuspectWithEndpoints(bp.httpMethod, bp.routeOrAction, params.liveEndpoints),
-      authCheck, ownershipCheck, sinkKind: bp.sinkKind, severity, sourceToSinkTrace: trace,
-      priorityScore: computePriorityScore({
-        severity, isUnguarded: bp.isUnguardedPath, hasPartialGuards: bp.partialGuards.length > 0,
-        sinkKind: bp.sinkKind, origin, hostTiers: params.hostTiers, corroborated: bp.taintQualified === true,
-      }),
-      recommendedTier: ownershipCheck === 'missing' ? 2 : 1,
-      specialistProfile: mapSinkToSpecialist(bp.sinkKind),
-      hypothesis: `Backward taint path ${trace} reaches ${bp.sinkKind} sink${bp.taintReason ? ` (${bp.taintReason})` : ''} without dominating ${missingControls.join(' or ') || 'control'}.`,
-    }))
-  }
-
-  // v7 M2: Middleware / RBAC policy diffs from mounted Program Graph.
-  if (params.programGraph) {
-    for (const diff of diffMiddlewarePolicies(params.programGraph)) {
-      const origin = pickApprovedOrigin(params.approvedOrigins, `${params.repo} ${diff.path}`)
-      if (!origin) continue
-      const sinkKind: AuditSinkKind = 'api_route'
-      suspects.push(buildSuspect({
-        stage: 'stage2_backward_taint', origin, repo: params.repo, file: diff.file, line: diff.line,
-        routeOrAction: diff.path, httpMethod: diff.method, paramNames: routeTemplateParamNames(diff.path),
-        reconciledEndpoint: reconcileSuspectWithEndpoints(diff.method, diff.path, params.liveEndpoints),
-        authCheck: diff.missingFamily === 'tenant'
-          ? 'partial (missing tenant guard)' : `missing (${diff.siblingGuard} on ${diff.guardedSiblings}/${diff.totalSiblings} siblings)`,
-        ownershipCheck: diff.missingFamily === 'tenant' ? `missing (${diff.siblingGuard} on sibling ${diff.siblingRoute})` : 'unknown',
-        sinkKind, fingerprintKind: `${sinkKind}:${diff.missingFamily}`,
-        cwe: diff.missingFamily === 'tenant' ? 'CWE-639' : 'CWE-862', severity: diff.severity,
-        priorityScore: computePriorityScore({
-          severity: diff.severity, isUnguarded: true, hasPartialGuards: false,
-          sinkKind, origin, hostTiers: params.hostTiers, corroborated: diff.guardedSiblings >= 2,
-        }),
-        recommendedTier: 2, specialistProfile: 'bola-bfla-specialist',
-        hypothesis: `RBAC/middleware policy diff on ${diff.method} ${diff.path} (${diff.file}:${diff.line}): lacks ${diff.missingFamily} guard "${diff.siblingGuard}" enforced by ${diff.guardedSiblings}/${diff.totalSiblings} sibling route(s) (e.g. ${diff.siblingRoute} @ ${diff.siblingAt}).`,
-      }))
-    }
-  }
-
-  // v7 M2: Value-free static secrets & IaC leads (never echoing literal credential values).
-  for (const lead of (params.staticLeads ?? params.programGraph?.staticLeads ?? []).slice(0, 20)) {
-    const origin = pickApprovedOrigin(params.approvedOrigins, `${params.repo} ${lead.file} ${lead.path ?? ''}`)
-    if (!origin) continue
-    const sinkKind: AuditSinkKind = 'auth_config'
-    suspects.push(buildSuspect({
-      stage: 'stage1_dynamic_rule', origin, repo: params.repo, file: lead.file, line: lead.line,
-      routeOrAction: lead.path ?? lead.file, httpMethod: lead.method,
-      authCheck: lead.kind === 'secret' ? 'weak (hardcoded secret indicator)' : 'misconfigured (IaC exposure)',
-      ownershipCheck: 'unknown', sinkKind, fingerprintKind: `static_${lead.kind}`,
-      cwe: lead.kind === 'secret' ? 'CWE-798' : 'CWE-250', severity: lead.severity,
-      priorityScore: computePriorityScore({ severity: lead.severity, isUnguarded: true, hasPartialGuards: false, sinkKind, origin, hostTiers: params.hostTiers }),
-      recommendedTier: 1, specialistProfile: 'auth-session-oauth-specialist',
-      hypothesis: `Static ${lead.kind} exposure at ${lead.at}: ${lead.note} (value withheld). Verify whether this configuration or credential exposes live authenticated surfaces.`,
-    }))
-  }
-
-  return suspects
+export function scoreAndBuildSuspects(params: Parameters<typeof scoreAndBuildSuspectsStage>[0]): SemanticAuditSuspect[] {
+  return scoreAndBuildSuspectsStage(params)
 }
 
 // ============================================================================
 // Stage 3: Big Sleep / Aardvark-Style Git-History Miner & Variant Sweep
 // ============================================================================
 
-export async function mineGitSecurityHistory(
+export function mineGitSecurityHistory(
   ctx: SemanticAuditContext,
   repo: string,
   session: SemanticAuditWorkerSession,
   _spec: ProjectSecuritySpec,
   options: { maxCommits?: number; diffBase?: string } = {},
 ): Promise<GitHistoryMiningResult> {
-  const cleanRepo = normalizeRepoIdentifier(repo)
-  const maxCommits = Math.max(1, Math.min(options.maxCommits ?? MAX_GIT_COMMITS_TO_MINE, MAX_GIT_COMMITS_TO_MINE))
-  const safeDiffBase = sanitizeGitDiffBase(options.diffBase)
-  const rangeArg = safeDiffBase ? `${safeDiffBase}..HEAD` : undefined
-
-  const script = `
-import { execFileSync } from 'node:child_process';
-import path from 'node:path';
-import fs from 'node:fs';
-const repoRoot = path.resolve('/repos', ${JSON.stringify(cleanRepo)});
-const gitDir = path.join(repoRoot, '.git');
-if (!fs.existsSync(gitDir)) {
-  process.stdout.write(JSON.stringify({ available: false, reason: 'No .git directory in mounted repository.' }));
-  process.exit(0);
+  return mineGitSecurityHistoryStage(ctx, repo, session, _spec, options)
 }
-const baseArgs = ['-C', repoRoot, '-c', 'safe.directory=*', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
-try {
-  execFileSync('git', [...baseArgs, 'rev-parse', '--git-dir'], { encoding: 'utf8', timeout: 5000 });
-} catch {
-  process.stdout.write(JSON.stringify({ available: false, reason: 'Invalid git repository.' }));
-  process.exit(0);
+
+// ============================================================================
+// Bounded evidence windows & vocabularies served to the stage sub-modules
+// ============================================================================
+
+function isTenantScopedGuard(guard: string): boolean {
+  return /org|tenant|owner|member/i.test(guard)
 }
-const logArgs = [...baseArgs, 'log', '-n', String(${maxCommits}), '--no-merges', '--pretty=format:===COMMIT===%H%x09%aI%x09%s', '--name-only'];
-if (${JSON.stringify(rangeArg ?? null)}) logArgs.push(${JSON.stringify(rangeArg ?? '')});
-let logOut = '';
-try {
-  logOut = execFileSync('git', logArgs, { encoding: 'utf8', timeout: 10000, maxBuffer: 2 * 1024 * 1024 });
-} catch (err) {
-  process.stdout.write(JSON.stringify({ available: false, reason: 'git log failed' }));
-  process.exit(0);
+
+function dynamicRuleLanguages(effectiveLangs: string[]): string[] {
+  return effectiveLangs.filter(l => l === 'typescript' || l === 'javascript').length
+    ? ['typescript', 'javascript']
+    : effectiveLangs.slice(0, 2)
 }
-const commits = [];
-for (const block of logOut.split('===COMMIT===').slice(1)) {
-  const lines = block.trim().split('\\n');
-  const [sha, committedAt, ...subjParts] = (lines[0] || '').split('\\t');
-  const subject = subjParts.join('\\t');
-  const touchedFiles = lines.slice(1).map(s => s.trim()).filter(Boolean).slice(0, 40);
-  commits.push({ sha, committedAt, subject, touchedFiles });
+
+function specPromptExcerpts(snippets: ReadonlyArray<{ file: string; excerpt: string }>): string {
+  return snippets
+    .slice(0, 16)
+    .map(s => `### ${s.file}\n${s.excerpt.slice(0, 900)}`)
+    .join('\n\n')
 }
-// Inspect real unified diffs for removed guards/sanitizers (bounded to first 30 commits).
-const diffErrors = [];
-for (let i = 0; i < Math.min(commits.length, 30); i += 1) {
-  try {
-    commits[i].diff = execFileSync('git', [...baseArgs, 'show', '--unified=3', '--no-color', '--format=', commits[i].sha], {
-      encoding: 'utf8', timeout: 8000, maxBuffer: 1024 * 1024,
-    }).slice(0, 30000);
-  } catch (err) {
-    commits[i].diff = '';
-    if (diffErrors.length < 8) diffErrors.push(String(commits[i].sha).slice(0, 12) + ': ' + String(err?.message || err || 'git show failed').slice(0, 140));
-  }
-}
-process.stdout.write(JSON.stringify({ available: true, commits, diffErrors }));
-`
 
-  const warnings: SemanticAuditWarning[] = []
-  let parsed: {
-    available?: boolean
-    reason?: string
-    commits?: Array<{ sha: string; committedAt?: string; subject: string; touchedFiles: string[]; diff?: string }>
-    diffErrors?: string[]
-  } = {}
-  try {
-    const res = await session.runScript({ runtime: 'node', code: script, timeoutMs: 20_000 }, ctx.signal)
-    parsed = JSON.parse(res.stdout || '{}')
-  } catch (err) {
-    const detail = formatAuditError(err, ctx.secrets)
-    pushAuditWarning(warnings, {
-      stage: 'stage3_git_miner',
-      repo: cleanRepo,
-      analyzer: 'git_history_miner',
-      message: `Git history worker invocation failed: ${detail}`,
-    })
-    return {
-      repo: cleanRepo,
-      available: false,
-      reason: `Git history worker invocation failed: ${detail}`,
-      commitsScanned: 0,
-      securityCommits: [],
-      suspects: [],
-      warnings,
-    }
-  }
-  for (const diffErr of parsed.diffErrors ?? []) {
-    pushAuditWarning(warnings, {
-      stage: 'stage3_git_miner',
-      repo: cleanRepo,
-      analyzer: 'git_show',
-      message: `Commit diff skipped: ${formatAuditError(diffErr, ctx.secrets)}`,
-    })
-  }
-
-  if (!parsed.available) {
-    return {
-      repo: cleanRepo,
-      available: false,
-      reason: parsed.reason ?? 'No git history available.',
-      commitsScanned: 0,
-      securityCommits: [],
-      suspects: [],
-    }
-  }
-
-  const commits = parsed.commits ?? []
-  const securityCommits: GitSecurityCommitSignal[] = []
-  const suspects: SemanticAuditSuspect[] = []
-  const origin = ctx.approvedOrigins[0]
-
-  for (const c of commits) {
-    const kwMatch = c.subject.match(SECURITY_COMMIT_RE)
-    if (!kwMatch) continue
-    const matchedKeywords = [...new Set(c.subject.match(new RegExp(SECURITY_COMMIT_RE.source, 'gi')) ?? [])].map(k => k.toLowerCase())
-    const removedGuards = c.diff ? extractRemovedGuardsFromDiff(c.diff) : []
-    const redactedRemoved = removedGuards.map(g => ({
-      ...g,
-      snippet: redact(g.snippet, ctx.secrets),
-    }))
-    const signalEntry: GitSecurityCommitSignal = {
-      commitSha: c.sha,
-      subject: redact(c.subject, ctx.secrets),
-      committedAt: c.committedAt,
-      matchedKeywords,
-      touchedFiles: c.touchedFiles,
-      removedChecksOrGuards: redactedRemoved.map(g => `${g.file}:${g.line} ${g.snippet}`),
-      ...(redactedRemoved.length ? { removedGuardLocations: redactedRemoved } : {}),
-      candidatePatterns: (redactedRemoved.length > 0
-        ? redactedRemoved.slice(0, 4)
-        : c.touchedFiles.slice(0, 4).map(f => ({ file: f, line: 1, snippet: redact(c.subject, ctx.secrets), reason: 'touched file' }))
-      ).map(g => ({
-        file: g.file,
-        line: g.line,
-        snippet: g.snippet,
-        reason: `Historical security fix commit (${matchedKeywords.join(', ')})${redactedRemoved.length ? ' removed guard/sanitizer' : ''}`,
-      })),
-    }
-    securityCommits.push(signalEntry)
-
-    const target = redactedRemoved[0]
-      ?? (c.touchedFiles.length > 0 ? { file: c.touchedFiles[0], line: 1, snippet: '' } : null)
-    if (origin && target) {
-      const targetFile = target.file
-      const targetLine = Math.max(1, target.line)
-      const sinkKind: AuditSinkKind = /idor|bola|bfla|tenant|ownership|auth/i.test(c.subject) || REMOVED_GUARD_RE.test(target.snippet)
-        ? 'api_route'
-        : 'db_query'
-      const hypothesis = redactedRemoved.length > 0
-        ? `Historical security fix (${c.sha.slice(0, 8)}: "${redact(c.subject, ctx.secrets)}") removed a guard/sanitizer at ${targetFile}:${targetLine} ("${redact(target.snippet, ctx.secrets).slice(0, 120)}"); audit sibling routes/handlers for an incomplete patch or regression.`
-        : `Historical security fix (${c.sha.slice(0, 8)}: "${redact(c.subject, ctx.secrets)}") touched ${targetFile}; audit sibling routes/handlers for incomplete patch or regression.`
-      suspects.push(buildSuspect({
-        stage: 'stage3_git_miner',
-        origin,
-        repo: cleanRepo,
-        file: targetFile,
-        line: targetLine,
-        routeOrAction: targetFile,
-        authCheck: 'unknown (historical security patch)',
-        ownershipCheck: 'unknown',
-        sinkKind,
-        severity: 'high',
-        priorityScore: computePriorityScore({ severity: 'high', isUnguarded: true, hasPartialGuards: false, sinkKind, origin, hostTiers: ctx.hostTiers }),
-        recommendedTier: sinkKind === 'api_route' ? 2 : 1,
-        specialistProfile: mapSinkToSpecialist(sinkKind),
-        hypothesis,
-      }))
-    }
-  }
-
+function callGraphCustomPatterns(spec: ProjectSecuritySpec): CallGraphCustomPatterns {
   return {
-    repo: cleanRepo,
-    available: true,
-    commitsScanned: commits.length,
-    securityCommits,
-    suspects,
-    ...(warnings.length > 0 ? { warnings } : {}),
+    customGuardPatterns: spec.authTenantGuards.flatMap(g => g.patterns).slice(0, 40),
+    customSanitizerPatterns: spec.sanitizers.flatMap(s => s.patterns).slice(0, 40),
+    customSinkPatterns: spec.sinks
+      .flatMap(sk => sk.patterns.map(p => ({ pattern: p, sinkKind: sk.sinkKind })))
+      .slice(0, 40),
   }
 }
 
-export async function generateVariantSweepQueries(
-  ctx: SemanticAuditContext,
-  finding: Pick<Finding, 'id' | 'origin' | 'title' | 'cwe' | 'category' | 'severity' | 'status' | 'codeLocations'>,
-  codeLocation: CodeLocation,
-  snippet: string,
-  spec?: ProjectSecuritySpec,
-): Promise<{ queries: VariantSweepQuery[]; rejected: Array<{ id: string; reason: string }>; warnings?: SemanticAuditWarning[] }> {
-  const candidates: DynamicRuleSpec[] = []
-  const rejected: Array<{ id: string; reason: string }> = []
-  const warnings: SemanticAuditWarning[] = []
-
-  // Deterministic structural sibling pattern extraction from the confirmed vulnerable snippet
-  const callMatch = snippet.match(/\b([A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe|unsafeExec|exec|execSync|fetch|redirect))\s*\(/)
-  const ext = codeLocation.file.split('.').pop()?.toLowerCase() ?? 'ts'
-  const langs = ext === 'py' ? ['python'] : ext === 'go' ? ['go'] : ext === 'java' ? ['java'] : ['typescript', 'javascript']
-
-  if (callMatch) {
-    const methodPart = callMatch[1].split('.').pop()!.trim()
-    candidates.push({
-      id: `kovo.variant.${finding.id.slice(0, 12)}.${methodPart.replace(/[^a-z0-9]/gi, '').toLowerCase()}`,
-      engine: 'opengrep',
-      languages: langs,
-      severity: finding.severity === 'informational' ? 'medium' : finding.severity,
-      ...(finding.cwe ? { cwe: finding.cwe } : {}),
-      sinkKind: spec?.sinks[0]?.sinkKind ?? 'db_query',
-      message: `Variant sweep for ${finding.title}: sibling ${methodPart}(...) sink`,
-      mode: 'pattern',
-      patterns: [
-        `$OBJ.${methodPart}($ARG + $OTHER, ...)`,
-        `$OBJ.${methodPart}(\`...\${$X}...\`, ...)`,
-        `$OBJ.${methodPart}($REQ.$FIELD, ...)`,
-        `$OBJ.${methodPart}($INPUT[$$KEY], ...)`,
-      ],
-    })
-  } else {
-    candidates.push({
-      id: `kovo.variant.${finding.id.slice(0, 12)}.sink`,
-      engine: 'opengrep',
-      languages: langs,
-      severity: finding.severity === 'informational' ? 'medium' : finding.severity,
-      ...(finding.cwe ? { cwe: finding.cwe } : {}),
-      sinkKind: 'db_query',
-      message: `Variant sweep for ${finding.title}: sibling unsafe query/sink call`,
-      mode: 'pattern',
-      patterns: ['$DB.query($SQL + $X, ...)', '$DB.query(`...${$X}...`, ...)'],
-    })
-  }
-
-  // Optional reasoning LLM query synthesis
-  const llmCall = reasoningCallFor(ctx)
-  if (llmCall) {
-    try {
-      const resp = await llmCall({
-        systemPrompt: 'Synthesize 1-3 safe Opengrep/ast-grep JSON DynamicRuleSpec objects in {"rules": [...]} to find sibling variants of the confirmed bug.',
-        userPrompt: `Finding: ${finding.title} (${finding.cwe ?? finding.category})\nFile: ${codeLocation.file}:${codeLocation.startLine}\nSnippet:\n${redact(snippet, ctx.secrets)}`,
-      })
-      const parsed = JSON.parse(stripJsonFences(resp)) as { rules?: unknown[] }
-      if (Array.isArray(parsed.rules)) {
-        for (const r of parsed.rules.slice(0, 4)) candidates.push(r as DynamicRuleSpec)
-      }
-    } catch (err) {
-      // keep deterministic query; record structured diagnostic warning
-      pushAuditWarning(warnings, {
-        stage: 'variant_sweep',
-        repo: codeLocation.repo,
-        analyzer: 'variant_sweep_llm',
-        message: `Variant sweep LLM synthesis degraded to deterministic query: ${formatAuditError(err, ctx.secrets)}`,
-      })
-    }
-  }
-
-  const queries: VariantSweepQuery[] = []
-  for (const cand of candidates) {
-    const val = validateAndSerializeDynamicRule(cand)
-    if (!val.ok) {
-      rejected.push({ id: String((cand as { id?: unknown }).id ?? 'variant'), reason: val.reason })
-      continue
-    }
-    queries.push({
-      id: val.value.spec.id,
-      engine: val.value.spec.engine,
-      description: val.value.spec.message,
-      rule: val.value,
-    })
-  }
-
-  return { queries, rejected, ...(warnings.length > 0 ? { warnings } : {}) }
+function boundedStaticLeads(leads: readonly StaticCodeLead[]): readonly StaticCodeLead[] {
+  return leads.slice(0, 20)
 }
 
-export async function runVariantSweepForFinding(
-  ctx: SemanticAuditContext,
-  params: {
-    finding: Pick<Finding, 'id' | 'origin' | 'title' | 'cwe' | 'category' | 'severity' | 'status' | 'codeLocations'>
-    mountedRepos?: readonly string[]
-    spec?: ProjectSecuritySpec
-    maxMatches?: number
-  },
-): Promise<VariantSweepResult> {
-  const startedAt = Date.now()
-  const { finding } = params
-  if (finding.status !== 'confirmed' && finding.status !== 'static_verified') {
-    throw new Error(`Variant sweep only runs on confirmed or static_verified findings (got "${finding.status}").`)
-  }
-  const locs = finding.codeLocations ?? []
-  if (locs.length === 0) {
-    return {
-      findingId: finding.id,
-      repo: '',
-      queriesExecuted: 0,
-      rejectedQueries: [],
-      rawMatches: [],
-      newSuspects: [],
-      durationMs: Date.now() - startedAt,
-    }
-  }
-
-  const primaryLoc = locs[0]
-  const cleanRepo = normalizeRepoIdentifier(primaryLoc.repo)
-  const ownedSession = !ctx.session
-  const session = ctx.session ?? await ctx.backend.openSession(ctx.assignment?.id ?? randomUUID(), ctx.signal, { reposDir: ctx.reposDir, runId: ctx.run.id })
-
-  const warnings: SemanticAuditWarning[] = []
-  try {
-    // Read bounded snippet from StaticWorkspaceSnapshot when available, else inside --network none container
-    let snippet = primaryLoc.snippet ?? ''
-    if (!snippet && ctx.staticSnapshot) {
-      const cached = ctx.staticSnapshot.sourceByPath.get(`${cleanRepo}/${primaryLoc.file}`)
-        ?? ctx.staticSnapshot.sourceByPath.get(primaryLoc.file)
-      if (cached !== undefined) {
-        const lines = cached.split('\n')
-        const s = Math.max(0, primaryLoc.startLine - 4)
-        const e = Math.min(lines.length, primaryLoc.endLine + 4)
-        snippet = lines.slice(s, e).join('\n').slice(0, 2000)
-      }
-    }
-    if (!snippet) {
-      const readCode = `
-import fs from 'node:fs';
-import path from 'node:path';
-const repoRoot = path.resolve('/repos', ${JSON.stringify(cleanRepo)});
-const target = path.resolve(repoRoot, ${JSON.stringify(primaryLoc.file)});
-if (!target.startsWith(repoRoot + '/')) process.exit(1);
-const lines = fs.readFileSync(target, 'utf8').split('\\n');
-const s = Math.max(0, ${primaryLoc.startLine} - 4);
-const e = Math.min(lines.length, ${primaryLoc.endLine} + 4);
-process.stdout.write(lines.slice(s, e).join('\\n').slice(0, 2000));
-`
-      try {
-        const sr = await session.runScript({ runtime: 'node', code: readCode, timeoutMs: 10_000 }, ctx.signal)
-        snippet = sr.stdout
-      } catch (err) {
-        snippet = ''
-        pushAuditWarning(warnings, {
-          stage: 'variant_sweep',
-          repo: cleanRepo,
-          analyzer: 'snippet_reader',
-          message: `Failed reading finding snippet for ${primaryLoc.file}:${primaryLoc.startLine}: ${formatAuditError(err, ctx.secrets)}`,
-        })
-      }
-    }
-
-    const { queries, rejected, warnings: queryWarnings } = await generateVariantSweepQueries(ctx, finding, primaryLoc, snippet, params.spec)
-    for (const w of queryWarnings ?? []) pushAuditWarning(warnings, w)
-    const rawTargetRepos = params.mountedRepos?.length ? params.mountedRepos : ctx.mountedRepos
-    const targetRepos: string[] = []
-    for (const r of rawTargetRepos) {
-      try {
-        targetRepos.push(normalizeRepoIdentifier(r))
-      } catch (err) {
-        pushAuditWarning(warnings, {
-          stage: 'variant_sweep',
-          repo: String(r).slice(0, 80),
-          analyzer: 'normalizeRepoIdentifier',
-          message: `Skipped invalid variant-sweep repository: ${formatAuditError(err, ctx.secrets)}`,
-        })
-      }
-    }
-    const reposToScan = targetRepos.length ? targetRepos : [cleanRepo]
-
-    const allMatches: SemanticAuditSastFinding[] = []
-    for (const rName of reposToScan) {
-      const hits = await runValidatedDynamicRulesInWorker(session, rName, queries.map(q => q.rule), ctx.signal, ctx.secrets, warnings)
-      allMatches.push(...hits)
-    }
-
-    const overlapsOriginal = (m: SemanticAuditSastFinding) => locs.some(l =>
-      m.file === l.file && m.line >= l.startLine - 1 && m.line <= l.endLine + 1,
-    )
-    const maxOut = Math.max(1, Math.min(params.maxMatches ?? MAX_VARIANT_MATCHES_PER_FINDING, MAX_VARIANT_MATCHES_PER_FINDING))
-    const siblingMatches = allMatches.filter(m => !overlapsOriginal(m)).slice(0, maxOut)
-
-    const newSuspects: SemanticAuditSuspect[] = siblingMatches.map(m => {
-      const sinkKind = inferSinkKindFromFinding(m)
-      const severity: SemanticAuditSuspect['severity'] = m.severity === 'info' ? 'low' : m.severity
-      const cwe = m.cwe ?? finding.cwe ?? undefined
-      return buildSuspect({
-        stage: 'stage3_variant_sweep',
-        origin: finding.origin,
-        repo: cleanRepo,
-        file: m.file,
-        line: m.line,
-        endLine: m.endLine,
-        routeOrAction: m.file,
-        authCheck: 'unknown (variant sweep sibling)',
-        ownershipCheck: 'unknown',
-        sinkKind,
-        cwe,
-        severity,
-        priorityScore: computePriorityScore({ severity, isUnguarded: true, hasPartialGuards: false, sinkKind, origin: finding.origin, hostTiers: ctx.hostTiers, corroborated: true }),
-        recommendedTier: 1,
-        specialistProfile: mapSinkToSpecialist(sinkKind, cwe),
-        hypothesis: `Variant sweep sibling of confirmed finding ${finding.id} (${finding.title}) at ${m.file}:${m.line}: ${m.message}`,
-        ruleId: m.ruleId,
-      })
-    })
-
-    if (ctx.storage && ctx.assignment && newSuspects.length > 0) {
-      for (const s of newSuspects) {
-        ctx.storage.addFact(ctx.run as Run, ctx.assignment, {
-          kind: 'code_audit_suspect',
-          origin: s.origin,
-          summary: s.hypothesis,
-          data: s.data as unknown as Record<string, unknown>,
-          secrets: ctx.secrets,
-        })
-      }
-    }
-
-    return {
-      findingId: finding.id,
-      repo: cleanRepo,
-      queriesExecuted: queries.length,
-      rejectedQueries: rejected,
-      rawMatches: siblingMatches,
-      newSuspects,
-      ...(warnings.length > 0 ? { warnings } : {}),
-      durationMs: Date.now() - startedAt,
-    }
-  } finally {
-    if (ownedSession) {
-      await session.close().catch(() => undefined)
-    }
-  }
+function securityCommitKeywords(subject: string): string[] {
+  return [...new Set(subject.match(new RegExp(SECURITY_COMMIT_RE.source, 'gi')) ?? [])].map(k => k.toLowerCase())
 }
 
+function gitCandidateSeeds<Removed, Touched>(
+  removed: readonly Removed[],
+  touchedFiles: readonly string[],
+  fromTouched: (file: string) => Touched,
+): Array<Removed | Touched> {
+  return removed.length > 0
+    ? removed.slice(0, 4)
+    : touchedFiles.slice(0, 4).map(f => fromTouched(f))
+}
+
+function gitMinerSinkKind(subject: string, snippet: string): AuditSinkKind {
+  return /idor|bola|bfla|tenant|ownership|auth/i.test(subject) || REMOVED_GUARD_RE.test(snippet)
+    ? 'api_route'
+    : 'db_query'
+}
+
+function variantSinkCallMatch(snippet: string): RegExpMatchArray | null {
+  return snippet.match(/\b([A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe|unsafeExec|exec|execSync|fetch|redirect))\s*\(/)
+}
+
+function boundedVariantRules(rules: unknown[]): unknown[] {
+  return rules.slice(0, 4)
+}
+
+bindSemanticAuditHost({
+  MAX_DYNAMIC_RULES_PER_STAGE,
+  MAX_GIT_COMMITS_TO_MINE,
+  MAX_VARIANT_MATCHES_PER_FINDING,
+  SECURITY_COMMIT_RE,
+  SINK_CALL_PATTERNS,
+  UNTRUSTED_INPUT_RE,
+  SANITIZER_CALL_RE,
+  DIRECT_SANITIZER_WRAP_RE,
+  projectSecuritySpecSchema,
+  pushAuditWarning,
+  validateSafeRegex,
+  collectRepoContextForSpec,
+  extractRemovedGuardsFromDiff,
+  buildDynamicRuleWorkerScript,
+  isTenantScopedGuard,
+  dynamicRuleLanguages,
+  specPromptExcerpts,
+  callGraphCustomPatterns,
+  boundedStaticLeads,
+  securityCommitKeywords,
+  gitCandidateSeeds,
+  gitMinerSinkKind,
+  variantSinkCallMatch,
+  boundedVariantRules,
+})

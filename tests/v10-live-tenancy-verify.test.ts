@@ -19,6 +19,7 @@
  *   6. `OPTION7_PI_TOOLS` `verify_chain` schema exposes `oracle`, `mode`, `ownerExchangeId`,
  *      `controlExchangeId`, and Tier-2 `buildProofSynthesisUserBrief` guides stuck leads to them.
  */
+import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -35,7 +36,7 @@ import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import type { CrownJewelAsset, SecurityInvariant } from '../src/server/engine/asset-triage.ts'
 import { compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/engine/causal-autocompiler.ts'
-import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9KernelVerifier, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7VerifyRequest } from '../src/server/engine/option7-coordinator.ts'
@@ -222,10 +223,10 @@ async function setupHarness(t: { after: (fn: () => void | Promise<void>) => void
     secrets,
   }
   const ac = new AbortController()
-  const host: V9LiveSeamHost = {
+  const host = composeRun({
     storage, broker, personaAuth, canaryBroker, ...(backend ? { backend } : {}),
     maxDurationMs: 60_000, profiles: [], signal: ac.signal, permitted: () => true,
-  }
+  }, freshRun)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
   const coverage = createV9CoverageLedger(host, freshRun, assignment.id)
   const recordedExchanges: RecordedRequestExchange[] = []

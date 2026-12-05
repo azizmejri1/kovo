@@ -37,8 +37,13 @@ import type { PersonaObjectLedger } from '../src/server/engine/persona-object-le
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 
 const unhandled: unknown[] = []
-process.on('unhandledRejection', (reason) => unhandled.push(reason))
-after(() => assert.equal(unhandled.length, 0, 'zero unhandled rejections across the whole suite'))
+const recordUnhandled = (reason: unknown) => { unhandled.push(reason) }
+process.on('unhandledRejection', recordUnhandled)
+after(() => {
+  // Detach first so the listener never outlives this suite (even when the assertion below fails).
+  process.off('unhandledRejection', recordUnhandled)
+  assert.equal(unhandled.length, 0, 'zero unhandled rejections across the whole suite')
+})
 
 function sinks() {
   const faults: HelperFaultEvent[] = []

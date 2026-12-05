@@ -166,7 +166,6 @@
     "src/server/orchestration/state/shadow-diff.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/orchestration/telemetry/telemetry-hooks.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/orchestration/telemetry/telemetry.ts": { "ARBITRARY-SLICE": 1 },
-    "src/server/orchestration/v9-cutover-helper.ts": { "ARBITRARY-SLICE": 1 },
     "src/server/policy-judge.ts": { "ARBITRARY-SLICE": 1, "COUNT-CAP-CONST": 5 },
     "src/server/probes/authz.ts": { "ARBITRARY-SLICE": 6 },
     "src/server/probes/cache.ts": { "ARBITRARY-SLICE": 2 },

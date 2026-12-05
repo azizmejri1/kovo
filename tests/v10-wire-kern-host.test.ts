@@ -15,6 +15,7 @@
  *   4. Next.js Server Action / destructive `org_delete` (`POST /settings` `Next-Action`) confirmation
  *      (`priv -> before 200 -> anon 401 -> probe 200 -> after 404`); clean twin rejects with 0 FP.
  */
+import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -29,7 +30,7 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { buildV9Grant, createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { buildV9Grant, createV9KernelVerifier, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
 import type { MatrixSweepAnomaly, MatrixSweepTransport } from '../src/server/engine/matrix-sweep.ts'
@@ -344,10 +345,10 @@ test('1b+2c. agentic verify_chain + auto-choreograph: baseline read, enum-role b
       { kind: 'role_defining_mutation', hostVerified: true, operationKey: 'PATCH /api/memberships/:id/role', effectKind: 'role_change', requiredRole: 'owner', changedField: 'role' },
     ]
     const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
-    const host: V9LiveSeamHost = {
+    const host = composeRun({
       storage, broker, personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker(),
       maxDurationMs: 60_000, profiles: [], signal: new AbortController().signal, permitted: () => true,
-    }
+    }, run)
     const grant: Grant = { ...buildV9Grant(host, run, assignment.id, personas, []), tier: 3, isStateChangeApproved: () => true }
     const coverage = createV9CoverageLedger(host, run, assignment.id)
     const verifier = createV9KernelVerifier(host, run, assignment, grant, [], metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises })
@@ -480,10 +481,10 @@ test('3. live-adapters createV9KernelVerifier: per-call compositeOpts admits org
   const personas = makePersonas(vuln.origin)
   const broker = new RequestBroker()
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
-  const host: V9LiveSeamHost = {
+  const host = composeRun({
     storage, broker, personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker(),
     maxDurationMs: 60_000, profiles: [], signal: new AbortController().signal, permitted: () => true,
-  }
+  }, run)
   const grant: Grant = { ...buildV9Grant(host, run, assignment.id, personas, []), tier: 3, isStateChangeApproved: () => true }
   const recordedExchanges: RecordedRequestExchange[] = [
     { exchangeId: 'ex_b_ctrl', origin: vuln.origin, method: 'POST', pathAndQuery: '/api/tenant-export', persona: 'org_b_owner', requestHeaders: { 'content-type': 'application/json' }, requestJson: { targetProjectId: PROJ_B_ID }, status: 403, responseJson: { error: 'export_denied' }, timestampMs: 100 },

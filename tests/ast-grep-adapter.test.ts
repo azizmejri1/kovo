@@ -10,6 +10,7 @@ import {
   createBestEffortCodeGraph,
   createPolyglotCodeGraph,
 } from '../src/server/discovery/graph/code-graph-port.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ---------------------------------------------------------------------------
 // Fake `ast-grep`: answers `scan --inline-rules <docs> --json=compact` from fixtures shaped exactly like real
@@ -217,11 +218,10 @@ test('detection: auto-enables only for a real ast-grep; shadow-utils `sg`, ENOEN
   assert.ok(!(createBestEffortCodeGraph('', { files, astGrep: { execFn: errExec({ code: 'ENOENT' }) } }) instanceof CompositeCodeGraph))
   const never = fakeAstGrep([])
   assert.ok(!(createBestEffortCodeGraph('', { files, enableAstGrep: false, astGrep: { execFn: never.execFn } }) instanceof CompositeCodeGraph))
-  const prev = process.env.KOVO_CODEGRAPH_AST_GREP
-  process.env.KOVO_CODEGRAPH_AST_GREP = '0'
-  try { assert.ok(!(createBestEffortCodeGraph('', { files, enableAstGrep: true, astGrep: { execFn: never.execFn } }) instanceof CompositeCodeGraph)) } finally {
-    if (prev === undefined) delete process.env.KOVO_CODEGRAPH_AST_GREP; else process.env.KOVO_CODEGRAPH_AST_GREP = prev
-  }
+  withEnv({ KOVO_CODEGRAPH_AST_GREP: '0' }, () => {
+    const graph = createBestEffortCodeGraph('', { files, enableAstGrep: true, astGrep: { execFn: never.execFn } })
+    assert.ok(!(graph instanceof CompositeCodeGraph))
+  })
   assert.equal(never.calls.length, 0)
 })
 
@@ -296,11 +296,9 @@ test('Program Graph backfill: ast-grep stays opt-in and an absent binary changes
   const graph = () => ({ routes: [{ id: 'r1', handler: 'getUser', file: 'src/routes/users.ts' } as Route], edges: [] as Array<{ fromId: string; kind?: string }> })
   const files = [{ path: 'src/routes/users.ts', content: TS_SRC }]
   const baseline = backfillUnresolvedHandlers(graph(), files).routes[0]
-  const env = { flag: process.env.KOVO_CODEGRAPH_AST_GREP, bin: process.env.KOVO_AST_GREP_BIN }
-  process.env.KOVO_CODEGRAPH_AST_GREP = '1'; process.env.KOVO_AST_GREP_BIN = join(tmpdir(), 'kovo-no-such-ast-grep-binary')
-  try { assert.deepEqual(backfillUnresolvedHandlers(graph(), files).routes[0], baseline) } finally {
-    for (const [k, v] of [['KOVO_CODEGRAPH_AST_GREP', env.flag], ['KOVO_AST_GREP_BIN', env.bin]] as const) if (v === undefined) delete process.env[k]; else process.env[k] = v
-  }
+  withEnv({ KOVO_CODEGRAPH_AST_GREP: '1', KOVO_AST_GREP_BIN: join(tmpdir(), 'kovo-no-such-ast-grep-binary') }, () => {
+    assert.deepEqual(backfillUnresolvedHandlers(graph(), files).routes[0], baseline)
+  })
   assert.deepEqual([baseline?.handlerFile, baseline?.handlerLine], ['src/routes/users.ts', 5])
   assert.deepEqual(createPolyglotCodeGraph('', { files }).findDefinitions('getUser').map(loc), ['src/routes/users.ts:5'])
 })

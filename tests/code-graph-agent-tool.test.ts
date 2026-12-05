@@ -11,7 +11,7 @@ import type { CodeGraphPort } from '../src/server/discovery/graph/code-graph-por
 import type { Assignment, Run } from '../src/server/store.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { createCodeGraphToolSession, type CodeGraphToolSession } from '../src/server/engine/code-graph-tool.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveMetrics, LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { createV9LiveOracleHandlers, executeOracleToolAction, isOracleToolAction } from '../src/server/engine/oracle-tool-handlers.ts'
 
 const KIT = resolve(import.meta.dirname, 'fixtures/mechanism-kit-twins')
@@ -170,7 +170,7 @@ test('index failures fail closed without leaking error text', async () => {
 
 test('live oracle handlers carry a run-scoped code_graph session bound to the run repo root', async () => {
   const deps = {
-    host: { storage: { event: () => {} }, broker: {}, canaryBroker: {}, signal: new AbortController().signal } as unknown as V9LiveSeamHost,
+    host: { storage: { event: () => {} }, broker: {}, canaryBroker: {}, signal: new AbortController().signal } as unknown as LiveRunGraph,
     run: { id: 'run-code-graph' } as Run, assignment: { id: 'asg-1' } as Assignment,
     grant: { canRead: () => true, secrets: [] } as unknown as Grant, secrets: [],
     metrics: { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: 0, terminationReason: 'completed' } as V9LiveMetrics,

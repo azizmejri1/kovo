@@ -44,7 +44,7 @@ export const ENTRYPOINTS = Object.freeze([
   'src/server/engine/live-turn-driver.ts',
   'src/server/engine/option7-coordinator.ts',
   'src/server/discovery/providers/phase0-recon.ts',
-  'src/server/orchestration/v9-cutover-helper.ts',
+  'src/server/orchestration/run-session.ts',
 ])
 export const NEEDS_R305_LANE = 'NEEDS_R305_LANE'
 export const MAX_QUEUE_WAVES = QUEUE_MAX_WAVES

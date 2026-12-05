@@ -4,6 +4,8 @@
  */
 import { lookup as dnsLookup } from 'node:dns/promises'
 import ipaddr from 'ipaddr.js'
+import { resolveSafetyConfig } from '../../core/config/index.ts'
+import type { ConfigEnv } from '../../core/config/index.ts'
 import { isLoopbackLiteral, stripBracketsAndZone } from '../../core/ports/floor-and-load.ts'
 import { isIpLiteralHost, normalizeHostname } from '../../public-suffix.ts'
 import { EgressDeniedError } from './gateway-types.ts'
@@ -156,6 +158,82 @@ export function createPinnedLookup(
 }
 
 // ---------------------------------------------------------------------------
+// Docker control-plane endpoint denylist (unconditional, even under `allowLocalLab`)
+// ---------------------------------------------------------------------------
+
+/** Default Compose socket-proxy endpoint (README topology) — never a legitimate egress target. */
+const DEFAULT_DOCKER_PROXY_ENDPOINT = { host: 'docker-proxy', port: 2375 } as const
+const DOCKER_TCP_DEFAULT_PORT = 2375
+
+export interface DockerControlEndpoint {
+  host: string
+  port: number
+}
+
+/**
+ * Docker daemon / socket-proxy endpoints that egress must NEVER reach: the default
+ * `docker-proxy:2375` plus the configured `DOCKER_HOST` when it is a `tcp://` / `http(s)://` URL.
+ */
+export function dockerControlEndpoints(env?: ConfigEnv): DockerControlEndpoint[] {
+  const out: DockerControlEndpoint[] = [{ ...DEFAULT_DOCKER_PROXY_ENDPOINT }]
+  const raw = resolveSafetyConfig(env).dockerHost
+  if (!raw || !/^(?:tcp|https?):\/\//i.test(raw)) return out
+  try {
+    const parsed = new URL(raw.replace(/^tcp:/i, 'http:'))
+    const host = normalizeHostname(stripBracketsAndZone(parsed.hostname))
+    if (!host) return out
+    const isTcp = /^tcp:/i.test(raw)
+    const port = parsed.port
+      ? Number(parsed.port)
+      : isTcp
+        ? DOCKER_TCP_DEFAULT_PORT
+        : parsed.protocol === 'https:'
+          ? 443
+          : 80
+    if (!out.some(e => e.host === host && e.port === port)) out.push({ host, port })
+  } catch {
+    // Malformed DOCKER_HOST: the default docker-proxy endpoint is still denied.
+  }
+  return out
+}
+
+function effectivePort(url: URL): number {
+  if (url.port) return Number(url.port)
+  return url.protocol === 'https:' ? 443 : 80
+}
+
+function sameIpAddress(a: string, b: string): boolean {
+  try {
+    return ipaddr.process(a).toString() === ipaddr.process(b).toString()
+  } catch {
+    return false
+  }
+}
+
+/** True when `host:port` (or any of its pinned addresses on `port`) is a Docker control endpoint. */
+async function hitsDockerControlEndpoint(
+  hostname: string,
+  port: number,
+  pinned: readonly PinnedAddress[] | null,
+  policy: EgressPolicy,
+): Promise<DockerControlEndpoint | null> {
+  for (const endpoint of dockerControlEndpoints()) {
+    if (endpoint.port !== port) continue
+    if (endpoint.host === hostname) return endpoint
+    if (!pinned) continue
+    const endpointAddrs = isIpLiteralHost(endpoint.host)
+      ? [endpoint.host]
+      : await (policy.resolveHost ?? defaultResolveHost)(endpoint.host).catch(() => [])
+    const loopbackEndpoint = isLoopbackLiteral(endpoint.host)
+    for (const entry of pinned) {
+      if (endpointAddrs.some(addr => sameIpAddress(addr, entry.address))) return endpoint
+      if (loopbackEndpoint && classifyDetailedAddress(entry.address) === 'loopback') return endpoint
+    }
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
 // Policy Evaluation & Pre-Dial Validation
 // ---------------------------------------------------------------------------
 
@@ -273,6 +351,19 @@ export async function resolveAndValidateHost(
     )
   }
 
+  // Docker daemon / socket-proxy endpoints are denied unconditionally (even `allowLocalLab`).
+  const port = effectivePort(url)
+  const denyDockerEndpoint = (endpoint: DockerControlEndpoint): never =>
+    denyWithAudit(
+      policy,
+      url.href,
+      url.origin,
+      'host_denied',
+      `Egress destination "${hostname}:${port}" is a Docker control endpoint (${endpoint.host}:${endpoint.port}); never permitted.`,
+    )
+  const namedDockerHit = await hitsDockerControlEndpoint(hostname, port, null, policy)
+  if (namedDockerHit) denyDockerEndpoint(namedDockerHit)
+
   const allowLocalLab = Boolean(policy.allowLocalLab)
   const privateHostAllowed = matchesHostList(hostname, policy.allowedPrivateHosts)
   const loopbackOnlyHostAllowed = matchesHostList(hostname, policy.allowedLoopbackOnlyHosts)
@@ -330,6 +421,9 @@ export async function resolveAndValidateHost(
       `Egress host "${hostname}" did not resolve; refusing unpinned connection.`,
     )
   }
+
+  const resolvedDockerHit = await hitsDockerControlEndpoint(hostname, port, pinned, policy)
+  if (resolvedDockerHit) denyDockerEndpoint(resolvedDockerHit)
 
   for (const entry of pinned) {
     const kind = classifyDetailedAddress(entry.address)

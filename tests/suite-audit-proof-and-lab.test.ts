@@ -9,6 +9,7 @@
  * Each former file lives in its own `describe` block with its original cases and assertions unchanged.
  */
 
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -2388,7 +2389,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
       }, storage, { skipConnectionCheck: true })
       const setup = await setupApprovedRun(storage, { environment: 'local-lab', seeds: [opts.origin], tier: 2, budgetUsd: 2, budgetRequests: opts.budgetRequests })
       const fake = makeRedactingBroker(opts.rawFor)
-      const seam = buildV9LiveSeam({
+      const seam = buildLiveTestSeam({
         storage, broker: fake.broker as never,
         personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
         canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage), signal: new AbortController().signal, permitted: () => true,

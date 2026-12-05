@@ -208,23 +208,18 @@ describe('fx RuntimeEnv + test helpers', () => {
   })
 
   it('withEnv restores exact prior state on normal exit (incl. undefined deletion)', () => {
-    process.env.KOVO_FX_EXISTING = 'orig'
-    delete process.env.KOVO_FX_NEW
-    try {
-      {
-        using _env = withEnv({ KOVO_FX_EXISTING: undefined, KOVO_FX_NEW: 'added' })
-        assert.equal(Object.hasOwn(process.env, 'KOVO_FX_EXISTING'), false)
-        assert.equal(process.env.KOVO_FX_NEW, 'added')
-      }
-      assert.equal(process.env.KOVO_FX_EXISTING, 'orig')
-      assert.equal(Object.hasOwn(process.env, 'KOVO_FX_NEW'), false)
-    } finally {
-      delete process.env.KOVO_FX_EXISTING
+    using _outer = withEnv({ KOVO_FX_EXISTING: 'orig', KOVO_FX_NEW: undefined })
+    {
+      using _env = withEnv({ KOVO_FX_EXISTING: undefined, KOVO_FX_NEW: 'added' })
+      assert.equal(Object.hasOwn(process.env, 'KOVO_FX_EXISTING'), false)
+      assert.equal(process.env.KOVO_FX_NEW, 'added')
     }
+    assert.equal(process.env.KOVO_FX_EXISTING, 'orig')
+    assert.equal(Object.hasOwn(process.env, 'KOVO_FX_NEW'), false)
   })
 
   it('withEnv restores on throw (disposable and callback forms) and after async settle', async () => {
-    delete process.env.KOVO_FX_THROW
+    using _clean = withEnv({ KOVO_FX_THROW: undefined })
     assert.throws(() => {
       using _env = withEnv({ KOVO_FX_THROW: '1' })
       throw new Error('inside')

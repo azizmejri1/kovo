@@ -7,11 +7,11 @@
  *      cross-tenant write (`tenancy_canary` write), and intra-tenant mass assignment
  *      (`intra_tenant_rbac_bfla`) through the ONE authoritative confirmation kernel.
  *   2. Clean twin rejects every candidate fail-closed (`0` confirmed, `0` FP).
- *   3. Full `runV10MatrixSweepNoLlm` runs with `profiles: []` (no LLM configured!), persists
+ *   3. The full `--no-llm` run session (`NullTurnSource`) runs with `profiles: []` (no LLM configured!), persists
  *      confirmed findings with valid `ReplaySpec` + `AgentScriptProofRecord` passing
  *      `storage.assertConfirmationEvidence(...)`, and records `0` findings on the clean twin.
  *   4. Sole `--no-llm` path: the legacy deterministic floor lane is retired and the matrix sweep is an unconditional
- *      stage, so `runV10MatrixNoLlmCutover` always sweeps and confirms.
+ *      stage, so the null turn source always sweeps and confirms.
  *   5. Agentic `runOption7V9Engine` confirms deterministic matrix anomalies directly, removes them
  *      from `remainingLeads`, exposes the extended `toolCounts` keys, and emits aggregate
  *      `matrixSweep` / `leadMarket` / `spendController` counts on `v9.option7.completed`.
@@ -29,7 +29,7 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
-import { runV10MatrixNoLlmCutover, runV10MatrixSweepNoLlm } from '../src/server/orchestration/v9-cutover-helper.ts'
+import { runNullTestSession } from './helpers/live-run-graph.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
@@ -295,7 +295,7 @@ test('confirmMatrixSweepAnomalies: confirms cross-tenant read, write, and intra-
   assert.equal(cleanConfirm.confirmed.length, 0, `clean twin must yield 0 confirmed findings, got ${JSON.stringify(cleanConfirm.confirmed.map(c => c.title))}`)
 })
 
-test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Store at $0 LLM (profiles=[]) and 0 FPs on clean twin via both no-LLM entry points', async t => {
+test('--no-llm run session: persists kernel-confirmed findings into SQLite Store at $0 LLM (profiles=[]) and 0 FPs on clean twin via both no-LLM entry points', async t => {
   const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
   process.env.KOVO_ALLOW_LOCAL_LAB = '1'
   t.after(() => {
@@ -348,10 +348,10 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
     }
     let confirmedPersisted: number
     if (entry === 'runner') {
-      const summary = await runV10MatrixSweepNoLlm(host, approved, {})
+      const summary = await runNullTestSession(host, approved)
       confirmedPersisted = summary.confirmedPersisted
     } else {
-      await runV10MatrixNoLlmCutover(host, approved)
+      await runNullTestSession(host, approved)
       confirmedPersisted = storage.queryFindings(approved.id).filter(f => f.status === 'confirmed').length
     }
 

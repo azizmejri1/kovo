@@ -4,7 +4,6 @@ import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { createRequire } from 'node:module'
-import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -35,6 +34,7 @@ import {
   resolveRunPersonas,
 } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
+import { listenOnFreePort } from './helpers/kovo-server.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -120,16 +120,7 @@ async function startTestLocalServer(
   directory: string,
   extraOptions: Partial<Parameters<typeof createKovoLocalServer>[0]> = {},
 ) {
-  const probe = createKovoLocalServer({
-    app: { fetch: () => new Response('ok') },
-    directory,
-    port: 0,
-  })
-  await new Promise<void>(resolveListen => probe.server.listen(0, '127.0.0.1', () => resolveListen()))
-  const port = (probe.server.address() as AddressInfo).port
-  await new Promise<void>(resolveClose => probe.server.close(() => resolveClose()))
-
-  const local = createKovoLocalServer({
+  const { local, port } = await listenOnFreePort(p => createKovoLocalServer({
     app: {
       fetch: async req => {
         if (req.method === 'POST') {
@@ -146,10 +137,9 @@ async function startTestLocalServer(
       },
     },
     directory,
-    port,
+    port: p,
     ...extraOptions,
-  })
-  await new Promise<void>(resolveListen => local.server.listen(port, '127.0.0.1', () => resolveListen()))
+  }))
   return {
     local,
     port,

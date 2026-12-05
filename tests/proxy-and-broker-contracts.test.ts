@@ -7,6 +7,8 @@
  * original cases and assertions unchanged.
  */
 
+import type { RunComposeDeps } from '../src/server/app/compose/compose-run.ts'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -54,8 +56,6 @@ import {
 import type { V9PolicyScope } from '../src/server/engine/broker-policy.ts'
 import { runOption7V9Engine } from '../src/server/engine/index.ts'
 import type { InvestigatorAction, Option7RunResult } from '../src/server/engine/index.ts'
-import { buildV9LiveSeam } from '../src/server/engine/live-adapters.ts'
-import type { V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
 import {
   assertV9BrokerAdmissible,
   v9OriginSweepTitle,
@@ -309,11 +309,11 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
         },
       }
       const ac = new AbortController()
-      const host: V9LiveSeamHost = {
+      const host: RunComposeDeps = {
         storage, broker: broker as never, canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage), signal: ac.signal, permitted: () => true,
         personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
       }
-      const seam = buildV9LiveSeam(host, storage.run(setup.runId))
+      const seam = buildLiveTestSeam(host, storage.run(setup.runId))
       assert.equal(storage.run(setup.runId).phase, 'investigation', 'v9 start must advance the Workflow top bar to 3/5 Investigation')
       assert.ok(seam.v9Transport)
       await assert.rejects(seam.v9Transport!({ origin: API, method: 'GET', path: '/', headers: { Cookie: 'sid=1' } }),

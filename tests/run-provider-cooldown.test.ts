@@ -13,12 +13,11 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, type ServerResponse } from 'node:http'
+import { createServer, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 
 import { createV9TurnDriver } from '../src/server/engine/live-turn-driver.ts'
 import type { Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
@@ -152,8 +151,37 @@ test('runProviderCircuit: one shared router per run, isolated across runs, dropp
 // Live driver (loopback providers)
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * Resolves once `server` has received at least `n` requests (counted by `calls`) — an event-driven
+ * replacement for "sleep and hope the request is in flight". Rejects instead of hanging after 5s.
+ */
+interface ProviderFixture {
+  baseUrl: string
+  calls: () => number
+  reached: (n: number) => Promise<void>
+  close: () => Promise<void>
+}
+
+function requestsReached(server: Server, calls: () => number, n: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      server.off('request', check)
+      reject(new Error(`provider fixture saw ${calls()}/${n} requests after 5s`))
+    }, 5_000)
+    function check() {
+      if (calls() < n) return
+      clearTimeout(timer)
+      server.off('request', check)
+      resolve()
+    }
+    // Registered after the fixture's own handler, so `calls()` already counts the new request.
+    server.on('request', check)
+    check()
+  })
+}
+
 /** A provider that accepts the request and never sends a byte (pure first-event stall). */
-async function startSilentStallServer(): Promise<{ baseUrl: string; calls: () => number; close: () => Promise<void> }> {
+async function startSilentStallServer(): Promise<ProviderFixture> {
   let calls = 0
   const open = new Set<ServerResponse>()
   const server = createServer((req, res) => {
@@ -167,6 +195,7 @@ async function startSilentStallServer(): Promise<{ baseUrl: string; calls: () =>
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     calls: () => calls,
+    reached: n => requestsReached(server, () => calls, n),
     close: async () => {
       for (const r of open) { try { r.destroy() } catch { /* ignore */ } }
       server.closeAllConnections?.()
@@ -176,7 +205,7 @@ async function startSilentStallServer(): Promise<{ baseUrl: string; calls: () =>
 }
 
 /** A provider that fails every request with HTTP 500 after `delayMs`. */
-async function startDelayedErrorServer(delayMs: number): Promise<{ baseUrl: string; calls: () => number; close: () => Promise<void> }> {
+async function startDelayedErrorServer(delayMs: number): Promise<ProviderFixture> {
   let calls = 0
   const server = createServer((req, res) => {
     calls += 1
@@ -191,6 +220,7 @@ async function startDelayedErrorServer(delayMs: number): Promise<{ baseUrl: stri
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     calls: () => calls,
+    reached: n => requestsReached(server, () => calls, n),
     close: async () => { server.closeAllConnections?.(); await new Promise<void>(resolve => server.close(() => resolve())) },
   }
 }
@@ -248,9 +278,10 @@ test('parallel assets share the run cooldown: a stall preempts silent siblings a
     const backup = profile('morph-fixture', healthy.baseUrl, 300)
     const driver = makeDriver(runId, [stalled, backup], events)
 
-    // Wave 1: asset A starts; asset B starts 150ms later while A is still silently waiting on the same profile.
+    // Wave 1: asset A starts; asset B starts once A's request is in flight (A is still silently waiting
+    // on the same profile, well inside its 400ms stall timer).
     const a = driver(req('asset_hunter_authz'))
-    await delay(150)
+    await stall.reached(1)
     const b = driver(req('asset_hunter_sinks'))
     const [aActions, bActions] = await Promise.all([a, b])
     assert.equal(aActions[0]?.tool, 'complete')
@@ -299,7 +330,8 @@ test('mid-turn failover re-routes around a profile a sibling cooled while the pr
     const third = profile('openrouter-fixture', healthy.baseUrl, 300)
     const driver = makeDriver(runId, [first, second, third], events)
     const turn = driver(req('asset_lead_reroute'))
-    await delay(50)
+    // The first hop is in flight once the flaky provider has the request (it errors only after 250ms).
+    await flaky.reached(1)
     // A sibling (same run) observes `second` stalling while this turn's first hop is still in flight.
     runProviderCircuit(runId).recordFailure(second.id, { kind: 'stall_timeout', isStallTimeout: true })
     const actions = await turn
@@ -354,7 +386,7 @@ test('a stage-scoped request signal (Stage 0.5 wall-clock cap) cancels the in-fl
     const stage = new AbortController()
     const startedAt = Date.now()
     const pending = driver({ ...req('asset_world_seeder'), signal: stage.signal })
-    await delay(100)
+    await stall.reached(1)
     stage.abort()
     assert.deepEqual(await pending, [], 'an aborted stage turn resolves empty instead of waiting out the provider stall timer')
     assert.ok(Date.now() - startedAt < 400, `cancelled before the 400ms stall timer (${Date.now() - startedAt}ms)`)
