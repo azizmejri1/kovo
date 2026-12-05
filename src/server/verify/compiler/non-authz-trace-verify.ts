@@ -24,12 +24,10 @@
  * token header, so `evaluateJwtOauthBypass` is reachable end-to-end; `evaluateAuthorityTwinMassAssign` gets leaf-level
  * write / benign paths and a restricted READ path located in the after-readback (nested / prototype writes).
  */
-import { createHash } from 'node:crypto'
 import type { HttpMethod } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify.ts'
@@ -39,20 +37,25 @@ import {
   type NonAuthzCustodyRequest,
   type NonAuthzOracleFamily,
 } from '../inline/non-authz-dispatch.ts'
+import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
+import {
+  choreographCsrf,
+  choreographMassAssignment,
+  CREDENTIAL_HEADERS,
+  isProtoSeg,
+  needsMassAssignChoreography,
+  NonAuthzLeafDepthExceededError,
+  samePath,
+  scalarLeaves,
+  toProtocolArm,
+} from './non-authz-protocol-choreo.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
 // kovo-cap: render:investigator-facing rejection preview
 const RESPONSE_PREVIEW_CHARS = 240
 // kovo-cap: render:exchange ids listed on the persisted finding row
 const MAX_FINDING_EXCHANGE_IDS = 16
-/** Presented credential headers (fingerprinted host-side; the raw value never leaves this module). */
-const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set([
-  'authorization',
-  'cookie',
-  'x-api-key',
-  'x-auth-token',
-])
 const COMPACT_JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/
 const VALID_METHODS: ReadonlySet<string> = new Set([
   'GET',
@@ -126,6 +129,8 @@ export interface VerifyNonAuthzInput {
   readonly runId?: string
   /** Optional host-constructed custody request (never worker prose); overrides factLog projection when present. */
   readonly custodyRequest?: NonAuthzCustodyRequest
+  /** Optional broker transport for host differential-probe choreography (`mass_assignment`, `csrf`). */
+  readonly transport?: LiveChoreographTransport
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -156,17 +161,6 @@ function toOutcomeExchange(fact: Readonly<HostExchangeFact>) {
   }
 }
 
-/** Host digest of the credential an exchange presented: explicit credential headers, else the broker persona. */
-function credentialFingerprint(fact: Readonly<HostExchangeFact>): string | null {
-  const presented = Object.entries(fact.requestHeaders)
-    .filter(([k, v]) => CREDENTIAL_HEADERS.has(k.toLowerCase()) && v.trim().length > 0)
-    .map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`)
-    .sort()
-    .join('\n')
-  const basis = presented || (fact.actor ? `persona:${fact.actor}` : '')
-  return basis ? createHash('sha256').update(basis).digest('hex') : null
-}
-
 /** Tamper kind declared by the probe's own presented compact JWT header (`alg: none`), else an unverified signature. */
 function jwtTamperKind(
   fact: Readonly<HostExchangeFact> | undefined,
@@ -184,59 +178,6 @@ function jwtTamperKind(
     }
   }
   return 'unverified_signature'
-}
-
-type ScalarLeaf = readonly [readonly string[], string | number | boolean]
-/** A JSON body nested past `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`: projection fails closed instead of dropping fields. */
-export class NonAuthzLeafDepthExceededError extends Error {
-  readonly failureCode = 'payload_leaf_depth_exceeded'
-  readonly maxDepth: number
-  constructor(maxDepth: number) {
-    super(`JSON body nests deeper than the ${maxDepth}-level verify leaf ceiling`)
-    this.name = 'NonAuthzLeafDepthExceededError'
-    this.maxDepth = maxDepth
-  }
-}
-/** Own-property scalar leaves of a JSON value (arrays indexed); throws past the registered depth ceiling. */
-function scalarLeaves(
-  node: unknown,
-  path: readonly string[] = [],
-  out: ScalarLeaf[] = [],
-): ScalarLeaf[] {
-  if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean')
-    out.push([path, node])
-  else if (node !== null && typeof node === 'object') {
-    const entries = Object.entries(node as Record<string, unknown>)
-    if (entries.length > 0 && path.length >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
-      throw new NonAuthzLeafDepthExceededError(VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
-    for (const [k, v] of entries) scalarLeaves(v, [...path, k], out)
-  }
-  return out
-}
-const samePath = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && a.every((seg, i) => seg === b[i])
-const isProtoSeg = (seg: string): boolean =>
-  seg === '__proto__' || seg === 'prototype' || seg === 'constructor'
-
-function toProtocolArm(fact: Readonly<HostExchangeFact>) {
-  return {
-    exchangeId: fact.exchangeId,
-    seq: fact.seq,
-    origin: fact.origin,
-    method: fact.method,
-    pathAndQuery: fact.pathAndQuery,
-    status: fact.status ?? 0,
-    requestJson: parseJsonSafe(fact.rawRequestBody ?? ''),
-    responseJson: parseJsonSafe(fact.rawResponseBody ?? ''),
-    principalId: fact.actor ?? null,
-    credentialFingerprint: credentialFingerprint(fact),
-    requestOrigin: fact.requestHeaders.origin ?? fact.requestHeaders.Origin ?? null,
-    startedAtMs: fact.startedAt ?? fact.timestampMs ?? null,
-    endedAtMs:
-      fact.startedAt !== undefined && fact.durationMs !== undefined
-        ? fact.startedAt + fact.durationMs
-        : null,
-  }
 }
 
 /**
@@ -663,10 +604,34 @@ export async function verifyNonAuthzFinding(
       round: null,
     }
   }
-  const facts = input.factLog.orderedExchanges(input.exchangeIds)
+  let facts: readonly Readonly<HostExchangeFact>[] = input.factLog.orderedExchanges(input.exchangeIds)
   let req: NonAuthzCustodyRequest
   try {
-    req = input.custodyRequest ?? buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+    if (input.custodyRequest) {
+      req = input.custodyRequest
+    } else if (
+      input.transport &&
+      input.oracle === 'mass_assignment' &&
+      needsMassAssignChoreography(facts)
+    ) {
+      const choreo = await choreographMassAssignment(facts, input.factLog, input.transport)
+      if (choreo) {
+        req = choreo.request
+        facts = choreo.facts
+      } else {
+        req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+      }
+    } else if (input.transport && input.oracle === 'csrf') {
+      const choreo = await choreographCsrf(facts, input.factLog, input.transport)
+      if (choreo) {
+        req = choreo.request
+        facts = choreo.facts
+      } else {
+        req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+      }
+    } else {
+      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+    }
   } catch (err) {
     if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
     return {

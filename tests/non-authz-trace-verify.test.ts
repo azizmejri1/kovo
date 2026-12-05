@@ -3,8 +3,15 @@
  * the review-lead escrow nor launder coverage to `no_issue_found`); non-AuthZ rejections keep the requested class family.
  */
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { after, before, describe, test } from 'node:test'
+import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.ts'
 import { settleVerifyFindingRejection } from '../src/server/engine/verify-reject-leads.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../src/server/run-safety-budgets.ts'
+import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
+import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { createReviewLeadEscrow } from '../src/server/verify/leads/lead-escrow.ts'
 import { createLeadRejectionTap } from '../src/server/verify/leads/rejection-tap.ts'
 
@@ -89,4 +96,443 @@ test('verify_finding settlement: witness-replay preflight never poisons the escr
       null,
     )
   assert.equal(cells.length, 2)
+})
+
+describe('non-authz host differential choreography: mass_assignment & csrf loopback twins', () => {
+  const VALID_COOKIE = 'sid=victim-session-01'
+  const VALID_CSRF = 'csrf-secret-token-77'
+  let server: ReturnType<typeof createServer>
+  let origin = ''
+  let seqCounter = 0
+
+  interface AccountState {
+    name: string
+    role: string
+    bio: string
+  }
+  interface SignupRecord {
+    email: string
+    name: string
+    isAdmin: boolean
+  }
+
+  const accounts = new Map<string, AccountState>()
+  const signupsByFam = new Map<string, Map<string, SignupRecord>>()
+  const observedSignupEmails: string[] = []
+  const observedProfileBios: string[] = []
+
+  const sendJson = (res: ServerResponse, status: number, body: unknown) => {
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+
+  const readJsonBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(c as Buffer)
+    const raw = Buffer.concat(chunks).toString('utf8')
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+  }
+
+  const makeTransport = (): LiveChoreographTransport => async req => {
+    const headers: Record<string, string> = { ...req.headers }
+    if (req.principalId && req.principalId !== 'anon') headers.cookie = VALID_COOKIE
+    const resp = await fetch(`${req.origin}${req.path}`, {
+      method: req.method,
+      headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    })
+    const bodyText = await resp.text()
+    const resHeaders: Record<string, string> = {}
+    resp.headers.forEach((v, k) => {
+      resHeaders[k] = v
+    })
+    seqCounter += 1
+    return {
+      exchangeId: `choreo-ex-${seqCounter}`,
+      status: resp.status,
+      headers: resHeaders,
+      bodyText,
+    }
+  }
+
+  before(async () => {
+    server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', origin)
+      const [, fam, route] = url.pathname.split('/')
+      const authed = req.headers.cookie === VALID_COOKIE
+      if (route === 'users') {
+        const sub = url.pathname.split('/')[3]
+        if (sub === 'me') {
+          if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+          const acct = accounts.get(fam!) ?? { name: 'Victim', role: 'user', bio: 'initial' }
+          accounts.set(fam!, acct)
+          if (req.method === 'GET') return sendJson(res, 200, { ...acct })
+          if (req.method === 'PATCH') {
+            const body = await readJsonBody(req)
+            if (typeof body.name === 'string') acct.name = body.name
+            if (fam === 'v' && typeof body.role === 'string') acct.role = body.role
+            return sendJson(res, 200, { ...acct })
+          }
+        }
+        if (req.method === 'GET') {
+          const store = signupsByFam.get(fam!) ?? new Map<string, SignupRecord>()
+          const email = url.searchParams.get('email')
+          const rec = email ? store.get(email) : [...store.values()].at(-1)
+          return sendJson(
+            res,
+            200,
+            rec ?? { email: 'seed@example.com', name: 'Seed', isAdmin: false },
+          )
+        }
+      }
+      if (route === 'signup' && req.method === 'POST') {
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const body = await readJsonBody(req)
+        const email = String(body.email ?? '')
+        const store = signupsByFam.get(fam!) ?? new Map<string, SignupRecord>()
+        signupsByFam.set(fam!, store)
+        if (!email || store.has(email)) return sendJson(res, 409, { error: 'duplicate_email' })
+        observedSignupEmails.push(email)
+        const rec: SignupRecord = {
+          email,
+          name: String(body.name ?? 'User'),
+          isAdmin: fam === 'v' ? Boolean(body.isAdmin) : false,
+        }
+        store.set(email, rec)
+        return sendJson(res, 201, rec)
+      }
+      if (route === 'profile') {
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const acct = accounts.get(fam!) ?? { name: 'Victim', role: 'user', bio: 'initial' }
+        accounts.set(fam!, acct)
+        if (req.method === 'GET') return sendJson(res, 200, { ...acct })
+        if (req.method === 'POST') {
+          if (fam === 'c-origin' && req.headers.origin !== origin) {
+            return sendJson(res, 403, { error: 'origin_mismatch' })
+          }
+          if (fam === 'c-token' && req.headers['x-csrf-token'] !== VALID_CSRF) {
+            return sendJson(res, 403, { error: 'csrf_token_invalid' })
+          }
+          const body = await readJsonBody(req)
+          if (typeof body.bio === 'string') {
+            observedProfileBios.push(body.bio)
+            acct.bio = body.bio
+          }
+          return sendJson(res, 200, { ...acct })
+        }
+      }
+      sendJson(res, 404, { error: 'not_found' })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  })
+
+  after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+
+  test('mass_assignment: 1 cited variant exchange synthesizes control twin — confirms on vuln, rejects on clean twin', async () => {
+    const transport = makeTransport()
+    for (const fam of ['v', 'c'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-ma-single-${fam}`,
+        origin,
+        method: 'PATCH',
+        pathAndQuery: `/${fam}/users/me`,
+        status: 200,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: JSON.stringify({ name: 'Mallory B', role: 'admin' }),
+        rawResponseBody: JSON.stringify({
+          name: 'Mallory B',
+          role: fam === 'v' ? 'admin' : 'user',
+        }),
+        actor: 'user-a',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: log,
+        exchangeIds: [`ex-ma-single-${fam}`],
+        transport,
+      })
+      if (fam === 'v') {
+        assert.equal(verdict.verified, true)
+        assert.equal(verdict.oracleId, 'authority_twin_mass_assign')
+        assert.equal(verdict.exchangeIds.length, 5)
+      } else {
+        assert.equal(verdict.verified, false)
+        assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
+      }
+    }
+  })
+
+  test('mass_assignment: 2 identical signup exchanges rotate unique email to avoid 409 — confirms on vuln, 0 FP on clean twin', async () => {
+    const transport = makeTransport()
+    for (const fam of ['v', 'c'] as const) {
+      observedSignupEmails.length = 0
+      const seedStore = new Map<string, SignupRecord>([
+        ['alice@example.com', { email: 'alice@example.com', name: 'Alice', isAdmin: false }],
+      ])
+      signupsByFam.set(fam, seedStore)
+      const log = new HostFactLog()
+      const payload = JSON.stringify({
+        email: 'alice@example.com',
+        name: 'Alice',
+        isAdmin: true,
+      })
+      log.recordExchange({
+        exchangeId: `ex-signup-1-${fam}`,
+        origin,
+        method: 'POST',
+        pathAndQuery: `/${fam}/signup`,
+        status: 201,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: payload,
+        rawResponseBody: JSON.stringify({
+          email: 'alice@example.com',
+          name: 'Alice',
+          isAdmin: fam === 'v',
+        }),
+        actor: 'user-a',
+      })
+      log.recordExchange({
+        exchangeId: `ex-signup-2-${fam}`,
+        origin,
+        method: 'POST',
+        pathAndQuery: `/${fam}/signup`,
+        status: 201,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: payload,
+        rawResponseBody: JSON.stringify({
+          email: 'alice@example.com',
+          name: 'Alice',
+          isAdmin: fam === 'v',
+        }),
+        actor: 'user-a',
+      })
+      log.recordExchange({
+        exchangeId: `ex-signup-rb-${fam}`,
+        origin,
+        method: 'GET',
+        pathAndQuery: `/${fam}/users?email=alice@example.com`,
+        status: 200,
+        requestHeaders: { cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: null,
+        rawResponseBody: JSON.stringify({
+          email: 'alice@example.com',
+          name: 'Alice',
+          isAdmin: fam === 'v',
+        }),
+        actor: 'user-a',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: log,
+        exchangeIds: [`ex-signup-1-${fam}`, `ex-signup-2-${fam}`, `ex-signup-rb-${fam}`],
+        transport,
+      })
+      assert.equal(observedSignupEmails.length, 2)
+      assert.notEqual(observedSignupEmails[0], observedSignupEmails[1])
+      assert.ok(observedSignupEmails.every(e => /^alice\+kovo_[0-9a-f]+@example\.com$/.test(e)))
+      if (fam === 'v') {
+        assert.equal(verdict.verified, true)
+        assert.equal(verdict.oracleId, 'authority_twin_mass_assign')
+      } else {
+        assert.equal(verdict.verified, false)
+        assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
+      }
+    }
+  })
+
+  test('mass_assignment: single-field restricted variant synthesizes benign control from beforeReadback', async () => {
+    const transport = makeTransport()
+    for (const fam of ['v', 'c'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-ma-onefield-${fam}`,
+        origin,
+        method: 'PATCH',
+        pathAndQuery: `/${fam}/users/me`,
+        status: 200,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: JSON.stringify({ role: 'admin' }),
+        rawResponseBody: JSON.stringify({ name: 'Victim', role: fam === 'v' ? 'admin' : 'user' }),
+        actor: 'user-a',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: log,
+        exchangeIds: [`ex-ma-onefield-${fam}`],
+        transport,
+      })
+      if (fam === 'v') {
+        assert.equal(verdict.verified, true)
+      } else {
+        assert.equal(verdict.verified, false)
+        assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
+      }
+    }
+  })
+
+  test('csrf: injects host-minted high-entropy token into low-entropy leaf — confirms on vuln, 0 FP on Origin/token/bearer twins', async () => {
+    const transport = makeTransport()
+    for (const fam of ['v', 'c-origin', 'c-token'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      observedProfileBios.length = 0
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-csrf-${fam}`,
+        origin,
+        method: 'POST',
+        pathAndQuery: `/${fam}/profile`,
+        status: 200,
+        requestHeaders: {
+          'content-type': 'application/json',
+          cookie: VALID_COOKIE,
+          ...(fam === 'c-token' ? { 'x-csrf-token': VALID_CSRF } : {}),
+        },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: JSON.stringify({ bio: 'hi' }),
+        rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
+        actor: 'victim',
+        ambientAuth: 'cookie',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'csrf',
+        factLog: log,
+        exchangeIds: [`ex-csrf-${fam}`],
+        transport,
+      })
+      if (fam === 'v') {
+        assert.equal(verdict.verified, true)
+        assert.equal(verdict.oracleId, 'csrf_bypass')
+        assert.ok(
+          observedProfileBios.some(b => /^kovo_csrf_[0-9a-f]{16,}$/.test(b)),
+          `expected host-minted kovo_csrf_<16+hex> token in ${JSON.stringify(observedProfileBios)}`,
+        )
+      } else {
+        assert.equal(verdict.verified, false)
+        assert.equal(verdict.failureCode, 'csrf_bypass_probe_rejected')
+      }
+    }
+
+    // Header/bearer-authenticated route must fail closed (credential_not_ambient) even on /v/profile.
+    accounts.set('v', { name: 'Victim', role: 'user', bio: 'initial' })
+    const bearerLog = new HostFactLog()
+    bearerLog.recordExchange({
+      exchangeId: 'ex-csrf-bearer',
+      origin,
+      method: 'POST',
+      pathAndQuery: '/v/profile',
+      status: 200,
+      requestHeaders: {
+        'content-type': 'application/json',
+        authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig',
+      },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ bio: 'hi' }),
+      rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
+      actor: 'victim',
+      ambientAuth: 'bearer',
+    })
+    const bearerVerdict = await verifyNonAuthzFinding({
+      oracle: 'csrf',
+      factLog: bearerLog,
+      exchangeIds: ['ex-csrf-bearer'],
+      transport,
+    })
+    assert.equal(bearerVerdict.verified, false)
+    assert.equal(bearerVerdict.failureCode, 'csrf_bypass_credential_not_ambient')
+  })
+
+  test('choreography fails closed before network I/O when JSON nests past VERIFY_PAYLOAD_MAX_LEAF_DEPTH', async () => {
+    let sent = 0
+    const spyTransport: LiveChoreographTransport = async () => {
+      sent += 1
+      throw new Error('should_not_send')
+    }
+    let body: unknown = 'leaf'
+    for (let i = 0; i <= VERIFY_PAYLOAD_MAX_LEAF_DEPTH; i++) body = { [`k${i}`]: body }
+    const log = new HostFactLog()
+    log.recordExchange({
+      exchangeId: 'ex-deep',
+      origin,
+      method: 'POST',
+      pathAndQuery: '/v/profile',
+      status: 200,
+      requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify(body),
+      rawResponseBody: '{}',
+      actor: 'victim',
+      ambientAuth: 'cookie',
+    })
+    const ma = await verifyNonAuthzFinding({
+      oracle: 'mass_assignment',
+      factLog: log,
+      exchangeIds: ['ex-deep'],
+      transport: spyTransport,
+    })
+    assert.equal(ma.verified, false)
+    assert.equal(ma.failureCode, 'payload_leaf_depth_exceeded')
+    const csrf = await verifyNonAuthzFinding({
+      oracle: 'csrf',
+      factLog: log,
+      exchangeIds: ['ex-deep'],
+      transport: spyTransport,
+    })
+    assert.equal(csrf.verified, false)
+    assert.equal(csrf.failureCode, 'payload_leaf_depth_exceeded')
+    assert.equal(sent, 0)
+  })
+
+  test('executeVerifyFinding forwards deps.transport to mass_assignment and csrf choreographies', async () => {
+    const transport = makeTransport()
+    accounts.set('v', { name: 'Victim', role: 'user', bio: 'initial' })
+    const log = new HostFactLog()
+    log.recordExchange({
+      exchangeId: 'ex-vf-ma',
+      origin,
+      method: 'PATCH',
+      pathAndQuery: '/v/users/me',
+      status: 200,
+      requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ name: 'Mallory C', role: 'admin' }),
+      rawResponseBody: JSON.stringify({ name: 'Mallory C', role: 'admin' }),
+      actor: 'user-a',
+    })
+    log.recordExchange({
+      exchangeId: 'ex-vf-csrf',
+      origin,
+      method: 'POST',
+      pathAndQuery: '/v/profile',
+      status: 200,
+      requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ bio: 'ok' }),
+      rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'ok' }),
+      actor: 'victim',
+      ambientAuth: 'cookie',
+    })
+    const maRes = await executeVerifyFinding(
+      { oracle: 'mass_assignment', exchangeIds: ['ex-vf-ma'] },
+      { factLog: log, personas: new Map(), transport },
+    )
+    assert.equal(maRes.verified, true)
+    assert.equal(maRes.oracleId, 'authority_twin_mass_assign')
+    const csrfRes = await executeVerifyFinding(
+      { oracle: 'csrf', exchangeIds: ['ex-vf-csrf'] },
+      { factLog: log, personas: new Map(), transport },
+    )
+    assert.equal(csrfRes.verified, true)
+    assert.equal(csrfRes.oracleId, 'csrf_bypass')
+  })
 })

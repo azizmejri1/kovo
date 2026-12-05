@@ -345,6 +345,7 @@ async function dispatchVerifyFinding(
       ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
       ...(deps.runId ? { runId: deps.runId } : {}),
       ...(deps.nonAuthzCustodyRequest ? { custodyRequest: deps.nonAuthzCustodyRequest } : {}),
+      transport: deps.transport,
       ...(deps.runScriptProof ? { runScriptProof: deps.runScriptProof } : {}),
       ...(deps.sink ? { sink: deps.sink } : {}),
       ...(deps.secrets ? { secrets: deps.secrets } : {}),
