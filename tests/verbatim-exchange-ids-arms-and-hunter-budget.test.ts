@@ -31,7 +31,11 @@ import {
 } from '../src/server/engine/option7-helpers.ts'
 import { normalizePathTemplate } from '../src/server/engine/negative-knowledge.ts'
 import { withRecordedTranscriptAdjudication } from '../src/server/engine/option7-tools.ts'
-import { OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES } from '../src/server/run-safety-budgets.ts'
+import { boundedRejectPreview } from '../src/server/engine/option7-reject-feedback.ts'
+import {
+  OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES,
+  OPTION7_REJECT_PREVIEW_CHARS,
+} from '../src/server/run-safety-budgets.ts'
 import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import { SpendController } from '../src/server/engine/spend-controller.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
@@ -359,4 +363,14 @@ test('recorded-transcript adjudication reports the unscanned candidate tail (reg
       .adjudicationCandidatesTruncated,
     undefined,
   )
+})
+
+test('kernel reject preview is bounded by the registered ceiling and reports the dropped tail', () => {
+  const long = 'x'.repeat(OPTION7_REJECT_PREVIEW_CHARS + 7)
+  assert.deepEqual(boundedRejectPreview(long), {
+    responsePreview: long.slice(0, OPTION7_REJECT_PREVIEW_CHARS),
+    responsePreviewTruncatedChars: 7,
+  })
+  assert.deepEqual(boundedRejectPreview(PREVIEW), { responsePreview: PREVIEW })
+  assert.deepEqual(boundedRejectPreview(undefined), {})
 })
