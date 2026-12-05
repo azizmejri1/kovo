@@ -13,7 +13,6 @@ import test from 'node:test'
 import { resolveObligationScaledHypothesisCap, WHITEBOX_EVIDENCE_QUOTA_DEFAULTS, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS } from '../src/server/run-safety-budgets.ts'
 import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import { runShardedAppAudit, type CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 import { compareDossiersDeterministicFirst, deduplicateAndSelectDossiers, isRouteBoundDossier, resolveShardedHypothesisCap } from '../src/server/engine/whitebox-hypothesis-selection.ts'
 
 type Source = CodeGuidedHypothesis['evidenceSource']
@@ -172,13 +171,14 @@ const emptyDriver = async (req: Option7TurnRequest): Promise<readonly Investigat
     : [{ tool: 'complete', summary: 'done' } as InvestigatorAction]
 
 test('sharded auditor: promoted role-premise policy leads scale the hypothesis cap like obligations', { skip: !existsSync(join(KIT, 'edgekit')) }, async () => {
-  const run = (policyLeads: '0' | '1') => runShardedAppAudit({
+  const on = await runShardedAppAudit({
     repoDir: join(KIT, 'edgekit', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4310'], allowedPersonas: ['anon', 'org_a_owner', 'org_a_member'],
-    turnDriver: emptyDriver, maxFollowUpTurns: 0, env: { [POLICY_LEADS_ENV]: policyLeads },
+    turnDriver: emptyDriver, maxFollowUpTurns: 0, env: {},
   })
-  const [off, on] = [await run('0'), await run('1')]
   const policyDossiers = on.hypotheses.filter(h => h.rolePremise !== undefined).length
+  const obligationDossiers = on.hypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
   assert.ok(policyDossiers >= 1, 'edgekit vulnerable promotes a role-premise RBAC lead')
-  assert.equal(off.hypotheses.filter(h => h.rolePremise !== undefined).length, 0)
-  assert.equal(on.hypothesisCap! - off.hypothesisCap!, policyDossiers, 'each promoted policy lead raises the cap by one')
+  const capFor = (obligationCount: number) => resolveShardedHypothesisCap({ appCount: on.appShardsTotal, env: {}, obligationCount })
+  assert.equal(on.hypothesisCap, capFor(obligationDossiers + policyDossiers), 'promoted policy leads scale the cap like obligations')
+  assert.equal(on.hypothesisCap - capFor(obligationDossiers), policyDossiers, 'each promoted policy lead raises the cap by one')
 })

@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { CredentialProvenanceStore } from '../src/server/core/auth/credential-provenance.ts'
 import {
-  isV11WorldBuilderEnabled, materializeDomainState, type MaterializedWorld, type WorldCredentialSecret, type WorldSetupRequest, type WorldSetupTransport,
+  materializeDomainState, type MaterializedWorld, type WorldCredentialSecret, type WorldSetupRequest, type WorldSetupTransport,
 } from '../src/server/engine/domain-state-materializer.ts'
 import { buildDomainTopologyManifest, type DomainTopologyManifest } from '../src/server/engine/multi-lens-hunters.ts'
 import { runOption7V9Engine, type EngineHttpRequest, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
@@ -275,8 +275,6 @@ test('black-box degradation: absent / empty manifest or no transport is a zero-r
   const noTransport = await materializeDomainState({ ...base, manifest: manifestFor(base.routes), transport: null })
   assert.equal(noTransport.skippedReason, 'no_transport')
   assert.equal(sent.length, 0)
-  assert.equal(isV11WorldBuilderEnabled({}), true, 'default-ON'); assert.equal(isV11WorldBuilderEnabled({ KOVO_V11_WORLD_BUILDER: '1' }), true)
-  for (const v of ['0', 'false', 'off', 'no', ' OFF ']) assert.equal(isV11WorldBuilderEnabled({ KOVO_V11_WORLD_BUILDER: v }), false, `opt-out ${v}`)
 })
 
 // ---- Option 7 coordinator wiring ----------------------------------------------------------------------------------

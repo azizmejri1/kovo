@@ -10,8 +10,8 @@ import { enrichMatrixSweepRoutes, runOption7MatrixSweepPipeline, seedAuthenticat
 import { runOption7V9Engine } from '../src/server/engine/option7-coordinator.ts'
 import { executeMatrixSweep, formatMatrixSweepSummary, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse } from '../src/server/engine/matrix-sweep.ts'
 import {
-  AssetFrontier, drainAssetFrontier, frontierTelemetry, isFrontierV2Enabled, matrixSweepFrontierCoverage, MATRIX_SLOT_CAP_ID,
-  MATRIX_SLOT_UNROUTABLE_GUARD_ID, operationFrontierId, TRIAGE_WAVE_CAP_ID,
+  AssetFrontier, drainAssetFrontier, frontierTelemetry, matrixSweepFrontierCoverage, MATRIX_SLOT_CAP_ID,
+  MATRIX_SLOT_UNROUTABLE_GUARD_ID, operationFrontierId,
 } from '../src/server/engine/option7-frontier-wiring.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -48,78 +48,55 @@ function surface300(): { routes: GridRoute[]; hyps: CodeAuditHypothesis[] } {
   return { routes, hyps }
 }
 
-test('300-op surface: AssetFrontier + FrontierLedger account every operation with zero silent drops (default flag-off path)', async () => {
+test('300-op surface: AssetFrontier drains the wave best-first then the omitted tail through the durable SQLite FrontierStore (all 300 ops probed)', async () => {
   const { routes, hyps } = surface300()
   assert.equal(new Set(routes.map(r => operationFrontierId(r))).size, 300)
   const triage = triageCrownJewelAssetsDetailed({ routes, principals: [...PRINCIPALS], codeAuditHypotheses: hyps })
   assert.ok(triage.omittedAssetCards.length > 0, 'the triage wave size leaves an omitted tail')
   assert.equal(triage.omittedAssetCards.length, triage.omittedAssets.length)
   assert.equal(new Set([...triage.assets, ...triage.omittedAssetCards].flatMap(a => a.routes.map(operationFrontierId))).size, 300, 'every operation sits in a triaged card')
-
-  const frontier = new AssetFrontier({ triage, frontierV2: false })
-  const order: string[] = []
-  const snap = await drainAssetFrontier(frontier, { concurrency: 4, stopReason: () => null, runAsset: async ({ asset }) => { order.push(asset.assetId); await Promise.resolve(); return { confirmed: false } } })
-  assert.deepEqual([...order].sort(), triage.assets.map(a => a.assetId).sort(), 'flag-off runs exactly the triage wave')
-  assert.deepEqual(order.slice(0, 4), triage.assets.slice(0, 4).map(a => a.assetId), 'best-first pull reproduces the triage wave order')
-  const ops = snap.operations.totals
-  assert.equal(snap.operations.discoveredTotal, 300)
-  assert.equal(ops.queued + ops.inFlight, 0)
-  assert.equal(ops.probed + ops.physicallyTruncated + ops.droppedByArbitraryCap, 300, 'all 300 ops accounted for in the FrontierLedger')
-  assert.ok(ops.droppedByArbitraryCap > 0 && snap.operations.droppedByArbitraryCapById[TRIAGE_WAVE_CAP_ID] === ops.droppedByArbitraryCap, 'the omitted tail is attributed to the wave cap, never silent')
-  assert.equal(snap.assets.discoveredTotal, triage.assets.length + triage.omittedAssetCards.length)
-  assert.equal(snap.assets.totals.probed, triage.assets.length)
-  assert.ok(snap.focusedSelections > 0)
-  assert.equal(snap.focusedSelections, triage.assets.filter(a => (a.codeAuditHypotheses?.length ?? 0) === 1).length, 'single-hypothesis assets are selected as focused 1-item dossiers')
-})
-
-test('KOVO_FRONTIER_V2 drains the omitted tail through the durable SQLite FrontierStore: all 300 ops probed, stop reasons preserved', async () => {
-  assert.equal(isFrontierV2Enabled({}), false, 'default OFF')
-  assert.equal(isFrontierV2Enabled({ KOVO_FRONTIER_V2: '1' }), true)
-  const { routes, hyps } = surface300()
-  const triage = triageCrownJewelAssetsDetailed({ routes, principals: [...PRINCIPALS], codeAuditHypotheses: hyps })
   const total = triage.assets.length + triage.omittedAssetCards.length
 
-  const v2 = new AssetFrontier({ triage, frontierV2: true, store: { db: ':memory:', runId: 'c7-run' } })
-  const seen = new Set<string>()
-  const snap = await drainAssetFrontier(v2, { concurrency: 4, stopReason: () => null, runAsset: async ({ asset }) => { assert.ok(!seen.has(asset.assetId), 'no asset is pulled twice'); seen.add(asset.assetId); return { confirmed: asset.assetId === triage.assets[0]!.assetId } } })
-  assert.equal(seen.size, total)
-  assert.equal(snap.operations.totals.probed, 300)
-  assert.equal(snap.operations.droppedByArbitraryCap + snap.operations.totals.physicallyTruncated, 0)
+  const frontier = new AssetFrontier({ triage, store: { db: ':memory:', runId: 'c7-run' } })
+  const order: string[] = []
+  const snap = await drainAssetFrontier(frontier, { concurrency: 4, stopReason: () => null, runAsset: async ({ asset }) => { assert.ok(!order.includes(asset.assetId), 'no asset is pulled twice'); order.push(asset.assetId); await Promise.resolve(); return { confirmed: asset.assetId === triage.assets[0]!.assetId } } })
+  assert.equal(order.length, total)
+  assert.deepEqual([...order.slice(0, triage.assets.length)].sort(), triage.assets.map(a => a.assetId).sort(), 'the triage wave drains before the omitted tail')
+  assert.deepEqual(order.slice(0, 4), triage.assets.slice(0, 4).map(a => a.assetId), 'best-first pull reproduces the triage wave order')
+  assert.equal(snap.operations.discoveredTotal, 300)
+  assert.equal(snap.operations.totals.probed, 300, 'all 300 ops probed')
+  assert.equal(snap.operations.droppedByArbitraryCap + snap.operations.totals.physicallyTruncated, 0, 'no arbitrary wave cap drops the tail')
+  assert.equal(snap.assets.discoveredTotal, total)
   assert.equal(snap.assets.totals.confirmed, 1)
   assert.equal(snap.operations.stopReason, 'frontier_exhausted')
+  assert.ok(snap.focusedSelections > 0)
+  assert.equal(snap.focusedSelections, triage.assets.filter(a => (a.codeAuditHypotheses?.length ?? 0) === 1).length, 'single-hypothesis assets are selected as focused 1-item dossiers (tail cards run hypothesis-free)')
 
   // A physical run envelope stops the drain: the remainder stays QUEUED (visible), never dropped.
-  const stopped = new AssetFrontier({ triage, frontierV2: true })
+  const stopped = new AssetFrontier({ triage })
   let pulls = 0
   const cut = await drainAssetFrontier(stopped, { concurrency: 2, stopReason: () => (pulls >= 5 ? 'budget_usd' : null), runAsset: async () => { pulls += 1; return { confirmed: false } } })
   assert.equal(cut.assets.stopReason, 'budget_exhausted')
   assert.equal(cut.assets.totals.queued, total - pulls)
   const t = cut.operations.totals
   assert.equal(t.probed + t.queued + t.inFlight, 300)
+  assert.equal(cut.operations.droppedByArbitraryCap, 0)
   assert.ok(t.queued > 0)
 })
 
-test('Option-7 asset-owner path reports the conserved asset frontier end-to-end (flag off: exact wave; V2: the tail drains)', async () => {
+test('Option-7 asset-owner path reports the conserved asset frontier end-to-end: the omitted tail drains', async () => {
   const { routes } = surface300()
-  const run = (frontierV2: boolean) => runOption7V9Engine({
-    runId: `run_frontier_${frontierV2 ? 'v2' : 'v1'}`, leadMarketEnabled: false, matrixSweepEnabled: false, routes, principals: [...PRINCIPALS], maxAssets: 3, assetConcurrency: 2, frontierV2,
+  const result = await runOption7V9Engine({
+    runId: 'run_frontier_drain', leadMarketEnabled: false, matrixSweepEnabled: false, routes, principals: [...PRINCIPALS], maxAssets: 3, assetConcurrency: 2,
     transport: async () => ({ status: 404, exchangeId: 'ex_none', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'none' }),
     turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
   })
-  const off = await run(false)
-  assert.equal(off.assets.length, 3, 'flag-off keeps the exact triage wave')
-  const f = off.assetFrontier!
+  const f = result.assetFrontier!
   assert.equal(f.operations.discoveredTotal, 300, 'every operation of the triaged surface is discovered in the ledger')
-  const t = f.operations.totals
-  assert.equal(t.probed + t.droppedByArbitraryCap + t.physicallyTruncated + t.queued + t.inFlight, 300)
-  assert.equal(t.queued + t.inFlight, 0)
-  assert.equal(f.assets.totals.probed, 3)
-  assert.ok(f.operations.droppedByArbitraryCapById[TRIAGE_WAVE_CAP_ID]! > 0)
-
-  const on = await run(true)
-  assert.equal(on.assets.length, f.assets.discoveredTotal, 'V2 runs every triaged asset')
-  assert.equal(on.assetFrontier!.operations.totals.probed, 300)
-  assert.equal(on.assetFrontier!.operations.droppedByArbitraryCap, 0)
+  assert.ok(f.assets.discoveredTotal > 3, 'the 3-asset wave leaves an omitted tail')
+  assert.equal(result.assets.length, f.assets.discoveredTotal, 'every triaged asset runs (wave + tail)')
+  assert.equal(f.operations.totals.probed, 300)
+  assert.equal(f.operations.droppedByArbitraryCap, 0)
 })
 
 test('matrixSweepFrontierCoverage conserves slots across completion, the planner cap, and run-envelope stops', () => {

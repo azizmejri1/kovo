@@ -347,7 +347,7 @@ async function runCoordinator(app: App, opts: { worldBuilderEnabled: boolean; wh
   } finally { if (repoDir) rmSync(repoDir, { recursive: true, force: true }) }
 }
 
-test('coordinator wiring: KOVO_V11_WORLD_BUILDER scan runs the Flash seeder through the run turn driver (durable turns, WorldState, ledger)', async () => {
+test('coordinator wiring: a World Builder scan runs the Flash seeder through the run turn driver (durable turns, WorldState, ledger)', async () => {
   const app = await startApp()
   try {
     const { result, seen, turns, events, setupSent, ledger } = await runCoordinator(app, { worldBuilderEnabled: true })

@@ -404,7 +404,7 @@ async function startMockModel(script: (req: MockRequest) => MockTurn): Promise<M
       const input = textOf(body.input)
       const key = String(body.prompt_cache_key ?? '') || system
       // One-shot planner turns (including the JSON repair turn) belong to the `asset_whitebox_planner` session.
-      // The default-ON Stage 0.5 Flash world seeder (KOVO_V11_WORLD_BUILDER) also offers http_send; keep its session apart from investigators.
+      // The unconditional Stage 0.5 Flash world seeder also offers http_send; keep its session apart from investigators.
       const kind: MockRequest['kind'] = tools.includes(PLANNER_TOOL) || key.includes(':asset_whitebox_plan') ? 'wb_plan' : system.includes('Stage 0.5 World Seeder') ? 'world_seeder' : tools.includes('"http_send"') ? 'investigator' : 'other'
       const step = steps.get(key) ?? 0
       steps.set(key, step + 1)

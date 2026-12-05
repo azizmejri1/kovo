@@ -4,7 +4,7 @@
  * Fast (<2s), loopback-free: a scripted turn driver replays an identical verify reject and the engine halts the branch at
  * reject #2 (`branch_circuit_tripped`) instead of looping to its turn cap; a budgeted run (deadline set, no operator
  * per-branch cap) ends its branch at the finite workload-scaled `resolveBranchMaxTurns` ceiling instead of `Infinity`;
- * and `CodeMemo` + `WorldEscrow` + `startStartupLanes` run together through the runtime in both startup modes.
+ * and `CodeMemo` + `WorldEscrow` + `startStartupLanes` run together through the runtime under 2-lane startup.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
@@ -25,17 +25,10 @@ const baseDeps = (runId: string) => ({
   routes: [route('GET', '/api/items/{id}')], principals: [principal('alice', 'org-a'), principal('bob', 'org-b')], allowedOrigins: [ORIGIN],
   verifier: async () => ({ verified: false, reason: 'not reproduced' }),
 })
-async function withEnv<T>(vars: Readonly<Record<string, string | undefined>>, run: () => Promise<T>): Promise<T> {
-  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]))
-  for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  try { return await run() } finally {
-    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  }
-}
 /** Turn 1 records one exchange; every turn then replays an identical `verified: false` verify (UNKNOWN_EXCHANGE_ID). */
-async function identicalRejectLoop(runId: string, halt: string | undefined) {
+async function identicalRejectLoop(runId: string) {
   const requests: Option7TurnRequest[] = []
-  const result = await withEnv({ KOVO_V12_VERDICT_GATE_HALT: halt }, () => runOption7V9Engine({
+  const result = await runOption7V9Engine({
     ...baseDeps(runId), maxTurnsPerBranch: 20,
     transport: async () => ({ status: 200, exchangeId: 'h1', bodyText: '{}' }),
     turnDriver: async req => {
@@ -43,14 +36,14 @@ async function identicalRejectLoop(runId: string, halt: string | undefined) {
       const verify = act({ tool: 'verify_chain', terminalExchangeId: 'ex_never_recorded' })
       return requests.length === 1 ? [act({ tool: 'http_send', principalId: 'alice', origin: ORIGIN, method: 'GET', path: '/api/items/1' }), verify] : [verify]
     },
-  }))
+  })
   return { requests, result }
 }
 const deferred = <T>() => { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
 
 describe('VerdictGate wired into the Option 7 branch loop', () => {
-  it('KOVO_V12_VERDICT_GATE_HALT: halts an identical verify-reject loop at reject #2 and advances (no 26x replay)', async () => {
-    const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_halt', '1')
+  it('halts an identical verify-reject loop at reject #2 and advances (no 26x replay)', async () => {
+    const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_halt')
     assert.equal(requests.length, 2, 'the branch ends right after the second identical reject')
     const trips = result.turnEconomics?.verdictGate.trips ?? []
     assert.equal(trips.length, 1)
@@ -65,22 +58,14 @@ describe('VerdictGate wired into the Option 7 branch loop', () => {
     assert.ok(result.notes.some(n => n.includes('branch_circuit_tripped')), 'trip is surfaced as a structured note')
   })
 
-  it('default: a tripped verdict never resets the stall guard, so the identical loop ends within the stall window', async () => {
-    const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_default', undefined)
-    assert.equal(requests.length, 4, 'reject #1 (progress), #2 trips, then 2 more zero-progress turns hit the 3-turn stall guard (was: all 20 turns)')
-    assert.equal(result.turnEconomics?.verdictGate.trips.length, 1)
-    assert.ok(result.notes.some(n => n.includes('stall guard')))
-  })
-
   it('a retry after new evidence is a repair (fresh evidence epoch), not an identical strike', () => {
-    const rt = new Option7C12Runtime({ runId: 'run_c12_epoch', env: EMPTY_ENV, haltOnTrip: true })
+    const rt = new Option7C12Runtime({ runId: 'run_c12_epoch', env: EMPTY_ENV })
     const summary = JSON.stringify({ verified: false, directOracle: 'intra_tenant_rbac_bfla', reason: 'missing_privileged_control: honest control required' })
     const input = { tool: 'verify_chain', args: { terminalExchangeId: 'ex_1' }, summary, resolveExchangeOp: () => 'POST /api/teams/7' }
     assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 1 })?.tripped, false)
     assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })?.tripped, false, 'new exchange between retries')
     const trip = rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })
     assert.equal(trip?.tripped, true, 'zero-evidence identical retry trips')
-    assert.equal(trip?.halt, true)
     assert.equal(JSON.parse(trip!.summary).verdictGate.haltCode, 'branch_circuit_tripped')
   })
 
@@ -129,7 +114,7 @@ describe('finite branch turns (no Infinity)', () => {
 
 describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
   it('2-lane startup returns at Lane A, parks a branch on the escrow, and releases it when Lane B publishes the world', async () => {
-    const rt = new Option7C12Runtime({ runId: 'run_c12_two_lane', env: EMPTY_ENV, twoLaneStartup: true })
+    const rt = new Option7C12Runtime({ runId: 'run_c12_two_lane', env: EMPTY_ENV })
     const gate = deferred<void>()
     await rt.startup({ readiness: { origins: 1, principals: 2, seedOps: 3 }, laneB: async () => { await gate.promise; return { personas: [{ personaId: 'p_alice' }], appTenants: [{ tenantId: 'org-a', appTenantId: 't1' }] } } })
     assert.equal(rt.snapshot().startup?.laneBStatus, 'running', 'Turn 1 is not blocked on Lane B')
@@ -151,12 +136,17 @@ describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
     assert.equal(rt.escrow.stats().state, 'disposed')
   })
 
-  it('sequential startup (default) awaits Lane B and rethrows its error; the engine reports startup metrics', async () => {
-    const rt = new Option7C12Runtime({ runId: 'run_c12_sequential', env: EMPTY_ENV })
-    assert.equal(rt.twoLaneStartup, false)
-    await assert.rejects(rt.startup({ readiness: { origins: 1, principals: 1, seedOps: 1 }, laneB: async () => { throw new Error('run stop') } }), /run stop/)
+  it('a failed Lane B never throws into Turn 1: it fails the escrow (parked branches released) and the engine reports startup metrics', async () => {
+    const notes: string[] = []
+    const rt = new Option7C12Runtime({ runId: 'run_c12_lane_b_failed', env: EMPTY_ENV, onNote: n => notes.push(n) })
+    const gate = deferred<void>()
+    await rt.startup({ readiness: { origins: 1, principals: 1, seedOps: 1 }, laneB: async () => { await gate.promise; throw new Error('run stop') } })
+    const parked = rt.awaitWorld()
+    gate.resolve()
+    const outcome = await parked
+    assert.equal(outcome?.ready, false, 'a failed World Builder releases the parked branch (not ready) instead of stalling it')
     assert.equal(rt.snapshot().startup?.laneBStatus, 'failed')
-    assert.equal(await rt.awaitWorld(), null, 'sequential mode never parks branches')
+    assert.ok(notes.some(n => n.startsWith('startup:') && n.includes('status=failed')), `Lane B failure is a structured note: ${JSON.stringify(notes)}`)
     await rt.dispose()
     const result = await runOption7V9Engine({
       ...baseDeps('run_c12_engine_startup'), maxTurnsPerBranch: 1,
@@ -164,7 +154,6 @@ describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
       turnDriver: async () => [act({ tool: 'complete', summary: 'done' })],
     })
     assert.equal(result.turnEconomics?.startup?.laneBStatus, 'completed')
-    assert.equal(result.turnEconomics?.startup?.twoLane, false)
     assert.notEqual(result.turnEconomics?.startup?.timeToFirstTurnReadyMs, null)
   })
 })
