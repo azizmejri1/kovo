@@ -14,6 +14,7 @@ import { personaAllowsOrigin, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker
 import { renderCrossAccountIdorRecipe } from './idor-prompt-helpers.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { PROVE_HYPOTHESIS_PROMPT_RULE } from './option7-prove-hypothesis.ts'
+import { toolPromptRules } from './tools/index.ts'
 import {
   applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
   type RuntimeServerAction,
@@ -601,9 +602,7 @@ export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
 
 /** Byte-stable operating rules for the zero-wire inspection, direct-adjudication and host-experiment tools (contract-tested against `OPTION7_PI_TOOLS`). */
 export const OPTION7_VERIFY_TOOL_RULES: readonly string[] = [
-  '- Truncated preview (bodyTruncated): inspect_exchange({"exchangeId":"ex_N","jsonPath":"$.data.createNote.id"}) reads the full redacted body (exact path, or offset/limit pages); never guess ids.',
-  '- verify_claim({"oracle":"...", <ex_N ids per tool schema>}) adjudicates recorded exchanges directly: tenancy_canary | intra_tenant_rbac_bfla | capability_lattice | field_scope_rls | identity_binding | anti_abuse_parity | flow_canary. On reject, record the named missingFacts exchange and retry.',
-  '- mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) returns a tenancy token: write it into ONE resource created by that persona (fresh token per attempt). run_experiment({"oracle":"...","canary":"...","arms":[...]}) runs victim_setup / probe / control arms on the host with fresh credentials + CSRF and replays cleanly; submit_verify_script({"script":"..."}) remains for ctx.http / ctx.browser / ctx.canary / ctx.race / ctx.oast reproducers.',
+  ...toolPromptRules(), // inspect_exchange / verify_claim / run_experiment (tool registry)
   '- flow_canary (any dialect): 1) mint_canary victim_seed for the victim; 2) victim creates a resource carrying it; 3) run_experiment({"oracle":"flow_canary","canary":"...","arms":[victim_setup, probe]}) or verify_claim({"oracle":"flow_canary","canary":"...","seedExchangeId":"ex_S","probeExchangeId":"ex_P","anonControlExchangeId":"ex_A"}).',
 ]
 

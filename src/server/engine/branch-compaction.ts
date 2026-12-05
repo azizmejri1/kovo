@@ -25,6 +25,7 @@
  * updates) into ONE append-only tail delta (`buildTurnDeltaMessage`), recording `kvPrefixHash` / `kvPrefixMutations`.
  */
 import { hashContextPrefix, type ContextMessage } from './context-fork.ts'
+import { VERDICT_TOOLS } from './tools/index.ts'
 
 // kovo-cap: render:prompt index window; evicted entries fold into the aggregated ledger summary, pins are evicted last
 export const DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES = 24
@@ -48,7 +49,6 @@ const EVICTED_MARKER = 'Older exchanges summarized (not individually indexed; re
 /** Distinct aggregate rows kept in the evicted-ledger summary (byte guard; overflow folds into one `other` row). */
 // kovo-cap: render:evicted-summary rows; overflow counts fold into the `other` row, never dropped
 const MAX_EVICTED_SUMMARY_ROWS = 32
-const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_claim', 'verify_corroborated', 'run_experiment', 'prove_boundary'])
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const EXCHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
 const EXCHANGE_ID_SCAN_RE = /"(?:exchangeId|exchangeIds)"\s*:\s*(?:"([^"\\]{1,80})"|\[([^\]]{0,4000})\])/g

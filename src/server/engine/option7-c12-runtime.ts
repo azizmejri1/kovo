@@ -9,7 +9,7 @@
  *     structured repair guidance inside the tool result; strike #2 on the same key (`branch_circuit_tripped`) or the
  *     branch's total reject budget (`branch_reject_budget_exhausted`) trips the circuit. A tripped verdict never counts
  *     as branch progress and ends the branch AT the trip (immediate frontier advance).
- *     The gated set is {@link VERDICT_TOOL_NAMES} (the coordinator's `VERDICT_TOOLS` is the same constant); typed
+ *     The gated set is the tool registry's `VERDICT_TOOLS` (`VERDICT_TOOL_NAMES` here is the same constant); typed
  *     `use_prove_hypothesis` redirects are never strikes; full-duplex hunter sessions get the same per-session economy; a
  *     wire exchange on an already-rejected operation does not open a new evidence epoch.
  *   - `resolveBranchMaxTurns`: finite, workload-scaled per-branch turn ceiling (never `Infinity`); an explicit
@@ -31,15 +31,13 @@ import { applyLiveWorldStateAndDigest } from './confirmed-endpoint-ledger.ts'
 import { disposeCodeMemo, getOrCreateCodeMemo, HUNTER_LENS_DESCRIPTORS, HUNTER_LENSES, type CodeMemo, type CodeMemoStats, type HunterLens } from './code-memo.ts'
 import { startStartupLanes, type StartupLanesHandle, type StartupTimingMetrics } from './startup-lanes.ts'
 import { normalizeVerdictOpKey, VerdictGate, type VerdictGateDecision, type VerdictGateStats, type VerdictGateTripRecord } from './verdict-gate.ts'
+import { parseToolSummary, toolOutcomeOf, VERDICT_TOOLS } from './tools/index.ts'
 import { disposeWorldEscrow, getOrCreateWorldEscrow, type WorldEscrow, type WorldEscrowOutcome, type WorldEscrowStats, type WorldRequirement } from './world-escrow.ts'
 
 /** Requirement Lane B fulfills once the World Builder settled (branches park on it until then). */
 export const WORLD_READY_REQUIREMENT: WorldRequirement = Object.freeze({ kind: 'handle', id: 'world_builder' })
-/**
- * THE verdict-bearing tool set (compiled drafts, direct oracles, host-adjudicated proofs incl. `prove_hypothesis`): the
- * coordinator's `VERDICT_TOOLS` accounting and the VerdictGate both consume this one constant, so they cannot drift.
- */
-export const VERDICT_TOOL_NAMES: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script', 'verify_claim', 'run_experiment', 'prove_boundary', 'prove_hypothesis'])
+/** The registry's single verdict-bearing set, re-exported under its VerdictGate name: the coordinator's `VERDICT_TOOLS` accounting and the VerdictGate both consume it, so they cannot drift. */
+export { parseToolSummary, VERDICT_TOOLS as VERDICT_TOOL_NAMES }
 /** A typed zero-wire tool redirect (`verify_chain` -> `prove_hypothesis`) is routing guidance, never a kernel reject or strike. */
 export const isVerdictRedirect = (out: Readonly<Record<string, unknown>>): boolean => out.reasonCode === 'use_prove_hypothesis' || out.errorCode === 'USE_PROVE_HYPOTHESIS'
 /** Snake-case reason-code head of a prose kernel reason (`victim_anchor_public_or_shared: ...`). */
@@ -62,11 +60,6 @@ export interface VerdictSignalInput {
   readonly evidenceEpoch?: number
   /** Resolve a recorded exchange id to its `METHOD /path` operation (verify_chain terminals). */
   readonly resolveExchangeOp?: (exchangeId: string) => string | undefined
-}
-
-/** Structured view of a JSON tool summary: the top-level object, or `null` for prose / non-object summaries (never substring sniffing). */
-export function parseToolSummary(summary: string): Record<string, unknown> | null {
-  try { const parsed: unknown = JSON.parse(summary); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null } catch { return null }
 }
 
 /** CodeMemo provenance lens of a caller: a hunter session's legacy lens id maps through the C12 fold; investigator branches (and unfolded sessions) hunt authz. */
@@ -101,9 +94,8 @@ function opKeyOf(input: VerdictSignalInput, out: Readonly<Record<string, unknown
 
 /** Extract the gate key from a verdict tool's JSON summary; `null` unless it is a `verified: false` verdict. */
 export function verdictRejectSignal(input: VerdictSignalInput): VerdictRejectSignal | null {
-  if (!VERDICT_TOOL_NAMES.has(input.tool)) return null
-  const out = parseToolSummary(input.summary) // non-JSON summaries are host refusals (policy / not offered), never kernel rejects
-  if (!out || out.verified !== false || out.alreadyConfirmed === true || isVerdictRedirect(out)) return null
+  const { verdict, payload: out } = toolOutcomeOf(input.tool, input.summary) // non-JSON summaries are host refusals (policy / not offered), never kernel rejects
+  if (verdict !== 'rejected' || !out || out.alreadyConfirmed === true || isVerdictRedirect(out)) return null
   const oracleClass = str(out.directOracle) ?? str(out.oracle) ?? (out.compiled === true ? 'compiled' : input.tool)
   const failedStage = str(out.failedStage) ?? (out.cachedDenial === true ? 'preflight_cap' : out.compiled === false && str(out.errorCode) ? 'preflight' : 'verify')
   return { opKey: opKeyOf(input, out), oracleClass, reasonCode: reasonCodeOf(out), failedStage }
@@ -256,7 +248,7 @@ export class Option7C12Runtime {
       get halted() { return halted },
       observe: raw => {
         const input = raw.resolveExchangeOp || !this.#resolveExchangeOp ? raw : { ...raw, resolveExchangeOp: this.#resolveExchangeOp }
-        if (!VERDICT_TOOL_NAMES.has(input.tool)) {
+        if (!VERDICT_TOOLS.has(input.tool)) {
           if (input.tool === 'mint_canary') evidenceEpoch += 1
           else { const out = parseToolSummary(input.summary), op = out?.wireSent === true ? wireOpOf(input, out) : null; if (op !== null && (op === undefined || !rejectedOps.has(normalizeVerdictOpKey(op)))) evidenceEpoch += 1 } // structured wire evidence only (never substring sniffing)
           return { summary: input.summary, tripped: false }

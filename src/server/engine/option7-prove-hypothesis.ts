@@ -34,7 +34,7 @@ import { hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath } from './
 import { inferEntityKindFromPath, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 
-export const PROVE_HYPOTHESIS_TOOL = 'prove_hypothesis'
+export const PROVE_HYPOTHESIS_TOOL = 'prove_hypothesis' as const
 
 export const PROVE_HYPOTHESIS_CLASSES: readonly ProveHypothesisClass[] = ['tenancy_read', 'tenancy_write', 'tenancy_delete', 'secondary_fk_write', 'intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity']
 const CLASS_SET: ReadonlySet<string> = new Set(PROVE_HYPOTHESIS_CLASSES)
@@ -57,14 +57,14 @@ const operationSchema = (): ReturnType<typeof obj> => obj({ origin: str(), metho
 /** Byte-stable operating rule (prompt view); contract-tested against the schema and the handler's accepted keys. */
 export const PROVE_HYPOTHESIS_PROMPT_RULE = `- ${PROVE_HYPOTHESIS_TOOL}({"hypothesisClass":"tenancy_read","attackerPersona":"<attacker>","victimPersona":"<victim>","target":{"origin":"<origin>","method":"GET","path":"/<literal path>"}}) states ONE authz hypothesis; the HOST mints the victim entity + canary, runs victim control, attacker variant and readback, and asks the confirmation kernel. hypothesisClass: ${PROVE_HYPOTHESIS_CLASSES.join(' | ')}. Optional: entityKind, listOperation {origin, method, path}, secondaryFkField (required for secondary_fk_write), worldSeedRefs[], hypothesisId. Malformed args are rejected with typed reasonCode, never repaired.`
 /** Provider tool declaration (`OPTION7_PI_TOOLS` entry); its `parameters` keys are the handler's ONLY accepted keys. */
-export const PROVE_HYPOTHESIS_PI_TOOL: Tool = {
+export const PROVE_HYPOTHESIS_PI_TOOL = {
   name: PROVE_HYPOTHESIS_TOOL,
   description: `PREFERRED declarative authz proof (replaces manual canary / arm / readback choreography and single-hop authz verify_chain). Pass hypothesisClass (${PROVE_HYPOTHESIS_CLASSES.join(' | ')}), attackerPersona, victimPersona and target {origin, method, path} (literal path, no probe strings). The HOST mints the victim entity + canary, runs victim control -> attacker variant -> readback and asks the confirmation kernel. Optional: entityKind, listOperation {origin, method, path} (victim/attacker list baseline), secondaryFkField (required for secondary_fk_write), worldSeedRefs (Stage 0.5 seed canaries), hypothesisId.`,
   parameters: obj({
     hypothesisClass: str(), attackerPersona: str(), victimPersona: str(), target: operationSchema(),
     entityKind: opt(str()), listOperation: opt(operationSchema()), secondaryFkField: opt(str()), worldSeedRefs: opt(arr(str())), hypothesisId: opt(str()),
   }),
-}
+} satisfies Tool
 interface SchemaShape { readonly properties: Readonly<Record<string, unknown>>; readonly required?: readonly string[] }
 const SCHEMA = PROVE_HYPOTHESIS_PI_TOOL.parameters as unknown as SchemaShape
 const ACCEPTED_KEYS: ReadonlySet<string> = new Set(Object.keys(SCHEMA.properties))

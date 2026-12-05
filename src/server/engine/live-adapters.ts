@@ -36,6 +36,8 @@ import { createLiveChoreographySeam, type LiveChoreographySeam } from '../verify
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { persistMatrixTenancyFinding, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { persistConfirmedKernelFinding } from './finding-attribution.ts'
+import { recordWireExchange } from '../verify/exchange-recorder.ts'
+import { createFindingSink, type FindingSink } from '../verify/finding-sink.ts'
 import { loadRuntimeServerActionsFromStorage } from './probing-helpers.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
 import { allowedPersonasForV9Verify, buildCompositeVerifyOptionsFromGrant, extractTargetTenantFromExchange, isCrossTenantOwnerAuthzClass, resolvePersonaCrossTenant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
@@ -426,11 +428,7 @@ function ingestV9RedirectIds(e: V9EgressCtx, res: BrokerExchangeResult, ownerPer
 /** Persist one broker exchange; the engine-visible response carries ONLY broker-redacted body/headers. */
 function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, sent: Pick<BrokerHttpRequest, 'headers' | 'pathAndQuery'>, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
   const { host, run, assignmentId, secrets } = e; e.metrics.probesSent += 1
-  const saved = host.storage.recordExchange({
-    runId: run.id, assignmentId, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
-    personaHandle: res.personaHandle ?? req.principalId ?? null, status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders, body: res.body, durationMs: res.durationMs, secrets,
-    credentialFingerprint: res.principalCredentialFingerprint ?? null, // C10 principal-disjointness: alias-invariant (the persona-salted `credentialFingerprint` stays on custody meta)
-  })
+  const saved = recordWireExchange(host.storage, { run, assignmentId, exchange: res, secrets, requestedPersona: req.principalId })
   host.storage.noteEndpointProbe({ runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status })
   // Host-only kernel trace keeps the raw capture (never model-visible); minting reads it via attachRawCapture.
   const traceBody = raw?.body ?? res.body, traceHeaders = { ...(raw?.headers ?? res.respHeaders) }
@@ -527,8 +525,10 @@ export function createV9KernelVerifier(
     readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore
     readonly choreography?: LiveChoreographySeam // control-choreography live broker + route-catalog K3 witnesses
     readonly nonProbeArms?: ReadonlyMap<string, NonProbeArm>
+    readonly findingSink?: FindingSink // the run's ONE sink + counter
   },
 ): Option7Verifier & VerifyChainPreflightSink {
+  const sink = opts?.findingSink ?? createFindingSink({ storage: host.storage, run, assignment, secrets, coverage, metrics })
   const project = host.storage.project(run.projectId)
   const verifyBackend = makeLocalVerifyBackend(host.backend, project.environment === 'local-lab')
   const targetOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)
@@ -567,8 +567,11 @@ export function createV9KernelVerifier(
       if (out.confirmed && out.receiptRow) {
         const probeEx = recordedExchanges.find(x => x.exchangeId === effectiveTermId)
         const persistDraft: CompiledReplayDraft = draft.replaySpec ? draft : { ...draft, replaySpec: buildMinimalTenancyReplaySpec({ origin: probeEx?.origin ?? draft.terminal.origin, method: probeEx?.method ?? draft.terminal.method, pathAndQuery: probeEx?.pathAndQuery ?? draft.terminal.path, persona: probeEx?.persona ?? draft.hops[draft.hops.length - 1]?.personaId, headers: probeEx?.requestHeaders, body: probeEx?.requestJson ?? probeEx?.requestBody, oracle: targetOracle, reason: out.reason }) }
-        const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft: persistDraft, vulnClass: out.vulnClass, reason: out.reason, script: `// host adjudicator: ${out.oracleId} (${out.operationKey ?? draft.terminal.path})`, receiptRow: out.receiptRow, exchangeIds: out.exchangeIds.length > 0 ? [...out.exchangeIds] : matched.exchangeIds, secrets, coverage, terminalSentHeaders: probeEx?.requestHeaders })
-        metrics.confirmedPersisted += 1; scriptReason = out.reason
+        const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft: persistDraft, secrets, sink,
+          vulnClass: out.vulnClass, reason: out.reason, receiptRow: out.receiptRow, terminalSentHeaders: probeEx?.requestHeaders,
+          script: `// host adjudicator: ${out.oracleId} (${out.operationKey ?? draft.terminal.path})`,
+          exchangeIds: out.exchangeIds.length > 0 ? [...out.exchangeIds] : matched.exchangeIds })
+        scriptReason = out.reason
         return finish(true, out.reason, { findingId, ...out.evidence })
       }
       scriptReason = out.reason; gap = 'v9_kernel_rejected'; missingFact = out.missingFact; kernelVerdict = { reason: out.rejectedBy ?? 'oracle_rejected', rejectedBy: targetOracle }; return null
@@ -616,8 +619,12 @@ export function createV9KernelVerifier(
           if ((proof.verdict.confirmed && (comp || single)) || (adj?.confirmed && adj.receiptRow)) {
             const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : single ? toSingleReceiptRow(single.receipt, single.verification) : adj!.receiptRow!
             const reason = comp?.verification.reason ?? single?.verification.reason ?? adj?.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? adj?.vulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage, terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders, transcript: replayTranscriptExchangesOf(proof) })
-            metrics.confirmedPersisted += 1; scriptReason = reason
+            const findingId = persistConfirmedKernelFinding({
+              storage: host.storage, run, assignment, draft, reason, script, receiptRow, secrets, sink, exchangeIds: matched.exchangeIds,
+              vulnClass: comp?.receipt.terminalVulnClass ?? adj?.vulnClass ?? vulnClass, transcript: replayTranscriptExchangesOf(proof),
+              terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders,
+            })
+            scriptReason = reason
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp), ...(adj ? { adjudicated: adj.trigger } : {}) })
           }
           scriptReason = adj?.reason ?? proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
@@ -688,6 +695,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
+  const findingSink = createFindingSink({ storage: host.storage, run, assignment, secrets, coverage, metrics })
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId), hostRolePremises: IntraTenantRolePremise[] = [], runtimeServerActions = loadRuntimeServerActionsFromStorage(host.storage, run.id)
   let policyLeads: readonly MissingRoleGuardLead[] = [], diskSdlOperations: readonly GraphqlSdlOperation[] = []
   if (v9RepoDir && !host.signal.aborted) {
@@ -703,11 +711,23 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     runId: run.id, allowedOrigins: approvedOrigins, personaLedger, wireCatalog, personas: grant.personas ?? new Map(),
     armOnlyPrincipalIds: scopePolicy.armOnlyPrincipalIds ?? [],
     transport: v9Transport, getRecordedExchanges: () => recordedExchanges, hostRolePremises, kisSink: liveKisSink(host.storage, run.id),
-    persistFinding: input => { const id = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, coverage, ...input }); metrics.confirmedPersisted += 1; return id }, onEvent: (kind, message, detail) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore if closed */ } } })
-  const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, proveHypothesis, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver } })
+    persistFinding: input =>
+      persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, sink: findingSink, ...input }),
+    onEvent: (kind, message, detail) => {
+      try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore if closed */ }
+    } })
+  const baseOracleHandlers = createV9LiveOracleHandlers({
+    host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, proveHypothesis, findingSink,
+    verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'),
+    hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver },
+  })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
-  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises, credentialProvenance, nonProbeArms, choreography: createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop: err => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed' }) })
-  const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => { const p = persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, coverage }); if (p.created) metrics.confirmedPersisted += 1; return p }
+  const isRunStop = (err: unknown) => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed'
+  const choreography = createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop })
+  const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage,
+    { hostMintLedger, hostRolePremises, credentialProvenance, nonProbeArms, findingSink, choreography })
+  const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) =>
+    persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, sink: findingSink })
   const v9Verifier = Object.assign(serializeVerifierByOrigin(rawVerifier, {
     signal: host.signal,
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
@@ -715,7 +735,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9OracleHandlers = mintOracleHandlers.submitVerifyScript ? { ...mintOracleHandlers, submitVerifyScript: withRecordedTranscriptAdjudication(mintOracleHandlers.submitVerifyScript, v9Verifier, recordedExchanges, grant.personas ?? new Map()) } : mintOracleHandlers // empty-transcript `claims_missing` -> HostTranscriptAdjudicator over brokered exchanges
   const v9CorroboratedVerifier = createV9CorroboratedVerifier({
     storage: host.storage, run, assignment, secrets, coverage, inScopeOrigins: approvedOrigins,
-    recordedExchanges, exchangeMeta, repoDir: v9RepoDir, onConfirmed: () => { metrics.confirmedPersisted += 1 },
+    recordedExchanges, exchangeMeta, repoDir: v9RepoDir, onConfirmed: findingId => findingSink.adoptPersisted({ findingId, created: true }),
   })
 
   const onFact = (fact: Option7FactRecord): void => {

@@ -32,7 +32,7 @@ import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import { executeProveBoundary } from './option7-prove-boundary.ts'
 import { executeProveHypothesis, redirectAuthzVerifyChain } from './option7-prove-hypothesis.ts'
-import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, type HostAdjudicatedToolOutcome, type OracleToolAction, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
+import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, type HostAdjudicatedToolOutcome, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
 import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
 import type { AdjudicatorBugClass, ExperimentArm, ExperimentArmRole } from '../verify/adjudicator/transcript-adjudicator.ts'
 import { checkVerifyChainLedgerShortCircuit, formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, recordVerifyChainNonRecoverableReject, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
@@ -163,20 +163,20 @@ function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: strin
 /** Dispatch one structured investigator action to its executor under a fail-safe structured error boundary. */
 export async function executeInvestigatorAction(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: InvestigatorAction): Promise<string> {
   const tool: string = isPlainRecord(action) && typeof action.tool === 'string' ? action.tool : 'unknown'
-  try {
-    if (tool === 'inspect_exchange') return executeInspectExchange(ctx, action as unknown as Readonly<Record<string, unknown>>)
-    if (tool === 'verify_claim') return await executeVerifyClaim(ctx, branchId, asset, action as unknown as Readonly<Record<string, unknown>>)
-    if (tool === 'run_experiment') return await executeRunExperiment(ctx, asset, action as unknown as Readonly<Record<string, unknown>>)
-    if (tool === 'prove_hypothesis') return await executeProveHypothesis({ allowedOrigins: ctx.allowedOrigins,
+  try { // registry-inferred typed variants: `action.tool` guards narrow the union (no dispatch casts)
+    if (action.tool === 'inspect_exchange') return executeInspectExchange(ctx, action)
+    if (action.tool === 'verify_claim') return await executeVerifyClaim(ctx, branchId, asset, action)
+    if (action.tool === 'run_experiment') return await executeRunExperiment(ctx, asset, action)
+    if (action.tool === 'prove_hypothesis') return await executeProveHypothesis({ allowedOrigins: ctx.allowedOrigins,
       personaIds: ctx.deps.principals.map(p => p.id), host: ctx.deps.oracleHandlers?.proveHypothesis ?? null, // C11 proof compiler
       onConfirmed: (res, attacker) => recordHostAdjudicatedFinding(ctx, asset, res, `hypothesis_${res.oracleId}`, attacker),
     }, asset, action)
-    if (tool === 'prove_boundary') return await executeProveBoundary(ctx, asset, action as unknown as Readonly<Record<string, unknown>>, { verify: a => executeVerifyChain(ctx, branchId, asset, a as unknown as VerifyChainActionInput), responseJson: (res, origin) => parseResponseJson(redactResponseBody(res, ctx), res.headers ?? ctx.rawCapture(res)?.headers, origin), isRunStop: err => isRunStopError(ctx, err) })
-    if (tool === 'code_graph') {
-      const denied = sourceBudgetDenied(ctx, tool, asset)
-      if (denied !== null) return denied
-      return await executeOracleToolAction({ allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, ...(ctx.confirmedEndpoints ? { confirmedEndpoints: ctx.confirmedEndpoints } : {}), notes: ctx.notes }, asset, action as unknown as OracleToolAction)
-    }
+    if (action.tool === 'prove_boundary') return await executeProveBoundary(ctx, asset, action, {
+      verify: a => executeVerifyChain(ctx, branchId, asset, { ...a, tool: 'verify_chain' }), isRunStop: err => isRunStopError(ctx, err),
+      responseJson: (res, origin) => parseResponseJson(redactResponseBody(res, ctx), res.headers ?? ctx.rawCapture(res)?.headers, origin) })
+    if (action.tool === 'code_graph') return sourceBudgetDenied(ctx, tool, asset) ?? await executeOracleToolAction({
+      allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, notes: ctx.notes,
+      ...(ctx.confirmedEndpoints ? { confirmedEndpoints: ctx.confirmedEndpoints } : {}) }, asset, action)
     switch (action.tool) {
       case 'http_send': return await executeHttpSend(ctx, asset, action)
       case 'hmac_sign': return executeHmacSign(ctx, action)
@@ -185,14 +185,14 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
       case 'verify_chain': return redirectAuthzVerifyChain(ctx.deps.oracleHandlers?.proveHypothesis, action)
         ?? await executeVerifyChain(ctx, branchId, asset, action) // single-hop authz -> typed use_prove_hypothesis (wired compiler)
       case 'verify_corroborated': return await executeVerifyCorroborated(ctx, asset, action)
-      case 'read_source':
-      case 'grep_source':
-      case 'repo_bash': {
+      case 'read_source': case 'grep_source': case 'repo_bash': {
         const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
         if (repoDir.length === 0 || (action.tool === 'repo_bash' && !ctx.deps.repoBash)) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
         const denied = sourceBudgetDenied(ctx, tool, asset)
         if (denied !== null) return denied
-        if (action.tool === 'repo_bash') return await executeRepoBashTool(ctx.deps.repoBash!, action); const read = (): string => action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action); return ctx.memoSourceTool?.(action.tool, action as unknown as Readonly<Record<string, unknown>>, read) ?? read() // C12 CodeMemo: repeated slices across branches / hunters hit the run memo
+        if (action.tool === 'repo_bash') return await executeRepoBashTool(ctx.deps.repoBash!, action)
+        const read = (): string => action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
+        return ctx.memoSourceTool?.(action.tool, action, read) ?? read() // C12 CodeMemo: repeated slices across branches / hunters hit the run memo
       }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
       default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use an available tool from the tool list.')
@@ -539,9 +539,6 @@ function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraf
   if (mutating) { const boundary = asset.invariants.find(invariant => invariant.kind === 'privilege_boundary'); if (boundary !== undefined) return boundary }
   return asset.invariants[0]!
 }
-type VerifyChainActionInput = Extract<InvestigatorAction, { tool: 'verify_chain' }> & {
-  readonly oracle?: string; readonly mode?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
-}
 
 const findRecordedExchange = (ctx: Option7ToolContext, id: string): BrokerExchangeRecord | undefined => ctx.exchanges.find(ex => ex.exchangeId === id || ctx.resolveHostExchangeId(ex.exchangeId) === id || (ex as { hostExchangeId?: string }).hostExchangeId === id)
 
@@ -602,8 +599,9 @@ function recordDirectOracleStructuralReject(ctx: Option7ToolContext, oracle: Liv
   return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: buildVerifyRecoveryHint(reason, ctx.deps.principals) ?? STRUCTURAL_VERIFY_REJECT_HINT } : { count }
 }
 
-async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, rawAction: Extract<InvestigatorAction, { tool: 'verify_chain' }>): Promise<string> {
-  const action = rawAction as VerifyChainActionInput
+type VerifyChainActionInput = Extract<InvestigatorAction, { tool: 'verify_chain' }>
+async function executeVerifyChain(
+  ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: VerifyChainActionInput): Promise<string> {
   if (action.oracle === 'field_scope_rls' || action.oracle === 'identity_binding' || action.oracle === 'anti_abuse_parity') return executeVerifyClaim(ctx, branchId, asset, { ...action, probeExchangeId: action.terminalExchangeId }) // v11 oracles: typed claim args via verify_claim
   const oracle: LiveTenancyOracleId | undefined = action.oracle === 'tenancy_canary' || action.oracle === 'intra_tenant_rbac_bfla' ? action.oracle : action.oracle === 'capability_lattice' ? 'intra_tenant_rbac_bfla' : undefined
   const mode: LiveTenancyVerifyMode | undefined = action.mode === 'read' || action.mode === 'write' || action.mode === 'delete' ? action.mode : undefined

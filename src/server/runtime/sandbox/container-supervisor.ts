@@ -8,39 +8,60 @@
  *   - Startup orphan Docker reaping (`recoverAll`) that removes live Docker containers, networks,
  *     volumes, and scratch directories *before* clearing SQLite registry rows
  *   - Synchronous signal/exit best-effort reaping (`reapSyncAll`)
+ *
+ * Facade over cohesive `container-supervisor-*.ts` sub-modules: `-contract` (owner labels + types),
+ * `-records` (crash-recovery record files), `-signals` (signal/exit reaping hooks), and the class
+ * chain `-registry` -> `-reaper` -> `ContainerSupervisor` (option resolution, label scans, recovery).
  */
-import { createHash, randomUUID } from 'node:crypto'
-import {
-  chmodSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs'
-import type { Server as TcpServer } from 'node:net'
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
   LAB_LABELS,
   LAB_PATHS,
   LAB_STATE_DIR_ENV,
   runDocker,
   safeRemoveLabTempDir,
-  spawnDockerSync,
   validateLabRunId,
 } from '../../lab-proxy.ts'
-import type { DockerRunner, LabConfig, LabServiceSpec } from '../../lab-proxy.ts'
+import {
+  LAB_OWNER_PID_LABEL,
+  LAB_OWNER_PID_NS_LABEL,
+  LAB_OWNER_START_TIME_LABEL,
+} from './container-supervisor-contract.ts'
+import type {
+  ContainerSupervisorOptions,
+  LabContainerStore,
+  LabReclaimResult,
+  LabRecoveryResult,
+  LabRunRecord,
+  PersistedLabContainerRef,
+} from './container-supervisor-contract.ts'
+import { ContainerSupervisorReaper, isMissingContainerError } from './container-supervisor-reaper.ts'
+import { labRunRecordPath, removeLabRunRecord } from './container-supervisor-records.ts'
 
-export const LAB_OWNER_PID_LABEL = 'dev.kovo.owner-pid'
-export const LAB_OWNER_PID_NS_LABEL = 'dev.kovo.owner-pid-ns'
-export const LAB_OWNER_START_TIME_LABEL = 'dev.kovo.owner-start-time'
-export const LAB_OWNER_SESSION_LABEL = 'dev.kovo.owner-session'
+export {
+  LAB_OWNER_PID_LABEL,
+  LAB_OWNER_PID_NS_LABEL,
+  LAB_OWNER_SESSION_LABEL,
+  LAB_OWNER_START_TIME_LABEL,
+} from './container-supervisor-contract.ts'
+export type {
+  ContainerSupervisorOptions,
+  LabContainerStatus,
+  LabContainerStore,
+  LabReclaimResult,
+  LabRecoveryResult,
+  LabRunRecord,
+  PersistedLabContainerRef,
+  SupervisedTargetHandle,
+  SupervisedTargetState,
+} from './container-supervisor-contract.ts'
+export { labRunRecordPath, removeLabRunRecord, writeLabRunRecord } from './container-supervisor-records.ts'
+export { bindLabSignalHooks } from './container-supervisor-signals.ts'
+export type { LabSignalHookOptions, LabSignalHookTarget } from './container-supervisor-signals.ts'
+
 export const DEFAULT_LAB_FOREIGN_OWNER_TTL_MS = 30 * 60_000
-
-const SUPERVISOR_SESSION_ID = randomUUID()
 
 function readSupervisorPidNamespace(): string | null {
   try {
@@ -73,124 +94,14 @@ function normalizeLabelValue(raw: string | undefined): string | null {
 
 const MAX_RECOVERED_RUNS = 32
 
-export type LabContainerStatus = 'running' | 'orphaned' | 'reclaimed'
-
-/**
- * Narrow structural view of the merged v6 Store lab-container registry.
- */
-export interface LabContainerStore {
-  recordLabContainer(input: {
-    runId: string
-    assignmentId?: string | null
-    containerName: string
-    imageName?: string | null
-    status?: LabContainerStatus
-  }): unknown
-  markLabContainerOrphaned(runId: string, containerName: string): void
-  listLabContainers(runId: string): Array<{ containerName: string; status?: string }>
-  listOrphanedLabContainers?(): Array<{ runId: string; containerName: string; status?: string }>
-}
-
-export interface PersistedLabContainerRef {
-  runId: string
-  containerName: string
-}
-
-export interface LabReclaimResult {
-  removed: number
-  skipped: number
-  mismatched: number
-}
-
-export interface LabRunRecord {
-  version: 1
-  runId: string
-  networkName: string
-  containerNames: string[]
-  containerIds: string[]
-  proxyContainerName?: string
-  volumes: string[]
-  sanitizedRepoDir?: string
-  telemetryDir?: string
-  ownsTelemetryDir?: boolean
-  proxyDir?: string
-  startedAt: number
-  updatedAt: number
-  pid: number
-  pidNs?: string | null
-  pidStartTime?: string | null
-  sessionId?: string
-}
-
-export interface LabRecoveryResult {
-  runId: string
-  containersRemoved: number
-  networksRemoved: number
-  volumesRemoved: number
-  tempDirsRemoved: number
-  recoveredFromRecord: boolean
-}
-
-export interface SupervisedTargetHandle {
-  targetId: string
-  runId: string
-  networkName: string
-  containerName: string
-  containerNames: string[]
-  containerIp: string
-  imageName: string
-  origin: string
-  baseUrls: Record<string, string>
-  hostPort: number
-  internalPort: number
-  healthPath: string
-  sanitizedRepoDir: string
-  seededPersonas: Array<{
-    handle: string
-    roleLabel: string
-    authKind: 'cookie' | 'bearer' | 'header'
-    headerName?: string
-    personaId?: string
-  }>
-  telemetryDir?: string
-  startedAt: number
-  stop: () => Promise<void>
-}
-
-export interface SupervisedTargetState {
-  handle: SupervisedTargetHandle
-  labConfig: LabConfig
-  primaryService: LabServiceSpec
-  builtImages: string[]
-  containerNames: string[]
-  containerIds: string[]
-  volumes: string[]
-  forwarder: TcpServer
-  proxyContainerName: string
-  proxyDir: string
-  ownsTelemetryDir: boolean
-  storage?: LabContainerStore
-}
-
 // ===========================================================================
 // Durable crash-recovery state records
 // ===========================================================================
-
-function labRunRecordFileName(runId: string): string {
-  const slug = runId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96)
-  const digest = createHash('sha256').update(runId).digest('hex').slice(0, 8)
-  return `${slug}-${digest}.json`
-}
 
 /** Directory holding crash-recovery records; owner-only, never inside the repo. */
 export function labStateDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env[LAB_STATE_DIR_ENV]?.trim()
   return configured && isAbsolute(configured) ? configured : join(tmpdir(), 'kovo-lab-state')
-}
-
-export function labRunRecordPath(stateDir: string, runId: string): string {
-  validateLabRunId(runId)
-  return join(stateDir, labRunRecordFileName(runId))
 }
 
 export function readLabRunRecord(stateDir: string, runId: string): LabRunRecord | null {
@@ -223,95 +134,6 @@ export function readLabRunRecord(stateDir: string, runId: string): LabRunRecord 
   }
 }
 
-export function writeLabRunRecord(stateDir: string, record: LabRunRecord): void {
-  validateLabRunId(record.runId)
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
-  chmodSync(stateDir, 0o700)
-  const target = labRunRecordPath(stateDir, record.runId)
-  const tmpPath = join(stateDir, `.${basename(target)}.${randomUUID()}.tmp`)
-  writeFileSync(tmpPath, `${JSON.stringify({ ...record, version: 1, updatedAt: Date.now() }, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  })
-  try {
-    renameSync(tmpPath, target)
-  } catch (err) {
-    try { unlinkSync(tmpPath) } catch { /* ignore */ }
-    throw err
-  }
-}
-
-export function removeLabRunRecord(stateDir: string, runId: string): void {
-  try {
-    unlinkSync(labRunRecordPath(stateDir, runId))
-  } catch {
-    // Idempotent: no record is a success.
-  }
-}
-
-// ===========================================================================
-// Signal / crash reaping
-// ===========================================================================
-
-const ACTIVE_SUPERVISORS = new Set<ContainerSupervisor>()
-let supervisorSignalHooksInstalled = false
-
-export interface LabSignalHookTarget {
-  once(event: 'exit', listener: () => void): unknown
-  prependOnceListener(event: 'SIGINT' | 'SIGTERM' | 'SIGHUP', listener: () => void): unknown
-  listenerCount(event: 'SIGINT' | 'SIGTERM' | 'SIGHUP'): number
-  removeListener(event: 'exit' | 'SIGINT' | 'SIGTERM' | 'SIGHUP', listener: () => void): unknown
-}
-
-export interface LabSignalHookOptions {
-  reap?: () => void
-  reraise?: (signal: 'SIGINT' | 'SIGTERM' | 'SIGHUP') => void
-  target?: LabSignalHookTarget
-}
-
-export function bindLabSignalHooks(options: LabSignalHookOptions = {}): { dispose(): void } {
-  const reap = options.reap ?? (() => {
-    for (const supervisor of ACTIVE_SUPERVISORS) supervisor.reapSyncAll()
-  })
-  const reraise = options.reraise ?? ((signal: 'SIGINT' | 'SIGTERM' | 'SIGHUP') => {
-    try {
-      process.kill(process.pid, signal)
-    } catch {
-      // Ignore: the process is already exiting.
-    }
-  })
-  const target = options.target ?? process
-  const signalHandlers: Array<['SIGINT' | 'SIGTERM' | 'SIGHUP', () => void]> = []
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
-    const handler = () => {
-      reap()
-      // Only re-deliver the signal when no sibling graceful-shutdown listener remains registered
-      // (so HTTP server, SQLite WAL, and worker-backend cleanup handlers are never preempted).
-      if (target.listenerCount(signal) === 0) {
-        reraise(signal)
-      }
-    }
-    signalHandlers.push([signal, handler])
-    target.prependOnceListener(signal, handler)
-  }
-  const onExit = () => reap()
-  target.once('exit', onExit)
-  return {
-    dispose() {
-      for (const [signal, handler] of signalHandlers) {
-        target.removeListener(signal, handler)
-      }
-      target.removeListener('exit', onExit)
-    },
-  }
-}
-
-function installSupervisorSignalHooks(): void {
-  if (supervisorSignalHooksInstalled) return
-  supervisorSignalHooksInstalled = true
-  bindLabSignalHooks()
-}
-
 function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -323,116 +145,28 @@ function defaultIsPidAlive(pid: number): boolean {
   }
 }
 
-function isMissingContainerError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err)
-  return /no such container|no such object|not found/i.test(msg)
-}
-
 // ===========================================================================
 // ContainerSupervisor
 // ===========================================================================
 
-export interface ContainerSupervisorOptions {
-  /** Where crash-recovery records live. Defaults to KOVO_LAB_STATE_DIR or <tmp>/kovo-lab-state. */
-  stateDir?: string
-  /** Injectable Docker CLI runner (tests use a deterministic fake). */
-  docker?: DockerRunner
-  env?: NodeJS.ProcessEnv
-  /** Owner process PID written to container labels and used to detect stale crash leftovers. */
-  ownerPid?: number
-  /** Owner Linux PID namespace (`pid:[...]`) for cross-namespace orphan safety. */
-  ownerPidNs?: string | null
-  /** Owner process start ticks (`/proc/<pid>/stat` field 22) to detect PID reuse. */
-  ownerStartTime?: string | null
-  /** Optional PID liveness predicate for deterministic unit testing. */
-  isPidAlive?: (pid: number) => boolean
-  /** Optional start-ticks reader for deterministic PID-reuse testing. */
-  readPidStartTime?: (pid: number) => string | null
-  /** TTL before a foreign-namespace lab container may be swept as abandoned (default 30 min). */
-  foreignOwnerTtlMs?: number
-}
-
-export class ContainerSupervisor {
-  readonly docker: DockerRunner
-  readonly stateDir: string
-  readonly env: NodeJS.ProcessEnv
-  readonly ownerPid: number
-  readonly ownerPidNs: string | null
-  readonly ownerStartTime: string | null
+export class ContainerSupervisor extends ContainerSupervisorReaper {
   private readonly isPidAliveFn: (pid: number) => boolean
   private readonly readPidStartTimeFn: (pid: number) => string | null
   private readonly foreignOwnerTtlMs: number
-  private readonly active = new Map<string, SupervisedTargetState>()
-  private readonly inFlightBootIds = new Set<string>()
-  private startupRecoveryInFlight: Promise<LabRecoveryResult[]> | null = null
 
   constructor(options: ContainerSupervisorOptions = {}) {
-    this.docker = options.docker ?? runDocker
-    this.env = options.env ?? process.env
-    this.stateDir = options.stateDir ?? labStateDir(this.env)
-    this.ownerPid = options.ownerPid ?? process.pid
-    this.ownerPidNs = options.ownerPidNs !== undefined ? options.ownerPidNs : readSupervisorPidNamespace()
-    this.ownerStartTime = options.ownerStartTime !== undefined ? options.ownerStartTime : readSupervisorStartTicks('self')
+    const env = options.env ?? process.env
+    super({
+      docker: options.docker ?? runDocker,
+      env,
+      stateDir: options.stateDir ?? labStateDir(env),
+      ownerPid: options.ownerPid ?? process.pid,
+      ownerPidNs: options.ownerPidNs !== undefined ? options.ownerPidNs : readSupervisorPidNamespace(),
+      ownerStartTime: options.ownerStartTime !== undefined ? options.ownerStartTime : readSupervisorStartTicks('self'),
+    })
     this.isPidAliveFn = options.isPidAlive ?? defaultIsPidAlive
     this.readPidStartTimeFn = options.readPidStartTime ?? readSupervisorStartTicks
     this.foreignOwnerTtlMs = Math.max(0, options.foreignOwnerTtlMs ?? DEFAULT_LAB_FOREIGN_OWNER_TTL_MS)
-  }
-
-  ownerExtraLabels(): Record<string, string> {
-    return {
-      [LAB_OWNER_PID_LABEL]: String(this.ownerPid),
-      ...(this.ownerPidNs ? { [LAB_OWNER_PID_NS_LABEL]: this.ownerPidNs } : {}),
-      ...(this.ownerStartTime ? { [LAB_OWNER_START_TIME_LABEL]: this.ownerStartTime } : {}),
-      [LAB_OWNER_SESSION_LABEL]: SUPERVISOR_SESSION_ID,
-    }
-  }
-
-  hasActiveRun(runId: string): boolean {
-    return this.active.has(runId)
-  }
-
-  markBooting(runId: string): void {
-    validateLabRunId(runId)
-    this.inFlightBootIds.add(runId)
-  }
-
-  clearBooting(runId: string): void {
-    this.inFlightBootIds.delete(runId)
-  }
-
-  isBooting(runId: string): boolean {
-    return this.inFlightBootIds.has(runId)
-  }
-
-  getActiveRun(runId: string): SupervisedTargetState | undefined {
-    return this.active.get(runId)
-  }
-
-  listActiveRuns(): SupervisedTargetState[] {
-    return [...this.active.values()]
-  }
-
-  registerActiveRun(runId: string, state: SupervisedTargetState): void {
-    installSupervisorSignalHooks()
-    ACTIVE_SUPERVISORS.add(this)
-    this.inFlightBootIds.delete(runId)
-    this.active.set(runId, state)
-    this.persistState(runId)
-  }
-
-  deleteActiveRun(runId: string): SupervisedTargetState | undefined {
-    const state = this.active.get(runId)
-    this.active.delete(runId)
-    return state
-  }
-
-  async tryDocker(args: string[], signal?: AbortSignal): Promise<boolean> {
-    try {
-      await this.docker(args, signal ?? AbortSignal.timeout(10_000))
-      return true
-    } catch {
-      return false
-    }
   }
 
   async listByLabel(kind: 'container' | 'network' | 'volume', runId: string): Promise<string[]> {
@@ -446,70 +180,6 @@ export class ContainerSupervisor {
       return out.trim().split(/\s+/).filter(Boolean).slice(0, 64)
     } catch {
       return []
-    }
-  }
-
-  private recordFor(runId: string, state: SupervisedTargetState): LabRunRecord {
-    return {
-      version: 1,
-      runId,
-      networkName: state.handle.networkName,
-      containerNames: [...state.containerNames],
-      containerIds: [...state.containerIds],
-      proxyContainerName: state.proxyContainerName,
-      volumes: [...state.volumes],
-      sanitizedRepoDir: state.handle.sanitizedRepoDir,
-      ...(state.handle.telemetryDir ? { telemetryDir: state.handle.telemetryDir } : {}),
-      ownsTelemetryDir: state.ownsTelemetryDir,
-      proxyDir: state.proxyDir,
-      startedAt: state.handle.startedAt,
-      updatedAt: Date.now(),
-      pid: this.ownerPid,
-      pidNs: this.ownerPidNs,
-      pidStartTime: this.ownerStartTime,
-      sessionId: SUPERVISOR_SESSION_ID,
-    }
-  }
-
-  /**
-   * Persist crash-recovery state. When a SQLite `LabContainerStore` is attached, `lab_containers`
-   * rows plus Docker labels are the durable authority, so we avoid duplicating JSON files.
-   */
-  persistState(runId: string): void {
-    const state = this.active.get(runId)
-    if (!state || state.storage) return
-    try {
-      writeLabRunRecord(this.stateDir, this.recordFor(runId, state))
-    } catch {
-      // Persistence is best-effort: label-based reaping still covers a crash.
-    }
-  }
-
-  recordContainerRow(
-    storage: LabContainerStore | undefined,
-    runId: string,
-    containerName: string,
-    imageName: string,
-    status: LabContainerStatus,
-  ): void {
-    if (!storage) return
-    try {
-      storage.recordLabContainer({ runId, containerName, imageName, status })
-    } catch {
-      // Registry persistence is advisory: label-based reaping still covers a missing row.
-    }
-  }
-
-  markContainerOrphaned(
-    storage: LabContainerStore | undefined,
-    runId: string,
-    containerName: string,
-  ): void {
-    if (!storage) return
-    try {
-      storage.markLabContainerOrphaned(runId, containerName)
-    } catch {
-      // Best-effort: the durable label/recovery record remains the source of truth.
     }
   }
 
@@ -535,62 +205,6 @@ export class ContainerSupervisor {
       }
     } catch {
       // Best-effort: a stale row is reclaimed on the next restart.
-    }
-  }
-
-  /**
-   * Remove a Docker container and delete its SQLite registry row ONLY when removal actually
-   * succeeded (or `inspect` explicitly reports the container no longer exists). If removal fails
-   * and Docker cannot confirm absence, keep the row marked `'orphaned'` for `recoverAll()`.
-   */
-  async removeContainerAndRow(
-    storage: LabContainerStore | undefined,
-    runId: string,
-    containerName: string,
-  ): Promise<boolean> {
-    const removed = await this.tryDocker(['container', 'rm', '--force', containerName], AbortSignal.timeout(10_000))
-    if (removed) {
-      this.deleteContainerRow(storage, runId, containerName)
-      return true
-    }
-    try {
-      await this.docker(['inspect', '-f', '{{.Id}}', containerName], AbortSignal.timeout(5_000))
-      // Container still exists in Docker: keep row marked orphaned so recoverAll() can reap it later.
-      this.markContainerOrphaned(storage, runId, containerName)
-      return false
-    } catch (err) {
-      if (isMissingContainerError(err)) {
-        this.deleteContainerRow(storage, runId, containerName)
-      } else {
-        // Docker daemon unreachable or transient error: never drop the tracked row silently.
-        this.markContainerOrphaned(storage, runId, containerName)
-      }
-      return false
-    }
-  }
-
-  async cleanupDockerArtifacts(params: {
-    volumes?: readonly string[]
-    images?: readonly string[]
-    networkName?: string
-  }): Promise<void> {
-    for (const vol of params.volumes ?? []) {
-      await this.docker(['volume', 'rm', '--force', vol], AbortSignal.timeout(5_000)).catch(() => undefined)
-    }
-    for (const img of params.images ?? []) {
-      await this.docker(['image', 'rm', '--force', img], AbortSignal.timeout(5_000)).catch(() => undefined)
-    }
-    if (params.networkName) {
-      await this.docker(['network', 'rm', params.networkName], AbortSignal.timeout(5_000)).catch(() => undefined)
-    }
-  }
-
-  async sweepOrphanContainersForRun(runId: string): Promise<void> {
-    const ids = await this.listByLabel('container', runId)
-    if (ids.length === 0) return
-    const batchRemoved = await this.tryDocker(['container', 'rm', '--force', ...ids], AbortSignal.timeout(10_000))
-    if (!batchRemoved && ids.length > 1) {
-      await Promise.all(ids.map(id => this.tryDocker(['container', 'rm', '--force', id], AbortSignal.timeout(5_000))))
     }
   }
 
@@ -727,60 +341,6 @@ export class ContainerSupervisor {
 
     removeLabRunRecord(this.stateDir, runId)
     return result
-  }
-
-  private collectStoreOrphanRunIds(storage: LabContainerStore | undefined): string[] {
-    if (!storage) return []
-    const runIds = new Set<string>()
-    const addValid = (raw: unknown) => {
-      if (typeof raw === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(raw)) {
-        runIds.add(raw)
-      }
-    }
-    try {
-      if (typeof storage.listOrphanedLabContainers === 'function') {
-        for (const row of storage.listOrphanedLabContainers()) {
-          addValid(row.runId)
-        }
-      }
-      const extended = storage as unknown as {
-        rows?: Map<string, { runId: string; status?: string }>
-        client?: { prepare: (sql: string) => { all: (...params: unknown[]) => Array<{ run_id?: string }> } }
-      }
-      if (extended.client) {
-        const rows = extended.client
-          .prepare("SELECT DISTINCT run_id FROM lab_containers WHERE status IN ('orphaned', 'running')")
-          .all()
-        for (const row of rows) {
-          addValid(row.run_id)
-        }
-      } else if (extended.rows instanceof Map) {
-        for (const row of extended.rows.values()) {
-          if (!row.status || row.status === 'orphaned' || row.status === 'running') {
-            addValid(row.runId)
-          }
-        }
-      }
-    } catch {
-      // Best-effort store scan.
-    }
-    return [...runIds]
-  }
-
-  /**
-   * Idempotent startup recovery hook for server initialization. Coalesces concurrent boot calls
-   * so Docker + SQLite orphan reaping runs cleanly without racing itself or mid-boot runs.
-   */
-  ensureStartupRecovery(
-    storage?: LabContainerStore,
-    options: { includeLiveOwners?: boolean; persistedContainers?: ReadonlyArray<PersistedLabContainerRef> } = {},
-  ): Promise<LabRecoveryResult[]> {
-    if (!this.startupRecoveryInFlight) {
-      this.startupRecoveryInFlight = this.recoverAll(storage, options).finally(() => {
-        this.startupRecoveryInFlight = null
-      })
-    }
-    return this.startupRecoveryInFlight
   }
 
   /**
@@ -954,64 +514,6 @@ export class ContainerSupervisor {
       results.push(await this.recover(runId, storage, extraContainersByRun.get(runId)))
     }
     return results
-  }
-
-  /**
-   * Synchronous best-effort reaping used from SIGINT/SIGTERM/exit handlers where async cleanup
-   * cannot run.
-   */
-  reapSyncAll(): void {
-    for (const [runId, state] of this.active.entries()) {
-      for (const name of [state.proxyContainerName, ...state.containerNames]) {
-        if (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)) spawnDockerSync(['container', 'rm', '--force', name])
-      }
-      for (const id of state.containerIds) {
-        if (/^[a-f0-9]{12,64}$/.test(id)) spawnDockerSync(['container', 'rm', '--force', id])
-      }
-      for (const listed of spawnDockerSync(['ps', '-aq', '--filter', `label=${LAB_LABELS.run}=${runId}`])
-        .trim().split(/\s+/).filter(Boolean)) {
-        spawnDockerSync(['container', 'rm', '--force', listed])
-      }
-      spawnDockerSync(['network', 'rm', state.handle.networkName])
-      for (const volume of state.volumes) spawnDockerSync(['volume', 'rm', '--force', volume])
-      safeRemoveLabTempDir(state.handle.sanitizedRepoDir, [LAB_PATHS.repoPrefix])
-      safeRemoveLabTempDir(state.proxyDir, [LAB_PATHS.proxyPrefix])
-      if (state.ownsTelemetryDir) safeRemoveLabTempDir(state.handle.telemetryDir)
-      removeLabRunRecord(this.stateDir, runId)
-    }
-    this.active.clear()
-  }
-
-  async stopRun(runId: string): Promise<void> {
-    const state = this.active.get(runId)
-    if (!state) {
-      removeLabRunRecord(this.stateDir, runId)
-      return
-    }
-    this.active.delete(runId)
-
-    await new Promise<void>(res => state.forwarder.close(() => res())).catch(() => undefined)
-    await Promise.all([
-      this.removeContainerAndRow(state.storage, runId, state.proxyContainerName),
-      ...state.containerNames.map(cname => this.removeContainerAndRow(state.storage, runId, cname)),
-    ])
-    await this.sweepOrphanContainersForRun(runId)
-    await this.cleanupDockerArtifacts({
-      volumes: state.volumes,
-      images: state.builtImages,
-      networkName: state.handle.networkName,
-    })
-    safeRemoveLabTempDir(state.handle.sanitizedRepoDir, [LAB_PATHS.repoPrefix])
-    safeRemoveLabTempDir(state.proxyDir, [LAB_PATHS.proxyPrefix])
-    if (state.ownsTelemetryDir && state.handle.telemetryDir) {
-      safeRemoveLabTempDir(state.handle.telemetryDir)
-    }
-    removeLabRunRecord(this.stateDir, runId)
-  }
-
-  async stopAll(): Promise<void> {
-    const ids = [...this.active.keys()]
-    await Promise.all(ids.map(id => this.stopRun(id)))
   }
 }
 

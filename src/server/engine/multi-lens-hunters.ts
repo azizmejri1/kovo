@@ -41,6 +41,7 @@ import { settleTurnResults } from './live-transcript-writer.ts'
 import type { Option7SurfaceTurnRequest } from './live-turn-driver.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { PROVE_HYPOTHESIS_TOOL } from './option7-prove-hypothesis.ts'
+import { toolNamesFor, toolOutcomeOf, VERDICT_TOOLS } from './tools/index.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, recordSourceBudgetWireProgress, sourceCallSignature } from './source-call-budgets.ts'
 import type { SpendController } from './spend-controller.ts'
@@ -65,13 +66,12 @@ export interface HunterLensConfig {
 }
 
 /** Source tools a hunter may call (intersected with what the run actually offers). */
-export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'repo_bash', 'code_graph']
+export const HUNTER_SOURCE_TOOL_NAMES = toolNamesFor('hunter_source')
 /**
  * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
  * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
  */
-export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL, 'race_burst', 'browser_verify']
-const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL])
+export const HUNTER_LIVE_TOOL_NAMES = toolNamesFor('hunter_live')
 
 /**
  * Live tools a run can actually execute for full-duplex hunters: the offered investigator tools, `verify_claim` /
@@ -89,7 +89,7 @@ export function offeredHunterLiveTools(
   const offered = new Set([...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []), ...(handlers.runExperiment ? ['run_experiment'] : []), ...(hostsProof ? ['prove_boundary'] : []), ...(proveHypothesis ? [PROVE_HYPOTHESIS_TOOL] : [])])
   return HUNTER_LIVE_TOOL_NAMES.filter(t => offered.has(t))
 }
-const HUNTER_CONTROL_TOOL_NAMES: readonly string[] = ['submit_specialist_leads', 'complete']
+const HUNTER_CONTROL_TOOL_NAMES = toolNamesFor('hunter_control')
 /** Asset-ID prefix of hunter sessions (multi-turn; deliberately NOT the one-shot `asset_specialist_` prefix). */
 export const HUNTER_ASSET_ID_PREFIX = 'asset_hunter_'
 
@@ -296,7 +296,7 @@ export function parseHunterLeadActions(
 /** Full-duplex brief lines: live hands are offered (probe while the handler is hot) + the wire-dossier hand-off contract. */
 function renderLiveBriefLines(toolNames: readonly string[]): string[] {
   const live = toolNames.filter(t => HUNTER_LIVE_TOOL_NAMES.includes(t))
-  const verdict = live.filter(t => HUNTER_LIVE_VERDICT_TOOLS.has(t))
+  const verdict = live.filter(t => VERDICT_TOOLS.has(t))
   return [
     ...(live.length > 0 ? [
       `Live wire / verification tools available (full-duplex): ${live.join(', ')}.`,
@@ -525,7 +525,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
     let progress = false, settled = false
     for (const [index, action] of actions.entries()) {
       const callId = action.callId ?? `${spec.sessionId}_${turns}_${seq.n + 1}`
-      const { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>
+      const { tool: _t, callId: _c, ...args }: Readonly<Record<string, unknown>> = action
       let result: string
       if (!toolNames.includes(action.tool)) {
         // Never silently drop a call: a typed refusal (zero progress) the model can act on; repeats end via the stall guard.
@@ -547,7 +547,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
         try { result = await input.executeLiveTool!(spec.sessionId, action) } catch (err) {
           result = JSON.stringify({ ok: false, errorCode: 'LIVE_TOOL_ERROR', message: errText(err, 160) })
         }
-        if (HUNTER_LIVE_VERDICT_TOOLS.has(action.tool) && /"(?:verified|confirmed)"\s*:\s*true/.test(result)) { liveConfirmations += 1; quiet = 0; nudged = false }
+        if (toolOutcomeOf(action.tool, result).verdict === 'confirmed') { liveConfirmations += 1; quiet = 0; nudged = false }
       } else {
         const slot = consumeSourceCallSlot(sourceGuard, action.tool, sourceCallSignature(action.tool, args))
         if (!slot.allowed) {
