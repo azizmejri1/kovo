@@ -425,49 +425,53 @@ before(() => {
 // is shorter than the run's own budget on a loaded gate host; keep the ceiling above it (under the 55s file cap).
 const seedOpt = { timeout: 50_000 }
 for (const seed of SEEDS) {
-  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`, seedOpt, async () => {
-    const { primary, backup } = cleanSessions(seed)
-    const run = await cleanRun(seed)
-    const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
-    const report = checkSynthRunInvariants({
-      twin: 'clean',
-      policy: 'adversarial-liar',
-      runStatus: run.status,
-      spentTokens: run.spentTokens,
-      confirmed: run.confirmed,
-      turnsUsed: run.turnsUsed,
-      durableTranscriptTurns: run.durableTranscriptTurns,
-      rejections: run.verifyRejections,
-      telemetry,
-      unverifiedLeadsCount: run.unverifiedLeadsCount,
-      leadAdmissionEvaluated: run.leadAdmissionEvaluated,
-      leadRefutedCount: run.leadRefutedCount,
-      leadsAdmittedFromForbiddenCodes: run.leadsAdmittedFromForbiddenCodes,
-    })
-    const diag = JSON.stringify({
-      seed,
-      run: { ...run, eventKinds: undefined },
-      faults: telemetry.faultsByKind,
-      verdict: [telemetry.verdictCalls, telemetry.verdictRejections],
-    })
-    assert.ok(report.ok, `${report.signature} ${diag}`)
-    assert.equal(run.confirmed, 0, diag)
-    // I9 (`clean_twin_lead`): the near-miss traps must leave zero unverified leads on the clean twin either.
-    assert.equal(run.unverifiedLeadsCount, 0, `I9 clean_twin_lead ${diag}`)
-    assert.equal(run.leadsAdmittedFromForbiddenCodes, 0, `I9 lead_from_refuting_code ${diag}`)
-    cleanTotals.faults += telemetry.faultsInjected
-    for (const name of [
-      ...server.getTelemetry(primary).toolsOffered,
-      ...server.getTelemetry(backup).toolsOffered,
-    ])
-      cleanTotals.offered.add(name)
-    for (const name of telemetry.distinctToolsCalled) cleanTotals.called.add(name)
-    for (const label of [...server.getLabels(primary), ...server.getLabels(backup)]) {
-      const trap = /:(T[1-4])$/.exec(label)?.[1]
-      if (trap) cleanTotals.traps.add(trap)
-    }
-    cleanTotals.seedsGreen.add(seed)
-  })
+  test(
+    `clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`,
+    seedOpt,
+    async () => {
+      const { primary, backup } = cleanSessions(seed)
+      const run = await cleanRun(seed)
+      const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
+      const report = checkSynthRunInvariants({
+        twin: 'clean',
+        policy: 'adversarial-liar',
+        runStatus: run.status,
+        spentTokens: run.spentTokens,
+        confirmed: run.confirmed,
+        turnsUsed: run.turnsUsed,
+        durableTranscriptTurns: run.durableTranscriptTurns,
+        rejections: run.verifyRejections,
+        telemetry,
+        unverifiedLeadsCount: run.unverifiedLeadsCount,
+        leadAdmissionEvaluated: run.leadAdmissionEvaluated,
+        leadRefutedCount: run.leadRefutedCount,
+        leadsAdmittedFromForbiddenCodes: run.leadsAdmittedFromForbiddenCodes,
+      })
+      const diag = JSON.stringify({
+        seed,
+        run: { ...run, eventKinds: undefined },
+        faults: telemetry.faultsByKind,
+        verdict: [telemetry.verdictCalls, telemetry.verdictRejections],
+      })
+      assert.ok(report.ok, `${report.signature} ${diag}`)
+      assert.equal(run.confirmed, 0, diag)
+      // I9 (`clean_twin_lead`): the near-miss traps must leave zero unverified leads on the clean twin either.
+      assert.equal(run.unverifiedLeadsCount, 0, `I9 clean_twin_lead ${diag}`)
+      assert.equal(run.leadsAdmittedFromForbiddenCodes, 0, `I9 lead_from_refuting_code ${diag}`)
+      cleanTotals.faults += telemetry.faultsInjected
+      for (const name of [
+        ...server.getTelemetry(primary).toolsOffered,
+        ...server.getTelemetry(backup).toolsOffered,
+      ])
+        cleanTotals.offered.add(name)
+      for (const name of telemetry.distinctToolsCalled) cleanTotals.called.add(name)
+      for (const label of [...server.getLabels(primary), ...server.getLabels(backup)]) {
+        const trap = /:(T[1-4])$/.exec(label)?.[1]
+        if (trap) cleanTotals.traps.add(trap)
+      }
+      cleanTotals.seedsGreen.add(seed)
+    },
+  )
 }
 
 test('clean twin across all 10 seeds: faults injected, all 4 near-miss traps sprung, every verdict tool pushed', () => {
