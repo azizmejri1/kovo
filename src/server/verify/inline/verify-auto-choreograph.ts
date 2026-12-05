@@ -13,7 +13,6 @@ import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, Missi
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
 import { isCleanEmptyQueryGet, mintHostTenancyCanary, orderByEntityFitness, walkJsonBfs } from './live-tenancy-baseline-helpers.ts'
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
-import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
 import {
   basePathOf, buildPersonaRoleContext, ChoreographStepUnsent, decodeFact, findCrossTenantVictim, findSameTenantPeers,
   isAnonHandle, isNamedTenant, lookupPersona, mergePathAndQuery, norm, parentPathOf, rankOf,
@@ -706,7 +705,9 @@ export interface LiveChoreographySeamParams {
   readonly transport: LiveChoreographTransport; readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]
   readonly routes?: readonly LiveChoreographRoute[]; readonly isRunStop: (err: unknown) => boolean
 }
-export interface LiveChoreographyArgs { readonly sendAsPersona: ChoreographSendAsPersona; readonly privilegedWitnessCandidates: readonly ExperimentArm[]; readonly probeBoundary: (spec: ProbeBoundarySpec) => Promise<ProbeBoundaryOverSenderResult> }
+export interface LiveChoreographyArgs {
+  readonly sendAsPersona: ChoreographSendAsPersona; readonly privilegedWitnessCandidates: readonly ExperimentArm[]
+}
 export interface LiveChoreographySeam { argsFor(terminalExchangeId: string, origin: string, oracleId: string, terminalPath?: string): LiveChoreographyArgs | null }
 
 const PRIVILEGED_SURFACE_RE = /(?:^|[/._-])(?:admin|settings|billing|members?|roles?|permissions?|audit|invites?|team|manage|security|api[-_]?keys?|webhooks?)(?:$|[/._-])/i
@@ -737,7 +738,7 @@ export function createLiveChoreographySeam(params: LiveChoreographySeamParams): 
   return {
     argsFor(terminalExchangeId, origin, oracleId, terminalPath) {
       const key = `${terminalExchangeId}|${oracleId}`; if (done.has(key)) return null; done.add(key)
-      return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath), probeBoundary: spec => probeBoundaryOverSender(spec, sendAsPersona, err => !(err instanceof ChoreographStepUnsent)) }
+      return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath) }
     },
   }
 }

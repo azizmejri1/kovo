@@ -403,7 +403,18 @@ class Option7Engine implements Option7ToolContext {
   /** Source tools carry no per-asset quota: the identical-call stall guard runs before dispatch (`runBranchLoop` / hunters). */
   consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } { return { allowed: true, used: this.activityFor(assetId).sourceBudget.totalCalls, limit: Number.MAX_SAFE_INTEGER } }
 
-  private hunterLiveToolNames(): string[] { const h = this.deps.oracleHandlers; return offeredHunterLiveTools(this.activeToolNames, { verifyClaim: !!h?.submitVerifyScript?.verifyClaim, runExperiment: !!h?.runExperimentPlan, proveHypothesis: Boolean(h?.proveHypothesis) }) } // C3-P1 S5 full-duplex hunter live tools this run can execute (verify_claim / run_experiment / prove_hypothesis only with their host handlers; prove_boundary with its verdict hosts)
+  /**
+   * C3-P1 S5 full-duplex hunter live tools this run can execute
+   * (verify_claim / run_experiment / prove_hypothesis only with their host handlers).
+   */
+  private hunterLiveToolNames(): string[] {
+    const h = this.deps.oracleHandlers
+    const handlers = {
+      verifyClaim: !!h?.submitVerifyScript?.verifyClaim, runExperiment: !!h?.runExperimentPlan,
+      proveHypothesis: Boolean(h?.proveHypothesis),
+    }
+    return offeredHunterLiveTools(this.activeToolNames, handlers)
+  }
   /** Dispatch one hunter call host-side: repo-jailed source tools under the identical-call stall guard, or (`live`) wire / verdict tools with the same executors, tool-mix + verdict accounting as an investigator branch. */
   private async executeHunterTool(sessionId: string, action: InvestigatorAction, live = false): Promise<string> {
     if (!(live ? this.hunterLiveToolNames().includes(action.tool) : SOURCE_CALL_TOOLS.has(action.tool) && this.activeToolNames.includes(action.tool))) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })

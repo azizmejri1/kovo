@@ -456,7 +456,7 @@ export async function escalateStuckLead(input: ProofSynthesisInput): Promise<Pro
     }
 
     // expand: false => the reasoning model sees EXACTLY the two tools this loop executes (never the proof-host companions
-    // `prove_boundary` / `run_experiment` / `prove_hypothesis`, whose calls this synthesizer would silently drop).
+    // `run_experiment` / `prove_hypothesis`, whose calls this synthesizer would silently drop).
     const turnRequest: Option7SurfaceTurnRequest = {
       asset: input.asset,
       branchId: `tier2_synth_${input.lead.id}`,

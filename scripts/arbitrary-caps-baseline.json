@@ -234,7 +234,6 @@
     "src/server/verify/inline/live-tenancy-baseline-helpers.ts": { "ARBITRARY-SLICE": 1, "COUNT-CAP-CONST": 1 },
     "src/server/verify/inline/matrix-tenancy-corroborator.ts": { "ARBITRARY-SLICE": 2 },
     "src/server/verify/inline/modern-saas-corroborator.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 1 },
-    "src/server/verify/inline/probe-boundary-macro.ts": { "COUNT-CAP-CONST": 4 },
     "src/server/verify/inline/verify-auto-choreograph.ts": { "ARBITRARY-SLICE": 1, "COUNT-CAP-CONST": 1 },
     "src/server/verify/policy-loader.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/verify/rpc/verify-rpc.ts": { "ARBITRARY-SLICE": 9, "COUNT-CAP-CONST": 3 },

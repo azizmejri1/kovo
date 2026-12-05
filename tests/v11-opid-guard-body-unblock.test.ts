@@ -7,7 +7,7 @@
  *  3. `grep_source` reaches backend packages even when 1,000+ frontend files sort alphabetically earlier.
  *  4. Body-inspected guards: a vacuous `canActivate() { return true }` on an `*AdminGuard` is not a restriction; dead
  *     `if (false)` denies and checks after an unconditional `return` are not enforcement.
- *  5. `prove_boundary` is offered to hunters and counted as a verdict tool; choreography failures never refute a lead.
+ *  5. the retired dual `prove_boundary` macro stays gone (prove_hypothesis is the one boundary path); choreography failures never refute a lead.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -25,6 +25,7 @@ import { loadCodeAuditHypothesesFromStorage, type V9Option7StorageSeam } from '.
 import { LeadMarket, MAX_INCONCLUSIVE_LEAD_ATTEMPTS, renderOriginRouteDirectory } from '../src/server/engine/lead-market.ts'
 import { buildHunterAsset, HUNTER_LIVE_TOOL_NAMES, offeredHunterLiveTools, renderHunterRouteLines } from '../src/server/engine/multi-lens-hunters.ts'
 import { VERDICT_TOOLS } from '../src/server/engine/option7-coordinator.ts'
+import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { executeGrepSource } from '../src/server/engine/source-tools.ts'
 import { isChoreographyFailure } from '../src/server/engine/specialist-auditors.ts'
@@ -250,11 +251,12 @@ test('maskDeadCode is line-preserving and leaves guarded exits (unbraced if / ca
   assert.ok(!masked.includes('ForbiddenException') && !masked.includes('verify'))
 })
 
-test('prove_boundary is a hunter live tool and an Option 7 verdict tool', () => {
-  assert.ok(HUNTER_LIVE_TOOL_NAMES.includes('prove_boundary'))
-  assert.ok(VERDICT_TOOLS.has('prove_boundary'))
-  assert.ok(offeredHunterLiveTools(['http_send', 'verify_chain']).includes('prove_boundary'))
-  assert.ok(!offeredHunterLiveTools(['http_send']).includes('prove_boundary'), 'never offered without its verdict host')
+test('retired dual prove_boundary macro is never declared, offered, or counted as a verdict tool', () => {
+  assert.ok(!HUNTER_LIVE_TOOL_NAMES.includes('prove_boundary'))
+  assert.ok(!VERDICT_TOOLS.has('prove_boundary'))
+  assert.ok(!OPTION7_PI_TOOLS.some(t => t.name === 'prove_boundary'))
+  assert.ok(!offeredHunterLiveTools(['http_send', 'verify_chain'], { proveHypothesis: true }).includes('prove_boundary'))
+  assert.ok(offeredHunterLiveTools(['http_send', 'verify_chain'], { proveHypothesis: true }).includes('prove_hypothesis'), 'prove_hypothesis is the one boundary path')
 })
 
 test('choreography / setup failures leave a lead inconclusive (bounded re-queue), never refuted', () => {

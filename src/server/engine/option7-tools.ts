@@ -30,7 +30,6 @@ import { buildDuplicateKeyJsonBody } from './duplicate-key-json.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
-import { executeProveBoundary } from './option7-prove-boundary.ts'
 import { executeProveHypothesis, redirectAuthzVerifyChain } from './option7-prove-hypothesis.ts'
 import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, type HostAdjudicatedToolOutcome, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
 import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
@@ -170,9 +169,6 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
       personaIds: ctx.deps.principals.map(p => p.id), host: ctx.deps.oracleHandlers?.proveHypothesis ?? null, // C11 proof compiler
       onConfirmed: (res, attacker) => recordHostAdjudicatedFinding(ctx, asset, res, `hypothesis_${res.oracleId}`, attacker),
     }, asset, action)
-    if (action.tool === 'prove_boundary') return await executeProveBoundary(ctx, asset, action, {
-      verify: a => executeVerifyChain(ctx, branchId, asset, { ...a, tool: 'verify_chain' }), isRunStop: err => isRunStopError(ctx, err),
-      responseJson: (res, origin) => parseResponseJson(redactResponseBody(res, ctx), res.headers ?? ctx.rawCapture(res)?.headers, origin) })
     if (action.tool === 'code_graph') return sourceBudgetDenied(ctx, tool, asset) ?? await executeOracleToolAction({
       allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, notes: ctx.notes,
       ...(ctx.confirmedEndpoints ? { confirmedEndpoints: ctx.confirmedEndpoints } : {}) }, asset, action)

@@ -1665,7 +1665,7 @@ test('Check 11: C11 — end-to-end prove_hypothesis exposure: live-turn-driver t
   assert.deepEqual(option7ActiveTools([]), [], 'empty tool turns offer no schemas')
   const perTurn = [['http_send', 'verify_chain'], ['http_send', 'submit_verify_script'], proofTurn].map(t => option7ActiveTools(t).map(x => x.name).filter(n => !['http_send', 'mint_canary', 'complete'].includes(n)).sort())
   for (const s of perTurn) assert.deepEqual(s, perTurn[0], 'static surface: proof tools never churn between turns')
-  const proofSurface = [...proofTurn, 'inspect_exchange', 'verify_claim', 'prove_boundary', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
+  const proofSurface = [...proofTurn, 'inspect_exchange', 'verify_claim', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
   assert.deepEqual(
     option7ActiveTools(proofTurn).map(t => t.name), OPTION7_PI_TOOLS.filter(t => proofSurface.includes(t.name)).map(t => t.name),
     'static surface = requested tools + every proof companion + prove_hypothesis',

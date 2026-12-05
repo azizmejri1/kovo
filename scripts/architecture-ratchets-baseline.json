@@ -194,7 +194,6 @@
     "src/server/engine/next-action-hydrate.ts": 3,
     "src/server/engine/option7-coordinator.ts": 28,
     "src/server/engine/option7-helpers.ts": 6,
-    "src/server/engine/option7-prove-boundary.ts": 3,
     "src/server/engine/option7-prove-hypothesis.ts": 7,
     "src/server/engine/option7-tools.ts": 70,
     "src/server/engine/oracle-tool-handlers.ts": 12,

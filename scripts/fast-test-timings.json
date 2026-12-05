@@ -289,7 +289,6 @@
   "tests/program-graph-module-split.test.ts": 100,
   "tests/prop-multirun-isolation.test.ts": 3200,
   "tests/proposer-sandbox-dialect-transform.test.ts": 600,
-  "tests/prove-boundary-tool.test.ts": 1700,
   "tests/prove-hypothesis-compiler.test.ts": 300,
   "tests/prove-hypothesis-live-wiring.test.ts": 300,
   "tests/prove-hypothesis-tool-surface.test.ts": 500,
@@ -662,7 +661,7 @@
   "tests/workflow-synthesizer.test.ts": 100,
   "tests/world-builder-wall-clock-cap.test.ts": 1500,
   "tests/world-graph-planner.test.ts": 200,
-  "tests/worldseed-cache-and-boundary-macro.test.ts": 400,
+  "tests/world-seed-cache.test.ts": 400,
   "tests/worldstate-personas-wiring.test.ts": 700
  }
 }

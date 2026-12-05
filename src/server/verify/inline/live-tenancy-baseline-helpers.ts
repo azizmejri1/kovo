@@ -147,7 +147,7 @@ export function isCleanEmptyQueryGet(ex: {
 }
 
 // ---- Host-sealed seed canaries (v11 host canary seeding & binding, C11 scoped proof ledger) --------------------------
-// Host seeders (Stage 0.5 World Builder, matrix-sweep victim seeding, prove_boundary) mint `kovo_tc_<32hex>` tokens whose
+// Host seeders (Stage 0.5 World Builder, matrix-sweep victim seeding) mint `kovo_tc_<32hex>` tokens whose
 // INTENDED owning principal + purpose (+ optional `runId` scope) are sealed INTO the token: 16 hex nonce + 16 hex
 // HMAC-SHA256 tag under a per-process host key. There is NO process-global intent registry: binding re-derives custody
 // from the token alone, so nothing leaks across runs (a `runId`-scoped token never binds under another run) and nothing
