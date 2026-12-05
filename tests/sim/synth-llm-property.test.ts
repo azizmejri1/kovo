@@ -353,7 +353,8 @@ function startCleanRuns(): Map<number, Promise<SynthExecutionResult>> {
     // A failed batch rejects every seed still pending (already-resolved seeds keep their result).
     batch.then(
       () => {
-        for (const one of settle) one.reject(new Error('clean-twin batch finished without this seed'))
+        for (const one of settle)
+          one.reject(new Error('clean-twin batch finished without this seed'))
       },
       (error: unknown) => {
         for (const one of settle) one.reject(error)

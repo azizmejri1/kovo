@@ -292,7 +292,10 @@ export async function* streamSynthExecutionBatch(
         return url
       }
       try {
-        done.push({ index: i, result: await runSynthExecution({ ...rest, server: { baseUrlFor } }) })
+        done.push({
+          index: i,
+          result: await runSynthExecution({ ...rest, server: { baseUrlFor } }),
+        })
       } catch (error) {
         failure ??= { error }
       }
@@ -302,7 +305,7 @@ export async function* streamSynthExecutionBatch(
   const lanes = Promise.all(
     Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, lane),
   )
-  for (let yielded = 0; yielded < jobs.length; ) {
+  for (let yielded = 0; yielded < jobs.length;) {
     if (failure) throw failure.error
     const item = done.shift()
     if (item) {
