@@ -10,24 +10,41 @@
  */
 import { classifyNextActionResponse, extractNextActionHeader } from '../../core/http/next-flight.ts'
 import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView } from '../operation-ir.ts'
-import { headerCI, isRecord, outcomeFromHttpStatus, slotsFromRecord, valueTypeOf } from './rest.ts'
+import {
+  assignArgs, headerCI, isRecord, outcomeFromHttpStatus, parseMultipartFields, setArg, slotsFromRecord, valueTypeOf,
+} from './rest.ts'
 
 const MAX_ACTION_ARGS = 32
+/** Action ids are opaque URL-safe tokens (Next.js emits 40-42 hex chars); spaces, commas, quotes, CR/LF are rejected. */
+const ACTION_ID_RE = /^[0-9a-z_-]{1,128}$/i
+const NO_JS_ACTION_FIELD_RE = /^\$ACTION_ID_([0-9a-f]{8,128})$/i
 
-/** Decode a Server Action request; `null` unless exactly one non-empty `Next-Action` value is present. */
+/**
+ * Decode a Server Action request: an unambiguous, well-formed `Next-Action` header, or a no-JS progressive-enhancement
+ * multipart form post carrying exactly one `$ACTION_ID_<hex>` field. `null` otherwise (absent, conflicting, malformed).
+ */
 export function decodeNextActionRequest(req: ProtocolRequestView): CodecRequestMatch | null {
-  const actionId = extractNextActionHeader(req.headers)
-  if (actionId === null) return null
+  const fields = parseMultipartFields(req)
+  const formIds = new Set((fields ?? []).map(([k]) => NO_JS_ACTION_FIELD_RE.exec(k)?.[1]?.toLowerCase()).filter(Boolean))
+  const header = extractNextActionHeader(req.headers)
+  const actionId = header ?? (!Object.keys(req.headers).some(k => k.trim().toLowerCase() === 'next-action') && formIds.size === 1 ? [...formIds][0]! : null)
+  if (actionId === null || !ACTION_ID_RE.test(actionId)) return null
   const args: Record<string, unknown> = {}
   const argSlots: ArgSlot[] = []
   if (Array.isArray(req.bodyJson)) {
     req.bodyJson.slice(0, MAX_ACTION_ARGS).forEach((v, i) => {
-      args[`$${i}`] = v
+      setArg(args, `$${i}`, v)
       argSlots.push({ name: `$${i}`, location: 'body', valueType: valueTypeOf(v) })
     })
   } else if (isRecord(req.bodyJson)) {
-    Object.assign(args, req.bodyJson)
+    assignArgs(args, req.bodyJson)
     argSlots.push(...slotsFromRecord(req.bodyJson, 'body'))
+  } else if (fields) {
+    for (const [k, v] of fields) {
+      if (Object.hasOwn(args, k)) continue
+      setArg(args, k, v)
+      argSlots.push({ name: k, location: 'body', valueType: 'string' })
+    }
   }
   return { opId: `next-action:${actionId.toLowerCase()}`, isReadOperation: false, args, argSlots }
 }

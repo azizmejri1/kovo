@@ -881,6 +881,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/boundary+header+impact+jsonpath': `
     mk-c5k-verify-claims-dup-header-proto-jsonpath-fp`,
   'claims/boundary+impact': `
+    r305-codec-rest-2xx-denial-message-echo-fp
     anon-control-authz-fp arch-w4a1-floor-replay-demotion-fp bfla-in-policy-fp cross-tenant-bola-public-fp
     d1-disclosure-owner-as-probe-lower-role-denied-opus-fp derived-capability-entitled-collection-read-fp derived-capability-same-path-404-peer-fp
     r3-11-claude-bypass-review-fp r3-12-accumulator-anon401-fp r3-16-claude-bypass-review-fp r3-16-custody-cross-binding-fp r3-16-regex-literal-fp
@@ -914,6 +915,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'terminal_impact/terminal_class_unmapped': `
     r3-13-claude-bypass-review-fp`,
   'terminal_impact/terminal_impact_unproven': `
+    r305-codec-jsonrpc-anon-dup-id-public-veto-fp
     c8-fp-r305-graphql-session-expired-peer-control-not-forbidden
     a3-policy-judge-no-repo-neon-fp account-alias-409-precondition-sibling-fp account-alias-same-tenant-peer-control-borrow-fp
     agent-script-composite-rejected-single-hop-fallback-fp arch-kernel-race-v8-opus-bypass-fp arch-w4b1-kernel-registry-fp

@@ -22,9 +22,12 @@ import {
   decodeGraphqlRequest, decodeGraphqlResponse, graphqlOverlapSets, graphqlResponseHasTypedTargetDenial,
   inspectGraphqlRequestView, parseGraphqlOperationSelection, type GraphqlSlotInfo, type GraphqlSlotSelection,
 } from './codecs/graphql.ts'
-import { decodeJsonRpcRequest, decodeJsonRpcResponse, decodeWsRequest, decodeWsResponse, isWebSocketRequest } from './codecs/jsonrpc-ws.ts'
+import { decodeJsonRpcRequest, decodeJsonRpcResponse, decodeWsRequest, decodeWsResponse, isWebSocketRequest, rpcIdKey } from './codecs/jsonrpc-ws.ts'
 import { decodeNextActionRequest, decodeNextActionResponse } from './codecs/next-action.ts'
-import { decodeRestRequest, decodeRestResponse, headerCI, isRecord, isSubstantive, parseJsonLoose } from './codecs/rest.ts'
+import {
+  decodeFormFields, decodeRestRequest, decodeRestResponse, hasMediaType, headerCI, isOversizedJsonText, isRecord, isSubstantive, parseJsonLoose,
+  parseMultipartFields, setArg,
+} from './codecs/rest.ts'
 import { decodeTrpcRequest, decodeTrpcResponse } from './codecs/trpc.ts'
 export type { GraphqlSlotInfo, GraphqlSlotSelection }
 
@@ -51,6 +54,8 @@ export interface DecodedRequest {
   readonly isReadOperation: boolean
   readonly isBatch?: boolean
   readonly subOperations?: string[]
+  /** JSON-RPC per-call id keys in request order (`''` = notification) for id-based batch response correlation. */
+  readonly rpcIds?: readonly string[]
   readonly args: Record<string, unknown>
   readonly argSlots: ArgSlot[]
 }
@@ -88,6 +93,8 @@ export interface ProtocolRequestView {
   readonly query: Readonly<Record<string, string>>
   readonly headers: Readonly<Record<string, string>>
   readonly hasDuplicateQueryKey?: boolean
+  /** JSON-looking body over the parse bound: decoded as an explicit `#oversized_body` operation, never a silent REST fallback. */
+  readonly oversizedBody?: boolean
   readonly bodyText?: string
   readonly bodyJson?: unknown
 }
@@ -105,6 +112,7 @@ export interface CodecRequestMatch {
   readonly isReadOperation: boolean
   readonly isBatch?: boolean
   readonly subOperations?: string[]
+  readonly rpcIds?: readonly string[]
   readonly args: Record<string, unknown>
   readonly argSlots: ArgSlot[]
   readonly method?: string
@@ -114,6 +122,7 @@ export interface CodecRequestMatch {
 export type CodecResponseDecode = Omit<DecodedResponse, 'transport'>
 
 const ABSOLUTE_URL_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
+const OVERSIZED_OP_ID = 'oversized_body'
 
 function normalizeOrigin(origin: string | undefined): string {
   let o = (origin ?? '').trim().toLowerCase()
@@ -121,9 +130,14 @@ function normalizeOrigin(origin: string | undefined): string {
   return o
 }
 
+/** Lowercased header bag; case-variant duplicates with differing values are comma-joined (RFC 9110), never last-wins. */
 function lowerHeaders(headers: Readonly<Record<string, string>> | undefined): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(headers ?? {})) if (typeof v === 'string') out[k.trim().toLowerCase()] = v
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (typeof v !== 'string') continue
+    const lk = k.trim().toLowerCase(), prev = hasOwn.call(out, lk) ? out[lk] : undefined
+    setArg(out, lk, prev === undefined || prev.trim() === v.trim() ? v : `${prev}, ${v}`)
+  }
   return out
 }
 
@@ -132,18 +146,19 @@ function toRequestView(req: ProtocolRequestInput): ProtocolRequestView {
   const qIdx = rawPath.indexOf('?'), query: Record<string, string> = {}
   let dup = false
   if (qIdx >= 0) {
-    for (const [k, v] of new URLSearchParams(rawPath.slice(qIdx + 1).split('#')[0])) { if (hasOwn.call(query, k)) dup = true; query[k] = v }
+    for (const [k, v] of new URLSearchParams(rawPath.slice(qIdx + 1).split('#')[0])) { if (hasOwn.call(query, k)) dup = true; setArg(query, k, v) }
   }
   for (const [k, v] of Object.entries(req.query ?? {})) {
     if (typeof v !== 'string') continue
     if (hasOwn.call(query, k) && query[k] !== v) dup = true
-    query[k] = v
+    setArg(query, k, v)
   }
   const bodyText = typeof req.body === 'string' ? req.body : undefined
   const bodyJson = req.body !== undefined && req.body !== null && typeof req.body !== 'string' ? req.body : parseJsonLoose(bodyText)
   return {
     origin: normalizeOrigin(req.origin), method: (req.method ?? 'GET').trim().toUpperCase() || 'GET', pathTemplate: normalizePathTemplate(rawPath),
     query, headers: lowerHeaders(req.headers), ...(dup ? { hasDuplicateQueryKey: true } : {}),
+    ...(bodyJson === undefined && isOversizedJsonText(bodyText) ? { oversizedBody: true } : {}),
     ...(bodyText !== undefined ? { bodyText } : {}), ...(bodyJson !== undefined ? { bodyJson } : {}),
   }
 }
@@ -155,6 +170,7 @@ function toResponseView(res: ProtocolResponseInput): ProtocolResponseView {
 
 /** Canonical string form (origin excluded): REST/tRPC `METHOD /path`, every multiplexed transport `METHOD /path#<opId>`. */
 export function formatOperationKey(key: OperationKey): string {
+  if (key.opId === OVERSIZED_OP_ID) return `${key.method} ${key.pathTemplate}#${key.opId}`
   return key.transport === 'rest' || key.transport === 'trpc' ? `${key.method} ${key.pathTemplate}` : `${key.method} ${key.pathTemplate}#${key.opId}`
 }
 
@@ -162,6 +178,7 @@ function matchTransport(view: ProtocolRequestView): { transport: ProtocolTranspo
   const nextAction = decodeNextActionRequest(view)
   if (nextAction) return { transport: 'next-action', match: nextAction }
   if (isWebSocketRequest(view)) return { transport: 'ws', match: decodeWsRequest(view) }
+  if (view.oversizedBody) return { transport: 'rest', match: { opId: OVERSIZED_OP_ID, isReadOperation: false, args: {}, argSlots: [] } }
   const trpc = decodeTrpcRequest(view)
   if (trpc) return { transport: 'trpc', match: trpc }
   const graphql = decodeGraphqlRequest(view)
@@ -179,7 +196,7 @@ export function decodeProtocolRequest(req: ProtocolRequestInput): DecodedRequest
   return {
     transport, opId: match.opId, operationKey: formatOperationKey(key), key, isReadOperation: match.isReadOperation,
     ...(match.isBatch ? { isBatch: true } : {}), ...(match.subOperations ? { subOperations: [...match.subOperations] } : {}),
-    args: match.args, argSlots: match.argSlots,
+    ...(match.rpcIds ? { rpcIds: [...match.rpcIds] } : {}), args: match.args, argSlots: match.argSlots,
   }
 }
 
@@ -198,10 +215,11 @@ export function decodeProtocolResponse(req: ProtocolRequestInput | DecodedReques
   switch (decoded.transport) {
     case 'graphql': body = decodeGraphqlResponse(view); break
     case 'trpc': body = decodeTrpcResponse(view, decoded.isBatch === true); break
-    case 'jsonrpc': body = decodeJsonRpcResponse(view); break
+    case 'jsonrpc': body = decodeJsonRpcResponse(view, decoded); break
     case 'ws': body = decodeWsResponse(view); break
     case 'next-action': {
-      const headers = isDecodedRequest(req) ? { 'next-action': decoded.opId.slice('next-action:'.length) } : lowerHeaders(req.headers)
+      // The decoded action id is authoritative (header or no-JS `$ACTION_ID_` form field) for the Flight classifier.
+      const headers = { ...(isDecodedRequest(req) ? {} : lowerHeaders(req.headers)), 'next-action': decoded.opId.slice('next-action:'.length) }
       body = decodeNextActionResponse({ origin: decoded.key.origin, method: decoded.key.method, pathTemplate: decoded.key.pathTemplate, query: {}, headers }, view)
       break
     }
@@ -232,17 +250,26 @@ function trpcPrefix(pathTemplate: string): string {
   return idx >= 0 ? `/${segs.slice(0, idx + 1).join('/')}` : pathTemplate
 }
 
-function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubstantive: boolean): Set<string> {
+function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubstantive: boolean, creditAmbiguous: boolean): Set<string> {
   const ops = dReq.subOperations ?? [dReq.opId]
   const items = Array.isArray(resJson) ? resJson : [resJson]
   const out = new Set<string>()
+  // JSON-RPC batch replies may arrive in any order and omit notifications: correlate by `id`, never by array index. An id
+  // repeated in the request or reply is ambiguous: the anon side credits every candidate (fail-closed veto), the probe none.
+  const ids = dReq.transport === 'jsonrpc' && dReq.isBatch ? dReq.rpcIds ?? [] : undefined
   for (let i = 0; i < ops.length; i += 1) {
-    const it = i < items.length && isRecord(items[i]) ? items[i] as Record<string, unknown> : undefined
-    const hasErr = it !== undefined && it.error !== undefined && it.error !== null
-    const dataVal = dReq.transport === 'trpc'
-      ? (it && isRecord(it.result) ? (isRecord(it.result.data) && 'json' in it.result.data ? it.result.data.json : it.result.data) : undefined)
-      : (it ? it.result : undefined)
-    if (!hasErr && (!requireSubstantive || isSubstantive(dataVal))) out.add(ops[i]!)
+    const id = ids?.[i]
+    const cands = ids ? (id ? items.filter(x => rpcIdKey(x) === id) : []) : [items[i]]
+    if (ids && !creditAmbiguous && (cands.length > 1 || ids.indexOf(id!) !== ids.lastIndexOf(id!))) continue
+    const hasData = (raw: unknown): boolean => {
+      const it = isRecord(raw) ? raw : undefined
+      const hasErr = it !== undefined && it.error !== undefined && it.error !== null
+      const dataVal = dReq.transport === 'trpc'
+        ? (it && isRecord(it.result) ? (isRecord(it.result.data) && 'json' in it.result.data ? it.result.data.json : it.result.data) : undefined)
+        : (it ? it.result : undefined)
+      return !hasErr && (!requireSubstantive || isSubstantive(dataVal))
+    }
+    if (cands.some(hasData)) out.add(ops[i]!)
   }
   return out
 }
@@ -280,8 +307,8 @@ export function protocolOperationsOverlapForPublicVeto(
   } else if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) {
     return false
   }
-  const aOps = batchSubOpsWithData(anonReq, anonResView.json, true)
-  const pDataOps = batchSubOpsWithData(probeReq, probeResView.json, true)
+  const aOps = batchSubOpsWithData(anonReq, anonResView.json, true, true)
+  const pDataOps = batchSubOpsWithData(probeReq, probeResView.json, true, false)
   const pOps = pDataOps.size > 0 ? pDataOps : new Set(probeReq.subOperations ?? [probeReq.opId])
   for (const op of pOps) if (aOps.has(op)) return true
   return false
@@ -377,7 +404,7 @@ function rawGqlEnvs(v: ProtocolRequestView): unknown[] | null {
   const hasB = v.bodyJson !== undefined || Boolean(typeof v.bodyText === 'string' && v.bodyText.trim())
   const qEnv = () => typeof v.query.query === 'string' || typeof v.query.extensions === 'string' ? [v.query] : []
   if (v.method === 'GET') return hasB ? null : qEnv()
-  if (headerCI(v.headers, 'content-type').toLowerCase().includes('application/graphql') && typeof v.bodyText === 'string' && v.bodyText.trim()) {
+  if (hasMediaType(v.headers, 'application/graphql') && typeof v.bodyText === 'string' && v.bodyText.trim()) {
     return hasOwn.call(v.query, 'query') ? null : [{ ...v.query, query: v.bodyText }]
   }
   if (!hasB) return qEnv()
@@ -393,7 +420,9 @@ export function decodeRequestArgsMeta(
     || (hasB && headerCI(v.headers, 'content-encoding').length > 0)) return ret(false)
   if (decoded.transport === 'rest') {
     if (!hasB || isRecord(v.bodyJson)) return ret(true)
-    if (typeof req.body === 'string' && headerCI(v.headers, 'content-type').toLowerCase().includes('application/x-www-form-urlencoded')) {
+    if (typeof req.body === 'string' && hasMediaType(v.headers, 'application/x-www-form-urlencoded')) {
+      // A form key repeated in the body (or shadowing a query arg) is ambiguous: flag it instead of picking one value.
+      if (decodeFormFields(raw, v.query).dup) return ret(false)
       const s = raw.split('&').filter(Boolean); return ret(s.length > 0 && s.every(x => x.includes('=') && !BAD_PERCENT_RE.test(x)))
     }
     return ret(false)
@@ -434,7 +463,7 @@ export function decodeRequestArgsMeta(
     if (hasOwn.call(v.query, 'input')) return ret(false)
     return ret(!hasB || (v.bodyJson !== undefined && (!decoded.isBatch || okBatch(v.bodyJson))))
   }
-  if (decoded.transport === 'next-action') return ret(!hasB || v.bodyJson !== undefined)
+  if (decoded.transport === 'next-action') return ret(!hasB || v.bodyJson !== undefined || parseMultipartFields(v) !== null)
   if (decoded.transport === 'jsonrpc') {
     if (Object.keys(v.query).length || (hasB && v.bodyJson === undefined)) return ret(false)
     const calls = Array.isArray(v.bodyJson) ? v.bodyJson : [v.bodyJson]
