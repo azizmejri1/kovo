@@ -34,7 +34,7 @@ import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-sup
 import type { CrownJewelAsset } from './asset-triage.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
 import { judgeLiveKernelConfirm, liveClaimOpId, liveKisSink, type LiveConfirmVetoSeam, type LiveKernelConfirmInput } from './live-confirm-veto.ts'
-import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
+import { brokerExchangeRowInput, claimProbeExchangeId, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayStepRoles, replayTranscriptExchangesOf, roleTaggedClaimSteps, type ReplayTranscriptExchange } from './finding-narrative.ts'
 import type { V9LiveMetrics, LiveRunGraph } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import type { ProveHypothesisHost } from './option7-prove-hypothesis.ts'
@@ -147,12 +147,9 @@ function buildScriptProofReplaySpec(input: {
     ? input.transcript.slice(0, 8)
     : [{ origin: input.origin, method: input.method, pathAndQuery: input.pathAndQuery, status: 200, personaHandle: null, sessionRole: null }]
   const paired = baseList.length >= 2 ? baseList : [baseList[0]!, baseList[0]!]
-  const hasExplicitControl = paired.some(ex => ex.sessionRole === 'control')
-  const hasExplicitProbe = paired.some(ex => ex.sessionRole !== 'control')
+  const roles = replayStepRoles(paired)
   const steps = paired.map((ex, idx) => {
-    const role: 'control' | 'probe' = hasExplicitControl && hasExplicitProbe
-      ? (ex.sessionRole === 'control' ? 'control' : 'probe')
-      : (idx === 0 ? 'control' : 'probe')
+    const role = roles[idx]!
     const pHandle = typeof ex.personaHandle === 'string' ? ex.personaHandle.trim() : ''
     const validPersona = pHandle && pHandle.toLowerCase() !== 'anon' && pHandle.toLowerCase() !== 'anonymous' && VALID_PERSONA_HANDLE_RE.test(pHandle) ? pHandle : undefined
     return {
@@ -374,7 +371,6 @@ function buildLiveExperimentTransport(deps: {
   })
 }
 const EXPERIMENT_CONTROL_ROLES: ReadonlySet<string> = new Set(['anon_control', 'denied_control', 'privileged_control', 'before_readback', 'after_readback', 'attacker_baseline'])
-const toHostStep = (ex: RecordedRequestExchange, probeId: string | undefined): ReplayTranscriptExchange => ({ exchangeId: ex.exchangeId, origin: ex.origin, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status, personaHandle: ex.persona ?? null, sessionRole: ex.exchangeId === probeId ? 'probe' : 'control' })
 /** `run_experiment` runner + `verify_claim` adjudicator sharing ONE host choreography seam (same live broker sender, same v11 env gate). */
 function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTransport>[0] & { readonly hostMintLedger?: HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore | null }) {
   const brokerFor = buildLiveExperimentTransport(deps), personas = deps.grant.personas ?? new Map(), credentialProvenance = deps.credentialProvenance ?? null
@@ -388,8 +384,10 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
         kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
         ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
       const all = [...recorded, ...choreoRecorded], cited = all.filter(ex => out.exchangeIds.includes(ex.exchangeId))
-      const probeId = out.receiptRow ? cited.findLast(ex => ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
-      return { out, hostSteps: cited.map(ex => toHostStep(ex, probeId)), recorded: all }
+      const hostSteps = roleTaggedClaimSteps(cited, {
+        probeExchangeId: claimProbeExchangeId(claim), targetPathAndQuery: out.receiptRow?.receipt.target.pathAndQuery ?? null,
+      })
+      return { out, hostSteps, recorded: all }
     },
   }
 }
