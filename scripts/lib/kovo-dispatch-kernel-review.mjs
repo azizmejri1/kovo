@@ -13,7 +13,7 @@
 
 import { spawnSync as nodeSpawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { ensureKovoTmpEnv, resolveKovoTmpDir } from './kovo-tmpdir.mjs'
 import { join } from 'node:path'
 
 export const KERNEL_MANIFEST_REL = 'scripts/kernel-manifest.json'
@@ -141,7 +141,7 @@ const tail = r =>
 function ensureWorktree(job, { repoRoot, env, spawnSync, exists }) {
   if (job.localWorktree && exists(job.localWorktree)) return true
   const args = ['scripts/wt-new.sh', '--reuse', job.branch, job.localWorktree, job.baseSha]
-  return spawnSync('bash', args, { cwd: repoRoot, env, encoding: 'utf8' }).status === 0
+  return spawnSync('bash', args, { cwd: repoRoot, env: ensureKovoTmpEnv(env), encoding: 'utf8' }).status === 0
 }
 
 /**
@@ -173,7 +173,7 @@ export function runKernelReviewChain(job, deps) {
   }
   if (!ensureWorktree(job, { repoRoot, env, spawnSync, exists }))
     return fail('worktree re-attach failed')
-  const tmp = mkdtempSync(join(tmpdir(), 'kovo-kernel-review-'))
+  const tmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-kernel-review-'))
   try {
     const promptFile = join(tmp, 'review.md')
     writeFileSync(
@@ -184,7 +184,7 @@ export function runKernelReviewChain(job, deps) {
     say(
       `[kovo-dispatch] KERNEL_REVIEW_START job=${job.stream} files=${kernelFiles.length} model=${KERNEL_REVIEW_MODEL}`,
     )
-    const opts = { cwd: repoRoot, env, encoding: 'utf8', maxBuffer: 64 << 20 }
+    const opts = { cwd: repoRoot, env: ensureKovoTmpEnv(env), encoding: 'utf8', maxBuffer: 64 << 20 }
     const rev = spawnSync(
       process.execPath,
       buildReviewerArgv({ worktree: job.localWorktree, promptFile }),

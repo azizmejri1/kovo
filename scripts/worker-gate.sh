@@ -63,6 +63,13 @@
 # A branch must not be handed off unless this exits 0.
 set -uo pipefail
 
+# Scratch (GATE_LOG_DIR, tsx /tmp/tsx-*, test mkdtemp dirs) lives on $HOME, never the inode-capped /tmp
+# tmpfs (parallel worktree/test runs exhausted its 1M inodes -> ENOSPC). Mirrors scripts/lib/kovo-tmpdir.mjs.
+KOVO_TMPDIR="${KOVO_TMPDIR:-$HOME/.cache/kovo/tmp}"
+mkdir -p "$KOVO_TMPDIR" || { echo "worker-gate: cannot create KOVO_TMPDIR=$KOVO_TMPDIR" >&2; exit 2; }
+TMPDIR="$KOVO_TMPDIR"
+export KOVO_TMPDIR TMPDIR
+
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 FULL=0
 FORCE_FULL_SCOPE="${KOVO_GATE_FULL:-0}"
@@ -707,7 +714,7 @@ if (( PREFLIGHT == 1 )); then
   echo "preflight=1 (static + trailer + tsc + unwired only; fast suites and vite build skipped; NOT a merge gate)"
 fi
 
-GATE_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-worker-gate-XXXXXX")"
+GATE_LOG_DIR="$(mktemp -d "${TMPDIR}/kovo-worker-gate-XXXXXX")"
 
 # Every background check runs in its OWN process group (`set -m` while forking) so fail-fast can
 # kill a whole subtree (run-fast-tests.sh -> node --test -> suites) with one `kill -- -<pgid>`.
