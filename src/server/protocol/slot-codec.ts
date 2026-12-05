@@ -26,30 +26,12 @@ import {
   scanGraphqlInlineLiteralSpans,
 } from './slot-codec-graphql.ts'
 import {
-  buildHeaderSlots,
-  buildJsonRpcBody,
-  buildJsonSubtree,
-  buildMultipartBody,
-  buildTrpcPayloadNode,
-  decodeMultipartFraming,
-  decodeTrpcFraming,
-  detectJsonRpcFormat,
-  detectTrpcFormat,
-  extractMultipartBoundary,
-  getJsonAtPath,
-  isImmutableProtocolControlSlot,
-  isMutableHeaderSlot,
-  isPlainObj,
-  normalizeHeaderNameSet,
-  occurrenceSlotPath,
-  parseJsonSafe,
-  patchMultipartFraming,
-  patchQueryEntry,
-  projectBatchToEnvelopeInput,
-  registerGroup,
-  registerLeaf,
-  serializeMultipartEnvelope,
-  setJsonAtPath,
+  buildHeaderSlots, buildJsonRpcBody, buildJsonSubtree, buildMultipartBody, buildTrpcPayloadNode, cloneJsonTree,
+  decodeMultipartFraming, decodeTrpcFraming, detectJsonRpcFormat, detectTrpcFormat, extractMultipartBoundary,
+  getJsonAtPath, isImmutableProtocolControlSlot, isMutableHeaderSlot, isPlainObj, MAX_SLOT_BODY_BYTES,
+  normalizeHeaderNameSet, normalizeSlotPath, occurrenceSlotPath, parseJsonSafe, patchMultipartFraming, patchQueryEntry,
+  projectBatchToEnvelopeInput, registerGroup, registerLeaf, serializeMultipartEnvelope, writeJsonSlot,
+  type JsonSlotWriteMode,
 } from './slot-codec-framings.ts'
 
 export type WireEnvelopeFormat =
@@ -186,6 +168,8 @@ export interface WireFramingState {
   }
   readonly allowHeaderNames?: ReadonlySet<string>
   readonly credentialHeaders?: ReadonlySet<string>
+  /** Caller transport hint (`trpc` / `jsonrpc` / ...) carried across re-decodes. */
+  readonly transport?: string
   readonly targets: ReadonlyMap<string, SlotTarget>
 }
 
@@ -213,6 +197,7 @@ export type FramingInput = Omit<WireFramingState, 'targets'>
 
 const LEADING_METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/.*)$/i
 const PARAM_TOKEN_RE = /^(?::([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|\[(?:\.\.\.)?([A-Za-z_][A-Za-z0-9_]*)\])$/
+const ABSOLUTE_URL_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
 
 function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string | undefined {
   const target = name.toLowerCase()
@@ -234,20 +219,15 @@ function stripLeadingMethod(template: string): string {
   return m ? m[1]!.trim() : (t || '/')
 }
 
-function parseRawKvList(raw: string, formMode: boolean): RawKeyValueEntry[] {
+/** Raw `k=v&...` entries; values decode with WHATWG `+`-as-space while `rawKey`/`rawValue` stay verbatim (GetPut). */
+function parseRawKvList(raw: string, plusAsSpace: boolean): RawKeyValueEntry[] {
   if (!raw) return []
   return raw.split('&').map(part => {
     const eq = part.indexOf('=')
     const rawKey = eq >= 0 ? part.slice(0, eq) : part
     const rawValue = eq >= 0 ? part.slice(eq + 1) : ''
-    return {
-      rawKey,
-      key: decodeComponentSafe(rawKey, formMode),
-      rawValue,
-      value: decodeComponentSafe(rawValue, formMode),
-      hasEquals: eq >= 0,
-      dirty: false,
-    }
+    const [key, value] = [decodeComponentSafe(rawKey, plusAsSpace), decodeComponentSafe(rawValue, plusAsSpace)]
+    return { rawKey, key, rawValue, value, hasEquals: eq >= 0, dirty: false }
   })
 }
 
@@ -404,35 +384,22 @@ function buildTreeFromFraming(
     buildHeaderSlots(headers, baseFraming.allowHeaderNames, baseFraming.credentialHeaders, ctx),
   ].filter((n): n is SlotNode => n !== null)
 
-  const root: SlotNode = {
-    path: '',
-    name: 'root',
-    location: 'body',
-    kind: 'object',
-    mutable: false,
-    children: rootChildren,
-  }
+  const root: SlotNode = { path: '', name: 'root', location: 'body', kind: 'object', mutable: false, children: rootChildren }
   const framing: WireFramingState = { ...baseFraming, targets: ctx.targets }
   const encodedPath = serializePathFromFraming(framing)
 
   return {
-    format: baseFraming.format,
-    method: method.toUpperCase(),
-    path: encodedPath,
-    ...(pathTemplate !== undefined ? { pathTemplate } : {}),
-    headers,
-    root,
-    nodes: ctx.nodes,
-    leaves: ctx.leaves,
-    framing,
+    format: baseFraming.format, method: method.toUpperCase(), path: encodedPath, ...(pathTemplate !== undefined ? { pathTemplate } : {}),
+    headers, root, nodes: ctx.nodes, leaves: ctx.leaves, framing,
   }
 }
 
 function serializePathFromFraming(framing: FramingInput): string {
   if (!framing.pathDirty && !framing.queryDirty) return framing.rawPath
-  const pathPart = framing.pathDirty
-    ? (framing.rawPathSegments.length > 0 ? `/${framing.rawPathSegments.join('/')}` : '/')
-    : framing.pathOnly
+  // Re-thread patched segments through the original split so empty segments and the trailing slash survive.
+  let k = 0
+  const rebuilt = framing.pathOnly.split('/').map(seg => (seg ? (framing.rawPathSegments[k++] ?? seg) : seg)).join('/')
+  const pathPart = framing.pathDirty ? (rebuilt.startsWith('/') ? rebuilt : `/${rebuilt}`) : framing.pathOnly
   if (framing.queryEntries.length === 0) return framing.hasQueryMark && !framing.queryDirty ? `${pathPart}?` : pathPart
   const qs = framing.queryEntries.map(e => (e.hasEquals ? `${e.rawKey}=${e.rawValue}` : e.rawKey)).join('&')
   return `${pathPart}?${qs}`
@@ -446,6 +413,8 @@ function decodeBodyFraming(
   queryEntries: RawKeyValueEntry[],
   body: string | undefined,
 ): Partial<FramingInput> {
+  // Physical bound: an oversized body stays opaque (no slots, verbatim on re-encode), never partially indexed.
+  if (body !== undefined && body.length > MAX_SLOT_BODY_BYTES) return {}
   if (format === 'trpc-json' || format === 'trpc-superjson' || format === 'trpc-batch') {
     return decodeTrpcFraming(method, format, queryEntries, body)
   }
@@ -478,28 +447,21 @@ function decodeBodyFraming(
 export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
   const method = req.method.toUpperCase()
   const headers: Record<string, string> = req.headers ? { ...req.headers } : {}
-  const qIdx = req.path.indexOf('?')
-  const pathOnly = qIdx >= 0 ? req.path.slice(0, qIdx) : req.path
-  const rawQs = qIdx >= 0 ? req.path.slice(qIdx + 1) : ''
+  // An absolute URL contributes only its path + query: the origin is never a slot.
+  const stripped = req.path.replace(ABSOLUTE_URL_PREFIX_RE, '')
+  const rawPath = stripped === req.path || stripped.startsWith('/') ? stripped : `/${stripped}`
+  const qIdx = rawPath.indexOf('?')
+  const pathOnly = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath
   const rawPathSegments = pathOnly.split('/').filter(Boolean)
   const pathSegments = rawPathSegments.map(seg => decodeComponentSafe(seg))
-  const queryEntries = parseRawKvList(rawQs, false)
+  const queryEntries = parseRawKvList(qIdx >= 0 ? rawPath.slice(qIdx + 1) : '', true)
   const format = detectFormat(req, pathOnly, queryEntries)
   const bodyFraming = decodeBodyFraming(format, method, headers, queryEntries, req.body)
-
   const allowHeaderNames = normalizeHeaderNameSet(req.allowHeaderNames)
   const credentialHeaders = normalizeHeaderNameSet(req.credentialHeaders)
-
   return buildTreeFromFraming(method, req.pathTemplate, headers, {
-    format,
-    rawPath: req.path,
-    pathOnly,
-    pathSegments,
-    rawPathSegments,
-    pathDirty: false,
-    hasQueryMark: qIdx >= 0,
-    queryEntries,
-    queryDirty: false,
+    format, rawPath, pathOnly, pathSegments, rawPathSegments, pathDirty: false, hasQueryMark: qIdx >= 0, queryEntries, queryDirty: false,
+    ...(req.transport !== undefined ? { transport: req.transport } : {}),
     ...(req.body !== undefined ? { rawBody: req.body } : {}),
     bodyDirty: false,
     ...(allowHeaderNames ? { allowHeaderNames } : {}),
@@ -563,22 +525,26 @@ function patchQueryFraming(f: WireFramingState, target: SlotTarget, nextValue: S
     if (!orig || orig.jsonRoot === undefined) {
       throw new Error(`slot-codec: missing query JSON entry at index ${target.entryIndex}`)
     }
-    const nextJson = setJsonAtPath(orig.jsonRoot, target.jsonPath, nextValue)
+    const nextJson = writeJsonSlot(orig.jsonRoot, target.jsonPath, nextValue, { superjson: orig.jsonKind === 'trpc' })
     const serialized = JSON.stringify(nextJson)
     return patchQueryEntry(f, target.entryIndex, e => ({ ...e, jsonRoot: nextJson, value: serialized, rawValue: encodeURIComponent(serialized) }))
   }
   return null
 }
 
+/** Body-JSON write framing: Flight `$` escaping for Flight arrays, SuperJSON `meta` hygiene for tRPC. */
+function bodyJsonWriteMode(format: WireEnvelopeFormat): JsonSlotWriteMode {
+  return { flight: format === 'next-flight-array', superjson: format.startsWith('trpc-') }
+}
+
+function withBodyJson(f: FramingInput, nextJson: unknown): FramingInput {
+  const spans = f.format === 'graphql-json' ? { graphqlJsonInlineSpans: computeGraphqlJsonInlineSpans(nextJson) } : {}
+  return { ...f, jsonRoot: nextJson, ...spans, bodyDirty: true }
+}
+
 function patchBodyFraming(f: WireFramingState, target: SlotTarget, slotPath: string, nextValue: SlotValue): FramingInput {
   if (target.kind === 'body_json') {
-    const nextJson = setJsonAtPath(f.jsonRoot, target.jsonPath, nextValue)
-    return {
-      ...f,
-      jsonRoot: nextJson,
-      ...(f.format === 'graphql-json' ? { graphqlJsonInlineSpans: computeGraphqlJsonInlineSpans(nextJson) } : {}),
-      bodyDirty: true,
-    }
+    return withBodyJson(f, writeJsonSlot(f.jsonRoot, target.jsonPath, nextValue, bodyJsonWriteMode(f.format)))
   }
   if (target.kind !== 'body_form') {
     throw new Error(`slot-codec: unsupported body slot target "${target.kind}" at "${slotPath}"`)
@@ -597,7 +563,8 @@ function patchFramingAtTarget(f: WireFramingState, target: SlotTarget, slotPath:
     const nextSegs = [...f.pathSegments]
     const nextRawSegs = [...f.rawPathSegments]
     nextSegs[target.index] = strVal
-    nextRawSegs[target.index] = encodeURIComponent(strVal)
+    // `.` / `..` are dot-segments routers normalize away: emit `%2E` so a patch can never escape its route.
+    nextRawSegs[target.index] = strVal === '.' || strVal === '..' ? strVal.replace(/\./g, '%2E') : encodeURIComponent(strVal)
     return { ...f, pathSegments: nextSegs, rawPathSegments: nextRawSegs, pathDirty: true }
   }
   return patchQueryFraming(f, target, nextValue)
@@ -610,7 +577,8 @@ function patchFramingAtTarget(f: WireFramingState, target: SlotTarget, slotPath:
  * Pure, immutable slot patch: returns a new `SlotTree` with `slotPath` updated to `nextValue`
  * while preserving every sibling slot and all wire framing metadata.
  */
-export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotValue): SlotTree {
+export function patchWireSlot(tree: SlotTree, rawSlotPath: string, nextValue: SlotValue): SlotTree {
+  const slotPath = normalizeSlotPath(rawSlotPath)
   if (isImmutableProtocolControlSlot(tree, slotPath)) {
     throw new Error(
       `slot-codec: immutable_control_slot (non-patchable) "${slotPath}" in ${tree.format} envelope`,
@@ -633,6 +601,36 @@ export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotV
     ? appendFormField(f, slotPath, nextValue)
     : patchFramingAtTarget(f, target, slotPath, nextValue)
   return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, nextFraming)
+}
+
+/** One slot patch of a {@link patchWireSlots} batch. */
+export interface SlotPatch {
+  readonly slotPath: string
+  readonly value: SlotValue
+}
+
+/**
+ * Apply many slot patches with ONE final tree rebuild: existing body-JSON leaves are written in place on a
+ * single private clone (linear in the batch, never O(N^2) on large arrays); every other patch (headers,
+ * query, form, multipart, upserts) takes the per-slot {@link patchWireSlot} path. Same fail-closed contract.
+ */
+export function patchWireSlots(tree: SlotTree, patches: readonly SlotPatch[]): SlotTree {
+  let cur = tree
+  let f: FramingInput = tree.framing
+  let draft: unknown
+  for (const p of patches) {
+    const slotPath = normalizeSlotPath(p.slotPath)
+    const target = cur.framing.targets.get(slotPath)
+    if (target?.kind !== 'body_json' || isImmutableProtocolControlSlot(cur, slotPath)) {
+      const settled = draft === undefined ? cur : buildTreeFromFraming(cur.method, cur.pathTemplate, cur.headers, withBodyJson(f, draft))
+      cur = patchWireSlot(settled, slotPath, p.value)
+      f = cur.framing
+      draft = undefined
+      continue
+    }
+    draft = writeJsonSlot(draft ?? cloneJsonTree(f.jsonRoot), target.jsonPath, p.value, { ...bodyJsonWriteMode(f.format), inPlace: true })
+  }
+  return draft === undefined ? cur : buildTreeFromFraming(cur.method, cur.pathTemplate, cur.headers, withBodyJson(f, draft))
 }
 
 /**

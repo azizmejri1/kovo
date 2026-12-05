@@ -5,30 +5,19 @@
  * Strictly non-kernel and a leaf of the slot-codec module group: imports only types from
  * `./slot-codec.ts` (no runtime import cycle). Pure, synchronous, zero I/O, static regex literals only.
  */
-import type {
-  BuildIndexCtx,
-  FramingInput,
-  MultipartPartFrame,
-  RawKeyValueEntry,
-  SlotLocation,
-  SlotNode,
-  SlotTarget,
-  SlotTree,
-  SlotValue,
-  WireEnvelopeFormat,
-  WireEnvelopeInput,
-  WireFramingState,
-} from './slot-codec.ts'
+import type { BuildIndexCtx, FramingInput, MultipartPartFrame, RawKeyValueEntry, SlotLocation, SlotNode } from './slot-codec.ts'
+import type { SlotTarget, SlotTree, SlotValue, WireEnvelopeFormat, WireEnvelopeInput, WireFramingState } from './slot-codec.ts'
+import { trpcProceduresOf } from './codecs/trpc.ts'
 
-const TRPC_PREFIX_RE = /^\/(?:api\/)?trpc\//i
 const BOUNDARY_QUOTED_RE = /;\s*boundary="([^"]+)"/i
 const BOUNDARY_PLAIN_RE = /;\s*boundary=([^;\s]+)/i
 const CD_NAME_RE = /\bname="([^"]*)"|\bname=([^;\s]+)/i
 const CD_FILENAME_RE = /\bfilename="([^"]*)"|\bfilename=([^;\s]+)/i
-const FLIGHT_SENTINEL_RE = /^\$(?:undefined|Infinity|-Infinity|NaN|-0|[A-Za-z@][0-9A-Za-z_:-]*)$/
+const FLIGHT_SENTINEL_RE = /^\$(?:undefined|Infinity|-Infinity|NaN|-0|[0-9a-f]+|[A-Za-z@][0-9A-Za-z_:-]*)$/
 const FLIGHT_CONTROL_PART_RE = /(?:^|_)\$ACTION_/
 const FLIGHT_FORM_PREFIX_RE = /^(\d+)_(.+)$/
 const NUMERIC_KEY_RE = /^\d+$/
+const SJ_PATH_SPLIT_RE = /(?<!\\)\./
 const JSONRPC_METHOD_RE = /^[A-Za-z_][\w.:/-]{0,127}$/
 const JSONRPC_CONTROL_KEYS: ReadonlySet<string> = new Set(['jsonrpc', 'method', 'id'])
 const GQL_CONTROL_KEYS: ReadonlySet<string> = new Set(['query', 'operationName', 'extensions'])
@@ -40,6 +29,14 @@ const RFC_IMMUTABLE_HEADERS: ReadonlySet<string> = new Set([
   'next-action', 'next-router-state-tree', 'rsc',
 ])
 export const MAX_JSON_DEPTH = 16
+/** Physical byte bound on any body / JSON text decoded into a `SlotTree` (larger bodies stay opaque, unpatchable). */
+export const MAX_SLOT_BODY_BYTES = 1_048_576
+// kovo-cap: physical:SLOT_TREE_OOM_GUARD — JSON leaves indexed per SlotTree; the tail is marked `truncated`, never dropped.
+const MAX_SLOT_LEAVES = 20_000
+const INT_LEXEME_RE = /^-?\d+$/
+const LONG_DIGITS_RE = /\d{16}/
+const RAW_JSON = JSON as unknown as { rawJSON?: (text: string) => unknown; isRawJSON?: (v: unknown) => boolean }
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k)
 
 type JsonPath = readonly (string | number)[]
 
@@ -48,7 +45,17 @@ type JsonPath = readonly (string | number)[]
 // ---------------------------------------------------------------------------
 
 export function isPlainObj(v: unknown): v is Record<string, unknown> {
-  return Boolean(v && typeof v === 'object' && !Array.isArray(v))
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v)) && !isRawJsonLexeme(v)
+}
+
+/** A lossless unsafe-integer lexeme (`JSON.rawJSON`) standing in for a rounded `> 2^53` number. */
+export function isRawJsonLexeme(v: unknown): boolean {
+  return Boolean(v && typeof v === 'object' && RAW_JSON.isRawJSON?.(v))
+}
+
+/** Own-property write that never turns a wire `__proto__` key into a prototype mutation. */
+function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
 }
 
 function isSuperJsonEnvelope(v: unknown): v is { json: unknown; meta?: unknown } {
@@ -64,9 +71,14 @@ function isNumericBatchObj(v: unknown): v is Record<string, unknown> {
 export function parseJsonSafe(raw: string | undefined): { ok: true; value: unknown } | { ok: false } {
   if (raw === undefined) return { ok: false }
   const t = raw.trim()
-  if (!t) return { ok: false }
+  if (!t || t.length > MAX_SLOT_BODY_BYTES) return { ok: false }
+  // Unsafe 64-bit integers (snowflakes) keep their exact source lexeme so re-serialization never rounds them.
+  const keepLexeme = (_k: string, v: unknown, ctx?: { source?: string }): unknown =>
+    typeof v === 'number' && !Number.isSafeInteger(v) && ctx?.source && INT_LEXEME_RE.test(ctx.source) && RAW_JSON.rawJSON
+      ? RAW_JSON.rawJSON(ctx.source)
+      : v
   try {
-    return { ok: true, value: JSON.parse(t) }
+    return { ok: true, value: LONG_DIGITS_RE.test(t) ? JSON.parse(t, keepLexeme) : JSON.parse(t) }
   } catch {
     return { ok: false }
   }
@@ -81,41 +93,125 @@ export function joinSlotPath(parent: string, segment: string | number): string {
   return parent ? `${parent}.${s}` : s
 }
 
-function isScalar(v: unknown): v is SlotValue {
-  return v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+const isScalar = (v: unknown): v is SlotValue => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+
+/** Leaf write value: an integer patched over an unsafe-integer lexeme stays a lossless JSON number. */
+function leafWriteValue(prev: unknown, next: unknown): unknown {
+  if (!isRawJsonLexeme(prev) || !RAW_JSON.rawJSON) return next
+  const text = typeof next === 'number' && Number.isInteger(next) ? String(next) : typeof next === 'string' ? next.trim() : ''
+  return INT_LEXEME_RE.test(text) ? RAW_JSON.rawJSON(text) : next
 }
 
-export function setJsonAtPath(root: unknown, jsonPath: JsonPath, nextValue: SlotValue): unknown {
-  if (jsonPath.length === 0) return nextValue
+function setJsonValue(root: unknown, jsonPath: JsonPath, nextValue: unknown, inPlace: boolean): unknown {
+  if (jsonPath.length === 0) return leafWriteValue(root, nextValue)
   const [head, ...rest] = jsonPath
   if (Array.isArray(root)) {
     const idx = typeof head === 'number' ? head : Number(head)
     if (!Number.isInteger(idx) || idx < 0 || idx >= root.length) {
       throw new Error(`slot-codec: array index out of bounds at "${String(head)}"`)
     }
-    const copy = [...root]
-    copy[idx] = setJsonAtPath(copy[idx], rest, nextValue)
+    const copy = inPlace ? root : [...root]
+    copy[idx] = setJsonValue(copy[idx], rest, nextValue, inPlace)
     return copy
   }
   if (isPlainObj(root)) {
     const key = String(head)
-    if (rest.length > 0 && !(key in root)) {
+    if (rest.length > 0 && !hasOwn(root, key)) {
       throw new Error(`slot-codec: missing intermediate object key "${key}"`)
     }
-    const copy: Record<string, unknown> = {}
-    let replaced = false
-    for (const [k, v] of Object.entries(root)) {
-      if (k === key) {
-        copy[k] = setJsonAtPath(v, rest, nextValue)
-        replaced = true
-      } else {
-        copy[k] = v
-      }
+    if (inPlace) {
+      defineOwn(root, key, setJsonValue(hasOwn(root, key) ? root[key] : undefined, rest, nextValue, true))
+      return root
     }
-    if (!replaced) copy[key] = setJsonAtPath(undefined, rest, nextValue)
+    // Own-property copies: a sibling `__proto__` key is kept verbatim and no prototype is ever mutated.
+    const copy: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(root)) defineOwn(copy, k, k === key ? setJsonValue(v, rest, nextValue, false) : v)
+    if (!hasOwn(root, key)) defineOwn(copy, key, setJsonValue(undefined, rest, nextValue, false))
     return copy
   }
   throw new Error(`slot-codec: cannot traverse non-container at "${String(head)}"`)
+}
+
+export function setJsonAtPath(root: unknown, jsonPath: JsonPath, nextValue: SlotValue): unknown {
+  return setJsonValue(root, jsonPath, nextValue, false)
+}
+
+/** Deep, own-property clone of a parsed JSON tree (lexemes are frozen and shared) for in-place batch patching. */
+export function cloneJsonTree(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(cloneJsonTree)
+  if (!isPlainObj(v)) return v
+  const out: Record<string, unknown> = {}
+  for (const [k, c] of Object.entries(v)) defineOwn(out, k, cloneJsonTree(c))
+  return out
+}
+
+// SuperJSON `meta` hygiene: escaped dotted path keys (`a.b\.c` -> ['a', 'b.c']), prefix tests, pruned trees.
+const sjPath = (key: string): string[] => key.split(SJ_PATH_SPLIT_RE).map(seg => seg.replace(/\\(.)/g, '$1'))
+const isPathPrefix = (p: readonly string[], q: readonly string[]): boolean => p.length <= q.length && p.every((s, i) => s === q[i])
+
+/** Drop `values` annotations on (or below) the patched leaf at `rest`; ancestor annotations (`map` / `set`) stay. */
+function pruneSjValues(node: unknown, rest: readonly string[]): unknown {
+  if (rest.length === 0) return undefined
+  if (Array.isArray(node)) {
+    const kids = isPlainObj(node[1]) ? pruneSjValues(node[1], rest) : undefined
+    return kids === undefined ? [node[0]] : [node[0], kids]
+  }
+  if (!isPlainObj(node)) return node
+  const out: Record<string, unknown> = {}
+  for (const [k, child] of Object.entries(node)) {
+    const segs = sjPath(k)
+    const kept = isPathPrefix(segs, rest) ? pruneSjValues(child, rest.slice(segs.length)) : isPathPrefix(rest, segs) ? undefined : child
+    if (kept !== undefined) defineOwn(out, k, kept)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/**
+ * SuperJSON `meta` minus every `values` annotation (`Date` / `bigint` / `undefined` ...) and every
+ * `referentialEqualities` group touching the patched `json` leaf, so the server neither rejects the patched
+ * value (`Invalid Date` / `BigInt` 500) nor overwrites it with a referenced sibling.
+ */
+function pruneSuperJsonMeta(meta: Record<string, unknown>, rel: JsonPath): Record<string, unknown> {
+  const path = rel.map(String), out = cloneJsonTree(meta) as Record<string, unknown>
+  const refs = Array.isArray(out.referentialEqualities) ? out.referentialEqualities[1] : out.referentialEqualities
+  const keptRefs: Record<string, unknown> = {}
+  for (const [k, m] of isPlainObj(refs) ? Object.entries(refs) : []) {
+    const live = Array.isArray(m) && !isPathPrefix(sjPath(k), path)
+    const members = live ? m.filter(x => typeof x !== 'string' || !isPathPrefix(sjPath(x), path)) : []
+    if (members.length > 0) defineOwn(keptRefs, k, members)
+  }
+  const next = { values: pruneSjValues(out.values, path), referentialEqualities: Object.keys(keptRefs).length > 0 ? keptRefs : undefined }
+  for (const [k, v] of Object.entries(next)) {
+    if (hasOwn(out, k) && v === undefined) delete out[k]
+    else if (hasOwn(out, k)) defineOwn(out, k, v)
+  }
+  return out
+}
+
+/** How a JSON slot write is framed: Flight `$` escaping, SuperJSON `meta` hygiene, in-place (pre-cloned) roots. */
+export interface JsonSlotWriteMode {
+  readonly flight?: boolean
+  readonly superjson?: boolean
+  readonly inPlace?: boolean
+}
+
+/**
+ * Write one JSON leaf honoring its envelope: Flight model strings starting with `$` are escaped `$$` (never
+ * read back as a reference), and a patched SuperJSON `json` leaf drops its conflicting `meta` annotations.
+ */
+export function writeJsonSlot(root: unknown, jsonPath: JsonPath, value: SlotValue, mode: JsonSlotWriteMode = {}): unknown {
+  const v = mode.flight && typeof value === 'string' && value.startsWith('$') ? `$${value}` : value
+  let next = setJsonValue(root, jsonPath, v, Boolean(mode.inPlace))
+  for (let i = 0; mode.superjson && i < jsonPath.length; i += 1) {
+    const env = jsonPath[i] === 'json' ? getJsonAtPath(next, jsonPath.slice(0, i)) : undefined
+    if (!isSuperJsonEnvelope(env)) continue
+    if (isPlainObj(env.meta)) {
+      const meta = pruneSuperJsonMeta(env.meta, jsonPath.slice(i + 1))
+      next = setJsonValue(next, [...jsonPath.slice(0, i), 'meta'], meta, Boolean(mode.inPlace))
+    }
+    break
+  }
+  return next
 }
 
 export function getJsonAtPath(root: unknown, jsonPath: JsonPath): unknown {
@@ -127,7 +223,7 @@ export function getJsonAtPath(root: unknown, jsonPath: JsonPath): unknown {
       cur = cur[idx]
     } else if (isPlainObj(cur)) {
       const key = String(seg)
-      if (!(key in cur)) return undefined
+      if (!hasOwn(cur, key)) return undefined
       cur = cur[key]
     } else {
       return undefined
@@ -148,54 +244,57 @@ export function registerGroup(ctx: BuildIndexCtx, node: SlotNode): SlotNode {
   return node
 }
 
-/** Slot path for a repeated key: first occurrence is `parent.key`, later ones `parent.key[n]`. */
+/**
+ * Slot path for a repeated key: first occurrence is `parent.key`, later ones `parent.key[n]`; a suffix already
+ * taken (e.g. by a literal `a[1]` key) is skipped, so every entry owns a unique slot path.
+ */
 export function occurrenceSlotPath(seen: Map<string, number>, parent: string, key: string): string {
-  const occ = seen.get(key) ?? 0
-  seen.set(key, occ + 1)
+  const used = (p: string): boolean => seen.has(`\u0000${p}`)
+  let n = seen.get(key) ?? 0
+  seen.set(key, n + 1)
   const basePath = joinSlotPath(parent, key)
-  return occ === 0 ? basePath : `${basePath}[${occ}]`
+  let path = basePath
+  if (n > 0 || used(basePath)) {
+    for (n = Math.max(n, 1); used(`${basePath}[${n}]`); n += 1);
+    path = `${basePath}[${n}]`
+  }
+  seen.set(`\u0000${path}`, 1)
+  return path
 }
 
 /** Immutably rewrite one query entry (marking it dirty and `key=value` framed). */
-export function patchQueryEntry(
-  f: WireFramingState,
-  entryIndex: number,
-  fn: (e: RawKeyValueEntry) => RawKeyValueEntry,
-): FramingInput {
-  return {
-    ...f,
-    queryEntries: f.queryEntries.map((e, i) => (i === entryIndex ? { ...fn(e), hasEquals: true, dirty: true } : e)),
-    queryDirty: true,
-  }
+export function patchQueryEntry(f: WireFramingState, entryIndex: number, fn: (e: RawKeyValueEntry) => RawKeyValueEntry): FramingInput {
+  const queryEntries = f.queryEntries.map((e, i) => (i === entryIndex ? { ...fn(e), hasEquals: true, dirty: true } : e))
+  return { ...f, queryEntries, queryDirty: true }
 }
 
 export function buildJsonSubtree(
-  value: unknown,
-  slotPath: string,
-  name: string,
-  location: SlotLocation,
-  jsonPath: JsonPath,
-  makeTarget: (jp: JsonPath) => SlotTarget,
-  ctx: BuildIndexCtx,
-  extraMeta?: Readonly<Record<string, unknown>>,
+  value: unknown, slotPath: string, name: string, location: SlotLocation, jsonPath: JsonPath,
+  makeTarget: (jp: JsonPath) => SlotTarget, ctx: BuildIndexCtx, extraMeta?: Readonly<Record<string, unknown>>,
   opts?: { readonly skipKeys?: ReadonlySet<string>; readonly markFlightSentinels?: boolean; readonly depth?: number },
 ): SlotNode {
   const depth = opts?.depth ?? 0
-  if (isScalar(value) || depth >= MAX_JSON_DEPTH) {
-    const flightSentinel = Boolean(opts?.markFlightSentinels && typeof value === 'string' && FLIGHT_SENTINEL_RE.test(value))
-    const meta = extraMeta || flightSentinel
-      ? { ...(extraMeta ?? {}), ...(flightSentinel ? { flightSentinel: true } : {}) }
+  const container = Array.isArray(value) || isPlainObj(value)
+  if (ctx.leaves.length >= MAX_SLOT_LEAVES || (container && depth >= MAX_JSON_DEPTH)) {
+    // Over-deep / over-budget subtrees are immutable `truncated` markers, never a mutable "[object Object]" leaf.
+    const kind = Array.isArray(value) ? 'array' : container ? 'object' : 'scalar'
+    const meta = { ...(extraMeta ?? {}), truncated: true }
+    return registerGroup(ctx, { path: slotPath, name, location, kind, ...(isScalar(value) ? { value } : {}), mutable: false, meta })
+  }
+  if (!container) {
+    const lexeme = isRawJsonLexeme(value)
+    const raw = lexeme ? (value as { rawJSON: string }).rawJSON : isScalar(value) ? value : String(value)
+    const flight = Boolean(opts?.markFlightSentinels && typeof raw === 'string')
+    const flightSentinel = flight && FLIGHT_SENTINEL_RE.test(raw as string)
+    // React Flight escapes a literal leading `$` as `$$`: the slot exposes the logical string.
+    const flightEscaped = flight && (raw as string).startsWith('$$')
+    const meta = extraMeta || flightSentinel || flightEscaped || lexeme
+      ? { ...(extraMeta ?? {}), ...(flightSentinel ? { flightSentinel: true } : {}), ...(flightEscaped ? { flightEscaped: true } : {}),
+          ...(lexeme ? { unsafeInteger: true } : {}) }
       : undefined
-    const node: SlotNode = {
-      path: slotPath,
-      name,
-      location,
-      kind: 'scalar',
-      value: isScalar(value) ? value : String(value),
-      mutable: true,
-      ...(meta ? { meta } : {}),
-    }
-    return registerLeaf(ctx, node, makeTarget(jsonPath))
+    const v = flightEscaped ? (raw as string).slice(1) : raw
+    const leaf: SlotNode = { path: slotPath, name, location, kind: 'scalar', value: v, mutable: true, ...(meta ? { meta } : {}) }
+    return registerLeaf(ctx, leaf, makeTarget(jsonPath))
   }
 
   const childOpts = { ...opts, depth: depth + 1 }
@@ -206,18 +305,10 @@ export function buildJsonSubtree(
   const children = entries.map(([k, v]) =>
     buildJsonSubtree(v, joinSlotPath(slotPath, k), String(k), location, [...jsonPath, k], makeTarget, ctx, extraMeta, childOpts),
   )
-  const node: SlotNode = {
-    path: slotPath,
-    name,
-    location,
-    kind: isArr ? 'array' : 'object',
-    mutable: false,
-    children,
-    ...(extraMeta ? { meta: extraMeta } : {}),
-  }
-  ctx.nodes.set(slotPath, node)
+  const kind = isArr ? 'array' : 'object'
+  const node: SlotNode = { path: slotPath, name, location, kind, mutable: false, children, ...(extraMeta ? { meta: extraMeta } : {}) }
   ctx.targets.set(slotPath, makeTarget(jsonPath))
-  return node
+  return registerGroup(ctx, node)
 }
 
 // ---------------------------------------------------------------------------
@@ -231,39 +322,22 @@ export function extractMultipartBoundary(contentType: string | undefined, body: 
     const plain = BOUNDARY_PLAIN_RE.exec(contentType)
     if (plain?.[1]) return plain[1]
   }
-  if (body) {
-    const firstDash = body.indexOf('--')
-    if (firstDash >= 0) {
-      const nl = body.indexOf('\n', firstDash)
-      if (nl > firstDash + 2) {
-        const line = body.slice(firstDash + 2, nl).replace(/\r$/, '')
-        if (line && !line.endsWith('--')) return line
-      }
-    }
-  }
-  return null
+  const firstDash = body ? body.indexOf('--') : -1
+  const nl = body && firstDash >= 0 ? body.indexOf('\n', firstDash) : -1
+  const line = body && nl > firstDash + 2 ? body.slice(firstDash + 2, nl).replace(/\r$/, '').trimEnd() : ''
+  return line && !line.endsWith('--') ? line : null
 }
 
 function splitPartHeaders(chunk: string, eol: '\r\n' | '\n'): { rawHeaders: string; headerSeparator: string; partBody: string } | null {
-  let sepIdx = chunk.indexOf('\r\n\r\n')
-  let headerSeparator = '\r\n\r\n'
-  if (sepIdx < 0 || (eol === '\n' && chunk.indexOf('\n\n') >= 0 && chunk.indexOf('\n\n') < sepIdx)) {
-    const lfIdx = chunk.indexOf('\n\n')
-    if (lfIdx >= 0) {
-      sepIdx = lfIdx
-      headerSeparator = '\n\n'
-    }
-  }
+  const crlfIdx = chunk.indexOf('\r\n\r\n'), lfIdx = chunk.indexOf('\n\n')
+  const useLf = lfIdx >= 0 && (crlfIdx < 0 || (eol === '\n' && lfIdx < crlfIdx))
+  const sepIdx = useLf ? lfIdx : crlfIdx, headerSeparator = useLf ? '\n\n' : '\r\n\r\n'
   if (sepIdx < 0) return null
   return { rawHeaders: chunk.slice(0, sepIdx), headerSeparator, partBody: chunk.slice(sepIdx + headerSeparator.length) }
 }
 
 function parseMultipartPart(
-  rawHeaders: string,
-  headerSeparator: string,
-  partBody: string,
-  partIndex: number,
-  isNextFlight: boolean,
+  rawHeaders: string, headerSeparator: string, partBody: string, partIndex: number, isNextFlight: boolean,
 ): MultipartPartFrame {
   let partName = `part_${partIndex}`
   let filename: string | undefined
@@ -298,51 +372,51 @@ function parseMultipartPart(
   }
 
   return {
-    rawHeaders,
-    headerSeparator,
-    name: partName,
-    ...(filename !== undefined ? { filename } : {}),
-    ...(partContentType !== undefined ? { partContentType } : {}),
-    rawBody: partBody,
-    isFile,
-    isFlightControl,
-    ...(jsonRoot !== undefined ? { jsonRoot } : {}),
-    dirty: false,
+    rawHeaders, headerSeparator, name: partName, ...(filename !== undefined ? { filename } : {}),
+    ...(partContentType !== undefined ? { partContentType } : {}), rawBody: partBody, isFile, isFlightControl,
+    ...(jsonRoot !== undefined ? { jsonRoot } : {}), dirty: false,
   }
 }
 
-function parseMultipartEnvelope(
-  rawBody: string,
-  boundary: string,
-  isNextFlight: boolean,
-): NonNullable<WireFramingState['multipart']> | null {
+function skipLwsp(raw: string, pos: number): number {
+  let p = pos
+  while (raw[p] === ' ' || raw[p] === '\t') p += 1
+  return p
+}
+
+/** After a boundary marker: `'close'` (`--`), the part start past RFC 2046 LWSP + EOL, or `-1` (not a delimiter). */
+function delimiterTail(raw: string, pos: number, eol: '\r\n' | '\n'): number | 'close' {
+  if (raw.startsWith('--', pos)) return 'close'
+  const p = skipLwsp(raw, pos)
+  return raw.startsWith(eol, p) ? p + eol.length : raw.startsWith('\n', p) ? p + 1 : -1
+}
+
+type MultipartFrame = NonNullable<WireFramingState['multipart']>
+function parseMultipartEnvelope(rawBody: string, boundary: string, isNextFlight: boolean): MultipartFrame | null {
   const marker = `--${boundary}`
   const firstIdx = rawBody.indexOf(marker)
   if (firstIdx < 0) return null
   const preamble = rawBody.slice(0, firstIdx)
   let pos = firstIdx + marker.length
-  const eol: '\r\n' | '\n' = rawBody.startsWith('\r\n', pos) ? '\r\n' : '\n'
+  const eol: '\r\n' | '\n' = rawBody.startsWith('\r\n', skipLwsp(rawBody, pos)) ? '\r\n' : '\n'
   const parts: MultipartPartFrame[] = []
   let epilogue = ''
-
-  while (pos <= rawBody.length) {
-    if (rawBody.startsWith('--', pos)) {
+  const nextDelimiter = `${eol}${marker}`
+  for (;;) {
+    const tail = delimiterTail(rawBody, pos, eol)
+    if (tail === 'close') {
       epilogue = rawBody.slice(pos + 2)
       break
     }
-    if (rawBody.startsWith(eol, pos)) {
-      pos += eol.length
-    } else if (rawBody.startsWith('\n', pos)) {
-      pos += 1
-    } else {
-      break
+    if (tail < 0) return null
+    // Only a marker followed by `--` or LWSP* EOL is a delimiter (RFC 2046); a longer `--boundaryX` line is body text.
+    let nextIdx = rawBody.indexOf(nextDelimiter, tail)
+    while (nextIdx >= 0 && delimiterTail(rawBody, nextIdx + nextDelimiter.length, eol) === -1) {
+      nextIdx = rawBody.indexOf(nextDelimiter, nextIdx + 1)
     }
-    const nextDelimiter = `${eol}${marker}`
-    const nextIdx = rawBody.indexOf(nextDelimiter, pos)
     if (nextIdx < 0) return null
-    const chunk = rawBody.slice(pos, nextIdx)
-    pos = nextIdx + eol.length + marker.length
-
+    const chunk = rawBody.slice(tail, nextIdx)
+    pos = nextIdx + nextDelimiter.length
     const split = splitPartHeaders(chunk, eol)
     if (!split) return null
     parts.push(parseMultipartPart(split.rawHeaders, split.headerSeparator, split.partBody, parts.length, isNextFlight))
@@ -352,14 +426,10 @@ function parseMultipartEnvelope(
 }
 
 /** Decode multipart (and Next-Flight multipart) body framing; `undefined` when unparseable. */
-export function decodeMultipartFraming(
-  contentType: string | undefined,
-  body: string | undefined,
-  isNextFlight: boolean,
-): WireFramingState['multipart'] {
-  const boundary = extractMultipartBoundary(contentType, body)
+export function decodeMultipartFraming(ct: string | undefined, body: string | undefined, isFlight: boolean): MultipartFrame | undefined {
+  const boundary = extractMultipartBoundary(ct, body)
   if (!boundary || body === undefined) return undefined
-  return parseMultipartEnvelope(body, boundary, isNextFlight) ?? undefined
+  return parseMultipartEnvelope(body, boundary, isFlight) ?? undefined
 }
 
 export function serializeMultipartEnvelope(mp: NonNullable<WireFramingState['multipart']>): string {
@@ -373,13 +443,7 @@ export function serializeMultipartEnvelope(mp: NonNullable<WireFramingState['mul
   return out
 }
 
-function buildMultipartPartNode(
-  part: MultipartPartFrame,
-  idx: number,
-  slotPath: string,
-  isFlight: boolean,
-  ctx: BuildIndexCtx,
-): SlotNode {
+function buildMultipartPartNode(part: MultipartPartFrame, idx: number, slotPath: string, isFlight: boolean, ctx: BuildIndexCtx): SlotNode {
   const flightPrefixMatch = isFlight ? FLIGHT_FORM_PREFIX_RE.exec(part.name) : null
   const meta: Record<string, unknown> = {
     multipart: true,
@@ -398,27 +462,11 @@ function buildMultipartPartNode(
     return registerGroup(ctx, { path: slotPath, name: part.name, location: 'body', kind: 'scalar', value: part.rawBody, mutable: false, meta })
   }
   if (part.jsonRoot !== undefined) {
-    return buildJsonSubtree(
-      part.jsonRoot,
-      slotPath,
-      part.name,
-      'body',
-      [],
-      jp => ({ kind: 'body_multipart_json', partIndex: idx, jsonPath: jp }),
-      ctx,
-      meta,
-      { markFlightSentinels: isFlight },
-    )
+    const mk = (jp: JsonPath): SlotTarget => ({ kind: 'body_multipart_json', partIndex: idx, jsonPath: jp })
+    return buildJsonSubtree(part.jsonRoot, slotPath, part.name, 'body', [], mk, ctx, meta, { markFlightSentinels: isFlight })
   }
-  return registerLeaf(ctx, {
-    path: slotPath,
-    name: part.name,
-    location: 'body',
-    kind: 'scalar',
-    value: part.rawBody,
-    mutable: true,
-    meta,
-  }, { kind: 'body_multipart_text', partIndex: idx })
+  const leaf: SlotNode = { path: slotPath, name: part.name, location: 'body', kind: 'scalar', value: part.rawBody, mutable: true, meta }
+  return registerLeaf(ctx, leaf, { kind: 'body_multipart_text', partIndex: idx })
 }
 
 export function buildMultipartBody(multipart: NonNullable<FramingInput['multipart']>, isFlight: boolean, ctx: BuildIndexCtx): SlotNode {
@@ -426,15 +474,8 @@ export function buildMultipartBody(multipart: NonNullable<FramingInput['multipar
   const partChildren = multipart.parts.map((part, idx) =>
     buildMultipartPartNode(part, idx, occurrenceSlotPath(seenNames, 'body', part.name), isFlight, ctx),
   )
-  return registerGroup(ctx, {
-    path: 'body',
-    name: 'body',
-    location: 'body',
-    kind: 'object',
-    mutable: false,
-    children: partChildren,
-    meta: { multipart: true, boundary: multipart.boundary, ...(isFlight ? { nextFlight: true } : {}) },
-  })
+  const meta = { multipart: true, boundary: multipart.boundary, ...(isFlight ? { nextFlight: true } : {}) }
+  return registerGroup(ctx, { path: 'body', name: 'body', location: 'body', kind: 'object', mutable: false, children: partChildren, meta })
 }
 
 export function patchMultipartFraming(f: WireFramingState, target: SlotTarget, slotPath: string, nextValue: SlotValue): FramingInput | null {
@@ -450,7 +491,7 @@ export function patchMultipartFraming(f: WireFramingState, target: SlotTarget, s
     if (!origPart || origPart.jsonRoot === undefined) {
       throw new Error(`slot-codec: missing multipart JSON part for "${slotPath}"`)
     }
-    const nextPartJson = setJsonAtPath(origPart.jsonRoot, target.jsonPath, nextValue)
+    const nextPartJson = writeJsonSlot(origPart.jsonRoot, target.jsonPath, nextValue, { flight: f.format === 'next-flight-multipart' })
     patchPart = p => ({ ...p, jsonRoot: nextPartJson, rawBody: JSON.stringify(nextPartJson), dirty: true })
   }
   const nextParts = mp.parts.map((p, i) => (i === target.partIndex ? patchPart(p) : p))
@@ -467,32 +508,21 @@ export function detectTrpcFormat(
   pathOnly: string,
   queryEntries: readonly RawKeyValueEntry[],
 ): WireEnvelopeFormat | null {
-  const isTrpc = input.transport === 'trpc' || TRPC_PREFIX_RE.test(pathOnly)
-  if (!isTrpc) return null
-  const method = input.method.toUpperCase()
-  const rawPayload = method === 'GET'
+  const procs = trpcProceduresOf(pathOnly)
+  if (input.transport !== 'trpc' && !procs) return null
+  const rawPayload = input.method.toUpperCase() === 'GET'
     ? parseJsonSafe(queryEntries.find(e => e.key === 'input')?.value)
     : parseJsonSafe(input.body)
+  // Batch ONLY on `batch=1|true` or comma-joined procedures: a single procedure's array / numeric-key input is not a batch.
   const batchQuery = queryEntries.some(e => e.key === 'batch' && (e.value === '1' || e.value === 'true'))
-  const segs = pathOnly.split('/').filter(Boolean)
-  const commaBatch = (segs[segs.length - 1] ?? '').includes(',')
-  if (rawPayload.ok) {
-    if (batchQuery || commaBatch || Array.isArray(rawPayload.value) || isNumericBatchObj(rawPayload.value)) {
-      return 'trpc-batch'
-    }
-    if (isSuperJsonEnvelope(rawPayload.value)) return 'trpc-superjson'
-    return 'trpc-json'
-  }
-  return batchQuery || commaBatch ? 'trpc-batch' : 'trpc-json'
+  const commaBatch = procs ? procs.length > 1 : (pathOnly.split('/').pop() ?? '').includes(',')
+  if (batchQuery || commaBatch) return 'trpc-batch'
+  return rawPayload.ok && isSuperJsonEnvelope(rawPayload.value) ? 'trpc-superjson' : 'trpc-json'
 }
 
 function trpcMetaFor(val: unknown, isBatch: boolean): NonNullable<WireFramingState['trpc']> {
-  const unwrapped = isNumericBatchObj(val) ? val['0'] : Array.isArray(val) ? val[0] : val
-  return {
-    isBatch,
-    ...(isBatch ? { batchKind: Array.isArray(val) ? 'array' : 'object' } : {}),
-    superjson: isSuperJsonEnvelope(unwrapped),
-  }
+  const unwrapped = !isBatch ? val : isNumericBatchObj(val) ? val['0'] : Array.isArray(val) ? val[0] : val
+  return { isBatch, ...(isBatch ? { batchKind: Array.isArray(val) ? 'array' : 'object' } : {}), superjson: isSuperJsonEnvelope(unwrapped) }
 }
 
 /**
@@ -500,10 +530,7 @@ function trpcMetaFor(val: unknown, isBatch: boolean): NonNullable<WireFramingSta
  * on `queryEntries`); other methods carry it in the JSON body (returned as `jsonRoot`).
  */
 export function decodeTrpcFraming(
-  method: string,
-  format: WireEnvelopeFormat,
-  queryEntries: RawKeyValueEntry[],
-  body: string | undefined,
+  method: string, format: WireEnvelopeFormat, queryEntries: RawKeyValueEntry[], body: string | undefined,
 ): { jsonRoot?: unknown; trpc?: WireFramingState['trpc'] } {
   const isBatch = format === 'trpc-batch'
   if (method === 'GET') {
@@ -520,15 +547,8 @@ export function decodeTrpcFraming(
 }
 
 export function buildTrpcPayloadNode(
-  value: unknown,
-  slotPath: string,
-  name: string,
-  location: SlotLocation,
-  jsonPath: JsonPath,
-  makeTarget: (jp: JsonPath) => SlotTarget,
-  ctx: BuildIndexCtx,
-  isBatch: boolean,
-  batchIndex?: string,
+  value: unknown, slotPath: string, name: string, location: SlotLocation, jsonPath: JsonPath,
+  makeTarget: (jp: JsonPath) => SlotTarget, ctx: BuildIndexCtx, isBatch: boolean, batchIndex?: string,
 ): SlotNode {
   if (isBatch && batchIndex === undefined && (Array.isArray(value) || isNumericBatchObj(value))) {
     const keys: (string | number)[] = Array.isArray(value) ? Array.from(value, (_, i) => i) : Object.keys(value)
@@ -545,25 +565,10 @@ export function buildTrpcPayloadNode(
 
   if (isSuperJsonEnvelope(value)) {
     const metaInfo: Record<string, unknown> = { trpc: true, superjson: true, ...(batchIndex !== undefined ? { batchIndex } : {}) }
-    const inner = buildJsonSubtree(
-      value.json,
-      joinSlotPath(slotPath, 'json'),
-      isScalar(value.json) ? 'input' : 'json',
-      location,
-      [...jsonPath, 'json'],
-      makeTarget,
-      ctx,
-      metaInfo,
-    )
-    const node: SlotNode = {
-      path: slotPath,
-      name,
-      location,
-      kind: 'object',
-      mutable: false,
-      children: [inner],
-      meta: metaInfo,
-    }
+    const innerName = isScalar(value.json) ? 'input' : 'json'
+    const innerPath = joinSlotPath(slotPath, 'json')
+    const inner = buildJsonSubtree(value.json, innerPath, innerName, location, [...jsonPath, 'json'], makeTarget, ctx, metaInfo)
+    const node: SlotNode = { path: slotPath, name, location, kind: 'object', mutable: false, children: [inner], meta: metaInfo }
     ctx.nodes.set(slotPath, node)
     ctx.targets.set(slotPath, makeTarget(jsonPath))
     return node
@@ -578,16 +583,12 @@ export function buildTrpcPayloadNode(
 // ---------------------------------------------------------------------------
 
 function isJsonRpcCallObj(v: unknown): v is Record<string, unknown> {
-  return (
-    isPlainObj(v) && typeof v.method === 'string' && JSONRPC_METHOD_RE.test(v.method) &&
-    (v.jsonrpc === '2.0' || ('id' in v && 'params' in v))
-  )
+  if (!isPlainObj(v) || typeof v.method !== 'string' || !JSONRPC_METHOD_RE.test(v.method)) return false
+  return v.jsonrpc === '2.0' || ('id' in v && 'params' in v)
 }
 
-export function detectJsonRpcFormat(
-  input: WireEnvelopeInput,
-  parsedBody: { ok: true; value: unknown } | { ok: false },
-): WireEnvelopeFormat | null {
+type ParsedJson = { ok: true; value: unknown } | { ok: false }
+export function detectJsonRpcFormat(input: WireEnvelopeInput, parsedBody: ParsedJson): WireEnvelopeFormat | null {
   if (!parsedBody.ok) return null
   const val = parsedBody.value
   if ((Array.isArray(val) && val.length > 0 && val.every(isJsonRpcCallObj)) || isJsonRpcCallObj(val)) return 'jsonrpc'
@@ -622,10 +623,8 @@ export function buildJsonRpcBody(jsonRoot: unknown, ctx: BuildIndexCtx): SlotNod
     jsonRoot.forEach((item, idx) => {
       if (isPlainObj(item)) children.push(buildJsonRpcCallNode(item, joinSlotPath('body', idx), String(idx), [idx], idx, ctx))
     })
-    return registerGroup(ctx, {
-      path: 'body', name: 'body', location: 'body', kind: 'array', mutable: false, children,
-      meta: { jsonrpc: true, batch: true },
-    })
+    const meta = { jsonrpc: true, batch: true }
+    return registerGroup(ctx, { path: 'body', name: 'body', location: 'body', kind: 'array', mutable: false, children, meta })
   }
   return isPlainObj(jsonRoot) ? buildJsonRpcCallNode(jsonRoot, 'body', 'body', [], undefined, ctx) : null
 }
@@ -666,11 +665,18 @@ export function buildHeaderSlots(
   const grp = { path: 'header', name: 'header', location: 'header' as const, kind: 'object' as const, mutable: false, children }
   return children.length === 0 ? null : registerGroup(ctx, grp)
 }
-export function isImmutableProtocolControlSlot(tree: SlotTree, slotPath: string): boolean {
+/** Canonical slot path: header slots are case-insensitive (`header.X-Team-Id` -> `header.x-team-id`). */
+export function normalizeSlotPath(slotPath: string): string {
+  if (!/^header\./i.test(slotPath)) return slotPath
+  return joinSlotPath('header', slotPath.slice(7).replace(/\\(.)/g, '$1').trim().toLowerCase())
+}
+export function isImmutableProtocolControlSlot(tree: SlotTree, rawSlotPath: string): boolean {
+  const slotPath = normalizeSlotPath(rawSlotPath)
   const existing = tree.nodes.get(slotPath)
   if (existing && (!existing.mutable || existing.meta?.protocolControl === true || existing.meta?.flightControlPart === true)) return true
   if (slotPath.startsWith('header.')) {
-    return !isMutableHeaderSlot(slotPath.slice(7), tree.framing.allowHeaderNames, tree.framing.credentialHeaders)
+    const name = slotPath.slice(7).replace(/\\(.)/g, '$1')
+    return !isMutableHeaderSlot(name, tree.framing.allowHeaderNames, tree.framing.credentialHeaders)
   }
   const parts = slotPath.split('.')
   const key = parts.length === 2 ? parts[1] : parts.length === 3 && NUMERIC_KEY_RE.test(parts[1] ?? '') ? parts[2] : ''
@@ -682,21 +688,17 @@ export function isImmutableProtocolControlSlot(tree: SlotTree, slotPath: string)
 
 function updateContentLengthHeader(headers: Readonly<Record<string, string>>, body: string | undefined): Record<string, string> {
   const out: Record<string, string> = { ...headers }
-  if (body === undefined) return out
   const clKey = Object.keys(out).find(k => k.toLowerCase() === 'content-length')
-  if (clKey) out[clKey] = String(new TextEncoder().encode(body).byteLength)
+  if (clKey && body === undefined) delete out[clKey]
+  else if (clKey) out[clKey] = String(new TextEncoder().encode(body ?? '').byteLength)
   return out
 }
 
-function extractBatchElement(root: unknown, idx: number): { found: boolean; item: unknown } {
-  if (Array.isArray(root)) {
-    return idx < root.length ? { found: true, item: root[idx] } : { found: false, item: undefined }
-  }
-  if (isNumericBatchObj(root)) {
-    const k = String(idx)
-    return k in root ? { found: true, item: root[k] } : { found: false, item: undefined }
-  }
-  return { found: false, item: undefined }
+/** Batch element `idx`; `void` when a numeric-keyed (or empty `{}`) batch omits an in-range void procedure input. */
+function extractBatchElement(root: unknown, idx: number): { found: boolean; item?: unknown; void?: boolean } {
+  if (Array.isArray(root)) return idx < root.length ? { found: true, item: root[idx] } : { found: false }
+  if (!isPlainObj(root) || !Object.keys(root).every(k => NUMERIC_KEY_RE.test(k))) return { found: false }
+  return hasOwn(root, String(idx)) ? { found: true, item: root[String(idx)] } : { found: false, void: true }
 }
 
 /** Project a batched tRPC / GraphQL / JSON-RPC envelope onto a single operation index (Invariant I5). */
@@ -710,18 +712,21 @@ export function projectBatchToEnvelopeInput(tree: SlotTree, idx: number): WireEn
     segs[segs.length - 1] = proc
     const nextPathOnly = `/${segs.join('/')}`, keptQuery = f.queryEntries.filter(e => e.key !== 'batch')
     if (tree.method === 'GET') {
-      const nextEntries = keptQuery.map(e => {
-        if (e.key !== 'input' || e.jsonKind !== 'trpc' || e.jsonRoot === undefined) return e
+      const nextEntries = keptQuery.flatMap(e => {
+        if (e.key !== 'input' || e.jsonKind !== 'trpc' || e.jsonRoot === undefined) return [e]
         const picked = extractBatchElement(e.jsonRoot, idx)
+        if (picked.void) return []
         if (!picked.found) throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for tRPC GET input`)
         const serialized = JSON.stringify(picked.item)
-        return { ...e, value: serialized, rawValue: encodeURIComponent(serialized), hasEquals: true }
+        return [{ ...e, value: serialized, rawValue: encodeURIComponent(serialized), hasEquals: true }]
       })
       const qs = nextEntries.map(e => (e.hasEquals ? `${e.rawKey}=${e.rawValue}` : e.rawKey)).join('&')
       return { method: 'GET', path: qs ? `${nextPathOnly}?${qs}` : nextPathOnly, headers: { ...tree.headers }, transport: 'trpc' }
     }
     const picked = extractBatchElement(f.jsonRoot, idx)
-    if (!picked.found && f.jsonRoot !== undefined) throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for tRPC POST batch`)
+    if (!picked.found && !picked.void && f.jsonRoot !== undefined) {
+      throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for tRPC POST batch`)
+    }
     const body = picked.found ? JSON.stringify(picked.item) : undefined
     const qs = keptQuery.map(e => (e.hasEquals ? `${e.rawKey}=${e.rawValue}` : e.rawKey)).join('&')
     return {
