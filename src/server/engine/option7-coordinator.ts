@@ -31,7 +31,7 @@ import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
-import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { isVerdictRedirect, Option7C12Runtime, VERDICT_TOOL_NAMES, withTrailingLiveContext, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
+import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { codeMemoLensOf, isVerdictRedirect, Option7C12Runtime, parseToolSummary, VERDICT_TOOL_NAMES, withTrailingLiveContext, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
 import { buildDomainTopologyManifest, buildHunterAsset, isFullDuplexHuntersEnabled, offeredHunterLiveTools, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
 import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-world-seeder.ts'
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
@@ -220,9 +220,7 @@ class Option7Engine implements Option7ToolContext {
 
   constructor(deps: Option7EngineDeps) {
     this.deps = deps; this.now = deps.now ?? (() => Date.now())
-    if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) {
-      throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
-    }
+    if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
     this.allowedOrigins = normalizeApprovedOrigins(deps); this.credentialProvenance = deps.credentialProvenance ?? deps.verifier?.credentialProvenance ?? new CredentialProvenanceStore() // share the verifier/adjudicator store
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
@@ -280,7 +278,7 @@ class Option7Engine implements Option7ToolContext {
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
           onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}), ...((this.deps.fullDuplexHunters ?? isFullDuplexHuntersEnabled()) ? { executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true), liveToolNames: this.hunterLiveToolNames() } : {}),
-          resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)),
+          resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)), proveHypothesis: this.tier2ProveHost(), ...(this.deps.frontierStore ? { frontierStore: this.deps.frontierStore } : {}), // C11 Tier-2 hand-off + C7 durable lead frontier (same run SQLite handle, `lead` lane)
           runFocusedAsset: async (focusedAsset, lead) => {
             const cBefore = this.confirmed.length, exBefore = this.exchanges.length; this.leadAssetIds.set(lead.id, focusedAsset.assetId); await this.runAssetOwner(focusedAsset)
             const act = this.assetActivity.get(focusedAsset.assetId)
@@ -384,14 +382,7 @@ class Option7Engine implements Option7ToolContext {
     }
   }
 
-  /**
-   * Origin-coverage frontier exhaustion (classic investigator path). An asset owner runs ONE root branch, so a multi-origin
-   * asset (e.g. sibling vhosts of one domain category) can settle after probing a single origin. Once the asset is engaged
-   * (>= 1 recorded exchange), the first approved HTTP origin of the asset that none of its branches touched gets a focused
-   * continuation branch over the same cached prefix, repeated while that frontier remains. A continuation that probes no new
-   * origin exhausts its target, so every iteration strictly shrinks the frontier: bounded by the asset's own origin set, no
-   * turn/round micro-cap; operator budgets, `shouldStop`, and the identical-action stall guard still govern every branch.
-   */
+  /** Origin-coverage frontier exhaustion (classic investigator path): an asset owner runs ONE root branch, so a multi-origin asset (e.g. sibling vhosts) can settle after probing one origin. Once engaged (>= 1 recorded exchange), the first approved HTTP origin of the asset none of its branches touched gets a focused continuation over the same cached prefix, repeated while that frontier remains. A continuation probing no new origin exhausts its target, so the frontier strictly shrinks (bounded by the asset's own origins, no turn/round micro-cap); operator budgets, `shouldStop` and the identical-action stall guard still govern every branch. */
   private async runOriginCoverage(asset: CrownJewelAsset): Promise<void> {
     const prefix = this.assetPrefixes.get(asset.assetId), act = this.assetActivity.get(asset.assetId)
     const origins = [...new Set(asset.origins.map(canonicalOrigin).filter((o): o is string => o !== null && this.allowedOrigins.includes(o)))]
@@ -426,7 +417,7 @@ class Option7Engine implements Option7ToolContext {
   /** Source tools carry no per-asset quota: the identical-call stall guard runs before dispatch (`runBranchLoop` / hunters). */
   consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } { return { allowed: true, used: this.activityFor(assetId).sourceBudget.totalCalls, limit: Number.MAX_SAFE_INTEGER } }
 
-  private hunterLiveToolNames(): string[] { const h = this.deps.oracleHandlers; return offeredHunterLiveTools(this.activeToolNames, { verifyClaim: !!h?.submitVerifyScript?.verifyClaim, runExperiment: !!h?.runExperimentPlan }) } // C3-P1 S5 full-duplex hunter live tools this run can execute (verify_claim / run_experiment only with their host handlers; prove_boundary with its verdict hosts)
+  private hunterLiveToolNames(): string[] { const h = this.deps.oracleHandlers; return offeredHunterLiveTools(this.activeToolNames, { verifyClaim: !!h?.submitVerifyScript?.verifyClaim, runExperiment: !!h?.runExperimentPlan, proveHypothesis: Boolean(h?.proveHypothesis) }) } // C3-P1 S5 full-duplex hunter live tools this run can execute (verify_claim / run_experiment / prove_hypothesis only with their host handlers; prove_boundary with its verdict hosts)
   /** Dispatch one hunter call host-side: repo-jailed source tools under the identical-call stall guard, or (`live`) wire / verdict tools with the same executors, tool-mix + verdict accounting as an investigator branch. */
   private async executeHunterTool(sessionId: string, action: InvestigatorAction, live = false): Promise<string> {
     if (!(live ? this.hunterLiveToolNames().includes(action.tool) : SOURCE_CALL_TOOLS.has(action.tool) && this.activeToolNames.includes(action.tool))) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })
@@ -434,23 +425,18 @@ class Option7Engine implements Option7ToolContext {
     const act = this.activityFor(asset.assetId), { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>, signature = sourceCallSignature(action.tool, args)
     if (!live && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed) return renderSourceCapNudge(action.tool, act.sourceBudget, signature)
     this.bumpTool(action.tool); if (live && VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
-    const summary: string = isOracleToolAction(action) ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action) : await executeInvestigatorAction(live ? this.dispatchCtx(action) : this, `hunter_${sessionId}`, asset, action)
+    const summary: string = isOracleToolAction(action) ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action) : await executeInvestigatorAction(this.dispatchCtx(action, codeMemoLensOf(sessionId)), `hunter_${sessionId}`, asset, action)
     if (!live) return summary; const gated = this.c12.economy(`hunter_${sessionId}`).observe({ tool: action.tool, args, summary }).summary // C12 VerdictGate: hunter verdicts strike like branch verdicts
     this.recordSignal(act, action, gated); return gated
   }
   memoSourceTool(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string { return this.c12.sourceToolResult(tool, args, read) } /* C12 CodeMemo: identical read_source / grep_source across branches + hunters reuse one jailed read */
   mintWatermark(): number { return this.toolCounts.mint_canary } /* direct-oracle verify-cap evidence watermark (C3-P1 S4) */ private bumpTool(tool: string): void { const c = this.toolCounts as Record<string, number>; if (tool in c || VERDICT_TOOLS.has(tool)) c[tool] = (c[tool] ?? 0) + 1 }
 
-  /**
-   * Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict is a kernel reject eligible
-   * for repair / Tier-2 escalation — compiled-draft rejects AND direct-oracle rejects (`compiled: false`), which the
-   * pre-v11 `compiled === true` filter silently dropped. Live wire sends reset the source-call stall window.
-   */
+  /** Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict (compiled-draft AND direct-oracle `compiled: false`) is a kernel reject eligible for repair / Tier-2 escalation; live wire sends reset the source-call stall window. */
   private recordSignal(act: AssetActivity, action: InvestigatorAction, summary: string): void {
     const verdictTool = VERDICT_TOOLS.has(action.tool)
     if (!verdictTool && action.tool !== 'http_send' && action.tool !== 'race_burst') return
-    let out: Record<string, unknown>
-    try { const parsed: unknown = JSON.parse(summary); if (!parsed || typeof parsed !== 'object') return; out = parsed as Record<string, unknown> } catch { return }
+    const out = parseToolSummary(summary); if (!out) return
     if (verdictTool) {
       if (out.alreadyConfirmed === true) { act.verifyCalls = Math.max(0, act.verifyCalls - 1); return }
       if (out.verified === false && !isVerdictRedirect(out)) { // a typed `use_prove_hypothesis` redirect is routing, not a kernel reject
@@ -501,7 +487,7 @@ class Option7Engine implements Option7ToolContext {
             : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action)
         const { summary, tripped } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary }) // C12 VerdictGate: identical strike #2 trips
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
-        if (!progress && !tripped && (VERDICT_TOOLS.has(action.tool) || summary.includes('"wireSent":true'))) progress = true // live evidence is progress even when repeated; a tripped verdict (even one reporting wireSent) never is
+        if (!progress && !tripped && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true // live evidence is progress even when repeated; a tripped verdict (even one reporting wireSent) never is
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
@@ -574,13 +560,25 @@ class Option7Engine implements Option7ToolContext {
     catch (err) { this.notes.push(`model turn failed: ${err instanceof Error ? err.message : String(err)}`); return [] }
   }
 
+  /** C11 Tier-2 `use_prove_hypothesis` host for the Lead Market: the run's compiler (persisting via the verify_chain seam) whose kernel confirmations also land on this run's finding / confirmed-endpoint / evidence-bus ledgers, as a model `prove_hypothesis` does through `onConfirmed`. */
+  private tier2ProveHost(): Option7OracleHandlers['proveHypothesis'] {
+    const host = this.deps.oracleHandlers?.proveHypothesis, run = host?.run
+    return !host || !run ? host : { ...host, run: async (spec, env) => {
+      const res = await run(spec, env), cls = spec.hypothesisClass, { origin, path } = spec.target, method = spec.target.method.toUpperCase(), { assetId, invariants } = env.asset, principalId = spec.attackerPersona
+      if (res.status !== 'confirmed' || res.planId !== env.planId || res.hypothesisClass !== cls) return res // the adapter discards a plan-mismatched verdict too
+      const kind: SecurityInvariantKind = /^(tenancy_|secondary_fk|field_scope)/.test(cls) ? 'tenant_isolation' : 'privilege_boundary', invariantKind = (invariants.find(i => i.kind === kind) ?? invariants[0])?.kind ?? kind
+      const findingId = res.findingId ?? `v9_finding_${this.confirmed.length + 1}`, draftId = `tier2_hypothesis_${cls}`, summary = `prove_hypothesis ${cls}: ${res.reasonCode}`
+      this.confirmed.push({ findingId, assetId, invariantKind, principalId, draftId, summary, terminal: { origin, method, path, impactTier: MUTATION_VERBS.has(method) ? 'privileged_state_mutation' : 'read_disclosure' }, verifierReason: summary })
+      this.confirmedEndpoints.record({ findingId, origin, method, path, invariantKind, source: 'verify_chain' }); this.bus.publish({ kind: 'invariant_falsified', assetId, invariantKind, principalId, findingId, draftId, summary }); return res
+    } }
+  }
   /** C2-P1: `http_send` `arm: 'setup' | 'control'` runs through a per-call view admitting arm-only (high-privilege) personas and tagging the transport request as a non-probe arm (live seam: never a verify terminal). */
-  private dispatchCtx(action: InvestigatorAction): Option7ToolContext {
+  private dispatchCtx(action: InvestigatorAction, memoLens?: ReturnType<typeof codeMemoLensOf>): Option7ToolContext { // `memoLens`: a hunter session's lens, recorded as the CodeMemo producer of its source reads
     const arm = action.tool === 'http_send' && (action.arm === 'setup' || action.arm === 'control') ? action.arm : undefined, base = this.principalPolicy()
-    if (!arm) return this
+    if (!arm && !memoLens) return this
     const scoped = 'allowedPrincipalIds' in base ? base as ArmScopedPrincipalPolicy : null, policy = scoped ? { ...scoped, allowedPrincipalIds: [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] } : base
-    const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }
-    return new Proxy(this, { get: (t, k) => (k === 'principalPolicy' ? () => policy : k === 'deps' ? deps : (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))) })
+    const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }, memo = (tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string => this.c12.sourceToolResult(tool, args, read, memoLens)
+    return new Proxy(this, { get: (t, k) => (arm && k === 'principalPolicy' ? () => policy : arm && k === 'deps' ? deps : memoLens && k === 'memoSourceTool' ? memo : (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))) })
   }
   /** C2-P1 `resolveHandlerSlice`: typed `missingFacts` + up to ±60 repo-jailed handler lines centred on the lead's `file:line` (within the 4 KB Tier-2 slice budget); `undefined` without readable source. */
   private handlerSliceFor(lead: ExecutableLead, assetId?: string): string | undefined {

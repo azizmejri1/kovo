@@ -312,6 +312,24 @@ function persistSurfaceDelta(input: Phase0SurfaceFinalizeInput, delta: SurfaceDe
   return { endpoints: endpointIds.size, params }
 }
 
+/** Value-free `phase0.surface_fold` truncation telemetry: one row per (provider, budget, reason), so the row count is bounded by the registered providers' budgets (never an ad-hoc cap). */
+export interface Phase0SurfaceTruncationSummary {
+  /** Raw truncation records (RouteGuardIR origin-attribution drops, extraction ceilings, detector budgets). */
+  readonly truncationCount: number
+  readonly truncations: ReadonlyArray<Phase0TruncationRecord & { readonly records: number }>
+}
+
+export function summarizeSurfaceTruncations(truncations: readonly Phase0TruncationRecord[]): Phase0SurfaceTruncationSummary {
+  const groups = new Map<string, Phase0TruncationRecord & { readonly records: number }>()
+  for (const t of truncations) {
+    const key = JSON.stringify([t.providerId, t.budget, t.reason ?? null]), prev = groups.get(key)
+    groups.set(key, prev
+      ? { ...prev, limit: Math.max(prev.limit, t.limit), dropped: prev.dropped + t.dropped, records: prev.records + 1 }
+      : { providerId: t.providerId, budget: t.budget, limit: t.limit, dropped: t.dropped, ...(t.reason ? { reason: t.reason } : {}), records: 1 })
+  }
+  return { truncationCount: truncations.length, truncations: [...groups.values()] }
+}
+
 /**
  * Phase-0 tail (call BEFORE `updateRunPhase0Completed`): fold the operation ledger, run the discovery SPI, and persist
  * its surface so RouteGuardIR / ledger operations are in `endpoints` when Phase-0 is marked complete.
@@ -320,6 +338,6 @@ export async function finalizePhase0DiscoverySurface(input: Phase0SurfaceFinaliz
   const ledger = foldOperationLedgerIntoSurface(input)
   const { delta, ...summary } = await runPhase0DiscoverySpi(input)
   const persisted: Phase0SurfacePersisted = { ledger, spi: persistSurfaceDelta(input, delta) }
-  input.storage.event(input.runId, 'phase0.surface_fold', 'Phase-0 folded operation-ledger + discovery SPI surface into endpoints.', { ...persisted })
+  input.storage.event(input.runId, 'phase0.surface_fold', 'Phase-0 folded operation-ledger + discovery SPI surface into endpoints.', { ...persisted, ...summarizeSurfaceTruncations(summary.truncations) })
   return { ...summary, persisted }
 }

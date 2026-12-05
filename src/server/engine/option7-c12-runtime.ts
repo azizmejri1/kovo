@@ -30,7 +30,7 @@
  */
 import { resolveBranchMaxTurns } from '../run-safety-budgets.ts'
 import { applyLiveWorldStateAndDigest } from './confirmed-endpoint-ledger.ts'
-import { disposeCodeMemo, getOrCreateCodeMemo, type CodeMemo, type CodeMemoStats } from './code-memo.ts'
+import { disposeCodeMemo, getOrCreateCodeMemo, HUNTER_LENS_DESCRIPTORS, HUNTER_LENSES, type CodeMemo, type CodeMemoStats, type HunterLens } from './code-memo.ts'
 import { startStartupLanes, type StartupLanesHandle, type StartupTimingMetrics } from './startup-lanes.ts'
 import { normalizeVerdictOpKey, VerdictGate, type VerdictGateDecision, type VerdictGateStats, type VerdictGateTripRecord } from './verdict-gate.ts'
 import { disposeWorldEscrow, getOrCreateWorldEscrow, type WorldEscrow, type WorldEscrowOutcome, type WorldEscrowStats, type WorldRequirement } from './world-escrow.ts'
@@ -77,6 +77,16 @@ export interface VerdictSignalInput {
   readonly resolveExchangeOp?: (exchangeId: string) => string | undefined
 }
 
+/** Structured view of a JSON tool summary: the top-level object, or `null` for prose / non-object summaries (never substring sniffing). */
+export function parseToolSummary(summary: string): Record<string, unknown> | null {
+  try { const parsed: unknown = JSON.parse(summary); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null } catch { return null }
+}
+
+/** CodeMemo provenance lens of a caller: a hunter session's legacy lens id maps through the C12 fold; investigator branches (and unfolded sessions) hunt authz. */
+export function codeMemoLensOf(callerLensId: string | undefined): HunterLens {
+  return HUNTER_LENSES.find(lens => (HUNTER_LENS_DESCRIPTORS[lens].foldsLegacyLenses as readonly string[]).includes(callerLensId ?? '')) ?? 'authz-tenancy'
+}
+
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
@@ -105,13 +115,8 @@ function opKeyOf(input: VerdictSignalInput, out: Readonly<Record<string, unknown
 /** Extract the gate key from a verdict tool's JSON summary; `null` unless it is a `verified: false` verdict. */
 export function verdictRejectSignal(input: VerdictSignalInput): VerdictRejectSignal | null {
   if (!VERDICT_TOOL_NAMES.has(input.tool)) return null
-  let out: Record<string, unknown>
-  try {
-    const parsed: unknown = JSON.parse(input.summary)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    out = parsed as Record<string, unknown>
-  } catch { return null } // non-JSON summaries are host refusals (policy / not offered), never kernel rejects
-  if (out.verified !== false || out.alreadyConfirmed === true || isVerdictRedirect(out)) return null
+  const out = parseToolSummary(input.summary) // non-JSON summaries are host refusals (policy / not offered), never kernel rejects
+  if (!out || out.verified !== false || out.alreadyConfirmed === true || isVerdictRedirect(out)) return null
   const oracleClass = str(out.directOracle) ?? str(out.oracle) ?? (out.compiled === true ? 'compiled' : input.tool)
   const failedStage = str(out.failedStage) ?? (out.cachedDenial === true ? 'preflight_cap' : out.compiled === false && str(out.errorCode) ? 'preflight' : 'verify')
   return { opKey: opKeyOf(input, out), oracleClass, reasonCode: reasonCodeOf(out), failedStage }
@@ -180,9 +185,7 @@ export interface Option7C12RuntimeOptions {
 }
 
 /** Operation a wire-sending tool outcome touched (recorded exchange first, then the call's own method + path / url). */
-function wireOpOf(input: Omit<VerdictSignalInput, 'evidenceEpoch'>): string | undefined {
-  let out: Record<string, unknown> = {}
-  try { const parsed: unknown = JSON.parse(input.summary); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) out = parsed as Record<string, unknown> } catch { return undefined } // prose summary: unknown operation => counts as new evidence
+function wireOpOf(input: Omit<VerdictSignalInput, 'evidenceEpoch'>, out: Readonly<Record<string, unknown>>): string | undefined {
   const exchangeId = str(out.exchangeId) ?? (Array.isArray(out.exchangeIds) ? str(out.exchangeIds[0]) : undefined)
   const fromExchange = exchangeId ? input.resolveExchangeOp?.(exchangeId) : undefined
   if (fromExchange) return fromExchange
@@ -275,7 +278,7 @@ export class Option7C12Runtime {
         const input = raw.resolveExchangeOp || !this.#resolveExchangeOp ? raw : { ...raw, resolveExchangeOp: this.#resolveExchangeOp }
         if (!VERDICT_TOOL_NAMES.has(input.tool)) {
           if (input.tool === 'mint_canary') evidenceEpoch += 1
-          else if (input.summary.includes('"wireSent":true')) { const op = wireOpOf(input); if (op === undefined || !rejectedOps.has(normalizeVerdictOpKey(op))) evidenceEpoch += 1 }
+          else { const out = parseToolSummary(input.summary), op = out?.wireSent === true ? wireOpOf(input, out) : null; if (op !== null && (op === undefined || !rejectedOps.has(normalizeVerdictOpKey(op)))) evidenceEpoch += 1 } // structured wire evidence only (never substring sniffing)
           return { summary: input.summary, tripped: false }
         }
         const gated = this.gateVerdict(branchId, { ...input, evidenceEpoch })
@@ -346,28 +349,29 @@ export class Option7C12Runtime {
   }
 
   /** Memoize a handler source window (`filePath`, `line`) across Lead Market passes and lenses. */
-  sourceWindow<T extends { readonly relPath: string; readonly startLine: number; readonly endLine: number; readonly content: string }>(filePath: string, line: number, read: () => T | null): Pick<T, 'relPath' | 'startLine' | 'endLine' | 'content'> | null {
+  sourceWindow<T extends { readonly relPath: string; readonly startLine: number; readonly endLine: number; readonly content: string }>(filePath: string, line: number, read: () => T | null, lens: HunterLens = 'authz-tenancy'): Pick<T, 'relPath' | 'startLine' | 'endLine' | 'content'> | null {
     const key = { filePath, symbolOrRange: `window:${line}` }
-    const hit = this.memo.get(key, 'authz-tenancy')
+    const hit = this.memo.get(key, lens)
     if (hit) return JSON.parse(hit.summary) as Pick<T, 'relPath' | 'startLine' | 'endLine' | 'content'>
     const fresh = read()
     if (!fresh) return null
     const window = { relPath: fresh.relPath, startLine: fresh.startLine, endLine: fresh.endLine, content: fresh.content }
-    this.memo.put(key, { kind: 'handler', summary: JSON.stringify(window), lens: 'authz-tenancy' })
+    this.memo.put(key, { kind: 'handler', summary: JSON.stringify(window), lens })
     return window
   }
 
   /**
    * CodeMemo for model-issued `read_source` / `grep_source`: an identical call on any branch, fork, or hunter session of
    * the run reuses one jailed read (the repo is read-only for the run). Only `ok: true` results are memoized; summaries
-   * over the memo's per-entry byte bound are served fresh (counted as `rejectedOversize`).
+   * over the memo's per-entry byte bound are served fresh (counted as `rejectedOversize`). `lens` is the caller's lens
+   * (`codeMemoLensOf`), recorded as the entry's producer so cross-lens reuse is attributed truthfully.
    */
-  sourceToolResult(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string {
+  sourceToolResult(tool: string, args: Readonly<Record<string, unknown>>, read: () => string, lens: HunterLens = 'authz-tenancy'): string {
     const key = { filePath: str(tool === 'grep_source' ? args.pathPrefix : args.path) ?? '.', symbolOrRange: sourceCallKey(tool, args) }
-    const hit = this.memo.get(key, 'authz-tenancy')
+    const hit = this.memo.get(key, lens)
     if (hit) return hit.summary
     const fresh = read()
-    if (fresh.startsWith('{"ok":true')) this.memo.put(key, { kind: 'other', summary: fresh, lens: 'authz-tenancy' })
+    if (parseToolSummary(fresh)?.ok === true) this.memo.put(key, { kind: 'other', summary: fresh, lens })
     return fresh
   }
 
