@@ -82,7 +82,8 @@ const TARGET_APP_BIGRAMS = [['cal', 'com']] as const
 const PLATFORM_INTEGRATION_CEILINGS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
   'src/server/boundary/auth/adapters/supabase.ts': { supabase: 4 },
   'src/server/boundary/auth/browser-session-auth.ts': { supabase: 2 },
-  'src/server/boundary/auth/persona-auth.ts': { supabase: 139 },
+  'src/server/boundary/auth/persona-auth-supabase.ts': { supabase: 70 },
+  'src/server/boundary/auth/persona-auth.ts': { supabase: 85 },
   'src/server/boundary/auth/registry.ts': { supabase: 3 },
   'src/server/boundary/auth/spi.ts': { supabase: 2 },
   'src/server/boundary/custody/vault-secret-needles.ts': { supabase: 1 },
