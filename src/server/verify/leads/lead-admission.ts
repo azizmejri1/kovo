@@ -169,7 +169,11 @@ function admitPremiseGap(c: LeadCandidate, probe: LeadHostExchange): LeadWitness
   if (!snapshot) return 'premise_snapshot_missing'
   if (snapshot.claims.probe !== probe.exchangeId) return 'premise_snapshot_probe_mismatch'
   const effect = premiseEffect(c, snapshot)
-  const edited = effect ? bindHostRolePremise(snapshot, () => effect) : null
+  // `premise_gap` means the kernel rejected the recorded premise, so a malformed citation that merely CLAIMED
+  // `hostVerified` (invalid whitebox guard / schema / effect field) must not block the host-bound substitution.
+  const prior = snapshot.policyPremise
+  const rejected = prior ? { ...snapshot, policyPremise: { ...prior, hostVerified: false } } : snapshot
+  const edited = effect ? bindHostRolePremise(rejected, () => effect) : null
   if (!edited) return 'premise_unsubstitutable'
   if (!evaluateCounterfactualPremiseKernel(snapshot, edited.policyPremise).confirmed)
     return 'counterfactual_not_confirmed'

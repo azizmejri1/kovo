@@ -214,7 +214,9 @@ function kx(
     ...(body !== undefined ? { responseBody: JSON.stringify(body), responseJson: body } : {}),
   }
 }
-function rbacSnapshot(opts: { dropPriv?: boolean } = {}): KernelInputSnapshotV1 {
+function rbacSnapshot(
+  opts: { dropPriv?: boolean; premise?: IntraTenantRbacInput['premise'] } = {},
+): KernelInputSnapshotV1 {
   const rotate = '/api/orgs/org-a/api-keys/rotate',
     list = '/api/orgs/org-a/api-keys'
   const priv = kx('owner_rotate', 1, 'POST', rotate, 'owner_a', 'owner', 200)
@@ -231,7 +233,7 @@ function rbacSnapshot(opts: { dropPriv?: boolean } = {}): KernelInputSnapshotV1 
   })
   const input: IntraTenantRbacInput = {
     probeExchange: probe,
-    premise: null,
+    premise: opts.premise ?? null,
     ...(opts.dropPriv ? {} : { privilegedControlExchange: priv }),
     targetTenant: 'tenant-a',
     beforeReadExchange: before,
@@ -627,4 +629,64 @@ test('a VerificationLead is never assignable to a Finding and carries no severit
   for (const k of ['severity', 'replaySpecId', 'verificationTier', 'title', 'status'])
     assert.equal(k in lead, false, k)
   assert.ok(Object.isFrozen(lead))
+})
+
+// A host-claimed whitebox guard citation that does not bind the probed route (kernel: invalid_whitebox_guard_premise).
+const MISCITED_GUARD: IntraTenantRbacInput['premise'] = {
+  kind: 'whitebox_guard',
+  hostVerified: true,
+  operationKey: bindHostRolePremise(rbacSnapshot(), () => EFFECT)!.policyPremise!.operationKey,
+  requiredRole: 'owner',
+  scope: 'target',
+  file: 'src/routes/keys.ts',
+  line: 12,
+  symbol: 'rotateKey',
+  guardPattern: 'requireAuth()',
+}
+
+test('premise citation errors are premise_gap: never poison a pending lead, admit only via counterfactual + witness', () => {
+  for (const code of [
+    'invalid_whitebox_guard_premise',
+    'invalid_schema_role_premise',
+    'invalid_role_defining_mutation_premise',
+    'unknown_premise_kind',
+  ]) {
+    assert.equal(classifyKernelRejectCode(code), 'premise_gap', code)
+  }
+  for (const code of ['probe_not_ok', 'canary_absent_from_probe_data', 'actor_role_not_below_required']) {
+    assert.equal(classifyKernelRejectCode(code), 'refuted', code)
+  }
+  const miscited = rbacSnapshot({ premise: MISCITED_GUARD })
+  assert.equal(miscited.verdict.reasonCode, 'invalid_whitebox_guard_premise')
+  const retry = candidate({
+    reasonCode: 'invalid_whitebox_guard_premise',
+    kernelSnapshot: miscited,
+    exchanges: [PROBE, ANON_DENIED, VIEWER_403],
+  })
+  // The host-claimed (but kernel-rejected) citation no longer blocks the host-bound substitution.
+  const direct = admit(retry)
+  assert.equal(direct.admitted, true)
+  assert.equal(direct.admitted && direct.lead.admitClass, 'premise_gap')
+  // Clean twin: a mis-cited retry with no independent witness still admits nothing.
+  assert.equal(dropReason({ ...retry, exchanges: [PROBE, ANON_DENIED] }), 'no_independent_witness')
+
+  // Escrow: missing premise -> mis-cited retry keeps the key alive (no refuted event) and yields one lead.
+  const events: ReviewLeadEscrowEvent[] = []
+  const escrow = createReviewLeadEscrow({ onEvent: e => events.push(e) })
+  escrow.observeRejection(candidate({ exchanges: [PROBE, ANON_DENIED, VIEWER_403] }))
+  escrow.observeRejection({ ...retry, kernelSnapshot: null })
+  assert.equal(escrow.flush().length, 1)
+  assert.equal(events.filter(e => e.type === 'v9.lead.refuted').length, 0)
+
+  // A genuine security-claim refutation on the same key still poisons it.
+  const refuted = createReviewLeadEscrow()
+  refuted.observeRejection(candidate({ exchanges: [PROBE, ANON_DENIED, VIEWER_403] }))
+  refuted.observeRejection({ ...retry, reasonCode: 'probe_not_ok' })
+  assert.equal(refuted.flush().length, 0)
+
+  // Clean twin through the escrow: premise gap + mis-cited retry without a witness -> 0 leads.
+  const clean = createReviewLeadEscrow()
+  clean.observeRejection(candidate())
+  clean.observeRejection({ ...retry, exchanges: [PROBE, ANON_DENIED] })
+  assert.equal(clean.flush().length, 0)
 })
