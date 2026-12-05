@@ -128,6 +128,8 @@ interface FindingSinkDeps {
   readonly coverage?: FindingCoverageLedger
   /** Live run metrics the counter writes through to (`getMetrics()` / worker outcome text). */
   readonly metrics?: { confirmedPersisted: number }
+  /** C19 W1: every confirmed operation suppresses the run's review leads on it (`RunSession` escrow). */
+  readonly onConfirmedOperation?: (origin: string, method: string, path: string) => void
 }
 
 export interface FindingSink {
@@ -383,6 +385,7 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
       exchangeIds: [...(finding.exchangeIds ?? [])],
     })
     storage.supersedeVerificationLeadByOperation(run.id, outcome.origin, operationKey, persistedId)
+    deps.onConfirmedOperation?.(outcome.origin, outcome.method, outcome.path)
     const ref = { findingId: persistedId, created: persistedId === findingId }
     count(ref)
     return ref

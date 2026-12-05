@@ -64,6 +64,7 @@ import {
 import { hydratePersonaLedgerFromStorage } from '../engine/persona-object-ledger.ts'
 import { loadRuntimeServerActionsFromStorage } from '../engine/probing-helpers.ts'
 import { closeRunSession } from './run-session-close.ts'
+import { createRunSessionLeadEscrow, observeLeadConfirmed } from './run-session-leads.ts'
 import { adoptV9RunWorldState } from '../engine/run-world-state.ts'
 import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
 
@@ -277,7 +278,14 @@ export function openRunSession(
   })
   hydratePersonaLedgerFromStorage(personaLedger, storage, run.id, secrets)
   const coverage = createV9CoverageLedger(graph, run, assignment.id)
-  const findingSink = graph.findingSink.bind({ assignment, secrets, coverage, metrics })
+  const findingSink = graph.findingSink.bind({
+    assignment,
+    secrets,
+    coverage,
+    metrics,
+    onConfirmedOperation: (origin, method, path) =>
+      observeLeadConfirmed(reviewLeadEscrow, trace, origin, method, path),
+  })
   const repoDir = resolveV9RepoDir(storage, run.projectId)
   const runtimeServerActions = loadRuntimeServerActionsFromStorage(storage, run.id)
   const statics = collectStaticAdvisory(
@@ -295,6 +303,9 @@ export function openRunSession(
     runtimeCatalogs,
     approvedOrigins,
   )
+  // C19 W1 (C19-E1): ONE silent review-lead escrow per session, identical for both turn sources (the sink's confirm
+  // hook above only fires once the session is open).
+  const reviewLeadEscrow = createRunSessionLeadEscrow(graph, run, routes.length)
   let closed = false
   const close = (input: LiveRunSessionClose): void => {
     if (closed) return
@@ -327,6 +338,7 @@ export function openRunSession(
     obligations: statics.obligations,
     policyLeads: statics.policyLeads,
     hostRolePremises: statics.hostRolePremises,
+    reviewLeadEscrow,
     sdlOperations: mergeGraphqlSdlOperations(
       statics.diskSdlOperations,
       runtimeCatalogs.sdlOperations,

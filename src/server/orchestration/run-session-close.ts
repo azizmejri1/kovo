@@ -13,6 +13,7 @@ import {
 import { releaseV9RunWorldState } from '../engine/run-world-state.ts'
 import { FrontierStore } from '../storage/repos/frontier-store.ts'
 import type { RunSession } from './run-session.ts'
+import { settleRunSessionLeads } from './run-session-leads.ts'
 
 /** ONE finalizer for both turn sources: world state, clones, refreshers, worker, claim, coverage, seeded steps, run status. */
 export function closeRunSession(
@@ -105,6 +106,8 @@ export function closeRunSession(
   } catch {
     /* advisory */
   }
+  // C19 W1 (C19-E2..E5): every worker settled; flush + admit + persist review leads BEFORE the report is written.
+  settleRunSessionLeads(graph, run, session.reviewLeadEscrow)
   if (input.runStatus) settleRunStatus(session, input.runStatus, input.partialReport)
   graph.trace.count('seam.session.closed')
   try {

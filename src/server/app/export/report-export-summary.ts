@@ -177,7 +177,8 @@ export function appendReportFindingSections(
     }
   }
 
-  lines.push(...buildUnverifiedLeadsAppendix(unverifiedLeadItems, secrets))
+  const storedLeads = ctx.storage.listVerificationLeadsForRun(ctx.run.id)
+  lines.push(...buildUnverifiedLeadsAppendix(unverifiedLeadItems, secrets, false, storedLeads))
 
   if (unverifiedProminent.length || otherHeaderPosture.length) {
     lines.push(

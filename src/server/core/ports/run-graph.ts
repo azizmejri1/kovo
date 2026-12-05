@@ -23,6 +23,14 @@ const SEAM_COUNTERS = [
   'seam.session.closed',
   'seam.scope.registered',
   'seam.scope.disposed',
+  // C19 W1 review-lead escrow seam edges (C19-E1..E7).
+  'seam.lead.tapped',
+  'seam.lead.flushed',
+  'seam.lead.evaluated',
+  'seam.lead.admitted',
+  'seam.lead.persisted',
+  'seam.lead.refuted',
+  'seam.lead.confirmed_observed',
 ] as const
 type SeamCounter = (typeof SEAM_COUNTERS)[number]
 type SeamTraceSnapshot = Readonly<Record<SeamCounter, number>>

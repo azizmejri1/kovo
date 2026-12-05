@@ -203,7 +203,8 @@ function Toolbar({ tabs, folded, tab, setTab, filter, setFilter, filterRef, onFi
     <Tabs tabs={tabs} value={tab} onChange={setTab} label="Filter findings by status" />
     <LowPriorityFold tabs={folded} onPick={setTab} />
     <FilterBox ref={filterRef} value={filter} onChange={setFilter} onEnter={onFilterEnter} label="Filter findings" />
-    <Dropdown icon="sliders" title="Display options (⇧G cycles grouping)"
+    {/* Leads carry no severity: the grouping / display control only applies to finding tabs. */}
+    {tab !== 'leads' && <Dropdown icon="sliders" title="Display options (⇧G cycles grouping)"
       label={<><span className="text-fg-subtle">Group</span><span>{GROUPS.find(g => g[0] === group)?.[1]}</span></>}>
       <div className={RW.ddSec}>Grouping<KbdGroup keys={['⇧', 'G']} className="ml-auto" /></div>
       <Seg<Group> value={group} onChange={setGroup} options={GROUPS.slice(0, 3).map(([value, label]) => ({ value, label }))} fullWidth />
@@ -212,7 +213,7 @@ function Toolbar({ tabs, folded, tab, setTab, filter, setFilter, filterRef, onFi
       <Seg<Sort> value={sort} onChange={setSort} options={SORTS.map(([value, label]) => ({ value, label }))} fullWidth />
       <div className={RW.ddSec}>Density</div>
       <Seg<Density> value={density} onChange={setDensity} options={DENSITY.map(([value, label]) => ({ value, label }))} fullWidth label="Row density" />
-    </Dropdown>
+    </Dropdown>}
   </div>
 }
 

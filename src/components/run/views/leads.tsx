@@ -3,9 +3,15 @@
 // operator-dismissed leads follow in a quiet section. Actions are real server functions only
 // (`src/server/app/rpc/leads.ts`): Dismiss records an operator false-positive triage on the
 // backing row (server-rejected for confirmed findings); Re-verify asks the coordinator to
-// re-attempt confirmation (host-composed `inject_hint`) while the run can still plan.
-import { useMemo, useState } from 'react'
-import { dismissLeadAction, reverifyLeadAction } from '../../../actions-triage.ts'
+// re-attempt confirmation (host-composed `inject_hint`) while the run can still plan. Kernel-rejected
+// C19 verification leads (finding-free `verification_leads` store) are listed alongside and are
+// dismissed / re-verified by their stored lead id.
+import { useEffect, useMemo, useState } from 'react'
+import {
+  dismissLeadAction,
+  listVerificationLeadsAction,
+  reverifyLeadAction,
+} from '../../../actions-triage.ts'
 import type { RunLead } from '../../../report-summary.ts'
 import { useRun, useRunModel, useVerdict } from '../data.tsx'
 import { EmptyState } from '../display.tsx'
@@ -30,6 +36,55 @@ function leadMatches(l: RunLead, q: string): boolean {
     .every(t => hay.includes(t))
 }
 
+type StoredLeadWire = Awaited<ReturnType<typeof listVerificationLeadsAction>>['leads'][number]
+
+/** Project one stored verification lead into the tab's lead card shape (no severity). */
+function storedRunLead(l: StoredLeadWire, fallbackOrigin: string): RunLead {
+  return {
+    id: `lead:${l.leadId ?? l.title}`,
+    findingId: null,
+    title: l.title,
+    origin: l.origin ?? fallbackOrigin,
+    rejectCode: l.rejectCode,
+    missingFact: l.missingFact,
+    witnessKind: l.witnessKind,
+    gap: null,
+    trace: l.exchangeIds.map(exchangeId => ({ exchangeId })),
+    state: l.status === 'dismissed' ? 'dismissed' : 'open',
+    createdAt: null,
+  }
+}
+
+/** Stored (kernel-rejected) leads of the run, refetched whenever the run model refreshes. */
+function useStoredLeads(runId: string, origin: string, refreshKey: unknown) {
+  const [stored, setStored] = useState<{ leads: RunLead[]; ids: Map<string, string> }>({
+    leads: [],
+    ids: new Map(),
+  })
+  useEffect(() => {
+    let off = false
+    listVerificationLeadsAction({ data: { runId } })
+      .then(res => {
+        if (off) return
+        const ids = new Map<string, string>()
+        const leads = res.leads.map(l => {
+          const lead = storedRunLead(l, origin)
+          if (l.leadId) ids.set(lead.id, l.leadId)
+          return lead
+        })
+        setStored({ leads, ids })
+      })
+      .catch(() => {
+        // A stale / failed read leaves the finding-backed leads intact; the next refresh retries.
+        if (!off) setStored({ leads: [], ids: new Map() })
+      })
+    return () => {
+      off = true
+    }
+  }, [runId, origin, refreshKey])
+  return stored
+}
+
 export function LeadsView({
   filter = '',
   onClearFilter,
@@ -45,11 +100,10 @@ export function LeadsView({
   const toast = useToast()
   const [busyId, setBusyId] = useState<string | null>(null)
   const run = model.run
+  const stored = useStoredLeads(run.id, run.candidates[0]?.origin ?? '', verdict.leads)
+  const allLeads = useMemo(() => [...verdict.leads, ...stored.leads], [verdict.leads, stored.leads])
 
-  const leads = useMemo(
-    () => verdict.leads.filter(l => leadMatches(l, filter)),
-    [verdict.leads, filter],
-  )
+  const leads = useMemo(() => allLeads.filter(l => leadMatches(l, filter)), [allLeads, filter])
   const open = leads.filter(l => l.state === 'open')
   const dismissed = leads.filter(l => l.state === 'dismissed')
 
@@ -79,11 +133,16 @@ export function LeadsView({
     })
 
   const dismiss = async (l: RunLead, note: string) => {
-    if (!l.findingId) return
+    const leadId = stored.ids.get(l.id)
+    if (!l.findingId && !leadId) return
     setBusyId(l.id)
     try {
       await dismissLeadAction({
-        data: { runId: run.id, findingId: l.findingId, ...(note ? { notes: note } : {}) },
+        data: {
+          runId: run.id,
+          ...(leadId ? { leadId } : { findingId: l.findingId! }),
+          ...(note ? { notes: note } : {}),
+        },
       })
       await refresh()
       toast.show('Lead dismissed', { icon: 'check', sub: l.title })
@@ -103,6 +162,7 @@ export function LeadsView({
       await reverifyLeadAction({
         data: {
           runId: run.id,
+          ...(stored.ids.has(l.id) ? { leadId: stored.ids.get(l.id)! } : {}),
           title: l.title,
           ...(l.origin ? { origin: l.origin } : {}),
           ...(asset ? { targetAssetId: asset.id } : {}),
@@ -122,7 +182,7 @@ export function LeadsView({
     }
   }
 
-  if (!verdict.leads.length) {
+  if (!allLeads.length) {
     return (
       <EmptyState icon="findings" title="No unverified leads">
         Every observation in this run was either confirmed by automated replay or ruled out.
@@ -153,7 +213,7 @@ export function LeadsView({
       lead={l}
       trace={traceOf(l)}
       reverify={reverify}
-      canDismiss={Boolean(l.findingId) && l.state === 'open'}
+      canDismiss={Boolean(l.findingId || stored.ids.has(l.id)) && l.state === 'open'}
       busy={busyId === l.id || pending > 0}
       onOpenTrace={id => links.exchange(id)}
       onOpenFinding={id => nav.select({ kind: 'finding', id })}
