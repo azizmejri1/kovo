@@ -6,7 +6,10 @@
  *   3. `--no-llm` runs the same `runOption7MatrixSweepPipeline` (Phase-0 runtime catalog routes included) and writes a
  *      real `partial` report flag;
  *   4. `followRedirects` on a v9 engine request reaches the broker request;
- *   5. the planner and the confirmer sweep every `topology.pairs()` (victim tenant, attacker tenant) pair, 0 FP on the clean twin.
+ *   5. the planner and the confirmer sweep every `topology.pairs()` (victim tenant, attacker tenant) pair, 0 FP on the clean twin;
+ *   6. the agentic coordinator threads its run id as `canaryRunId` (parity with `--no-llm`), and dedup-merged kernel findings
+ *      return the PERSISTED row id;
+ *   7. live v9 exchanges persist the broker's alias-invariant principal `credential_fingerprint` (additive migration on legacy DBs).
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -14,6 +17,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
@@ -21,10 +25,12 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import { RunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { toRepoRelativeCodeLocation } from '../src/server/engine/finding-attribution.ts'
-import { persistConfirmedKernelFinding, toBrokerRequest } from '../src/server/engine/live-adapters.ts'
+import { createV9BrokerTransport, persistConfirmedKernelFinding, toBrokerRequest, type V9EgressCtx } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
 import { buildMatrixSweepPlan, personasFromGridPrincipals, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse } from '../src/server/engine/matrix-sweep.ts'
+import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
+import { runOption7V9Engine } from '../src/server/engine/option7-coordinator.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
@@ -109,6 +115,8 @@ test('kernel-confirmed findings persist canonical endpoint/endpointId/method/fin
   assert.ok(user.endpoint && user.endpoint !== '/' && !user.endpoint.includes('42'), `normalized surface_probe template, got ${user.endpoint}`)
   assert.equal(storage.listEndpoints(run.id).find(e => e.id === user.endpointId)?.source, 'surface_probe')
   assert.notEqual(note.fingerprintHash, user.fingerprintHash, 'distinct endpoints never collide')
+  const dup = persist('GET', '/api/notes/note_org-b_1')
+  assert.equal(dup?.id, note.id, 'same (origin, template, method, cwe) dedupes; the PERSISTED row id is returned, never a dangling fresh id')
 })
 
 test('v9 engine requests forward followRedirects to the broker request (absent => broker default)', () => {
@@ -165,4 +173,40 @@ test('--no-llm runner: Phase-0 runtime catalog routes reach the shared pipeline;
     assert.ok(seen.some(s => s.startsWith('GET /api/phase0-only/widgets')), `Phase-0 catalog route seeded by --no-llm, saw ${seen.slice(0, 8).join(', ')}`)
     assert.ok(events.includes('report.complete') && !events.includes('report.partial'), 'clean completion writes a complete report')
   }
+})
+
+test('agentic coordinator threads its run id as canaryRunId into the matrix sweep (parity with --no-llm)', async () => {
+  const app = notesApp(false), boundRunIds: string[] = [], origRegister = RunCanaryRegistry.prototype.register
+  RunCanaryRegistry.prototype.register = function (this: RunCanaryRegistry, handle) { boundRunIds.push(this.runId); return origRegister.call(this, handle) }
+  try {
+    await runOption7V9Engine({ runId: 'run_seam_agentic', leadMarketEnabled: false, matrixSweepEnabled: true, routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], assetConcurrency: 1, maxAssets: 1,
+      transport: req => app.transport(req), wireCatalog: new WireTemplateCatalog(), personaLedger: app.ledger,
+      verifier: async () => ({ verified: false, reason: 'none' }), turnDriver: async () => [{ tool: 'complete', summary: 'done' }] })
+  } finally { RunCanaryRegistry.prototype.register = origRegister }
+  assert.ok(app.attackers.size >= 1, 'agentic matrix sweep reached the cross-tenant read')
+  assert.ok(boundRunIds.length > 0 && boundRunIds.every(id => id === 'run_seam_agentic'), `agentic floor proof plans bind into the run registry, got ${JSON.stringify([...new Set(boundRunIds)])}`)
+})
+
+test('live v9 exchanges persist the alias-invariant principal credential_fingerprint; legacy DBs gain the column additively', async t => {
+  const { storage, run } = await withStore(t)
+  const assignment = storage.makeWorker(run, 'investigation', run.candidates[0]!, 'seam', 'test')
+  const brokerRes = (persona: string | null, principalFp: string | undefined) => ({ origin: ORIGIN, finalOrigin: ORIGIN, redirectOrigins: [], method: 'GET', pathAndQuery: '/api/notes', personaHandle: persona, status: 200, mediaType: 'application/json',
+    reqHeaders: {}, respHeaders: { 'content-type': 'application/json' }, body: '[]', bodySha256: 'x', bodyBytes: 2, bodyTruncated: false, durationMs: 1, credentialFingerprint: `salted-${persona}`, ...(principalFp ? { principalCredentialFingerprint: principalFp } : {}) })
+  const queue = [brokerRes('org_a_owner', '0123456789abcdef0123456789abcdef'), brokerRes(null, undefined)]
+  const e = { host: { storage, signal: new AbortController().signal, broker: { executeHttp: async () => queue.shift()! } }, run, assignmentId: assignment.id, grant: { personas: new Map() }, secrets: [],
+    metrics: { terminationReason: 'completed', probesSent: 0 }, recordedExchanges: [], exchangeMeta: new Map(), principalTiers: new Map(), deadlineMs: Date.now() + 60_000, breaker: new HostTimeoutBreaker({ requestTimeoutMs: 5_000, maxConsecutiveTimeouts: 2 }, {}) } as unknown as V9EgressCtx
+  const send = createV9BrokerTransport(e)
+  const persona = await send({ origin: ORIGIN, method: 'GET', path: '/api/notes', headers: {}, principalId: 'org_a_owner' }), anon = await send({ origin: ORIGIN, method: 'GET', path: '/api/notes', headers: {} })
+  assert.equal(storage.getExchange(run.id, persona.exchangeId).credentialFingerprint, '0123456789abcdef0123456789abcdef', 'principal (not persona-salted) fingerprint persisted')
+  assert.equal(storage.getExchange(run.id, anon.exchangeId).credentialFingerprint, null, 'absent fingerprint persists as NULL, never a placeholder')
+
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-seam-legacy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  new Store(dir).close()
+  const raw = new DatabaseSync(join(dir, 'kovo.sqlite')); raw.exec('ALTER TABLE broker_exchanges DROP COLUMN credential_fingerprint'); raw.close()
+  const reopened = new Store(dir)
+  try {
+    const cols = reopened.client.prepare('PRAGMA table_info(broker_exchanges)').all() as Array<{ name: string; notnull: number }>
+    assert.deepEqual(cols.filter(c => c.name === 'credential_fingerprint').map(c => c.notnull), [0], 'legacy DB gains a nullable credential_fingerprint column on open')
+  } finally { reopened.close() }
 })

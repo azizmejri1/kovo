@@ -103,8 +103,9 @@ export function persistConfirmedKernelFinding(input: {
     verificationTier: 'runtime_confirmed', findingKind: draft.hops.length >= 2 ? 'multi_step_chain' : undefined,
     replaySpecId: specRow.id, exchangeIds: exchangeIds.slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision, // kovo-cap: render:finding evidence list (full set on the receipt artifact)
   }
-  storage.upsertChainFinding(run, asset.id, finding, specRow.id, origins)
-  input.coverage.report({ origin, category: attribution.category, status: 'reported', summary: finding.title, linkedFindingId: findingId,
+  // Canonical attribution dedupes same (origin, template, method, cwe) terminals into one row: return the PERSISTED id.
+  const persistedId = storage.upsertChainFinding(run, asset.id, finding, specRow.id, origins)?.id ?? findingId
+  input.coverage.report({ origin, category: attribution.category, status: 'reported', summary: finding.title, linkedFindingId: persistedId,
     route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, exchangeIds: finding.exchangeIds ?? [] })
-  return findingId
+  return persistedId
 }

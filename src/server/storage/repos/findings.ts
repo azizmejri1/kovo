@@ -557,7 +557,7 @@ export class FindingsRepository {
     durationMs: number
     secrets?: readonly NamedSecret[]
     /** Redacted structural evidence captured pre-scrub by the broker. Fingerprints only. */
-    secretMatches?: readonly SecretMatch[]
+    secretMatches?: readonly SecretMatch[]; credentialFingerprint?: string | null // C10 alias-invariant principal fingerprint (broker `principalCredentialFingerprint`)
   }): BrokerExchange {
     this.assertTenantRun(input.runId)
     const secrets = input.secrets ?? []
@@ -594,7 +594,7 @@ export class FindingsRepository {
       reqHeaders: cleanReqHeaders,
       respHeaders: cleanRespHeaders,
       bodyPreview,
-      bodyArtifactId, reqBodyArtifactId: null,
+      bodyArtifactId, reqBodyArtifactId: null, credentialFingerprint: input.credentialFingerprint?.trim() || null,
       bodySha256,
       secretMatches: sanitizeSecretMatches(input.secretMatches, secrets),
       durationMs: Math.max(0, Math.round(input.durationMs)),

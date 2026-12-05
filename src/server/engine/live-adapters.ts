@@ -429,6 +429,7 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   const saved = host.storage.recordExchange({
     runId: run.id, assignmentId, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
     personaHandle: res.personaHandle ?? req.principalId ?? null, status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders, body: res.body, durationMs: res.durationMs, secrets,
+    credentialFingerprint: res.principalCredentialFingerprint ?? null, // C10 principal-disjointness: alias-invariant (the persona-salted `credentialFingerprint` stays on custody meta)
   })
   host.storage.noteEndpointProbe({ runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status })
   // Host-only kernel trace keeps the raw capture (never model-visible); minting reads it via attachRawCapture.
