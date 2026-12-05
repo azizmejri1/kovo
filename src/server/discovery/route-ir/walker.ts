@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import type { RouteIRBudget, RouteIRSourceFile, RouteIRTruncation } from './types.ts'
 
 // kovo-cap: physical:ROUTE_IR_WALK_OOM_GUARD
-const MAX_ROUTE_IR_FILES = 20_000
+const MAX_ROUTE_IR_FILES = 100_000
 const MAX_ROUTE_IR_FILE_BYTES = 512 * 1024
 const MAX_ROUTE_IR_TOTAL_BYTES = 192 * 1024 * 1024
 const MAX_ROUTE_IR_WALK_DEPTH = 24
@@ -30,6 +30,22 @@ export const DEFAULT_ROUTE_IR_BUDGET: RouteIRBudget = Object.freeze({
 const SOURCE_EXTS: readonly string[] = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.java', '.rb', '.php', '.rs']
 const CONFIG_NAMES: ReadonlySet<string> = new Set(['tsconfig.json', 'jsconfig.json'])
 const PRUNED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', '.next', '.turbo', '.nuxt', '.svelte-kit', '.vercel', 'dist', 'build', 'out', 'coverage', '.cache', 'vendor', '__pycache__', '.venv', 'venv', 'site-packages'])
+/** Doc-site build output / fixture / mock trees: pruned on the disk walk before they can consume the file budget. */
+const NOISE_DIRS: ReadonlySet<string> = new Set(['__fixtures__', '__mocks__', '__snapshots__', '.docusaurus', 'storybook-static', '.storybook'])
+
+/**
+ * Workspace-scope predicate: with `roots === null` every path is in scope. Otherwise a path is in scope when it lies
+ * under an allowed root, or (directories, and files directly inside them) is an ancestor of one, so the walk can reach
+ * the deployed app and still read workspace-level config (root `tsconfig.json`) without entering sibling app trees.
+ */
+export function isPathInRelRoots(path: string, roots: readonly string[] | null | undefined, isDir: boolean): boolean {
+  if (!roots) return true
+  const ancestorOfRoot = (dir: string): boolean => roots.some(r => dir === '' || r.startsWith(`${dir}/`))
+  if (roots.some(r => r === '' || path === r || path.startsWith(`${r}/`))) return true
+  if (isDir) return ancestorOfRoot(path)
+  const slash = path.lastIndexOf('/')
+  return ancestorOfRoot(slash < 0 ? '' : path.slice(0, slash))
+}
 
 export interface RouteIRWalkResult {
   readonly files: RouteIRSourceFile[]
@@ -172,8 +188,16 @@ class WalkBudget {
   }
 }
 
-/** Walk `root` (gitignore-aware, symlinks never followed) and read eligible sources within `budget`. */
-export function walkRouteIRFiles(root: string, budget: RouteIRBudget = DEFAULT_ROUTE_IR_BUDGET, signal?: AbortSignal): RouteIRWalkResult {
+/**
+ * Walk `root` (gitignore-aware, symlinks never followed) and read eligible sources within `budget`. `allowedRelRoots`
+ * (root-relative, see {@link isPathInRelRoots}) prunes non-deployed workspace app trees before they count against `maxFiles`.
+ */
+export function walkRouteIRFiles(
+  root: string,
+  budget: RouteIRBudget = DEFAULT_ROUTE_IR_BUDGET,
+  signal?: AbortSignal,
+  allowedRelRoots?: readonly string[] | null,
+): RouteIRWalkResult {
   const acc = new WalkBudget(budget)
   const visit = (relDir: string, depth: number, scopes: readonly IgnoreScope[]): void => {
     if (signal?.aborted) throw signal.reason ?? new DOMException('route-ir walk aborted', 'AbortError')
@@ -190,12 +214,13 @@ export function walkRouteIRFiles(root: string, budget: RouteIRBudget = DEFAULT_R
       if (entry.isSymbolicLink()) continue
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name
       if (entry.isDirectory()) {
-        if (PRUNED_DIRS.has(entry.name) || isIgnored(local, rel, true)) continue
+        if (PRUNED_DIRS.has(entry.name) || NOISE_DIRS.has(entry.name) || !isPathInRelRoots(rel, allowedRelRoots, true)) continue
+        if (isIgnored(local, rel, true)) continue
         if (depth + 1 > budget.maxDepth) { acc.dropped.maxDepth++; continue }
         visit(rel, depth + 1, local)
         continue
       }
-      if (!entry.isFile() || isIgnored(local, rel, false)) continue
+      if (!entry.isFile() || !isPathInRelRoots(rel, allowedRelRoots, false) || isIgnored(local, rel, false)) continue
       const isConfig = CONFIG_NAMES.has(entry.name)
       if (!isConfig && !isRouteIRSourcePath(rel)) continue
       let size: number

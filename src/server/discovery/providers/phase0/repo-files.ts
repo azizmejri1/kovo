@@ -78,7 +78,8 @@ export function readRepoRegularFile(path: string, maxBytes = 256 * 1024): string
   }
 }
 
-export function walkRepoFiles(rootDir: string, maxFiles = 10_000): string[] {
+// Physical OOM / wall-clock ceiling (large TS monorepos exceed 20k files); never a recall cap.
+export function walkRepoFiles(rootDir: string, maxFiles = 100_000): string[] {
   const out: string[] = []
   let rootReal: string
   try {

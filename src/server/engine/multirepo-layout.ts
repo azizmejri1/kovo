@@ -16,6 +16,7 @@ import {
 import { buildStaticRouteMatrix, type StaticRouteEntry, type StaticRouteMatrix } from './static-route-matrix.ts'
 import type { SiblingGuardAnomaly } from './sibling-guard-diff.ts'
 import { detectWorkspaceApps, type WorkspaceAppUnit } from './workspace-apps.ts'
+import { resolveDeployedWorkspaceScope } from '../discovery/workspace-scope.ts'
 
 export type { StaticRouteEntry, StaticRouteMatrix, StaticRouteKind, StaticSinkTag, StaticGuardRef, StaticAuthCall, StaticSinkHit, StaticConfigSignal } from './static-route-matrix.ts'
 export type { SiblingGuardAnomaly, SiblingGuardAnomalyType, SuggestedAuthState } from './sibling-guard-diff.ts'
@@ -354,7 +355,8 @@ function nestedAppConfigHosts(repoDir: string, repoName: string): Array<{ host: 
  * signals only. Returns bindings for repos whose best origin clears the minimum evidence score.
  */
 export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOriginBinding[] {
-  if (input.layout.kind !== 'repo_parent' || input.layout.repos.length === 0) return []
+  if (input.layout.kind === 'single') return correlateSingleOriginWorkspace(input)
+  if (input.layout.repos.length === 0) return []
   const shapes = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
     .map(hostShape).filter((s): s is HostShape => s !== null)
   if (shapes.length === 0) return []
@@ -427,6 +429,27 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
     scored.push({ repo, ranked: [...scores.entries()].sort((a, b) => b[1].score - a[1].score || lowerCmp(a[0], b[0])) })
   }
   return bindTwoPass(scored, shapes.length)
+}
+
+/**
+ * `single` layout: a single-origin monorepo binds the origin to its deployed app unit(s) + their workspace dependency
+ * closure (deploy evidence via `resolveDeployedWorkspaceScope`) instead of returning no correlation, which silently
+ * unioned every sibling app onto the origin. Fails open (`[]`) whenever the evidence does not discriminate.
+ */
+function correlateSingleOriginWorkspace(input: RepoOriginCorrelationInput): RepoOriginBinding[] {
+  const scope = resolveDeployedWorkspaceScope({
+    repoDir: input.rootDir, allowedOrigins: input.allowedOrigins, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}),
+  })
+  if (!scope.allowedRelRoots) return []
+  const origin = new URL(input.allowedOrigins.find(o => /^https?:\/\//i.test(o.trim()))!.trim()).origin.toLowerCase()
+  const deployed = new Map(scope.deployed.map(d => [d.relRoot, d] as const))
+  return scope.allowedRelRoots.map(relRoot => {
+    const app = deployed.get(relRoot)
+    return {
+      repoKey: (app?.appId ?? relRoot).toLowerCase(), relRoot, origins: [origin], score: app?.score ?? 0,
+      signals: app ? app.signals.slice(0, 6) : ['workspace-dep-closure'], // kovo-cap: render:binding signal summary
+    }
+  })
 }
 
 type RankedRepoScores = { readonly repo: RepoRoot; readonly ranked: ReadonlyArray<readonly [string, { readonly score: number; readonly signals: readonly string[] }]> }

@@ -31,6 +31,8 @@ import {
 } from '../route-ranking.ts'
 import { extractStaticFrameworkRoutes } from '../static-routes.ts'
 import type { DeclaredSurfaceSummary } from '../types.ts'
+import { isPathInRelRoots } from '../../../route-ir/walker.ts'
+import { resolveWorkspaceRootScope } from '../../../workspace-scope.ts'
 
 export async function phase0ExtractStaticGraph(run: Phase0RunCtx): Promise<void> {
   const { capProbePlanSample, capStaticExtractionWarnings } = run.host
@@ -90,13 +92,14 @@ export async function phase0ExtractStaticGraph(run: Phase0RunCtx): Promise<void>
         { reason: graphExtractionError, regexFallback: true },
       )
     }
+    const originMappings = graphExtraction?.originMappings ?? []
     const regexRoutesWithOrigins =
-      normalizedOrigins.length > 1 && graphExtraction?.originMappings.length
+      normalizedOrigins.length > 1 && originMappings.length
         ? regexExtracted.routes.map(route => {
             if (route.origin || route.originConfidence) return route
             const resolved = resolveRouteOrigin(
               repoQualifiedPath(route.codeLocation),
-              graphExtraction.originMappings,
+              originMappings,
               normalizedOrigins,
             )
             return {
@@ -107,9 +110,16 @@ export async function phase0ExtractStaticGraph(run: Phase0RunCtx): Promise<void>
             }
           })
         : regexExtracted.routes
+    // A single origin serves the deployed workspace app(s) only: undeployed sibling apps are never stamped onto it.
+    const scopeRoots = resolvePhase0WorkspaceScope(run)
+    const inScope = (route: { codeLocation: { repo: string; file: string } }): boolean =>
+      isPathInRelRoots(repoQualifiedPath(route.codeLocation), scopeRoots, false)
+    if (graphExtraction && scopeRoots) {
+      graphExtraction = { ...graphExtraction, routes: graphExtraction.routes.filter(inScope) }
+    }
     const merged = mergeStaticRouteExtractions({
       astRoutes: graphExtraction?.routes ?? [],
-      regexRoutes: regexRoutesWithOrigins,
+      regexRoutes: scopeRoots ? regexRoutesWithOrigins.filter(inScope) : regexRoutesWithOrigins,
       defaultOrigin: primaryOrigin,
     })
     for (const fw of graphExtraction?.frameworks ?? []) frameworksDetected.add(fw)
@@ -234,6 +244,34 @@ export async function phase0ExtractStaticGraph(run: Phase0RunCtx): Promise<void>
       codeSlice: run.codeSlices.codeSlice,
     },
   )
+}
+
+/**
+ * Resolves the deployed workspace scope of the mounted repos for a single-origin run and records the structured
+ * `phase0.workspace_scope.resolved` event (counts only). Returns `null` (fail open) when no unit discriminates.
+ */
+function resolvePhase0WorkspaceScope(run: Phase0RunCtx): readonly string[] | null {
+  const root = run.params.reposDir || run.staticSnapshot?.rootReal
+  if (!root || run.normalizedOrigins.length !== 1) return null
+  const scope = resolveWorkspaceRootScope({
+    root,
+    allowedOrigins: run.normalizedOrigins,
+    liveRoutes: [...run.dynamicPaths],
+    frameworkHints: [...run.techFingerprint],
+  })
+  run.storage.event(
+    run.runId,
+    'phase0.workspace_scope.resolved',
+    scope.allowedRelRoots
+      ? `Scoped static discovery to ${scope.counts.deployedApps} deployed workspace app(s); quarantined ${scope.counts.quarantinedApps} sibling app(s).`
+      : 'Workspace scope not discriminated; static discovery keeps every workspace unit.',
+    {
+      ...scope.counts,
+      scoped: scope.allowedRelRoots !== null,
+      reasons: [...new Set(scope.reasons)],
+    },
+  )
+  return scope.allowedRelRoots
 }
 
 /** Persists merged static routes (transport + canonical operation rows, params); returns the unmapped multi-origin route count. */

@@ -11,7 +11,8 @@
  *      adjudicated by the untouched `tenancy_canary` confirmation oracle.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { extname, join, relative } from 'node:path'
+import { extname, join, relative, sep } from 'node:path'
+import { isPathInRelRoots } from '../discovery/route-ir/walker.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import type { MatrixSweepPersona, MatrixSweepSlot } from './matrix-sweep.ts'
 import { isTrpcPath, materializeMultiParamPath } from './matrix-sweep-protocol-slots.ts'
@@ -30,6 +31,8 @@ export interface PlanTenantHeaderSwapInput {
   readonly victimOwner: MatrixSweepPersona | undefined; readonly attackerOwner: MatrixSweepPersona | undefined
   readonly repoDir?: string | null; readonly staticHeaders?: readonly string[]; readonly staticHints?: readonly StaticTenantHeaderHint[]
   readonly victimEntries?: readonly PersonaObjectEntry[]; readonly maxSlots?: number
+  /** Deployed workspace scope (repo-relative roots, `resolveDeployedWorkspaceScope`); `null` / absent scans every unit. */
+  readonly allowedRelRoots?: readonly string[] | null
 }
 
 export const MAX_TENANT_HEADER_SLOTS = 12
@@ -40,7 +43,8 @@ const SKIP_DIRS: ReadonlySet<string> = new Set([
   'tmp', '__pycache__', '.venv', 'test', 'tests', '__tests__', 'spec', 'fixtures',
 ])
 const SCAN_EXTS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.rb', '.py'])
-const MAX_SCAN_FILES = 400
+// kovo-cap: physical:TENANT_HEADER_SCAN_OOM_GUARD
+const MAX_SCAN_FILES = 10_000
 const MAX_SCAN_DEPTH = 8
 const MAX_FILE_BYTES = 64 * 1024
 
@@ -55,7 +59,7 @@ const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', '
 
 const normTenant = (raw: string): string => raw.trim().toLowerCase().replace(/_/g, '-')
 
-function collectScanFiles(repoDir: string): string[] {
+function collectScanFiles(repoDir: string, allowedRelRoots?: readonly string[] | null): string[] {
   const existingRoots = SCAN_ROOTS.map(d => join(repoDir, d)).filter(p => {
     try { return existsSync(p) && statSync(p).isDirectory() } catch { return false }
   })
@@ -71,6 +75,7 @@ function collectScanFiles(repoDir: string): string[] {
       const full = join(dir, name)
       let st
       try { st = statSync(full) } catch { continue }
+      if (allowedRelRoots && !isPathInRelRoots(relative(repoDir, full).split(sep).join('/'), allowedRelRoots, st.isDirectory())) continue
       if (st.isDirectory()) walk(full, depth + 1)
       else if (st.isFile() && SCAN_EXTS.has(extname(name).toLowerCase())) out.push(full)
     }
@@ -93,9 +98,12 @@ function extractAdjacentRoutes(text: string): string[] {
  * Lightweight, bounded static scan of `src/` / `packages/` / `apps/` TS/JS/RB/PY files for explicit
  * tenant-context header reads (`x-team-id`, `x-org-id`, `x-workspace-id`, `x-tenant-id`, etc.).
  */
-export function extractStaticTenantHeaders(repoDir: string | null | undefined): StaticTenantHeaderScanResult {
+export function extractStaticTenantHeaders(
+  repoDir: string | null | undefined,
+  allowedRelRoots?: readonly string[] | null,
+): StaticTenantHeaderScanResult {
   if (!repoDir || !repoDir.trim() || !existsSync(repoDir)) return { headers: [], hints: [], filesScanned: 0 }
-  const files = collectScanFiles(repoDir)
+  const files = collectScanFiles(repoDir, allowedRelRoots)
   const byHeader = new Map<string, { files: Set<string>; routes: Set<string> }>()
   for (const absPath of files) {
     let text: string
@@ -130,7 +138,7 @@ export function extractStaticTenantHeaders(repoDir: string | null | undefined): 
   return { headers, hints, filesScanned: files.length }
 }
 
-export type StaticTenantHeaderSources = Pick<PlanTenantHeaderSwapInput, 'repoDir' | 'staticHeaders' | 'staticHints'>
+export type StaticTenantHeaderSources = Pick<PlanTenantHeaderSwapInput, 'repoDir' | 'staticHeaders' | 'staticHints' | 'allowedRelRoots'>
 
 /**
  * ONE static tenant-header resolver for every mode: the `--no-llm` slot planner and the agentic Turn-1 briefing both read
@@ -138,7 +146,7 @@ export type StaticTenantHeaderSources = Pick<PlanTenantHeaderSwapInput, 'repoDir
  * silently see a header slot the other misses. Names are normalized + allowlisted; output order is stable.
  */
 export function resolveStaticTenantHeaderSurface(input: StaticTenantHeaderSources): StaticTenantHeaderScanResult {
-  const scanned = input.repoDir ? extractStaticTenantHeaders(input.repoDir) : null
+  const scanned = input.repoDir ? extractStaticTenantHeaders(input.repoDir, input.allowedRelRoots) : null
   const byHeader = new Map<string, { files: Set<string>; routes: Set<string> }>()
   const entry = (raw: string): { files: Set<string>; routes: Set<string> } | null => {
     const name = raw.trim().toLowerCase()

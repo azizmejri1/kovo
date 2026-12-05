@@ -239,7 +239,7 @@ export async function phase0PrepareRunTelemetry(run: Phase0RunCtx): Promise<void
         params.reposDir,
         undefined,
         {
-          maxFiles: 10_000,
+          maxFiles: 100_000, // physical OOM / wall-clock ceiling (byte caps bound the cache); never a recall cap
           workerTimeoutMs: MULTI_REPO_GRAPH_WORKER_TIMEOUT_MS,
           signal,
         },
