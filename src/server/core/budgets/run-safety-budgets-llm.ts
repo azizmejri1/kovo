@@ -1,0 +1,172 @@
+/**
+ * LLM runtime budgets (C22 W0-D, split from `run-safety-budgets.ts`).
+ *
+ * One authoritative home for the finite physical OOM ceilings and operational tuning resolvers of the LLM loop:
+ * working-set compaction thresholds, prompt-prefix char budget, per-tool-result byte cap, and the sandbox REPL /
+ * bash pool size. Every env override is parsed as a positive integer (malformed / `0` / negative => default) and
+ * clamped strictly into `[min, hardMax]`; token budgets additionally never reach `effectiveWindow - maxOutput`.
+ * Env key names are owned by `core/config/schema.ts` (`LLM_RUNTIME_ENV_KEYS`, all `kind: 'operational'`).
+ */
+import { LLM_RUNTIME_ENV_KEYS } from '../config/schema.ts'
+import { defaultRuntimeEnv } from '../fx/runtime-env.ts'
+import { parseBoundedBudgetEnv } from './run-safety-budgets-bounds.ts'
+
+type BudgetEnv = Readonly<Record<string, string | undefined>>
+
+/** Conservative chars-per-token estimate used to convert token windows into char / byte budgets. */
+const LLM_CHARS_PER_TOKEN = 4
+
+export const LLM_CONTEXT_COMPACT_BOUNDS = Object.freeze({
+  minTokens: 8_000,
+  hardMaxTokens: 600_000,
+  defaultRatio: 0.65,
+  targetRatio: 0.5,
+  envKey: LLM_RUNTIME_ENV_KEYS.compactTokens,
+} as const)
+
+export const PROMPT_PREFIX_BUDGET_BOUNDS = Object.freeze({
+  minChars: 8_000,
+  hardMaxChars: 96_000,
+  defaultShareRatio: 0.1,
+  envKey: LLM_RUNTIME_ENV_KEYS.promptMaxChars,
+} as const)
+
+export const TOOL_OUTPUT_BUDGET_BOUNDS = Object.freeze({
+  minBytes: 16 * 1024,
+  hardMaxBytes: 96 * 1024,
+  defaultShareRatio: 0.05,
+  envKey: LLM_RUNTIME_ENV_KEYS.toolOutputMaxBytes,
+} as const)
+
+export const SANDBOX_REPL_POOL_BOUNDS = Object.freeze({
+  defaultMax: 8,
+  hardMax: 16,
+  envKey: LLM_RUNTIME_ENV_KEYS.sandboxReplConcurrency,
+} as const)
+
+export interface CompactionTokenBudget {
+  /** `effectiveWindow - maxOutput`: the hard input ceiling. */
+  readonly inputBudget: number
+  /** Working-set size that triggers a compaction fold (`< inputBudget`). */
+  readonly compactTrigger: number
+  /** Size a fold compacts down to (`< compactTrigger`). */
+  readonly compactTarget: number
+  /** `'env'` when an operator override was applied (after clamping). */
+  readonly source: 'default' | 'env'
+}
+
+const clampInt = (value: number, lo: number, hi: number): number =>
+  Math.max(lo, Math.min(hi, Math.floor(value)))
+
+function requireWindow(effectiveWindow: number, label: string): number {
+  if (!Number.isFinite(effectiveWindow) || effectiveWindow < 1) {
+    throw new RangeError(
+      `${label}: effectiveWindow must be a finite positive token count (got ${String(effectiveWindow)})`,
+    )
+  }
+  return Math.floor(effectiveWindow)
+}
+
+/**
+ * Resolve the compaction thresholds for one model window. Fails fast (RangeError) when the window cannot hold
+ * `minTokens` of input after reserving `maxOutput` — a misconfigured profile, never a silent micro-budget.
+ */
+export function resolveCompactionTokens(
+  effectiveWindow: number,
+  maxOutput: number,
+  env: BudgetEnv = defaultRuntimeEnv().env,
+): CompactionTokenBudget {
+  const window = requireWindow(effectiveWindow, 'resolveCompactionTokens')
+  const output = Number.isFinite(maxOutput) && maxOutput > 0 ? Math.floor(maxOutput) : 0
+  const { minTokens, hardMaxTokens, defaultRatio, targetRatio, envKey } = LLM_CONTEXT_COMPACT_BOUNDS
+  const inputBudget = window - output
+  if (inputBudget <= minTokens + 1) {
+    throw new RangeError(
+      `resolveCompactionTokens: window ${window} - maxOutput ${output} leaves ${inputBudget} input tokens (need > ${minTokens + 1})`,
+    )
+  }
+  const hi = Math.min(hardMaxTokens, inputBudget - 1)
+  const fromEnv = parseBoundedBudgetEnv(envKey, env)
+  const compactTrigger = clampInt(fromEnv ?? inputBudget * defaultRatio, minTokens, hi)
+  const compactTarget = clampInt(
+    compactTrigger * (targetRatio / defaultRatio),
+    1,
+    compactTrigger - 1,
+  )
+  return Object.freeze({
+    inputBudget,
+    compactTrigger,
+    compactTarget,
+    source: fromEnv === undefined ? 'default' : 'env',
+  })
+}
+
+/** Char budget for the static prompt prefix (system rules + skills + digests). */
+export function resolvePromptPrefixChars(
+  effectiveWindow: number,
+  env: BudgetEnv = defaultRuntimeEnv().env,
+): number {
+  const window = requireWindow(effectiveWindow, 'resolvePromptPrefixChars')
+  const { minChars, hardMaxChars, defaultShareRatio, envKey } = PROMPT_PREFIX_BUDGET_BOUNDS
+  const fromEnv = parseBoundedBudgetEnv(envKey, env)
+  const hi = Math.max(minChars, Math.min(hardMaxChars, window * LLM_CHARS_PER_TOKEN))
+  return clampInt(fromEnv ?? window * LLM_CHARS_PER_TOKEN * defaultShareRatio, minChars, hi)
+}
+
+/** Byte cap for one recorded tool result fed back into the working set. */
+export function resolveToolOutputMaxBytes(
+  effectiveWindow: number,
+  env: BudgetEnv = defaultRuntimeEnv().env,
+): number {
+  const window = requireWindow(effectiveWindow, 'resolveToolOutputMaxBytes')
+  const { minBytes, hardMaxBytes, defaultShareRatio, envKey } = TOOL_OUTPUT_BUDGET_BOUNDS
+  const fromEnv = parseBoundedBudgetEnv(envKey, env)
+  const hi = Math.max(minBytes, Math.min(hardMaxBytes, window * LLM_CHARS_PER_TOKEN))
+  return clampInt(fromEnv ?? window * LLM_CHARS_PER_TOKEN * defaultShareRatio, minBytes, hi)
+}
+
+/** Sandbox REPL / `repo_bash` pool size: one slot per worker up to `defaultMax`; env clamps to `[1, hardMax]`. */
+export function resolveSandboxReplPoolSize(
+  workerConcurrency: number,
+  env: BudgetEnv = defaultRuntimeEnv().env,
+): number {
+  const { defaultMax, hardMax, envKey } = SANDBOX_REPL_POOL_BOUNDS
+  const fromEnv = parseBoundedBudgetEnv(envKey, env)
+  if (fromEnv !== undefined) return clampInt(fromEnv, 1, hardMax)
+  const workers =
+    Number.isFinite(workerConcurrency) && workerConcurrency >= 1 ? workerConcurrency : 1
+  return clampInt(workers, 1, defaultMax)
+}
+
+// C18: live per-turn LLM provider timeout budget (production producer of `ExecutionOptions.turnTimeouts`).
+/**
+ * Finite bounds on an operator `KOVO_LLM_TURN_TIMEOUT_MS` total per-turn ceiling (read via `readEngineRunConfig`). The
+ * floor keeps a typo from starving every turn; the cap keeps one silent provider from holding a run for >10 min.
+ */
+export const LLM_TURN_TIMEOUT_BOUNDS = {
+  minTotalTimeoutMs: 1_000,
+  maxTotalTimeoutMs: 600_000,
+} as const
+
+/** Per-turn provider timeout overrides (structurally `V9TurnTimeoutOverrides`; absent fields keep the per-candidate policy). */
+export interface LlmTurnTimeoutBudgets {
+  readonly firstEventTimeoutMs?: number
+  readonly idleTimeoutMs?: number
+  readonly totalTimeoutMs?: number
+}
+
+/**
+ * Authoritative production `turnTimeouts` for `new Execution(...)`: the operator total-turn ceiling clamped to
+ * `LLM_TURN_TIMEOUT_BOUNDS`, else `{}` so `resolveV9TurnTimeouts` keeps the per-candidate provider policy (including
+ * the fast failover switch windows, which explicit overrides would otherwise pin).
+ */
+export function resolveLlmTurnTimeoutBudgets(config: {
+  readonly llmTurnTimeoutMs: number | undefined
+}): LlmTurnTimeoutBudgets {
+  const raw = config.llmTurnTimeoutMs
+  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) return {}
+  const { minTotalTimeoutMs, maxTotalTimeoutMs } = LLM_TURN_TIMEOUT_BOUNDS
+  return {
+    totalTimeoutMs: Math.min(maxTotalTimeoutMs, Math.max(minTotalTimeoutMs, Math.floor(raw))),
+  }
+}

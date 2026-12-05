@@ -144,6 +144,8 @@ export interface Option7ToolContext {
   readonly counts: Option7ToolCounts
   readonly allowedOrigins: readonly string[]
   readonly confirmedEndpoints?: ConfirmedEndpointLedger
+  /** C22 `SwarmContextBudget.toolResultBytes`: per-result byte budget for `read_source` / `grep_source`. */
+  readonly toolResultBytes?: number
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   allowedPrincipalIds(): readonly string[]
   checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
@@ -377,9 +379,10 @@ export async function executeInvestigatorAction(
           )
         }
         if (action.tool === 'repo_bash') return await executeRepoBashTool(ctx.deps.repoBash!, action)
+        const budget = { toolResultBytes: ctx.toolResultBytes }
         return action.tool === 'read_source'
-          ? executeReadSource(repoDir, action)
-          : executeGrepSource(repoDir, action)
+          ? executeReadSource(repoDir, action, budget)
+          : executeGrepSource(repoDir, action, budget)
       }
       case 'spawn_worker':
       case 'claim_work':

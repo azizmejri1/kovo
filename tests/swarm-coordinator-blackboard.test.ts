@@ -1,5 +1,5 @@
 /**
- * C17 Phase 3A swarm primitives: SwarmBlackboard, read-only AppKnowledgeIndex, WorkingSetMemo /
+ * C17 Phase 3A swarm primitives: SwarmBlackboard, read-only AppKnowledgeIndex, ContextCompactor-metered
  * `runSwarmWorkerLoop`, and the zero-waterfall SwarmCoordinator. Hermetic (fake drivers / executors,
  * real HostTimeoutBreaker + real durable transcript writer), < 2s.
  */
@@ -30,7 +30,6 @@ import { terminatedTurn, turnTerminationOf } from '../src/server/engine/option7-
 import {
   renderModuleFocusLeads,
   swarmModuleSignals,
-  WorkingSetMemo,
   type SwarmWorkerTurnDriver,
   type SwarmWorkerTurnRequest,
   type SwarmToolExecutor,
@@ -329,32 +328,6 @@ describe('AppKnowledgeIndex', () => {
       'updateOrder',
     )
     assert.equal(queryAppKnowledgeIndex(index, { method: 'post', kinds: ['live_route'] }).length, 1)
-  })
-})
-
-describe('WorkingSetMemo', () => {
-  it('keeps {text, toolCalls} memory and compacts in chunks so the prefix is stable between compactions', () => {
-    const memo = new WorkingSetMemo({ windowTurns: 2, compactChunk: 2 })
-    const entry = (n: number) => [
-      { callId: `c${n}`, tool: 'read_source', arguments: { path: `f${n}.ts` }, result: `r${n}` },
-    ]
-    memo.push(1, 'reading', entry(1))
-    const encoded = JSON.parse(memo.messages()[0].content) as {
-      text?: string
-      toolCalls?: Array<{ id: string; tool: string }>
-    }
-    assert.equal(encoded.text, 'reading')
-    assert.equal(encoded.toolCalls?.[0]?.tool, 'read_source')
-    assert.equal(memo.messages()[1]?.name, 'c1')
-    memo.push(2, undefined, entry(2))
-    memo.push(3, undefined, entry(3))
-    assert.equal(memo.stats().compactions, 0)
-    memo.push(4, undefined, entry(4))
-    assert.equal(memo.stats().compactions, 1)
-    const prefix = memo.messages()[0].content
-    assert.match(prefix, /t1 \[read_source:ok\] r1\nt2/)
-    memo.push(5, undefined, entry(5))
-    assert.equal(memo.messages()[0].content, prefix)
   })
 })
 

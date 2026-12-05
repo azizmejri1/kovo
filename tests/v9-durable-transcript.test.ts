@@ -171,7 +171,7 @@ test('4: transcript writer degrades to a no-op on bad input and closes idempoten
     assert.equal(errors.length, 2)
 
     const ok = createV9DurableTranscriptWriter({ directory: dir, sessionId: 'sess_2' })
-    const huge = 'A'.repeat(40_000)
+    const huge = 'A'.repeat(MAX_TRANSCRIPT_STRING_CHARS + 24_000)
     ok.recordTurn({ assetId: 'a', branchId: 'b', turn: 1, turnsExecuted: 1, entries: [{ callId: 'c1', tool: 'http_send', arguments: { path: '/x', body: huge }, result: huge }] })
     ok.recordTurn({ assetId: 'a', branchId: 'b', turn: 2, turnsExecuted: 2, entries: [] })
     await ok.flush()

@@ -53,8 +53,32 @@ const TARGET_LOAD_DESCRIPTORS = Object.fromEntries(
   ]),
 ) as { readonly [K in TargetLoadKnob]: ConfigKeyDescriptor }
 
-/** Declarative registry of every key `buildKovoConfig` reads. */
-const KOVO_CONFIG_KEYS = Object.freeze({
+/**
+ * LLM runtime budget env names (C22; authoritative; read by `core/budgets/run-safety-budgets-llm.ts`).
+ * All operational tuning knobs clamped to finite physical ceilings — never pipeline forks.
+ */
+export const LLM_RUNTIME_ENV_KEYS = Object.freeze({
+  compactTokens: 'KOVO_WORKING_SET_COMPACT_TOKENS',
+  promptMaxChars: 'KOVO_PROMPT_MAX_CHARS',
+  toolOutputMaxBytes: 'KOVO_TOOL_OUTPUT_MAX_BYTES',
+  sandboxReplConcurrency: 'KOVO_SANDBOX_REPL_CONCURRENCY',
+} as const)
+
+export type LlmRuntimeKnob = keyof typeof LLM_RUNTIME_ENV_KEYS
+
+const LLM_RUNTIME_DESCRIPTORS = Object.fromEntries(
+  Object.entries(LLM_RUNTIME_ENV_KEYS).map(([knob, env]) => [
+    knob,
+    {
+      env,
+      kind: 'operational',
+      summary: `LLM runtime budget \`${knob}\` (positive int; clamped by run-safety-budgets-llm).`,
+    },
+  ]),
+) as { readonly [K in LlmRuntimeKnob]: ConfigKeyDescriptor }
+
+/** Declarative registry of every host env key this layer owns (`buildKovoConfig` + budget resolvers). */
+export const KOVO_CONFIG_KEYS = Object.freeze({
   allowLocalLab: {
     env: 'KOVO_ALLOW_LOCAL_LAB',
     kind: 'safety',
@@ -77,6 +101,7 @@ const KOVO_CONFIG_KEYS = Object.freeze({
     summary: 'Docker daemon endpoint; tcp/http(s) endpoints are unconditionally egress-denied.',
   },
   ...TARGET_LOAD_DESCRIPTORS,
+  ...LLM_RUNTIME_DESCRIPTORS,
   maxDurationMs: {
     env: 'KOVO_MAX_DURATION_MS',
     kind: 'operational',

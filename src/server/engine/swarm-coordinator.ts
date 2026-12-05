@@ -20,6 +20,7 @@ import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { armedRunSeedSurface } from './seed-surface.ts'
+import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
 import {
   BRANCH_ECONOMY_HARD_CEILINGS,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
@@ -43,6 +44,7 @@ import {
   runSwarmWorkerLoop,
   swarmModuleSignals,
   swarmProtocolClusters,
+  type SwarmContextBudget,
   type SwarmSpawnRequest,
   type SwarmSpawnResult,
   type SwarmToolExecutor,
@@ -98,6 +100,8 @@ export interface SwarmCoordinatorOptions {
    */
   readonly maxTurnsPerWorker?: number
   readonly scoutBrief?: string
+  /** Per-run LLM context budget every worker's `ContextCompactor` and host tools share (default: built-in profile). */
+  readonly contextBudget?: SwarmContextBudget
   /** Optional shared environment header (allowed origins, personas, world state) in the KV prefix. */
   readonly environmentContext?: string
   readonly signal?: AbortSignal
@@ -186,6 +190,7 @@ export class SwarmCoordinator {
   /** Consecutive finished workers that stalled with 0 actions executed (reset by any worker that acted). */
   private zeroActionStalls = 0
   private stallCircuitOpen = false
+  private readonly toolResults = { calls: 0, bytes: 0, budgetApplied: 0 }
 
   private readonly opts: SwarmCoordinatorOptions
 
@@ -221,6 +226,7 @@ export class SwarmCoordinator {
       routeCatalog: renderRouteCatalog(opts.routes),
       ...(opts.environmentContext ? { environmentContext: opts.environmentContext } : {}),
       onSeamEvent: (kind, detail) => this.event(kind, { ...detail }),
+      onToolResult: (tool, result) => this.recordToolResult(tool, result),
       spawnWorker: req => this.spawnWorker(req),
       isOriginQuarantined: origin => this.isQuarantined(origin),
       turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
@@ -228,6 +234,21 @@ export class SwarmCoordinator {
       signal: this.abort.signal,
     }
     this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
+  }
+
+  /**
+   * Per-tool result bytes into the run token telemetry (`topToolResultDrivers`; a byte-fitted page counts as a spill).
+   * The `llm.tool_result.bytes_recorded` seam event fires on power-of-two call counts (log-bounded volume).
+   */
+  private recordToolResult(tool: string, result: string): void {
+    const bytes = Buffer.byteLength(result, 'utf8')
+    const spilled = result.includes('"truncated":true')
+    recordToolResultSizeTelemetry({ runId: this.opts.runId, toolName: tool, bytes, spilled })
+    this.toolResults.calls += 1
+    this.toolResults.bytes += bytes
+    if (spilled) this.toolResults.budgetApplied += 1
+    const n = this.toolResults.calls
+    if ((n & (n - 1)) === 0) this.event('llm.tool_result.bytes_recorded', { ...this.toolResults })
   }
 
   /** T=0 concurrent launch: matrix-sweep fiber, World & Auth Scout, and the hunter pool, no awaits. */
@@ -455,6 +476,7 @@ export class SwarmCoordinator {
       executeTool: this.opts.executeTool,
       host: this.host,
       onTurn: record => this.recordTurn(record),
+      ...(this.opts.contextBudget ? { contextBudget: this.opts.contextBudget } : {}),
       onDriverOutcome: o => {
         if (o.ok) this.driverOk += 1
         else this.firstDriverError ??= { err: o.err }

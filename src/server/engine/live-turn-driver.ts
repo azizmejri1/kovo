@@ -11,8 +11,8 @@
  */
 import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
 import {
-  FAILOVER_FIRST_EVENT_SWITCH_MS, FAILOVER_IDLE_SWITCH_MS, FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS,
-  providerOptionsFor, resolveProviderRuntimePolicy,
+  DEFAULT_NO_TOKEN_WATCHDOG_MS, FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS, overflowHalveWindow, providerOptionsFor,
+  resolveProviderRuntimePolicy, resolveTurnTimeouts,
 } from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import {
@@ -24,7 +24,11 @@ import type { Run, Store } from '../store.ts'
 import { createKvPrefixGuard, decodeAssistantTurn, type KvPrefixTelemetry } from './branch-compaction.ts'
 import { createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
+import type { ContextTurnUsage } from './context-compactor.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
+import { estimatePromptTokens } from './prompt-budget.ts'
+import { attachTurnUsage } from './swarm-worker.ts'
+import { createHash } from 'node:crypto'
 import { terminatedTurn, type InvestigatorAction, type Option7TurnDriver, type Option7TurnRequest } from './option7-coordinator.ts'
 import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
@@ -89,11 +93,6 @@ export interface V9TurnDriverDeps {
   readonly assertRunLimit: () => void
 }
 
-const MAX_NON_REASONING_IDLE_MS = 30_000
-const PLANNER_FIRST_EVENT_MS = 35_000
-const PLANNER_IDLE_MS = 35_000
-const PLANNER_TOTAL_MS = 75_000
-const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 
 /** True for empty-tool turns whose prompts must never poison normal exploration turns. */
@@ -154,30 +153,41 @@ function clampTimeoutMs(raw: number, remainingMs: number): number {
 }
 
 /**
- * Resolve bounded per-turn timeouts for a v9 candidate from `resolveProviderRuntimePolicy`.
- * `hasBackup` (a fallback profile is still queued for this turn) caps the DEFAULT first-event / idle windows to
- * the fast switch windows so a silent provider fails over in seconds; the last candidate keeps the full policy
- * window. Explicit `overrides` always win.
+ * Resolve bounded per-turn timeouts for a v9 candidate from ITS `ProviderRuntimePolicy` (no shadow table): a worker
+ * turn's first-event window is the policy no-token watchdog (never the 120s worker first-event / 180s idle ceilings);
+ * idle is the watchdog for reasoning tiers, else the slow-turn threshold floored at the default watchdog; a one-shot
+ * planner uses the policy's `connection`-purpose windows. `resolveTurnTimeouts` then adds the prefill allowance for
+ * `uncachedPromptTokens` and applies the `hasBackup` fast-switch windows (planners keep their wider first-byte switch).
+ * Explicit `overrides` always win; every window clamps to the remaining run deadline.
  */
 export function resolveV9TurnTimeouts(
   candidate: ResolvedModelProfile,
   remainingMs: number,
   overrides?: V9TurnTimeoutOverrides,
-  opts?: { readonly isOneShotPlanner?: boolean; readonly role?: 'tactical' | 'reasoning'; readonly hasBackup?: boolean },
+  opts?: {
+    readonly isOneShotPlanner?: boolean; readonly role?: 'tactical' | 'reasoning'; readonly hasBackup?: boolean
+    readonly uncachedPromptTokens?: number
+  },
 ): { firstEventTimeoutMs: number; idleTimeoutMs: number; totalTimeoutMs: number } {
-  const policy = resolveProviderRuntimePolicy(candidate, { role: opts?.role ?? 'tactical', purpose: 'worker' })
   const isPlanner = opts?.isOneShotPlanner === true
-  const policyFirst = isPlanner ? PLANNER_FIRST_EVENT_MS : policy.noTokenWatchdogMs
-  const policyIdle = isPlanner
-    ? PLANNER_IDLE_MS
-    : (policy.reasoningCapable ? policyFirst : Math.min(MAX_NON_REASONING_IDLE_MS, policyFirst))
-  const baseTotal = isPlanner
-    ? PLANNER_TOTAL_MS
-    : Math.min(MAX_TURN_TOTAL_MS, Math.max(policyFirst * 2, 90_000))
+  const role = opts?.role ?? 'tactical'
+  const policy = resolveProviderRuntimePolicy(candidate, { role, purpose: isPlanner ? 'connection' : 'worker' })
+  const watchdog = policy.noTokenWatchdogMs
+  const slowTurnIdle = Math.max(policy.slowTurnThresholdMs, DEFAULT_NO_TOKEN_WATCHDOG_MS)
+  const turnIdle = policy.reasoningCapable ? watchdog : Math.min(watchdog, slowTurnIdle)
+  const turnPolicy = isPlanner ? policy : { ...policy, firstEventTimeoutMs: watchdog, idleTimeoutMs: turnIdle }
   const fastSwitch = opts?.hasBackup === true
-  const switchFirst = isPlanner ? FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS : FAILOVER_FIRST_EVENT_SWITCH_MS
-  const baseFirst = fastSwitch ? Math.min(policyFirst, switchFirst) : policyFirst
-  const baseIdle = fastSwitch ? Math.min(policyIdle, FAILOVER_IDLE_SWITCH_MS) : policyIdle
+  const windows = resolveTurnTimeouts(turnPolicy, {
+    hasBackup: fastSwitch && !isPlanner,
+    ...(opts?.uncachedPromptTokens !== undefined ? { uncachedPromptTokens: opts.uncachedPromptTokens } : {}),
+  })
+  // A planner's queued backup switches at the planner first-byte window (its prompt is one large cold prefill).
+  const plannerSwitch = isPlanner && fastSwitch
+  const baseFirst = plannerSwitch
+    ? Math.min(windows.firstEventTimeoutMs, FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS)
+    : windows.firstEventTimeoutMs
+  const baseIdle = plannerSwitch ? resolveTurnTimeouts(turnPolicy, { hasBackup: true }).idleTimeoutMs : windows.idleTimeoutMs
+  const baseTotal = resolveTurnTimeouts(turnPolicy, {}).totalTimeoutMs + windows.prefillAllowanceMs
   const firstRaw = typeof overrides?.firstEventTimeoutMs === 'number' && overrides.firstEventTimeoutMs > 0 ? overrides.firstEventTimeoutMs : baseFirst
   const idleRaw = typeof overrides?.idleTimeoutMs === 'number' && overrides.idleTimeoutMs > 0 ? overrides.idleTimeoutMs : baseIdle
   const totalRaw = typeof overrides?.totalTimeoutMs === 'number' && overrides.totalTimeoutMs > 0 ? overrides.totalTimeoutMs : baseTotal
@@ -186,6 +196,32 @@ export function resolveV9TurnTimeouts(
   const totalTimeoutMs = Math.max(firstEventTimeoutMs, idleTimeoutMs, clampTimeoutMs(totalRaw, remainingMs))
   return { firstEventTimeoutMs, idleTimeoutMs, totalTimeoutMs }
 }
+
+/** Provider prompt-cache / affinity keys stay <= this many chars (OpenAI clamps `prompt_cache_key` at 64). */
+const V9_SESSION_KEY_MAX_CHARS = 48 // kovo-cap: physical:PROMPT_CACHE_KEY_CHARS (OpenAI clamps at 64)
+const sessionDigest = (value: string, chars: number): string => createHash('sha256').update(value).digest('hex').slice(0, chars)
+
+/**
+ * Per-conversation session key `kovo:<run>:v9:<asset>:<branch>` bounded to 48 chars so `prompt_cache_key` routing is
+ * never truncated (truncation would merge `hunter-1` with `hunter-1x` and miss the cache): short keys pass verbatim
+ * (sim servers parse them); otherwise the run id becomes a 12-hex digest, then an over-long branch keeps a readable
+ * prefix plus an 8-hex digest of its RAW value, and finally the asset collapses to a digest. Deterministic per input.
+ */
+export function v9SessionKey(runId: string, assetId: string, branchId: string): string {
+  const raw = `kovo:${runId}:v9:${assetId}:${branchId}`
+  if (raw.length <= V9_SESSION_KEY_MAX_CHARS) return raw
+  const head = `kovo:${sessionDigest(runId, 12)}:v9:`
+  const fit = (asset: string): string | undefined => {
+    const room = V9_SESSION_KEY_MAX_CHARS - head.length - asset.length - 1
+    if (branchId.length <= room) return `${head}${asset}:${branchId}`
+    return room >= 12 ? `${head}${asset}:${branchId.slice(0, room - 9)}~${sessionDigest(branchId, 8)}` : undefined
+  }
+  return fit(assetId) ?? fit(sessionDigest(assetId, 8))!
+}
+
+/** Prompt-token estimate of one request (BPE prior); feeds the prefill-aware first-event window. */
+const estimateRequestTokens = (messages: readonly ContextMessage[]): number =>
+  messages.reduce((n, m) => n + estimatePromptTokens(m.content), 0)
 
 function normalizeCallIdForApi(rawId: string, api: string): string {
   if (api === 'openai-responses') return rawId
@@ -338,13 +374,15 @@ async function runCandidateAttempt(
   assertTurnBudget: () => void,
   attempt: InFlightAttempt,
   hasBackup: boolean,
+  uncachedPromptTokens: number,
 ): Promise<CandidateAttemptOutcome> {
   const attemptStartMs = attempt.startedAtMs
   const oneShotPlanner = isOneShotPlannerRequest(req)
   const effectiveRole = req.role === 'reasoning' ? 'reasoning' : 'tactical'
   const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, {
-    isOneShotPlanner: oneShotPlanner, role: effectiveRole, hasBackup,
+    isOneShotPlanner: oneShotPlanner, role: effectiveRole, hasBackup, uncachedPromptTokens,
   })
+  let usage: ContextTurnUsage | undefined
   const turnController = attempt.controller
   const preemptedOutcome = (elapsedMs: number): CandidateAttemptOutcome => ({
     ok: false, terminated: false, failureKind: 'stall_timeout', failureMessage: PREEMPTED_MESSAGE, retryable: true, hard: false, preempted: true, elapsedMs,
@@ -368,6 +406,8 @@ async function runCandidateAttempt(
       onUsage: u => {
         const tokens = u.inputTokens + u.outputTokens
         deps.metrics.costUsd += u.costUsd; deps.metrics.tokens += tokens
+        // The served request's real prompt size calibrates the worker's ContextCompactor (closed loop).
+        usage = { actualInputTokens: u.inputTokens, actualOutputTokens: u.outputTokens, cachedInputTokens: u.cachedInputTokens ?? 0 }
         try { deps.storage.recordLlmSpend(deps.run.id, { usd: u.costUsd, tokens, turns: 1 }) } catch { /* ignore */ }
       },
       onProfileSuccess: id => { try { recordProfileSuccess(id, deps.storage) } catch { /* ignore */ } },
@@ -410,7 +450,7 @@ async function runCandidateAttempt(
     const actions = extractActionsFromContent(result.content as ReadonlyArray<AssistantContentPart>, (field, droppedChars) => {
       bumpTraceCounter(deps, ASSISTANT_OUTPUT_TRUNCATED_COUNTER, { assetId: req.asset.assetId, turn: req.turn, field, droppedChars })
     })
-    return { ok: true, terminated: false, actions, elapsedMs }
+    return { ok: true, terminated: false, actions: usage ? attachTurnUsage(actions, usage) : actions, elapsedMs }
   } catch (err) {
     const elapsedMs = Date.now() - attemptStartMs
     if (err instanceof BudgetExceededError) { deps.metrics.terminationReason = 'budget_exhausted'; return { ok: false, terminated: true, elapsedMs } }
@@ -453,6 +493,8 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
   const circuitRouter = runProviderCircuit(deps.run.id)
   const kvPrefix = createKvPrefixGuard()
+  /** Estimated prompt tokens of each conversation's last served request (bounded by the run's conversations). */
+  const servedPromptTokens = new Map<string, number>()
   const inFlight = new Map<string, Set<InFlightAttempt>>()
   /** Abort sibling attempts still silently waiting on a profile that just tripped on a stall. */
   const preemptSilentSiblings = (profileId: string, tripAtMs: number): number => {
@@ -524,12 +566,16 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     const oneShotPlanner = isOneShotPlannerRequest(req)
     const sendReq = oneShotPlanner ? req : guardKvPrefix(req)
     const activePool = req.role === 'reasoning' && deps.reasoningPool && deps.reasoningPool.length > 0 ? deps.reasoningPool : deps.pool
-    const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
+    const sessionKey = v9SessionKey(deps.run.id, req.asset.assetId, req.branchId)
+    // Prefill-aware first-event window: only the tail appended since this conversation's last served prompt is uncached.
+    const promptTokens = estimateRequestTokens(sendReq.messages)
+    const uncachedPromptTokens = Math.max(0, promptTokens - (servedPromptTokens.get(sessionKey) ?? 0))
     const { ordered, allOpenFallback } = circuitRouter.orderCandidates(activePool, oneShotPlanner ? undefined : { sessionId: sessionKey })
     if (allOpenFallback && ordered.length > 1) noteAllCooling(req, ordered.map(c => c.id))
     const single = ordered.length === 1
     const plan = single ? [ordered[0]!, ordered[0]!] : [...ordered]
     const failureSummaries: string[] = []
+    const overflowWindows: number[] = []
 
     for (let i = 0; i < plan.length; i += 1) {
       if (deps.checkRunLimit() !== null || req.signal?.aborted) return terminated()
@@ -560,7 +606,9 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       let outcome: CandidateAttemptOutcome
       try {
         const hasBackup = !single && i + 1 < plan.length
-        outcome = await runCandidateAttempt(deps, candidate, sendReq, sessionKey, remainingMs, assertTurnBudget, attempt, hasBackup)
+        outcome = await runCandidateAttempt(
+          deps, candidate, sendReq, sessionKey, remainingMs, assertTurnBudget, attempt, hasBackup, uncachedPromptTokens,
+        )
       } finally {
         siblings.delete(attempt)
         if (siblings.size === 0 && inFlight.get(candidate.id) === siblings) inFlight.delete(candidate.id)
@@ -568,6 +616,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       if (outcome.terminated) return terminated()
       if (outcome.ok && outcome.actions) {
         circuitRouter.recordSuccess(candidate.id, oneShotPlanner ? undefined : sessionKey, { startedAtMs: attempt.startedAtMs })
+        if (!oneShotPlanner) servedPromptTokens.set(sessionKey, promptTokens)
         if (recorder) { try { recorder.recordTurn(req, outcome.actions, 'stop') } catch { /* never disrupt live turns */ } }
         return outcome.actions
       }
@@ -591,6 +640,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
         }
       }
       failureSummaries.push(`${candidate.name} [${kind}, ${outcome.elapsedMs}ms]: ${cleanMsg}`)
+      if (kind === 'context_overflow') overflowWindows.push(resolveProviderRuntimePolicy(candidate).contextWindow)
       const nextCandidate = plan[i + 1]
       if (ordered.length === 1 && !outcome.retryable) break
       if (nextCandidate) {
@@ -606,6 +656,19 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
         } catch { /* ignore */ }
       }
     }
-    throw new Error(`v9 turn ${req.turn} (${req.asset.assetId}) failed across ${ordered.length} profile(s): ${failureSummaries.join(' | ')}`)
+    const failure = `v9 turn ${req.turn} (${req.asset.assetId}) failed across ${ordered.length} profile(s): ${failureSummaries.join(' | ')}`
+    // Every candidate rejected the prompt size: a typed `context_overflow` lets the worker's ContextCompactor fold and
+    // re-send this turn (one-shot planners keep the generic failure; they carry no foldable history).
+    if (!oneShotPlanner && overflowWindows.length > 0 && overflowWindows.length === failureSummaries.length) {
+      const contextWindow = Math.min(...overflowWindows)
+      try {
+        deps.storage.event(deps.run.id, 'v9.option7.context_overflow', `Option 7 v9 prompt overflowed every profile on ${req.asset.assetId} turn ${req.turn}.`, {
+          assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, promptTokens, contextWindow,
+          recoveryWindow: overflowHalveWindow(contextWindow),
+        })
+      } catch { /* telemetry is additive */ }
+      throw new ProviderFailureError(failure, { kind: 'context_overflow', emitted: false, retryable: false, hard: false })
+    }
+    throw new Error(failure)
   }
 }

@@ -33,7 +33,8 @@ import {
   defaultMaxTransportRetries,
   defaultTotalTimeoutMs,
   defaultTransportRetryBaseMs,
-  estimateCostUsd,
+  cacheWriteTelemetry,
+  estimateUsageCostUsd,
   isStallAbortReason,
   maxRequestBytesCeiling,
   notifyProactiveBurstCooldown,
@@ -46,6 +47,7 @@ import {
 } from './provider-core-options.ts'
 import { providerPoolWithHost, testProviderWithHost } from './provider-core-pool.ts'
 import { providerWithHost } from './provider-core-stream.ts'
+import type { SseUsageSnapshot } from './provider-stream-usage.ts'
 import {
   SseUsageAccumulator,
   applySessionAffinityHeaders,
@@ -240,7 +242,7 @@ export function evaluateRoleProviderCircuit(
 export function extractUsageFromSse(
   sseText: string,
   protocol: ProviderSettings['protocol'] = 'responses',
-): { inputTokens: number; cachedInputTokens: number; outputTokens: number } {
+): SseUsageSnapshot {
   const acc = new SseUsageAccumulator()
   acc.feedSseText(sseText)
   return acc.snapshot(protocol)
@@ -543,7 +545,7 @@ function makeFetch(
               costEstimated = false
               costSource = 'provider_reported'
             } else if (hasReportedUsage || reasoningTokens > 0) {
-              costUsd = estimateCostUsd(settings, usage.inputTokens, usage.outputTokens, usage.cachedInputTokens)
+              costUsd = estimateUsageCostUsd(settings, usage)
               costEstimated = false
               costSource = 'token_rates'
             } else if (deltaChars > 0 || (isAbortOrErrorPath && emittedAnyChunk)) {
@@ -551,7 +553,7 @@ function makeFetch(
               // from streamed deltas + outbound request input tokens and label as an estimate.
               effectiveInputTokens = usage.inputTokens > 0 ? usage.inputTokens : estimatedRequestInputTokens
               effectiveOutputTokens = deltaChars > 0 ? Math.max(1, Math.ceil(deltaChars / 4)) : 0
-              costUsd = estimateCostUsd(settings, effectiveInputTokens, effectiveOutputTokens, usage.cachedInputTokens)
+              costUsd = estimateUsageCostUsd(settings, { ...usage, inputTokens: effectiveInputTokens, outputTokens: effectiveOutputTokens })
               costEstimated = true
               costSource = 'abort_delta_estimate'
             }
@@ -588,7 +590,7 @@ function makeFetch(
                         : 'ok'
                 emitTelemetry({
                   inputTokens: effectiveInputTokens,
-                  cachedInputTokens: usage.cachedInputTokens,
+                  cachedInputTokens: usage.cachedInputTokens, ...cacheWriteTelemetry(usage),
                   outputTokens: effectiveOutputTokens,
                   reasoningTokens,
                   costUsd,

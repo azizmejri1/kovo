@@ -10,16 +10,11 @@ import { createHash } from 'node:crypto'
 import type { HostFactLog } from '../host-fact-log.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
 import {
+  APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
   resolveV9GlobalTurnBudget,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
 } from '../run-safety-budgets.ts'
 import { buildAppKnowledgeIndex, type AppKnowledgeStaticSurface } from './app-knowledge-index.ts'
-import { analyzeRepoAuthXRay, renderAuthXRayBrief } from './auth-xray.ts'
-import {
-  buildBrowserDiscoverySessionOptions,
-  createProxyWiredBrowserSession,
-  type BrowserCaptureSnapshot,
-} from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import type { ContextMessage } from './context-fork.ts'
@@ -42,21 +37,31 @@ import {
   type Option7ToolContext,
   type Option7ToolCounts,
 } from './option7-tools.ts'
-import { correlateServiceOrigins, renderPersonaWorldState } from './prompt-views.ts'
+import {
+  normalizeApprovedOrigins,
+  renderSwarmEnvironmentContext,
+  replObservations,
+  resolveAuthXRayState,
+  runBrowserDiscovery,
+  summarizeAuthXRay,
+} from './option7-session-context.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import { ProxyGrid, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
-import { routeModuleOf, SwarmBlackboard, type SwarmObservation } from './swarm-blackboard.ts'
+import { routeModuleOf, SwarmBlackboard } from './swarm-blackboard.ts'
 import {
   runSwarm,
   type SwarmMatrixSweepFiber,
   type SwarmTranscriptSink,
 } from './swarm-coordinator.ts'
-import type {
-  SwarmToolOutcome,
-  SwarmWorkerTurnDriver,
-  TurnTerminationReason,
+import {
+  defaultSwarmContextBudget,
+  turnUsageOf,
+  type SwarmContextBudget,
+  type SwarmToolOutcome,
+  type SwarmWorkerTurnDriver,
+  type TurnTerminationReason,
 } from './swarm-worker.ts'
 import {
   bumpToolCount,
@@ -139,25 +144,6 @@ export function turnTerminationOf(
 const valueDigest = (value: string): string =>
   `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
-function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
-  const raw =
-    deps.allowedOrigins && deps.allowedOrigins.length > 0
-      ? deps.allowedOrigins
-      : [...deps.routes.map(r => r.origin), ...(deps.browser?.allowedOrigins ?? [])]
-  const out = new Set<string>()
-  for (const item of raw) {
-    const t = typeof item === 'string' ? item.trim() : ''
-    if (t.startsWith('http://') || t.startsWith('https://')) {
-      try {
-        out.add(new URL(t).origin.toLowerCase())
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  return [...out]
-}
-
 /**
  * C21 W1-B: the run session's ONE `SessionStaticSurface`, attached by the live seam (`buildV9LiveSeam`) to the run's own
  * `HostFactLog` (the per-run object that already flows seam -> engine deps), so the knowledge index, the Tier-0 `hyp/*`
@@ -171,16 +157,11 @@ export function attachSessionStaticSurface(factLog: HostFactLog, surface: AppKno
   sessionStaticSurfaces.set(factLog, surface)
 }
 
-/** Host-attested REPL observations: the broker exchanges a `run_sandbox_script` run recorded (never model claims). */
-function replObservations(factLog: HostFactLog, exchangeIds: readonly string[]): SwarmObservation[] {
-  return factLog.orderedExchanges(exchangeIds).map(ex => ({
-    source: 'repl' as const,
-    origin: ex.origin.toLowerCase(),
-    method: ex.method.toUpperCase(),
-    pathTemplate: ex.pathAndQuery.split('?')[0] || '/',
-    ...(typeof ex.status === 'number' ? { status: ex.status } : {}),
-    ...(ex.op ? { note: ex.op } : {}),
-  }))
+/** C22: the run's pool-resolved `SwarmContextBudget`, attached by `buildV9LiveSeam` through the same fact-log channel. */
+const sessionContextBudgets = new WeakMap<HostFactLog, SwarmContextBudget>()
+
+export function attachSessionContextBudget(factLog: HostFactLog, budget: SwarmContextBudget): void {
+  sessionContextBudgets.set(factLog, budget)
 }
 
 /** Run the C17 Swarm + Parallel Lane 0 Matrix Sweep + Unified `verify_finding` engine. */
@@ -203,6 +184,8 @@ class SwarmEngineSession implements Option7ToolContext {
   readonly confirmed: Option7ConfirmedFinding[] = []
   readonly notes: string[] = []
   readonly confirmedEndpoints = new ConfirmedEndpointLedger()
+  readonly contextBudget: SwarmContextBudget
+  readonly toolResultBytes: number
   readonly counts: Option7ToolCounts = {
     forksCreated: 0,
     prefixCachePreservedCount: 0,
@@ -237,6 +220,8 @@ class SwarmEngineSession implements Option7ToolContext {
     }
     this.allowedOrigins = normalizeApprovedOrigins(deps)
     this.factLog = deps.factLog ?? createHostFactLog()
+    this.contextBudget = sessionContextBudgets.get(this.factLog) ?? defaultSwarmContextBudget()
+    this.toolResultBytes = this.contextBudget.toolResultBytes
     this.scriptRunExchanges = deps.scriptRunExchanges ?? new Map()
     const source = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
     const oracle = deps.oracleHandlers
@@ -258,8 +243,8 @@ class SwarmEngineSession implements Option7ToolContext {
   async run(): Promise<Option7RunResult> {
     try {
       this.seedGrid()
-      this.authXRayState = this.runAuthXRay()
-      const browserSnapshot = await this.runBrowserDiscovery()
+      this.authXRayState = resolveAuthXRayState(this.deps)
+      const browserSnapshot = await runBrowserDiscovery(this.deps, this.notes)
       this.browserEndpointCount = browserSnapshot?.endpoints.length ?? 0
       const browserRoutes: GridRoute[] = (browserSnapshot?.endpoints ?? []).map(ep => ({
         routeKey: `${ep.origin.toLowerCase()} ${ep.method.toUpperCase()} ${ep.pathTemplate}`,
@@ -292,6 +277,10 @@ class SwarmEngineSession implements Option7ToolContext {
           ? { observedTenantHeaders: this.deps.personaLedger.listTenantHeaders().map(h => h.headerName) }
           : {}),
         hostRolePremises: this.deps.hostRolePremises,
+        // The frozen prefix fits the pool's window (never above the physical briefing ceiling).
+        maxMapChars: Math.min(this.contextBudget.promptPrefixChars, APP_KNOWLEDGE_BRIEFING_MAX_CHARS),
+        onPromptBudget: ev =>
+          this.deps.onEvent?.('swarm.prompt_budget.allocated', `Prompt budget allocated (${ev.surface})`, { ...ev }),
       })
       this.deps.onEvent?.('swarm.knowledge_index.built', `AppKnowledgeIndex built (${knowledge.entries.length} entries)`, {
         entries: knowledge.entries.length,
@@ -347,7 +336,11 @@ class SwarmEngineSession implements Option7ToolContext {
         turnsWritten: () => durableTurns,
       }
 
-      const envContext = this.buildEnvironmentContext()
+      const envContext = renderSwarmEnvironmentContext({
+        allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report,
+        principals: this.deps.principals, allowedPrincipalIds: this.allowedPrincipalIds(),
+        personaLedger: this.deps.personaLedger, wireCatalog: this.deps.wireCatalog,
+      })
       const swarmAsset: CrownJewelAsset = {
         assetId: 'asset_swarm',
         category: 'swarm',
@@ -379,8 +372,10 @@ class SwarmEngineSession implements Option7ToolContext {
           (actions.length === 0 ? this.runStopReason(req.signal) : null)
         if (termination !== null) return { actions: [], terminated: termination }
         const out = assistantOutputOf(actions)
+        const usage = turnUsageOf(actions)
         return {
           actions: actions.map(a => ({ ...a })),
+          ...(usage ? { usage } : {}),
           ...(out?.text ? { text: out.text } : {}),
           ...(out?.thinking ? { thinking: out.thinking } : {}),
         }
@@ -473,6 +468,7 @@ class SwarmEngineSession implements Option7ToolContext {
         // No per-worker turn cliff: complete() / stall / the global budget govern (explicit overrides only).
         ...(this.deps.maxTurnsPerBranch !== undefined ? { maxTurnsPerWorker: this.deps.maxTurnsPerBranch } : {}),
         environmentContext: envContext,
+        contextBudget: this.contextBudget,
         ...(this.deps.signal ? { signal: this.deps.signal } : {}),
         onEvent: (kind, detail) =>
           this.deps.onEvent?.(kind, `Swarm event ${kind}`, { ...detail }),
@@ -501,7 +497,7 @@ class SwarmEngineSession implements Option7ToolContext {
         confirmedFindings: [...this.confirmed],
         policyDenials: this.counts.policyDenials,
         toolCounts: { ...this.toolCounts },
-        authXRaySummary: this.buildAuthXRaySummary(),
+        authXRaySummary: summarizeAuthXRay(this.authXRayState),
         browserEndpointsDiscovered: this.browserEndpointCount,
         circuitBreakerSnapshot: this.circuit.getSnapshot(),
         busStats: this.bus.getStats(),
@@ -524,109 +520,11 @@ class SwarmEngineSession implements Option7ToolContext {
     return requestSignal?.aborted ? 'request_aborted' : null
   }
 
-  private buildEnvironmentContext(): string {
-    const lines: string[] = []
-    if (this.allowedOrigins.length > 0) {
-      lines.push(`Allowed Live Origins: ${this.allowedOrigins.join(', ')}`)
-    }
-    const serviceMap = correlateServiceOrigins({
-      allowedOrigins: this.allowedOrigins,
-      liveRoutes: this.liveRoutes,
-      authXRay: this.authXRayState.report,
-    })
-    for (const [svc, origins] of Object.entries(serviceMap).slice(0, 8)) {
-      lines.push(`Service ${svc} -> ${origins.join(', ')}`)
-    }
-    if (this.deps.principals.length > 0) {
-      const allowed = new Set(this.allowedPrincipalIds())
-      lines.push('Available principals:')
-      for (const p of this.deps.principals) {
-        const tag = allowed.has(p.id) ? '[PROBE]' : '[SETUP_CONTROL_ONLY — pass arm:"setup" or arm:"control"]'
-        lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} ${tag}`)
-      }
-    }
-    const world = renderPersonaWorldState({
-      personaLedger: this.deps.personaLedger,
-      wireCatalog: this.deps.wireCatalog,
-      allowedOrigins: this.allowedOrigins,
-    })
-    if (world) lines.push(world)
-    return lines.join('\n')
-  }
-
   private seedGrid(): void {
     for (const p of this.deps.principals) this.grid.registerPrincipal(p)
     for (const r of this.deps.routes) {
       const route: GridRoute = { ...r, isAuthInfra: r.isAuthInfra || isAuthInfraRoute(r) }
       this.grid.upsertRoute(route)
-    }
-  }
-
-  private runAuthXRay(): AuthXRayState {
-    if (this.deps.precomputedAuthXRay) {
-      return {
-        report: this.deps.precomputedAuthXRay,
-        brief: renderAuthXRayBrief(this.deps.precomputedAuthXRay),
-      }
-    }
-    const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
-    if (!repoDir) return { report: null, brief: '' }
-    try {
-      const report = analyzeRepoAuthXRay(repoDir, {
-        knownLivePaths: this.deps.routes.map(r => r.pathTemplate),
-      })
-      return { report, brief: renderAuthXRayBrief(report) }
-    } catch (err) {
-      return { report: null, brief: '', error: err instanceof Error ? err.message : String(err) }
-    }
-  }
-
-  private buildAuthXRaySummary(): Option7RunResult['authXRaySummary'] {
-    const r = this.authXRayState.report
-    if (!r) return null
-    return {
-      filesScanned: r.summary.filesScanned,
-      totalRoutes: r.summary.totalRoutes,
-      asymmetryCount: r.summary.asymmetryCount,
-      highSeverityAsymmetryCount: r.summary.highSeverityAsymmetryCount,
-      crossServiceEdgeCount: r.summary.crossServiceEdgeCount,
-      guardConsistencyRatio: r.summary.guardConsistencyRatio,
-      briefChars: this.authXRayState.brief.length,
-      ...(this.authXRayState.error ? { error: this.authXRayState.error } : {}),
-    }
-  }
-
-  private async runBrowserDiscovery(): Promise<BrowserCaptureSnapshot | null> {
-    if (!this.deps.browser || this.deps.signal?.aborted) return null
-    try {
-      const session = await createProxyWiredBrowserSession(
-        buildBrowserDiscoverySessionOptions({
-          runId: this.deps.runId,
-          allowedOrigins: this.deps.browser.allowedOrigins,
-          ...(this.deps.browser.extraHTTPHeaders
-            ? { extraHTTPHeaders: this.deps.browser.extraHTTPHeaders }
-            : {}),
-          ...(this.deps.browser.cookies ? { cookies: this.deps.browser.cookies } : {}),
-          ...(this.deps.browser.initScript ? { initScript: this.deps.browser.initScript } : {}),
-          ...(this.deps.browser.personaLabel ? { personaLabel: this.deps.browser.personaLabel } : {}),
-          ...(this.deps.browser.secrets ? { secrets: this.deps.browser.secrets } : {}),
-          ...(this.deps.wireCatalog ? { wireCatalog: this.deps.wireCatalog } : {}),
-        }),
-      )
-      try {
-        for (const url of this.deps.browser.entryUrls) {
-          if (this.deps.signal?.aborted) break
-          await session.navigate(url)
-        }
-        return session.snapshot()
-      } finally {
-        await session.close()
-      }
-    } catch (err) {
-      this.notes.push(
-        `browser discovery degraded: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200),
-      )
-      return null
     }
   }
 

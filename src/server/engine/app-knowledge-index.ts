@@ -11,7 +11,8 @@
  *   - a structured `queryAppKnowledgeIndex(index, query)` lookup that backs the worker `repo_search` tool.
  *
  * Rendering is bounded only by the physical context-window ceiling `APP_KNOWLEDGE_BRIEFING_MAX_CHARS`
- * (`run-safety-budgets.ts`); every row it drops is counted and stays reachable via `repo_search`.
+ * (`run-safety-budgets.ts`), allocated across map lanes by `allocatePromptBudget`; every row it drops is counted
+ * and stays reachable via `repo_search`.
  *
  * The index is strictly read-only and frozen: it exposes NO work queue and never enqueues leads. Static
  * entries are reference material a worker may consult; they are never auto-promoted into swarm work, so
@@ -45,6 +46,8 @@ import {
   type StaticTenantHeaderHint,
 } from './matrix-sweep-tenant-headers.ts'
 import { getDiscoveredServerActions, mergeServerActions } from './next-action-hydrate.ts'
+import { allocatePromptBudget, architectureMapLanes, promptLineChars } from './prompt-budget.ts'
+import type { PromptBudgetAllocatedEvent } from './prompt-budget.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { rankSinkHypotheses, routeModuleOf } from './swarm-blackboard.ts'
@@ -53,8 +56,6 @@ import {
   buildHostRolePremisesFromPolicy,
   type IntraTenantRolePremise,
 } from '../verify/inline/live-tenancy-verifier.ts'
-
-export type { BriefingSection, TurnOneBriefingStats } from './app-knowledge-briefing.ts'
 
 export type AppKnowledgeKind =
   | 'live_route'
@@ -113,6 +114,8 @@ export interface AppKnowledgeIndexInput {
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   /** Character budget shared by the architecture map and the Turn-1 briefing (default: the context-window ceiling). */
   readonly maxMapChars?: number
+  /** Structured `swarm.prompt_budget.allocated` telemetry of the architecture map's lane allocation. */
+  readonly onPromptBudget?: (event: PromptBudgetAllocatedEvent) => void
 }
 
 export interface AppKnowledgeIndexStats {
@@ -338,25 +341,25 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
     seen.add(d.id)
     const module = d.module ?? (d.pathTemplate ? routeModuleOf(d.pathTemplate) : undefined)
     const tokens = knowledgeTokens(d.pathTemplate, d.symbol, d.file, d.summary)
-    entries.push(
-      Object.freeze({ ...d, ...(module ? { module } : {}), tokens: Object.freeze(tokens) }),
-    )
+    const entry = { ...d, ...(module ? { module } : {}), tokens: Object.freeze(tokens) }
+    entries.push(Object.freeze(entry))
   }
   const byKind: Partial<Record<AppKnowledgeKind, number>> = {}
   for (const e of entries) byKind[e.kind] = (byKind[e.kind] ?? 0) + 1
   const origins = [...new Set(input.routes.map(r => r.origin))].sort()
-  const staticExports = new Set(
-    (staticRoutes ?? [])
-      .filter(r => r.protocol === 'server_action')
-      .map(r => `${r.sourceFile}:${r.line}`),
-  ).size
+  const actionRecords = (staticRoutes ?? []).filter(r => r.protocol === 'server_action')
+  const staticExports = new Set(actionRecords.map(r => `${r.sourceFile}:${r.line}`)).size
   const stats = Object.freeze({
     byKind: Object.freeze(byKind),
     origins: Object.freeze(origins),
     staticActionsCount: Math.max(staticExports, sourceOnly.length),
   })
   const pageChars = Math.max(400, input.maxMapChars ?? APP_KNOWLEDGE_BRIEFING_MAX_CHARS)
-  const architectureMap = renderArchitectureMap(entries, stats, input, pageChars)
+  const architectureMap = allocatePromptBudget(
+    pageChars,
+    architectureMapLanes(entries, stats, input, routeModuleOf),
+    { surface: 'architecture_map', cost: promptLineChars, onAllocated: input.onPromptBudget },
+  ).text
   const briefing = renderTurnOneBriefing(surface, pageChars)
   return Object.freeze({
     entries: Object.freeze(entries),
@@ -366,76 +369,6 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
     turnOneBriefing: briefing.text,
     briefingStats: briefing.stats,
   })
-}
-
-function renderArchitectureMap(
-  entries: readonly AppKnowledgeEntry[],
-  stats: AppKnowledgeIndexStats,
-  input: AppKnowledgeIndexInput,
-  maxChars: number,
-): string {
-  const kinds = Object.entries(stats.byKind)
-    .map(([k, n]) => `${k}=${n}`)
-    .join(' ')
-  const lines = [`# T=0 Architecture Map (${entries.length} entries; ${kinds || 'empty'})`]
-  const graph = input.codeGraph?.stats
-  if (graph) {
-    const langs = graph.languages.join(',') || 'none'
-    lines.push(
-      `code graph: ${graph.filesIndexed} files, ${graph.symbolsIndexed} symbols [${langs}]${graph.truncated ? ' (truncated)' : ''}`,
-    )
-  }
-  // Every module, risk-ranked (mutating routes weigh double, then route count); no per-origin count cut-off.
-  for (const origin of stats.origins) {
-    const modules = new Map<string, { routes: number; mutations: number }>()
-    for (const r of input.routes) {
-      if (r.origin !== origin) continue
-      const m = modules.get(routeModuleOf(r.pathTemplate)) ?? { routes: 0, mutations: 0 }
-      m.routes += 1
-      if (r.isMutation) m.mutations += 1
-      modules.set(routeModuleOf(r.pathTemplate), m)
-    }
-    const risk = (c: { routes: number; mutations: number }): number => c.mutations * 2 + c.routes
-    const ranked = [...modules.entries()].sort((a, b) => risk(b[1]) - risk(a[1]))
-    lines.push(
-      `origin ${origin}: ${ranked.map(([m, c]) => `${m}(${c.routes}/${c.mutations}w)`).join(' ')}`,
-    )
-  }
-  // Sink hypotheses first (index order is already risk-ranked), then the reference-only static sections, in full.
-  for (const kind of [
-    'sink_hypothesis',
-    'guard_asymmetry',
-    'role_premise',
-    'orm_obligation',
-  ] as const) {
-    const section = entries.filter(e => e.kind === kind)
-    if (section.length === 0) continue
-    lines.push(`## ${kind} (${section.length}; reference only, unverified)`)
-    for (const e of section) {
-      lines.push(`- ${e.summary}${e.file ? ` @ ${e.file}:${e.line ?? 0}` : ''}`)
-    }
-  }
-  const sdl = stats.byKind.sdl_operation ?? 0
-  const actions = stats.byKind.server_action ?? 0
-  const liveActions = entries.filter(
-    e => e.kind === 'server_action' && e.id.startsWith('action:'),
-  ).length
-  if (sdl + actions > 0) {
-    lines.push(
-      `graphql operations: ${sdl}; server actions: ${actions} (${liveActions} with a live Next-Action id)`,
-    )
-  }
-  lines.push('Use repo_search for details; static entries are hypotheses until verified live.')
-  // The counted tail line is reserved inside the budget, so a truncated map never overruns `maxChars`.
-  const tailReserve = 32
-  let out = ''
-  for (const [i, line] of lines.entries()) {
-    const room = i === lines.length - 1 ? maxChars : maxChars - tailReserve
-    if (out.length + line.length + 1 > room)
-      return `${out}\n…[map truncated: +${lines.length - i} lines]`
-    out += (out ? '\n' : '') + line
-  }
-  return out
 }
 
 /** Structured lookup (filters first, then token-overlap ranking; stable tie-break by index order). */

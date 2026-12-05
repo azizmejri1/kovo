@@ -113,6 +113,8 @@ import { RUN_SANDBOX_SCRIPT_PI_TOOL } from '../src/server/engine/sandbox-repl.ts
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
 import { buildSwarmHunterPrompt, runSwarmWorkerLoop } from '../src/server/engine/swarm-worker.ts'
+import type { ContextMessage } from '../src/server/engine/context-fork.ts'
+import { applyPreLiveCacheBreakpoint } from '../src/server/runtime/llm/provider-core-stream.ts'
 import {
   ALL_VERIFY_FINDING_ORACLES,
   VERIFY_FINDING_PI_TOOL,
@@ -1696,3 +1698,40 @@ test('Check 12: C21 W1-B — hyp/* + proto/* unit kickoffs only name REPL helper
   }
 })
 
+
+test('Check 13: C22 — worker live tail <-> provider KV breakpoint contract: kickoff frozen at messages[0], breakpoint before the volatile tail', async () => {
+  const sent: (readonly ContextMessage[])[] = []
+  await runSwarmWorkerLoop({
+    spec: { workerId: 'hunter-1', role: 'hunter', brief: 'b', maxTurns: 3 },
+    driver: async req => {
+      sent.push(req.messages)
+      return { actions: [{ tool: 'read_source', path: `f${req.turn}.ts` }], usage: { actualInputTokens: 1_000 + req.turn } }
+    },
+    executeTool: async () => '{"ok":true}',
+    host: {
+      blackboard: new SwarmBlackboard(),
+      knowledge: buildAppKnowledgeIndex({ routes: [] }),
+      routeCatalog: '',
+      spawnWorker: () => ({ accepted: false, reason: 'canary' }),
+      isOriginQuarantined: () => false,
+      turnBudgetExhausted: () => false,
+    },
+    onTurn: () => {},
+  })
+  assert.equal(sent.length, 3)
+  assert.equal(new Set(sent.map(m => m[0]!.content)).size, 1, 'the Turn-1 kickoff is byte-frozen in messages[0]')
+  for (const msgs of sent) {
+    // The provider wire rewrite keys on the worker's live-tail prefix: the anthropic breakpoint must move OFF it.
+    type Wire = Record<string, unknown>
+    const wire: Wire[] = msgs.map(m => ({ role: m.role === 'tool' ? 'user' : m.role, content: m.content }))
+    const liveText = String(wire.at(-1)!.content)
+    wire[wire.length - 1] = { role: 'user', content: [{ type: 'text', text: liveText, cache_control: { type: 'ephemeral' } }] }
+    applyPreLiveCacheBreakpoint(wire)
+    const tail = wire.at(-1)!.content as Array<Record<string, unknown>>
+    assert.ok(!('cache_control' in tail[0]!), 'the volatile live tail never carries the conversation breakpoint')
+    const marked = wire
+      .slice(0, -1)
+      .some(m => Array.isArray(m.content) && (m.content as Wire[]).some(b => 'cache_control' in b))
+    assert.ok(marked, 'the breakpoint lands on the last memorized message before the live tail')
+  }
+})

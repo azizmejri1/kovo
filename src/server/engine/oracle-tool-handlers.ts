@@ -272,6 +272,8 @@ export function createV9LiveOracleHandlers(deps: {
   readonly findingSink?: FindingSink
   /** C19 W1 silent kernel-rejection tap into the run's review-lead escrow (never changes a tool response). */
   readonly leadTap?: LeadRejectionTap
+  /** C22 `SwarmContextBudget.toolResultBytes`: the `code_graph` result byte budget. */
+  readonly toolResultBytes?: number
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const sink = deps.findingSink ?? createFindingSink({ storage: host.storage, run, assignment, secrets, metrics })
@@ -433,7 +435,7 @@ export function createV9LiveOracleHandlers(deps: {
   }
 
   return {
-    codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
+    codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null, toolResultBytes: deps.toolResultBytes }),
     getVerifyScriptBudget: getScriptBudget,
     submitVerifyScript: Object.assign(submitVerifyScript, { adjudicateClaim }),
     async runExperimentPlan({ canary: rawCanary, ...plan }) {
