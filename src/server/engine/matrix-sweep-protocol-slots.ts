@@ -6,7 +6,7 @@ import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/aud
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { resolveEntitySlots } from '../protocol/entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../protocol/operation-ir.ts'
-import { compileVariant, decodeTemplate } from '../protocol/request-compiler.ts'
+import { compileVariant, decodeTemplate, type CompileVariantResult } from '../protocol/request-compiler.ts'
 import type { MatrixSweepHttpResponse, MatrixSweepIdSlot, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
 import { getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -591,9 +591,10 @@ const parseJsonSafe = (raw?: string): unknown => { if (!raw) return undefined; c
 const toMatrixSlotTransport = (raw: string): MatrixSweepIdSlot['transport'] =>
   raw === 'trpc' || raw === 'graphql' || raw === 'next-action' || raw === 'rest' ? raw : 'other'
 const isGqlPath = (p: string): boolean => GQL_PATH_RE.test(p) || GQL_METADATA_PATH_RE.test(p)
-const okSub = (path: string, body: string | undefined, origBody: string | undefined): SubstituteVictimIdResult => {
-  const b = body !== undefined ? body : origBody
-  return { ok: true, path, ...(b !== undefined ? { body: b } : {}), substituted: true }
+const okSub = (res: Extract<CompileVariantResult, { ok: true }>, origBody: string | undefined): SubstituteVictimIdResult => {
+  const b = res.request.body ?? origBody
+  const headers = res.patchedSlotPaths.some(p => p.startsWith('header.')) ? { ...res.request.headers } : null
+  return { ok: true, path: res.request.path, ...(b !== undefined ? { body: b } : {}), ...(headers ? { headers } : {}), substituted: true }
 }
 
 /** Infer typed `MatrixSweepIdSlot` via shared `EntitySlot` resolver across all wire formats. */
@@ -652,6 +653,8 @@ export interface SubstituteVictimIdInput {
 }
 export interface SubstituteVictimIdResult {
   readonly ok: boolean; readonly path: string; readonly body?: string; readonly substituted: boolean; readonly reason?: string
+  /** Full patched header map, set only when a header slot (e.g. `x-environment-id`) carried the victim id. */
+  readonly headers?: Readonly<Record<string, string>>
 }
 /** Protocol-aware victim ID substitution routed through shared `EntitySlot` + `RequestCompiler`. */
 export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): SubstituteVictimIdResult {
@@ -679,14 +682,14 @@ export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): Sub
     }
     if (method !== 'GET' && tpl.tree.framing.jsonRoot === undefined) return fail('trpc_post_missing_body')
     const res = compileVariant(tpl, { value: input.victimId, patchAllMatches: true, resolve: { ...baseCtx, preferredLocation: loc } })
-    if (res.ok) return okSub(res.request.path, res.request.body, input.body)
+    if (res.ok) return okSub(res, input.body)
     if (slot && fieldName) {
       const targets = [...tpl.tree.nodes.values()]
         .filter(n => n.location === loc && n.kind === 'object' && !n.children?.length && n.meta?.trpc && !n.meta?.batch)
         .map(n => ({ slotPath: `${n.path}.${fieldName}`, value: input.victimId }))
       if (targets.length > 0) {
         const inj = compileVariant(tpl, targets)
-        if (inj.ok) return okSub(inj.request.path, inj.request.body, input.body)
+        if (inj.ok) return okSub(inj, input.body)
       }
     }
     return fail(method === 'GET' ? 'trpc_get_no_id_field' : 'trpc_post_no_id_field')
@@ -697,11 +700,11 @@ export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): Sub
     if (!hasBody && !hasGetGql) return fail('graphql_missing_body')
     const loc = method === 'GET' ? 'query' : 'body'
     const res = compileVariant(tpl, { value: input.victimId, patchAllMatches: true, resolve: { ...baseCtx, preferredLocation: loc } })
-    return res.ok ? okSub(res.request.path, res.request.body, input.body) : fail('graphql_no_id_variable')
+    return res.ok ? okSub(res, input.body) : fail('graphql_no_id_variable')
   }
   if (effTransport === 'next-action') {
     const res = compileVariant(tpl, { value: input.victimId, patchAllMatches: true, resolve: { ...baseCtx, preferredLocation: 'body' } })
-    if (res.ok) return okSub(res.request.path, res.request.body, input.body)
+    if (res.ok) return okSub(res, input.body)
     if (slot) {
       const firstStr = tpl.tree.leaves.find(
         l => l.mutable && l.location === 'body' && !l.meta?.flightSentinel && !l.meta?.flightControlPart &&
@@ -709,7 +712,7 @@ export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): Sub
       )
       if (firstStr) {
         const fb = compileVariant(tpl, { slotPath: firstStr.path, value: input.victimId })
-        if (fb.ok) return okSub(fb.request.path, fb.request.body, input.body)
+        if (fb.ok) return okSub(fb, input.body)
       }
     }
     return fail('next_action_no_id_slot')
@@ -724,7 +727,7 @@ export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): Sub
     resolve: { ...baseCtx, ...(slot?.location ? { preferredLocation: slot.location } : {}) },
   })
   return res.ok
-    ? okSub(res.request.path, res.request.body, input.body)
+    ? okSub(res, input.body)
     : fail(effTransport === 'jsonrpc' ? 'jsonrpc_no_id_slot' : 'rest_no_id_slot')
 }
 export function extractGraphqlRootAndSelection(query: string): { readonly rootField: string; readonly selection: string; readonly rawSelection: string } | null {

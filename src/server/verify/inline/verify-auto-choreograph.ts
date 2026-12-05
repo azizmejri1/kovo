@@ -7,7 +7,9 @@ import { resolveCanonicalArm, type HostExchangeFact, type HostFactLog } from '..
 import { buildEvidenceFactGraph, type HostCanaryMintRecord, type IntraTenantRolePremise, type RawFactExchangeInput } from '../../kernel/index.ts'
 import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import { assessCapabilityDominance, buildCapabilityLattice } from '../../kernel/support/capability-lattice.ts'
+import { resolveEntitySlots } from '../../protocol/entity-slot.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
+import { compileVariant, decodeTemplate, type VariantBinding } from '../../protocol/request-compiler.ts'
 import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../../protocol/slot-codec.ts'
 import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, MissingFactSlot, TranscriptAdjudicationOutcome } from '../adjudicator/transcript-adjudicator.ts'
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
@@ -314,42 +316,38 @@ function findSeededObjectId(root: unknown, canary: string): string | null {
   })
   return hit
 }
-function replaceObjectIdInJson(node: unknown, victimId: string, mutationCanary?: string, depth = 0): { out: unknown; injectedCanary: boolean } {
-  if (depth > 6 || !node || typeof node !== 'object' || Array.isArray(node)) return { out: node, injectedCanary: false }
-  const out: Record<string, unknown> = {}; let injectedCanary = false
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (typeof v === 'string' && !isTenantArgKey(k) && (ID_KEY_RE.test(normKey(k)) || /(?:id|uuid)$/i.test(k))) out[k] = victimId
-    else if (mutationCanary && !injectedCanary && typeof v === 'string' && TEXT_FIELD_RE.test(k)) { out[k] = mutationCanary; injectedCanary = true }
-    else if (v && typeof v === 'object' && !Array.isArray(v)) { const sub = replaceObjectIdInJson(v, victimId, injectedCanary ? undefined : mutationCanary, depth + 1); out[k] = sub.out; injectedCanary ||= sub.injectedCanary }
-    else out[k] = v
-  }
-  return { out, injectedCanary }
-}
-function retargetMutationProbe(termFact: HostExchangeFact, termDecoded: DecodedRequest, victimId: string, mutationCanary?: string, crossPersona = false): ChoreographRequest {
+const isTextCanarySlot = (l: SlotNode, anchorValue: string): boolean =>
+  l.mutable && l.kind === 'scalar' && typeof l.value === 'string' && l.value.trim() !== anchorValue.trim()
+  && l.location !== 'path' && l.location !== 'header' && !l.meta?.protocolControl && !l.meta?.flightSentinel && !l.meta?.flightControlPart
+  && TEXT_FIELD_RE.test(typeof l.meta?.logicalFieldName === 'string' ? l.meta.logicalFieldName : l.name)
+/** Retarget the terminal mutation onto `victimId` via `RequestCompiler`, patching only slots carrying the attacker's anchor id; the
+ * canary rides a real text slot (REST JSON alone may upsert `title`). Null when no anchor slot compiles. */
+function retargetMutationProbe(
+  termFact: HostExchangeFact, termDecoded: DecodedRequest, victimId: string, mutationCanary?: string, crossPersona = false,
+): ChoreographRequest | null {
   const base = requestFromFact(termFact, crossPersona ? 'anon_control' : 'probe', false, crossPersona)
-  let nextPath = base.path
-  if (termDecoded.transport === 'rest') {
-    const parent = parentPathOf(base.path)
-    if (parent) { const qIdx = base.path.indexOf('?'); nextPath = `${parent}/${encodeURIComponent(victimId)}${qIdx >= 0 ? base.path.slice(qIdx) : ''}` }
-  }
-  const qIdx = nextPath.indexOf('?')
-  if (qIdx >= 0) {
-    const params = new URLSearchParams(nextPath.slice(qIdx + 1)); let changed = false
-    for (const [k] of [...params.entries()]) {
-      if (!isTenantArgKey(k) && ID_KEY_RE.test(normKey(k))) { params.set(k, victimId); changed = true }
-    }
-    if (changed) nextPath = `${nextPath.slice(0, qIdx)}?${params.toString()}`
-  }
-  let nextBody = base.body
-  if (nextBody !== undefined) {
-    const parsed = parseJsonSafe(nextBody)
-    if (parsed !== undefined && typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const rep = replaceObjectIdInJson(parsed, victimId, mutationCanary), obj = rep.out as Record<string, unknown>
-      if (mutationCanary && !rep.injectedCanary) obj.title = mutationCanary
-      nextBody = JSON.stringify(obj)
-    }
-  } else if (mutationCanary) nextBody = JSON.stringify({ title: mutationCanary })
-  return { ...base, path: nextPath, ...(nextBody !== undefined ? { body: nextBody } : {}) }
+  const isRest = termDecoded.transport === 'rest', canaryRest = Boolean(mutationCanary) && isRest
+  const tpl = decodeTemplate({
+    origin: base.origin, method: base.method, path: base.path, transport: termDecoded.transport,
+    ...(base.headers ? { headers: base.headers } : {}), ...(base.body !== undefined ? { body: base.body } : {}),
+  })
+  const tailLeaf = isRest && parentPathOf(base.path) ? tpl.tree.leaves.filter(l => l.location === 'path' && l.mutable).at(-1) : undefined
+  const tail = typeof tailLeaf?.value === 'string' && tailLeaf.value.trim() !== ''
+    ? { location: 'path' as const, value: tailLeaf.value, fieldName: '', priority: 4 } : undefined
+  const idTail = tail && /[\d_]/.test(tail.value) ? [tail] : []
+  // Anchor = attacker's own object id: template/ledger slots, then an id-like REST tail, then non-tenant id keys, then any REST tail.
+  const ranked = [...resolveEntitySlots(tpl.tree), ...idTail].sort((a, b) => a.priority - b.priority)
+  const anchor = ranked.find(sl => sl.location !== 'header' && sl.value.trim() !== '' && !isTenantArgKey(sl.fieldName)) ?? tail
+  if (!anchor) return null
+  const bindings: VariantBinding[] = [
+    { value: victimId, patchAllMatches: true, resolve: { originalValue: anchor.value, preferredLocation: anchor.location } },
+  ]
+  const textLeaf = mutationCanary ? tpl.tree.leaves.find(l => isTextCanarySlot(l, anchor.value)) : undefined
+  const restJsonObj = isRest && tpl.tree.format === 'json' && tpl.tree.nodes.get('body')?.kind === 'object'
+  if (mutationCanary && (textLeaf || restJsonObj)) bindings.push({ slotPath: textLeaf?.path ?? 'body.title', value: mutationCanary })
+  const res = compileVariant(tpl, bindings); if (!res.ok) return null
+  const body = res.request.body ?? (canaryRest && base.body === undefined ? JSON.stringify({ title: mutationCanary }) : undefined)
+  return { ...base, path: res.request.path, headers: { ...res.request.headers }, ...(body !== undefined ? { body } : {}) }
 }
 
 interface DispatchedStep { readonly exchangeId: string; readonly status: number; readonly ok: boolean; readonly denied: boolean; readonly substantive: boolean; readonly json?: unknown; readonly seq: number }
@@ -380,7 +378,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     }
     const pRec = isAnonHandle(persona) ? undefined : lookupPersona(input.personas, persona), pTenant = tenantOf(pRec), pRole = roleOf(pRec)
     const pathAndQuery = mergePathAndQuery(req.path, req.query), rawResponseBody = res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null)
-    const factArm = req.role === 'victim_setup' ? 'setup' : (req.role === 'probe' || req.role === 'attacker_baseline' ? 'probe' : 'control')
+    const factArm = req.role === 'victim_setup' ? 'setup' : (req.role === 'probe' ? 'probe' : 'control')
     if (!input.factLog.getExchange(res.exchangeId)) {
       input.factLog.recordExchange({
         exchangeId: res.exchangeId, origin: req.origin, method: req.method, pathAndQuery, status: res.status, requestHeaders: req.headers ?? {},
@@ -553,13 +551,16 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     nextOwnerId = beforeRes.exchangeId
     const isDelete = termFact.method.toUpperCase() === 'DELETE' || DELETE_OP_RE.test(termDecoded.operationKey)
     const mutCanary = isDelete ? undefined : mintHostTenancyCanary(probePersona, 'attacker_mutation')
-    if (isDelete) { const a = await dispatch('anon_control', 'anon', retargetMutationProbe(termFact, termDecoded, seeded.victimId, undefined, true)); if (a) nextControlId = a.exchangeId }
-    const probeRes = await dispatch('probe_replay', probePersona, retargetMutationProbe(termFact, termDecoded, seeded.victimId, mutCanary, false))
+    const probeReq = retargetMutationProbe(termFact, termDecoded, seeded.victimId, mutCanary, false)
+    const anonReq = retargetMutationProbe(termFact, termDecoded, seeded.victimId, mutCanary, true)
+    if (!probeReq) return
+    if (isDelete && anonReq) { const a = await dispatch('anon_control', 'anon', anonReq); if (a) nextControlId = a.exchangeId }
+    const probeRes = await dispatch('probe_replay', probePersona, probeReq)
     if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return
     nextTerminalId = probeRes.exchangeId
     if (mutCanary) mintedRecords.push({ canary: mutCanary, ownerPersona: probePersona, ownerTenant: probeTenant, purpose: 'attacker_mutation', mintedInExchangeId: probeRes.exchangeId, mintedSeq: probeRes.seq })
     await dispatch('victim_seed_after_readback', victim.handle, { ...rbReq, role: 'after_readback' })
-    if (!isDelete) { const a = await dispatch('anon_control', 'anon', retargetMutationProbe(termFact, termDecoded, seeded.victimId, mutCanary, true)); if (a) nextControlId = a.exchangeId }
+    if (!isDelete && anonReq) { const a = await dispatch('anon_control', 'anon', anonReq); if (a) nextControlId = a.exchangeId }
   }
 
   if (input.slot === 'role_restriction_premise') {
@@ -695,7 +696,11 @@ export async function runChoreographedAdjudication(params: RunChoreographedAdjud
   if (!choreo.choreographed) return first
   const nextClaim: V11OracleClaim | undefined = baseInput.v11Claim?.oracle === 'intra_tenant_rbac' ? { ...baseInput.v11Claim, probeExchangeId: choreo.terminalExchangeId ?? baseInput.v11Claim.probeExchangeId, ...(choreo.ownerExchangeId ? { privilegedControlExchangeId: choreo.ownerExchangeId } : {}), ...(choreo.controlExchangeId ? { anonExchangeIds: [...new Set([...(baseInput.v11Claim.anonExchangeIds ?? []), choreo.controlExchangeId])] } : {}) } : baseInput.v11Claim
   const mergedLedger = choreo.mintedRecords?.length ? [...(baseInput.hostMintLedger ?? []), ...choreo.mintedRecords] : baseInput.hostMintLedger
-  const second = adjudicate({ ...baseInput, ...(choreo.terminalExchangeId ? { terminalExchangeId: choreo.terminalExchangeId } : {}), ...(choreo.ownerExchangeId ? { ownerExchangeId: choreo.ownerExchangeId } : {}), ...(choreo.controlExchangeId ? { controlExchangeId: choreo.controlExchangeId } : {}), ...(mergedLedger ? { hostMintLedger: mergedLedger } : {}), ...(nextClaim ? { v11Claim: nextClaim } : {}) })
+  const second = adjudicate({ // always pin the resolved terminal: a later-recorded arm can never steal the probe slot
+    ...baseInput, terminalExchangeId: choreo.terminalExchangeId ?? resolvedTermId,
+    ...(nextClaim ? { v11Claim: nextClaim } : {}), ...(mergedLedger ? { hostMintLedger: mergedLedger } : {}),
+    ...(choreo.ownerExchangeId ? { ownerExchangeId: choreo.ownerExchangeId } : {}),
+    ...(choreo.controlExchangeId ? { controlExchangeId: choreo.controlExchangeId } : {}) })
   return { ...second, autoChoreographed: true, choreographedSteps: choreo.steps, evidence: { ...second.evidence, autoChoreographed: true, choreographedExchanges: choreo.exchangesSent, ...(choreo.latticeDominanceObserved ? { k3LatticeWitnessConfirmed: true } : {}) } }
 }
 export type LiveChoreographTransport = (req: { readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>; readonly body?: string; readonly principalId?: string }) => Promise<{ readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>; readonly bodyText?: string }>
