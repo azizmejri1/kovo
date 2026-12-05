@@ -90,6 +90,17 @@ export function isOriginInScope(origin: string, allowlist: readonly string[]): b
   }
 }
 
+/** True when some allowlist entry parses to exactly `origin` (scheme + host + port); malformed entries never match. */
+export function isExactAllowlistedOrigin(origin: string, allowlist: readonly string[]): boolean {
+  return allowlist.some(entry => {
+    try {
+      return new URL(entry).origin === origin
+    } catch {
+      return false
+    }
+  })
+}
+
 export function extractSetCookies(headers: Headers): Map<string, string> {
   const map = new Map<string, string>()
   const anyHeaders = headers as Headers & { getSetCookie?: () => string[] }
