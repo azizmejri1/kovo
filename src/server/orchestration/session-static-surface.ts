@@ -189,6 +189,7 @@ export function buildSessionStaticSurface(
         repoDir,
         routeIr,
         sdlOperations: diskSdlOperations,
+        livePaths: input.livePaths,
         ...scoped,
         ...actionInput,
       }),

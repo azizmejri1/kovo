@@ -294,6 +294,21 @@ describe('template sinks: include budgets and truncation telemetry', () => {
     assert.equal(out.truncated, true)
     assert.equal(out.sites[0]!.entrypointFile, 'Chain/C0.xml')
   })
+
+  it('more matching live routes than maxLiveRoutesPerTemplate reports truncation', () => {
+    const verbs = ['get', 'view', 'edit', 'save', 'preview']
+    const many = verbs.map(v => `/app/${v}/SpaceA/DocEntry`)
+    assert.ok(many.length > TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate)
+    const out = compileTemplateSites({ repoDir: repo(VULN), livePaths: many })
+    assert.equal(out.truncated, true)
+    assert.equal(
+      compileRepo(VULN, many).truncated,
+      true,
+      'propagates into CompiledSinkReport.truncated',
+    )
+    const atCap = LIVE.slice(0, TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate)
+    assert.equal(compileTemplateSites({ repoDir: repo(VULN), livePaths: atCap }).truncated, false)
+  })
 })
 
 describe('code auditor sink map: engine type noise and template de-starvation', () => {

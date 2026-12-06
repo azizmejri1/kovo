@@ -776,9 +776,10 @@ export function compileTemplateSites(input: {
   for (const scan of scans) {
     for (const site of scan.sites) {
       const b = bindEntrypoint(site, scan.doc, idx)
-      truncated ||= b.truncated
-      texts.set(site.file, scan.text)
       const routes = liveRoutesOf(b.doc, idx, live)
+      // Live-route fan-out past the budget is structured truncation telemetry, like include callers/hops.
+      truncated ||= b.truncated || routes.length > maxRoutes
+      texts.set(site.file, scan.text)
       const hint = shapeHintOf(b.guards, site.unbound, routes.slice(1, maxRoutes))
       sites.push({
         ...site,
