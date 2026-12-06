@@ -23,6 +23,7 @@
 import type { Tool } from '@earendil-works/pi-ai'
 import { num, obj, opt, str as strSchema } from '@earendil-works/pi-schema'
 import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
 import {
   NON_AUTHZ_PROVE_SDK_METHODS,
   UNIVERSAL_PROVE_SDK_METHODS,
@@ -66,6 +67,18 @@ import type {
   TurnTerminationReason,
 } from './swarm-worker.ts'
 
+/**
+ * Bind an auditor-facing oracle id to the runtime oracle table: it must route to the host `compute_expr` custody family
+ * (fail fast at load, so guidance can never name an oracle the verifier does not settle).
+ */
+function computeExprOracle(id: string): string {
+  if (NON_AUTHZ_ORACLE_FAMILY[id] !== 'compute_expr')
+    throw new Error(`code auditor guidance names ${id}, which is not a compute_expr oracle`)
+  return id
+}
+const TEMPLATE_EVAL_ORACLE = computeExprOracle('ssti')
+const EXPRESSION_EVAL_ORACLE = computeExprOracle('code_eval')
+
 export const EMIT_BLUEPRINT_TOOL = {
   name: 'emit_blueprint' as const,
   description:
@@ -73,7 +86,10 @@ export const EMIT_BLUEPRINT_TOOL = {
     'shared SwarmBlackboard. A live hunter claims it immediately and proves or refutes it with verify_finding; keep ' +
     'auditing and emit the next one. Highest-risk first. Deduped by (method, endpoint, vulnClass, sinkFile). ' +
     'actionId must be a paired Next-Action id from the entrypoint index; operation names a tRPC procedure or GraphQL ' +
-    'field; proofPath names the ctx.prove.* method that verifies it.',
+    'field; proofPath names the ctx.prove.* method that verifies it. Template / expression evaluation (user input ' +
+    `reaching a template renderer, macro or expression evaluator): vulnClass and oracleId ${TEMPLATE_EVAL_ORACLE} ` +
+    `(${EXPRESSION_EVAL_ORACLE} for expression languages), proofPath ctx.prove.injection (host compute_expr bounded ` +
+    'arithmetic canary evaluation), requestShape naming the exact parameter and where it travels.',
   parameters: obj({
     vulnClass: strSchema(),
     method: strSchema(),
@@ -200,6 +216,21 @@ const BLUEPRINT_PROOF_PATHS: readonly string[] = Object.freeze([
 ])
 const proofRef = (method: string): string => `ctx.prove.${method}`
 
+/**
+ * Track 2 template / expression evaluation lane: a traced renderer / evaluator sink becomes a `compute_expr` blueprint
+ * immediately (the host mints the bounded arithmetic canaries), never a stream of ad-hoc reflection reads.
+ */
+const templateEvalLane =
+  'Template / expression evaluation (compute_expr): when a user-controlled parameter reaches a server-side template ' +
+  'renderer, macro or expression evaluator (Velocity, FreeMarker, Twig, Jinja, Pebble, Thymeleaf, SpEL, OGNL, ERB, ' +
+  'Handlebars, EJS, or a page / document source the app evaluates as a template), including unauthenticated GET / POST ' +
+  'query or path endpoints that render wiki, search, feed or document templates, emit_blueprint right away: vulnClass ' +
+  `and oracleId ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression languages), the exact method and ` +
+  'route, requestShape naming the parameter and where it travels (query / path / body field), sinkFile + sinkLine ' +
+  `at the template or handler line that evaluates it, and proofPath ${proofRef('injection')}. The live hunter ` +
+  'verifies it with the host compute_expr bounded arithmetic canary evaluation (2 host-minted challenges + a benign ' +
+  'literal control); reading the template or reasoning about reflection is not a verification, so never stop there.\n'
+
 /** Byte-stable auditor operating rules (one prose block in the shared system prefix, rendered per tool surface). */
 const codeAuditorRules = (toolNames: readonly string[]): string =>
   'You are the read-only Code Auditor of a defensive security QA verification swarm on an authorized white-box app. ' +
@@ -216,14 +247,15 @@ const codeAuditorRules = (toolNames: readonly string[]): string =>
   `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
   `(${proofRef('oob')}), and file-path / command sinks (${proofRef('injection')}, or ${proofRef('oob')} when the effect ` +
   'is blind). Emit only when the input reaches the sink with no sanitizer or parameterization on the traced path.\n' +
+  templateEvalLane +
   'The moment a trace closes, call emit_blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
   'operation, requestShape, proofPath, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
   'highest-risk first; never wait to batch. Call complete() once both tracks are exhausted.\n' +
   'The entrypoint index and Phase-0 leads are only a starting list, never the whole audit. Always run open-ended ' +
   'repo_search / grep_source sweeps beyond them: (a) Server Actions, RPC routers, GraphQL resolvers and REST ' +
   'controllers whose tenant or role guard is missing compared to sibling handlers; (b) non-AuthZ sinks (SQL ' +
-  'interpolation, template / macro eval, outbound URL fetch, file / path). Keep calling tools every turn: a reply ' +
-  'without a tool call is not a completion.\n' +
+  'interpolation, template / macro / expression eval, outbound URL fetch, file / path). Keep calling tools every ' +
+  'turn: a reply without a tool call is not a completion.\n' +
   `Valid proofPath values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
 
 function renderAuditorSystem(host: CodeAuditorHost, toolNames: readonly string[]): string {
