@@ -261,6 +261,30 @@ describe('wave-forensics-summary', () => {
     assert.equal(s.hostPremisesAttested.unattested, 1)
   })
 
+  it('classifies AuthZ findings by exact oracle ID, never by English keywords in vulnClass', () => {
+    const base = (items: Array<{ oracle: string | null; vulnClass: string | null }>) => ({
+      codeAuditor: { started: false, sinkIndex: null },
+      sinkCompiler: { observed: false, hypothesesBound: 0, hypothesisUnitsScheduled: 0 },
+      leadEvaluatedEvents: 0,
+      verificationLeadsRowCount: 0,
+      hostPremisesAttested: { attested: 0, unattested: 1 },
+      confirmedFindings: { count: items.length, items },
+      runAborted: false,
+      unitsDropped: 0,
+    })
+    const nonAuthz = [
+      { oracle: null, vulnClass: 'access_log_injection' },
+      { oracle: 'reflected_marker', vulnClass: 'privileged_role_tenant_access_log_idor' },
+    ]
+    for (const f of nonAuthz) assert.equal(wf.isAuthzFinding(f), false)
+    assert.deepEqual(wf.redFlags(base(nonAuthz)), [])
+    const authz = [{ oracle: 'intra_tenant_rbac_bfla', vulnClass: 'intra_tenant_rbac_bfla' }]
+    assert.equal(wf.isAuthzFinding(authz[0]), true)
+    assert.deepEqual(wf.redFlags(base(authz)), ['UNATTESTED_PREMISE_CONFIRMED'])
+    assert.equal(wf.isAuthzFinding({ oracle: null, vulnClass: 'intra_tenant_rbac_bfla' }), true)
+    assert.equal(wf.isAuthzFinding({ oracle: 'intra_tenant_rbac_bfla_v2', vulnClass: null }), false)
+  })
+
   it('CLI --runs-dir renders Markdown + JSON (--out) and never leaks planted body/secret text', () => {
     const chunks: string[] = []
     const io = {

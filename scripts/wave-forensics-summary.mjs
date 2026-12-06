@@ -36,7 +36,28 @@ export const FORBIDDEN_COLUMNS = Object.freeze([
 ])
 
 export const TOP_REJECTED_LIMIT = 8
-const AUTHZ_RE = /rbac|bfla|bola|idor|role|privilege|tenan|authz|access/i
+/**
+ * Exact authoritative AuthZ / tenancy / identity confirmation-kernel oracle IDs (no substring or keyword matching):
+ * a confirmed finding is an authorization finding iff its `oracle` (or, when no oracle is recorded, its `vulnClass`)
+ * is exactly one of these IDs.
+ */
+export const AUTHZ_ORACLE_IDS = new Set([
+  'intra_tenant_rbac_bfla',
+  'tenancy_canary',
+  'tenancy_secondary_fk',
+  'tenancy_visibility',
+  'tenancy_context_swap',
+  'tenancy_peer_unauth',
+  'field_scope_rls',
+  'identity_binding',
+  'boundary_witness',
+  'missing_authentication',
+])
+/** @param {{ oracle?: string | null, vulnClass?: string | null }} f */
+export function isAuthzFinding(f) {
+  const id = f.oracle ?? f.vulnClass
+  return typeof id === 'string' && AUTHZ_ORACLE_IDS.has(id)
+}
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
 
@@ -481,9 +502,7 @@ export function redFlags(s) {
     flags.push('SINK_COMPILER_INERT')
   if (s.leadEvaluatedEvents > 0 && s.verificationLeadsRowCount === 0)
     flags.push('VERIFICATION_LEADS_EMPTY')
-  const authzConfirmed = s.confirmedFindings.items.some(f =>
-    AUTHZ_RE.test(`${f.oracle ?? ''} ${f.vulnClass ?? ''}`),
-  )
+  const authzConfirmed = s.confirmedFindings.items.some(isAuthzFinding)
   if (s.hostPremisesAttested.unattested > 0 && authzConfirmed)
     flags.push('UNATTESTED_PREMISE_CONFIRMED')
   if (s.runAborted && s.unitsDropped > 0) flags.push('RUN_ABORTED_UNITS_DROPPED')
