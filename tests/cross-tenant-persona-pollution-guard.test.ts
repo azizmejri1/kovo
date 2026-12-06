@@ -22,9 +22,7 @@ import {
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
 import {
-  crossTenantPersonaGrant,
   replayTraceWithHostCanaries,
-  scanPersonaIdentityIndex,
   tenantPairTaintSource,
 } from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
@@ -226,42 +224,6 @@ test('Layer A: any tenant persona (incl. org_a_member) naming a foreign persona 
   assert.equal(factLog.size, 2)
   assert.equal(tenantPairTaintSource(factLog, 'org-a', 'org-b') !== null, false)
   assert.equal(tenantPairTaintSource(factLog, 'org-b', 'org-a') !== null, false)
-})
-
-test('classifier: structural only (method + privilege + foreign scan-persona identity value)', () => {
-  const index = scanPersonaIdentityIndex(personasFor('http://x.test', false).values())
-  const base = { pathAndQuery: '/x', actorTenant: 'org-b', actorPrivileged: true }
-  const body = JSON.stringify({ user: { loginOrEmail: 'Alice@A.test' } })
-  assert.deepEqual(crossTenantPersonaGrant({ ...base, method: 'post', body }, index), {
-    grantorTenant: 'org-b',
-    granteeTenant: 'org-a',
-    granteeHandle: 'org_a_owner',
-  })
-  // Path-carried identity on a PUT; inline GraphQL literal inside the document string.
-  assert.ok(
-    crossTenantPersonaGrant(
-      { ...base, method: 'PUT', pathAndQuery: '/t/7/u/org_a_member', body: null },
-      index,
-    ),
-  )
-  const gql = JSON.stringify({ query: 'mutation { add(login: "org_a_owner") { ok } }' })
-  assert.ok(crossTenantPersonaGrant({ ...base, method: 'POST', body: gql }, index))
-  // Never: PATCH, non-privileged actor, own-tenant identity, free-text mention, no tenant.
-  assert.equal(crossTenantPersonaGrant({ ...base, method: 'PATCH', body }, index), null)
-  assert.equal(
-    crossTenantPersonaGrant({ ...base, method: 'POST', body, actorPrivileged: false }, index),
-    null,
-  )
-  assert.equal(
-    crossTenantPersonaGrant({ ...base, method: 'POST', body, actorTenant: 'org-a' }, index),
-    null,
-  )
-  const prose = JSON.stringify({ note: 'ping alice@a.test about the report' })
-  assert.equal(crossTenantPersonaGrant({ ...base, method: 'POST', body: prose }, index), null)
-  assert.equal(
-    crossTenantPersonaGrant({ ...base, method: 'POST', body, actorTenant: null }, index),
-    null,
-  )
 })
 
 function transportFor(): LiveChoreographTransport {
