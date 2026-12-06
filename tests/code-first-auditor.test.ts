@@ -21,7 +21,12 @@ import {
   type Option7EngineDeps,
 } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { SwarmBlackboard, blueprintCanonicalKey } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  DEFAULT_SWARM_BLACKBOARD_LIMITS,
+  SwarmBlackboard,
+  blueprintCanonicalKey,
+} from '../src/server/engine/swarm-blackboard.ts'
+import { SWARM_MAX_BLUEPRINT_UNITS } from '../src/server/run-safety-budgets.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
 import type {
   SwarmToolExecutor,
@@ -92,20 +97,36 @@ describe('SwarmBlackboard.enqueueBlueprintUnit', () => {
       emittedBy: 'w',
     }
     const first = bb.enqueueBlueprintUnit(base)
-    assert.ok(first?.module.startsWith('bp/'))
-    assert.match(first?.brief ?? '', /Exploit Blueprint/)
-    assert.equal(
+    assert.ok(first.enqueued && first.unit.module.startsWith('bp/'))
+    assert.match(first.enqueued ? (first.unit.brief ?? '') : '', /Exploit Blueprint/)
+    assert.deepEqual(
       bb.enqueueBlueprintUnit({ ...base, method: 'GET' }),
-      null,
+      { enqueued: false, reason: 'duplicate' },
       'canonical key upper-cases the method',
     )
     assert.ok(
-      bb.enqueueBlueprintUnit({ ...base, sinkFile: 'other.ts' }),
+      bb.enqueueBlueprintUnit({ ...base, sinkFile: 'other.ts' }).enqueued,
       'different sink file is a new blueprint',
     )
     assert.equal(blueprintCanonicalKey(base), 'GET /api/r|sqli|db.ts')
     assert.deepEqual(seen.length, 2)
     assert.equal(bb.snapshot().blueprints, 2)
+  })
+
+  it('defaults to the registered run-safety ceiling and refuses overflow explicitly with telemetry', () => {
+    assert.equal(DEFAULT_SWARM_BLACKBOARD_LIMITS.maxBlueprints, SWARM_MAX_BLUEPRINT_UNITS)
+    const bb = new SwarmBlackboard({ limits: { maxBlueprints: 1 } })
+    const events: string[] = []
+    bb.onEvent(e => events.push(e.kind))
+    const base = { vulnClass: 'ssrf', origin: A, method: 'POST', endpoint: '/f', emittedBy: 'w' }
+    assert.ok(bb.enqueueBlueprintUnit({ ...base, sinkFile: 'a.ts' }).enqueued)
+    assert.deepEqual(bb.enqueueBlueprintUnit({ ...base, sinkFile: 'b.ts' }), {
+      enqueued: false,
+      reason: 'ceiling',
+      limit: 1,
+    })
+    assert.equal(bb.snapshot().truncated.blueprints, 1)
+    assert.ok(events.includes('truncated'))
   })
 })
 

@@ -15,7 +15,7 @@
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
-import { MAX_SINK_CALL_DEPTH } from '../run-safety-budgets.ts'
+import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
 import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
@@ -106,7 +106,7 @@ export const DEFAULT_SWARM_BLACKBOARD_LIMITS = Object.freeze({
   maxFindings: 1_000,
   maxAntipatterns: 512,
   maxObservations: 4_000,
-  maxBlueprints: 1_000,
+  maxBlueprints: SWARM_MAX_BLUEPRINT_UNITS,
 })
 export type SwarmBlackboardLimits = {
   readonly [K in keyof typeof DEFAULT_SWARM_BLACKBOARD_LIMITS]: number
@@ -175,6 +175,12 @@ export interface SwarmExploitBlueprint {
   readonly rationale?: string
   readonly emittedBy: string
 }
+
+/** Outcome of `enqueueBlueprintUnit`: never a silent drop (a ceiling refusal carries the registered limit). */
+export type SwarmBlueprintEnqueueResult =
+  | { readonly enqueued: true; readonly unit: SwarmWorkUnit }
+  | { readonly enqueued: false; readonly reason: 'duplicate' }
+  | { readonly enqueued: false; readonly reason: 'ceiling'; readonly limit: number }
 
 /** Canonical dedupe key `(method, endpoint, vulnClass, sinkFile)` of a blueprint. */
 export const blueprintCanonicalKey = (
@@ -507,13 +513,14 @@ export class SwarmBlackboard {
 
   /**
    * Stream one Code Auditor blueprint onto the board as a prioritized `bp/*` work unit. Deduped by the canonical
-   * `(method, endpoint, vulnClass, sinkFile)` key; bounded (drops counted under `truncated.blueprints`). Returns the unit,
-   * or `null` for a duplicate / dropped blueprint.
+   * `(method, endpoint, vulnClass, sinkFile)` key; bounded by `SWARM_MAX_BLUEPRINT_UNITS` (each refusal counted under
+   * `truncated.blueprints`). Every outcome is explicit: the new unit, or why it was not enqueued.
    */
-  enqueueBlueprintUnit(blueprint: SwarmExploitBlueprint): SwarmWorkUnit | null {
+  enqueueBlueprintUnit(blueprint: SwarmExploitBlueprint): SwarmBlueprintEnqueueResult {
     const key = blueprintCanonicalKey(blueprint)
-    if (this.blueprints.has(key)) return null
-    if (!this.admit('blueprints', this.blueprints.size, 'maxBlueprints')) return null
+    if (this.blueprints.has(key)) return { enqueued: false, reason: 'duplicate' }
+    if (!this.admit('blueprints', this.blueprints.size, 'maxBlueprints'))
+      return { enqueued: false, reason: 'ceiling', limit: this.limits.maxBlueprints }
     this.blueprints.add(key)
     const module = `${SWARM_BLUEPRINT_UNIT_PREFIX}${this.blueprints.size}/${blueprint.vulnClass}`
     const unit: SwarmWorkUnit = {
@@ -524,7 +531,7 @@ export class SwarmBlackboard {
     }
     this.emit({ kind: 'blueprint_enqueued', unit, blueprint })
     for (const cb of this.blueprintListeners) this.safely(() => cb(unit))
-    return unit
+    return { enqueued: true, unit }
   }
 
   attestTenant(tenantId: string): boolean {

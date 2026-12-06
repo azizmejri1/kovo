@@ -200,7 +200,7 @@ function serveEmitBlueprint(
     ...(text(action.oracleId) ? { oracleId: text(action.oracleId) } : {}),
     ...(text(action.rationale) ? { rationale: text(action.rationale) } : {}),
   }
-  const unit = host.blackboard.enqueueBlueprintUnit({
+  const outcome = host.blackboard.enqueueBlueprintUnit({
     vulnClass,
     origin,
     method,
@@ -209,7 +209,15 @@ function serveEmitBlueprint(
     ...optional,
     emittedBy: workerId,
   })
-  if (!unit) return ok({ enqueued: false, reason: 'duplicate or board full' })
+  if (!outcome.enqueued) {
+    if (outcome.reason === 'duplicate') return ok({ enqueued: false, reason: 'duplicate' })
+    host.onEvent('swarm.code_auditor.blueprint_ceiling', { workerId, limit: outcome.limit })
+    return fail(
+      'BLUEPRINT_CEILING',
+      `the run's Exploit Blueprint ceiling (${outcome.limit}) is reached; stop emitting and call complete()`,
+    )
+  }
+  const { unit } = outcome
   counter.emitted += 1
   host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {
     workerId,
