@@ -200,6 +200,9 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Too many exchanges cited: cite only the victim setup, attacker hops and readbacks the chain needs.',
   response_leaf_limit_exceeded:
     'A replayed response is too large to diff safely: cite a narrower request (paginate or select fewer fields).',
+  secondary_fk_unplannable:
+    'Mode 3 needs a victim listing, recorded before the write, that returns the FK id as an opaque (non-integer) id; ' +
+    'otherwise cite the victim create of the parent object.',
 })
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
