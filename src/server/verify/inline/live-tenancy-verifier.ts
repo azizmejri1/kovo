@@ -21,6 +21,7 @@ import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isOkMutationCarrier } from './host-mint-carrier.ts'
+import { isKernelEligibleVictimMint, selectKernelEligibleMint } from './canary-mint-selector.ts'
 import { isConcreteIdValue, normalizeTemplatePath, premiseMatchesProbe } from './role-premise-coverage.ts'
 import {
   privControlMarkerConflictReason, PRIV_CONTROL_MARKER_CONFLICT, selectParityPrivilegedControls,
@@ -424,13 +425,27 @@ function evaluateLiveTenancyCanary(
   const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => probeSelectorIds.has(m.canary) || exchangeTextHas(probe, m.canary, 'res'), boundFirst = (ms: readonly HostCanaryMintRecord[]): HostCanaryMintRecord | undefined => ms.find(m => Boolean(m.mintedInExchangeId))
   const targetedBaseline = (): HostCanaryMintRecord | undefined => baselineMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && probeTargetsBaseline(m) && findAttackerBaselineExchange(allExchanges, anc, probe, norm(probe.actorTenant), m.canary)) })
     ?? baselineMints.find(m => probeTargetsBaseline(m) && findAnchorForMint(m) !== undefined)
+  const anchored = (m: HostCanaryMintRecord): boolean => findAnchorForMint(m) !== undefined
+  const withAfter = (m: HostCanaryMintRecord): boolean => {
+    const anc = findAnchorForMint(m); return Boolean(anc && (mode === 'read' || findAfterForAnchor(anc)))
+  }
+  const readEchoedSeed = (m: HostCanaryMintRecord): boolean =>
+    mode === 'read' && m.purpose === 'victim_seed' && exchangeTextHas(probe, m.canary, 'res') && anchored(m)
   // C11-F3: on a read, an anchored seed absent from the probe data (unrelated route / world seed) never shadows a probe-targeted baseline id.
   let selectedMint = useSecFk && secFkPlan ? secFkPlan.victimMint : scoped ? victimMints.find(m => scoped.has(m.canary))
     : (explicitOwner ? seedMints.find(m => exchangeTextHas(explicitOwner, m.canary, 'any')) : undefined)
-    ?? seedMints.find(m => mode === 'read' && exchangeTextHas(probe, m.canary, 'res') && findAnchorForMint(m) !== undefined)
+    ?? seedMints.find(readEchoedSeed)
     ?? (mode === 'read' ? targetedBaseline() : undefined)
-    ?? seedMints.find(m => { const anc = findAnchorForMint(m); return Boolean(anc && (mode === 'read' || findAfterForAnchor(anc))) })
-    ?? seedMints.find(m => findAnchorForMint(m) !== undefined) ?? targetedBaseline() ?? boundFirst(seedMints) ?? boundFirst(baselineMints) ?? seedMints[0] ?? baselineMints[0] // C5-P1: an unbound seed mint never shadows a bound baseline mint
+    ?? seedMints.find(withAfter) ?? seedMints.find(anchored) ?? targetedBaseline()
+    // C5-P1: an unbound seed mint never shadows a bound baseline mint
+    ?? boundFirst(seedMints) ?? boundFirst(baselineMints) ?? seedMints[0] ?? baselineMints[0]
+  // A low-entropy victim canary (any seed; a baseline id outside read mode) is a certain kernel entropy reject: swap in an eligible mint,
+  // keeping the C11-F3 read order (probe-echoed seed, then probe-targeted baseline id, then any anchored mint).
+  if (!useSecFk && selectedMint && !isKernelEligibleVictimMint(mode, selectedMint)) {
+    const tb = mode === 'read' ? targetedBaseline() : undefined
+    selectedMint = selectKernelEligibleMint({ mode, selected: selectedMint, candidates: [...seedMints, ...baselineMints],
+      preferences: [readEchoedSeed, m => m === tb, withAfter, anchored] })
+  }
   const anchor = useSecFk && secFkPlan ? secFkPlan.victimSetupExchange : (selectedMint ? findAnchorForMint(selectedMint) : explicitOwner)
   const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
     : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)
