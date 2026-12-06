@@ -50,7 +50,10 @@ const PY_VERBS: ReadonlySet<string> = new Set(['get', 'post', 'put', 'patch', 'd
 /** Router constructor -> [framework, app root?, prefix keyword]. */
 const PY_UNIT_CTORS: ReadonlyMap<string, readonly [PolyFramework, boolean, string]> = new Map([
   ['FastAPI', ['fastapi', true, '']], ['APIRouter', ['fastapi', false, 'prefix']], ['Flask', ['flask', true, '']], ['Blueprint', ['flask', false, 'url_prefix']],
+  ['DefaultRouter', ['django', false, '']], ['SimpleRouter', ['django', false, '']],
 ])
+/** Django route constructors inside a URL list. */
+const DJ_ROUTE_CALLS: ReadonlySet<string> = new Set(['path', 're_path', 'url'])
 /** Annotation identifiers that keep a FastAPI parameter a scalar (query) slot. */
 const PY_SCALARS: ReadonlySet<string> = new Set(['str', 'int', 'float', 'bool', 'bytes', 'UUID', 'datetime', 'date', 'Decimal', 'Optional', 'List', 'list', 'Union', 'Annotated', 'Literal', 'None', 'Set', 'set'])
 /** Framework-injected FastAPI parameters (never client slots; `Path` is covered by the path template). */
@@ -182,17 +185,59 @@ function pyClass(ctx: PyCtx, at: number, decorators: readonly Span[]): void {
   let j = lineEnd(s, at)
   for (; j < t.length && !(t[j]!.first && t[j]!.indent <= t[at]!.indent); j = lineEnd(s, j)) {
     if (t[j]!.text === 'permission_classes' && isP(t[j + 1], '=')) guards.push(...t.slice(j + 2, lineEnd(s, j)).filter(x => x.kind === 'id').map(x => x.text))
+    // Django `PermissionRequiredMixin.permission_required` (literal codename or a permission object), as written.
+    else if (t[j]!.text === 'permission_required' && isP(t[j + 1], '=')) {
+      guards.push(`permission_required=${pathAt(s, j + 2)?.text ?? strOf(s, { s: j + 2, e: j + 3 }) ?? ''}`)
+    }
   }
   if (bases.length > 0 || guards.length > 0) ctx.facts.handlers.push({ name, parents: bases.length > 0 ? [bases[bases.length - 1]!.split('.').pop()!] : [], guards: guards.map(guard => ({ guard })) })
 }
 
+/**
+ * Same-file URL unit an `include(..)` argument names: a URL list (`_api_urlpatterns`), the `(list, app_name)` tuple
+ * form, or a DRF router's `.urls`. Null for imported modules / dotted strings (resolved cross-file instead).
+ */
+function pyLocalUrls(ctx: PyCtx, a: Span): string | null {
+  const t = ctx.s.toks
+  if (isP(t[a.s], '(') && matchOf(ctx.s, a.s) === a.e - 1) {
+    const first = argSpans(ctx.s, a.s)[0]
+    return first ? pyLocalUrls(ctx, first) : null
+  }
+  const p = pathAt(ctx.s, a.s)
+  if (!p || p.end !== a.e) return null
+  const name = p.text.endsWith('.urls') ? p.text.slice(0, -5) : p.text
+  const u = ctx.units.get(name)
+  return u && !u.alias && !name.includes('.') && u.framework === 'django' ? name : null
+}
+
+/** DRF `router.register(prefix, ViewSet)`: the collection and detail (`<pk>`) routes bound to the viewset. */
+function pyRegister(ctx: PyCtx, unit: string, args: ReadonlyArray<{ key: string | null; value: Span }>, line: number): void {
+  const s = ctx.s, positional = args.filter(a => a.key === null).map(a => a.value)
+  const prefix = positional[0] ? strOf(s, positional[0]) : null
+  if (prefix === null || !positional[1]) return
+  const handler = pyRef(ctx, textOf(s, positional[1]))
+  const base = prefix.replace(/^\^/, '').replace(/\$$/, '').replace(/\/$/, '')
+  for (const path of [`${base}/`, `${base}/<pk>/`]) {
+    ctx.facts.routes.push({ unit, framework: 'django', method: 'ALL', path, line, guards: [], slots: [], proven: true, handler })
+  }
+}
+
+/** A list literal whose first entry is a Django route constructor call (`path(..)` / `re_path(..)`). */
+function pyUrlList(s: TokenStream, open: number): boolean {
+  const first = argSpans(s, open)[0], p = first ? pathAt(s, first.s) : null
+  return Boolean(p && DJ_ROUTE_CALLS.has(p.last) && isP(s.toks[p.end], '('))
+}
+const pyUnitOf = (ctx: PyCtx, name: string): void => {
+  if (!ctx.units.has(name)) ctx.units.set(name, { framework: 'django', root: false, prefix: '', guards: [] })
+}
+
 /** Django `urlpatterns`: `path` / `re_path` / `url` entries; `include(..)` mounts; view wrappers become guards. */
-function pyUrlpatterns(ctx: PyCtx, listOpen: number): void {
+function pyUrlpatterns(ctx: PyCtx, listOpen: number, unit = 'urlpatterns'): void {
   const s = ctx.s, t = s.toks
-  if (!ctx.units.has('urlpatterns')) ctx.units.set('urlpatterns', { framework: 'django', root: false, prefix: '', guards: [] })
+  if (!ctx.units.has(unit)) ctx.units.set(unit, { framework: 'django', root: false, prefix: '', guards: [] })
   for (const entry of argSpans(s, listOpen)) {
     const p = pathAt(s, entry.s)
-    if (!p || !isP(t[p.end], '(') || (p.last !== 'path' && p.last !== 're_path' && p.last !== 'url')) continue
+    if (!p || !isP(t[p.end], '(') || !DJ_ROUTE_CALLS.has(p.last)) continue
     const [routeArg, viewArg] = argSpans(s, p.end)
     const route = routeArg ? strOf(s, routeArg) : null
     if (route === null || !viewArg) continue
@@ -202,8 +247,13 @@ function pyUrlpatterns(ctx: PyCtx, listOpen: number): void {
       const inner = argSpans(s, callee.end)[0]
       if (callee.last === 'include') {
         const target = inner ? strOf(s, inner) : null
+        const local = inner ? pyLocalUrls(ctx, inner) : null
         const ref = target ? { name: 'urlpatterns', module: target } : inner ? pyRef(ctx, textOf(s, inner)) : null
-        if (ref) ctx.facts.mounts.push({ parent: 'urlpatterns', child: target ? ref : { name: 'urlpatterns', module: [ref.module, ref.name].filter(Boolean).join('.') }, prefix: route, guards, proven: true, optional: !target })
+        if (local) ctx.facts.mounts.push({ parent: unit, child: { name: local }, prefix: route, guards, proven: true })
+        else if (ref) {
+          const child = target ? ref : { name: 'urlpatterns', module: [ref.module, ref.name].filter(Boolean).join('.') }
+          ctx.facts.mounts.push({ parent: unit, child, prefix: route, guards, proven: true, optional: !target })
+        }
         view = { s: view.e, e: view.e }
         break
       }
@@ -214,8 +264,15 @@ function pyUrlpatterns(ctx: PyCtx, listOpen: number): void {
     }
     if (view.e <= view.s) continue
     const viewText = textOf(s, view)
-    if (viewText.endsWith('.urls')) { ctx.facts.mounts.push({ parent: 'urlpatterns', child: { name: 'urlpatterns', module: pyRef(ctx, viewText).module ?? '' }, prefix: route, guards, proven: true, optional: true }); continue }
-    ctx.facts.routes.push({ unit: 'urlpatterns', framework: 'django', method: 'ALL', path: route, line: t[entry.s]!.line, guards, slots: [], proven: true, handler: pyRef(ctx, viewText) })
+    const local = pyLocalUrls(ctx, view)
+    if (local) { ctx.facts.mounts.push({ parent: unit, child: { name: local }, prefix: route, guards, proven: true }); continue }
+    if (viewText.endsWith('.urls')) {
+      const child = { name: 'urlpatterns', module: pyRef(ctx, viewText).module ?? '' }
+      ctx.facts.mounts.push({ parent: unit, child, prefix: route, guards, proven: true, optional: true })
+      continue
+    }
+    const line = t[entry.s]!.line, handler = pyRef(ctx, viewText)
+    ctx.facts.routes.push({ unit, framework: 'django', method: 'ALL', path: route, line, guards, slots: [], proven: true, handler })
   }
 }
 
@@ -223,7 +280,13 @@ function pyStatement(ctx: PyCtx, i: number): void {
   const s = ctx.s, t = s.toks
   if (t[i]!.kind === 'id' && (isP(t[i + 1], '=') || (isP(t[i + 1], '+') && isP(t[i + 2], '=')))) {
     const rhs = isP(t[i + 1], '=') ? i + 2 : i + 3, name = t[i]!.text
-    if (name === 'urlpatterns' && isP(t[rhs], '[')) return pyUrlpatterns(ctx, rhs)
+    if (isP(t[rhs], '[') && (name === 'urlpatterns' || pyUrlList(s, rhs))) return pyUrlpatterns(ctx, rhs, name)
+    const urls = name.endsWith('urlpatterns') ? pyLocalUrls(ctx, { s: rhs, e: lineEnd(s, rhs) }) : null
+    if (urls) {
+      pyUnitOf(ctx, name)
+      ctx.facts.mounts.push({ parent: name, child: { name: urls }, prefix: '', guards: [], proven: true })
+      return
+    }
     const value = strOf(s, { s: rhs, e: rhs + 1 })
     if (name === 'ROOT_URLCONF' && value) { ctx.facts.rootRefs.push({ name: 'urlpatterns', module: value }); return }
     const p = pathAt(s, rhs), ctor = p ? PY_UNIT_CTORS.get(p.last) : undefined
@@ -251,6 +314,8 @@ function pyStatement(ctx: PyCtx, i: number): void {
     ctx.facts.mounts.push({ parent: unit, child: pyRef(ctx, textOf(s, positional[0])), prefix: lit(kw('url_prefix')), guards: [], proven: true, overridePrefix: true })
   } else if (p.last === 'mount' && positional[1]) {
     ctx.facts.mounts.push({ parent: unit, child: pyRef(ctx, textOf(s, positional[1])), prefix: lit(positional[0]), guards: [], proven: true })
+  } else if (p.last === 'register' && ctx.units.get(unit)!.framework === 'django') {
+    pyRegister(ctx, unit, args, t[i]!.line)
   } else if ((p.last === 'add_url_rule' || p.last === 'add_api_route') && positional[0]) {
     const view = kw('view_func') ?? kw('endpoint') ?? positional[p.last === 'add_url_rule' ? 2 : 1]
     const methods = kw('methods') ? literalsIn(s, kw('methods')!) : ['GET']
@@ -318,7 +383,9 @@ function goRoute(ctx: GoCtx, r: GoRouter, inline: readonly string[], verb: strin
   const path = space > 0 ? raw.slice(space + 1).trim() : raw
   const rest = args.filter((_, j) => j > k)
   const guards = ctx.framework === 'gin' ? rest.filter((_, j) => j < rest.length - 1).map(a => exprText(s, a))
-    : ctx.framework === 'echo' ? rest.filter((_, j) => j > 0).map(a => exprText(s, a)) : goWrappers(s, rest[0])
+    : ctx.framework === 'echo' ? rest.filter((_, j) => j > 0).map(a => exprText(s, a))
+      // Variadic handler chains (`RouteRegister.Get(path, mw.., h)`): every argument before the handler is middleware.
+      : [...rest.filter((_, j) => j < rest.length - 1).map(a => exprText(s, a)), ...goWrappers(s, rest[rest.length - 1])]
   for (const m of space > 0 ? [raw.slice(0, space)] : methods) {
     ctx.facts.routes.push({ unit: r.unit, framework: ctx.framework, method: m.toUpperCase(), path, line: s.toks[open]!.line, guards: [...r.uses, ...inline, ...guards], slots: [], proven: true })
   }

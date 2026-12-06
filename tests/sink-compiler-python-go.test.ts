@@ -1,0 +1,370 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { after, describe, it } from 'node:test'
+import {
+  compileSinkHypotheses,
+  type CompiledSinkReport,
+} from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
+
+const roots: string[] = []
+after(() => {
+  for (const r of roots) rmSync(r, { recursive: true, force: true })
+})
+
+function compile(files: Readonly<Record<string, string>>): CompiledSinkReport {
+  const root = mkdtempSync(join(tmpdir(), 'sink-py-go-'))
+  roots.push(root)
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true })
+    writeFileSync(join(root, rel), text)
+  }
+  return compileSinkHypotheses({ repoDir: root, routeIr: extractRouteGuardIR({ root }).records })
+}
+const pick = (r: CompiledSinkReport, kind: string, op: string) =>
+  r.hypotheses.find(h => h.kind === kind && h.operationKey === op)
+
+const DJANGO_URLS = `
+from django.urls import include, path
+from rest_framework.routers import DefaultRouter
+from . import api
+
+router = DefaultRouter()
+router.register(r'notes', api.NoteViewSet, basename='note')
+
+_api_urlpatterns = [
+    path('projects/<int:pk>/', api.ProjectDetailAPI.as_view(), name='project-detail'),
+    path('previews/', api.fetch_preview, name='fetch-preview'),
+    path('imports/', api.ImportAPI.as_view()),
+]
+
+urlpatterns = [
+    path('api/', include((_api_urlpatterns, 'app'), namespace='api')),
+    path('api/', include(router.urls)),
+]
+`
+
+const DJANGO_VULN_API = `
+import requests
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.viewsets import ModelViewSet
+from .models import Note, Project
+
+
+class ProjectDetailAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        project = Project.objects.get(pk=pk)
+        return Response({"name": project.name})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def fetch_preview(request):
+    url = request.POST.get("url")
+    resp = requests.get(url, timeout=5)
+    return Response({"status": resp.status_code})
+
+
+class ImportAPI(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        return Response({"queued": True})
+
+
+class NoteViewSet(ModelViewSet):
+    permission_classes = [IsAuthenticated]
+
+    def destroy(self, request, pk=None):
+        Note.objects.filter(id=pk).delete()
+        return Response(status=204)
+`
+
+const DJANGO_CLEAN_API = `
+import requests
+from django.shortcuts import get_object_or_404
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.viewsets import ModelViewSet
+from .models import Note, Project
+from .net import is_allowed_host
+
+
+class ProjectDetailAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        project = get_object_or_404(Project, pk=pk)
+        self.check_object_permissions(request, project)
+        return Response({"name": project.name})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def fetch_preview(request):
+    url = request.POST.get("url")
+    if not is_allowed_host(url):
+        return Response(status=400)
+    resp = requests.get(url, timeout=5)
+    return Response({"status": resp.status_code})
+
+
+class ImportAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        return Response({"queued": True})
+
+
+class NoteViewSet(ModelViewSet):
+    permission_classes = [IsAuthenticated]
+
+    def destroy(self, request, pk=None):
+        Note.objects.filter(id=pk, organization=request.user.active_organization).delete()
+        return Response(status=204)
+`
+
+describe('sink compiler: Python / Django / DRF entrypoints bind to their view bodies', () => {
+  it('binds unscoped lookups, the URL fetcher and the AllowAny mutation through urls.py lists and a DRF router', () => {
+    const r = compile({ 'app/urls.py': DJANGO_URLS, 'app/api.py': DJANGO_VULN_API })
+    const orm = pick(r, 'unscoped_orm_access', 'http:GET /api/projects/:pk')
+    assert.ok(orm, 'CBV get: Project.objects.get(pk=pk) with no tenant predicate')
+    assert.equal(orm.file, 'app/api.py')
+    assert.equal(orm.entrypointFile, 'app/urls.py')
+    assert.deepEqual(orm.unboundParams, ['pk'])
+    const viewset = pick(r, 'unscoped_orm_access', 'http:DELETE /api/notes/:pk')
+    assert.ok(viewset, 'DRF viewset destroy action on the router detail route')
+    const ssrf = pick(r, 'outbound_ssrf_sink', 'http:POST /api/previews')
+    assert.ok(ssrf, 'function view: request.POST url -> requests.get')
+    assert.equal(ssrf.suggestedOracle, 'ssrf')
+    assert.deepEqual(ssrf.unboundParams, ['url'])
+    assert.ok(
+      pick(r, 'missing_authentication', 'http:POST /api/imports'),
+      'explicit AllowAny on a mutation',
+    )
+    const scoped = r.hypotheses.filter(h => h.entrypointKind === 'polyglot_controller')
+    assert.ok(scoped.length >= 2)
+  })
+
+  it('stays silent on the guarded / scoped clean twin (0 FP)', () => {
+    const r = compile({ 'app/urls.py': DJANGO_URLS, 'app/api.py': DJANGO_CLEAN_API })
+    assert.deepEqual(
+      r.hypotheses.map(h => `${h.kind} ${h.operationKey}`),
+      [],
+    )
+    assert.ok(r.entrypoints >= 5, 'every view resolved (per-verb CBV records + router routes)')
+  })
+
+  it('a CBV get is not a mutation: a read-only signed-in view never binds missing_authentication', () => {
+    const r = compile({
+      'app/urls.py': `
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('a/', views.ReadAPI.as_view()),
+    path('b/', views.WriteAPI.as_view()),
+]
+`,
+      'app/views.py': `
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+
+
+class ReadAPI(APIView):
+    def get(self, request):
+        return None
+
+
+class WriteAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        return None
+`,
+    })
+    assert.equal(r.hypotheses.filter(h => h.kind === 'missing_authentication').length, 0)
+  })
+})
+
+const goRoutes = (adminOnPut: boolean): string => `
+package api
+
+import (
+	"github.com/acme/app/pkg/routing"
+)
+
+func (hs *HTTPServer) registerRoutes(r routing.RouteRegister) {
+	r.Group("/api/teams", func(teams routing.RouteRegister) {
+		teams.Get("/:id", reqSignedIn, routing.Wrap(hs.GetTeam))
+		teams.Get("/:id/avatar-preview", reqSignedIn, routing.Wrap(hs.PreviewAvatar))
+		teams.Post("/:id/members", reqSignedIn, reqOrgAdmin, routing.Wrap(hs.AddTeamMember))
+		teams.Delete("/:id/members/:userId", reqSignedIn, reqOrgAdmin, routing.Wrap(hs.RemoveTeamMember))
+		teams.Put("/:id", reqSignedIn, ${adminOnPut ? 'reqOrgAdmin, ' : ''}routing.Wrap(hs.UpdateTeam))
+	})
+}
+`
+const goHandlers = (clean: boolean): string => `
+package api
+
+import (
+	"net/http"
+	"strconv"
+
+	"github.com/acme/app/pkg/web"
+)
+
+func (hs *HTTPServer) GetTeam(c *ReqContext) Response {
+	id, err := strconv.ParseInt(web.Params(c.Req)[":id"], 10, 64)
+	if err != nil {
+		return Error(400)
+	}
+	var t Team
+	err = hs.db.QueryRow(${clean ? '"SELECT id, name FROM team WHERE id = ? AND org_id = ?", id, c.SignedInUser.OrgID' : '"SELECT id, name FROM team WHERE id = ?", id'}).Scan(&t.ID, &t.Name)
+	return JSON(200, t)
+}
+
+func (hs *HTTPServer) PreviewAvatar(c *ReqContext) Response {
+	u := c.Query("url")
+	${clean ? 'if !hs.isAllowedHost(u) {\n\t\treturn Error(400)\n\t}' : ''}
+	resp, err := http.Get(u)
+	if err != nil {
+		return Error(502)
+	}
+	return JSON(200, resp.StatusCode)
+}
+
+func (hs *HTTPServer) AddTeamMember(c *ReqContext) Response {
+	return JSON(200, nil)
+}
+
+func (hs *HTTPServer) RemoveTeamMember(c *ReqContext) Response {
+	return JSON(200, nil)
+}
+
+func (hs *HTTPServer) UpdateTeam(c *ReqContext) Response {
+	id, _ := strconv.ParseInt(web.Params(c.Req)[":id"], 10, 64)
+	_, err := hs.db.Exec("UPDATE team SET name = ? WHERE id = ? AND org_id = ?", c.Query("name"), id, c.SignedInUser.OrgID)
+	if err != nil {
+		return Error(500)
+	}
+	return JSON(200, nil)
+}
+`
+
+describe('sink compiler: DRF global authentication default', () => {
+  const urls = `
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('a/', views.GuardedA.as_view()),
+    path('b/', views.GuardedB.as_view()),
+    path('c/', views.Unannotated.as_view()),
+    path('d/', views.OptedOut.as_view()),
+]
+`
+  const views = `
+from rest_framework.views import APIView
+from rest_framework.permissions import AllowAny, IsAuthenticated
+
+
+class GuardedA(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        return None
+
+
+class GuardedB(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request):
+        return None
+
+
+class Unannotated(APIView):
+    def post(self, request):
+        return None
+
+
+class OptedOut(APIView):
+    authentication_classes = []
+    permission_classes = (AllowAny,)
+
+    def post(self, request):
+        return None
+`
+  const settings = `
+REST_FRAMEWORK = {
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
+}
+`
+  it('a view inheriting a non-AllowAny DEFAULT_PERMISSION_CLASSES is authenticated; only the explicit opt-out binds', () => {
+    const r = compile({ 'app/urls.py': urls, 'app/views.py': views, 'proj/settings.py': settings })
+    assert.deepEqual(
+      r.hypotheses.filter(h => h.kind === 'missing_authentication').map(h => h.operationKey),
+      ['http:POST /d'],
+    )
+  })
+
+  it('without the global default, the unannotated mutation binds by sibling divergence', () => {
+    const r = compile({ 'app/urls.py': urls, 'app/views.py': views })
+    const ops = r.hypotheses
+      .filter(h => h.kind === 'missing_authentication')
+      .map(h => h.operationKey)
+    assert.deepEqual(ops.sort(), ['http:POST /c', 'http:POST /d'])
+  })
+})
+
+describe('sink compiler: Go route registrations bind to their handler functions', () => {
+  it('binds the unscoped SQL lookup, the URL fetcher and the role-tier divergence in one route group', () => {
+    const r = compile({ 'pkg/api/api.go': goRoutes(false), 'pkg/api/teams.go': goHandlers(false) })
+    const orm = pick(r, 'unscoped_orm_access', 'http:GET /api/teams/:id')
+    assert.ok(orm, 'QueryRow by caller id with no org predicate')
+    assert.equal(orm.file, 'pkg/api/teams.go')
+    assert.deepEqual(orm.unboundParams, ['id'])
+    const ssrf = pick(r, 'outbound_ssrf_sink', 'http:GET /api/teams/:id/avatar-preview')
+    assert.ok(ssrf, 'c.Query url -> http.Get')
+    assert.equal(ssrf.suggestedOracle, 'ssrf')
+    const role = pick(r, 'weak_or_missing_role_guard', 'http:PUT /api/teams/:id')
+    assert.ok(
+      role,
+      'PUT carries only reqSignedIn while its admin-guarded sibling mutations carry reqOrgAdmin',
+    )
+    assert.equal(role.file, 'pkg/api/teams.go')
+    assert.equal(r.hypotheses.filter(h => h.operationKey.startsWith('http:POST')).length, 0)
+  })
+
+  it('stays silent on the org-scoped / role-guarded / allowlisted clean twin (0 FP)', () => {
+    const r = compile({ 'pkg/api/api.go': goRoutes(true), 'pkg/api/teams.go': goHandlers(true) })
+    assert.deepEqual(
+      r.hypotheses.map(h => `${h.kind} ${h.operationKey}`),
+      [],
+    )
+    assert.equal(r.entrypoints, 5)
+  })
+
+  it('keeps every middleware of a variadic registration in the guard chain (not just the first argument)', () => {
+    const ir = (() => {
+      const root = mkdtempSync(join(tmpdir(), 'sink-py-go-'))
+      roots.push(root)
+      mkdirSync(join(root, 'pkg/api'), { recursive: true })
+      writeFileSync(join(root, 'pkg/api/api.go'), goRoutes(true))
+      return extractRouteGuardIR({ root }).records
+    })()
+    const put = ir.find(x => x.opKey === 'http:PUT /api/teams/:id')
+    assert.deepEqual(put?.guardChain, ['reqSignedIn', 'reqOrgAdmin', 'routing.Wrap'])
+  })
+})
