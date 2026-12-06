@@ -170,11 +170,14 @@ export async function confirmAutorizeAnomalies(
       replayExIds,
     }
     const step =
-      anomaly.kind === 'ANOMALY_CROSS_TENANT_READ' || anomaly.kind === 'ANOMALY_TENANT_HEADER_SWAP'
-        ? await attemptCrossTenantRead(ctx)
-        : anomaly.kind === 'ANOMALY_CROSS_TENANT_WRITE'
-          ? await attemptCrossTenantWrite(ctx)
-          : await attemptIntraTenantRbac(ctx, deps.hostRolePremises ?? [])
+      anomaly.kind === 'ANOMALY_UNAUTHENTICATED_EXPOSURE'
+        ? unauthenticatedExposureDossier(ctx)
+        : anomaly.kind === 'ANOMALY_CROSS_TENANT_READ' ||
+            anomaly.kind === 'ANOMALY_TENANT_HEADER_SWAP'
+          ? await attemptCrossTenantRead(ctx)
+          : anomaly.kind === 'ANOMALY_CROSS_TENANT_WRITE'
+            ? await attemptCrossTenantWrite(ctx)
+            : await attemptIntraTenantRbac(ctx, deps.hostRolePremises ?? [])
     if (!step) continue
     if ('outcome' in step) settleOutcome(anomaly, step.outcome)
     else if ('dossier' in step) dossiers.push(step.dossier)
@@ -214,6 +217,23 @@ type AutorizeAttemptStep =
   | { readonly dossier: AutorizeAnomalyDossier }
   | { readonly rejectedReason: string }
   | null
+
+/**
+ * `ANOMALY_UNAUTHENTICATED_EXPOSURE` (CWE-306 candidate): never force-confirmed here. Confirmation needs a fresh
+ * `victim_seed` write plus setup/parent auth-guard witnesses (`tenancy_canary` `unauthenticated_private_canary`).
+ */
+function unauthenticatedExposureDossier(ctx: AutorizeAttemptCtx): AutorizeAttemptStep {
+  return {
+    dossier: makeAutorizeDossier(ctx.anomaly, {
+      status: 'unpremised_dossier',
+      hostExchangeIds: ctx.replayExIds,
+      rejectedBy: 'unauthenticated_exposure_needs_seed_proof',
+      reason:
+        'Anonymous arm succeeded where an authenticated non-owner was denied; returned as dossier without force-confirming.',
+      nextStepHint: `Seed a fresh victim canary object, then replay ${ctx.anomaly.captureId} anonymously via verify_finding.`,
+    }),
+  }
+}
 
 /** `ANOMALY_CROSS_TENANT_READ` / `ANOMALY_TENANT_HEADER_SWAP` -> `tenancy_canary` (`mode: 'read'`). */
 async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<AutorizeAttemptStep> {

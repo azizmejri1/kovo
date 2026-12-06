@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 84,
-    "totalBytes": 2619236,
+    "manifestFiles": 85,
+    "totalBytes": 2627337,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -295,7 +295,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 34632,
+      "bytes": 35829,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -305,6 +305,13 @@
       "bytes": 8147,
       "longLines": 0,
       "maxLineLength": 151,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/tenancy-peer-unauth.ts": {
+      "bytes": 6967,
+      "longLines": 0,
+      "maxLineLength": 154,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

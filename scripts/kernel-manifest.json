@@ -44,6 +44,7 @@
     "src/server/kernel/oracles/temporal-revocation.ts",
     "src/server/kernel/oracles/tenancy-canary.ts",
     "src/server/kernel/oracles/tenancy-context-swap.ts",
+    "src/server/kernel/oracles/tenancy-peer-unauth.ts",
     "src/server/kernel/oracles/tenancy-secondary-fk.ts",
     "src/server/kernel/oracles/tenancy-visibility.ts",
     "src/server/kernel/oracles/timing-dose.ts",
@@ -475,7 +476,8 @@
       ],
       "reachableFrom": [
         "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
-        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },
     {
@@ -587,6 +589,22 @@
         "call_graph_reachable"
       ],
       "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/tenancy-peer-unauth.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "export_signature"
+      ],
+      "matchedExports": [
+        "assessPeerIsolation",
+        "assessPeerTier",
+        "assessUnauthClaim",
+        "assessUnauthPrivateWitness"
+      ],
       "reachableFrom": [
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
