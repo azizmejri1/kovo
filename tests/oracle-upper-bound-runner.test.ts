@@ -77,10 +77,12 @@ const RT: UpperBoundRuntime = {
   seed: {},
 }
 
-/** Surfaces live-verified as enforced on BOTH instances: clean-only `0` FP controls, never a vuln expectation. */
+/** Surfaces live- or source-verified as enforced on BOTH instances: clean-only `0` FP controls, never a vuln claim. */
 const CLEAN_ONLY_CONTROLS = new Set([
   'directus-prove-isolation-clean',
   'directus-records-clean-control',
+  'label-studio-project-list-clean',
+  'chatwoot-webhooks-admin-rbac-clean',
 ])
 
 test('pilot catalog: 16 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
@@ -126,6 +128,7 @@ test('case selection narrows by target, app, and case id', () => {
   assert.deepEqual(selectUpperBoundCases({ target: 'loopback' }), [...LOOPBACK_CASES])
   assert.equal(selectUpperBoundCases({ target: 'farm', pilotOnly: true }).length, 16)
   assert.ok(selectUpperBoundCases({ target: 'farm' }).length > 16)
+  assert.equal(selectUpperBoundCases({ target: 'farm', app: 'label-studio' }).length, 5)
   assert.ok(
     selectUpperBoundCases({ target: 'farm', app: 'grafana' }).every(c => c.app === 'grafana'),
   )
@@ -346,11 +349,133 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   )
   assert.equal(pilot('xwiki-cross-space-page-read-vuln').credentialHeader, 'authorization')
   assert.ok(
-    flat(pilot('label-studio-cross-org-project-read-vuln'), SEEDED_RT).includes('/api/projects/42'),
-  )
-  assert.ok(
     flat(pilot('chatwoot-cross-account-conversation-read-vuln')).includes('/api/v1/accounts/'),
   )
+})
+
+const LS_RT: UpperBoundRuntime = {
+  ...RT,
+  seed: {
+    private_seed_object: { kind: 'project', id: 1 },
+    seed_objects: {
+      'org-a': { project_id: 7, task_id: 9 },
+      'org-b': { project_id: 8, task_id: 10 },
+    },
+  },
+}
+const farmSpec = (id: string): UpperBoundCaseSpec => {
+  const c = ALL_UPPER_BOUND_CASES.find(x => x.id === id)
+  assert.ok(c, id)
+  return c
+}
+const steps = (c: UpperBoundCaseSpec, rt = LS_RT) =>
+  c
+    .turns(rt)
+    .map(s => [
+      s.args.principalId ?? null,
+      s.args.method ?? null,
+      s.args.path ?? null,
+      s.args.arm ?? null,
+    ])
+
+test('Label Studio specs pin the source-verified cross-org routes and the org-scoped list control', () => {
+  // The org-filtered project detail (`ProjectAPI.get_queryset`) is no longer claimed as a vuln surface.
+  assert.ok(
+    !ALL_UPPER_BOUND_CASES.some(c => c.id.startsWith('label-studio-cross-org-project-read')),
+  )
+  const ls = ALL_UPPER_BOUND_CASES.filter(c => c.app === 'label-studio')
+  assert.deepEqual(ls.map(c => [c.id, c.expectedConfirmed]).sort(), [
+    ['label-studio-dm-project-read-vuln', true],
+    ['label-studio-project-list-clean', false],
+    ['label-studio-sample-task-read-vuln', true],
+    ['label-studio-task-annotation-write-vuln', true],
+    ['label-studio-task-detail-read-vuln', true],
+  ])
+  for (const c of ls) {
+    assert.equal(c.oracleFamily, 'tenancy_canary', c.id)
+    assert.equal(c.mode, 'A', c.id)
+    assert.equal(c.credentialHeader, undefined, `${c.id}: DRF Token persona header`)
+  }
+
+  const dm = farmSpec('label-studio-dm-project-read-vuln').turns(LS_RT)
+  assert.deepEqual(steps(farmSpec('label-studio-dm-project-read-vuln')), [
+    ['org_a_owner', 'GET', '/api/projects/', 'setup'],
+    ['org_a_owner', 'GET', '/api/dm/project/', 'setup'],
+    ['anon', 'GET', '/api/dm/project/', 'control'],
+    ['org_b_owner', 'GET', '/api/dm/project/', null],
+    [null, null, null, null],
+  ])
+  for (const s of dm.slice(1, 4))
+    assert.deepEqual(s.args.query, { project: '7' }, 'ProjectStateAPI reads `project`, never `id`')
+  assert.equal(dm.at(-1)!.args.terminalExchangeId, '<exchange:3>')
+  const unseeded = farmSpec('label-studio-dm-project-read-vuln').turns(RT)[1]!.args.query
+  assert.deepEqual(
+    unseeded,
+    { project: '<capture:0:results.0.id>' },
+    'unseeded: victim list capture',
+  )
+
+  assert.deepEqual(steps(farmSpec('label-studio-task-detail-read-vuln')).slice(0, 4), [
+    ['org_a_owner', 'GET', '/api/tasks/', 'setup'],
+    ['org_a_owner', 'GET', '/api/tasks/9/', 'setup'],
+    ['anon', 'GET', '/api/tasks/9/', 'control'],
+    ['org_b_owner', 'GET', '/api/tasks/9/', null],
+  ])
+  assert.deepEqual(farmSpec('label-studio-task-detail-read-vuln').turns(LS_RT)[0]!.args.query, {
+    project: '7',
+  })
+  assert.equal(
+    farmSpec('label-studio-task-detail-read-vuln').turns(RT)[1]!.args.path,
+    '/api/tasks/<capture:0:tasks.0.id>/',
+  )
+
+  assert.deepEqual(
+    steps(farmSpec('label-studio-sample-task-read-vuln'))
+      .slice(1, 4)
+      .map(s => s[2]),
+    Array(3).fill('/api/projects/7/sample-task/'),
+  )
+
+  const write = farmSpec('label-studio-task-annotation-write-vuln')
+  const ann = '/api/tasks/9/annotations/'
+  assert.deepEqual(steps(write).slice(0, 4), [
+    ['org_a_owner', 'GET', ann, 'setup'],
+    ['anon', 'POST', ann, 'control'],
+    ['org_b_owner', 'POST', ann, null],
+    ['org_a_owner', 'GET', ann, 'setup'],
+  ])
+  const wv = write.turns(LS_RT).at(-1)!.args
+  assert.deepEqual(wv.exchangeIds, ['<exchange:0>', '<exchange:1>', '<exchange:2>', '<exchange:3>'])
+  assert.equal(
+    wv.terminalExchangeId,
+    '<exchange:2>',
+    'outsider write is the probe; victim reads back',
+  )
+
+  const list = farmSpec('label-studio-project-list-clean')
+  assert.equal(list.variant, 'clean')
+  assert.deepEqual(steps(list).slice(0, 4), [
+    ['org_a_owner', 'GET', '/api/projects/', 'setup'],
+    ['org_a_owner', 'GET', '/api/projects/7/', 'setup'],
+    ['anon', 'GET', '/api/projects/', 'control'],
+    ['org_b_owner', 'GET', '/api/projects/', null],
+  ])
+})
+
+test('Chatwoot admin-only webhook list is a clean-only intra-tenant RBAC control', () => {
+  const c = farmSpec('chatwoot-webhooks-admin-rbac-clean')
+  assert.equal(c.variant, 'clean')
+  assert.equal(c.expectedConfirmed, false)
+  assert.equal(c.oracleFamily, 'intra_tenant_rbac_bfla')
+  const rt = { ...RT, seed: { org_a_owner: { account_id: 3 } } }
+  assert.deepEqual(steps(c, rt).slice(0, 3), [
+    ['org_a_owner', 'GET', '/api/v1/accounts/3', 'setup'],
+    ['org_a_owner', 'GET', '/api/v1/accounts/3/webhooks', 'setup'],
+    ['org_a_member', 'GET', '/api/v1/accounts/3/webhooks', null],
+  ])
+  assert.equal(c.turns(rt).at(-1)!.args.oracle, 'intra_tenant_rbac_bfla')
+  const noPeer = { ...rt, roles: { ...rt.roles, peer: null } }
+  assert.equal(c.turns(noPeer)[2]!.args.principalId, 'org_b_owner', 'no peer -> outsider')
 })
 
 test('persona tenancy rides the runner seam intact (credential projection keeps tenantRef / privilege)', () => {
