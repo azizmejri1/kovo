@@ -23,7 +23,7 @@ import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { CapabilityNodeRecord, CrownJewelAsset, SecurityInvariantKind } from './engine-types.ts'
 import { EvidenceBus } from './evidence-bus.ts'
-import { assistantOutputOf } from './live-transcript-writer.ts'
+import { assistantOutputOf, isTextOnlySettle, markTextOnlySettle } from './live-transcript-writer.ts'
 import { NegativeKnowledgeCache } from './negative-knowledge.ts'
 import {
   bindingForTransport,
@@ -346,7 +346,8 @@ class SwarmEngineSession implements Option7ToolContext {
         const out = assistantOutputOf(actions)
         const usage = turnUsageOf(actions)
         return {
-          actions: actions.map(a => ({ ...a })),
+          // The text-only settle brand is object identity (WeakSet): re-brand the clone or the swarm's nudge never fires.
+          actions: actions.map(a => (isTextOnlySettle(a) ? markTextOnlySettle({ ...a }) : { ...a })),
           ...(usage ? { usage } : {}),
           ...(out?.text ? { text: out.text } : {}),
           ...(out?.thinking ? { thinking: out.thinking } : {}),

@@ -16,6 +16,11 @@ import {
   type Option7TurnRecord,
 } from '../src/server/engine/live-transcript-writer.ts'
 import { extractActionsFromContent } from '../src/server/engine/live-turn-driver.ts'
+import {
+  runOption7V9Engine,
+  type InvestigatorAction,
+  type Option7EngineDeps,
+} from '../src/server/engine/option7-coordinator.ts'
 import { OPTION7_BRANCH_STALL_TURNS } from '../src/server/run-safety-budgets.ts'
 
 /** The live driver's mapping of a zero-tool-call assistant turn (branded synthetic `complete`). */
@@ -123,4 +128,64 @@ test('isSyntheticSettle matches only the branded lone settle, never by shape', (
   assert.equal(isSyntheticSettle([{ tool: 'complete', callId: 'c', summary: 'x' }]), false)
   assert.equal(isSyntheticSettle([narration('x'), narration('y')]), false)
   assert.equal(isSyntheticSettle([markTextOnlySettle({ tool: 'http_send', summary: 'x' })]), false)
+})
+
+test('production engine seam: a branded settle survives the coordinator turn adapter and fires the nudge', async () => {
+  const origin = 'https://a.test'
+  const requests: Parameters<Option7EngineDeps['turnDriver']>[0][] = []
+  const records: Option7TurnRecord[] = []
+  const deps: Option7EngineDeps = {
+    runId: 'run_text_only_settle_engine_seam',
+    hostRolePremises: [],
+    routes: [
+      {
+        routeKey: `GET ${origin}/api/invoices/:id`,
+        origin,
+        method: 'GET',
+        pathTemplate: '/api/invoices/:id',
+        authSchemes: [],
+        isMutation: false,
+        isAuthInfra: false,
+        authoritative: true,
+      },
+    ],
+    principals: [
+      {
+        id: 'org-a:owner',
+        tenantId: 'org-a',
+        role: 'owner',
+        privilegeTier: 'high',
+        authState: 'active',
+        multiTenant: false,
+      },
+    ],
+    allowedOrigins: [origin],
+    assetConcurrency: 1,
+    transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{}' }),
+    verifier: async () => ({ verified: false, reason: 'control and variant identical' }),
+    // The live driver's text-only mapping on each hunter's first turn, then an explicit model complete().
+    turnDriver: async req => {
+      requests.push(req)
+      const action: InvestigatorAction =
+        req.turn === 1
+          ? markTextOnlySettle({ tool: 'complete', summary: 'Let me verify the readback next...' })
+          : { tool: 'complete', callId: `c${req.turn}`, summary: 'unit exhausted' }
+      return [action]
+    },
+    onTurn: r => records.push(r),
+  }
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([
+    runOption7V9Engine(deps),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout: engine seam')), 5_000)
+    }),
+  ]).finally(() => clearTimeout(timer))
+  const narrated = records.filter(r => r.turn === 1)
+  assert.ok(narrated.length >= 1, 'the narration turn keeps a durable row')
+  for (const r of narrated) assert.match(JSON.stringify(r.entries), /TEXT_ONLY_TURN/)
+  // The hunter was not ended by the narration: it took a second turn carrying the host nudge.
+  const second = requests.find(r => r.turn === 2)
+  assert.ok(second, 'a narration turn does not end the work unit as an implicit complete()')
+  assert.ok(second.messages.some(m => String(m.content).includes(SWARM_IDLE_TURN_NUDGE)))
 })
