@@ -50,7 +50,13 @@ import {
   renderedExpressionCarrier,
   timingDoseCustodyRequest,
 } from './verify/inline/non-authz-dispatch.ts'
-import { shapeDifferentialArgs } from './verify/inline/differential-arg-shaping.ts'
+import {
+  armPersonaOf,
+  differentialRoundStopDiagnostic,
+  privilegedPersonaAdvisory,
+  shapeDifferentialArgs,
+  type DifferentialRoundStop,
+} from './verify/inline/differential-arg-shaping.ts'
 
 export type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from './verify/inline/verify-prove-handlers-shared.ts'
 export { handleProveAccessBoundary, handleProvePersistedMutation } from './verify/inline/verify-prove-handlers-boundary.ts'
@@ -263,16 +269,33 @@ export async function handleProveDifferential(host: ProveHandlerHost, rawArgs: R
   const baselineExchanges: Array<ProveHttpExchangeResult> = []
   const controlExchanges: Array<ProveHttpExchangeResult> = []
   const variantExchanges: Array<ProveHttpExchangeResult> = []
-  for (let index = 0; index < rounds; index += 1) {
+  // Every round runs to completion or the differential stops with a typed reason (never a thrown partial run that
+  // leaves stamped half-rounds behind): a boolean arm answering 5xx can never confirm and repeated 5xx responses
+  // trip the broker route breaker, so the host stops at the first one instead of burning the remaining rounds.
+  let roundStop: DifferentialRoundStop | null = null
+  const issue = async (round: number, armArgs: Record<string, unknown>, stamp: typeof controlStamp) => {
+    try {
+      const ex = await host.runHttpExchange(armArgs, nonce, stamp)
+      if (mode === 'boolean' && ex.status >= 500) roundStop = { kind: 'server_error', round, status: ex.status }
+      return ex
+    } catch (err) {
+      roundStop = { kind: 'exchange_failed', round, error: err instanceof Error ? err.message : String(err) }
+      return null
+    }
+  }
+  for (let index = 0; index < rounds && !roundStop; index += 1) {
     if (baseBaselineArgs) {
-      const baseEx = await host.runHttpExchange({ ...baseBaselineArgs }, nonce, baselineStamp)
+      const baseEx = await issue(index + 1, { ...baseBaselineArgs }, baselineStamp)
+      if (!baseEx) break
       bindDifferentialExchangeStamp(host, baseEx.exchangeId, targetBind, { booleanPair, boolArm: 'baseline' })
       baselineExchanges.push(baseEx)
     }
     const order: Array<'control' | 'variant'> = index % 2 === 0 ? ['control', 'variant'] : ['variant', 'control']
     for (const which of order) {
+      if (roundStop) break
       const armArgs = which === 'control' ? { ...baseControlArgs } : { ...baseVariantArgs }
-      const ex = await host.runHttpExchange(armArgs, nonce, which === 'control' ? controlStamp : variantStamp)
+      const ex = await issue(index + 1, armArgs, which === 'control' ? controlStamp : variantStamp)
+      if (!ex) break
       bindDifferentialExchangeStamp(host, ex.exchangeId, targetBind, { booleanPair, boolArm: which === 'control' ? controlBoolArm : variantBoolArm, timingChallenge, timingArm: which === 'control' ? 'control' : 'probe' })
       if (which === 'control') controlExchanges.push(ex)
       else variantExchanges.push(ex)
@@ -285,8 +308,39 @@ export async function handleProveDifferential(host: ProveHandlerHost, rawArgs: R
     host, args, rounds, message, differingParam: parity.differingParam,
     controlExchanges, variantExchanges, baselineExchanges, controlIds, variantIds,
   }
-  if (mode === 'timing') return finishTimingDifferential(arms, timingChallenge)
-  return finishBooleanDifferential(arms, boolParity, booleanPair)
+  const verdict = (mode === 'timing'
+    ? finishTimingDifferential(arms, timingChallenge)
+    : finishBooleanDifferential(arms, boolParity, booleanPair)) as Record<string, unknown>
+  return withDifferentialDiagnostics(host, verdict, roundStop, rounds, armPersonaOf(baseVariantArgs))
+}
+
+/** Fold an early round stop (fail-closed) and the privileged-persona advisory into a differential verdict. */
+function withDifferentialDiagnostics(
+  host: ProveHandlerHost,
+  verdict: Record<string, unknown>,
+  stop: DifferentialRoundStop | null,
+  rounds: number,
+  persona: string | null,
+): unknown {
+  const advisory = privilegedPersonaAdvisory(persona)
+  if (!stop && !advisory) return verdict
+  const diag = stop ? differentialRoundStopDiagnostic(stop, rounds) : null
+  const prior = Array.isArray(verdict.missingEvidence) ? (verdict.missingEvidence as string[]) : []
+  const stats = asRecord(verdict.stats) ?? {}
+  return host.scrubRecord({
+    ...verdict,
+    ...(diag
+      ? {
+          ok: false,
+          confirmed: false,
+          rejectedBy: diag.token,
+          missingEvidence: [...new Set([diag.token, ...prior])],
+          stats: { ...stats, roundsRequested: rounds, roundsCompleted: stop!.round - 1 },
+        }
+      : {}),
+    hint: [diag?.hint, advisory].filter(Boolean).join(' '),
+    ...(advisory ? { personaAdvisory: advisory } : {}),
+  })
 }
 
 interface DifferentialArms {
@@ -389,7 +443,7 @@ function finishBooleanDifferential(
     const normBase = baselineExchanges.map(ex => normalizeStructuralTokens(ex.body))
     const trueBodies = (boolParity.controlTruth === true ? controlExchanges : variantExchanges).map(ex => normalizeStructuralTokens(ex.body))
     const stableBase = !normBase.some(b => !structuralDiffNormalized(normBase[0]!, b).normalizedEqual)
-    const trueMatchesBase = stableBase && structuralDiffNormalized(normBase[0]!, trueBodies[0]!).normalizedEqual
+    const trueMatchesBase = stableBase && trueBodies.length > 0 && structuralDiffNormalized(normBase[0]!, trueBodies[0]!).normalizedEqual
     baselineOk = trueMatchesBase
   }
   // C13 S5: with a host-minted pair AND a baseline arm, the pure query-differential kernel oracle must also confirm.
