@@ -1,7 +1,7 @@
 /**
  * Oracle Upper-Bound runner contract (`$0` LLM, hermetic, 127.0.0.1 only).
  *
- *   1. Catalog shape: the 16-case warm-farm pilot spans all 8 apps, every clean twin mirrors a vuln spec (or is a
+ *   1. Catalog shape: the 14-case warm-farm pilot spans all 8 apps, every clean twin mirrors a vuln spec (or is a
  *      live-verified clean-only control), and turn
  *      scripts are deterministic, structural, and credential-free.
  *   2. End to end: `--mode loopback` drives the REAL `Execution` + untouched confirmation kernel through a real
@@ -92,10 +92,22 @@ const CLEAN_ONLY_CONTROLS = new Set([
   'directus-records-clean-control',
   'label-studio-project-list-clean',
   'chatwoot-webhooks-admin-rbac-clean',
+  'twenty-graphql-cross-workspace-read-clean',
+  'chatwoot-cross-account-conversation-read-clean',
+  'xwiki-cross-space-page-read-clean',
+  'twenty-rbac-clean',
 ])
 
-test('pilot catalog: 16 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
-  assert.equal(PILOT_CASES.length, 16)
+/** Surfaces live wire-verified as enforced on the pinned farm builds: retired vuln claims (kernel rejection is right). */
+const RETIRED_ENFORCED_VULN_IDS = [
+  'twenty-graphql-cross-workspace-read-vuln',
+  'chatwoot-cross-account-conversation-read-vuln',
+  'xwiki-cross-space-page-read-vuln',
+  'twenty-rbac-vuln',
+]
+
+test('pilot catalog: 14 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
+  assert.equal(PILOT_CASES.length, 14)
   assert.deepEqual([...new Set(PILOT_CASES.map(c => c.app))].sort(), PILOT_APPS)
   const ids = ALL_UPPER_BOUND_CASES.map(c => c.id)
   assert.equal(new Set(ids).size, ids.length, 'case ids are unique')
@@ -114,6 +126,11 @@ test('pilot catalog: 16 farm cases across all 8 warm-farm apps with mirrored cle
     assert.equal(c.variant, 'clean', id)
     assert.equal(c.expectedConfirmed, false, id)
   }
+  for (const id of RETIRED_ENFORCED_VULN_IDS)
+    assert.ok(
+      !ALL_UPPER_BOUND_CASES.some(c => c.id === id),
+      `${id}: enforced surface, no vuln claim`,
+    )
   // Directus `kovo_records` is org-scoped on both instances: no vuln-variant claim anywhere in the catalog.
   assert.ok(!ALL_UPPER_BOUND_CASES.some(c => c.app === 'directus' && c.expectedConfirmed))
   // The retired cross-org Teams read (404 on both Grafana instances) is gone.
@@ -135,8 +152,8 @@ test('turn scripts are deterministic, end in verify_finding, and never carry per
 
 test('case selection narrows by target, app, and case id', () => {
   assert.deepEqual(selectUpperBoundCases({ target: 'loopback' }), [...LOOPBACK_CASES])
-  assert.equal(selectUpperBoundCases({ target: 'farm', pilotOnly: true }).length, 16)
-  assert.ok(selectUpperBoundCases({ target: 'farm' }).length > 16)
+  assert.equal(selectUpperBoundCases({ target: 'farm', pilotOnly: true }).length, 14)
+  assert.ok(selectUpperBoundCases({ target: 'farm' }).length > 14)
   assert.equal(selectUpperBoundCases({ target: 'farm', app: 'label-studio' }).length, 5)
   assert.ok(
     selectUpperBoundCases({ target: 'farm', app: 'grafana' }).every(c => c.app === 'grafana'),
@@ -300,7 +317,7 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   }
   assert.equal(md[1]!.args.body, md[2]!.args.body)
   assert.deepEqual(md.at(-1)!.args.exchangeIds, ['<exchange:0>', '<exchange:1>', '<exchange:2>'])
-  assert.ok(flat(pilot('twenty-graphql-cross-workspace-read-vuln')).includes('"/graphql"'))
+  assert.ok(flat(pilot('twenty-graphql-cross-workspace-read-clean')).includes('"/graphql"'))
 
   const fb = pilot('formbricks-responses-secondary-fk-vuln')
   assert.equal(fb.credentialHeader, 'x-api-key')
@@ -415,7 +432,7 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     'template tRPC read in the extended catalog',
   )
 
-  const xw = pilot('xwiki-cross-space-page-read-vuln').turns(SEEDED_RT)
+  const xw = pilot('xwiki-cross-space-page-read-clean').turns(SEEDED_RT)
   const xwPage = '/rest/wikis/xwiki/spaces/OrgA/pages/KovoUbOrgAPage'
   assert.deepEqual(
     xw.slice(0, -1).map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
@@ -441,23 +458,22 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     ['<exchange:0>', '<exchange:1>'],
     'client-chosen page name: the cited create is the per-round victim seed',
   )
-  assert.equal(pilot('xwiki-cross-space-page-read-vuln').credentialHeader, 'authorization')
+  assert.equal(pilot('xwiki-cross-space-page-read-clean').credentialHeader, 'authorization')
   assert.ok(
-    flat(pilot('chatwoot-cross-account-conversation-read-vuln')).includes('/api/v1/accounts/'),
+    flat(pilot('chatwoot-cross-account-conversation-read-clean')).includes('/api/v1/accounts/'),
   )
-  for (const id of [
-    'chatwoot-cross-account-conversation-read-vuln',
-    'chatwoot-cross-account-conversation-read-clean',
-  ]) {
-    const cw = pilot(id).turns(SEEDED_RT)
-    const probe = cw[1]!.args
-    assert.deepEqual(
-      [cw[2]!.args.principalId, cw[2]!.args.method, cw[2]!.args.path, cw[2]!.args.arm],
-      [cw[0]!.args.principalId, probe.method, probe.path, 'control'],
-      `${id}: uncited victim self-check mirrors the probe`,
-    )
-    assert.deepEqual(cw.at(-1)!.args.exchangeIds, ['<exchange:1>'], `${id}: self-check never cited`)
-  }
+  const cw = pilot('chatwoot-cross-account-conversation-read-clean').turns(SEEDED_RT)
+  const cwProbe = cw[1]!.args
+  assert.deepEqual(
+    [cw[2]!.args.principalId, cw[2]!.args.method, cw[2]!.args.path, cw[2]!.args.arm],
+    [cw[0]!.args.principalId, cwProbe.method, cwProbe.path, 'control'],
+    'chatwoot: uncited victim self-check mirrors the probe',
+  )
+  assert.deepEqual(
+    cw.at(-1)!.args.exchangeIds,
+    ['<exchange:1>'],
+    'chatwoot: self-check never cited',
+  )
 })
 
 const LS_RT: UpperBoundRuntime = {
@@ -576,7 +592,7 @@ test('Label Studio specs pin the source-verified cross-org routes and the org-sc
 test('Twenty specs use real schema operations with GraphQL variables; the server action posts an argument array', () => {
   const gql = (s: { args: Record<string, unknown> }) =>
     JSON.parse(String(s.args.body)) as { query: string; variables?: Record<string, unknown> }
-  const read = farmSpec('twenty-graphql-cross-workspace-read-vuln').turns(RT)
+  const read = farmSpec('twenty-graphql-cross-workspace-read-clean').turns(RT)
   assert.deepEqual(
     read.slice(0, -1).map(s => [s.args.principalId, s.args.path, s.args.arm ?? null]),
     [
@@ -629,7 +645,7 @@ test('Twenty specs use real schema operations with GraphQL variables; the server
   )
   assert.deepEqual(gql(fs[1]!).variables, { id: '<capture:0:data.createPerson.id>' })
   assert.match(gql(fs[2]!).query, /search\(searchInput: \$q, limit: 10\)/, 'search requires limit')
-  const rbac = farmSpec('twenty-rbac-vuln').turns(RT)
+  const rbac = farmSpec('twenty-rbac-clean').turns(RT)
   assert.match(gql(rbac[1]!).query, /updateWorkspace\(data: \$d\)/)
   assert.equal(
     rbac.at(-1)!.args.handlerRef,

@@ -262,7 +262,7 @@ export const LOOPBACK_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
 ])
 
 // ---------------------------------------------------------------------------------------------
-// 16-case warm-farm pilot catalog (8 real-world apps; vuln + clean twins + clean-only controls)
+// 14-case warm-farm pilot catalog (8 real-world apps; vuln + clean twins + clean-only controls)
 // ---------------------------------------------------------------------------------------------
 
 /** Per-app spec fields (`farmCase` adds id / variant / target / expectedConfirmed). */
@@ -630,23 +630,29 @@ const XWIKI_READ: FarmFields = {
 }
 
 /**
- * The 16-case pilot: Grafana (Mode A + Mode D) / Chatwoot / XWiki vuln + clean-twin pairs, 6 single-instance cases
- * (Twenty x2, Formbricks, Documenso x2, Label Studio task read), and the Directus Mode-D + Label Studio project-list
- * clean-only `0` FP controls.
+ * The 14-case pilot: Grafana (Mode A + Mode D) vuln + clean-twin pairs, 5 single-instance vuln cases (Twenty metadata,
+ * Formbricks, Documenso x2, Label Studio task read), and the clean-only `0` FP controls (Directus Mode-D, Label Studio
+ * project list, Twenty / Chatwoot / XWiki cross-tenant reads).
+ *
+ * Live wire-verified as ENFORCED on the pinned farm builds (kernel rejection is the correct verdict, not a recall
+ * miss), so they carry NO vuln claim and run only as `0` FP controls with the exact live-verified turn scripts:
+ * - Twenty v2.66.2 `company(filter: { id: { eq } })`: victim 200 + canary, outsider 200 `company: null` (NOT_FOUND).
+ * - Chatwoot v3.15.0 conversation read: victim 200, outsider-account 401.
+ * - XWiki 15.10.10 hidden private page read: victim 200, outsider-space 401.
  */
 export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   ...twinPair('grafana-teams-members-rbac', GRAFANA_TEAMS_MEMBERS_RBAC),
   ...twinPair('grafana-teams-members-prove', GRAFANA_TEAMS_MEMBERS_PROVE),
   farmCase('twenty-metadata-app-registration-isolation', 'vuln', TWENTY_METADATA_ISOLATION),
-  farmCase('twenty-graphql-cross-workspace-read', 'vuln', TWENTY_GRAPHQL_READ),
   farmCase('formbricks-responses-secondary-fk', 'vuln', FORMBRICKS_SECONDARY_FK),
   farmCase('documenso-trpc-folder-read', 'vuln', DOCUMENSO_FOLDER_READ),
   farmCase('documenso-step-up', 'vuln', DOCUMENSO_STEP_UP),
   cleanControl('directus-prove-isolation-clean', DIRECTUS_PROVE),
   farmCase('label-studio-task-detail-read', 'vuln', labelStudioTaskDetailRead()),
   cleanControl('label-studio-project-list-clean', labelStudioProjectListControl()),
-  ...twinPair('chatwoot-cross-account-conversation-read', CHATWOOT_READ),
-  ...twinPair('xwiki-cross-space-page-read', XWIKI_READ),
+  cleanControl('twenty-graphql-cross-workspace-read-clean', TWENTY_GRAPHQL_READ),
+  cleanControl('chatwoot-cross-account-conversation-read-clean', CHATWOOT_READ),
+  cleanControl('xwiki-cross-space-page-read-clean', XWIKI_READ),
 ])
 
 /** Farm cases outside the pilot (selectable with `--case` / `--app`). */
@@ -659,7 +665,8 @@ export const EXTENDED_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   farmCase('documenso-trpc-template-read', 'vuln', DOCUMENSO_TEMPLATE_READ),
   farmCase('twenty-graphql-mass-assign', 'vuln', TWENTY_MASS_ASSIGN),
   farmCase('twenty-field-scope-rls', 'vuln', TWENTY_FIELD_SCOPE),
-  farmCase('twenty-rbac', 'vuln', TWENTY_RBAC),
+  // Twenty v2.66.2 `updateWorkspace`: owner 200, member FORBIDDEN (live-verified enforced) -> `0` FP control only.
+  cleanControl('twenty-rbac-clean', TWENTY_RBAC),
   farmCase('label-studio-dm-project-read', 'vuln', labelStudioDmProjectRead()),
   farmCase('label-studio-sample-task-read', 'vuln', labelStudioSampleTaskRead()),
   farmCase('label-studio-task-annotation-write', 'vuln', labelStudioTaskAnnotationWrite()),
@@ -676,7 +683,7 @@ export interface UpperBoundCaseFilter {
   readonly caseId?: string
   readonly app?: string
   readonly target: UpperBoundTargetKind
-  /** Restrict farm runs to the 16-case pilot (default: pilot + extended). */
+  /** Restrict farm runs to the 14-case pilot (default: pilot + extended). */
   readonly pilotOnly?: boolean
 }
 
