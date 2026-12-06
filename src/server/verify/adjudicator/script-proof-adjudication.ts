@@ -238,6 +238,7 @@ function adjudicateScriptKernelOracle(
       credentialProvenance: input.credentialProvenance ?? null,
       ...(input.kernel ? { kernel: input.kernel } : {}),
       ...(input.kisSink ? { kisSink: input.kisSink } : {}),
+      ...(input.onSecondaryFkScanTruncated ? { onSecondaryFkScanTruncated: input.onSecondaryFkScanTruncated } : {}),
     })
   }
   return adjudicateJwtOauthBypass(factLog.orderedExchanges(), exchangeOrigins, input.runId, vulnClass)

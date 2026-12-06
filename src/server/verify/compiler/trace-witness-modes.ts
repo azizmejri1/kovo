@@ -17,7 +17,10 @@ import {
   isCleanEmptyQueryGet,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
-import { extractChildFkRefValues } from '../inline/live-tenancy-secondary-fk-plan.ts'
+import {
+  extractChildFkRefValues,
+  type ScanTruncatedSink,
+} from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
 import { fkBodySlotField, fkRelationFields, slotPropertyKey } from './trace-witness-slot-key.ts'
@@ -69,6 +72,8 @@ export interface ModePlanContext {
   /** Persona-ledger entities (`resourceId` -> owning tenant + kind): per-tenant container ids for baseline rebinding. */
   readonly tenantEntities?: readonly TenantEntityRef[]
   readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
+  /** R3: a child-listing FK-ref walk clipped at `SECONDARY_FK_SCAN_BUDGETS.maxListingDepth`. */
+  readonly onSecondaryFkScanTruncated?: ScanTruncatedSink | undefined
 }
 
 export interface TenantEntityRef {
@@ -526,7 +531,10 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
       const victimFkId = String(leaf.value).trim()
       // A nested ORM `id` tests every relation ancestor against child-listing rows (`parent.connect.id` -> `parent`).
       const fields = fkRelationFields(leaf)
-      const childField = fields.find(f => extractChildFkRefValues(json, f).includes(victimFkId))
+      const onScanTruncated = ctx.onSecondaryFkScanTruncated
+      const childField = fields.find(f =>
+        extractChildFkRefValues(json, f, { onScanTruncated }).includes(victimFkId),
+      )
       if (!baseIds.has(victimFkId) && !childField) continue
       const fkField = childField ?? fields[0]!
       const att = attBaseSetup(ctx, pool, cand, victimFkId, carried)

@@ -43,7 +43,10 @@ import {
   seedSlotsOf,
   selectEchoedSeedsAndAnchor,
 } from './trace-witness-seed-slots.ts'
-import { failsUnplannedSecondaryFk } from './trace-witness-slot-helpers.ts'
+import {
+  failsUnplannedSecondaryFk,
+  witnessSecondaryFkScanSink,
+} from './trace-witness-slot-helpers.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   gatherVictimReadbackEcho,
@@ -584,11 +587,9 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   if (setupErr) return setupErr
   const carried = carriedRequestText([terminal, ...hops])
   const setupIds = new Set(setup.map(s => s.fact.exchangeId))
-  const uncitedVictimOk = victim
-    ? uncitedSteps(input, terminal, cited, allow, f => f.actor === victim && isOkFact(f)).filter(
-        s => !setupIds.has(s.fact.exchangeId),
-      )
-    : []
+  const isVictimOk = (f: Readonly<HostExchangeFact>) =>
+    f.actor === victim && isOkFact(f) && !setupIds.has(f.exchangeId)
+  const uncitedVictimOk = victim ? uncitedSteps(input, terminal, cited, allow, isVictimOk) : []
   const readbackEcho = victim
     ? gatherVictimReadbackEcho({ victim, terminal, steps, setup, uncitedVictimOk, onTruncated })
     : undefined
@@ -638,6 +639,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       tenantHeadersByTenant,
       tenantEntities: input.personaLedger?.list?.() ?? [],
       templateOf: f => templateOf(f, allow),
+      onSecondaryFkScanTruncated: witnessSecondaryFkScanSink(input),
     },
     hopCreds,
   )

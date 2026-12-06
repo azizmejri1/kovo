@@ -38,8 +38,21 @@ const POSITIONAL_ARG_RE = /^\$\d+$/
 // @syntactic-regex: identifier grammar — trailing singular/plural id suffix of a snake FK key (`tag_ids` -> `tag`).
 const FK_ID_SUFFIX_RE = /_(?:ids?|uuid)$/
 /** Host telemetry counter emitted whenever a secondary-FK body / readback walk hits a registered scan ceiling. */
-const SECONDARY_FK_SCAN_TRUNCATED_COUNTER = 'verify.secondary_fk.body_scan_truncated'
-type ScanTruncatedSink = (counter: typeof SECONDARY_FK_SCAN_TRUNCATED_COUNTER) => void
+export const SECONDARY_FK_SCAN_TRUNCATED_COUNTER = 'verify.secondary_fk.body_scan_truncated'
+export type ScanTruncatedSink = (counter: typeof SECONDARY_FK_SCAN_TRUNCATED_COUNTER) => void
+/** One structured counter per plan / resolve call: many clipped walks over one transcript never flood run events. */
+export function onceScanTruncatedSink(
+  sink: ScanTruncatedSink | undefined,
+): ScanTruncatedSink | undefined {
+  let fired = false
+  return sink
+    ? counter => {
+        if (fired) return
+        fired = true
+        sink(counter)
+      }
+    : undefined
+}
 
 interface BodyFkCandidate {
   /** Non-numeric key path from the body root (top-level `json` / `variables` / `params` envelopes skipped). */
@@ -239,12 +252,14 @@ function scanBodyFk(raw: unknown, onTruncated: ScanTruncatedSink | undefined) {
  * C5-P2 FK-reference anchor (apps with no parent-collection route, e.g. no `GET /teams`): unique valid scalar values of
  * `fkField`'s relation key (`team_id` / `teamId` / `team`) on DIRECT collection-array rows of a listing (`GET /tasks`).
  * Selection only — ownership/partition proof (victim-only + distinct attacker FK on the same field) stays in the kernel.
+ * A listing nested past `SECONDARY_FK_SCAN_BUDGETS.maxListingDepth` notifies `onScanTruncated` once (never silent).
  */
 export function extractChildFkRefValues(
   node: unknown,
   fkField: string,
-  limit = MAX_BASELINE_ID_SCAN,
+  opts: { readonly limit?: number; readonly onScanTruncated?: ScanTruncatedSink | undefined } = {},
 ): string[] {
+  const limit = opts.limit ?? MAX_BASELINE_ID_SCAN
   const leaf = snakeKey(fkField.split('.').pop() ?? ''),
     stem = leaf.replace(FK_ID_SUFFIX_RE, '')
   if (!stem || NON_FK_META_RE.test(stem) || ID_KEY_RE.test(stem.replace(/_/g, ''))) return []
@@ -252,15 +267,13 @@ export function extractChildFkRefValues(
     out: string[] = [],
     outSet = new Set<string>(),
     visitedNodes = new WeakSet<object>()
+  let truncated = false
   const walk = (cur: unknown, depth: number): void => {
-    if (
-      depth > 8 ||
-      out.length >= limit ||
-      !cur ||
-      typeof cur !== 'object' ||
-      visitedNodes.has(cur)
-    )
+    if (out.length >= limit || !cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
+    if (depth > SECONDARY_FK_SCAN_BUDGETS.maxListingDepth) {
+      truncated = true
       return
+    }
     visitedNodes.add(cur)
     if (!Array.isArray(cur)) {
       for (const v of Object.values(cur as Rec)) walk(v, depth + 1)
@@ -287,6 +300,7 @@ export function extractChildFkRefValues(
     }
   }
   walk(node, 0)
+  if (truncated) opts.onScanTruncated?.(SECONDARY_FK_SCAN_TRUNCATED_COUNTER)
   return out
 }
 
@@ -297,6 +311,7 @@ function childFkRefMint(
   attackerTenant: string,
   field: string,
   value: string,
+  onScanTruncated: ScanTruncatedSink | undefined,
 ): HostCanaryMintRecord | undefined {
   const anchor = [...allExchanges]
     .reverse()
@@ -309,7 +324,7 @@ function childFkRefMint(
         ex.status >= 200 &&
         ex.status < 300 &&
         isCleanEmptyQueryGet(ex) &&
-        extractChildFkRefValues(ex.responseJson, field).includes(value),
+        extractChildFkRefValues(ex.responseJson, field, { onScanTruncated }).includes(value),
     )
   return anchor
     ? {
@@ -450,7 +465,8 @@ export function resolveSecondaryFkWritePlan(params: {
   readonly explicitOwner?: TenancyCanaryExchange
   readonly onScanTruncated?: ScanTruncatedSink
 }): SecondaryFkWritePlan | null {
-  const { allExchanges, probe, hostMintLedger, explicitOwner, onScanTruncated } = params
+  const { allExchanges, probe, hostMintLedger, explicitOwner } = params
+  const onScanTruncated = onceScanTruncatedSink(params.onScanTruncated)
   const attackerTenant = norm(probe.actorTenant),
     probeSeq = probe.seq ?? 0
   if (!isNamedTenant(attackerTenant)) return null
@@ -481,7 +497,7 @@ export function resolveSecondaryFkWritePlan(params: {
     const field = cand.path.join('.')
     const mint =
       baseMints.find(m => m.canary === value) ??
-      childFkRefMint(allExchanges, probe, attackerTenant, field, value)
+      childFkRefMint(allExchanges, probe, attackerTenant, field, value, onScanTruncated)
     if (!mint) continue
     const isVictimGet = (ex: TenancyCanaryExchange) =>
       norm(ex.actorPersona) === norm(mint.ownerPersona) &&
@@ -489,7 +505,7 @@ export function resolveSecondaryFkWritePlan(params: {
       isOkEx(ex) &&
       isCleanEmptyQueryGet(ex) &&
       (extractBaselineObjectIds(ex.responseJson).includes(mint.canary) ||
-        extractChildFkRefValues(ex.responseJson, field).includes(mint.canary))
+        extractChildFkRefValues(ex.responseJson, field, { onScanTruncated }).includes(mint.canary))
     const anchor =
       (explicitOwner && isVictimGet(explicitOwner) ? explicitOwner : undefined) ??
       allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId && isVictimGet(ex)) ??

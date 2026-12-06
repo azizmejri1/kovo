@@ -34,7 +34,11 @@ import {
   idStem,
   slotPropertyKey,
 } from '../src/server/verify/compiler/trace-witness-slot-key.ts'
-import { resolveSecondaryFkWritePlan } from '../src/server/verify/inline/live-tenancy-secondary-fk-plan.ts'
+import {
+  extractChildFkRefValues,
+  onceScanTruncatedSink,
+  resolveSecondaryFkWritePlan,
+} from '../src/server/verify/inline/live-tenancy-secondary-fk-plan.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { liveTelemetryCounterSink } from '../src/server/verify/replay/live-kis-sink.ts'
 
@@ -495,6 +499,28 @@ test('a secondaryFkField clipped to the scan depth budget reports truncation tel
   assert.ok(keys.length + 1 > SECONDARY_FK_SCAN_BUDGETS.maxDepth)
   assert.equal(field?.split('.').length, SECONDARY_FK_SCAN_BUDGETS.maxDepth)
   assert.ok(field?.endsWith('.surveyId'), String(field))
+  assert.deepEqual(seen, ['verify.secondary_fk.body_scan_truncated'])
+})
+
+test('child-listing FK-ref walk past maxListingDepth reports truncation instead of a silent clip', () => {
+  const team = 'team_9f3k2m7q'
+  const rows = [{ id: 'task_4h8j2k6p', team_id: team }]
+  const wrap = (levels: number): unknown =>
+    Array.from({ length: levels }).reduce<unknown>(acc => ({ data: acc }), rows)
+  const seen: string[] = []
+  const onScanTruncated = onceScanTruncatedSink(c => seen.push(c))
+  // Within budget: the FK ref is found and nothing is reported.
+  assert.deepEqual(
+    extractChildFkRefValues(wrap(SECONDARY_FK_SCAN_BUDGETS.maxListingDepth), 'team_id', {
+      onScanTruncated,
+    }),
+    [team],
+  )
+  assert.deepEqual(seen, [])
+  // Past budget: the listing is clipped (fail-closed, no FK ref) and the clip is reported exactly once.
+  const deep = wrap(SECONDARY_FK_SCAN_BUDGETS.maxListingDepth + 1)
+  assert.deepEqual(extractChildFkRefValues(deep, 'team_id', { onScanTruncated }), [])
+  assert.deepEqual(extractChildFkRefValues(deep, 'team_id', { onScanTruncated }), [])
   assert.deepEqual(seen, ['verify.secondary_fk.body_scan_truncated'])
 })
 

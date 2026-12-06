@@ -38,7 +38,10 @@ import {
   isPatchableLeaf,
   nextActionReadEchoedSeeds,
 } from './trace-witness-seed-slots.ts'
-import { selectMutationCanaryBinding } from './trace-witness-slot-helpers.ts'
+import {
+  selectMutationCanaryBinding,
+  witnessSecondaryFkScanSink,
+} from './trace-witness-slot-helpers.ts'
 import {
   ANON_PRINCIPAL,
   carriedValues,
@@ -573,7 +576,9 @@ async function runBaselinePrelude(
     const attJson = parseJson(attBaseFact.rawResponseBody)
     const ownFk = [
       ...extractBaselineObjectIds(attJson),
-      ...extractChildFkRefValues(attJson, secFk.fkField),
+      ...extractChildFkRefValues(attJson, secFk.fkField, {
+        onScanTruncated: witnessSecondaryFkScanSink(ctx.input),
+      }),
     ].find(id => id !== freshId && isValidBaselineId(id))
     if (ownFk) {
       const ownFrame = compileVariant(plan.terminal.tpl, [

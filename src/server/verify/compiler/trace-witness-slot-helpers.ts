@@ -7,6 +7,10 @@
  */
 import type { VariantBinding } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
+import {
+  onceScanTruncatedSink,
+  type ScanTruncatedSink,
+} from '../inline/live-tenancy-secondary-fk-plan.ts'
 import { isEntityRefSlotValue, secondaryFkWriteSlots } from './trace-witness-modes.ts'
 import type { ReplayTraceInput, TracePlan, TraceStep } from './trace-witness-plan.ts'
 import {
@@ -67,6 +71,21 @@ export function failsUnplannedSecondaryFk(
     oracleId: 'tenancy_canary',
   })
   return false
+}
+
+/**
+ * Witness-replay sink for a clipped secondary-FK child-listing walk: one `verify.secondary_fk.body_scan_truncated`
+ * counter per plan / replay round, emitted through the replay input's telemetry seam (never a silent depth clip).
+ */
+export function witnessSecondaryFkScanSink(
+  input: Pick<ReplayTraceInput, 'oracle' | 'emitTelemetryCounter'>,
+): ScanTruncatedSink | undefined {
+  const emit = input.emitTelemetryCounter
+  if (!emit) return undefined
+  const oracleId = input.oracle ?? 'witness_replay'
+  return onceScanTruncatedSink(counter =>
+    emit({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId }),
+  )
 }
 
 /**

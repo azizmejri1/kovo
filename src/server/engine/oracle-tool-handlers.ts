@@ -248,7 +248,8 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
       const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas,
         kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
         ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }),
-        custodyLease: deps.host.tenantCustodyLease, signal: deps.host.signal })
+        custodyLease: deps.host.tenantCustodyLease, signal: deps.host.signal,
+        onSecondaryFkScanTruncated: liveTelemetryCounterSink(deps.host.storage, deps.run.id, 'v9.option7.telemetry_counter') })
       const cited = [...recorded, ...choreoRecorded].filter(ex => out.exchangeIds.includes(ex.exchangeId))
       const hostSteps = roleTaggedClaimSteps(cited, {
         probeExchangeId: claimProbeExchangeId(claim), targetPathAndQuery: out.receiptRow?.receipt.target.pathAndQuery ?? null,
