@@ -33,10 +33,10 @@ import {
 import {
   carriedRequestText,
   isPatchableLeaf,
-  seedSlotMissingDetail,
   seedSlotsOf,
   stringBodyLeaves,
 } from './trace-witness-seed-slots.ts'
+import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   attackerStepInvalidDetail,
   victimPersonaStepDetail,
@@ -663,7 +663,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   if (setupErr) return setupErr
   const carried = carriedRequestText([terminal, ...hops])
   const allSeeds = victim
-    ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
+    ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '', input.sourceLog)
     : new Map<TraceStep, string[]>()
   const termVals = carriedValues([terminal])
   const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
@@ -765,7 +765,10 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const victimHop = victimPersonaStepDetail(hops, victim, terminal)
   if (victimHop) return fail('attacker_step_invalid', victimHop, key)
   if (allSeeds.size === 0)
-    return fail('victim_seed_slot_missing', seedSlotMissingDetail(setup, carried), key)
+    return settleSeedMiss(
+      { input, steps, terminal, hops, setup, carried },
+      { planTrace, fail, jsonLeaves },
+    )
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
   const recordedSeedValues = [...allSeeds].flatMap(([s, paths]) =>
