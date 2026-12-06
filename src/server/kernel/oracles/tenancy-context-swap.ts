@@ -236,7 +236,7 @@ export interface CanaryOwnershipInput {
   }
 }
 const isScalar = (v: unknown): v is string | number => typeof v === 'string' || typeof v === 'number'
-/** A record whose own scalar carries `canary` declares tenant marker `t` (e.g. the attacker's own inbox echoed into the data). */
+/** A record whose own scalar carries `canary` declares tenant marker `t` (e.g. the attacker's own inbox). */
 function tenantMarkedCarrier(node: unknown, canary: string, t: string, d = 0): boolean {
   if (d > 8 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(x => tenantMarkedCarrier(x, canary, t, d + 1))
@@ -246,12 +246,12 @@ function tenantMarkedCarrier(node: unknown, canary: string, t: string, d = 0): b
   return ents.some(([, v]) => tenantMarkedCarrier(v, canary, t, d + 1))
 }
 /**
- * C-7 victim-exclusive canary custody (fail-closed): a credited victim canary has NO host mint owned outside the victim tenant (or by the
- * attacker persona for peers), and a cross-tenant seed-read canary is never carried by a record marked with the attacker tenant.
+ * C-7 victim-exclusive canary custody (fail-closed): a credited victim canary has no host mint owned outside the victim tenant or by
+ * the attacker persona anywhere, and a cross-tenant seed-read canary is never carried by an attacker-tenant-marked record.
  */
 export function canaryOwnershipVeto(w: CanaryOwnershipInput): string | null {
   const { graph, input, victimTenant: vT, attackerTenant: aT, attackerPersona: aP, peer } = w, canary = input.victimCanary
-  const isAttacker = (t: string, p: string): boolean => t === aT && (!peer || p === aP)
+  const isAttacker = (t: string, p: string): boolean => (t === aT && (!peer || p === aP)) || (aP !== '' && p === aP)
   for (const m of input.hostMintLedger) {
     const t = normStr(m.ownerTenant), p = normStr(m.ownerPersona)
     if (m.canary !== canary || (t === vT && !isAttacker(t, p))) continue

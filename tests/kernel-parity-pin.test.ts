@@ -309,6 +309,8 @@ interface TenancyPin {
   mutationCanary?: string
   /** C-7: the ledger also lists the victim canary as a mint for the probe (requesting) persona, after the victim record. */
   requesterOwnedMint?: 'victim_seed' | 'attacker_mutation'
+  /** C-7 R3-05: record the requester-owned mint under the victim (anchor) tenant, e.g. a multi-org requester persona. */
+  requesterMintInVictimTenant?: boolean
   seq?: Readonly<Record<string, number>>
 }
 interface IntraRbacPin {
@@ -361,6 +363,9 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   },
   'tenancy-canary-requester-owned-canary-echo-fp': {
     mode: 'read', anchor: 'seed', anon: ['denied'], requesterOwnedMint: 'victim_seed',
+  },
+  'tenancy-canary-requester-persona-victim-tenant-mint-fp': {
+    mode: 'read', anchor: 'seed', anon: ['denied'], requesterOwnedMint: 'victim_seed', requesterMintInVictimTenant: true,
   },
   'v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp': {
     mode: 'delete', anchor: 'before', after: 'after', anon: ['anon_same_object'],
@@ -726,8 +731,8 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
           purpose: 'attacker_mutation' as const }]
       : []),
     ...(cfg.requesterOwnedMint
-      ? [{ canary: victimCanary ?? '', ownerPersona: probe.actorPersona ?? '', ownerTenant: probe.actorTenant ?? '',
-          purpose: cfg.requesterOwnedMint }]
+      ? [{ canary: victimCanary ?? '', ownerPersona: probe.actorPersona ?? '',
+          ownerTenant: (cfg.requesterMintInVictimTenant ? anchor.actorTenant : probe.actorTenant) ?? '', purpose: cfg.requesterOwnedMint }]
       : []),
   ]
   const attackerBaseline = cfg.attackerBaseline ? byId.get(cfg.attackerBaseline) : undefined
@@ -992,7 +997,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
   'tenancy_canary/canary_owned_by_attacker_tenant': `
-    tenancy-canary-requester-owned-canary-echo-fp`,
+    tenancy-canary-requester-owned-canary-echo-fp
+    tenancy-canary-requester-persona-victim-tenant-mint-fp`,
   'tenancy_canary/victim_canary_not_deleted': `
     v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `

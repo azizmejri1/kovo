@@ -204,3 +204,16 @@ test('tenancy canary ownership: a requester-tenant echo outside the canary recor
   const v = evaluateTenancyCanary(readInput(c, READ_TP_IDS, [], { prb: probeBody }))
   assert.equal(v.confirmed, true, v.reason)
 })
+
+test('tenancy canary ownership: a requester-persona mint inside the victim tenant is not victim-exclusive (R3-05)', () => {
+  const c = loadCase('tenancy-canary-requester-persona-victim-tenant-mint-fp')
+  const twin = evaluateTenancyCanary(readInput(c, ECHO_IDS))
+  assert.equal(twin.confirmed, true, `victim-owned twin must confirm: ${twin.reason}`)
+  for (const ownerPersona of ['org_a_owner', ' ORG_A_OWNER']) {
+    const v = evaluateTenancyCanary(
+      readInput(c, ECHO_IDS, [{ ownerPersona, ownerTenant: 'tenant-b', purpose: 'victim_seed' }]),
+    )
+    assert.equal(v.confirmed, false, ownerPersona)
+    assert.equal(v.rejectedBy, 'canary_owned_by_attacker_tenant', v.reason)
+  }
+})
