@@ -91,3 +91,26 @@ export function liveKisSink(
     onResult,
   }
 }
+
+/**
+ * Structured telemetry-counter sink for live adjudication scan budgets (e.g. secondary-FK truncation): one secret-free
+ * `kind` run event per hit carrying only the enum counter. Best-effort: a closed store surfaces a process warning.
+ */
+export function liveTelemetryCounterSink(
+  store: unknown,
+  runId: string,
+  kind: string,
+): (counter: string) => void {
+  const sink = store as Partial<LiveKisEventSink> | null
+  return counter => {
+    if (typeof sink?.event !== 'function') return
+    try {
+      sink.event(runId, kind, `telemetry counter: ${counter}`, { counter })
+    } catch (err) {
+      process.emitWarning(
+        `telemetry counter event failed (${err instanceof Error ? err.name : typeof err})`,
+        { code: 'KOVO_TELEMETRY_COUNTER' },
+      )
+    }
+  }
+}

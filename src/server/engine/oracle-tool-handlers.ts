@@ -31,7 +31,7 @@ import type { CredentialProvenanceStore } from '../core/auth/credential-provenan
 import { bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
-import { liveClaimOpId, liveKisSink } from '../verify/replay/live-kis-sink.ts'
+import { liveClaimOpId, liveKisSink, liveTelemetryCounterSink } from '../verify/replay/live-kis-sink.ts'
 import type { CrownJewelAsset } from './engine-types.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
 import { claimProbeExchangeId, roleTaggedClaimSteps, type ReplayTranscriptExchange } from './finding-narrative.ts'
@@ -410,6 +410,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
           ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}),
           credentialProvenance: deps.credentialProvenance ?? null, kisSink: liveKisSink(host.storage, run.id),
+          onSecondaryFkScanTruncated: liveTelemetryCounterSink(host.storage, run.id, 'v9.option7.telemetry_counter'),
         })
         if (adj) rawReason = adj.reason
         if (adj?.confirmed && adj.receiptRow) { confirmed = true; adjudicatedReceiptRow = adj.receiptRow }

@@ -171,10 +171,16 @@ const hasDirectKey = (rec: Rec, seg: string): boolean => {
   const want = relationKeys(seg)
   return Object.keys(rec).some(k => want.has(snakeKey(k)))
 }
-const tailBounded = (segs: readonly string[]): readonly string[] =>
-  segs.length > SECONDARY_FK_SCAN_BUDGETS.maxDepth
-    ? segs.slice(segs.length - SECONDARY_FK_SCAN_BUDGETS.maxDepth)
-    : segs
+/** Keeps the last `maxDepth` segments; a clipped field path is reported as scan truncation (never sliced silently). */
+function tailBounded(
+  segs: readonly string[],
+  onTruncated: ScanTruncatedSink | undefined,
+): readonly string[] {
+  const cap = SECONDARY_FK_SCAN_BUDGETS.maxDepth
+  if (segs.length <= cap) return segs
+  onTruncated?.(SECONDARY_FK_SCAN_TRUNCATED_COUNTER)
+  return segs.slice(segs.length - cap)
+}
 
 /**
  * Structural `secondaryFkField` for one body FK candidate (zero word lists):
@@ -188,6 +194,7 @@ function canonicalSecondaryFkField(
   cand: BodyFkCandidate,
   containerPath: readonly string[],
   readbackRecord: Rec | null,
+  onTruncated: ScanTruncatedSink | undefined,
 ): string {
   let common = 0
   while (common < containerPath.length && cand.path[common] === containerPath[common]) common++
@@ -199,9 +206,9 @@ function canonicalSecondaryFkField(
     : -1
   if (!cand.genericIdLeaf) {
     if (segs.length === 1 || ancestorIdx < 0 || hasDirectKey(readbackRecord!, leaf)) return leaf
-    return tailBounded(segs.slice(ancestorIdx)).join('.')
+    return tailBounded(segs.slice(ancestorIdx), onTruncated).join('.')
   }
-  return tailBounded(ancestorIdx > 0 ? segs.slice(ancestorIdx) : segs).join('.')
+  return tailBounded(ancestorIdx > 0 ? segs.slice(ancestorIdx) : segs, onTruncated).join('.')
 }
 
 function decodeBodyForFk(raw: unknown): unknown {
@@ -534,7 +541,12 @@ export function resolveSecondaryFkWritePlan(params: {
     if (recordSt.truncated) onScanTruncated?.(SECONDARY_FK_SCAN_TRUNCATED_COUNTER)
     const plan: SecondaryFkWritePlan = {
       victimMint: mint,
-      secondaryFkField: canonicalSecondaryFkField(cand, containerPath, readbackRecord),
+      secondaryFkField: canonicalSecondaryFkField(
+        cand,
+        containerPath,
+        readbackRecord,
+        onScanTruncated,
+      ),
       mutationCanary: mutMint.canary,
       ...(anchor ? { victimSetupExchange: anchor } : {}),
       ...(attBase ? { attackerBaselineExchange: attBase } : {}),

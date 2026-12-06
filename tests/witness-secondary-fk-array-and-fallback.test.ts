@@ -36,6 +36,7 @@ import {
 } from '../src/server/verify/compiler/trace-witness-slot-key.ts'
 import { resolveSecondaryFkWritePlan } from '../src/server/verify/inline/live-tenancy-secondary-fk-plan.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+import { liveTelemetryCounterSink } from '../src/server/verify/replay/live-kis-sink.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -477,6 +478,45 @@ test('a clipped secondary-FK body walk reports structured truncation telemetry (
   const seen: string[] = []
   fieldFor({ name: MUT, surveyIds: [...filler, v] }, { id: 'wh_5', name: MUT }, c => seen.push(c))
   assert.ok(seen.includes('verify.secondary_fk.body_scan_truncated'), JSON.stringify(seen))
+})
+
+test('a secondaryFkField clipped to the scan depth budget reports truncation telemetry', () => {
+  const v = SURVEY['org-a']!
+  const keys = ['a', 'b', 'c', 'd', 'e', 'f']
+  // Six nested objects stay inside the body walk budget; the 7-segment field path still exceeds maxDepth.
+  const nest = (leaf: unknown): unknown =>
+    keys.reduceRight<unknown>((acc, k) => ({ [k]: acc }), leaf)
+  const seen: string[] = []
+  const field = fieldFor(
+    { name: MUT, ...(nest({ surveyId: v }) as object) },
+    { id: 'wh_6', name: MUT, ...(nest({ surveyId: v }) as object) },
+    c => seen.push(c),
+  )
+  assert.ok(keys.length + 1 > SECONDARY_FK_SCAN_BUDGETS.maxDepth)
+  assert.equal(field?.split('.').length, SECONDARY_FK_SCAN_BUDGETS.maxDepth)
+  assert.ok(field?.endsWith('.surveyId'), String(field))
+  assert.deepEqual(seen, ['verify.secondary_fk.body_scan_truncated'])
+})
+
+test('the live adjudicator truncation sink records an enum-only run event', () => {
+  const events: { runId: string; kind: string; detail?: Record<string, unknown> }[] = []
+  const store = {
+    event: (runId: string, kind: string, _m: string, detail?: Record<string, unknown>) =>
+      events.push({ runId, kind, ...(detail ? { detail } : {}) }),
+  }
+  liveTelemetryCounterSink(
+    store,
+    'run_1',
+    'v9.option7.telemetry_counter',
+  )('verify.secondary_fk.body_scan_truncated')
+  liveTelemetryCounterSink(null, 'run_1', 'v9.option7.telemetry_counter')('ignored')
+  assert.deepEqual(events, [
+    {
+      runId: 'run_1',
+      kind: 'v9.option7.telemetry_counter',
+      detail: { counter: 'verify.secondary_fk.body_scan_truncated' },
+    },
+  ])
 })
 
 // ---- Planner: structural tenancy_canary fallback vs secondary_fk_unplannable ----
