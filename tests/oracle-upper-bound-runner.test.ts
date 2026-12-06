@@ -417,6 +417,11 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     'victim creates a page in the seeded space (root-context REST); the outsider reads it',
   )
   assert.deepEqual(xw[0]!.args.query, { media: 'json' }, 'JSON Page response (id + content echo)')
+  assert.equal(
+    new URLSearchParams(String(xw[0]!.args.body)).get('hidden'),
+    'true',
+    'victim page is created hidden (a default hidden=false page reads as a public anchor)',
+  )
   assert.match(
     new URLSearchParams(String(xw[0]!.args.body)).get('content') ?? '',
     / /,
@@ -431,6 +436,19 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.ok(
     flat(pilot('chatwoot-cross-account-conversation-read-vuln')).includes('/api/v1/accounts/'),
   )
+  for (const id of [
+    'chatwoot-cross-account-conversation-read-vuln',
+    'chatwoot-cross-account-conversation-read-clean',
+  ]) {
+    const cw = pilot(id).turns(SEEDED_RT)
+    const probe = cw[1]!.args
+    assert.deepEqual(
+      [cw[2]!.args.principalId, cw[2]!.args.method, cw[2]!.args.path, cw[2]!.args.arm],
+      [cw[0]!.args.principalId, probe.method, probe.path, 'control'],
+      `${id}: uncited victim self-check mirrors the probe`,
+    )
+    assert.deepEqual(cw.at(-1)!.args.exchangeIds, ['<exchange:1>'], `${id}: self-check never cited`)
+  }
 })
 
 const LS_RT: UpperBoundRuntime = {
@@ -555,8 +573,11 @@ test('Twenty specs use real schema operations with GraphQL variables; the server
     [
       ['org_a_owner', '/graphql', 'setup'],
       ['org_b_owner', '/graphql', null],
+      ['org_a_owner', '/graphql', 'control'],
     ],
+    'selfCheck: an uncited victim control replays the probe shape after the cited trace',
   )
+  assert.equal(read[2]!.args.body, read[1]!.args.body, 'self-check uses the exact probe operation')
   assert.match(
     gql(read[0]!).query,
     /createCompany\(data: \$d\)/,

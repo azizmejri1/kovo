@@ -485,6 +485,7 @@ const TWENTY_GRAPHQL_READ: FarmFields = {
         },
       }),
       title: 'Cross-workspace company read via GraphQL',
+      selfCheck: true,
     }),
 }
 
@@ -578,6 +579,7 @@ const CHATWOOT_READ: FarmFields = {
       idPath: 'id',
       probe: id => ({ path: `${base}/${id}` }),
       title: 'Outsider-account read of a victim conversation',
+      selfCheck: true,
     })
   },
 }
@@ -607,12 +609,17 @@ const XWIKI_READ: FarmFields = {
     // XWiki page names are client-chosen (the id rides the create path): the cited PUT is the per-round victim seed.
     // A form-encoded REST `PUT` (`FormUrlEncodedPageReader`, no form token on PUT); `?media=json` makes the 201/202
     // response the JSON `Page` (`id` = `xwiki:<space>.<page>`, `content` echoed) instead of the XML default.
+    // `hidden=true` (honoured by `FormUrlEncodedPageReader`): a default `"hidden": false` page reads as a public anchor.
     return mintThenOutsider(rt, {
       create: {
         method: 'PUT',
         path: page,
         query: { media: 'json' },
-        form: { title: 'Kovo UB org A page', content: 'Kovo upper-bound org A page body' },
+        form: {
+          title: 'Kovo UB org A page',
+          content: 'Kovo upper-bound org A page body',
+          hidden: 'true',
+        },
       },
       idPath: 'id',
       probe: () => ({ path: page, query: { media: 'json' } }),

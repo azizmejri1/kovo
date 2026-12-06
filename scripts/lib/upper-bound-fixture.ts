@@ -52,6 +52,13 @@ export interface RecipeHint {
    * server-minted id to rebind) the cited create is the per-round victim seed the witness replay re-sends with a canary.
    */
   readonly citeCreate?: boolean
+  /**
+   * Diagnostic victim self-check: ONE uncited victim `arm: 'control'` request with the probe's exact operation/query
+   * shape, appended after the cited trace (cited indices never shift). A victim-side failure exposes a wrong query
+   * shape; a victim success beside an outsider denial is genuine server-side enforcement. Never cited, and the kernel
+   * control set excludes the victim's own tenant, so it cannot confirm anything (`0` FP impact).
+   */
+  readonly selfCheck?: boolean
 }
 
 function op(principalId: string, o: RecipeOp, arm?: 'setup' | 'control'): SynthChainStep {
@@ -81,8 +88,8 @@ function op(principalId: string, o: RecipeOp, arm?: 'setup' | 'control'): SynthC
 
 /**
  * [victim discovery reads ->] victim create (teaches the factory) -> attacker probe of the created object (-> victim
- * readback for writes), citing the attacker-side trace only so every witness round mints its own victim through
- * `RunEntityFactory` (`citeCreate` also cites the create for client-chosen ids).
+ * readback for writes) (-> uncited victim `selfCheck` control), citing the attacker-side trace only so every witness
+ * round mints its own victim through `RunEntityFactory` (`citeCreate` also cites the create for client-chosen ids).
  */
 export function mintThenOutsider(
   rt: UpperBoundRuntime,
@@ -98,6 +105,7 @@ export function mintThenOutsider(
     op(hint.prober ?? outsider, hint.probe(id)),
   ]
   if (hint.readback) steps.push(op(victim, hint.readback(id)))
+  if (hint.selfCheck) steps.push(op(victim, hint.probe(id), 'control'))
   const cited = [...(hint.citeCreate ? [at] : []), at + 1, ...(hint.readback ? [at + 2] : [])]
   steps.push(
     citeExchanges(cited, at + 1, hint.oracle ?? 'tenancy_canary', hint.title, hint.extra ?? {}),
