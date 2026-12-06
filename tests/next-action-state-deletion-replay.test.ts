@@ -20,6 +20,7 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import {
   compileVariant,
   decodeTemplate,
@@ -27,6 +28,7 @@ import {
 } from '../src/server/protocol/request-compiler.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
 import {
+  idRebindings,
   replayTraceWithHostCanaries,
   type WitnessReplaysExecutedEvent,
 } from '../src/server/verify/compiler/trace-witness-replayer.ts'
@@ -117,9 +119,17 @@ function startSurveyTwin(
       }
       const action = /^\/environments\/[^/]+\/surveys\/([^/]+)\/summary$/.exec(url.pathname)
       if (method === 'POST' && action && req.headers['next-action'] === ACTION_ID) {
-        const surveyId = action[1]!
+        // Real Formbricks `resetSurveyAction` deletes strictly by the JSON-array body argument's `[0].surveyId`;
+        // the URL path's `:surveyId` is ignored. A replay that only rebinds the path deletes stale Round-1 state.
+        const arg = (
+          JSON.parse(raw) as [{ surveyId?: string; organizationId?: string; projectId?: string }]
+        )[0]
+        const surveyId = String(arg?.surveyId ?? '')
         const survey = surveys.get(surveyId)
         if (!survey) return flight({ success: false })
+        // Untouched sibling fields must ride verbatim with the rebound id; a corrupted/misframed array refuses.
+        if (arg?.organizationId !== 'org-org-b' || arg?.projectId !== 'proj-org-b')
+          return flight({ success: false, invalidArgs: true })
         // 4.9.7 derives the tenant from the victim survey id and refuses the outsider before any delete.
         if (twin === 'server_error' && survey.tenant !== actor.tenant)
           return flight({ serverError: 'You are not authorized to access this survey' })
@@ -288,19 +298,37 @@ async function replayTwin(t: Parameters<typeof startSurveyTwin>[0], twin: Twin) 
 }
 
 test('next-action path + JSON-array body id rebind compiles without operation-identity drift', () => {
+  const path = '/environments/env-org-b/surveys/srv7001/summary'
+  const body = json([{ surveyId: 'srv7001', organizationId: 'org-org-b', projectId: 'proj-org-b' }])
   const tpl: CompiledRequestTemplate = decodeTemplate({
     origin: 'http://wire.local',
     method: 'POST',
-    path: '/environments/env-org-b/surveys/srv7001/summary',
+    path,
     headers: { ...SAME_ORIGIN_ACTION_HEADERS },
-    body: json([{ surveyId: 'srv7001', organizationId: 'org-org-b', projectId: 'proj-org-b' }]),
+    body,
   })
   assert.equal(tpl.format, 'next-flight-array')
   assert.equal(tpl.decoded.transport, 'next-action')
-  // The same recorded victim id rides the path segment AND the body argument: both are rebindable.
-  const bindings = tpl.tree.leaves
-    .filter(l => l.mutable && l.value === 'srv7001')
-    .map(l => ({ slotPath: l.path, value: 'srv7002' }))
+
+  // A structured JSON-array argument body is indexed slot-by-slot, not collapsed into one opaque `$0` object.
+  const decoded = decodeProtocolRequest({
+    origin: 'http://wire.local',
+    method: 'POST',
+    path,
+    headers: { ...SAME_ORIGIN_ACTION_HEADERS },
+    body,
+  })
+  const argNames = decoded.argSlots.map(s => s.name)
+  assert.ok(argNames.includes('$0'), 'the positional argument slot is retained')
+  for (const name of ['$0.surveyId', '$0.organizationId', '$0.projectId'])
+    assert.ok(
+      argNames.includes(name),
+      `nested object argument property ${name} is a first-class body slot`,
+    )
+
+  // Whole-request id rebinding binds EVERY occurrence of the recorded victim id: the path segment AND the
+  // JSON-array body object property — sibling arguments (organizationId / projectId) stay untouched.
+  const bindings = idRebindings(tpl, new Map([['srv7001', 'srv7002']]))
   assert.deepEqual(
     bindings.map(b => b.slotPath),
     ['path.3', 'body.0.surveyId'],
@@ -311,7 +339,24 @@ test('next-action path + JSON-array body id rebind compiles without operation-id
   assert.deepEqual(JSON.parse(compiled.request.body!), [
     { surveyId: 'srv7002', organizationId: 'org-org-b', projectId: 'proj-org-b' },
   ])
+  assert.equal(
+    compiled.request.headers['content-type'],
+    'text/plain;charset=UTF-8',
+    'the patched JSON array re-encodes under the original text/plain Server Action framing',
+  )
   assert.equal(compiled.request.operationKey, tpl.operationKey, 'canonical op identity preserved')
+
+  // Both positional spellings a planner/LLM may emit resolve to the same nested body slot the tree indexes.
+  for (const alias of ['body.$0.surveyId', 'body[0].surveyId']) {
+    const aliased = compileVariant(tpl, [
+      { slotPath: 'path.3', value: 'srv7002' },
+      { slotPath: alias, value: 'srv7002' },
+    ])
+    assert.ok(aliased.ok, `${alias}: ${JSON.stringify(aliased)}`)
+    assert.deepEqual(JSON.parse(aliased.request.body!), [
+      { surveyId: 'srv7002', organizationId: 'org-org-b', projectId: 'proj-org-b' },
+    ])
+  }
 })
 
 test('vulnerable 4.8.7 twin: Server Action deletes the victim response -> delete-mode replay confirms via the kernel', async t => {

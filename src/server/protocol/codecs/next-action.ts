@@ -1,28 +1,28 @@
 /**
- * V10-P1 Next.js Server Action codec — a request with an unambiguous `Next-Action` header is the
- * logical operation `next-action:<actionId>` scoped to its page path (`POST /settings#next-action:<id>`),
- * so two actions on one page never share negative-cache or dedup state.
- *
- * Response classification delegates to the one authoritative Flight classifier
- * (`classifyNextActionResponse` in `core/http/next-flight.ts`) and is fail-closed: auth redirects and
- * RSC auth-denial frames are `denied`; RSC error frames, stale action ids, and any unrecognized 2xx
- * shape are never `ok`. Defensive QA framing only; pure, synchronous, zero I/O.
+ * V10-P1 Next.js Server Action codec — fail-closed Flight response classification, pure and zero I/O; a well-formed
+ * `Next-Action` id is `next-action:<id>` scoped to its page path so actions on one page never share dedup state.
  */
 import { classifyNextActionResponse, decodeNextFlightPayload, extractNextActionHeader } from '../../core/http/next-flight.ts'
 import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView } from '../operation-ir.ts'
-import {
-  assignArgs, headerCI, isRecord, isSubstantive, outcomeFromHttpStatus, parseMultipartFields, setArg, slotsFromRecord, valueTypeOf,
-} from './rest.ts'
+import { assignArgs, headerCI, isRecord, isSubstantive, outcomeFromHttpStatus, parseMultipartFields, setArg, slotsFromRecord, valueTypeOf } from './rest.ts'
 
 const MAX_ACTION_ARGS = 32
-/** Action ids are opaque URL-safe tokens (Next.js emits 40-42 hex chars); spaces, commas, quotes, CR/LF fail. */
 const ACTION_ID_RE = /^[0-9a-z_-]{1,128}$/i
 const NO_JS_ACTION_FIELD_RE = /^\$ACTION_ID_([0-9a-f]{8,128})$/i
+const NESTED_ARG_MAX = 64
+const NESTED_ARG_DEPTH = 8
+const ARG_PROTO_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
-/**
- * Decode a Server Action request: an unambiguous, well-formed `Next-Action` header, or a no-JS progressive-enhancement
- * multipart form post with exactly one `$ACTION_ID_<hex>` field. `null` otherwise (absent, conflicting, malformed).
- */
+function nestedArgSlots(v: unknown, p: string, out: ArgSlot[], d = 0): void {
+  if (out.length >= NESTED_ARG_MAX || d >= NESTED_ARG_DEPTH) return
+  const push = (x: unknown, name: string): void => {
+    out.push({ name, location: 'body', valueType: valueTypeOf(x) })
+    nestedArgSlots(x, name, out, d + 1)
+  }
+  if (Array.isArray(v)) for (let i = 0; i < Math.min(v.length, MAX_ACTION_ARGS); i += 1) push(v[i], `${p}[${i}]`)
+  else if (isRecord(v)) for (const [k, x] of Object.entries(v)) if (!ARG_PROTO_KEYS.has(k) && out.length < NESTED_ARG_MAX) push(x, `${p}.${k}`)
+}
+
 export function decodeNextActionRequest(req: ProtocolRequestView): CodecRequestMatch | null {
   const fields = parseMultipartFields(req)
   const formIds = new Set((fields ?? []).map(([k]) => NO_JS_ACTION_FIELD_RE.exec(k)?.[1]?.toLowerCase()).filter(Boolean))
@@ -35,10 +35,12 @@ export function decodeNextActionRequest(req: ProtocolRequestView): CodecRequestM
     req.bodyJson.slice(0, MAX_ACTION_ARGS).forEach((v, i) => {
       setArg(args, `$${i}`, v)
       argSlots.push({ name: `$${i}`, location: 'body', valueType: valueTypeOf(v) })
+      nestedArgSlots(v, `$${i}`, argSlots)
     })
   } else if (isRecord(req.bodyJson)) {
     assignArgs(args, req.bodyJson)
     argSlots.push(...slotsFromRecord(req.bodyJson, 'body'))
+    for (const [k, v] of Object.entries(req.bodyJson)) nestedArgSlots(v, k, argSlots)
   } else if (fields) {
     for (const [k, v] of fields) {
       if (Object.hasOwn(args, k)) continue
@@ -49,7 +51,6 @@ export function decodeNextActionRequest(req: ProtocolRequestView): CodecRequestM
   return { opId: `next-action:${actionId.toLowerCase()}`, isReadOperation: false, args, argSlots }
 }
 
-/** Shared Flight classifier; unknown shapes fail closed, void/`null` returns are not substantive. */
 export function decodeNextActionResponse(req: ProtocolRequestView, res: ProtocolResponseView): CodecResponseDecode {
   if (headerCI(res.headers, 'x-nextjs-action-not-found')) return { outcome: 'invalid', hasSubstantiveData: false }
   const cls = classifyNextActionResponse({

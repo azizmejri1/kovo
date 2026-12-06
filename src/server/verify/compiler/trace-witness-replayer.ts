@@ -161,7 +161,15 @@ export function tenantIsolationPoisoning(
   return null
 }
 
-function rebindings(
+/**
+ * Whole-request id rebinding for one replay round: EVERY patchable slot carrying a recorded entity id is projected
+ * onto the fresh id minted this round — URL path segment, query leaf, JSON body property (including object properties
+ * inside a Next.js Server Action argument array, `body.0.surveyId`), nested arrays/objects, form and attested-header
+ * leaves. An id is rebound at every occurrence, not just the path segment, so a destructive action that deletes strictly
+ * by its JSON-array body argument (`[{ surveyId: ... }]`) targets the fresh victim entity while untouched sibling fields
+ * (`organizationId`, `projectId`) ride verbatim. Numeric leaves keep their wire type; `extra` bindings win.
+ */
+export function idRebindings(
   tpl: CompiledRequestTemplate,
   idMap: ReadonlyMap<string, string>,
   extra: readonly VariantBinding[] = [],
@@ -325,7 +333,7 @@ async function replayHop(
   )
   const sent = await transmit(
     ctx,
-    compileWith(hop.tpl, rebindings(hop.tpl, ctx.idMap)),
+    compileWith(hop.tpl, idRebindings(hop.tpl, ctx.idMap)),
     hop.persona,
     inCreds,
   )
@@ -380,7 +388,11 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
       continue
     }
     const seeds = (plan.seedSlots.get(s) ?? []).map(slotPath => ({ slotPath, value: victimCanary }))
-    const fact = await send(ctx, compileWith(s.tpl, rebindings(s.tpl, ctx.idMap, seeds)), s.persona)
+    const fact = await send(
+      ctx,
+      compileWith(s.tpl, idRebindings(s.tpl, ctx.idMap, seeds)),
+      s.persona,
+    )
     if (isFailure(fact)) return fact
     if (s === plan.anchor) setupId = fact.exchangeId
     const overLimit = learnIds(ctx, s.fact, fact, s.tpl.operationKey)
@@ -424,8 +436,8 @@ function readbackFrame(
   plan: TracePlan,
   idMap: ReadonlyMap<string, string>,
 ): CompileVariantResult | null {
-  if (plan.readback) return compileWith(plan.readback.tpl, rebindings(plan.readback.tpl, idMap))
-  const target = compileWith(plan.terminal.tpl, rebindings(plan.terminal.tpl, idMap))
+  if (plan.readback) return compileWith(plan.readback.tpl, idRebindings(plan.readback.tpl, idMap))
+  const target = compileWith(plan.terminal.tpl, idRebindings(plan.terminal.tpl, idMap))
   if (plan.mode === 'read') return target
   if (plan.terminal.tpl.decoded.transport !== 'rest') return null
   return target.ok
@@ -595,7 +607,7 @@ async function runRound(
   }
   const ambiguous = ambiguityOf(ctx, plan.terminal.tpl)
   if (ambiguous) return ambiguous
-  const ids = rebindings(plan.terminal.tpl, ctx.idMap)
+  const ids = idRebindings(plan.terminal.tpl, ctx.idMap)
   const mutation = mutationBinding(plan, ids, mutationCanary)
   const probe = compileWith(plan.terminal.tpl, [...ids, ...mutation])
   const readback = plan.baselineRead ? null : readbackFrame(plan, ctx.idMap)

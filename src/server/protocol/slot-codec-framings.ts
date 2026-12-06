@@ -675,6 +675,29 @@ export function normalizeSlotPath(slotPath: string): string {
   if (!/^header\./i.test(slotPath)) return slotPath
   return joinSlotPath('header', slotPath.slice(7).replace(/\\(.)/g, '$1').trim().toLowerCase())
 }
+
+const DOLLAR_INDEX_SEG_RE = /^\$(\d+)$/
+
+/**
+ * Positional array-slot aliases: `body[0].surveyId` / `body.$0.surveyId` name the same JSON node as the canonical
+ * `body.0.surveyId` the slot tree indexes. Aliases are only consulted when the literal path does not exist, so a JSON
+ * key that really is `"$0"` / `"a[0]"` always wins (PutGet never retargets a real key).
+ */
+function slotPathAliases(slotPath: string): string[] {
+  if (!slotPath.includes('[') && !slotPath.includes('$')) return []
+  const dotted = slotPath.replace(/\[(\d+)\]/g, '.$1')
+  const numeric = dotted.split('.').map(seg => DOLLAR_INDEX_SEG_RE.exec(seg)?.[1] ?? seg).join('.')
+  return [...new Set([dotted, numeric])].filter(p => p !== slotPath)
+}
+
+/** Resolve a caller-supplied slot path to the tree's canonical node path (exact first, then positional aliases). */
+export function resolveSlotPath(tree: SlotTree, slotPath: string): string {
+  if (tree.nodes.has(slotPath) || tree.framing.targets.has(slotPath)) return slotPath
+  for (const alias of slotPathAliases(slotPath)) {
+    if (tree.nodes.has(alias) || tree.framing.targets.has(alias)) return alias
+  }
+  return slotPath
+}
 export function isImmutableProtocolControlSlot(tree: SlotTree, rawSlotPath: string): boolean {
   const slotPath = normalizeSlotPath(rawSlotPath)
   const existing = tree.nodes.get(slotPath)

@@ -30,7 +30,7 @@ import {
   decodeComponentSafe, decodeMultipartFraming, decodeTrpcFraming, detectJsonRpcFormat, detectTrpcFormat, extractMultipartBoundary,
   getJsonAtPath, isImmutableProtocolControlSlot, isMutableHeaderSlot, isPlainObj, MAX_SLOT_BODY_BYTES,
   normalizeHeaderNameSet, normalizeSlotPath, occurrenceSlotPath, parseJsonSafe, patchMultipartFraming, patchQueryEntry,
-  projectBatchToEnvelopeInput, registerGroup, registerLeaf, serializeMultipartEnvelope, writeJsonSlot,
+  projectBatchToEnvelopeInput, registerGroup, registerLeaf, resolveSlotPath, serializeMultipartEnvelope, writeJsonSlot,
   type JsonSlotWriteMode,
 } from './slot-codec-framings.ts'
 
@@ -573,7 +573,7 @@ function patchFramingAtTarget(f: WireFramingState, target: SlotTarget, slotPath:
  * while preserving every sibling slot and all wire framing metadata.
  */
 export function patchWireSlot(tree: SlotTree, rawSlotPath: string, nextValue: SlotValue): SlotTree {
-  const slotPath = normalizeSlotPath(rawSlotPath)
+  const slotPath = resolveSlotPath(tree, normalizeSlotPath(rawSlotPath))
   if (isImmutableProtocolControlSlot(tree, slotPath)) {
     throw new Error(
       `slot-codec: immutable_control_slot (non-patchable) "${slotPath}" in ${tree.format} envelope`,
@@ -614,7 +614,7 @@ export function patchWireSlots(tree: SlotTree, patches: readonly SlotPatch[]): S
   let f: FramingInput = tree.framing
   let draft: unknown
   for (const p of patches) {
-    const slotPath = normalizeSlotPath(p.slotPath)
+    const slotPath = resolveSlotPath(cur, normalizeSlotPath(p.slotPath))
     const target = cur.framing.targets.get(slotPath)
     if (target?.kind !== 'body_json' || isImmutableProtocolControlSlot(cur, slotPath)) {
       const settled = draft === undefined ? cur : buildTreeFromFraming(cur.method, cur.pathTemplate, cur.headers, withBodyJson(f, draft))

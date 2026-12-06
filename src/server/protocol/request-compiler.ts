@@ -13,6 +13,7 @@ import {
   decodeComponentSafe,
   isRfcImmutableHeader,
   normalizeSlotPath,
+  resolveSlotPath,
 } from './slot-codec-framings.ts'
 import {
   BidirectionalSlotCodec,
@@ -389,7 +390,8 @@ export function compileVariant(
 
   for (const b of list) {
     if (b.slotPath) {
-      const slotPath = normalizeSlotPath(b.slotPath)
+      // Positional array aliases (`body.$0.surveyId`, `body[0].surveyId`) resolve to the canonical indexed slot.
+      const slotPath = resolveSlotPath(curTree, normalizeSlotPath(b.slotPath))
       const guard = guardSlot(curTree, slotPath)
       if (guard) return guard
       pending.push({ slotPath, value: coerceToLeafKind(curTree, slotPath, b.value) })
