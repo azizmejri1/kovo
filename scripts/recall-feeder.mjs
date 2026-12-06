@@ -5,19 +5,28 @@
  * Persistent queue: `~/.config/kovo/recall-queue.json` (`--queue` / `KOVO_RECALL_QUEUE_PATH`). Each
  * `tick` (a) reaps finished jobs (wrapper sidecar `<log>.exit.json`, else pid liveness) so their file
  * leases release at once, (b) reads live headroom from `pool-scheduler.mjs status --json`, and
- * (c) spawns the highest-priority queued jobs whose lease is 100% disjoint from every running and
- * already-selected job as detached `kovo-dispatch.mjs --pool auto` runs. `research` items hold no
- * write lease; `implement` items yield while `main-red.lock` exists.
+ * (c) spawns the highest-priority queued jobs whose lease is 100% disjoint from every lease-holding
+ * (`running` / `ready_to_merge`) and already-selected job as detached `kovo-dispatch.mjs --pool auto`
+ * runs. `research` items hold no write lease; `implement` items yield while `main-red.lock` exists.
  *
- * Admission: one slot per online node whose `effectiveFreeRatio` >= `--min-headroom` percent, per
- * tick (the next tick re-probes, so placement leases of dispatched jobs feed back into headroom),
- * bounded by `--max-concurrent` running jobs.
+ * Admission (Dynamic AIMD, scripts/lib/recall-aimd-controller.mjs): per-node physical health (free
+ * RAM, load1 vs. cores, local `/proc/pressure/{memory,cpu}` PSI, gate shield from the repo merge lock
+ * / local `pool-scheduler.mjs remote-gate --host <h>` processes) blocks ONLY the hot node, and a
+ * global congestion window persisted as `aimdState` in the queue file halves (+60s cooldown) on >= 2
+ * provider rate-limit events (429 / 529 / `<synthetic>` handoff, read from reaped worker logs) in 5m,
+ * ramping +2 per clean 60s back to `--hard-cap` (default + ceiling 32; `--max-concurrent` alias).
+ * Each tick spawns at most `SPAWN_BURST_PER_NODE` jobs per eligible node.
+ *
+ * Merge modes for `implement`: inline (default; `kovo-dispatch --auto-merge --auto-repair 2`, explicit
+ * `--auto-merge`) or `--decoupled-merge` (no `--auto-merge`: workers commit on `agents/<stream>` and
+ * exit; a clean exit becomes `ready_to_merge`, which KEEPS its file lease until the merge sweeper
+ * lands it and marks it `merged`).
  *
  * Usage (every command accepts `--queue <path>`):
  *   add --stream <s> --prompt-file <p> --files <csv> [--priority 50] [--mode implement|research]
  *       [--model opus|fable] [--kernel-review] [--timeout-sec 1800]
- *   cancel --stream <s> | status [--json] | tick [--min-headroom 25] [--max-concurrent 16]
- *   [--dry-run] [--json] | run [--interval-sec 15] [--min-headroom 25] [--max-concurrent 16]
+ *   cancel --stream <s> | status [--json] | tick [--hard-cap 32] [--decoupled-merge|--auto-merge]
+ *   [--dry-run] [--json] | run [--interval-sec 15] [--hard-cap 32] [--decoupled-merge|--auto-merge]
  *   [--stop-when-empty]
  *
  * Exit codes: 0 ok, 1 bad input, 2 duplicate active stream / corrupt queue / lock timeout.
@@ -29,6 +38,16 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs as utilParseArgs } from 'node:util'
+import { MERGE_LOCK_NAME } from './lib/kovo-dispatch-results.mjs'
+import {
+  HARD_MAX_CONCURRENT,
+  computeDynamicSlotBudget,
+  createInitialAimdState,
+  evaluateNodeHealth,
+  isRateLimitEvent,
+  parseLinuxPsi,
+  updateAimdState,
+} from './lib/recall-aimd-controller.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const REPO_ROOT = resolve(dirname(SELF), '..')
@@ -36,11 +55,25 @@ const CONFIG_DIR = join(homedir(), '.config', 'kovo')
 export const QUEUE_VERSION = 1
 export const MODES = ['implement', 'research']
 export const MODELS = ['opus', 'fable']
-export const STATUSES = ['queued', 'running', 'done', 'failed', 'handoff']
-const ACTIVE = new Set(['queued', 'running'])
+export const STATUSES = [
+  'queued',
+  'running',
+  'ready_to_merge',
+  'merged',
+  'done',
+  'failed',
+  'handoff',
+]
+const ACTIVE = new Set(['queued', 'running', 'ready_to_merge'])
+/** Statuses whose write lease stays reserved (`ready_to_merge` until the sweeper lands the branch). */
+const LEASE_HOLDING = new Set(['running', 'ready_to_merge'])
 const HANDOFF_EXIT = 42
+/** Max new spawns per eligible node per tick (the next tick re-probes, so placements feed back). */
+export const SPAWN_BURST_PER_NODE = 2
+const LOG_TAIL_BYTES = 64 * 1024
+const KB_PER_GB = 1024 * 1024
 const DEFAULTS = { priority: 50, mode: 'implement', model: 'opus', timeoutSec: 1800 }
-Object.assign(DEFAULTS, { minHeadroom: 25, maxConcurrent: 16, intervalSec: 15 })
+Object.assign(DEFAULTS, { hardCap: HARD_MAX_CONCURRENT, intervalSec: 15 })
 const STREAM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const LOCK_STALE_MS = 30_000
 const LOCK_RETRY_MS = 50
@@ -55,6 +88,16 @@ export const defaultQueuePath = (env = process.env) =>
 export const defaultRedLockPath = (env = process.env) =>
   join(env.KOVO_GATE_STATE_DIR || CONFIG_DIR, 'main-red.lock')
 export const defaultLogDir = () => join(CONFIG_DIR, 'worker-logs')
+
+/** Repo-wide merge lock dir shared with kovo-dispatch / merge-stream (`<git-common-dir>/<name>`). */
+export function defaultMergeLockPath() {
+  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  })
+  if (r.status !== 0) throw fail(`git rev-parse --git-common-dir failed (exit ${r.status})`, 2)
+  return join(resolve(REPO_ROOT, r.stdout.trim()), MERGE_LOCK_NAME)
+}
 
 // ---------------------------------------------------------------- file leases
 
@@ -85,7 +128,7 @@ const byPriority = (x, y) =>
  * @returns {{ selected: object[], blocked: { id: string, stream: string, reason: string }[] }}
  */
 export function selectDispatchableItems(items, { slots, redLock = false }) {
-  const held = items.filter(i => i.status === 'running').flatMap(leaseOf)
+  const held = items.filter(i => LEASE_HOLDING.has(i.status)).flatMap(leaseOf)
   const queued = items.filter(i => i.status === 'queued').sort(byPriority)
   const selected = []
   const blocked = []
@@ -113,7 +156,9 @@ export function readQueue(path) {
   } catch (err) {
     throw fail(`queue ${path} is not valid JSON: ${err.message}`, 2)
   }
-  const ok = q?.version === QUEUE_VERSION && Array.isArray(q.items)
+  const aimdOk =
+    q?.aimdState == null || (typeof q.aimdState === 'object' && !Array.isArray(q.aimdState))
+  const ok = q?.version === QUEUE_VERSION && Array.isArray(q.items) && aimdOk
   if (!ok) throw fail(`queue ${path} has unsupported schema`, 2)
   return q
 }
@@ -214,9 +259,100 @@ export function readPoolStatus() {
 const headroomPct = n =>
   n.online && n.headroom ? Math.round(n.headroom.effectiveFreeRatio * 100) : null
 
-export function countEligibleSlots(pool, { minHeadroom, maxConcurrent, running }) {
-  const nodes = (pool?.nodes ?? []).filter(n => (headroomPct(n) ?? -1) >= minHeadroom)
-  return Math.max(0, Math.min(nodes.length, maxConcurrent - running))
+const finite = v => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+
+/** Hosts with a live local `pool-scheduler.mjs remote-gate --host <h>` (from `ps -eo args=`). */
+export function parseRemoteGateHosts(psText) {
+  const hosts = new Set()
+  for (const line of String(psText ?? '').split('\n')) {
+    if (!/pool-scheduler\.mjs\s+remote-gate(?:\s|$)/.test(line)) continue
+    const m = /\s--host(?:=|\s+)(\S+)/.exec(line)
+    if (m) hosts.add(m[1])
+  }
+  return [...hosts]
+}
+
+/** PSI read: kernels without `/proc/pressure` (ENOENT/EACCES) skip that health check (null). */
+function readPsi(readFile, path) {
+  try {
+    return parseLinuxPsi(readFile(path))
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'EACCES' || err?.code === 'EOPNOTSUPP') return null
+    throw err
+  }
+}
+
+/** Local-only pressure + gate signals. Every dependency is injectable for tests. */
+export function readLocalSignals(deps = {}) {
+  const readFile = deps.readFile ?? (p => fs.readFileSync(p, 'utf8'))
+  const exists = deps.exists ?? fs.existsSync
+  const ps = deps.ps ?? (() => spawnSync('ps', ['-eo', 'args='], { encoding: 'utf8' }).stdout)
+  return {
+    psiMem: readPsi(readFile, '/proc/pressure/memory'),
+    psiCpu: readPsi(readFile, '/proc/pressure/cpu'),
+    mergeLockHeld: Boolean(exists(deps.mergeLockPath ?? defaultMergeLockPath())),
+    remoteGateHosts: parseRemoteGateHosts(ps()),
+  }
+}
+
+/**
+ * Map `pool-scheduler status --json` nodes + local signals onto `evaluateNodeHealth` metrics.
+ * PSI is local-only; the gate shield covers each remote-gate host, else the local node while the
+ * repo merge lock is held.
+ */
+export function buildNodeMetrics(pool, local = {}) {
+  const gateHosts = new Set(local.remoteGateHosts ?? [])
+  return (pool?.nodes ?? []).map(n => {
+    const isLocal = n.local === true || n.name === 'local'
+    const remoteGate = gateHosts.has(n.name) || (n.host !== undefined && gateHosts.has(n.host))
+    const localGate = isLocal && local.mergeLockHeld === true && gateHosts.size === 0
+    const memAvailKb = finite(n.memAvailKb)
+    return {
+      name: n.name,
+      reachable: n.online === true,
+      freeRamGB: memAvailKb === null ? null : memAvailKb / KB_PER_GB,
+      load1: finite(n.load1),
+      cores: finite(n.nproc),
+      psiMemSomeAvg10: isLocal ? finite(local.psiMem) : null,
+      psiCpuSomeAvg10: isLocal ? finite(local.psiCpu) : null,
+      activeGate: remoteGate || localGate,
+    }
+  })
+}
+
+const RATE_LIMIT_LOG_RE =
+  /model-mismatch:assistant:<synthetic>|\b(?:API Error|status(?:Code)?|HTTP\/[\d.]+)["':=\s]+(429|529)\b|\b(rate_limit_error|overloaded_error)\b/
+
+/**
+ * Provider congestion label for a reaped worker (null when none): any non-zero / lost exit whose
+ * log tail shows a 429 / 529 status, `rate_limit_error` / `overloaded_error`, or a `<synthetic>`
+ * model-mismatch handoff. Clean exits never count.
+ */
+export function detectRateLimitEvent(exitCode, logTail) {
+  if (exitCode === 0) return null
+  const m = RATE_LIMIT_LOG_RE.exec(String(logTail ?? ''))
+  if (!m) return null
+  const label = m[1] ?? (m[2] === 'overloaded_error' ? '529' : m[2] ? '429' : m[0])
+  return isRateLimitEvent(label) ? label : null
+}
+
+export function readLogTail(logPath, bytes = LOG_TAIL_BYTES) {
+  let fd
+  try {
+    fd = fs.openSync(logPath, 'r')
+  } catch (err) {
+    if (err.code === 'ENOENT') return ''
+    throw err
+  }
+  try {
+    const size = fs.fstatSync(fd).size
+    const len = Math.min(size, bytes)
+    const buf = Buffer.alloc(len)
+    fs.readSync(fd, buf, 0, len, size - len)
+    return buf.toString('utf8')
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 export function pidAlive(pid) {
@@ -241,7 +377,9 @@ export function dispatchArgs(item) {
   const args = ['scripts/kovo-dispatch.mjs', '--stream', item.stream]
   args.push('--prompt-file', item.promptFile, '--model', item.model, '--mode', item.mode)
   args.push('--pool', 'auto')
-  if (item.mode === 'implement') args.push('--auto-merge', '--auto-repair', '2')
+  // Decoupled merge: the worker only commits on agents/<stream>; the merge sweeper lands it later.
+  if (item.mode === 'implement' && item.mergeMode !== 'decoupled')
+    args.push('--auto-merge', '--auto-repair', '2')
   if (item.kernelReview) args.push('--kernel-review')
   args.push('--timeout-sec', String(item.timeoutSec))
   return args
@@ -276,16 +414,24 @@ function runWrapper(logPath, cmd, args) {
 
 // ---------------------------------------------------------------- tick
 
-const statusForExit = code => (code === 0 ? 'done' : code === HANDOFF_EXIT ? 'handoff' : 'failed')
+const statusForExit = (code, item) => {
+  if (code === HANDOFF_EXIT) return 'handoff'
+  if (code !== 0) return 'failed'
+  return item.mode === 'implement' && item.mergeMode === 'decoupled' ? 'ready_to_merge' : 'done'
+}
 const pick = (o, keys) => Object.fromEntries(keys.map(k => [k, o[k]]))
 const REAP_KEYS = ['id', 'stream', 'status', 'exitCode']
-const DISPATCH_KEYS = ['id', 'stream', 'mode', 'priority', 'pid', 'log']
+const DISPATCH_KEYS = ['id', 'stream', 'mode', 'mergeMode', 'priority', 'pid', 'log']
 
 const TICK_DEFAULTS = {
-  minHeadroom: DEFAULTS.minHeadroom,
-  maxConcurrent: DEFAULTS.maxConcurrent,
+  hardCap: DEFAULTS.hardCap,
+  spawnBurstPerNode: SPAWN_BURST_PER_NODE,
+  decoupledMerge: false,
+  healthThresholds: {},
   dryRun: false,
   getPoolStatus: () => readPoolStatus(),
+  readLocalSignals: () => readLocalSignals(),
+  readLogTail: logPath => readLogTail(logPath),
   isAlive: pid => pidAlive(pid),
   readExit: logPath => readExitSidecar(logPath),
   spawnJob: (item, extra) => spawnDispatch(item, extra),
@@ -293,35 +439,67 @@ const TICK_DEFAULTS = {
   now: () => new Date(),
 }
 
-function reapFinished(q, o) {
+function reapFinished(q, o, nowMs) {
   const events = []
+  const rateLimits = []
   for (const item of q.items.filter(i => i.status === 'running')) {
     const exit = item.log ? o.readExit(item.log) : null
     if (!exit && o.isAlive(item.pid)) continue
     const exitCode = Number.isInteger(exit?.exitCode) ? exit.exitCode : null
-    const status = exitCode === null ? 'failed' : statusForExit(exitCode)
+    const status = exitCode === null ? 'failed' : statusForExit(exitCode, item)
     Object.assign(item, { status, exitCode, finishedAt: o.now().toISOString() })
     if (exitCode === null) item.note = 'process_lost'
-    events.push({ event: 'REAP', ...pick(item, REAP_KEYS), released: leaseOf(item) })
+    const rateLimit =
+      exitCode === 0 || !item.log ? null : detectRateLimitEvent(exitCode, o.readLogTail(item.log))
+    if (rateLimit) {
+      item.rateLimit = rateLimit
+      rateLimits.push({ status: rateLimit, atMs: nowMs })
+    }
+    const released = LEASE_HOLDING.has(status) ? [] : leaseOf(item)
+    events.push({ event: 'REAP', ...pick(item, REAP_KEYS), released, rateLimit })
   }
-  return events
+  return { events, rateLimits }
 }
 
+const AIMD_KEYS = ['effectiveLimit', 'allowedNewSpawns', 'eligibleNodes', 'blockedNodes']
+
 /**
- * One feeder pass. Side effects are injectable: `getPoolStatus`, `isAlive`, `readExit`,
- * `spawnJob`, `redLockExists`, `now`. `dryRun` leaves the queue file untouched and spawns nothing.
+ * One feeder pass. Side effects are injectable: `getPoolStatus`, `readLocalSignals`, `readLogTail`,
+ * `isAlive`, `readExit`, `spawnJob`, `redLockExists`, `now`. `dryRun` leaves the queue file (and its
+ * persisted `aimdState`) untouched and spawns nothing.
  */
 export function runTick(opts = {}) {
   const given = Object.entries(opts).filter(([, v]) => v !== undefined)
   const o = { ...TICK_DEFAULTS, queuePath: defaultQueuePath(), ...Object.fromEntries(given) }
+  if (!Number.isInteger(o.hardCap) || o.hardCap < 1 || o.hardCap > HARD_MAX_CONCURRENT)
+    throw fail(`hardCap must be an int in [1, ${HARD_MAX_CONCURRENT}] (got ${o.hardCap})`)
+  const aimdOpts = { hardCap: o.hardCap }
   const body = q => {
-    const events = reapFinished(q, o)
+    const nowMs = o.now().getTime()
+    const { events, rateLimits } = reapFinished(q, o, nowMs)
+    const prevAimd = q.aimdState ?? createInitialAimdState(nowMs, aimdOpts)
+    q.aimdState = updateAimdState(prevAimd, rateLimits, nowMs, aimdOpts)
+    if (q.aimdState.cwnd < prevAimd.cwnd) {
+      const { cwnd, cooldownUntilMs } = q.aimdState
+      events.push({ event: 'AIMD_BACKOFF', from: prevAimd.cwnd, cwnd, cooldownUntilMs })
+    }
     const pool = o.getPoolStatus()
+    const nodes = buildNodeMetrics(pool, o.readLocalSignals())
     const running = q.items.filter(i => i.status === 'running').length
-    const slots = countEligibleSlots(pool, { ...o, running })
+    const opts = { ...o.healthThresholds, ...aimdOpts }
+    const budget = computeDynamicSlotBudget({
+      nodes,
+      runningCount: running,
+      aimdState: q.aimdState,
+      nowMs,
+      opts,
+    })
+    const burst = budget.eligibleNodes.length * o.spawnBurstPerNode
+    const slots = Math.max(0, Math.min(budget.allowedNewSpawns, burst))
     const redLock = Boolean(o.redLockExists())
     const { selected, blocked } = selectDispatchableItems(q.items, { slots, redLock })
     for (const item of selected) {
+      if (item.mode === 'implement') item.mergeMode = o.decoupledMerge ? 'decoupled' : 'inline'
       const startedAt = o.now().toISOString()
       const spawned = o.dryRun ? { pid: null, log: null } : o.spawnJob(item, { now: o.now() })
       Object.assign(item, { status: 'running', startedAt, pid: spawned.pid, log: spawned.log })
@@ -330,7 +508,10 @@ export function runTick(opts = {}) {
     const result = { events, blocked, slots, running: running + selected.length, redLock }
     const yieldRedMain = blocked.some(b => b.reason === 'red_main')
     const counts = countByStatus(q.items)
-    return { ...result, yieldRedMain, poolError: pool?.error ?? null, counts }
+    const { cwnd, cooldownUntilMs } = q.aimdState
+    const aimd = { cwnd, cooldownUntilMs, ...pick(budget, AIMD_KEYS) }
+    Object.assign(aimd, { backoffActive: budget.backoffActive, reason: budget.reason })
+    return { ...result, yieldRedMain, poolError: pool?.error ?? null, counts, aimd }
   }
   if (o.dryRun) return { ...body(structuredClone(readQueue(o.queuePath))), dryRun: true }
   return updateQueue(o.queuePath, body)
@@ -339,10 +520,12 @@ export function runTick(opts = {}) {
 // ---------------------------------------------------------------- CLI
 
 const STRING_FLAGS = ['stream', 'prompt-file', 'files', 'priority', 'mode', 'model', 'queue']
-STRING_FLAGS.push('timeout-sec', 'min-headroom', 'max-concurrent', 'interval-sec')
-const BOOL_FLAGS = ['kernel-review', 'dry-run', 'json', 'stop-when-empty']
-const INT_FLAGS = { priority: [-1e9, 1e9], timeoutSec: [1, 7 * 24 * 3600], minHeadroom: [0, 100] }
-Object.assign(INT_FLAGS, { maxConcurrent: [1, 1e6], intervalSec: [1, 86400] })
+STRING_FLAGS.push('timeout-sec', 'hard-cap', 'max-concurrent', 'interval-sec')
+const BOOL_FLAGS = ['kernel-review', 'dry-run', 'json', 'stop-when-empty', 'decoupled-merge']
+BOOL_FLAGS.push('auto-merge')
+const INT_FLAGS = { priority: [-1e9, 1e9], timeoutSec: [1, 7 * 24 * 3600] }
+const CAP_RANGE = [1, HARD_MAX_CONCURRENT]
+Object.assign(INT_FLAGS, { hardCap: CAP_RANGE, maxConcurrent: CAP_RANGE, intervalSec: [1, 86400] })
 const camel = k => k.replace(/-(\w)/g, (_, c) => c.toUpperCase())
 
 export function parseArgs(argv) {
@@ -369,10 +552,28 @@ export function parseArgs(argv) {
   return o
 }
 
-const fmtEvent = e =>
-  e.event === 'REAP'
-    ? `REAP id=${e.id} stream=${e.stream} status=${e.status} exit=${e.exitCode} released=${e.released.length}`
-    : `DISPATCH id=${e.id} stream=${e.stream} mode=${e.mode} priority=${e.priority} pid=${e.pid} log=${e.log}`
+/** Resolve tick admission/merge flags: `--max-concurrent` aliases `--hard-cap`; merge modes exclusive. */
+export function resolveTickFlags(o) {
+  if (o.hardCap !== undefined && o.maxConcurrent !== undefined && o.hardCap !== o.maxConcurrent)
+    throw fail('--hard-cap and --max-concurrent (alias) disagree')
+  if (o.decoupledMerge && o.autoMerge)
+    throw fail('--decoupled-merge and --auto-merge are exclusive')
+  return {
+    hardCap: o.hardCap ?? o.maxConcurrent ?? DEFAULTS.hardCap,
+    decoupledMerge: Boolean(o.decoupledMerge),
+  }
+}
+
+const fmtEvent = e => {
+  if (e.event === 'AIMD_BACKOFF')
+    return `AIMD_BACKOFF cwnd=${e.from}->${e.cwnd} cooldownUntil=${e.cooldownUntilMs}`
+  if (e.event === 'REAP') {
+    const rl = e.rateLimit ? ` rateLimit=${e.rateLimit}` : ''
+    return `REAP id=${e.id} stream=${e.stream} status=${e.status} exit=${e.exitCode} released=${e.released.length}${rl}`
+  }
+  const merge = e.mergeMode ? ` merge=${e.mergeMode}` : ''
+  return `DISPATCH id=${e.id} stream=${e.stream} mode=${e.mode}${merge} priority=${e.priority} pid=${e.pid} log=${e.log}`
+}
 
 function printTick(r, { json, state }) {
   if (json) return writeJson(r)
@@ -381,22 +582,39 @@ function printTick(r, { json, state }) {
   state.redLogged = r.yieldRedMain
   if (r.poolError && r.poolError !== state.poolError) log(`POOL_UNAVAILABLE ${r.poolError}`)
   state.poolError = r.poolError
+  const hot = r.aimd.blockedNodes.map(b => `${b.name}:${b.reasons.join('+')}`).join(',')
+  const aimdLine = `AIMD cwnd=${r.aimd.cwnd} reason=${r.aimd.reason} blocked=${hot || '-'}`
+  if (aimdLine !== state.aimdLine) log(aimdLine)
+  state.aimdLine = aimdLine
 }
 
 function printStatus(queuePath, json) {
-  const items = readQueue(queuePath).items
+  const { items, aimdState = null } = readQueue(queuePath)
   const pool = readPoolStatus()
+  const metrics = buildNodeMetrics(pool, readLocalSignals())
   const counts = countByStatus(items)
-  const running = items.filter(i => i.status === 'running')
-  const activeLeases = running.map(i => ({ stream: i.stream, files: leaseOf(i) }))
+  const holding = items.filter(i => LEASE_HOLDING.has(i.status))
+  const activeLeases = holding.map(i => ({ stream: i.stream, status: i.status, files: leaseOf(i) }))
   const node = n => ({ name: n.name, online: Boolean(n.online), headroomPct: headroomPct(n) })
-  const nodes = (pool?.nodes ?? []).map(node)
+  const nodes = (pool?.nodes ?? []).map((n, i) => ({
+    ...node(n),
+    health: evaluateNodeHealth(metrics[i]),
+  }))
   const poolError = pool?.error ?? null
-  if (json) return writeJson({ queue: queuePath, counts, activeLeases, pool: nodes, poolError })
+  if (json)
+    return writeJson({ queue: queuePath, counts, activeLeases, aimdState, pool: nodes, poolError })
   log(STATUSES.map(st => `${st}=${counts[st]}`).join(' '))
-  for (const l of activeLeases) log(`LEASE ${l.stream}: ${l.files.join(',') || '(research)'}`)
-  const line = nodes.map(n => `${n.name}=${n.online ? `${n.headroomPct}%` : 'offline'}`).join(' ')
+  for (const l of activeLeases)
+    log(`LEASE ${l.stream} (${l.status}): ${l.files.join(',') || '(research)'}`)
+  const nodeLine = n => {
+    const state = n.health.eligible ? 'ok' : n.health.reasons.join('+')
+    return `${n.name}=${n.online ? `${n.headroomPct}%` : 'offline'}/${state}`
+  }
+  const line = nodes.map(nodeLine).join(' ')
   log(`pool ${line || '(none)'}${poolError ? ` error=${poolError}` : ''}`)
+  log(
+    `aimd cwnd=${aimdState?.cwnd ?? DEFAULTS.hardCap} cooldownUntil=${aimdState?.cooldownUntilMs ?? 0}`,
+  )
 }
 
 function runLoop(o, tickOpts) {
@@ -423,8 +641,7 @@ export function main(argv = process.argv.slice(2)) {
   if (argv[0] === '__wrap') return runWrapper(argv[1], argv[3], argv.slice(4))
   const o = parseArgs(argv)
   const queuePath = resolve(o.queue ?? defaultQueuePath())
-  const { minHeadroom, maxConcurrent, dryRun } = o
-  const tickOpts = { queuePath, minHeadroom, maxConcurrent, dryRun }
+  const tickOpts = { queuePath, ...resolveTickFlags(o), dryRun: o.dryRun }
   if (o.cmd === 'add') {
     if (o.promptFile && !fs.existsSync(o.promptFile)) throw fail(`${o.promptFile} does not exist`)
     const input = { ...o, promptFile: o.promptFile && resolve(o.promptFile) }
