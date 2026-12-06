@@ -399,7 +399,7 @@ Moved verbatim from `AGENTS.md` (which `agy` truncates near ~24 KB; `scripts/che
 caps it at 22 KB). These rules bind the room host / coordinator running a multi-stream batch; workers
 only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.md`.
 
-**Max throughput:** when the operator asks to go faster, parallelize, or offload compute, load [`max-throughput/SKILL.md`](../max-throughput/SKILL.md) (remote compute pool, 20× inner loop, zero-stall waves).
+**Max throughput:** when the operator asks to go faster, parallelize, or offload compute, load [`max-throughput/SKILL.md`](../max-throughput/SKILL.md) (remote compute pool, 20× inner loop, Continuous AIMD Feeder).
 
 ### Hill-climb consultation & push cadence
 
@@ -549,6 +549,19 @@ Pino caps rooms at **256K context**, compacts with a structured handoff, and aut
 1. **M1 — `DECISION:` marker.** Whenever you make or accept a meaningful decision (architecture, routing, priority, an accept/reject/defer from a consult, or a standing preference from Will), write one line in your reply: `DECISION: <what> — <why>`. Pino extracts these lines into `history.md` so they survive compaction.
 2. **M2 — Recall before acting.** After a compaction, Pino sends a resume prompt: read `handoff.md` and the tail of `history.md` as it instructs. Whenever something from earlier seems relevant, or you are unsure what was decided or asked, run `node ~/dev-aux/priorities/bin/agy-recall.mjs --room <room> "<query>"` (searches the full transcript, including pre-compaction history) **before** acting or asking Will again.
 3. **M3 — Compaction handoff.** When Pino asks you to write a compaction handoff, write it right away and reply with exactly `HANDOFF-READY`.
+
+### Post-Compaction & Wakeup Continuity Rule
+
+Operator-approved and permanent. Run this after every compaction resume and on every wakeup, before
+the B1 no-op check:
+
+1. Run `node scripts/pool-scheduler.mjs status` and read `~/.config/kovo/recall-queue.md` (plus
+   `node scripts/recall-feeder.mjs status`).
+2. If cluster headroom is `> 25%` and fewer than `32` streams are active, immediately backfill the next
+   disjoint queued streams up to the AIMD hard cap ([`max-throughput` §3](../max-throughput/SKILL.md#3-continuous-aimd-feeder--kernel-post-review-lane)).
+   Never fall back to fixed-width waves or wait for a wave barrier. A compaction summary that mentions
+   "waves" does not lower the cap.
+3. Only when nothing is backfillable does B1 apply (`swarm_wait`, zero output).
 
 ### Parallel pulse (every ~30 minutes)
 

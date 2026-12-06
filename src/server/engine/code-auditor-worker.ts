@@ -23,6 +23,7 @@
 import type { Tool } from '@earendil-works/pi-ai'
 import { num, obj, opt, str as strSchema } from '@earendil-works/pi-schema'
 import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
 import {
   NON_AUTHZ_PROVE_SDK_METHODS,
   UNIVERSAL_PROVE_SDK_METHODS,
@@ -50,6 +51,7 @@ import {
 } from './prompt-budget.ts'
 import { fitPagedToolResult, resolveToolResultBytes } from './source-tools.ts'
 import {
+  CODE_GRAPH_TOOL,
   COMPLETE_TOOL,
   GREP_SOURCE_TOOL,
   READ_SOURCE_TOOL,
@@ -65,6 +67,18 @@ import type {
   TurnTerminationReason,
 } from './swarm-worker.ts'
 
+/**
+ * Bind an auditor-facing oracle id to the runtime oracle table: it must route to the host `compute_expr` custody family
+ * (fail fast at load, so guidance can never name an oracle the verifier does not settle).
+ */
+function computeExprOracle(id: string): string {
+  if (NON_AUTHZ_ORACLE_FAMILY[id] !== 'compute_expr')
+    throw new Error(`code auditor guidance names ${id}, which is not a compute_expr oracle`)
+  return id
+}
+const TEMPLATE_EVAL_ORACLE = computeExprOracle('ssti')
+const EXPRESSION_EVAL_ORACLE = computeExprOracle('code_eval')
+
 export const EMIT_BLUEPRINT_TOOL = {
   name: 'emit_blueprint' as const,
   description:
@@ -72,7 +86,10 @@ export const EMIT_BLUEPRINT_TOOL = {
     'shared SwarmBlackboard. A live hunter claims it immediately and proves or refutes it with verify_finding; keep ' +
     'auditing and emit the next one. Highest-risk first. Deduped by (method, endpoint, vulnClass, sinkFile). ' +
     'actionId must be a paired Next-Action id from the entrypoint index; operation names a tRPC procedure or GraphQL ' +
-    'field; proofPath names the ctx.prove.* method that verifies it.',
+    'field; proofPath names the ctx.prove.* method that verifies it. Template / expression evaluation (user input ' +
+    `reaching a template renderer, macro or expression evaluator): vulnClass and oracleId ${TEMPLATE_EVAL_ORACLE} ` +
+    `(${EXPRESSION_EVAL_ORACLE} for expression languages), proofPath ctx.prove.injection (host compute_expr bounded ` +
+    'arithmetic canary evaluation), requestShape naming the exact parameter and where it travels.',
   parameters: obj({
     vulnClass: strSchema(),
     method: strSchema(),
@@ -90,17 +107,54 @@ export const EMIT_BLUEPRINT_TOOL = {
   }),
 } satisfies Tool
 
-/** The auditor's entire tool surface (read-only source inspection + blueprint streaming + complete). */
-export const CODE_AUDITOR_TOOL_NAMES: readonly string[] = Object.freeze([
-  READ_SOURCE_TOOL.name,
-  GREP_SOURCE_TOOL.name,
-  REPO_SEARCH_TOOL.name,
-  EMIT_BLUEPRINT_TOOL.name,
-  COMPLETE_TOOL.name,
-])
+/** Run capabilities that widen the auditor's read-only surface (`code_graph` only when the run has a code graph). */
+export interface CodeAuditorToolGates {
+  readonly code_graph: boolean
+}
+
+/**
+ * THE single Code Auditor tool-surface resolver (read-only source inspection + blueprint streaming + complete).
+ * `emit_blueprint` is unconditional: no app type, surface, language, monorepo size or sink-index truncation can drop
+ * it (the auditor's only output channel). `code_graph` joins whenever the white-box run has a code graph.
+ */
+export function codeAuditorToolNames(gates: CodeAuditorToolGates): readonly string[] {
+  return Object.freeze([
+    READ_SOURCE_TOOL.name,
+    GREP_SOURCE_TOOL.name,
+    REPO_SEARCH_TOOL.name,
+    ...(gates.code_graph ? [CODE_GRAPH_TOOL.name] : []),
+    EMIT_BLUEPRINT_TOOL.name,
+    COMPLETE_TOOL.name,
+  ])
+}
+
+/** The minimal auditor surface (no code graph); every resolved surface is a superset of it. */
+export const CODE_AUDITOR_TOOL_NAMES: readonly string[] = codeAuditorToolNames({
+  code_graph: false,
+})
+
+/**
+ * Fail fast (never a silent tool drop) unless `toolNames` carries every minimal auditor tool (`emit_blueprint` first of
+ * all). Provider-schema coverage (`OPTION7_PI_TOOLS`) is a static contract: the seam guard + contract test pin it.
+ */
+export function assertCodeAuditorToolSurface(toolNames: readonly string[]): readonly string[] {
+  const missing = CODE_AUDITOR_TOOL_NAMES.filter(t => !toolNames.includes(t))
+  if (missing.length > 0)
+    throw new TypeError(
+      `Code Auditor tool surface is missing ${missing.join(', ')} (no silent tool drop).`,
+    )
+  return toolNames
+}
+
 /** Registry tools the auditor delegates to the run's source executor (everything else is host-served or refused). */
 const delegatedToSourceExecutor = (tool: string): boolean =>
-  tool === READ_SOURCE_TOOL.name || tool === GREP_SOURCE_TOOL.name
+  tool === READ_SOURCE_TOOL.name || tool === GREP_SOURCE_TOOL.name || tool === CODE_GRAPH_TOOL.name
+
+/** `a, b and c` / `a, b, or c` prose list of a tool surface (byte-stable per surface). */
+const proseList = (names: readonly string[], joiner: string): string =>
+  names.length <= 1
+    ? names.join('')
+    : `${names.slice(0, -1).join(', ')}${joiner}${names[names.length - 1]}`
 
 export const CODE_AUDITOR_BLUEPRINTS_EMITTED = 'swarm.code_auditor.blueprints_emitted'
 export const CODE_AUDITOR_ROLE = 'code_auditor'
@@ -146,6 +200,8 @@ export interface RunCodeAuditorOptions {
     outcome: { readonly ok: true } | { readonly ok: false; readonly err: unknown },
   ) => void
   readonly contextBudget: SwarmContextBudget
+  /** The surface `driver` offers (`codeAuditorToolNames`); defaults to the minimal surface. */
+  readonly toolNames?: readonly string[]
 }
 
 const text = (v: unknown): string | undefined =>
@@ -160,10 +216,25 @@ const BLUEPRINT_PROOF_PATHS: readonly string[] = Object.freeze([
 ])
 const proofRef = (method: string): string => `ctx.prove.${method}`
 
-/** Byte-stable auditor operating rules (one prose block in the shared system prefix). */
-const CODE_AUDITOR_RULES =
+/**
+ * Track 2 template / expression evaluation lane: a traced renderer / evaluator sink becomes a `compute_expr` blueprint
+ * immediately (the host mints the bounded arithmetic canaries), never a stream of ad-hoc reflection reads.
+ */
+const templateEvalLane =
+  'Template / expression evaluation (compute_expr): when a user-controlled parameter reaches a server-side template ' +
+  'renderer, macro or expression evaluator (Velocity, FreeMarker, Twig, Jinja, Pebble, Thymeleaf, SpEL, OGNL, ERB, ' +
+  'Handlebars, EJS, or a page / document source the app evaluates as a template), including unauthenticated GET / POST ' +
+  'query or path endpoints that render wiki, search, feed or document templates, emit_blueprint right away: vulnClass ' +
+  `and oracleId ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression languages), the exact method and ` +
+  'route, requestShape naming the parameter and where it travels (query / path / body field), sinkFile + sinkLine ' +
+  `at the template or handler line that evaluates it, and proofPath ${proofRef('injection')}. The live hunter ` +
+  'verifies it with the host compute_expr bounded arithmetic canary evaluation (2 host-minted challenges + a benign ' +
+  'literal control); reading the template or reasoning about reflection is not a verification, so never stop there.\n'
+
+/** Byte-stable auditor operating rules (one prose block in the shared system prefix, rendered per tool surface). */
+const codeAuditorRules = (toolNames: readonly string[]): string =>
   'You are the read-only Code Auditor of a defensive security QA verification swarm on an authorized white-box app. ' +
-  'You never send traffic: your tools are read_source, grep_source, repo_search, emit_blueprint and complete.\n' +
+  `You never send traffic: your tools are ${proseList(toolNames, ' and ')}.\n` +
   'Audit TWO tracks, interleaved, until both are exhausted (there is no fixed turn count; finish only via complete()).\n' +
   'Track 1 (AuthZ: BOLA / BFLA / missing authentication, CWE-306): open each router, controller, resolver and ' +
   'server-action file and diff the authentication, tenant-scoping and role middleware across its sibling handlers. A ' +
@@ -176,19 +247,22 @@ const CODE_AUDITOR_RULES =
   `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
   `(${proofRef('oob')}), and file-path / command sinks (${proofRef('injection')}, or ${proofRef('oob')} when the effect ` +
   'is blind). Emit only when the input reaches the sink with no sanitizer or parameterization on the traced path.\n' +
+  templateEvalLane +
   'The moment a trace closes, call emit_blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
   'operation, requestShape, proofPath, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
   'highest-risk first; never wait to batch. Call complete() once both tracks are exhausted.\n' +
   'The entrypoint index and Phase-0 leads are only a starting list, never the whole audit. Always run open-ended ' +
   'repo_search / grep_source sweeps beyond them: (a) Server Actions, RPC routers, GraphQL resolvers and REST ' +
   'controllers whose tenant or role guard is missing compared to sibling handlers; (b) non-AuthZ sinks (SQL ' +
-  'interpolation, template / macro eval, outbound URL fetch, file / path). Keep calling tools every turn: a reply ' +
-  'without a tool call is not a completion.\n' +
+  'interpolation, template / macro / expression eval, outbound URL fetch, file / path). Keep calling tools every ' +
+  'turn: a reply without a tool call is not a completion.\n' +
   `Valid proofPath values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
 
-function renderAuditorSystem(host: CodeAuditorHost): string {
+function renderAuditorSystem(host: CodeAuditorHost, toolNames: readonly string[]): string {
   const origins = `In-scope origins: ${host.origins.join(', ') || '(none)'}`
-  return [CODE_AUDITOR_RULES, origins, host.knowledge.architectureMap].filter(Boolean).join('\n')
+  return [codeAuditorRules(toolNames), origins, host.knowledge.architectureMap]
+    .filter(Boolean)
+    .join('\n')
 }
 
 const at = (file: string | undefined, line: number | undefined): string =>
@@ -448,10 +522,11 @@ async function executeAuditorAction(
     state.completed = true
     return ok({ completed: true, blueprintsEmitted: state.emitted })
   }
-  if (!delegatedToSourceExecutor(action.tool))
+  const surface = opts.toolNames ?? CODE_AUDITOR_TOOL_NAMES
+  if (!delegatedToSourceExecutor(action.tool) || !surface.includes(action.tool))
     return fail(
       'READ_ONLY_AUDITOR',
-      `${action.tool} is not available to the Code Auditor (${CODE_AUDITOR_TOOL_NAMES.join(', ')})`,
+      `${action.tool} is not available to the Code Auditor (${surface.join(', ')})`,
     )
   try {
     const outcome = await opts.executeSource(workerId, action)
@@ -462,10 +537,12 @@ async function executeAuditorAction(
   }
 }
 
-/** Host nudge after a text-only (zero tool call) turn. */
-const IDLE_TURN_NUDGE =
-  'Continue your audit using read_source, grep_source, repo_search, or emit_blueprint; call complete() only after ' +
-  'finishing both AuthZ and non-AuthZ sink sweeps.'
+/** Host nudge after a text-only (zero tool call) turn (names the offered surface, minus complete). */
+const idleTurnNudge = (toolNames: readonly string[]): string =>
+  `Continue your audit using ${proseList(
+    toolNames.filter(t => t !== COMPLETE_TOOL.name),
+    ', or ',
+  )}; ` + 'call complete() only after finishing both AuthZ and non-AuthZ sink sweeps.'
 
 /**
  * grep_source sweeps below which a zero-blueprint, zero-repo_search `complete()` counts as "never searched the repo"
@@ -499,7 +576,9 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     triggerTokens: budget.compactTriggerTokens,
     targetTokens: budget.compactTargetTokens,
   })
-  const system = renderAuditorSystem(host)
+  const toolNames = opts.toolNames ?? CODE_AUDITOR_TOOL_NAMES
+  const idleNudge = idleTurnNudge(toolNames)
+  const system = renderAuditorSystem(host, toolNames)
   const kickoff: ContextMessage = {
     role: 'user',
     content: [
@@ -589,12 +668,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     if (textOnly) {
       const { tool, callId: _c, ...args } = res.actions[0]!
       entries.push(
-        toTurnEntry(
-          `${workerId}_${++callSeq}`,
-          tool,
-          args,
-          fail('TEXT_ONLY_TURN', IDLE_TURN_NUDGE),
-        ),
+        toTurnEntry(`${workerId}_${++callSeq}`, tool, args, fail('TEXT_ONLY_TURN', idleNudge)),
       )
     }
     let unwound: { readonly err: unknown } | null = null
@@ -621,7 +695,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     if (state.completed) return summary('complete')
     idle = textOnly || entries.length === 0 ? idle + 1 : 0
     if (idle >= OPTION7_BRANCH_STALL_TURNS) return summary('stalled')
-    nudge = idle > 0 ? IDLE_TURN_NUDGE : null
+    nudge = idle > 0 ? idleNudge : null
     if (idle > 0) host.onEvent('swarm.code_auditor.idle_nudge', { workerId, turn, idle })
   }
 }

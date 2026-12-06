@@ -59,6 +59,8 @@ const SEAM_COUNTERS = [
   'seam.lead.persisted',
   'seam.lead.refuted',
   'seam.lead.confirmed_observed',
+  'seam.lead.settled',
+  'seam.lead.event_dropped',
   ...C22_LLM_SEAM_COUNTERS,
 ] as const
 export type SeamCounter = (typeof SEAM_COUNTERS)[number]

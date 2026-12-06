@@ -113,6 +113,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveBranchMaxTurns',
   'resolveBrokerPerOriginConcurrencyCap',
   'resolveBrokerPerOriginRpsCap',
+  'resolveCodeAuditorSinkScanBudgets',
   'resolveDataAccessObligationScanBudgets',
   'resolveExternalApexBucketKey',
   'resolveExternalApexRpsCap',

@@ -534,7 +534,7 @@ export function compileTemplateSites(input: {
 }): { readonly sites: readonly TemplateSite[]; readonly truncated: boolean } {
   const budgets = rsb.resolveDataAccessObligationScanBudgets({})
   const walked = cg.walkRelRoots(input, budgets, (dir, b) =>
-    dao.buildRepoSourceIndex(dir, b, TEMPLATE_EXTS),
+    dao.buildRepoSourceIndex(dir, b, { exts: TEMPLATE_EXTS }),
   )
   return {
     sites: walked.files.flatMap(f => templateSites(f.rel, f.text)),

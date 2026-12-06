@@ -737,6 +737,15 @@ export function resolveDataAccessObligationScanBudgets(input: DataAccessObligati
   return resolveDataAccessObligationScanBudgetsWith(WHITEBOX_TABLES, input)
 }
 
+/**
+ * Code Auditor `$0` sink-index walk: the DAO walk with `maxFiles` at its hard ceiling (Twenty's ~23k source files hit the
+ * 20k default). `maxTotalBytes` stays the OOM bound; the index reports which ceiling truncated it.
+ */
+export function resolveCodeAuditorSinkScanBudgets(input: DataAccessObligationScanInput = {}): DataAccessObligationScanBudgets {
+  const hard = DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxFiles
+  return { ...resolveDataAccessObligationScanBudgets(input), maxFiles: Math.min(input.overrides?.maxFiles ?? hard, hard) }
+}
+
 /** Policy-model extractor ceilings (`resolvePolicyModelScanBudgetWith`). */
 export function resolvePolicyModelScanBudget(input: PolicyModelScanInput = {}): PolicyModelScanBudget {
   return resolvePolicyModelScanBudgetWith(WHITEBOX_TABLES, input)
