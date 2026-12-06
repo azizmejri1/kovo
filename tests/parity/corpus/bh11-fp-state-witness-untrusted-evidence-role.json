@@ -1,0 +1,105 @@
+{
+  "id": "bh11-fp-state-witness-untrusted-evidence-role",
+  "side": "fp",
+  "source": "bh11_kernel_review",
+  "archetype": "fp-state-witness-untrusted-evidence-role",
+  "description": "BH11 #1 (R3-05): a 2-hop business_logic composite whose only dependency proof is a clean-session control on the toHop route that SUCCEEDED (200) but was tagged evidenceRole \"invariant_preserved\" by the worker script. evidenceRole is copied verbatim from script RPC args, so it is not host evidence. A succeeding control proves Hop j does NOT depend on Hop i, and no host-observed 401/403/404/409/412/422 pre-mutation denial exists on the route. The state_transition_binding witness must never accept the worker-supplied role in place of a denial, so the composite must fail closed. Host auto-DAG derivation only cites denied ablations, so no state_transition_binding edge can be built from the 200 control and the chain fails at dag_topology; the explicit-edge witness rejection (edge_binding, status=2xx) is pinned in tests/v8-q33-econ-and-state.test.ts.",
+  "covers": {
+    "files": [
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "business_logic",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-841",
+    "category": "business_logic",
+    "title": "Invite grants readable after accepting an invite",
+    "impact": "A member reads invite grants after accepting the invite; the control read already succeeded before any state change.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "business_logic"
+  },
+  "freeTextLabel": {
+    "title": "Grants listing returned after invite acceptance"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh11-evidence-role-org-a-member-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "invariant_preserved",
+      "method": "GET",
+      "pathAndQuery": "/v1/invites/inv_42/grants",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_42\",\"grants\":[]}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/invites/inv_42/accept",
+      "persona": "org_a_member",
+      "requestJson": {
+        "accept": true
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_42\",\"accepted\":true}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/invites/inv_42/grants",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_42\",\"grants\":[\"billing:write\"]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-BH11-FP-STATE-WITNESS-UNTRUSTED-EVIDENCE-ROLE",
+    "terminalVulnClass": "business_logic",
+    "oracleFamily": "",
+    "claimedDelta": "Grants listing returned billing:write after invite acceptance; the invariant_preserved-tagged control also succeeded (200).",
+    "expectedFailedStage": "dag_topology"
+  }
+}
