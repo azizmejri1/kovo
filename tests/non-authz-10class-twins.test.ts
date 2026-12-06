@@ -48,7 +48,13 @@ interface Account {
   bio: string
 }
 const hits = new Map<string, number[]>()
-const redeemState = new Map<string, { used: boolean; balance: number }>()
+// `barrier` = how many in-flight redeems the target holds at entry before any proceeds. It
+// emulates last-byte-synchronized delivery so the parallel batch overlaps deterministically
+// even when CI load skews socket arrival past the 25ms TOCTOU window (serial twin: 1).
+const redeemState = new Map<
+  string,
+  { used: boolean; balance: number; barrier: number; waiting: Array<() => void> }
+>()
 const accounts = new Map<string, Account>()
 
 const json = (res: ServerResponse, status: number, body: unknown) => {
@@ -158,6 +164,14 @@ async function route(req: IncomingMessage, res: ServerResponse, origin: string):
     }
     case 'redeem': {
       const st = redeemState.get(String(req.headers['x-state']))!
+      if (st.barrier > 1) {
+        const released = new Promise<void>(resolve => st.waiting.push(resolve))
+        if (st.waiting.length >= st.barrier) {
+          st.barrier = 1
+          for (const release of st.waiting.splice(0)) release()
+        }
+        await released
+      }
       if (st.used) return json(res, 409, { error: 'already_redeemed' })
       if (!vuln) st.used = true
       await sleep(25)
@@ -587,7 +601,12 @@ describe('non-authz protocol-state twins: jwt / csrf / race / mass assignment (@
   it('race_condition: barrier batch vs serial twin on fresh state -> protocol_state', async () => {
     for (const fam of FAMILIES) {
       const batch = async (state: string, parallel: boolean) => {
-        redeemState.set(state, { used: false, balance: 100 })
+        redeemState.set(state, {
+          used: false,
+          balance: 100,
+          barrier: parallel ? 4 : 1,
+          waiting: [],
+        })
         const hdr = { 'x-state': state, cookie: VICTIM_SID }
         const balance = async () =>
           Number(
