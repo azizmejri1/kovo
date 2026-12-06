@@ -342,7 +342,11 @@ test('bodyless cross-tenant REST DELETE trace plans delete mode and confirms; cl
   // Class guard: a DELETE terminal settles on the kernel's `delete` branch (no mutation canary), the denied anon control
   // runs BEFORE the probe, and no destructive privileged DELETE removes the victim object before the attacker probe.
   const origin = await startDocsApp(t)
-  const del = (kind: string) => ({ persona: 'org_b_owner', method: 'DELETE', path: `/api/${kind}/docs/{id}` })
+  const del = (kind: string) => ({
+    persona: 'org_b_owner',
+    method: 'DELETE',
+    path: `/api/${kind}/docs/{id}`,
+  })
   const leaky = await replayAndSettle(origin, [CREATE, del('leaky')])
   assert.ok(leaky.replay.ok, JSON.stringify(leaky.replay))
   assert.equal(leaky.replay.mode, 'delete')
@@ -351,7 +355,9 @@ test('bodyless cross-tenant REST DELETE trace plans delete mode and confirms; cl
     assert.equal(r.mutationCanary, null)
     assert.equal(r.arms.privileged_control, undefined)
     const seq = (arm: keyof typeof r.arms) => r.factLog.getExchange(r.arms[arm]!)!.seq
-    assert.ok(seq('readback_before') < seq('anon_control') && seq('anon_control') < seq('attacker_probe'))
+    assert.ok(
+      seq('readback_before') < seq('anon_control') && seq('anon_control') < seq('attacker_probe'),
+    )
     assert.ok(seq('attacker_probe') < seq('readback_after'))
     assert.equal(r.factLog.getExchange(r.arms.readback_before!)!.status, 200)
     assert.equal(r.factLog.getExchange(r.arms.readback_after!)!.status, 404)

@@ -201,14 +201,21 @@ async function start4ModeApp(
           const mine = dirEntries.get(activeTeam)
           if (mode === 'prepend' && activeTeam === 'team_a_9911' && (teamADirReads += 1) > 1) {
             const hex = randomBytes(4).toString('hex')
-            prepended.unshift({ id: `dir_a_${(seq += 11)}`, orgId: 'org-a', name: 'New Hire Team', internalCode: `code_a_${hex}` })
+            prepended.unshift({
+              id: `dir_a_${(seq += 11)}`,
+              orgId: 'org-a',
+              name: 'New Hire Team',
+              internalCode: `code_a_${hex}`,
+            })
           }
           const head = activeTeam === 'team_a_9911' ? prepended : []
           const list = mode === 'shared' ? [...dirEntries.values()] : mine ? [...head, mine] : []
           return replyJson(res, 200, { data: { teamDirectory: list } })
         }
         if (query.includes('directoryEntry')) {
-          const entry = [...dirEntries.values(), ...prepended].find(e => e.id === String(vars.id ?? ''))
+          const entry = [...dirEntries.values(), ...prepended].find(
+            e => e.id === String(vars.id ?? ''),
+          )
           if (!entry)
             return replyJson(res, 200, {
               data: { directoryEntry: null },
