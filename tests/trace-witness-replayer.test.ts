@@ -28,6 +28,7 @@ import {
 } from '../src/server/engine/tools/verify-finding.ts'
 import type { FindingSink } from '../src/server/verify/finding-sink.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { defaultHostMintedOracle } from '../src/server/proof-receipt.ts'
 import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
 import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
@@ -634,24 +635,49 @@ test('verify_finding routes all Wave 3 non-AuthZ custody oracles fail-closed via
   ]) {
     assert.ok(ALL_VERIFY_FINDING_ORACLES.includes(id), `oracle ${id} registered`)
   }
-  const log = new HostFactLog()
-  const rec = (exchangeId: string, pathAndQuery: string, body: string) =>
+  const runId = 'run-twr-query-differential'
+  const log = new HostFactLog({ runId })
+  // BH14-02: query_differential arms must carry genuine host-minted hostBooleanPair stamps (ctx.prove.booleanDiff).
+  const boolBinding = {
+    origin: 'http://127.0.0.1:4000',
+    method: 'GET',
+    route: '/items',
+    param: 'id',
+  }
+  const boolPair = defaultHostMintedOracle.mintBooleanPair('10', {
+    style: 'numeric',
+    binding: { runId, ...boolBinding },
+  })
+  const rec = (
+    exchangeId: string,
+    pathAndQuery: string,
+    body: string,
+    boolArm?: 'baseline' | 'true' | 'false',
+  ) => {
+    const stamp = boolArm
+      ? defaultHostMintedOracle.stampBooleanPairArm(boolPair, boolArm, {
+          ...boolBinding,
+          exchangeId,
+        })
+      : undefined
     log.recordExchange({
       exchangeId,
       origin: 'http://127.0.0.1:4000',
       method: 'GET',
-      pathAndQuery,
+      pathAndQuery: stamp ? `/items?id=${encodeURIComponent(stamp.mintedValue)}` : pathAndQuery,
       status: 200,
       requestHeaders: {},
       responseHeaders: { 'content-type': 'application/json' },
       rawResponseBody: body,
       actor: 'user-a',
+      ...(stamp ? { hostBooleanPair: stamp } : {}),
     })
-  rec('ex_b', '/items?id=10', '{"items":[{"name":"alpha"},{"name":"beta"}]}')
-  rec('ex_t1', '/items?id=10&cond=t1', '{"items":[{"name":"alpha"},{"name":"beta"}]}')
-  rec('ex_f1', '/items?id=10&cond=f1', '{"items":[]}')
-  rec('ex_t2', '/items?id=10&cond=t2', '{"items":[{"name":"alpha"},{"name":"beta"}]}')
-  rec('ex_f2', '/items?id=10&cond=f2', '{"items":[]}')
+  }
+  rec('ex_b', '/items?id=10', '{"items":[{"name":"alpha"},{"name":"beta"}]}', 'baseline')
+  rec('ex_t1', '', '{"items":[{"name":"alpha"},{"name":"beta"}]}', 'true')
+  rec('ex_f1', '', '{"items":[]}', 'false')
+  rec('ex_t2', '', '{"items":[{"name":"alpha"},{"name":"beta"}]}', 'true')
+  rec('ex_f2', '', '{"items":[]}', 'false')
 
   const events: VerifyFindingSeamEvent[] = []
   const persisted: unknown[] = []

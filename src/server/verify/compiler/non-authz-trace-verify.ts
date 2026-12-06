@@ -66,6 +66,10 @@ import {
   NonAuthzHostCustodyMissingError,
 } from './non-authz-host-custody.ts'
 import {
+  queryDifferentialCustodyFromFacts,
+  type QueryDifferentialOracle,
+} from './query-differential-host-custody.ts'
+import {
   decodeResponseJson,
   extractProtocolInputScope,
   protocolArmOf,
@@ -172,20 +176,6 @@ const normMethod = (m: string): HttpMethod => {
   return (VALID_METHODS.has(up) ? up : 'GET') as HttpMethod
 }
 
-function toOutcomeExchange(fact: Readonly<HostExchangeFact>) {
-  return {
-    exchangeId: fact.exchangeId,
-    seq: fact.seq,
-    method: fact.method,
-    pathAndQuery: fact.pathAndQuery,
-    status: fact.status ?? 0,
-    requestHeaders: fact.requestHeaders,
-    requestBody: fact.rawRequestBody ?? undefined,
-    responseHeaders: fact.responseHeaders,
-    responseBody: fact.rawResponseBody ?? '',
-  }
-}
-
 type JwtTamperKind = 'alg_none' | 'unverified_signature' | 'tampered_claim'
 export type JwtTamperObservation =
   | { readonly ok: true; readonly kind: JwtTamperKind }
@@ -266,34 +256,18 @@ export function buildNonAuthzCustodyFromFactLog(
   oracle: NonAuthzOracleId,
   facts: readonly Readonly<HostExchangeFact>[],
   runId = 'verify_finding',
+  factLog?: HostFactLog,
 ): NonAuthzCustodyRequest {
   const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
   switch (family) {
-    case 'query_differential': {
-      const [b, t1, f1, t2, f2] = facts
-      const empty = {
-        exchangeId: '',
-        method: 'GET',
-        pathAndQuery: '/',
-        status: 0,
-        responseBody: '',
-      }
-      return {
-        family: 'query_differential',
-        input: {
-          vulnClass: oracle as 'sqli_boolean' | 'sqli_error' | 'nosqli',
-          baseline: b ? toOutcomeExchange(b) : empty,
-          pair1: {
-            trueStep: t1 ? toOutcomeExchange(t1) : empty,
-            falseStep: f1 ? toOutcomeExchange(f1) : empty,
-          },
-          pair2: {
-            trueStep: t2 ? toOutcomeExchange(t2) : empty,
-            falseStep: f2 ? toOutcomeExchange(f2) : empty,
-          },
-        },
-      }
-    }
+    case 'query_differential':
+      // BH14-02: host-minted boolean custody only (never positional worker-cited arms).
+      return queryDifferentialCustodyFromFacts(
+        oracle as QueryDifferentialOracle,
+        facts,
+        factLog,
+        runId,
+      )
     case 'compute_expr':
     case 'timing_dose':
       return hostCustodyRequestFromFacts(family, oracle, facts, runId)
@@ -511,7 +485,7 @@ function nextHintForNonAuthz(oracle: NonAuthzOracleId, outcome: NonAuthzCustodyO
     ? ` Missing: ${outcome.missingEvidence.join(', ')}.`
     : ''
   if (family === 'query_differential')
-    return `Provide 5 ordered exchangeIds [baseline, true1, false1, true2, false2] (true ≈ baseline != false) or a script using ${proveRef('booleanDiff')}({ baseline, control, variant, booleanBase }).${missing}`
+    return `Run ${proveRef('booleanDiff')}({ baseline, control, variant, booleanBase }) so the host mints the boolean pair, then cite every host-stamped round (true ≈ baseline != false).${missing}`
   if (family === 'compute_expr')
     return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('injection')}({ control, probe }) with {{expr}} in the probe so the host mints two independent arithmetic challenges + benign control.${missing}`
   if (family === 'oob_custody')
@@ -710,7 +684,8 @@ export async function verifyNonAuthzFinding(
         const tamper = observeJwtTamper(facts[0], facts[2], genuine)
         if (!tamper.ok) return jwtTamperNotObserved(tamper.code)
       }
-      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId ?? input.factLog.runId)
+      const runId = input.runId ?? input.factLog.runId
+      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, runId, input.factLog)
     }
   } catch (err) {
     if (err instanceof NonAuthzHostCustodyMissingError) return hostCustodyMissing(err)
