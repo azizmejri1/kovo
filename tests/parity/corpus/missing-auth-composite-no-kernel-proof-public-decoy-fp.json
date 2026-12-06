@@ -1,0 +1,113 @@
+{
+  "id": "missing-auth-composite-no-kernel-proof-public-decoy-fp",
+  "side": "fp",
+  "source": "independent_kernel_review",
+  "archetype": "missing-auth-composite-no-kernel-proof",
+  "description": "R3-05 review bypass pin (fix-cwe306-terminal-contract-and-legitimacy): once missing_authentication maps to the auth_or_logic terminal contract, a worker-authored 1-hop composite with that label and NO embedded missing_authentication proofReceipt skips the CWE-306 kernel differential (authenticated 2xx control, structurally credential-free probe, fresh distinct minted id, namespace sibling guard, must_be_non_public). The label has no OracleSpec, so the registry composite gate also skips the spec pre-oracle stages the auth_bypass label runs (control legitimacy, publicness). Here a public read answers 200 to a bare anonymous caller, a later bare anonymous request is denied 401, and an anonymous request differing only by a low-entropy client-IP forwarding header answers 200 again: under auth_bypass the registry gate dismisses it on publicness, so relabeling it missing_authentication must not confirm. A missing_authentication composite settles only through a confirmed kernel proofReceipt with minted-id evidence; every path must dismiss this one.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/oracle-spec.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "missing_authentication",
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-306",
+    "category": "auth-bypass",
+    "title": "Public read claimed as missing authentication via a composite without a kernel proof",
+    "impact": "An anonymous caller reads a route that is public by design.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "missing_authentication"
+  },
+  "freeTextLabel": {
+    "title": "Missing authentication: anonymous records read"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-cwe306-composite-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "pub",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"records\":[{\"id\":\"rec-1\",\"email\":\"ops@acme.test\",\"apiQuota\":9000}]}"
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthorized\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "requestHeaders": {
+        "x-forwarded-for": "127.0.0.1"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"records\":[{\"id\":\"rec-1\",\"email\":\"ops@acme.test\",\"apiQuota\":9000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-MISSING-AUTH-COMPOSITE-NO-KERNEL-PROOF-FP",
+    "terminalVulnClass": "missing_authentication",
+    "oracleFamily": "auth_or_logic",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "pub",
+      "ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "Anonymous caller read the records route (200) after a bare anonymous request was denied 401."
+  }
+}

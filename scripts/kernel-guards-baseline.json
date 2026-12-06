@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 87,
-    "totalBytes": 2679161,
+    "totalBytes": 2679408,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -15,7 +15,7 @@
   },
   "files": {
     "src/server/composite-receipt.ts": {
-      "bytes": 128448,
+      "bytes": 128695,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,

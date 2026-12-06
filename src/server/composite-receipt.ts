@@ -178,6 +178,7 @@ const UNPROVEN_HINT =
   'terminal_impact_unproven: obtaining a job/export handle, signed URL, or cache ack is an intermediate capability (seal with ctx.seal_capability), ' +
   'NOT terminal impact — fetch the target resource with the derived URL/handle to prove unauthorized foreign-tenant data exposure or privileged ' +
   'state mutation' + SETTLE_TAIL
+const MA_PROOF_REQUIRED = 'missing_authentication_kernel_proof_required: settle CWE-306 via ctx.prove_access_boundary (1-hop kernel proofReceipt).'
 const MUT_CTRL_HINT =
   "terminal_control_missing: for a state-mutation / approval / auth-logic terminal, record a clean pre-mutation denied control (401/403/404, " +
   "role: 'control') on the SAME terminal route with the SAME credential against an untouched entity BEFORE the enabling upstream mutation" + SETTLE_TAIL
@@ -1059,6 +1060,9 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
     return { ...no(r, 'terminal_class_unmapped', ['mapped_terminal_vuln_class']), ...withVer } }
   const failUnproven = (reason = UNPROVEN_HINT, extra?: string[], hint = UNPROVEN_HINT) =>
     ({ ...no(reason, 'terminal_impact_unproven', extra ? [...extra, hint] : [hint]), ...withVer })
+  // CWE-306 settles ONLY via a confirmed 1-hop missing-auth kernel proof (fresh distinct minted id), which then owns persisted-mutation evidence.
+  const isMa = isMissingAuthenticationLabel(cls); if (isMa && !(c.r.hops.length === 1 && termVer?.confirmed
+    && isMissingAuthenticationLabel(termVer.vulnClass) && typeof termVer.evidence?.mintedIdKey === 'string')) return failUnproven(MA_PROOF_REQUIRED)
   const citedSteps = c.chainExs.map(e => e.step), isMintReadback = (e: Ex): boolean => isCapabilityMintReadback(e.step, citedSteps)
   const isStubEntry = (e: Ex): boolean =>
     hasEntryBody(e) && (isStubResp(e, e.step.json ?? extractNextActionFlightData(e.step.responseHeaders, e.step.body, e.origin)) || isMintReadback(e))
@@ -1152,9 +1156,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   if (contract === 'browser') return (hasBoundBrowser || customEvOk || prOk) ? okTerm() : reqMsg('hop-bound browser sink trace or verified proofReceipt')
   if (contract === 'injection_or_redirect') return ((customEvOk || prOk) && !isStub) ? okTerm() : reqMsg('verified class-matched proofReceipt')
   if (!termEx) return failUnproven(`Terminal hop "${termHop.hopId}" has no succeeding terminal evidence.`)
-  // CWE-306: a confirmed 1-hop missing-auth kernel proof owns persisted-mutation evidence (fresh distinct minted id).
-  const stubUnproven = isStub && !(c.r.hops.length === 1 && termVer?.confirmed && isMissingAuthenticationLabel(cls)
-    && isMissingAuthenticationLabel(termVer.vulnClass) && typeof termVer.evidence?.mintedIdKey === 'string')
+  const stubUnproven = isStub && !isMa
   if (rejectedZeroDelta) return failUnproven(ZERO_DELTA_READBACK_REASON); if (stubUnproven && !effPostMut) return failUnproven(roleMutErr ?? undefined)
   const crossOrReplay = c.isCross || contract === 'v8_pivot' || contract === 'v8_crypto'; const shProofOk = Boolean(prOk && c.r.hops.length === 1 && !v8Default)
   const dagMintedCaps = new Set<string>(), unprovenAttCaps = new Set<string>(); for (const att of termEx.cryptoAttestations ?? []) {
