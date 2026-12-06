@@ -791,6 +791,57 @@ describe('fresh_clean_replay: host-stamped single-hop differential POST arms', (
     assert.equal(envelope.composite?.failedStage, 'attacker_provenance')
   })
 
+  test('R3-05: dirty-session POST arms whose rounds drift (state persisted by earlier arms) never release the deferral', () => {
+    const drift = booleanTwin({ cleanSession: false, hardenedRounds: [2] })
+    const envelope = evaluateSingleHopProductionEnvelope(
+      drift.log,
+      buildReceipt(drift),
+      SHORTCUT_POLICY,
+    )
+    assert.equal(envelope.confirmed, false)
+    assert.notEqual(envelope.composite?.failedStage, undefined)
+  })
+
+  test('R3-05: a cited dirty arm stamped by a different (unverified) pair challenge never rides a confirmed one', () => {
+    const twin = booleanTwin({ cleanSession: false })
+    const other = defaultHostMintedOracle.mintBooleanPair('kovo', {
+      style: 'numeric',
+      binding: { runId: RUN_ID, origin: ORIGIN, method: 'POST', route: ROUTE, param: BODY_PARAM },
+    })
+    const minted = defaultHostMintedOracle.stampBooleanPairArm(other, 'false', {
+      origin: ORIGIN,
+      method: 'POST',
+      route: ROUTE,
+      param: BODY_PARAM,
+      exchangeId: 'foreign-pair-arm',
+    })
+    twin.log.recordExchange({
+      seq: 0,
+      exchangeId: 'foreign-pair-arm',
+      method: 'POST',
+      origin: ORIGIN,
+      pathAndQuery: ROUTE,
+      status: 200,
+      actor: 'attacker',
+      cleanSession: false,
+      requestHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ email: minted.mintedValue }),
+      rawResponseBody: JSON.stringify({ user: { id: 7, name: 'alice' } }),
+      hostBooleanPair: minted,
+      arm: 'probe',
+    })
+    const built = buildReceipt(twin)
+    const cited = {
+      ...built,
+      receipt: {
+        ...built.receipt,
+        exchangeIds: ['foreign-pair-arm', ...built.receipt.exchangeIds],
+      },
+    }
+    const envelope = evaluateSingleHopProductionEnvelope(twin.log, cited, SHORTCUT_POLICY)
+    assert.equal(envelope.confirmed, false)
+  })
+
   describe('gate primitive: deferral is scoped to 1-hop, 0-edge, non-AuthZ stamped differential rules', () => {
     const pairStamp = { challengeId: 'pair-a' } as HostTranscriptEntry['hostBooleanPair']
     const entry = (id: string, stamped: boolean): HostTranscriptEntry =>
