@@ -185,6 +185,7 @@ interface DiffOutcome {
 async function booleanDiff(
   twin: Twin,
   persona: PersonaHandle = 'org_a_member',
+  extraArgs: Record<string, unknown> = {},
 ): Promise<DiffOutcome> {
   const app = await startTwin(twin)
   const runId = `run-bdiff-${twin}-${Math.random().toString(16).slice(2, 10)}`
@@ -204,6 +205,7 @@ async function booleanDiff(
       baseline: `${ROUTE}?id={{boolBase}}`,
       control: `${ROUTE}?id={{boolTrue}}`,
       variant: `${ROUTE}?id={{boolFalse}}`,
+      ...extraArgs,
     })
     const log = HostFactLog.fromTranscriptStore(rpc.transcript, { runId })
     const stamped = log.orderedExchanges().filter(f => f.hostBooleanPair)
@@ -285,8 +287,20 @@ describe('ctx.prove.booleanDiff early round stops are typed and actionable (neve
     assert.ok(String(out.hint).includes('HTTP 500'), String(out.hint))
     assert.ok(String(out.hint).includes('booleanStyle'), 'hint names the arm-shaping fix')
     assert.equal((out.stats as { roundsCompleted?: number }).roundsCompleted, 0)
-    assert.ok(requests <= 3, `stopped at the first server-error arm (sent ${requests})`)
+    assert.deepEqual(out.claims, [], 'incomplete/server-error run emits zero claims')
+    // Without explicit booleanStyle, the bounded 3-style ladder probes each candidate once and stops each
+    // failing style at its first 5xx arm (at most 2 requests per style = 6 total, 0 retries per style).
+    assert.ok(requests <= 6, `stopped each failing candidate at first 5xx arm (sent ${requests})`)
     assert.equal(custody.confirmed, false)
+    // Explicit booleanStyle tries only that style and stops at <= 3 requests.
+    const explicit = await booleanDiff('server_error', 'org_a_member', { booleanStyle: 'numeric' })
+    assert.equal(explicit.out.ok, false)
+    assert.equal(explicit.out.rejectedBy, 'arm_server_error')
+    assert.deepEqual(explicit.out.claims, [])
+    assert.ok(
+      explicit.requests <= 3,
+      `explicit style stopped at first 5xx arm (sent ${explicit.requests})`,
+    )
   })
 
   test('an exchange failure mid-loop returns differential_round_aborted instead of throwing', async () => {
@@ -306,8 +320,14 @@ describe('ctx.prove.booleanDiff early round stops are typed and actionable (neve
 })
 
 describe('ctx.prove.booleanDiff privileged persona hygiene', () => {
-  test('a privileged same-tenant arm persona carries an actionable non-owner persona advisory', async () => {
-    const { out } = await booleanDiff('vulnerable', 'org_a_owner')
+  test('a privileged same-tenant arm persona fails fast with zero traffic and an actionable non-owner advisory', async () => {
+    const { out, requests, custody } = await booleanDiff('vulnerable', 'org_a_owner')
+    assert.equal(out.ok, false)
+    assert.equal(out.confirmed, false)
+    assert.equal(out.rejectedBy, 'boolean_privileged_persona_forbidden')
+    assert.deepEqual(out.claims, [])
+    assert.equal(requests, 0, 'privileged persona preflight sends zero traffic')
+    assert.equal(custody.confirmed, false)
     const advisory = String(out.personaAdvisory ?? '')
     assert.ok(advisory.includes('org_a_owner'), advisory)
     assert.ok(advisory.includes('org_a_member'), 'names a non-owner member persona')

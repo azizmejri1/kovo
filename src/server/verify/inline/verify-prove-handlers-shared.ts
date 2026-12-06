@@ -17,7 +17,15 @@ import {
   type HostStampedBooleanPair,
 } from '../../proof-receipt.ts'
 import { asRecord, TranscriptStore, type VerifyCanaryBroker } from '../../verify-claims.ts'
-import { describeArgKeys } from './differential-arg-shaping.ts'
+
+/** Received argument key names (never values) for shape diagnostics. */
+export function describeArgKeys(rec: Record<string, unknown>): string {
+  // kovo-cap: render:diagnostic-key-name-list
+  return Object.keys(rec)
+    .slice(0, 10)
+    .map(k => k.slice(0, 32))
+    .join(', ')
+}
 
 export type ProveHttpExchangeResult = {
   exchangeId: string

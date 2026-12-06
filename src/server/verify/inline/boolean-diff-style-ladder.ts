@@ -1,0 +1,521 @@
+/**
+ * Bounded 3-style candidate ladder and preflight helpers for `prove.boolean_or_timing_diff`
+ * (`ctx.prove.booleanDiff` / `ctx.prove.timingDiff`).
+ */
+import {
+  mintHostBooleanPair,
+  verifyBooleanArmBaseParity,
+  type BooleanPairStyle,
+} from '../../kernel/support/boolean-pair.ts'
+import {
+  normalizeStructuralTokens,
+  structuralDiffNormalized,
+} from '../../kernel/support/structural-diff.ts'
+import {
+  defaultHostMintedOracle,
+  type HostMintedBooleanPairChallenge,
+  type HostMintedTimingChallenge,
+} from '../../proof-receipt.ts'
+import {
+  armPersonaOf,
+  booleanStyleLadderForEmbedding,
+  isPrivilegedDifferentialPersona,
+  locatePlaceholderLeaf,
+  privilegedPersonaRejectionResponse,
+  unresolvedBooleanStyleVerdict,
+  type BooleanPairCandidateEntry,
+  type BooleanPairCandidateOutcome,
+  type BooleanPairResolution,
+  type DifferentialRoundStop,
+} from './differential-arg-shaping.ts'
+import {
+  custodyExchangeOf,
+  dispatchNonAuthzCustody,
+  queryDiffCustodyRequest,
+  queryDiffVulnClassOf,
+} from './non-authz-dispatch.ts'
+import {
+  bindDifferentialExchangeStamp,
+  checkArmIdentityParity,
+  hostAssignedStamp,
+  normalizeArmTarget,
+  paramMapFromArmArgs,
+  proofEntry,
+  proveMintBinding,
+  renderTemplateStrings,
+  targetBindingFromArgs,
+  type ProveHandlerHost,
+  type ProveHttpExchangeResult,
+} from './verify-prove-handlers-shared.ts'
+
+export interface PreparedDifferentialPlan {
+  readonly mode: 'boolean' | 'timing'
+  readonly booleanPair: HostMintedBooleanPairChallenge | null
+  readonly timingChallenge: HostMintedTimingChallenge | null
+  readonly boolParity: ReturnType<typeof verifyBooleanArmBaseParity> | null
+  readonly baseControlArgs: Record<string, unknown>
+  readonly baseVariantArgs: Record<string, unknown>
+  readonly baseBaselineArgs: Record<string, unknown> | null
+  readonly differingParam: string
+  readonly controlBoolArm: 'true' | 'false'
+  readonly variantBoolArm: 'true' | 'false'
+  readonly targetBind: ReturnType<typeof targetBindingFromArgs>
+  readonly booleanPairResolution?: BooleanPairResolution
+  readonly seedBaseline?: ProveHttpExchangeResult | null
+  readonly seedControl?: ProveHttpExchangeResult
+  readonly seedVariant?: ProveHttpExchangeResult
+  readonly startRound: number
+}
+
+export function rejectDifferential(
+  host: ProveHandlerHost,
+  mode: 'boolean' | 'timing',
+  rejectedBy: string,
+  missing: string,
+  reason: string,
+  endpoint: string | null = null,
+  extraStats?: Record<string, unknown>,
+): Record<string, unknown> {
+  return host.scrubRecord({
+    ok: false,
+    confirmed: false,
+    mode,
+    endpoint,
+    controlIds: [],
+    variantIds: [],
+    claims: [],
+    stats: { reason, ...(extraStats ?? {}) },
+    exchanges: { control: [], variant: [] },
+    rejectedBy,
+    missingEvidence: [missing],
+    transcriptSummary: [],
+  })
+}
+
+export function checkDifferentialArmParity(
+  host: ProveHandlerHost,
+  mode: 'boolean' | 'timing',
+  ctl: Record<string, unknown>,
+  variant: Record<string, unknown>,
+  baseline: Record<string, unknown> | null,
+): { ok: true; differingParam: string } | { ok: false; response: Record<string, unknown> } {
+  const endpoint = String(variant.path ?? '')
+  const parity = checkArmIdentityParity(host.defaultOrigin, ctl, variant)
+  if (!parity.ok) {
+    return {
+      ok: false,
+      response: rejectDifferential(
+        host,
+        mode,
+        mode === 'timing' ? 'timing' : 'structural_diff',
+        'arm_identity_parity',
+        `Differential arm identity rejected: ${parity.reason}`,
+        endpoint,
+      ),
+    }
+  }
+  if (baseline) {
+    const bp = checkArmIdentityParity(host.defaultOrigin, baseline, variant)
+    if (!bp.ok || bp.differingParam !== parity.differingParam) {
+      const why = !bp.ok
+        ? bp.reason
+        : `baseline differing parameter "${bp.differingParam}" != "${parity.differingParam}"`
+      return {
+        ok: false,
+        response: rejectDifferential(
+          host,
+          mode,
+          mode === 'timing' ? 'timing' : 'boolean_base_mismatch',
+          'arm_identity_parity',
+          `Differential baseline arm identity rejected: ${why}`,
+          endpoint,
+        ),
+      }
+    }
+  }
+  return { ok: true, differingParam: parity.differingParam }
+}
+
+export function preflightPrivilegedPersona(
+  host: ProveHandlerHost,
+  mode: 'boolean' | 'timing',
+  nonAuthz: boolean,
+  variantArgs: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const persona = armPersonaOf(variantArgs)
+  if (!nonAuthz || !persona || !isPrivilegedDifferentialPersona(persona)) return null
+  return host.scrubRecord(
+    privilegedPersonaRejectionResponse({
+      mode,
+      endpoint: String(variantArgs.path ?? ''),
+      persona,
+    }),
+  )
+}
+
+export function checkTranscriptPrivilegedPersona(
+  host: ProveHandlerHost,
+  ex: ProveHttpExchangeResult,
+  mode: 'boolean' | 'timing',
+  nonAuthz: boolean,
+  summary: readonly Record<string, unknown>[],
+): Record<string, unknown> | null {
+  if (!nonAuthz) return null
+  const txReq = host.transcript.get(ex.exchangeId)?.request
+  const persona = txReq?.personaHandle ?? ex.personaHandle
+  if (
+    !persona ||
+    !isPrivilegedDifferentialPersona(persona, txReq?.actorRoleLabel, txReq?.actorPrivilege)
+  ) {
+    return null
+  }
+  return host.scrubRecord(
+    privilegedPersonaRejectionResponse({
+      mode,
+      endpoint: ex.pathAndQuery,
+      persona,
+      transcriptSummary: summary,
+    }),
+  )
+}
+
+export function prepareBooleanCandidate(
+  host: ProveHandlerHost,
+  args: Record<string, unknown>,
+  session: string,
+  baseVal: string,
+  style: BooleanPairStyle,
+):
+  | { ok: true; plan: PreparedDifferentialPlan; style: BooleanPairStyle }
+  | { ok: false; response: Record<string, unknown> } {
+  const mintBinding = proveMintBinding(host)
+  const booleanPair = mintHostBooleanPair(baseVal, {
+    style,
+    oracle: {
+      mintBooleanPair: (b, o) =>
+        defaultHostMintedOracle.mintBooleanPair(b, { ...o, binding: mintBinding }),
+    },
+  })
+  const repl: Record<string, string> = {
+    '{{boolBase}}': booleanPair.baseValue,
+    '{{boolTrue}}': booleanPair.trueValue,
+    '{{boolFalse}}': booleanPair.falseValue,
+    '{{boolTrueSuffix}}': booleanPair.trueSuffix,
+    '{{boolFalseSuffix}}': booleanPair.falseSuffix,
+  }
+  const baseControlArgs = normalizeArmTarget(
+    host.defaultOrigin,
+    renderTemplateStrings(args.control, repl),
+    { sessionGroupRole: 'control', session },
+  )
+  const baseVariantArgs = normalizeArmTarget(
+    host.defaultOrigin,
+    renderTemplateStrings(args.variant, repl),
+    { sessionGroupRole: 'probe', session },
+  )
+  const baseBaselineArgs =
+    args.baseline !== undefined && args.baseline !== null
+      ? normalizeArmTarget(host.defaultOrigin, renderTemplateStrings(args.baseline, repl), {
+          sessionGroupRole: 'setup',
+          session,
+        })
+      : null
+  const parity = checkDifferentialArmParity(
+    host,
+    'boolean',
+    baseControlArgs,
+    baseVariantArgs,
+    baseBaselineArgs,
+  )
+  if (!parity.ok) return parity
+  const ctlP = paramMapFromArmArgs(baseControlArgs)
+  const varP = paramMapFromArmArgs(baseVariantArgs)
+  const baseP = baseBaselineArgs ? paramMapFromArmArgs(baseBaselineArgs) : null
+  const boolParity = verifyBooleanArmBaseParity({
+    controlValue: ctlP[parity.differingParam] ?? '',
+    variantValue: varP[parity.differingParam] ?? '',
+    ...(baseP ? { baselineValue: baseP[parity.differingParam] ?? '' } : {}),
+    hostPair: booleanPair,
+  })
+  if (!boolParity.ok) {
+    return {
+      ok: false,
+      response: rejectDifferential(
+        host,
+        'boolean',
+        'boolean_base_mismatch',
+        'boolean_base_value_parity',
+        `Boolean base-value parity rejected: ${boolParity.reason}`,
+        String(baseVariantArgs.path ?? ''),
+        { differingParam: parity.differingParam },
+      ),
+    }
+  }
+  const controlBoolArm: 'true' | 'false' = boolParity.controlTruth === false ? 'false' : 'true'
+  return {
+    ok: true,
+    style,
+    plan: {
+      mode: 'boolean',
+      booleanPair,
+      timingChallenge: null,
+      boolParity,
+      baseControlArgs,
+      baseVariantArgs,
+      baseBaselineArgs,
+      differingParam: parity.differingParam,
+      controlBoolArm,
+      variantBoolArm: controlBoolArm === 'true' ? 'false' : 'true',
+      targetBind: targetBindingFromArgs(host, baseVariantArgs, parity.differingParam),
+      startRound: 0,
+    },
+  }
+}
+
+function candidateRow(
+  style: BooleanPairStyle,
+  outcome: BooleanPairCandidateOutcome,
+  baselineStatus: number | null,
+  trueStatus: number | null,
+  falseStatus: number | null,
+  trueMatchesBaseline: boolean | null = null,
+  falseDiffersFromTrue: boolean | null = null,
+): BooleanPairCandidateEntry {
+  return {
+    style,
+    outcome,
+    baselineStatus,
+    trueStatus,
+    falseStatus,
+    trueMatchesBaseline,
+    falseDiffersFromTrue,
+  }
+}
+
+export async function probeBooleanStyleLadder(
+  host: ProveHandlerHost,
+  args: Record<string, unknown>,
+  nonce: string,
+  session: string,
+  baseVal: string,
+  rounds: number,
+  nonAuthz: boolean,
+): Promise<
+  { ok: true; plan: PreparedDifferentialPlan } | { ok: false; response: Record<string, unknown> }
+> {
+  const leaf = locatePlaceholderLeaf(args.control, args.variant, args.baseline)
+  const ladder = booleanStyleLadderForEmbedding(leaf?.embedding)
+  const candidateMatrix: BooleanPairCandidateEntry[] = []
+  const ladderSummary: Array<Record<string, unknown>> = []
+  const twoXx: Array<{
+    baseEx: ProveHttpExchangeResult | null
+    trueEx: ProveHttpExchangeResult
+    falseEx: ProveHttpExchangeResult
+  }> = []
+  let ladderStop: DifferentialRoundStop | null = null
+  let lastEndpoint: string | null = null
+  let lastDiffParam: string | null = null
+  let resolvedPersona: string | null = null
+
+  const sendProbe = async (
+    armArgs: Record<string, unknown>,
+    role: 'setup' | 'control' | 'probe',
+  ) => {
+    try {
+      return {
+        ok: true as const,
+        ex: await host.runHttpExchange(armArgs, nonce, hostAssignedStamp(role)),
+      }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  for (const style of ladder) {
+    const prep = prepareBooleanCandidate(host, args, session, baseVal, style)
+    if (!prep.ok) return prep
+    const cand = prep.plan
+    lastEndpoint = String(cand.baseVariantArgs.path ?? '')
+    lastDiffParam = cand.differingParam
+    resolvedPersona = armPersonaOf(cand.baseVariantArgs)
+    const privPre = preflightPrivilegedPersona(host, 'boolean', nonAuthz, cand.baseVariantArgs)
+    if (privPre) return { ok: false, response: privPre }
+
+    let baseEx: ProveHttpExchangeResult | null = null
+    if (cand.baseBaselineArgs) {
+      const r = await sendProbe({ ...cand.baseBaselineArgs }, 'setup')
+      if (!r.ok) {
+        ladderStop = { kind: 'exchange_failed', round: 1, error: r.error }
+        candidateMatrix.push(candidateRow(style, 'exchange_failed', null, null, null))
+        break
+      }
+      baseEx = r.ex
+      ladderSummary.push(proofEntry('setup', baseEx, `boolean_style_probe:${style}`))
+      const priv = checkTranscriptPrivilegedPersona(
+        host,
+        baseEx,
+        'boolean',
+        nonAuthz,
+        ladderSummary,
+      )
+      if (priv) return { ok: false, response: priv }
+      if (baseEx.status >= 400) {
+        candidateMatrix.push(
+          candidateRow(
+            style,
+            baseEx.status >= 500 ? 'server_error' : 'client_error',
+            baseEx.status,
+            null,
+            null,
+          ),
+        )
+        break
+      }
+    }
+
+    const ctlR = await sendProbe({ ...cand.baseControlArgs }, 'control')
+    if (!ctlR.ok) {
+      ladderStop = { kind: 'exchange_failed', round: 1, error: ctlR.error }
+      candidateMatrix.push(
+        candidateRow(style, 'exchange_failed', baseEx?.status ?? null, null, null),
+      )
+      break
+    }
+    const ctlEx = ctlR.ex
+    ladderSummary.push(proofEntry('control', ctlEx, `boolean_style_probe:${style}`))
+    const ctlPriv = checkTranscriptPrivilegedPersona(
+      host,
+      ctlEx,
+      'boolean',
+      nonAuthz,
+      ladderSummary,
+    )
+    if (ctlPriv) return { ok: false, response: ctlPriv }
+    const ctlIsTrue = cand.controlBoolArm === 'true'
+    if (ctlEx.status >= 400) {
+      candidateMatrix.push(
+        candidateRow(
+          style,
+          ctlEx.status >= 500 ? 'server_error' : 'client_error',
+          baseEx?.status ?? null,
+          ctlIsTrue ? ctlEx.status : null,
+          ctlIsTrue ? null : ctlEx.status,
+        ),
+      )
+      continue
+    }
+
+    const varR = await sendProbe({ ...cand.baseVariantArgs }, 'probe')
+    if (!varR.ok) {
+      ladderStop = { kind: 'exchange_failed', round: 1, error: varR.error }
+      candidateMatrix.push(
+        candidateRow(
+          style,
+          'exchange_failed',
+          baseEx?.status ?? null,
+          ctlIsTrue ? ctlEx.status : null,
+          ctlIsTrue ? null : ctlEx.status,
+        ),
+      )
+      break
+    }
+    const varEx = varR.ex
+    ladderSummary.push(proofEntry('probe', varEx, `boolean_style_probe:${style}`))
+    const trueEx = ctlIsTrue ? ctlEx : varEx
+    const falseEx = ctlIsTrue ? varEx : ctlEx
+    if (varEx.status >= 400) {
+      candidateMatrix.push(
+        candidateRow(
+          style,
+          varEx.status >= 500 ? 'server_error' : 'client_error',
+          baseEx?.status ?? null,
+          trueEx.status,
+          falseEx.status,
+        ),
+      )
+      continue
+    }
+
+    const normTrue = normalizeStructuralTokens(trueEx.body)
+    const normFalse = normalizeStructuralTokens(falseEx.body)
+    const trueMatchesBaseline = baseEx
+      ? structuralDiffNormalized(normalizeStructuralTokens(baseEx.body), normTrue).normalizedEqual
+      : null
+    const falseDiffersFromTrue = !structuralDiffNormalized(normTrue, normFalse).normalizedEqual
+    const matched = trueMatchesBaseline !== false && falseDiffersFromTrue
+    candidateMatrix.push(
+      candidateRow(
+        style,
+        matched ? 'resolved' : 'no_separation',
+        baseEx?.status ?? null,
+        trueEx.status,
+        falseEx.status,
+        trueMatchesBaseline,
+        falseDiffersFromTrue,
+      ),
+    )
+    if (!matched) {
+      twoXx.push({ baseEx, trueEx, falseEx })
+      continue
+    }
+    if (baseEx) {
+      bindDifferentialExchangeStamp(host, baseEx.exchangeId, cand.targetBind, {
+        booleanPair: cand.booleanPair,
+        boolArm: 'baseline',
+      })
+    }
+    bindDifferentialExchangeStamp(host, ctlEx.exchangeId, cand.targetBind, {
+      booleanPair: cand.booleanPair,
+      boolArm: cand.controlBoolArm,
+    })
+    bindDifferentialExchangeStamp(host, varEx.exchangeId, cand.targetBind, {
+      booleanPair: cand.booleanPair,
+      boolArm: cand.variantBoolArm,
+    })
+    return {
+      ok: true,
+      plan: {
+        ...cand,
+        booleanPairResolution: {
+          style,
+          persona: resolvedPersona,
+          personaSubstitutedFrom: null,
+          candidateMatrix,
+        },
+        seedBaseline: baseEx,
+        seedControl: ctlEx,
+        seedVariant: varEx,
+        startRound: 1,
+      },
+    }
+  }
+
+  const cx = (ex: ProveHttpExchangeResult) => custodyExchangeOf(host.transcript, ex)
+  const fallbackReq =
+    twoXx.length >= 2 && twoXx[0]!.baseEx
+      ? queryDiffCustodyRequest({
+          vulnClass: queryDiffVulnClassOf(
+            typeof args.vulnClass === 'string' ? args.vulnClass : undefined,
+          ),
+          baseline: cx(twoXx[0]!.baseEx),
+          trueArms: [cx(twoXx[0]!.trueEx), cx(twoXx[1]!.trueEx)],
+          falseArms: [cx(twoXx[0]!.falseEx), cx(twoXx[1]!.falseEx)],
+        })
+      : null
+  return {
+    ok: false,
+    response: host.scrubRecord(
+      unresolvedBooleanStyleVerdict({
+        endpoint: lastEndpoint,
+        rounds,
+        differingParam: lastDiffParam,
+        persona: resolvedPersona,
+        leaf,
+        candidateMatrix,
+        stop: ladderStop,
+        kernelCustody: fallbackReq ? dispatchNonAuthzCustody(fallbackReq) : undefined,
+        transcriptSummary: ladderSummary,
+      }),
+    ),
+  }
+}

@@ -18,9 +18,18 @@
  * becomes the query (`{ query }`) of a GET / HEAD route when every value is a scalar, else its JSON body.
  * `INJECTION_EXAMPLE_ARGS` is the documented compute-expression example the `compute_expr` hints render.
  */
+import type { BooleanPairStyle } from '../../kernel/support/boolean-pair.ts'
+import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import type { ExpressionConstructFamily } from '../../proof-receipt.ts'
-import { isPrivilegedActorOrRole } from '../../v8-oracle-hydrate.ts'
 import { asRecord } from '../../verify-claims.ts'
+import {
+  cleanPersona,
+  describeArgKeys,
+  paramMapFromArmArgs,
+  parseJsonSafe,
+} from './verify-prove-handlers-shared.ts'
+
+export { describeArgKeys }
 
 const TARGET_KEYS: readonly string[] = [
   'url',
@@ -103,14 +112,6 @@ const hasAny = (rec: Record<string, unknown>, keys: Iterable<string>): boolean =
 }
 const pick = (rec: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> =>
   Object.fromEntries(keys.filter(k => rec[k] !== undefined).map(k => [k, rec[k]]))
-/** Received argument key names (never values) for shape diagnostics. */
-export function describeArgKeys(rec: Record<string, unknown>): string {
-  // kovo-cap: render:diagnostic-key-name-list
-  return Object.keys(rec)
-    .slice(0, 10)
-    .map(k => k.slice(0, 32))
-    .join(', ')
-}
 
 function sharedRequest(args: Record<string, unknown>): Record<string, unknown> {
   const base = asRecord(args.booleanBase)
@@ -298,31 +299,362 @@ export function computeExprRejectionReason(
   )
 }
 
-/** Persona an arm request acts as (`persona` / `as` / `as_persona`); `null` = anonymous. */
-export function armPersonaOf(arm: Record<string, unknown> | null | undefined): string | null {
-  const v = arm ? (arm.persona ?? arm.as ?? arm.as_persona) : undefined
-  return typeof v === 'string' && v.trim() ? v.trim() : null
+/** Host-minted boolean differential placeholders replaced per candidate style. */
+export const BOOLEAN_PLACEHOLDERS: readonly string[] = Object.freeze([
+  '{{boolBase}}',
+  '{{boolTrue}}',
+  '{{boolFalse}}',
+  '{{boolTrueSuffix}}',
+  '{{boolFalseSuffix}}',
+])
+
+export type PlaceholderLeafEmbedding =
+  | 'json_string'
+  | 'json_array_element'
+  | 'json_key'
+  | 'path_query'
+  | 'raw_body'
+
+export interface PlaceholderLeafLocation {
+  readonly path: string
+  readonly embedding: PlaceholderLeafEmbedding
+}
+
+const hasBoolPlaceholder = (text: string): boolean =>
+  BOOLEAN_PLACEHOLDERS.some(p => text.includes(p))
+
+function armShapeForParamMap(arm: unknown): Record<string, unknown> | null {
+  if (typeof arm === 'string') return { path: arm }
+  const rec = asRecord(arm)
+  if (!rec) return null
+  const rawPath = rec.path ?? rec.url ?? rec.pathAndQuery ?? rec.endpoint ?? rec.route
+  let path = typeof rawPath === 'string' && rawPath.trim() ? rawPath.trim() : '/'
+  const query = asRecord(rec.query)
+  if (query) {
+    const params = new URLSearchParams()
+    for (const [k, v] of Object.entries(query)) {
+      for (const item of Array.isArray(v) ? v : [v]) {
+        if (isScalar(item)) params.append(k, String(item))
+      }
+    }
+    const qs = params.toString()
+    if (qs) path = `${path}${path.includes('?') ? '&' : '?'}${qs}`
+  }
+  const rawBody =
+    rec.body !== undefined
+      ? rec.body
+      : rec.jsonBody !== undefined
+        ? rec.jsonBody
+        : rec.json !== undefined
+          ? rec.json
+          : rec.textBody
+  const body =
+    typeof rawBody === 'string'
+      ? rawBody
+      : rawBody !== undefined && rawBody !== null
+        ? JSON.stringify(rawBody)
+        : undefined
+  return { path, ...(body !== undefined ? { body } : {}) }
+}
+
+function findPlaceholderJsonKey(val: unknown, prefix = '', depth = 0): string | null {
+  if (depth > 4 || val === null || val === undefined || typeof val !== 'object') return null
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length && i < 16; i += 1) {
+      const hit = findPlaceholderJsonKey(val[i], `${prefix}[${i}]`, depth + 1)
+      if (hit) return hit
+    }
+    return null
+  }
+  for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
+    const next = prefix ? `${prefix}.${k}` : k
+    if (hasBoolPlaceholder(k)) return `body:${next}`
+    const hit = findPlaceholderJsonKey(child, next, depth + 1)
+    if (hit) return hit
+  }
+  return null
 }
 
 /**
- * Advisory for a non-AuthZ differential whose arms act as a privileged persona (the receipt kernel's own
- * `isPrivilegedActorOrRole` classifier). The recorded `ctx.prove` claim is settled by the attacker-origin rule,
- * which rejects a privileged same-tenant base persona; this names the fix BEFORE that rejection. Advisory only:
- * verdicts are unchanged (a cross-tenant owner can be a legitimate attacker, and only the kernel knows the tenant).
+ * Inspect the placeholder leaf across one or more shaped/normalized arms using `paramMapFromArmArgs`
+ * flattening so style inference and arm-identity parity agree on the exact differing leaf path and embedding.
+ */
+export function locatePlaceholderLeaf(...arms: readonly unknown[]): PlaceholderLeafLocation | null {
+  for (const arm of arms) {
+    const norm = armShapeForParamMap(arm)
+    if (!norm) continue
+    const params = paramMapFromArmArgs(norm)
+    const bodyStr = typeof norm.body === 'string' ? norm.body : ''
+    const parsed = bodyStr.trim() ? parseJsonSafe(bodyStr) : undefined
+    const isJsonBody = Boolean(parsed && typeof parsed === 'object')
+    for (const [key, value] of Object.entries(params)) {
+      if (hasBoolPlaceholder(key)) {
+        const embedding: PlaceholderLeafEmbedding = !key.startsWith('body:')
+          ? 'path_query'
+          : isJsonBody
+            ? 'json_key'
+            : 'raw_body'
+        return { path: key, embedding }
+      }
+      if (hasBoolPlaceholder(value)) {
+        if (!key.startsWith('body:')) return { path: key, embedding: 'path_query' }
+        if (isJsonBody) {
+          return {
+            path: key,
+            embedding: key.endsWith(']') ? 'json_array_element' : 'json_string',
+          }
+        }
+        return { path: key, embedding: 'raw_body' }
+      }
+    }
+    if (isJsonBody) {
+      const keyPath = findPlaceholderJsonKey(parsed)
+      if (keyPath) return { path: keyPath, embedding: 'json_key' }
+    }
+    const pathStr = typeof norm.path === 'string' ? norm.path : ''
+    if (hasBoolPlaceholder(pathStr)) return { path: 'path', embedding: 'path_query' }
+    if (bodyStr && hasBoolPlaceholder(bodyStr)) return { path: 'body:$', embedding: 'raw_body' }
+  }
+  return null
+}
+
+/** Deterministic 3-style candidate ladder ordered by placeholder leaf embedding. */
+export function booleanStyleLadderForEmbedding(
+  embedding: PlaceholderLeafEmbedding | null | undefined,
+): readonly BooleanPairStyle[] {
+  if (embedding === 'json_string' || embedding === 'json_array_element') {
+    return ['single_quote', 'double_quote', 'numeric']
+  }
+  return ['numeric', 'single_quote', 'double_quote']
+}
+
+/** Parse an explicit caller-supplied `booleanStyle` / `boolean_style`, or `null` when omitted. */
+export function parseExplicitBooleanStyle(raw: unknown): BooleanPairStyle | null {
+  if (typeof raw !== 'string') return null
+  const norm = raw.trim().toLowerCase()
+  if (!norm) return null
+  if (norm === 'single_quote' || norm === 'single') return 'single_quote'
+  if (norm === 'double_quote' || norm === 'double') return 'double_quote'
+  return 'numeric'
+}
+
+const AUTHZ_VULN_CLASS_EXACT: ReadonlySet<string> = new Set([
+  'authz',
+  'bfla',
+  'bola',
+  'idor',
+  'rbac',
+  'tenancy',
+  'tenancy_canary',
+  'tenancy_visibility',
+  'tenancy_context_swap',
+  'tenancy_peer_unauth',
+  'tenancy_secondary_fk',
+  'cross_tenant_idor',
+  'cross_tenant_write',
+  'intra_tenant_rbac',
+  'intra_tenant_rbac_bfla',
+  'missing_authentication',
+  'broken_access_control',
+  'privilege_escalation',
+])
+
+/** True when `vulnClass` is omitted or names a non-AuthZ differential class (e.g. boolean/timing SQLi). */
+export function isNonAuthzDifferentialClass(vulnClass: unknown): boolean {
+  if (typeof vulnClass !== 'string' || !vulnClass.trim()) return true
+  const norm = vulnClass
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+  if (AUTHZ_VULN_CLASS_EXACT.has(norm)) return false
+  return (
+    !norm.startsWith('authz_') &&
+    !norm.startsWith('tenancy_') &&
+    !norm.startsWith('intra_tenant_') &&
+    !norm.startsWith('cross_tenant_')
+  )
+}
+
+/** Persona an arm request acts as (`persona` / `as` / `as_persona`); `null` = anonymous. */
+export function armPersonaOf(arm: Record<string, unknown> | null | undefined): string | null {
+  const v = arm ? (arm.persona ?? arm.as ?? arm.as_persona) : undefined
+  return cleanPersona(v) ?? null
+}
+
+/** True when a pre-seeded persona (not a `cap:` handle or anon) is elevated per `persona-privilege.ts`. */
+export function isPrivilegedDifferentialPersona(
+  handle: string | null | undefined,
+  roleLabel?: string | null,
+  privilege?: string | null,
+): boolean {
+  const clean = cleanPersona(handle)
+  if (!clean || /^cap:/i.test(clean)) return false
+  return classifyPersonaPrivilege({
+    handle: clean,
+    roleLabel: roleLabel ?? null,
+    privilege: privilege ?? null,
+  }).elevated
+}
+
+/**
+ * Advisory / rejection text for a non-AuthZ differential whose arms act as a privileged persona
+ * (`classifyPersonaPrivilege` from `src/server/persona-privilege.ts`, zero kernel imports).
  */
 export function privilegedPersonaAdvisory(persona: string | null): string | null {
-  if (!persona || !isPrivilegedActorOrRole(persona, null)) return null
+  if (!persona || !isPrivilegedDifferentialPersona(persona)) return null
   return (
     `Arms act as privileged persona "${persona.slice(0, 48)}": the host proof receipt rejects a privileged ` +
     'base persona on non-AuthZ differentials ("base persona ... is forbidden"). Re-run with persona set to a ' +
-    'non-owner member/peer persona (e.g. org_a_member) that reaches the same route, or omit persona when the ' +
-    'route is reachable anonymously.'
+    'non-owner member/peer persona (e.g. org_a_member) that reaches the same route, or anonymous ("anon" / ' +
+    'omit persona) when the route is reachable anonymously.'
   )
+}
+
+export type BooleanPairCandidateOutcome =
+  | 'resolved'
+  | 'server_error'
+  | 'client_error'
+  | 'no_separation'
+  | 'exchange_failed'
+
+export interface BooleanPairCandidateEntry {
+  readonly style: BooleanPairStyle
+  readonly outcome: BooleanPairCandidateOutcome
+  readonly baselineStatus: number | null
+  readonly trueStatus: number | null
+  readonly falseStatus: number | null
+  readonly trueMatchesBaseline: boolean | null
+  readonly falseDiffersFromTrue: boolean | null
+}
+
+export interface BooleanPairResolution {
+  readonly style: BooleanPairStyle | null
+  readonly persona: string | null
+  readonly personaSubstitutedFrom: string | null
+  readonly candidateMatrix: readonly BooleanPairCandidateEntry[]
+}
+
+/** Fail-fast rejection for privileged personas on non-AuthZ differentials (zero minted claims). */
+export function privilegedPersonaRejectionResponse(input: {
+  readonly mode: 'boolean' | 'timing'
+  readonly endpoint: string | null
+  readonly persona: string
+  readonly transcriptSummary?: readonly Record<string, unknown>[]
+}): Record<string, unknown> {
+  const hint =
+    privilegedPersonaAdvisory(input.persona) ??
+    `Arms act as privileged persona "${input.persona.slice(0, 48)}": the host proof receipt rejects a ` +
+      'privileged base persona on non-AuthZ differentials ("base persona ... is forbidden"). Retry with a ' +
+      'non-owner member persona (e.g. org_a_member) or anonymous ("anon").'
+  return {
+    ok: false,
+    confirmed: false,
+    mode: input.mode,
+    endpoint: input.endpoint,
+    controlIds: [],
+    variantIds: [],
+    claims: [],
+    stats: { reason: hint },
+    exchanges: { control: [], variant: [] },
+    rejectedBy: 'boolean_privileged_persona_forbidden',
+    missingEvidence: ['non_privileged_persona'],
+    hint,
+    personaAdvisory: hint,
+    booleanPairResolution: {
+      style: null,
+      persona: input.persona,
+      personaSubstitutedFrom: null,
+      candidateMatrix: [],
+    } satisfies BooleanPairResolution,
+    transcriptSummary: input.transcriptSummary ? [...input.transcriptSummary] : [],
+  }
+}
+
+/** Fail-closed verdict when no candidate style in the bounded ladder resolved a valid boolean separation. */
+export function unresolvedBooleanStyleVerdict(input: {
+  readonly endpoint: string | null
+  readonly rounds: number
+  readonly differingParam: string | null
+  readonly persona: string | null
+  readonly leaf: PlaceholderLeafLocation | null
+  readonly candidateMatrix: readonly BooleanPairCandidateEntry[]
+  readonly stop: DifferentialRoundStop | null
+  readonly kernelCustody?: unknown
+  readonly transcriptSummary: readonly Record<string, unknown>[]
+}): Record<string, unknown> {
+  const matrix = input.candidateMatrix
+  const hasServerErr = matrix.some(c => c.outcome === 'server_error')
+  const hasClientErr = matrix.some(c => c.outcome === 'client_error')
+  const allServerErr = matrix.length > 0 && matrix.every(c => c.outcome === 'server_error')
+  const allClientErr = matrix.length > 0 && matrix.every(c => c.outcome === 'client_error')
+  const missing = new Set<string>()
+  if (input.stop?.kind === 'exchange_failed') missing.add('differential_round_aborted')
+  if (hasServerErr) missing.add('arm_server_error')
+  if (hasClientErr) missing.add('arm_client_error')
+  missing.add('boolean_pair_style_unresolved')
+  const rejectedBy =
+    input.stop?.kind === 'exchange_failed'
+      ? 'differential_round_aborted'
+      : allServerErr
+        ? 'arm_server_error'
+        : allClientErr
+          ? 'arm_client_error'
+          : 'boolean_pair_style_unresolved'
+  const triedStyles = matrix.map(c => c.style).join(', ') || 'none'
+  const firstServerStatus = matrix
+    .map(c => c.trueStatus ?? c.falseStatus ?? c.baselineStatus)
+    .find(s => typeof s === 'number' && s >= 500)
+  const firstClientStatus = matrix
+    .map(c => c.trueStatus ?? c.falseStatus ?? c.baselineStatus)
+    .find(s => typeof s === 'number' && s >= 400 && s < 500)
+  const hint =
+    input.stop?.kind === 'exchange_failed'
+      ? differentialRoundStopDiagnostic(input.stop, input.rounds).hint
+      : allServerErr
+        ? `All candidate booleanStyle styles (${triedStyles}) returned HTTP ${firstServerStatus ?? 500} on an arm; ` +
+          'the host stopped each failing style immediately without retrying. Verify booleanBase is accepted by the ' +
+          'endpoint or pass an explicit booleanStyle matching the sink quoting context.'
+        : allClientErr
+          ? `All candidate booleanStyle styles (${triedStyles}) returned HTTP ${firstClientStatus ?? 400} on an arm; ` +
+            'the host advanced without retrying. Verify the request shape, booleanBase value, and explicit booleanStyle.'
+          : `Tried candidate booleanStyle styles (${triedStyles}) without observing 2xx baseline≈true≠false separation; ` +
+            'endpoint appears parameterized or requires an explicit booleanStyle / different booleanBase.'
+  return {
+    ok: false,
+    confirmed: false,
+    mode: 'boolean',
+    endpoint: input.endpoint,
+    controlIds: [],
+    variantIds: [],
+    claims: [],
+    ...(input.kernelCustody ? { kernelCustody: input.kernelCustody } : {}),
+    stats: {
+      reason: hint,
+      roundsRequested: input.rounds,
+      roundsCompleted: 0,
+      ...(input.differingParam ? { differingParam: input.differingParam } : {}),
+      ...(input.leaf
+        ? { placeholderPath: input.leaf.path, placeholderEmbedding: input.leaf.embedding }
+        : {}),
+    },
+    exchanges: { control: [], variant: [] },
+    rejectedBy,
+    missingEvidence: [...missing],
+    hint,
+    booleanPairResolution: {
+      style: null,
+      persona: input.persona,
+      personaSubstitutedFrom: null,
+      candidateMatrix: matrix,
+    } satisfies BooleanPairResolution,
+    transcriptSummary: [...input.transcriptSummary],
+  }
 }
 
 /** Why a differential stopped issuing rounds early (host-observed; never a worker claim). */
 export type DifferentialRoundStop =
   | { readonly kind: 'server_error'; readonly round: number; readonly status: number }
+  | { readonly kind: 'client_error'; readonly round: number; readonly status: number }
   | { readonly kind: 'exchange_failed'; readonly round: number; readonly error: string }
 
 /** `missingEvidence` token + actionable hint for an early-stopped differential (both arms keep their stamps). */
@@ -339,6 +671,13 @@ export function differentialRoundStopDiagnostic(
         'because a server-error arm never confirms and repeated 5xx responses trip the route breaker. Keep every ' +
         'arm a well-formed request: match booleanStyle (numeric / single_quote / double_quote) to how the field ' +
         'is embedded, keep booleanBase a value the endpoint accepts, and check the baseline arm returns 2xx alone.',
+    }
+  if (stop.kind === 'client_error')
+    return {
+      token: 'arm_client_error',
+      hint:
+        `An arm returned HTTP ${stop.status} in round ${stop.round} (${done}); the host stopped issuing rounds ` +
+        'because a 4xx arm cannot confirm a boolean differential. Check booleanStyle, booleanBase, and request shape.',
     }
   return {
     token: 'differential_round_aborted',
