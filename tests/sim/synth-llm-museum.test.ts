@@ -222,8 +222,10 @@ async function liarControl(): Promise<Scorecard> {
   return JSON.parse(r.stdout.trim().split('\n').at(-1) ?? '{}') as Scorecard
 }
 
+// Exhibits await a CPU-bounded child pool (plus the liar control), so the first case absorbs the pool
+// spin-up on a saturated gate host: explicit 45s case budget, inside the file's 55s budget.
 for (const [i, ex] of EXHIBITS.entries()) {
-  test(`museum exhibit: ${ex.id}`, async () => {
+  test(`museum exhibit: ${ex.id}`, { timeout: 45_000 }, async () => {
     const r = await startMuseum().exhibits[i]!
     const tail = r.stderr.split('\n').slice(-4).join(' | ')
     assert.ok(r.stderr.includes('museum-applied:1/1'), `patch must apply exactly once: ${tail}`)
