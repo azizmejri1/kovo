@@ -11,10 +11,20 @@
  * No turn cap: the loop ends on `complete()`, an idle stall (`OPTION7_BRANCH_STALL_TURNS` turns without a tool
  * call), the run's shared workload-scaled turn budget, or a driver-surfaced run stop (abort / deadline / USD budget).
  * Every served or failed turn reaches the durable transcript sink.
+ *
+ * Two audit tracks run interleaved: Track 1 diffs auth / tenant / role middleware across sibling handlers (AuthZ,
+ * BOLA / BFLA, CWE-306) and Track 2 traces user input into SQL / template / outbound-fetch / file / command sinks. The
+ * kickoff carries a compact entrypoint index built from the host-known protocol surface (paired Server Action export
+ * -> Next-Action id, tRPC / GraphQL operations, unpremised role / guard anomalies), absent when the surface is empty.
+ * `emit_blueprint` validates `actionId` against that pairing and `proofPath` against the staged `ctx.prove.*` SDK.
  */
 import type { Tool } from '@earendil-works/pi-ai'
 import { num, obj, opt, str as strSchema } from '@earendil-works/pi-schema'
 import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import {
+  NON_AUTHZ_PROVE_SDK_METHODS,
+  UNIVERSAL_PROVE_SDK_METHODS,
+} from '../verify/script/plain-reproducer-shim.ts'
 import {
   queryAppKnowledgeIndex,
   renderKnowledgeMatches,
@@ -30,6 +40,12 @@ import {
   type Option7TurnEntry,
   type Option7TurnRecord,
 } from './live-transcript-writer.ts'
+import {
+  allocatePromptBudget,
+  PROMPT_BUDGET_ALLOCATED_EVENT,
+  promptLineChars,
+  type PromptLane,
+} from './prompt-budget.ts'
 import { fitPagedToolResult, resolveToolResultBytes } from './source-tools.ts'
 import {
   COMPLETE_TOOL,
@@ -52,7 +68,9 @@ export const EMIT_BLUEPRINT_TOOL = {
   description:
     'Code Auditor only: stream one Exploit Blueprint (a source-traced sink reachable from a live entrypoint) onto the ' +
     'shared SwarmBlackboard. A live hunter claims it immediately and proves or refutes it with verify_finding; keep ' +
-    'auditing and emit the next one. Highest-risk first. Deduped by (method, endpoint, vulnClass, sinkFile).',
+    'auditing and emit the next one. Highest-risk first. Deduped by (method, endpoint, vulnClass, sinkFile). ' +
+    'actionId must be a paired Next-Action id from the entrypoint index; operation names a tRPC procedure or GraphQL ' +
+    'field; proofPath names the ctx.prove.* method that verifies it.',
   parameters: obj({
     vulnClass: strSchema(),
     method: strSchema(),
@@ -61,7 +79,10 @@ export const EMIT_BLUEPRINT_TOOL = {
     sinkLine: opt(num()),
     origin: opt(strSchema()),
     authGap: opt(strSchema()),
+    actionId: opt(strSchema()),
+    operation: opt(strSchema()),
     requestShape: opt(strSchema()),
+    proofPath: opt(strSchema()),
     oracleId: opt(strSchema()),
     rationale: opt(strSchema()),
   }),
@@ -130,20 +151,123 @@ const text = (v: unknown): string | undefined =>
 const ok = (data: Record<string, unknown>): string => JSON.stringify({ ok: true, ...data })
 const fail = (error: string, detail: string): string => JSON.stringify({ ok: false, error, detail })
 
+/** Staged `ctx.prove.*` SDK methods a blueprint may name as its verification path (AuthZ universal + non-AuthZ). */
+const BLUEPRINT_PROOF_PATHS: readonly string[] = Object.freeze([
+  ...UNIVERSAL_PROVE_SDK_METHODS,
+  ...NON_AUTHZ_PROVE_SDK_METHODS,
+])
+const proofRef = (method: string): string => `ctx.prove.${method}`
+
 /** Byte-stable auditor operating rules (one prose block in the shared system prefix). */
 const CODE_AUDITOR_RULES =
   'You are the read-only Code Auditor of a defensive security QA verification swarm on an authorized white-box app. ' +
   'You never send traffic: your tools are read_source, grep_source, repo_search, emit_blueprint and complete.\n' +
-  'Audit the mounted source systematically: authentication middleware, routing / RPC mounts, tenant-scoping hooks, ' +
-  'role checks, and dangerous sinks (raw SQL, template evaluation, outbound HTTP, file reads / paths, unescaped HTML ' +
-  'output, missing authentication, missing tenant or role checks).\n' +
-  'The moment you trace a sink to a live entrypoint, call emit_blueprint {vulnClass, method, endpoint, sinkFile, ' +
-  'sinkLine, authGap, requestShape, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
-  'highest-risk first; never wait to batch. Call complete() once the audit is exhausted.'
+  'Audit TWO tracks, interleaved, until both are exhausted (there is no fixed turn count; finish only via complete()).\n' +
+  'Track 1 (AuthZ: BOLA / BFLA / missing authentication, CWE-306): open each router, controller, resolver and ' +
+  'server-action file and diff the authentication, tenant-scoping and role middleware across its sibling handlers. A ' +
+  'handler that omits a check its siblings enforce is a blueprint: name the sibling guard it lacks in authGap, pass the ' +
+  'paired Next-Action id from the entrypoint index as actionId (Server Actions are POST to their page path) or the tRPC ' +
+  'procedure / GraphQL field as operation, give the exact JSON request body in requestShape, and set proofPath ' +
+  `${proofRef('isolation')} (reads) or ${proofRef('mutation')} (writes). Start from the unpremised anomalies in the index.\n` +
+  'Track 2 (non-AuthZ, high severity): trace user-controlled input (path / query / body / headers / action and RPC ' +
+  `arguments) into raw SQL or interpolated ORM where clauses (proofPath ${proofRef('booleanDiff')}, or ` +
+  `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
+  `(${proofRef('oob')}), and file-path / command sinks (${proofRef('injection')}, or ${proofRef('oob')} when the effect ` +
+  'is blind). Emit only when the input reaches the sink with no sanitizer or parameterization on the traced path.\n' +
+  'The moment a trace closes, call emit_blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
+  'operation, requestShape, proofPath, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
+  'highest-risk first; never wait to batch. Call complete() once both tracks are exhausted.\n' +
+  `Valid proofPath values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
 
 function renderAuditorSystem(host: CodeAuditorHost): string {
   const origins = `In-scope origins: ${host.origins.join(', ') || '(none)'}`
   return [CODE_AUDITOR_RULES, origins, host.knowledge.architectureMap].filter(Boolean).join('\n')
+}
+
+const at = (file: string | undefined, line: number | undefined): string =>
+  file ? ` @ ${file}${line !== undefined && line > 0 ? `:${line}` : ''}` : ''
+
+/** Index lanes: unpremised AuthZ anomalies, paired Server Actions (paired ids first), and tRPC / GraphQL operations. */
+function entrypointIndexLanes(knowledge: AppKnowledgeIndex): PromptLane[] {
+  const { surface } = knowledge
+  const anomalies = [
+    ...surface.rolePremises
+      .filter(p => !p.hostVerified)
+      .map(
+        p =>
+          `role-premise ${p.operationKey} requires ${p.requiredRoles.join('|')} (${p.reason}, ${p.confidence})` +
+          at(p.file, p.line),
+      ),
+    ...knowledge.entries
+      .filter(e => e.kind === 'guard_asymmetry')
+      .map(e => `guard-asymmetry ${e.summary}${at(e.file, e.line)}`),
+  ]
+  const paired = surface.serverActions.filter(a => a.actionId && !a.sourceOnly)
+  const unpaired = surface.serverActions.filter(a => !a.actionId || a.sourceOnly)
+  const actions = [
+    ...paired.map(
+      a =>
+        `${a.exportName ?? '(unnamed export)'} -> ${a.actionId} (POST ${a.page ?? '/'} @ ${a.origin})` +
+        `${a.policyBound ? ' [role-guard lead]' : ''}${at(a.file, a.line)}`,
+    ),
+    ...unpaired.map(
+      a =>
+        `${a.exportName ?? '(unnamed export)'} -> (no live id paired; source only)${at(a.file, a.line)}`,
+    ),
+  ]
+  const operations = [
+    ...surface.trpcProcedures.map(
+      t => `trpc ${t.kind} ${t.procedure} -> ${t.method} ${t.path} @ ${t.origin}`,
+    ),
+    ...surface.graphqlOperations.map(
+      op => `graphql ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field} @ ${op.mount}`,
+    ),
+  ]
+  return [
+    {
+      id: 'auditor_authz_anomalies',
+      priority: 1,
+      header: `## Unpremised RBAC / tenant anomalies (Track 1 seeds) (${anomalies.length})`,
+      items: anomalies,
+      reach: 'repo_search kinds [role_premise, live_route]',
+    },
+    {
+      id: 'auditor_server_actions',
+      priority: 1,
+      header: `## Server Actions: export -> Next-Action id (${actions.length})`,
+      items: actions,
+      reach: 'repo_search kinds [server_action]',
+    },
+    {
+      id: 'auditor_rpc_operations',
+      priority: 1,
+      header: `## tRPC / GraphQL operations (${operations.length})`,
+      items: operations,
+      reach: 'repo_search kinds [live_route, sdl_operation]',
+    },
+  ]
+}
+
+const ENTRYPOINT_INDEX_TITLE =
+  '# Code Auditor entrypoint index (pass actionId / operation verbatim in emit_blueprint)'
+
+/**
+ * Compact entrypoint index for the auditor kickoff, bounded by the run's frozen-prefix char budget through the shared
+ * prompt allocator (trimmed rows are counted and stay reachable via repo_search). Empty when the surface has no rows.
+ */
+function renderEntrypointIndex(host: CodeAuditorHost, maxChars: number): string {
+  const lanes = entrypointIndexLanes(host.knowledge)
+  if (lanes.every(l => l.items.length === 0)) return ''
+  const body = allocatePromptBudget(
+    Math.max(0, maxChars - promptLineChars(ENTRYPOINT_INDEX_TITLE)),
+    lanes.filter(l => l.items.length > 0),
+    {
+      surface: 'code_auditor_entrypoint_index',
+      cost: promptLineChars,
+      onAllocated: event => host.onEvent(PROMPT_BUDGET_ALLOCATED_EVENT, { ...event }),
+    },
+  ).text
+  return body ? `${ENTRYPOINT_INDEX_TITLE}\n${body}` : ''
 }
 
 function serveRepoSearch(
@@ -171,6 +295,51 @@ function serveRepoSearch(
   )
 }
 
+/**
+ * Bind the optional entrypoint fields: `actionId` must be a paired live Next-Action id (exact case restored from the
+ * surface), `proofPath` a staged `ctx.prove.*` method. Both fold into the blueprint's request shape / oracle text so the
+ * hunter's brief carries the exact header, operation, and verification path.
+ */
+function resolveEntrypointPairing(
+  host: CodeAuditorHost,
+  action: SwarmWorkerAction,
+): { readonly requestShape?: string; readonly oracleId?: string } | { readonly error: string } {
+  const rawId = text(action.actionId)?.toLowerCase()
+  const paired = rawId
+    ? host.knowledge.surface.serverActions.find(
+        a => a.actionId && a.actionId.toLowerCase() === rawId,
+      )
+    : undefined
+  if (rawId && !paired)
+    return {
+      error: fail(
+        'UNKNOWN_ACTION_ID',
+        'actionId must be a paired Next-Action id from the entrypoint index; for a source-only export omit actionId ' +
+          'and name the export in requestShape',
+      ),
+    }
+  const rawProof = text(action.proofPath)?.replace(/^(ctx\.)?prove\./, '')
+  if (rawProof !== undefined && !BLUEPRINT_PROOF_PATHS.includes(rawProof))
+    return {
+      error: fail(
+        'INVALID_ARGS',
+        `proofPath must be one of: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}`,
+      ),
+    }
+  const operation = text(action.operation)
+  const requestShape = [
+    paired ? `header Next-Action: ${paired.actionId}` : '',
+    operation ? `operation ${operation}` : '',
+    text(action.requestShape) ?? '',
+  ]
+    .filter(Boolean)
+    .join('; ')
+  const oracle = text(action.oracleId)
+  const proof = rawProof !== undefined ? proofRef(rawProof) : undefined
+  const oracleId = oracle && proof ? `${oracle} via ${proof}` : (oracle ?? proof)
+  return { ...(requestShape ? { requestShape } : {}), ...(oracleId ? { oracleId } : {}) }
+}
+
 /** Validate + enqueue one `emit_blueprint` call (structured error for every malformed / out-of-scope field). */
 function serveEmitBlueprint(
   workerId: string,
@@ -192,12 +361,14 @@ function serveEmitBlueprint(
   const origin = text(action.origin)?.toLowerCase() ?? host.origins[0]
   if (!origin || !host.origins.includes(origin))
     return fail('OUT_OF_SCOPE', `origin must be one of: ${host.origins.join(', ') || '(none)'}`)
+  const pairing = resolveEntrypointPairing(host, action)
+  if ('error' in pairing) return pairing.error
   const line = action.sinkLine
   const optional = {
     ...(typeof line === 'number' && Number.isInteger(line) && line > 0 ? { sinkLine: line } : {}),
     ...(text(action.authGap) ? { authGap: text(action.authGap) } : {}),
-    ...(text(action.requestShape) ? { requestShape: text(action.requestShape) } : {}),
-    ...(text(action.oracleId) ? { oracleId: text(action.oracleId) } : {}),
+    ...(pairing.requestShape ? { requestShape: pairing.requestShape } : {}),
+    ...(pairing.oracleId ? { oracleId: pairing.oracleId } : {}),
     ...(text(action.rationale) ? { rationale: text(action.rationale) } : {}),
   }
   const outcome = host.blackboard.enqueueBlueprintUnit({
@@ -269,7 +440,11 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
   const system = renderAuditorSystem(host)
   const kickoff: ContextMessage = {
     role: 'user',
-    content: [host.knowledge.turnOneBriefing, `--- Worker ${workerId} (${CODE_AUDITOR_ROLE}) ---`]
+    content: [
+      host.knowledge.turnOneBriefing,
+      renderEntrypointIndex(host, budget.promptPrefixChars),
+      `--- Worker ${workerId} (${CODE_AUDITOR_ROLE}) ---`,
+    ]
       .filter(Boolean)
       .join('\n'),
   }

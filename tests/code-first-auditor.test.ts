@@ -2,6 +2,8 @@
  * C25 streaming read-only Code Auditor: Exploit Blueprints stream onto the SwarmBlackboard as `bp/*` units that live
  * hunters claim while the auditor is still auditing (no fixed-turn barrier), black-box runs skip the auditor cleanly,
  * and the production engine (`runOption7V9Engine`) routes the auditor to the reasoning pool on a read-only surface.
+ * The direct loop suite pins the auditor's entrypoint index (paired Server Action ids, tRPC / GraphQL operations,
+ * unpremised anomalies) and two-track (AuthZ + non-AuthZ) blueprint emission with validated actionId / proofPath.
  * Hermetic (fake drivers / transport, temp repo), < 2s.
  */
 import { describe, it } from 'node:test'
@@ -9,11 +11,17 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import {
+  buildAppKnowledgeIndex,
+  type AppKnowledgeIndex,
+} from '../src/server/engine/app-knowledge-index.ts'
 import {
   CODE_AUDITOR_BLUEPRINTS_EMITTED,
   CODE_AUDITOR_TOOL_NAMES,
+  runCodeAuditorLoop,
+  type CodeAuditorHost,
   type CodeAuditorTurnDriver,
+  type CodeAuditorTurnRequest,
 } from '../src/server/engine/code-auditor-worker.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import {
@@ -28,10 +36,11 @@ import {
 } from '../src/server/engine/swarm-blackboard.ts'
 import { SWARM_MAX_BLUEPRINT_UNITS } from '../src/server/run-safety-budgets.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
-import type {
-  SwarmToolExecutor,
-  SwarmWorkerTurnDriver,
-  SwarmWorkerTurnRequest,
+import {
+  defaultSwarmContextBudget,
+  type SwarmToolExecutor,
+  type SwarmWorkerTurnDriver,
+  type SwarmWorkerTurnRequest,
 } from '../src/server/engine/swarm-worker.ts'
 
 const A = 'https://a.test'
@@ -338,5 +347,255 @@ describe('runOption7V9Engine Code Auditor wiring', () => {
     )
     assert.ok(!roles.includes('reasoning'))
     assert.equal(result.swarm?.codeAuditor, null)
+  })
+})
+
+describe('Code Auditor entrypoint index + two-track blueprints', () => {
+  const PAIRED_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678ab' // 42 hex chars
+  const base = buildAppKnowledgeIndex({ routes: ROUTES })
+  const whiteBoxKnowledge: AppKnowledgeIndex = {
+    ...base,
+    entries: [
+      ...base.entries,
+      {
+        id: 'asym:a1',
+        kind: 'guard_asymmetry',
+        method: 'DELETE',
+        pathTemplate: '/api/projects/:id',
+        file: 'src/projects/router.ts',
+        line: 41,
+        summary:
+          'high missing_tenant_check: DELETE /api/projects/:id lacks requireTenant (3/4 peers)',
+        tokens: [],
+      },
+    ],
+    surface: {
+      ...base.surface,
+      serverActions: [
+        {
+          actionId: PAIRED_ID,
+          origin: A,
+          exportName: 'archiveProject',
+          page: '/projects',
+          policyBound: true,
+        },
+        {
+          actionId: '',
+          origin: A,
+          exportName: 'renameProject',
+          policyBound: false,
+          sourceOnly: true,
+        },
+      ],
+      trpcProcedures: [
+        {
+          procedure: 'billing.refund',
+          kind: 'mutation',
+          origin: A,
+          method: 'POST',
+          path: '/api/trpc/billing.refund',
+        },
+      ],
+      graphqlOperations: [{ type: 'Mutation', field: 'deleteMember', mount: '/graphql' }],
+      rolePremises: [
+        {
+          source: 'policy_lead',
+          leadId: 'lead:1',
+          operationKey: 'POST /api/members/invite',
+          requiredRoles: ['admin'],
+          reason: 'privileged_sibling_divergence',
+          confidence: 'high',
+          hostVerified: false,
+          file: 'src/members/actions.ts',
+          line: 7,
+        },
+        {
+          source: 'policy_lead',
+          leadId: 'lead:2',
+          operationKey: 'POST /api/members/remove',
+          requiredRoles: ['owner'],
+          reason: 'role_defining_mutation',
+          confidence: 'high',
+          hostVerified: true,
+          file: 'src/members/actions.ts',
+          line: 19,
+        },
+      ],
+    },
+  }
+
+  function auditorHost(
+    knowledge: AppKnowledgeIndex,
+    blackboard: SwarmBlackboard,
+  ): CodeAuditorHost & {
+    events: Array<{ kind: string; detail: Readonly<Record<string, unknown>> }>
+  } {
+    const events: Array<{ kind: string; detail: Readonly<Record<string, unknown>> }> = []
+    return {
+      blackboard,
+      knowledge,
+      origins: [A],
+      signal: new AbortController().signal,
+      turnBudgetExhausted: () => false,
+      isRunStop: () => false,
+      onEvent: (kind, detail) => void events.push({ kind, detail }),
+      events,
+    }
+  }
+
+  async function runAuditor(knowledge: AppKnowledgeIndex, turns: CodeAuditorTurnDriver) {
+    const blackboard = new SwarmBlackboard()
+    const briefs: string[] = []
+    blackboard.onBlueprintUnit(u => briefs.push(u.brief ?? ''))
+    const host = auditorHost(knowledge, blackboard)
+    const requests: CodeAuditorTurnRequest[] = []
+    const results: string[] = []
+    const summary = await withTimeout(
+      runCodeAuditorLoop({
+        workerId: 'auditor-1',
+        driver: async req => {
+          requests.push(req)
+          return turns(req)
+        },
+        executeSource: async () => '{"ok":true}',
+        host,
+        onTurn: rec => {
+          for (const e of rec.entries)
+            results.push(String((e as { result?: unknown }).result ?? ''))
+        },
+        onDriverOutcome: () => undefined,
+        contextBudget: defaultSwarmContextBudget(),
+      }),
+      5_000,
+      'direct auditor loop',
+    )
+    return { summary, requests, briefs, results, events: host.events }
+  }
+
+  it('injects paired Server Action ids, RPC operations and unpremised anomalies; system prompt carries both tracks', async () => {
+    const { requests, events } = await runAuditor(whiteBoxKnowledge, async () => ({
+      actions: [{ tool: 'complete', reason: 'done' }],
+    }))
+    const req = requests[0]!
+    const kickoff = kickoffText(req)
+    assert.match(kickoff, /Code Auditor entrypoint index/)
+    assert.ok(
+      kickoff.includes(`archiveProject -> ${PAIRED_ID} (POST /projects @ ${A}) [role-guard lead]`),
+    )
+    assert.ok(kickoff.includes('renameProject -> (no live id paired; source only)'))
+    assert.ok(kickoff.includes('trpc mutation billing.refund -> POST /api/trpc/billing.refund'))
+    assert.ok(kickoff.includes('graphql mutation deleteMember @ /graphql'))
+    assert.ok(
+      kickoff.includes('role-premise POST /api/members/invite requires admin'),
+      'unverified premise is a seed',
+    )
+    assert.ok(
+      !kickoff.includes('role-premise POST /api/members/remove'),
+      'host-verified premises are not anomalies',
+    )
+    assert.ok(
+      kickoff.includes('guard-asymmetry high missing_tenant_check') &&
+        kickoff.includes('router.ts:41'),
+    )
+    assert.ok(
+      kickoff.indexOf(`archiveProject -> ${PAIRED_ID}`) < kickoff.indexOf('renameProject ->'),
+      'paired ids rank ahead of source-only exports',
+    )
+    assert.match(req.system, /Track 1 \(AuthZ/)
+    assert.match(req.system, /Track 2 \(non-AuthZ/)
+    for (const m of ['booleanDiff', 'injection', 'oob', 'isolation', 'mutation'])
+      assert.ok(req.system.includes(`ctx.prove.${m}`), `system names ctx.prove.${m}`)
+    assert.ok(
+      !/turn cap|at most \d+ turns/i.test(req.system),
+      'no hardcoded turn cap in the auditor prompt',
+    )
+    assert.ok(
+      events.some(
+        e =>
+          e.kind === 'swarm.prompt_budget.allocated' &&
+          e.detail.surface === 'code_auditor_entrypoint_index',
+      ),
+      'index allocation emits prompt-budget telemetry',
+    )
+  })
+
+  it('emits an AuthZ blueprint bound to the paired Next-Action id and a non-AuthZ blueprint with its ctx.prove path', async () => {
+    const { summary, briefs, results } = await runAuditor(whiteBoxKnowledge, async req =>
+      req.turn === 1
+        ? {
+            actions: [
+              {
+                tool: 'emit_blueprint',
+                vulnClass: 'bfla',
+                method: 'POST',
+                endpoint: '/projects',
+                sinkFile: 'src/projects/actions.ts',
+                sinkLine: 33,
+                authGap: 'archiveProject omits requireRole present on sibling actions',
+                actionId: PAIRED_ID.toUpperCase(),
+                requestShape: '[{"projectId":"<victim project id>"}]',
+                proofPath: 'ctx.prove.mutation',
+              },
+              {
+                tool: 'emit_blueprint',
+                vulnClass: 'sqli',
+                method: 'GET',
+                endpoint: '/api/reports/:id',
+                sinkFile: 'src/reports/repo.ts',
+                sinkLine: 12,
+                operation: 'reports.search',
+                requestShape: '{"sort":"<column>"}',
+                oracleId: 'sqli_boolean',
+                proofPath: 'booleanDiff',
+              },
+              {
+                tool: 'emit_blueprint',
+                vulnClass: 'bola',
+                method: 'POST',
+                endpoint: '/projects',
+                sinkFile: 'src/projects/other.ts',
+                actionId: 'f'.repeat(42),
+              },
+              {
+                tool: 'emit_blueprint',
+                vulnClass: 'ssrf',
+                method: 'POST',
+                endpoint: '/api/export',
+                sinkFile: 'src/export.ts',
+                proofPath: 'ctx.prove.notAMethod',
+              },
+            ],
+          }
+        : { actions: [{ tool: 'complete', reason: 'both tracks exhausted' }] },
+    )
+    assert.equal(summary.stopReason, 'complete')
+    assert.equal(summary.blueprintsEmitted, 2)
+    assert.equal(briefs.length, 2)
+    const [authz, sqli] = briefs as [string, string]
+    assert.ok(
+      authz.includes(`header Next-Action: ${PAIRED_ID}`),
+      'exact-case paired id restored from the surface',
+    )
+    assert.ok(authz.includes('[{"projectId":"<victim project id>"}]'))
+    assert.ok(authz.includes('Suggested oracle: ctx.prove.mutation'))
+    assert.match(authz, /Auth gap: archiveProject omits requireRole/)
+    assert.ok(sqli.includes('operation reports.search'))
+    assert.ok(sqli.includes('Suggested oracle: sqli_boolean via ctx.prove.booleanDiff'))
+    assert.ok(
+      results.some(r => r.includes('UNKNOWN_ACTION_ID')),
+      'an unpaired actionId is refused',
+    )
+    assert.ok(
+      results.some(r => r.includes('INVALID_ARGS') && r.includes('proofPath')),
+      'unknown proof path refused',
+    )
+  })
+
+  it('omits the entrypoint index cleanly when the surface is empty', async () => {
+    const { requests, summary } = await runAuditor(base, async () => ({
+      actions: [{ tool: 'complete', reason: 'done' }],
+    }))
+    assert.equal(summary.stopReason, 'complete')
+    assert.ok(!kickoffText(requests[0]!).includes('Code Auditor entrypoint index'))
   })
 })
