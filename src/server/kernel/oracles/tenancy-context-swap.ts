@@ -4,10 +4,15 @@
  */
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
-import { isHttp2xx } from '../fact-graph/predicates.ts'
+import { hasPublicAccessVeto, isHttp2xx } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
-import { ID_KEY_RE, TENANT_MARKER_RE, dataPayloadContainsCanary, hasOwnId, rawResponseContainsCanary } from './tenancy-secondary-fk.ts'
-import { PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, normStr, oracleFactId, type OracleExchangeLike } from './tenancy-visibility.ts'
+import {
+  ID_KEY_RE, TENANT_MARKER_RE, dataPayloadContainsCanary, findObjectById, hasOwnId, isValidBaselineObjectId, rawResponseContainsCanary,
+  stripErrorSubtrees, targetsExactObject,
+} from './tenancy-secondary-fk.ts'
+import {
+  PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, normStr, oracleFactId, requestContainsLiteral, type OracleExchangeLike,
+} from './tenancy-visibility.ts'
 
 /** Response data leaf: parsed JSON, else the clean first Flight data row of a `text/x-component` body (error/redirect frames: none). */
 export const responseLeaf = (f: FactExchange): unknown =>
@@ -20,20 +25,23 @@ export function subtreeContainsCanary(node: unknown, canary: string, depth = 0):
   if (typeof node !== 'object') return false
   return Object.values(node as Record<string, unknown>).some(v => subtreeContainsCanary(v, canary, depth + 1))
 }
-export function innermostCanaryObjectId(node: unknown, canary: string, d = 0): string | null {
+interface CanaryObject { readonly rec: Record<string, unknown>; readonly id: string }
+/** Innermost JSON object whose own subtree holds `canary`, with its own scalar id (the walk `innermostCanaryObjectId` binds). */
+function innermostCanaryObject(node: unknown, canary: string, d = 0): CanaryObject | null {
   if (d > 8 || !node || typeof node !== 'object' || !subtreeContainsCanary(node, canary, d)) return null
-  if (Array.isArray(node)) { for (const x of node) { const h = innermostCanaryObjectId(x, canary, d + 1); if (h) return h } return null }
+  if (Array.isArray(node)) { for (const x of node) { const h = innermostCanaryObject(x, canary, d + 1); if (h) return h } return null }
   const rec = node as Record<string, unknown>
   for (const v of Object.values(rec)) {
-    if (v && typeof v === 'object' && subtreeContainsCanary(v, canary, d + 1)) { const h = innermostCanaryObjectId(v, canary, d + 1); if (h) return h }
+    if (v && typeof v === 'object' && subtreeContainsCanary(v, canary, d + 1)) { const h = innermostCanaryObject(v, canary, d + 1); if (h) return h }
   }
   for (const [k, v] of Object.entries(rec)) {
     if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number')) {
-      const s = String(v).trim(); if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) return s
+      const s = String(v).trim(); if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) return { rec, id: s }
     }
   }
   return null
 }
+export const innermostCanaryObjectId = (node: unknown, canary: string): string | null => innermostCanaryObject(node, canary)?.id ?? null
 export function objectBoundCanary(node: unknown, id: string, canary: string, d = 0): boolean {
   if (d > 8 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(x => objectBoundCanary(x, id, canary, d + 1))
@@ -122,4 +130,64 @@ export function tenantContextSwap(w: TenantContextSwapInput): string | null {
     if (isDeniedOrNotFoundFact(xf)) denied = true
   }
   return denied ? 'ok' : 'tenant_context_anon_not_denied'
+}
+
+/** Entity foreign-key field (`surveyId` / `survey_id`), snake-cased; never the object's own id key. */
+const ENTITY_FK_KEY_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*_id$/
+/** Principal / actor / scope identity FK stems: never a parent container (tenant keys come from `TENANT_MARKER_RE`). */
+const PRINCIPAL_FK_STEM_RE =
+  /^(?:user|owner|creator|author|actor|account|person|profile|contact|assignee|reporter|sender|recipient|customer|client|(?:created|updated|deleted)_by)(?:_|$)/
+const SCOPE_FK_STEM_RE = /^(?:team|project|environment|env|company|group|org)(?:_|$)/
+const snakeFkKey = (k: string): string => k.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/-/g, '_').toLowerCase()
+
+/**
+ * Victim ownership of parent id `v`: a victim-tenant 2xx exchange before the probe returned the parent entity itself (own id), or the
+ * victim before-read targeted it exactly; no attacker / anonymous / third-tenant 2xx exchange ever returned it, and no non-victim
+ * request carried it at or before the first victim proof (attacker-minted / shared / public ids fail closed).
+ */
+function victimOwnsParent(
+  graph: EvidenceFactGraph, pool: readonly OracleExchangeLike[], anchor: OracleExchangeLike, af: FactExchange, pf: FactExchange,
+  probeSeq: number, v: string, victimT: string,
+): boolean {
+  const isVictim = (x: OracleExchangeLike): boolean => !isAnonExchange(x) && normStr(x.actorTenant) === victimT
+  let proofSeq = typeof anchor.seq === 'number' && targetsExactObject(anchor, v, af, true) ? anchor.seq : Number.POSITIVE_INFINITY
+  for (const x of pool) {
+    const xf = graph.exchangesById.get(oracleFactId(x))
+    if (!xf || xf.exchangeId === pf.exchangeId || typeof x.seq !== 'number') continue
+    const ok2xx = isHttp2xx(xf.status) && xf.semanticOutcome === 'ok' && !xf.hasTypedDenialError
+    if (!isVictim(x)) {
+      if (isHttp2xx(xf.status) && (dataPayloadContainsCanary(x, xf, v) || rawResponseContainsCanary(x, v))) return false
+    } else if (ok2xx && x.seq < probeSeq && findObjectById(stripErrorSubtrees(responseLeaf(xf)), v)) proofSeq = Math.min(proofSeq, x.seq)
+  }
+  if (!(proofSeq < probeSeq)) return false
+  return !pool.some(x => {
+    const xf = graph.exchangesById.get(oracleFactId(x))
+    return !!xf && xf.exchangeId !== pf.exchangeId && !isVictim(x) && typeof x.seq === 'number' && x.seq <= proofSeq && requestContainsLiteral(xf, v)
+  })
+}
+
+/**
+ * `delete` mode only (parent-container cascade, e.g. reset/delete of the survey owning the victim's canary response): the
+ * victim-owned parent-entity FK the probe targets exactly. Candidates are ONLY own scalar `*_id` fields of the exact innermost canary
+ * object (never siblings, wrappers, principal / tenant ids, or the object id itself); each must be a valid concrete id, be matched by
+ * the strict probe target check, be victim-owned, and clear the public-access veto. Every other delete check stays mandatory.
+ */
+export function deleteParentFk(
+  input: { readonly mode: string; readonly victimCanary: string; readonly probeExchange: OracleExchangeLike },
+  graph: EvidenceFactGraph, pool: readonly OracleExchangeLike[], anchor: OracleExchangeLike, victimId: string, victimT: string,
+): string | null {
+  const probe = input.probeExchange
+  const pf = graph.exchangesById.get(oracleFactId(probe)), af = graph.exchangesById.get(oracleFactId(anchor))
+  if (input.mode !== 'delete' || !pf || !af || typeof probe.seq !== 'number') return null
+  const obj = innermostCanaryObject(stripErrorSubtrees(responseLeaf(af)), input.victimCanary)
+  if (!obj || obj.id !== victimId) return null
+  for (const [k, v] of Object.entries(obj.rec)) {
+    const sk = snakeFkKey(k), stem = sk.slice(0, -3)
+    if (typeof v !== 'string' || !ENTITY_FK_KEY_RE.test(sk) || ID_KEY_RE.test(sk.replace(/_/g, ''))) continue
+    if (TENANT_MARKER_RE.test(sk) || TENANT_MARKER_RE.test(stem) || PRINCIPAL_FK_STEM_RE.test(stem) || SCOPE_FK_STEM_RE.test(stem)) continue
+    if (v === victimId || v.includes(input.victimCanary) || !isValidBaselineObjectId(v) || PUBLIC_TENANTS.has(v.toLowerCase())) continue
+    if (!targetsExactObject(probe, v, pf, true) || !victimOwnsParent(graph, pool, anchor, af, pf, probe.seq, v, victimT)) continue
+    if (hasPublicAccessVeto(graph, { probeExchangeId: pf.exchangeId, targetObjectId: v }).ok) return v
+  }
+  return null
 }

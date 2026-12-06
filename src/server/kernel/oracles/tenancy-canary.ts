@@ -1,4 +1,4 @@
-/** V10-P2 Cross-Tenant Canary-Taint Oracle (`tenancy-canary`): pure fail-closed cross-tenant proof verifier. */
+/** V10-P2 cross-tenant canary-taint oracle: pure fail-closed proof verifier. */
 import {
   canonicalArgShape, graphqlCollectionSelectionMatches, type ProtocolTransport,
 } from '../../protocol/operation-ir.ts'
@@ -23,7 +23,7 @@ import { evaluateBoundaryWitness } from './boundary-witness.ts'
 import { assessPeerIsolation, assessPeerTier, assessUnauthClaim, assessUnauthPrivateWitness } from './tenancy-peer-unauth.ts'
 import { walkJsonLeaves } from '../wire-leaves.ts'
 import {
-  innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap,
+  deleteParentFk, innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap,
 } from './tenancy-context-swap.ts'
 
 export type TenancyCanaryMode = 'read' | 'write' | 'delete' | 'secondary_fk_write'
@@ -144,7 +144,7 @@ export function isCanonicalUnfilteredReadSingle(
   if (sels === null || sels.some(v => forbiddenTokens.some(tok => tok.length > 0 && (v === tok || boundedContains(v, tok))))) return false
   return !hasNarrowingArgs(fact.args)
 }
-/** Protocol-agnostic IR check that victim setup & attacker baseline are canonical, unfiltered, shape-matched collection reads. */
+/** IR check: victim setup & attacker baseline are canonical, unfiltered, shape-matched collection reads. */
 export function isCanonicalUnfilteredCollectionRead(opts: {
   readonly victimEx: TenancyCanaryExchange; readonly victimFact: FactExchange
   readonly attackerEx: TenancyCanaryExchange; readonly attackerFact: FactExchange
@@ -393,7 +393,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     anchorSeq: anchorFact.seq }) : null
   const seedCollection = mode === 'read' && !peer && !unauth && (!isBaseline || swap === 'ok')
     && isSeedCollectionProbe(probe, probeFact, victimId, input.victimCanary, gqlPartial)
-  if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true)) {
+  if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true) && !deleteParentFk(input, graph, pending, anchor, victimId, victimTenant)) {
     return fail(swap && swap !== 'ok' ? swap : 'probe_target_object_mismatch', 'probe target mismatch', evRefl)
   }
   if ((seedCollection || unauth) && isShareOrGrantFact(probeFact, false, true, victimId, team)) {
@@ -406,7 +406,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     for (const ex of attPool) {
       const ek = oracleFactId(ex); if (seen.has(ek) || ek === probeKey) continue; seen.add(ek)
       const ef = graph.exchangesById.get(ek); if (!ef || sameConcreteTarget(ef, probeFact)) continue
-      // BH4-04: a post-probe crawl never retroactively vetoes, except the probe's REST parent collection (a read cannot add to it).
+      // BH4-04: post-probe crawls never veto, except the probe's REST parent collection.
       if (ex.seq! > probe.seq! && !(ef.transport === 'rest' && ef.pathTemplate === probeFact.pathTemplate.replace(/\/[^/]+\/?$/, ''))) continue
       if (!isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant && ef.isReadOperation && isHttp2xx(ef.status)
         && (rawResponseContainsCanary(ex, victimId) || dataPayloadContainsCanary(ex, ef, victimId))) {
