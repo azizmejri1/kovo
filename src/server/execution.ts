@@ -832,7 +832,8 @@ export class Execution extends ExecutionScheduling {
   private runComposeDeps(
     run: Run, profiles: readonly ResolvedModelProfile[], signal: AbortSignal): Parameters<AppRuntime['composeRun']>[0] {
     return {
-      storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend,
+      storage: this.storage, broker: this.broker, browser: this.browser,
+      personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend,
       maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o),
       ...(this.turnTimeouts ? { turnTimeouts: this.turnTimeouts } : {}),
       claimLiveAssignment: a => {

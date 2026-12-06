@@ -1,5 +1,6 @@
 import type { Store } from '../../../store.ts'
 import type { CapabilityTier, CodeLocation, ParamLocation } from '../../../../domain.ts'
+import type { CapturedWireVaultPort } from '../../../core/ports/run-graph.ts'
 import type {
   BrokerExchangeResult,
   Grant,
@@ -32,6 +33,8 @@ export interface Phase0ReconParams {
   broker: RequestBroker
   browser?: ScopedBrowser
   canaryBroker?: CanaryBroker
+  /** C24 Pass 1: run's Plane-1 lossless wire capture store (populated live by WireTap + AutorizeHarvester). */
+  capturedWireVault?: CapturedWireVaultPort
   grant: Grant
   signal: AbortSignal
   assignmentId?: string

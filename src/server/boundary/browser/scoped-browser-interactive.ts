@@ -27,6 +27,21 @@ interface InteractiveCandidate {
   href: string
 }
 
+/** Expected Playwright closed/detached errors during interactive DOM scans (navigation race or page teardown). */
+const EXPECTED_PLAYWRIGHT_CLOSED_RE =
+  /(?:target page, context or browser has been closed|execution context was destroyed|frame was detached|target closed|browser has been closed|page closed|cannot find context with specified id)/i
+
+function handleInteractiveScanError(
+  stage: 'collect_candidates' | 'collect_forms',
+  err: unknown,
+  onDiagnostic?: (stage: string, detail: string) => void,
+): [] {
+  const message = err instanceof Error ? err.message : String(err)
+  if (!EXPECTED_PLAYWRIGHT_CLOSED_RE.test(message)) throw err
+  onDiagnostic?.(stage, message)
+  return []
+}
+
 /**
  * Collect non-destructive SPA navigation affordances (tabs, drawers, pagination, filters, modals).
  * Form submits and destructive controls are excluded in read-only mode. With `readOnly: false` (pass 1 of
@@ -36,6 +51,7 @@ interface InteractiveCandidate {
 async function collectInteractiveCandidates(
   page: PlaywrightPage,
   readOnly: boolean,
+  onDiagnostic?: (stage: string, detail: string) => void,
 ): Promise<InteractiveCandidate[]> {
   try {
     const scanned = await page.evaluate((readOnly: boolean) => {
@@ -138,8 +154,8 @@ async function collectInteractiveCandidates(
     return scanned.filter(
       c => !isSessionDestructiveText(c.text) && !isSessionDestructiveText(c.href),
     )
-  } catch {
-    return []
+  } catch (err) {
+    return handleInteractiveScanError('collect_candidates', err, onDiagnostic)
   }
 }
 
@@ -155,7 +171,10 @@ interface HarvestFormCandidate {
  * Pass 2 candidates: visible forms (including forms inside open dialogs / drawers) that carry no password field, no
  * file-upload requirement, and no session-destructive or destructive wording in their action, labels or buttons.
  */
-async function collectHarvestForms(page: PlaywrightPage): Promise<HarvestFormCandidate[]> {
+async function collectHarvestForms(
+  page: PlaywrightPage,
+  onDiagnostic?: (stage: string, detail: string) => void,
+): Promise<HarvestFormCandidate[]> {
   try {
     const scanned = await page.evaluate(() => {
       const destructive =
@@ -196,8 +215,8 @@ async function collectHarvestForms(page: PlaywrightPage): Promise<HarvestFormCan
       return out
     })
     return scanned.filter(form => !isSessionDestructiveText(form.words))
-  } catch {
-    return []
+  } catch (err) {
+    return handleInteractiveScanError('collect_forms', err, onDiagnostic)
   }
 }
 
@@ -283,6 +302,8 @@ export interface InteractiveTraversalOptions {
   maxFormSubmits?: number
   /** Per-origin form fingerprints already submitted (at most one submit per fingerprint). */
   submittedFormFingerprints?: Set<string>
+  /** Structured diagnostic sink for expected Playwright closed/detached races during DOM scans. */
+  onDiagnostic?: (stage: string, detail: string) => void
 }
 
 export async function traverseInteractive(
@@ -290,7 +311,7 @@ export async function traverseInteractive(
   opts: InteractiveTraversalOptions,
 ): Promise<BrowserInteractiveTraversalSummary> {
   const readOnly = opts.readOnlyMode
-  const candidates = await collectInteractiveCandidates(page, readOnly)
+  const candidates = await collectInteractiveCandidates(page, readOnly, opts.onDiagnostic)
   let clicked = 0
   let skipped = 0
   const visitedUrls: string[] = []
@@ -325,7 +346,7 @@ export async function traverseInteractive(
   const formBudget = Math.max(0, opts.maxFormSubmits ?? 0)
   if (harvestMode === 'safe_interactive' && !readOnly && formBudget > 0) {
     const submitted = opts.submittedFormFingerprints ?? new Set<string>()
-    for (const form of await collectHarvestForms(page)) {
+    for (const form of await collectHarvestForms(page, opts.onDiagnostic)) {
       if (formsSubmitted >= formBudget) break
       if (submitted.has(form.fingerprint)) continue
       submitted.add(form.fingerprint)

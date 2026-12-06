@@ -8,7 +8,7 @@ import { resolveEntitySlots } from '../protocol/entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../protocol/operation-ir.ts'
 import { compileVariant, decodeTemplate, type CompileVariantResult } from '../protocol/request-compiler.ts'
 import type { MatrixSweepHttpResponse, MatrixSweepIdSlot, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
-import { getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape } from './next-action-hydrate.ts'
+import { getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
@@ -336,7 +336,7 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
       const name = a.exportName?.trim() ?? '', id = a.actionId.trim(); if (!name || !id) continue
       const repoShape = shapeByName.get(name.toLowerCase())
       if (!(repoShape ? repoShape.isMutating : isMutatingActionName(name))) continue
-      const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
+      const effectiveShape = repoShape; if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
       const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' })
       if (!hydrated.secondaryFkField || !hydrated.victimFkId) continue
       const fkEntry = resolveSecondaryFkValue(hydrated.secondaryFkField, victimEntries)

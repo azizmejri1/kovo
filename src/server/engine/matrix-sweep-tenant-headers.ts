@@ -13,6 +13,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative } from 'node:path'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
+import { resolveTenantHeaderSwapSlotBudget, TENANT_HEADER_SWAP_SLOT_BUDGET } from '../run-safety-budgets.ts'
 import type { MatrixSweepPersona, MatrixSweepSlot } from './matrix-sweep.ts'
 import { isTrpcPath, materializeMultiParamPath } from './matrix-sweep-protocol-slots.ts'
 import {
@@ -32,7 +33,7 @@ export interface PlanTenantHeaderSwapInput {
   readonly victimEntries?: readonly PersonaObjectEntry[]; readonly maxSlots?: number
 }
 
-export const MAX_TENANT_HEADER_SLOTS = 12
+export const MAX_TENANT_HEADER_SLOTS = TENANT_HEADER_SWAP_SLOT_BUDGET.floor
 
 const SCAN_ROOTS: readonly string[] = ['src', 'packages', 'apps']
 const SKIP_DIRS: ReadonlySet<string> = new Set([
@@ -232,19 +233,6 @@ function candidatePriority(cand: CandidateRoute, headerName: string, hintRoutes:
   return 5
 }
 
-export function harvestExemplarTenantHeaders(
-  ledger: PersonaObjectLedger | null | undefined, exemplars: readonly WireExemplar[],
-): void {
-  if (!ledger || exemplars.length === 0) return
-  for (const ex of exemplars) {
-    const withHdrs = ex as WireExemplar & { readonly requestHeaders?: Readonly<Record<string, string>> }
-    if (withHdrs.requestHeaders) ledger.recordObservedTenantHeaders(ex.personaLabel, withHdrs.requestHeaders, { source: 'wire_exemplar' })
-    if (ex.protocolHeaders && typeof ex.protocolHeaders === 'object') {
-      ledger.recordObservedTenantHeaders(ex.personaLabel, ex.protocolHeaders as Readonly<Record<string, unknown>>, { source: 'wire_exemplar' })
-    }
-  }
-}
-
 export function buildTenantHeaderBaselineHeaders(
   wireHeaders: Readonly<Record<string, string>>, swap: TenantHeaderSwapMeta,
 ): Record<string, string> {
@@ -258,8 +246,6 @@ export function planTenantHeaderSwapSlots(input: PlanTenantHeaderSwapInput): Mat
   const { victimOwner, attackerOwner } = input
   if (!victimOwner || !attackerOwner || victimOwner.anonymous || attackerOwner.anonymous) return []
   if (normTenant(victimOwner.tenant) === normTenant(attackerOwner.tenant)) return []
-  const cap = Math.max(0, Math.min(MAX_TENANT_HEADER_SLOTS, Math.floor(input.maxSlots ?? MAX_TENANT_HEADER_SLOTS)))
-  if (cap === 0) return []
 
   const statics = resolveStaticTenantHeaderSurface(input)
   const staticNames = new Set(statics.headers)
@@ -279,6 +265,8 @@ export function planTenantHeaderSwapSlots(input: PlanTenantHeaderSwapInput): Mat
   const victimEntries = input.victimEntries ?? (input.ledger?.list().filter(e => normTenant(e.tenant) === normTenant(victimOwner.tenant)) ?? [])
   const candidates = collectCandidateRoutes(input.routes ?? [], input.exemplars ?? [], victimEntries)
   if (candidates.length === 0) return []
+  const cap = resolveTenantHeaderSwapSlotBudget(candidates.length, input.maxSlots)
+  if (cap === 0) return []
 
   const slots: MatrixSweepSlot[] = [], seen = new Set<string>()
   for (const pair of pairs) {

@@ -15,13 +15,20 @@ import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from
 import type { ExecutableLeadInput } from './engine-types.ts'
 import { buildMatrixSweepTopology, executeMatrixSweep, formatMatrixSweepSummary, personasFromGridPrincipals, rankOfRole, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepPersona, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
 import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
-import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, buildRbacRolePremise, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, rbacRoleEvidence, openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, type FloorProofPlan, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
+import {
+  buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmIntraReadAnomalies,
+  confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, buildRbacRolePremise, extractInputSchemaMetaFromFile,
+  extractRouteHintsFromObligationFile, hasFieldKey, isIntraReadAnomaly, isOrgDeleteLead, isOrgDeleteName,
+  isOrgDeleteSlot, isSafeWrapKey, NOOP_CONFIRM_LEDGER, rbacRoleEvidence, recordUnattemptedAnomalies,
+  openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm,
+  type FloorProofPlan, unwrapRbacAnomalyBody, withoutBodyOnBodyless, writeCanaryBody, writeReadbackCandidates,
+  type RbacConfirmTarget,
+} from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 export { enrichMatrixSweepRoutes, type EnrichMatrixSweepRoutesInput } from './matrix-sweep-route-enrichment.ts'
 import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
 import { resolveTrpcMountPrefix, trpcWirePath } from './trpc-mount-prefix.ts'
-import { confirmIntraTenantPrivilegedReads as confirmReads, hasFieldKey, isIntraReadAnomaly, NOOP_CONFIRM_LEDGER, recordUnattemptedAnomalies, withoutBodyOnBodyless } from './matrix-sweep-intra-read-confirm.ts'
-import { attachDiscoveredServerActions, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, inferPagePathFromChunkUrl, isMutatingActionName, mergeServerActions, nextChunkTruncationSink, planNextChunkFetches, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type NextChunkTruncationSink, type ServerActionParamShape } from './next-action-hydrate.ts'
+import { extractServerActionParamShapesFromRepo, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, isMutatingActionName, mergeServerActions, nextChunkTruncationSink, resolveNextActionPagePath, type NextChunkTruncationSink, type ServerActionParamShape } from './next-action-hydrate.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import { parsePersonaIdentity, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -131,8 +138,6 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
     const first = await runSeedReq(spec.origin, 'POST', spec.path, spec.body, { limit: pass1Limit })
     if (!first.ok && spec.connectionRetryBody && first.bodyText && GQL_CONNECTION_RETRY_RE.test(first.bodyText)) await runSeedReq(spec.origin, 'POST', spec.path, spec.connectionRetryBody, { limit: pass1Limit })
   }
-  const nextHtmlPages: Array<{ origin: string; pagePath: string; html: string }> = []
-  const recordHtmlPage = (origin: string, pagePath: string, bodyText?: string): void => { if (bodyText?.includes('/_next/static/chunks/')) nextHtmlPages.push({ origin, pagePath, html: bodyText }) }
   const sameOriginRedirectPath = (origin: string, hdrs?: Readonly<Record<string, string>>): string | null => {
     const loc = hdrs ? Object.entries(hdrs).find(([k]) => k.toLowerCase() === 'location')?.[1]?.trim() : undefined
     if (!loc || /(?:^|\/)(?:login|signin|sign-in|signup|sign-up|logout|auth\/|api\/auth)/i.test(loc)) return null
@@ -143,12 +148,12 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
     for (const origin of allowed) {
       if (!canContinue()) break; const rootKey = `${origin} /`; if (seen.has(rootKey)) continue; seen.add(rootKey)
       const rootRes = await runSeedReq(origin, 'GET', '/', undefined, { accept: 'text/html,application/json' })
-      let landedPath = '/'
-      if (rootRes.finalUrl) { try { const u = new URL(rootRes.finalUrl); if (u.origin.toLowerCase() === origin && u.pathname) landedPath = u.pathname } catch { /* ignore */ } }
-      recordHtmlPage(origin, landedPath, rootRes.bodyText)
       if (rootRes.status && rootRes.status >= 300 && rootRes.status < 400 && canContinue()) {
         const redir = sameOriginRedirectPath(origin, rootRes.headers), redirClean = redir?.split('?')[0] ?? ''
-        if (redir && !seen.has(`${origin} ${redirClean}`)) { seen.add(`${origin} ${redirClean}`); recordHtmlPage(origin, redirClean || '/', (await runSeedReq(origin, 'GET', redir, undefined, { accept: 'text/html,application/json' })).bodyText) }
+        if (redir && !seen.has(`${origin} ${redirClean}`)) {
+          seen.add(`${origin} ${redirClean}`)
+          await runSeedReq(origin, 'GET', redir, undefined, { accept: 'text/html,application/json' })
+        }
       }
     }
     let victimEntries = input.personaLedger.list().filter(e => normTenant(e.tenant) === victimOwner.tenant)
@@ -163,24 +168,8 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
       const key = `${nested.origin} ${mat}`; if (!seen.has(key) && !alreadySeeded.has(key)) { seen.add(key); await runSeedReq(nested.origin, 'GET', mat) }
     }
   }
-  const discoveredServerActions: RuntimeServerAction[] = []
-  if (nextHtmlPages.length > 0 && canContinue()) {
-    for (const { page, chunkPath } of planNextChunkFetches(nextHtmlPages, input.onTruncate)) {
-      if (!canContinue() || input.hostBreaker?.check(page.origin).quarantined) break; attempted += 1
-      try {
-        const send = () => input.transport({ origin: page.origin, method: 'GET', path: chunkPath, headers: { accept: 'application/javascript,text/javascript,*/*' }, principalId: victimOwner.id })
-        const res = input.hostBreaker ? await sendThroughHostBreaker(input.hostBreaker, page.origin, { aborted: () => Boolean(input.signal?.aborted), emitQuarantined: () => undefined }, send) : await send()
-        if (res.status >= 200 && res.status < 300 && res.bodyText) {
-          const inferredPage = inferPagePathFromChunkUrl(chunkPath) ?? page.pagePath
-          for (const ref of extractServerActionRefsFromJs(res.bodyText)) discoveredServerActions.push({ origin: page.origin, actionId: ref.actionId, exportName: ref.actionName, pagePath: inferredPage })
-        }
-      } catch { /* advisory */ }
-    }
-  }
-  const mergedDiscovered = mergeServerActions(discoveredServerActions)
-  if (mergedDiscovered.length > 0) attachDiscoveredServerActions(input.routes, mergedDiscovered)
   for (const cand of candidates.filter(c => c.prio >= 3)) { if (!canContinue()) break; await runSeedReq(cand.origin, 'GET', cand.path) }
-  return { victimOwnerId: victimOwner.id, attempted, succeeded, ...(mergedDiscovered.length > 0 ? { discoveredServerActions: mergedDiscovered } : {}) }
+  return { victimOwnerId: victimOwner.id, attempted, succeeded }
 }
 function extractCanaryObject(node: unknown, canary: string, depth = 0): { id: string; obj: Record<string, unknown> } | null {
   if (depth > 8 || !node || typeof node !== 'object') return null
@@ -448,20 +437,6 @@ async function confirmCrossTenantReads(
     return { recorded, unencodable } }, r => (r.unencodable && r.recorded === 0 ? `victim id could not be re-encoded into the ${cand.transport ?? 'rest'} request; no attempt recorded` : null))
   }
 }
-async function discoverBenignPatchReadbacks(
-  rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, actor: ActorProfile, targetField: string, wrapKey?: string,
-): Promise<Array<{ path: string; method: string; body?: string; initialValue: unknown }>> {
-  const paths = [...new Set(deps.routes.filter(r => r.origin.toLowerCase() === origin.toLowerCase() && r.method.toUpperCase() === 'PATCH' && PROFILE_PATH_RE.test(r.pathTemplate) && !SEED_PARAM_SEG_RE.test(r.pathTemplate) && !/\/(?:role|promote)\b/i.test(r.pathTemplate)).map(r => r.pathTemplate))]
-  const benign: Record<string, unknown> = { displayName: 'kovo_qa_readback', display_name: 'kovo_qa_readback' }
-  const safeWrap = isSafeWrapKey(wrapKey) ? wrapKey : 'membership'
-  const body = JSON.stringify({ [safeWrap]: benign, ...benign })
-  for (const p of paths.slice(0, 3)) {
-    const sent = await rec.send({ origin, method: 'PATCH', path: p, headers: { accept: 'application/json', 'content-type': 'application/json' }, body, principalId: actor.id })
-    const hit = sent && sent.ex.status >= 200 && sent.ex.status < 300 ? hasFieldKey(sent.ex.responseJson, targetField) : { found: false }
-    if (hit.found) return [{ method: 'PATCH', path: p, body, initialValue: hit.value }]
-  }
-  return []
-}
 const NEXT_ACTION_REASON_FK_RE = /secondaryFkField=([A-Za-z_][A-Za-z0-9_-]*)/, NEXT_ACTION_REASON_ID_RE = /victimFkId=([^\s,)]+)/, NEXT_ACTION_REASON_NAME_RE = /Server Action ([A-Za-z_$][\w$]*)/
 const pluralizeSimple = (s: string): string => (s.endsWith('y') && s.length > 2 ? `${s.slice(0, -1)}ies` : s.endsWith('s') ? s : `${s}s`)
 function extractDirectArrayBaselineIds(node: unknown, depth = 0, out: string[] = []): string[] {
@@ -552,7 +527,7 @@ async function confirmCrossTenantWrites(
     if (a.slot.request.transport === 'next-action') {
       const actionId = Object.entries(a.headers).find(([k]) => k.toLowerCase() === 'next-action')?.[1]?.trim() ?? '', fkField = NEXT_ACTION_REASON_FK_RE.exec(a.slot.reason)?.[1] ?? a.slot.request.mutationFields?.[0], fkVal = NEXT_ACTION_REASON_ID_RE.exec(a.slot.reason)?.[1], actionName = NEXT_ACTION_REASON_NAME_RE.exec(a.slot.reason)?.[1] ?? ''
       if (actionId && fkField) {
-        const shape = (actionName ? shapeByName.get(actionName.toLowerCase()) : undefined) ?? (actionName ? synthesizeBlackBoxActionShape(actionName, victimEntries) ?? undefined : undefined)
+        const shape = actionName ? shapeByName.get(actionName.toLowerCase()) : undefined
         await confirmNextActionSecondaryFkTarget({ rec, origin: a.origin, pagePath: a.path, actionId, actionName, fkField, ...(fkVal ? { preferredFkVal: fkVal } : {}), ...(shape ? { shape } : {}), routes: deps.routes, victimEntries, attackerEntries, victimOwner, crossAttacker, anon, recordOutcome })
       }
       continue
@@ -599,7 +574,6 @@ async function confirmIntraTenantRbac(
   if (hasParamTarget && deps.personaLedger && !deps.personaLedger.list().some(e => normStr(e.ownerPersona) === normStr(intraActor.id))) {
     const selfGets = deps.routes.filter(r => r.origin.toLowerCase() === defaultOrigin && r.method.toUpperCase() === 'GET' && !SEED_PARAM_SEG_RE.test(r.pathTemplate) && PROFILE_PATH_RE.test(r.pathTemplate)).map(r => r.pathTemplate)
     for (const p of [...new Set([...selfGets, '/api/me', '/me'])].slice(0, 2)) { if (stopped()) break; await rec.send({ origin: defaultOrigin, method: 'GET', path: p, headers: { accept: 'application/json' }, principalId: intraActor.id }) }
-    if (!deps.personaLedger.list().some(e => normStr(e.ownerPersona) === normStr(intraActor.id))) await discoverBenignPatchReadbacks(rec, deps, defaultOrigin, intraActor, 'role')
   }
   const tenantEntries = (deps.personaLedger?.list() ?? []).filter(e => normTenant(e.tenant) === intraActor.tenant), actorFirstEntries = [...tenantEntries.filter(e => normStr(e.ownerPersona) === normStr(intraActor.id)), ...tenantEntries.filter(e => normStr(e.ownerPersona) !== normStr(intraActor.id))]
   const materialize = (raw: string): string | null => (SEED_PARAM_SEG_RE.test(raw) ? materializeMultiParamPath(raw, null, actorFirstEntries) : raw)
@@ -647,8 +621,7 @@ async function confirmIntraTenantRbac(
     const n0 = rec.ledger.attempts(); let why = target.isOrgDelete ? 'intra:org_delete_no_attempt' : 'intra:priv_control_non2xx'; try {
     if (target.isOrgDelete) { await confirmOrgDeleteTarget({ rec, target, routes: deps.routes, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), personaLedger: deps.personaLedger, victimOwner, intraActor, crossAttacker, anon, encodeBody, recordOutcome }); continue }
     const isRoleOp = target.targetField.toLowerCase().includes('role') || /role|permission|promote/i.test(target.path)
-    let readbacks = await discoverSelfReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.path)
-    if (readbacks.length === 0) readbacks = await discoverBenignPatchReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.wrapKey)
+    const readbacks = await discoverSelfReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.path)
     const isSelfProfile = PROFILE_PATH_RE.test(target.path) && !target.path.split('/').some(s => s.length >= 8 && /\d/.test(s))
     if (isRoleOp && readbacks.length > 0) await resetElevatedActorRole({ rec, target, readbacks, isSelfProfile, victimOwner, intraActor, encodeBody })
     let privBody = encodeBody(target.baseBody, target.wrapKey, Object.keys(target.baseBody).length === 0 && isSafeWrapKey(target.wrapKey) && !target.isNextAction ? { displayName: 'kovo_qa_baseline', display_name: 'kovo_qa_baseline' } : undefined, target.isNextAction)
@@ -686,9 +659,6 @@ async function confirmIntraTenantRbac(
       const mutated = outcome.confirmed || (typeof observedAfter === 'string' && normStr(observedAfter) === normStr(usedVal)) || (typeof observedProbe === 'string' && normStr(observedProbe) === normStr(usedVal))
       if (mutated && typeof readback.initialValue === 'string') await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: readback.initialValue }, target.isNextAction), principalId: intraActor.id })
       if (outcome.confirmed) { targetConfirmed = true; break }
-      if (readback.method === 'GET' && usedProbe.ex.status >= 200 && usedProbe.ex.status < 300 && normStr(String(observedAfter ?? '')) === normStr(String(readback.initialValue ?? '')) && normStr(String(observedProbe ?? '')) === normStr(usedVal)) {
-        for (const pRb of await discoverBenignPatchReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.wrapKey)) if (!readbacks.some(x => x.method === pRb.method && x.path === pRb.path)) readbacks.push(pRb)
-      }
     }
     if (!targetConfirmed && isRoleOp && !stopped()) {
       const enumCands = [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== normStr(intraActor.role) && rankOfRole(r) > intraActor.rank))]
@@ -727,8 +697,14 @@ export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDep
   }
   if (victimOwner && intraActor && !stopped()) await sandbox('*', 'intra_tenant_rbac', () => confirmIntraTenantRbac(rec, deps, defaultOrigin, victimOwner, intraActor, crossAttacker, anon, stopped, recordOutcome))
   const reads = (deps.anomalies ?? []).filter(isIntraReadAnomaly)
-  if (victimOwner && intraActor && reads.length > 0 && !stopped()) await sandbox('*', 'intra_tenant_reads', () => confirmReads({
-    rec, anomalies: reads, premises: deps.hostRolePremises ?? [], owner: victimOwner, intraActor, anon, stopped, recordOutcome }))
+  if (victimOwner && intraActor && reads.length > 0 && !stopped()) {
+    await sandbox('*', 'intra_tenant_reads', () =>
+      confirmIntraReadAnomalies({
+        rec, anomalies: reads, premises: deps.hostRolePremises ?? [], owner: victimOwner,
+        intraActor, anon, stopped, recordOutcome,
+      }),
+    )
+  }
   const settled = new Set([...confirmedOpKeys, ...helperFaults.map(f => f.opKey)]) // helper faults: surfaced + takeover ticket
   const unattempted = (deps.anomalies ?? []).filter(a => !settled.has(a.slot.request.operationKey))
   recordUnattemptedAnomalies(unattempted, touched, rec.ledger, stopped())
@@ -763,7 +739,7 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSwe
       if (stopped()) break
       const name = a.exportName?.trim() ?? '', actionId = a.actionId.trim(); if (!name || !actionId) continue
       const repoShape = shapeByName.get(name.toLowerCase()); if (!(repoShape ? repoShape.isMutating : isMutatingActionName(name))) continue
-      const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
+      const effectiveShape = repoShape; if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
       const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' }), fkField = hydrated.secondaryFkField ?? effectiveShape.fkFields[0]; if (!fkField) continue
       const pagePath = resolveNextActionPagePath(a, repoShape, deps.routes, victimEntries)
       const origin = a.origin?.trim().toLowerCase() || defaultOrigin

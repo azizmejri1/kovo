@@ -1,18 +1,6 @@
 /**
- * Matrix-sweep privileged-READ confirmation + the confirm attempt ledger (split from `matrix-sweep-confirm.ts`).
- *
- * `matrix-sweep.ts` flags `intra_tenant_role_premise` READ anomalies (GET / tRPC query / GraphQL query where a
- * lower-role same-tenant actor gets substantive data and anonymous is denied). Those are not role-changing writes:
- * they have no readback field to mutate and must never carry a request body on GET/HEAD. This module submits them
- * to the unchanged `intra_tenant_rbac_bfla` kernel oracle as differential read probes:
- *
- *   privileged control (same-tenant owner, 2xx)  ->  lower-role probe  ->  anonymous control (denied)
- *
- * with the host-verified white-box / schema role premise bound to the decoded operation. No premise => an explicit
- * `intra_read:no_role_premise` rejection (the kernel would fail closed on `missing_role_restriction_premise`).
- *
- * The ledger guarantees no anomaly vanishes silently: every early skip increments `attempted` and records a
- * secret-free reason code, and any anomaly still unattempted after all confirm passes is recorded explicitly.
+ * Shared confirmation helpers + attempt ledger (moved out of deleted `matrix-sweep-intra-read-confirm.ts`
+ * and re-exported through `matrix-sweep-confirm-helpers.ts`).
  */
 import type { IntraTenantRolePremise } from '../kernel/index.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../protocol/operation-ir.ts'
@@ -24,6 +12,7 @@ import type { SweepActorProfile, SweepRecorderLike } from './matrix-sweep-confir
 import { rankOfRole, type MatrixSweepAnomaly, type MatrixSweepHttpRequest } from './matrix-sweep.ts'
 
 const BODYLESS_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD'])
+
 export const isBodylessMethod = (method: string): boolean =>
   BODYLESS_METHODS.has(method.trim().toUpperCase())
 
@@ -62,6 +51,7 @@ export interface ConfirmAttemptLedger {
   readonly attempts: () => number
   readonly skip: (reason: string, opKey?: string) => void
 }
+
 export const NOOP_CONFIRM_LEDGER: ConfirmAttemptLedger = {
   attempts: () => 0,
   skip: () => undefined,
@@ -76,56 +66,75 @@ const anomalyRequest = (a: MatrixSweepAnomaly): MatrixSweepHttpRequest =>
     ...(a.body !== undefined ? { body: a.body } : {}),
   })
 
-const decodeAnomaly = (a: MatrixSweepAnomaly): DecodedRequest =>
-  decodeProtocolRequest(anomalyRequest(a))
-
 /** `intra_tenant_role_premise` anomaly whose operation is a read (GET/HEAD, tRPC query, GraphQL query). */
 export function isIntraReadAnomaly(a: MatrixSweepAnomaly): boolean {
   if (a.slot.kind !== 'intra_tenant_role_premise') return false
-  return isBodylessMethod(a.method) || decodeAnomaly(a).isReadOperation
+  return isBodylessMethod(a.method) || decodeProtocolRequest(anomalyRequest(a)).isReadOperation
 }
 
-/** Protocol-neutral identity: tRPC / GraphQL by procedure / field opId, REST by canonical `METHOD /template`. */
+/** Record every anomaly that no confirm pass attempted (stopped, unrouted pair, missing actor) — never silent. */
+export function recordUnattemptedAnomalies(
+  anomalies: readonly MatrixSweepAnomaly[],
+  touchedKeys: ReadonlySet<string>,
+  ledger: ConfirmAttemptLedger,
+  stopped: boolean,
+): void {
+  const done = new Set<string>()
+  for (const a of anomalies) {
+    const opKey = a.slot.request.operationKey
+    if (
+      touchedKeys.has(opKey) ||
+      touchedKeys.has(`${a.method.toUpperCase()} ${a.path}`) ||
+      done.has(opKey)
+    ) {
+      continue
+    }
+    done.add(opKey)
+    ledger.skip(
+      stopped ? `${a.slot.kind}:confirm_stopped` : `${a.slot.kind}:no_kernel_attempt`,
+      opKey,
+    )
+  }
+}
+
 function premiseIdentity(operationKey: string): string {
-  const raw = operationKey.trim(),
-    gql = raw.indexOf('#gql:')
+  const raw = operationKey.trim()
+  const gql = raw.indexOf('#gql:')
   if (gql >= 0) return raw.slice(gql + 1)
-  const scheme = /^(?:(?:GET|POST|ANY)\s+)?(?:\/(?:[^?\s#]*\/)?)?trpc[/:]([^\s?#]+)$/i.exec(raw)
-  return scheme ? `trpc:${scheme[1]}` : raw
+  const trpc = /^(?:(?:GET|POST|ANY)\s+)?(?:\/(?:[^?\s#]*\/)?)?trpc[/:]([^\s?#]+)$/i.exec(raw)
+  return trpc ? `trpc:${trpc[1]}` : raw
 }
-const probeIdentity = (dec: DecodedRequest): string =>
-  dec.transport === 'trpc' || dec.transport === 'graphql' ? dec.opId : dec.operationKey
 
-/** A read-capable premise (target white-box guard without a write effect, or a schema role annotation) for `dec`. */
-export function matchReadRolePremise(
+function matchReadPremise(
   premises: readonly IntraTenantRolePremise[],
   dec: DecodedRequest,
   actorRank: number,
 ): IntraTenantRolePremise | null {
-  const id = probeIdentity(dec)
+  const id = dec.transport === 'trpc' || dec.transport === 'graphql' ? dec.opId : dec.operationKey
   for (const p of premises) {
     if (p.hostVerified !== true || rankOfRole(p.requiredRole) <= actorRank) continue
     const readable =
       p.kind === 'schema_role_annotation' ||
       (p.kind === 'whitebox_guard' && p.scope === 'target' && p.effectKind === undefined)
     if (!readable || premiseIdentity(p.operationKey) !== id) continue
-    // Bind the matched premise to the decoded probe op (the kernel re-checks operationKey / route / role).
     if (p.kind === 'schema_role_annotation') {
       const { opId: _opId, ...rest } = p
       return { ...rest, operationKey: dec.operationKey, operationRef: dec.operationKey }
     }
-    if (p.kind !== 'whitebox_guard') continue
-    const { opId: _opId, ...rest } = p
-    return {
-      ...rest,
-      operationKey: dec.operationKey,
-      ...(p.routeTemplate !== undefined ? { routeTemplate: dec.key.pathTemplate } : {}),
+    if (p.kind === 'whitebox_guard') {
+      const { opId: _opId, ...rest } = p
+      return {
+        ...rest,
+        operationKey: dec.operationKey,
+        ...(p.routeTemplate !== undefined ? { routeTemplate: dec.key.pathTemplate } : {}),
+      }
     }
   }
   return null
 }
 
-export interface ConfirmIntraReadsInput {
+/** Owner control -> lower-role probe -> anon control through `intra_tenant_rbac_bfla` for privileged reads. */
+export async function confirmIntraReadAnomalies(input: {
   readonly rec: SweepRecorderLike & { readonly ledger: ConfirmAttemptLedger }
   readonly anomalies: readonly MatrixSweepAnomaly[]
   readonly premises: readonly IntraTenantRolePremise[]
@@ -134,36 +143,28 @@ export interface ConfirmIntraReadsInput {
   readonly anon: SweepActorProfile
   readonly stopped: () => boolean
   readonly recordOutcome: (o: MatrixTenancyCorroborationOutcome, opKey?: string) => void
-}
-
-const is2xx = (status: number): boolean => status >= 200 && status < 300
-
-/** Owner control -> lower-role probe -> anon control through `intra_tenant_rbac_bfla` for every privileged read. */
-export async function confirmIntraTenantPrivilegedReads(
-  input: ConfirmIntraReadsInput,
-): Promise<void> {
-  const { rec, owner, intraActor, anon } = input,
-    seen = new Set<string>()
+}): Promise<void> {
+  const { rec, owner, intraActor, anon } = input
+  const seen = new Set<string>()
   for (const a of input.anomalies) {
-    if (input.stopped()) break
-    if (!isIntraReadAnomaly(a)) continue
-    const req = anomalyRequest(a),
-      opKey = a.slot.request.operationKey,
-      dedupe = `${req.origin}|${req.method}|${req.path}|${req.body ?? ''}`
+    if (input.stopped() || !isIntraReadAnomaly(a)) continue
+    const req = anomalyRequest(a)
+    const opKey = a.slot.request.operationKey
+    const dedupe = `${req.origin}|${req.method}|${req.path}|${req.body ?? ''}`
     if (seen.has(dedupe)) continue
     seen.add(dedupe)
     if (owner.tenant !== intraActor.tenant) {
       rec.ledger.skip('intra_read:no_same_tenant_owner', opKey)
       continue
     }
-    const dec = decodeProtocolRequest(req),
-      premise = matchReadRolePremise(input.premises, dec, intraActor.rank)
+    const dec = decodeProtocolRequest(req)
+    const premise = matchReadPremise(input.premises, dec, intraActor.rank)
     if (!premise) {
       rec.ledger.skip('intra_read:no_role_premise', opKey)
       continue
     }
     const priv = await rec.send({ ...req, principalId: owner.id })
-    if (!priv || !is2xx(priv.ex.status)) {
+    if (!priv || priv.ex.status < 200 || priv.ex.status >= 300) {
       rec.ledger.skip('intra:priv_control_non2xx', opKey)
       continue
     }
@@ -190,25 +191,5 @@ export async function confirmIntraTenantPrivilegedReads(
       },
     })
     input.recordOutcome(outcome, opKey)
-  }
-}
-
-/** Record every anomaly that no confirm pass attempted (stopped, unrouted pair, missing actor) — never silent. */
-export function recordUnattemptedAnomalies(
-  anomalies: readonly MatrixSweepAnomaly[],
-  touchedKeys: ReadonlySet<string>,
-  ledger: ConfirmAttemptLedger,
-  stopped: boolean,
-): void {
-  const done = new Set<string>()
-  for (const a of anomalies) {
-    const opKey = a.slot.request.operationKey,
-      keys = [opKey, `${a.method.toUpperCase()} ${a.path}`]
-    if (keys.some(k => touchedKeys.has(k)) || done.has(opKey)) continue
-    done.add(opKey)
-    ledger.skip(
-      stopped ? `${a.slot.kind}:confirm_stopped` : `${a.slot.kind}:no_kernel_attempt`,
-      opKey,
-    )
   }
 }

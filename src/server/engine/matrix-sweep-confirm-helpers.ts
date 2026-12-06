@@ -1,13 +1,11 @@
 /**
  * Focused confirmation helpers for `src/server/engine/matrix-sweep-confirm.ts` (layer `v9`).
- *
- * Keeps `matrix-sweep-confirm.ts <= 800` LOC while implementing:
- *   1. `victim_baseline_id` + `attackerBaselineExchange` cross-tenant read confirmation;
- *   2. `org_delete` / destructive Next-Action teardown confirmation (`before < anon < probe < after`);
- *   3. Privileged sibling capability-unlock (`401/403 -> 2xx`) confirmation for intra-tenant RBAC;
- *   4. C11 floor seam: each `--no-llm` tenancy confirmation is one `RunCanaryRegistry` proof plan; the kernel sees only that
- *      plan's `ScopedProofLedger` (never the sweep-wide waterfall), so no prior `victim_seed` / baseline can shadow its anchor.
+ * Keeps `matrix-sweep-confirm.ts <= 800` LOC (cross-tenant baseline read, `org_delete`, capability-unlock, C11 floor proof plan).
  */
+export {
+  confirmIntraReadAnomalies, hasFieldKey, isBodylessMethod, isIntraReadAnomaly, NOOP_CONFIRM_LEDGER,
+  recordUnattemptedAnomalies, withoutBodyOnBodyless, type ConfirmAttemptLedger,
+} from './matrix-sweep-confirm-ledger.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'

@@ -16,7 +16,10 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { CapturedWireVault, routeFamilyOf } from '../src/server/engine/captured-wire-vault.ts'
 import { hydrateWireCatalogFromStoredExchanges } from '../src/server/engine/run-world-state.ts'
-import { getRunWireCatalog, WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
+import {
+  getRunWireCatalog,
+  WireTemplateCatalog,
+} from '../src/server/engine/wire-template-catalog.ts'
 import { disposeRunScope } from '../src/server/run-disposers.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
@@ -24,11 +27,25 @@ import { setupApprovedRun } from './v4-tier-helpers.ts'
 const ORIGIN = 'https://app.example.test'
 const ENTITY = '3f2b8c1e-9d4a-4e6b-8f1c-2a7d5e9b0c41'
 const SESSION_VALUE = 'sess-value-0123456789abcdef'
-const SUPERJSON = { json: { page: 1, active: true, archived: false, ratio: 0.5, tags: ['a', 'b', 'c', 'd', 'e', 'f'] }, meta: { values: { since: ['Date'] } } }
+const SUPERJSON = {
+  json: {
+    page: 1,
+    active: true,
+    archived: false,
+    ratio: 0.5,
+    tags: ['a', 'b', 'c', 'd', 'e', 'f'],
+  },
+  meta: { values: { since: ['Date'] } },
+}
 
 function manualClock(start = 1_000): { now: () => number; advance: (ms: number) => void } {
   let t = start
-  return { now: () => t, advance: ms => { t += ms } }
+  return {
+    now: () => t,
+    advance: ms => {
+      t += ms
+    },
+  }
 }
 const runtimeAt = (clock: { now: () => number }) => ({ env: {}, now: clock.now, random: () => 0.5 })
 
@@ -39,7 +56,12 @@ test('tRPC SuperJSON capture keeps exact JSON types and tenant headers in Plane 
     origin: ORIGIN,
     method: 'POST',
     path: '/api/trpc/invoice.list',
-    requestHeaders: { 'Content-Type': 'application/json', 'x-trpc-source': 'react', 'X-Team-Id': '42', cookie: `sid=${SESSION_VALUE}` },
+    requestHeaders: {
+      'Content-Type': 'application/json',
+      'x-trpc-source': 'react',
+      'X-Team-Id': '42',
+      cookie: `sid=${SESSION_VALUE}`,
+    },
     requestBody: body,
     responseStatus: 200,
     responseHeaders: { 'content-type': 'application/json' },
@@ -55,9 +77,16 @@ test('tRPC SuperJSON capture keeps exact JSON types and tenant headers in Plane 
   assert.equal(frame.requestHeaders.cookie, undefined)
 
   assert.equal(ex.redactedBodySkeleton?.kind, 'trpc')
-  assert.deepEqual(ex.redactedBodySkeleton?.jsonShape, SUPERJSON, 'Plane-2 template keeps numbers, booleans, full arrays and meta')
+  assert.deepEqual(
+    ex.redactedBodySkeleton?.jsonShape,
+    SUPERJSON,
+    'Plane-2 template keeps numbers, booleans, full arrays and meta',
+  )
   const serialized = JSON.stringify(ex)
-  assert.ok(!serialized.includes('<number>') && !serialized.includes('<boolean>'), 'zero type-erasure placeholders')
+  assert.ok(
+    !serialized.includes('<number>') && !serialized.includes('<boolean>'),
+    'zero type-erasure placeholders',
+  )
   assert.ok(!serialized.includes(SESSION_VALUE), 'cookie never reaches Plane 2')
   assert.deepEqual(ex.tenantHeaders, { 'x-team-id': '42' })
   assert.equal(ex.requestHeaders?.['x-team-id'], '42')
@@ -97,7 +126,10 @@ test('Next-Action + text/x-component Flight responses are captured and their ent
   assert.equal(ex.protocolHeaders.rsc, '1')
   assert.equal(ex.protocolHeaders.nextRouterStateTree, '%5B%22%22%5D')
   assert.deepEqual(ex.tenantHeaders, { 'x-org-id': 'org-7' })
-  assert.ok(ex.extractedEntityIds.some(id => id.resourceId === ENTITY), 'Flight response entity ID reaches Plane 2')
+  assert.ok(
+    ex.extractedEntityIds.some(id => id.resourceId === ENTITY),
+    'Flight response entity ID reaches Plane 2',
+  )
 })
 
 test('credential headers, CSRF values, secret fields and registered secrets are stripped; tenant headers survive', () => {
@@ -120,7 +152,12 @@ test('credential headers, CSRF values, secret fields and registered secrets are 
       'x-tenant-id': 't-3',
       'content-type': 'application/json',
     },
-    requestBody: JSON.stringify({ title: 'hi', count: 3, password: 'hunter22', nested: { apiKey: 'k1', note: registered } }),
+    requestBody: JSON.stringify({
+      title: 'hi',
+      count: 3,
+      password: 'hunter22',
+      nested: { apiKey: 'k1', note: registered },
+    }),
     responseStatus: 201,
     responseHeaders: { 'set-cookie': `sid=${SESSION_VALUE}`, 'content-type': 'application/json' },
     responseBody: JSON.stringify({ id: ENTITY, accessToken: 'tok-123456' }),
@@ -129,10 +166,27 @@ test('credential headers, CSRF values, secret fields and registered secrets are 
   })
   assert.ok(frame)
   const blob = JSON.stringify(frame)
-  for (const leaked of [SESSION_VALUE, 'abc.def.ghi', 'Zm9vOmJhcg==', 'key-0123456789', 'csrf-value-0123456789', 'hunter22', 'tok-123456', registered, 'abcdef0123456789'])
+  for (const leaked of [
+    SESSION_VALUE,
+    'abc.def.ghi',
+    'Zm9vOmJhcg==',
+    'key-0123456789',
+    'csrf-value-0123456789',
+    'hunter22',
+    'tok-123456',
+    registered,
+    'abcdef0123456789',
+  ])
     assert.ok(!blob.includes(leaked), `frame never carries ${leaked.slice(0, 6)}…`)
   assert.equal(frame.csrfHeaderName, 'x-csrf-token', 'CSRF header NAME kept for replay re-minting')
-  for (const h of ['x-workspace-id', 'x-environment-id', 'x-project-id', 'x-account-id', 'x-tenant-id', 'content-type'])
+  for (const h of [
+    'x-workspace-id',
+    'x-environment-id',
+    'x-project-id',
+    'x-account-id',
+    'x-tenant-id',
+    'content-type',
+  ])
     assert.ok(frame.requestHeaders[h], `${h} preserved`)
   assert.equal(frame.responseHeaders['set-cookie'], undefined)
   const body = JSON.parse(frame.rawRequestBody!) as Record<string, unknown>
@@ -141,13 +195,17 @@ test('credential headers, CSRF values, secret fields and registered secrets are 
   assert.ok(frame.pathAndQuery.includes('page=2'))
 
   const form = vault.record({
-    origin: ORIGIN, method: 'POST', path: '/login',
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/login',
     requestHeaders: { 'content-type': 'application/x-www-form-urlencoded' },
     requestBody: 'username=alice&password=hunter22&csrf_token=zzz999&remember=1',
     responseStatus: 302,
   })!
   assert.equal(form.transport, 'form')
-  assert.ok(form.rawRequestBody!.includes('username=alice') && form.rawRequestBody!.includes('remember=1'))
+  assert.ok(
+    form.rawRequestBody!.includes('username=alice') && form.rawRequestBody!.includes('remember=1'),
+  )
   assert.ok(!form.rawRequestBody!.includes('hunter22') && !form.rawRequestBody!.includes('zzz999'))
 })
 
@@ -156,14 +214,41 @@ test('M -> R causal readback links by shared entity id and by route family', () 
   const vault = new CapturedWireVault({ runtime: runtimeAt(clock) })
   const json = { 'content-type': 'application/json' }
   const create = vault.record({
-    origin: ORIGIN, method: 'POST', path: '/api/invoices', requestHeaders: json,
-    requestBody: JSON.stringify({ amount: 10 }), responseStatus: 201, responseHeaders: json, responseBody: JSON.stringify({ id: ENTITY }),
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/api/invoices',
+    requestHeaders: json,
+    requestBody: JSON.stringify({ amount: 10 }),
+    responseStatus: 201,
+    responseHeaders: json,
+    responseBody: JSON.stringify({ id: ENTITY }),
   })!
   assert.equal(create.isMutation, true)
   clock.advance(1_000)
-  const readOne = vault.record({ origin: ORIGIN, method: 'GET', path: `/api/invoices/${ENTITY}`, responseStatus: 200, responseHeaders: json, responseBody: JSON.stringify({ id: ENTITY, amount: 10 }) })!
-  const readList = vault.record({ origin: ORIGIN, method: 'GET', path: '/api/invoices', responseStatus: 200, responseHeaders: json, responseBody: '[]' })!
-  const unrelated = vault.record({ origin: ORIGIN, method: 'GET', path: '/api/profile', responseStatus: 200, responseHeaders: json, responseBody: '{}' })!
+  const readOne = vault.record({
+    origin: ORIGIN,
+    method: 'GET',
+    path: `/api/invoices/${ENTITY}`,
+    responseStatus: 200,
+    responseHeaders: json,
+    responseBody: JSON.stringify({ id: ENTITY, amount: 10 }),
+  })!
+  const readList = vault.record({
+    origin: ORIGIN,
+    method: 'GET',
+    path: '/api/invoices',
+    responseStatus: 200,
+    responseHeaders: json,
+    responseBody: '[]',
+  })!
+  const unrelated = vault.record({
+    origin: ORIGIN,
+    method: 'GET',
+    path: '/api/profile',
+    responseStatus: 200,
+    responseHeaders: json,
+    responseBody: '{}',
+  })!
   const links = vault.causalReadbacks(create.captureId)
   const byReadback = new Map(links.map(l => [l.readbackId, l]))
   assert.equal(byReadback.get(readOne.captureId)?.via, 'entity_id')
@@ -173,8 +258,18 @@ test('M -> R causal readback links by shared entity id and by route family', () 
   assert.equal(vault.snapshotCounters()['autorize.vault.causal_links'], 2)
 
   clock.advance(60 * 60_000)
-  const stale = vault.record({ origin: ORIGIN, method: 'GET', path: `/api/invoices/${ENTITY}`, responseStatus: 200, responseHeaders: json, responseBody: '{}' })!
-  assert.ok(!vault.causalReadbacks(create.captureId).some(l => l.readbackId === stale.captureId), 'readbacks outside the window are not linked')
+  const stale = vault.record({
+    origin: ORIGIN,
+    method: 'GET',
+    path: `/api/invoices/${ENTITY}`,
+    responseStatus: 200,
+    responseHeaders: json,
+    responseBody: '{}',
+  })!
+  assert.ok(
+    !vault.causalReadbacks(create.captureId).some(l => l.readbackId === stale.captureId),
+    'readbacks outside the window are not linked',
+  )
   assert.equal(routeFamilyOf('/api/trpc/invoice.byId'), '/api/trpc/invoice')
 })
 
@@ -182,9 +277,27 @@ test('listReplayable / listTemplates / counters; byte guard evicts oldest frames
   const vault = new CapturedWireVault()
   const big = 'x'.repeat(60 * 1024)
   for (let i = 0; i < 400; i += 1)
-    vault.record({ origin: ORIGIN, method: 'GET', path: `/api/items?page=${i}`, responseStatus: 200, responseHeaders: { 'content-type': 'text/plain' }, responseBody: big, personaLabel: 'alice' })
-  vault.record({ origin: ORIGIN, method: 'POST', path: '/api/huge', requestHeaders: { 'content-type': 'text/plain' }, requestBody: 'y'.repeat(40 * 1024), responseStatus: 200 })
-  assert.equal(vault.record({ origin: 'ftp://nope', method: 'GET', path: '/', responseStatus: 200 }), null)
+    vault.record({
+      origin: ORIGIN,
+      method: 'GET',
+      path: `/api/items?page=${i}`,
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'text/plain' },
+      responseBody: big,
+      personaLabel: 'alice',
+    })
+  vault.record({
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/api/huge',
+    requestHeaders: { 'content-type': 'text/plain' },
+    requestBody: 'y'.repeat(40 * 1024),
+    responseStatus: 200,
+  })
+  assert.equal(
+    vault.record({ origin: 'ftp://nope', method: 'GET', path: '/', responseStatus: 200 }),
+    null,
+  )
   const c = vault.snapshotCounters()
   assert.equal(c['autorize.harvest.wire_frames_captured'], 401)
   assert.ok(c['autorize.vault.frames_evicted'] > 0, 'eviction is counted, never silent')
@@ -192,23 +305,44 @@ test('listReplayable / listTemplates / counters; byte guard evicts oldest frames
   assert.ok(c['autorize.vault.bytes_retained'] <= 16 * 1024 * 1024)
   assert.equal(c['autorize.vault.frames_rejected'], 1)
   assert.equal(c['autorize.vault.bound'], 0)
-  assert.equal(vault.listReplayable({ pathTemplate: '/api/huge' }).length, 0, 'a truncated request body is not replayable')
-  assert.equal(vault.listTemplates({ persona: 'alice' }).length, 1, 'one template per persona + operation')
+  assert.equal(
+    vault.listReplayable({ pathTemplate: '/api/huge' }).length,
+    0,
+    'a truncated request body is not replayable',
+  )
+  assert.equal(
+    vault.listTemplates({ persona: 'alice' }).length,
+    1,
+    'one template per persona + operation',
+  )
   assert.equal(vault.listReplayable({ persona: 'alice', limit: 3 }).length, 3)
   vault.bindRun('run-a')
   assert.throws(() => vault.bindRun('run-b'), /already bound/)
   vault.dispose()
-  assert.equal(vault.record({ origin: ORIGIN, method: 'GET', path: '/', responseStatus: 200 }), null)
+  assert.equal(
+    vault.record({ origin: ORIGIN, method: 'GET', path: '/', responseStatus: 200 }),
+    null,
+  )
 })
 
 test('stored-exchange backfill keeps Flight previews and host exchange ids', () => {
   const catalog = new WireTemplateCatalog()
   const flight = `0:{"a":"$@1","f":"","b":"dev"}\n1:{"id":"${ENTITY}"}\n`
   const row = {
-    id: 'ex-1', origin: ORIGIN, method: 'POST', pathAndQuery: '/projects', reqHeaders: { 'next-action': 'abc123' },
-    respHeaders: {}, status: 200, mediaType: 'text/x-component', bodyPreview: flight, personaHandle: 'alice',
+    id: 'ex-1',
+    origin: ORIGIN,
+    method: 'POST',
+    pathAndQuery: '/projects',
+    reqHeaders: { 'next-action': 'abc123' },
+    respHeaders: {},
+    status: 200,
+    mediaType: 'text/x-component',
+    bodyPreview: flight,
+    personaHandle: 'alice',
   }
-  const storage = { searchExchanges: () => [row] } as unknown as Parameters<typeof hydrateWireCatalogFromStoredExchanges>[1]
+  const storage = { searchExchanges: () => [row] } as unknown as Parameters<
+    typeof hydrateWireCatalogFromStoredExchanges
+  >[1]
   assert.equal(hydrateWireCatalogFromStoredExchanges(catalog, storage, 'run-x', [], []), 1)
   const [ex] = catalog.snapshot()
   assert.equal(ex?.hostExchangeId, 'ex-1')
@@ -223,7 +357,11 @@ test('composeRun binds the run catalog vault onto RunGraph.capturedWireVault', a
     storage.close()
     rmSync(dir, { recursive: true, force: true })
   })
-  const { run } = await setupApprovedRun(storage, { environment: 'public', seeds: [ORIGIN], tier: 2 })
+  const { run } = await setupApprovedRun(storage, {
+    environment: 'public',
+    seeds: [ORIGIN],
+    tier: 2,
+  })
   const deps = {
     storage,
     broker: new RequestBroker(),
@@ -241,8 +379,20 @@ test('composeRun binds the run catalog vault onto RunGraph.capturedWireVault', a
   assert.equal(graph.capturedWireVault.snapshotCounters()['autorize.vault.bound'], 1)
   const catalog = getRunWireCatalog(run.id)
   assert.ok(catalog)
-  assert.equal(graph.capturedWireVault, catalog.vault, 'RunGraph vault IS the run catalog vault (one Plane-1 store)')
+  assert.equal(
+    graph.capturedWireVault,
+    catalog.vault,
+    'RunGraph vault IS the run catalog vault (one Plane-1 store)',
+  )
   catalog.record({ origin: ORIGIN, method: 'GET', path: '/api/me', responseStatus: 200 })
-  assert.equal(graph.capturedWireVault.snapshotCounters()['autorize.harvest.wire_frames_captured'], 1, 'catalog captures land in the graph vault')
-  assert.equal(composeRun(deps, run).capturedWireVault, graph.capturedWireVault, 'one vault per run')
+  assert.equal(
+    graph.capturedWireVault.snapshotCounters()['autorize.harvest.wire_frames_captured'],
+    1,
+    'catalog captures land in the graph vault',
+  )
+  assert.equal(
+    composeRun(deps, run).capturedWireVault,
+    graph.capturedWireVault,
+    'one vault per run',
+  )
 })

@@ -7,7 +7,8 @@ import {
 } from '../assignments/exec-dispatch.ts'
 import { recordBrokerExchange } from '../exec-exchange.ts'
 import { runPhase0Recon } from '../../discovery/providers/phase0-recon.ts'
-import { recordPhase0ExchangeInRunCatalog } from './phase0-wire-catalog.ts'
+import { resolveRunCapturedWireVault } from '../../engine/run-world-state.ts'
+import { getRunWireCatalog } from '../../engine/wire-template-catalog.ts'
 import {
   applyDiscoveredSubdomainsToRun,
   discoverSubdomainsForOrigins,
@@ -188,6 +189,7 @@ export abstract class ExecReconPlannerPhase0 extends ExecReconPlannerQuarantine 
           broker: this.broker,
           browser: phase0Browser,
           canaryBroker: this.canaryBroker,
+          capturedWireVault: resolveRunCapturedWireVault(freshRun.id),
           grant,
           signal: task.controller.signal,
           assignmentId: claimed.id,
@@ -199,7 +201,27 @@ export abstract class ExecReconPlannerPhase0 extends ExecReconPlannerQuarantine 
             )
               phase0RootExchanges.set(ex.origin, ex)
             const savedId = recordBrokerExchange(this.storage, freshRun, claimed.id, ex, secrets).id
-            recordPhase0ExchangeInRunCatalog(freshRun.id, ex, secrets) // live WorldState feed; no-op without a registered run catalog
+            const catalog = getRunWireCatalog(freshRun.id)
+            if (catalog && !catalog.disposed) {
+              const body =
+                typeof ex.body === 'string' && ex.body.length > 0 ? ex.body : ex.bodyPreview
+              const capturable =
+                /\b(?:json|x-component|javascript|form-urlencoded|xml|text\/plain)\b/i.test(
+                  ex.mediaType ?? '',
+                )
+              catalog.record({
+                origin: ex.origin,
+                method: ex.method,
+                path: ex.pathAndQuery,
+                requestHeaders: ex.reqHeaders ?? {},
+                responseStatus: ex.status,
+                responseHeaders: ex.respHeaders ?? {},
+                ...(capturable && body ? { responseBody: body } : {}),
+                personaLabel: ex.personaHandle?.trim() || 'anon',
+                hostExchangeId: savedId,
+                secrets,
+              })
+            }
             return savedId
           },
         })) as Awaited<ReturnType<typeof runPhase0Recon>> &

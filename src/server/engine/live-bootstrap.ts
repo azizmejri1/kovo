@@ -4,6 +4,7 @@
  */
 import type { HttpMethod } from '../../domain.ts'
 import type { PersonaAuthManager } from '../boundary/auth/persona-auth.ts'
+import type { ScopedBrowser } from '../boundary/browser/scoped-browser.ts'
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import type { Grant, RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
@@ -26,6 +27,7 @@ import type { createFindingSink, FindingSink } from '../verify/finding-sink.ts'
 import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import type { TenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
 import type { ReviewLeadEscrow } from '../verify/leads/lead-escrow.ts'
+import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
 import type { AssetFrontierStoreOptions, CrownJewelAsset } from './engine-types.ts'
 import type { RunCanaryRegistry } from './entity-factory.ts'
 import type { HostTimeoutBreaker } from './host-timeout-breaker.ts'
@@ -71,6 +73,7 @@ export type LiveRunGraph = RunGraph<{
   readonly config: LiveRunConfig
   readonly storage: Store
   readonly broker: RequestBroker
+  readonly browser: ScopedBrowser | null
   readonly personaAuth: PersonaAuthManager
   readonly canaryBroker: CanaryBroker
   readonly backend: WorkerBackend | null
@@ -132,6 +135,7 @@ export interface LiveRunSession {
   readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
   readonly reviewLeadEscrow: ReviewLeadEscrow // C19 W1: silent lead escrow
+  readonly autorizeDossiers: AutorizeAnomalyDossier[] // C24 Pass 1: shared $0 Autorize replay/confirm dossiers
   close(input: LiveRunSessionClose): void
 }
 

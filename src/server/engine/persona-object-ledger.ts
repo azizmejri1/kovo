@@ -9,11 +9,28 @@
  *
  * Strict privacy invariant: never stores credentials, tokens, cookies, API keys, or secrets.
  */
+import type { CapturedWireFrame } from '../core/ports/run-graph.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { isOpaqueResourceId, type ResourceSampleRow } from '../resource-harvest.ts'
 import type { EntityHandleScope } from './engine-types.ts'
+import {
+  entityKindFromIdPrefix,
+  entityKindFromKeyWith,
+  extractRedirectPathEntities,
+  firstEntityKindWith,
+  ingestCapturedFrameWith,
+  isOpTypeWord,
+  isWrapperObjectKey,
+  PersonaTenantHeaderTracker,
+  singularizeEntity,
+  type ListTenantHeadersOptions,
+  type ObservedTenantHeader,
+  type TenantHeaderSource,
+} from './persona-tenant-headers.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
+
+export type { ListTenantHeadersOptions, ObservedTenantHeader, TenantHeaderSource }
 
 export type PersonaObjectMintSource = 'resource_harvest' | 'browser' | 'live_create'
 
@@ -81,9 +98,6 @@ export interface RedirectOrPathIngestInput {
   readonly secrets?: readonly NamedSecret[]
 }
 
-export type TenantHeaderSource = 'observed_header' | 'wire_exemplar' | 'ledger_entity'
-export interface ObservedTenantHeader { readonly headerName: string; readonly value: string; readonly personaId: string; readonly tenant: string; readonly source: TenantHeaderSource }
-export interface ListTenantHeadersOptions { readonly staticHeaderNames?: readonly string[] }
 export const TENANT_CONTEXT_HEADER_RE = /^x-(?:team|org|organization|organisation|workspace|tenant|environment|project|account)-id$/i
 export const MAX_TENANT_HEADERS_PER_PERSONA = 32
 export const TENANT_HEADER_TO_ENTITY_KINDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -91,10 +105,6 @@ export const TENANT_HEADER_TO_ENTITY_KINDS: Readonly<Record<string, readonly str
   'x-organization-id': ['organization', 'organisation', 'org'], 'x-organisation-id': ['organisation', 'organization', 'org'],
   'x-workspace-id': ['workspace'], 'x-tenant-id': ['tenant'], 'x-environment-id': ['environment'], 'x-project-id': ['project'], 'x-account-id': ['account'],
 })
-const TENANT_HEADER_IGNORED_VALUES: ReadonlySet<string> = new Set(['true', 'false', 'null', 'undefined', 'none', 'default', 'all', 'public', 'anon', 'anonymous', 'unknown', 'unresolved'])
-const TENANT_HEADER_SECRET_VAL_RE = /^(?:eyJ[A-Za-z0-9_-]+\.|Bearer\s|Basic\s|sk_(?:live|test)_|pk_(?:live|test)_|gh[pousr]_|xox[baprs]-|AKIA|glpat-)/i
-const TENANT_HEADER_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
-const TENANT_HEADER_SOURCE_RANK: Readonly<Record<TenantHeaderSource, number>> = { observed_header: 0, wire_exemplar: 1, ledger_entity: 2 }
 
 const MAX_DEEP_DEPTH = 14
 const MAX_VISITED_NODES = 512
@@ -127,99 +137,17 @@ const SECONDARY_FK_KEY_RE = /^(?:[a-z][a-zA-Z0-9]{1,36}Id|[a-z][a-z0-9_]{1,36}_i
 const SAFE_PATH_IDENT_RE = /^[A-Za-z0-9_-]{1,64}$/
 const MUTATION_VERB_PREFIX_RE = /^(?:create|new|add|insert|update|edit|patch|upsert|get|fetch|find|load|read|list|delete|remove|archive|restore)([A-Z][A-Za-z0-9]*)$/
 
-const WRAPPER_OBJECT_KEYS: ReadonlySet<string> = new Set([
-  'data', 'result', 'results', 'json', 'meta', 'values', 'node', 'nodes', 'edge', 'edges',
-  'item', 'items', 'record', 'records', 'payload', 'response', 'body', 'output', 'value',
-  'object', 'entity', 'attributes', 'fields', 'row', 'rows', 'list', 'entries', 'created',
-  'updated', 'viewer', 'me', 'current', 'info', 'detail', 'details',
-])
-
 const GENERIC_PATH_SEGMENTS: ReadonlySet<string> = new Set([
   'api', 'v1', 'v2', 'v3', 'v4', 'rest', 'graphql', 'trpc', 'rpc', 'actions', 'create', 'new', 'list', 'get', 'update', 'delete',
 ])
 
 const AUTH_REDIRECT_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|signup|sign-up|logout|signout|auth|api\/auth|oauth|register|forgot-password|reset-password|verify-email)(?:\/|$)/i
 
-const PATH_PARENT_SEGMENT_MAP: Readonly<Record<string, { readonly entityKind: string; readonly fieldName: string }>> = {
-  environment: { entityKind: 'environment', fieldName: 'environmentId' },
-  environments: { entityKind: 'environment', fieldName: 'environmentId' },
-  organization: { entityKind: 'organization', fieldName: 'organizationId' },
-  organizations: { entityKind: 'organization', fieldName: 'organizationId' },
-  organisation: { entityKind: 'organization', fieldName: 'organizationId' },
-  organisations: { entityKind: 'organization', fieldName: 'organizationId' },
-  org: { entityKind: 'organization', fieldName: 'organizationId' },
-  orgs: { entityKind: 'organization', fieldName: 'organizationId' },
-  project: { entityKind: 'project', fieldName: 'projectId' },
-  projects: { entityKind: 'project', fieldName: 'projectId' },
-  workspace: { entityKind: 'workspace', fieldName: 'workspaceId' },
-  workspaces: { entityKind: 'workspace', fieldName: 'workspaceId' },
-  team: { entityKind: 'team', fieldName: 'teamId' },
-  teams: { entityKind: 'team', fieldName: 'teamId' },
-  survey: { entityKind: 'survey', fieldName: 'surveyId' },
-  surveys: { entityKind: 'survey', fieldName: 'surveyId' },
-  document: { entityKind: 'document', fieldName: 'documentId' },
-  documents: { entityKind: 'document', fieldName: 'documentId' },
-  folder: { entityKind: 'folder', fieldName: 'folderId' },
-  folders: { entityKind: 'folder', fieldName: 'folderId' },
-  account: { entityKind: 'account', fieldName: 'accountId' },
-  accounts: { entityKind: 'account', fieldName: 'accountId' },
-  tenant: { entityKind: 'tenant', fieldName: 'tenantId' },
-  tenants: { entityKind: 'tenant', fieldName: 'tenantId' },
-  company: { entityKind: 'company', fieldName: 'companyId' },
-  companies: { entityKind: 'company', fieldName: 'companyId' },
-  space: { entityKind: 'space', fieldName: 'spaceId' },
-  spaces: { entityKind: 'space', fieldName: 'spaceId' },
-  site: { entityKind: 'site', fieldName: 'siteId' },
-  sites: { entityKind: 'site', fieldName: 'siteId' },
-  app: { entityKind: 'app', fieldName: 'appId' },
-  apps: { entityKind: 'app', fieldName: 'appId' },
-  group: { entityKind: 'group', fieldName: 'groupId' },
-  groups: { entityKind: 'group', fieldName: 'groupId' },
-  member: { entityKind: 'member', fieldName: 'memberId' },
-  members: { entityKind: 'member', fieldName: 'memberId' },
-  user: { entityKind: 'user', fieldName: 'userId' },
-  users: { entityKind: 'user', fieldName: 'userId' },
-}
-
-const PREFIX_TO_ENTITY: Readonly<Record<string, string>> = {
-  org: 'organization', env: 'environment', seg: 'segment', srv: 'survey', surv: 'survey',
-  ws: 'workspace', proj: 'project', prj: 'project', doc: 'document', cmp: 'company',
-  team: 'team', tm: 'team', usr: 'user', acct: 'account', inv: 'invoice', ord: 'order',
-  cus: 'customer', sub: 'subscription', repo: 'repository', file: 'file', wh: 'webhook',
-  tkt: 'ticket', msg: 'message', fld: 'folder',
-}
-
 const normalizeKey = (raw: string): string => raw.toLowerCase().replace(/[_-]/g, '')
+const entityKindFromKey = (key: string): string | null => entityKindFromKeyWith(key, MUTATION_VERB_PREFIX_RE)
+const firstEntityKind = (parts: readonly string[], skip: (part: string) => boolean): string | null =>
+  firstEntityKindWith(parts, GENERIC_PATH_SEGMENTS, entityKindFromKey, skip)
 
-function singularizeEntity(raw: string): string {
-  const s = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')
-  if (!s) return 'resource'
-  if (s.endsWith('ies') && s.length > 4) return `${s.slice(0, -3)}y`
-  if (s.endsWith('ses') && s.length > 4) return s.slice(0, -2)
-  if (s.endsWith('s') && !s.endsWith('ss') && s.length > 3) return s.slice(0, -1)
-  return s
-}
-
-function entityKindFromKey(key: string): string | null {
-  const trimmed = key.trim()
-  if (!trimmed || WRAPPER_OBJECT_KEYS.has(trimmed.toLowerCase())) return null
-  if (trimmed.toLowerCase().endsWith('_id') && trimmed.length > 3) return singularizeEntity(trimmed.slice(0, -3))
-  if (trimmed.endsWith('Id') && trimmed.length > 2) return singularizeEntity(trimmed.slice(0, -2))
-  const verbMatch = MUTATION_VERB_PREFIX_RE.exec(trimmed)
-  if (verbMatch?.[1]) return singularizeEntity(verbMatch[1])
-  if (/^[a-zA-Z][a-zA-Z0-9_-]{1,36}$/.test(trimmed)) return singularizeEntity(trimmed)
-  return null
-}
-
-/** First non-generic entity kind among name parts (in order); `skip` drops parts that can never name an entity. */
-function firstEntityKind(parts: readonly string[], skip: (part: string) => boolean): string | null {
-  for (const part of parts) {
-    if (!part || GENERIC_PATH_SEGMENTS.has(part.toLowerCase()) || skip(part)) continue
-    const fromKey = entityKindFromKey(part)
-    if (fromKey && !GENERIC_PATH_SEGMENTS.has(fromKey)) return fromKey
-  }
-  return null
-}
 function entityKindFromPath(path?: string): string | null {
   const segs = (path?.split('?')[0]?.split('#')[0] ?? '').split('/').filter(Boolean)
   for (let i = segs.length - 1; i >= 0; i -= 1) {
@@ -230,26 +158,17 @@ function entityKindFromPath(path?: string): string | null {
 }
 /** Multiplexed opId prefix (`gql:mutation:`, `graphql:`, `trpc:`, `jsonrpc:`, `msg:`) + operation-type words naming no entity. */
 const OP_ID_PREFIX_RE = /^(?:gql|graphql|trpc|jsonrpc|msg|next-action)(?::(?:query|mutation|subscription))?:/i
-const OP_TYPE_WORDS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription', 'batch', 'persisted', 'truncated', 'anonymous'])
 /** Entity named by an operation id (`gql:mutation:createInvoice`, `graphql:Mutation.createInvoice`, `trpc:invoice.get` -> `invoice`). */
 function entityKindFromOpId(opId?: string): string | null {
   const bare = opId?.trim().replace(OP_ID_PREFIX_RE, '') ?? ''
   if (!bare || /^(?:batch|persisted|truncated)\b/i.test(bare)) return null
-  // Innermost name first; operation names are never opaque ids (only bare hashes are skipped).
   const parts = (bare.split(/[,|]/)[0] ?? '').split(/[./:]/).reverse()
-  return firstEntityKind(parts, part => OP_TYPE_WORDS.has(part.toLowerCase()) || /^[0-9a-f]{16,}$/i.test(part))
+  return firstEntityKind(parts, part => isOpTypeWord(part) || /^[0-9a-f]{16,}$/i.test(part))
 }
 
 /** Singular entity kind (`/api/projects/42/tasks` -> `task`; none => `resource`); a multiplexed endpoint's `opId` wins over its path. */
 export function inferEntityKindFromPath(path: string, opId?: string): string {
   return entityKindFromOpId(opId) ?? entityKindFromPath(path) ?? 'resource'
-}
-
-function entityKindFromIdPrefix(resourceId: string): string | null {
-  const sep = resourceId.indexOf('_')
-  if (sep < 2 || sep > 10) return null
-  const prefix = resourceId.slice(0, sep).toLowerCase()
-  return PREFIX_TO_ENTITY[prefix] ?? null
 }
 
 function isSecretKey(rawKey: string): boolean {
@@ -271,16 +190,6 @@ function isSafeNonSecretEntityId(raw: unknown, keyed: boolean, secrets: readonly
   // Reuse Kovo's canonical redactor to guarantee no credential/JWT/API key ever enters the ledger.
   if (redact(val, secrets) !== val) return null
   return val
-}
-
-function isSafeTenantHeaderValue(raw: unknown, secrets: readonly NamedSecret[] = []): string | null {
-  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 && raw <= 9_007_199_254_740_991 ? String(raw) : null
-  if (typeof raw !== 'string') return null
-  const val = raw.trim()
-  if (!val || val.length > 128 || /[\s/?#=;:\r\n\0]/.test(val)) return null
-  if (val.startsWith('cap:') || val.toLowerCase().includes('[redacted') || TENANT_HEADER_IGNORED_VALUES.has(val.toLowerCase()) || TENANT_HEADER_SECRET_VAL_RE.test(val)) return null
-  if (isSafeNonSecretEntityId(val, true, secrets) !== null) return val
-  return TENANT_HEADER_SAFE_ID_RE.test(val) && redact(val, secrets) === val ? val : null
 }
 
 function classifyIdField(key: string): { isPrimary: boolean; isSecondaryFk: boolean } | null {
@@ -356,7 +265,7 @@ export function extractDeepEntityIds(
         continue
       }
       if (val && typeof val === 'object') {
-        const nextAncestors = WRAPPER_OBJECT_KEYS.has(key.toLowerCase()) ? ancestors : [...ancestors, key]
+        const nextAncestors = isWrapperObjectKey(key) ? ancestors : [...ancestors, key]
         walk(val, depth + 1, childPath, nextAncestors)
       }
     }
@@ -419,11 +328,20 @@ function normalizeSampleTemplate(method: string, path: string): string {
 export class PersonaObjectLedger {
   private readonly entries = new Map<string, PersonaObjectEntry>()
   private readonly personaMeta = new Map<string, { readonly tenant: string; readonly role: PersonaRoleKind }>()
-  private readonly tenantHeaders = new Map<string, Map<string, ObservedTenantHeader>>()
+  private readonly tenantHeaderTracker: PersonaTenantHeaderTracker
   private readonly maxEntries: number
 
   constructor(opts: { readonly principals?: readonly (GridPrincipal | PersonaHint)[]; readonly maxEntries?: number } = {}) {
     this.maxEntries = Math.max(16, opts.maxEntries ?? DEFAULT_MAX_ENTRIES)
+    this.tenantHeaderTracker = new PersonaTenantHeaderTracker({
+      headerPattern: TENANT_CONTEXT_HEADER_RE,
+      kindsByHeader: TENANT_HEADER_TO_ENTITY_KINDS,
+      maxPerPersona: MAX_TENANT_HEADERS_PER_PERSONA,
+      isSecretKey,
+      isSafeEntityId: isSafeNonSecretEntityId,
+      entityKindFromKey,
+      resolveIdentity: persona => parsePersonaIdentity(persona, this.personaMeta),
+    })
     if (opts.principals) this.registerPrincipals(opts.principals)
   }
 
@@ -566,61 +484,46 @@ export class PersonaObjectLedger {
 
   /** Record allowlisted non-secret tenant-context HTTP headers per persona (max 32/persona; never auth/cookie/secret). */
   recordObservedTenantHeaders(
-    personaId: string, headers: Readonly<Record<string, unknown>> | null | undefined,
+    personaId: string,
+    headers: Readonly<Record<string, unknown>> | null | undefined,
     opts: { readonly secrets?: readonly NamedSecret[]; readonly source?: TenantHeaderSource } = {},
   ): number {
-    if (!headers || typeof headers !== 'object') return 0
-    const cleanPersona = personaId.trim(); if (!cleanPersona) return 0
-    const resolved = parsePersonaIdentity(cleanPersona, this.personaMeta)
-    if (resolved.role === 'anon' || resolved.tenant === 'public') return 0
-    const personaKey = cleanPersona.toLowerCase(), secrets = opts.secrets ?? [], source: TenantHeaderSource = opts.source ?? 'observed_header'
-    let bucket = this.tenantHeaders.get(personaKey), added = 0
-    for (const [rawKey, rawVal] of Object.entries(headers)) {
-      const headerName = rawKey.trim().toLowerCase()
-      if (!TENANT_CONTEXT_HEADER_RE.test(headerName) || isSecretKey(headerName)) continue
-      const cleanVal = isSafeTenantHeaderValue(rawVal, secrets); if (!cleanVal) continue
-      if (!bucket) { bucket = new Map<string, ObservedTenantHeader>(); this.tenantHeaders.set(personaKey, bucket) }
-      const dedupKey = `${headerName}|${cleanVal}`, prev = bucket.get(dedupKey)
-      if (prev) {
-        if (TENANT_HEADER_SOURCE_RANK[source] < TENANT_HEADER_SOURCE_RANK[prev.source]) {
-          bucket.set(dedupKey, { headerName, value: cleanVal, personaId: cleanPersona, tenant: resolved.tenant, source })
-        }
-        continue
-      }
-      if (bucket.size >= MAX_TENANT_HEADERS_PER_PERSONA) break
-      bucket.set(dedupKey, { headerName, value: cleanVal, personaId: cleanPersona, tenant: resolved.tenant, source })
-      added += 1
-    }
-    return added
+    return this.tenantHeaderTracker.recordObserved(personaId, headers, opts)
   }
 
   /** List recorded tenant headers (plus entity-derived fallbacks when `opts.staticHeaderNames` is given). */
   listTenantHeaders(personaId?: string, opts: ListTenantHeadersOptions = {}): ObservedTenantHeader[] {
-    const targetKey = personaId?.trim().toLowerCase(), out: ObservedTenantHeader[] = [], seen = new Set<string>(), countByPersona = new Map<string, number>()
-    const pushIfRoom = (item: ObservedTenantHeader): void => {
-      const pKey = item.personaId.toLowerCase(), key = `${pKey}|${item.headerName}|${item.value}`, cur = countByPersona.get(pKey) ?? 0
-      if (seen.has(key) || cur >= MAX_TENANT_HEADERS_PER_PERSONA) return
-      seen.add(key); countByPersona.set(pKey, cur + 1); out.push(item)
-    }
-    if (targetKey) { for (const item of this.tenantHeaders.get(targetKey)?.values() ?? []) pushIfRoom(item) }
-    else { for (const bucket of this.tenantHeaders.values()) for (const item of bucket.values()) pushIfRoom(item) }
-    const staticNames = [...new Set((opts.staticHeaderNames ?? []).map(h => h.trim().toLowerCase()).filter(h => TENANT_CONTEXT_HEADER_RE.test(h)))].sort()
-    if (staticNames.length > 0) {
-      const sortedEntries = [...this.entries.values()].sort((a, b) => a.ownerPersona.localeCompare(b.ownerPersona) || a.entityKind.localeCompare(b.entityKind) || a.fieldName.localeCompare(b.fieldName) || a.resourceId.localeCompare(b.resourceId))
-      for (const headerName of staticNames) {
-        const kinds = TENANT_HEADER_TO_ENTITY_KINDS[headerName]; if (!kinds?.length) continue
-        const kindSet = new Set(kinds)
-        for (const entry of sortedEntries) {
-          if (entry.role === 'anon' || entry.tenant === 'public' || entry.tenant === 'unresolved') continue
-          if (targetKey && entry.ownerPersona.toLowerCase() !== targetKey) continue
-          const fieldKind = entityKindFromKey(entry.fieldName)
-          if (!kindSet.has(entry.entityKind.toLowerCase()) && (!fieldKind || !kindSet.has(fieldKind.toLowerCase()))) continue
-          const cleanVal = isSafeTenantHeaderValue(entry.resourceId); if (!cleanVal) continue
-          pushIfRoom({ headerName, value: cleanVal, personaId: entry.ownerPersona, tenant: entry.tenant, source: 'ledger_entity' })
+    return this.tenantHeaderTracker.list(this.entries.values(), personaId, opts)
+  }
+
+  /** Ingest a Plane-1 `CapturedWireFrame`: observed tenant headers + JSON/Flight/path/request entity IDs. */
+  ingestCapturedFrame(
+    frame: CapturedWireFrame,
+    secrets: readonly NamedSecret[] = [],
+  ): { readonly entitiesAdded: number; readonly headersAdded: number } {
+    return ingestCapturedFrameWith(frame, secrets, {
+      recordHeaders: (p, h, s) => this.recordObservedTenantHeaders(p, h, { secrets: s, source: 'observed_header' }),
+      ingestResponsePayload: (f, payload, ownerPersona, sec) =>
+        this.ingestLiveResponse({ origin: f.origin, method: f.method, path: f.pathAndQuery,
+          status: f.status, ownerPersona, responseJson: payload, secrets: sec }).length,
+      ingestPathIds: (f, ownerPersona, sec) =>
+        this.ingestRedirectOrPathIds({ origin: f.origin, urlOrPath: f.pathAndQuery,
+          ownerPersona, status: f.status, secrets: sec }).length,
+      ingestRequestPayload: (f, payload, ownerPersona, sec) => {
+        const { tenant, role } = parsePersonaIdentity(ownerPersona, this.personaMeta)
+        const tpl = normalizeSampleTemplate(f.method, f.pathAndQuery)
+        let added = 0
+        for (const it of extractDeepEntityIds(payload, { path: f.pathTemplate, secrets: sec })) {
+          const ok = this.record({
+            resourceId: it.resourceId, entityKind: it.entityKind, ownerPersona, tenant, role,
+            fieldName: it.fieldName, mintSource: 'browser', origin: f.origin.toLowerCase(),
+            ...(f.isMutation ? { sampleMutateTemplate: tpl } : { sampleReadTemplate: tpl }),
+          }, sec)
+          if (ok) added += 1
         }
-      }
-    }
-    return out.sort((a, b) => a.personaId.localeCompare(b.personaId) || a.headerName.localeCompare(b.headerName) || TENANT_HEADER_SOURCE_RANK[a.source] - TENANT_HEADER_SOURCE_RANK[b.source] || a.value.localeCompare(b.value))
+        return added
+      },
+    })
   }
 
   /** Ingest entity IDs from a live 2xx HTTP response (GraphQL / batched tRPC SuperJSON / REST). */
@@ -657,50 +560,24 @@ export class PersonaObjectLedger {
   /**
    * Harvest parent entity IDs from authenticated same-origin redirect `Location` targets or 2xx final URLs
    * (e.g. `/environments/<id>/surveys`, `/organizations/<id>/projects/<id>`).
-   * Strictly ignores unauthenticated/login/auth redirects, cross-origin URLs, and 4xx/5xx responses.
    */
   ingestRedirectOrPathIds(input: RedirectOrPathIngestInput): PersonaObjectEntry[] {
-    if (input.status !== undefined && (input.status < 200 || input.status >= 400)) return []
     const ownerPersona = input.ownerPersona.trim()
     if (!ownerPersona) return []
     const { tenant, role } = parsePersonaIdentity(ownerPersona, this.personaMeta)
     if (role === 'anon' || tenant === 'public' || tenant === 'unresolved') return []
-    const rawTarget = input.urlOrPath.trim()
-    if (!rawTarget || rawTarget.startsWith('#') || /^(?:javascript|data|mailto):/i.test(rawTarget)) return []
-    let pathname: string
-    try {
-      const base = new URL(input.origin)
-      const parsed = new URL(rawTarget, base)
-      if (parsed.origin.toLowerCase() !== base.origin.toLowerCase()) return []
-      pathname = parsed.pathname
-    } catch {
-      return []
-    }
-    if (!pathname || AUTH_REDIRECT_PATH_RE.test(pathname)) return []
-    const segs = pathname.split('/').filter(Boolean)
     const secrets = input.secrets ?? []
+    const candidates = extractRedirectPathEntities({
+      origin: input.origin, urlOrPath: input.urlOrPath, ...(input.status !== undefined ? { status: input.status } : {}),
+      authRedirectRe: AUTH_REDIRECT_PATH_RE, genericSegments: GENERIC_PATH_SEGMENTS, isSafeEntityId: isSafeNonSecretEntityId, secrets,
+    })
     const recorded: PersonaObjectEntry[] = []
-    for (let i = 0; i < segs.length - 1; i += 1) {
-      const meta = PATH_PARENT_SEGMENT_MAP[segs[i]!.toLowerCase()]
-      if (!meta) continue
-      let decoded = segs[i + 1]!
-      try { decoded = decodeURIComponent(decoded) } catch { /* keep raw segment */ }
-      const lowerVal = decoded.trim().toLowerCase()
-      if (!lowerVal || lowerVal in PATH_PARENT_SEGMENT_MAP || GENERIC_PATH_SEGMENTS.has(lowerVal)) continue
-      const cleanId = isSafeNonSecretEntityId(decoded, false, secrets)
-      if (!cleanId) continue
+    for (const c of candidates) {
       const entry: PersonaObjectEntry = {
-        resourceId: cleanId,
-        entityKind: meta.entityKind,
-        ownerPersona,
-        tenant,
-        role,
-        fieldName: meta.fieldName,
-        mintSource: 'resource_harvest',
-        origin: input.origin.toLowerCase(),
+        resourceId: c.resourceId, entityKind: c.entityKind, ownerPersona, tenant, role,
+        fieldName: c.fieldName, mintSource: 'resource_harvest', origin: input.origin.toLowerCase(),
       }
       if (this.record(entry, secrets)) recorded.push(entry)
-      i += 1
     }
     return recorded
   }

@@ -18,8 +18,17 @@ import {
   type MatrixSweepTransport,
 } from '../engine/index.ts'
 import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
+import {
+  confirmAutorizeAnomalies,
+  type ConfirmAutorizeAnomaliesResult,
+} from '../engine/autorize-confirm.ts'
+import { executeAutorizeReplay, type AutorizeReplayTransport } from '../engine/autorize-replay.ts'
 import { toBrokerRequest } from '../engine/live-adapters.ts'
-import { runOption7MatrixSweepPipeline } from '../engine/matrix-sweep-confirm.ts'
+import {
+  enrichMatrixSweepRoutes,
+  runOption7MatrixSweepPipeline,
+} from '../engine/matrix-sweep-confirm.ts'
+import { runStaticObligationSweep } from '../engine/static-obligation-sweep.ts'
 import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import { persistMatrixTenancyFinding } from '../verify/inline/matrix-tenancy-corroborator.ts'
@@ -75,6 +84,7 @@ export function createLlmTurnSource(
     },
     async drive(session) {
       recordSessionProtocolSurface(session)
+      await runPreSwarmAutorizeStage(session)
       const assetConcurrency = resolveV9AssetConcurrency(
         session.run,
         concurrency?.explicitOverride,
@@ -146,6 +156,172 @@ function recordSessionProtocolSurface(session: RunSession): void {
   } catch {
     /* ignore if closed */
   }
+}
+
+function autorizeSessionTransport(
+  session: RunSession,
+  executed?: RecordedRequestExchange[],
+): AutorizeReplayTransport {
+  const { graph, run, assignment, grant, secrets, metrics } = session
+  const breaker = graph.originBudgetBreaker
+  const hooks = {
+    aborted: () => graph.signal.aborted,
+    emitQuarantined: (msg: string, detail: Record<string, string | number>) => {
+      try {
+        graph.storage.event(run.id, 'host.quarantined', msg, {
+          assignmentId: assignment.id,
+          ...detail,
+        })
+      } catch {
+        /* ignore if closed */
+      }
+    },
+  }
+  return async req => {
+    try {
+      const res = await sendThroughHostBreaker(breaker, req.origin, hooks, () =>
+        graph.broker.executeHttp(
+          {
+            origin: req.origin,
+            method: req.method.toUpperCase() as
+              | 'GET'
+              | 'HEAD'
+              | 'OPTIONS'
+              | 'POST'
+              | 'PUT'
+              | 'PATCH'
+              | 'DELETE',
+            pathAndQuery: req.pathAndQuery,
+            headers: req.headers,
+            ...(req.body !== undefined ? { body: req.body } : {}),
+            ...(req.persona ? { persona: req.persona } : {}),
+            ...(req.csrfBind ? { csrfBind: true } : {}),
+            assignmentId: assignment.id,
+            timeoutMs: breaker.requestTimeoutMs,
+            secrets,
+          },
+          grant,
+          graph.signal,
+        ),
+      )
+      metrics.probesSent += 1
+      const saved = graph.exchangeRecorder.record({
+        assignmentId: assignment.id,
+        exchange: res,
+        secrets,
+        requestedPersona: req.persona,
+      })
+      executed?.push({
+        exchangeId: saved.id,
+        origin: res.origin,
+        method: res.method,
+        pathAndQuery: res.pathAndQuery,
+        status: res.status,
+        timestampMs: Date.now(),
+        ...(req.persona ? { persona: req.persona } : {}),
+      })
+      return {
+        status: res.status,
+        responseHeaders: res.respHeaders ?? {},
+        responseBody: stripNamedSecrets(res.body ?? '', secrets),
+        hostExchangeId: saved.id,
+      }
+    } catch {
+      return null
+    }
+  }
+}
+
+/**
+ * C24 Pass 1: shared `$0` Autorize pre-swarm stage executed identically by BOTH `--no-llm` and `agentic` sessions.
+ * Populates `session.autorizeDossiers` and confirms cross-tenant / premise-backed RBAC anomalies via the untouched kernel.
+ */
+async function runPreSwarmAutorizeStage(
+  session: RunSession,
+  executed?: RecordedRequestExchange[],
+): Promise<ConfirmAutorizeAnomaliesResult | null> {
+  const { graph, run, assignment, secrets, findingSink } = session
+  const { storage, signal } = graph
+  if (session.approvedOrigins.length === 0 || signal.aborted) return null
+  const shouldStop = (): string | null =>
+    signal.aborted ? 'aborted' : Date.now() >= session.deadlineMs ? 'timed_out' : null
+  const onEvent = (kind: string, message: string, detail: Record<string, unknown>): void => {
+    try {
+      storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail })
+    } catch {
+      /* ignore if closed */
+    }
+  }
+  const transport = autorizeSessionTransport(session, executed)
+  const fallbackRoutes =
+    graph.capturedWireVault.listReplayable().length === 0
+      ? enrichMatrixSweepRoutes({
+          baseRoutes: session.routes,
+          primaryOrigin: session.primaryOrigin,
+          ...(session.repoDir !== undefined ? { repoDir: session.repoDir } : {}),
+          obligations: session.obligations,
+          policyLeads: session.policyLeads,
+          sdlOperations: session.sdlOperations,
+        })
+      : session.routes
+  const fallback = await runStaticObligationSweep({
+    vault: graph.capturedWireVault,
+    personaLedger: session.personaLedger,
+    principals: session.principals,
+    routes: fallbackRoutes,
+    policyLeads: session.policyLeads,
+    allowedOrigins: session.approvedOrigins,
+    transport,
+    secrets,
+    signal,
+    shouldStop,
+  })
+  if (graph.capturedWireVault.listReplayable().length === 0) return null
+  const replay = await executeAutorizeReplay({
+    vault: graph.capturedWireVault,
+    personaLedger: session.personaLedger,
+    principals: session.principals,
+    transport,
+    signal,
+    shouldStop,
+  })
+  const confirm = await confirmAutorizeAnomalies({
+    anomalies: replay.anomalies,
+    vault: graph.capturedWireVault,
+    principals: session.principals,
+    transport,
+    hostRolePremises: session.hostRolePremises,
+    canaryRunId: graph.canaryRegistry.runId,
+    signal,
+    shouldStop,
+    onEvent,
+    onConfirmed: outcome =>
+      persistMatrixTenancyFinding({
+        storage,
+        run,
+        assignment,
+        outcome,
+        secrets,
+        sink: findingSink,
+      }),
+  })
+  session.autorizeDossiers.push(...confirm.dossiers)
+  onEvent(
+    'autorize.pre_swarm.completed',
+    `Autorize pre-swarm stage completed (${confirm.confirmed.length} confirmed, ${confirm.dossiers.length} dossiers).`,
+    {
+      turnSource: session.turnSource,
+      fallbackActivated: fallback.activated,
+      fallbackFramesCaptured: fallback.framesCaptured,
+      framesConsidered: replay.framesConsidered,
+      armsSent: replay.armsSent,
+      anomaliesFound: replay.anomalies.length,
+      confirmed: confirm.confirmed.length,
+      dossiers: confirm.dossiers.length,
+      rejected: confirm.rejected,
+    },
+  )
+  return confirm
 }
 
 /**
@@ -257,6 +433,7 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
   try {
     recordSessionProtocolSurface(session)
     if (session.approvedOrigins.length > 0 && !signal.aborted) {
+      const autorizeConfirm = await runPreSwarmAutorizeStage(session, executed)
       // ONE authoritative pipeline for BOTH modes (enrich -> seed -> pre-sweep FK confirm -> sweep -> kernel confirm) over the run's registry + breaker.
       const out = await runOption7MatrixSweepPipeline({
         allowedOrigins: [...session.approvedOrigins],
@@ -290,7 +467,18 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
           }),
       })
       sweep = out.result
-      confirm = out.confirm
+      confirm = autorizeConfirm
+        ? {
+            confirmed: [...autorizeConfirm.confirmed, ...out.confirm.confirmed],
+            findingIds: [...autorizeConfirm.findingIds, ...out.confirm.findingIds],
+            remainingLeads: out.confirm.remainingLeads,
+            attempted: autorizeConfirm.attempted + out.confirm.attempted,
+            rejected: autorizeConfirm.rejected + out.confirm.rejected,
+            rejectedReasons: [...autorizeConfirm.rejectedReasons, ...out.confirm.rejectedReasons],
+            elapsedMs: autorizeConfirm.elapsedMs + out.confirm.elapsedMs,
+            ...(out.confirm.helperFaults ? { helperFaults: out.confirm.helperFaults } : {}),
+          }
+        : out.confirm
       const tel = out.telemetry
       try {
         storage.addFact(run, assignment, {

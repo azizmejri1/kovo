@@ -636,6 +636,43 @@ export function resolveMatrixSweepConfirmReserveMs(laneWindowMs: number): number
   return Number.isFinite(laneWindowMs) && laneWindowMs > 0 ? Math.min(d.graceMs, Math.floor(laneWindowMs * d.share)) : 0
 }
 
+// ---- C24 Autorize: Plane-1 CapturedWireVault, browser harvest navigation & tenant-header swap ceilings ----
+
+/**
+ * Physical OOM guard for the run's Plane-1 `CapturedWireVault` (16 MiB). Past this ceiling the vault evicts oldest
+ * frames FIFO and counts every eviction in `autorize.vault.frames_evicted` (never silent).
+ */
+export const CAPTURED_WIRE_VAULT_MAX_BYTES = 16 * 1024 * 1024
+
+/**
+ * Physical browser-navigation ceilings for the stratified multi-persona Autorize harvest (`autorize-harvester.ts`):
+ * bounds Chromium page visits per primary owner pass, per bootstrap persona pass, and link-expansion depth.
+ */
+export const AUTORIZE_HARVEST_NAV_BUDGET = {
+  primaryPages: 24,
+  bootstrapPages: 8,
+  maxDepth: 3,
+} as const
+
+/**
+ * Scaled tenant-header swap slot budget (`matrix-sweep-tenant-headers.ts`): scales with candidate routes above the
+ * `floor` up to a finite `hardMax` DoS ceiling, replacing the legacy unscaled micro-cap.
+ */
+export const TENANT_HEADER_SWAP_SLOT_BUDGET = {
+  floor: 12,
+  perRoute: 1,
+  hardMax: 64,
+} as const
+
+export function resolveTenantHeaderSwapSlotBudget(candidateRoutes: number, explicit?: number): number {
+  const d = TENANT_HEADER_SWAP_SLOT_BUDGET
+  if (explicit !== undefined && Number.isFinite(explicit)) {
+    return Math.max(0, Math.min(d.hardMax, Math.floor(explicit)))
+  }
+  const routes = Number.isFinite(candidateRoutes) ? Math.max(0, Math.floor(candidateRoutes)) : 0
+  return Math.min(d.hardMax, Math.max(d.floor, routes * d.perRoute))
+}
+
 // ---- Table bindings for the resolver sub-modules (`src/server/core/budgets/run-safety-budgets-*.ts`) ----
 
 const ASYNC_POLL_LEDGER_TABLES: AsyncPollLedgerTables = Object.freeze({

@@ -198,3 +198,188 @@ test('agentic and --no-llm open an identical RunSession and each composes/closes
   )
   assert.notEqual(nullGraph.credentialProvenance, agenticGraph.credentialProvenance)
 })
+
+test('RunGraph.browser, CapturedWireVault -> PersonaObjectLedger subscription, and shared $0 Autorize stage preserve mode parity', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-c24-parity-'))
+  const storage = new Store(dir)
+  const { runId } = await setupApprovedRun(storage, {
+    environment: 'public',
+    seeds: [ORIGIN],
+    tier: 2,
+    budgetRequests: 200,
+    personas: [
+      {
+        handle: 'org_a_owner',
+        roleLabel: 'org-a owner',
+        authKind: 'bearer',
+        secret: `tok_c24_a_${randomUUID().replace(/-/g, '')}`,
+      },
+      {
+        handle: 'org_b_owner',
+        roleLabel: 'org-b owner',
+        authKind: 'bearer',
+        secret: `tok_c24_b_${randomUUID().replace(/-/g, '')}`,
+      },
+    ],
+  })
+  storage.upsertEndpoint({
+    runId,
+    origin: ORIGIN,
+    method: 'GET',
+    pathTemplate: '/api/invoices',
+    source: 'openapi',
+  })
+  storage.upsertEndpoint({
+    runId,
+    origin: ORIGIN,
+    method: 'GET',
+    pathTemplate: '/api/invoices/:id',
+    source: 'openapi',
+  })
+  storage.updateRun(runId, { status: 'running', phase: 'threat_model' })
+  const canaryBroker = new CanaryBroker({ storage })
+  const fakeBrowser = { kind: 'test-browser' } as unknown as NonNullable<RunComposeDeps['browser']>
+  t.after(() => {
+    disposeRunScope(runId)
+    storage.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const liveBroker = {
+    executeHttp: async (req: BrokerHttpRequest) => {
+      const persona = req.persona ?? null
+      const ok = (body: unknown) => ({
+        origin: req.origin,
+        finalOrigin: req.origin,
+        redirectOrigins: [],
+        method: req.method,
+        pathAndQuery: req.pathAndQuery,
+        personaHandle: persona,
+        status: 200,
+        mediaType: 'application/json',
+        reqHeaders: req.headers ?? {},
+        respHeaders: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        durationMs: 1,
+      })
+      if (!persona) {
+        return {
+          origin: req.origin,
+          finalOrigin: req.origin,
+          redirectOrigins: [],
+          method: req.method,
+          pathAndQuery: req.pathAndQuery,
+          personaHandle: null,
+          status: 401,
+          mediaType: 'application/json',
+          reqHeaders: req.headers ?? {},
+          respHeaders: { 'content-type': 'application/json' },
+          body: '{"error":"unauthenticated"}',
+          durationMs: 1,
+        }
+      }
+      if (req.pathAndQuery === '/api/invoices') {
+        return ok(
+          persona === 'org_a_owner'
+            ? {
+                items: [{ id: 'inv_a_7701', tenant: 'org-a', title: 'Alpha Invoice', total: 9900 }],
+              }
+            : {
+                items: [{ id: 'inv_b_8802', tenant: 'org-b', title: 'Beta Invoice', total: 4400 }],
+              },
+        )
+      }
+      if (req.pathAndQuery === '/api/invoices/inv_a_7701') {
+        return ok({ id: 'inv_a_7701', tenant: 'org-a', total: 9900 })
+      }
+      return {
+        origin: req.origin,
+        finalOrigin: req.origin,
+        redirectOrigins: [],
+        method: req.method,
+        pathAndQuery: req.pathAndQuery,
+        personaHandle: persona,
+        status: 404,
+        mediaType: 'application/json',
+        reqHeaders: req.headers ?? {},
+        respHeaders: { 'content-type': 'application/json' },
+        body: '{"error":"not_found"}',
+        durationMs: 1,
+      }
+    },
+  }
+
+  const deps: RunComposeDeps = {
+    storage,
+    broker: liveBroker as never,
+    browser: fakeBrowser,
+    personaAuth: new PersonaAuthManager(),
+    canaryBroker,
+    profiles: [],
+    signal: new AbortController().signal,
+    maxDurationMs: 60_000,
+    permitted: () => true,
+  }
+
+  const agenticGraph = composeRun(deps, storage.run(runId))
+  assert.equal(agenticGraph.browser, fakeBrowser, 'RunGraph.browser binds composition-root browser')
+  // Pre-existing frame in vault + frame recorded after openRunSession must both hydrate personaLedger.
+  agenticGraph.capturedWireVault.record({
+    origin: ORIGIN,
+    method: 'GET',
+    path: '/api/invoices',
+    requestHeaders: { accept: 'application/json', 'x-tenant-id': 'org-a' },
+    responseStatus: 200,
+    responseHeaders: { 'content-type': 'application/json' },
+    responseBody: JSON.stringify({
+      items: [{ id: 'inv_a_7701', tenant: 'org-a', title: 'Alpha Invoice', total: 9900 }],
+    }),
+    personaLabel: 'org_a_owner',
+    hostExchangeId: 'ex-pre-1',
+  })
+  const agentic = openRunSession(agenticGraph, storage.run(runId), createLlmTurnSource())
+  agenticGraph.capturedWireVault.record({
+    origin: ORIGIN,
+    method: 'GET',
+    path: '/api/invoices/inv_a_7701',
+    requestHeaders: { accept: 'application/json' },
+    responseStatus: 200,
+    responseHeaders: { 'content-type': 'application/json' },
+    responseBody: JSON.stringify({ id: 'inv_a_7701', tenant: 'org-a', total: 9900 }),
+    personaLabel: 'org_a_owner',
+    hostExchangeId: 'ex-pre-2',
+  })
+  assert.ok(
+    agentic.personaLedger
+      .listTenantHeaders('org_a_owner')
+      .some(h => h.headerName === 'x-tenant-id' && h.value === 'org-a'),
+  )
+  assert.ok(agentic.personaLedger.list().some(e => e.resourceId === 'inv_a_7701'))
+  assert.deepEqual(agentic.autorizeDossiers, [])
+  const agenticDigest = agentic.digest()
+  await agentic.dispose()
+
+  const nullGraph = composeRun(deps, storage.run(runId))
+  const nullSource = createNullTurnSource()
+  let nullDigest: ReturnType<RunSession['digest']> | null = null
+  let nullDossiers = 0
+  const summary = await runRunSession(nullGraph, storage.run(runId), {
+    ...nullSource,
+    drive: async session => {
+      nullDigest = session.digest()
+      const res = await nullSource.drive(session)
+      nullDossiers = session.autorizeDossiers.length
+      return res
+    },
+  })
+  assert.deepEqual(
+    nullDigest,
+    agenticDigest,
+    'agentic and --no-llm sessions open identically with CapturedWireVault + browser',
+  )
+  assert.ok(nullDossiers >= 1, 'shared $0 Autorize pre-swarm stage records dossiers on RunSession')
+  assert.ok(
+    summary.confirmedPersisted >= 1,
+    'shared $0 Autorize pre-swarm stage confirms cross-tenant read via untouched kernel',
+  )
+})

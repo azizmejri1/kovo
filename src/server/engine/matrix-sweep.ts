@@ -10,11 +10,10 @@ import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from
 import type { ExecutableLeadInput } from './engine-types.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
 import { withSuffixGraphqlOperations, buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected, slotStratum, stratifiedSlotOrder, structuralSlotScore } from './matrix-sweep-protocol-slots.ts'
-import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
+import { buildTenantHeaderBaselineHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import { buildPrincipalTopologyGraph, SYNTHETIC_FALLBACK_PERSONAS, type PrincipalTopologyGraph } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
-import { createGqlRepairCache, exemplarGqlScalarSelection, type GqlRepairStats } from './matrix-sweep-gql-repair.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 
@@ -83,7 +82,6 @@ export interface MatrixSweepResult {
   readonly sweepId: string; readonly slotsPlanned: number; readonly slotsExecuted: number; readonly anomaliesFound: number
   readonly leadsProduced: readonly ExecutableLeadInput[]; readonly anomalies?: readonly MatrixSweepAnomaly[]; readonly confirmedCount?: number
   readonly seededObjectsCount?: number; readonly enrichedRoutesCount?: number; readonly elapsedMs: number; readonly aborted: boolean
-  readonly gqlRepair?: GqlRepairStats // GraphQL validation repair/skip telemetry
   readonly slotsTotal?: number; readonly slotsProbed?: number; readonly slotsUnreached?: number; readonly stopReason?: string // exact coverage: total = probed + skipped + unreached; stopReason = envelope that ended it
 }
 export interface MatrixSweepTelemetry {
@@ -191,107 +189,6 @@ function pickEntityVictimEntry(entity: string, entries: readonly PersonaObjectEn
   }
   return allowFallback ? (entries.find(e => isPrimaryIdField(e.fieldName)) ?? entries[0]) : undefined
 }
-const discoverGqlScalarSelection = (field: string, exemplars: readonly WireExemplar[], op?: GraphqlSdlOperation): string =>
-  exemplarGqlScalarSelection(field, exemplars, op) ?? (GQL_GENERIC_RE.test(field) ? '__typename id' : 'id')
-
-function planExpandedProtocolSlots(args: {
-  readonly routes: readonly GridRoute[]; readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly exemplars: readonly WireExemplar[]
-  readonly victimEntries: readonly PersonaObjectEntry[]; readonly victimTenant: string; readonly victimOwner: MatrixSweepPersona | undefined
-  readonly crossAttacker: MatrixSweepPersona | undefined; readonly intraActor: MatrixSweepPersona | undefined
-  readonly policyLeads: readonly MissingRoleGuardLead[]; readonly runtimeServerActions: readonly RuntimeServerAction[]; readonly slots: MatrixSweepSlot[]
-}): void {
-  const { routes, sdlOperations, exemplars, victimEntries, victimTenant, victimOwner, crossAttacker, intraActor, policyLeads, runtimeServerActions, slots } = args
-  const victimPersona = victimOwner?.persona ?? null, existingKeys = new Set(slots.map(slotKey))
-  const leadSyms = new Set(policyLeads.flatMap(l => [l.enclosingSymbol, l.operationHint, l.resource].filter(Boolean).map(s => s.toLowerCase())))
-  const hasLead = (name: string): boolean => { const lc = name.toLowerCase(); return leadSyms.has(lc) || [...leadSyms].some(s => s.length >= 4 && lc.includes(s)) }
-  const pushNew = (s: MatrixSweepSlot): void => { const k = slotKey(s); if (!existingKeys.has(k)) { existingKeys.add(k); slots.push(s) } }
-  const postJsonReq = (path: string, bodyObj: unknown, mutationFields?: readonly string[], idSlot?: MatrixSweepIdSlot): MatrixSweepRequest => {
-    const dec = decodeProtocolRequest({ method: 'POST', path, headers: { 'content-type': 'application/json' }, body: bodyObj })
-    return { transport: dec.transport, method: 'POST', path, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, ...(mutationFields?.length ? { mutationFields } : {}), body: JSON.stringify(bodyObj), ...(idSlot ? { idSlot } : {}) }
-  }
-  let primaryGql: string | null = null, metaGql: string | null = null
-  for (const r of routes) { if (r.isAuthInfra) continue; const c = r.pathTemplate.split('?')[0]?.trim() ?? ''; if (!primaryGql && GQL_PATH_RE.test(c)) primaryGql = c; if (!metaGql && GQL_META_PATH_RE.test(c)) metaGql = c }
-  const seenSdl = new Set<string>()
-  for (const op of [...sdlOperations].sort((a, b) => a.type.localeCompare(b.type) || a.field.localeCompare(b.field))) {
-    const sk = `${op.type}:${op.field}`
-    if (seenSdl.has(sk) || !GQL_IDENT_RE.test(op.field) || op.field.startsWith('__') || AUTH_OP_SKIP_RE.test(op.field)) continue
-    seenSdl.add(sk)
-    const gqlPath = op.file.toLowerCase().includes('metadata') && metaGql ? metaGql : (primaryGql ?? metaGql ?? '/graphql')
-    const entity = op.field.replace(/^(?:get|findOne|findMany|findBy|find|fetch|load|read|list|delete|remove|update|create|invite|revoke)/, '').replace(/(?:ById|ByUuid|BySlug|One|Settings|Role|Member|Members)$/, '') || op.field
-    if (op.type === 'Query') {
-      if (GQL_VIEWER_RE.test(op.field)) continue
-      const isList = GQL_LIST_PREFIX_RE.test(op.field) || op.field === 'people' || op.field === 'children' || (op.field.endsWith('s') && op.field.length > 3 && !GQL_NON_PLURAL_S_RE.test(op.field))
-      const scalars = discoverGqlScalarSelection(op.field, exemplars, op), entry = isList ? undefined : pickEntityVictimEntry(entity, victimEntries, true)
-      const qBody = (prefix: string) => !isList && entry
-        ? { query: `query ${prefix}_${op.field}($id: ID!) { ${op.field}(id: $id) { ${scalars} } }`, operationName: `${prefix}_${op.field}`, variables: { id: entry.resourceId } }
-        : { query: `query ${prefix}_${op.field} { ${op.field} { ${scalars} } }`, operationName: `${prefix}_${op.field}`, variables: {} }
-      if (crossAttacker) {
-        const gqlIdSlot: MatrixSweepIdSlot | undefined = !isList && entry ? { transport: 'graphql', location: 'body', fieldName: 'id', originalValue: entry.resourceId } : undefined
-        const slot = makeReadSlot(!isList && entry ? `cross_tenant_primary_id:gql:${crossAttacker.persona}:${op.field}:${entry.resourceId}` : `cross_tenant_primary_id:gql-list:${crossAttacker.persona}:${op.field}`, crossAttacker, entry?.ownerPersona.trim() || victimPersona, victimTenant, postJsonReq(gqlPath, qBody(!isList && entry ? 'MatrixRead' : 'MatrixList'), undefined, gqlIdSlot), !isList && entry ? `GraphQL SDL Query ${op.field} on ${gqlPath} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}` : `GraphQL SDL collection Query ${op.field} on ${gqlPath} [collection]`)
-        const k = slotKey(slot), prevIdx = scalars !== 'id' ? slots.findIndex(s => slotKey(s) === k) : -1
-        if (prevIdx >= 0) slots[prevIdx] = slot; else pushNew(slot)
-      }
-      if (intraActor && (PRIVILEGED_READ_OP_RE.test(op.field) || hasLead(op.field))) {
-        pushNew(makeIntraSlot(`intra_tenant_role_premise:gql-read:${op.field}`, intraActor, victimTenant, postJsonReq(gqlPath, qBody('MatrixRbacRead')), 'owner', `GraphQL SDL privileged read Query ${op.field} on ${gqlPath}`, { victimPersona }))
-      }
-    } else if (op.type === 'Mutation' && intraActor && (PRIVILEGED_ROLE_OP_RE.test(op.field) || hasLead(op.field))) {
-      const entry = pickEntityVictimEntry(entity, victimEntries, true)
-      const bodyObj = entry ? { query: `mutation MatrixMut_${op.field}($id: ID!) { ${op.field}(id: $id) { id } }`, operationName: `MatrixMut_${op.field}`, variables: { id: entry.resourceId } } : { query: `mutation MatrixMut_${op.field} { ${op.field} { id } }`, operationName: `MatrixMut_${op.field}`, variables: {} }
-      pushNew(makeIntraSlot(`intra_tenant_role_premise:gql:${op.field}`, intraActor, victimTenant, postJsonReq(gqlPath, bodyObj), 'owner', `GraphQL SDL privileged Mutation ${op.field} on ${gqlPath}`))
-    }
-  }
-  for (const r of [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))) {
-    if (r.isAuthInfra) continue
-    const clean = (r.pathTemplate.split('?')[0] ?? '').split('#')[0]?.trim() ?? '', tm = TRPC_ROUTE_RE.exec(clean)
-    if (tm && !AUTH_OP_SKIP_RE.test(tm[2]!)) {
-      const prefix = tm[1]!, proc = tm[2]!, parts = proc.split('.').filter(Boolean), action = parts[parts.length - 1] ?? '', router = parts.length > 1 ? parts[parts.length - 2]! : ''
-      if (!action || GQL_VIEWER_RE.test(action)) continue
-      const isMut = MUTATING_METHODS.has(r.method.toUpperCase()) || TRPC_MUT_ACTION_RE.test(action), entity = router || action.replace(/^(?:get|find|list|fetch|load|read|create|update|delete|remove)/i, '')
-      const entry = pickEntityVictimEntry(entity, victimEntries, true)
-      if (!isMut) {
-        const isList = TRPC_LIST_ACTION_RE.test(action) || /^find(?!One$|By)[A-Z]/i.test(action) || (/^get[A-Z].*s$/.test(action) && !GQL_NON_PLURAL_S_RE.test(action))
-        const payload: Record<string, unknown> = !isList && entry ? { id: entry.resourceId, ...(!isPrimaryIdField(entry.fieldName) ? { [entry.fieldName]: entry.resourceId } : {}) } : {}
-        const wirePath = `${prefix}/${proc}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`, dec = decodeProtocolRequest({ method: 'GET', path: wirePath })
-        const trpcIdSlot: MatrixSweepIdSlot | undefined = !isList && entry ? { transport: 'trpc', location: 'query', fieldName: 'id', originalValue: entry.resourceId, superjson: true } : undefined
-        const req: MatrixSweepRequest = { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, ...(trpcIdSlot ? { idSlot: trpcIdSlot } : {}) }
-        if (crossAttacker) pushNew(makeReadSlot(!isList && entry ? `cross_tenant_primary_id:trpc:${crossAttacker.persona}:${proc}:${entry.resourceId}` : `cross_tenant_primary_id:trpc-list:${crossAttacker.persona}:${proc}`, crossAttacker, (!isList && entry ? entry.ownerPersona.trim() : null) || victimPersona, victimTenant, req, !isList && entry ? `tRPC read procedure ${proc} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}` : `tRPC collection read procedure ${proc} [collection]`))
-        if (intraActor && (PRIVILEGED_READ_OP_RE.test(proc) || hasLead(proc))) pushNew(makeIntraSlot(`intra_tenant_role_premise:trpc-read:${proc}`, intraActor, victimTenant, req, 'owner', `tRPC privileged read procedure ${proc}`, { victimPersona }))
-      } else {
-        const isApiTrpc = /^\/api\/trpc\//i.test(clean), wirePath = `${prefix}/${proc}`
-        if (intraActor && (PRIVILEGED_ROLE_OP_RE.test(proc) || hasLead(proc))) {
-          const payload: Record<string, unknown> = { ...(entry ? { id: entry.resourceId, ...(!isPrimaryIdField(entry.fieldName) ? { [entry.fieldName]: entry.resourceId } : {}) } : {}), name: 'kovo_qa_probe', title: 'kovo_qa_probe' }
-          pushNew(makeIntraSlot(`intra_tenant_role_premise:trpc:${proc}`, intraActor, victimTenant, postJsonReq(wirePath, isApiTrpc ? { json: payload } : payload), 'owner', `tRPC privileged mutation ${proc}`))
-        }
-        if (crossAttacker && victimEntries.length > 0 && (/^(?:create|new|add|insert)[A-Z0-9_]*$/i.test(action) || (TRPC_UPDATE_ACTION_RE.test(action) && !PRIVILEGED_ROLE_OP_RE.test(proc)))) {
-          const isUpd = TRPC_UPDATE_ACTION_RE.test(action), fkEntry = isUpd ? entry : (victimEntries.find(e => isSecondaryFkField(e.fieldName)) ?? entry)
-          if (fkEntry) {
-            const fkField = isUpd ? 'id' : (isPrimaryIdField(fkEntry.fieldName) ? `${fkEntry.entityKind}Id` : fkEntry.fieldName)
-            const payload = { [fkField]: fkEntry.resourceId, name: 'kovo_qa_probe', title: 'kovo_qa_probe' }
-            pushNew(makeFkSlot(`cross_tenant_secondary_fk:create:${crossAttacker.persona}:${wirePath}:${fkField}:${fkEntry.resourceId}`, crossAttacker, fkEntry.ownerPersona.trim() || victimPersona, victimTenant, postJsonReq(wirePath, isApiTrpc ? { json: payload } : payload, [fkField]), `cross-tenant tRPC ${isUpd ? 'update' : 'create'} (${fkField}=${fkEntry.resourceId}) on POST ${wirePath}`))
-          }
-        }
-      }
-      continue
-    }
-    if (!MUTATING_METHODS.has(r.method.toUpperCase()) && !TEMPLATE_PARAM_RE.test(clean) && API_REST_PREFIX_RE.test(clean) && !REST_READ_SKIP_RE.test(clean)) {
-      const leaf = clean.split('/').filter(Boolean).pop()?.toLowerCase().replace(/s$/, '') ?? ''
-      const parentFk = victimEntries.find(e => READABLE_SECONDARY_FK_FIELDS.has(normKey(e.fieldName)) && e.entityKind.toLowerCase().replace(/s$/, '') !== leaf)
-      const qPath = parentFk && !r.pathTemplate.includes('?') ? `${clean}?${encodeURIComponent(parentFk.fieldName)}=${encodeURIComponent(parentFk.resourceId)}` : clean
-      const qSlot: MatrixSweepIdSlot | undefined = parentFk && !r.pathTemplate.includes('?') ? { transport: 'rest', location: 'query', fieldName: parentFk.fieldName, originalValue: parentFk.resourceId } : undefined
-      if (crossAttacker) pushNew(makeReadSlot(`cross_tenant_primary_id:rest-col:${crossAttacker.persona}:${clean}`, crossAttacker, parentFk?.ownerPersona.trim() || victimPersona, victimTenant, requestFor(r.method, qPath, undefined, undefined, qSlot), `API REST collection read ${r.method} ${qPath} [collection]`))
-      if (intraActor && hasLead(clean)) pushNew(makeIntraSlot(`intra_tenant_role_premise:rest-read:${clean}`, intraActor, victimTenant, requestFor(r.method, qPath), 'owner', `API REST privileged read ${r.method} ${clean}`, { victimPersona }))
-    }
-  }
-  if (intraActor && runtimeServerActions.length > 16) {
-    for (const a of [...runtimeServerActions].sort((x, y) => x.actionId.localeCompare(y.actionId))) {
-      const name = a.exportName?.trim() ?? '', id = a.actionId.trim(); if (!name || !id || (!PRIVILEGED_ROLE_OP_RE.test(name) && !hasLead(name))) continue
-      const pagePath = a.pageRoute?.trim()?.startsWith('/') ? a.pageRoute.trim() : '/', headers = { 'Next-Action': id, Accept: 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8' }, body = JSON.stringify([victimEntries[0]?.resourceId ?? 'kovo_qa'])
-      const dec = decodeProtocolRequest({ method: 'POST', path: pagePath, headers, body })
-      pushNew(makeIntraSlot(`intra_tenant_role_premise:next-action:${name}:${id.slice(0, 12).toLowerCase()}`, intraActor, victimTenant, { transport: dec.transport, method: 'POST', path: pagePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, headers, body }, 'owner', `Next.js Server Action ${name} (${pagePath})`))
-    }
-  }
-}
-
 function planHydratedFallbacks(
   routes: readonly GridRoute[], policyLeads: readonly MissingRoleGuardLead[], victimEntries: readonly PersonaObjectEntry[],
   victimExemplarCount: number, victimTenant: string, victimOwner: MatrixSweepPersona | undefined,
@@ -457,8 +354,14 @@ function planFrameSlots(ctx: SweepPlanCtx, frame: SweepFrameActors): { readonly 
   planHydratedFallbacks(routes, boundLeads, victimEntries, victimExemplarCount, victimTenant, victimOwner, crossAttacker, intraActor, slots,
     skipped)
   planProtocolMatrixSlots({ sdlOperations: input.sdlOperations ?? [], routes, victimEntries, victimTenant, crossAttacker, intraActor, policyLeads: boundLeads, obligations, exemplars, ...(input.runtimeServerActions ? { runtimeServerActions: input.runtimeServerActions } : {}), slots, slotScores })
-  planExpandedProtocolSlots({ routes, sdlOperations: input.sdlOperations ?? [], exemplars, victimEntries, victimTenant, victimOwner, crossAttacker, intraActor, policyLeads: boundLeads, runtimeServerActions: input.runtimeServerActions ?? [], slots })
-  slots.push(...planTenantHeaderSwapSlots({ ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries, ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}), ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}), maxSlots: Math.min(12, maxSlots) }))
+  slots.push(
+    ...planTenantHeaderSwapSlots({
+      ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries,
+      ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}),
+      ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}),
+      ...(Number.isFinite(maxSlots) ? { maxSlots } : {}),
+    }),
+  )
   return { slots, skipped, slotScores }
 }
 
@@ -467,7 +370,6 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
   const input = withSuffixGraphqlOperations(rawInput), personas = (input.personas && input.personas.length > 0 ? input.personas : SYNTHETIC_FALLBACK_PERSONAS)
     .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.anonymous ? 'anon' : normalizeCanonicalRole(p.role, parsePersonaIdentity(p.persona).role) }))
   const exemplars = input.catalog ? input.catalog.list() : []
-  harvestExemplarTenantHeaders(input.ledger, exemplars)
   const entries = ledgerEntries(input.ledger), obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id)), routes = input.routes ?? []
   // C8-S6 topology (no tenant-label preference): the primary frame (with its intra actor) plus every further `topology.pairs()` cross-tenant pair (count
   // <= tenants x (tenants - 1), bounded by personas). ONE stratified order over every frame's slots keeps tier semantics (destructive last) global; primary wins ties.
@@ -505,14 +407,6 @@ export function personasFromGridPrincipals(principals: readonly GridPrincipal[] 
     return { persona: p.id, tenant: anonymous ? 'public' : tenant, role: anonymous ? 'anon' : role, anonymous }
   })
 }
-function hydrateSkeletonValue(node: unknown): unknown {
-  if (node === '<number>') return 1
-  if (node === '<boolean>') return false
-  if (node === '[redacted]' || node === '<nested>' || node === '<unknown>') return 'kovo_qa'
-  if (Array.isArray(node)) return node.map(hydrateSkeletonValue)
-  if (node && typeof node === 'object') { const out: Record<string, unknown> = {}; for (const [k, v] of Object.entries(node as Record<string, unknown>)) out[k] = hydrateSkeletonValue(v); return out }
-  return node
-}
 function massAssignmentValueForField(field: string, requiredRole: string | null): unknown {
   if (field.toLowerCase().includes('role')) return requiredRole || 'owner'
   return /^(?:is|has|can)[A-Z_]|admin|owner|verified|super/i.test(field) ? true : 'kovo_qa_elevated'
@@ -538,8 +432,14 @@ function buildSlotWireRequest(
   applyHdrs(proto?.headers); applyHdrs(slot.request.headers)
   const method = slot.request.method.toUpperCase(), skel: RedactedBodySkeleton | null = exemplar?.redactedBodySkeleton ?? null
   let path = slot.request.path, bodyObj: unknown
-  if (skel?.kind === 'graphql' && skel.graphqlQuery) bodyObj = { query: skel.graphqlQuery, ...(skel.graphqlOperationName ? { operationName: skel.graphqlOperationName } : {}), ...(skel.variablesShape ? { variables: hydrateSkeletonValue(skel.variablesShape) } : {}) }
-  else if (skel?.jsonShape !== undefined) bodyObj = hydrateSkeletonValue(skel.jsonShape)
+  if (skel?.kind === 'graphql' && skel.graphqlQuery) {
+    bodyObj = {
+      query: skel.graphqlQuery,
+      ...(skel.graphqlOperationName ? { operationName: skel.graphqlOperationName } : {}),
+      ...(skel.variablesShape ? { variables: skel.variablesShape } : {}),
+    }
+  }
+  else if (skel?.jsonShape !== undefined) bodyObj = skel.jsonShape
   else { const fb = buildProtocolSlotWireFallback(slot, entries); path = fb.path; bodyObj = fb.bodyObj }
   const fkFields = slot.kind === 'cross_tenant_secondary_fk' ? (slot.request.mutationFields ?? []) : []
   const massFields = slot.kind === 'permissive_mass_assignment' ? (slot.massAssignmentFields ?? []) : []
@@ -667,7 +567,6 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   const massOps = new Set<string>(plan.slots.filter(s => s.kind === 'permissive_mass_assignment').map(s => s.request.operationKey))
   const breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: slotTimeoutMs, maxConsecutiveTimeouts: 2 }, {})
   const anonId = personas.find(p => p.anonymous)?.persona ?? 'anon', leadsProduced: ExecutableLeadInput[] = [], anomalies: MatrixSweepAnomaly[] = []
-  const gqlFix = createGqlRepairCache(); let lastAdaptText: string | null = null
   let slotsExecuted = 0, slotsVisited = 0, anomaliesFound = 0, requestsSent = 0, aborted = false, stopReason: string | null = null, stopHint: string | null = null
   const stopped = (): boolean => { const ss = deps.signal?.aborted ? 'aborted' : deps.shouldStop?.() ?? null; stopHint = ss !== null ? (ss || 'should_stop') : (now() - startedAt) >= maxDurationMs ? 'max_duration' : requestsSent >= maxRequests ? 'request_budget' : null; stopReason ??= stopHint; return stopHint !== null }
   const decodeRes = (dReq: DecodedRequest, res: MatrixSweepHttpResponse): DecodedResponse =>
@@ -685,10 +584,6 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     const exemplar = findMatchingExemplar(slot, exemplars), origin = resolveSlotOrigin(slot, exemplar, entries, deps.routes, allowed)
     if (!origin || breaker.check(origin).quarantined) continue
     let wire = buildSlotWireRequest(slot, exemplar, entries, deps)
-    const gqlScope = `${origin} ${wire.path}`, plannedBody = wire.body
-    const gqlBody = slot.request.transport === 'graphql' ? gqlFix.prepare(plannedBody, gqlScope) : plannedBody
-    if (gqlBody === null) continue
-    if (gqlBody !== plannedBody) wire = { ...wire, body: gqlBody }
     let decodedReq = decodeProtocolRequest({ origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}) })
     let variantRes = await sendAs(origin, wire, slot.attackerPersona)
     slotsExecuted += 1
@@ -699,19 +594,9 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
       const nDecReq = decodeProtocolRequest({ origin, method: nextW.method, path: nextW.path, headers: nextW.headers, ...(nextW.body !== undefined ? { body: nextW.body } : {}) })
       const nRes = await sendAs(origin, nextW, slot.attackerPersona); if (!nRes) return
       const nDec = decodeRes(nDecReq, nRes)
-      lastAdaptText = nRes.status >= 200 && nRes.status < 300 && nDec.outcome === 'ok' ? null : (nRes.bodyText ?? '')
       if (nRes.status >= 200 && nRes.status < 300 && nDec.outcome === 'ok') { wire = { ...wire, ...nextW }; decodedReq = nDecReq; variantRes = nRes; variantDecoded = nDec }
     }
     if (decodedReq.transport === 'trpc' && (variantRes.status === 400 || variantRes.status === 404 || variantRes.status === 405 || variantDecoded.outcome === 'invalid')) await tryAdapt(toTrpcBatchWire(wire))
-    else if (decodedReq.transport === 'graphql' && variantDecoded.outcome !== 'ok' && plannedBody) {
-      // Schema-validation repair, learned once per document (persona-agnostic); unrepairable documents skip later slots.
-      let text: string | null = variantRes.bodyText ?? '', next: string | null
-      while (text !== null && !stopped() && (next = gqlFix.repair(plannedBody, gqlScope, text)) !== null) {
-        lastAdaptText = null
-        await tryAdapt({ ...wire, body: next })
-        text = lastAdaptText
-      }
-    }
     recordWorldState2xx(deps, origin, wire, variantRes, variantDecoded, slot.attackerPersona)
     const isRead = slot.kind === 'cross_tenant_primary_id', isIntraRead = slot.kind === 'intra_tenant_role_premise' && decodedReq.isReadOperation, isColRead = isRead && slot.reason.includes('[collection]')
     if (variantRes.status < 200 || variantRes.status >= 300 || variantDecoded.outcome !== 'ok') continue
@@ -757,7 +642,6 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   return Object.freeze({
     sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound, leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
     ...(deps.personaLedger ? { seededObjectsCount: deps.personaLedger.list().length } : {}), ...(deps.routes ? { enrichedRoutesCount: deps.routes.length } : {}),
-    gqlRepair: { ...gqlFix.stats },
     elapsedMs: Math.max(0, now() - startedAt), aborted, slotsTotal: plan.slotsTotal, slotsProbed: slotsExecuted, slotsUnreached: plan.slotsTotal - slotsVisited, stopReason: stopReason ?? (aborted ? 'aborted' : plan.slotsTotal > plan.slots.length ? 'slot_budget' : 'completed'),
   })
 }
@@ -777,7 +661,6 @@ export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: stri
         ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}), ...(result.seededObjectsCount !== undefined ? { seededObjectsCount: result.seededObjectsCount } : {}),
         ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}),
         elapsedMs: result.elapsedMs, aborted: result.aborted,
-        ...(result.gqlRepair ? { gqlRepair: result.gqlRepair } : {}),
         ...(result.slotsTotal !== undefined
           ? {
               slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted,

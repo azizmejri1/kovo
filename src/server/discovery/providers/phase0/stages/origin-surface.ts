@@ -1,16 +1,23 @@
 import { randomUUID } from 'node:crypto'
+import type { BrowserVisitResult } from '../../../../boundary/browser/scoped-browser-types.ts'
 import type { BrokerExchangeResult } from '../../../../boundary/transport/broker.ts'
 import { bodyStructuralSignature } from '../param-provenance.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { resolveSpaCrawlMaxPages } from '../origin-runtime.ts'
 import { privilegeReasons } from '../../../explorer/access-verdict.ts'
+import {
+  runAutorizeHarvest,
+  type AutorizeHarvestPersona,
+  type AutorizeHarvestPorts,
+} from '../../../explorer/autorize-harvester.ts'
 import type { EndpointRow } from '../../../../store.ts'
 import {
   extractNextChunkMapUrls,
   isNextClientChunkPath,
   type NextServerActionHint,
 } from '../../../nextjs-server-actions.ts'
-import { stratifiedCrawlPersonasFor } from './origin-setup.ts'
+import { classifyPersonaPrivilege } from '../../../../persona-privilege.ts'
+import { stratifiedCrawlPersonasFor, stratifiedPrimaryOwnerFor } from './origin-setup.ts'
 
 /** Optional structural `crawlStateGraph` fields (standalone-safe; the browser stream may enrich exchanges later). */
 export interface Phase0CrawlStreamFields {
@@ -342,7 +349,7 @@ export async function phase0OriginSiblingSurface(
 }
 
 export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx): Promise<void> {
-  const { crawlStateGraph } = run.host
+  const { sanitizePathCandidate } = run.host
   const {
     storage,
     runId,
@@ -353,7 +360,6 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
     browserSemaphore,
     emitPhase0Stage,
     hostsTotal,
-    scopeRevision,
     apqReadOnlyHashes,
     mergeRuntimeSpaRoute,
     requestTimeoutMs,
@@ -420,6 +426,19 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
           let browserExchanges = 0
           const maxPages = resolveSpaCrawlMaxPages(crawlBudget, hostsTotal)
           const personas = stratifiedCrawlPersonasFor(oc)
+          const primaryOwner = stratifiedPrimaryOwnerFor(oc)
+          const harvestPersonas: AutorizeHarvestPersona[] = personas.map((handle, idx) => {
+            if (primaryOwner ? handle === primaryOwner : idx === 0)
+              return { persona: handle, stratum: 'primary' }
+            const meta = grant.personas?.get(handle)
+            const cls = classifyPersonaPrivilege({
+              handle,
+              tenantRef: meta?.tenantRef,
+              privilege: meta?.privilege,
+            })
+            return { persona: handle, stratum: cls.elevated ? 'peer_tenant' : 'low_priv' }
+          })
+          harvestPersonas.push({ persona: undefined, stratum: 'anonymous' })
           const seedPaths = phase0CrawlSeedPaths(run, oc, maxPages)
           // Bounded wall clock for the reserved slice: one request timeout per page the slice can pay for.
           const wallClockMs = Math.max(1, requestTimeoutMs) * Math.max(1, maxPages)
@@ -438,52 +457,139 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               wallClockMs,
             },
           )
-          const crawlRes = await crawlStateGraph({
-            storage,
+          let activePageRoute = '/'
+          const primaryBudget = Math.max(1, Math.min(maxPages, crawlBudget))
+          const bootstrapBudget = Math.max(
+            1,
+            Math.min(Math.ceil(primaryBudget * 0.5), primaryBudget),
+          )
+          const visitPages: AutorizeHarvestPorts['visitPages'] = async (requests, g, sig) => {
+            const enriched = requests.map(req => ({
+              ...req,
+              apqVerifiedReadOnlyHashes: apqReadOnlyHashes,
+              ...(params.interactiveTraversal !== undefined
+                ? { interactiveTraversal: params.interactiveTraversal }
+                : {}),
+            }))
+            activePageRoute = enriched[0]?.pathAndQuery ?? '/'
+            const visits: BrowserVisitResult[] =
+              typeof params.browser!.visitPages === 'function'
+                ? await params.browser!.visitPages(enriched, g, sig)
+                : await (async () => {
+                    const out: BrowserVisitResult[] = []
+                    for (const req of enriched) {
+                      if (sig.aborted) break
+                      activePageRoute = req.pathAndQuery
+                      out.push(await params.browser!.visitPage(req, g, sig))
+                    }
+                    return out
+                  })()
+            for (let i = 0; i < visits.length; i += 1) {
+              const visit = visits[i]!
+              const who = enriched[i]?.persona ?? 'anonymous'
+              const reqPath = enriched[i]?.pathAndQuery || '/'
+              const pagePath = reqPath.split(/[?#]/, 1)[0] || '/'
+              for (const ex of visit.exchanges ?? []) {
+                phase0IngestCrawlExchange(run, oc, ex, reqPath)
+                browserExchanges += 1
+                oc.originUsed += 1
+                run.requestsUsed += 1
+                noteDiscoveryResponse(ex)
+                params.onExchange?.(ex)
+              }
+              const apiCalls: Array<{ method: string; path: string }> = []
+              for (const xhr of visit.xhrRequests ?? []) {
+                let parsed: URL | null = null
+                try {
+                  parsed = new URL(xhr.url, origin)
+                } catch {
+                  parsed = null
+                }
+                if (!parsed || parsed.origin !== origin) continue
+                const method = (xhr.method || 'GET').toUpperCase()
+                const ep = oc.recordEndpoint(method, parsed.pathname, 'spa_crawl', {
+                  riskScore: 60,
+                })
+                const key = `${method} ${ep.pathTemplate}`
+                const set = phase0Visibility.get(key) ?? new Set<string>()
+                set.add(who)
+                phase0Visibility.set(key, set)
+                apiCalls.push({ method, path: ep.pathTemplate })
+              }
+              if (apiCalls.length > 0) {
+                mergeRuntimeSpaRoute({
+                  path: pagePath,
+                  serviceOrigin: origin,
+                  apiCalls,
+                  stateActions: [],
+                })
+              }
+            }
+            return visits
+          }
+          const harvestRes = await runAutorizeHarvest(
+            {
+              origin,
+              runId,
+              assignmentId: params.assignmentId,
+              grant,
+              personas: harvestPersonas,
+              seedPaths,
+              maxDepth: 3,
+              pageBudget: { primary: primaryBudget, bootstrap: bootstrapBudget },
+              ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
+              clean: raw => sanitizePathCandidate(raw, origin),
+              signal: crawlSignal,
+            },
+            {
+              visitPages,
+              onCapturedFrame: (frame, ctx) => {
+                if (!params.capturedWireVault) return
+                let path = '/'
+                try {
+                  const u = new URL(frame.url, frame.origin)
+                  path = `${u.pathname}${u.search}` || '/'
+                } catch {
+                  path = '/'
+                }
+                params.capturedWireVault.record({
+                  origin: frame.origin,
+                  method: frame.method,
+                  path,
+                  requestHeaders: frame.requestHeaders,
+                  ...(frame.requestBody ? { requestBody: frame.requestBody } : {}),
+                  responseStatus: frame.status,
+                  responseHeaders: frame.mediaType ? { 'content-type': frame.mediaType } : {},
+                  ...(frame.responseBody ? { responseBody: frame.responseBody } : {}),
+                  personaLabel: frame.persona ?? ctx.persona ?? 'anon',
+                })
+              },
+              onJsChunk: chunk => {
+                const hints = run.nextActionLedger.ingestChunkBody(
+                  chunk.url,
+                  chunk.body,
+                  activePageRoute,
+                )
+                recordNextActionHints(run, oc, hints)
+              },
+            },
+          )
+          for (const key of harvestRes.roleRestrictedKeys) pairedRoleKeys.add(key)
+          storage.event(
             runId,
-            scopeRevision,
-            origin,
-            personas,
-            seedPaths,
-            onVisitExchange: (ex, pageRoute) => {
-              phase0IngestCrawlExchange(run, oc, ex, pageRoute)
+            'phase0.autorize_harvest',
+            `Autorize browser harvest completed on ${origin} (${harvestRes.statesExplored} states).`,
+            {
+              origin,
+              statesExplored: harvestRes.statesExplored,
+              starvedPersonas: harvestRes.starvedPersonas,
+              stoppedReason: harvestRes.stoppedReason,
+              counters: harvestRes.counters,
             },
-            maxPages,
-            maxDepth: 3,
-            budgetRemaining: crawlBudget,
-            browser: params.browser!,
-            grant,
-            signal: crawlSignal,
-            apqVerifiedReadOnlyHashes: apqReadOnlyHashes,
-            assignmentId: params.assignmentId,
-            ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
-            ...(params.interactiveTraversal !== undefined
-              ? { interactiveTraversal: params.interactiveTraversal }
-              : {}),
-            ...(params.readOnlyMode !== undefined ? { readOnlyMode: params.readOnlyMode } : {}),
-            onExchange: ex => {
-              browserExchanges += 1
-              oc.originUsed += 1
-              run.requestsUsed += 1
-              noteDiscoveryResponse(ex)
-              return params.onExchange?.(ex)
-            },
-          })
-          run.endpointsDiscovered += crawlRes.endpointsDiscovered
-          run.paramsDiscovered += crawlRes.paramsDiscovered
-          run.routeMapEndpoints += crawlRes.routeMapEndpoints ?? 0
-          for (const key of crawlRes.roleRestrictedKeys ?? []) pairedRoleKeys.add(key)
-          for (const [key, personas] of Object.entries(crawlRes.visibleToPersonas ?? {})) {
-            const set = phase0Visibility.get(key) ?? new Set<string>()
-            for (const handle of personas) set.add(handle)
-            phase0Visibility.set(key, set)
-          }
-          for (const spaRoute of crawlRes.spaRoutes ?? []) {
-            mergeRuntimeSpaRoute(spaRoute)
-          }
+          )
           // Browser traffic is accounted per accepted exchange above; page visits that produced no
           // recorded exchange still consumed a broker call.
-          const unaccountedPages = Math.max(0, crawlRes.pagesVisited - browserExchanges)
+          const unaccountedPages = Math.max(0, harvestRes.statesExplored - browserExchanges)
           oc.originUsed += unaccountedPages
           run.requestsUsed += unaccountedPages
           if (crawlSignal.aborted && !signal.aborted) {
@@ -494,7 +600,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               {
                 origin,
                 wallClockMs,
-                pagesVisited: crawlRes.pagesVisited,
+                pagesVisited: harvestRes.statesExplored,
               },
             )
           }

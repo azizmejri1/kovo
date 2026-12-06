@@ -22,6 +22,7 @@ import type {
   BrowserVisitResult,
 } from '../../boundary/browser/scoped-browser-types.ts'
 import type { OperationLedgerRow } from '../../core/discovery/operation-ledger-types.ts'
+import { AUTORIZE_HARVEST_NAV_BUDGET } from '../../run-safety-budgets.ts'
 import { SpaStateExplorer } from './spa-state-explorer.ts'
 import type { ExplorerItem } from './spa-state-explorer.ts'
 
@@ -114,11 +115,6 @@ export interface AutorizeHarvestResult {
   readonly stoppedReason: AutorizeStopReason
 }
 
-// kovo-cap: physical:BROWSER_NAVIGATION_BUDGET — default navigations per primary / bootstrap persona pass.
-const primaryPagesDefault = 24
-const bootstrapPagesDefault = 8
-const defaultMaxDepth = 3
-
 const staticAssetExtensions = new Set([
   'js',
   'mjs',
@@ -184,7 +180,7 @@ class HarvestRun {
     this.clean = clean
     this.explorer = new SpaStateExplorer({
       origin: this.origin,
-      maxDepth: opts.maxDepth ?? defaultMaxDepth,
+      maxDepth: opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth,
       clean,
       ...(ports.ledgerRows ? { ledgerRows: ports.ledgerRows } : {}),
     })
@@ -246,7 +242,7 @@ class HarvestRun {
 
   /** Expand a novel primary state: links, GET form actions, and traversal URLs (the explorer adds the latter). */
   private expand(item: ExplorerItem, visit: BrowserVisitResult): void {
-    if (item.depth >= (this.opts.maxDepth ?? defaultMaxDepth)) return
+    if (item.depth >= (this.opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth)) return
     for (const link of visit.links) this.explorer.enqueue(link, item.depth + 1)
     for (const form of visit.forms) {
       if (form.method.toUpperCase() === 'GET' && form.action) {
@@ -266,8 +262,8 @@ class HarvestRun {
     const budget = Math.max(
       0,
       primary
-        ? (opts.pageBudget?.primary ?? primaryPagesDefault)
-        : (opts.pageBudget?.bootstrap ?? bootstrapPagesDefault),
+        ? (opts.pageBudget?.primary ?? AUTORIZE_HARVEST_NAV_BUDGET.primaryPages)
+        : (opts.pageBudget?.bootstrap ?? AUTORIZE_HARVEST_NAV_BUDGET.bootstrapPages),
     )
     this.explorer.beginPersona(who.persona, seeds)
     const visitedPaths: string[] = []

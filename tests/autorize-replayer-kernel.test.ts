@@ -1,0 +1,641 @@
+/**
+ * Council 24 Pass 1: `$0` Autorize Replayer, 4-Gate Fail-Closed Classifier, Untouched-Kernel Confirmer,
+ * Headless Fallback, and `PersonaObjectLedger.ingestCapturedFrame` — vulnerable + patched clean-twin loopback suite.
+ */
+import assert from 'node:assert/strict'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { describe, test } from 'node:test'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
+import { confirmAutorizeAnomalies } from '../src/server/engine/autorize-confirm.ts'
+import {
+  classifyAutorizeReplay,
+  type AutorizeArmObservation,
+} from '../src/server/engine/autorize-diff.ts'
+import {
+  executeAutorizeReplay,
+  type AutorizeReplayTransport,
+} from '../src/server/engine/autorize-replay.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { runStaticObligationSweep } from '../src/server/engine/static-obligation-sweep.ts'
+
+const PRINCIPALS: readonly GridPrincipal[] = [
+  {
+    id: 'org_a_owner',
+    tenantId: 'org-a',
+    role: 'owner',
+    privilegeTier: 'high',
+    authState: 'active',
+    multiTenant: false,
+  },
+  {
+    id: 'org_a_member',
+    tenantId: 'org-a',
+    role: 'member',
+    privilegeTier: 'low',
+    authState: 'active',
+    multiTenant: false,
+  },
+  {
+    id: 'org_b_owner',
+    tenantId: 'org-b',
+    role: 'owner',
+    privilegeTier: 'high',
+    authState: 'active',
+    multiTenant: false,
+  },
+  {
+    id: 'anon',
+    tenantId: 'public',
+    role: 'anon',
+    privilegeTier: 'anon',
+    authState: 'unverified',
+    multiTenant: false,
+  },
+]
+
+const TOKEN_BY_PERSONA: Readonly<Record<string, string>> = {
+  org_a_owner: 'tok-org-a-owner',
+  org_a_member: 'tok-org-a-member',
+  org_b_owner: 'tok-org-b-owner',
+}
+
+interface Actor {
+  readonly id: string
+  readonly tenant: string
+  readonly role: string
+}
+const ACTOR_BY_TOKEN: Readonly<Record<string, Actor>> = {
+  'tok-org-a-owner': { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+  'tok-org-a-member': { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+  'tok-org-b-owner': { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+}
+
+type TwinMode = 'vulnerable' | 'clean'
+
+async function startAutorizeTwin(t: test.TestContext, mode: TwinMode): Promise<{ origin: string }> {
+  const invoices = new Map<string, { id: string; tenant: string; title: string; amount: number }>([
+    [
+      'inv_a_1001',
+      { id: 'inv_a_1001', tenant: 'org-a', title: 'Alpha Q4 Contract', amount: 42000 },
+    ],
+    ['inv_b_2002', { id: 'inv_b_2002', tenant: 'org-b', title: 'Beta Q4 Contract', amount: 18500 }],
+  ])
+  const notes = new Map<string, { id: string; tenant: string; title: string }>([
+    ['note_a_9001', { id: 'note_a_9001', tenant: 'org-a', title: 'Initial Victim Note' }],
+    ['note_b_9002', { id: 'note_b_9002', tenant: 'org-b', title: 'Initial Attacker Note' }],
+  ])
+  const readBody = (req: IncomingMessage): Promise<string> =>
+    new Promise(resolve => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(Buffer.from(c)))
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    })
+  const sendJson = (res: ServerResponse, status: number, payload: unknown): void => {
+    const body = JSON.stringify(payload)
+    res.writeHead(status, {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+    })
+    res.end(body)
+  }
+
+  const server = createServer(async (req, res) => {
+    const method = (req.method ?? 'GET').toUpperCase()
+    const path = (req.url ?? '/').split('?')[0] ?? '/'
+    const auth = String(req.headers.authorization ?? '')
+      .replace(/^Bearer\s+/i, '')
+      .trim()
+    const actor = ACTOR_BY_TOKEN[auth] ?? null
+
+    if (method === 'GET' && path === '/api/public-catalog') {
+      return sendJson(res, 200, {
+        plans: [
+          { id: 'plan-free', name: 'Free' },
+          { id: 'plan-pro', name: 'Pro' },
+        ],
+      })
+    }
+    if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+
+    // 1. Cross-tenant detail read (list anchor: GET /api/invoices; detail: GET /api/invoices/:id)
+    if (method === 'GET' && path === '/api/invoices') {
+      const rows = [...invoices.values()].filter(i => i.tenant === actor.tenant)
+      return sendJson(res, 200, { items: rows })
+    }
+    const invMatch = /^\/api\/invoices\/([^/]+)$/.exec(path)
+    if (method === 'GET' && invMatch) {
+      const row = invoices.get(invMatch[1]!)
+      if (!row) return sendJson(res, 404, { error: 'not_found' })
+      if (mode === 'clean' && row.tenant !== actor.tenant)
+        return sendJson(res, 403, { error: 'forbidden' })
+      return sendJson(res, 200, row)
+    }
+
+    // 2. Tenant-header swap (GET /api/tenant-reports honors x-tenant-id when vulnerable; ignores it on clean twin)
+    if (method === 'GET' && path === '/api/tenant-reports') {
+      const hdr = String(req.headers['x-tenant-id'] ?? '').trim()
+      const effectiveTenant = mode === 'vulnerable' && hdr ? hdr : actor.tenant
+      const rows = [...invoices.values()]
+        .filter(i => i.tenant === effectiveTenant)
+        .map(i => ({ id: i.id, tenantId: i.tenant, title: i.title }))
+      return sendJson(res, 200, { tenant: effectiveTenant, reports: rows })
+    }
+
+    // 3. Cross-tenant write + causal readback (PATCH /api/notes/:id -> GET /api/notes/:id)
+    const noteMatch = /^\/api\/notes\/([^/]+)$/.exec(path)
+    if (noteMatch) {
+      const row = notes.get(noteMatch[1]!)
+      if (!row) return sendJson(res, 404, { error: 'not_found' })
+      if (method === 'GET') {
+        if (row.tenant !== actor.tenant) return sendJson(res, 403, { error: 'forbidden' })
+        return sendJson(res, 200, row)
+      }
+      if (method === 'PATCH') {
+        if (mode === 'clean' && row.tenant !== actor.tenant)
+          return sendJson(res, 403, { error: 'forbidden' })
+        const raw = await readBody(req)
+        const parsed = raw ? (JSON.parse(raw) as { title?: string }) : {}
+        if (typeof parsed.title === 'string') row.title = parsed.title
+        return sendJson(res, 200, row)
+      }
+    }
+
+    // 4. Intra-tenant privileged read (GET /api/admin/audit-settings)
+    if (method === 'GET' && path === '/api/admin/audit-settings') {
+      if (mode === 'clean' && actor.role !== 'owner')
+        return sendJson(res, 403, { error: 'owner_required' })
+      return sendJson(res, 200, {
+        tenant: actor.tenant,
+        retentionDays: 365,
+        webhookSigningMode: 'strict',
+        auditSinkId: `sink-${actor.tenant}-01`,
+      })
+    }
+
+    // 5. Intra-tenant redacted read (same-tenant member gets redacted projection -> FIELD_REDACTED_CLEAN)
+    if (method === 'GET' && path === '/api/org/billing-overview') {
+      if (actor.role === 'owner') {
+        return sendJson(res, 200, {
+          tenant: actor.tenant,
+          plan: 'enterprise',
+          stripeCustomerId: `cus_${actor.tenant}_999`,
+          taxId: 'US-99-887766',
+          billingEmail: `billing@${actor.tenant}.test`,
+          invoiceLimit: 500,
+        })
+      }
+      return sendJson(res, 200, { tenant: actor.tenant, plan: 'enterprise' })
+    }
+
+    return sendJson(res, 404, { error: 'not_found' })
+  })
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  t.after(() => server.close())
+  return { origin: `http://127.0.0.1:${addr.port}` }
+}
+
+function makeLoopbackTransport(): AutorizeReplayTransport {
+  let seq = 0
+  return async req => {
+    const headers: Record<string, string> = { ...req.headers }
+    if (req.persona && TOKEN_BY_PERSONA[req.persona]) {
+      headers.authorization = `Bearer ${TOKEN_BY_PERSONA[req.persona]}`
+    }
+    const res = await fetch(`${req.origin}${req.pathAndQuery}`, {
+      method: req.method,
+      headers,
+      ...(req.body !== undefined && req.method !== 'GET' && req.method !== 'HEAD'
+        ? { body: req.body }
+        : {}),
+    })
+    const text = await res.text()
+    const responseHeaders: Record<string, string> = {}
+    res.headers.forEach((v, k) => {
+      responseHeaders[k.toLowerCase()] = v
+    })
+    return {
+      status: res.status,
+      responseHeaders,
+      responseBody: text,
+      hostExchangeId: `ex-az-${++seq}`,
+    }
+  }
+}
+
+async function seedCapturedTraffic(
+  origin: string,
+  vault: CapturedWireVault,
+  ledger: PersonaObjectLedger,
+  transport: AutorizeReplayTransport,
+): Promise<void> {
+  const capture = async (
+    persona: string,
+    method: string,
+    path: string,
+    headers: Record<string, string> = { accept: 'application/json' },
+    body?: string,
+  ) => {
+    const res = await transport({
+      origin,
+      method,
+      pathAndQuery: path,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      persona,
+    })
+    assert.ok(res)
+    const frame = vault.record({
+      origin,
+      method,
+      path,
+      requestHeaders: headers,
+      ...(body !== undefined ? { requestBody: body } : {}),
+      responseStatus: res.status,
+      responseHeaders: res.responseHeaders,
+      responseBody: res.responseBody,
+      personaLabel: persona,
+      hostExchangeId: res.hostExchangeId,
+    })
+    if (frame) ledger.ingestCapturedFrame(frame)
+  }
+  // Victim owner captures: list + detail + tenant-header + mutation + causal readback + admin read + redacted read + public
+  await capture('org_a_owner', 'GET', '/api/invoices')
+  await capture('org_a_owner', 'GET', '/api/invoices/inv_a_1001')
+  await capture('org_a_owner', 'GET', '/api/tenant-reports', {
+    accept: 'application/json',
+    'x-tenant-id': 'org-a',
+  })
+  await capture('org_b_owner', 'GET', '/api/tenant-reports', {
+    accept: 'application/json',
+    'x-tenant-id': 'org-b',
+  })
+  await capture(
+    'org_a_owner',
+    'PATCH',
+    '/api/notes/note_a_9001',
+    { accept: 'application/json', 'content-type': 'application/json' },
+    JSON.stringify({ title: 'Victim Owner Baseline Title' }),
+  )
+  await capture('org_a_owner', 'GET', '/api/notes/note_a_9001')
+  await capture('org_a_owner', 'GET', '/api/admin/audit-settings')
+  await capture('org_a_owner', 'GET', '/api/org/billing-overview')
+  await capture('org_a_owner', 'GET', '/api/public-catalog')
+}
+
+describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched kernel confirm', () => {
+  test('vulnerable twin confirms cross-tenant read, tenant-header swap, cross-tenant write, and premise-backed RBAC; unpremised RBAC returns dossier only', async t => {
+    const { origin } = await startAutorizeTwin(t, 'vulnerable')
+    const transport = makeLoopbackTransport()
+    const vault = new CapturedWireVault()
+    const ledger = new PersonaObjectLedger()
+    ledger.registerPrincipals(PRINCIPALS)
+    await seedCapturedTraffic(origin, vault, ledger, transport)
+
+    const replay = await executeAutorizeReplay({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      transport,
+    })
+    const kinds = new Set(replay.anomalies.map(a => a.kind))
+    assert.ok(
+      kinds.has('ANOMALY_CROSS_TENANT_READ'),
+      `expected cross-tenant read anomaly, got ${[...kinds]}`,
+    )
+    assert.ok(
+      kinds.has('ANOMALY_TENANT_HEADER_SWAP'),
+      `expected tenant-header swap anomaly, got ${[...kinds]}`,
+    )
+    assert.ok(
+      kinds.has('ANOMALY_CROSS_TENANT_WRITE'),
+      `expected cross-tenant write anomaly, got ${[...kinds]}`,
+    )
+    assert.ok(
+      kinds.has('ANOMALY_INTRA_TENANT_RBAC'),
+      `expected intra-tenant RBAC anomaly, got ${[...kinds]}`,
+    )
+    assert.ok(
+      replay.vetoCounts.PUBLIC_OR_ANON >= 1,
+      'public catalog must be vetoed as PUBLIC_OR_ANON',
+    )
+    assert.ok(
+      replay.vetoCounts.FIELD_REDACTED_CLEAN >= 1,
+      'redacted billing overview must be vetoed as FIELD_REDACTED_CLEAN',
+    )
+
+    // 1. Without host role premise: cross-tenant read, header swap, and write confirm; intra-tenant RBAC NEVER force-confirms.
+    const noPremise = await confirmAutorizeAnomalies({
+      anomalies: replay.anomalies,
+      vault,
+      principals: PRINCIPALS,
+      transport,
+      canaryRunId: 'run-az-vuln-nopremise',
+    })
+    assert.ok(
+      noPremise.confirmed.some(
+        c =>
+          c.vulnClass === 'cross_tenant_data_access' && c.path.includes('/api/invoices/inv_a_1001'),
+      ),
+    )
+    assert.ok(
+      noPremise.confirmed.some(
+        c => c.vulnClass === 'cross_tenant_data_access' && c.path.includes('/api/tenant-reports'),
+      ),
+    )
+    assert.ok(
+      noPremise.confirmed.some(
+        c => c.vulnClass === 'cross_tenant_write' && c.path.includes('/api/notes/note_a_9001'),
+      ),
+    )
+    assert.equal(
+      noPremise.confirmed.some(c => c.oracleId === 'intra_tenant_rbac_bfla'),
+      false,
+      'unpremised RBAC must never force-confirm',
+    )
+    const unpremised = noPremise.dossiers.find(d => d.kind === 'ANOMALY_INTRA_TENANT_RBAC')
+    assert.equal(unpremised?.status, 'unpremised_dossier')
+    assert.equal(unpremised?.rejectedBy, 'missing_role_restriction_premise')
+
+    // 2. With host-verified role premise: intra-tenant RBAC confirms through untouched kernel.
+    const premises: readonly IntraTenantRolePremise[] = [
+      {
+        kind: 'whitebox_guard',
+        hostVerified: true,
+        operationKey: 'GET /api/admin/audit-settings',
+        requiredRole: 'owner',
+        file: 'src/routes/admin.ts',
+        line: 42,
+        symbol: 'getAuditSettings',
+        guardPattern: 'requireRole("owner")',
+        scope: 'target',
+        routeTemplate: '/api/admin/audit-settings',
+      },
+    ]
+    const withPremise = await confirmAutorizeAnomalies({
+      anomalies: replay.anomalies.filter(a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC'),
+      vault,
+      principals: PRINCIPALS,
+      transport,
+      hostRolePremises: premises,
+      canaryRunId: 'run-az-vuln-premise',
+    })
+    assert.equal(withPremise.confirmed.length, 1)
+    assert.equal(withPremise.confirmed[0]!.oracleId, 'intra_tenant_rbac_bfla')
+    assert.equal(withPremise.dossiers[0]!.status, 'confirmed')
+  })
+
+  test('clean twin produces 0 anomalies and 0 FP across all mechanisms', async t => {
+    const { origin } = await startAutorizeTwin(t, 'clean')
+    const transport = makeLoopbackTransport()
+    const vault = new CapturedWireVault()
+    const ledger = new PersonaObjectLedger()
+    ledger.registerPrincipals(PRINCIPALS)
+    await seedCapturedTraffic(origin, vault, ledger, transport)
+
+    const replay = await executeAutorizeReplay({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      transport,
+    })
+    assert.equal(
+      replay.anomalies.filter(a => a.kind !== 'ANOMALY_INTRA_TENANT_RBAC').length,
+      0,
+      `clean twin must emit 0 cross-tenant anomalies, got ${JSON.stringify(replay.anomalies.map(a => a.kind))}`,
+    )
+    assert.equal(
+      replay.anomalies.some(a => a.pathAndQuery === '/api/admin/audit-settings'),
+      false,
+      'clean twin denies member on /api/admin/audit-settings',
+    )
+    assert.ok(replay.vetoCounts.DENIED_CLEAN >= 1)
+    assert.ok(replay.vetoCounts.SELF_SCOPED_CLEAN >= 1)
+    assert.ok(replay.vetoCounts.PUBLIC_OR_ANON >= 1)
+
+    const confirm = await confirmAutorizeAnomalies({
+      anomalies: replay.anomalies,
+      vault,
+      principals: PRINCIPALS,
+      transport,
+      canaryRunId: 'run-az-clean',
+      hostRolePremises: [
+        {
+          kind: 'whitebox_guard',
+          hostVerified: true,
+          operationKey: 'GET /api/admin/audit-settings',
+          requiredRole: 'owner',
+          file: 'src/routes/admin.ts',
+          line: 42,
+          symbol: 'getAuditSettings',
+          guardPattern: 'requireRole("owner")',
+          scope: 'target',
+          routeTemplate: '/api/admin/audit-settings',
+        },
+      ],
+    })
+    assert.equal(confirm.confirmed.length, 0, 'clean twin must have 0 FP across all mechanisms')
+  })
+
+  test('classifier vetoes SHARED_STATIC_CLEAN and replayer enforces SESSION_DESTRUCTIVE_RE + assertNoCrossTenantSelfGrant', async () => {
+    const vault = new CapturedWireVault()
+    const frame = vault.record({
+      origin: 'https://app.test',
+      method: 'GET',
+      path: '/api/reference/countries',
+      requestHeaders: { accept: 'application/json' },
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({ countries: [{ code: 'US', name: 'United States' }] }),
+      personaLabel: 'org_a_owner',
+      hostExchangeId: 'ex-ref-1',
+    })
+    assert.ok(frame)
+    const obs = (status: number, body: string, id: string): AutorizeArmObservation => ({
+      arm: 'cross_victim_ctx',
+      persona: 'org_b_owner',
+      tenant: 'org-b',
+      role: 'owner',
+      method: 'GET',
+      pathAndQuery: '/api/reference/countries',
+      requestHeaders: { accept: 'application/json' },
+      status,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: body,
+      hostExchangeId: id,
+    })
+    const identical = JSON.stringify({ countries: [{ code: 'US', name: 'United States' }] })
+    const diff = classifyAutorizeReplay({
+      frame,
+      victimTenant: 'org-a',
+      variant: obs(200, identical, 'ex-v'),
+      anon: {
+        ...obs(401, '{"error":"unauth"}', 'ex-a'),
+        arm: 'anon_ctrl',
+        persona: 'anon',
+        tenant: 'public',
+        role: 'anon',
+      },
+      ownCtx: { ...obs(200, identical, 'ex-o'), arm: 'cross_own_ctx' },
+      victimLedgerIds: new Set(['inv-a-1001']),
+    })
+    assert.equal(diff.outcome, 'vetoed')
+    assert.equal(diff.veto, 'SHARED_STATIC_CLEAN')
+
+    // Destructive + self-grant frames must never be replayed.
+    const guardVault = new CapturedWireVault()
+    guardVault.record({
+      origin: 'https://app.test',
+      method: 'POST',
+      path: '/api/auth/logout',
+      requestHeaders: { 'content-type': 'application/json' },
+      requestBody: JSON.stringify({ reason: 'done' }),
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: '{"ok":true}',
+      personaLabel: 'org_a_owner',
+    })
+    guardVault.record({
+      origin: 'https://app.test',
+      method: 'POST',
+      path: '/api/members/invite',
+      requestHeaders: { 'content-type': 'application/json' },
+      requestBody: JSON.stringify({ email: 'owner@org-a.test', note: 'welcome' }),
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: '{"ok":true}',
+      personaLabel: 'org_a_owner',
+    })
+    const personas = new Map<string, ResolvedPersona>([
+      [
+        'org_a_owner',
+        {
+          id: 'org_a_owner',
+          handle: 'org_a_owner',
+          tenantRef: 'org-a',
+          loginConfig: { email: 'owner@org-a.test' },
+          originAllowlist: ['https://app.test'],
+        } as unknown as ResolvedPersona,
+      ],
+      [
+        'org_b_owner',
+        {
+          id: 'org_b_owner',
+          handle: 'org_b_owner',
+          tenantRef: 'org-b',
+          loginConfig: { email: 'owner@org-b.test' },
+          originAllowlist: ['https://app.test'],
+        } as unknown as ResolvedPersona,
+      ],
+    ])
+    let sent = 0
+    const guardRes = await executeAutorizeReplay({
+      vault: guardVault,
+      principals: PRINCIPALS.filter(p => p.id !== 'org_a_member'),
+      personas,
+      transport: async () => {
+        sent += 1
+        return { status: 200, responseHeaders: {}, responseBody: '{}', hostExchangeId: 'ex-g' }
+      },
+    })
+    assert.equal(guardRes.framesSkippedDestructive, 1)
+    assert.ok(guardRes.framesSkippedSelfGrant >= 1)
+    assert.equal(sent, 0, 'neither destructive nor cross-tenant self-grant frames may be sent')
+  })
+
+  test('PersonaObjectLedger.ingestCapturedFrame ingests tenant headers, JSON entities, and Next.js Flight frames', () => {
+    const ledger = new PersonaObjectLedger()
+    ledger.registerPrincipals(PRINCIPALS)
+    const vault = new CapturedWireVault()
+    const jsonFrame = vault.record({
+      origin: 'https://app.test',
+      method: 'GET',
+      path: '/api/projects',
+      requestHeaders: { accept: 'application/json', 'x-tenant-id': 'org-a' },
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({ projects: [{ id: 'proj-alpha-77', name: 'Core' }] }),
+      personaLabel: 'org_a_owner',
+    })
+    const flightFrame = vault.record({
+      origin: 'https://app.test',
+      method: 'POST',
+      path: '/dashboard',
+      requestHeaders: { 'next-action': 'a'.repeat(40), accept: 'text/x-component' },
+      requestBody: '["proj-alpha-77"]',
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'text/x-component' },
+      responseBody: '0:{"ok":true,"invoice":{"id":"inv-flight-881"}}\n',
+      personaLabel: 'org_a_owner',
+    })
+    assert.ok(jsonFrame && flightFrame)
+    assert.ok(ledger.ingestCapturedFrame(jsonFrame).entitiesAdded >= 1)
+    assert.ok(ledger.ingestCapturedFrame(flightFrame).entitiesAdded >= 1)
+    assert.ok(
+      ledger
+        .listTenantHeaders('org_a_owner')
+        .some(h => h.headerName === 'x-tenant-id' && h.value === 'org-a'),
+    )
+    const ids = new Set(ledger.list().map(e => e.resourceId))
+    assert.ok(ids.has('proj-alpha-77'))
+    assert.ok(ids.has('inv-flight-881'))
+  })
+
+  test('runStaticObligationSweep activates only on empty vault and populates replayable frames for headless targets', async t => {
+    const { origin } = await startAutorizeTwin(t, 'vulnerable')
+    const transport = makeLoopbackTransport()
+    const vault = new CapturedWireVault()
+    const ledger = new PersonaObjectLedger()
+    ledger.registerPrincipals(PRINCIPALS)
+    const routes: readonly GridRoute[] = [
+      {
+        routeKey: `${origin} GET /api/invoices`,
+        origin,
+        method: 'GET',
+        pathTemplate: '/api/invoices',
+        authSchemes: ['bearer'],
+        isMutation: false,
+        isAuthInfra: false,
+        authoritative: true,
+      },
+      {
+        routeKey: `${origin} GET /api/invoices/:id`,
+        origin,
+        method: 'GET',
+        pathTemplate: '/api/invoices/:id',
+        authSchemes: ['bearer'],
+        isMutation: false,
+        isAuthInfra: false,
+        authoritative: true,
+      },
+    ]
+    const first = await runStaticObligationSweep({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      routes,
+      allowedOrigins: [origin],
+      transport,
+    })
+    assert.equal(first.activated, true)
+    assert.ok(
+      first.framesCaptured >= 2,
+      'headless sweep captures collection + materialized detail frames',
+    )
+    const second = await runStaticObligationSweep({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      routes,
+      allowedOrigins: [origin],
+      transport,
+    })
+    assert.equal(second.activated, false, 'non-empty vault skips headless fallback')
+    assert.equal(second.requestsSent, 0)
+  })
+})

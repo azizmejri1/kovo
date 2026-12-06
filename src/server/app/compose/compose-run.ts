@@ -9,6 +9,7 @@
  * default (`?? new X()`) is resolved HERE, once, never at a call site.
  */
 import type { PersonaAuthManager } from '../../boundary/auth/persona-auth.ts'
+import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import type { RequestBroker } from '../../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { CredentialProvenanceStore } from '../../core/auth/credential-provenance.ts'
@@ -41,6 +42,7 @@ import { createTenantCustodyLease } from '../../verify/inline/tenant-custody-lea
 export interface RunComposeDeps {
   readonly storage: Store
   readonly broker: RequestBroker
+  readonly browser?: ScopedBrowser
   readonly personaAuth: PersonaAuthManager
   readonly canaryBroker: CanaryBroker
   readonly backend?: WorkerBackend
@@ -134,6 +136,7 @@ export function composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
     }),
     storage,
     broker: deps.broker,
+    browser: deps.browser ?? null,
     personaAuth: deps.personaAuth,
     canaryBroker: deps.canaryBroker,
     backend: deps.backend ?? null,

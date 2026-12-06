@@ -388,21 +388,6 @@ function placeholderForField(fieldName: string, canary?: string, mode?: 'seconda
   if (lower.includes('label')) return canary ?? 'kovo_qa_key'
   return /^(?:is|has|can|enable|active)/i.test(fieldName) ? true : (/(?:count|limit|port|index|order|amount|price|quota)/i.test(lower) ? 1 : (canary ?? 'kovo_qa_probe'))
 }
-/** Synthesize an object-arg shape for black-box mutating Server Actions when no repo source is available. */
-export function synthesizeBlackBoxActionShape(actionName: string, victimEntries: readonly PersonaObjectEntry[]): ServerActionParamShape | null {
-  if (!isMutatingActionName(actionName) || victimEntries.length === 0) return null
-  const childEntity = inferActionChildResource(actionName), lower = actionName.toLowerCase()
-  let chosenFk: string | null = null
-  for (const [parentEntity, defaultField] of [...SECONDARY_FK_PRIORITY].sort(([a], [b]) => (lower.includes(b) ? 1 : 0) - (lower.includes(a) ? 1 : 0))) {
-    if (parentEntity === childEntity) continue
-    const hit = pickEntryForField(defaultField, victimEntries)
-    if (hit) { chosenFk = isSecondaryFkName(hit.fieldName) ? hit.fieldName : defaultField; break }
-  }
-  if (!chosenFk) return null
-  const extra = /key|token|secret/i.test(actionName) ? ['label', 'name'] : /webhook/i.test(actionName) ? ['url', 'name'] : /invite|member/i.test(actionName) ? ['email', 'role'] : ['name', 'title']
-  return { actionName, file: '<runtime>', paramKind: 'object', paramNames: [chosenFk, ...extra], fkFields: [chosenFk], stringFields: extra, isMutating: true }
-}
-
 /** Hydrate a valid Next.js Server Action JSON-array body (`[...]`), binding victim secondary-FKs & attacker primary IDs. */
 export function hydrateServerActionBody(
   shape: ServerActionParamShape | null | undefined, victimEntries: readonly PersonaObjectEntry[],

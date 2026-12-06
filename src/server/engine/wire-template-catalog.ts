@@ -210,7 +210,10 @@ function sanitizePath(rawPath: string, secrets: readonly NamedSecret[]): { path:
   const normalized = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
   const redacted = redact(redactSignedUrlQueryParams(normalized), secrets)
   const pathname = redacted.split('?')[0]?.split('#')[0] || '/'
-  return { path: redacted.length <= MAX_PATH_BYTES ? redacted : redacted.slice(0, MAX_PATH_BYTES), pathTemplate: normalizeRouteTemplate(pathname) }
+  return {
+    path: redacted.length <= MAX_PATH_BYTES ? redacted : redacted.slice(0, MAX_PATH_BYTES),
+    pathTemplate: normalizeRouteTemplate(pathname),
+  }
 }
 
 /**

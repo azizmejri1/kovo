@@ -148,7 +148,8 @@ export type CapturedWireTransport = 'rest' | 'trpc' | 'graphql' | 'next-action' 
  * Plane-1 scrub contract: body / query field keys whose VALUES the vault (and the Plane-2 catalog) always redact.
  * Every other field keeps its verbatim value and JSON type.
  */
-export const CAPTURED_WIRE_SECRET_FIELD_KEY_RE = /(?:password|passwd|secret|token|apikey|api_key|cookie|authorization|bearer|jwt|private_key|signing_key|hmac|salt|csrf|xsrf|credential|signature)/i
+export const CAPTURED_WIRE_SECRET_FIELD_KEY_RE =
+  /(?:password|passwd|secret|token|apikey|api_key|cookie|authorization|bearer|jwt|private_key|signing_key|hmac|salt|csrf|xsrf|credential|signature)/i
 
 /** One verified HTTP exchange as the host saw it (input to the Plane-1 vault; raw, never persisted as-is). */
 export interface CapturedWireInput {
@@ -230,6 +231,7 @@ export interface CapturedWireVaultCounters {
 export interface CapturedWireVaultPort {
   readonly boundRunId: string | null
   record(input: CapturedWireInput): CapturedWireFrame | null
+  onRecord(listener: (frame: CapturedWireFrame) => void): () => void
   getById(captureId: string): CapturedWireFrame | undefined
   listReplayable(filter?: CapturedWireFilter): readonly CapturedWireFrame[]
   listTemplates(filter?: CapturedWireFilter): readonly CapturedWireFrame[]
@@ -242,6 +244,7 @@ interface RunGraphBindings {
   readonly config: unknown
   readonly storage: unknown
   readonly broker: unknown
+  readonly browser: unknown
   readonly personaAuth: unknown
   readonly canaryBroker: unknown
   readonly backend: unknown
@@ -266,6 +269,7 @@ export interface RunGraph<T extends RunGraphBindings> {
   readonly config: T['config']
   readonly storage: T['storage']
   readonly broker: T['broker']
+  readonly browser: T['browser']
   readonly personaAuth: T['personaAuth']
   readonly canaryBroker: T['canaryBroker']
   readonly backend: T['backend']

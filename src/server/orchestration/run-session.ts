@@ -46,6 +46,7 @@ import {
   v9EdgeProtectedOrigins,
 } from '../engine/live-seam-helpers.ts'
 import { hydratePersonaLedgerFromStorage } from '../engine/persona-object-ledger.ts'
+import type { AutorizeAnomalyDossier } from '../engine/autorize-confirm.ts'
 import { loadRuntimeServerActionsFromStorage } from '../engine/probing-helpers.ts'
 import { closeRunSession } from './run-session-close.ts'
 import { createRunSessionLeadEscrow, observeLeadConfirmed } from './run-session-leads.ts'
@@ -213,6 +214,13 @@ export function openRunSession(
     personaLedger,
   })
   hydratePersonaLedgerFromStorage(personaLedger, storage, run.id, secrets)
+  for (const frame of graph.capturedWireVault.listReplayable()) {
+    personaLedger.ingestCapturedFrame(frame, secrets)
+  }
+  const unsubscribeVault = graph.capturedWireVault.onRecord(frame => {
+    personaLedger.ingestCapturedFrame(frame, secrets)
+  })
+  const autorizeDossiers: AutorizeAnomalyDossier[] = []
   const coverage = createV9CoverageLedger(graph, run, assignment.id)
   const findingSink = graph.findingSink.bind({
     assignment,
@@ -248,6 +256,7 @@ export function openRunSession(
   const close = (input: LiveRunSessionClose): void => {
     if (closed) return
     closed = true
+    unsubscribeVault()
     statics.release()
     closeRunSession(session, input, disposeClones, releaseLiveClaim)
   }
@@ -280,6 +289,7 @@ export function openRunSession(
     staticSurface: statics,
     sinkHypotheses: statics.sinkHypotheses,
     reviewLeadEscrow,
+    autorizeDossiers,
     sdlOperations: mergeGraphqlSdlOperations(
       statics.diskSdlOperations,
       runtimeCatalogs.sdlOperations,
