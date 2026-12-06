@@ -20,30 +20,65 @@ import {
 } from '../verify/leads/lead-escrow.ts'
 import { leadOperationCovers, leadOperationKey, leadOrigin } from '../verify/leads/rejection-tap.ts'
 
+/** Secret-free per-escrow admission tally (finite enum keys only), read once by `settleRunSessionLeads`. */
+interface LeadSettlementTally {
+  evaluated: number
+  readonly dropReasons: Map<string, number>
+  readonly rejectClasses: Map<string, number>
+}
+const settlementTallies = new WeakMap<object, LeadSettlementTally>()
+
+const bump = (counts: Map<string, number>, key: string): void => {
+  counts.set(key, (counts.get(key) ?? 0) + 1)
+}
+
+/** Durable run event; a closed store is surfaced on the `seam.lead.event_dropped` trace counter, never swallowed. */
+function writeLeadEvent(
+  graph: Pick<LiveRunGraph, 'storage' | 'trace'>,
+  runId: string,
+  kind: string,
+  message: string,
+  detail: Record<string, unknown>,
+): void {
+  try {
+    graph.storage.event(runId, kind, message, detail)
+  } catch {
+    graph.trace.count('seam.lead.event_dropped')
+  }
+}
+
 /** Bind the session's escrow (both modes); `runWorkload` scales the finite lead ceiling. */
 export function createRunSessionLeadEscrow(
   graph: Pick<LiveRunGraph, 'storage' | 'trace'>,
   run: Pick<Run, 'id'>,
   runWorkload: number,
 ): ReviewLeadEscrow {
-  const onEvent = (e: ReviewLeadEscrowEvent): void => {
-    if (e.type === 'v9.lead.evaluated') graph.trace.count('seam.lead.evaluated')
-    else if (e.type === 'v9.lead.admitted') graph.trace.count('seam.lead.admitted')
-    else if (e.type === 'v9.lead.refuted') graph.trace.count('seam.lead.refuted')
-    try {
-      graph.storage.event(
-        run.id,
-        e.type,
-        `Review lead escrow: ${e.type.slice('v9.lead.'.length)}`,
-        {
-          ...e,
-        },
-      )
-    } catch {
-      /* store closed: the trace counter above still records the edge */
-    }
+  const tally: LeadSettlementTally = {
+    evaluated: 0,
+    dropReasons: new Map(),
+    rejectClasses: new Map(),
   }
-  return createReviewLeadEscrow({ runWorkload, onEvent })
+  const onEvent = (e: ReviewLeadEscrowEvent): void => {
+    if (e.type === 'v9.lead.evaluated') {
+      graph.trace.count('seam.lead.evaluated')
+      tally.evaluated += 1
+      bump(tally.rejectClasses, e.rejectClass)
+      if (!e.admitted) bump(tally.dropReasons, e.dropReason ?? 'unspecified')
+    } else if (e.type === 'v9.lead.admitted') graph.trace.count('seam.lead.admitted')
+    else if (e.type === 'v9.lead.refuted') graph.trace.count('seam.lead.refuted')
+    writeLeadEvent(
+      graph,
+      run.id,
+      e.type,
+      `Review lead escrow: ${e.type.slice('v9.lead.'.length)}`,
+      {
+        ...e,
+      },
+    )
+  }
+  const escrow = createReviewLeadEscrow({ runWorkload, onEvent })
+  settlementTallies.set(escrow, tally)
+  return escrow
 }
 
 /** Confirmed `(origin, operationKey)` pairs per session escrow (template-aware suppression at settlement). */
@@ -85,22 +120,40 @@ const leadExchangeIds = (lead: VerificationLead): string[] => [
 ]
 
 export interface RunSessionLeadSettlement {
+  /** Escrowed candidates the pure admission evaluated at flush (one `v9.lead.evaluated` event each). */
+  readonly evaluated: number
+  /** Admitted leads handed to persistence (after confirmed-operation suppression). */
   readonly admitted: number
+  /** Admitted leads dropped because an operation confirmed in the run covers them (`C19-E7`). */
+  readonly suppressedByConfirmed: number
   readonly persisted: number
   readonly failed: number
 }
 
+const settledEscrows = new WeakSet<object>()
+
+const sortedCounts = (counts: ReadonlyMap<string, number> | undefined): Record<string, number> =>
+  Object.fromEntries([...(counts ?? [])].sort(([a], [b]) => a.localeCompare(b)))
+
 /**
  * Post-settlement, one-shot: flush the escrow (`C19-E2`), admit (`C19-E3`/`E4`) and persist every admitted lead into
- * `verification_leads` (`C19-E5`). A persistence failure is reported as one structured event, never thrown.
+ * `verification_leads` (`C19-E5`). A persistence failure is reported as one structured event, never thrown. One
+ * secret-free `v9.lead.settled` event always closes the funnel (`evaluated -> admitted -> persisted` + drop reasons),
+ * so "evaluated leads but zero `verification_leads` rows" is attributable from the run DB alone.
  */
 export function settleRunSessionLeads(
   graph: Pick<LiveRunGraph, 'storage' | 'trace'>,
   run: Pick<Run, 'id'>,
   escrow: ReviewLeadEscrow,
 ): RunSessionLeadSettlement {
+  // The escrow flush is one-shot: a repeat close persists nothing and must not overwrite the funnel with zeros.
+  if (settledEscrows.has(escrow)) {
+    return { evaluated: 0, admitted: 0, suppressedByConfirmed: 0, persisted: 0, failed: 0 }
+  }
+  settledEscrows.add(escrow)
+  const flushed = escrow.flush()
   // A confirmed template operation (`/orgs/:id/...`) also suppresses its concrete-path leads.
-  const leads = escrow.flush().filter(lead => !coveredByConfirmed(escrow, lead))
+  const leads = flushed.filter(lead => !coveredByConfirmed(escrow, lead))
   graph.trace.count('seam.lead.flushed')
   let persisted = 0
   const failures: string[] = []
@@ -129,14 +182,31 @@ export function settleRunSessionLeads(
   }
   graph.trace.count('seam.lead.persisted', persisted)
   if (failures.length > 0) {
-    try {
-      graph.storage.event(run.id, 'v9.lead.persist_failed', 'Review lead persistence failed.', {
-        failed: failures.length,
-        errorNames: [...new Set(failures)],
-      })
-    } catch {
-      /* store closed */
-    }
+    writeLeadEvent(graph, run.id, 'v9.lead.persist_failed', 'Review lead persistence failed.', {
+      failed: failures.length,
+      errorNames: [...new Set(failures)],
+    })
   }
-  return { admitted: leads.length, persisted, failed: failures.length }
+  const tally = settlementTallies.get(escrow)
+  settlementTallies.delete(escrow)
+  const settlement: RunSessionLeadSettlement = {
+    evaluated: tally?.evaluated ?? 0,
+    admitted: leads.length,
+    suppressedByConfirmed: flushed.length - leads.length,
+    persisted,
+    failed: failures.length,
+  }
+  graph.trace.count('seam.lead.settled')
+  writeLeadEvent(
+    graph,
+    run.id,
+    'v9.lead.settled',
+    `Review leads settled: ${settlement.evaluated} evaluated, ${settlement.admitted} admitted, ${persisted} persisted.`,
+    {
+      ...settlement,
+      dropReasons: sortedCounts(tally?.dropReasons),
+      rejectClasses: sortedCounts(tally?.rejectClasses),
+    },
+  )
+  return settlement
 }

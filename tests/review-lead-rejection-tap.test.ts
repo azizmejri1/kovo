@@ -45,111 +45,17 @@ import {
   sanitizeKernelInputSnapshot,
 } from '../src/server/verify/replay/kernel-input-snapshot.ts'
 
-const ORIGIN = 'http://127.0.0.1:4410'
-const ROTATE = '/api/orgs/org-a/api-keys/rotate'
-const LIST = '/api/orgs/org-a/api-keys'
-const MARKER = 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90'
-const PERSONAS = new Map([
-  ['owner_a', { tenantRef: 'tenant-a', privilege: 'owner' }],
-  ['member_a', { tenantRef: 'tenant-a', privilege: 'member' }],
-  ['viewer_a', { tenantRef: 'tenant-a', privilege: 'viewer' }],
-])
-const PREMISE = {
-  kind: 'role_defining_mutation',
-  hostVerified: true,
-  operationKey: 'POST /api/orgs/{id}/api-keys/rotate',
-  requiredRole: 'owner',
-  effectKind: 'api_key_rotation',
-  changedField: 'keys',
-} as const
-
-function kx(
-  id: string,
-  seq: number,
-  method: string,
-  path: string,
-  persona: string | null,
-  status: number,
-  body?: unknown,
-): IntraTenantRbacExchange {
-  const role = persona ? (PERSONAS.get(persona)?.privilege ?? null) : null
-  return {
-    exchangeId: id,
-    seq,
-    origin: ORIGIN,
-    method,
-    path,
-    query: {},
-    status,
-    actorPersona: persona,
-    actorTenant: persona ? 'tenant-a' : null,
-    actorRole: role,
-    requestHeaders: persona ? { 'x-persona': persona } : {},
-    ...(body !== undefined ? { responseBody: JSON.stringify(body), responseJson: body } : {}),
-  }
-}
-
-/** The premise-stripped attempt: the kernel rejects ONLY for the missing role premise. */
-function strippedSnapshotRow() {
-  const probe = { ...kx('prb', 3, 'POST', ROTATE, 'member_a', 200), requestBody: { label: MARKER } }
-  const priv = kx('owner_rotate', 1, 'POST', ROTATE, 'owner_a', 200)
-  const before = kx('before', 2, 'GET', LIST, 'owner_a', 200, {
-    keys: [{ id: 'k1', label: 'old' }],
-  })
-  const denied = kx('denied', 4, 'POST', ROTATE, null, 401)
-  const after = kx('after', 5, 'GET', LIST, 'owner_a', 200, { keys: [{ id: 'k2', label: MARKER }] })
-  const input: IntraTenantRbacInput = {
-    probeExchange: probe,
-    premise: null,
-    privilegedControlExchange: priv,
-    targetTenant: 'tenant-a',
-    beforeReadExchange: before,
-    afterReadExchange: after,
-    readbackMarker: MARKER,
-    readbackField: 'label',
-    anonExchanges: [denied],
-    transcript: [priv, before, denied, after],
-  }
-  const verdict = evaluateIntraTenantRbac(input)
-  assert.equal(verdict.confirmed, false)
-  const snap = captureIntraTenantRbacSnapshot(input, verdict, {
-    personas: [...PERSONAS].map(([handle, p]) => ({
-      handle,
-      tenantRef: p.tenantRef,
-      role: p.privilege,
-    })),
-  })
-  return {
-    attemptIndex: 0,
-    outcome: 'rejected',
-    snapshotJson: JSON.stringify(snap),
-    reasonCode: verdict.rejectedBy,
-  }
-}
-
-const rx = (
-  id: string,
-  method: string,
-  path: string,
-  persona: string | undefined,
-  status: number,
-): RecordedRequestExchange => ({
-  exchangeId: id,
-  origin: ORIGIN,
-  method,
-  pathAndQuery: path,
-  ...(persona ? { persona } : {}),
-  status,
-  timestampMs: 0,
-})
-const RECORDED = [
-  rx('owner_rotate', 'POST', ROTATE, 'owner_a', 200),
-  rx('before', 'GET', LIST, 'owner_a', 200),
-  rx('prb', 'POST', ROTATE, 'member_a', 200),
-  rx('denied', 'POST', ROTATE, undefined, 401),
-  rx('viewer_denied', 'POST', ROTATE, 'viewer_a', 403),
-  rx('after', 'GET', LIST, 'owner_a', 200),
-]
+import {
+  kx,
+  LIST,
+  MARKER,
+  ORIGIN,
+  PERSONAS,
+  PREMISE,
+  RECORDED,
+  ROTATE,
+  strippedSnapshotRow,
+} from './helpers/review-lead-premise-fixture.ts'
 
 function fakeLeadStorage() {
   const rows: VerificationLeadInput[] = []
@@ -204,7 +110,13 @@ test('premise-stripped rejection: tap -> escrow -> settlement persists ONE premi
   })
   assert.equal(tapped, 1)
   const res = settleRunSessionLeads(graph as never, { id: 'run-1' }, escrow)
-  assert.deepEqual(res, { admitted: 1, persisted: 1, failed: 0 })
+  assert.deepEqual(res, {
+    evaluated: 1,
+    admitted: 1,
+    suppressedByConfirmed: 0,
+    persisted: 1,
+    failed: 0,
+  })
   const [row] = graph.storage.rows
   assert.equal(row!.admitClass, 'premise_gap')
   assert.equal(row!.operationKey, `POST ${ROTATE}`)
