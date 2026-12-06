@@ -511,7 +511,7 @@ function nextHintForNonAuthz(oracle: NonAuthzOracleId, outcome: NonAuthzCustodyO
     ? ` Missing: ${outcome.missingEvidence.join(', ')}.`
     : ''
   if (family === 'query_differential')
-    return `Provide 5 ordered exchangeIds [baseline, true1, false1, true2, false2] (true ≈ baseline != false) or a script using ${proveRef('booleanDiff')}({ control, variant }).${missing}`
+    return `Provide 5 ordered exchangeIds [baseline, true1, false1, true2, false2] (true ≈ baseline != false) or a script using ${proveRef('booleanDiff')}({ baseline, control, variant, booleanBase }).${missing}`
   if (family === 'compute_expr')
     return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('injection')}({ control, probe }) with {{expr}} in the probe so the host mints two independent arithmetic challenges + benign control.${missing}`
   if (family === 'oob_custody')
@@ -572,6 +572,22 @@ function hostCustodyMissing(err: NonAuthzHostCustodyMissingError): KernelVerdict
   }
 }
 
+const GENERIC_SCRIPT_NON_AUTHZ_CLASSES: ReadonlySet<string> = new Set([
+  'oob',
+  'injection',
+  'timing',
+])
+
+function normalizeNonAuthzScriptVulnClass(
+  oracle: NonAuthzOracleId,
+  reported: string | undefined,
+): string {
+  const clean = typeof reported === 'string' ? reported.trim().toLowerCase() : ''
+  if (!clean || GENERIC_SCRIPT_NON_AUTHZ_CLASSES.has(clean)) return oracle
+  if (oracle === 'nosqli' && clean === 'sqli') return 'nosqli'
+  return clean
+}
+
 /** Verify one non-AuthZ finding via `runScriptProof` (when `script` given) or `dispatchNonAuthzCustody`. */
 export async function verifyNonAuthzFinding(
   input: VerifyNonAuthzInput,
@@ -606,7 +622,7 @@ export async function verifyNonAuthzFinding(
       return {
         verified: true,
         oracleId: input.oracle,
-        vulnClass: res.vulnClass ?? input.oracle,
+        vulnClass: normalizeNonAuthzScriptVulnClass(input.oracle, res.vulnClass),
         reason: redact(res.reason, secrets),
         roundsConfirmed: 1,
         exchangeIds: res.exchangeIds ?? [],

@@ -866,7 +866,7 @@ export function verifyReceipt(
       control: toArm(control),
       probe: toArm(probes[index]!),
     }))
-    const assessment = assessBooleanDifferential({ rounds, param })
+    const assessment = assessBooleanDifferential({ rounds, param: stripBodyParamPrefix(param) })
     if (!assessment.satisfied) {
       return {
         confirmed: false, vulnClass: receipt.vulnClass, rule,
@@ -898,7 +898,7 @@ export function verifyReceipt(
     }
     const entryByStep = new Map(citedEntries.map(entry => [entry.step, entry]))
     const arms = citedEntries.map(entry => entry.step)
-    const triangle = statusDifferentialRounds(arms, receipt.target.param ?? null)
+    const triangle = statusDifferentialRounds(arms, receipt.target.param ? stripBodyParamPrefix(receipt.target.param) : null)
     if (!triangle) {
       return reject(receipt, rule, 'A status differential needs a benign 2xx baseline, a 2xx tautology arm and a <500 contradiction arm on the same request shape and byte-identical stripped base value, in every round.')
     }
@@ -932,7 +932,7 @@ export function verifyReceipt(
       const assessment = assessInjectionImpact({
         impactClass: 'injection',
         steps: [round.benign, round.tautology, round.contradiction],
-        injection: { family: 'sqli', param: roundParam, statusBoolean: { ...round, param: roundParam } },
+        injection: { family: 'sqli', param: stripBodyParamPrefix(roundParam), statusBoolean: { ...round, param: stripBodyParamPrefix(roundParam) } },
       })
       if (!assessment.satisfied) {
         return {
@@ -2545,7 +2545,7 @@ export function extractRequestParamMap(entry: ReceiptTranscriptEntry): Record<st
       out[k] = v
     }
   }
-  const req = entry.step.requestJson
+  const req = entry.step.requestJson ?? requestBodyOfEntry(entry)
   if (req !== undefined && req !== null) {
     if (typeof req === 'string') {
       const trimmed = req.trim()
@@ -2841,7 +2841,10 @@ function extractXmlParamValue(body: string, param: string): string | null | unde
   return hit
 }
 
-function extractRequestParamValue(entry: ReceiptTranscriptEntry, p: string): string | null {
+const stripBodyParamPrefix = (p: string): string => (p.startsWith('body:') ? p.slice(5) : p)
+
+function extractRequestParamValue(entry: ReceiptTranscriptEntry, rawParam: string): string | null {
+  const p = stripBodyParamPrefix(rawParam)
   const st = entry.step, pq = st.pathAndQuery ?? '', qi = pq.indexOf('?'), h = st.requestHeaders
   const hits: string[] = []
   const push = (v: string[]): boolean => {
@@ -3104,7 +3107,8 @@ function deriveDifferingParam(control: ReceiptTranscriptEntry, probe: ReceiptTra
       if (controlUrl.searchParams.get(key) !== value) return key
     }
   } catch { /* not a URL-shaped request */ }
-  return null
+  const diff = diffRequestParams(control, probe)
+  return diff.differingKeys.length === 1 ? diff.differingKeys[0]! : null
 }
 
 function normalizeOrigin(origin: string): string {
@@ -3726,7 +3730,7 @@ export function buildAgentScriptReceipt(input: {
     const challengeIds = stringArray(recordField(claim, 'hostMintedChallengeIds'))
     if (controlIds.length === 0 || probeIds.length === 0 || challengeIds.length === 0) continue
     const verifiedChallenges = challengeIds
-      .map(id => defaultHostMintedOracle.getExpressionChallenge(id))
+      .map(id => defaultHostMintedOracle.getExpressionChallenge(id, factLog.runId))
       .filter((ch): ch is HostMintedExpressionChallenge => Boolean(ch))
     if (verifiedChallenges.length === 0) continue
     const probe = factLog.getExchange(probeIds[0]!)
@@ -3765,10 +3769,33 @@ export function buildAgentScriptReceipt(input: {
       const controls = cited(stringArray(recordField(claim, 'controlIds')))
       const variants = cited(stringArray(recordField(claim, 'variantIds')))
       if (controls.length < 2 || controls.length !== variants.length) continue
+      // Host-recorded baseline arms (`prove.booleanDiff({ baseline, control, variant })`) carry the benign
+      // side of the triangle; cite them so the boolean rule can prove `true ≈ baseline != false` per round.
+      const armSet = new Set([...controls, ...variants])
+      const pairIds = new Set(
+        [...armSet]
+          .map(id => factLog.getExchange(id)?.hostBooleanPair?.challengeId)
+          .filter((id): id is string => Boolean(id)),
+      )
+      const explicitBases = cited(stringArray(recordField(claim, 'baselineIds'))).filter(id => !armSet.has(id))
+      const baselines = explicitBases.length > 0
+        ? explicitBases
+        : pairIds.size > 0
+          ? factLog.orderedExchanges()
+              .filter(ex => !armSet.has(ex.exchangeId) && ex.hostBooleanPair?.arm === 'baseline' && pairIds.has(ex.hostBooleanPair.challengeId))
+              .map(ex => ex.exchangeId)
+          : []
       const armOverrides = new Map<string, ImpactStep['arm']>()
+      const evidenceRoleOverrides = new Map<string, string>()
+      for (const id of baselines) {
+        if (!factLog.getExchange(id)?.hostBooleanPair) {
+          armOverrides.set(id, 'control')
+          evidenceRoleOverrides.set(id, 'benign_baseline')
+        }
+      }
       for (const id of controls) armOverrides.set(id, 'control')
       for (const id of variants) armOverrides.set(id, 'probe')
-      const transcript = buildTranscript(armOverrides)
+      const transcript = buildTranscript(armOverrides, evidenceRoleOverrides.size > 0 ? { evidenceRoleOverrides } : undefined)
       const controlEntry = transcript.entries!.find(entry => entry.exchangeId === controls[0])
       const probeEntry = transcript.entries!.find(entry => entry.exchangeId === variants[0])
       if (!controlEntry || !probeEntry) continue
@@ -3784,7 +3811,7 @@ export function buildAgentScriptReceipt(input: {
             ...(probeEntry.step.pathAndQuery ? { pathAndQuery: probeEntry.step.pathAndQuery } : {}),
             param,
           },
-          exchangeIds: [...controls, ...variants],
+          exchangeIds: sortByHostOrder([...baselines, ...controls, ...variants]),
           oobEventIds: [],
           browserTraceIds: [],
           claimedDelta: `${input.title} — paired boolean differential over ${controls.length} recorded round(s).`.slice(0, 1200),
@@ -3792,6 +3819,7 @@ export function buildAgentScriptReceipt(input: {
         transcript,
         factLog,
         armOverrides,
+        ...(evidenceRoleOverrides.size > 0 ? { evidenceRoleOverrides } : {}),
       }
     }
     if (kind === 'timing') {
@@ -3818,9 +3846,9 @@ export function buildAgentScriptReceipt(input: {
       const challengeId = typeof recordField(claim, 'hostMintedTimingChallengeId') === 'string'
         ? (recordField(claim, 'hostMintedTimingChallengeId') as string).trim()
         : ''
-      const rawChallenge = (challengeId ? defaultHostMintedOracle.getTimingChallenge(challengeId, factLog.runId) : undefined)
-        ?? probe.hostTimingChallenge
-        ?? baseline.hostTimingChallenge
+      const exChallenge = probe.hostTimingChallenge ?? baseline.hostTimingChallenge
+      if (challengeId && exChallenge && exChallenge.challengeId !== challengeId) continue
+      const rawChallenge = exChallenge ?? (challengeId ? defaultHostMintedOracle.getTimingChallenge(challengeId, factLog.runId) : undefined)
       const verifiedChallenge = factLog.runId ? defaultHostMintedOracle.verifyTimingChallenge(rawChallenge, { runId: factLog.runId, origin: probe.origin || input.origin, method: probe.method, route: exactPathnameOf(probe.pathAndQuery), param, ...(rawChallenge === probe.hostTimingChallenge ? { armRole: 'probe', exchangeId: probe.exchangeId } : rawChallenge === baseline.hostTimingChallenge ? { armRole: 'control', exchangeId: baseline.exchangeId } : {}) }) : null
       if (!verifiedChallenge) continue
       const baseId = timingArmIdentityOf(controlEntry, param)
@@ -4030,17 +4058,22 @@ export function buildAgentScriptReceipt(input: {
       ? (carriesToken(explicitCarrier) ? [explicitCarrier] : [])
       : allCarriers
     const primaryCarrier = carryingExchanges.length === 1 ? carryingExchanges[0]! : null
+    // Only cite host-signed setup/wait exchanges when the carrier itself is signed; an unsigned
+    // mint/wait would fail the 1-node custody envelope and turn a valid callback into a rejection.
+    const signedCarrier = Boolean(primaryCarrier?.hostSignature)
+    const citeOob = (id: string | null): boolean =>
+      Boolean(id && (!signedCarrier || factLog.getExchange(id)?.hostSignature))
     const exchangeIds = sortByHostOrder([
-      ...(mintId ? [mintId] : []),
+      ...(citeOob(mintId) ? [mintId!] : []),
       ...carryingExchanges.map(ex => ex.exchangeId),
-      ...(derivedWaitId ? [derivedWaitId] : []),
+      ...(citeOob(derivedWaitId) ? [derivedWaitId!] : []),
     ])
     if (exchangeIds.length === 0) continue
 
     const armOverrides = new Map<string, ImpactStep['arm']>()
     for (const ex of carryingExchanges) armOverrides.set(ex.exchangeId, 'probe')
-    if (mintId && !armOverrides.has(mintId)) armOverrides.set(mintId, 'setup')
-    if (derivedWaitId && !armOverrides.has(derivedWaitId)) armOverrides.set(derivedWaitId, 'control')
+    if (citeOob(mintId) && !armOverrides.has(mintId!)) armOverrides.set(mintId!, 'setup')
+    if (citeOob(derivedWaitId) && !armOverrides.has(derivedWaitId!)) armOverrides.set(derivedWaitId!, 'control')
     const baseTranscript = buildTranscript(armOverrides)
     const rawVuln = typeof recordField(claim, 'vulnClass') === 'string'
       ? (recordField(claim, 'vulnClass') as string).trim().toLowerCase()
