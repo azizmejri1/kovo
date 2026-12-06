@@ -12,6 +12,7 @@
  * check still run unchanged on the shaped arms. `BOOLEAN_DIFF_EXAMPLE_ARGS` is the documented example that the
  * hints render, and `tests/sys-contract-canary.test.ts` drives it through the host executor.
  */
+import { isPrivilegedActorOrRole } from '../../v8-oracle-hydrate.ts'
 import { asRecord } from '../../verify-claims.ts'
 
 const TARGET_KEYS: readonly string[] = [
@@ -156,5 +157,56 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
       variant: shapeArm(variant, shared),
       ...(present(baseline) ? { baseline: shapeArm(baseline, shared) } : {}),
     },
+  }
+}
+
+/** Persona an arm request acts as (`persona` / `as` / `as_persona`); `null` = anonymous. */
+export function armPersonaOf(arm: Record<string, unknown> | null | undefined): string | null {
+  const v = arm ? (arm.persona ?? arm.as ?? arm.as_persona) : undefined
+  return typeof v === 'string' && v.trim() ? v.trim() : null
+}
+
+/**
+ * Advisory for a non-AuthZ differential whose arms act as a privileged persona (the receipt kernel's own
+ * `isPrivilegedActorOrRole` classifier). The recorded `ctx.prove` claim is settled by the attacker-origin rule,
+ * which rejects a privileged same-tenant base persona; this names the fix BEFORE that rejection. Advisory only:
+ * verdicts are unchanged (a cross-tenant owner can be a legitimate attacker, and only the kernel knows the tenant).
+ */
+export function privilegedPersonaAdvisory(persona: string | null): string | null {
+  if (!persona || !isPrivilegedActorOrRole(persona, null)) return null
+  return (
+    `Arms act as privileged persona "${persona.slice(0, 48)}": the host proof receipt rejects a privileged ` +
+    'base persona on non-AuthZ differentials ("base persona ... is forbidden"). Re-run with persona set to a ' +
+    'non-owner member/peer persona (e.g. org_a_member) that reaches the same route, or omit persona when the ' +
+    'route is reachable anonymously.'
+  )
+}
+
+/** Why a differential stopped issuing rounds early (host-observed; never a worker claim). */
+export type DifferentialRoundStop =
+  | { readonly kind: 'server_error'; readonly round: number; readonly status: number }
+  | { readonly kind: 'exchange_failed'; readonly round: number; readonly error: string }
+
+/** `missingEvidence` token + actionable hint for an early-stopped differential (both arms keep their stamps). */
+export function differentialRoundStopDiagnostic(
+  stop: DifferentialRoundStop,
+  requested: number,
+): { readonly token: string; readonly hint: string } {
+  const done = `${stop.round - 1}/${requested} rounds completed`
+  if (stop.kind === 'server_error')
+    return {
+      token: 'arm_server_error',
+      hint:
+        `An arm returned HTTP ${stop.status} in round ${stop.round} (${done}); the host stopped issuing rounds ` +
+        'because a server-error arm never confirms and repeated 5xx responses trip the route breaker. Keep every ' +
+        'arm a well-formed request: match booleanStyle (numeric / single_quote / double_quote) to how the field ' +
+        'is embedded, keep booleanBase a value the endpoint accepts, and check the baseline arm returns 2xx alone.',
+    }
+  return {
+    token: 'differential_round_aborted',
+    hint:
+      `Round ${stop.round} exchange failed (${done}): ${stop.error.slice(0, 160)}. A differential needs a baseline ` +
+      'plus >=2 complete paired true/false rounds; wait for the route to recover (or fix the arm that errors) ' +
+      'and re-run the whole call. Partial rounds never confirm.',
   }
 }
