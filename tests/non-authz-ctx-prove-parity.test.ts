@@ -167,6 +167,17 @@ describe('ctx.prove non-AuthZ parity', () => {
       6,
       'the guide stays a 6-line rule',
     )
+    // The oob entry teaches both host-served inject shapes (callback canary fields + object form placeholders).
+    for (const token of [
+      'c.url',
+      'inject: {target, method, body:',
+      '{{canaryUrl}}',
+      '{{canaryHost}}',
+    ])
+      assert.ok(
+        VERIFY_FINDING_MODE_D_PROVE_GUIDE.includes(token),
+        `Mode D oob guide documents ${token}`,
+      )
     const bridged = withReproducerPrimitives(
       'export default async function (ctx) { return ctx.summary({ title: "t" }) }',
     )

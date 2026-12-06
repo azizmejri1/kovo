@@ -81,7 +81,10 @@ const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string
   booleanDiff: '{control, variant} (SQLi/NoSQLi boolean pairs)',
   timingDiff: '{control, variant} with {{delayToken}} (blind time SQLi/CMDi doses)',
   injection: '{control, probe} with {{expr}} (SSTI/CMDi/code eval: 2 host-minted math challenges)',
-  oob: '{inject: canary => ...} (SSRF/XXE/blind OOB host HMAC callback)',
+  oob:
+    "{inject: c => ... c.url / c.dnsHost} or {inject: {target, method, body: {url: '{{canaryUrl}}'}, persona}} " +
+    '(object body is sent as JSON; {{canaryUrl}}/{{canaryHost}} render in object-form target/body; ' +
+    'SSRF/XXE/blind OOB host HMAC callback)',
 })
 /** Concise 6-line Mode D guide (rendered inside `VERIFY_FINDING_PROMPT_RULE`): when to hand choreography to the host. */
 export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
