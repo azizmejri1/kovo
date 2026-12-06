@@ -86,6 +86,35 @@ describe('bidirectional export-name recovery', () => {
     ])
   })
 
+  it('walks a long wrapper chain to its acyclic fixed point and stops on a wrapper cycle', () => {
+    const hops = ['u1', 'u2', 'u3', 'u4', 'u5', 'u6']
+    const chain = hops.map((h, i) => `${h}=i.wrap${i}(${i === 0 ? 's' : hops[i - 1]})`).join(',')
+    const deep = `(e=>{var t=e.i(1),i=e.i(2);let s=${ref(12)};let ${chain};e.s(["publishSurveyAction",()=>u6])})`
+    assert.deepEqual(extractNextServerActionRefs(deep), [
+      { actionId: hex40(12), exportName: 'publishSurveyAction' },
+    ])
+    // `p=wrap(q)` / `q=wrap(p)` cycle with no getter: terminates, no name.
+    const cyclic = `(e=>{var t=e.i(1),i=e.i(2);let s=${ref(13)};let p=i.wrap(s),q=i.wrap(p);p=i.wrap(q)})`
+    assert.deepEqual(extractNextServerActionRefs(cyclic), [{ actionId: hex40(13) }])
+  })
+
+  it('follows every distinct createServerReference alias in a chunk (no fan-out cap)', () => {
+    const n = 12
+    const mods = Array.from(
+      { length: n },
+      (_, i) =>
+        `${i}:(e=>{var{createServerReference:o${i}}=e.i(1);let s${i}=o${i}("${hex40(20 + i)}");` +
+        `e.s(["teamAction${String.fromCharCode(65 + i)}",()=>s${i}])})`,
+    )
+    assert.deepEqual(
+      extractNextServerActionRefs(`{${mods.join(',')}}`),
+      Array.from({ length: n }, (_, i) => ({
+        actionId: hex40(20 + i),
+        exportName: `teamAction${String.fromCharCode(65 + i)}`,
+      })),
+    )
+  })
+
   it('pairs calls through an aliased createServerReference binding (destructure and uncalled member read)', () => {
     const destructured = `(e=>{var{createServerReference:o,callServer:c}=e.i(1);let s=o("${hex40(8)}",c);e.s(["exportRowsAction",()=>s])})`
     const member = `(e=>{var t=e.i(1),o=t.createServerReference;let s=o("${hex40(9)}");n.d(r,{importRowsAction:()=>s})})`

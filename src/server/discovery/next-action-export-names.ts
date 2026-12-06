@@ -46,10 +46,6 @@ const GETTER_PREFIX_WINDOW_CHARS = 320
 const ACTION_ENTRY_JSON_CHARS = 65_536
 /** Webpack `mangleExports` keys are 1-2 chars (`$`, `A`, `Ab`); never trust them as `'use server'` names. */
 const MIN_EXPORT_KEY_LEN = 3
-/** Wrapper hops followed from a reference binding to its exported binding (`s` -> `u=wrap(s)` -> `v=wrap2(u)`). */
-const WRAPPER_HOP_DEPTH = 3
-/** Distinct reference-factory aliases followed per chunk (`o=r.createServerReference`, `{createServerReference:o}`). */
-const ALIAS_FANOUT_DEPTH = 8
 const JS_KEYWORDS: ReadonlySet<string> = new Set([
   'function',
   'return',
@@ -201,7 +197,8 @@ function wrapperBinding(
 
 /**
  * Export name bound to `binding` by an export getter / export-array entry of the same bundler module (before or after
- * the marker), following up to {@link WRAPPER_HOP_DEPTH} same-module wrapper hops; `undefined` when none is trusted.
+ * the marker), following same-module wrapper hops (`s` -> `u=wrap(s)` -> `v=wrap2(u)`) to an acyclic fixed point (a `seen` set stops
+ * cycles; each hop is bounded by the module scan window); `undefined` when none is trusted.
  * A getter that names the binding with a mangled key, or that sits in a neighbouring module, stops the search.
  */
 export function exportNameFromGetter(
@@ -211,13 +208,12 @@ export function exportNameFromGetter(
 ): string | undefined {
   if (!JS_IDENT_RE.test(binding)) return undefined
   const win = moduleWindow(code, markerIdx)
-  let current = binding
-  for (let hop = 0; hop <= WRAPPER_HOP_DEPTH; hop += 1) {
+  const seen = new Set<string>()
+  for (let current: string | undefined = binding; current && !seen.has(current);) {
+    seen.add(current)
     const key = directGetter(code, current, markerIdx, win)
     if (key !== undefined) return key ?? undefined
-    const next = wrapperBinding(code, current, markerIdx, win.hi)
-    if (!next) return undefined
-    current = next
+    current = wrapperBinding(code, current, markerIdx, win.hi)
   }
   return undefined
 }
@@ -231,12 +227,16 @@ function skipWs(code: string, i: number): number {
   return i
 }
 
-/** Aliases of the reference factory: `{createServerReference:o}` or an uncalled `o=(0,r.createServerReference)` / `o=r.createServerReference`. */
+/**
+ * Distinct aliases of the reference factory: `{createServerReference:o}` or an uncalled `o=(0,r.createServerReference)` /
+ * `o=r.createServerReference`. Every marker occurrence is visited once (natural fixed point over the chunk); duplicates
+ * collapse in a `seen` set.
+ */
 function serverReferenceAliases(code: string): string[] {
-  const out: string[] = []
+  const seen = new Set<string>()
   for (
     let at = code.indexOf(SERVER_REFERENCE_MARKER);
-    at >= 0 && out.length < ALIAS_FANOUT_DEPTH;
+    at >= 0;
     at = code.indexOf(SERVER_REFERENCE_MARKER, at + SERVER_REFERENCE_MARKER.length)
   ) {
     const end = at + SERVER_REFERENCE_MARKER.length
@@ -250,15 +250,9 @@ function serverReferenceAliases(code: string): string[] {
       if (code[i] === ',' || code[i] === ';' || code[i] === '}' || i >= code.length)
         alias = localBindingBefore(code, at)
     }
-    if (
-      alias &&
-      alias !== SERVER_REFERENCE_MARKER &&
-      !JS_KEYWORDS.has(alias) &&
-      !out.includes(alias)
-    )
-      out.push(alias)
+    if (alias && alias !== SERVER_REFERENCE_MARKER && !JS_KEYWORDS.has(alias)) seen.add(alias)
   }
-  return out
+  return [...seen]
 }
 
 /**
