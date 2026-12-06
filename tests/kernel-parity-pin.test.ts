@@ -930,6 +930,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/confirmation+impact': `
     cmdi-cross-family-fp error-status-only-injection-fp r3-13-oracle-spec-lateral-sqli-fp r4-c1-c3-c4-fp sqli-echoed-error-fp`,
   'claims/impact': `
+    mass-assign-sibling-body-misattributed-probe-fp
     boolean-integer-coercion-fp d2-retired-legacy-jq-fail-closed-opus-fp r3-12-claude-bypass-review-fp
     single-hop-own-resource-transition-business-logic-fp w1c-retry-governor-neon-fp xss-escaped-echo-fp`,
   'claims/impact+terminal_impact_unproven': `

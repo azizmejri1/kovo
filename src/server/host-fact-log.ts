@@ -455,10 +455,7 @@ function pickAuthenticatingCookieName(cookieNames: readonly string[], explicitNa
     ?? null
 }
 
-/**
- * H-13: Parse every cookie entry from a `Set-Cookie` header into a lowercase cookie-name ->
- * normalized SameSite (`'Strict' | 'Lax' | 'None' | null`) map without splitting `Expires=` dates.
- */
+/** H-13: `Set-Cookie` -> lowercase cookie name -> SameSite (`Strict|Lax|None|null`) map; never splits `Expires=`. */
 export function parseSetCookieSameSiteMap(
   headers: Readonly<Record<string, string>> | null | undefined,
 ): Record<string, string | null> {
@@ -511,8 +508,7 @@ export function deriveCredentialPlacement(
     || capTargets.some(t => t === 'bearer' || t === 'cookie' || t === 'header')
     || Boolean(cookieHeader && CAPABILITY_INJECTED_COOKIE_RE.test(cookieHeader))
 
-  // R3-H-5: ALWAYS derive wire auth headers from signed `wireCredentialProvenance` whenever present
-  // (never disable wire provenance simply because a `Cookie` header exists on the request!).
+  // R3-H-5: ALWAYS derive wire auth headers from signed `wireCredentialProvenance`, even with a `Cookie` header.
   const authHeaderSet = new Set<string>()
   const hdrOpts = { lower: true, exclude: NON_AUTH_PLACEMENT_HEADERS }
   addTrimmedTokens(authHeaderSet, explicit?.wireAuthHeaders, hdrOpts)
@@ -540,8 +536,7 @@ export function deriveCredentialPlacement(
   addTrimmedTokens(jarCookieSet, wireProvenance?.jarCookieNames)
   const vaultCookieNames = [...vaultCookieSet].sort()
   let hostBoundCookies = [...new Set([...vaultCookieNames, ...jarCookieSet])].sort()
-  // Legacy / direct unit-test fallback ONLY when neither explicit placement nor wireProvenance is
-  // present and the Cookie header is not a capability injection marker.
+  // Legacy fallback ONLY with no explicit placement/wireProvenance and no capability-injected Cookie header.
   if (hostBoundCookies.length === 0 && !explicit && !wireProvenance && !capAuthInjected && cookieNamesFromHeader.length > 0) {
     hostBoundCookies = [...cookieNamesFromHeader]
   }
@@ -1027,10 +1022,7 @@ export class HostFactLog {
   listBrowserTraces(): readonly Readonly<HostBrowserTrace>[] { return [...this.browserTraces.values()] }
   listAsyncPolls(): readonly Readonly<HostAsyncPollRecord>[] { return [...this.asyncPolls.values()] }
 
-  /**
-   * Return exchanges strictly sorted by host monotonic `seq` (with `startedAt` / `timestampMs`
-   * tie-breaker). Worker-supplied ID ordering is NEVER trusted.
-   */
+  /** Exchanges sorted by host monotonic `seq` (`startedAt`/`timestampMs` tie-break); worker ID order is NEVER trusted. */
   orderedExchanges(ids?: readonly string[]): readonly Readonly<HostExchangeFact>[] {
     const list: HostExchangeFact[] = []
     if (ids) {
@@ -1068,10 +1060,7 @@ export class HostFactLog {
     return fact.sameSite ?? 'Lax'
   }
 
-  /**
-   * Plane-2 projection: derive a scrubbed worker-facing view of a host fact via `EgressSanitizer`.
-   * NEVER mutates the stored pre-redaction `HostExchangeFact`.
-   */
+  /** Plane-2: scrubbed worker-facing view of a host fact via `EgressSanitizer` (NEVER mutates the stored fact). */
   buildWorkerView(
     id: string,
     sanitizer: EgressSanitizer | undefined = this.sanitizer,
@@ -1214,8 +1203,7 @@ export class HostFactLog {
   }): HostSignedTranscript {
     const effectiveSigningKey = options?.signingKey ?? this.signingKey
     const entries: HostTranscriptEntry[] = this.orderedExchanges().map(fact => {
-      // A signature covers the original signed entry, not a later projection with derived defaults;
-      // only project overrides when explicitly requested and different from the signed entry.
+      // Signatures cover the signed entry: project only explicit overrides that differ from it.
       const signed = this.signedEntries.get(fact.exchangeId)
       const armOverride = options?.armOverrides?.get(fact.exchangeId)
       const roleOverride = options?.evidenceRoleOverrides?.get(fact.exchangeId)
@@ -1327,7 +1315,7 @@ export class HostFactLog {
     return log
   }
 
-  /** Construct an immutable `HostFactLog` from a Layer-3 `TranscriptStore` + optional host transcript/raw bodies. */
+  /** Immutable `HostFactLog` from a `TranscriptStore`; ordinal `rawRequestBodies` fill only keys with no store body. */
   static fromTranscriptStore(
     store: TranscriptStore,
     opts?: {
@@ -1341,7 +1329,10 @@ export class HostFactLog {
     const effRunId = opts?.runId ?? opts?.hostTranscript?.runId ?? store.runId
     const log = new HostFactLog(omitUndefined({ sanitizer: opts?.sanitizer, runId: effRunId || undefined }))
     const hostEntriesById = new Map((opts?.hostTranscript?.entries ?? []).map(e => [e.exchangeId, e]))
-    for (const record of store.list() as readonly VerifyTranscriptRecord[]) {
+    const records = store.list() as readonly VerifyTranscriptRecord[]
+    const k = (r: VerifyTranscriptRecord) => `${r.request?.method} ${r.request?.origin} ${r.request?.pathAndQuery}`
+    const stored = new Set(records.filter(r => store.requestBody?.(r.exchangeId) !== undefined).map(k))
+    for (const record of records) {
       const hostEntry = hostEntriesById.get(record.exchangeId)
       const req = record.request
       const rawResp = opts?.rawResponseBodies?.get(record.exchangeId)
@@ -1349,8 +1340,8 @@ export class HostFactLog {
         ?? (hostEntry?.step.json !== undefined ? JSON.stringify(hostEntry.step.json) : undefined)
         ?? store.body(record.exchangeId)
         ?? null
-      const rawReq = opts?.rawRequestBodies?.get(record.exchangeId)
-        ?? store.requestBody?.(record.exchangeId)
+      const rawReq = store.requestBody?.(record.exchangeId)
+        ?? (stored.has(k(record)) ? undefined : opts?.rawRequestBodies?.get(record.exchangeId))
         ?? (hostEntry?.step.requestJson !== undefined
           ? stringifyJsonOrRaw(hostEntry.step.requestJson)
           : parseBodyFromCarrierText(hostEntry?.carrierText, hostEntry?.step.requestHeaders, rawResp))
