@@ -655,3 +655,91 @@ process.stdin.on('end', () => {
     assert.equal(handoff.safetyStops, 1)
   })
 })
+
+describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only bailout)', () => {
+  const MSG = 'style: auto-oxfmt before merge gate'
+  const KERNEL = 'scripts/kernel-fixture.mjs' // injected kernel set (non-src fixture path)
+  const CANON = 'export const a = 1\n'
+  /** Branch `agents/fmt` (checked out in its own worktree) with drift, a clean edit, a legacy and a kernel file. */
+  function fmtBranch() {
+    const { root, repo } = makeRepo({ files: { 'scripts/legacy.mjs': 'x\n', [KERNEL]: 'k\n' } })
+    const wt = join(root, 'wt')
+    git(repo, 'worktree', 'add', '-q', '-b', 'agents/fmt', wt)
+    writeFileSync(join(wt, 'scripts', 'a.mjs'), 'export const a=1\n')
+    writeFileSync(join(wt, 'scripts', 'b.mjs'), 'export const b = 2\n')
+    writeFileSync(join(wt, 'scripts', 'legacy.mjs'), `x\n${'y'.repeat(200)}\n`)
+    writeFileSync(join(wt, KERNEL), 'k=1\n')
+    git(wt, 'add', '-A')
+    git(wt, 'commit', '-q', '-m', 'feat: drift')
+    return {
+      wt,
+      job: { stream: 'fmt', mode: 'implement', branch: 'agents/fmt', localWorktree: wt },
+    }
+  }
+  /** Fake check-oxfmt-changed: a.mjs drifts until `--write`; legacy + kernel failures never clear. */
+  function fakeCheck(wt: string, seen: string[][], { writeExtra = '' } = {}) {
+    return (_cmd: string, args: string[]) => {
+      seen.push(args)
+      const fi = args.indexOf('--files')
+      const only = fi > 0 ? args[fi + 1].split(',') : null
+      if (args.includes('--write')) {
+        for (const f of only ?? []) writeFileSync(join(wt, f), CANON)
+        if (writeExtra) writeFileSync(join(wt, writeExtra), 'export const b=2\n')
+        return { status: 0, stdout: '' }
+      }
+      const drift = readFileSync(join(wt, 'scripts', 'a.mjs'), 'utf8') !== CANON
+      const failures = [
+        ...(drift ? [{ path: 'scripts/a.mjs' }, { path: 'scripts/a.mjs' }] : []),
+        ...(only
+          ? []
+          : [{ path: 'scripts/legacy.mjs', line: 2, length: 200, code: 200 }, { path: KERNEL }]),
+      ]
+      return { status: failures.length ? 1 : 0, stdout: JSON.stringify({ failures }) }
+    }
+  }
+
+  it('formats only drifted non-kernel files alongside legacy line failures and commits at $0 LLM', () => {
+    const { wt, job } = fmtBranch()
+    const seen: string[][] = []
+    const said: string[] = []
+    const r = h.runPreGateOxfmtAll(job, {
+      spawnSync: fakeCheck(wt, seen),
+      kernelFiles: new Set([KERNEL]),
+      say: (l: string) => said.push(l),
+    })
+    assert.deepEqual([r.fixed, r.reason, r.files, r.legacy], [true, null, ['scripts/a.mjs'], 1])
+    assert.doesNotMatch(said.join('\n'), /not-format-only/)
+    assert.match(said.at(-1)!, /PRE_GATE_OXFMT job=fmt fixed=1 files=1 legacy=1/)
+    assert.equal(git(wt, 'log', '-1', '--format=%s'), MSG)
+    assert.equal(git(wt, 'show', '--name-only', '--format=', 'HEAD'), 'scripts/a.mjs')
+    assert.equal(readFileSync(join(wt, 'scripts', 'a.mjs'), 'utf8'), CANON)
+    assert.equal(
+      readFileSync(join(wt, KERNEL), 'utf8'),
+      'k=1\n',
+      'kernel file never auto-formatted',
+    )
+    const writes = seen.filter(a => a.includes('--write'))
+    assert.deepEqual(
+      writes.map(a => a[a.indexOf('--files') + 1]),
+      ['scripts/a.mjs'],
+    )
+    assert.equal(git(wt, 'status', '--porcelain'), '')
+  })
+
+  it('legacy-only failures are left for the gate; a write touching non-drifted files is rolled back', () => {
+    const plan = h.planOxfmtFix(
+      { failures: [{ path: 'scripts/legacy.mjs', line: 2 }, { path: KERNEL }] },
+      new Set([KERNEL]),
+    )
+    assert.deepEqual(plan, { drifted: [], legacy: 1, kernel: 1 })
+    const { wt, job } = fmtBranch()
+    const head = git(wt, 'rev-parse', 'HEAD')
+    const r = h.runPreGateOxfmtAll(job, {
+      spawnSync: fakeCheck(wt, [], { writeExtra: 'scripts/b.mjs' }),
+      kernelFiles: new Set([KERNEL]),
+    })
+    assert.deepEqual([r.fixed, r.reason], [false, 'touched-non-drifted'])
+    assert.equal(git(wt, 'rev-parse', 'HEAD'), head)
+    assert.equal(git(wt, 'status', '--porcelain'), '')
+  })
+})
