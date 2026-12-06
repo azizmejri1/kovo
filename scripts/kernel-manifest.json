@@ -58,6 +58,7 @@
     "src/server/kernel/support/boolean-pair.ts",
     "src/server/kernel/support/capability-lattice.ts",
     "src/server/kernel/support/conversion-guards.ts",
+    "src/server/kernel/support/missing-authentication.ts",
     "src/server/kernel/support/signed-url-exchange.ts",
     "src/server/kernel/support/signed-url-mint.ts",
     "src/server/kernel/support/signed-url-parse.ts",
@@ -313,7 +314,8 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {
@@ -754,7 +756,25 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
-        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
+      ]
+    },
+    {
+      "file": "src/server/kernel/support/missing-authentication.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "export_signature"
+      ],
+      "matchedExports": [
+        "assessMissingAuthenticationBoundary",
+        "assessMissingAuthenticationClaim",
+        "assessMissingAuthenticationDifferential",
+        "verifyMissingAuthenticationReceipt"
+      ],
+      "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {

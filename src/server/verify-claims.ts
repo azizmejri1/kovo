@@ -4,6 +4,7 @@
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { isSelfMintedAuthBypassProbe } from './kernel/support/conversion-guards.ts'
+import { AUTH_STATE_ARM, assessMissingAuthenticationClaim } from './kernel/support/missing-authentication.ts'
 import { isHttp2xx, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
 import {
   intersectStructuralDeltas, normalizeStructuralTokens, structuralDiffNormalized,
@@ -749,6 +750,9 @@ function evaluateBoundaryClaim(
   if (!control || !probe) return failCheck(claim, 'Boundary claim references an unreadable exchange.')
   const derivedErr = derivedCredentialClaimError(store, probe)
   if (derivedErr) return failCheck(claim, derivedErr, { rejectedBy: 'derived_credential_requires_composite' })
+  const ma = assessMissingAuthenticationClaim(claim,
+    () => buildAllTranscriptSteps(store, opts).filter(s => requireAllowedRecord(store, ctx, s.id)), ctx.factLog)
+  if (ma) return mkCheck(claim, ma.confirmed, ma.reason, ma.evidence)
   const res = assessBoundary({
     boundaryClass: claim.boundaryClass, impactClass: claim.boundaryClass === 'access' ? 'authorization' : 'other',
     steps: [control, probe], expectControlDenied: claim.expectControlDenied,
@@ -1667,7 +1671,8 @@ export function evaluateClaims(
     })
     effClaimed = (family || hasSelfEcho || hasFpNoise) ? 'injection' : hasMarkup ? 'markup' : hasAuthz ? 'authorization' : undefined
   }
-  const boundaryPassed = okChecks.some(c =>
+  const authState = okChecks.some(c => c.claim.kind === 'boundary' && c.observed?.arm === AUTH_STATE_ARM)
+  const boundaryPassed = authState || okChecks.some(c =>
     c.claim.kind === 'boundary' && (c.observed as { arm?: unknown } | undefined)?.arm === 'control_denied')
   const compPassed = okChecks.some(c => c.claim.kind === 'composite_receipt')
   const hostComps = store.listCompositeVerifications()
@@ -1741,7 +1746,7 @@ export function evaluateClaims(
         a.claim.text === pc.text && a.claim.exchangeId !== pc.exchangeId && hasOkStatus(store.get(a.claim.exchangeId)))
   })
   const citedRecords = citedHttpRecords(store, claims, ctx.allowedExchangeIds, false)
-  if (!okChecks.some(c => isTerminalCheck(c) && !claimProbeIsUnverifiedStub(store, c)) && !hasEvalOrFp) {
+  if (!authState && !okChecks.some(c => isTerminalCheck(c) && !claimProbeIsUnverifiedStub(store, c)) && !hasEvalOrFp) {
     const ok2xx = citedHttpRecords(store, claims, ctx.allowedExchangeIds, true).filter(hasOkStatus)
     const p2xx = ok2xx.filter(r => r.request?.sessionRole === 'probe'), m2xx = ok2xx.filter(r => isMutatingMethod(r.request?.method))
     const primary = p2xx.length > 0 ? p2xx : (m2xx.length > 0 ? m2xx : ok2xx)
