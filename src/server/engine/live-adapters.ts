@@ -78,6 +78,7 @@ import {
   type V9WebSocketRequest,
   type V9WebSocketTransport,
 } from './live-egress.ts'
+import { createVerifyFindingTransport } from './verify-finding-transport.ts'
 import {
   createV9RoundTracker,
   v9Wave2RoundOf,
@@ -403,6 +404,7 @@ export function buildV9LiveSeam(
   // P0 #3: a script proof's persisted terminal endpoint (keyed by findingId) re-attached to the verify_finding verdict,
   // so attribution never falls back to whichever exchange happened to be recorded last.
   const scriptProofEndpoints = createScriptProofEndpointTracker()
+  const verifyFindingTransport = createVerifyFindingTransport(v9Transport)
   const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome & ConfirmedEndpointHint> => {
     const out = scriptProofEndpoints.attach(await withTenantCustodyLease(
       host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
@@ -432,13 +434,7 @@ export function buildV9LiveSeam(
             },
           }
         : {}),
-      transport: async req => {
-        const res = await v9Transport({
-          origin: req.origin, method: req.method, path: req.path, headers: req.headers,
-          ...(req.body !== undefined ? { body: req.body } : {}), principalId: req.principalId,
-        })
-        return { exchangeId: res.exchangeId, status: res.status, headers: res.headers ?? {}, bodyText: res.bodyText ?? '' }
-      },
+      transport: verifyFindingTransport, // never follows redirects: a 307 -> login IS the anon control's denial
       sink: findingSink, secrets, hostRolePremises: [...hostRolePremises],
       // Mode A/B ssrf / xxe / blind_oob: the run's canary broker is the host OOB collector (receipts + run binding).
       oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),
