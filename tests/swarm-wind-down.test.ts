@@ -17,6 +17,7 @@ import {
   BlueprintUnitQueue,
   SWARM_WIND_DOWN_BUDGET_FRACTION,
   blueprintVerificationOutcome,
+  projectSwarmRunMetrics,
   resolveSwarmRunProgress,
   swarmWindDownTrigger,
 } from '../src/server/engine/swarm-wind-down.ts'
@@ -259,6 +260,14 @@ describe('SwarmCoordinator graceful wind-down', () => {
       !events.some(([k]) => k === 'swarm.units_dropped'),
       'nothing dropped on a graceful wind-down',
     )
+    // The run-metrics projection (`v9.option7.completed` swarm detail) carries both end-of-run fields verbatim.
+    const metrics = projectSwarmRunMetrics(result)
+    assert.deepEqual(metrics.windDown, result.windDown)
+    assert.equal(metrics.windDown?.trigger, 'wall_clock')
+    assert.deepEqual(metrics.blueprintVerification, result.blueprintVerification)
+    assert.equal(metrics.blueprintVerification.launched, 2)
+    assert.equal(metrics.workers, result.workers.length)
+    assert.equal(metrics.codeAuditor, result.codeAuditor)
   })
 
   it('never winds down without a run-progress seam or below the threshold', async () => {
@@ -293,6 +302,11 @@ describe('SwarmCoordinator graceful wind-down', () => {
         'no wind-down',
       )
       assert.equal(result.windDown, null)
+      assert.equal(
+        projectSwarmRunMetrics(result).windDown,
+        null,
+        'projection keeps the null wind-down',
+      )
       assert.equal(result.codeAuditor?.woundDown, undefined)
       assert.ok(!events.includes('swarm.wind_down.entered'))
     }

@@ -13,6 +13,7 @@
  *     and hands off to live verification, so blueprints are verified before the cutoff instead of dropped with the queue.
  */
 import type { SwarmExploitBlueprint, SwarmWorkUnit } from './swarm-blackboard.ts'
+import type { SwarmRunResult } from './swarm-coordinator.ts'
 import type { SwarmWorkerSummary } from './swarm-worker.ts'
 
 /** Share of the run's wall-clock / USD budget after which the swarm winds down (flush + verify, no new exploration). */
@@ -194,5 +195,28 @@ export class BlueprintUnitQueue {
 
   stats(): BlueprintQueueStats {
     return { queued: this.queue.length, ...this.counts }
+  }
+}
+
+/**
+ * Pure: the run-metrics `swarm` projection (`v9.option7.completed` detail). Lives beside the wind-down state so every
+ * `SwarmRunResult` field the run summary reports (wind-down + blueprint verification accounting included) is projected
+ * in one tested place instead of being dropped by a field-by-field copy at the call site.
+ */
+export function projectSwarmRunMetrics(swarm: SwarmRunResult) {
+  return {
+    workers: swarm.workers.length,
+    turnsUsed: swarm.turnsUsed,
+    durableTranscriptTurns: swarm.durableTranscriptTurns,
+    transcriptInvariantOk: swarm.transcriptInvariantOk,
+    siblingSweepsSpawned: swarm.siblingSweepsSpawned,
+    originsVisited: swarm.originsVisited,
+    originsQuarantined: swarm.originsQuarantined,
+    peakConcurrency: swarm.peakConcurrency,
+    codeAuditor: swarm.codeAuditor,
+    blueprintUnits: swarm.blackboard.blueprints,
+    blueprintsTruncated: swarm.blackboard.truncated.blueprints ?? 0,
+    windDown: swarm.windDown,
+    blueprintVerification: swarm.blueprintVerification,
   }
 }
