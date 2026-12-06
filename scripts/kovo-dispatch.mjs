@@ -36,7 +36,10 @@
  * `scripts/merge-stream.sh agents/<stream>` under a repo-wide merge lock. A `--batch` with >= 2 auto-merge
  * implement jobs defers those merges to ONE `scripts/merge-batch.mjs` run after the batch. Merge plumbing:
  * scripts/lib/kovo-dispatch-merge.mjs. `--auto-repair <N>` hot-resumes mechanical merge bounces and
- * `--dag <dag.json>` runs an eager dependency DAG (scripts/lib/kovo-dispatch-dag.mjs).
+ * `--dag <dag.json>` runs an eager dependency DAG (scripts/lib/kovo-dispatch-dag.mjs). `--target-branch <ref>`
+ * (+ `--promote-main`) lands jobs on an integration branch instead of main; a transient `<synthetic>` exit-42
+ * frame (safetyStops 0) retries once; tight (>= 720L) cited files get a headroom warning
+ * (scripts/lib/kovo-dispatch-helpers.mjs).
  *
  * Zero dependencies. Pure helpers are exported for hermetic tests; the CLI runs only when executed.
  * Exit: 0 all clean; 42 when the only failures are exit-42 handoffs; 2 usage; else first failure.
@@ -57,9 +60,14 @@ import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './
 import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER } from './lib/kovo-dispatch-results.mjs'
 import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
 import { mergeFailureDetail, resolveJobExit, runJobDone, runPreGateOxfmt, statusForExit } from './lib/kovo-dispatch-results.mjs'
+import { runMergeStream, withMergeLock } from './lib/kovo-dispatch-results.mjs'
 import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
+import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
+import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
+import { syntheticRetryPool, targetBranchProblem, targetLockDir } from './lib/kovo-dispatch-helpers.mjs'
 import { PoolConfigError, REMOTE_PATH_PREFIX, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
 import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, createInflightLedger, poolOffByEnv, runBatch } from './run-batch.mjs'
+import { POOL_UNAVAILABLE_EXIT_CODE } from './run-batch.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const SELF_REL = 'scripts/kovo-dispatch.mjs'
@@ -97,6 +105,7 @@ export const USAGE = `Usage:
       [--kernel-review] [--timeout-sec <n>] [--dry-run]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
       [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
+      [--target-branch <ref> [--promote-main]]
 
 One declarative Claude Code dispatcher for the compute pool (local + kovo-worker-1). Every job (a
 single job too) is placed by scripts/pool-scheduler.mjs on the node with the most headroom and runs
@@ -135,8 +144,18 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
   --red-lock-wait-sec <n> --dag: a job whose merge is blocked by main-red.lock waits up to n seconds
                          (default ${DEFAULT_RED_LOCK_WAIT_SEC}; DAG_WAIT_RED_MAIN) for the lock to clear, then
                          re-merges before its dependents are skipped.
+  --target-branch <ref>  Integration branch (e.g. agents/c25-int; created from main when absent). Jobs branch
+                         from its current HEAD; with --auto-merge each green implement job fast-merges onto <ref>
+                         (no main gate; serialized by a per-target lock), so --dag dependents start from the
+                         updated <ref>. A conflicting landing fails the job (no auto-repair onto <ref>).
+  --promote-main         With --target-branch + --auto-merge: once every job succeeded, ONE
+                         bash scripts/merge-stream.sh <ref> --remote-gate ${MERGE_REMOTE_GATE} lands <ref> on main.
   Path preflight: backticked src/ scripts/ tests/ packages/ paths in a brief that are not tracked at
-                         HEAD but uniquely match a tracked file get a "## Path Preflight Notes" section.
+                         HEAD but uniquely match a tracked file get a "## Path Preflight Notes" section;
+                         cited src/ scripts/ files at >= 720 lines get a "## File-Size Headroom Warning".
+  Transient retry: an implement/review exit 42 whose ${HANDOFF_FILENAME} reason is only
+                         model-mismatch:assistant:<synthetic> with safetyStops 0 is re-run ONCE (on the other
+                         pool node when possible) before surfacing 42; safetyStops > 0 never retries.
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
                          transport, pull-back refspec, merge wiring); spawn nothing, probe nothing.
   -h, --help             Show this help.
@@ -216,7 +235,7 @@ function readManifest(flag, file, { readFile, cwd }) {
 export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env = {}, cwd = process.cwd() } = {}) {
   const opts = {
     jobs: [], dag: null, pool: undefined, autoMerge: false, kernelReview: false, autoRepair: undefined,
-    timeoutSec: undefined, redLockWaitSec: undefined, dryRun: false, help: false,
+    timeoutSec: undefined, redLockWaitSec: undefined, dryRun: false, help: false, targetBranch: null, promoteMain: false,
   }
   const single = {}
   let batch
@@ -237,6 +256,8 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
     else if (flag === '--dry-run') opts.dryRun = true
     else if (flag === '--auto-merge') opts.autoMerge = true
     else if (flag === '--kernel-review') opts.kernelReview = true
+    else if (flag === '--promote-main') opts.promoteMain = true
+    else if (flag === '--target-branch') opts.targetBranch = take()
     else if (SINGLE_FLAGS[flag]) single[SINGLE_FLAGS[flag]] = take()
     else if (flag === '--batch') batch = take()
     else if (flag === '--dag') dag = take()
@@ -272,7 +293,20 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
     seen.add(j.stream)
   }
   opts.pool ??= poolOffByEnv(env) ? 'local' : 'auto'
+  validateTargetOpts(opts)
   return opts
+}
+
+function validateTargetOpts(opts) {
+  if (opts.promoteMain && !opts.targetBranch) throw new KovoDispatchUsageError('--promote-main requires --target-branch <ref>')
+  if (opts.promoteMain && !opts.autoMerge) {
+    throw new KovoDispatchUsageError('--promote-main requires --auto-merge (nothing would land on the target branch)')
+  }
+  if (opts.targetBranch === null) return
+  const problem = targetBranchProblem(opts.targetBranch)
+  if (problem) throw new KovoDispatchUsageError(`--target-branch: ${problem}`)
+  const clash = opts.jobs.find((j) => `${BRANCH_PREFIX}${j.stream}` === opts.targetBranch)
+  if (clash) throw new KovoDispatchUsageError(`--target-branch ${opts.targetBranch} is also job ${clash.stream}'s own branch`)
 }
 
 /** Effective --auto-repair budget for a job: explicit value, else 2 under auto-merge, else 0. */
@@ -432,7 +466,7 @@ function resumeFor(branch, ctx, remoteEligible) {
 
 /** Pure plan for one job. `prompt` is the brief text. */
 export function buildJobPlan(job, ctx, opts = {}) {
-  const { prompt, pool = 'auto', autoMerge = false, kernelReview = false, pathPreflight = [] } = opts
+  const { prompt, pool = 'auto', autoMerge = false, kernelReview = false, pathPreflight = [], fileSizeWarnings = [] } = opts
   const promptBytes = Buffer.byteLength(prompt, 'utf8')
   if (promptBytes === 0) throw new KovoDispatchUsageError(`${job.stream}: prompt file ${job.promptFile} is empty`)
   if (promptBytes > MAX_PROMPT_BYTES) throw new KovoDispatchUsageError(`${job.stream}: prompt is ${promptBytes} bytes (max ${MAX_PROMPT_BYTES}); trim the brief and point at files instead`)
@@ -500,6 +534,7 @@ export function buildJobPlan(job, ctx, opts = {}) {
     autoMerge: implement && autoMerge ? { cmd: buildMergeCommand(branch), lock: ctx.mergeLockDir } : null,
     kernelReview: implement && Boolean(job.kernelReview ?? kernelReview),
     ...(pathPreflight.length ? { pathPreflight } : {}),
+    ...(fileSizeWarnings.length ? { fileSizeWarnings } : {}),
     runBatchJob: {
       name: job.stream,
       cmd,
@@ -513,8 +548,33 @@ export function buildJobPlan(job, ctx, opts = {}) {
   }
 }
 
-export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p, 'utf8'), trackedFiles } = {}) {
+/**
+ * Re-base a repo context on integration branch `ref`: jobs branch from its current tip (from main when the
+ * branch does not exist yet, e.g. in --dry-run before ensureTargetBranch). `selfInHead` is re-probed at that sha.
+ */
+export function targetContext(ctx, ref, git = defaultGit) {
+  const tip = ctx.branchTip(ref)
+  const base = tip ?? ctx.branchTip('main')
+  if (!base) throw new KovoDispatchUsageError(`--target-branch ${ref}: neither ${ref} nor main resolves to a commit`)
+  const selfInHead = git(ctx.repoRoot, ['cat-file', '-e', `${base}:${SELF_REL}`]).code === 0
+  return { ...ctx, headSha: base, selfInHead, targetFrom: tip ? ref : 'main' }
+}
+
+/** Brief text after both zero-LLM preflights (path notes, then file-size headroom), within MAX_PROMPT_BYTES. */
+function preflightPrompt(prompt, tracked, lineCount) {
+  const pre = applyPathPreflight(prompt, tracked)
+  const withPaths = Buffer.byteLength(pre.prompt, 'utf8') <= MAX_PROMPT_BYTES ? pre : { prompt, notes: [] }
+  const size = applyFileSizePreflight(withPaths.prompt, { tracked, lineCount })
+  const sized = Buffer.byteLength(size.prompt, 'utf8') <= MAX_PROMPT_BYTES ? size : { prompt: withPaths.prompt, tight: [] }
+  return { prompt: sized.prompt, pathPreflight: withPaths.notes, fileSizeWarnings: sized.tight }
+}
+
+export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p, 'utf8'), trackedFiles, lineCount } = {}) {
   let tracked = trackedFiles
+  const countLines = lineCount ?? repoLineCounter(ctx.repoRoot)
+  const target = opts.targetBranch ?? null
+  // --target-branch: no per-job main merge; green implement jobs fast-merge onto the target instead.
+  const mainMerge = target ? false : opts.autoMerge
   const planned = opts.jobs.map((job) => {
     let prompt
     try {
@@ -523,11 +583,12 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
       throw new KovoDispatchUsageError(`${job.stream}: cannot read prompt file ${job.promptFile}: ${err?.code ?? err?.message ?? err}`)
     }
     tracked ??= indexTrackedFiles(listTrackedFiles(ctx.repoRoot))
-    const pre = applyPathPreflight(prompt, tracked)
-    const fits = Buffer.byteLength(pre.prompt, 'utf8') <= MAX_PROMPT_BYTES
-    const { pool, autoMerge, kernelReview } = opts
-    const pathPreflight = fits ? pre.notes : []
-    return buildJobPlan(job, ctx, { prompt: fits ? pre.prompt : prompt, pool, autoMerge, kernelReview, pathPreflight })
+    const pre = preflightPrompt(prompt, tracked, countLines)
+    const { pool, kernelReview } = opts
+    const jp = buildJobPlan(job, ctx, { ...pre, pool, autoMerge: mainMerge, kernelReview })
+    const lock = target ? targetLockDir(ctx.commonDir, target) : null
+    if (!target || !opts.autoMerge || jp.mode !== 'implement') return jp
+    return { ...jp, targetMerge: { into: target, lock, gate: 'none (promotion gates)' } }
   })
   // >= 2 auto-merge implement jobs: defer every per-job merge to ONE merge-batch.mjs run after the batch.
   const mergeBranches = planned.filter((j) => j.autoMerge).map((j) => j.branch)
@@ -538,9 +599,15 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
     repoRoot: ctx.repoRoot,
     baseSha: ctx.headSha,
     pool: opts.pool,
-    autoMerge: opts.autoMerge,
-    autoRepair: repairBudget(opts, opts.autoMerge),
+    autoMerge: mainMerge,
+    autoRepair: repairBudget(opts, mainMerge),
     batchMerge,
+    targetBranch: target
+      ? {
+          ref: target, from: ctx.targetFrom ?? target, baseSha: ctx.headSha, intMerge: Boolean(opts.autoMerge),
+          lock: targetLockDir(ctx.commonDir, target), promoteMain: opts.promoteMain ? buildPromoteCommand(target) : null,
+        }
+      : null,
     timeoutSec: opts.timeoutSec ?? null,
     mergeLock: ctx.mergeLockDir,
     jobs,
@@ -865,7 +932,8 @@ async function executePlan(plan, opts, deps) {
   writeFileSync(ctxFile, JSON.stringify({ repoRoot: plan.repoRoot, mergeLockDir: plan.mergeLock, resultsDir, jobs: jobCtx }), { mode: 0o600 })
   const hookCmd = `${shellQuote(process.execPath)} ${shellQuote(SELF)} job-done --ctx ${shellQuote(ctxFile)}`
   const jobsLine = plan.jobs.map((j) => `${j.stream}:${j.mode}/${j.model}${j.placement.pinnedLocal ? '@local' : ''}`).join(' ')
-  const head = `jobs=${plan.jobs.length} pool=${plan.pool} base=${plan.baseSha.slice(0, 8)} auto_merge=${plan.autoMerge ? 1 : 0}`
+  const target = plan.targetBranch ? ` target=${plan.targetBranch.ref}` : ''
+  const head = `jobs=${plan.jobs.length} pool=${plan.pool} base=${plan.baseSha.slice(0, 8)} auto_merge=${plan.autoMerge ? 1 : 0}${target}`
   stderr.write(`[kovo-dispatch] start ${head} ${jobsLine}\n`)
   try {
     const sink = { write: () => true } // run-batch's own table is replaced by the summary below
@@ -889,10 +957,11 @@ async function executePlan(plan, opts, deps) {
       let exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(readOr(bj.logPath, '')))
       let detail = hook?.detail ?? null
       // BH7-07: a clean job whose job-done hook crashed (no result file) never merged / wrote --out: fail closed.
-      if (!hook && exit === 0 && (p.autoMerge || p.out)) {
+      if (!hook && exit === 0 && (p.autoMerge || p.targetMerge || p.out)) {
         exit = 1
         detail = 'job-done-hook-failed'
-        stderr.write(`[kovo-dispatch] JOB_DONE_HOOK_FAILED job=${bj.name} (no result; ${p.autoMerge ? 'merge' : '--out'} did not run)\n`)
+        const what = p.autoMerge || p.targetMerge ? 'merge' : '--out'
+        stderr.write(`[kovo-dispatch] JOB_DONE_HOOK_FAILED job=${bj.name} (no result; ${what} did not run)\n`)
       }
       return {
         stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending),
@@ -930,6 +999,122 @@ async function executePlan(plan, opts, deps) {
   }
 }
 
+/** Where a job's exit 42 leaves its handoff locally (research writes a unique file outside the repo: never retried). */
+function handoffPathFor(job) {
+  return job.mode === 'research' ? null : join(job.local.worktree, HANDOFF_FILENAME)
+}
+
+/**
+ * Re-run ONCE every exit-42 row whose fresh handoff is a transient gateway `<synthetic>` frame with
+ * safetyStops 0 (genuine safety stops keep the Opus -> Gemini Neon -> OpenCode ladder). The retry prefers
+ * the other pool node; a remote retry with no eligible node (pool-unavailable) falls back to local.
+ */
+async function retryTransientSynthetic(res, plan, opts, deps, { planFor, startedAt, say }) {
+  if (opts.noSyntheticRetry) return res
+  const planRetry = (job, pool) => {
+    const o = { ...opts, jobs: [job], pool, noSyntheticRetry: true }
+    try {
+      return { o, p: planFor(o) }
+    } catch (err) {
+      if (!(err instanceof KovoDispatchUsageError) || pool === 'local' || opts.pool === 'remote') throw err
+      return planRetry(job, 'local') // e.g. a dirty resume worktree pins the retry local
+    }
+  }
+  let changed = false
+  for (const [i, row] of res.rows.entries()) {
+    const pj = plan.jobs.find((j) => j.stream === row.stream)
+    const job = opts.jobs.find((j) => j.stream === row.stream)
+    if (row.exit !== HANDOFF_EXIT_CODE || !pj || !job) continue
+    const path = handoffPathFor(pj)
+    const record = readFreshHandoff(path, { notBefore: startedAt })
+    const { retry, verdict } = classifySyntheticHandoff(record)
+    say(`[kovo-dispatch] SYNTHETIC_CHECK job=${row.stream} verdict=${verdict} safety_stops=${record?.safetyStops ?? '-'}`)
+    if (!retry) continue
+    let next
+    try {
+      let { o, p } = planRetry(job, syntheticRetryPool({ node: row.node, pool: opts.pool }))
+      rmSync(path, { force: true }) // the retry writes a fresh record if it hands off again
+      say(`[kovo-dispatch] SYNTHETIC_RETRY job=${row.stream} from_node=${row.node ?? '-'} pool=${o.pool} (1/1)`)
+      next = (await executePlan(p, o, deps)).rows[0]
+      if (next?.exit === POOL_UNAVAILABLE_EXIT_CODE && o.pool !== 'local' && opts.pool !== 'remote') {
+        ;({ o, p } = planRetry(job, 'local'))
+        say(`[kovo-dispatch] SYNTHETIC_RETRY job=${row.stream} pool=local (remote unavailable)`)
+        next = (await executePlan(p, o, deps)).rows[0]
+      }
+    } catch (err) {
+      if (!(err instanceof KovoDispatchUsageError)) throw err
+      say(`[kovo-dispatch] SYNTHETIC_RETRY_SKIPPED job=${row.stream} reason=${err.message}`)
+      continue
+    }
+    if (!next) continue
+    say(`[kovo-dispatch] SYNTHETIC_RETRY_DONE job=${row.stream} exit=${next.exit}`)
+    res.rows[i] = { ...next, retried: 'synthetic' }
+    changed = true
+  }
+  return changed ? { exitCode: finalExitCode(res.rows.map((r) => r.exit)), rows: res.rows } : res
+}
+
+/** --target-branch + --auto-merge: fast-merge each green implement row onto the integration branch (per-target lock). */
+async function landRowsOnTarget(res, plan, deps, { env, say }) {
+  const t = plan.targetBranch
+  if (!t?.intMerge) return res
+  const git = deps.git ?? defaultGit
+  let changed = false
+  for (const row of res.rows) {
+    if (row.exit !== 0 || row.mode !== 'implement' || !row.branch || row.detail === 'no-commits') continue
+    const onWait = () => say(`[kovo-dispatch] INT_MERGE_WAIT job=${row.stream} lock=${t.lock}`)
+    const merge = await withMergeLock(
+      t.lock,
+      () => {
+        const targetWorktree = resolveRepoContext(plan.repoRoot, { env, git }).worktreeByBranch.get(t.ref) ?? null
+        const isDirty = (wt) => worktreeIsDirty(wt, git)
+        return fastMergeOntoTarget({ repoRoot: plan.repoRoot, target: t.ref, branch: row.branch, git, targetWorktree, isDirty })
+      },
+      { onWait },
+    )
+    say(`[kovo-dispatch] INT_MERGE_DONE job=${row.stream} into=${t.ref} exit=${merge.exit} ${merge.line}`)
+    row.merge = merge
+    if (merge.exit !== 0) {
+      row.exit = 1
+      row.detail = merge.status === 'conflict' ? 'int-merge-conflict' : 'int-merge-failed'
+      changed = true
+    }
+  }
+  return changed ? { exitCode: finalExitCode(res.rows.map((r) => r.exit)), rows: res.rows } : res
+}
+
+/** executePlan + the single transient `<synthetic>` retry + integration-branch landings. */
+async function executeDispatch(plan, opts, deps, planFor) {
+  const env = ensureKovoTmpEnv(deps.env ?? process.env)
+  const stderr = deps.stderr ?? process.stderr
+  const say = (l) => stderr.write(`${l}\n`)
+  const startedAt = Date.now()
+  let res = await executePlan(plan, opts, deps)
+  res = await retryTransientSynthetic(res, plan, opts, deps, { planFor, startedAt, say })
+  return landRowsOnTarget(res, plan, deps, { env, say })
+}
+
+/** --promote-main: ONE authoritative merge-stream.sh of the fully wired integration branch, only when all jobs are green. */
+function promoteTargetToMain(opts, exitCode, { repoRoot, env, deps, say }) {
+  if (!opts.promoteMain) return exitCode
+  const ref = opts.targetBranch
+  if (exitCode !== 0) {
+    say(`[kovo-dispatch] PROMOTE_MAIN_SKIPPED target=${ref} reason=not-all-jobs-green exit=${exitCode}`)
+    return exitCode
+  }
+  const m = runMergeStream(ref, { repoRoot, env, spawnSync: deps.mergeSpawnSync, say, label: `promote-main target=${ref}` })
+  say(`[kovo-dispatch] PROMOTE_MAIN_DONE target=${ref} exit=${m.exit} ${m.line ?? ''}`)
+  return m.exit
+}
+
+/** Create the integration branch from main when absent (never for --dry-run); false + a diagnostic on failure. */
+function ensureTarget(opts, repoRoot, deps, say) {
+  if (!opts.targetBranch) return true
+  const r = ensureTargetBranch({ repoRoot, ref: opts.targetBranch, git: deps.git ?? defaultGit })
+  say(`[kovo-dispatch] ${r.ok ? 'TARGET_BRANCH' : 'TARGET_BRANCH_FAILED'} ${r.note}`)
+  return r.ok
+}
+
 export async function runKovoDispatch(argv, deps = {}) {
   const env = deps.env ?? process.env
   const stdout = deps.stdout ?? process.stdout
@@ -943,7 +1128,7 @@ export async function runKovoDispatch(argv, deps = {}) {
       stdout.write(USAGE)
       return 0
     }
-    if (!opts.dag) plan = buildDispatchPlan(opts, resolveRepoContext(cwd, { env, git: deps.git }))
+    if (!opts.dag) plan = planForCwd(cwd, env, deps)(opts)
   } catch (err) {
     if (err instanceof KovoDispatchUsageError) {
       stderr.write(`[kovo-dispatch] error: ${err.message}\n\n${USAGE}`)
@@ -951,13 +1136,13 @@ export async function runKovoDispatch(argv, deps = {}) {
     }
     throw err
   }
+  const say = (l) => stderr.write(`${l}\n`)
+  const planFor = planForCwd(cwd, env, deps)
   if (opts.dag) {
-    const planFor = (o) => buildDispatchPlan(o, resolveRepoContext(cwd, { env, git: deps.git }))
     // BH7-03: every eager DAG node shares ONE inflight ledger (cross-node load + a single POOL_FLOOR token).
     const dagDeps = { ...deps, inflightLedger: deps.inflightLedger ?? createInflightLedger() }
-    const executor = (p, o) => executePlan(p, o, dagDeps)
+    const executor = (p, o) => executeDispatch(p, o, dagDeps, planFor)
     const poolOk = () => poolConfigOk(env, deps, stderr)
-    const say = (l) => stderr.write(`${l}\n`)
     const remerge = async (branch) => {
       const { repoRoot, mergeLockDir } = resolveRepoContext(cwd, { env, git: deps.git })
       const mergeDeps = { repoRoot, lockDir: mergeLockDir, env, spawnSync: deps.mergeSpawnSync, exists: deps.mergeScriptExists, say }
@@ -965,16 +1150,43 @@ export async function runKovoDispatch(argv, deps = {}) {
     }
     const host = { planFor, executePlan: executor, poolOk, env, stdout, stderr, cmdSpawn: deps.cmdSpawn, remerge }
     for (const k of ['signalTarget', 'redLockFile', 'redLockPollMs', 'sleep', 'now', 'exists']) if (deps[k] !== undefined) host[k] = deps[k]
-    return runDagDispatch(opts, host)
+    if (opts.dryRun) {
+      const code = await runDagDispatch(opts, host)
+      if (opts.targetBranch) {
+        const t = { ref: opts.targetBranch, autoMerge: opts.autoMerge, promoteMain: opts.promoteMain, jobCount: opts.dag.length }
+        stdout.write(formatTargetBranchPlan(t))
+      }
+      return code
+    }
+    let repoRoot
+    try {
+      repoRoot = resolveRepoContext(cwd, { env, git: deps.git }).repoRoot
+    } catch (err) {
+      if (!(err instanceof KovoDispatchUsageError)) throw err
+      stderr.write(`[kovo-dispatch] error: ${err.message}\n`)
+      return USAGE_EXIT_CODE
+    }
+    if (!ensureTarget(opts, repoRoot, deps, say)) return USAGE_EXIT_CODE
+    const exitCode = await runDagDispatch(opts, host)
+    return promoteTargetToMain(opts, exitCode, { repoRoot, env, deps, say })
   }
   if (opts.dryRun) {
     stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
     return 0
   }
   if (!poolConfigOk(env, deps, stderr)) return USAGE_EXIT_CODE
-  const { exitCode, rows } = await executePlan(plan, opts, deps)
+  if (!ensureTarget(opts, plan.repoRoot, deps, say)) return USAGE_EXIT_CODE
+  const { exitCode, rows } = await executeDispatch(plan, opts, deps, planFor)
   stdout.write(formatSummary(rows, exitCode))
-  return exitCode
+  return promoteTargetToMain(opts, exitCode, { repoRoot: plan.repoRoot, env, deps, say })
+}
+
+/** Plan builder at the CURRENT repo state (re-based on the integration branch tip under --target-branch). */
+function planForCwd(cwd, env, deps) {
+  return (o) => {
+    const ctx = resolveRepoContext(cwd, { env, git: deps.git })
+    return buildDispatchPlan(o, o.targetBranch ? targetContext(ctx, o.targetBranch, deps.git ?? defaultGit) : ctx)
+  }
 }
 
 async function main() {
