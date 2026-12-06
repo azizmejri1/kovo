@@ -6,7 +6,15 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -593,5 +601,82 @@ describe('recall-feeder decoupled merge', () => {
     assert.equal(item.mergeMode, 'inline')
     assert.equal(item.status, 'done')
     assert.ok(rf.dispatchArgs(item).includes('--auto-merge'))
+  })
+})
+
+describe('recall-feeder owner-verified queue lock', () => {
+  const OLD_S = (Date.now() - 120_000) / 1000
+  const plantLock = (q: string, body: string, old = true) => {
+    writeFileSync(`${q}.lock`, body)
+    if (old) utimesSync(`${q}.lock`, OLD_S, OLD_S)
+  }
+  const ownerJson = (pid: number, token: string) =>
+    JSON.stringify({ pid, token, acquiredAt: '2026-01-01T00:00:00.000Z' })
+  const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid as number
+
+  test('a live pid lock older than 30s is NOT stolen (times out with exit 2, lock intact)', t => {
+    const q = tmpQueue(t)
+    const live = ownerJson(process.pid, 'live-owner')
+    plantLock(q, live)
+    let ran = false
+    assert.throws(
+      () => rf.withQueueLock(q, () => (ran = true), { waitMs: 150 }),
+      (e: Mod) => e.exitCode === 2 && /live pid/.test(e.message),
+    )
+    assert.equal(ran, false)
+    assert.equal(readFileSync(`${q}.lock`, 'utf8'), live)
+  })
+
+  test('a dead pid lock is reclaimed, and the new lock records { pid, token, acquiredAt }', t => {
+    const q = tmpQueue(t)
+    plantLock(q, ownerJson(deadPid(), 'dead-owner'), false)
+    const seen = rf.withQueueLock(q, () => rf.readQueueLockOwner(`${q}.lock`))
+    assert.equal(seen.pid, process.pid)
+    assert.match(seen.token, /^[0-9a-f-]{36}$/)
+    assert.ok(Number.isFinite(Date.parse(seen.acquiredAt)))
+    assert.equal(existsSync(`${q}.lock`), false, 'released after fn')
+    assert.deepEqual(
+      readdirSync(dirname(q)).filter(f => f.includes('.lock.')),
+      [],
+      'no temp/tombstone files left behind',
+    )
+  })
+
+  test('a corrupt lock is reclaimed only once older than 30s', t => {
+    const q = tmpQueue(t)
+    plantLock(q, '', false)
+    assert.throws(
+      () => rf.withQueueLock(q, () => 1, { waitMs: 150 }),
+      (e: Mod) => e.exitCode === 2,
+    )
+    plantLock(q, '{not json')
+    assert.equal(
+      rf.withQueueLock(q, () => 7),
+      7,
+    )
+    assert.equal(existsSync(`${q}.lock`), false)
+  })
+
+  test('finally never deletes a lock now owned by another token', t => {
+    const q = tmpQueue(t)
+    const other = ownerJson(process.pid, 'someone-else')
+    rf.withQueueLock(q, () => writeFileSync(`${q}.lock`, other))
+    assert.equal(readFileSync(`${q}.lock`, 'utf8'), other)
+  })
+
+  test('runTick probes the pool / local signals / red lock without holding the queue lock', t => {
+    const q = tmpQueue(t)
+    seed(q, [{ stream: 'a', files: ['src/a.ts'] }])
+    const lockFree = () => assert.equal(existsSync(`${q}.lock`), false, 'probe ran under lock')
+    let probes = 0
+    const h = harness(q, {
+      getPoolStatus: () => (lockFree(), probes++, POOL3),
+      readLocalSignals: () => (lockFree(), probes++, {}),
+      redLockExists: () => (lockFree(), probes++, false),
+    })
+    const r = h.run()
+    assert.equal(probes, 3)
+    assert.deepEqual(h.spawned, ['a'])
+    assert.equal(r.counts.running, 1)
   })
 })

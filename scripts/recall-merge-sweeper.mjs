@@ -5,7 +5,8 @@
  * costs O(log N) gates) instead of N serial merge-stream.sh locks; every merge-batch gate/review still applies.
  * Queue: `--queue` | `KOVO_RECALL_QUEUE_PATH` | `~/.config/kovo/recall-queue.json` (array or `{ items }`;
  * item `{ id?, stream|branch, status, priority?, finishedAt? }`). Atomic same-dir temp+rename writes onto a
- * fresh re-read, so feeder appends during a gate survive. `main-red.lock` -> `YIELD_RED_MAIN`, no mutations.
+ * fresh re-read under the feeder's `<queue>.lock` (`withQueueLock`), so feeder writes during a gate
+ * survive. `main-red.lock` -> `YIELD_RED_MAIN`, no mutations.
  * Usage:
  *   node scripts/recall-merge-sweeper.mjs once [--max-batch 8] [--dry-run] [--json]
  *   node scripts/recall-merge-sweeper.mjs run [--interval-sec 20] [--max-batch 8] [--stop-when-idle]
@@ -17,6 +18,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs as parseCli } from 'node:util'
+import { withQueueLock } from './recall-feeder.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const KOVO_DIR = join(homedir(), '.config', 'kovo')
@@ -138,20 +140,30 @@ export function patchFor(r, at, fallbackSha = '') {
   return { lastSweepStatus: status, lastSweepAt: at, ...(note ? { lastSweepNote: note } : {}) }
 }
 
-/** Apply `updates` (key -> patch) onto a FRESH read; only items still `ready_to_merge` move. */
-function persistUpdates(queuePath, updates) {
+/**
+ * Apply `updates` (key -> patch) onto a FRESH read under the feeder's queue lock (`withQueueLock`,
+ * the ONE `<queue>.lock`), so concurrent feeder ticks / adds are never clobbered. Only items still
+ * `ready_to_merge` move. The lock is held only for this read-modify-write, never across merge-batch.
+ */
+export function persistUpdates(queuePath, updates, lockDeps) {
   if (!updates.size) return 0
-  const { doc, items } = readQueue(queuePath)
-  let changed = 0
-  for (const it of items) {
-    const patch = it?.status === READY ? updates.get(keyOf(it)) : undefined
-    if (!patch) continue
-    Object.assign(it, patch)
-    if (patch.status === 'merged') delete it.blockReason
-    changed += 1
-  }
-  if (changed) writeQueueAtomic(queuePath, doc)
-  return changed
+  return withQueueLock(
+    queuePath,
+    () => {
+      const { doc, items } = readQueue(queuePath)
+      let changed = 0
+      for (const it of items) {
+        const patch = it?.status === READY ? updates.get(keyOf(it)) : undefined
+        if (!patch) continue
+        Object.assign(it, patch)
+        if (patch.status === 'merged') delete it.blockReason
+        changed += 1
+      }
+      if (changed) writeQueueAtomic(queuePath, doc)
+      return changed
+    },
+    lockDeps,
+  )
 }
 
 /**
