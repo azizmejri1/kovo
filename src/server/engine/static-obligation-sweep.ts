@@ -14,7 +14,7 @@ import {
   isSessionDestructiveText,
 } from '../boundary/browser/scoped-browser-request-policy.ts'
 import { decodeURIComponentSafe } from '../core/dedup/dedupe.ts'
-import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
+import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import type {
   DataAccessObligation,
@@ -221,7 +221,39 @@ export function enrichMatrixSweepRoutes(input: EnrichMatrixSweepRoutesInput): Gr
       attachServerActionShapes(out, projection.serverActionShapes)
     }
   }
-  if ((input.sdlOperations?.length ?? 0) > 0) add('POST', '/graphql')
+  if ((input.sdlOperations?.length ?? 0) > 0) {
+    add('POST', '/graphql')
+    // Metadata-schema SDL operations are served on a sibling `/metadata` GraphQL mount, not `/graphql`.
+    if (input.sdlOperations!.some(isMetadataSdlOperation)) add('POST', '/metadata')
+  }
+  return out
+}
+
+const isMetadataSdlOperation = (op: GraphqlSdlOperation): boolean =>
+  op.file.toLowerCase().includes('metadata')
+
+/** GraphQL mounts already observed live in the vault (`POST <mount>#gql:…`), as routes that outrank static guesses. */
+function observedGraphqlMountRoutes(frames: readonly CapturedWireFrame[]): GridRoute[] {
+  const out: GridRoute[] = []
+  const seen = new Set<string>()
+  for (const f of frames) {
+    if (f.method.toUpperCase() !== 'POST' || !f.operationKey.includes('#gql:')) continue
+    const origin = normOrigin(f.origin)
+    const pathTemplate = (f.pathTemplate.split('?')[0] ?? '').trim()
+    const key = `${origin} POST ${pathTemplate}`
+    if (!pathTemplate.startsWith('/') || seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      routeKey: key,
+      origin,
+      method: 'POST',
+      pathTemplate,
+      authSchemes: [],
+      isMutation: true,
+      isAuthInfra: false,
+      authoritative: true,
+    })
+  }
   return out
 }
 
@@ -547,7 +579,8 @@ export async function runStaticObligationSweep(
 
   const coveredOps = new Set<string>()
   const coveredGetPaths = new Set<string>()
-  for (const f of deps.vault.listTemplates()) {
+  const vaultFrames = deps.vault.listTemplates()
+  for (const f of vaultFrames) {
     coveredOps.add(f.operationKey)
     if (f.method.toUpperCase() === 'GET') {
       coveredGetPaths.add(`${f.origin}|${f.pathAndQuery.split('?')[0] ?? f.pathAndQuery}`)
@@ -628,7 +661,12 @@ export async function runStaticObligationSweep(
       coveredOps,
       coveredGetPaths,
     ),
-    ...collectGraphqlTargets(deps.sdlOperations ?? [], enrichedRoutes, allowed, coveredOps),
+    ...collectGraphqlTargets(
+      deps.sdlOperations ?? [],
+      [...observedGraphqlMountRoutes(vaultFrames), ...enrichedRoutes],
+      allowed,
+      coveredOps,
+    ),
   ]
   for (const target of pass1) {
     if (stopped() || requestsSent >= MAX_FALLBACK_REQUESTS) break
