@@ -8,7 +8,10 @@ import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
+  WITNESS_RESPONSE_MAX_JSON_LEAVES,
+} from '../../run-safety-budgets.ts'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import {
   detectHopMintedCredentialRef,
@@ -21,7 +24,9 @@ import {
   type HopCredentialBinding,
   type SecondaryFkWriteModePlan,
   type TenantEntityRef,
+  witnessLeafTruncationSink,
 } from './trace-witness-modes.ts'
+import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import {
   attackerOwnedValuesOf,
   carriesSecondaryFkSlot,
@@ -31,25 +36,28 @@ import {
   type WitnessEntityFactoryPort,
 } from './trace-witness-factory-seed.ts'
 import {
-  bestFamilyRead,
   carriedRequestText,
+  carriedValues,
+  hasFreeTextBodySlot,
   isOkSetupWrite,
-  isPatchableLeaf,
-  isStructuredOkRead,
-  latestPreferring,
-  pickEchoingReadback,
   pruneIdOnlyActionSetup,
   seedSlotsOf,
   selectEchoedSeedsAndAnchor,
 } from './trace-witness-seed-slots.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
-import { samePathVictimWrite } from './trace-witness-victim-resolve.ts'
+import {
+  gatherVictimReadbackEcho,
+  resolveParentOwnershipPrelude,
+  resolveVictimBackSetup,
+  selectWitnessReadback,
+  sharedCascadeParentIds,
+} from './trace-witness-victim-resolve.ts'
 import {
   attackerStepInvalidDetail,
   victimPersonaStepDetail,
 } from './trace-witness-step-diagnostics.ts'
 
-export { CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
+export { carriedValues, CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
 /** Tenancy-kernel replay mode: a bodyless `DELETE` terminal settles on the kernel's `delete` branch (no mutation canary). */
 export type TraceReplayMode = 'read' | 'write' | 'delete'
@@ -58,9 +66,9 @@ export const WITNESS_REPLAY_ROUNDS = 2
 export const MAX_TRACE_EXCHANGES = 32
 // kovo-cap: physical:WITNESS_HOP_EGRESS_GUARD — ordered attacker hops (terminal included) replayed per round.
 export const MAX_ATTACKER_HOPS = 4
-// kovo-cap: physical:WITNESS_JSON_WALK_OOM_GUARD — response leaves diffed per frame; a larger body fails closed
-// (`response_leaf_limit_exceeded`) instead of silently dropping victim ids / canaries past the ceiling.
-export const MAX_JSON_LEAVES = 4096
+// Response leaves diffed per frame; a larger body fails closed (`response_leaf_limit_exceeded`) instead of silently
+// dropping victim ids / canaries past the ceiling (candidate-selection clips emit `response_leaf_truncated.<stage>`).
+export const MAX_JSON_LEAVES = WITNESS_RESPONSE_MAX_JSON_LEAVES
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
 const isNonBrokerCredHeader = (name: string): boolean =>
@@ -169,6 +177,8 @@ export interface ReplayTraceInput {
   readonly oracle?: string
   readonly rounds?: number
   readonly emit?: (event: WitnessReplaysExecutedEvent) => void
+  /** Secret-free planner counters (`verify.witness_replay.response_leaf_truncated.<stage>`). */
+  readonly emitTelemetryCounter?: (event: VerifyTelemetryCounterEvent) => void
 }
 
 export interface TraceStep {
@@ -215,15 +225,6 @@ export const leafKey = (slotPath: string): string => segments(slotPath).at(-1) ?
 const requestText = (s: TraceStep): string =>
   `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
 
-/** Values carried by the patchable slots of `steps` (path segments, query, body, attested headers). */
-export function carriedValues(steps: readonly TraceStep[]): Set<string> {
-  const out = new Set<string>()
-  for (const s of steps)
-    for (const l of s.tpl.tree.leaves)
-      if (isPatchableLeaf(l) && l.value !== null && l.value !== undefined) out.add(String(l.value))
-  return out
-}
-
 function templateOf(
   fact: Readonly<HostExchangeFact>,
   allow?: ReadonlySet<string>,
@@ -268,6 +269,8 @@ export function leafLimitFailure(
   const msg = `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH}`
   return walk.truncated ? fail('response_leaf_limit_exceeded', msg, key) : null
 }
+const leafSinkOf = (input: ReplayTraceInput) =>
+  witnessLeafTruncationSink(input, input.emitTelemetryCounter, input.oracle ?? 'witness_replay')
 
 export function jsonPointer(raw: string): string {
   const segs = segments(raw.trim().replace(/^\$/, ''))
@@ -284,8 +287,6 @@ const tenantOf = (input: ReplayTraceInput, persona: string): string =>
   input.personas.get(persona)?.tenantRef?.trim().toLowerCase() ?? ''
 const sameTenant = (input: ReplayTraceInput, a: string, b: string): boolean =>
   tenantOf(input, a) !== '' && tenantOf(input, a) === tenantOf(input, b)
-const responseValues = (s: TraceStep): Set<string> =>
-  new Set(jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.values())
 
 function uncitedSteps(
   input: ReplayTraceInput,
@@ -304,34 +305,9 @@ function uncitedSteps(
   return out
 }
 
-const isOkRead = (s: TraceStep): boolean =>
-  s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
+const isOkFact = (f: Readonly<HostExchangeFact>): boolean =>
+  f.status !== null && f.status >= 200 && f.status < 300
 
-function backResolveSetup(
-  input: ReplayTraceInput,
-  terminal: TraceStep,
-  cited: ReadonlySet<string>,
-  allow: ReadonlySet<string> | undefined,
-): TraceStep | null {
-  const carried = carriedValues([terminal])
-  // Only semantically ok victim writes back-resolve (also the same-path upsert resolver): a 4xx / error envelope
-  // (`{"id": <uuid>, "detail": ...}`) never minted the entity, so its leaves are never victim setup.
-  const earlier = uncitedSteps(input, terminal, cited, allow, f => f.seq < terminal.fact.seq)
-    .filter(s => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s))
-    .reverse()
-  return (
-    earlier.find(s => mintedValues(s).some(v => carried.has(v))) ??
-    samePathVictimWrite(input.personas, terminal, earlier)
-  )
-}
-
-/**
- * Victim readback: same-template REST read (or same GraphQL / RPC operation), else a victim read binding the terminal's
- * victim-created entity (request carries a setup-minted value), else a read recorded after the terminal whose response
- * returns a value the terminal minted (cross-operation GraphQL query of a created object), else a same-family read of a
- * multiplexed write (`sameFamilyRead`). Cited reads first, then the run-observed source log (bound shapes, same-family
- * reads, and a same-template REST collection read); a GraphQL endpoint falls back to any cited same-endpoint query.
- */
 function pickReadback(
   input: ReplayTraceInput,
   steps: readonly TraceStep[],
@@ -340,72 +316,25 @@ function pickReadback(
   victimPersona: string,
   allow: ReadonlySet<string> | undefined,
   seedValues: readonly string[] = [],
-  // Victim entity values bound without a cited setup (the factory-seed target id the replayer rebinds every round).
   boundValues: readonly string[] = [],
+  sharedParentIds: readonly string[] = [],
 ): TraceStep | null {
-  const isVR = (s: TraceStep) =>
-    s.persona === victimPersona && s !== terminal && s.tpl.decoded.isReadOperation
-  const reads = steps.filter(isVR)
-  const rest = terminal.tpl.decoded.transport === 'rest'
-  const isNextAction = terminal.tpl.decoded.transport === 'next-action'
-  const samePath = (s: TraceStep) =>
-    s.tpl.decoded.key.pathTemplate === terminal.tpl.decoded.key.pathTemplate
-  const same = reads.find(s =>
-    rest ? samePath(s) : s.tpl.operationKey === terminal.tpl.operationKey,
-  )
-  const minted = new Set([...setup.flatMap(mintedValues), ...boundValues])
-  const bound = [...carriedValues([terminal])].filter(v => minted.has(v))
-  const created = mintedValues(terminal)
-  const binds = (s: TraceStep) =>
-    bound.some(v => carriedValues([s]).has(v)) ||
-    (s.fact.seq > terminal.fact.seq && created.some(v => responseValues(s).has(v)))
   const citedIds = new Set(steps.map(s => s.fact.exchangeId))
-  let loggedAllCache: TraceStep[] | null = null
+  let loggedCache: TraceStep[] | null = null
   const loggedAll = (): TraceStep[] =>
-    (loggedAllCache ??= uncitedSteps(
-      input,
-      terminal,
-      citedIds,
-      allow,
-      f => f.actor === victimPersona,
-    ))
-  const loggedReads = () => loggedAll().filter(isVR)
-  // Cross-tenant write: the tenancy kernel's before readback must echo the victim seed, so a same-path read that never
-  // echoes the setup's seeded value (a child listing) yields to a bound / structured victim read that does.
-  const echoes = (s: TraceStep) => seedValues.some(v => (s.fact.rawResponseBody ?? '').includes(v))
-  const anchored = (s: TraceStep) => binds(s) || echoes(s)
-  const needsEcho =
-    seedValues.length > 0 &&
-    !terminal.tpl.decoded.isReadOperation &&
-    !sameTenant(input, victimPersona, terminal.persona)
-  if (same && (!needsEcho || echoes(same))) return same
-  if (needsEcho) {
-    const picked = pickEchoingReadback({
-      citedReads: reads,
-      loggedReads: loggedReads(),
-      allSteps: [...steps, ...loggedAll()],
-      victimPersona,
-      terminal,
-      setup,
-      binds,
-      echoes,
-    })
-    if (picked) return picked
-    if (same) return same
-  }
-  const structuredOk = (s: TraceStep) => !isNextAction || isStructuredOkRead(s)
-  const hit =
-    reads.find(s => binds(s) && structuredOk(s)) ??
-    bestFamilyRead(terminal, reads, anchored) ??
-    (!rest ? reads.find(s => samePath(s) && structuredOk(s)) : undefined) ??
-    (isNextAction ? latestPreferring(reads.filter(isStructuredOkRead), anchored) : undefined)
-  if (hit) return hit
-  const logged = loggedReads()
-  const loggedBound = logged.find(s => binds(s) && (rest || (samePath(s) && structuredOk(s))))
-  if (loggedBound) return loggedBound
-  return rest
-    ? ([...logged].reverse().find(s => isOkRead(s) && samePath(s)) ?? null)
-    : bestFamilyRead(terminal, logged, anchored)
+    (loggedCache ??= uncitedSteps(input, terminal, citedIds, allow, f => f.actor === victimPersona))
+  return selectWitnessReadback({
+    steps,
+    terminal,
+    setup,
+    victimPersona,
+    sameTenantAsTerminal: sameTenant(input, victimPersona, terminal.persona),
+    seedValues,
+    boundValues,
+    sharedParentIds,
+    loggedAll,
+    onTruncated: leafSinkOf(input),
+  })
 }
 
 interface PlanSteps {
@@ -568,7 +497,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   if (isFailure(resolved)) return resolved
   const { allow, tenantHeadersByTenant, cited, steps, terminal } = resolved
   const hops = [...resolved.hops]
-  const key = terminal.tpl.operationKey
+  const [key, onTruncated] = [terminal.tpl.operationKey, leafSinkOf(input)]
   const overLimit = (frames: readonly TraceStep[]): WitnessReplayFailure | null => {
     for (const s of frames) {
       const f = leafLimitFailure(
@@ -613,9 +542,13 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const before = steps.filter(
     s => s.fact.seq < terminal.fact.seq && s.persona !== terminal.persona && !hops.includes(s),
   )
-  const witnesses = before.filter(
-    s => s.tpl.operationKey === key && sameTenant(input, s.persona, terminal.persona),
-  )
+  const sameOp = (s: TraceStep) =>
+    s.tpl.operationKey === key ||
+    (terminal.tpl.decoded.transport === 'next-action' &&
+      s.tpl.decoded.transport === 'next-action' &&
+      Boolean(terminal.tpl.decoded.opId) &&
+      s.tpl.decoded.opId === terminal.tpl.decoded.opId)
+  const witnesses = before.filter(s => sameOp(s) && sameTenant(input, s.persona, terminal.persona))
   const priv =
     witnesses.at(-1)?.persona ??
     (input.privilegedPersona && input.privilegedPersona !== terminal.persona
@@ -623,23 +556,58 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       : null)
   const candidates = before.filter(s => !witnesses.includes(s))
   const okWrite = (s: TraceStep) => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s)
+  let attackerOwnedCache: Set<string> | null = null
+  const attackerOwned = (): Set<string> =>
+    (attackerOwnedCache ??= attackerOwnedValuesOf({
+      sourceLog: input.sourceLog,
+      personas: input.personas,
+      terminal,
+      tenantHeadersByTenant,
+      tenantEntities: input.personaLedger?.list?.() ?? [],
+      templateOf: f => templateOf(f, allow),
+    }))
   let victim = candidates.find(okWrite)?.persona
   let setup = candidates.filter(s => s.persona === victim && okWrite(s))
   if (!victim) {
-    const found = backResolveSetup(input, terminal, cited, allow)
+    const found = resolveVictimBackSetup({
+      personas: input.personas,
+      steps,
+      terminal,
+      earlierWrites: uncitedSteps(input, terminal, cited, allow, f => f.seq < terminal.fact.seq),
+      uncitedOk: () => uncitedSteps(input, terminal, cited, allow, isOkFact),
+      attackerOwned,
+      tenantHeadersByTenant,
+      onTruncated,
+    })
     if (found) [victim, setup] = [found.persona, [found]]
   }
   const setupErr = overLimit(setup)
   if (setupErr) return setupErr
   const carried = carriedRequestText([terminal, ...hops])
+  const setupIds = new Set(setup.map(s => s.fact.exchangeId))
+  const uncitedVictimOk = victim
+    ? uncitedSteps(input, terminal, cited, allow, f => f.actor === victim && isOkFact(f)).filter(
+        s => !setupIds.has(s.fact.exchangeId),
+      )
+    : []
+  const readbackEcho = victim
+    ? gatherVictimReadbackEcho({ victim, terminal, steps, setup, uncitedVictimOk, onTruncated })
+    : undefined
   setup = pruneIdOnlyActionSetup(
     setup,
     carried,
     terminal.fact.rawResponseBody ?? '',
     input.sourceLog,
+    readbackEcho,
   )
   const allSeeds = victim
-    ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '', input.sourceLog)
+    ? seedSlotsOf(
+        setup,
+        carried,
+        terminal.fact.rawResponseBody ?? '',
+        input.sourceLog,
+        readbackEcho,
+      )
     : new Map<TraceStep, string[]>()
   const termVals = carriedValues([terminal])
   const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
@@ -715,16 +683,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   if (decision.witnessMode === 'rbac_setup_free' && priv)
     return mkPlan(priv, { readback: pickReadback(input, steps, terminal, [], priv, allow) })
-  let attackerOwnedCache: Set<string> | null = null
-  const attackerOwned = (): Set<string> =>
-    (attackerOwnedCache ??= attackerOwnedValuesOf({
-      sourceLog: input.sourceLog,
-      personas: input.personas,
-      terminal,
-      tenantHeadersByTenant,
-      tenantEntities: input.personaLedger?.list?.() ?? [],
-      templateOf: f => templateOf(f, allow),
-    }))
   const makeFactoryPlan = (factorySeed: FactorySeedPlan): TracePlan => {
     const victimPersona = factorySeed.victimPersona
     const bound = [factorySeed.targetValue]
@@ -779,7 +737,27 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const recordedSeedValues = [...allSeeds].flatMap(([s, paths]) =>
     s.tpl.tree.leaves.filter(l => paths.includes(l.path)).map(l => String(l.value)),
   )
-  const readback = pickReadback(input, steps, terminal, setup, victim, allow, recordedSeedValues)
+  const cascadeParents =
+    !terminal.tpl.decoded.isReadOperation && !hasFreeTextBodySlot(terminal.tpl) && !seedBound
+      ? sharedCascadeParentIds({
+          setup,
+          terminal,
+          victimTenant: tenantOf(input, victim),
+          attackerOwnedValues: attackerOwned(),
+          tenantHeadersByTenant,
+        })
+      : []
+  const readback = pickReadback(
+    input,
+    steps,
+    terminal,
+    setup,
+    victim,
+    allow,
+    recordedSeedValues,
+    [],
+    cascadeParents,
+  )
   const { seedSlots, anchor } = selectEchoedSeedsAndAnchor(
     terminal,
     readback,
@@ -787,8 +765,27 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     bound,
     initialAnchor,
   )
+  const basePrelude = [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq)
+  const parentRead = resolveParentOwnershipPrelude({
+    parentIds: cascadeParents,
+    victimPersona: victim,
+    terminal,
+    steps,
+    uncitedVictimOk,
+    readback,
+    basePrelude,
+    onTruncated,
+  })
+  if (parentRead) {
+    const parentErr = overLimit([parentRead])
+    if (parentErr) return parentErr
+  }
+  const prelude =
+    parentRead && !basePrelude.some(s => s.fact.exchangeId === parentRead.fact.exchangeId)
+      ? [parentRead, ...basePrelude]
+      : basePrelude
   return mkPlan(victim, {
-    prelude: [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq),
+    prelude,
     readback,
     anonKeepsMutation: anonKeepsMutation(input, terminal, victim),
     seedSlots,

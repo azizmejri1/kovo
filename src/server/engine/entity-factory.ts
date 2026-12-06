@@ -596,7 +596,9 @@ export class RunEntityFactory {
       ctx.requests += 1
       const readOk = rbWire ? semanticOk(recipe.origin, req, read) : ok2xx(read.status)
       const canary = readOk ? (echoLeaf ? echoIn(String(echoLeaf.value)) : echoIn(read.bodyText)) : undefined
-      if (canary && (read.bodyText ?? '').includes(canary)) {
+      // Collection readback (no id slot): the listing must carry both the fresh id and the canary.
+      const hasId = rbWire?.idSlot !== null || (read.bodyText ?? '').includes(id)
+      if (canary && (read.bodyText ?? '').includes(canary) && hasId) {
         return { canary, slot: slotOf(canary), entityId: id, readbackExchangeId: read.exchangeId, createHasEchoJson: Boolean(echoLeaf) }
       }
     }
