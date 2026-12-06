@@ -51,7 +51,6 @@ import {
   type EngineHttpRequest,
   type EngineHttpResponse,
   type NonProbeArm,
-  type Option7HttpTransport,
   type Option7RaceTransport,
   type RawResponseCapture,
 } from './option7-coordinator.ts'
@@ -483,8 +482,8 @@ function buildGuarded<T>(e: V9EgressCtx, build: () => T): T {
 }
 
 export const createV9BrokerTransport =
-  (e: V9EgressCtx): Option7HttpTransport =>
-  async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
+  (e: V9EgressCtx): ((req: V9EngineHttpRequest) => Promise<EngineHttpResponse>) =>
+  async (req: V9EngineHttpRequest): Promise<EngineHttpResponse> => {
     assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
     let raw: RawResponseCapture | null = null
     const { brokerReq, usePersona } = buildGuarded(e, () =>
