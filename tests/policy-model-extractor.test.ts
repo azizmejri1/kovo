@@ -287,6 +287,51 @@ test('Go: RequireRole route middleware + claims.Role comparison', () => {
   assert.equal(m.missingGuardLeads[0]!.routeHint, 'POST /projects/{id}/tokens/revoke')
 })
 
+// ---- boolean role predicates: a non-denying data-scoping branch is never a role guard ----------------------------
+
+/** `[guardKind, role]` rules and whitebox premise roles for one handler body (route-mounted where the language needs it). */
+function predicateGuards(files: Files): { rules: string[][]; premises: string[][] } {
+  const m = modelOf(files)
+  const premises = m.rolePremises.filter(p => p.kind === 'whitebox_guard_premise').map(p => [...p.requiredRoles])
+  return { rules: m.rules.map(r => [r.guardKind, r.role]), premises }
+}
+const goPluginList = (body: string): Files => ({
+  'pkg/api/api.go': `package api\nfunc (hs *HTTPServer) registerRoutes() {\n\tapiRoute.Get("/plugins", routing.Wrap(hs.GetPluginList))\n}\n`,
+  'pkg/api/plugins.go': `package api\nfunc (hs *HTTPServer) GetPluginList(c *models.ReqContext) response.Response {\n\tcoreFilter := "0"\n${body}\n\treturn response.JSON(200, coreFilter)\n}\n`,
+})
+const tsPluginList = (body: string): Files => ({
+  'src/controllers/plugins.controller.ts': `export class PluginsController {\n  list(req, res) {\n    let filter = "all"\n${body}\n    return res.json(filter)\n  }\n}\n`,
+})
+const rbPluginIndex = (body: string): Files => ({
+  'app/controllers/plugins_controller.rb': `class PluginsController < ApplicationController\n  def index\n    scope = Plugin.all\n${body}\n    render json: scope\n  end\nend\n`,
+})
+
+test('negated boolean role predicate with a data-scoping consequent emits 0 role guards (rejecting FP pin, all languages)', () => {
+  const none = { rules: [], premises: [] }
+  assert.deepEqual(predicateGuards(goPluginList(`\tif !c.HasRole(models.ROLE_ADMIN) {\n\t\tcoreFilter = "1"\n\t}`)), none, 'Go block scoping')
+  assert.deepEqual(predicateGuards(goPluginList(`\tif !c.HasRole(models.ROLE_ADMIN) { coreFilter = "1" }`)), none, 'Go one-line block')
+  assert.deepEqual(predicateGuards(tsPluginList(`    if (!req.user.hasRole("admin")) { filter = "public"; }`)), none, 'TS inline block')
+  assert.deepEqual(predicateGuards(tsPluginList(`    if (!req.user.hasRole("admin")) {\n      filter = "public"\n    }`)), none, 'TS multi-line block')
+  assert.deepEqual(predicateGuards(rbPluginIndex(`    unless current_user.has_role?(:admin)\n      scope = scope.where(core: true)\n    end`)), none, 'Ruby unless block')
+  assert.deepEqual(predicateGuards(rbPluginIndex(`    scope = scope.where(core: true) unless current_user.has_role?(:admin)`)), none, 'Ruby postfix unless')
+})
+
+test('negated boolean role predicate with a denying consequent (or a guard-helper return) keeps its role guard (TP preserved)', () => {
+  const admin = (files: Files, premise: boolean, label: string): void => {
+    const got = predicateGuards(files)
+    assert.deepEqual(got.rules, [['role_call', 'admin']], `${label}: role rule`)
+    if (premise) assert.deepEqual(got.premises, [['admin']], `${label}: whitebox premise`)
+  }
+  admin(goPluginList(`\tif !c.HasRole(models.ROLE_ADMIN) {\n\t\treturn response.Error(403, "Forbidden", nil)\n\t}`), true, 'Go response.Error')
+  admin(goPluginList(`\tif !c.HasRole(models.ROLE_ADMIN) {\n\t\tc.JsonApiErr(403, "Permission denied", nil)\n\t\treturn\n\t}`), true, 'Go JsonApiErr')
+  admin(goPluginList(`\tif !c.HasRole(models.ROLE_ADMIN) {\n\t\tlog.Warn("denied")\n\t\thttp.Error(w, "denied", http.StatusForbidden)\n\t}`), true, 'Go log then deny')
+  admin(tsPluginList(`    if (!req.user.hasRole("admin")) return res.status(403).end()`), true, 'TS inline deny')
+  admin(tsPluginList(`    if (!req.user.hasRole("admin")) {\n      filter = "public"\n      throw new ForbiddenException()\n    }`), true, 'TS assignment then deny')
+  admin(rbPluginIndex(`    head :forbidden unless current_user.has_role?(:admin)`), true, 'Ruby postfix deny')
+  admin(rbPluginIndex(`    unless current_user.has_role?(:admin)\n      head :forbidden\n      return\n    end`), true, 'Ruby unless deny block')
+  admin({ 'src/policies/plugin.policy.ts': `export class PluginPolicy {\n  canManage(user) {\n    return user.hasRole("admin")\n  }\n}\n` }, false, 'guard-helper return')
+})
+
 // ---- PHP / Laravel: $this->authorize + Policy, Gate::define, route middleware ----------------------------------
 
 test('PHP Laravel: Policy methods, Gate::define abilities, and role: route middleware', () => {

@@ -137,6 +137,9 @@ function deniesNamedRole(m: RegExpExecArray, before: string, post: string): bool
   return /\b(?:if|elif|elsif)\b/.test(lineBefore) && deniesOnMatch(lineBefore, `${m[0]}${after}`, post)
 }
 const cmp = (m: RegExpExecArray, b: string, post: string): GuardPart | undefined => (deniesNamedRole(m, b, post) ? undefined : args(m[1]))
+/** Boolean role PREDICATES (`hasRole`, `has_role?`) share the soft grammar: a data-scoping branch is not a guard; asserting calls always are. */
+const predicate = (m: RegExpExecArray, b: string, post: string): GuardPart | undefined =>
+  (nonRestrictiveRoleCheck(b, m[0], m.input.slice(m.index + m[0].length), post) ? undefined : args(m[1]))
 const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permissions\.IsAuthenticated|permissions\.AllowAny)$/
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
@@ -154,8 +157,10 @@ const GUARD_RULES: readonly GuardRule[] = [
     (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) && !isOptOutGuard(m[1]!) ? named(m[1]) : undefined)],
   [/@(?:RequirePermissions?|Permissions|CheckPolicies|CheckAbility)\s*\(\s*['"]?([\w:.-]*)/g, 'permission_decorator', L('typescript'),
     m => ({ action: m[1] || 'permission' })],
-  [/\b(?:[rR]equire|[aA]ssert|[hH]as|[cC]heck|[eE]nsure)(?:Any)?Roles?\s*\(([^)]*)\)/g, 'role_call', null, (m, b) => (/@(?:Pre|Post)Authorize\b[^\n]*$/.test(b) ? undefined : args(m[1]))],
-  [/\b(?:has_role\?|has_any_role\?|require_role|ensure_role|check_role)\s*\(?([^)\n]*)/g, 'role_call', L('ruby', 'python'), m => args(m[1])],
+  [/\b(?:[rR]equire|[aA]ssert|[cC]heck|[eE]nsure)(?:Any)?Roles?\s*\(([^)]*)\)/g, 'role_call', null, (m, b) => (/@(?:Pre|Post)Authorize\b[^\n]*$/.test(b) ? undefined : args(m[1]))],
+  [/\b[hH]as(?:Any)?Roles?\s*\(([^)]*)\)/g, 'role_call', null, (m, b, post) => (/@(?:Pre|Post)Authorize\b[^\n]*$/.test(b) ? undefined : predicate(m, b, post))],
+  [/\b(?:has_role\?|has_any_role\?)\s*\(?([^)\n]*)/g, 'role_call', L('ruby', 'python'), predicate],
+  [/\b(?:require_role|ensure_role|check_role)\s*\(?([^)\n]*)/g, 'role_call', L('ruby', 'python'), m => args(m[1])],
   [/\b(?:require|assert|ensure|must|check|verify|only)\w{0,16}?(?:admin|owner|superuser|staff|manager|maintainer)\w*[!?]?/gi,
     'role_call', null, m => named(m[0])],
   [/\b(?:admin|owner|staff)_?only\b/gi, 'role_call', null, m => named(m[0])],
