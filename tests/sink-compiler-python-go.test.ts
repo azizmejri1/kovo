@@ -685,3 +685,170 @@ def c2(link):
     assert.equal(cyclic[0]!.hops, 2)
   })
 })
+
+describe('sink compiler: DRF create() behind a super() passthrough reaches a multi-line helper fetch', () => {
+  // `urlpatterns` forward-references the local `_api_urlpatterns` list (declaration order must not matter).
+  const urls = `
+from django.urls import include, path
+from projects import api
+
+urlpatterns = [
+    path('api/', include((_api_urlpatterns, 'projects'), namespace='api')),
+]
+
+_api_urlpatterns = [
+    path('projects/<int:pk>/import', api.ProjectImportAPI.as_view(), name='project-import'),
+]
+`
+  const views = `
+from rest_framework import generics
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from data_import.functions import load_tasks  # noqa: F401 (tasks loader)
+
+
+class ProjectImportAPI(generics.CreateAPIView):
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(tags=['Import'])
+    def post(self, *args, **kwargs):
+        """Schema wrapper only."""
+        return super(ProjectImportAPI, self).post(*args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        project = self.get_object()
+        tasks, file_upload_ids = load_tasks(
+            request,
+            project,
+        )
+        return Response({'count': len(tasks), 'ids': file_upload_ids})
+`
+  const functions = `
+import data_import.uploader
+
+
+def load_tasks(request, project):
+    file_upload_ids = []
+    url = request.data['url'].strip()
+    tasks = data_import.uploader.tasks_from_url(
+        file_upload_ids,
+        project,
+        user=request.user,
+        url=url,
+    )
+    return tasks, file_upload_ids
+`
+  const vulnUploader = `
+import requests
+
+
+def validate_upload_url(url):
+    # TODO: SSRF allowlist / is_private block belongs here
+    return url
+
+
+def tasks_from_url(file_upload_ids, project, user, url):
+    validate_upload_url(url)  # ALLOWED_HOSTS check happens upstream?
+    response = requests.get(
+        url,
+        verify=False,
+        timeout=10,
+    )
+    return response.json()
+`
+  const cleanUploader = `
+import ipaddress
+import socket
+from urllib.parse import urlparse
+import requests
+
+ALLOWED_HOSTS = {'files.example.org'}
+
+
+def validate_upload_url(url):
+    host = urlparse(url).hostname
+    if host not in ALLOWED_HOSTS or ipaddress.ip_address(socket.gethostbyname(host)).is_private:
+        raise ValueError('blocked')
+
+
+def tasks_from_url(file_upload_ids, project, user, url):
+    validate_upload_url(url)
+    response = requests.get(
+        url,
+        verify=False,
+        timeout=10,
+    )
+    return response.json()
+`
+  const ssrf = (r: CompiledSinkReport) =>
+    r.hypotheses
+      .filter(h => h.kind === 'outbound_ssrf_sink')
+      .map(h => `${h.operationKey} ${h.file}:${h.line} hops=${h.hops}`)
+  const files = (uploader: string) => ({
+    'projects/urls.py': urls,
+    'projects/api.py': views,
+    'data_import/__init__.py': '',
+    'data_import/functions.py': functions,
+    'data_import/uploader.py': uploader,
+  })
+
+  it('the forward-referenced local URL list resolves the real mounted route', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sink-py-fwd-'))
+    roots.push(root)
+    for (const [rel, text] of Object.entries(files(vulnUploader))) {
+      mkdirSync(dirname(join(root, rel)), { recursive: true })
+      writeFileSync(join(root, rel), text)
+    }
+    const paths = extractRouteGuardIR({ root }).records.map(r => r.pathTemplate)
+    assert.ok(paths.includes('/api/projects/:pk/import'), paths.join(' | '))
+  })
+
+  it('binds outbound_ssrf_sink on POST /api/projects/:pk/import through create(), not the super() wrapper', () => {
+    const r = compile(files(vulnUploader))
+    const hit = pick(r, 'outbound_ssrf_sink', 'http:POST /api/projects/:pk/import')
+    assert.ok(hit, `multi-line helper chain reaches requests.get: ${ssrf(r).join(' | ')}`)
+    assert.equal(hit.suggestedOracle, 'ssrf')
+    assert.equal(hit.file, 'data_import/uploader.py')
+    assert.equal(hit.line, vulnUploader.split('\n').indexOf('    response = requests.get(') + 1)
+    assert.deepEqual(hit.unboundParams, ['url'])
+    assert.equal(hit.hops, 2)
+  })
+
+  it('the CBV record binds the concrete create() method, falling back to the wrapper only alone', () => {
+    const rec = {
+      method: 'ALL',
+      pathTemplate: '/api/projects/:pk/import',
+      framework: 'django',
+      protocol: 'http',
+      opKey: 'http:ALL /api/projects/:pk/import',
+      sourceFile: 'projects/urls.py',
+      line: urls.split('\n').findIndex(l => l.includes("path('projects/")) + 1,
+      mountChain: [],
+      guardChain: [],
+      paramSlots: [],
+    } as unknown as Parameters<typeof expandPolyglotRecord>[0]
+    const createLine =
+      views.split('\n').indexOf('    def create(self, request, *args, **kwargs):') + 1
+    const postLine = views.split('\n').indexOf('    def post(self, *args, **kwargs):') + 1
+    const both = expandPolyglotRecord(rec, new Map(Object.entries(files(vulnUploader))))
+    assert.deepEqual(
+      both.map(x => [x.method, x.handler?.line]),
+      [['POST', createLine]],
+    )
+    const wrapperOnly = views.replace(/\n {4}def create[\s\S]*$/, '\n')
+    const alone = expandPolyglotRecord(
+      rec,
+      new Map(Object.entries({ ...files(vulnUploader), 'projects/api.py': wrapperOnly })),
+    )
+    assert.deepEqual(
+      alone.map(x => [x.method, x.handler?.line]),
+      [['POST', postLine]],
+    )
+  })
+
+  it('stays silent on the allowlist / private-address clean twin (0 FP)', () => {
+    const r = compile(files(cleanUploader))
+    assert.deepEqual(ssrf(r), [])
+    assert.ok(r.entrypoints >= 1)
+  })
+})

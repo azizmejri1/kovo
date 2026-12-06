@@ -5,6 +5,7 @@
  * compiler-AST front-end lives in `auth-xray.ts` and reuses the primitives exported here.
  * Output is structural only: route/guard records and secret/header *references*, never values.
  */
+import { dottedModuleSegment } from '../core/url/dotted-module-path.ts'
 
 export type SupportedLanguage = 'typescript' | 'javascript' | 'python' | 'go' | 'ruby'
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS' | 'HEAD' | 'ALL'
@@ -460,6 +461,8 @@ function pyRouteDef(doc: LineDoc, i: number, name: string, consts: ReadonlyMap<s
   for (const d of decos) {
     const r = /^@([\w.]+)\.(route|get|post|put|patch|delete|options|head|api_route)\s*\(\s*f?(['"])(.*?)\3/.exec(d)
     if (!r) { names.push(/^@([\w.]+)/.exec(d)?.[1]?.split('.').pop() ?? ''); continue }
+    // `@mock.patch('pkg.mod.fn')` patches a test symbol; a dotted module target is never a mounted path.
+    if (/(?:^|\.)mock$/i.test(r[1]!) || dottedModuleSegment(r[4]!) !== undefined) continue
     const recv = r[1]!.split('.').pop()
     const listed = /methods\s*=\s*[[(]([^\])]*)/.exec(d)?.[1]
     const ms = listed ? [...listed.matchAll(QUOTED_RE)].map(q => toMethod(q[2]!)) : [toMethod(/route$/.test(r[2]!) ? 'GET' : r[2]!)]

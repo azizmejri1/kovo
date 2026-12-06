@@ -3,6 +3,7 @@
  * not list, and page-bound `'use server'` exports grouped by export name so a harvested live `Next-Action` id can be
  * paired with its source `file:line`. Pure and structural (no vocabulary lists); inputs are pre-bounded by the route IR.
  */
+import { dottedModuleSegment } from '../core/url/dotted-module-path.ts'
 import type { RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 
@@ -159,6 +160,7 @@ export function staticHttpRoutes(
     r =>
       r.protocol === 'http' &&
       r.pathTemplate.startsWith('/') &&
+      !dottedModuleSegment(r.pathTemplate) &&
       !xrayKeys.has(`${r.method} ${r.pathTemplate}`),
   )
 }

@@ -3,6 +3,7 @@
  * (`net/http`, chi, gin, echo, fiber), SQL migration signals and agent skill / instruction files.
  */
 import type { FnSummary, MwRef, RawRoute, StaticConfigSignal, StaticSinkHit, StaticSinkTag, WalkedFile } from './static-route-types.ts'
+import { dottedModuleSegment } from '../core/url/dotted-module-path.ts'
 import { callRole, guardRoleOfName, isValidatorCall, joinPath, MAX_SINKS_PER_ROUTE, newSummary } from './static-route-vocab.ts'
 // ---- Python / Go structural scanning --------------------------------------------------------------------------
 
@@ -131,6 +132,8 @@ export function parsePyFile(file: WalkedFile, cite: string): { routes: RawRoute[
     const m = PY_ROUTE_RE.exec(lines[i]!)
     if (!m) continue
     const receiver = m[1]!, verb = m[2]!, path = m[4]!, rest = m[5]!
+    // `@mock.patch('pkg.mod.fn')` patches a test symbol; a dotted module target is never a mounted path.
+    if (/(?:^|\.)mock$/i.test(receiver) || dottedModuleSegment(path) !== undefined) continue
     const methods = verb === 'route' || verb === 'api_route'
       ? (rest.includes('methods=') ? [...rest.split('methods=')[1]!.split(']')[0]!.matchAll(QUOTED_LIT_RE)].map(x => x[2]!.toUpperCase()) : ['GET'])
       : [verb.toUpperCase()]

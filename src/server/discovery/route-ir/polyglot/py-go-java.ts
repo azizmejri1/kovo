@@ -14,6 +14,7 @@
 import { afterClose, argSpans, emptyFacts, keyedArg, literalsIn, matchOf, normalizePolyPath, strOf, textOf } from './backend.ts'
 import type { PolyExtractor, PolyFileFacts, PolyFramework, PolyRef, PolyToken, PolyUnit, Span, TokenStream } from './backend.ts'
 import type { RouteIRParamSlot } from '../types.ts'
+import { dottedModuleSegment } from '../../../core/url/dotted-module-path.ts'
 
 const isP = (t: PolyToken | undefined, text: string): boolean => t?.kind === 'punct' && t.text === text
 
@@ -46,6 +47,8 @@ const declare = (facts: PolyFileFacts, unit: PolyUnit): void => { if (!facts.uni
 
 // ---------------------------------------------------------------------------------------------- Python
 
+/** Test-double modules: `from unittest import mock` + `@mock.patch('pkg.mod.fn')` patches a symbol, never routes. */
+const PY_MOCK_MODULES: ReadonlySet<string> = new Set(['unittest', 'unittest.mock', 'mock'])
 const PY_VERBS: ReadonlySet<string> = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options'])
 /** Router constructor -> [framework, app root?, prefix keyword]. */
 const PY_UNIT_CTORS: ReadonlyMap<string, readonly [PolyFramework, boolean, string]> = new Map([
@@ -75,7 +78,7 @@ function pyRef(ctx: PyCtx, text: string): PolyRef {
 function pyUnit(ctx: PyCtx, name: string): string | null {
   if (ctx.units.has(name)) return name
   const alias = ctx.binds.get(name)
-  if (!alias || name.includes('.')) return null
+  if (!alias || name.includes('.') || PY_MOCK_MODULES.has(alias.module ?? '') || PY_MOCK_MODULES.has(alias.name)) return null
   ctx.units.set(name, { framework: ctx.framework, root: false, prefix: '', guards: [], alias })
   return name
 }
@@ -150,7 +153,8 @@ function pyRouteDecorator(ctx: PyCtx, d: Span): { unit: string; methods: string[
     else if (key === 'methods') spec.methods = literalsIn(s, value)
     else if (key === 'dependencies') spec.guards.push(...pyDepends(s, value))
   })
-  return spec
+  // A dotted module target (`patch('pkg.mod.fn')`) is import grammar, never a mounted path.
+  return dottedModuleSegment(spec.path) === undefined ? spec : null
 }
 
 function pyDef(ctx: PyCtx, defAt: number, decorators: readonly Span[]): void {
@@ -327,6 +331,12 @@ const extractPython: PolyExtractor = (_file, s) => {
   const t = s.toks
   const usesFlask = t.some((x, k) => x.text === 'flask' && (t[k - 1]?.text === 'from' || t[k - 1]?.text === 'import'))
   const ctx: PyCtx = { s, facts: emptyFacts(), binds: new Map(), units: new Map(), framework: usesFlask ? 'flask' : 'fastapi' }
+  // Top-level URL lists are declared up front so `include((_api_urlpatterns, ..))` resolves locally in any order.
+  for (let i = 0; i < t.length; i++) {
+    const tok = t[i]!
+    if (!tok.first || tok.indent !== 0 || tok.kind !== 'id' || !isP(t[i + 1], '=') || !isP(t[i + 2], '[')) continue
+    if (tok.text === 'urlpatterns' || pyUrlList(s, i + 2)) pyUnitOf(ctx, tok.text)
+  }
   let decorators: Span[] = []
   for (let i = 0; i < t.length; i++) {
     if (!t[i]!.first) continue
