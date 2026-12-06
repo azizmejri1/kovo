@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
 
@@ -281,42 +282,34 @@ describe('warm-farm cassette replay', () => {
     assert.deepEqual(
       plan.steps.map((s: { argv: string[] }) => s.argv),
       [
-        [
-          'bash',
-          farmScript,
-          'scan',
-          '--reset',
-          '--target',
-          'appa',
-          '--playback-cassettes',
-          join(pack, 'appa'),
-          '--json',
-        ],
-        [
-          'bash',
-          farmScript,
-          'scan',
-          '--reset',
-          '--target',
-          'appa',
-          '--twin',
-          '--playback-cassettes',
-          join(pack, 'appa-twin'),
-          '--json',
-        ],
-        [
-          'bash',
-          farmScript,
-          'scan',
-          '--reset',
-          '--target',
-          'appc',
-          '--playback-cassettes',
-          join(pack, 'appc'),
-          '--json',
-        ],
-      ].map(home),
+        ['appa', [], 'cassettes__turns.jsonl'],
+        ['appa', ['--variant', 'clean'], 'clean.cassette.jsonl'],
+        ['appc', [], 'c.jsonl'],
+      ]
+        .map(([app, variant, file], i) => {
+          const target = ['appa', 'appa-twin', 'appc'][i]
+          return [
+            'bash',
+            farmScript,
+            'scan',
+            '--reset',
+            '--target',
+            app as string,
+            ...(variant as string[]),
+            '--farm-dir',
+            join(dir, 'farm'),
+            '--out-dir',
+            join(outDir, 'scans', target),
+            '--playback-cassettes',
+            join(pack, target, file as string),
+          ]
+        })
+        .map(home),
     )
+    for (const s of plan.steps as { argv: string[] }[]) {
+      assert.ok(!s.argv.includes('--json'), 'warm-oss-farm scan rejects --json (status-only)')
+      assert.ok(!s.argv.includes('--twin'), 'warm-oss-farm has no --twin flag')
+    }
     assert.ok(
       !JSON.stringify(plan).includes(process.env.HOME as string),
       'plan paths are ~-relative',
@@ -345,7 +338,6 @@ describe('warm-farm cassette replay', () => {
     const foundry = join(dir, 'foundry')
     put(join(foundry, 'scripts', 'warm-oss-farm.sh'), '#!/usr/bin/env bash\nexit 0\n')
     const farm = join(dir, 'farm')
-    for (const t of ['appa', 'appa-twin', 'appc']) put(join(farm, t, 'kovo.sqlite'), `db-${t}`)
     const outDir = join(dir, 'out')
     const out = join(dir, 'delta.json')
     const calls: { args: string[]; env: Record<string, string> }[] = []
@@ -356,12 +348,10 @@ describe('warm-farm cassette replay', () => {
       peak = Math.max(peak, ++inFlight)
       await new Promise(r => setTimeout(r, 10))
       inFlight--
-      const t = args[args.indexOf('--playback-cassettes') + 1].split('/').pop() as string
-      return {
-        code: 0,
-        timedOut: false,
-        stdout: `progress\n${JSON.stringify({ db: join(farm, t, 'kovo.sqlite') })}\n`,
-      }
+      const scanOut = args[args.indexOf('--out-dir') + 1]
+      put(join(scanOut, 'data', 'kovo.sqlite'), `db-${scanOut.split('/').pop()}`)
+      const line = JSON.stringify({ target: 'x', cliExit: 0, out_dir: scanOut })
+      return { code: 0, timedOut: false, stdout: `progress\nWARM_FARM_SCAN ${line}\n` }
     }
     const after: Record<string, Metrics> = {
       appa: metrics(3, { missing_role_premise: 1 }),
@@ -387,7 +377,18 @@ describe('warm-farm cassette replay', () => {
     assert.equal(calls.length, 3)
     assert.ok(peak <= 2, `concurrency bound violated: ${peak}`)
     assert.ok(
-      calls.every(c => c.args.includes('--reset') && c.env.KOVO_DATA_DIR === join(dir, 'data')),
+      calls.every(c => {
+        const flag = (f: string) => c.args[c.args.indexOf(f) + 1]
+        return (
+          c.args.includes('--reset') &&
+          flag('--data-dir') === join(dir, 'data') &&
+          flag('--farm-dir') === farm
+        )
+      }),
+    )
+    assert.ok(
+      calls.every(c => !('KOVO_WARM_FARM_DIR' in c.env)),
+      'farm dir travels on argv, not env',
     )
     assert.equal(readFileSync(join(outDir, 'appa-twin', 'kovo.sqlite'), 'utf8'), 'db-appa-twin')
     const report = JSON.parse(readFileSync(out, 'utf8'))
@@ -398,6 +399,127 @@ describe('warm-farm cassette replay', () => {
     assert.match(
       io.out.join(''),
       /\| appa \| vuln \| 2→3 \| \+1 \| 5→1 \| -4 \| missing_role_premise:-4 \| lift \|/,
+    )
+  })
+
+  it('expands a leading ~/ in every path flag before building the farm argv', () => {
+    const opts = harness.parseCli([
+      'replay',
+      '--pack-dir',
+      '~/pack',
+      '--farm-dir',
+      '~/warm-farm',
+      '--data-dir',
+      '~/guardian-data',
+      '--out',
+      '~/delta.json',
+    ])
+    const home = homedir()
+    assert.equal(opts.packDir, join(home, 'pack'))
+    assert.equal(opts.farmDir, join(home, 'warm-farm'))
+    assert.equal(opts.dataDir, join(home, 'guardian-data'))
+    assert.equal(opts.out, join(home, 'delta.json'))
+    const argv = harness.buildScanArgv({
+      ...opts,
+      farmScript: '/f/warm-oss-farm.sh',
+      scanOutDir: '/o/scans/appb-clean',
+      cassette: '/p/appb-clean/cassettes__appb.jsonl',
+      target: 'appb-clean',
+    })
+    assert.ok(
+      argv.every((a: string) => !a.startsWith('~')),
+      'no unexpanded ~ reaches the farm',
+    )
+    assert.deepEqual(argv.slice(3, 9), [
+      '--reset',
+      '--target',
+      'appb',
+      '--variant',
+      'clean',
+      '--farm-dir',
+    ])
+  })
+
+  it('resolves the exact per-app cassettes__<app>.jsonl file, never the target dir', () => {
+    const pack = scratch()
+    for (const f of ['cassettes__appb.jsonl', 'appb.jsonl', 'extra.jsonl'])
+      put(join(pack, 'appb', f), CASSETTE)
+    put(join(pack, 'appb-twin', 'cassettes__appb.jsonl'), CASSETTE)
+    put(join(pack, 'appd', 'appd.jsonl'), CASSETTE)
+    const files = ['appb.jsonl', 'cassettes__appb.jsonl', 'extra.jsonl']
+    assert.equal(
+      harness.resolvePackCassette(pack, 'appb', files),
+      join(pack, 'appb', 'cassettes__appb.jsonl'),
+    )
+    assert.equal(
+      harness.resolvePackCassette(pack, 'appb-twin', ['cassettes__appb.jsonl']),
+      join(pack, 'appb-twin', 'cassettes__appb.jsonl'),
+    )
+    assert.equal(
+      harness.resolvePackCassette(pack, 'appd', ['x.jsonl', 'appd.jsonl']),
+      join(pack, 'appd', 'appd.jsonl'),
+    )
+    assert.throws(
+      () => harness.resolvePackCassette(pack, 'appb', ['extra.jsonl', 'y.jsonl']),
+      /pack_cassette_ambiguous/,
+    )
+    assert.throws(
+      () => harness.resolvePackCassette(pack, 'appd', ['gone.jsonl']),
+      /pack_cassette_missing/,
+    )
+  })
+
+  it('parses the WARM_FARM_SCAN line out_dir into the replay DB path', () => {
+    const line = JSON.stringify({ target: 'appa', out_dir: '/runs/appa/ts' })
+    assert.equal(
+      harness.parseScanDb(`noise\nWARM_FARM_SCAN ${line}\n`),
+      '/runs/appa/ts/data/kovo.sqlite',
+    )
+    assert.equal(harness.parseScanDb(JSON.stringify({ db: '/x/kovo.sqlite' })), '/x/kovo.sqlite')
+    assert.equal(harness.parseScanDb(JSON.stringify({ out_dir: '/a/../b' })), null)
+  })
+
+  it('surfaces the farm stderr line on a non-zero scan exit (real spawn, strict flag parser)', async () => {
+    const dir = scratch()
+    const pack = await promotedPack(dir)
+    const foundry = join(dir, 'foundry')
+    // Mirrors warm-oss-farm.sh scan's strict parser: unknown flags -> stderr line + exit 2.
+    const strictFarm = [
+      '#!/usr/bin/env bash',
+      'shift',
+      'while [[ $# -gt 0 ]]; do case "$1" in',
+      '  --reset) shift ;;',
+      '  --target|--variant|--farm-dir|--kovo-repo|--data-dir|--out-dir|--playback-cassettes) shift 2 ;;',
+      '  *) echo "[warm-oss-farm] Unknown argument for scan: $1" >&2; exit 2 ;;',
+      'esac; done',
+      'echo "[warm-oss-farm] no playback cassette at $HOME/fake.jsonl" >&2; exit 3',
+    ].join('\n')
+    put(join(foundry, 'scripts', 'warm-oss-farm.sh'), `${strictFarm}\n`)
+    const io = capture()
+    const out = join(dir, 'delta.json')
+    const code = await harness.main(
+      [
+        'replay',
+        '--pack-dir',
+        pack,
+        '--farm-dir',
+        join(dir, 'farm'),
+        '--foundry-dir',
+        foundry,
+      ].concat(['--out-dir', join(dir, 'out'), '--out', out, '--targets', 'appa']),
+      io.deps,
+    )
+    assert.equal(code, 1)
+    const report = JSON.parse(readFileSync(out, 'utf8'))
+    assert.equal(
+      report.targets[0].failure,
+      'scan_exit_3',
+      'argv passes the strict parser (never exit 2)',
+    )
+    assert.equal(report.targets[0].stderr, '[warm-oss-farm] no playback cassette at ~/fake.jsonl')
+    assert.match(
+      io.out.join(''),
+      /- appa: scan_exit_3 — stderr: \[warm-oss-farm\] no playback cassette/,
     )
   })
 

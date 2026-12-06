@@ -21,17 +21,19 @@
  *     `--force` (`--force` only replaces a dir that already holds a pack manifest).
  *
  * `replay` re-runs every pinned target in parallel (bounded by `--concurrency`) through the warm farm:
- *   `bash <foundry>/scripts/warm-oss-farm.sh scan [--reset] --target <app> [--twin]
- *        --playback-cassettes <pack-dir>/<app> --json`
- *   (`<app>-twin` scans the clean twin of `<app>`; the child env carries `KOVO_DATA_DIR`,
- *   `KOVO_WARM_FARM_DIR`, `KOVO_REPO` from `--data-dir` / `--farm-dir` / `--kovo-repo`). The scan's
- *   `kovo.sqlite` (last JSON line `db`, else `<farm-dir>/<app>/kovo.sqlite`) is copied to
+ *   `bash <foundry>/scripts/warm-oss-farm.sh scan [--reset] --target <app> [--variant clean]
+ *        --farm-dir <dir> [--kovo-repo <dir>] [--data-dir <dir>] --out-dir <out-dir>/scans/<target>
+ *        --playback-cassettes <pack-dir>/<target>/<file>.jsonl`
+ *   (`<app>-twin` / `<app>-clean` scan the clean variant of `<app>`; the cassette is one exact file:
+ *   `cassettes__<app>.jsonl`, else `<app>.jsonl`, else the target's only file). The scan's
+ *   `kovo.sqlite` (`WARM_FARM_SCAN` line `db` / `out_dir`, else `<scan-out>/data/kovo.sqlite`) is copied to
  *   `<out-dir>/<app>/`, then `recall-death-map` (`--runs-dir <out-dir>/<app> --json` semantics) is
  *   diffed against the manifest baseline: a Markdown delta table is printed and the structured JSON
  *   written to `--out`. `--dry-run` prints the redacted JSON plan only (no Docker, network or writes).
  *
  * Exit: 0 pass, 1 regression (clean-twin FP > 0 or unknown, confirmed drop, scan failure, missing
- * replay DB), 2 usage, 3 infra (warm-farm script missing). Output holds counts, codes and `~`-relative
+ * replay DB; the scan's last stderr line is reported per target), 2 usage, 3 infra (warm-farm script
+ * missing). Output holds counts, codes and `~`-relative
  * paths only: never bodies, probe strings, credentials, or URLs. Scratch defaults live under the Kovo
  * tmp dir (`resolveKovoTmpDir()`), never `/tmp`.
  */
@@ -61,6 +63,7 @@ export const MAX_CASSETTES_PER_TARGET = 256 // kovo-cap: physical:WARM_FARM_CASS
 export const MAX_CONCURRENCY = 16 // kovo-cap: physical:WARM_FARM_REPLAY_PARALLELISM
 export const SCAN_TIMEOUT_MS = 15 * 60_000 // kovo-cap: physical:WARM_FARM_REPLAY_SCAN_WALL_CLOCK
 export const STDOUT_CAP_BYTES = 4 * 1024 * 1024 // kovo-cap: physical:WARM_FARM_REPLAY_STDOUT_BYTES
+export const STDERR_TAIL_BYTES = 64 * 1024 // kovo-cap: physical:WARM_FARM_REPLAY_STDERR_TAIL_BYTES
 
 export const USAGE = `usage:
   node scripts/warm-farm-cassette-replay.mjs promote --runs-dir <dir> --pack-dir <dir> [--targets a,b] [--force] [--dry-run]
@@ -412,21 +415,43 @@ export function resolveFarmScript(opts, env = process.env) {
   return { script: candidates.find(c => existsSync(c)) ?? null, candidates }
 }
 
-/** Exact warm-farm scan argv for one pinned target (`<app>-twin` -> `--target <app> --twin`). */
-export function buildScanArgv({ farmScript, packDir, target, reset }) {
-  const twin = /-twin$/.test(target)
-  const base = twin ? target.replace(/-twin$/, '') : target
+/**
+ * The one cassette file the farm replays for a pinned target (`KOVO_LLM_CASSETTE_PLAYBACK` is a single
+ * file): `cassettes__<app>.jsonl` (promoted `--record-cassettes` output), else `<app>.jsonl`, else the
+ * target's only file. Passing a dir would make the farm look for `<dir>/<app>.jsonl`, which packs never hold.
+ */
+export function resolvePackCassette(packDir, target, files) {
+  const app = target.replace(TWIN_SUFFIX_RE, '')
+  const list = Array.isArray(files) ? files : []
+  const pick =
+    [`cassettes__${app}.jsonl`, `${app}.jsonl`].find(f => list.includes(f)) ??
+    (list.length === 1 ? list[0] : null)
+  if (!pick) throw new UsageError(`pack_cassette_ambiguous: ${target} (${list.length} files)`)
+  const file = join(packDir, target, pick)
+  if (!existsSync(file)) throw new UsageError(`pack_cassette_missing: ${target}/${flatName(pick)}`)
+  return file
+}
+
+/** Exact warm-farm scan argv (only flags `warm-oss-farm.sh scan` accepts; `<app>-twin` -> `--variant clean`). */
+export function buildScanArgv(step) {
+  const { farmScript, farmDir, kovoRepo, dataDir, scanOutDir, cassette, target, reset } = step
+  const twin = isCleanTwin(target)
   return [
     'bash',
     farmScript,
     'scan',
     ...(reset ? ['--reset'] : []),
     '--target',
-    base,
-    ...(twin ? ['--twin'] : []),
+    target.replace(TWIN_SUFFIX_RE, ''),
+    ...(twin ? ['--variant', 'clean'] : []),
+    '--farm-dir',
+    farmDir,
+    ...(kovoRepo ? ['--kovo-repo', kovoRepo] : []),
+    ...(dataDir ? ['--data-dir', dataDir] : []),
+    '--out-dir',
+    scanOutDir,
     '--playback-cassettes',
-    join(packDir, target),
-    '--json',
+    cassette,
   ]
 }
 
@@ -448,18 +473,15 @@ export function planReplay(opts, deps = {}) {
     )
   const { script, candidates } = resolveFarmScript(opts, env)
   const farmScript = script ?? candidates[0]
-  const steps = targets.map(target => ({
-    target,
-    kind: isCleanTwin(target) ? 'clean_twin' : 'vuln',
-    argv: buildScanArgv({ farmScript, packDir: opts.packDir, target, reset: opts.reset }),
-    runDir: join(outDir, target),
-    fallbackDb: join(opts.farmDir, target, SQLITE_NAME),
-  }))
-  const childEnv = {
-    ...(opts.dataDir ? { KOVO_DATA_DIR: opts.dataDir } : {}),
-    KOVO_WARM_FARM_DIR: opts.farmDir,
-    ...(opts.kovoRepo ? { KOVO_REPO: opts.kovoRepo } : {}),
-  }
+  const steps = targets.map(target => {
+    const scanOutDir = join(outDir, 'scans', target)
+    const cassette = resolvePackCassette(opts.packDir, target, manifest.targets[target]?.files)
+    const argv = buildScanArgv({ ...opts, farmScript, scanOutDir, cassette, target })
+    const kind = isCleanTwin(target) ? 'clean_twin' : 'vuln'
+    const runDir = join(outDir, target)
+    const fallbackDb = join(scanOutDir, 'data', SQLITE_NAME)
+    return { target, kind, argv, runDir, fallbackDb }
+  })
   return {
     manifest,
     farmScript,
@@ -467,7 +489,6 @@ export function planReplay(opts, deps = {}) {
     outDir,
     out: opts.out ?? join(outDir, 'replay-delta.json'),
     cwd: opts.kovoRepo ?? REPO_ROOT,
-    childEnv,
     concurrency: Math.min(opts.concurrency, steps.length),
     steps,
   }
@@ -485,7 +506,6 @@ export function redactPlan(plan, opts) {
     reset: opts.reset,
     concurrency: plan.concurrency,
     cwd: r(plan.cwd),
-    childEnv: Object.fromEntries(Object.entries(plan.childEnv).map(([k, v]) => [k, r(v)])),
     outDir: r(plan.outDir),
     out: r(plan.out),
     deathMap: plan.steps.map(s => [
@@ -511,13 +531,17 @@ export function defaultExec(cmd, args, { cwd, env, timeoutMs } = {}) {
     const child = spawn(cmd, args, {
       cwd,
       env,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     })
     let stdout = ''
+    let stderr = ''
     let timedOut = false
     child.stdout.on('data', chunk => {
       if (stdout.length < STDOUT_CAP_BYTES) stdout += chunk
+    })
+    child.stderr.on('data', chunk => {
+      stderr = (stderr + chunk).slice(-STDERR_TAIL_BYTES)
     })
     const timer = setTimeout(() => {
       timedOut = true
@@ -529,26 +553,34 @@ export function defaultExec(cmd, args, { cwd, env, timeoutMs } = {}) {
     }, timeoutMs ?? SCAN_TIMEOUT_MS)
     child.on('error', () => {
       clearTimeout(timer)
-      res({ code: 127, timedOut, stdout })
+      res({ code: 127, timedOut, stdout, stderr })
     })
     child.on('close', code => {
       clearTimeout(timer)
-      res({ code: code ?? 1, timedOut, stdout })
+      res({ code: code ?? 1, timedOut, stdout, stderr })
     })
   })
 }
 
-/** Last JSON object line of the farm scan's stdout, whitelisted to the `db` path only. */
+const safeAbs = p =>
+  typeof p === 'string' && p && !p.split('/').includes('..') ? expandHome(p) : null
+
+/**
+ * Last JSON object line of the farm scan's stdout (bare or `WARM_FARM_SCAN {...}`), whitelisted to the
+ * replay DB path only: `db`, else `<out_dir>/data/kovo.sqlite`.
+ */
 export function parseScanDb(stdout) {
-  for (const line of String(stdout ?? '')
+  for (const raw of String(stdout ?? '')
     .trim()
     .split('\n')
     .reverse()) {
-    if (!line.trim().startsWith('{')) continue
+    const line = raw.trim().replace(/^WARM_FARM_SCAN\s+/, '')
+    if (!line.startsWith('{')) continue
     try {
       const j = JSON.parse(line)
-      if (j && typeof j === 'object' && !Array.isArray(j))
-        return typeof j.db === 'string' && !j.db.split('/').includes('..') ? expandHome(j.db) : null
+      if (!j || typeof j !== 'object' || Array.isArray(j)) continue
+      const out = safeAbs(j.out_dir)
+      return safeAbs(j.db) ?? (out ? join(out, 'data', SQLITE_NAME) : null)
     } catch (err) {
       if (!(err instanceof SyntaxError)) throw err
     }
@@ -569,14 +601,26 @@ async function mapBounded(items, limit, fn) {
   return out
 }
 
+/** Last non-empty stderr line, `~`-redacted; dropped (never echoed) when it trips the secret scanner. */
+export function lastStderrLine(stderr) {
+  const line = String(stderr ?? '')
+    .trim()
+    .split('\n')
+    .pop()
+    ?.trim()
+  if (!line || hasSecretLeak(line)) return null
+  return line.split(homedir()).join('~').slice(0, 240) // kovo-cap: render:lane=stderr-diagnostic
+}
+
 async function replayOne(step, plan, exec, env) {
   const r = await exec(step.argv[0], step.argv.slice(1), {
     cwd: plan.cwd,
-    env: { ...env, ...plan.childEnv },
+    env,
     timeoutMs: SCAN_TIMEOUT_MS,
   })
-  if (r.timedOut) return { target: step.target, failure: 'scan_timeout' }
-  if (r.code !== 0) return { target: step.target, failure: `scan_exit_${Number(r.code) || 1}` }
+  const fail = failure => ({ target: step.target, failure, stderr: lastStderrLine(r.stderr) })
+  if (r.timedOut) return fail('scan_timeout')
+  if (r.code !== 0) return fail(`scan_exit_${Number(r.code) || 1}`)
   const db = [parseScanDb(r.stdout), step.fallbackDb].find(p => p && existsSync(p))
   if (!db) return { target: step.target, failure: 'replay_db_missing' }
   mkdirSync(step.runDir, { recursive: true, mode: 0o700 })
@@ -589,7 +633,7 @@ async function replayOne(step, plan, exec, env) {
  * (`twin_fp` when a clean twin confirms anything or is unknown, `regression` on a confirmed drop,
  * `scan_failed` / `replay_missing` when the replay produced no metrics). Exit 1 on any failure.
  */
-export function scoreDelta(manifest, after, scanFailures = {}) {
+export function scoreDelta(manifest, after, scanFailures = {}, scanStderr = {}) {
   const rows = []
   for (const target of Object.keys(after).sort()) {
     const base = manifest.targets?.[target]?.baseline ?? null
@@ -631,6 +675,7 @@ export function scoreDelta(manifest, after, scanFailures = {}) {
     else if (row.confirmedDelta < 0) row.status = 'regression'
     else if (row.confirmedDelta > 0) row.status = 'lift'
     if (scanFailures[target]) row.failure = sanitizeCode(scanFailures[target])
+    if (scanFailures[target] && scanStderr[target]) row.stderr = scanStderr[target]
     rows.push(row)
   }
   const failing = new Set(['scan_failed', 'replay_missing', 'twin_fp', 'regression'])
@@ -679,6 +724,9 @@ export function renderDeltaMarkdown(score) {
       `top-rejections Δ ${signed(t.rejectedDelta)}, clean-twin FP targets ${t.cleanTwinFp}`,
   )
   if (score.failures.length) lines.push(`- failures: ${score.failures.join(', ')}`)
+  for (const r of score.targets)
+    if (r.failure)
+      lines.push(`- ${r.target}: ${r.failure}${r.stderr ? ` — stderr: ${r.stderr}` : ''}`)
   return lines.join('\n')
 }
 
@@ -699,15 +747,15 @@ export async function runReplay(opts, deps = {}) {
   const results = await mapBounded(plan.steps, plan.concurrency, step =>
     replayOne(step, plan, exec, env),
   )
-  const scanFailures = Object.fromEntries(
-    results.filter(r => r.failure).map(r => [r.target, r.failure]),
-  )
+  const failed = results.filter(r => r.failure)
+  const scanFailures = Object.fromEntries(failed.map(r => [r.target, r.failure]))
+  const scanStderr = Object.fromEntries(failed.map(r => [r.target, r.stderr]))
   const after = {}
   for (const step of plan.steps)
     after[step.target] = scanFailures[step.target]
       ? null
       : await (deps.deathMap ?? deathMapMetrics)(step.runDir)
-  const score = scoreDelta(plan.manifest, after, scanFailures)
+  const score = scoreDelta(plan.manifest, after, scanFailures, scanStderr)
   const report = {
     schema: REPLAY_SCHEMA,
     packSchema: plan.manifest.schema,
