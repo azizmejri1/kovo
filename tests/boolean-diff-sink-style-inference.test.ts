@@ -18,6 +18,7 @@ import { queryDifferentialCustodyFromFacts } from '../src/server/verify/compiler
 import {
   booleanStyleLadderForEmbedding,
   locatePlaceholderLeaf,
+  parseExplicitBooleanStyle,
   type BooleanPairResolution,
 } from '../src/server/verify/inline/differential-arg-shaping.ts'
 import { dispatchNonAuthzCustody } from '../src/server/verify/inline/non-authz-dispatch.ts'
@@ -316,6 +317,74 @@ describe('locatePlaceholderLeaf embedding inference (aligned with paramMapFromAr
       'single_quote',
       'double_quote',
     ])
+  })
+
+  test('walks deeply nested JSON keys and array indexes >= 16 without depth/index clipping', () => {
+    let deep: Record<string, unknown> = { '{{boolTrue}}': 'v' }
+    for (let i = 0; i < 12; i += 1) deep = { [`n${i}`]: deep }
+    const deepLeaf = locatePlaceholderLeaf({ method: 'POST', path: '/api/search', json: deep })
+    assert.equal(deepLeaf?.embedding, 'json_key')
+    assert.ok(String(deepLeaf?.path).endsWith('.n0.{{boolTrue}}'), String(deepLeaf?.path))
+    assert.equal(String(deepLeaf?.path).split('.').length, 13)
+
+    const wide = Array.from({ length: 24 }, (_, i) => (i === 20 ? { '{{boolTrue}}': 1 } : { k: i }))
+    assert.deepEqual(
+      locatePlaceholderLeaf({ method: 'POST', path: '/api/search', json: { rows: wide } }),
+      {
+        path: 'body:rows[20].{{boolTrue}}',
+        embedding: 'json_key',
+      },
+    )
+  })
+})
+
+describe('parseExplicitBooleanStyle strict validation', () => {
+  test('accepts exact styles and shorthand aliases; omitted/empty runs the ladder', () => {
+    assert.deepEqual(parseExplicitBooleanStyle(undefined), { ok: true, style: null })
+    assert.deepEqual(parseExplicitBooleanStyle('  '), { ok: true, style: null })
+    assert.deepEqual(parseExplicitBooleanStyle('numeric'), { ok: true, style: 'numeric' })
+    assert.deepEqual(parseExplicitBooleanStyle(' Single_Quote '), {
+      ok: true,
+      style: 'single_quote',
+    })
+    assert.deepEqual(parseExplicitBooleanStyle('double'), { ok: true, style: 'double_quote' })
+  })
+
+  test('unrecognized booleanStyle fails closed naming the valid styles (never coerces to numeric)', () => {
+    for (const raw of ['bogus_style', 'toString', 'constructor', 7]) {
+      const parsed = parseExplicitBooleanStyle(raw)
+      assert.equal(parsed.ok, false, String(raw))
+      if (parsed.ok) continue
+      for (const valid of ['numeric', 'single_quote', 'double_quote']) {
+        assert.ok(parsed.reason.includes(valid), parsed.reason)
+      }
+    }
+  })
+
+  test('prove.differential rejects booleanStyle "bogus_style" with zero traffic and claims: []', async () => {
+    const { resp, out, requests, stampedCount, custody } = await runDiff('json_single_quoted', {
+      method: 'POST',
+      path: FILTER_ROUTE,
+      persona: 'org_a_member',
+      booleanBase: '10',
+      booleanStyle: 'bogus_style',
+      baseline: { json: filterBody('{{boolBase}}') },
+      control: { json: filterBody('{{boolTrue}}') },
+      variant: { json: filterBody('{{boolFalse}}') },
+    })
+    assert.equal(resp.ok, true)
+    assert.equal(out.ok, false)
+    assert.equal(out.confirmed, false)
+    assert.equal(out.rejectedBy, 'boolean_style_invalid')
+    assert.deepEqual(out.missingEvidence, ['valid_boolean_style'])
+    assert.deepEqual(out.claims, [])
+    assert.match(
+      String((out.stats as Record<string, unknown>).reason),
+      /numeric, single_quote, double_quote/,
+    )
+    assert.equal(requests, 0)
+    assert.equal(stampedCount, 0)
+    assert.equal(custody.confirmed, false)
   })
 })
 

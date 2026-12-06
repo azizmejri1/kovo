@@ -209,6 +209,19 @@ export async function prepareBooleanPlan(
 ): Promise<
   { ok: true; plan: PreparedDifferentialPlan } | { ok: false; response: Record<string, unknown> }
 > {
+  const styleParse = parseExplicitBooleanStyle(args.booleanStyle ?? args.boolean_style)
+  if (!styleParse.ok) {
+    return {
+      ok: false,
+      response: rejectDifferential(
+        host,
+        'boolean',
+        'boolean_style_invalid',
+        'valid_boolean_style',
+        styleParse.reason,
+      ),
+    }
+  }
   const rawBoolBase = args.booleanBase ?? args.boolean_base ?? args.baseValue ?? args.base_value
   const hasPlaceholders = Boolean(
     hasAnyPlaceholder(args.control, BOOLEAN_PLACEHOLDERS) ||
@@ -229,7 +242,7 @@ export async function prepareBooleanPlan(
         ),
       }
     }
-    const explicitStyle = parseExplicitBooleanStyle(args.booleanStyle ?? args.boolean_style)
+    const explicitStyle = styleParse.style
     if (explicitStyle === null && hasPlaceholders) {
       return probeBooleanStyleLadder(host, args, nonce, session, baseVal, rounds, nonAuthz)
     }
@@ -245,7 +258,6 @@ export async function prepareBooleanPlan(
         booleanPairResolution: {
           style: chosenStyle,
           persona: armPersonaOf(prep.plan.baseVariantArgs),
-          personaSubstitutedFrom: null,
           candidateMatrix: [],
         },
       },

@@ -479,7 +479,6 @@ export async function probeBooleanStyleLadder(
         booleanPairResolution: {
           style,
           persona: resolvedPersona,
-          personaSubstitutedFrom: null,
           candidateMatrix,
         },
         seedBaseline: baseEx,

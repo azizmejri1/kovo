@@ -357,11 +357,20 @@ function armShapeForParamMap(arm: unknown): Record<string, unknown> | null {
   return { path, ...(body !== undefined ? { body } : {}) }
 }
 
-function findPlaceholderJsonKey(val: unknown, prefix = '', depth = 0): string | null {
-  if (depth > 4 || val === null || val === undefined || typeof val !== 'object') return null
+/**
+ * Walk an already size-bounded parsed JSON value completely (no depth/index clipping) for a placeholder
+ * object key; `seen` guards against cyclic object graphs from non-JSON callers.
+ */
+function findPlaceholderJsonKey(
+  val: unknown,
+  prefix = '',
+  seen: WeakSet<object> = new WeakSet<object>(),
+): string | null {
+  if (val === null || typeof val !== 'object' || seen.has(val)) return null
+  seen.add(val)
   if (Array.isArray(val)) {
-    for (let i = 0; i < val.length && i < 16; i += 1) {
-      const hit = findPlaceholderJsonKey(val[i], `${prefix}[${i}]`, depth + 1)
+    for (let i = 0; i < val.length; i += 1) {
+      const hit = findPlaceholderJsonKey(val[i], `${prefix}[${i}]`, seen)
       if (hit) return hit
     }
     return null
@@ -369,7 +378,7 @@ function findPlaceholderJsonKey(val: unknown, prefix = '', depth = 0): string | 
   for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
     const next = prefix ? `${prefix}.${k}` : k
     if (hasBoolPlaceholder(k)) return `body:${next}`
-    const hit = findPlaceholderJsonKey(child, next, depth + 1)
+    const hit = findPlaceholderJsonKey(child, next, seen)
     if (hit) return hit
   }
   return null
@@ -428,14 +437,44 @@ export function booleanStyleLadderForEmbedding(
   return ['numeric', 'single_quote', 'double_quote']
 }
 
-/** Parse an explicit caller-supplied `booleanStyle` / `boolean_style`, or `null` when omitted. */
-export function parseExplicitBooleanStyle(raw: unknown): BooleanPairStyle | null {
-  if (typeof raw !== 'string') return null
-  const norm = raw.trim().toLowerCase()
-  if (!norm) return null
-  if (norm === 'single_quote' || norm === 'single') return 'single_quote'
-  if (norm === 'double_quote' || norm === 'double') return 'double_quote'
-  return 'numeric'
+/** Exact accepted `booleanStyle` values (plus the `single` / `double` shorthand aliases). */
+export const VALID_BOOLEAN_STYLES: readonly BooleanPairStyle[] = [
+  'numeric',
+  'single_quote',
+  'double_quote',
+]
+
+const BOOLEAN_STYLE_ALIASES: Readonly<Record<string, BooleanPairStyle>> = {
+  numeric: 'numeric',
+  single_quote: 'single_quote',
+  single: 'single_quote',
+  double_quote: 'double_quote',
+  double: 'double_quote',
+}
+
+export type ExplicitBooleanStyleParse =
+  | { readonly ok: true; readonly style: BooleanPairStyle | null }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * Parse an explicit caller-supplied `booleanStyle` / `boolean_style`. Omitted / empty yields `style: null`
+ * (run the ladder); any unrecognized value fails closed with a validation reason naming the valid styles.
+ */
+export function parseExplicitBooleanStyle(raw: unknown): ExplicitBooleanStyleParse {
+  if (raw === undefined || raw === null) return { ok: true, style: null }
+  const norm = typeof raw === 'string' ? raw.trim().toLowerCase() : null
+  if (norm === '') return { ok: true, style: null }
+  const style =
+    norm !== null && Object.hasOwn(BOOLEAN_STYLE_ALIASES, norm)
+      ? BOOLEAN_STYLE_ALIASES[norm]
+      : undefined
+  if (style) return { ok: true, style }
+  return {
+    ok: false,
+    reason:
+      `Invalid booleanStyle (${typeof raw}): expected one of ${VALID_BOOLEAN_STYLES.join(', ')} ` +
+      '(or omit booleanStyle to let the host run the bounded style ladder).',
+  }
 }
 
 const AUTHZ_VULN_CLASS_EXACT: ReadonlySet<string> = new Set([
@@ -530,7 +569,6 @@ export interface BooleanPairCandidateEntry {
 export interface BooleanPairResolution {
   readonly style: BooleanPairStyle | null
   readonly persona: string | null
-  readonly personaSubstitutedFrom: string | null
   readonly candidateMatrix: readonly BooleanPairCandidateEntry[]
 }
 
@@ -563,7 +601,6 @@ export function privilegedPersonaRejectionResponse(input: {
     booleanPairResolution: {
       style: null,
       persona: input.persona,
-      personaSubstitutedFrom: null,
       candidateMatrix: [],
     } satisfies BooleanPairResolution,
     transcriptSummary: input.transcriptSummary ? [...input.transcriptSummary] : [],
@@ -644,7 +681,6 @@ export function unresolvedBooleanStyleVerdict(input: {
     booleanPairResolution: {
       style: null,
       persona: input.persona,
-      personaSubstitutedFrom: null,
       candidateMatrix: matrix,
     } satisfies BooleanPairResolution,
     transcriptSummary: [...input.transcriptSummary],
