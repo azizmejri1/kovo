@@ -20,7 +20,11 @@ import {
   type AdjudicatorBugClass, type MissingFactSlot, type TranscriptAdjudicationOutcome,
 } from './transcript-adjudicator.ts'
 import type { V11IdentityBindingClaim, V11KisSink } from './v11-claim-adjudicator.ts'
-import { adjudicateScriptNonAuthzCustody, scriptNonAuthzCustodyOracleFor } from './script-nonauthz-custody.ts'
+import {
+  adjudicateScriptNonAuthzCustody,
+  scriptNonAuthzCustodyOracleFor,
+  scriptNonAuthzRecoveryHint,
+} from './script-nonauthz-custody.ts'
 
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
 export type ScriptProofAdjudicationTrigger =
@@ -181,7 +185,8 @@ export function adjudicateScriptProofTranscript(input: {
     ...(input.kernel ? { kernel: input.kernel } : {}),
     ...(input.kisSink ? { kisSink: input.kisSink } : {}),
   })
-  return { ...out, trigger }
+  const recoveryHint = out.confirmed ? out.recoveryHint : scriptNonAuthzRecoveryHint(hint, out.recoveryHint)
+  return { ...out, ...(recoveryHint ? { recoveryHint } : {}), trigger }
 }
 
 /**

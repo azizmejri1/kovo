@@ -49,6 +49,19 @@ export function scriptNonAuthzCustodyOracleFor(
   return resolveReceiptRule(key).rule === 'none' ? key : null
 }
 
+/**
+ * Recovery hint for a REJECTED generic (single-hop) transcript adjudication of a script class. A non-AuthZ class
+ * (`sqli_error`, `ssrf`, ...) always gets its class `ctx.prove.*` hint: the generic missing-fact sentence (e.g. after
+ * `oracle_disagreement`) never names the host-stamped proof the kernel needs, so agents loop on it. AuthZ / unknown
+ * classes keep the adjudicator's own hint. Hint text only: the verdict is never touched.
+ */
+export function scriptNonAuthzRecoveryHint(
+  vulnClass: string | null | undefined,
+  adjudicatorHint: string | undefined,
+): string | undefined {
+  return nonAuthzScriptUsageHint(vulnClass) ?? adjudicatorHint
+}
+
 /** Rounds of the newest host-minted boolean pair challenge, or the whole transcript when nothing is stamped. */
 function booleanCustodyFacts(ordered: readonly HostExchangeFact[]): readonly HostExchangeFact[] {
   const newest = ordered.filter(f => f.hostBooleanPair).at(-1)?.hostBooleanPair?.challengeId
