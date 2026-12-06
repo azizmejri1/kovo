@@ -20,6 +20,7 @@ import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isOkMutationCarrier } from './host-mint-carrier.ts'
+import { afterReadFor, fallbackTenancyMode, pickTenancyReadbackPair } from './live-tenancy-write-readback.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
   findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
@@ -412,7 +413,7 @@ function evaluateLiveTenancyCanary(
     : null
   const hasVictimSeed = hostMintLedger.some(m => m.purpose === 'victim_seed' && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
   const useSecFk = Boolean(secFkPlan && (input.mode === 'secondary_fk_write' || secFkPlan.complete || !hasVictimSeed))
-  const mode: TenancyCanaryMode = useSecFk ? 'secondary_fk_write' : (input.mode ?? (probeDec.req.isReadOperation ? 'read' : probe.method === 'DELETE' ? 'delete' : 'write'))
+  const mode = useSecFk ? 'secondary_fk_write' : fallbackTenancyMode(input.mode, probeDec.req.isReadOperation, probe.method)
   const victimMints = hostMintLedger.filter(m =>
     (m.purpose === 'victim_seed' || ((mode === 'read' || mode === 'secondary_fk_write') && m.purpose === 'victim_baseline_id'))
     && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
@@ -444,8 +445,7 @@ function evaluateLiveTenancyCanary(
     }
     return victimReadsBefore[victimReadsBefore.length - 1] ?? allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId)
   }
-  const findAfterForAnchor = (anc: TenancyCanaryExchange): TenancyCanaryExchange | undefined =>
-    allExchanges.find(ex => (ex.seq ?? 0) > (probe.seq ?? 0) && norm(ex.actorPersona) === norm(anc.actorPersona) && sameConcretePathAndQuery(anc, ex))
+  const findAfterForAnchor = (anc: TenancyCanaryExchange) => afterReadFor(allExchanges, probe, anc)
   const seedMints = victimMints.filter(m => m.purpose === 'victim_seed'), baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
   const probeSelectorIds = new Set([...pathOnly(probe.path).split('/'), ...Object.values(probe.query ?? {}), ...(extractSelectorValues(decodeRequestArgsMeta({ origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}), ...(probe.requestHeaders ? { headers: probe.requestHeaders } : {}), ...(probe.requestBody !== undefined ? { body: probe.requestBody } : {}) }, probeDec.req).args, true) ?? [])]) // C5-P1: exact id values in path segments, query, JSON body, GraphQL variables/inline args and tRPC input
   const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => probeSelectorIds.has(m.canary) || exchangeTextHas(probe, m.canary, 'res'), boundFirst = (ms: readonly HostCanaryMintRecord[]): HostCanaryMintRecord | undefined => ms.find(m => Boolean(m.mintedInExchangeId))
@@ -461,8 +461,8 @@ function evaluateLiveTenancyCanary(
   const anchor = useSecFk && secFkPlan ? secFkPlan.victimSetupExchange : (selectedMint ? findAnchorForMint(selectedMint) : explicitOwner)
   const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
     : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)
-  const beforeRead = useSecFk && secFkPlan ? secFkPlan.beforeReadExchange : (mode !== 'read' ? anchor : undefined)
-  const afterRead = useSecFk && secFkPlan ? secFkPlan.afterReadExchange : (mode !== 'read' && anchor ? findAfterForAnchor(anchor) : undefined)
+  const { beforeRead, afterRead } = pickTenancyReadbackPair({ mode, allExchanges, probe, anchor, secFk: useSecFk ? secFkPlan : null,
+    canary: selectedMint?.canary ?? '', isRead: ex => decodeEx(ex).req.isReadOperation, echoes: (ex, c) => exchangeTextHas(ex, c, 'res') })
   const mutationMint = useSecFk && secFkPlan ? { canary: secFkPlan.mutationCanary } : mode === 'write'
     ? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant) && exchangeTextHas(probe, m.canary, 'req'))
       ?? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant))
