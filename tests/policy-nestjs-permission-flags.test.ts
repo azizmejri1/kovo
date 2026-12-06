@@ -235,3 +235,47 @@ test('SettingsPermissionGuard(PermissionFlagType.SECURITY) binds admin with its 
     'unresolved guard body never restricts (C6-P1)',
   )
 })
+
+test('negative (0 FP): user-tier capability flags (PermissionFlagType.AI / WORKFLOWS / tools) never bind an admin premise', () => {
+  for (const flags of [
+    'PermissionFlagType.AI',
+    'PermissionFlagType.WORKFLOWS',
+    'PermissionFlagType.VIEWS',
+    'PermissionFlagType.UPLOAD_FILE, PermissionFlagType.EXPORT_CSV',
+    'PermissionFlagType.SEND_EMAIL_TOOL',
+  ]) {
+    const m = modelOf({
+      'src/agent-chat/agent-chat-channel.resolver.ts': resolver(
+        `WorkspaceAuthGuard, AccessPolicyGuard(${policy(flags)})`,
+      ),
+    })
+    assert.deepEqual(adminHints(m), [], flags)
+  }
+})
+
+test('governance flags keep their admin premise: SECURITY, AI_SETTINGS, a mixed list, and SettingsPermissionGuard(WORKSPACE)', () => {
+  for (const flags of [
+    'PermissionFlagType.SECURITY',
+    'PermissionFlagType.AI_SETTINGS',
+    'PermissionFlagType.AI, PermissionFlagType.ROLES',
+  ]) {
+    const m = modelOf({
+      'src/ws/ws.resolver.ts': resolver(`AccessPolicyGuard(${policy(flags)})`),
+    })
+    assert.deepEqual(adminHints(m), ['POST /graphql#gql:mutation:updateWorkspace'], flags)
+  }
+  const mixed = modelOf({
+    'src/ws/ws.resolver.ts': resolver(
+      `AccessPolicyGuard(${policy('PermissionFlagType.AI, PermissionFlagType.ROLES')})`,
+    ),
+  })
+  const p = mixed.rolePremises.find(x => x.requiredRoles.includes('admin'))!
+  assert.match(p.evidenceSummary, /requiredPermissionFlags ROLES requires admin/)
+  const settingsGuard = modelOf({
+    'src/ws/ws.resolver.ts': resolver(
+      'WorkspaceAuthGuard, SettingsPermissionGuard(PermissionFlagType.WORKSPACE)',
+    ),
+    'src/guards/settings-permission.guard.ts': settingsGuardBody,
+  })
+  assert.deepEqual(adminHints(settingsGuard), ['POST /graphql#gql:mutation:updateWorkspace'])
+})
