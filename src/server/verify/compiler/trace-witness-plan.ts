@@ -768,13 +768,28 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
-  const seedSlots = anchor === bound ? new Map([[anchor, allSeeds.get(anchor)!]]) : allSeeds
-  const seedValues = [...seedSlots].flatMap(([s, paths]) =>
+  const recordedSeedValues = [...allSeeds].flatMap(([s, paths]) =>
     s.tpl.tree.leaves.filter(l => paths.includes(l.path)).map(l => String(l.value)),
   )
+  const readback = pickReadback(input, steps, terminal, setup, victim, allow, recordedSeedValues)
+  // Seed the setup step(s) whose recorded value the before-readback echoes (the kernel binds the victim anchor from that
+  // readback), else keep the bound-anchor narrowing: a canary in a field no readback returns can never confirm.
+  const echo = (s: TraceStep, path: string): boolean => {
+    const v = s.tpl.tree.leaves.find(l => l.path === path)?.value
+    return (
+      typeof v === 'string' && v.length > 0 && (readback?.fact.rawResponseBody ?? '').includes(v)
+    )
+  }
+  const echoedSeeds = new Map([...allSeeds].filter(([s, paths]) => paths.some(p => echo(s, p))))
+  const seedSlots =
+    echoedSeeds.size > 0
+      ? echoedSeeds
+      : anchor === bound
+        ? new Map([[anchor, allSeeds.get(anchor)!]])
+        : allSeeds
   return mkPlan(victim, {
     prelude: [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq),
-    readback: pickReadback(input, steps, terminal, setup, victim, allow, seedValues),
+    readback,
     anonKeepsMutation: anonKeepsMutation(input, terminal, victim),
     seedSlots,
     anchor,
