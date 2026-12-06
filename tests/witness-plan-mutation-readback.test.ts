@@ -28,7 +28,15 @@ import {
   planSecondaryFkWriteArms,
   type ModePlanContext,
 } from '../src/server/verify/compiler/trace-witness-modes.ts'
-import type { TraceStep } from '../src/server/verify/compiler/trace-witness-plan.ts'
+import {
+  resolveFactorySeed,
+  singularizeSegment,
+} from '../src/server/verify/compiler/trace-witness-factory-seed.ts'
+import {
+  isFailure,
+  planTrace,
+  type TraceStep,
+} from '../src/server/verify/compiler/trace-witness-plan.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import {
   evaluateLiveTenancyOrRbac,
@@ -1049,4 +1057,97 @@ test('write-mode readbacks pair on the same GET: a victim create is never the be
   )
   assert.equal(parent.outcome.confirmed, true, JSON.stringify(parent.outcome))
   assert.ok(parent.outcome.exchangeIds.includes(parent.ids[5]!))
+})
+
+test('factory seed derives a path-id entity kind from a same-value sibling slot, else the singular preceding segment', () => {
+  const log = new HostFactLog()
+  const personas = boardPersonas(SEAM_ORIGIN)
+  const seedFor = (path: string, body?: unknown) => {
+    const term = seamStep(log, 'org_b_owner', 'POST', path, { body, res: { ok: true } })
+    return resolveFactorySeed(personas, term, [])
+  }
+  // Next-Action style positional args carry the same id under a typed key: its stem wins over the route segment.
+  const sibling = seedFor('/api/forms/svy_88121/publish', [{ surveyId: 'svy_88121' }])
+  assert.equal(sibling?.targetSlot, 'path.2')
+  assert.equal(sibling?.victimPersona, 'org_a_owner')
+  assert.equal(sibling?.kindHints[0], 'survey', JSON.stringify(sibling))
+  for (const [path, kind] of [
+    ['/api/surveys/svy_88121', 'survey'],
+    ['/api/webhooks/wh_40213', 'webhook'],
+    ['/api/v2/templates/tpl_7781/archive', 'template'],
+  ] as const) {
+    const seed = seedFor(path, { note: 'Quarterly sync notes' })
+    assert.equal(seed?.kindHints[0], kind, `${path}: ${JSON.stringify(seed)}`)
+  }
+  assert.deepEqual(
+    ['categories', 'addresses', 'boxes', 'status', 'surveys'].map(singularizeSegment),
+    ['category', 'address', 'box', 'status', 'survey'],
+  )
+})
+
+const noTransport: LiveChoreographTransport = () => {
+  throw new Error('planner seams never send')
+}
+
+test('no_victim_setup detail separates a non-2xx uncited victim write from a missing entity factory', () => {
+  const log = new HostFactLog()
+  seamStep(log, 'org_a_owner', 'POST', '/api/surveys', {
+    body: { name: 'Quarterly pulse' },
+    res: { error: 'unavailable' },
+    status: 503,
+  })
+  const term = seamStep(log, 'org_b_owner', 'GET', '/api/surveys/svy_88121', {
+    res: { id: 'svy_88121', name: 'Quarterly pulse' },
+  })
+  const plan = planTrace({
+    sourceLog: log,
+    exchangeIds: [term.fact.exchangeId],
+    personas: boardPersonas(SEAM_ORIGIN),
+    transport: noTransport,
+  })
+  assert.ok(isFailure(plan) && plan.failureCode === 'no_victim_setup', JSON.stringify(plan))
+  assert.match(plan.detail, /uncited victim write POST \/api\/surveys returned 503 \(non-2xx/)
+  assert.match(plan.detail, /no entity factory wired/)
+})
+
+test('an explicit tenancy_secondary_fk on an FK-carrying write fails closed when Mode 3 cannot bind it', () => {
+  const victimProject = BOARD_PROJECTS['org-a']!
+  const planFor = (oracle: string | undefined, withListing: boolean, body: Rec) => {
+    const log = new HostFactLog()
+    const cites: string[] = []
+    if (withListing)
+      cites.push(
+        seamStep(log, 'org_a_owner', 'GET', '/api/projects', {
+          res: { results: [{ id: victimProject, name: 'Launch' }] },
+        }).fact.exchangeId,
+      )
+    const term = seamStep(log, 'org_b_owner', 'POST', '/api/tasks', {
+      body,
+      res: { id: 'tsk_5512', ...body },
+      status: 201,
+    })
+    return planTrace({
+      sourceLog: log,
+      exchangeIds: [...cites, term.fact.exchangeId],
+      personas: boardPersonas(SEAM_ORIGIN),
+      transport: noTransport,
+      ...(oracle ? { oracle } : {}),
+    })
+  }
+  const fkBody = { projectId: victimProject, note: 'Weekly sync notes' }
+  const unbound = planFor('tenancy_secondary_fk', false, fkBody)
+  assert.ok(
+    isFailure(unbound) && unbound.failureCode === 'secondary_fk_unplannable',
+    JSON.stringify(unbound),
+  )
+  assert.equal(unbound.offendingKey, 'POST /api/tasks')
+  // With the victim baseline listing cited, Mode 3 plans (the guard never blocks a bindable FK write).
+  const bound = planFor('tenancy_secondary_fk', true, fkBody)
+  assert.ok(!isFailure(bound) && bound.witnessMode === 'secondary_fk_write', JSON.stringify(bound))
+  // Without the explicit oracle, or on a write with no FK-shaped slot, the guard never fires.
+  for (const plan of [
+    planFor(undefined, false, fkBody),
+    planFor('tenancy_secondary_fk', false, { id: 'tsk_5512', title: 'Renamed by peer' }),
+  ])
+    assert.ok(!isFailure(plan) || plan.failureCode !== 'secondary_fk_unplannable')
 })

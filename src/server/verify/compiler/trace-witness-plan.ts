@@ -24,6 +24,8 @@ import {
   type TenantEntityRef,
 } from './trace-witness-modes.ts'
 import {
+  carriesSecondaryFkSlot,
+  noVictimSetupDetail,
   resolveFactorySeed,
   type FactorySeedPlan,
   type WitnessEntityFactoryPort,
@@ -74,6 +76,7 @@ export type WitnessReplayFailureCode =
   | 'trace_exchange_limit_exceeded'
   | 'response_leaf_limit_exceeded'
   | 'tenant_isolation_poisoned_by_prior_invite'
+  | 'secondary_fk_unplannable'
 
 export interface WitnessReplaysExecutedEvent {
   readonly type: 'swarm.verify_finding.witness_replays_executed'
@@ -171,6 +174,8 @@ export interface TracePlan {
   readonly factorySeed: FactorySeedPlan | null
 }
 
+const SECONDARY_FK_UNPLANNABLE =
+  'tenancy_secondary_fk requested but no FK slot of the write binds to a recorded victim baseline listing (Mode 3)'
 export const fail = (
   failureCode: WitnessReplayFailureCode,
   detail: string,
@@ -680,6 +685,10 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     },
     hopCreds,
   )
+  // An explicit `tenancy_secondary_fk` on an FK-carrying write Mode 3 cannot bind fails closed (never tenancy_canary).
+  const fkWrite = !terminal.tpl.decoded.isReadOperation && carriesSecondaryFkSlot(terminal)
+  if (input.oracle === 'tenancy_secondary_fk' && fkWrite && !decision.secondaryFk)
+    return fail('secondary_fk_unplannable', SECONDARY_FK_UNPLANNABLE, key)
   // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
   const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation
     ? 'read'
@@ -727,9 +736,19 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     return mkPlan(victimPersona, { factorySeed: seed, readback, anonKeepsMutation: anonKeeps })
   }
   if (!victim) {
-    const msg =
-      'no victim-persona write before the terminal (cited or in the session log) emits an id the terminal carries, and no same-tenant privileged persona is available for an RBAC control'
-    return fail('no_victim_setup', msg, key)
+    const before = (f: Readonly<HostExchangeFact>) => f.seq < terminal.fact.seq
+    const uncitedWrites = uncitedSteps(input, terminal, cited, allow, before).filter(
+      s => !s.tpl.decoded.isReadOperation,
+    )
+    const factoryWired = Boolean(input.entityFactory)
+    const detail = noVictimSetupDetail({
+      factoryWired,
+      personas: input.personas,
+      terminal,
+      hops,
+      uncitedWrites,
+    })
+    return fail('no_victim_setup', detail, key)
   }
   if (hops.some(h => h.persona === victim))
     return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)

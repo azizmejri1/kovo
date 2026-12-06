@@ -74,18 +74,63 @@ const ID_SUFFIX_RE = /[_-]?(?:id|uuid|guid)$/i
 const scalar = (l: SlotNode): string | null =>
   typeof l.value === 'string' || typeof l.value === 'number' ? String(l.value) : null
 
-/** Resolve the victim persona, target id slot, and recipe kind hints for factory auto-seeding (pure). */
-export function resolveFactorySeed(
+// @syntactic-regex: English plural grammar (`-ies` -> `-y`, sibilant `-es`, plain `-s`; never `-ss` / Latin `-us`).
+const PLURAL_RULES: readonly (readonly [RegExp, string])[] = [
+  [/([^aeiou])ies$/i, '$1y'],
+  [/(ss|x|z|ch|sh)es$/i, '$1'],
+  [/([^su])s$/i, '$1'],
+]
+/** Syntactic singular of a collection path segment (`surveys` -> `survey`, `addresses` -> `address`). */
+export function singularizeSegment(seg: string): string {
+  for (const [re, to] of PLURAL_RULES) if (re.test(seg)) return seg.replace(re, to)
+  return seg
+}
+const idStem = (key: string): string => {
+  const stem = key.replace(ID_SUFFIX_RE, '')
+  return stem !== key ? stem : ''
+}
+
+/**
+ * Entity-kind stem of a path-parameter id target: the template param name (`{surveyId}`), else any other slot in the
+ * same frame carrying the same value (`0.surveyId` -> `survey`), else the singularized preceding path segment.
+ */
+function pathTargetStem(terminal: TraceStep, target: SlotNode, targetValue: string): string {
+  const param = typeof target.meta?.paramName === 'string' ? idStem(target.meta.paramName) : ''
+  if (param) return param
+  const sibling = terminal.tpl.tree.leaves
+    .filter(l => l !== target && l.location !== 'path' && scalar(l) === targetValue)
+    .map(l => idStem(leafKey(l.path)))
+    .find(Boolean)
+  if (sibling) return sibling
+  const idx = target.meta?.pathSegmentIndex
+  const segs = terminal.tpl.tree.leaves.filter(l => l.location === 'path')
+  const prev = typeof idx === 'number' ? segs.find(l => l.meta?.pathSegmentIndex === idx - 1) : null
+  const prevSeg = prev ? scalar(prev) : null
+  return prevSeg && !isEntityRefSlotValue(prev!) ? singularizeSegment(prevSeg) : ''
+}
+
+/** A write carrying a body FK-shaped slot (`projectId` / `workspace_id` holding an entity ref) is a secondary-FK write. */
+export const carriesSecondaryFkSlot = (terminal: TraceStep): boolean =>
+  terminal.tpl.tree.leaves.some(
+    l =>
+      l.mutable &&
+      l.location === 'body' &&
+      idStem(leafKey(l.path)) !== '' &&
+      isEntityRefSlotValue(l),
+  )
+
+type SeedMiss = 'no_victim_persona' | 'no_target_slot'
+function resolveSeed(
   personas: ReadonlyMap<string, ResolvedPersona>,
   terminal: TraceStep,
   hops: readonly TraceStep[],
-): FactorySeedPlan | null {
+): FactorySeedPlan | SeedMiss {
   const attT = norm(personas.get(terminal.persona)?.tenantRef)
   const busy = new Set([terminal.persona, ...hops.map(h => h.persona)])
   const victimPersona = [...personas.entries()].find(
     ([k, p]) => !busy.has(k) && norm(p.tenantRef) !== '' && norm(p.tenantRef) !== attT,
   )?.[0]
-  if (!attT || !victimPersona) return null
+  if (!attT || !victimPersona) return 'no_victim_persona'
   const targets = terminal.tpl.tree.leaves.filter(
     l =>
       l.mutable &&
@@ -97,13 +142,59 @@ export function resolveFactorySeed(
   )
   const target = targets.filter(l => l.location === 'path').at(-1) ?? targets[0]
   const targetValue = target ? scalar(target) : null
-  if (!target || targetValue === null) return null
-  const stem = target.location === 'path' ? '' : leafKey(target.path).replace(ID_SUFFIX_RE, '')
+  if (!target || targetValue === null) return 'no_target_slot'
+  const stem =
+    target.location === 'path'
+      ? pathTargetStem(terminal, target, targetValue)
+      : leafKey(target.path).replace(ID_SUFFIX_RE, '')
   const opName = terminal.tpl.decoded.opId.split(':').at(-1) ?? ''
   const segs = (terminal.fact.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
   const hints = [stem, ...opName.split(/[.,/:]/), ...segs.filter(s => s !== targetValue).reverse()]
   const kindHints = [...new Set(hints.map(h => h.trim()).filter(h => h.length >= 2))]
   return { victimPersona, kindHints, targetValue, targetSlot: target.path }
+}
+
+/** Resolve the victim persona, target id slot, and recipe kind hints for factory auto-seeding (pure). */
+export function resolveFactorySeed(
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  terminal: TraceStep,
+  hops: readonly TraceStep[],
+): FactorySeedPlan | null {
+  const out = resolveSeed(personas, terminal, hops)
+  return typeof out === 'string' ? null : out
+}
+
+const SEED_MISS_TEXT: Readonly<Record<SeedMiss, string>> = {
+  no_victim_persona: 'entity factory found no cross-tenant victim persona',
+  no_target_slot: 'entity factory found no entity-id target slot in the terminal',
+}
+
+/**
+ * Actionable `no_victim_setup` detail: whether an uncited victim write was recorded but returned non-2xx, and why the
+ * entity factory could not auto-seed (not wired / no victim persona / no target id slot).
+ */
+export function noVictimSetupDetail(args: {
+  readonly factoryWired: boolean
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly terminal: TraceStep
+  readonly hops: readonly TraceStep[]
+  /** Uncited non-read exchanges of other personas recorded before the terminal. */
+  readonly uncitedWrites: readonly TraceStep[]
+}): string {
+  const failed = args.uncitedWrites.filter(
+    s => s.fact.status === null || s.fact.status < 200 || s.fact.status >= 300,
+  )
+  const bad = failed.at(-1)
+  const write = bad
+    ? `uncited victim write ${bad.tpl.operationKey} returned ${bad.fact.status ?? 'no response'} (non-2xx; ${failed.length} such)`
+    : `no uncited victim write recorded (${args.uncitedWrites.length} 2xx writes, none bound)`
+  const miss = resolveSeed(args.personas, args.terminal, args.hops)
+  const factory = !args.factoryWired
+    ? 'no entity factory wired'
+    : typeof miss === 'string'
+      ? SEED_MISS_TEXT[miss]
+      : `entity factory target ${miss.targetSlot} unresolved`
+  return `no victim setup binds the terminal and no same-tenant privileged persona: ${write}; ${factory}`
 }
 
 /** Per-round victim mint: setup sends recorded into the round log, canary minted into the round's scoped ledger. */
