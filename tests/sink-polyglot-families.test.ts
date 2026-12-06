@@ -357,7 +357,7 @@ describe('sink compiler: destructive safe-action Server Actions', () => {
   })
 })
 
-/** Hono app with global non-identity plumbing + a CSRF / rate-limit pair; `routes` is the uploads router body. */
+/** Hono app with global non-identity plumbing (`hono/csrf` + a 429 rate limiter); `routes` is the uploads router body. */
 const HONO_PLUMBED = (
   routes: string,
   extra: Readonly<Record<string, string>> = {},
@@ -377,7 +377,16 @@ export const csrfMiddleware = createMiddleware(async (c, next) => {
   if (c.req.method !== 'GET' && !c.req.header('origin')) throw new HTTPException(403)
   await next()
 })
+const hits = new Map<string, number>()
 export const rateLimitMiddleware = createMiddleware(async (c, next) => {
+  const key = c.req.header('x-forwarded-for') ?? ''
+  const n = (hits.get(key) ?? 0) + 1
+  hits.set(key, n)
+  if (n > 100) return c.json({ error: 'Too many requests' }, 429)
+  await next()
+})
+export const loadSession = createMiddleware(async (c, next) => {
+  c.set('session', await getSession(c))
   await next()
 })
 export const requireAuth = createMiddleware(async (c, next) => {
@@ -404,8 +413,9 @@ ${routes}
 `,
   'server/app.ts': `import { Hono } from 'hono'
 import { contextStorage } from 'hono/context-storage'
+import { csrf } from 'hono/csrf'
 import { requestId } from 'hono/request-id'
-import { appContext, csrfMiddleware, rateLimitMiddleware } from './middleware'
+import { appContext, csrfMiddleware, loadSession, rateLimitMiddleware } from './middleware'
 import { uploadsRouter } from './uploads'
 const app = new Hono()
 app.use(contextStorage())
@@ -416,7 +426,7 @@ app.use('*', async (c, next) => {
   await next()
   console.log(c.req.method, c.req.path, Date.now() - started)
 })
-app.use('/api/*', csrfMiddleware)
+app.use('/api/*', csrf())
 app.use('/api/*', rateLimitMiddleware)
 app.route('/api/uploads', uploadsRouter)
 export default app
@@ -494,14 +504,45 @@ describe('sink compiler: missing_authentication through non-identity Hono plumbi
     assert.deepEqual(ofKind(compile(guarded).report, 'missing_authentication'), [])
   })
 
-  it('binds nothing on credential-lifecycle / public-intake mutations (clean twin D)', () => {
+  /** HONO_PLUMBED_VULN with `app.ts` rewritten by `edit`. */
+  const withApp = (edit: (app: string) => string): Record<string, string> => ({
+    ...HONO_PLUMBED_VULN,
+    'server/app.ts': edit(HONO_PLUMBED_VULN['server/app.ts']!),
+  })
+
+  it('keeps a hand-rolled CSRF middleware that throws 403 as an identity guard (fail-closed, clean twin D)', () => {
+    const files = withApp(app =>
+      app.replace("app.use('/api/*', csrf())", "app.use('/api/*', csrfMiddleware)"),
+    )
+    assert.deepEqual(ofKind(compile(files).report, 'missing_authentication'), [])
+  })
+
+  it('keeps a next()-calling middleware whose first-hop callee throws as an identity guard (clean twin E)', () => {
+    const files = withApp(app =>
+      app.replace(
+        "app.route('/api/uploads'",
+        "app.use('/api/*', loadSession)\napp.route('/api/uploads'",
+      ),
+    )
+    assert.deepEqual(ofKind(compile(files).report, 'missing_authentication'), [])
+  })
+
+  it('treats a 429-returning rate limiter as passthrough plumbing (the upload still binds)', () => {
+    const { ir, report } = compile(HONO_PLUMBED_VULN)
+    const rec = ir.find(r => r.opKey === 'http:POST /api/uploads/pdf')
+    assert.ok(rec?.guardChain.includes('rateLimitMiddleware'), String(rec?.guardChain.join(',')))
+    assert.deepEqual(
+      ofKind(report, 'missing_authentication').map(h => h.operationKey),
+      ['http:POST /api/uploads/pdf'],
+    )
+  })
+
+  it('never suppresses by path words: an open login-shaped mutation binds like any other', () => {
     const extra = {
       'server/public.ts': `import { Hono } from 'hono'
 import { db } from './db'
 export const publicRouter = new Hono()
   .post('/auth/login', async (c) => c.json(await db.session.create({ data: await c.req.json() })))
-  .post('/auth/signup', async (c) => c.json(await db.user.create({ data: await c.req.json() })))
-  .post('/webhooks/subscribe', async (c) => c.json(await db.hook.create({ data: await c.req.json() })))
 `,
     }
     const { 'server/uploads.ts': _uploads, ...files } = HONO_PLUMBED(UPLOAD(''), extra)
@@ -509,9 +550,12 @@ export const publicRouter = new Hono()
       "import { uploadsRouter } from './uploads'",
       "import { publicRouter } from './public'",
     ).replace("app.route('/api/uploads', uploadsRouter)", "app.route('/api', publicRouter)")
-    const { ir, report } = compile(files)
-    assert.ok(ir.some(r => r.opKey === 'http:POST /api/auth/login'))
-    assert.deepEqual(ofKind(report, 'missing_authentication'), [])
+    const auth = ofKind(compile(files).report, 'missing_authentication')
+    assert.deepEqual(
+      auth.map(h => h.operationKey),
+      ['http:POST /api/auth/login'],
+    )
+    assert.equal(auth[0]!.guardedSibling, undefined, 'no guarded route shares the namespace')
   })
 
   it('anchors identifier-rooted chain links on their own lines and handlers', () => {

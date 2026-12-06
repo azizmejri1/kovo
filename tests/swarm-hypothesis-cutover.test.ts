@@ -302,8 +302,11 @@ describe('swarm hypothesis cutover', () => {
     const mutations = signals.filter(s => s.label.startsWith('unguarded static mutation'))
     assert.deepEqual(
       mutations.map(s => [s.pathTemplate, s.tier, s.staticOp]),
-      [['POST /api/uploads/pdf', 1, true]],
-      'guarded, read and credential-lifecycle routes mint no static mutation signal',
+      [
+        ['POST /api/uploads/pdf', 1, true],
+        ['POST /api/auth/login', 1, true],
+      ],
+      'guarded and read routes mint no static mutation signal; path words never suppress one',
     )
     assert.ok(signals.some(s => s.tier === 0 && s.pathTemplate === 'http:POST /api/uploads/pdf'))
     const units = planSwarmWorkUnits([ORIGIN], ROUTES, signals, {

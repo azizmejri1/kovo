@@ -334,57 +334,14 @@ const UPLOAD_MODULES: readonly string[] = [
   'multiparty',
 ]
 const CSRF_MODULES: readonly string[] = ['hono/csrf', 'csurf', 'csrf-csrf', 'lusca']
-const CSRF_TOKENS: readonly string[] = ['csrf', 'xsrf']
-const RATE_TOKENS: readonly string[] = ['ratelimit', 'limiter', 'throttle', 'slowdown']
-const UPLOAD_TOKENS: readonly string[] = ['multer', 'upload', 'busboy', 'formidable', 'multipart']
-/** Identity nouns / lookup verbs of an in-handler principal helper (`getSession`, `requireUser`, `resolveUserId`). */
-const IDENTITY_NOUNS: readonly string[] = [
-  'auth',
-  'session',
-  'user',
-  'principal',
-  'identity',
-  'jwt',
-]
-const IDENTITY_NOUNS_2: readonly string[] = ['bearer', 'apikey', 'viewer', 'login', 'signedin']
-const IDENTITY_VERBS: readonly string[] = ['get', 'require', 'ensure', 'assert', 'verify', 'check']
-const IDENTITY_VERBS_2: readonly string[] = [
-  'validate',
-  'must',
-  'with',
-  'current',
-  'load',
-  'resolve',
-]
 const DENY_STATUS: ReadonlySet<string> = new Set(['401', '403'])
 const FILE_CTORS: ReadonlySet<string> = new Set(['File', 'Blob'])
 const OBJECT_SCHEMA_CALLS: ReadonlySet<string> = new Set(['object', 'strictObject', 'looseObject'])
 const SCHEMA_DEPTH = 4 // kovo-cap: physical:schema-alias-hops
 
-const lower = (s: string): string => s.toLowerCase().split('_').join('').split('-').join('')
 const moduleIn = (spec: string | undefined, list: readonly string[]): boolean =>
   spec !== undefined && list.some(m => spec === m || spec.startsWith(`${m}/`))
 const rootIdent = (label: string): string => label.split(/[.(]/)[0] ?? ''
-
-export type PlumbingRole = 'csrf' | 'rate_limit' | 'upload'
-
-/** Non-identity middleware role of a guard label by name; a name carrying `auth` is never plumbing (fail-closed). */
-export function plumbingRoleOfName(label: string): PlumbingRole | undefined {
-  const n = lower(label)
-  if (n.includes('auth')) return undefined
-  if (RATE_TOKENS.some(t => n.includes(t))) return 'rate_limit'
-  if (CSRF_TOKENS.some(t => n.includes(t))) return 'csrf'
-  return UPLOAD_TOKENS.some(t => n.includes(t)) ? 'upload' : undefined
-}
-
-/** Principal-lookup helper name (`getSession`, `requireUser`, `resolveUserId`); `optional*` / `maybe*` never gate. */
-export function isIdentityCallName(callee: string): boolean {
-  const n = lower(callee.split('.').pop() ?? '')
-  if (n.startsWith('optional') || n.startsWith('maybe')) return false
-  if (n === 'auth' || n.startsWith('authenticate')) return true
-  const verb = [...IDENTITY_VERBS, ...IDENTITY_VERBS_2].some(v => n.startsWith(v))
-  return verb && [...IDENTITY_NOUNS, ...IDENTITY_NOUNS_2].some(t => n.includes(t))
-}
 
 /** The body denies on its own: a `throw` or a `401` / `403` status literal anywhere inside it. */
 export function bodyDenies(fn: ts.FunctionLikeDeclaration): boolean {
@@ -396,6 +353,11 @@ export function bodyDenies(fn: ts.FunctionLikeDeclaration): boolean {
   }
   if (fn.body) visit(fn.body)
   return hit
+}
+
+/** A depth-1 callee of `fn` (binder resolver) whose body denies on its own (a throwing / `401` principal helper). */
+export function firstHopDenies(reached: readonly cg.ReachedFn[]): boolean {
+  return reached.some(r => r.depth === 1 && bodyDenies(r.node))
 }
 
 /** Module specifier a local identifier of `sf` is imported / required from (undefined when declared locally). */
@@ -422,33 +384,58 @@ function importSpecOf(sf: ts.SourceFile, ident: string): string | undefined {
         ts.isStringLiteralLike(init.arguments[0])
           ? init.arguments[0].text
           : undefined
-      if (req && d.name.getText(sf).includes(ident)) return req
+      const bound = ts.isIdentifier(d.name)
+        ? d.name.text === ident
+        : ts.isObjectBindingPattern(d.name) &&
+          d.name.elements.some(el => ts.isIdentifier(el.name) && el.name.text === ident)
+      if (req && bound) return req
     }
   }
   return undefined
 }
 
-function plumbingLabel(g: cg.SinkCallGraph, file: string, label: string): boolean {
-  if (plumbingRoleOfName(label)) return true
-  const sf = g.sourceFile(file)
-  const spec = sf ? importSpecOf(sf, rootIdent(label)) : undefined
-  return [VALIDATOR_MODULES, PLUMBING_MODULES, RATE_LIMIT_MODULES, UPLOAD_MODULES].some(list =>
-    moduleIn(spec, list),
-  )
+/**
+ * Package a guard label's root identifier comes from: its own import / require, else (one hop) the package of the
+ * callee a same-file `const x = pkg(...)` / `new Pkg(...)` initializer calls (`const upload = multer()`).
+ */
+function labelModule(sf: ts.SourceFile, label: string): string | undefined {
+  const root = rootIdent(label)
+  const direct = importSpecOf(sf, root)
+  if (direct !== undefined) return direct
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st)) continue
+    for (const d of st.declarationList.declarations) {
+      const init = d.initializer && strip(d.initializer)
+      if (!init || !ts.isIdentifier(d.name) || d.name.text !== root) continue
+      const callee =
+        ts.isCallExpression(init) || ts.isNewExpression(init) ? init.expression : undefined
+      return callee ? importSpecOf(sf, rootIdent(callee.getText(sf))) : undefined
+    }
+  }
+  return undefined
 }
 
-/** A resolved passthrough body that also calls no principal-lookup helper (a session loader stays a guard). */
-function passthroughBody(fn: ts.FunctionLikeDeclaration): boolean {
-  if (!isPassthroughMiddlewareFn(fn)) return false
-  const sf = fn.getSourceFile()
-  let identity = false
-  const visit = (n: ts.Node): void => {
-    if (identity) return
-    if (ts.isCallExpression(n)) identity = isIdentityCallName(n.expression.getText(sf))
-    if (!identity) ts.forEachChild(n, visit)
-  }
-  if (fn.body) visit(fn.body)
-  return !identity
+/** A label imported (directly or via a one-hop factory const) from a non-identity middleware package. */
+function plumbingLabel(g: cg.SinkCallGraph, file: string, label: string): boolean {
+  const sf = g.sourceFile(file)
+  const spec = sf ? labelModule(sf, label) : undefined
+  return [
+    VALIDATOR_MODULES,
+    PLUMBING_MODULES,
+    RATE_LIMIT_MODULES,
+    UPLOAD_MODULES,
+    CSRF_MODULES,
+  ].some(list => moduleIn(spec, list))
+}
+
+/** AST-verified passthrough: {@link isPassthroughMiddlewareFn} and no depth-1 callee that denies on its own. */
+function passthroughFn(
+  g: cg.SinkCallGraph,
+  file: string,
+  fn: ts.FunctionLikeDeclaration,
+  name: string,
+): boolean {
+  return isPassthroughMiddlewareFn(fn) && !firstHopDenies(g.reach(file, fn, name))
 }
 
 /** A middleware identifier resolving (binder resolver) to a passthrough function, or to a factory returning one. */
@@ -456,19 +443,40 @@ function resolvedPassthrough(g: cg.SinkCallGraph, file: string, label: string): 
   if (!/^[A-Za-z_$][\w$]*$/.test(label) || !g.sourceFile(file)) return false
   const fn = functionRef(g, file, label)
   if (!fn) return false
-  if (passthroughBody(fn.node)) return true
+  if (passthroughFn(g, fn.file, fn.node, label)) return true
   const inner = returnedHandler(g, fn)
-  return inner !== undefined && passthroughBody(inner.node)
+  return inner !== undefined && passthroughFn(g, inner.file, inner.node, label)
+}
+
+/** The inline middleware the route IR marked `inlinePassthrough` at `line`, re-verified with its first hop. */
+function inlinePassthroughAt(
+  g: cg.SinkCallGraph,
+  file: string,
+  line: number,
+  label: string,
+): boolean {
+  const sf = g.sourceFile(file)
+  let hit: ts.FunctionLikeDeclaration | undefined
+  const visit = (n: ts.Node): void => {
+    if (hit) return
+    const at = sf!.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
+    if (at === line && isFnLike(n) && isPassthroughMiddlewareFn(n)) hit = n
+    else if (at <= line) ts.forEachChild(n, visit)
+  }
+  if (sf) visit(sf)
+  // Fail-closed: an inline function the index cannot re-locate stays an identity guard.
+  return hit !== undefined && !firstHopDenies(g.reach(file, hit, label))
 }
 
 /**
  * Guard-chain labels of `rec` that never establish identity (strict superset of {@link dataBindingLabels}):
- *  1. data-binding validators (`validator('form', Schema)`) or labels imported from a validator package;
- *  2. CSRF / rate-limit / upload middleware (by name, or by its package);
- *  3. framework plumbing imported from a built-in non-identity package (`hono/cors`, `helmet`, ...);
- *  4. AST-verified passthrough middleware: an inline function the route IR marked `inlinePassthrough`, or an identifier
+ *  1. data-binding validators (`validator('form', Schema)`);
+ *  2. labels imported (directly, or through a one-hop `const x = pkg()` factory) from a validator, CSRF, rate-limit,
+ *     upload or built-in plumbing package (`hono/csrf`, `hono/cors`, `helmet`, `multer`, ...);
+ *  3. AST-verified passthrough middleware: an inline function the route IR marked `inlinePassthrough`, or an identifier
  *     resolving to a function (or `createMiddleware(fn)` / factory) that calls `next()`, never throws, has no `401` /
- *     `403` literal and calls no principal-lookup helper.
+ *     `403` literal, and has no depth-1 callee whose body throws or carries a `401` / `403` literal.
+ * A local middleware that denies on its own (a hand-rolled CSRF check returning `403`) stays a guard.
  * Fail-closed: an unresolved external middleware matching none of these stays an identity guard. A label repeated in
  * the chain is non-identity only when EVERY occurrence is.
  */
@@ -484,7 +492,7 @@ export function nonIdentityGuardLabels(
     const file = o?.file ?? rec.sourceFile
     const ok =
       data.has(label) ||
-      o?.inlinePassthrough === true ||
+      (o?.inlinePassthrough === true && inlinePassthroughAt(g, file, o.line, label)) ||
       plumbingLabel(g, file, label) ||
       resolvedPassthrough(g, file, label)
     verdict.set(label, (verdict.get(label) ?? true) && ok)
@@ -634,11 +642,10 @@ export function extractRequestShapeHints(
     const args = a.arguments.map(strip)
     const lit = args.find(ts.isStringLiteralLike)
     const member = ts.isPropertyAccessExpression(a.expression) ? a.expression.name.text : ''
-    const spec = importSpecOf(sf!, rootIdent(a.expression.getText(sf)))
     if (
       (member === 'single' || member === 'array') &&
       lit &&
-      (moduleIn(spec, UPLOAD_MODULES) || plumbingRoleOfName(a.expression.getText(sf)) === 'upload')
+      moduleIn(labelModule(sf!, a.expression.getText(sf)), UPLOAD_MODULES)
     ) {
       fields.set(lit.text, true)
       target ??= 'form'
@@ -655,9 +662,8 @@ export function extractRequestShapeHints(
   target ??= fn.kind === 'handler' ? handlerBodyTarget(fn.node) : undefined
   const origins = rec.guardOrigins?.length === rec.guardChain.length ? rec.guardOrigins : undefined
   const requiresSameOriginHeader = rec.guardChain.some((l, i) => {
-    if (plumbingRoleOfName(l) === 'csrf') return true
     const file = g.sourceFile(origins?.[i]?.file ?? rec.sourceFile)
-    return file !== undefined && moduleIn(importSpecOf(file, rootIdent(l)), CSRF_MODULES)
+    return file !== undefined && moduleIn(labelModule(file, l), CSRF_MODULES)
   })
   const fileFields = [...fields].filter(([, f]) => f).map(([k]) => k)
   const contentType =

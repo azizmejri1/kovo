@@ -8,9 +8,10 @@
  * layer can be invisible (Next.js middleware, Nest global guards, polyglot filter chains / base controllers) it binds
  * only when at least half of the same framework's sibling mutations DO carry identity evidence (sibling divergence).
  *
- * Credential-lifecycle and public-intake paths (sign-in, sign-up, OAuth, password reset, webhooks, health) are public by
- * design and never bind. Each hypothesis carries the route's request shape (validator schema fields, multipart file
- * fields, CSRF `Origin` requirement) and a structurally chosen guarded sibling (the anonymous 401/403 premise).
+ * Path words never decide anything: an intentionally public intake route binds like any other open mutation and the
+ * live verifier (anonymous control vs. guarded sibling) settles it. Each hypothesis carries the route's request shape
+ * (validator schema fields, multipart file fields, CSRF `Origin` requirement) and a structurally chosen guarded sibling
+ * (the anonymous 401/403 premise).
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as cg from './sink-callgraph-binder.ts'
@@ -45,56 +46,14 @@ export type AuthEmit = (
 const VISIBLE_CHAIN: ReadonlySet<string> = new Set(['express', 'fastify', 'hono'])
 /** Polyglot frameworks declaring routes in a table apart from the handler (`routes.rb`, `routes/web.php`, `urls.py`). */
 const ROUTE_TABLE: ReadonlySet<string> = new Set(['rails', 'laravel', 'django'])
-/** Credential-lifecycle / public-intake path segments (normalized: lower-case, `-` / `_` dropped). */
-const LIFECYCLE_SEGMENTS: ReadonlySet<string> = new Set([
-  'login',
-  'signin',
-  'signup',
-  'register',
-  'oauth',
-  'authorize',
-  'forgot',
-  'forgotpassword',
-  'reset',
-  'resetpassword',
-  'verifyemail',
-  'passkey',
-  'passkeys',
-  'signout',
-  'logout',
-  'callback',
-  'webhook',
-  'webhooks',
-  'subscribe',
-  'unsubscribe',
-  'csrf',
-  'health',
-  'healthz',
-  'ping',
-])
-/** Public token-redemption pairs (`/embed/start`, `/embed/redeem`). */
-const LIFECYCLE_PAIRS: ReadonlySet<string> = new Set(['embed/start', 'embed/redeem'])
-/** Segments that never make a guarded-sibling premise (bearer-token and explicitly public namespaces). */
-const SIBLING_EXCLUDED: ReadonlySet<string> = new Set(['token', 'tokens', 'public'])
-
 const segmentsOf = (path: string): string[] =>
-  (path.split(/[#?]/)[0] ?? '')
-    .split('/')
-    .filter(Boolean)
-    .map(s => s.toLowerCase().split('-').join('').split('_').join(''))
-
-/** Credential-lifecycle / public-intake route (sign-in, OAuth, reset, webhook, health, embed token redemption). */
-export function isPublicOrCredentialLifecyclePath(path: string): boolean {
-  const segs = segmentsOf(path)
-  return segs.some(
-    (s, i) => LIFECYCLE_SEGMENTS.has(s) || LIFECYCLE_PAIRS.has(`${s}/${segs[i + 1] ?? ''}`),
-  )
-}
+  (path.split(/[#?]/)[0] ?? '').split('/').filter(Boolean)
 
 /**
  * Guarded sibling (`METHOD /path`) whose anonymous 401/403 is the CWE-306 non-public premise: an identity-guarded route
- * of the same parent namespace, never the probed route or one nested under it, never a token / public / lifecycle
- * path. Prefers a same-verb direct sibling, then a deeper `GET` sub-route; shortest path, then lexical, wins ties.
+ * (tier above `public` once non-identity plumbing is stripped) of the same entrypoint kind and parent namespace, never
+ * the probed route or one nested under it. Prefers a same-verb direct sibling, then a deeper `GET` sub-route; shortest
+ * path, then lexical, wins ties.
  */
 function guardedSibling<E extends AuthEntry>(
   e: E,
@@ -111,9 +70,7 @@ function guardedSibling<E extends AuthEntry>(
       r =>
         r.pathTemplate.startsWith(`${parent}/`) &&
         r.pathTemplate !== self &&
-        !r.pathTemplate.startsWith(`${self}/`) &&
-        !segmentsOf(r.pathTemplate).some(s => SIBLING_EXCLUDED.has(s)) &&
-        !isPublicOrCredentialLifecyclePath(r.pathTemplate),
+        !r.pathTemplate.startsWith(`${self}/`),
     )
   const rank = (a: RouteGuardIRRecord, b: RouteGuardIRRecord): number =>
     segmentsOf(a.pathTemplate).length - segmentsOf(b.pathTemplate).length ||
@@ -158,7 +115,7 @@ export function authFamily<E extends AuthEntry>(
     open.set(e, tier === 'public')
   }
   for (const [e, isOpen] of open) {
-    if (!isOpen || !e.mutation || isPublicOrCredentialLifecyclePath(e.rec.pathTemplate)) continue
+    if (!isOpen || !e.mutation) continue
     const sibs = [...open].filter(
       ([s]) => s !== e && s.mutation && s.rec.framework === e.rec.framework,
     )

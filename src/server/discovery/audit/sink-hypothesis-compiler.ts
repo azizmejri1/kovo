@@ -528,11 +528,8 @@ function entryTier(
       ...cg.lookupCallEvidence(s.c),
     )
   }
-  // A first-hop principal helper that denies on its own (`const { user } = await getSession(c)` throwing / 401).
-  if (
-    e.reached.some(r => r.depth === 1 && sei.isIdentityCallName(r.name) && sei.bodyDenies(r.node))
-  )
-    ev.push({ kind: 'identity_gate' })
+  // A first-hop callee that denies on its own (`const { user } = await getSession(c)` throwing / 401): structural only.
+  if (sei.firstHopDenies(e.reached)) ev.push({ kind: 'identity_gate' })
   for (const r of e.reached.filter(x => x.depth <= 1)) {
     const visit = (n: ts.Node): void => {
       if (ts.isBinaryExpression(n) && EQ_OPS.has(n.operatorToken.kind))

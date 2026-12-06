@@ -6,7 +6,6 @@
  *   - `renderModuleFocusLeads`: the bounded focus block a module hunter's kickoff carries.
  *   - `MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE`: the CWE-306 `hyp/authentication/*` hunter rule (one Mode D script).
  */
-import { isPublicOrCredentialLifecyclePath } from '../discovery/audit/sink-auth-family.ts'
 import { SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX } from '../run-safety-budgets.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
 import { graphqlOpTemplate, type AppKnowledgeIndex } from './app-knowledge-index.ts'
@@ -128,8 +127,7 @@ export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[
   for (const e of index.entries) {
     const method = e.method?.toUpperCase() ?? ''
     if (e.kind !== 'static_route' || !e.unguarded || !e.pathTemplate) continue
-    if (!REST_MUTATING_METHODS.has(method) || isPublicOrCredentialLifecyclePath(e.pathTemplate))
-      continue
+    if (!REST_MUTATING_METHODS.has(method)) continue
     const op = `${method} ${e.pathTemplate}`
     if (restMutations.has(op)) continue
     restMutations.add(op)
