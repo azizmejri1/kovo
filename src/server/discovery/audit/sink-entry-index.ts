@@ -9,6 +9,7 @@ import { isPassthroughMiddlewareFn } from '../route-ir/ts-extractors.ts'
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import { anchorRouteIrEntryFiles, repoRelSourcePath } from '../route-ir/walker.ts'
 import * as dao from './data-access-obligations.ts'
+import { staticEarlyBypass, strip } from './middleware-path-bypass.ts'
 import * as cg from './sink-callgraph-binder.ts'
 
 export interface SinkEntryIndex {
@@ -103,25 +104,12 @@ const DATA_KEYWORDS: ReadonlySet<ts.SyntaxKind> = new Set([
   ts.SyntaxKind.NoSubstitutionTemplateLiteral,
   ts.SyntaxKind.RegularExpressionLiteral,
 ])
+const IDENT_RE = /^[A-Za-z_$][\w$]*$/
 const isFnLike = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
   ts.isFunctionDeclaration(n) ||
   ts.isFunctionExpression(n) ||
   ts.isArrowFunction(n) ||
   ts.isMethodDeclaration(n)
-
-function strip(e: ts.Expression): ts.Expression {
-  let cur = e
-  // Each step moves to a strict sub-expression, so AST depth bounds the loop.
-  while (
-    ts.isParenthesizedExpression(cur) ||
-    ts.isAsExpression(cur) ||
-    ts.isSatisfiesExpression(cur) ||
-    ts.isNonNullExpression(cur) ||
-    ts.isTypeAssertionExpression(cur)
-  )
-    cur = cur.expression
-  return cur
-}
 
 /** Pure data: literals, and arrays / objects whose every leaf is a literal (a value that can never run a request). */
 function isDataLiteral(e: ts.Expression): boolean {
@@ -440,12 +428,31 @@ function passthroughFn(
 
 /** A middleware identifier resolving (binder resolver) to a passthrough function, or to a factory returning one. */
 function resolvedPassthrough(g: cg.SinkCallGraph, file: string, label: string): boolean {
-  if (!/^[A-Za-z_$][\w$]*$/.test(label) || !g.sourceFile(file)) return false
+  if (!IDENT_RE.test(label) || !g.sourceFile(file)) return false
   const fn = functionRef(g, file, label)
   if (!fn) return false
   if (passthroughFn(g, fn.file, fn.node, label)) return true
   const inner = returnedHandler(g, fn)
   return inner !== undefined && passthroughFn(g, inner.file, inner.node, label)
+}
+
+/** First function starting on `line` of `file` that satisfies `pred`. */
+function inlineFnAt(
+  g: cg.SinkCallGraph,
+  file: string,
+  line: number,
+  pred: (fn: ts.FunctionLikeDeclaration) => boolean,
+): ts.FunctionLikeDeclaration | undefined {
+  const sf = g.sourceFile(file)
+  let hit: ts.FunctionLikeDeclaration | undefined
+  const visit = (n: ts.Node): void => {
+    if (hit) return
+    const at = sf!.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
+    if (at === line && isFnLike(n) && pred(n)) hit = n
+    else if (at <= line) ts.forEachChild(n, visit)
+  }
+  if (sf) visit(sf)
+  return hit
 }
 
 /** The inline middleware the route IR marked `inlinePassthrough` at `line`, re-verified with its first hop. */
@@ -455,17 +462,33 @@ function inlinePassthroughAt(
   line: number,
   label: string,
 ): boolean {
-  const sf = g.sourceFile(file)
-  let hit: ts.FunctionLikeDeclaration | undefined
-  const visit = (n: ts.Node): void => {
-    if (hit) return
-    const at = sf!.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
-    if (at === line && isFnLike(n) && isPassthroughMiddlewareFn(n)) hit = n
-    else if (at <= line) ts.forEachChild(n, visit)
-  }
-  if (sf) visit(sf)
+  const hit = inlineFnAt(g, file, line, isPassthroughMiddlewareFn)
   // Fail-closed: an inline function the index cannot re-locate stays an identity guard.
   return hit !== undefined && !firstHopDenies(g.reach(file, hit, label))
+}
+
+/** Module-level `const` initializer resolver of `file` (same file, else its relative import). */
+const regexConst =
+  (g: cg.SinkCallGraph, file: string) =>
+  (name: string): ts.Expression | undefined =>
+    constInit(g, file, name)?.init
+
+/** A chain label (identifier or `inline@L<n>` origin) whose middleware statically bypasses `template`. */
+function pathBypassed(
+  g: cg.SinkCallGraph,
+  file: string,
+  label: string,
+  line: number | undefined,
+  template: string,
+): boolean {
+  if (line !== undefined && label.startsWith('inline@L'))
+    return (
+      inlineFnAt(g, file, line, fn => staticEarlyBypass(fn, template, regexConst(g, file))) !==
+      undefined
+    )
+  if (!IDENT_RE.test(label) || !g.sourceFile(file)) return false
+  const fn = functionRef(g, file, label)
+  return fn !== undefined && staticEarlyBypass(fn.node, template, regexConst(g, fn.file))
 }
 
 /**
@@ -475,7 +498,9 @@ function inlinePassthroughAt(
  *     upload or built-in plumbing package (`hono/csrf`, `hono/cors`, `helmet`, `multer`, ...);
  *  3. AST-verified passthrough middleware: an inline function the route IR marked `inlinePassthrough`, or an identifier
  *     resolving to a function (or `createMiddleware(fn)` / factory) that calls `next()`, never throws, has no `401` /
- *     `403` literal, and has no depth-1 callee whose body throws or carries a `401` / `403` literal.
+ *     `403` literal, and has no depth-1 callee whose body throws or carries a `401` / `403` literal;
+ *  4. a middleware whose leading `if (<static path test>) return next()` provably bypasses `rec.pathTemplate`
+ *     ({@link staticEarlyBypass}: `NON_PAGE_RE.test(c.req.path)` / `path.startsWith('/api/')`).
  * A local middleware that denies on its own (a hand-rolled CSRF check returning `403`) stays a guard.
  * Fail-closed: an unresolved external middleware matching none of these stays an identity guard. A label repeated in
  * the chain is non-identity only when EVERY occurrence is.
@@ -494,7 +519,8 @@ export function nonIdentityGuardLabels(
       data.has(label) ||
       (o?.inlinePassthrough === true && inlinePassthroughAt(g, file, o.line, label)) ||
       plumbingLabel(g, file, label) ||
-      resolvedPassthrough(g, file, label)
+      resolvedPassthrough(g, file, label) ||
+      pathBypassed(g, file, label, o?.line, rec.pathTemplate)
     verdict.set(label, (verdict.get(label) ?? true) && ok)
   })
   return new Set([...verdict].filter(([, ok]) => ok).map(([label]) => label))
