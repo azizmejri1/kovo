@@ -7,6 +7,7 @@ import { evaluateBrowserScopeRequest } from '../../core/scope/policy.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
 import type {
   AssetOriginScope,
+  BrowserHarvestMode,
   BrowserRequestClassification,
   BrowserSessionBundle,
 } from './scoped-browser-types.ts'
@@ -277,15 +278,8 @@ export function isReadOnlyGraphqlOperation(body: string | null | undefined): boo
   }
 }
 
-/** True when a JSON-RPC style POST names a read-only method and carries no mutating verb. */
-export function isReadOnlyRpcOperation(body: string | null | undefined): boolean {
-  if (!body || !body.trim()) return false
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(body)
-  } catch {
-    return false
-  }
+/** One JSON-RPC envelope names a read-only method and carries no mutating verb. */
+function isReadOnlyRpcEnvelope(parsed: unknown): boolean {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
   const record = parsed as Record<string, unknown>
   const method = typeof record.method === 'string' ? record.method : ''
@@ -296,6 +290,129 @@ export function isReadOnlyRpcOperation(body: string | null | undefined): boolean
   if (!readOnlyRpcSegmentRe.test(lastSegment) && !readOnlyRpcSegmentRe.test(method)) return false
   if (record.mutation !== undefined || record.subscription !== undefined) return false
   return true
+}
+
+/**
+ * True when a JSON-RPC style POST (single envelope or a bounded batch array) names only read-only methods. Arrays
+ * that are not JSON-RPC batches (e.g. framework server-action argument lists) are never read-only here; the
+ * `safe_interactive` harvest mode admits them through {@link classifyBrowserHttpRequest} instead.
+ */
+export function isReadOnlyRpcOperation(body: string | null | undefined): boolean {
+  if (!body || !body.trim()) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return false
+  }
+  if (Array.isArray(parsed)) {
+    // kovo-cap: physical:RPC_BATCH_CLASSIFY_GUARD (bounded JSON-RPC batch envelope count)
+    return parsed.length > 0 && parsed.length <= 10 && parsed.every(isReadOnlyRpcEnvelope)
+  }
+  return isReadOnlyRpcEnvelope(parsed)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session-destructive guard (`safe_interactive` harvest mode)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Operations that end or irreversibly alter the test account's session (logout, account/org teardown, credential
+ * or MFA reset, plan cancellation, ownership transfer). Split into narrow families so no single pattern mixes
+ * vocabulary; {@link isSessionDestructiveText} is the one predicate every caller uses.
+ */
+export const SESSION_DESTRUCTIVE_PATTERNS: readonly RegExp[] = [
+  /log.?out|sign.?out/i,
+  /(?:delete|deactivate|close|destroy).?(?:account|org|team|workspace)/i,
+  /change.?password|reset.?(?:password|mfa|2fa|totp)|revoke.?all/i,
+  /cancel.?(?:subscription|plan)/i,
+  /transfer.?ownership/i,
+]
+
+/** True when free text (URL path, operation name, control label) names a session-destructive operation. */
+export function isSessionDestructiveText(text: string | null | undefined): boolean {
+  if (!text) return false
+  return SESSION_DESTRUCTIVE_PATTERNS.some(re => re.test(text))
+}
+
+function headerValue(
+  headers: Record<string, string> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined
+  for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === name) return v
+  return undefined
+}
+
+/** Operation names carried in a body (GraphQL `operationName` + root mutation fields, JSON-RPC `method`). */
+function bodyOperationNames(body: string | null | undefined): string[] {
+  if (!body || !body.trim()) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return []
+  }
+  const names: string[] = []
+  const envelopes = Array.isArray(parsed) ? parsed : [parsed]
+  for (const envelope of envelopes) {
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) continue
+    const record = envelope as Record<string, unknown>
+    for (const key of ['operationName', 'method']) {
+      const value = record[key]
+      if (typeof value === 'string') names.push(value)
+    }
+    if (typeof record.query === 'string') {
+      const root = /\bmutation\b[^{]*\{\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(
+        stripGraphqlLiterals(record.query),
+      )
+      if (root?.[1]) names.push(root[1])
+    }
+  }
+  return names
+}
+
+/**
+ * Hard-abort reason for a `safe_interactive` request: every `DELETE`, and any request whose path, query, or
+ * operation name is session-destructive. `null` = not destructive.
+ */
+export function harvestDestructiveReason(input: {
+  method: string
+  url: URL
+  body?: string | null
+}): string | null {
+  if (input.method.toUpperCase() === 'DELETE') return 'harvest_delete_blocked'
+  let pathAndQuery = `${input.url.pathname}${input.url.search}`
+  try {
+    pathAndQuery = decodeURIComponent(pathAndQuery)
+  } catch {
+    /* keep raw */
+  }
+  if (isSessionDestructiveText(pathAndQuery)) return 'harvest_session_destructive'
+  if (bodyOperationNames(input.body).some(isSessionDestructiveText))
+    return 'harvest_session_destructive'
+  return null
+}
+
+/** Framework RPC POST shapes: server actions (`Next-Action` header), tRPC procedures, GraphQL endpoints. */
+export function isFrameworkRpcPost(input: {
+  method: string
+  url: URL
+  headers?: Record<string, string>
+}): boolean {
+  if (input.method.toUpperCase() !== 'POST') return false
+  if (headerValue(input.headers, 'next-action')) return true
+  if (headerValue(input.headers, 'x-trpc-source')) return true
+  const path = input.url.pathname.toLowerCase()
+  return /(?:^|\/)trpc(?:\/|$)/.test(path) || /(?:^|\/)graphql(?:\/|$)/.test(path)
+}
+
+/** `safe_interactive` only applies at Tier >= 2; lower tiers always degrade to `read_only`. */
+export function effectiveHarvestMode(
+  mode: BrowserHarvestMode | undefined,
+  tier: number,
+): BrowserHarvestMode {
+  return mode === 'safe_interactive' && tier >= 2 ? 'safe_interactive' : 'read_only'
 }
 
 /**
@@ -312,6 +429,10 @@ export function classifyBrowserHttpRequest(input: {
   assetScope?: AssetOriginScope
   /** v6 three-tier scope: when present, the single `scope-policy` classifier is authoritative. Required key: callers must state `undefined` explicitly to use the legacy classifier. */
   scopePolicy: ScopePolicy | undefined
+  /** Request headers (framework RPC detection in `safe_interactive`). */
+  headers?: Record<string, string>
+  /** Browser harvest mode; `safe_interactive` (Tier >= 2) admits benign writes and hard-aborts destructive ones. */
+  harvestMode?: BrowserHarvestMode
 }): BrowserRequestClassification {
   const method = input.method.toUpperCase()
   let parsed: URL
@@ -323,6 +444,14 @@ export function classifyBrowserHttpRequest(input: {
       assetHydration: false,
       readOnlyGraphql: false,
       reason: 'malformed_url',
+    }
+  }
+  const harvestMode = effectiveHarvestMode(input.harvestMode, input.tier)
+  if (harvestMode === 'safe_interactive') {
+    // Deny-only tightening: evaluated before (and never widening) the scope-policy decision.
+    const destructive = harvestDestructiveReason({ method, url: parsed, body: input.body ?? null })
+    if (destructive) {
+      return { allowed: false, assetHydration: false, readOnlyGraphql: false, reason: destructive }
     }
   }
   if (input.scopePolicy) {
@@ -388,6 +517,9 @@ export function classifyBrowserHttpRequest(input: {
       return { allowed: true, assetHydration: false, readOnlyGraphql: false, reason: null }
     return { allowed: false, assetHydration: false, readOnlyGraphql: false, reason: 'tier_too_low' }
   }
+  // `safe_interactive`: benign create/draft PUT/PATCH at Tier 2 (destructive shapes were aborted above).
+  if (harvestMode === 'safe_interactive' && (method === 'PUT' || method === 'PATCH'))
+    return { allowed: true, assetHydration: false, readOnlyGraphql: false, reason: null }
   if (input.tier >= 3)
     return { allowed: true, assetHydration: false, readOnlyGraphql: false, reason: null }
   return { allowed: false, assetHydration: false, readOnlyGraphql: false, reason: 'tier_too_low' }

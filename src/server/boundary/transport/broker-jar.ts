@@ -107,15 +107,34 @@ export interface ResolvedJarKey {
   session: string | undefined
   assignmentKey: string
   jarKey: string
+  /** True when the jar is the run-scoped baseline persona jar shared across assignments of one run. */
+  runScoped: boolean
+}
+
+/** Assignment-key suffix of the run-scoped baseline persona jar. */
+export const RUN_SCOPED_PERSONA_JAR = 'persona_base'
+
+/**
+ * Optional structural isolation marker: `'isolated'` keeps a baseline persona request on its own
+ * assignment-siloed jar (verification / ephemeral clones). Verification group roles
+ * (`setup` / `control` / `probe` / `cleanup`) and explicit `session` labels are always isolated.
+ */
+export interface JarIsolationScope {
+  jarIsolation?: 'isolated' | 'run_scoped'
 }
 
 /**
  * Single authoritative jar-key resolver shared by HTTP session jars and `sessionCookiesForBrowser()`.
  * Always consults both `req.runId` and `grant?.scopePolicy?.runId` (or `req.scopePolicy?.runId`)
  * so the browser mirror and HTTP transport never disagree.
+ *
+ * Baseline persona jars (persona set, default group role, no session label, not explicitly isolated) are
+ * promoted to the run-scoped key `${runId}\0persona_base`, so CSRF tokens and rotated cookies harvested in
+ * one assignment (Phase-0 `threat_model`) stay live for later assignments (`investigation`, `-repl-*`) of
+ * the SAME run. Different runs never share a jar.
  */
 export function resolveJarKey(
-  req: JarKeyScope,
+  req: JarKeyScope & JarIsolationScope,
   grant?: Pick<Grant, 'scopePolicy'>,
 ): ResolvedJarKey {
   const runId = normalizeRunKey(req.runId ?? grant?.scopePolicy?.runId ?? req.scopePolicy?.runId)
@@ -123,9 +142,16 @@ export function resolveJarKey(
   const role = req.sessionGroupRole ?? 'default'
   const persona = req.persona ?? req.personaHandle
   const session = req.session
-  const assignmentKey = `${runId}\0${assignmentId}`
+  const runScoped =
+    persona !== undefined &&
+    role === 'default' &&
+    session === undefined &&
+    req.jarIsolation !== 'isolated'
+  const assignmentKey = runScoped
+    ? `${runId}\0${RUN_SCOPED_PERSONA_JAR}`
+    : `${runId}\0${assignmentId}`
   const jarKey = sessionJarKey(assignmentKey, role, persona, session)
-  return { runId, assignmentId, role, persona, session, assignmentKey, jarKey }
+  return { runId, assignmentId, role, persona, session, assignmentKey, jarKey, runScoped }
 }
 
 export function normalizeCookiePath(rawPath: string | undefined, requestPathname: string): string {
@@ -296,6 +322,14 @@ export function jarCookieSupersedesVault(
 
 /** Cookie-jar layer of `RequestBroker`. */
 export abstract class BrokerJarBase extends BrokerRecordingBase {
+  /** Observability: hits on a run-scoped baseline persona jar from an assignment other than its creator. */
+  private runScopedJarHitCount = 0
+
+  /** Run-scoped baseline persona jar reuses across assignments (Phase-0 -> Execution handoff). */
+  get runScopedJarHits(): number {
+    return this.runScopedJarHitCount
+  }
+
   private deleteSessionJar(jarKey: string): void {
     const jar = this.sessionJars.get(jarKey)
     if (!jar) return
@@ -415,13 +449,22 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     const { runId, assignmentId, role, persona, assignmentKey, jarKey } = resolved
     // A jar exists only for requests that carry or need session state. Creating one eagerly for
     // every persona read would evict the CSRF/setup jars the probe families rely on.
-    if (req.session === undefined && (persona === undefined || req.csrfBind === undefined))
-      return undefined
+    // A run-scoped baseline persona jar, once created, serves every later assignment of the run (even plain persona
+    // reads), so cookies / CSRF tokens harvested earlier stay live. It is created by CSRF-bound requests or by
+    // requests that explicitly opt into run-scoped harvesting (`jarIsolation: 'run_scoped'`).
+    const existing = this.sessionJars.get(jarKey)
+    const createsJar =
+      req.session !== undefined ||
+      (persona !== undefined &&
+        (req.csrfBind !== undefined ||
+          (resolved.runScoped && (req as JarIsolationScope).jarIsolation === 'run_scoped')))
+    if (!createsJar && !(resolved.runScoped && existing)) return undefined
     const latestForRun = this.latestScopeRevisionByRun.get(runId) ?? 0
     const effectiveRevision = Math.max(latestForRun, req.scopeRevision ?? grant.scopeRevision ?? 0)
 
-    const existing = this.sessionJars.get(jarKey)
     if (existing) {
+      if (resolved.runScoped && existing.assignmentId !== assignmentId)
+        this.runScopedJarHitCount += 1
       existing.lastUsedAt = Date.now()
       // Refresh LRU order
       this.sessionJars.delete(jarKey)

@@ -9,6 +9,17 @@ import type { BrowserSessionBundle } from './scoped-browser-types.ts'
 
 export const BROWSER_HTTPONLY_COOKIE_PLACEHOLDER_PREFIX = 'kovo_ph_ck_'
 export const BROWSER_AUTH_HEADER_PLACEHOLDER_PREFIX = 'kovo_ph_auth_'
+export const BROWSER_CUSTOM_HEADER_PLACEHOLDER_PREFIX = 'kovo_ph_hdr_'
+/** Common marker of every host placeholder above (never forwarded verbatim to a target). */
+export const BROWSER_PLACEHOLDER_MARKER = 'kovo_ph_'
+
+/** Header names the browser owns or the broker injects; never hydrated from a persona bundle. */
+const NON_HYDRATABLE_HEADER_RE =
+  /^(?:authorization|proxy-authorization|cookie|host|content-length|content-type|transfer-encoding|connection|upgrade|te|trailer|keep-alive|accept-encoding|origin|referer|sec-.*)$/i
+/** Credential-bearing custom header names: hydrated only as origin-scoped opaque placeholders. */
+const CREDENTIAL_HEADER_NAME_RE =
+  /api[-_]?key|token|secret|signature|password|passwd|credential|auth/i
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/
 
 const AUTH_SCHEME_RE = /^([A-Za-z][A-Za-z0-9_-]{0,31})\s+(.+)$/
 
@@ -50,7 +61,15 @@ interface AuthPlaceholderEntry {
  * loopback proxy for allowlisted origins. Client-readable SPA tokens (`localStorage`,
  * `sessionStorage`, and non-HttpOnly SDK cookies) are preserved untouched.
  */
+interface CustomHeaderPlaceholderEntry {
+  headerName: string
+  realValue: string
+  allowedOrigins: Set<string>
+}
+
 export class BrowserWirePlaceholderVault {
+  private readonly customByPlaceholder = new Map<string, CustomHeaderPlaceholderEntry>()
+  private readonly customPlaceholderIndex = new Map<string, string>()
   private readonly cookiesByPlaceholder = new Map<string, CookiePlaceholderEntry>()
   private readonly cookiePlaceholderIndex = new Map<string, string>()
   private readonly authByToken = new Map<string, AuthPlaceholderEntry>()
@@ -147,11 +166,45 @@ export class BrowserWirePlaceholderVault {
 
     const placeholderHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(bundle.headers ?? {})) {
-      if (k.toLowerCase() === 'authorization' && v.trim()) {
+      const lower = k.toLowerCase()
+      const value = v.trim()
+      if (!value || /[\r\n\0]/.test(value)) continue
+      if (lower === 'authorization') {
         placeholderHeaders.authorization = this.registerAuthorizationHeader(v, allowlistArray)
+      } else if (HEADER_NAME_RE.test(k) && !NON_HYDRATABLE_HEADER_RE.test(k)) {
+        // Tenant / persona context headers (`x-team-id`, `x-org-id`, ...) ride in plain; credential-bearing
+        // custom headers (`x-api-key`, ...) only as opaque placeholders swapped on allowlisted origins.
+        placeholderHeaders[lower] = CREDENTIAL_HEADER_NAME_RE.test(lower)
+          ? this.registerCustomHeader(lower, value, allowlistArray)
+          : value
       }
     }
     return { cookies, placeholderHeaders }
+  }
+
+  /** Mint an origin-scoped opaque placeholder for a credential-bearing custom header value. */
+  registerCustomHeader(
+    headerName: string,
+    realValue: string,
+    allowedOrigins: readonly string[],
+  ): string {
+    const normalized = normalizeAllowedOrigins(allowedOrigins)
+    const name = headerName.toLowerCase()
+    const indexKey = `${name}\0${realValue}`
+    const existing = this.customPlaceholderIndex.get(indexKey)
+    const existingEntry = existing ? this.customByPlaceholder.get(existing) : undefined
+    if (existing && existingEntry) {
+      for (const origin of normalized) existingEntry.allowedOrigins.add(origin)
+      return existing
+    }
+    const placeholder = `${BROWSER_CUSTOM_HEADER_PLACEHOLDER_PREFIX}${randomBytes(16).toString('hex')}`
+    this.customByPlaceholder.set(placeholder, {
+      headerName: name,
+      realValue,
+      allowedOrigins: normalized,
+    })
+    this.customPlaceholderIndex.set(indexKey, placeholder)
+    return placeholder
   }
 
   /**
@@ -224,6 +277,23 @@ export class BrowserWirePlaceholderVault {
         continue
       }
 
+      const custom = this.customByPlaceholder.get(rawValue.trim())
+      if (custom) {
+        if (
+          grantAllowed &&
+          custom.headerName === lower &&
+          custom.allowedOrigins.has(targetOrigin)
+        ) {
+          out[rawKey] = custom.realValue
+        }
+        // Off-origin or mismatched header name: strip fail-closed.
+        continue
+      }
+      if (rawValue.includes(BROWSER_CUSTOM_HEADER_PLACEHOLDER_PREFIX)) {
+        // Unknown, stale, or embedded custom placeholder: strip fail-closed.
+        continue
+      }
+
       // Never substitute placeholders into arbitrary non-credential headers; strip if off-origin.
       let safeValue = rawValue
       if (safeValue.includes(BROWSER_HTTPONLY_COOKIE_PLACEHOLDER_PREFIX)) {
@@ -254,12 +324,15 @@ export class BrowserWirePlaceholderVault {
   hasPlaceholder(token: string): boolean {
     const trimmed = token.trim()
     if (this.cookiesByPlaceholder.has(trimmed)) return true
+    if (this.customByPlaceholder.has(trimmed)) return true
     const schemeMatch = AUTH_SCHEME_RE.exec(trimmed)
     const candidate = schemeMatch ? schemeMatch[2]!.trim() : trimmed
     return this.authByToken.has(candidate)
   }
 
   clear(): void {
+    this.customByPlaceholder.clear()
+    this.customPlaceholderIndex.clear()
     this.cookiesByPlaceholder.clear()
     this.cookiePlaceholderIndex.clear()
     this.authByToken.clear()

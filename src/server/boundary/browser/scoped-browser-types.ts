@@ -4,6 +4,20 @@ import type { SecondOrderStore } from '../transport/canary-broker.ts'
 import type { NamedSecret } from '../../redact.ts'
 import type { BrowserSeedCookie } from './scoped-browser.ts'
 import type { BrowserWebSocketRecord } from './scoped-browser-context-capture.ts'
+import type { WireTapCapturedFrame, WireTapJsChunk } from './wire-tap.ts'
+
+/** Structural wire frame forwarded by the WireTap capture sink (redacted, bounded). */
+export type BrowserCapturedFrame = WireTapCapturedFrame
+/** Same-grant script chunk forwarded by the WireTap chunk sink (redacted, bounded). */
+export type BrowserJsChunk = WireTapJsChunk
+
+/**
+ * Browser harvest mode. `read_only` (default) never submits forms and only sends read operations below Tier 2;
+ * `safe_interactive` (Tier >= 2) additionally exercises navigation/modals plus bounded benign form submits and
+ * permits same-origin framework RPC / create POST/PUT/PATCH, while hard-aborting every DELETE and any
+ * session-destructive operation (logout, account teardown, credential reset, ...).
+ */
+export type BrowserHarvestMode = 'read_only' | 'safe_interactive'
 
 export interface BrowserSameSiteFetchRequest {
   origin: string
@@ -39,6 +53,10 @@ export interface BrowserInteractiveTraversalSummary {
   visitedUrls: string[]
   /** Non-destructive interactions only; forms/submits are never exercised in read-only mode. */
   readOnlyMode: boolean
+  /** Benign deterministic form submits performed (only in `safe_interactive` mode). */
+  formsSubmitted?: number
+  /** Effective harvest mode of this traversal. */
+  harvestMode?: BrowserHarvestMode
 }
 
 export type BrowserInteractiveAction =
@@ -99,9 +117,15 @@ export interface BrowserVisitRequest {
   /** Per-visit passive asset hydration origins (merged with ScopedBrowserOptions.assetOrigins). */
   assetOrigins?: readonly string[]
   /** Interactive non-destructive traversal after load (tabs, drawers, pagination, filters, modals). */
-  interactiveTraversal?: boolean | { maxClicks?: number }
+  interactiveTraversal?: boolean | { maxClicks?: number; maxFormSubmits?: number }
   /** Defaults to true: never click form submits or destructive controls. */
   readOnlyMode?: boolean
+  /** Defaults to `read_only`; `safe_interactive` is honored at Tier >= 2 only (pooled visits). */
+  harvestMode?: BrowserHarvestMode
+  /** Structural sink for captured operation-bearing wire frames (request body/headers + response body). */
+  onCapturedFrame?: (frame: BrowserCapturedFrame) => void
+  /** Structural sink for same-grant script chunks (route/action discovery). */
+  onJsChunk?: (chunk: BrowserJsChunk) => void
   /** Replace fixed settle sleeps with network-idle + DOM-stability waits. Defaults to true when pooled. */
   waitForNetworkIdle?: boolean
   onExchange?: (exchange: BrokerExchangeResult) => string | void

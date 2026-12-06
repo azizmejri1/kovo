@@ -1,0 +1,410 @@
+/**
+ * C24 W0-B: stratified multi-persona browser harvest (Autorize-style pairing input).
+ *
+ * Drives a {@link ScopedBrowser}-shaped `visitPages` port through one {@link SpaStateExplorer}:
+ *   1. `primary` personas (owner / admin): full novelty-driven crawl seeded with static router paths, in
+ *      `safe_interactive` harvest mode at Tier >= 2 (navigation, tabs, modals, bounded benign form submits;
+ *      DELETE and session-destructive operations are hard-aborted by the WireTap);
+ *   2. every other persona (`peer_tenant`, `low_priv`, `anonymous`): read-only context bootstrap over the seed
+ *      paths plus the states the primary pass reached, so the shared {@link PairedAccessLedger} can pair the
+ *      same routes across identities. Bootstrap passes never expand links and never submit forms.
+ *
+ * Captured wire frames and JS chunks are forwarded through structural callback ports; this module never imports
+ * the engine layer. Counters are emitted as `autorize.harvest.*` names through `onCounter`.
+ */
+import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
+import type { Grant } from '../../boundary/transport/broker.ts'
+import type {
+  BrowserCapturedFrame,
+  BrowserHarvestMode,
+  BrowserJsChunk,
+  BrowserVisitRequest,
+  BrowserVisitResult,
+} from '../../boundary/browser/scoped-browser-types.ts'
+import type { OperationLedgerRow } from '../../core/discovery/operation-ledger-types.ts'
+import { SpaStateExplorer } from './spa-state-explorer.ts'
+import type { ExplorerItem } from './spa-state-explorer.ts'
+
+export const AUTORIZE_HARVEST_COUNTERS = {
+  personasCrawled: 'autorize.harvest.personas_crawled',
+  ownerStatesVisited: 'autorize.harvest.owner_states_visited',
+  bootstrapStatesVisited: 'autorize.harvest.bootstrap_states_visited',
+  wireFramesCaptured: 'autorize.harvest.wire_frames_captured',
+  jsChunksCaptured: 'autorize.harvest.js_chunks_captured',
+  formsSubmitted: 'autorize.harvest.forms_submitted',
+  visitFailures: 'autorize.harvest.visit_failures',
+} as const
+
+export type AutorizeHarvestCounter =
+  (typeof AUTORIZE_HARVEST_COUNTERS)[keyof typeof AUTORIZE_HARVEST_COUNTERS]
+
+export type AutorizePersonaStratum = 'primary' | 'peer_tenant' | 'low_priv' | 'anonymous'
+
+export interface AutorizeHarvestPersona {
+  /** Persona handle; `undefined` only for the `anonymous` stratum. */
+  readonly persona: string | undefined
+  readonly stratum: AutorizePersonaStratum
+}
+
+export interface AutorizeHarvestContext {
+  readonly persona: string | undefined
+  readonly stratum: AutorizePersonaStratum
+}
+
+/** Structural ports (no engine imports): the browser, the run ledger, and the capture / telemetry sinks. */
+export interface AutorizeHarvestPorts {
+  visitPages(
+    requests: readonly BrowserVisitRequest[],
+    grant: Grant,
+    signal: AbortSignal,
+  ): Promise<BrowserVisitResult[]>
+  /** Run OperationLedger rows (novelty signal for the explorer). */
+  readonly ledgerRows?: () => readonly OperationLedgerRow[]
+  readonly onCounter?: (name: AutorizeHarvestCounter, delta: number) => void
+  readonly onCapturedFrame?: (frame: BrowserCapturedFrame, ctx: AutorizeHarvestContext) => void
+  readonly onJsChunk?: (chunk: BrowserJsChunk, ctx: AutorizeHarvestContext) => void
+}
+
+export interface AutorizeHarvestOptions {
+  readonly origin: string
+  readonly runId: string
+  readonly assignmentId?: string
+  readonly grant: Grant
+  readonly personas: readonly AutorizeHarvestPersona[]
+  /** Static App Router pages / JS router paths seeded at depth 0 (beyond `/`). */
+  readonly seedPaths?: readonly string[]
+  readonly maxDepth?: number
+  /** Navigation budgets (physical request guards) per primary persona / per bootstrap persona. */
+  readonly pageBudget?: { readonly primary?: number; readonly bootstrap?: number }
+  readonly maxClicks?: number
+  readonly maxFormSubmits?: number
+  readonly assetOrigins?: readonly string[]
+  /** Same-origin path sanitizer (defaults to a strict same-origin, non-static-asset filter). */
+  readonly clean?: (raw: string) => string | null
+  readonly signal: AbortSignal
+}
+
+export interface AutorizePersonaSummary {
+  readonly persona: string | undefined
+  readonly stratum: AutorizePersonaStratum
+  readonly harvestMode: BrowserHarvestMode
+  readonly statesVisited: number
+  readonly visitedPaths: readonly string[]
+  readonly framesCaptured: number
+  readonly formsSubmitted: number
+  readonly stoppedReason: AutorizeStopReason
+}
+
+export type AutorizeStopReason =
+  | 'exhausted'
+  | 'budget'
+  | 'aborted'
+  | 'denied'
+  | 'circuit_open'
+  | 'scope_revoked'
+  | 'browser_unavailable'
+
+export interface AutorizeHarvestResult {
+  readonly personas: readonly AutorizePersonaSummary[]
+  readonly counters: Readonly<Record<AutorizeHarvestCounter, number>>
+  readonly statesExplored: number
+  readonly starvedPersonas: number
+  /** Paired-proof `role_restricted` access keys on the harvested origin. */
+  readonly roleRestrictedKeys: readonly string[]
+  readonly stoppedReason: AutorizeStopReason
+}
+
+// kovo-cap: physical:BROWSER_NAVIGATION_BUDGET — default navigations per primary / bootstrap persona pass.
+const primaryPagesDefault = 24
+const bootstrapPagesDefault = 8
+const defaultMaxDepth = 3
+
+const staticAssetExtensions = new Set([
+  'js',
+  'mjs',
+  'cjs',
+  'css',
+  'map',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'svg',
+  'ico',
+  'webp',
+  'avif',
+  'woff',
+  'woff2',
+  'ttf',
+  'otf',
+  'eot',
+  'mp4',
+  'webm',
+  'mp3',
+  'pdf',
+  'zip',
+  'wasm',
+])
+
+/** Strict same-origin path sanitizer: http(s) only, no static assets; returns `path?query#hash`. */
+export function sameOriginHarvestPath(raw: string, origin: string): string | null {
+  let url: URL
+  try {
+    url = new URL(raw, origin)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.origin !== new URL(origin).origin) return null
+  const lastSegment = url.pathname.split('/').pop() ?? ''
+  const dot = lastSegment.lastIndexOf('.')
+  if (dot > 0 && staticAssetExtensions.has(lastSegment.substring(dot + 1).toLowerCase()))
+    return null
+  if (/[\r\n\0]/.test(url.pathname) || url.pathname.startsWith('//')) return null
+  return `${url.pathname}${url.search}${url.hash}`
+}
+
+type PassOutcome = { summary: AutorizePersonaSummary; haltAll: boolean }
+
+class HarvestRun {
+  readonly counters = Object.fromEntries(
+    Object.values(AUTORIZE_HARVEST_COUNTERS).map(name => [name, 0]),
+  ) as Record<AutorizeHarvestCounter, number>
+  readonly explorer: SpaStateExplorer
+  readonly origin: string
+  readonly opts: AutorizeHarvestOptions
+  readonly ports: AutorizeHarvestPorts
+  private readonly clean: (raw: string) => string | null
+
+  constructor(opts: AutorizeHarvestOptions, ports: AutorizeHarvestPorts) {
+    this.opts = opts
+    this.ports = ports
+    this.origin = new URL(opts.origin).origin
+    const clean = opts.clean ?? ((raw: string) => sameOriginHarvestPath(raw, this.origin))
+    this.clean = clean
+    this.explorer = new SpaStateExplorer({
+      origin: this.origin,
+      maxDepth: opts.maxDepth ?? defaultMaxDepth,
+      clean,
+      ...(ports.ledgerRows ? { ledgerRows: ports.ledgerRows } : {}),
+    })
+  }
+
+  bump(name: AutorizeHarvestCounter, delta = 1): void {
+    if (delta <= 0) return
+    this.counters[name] += delta
+    try {
+      this.ports.onCounter?.(name, delta)
+    } catch {
+      /* telemetry sinks never break the harvest */
+    }
+  }
+
+  private visitRequest(
+    item: ExplorerItem,
+    who: AutorizeHarvestPersona,
+    harvestMode: BrowserHarvestMode,
+    tally: { frames: number },
+  ): BrowserVisitRequest {
+    const ctx: AutorizeHarvestContext = { persona: who.persona, stratum: who.stratum }
+    const { ports, opts } = this
+    const interactive = harvestMode === 'safe_interactive'
+    return {
+      origin: this.origin,
+      pathAndQuery: item.pathAndQuery,
+      ...(who.persona ? { persona: who.persona } : {}),
+      runId: opts.runId,
+      ...(opts.assignmentId ? { assignmentId: opts.assignmentId } : {}),
+      harvestMode,
+      readOnlyMode: !interactive,
+      interactiveTraversal: interactive
+        ? {
+            ...(opts.maxClicks !== undefined ? { maxClicks: opts.maxClicks } : {}),
+            ...(opts.maxFormSubmits !== undefined ? { maxFormSubmits: opts.maxFormSubmits } : {}),
+          }
+        : false,
+      ...(opts.assetOrigins ? { assetOrigins: opts.assetOrigins } : {}),
+      onCapturedFrame: frame => {
+        tally.frames += 1
+        this.bump(AUTORIZE_HARVEST_COUNTERS.wireFramesCaptured)
+        try {
+          ports.onCapturedFrame?.(frame, ctx)
+        } catch {
+          /* capture sinks never break the harvest */
+        }
+      },
+      onJsChunk: chunk => {
+        this.bump(AUTORIZE_HARVEST_COUNTERS.jsChunksCaptured)
+        try {
+          ports.onJsChunk?.(chunk, ctx)
+        } catch {
+          /* capture sinks never break the harvest */
+        }
+      },
+    }
+  }
+
+  /** Expand a novel primary state: links, GET form actions, and traversal URLs (the explorer adds the latter). */
+  private expand(item: ExplorerItem, visit: BrowserVisitResult): void {
+    if (item.depth >= (this.opts.maxDepth ?? defaultMaxDepth)) return
+    for (const link of visit.links) this.explorer.enqueue(link, item.depth + 1)
+    for (const form of visit.forms) {
+      if (form.method.toUpperCase() === 'GET' && form.action) {
+        this.explorer.enqueue(form.action, item.depth + 1)
+      }
+    }
+  }
+
+  async pass(
+    who: AutorizeHarvestPersona,
+    seeds: readonly string[],
+    primary: boolean,
+  ): Promise<PassOutcome> {
+    const { opts } = this
+    const harvestMode: BrowserHarvestMode =
+      primary && (opts.grant.tier ?? 1) >= 2 ? 'safe_interactive' : 'read_only'
+    const budget = Math.max(
+      0,
+      primary
+        ? (opts.pageBudget?.primary ?? primaryPagesDefault)
+        : (opts.pageBudget?.bootstrap ?? bootstrapPagesDefault),
+    )
+    this.explorer.beginPersona(who.persona, seeds)
+    const visitedPaths: string[] = []
+    const tally = { frames: 0 }
+    let formsSubmitted = 0
+    let stoppedReason: AutorizeStopReason = 'exhausted'
+    let haltAll = false
+    while (true) {
+      if (opts.signal.aborted) {
+        stoppedReason = 'aborted'
+        haltAll = true
+        break
+      }
+      if (!opts.grant.canRead(this.origin)) {
+        stoppedReason = 'scope_revoked'
+        haltAll = true
+        break
+      }
+      if (visitedPaths.length >= budget) {
+        stoppedReason = 'budget'
+        break
+      }
+      const item = this.explorer.next()
+      if (!item) break
+      let visit: BrowserVisitResult | undefined
+      try {
+        const visits = await this.ports.visitPages(
+          [this.visitRequest(item, who, harvestMode, tally)],
+          opts.grant,
+          opts.signal,
+        )
+        visit = visits[0]
+      } catch (err) {
+        this.bump(AUTORIZE_HARVEST_COUNTERS.visitFailures)
+        if (err instanceof BrokerCircuitOpen && err.scope !== 'route') {
+          stoppedReason = 'circuit_open'
+          haltAll = true
+          break
+        }
+        if (err instanceof BrokerDenied) {
+          stoppedReason = 'denied'
+          break
+        }
+        continue
+      }
+      if (!visit) {
+        stoppedReason = 'browser_unavailable'
+        haltAll = true
+        break
+      }
+      visitedPaths.push(item.pathAndQuery)
+      this.bump(
+        primary
+          ? AUTORIZE_HARVEST_COUNTERS.ownerStatesVisited
+          : AUTORIZE_HARVEST_COUNTERS.bootstrapStatesVisited,
+      )
+      const submitted = visit.interactiveTraversal?.formsSubmitted ?? 0
+      formsSubmitted += submitted
+      this.bump(AUTORIZE_HARVEST_COUNTERS.formsSubmitted, submitted)
+      const expand = this.explorer.observe(item, visit)
+      if (primary && expand) this.expand(item, visit)
+    }
+    if (visitedPaths.length > 0) this.bump(AUTORIZE_HARVEST_COUNTERS.personasCrawled)
+    return {
+      summary: {
+        persona: who.persona,
+        stratum: who.stratum,
+        harvestMode,
+        statesVisited: visitedPaths.length,
+        visitedPaths,
+        framesCaptured: tally.frames,
+        formsSubmitted,
+        stoppedReason,
+      },
+      haltAll,
+    }
+  }
+
+  cleanSeeds(raw: readonly string[]): string[] {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const candidate of raw) {
+      const clean = this.clean(candidate)
+      if (!clean || seen.has(clean)) continue
+      seen.add(clean)
+      out.push(clean)
+    }
+    return out
+  }
+}
+
+/**
+ * Run the stratified harvest: every `primary` persona first (full interactive harvest), then every other persona
+ * as a read-only bootstrap over the seed paths plus the primary-reached states.
+ */
+export async function runAutorizeHarvest(
+  opts: AutorizeHarvestOptions,
+  ports: AutorizeHarvestPorts,
+): Promise<AutorizeHarvestResult> {
+  const run = new HarvestRun(opts, ports)
+  const seeds = run.cleanSeeds(opts.seedPaths ?? [])
+  const primaries = opts.personas.filter(p => p.stratum === 'primary' && p.persona)
+  const bootstraps = opts.personas.filter(p => p.stratum !== 'primary')
+  const summaries: AutorizePersonaSummary[] = []
+  const reached: string[] = []
+  let stoppedReason: AutorizeStopReason = 'exhausted'
+  let halted = false
+
+  for (const who of primaries) {
+    const outcome = await run.pass(who, seeds, true)
+    summaries.push(outcome.summary)
+    reached.push(...outcome.summary.visitedPaths)
+    if (outcome.haltAll) {
+      stoppedReason = outcome.summary.stoppedReason
+      halted = true
+      break
+    }
+  }
+  if (!halted) {
+    const bootstrapSeeds = run.cleanSeeds([...seeds, ...reached])
+    for (const who of bootstraps) {
+      const outcome = await run.pass(who, bootstrapSeeds, false)
+      summaries.push(outcome.summary)
+      if (outcome.haltAll) {
+        stoppedReason = outcome.summary.stoppedReason
+        break
+      }
+    }
+  }
+
+  const explorerSummary = run.explorer.summary()
+  return {
+    personas: summaries,
+    counters: { ...run.counters },
+    statesExplored: explorerSummary.statesExplored,
+    starvedPersonas: explorerSummary.starvedPersonas,
+    roleRestrictedKeys: [...run.explorer.roleRestrictedKeys(run.origin)],
+    stoppedReason,
+  }
+}

@@ -113,12 +113,23 @@ export class SpaStateExplorer {
     this.opts = opts
   }
 
-  /** Reset the frontier to the origin root for the next persona pass. */
-  beginPersona(persona: string | undefined): void {
+  /**
+   * Reset the frontier for the next persona pass: the origin root first, then any `seedPaths` (static App Router
+   * pages / JS router paths) at depth 0, each through the same-origin sanitizer and de-duplicated.
+   */
+  beginPersona(persona: string | undefined, seedPaths: readonly string[] = []): void {
+    const queue: ExplorerItem[] = [{ pathAndQuery: '/', depth: 0 }]
+    const queued = new Set<string>(['/'])
+    for (const raw of seedPaths) {
+      const clean = this.opts.clean(raw)
+      if (!clean || queued.has(clean)) continue
+      queued.add(clean)
+      queue.push({ pathAndQuery: clean, depth: 0 })
+    }
     this.frontier = {
       persona,
       who: persona ?? ANONYMOUS,
-      queue: [{ pathAndQuery: '/', depth: 0 }],
+      queue,
       head: 0,
       visited: new Set(),
       routeAffordances: new Map(),

@@ -79,11 +79,15 @@ export async function hydrateContextSession(
   const prepared = wireVault
     ? wireVault.prepareSeedBundle(bundle, origin, allowedOrigins)
     : { cookies: filterCookiesForOrigin(bundle.cookies ?? [], origin), placeholderHeaders: {} }
-  if (context.setExtraHTTPHeaders && prepared.placeholderHeaders.authorization) {
+  // `Authorization` + non-`Authorization` persona headers (tenant context plain, credential custom headers as
+  // origin-scoped placeholders swapped by the wire vault / stripped by the WireTap before the broker).
+  const extraHeaders: Record<string, string> = {}
+  for (const [name, value] of Object.entries(prepared.placeholderHeaders)) {
+    extraHeaders[name === 'authorization' ? 'Authorization' : name] = value
+  }
+  if (context.setExtraHTTPHeaders && Object.keys(extraHeaders).length > 0) {
     try {
-      await context.setExtraHTTPHeaders({
-        Authorization: prepared.placeholderHeaders.authorization,
-      })
+      await context.setExtraHTTPHeaders(extraHeaders)
     } catch {
       // Best-effort placeholder header binding; never fail a visit if mock context refuses.
     }

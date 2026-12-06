@@ -29,6 +29,9 @@ import type { BrokerExchangeResult, Grant, RequestBroker } from '../transport/br
 import type {
   AssetOriginScope, BrowserSeedCookie, classifyBrowserHttpRequest, resolvePersonaForBrowserRequest,
 } from './scoped-browser.ts'
+import type { BrowserHarvestMode } from './scoped-browser-types.ts'
+import { isFrameworkRpcPost } from './scoped-browser-request-policy.ts'
+import { BROWSER_PLACEHOLDER_MARKER } from './scoped-browser-wire-vault.ts'
 import { alignSeedCookieDomain, toPlaywrightSeedCookie } from './session-seed.ts'
 
 /** Per-visit ceiling for captured XHR/fetch JSON bodies used by route-map/navigation discovery. */
@@ -40,6 +43,14 @@ const forbiddenBrowserForwardHeaders = /^(?:authorization|proxy-authorization|co
 const STATIC_RESOURCE_TYPES = new Set(['image', 'stylesheet', 'font', 'media', 'script', 'manifest', 'texttrack'])
 /** Read-only-gate denials a bundle-verified APQ hash may clear (never scope / origin / protocol denials). */
 const APQ_PASS_OVERRIDABLE_REASONS = new Set(['tier_too_low', 'readonly_environment'])
+/** Captured-frame ceilings (structural sink): per-frame request / response body chars and per-visit total. */
+const frameRequestBodyChars = 16_384
+const frameResponseBodyChars = 65_536
+const frameCharsPerVisit = 1_048_576
+/** Per-chunk ceiling for same-grant script bodies forwarded to the chunk sink. */
+const jsChunkChars = 524_288
+/** Textual response media types worth forwarding (JSON, RSC Flight `text/x-component`, HTML, plain text). */
+const capturableResponseMediaRe = /json|x-component|text\/|javascript|graphql/i
 const APQ_NOT_FOUND_BODY = JSON.stringify({ errors: [{ message: 'PersistedQueryNotFound', extensions: { code: 'PERSISTED_QUERY_NOT_FOUND' } }] })
 
 export interface WireTapRoute {
@@ -71,7 +82,37 @@ export interface WireTapRecord {
   bodyPreview?: string
 }
 
+/** Operation-bearing wire frame with request body + non-credential headers + bounded response body (redacted). */
+export interface WireTapCapturedFrame {
+  readonly method: string
+  readonly url: string
+  readonly origin: string
+  readonly resourceType: string
+  readonly persona: string | null
+  /** Non-credential request headers (lower-cased names), e.g. `next-action`, `x-trpc-source`, `rsc`, tenant ids. */
+  readonly requestHeaders: Readonly<Record<string, string>>
+  readonly requestBody: string | null
+  readonly requestBodyTruncated: boolean
+  readonly status: number
+  readonly mediaType: string
+  readonly responseBody: string | null
+  readonly responseBodyTruncated: boolean
+  /** Server action / tRPC / GraphQL POST shape. */
+  readonly frameworkRpc: boolean
+}
+
+/** Same-grant script chunk body (redacted, bounded) for route / action-id discovery. */
+export interface WireTapJsChunk {
+  readonly url: string
+  readonly origin: string
+  readonly status: number
+  readonly body: string
+  readonly truncated: boolean
+}
+
 export interface WireTapEvent {
+  /** Present when the site installed a capture sink and the request was operation-bearing. */
+  readonly frame?: WireTapCapturedFrame
   readonly url: URL
   /** Broker exchange; `null` when the broker failed / denied the request. */
   readonly exchange: BrokerExchangeResult | null
@@ -86,6 +127,8 @@ export interface WireTapBrokerScope {
   readonly runId?: string
   readonly assignmentId?: string
   readonly traceId?: string
+  /** `run_scoped`: baseline persona jar shared across assignments of the run (safe-interactive harvesting). */
+  readonly jarIsolation?: 'isolated' | 'run_scoped'
 }
 
 /** Everything one intercepted request needs from its call site, resolved at interception time. */
@@ -110,6 +153,14 @@ export interface WireTapSite {
   readonly readOnlyPrivileged?: { readonly primaryHref: string } | null
   /** Host bundle-verified read-only APQ hashes (`classifyApqTier1Negotiation` `pass`). */
   readonly apqVerifiedReadOnlyHashes?: ReadonlySet<string>
+  /** Harvest mode; `safe_interactive` admits benign writes (Tier >= 2) and hard-aborts destructive ones. */
+  readonly harvestMode?: BrowserHarvestMode
+  /** Structural capture sink for operation-bearing frames (request + response bodies). */
+  readonly onCapturedFrame?: (frame: WireTapCapturedFrame) => void
+  /** Structural sink for same-grant script chunks. */
+  readonly onJsChunk?: (chunk: WireTapJsChunk) => void
+  /** Shared per-visit capture budget for {@link WireTapSite.onCapturedFrame} bodies. */
+  readonly frameBudget?: { chars: number }
   readonly onDenied: (origin: string) => void
   readonly onRecord: (record: WireTapRecord, event: WireTapEvent) => void
 }
@@ -199,6 +250,59 @@ async function mirrorJarCookies(context: WireTapContext, site: WireTapSite, pers
   }
 }
 
+function boundedRedacted(
+  raw: string, secrets: readonly NamedSecret[], limit: number, budget: { chars: number },
+): { text: string; truncated: boolean } {
+  const room = Math.max(0, Math.min(limit, frameCharsPerVisit - budget.chars))
+  const redacted = redact(raw, secrets)
+  const text = redacted.substring(0, room)
+  budget.chars += text.length
+  return { text, truncated: text.length < redacted.length }
+}
+
+/** Build the structural frame for an operation-bearing exchange (headers already credential-filtered). */
+function buildCapturedFrame(
+  site: WireTapSite, req: TappedRequest, forwardedHeaders: Record<string, string>, exchange: BrokerExchangeResult,
+  persona: string | undefined,
+): WireTapCapturedFrame {
+  const budget = site.frameBudget ?? { chars: 0 }
+  const requestHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(forwardedHeaders)) requestHeaders[k.toLowerCase()] = redact(v, site.secrets)
+  const reqBody = req.body ? boundedRedacted(req.body, site.secrets, frameRequestBodyChars, budget) : null
+  const capturable = Boolean(exchange.body)
+    && (capturableResponseMediaRe.test(exchange.mediaType) || /^\s*[{[]/.test(exchange.body.substring(0, 64)))
+  const respBody = capturable ? boundedRedacted(exchange.body, site.secrets, frameResponseBodyChars, budget) : null
+  return {
+    method: req.method,
+    url: redact(req.url.href, site.secrets),
+    origin: req.url.origin,
+    resourceType: req.resourceType,
+    persona: persona ?? null,
+    requestHeaders,
+    requestBody: reqBody ? reqBody.text : null,
+    requestBodyTruncated: reqBody?.truncated ?? false,
+    status: exchange.status,
+    mediaType: exchange.mediaType,
+    responseBody: respBody ? respBody.text : null,
+    responseBodyTruncated: respBody?.truncated ?? false,
+    frameworkRpc: isFrameworkRpcPost({ method: req.method, url: req.url, headers: req.headers }),
+  }
+}
+
+/** Forward an in-grant script chunk to the chunk sink (never passive asset-origin hydration). */
+function emitJsChunk(site: WireTapSite, req: TappedRequest, exchange: BrokerExchangeResult): void {
+  if (!site.onJsChunk || !exchange.body || exchange.status < 200 || exchange.status >= 400) return
+  if (req.resourceType !== 'script' && !/\.m?js$/i.test(req.url.pathname)) return
+  const redacted = redact(exchange.body, site.secrets)
+  const body = redacted.substring(0, jsChunkChars)
+  try {
+    const url = redact(req.url.href, site.secrets)
+    site.onJsChunk({ url, origin: req.url.origin, status: exchange.status, body, truncated: body.length < redacted.length })
+  } catch {
+    // Sink failures never break the page.
+  }
+}
+
 function failureDisposition(err: unknown): { disposition: OperationDisposition; reason: string } {
   if (err instanceof BrokerCircuitOpen) return { disposition: 'quarantined', reason: 'circuit_open' }
   if (err instanceof BrokerDenied) {
@@ -247,7 +351,13 @@ function openLedgerTap(site: WireTapSite, req: TappedRequest): LedgerTap | null 
 async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, site: WireTapSite, req: TappedRequest, assetHydration: boolean, persona: string | undefined, tap: LedgerTap | null): Promise<void> {
   const { url, method, resourceType } = req
   const forwardedHeaders: Record<string, string> = {}
-  for (const [k, v] of Object.entries(req.headers)) if (!forbiddenBrowserForwardHeaders.test(k)) forwardedHeaders[k] = v
+  for (const [k, v] of Object.entries(req.headers)) {
+    // Host placeholders (wire-vault) never travel to the broker: it injects the persona's real credentials itself.
+    if (forbiddenBrowserForwardHeaders.test(k) || v.includes(BROWSER_PLACEHOLDER_MARKER)) continue
+    // Passive asset hydration never carries persona/tenant context (`x-*`) headers to a CDN origin.
+    if (assetHydration && /^x-/i.test(k)) continue
+    forwardedHeaders[k] = v
+  }
   const scope = Object.fromEntries(Object.entries(site.brokerScope).filter(([, v]) => v !== undefined)) as WireTapBrokerScope
   const base = { method, url: '', origin: url.origin, resourceType }
   try {
@@ -266,12 +376,20 @@ async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, s
     if (!assetHydration) await mirrorJarCookies(context, site, persona, url.origin)
     tap?.('sent', persona)
     const previewEligible = url.origin === site.pageOrigin || (!assetHydration && site.grant.canRead(url.origin))
+    let frame: WireTapCapturedFrame | undefined
+    if (!assetHydration && previewEligible) {
+      if (STATIC_RESOURCE_TYPES.has(resourceType)) emitJsChunk(site, req, exchange)
+      else if (site.onCapturedFrame) {
+        frame = buildCapturedFrame(site, req, forwardedHeaders, exchange, persona)
+        try { site.onCapturedFrame(frame) } catch { /* sink failures never break the page */ }
+      }
+    }
     site.onRecord({
       ...base,
       url: redact(url.href, site.secrets),
       status: exchange.status,
       ...(isXhrRecord(req) ? captureXhrJsonBody(exchange, previewEligible, site.secrets, site.xhrBodyBudget) : {}),
-    }, { url, exchange, assetHydration })
+    }, { url, exchange, assetHydration, ...(frame ? { frame } : {}) })
     await route.fulfill({
       status: exchange.status,
       headers: safeFulfillHeaders(exchange.respHeaders),
@@ -314,6 +432,7 @@ export async function interceptBrowserRequest(route: WireTapRoute, context: Wire
   const decision = deps.classify({
     method: req.method, url: rawUrl, body: req.body, tier: site.tier, canRead: origin => grant.canRead(origin),
     allowLocalLab: site.allowLocalLab, assetScope: site.assetScope, scopePolicy: grant.scopePolicy,
+    headers: req.headers, ...(site.harvestMode ? { harvestMode: site.harvestMode } : {}),
   })
   const allowed = decision.allowed || (apq.kind === 'pass' && APQ_PASS_OVERRIDABLE_REASONS.has(decision.reason ?? ''))
   const assetHydration = allowed && decision.assetHydration
