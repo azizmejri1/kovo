@@ -12,6 +12,7 @@
  * Captured wire frames and JS chunks are forwarded through structural callback ports; this module never imports
  * the engine layer. Counters are emitted as `autorize.harvest.*` names through `onCounter`.
  */
+import { BrowserLaunchUnavailableError } from '../../boundary/browser/scoped-browser-launch-guards.ts'
 import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
 import type { Grant } from '../../boundary/transport/broker.ts'
 import type {
@@ -113,6 +114,33 @@ export interface AutorizeHarvestResult {
   /** Paired-proof `role_restricted` access keys on the harvested origin. */
   readonly roleRestrictedKeys: readonly string[]
   readonly stoppedReason: AutorizeStopReason
+  /** Sanitized (secret-free, <=200 chars) message of the most recent page-visit failure, when any. */
+  readonly lastFailureReason?: string
+}
+
+const FAILURE_REASON_MAX_CHARS = 200
+
+/** True when a visit error means the browser itself cannot start, so every further page would fail identically. */
+function isFatalBrowserLaunchError(err: unknown): boolean {
+  return (
+    err instanceof BrowserLaunchUnavailableError ||
+    (err as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+  )
+}
+
+/** First line of an error message with credential-shaped values redacted, capped at 200 chars. */
+function sanitizeHarvestFailureReason(err: unknown): string {
+  const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+  const firstLine = raw.split(/\r?\n/).find(line => line.trim().length > 0) ?? raw
+  const redacted = firstLine
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/=[^\s,;&"']+/g, '=[redacted]')
+    .replace(/[A-Za-z0-9_\-]{32,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return redacted.length > FAILURE_REASON_MAX_CHARS
+    ? `${redacted.slice(0, FAILURE_REASON_MAX_CHARS - 1)}…`
+    : redacted
 }
 
 const staticAssetExtensions = new Set([
@@ -168,6 +196,7 @@ class HarvestRun {
   ) as Record<AutorizeHarvestCounter, number>
   readonly explorer: SpaStateExplorer
   readonly origin: string
+  lastFailureReason: string | undefined
   readonly opts: AutorizeHarvestOptions
   readonly ports: AutorizeHarvestPorts
   private readonly clean: (raw: string) => string | null
@@ -298,6 +327,12 @@ class HarvestRun {
         visit = visits[0]
       } catch (err) {
         this.bump(AUTORIZE_HARVEST_COUNTERS.visitFailures)
+        this.lastFailureReason = sanitizeHarvestFailureReason(err)
+        if (isFatalBrowserLaunchError(err)) {
+          stoppedReason = 'browser_unavailable'
+          haltAll = true
+          break
+        }
         if (err instanceof BrokerCircuitOpen && err.scope !== 'route') {
           stoppedReason = 'circuit_open'
           haltAll = true
@@ -402,5 +437,6 @@ export async function runAutorizeHarvest(
     starvedPersonas: explorerSummary.starvedPersonas,
     roleRestrictedKeys: [...run.explorer.roleRestrictedKeys(run.origin)],
     stoppedReason,
+    ...(run.lastFailureReason ? { lastFailureReason: run.lastFailureReason } : {}),
   }
 }

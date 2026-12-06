@@ -15,7 +15,7 @@ import type {
   BrowserPoolStats,
   BrowserVisitRequest,
 } from './scoped-browser-types.ts'
-import { launchChromium } from './scoped-browser-launch-guards.ts'
+import { BrowserLaunchUnavailableError, launchChromium } from './scoped-browser-launch-guards.ts'
 import type { BrowserWirePlaceholderVault } from './scoped-browser-wire-vault.ts'
 import type { BrowserWebSocketRecord } from './scoped-browser-context-capture.ts'
 
@@ -261,7 +261,7 @@ export abstract class ScopedBrowserPool implements AsyncDisposable {
           if (this.poolLaunch === launchPromise) {
             this.poolLaunch = null
           }
-          throw err
+          throw BrowserLaunchUnavailableError.wrap(err)
         }
       })()
       this.poolLaunch = launchPromise

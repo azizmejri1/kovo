@@ -602,6 +602,9 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               starvedPersonas: harvestRes.starvedPersonas,
               stoppedReason: harvestRes.stoppedReason,
               counters: harvestRes.counters,
+              ...(harvestRes.lastFailureReason
+                ? { lastFailureReason: harvestRes.lastFailureReason }
+                : {}),
             },
           )
           // Browser traffic is accounted per accepted exchange above; page visits that produced no
