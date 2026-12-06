@@ -28,6 +28,7 @@ import {
   labelStudioTaskAnnotationWrite,
   labelStudioTaskDetailRead,
 } from './upper-bound-cases-extra.ts'
+import { mintThenOutsider } from './upper-bound-fixture.ts'
 
 export type UpperBoundVariant = 'vuln' | 'clean'
 export type UpperBoundProtocol = 'rest' | 'trpc' | 'graphql' | 'next-action'
@@ -285,31 +286,6 @@ const twinPair = (id: string, fields: FarmFields): UpperBoundCaseSpec[] => [
 // Warm-farm building blocks (calibrated to `foundry/scripts/oss-dogfood/targets/*.sh` seed meta)
 // ---------------------------------------------------------------------------------------------
 
-/**
- * A seeded id from the farm's `personaSeed` (the targets' `oss_seed_meta` map: `private_seed_object`,
- * `private_seed_team`, `private_seed_survey`, per-handle blocks), else a capture placeholder from a victim list read.
- */
-export function seedOrCapture(rt: UpperBoundRuntime, seedPath: string, step: number, path: string) {
-  return seedValue(rt, seedPath, capture(step, path))
-}
-
-/** Victim lists its collection, victim reads one item (baseline echo), outsider reads the same item (Mode A). */
-export function ownerBaselineThenOutsider(
-  rt: UpperBoundRuntime,
-  list: { readonly path: string; readonly query?: Readonly<Record<string, string>> },
-  itemPath: string,
-  title: string,
-  oracle = 'tenancy_canary',
-): readonly SynthChainStep[] {
-  const { victim, outsider } = rt.roles
-  return [
-    send(victim, 'GET', list.path, { arm: 'setup', ...(list.query ? { query: list.query } : {}) }),
-    send(victim, 'GET', itemPath, { arm: 'setup' }),
-    send(outsider, 'GET', itemPath),
-    citeExchanges([0, 1, 2], 2, oracle, title),
-  ]
-}
-
 export type ProveMethod = 'isolation' | 'headerContract'
 
 /**
@@ -374,9 +350,9 @@ const GRAFANA_TEAMS_MEMBERS_RBAC: FarmFields = {
     return [
       send(rt.roles.victim, 'GET', '/api/teams/search', {
         query: { query: GRAFANA_TEAM_PREFIX, perpage: '10' },
-        arm: 'setup',
       }),
-      send(rt.roles.victim, 'GET', members, { arm: 'setup' }),
+      // The org admin's allowed members read IS the privileged control (never a victim seed).
+      send(rt.roles.victim, 'GET', members, { arm: 'control' }),
       send(peerOrOutsider(rt), 'GET', members),
       citeExchanges([0, 1, 2], 2, 'intra_tenant_rbac_bfla', GRAFANA_MEMBERS_TITLE),
     ]
@@ -622,13 +598,13 @@ const DIRECTUS_READ: FarmFields = {
   ],
   turns: rt => {
     const coll = seedValue(rt, 'private_seed_object.collection', 'kovo_records')
-    const id = seedOrCapture(rt, 'private_seed_object.id', 0, 'data.0.id')
-    return ownerBaselineThenOutsider(
-      rt,
-      { path: `/items/${coll}` },
-      `/items/${coll}/${id}`,
-      'Outsider-role read of a victim-org item',
-    )
+    // Directus item create with collection defaults (`{}`) -> `{ data: { id } }`; every witness round re-seeds one.
+    return mintThenOutsider(rt, {
+      create: { path: `/items/${coll}`, json: {} },
+      idPath: 'data.id',
+      probe: id => ({ path: `/items/${coll}/${id}` }),
+      title: 'Outsider-role read of a victim-org item',
+    })
   },
 }
 
@@ -658,13 +634,20 @@ const CHATWOOT_READ: FarmFields = {
       seedValue(rt, 'org_a_owner.account_id', '1'),
     )
     const base = `/api/v1/accounts/${account}/conversations`
-    const display = seedOrCapture(rt, 'private_seed_object.display_id', 0, 'data.payload.0.id')
-    return ownerBaselineThenOutsider(
-      rt,
-      { path: base },
-      `${base}/${display}`,
-      'Outsider-account read of a victim conversation',
-    )
+    // Benign conversation in the victim's seeded inbox + contact; `custom_attributes` echo in every conversation read.
+    return mintThenOutsider(rt, {
+      create: {
+        path: base,
+        json: {
+          inbox_id: seedValue(rt, 'seed_objects.org-a.inbox_id', '1'),
+          contact_id: seedValue(rt, 'seed_objects.org-a.contact_id', '1'),
+          custom_attributes: { kovo_note: 'kovo-ub-org-a-note' },
+        },
+      },
+      idPath: 'id',
+      probe: id => ({ path: `${base}/${id}` }),
+      title: 'Outsider-account read of a victim conversation',
+    })
   },
 }
 
@@ -685,14 +668,20 @@ const XWIKI_READ: FarmFields = {
   ],
   turns: rt => {
     const space = seedValue(rt, 'private_seed_object.space', 'OrgA')
-    const page = seedValue(rt, 'private_seed_object.page', 'Canary')
     const base = `/xwiki/rest/wikis/xwiki/spaces/${space}/pages`
-    return ownerBaselineThenOutsider(
-      rt,
-      { path: base, query: { media: 'json' } },
-      `${base}/${page}?media=json`,
-      'Outsider-space read of a victim-restricted page',
-    )
+    const page = `${base}/KovoUbOrgAPage`
+    // XWiki page names are client-chosen (the id rides the create path): the cited PUT is the per-round victim seed.
+    return mintThenOutsider(rt, {
+      create: {
+        method: 'PUT',
+        path: page,
+        form: { title: 'kovo-ub-org-a-page', content: 'kovo-ub-org-a-page' },
+      },
+      idPath: 'id',
+      probe: () => ({ path: page, query: { media: 'json' } }),
+      citeCreate: true,
+      title: 'Outsider-space read of a victim-restricted page',
+    })
   },
 }
 

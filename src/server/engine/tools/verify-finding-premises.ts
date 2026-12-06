@@ -1,0 +1,129 @@
+/**
+ * Host role premises for a `verify_finding` RBAC witness verdict (never from investigator prose):
+ *   - C17-E7 on-demand AST sibling-guard attestation when the investigator cites `handlerRef` + `siblingRef`
+ *     (adds ONLY kernel-bindable premises; an attested router-directory admin sibling guard binds per round);
+ *   - C25 auto-resolution when both refs are omitted: the ONE authoritative `resolveVerifiedRolePremise` lookup over the
+ *     run repo's extracted policy model, bound to the replayed probe's operation key and converted through the shared
+ *     `buildHostRolePremisesFromPolicy` (a guard whose evidence does not name the role binds nothing).
+ * The kernel still runs with `attestedPremiseOnly: true` (no role-defining inference) and re-validates every premise.
+ */
+import {
+  attestSiblingRolePremise,
+  resolveVerifiedRolePremise,
+} from '../../discovery/audit/sibling-role-attestation.ts'
+import {
+  extractPolicyModel,
+  type PolicyModel,
+} from '../../discovery/audit/policy-model-extractor.ts'
+import type { IntraTenantRolePremise } from '../../kernel/index.ts'
+import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
+import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
+
+export interface HostPremisesAttestedEvent {
+  readonly type: 'swarm.verify_finding.host_premises_attested'
+  readonly handlerRef: string
+  readonly siblingRef: string
+  readonly attested: boolean
+  readonly kernelBindable: boolean
+}
+
+/** C25: an omitted-ref RBAC verdict consulted the verified role premise of the replayed operation. */
+export interface HostPremisesResolvedEvent {
+  readonly type: 'swarm.verify_finding.host_premises_resolved'
+  readonly resolved: boolean
+  readonly premiseKind: 'whitebox_guard_premise' | 'schema_role_annotation' | null
+  readonly bound: number
+}
+
+export interface VerifyFindingPremiseDeps {
+  readonly repoRoot?: string | null
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly emit?: (event: HostPremisesAttestedEvent | HostPremisesResolvedEvent) => void
+}
+
+const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
+// kovo-cap: physical:policy models memoized per repo root (one white-box repo per run; bounded heap)
+const MAX_CACHED_MODELS = 4
+const modelCache = new Map<string, PolicyModel>()
+
+/** Static per-repo policy model (the repo tree is immutable during a run): extracted once, then memoized. */
+function policyModelFor(repoRoot: string): PolicyModel {
+  const hit = modelCache.get(repoRoot)
+  if (hit) return hit
+  const model = extractPolicyModel({ repoRoot })
+  if (modelCache.size >= MAX_CACHED_MODELS) modelCache.delete(modelCache.keys().next().value!)
+  modelCache.set(repoRoot, model)
+  return model
+}
+
+/** Verified role premise of `operationKey` as kernel premises re-keyed to the replayed probe (fail-closed: `[]`). */
+export function autoResolvedRolePremises(
+  repoRoot: string,
+  operationKey: string,
+): {
+  readonly premises: readonly IntraTenantRolePremise[]
+  readonly kind: HostPremisesResolvedEvent['premiseKind']
+} {
+  const verified = resolveVerifiedRolePremise(policyModelFor(repoRoot), operationKey)
+  if (!verified) return { premises: [], kind: null }
+  const built = buildHostRolePremisesFromPolicy([
+    {
+      kind: verified.kind,
+      resource: `${verified.file}:${verified.line}`,
+      operationHint: verified.operationKey,
+      requiredRoles: [verified.requiredRole],
+      file: verified.file,
+      line: verified.line,
+      evidenceSummary: verified.evidenceSummary,
+    },
+  ])
+  return { premises: built.map(p => ({ ...p, operationKey })), kind: verified.kind }
+}
+
+/** Host role premises for one replayed operation (attested refs, else auto-resolved for RBAC verdicts). */
+export function resolveHostRolePremises(
+  args: { readonly handlerRef?: string; readonly siblingRef?: string },
+  deps: VerifyFindingPremiseDeps,
+  operationKey: string,
+  oracle: string | undefined,
+): { premises: readonly IntraTenantRolePremise[]; routerSiblingGuard?: RouterSiblingGuard } {
+  const base = [...(deps.hostRolePremises ?? [])]
+  const handlerRef = args.handlerRef?.trim(),
+    siblingRef = args.siblingRef?.trim()
+  if (!deps.repoRoot) return { premises: base }
+  if (!handlerRef || !siblingRef) {
+    const rbac = oracle === undefined || oracle === RBAC_ORACLE
+    if (!rbac || base.some(p => p.operationKey === operationKey)) return { premises: base }
+    const auto = autoResolvedRolePremises(deps.repoRoot, operationKey)
+    deps.emit?.({
+      type: 'swarm.verify_finding.host_premises_resolved',
+      resolved: auto.kind !== null,
+      premiseKind: auto.kind,
+      bound: auto.premises.length,
+    })
+    return { premises: [...base, ...auto.premises] }
+  }
+  const res = attestSiblingRolePremise(deps.repoRoot, handlerRef, siblingRef, { operationKey })
+  // C21: an attested same-file / router-directory admin sibling guard binds per round as a `tenant_resource_admin`
+  // lattice premise (the kernel re-validates rank, non-self subject and router prefix on every replayed probe).
+  const p = res.attested ? res.premise : null
+  const routerSiblingGuard: RouterSiblingGuard | undefined =
+    p?.kind === 'whitebox_guard'
+      ? {
+          file: p.file,
+          line: p.line,
+          symbol: p.symbol,
+          guardPattern: p.guardPattern,
+          requiredRole: p.requiredRole,
+        }
+      : undefined
+  deps.emit?.({
+    type: 'swarm.verify_finding.host_premises_attested',
+    handlerRef,
+    siblingRef,
+    attested: res.attested,
+    kernelBindable: res.attested ? res.kernelBindable || routerSiblingGuard !== undefined : false,
+  })
+  if (res.attested && res.kernelBindable) base.push(res.premise as IntraTenantRolePremise)
+  return { premises: base, ...(routerSiblingGuard ? { routerSiblingGuard } : {}) }
+}

@@ -288,6 +288,53 @@ function adjudicateJwtOauthBypass(
   }
 }
 
+/**
+ * Seed / control evidence slots the host 2x witness replay re-creates itself (fresh factory victim seed, privileged /
+ * denied / anon controls, attacker baseline). Any other missing fact (role premise, terminal impact, OOB, browser
+ * witness, ...) is a substantive gap the replay cannot supply, so that rejection stays final.
+ */
+const WITNESS_RECOVERABLE_SLOTS: ReadonlySet<MissingFactSlot> = new Set<MissingFactSlot>([
+  'victim_seed',
+  'victim_anchor',
+  'privileged_control',
+  'anon_denied_control',
+  'denied_control',
+  'attacker_baseline',
+])
+
+/** A claim-less script transcript handed to the AuthZ witness replay: its HMAC-signed host fact log + ordered exchange ids. */
+export interface ScriptWitnessFallback {
+  readonly factLog: HostFactLog
+  readonly exchangeIds: readonly string[]
+}
+
+/**
+ * C25 Mode-D fallback: a claim-less (`claims_missing`) script whose transcript adjudication failed SOLELY for a missing
+ * seed / control exchange yields its signed host fact log (origins backfilled from the same capture's host records) for
+ * the host witness replay instead of a final `claims_missing`. Only authenticated persona exchanges are cited; worker
+ * claims and prose are never read. `null` = the rejection stays final.
+ */
+export function scriptWitnessFallback(
+  proof: ScriptProofTranscriptView,
+  adj: Pick<ScriptProofAdjudication, 'trigger' | 'confirmed' | 'missingFact'> | null,
+  runId: string,
+): ScriptWitnessFallback | null {
+  if (!adj || adj.confirmed || adj.trigger !== 'claims_missing') return null
+  if (!adj.missingFact || !WITNESS_RECOVERABLE_SLOTS.has(adj.missingFact) || !proof.hostTranscript)
+    return null
+  const origins = hostExchangeOrigins(proof.transcriptRecords)
+  const entries = (proof.hostTranscript.entries ?? []).map(e => {
+    const origin = (e as { origin?: string }).origin || origins.get(e.exchangeId)
+    return origin ? { ...e, origin } : e
+  })
+  const factLog = HostFactLog.fromTranscript({ ...proof.hostTranscript, entries }, { runId })
+  const exchangeIds = factLog
+    .orderedExchanges()
+    .filter(f => Boolean(f.actor) && Boolean(f.origin))
+    .map(f => f.exchangeId)
+  return exchangeIds.length > 0 ? { factLog, exchangeIds } : null
+}
+
 /** Strict snake_case kernel code (>= 1 underscore, no long hex run): anything else is refused, never transformed. */
 const KERNEL_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/
 

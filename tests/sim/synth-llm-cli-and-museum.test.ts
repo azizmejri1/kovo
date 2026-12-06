@@ -156,16 +156,18 @@ const EXHIBITS: readonly Exhibit[] = [
     expect: { caught: 'I4:no_sse_streams' },
   },
   {
-    id: 'dropped verify_finding ambiguous_trace_mode check',
+    id: 'inverted verify_finding trace-mode precedence',
     patch: {
       file: 'src/server/engine/tools/verify-finding.ts',
-      find: "  if (modes.length > 1)\n    return reject(\n      'ambiguous_trace_mode',",
-      replace:
-        "  if (false && modes.length > 1)\n    return reject(\n      'ambiguous_trace_mode',",
+      find: '  const mode = cited[0]\n',
+      replace: '  const mode = cited[cited.length - 1]\n',
     },
     args: ['run', '--policy', 'chaos-fuzzer', '--seed', '3'],
-    // Downstream oracle/trace validation still rejects invalid verify_finding calls on a clean twin (defense in depth).
-    expect: { masked: 'unexercised: verify_finding rejects on other structured codes first' },
+    // Multi-handle citations settle by precedence (scriptRunId > exchangeIds > reproducer > script); an inverted order
+    // still lands on host-recorded traces the witness replay + kernel re-validate on a clean twin (defense in depth).
+    expect: {
+      masked: 'unexercised: multi-handle precedence still replays host-recorded traces only',
+    },
   },
   {
     id: 'broken verify_finding unknown_oracle guard',

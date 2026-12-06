@@ -30,6 +30,9 @@
  *   filter `{ transport, method, pathContains, anomalyOnly, limit }`)
  * - `ctx.replay(captureId, { persona, headers, patch, body }?)` -> exchange (+ `captureId`, `patched` slot paths):
  *   re-sends the captured request host-side as `persona` with fresh credentials, CSRF and observed tenant headers
+ * - `ctx.setupVictim({ kind, captureId?, listOp?, createOp?, persona? })` -> `{ ok, entityId, canary, createExchangeId }`
+ *   (run `RunEntityFactory` mint as the victim persona; `listOp` / a GET `captureId` -> `{ victimBaselineId, ... }`;
+ *   `createOp.body` is an untrusted hint carrying `{{canary}}`; failures return `{ ok: false, reasonCode }`)
  * `opts` may carry `headers`, `origin`, `arm`, `method`, `authChannel` (`cookie` | `apiKey` | `bearer`); `persona`
  * may be `null` for an anonymous call. Each persona's observed tenant headers (`ctx.ids()`) ride `ctx.nextAction` /
  * `ctx.trpc` / `ctx.gql` / `ctx.replay` automatically; an explicit `opts.headers` entry always wins. Every exchange-returning helper adds `json` (JSON, `application/*+json`, or
@@ -77,7 +80,9 @@ export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
     'ctx.captured({ transport, method, pathContains, anomalyOnly, limit }?) -> { templates: [{ captureId, ' +
     'operationKey, method, pathAndQuery, replayHeaders, concreteBody, exchangeIds }] }, ' +
     'ctx.replay(captureId, { persona, headers, patch, body }?) (re-send a captured working request as another ' +
-    'persona; patch rewrites body/query leaves). Observed per-persona tenant headers ride ctx.trpc/ctx.gql/' +
+    'persona; patch rewrites body/query leaves), ctx.setupVictim({ kind, captureId?, listOp?, createOp?, persona? }) ' +
+    '-> { entityId, canary, createExchangeId } (host seeds a benign victim entity; listOp/GET captureId -> victimBaselineId). ' +
+    'Observed per-persona tenant headers ride ctx.trpc/ctx.gql/' +
     'ctx.nextAction/ctx.replay automatically (explicit headers win). ' +
     'Responses carry .json (JSON or decoded Next.js Flight) and .data (tRPC/SuperJSON/next-safe-action unwrapped). ' +
     'Credentials are injected host-side. Returns the snippet result, stdout, and every ' +
@@ -381,6 +386,7 @@ const ctx = Object.freeze({
   seal: (exchangeId, jsonPath) => __kovoRpc('ctx.seal', { exchangeId, jsonPath }),
   captured: filter => __kovoRpc('ctx.captured', { filter: filter ?? {} }),
   replay: (captureId, opts) => __kovoRpc('ctx.replay', { captureId, opts: opts ?? {} }).then(__kovoJson),
+  setupVictim: spec => __kovoRpc('ctx.setupVictim', spec ?? {}),
   log: (...a) => console.log(...a),
 })
 `

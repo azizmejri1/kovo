@@ -1,0 +1,501 @@
+/**
+ * C21 host-claim choreography for `verify_finding` (`step_up_bypass`, `field_scope_rls`, `signed_url_upload_policy`,
+ * `anti_abuse_parity`): the host sends every control / readback arm itself and the UNTOUCHED kernel settles the claim.
+ *
+ * C25 W1-A auto-choreography:
+ *   - `step_up_bypass` cited as `[probe]` only: the state readback is resolved deterministically from the session
+ *     `HostFactLog` (newest read-only exchange by the same persona on the same origin whose decoded payload carries
+ *     `statePath`), instead of failing `step_up_trace_incomplete`.
+ *   - `field_scope_rls`: the created object id is the canary-anchored primary id of the mint response; when the
+ *     response selects `{ id }` only (GraphQL mutation without the field), the sole primary id is accepted ONLY after the
+ *     privileged canonical read under that id carries the minted canary. When the cited write yields no id at all, the
+ *     run `RunEntityFactory` pre-seeds a fresh benign entity as the privileged persona and the claim binds to it.
+ */
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
+import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
+import type { HostCanaryMintRecord } from '../../kernel/index.ts'
+import { classifyPersonaMetadata } from '../../persona-privilege.ts'
+import type { NamedSecret } from '../../redact.ts'
+import {
+  createHostFactLog,
+  extractPrimaryId,
+  injectFieldCanary,
+  mutateJsonPath,
+  rejectionReason,
+  settleHostClaimVerdict,
+  type HostClaimCustody,
+  type HostClaimOracleId,
+  type KernelVerdictRejected,
+  type KernelVerdictSettlement,
+} from '../../verify/compiler/trace-to-kernel.ts'
+import type { WitnessEntityFactoryPort } from '../../verify/compiler/trace-witness-factory-seed.ts'
+import { ANON_PRINCIPAL } from '../../verify/compiler/trace-witness-replayer.ts'
+import type { FindingSink } from '../../verify/finding-sink.ts'
+import { mintTenancyCanaryIntoLedger } from '../../verify/inline/live-tenancy-verifier.ts'
+import {
+  attestSignedUrlHandler,
+  signedUrlUploadPolicyCustodyRequest,
+  stepUpBypassCustodyRequest,
+} from '../../verify/inline/non-authz-dispatch.ts'
+import { shapeStepUpProbeVariants } from '../../verify/inline/step-up-shaping.ts'
+import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
+import { inferEntityKindFromPath } from '../persona-object-ledger.ts'
+import {
+  credentialFingerprint,
+  decodedStateValue,
+  pickFieldScopePersonas,
+} from './verify-finding-arms.ts'
+
+export type VerifyFindingMode = 'A' | 'B' | 'C' | 'D' | null
+
+/** Host-claim subset of `VerifyFindingDeps` (structural; `verify-finding.ts` extends it). */
+export interface VerifyFindingHostClaimDeps {
+  readonly factLog: HostFactLog
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly transport: LiveChoreographTransport
+  readonly repoRoot?: string | null
+  readonly sink?: FindingSink
+  readonly secrets?: readonly NamedSecret[]
+  /** Run entity factory: pre-seeds a field-scope object when the cited write yields no created id. */
+  readonly entityFactory?: WitnessEntityFactoryPort | null
+  readonly emit?: Parameters<typeof settleHostClaimVerdict>[0]['emit']
+}
+
+/** Host-claim argument subset (structural view of `VerifyFindingArgs`). */
+export interface HostClaimArgs {
+  readonly terminalExchangeId?: string
+  readonly factorField?: string
+  readonly statePath?: string
+  readonly fieldPath?: string
+  readonly title?: string
+  readonly handlerRef?: string
+}
+
+export const reject = (
+  failureCode: string,
+  nextHint: string,
+  mode: VerifyFindingMode = null,
+): KernelVerdictRejected & { mode: VerifyFindingMode } => ({
+  verified: false,
+  failureCode,
+  rejectedBy: 'verify_finding_args',
+  offendingKey: null,
+  reason: rejectionReason(failureCode, nextHint),
+  responsePreview: '',
+  nextHint,
+  round: null,
+  mode,
+})
+
+const SAFE_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+const isSafe = (f: Readonly<HostExchangeFact>): boolean =>
+  SAFE_HTTP_METHODS.has(f.method.toUpperCase())
+const ok2xx = (f: Readonly<HostExchangeFact>): boolean =>
+  typeof f.status === 'number' && f.status >= 200 && f.status < 300
+
+export const ANON_WIRE_PROVENANCE = {
+  authenticated: false,
+  source: 'none' as const,
+  sources: [] as [],
+  personaHandle: null,
+  session: null,
+  headerNames: [] as string[],
+  cookieNames: [] as string[],
+  vaultCookieNames: [] as string[],
+  jarCookieNames: [] as string[],
+  vaultHeaderNames: [] as string[],
+  callerAuthHeaderNames: [] as string[],
+  authMutated: false,
+}
+
+const stripHdrs = (h: Readonly<Record<string, string>>, credsOnly = false) =>
+  Object.fromEntries(
+    Object.entries(h).filter(
+      ([k]) => !(credsOnly ? CREDENTIAL_HEADERS : BROKER_OWNED_HEADERS).has(k.trim().toLowerCase()),
+    ),
+  )
+
+const rebindId = (s: string | null, a: string | null, b: string | null) =>
+  s && a && b && a !== b ? s.split(a).join(b) : s
+
+interface ArmOverrides {
+  readonly path?: string
+  readonly headers?: Record<string, string>
+  readonly body?: string
+  readonly credsOnly?: boolean
+}
+
+async function sendArm(
+  log: HostFactLog,
+  deps: VerifyFindingHostClaimDeps,
+  fact: Readonly<HostExchangeFact>,
+  persona: string | null,
+  o?: ArmOverrides,
+): Promise<Readonly<HostExchangeFact> | null> {
+  const method = fact.method.toUpperCase(),
+    path = o?.path ?? fact.pathAndQuery
+  const headers = o?.headers ?? stripHdrs(fact.requestHeaders, o?.credsOnly)
+  const body = o && 'body' in o ? o.body : (fact.rawRequestBody ?? undefined)
+  try {
+    const res = await deps.transport({
+      origin: fact.origin,
+      method,
+      path,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      principalId: persona ?? ANON_PRINCIPAL,
+    })
+    return recordArm(log, deps, { origin: fact.origin, method, path, headers, body }, persona, res)
+  } catch {
+    return null
+  }
+}
+
+function recordArm(
+  log: HostFactLog,
+  deps: VerifyFindingHostClaimDeps,
+  req: {
+    origin: string
+    method: string
+    path: string
+    headers: Record<string, string>
+    body?: string
+  },
+  persona: string | null,
+  res: { exchangeId: string; status: number; headers?: Record<string, string>; bodyText?: string },
+): Readonly<HostExchangeFact> {
+  const p = persona ? deps.personas.get(persona) : undefined
+  const fp = credentialFingerprint(persona, deps.personas)
+  return log.recordExchange({
+    exchangeId: res.exchangeId,
+    origin: req.origin,
+    method: req.method,
+    pathAndQuery: req.path,
+    status: res.status,
+    requestHeaders: fp
+      ? { ...req.headers, authorization: `Bearer host-fp-${fp}` }
+      : { ...req.headers },
+    rawRequestBody: req.body ?? null,
+    responseHeaders: res.headers ?? {},
+    rawResponseBody: res.bodyText ?? null,
+    actor: persona,
+    actorTenant: p?.tenantRef ?? null,
+    actorPrivilege: p?.privilege ?? null,
+  })
+}
+
+const settleHost = (
+  deps: VerifyFindingHostClaimDeps,
+  args: HostClaimArgs,
+  custody: HostClaimCustody,
+  factLog: HostFactLog,
+  targetExchangeId: string,
+  exchangeIds = factLog.orderedExchanges().map(f => f.exchangeId),
+) =>
+  settleHostClaimVerdict({
+    custody,
+    factLog,
+    targetExchangeId,
+    exchangeIds,
+    personas: deps.personas,
+    ...(args.title ? { title: args.title } : {}),
+    ...(deps.sink ? { sink: deps.sink } : {}),
+    ...(deps.secrets ? { secrets: deps.secrets } : {}),
+    ...(deps.emit ? { emit: deps.emit } : {}),
+  })
+
+/**
+ * Deterministic step-up state readback for a probe-only citation: the newest 2xx read-only exchange in the session log
+ * by the probe's persona on the probe's origin whose decoded payload carries `statePath` (never another persona's read).
+ */
+export function resolveStepUpReadback(
+  log: HostFactLog,
+  probe: Readonly<HostExchangeFact>,
+  segs: readonly string[],
+): Readonly<HostExchangeFact> | undefined {
+  return [...log.orderedExchanges()]
+    .reverse()
+    .find(
+      f =>
+        f.exchangeId !== probe.exchangeId &&
+        f.actor === probe.actor &&
+        f.origin === probe.origin &&
+        isSafe(f) &&
+        ok2xx(f) &&
+        decodedStateValue(f, segs) !== undefined,
+    )
+}
+
+async function verifyStepUpClaim(
+  args: HostClaimArgs,
+  deps: VerifyFindingHostClaimDeps,
+  ids: readonly string[],
+) {
+  const factorField = args.factorField?.trim() ?? ''
+  const segs = (args.statePath?.trim() ?? '').split('.').filter(Boolean)
+  if (!factorField) return reject('factor_field_missing', 'Pass factorField + statePath.')
+  if (segs.length === 0) return reject('state_path_missing', 'Pass statePath.')
+  const facts = deps.factLog.orderedExchanges(ids)
+  if (facts.length === 0) return reject('trace_not_found', 'No cited exchanges exist in session.')
+  const probeFact =
+    (args.terminalExchangeId ? deps.factLog.getExchange(args.terminalExchangeId) : undefined) ??
+    [...facts].reverse().find(f => !isSafe(f)) ??
+    facts.at(-1)!
+  const rbFact =
+    facts.find(f => f !== probeFact && isSafe(f)) ??
+    facts.find(f => f !== probeFact) ??
+    resolveStepUpReadback(deps.factLog, probeFact, segs)
+  if (!rbFact)
+    return reject(
+      'step_up_trace_incomplete',
+      'Cite [stateReadback, probe] or first read the factor state as the probing persona (http_send GET).',
+    )
+  const actor = probeFact.actor
+  if (!actor || actor === ANON_PRINCIPAL || !deps.personas.has(actor))
+    return reject('terminal_actor_unapproved', 'Need approved authenticated actor.')
+  if (rbFact.actor !== actor)
+    return reject('step_up_bypass_session_custody', 'Readback and probe must share persona.')
+  const cited = decodedStateValue(rbFact, segs)
+  if (typeof cited === 'boolean' && cited !== true)
+    return reject('step_up_factor_inactive', 'Cited readback shows the factor flag is not active.')
+  const v = shapeStepUpProbeVariants(probeFact, factorField, mutateJsonPath)
+  if (!v) return reject('step_up_factor_unshapeable', 'Could not shape factor variants.')
+  const log = createHostFactLog()
+  const wOpt = {
+    headers: v.wrongHeaders,
+    ...(v.wrongBody !== undefined ? { body: v.wrongBody } : {}),
+  }
+  const fOpt = {
+    headers: v.factorlessHeaders,
+    ...(v.factorlessBody !== undefined ? { body: v.factorlessBody } : {}),
+  }
+  const wrong = await sendArm(log, deps, probeFact, actor, wOpt)
+  const unauth = await sendArm(log, deps, probeFact, null, {
+    ...fOpt,
+    headers: stripHdrs(v.factorlessHeaders, true),
+  })
+  const before = await sendArm(log, deps, rbFact, actor)
+  const probe = await sendArm(log, deps, probeFact, actor, fOpt)
+  const after = await sendArm(log, deps, rbFact, actor)
+  if (!wrong || !unauth || !before || !probe || !after)
+    return reject('transport_error', 'Target unreachable.')
+  const [bVal, aVal] = [decodedStateValue(before, segs), decodedStateValue(after, segs)]
+  if (typeof bVal === 'boolean' && bVal !== true)
+    return reject('step_up_factor_inactive', 'Before readback shows the factor flag is not active.')
+  const gone = after.status === 404 || after.status === 410 || after.status === 401 || aVal === null
+  const effect = bVal === true && (aVal === false || !gone) ? 'factor_removal' : 'resource_deletion'
+  const request = stepUpBypassCustodyRequest({
+    effect,
+    statePath: segs,
+    wrongFactorControl: wrong,
+    unauthControl: unauth,
+    beforeStateReadback: before,
+    factorlessProbe: probe,
+    afterStateReadback: after,
+    transcript: log.orderedExchanges(),
+    credentialFingerprintOf: p => credentialFingerprint(p, deps.personas),
+  })
+  return settleHost(deps, args, { oracle: 'step_up_bypass', request }, log, probe.exchangeId)
+}
+
+interface FieldScopeObject {
+  readonly canary: string
+  readonly newId: string
+  /** The id came from a response that did not echo the canary: the privileged read must prove ownership. */
+  readonly needsReadProof: boolean
+}
+
+/** Privileged canary mint through the cited write's own wire (canary injected at `fieldPath`). */
+async function mintFieldScopeObject(
+  deps: VerifyFindingHostClaimDeps,
+  log: HostFactLog,
+  writeFact: Readonly<HostExchangeFact>,
+  privActor: string,
+  segs: readonly string[],
+  mintLedger: HostCanaryMintRecord[],
+): Promise<FieldScopeObject | KernelVerdictRejected | null> {
+  const minted = mintTenancyCanaryIntoLedger(
+    { purpose: 'victim_seed', principalId: privActor },
+    deps.personas,
+    mintLedger,
+  )
+  const mintBody = minted ? injectFieldCanary(writeFact.rawRequestBody, segs, minted.token) : null
+  if (!minted || !mintBody) return null
+  const wHdrs = stripHdrs(writeFact.requestHeaders)
+  if (!Object.keys(wHdrs).some(k => k.toLowerCase() === 'content-type'))
+    wHdrs['content-type'] = 'application/json'
+  const mintEx = await sendArm(log, deps, writeFact, privActor, { headers: wHdrs, body: mintBody })
+  if (!mintEx) return reject('transport_error', 'Target unreachable.')
+  const idx = mintLedger.findIndex(m => m.canary === minted.token)
+  if (idx >= 0)
+    mintLedger[idx] = {
+      ...mintLedger[idx]!,
+      mintedInExchangeId: mintEx.exchangeId,
+      mintedSeq: mintEx.seq,
+    }
+  const anchored = extractPrimaryId(mintEx.rawResponseBody, minted.token)
+  const sole = anchored ?? extractPrimaryId(mintEx.rawResponseBody)
+  return sole ? { canary: minted.token, newId: sole, needsReadProof: anchored === null } : null
+}
+
+/** Factory pre-seed: a fresh benign entity minted as the privileged persona (setup sends recorded in the claim log). */
+async function factorySeedFieldScopeObject(
+  deps: VerifyFindingHostClaimDeps,
+  log: HostFactLog,
+  writeFact: Readonly<HostExchangeFact>,
+  privActor: string,
+  mintLedger: HostCanaryMintRecord[],
+): Promise<FieldScopeObject | null> {
+  const factory = deps.entityFactory
+  if (!factory) return null
+  const kind = inferEntityKindFromPath(writeFact.pathAndQuery.split(/[?#]/)[0] ?? '/')
+  const out = await factory.mintAndBind(
+    privActor,
+    kind,
+    'victim_seed',
+    `field_scope:${writeFact.exchangeId}`,
+    {
+      transport: async req => {
+        const res = await deps.transport({ ...req, principalId: privActor })
+        recordArm(log, deps, { ...req, headers: { ...req.headers } }, privActor, res)
+        return res
+      },
+      mintCanary: persona =>
+        mintTenancyCanaryIntoLedger(
+          { purpose: 'victim_seed', principalId: persona },
+          deps.personas,
+          mintLedger,
+        )!.token,
+    },
+  )
+  if (!out.ok) return null
+  const idx = mintLedger.findIndex(m => m.canary === out.handle.canary)
+  const seeded = log.getExchange(out.handle.createExchangeId)
+  if (idx >= 0 && seeded)
+    mintLedger[idx] = {
+      ...mintLedger[idx]!,
+      mintedInExchangeId: seeded.exchangeId,
+      mintedSeq: seeded.seq,
+    }
+  return { canary: out.handle.canary, newId: out.handle.entityId, needsReadProof: false }
+}
+
+async function verifyFieldScopeClaim(
+  args: HostClaimArgs,
+  deps: VerifyFindingHostClaimDeps,
+  ids: readonly string[],
+) {
+  const fieldPath = args.fieldPath?.trim() ?? ''
+  const segs = fieldPath.split('.').filter(Boolean)
+  if (segs.length === 0) return reject('field_path_missing', 'Pass fieldPath.')
+  const cited = ids.map(id => deps.factLog.getExchange(id)).filter(f => f !== undefined)
+  if (cited.length < 3)
+    return reject('field_scope_trace_incomplete', 'Cite [write, canonicalRead, alternateRead].')
+  const [writeFact, canonFact, altFact] = [cited[0]!, cited[1]!, cited[2]!]
+  const { privActor, lowActor } = pickFieldScopePersonas(
+    writeFact.actor,
+    altFact.actor,
+    deps.personas,
+  )
+  if (!privActor || !lowActor || privActor === lowActor)
+    return reject('principal_not_distinct', 'Need distinct actors.')
+  if (!deps.personas.has(privActor) || !deps.personas.has(lowActor))
+    return reject('terminal_actor_unapproved', 'Need approved personas.')
+  const mintLedger: HostCanaryMintRecord[] = []
+  const log = createHostFactLog()
+  const minted = await mintFieldScopeObject(deps, log, writeFact, privActor, segs, mintLedger)
+  if (minted && 'verified' in minted) return minted
+  const obj =
+    minted ?? (await factorySeedFieldScopeObject(deps, log, writeFact, privActor, mintLedger))
+  if (!obj)
+    return reject(
+      'field_scope_mint_slot_missing',
+      'privilegedWrite must accept the canary at fieldPath and return the created id (or the run must know a create recipe).',
+    )
+  const oldId = extractPrimaryId(writeFact.rawResponseBody)
+  const rb = (f: Readonly<HostExchangeFact>, credsOnly = false): ArmOverrides => {
+    const body = rebindId(f.rawRequestBody, oldId, obj.newId) ?? undefined
+    return {
+      path: rebindId(f.pathAndQuery, oldId, obj.newId) ?? f.pathAndQuery,
+      ...(body !== undefined ? { body } : {}),
+      credsOnly,
+    }
+  }
+  const privRead = await sendArm(log, deps, canonFact, privActor, rb(canonFact))
+  if (privRead && obj.needsReadProof && !(privRead.rawResponseBody ?? '').includes(obj.canary))
+    return reject(
+      'field_scope_object_unresolved',
+      'The created id could not be bound to the minted canary: the privileged canonical read under it does not show it.',
+    )
+  const anonCtrl = await sendArm(log, deps, altFact, null, rb(altFact, true))
+  const lowBefore = await sendArm(log, deps, canonFact, lowActor, rb(canonFact))
+  const lowBypass = await sendArm(log, deps, altFact, lowActor, rb(altFact))
+  const lowAfter = await sendArm(log, deps, canonFact, lowActor, rb(canonFact))
+  if (!privRead || !anonCtrl || !lowBefore || !lowBypass || !lowAfter)
+    return reject('transport_error', 'Target unreachable.')
+  const claim = {
+    oracle: 'field_scope_rls' as const,
+    canary: obj.canary,
+    objectId: obj.newId,
+    fieldPath,
+    privilegedExchangeId: privRead.exchangeId,
+    witnessExchangeId: lowBypass.exchangeId,
+  }
+  return settleHost(
+    deps,
+    args,
+    { oracle: 'field_scope_rls', claim, mintLedger },
+    log,
+    lowBypass.exchangeId,
+  )
+}
+
+export async function verifyHostClaim(
+  oracle: HostClaimOracleId,
+  args: HostClaimArgs,
+  deps: VerifyFindingHostClaimDeps,
+  ids: readonly string[],
+): Promise<KernelVerdictSettlement> {
+  if (oracle === 'step_up_bypass') return verifyStepUpClaim(args, deps, ids)
+  if (oracle === 'field_scope_rls') return verifyFieldScopeClaim(args, deps, ids)
+  const facts = deps.factLog.orderedExchanges(ids)
+  if (facts.length === 0) return reject('trace_not_found', 'No cited exchanges exist in session.')
+  if (oracle === 'anti_abuse_parity') {
+    const controlId = args.terminalExchangeId?.trim() || facts.at(-1)!.exchangeId
+    const burstIds = facts.filter(f => f.exchangeId !== controlId).map(f => f.exchangeId)
+    const claim = { oracle, invalidBurstExchangeIds: burstIds, validControlExchangeId: controlId }
+    return settleHost(deps, args, { oracle, claim }, deps.factLog, controlId, [
+      ...burstIds,
+      controlId,
+    ])
+  }
+  const handlerRef = args.handlerRef?.trim() ?? ''
+  if (!deps.repoRoot || !handlerRef) return reject('handler_ref_missing', 'Pass handlerRef.')
+  const att = attestSignedUrlHandler(deps.repoRoot, handlerRef)
+  if (!att.attested) return reject(att.reason, 'Pass a valid repo-relative handlerRef.')
+  const mint =
+    (args.terminalExchangeId ? deps.factLog.getExchange(args.terminalExchangeId) : undefined) ??
+    facts.at(-1)!
+  const p = mint.actor ? deps.personas.get(mint.actor) : undefined
+  const isPriv =
+    mint.actor &&
+    mint.actor !== ANON_PRINCIPAL &&
+    classifyPersonaMetadata({
+      handle: p?.handle ?? mint.actor,
+      roleLabel: p?.roleLabel ?? null,
+      privilege: p?.privilege ?? mint.actorPrivilege ?? mint.actorRole ?? null,
+      tenantRef: p?.tenantRef ?? null,
+    }).elevated
+  const personaPrivilege =
+    !mint.actor || mint.actor === ANON_PRINCIPAL ? 'anon' : isPriv ? 'privileged' : 'unprivileged'
+  const request = signedUrlUploadPolicyCustodyRequest({
+    handler: att.witness,
+    mint,
+    personaPrivilege,
+    nowMs: Date.now(),
+  })
+  return settleHost(deps, args, { oracle, request }, deps.factLog, mint.exchangeId, [
+    mint.exchangeId,
+  ])
+}
