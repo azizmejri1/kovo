@@ -4,12 +4,14 @@
  *     (adds ONLY kernel-bindable premises; an attested router-directory admin sibling guard binds per round);
  *   - C25 auto-resolution when both refs are omitted: the ONE authoritative `resolveVerifiedRolePremise` lookup over the
  *     run repo's extracted policy model, bound to the replayed probe's operation key and converted through the shared
- *     `buildHostRolePremisesFromPolicy` (a guard whose evidence does not name the role binds nothing).
+ *     `buildHostRolePremisesFromPolicy` (a guard whose evidence does not name the role binds nothing; an attested
+ *     sibling-handler premise binds only the mutation-scoped premises that builder derives from it).
  * The kernel still runs with `attestedPremiseOnly: true` (no role-defining inference) and re-validates every premise.
  */
 import {
   attestSiblingRolePremise,
   resolveVerifiedRolePremise,
+  type VerifiedRolePremise,
 } from '../../discovery/audit/sibling-role-attestation.ts'
 import {
   extractPolicyModel,
@@ -31,7 +33,7 @@ export interface HostPremisesAttestedEvent {
 export interface HostPremisesResolvedEvent {
   readonly type: 'swarm.verify_finding.host_premises_resolved'
   readonly resolved: boolean
-  readonly premiseKind: 'whitebox_guard_premise' | 'schema_role_annotation' | null
+  readonly premiseKind: VerifiedRolePremise['kind'] | null
   readonly bound: number
 }
 
@@ -69,7 +71,11 @@ export function autoResolvedRolePremises(
   const built = buildHostRolePremisesFromPolicy([
     {
       kind: verified.kind,
-      resource: `${verified.file}:${verified.line}`,
+      // An attested sibling premise binds its lattice guard to the resource group the extractor attested.
+      resource:
+        verified.kind === 'sibling_handler_premise'
+          ? verified.resource
+          : `${verified.file}:${verified.line}`,
       operationHint: verified.operationKey,
       requiredRoles: [verified.requiredRole],
       file: verified.file,

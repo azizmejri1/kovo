@@ -93,39 +93,68 @@ const sameTrpcProcedure = (hint: string | undefined, ref: string): boolean => {
 const rankOf = (role: string | undefined): number =>
   role === undefined ? ROLE_RANK.length : ROLE_RANK.indexOf(role)
 
-/** A host-verified role premise guarding one canonical operation (white-box guard or schema annotation evidence). */
+/** A host-verified role premise guarding one canonical operation (white-box guard, attested sibling, or schema annotation). */
 export interface VerifiedRolePremise {
   readonly operationKey: string
   /** Least privileged role every premise bound to the operation still requires (conservative lower bound). */
   readonly requiredRole: string
-  readonly kind: 'whitebox_guard_premise' | 'schema_role_annotation'
+  readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise' | 'schema_role_annotation'
+  readonly resource: string
   readonly file: string
   readonly line: number
   readonly evidenceSummary: string
 }
-/** Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). */
+/**
+ * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). GraphQL
+ * operations keep their `#gql:` opId while the `/graphql` and `/metadata` mounts (one schema, two transports) collapse.
+ */
 const keyShape = (key: string): string =>
-  key.replace(/\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|#|$)/g, '/:id')
+  key
+    .replace(/\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|#|$)/g, '/:id')
+    .replace(/^(\S+ )\/(?:graphql|metadata)(?=#gql:)/i, '$1/graphql')
+const sameOperation = (hint: string, key: string): boolean =>
+  keyShape(canonicalRoleOperationKey(hint)) === keyShape(key) || sameTrpcProcedure(hint, key)
+const floorOf = (roles: readonly string[]): string | undefined => rankRoles(privRoles(roles)).at(-1)
+/** Read operations never bind a sibling inference (speculative on a read), mirroring the kernel premise builder. */
+const READ_KEY_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
 
 /**
- * C25: the ONE authoritative, fail-closed lookup of the host-verified role premise guarding `operationKey` (any route
- * shape: REST template, `#gql:` / `#next-action:` suffix, tRPC procedure path), normalized to the canonical
- * `OperationKey` the extractor emits. Sibling-handler premises (an UNGUARDED handler) never count; a key bound by
- * several premises resolves to the least privileged role any of them requires; no privileged premise => `undefined`.
+ * A `sibling_handler_premise` (the probed handler omits the guard its siblings enforce) counts only when the model
+ * itself carries a verified white-box guard on a DIFFERENT handler of the same resource in the same file (or, for an
+ * admin-or-higher floor, the same router directory) requiring at least the premise's floor role. Never on a read.
  */
-export function resolveVerifiedRolePremise(
+function attestedSibling(
+  model: Pick<PolicyModel, 'rolePremises'>,
+  p: ExtractedRolePremise,
+  key: string,
+): boolean {
+  const floor = floorOf(p.requiredRoles)
+  if (floor === undefined || READ_KEY_RE.test(key) || READ_KEY_RE.test(p.operationHint))
+    return false
+  const dir = dirname(p.file)
+  return model.rolePremises.some(
+    g =>
+      g.kind === 'whitebox_guard_premise' &&
+      g.resource === p.resource &&
+      !sameOperation(g.operationHint, key) &&
+      (g.file === p.file ||
+        (dir !== '.' && dirname(g.file) === dir && rankOf(floor) <= rankOf('admin'))) &&
+      rankOf(floorOf(g.requiredRoles)) <= rankOf(floor),
+  )
+}
+
+function resolvePremise(
   model: Pick<PolicyModel, 'rolePremises'>,
   operationKey: string,
+  withSiblings: boolean,
 ): VerifiedRolePremise | undefined {
   const key = canonicalRoleOperationKey(operationKey)
-  type Verified = ExtractedRolePremise & { readonly kind: VerifiedRolePremise['kind'] }
   const hits = model.rolePremises.filter(
-    (p): p is Verified =>
-      p.kind !== 'sibling_handler_premise' &&
-      (keyShape(canonicalRoleOperationKey(p.operationHint)) === keyShape(key) ||
-        sameTrpcProcedure(p.operationHint, key)),
+    p =>
+      sameOperation(p.operationHint, key) &&
+      (p.kind !== 'sibling_handler_premise' || (withSiblings && attestedSibling(model, p, key))),
   )
-  const floors = hits.map(p => rankRoles(privRoles(p.requiredRoles)).at(-1))
+  const floors = hits.map(p => floorOf(p.requiredRoles))
   if (floors.length === 0 || floors.some(r => r === undefined)) return undefined
   const requiredRole = rankRoles(floors as string[]).at(-1)!
   const p = hits[floors.indexOf(requiredRole)]!
@@ -133,10 +162,25 @@ export function resolveVerifiedRolePremise(
     operationKey: key,
     requiredRole,
     kind: p.kind,
+    resource: p.resource,
     file: p.file,
     line: p.line,
     evidenceSummary: p.evidenceSummary,
   }
+}
+
+/**
+ * C25: the ONE authoritative, fail-closed lookup of the host-verified role premise guarding `operationKey` (any route
+ * shape: REST template, `#gql:` / `#next-action:` suffix, tRPC procedure path), normalized to the canonical
+ * `OperationKey` the extractor emits. A sibling-handler premise (an UNGUARDED handler) counts only when attested by a
+ * verified sibling guard (`attestedSibling`); a key bound by several premises resolves to the least privileged role any
+ * of them requires; no privileged premise => `undefined`.
+ */
+export function resolveVerifiedRolePremise(
+  model: Pick<PolicyModel, 'rolePremises'>,
+  operationKey: string,
+): VerifiedRolePremise | undefined {
+  return resolvePremise(model, operationKey, true)
 }
 
 /**
@@ -185,7 +229,7 @@ export function attestSiblingRolePremise(
   )
   // The target operation's OWN verified premise (route-bound middleware, Pundit, schema annotation) at or above the
   // sibling's tier means the handler is not weaker, whatever its symbol-level rules say (fail-closed).
-  const own = resolveVerifiedRolePremise(model, operationKey)
+  const own = resolvePremise(model, operationKey, false)
   if (own && rankOf(own.requiredRole) <= rankOf(requiredRole)) return no('handler_not_weaker')
   const sib = scoped[0]!
   const premise: AttestedRolePremise =
