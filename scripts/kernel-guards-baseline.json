@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 87,
-    "totalBytes": 2671692,
+    "totalBytes": 2673019,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -407,7 +407,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/missing-authentication.ts": {
-      "bytes": 24258,
+      "bytes": 25585,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,
