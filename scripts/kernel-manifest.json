@@ -50,6 +50,7 @@
     "src/server/kernel/oracles/timing-dose.ts",
     "src/server/kernel/oracles/universal-impact.ts",
     "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
+    "src/server/kernel/receipts/composite-clean-replay.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
     "src/server/kernel/receipts/script-replay.ts",
@@ -658,6 +659,16 @@
     },
     {
       "file": "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+      ]
+    },
+    {
+      "file": "src/server/kernel/receipts/composite-clean-replay.ts",
       "reasons": [
         "call_graph_reachable"
       ],

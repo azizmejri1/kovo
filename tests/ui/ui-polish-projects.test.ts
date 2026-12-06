@@ -332,8 +332,15 @@ async function connectGithubCardGeometry(page: Page, scope: string) {
   })
 }
 
+// getBoundingClientRect includes the popup's enter `scale` transform, so a
+// fixed delay can sample mid-transition on a loaded CI runner (a tall mobile
+// dialog at scale .98 reads ~6px low). Wait for every running animation on the
+// dialog subtree to finish so only real layout shifts are measured.
 async function dialogTop(page: Page): Promise<number> {
-  return page.$eval('[data-slot=dialog-content]', el => Math.round(el.getBoundingClientRect().top))
+  return page.$eval('[data-slot=dialog-content]', async el => {
+    await Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished.catch(() => undefined)))
+    return Math.round(el.getBoundingClientRect().top)
+  })
 }
 
 // Dialog-top anchoring checks (A-063): Math.round on a centered dialog's

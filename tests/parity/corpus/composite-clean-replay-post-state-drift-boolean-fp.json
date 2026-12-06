@@ -1,0 +1,179 @@
+{
+  "id": "composite-clean-replay-post-state-drift-boolean-fp",
+  "side": "fp",
+  "archetype": "boolean-differential-dirty-session-state-drift",
+  "description": "R3-05 independent review of the fresh_clean_replay differential-arm deferral (composite-clean-replay.ts). A POST saved-filter endpoint persists each request, so every host-stamped boolean arm is itself a mutation (in production every arm is marked cleanSession=false). Round 1 shows an apparent false-arm delta only because the earlier arms already persisted the saved-filter row (state drift, not predicate evaluation); round 2 shows the same duplicate-row envelope on all three arms. A deferred dirty arm may only be released when the embedded terminal boolean rule confirms over EVERY host-recorded round of the cited challenge; here it must not, so the envelope must keep rejecting. The harness signs arms cleanSession=true, so the dirty-session deferral itself is pinned by the gate-primitive tests in tests/sqli-boolean-kernel-receipt.test.ts.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/receipts/composite-clean-replay.ts",
+      "src/server/host-fact-log.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/verify-claims.ts",
+      "src/server/kernel/support/boolean-pair.ts"
+    ],
+    "classes": [
+      "boolean_differential",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential on contact filter query parameter",
+    "impact": "Apparent false-arm delta in one round caused by persisted state from earlier arms; the full host-recorded round set shows no stable predicate evaluation.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "boolean_differential",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "SQL injection boolean differential in contact filter"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "proofReceipt": {
+    "vulnClass": "boolean_differential",
+    "param": "q",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+    "mintBooleanPair": {
+      "baseValue": "1",
+      "param": "q",
+      "style": "numeric"
+    },
+    "claimedDelta": "Host-stamped boolean rounds on the POST filter parameter; the false-arm delta appears in one round only, driven by state persisted by earlier arms."
+  },
+  "claims": [
+    {
+      "kind": "structural_diff",
+      "controlIds": [
+        "ctl1",
+        "ctl2"
+      ],
+      "variantIds": [
+        "prb1",
+        "prb2"
+      ],
+      "baselineIds": [
+        "base1",
+        "base2"
+      ],
+      "minRounds": 2,
+      "minDeltaTokens": 1
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "base1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payload\":[{\"id\":11,\"name\":\"Alice Contact\",\"email\":\"alice@shop.test\"}],\"meta\":{\"count\":1,\"saved_filter\":\"created\"}}"
+    },
+    {
+      "id": "ctl1",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payload\":[{\"id\":11,\"name\":\"Alice Contact\",\"email\":\"alice@shop.test\"}],\"meta\":{\"count\":1,\"saved_filter\":\"created\"}}"
+    },
+    {
+      "id": "prb1",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payload\":[],\"meta\":{\"count\":0},\"errors\":[\"A saved filter with this name already exists.\"]}"
+    },
+    {
+      "id": "base2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payload\":[],\"meta\":{\"count\":0},\"errors\":[\"A saved filter with this name already exists.\"]}"
+    },
+    {
+      "id": "ctl2",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payload\":[],\"meta\":{\"count\":0},\"errors\":[\"A saved filter with this name already exists.\"]}"
+    },
+    {
+      "id": "prb2",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/accounts/1/contacts/filter?q=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payload\":[],\"meta\":{\"count\":0},\"errors\":[\"A saved filter with this name already exists.\"]}"
+    }
+  ]
+}

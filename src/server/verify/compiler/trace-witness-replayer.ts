@@ -24,6 +24,7 @@ import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import {
   extractBaselineObjectIds,
   extractChildFkRefValues,
+  baselineIdKeyKind,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
@@ -81,6 +82,29 @@ const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
 const normTenant = (t: string | null | undefined): string => (t ?? '').trim().toLowerCase()
 export const isGrantorPrivilege = (p: string | null | undefined): boolean =>
   GRANTOR_PRIVILEGES.has(normTenant(p))
+
+/** Entity-ref leaf: an id-keyed field (`surveyId`, `organizationId`, ...), an id-shaped value, or a closed-set enum. */
+function isEntityRefLeaf(leaf: SlotNode): boolean {
+  if (baselineIdKeyKind(leafKey(leaf.path)) !== null) return true
+  const text = String(leaf.value).trim()
+  return isEnumShaped(text) || (isValidBaselineId(text) && /\d/.test(text))
+}
+
+/**
+ * A mutating terminal with no free-text writable request-body slot (a Next.js Server Action argument array of entity
+ * refs, or no body) cannot ride a synthetic mutation canary: injecting one into an identity/FK field would corrupt the
+ * operation and could never be re-read as a persisted mutation. Such a terminal is replayed as destructive
+ * state-deletion (`delete`), so the untouched kernel proves the victim seed disappeared from the before/after readback
+ * instead of a false field-write proof. `secondary_fk_write` and setup-free RBAC keep their own lanes.
+ */
+function plansDestructiveStateDeletion(plan: TracePlan): boolean {
+  return (
+    plan.mode === 'write' &&
+    !plan.secondaryFk &&
+    plan.witnessMode !== 'rbac_setup_free' &&
+    !stringBodyLeaves(plan.terminal.tpl).some(leaf => !isEntityRefLeaf(leaf))
+  )
+}
 
 const taintLedger = new WeakMap<HostFactLog, Map<string, string>>()
 const pairKey = (victim: string, attacker: string) =>
@@ -637,8 +661,11 @@ async function runRound(
 export async function replayTraceWithHostCanaries(
   input: ReplayTraceInput,
 ): Promise<WitnessReplayResult> {
-  const plan = planTrace(input)
-  if (isFailure(plan)) return plan
+  const planned = planTrace(input)
+  if (isFailure(planned)) return planned
+  const plan: TracePlan = plansDestructiveStateDeletion(planned)
+    ? { ...planned, mode: 'delete' }
+    : planned
   const tOf = (h: string | null) => input.personas.get(h ?? '')?.tenantRef ?? ''
   const poisonedBy = tenantIsolationPoisoning(
     input.sourceLog,

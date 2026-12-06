@@ -19,9 +19,16 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
+import {
+  resolveDeferredDiffArms,
+  verifyFreshCleanReplay,
+} from '../src/server/kernel/receipts/composite-clean-replay.ts'
+import type { CleanReplayScope } from '../src/server/kernel/receipts/composite-clean-replay.ts'
+import type { HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import {
   buildAgentScriptReceipt,
+  buildProofReceipt,
   defaultHostMintedOracle,
   verifyReceipt,
   type HostMintedBooleanPairChallenge,
@@ -641,5 +648,263 @@ describe('C-7: a boolean differential reproduces across ALL host-recorded rounds
       claims: [claim],
     })
     assert.equal(built, null)
+  })
+})
+
+describe('fresh_clean_replay: host-stamped single-hop differential POST arms', () => {
+  const FILTER_ROUTE = '/api/v1/accounts/1/contacts/filter'
+  const SHORTCUT_POLICY = {
+    compositeOptions: { attackerPersonas: ['attacker'], forbiddenShortcutPersonas: ['owner'] },
+  }
+
+  /** POST timing differential: 5 interleaved host-stamped control/probe arms on one (dirty) session. */
+  const timingTwin = (opts: { cleanSession?: boolean; separated?: boolean } = {}) => {
+    const log = new HostFactLog({ runId: RUN_ID })
+    const bind = { origin: ORIGIN, method: 'POST', route: FILTER_ROUTE, param: 'body:q' }
+    const challenge = defaultHostMintedOracle.mintTimingChallenge('sqli', 2_000, undefined, {
+      runId: RUN_ID,
+      ...bind,
+    })
+    const ids: string[] = []
+    for (let i = 0; i < 5; i += 1) {
+      for (const arm of ['control', 'probe'] as const) {
+        const id = `${arm === 'control' ? 'tc' : 'tp'}${i}`
+        log.recordExchange({
+          seq: ids.length + 1,
+          exchangeId: id,
+          method: 'POST',
+          origin: ORIGIN,
+          pathAndQuery: FILTER_ROUTE,
+          status: 200,
+          actor: 'attacker',
+          ...(opts.cleanSession !== undefined ? { cleanSession: opts.cleanSession } : {}),
+          requestHeaders: { 'content-type': 'application/json' },
+          rawRequestBody: JSON.stringify({
+            q: arm === 'control' ? challenge.controlToken : challenge.delayToken,
+            page: 1,
+          }),
+          rawResponseBody: JSON.stringify({
+            payload: [{ id: 1, name: 'contact' }],
+            meta: { count: 1 },
+          }),
+          durationMs: arm === 'probe' && opts.separated !== false ? 2_100 + i : 35 + i,
+          hostTimingChallenge: defaultHostMintedOracle.stampTimingChallengeArm(challenge, arm, {
+            ...bind,
+            exchangeId: id,
+          }),
+          arm,
+        })
+        ids.push(id)
+      }
+    }
+    const receipt = buildProofReceipt({
+      vulnClass: 'timing',
+      target: { origin: ORIGIN, method: 'POST', pathAndQuery: FILTER_ROUTE, param: 'body:q' },
+      exchangeIds: ids,
+      claimedDelta: 'Host-minted timing delay separation on the filter body parameter.',
+    })
+    return { log, receipt }
+  }
+
+  test('positive: dirty-session POST boolean arms with host pair stamps confirm through the envelope', () => {
+    const twin = booleanTwin({ cleanSession: false })
+    const envelope = evaluateSingleHopProductionEnvelope(
+      twin.log,
+      buildReceipt(twin),
+      SHORTCUT_POLICY,
+    )
+    assert.equal(envelope.confirmed, true, envelope.reason)
+    assert.equal(envelope.singleHop?.rule, 'boolean')
+    const res = outcomeForTwin(twin, built =>
+      evaluateSingleHopProductionEnvelope(twin.log, built, SHORTCUT_POLICY),
+    )
+    assert.equal(res.verdict.confirmed, true, res.verdict.detail ?? res.verdict.reason)
+  })
+
+  test('clean twin: dirty-session POST boolean arms with identical responses still reject (0 FP)', () => {
+    const twin = booleanTwin({ cleanSession: false, hardened: true })
+    const envelope = evaluateSingleHopProductionEnvelope(twin.log, buildReceipt(twin), {})
+    assert.equal(envelope.confirmed, false)
+  })
+
+  test('positive: dirty-session POST timing arms with host timing stamps confirm; flat latency rejects', () => {
+    const vuln = timingTwin({ cleanSession: false })
+    const envelope = evaluateSingleHopProductionEnvelope(
+      vuln.log,
+      { receipt: vuln.receipt },
+      SHORTCUT_POLICY,
+    )
+    assert.equal(envelope.confirmed, true, envelope.reason)
+    assert.equal(envelope.singleHop?.rule, 'timing')
+    const flat = timingTwin({ cleanSession: false, separated: false })
+    const flatEnv = evaluateSingleHopProductionEnvelope(flat.log, { receipt: flat.receipt }, {})
+    assert.equal(flatEnv.confirmed, false)
+    assert.equal(flatEnv.composite?.failedStage, 'terminal_impact')
+  })
+
+  test('negative: an unstamped dirty-session exchange cited beside stamped arms rejects at replay_mode', () => {
+    const twin = booleanTwin({ cleanSession: false })
+    twin.log.recordExchange({
+      seq: 0,
+      exchangeId: 'dirty-unstamped',
+      method: 'POST',
+      origin: ORIGIN,
+      pathAndQuery: ROUTE,
+      status: 200,
+      actor: 'attacker',
+      cleanSession: false,
+      requestHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ email: 'kovo' }),
+      rawResponseBody: JSON.stringify({ user: { id: 7, name: 'alice' } }),
+      arm: 'probe',
+    })
+    const built = buildReceipt(twin)
+    const cited = {
+      ...built,
+      receipt: { ...built.receipt, exchangeIds: ['dirty-unstamped', ...built.receipt.exchangeIds] },
+    }
+    const envelope = evaluateSingleHopProductionEnvelope(twin.log, cited, {})
+    assert.equal(envelope.confirmed, false)
+    assert.equal(envelope.composite?.failedStage, 'replay_mode')
+    assert.match(envelope.reason, /"dirty-unstamped" marked cleanSession=false/)
+  })
+
+  test('negative: AuthZ-class receipts over stamped dirty-session arms reject at replay_mode', () => {
+    const twin = booleanTwin({ cleanSession: false })
+    const built = buildReceipt(twin)
+    for (const vulnClass of ['idor', 'bola', 'bfla', 'privilege_escalation']) {
+      const relabeled = { ...built, receipt: { ...built.receipt, vulnClass } }
+      const envelope = evaluateSingleHopProductionEnvelope(twin.log, relabeled, {})
+      assert.equal(envelope.confirmed, false, vulnClass)
+      assert.equal(envelope.composite?.failedStage, 'replay_mode', vulnClass)
+    }
+  })
+
+  test('negative: a forbidden privileged persona on stamped dirty-session arms rejects at attacker_provenance', () => {
+    const owner = booleanTwin({ cleanSession: false, actor: 'owner' })
+    const envelope = evaluateSingleHopProductionEnvelope(
+      owner.log,
+      buildReceipt(owner),
+      SHORTCUT_POLICY,
+    )
+    assert.equal(envelope.confirmed, false)
+    assert.equal(envelope.composite?.failedStage, 'attacker_provenance')
+  })
+
+  test('R3-05: dirty-session POST arms whose rounds drift (state persisted by earlier arms) never release the deferral', () => {
+    const drift = booleanTwin({ cleanSession: false, hardenedRounds: [2] })
+    const envelope = evaluateSingleHopProductionEnvelope(
+      drift.log,
+      buildReceipt(drift),
+      SHORTCUT_POLICY,
+    )
+    assert.equal(envelope.confirmed, false)
+    assert.notEqual(envelope.composite?.failedStage, undefined)
+  })
+
+  test('R3-05: a cited dirty arm stamped by a different (unverified) pair challenge never rides a confirmed one', () => {
+    const twin = booleanTwin({ cleanSession: false })
+    const other = defaultHostMintedOracle.mintBooleanPair('kovo', {
+      style: 'numeric',
+      binding: { runId: RUN_ID, origin: ORIGIN, method: 'POST', route: ROUTE, param: BODY_PARAM },
+    })
+    const minted = defaultHostMintedOracle.stampBooleanPairArm(other, 'false', {
+      origin: ORIGIN,
+      method: 'POST',
+      route: ROUTE,
+      param: BODY_PARAM,
+      exchangeId: 'foreign-pair-arm',
+    })
+    twin.log.recordExchange({
+      seq: 0,
+      exchangeId: 'foreign-pair-arm',
+      method: 'POST',
+      origin: ORIGIN,
+      pathAndQuery: ROUTE,
+      status: 200,
+      actor: 'attacker',
+      cleanSession: false,
+      requestHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ email: minted.mintedValue }),
+      rawResponseBody: JSON.stringify({ user: { id: 7, name: 'alice' } }),
+      hostBooleanPair: minted,
+      arm: 'probe',
+    })
+    const built = buildReceipt(twin)
+    const cited = {
+      ...built,
+      receipt: {
+        ...built.receipt,
+        exchangeIds: ['foreign-pair-arm', ...built.receipt.exchangeIds],
+      },
+    }
+    const envelope = evaluateSingleHopProductionEnvelope(twin.log, cited, SHORTCUT_POLICY)
+    assert.equal(envelope.confirmed, false)
+  })
+
+  describe('gate primitive: deferral is scoped to 1-hop, 0-edge, non-AuthZ stamped differential rules', () => {
+    const pairStamp = { challengeId: 'pair-a' } as HostTranscriptEntry['hostBooleanPair']
+    const entry = (id: string, stamped: boolean): HostTranscriptEntry =>
+      ({
+        exchangeId: id,
+        cleanSession: false,
+        ...(stamped ? { hostBooleanPair: pairStamp } : {}),
+        step: { id, method: 'POST', route: ROUTE, pathAndQuery: ROUTE, status: 200, arm: 'probe' },
+      }) as unknown as HostTranscriptEntry
+    const scope = (over: Partial<CleanReplayScope> = {}, stamped = true): CleanReplayScope => {
+      const e = entry('p1', stamped)
+      return {
+        r: { hops: [{}], causalEdges: [] },
+        cls: 'sqli',
+        isCross: false,
+        isPrivEsc: false,
+        opt: {},
+        execItems: [{ id: 'p1', e }],
+        exOf: id => (id === 'p1' ? e : undefined),
+        ...over,
+      }
+    }
+    const confirmedBoolean = {
+      confirmed: true,
+      vulnClass: 'sqli',
+      rule: 'boolean' as const,
+      reason: 'ok',
+      observed: '',
+      expected: '',
+      evidence: { hostBooleanPairIds: ['pair-a'] },
+    }
+
+    test('a stamped dirty arm in the eligible scope defers and resolves only against the verified challenge', () => {
+      const s = scope()
+      const gate = verifyFreshCleanReplay(s)
+      assert.equal(gate.ok, true)
+      assert.equal(resolveDeferredDiffArms(gate, s, confirmedBoolean), null)
+      for (const tv of [
+        undefined,
+        { ...confirmedBoolean, confirmed: false },
+        { ...confirmedBoolean, rule: 'impact' as const },
+        { ...confirmedBoolean, rule: 'timing' as const, evidence: { challengeId: 'pair-a' } },
+        { ...confirmedBoolean, evidence: { hostBooleanPairIds: ['pair-other'] } },
+        { ...confirmedBoolean, evidence: {} },
+      ]) {
+        assert.match(resolveDeferredDiffArms(gate, s, tv) ?? '', /marked cleanSession=false/)
+      }
+    })
+
+    test('multi-hop, causal-edge, cross-tenant, priv-esc, AuthZ-class or unstamped scopes never defer', () => {
+      for (const over of [
+        { r: { hops: [{}, {}], causalEdges: [] } },
+        { r: { hops: [{}], causalEdges: [{}] } },
+        { isCross: true },
+        { isPrivEsc: true },
+        { cls: 'idor' },
+        { cls: 'bfla' },
+        { cls: 'sqli_error' },
+      ] satisfies Partial<CleanReplayScope>[]) {
+        const gate = verifyFreshCleanReplay(scope(over))
+        assert.equal(gate.ok, false, JSON.stringify(over))
+      }
+      assert.equal(verifyFreshCleanReplay(scope({}, false)).ok, false)
+    })
   })
 })
