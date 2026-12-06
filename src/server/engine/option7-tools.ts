@@ -17,6 +17,7 @@ import {
   semanticHttpStatus,
 } from '../protocol/index.ts'
 import { redact, type NamedSecret } from '../redact.ts'
+import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import {
   assertPersonaOriginScope,
@@ -496,6 +497,7 @@ async function executeHttpSend(
     : cachedGet
       ? { previouslySeenStatus: cachedGet.status, previouslySeenExchangeId: cachedGet.exchangeId }
       : {}
+  const sentAtMs = Date.now()
   const response = await ctx.deps.transport({
     origin: rawOriginTrimmed,
     method,
@@ -561,6 +563,7 @@ async function executeHttpSend(
       actor: isAnonPrincipal(principalId.toLowerCase()) ? null : principalId,
       sessionRole: effectiveArm ?? 'probe',
       durationMs: response.durationMs,
+      ...liveExchangeWallClock({ sentAtMs, durationMs: response.durationMs }),
     })
   }
   const rateLimitHeaders = extractRateLimitResponseHeaders(response.headers ?? rawCap?.headers)

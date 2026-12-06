@@ -5,6 +5,7 @@
  */
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import { OPTION7_REJECT_PREVIEW_CHARS } from '../run-safety-budgets.ts'
+import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import { assertPersonaOriginScope } from './broker-policy.ts'
 import { normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import { buildDuplicateKeyJsonBody } from './duplicate-key-json.ts'
@@ -463,6 +464,7 @@ export async function executeRaceBurst(
       Math.max(2, Math.floor(Number.isFinite(requestedCount) ? requestedCount : 4)),
     )
     const race = ctx.deps.raceTransport ?? fanOutRace(ctx.deps.transport)
+    const sentAtMs = Date.now()
     const responses = await race({
       origin: target.origin,
       method,
@@ -506,6 +508,7 @@ export async function executeRaceBurst(
           actor: isAnonPrincipal(principalId.toLowerCase()) ? null : principalId,
           sessionRole: 'probe',
           durationMs: r.durationMs,
+          ...liveExchangeWallClock({ sentAtMs, durationMs: r.durationMs }),
         })
       }
       return exId

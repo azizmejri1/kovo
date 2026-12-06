@@ -8,6 +8,8 @@
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
+import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
+import { createV9BrokerTransport, type V9EgressCtx } from '../src/server/engine/live-egress.ts'
 import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.ts'
 import { HostFactLog, type HostExchangeFactInput } from '../src/server/host-fact-log.ts'
 import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
@@ -190,5 +192,126 @@ describe('verify_finding plumbs live host OOB collector custody into Mode A/B', 
     const without = await executeVerifyFinding({ oracle: 'ssrf', exchangeIds }, base)
     assert.equal(without.verified, false)
     if (!without.verified) assert.equal(without.rejectedBy, 'kernel:oob_custody')
+  })
+})
+
+describe('live egress stamps the wall clock OOB custody binds to (no hand-stamped startedAt)', () => {
+  const LIVE_RUN = 'run-oob-live-egress-0001'
+  const LIVE_PROBE = 'kovo-canary-aaaaaaaaaaaaaaaaaaaaaaaa'
+  const LIVE_CONTROL = 'kovo-canary-bbbbbbbbbbbbbbbbbbbbbbbb'
+
+  /**
+   * Drives the production `createV9BrokerTransport` -> `recordV9Exchange` seam against a fake broker. The fake target
+   * fetches the live collector carrier mid-request (the canary broker stamps the receipt); the inert twin carries the
+   * bare token and stays silent unless `controlFetched`.
+   */
+  function liveEgress(opts: { controlFetched?: boolean } = {}) {
+    const hits: Record<string, Hit[]> = { [LIVE_PROBE]: [], [LIVE_CONTROL]: [] }
+    const runOf: Record<string, string> = { [LIVE_PROBE]: LIVE_RUN, [LIVE_CONTROL]: LIVE_RUN }
+    const canary: HostOobBrokerView = {
+      checkCanary(token, options) {
+        const owned =
+          runOf[token] !== undefined && (!options?.runId || runOf[token] === options.runId)
+        return { found: owned, hits: owned ? (hits[token] ?? []) : [] }
+      },
+    }
+    const factLog = new HostFactLog()
+    let n = 0
+    const broker = {
+      executeHttp: async (req: { method: string; pathAndQuery: string; body?: string }) => {
+        const t0 = Date.now()
+        await new Promise(r => setTimeout(r, 5))
+        for (const token of [LIVE_PROBE, LIVE_CONTROL]) {
+          const fetched = token === LIVE_PROBE || opts.controlFetched === true
+          if (fetched && (req.body ?? '').includes(token))
+            hits[token]!.push({ protocol: 'http', timestamp: Date.now() })
+        }
+        await new Promise(r => setTimeout(r, 5))
+        return {
+          origin: ORIGIN,
+          finalOrigin: ORIGIN,
+          redirectOrigins: [],
+          method: req.method,
+          pathAndQuery: req.pathAndQuery,
+          personaHandle: null,
+          status: 200,
+          mediaType: 'application/json',
+          reqHeaders: {},
+          respHeaders: { 'content-type': 'application/json' },
+          setCookies: [],
+          bodyPreview: '{"ok":true}',
+          body: '{"ok":true}',
+          bodySha256: '',
+          bodyBytes: 11,
+          bodyTruncated: false,
+          durationMs: Date.now() - t0,
+        }
+      },
+    }
+    const e = {
+      host: {
+        signal: new AbortController().signal,
+        broker,
+        storage: { checkBudgetExceeded: () => false, noteEndpointProbe: () => {}, event: () => {} },
+        exchangeRecorder: { record: () => ({ id: `ex-live-${++n}` }) },
+        trace: { count: () => {} },
+      },
+      run: { id: LIVE_RUN, scopeRevision: 1 },
+      assignmentId: 'asg-oob-live',
+      grant: { origin: ORIGIN, personas: new Map(), canRead: () => true, audit: () => {} },
+      secrets: [],
+      metrics: { terminationReason: 'completed', probesSent: 0 },
+      recordedExchanges: [],
+      exchangeMeta: new Map(),
+      principalTiers: new Map(),
+      deadlineMs: Date.now() + 60_000,
+      breaker: new HostTimeoutBreaker(),
+      factLog,
+    } as unknown as V9EgressCtx
+    const send = createV9BrokerTransport(e)
+    const post = (url: string) =>
+      send({
+        origin: ORIGIN,
+        method: 'POST',
+        path: '/api/webhooks/test',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project: 3, url }),
+        principalId: 'anon',
+      })
+    const oobCollector = hostOobCollectorFromBroker(canary, LIVE_RUN, () =>
+      factLog.orderedExchanges(),
+    )
+    return { factLog, post, oobCollector }
+  }
+
+  async function settleLive(opts: { controlFetched?: boolean } = {}) {
+    const { factLog, post, oobCollector } = liveEgress(opts)
+    const probe = await post(`${COLLECTOR}${LIVE_PROBE}`)
+    const control = await post(LIVE_CONTROL)
+    const exchangeIds = [probe.exchangeId, control.exchangeId]
+    for (const id of exchangeIds) {
+      const f = factLog.getExchange(id)
+      assert.ok(f, `fact ${id} recorded by live egress`)
+      assert.ok(Number.isSafeInteger(f.startedAt), 'live egress stamps a safe-integer startedAt')
+      assert.ok(Number.isSafeInteger(f.endedAt), 'live egress stamps a safe-integer endedAt')
+      assert.ok(f.startedAt! <= f.endedAt!)
+    }
+    return verifyNonAuthzFinding({
+      oracle: 'ssrf',
+      factLog,
+      exchangeIds,
+      runId: LIVE_RUN,
+      oobCollector,
+    })
+  }
+
+  test('live broker callback during a recorded probe confirms through the kernel', async () => {
+    const v = await settleLive()
+    assert.equal(v.verified, true, JSON.stringify(v))
+    if (v.verified) assert.equal(v.oracleId, 'oob_custody')
+  })
+
+  test('clean twin: control carrier also fetched on the live seam rejects', async () => {
+    assert.equal(code(await settleLive({ controlFetched: true })), 'oob_inert_control_fetched')
   })
 })
