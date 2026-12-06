@@ -17,9 +17,6 @@ const ARRAY_INDEX_RE = /^\d+$/
 const ID_SUFFIX_WORD_RE = /^(?:ids?|uids?|uuids?|guids?)$/
 // @syntactic-regex: identifier grammar — a bare generic primary-key leaf (`id` / `uuid`).
 const GENERIC_ID_KEY_RE = /^(?:id|uuid)$/i
-/** Structural envelope / meta keys that never name a relation (Mode 3 FK slots, nested ORM `id` owners). */
-export const NON_FK_KEY_RE =
-  /^(?:id|uuid|ok|status|type|kind|message|error|errors|data|result|json|title|name|description|note|body|content|text|query|operationName)$/i
 
 /** Slot path segments after the location root (`body.0.a.b.0` -> `0 a b 0`); JSON pointers keep every segment. */
 function postRootSegments(slotPath: string): string[] {
@@ -59,9 +56,11 @@ export const entityKindStem = (key: string): string =>
   idStem(key) || (ID_SUFFIX_WORD_RE.test(key.toLowerCase()) ? '' : key)
 
 /**
- * Mode 3 relation-field candidates of a writable body slot holding a baseline-shaped id (nearest first): a
- * self-describing relation key (`projectId`, `team_id`, array element `tagIds.0`), or every non-meta ancestor of a
- * nested ORM `id` / `uuid` (`parent.connect.id` -> `connect`, `parent`). A flat `{ id }` / `{ data: { id } }` has none.
+ * Mode 3 relation-field candidates of a writable body slot holding an opaque baseline-shaped id (`isValidBaselineId`: no
+ * whitespace prose), nearest first, decided by structure alone (zero word lists): the slot's own property key
+ * (`projectId`, `team_id`, array element `tagIds.0`), or — for a generic `id` / `uuid` leaf nested >= 2 objects deep
+ * (a reference object inside a relation: `parent.connect.id` -> `connect`, `parent`) — every non-id ancestor. A
+ * one-level `{ data: { id } }` is the record's own payload and a flat `{ id }` has no owner, so neither has any.
  */
 export function fkRelationFields(
   leaf: Pick<SlotNode, 'mutable' | 'location' | 'path' | 'value'>,
@@ -72,22 +71,12 @@ export function fkRelationFields(
   const segs = raw.length > 0 && ENVELOPE_KEY_RE.test(raw[0]!) ? raw.slice(1) : raw
   const key = segs.at(-1)
   if (!key) return []
-  if (!NON_FK_KEY_RE.test(key)) return [key]
-  if (!GENERIC_ID_KEY_RE.test(key)) return []
-  return [...segs.slice(0, -1)].reverse().filter(s => !NON_FK_KEY_RE.test(s))
+  if (!GENERIC_ID_KEY_RE.test(key)) return [key]
+  const owners = segs.slice(0, -1).filter(s => !GENERIC_ID_KEY_RE.test(s))
+  return owners.length >= 2 ? owners.reverse() : []
 }
 
 /** Nearest Mode 3 relation field of a body slot (`fkRelationFields`), or `null` when it is not FK-shaped. */
 export const fkBodySlotField = (
   leaf: Pick<SlotNode, 'mutable' | 'location' | 'path' | 'value'>,
 ): string | null => fkRelationFields(leaf)[0] ?? null
-
-/** FK-shaped body slot for the `secondary_fk_unplannable` gate: an id-word key (`tagIds`) or a nested ORM `id`. */
-export const isFkShapedBodySlot = (
-  leaf: Pick<SlotNode, 'mutable' | 'location' | 'path' | 'value'>,
-): boolean => {
-  const field = fkBodySlotField(leaf)
-  if (field === null) return false
-  const key = slotPropertyKey(leaf.path)
-  return idStem(key) !== '' || GENERIC_ID_KEY_RE.test(key)
-}

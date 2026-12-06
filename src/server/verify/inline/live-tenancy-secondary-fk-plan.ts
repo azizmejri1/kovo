@@ -19,15 +19,12 @@ import {
   isCleanEmptyQueryGet,
   isNamedTenant,
   isValidBaselineId,
-  MAX_BASELINE_ID_SCAN,
   norm,
   sameConcretePathAndQuery,
   snakeKey,
   TENANCY_MUT_CANARY_RE,
 } from './live-tenancy-baseline-helpers.ts'
 
-const NON_FK_META_RE =
-  /^(?:id|uuid|ok|status|type|kind|message|error|errors|data|result|json|title|name|description|note)$/i
 const FK_FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 // @syntactic-regex: wire-grammar — transport envelope keys (`json` / `variables` / `params`) wrapping the argument object.
 const WRAPPER_SKIP_PATH_RE = /^(?:json|variables|params)$/i
@@ -58,7 +55,7 @@ interface BodyFkCandidate {
   /** Non-numeric key path from the body root (top-level `json` / `variables` / `params` envelopes skipped). */
   readonly path: readonly string[]
   readonly value: string
-  /** True iff the terminal key is a generic `id` / `uuid` nested under a relation key (Prisma `parent.connect.id`). */
+  /** True iff the terminal key is a generic `id` / `uuid` nested under a non-positional key (Prisma `parent.connect.id`). */
   readonly genericIdLeaf: boolean
 }
 interface ScanState {
@@ -103,7 +100,7 @@ function collectBodyFkCandidates(
   }
   if (Array.isArray(node)) {
     const pk = path[path.length - 1] ?? ''
-    const fkArray = Boolean(pk) && FK_FIELD_NAME_RE.test(pk) && !NON_FK_META_RE.test(pk)
+    const fkArray = Boolean(pk) && FK_FIELD_NAME_RE.test(pk)
     for (const x of boundedElements(node, st)) {
       if (typeof x === 'string' && fkArray && isValidBaselineId(x.trim())) {
         if (room()) out.push({ path, value: x.trim(), genericIdLeaf: false })
@@ -114,11 +111,9 @@ function collectBodyFkCandidates(
   for (const [k, v] of Object.entries(node as Rec)) {
     const nextPath = WRAPPER_SKIP_PATH_RE.test(k) && path.length === 0 ? path : [...path, k]
     if (typeof v === 'string' && FK_FIELD_NAME_RE.test(k) && isValidBaselineId(v.trim())) {
-      const nestedId =
-        GENERIC_ID_LEAF_RE.test(k) &&
-        path.some(s => !NON_FK_META_RE.test(s) && !POSITIONAL_ARG_RE.test(s))
-      if ((!NON_FK_META_RE.test(k) || nestedId) && room())
-        out.push({ path: nextPath, value: v.trim(), genericIdLeaf: NON_FK_META_RE.test(k) })
+      const genericIdLeaf = GENERIC_ID_LEAF_RE.test(k)
+      if ((!genericIdLeaf || path.some(s => !POSITIONAL_ARG_RE.test(s))) && room())
+        out.push({ path: nextPath, value: v.trim(), genericIdLeaf })
     } else if (v && typeof v === 'object') collectBodyFkCandidates(v, out, st, depth + 1, nextPath)
   }
 }
@@ -239,38 +234,52 @@ function decodeBodyForFk(raw: unknown): unknown {
   return raw && typeof raw === 'object' ? raw : null
 }
 
-function scanBodyFk(raw: unknown, onTruncated: ScanTruncatedSink | undefined) {
+const samePath = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((s, i) => s === b[i])
+
+/**
+ * Body FK candidates rebased on the attacker mutation canary's DTO container (zero word lists): an opaque
+ * baseline-shaped id value (`isValidBaselineId`: no whitespace prose) under any key, except a generic `id` / `uuid` that
+ * sits directly in the canary container — that is the mutated record's own primary key, never a secondary FK.
+ */
+function scanBodyFk(raw: unknown, canary: string, onTruncated: ScanTruncatedSink | undefined) {
   const st: ScanState = { truncated: false, seen: new WeakSet() }
   const body = decodeBodyForFk(raw)
-  const candidates: BodyFkCandidate[] = []
-  collectBodyFkCandidates(body, candidates, st)
-  if (st.truncated) onTruncated?.(SECONDARY_FK_SCAN_TRUNCATED_COUNTER)
-  return { body, candidates }
+  const found: BodyFkCandidate[] = []
+  collectBodyFkCandidates(body, found, st)
+  const containerSt: ScanState = { truncated: false, seen: new WeakSet() }
+  const containerPath = findCanaryContainerPath(body, canary, containerSt) ?? []
+  if (st.truncated || containerSt.truncated) onTruncated?.(SECONDARY_FK_SCAN_TRUNCATED_COUNTER)
+  const candidates = found.filter(
+    c => !c.genericIdLeaf || !samePath(c.path.slice(0, -1), containerPath),
+  )
+  return { body, candidates, containerPath }
 }
 
 /**
  * C5-P2 FK-reference anchor (apps with no parent-collection route, e.g. no `GET /teams`): unique valid scalar values of
  * `fkField`'s relation key (`team_id` / `teamId` / `team`) on DIRECT collection-array rows of a listing (`GET /tasks`).
  * Selection only — ownership/partition proof (victim-only + distinct attacker FK on the same field) stays in the kernel.
- * A listing nested past `SECONDARY_FK_SCAN_BUDGETS.maxListingDepth` notifies `onScanTruncated` once (never silent).
+ * A listing nested past `SECONDARY_FK_SCAN_BUDGETS.maxListingDepth`, or holding more than `limit` (default
+ * `maxListingRefs`) unique refs, notifies `onScanTruncated` once (never silent).
  */
 export function extractChildFkRefValues(
   node: unknown,
   fkField: string,
   opts: { readonly limit?: number; readonly onScanTruncated?: ScanTruncatedSink | undefined } = {},
 ): string[] {
-  const limit = opts.limit ?? MAX_BASELINE_ID_SCAN
+  const limit = opts.limit ?? SECONDARY_FK_SCAN_BUDGETS.maxListingRefs
   const leaf = snakeKey(fkField.split('.').pop() ?? ''),
     stem = leaf.replace(FK_ID_SUFFIX_RE, '')
-  if (!stem || NON_FK_META_RE.test(stem) || ID_KEY_RE.test(stem.replace(/_/g, ''))) return []
+  if (!stem || ID_KEY_RE.test(stem.replace(/_/g, ''))) return []
   const keys: ReadonlySet<string> = new Set([leaf, stem, `${stem}_id`]),
     out: string[] = [],
     outSet = new Set<string>(),
     visitedNodes = new WeakSet<object>()
   let truncated = false
   const walk = (cur: unknown, depth: number): void => {
-    if (out.length >= limit || !cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
-    if (depth > SECONDARY_FK_SCAN_BUDGETS.maxListingDepth) {
+    if (!cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
+    if (out.length >= limit || depth > SECONDARY_FK_SCAN_BUDGETS.maxListingDepth) {
       truncated = true
       return
     }
@@ -287,15 +296,13 @@ export function extractChildFkRefValues(
       if (!row || typeof row !== 'object') continue
       for (const [k, v] of Object.entries(row as Rec)) {
         const val = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''
-        if (
-          keys.has(snakeKey(k)) &&
-          isValidBaselineId(val) &&
-          !outSet.has(val) &&
-          out.length < limit
-        ) {
-          outSet.add(val)
-          out.push(val)
+        if (!keys.has(snakeKey(k)) || !isValidBaselineId(val) || outSet.has(val)) continue
+        if (out.length >= limit) {
+          truncated = true
+          continue
         }
+        outSet.add(val)
+        out.push(val)
       }
     }
   }
@@ -380,10 +387,17 @@ export function hasSecondaryFkWriteSignal(params: {
   /** Response JSON of other-tenant clean collection GETs (C5-P2 child-listing FK-reference anchors). */
   readonly otherTenantReads?: readonly unknown[]
 }): boolean {
+  const bodyStr = jsonText(params.probeBody)
+  const mutCanary = params.hostMintLedger.find(
+    m =>
+      m.purpose === 'attacker_mutation' &&
+      TENANCY_MUT_CANARY_RE.test(m.canary) &&
+      bodyStr.includes(m.canary),
+  )?.canary
+  if (!mutCanary) return false
   // Routing pre-check only: the authoritative `resolveSecondaryFkWritePlan` walk reports truncation telemetry.
-  const { candidates } = scanBodyFk(params.probeBody, undefined)
-  if (candidates.length === 0) return false
-  const hasFk = candidates.some(
+  const { candidates } = scanBodyFk(params.probeBody, mutCanary, undefined)
+  return candidates.some(
     p =>
       params.baselineIdsByOtherTenant.has(p.value) ||
       params.hostMintLedger.some(
@@ -396,14 +410,6 @@ export function hasSecondaryFkWriteSignal(params: {
       (params.otherTenantReads ?? []).some(j =>
         extractChildFkRefValues(j, p.path.join('.')).includes(p.value),
       ),
-  )
-  if (!hasFk) return false
-  const bodyStr = jsonText(params.probeBody)
-  return params.hostMintLedger.some(
-    m =>
-      m.purpose === 'attacker_mutation' &&
-      TENANCY_MUT_CANARY_RE.test(m.canary) &&
-      bodyStr.includes(m.canary),
   )
 }
 
@@ -478,11 +484,12 @@ export function resolveSecondaryFkWritePlan(params: {
       exHasToken(probe, m.canary, 'req'),
   )
   if (!mutMint) return null
-  const { body, candidates } = scanBodyFk(probe.requestBody, onScanTruncated)
+  const { candidates, containerPath } = scanBodyFk(
+    probe.requestBody,
+    mutMint.canary,
+    onScanTruncated,
+  )
   if (candidates.length === 0) return null
-  const containerSt: ScanState = { truncated: false, seen: new WeakSet() }
-  const containerPath = findCanaryContainerPath(body, mutMint.canary, containerSt) ?? []
-  if (containerSt.truncated) onScanTruncated?.(SECONDARY_FK_SCAN_TRUNCATED_COUNTER)
 
   const baseMints = hostMintLedger.filter(
     m =>

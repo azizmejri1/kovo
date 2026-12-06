@@ -353,8 +353,11 @@ test('slotPropertyKey skips array indices and location roots; idStem is boundary
     'connect',
     'parent',
   ])
-  for (const flat of ['body.id', 'body.0.id', 'body.data.id'])
+  for (const flat of ['body.id', 'body.0.id', 'body.data.id', 'body.0.team.id'])
     assert.equal(fkBodySlotField(leaf(flat, SURVEY['org-a']!)), null, flat)
+  // Zero word lists: whitespace prose is never an id value, whatever its key.
+  assert.equal(fkBodySlotField(leaf('body.0.surveyId', 'Q3 survey 2024 draft')), null)
+  assert.equal(fkBodySlotField(leaf('body.0.title', 'Q3 survey 2024 draft')), null)
 })
 
 test('mutation canary never overwrites an id ref, URL or enum array element even when they are longer', () => {
@@ -473,6 +476,15 @@ test('secondaryFkField rebases onto the canary DTO container and keeps genuine r
   )
 })
 
+test("the mutated record's own generic id (canary DTO sibling) is never a secondary FK; a nested ref still is", () => {
+  const v = SURVEY['org-a']!
+  assert.equal(fieldFor({ data: { id: v, title: MUT } }, { id: v, title: MUT }), null)
+  assert.equal(
+    fieldFor({ data: { title: MUT, team: { id: v } } }, { id: 'wh_7', title: MUT, teamId: v }),
+    'team.id',
+  )
+})
+
 test('a clipped secondary-FK body walk reports structured truncation telemetry (never silent)', () => {
   const v = SURVEY['org-a']!
   const filler = Array.from(
@@ -521,6 +533,26 @@ test('child-listing FK-ref walk past maxListingDepth reports truncation instead 
   const deep = wrap(SECONDARY_FK_SCAN_BUDGETS.maxListingDepth + 1)
   assert.deepEqual(extractChildFkRefValues(deep, 'team_id', { onScanTruncated }), [])
   assert.deepEqual(extractChildFkRefValues(deep, 'team_id', { onScanTruncated }), [])
+  assert.deepEqual(seen, ['verify.secondary_fk.body_scan_truncated'])
+})
+
+test('child-listing FK-ref walk past maxListingRefs unique refs reports truncation instead of a silent clip', () => {
+  const cap = SECONDARY_FK_SCAN_BUDGETS.maxListingRefs
+  const rows = Array.from({ length: cap + 1 }, (_, i) => ({
+    team_id: `team_${i.toString(36)}_q7k2`,
+  }))
+  const seen: string[] = []
+  const onScanTruncated = onceScanTruncatedSink(c => seen.push(c))
+  assert.equal(
+    extractChildFkRefValues(rows.slice(0, cap), 'team_id', { onScanTruncated }).length,
+    cap,
+  )
+  assert.deepEqual(seen, [])
+  const refs = extractChildFkRefValues(rows, 'team_id', { onScanTruncated })
+  assert.deepEqual(
+    refs,
+    rows.slice(0, cap).map(r => r.team_id),
+  )
   assert.deepEqual(seen, ['verify.secondary_fk.body_scan_truncated'])
 })
 

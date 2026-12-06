@@ -529,10 +529,12 @@ export const VERIFY_PAYLOAD_MAX_LEAF_DEPTH = 16
 /** Witness replay: JSON/Flight leaves walked per recorded response; past it the planner fails closed + emits telemetry. */
 export const WITNESS_RESPONSE_MAX_JSON_LEAVES = 4096
 /**
- * Secondary-FK body walk (depth / array elements / pairs) + child-listing FK-ref walk depth (`maxListingDepth`); a
- * clipped walk emits `verify.secondary_fk.body_scan_truncated`.
+ * Secondary-FK body walk (depth / array elements / pairs) + child-listing FK-ref walk (`maxListingDepth` depth,
+ * `maxListingRefs` unique refs); a clipped walk emits `verify.secondary_fk.body_scan_truncated`.
  */
-export const SECONDARY_FK_SCAN_BUDGETS = { maxDepth: 6, maxArrayElements: 64, maxPairs: 512, maxListingDepth: 8 } as const
+export const SECONDARY_FK_SCAN_BUDGETS = {
+  maxDepth: 6, maxArrayElements: 64, maxPairs: 512, maxListingDepth: 8, maxListingRefs: 4096,
+} as const
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 

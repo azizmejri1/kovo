@@ -19,16 +19,22 @@ import {
   seedRejection,
   stringBodyLeaves,
 } from './trace-witness-seed-slots.ts'
-import {
-  isArrayElementSlot,
-  isFkShapedBodySlot,
-  slotPropertyKey,
-} from './trace-witness-slot-key.ts'
+import { idStem, isArrayElementSlot, slotPropertyKey } from './trace-witness-slot-key.ts'
+
+/**
+ * FK-shaped body slot for the `secondary_fk_unplannable` gate, by structure alone (zero word lists): a syntactic id-word
+ * key (`tagIds` / `team_id` / `folderUuid`; prose keys such as `title` have no `idStem`) holding an opaque entity-ref value.
+ */
+const isFkShapedBodySlot = (leaf: SlotNode): boolean =>
+  leaf.mutable &&
+  leaf.location === 'body' &&
+  idStem(slotPropertyKey(leaf.path)) !== '' &&
+  isEntityRefSlotValue(leaf)
 
 /** A write Mode 3 could carry: an FK-shaped body slot (`tagIds.0`, `projectId`) AND a distinct mutation-canary slot. */
 function canCarrySecondaryFkWrite(terminal: TraceStep): boolean {
   const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(terminal.tpl)
-  return hasCanarySlot && fkLeaves.some(l => isFkShapedBodySlot(l) && isEntityRefSlotValue(l))
+  return hasCanarySlot && fkLeaves.some(isFkShapedBodySlot)
 }
 
 /** True when the terminal body names one of the attacker's own scope entities (a host container for a victim FK). */
