@@ -779,21 +779,3 @@ export function extractPrimaryId(raw: string | null | undefined, needle?: string
   walk(parseJsonSafe(raw), 0)
   return ids.size === 1 ? [...ids][0]! : null
 }
-
-export function injectFieldCanary(
-  raw: string | null,
-  segs: readonly string[],
-  c: string,
-): string | null {
-  const parsed = parseJsonSafe(raw)
-  if (!isPlainObj(parsed)) return null
-  const vars =
-    typeof parsed.query === 'string' && isPlainObj(parsed.variables) ? parsed.variables : null
-  const pre = vars
-    ? !Object.hasOwn(vars, segs[0]!) && isPlainObj(vars.input)
-      ? ['variables', 'input']
-      : ['variables']
-    : []
-  const text = JSON.stringify(mutateJsonPath(parsed, [...pre, ...segs], 'set', c) ?? '')
-  return text.includes(c) && text.indexOf(c) === text.lastIndexOf(c) ? text : null
-}
