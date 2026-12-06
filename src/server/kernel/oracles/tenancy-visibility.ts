@@ -348,9 +348,9 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
  * unresolvable subtree falls back to the full-response scan.
  */
 export function isShareOrGrantFact(
-  f0: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null, teamAudience = false,
+  f0: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null, dflt: ReadonlySet<string> | null = null,
 ): boolean {
-  const fact = (teamAudience && withoutTeamAudience(f0)) || f0
+  const fact = dflt?.size ? { ...f0, responseJson: stripPairs(f0.responseJson, dflt) } : f0 // C26: `serverDefaultedEnums`
   const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
   if (explicitFlag === true || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
   const scope = includeResponse && victimId ? victimResponseScope(fact.responseJson, victimId) : null
@@ -475,56 +475,64 @@ function responseScopeHasShare(scope: readonly unknown[], res: Nouns): boolean {
   return hasShareOrGrantInput({ requestJson: withoutCallerRelation(scope) }) || responseNodeHasShare(scope, 0, res)
 }
 
-/**
- * C26 (R3-05): within-team audience enum values (Documenso `visibility: "EVERYONE"` = everyone in the OWNER's team, plus
- * narrower role tiers). Never public, never `org`/`workspace` (may span tenants) or `members` (may be all users).
- */
-const TEAM_AUDIENCE_VALUES: Readonly<Record<string, 1>> = Object.freeze({
-  everyone: 1, team: 1, teammembers: 1, managerandabove: 1, admin: 1,
-})
-const TEAM_AUDIENCE_KEYS: Readonly<Record<string, 1>> = Object.freeze({ visibility: 1, visibilitylevel: 1, audience: 1 })
-const GLOBAL_PUBLIC_TOKENS: ReadonlySet<string> = new Set([
-  'public', 'publicly', 'anyone', 'anonymous', 'anon', 'unauthenticated', 'world', 'guest',
-])
-const GLOBAL_PUBLIC_KEY_RE = /(?:share|sharing|publiclink|publicurl|publictoken|token|link|url|anonymous|guest|world)/
-const normKey = (k: string): string => k.toLowerCase().replace(/[^a-z0-9]/g, '')
-const isTeamAudienceEntry = (k: string, v: unknown): boolean =>
-  Object.hasOwn(TEAM_AUDIENCE_KEYS, normKey(k)) && typeof v === 'string' && Object.hasOwn(TEAM_AUDIENCE_VALUES, normKey(v))
-/** Fail-closed global-public marker anywhere: public-ish key head/stem, share/link/token key, or public-ish string token. */
-function hasGlobalPublicMarker(node: unknown, d = 0): boolean {
-  if (d > 8) return true
-  if (typeof node === 'string') return splitKeyTokens(node).some(t => GLOBAL_PUBLIC_TOKENS.has(t))
-  if (!node || typeof node !== 'object') return false
-  if (Array.isArray(node)) return node.some(x => hasGlobalPublicMarker(x, d + 1))
-  return Object.entries(node as Record<string, unknown>).some(([k, v]) => keyHasPublicHead(k) || GLOBAL_PUBLIC_KEY_RE.test(normKey(k))
-    || splitKeyTokens(k).some(t => GLOBAL_PUBLIC_TOKENS.has(t)) || hasGlobalPublicMarker(v, d + 1))
-}
-function stripTeamAudience(node: unknown, d = 0): unknown {
-  if (d > 8 || !node || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map(x => stripTeamAudience(x, d + 1))
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (!isTeamAudienceEntry(k, v)) out[k] = stripTeamAudience(v, d + 1)
-  return out
+/** C26: digit-free enum shape (never an id, token, or free text); JSON-boolean text is a flag, never an enum. */
+const ENUM_RE = /^[A-Za-z][A-Za-z_-]{0,47}$/, LINK_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|\/)/i
+const nk = (k: string): string => k.toLowerCase().replace(/[^a-z0-9]/g, '')
+const pk = (k: string, v: string): string => `${nk(k)}\u0000${v}`
+const isBoolText = (v: string): boolean => { try { return typeof JSON.parse(v.toLowerCase()) === 'boolean' } catch { return false } }
+/** Every key and scalar the caller sent; `false` (fail closed) past the depth bound. */
+function collectSent(n: unknown, out: Set<string>, d = 0): boolean {
+  if (d > 8) return false
+  if (n === null || typeof n !== 'object') return n === null || n === undefined || Boolean(out.add(nk(String(n))))
+  return Object.entries(n).every(([k, v]) => (Array.isArray(n) || out.add(nk(k))) && collectSent(v, out, d + 1))
 }
 /**
- * C26: the fact minus intra-tenant audience entries, or `null` (no bypass) on any global-public marker, an unparsed
- * request body, or a raw body that is not the parsed JSON. Callers gate this on strict cross-tenant + anon proven denied.
+ * Unsent enum values on affirmative audience keys (`visibilityKeyPolarity` 'pos': private-stem keys keep the F1-c policy,
+ * grantee maps are never stripped). `false` (fail closed) past the depth bound or on any unsent link-shaped value.
  */
-export function withoutTeamAudience(fact: FactExchange): FactExchange | null {
-  if (hasGlobalPublicMarker(fact.requestJson) || hasGlobalPublicMarker(fact.responseJson)) return null
-  const body = typeof fact.requestBody === 'string' ? fact.requestBody.trim() : ''
-  const parsed = fact.requestJson !== undefined && fact.requestJson !== null
-  if (body && (!parsed || canonicalBodyText(fact.requestJson) !== canonicalBodyText(body))) return null
-  const requestJson = stripTeamAudience(fact.requestJson)
-  const requestBody = body ? JSON.stringify(requestJson) : fact.requestBody
-  return { ...fact, requestJson, requestBody, responseJson: stripTeamAudience(fact.responseJson) }
+function collectDefaults(n: unknown, sent: ReadonlySet<string>, out: Set<string>, d = 0): boolean {
+  if (d > 8) return false
+  return !n || typeof n !== 'object' || Object.entries(n).every(([k, v]) => {
+    if (typeof v !== 'string') return collectDefaults(v, sent, out, d + 1)
+    if (sent.has(nk(v))) return true
+    if (LINK_RE.test(v.trim())) return false
+    if (!Array.isArray(n) && ENUM_RE.test(v) && !isBoolText(v) && !sent.has(nk(k)) && visibilityKeyPolarity(k, undefined) === 'pos') {
+      out.add(pk(k, v))
+    }
+    return true
+  })
+}
+function stripPairs(n: unknown, p: ReadonlySet<string>, d = 0): unknown {
+  if (d > 8 || !n || typeof n !== 'object') return n
+  if (Array.isArray(n)) return n.map(x => stripPairs(x, p, d + 1))
+  return Object.fromEntries(Object.entries(n).filter(([k, v]) => typeof v !== 'string' || !p.has(pk(k, v)))
+    .map(([k, v]) => [k, stripPairs(v, p, d + 1)]))
 }
 /**
- * C26: the intra-tenant audience bypass gate: some anonymous exchange on the probe's exact target is auth-denied
- * (401/403) and none on that target succeeded. Strict cross-tenant (never peer/unauth) is the caller's conjunct.
+ * C26 behavioral share gate for a strict cross-tenant read anchored on the victim create (never peer/unauth/baseline): the
+ * (key, value) pairs of enum strings the server DEFAULTED on the created object (the caller sent neither key nor value in
+ * path, query, headers, or body; never the attacker's tenant/persona). `null` (no bypass) unless the create is a parsed
+ * non-read without share/grant/public input or unsent links and, on the probe's exact target after the create, an anon
+ * exchange is 401/403 and an authenticated cross-tenant outsider is denied/not-found (B10a: anon denial alone cannot rule
+ * out an authenticated-wide audience; the probe persona needs a differing request), with no anon/outsider success there.
+ * Booleans are never stripped, so a `true` public flag still vetoes.
  */
-export function teamAudienceAnonDenied(graph: EvidenceFactGraph, anon: readonly OracleExchangeLike[], probe: FactExchange): boolean {
-  const facts = anon.filter(isAnonExchange).map(a => graph.exchangesById.get(oracleFactId(a)))
-    .filter((f): f is FactExchange => Boolean(f) && f!.exchangeId !== probe.exchangeId && sameConcreteTarget(f!, probe))
-  return facts.some(isAuthDenied) && !facts.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)
+export function serverDefaultedEnums(
+  graph: EvidenceFactGraph, pool: readonly OracleExchangeLike[], anchor: FactExchange, probe: FactExchange, raw: OracleExchangeLike,
+): ReadonlySet<string> | null {
+  const vt = normStr(anchor.tenant), body = typeof anchor.requestBody === 'string' ? anchor.requestBody.trim() : ''
+  if (!isNamedTenant(vt) || vt === normStr(probe.tenant) || anchor.isReadOperation || anchor.pathAndQuery.includes('%')) return null
+  if (isShareOrGrantFact(anchor, raw.isShareOrGrantMutation, false)) return null
+  if (body && (anchor.requestJson == null || canonicalBodyText(anchor.requestJson) !== canonicalBodyText(body))) return null
+  const req = (f: FactExchange): string => stableJson([f.actorPersona, f.requestHeaders, f.requestBody])
+  const on = pool.map(x => graph.exchangesById.get(oracleFactId(x))).filter((f): f is FactExchange => Boolean(f)
+    && f!.exchangeId !== probe.exchangeId && f!.seq > anchor.seq && sameConcreteTarget(f!, probe))
+  const anon = on.filter(f => !isNamedTenant(normStr(f.tenant))), out = on.filter(f => !anon.includes(f) && normStr(f.tenant) !== vt)
+  if (!anon.some(isAuthDenied) || anon.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)) return null
+  if (!out.some(f => isDeniedOrNotFoundFact(f) && req(f) !== req(probe))) return null
+  if (out.some(f => !isDeniedOrNotFoundFact(f) && (isHttp2xx(f.status) || f.semanticOutcome === 'ok'))) return null
+  const sent = new Set([nk(probe.tenant ?? ''), nk(probe.actorPersona ?? ''), ...anchor.pathAndQuery.split(/[/?&=]/).map(nk)])
+  const dflt = new Set<string>()
+  return collectSent(anchor.requestJson, sent) && collectSent(anchor.requestHeaders, sent) && collectDefaults(anchor.responseJson, sent, dflt)
+    ? dflt : null
 }

@@ -1,29 +1,33 @@
-# C26: within-team visibility enum vs globally public objects in `tenancy_canary` (audit ID ledger)
+# C26: server-defaulted audience enum vs globally public objects in `tenancy_canary` (audit ID ledger)
 
 - Date: 2026-12-06
-- Scope: confirmation-kernel `kernel/oracles/tenancy-visibility.ts` (`withoutTeamAudience`, `teamAudienceAnonDenied`,
-  `isShareOrGrantFact` `teamAudience` arm) and `kernel/oracles/tenancy-canary.ts` (gate wiring at the three
-  `victim_anchor_public_or_shared` share scans).
+- Scope: confirmation-kernel `kernel/oracles/tenancy-visibility.ts` (`serverDefaultedEnums`, the `isShareOrGrantFact`
+  `dflt` arm) and `kernel/oracles/tenancy-canary.ts` (gate wiring at the three `victim_anchor_public_or_shared` share scans).
 - Framing: defensive verification-kernel QA (control vs. variant). Clean twins keep rejecting (`0` FP).
 
 ## Audit IDs
 
 | ID | Oracle / seam | Gap | Fail-closed invariants kept |
 |----|---------------|-----|-----------------------------|
-| C26-TEAM-VISIBILITY | `tenancy_canary` anchor / seed-collection / baseline share scans | Within-team audience enums (`visibility: "EVERYONE"`/`TEAM`/`ORG`/`WORKSPACE`/`MEMBERS`, Documenso folders/templates/documents) were vetoed as `victim_anchor_public_or_shared`, blinding cross-tenant leak confirmation. | Bypass only when strictly cross-tenant (never peer/unauth) AND an anon exchange on the probe's exact target is 401/403 with no anon success there; only exact `visibility`/`visibilityLevel`/`audience` keys with a within-team enum value are stripped; any global-public marker (public-ish key/value token, share/link/token/url key) or a raw body differing from the parsed JSON disables the bypass; intervening share/grant and every later gate unchanged. |
+| C26-TEAM-VISIBILITY | `tenancy_canary` anchor / seed-collection / baseline share scans | An audience enum the server defaulted on a newly created object (the caller never asked for sharing) was vetoed as `victim_anchor_public_or_shared`, blinding cross-tenant leak confirmation on apps whose objects default to a within-team audience. | Purely behavioral, no vocabulary. Bypass only on a strict cross-tenant read anchored on the victim create (never peer / unauth / baseline), and only for enum-shaped (digit-free) strings on affirmative audience keys (existing `visibilityKeyPolarity` 'pos') whose key AND value the caller never sent (path, query, headers, body) and that are not the attacker's tenant/persona. Also required on the probe's exact target after the create: an anon 401/403 with no anon success, and an authenticated cross-tenant outsider denied/not-found (other persona, or a differing request from the probe persona) with no outsider success. Disabled by any share/grant/public input on the create, an unparsed body, a `%`-encoded create path, or any unsent link-shaped value. Booleans are never stripped (`true` public flag still vetoes); intervening share/grant and every later gate unchanged. |
 
 ## Rejecting FP pins
 
-`c26-fp-team-visibility-same-tenant-or-anon-ok` (anon 2xx on the EVERYONE folder), `c26-fp-public-visibility-cross-tenant`
-(`isPublic: true` beside EVERYONE, anon 401). `tests/tenancy-team-visibility.test.ts` adds same-tenant peer, missing / 404 / 400 /
-500 anon control, 12 global-public markers, public-ish enum values, and intervening share pins, plus clean twins that confirm.
+`c26-fp-team-visibility-same-tenant-or-anon-ok` (anon 2xx on the server-defaulted folder),
+`c26-fp-public-visibility-cross-tenant` (server-defaulted `isPublic: true` beside the enum),
+`c26-fp-org-audience-broader-than-tenant` (caller-sent audience parameter). Each pin carries an authenticated tenant-C
+outsider denial, so only its own defeating condition blocks the bypass. `tests/tenancy-team-visibility.test.ts` adds caller-sent
+audience (body / renamed key / query / path / header), share/grant inputs, same-tenant peer, missing / 404 / 400 / 500 anon,
+missing / 2xx / same-tenant / pre-create / identical-request outsider, a second outsider succeeding, private-stem keys,
+grantee maps, attacker-identity values, booleans / boolean text / tokens / links, and intervening share pins, plus clean twins.
 
 ## R3-05 independent review (claude-opus-5-5)
 
-- Defect: container audiences that may be broader than the kernel tenant (`ORG`/`ORGANIZATION`/`WORKSPACE` above a team, e.g.
-  Documenso organisations holding several teams) or authenticated-wide (`MEMBERS`/`ALL_MEMBERS`) were stripped, so a cross-tenant
-  read of an org-wide folder confirmed while anon was 401 (anon denial cannot tell team-scoped from org/authenticated-wide).
-- Fix: `TEAM_AUDIENCE_VALUES` narrowed to `everyone`/`team`/`teammembers`/`managerandabove`/`admin`; pin
-  `c26-fp-org-audience-broader-than-tenant` plus a unit FP sweep in `tests/tenancy-team-visibility.test.ts`.
-- Residual: `everyone` stays (Documenso team-scoped enum); an app whose `everyone` means every signed-in platform user with a
-  blanket anon 401 would still confirm.
+- Round 1 defect: org/workspace/authenticated-wide container audiences were stripped (anon denial cannot tell them from a
+  team audience). Pinned by `c26-fp-org-audience-broader-than-tenant`.
+- Round 2 P0s (R2/R4): the hardcoded audience / global-public wordlists and app-specific enum names in the shared kernel.
+  Fix: all wordlists deleted; the bypass is the behavioral server-default + differential-control rule above. Anon denial
+  alone would re-open the reviewed B10a class (server-defaulted `visibility: "public"` / `visibility_level:
+  "authenticated"`), so the authenticated-outsider denial is a required conjunct.
+- Residual: an object whose server-defaulted audience is authenticated-wide but where some authenticated outsider is still
+  denied on the same target (e.g. a per-user block list) would confirm.

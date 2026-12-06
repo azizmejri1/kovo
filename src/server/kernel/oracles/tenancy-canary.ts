@@ -17,7 +17,7 @@ import {
 import {
   PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact,
   isEffectiveGrant, isNamedTenant, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
-  stableJson, teamAudienceAnonDenied, type OracleExchangeLike,
+  serverDefaultedEnums, stableJson, type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 import { evaluateBoundaryWitness } from './boundary-witness.ts'
 import { assessPeerIsolation, assessPeerTier, assessUnauthClaim, assessUnauthPrivateWitness } from './tenancy-peer-unauth.ts'
@@ -353,7 +353,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const uc = unauth && assessUnauthClaim(anchor, anchorFact, probe, probeFact, input)
   if (uc) return fail(uc, 'unauth', ev)
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
-  const team = !peer && !unauth && teamAudienceAnonDenied(graph, pending, probeFact) // C26: cross-tenant, anon denied
+  const team = (mode === 'read' && !isBaseline && !peer && !unauth && serverDefaultedEnums(graph, pending, anchorFact, probeFact, anchor)) || null
   if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId, team)) {
     return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
   }

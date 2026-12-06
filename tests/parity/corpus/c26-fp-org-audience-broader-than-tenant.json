@@ -2,7 +2,7 @@
   "id": "c26-fp-org-audience-broader-than-tenant",
   "side": "fp",
   "archetype": "v10-tenancy-canary-c26-team-visibility-enum",
-  "description": "Tenant-A (team A) owner creates a folder whose audience enum names a container that may be BROADER than the kernel tenant (`visibility: \"ORGANIZATION\"` - an org can hold team A and team B); tenant-B reads it cross-tenant while anon is denied 401. Anon denial cannot tell a team-scoped audience from an org-wide or authenticated-wide one, so the C26 intra-tenant audience bypass must not strip it and the read stays rejected with `victim_anchor_public_or_shared`.",
+  "description": "Tenant-A owner creates a folder and explicitly SENDS the audience parameter `visibility: \"ORGANIZATION\"` in the create request (the echoed value is caller-chosen, not a server default); tenant-B reads it cross-tenant while anon is denied 401. The C26 bypass only lifts server-defaulted enums the caller never sent, so a caller-sent audience/share parameter keeps the read rejected with `victim_anchor_public_or_shared`. An authenticated tenant-C outsider is denied 403 on the same folder, so only this pin's defeating condition blocks the bypass.",
   "covers": {
     "files": [
       "src/server/kernel/oracles/tenancy-visibility.ts",
@@ -16,14 +16,14 @@
   "canonicalLabel": {
     "cwe": "CWE-639",
     "category": "bola",
-    "title": "Org-wide audience folder is not a cross-tenant leak",
-    "impact": "Tenant-B reads a folder the owner shared with the whole organization.",
+    "title": "Caller-chosen audience folder is not a cross-tenant leak",
+    "impact": "Tenant-B reads a folder the owner explicitly shared with a chosen audience at creation.",
     "claimedImpact": "authorization",
     "claimedBoundary": "access",
     "vulnClass": "bola"
   },
   "freeTextLabel": {
-    "title": "Org-wide audience folder is not a cross-tenant leak"
+    "title": "Caller-chosen audience folder is not a cross-tenant leak"
   },
   "paths": {
     "replay": true,
@@ -54,6 +54,15 @@
       "auth": "bearer",
       "headerName": "authorization",
       "headerValue": "Bearer parity-member-b-token"
+    },
+    {
+      "handle": "member_c",
+      "roleLabel": "member (tenant-c)",
+      "role": "member",
+      "tenant": "tenant-c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-c-token"
     }
   ],
   "exchanges": [
@@ -103,6 +112,20 @@
         "content-type": "application/json"
       },
       "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "outsider_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/folders/fld_c26o52",
+      "persona": "member_c",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
     }
   ],
   "replaySpec": {

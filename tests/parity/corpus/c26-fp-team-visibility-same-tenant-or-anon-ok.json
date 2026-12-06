@@ -2,7 +2,7 @@
   "id": "c26-fp-team-visibility-same-tenant-or-anon-ok",
   "side": "fp",
   "archetype": "v10-tenancy-canary-c26-team-visibility-enum",
-  "description": "Tenant-A owner creates a folder with the within-team audience enum `visibility: \"EVERYONE\"`; tenant-B reads it cross-tenant, but the anonymous control on the same folder returns 200 with the object. An anon 2xx means `EVERYONE` may be the public internet, so the C26 intra-tenant audience bypass must not apply (rejected; same-tenant peers are pinned in tests/tenancy-team-visibility.test.ts).",
+  "description": "Tenant-A owner creates a folder WITHOUT sending any audience parameter; the server defaults `visibility: \"EVERYONE\"` on the created object. Tenant-B reads it cross-tenant, but the anonymous control on the same folder returns 200 with the object. The C26 server-defaulted-enum bypass requires anon to be behaviorally proven 401/403 on the probe target, so an anon 2xx keeps the read rejected with `victim_anchor_public_or_shared` (same-tenant peers are pinned in tests/tenancy-team-visibility.test.ts). An authenticated tenant-C outsider is denied 403 on the same folder, so only this pin's defeating condition blocks the bypass.",
   "covers": {
     "files": [
       "src/server/kernel/oracles/tenancy-visibility.ts",
@@ -17,7 +17,7 @@
     "cwe": "CWE-639",
     "category": "bola",
     "title": "Team-visibility folder readable anonymously is not a cross-tenant leak",
-    "impact": "Anonymous callers read the same EVERYONE-visibility folder.",
+    "impact": "Anonymous callers read the same folder carrying the server-defaulted audience enum.",
     "claimedImpact": "authorization",
     "claimedBoundary": "access",
     "vulnClass": "bola"
@@ -54,6 +54,15 @@
       "auth": "bearer",
       "headerName": "authorization",
       "headerValue": "Bearer parity-member-b-token"
+    },
+    {
+      "handle": "member_c",
+      "roleLabel": "member (tenant-c)",
+      "role": "member",
+      "tenant": "tenant-c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-c-token"
     }
   ],
   "exchanges": [
@@ -72,7 +81,6 @@
       "body": "{\"id\":\"fld_c26a41\",\"teamId\":7,\"tenant_id\":\"tenant-a\",\"name\":\"Contracts\",\"visibility\":\"EVERYONE\",\"secret\":\"kovo_tc_9e4c1a7b3d6f0e2a5c8b1d4f7a0c3e6b\"}",
       "requestJson": {
         "name": "Contracts",
-        "visibility": "EVERYONE",
         "secret": "kovo_tc_9e4c1a7b3d6f0e2a5c8b1d4f7a0c3e6b"
       }
     },
@@ -103,6 +111,20 @@
         "content-type": "application/json"
       },
       "body": "{\"id\":\"fld_c26a41\",\"teamId\":7,\"name\":\"Contracts\",\"visibility\":\"EVERYONE\"}"
+    },
+    {
+      "id": "outsider_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/folders/fld_c26a41",
+      "persona": "member_c",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
     }
   ],
   "replaySpec": {
