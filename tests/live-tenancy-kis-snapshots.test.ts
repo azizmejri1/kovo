@@ -4,6 +4,7 @@
  * Every live kernel tenancy evaluation (confirmed AND rejected) must persist one secret-free `kernel_input_snapshots`
  * row through the single `liveKernelKisTaps` wiring, on every live caller of `evaluateLiveTenancyOrRbac`:
  *   - the verifier seam itself (`onTenancyCanaryEvaluated` observer),
+ *   - the host transcript adjudicator (`adjudicateTranscript` with a `kisSink`),
  *   - the `verify_finding` witness settlement (`settleKernelVerdict` with a `kisSink` thunk).
  * Each persisted row must hydrate back into a kernel input that the UNCHANGED kernel re-judges offline to the same
  * verdict, and must never carry a persona bearer credential. The taps never alter a verdict.
@@ -17,7 +18,10 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { createKernel } from '../src/server/kernel/index.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { buildFactLogFromRecordedExchanges } from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
+import {
+  adjudicateTranscript,
+  buildFactLogFromRecordedExchanges,
+} from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
 import {
   liveKernelKisTaps,
   type V11KisPersistResult,
@@ -225,6 +229,24 @@ for (const twin of ['vulnerable', 'clean'] as const) {
         [['tenancy_canary', true]],
       )
       assertTenancyRowReplays(storage, runId, tapped, s.probe)
+    })
+  })
+
+  test(`transcript adjudicator: a kisSink persists a replayable row for a ${twin === 'vulnerable' ? 'confirmed' : 'rejected'} tenancy verdict`, async () => {
+    await withKisStore(({ storage, runId, sink }) => {
+      const s = invoiceReadScenario(twin),
+        ps = personas()
+      const out = adjudicateTranscript({
+        oracleHint: 'tenancy_canary',
+        recordedExchanges: s.recorded,
+        personas: ps,
+        terminalExchangeId: s.probe,
+        hostMintLedger: s.ledger,
+        kisSink: sink,
+      })
+      assert.equal(out.adjudicatorPath, 'tenancy_canary')
+      assert.equal(out.confirmed, twin === 'vulnerable', `${out.rejectedBy}: ${out.reason}`)
+      assertTenancyRowReplays(storage, runId, out, s.probe)
     })
   })
 
