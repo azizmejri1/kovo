@@ -750,3 +750,89 @@ export const authGate = createMiddleware(async (c, next) => {
     assert.equal(decide('if (RE.test(c.req.path)) return next()', '/x'), false, 'unresolved const')
   })
 })
+
+/** Hono app whose only global middleware is `mw` (exported from `./security-headers`), decorating the response. */
+const HONO_POST_HOOK = (mw: string): Record<string, string> => ({
+  'package.json': JSON.stringify({ name: 'web' }),
+  'server/db.ts': 'export const db: any = {}\n',
+  'server/security-headers.ts': `import { createMiddleware } from 'hono/factory'
+import { HTTPException } from 'hono/http-exception'
+type HonoEnv = { Variables: { cspNonce: string } }
+const NON_PAGE = /^(\\/api\\/|\\/assets\\/)/
+function generateNonce(): string {
+  return Math.random().toString(36).slice(2)
+}
+function buildHeader(nonce: string): string {
+  return \`script-src 'nonce-\${nonce}'\`
+}
+async function requireSession(c: any) {
+  if (!c.req.header('authorization')) throw new HTTPException(401)
+  return c.req.header('authorization')
+}
+void NON_PAGE; void buildHeader; void requireSession; void generateNonce
+${mw}
+`,
+  'server/app.ts': `import { Hono } from 'hono'
+import { db } from './db'
+import { securityHeadersMiddleware } from './security-headers'
+const app = new Hono()
+app.use(securityHeadersMiddleware)
+app.post('/api/uploads/pdf', async (c) => c.json(await db.document.create({ data: await c.req.json() })))
+export default app
+`,
+})
+
+describe('sink compiler: missing_authentication through unconditional await-next() response hooks', () => {
+  const labelsFor = (files: Record<string, string>): string[] => {
+    const root = repo(files)
+    const ir = extractRouteGuardIR({ root }).records
+    const index = buildSinkEntryIndex({ repoDir: root, routeIr: ir })
+    const g = buildSinkCallGraph(root, index.files)
+    const rec = index.routeIr.find(r => r.opKey === 'http:POST /api/uploads/pdf')
+    assert.ok(rec, 'POST /api/uploads/pdf extracted')
+    assert.ok(rec.guardChain.includes('securityHeadersMiddleware'), 'middleware is in the guard chain')
+    return [...nonIdentityGuardLabels(g, rec)].sort()
+  }
+  const missingAuth = (files: Record<string, string>): string[] =>
+    ofKind(compile(files).report, 'missing_authentication').map(h => h.operationKey)
+
+  it('filters a generic createMiddleware<Env> hook with straight-line pre-next code and a void post-next return', () => {
+    const files = HONO_POST_HOOK(`export const securityHeadersMiddleware = createMiddleware<HonoEnv>(async (c, next) => {
+  const nonce = generateNonce()
+  c.set('cspNonce', nonce)
+  await next()
+  if (NON_PAGE.test(c.req.path)) return
+  c.res.headers.set('Content-Security-Policy', buildHeader(nonce))
+})`)
+    assert.deepEqual(labelsFor(files), ['securityHeadersMiddleware'])
+    assert.deepEqual(missingAuth(files), ['http:POST /api/uploads/pdf'])
+  })
+
+  it('keeps denying, early-returning or response-returning hooks as identity guards (clean twins)', () => {
+    const twins = [
+      // Depth-1 callee throws 401 before next().
+      `await requireSession(c)
+  await next()`,
+      // Returns a response before next().
+      `if (!c.req.header('authorization')) return c.redirect('/login')
+  await next()`,
+      // Void early return before next() skips the handler.
+      `if (!c.req.header('authorization')) return
+  await next()`,
+      // Post-next hook replaces the response with a response value.
+      `await next()
+  if (!c.get('cspNonce')) return c.redirect('/login')`,
+      // Own throw after next().
+      `await next()
+  if (!c.req.header('authorization')) throw new HTTPException(403)`,
+    ]
+    for (const body of twins) {
+      const mw = `export const securityHeadersMiddleware = createMiddleware<HonoEnv>(async (c, next) => {
+  ${body}
+})`
+      const files = HONO_POST_HOOK(mw)
+      assert.deepEqual(labelsFor(files), [], body)
+      assert.deepEqual(missingAuth(files), [], body)
+    }
+  })
+})

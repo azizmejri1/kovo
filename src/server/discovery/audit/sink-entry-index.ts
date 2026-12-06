@@ -416,14 +416,60 @@ function plumbingLabel(g: cg.SinkCallGraph, file: string, label: string): boolea
   ].some(list => moduleIn(spec, list))
 }
 
-/** AST-verified passthrough: {@link isPassthroughMiddlewareFn} and no depth-1 callee that denies on its own. */
+/** `next()` / `await next()` (parenthesized or not) invoking the middleware's `next` parameter. */
+function callsNext(e: ts.Expression | undefined, next: string): boolean {
+  let x = e
+  while (x && (ts.isAwaitExpression(x) || ts.isParenthesizedExpression(x))) x = x.expression
+  return !!x && ts.isCallExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === next
+}
+
+/** Own (non-nested-function) `return` statements under `n`. */
+function ownReturns(n: ts.Node): ts.ReturnStatement[] {
+  const out: ts.ReturnStatement[] = []
+  const visit = (c: ts.Node): void => {
+    if (ts.isReturnStatement(c)) out.push(c)
+    if (!isFnLike(c)) ts.forEachChild(c, visit)
+  }
+  visit(n)
+  return out
+}
+
+/**
+ * Unconditional post-hook passthrough: a top-level `await next()` / `return next()` statement that every call reaches
+ * (no own `return` before it), with only void `return;` / `return next()` afterwards, and no `throw` or `401` / `403`
+ * literal anywhere ({@link bodyDenies}). Covers response-decorating middleware (`await next(); if (re) return; ...`).
+ */
+function unconditionalNextBody(fn: ts.FunctionLikeDeclaration): boolean {
+  if (!fn.body || !ts.isBlock(fn.body) || bodyDenies(fn)) return false
+  const p1 = fn.parameters[1]
+  const next = p1 && ts.isIdentifier(p1.name) ? p1.name.text : 'next'
+  const stmts = fn.body.statements
+  const at = stmts.findIndex(
+    s =>
+      (ts.isExpressionStatement(s) && callsNext(s.expression, next)) ||
+      (ts.isReturnStatement(s) && callsNext(s.expression, next)),
+  )
+  if (at < 0) return false
+  if (stmts.slice(0, at).some(s => ownReturns(s).length > 0)) return false
+  return stmts
+    .slice(at + 1)
+    .flatMap(ownReturns)
+    .every(r => r.expression === undefined || callsNext(r.expression, next))
+}
+
+/** AST-verified passthrough body ({@link isPassthroughMiddlewareFn} or {@link unconditionalNextBody}). */
+function passthroughBody(fn: ts.FunctionLikeDeclaration): boolean {
+  return isPassthroughMiddlewareFn(fn) || unconditionalNextBody(fn)
+}
+
+/** AST-verified passthrough: {@link passthroughBody} and no depth-1 callee that denies on its own. */
 function passthroughFn(
   g: cg.SinkCallGraph,
   file: string,
   fn: ts.FunctionLikeDeclaration,
   name: string,
 ): boolean {
-  return isPassthroughMiddlewareFn(fn) && !firstHopDenies(g.reach(file, fn, name))
+  return passthroughBody(fn) && !firstHopDenies(g.reach(file, fn, name))
 }
 
 /** A middleware identifier resolving (binder resolver) to a passthrough function, or to a factory returning one. */
