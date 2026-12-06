@@ -13,7 +13,7 @@
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
-import { handlerBody, has } from './sink-polyglot-families.ts'
+import { handlerBody, has, statementAt } from './sink-polyglot-families.ts'
 
 export type ScopeEmit = (
   k: 'unscoped_orm_access',
@@ -84,17 +84,6 @@ function callerNames(body: readonly string[], py: boolean): Set<string> {
     if (fromCaller) for (const n of names) out.add(n)
   }
   return out
-}
-
-/** Statement text from line `k` through continuation lines (a Go `.Where(..)` chain, an open paren). */
-function statementAt(body: readonly string[], k: number): string {
-  let text = body[k]!
-  let depth = (text.match(/[([{]/g)?.length ?? 0) - (text.match(/[)\]}]/g)?.length ?? 0)
-  for (let j = k + 1; j < body.length && (depth > 0 || /^\s*\./.test(body[j]!)); j += 1) {
-    text += ` ${body[j]!.trim()}`
-    depth += (body[j]!.match(/[([{]/g)?.length ?? 0) - (body[j]!.match(/[)\]}]/g)?.length ?? 0)
-  }
-  return text
 }
 
 interface Lookup {

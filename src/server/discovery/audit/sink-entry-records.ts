@@ -201,6 +201,34 @@ const derive = (
 })
 
 /**
+ * True when the method at `methodIdx` only delegates upward: its body (comments, docstrings and blank lines aside) is a
+ * single `[return] super(..).<name>(..)` call or `pass`. Structural, framework-neutral.
+ */
+export function isSuperDelegation(lines: readonly string[], methodIdx: number): boolean {
+  const body = handlerBody(lines, methodIdx)
+  let k = 0
+  // Signature (possibly multi-line) ends at the first line closing with `:` (trailing comment aside).
+  while (k < body.length && !/:\s*(?:#.*)?$/.test(body[k]!)) k += 1
+  const stmts: string[] = []
+  let doc = ''
+  for (const raw of body.slice(k + 1)) {
+    const l = raw.trim()
+    if (doc) {
+      if (l.includes(doc)) doc = ''
+      continue
+    }
+    const open = /^[rubRUB]*("""|\'\'\')/.exec(l)
+    if (open && stmts.length === 0) {
+      if (l.indexOf(open[1]!, open[0].length) < 0) doc = open[1]!
+      continue
+    }
+    if (l && !l.startsWith('#')) stmts.push(l)
+  }
+  const code = stmts.join(' ')
+  return code === 'pass' || /^(?:return\s+)?super\s*\([^()]*\)\s*\.\s*\w+\s*\(.*\)$/s.test(code)
+}
+
+/**
  * Class-based view -> one record per verb method / viewset action, plus generic-base verbs at the class line. A class
  * implementing no verb itself inherits its nearest ancestor's (the whole lexical chain, cycle-safe: each class is
  * visited once); a view with no verb evidence anywhere on the chain is a read (`GET`), never a guessed mutation.
@@ -215,13 +243,18 @@ function classRecords(
   const lines = (files.get(cls.file) ?? '').split('\n')
   const body = handlerBody(lines, cls.line - 1)
   const detail = /\/:pk$/.test(rec.pathTemplate)
+  // First concrete method per verb; a `return super().post(..)` wrapper (decorator / schema shim) yields to the
+  // concrete `create` / `perform_create` it delegates to and is kept only when the verb has no concrete method.
   const own = new Map<string, number>()
+  const wrappers = new Map<string, number>()
   body.forEach((l, k) => {
     const m = /^\s+(?:async\s+)?def\s+(\w+)\s*\(/.exec(l)
     const meta = m ? CBV_METHODS.get(m[1]!) : undefined
-    if (meta && (meta[1] === undefined || meta[1] === detail) && !own.has(meta[0]))
-      own.set(meta[0], cls.line + k)
+    if (!meta || (meta[1] !== undefined && meta[1] !== detail) || own.has(meta[0])) return
+    const slot = isSuperDelegation(lines, cls.line - 1 + k) ? wrappers : own
+    if (!slot.has(meta[0])) slot.set(meta[0], cls.line + k)
   })
+  for (const [verb, line] of wrappers) if (!own.has(verb)) own.set(verb, line)
   const bases = /\(([^)]*)\)/.exec(body[0] ?? '')?.[1] ?? ''
   const inherited = GENERIC_VERBS.filter(
     ([frag, , d]) => bases.includes(frag) && (d === undefined || d === detail),

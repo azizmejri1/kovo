@@ -80,7 +80,7 @@ export const POLY_OUTBOUND =
       ),
     )
 export const POLY_REQUEST =
-  'request.args request.GET request.json request.data request.form params['
+  'request.args request.GET request.json request.data request.form request.body params['
     .split(' ')
     .concat('request.POST request.FILES request.query_params'.split(' '))
     .concat(
@@ -167,6 +167,23 @@ export function handlerBody(lines: readonly string[], start: number): readonly s
       return lines.slice(start, i)
   }
   return lines.slice(start)
+}
+
+/** Statement text from line `k` through continuation lines (an open bracket, a Go `.Where(..)` chain). */
+export function statementAt(body: readonly string[], k: number): string {
+  let text = body[k]!
+  let depth = (text.match(/[([{]/g)?.length ?? 0) - (text.match(/[)\]}]/g)?.length ?? 0)
+  for (let j = k + 1; j < body.length && (depth > 0 || /^\s*\./.test(body[j]!)); j += 1) {
+    text += ` ${body[j]!.trim()}`
+    depth += (body[j]!.match(/[([{]/g)?.length ?? 0) - (body[j]!.match(/[)\]}]/g)?.length ?? 0)
+  }
+  return text
+}
+
+/** Argument text of the outbound call whose `sink` token (ending in `(`) sits at `at` of `stmt` (multi-line calls whole). */
+export function outboundArgs(stmt: string, at: number, sink: string): string {
+  const open = at + sink.length - 1
+  return dao.balancedSlice(stmt, open) || (stmt.slice(open + 1).split(')')[0] ?? '')
 }
 
 /** Sink token at an identifier boundary (`redis_client.get(` is no `client.get(`); a Django `request.session` is no HTTP session. */
@@ -408,8 +425,8 @@ export function polyglotEntry(
   )
   body.forEach((l, k) => {
     const sink = POLY_OUTBOUND.find(s => outboundAt(l, s) >= 0)
-    const arg = sink ? l.slice(outboundAt(l, sink) + sink.length) : ''
-    const bound = dao.identifiersIn(arg.split(')')[0] ?? '').filter(id => reqVars.has(id))
+    const arg = sink ? outboundArgs(statementAt(body, k), outboundAt(l, sink), sink) : ''
+    const bound = dao.identifiersIn(arg).filter(id => reqVars.has(id))
     if (sink && !has(lower, URL_GUARD) && (bound.length || has(arg, POLY_REQUEST))) {
       const why = `${sink.slice(0, -1)} in ${name} fetches a caller-supplied URL without a host allowlist`
       emit('outbound_ssrf_sink', at, start + k + 1, bound.length ? bound : ['request'], why)

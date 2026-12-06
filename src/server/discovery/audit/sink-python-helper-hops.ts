@@ -27,6 +27,20 @@ type Binding =
 
 const lines = (files: ReadonlyMap<string, string>, f: string): string[] =>
   (files.get(f) ?? '').split('\n')
+
+/** A Python line with its `#` comment dropped (a `#` inside a string literal is kept). */
+export function stripPyComment(l: string): string {
+  let quote = ''
+  for (let i = 0; i < l.length; i += 1) {
+    const ch = l[i]!
+    if (quote) {
+      if (ch === '\\') i += 1
+      else if (ch === quote) quote = ''
+    } else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '#') return l.slice(0, i).trimEnd()
+  }
+  return l
+}
 const dirOf = (f: string): string => (f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '')
 
 /** The `def name(` of `file` (top level only unless `nested`, i.e. a `self.` method). */
@@ -69,7 +83,7 @@ function importBindings(files: ReadonlyMap<string, string>, file: string): Map<s
     /^(\s*from\s+\S+\s+import\s*)\(([^)]*)\)/gm,
     (_m, head: string, inner: string) => `${head}${inner.replace(/\s*\n\s*/g, ' ')}`,
   )
-  for (const l of text.split('\n')) {
+  for (const l of text.split('\n').map(stripPyComment)) {
     const from = /^\s*from\s+(\S+)\s+import\s+(.+)$/.exec(l)
     if (from) {
       const mods = moduleFiles(files, file, from[1]!)
@@ -139,7 +153,15 @@ interface Scope {
   readonly root: boolean
 }
 
-const CALL = /(?<![\w.])([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?\s*\(/g
+/** A call through a (possibly dotted) name chain: `helper(`, `self.m(`, `uploader.fetch(`, `pkg.mod.fetch(`. */
+const CALL = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\(/g
+/** Assignment targets (`a = `, `a, b = `, `(a, b) = `, `a: T = `) -> [names, RHS], else undefined. */
+const ASSIGN =
+  /^\s*[([]?\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*,?\s*[)\]]?\s*(?::[^=]+)?=(?!=)([\s\S]*)$/
+/** `for a, b in <iter>:` -> [loop names, iterable]. */
+const FOR_IN =
+  /^\s*(?:async\s+)?for\s+[([]?\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*[)\]]?\s+in\s+([\s\S]*?):?\s*$/
+const names = (list: string): string[] => list.split(',').map(n => n.trim())
 const fnKey = (f: Fn): string => `${f.file}#${f.name}`
 
 /**
@@ -156,11 +178,13 @@ export function pythonHelperSsrf(
   if (!file.endsWith('.py') || !files.has(file)) return
   const root: Fn = { file, line: (rec.handler?.line ?? rec.line) - 1, name }
   const imports = new Map<string, Map<string, Binding>>()
-  const bodyOf = (f: Fn): readonly string[] => pf.handlerBody(lines(files, f.file), f.line)
+  // Comment-free body: a `# SSRF` / `# allowlist?` note is neither a guard nor a call.
+  const bodyOf = (f: Fn): readonly string[] =>
+    pf.handlerBody(lines(files, f.file), f.line).map(stripPyComment)
   const calleeOf = (from: Fn, m: RegExpMatchArray): Fn | undefined => {
     const b = imports.get(from.file) ?? importBindings(files, from.file)
     imports.set(from.file, b)
-    return resolveCallee(files, from.file, b, m[1]!, m[2])
+    return resolveCallee(files, from.file, b, m[1]!)
   }
   const isGuard = (text: string): boolean => pf.has(pf.norm(text), pf.URL_GUARD)
   const visited = new Set<string>([fnKey(root)])
@@ -179,10 +203,12 @@ export function pythonHelperSsrf(
       carries(t).length > 0 || pf.has(t, pf.POLY_REQUEST) || t.trim() === 'request'
     body.forEach((l, k) => {
       if (k === 0) return
-      const v = /^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)/.exec(l)?.[1]
-      if (v && reads(l.slice(l.indexOf('=') + 1))) tainted.add(v)
+      // The whole statement (multi-line calls / tuple targets) carries taint; sinks and calls anchor on line `k`.
+      const stmt = pf.statementAt(body, k)
+      const bind = ASSIGN.exec(stmt) ?? FOR_IN.exec(stmt)
+      if (bind && reads(bind[2]!)) for (const n of names(bind[1]!)) tainted.add(n)
       const sink = scope.root ? undefined : pf.POLY_OUTBOUND.find(s => pf.outboundAt(l, s) >= 0)
-      const arg = sink ? (l.slice(pf.outboundAt(l, sink) + sink.length).split(')')[0] ?? '') : ''
+      const arg = sink ? pf.outboundArgs(stmt, pf.outboundAt(l, sink), sink) : ''
       if (sink && reads(arg)) {
         const bound = carries(arg)
         const why =
@@ -199,12 +225,12 @@ export function pythonHelperSsrf(
       }
       for (const m of l.matchAll(CALL)) {
         const callee = calleeOf(scope.fn, m)
-        const own = m[1] === 'self' || m[1] === 'cls'
+        const own = /^(?:self|cls)\.\w+$/.test(m[1]!)
         const depth = scope.depth + (own ? 0 : 1)
         if (!callee || visited.has(fnKey(callee))) continue
         const params = defParams(bodyOf(callee))
         const next = new Set<string>()
-        splitArgs(dao.balancedSlice(l, m.index! + m[0].length - 1)).forEach((a, i) => {
+        splitArgs(dao.balancedSlice(stmt, m.index! + m[0].length - 1)).forEach((a, i) => {
           const kw = /^([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/s.exec(a)
           const param = kw ? kw[1]! : params[i]
           if (param && params.includes(param) && reads(kw ? kw[2]! : a)) next.add(param)
@@ -219,20 +245,36 @@ export function pythonHelperSsrf(
   walk({ fn: root, tainted: new Set(['request']), depth: 0, root: true })
 }
 
-/** `helper(..)` / `module.helper(..)` / `self.method(..)` -> its `def` (imported, same-module, or same-class file). */
+/**
+ * `helper(..)` / `module.helper(..)` / `pkg.mod.helper(..)` / `self.method(..)` -> its `def` (imported, same-module, or
+ * same-class file). A dotted chain resolves through its longest bound module prefix (`import pkg.mod` binds `pkg.mod`);
+ * remaining middle segments walk into that package's submodules.
+ */
 function resolveCallee(
   files: ReadonlyMap<string, string>,
   file: string,
   bindings: ReadonlyMap<string, Binding>,
-  head: string,
-  member: string | undefined,
+  chain: string,
 ): Fn | undefined {
-  if (member) {
-    if (head === 'self' || head === 'cls') return findDef(files, file, member, true)
-    const b = bindings.get(head)
-    return b?.kind === 'mod' ? findDef(files, b.file, member, false) : undefined
+  const parts = chain.split('.')
+  const fn = parts[parts.length - 1]!
+  if (parts.length === 1) {
+    const b = bindings.get(fn)
+    if (b?.kind === 'fn') return b.fn
+    return b ? undefined : findDef(files, file, fn, false)
   }
-  const b = bindings.get(head)
-  if (b?.kind === 'fn') return b.fn
-  return b ? undefined : findDef(files, file, head, false)
+  if (parts.length === 2 && (parts[0] === 'self' || parts[0] === 'cls'))
+    return findDef(files, file, fn, true)
+  for (let n = parts.length - 1; n >= 1; n -= 1) {
+    const b = bindings.get(parts.slice(0, n).join('.'))
+    if (!b) continue
+    if (b.kind !== 'mod') return undefined
+    const middle = parts.slice(n, -1)
+    if (!middle.length) return findDef(files, b.file, fn, false)
+    if (!b.file.endsWith('__init__.py')) return undefined
+    const stem = [dirOf(b.file), ...middle].filter(Boolean).join('/')
+    const sub = [`${stem}.py`, `${stem}/__init__.py`].find(f => files.has(f))
+    return sub ? findDef(files, sub, fn, false) : undefined
+  }
+  return undefined
 }

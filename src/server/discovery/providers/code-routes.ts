@@ -14,6 +14,7 @@
  * as structured truncation records. Without a repository source (black-box scans), `codeRoutesProviders` returns
  * no provider.
  */
+import { dottedModuleSegment } from '../../core/url/dotted-module-path.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import type { SurfaceParamLocation } from '../../probes/context.ts'
 import { extractRouteGuardIR } from '../route-ir/index.ts'
@@ -53,7 +54,8 @@ function projectRecord(origin: string, r: RouteGuardIRRecord): { endpoint: Endpo
 /** Project a `RouteIRResult` onto a `SurfaceDelta` for the target's approved origins (pure, no I/O). */
 function routeIRDelta(target: DiscoveryTarget, result: RouteIRResult): SurfaceDelta {
   const origins = [...new Set(target.origins.map(canonicalHttpOrigin).filter((o): o is string => o !== null))]
-  const http = result.records.filter(r => (r.protocol === 'http' || r.protocol === 'server_action') && r.pathTemplate.startsWith('/'))
+  const http = result.records.filter(r =>
+    (r.protocol === 'http' || r.protocol === 'server_action') && r.pathTemplate.startsWith('/') && !dottedModuleSegment(r.pathTemplate))
   const truncations: Phase0TruncationRecord[] = result.truncated.map(t => ({ providerId: CODE_ROUTES_PROVIDER_ID, budget: t.budget, limit: t.limit, dropped: t.dropped, ...(t.reason ? { reason: t.reason } : {}) }))
   const endpoints: EndpointObservation[] = []
   const params: DiscoveredParamCandidate[] = []
