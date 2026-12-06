@@ -14,7 +14,8 @@
  *
  * Universal host-settled proofs: `ctx.prove.{isolation,mutation,headerContract,revocation,conservation}` and
  * `ctx.promoteCapability` are native `VerifyContext` members of the staged SDK (`createUniversalProveApi` in
- * `kovo_verify.ts`, shared verbatim with the plain reproducer runtime), so this bridge never re-implements them. The host
+ * `kovo_verify.ts`, shared verbatim with the plain reproducer runtime), as are the non-AuthZ
+ * `ctx.prove.{booleanDiff,timingDiff,injection,oob}` (delegating to the native `prove_*` members), so this bridge never re-implements them. The host
  * runs every arm, the kernel settles twice, and confirmations persist through the run `FindingSink`.
  *
  * `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation', principalId })` mints a REAL `kovo_tc_` tenancy
@@ -63,13 +64,31 @@ export const UNIVERSAL_PROVE_SDK_METHODS = Object.freeze([
   'revocation',
   'conservation',
 ] as const)
+/**
+ * Non-AuthZ `ctx.prove.*` SDK methods (native `VerifyContext` members of the staged SDK, each routed through the
+ * existing host proof op: `booleanDiff` / `timingDiff` -> `prove.differential`, `injection` -> `prove.injection`,
+ * `oob` -> `prove.oob`). `tests/non-authz-ctx-prove-parity.test.ts` pins SDK <-> guide <-> trace-hint parity.
+ */
+export const NON_AUTHZ_PROVE_SDK_METHODS = Object.freeze([
+  'booleanDiff',
+  'timingDiff',
+  'injection',
+  'oob',
+] as const)
+export type NonAuthzProveSdkMethod = (typeof NON_AUTHZ_PROVE_SDK_METHODS)[number]
+const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string>> = Object.freeze({
+  booleanDiff: '{control, variant} (SQLi/NoSQLi boolean pairs)',
+  timingDiff: '{control, variant} with {{delayToken}} (blind time SQLi/CMDi doses)',
+  injection: '{control, probe} with {{expr}} (SSTI/CMDi/code eval: 2 host-minted math challenges)',
+  oob: '{inject: canary => ...} (SSRF/XXE/blind OOB host HMAC callback)',
+})
 /** Concise 6-line Mode D guide (rendered inside `VERIFY_FINDING_PROMPT_RULE`): when to hand choreography to the host. */
 export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   '- Mode D universal proofs: verify_finding({"script":"export default async function (ctx) { await ctx.prove.<method>({...}) }"}) (oracle optional); the host runs every arm, the kernel settles 2x and persists the finding, so never self-report a verdict.\n' +
   '  - ctx.prove.isolation({controlPersona|controlArm, probePersona|probeArm, route, method}) / ctx.prove.mutation({readRoute, mutation:{method,path,body}, fieldPath}): arbitrary CSRF / GraphQL / tRPC / Flight read or write choreography across principals.\n' +
-  "  - ctx.prove.headerContract({mode:'cors_credentialed_read', path, persona}) | ({mode:'open_redirect', path, param}): credentialed CORS reads and open redirects (the host mints the blind canary origin).\n" +
-  '  - ctx.prove.revocation({persona|arm, readRoute, revocation:{method,path}, effectRoute}): post-logout / rotation same_surface_reuse of a revoked session.\n' +
+  "  - ctx.prove.headerContract({mode:'cors_credentialed_read', path, persona}) | ({mode:'open_redirect', path, param}): credentialed CORS / open redirects; ctx.prove.revocation({persona|arm, readRoute, revocation:{method,path}, effectRoute}): post-logout / rotation reuse of a revoked session.\n" +
   "  - ctx.prove.conservation({persona|arm, readRoute, leafPath:'json:$.balance', mutation:{method,path}, reset, count}): race over-admission (serial twin + concurrent burst; values come only from host wire leaves).\n" +
+  `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +
   "  - ctx.promoteCapability({exchangeId, leafPath:'json:$.token', target:'bearer'}): bind a leaked credential from a host-recorded response as a promoted arm, then pass it as arm for multi-hop token promotion (raw strings are refused)."
 /** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */
 export const TENANCY_CANARY_RPC_OP = 'mint_tenancy_canary'
