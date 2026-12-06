@@ -742,4 +742,53 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
     assert.equal(git(wt, 'rev-parse', 'HEAD'), head)
     assert.equal(git(wt, 'status', '--porcelain'), '')
   })
+
+  it('fails closed on a missing or corrupt kernel manifest without formatting any file', () => {
+    assert.equal(h.readKernelFiles('/nonexistent-kovo-wt'), null)
+    assert.equal(
+      h.readKernelFiles('/x', () => '{not json'),
+      null,
+    )
+    assert.equal(
+      h.readKernelFiles('/x', () => '{"files":"nope"}'),
+      null,
+    )
+    assert.deepEqual([...h.readKernelFiles('/x', () => '{"files":["a.ts"]}')], ['a.ts'])
+    for (const manifest of [null, '{not json']) {
+      const { wt, job } = fmtBranch()
+      const manifestPath = join(wt, 'scripts', 'kernel-manifest.json')
+      if (manifest !== null) {
+        writeFileSync(manifestPath, manifest)
+        git(wt, 'add', '-A')
+        git(wt, 'commit', '-q', '-m', 'chore: corrupt manifest')
+      }
+      const head = git(wt, 'rev-parse', 'HEAD')
+      const seen: string[][] = []
+      const r = h.runPreGateOxfmtAll(job, { spawnSync: fakeCheck(wt, seen) })
+      assert.deepEqual([r.fixed, r.reason, r.files], [false, 'kernel-manifest-unreadable', []])
+      assert.equal(seen.length, 0, 'check-oxfmt-changed never spawned')
+      assert.equal(git(wt, 'rev-parse', 'HEAD'), head)
+      assert.equal(git(wt, 'status', '--porcelain'), '')
+      assert.equal(readFileSync(join(wt, 'scripts', 'a.mjs'), 'utf8'), 'export const a=1\n')
+    }
+  })
+
+  it('diffs drifted non-kernel files against job.targetBranch, else main', () => {
+    for (const [extra, want] of [
+      [{ targetBranch: 'int/c24' }, 'int/c24'],
+      [{}, 'main'],
+    ] as const) {
+      const { wt, job } = fmtBranch()
+      const seen: string[][] = []
+      const r = h.runPreGateOxfmtAll(
+        { ...job, ...extra },
+        { spawnSync: fakeCheck(wt, seen), kernelFiles: new Set([KERNEL]) },
+      )
+      assert.deepEqual([r.fixed, r.files], [true, ['scripts/a.mjs']])
+      assert.ok(seen.length >= 3)
+      for (const a of seen) assert.equal(a[a.indexOf('--base') + 1], want)
+      assert.equal(git(wt, 'log', '-1', '--format=%s'), MSG)
+      assert.equal(readFileSync(join(wt, KERNEL), 'utf8'), 'k=1\n')
+    }
+  })
 })

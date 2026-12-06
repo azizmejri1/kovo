@@ -699,15 +699,6 @@ function rescueRemoteWorktree(wt, { stream, exitCode, git = defaultGit }) {
   return `${RESCUE_MARKER}exit=${exitCode} committed=${committed ? 1 : 0} handoff_b64=${handoffB64}`
 }
 
-/** Re-point runPreGateOxfmtAll's `check-oxfmt-changed --base main` at `base` (a remote clone's `main` may be stale/absent). */
-export function withOxfmtBase(spawnImpl, base) {
-  return (cmd, args, opts) => {
-    const i = Array.isArray(args) ? args.indexOf('--base') : -1
-    const isCheck = i > 0 && String(args[0]).endsWith('check-oxfmt-changed.mjs')
-    return spawnImpl(cmd, isCheck ? args.map((a, k) => (k === i + 1 ? base : a)) : args, opts)
-  }
-}
-
 /**
  * Zero-LLM PRE_GATE_OXFMT inside worker-exec, right after a clean implement exit 0 and BEFORE remote-exec
  * bundles the branch back: identical on local and remote nodes, so a remote branch (no local worktree at
@@ -717,7 +708,7 @@ export function runWorkerExecOxfmt(worktree, { stream, base, env, say, git = def
   try {
     const branch = git(worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout
     const job = { stream, mode: 'implement', branch: branch && branch !== 'HEAD' ? branch : null, localWorktree: worktree }
-    return runPreGateOxfmtAll(job, { env, say, git, spawnSync: withOxfmtBase(spawnImpl, base) })
+    return runPreGateOxfmtAll(job, { env, say, git, base, spawnSync: spawnImpl })
   } catch (err) {
     say(`[kovo-dispatch] PRE_GATE_OXFMT job=${stream} fixed=0 reason=error:${String(err?.message ?? err).split('\n')[0]}`)
     return { fixed: false, reason: 'error' }
