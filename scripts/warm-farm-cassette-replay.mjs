@@ -71,6 +71,14 @@ export const USAGE = `usage:
 export class UsageError extends Error {}
 export class InfraError extends Error {}
 
+/** Runtime artifact trees beside `cassettes/` (deep session/artifact dirs); never cassette sources. */
+const NON_CASSETTE_DIRS = new Set([
+  'data',
+  'agent-sessions',
+  'artifacts',
+  'credentials',
+  'node_modules',
+])
 const TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
 const TWIN_SUFFIX_RE = /-(?:twin|clean)$/
 const expandHome = p => (p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p)
@@ -192,6 +200,7 @@ const flatName = rel =>
 /**
  * Allowlisted cassette discovery under one target dir: `*.jsonl` that parse as V9 cassettes.
  * Everything else (sqlite, logs, credentials, cookies, json reports) is skipped without being read.
+ * `<targetDir>/cassettes/` wins when present; fallback walks skip `NON_CASSETTE_DIRS`.
  */
 export function discoverCassettes(targetDir) {
   const found = []
@@ -203,7 +212,7 @@ export function discoverCassettes(targetDir) {
       if (e.name.startsWith('.')) continue
       const p = join(dir, e.name)
       if (e.isDirectory()) {
-        if (e.name === 'node_modules') continue
+        if (NON_CASSETTE_DIRS.has(e.name)) continue
         if (depth >= MAX_WALK_DEPTH)
           throw new UsageError(`cassette_walk_depth_exceeded: ${basename(targetDir)}`)
         walk(p, depth + 1)
@@ -239,7 +248,10 @@ export function discoverCassettes(targetDir) {
       found.push({ src: p, name: flatName(rel), bytes, turns: parsed.entries.length })
     }
   }
-  walk(targetDir, 0)
+  // Prefer the canonical `--record-cassettes` dir so sibling `data/` trees are never walked.
+  const cassetteDir = join(targetDir, 'cassettes')
+  if (isDir(cassetteDir)) walk(cassetteDir, 1)
+  else walk(targetDir, 0)
   const names = new Set()
   for (const f of found) {
     if (names.has(f.name))
