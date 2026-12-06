@@ -514,14 +514,15 @@ export const VERIFY_SCRIPT_CAP_ENV_KEYS = {
   maxSubmissions: 'KOVO_VERIFY_SCRIPT_CAP',
 } as const
 
-// ---- Stage 0.5 World Builder (Rail 1 + Flash seeder Rail 2) wall-clock cap ----
+// ---- Swarm per-unit verify non-progress budget (`engine/swarm-verify-non-progress.ts`) ----
 
 /**
- * Stage 0.5 is setup, never the scan: live 10-minute runs spent 403-505s inside `world_builder` (20 Flash seeder turns),
- * leaving matrix sweep / hunters with seconds. The whole stage is capped at `remainingRunShare` of the run's remaining
- * wall clock, clamped to `[minCapMs, maxCapMs]`; each seeder LLM turn is bounded by `seederTurnTimeoutMs` and the session by
- * `seederMaxTurns`. On cap the stage stops with `stopReason: 'wall_clock_cap'` and keeps whatever it already attested.
+ * Consecutive `verify_finding` rejections one swarm worker may spend on the same normalized `(oracle, endpoint)` before
+ * each further reject carries a host pivot directive (`pivotRequired`, `swarm.verify.non_progress_pivot`).
  */
+export const VERIFY_NON_PROGRESS_PIVOT_THRESHOLD = 4
+/** ...and before further calls on that pair short-circuit unexecuted (`verify_non_progress_budget_exhausted`, `_capped`). */
+export const VERIFY_NON_PROGRESS_STOP_THRESHOLD = 6
 // ---- Council 12 Wave 1A: finite branch turns & proof-compiler ceilings ----
 
 /** Identical verify rejects per branch ceiling. */
