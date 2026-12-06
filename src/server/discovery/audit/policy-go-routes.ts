@@ -174,7 +174,17 @@ function calleeIdents(expr: string): string[] {
 const camelWords = (id: string): string[] => id.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+/g) ?? []
 /** Unprivileged principal words: a disjunct naming one admits callers below every privileged tier. */
 const LOWER_PRINCIPAL_WORDS: ReadonlySet<string> = new Set([
-  'editor', 'editors', 'viewer', 'viewers', 'user', 'users', 'signed', 'member', 'members', 'guest', 'guests',
+  'editor',
+  'editors',
+  'viewer',
+  'viewers',
+  'user',
+  'users',
+  'signed',
+  'member',
+  'members',
+  'guest',
+  'guests',
 ])
 
 /**

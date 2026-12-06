@@ -331,9 +331,24 @@ const orgRoutesFile = [
 ].join('\n')
 const orgHandlersFile = [
   `package api`,
-  [`func (hs *HTTPServer) GetOrgUsersLookup(c *Ctx) Response {`, LIST_BODY, `\treturn JSON(200, nil)`, `}`].join('\n'),
-  [`func (hs *HTTPServer) GetOrgPreferences(c *Ctx) Response {`, LIST_BODY, `\treturn JSON(200, nil)`, `}`].join('\n'),
-  [`func (hs *HTTPServer) GetOrgEditors(c *Ctx) Response {`, LIST_BODY, `\treturn JSON(200, nil)`, `}`].join('\n'),
+  [
+    `func (hs *HTTPServer) GetOrgUsersLookup(c *Ctx) Response {`,
+    LIST_BODY,
+    `\treturn JSON(200, nil)`,
+    `}`,
+  ].join('\n'),
+  [
+    `func (hs *HTTPServer) GetOrgPreferences(c *Ctx) Response {`,
+    LIST_BODY,
+    `\treturn JSON(200, nil)`,
+    `}`,
+  ].join('\n'),
+  [
+    `func (hs *HTTPServer) GetOrgEditors(c *Ctx) Response {`,
+    LIST_BODY,
+    `\treturn JSON(200, nil)`,
+    `}`,
+  ].join('\n'),
 ].join('\n')
 
 test('Clean twin: disjunctive OrgAdmin-or-FolderAdmin-or-TeamAdmin middleware emits no org-wide admin premise', () => {
