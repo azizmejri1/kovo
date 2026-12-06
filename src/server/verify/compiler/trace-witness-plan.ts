@@ -30,7 +30,13 @@ import {
   type FactorySeedPlan,
   type WitnessEntityFactoryPort,
 } from './trace-witness-factory-seed.ts'
-import { isPatchableLeaf, seedSlotsOf, stringBodyLeaves } from './trace-witness-seed-slots.ts'
+import {
+  carriedRequestText,
+  isPatchableLeaf,
+  seedSlotMissingDetail,
+  seedSlotsOf,
+  stringBodyLeaves,
+} from './trace-witness-seed-slots.ts'
 import {
   attackerStepInvalidDetail,
   victimPersonaStepDetail,
@@ -655,7 +661,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   const setupErr = overLimit(setup)
   if (setupErr) return setupErr
-  const carried = [terminal, ...hops].map(requestText).join('\n')
+  const carried = carriedRequestText([terminal, ...hops])
   const allSeeds = victim
     ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
     : new Map<TraceStep, string[]>()
@@ -758,14 +764,8 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   const victimHop = victimPersonaStepDetail(hops, victim, terminal)
   if (victimHop) return fail('attacker_step_invalid', victimHop, key)
-  if (allSeeds.size === 0) {
-    const ops = setup.map(s => s.tpl.operationKey).join(', ')
-    return fail(
-      'victim_seed_slot_missing',
-      `victim setup ${ops} has no free-text body field (string data not reused by the attacker request) to seed`,
-      key,
-    )
-  }
+  if (allSeeds.size === 0)
+    return fail('victim_seed_slot_missing', seedSlotMissingDetail(setup, carried), key)
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
   const recordedSeedValues = [...allSeeds].flatMap(([s, paths]) =>

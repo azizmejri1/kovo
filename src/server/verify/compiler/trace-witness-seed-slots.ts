@@ -6,6 +6,11 @@
  * literals, and timestamps are never seed slots: overwriting them turns the replayed setup create into a 4xx
  * (`victim_anchor_unverified`). Closed-set enum literals (`OIDC`, `in_progress`) are never seeded from an unleaked
  * fallback; a lower-case enum-shaped value is only a last resort for a field the terminal response itself leaks.
+ *
+ * GraphQL slots are classified structurally: a quoted inline argument literal is String-typed (enum literals are
+ * unquoted, never spans), and a `variables` value that is not a legal GraphQL Name (`audit-key`, `v1.2`) can never be an
+ * enum value, so neither is a closed-set literal. The attacker's reuse check compares carried slot VALUES, never the
+ * GraphQL document text (operation names / selection sets would otherwise shadow every victim label).
  */
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
@@ -25,6 +30,8 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const NUMERAL_RE = /^[-+]?\d+(?:[.,]\d+)*$/
 const LITERAL_RE = /^(?:true|false|null|undefined|nan)$/i
 const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}\S*)?$/
+const GRAPHQL_NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/
+const GRAPHQL_FORMATS: ReadonlySet<string> = new Set(['graphql-json', 'graphql-raw'])
 
 export const isPatchableLeaf = (leaf: SlotNode): boolean =>
   leaf.mutable &&
@@ -58,6 +65,29 @@ export function isEnumShaped(v: string): boolean {
   return LOWER_TOKEN_RE.test(v) && v.split(/[_.:-]/).length < SLUG_MIN_SEGMENTS
 }
 
+/** Closed-set literal of THIS slot: GraphQL String literals and non-Name variable values are never enum values. */
+function isClosedSetLeaf(leaf: SlotNode): boolean {
+  const v = String(leaf.value)
+  if (leaf.meta?.graphqlInlineArg === true) return false
+  if (leaf.meta?.graphqlVariable === true && !GRAPHQL_NAME_RE.test(v)) return false
+  return isEnumShaped(v)
+}
+
+/**
+ * Attacker-carried text the victim seed must not reuse: path + body for plain wires; for a GraphQL wire the path plus
+ * every slot value (variables and inline literals), never the document's identifiers / selection set / comments.
+ */
+export function carriedRequestText(steps: readonly TraceStep[]): string {
+  return steps
+    .map(s => {
+      if (!GRAPHQL_FORMATS.has(s.tpl.format))
+        return `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
+      const vals = s.tpl.tree.leaves.filter(l => l.value !== null).map(l => String(l.value))
+      return [s.fact.pathAndQuery, ...vals].join('\n')
+    })
+    .join('\n')
+}
+
 /**
  * Entity-ref value under a non-id key (`project: "prj_a_4410"`, a UUID / cuid): a digit-bearing baseline-id token. A
  * host canary (`kovo_tc_*`) the agent wrote into a text field is free text: that field is exactly where it was seeded.
@@ -65,12 +95,24 @@ export function isEnumShaped(v: string): boolean {
 const isIdShapedValue = (v: string): boolean =>
   isValidBaselineId(v) && /\d/.test(v) && !TENANCY_CANARY_RE.test(v)
 
-/** A body slot the host may overwrite with a canary without breaking the create: free text, never an FK / URL / scalar. */
-function isSeedableLeaf(leaf: SlotNode): boolean {
+type SeedRejection = 'id_ref' | 'url_or_path' | 'email' | 'scalar_literal' | 'timestamp'
+
+const VALUE_REJECTIONS: readonly (readonly [RegExp, SeedRejection])[] = [
+  [URL_OR_PATH_RE, 'url_or_path'],
+  [EMAIL_RE, 'email'],
+  [NUMERAL_RE, 'scalar_literal'],
+  [LITERAL_RE, 'scalar_literal'],
+  [TIMESTAMP_RE, 'timestamp'],
+]
+
+/** Why a body slot can never carry a canary (`null` = free text the host may overwrite without breaking the create). */
+function seedRejection(leaf: SlotNode): SeedRejection | null {
   const v = String(leaf.value).trim()
-  if (!v || baselineIdKeyKind(slotKey(leaf.path)) !== null || isIdShapedValue(v)) return false
-  return ![URL_OR_PATH_RE, EMAIL_RE, NUMERAL_RE, LITERAL_RE, TIMESTAMP_RE].some(re => re.test(v))
+  if (!v || baselineIdKeyKind(slotKey(leaf.path)) !== null || isIdShapedValue(v)) return 'id_ref'
+  return VALUE_REJECTIONS.find(([re]) => re.test(v))?.[1] ?? null
 }
+
+const isSeedableLeaf = (leaf: SlotNode): boolean => seedRejection(leaf) === null
 
 /** Best single slot: whitespace-bearing prose over a slug / token, then the longest value; `null` when none qualify. */
 function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
@@ -92,9 +134,9 @@ export function seedSlotsOf(
   terminalResp: string,
 ): Map<TraceStep, string[]> {
   const out = new Map<TraceStep, string[]>()
-  const free = (ls: readonly SlotNode[]) => ls.filter(l => !isEnumShaped(String(l.value)))
+  const free = (ls: readonly SlotNode[]) => ls.filter(l => !isClosedSetLeaf(l))
   const lowerEnum = (ls: readonly SlotNode[]) =>
-    ls.filter(l => isEnumShaped(String(l.value)) && !UPPER_TOKEN_RE.test(String(l.value)))
+    ls.filter(l => isClosedSetLeaf(l) && !UPPER_TOKEN_RE.test(String(l.value)))
   const seedable = (s: TraceStep) =>
     stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)) && isSeedableLeaf(l))
   for (const s of setup) {
@@ -110,4 +152,24 @@ export function seedSlotsOf(
     if (pick) return new Map([[s, [pick.path]]])
   }
   return out
+}
+
+/**
+ * Actionable `victim_seed_slot_missing` detail: every string body slot of each setup step by its exact slot path
+ * (`body.variables.input.type`) with the reason it cannot carry a canary. Paths only, never recorded values.
+ */
+export function seedSlotMissingDetail(setup: readonly TraceStep[], carried: string): string {
+  const parts = setup.map(s => {
+    const why = stringBodyLeaves(s.tpl).map(l => {
+      const reason = carried.includes(String(l.value))
+        ? 'reused_by_attacker'
+        : (seedRejection(l) ?? 'closed_set_literal')
+      return `${l.path}=${reason}`
+    })
+    return `${s.tpl.operationKey} [${why.length > 0 ? why.join(', ') : 'no string body slot'}]`
+  })
+  return (
+    `victim setup has no free-text body slot to seed (string data not reused by the attacker request): ${parts.join('; ')}` +
+    '; record a victim create carrying a free-text String field the attacker request does not reuse'
+  )
 }

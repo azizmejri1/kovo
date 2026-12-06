@@ -3,7 +3,9 @@
  *
  * Slots: the plain JSON root; GraphQL `variables` (root, the object member already carrying the field, an `input` /
  * `data` envelope, or the sole object member); inline GraphQL mutation arguments (`mutation { createX(input: {...}) }`),
- * replacing an existing scalar literal or appending the field to the sole object-literal argument. The canary must land
+ * replacing an existing scalar literal or appending the field to the sole object-literal argument. A field the request
+ * already carries deeper (`input.update.label`, `filter.id.eq`) binds at its unique nested position, and `fieldPath`
+ * may be given in slot-path form (`body.variables.input.name`, `body.query.arg.input.name`). The canary must land
  * exactly once; anything unshapeable is `null`.
  */
 import { parseJsonSafe } from '../adjudicator/v11-claim-adjudicator.ts'
@@ -16,6 +18,8 @@ const NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*/
 const FULL_NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/
 const SCALAR_RE = /^[-+.\w]+/
 const IGNORED_RE = /[\s,]/
+// kovo-cap: render:deepest nested object a carried field is searched under (GraphQL input envelopes nest 2-4 deep)
+const MAX_NEST_DEPTH = 6
 const OPEN = '({['
 const CLOSE = ')}]'
 
@@ -28,9 +32,23 @@ function hasPath(root: JsonObj, segs: readonly string[]): boolean {
   return true
 }
 
-/** JSON prefix of the GraphQL `variables` member that should carry a field whose first segment is `head`. */
-function variablesPrefix(vars: JsonObj, head: string): string[] {
+/** Object paths under `root` (depth-bounded) at which `segs` already exists; `[]` itself is never returned. */
+function nestedCarriers(root: JsonObj, segs: readonly string[], depth = 0): string[][] {
+  if (depth >= MAX_NEST_DEPTH) return []
+  return Object.keys(root).flatMap(k => {
+    const child = root[k]
+    if (!isObj(child)) return []
+    const here = hasPath(child, segs) ? [[k]] : []
+    return [...here, ...nestedCarriers(child, segs, depth + 1).map(p => [k, ...p])]
+  })
+}
+
+/** JSON prefix of the GraphQL `variables` member that should carry the field at `segs`. */
+function variablesPrefix(vars: JsonObj, segs: readonly string[]): string[] {
+  const head = segs[0]!
   if (Object.hasOwn(vars, head)) return ['variables']
+  const deep = nestedCarriers(vars, segs)
+  if (deep.length === 1) return ['variables', ...deep[0]!]
   const members = Object.keys(vars)
     .filter(k => isObj(vars[k]))
     .sort((a, b) => Number(ENVELOPE_KEYS.includes(b)) - Number(ENVELOPE_KEYS.includes(a)))
@@ -152,6 +170,37 @@ function rootArgsSpan(q: string): { open: number; close: number } | null {
   return close < 0 ? null : { open: i, close }
 }
 
+/** True when the object literal spanning `[open, close]` already carries the full path `segs`. */
+function inlineHasPath(q: string, open: number, close: number, segs: readonly string[]): boolean {
+  let [o, c] = [open, close]
+  for (const [d, seg] of segs.entries()) {
+    const hit = entriesOf(q, o, c)?.find(e => e.key === seg)
+    if (!hit) return false
+    if (d === segs.length - 1) return true
+    if (q[hit.start] !== '{') return false
+    ;[o, c] = [hit.start, hit.end - 1]
+  }
+  return false
+}
+
+/** Nested object-literal spans (depth-bounded, below the argument list) that already carry the full path `segs`. */
+function inlineCarriers(
+  q: string,
+  open: number,
+  close: number,
+  segs: readonly string[],
+  depth = 0,
+): [number, number][] {
+  if (depth >= MAX_NEST_DEPTH) return []
+  return (entriesOf(q, open, close) ?? [])
+    .filter(e => q[e.start] === '{')
+    .flatMap(e => {
+      const span: [number, number] = [e.start, e.end - 1]
+      const here = inlineHasPath(q, span[0], span[1], segs) ? [span] : []
+      return [...here, ...inlineCarriers(q, span[0], span[1], segs, depth + 1)]
+    })
+}
+
 /** Inline-argument injection of the literal `lit` at `segs`; `replaced` = an existing scalar slot was overwritten. */
 function injectInline(
   q: string,
@@ -164,7 +213,9 @@ function injectInline(
   const top = entriesOf(q, open, close)
   if (!top) return null
   const objs = top.filter(e => q[e.start] === '{')
-  if (!top.some(e => e.key === segs[0]) && objs.length === 1)
+  const deep = top.some(e => e.key === segs[0]) ? [] : inlineCarriers(q, open, close, segs)
+  if (deep.length === 1) [open, close] = deep[0]!
+  else if (!top.some(e => e.key === segs[0]) && objs.length === 1)
     [open, close] = [objs[0]!.start, objs[0]!.end - 1]
   for (const [d, seg] of segs.entries()) {
     const es = entriesOf(q, open, close)
@@ -189,18 +240,45 @@ function injectInline(
   return null
 }
 
+/**
+ * Strip a slot-path prefix from `fieldPath` segments: `body.` always; `variables.` when the wire carries a GraphQL
+ * variables object (then the path is variables-rooted, never re-enveloped); `query.arg.` for inline GraphQL arguments.
+ */
+function slotFormSegments(
+  segs: readonly string[],
+  hasVars: boolean,
+  isGraphql: boolean,
+): { segs: readonly string[]; root: 'variables' | null } {
+  const rest = segs[0] === 'body' ? segs.slice(1) : segs
+  if (hasVars && rest[0] === 'variables') return { segs: rest.slice(1), root: 'variables' }
+  if (isGraphql && rest[0] === 'query' && rest[1] === 'arg')
+    return { segs: rest.slice(2), root: null }
+  return { segs: rest, root: null }
+}
+
 /** The recorded write body with canary `c` injected at `segs` (exactly once), or `null` when unshapeable. */
 export function injectFieldCanary(
   raw: string | null,
-  segs: readonly string[],
+  fieldSegs: readonly string[],
   c: string,
 ): string | null {
   const parsed = parseJsonSafe(raw)
-  if (!isObj(parsed) || segs.length === 0) return null
+  if (!isObj(parsed) || fieldSegs.length === 0) return null
   const query = typeof parsed.query === 'string' ? parsed.query : null
   const vars = query !== null && isObj(parsed.variables) ? parsed.variables : null
-  const varsPath = vars ? [...variablesPrefix(vars, segs[0]!), ...segs] : [...segs]
-  const inline = query !== null ? injectInline(query, segs, JSON.stringify(c)) : null
+  const slot = slotFormSegments(fieldSegs, vars !== null, query !== null)
+  const segs = slot.segs
+  if (segs.length === 0) return null
+  const varsPath =
+    slot.root === 'variables'
+      ? ['variables', ...segs]
+      : vars
+        ? [...variablesPrefix(vars, segs), ...segs]
+        : [...segs]
+  const inline =
+    query !== null && slot.root !== 'variables'
+      ? injectInline(query, segs, JSON.stringify(c))
+      : null
   const viaInline = inline && !inline.varRef ? { ...parsed, query: inline.query } : null
   const varsCarry = vars !== null && hasPath(parsed, varsPath)
   const varsEnvelope = vars !== null && varsPath.length > segs.length + 1
