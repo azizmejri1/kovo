@@ -19,6 +19,7 @@ import {
   type Option7EngineDeps,
 } from '../src/server/engine/option7-coordinator.ts'
 import { SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX } from '../src/server/run-safety-budgets.ts'
+import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.ts'
 
 function withRepo(files: Record<string, string>, fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-sinks-'))
@@ -115,6 +116,101 @@ describe('code auditor sink index: dangerous sink call-sites', () => {
     withRepo({ 'src/a.ts': '// return prisma.$queryRawUnsafe(x)\n# eval(x)\n' }, dir => {
       assert.equal(buildCodeAuditorSinkIndex(dir).sinks.length, 0)
     })
+  })
+})
+
+describe('code auditor sink index: template-language and JVM template-eval sinks', () => {
+  it('indexes .vm / .ftl / .xml evaluation directives (comments, static includes and constants stay clean)', () => {
+    withRepo(
+      {
+        'core/src/main/resources/templates/preview.vm': [
+          '## #evaluate($request.getParameter("tpl"))',
+          '#parse("header.vm")',
+          '#set($tpl = $request.getParameter("tpl"))',
+          '#evaluate($tpl)',
+          '#evaluate("static text")',
+          '$velocityTool.evaluate($tpl)',
+        ].join('\n'),
+        'core/src/main/resources/views/page.ftl': [
+          '<#-- ${body?eval} -->',
+          '${userInput?eval}',
+          '${title?upper_case}',
+          '<a href="/x?eval=1">x</a>',
+        ].join('\n'),
+        'core/src/main/resources/pages/Sheet.xml': [
+          '<?xml version="1.0"?>',
+          '<content>{{velocity}}',
+          '#evaluate($doc.getValue("body"))',
+          '{{/velocity}}</content>',
+        ].join('\n'),
+        'core/pom.xml': '<project><artifactId>core</artifactId></project>\n',
+        'core/src/test/resources/templates/fixture.vm': '#evaluate($x)\n',
+      },
+      dir => {
+        const index = buildCodeAuditorSinkIndex(dir)
+        const vm = 'core/src/main/resources/templates/preview.vm'
+        assert.deepEqual(sinksIn(index, vm), ['4:template_eval', '6:template_eval'])
+        assert.deepEqual(sinksIn(index, 'core/src/main/resources/views/page.ftl'), [
+          '2:template_eval',
+        ])
+        assert.deepEqual(sinksIn(index, 'core/src/main/resources/pages/Sheet.xml'), [
+          '3:template_eval',
+        ])
+        assert.deepEqual(sinksIn(index, 'core/pom.xml'), [])
+        assert.deepEqual(sinksIn(index, 'core/src/test/resources/templates/fixture.vm'), [])
+        assert.ok(index.filesScanned >= 4)
+      },
+    )
+  })
+
+  it('indexes .java / .groovy engine evaluation call-sites but never import lines or literal expressions', () => {
+    withRepo(
+      {
+        'svc/src/main/java/render/MacroRenderer.java': [
+          'import org.apache.velocity.app.VelocityEngine;',
+          'import groovy.lang.GroovyShell;',
+          'class MacroRenderer {',
+          '  void render(String content) {',
+          '    velocityManager.getVelocityEngine().evaluate(ctx, writer, "macro", content);',
+          '    ScriptEngine e = new ScriptEngineManager().getEngineByName("groovy");',
+          '    Object a = parser.parseExpression("constant.value");',
+          '    Object b = parser.parseExpression(userExpr);',
+          '    JexlExpression j = jexl.createExpression(expr);',
+          '  }',
+          '}',
+        ].join('\n'),
+        'svc/scripts/Hook.groovy': ['// Eval.me(code)', 'def out = Eval.me(code)'].join('\n'),
+      },
+      dir => {
+        const index = buildCodeAuditorSinkIndex(dir)
+        assert.deepEqual(sinksIn(index, 'svc/src/main/java/render/MacroRenderer.java'), [
+          '5:template_eval',
+          '6:template_eval',
+          '8:template_eval',
+          '9:template_eval',
+        ])
+        assert.deepEqual(sinksIn(index, 'svc/scripts/Hook.groovy'), ['2:template_eval'])
+      },
+    )
+  })
+})
+
+describe('verify_finding missing_trace rejection', () => {
+  it('a title / oracle-only call gets an actionable nextHint naming exchangeIds, scriptRunId and ctx.prove', async () => {
+    for (const args of [
+      { title: 'SSTI in preview' },
+      { oracle: 'ssti', title: 'SSTI in preview' },
+    ]) {
+      const out = await executeVerifyFinding(args as never, {} as never)
+      assert.equal(out.verified, false)
+      if (out.verified) continue
+      assert.equal(out.failureCode, 'missing_trace')
+      assert.equal(out.rejectedBy, 'verify_finding_args')
+      assert.match(out.nextHint ?? '', /exchangeIds: \["<id1>", "<id2>"\]/)
+      assert.match(out.nextHint ?? '', /http_send/)
+      assert.match(out.nextHint ?? '', /scriptRunId/)
+      assert.match(out.nextHint ?? '', /ctx\.prove\./)
+    }
   })
 })
 

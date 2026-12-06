@@ -292,6 +292,13 @@ async function recordReproducer(
 
 type TraceMode = 'A' | 'B' | 'C' | 'D'
 
+/** A title / oracle alone is never evidence: name the exact trace handles the caller must add on the retry. */
+const MISSING_TRACE_HINT =
+  'No trace cited: a title / oracle alone is not evidence. Retry with ONE of: ' +
+  'exchangeIds: ["<id1>", "<id2>"] (verbatim hostExchangeIds returned by your prior http_send calls, setup first, probe last), ' +
+  'scriptRunId: "<id>" (returned by run_sandbox_script), reproducer: [steps], ' +
+  'or script: a TS reproducer that calls the host-settled ctx.prove.* SDK.'
+
 /**
  * C25: deterministic handle precedence `scriptRunId` (B) > `exchangeIds` (A) > `reproducer` (C) > `script` (D). A
  * multi-handle citation settles on the highest-precedence handle (the others are reported in telemetry, never merged);
@@ -308,7 +315,7 @@ async function resolveTrace(
     ...(args.script?.trim() ? (['D'] as const) : []),
   ]
   const mode = cited[0]
-  if (!mode) return reject('missing_trace', 'Cite exchangeIds, scriptRunId, reproducer, or script.')
+  if (!mode) return reject('missing_trace', MISSING_TRACE_HINT)
   if (cited.length > 1)
     deps.emit?.({
       type: 'swarm.verify_finding.trace_mode_resolved',

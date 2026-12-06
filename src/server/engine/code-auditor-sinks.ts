@@ -10,8 +10,11 @@
  *     handlers like login or health are never counted as unguarded).
  * The index is a lead map, never a finding: every trace still closes through emit_blueprint -> live verification.
  */
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   buildRepoSourceIndex,
+  orderRepoWalkEntries,
   type RepoSourceFile,
   type RepoSourceIndex,
 } from '../discovery/audit/data-access-obligations.ts'
@@ -19,6 +22,7 @@ import {
   resolveDataAccessObligationScanBudgets,
   SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
 } from '../run-safety-budgets.ts'
+import { isSecretWorkspacePath } from '../static-workspace-snapshot.ts'
 
 export type CodeAuditorSinkClass = 'sql_interpolation' | 'template_eval' | 'outbound_fetch'
 
@@ -48,6 +52,24 @@ export interface CodeAuditorSinkIndex {
 // ---- sink detection --------------------------------------------------------------------------------------------
 
 const isCommentLine = (line: string): boolean => /^\s*(\/\/|#(?!\{)|\*|\/\*|--)/.test(line)
+
+/**
+ * Template-language files the shared source walk never reads (Velocity / FreeMarker / Twig / ERB views, and XML
+ * documents that embed template macros). Their directives start with `#` / `<#`, so they use their own comment syntax.
+ */
+const TEMPLATE_LANGUAGE_EXTS: ReadonlySet<string> = new Set([
+  '.vm',
+  '.ftl',
+  '.twig',
+  '.erb',
+  '.xml',
+])
+/** Extensions the supplemental template walk reads: template languages plus Groovy scripts (code-shaped). */
+const TEMPLATE_WALK_EXTS: ReadonlySet<string> = new Set([...TEMPLATE_LANGUAGE_EXTS, '.groovy'])
+const isTemplateCommentLine = (line: string): boolean => /^\s*(##|#\*|<#--|\{#|<%#|<!--)/.test(line)
+/** JVM-style `import a.b.C;` / `package a.b;` declarations name a type, never call it. */
+const isJvmDeclarationLine = (line: string): boolean =>
+  /^\s*(import(\s+static)?|package)\s+[\w.]+(\.\*)?\s*;?\s*$/.test(line)
 
 /** The call's argument text carries string interpolation / concatenation (not a constant literal). */
 function hasInterpolation(args: string): boolean {
@@ -130,16 +152,38 @@ function isSqlSink(line: string): boolean {
   return false
 }
 
+/** JVM / server template + expression engines evaluating a runtime string (Java, Groovy, Kotlin, or embedded macros). */
+const ENGINE_TEMPLATE_EVAL: readonly RegExp[] = [
+  /\bVelocity\.evaluate\s*\(|\bVelocityEngine\b/,
+  /[Vv]elocity\w*(\(\s*\))?\.evaluate\s*\(/,
+  /\bGroovyShell\b|\bGroovyClassLoader\b/,
+  /\bEval\.(me|x|xy|xyz)\s*\(/,
+  /\bnew\s+ScriptEngineManager\s*\(|\.getEngineBy(Name|Extension|MimeType)\s*\(/,
+  /\bnew\s+Template\s*\([^)]*\bnew\s+StringReader\s*\(|\bnew\s+StringTemplateLoader\s*\(/,
+  /\bnew\s+JexlBuilder\s*\(|\b\w*[Jj]exl\w*\.create(Expression|Script)\s*\(/,
+  /\bSpelExpressionParser\b/,
+  /\.parseExpression\s*\(\s*[A-Za-z_$]/,
+  /\b(Ognl|MVEL)\.(getValue|setValue|parseExpression|eval|executeExpression|compileExpression)\s*\(/,
+]
+/** Template-language directives that evaluate a runtime value as a template (never a static include / render). */
+const TEMPLATE_DIRECTIVE_EVAL: readonly RegExp[] = [
+  /#evaluate\s*\(\s*["']?\$/,
+  /\$!?[\w.{}]*\.evaluate\s*\(\s*["']?\$/,
+  /[\w)\]]\?(eval|interpret)(?![\w=])/,
+  /[\w")\]]\?new\s*\(/,
+  /\btemplate_from_string\s*\(/,
+]
+
 const TEMPLATE_EVAL: readonly RegExp[] = [
+  ...ENGINE_TEMPLATE_EVAL,
+  /->createTemplate\s*\(/,
+  /\bLiquid::Template\.parse\s*\(/,
   /\brender_template_string\s*\(/,
   /\bjinja2\.Template\s*\(/,
   /\.from_string\s*\(/,
   /\bnew\s+Function\s*\(/,
   /(^|[^\w.$])eval\s*\(/,
   /\bvm\.runIn(New|This)?Context\s*\(/,
-  /\bVelocity\.evaluate\s*\(|\bVelocityEngine\b/,
-  /\bGroovyShell\b|\bGroovyClassLoader\b/,
-  /\bSpelExpressionParser\b/,
   /\bERB\.new\s*\(/,
   /\binstance_eval\s*\(|\bclass_eval\s*\(/,
 ]
@@ -204,6 +248,15 @@ function isOutboundFetchSink(line: string): boolean {
 }
 
 function sinkClassOf(line: string, ext: string): CodeAuditorSinkClass | null {
+  if (TEMPLATE_LANGUAGE_EXTS.has(ext)) {
+    // View / XML documents: only template-evaluation directives and embedded engine calls (no SQL / fetch shapes).
+    const hit =
+      TEMPLATE_DIRECTIVE_EVAL.some(re => re.test(line)) ||
+      ENGINE_TEMPLATE_EVAL.some(re => re.test(line)) ||
+      (ext === '.erb' && TEMPLATE_EVAL.some(re => re.test(line)))
+    return hit ? 'template_eval' : null
+  }
+  if (isJvmDeclarationLine(line)) return null
   if (isSqlSink(line)) return 'sql_interpolation'
   if (TEMPLATE_EVAL.some(re => re.test(line))) return 'template_eval'
   if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line)) return 'outbound_fetch'
@@ -425,30 +478,143 @@ function derivedBuildersOf(index: RepoSourceIndex): Set<string> {
 
 // ---- index + render --------------------------------------------------------------------------------------------
 
+function sinksOfFile(file: RepoSourceFile): CodeAuditorSinkSite[] {
+  const out: CodeAuditorSinkSite[] = []
+  const comment = TEMPLATE_LANGUAGE_EXTS.has(file.ext) ? isTemplateCommentLine : isCommentLine
+  const lines = file.text.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!
+    if (comment(line)) continue
+    const sinkClass = sinkClassOf(line, file.ext)
+    if (sinkClass !== null) out.push({ file: file.rel, line: i + 1, sinkClass })
+  }
+  return out
+}
+
 /** Scan an already-walked repo source index (pure; no I/O). */
 export function scanCodeAuditorSinks(index: RepoSourceIndex): CodeAuditorSinkIndex {
   const sinks: CodeAuditorSinkSite[] = []
   const guardAsymmetries: CodeAuditorGuardAsymmetry[] = []
   const derivedBuilders = derivedBuildersOf(index)
   for (const file of index.files) {
-    const lines = file.text.split('\n')
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]!
-      if (isCommentLine(line)) continue
-      const sinkClass = sinkClassOf(line, file.ext)
-      if (sinkClass !== null) sinks.push({ file: file.rel, line: i + 1, sinkClass })
-    }
+    sinks.push(...sinksOfFile(file))
     const asym = guardAsymmetryOf(file, derivedBuilders)
     if (asym) guardAsymmetries.push(asym)
   }
   return { sinks, guardAsymmetries, filesScanned: index.files.length, truncated: index.truncated }
 }
 
-/** Walk `repoDir` once under the resolved DAO scan budgets and build the sink index (missing repo => empty index). */
+type ScanBudgets = ReturnType<typeof resolveDataAccessObligationScanBudgets>
+
+/** Build / test / vendored trees the template walk never descends into (views live under `src/main/resources` etc.). */
+const TEMPLATE_WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'target',
+  'vendor',
+  'coverage',
+  'tmp',
+  'log',
+  'logs',
+  'bin',
+  'obj',
+  'test',
+  'tests',
+  '__tests__',
+  'spec',
+  'specs',
+  'e2e',
+  'fixtures',
+  '__fixtures__',
+  '__mocks__',
+  'docs',
+  'examples',
+  '__pycache__',
+  'venv',
+  'cypress',
+  'storybook',
+  'locales',
+  'translations',
+])
+
+/**
+ * Supplemental bounded, symlink-free, secret-free walk over template-language / Groovy files (the shared source walk
+ * reads code extensions only). Each file is scanned and dropped immediately; files above `maxFileBytes` (large XML
+ * exports) are skipped, and the file / byte ceilings surface as `truncated`.
+ */
+function scanTemplateFiles(
+  repoDir: string,
+  budgets: ScanBudgets,
+): { sinks: CodeAuditorSinkSite[]; filesScanned: number; truncated: boolean } {
+  const sinks: CodeAuditorSinkSite[] = []
+  let filesScanned = 0,
+    bytesRead = 0,
+    truncated = false
+  let root: string
+  try {
+    root = realpathSync(repoDir)
+  } catch {
+    return { sinks, filesScanned, truncated }
+  }
+  const visit = (abs: string, rel: string, depth: number): void => {
+    let names: string[]
+    try {
+      names = orderRepoWalkEntries(readdirSync(abs))
+    } catch {
+      return
+    }
+    for (const name of names) {
+      if (truncated) return
+      if (filesScanned >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) {
+        truncated = true
+        return
+      }
+      if (name.startsWith('.')) continue
+      const childAbs = join(abs, name)
+      const childRel = rel ? `${rel}/${name}` : name
+      const st = lstatSync(childAbs, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink()) continue
+      if (st.isDirectory()) {
+        if (depth < budgets.maxDepth && !TEMPLATE_WALK_SKIP_DIRS.has(name))
+          visit(childAbs, childRel, depth + 1)
+        continue
+      }
+      const dot = name.lastIndexOf('.')
+      const ext = dot > 0 ? name.slice(dot).toLowerCase() : ''
+      if (!st.isFile() || !TEMPLATE_WALK_EXTS.has(ext) || /[._-](test|spec)\./i.test(name)) continue
+      if (st.size > budgets.maxFileBytes || isSecretWorkspacePath(childRel)) continue
+      let text: string
+      try {
+        text = readFileSync(childAbs, 'utf8')
+      } catch {
+        continue
+      }
+      if (text.includes('\u0000')) continue
+      filesScanned += 1
+      bytesRead += text.length
+      sinks.push(...sinksOfFile({ rel: childRel, ext, text }))
+    }
+  }
+  visit(root, '', 0)
+  return { sinks, filesScanned, truncated }
+}
+
+/**
+ * Walk `repoDir` under the resolved DAO scan budgets (shared source walk + supplemental template walk) and build the
+ * sink index (missing repo => empty index).
+ */
 export function buildCodeAuditorSinkIndex(repoDir: string): CodeAuditorSinkIndex {
-  return scanCodeAuditorSinks(
-    buildRepoSourceIndex(repoDir, resolveDataAccessObligationScanBudgets()),
-  )
+  const budgets = resolveDataAccessObligationScanBudgets()
+  const code = scanCodeAuditorSinks(buildRepoSourceIndex(repoDir, budgets))
+  const templates = scanTemplateFiles(repoDir, budgets)
+  return {
+    sinks: [...code.sinks, ...templates.sinks],
+    guardAsymmetries: code.guardAsymmetries,
+    filesScanned: code.filesScanned + templates.filesScanned,
+    truncated: code.truncated || templates.truncated,
+  }
 }
 
 const SINK_CLASS_ORDER: readonly CodeAuditorSinkClass[] = [
