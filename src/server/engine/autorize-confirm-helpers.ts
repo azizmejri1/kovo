@@ -23,6 +23,10 @@ import {
   decodeTemplate,
 } from '../protocol/request-compiler.ts'
 import { BidirectionalSlotCodec } from '../protocol/slot-codec.ts'
+import {
+  restoreQuerySuperJsonMeta,
+  restoreSuperJsonMeta,
+} from '../verify/compiler/protocol-input-scope.ts'
 import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type { AutorizeAnomaly, AutorizeAnomalyKind } from './autorize-diff.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
@@ -357,10 +361,16 @@ export function resolveEntityKindHints(frame: CapturedWireFrame): string[] {
   return out
 }
 
+/** tRPC batch transport flag (`?batch=1`): framing control, never an entity slot (even when an ID is `1`). */
+const isTrpcBatchFlag = (format: string, l: { location: string; name: string }): boolean =>
+  format.startsWith('trpc') && l.location === 'query' && l.name === 'batch'
+
 /**
  * Rebind a captured read frame's target entity ID slot(s) (REST path segment, query param, GraphQL arg,
  * tRPC input, Next-Action Flight arg) to a freshly minted `newEntityId`. Returns `undefined` when the
  * captured frame carries no concrete entity ID in its request (e.g. a collection / header-swap read).
+ * tRPC single / batched SuperJSON frames (query `input=` or body) keep their `batch` flag and, for
+ * type-preserving rebinds, their original SuperJSON `meta` (`bigint` / `Date` annotations).
  */
 export function rebindFrameEntityId(
   frame: CapturedWireFrame,
@@ -381,6 +391,7 @@ export function rebindFrameEntityId(
       l.location !== 'header' &&
       l.meta?.protocolControl !== true &&
       l.meta?.flightSentinel !== true &&
+      !isTrpcBatchFlag(tree.format, l) &&
       (typeof l.value === 'string' || typeof l.value === 'number') &&
       entitySet.has(String(l.value)),
   )
@@ -395,9 +406,16 @@ export function rebindFrameEntityId(
     nextTree = slotCodec.patchSlot(nextTree, l.path, replacement)
   }
   const encoded = slotCodec.encode(nextTree)
+  const superjson = tree.format === 'trpc-superjson' || tree.format === 'trpc-batch'
+  const body =
+    superjson && encoded.body !== undefined && frame.rawRequestBody !== null
+      ? restoreSuperJsonMeta(frame.rawRequestBody, encoded.body)
+      : encoded.body
   return {
-    pathAndQuery: encoded.path,
-    ...(encoded.body !== undefined ? { body: encoded.body } : {}),
+    pathAndQuery: superjson
+      ? restoreQuerySuperJsonMeta(frame.pathAndQuery, encoded.path)
+      : encoded.path,
+    ...(body !== undefined ? { body } : {}),
   }
 }
 

@@ -5,7 +5,10 @@
  *   - plain JSON object (REST)                 -> whole object, no frame
  *   - GraphQL `{ query, variables }`           -> the `variables` member object with the most scalar leaves
  *   - tRPC / SuperJSON `{ json, meta? }`       -> `json` (transport frame `['json']`)
- *   - tRPC POST batch `{ "0": { json } }`      -> the index-keyed member DTO (frame `['0', 'json']`)
+ *   - tRPC POST batch `{ "0": { json } }`      -> the richest index-keyed member DTO (frame `['0', 'json']`); members
+ *     with no object input (`{ "json": null }` / scalar `json`) ride along untouched
+ *   - tRPC GET query `?batch=1&input=<url-encoded batch or { json }>` -> the same envelope, re-encoded by
+ *     `encodeProtocolQueryInput` (other params kept verbatim)
  *   - root JSON array `[{ ...dto }]`           -> the array element DTO (frame `['<i>']`; Next.js Server Actions,
  *     positional args such as `[id, { ...dto }]`, tRPC array batches)
  *
@@ -43,14 +46,16 @@ const isSuperJsonEnvelope = (v: unknown): v is { json: Record<string, unknown> }
   isPlainObject(v.json) &&
   Object.keys(v).every(k => k === 'json' || k === 'meta')
 
+/** Any SuperJSON wire member (`json` may be `null` / scalar for no-input or primitive-input procedures). */
+const isSuperJsonWire = (v: unknown): v is { json: unknown; meta?: unknown } =>
+  isPlainObject(v) && 'json' in v && Object.keys(v).every(k => k === 'json' || k === 'meta')
+
 /** Frame of the richest DTO among index-keyed members (array elements or `{ "0": ... }` batch members). */
 function indexedDtoFrame(members: readonly [string, unknown][]): readonly string[] | null {
   let best: readonly string[] | null = null
   let most = 0
   for (const [k, v] of members) {
-    const [frame, n] = isSuperJsonEnvelope(v)
-      ? [[k, 'json'], leafCount(v.json)]
-      : [[k], leafCount(v)]
+    const [frame, n] = isSuperJsonWire(v) ? [[k, 'json'], leafCount(v.json)] : [[k], leafCount(v)]
     if (n > most) [best, most] = [frame, n]
   }
   return best
@@ -90,14 +95,101 @@ export function extractProtocolInputScope(
   if (isSuperJsonEnvelope(parsed))
     return { kind: 'trpc', root: parsed, scope: ['json'], frame: ['json'] }
   const entries = Object.entries(parsed)
-  if (
-    entries.length > 0 &&
-    entries.every(([k, v]) => INDEX_KEY.test(k) && isSuperJsonEnvelope(v))
-  ) {
+  if (entries.length > 0 && entries.every(([k, v]) => INDEX_KEY.test(k) && isSuperJsonWire(v))) {
     const frame = indexedDtoFrame(entries)
     if (frame) return { kind: 'trpc', root: parsed, scope: frame, frame }
   }
   return { kind: 'object', root: parsed, scope: null, frame: [] }
+}
+
+interface QueryInputSlot {
+  readonly path: string
+  readonly entries: readonly string[]
+  readonly index: number
+  readonly value: string
+}
+
+const safeDecode = (raw: string): string | null => {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, ' '))
+  } catch {
+    return null
+  }
+}
+
+/** The (first) tRPC `input=` query entry of a path-and-query (`#` fragment dropped). */
+function queryInputSlot(pathAndQuery: string): QueryInputSlot | null {
+  const q = pathAndQuery.split('#', 1)[0] ?? ''
+  const at = q.indexOf('?')
+  if (at < 0) return null
+  const entries = q.slice(at + 1).split('&')
+  const index = entries.findIndex(e => e.startsWith('input='))
+  const value = index >= 0 ? safeDecode(entries[index]!.slice('input='.length)) : null
+  return value === null ? null : { path: q.slice(0, at), entries, index, value }
+}
+
+/** Re-encode an (edited) query input `root` into `pathAndQuery`, keeping every other query entry verbatim. */
+export function encodeProtocolQueryInput(pathAndQuery: string, root: unknown): string | null {
+  const slot = queryInputSlot(pathAndQuery)
+  if (!slot) return null
+  const entries = [...slot.entries]
+  entries[slot.index] = `input=${encodeURIComponent(JSON.stringify(root))}`
+  return `${slot.path}?${entries.join('&')}`
+}
+
+/** `[frame, envelope]` pairs of every SuperJSON wire envelope in a single / batched / array tRPC root. */
+function superJsonEnvelopes(root: unknown): [string, Record<string, unknown>][] {
+  if (isSuperJsonWire(root)) return [['', root]]
+  if (!isPlainObject(root) && !Array.isArray(root)) return []
+  return Object.entries(root).flatMap(([k, v]) =>
+    INDEX_KEY.test(k) && isSuperJsonWire(v) ? [[k, v] as [string, Record<string, unknown>]] : [],
+  )
+}
+
+const jsonKind = (v: unknown): string =>
+  v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v
+
+/** True when every scalar leaf keeps its JSON type (an ID rebind, not a value-kind change). */
+function sameLeafKinds(a: unknown, b: unknown): boolean {
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const ka = Object.keys(a)
+    return ka.length === Object.keys(b).length && ka.every(k => k in b && sameLeafKinds(a[k], b[k]))
+  }
+  if (Array.isArray(a) && Array.isArray(b))
+    return a.length === b.length && a.every((v, i) => sameLeafKinds(v, b[i]))
+  return jsonKind(a) === jsonKind(b)
+}
+
+/**
+ * Restore the original SuperJSON `meta` (`bigint` / `Date` / `undefined` annotations) on every envelope of a
+ * re-encoded tRPC JSON whose `json` leaves kept their types (type-preserving entity rebinds). Envelopes whose
+ * leaf kinds changed keep the re-encoded (pruned) `meta`. Returns `encoded` verbatim when nothing changes.
+ */
+export function restoreSuperJsonMeta(original: string, encoded: string): string {
+  const before = parseJsonSafe(original)
+  const after = parseJsonSafe(encoded)
+  const prior = new Map(superJsonEnvelopes(before))
+  let changed = false
+  for (const [k, env] of superJsonEnvelopes(after)) {
+    const orig = prior.get(k)
+    if (!orig || !('meta' in orig) || JSON.stringify(orig.meta) === JSON.stringify(env.meta))
+      continue
+    if (!sameLeafKinds(orig.json, env.json)) continue
+    env.meta = orig.meta
+    changed = true
+  }
+  return changed ? JSON.stringify(after) : encoded
+}
+
+/** Query-input variant of `restoreSuperJsonMeta` for tRPC GET `input=` params. */
+export function restoreQuerySuperJsonMeta(originalPathAndQuery: string, encoded: string): string {
+  const orig = queryInputSlot(originalPathAndQuery)
+  const next = queryInputSlot(encoded)
+  if (!orig || !next) return encoded
+  const restored = restoreSuperJsonMeta(orig.value, next.value)
+  return restored === next.value
+    ? encoded
+    : (encodeProtocolQueryInput(encoded, parseJsonSafe(restored)) ?? encoded)
 }
 
 /** DTO-relative kernel path (strips the transport frame; paths outside the frame stay as-is). */
