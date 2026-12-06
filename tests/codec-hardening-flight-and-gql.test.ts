@@ -101,8 +101,8 @@ test('flight: $@<id> outlined rows resolve; $undefined / $$ handled; cycles term
   const dag = extract(`${ROOT}${diamond(3, 4)}`) as unknown[]
   assert.equal(dag.length, 3)
   assert.equal(JSON.stringify(dag).match(/leaf/g)?.length, 81)
-  // Unknown ref ids stay raw strings (never invented data).
-  assert.deepEqual(extract(`${ROOT}1:{"el":"$L7"}\n`), { el: '$L7' })
+  // Unknown ref ids never survive as raw-string data: a dangling ref drops the whole payload (BH9).
+  assert.equal(extract(`${ROOT}1:{"el":"$L7"}\n`), undefined)
 })
 
 test('flight: __proto__ keys never mutate prototypes in resolved data', () => {
@@ -174,6 +174,52 @@ test('flight: void / silent `return null` Server Action successes stay ok but ar
     assert.equal(d.outcome, 'ok', body)
     assert.equal(d.hasSubstantiveData, true, body)
   }
+})
+
+test('flight: dangling row refs / unresolved sentinels are never substantive Server Action data', () => {
+  const actionReq = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/settings',
+    headers: ACTION_HDRS,
+    body: [],
+  })
+  const decode = (body: string) =>
+    decodeProtocolResponse(actionReq, { status: 200, headers: FLIGHT_HDRS, body })
+  const dangling = [
+    '0:{"a":"$@1"}\n1:"$@2"\n',
+    `${ROOT}1:{"x":"$@7"}\n`,
+    `${ROOT}1:{"name":"alice","x":"$@7"}\n`,
+    `${ROOT}1:["$7"]\n`,
+    `${ROOT}1:"$Q2"\n`,
+    `${ROOT}1:"$W2"\n`,
+    `${ROOT}1:"$K2"\n`,
+    `${ROOT}1:"$F2"\n`,
+    `${ROOT}1:"$L2"\n`,
+    `${ROOT}1:"$Tsome-temp-ref"\n`,
+    `${ROOT}1:{"k":"$Kform"}\n`,
+    `${ROOT}1:"$Sreact.suspense"\n`,
+  ]
+  for (const body of dangling) {
+    assert.equal(cls(body), 'success', body)
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, false, body)
+  }
+  assert.equal(extract(`${ROOT}1:{"name":"alice","x":"$@7"}\n`), undefined)
+  // Clean twins: resolvable typed refs, escaped `$$`, and Flight data scalars stay substantive.
+  for (const body of [
+    `${ROOT}1:"$Q2"\n2:[["k","v"]]\n`,
+    `${ROOT}1:{"x":"$@2"}\n2:{"plan":"enterprise"}\n`,
+    `${ROOT}1:"$$100"\n`,
+    `${ROOT}1:{"at":"$D2026-12-05T00:00:00.000Z"}\n`,
+    `${ROOT}1:{"n":"$n42"}\n`,
+  ]) {
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, true, body)
+  }
+  assert.deepEqual(extract(`${ROOT}1:"$$100"\n`), '$100')
 })
 
 const gql = (body: unknown, extra: Partial<ProtocolRequestInput> = {}): ProtocolRequestInput => ({

@@ -1,12 +1,8 @@
 /**
- * Pure Next.js App Router Flight / Server Action wire classifier: deterministic, bounded-scan, regex-literal-only, no IO
- * or module state; shared by confirmation-kernel enforcement (K1/K2/K3) and transport/compiler consumers. Fail-closed:
- *  - HTML/JSON without `text/x-component` / `x-action-redirect` is `not_next_action`, never a denial; a 500 crash without
- *    `Next-Action` + a structured auth digest/message is never `rsc_auth_denial`; action-not-found is `rsc_error`.
- *  - Conflicting / control-char `Next-Action` headers, cross-origin redirects, and non-leading auth segments fail closed.
- *  - Every row (bare strings, message/status/redirect keys) is checked, so in-band error/denial never reads as `success`.
- *  - Cursor row reader: `<id>:T<hexlen>,` rows consume exact UTF-8 bytes (embedded newlines never forge rows); a cut,
- *    oversized, cyclic, over-deep, or ref-amplified stream fails closed.
+ * Pure, bounded Next.js Flight / Server Action wire classifier (no IO) for kernel (K1/K2/K3) and transport consumers.
+ * Fail-closed: non-Flight HTML/JSON is `not_next_action`; a 500 needs `Next-Action` + a structured auth digest to be
+ * `rsc_auth_denial`; conflicting headers, cross-origin redirects, in-band error rows, and cut, cyclic, over-deep,
+ * ref-amplified, or dangling-ref streams never read as `success` data.
  */
 
 export const NEXT_ACTION_HEADER = 'next-action'
@@ -45,6 +41,9 @@ const FLIGHT_ROW_HEAD_RE = /^([0-9a-f]{1,8}):/i
 /** Length-prefixed rows: `T` text plus React's binary typed-array / byte-stream tags (`<id>:<tag><hexlen>,<bytes>`). */
 const FLIGHT_LEN_ROW_RE = /^([0-9a-fA-F]{1,8}):([TAOoUSsLlGgMmVb])([0-9a-fA-F]{1,8}),/
 const FLIGHT_REF_RE = /^\$@?([0-9a-f]{1,8})$/i
+const FLIGHT_TYPED_REF_RE = /^\$[QWKFhLi]([0-9a-f]{1,8})$/
+/** Data scalars (`$D` date, `$n` bigint, `$NaN`, `$-0`, `$Infinity`) and the bare `$` element tag. */
+const FLIGHT_SCALAR_RE = /^\$(?:[Dn].+|-?Infinity|NaN|-0)?$/
 const ACTION_REDIRECT_MODE_SUFFIX_RE = /;(?:replace|push)\s*$/i
 const LOCALE_SEG_RE = /^[a-z]{2}(?:-[a-z]{2})?$/
 const REDIRECT_ELIGIBLE_STATUSES: ReadonlySet<number> = new Set([200, 301, 302, 303, 307, 308])
@@ -101,7 +100,7 @@ function inspectNextActionHeader(
   return { present, value, invalid: false }
 }
 
-/** Unambiguous trimmed `Next-Action` value (case-insensitive name); `null` if absent, empty, control-char, or conflicting. */
+/** Unambiguous trimmed `Next-Action` value; `null` if absent, empty, control-char, or conflicting. */
 export function extractNextActionHeader(
   headers: Readonly<Record<string, string>> | null | undefined,
 ): string | null {
@@ -109,10 +108,7 @@ export function extractNextActionHeader(
   return st.invalid ? null : st.value
 }
 
-/**
- * K2: strict `Next-Action` equality: neither carries one -> `true`; an invalid / conflicting-duplicate value or
- * only one side carrying it -> `false` (fail-closed); both -> `true` iff the trimmed values are identical.
- */
+/** K2: strict `Next-Action` equality (neither -> `true`; invalid or one-sided -> `false`; else trimmed equality). */
 export function nextActionHeadersAgree(
   aHeaders: Readonly<Record<string, string>> | null | undefined,
   bHeaders: Readonly<Record<string, string>> | null | undefined,
@@ -347,7 +343,7 @@ function classifyFlightObjectRow(
 }
 
 interface FlightScanResult {
-  /** Stream truncated mid length-prefixed chunk, over the byte ceiling, or with an unresolvable outlined ref. */
+  /** Stream truncated mid length-prefixed chunk, over the byte ceiling, or with cyclic / over-deep / amplified refs. */
   failClosed: boolean
   flightRowCount: number
   sawAuthRedirect: boolean
@@ -431,20 +427,24 @@ function readFlightRows(body: string): { rows: FlightRow[]; truncated: boolean }
   return { rows, truncated: false }
 }
 
-interface FlightRefState { bad: boolean; n: number; readonly active: Set<string>; readonly memo: Map<string, [unknown, number]> }
+interface FlightRefState { bad: boolean; dangling: boolean; n: number; readonly active: Set<string>; readonly memo: Map<string, [unknown, number]> }
 
 /**
- * NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` resolution (`$undefined`, `$$`); `__proto__`-safe.
+ * NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>`/`$Q<id>`.. resolution; `__proto__`-safe. A ref to a missing
+ * row sets `dangling` (payload dropped); other unresolved sentinels (`$undefined`, `$T..`) are no data.
  * Expanded size (memo hits add subtree size) is capped at the body ceiling, so shared-ref DAGs never amplify.
  */
 function resolveFlightValue(v: unknown, rows: ReadonlyMap<string, unknown>, st: FlightRefState, depth: number): unknown {
   if (depth > MAX_FLIGHT_REF_DEPTH || ++st.n > MAX_FLIGHT_BODY_CHARS) return void (st.bad = true)
   if (typeof v === 'string') {
-    if (v === '$undefined') return undefined
+    if (!v.startsWith('$')) return v
     if (v.startsWith('$$')) return v.slice(1)
-    const ref = FLIGHT_REF_RE.exec(v)
-    const id = ref ? ref[1]!.toLowerCase() : ''
-    if (!ref || !rows.has(id)) return v
+    const m = FLIGHT_REF_RE.exec(v), t = FLIGHT_TYPED_REF_RE.exec(v)
+    const id = [m?.[1], t?.[1]].map(x => x?.toLowerCase()).find(x => x !== undefined && rows.has(x))
+    if (id === undefined) {
+      if (FLIGHT_SCALAR_RE.test(v)) return v
+      return m || t ? void (st.dangling = true) : undefined
+    }
     const hit = st.memo.get(id)
     if (hit) return (st.n += hit[1]) > MAX_FLIGHT_BODY_CHARS ? void (st.bad = true) : hit[0]
     if (st.active.has(id)) return void (st.bad = true)
@@ -540,9 +540,10 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
   if (dup) res.firstDataValue = undefined
   else if (ref) res.firstDataValue = values.get(ref.slice(2).toLowerCase())
   if (res.firstDataValue !== undefined) {
-    const st: FlightRefState = { bad: false, n: 0, active: new Set(), memo: new Map() }
+    const st: FlightRefState = { bad: false, dangling: false, n: 0, active: new Set(), memo: new Map() }
     res.firstDataValue = resolveFlightValue(res.firstDataValue, values, st, 0)
     if (st.bad) Object.assign(res, { failClosed: true, firstDataValue: undefined })
+    else if (st.dangling) res.firstDataValue = undefined
   }
   return res
 }
@@ -629,10 +630,7 @@ export function hasMalformedNextActionRequestBody(
   return false
 }
 
-/**
- * Strict canonical control-vs-terminal Server Action body equality; fails closed on malformed JSON, depth/token
- * overflow, or divergence (`[{"orgId":"org_b"}]` control vs `[{"orgId":"org_a"}]` probe).
- */
+/** Strict canonical control-vs-terminal Server Action body equality; malformed / overflow / divergent -> `false`. */
 export function nextActionRequestBodiesAgree(
   ctrlRequestJson: unknown,
   ctrlRequestBody: string | null | undefined,
@@ -659,7 +657,7 @@ function comparableRequestHeadersMap(headers: Readonly<Record<string, string>> |
   return out
 }
 
-/** Real control-vs-terminal wire differential (normalized path or non-hop-by-hop header): identical flaky requests never confirm. */
+/** Real control-vs-terminal wire differential (path or non-hop-by-hop header); identical requests never confirm. */
 export function hasNextActionRequestDifferential(
   ctrlRawPath: string | null | undefined,
   ctrlHeaders: Readonly<Record<string, string>> | null | undefined,
