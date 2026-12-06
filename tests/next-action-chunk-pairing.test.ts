@@ -115,6 +115,24 @@ describe('export-name recovery for minified createServerReference calls', () => 
     const at = markerAt(`n.d(t,{saveThing:()=>q});let q=(0,r.${MARKER})("${hex40(1)}")`)
     assert.equal(exportNameFromGetter(at.code, 'q', at.idx), 'saveThing')
   })
+
+  it('module window is structural: a far getter in the SAME module resolves, a far neighbour module does not', () => {
+    // Module bodies far wider than any char window (incl. braces and quoted braces) still pair end to end.
+    const filler = `var z=[${'{a:"}{",b:1},'.repeat(9_000)}];`
+    const head = `1:(e,t,n)=>{n.d(t,{saveFarThing:()=>s});${filler}var r=n(1);`
+    const far = markerAt(`${head}let s=(0,r.${MARKER})("${hex40(2)}")}`)
+    assert.ok(far.idx > 100_000)
+    assert.equal(exportNameFromGetter(far.code, 's', far.idx), 'saveFarThing')
+    const foot = markerAt(`2:(e,t,n)=>{var r=n(1);let s=(0,r.${MARKER})("${hex40(3)}");${filler}e.s(["saveFootThing",()=>s])}`)
+    assert.equal(exportNameFromGetter(foot.code, 's', foot.idx), 'saveFootThing')
+    // A getter in the module BEFORE / AFTER the reference's module is never trusted, however far.
+    const before = markerAt(`1:(e,t,n)=>{n.d(t,{otherThing:()=>s});let s=5;${filler}},2:(e,t,n)=>{var r=n(1);let s=(0,r.${MARKER})("${hex40(4)}")}`)
+    assert.equal(exportNameFromGetter(before.code, 's', before.idx), undefined)
+    const afterMod = markerAt(`2:(e,t,n)=>{var r=n(1);let s=(0,r.${MARKER})("${hex40(5)}")},3:(e,t,n)=>{${filler}e.s(["otherThing",()=>s])}`)
+    assert.equal(exportNameFromGetter(afterMod.code, 's', afterMod.idx), undefined)
+    // The annotation JSON must close inside its own comment.
+    assert.deepEqual([...actionEntryNames(`/* __next_internal_action_entry_do_not_use__ */ x={"${hex40(6)}":"notAnnotated"}`)], [])
+  })
 })
 
 function markerAt(code: string): { code: string; idx: number } {

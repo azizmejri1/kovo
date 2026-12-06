@@ -38,12 +38,12 @@ const WRAPPER_CALL_BEFORE_RE =
 /** Alias of the reference factory: `{createServerReference:o}` destructure (the alias follows the marker). */
 const ALIAS_AFTER_MARKER_RE = /^\s{0,4}:\s{0,4}([A-Za-z_$][A-Za-z0-9_$]{0,127})\s{0,4}[,}]/
 const ACTION_ENTRY_MARKER = '__next_internal_action_entry_do_not_use__'
-/** Chars scanned on each side of a marker for the module's export map (one bundler module body). */
-const MODULE_SCAN_CHARS = 32_768
-/** Chars before a binding occurrence matched against the getter / wrapper grammar. */
+/**
+ * Lookbehind slice matched against the end-anchored getter / wrapper grammar above. Not a scan cap: it is the grammar's
+ * own maximum match width (the widest, `WRAPPER_CALL_BEFORE_RE`, is two 128-char identifiers plus <= 34 punctuation /
+ * whitespace chars = 290), so no match the regexes can produce is ever truncated.
+ */
 const GETTER_PREFIX_WINDOW_CHARS = 320
-/** Chars of one action-entry annotation JSON object parsed (`{"<id>":"<name>", ...}`). */
-const ACTION_ENTRY_JSON_CHARS = 65_536
 /** Webpack `mangleExports` keys are 1-2 chars (`$`, `A`, `Ab`); never trust them as `'use server'` names. */
 const MIN_EXPORT_KEY_LEN = 3
 const JS_KEYWORDS: ReadonlySet<string> = new Set([
@@ -148,12 +148,44 @@ function getterKeyBefore(
 const trustedKey = (key: string): string | undefined =>
   key.length >= MIN_EXPORT_KEY_LEN && IDENT_START_RE.test(key) ? key : undefined
 
-/** Module-bounded scan window around the marker: `[lo, hi)`, `hi` = the module factory's closing brace (if seen). */
+/** `true` when the char at `i` is escaped by an odd run of backslashes. */
+function escapedAt(code: string, i: number): boolean {
+  let n = 0
+  for (let j = i - 1; j >= 0 && code[j] === '\\'; j -= 1) n += 1
+  return n % 2 === 1
+}
+
+/**
+ * Opening brace of the block enclosing `markerIdx` (the module factory body), found by a reverse brace walk with quoted
+ * strings skipped; `0` when the marker sits at chunk top level. Mirrors the forward `braceWalk` close.
+ */
+function moduleStartBefore(code: string, markerIdx: number): number {
+  let depth = 0
+  for (let i = markerIdx - 1; i >= 0; i -= 1) {
+    const c = code[i]!
+    if (c === '"' || c === "'" || c === '`') {
+      if (escapedAt(code, i)) continue
+      let j = i - 1
+      while (j >= 0 && (code[j] !== c || escapedAt(code, j))) j -= 1
+      if (j < 0) return 0
+      i = j
+    } else if (c === '}') depth += 1
+    else if (c === '{') {
+      if (depth === 0) return i
+      depth -= 1
+    }
+  }
+  return 0
+}
+
+/**
+ * Structural module window around the marker: `[lo, hi)` spans exactly the enclosing module factory body — `lo` its
+ * opening brace, `hi` its closing brace — or the whole chunk side when no enclosing brace exists. No char-count cap:
+ * the work is linear in the module body, which is bounded by the fetched chunk itself.
+ */
 function moduleWindow(code: string, markerIdx: number): { lo: number; hi: number } {
-  const lo = Math.max(0, markerIdx - MODULE_SCAN_CHARS)
-  const scanEnd = Math.min(code.length, markerIdx + MODULE_SCAN_CHARS)
-  const close = braceWalk(code, markerIdx, scanEnd, true).closeAt
-  return { lo, hi: close >= 0 ? close : scanEnd }
+  const close = braceWalk(code, markerIdx, code.length, true).closeAt
+  return { lo: moduleStartBefore(code, markerIdx), hi: close >= 0 ? close : code.length }
 }
 
 /** Getter for `binding` in the same module: backwards (brace-depth proven) first, then forwards up to the module end. */
@@ -198,7 +230,7 @@ function wrapperBinding(
 /**
  * Export name bound to `binding` by an export getter / export-array entry of the same bundler module (before or after
  * the marker), following same-module wrapper hops (`s` -> `u=wrap(s)` -> `v=wrap2(u)`) to an acyclic fixed point (a `seen` set stops
- * cycles; each hop is bounded by the module scan window); `undefined` when none is trusted.
+ * cycles; each hop is bounded by the structural module window); `undefined` when none is trusted.
  * A getter that names the binding with a mangled key, or that sits in a neighbouring module, stops the search.
  */
 export function exportNameFromGetter(
@@ -299,8 +331,9 @@ export function actionEntryNames(code: string): Map<string, string> {
     const open = code.indexOf('{', at + ACTION_ENTRY_MARKER.length)
     const commentEnd = code.indexOf('*/', at)
     if (open < 0 || (commentEnd >= 0 && open > commentEnd)) continue
+    // The annotation JSON ends inside its own comment: the `*/` is the structural bound (no char cap).
     const close = code.indexOf('}', open)
-    if (close < 0 || close - open > ACTION_ENTRY_JSON_CHARS) continue
+    if (close < 0 || commentEnd < 0 || close > commentEnd) continue
     let parsed: unknown
     try {
       parsed = JSON.parse(code.slice(open, close + 1))
