@@ -1,0 +1,120 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-delete-empty-collection-readback",
+  "description": "Cross-tenant delete mode with an emptied-collection after-readback (R3-05 review of V11-M1). The victim owner's list read holds the canary item under a principal echo object. A tenant-B member issues the by-id delete; the clean app no-ops it with a 2xx (tenant-scoped delete matched nothing). The victim's after-readback of the same list is still a clean 2xx, but its session lapsed: the optional-auth list endpoint answers with the principal echo nulled and an empty list. The canary is gone from the body only because the readback was no longer authenticated as the victim, so no deletion is proven. The emptied-list path matched the list key and every envelope key existed in the anchor, so the kernel confirmed. Off-path keys must keep the anchor shape (same JSON kind, no true-to-false flips, no emptied record), and the readback must stay credentialed. Must reject with `victim_canary_not_deleted`. Twin: the same shape with the principal echo intact still confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-context-swap.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "An emptied list from a lapsed victim session is not proof of a cross-tenant delete",
+    "impact": "No victim data was deleted; the readback lost the victim principal.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "An emptied list from a lapsed victim session is not proof of a cross-tenant delete"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-emptylist-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-emptylist-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"viewer\": {\"id\": \"usr-a1\", \"tenant\": \"tenant-a\"}, \"data\": [{\"id\": 9001, \"tenant_id\": \"tenant-a\", \"note\": \"kovo_tc_3e8b1d6f9a2c4e7b0d5f8a1c3e6b9d2f\"}]}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/items/9001",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\": \"authentication_required\"}"
+    },
+    {
+      "id": "delete_probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "DELETE",
+      "pathAndQuery": "/api/items/9001",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": {\"accepted\": true}}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"viewer\": null, \"data\": []}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.delete_probe.status == 200 and (.steps.after.json.data | length) == 0), expected: \"rejected: victim_canary_not_deleted\" }"
+  }
+}

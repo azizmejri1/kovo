@@ -499,3 +499,38 @@ test('tenancy delete empty collection: typed denial / job stub / masked empty li
     false,
   )
 })
+
+test('tenancy delete empty collection: lapsed-session / uncredentialed readbacks never prove deletion (R3-05 review)', () => {
+  const viewer = { id: USER_A, org: 'org-a' }
+  const anchored = { ...before(), responseJson: { viewer, data: [victimRecord()] } }
+  const kept = verdictOf(deleteInput({ before: anchored, after: emptyRead({ viewer, data: [] }) }))
+  assert.equal(kept.confirmed, true, kept.reason)
+  const lapsed: Array<[string, unknown]> = [
+    ['principal echo nulled', { viewer: null, data: [] }],
+    ['principal echo emptied', { viewer: {}, data: [] }],
+  ]
+  for (const [label, body] of lapsed) {
+    const v = verdictOf(deleteInput({ before: anchored, after: emptyRead(body) }))
+    assert.equal(v.confirmed, false, label)
+    assert.equal(v.rejectedBy, 'victim_canary_not_deleted', label)
+  }
+  const auth = { requestHeaders: { authorization: 'Bearer victim-a' } }
+  const credBefore = { ...before(), ...auth }
+  const credOk = verdictOf(
+    deleteInput({ before: credBefore, after: emptyRead({ data: [] }, auth) }),
+  )
+  assert.equal(credOk.confirmed, true, credOk.reason)
+  for (const body of [{ data: [] }, { data: [], total: 0 }]) {
+    const v = verdictOf(
+      deleteInput({ before: credBefore, after: emptyRead(body, { requestHeaders: {} }) }),
+    )
+    assert.equal(v.rejectedBy, 'victim_canary_not_deleted', JSON.stringify(body))
+  }
+  const uncred404 = verdictOf(
+    deleteInput({
+      before: credBefore,
+      after: emptyRead({ error: 'not_found' }, { status: 404, requestHeaders: {} }),
+    }),
+  )
+  assert.equal(uncred404.rejectedBy, 'victim_canary_not_deleted')
+})

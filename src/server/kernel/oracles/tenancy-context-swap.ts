@@ -201,15 +201,24 @@ export function deleteParentFk(
 }
 
 const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
-/** Anchor canary array `a` reads back empty at the same key path of `b`; `b` keys must all exist in `a` (no error/foreign envelope). */
+const kindOf = (v: unknown): string => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v)
+/** R3-05: off-path `b` keeps `a`'s shape: no foreign keys, same JSON kinds, no `true`->`false` flips, no emptied record (session loss). */
+function shapeKept(a: unknown, b: unknown, d: number): boolean {
+  if (kindOf(a) !== kindOf(b) || (a === true && b === false)) return false
+  if (!isRec(a) || !isRec(b) || d > 4) return true
+  const ks = Object.keys(b)
+  return (ks.length > 0 || Object.keys(a).length === 0) && ks.every(k => Object.hasOwn(a, k) && shapeKept(a[k], b[k], d + 1))
+}
+/** Anchor canary array `a` reads back empty at the same key path of `b`; every other `b` key keeps the anchor shape. */
 function emptiedCanaryList(a: unknown, b: unknown, canary: string, d = 0): boolean {
   if (Array.isArray(a) && Array.isArray(b)) return b.length === 0 && subtreeContainsCanary(a, canary)
   if (d > 3 || !isRec(a) || !isRec(b) || b.ok === false || b.success === false || b.denied === true) return false
-  const ks = Object.keys(b)
-  return ks.length > 0 && ks.every(k => Object.hasOwn(a, k)) && ks.some(k => emptiedCanaryList(a[k], b[k], canary, d + 1))
+  const ks = Object.keys(b), hit = ks.filter(k => Object.hasOwn(a, k) && emptiedCanaryList(a[k], b[k], canary, d + 1))
+  return hit.length > 0 && ks.every(k => hit.includes(k) || (Object.hasOwn(a, k) && shapeKept(a[k], b[k], d + 1)))
 }
-/** `delete` readback: not-found, or clean 2xx without the canary that is substantive or empties the anchor's canary list. */
+/** `delete` readback: not-found, or clean credentialed 2xx without the canary that is substantive or empties the anchor's canary list. */
 export function victimCanaryDeleted(after: OracleExchangeLike, anchorFact: FactExchange, f: FactExchange, canary: string): boolean {
+  if (anchorFact.hasAuthHeaders && !f.hasAuthHeaders) return false
   if (isNotFoundOutcome(f) || f.semanticOutcome === 'not_found') return true
   if (!isHttp2xx(f.status) || f.semanticOutcome !== 'ok' || f.hasTypedDenialError || f.isJobStub || f.isMasked
     || dataPayloadContainsCanary(after, f, canary) || rawResponseContainsCanary(after, canary)) return false

@@ -357,6 +357,10 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp': {
     mode: 'write', anchor: 'before', mintedIn: 'setup', after: 'after', anon: ['anon_same_object'],
   },
+  'v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp': {
+    mode: 'delete', anchor: 'before', after: 'after', anon: ['anon_same_object'],
+    seq: { before: 1, anon_same_object: 2, delete_probe: 3, after: 4 },
+  },
   'v10-tenancy-canary-opus-bypass-r3-delete-parent-fk-peer-own-parent-fp': {
     mode: 'delete', peerIsolation: true, anchor: 'before', mintedIn: 'setup', after: 'after', attackerBaseline: 'attacker_list',
     anon: ['anon_same_object'],
@@ -978,6 +982,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     c10-fp-tenancy-review-bypass`,
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
+  'tenancy_canary/victim_canary_not_deleted': `
+    v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `
     v10-kern-public-baseline-not-bola-fp v10-w7-secfk-victim-in-attacker-baseline-fp v10-w7-secfk-child-fk-ref-shared-team-fp`,
   'tenancy_canary/secondary_fk_not_persisted_in_object': `
