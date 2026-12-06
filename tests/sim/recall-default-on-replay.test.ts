@@ -19,8 +19,16 @@ import {
   type Option7TurnRequest,
 } from '../../src/server/engine/option7-coordinator.ts'
 import type { MissingRoleGuardLead } from '../../src/server/discovery/audit/policy-model-extractor.ts'
-import { runOption7MatrixSweepPipeline } from '../../src/server/engine/matrix-sweep-confirm.ts'
+import { confirmAutorizeAnomalies } from '../../src/server/engine/autorize-confirm.ts'
+import {
+  executeAutorizeReplay,
+  type AutorizeReplayTransport,
+} from '../../src/server/engine/autorize-replay.ts'
+import { CapturedWireVault } from '../../src/server/engine/captured-wire-vault.ts'
+import { getRunCanaryRegistry } from '../../src/server/engine/entity-factory.ts'
+import { PersonaObjectLedger } from '../../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
+import type { IntraTenantRolePremise } from '../../src/server/kernel/index.ts'
 import { buildV9LiveRepoBashSeam } from '../../src/server/engine/repo-bash.ts'
 import {
   applyEnv,
@@ -62,7 +70,10 @@ test('default profile: zero Recall env flags remain, and the retired opt-outs ar
     for (const optOut of ['0', 'false', 'off', 'no']) {
       const env = Object.fromEntries(RETIRED_RECALL_FLAGS.map(f => [f, optOut]))
       // Retired flags are inert: the live seam extras depend only on the repo + backend, never on a Recall env flag.
-      assert.deepEqual(buildV9LiveRepoBashSeam({ repoDir: null, runId: 'run_sim_retired_opt_out', env }), {})
+      assert.deepEqual(
+        buildV9LiveRepoBashSeam({ repoDir: null, runId: 'run_sim_retired_opt_out', env }),
+        {},
+      )
     }
   }))
 
@@ -126,10 +137,7 @@ const PRINCIPALS: readonly GridPrincipal[] = [
 
 test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoordinator + verify_finding + byte-stable KV prefix', () =>
   withDefaultOnEnv(async () => {
-    const roleByPersona = new Map<string, string>([
-      ['org_a_owner', 'owner'],
-      ['org_a_member', 'member'],
-    ])
+    let membershipRole = 'member'
     let exSeq = 0
     const matrixConfirmed: string[] = []
     const transport = async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
@@ -141,21 +149,21 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
         if (req.method === 'PATCH') {
           try {
             const parsed = JSON.parse(req.body ?? '{}') as { role?: string }
-            if (typeof parsed.role === 'string') roleByPersona.set(p, parsed.role)
+            if (typeof parsed.role === 'string') membershipRole = parsed.role
           } catch {
             /* ignore */
           }
           return {
             status: 200,
             exchangeId,
-            bodyText: JSON.stringify({ id: 'mem_a_2', role: roleByPersona.get(p) ?? 'member' }),
+            bodyText: JSON.stringify({ id: 'mem_a_2', role: membershipRole }),
             stateMutated: true,
           }
         }
         return {
           status: 200,
           exchangeId,
-          bodyText: JSON.stringify({ id: 'mem_a_2', role: roleByPersona.get(p) ?? 'member' }),
+          bodyText: JSON.stringify({ id: 'mem_a_2', role: membershipRole }),
         }
       }
       if (req.path === '/api/user-preferences') {
@@ -189,14 +197,90 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
         },
       },
     ]
-    // The shared pre-swarm stage (`RunSession`) runs the ONE matrix-sweep pipeline before the swarm launches.
-    const sweep = await runOption7MatrixSweepPipeline({
+    // The shared Plane-1 pre-swarm stage (`RunSession`) runs Autorize replay + confirm before the swarm launches.
+    const vault = new CapturedWireVault()
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    const azTransport: AutorizeReplayTransport = async req => {
+      const res = await transport({
+        origin: req.origin,
+        method: req.method,
+        path: req.pathAndQuery,
+        headers: req.headers,
+        ...(req.body !== undefined ? { body: req.body } : {}),
+        ...(req.persona ? { principalId: req.persona } : {}),
+      })
+      return {
+        status: res.status,
+        responseHeaders: res.headers ?? { 'content-type': 'application/json' },
+        responseBody: res.bodyText ?? '',
+        hostExchangeId: res.exchangeId,
+      }
+    }
+    vault.record({
+      origin: ORIGIN,
+      method: 'PATCH',
+      path: '/membership',
+      requestHeaders: { accept: 'application/json', 'content-type': 'application/json' },
+      requestBody: JSON.stringify({ role: 'owner' }),
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({ id: 'mem_a_2', role: 'owner' }),
+      personaLabel: 'org_a_owner',
+      hostExchangeId: 'host_seed_1',
+    })
+    vault.record({
+      origin: ORIGIN,
+      method: 'GET',
+      path: '/membership',
+      requestHeaders: { accept: 'application/json' },
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({ id: 'mem_a_2', role: 'member' }),
+      personaLabel: 'org_a_owner',
+      hostExchangeId: 'host_seed_2',
+    })
+    const hostRolePremises: readonly IntraTenantRolePremise[] = [
+      {
+        kind: 'whitebox_guard',
+        hostVerified: true,
+        operationKey: 'PATCH /membership',
+        requiredRole: 'owner',
+        file: 'routes/membership.ts',
+        line: 10,
+        symbol: 'patchMembership',
+        guardPattern: 'requireRole("owner")',
+        scope: 'target',
+        routeTemplate: '/membership',
+      },
+    ]
+    const entityFactory = getRunCanaryRegistry('run_sim_c17_default_on_engine').createFactory({
+      ledger,
       allowedOrigins: [ORIGIN],
-      routes: ROUTES,
+      transport: async req => {
+        const res = await transport({ ...req, principalId: req.principalId })
+        return {
+          status: res.status,
+          exchangeId: res.exchangeId,
+          ...(res.headers ? { headers: res.headers } : {}),
+          ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}),
+        }
+      },
+    })
+    const replay = await executeAutorizeReplay({
+      vault,
+      personaLedger: ledger,
       principals: PRINCIPALS,
-      transport,
-      policyLeads,
-      hostRolePremises: [],
+      personas: new Map(),
+      allowedOrigins: [ORIGIN],
+      transport: azTransport,
+    })
+    const confirm = await confirmAutorizeAnomalies({
+      anomalies: replay.anomalies,
+      vault,
+      principals: PRINCIPALS,
+      transport: azTransport,
+      entityFactory,
+      hostRolePremises,
       canaryRunId: 'run_sim_c17_default_on_engine',
       onConfirmed: outcome => {
         const findingId = `mxs_persisted_${matrixConfirmed.length + 1}`
@@ -207,7 +291,7 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
     const reqsByBranch = new Map<string, Option7TurnRequest[]>()
     const verifyOuts: Array<Record<string, unknown>> = []
     const result = await runOption7V9Engine({
-      hostRolePremises: [],
+      hostRolePremises,
       runId: 'run_sim_c17_default_on_engine',
       routes: ROUTES,
       principals: PRINCIPALS,
@@ -216,9 +300,21 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
       maxTurnsPerBranch: 6,
       policyLeads,
       preSwarm: {
-        matrixSweep: sweep.result,
-        confirmed: sweep.confirm.confirmed.map((outcome, i) => ({ outcome, findingId: `mxs_persisted_${i + 1}` })),
-        autorizeDossiers: [],
+        matrixSweep: {
+          sweepId: 'autorize-pre-swarm:run_sim_c17_default_on_engine',
+          slotsPlanned: replay.framesConsidered,
+          slotsExecuted: replay.armsSent,
+          anomaliesFound: replay.anomalies.length,
+          leadsProduced: [],
+          confirmedCount: confirm.confirmed.length,
+          elapsedMs: replay.elapsedMs + confirm.elapsedMs,
+          aborted: replay.aborted,
+        },
+        confirmed: confirm.confirmed.map((outcome, i) => ({
+          outcome,
+          findingId: `mxs_persisted_${i + 1}`,
+        })),
+        autorizeDossiers: confirm.dossiers,
       },
       transport,
       onTurn: rec => {
@@ -264,15 +360,26 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
       `matrix sweep must execute slots, got ${JSON.stringify(result.matrixSweep)}`,
     )
     assert.deepEqual(matrixConfirmed, ['mxs_persisted_1:PATCH /membership'])
-    assert.ok(result.confirmedFindings.some(f => f.findingId === 'mxs_persisted_1'), 'pre-swarm confirmation on the engine ledger')
-    assert.ok(result.swarm.siblingSweepsSpawned >= 1, 'a pre-swarm confirmation fans out its Sibling-Sweep worker')
+    assert.ok(
+      result.confirmedFindings.some(f => f.findingId === 'mxs_persisted_1'),
+      'pre-swarm confirmation on the engine ledger',
+    )
+    assert.ok(
+      result.swarm.siblingSweepsSpawned >= 1,
+      'a pre-swarm confirmation fans out its Sibling-Sweep worker',
+    )
 
     // SwarmCoordinator ran workers, preserved durable transcripts, and rejected clean verify_finding calls cleanly.
     assert.ok(result.swarm.workers.length >= 1, 'SwarmCoordinator must run workers')
     assert.ok(result.swarm.turnsUsed > 0, 'swarm must execute turns')
-    assert.equal(result.swarm.transcriptInvariantOk, true, 'turnsUsed > 0 => durableTranscriptTurns > 0')
+    assert.equal(
+      result.swarm.transcriptInvariantOk,
+      true,
+      'turnsUsed > 0 => durableTranscriptTurns > 0',
+    )
     assert.ok(verifyOuts.length >= 1, 'verify_finding must be exercised')
-    for (const v of verifyOuts) assert.equal(v.verified, false, 'unqualified preferences probe must reject')
+    for (const v of verifyOuts)
+      assert.equal(v.verified, false, 'unqualified preferences probe must reject')
 
     // KV-cache prefix stability: messages[0] (system) and messages[1] (worker kickoff) stay byte-identical across turns.
     for (const [branchId, reqs] of reqsByBranch) {
@@ -303,13 +410,22 @@ for (const cassette of defaultOnCassettes) {
       const out = await replayCassetteThroughExecution(cassette.path, manifest, cassette.profile)
 
       const swarm = out.completed.swarm as
-        | { workers?: number; turnsUsed?: number; durableTranscriptTurns?: number; transcriptInvariantOk?: boolean }
+        | {
+            workers?: number
+            turnsUsed?: number
+            durableTranscriptTurns?: number
+            transcriptInvariantOk?: boolean
+          }
         | undefined
       assert.ok(
         swarm && Number(swarm.workers ?? 0) >= 1,
         `v9.option7.completed must carry swarm telemetry: ${Object.keys(out.completed).join(',')}`,
       )
-      assert.equal(swarm.transcriptInvariantOk, true, 'swarm durable transcript invariant must hold')
+      assert.equal(
+        swarm.transcriptInvariantOk,
+        true,
+        'swarm durable transcript invariant must hold',
+      )
       const matrix = out.completed.matrixSweep as { slotsExecuted?: number } | undefined
       assert.ok(
         matrix && Number(matrix.slotsExecuted ?? 0) > 0,

@@ -93,7 +93,7 @@ export function maskGoSource(text: string): string {
 }
 
 /** Index of the bracket matching the opener at `open` in masked source (or the text end when unbalanced). */
-function matchClose(masked: string, open: number): number {
+export function matchClose(masked: string, open: number): number {
   let depth = 0
   for (let i = open; i < masked.length; i += 1) {
     const ch = masked[i]

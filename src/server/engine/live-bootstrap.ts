@@ -29,7 +29,7 @@ import type { TenantCustodyLease } from '../verify/inline/tenant-custody-lease.t
 import type { ReviewLeadEscrow } from '../verify/leads/lead-escrow.ts'
 import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
 import type { AssetFrontierStoreOptions, CrownJewelAsset } from './engine-types.ts'
-import type { RunCanaryRegistry } from './entity-factory.ts'
+import type { RunCanaryRegistry, RunEntityFactory } from './entity-factory.ts'
 import type { HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import {
   v9PersonaOriginScope,
@@ -38,7 +38,7 @@ import {
   type V9PriorQuarantine,
 } from './live-seam-helpers.ts'
 import type { V9TurnTimeoutOverrides } from './live-turn-driver.ts'
-import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+import { resolveMatrixSweepActors } from './principal-topology.ts'
 import type { ArmScopedPrincipalPolicy } from './option7-coordinator.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -120,6 +120,7 @@ export interface LiveRunSession {
   readonly grant: Grant
   readonly personaLedger: PersonaObjectLedger
   readonly wireCatalog: WireTemplateCatalog
+  readonly entityFactory: RunEntityFactory
   readonly coverage: V9CoverageLedger
   readonly findingSink: FindingSink
   readonly approvedOrigins: readonly string[]

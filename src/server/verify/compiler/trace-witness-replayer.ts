@@ -24,6 +24,8 @@ import {
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
+import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
+import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
 import {
   ANON_PRINCIPAL,
   carriedValues,
@@ -248,10 +250,7 @@ interface RoundCtx {
 
 type WireRequest = Extract<CompileVariantResult, { ok: true }>['request']
 type TransportResponse = Awaited<ReturnType<LiveChoreographTransport>>
-interface CapabilityFacts {
-  readonly emitted?: readonly string[]
-  readonly consumed?: readonly string[]
-}
+type CapabilityFacts = RoundCapabilityFacts
 
 function extractFreshHopCred(
   binding: HopCredentialBinding,
@@ -305,33 +304,13 @@ async function transmit(
   }
 }
 
-function record(
+const record = (
   ctx: RoundCtx,
   sent: { req: WireRequest; res: TransportResponse; consumedCreds?: readonly string[] },
   persona: string | null,
   caps: CapabilityFacts = {},
-): Readonly<HostExchangeFact> {
-  const { req, res } = sent
-  const p = persona ? ctx.input.personas.get(persona) : undefined
-  const consumed = [...new Set([...(caps.consumed ?? []), ...(sent.consumedCreds ?? [])])]
-  return ctx.log.recordExchange({
-    exchangeId: res.exchangeId,
-    method: req.method,
-    origin: req.origin,
-    pathAndQuery: req.path,
-    status: res.status,
-    requestHeaders: req.headers,
-    rawRequestBody: req.body ?? null,
-    responseHeaders: res.headers ?? {},
-    rawResponseBody: res.bodyText ?? null,
-    actor: persona,
-    actorTenant: p?.tenantRef ?? null,
-    actorPrivilege: p?.privilege ?? null,
-    replayAttempt: 'primary',
-    ...(caps.emitted?.length ? { emittedCapabilities: caps.emitted } : {}),
-    ...(consumed.length ? { consumedCapabilities: consumed } : {}),
-  })
-}
+): Readonly<HostExchangeFact> =>
+  recordRoundExchange(ctx.log, ctx.input.personas, sent, persona, caps)
 
 async function send(
   ctx: RoundCtx,
@@ -659,10 +638,14 @@ async function runRound(
     if (isFailure(pre)) return pre
     ;[victimCanary, hopIds] = [pre.victimCanary, pre.hopIds]
   } else {
-    victimCanary = mint('victim_seed', plan.victimPersona)
+    // No recorded victim write: the run entity factory mints a fresh victim entity (its create is the setup arm).
+    const seeded = await seedVictimViaFactory(ctx, plan, ledger, round)
+    if (isFailure(seeded)) return seeded
+    victimCanary = seeded?.canary ?? mint('victim_seed', plan.victimPersona)
     const pre = await replayPrelude(ctx, plan, victimCanary)
     if (isFailure(pre)) return pre
-    if (pre.setupId) arms.victim_setup = pre.setupId
+    const setupId = seeded?.createExchangeId ?? pre.setupId
+    if (setupId) arms.victim_setup = setupId
     hopIds = pre.hopIds
   }
   const ambiguous = ambiguityOf(ctx, plan.terminal.tpl)

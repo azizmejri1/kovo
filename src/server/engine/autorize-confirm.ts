@@ -1,13 +1,15 @@
 /**
- * C24 Pass 1: Untouched-Kernel Autorize Confirmer (`layer: engine`).
+ * C25 W1-B: Untouched-Kernel Autorize Confirmer (`layer: engine`).
  *
  * Confirms `AutorizeAnomaly` candidates exclusively through the untouched `evaluateMatrixTenancyCorroboration`
- * (`src/server/verify/inline/matrix-tenancy-corroborator.ts` -> `createKernel()`), using concrete captured
- * list / detail / causal-readback / mutation templates from `CapturedWireVault`:
- *   - `ANOMALY_CROSS_TENANT_READ` / `ANOMALY_TENANT_HEADER_SWAP` -> `tenancy_canary` (`mode: 'read'`)
- *   - `ANOMALY_CROSS_TENANT_WRITE`                               -> `tenancy_canary` (`mode: 'write'`)
- *   - `ANOMALY_INTRA_TENANT_RBAC`                                -> `intra_tenant_rbac_bfla` ONLY with a host-verified
- *     premise; un-premised anomalies NEVER force-confirm and return as structured `AutorizeAnomalyDossier`s.
+ * (`src/server/verify/inline/matrix-tenancy-corroborator.ts` -> `createKernel()`), backed by `RunEntityFactory`
+ * + `CapturedWireVault` and isolated inside `ProposerSandbox`:
+ *   - `ANOMALY_CROSS_TENANT_READ` / `ANOMALY_TENANT_HEADER_SWAP` -> Mode 1 FIRST via `entityFactory.mintAndBind`
+ *     (fresh 128-bit `kovo_tc_` victim object bound into the proof plan), falling back cleanly to Mode 2
+ *     baseline list-anchor read ONLY when no create recipe exists for that resource in the vault/factory;
+ *   - `ANOMALY_CROSS_TENANT_WRITE` -> `tenancy_canary` (`mode: 'write'`) with captured causal readback;
+ *   - `ANOMALY_INTRA_TENANT_RBAC` -> `intra_tenant_rbac_bfla` ONLY with a host-verified premise resolved via
+ *     `resolveVerifiedRolePremise` (`sibling-role-attestation.ts`), preserving `readbackField` on mutations.
  */
 import { randomBytes } from 'node:crypto'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
@@ -29,8 +31,11 @@ import {
   findCapturedReadback,
   is2xxStatus,
   makeAutorizeDossier,
-  matchHostRolePremise,
   normTenantId,
+  openFloorProofPlan,
+  rebindFrameEntityId,
+  resolveEntityKindHints,
+  resolveHostRolePremiseForAutorize,
   safeWireHeaders,
   sendCapturedFrame,
   type AutorizeAnomalyDossier,
@@ -38,8 +43,14 @@ import {
 import type { AutorizeAnomaly } from './autorize-diff.ts'
 import { withReplayHeaderOverride } from './autorize-replay-helpers.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
-import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
-import { openFloorProofPlan, type SweepActorProfile } from './matrix-sweep-confirm-helpers.ts'
+import type { WorldSetupTransport } from './engine-types.ts'
+import type { RunEntityFactory } from './entity-factory.ts'
+import { resolveMatrixSweepActors, type SweepActorProfile } from './principal-topology.ts'
+import {
+  createProposerSandbox,
+  type HelperFaultEvent,
+  type LlmTakeoverTicket,
+} from './proposer-sandbox.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 
 export type { AutorizeAnomalyDossier }
@@ -51,6 +62,7 @@ export interface ConfirmAutorizeAnomaliesDeps {
   readonly vault: CapturedWireVaultPort
   readonly principals: readonly GridPrincipal[]
   readonly transport: AutorizeReplayTransport
+  readonly entityFactory: RunEntityFactory
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly canaryRunId: string
   readonly signal?: AbortSignal
@@ -59,6 +71,8 @@ export interface ConfirmAutorizeAnomaliesDeps {
     outcome: MatrixTenancyCorroborationOutcome,
   ) => { readonly findingId: string; readonly created: boolean } | void
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
+  readonly onHelperFault?: (event: HelperFaultEvent) => void
+  readonly onTakeoverLead?: (ticket: LlmTakeoverTicket) => void
   readonly now?: () => number
 }
 
@@ -69,8 +83,32 @@ export interface ConfirmAutorizeAnomaliesResult {
   readonly attempted: number
   readonly rejected: number
   readonly rejectedReasons: readonly string[]
+  readonly setupWriteExchanges: number
+  readonly helperFaults?: readonly HelperFaultEvent[]
   readonly elapsedMs: number
 }
+
+interface AutorizeAttemptCtx {
+  readonly anomaly: AutorizeAnomaly
+  readonly frame: CapturedWireFrame
+  readonly rec: AutorizeConfirmRecorder
+  readonly vault: CapturedWireVaultPort
+  readonly entityFactory: RunEntityFactory
+  readonly victimActor: SweepActorProfile
+  readonly attackerActor: SweepActorProfile
+  readonly anonId: string
+  readonly baseHeaders: Record<string, string>
+  readonly replayExIds: readonly string[]
+  readonly noteSetupWrite: () => void
+}
+
+/** Per-anomaly step result: kernel outcome, structured dossier, counted rejection, dialect mismatch, or `null` (silent skip). */
+type AutorizeAttemptStep =
+  | { readonly outcome: MatrixTenancyCorroborationOutcome }
+  | { readonly dossier: AutorizeAnomalyDossier }
+  | { readonly rejectedReason: string }
+  | { readonly dialectMismatch: string }
+  | null
 
 /**
  * Confirm `AutorizeAnomaly[]` strictly through the untouched `evaluateMatrixTenancyCorroboration` kernel.
@@ -87,10 +125,33 @@ export async function confirmAutorizeAnomalies(
   const findingIds: string[] = []
   const dossiers: AutorizeAnomalyDossier[] = []
   const rejectedReasons: string[] = []
+  const helperFaults: HelperFaultEvent[] = []
   let attempted = 0
   let rejected = 0
+  let setupWriteExchanges = 0
   const stopped = (): boolean =>
     Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
+
+  const sandbox = createProposerSandbox({
+    proposer: 'matrix-sweep-confirm',
+    isEmpty: () => false,
+    ...(deps.onTakeoverLead ? { onTakeoverLead: deps.onTakeoverLead } : {}),
+    onHelperFault: (f: HelperFaultEvent) => {
+      helperFaults.push(f)
+      deps.onHelperFault?.(f)
+      deps.onEvent?.(
+        'c2.matrix_sweep.helper_fault',
+        `Proposer fault in ${f.stage}: ${f.reasonCode}`,
+        {
+          proposer: f.proposer,
+          stage: f.stage,
+          opKey: f.opKey,
+          reasonCode: f.reasonCode,
+          detail: f.detail,
+        },
+      )
+    },
+  })
 
   const settleOutcome = (
     anomaly: AutorizeAnomaly,
@@ -137,56 +198,114 @@ export async function confirmAutorizeAnomalies(
     )
   }
 
-  for (const anomaly of deps.anomalies) {
-    if (stopped()) break
-    const frame = deps.vault.getById(anomaly.captureId)
-    const victimActor =
-      actors.byId.get(anomaly.ownerPersona) ??
-      actors.pairs.find(p => normTenantId(p.victim.tenant) === normTenantId(anomaly.victimTenant))
-        ?.victim ??
-      actors.victimOwner
-    const attackerActor = actors.byId.get(anomaly.attackerPersona)
-    const replayExIds = [anomaly.hostExchangeIds.variant, anomaly.hostExchangeIds.anon]
-    if (!frame || !victimActor || !attackerActor) {
-      dossiers.push(
-        makeAutorizeDossier(anomaly, {
-          status: 'rejected',
-          hostExchangeIds: replayExIds,
-          rejectedBy: 'missing_capture_or_actor',
-          reason: 'Captured frame or actor profile unavailable for confirmation.',
-        }),
-      )
-      continue
-    }
-    const ctx: AutorizeAttemptCtx = {
-      anomaly,
-      frame,
-      rec,
-      vault: deps.vault,
-      victimActor,
-      attackerActor,
-      anonId: actors.anon.id,
-      baseHeaders: safeWireHeaders(frame.requestHeaders),
-      replayExIds,
-    }
-    const step =
-      anomaly.kind === 'ANOMALY_UNAUTHENTICATED_EXPOSURE'
-        ? unauthenticatedExposureDossier(ctx)
-        : anomaly.kind === 'ANOMALY_CROSS_TENANT_READ' ||
-            anomaly.kind === 'ANOMALY_TENANT_HEADER_SWAP'
-          ? await attemptCrossTenantRead(ctx)
-          : anomaly.kind === 'ANOMALY_CROSS_TENANT_WRITE'
-            ? await attemptCrossTenantWrite(ctx)
-            : await attemptIntraTenantRbac(ctx, deps.hostRolePremises ?? [])
-    if (!step) continue
-    if ('outcome' in step) settleOutcome(anomaly, step.outcome)
-    else if ('dossier' in step) dossiers.push(step.dossier)
-    else {
-      attempted += 1
-      rejected += 1
-      rejectedReasons.push(step.rejectedReason)
-    }
+  const runStage = async (
+    stage: string,
+    attemptStage: string,
+    eligible: boolean,
+    items: readonly AutorizeAnomaly[],
+    runner: (ctx: AutorizeAttemptCtx) => Promise<AutorizeAttemptStep>,
+  ): Promise<void> => {
+    if (!eligible || stopped()) return
+    await sandbox('*', stage, async () => {
+      if (stage === 'cross_tenant_reads' && items.length > 0) {
+        deps.entityFactory.learnFromVault({
+          listTemplates: () => deps.vault.listTemplates().filter(f => f.isMutation),
+        })
+      }
+      for (const anomaly of items) {
+        if (stopped()) break
+        const frame = deps.vault.getById(anomaly.captureId)
+        const victimActor =
+          actors.byId.get(anomaly.ownerPersona) ??
+          actors.pairs.find(
+            p => normTenantId(p.victim.tenant) === normTenantId(anomaly.victimTenant),
+          )?.victim ??
+          actors.victimOwner
+        const attackerActor = actors.byId.get(anomaly.attackerPersona)
+        const replayExIds = [anomaly.hostExchangeIds.variant, anomaly.hostExchangeIds.anon]
+        if (!frame || !victimActor || !attackerActor) {
+          dossiers.push(
+            makeAutorizeDossier(anomaly, {
+              status: 'rejected',
+              hostExchangeIds: replayExIds,
+              rejectedBy: 'missing_capture_or_actor',
+              reason: 'Captured frame or actor profile unavailable for confirmation.',
+            }),
+          )
+          continue
+        }
+        const ctx: AutorizeAttemptCtx = {
+          anomaly,
+          frame,
+          rec,
+          vault: deps.vault,
+          entityFactory: deps.entityFactory,
+          victimActor,
+          attackerActor,
+          anonId: actors.anon.id,
+          baseHeaders: safeWireHeaders(frame.requestHeaders),
+          replayExIds,
+          noteSetupWrite: () => {
+            setupWriteExchanges += 1
+          },
+        }
+        const step = await sandbox(
+          anomaly.operationKey,
+          attemptStage,
+          () => runner(ctx),
+          res => (res && 'dialectMismatch' in res ? res.dialectMismatch : null),
+        )
+        if (!step || 'dialectMismatch' in step) continue
+        if ('outcome' in step) settleOutcome(anomaly, step.outcome)
+        else if ('dossier' in step) dossiers.push(step.dossier)
+        else {
+          attempted += 1
+          rejected += 1
+          rejectedReasons.push(step.rejectedReason)
+        }
+      }
+      return true
+    })
   }
+
+  const readAnomalies = deps.anomalies.filter(
+    a => a.kind === 'ANOMALY_CROSS_TENANT_READ' || a.kind === 'ANOMALY_TENANT_HEADER_SWAP',
+  )
+  const writeAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_CROSS_TENANT_WRITE')
+  const rbacAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC')
+  const unauthAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_UNAUTHENTICATED_EXPOSURE')
+
+  const hasCrossTenant = actors.pairs.length > 0
+  const hasIntraTenant = actors.intraActor !== null
+
+  await runStage(
+    'cross_tenant_reads',
+    'cross_tenant_read',
+    hasCrossTenant || readAnomalies.length > 0,
+    readAnomalies,
+    attemptCrossTenantRead,
+  )
+  await runStage(
+    'cross_tenant_writes',
+    'cross_tenant_write',
+    hasCrossTenant || writeAnomalies.length > 0,
+    writeAnomalies,
+    attemptCrossTenantWrite,
+  )
+  await runStage(
+    'intra_tenant_rbac',
+    'intra_tenant_rbac',
+    hasIntraTenant || rbacAnomalies.length > 0,
+    rbacAnomalies,
+    ctx => attemptIntraTenantRbac(ctx, deps.hostRolePremises ?? []),
+  )
+  await runStage(
+    'unauthenticated_exposure',
+    'unauthenticated_exposure',
+    unauthAnomalies.length > 0,
+    unauthAnomalies,
+    async ctx => unauthenticatedExposureDossier(ctx),
+  )
 
   return Object.freeze({
     confirmed: Object.freeze(confirmed),
@@ -195,28 +314,11 @@ export async function confirmAutorizeAnomalies(
     attempted,
     rejected,
     rejectedReasons: Object.freeze(rejectedReasons),
+    setupWriteExchanges,
+    ...(helperFaults.length > 0 ? { helperFaults: Object.freeze(helperFaults) } : {}),
     elapsedMs: Math.max(0, now() - startedAt),
   })
 }
-
-interface AutorizeAttemptCtx {
-  readonly anomaly: AutorizeAnomaly
-  readonly frame: CapturedWireFrame
-  readonly rec: AutorizeConfirmRecorder
-  readonly vault: CapturedWireVaultPort
-  readonly victimActor: SweepActorProfile
-  readonly attackerActor: SweepActorProfile
-  readonly anonId: string
-  readonly baseHeaders: Record<string, string>
-  readonly replayExIds: readonly string[]
-}
-
-/** Per-anomaly step result: kernel outcome, structured dossier, counted rejection, or `null` (silent skip). */
-type AutorizeAttemptStep =
-  | { readonly outcome: MatrixTenancyCorroborationOutcome }
-  | { readonly dossier: AutorizeAnomalyDossier }
-  | { readonly rejectedReason: string }
-  | null
 
 /**
  * `ANOMALY_UNAUTHENTICATED_EXPOSURE` (CWE-306 candidate): never force-confirmed here. Confirmation needs a fresh
@@ -235,9 +337,114 @@ function unauthenticatedExposureDossier(ctx: AutorizeAttemptCtx): AutorizeAttemp
   }
 }
 
-/** `ANOMALY_CROSS_TENANT_READ` / `ANOMALY_TENANT_HEADER_SWAP` -> `tenancy_canary` (`mode: 'read'`). */
+/**
+ * `ANOMALY_CROSS_TENANT_READ` / `ANOMALY_TENANT_HEADER_SWAP` -> `tenancy_canary` (`mode: 'read'`).
+ * Mode 1 FIRST via `entityFactory.mintAndBind` (fresh 128-bit `kovo_tc_` victim object);
+ * falls back cleanly to Mode 2 baseline list-anchor read ONLY when no create recipe exists for the resource.
+ */
 async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<AutorizeAttemptStep> {
   const { anomaly, frame, rec, victimActor, attackerActor, baseHeaders } = ctx
+  const swap = anomaly.tenantHeaderSwap
+  const probeHdrs = swap
+    ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
+    : baseHeaders
+
+  // Mode 1 FIRST: mint a fresh victim canary entity whenever a create recipe exists in the factory.
+  const matchedKind = resolveEntityKindHints(frame).find(
+    k => ctx.entityFactory.recipeFor(k) !== undefined,
+  )
+  if (matchedKind) {
+    const plan = openFloorProofPlan(rec, 'autorize_read_mint')
+    const factoryTransport: WorldSetupTransport = async req => {
+      const headers = swap
+        ? withReplayHeaderOverride(req.headers, swap.headerName, swap.victimValue)
+        : req.headers
+      const sent = await rec.send({
+        origin: req.origin,
+        method: req.method,
+        path: req.path,
+        headers,
+        ...(req.body !== undefined ? { body: req.body } : {}),
+        principalId: req.principalId,
+      })
+      if (!sent) return { status: 0, exchangeId: '', headers: {}, bodyText: '' }
+      if (MUTATION_METHODS.has(req.method.toUpperCase())) ctx.noteSetupWrite()
+      return {
+        status: sent.res.status,
+        exchangeId: sent.res.exchangeId,
+        ...(sent.res.headers ? { headers: sent.res.headers } : {}),
+        ...(sent.res.bodyText !== undefined ? { bodyText: sent.res.bodyText } : {}),
+      }
+    }
+    const minted = await ctx.entityFactory.mintAndBind(
+      victimActor.id,
+      matchedKind,
+      'victim_seed',
+      plan.planId,
+      { transport: factoryTransport },
+    )
+    if (!minted.ok) {
+      if (findCapturedListAnchor(ctx.vault, frame, anomaly)) {
+        return attemptBaselineCrossTenantRead(ctx, probeHdrs)
+      }
+      return { rejectedReason: `autorize_read:mint_${minted.reasonCode}` }
+    }
+    const setupEx = rec.transcript.find(e => e.exchangeId === minted.handle.createExchangeId)
+    if (!setupEx) return { rejectedReason: 'autorize_read:mint_exchange_missing' }
+    if (!plan.mintLedger().some(m => m.canary === minted.handle.canary)) {
+      plan.bind({
+        canary: minted.handle.canary,
+        purpose: 'victim_seed',
+        owner: victimActor,
+        exchange: setupEx,
+        entityKind: minted.handle.entityKind,
+        entityId: minted.handle.entityId,
+      })
+    }
+    const boundReq = rebindFrameEntityId(frame, probeHdrs, minted.handle.entityId)
+    if (!boundReq && !swap && frame.transport !== 'rest') {
+      return {
+        dialectMismatch: `cannot encode minted ${matchedKind} id into ${frame.transport} request (${frame.pathAndQuery})`,
+      }
+    }
+    const victimRead = await sendCapturedFrame(rec, frame, victimActor.id, probeHdrs, boundReq)
+    if (!victimRead || !is2xxStatus(victimRead.ex.status)) {
+      return { rejectedReason: 'autorize_read:mint_victim_readback_failed' }
+    }
+    const probe = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs, boundReq)
+    const anon = probe ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs, boundReq) : null
+    if (!probe || !anon) return null
+    const setupSeq = setupEx.seq ?? 0
+    const scopedTranscript = rec.transcript.filter(
+      e => (e.seq ?? 0) >= setupSeq || MUTATION_METHODS.has(e.method.toUpperCase()),
+    )
+    return {
+      outcome: evaluateMatrixTenancyCorroboration({
+        kind: 'tenancy_canary',
+        vulnClass: 'cross_tenant_data_access',
+        input: {
+          mode: 'read',
+          victimCanary: minted.handle.canary,
+          hostMintLedger: plan.mintLedger(),
+          victimSetupExchange: setupEx,
+          probeExchange: probe.ex,
+          anonExchanges: [anon.ex],
+          transcript: scopedTranscript,
+        },
+      }),
+    }
+  }
+
+  // Mode 2 FALLBACK (no create recipe exists for this resource): baseline list-anchor read path.
+  return attemptBaselineCrossTenantRead(ctx, probeHdrs)
+}
+
+/** Mode-2 baseline list-anchor cross-tenant read confirmation (used ONLY when no create recipe exists). */
+async function attemptBaselineCrossTenantRead(
+  ctx: AutorizeAttemptCtx,
+  probeHdrs: Record<string, string>,
+): Promise<AutorizeAttemptStep> {
+  const { anomaly, frame, rec, victimActor, attackerActor } = ctx
   const listAnchor = findCapturedListAnchor(ctx.vault, frame, anomaly)
   if (!listAnchor) {
     return {
@@ -245,7 +452,7 @@ async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<Autorize
         status: 'rejected',
         hostExchangeIds: ctx.replayExIds,
         rejectedBy: 'no_captured_list_anchor',
-        reason: 'No captured collection anchor available for baseline custody proof.',
+        reason: 'No create recipe or captured collection anchor available for custody proof.',
         nextStepHint: `List or seed a victim entity and replay ${anomaly.captureId} via ctx.replay.`,
       }),
     }
@@ -258,9 +465,6 @@ async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<Autorize
   const attackerListHdrs = swap
     ? withReplayHeaderOverride(listBase, swap.headerName, swap.attackerValue)
     : listBase
-  const probeHdrs = swap
-    ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
-    : baseHeaders
   const victimList = await sendCapturedFrame(rec, listAnchor, victimActor.id, victimListHdrs)
   const victimIds =
     victimList && is2xxStatus(victimList.ex.status)
@@ -282,8 +486,8 @@ async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<Autorize
   const probe = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs)
   const anon = probe ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs) : null
   if (!probe || !anon) return null
-  // Scope custody evidence to this anomaly's baseline window (plus mutations), mirroring
-  // `matrix-sweep-confirm.ts`: an earlier anomaly's probe echoing this victim id must not veto it.
+  // Scope custody evidence to this anomaly's baseline window (plus mutations): an earlier anomaly's probe
+  // echoing this victim id must not veto it.
   const anchorSeq = victimList.ex.seq ?? 0
   const scopedTranscript = rec.transcript.filter(
     e => (e.seq ?? 0) >= anchorSeq || MUTATION_METHODS.has(e.method.toUpperCase()),
@@ -333,6 +537,7 @@ async function attemptCrossTenantWrite(ctx: AutorizeAttemptCtx): Promise<Autoriz
   if (!seedReq || !probeReq) return { rejectedReason: 'autorize_write:no_mutable_leaf' }
   const seedSent = await sendCapturedFrame(rec, frame, victimActor.id, mutHdrs, seedReq)
   if (!seedSent || !is2xxStatus(seedSent.ex.status)) return null
+  ctx.noteSetupWrite()
   const beforeRead = await sendCapturedFrame(rec, readback, victimActor.id, rbHdrs)
   if (!beforeRead || !is2xxStatus(beforeRead.ex.status)) return null
   const plan = openFloorProofPlan(rec, 'autorize_write')
@@ -394,7 +599,7 @@ async function attemptIntraTenantRbac(
     headers: baseHeaders,
     ...(frame.rawRequestBody !== null ? { body: frame.rawRequestBody } : {}),
   })
-  const premise = matchHostRolePremise(
+  const premise = resolveHostRolePremiseForAutorize(
     hostRolePremises,
     decReq,
     attackerActor.rank,

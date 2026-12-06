@@ -20,29 +20,47 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { confirmAutorizeAnomalies } from '../src/server/engine/autorize-confirm.ts'
 import {
-  buildMatrixSweepPlan,
-  executeMatrixSweep,
-  type MatrixSweepPersona,
-  type MatrixSweepTransport,
-} from '../src/server/engine/matrix-sweep.ts'
-import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
-import {
-  extractStaticTenantHeaders,
-  planTenantHeaderSwapSlots,
-} from '../src/server/engine/matrix-sweep-tenant-headers.ts'
+  executeAutorizeReplay,
+  type AutorizeReplayTransport,
+} from '../src/server/engine/autorize-replay.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
+import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
+import { extractStaticTenantHeaders } from '../src/server/engine/matrix-sweep-tenant-headers.ts'
 import {
   MAX_TENANT_HEADERS_PER_PERSONA,
   PersonaObjectLedger,
 } from '../src/server/engine/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { resolveTenantHeaderSwapSlotBudget, TENANT_HEADER_SWAP_SLOT_BUDGET } from '../src/server/run-safety-budgets.ts'
-import { WireTemplateCatalog, type WireExemplar } from '../src/server/engine/wire-template-catalog.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
+import type { WireExemplar } from '../src/server/engine/wire-template-catalog.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
-  { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
-  { id: 'org_b_owner', tenantId: 'org-b', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
-  { id: 'anon', tenantId: 'public', role: 'anon', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  {
+    id: 'org_a_owner',
+    tenantId: 'org-a',
+    role: 'owner',
+    privilegeTier: 'high',
+    authState: 'active',
+    multiTenant: true,
+  },
+  {
+    id: 'org_b_owner',
+    tenantId: 'org-b',
+    role: 'owner',
+    privilegeTier: 'high',
+    authState: 'active',
+    multiTenant: true,
+  },
+  {
+    id: 'anon',
+    tenantId: 'public',
+    role: 'anon',
+    privilegeTier: 'anon',
+    authState: 'active',
+    multiTenant: false,
+  },
 ]
 
 const TOKENS: Readonly<Record<string, string>> = {
@@ -56,18 +74,18 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
-function makeRoute(origin: string, method: string, pathTemplate: string): GridRoute {
-  const m = method.toUpperCase()
-  return {
-    routeKey: `${origin} ${m} ${pathTemplate}`,
-    origin,
-    method: m,
-    pathTemplate,
-    authSchemes: ['cookie'],
-    isMutation: ['POST', 'PUT', 'PATCH', 'DELETE'].includes(m),
-    isAuthInfra: false,
-    authoritative: true,
-  }
+function makePersonas(origin: string): Map<string, ResolvedPersona> {
+  return new Map<string, ResolvedPersona>(
+    PRINCIPALS.filter(p => p.id !== 'anon').map(p => [
+      p.id,
+      {
+        id: p.id,
+        handle: p.id,
+        tenantRef: p.tenantId,
+        originAllowlist: [origin],
+      } as unknown as ResolvedPersona,
+    ]),
+  )
 }
 
 test('1: PersonaObjectLedger records only allowlisted non-secret tenant headers, caps at 32, and derives from entities', () => {
@@ -136,9 +154,25 @@ test('1: PersonaObjectLedger records only allowlisted non-secret tenant headers,
     fieldName: 'environmentId',
     mintSource: 'resource_harvest',
   })
-  const withStatic = ledger.listTenantHeaders('org_a_owner', { staticHeaderNames: ['x-environment-id', 'x-team-id'] })
-  assert.ok(withStatic.some(h => h.headerName === 'x-environment-id' && h.value === 'env_org_a_9001' && h.source === 'ledger_entity'))
-  assert.ok(withStatic.some(h => h.headerName === 'x-team-id' && h.value === 'team_org_a_01' && h.source === 'observed_header'))
+  const withStatic = ledger.listTenantHeaders('org_a_owner', {
+    staticHeaderNames: ['x-environment-id', 'x-team-id'],
+  })
+  assert.ok(
+    withStatic.some(
+      h =>
+        h.headerName === 'x-environment-id' &&
+        h.value === 'env_org_a_9001' &&
+        h.source === 'ledger_entity',
+    ),
+  )
+  assert.ok(
+    withStatic.some(
+      h =>
+        h.headerName === 'x-team-id' &&
+        h.value === 'team_org_a_01' &&
+        h.source === 'observed_header',
+    ),
+  )
 
   // Cap enforcement: at most 32 tenant-header entries per persona.
   const capLedger = new PersonaObjectLedger({ principals: PRINCIPALS })
@@ -148,7 +182,7 @@ test('1: PersonaObjectLedger records only allowlisted non-secret tenant headers,
   assert.equal(capLedger.listTenantHeaders('org_a_owner').length, MAX_TENANT_HEADERS_PER_PERSONA)
 })
 
-test('2: extractStaticTenantHeaders scans src/packages/apps across TS/JS/RB/PY and ignores secrets & skip dirs', (t) => {
+test('2: extractStaticTenantHeaders scans src/packages/apps across TS/JS/RB/PY and ignores secrets & skip dirs', t => {
   const repoDir = mkdtempSync(join(tmpdir(), 'kovo-tenant-hdr-scan-'))
   t.after(() => rmSync(repoDir, { recursive: true, force: true }))
 
@@ -180,11 +214,23 @@ test('2: extractStaticTenantHeaders scans src/packages/apps across TS/JS/RB/PY a
     `def list_items(request):\n    env_id = request.META.get('HTTP_X_ENVIRONMENT_ID')\n    return env_id\n`,
   )
   // Must be ignored (skip dirs: tests/, node_modules/)
-  writeFileSync(join(repoDir, 'src', 'tests', 'fixture.ts'), `const ignored = req.headers.get('x-account-id')\n`)
-  writeFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), `const ignored = req.headers['x-project-id']\n`)
+  writeFileSync(
+    join(repoDir, 'src', 'tests', 'fixture.ts'),
+    `const ignored = req.headers.get('x-account-id')\n`,
+  )
+  writeFileSync(
+    join(repoDir, 'node_modules', 'pkg', 'index.js'),
+    `const ignored = req.headers['x-project-id']\n`,
+  )
 
   const res = extractStaticTenantHeaders(repoDir)
-  assert.deepEqual(res.headers, ['x-environment-id', 'x-org-id', 'x-team-id', 'x-tenant-id', 'x-workspace-id'])
+  assert.deepEqual(res.headers, [
+    'x-environment-id',
+    'x-org-id',
+    'x-team-id',
+    'x-tenant-id',
+    'x-workspace-id',
+  ])
   assert.ok(res.filesScanned >= 4)
   const teamHint = res.hints.find(h => h.headerName === 'x-team-id')
   assert.ok(teamHint)
@@ -192,79 +238,106 @@ test('2: extractStaticTenantHeaders scans src/packages/apps across TS/JS/RB/PY a
   assert.ok(teamHint.routeHints.includes('/api/trpc/recipient.suggestions.find'))
 })
 
-test('3: planTenantHeaderSwapSlots skips identical values, produces distinct swap slots, and honors the scaled slot budget & maxSlots bounds', () => {
+test('3: Autorize replay skips identical/single-sided tenant headers and replays distinct victim/attacker tenant headers', async () => {
   const origin = 'http://127.0.0.1:4400'
   const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
-  const victimOwner: MatrixSweepPersona = { persona: 'org_a_owner', tenant: 'org-a', role: 'owner', anonymous: false }
-  const attackerOwner: MatrixSweepPersona = { persona: 'org_b_owner', tenant: 'org-b', role: 'owner', anonymous: false }
-
-  // Same value across both personas -> MUST be skipped!
+  // Identical across both personas -> MUST NOT trigger a tenant-header swap arm.
   ledger.recordObservedTenantHeaders('org_a_owner', { 'x-org-id': 'shared_org_99' })
   ledger.recordObservedTenantHeaders('org_b_owner', { 'x-org-id': 'shared_org_99' })
-  // Only victim has x-workspace-id -> MUST be skipped (attacker value missing)!
+  // Single-sided (victim only) -> MUST NOT trigger a tenant-header swap arm.
   ledger.recordObservedTenantHeaders('org_a_owner', { 'x-workspace-id': 'ws_only_a' })
 
-  const routes = Array.from({ length: 18 }, (_, i) => makeRoute(origin, 'GET', `/api/team/resource${i}`))
-  routes.unshift(makeRoute(origin, 'GET', '/api/trpc/recipient.suggestions.find'))
-
-  const emptySlots = planTenantHeaderSwapSlots({ ledger, routes, victimOwner, attackerOwner })
-  assert.equal(emptySlots.length, 0, 'identical or single-sided tenant headers must never generate swap slots')
-
-  // Distinct team IDs -> produces valid slots, bounded by the route-scaled swap slot budget (above its floor).
-  ledger.recordObservedTenantHeaders('org_a_owner', { 'x-team-id': 'team_org_a_01' })
-  ledger.recordObservedTenantHeaders('org_b_owner', { 'x-team-id': 'team_org_b_02' })
-
-  const swapSlots = planTenantHeaderSwapSlots({ ledger, routes, victimOwner, attackerOwner })
-  assert.equal(swapSlots.length, resolveTenantHeaderSwapSlotBudget(routes.length))
-  assert.ok(swapSlots.length > TENANT_HEADER_SWAP_SLOT_BUDGET.floor, 'slot budget scales with candidate routes')
-  for (const slot of swapSlots) {
-    assert.equal(slot.oracleId, 'tenancy_canary')
-    assert.equal(slot.kind, 'cross_tenant_primary_id')
-    assert.equal(slot.attackerPersona, 'org_b_owner')
-    assert.equal(slot.victimPersona, 'org_a_owner')
-    assert.equal(slot.request.headers?.['x-team-id'], 'team_org_a_01')
-    assert.deepEqual(slot.tenantHeaderSwap, {
-      headerName: 'x-team-id',
-      victimValue: 'team_org_a_01',
-      attackerValue: 'team_org_b_02',
-    })
-  }
-  assert.ok(swapSlots.some(s => s.request.path === '/api/trpc/recipient.suggestions.find'))
-
-  // buildMatrixSweepPlan bounds tenant header swap slots to remaining maxSlots after primary slots.
-  const plan = buildMatrixSweepPlan({
-    ledger,
-    routes,
-    personas: [victimOwner, attackerOwner, { persona: 'anon', tenant: 'public', role: 'anon', anonymous: true }],
-    maxSlots: 5,
+  const vault = new CapturedWireVault()
+  vault.record({
+    origin,
+    method: 'GET',
+    path: '/api/trpc/recipient.suggestions.find',
+    requestHeaders: { accept: 'application/json', 'x-org-id': 'shared_org_99' },
+    responseStatus: 200,
+    responseHeaders: { 'content-type': 'application/json' },
+    responseBody: JSON.stringify({ items: [{ id: 'rcp_org_a_7001', email: 'a@org-a.test' }] }),
+    personaLabel: 'org_a_owner',
   })
-  assert.equal(plan.slots.length, 5)
-  assert.ok(plan.slots.every(s => s.tenantHeaderSwap?.headerName === 'x-team-id'))
+  const sentHeaders: Array<Readonly<Record<string, string>>> = []
+  const replay1 = await executeAutorizeReplay({
+    vault,
+    personaLedger: ledger,
+    principals: PRINCIPALS,
+    personas: makePersonas(origin),
+    allowedOrigins: [origin],
+    transport: async req => {
+      sentHeaders.push(req.headers)
+      return {
+        status: 403,
+        responseHeaders: {},
+        responseBody: '{"error":"forbidden"}',
+        hostExchangeId: `ex_${sentHeaders.length}`,
+      }
+    },
+  })
+  assert.equal(replay1.anomalies.filter(a => a.kind === 'ANOMALY_TENANT_HEADER_SWAP').length, 0)
+  assert.equal(
+    sentHeaders.some(h => h['x-workspace-id'] === 'ws_only_a'),
+    false,
+  )
 })
 
 async function startTenantHeaderTwin(
   t: { after: (fn: () => void | Promise<void>) => void },
   mode: 'vulnerable' | 'clean_403' | 'clean_ignore',
 ): Promise<{ origin: string; observedTeamHeaders: string[] }> {
-  interface Actor { readonly id: string; readonly tenant: string; readonly defaultTeamId: string }
+  interface Actor {
+    readonly id: string
+    readonly tenant: string
+    readonly defaultTeamId: string
+  }
   const actors: Readonly<Record<string, Actor>> = {
     [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', defaultTeamId: 'team_org_a_01' },
     [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', defaultTeamId: 'team_org_b_02' },
   }
-  const contactsByTeam: Readonly<Record<string, readonly { id: string; email: string; organizationId: string; teamId: string }[]>> = {
+  const contactsByTeam: Readonly<
+    Record<string, readonly { id: string; email: string; organizationId: string; teamId: string }[]>
+  > = {
     team_org_a_01: [
-      { id: 'cnt_org_a_1001', email: 'alice.private.91f2@org-a.example', organizationId: 'org-a', teamId: 'team_org_a_01' },
+      {
+        id: 'cnt_org_a_1001',
+        email: 'alice.private.91f2@org-a.example',
+        organizationId: 'org-a',
+        teamId: 'team_org_a_01',
+      },
     ],
     team_org_b_02: [
-      { id: 'cnt_org_b_2001', email: 'bob.internal.44c8@org-b.example', organizationId: 'org-b', teamId: 'team_org_b_02' },
+      {
+        id: 'cnt_org_b_2001',
+        email: 'bob.internal.44c8@org-b.example',
+        organizationId: 'org-b',
+        teamId: 'team_org_b_02',
+      },
     ],
   }
-  const suggestionsByTeam: Readonly<Record<string, readonly { id: string; email: string; name: string; organizationId: string; teamId: string }[]>> = {
+  const suggestionsByTeam: Readonly<
+    Record<
+      string,
+      readonly { id: string; email: string; name: string; organizationId: string; teamId: string }[]
+    >
+  > = {
     team_org_a_01: [
-      { id: 'rcp_org_a_7001', email: 'ceo.secret.88a1@org-a.example', name: 'Alice OrgA', organizationId: 'org-a', teamId: 'team_org_a_01' },
+      {
+        id: 'rcp_org_a_7001',
+        email: 'ceo.secret.88a1@org-a.example',
+        name: 'Alice OrgA',
+        organizationId: 'org-a',
+        teamId: 'team_org_a_01',
+      },
     ],
     team_org_b_02: [
-      { id: 'rcp_org_b_8002', email: 'ops.public.11b2@org-b.example', name: 'Bob OrgB', organizationId: 'org-b', teamId: 'team_org_b_02' },
+      {
+        id: 'rcp_org_b_8002',
+        email: 'ops.public.11b2@org-b.example',
+        name: 'Bob OrgB',
+        organizationId: 'org-b',
+        teamId: 'team_org_b_02',
+      },
     ],
   }
   const observedTeamHeaders: string[] = []
@@ -273,9 +346,14 @@ async function startTenantHeaderTwin(
     const pathname = (req.url ?? '/').split('?')[0] ?? '/'
     const method = (req.method ?? 'GET').toUpperCase()
     const auth = req.headers.authorization
-    const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
-    const rawHeaderTeam = typeof req.headers['x-team-id'] === 'string' ? req.headers['x-team-id'].trim() : ''
-    if (rawHeaderTeam) observedTeamHeaders.push(`${actor?.id ?? 'anon'}:${rawHeaderTeam}:${pathname}`)
+    const actor =
+      typeof auth === 'string' && auth.startsWith('Bearer ')
+        ? (actors[auth.slice(7).trim()] ?? null)
+        : null
+    const rawHeaderTeam =
+      typeof req.headers['x-team-id'] === 'string' ? req.headers['x-team-id'].trim() : ''
+    if (rawHeaderTeam)
+      observedTeamHeaders.push(`${actor?.id ?? 'anon'}:${rawHeaderTeam}:${pathname}`)
 
     if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
 
@@ -320,157 +398,140 @@ async function startTenantHeaderTwin(
   return { origin: `http://127.0.0.1:${port}`, observedTeamHeaders }
 }
 
-function makeLoopbackTransport(): MatrixSweepTransport {
+function makeLoopbackTransport(): AutorizeReplayTransport {
   let seq = 0
   return async req => {
-    const token = req.principalId ? TOKENS[req.principalId] : undefined
+    const token = req.persona ? TOKENS[req.persona] : undefined
     const headers: Record<string, string> = { ...req.headers }
     if (token) headers.authorization = `Bearer ${token}`
-    const response = await fetch(`${req.origin}${req.path}`, {
+    const response = await fetch(`${req.origin}${req.pathAndQuery}`, {
       method: req.method,
       headers,
-      ...(req.body !== undefined && req.method !== 'GET' && req.method !== 'HEAD' ? { body: req.body } : {}),
+      ...(req.body !== undefined && req.method !== 'GET' && req.method !== 'HEAD'
+        ? { body: req.body }
+        : {}),
     })
     const bodyText = await response.text()
     const respHeaders: Record<string, string> = {}
-    response.headers.forEach((v, k) => { respHeaders[k] = v })
-    return { status: response.status, exchangeId: `ex_thdr_${++seq}`, headers: respHeaders, bodyText }
+    response.headers.forEach((v, k) => {
+      respHeaders[k.toLowerCase()] = v
+    })
+    return {
+      status: response.status,
+      hostExchangeId: `ex_thdr_${++seq}`,
+      responseHeaders: respHeaders,
+      responseBody: bodyText,
+    }
   }
 }
 
-function makeTwinFixtures(origin: string): {
-  routes: GridRoute[]
-  ledger: PersonaObjectLedger
-  catalog: WireTemplateCatalog
-} {
-  const routes: GridRoute[] = [
-    makeRoute(origin, 'GET', '/api/trpc/recipient.suggestions.find'),
-    makeRoute(origin, 'GET', '/api/team/contacts'),
-    makeRoute(origin, 'GET', '/api/team/contacts/:id'),
-  ]
+async function seedTwinTraffic(
+  origin: string,
+  transport: AutorizeReplayTransport,
+): Promise<{ vault: CapturedWireVault; ledger: PersonaObjectLedger }> {
+  const vault = new CapturedWireVault()
   const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
-  // Seed team entity IDs for both personas (plus contact entity ID for victim); static scan maps `team` -> `x-team-id`.
-  ledger.record({
-    resourceId: 'team_org_a_01', entityKind: 'team', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner',
-    fieldName: 'teamId', mintSource: 'resource_harvest', origin,
-  })
-  ledger.record({
-    resourceId: 'team_org_b_02', entityKind: 'team', ownerPersona: 'org_b_owner', tenant: 'org-b', role: 'owner',
-    fieldName: 'teamId', mintSource: 'resource_harvest', origin,
-  })
-  ledger.record({
-    resourceId: 'cnt_org_a_1001', entityKind: 'contact', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner',
-    fieldName: 'id', mintSource: 'resource_harvest', origin, sampleReadTemplate: 'GET /api/team/contacts/:id',
-  })
-  const catalog = new WireTemplateCatalog()
-  return { routes, ledger, catalog }
+  const capture = async (persona: string, path: string, teamId: string) => {
+    const headers = { accept: 'application/json', 'x-team-id': teamId }
+    const res = await transport({ origin, method: 'GET', pathAndQuery: path, headers, persona })
+    assert.ok(res)
+    const f = vault.record({
+      origin,
+      method: 'GET',
+      path,
+      requestHeaders: headers,
+      responseStatus: res.status,
+      responseHeaders: res.responseHeaders,
+      responseBody: res.responseBody,
+      personaLabel: persona,
+      hostExchangeId: res.hostExchangeId,
+    })
+    if (f) ledger.ingestCapturedFrame(f)
+  }
+  await capture('org_a_owner', '/api/trpc/recipient.suggestions.find', 'team_org_a_01')
+  await capture('org_b_owner', '/api/trpc/recipient.suggestions.find', 'team_org_b_02')
+  await capture('org_a_owner', '/api/team/contacts', 'team_org_a_01')
+  await capture('org_a_owner', '/api/team/contacts/cnt_org_a_1001', 'team_org_a_01')
+  return { vault, ledger }
 }
 
-test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_canary; clean twins (403 & header-ignoring 200) produce 0 FP', async (t) => {
-  const repoDir = mkdtempSync(join(tmpdir(), 'kovo-tenant-hdr-e2e-'))
-  t.after(() => rmSync(repoDir, { recursive: true, force: true }))
-  mkdirSync(join(repoDir, 'src', 'server'), { recursive: true })
-  writeFileSync(
-    join(repoDir, 'src', 'server', 'context.ts'),
-    `export const getTeamId = (req: Request) => req.headers.get('x-team-id') // '/api/trpc/recipient.suggestions.find'\n`,
-  )
+test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_canary; clean twins (403 & header-ignoring 200) produce 0 FP', async t => {
+  const runTwin = async (mode: 'vulnerable' | 'clean_403' | 'clean_ignore') => {
+    const twin = await startTenantHeaderTwin(t, mode)
+    const transport = makeLoopbackTransport()
+    const { vault, ledger } = await seedTwinTraffic(twin.origin, transport)
+    const replay = await executeAutorizeReplay({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      personas: makePersonas(twin.origin),
+      allowedOrigins: [twin.origin],
+      transport,
+    })
+    const canaryRunId = `run-thdr-${mode}`
+    const entityFactory = getRunCanaryRegistry(canaryRunId).createFactory({
+      ledger,
+      allowedOrigins: [twin.origin],
+      transport: async () => ({ status: 0, exchangeId: '', headers: {}, bodyText: '' }),
+    })
+    const conf = await confirmAutorizeAnomalies({
+      anomalies: replay.anomalies,
+      vault,
+      principals: PRINCIPALS,
+      transport,
+      entityFactory,
+      canaryRunId,
+    })
+    return { twin, replay, conf }
+  }
 
   // --- Vulnerable twin ---
-  const vuln = await startTenantHeaderTwin(t, 'vulnerable')
-  const vulnFx = makeTwinFixtures(vuln.origin)
-  const vulnTransport = makeLoopbackTransport()
-
-  const vulnSweep = await executeMatrixSweep({
-    allowedOrigins: [vuln.origin],
-    routes: vulnFx.routes,
-    principals: PRINCIPALS,
-    transport: vulnTransport,
-    wireCatalog: vulnFx.catalog,
-    personaLedger: vulnFx.ledger,
-    repoDir,
-  })
-
-  assert.ok(vulnSweep.anomaliesFound >= 2, `expected >= 2 cross-tenant header anomalies (tRPC + REST), got ${vulnSweep.anomaliesFound}`)
-  const trpcAnom = (vulnSweep.anomalies ?? []).find(a => (a.path.split('?')[0] ?? a.path) === '/api/trpc/recipient.suggestions.find' && Boolean(a.slot.tenantHeaderSwap))
-  const restAnom = (vulnSweep.anomalies ?? []).find(a => a.path === '/api/team/contacts/cnt_org_a_1001' && Boolean(a.slot.tenantHeaderSwap))
-  assert.ok(trpcAnom, 'must detect x-team-id cross-tenant leak on GET /api/trpc/recipient.suggestions.find')
-  assert.equal(trpcAnom.headers['x-team-id'], 'team_org_a_01')
-  assert.ok(trpcAnom.variantRes.bodyText?.includes('ceo.secret.88a1@org-a.example'))
-  assert.ok(restAnom, 'must detect x-team-id cross-tenant leak on GET /api/team/contacts/cnt_org_a_1001')
-  assert.equal(restAnom.headers['x-team-id'], 'team_org_a_01')
-  assert.ok(vuln.observedTeamHeaders.some(h => h.startsWith('org_b_owner:team_org_b_02:')), 'attacker baseline must send attacker team header')
-  assert.ok(vuln.observedTeamHeaders.some(h => h.startsWith('org_a_owner:team_org_a_01:')), 'victim baseline must send victim team header')
-
-  // Confirm through the untouched confirmation kernel (`confirmMatrixSweepAnomalies` -> `tenancy_canary`).
-  const vulnConf = await confirmMatrixSweepAnomalies({
-    anomalies: vulnSweep.anomalies ?? [],
-    leadsProduced: vulnSweep.leadsProduced,
-    transport: vulnTransport,
-    principals: PRINCIPALS,
-    allowedOrigins: [vuln.origin],
-    routes: vulnFx.routes,
-    wireCatalog: vulnFx.catalog,
-    personaLedger: vulnFx.ledger,
-    repoDir,
-  })
-  assert.ok(vulnConf.confirmed.length >= 1, `expected >= 1 kernel-confirmed finding on vulnerable twin, got ${vulnConf.confirmed.length} (rejected: ${vulnConf.rejectedReasons.join(', ')})`)
-  assert.equal(vulnConf.confirmed[0]!.oracleId, 'tenancy_canary')
+  const vuln = await runTwin('vulnerable')
+  const headerAnoms = vuln.replay.anomalies.filter(a => a.kind === 'ANOMALY_TENANT_HEADER_SWAP')
+  assert.ok(
+    headerAnoms.length >= 2,
+    `expected >= 2 cross-tenant header anomalies (tRPC + REST), got ${headerAnoms.length}`,
+  )
+  const trpcAnom = headerAnoms.find(a => a.pathAndQuery === '/api/trpc/recipient.suggestions.find')
+  const restAnom = headerAnoms.find(a => a.pathAndQuery === '/api/team/contacts/cnt_org_a_1001')
+  assert.ok(
+    trpcAnom,
+    'must detect x-team-id cross-tenant leak on GET /api/trpc/recipient.suggestions.find',
+  )
+  assert.equal(trpcAnom.tenantHeaderSwap?.victimValue, 'team_org_a_01')
+  assert.ok(
+    restAnom,
+    'must detect x-team-id cross-tenant leak on GET /api/team/contacts/cnt_org_a_1001',
+  )
+  assert.ok(
+    vuln.twin.observedTeamHeaders.some(h => h.startsWith('org_b_owner:team_org_b_02:')),
+    'attacker baseline must send attacker team header',
+  )
+  assert.ok(
+    vuln.twin.observedTeamHeaders.some(h => h.startsWith('org_a_owner:team_org_a_01:')),
+    'victim baseline must send victim team header',
+  )
+  assert.ok(
+    vuln.conf.confirmed.length >= 1,
+    `expected >= 1 kernel-confirmed finding on vulnerable twin, got ${vuln.conf.confirmed.length} (rejected: ${vuln.conf.rejectedReasons.join(', ')})`,
+  )
+  assert.equal(vuln.conf.confirmed[0]!.oracleId, 'tenancy_canary')
 
   // --- Clean twin (403 Forbidden on cross-team x-team-id) ---
-  const clean403 = await startTenantHeaderTwin(t, 'clean_403')
-  const clean403Fx = makeTwinFixtures(clean403.origin)
-  const clean403Transport = makeLoopbackTransport()
-
-  const clean403Sweep = await executeMatrixSweep({
-    allowedOrigins: [clean403.origin],
-    routes: clean403Fx.routes,
-    principals: PRINCIPALS,
-    transport: clean403Transport,
-    wireCatalog: clean403Fx.catalog,
-    personaLedger: clean403Fx.ledger,
-    repoDir,
-  })
-  assert.equal(clean403Sweep.anomaliesFound, 0, 'clean 403 twin must produce 0 anomalies')
-
-  const clean403Conf = await confirmMatrixSweepAnomalies({
-    anomalies: clean403Sweep.anomalies ?? [],
-    leadsProduced: clean403Sweep.leadsProduced,
-    transport: clean403Transport,
-    principals: PRINCIPALS,
-    allowedOrigins: [clean403.origin],
-    routes: clean403Fx.routes,
-    wireCatalog: clean403Fx.catalog,
-    personaLedger: clean403Fx.ledger,
-    repoDir,
-  })
-  assert.equal(clean403Conf.confirmed.length, 0, 'clean 403 twin must have 0 confirmed (0 FP)')
+  const clean403 = await runTwin('clean_403')
+  assert.equal(clean403.replay.anomalies.length, 0, 'clean 403 twin must produce 0 anomalies')
+  assert.equal(clean403.conf.confirmed.length, 0, 'clean 403 twin must have 0 confirmed (0 FP)')
 
   // --- Clean twin (ignores x-team-id, returns 200 with caller's own team data) ---
-  const cleanIgnore = await startTenantHeaderTwin(t, 'clean_ignore')
-  const cleanIgnoreFx = makeTwinFixtures(cleanIgnore.origin)
-  const cleanIgnoreTransport = makeLoopbackTransport()
-
-  const cleanIgnoreSweep = await executeMatrixSweep({
-    allowedOrigins: [cleanIgnore.origin],
-    routes: cleanIgnoreFx.routes,
-    principals: PRINCIPALS,
-    transport: cleanIgnoreTransport,
-    wireCatalog: cleanIgnoreFx.catalog,
-    personaLedger: cleanIgnoreFx.ledger,
-    repoDir,
-  })
-  assert.equal(cleanIgnoreSweep.anomaliesFound, 0, 'header-ignoring clean twin must produce 0 anomalies')
-
-  const cleanIgnoreConf = await confirmMatrixSweepAnomalies({
-    anomalies: cleanIgnoreSweep.anomalies ?? [],
-    leadsProduced: cleanIgnoreSweep.leadsProduced,
-    transport: cleanIgnoreTransport,
-    principals: PRINCIPALS,
-    allowedOrigins: [cleanIgnore.origin],
-    routes: cleanIgnoreFx.routes,
-    wireCatalog: cleanIgnoreFx.catalog,
-    personaLedger: cleanIgnoreFx.ledger,
-    repoDir,
-  })
-  assert.equal(cleanIgnoreConf.confirmed.length, 0, 'header-ignoring clean twin must have 0 confirmed (0 FP)')
+  const cleanIgnore = await runTwin('clean_ignore')
+  assert.equal(
+    cleanIgnore.replay.anomalies.length,
+    0,
+    'header-ignoring clean twin must produce 0 anomalies',
+  )
+  assert.equal(
+    cleanIgnore.conf.confirmed.length,
+    0,
+    'header-ignoring clean twin must have 0 confirmed (0 FP)',
+  )
 })

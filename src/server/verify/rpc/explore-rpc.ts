@@ -79,6 +79,7 @@ import {
   prepareCapturedReplay,
   type ExploreCapturedWireStore,
 } from './explore-rpc-captured.ts'
+import { setupVictimViaFactory, type ExploreEntityFactoryPort } from './explore-rpc-setup-victim.ts'
 import { listRepoDir, readRepoFile } from './explore-rpc-repos.ts'
 import { VerifyRpcServer } from './verify-rpc.ts'
 import type { VerifyRpcSessionOptions, RpcPayload } from './verify-rpc-types.ts'
@@ -108,6 +109,7 @@ export const EXPLORE_RPC_OPS = [
   'ctx.ids',
   'ctx.captured',
   'ctx.replay',
+  'ctx.setupVictim',
 ] as const
 export type ExploreRpcOp = (typeof EXPLORE_RPC_OPS)[number]
 
@@ -170,6 +172,8 @@ export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   readonly surface?: ExploreProtocolSurface
   /** Secret-free run `PersonaObjectLedger` view (resource ids + observed tenant headers) behind `ctx.ids()`. */
   readonly personaLedger?: ExplorePersonaLedgerPort
+  /** Run `RunEntityFactory` behind `ctx.setupVictim` (absent => `entity_factory_unavailable`, never a silent no-op). */
+  readonly entityFactory?: ExploreEntityFactoryPort | null
   readonly onSeamEvent?: (event: ExploreSeamEvent) => void
 }
 
@@ -362,6 +366,8 @@ export class ExploreRpcServer extends VerifyRpcServer {
       }
       case 'ctx.replay':
         return this.replayCaptured(args, nonce, op)
+      case 'ctx.setupVictim':
+        return this.setupVictim(args, nonce)
       case 'ctx.seal':
         return this.sealSelector(args, nonce)
       case 'ctx.ids': {
@@ -402,6 +408,44 @@ export class ExploreRpcServer extends VerifyRpcServer {
 
   private credentialHeaders(): Set<string> {
     return personaCredentialHeaders(this.options.grant.personas?.values() ?? [])
+  }
+
+  /** `ctx.setupVictim(spec)`: factory victim seed / baseline; setup sends ride this broker as `arm: 'setup'`. */
+  private async setupVictim(args: Record<string, unknown>, nonce: string) {
+    const out = await setupVictimViaFactory(
+      {
+        factory: this.explore.entityFactory,
+        personas: this.listPersonas().map(p => ({ handle: p.handle, tenantRef: p.tenantRef })),
+        ownerPersonas: [...this.ownerSet],
+        targetOrigins: this.options.targetOrigins ?? [],
+        store: this.capturedStore(),
+        send: async req => {
+          const sent = asRecord(
+            await this.handleHttp(
+              { ...req, persona: req.principalId, arm: 'setup' },
+              nonce,
+              'http',
+            ),
+          )
+          const exchangeId = nonEmpty(sent?.exchangeId)
+          if (!exchangeId) throw new Error(nonEmpty(sent?.error) || 'setup exchange failed')
+          return {
+            exchangeId,
+            status: typeof sent?.status === 'number' ? sent.status : 0,
+            headers: this.rawResponseHeaders.get(exchangeId) ?? {},
+            bodyText:
+              this.rawBodies.get(exchangeId) ?? (typeof sent?.body === 'string' ? sent.body : ''),
+          }
+        },
+        mintCanary: persona =>
+          String(
+            (this.handleMintTenancyCanary({ purpose: 'victim_seed', persona }) as { token: string })
+              .token,
+          ),
+      },
+      args,
+    )
+    return this.scrubRecord(out)
   }
 
   /** `ctx.replay(captureId, opts?)`: re-send a captured template host-side as `opts.persona` (broker credentials). */

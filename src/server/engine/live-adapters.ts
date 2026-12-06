@@ -83,7 +83,7 @@ import {
   v9Wave2RoundOf,
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver } from './live-turn-driver.ts'
-import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+import { resolveMatrixSweepActors } from './principal-topology.ts'
 import {
   attachSessionContextBudget,
   attachSessionStaticSurface,
@@ -104,12 +104,18 @@ import {
 } from './sandbox-repl.ts'
 import {
   executeVerifyFinding,
+  type LiveVerifyFindingDeps,
   type VerifyFindingArgs,
   type VerifyFindingOutcome,
 } from './tools/verify-finding.ts'
+import { getRunCanaryRegistry, type RunEntityFactory } from './entity-factory.ts'
+import type { PersonaObjectLedger } from './persona-object-ledger.ts'
+import type { WireTemplateCatalog } from './wire-template-catalog.ts'
+import type { WorldSetupTransport } from './engine-types.ts'
+import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveSwarmContextBudget } from './swarm-worker.ts'
 import { createSessionLeadTap, settleVerifyFindingRejection } from './verify-reject-leads.ts'
-import { tenantCustodyKeysForActors, withTenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
+import { tenantCustodyKeysForActors, withTenantCustodyLease, type TenantCustodyActor } from '../verify/inline/tenant-custody-lease.ts'
 
 export {
   bootstrapV9Routes,
@@ -277,6 +283,36 @@ export function buildV9LiveSeam(
   const v9Transport = createV9BrokerTransport(egress)
   const v9RaceTransport = createV9BrokerRaceTransport(egress)
   const v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
+  // C25 W1-A: ONE run entity factory behind verify_finding victim auto-seeding, field-scope pre-seeding and REPL
+  // `ctx.setupVictim`; default setup sends ride the broker as `arm: 'setup'`, canaries land in the run mint ledger.
+  const entityFactory = createLiveEntityFactory({
+    runId: run.id,
+    personaLedger,
+    wireCatalog,
+    vault: host.capturedWireVault,
+    allowedOrigins: [...approvedOrigins],
+    transport: async req => {
+      const res = await v9Transport({ ...req, arm: 'setup' })
+      return {
+        status: res.status,
+        exchangeId: res.exchangeId,
+        headers: res.headers ?? {},
+        bodyText: res.bodyText ?? '',
+      }
+    },
+    mintCanary: (persona, purpose) =>
+      mintTenancyCanaryIntoLedger(
+        {
+          purpose: purpose === 'attacker_mutation' ? purpose : 'victim_seed',
+          principalId: persona,
+        },
+        grant.personas,
+        hostMintLedger,
+      )?.token ?? '',
+  })
+  const observedTenantHeaders = (): string[] => [
+    ...new Set(personaLedger.listTenantHeaders().map(h => h.headerName)),
+  ]
   const baseTurnDriver = createV9TurnDriver({
     storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
     turnTimeouts: host.config.turnTimeouts,
@@ -342,6 +378,7 @@ export function buildV9LiveSeam(
             surface: exploreCatalog(), personaLedger, // `ctx.actions()` / `ctx.ids()` over host-known state
             capturedWireStore, // `ctx.captured()` / `ctx.replay()` over the run's Plane-1 vault
             hostMintLedger, // exploration canary mints share the run's authoritative ledger (as `submit_verify_script` does)
+            entityFactory: entityFactory.port, // `ctx.setupVictim` (factory victim seed / list baseline)
             onSeamEvent: ev => onEvent(ev.name, `ExploreRpcServer recorded ${ev.count} exchange(s) via ${ev.op}`, { ...ev }),
           })
         },
@@ -354,14 +391,14 @@ export function buildV9LiveSeam(
       })
     : null
 
-  // C20: the cited trace's actors (reproducer principals, or the cited exchanges' host-recorded actors) whose
-  // `seed -> probe -> anon` witness replay must not interleave with another worker acting as the same tenant.
+  // C20 + C25: sorted (origin, tenant) custody over EVERY tenant the witness replay may act as — the cited actors plus
+  // the back-resolved / factory-minted victim tenants admitted on the cited origins (Mode D: every approved origin).
   const verifyFindingCustodyKeys = (args: VerifyFindingArgs): string[] => {
     const cited = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
-    return tenantCustodyKeysForActors([
+    return participatingTenantCustodyKeys([
       ...(args.reproducer ?? []).map(step => ({ origin: step.origin, principalId: step.principalId })),
       ...factLog.orderedExchanges(cited).map(ex => ({ origin: ex.origin, principalId: ex.actor })),
-    ], grant.personas ?? new Map())
+    ], grant.personas ?? new Map(), args.script?.trim() ? [...approvedOrigins] : [])
   }
   // P0 #3: a script proof's persisted terminal endpoint (keyed by findingId) re-attached to the verify_finding verdict,
   // so attribution never falls back to whichever exchange happened to be recorded last.
@@ -370,6 +407,8 @@ export function buildV9LiveSeam(
     const out = scriptProofEndpoints.attach(await withTenantCustodyLease(
       host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
       factLog, personas: grant.personas ?? new Map(), runId: run.id, repoRoot: v9RepoDir,
+      entityFactory: entityFactory.port, personaLedger, observedTenantHeaders: observedTenantHeaders(),
+      allowedOrigins: [...approvedOrigins],
       resolveScriptRun: id => scriptRunExchanges.get(id),
       ...(v9OracleHandlers.submitVerifyScript
         ? {
@@ -388,6 +427,7 @@ export function buildV9LiveSeam(
                 ...(res.rejectedBy ? { rejectedBy: res.rejectedBy } : {}),
                 ...(res.stderrPreview ? { stderrPreview: res.stderrPreview } : {}),
                 ...(res.usageHint ? { usageHint: res.usageHint } : {}),
+                ...(res.witnessFallback ? { witnessFallback: res.witnessFallback } : {}),
               }
             },
           }
@@ -404,7 +444,7 @@ export function buildV9LiveSeam(
       oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
-    }), host.signal))
+    } satisfies LiveVerifyFindingDeps), host.signal))
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
     const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {
@@ -482,4 +522,68 @@ export function buildV9LiveSeam(
     onComplete: result => finalizeRun(result),
     onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),
   }
+}
+
+/**
+ * Sorted, de-duplicated `(origin, tenant)` custody keys for one witness verdict: the cited actors plus every other
+ * approved persona admitted on a participating origin (a back-resolved or factory-minted victim may act as any of them).
+ * `extraOrigins` adds origins with no cited actor (Mode D scripts).
+ */
+export function participatingTenantCustodyKeys(
+  actors: readonly TenantCustodyActor[],
+  personas: ReadonlyMap<
+    string,
+    {
+      readonly handle?: string
+      readonly tenantRef?: string | null
+      readonly originAllowlist?: readonly string[]
+    }
+  >,
+  extraOrigins: readonly string[] = [],
+): string[] {
+  const lower = (o: string): string => o.trim().toLowerCase()
+  const origins = new Set(
+    [...actors.map(a => lower(a.origin)), ...extraOrigins.map(lower)].filter(Boolean),
+  )
+  const victims = [...personas.entries()].flatMap(([handle, p]) => {
+    const allow = (p.originAllowlist ?? []).map(lower)
+    return [...origins]
+      .filter(o => allow.length === 0 || allow.includes(o))
+      .map(origin => ({ origin, principalId: handle }))
+  })
+  return tenantCustodyKeysForActors(
+    [...actors, ...victims],
+    personas as Parameters<typeof tenantCustodyKeysForActors>[1],
+  )
+}
+
+/** Run entity factory port used by the live seam (verify_finding auto-seeding + REPL `ctx.setupVictim`). */
+export type LiveEntityFactoryPort = Pick<RunEntityFactory, 'mintAndBind' | 'harvestBaselinePair'>
+
+/** Live run entity factory + its recipe-refreshing port (Plane-1 vault and wire catalog re-learned before each mint). */
+export function createLiveEntityFactory(input: {
+  readonly runId: string
+  readonly personaLedger: PersonaObjectLedger
+  readonly wireCatalog: WireTemplateCatalog | null
+  readonly vault: Pick<CapturedWireVaultPort, 'listTemplates'> | null
+  readonly allowedOrigins: readonly string[]
+  readonly transport: WorldSetupTransport
+  readonly mintCanary: (persona: string, purpose: string) => string
+}): { readonly factory: RunEntityFactory; readonly port: LiveEntityFactoryPort } {
+  const factory = getRunCanaryRegistry(input.runId).createFactory({
+    ledger: input.personaLedger,
+    transport: input.transport,
+    allowedOrigins: input.allowedOrigins,
+    catalog: input.wireCatalog,
+    mintCanary: input.mintCanary,
+  })
+  const port: LiveEntityFactoryPort = {
+    mintAndBind: (...a) => {
+      factory.learnFromCatalog()
+      factory.learnFromVault(input.vault)
+      return factory.mintAndBind(...a)
+    },
+    harvestBaselinePair: (...a) => factory.harvestBaselinePair(...a),
+  }
+  return { factory, port }
 }

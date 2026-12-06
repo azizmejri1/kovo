@@ -546,33 +546,39 @@ const diag = (r: ScanResult): string =>
     trace: Object.fromEntries(Object.entries(r.trace).filter(([k]) => k.startsWith('seam.lead.'))),
   })
 
-test('premise-stripped RBAC twin: kernel rejects, ONE premise_gap lead is persisted + exported, nothing confirmed', async () => {
-  const { stripped: r } = await allScans()
-  assert.equal(r.status, 'complete', diag(r))
-  assert.equal(r.confirmed, 0, diag(r))
-  assert.ok(
-    r.claimEvents.some(
-      c => c.confirmed === false && c.rejectedBy === 'missing_role_restriction_premise',
-    ),
-    diag(r),
-  )
-  const live = r.leads.filter(l => !l.supersededByFindingId)
-  assert.ok(live.length >= 1, diag(r))
-  assert.ok(
-    live.every(l => l.admitClass === 'premise_gap'),
-    diag(r),
-  )
-  assert.ok(
-    live.some(l => (l.witnessKind ?? '').includes('P1_lower_role_denied')),
-    diag(r),
-  )
-  assert.ok(r.leadsJson.unverifiedLeadsCount >= 1, diag(r))
-  assert.ok(
-    r.leadsJson.leads.some(l => l.leadId === live[0]!.id),
-    diag(r),
-  )
-  assert.equal(r.sarifFailing, 0, `a lead never fails SARIF: ${diag(r)}`)
-})
+// This case awaits all three parallel in-process scans (~8s standalone); a CPU-saturated gate host stretches that past
+// the default 25s case timeout, so it carries an explicit budget well inside the 55s file budget.
+test(
+  'premise-stripped RBAC twin: kernel rejects, ONE premise_gap lead is persisted + exported, nothing confirmed',
+  { timeout: 45_000 },
+  async () => {
+    const { stripped: r } = await allScans()
+    assert.equal(r.status, 'complete', diag(r))
+    assert.equal(r.confirmed, 0, diag(r))
+    assert.ok(
+      r.claimEvents.some(
+        c => c.confirmed === false && c.rejectedBy === 'missing_role_restriction_premise',
+      ),
+      diag(r),
+    )
+    const live = r.leads.filter(l => !l.supersededByFindingId)
+    assert.ok(live.length >= 1, diag(r))
+    assert.ok(
+      live.every(l => l.admitClass === 'premise_gap'),
+      diag(r),
+    )
+    assert.ok(
+      live.some(l => (l.witnessKind ?? '').includes('P1_lower_role_denied')),
+      diag(r),
+    )
+    assert.ok(r.leadsJson.unverifiedLeadsCount >= 1, diag(r))
+    assert.ok(
+      r.leadsJson.leads.some(l => l.leadId === live[0]!.id),
+      diag(r),
+    )
+    assert.equal(r.sarifFailing, 0, `a lead never fails SARIF: ${diag(r)}`)
+  },
+)
 
 test('premise-restored RBAC twin: the same claim confirms and no live lead remains', async () => {
   const { restored: r } = await allScans()

@@ -15,7 +15,15 @@
  */
 import { dirname } from 'node:path'
 import type { RepoSourceIndex } from './data-access-obligations.ts'
-import { extractPolicyModel, privRoles, rankRoles, ROLE_RANK } from './policy-model-extractor.ts'
+import {
+  extractPolicyModel,
+  privRoles,
+  rankRoles,
+  ROLE_RANK,
+  type ExtractedRolePremise,
+  type PolicyModel,
+} from './policy-model-extractor.ts'
+import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
 
 /** Structural mirror of the kernel `IntraTenantRolePremise` members this attestation can emit. */
 export type AttestedRolePremise =
@@ -85,6 +93,52 @@ const sameTrpcProcedure = (hint: string | undefined, ref: string): boolean => {
 const rankOf = (role: string | undefined): number =>
   role === undefined ? ROLE_RANK.length : ROLE_RANK.indexOf(role)
 
+/** A host-verified role premise guarding one canonical operation (white-box guard or schema annotation evidence). */
+export interface VerifiedRolePremise {
+  readonly operationKey: string
+  /** Least privileged role every premise bound to the operation still requires (conservative lower bound). */
+  readonly requiredRole: string
+  readonly kind: 'whitebox_guard_premise' | 'schema_role_annotation'
+  readonly file: string
+  readonly line: number
+  readonly evidenceSummary: string
+}
+/** Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). */
+const keyShape = (key: string): string =>
+  key.replace(/\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|#|$)/g, '/:id')
+
+/**
+ * C25: the ONE authoritative, fail-closed lookup of the host-verified role premise guarding `operationKey` (any route
+ * shape: REST template, `#gql:` / `#next-action:` suffix, tRPC procedure path), normalized to the canonical
+ * `OperationKey` the extractor emits. Sibling-handler premises (an UNGUARDED handler) never count; a key bound by
+ * several premises resolves to the least privileged role any of them requires; no privileged premise => `undefined`.
+ */
+export function resolveVerifiedRolePremise(
+  model: Pick<PolicyModel, 'rolePremises'>,
+  operationKey: string,
+): VerifiedRolePremise | undefined {
+  const key = canonicalRoleOperationKey(operationKey)
+  type Verified = ExtractedRolePremise & { readonly kind: VerifiedRolePremise['kind'] }
+  const hits = model.rolePremises.filter(
+    (p): p is Verified =>
+      p.kind !== 'sibling_handler_premise' &&
+      (keyShape(canonicalRoleOperationKey(p.operationHint)) === keyShape(key) ||
+        sameTrpcProcedure(p.operationHint, key)),
+  )
+  const floors = hits.map(p => rankRoles(privRoles(p.requiredRoles)).at(-1))
+  if (floors.length === 0 || floors.some(r => r === undefined)) return undefined
+  const requiredRole = rankRoles(floors as string[]).at(-1)!
+  const p = hits[floors.indexOf(requiredRole)]!
+  return {
+    operationKey: key,
+    requiredRole,
+    kind: p.kind,
+    file: p.file,
+    line: p.line,
+    evidenceSummary: p.evidenceSummary,
+  }
+}
+
 /**
  * Attest that `siblingRef` (symbol or route hint) enforces a stricter privileged role guard than `handlerRef` in the
  * same scope. Fail-closed: unknown refs, unprivileged siblings, cross-scope pairs and equally guarded handlers attest
@@ -126,8 +180,13 @@ export function attestSiblingRolePremise(
   const handlerRoles = rankRoles(privRoles(handlerRules.map(r => r.role)))
   if (rankOf(handlerRoles[handlerRoles.length - 1]) <= rankOf(requiredRole))
     return no('handler_not_weaker')
-  const operationKey =
-    opts.operationKey ?? lead?.routeHint ?? handlerRules[0]?.routeHint ?? handlerRef.trim()
+  const operationKey = canonicalRoleOperationKey(
+    opts.operationKey ?? lead?.routeHint ?? handlerRules[0]?.routeHint ?? handlerRef.trim(),
+  )
+  // The target operation's OWN verified premise (route-bound middleware, Pundit, schema annotation) at or above the
+  // sibling's tier means the handler is not weaker, whatever its symbol-level rules say (fail-closed).
+  const own = resolveVerifiedRolePremise(model, operationKey)
+  if (own && rankOf(own.requiredRole) <= rankOf(requiredRole)) return no('handler_not_weaker')
   const sib = scoped[0]!
   const premise: AttestedRolePremise =
     lead?.reason === 'role_defining_mutation'

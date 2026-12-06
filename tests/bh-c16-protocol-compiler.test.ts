@@ -6,7 +6,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { substituteVictimIdInRequest } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { compileVariant, decodeTemplate } from '../src/server/protocol/request-compiler.ts'
 import { BidirectionalSlotCodec } from '../src/server/protocol/slot-codec.ts'
@@ -257,38 +256,43 @@ test('BH3-03: sibling *Id keys are never clobbered on REST JSON bodies', async (
 
 // ---- BH3-05: header slot substitution returns the patched headers ------------------------------------------------
 
-test('BH3-05: header slot substitution returns updated headers on SubstituteVictimIdResult', () => {
-  const res = substituteVictimIdInRequest({
+test('BH3-05: RequestCompiler header & path slot substitution returns updated headers cleanly', () => {
+  const hdrTemplate = decodeTemplate({
     method: 'GET',
     path: '/api/v1/surveys',
     headers: { 'x-environment-id': 'env-atk-1', accept: 'application/json' },
-    idSlot: {
-      transport: 'rest',
-      location: 'query',
-      fieldName: 'environmentId',
-      originalValue: 'env-atk-1',
-    },
-    victimId: 'env-vic-2',
+    allowHeaderNames: new Set(['x-environment-id']),
   })
-  assert.equal(res.ok, true)
-  assert.equal(res.substituted, true)
-  assert.equal(res.headers?.['x-environment-id'], 'env-vic-2')
-  assert.equal(res.headers?.accept, 'application/json')
+  const envSlot = hdrTemplate.tree.leaves.find(
+    l => l.location === 'header' && l.path.toLowerCase().includes('x-environment-id'),
+  )
+  assert.ok(envSlot, 'header leaf decoded for x-environment-id')
+  const patchedHdr = compileVariant(hdrTemplate, { slotPath: envSlot.path, value: 'env-vic-2' })
+  assert.equal(patchedHdr.ok, true)
+  if (patchedHdr.ok) {
+    assert.equal(patchedHdr.request.headers['x-environment-id'], 'env-vic-2')
+    assert.equal(patchedHdr.request.headers.accept, 'application/json')
+  }
 
-  const pathOnly = substituteVictimIdInRequest({
+  const pathTemplate = decodeTemplate({
     method: 'GET',
     path: '/api/items/item-1',
-    victimId: 'item-2',
-    idSlot: {
-      transport: 'rest',
-      location: 'path',
-      fieldName: 'id',
-      originalValue: 'item-1',
-      pathSegmentIndex: 2,
-    },
+    headers: {},
   })
-  assert.equal(pathOnly.path, '/api/items/item-2')
-  assert.equal(pathOnly.headers, undefined, 'headers stay absent when no header slot was compiled')
+  const pathLeaf = pathTemplate.tree.leaves.find(
+    l => l.location === 'path' && String(l.value) === 'item-1',
+  )
+  assert.ok(pathLeaf, 'path leaf decoded for item-1')
+  const pathOnly = compileVariant(pathTemplate, { slotPath: pathLeaf.path, value: 'item-2' })
+  assert.equal(pathOnly.ok, true)
+  if (pathOnly.ok) {
+    assert.equal(pathOnly.request.path, '/api/items/item-2')
+    assert.deepEqual(
+      pathOnly.request.headers,
+      {},
+      'headers stay empty when no header slot was compiled',
+    )
+  }
 })
 
 // ---- BH3-07: attacker_baseline is a control arm and never steals the terminal slot ------------------------------

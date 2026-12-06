@@ -130,6 +130,12 @@ export interface Phase0RunCtx {
   runtimeOpenApiOperations: RuntimeOpenApiOperation[]
 }
 
+/** A stage's dedicated per-origin request lane (`ceiling` from `run-safety-budgets.ts`; `used` counts its requests). */
+export interface Phase0RequestLane {
+  readonly ceiling: number
+  used: number
+}
+
 export interface Phase0OriginCtx {
   origin: string
   originIndex: number
@@ -219,6 +225,7 @@ export interface Phase0OriginCtx {
       anonymous?: boolean
       followRedirects?: boolean
       exceedCap?: boolean
+      lane?: Phase0RequestLane
     },
   ) => Promise<BrokerExchangeResult | null>
   phase0Visibility: Map<string, Set<string>>

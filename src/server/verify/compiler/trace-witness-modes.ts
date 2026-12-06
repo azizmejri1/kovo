@@ -9,6 +9,7 @@ import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/req
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import {
+  baselineIdKeyKind,
   extractBaselineObjectIds,
   extractChildFkRefValues,
   isCleanEmptyQueryGet,
@@ -60,7 +61,15 @@ export interface ModePlanContext {
   readonly hasSetupFreeRbac: boolean
   readonly allowedTenantHeaders: ReadonlySet<string>
   readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+  /** Persona-ledger entities (`resourceId` -> owning tenant + kind): per-tenant container ids for baseline rebinding. */
+  readonly tenantEntities?: readonly TenantEntityRef[]
   readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
+}
+
+export interface TenantEntityRef {
+  readonly resourceId: string
+  readonly entityKind: string
+  readonly tenant: string
 }
 
 const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
@@ -91,6 +100,23 @@ const isOk = (f: Readonly<HostExchangeFact>) =>
   f.status !== null && f.status >= 200 && f.status < 300
 const reqBlob = (f: Readonly<HostExchangeFact>) => `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
 const leafKey = (p: string) => p.split(/[./[\]]+/).pop() ?? p
+const alnum = (s: string) => norm(s).replace(/[^a-z0-9]/g, '')
+const pathSegsOf = (f: Readonly<HostExchangeFact>) =>
+  (f.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
+
+/**
+ * Target-entity / FK slot value (the ONE predicate the planner, Mode 2 list vetting, and factory seeding share): a
+ * digit-bearing path segment, or a query / body baseline-shaped id or id-keyed scalar (`id`, `surveyId`; integer PKs).
+ * Low-cardinality format / enum / pagination args (`media=json`, `type:"DOCUMENT"`, `perPage=20`) never qualify.
+ */
+export function isEntityRefSlotValue(slot: Pick<SlotNode, 'location' | 'path' | 'value'>): boolean {
+  if (typeof slot.value !== 'string' && typeof slot.value !== 'number') return false
+  const v = String(slot.value)
+  if (!v || v.trim() !== v || v.length > 128 || !/^[A-Za-z0-9_.:~-]+$/.test(v)) return false
+  // Path segments need a digit: procedure / route words (`doc.byId`, `conversations`) are never entity refs.
+  if (slot.location === 'path') return /\d/.test(v)
+  return isValidBaselineId(v) || baselineIdKeyKind(leafKey(slot.path)) !== null
+}
 
 function isFlight(raw: string, hdrs?: Readonly<Record<string, string>> | null): boolean {
   for (const [k, v] of Object.entries(hdrs ?? {})) {
@@ -230,8 +256,9 @@ const isArgLeaf = (l: SlotNode) =>
 
 /**
  * Clean victim/attacker baseline for the witness planner: a 2xx read that is either an empty-query GET or whose query /
- * tRPC / GraphQL arguments carry NO baseline-shaped id and NO value the terminal carries (pagination `?limit=`, enum
- * filters such as `type:"DOCUMENT"`), so the listing is not scoped to the record under test.
+ * tRPC / GraphQL arguments carry NO baseline-shaped id and NO target entity / FK value of the terminal
+ * (`terminalTargets`), so the listing is not scoped to the record under test. Shared low-cardinality format / enum /
+ * pagination args (`?media=json`, `type:"DOCUMENT"`, `page`, `perPage`) keep the listing eligible.
  */
 export function isUnscopedListRead(s: TraceStep, terminalCarried: ReadonlySet<string>): boolean {
   if (!isOk(s.fact) || !s.tpl.decoded.isReadOperation) return false
@@ -252,12 +279,11 @@ function terminalReqBlob(ctx: ModePlanContext): string {
   return [reqBlob(ctx.terminal.fact), ...hdrs].join('\n')
 }
 
-/** Values the terminal carries in its patchable query/body/path slots and attested tenant headers. */
+/** Target entity / FK values the terminal carries in its patchable query/body/path slots, plus attested tenant headers. */
 function terminalCarried(ctx: ModePlanContext): Set<string> {
   const out = new Set<string>()
   for (const l of ctx.terminal.tpl.tree.leaves) {
-    const v = l.value
-    if (l.mutable && l.kind === 'scalar' && v !== null && v !== undefined) out.add(String(v))
+    if (l.mutable && l.kind === 'scalar' && isEntityRefSlotValue(l)) out.add(String(l.value))
   }
   for (const [k, v] of Object.entries(ctx.terminal.fact.requestHeaders))
     if (ctx.allowedTenantHeaders.has(norm(k)) && v.trim()) out.add(v.trim())
@@ -330,7 +356,52 @@ function attBaseSetup(
     if (!attBindings.some(b => b.slotPath === l.path))
       attBindings.push({ slotPath: l.path, value: attT })
   }
+  for (const l of vBase.tpl.tree.leaves) {
+    if (l.location !== 'path' || !l.mutable || attBindings.some(b => b.slotPath === l.path))
+      continue
+    const own = attackerContainerOf(ctx, vBase, l, attT, vicT)
+    if (own !== null) attBindings.push({ slotPath: l.path, value: own })
+  }
   return { attackerBaseline: null, attBindings, stripHeaders }
+}
+
+/**
+ * Attacker-tenant counterpart of a victim-tenant container id embedded in a baseline collection path
+ * (`/accounts/1/conversations`, `/spaces/OrgA/pages`): the persona ledger's same-kind attacker-tenant entity, else the
+ * segment the attacker tenant's own recorded exchanges carry at the same position of the same route shape. `null` when the
+ * segment is not victim-exclusive (shared literals such as `api` / `rest` are never rebound).
+ */
+function attackerContainerOf(
+  ctx: ModePlanContext,
+  vBase: TraceStep,
+  leaf: SlotNode,
+  attT: string,
+  vicT: string,
+): string | null {
+  const idx = leaf.meta?.pathSegmentIndex
+  const v = String(leaf.value ?? '')
+  if (typeof idx !== 'number' || !v || !attT || !vicT) return null
+  const facts = ctx.sourceLog.orderedExchanges()
+  const byTenant = (t: string) => facts.filter(f => f.actor && tOf(ctx.personas, f.actor) === t)
+  const attFacts = byTenant(attT)
+  const termId = ctx.terminal.fact.exchangeId
+  if (attFacts.some(f => f.exchangeId !== termId && pathSegsOf(f)[idx] === v)) return null
+  const owned = ctx.tenantEntities?.find(e => e.resourceId === v && norm(e.tenant) === vicT)
+  const peer = owned
+    ? ctx.tenantEntities!.find(e => e.entityKind === owned.entityKind && norm(e.tenant) === attT)
+    : undefined
+  if (peer && peer.resourceId !== v) return peer.resourceId
+  const looksContainer =
+    isEntityRefSlotValue(leaf) || (alnum(v).length >= 2 && alnum(v) === alnum(vicT))
+  if (!looksContainer || !byTenant(vicT).some(f => pathSegsOf(f)[idx] === v)) return null
+  const vSegs = pathSegsOf(vBase.fact)
+  for (const f of [...attFacts].reverse()) {
+    const s = pathSegsOf(f)
+    const same = vSegs.slice(0, idx).every((x, i) => s[i] === x)
+    const next = idx + 1 >= vSegs.length || s[idx + 1] === vSegs[idx + 1]
+    if (s.length > idx && s[idx] !== v && same && next) return s[idx]!
+  }
+  return null
 }
 
 function findLeafPath(f: Readonly<HostExchangeFact>, val: string): string | null {
@@ -365,6 +436,11 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
     return ok && !NON_FK_KEY_RE.test(leafKey(l.path)) && isValidBaselineId(String(l.value).trim())
   })
   if (fkLeaves.length === 0) return null
+  // A Server Action whose positional args (`[{ surveyId }]`) carry only id refs is read-semantics: no write shape to bind.
+  const hasWriteShape = ctx.terminal.tpl.tree.leaves.some(
+    l => isArgLeaf(l) && l.location === 'body' && !fkLeaves.includes(l) && !isEntityRefSlotValue(l),
+  )
+  if (ctx.terminal.tpl.decoded.transport === 'next-action' && !hasWriteShape) return null
   const { pool, candidates, carried } = collectPool(ctx)
   const reads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
   const termPath = ctx.terminal.tpl.decoded.key.pathTemplate

@@ -413,6 +413,7 @@ const CHUNK_LITERAL_RE = /["'`]((?:\/?_next\/)?static\/chunks\/[A-Za-z0-9_.~%@()
 const WEBPACK_CHUNK_TEMPLATE_MARKER = '"static/chunks/"'
 const CHUNK_MAP_ENTRY_RE = /(?:^|[{,])\s*(?:"([^"\\]{1,128})"|(\d{1,12}))\s*:\s*"([^"\\]{1,128})"/g
 const HEX_HASH_RE = /^[0-9a-f]{6,64}$/i
+const chunkIdentity = (origin: string, chunkPath: string): string => `${origin}${chunkPath.split(/[?#]/, 1)[0]}`
 const {
   nextChunkMapUrlsPerBody: chunkUrlCeiling, nextChunkTemplateWindowChars: chunkTemplateWindow,
   nextChunkMapLiteralEntries: chunkMapEntryCeiling, nextChunkTemplateSepLookbehindChars: chunkSepLookbehind,
@@ -588,6 +589,9 @@ export class NextServerActionLedger {
     const bucket = this.byOrigin.get(input.origin) ?? new Map<string, NextServerActionHint>()
     this.byOrigin.set(input.origin, bucket)
     const out: NextServerActionHint[] = []
+    const chunkKey = input.chunkPath ? chunkIdentity(input.origin, input.chunkPath) : undefined
+    const chunkIds = chunkKey ? (this.chunkActionIds.get(chunkKey) ?? new Set<string>()) : undefined
+    if (chunkKey && chunkIds) this.chunkActionIds.set(chunkKey, chunkIds)
     for (const ref of refs.slice(0, MAX_NEXT_ACTIONS_PER_CHUNK)) {
       const hint: NextServerActionHint = { origin: input.origin, ...ref, ...(pageRoute ? { pageRoute } : {}), headerHint: 'Next-Action' }
       const prev = bucket.get(ref.actionId), routedKey = `${input.origin}|${ref.actionId}`
@@ -597,6 +601,7 @@ export class NextServerActionLedger {
       } else if (bucket.size < MAX_NEXT_ACTIONS_PER_ORIGIN) bucket.set(ref.actionId, hint)
       else { this.dropped += 1; continue }
       if (chunkRoute) this.chunkRouted.add(routedKey)
+      chunkIds?.add(ref.actionId)
       out.push(bucket.get(ref.actionId)!)
     }
     return out
@@ -622,6 +627,23 @@ export class NextServerActionLedger {
     const out = this.add({ origin: url.origin, chunkPath: url.pathname, code: jsBody, ...(page ? { pageRoute: page } : {}) })
     const paired = out.filter(hint => hint.pageRoute).length
     if (paired > 0) this.bumpHarvest('autorize.harvest.next_actions_paired', paired)
+    return out
+  }
+
+  /** `origin + chunk pathname` -> action ids that chunk carried (every chunk body this ledger parsed, any lane). */
+  private readonly chunkActionIds = new Map<string, Set<string>>()
+  /** A page referenced an already-parsed chunk: bind its unrouted actions to that page (no re-fetch); `undefined` = unseen. */
+  pairSeenChunk(chunkUrl: string, pageRoute: string): NextServerActionHint[] | undefined {
+    let url: URL
+    try { url = new URL(chunkUrl) } catch { return undefined }
+    const ids = this.chunkActionIds.get(chunkIdentity(url.origin, url.pathname))
+    if (!ids) return undefined
+    const bucket = this.byOrigin.get(url.origin), page = pageRoute.split(/[?#]/, 1)[0] || undefined, out: NextServerActionHint[] = []
+    for (const id of ids) {
+      const hint = bucket?.get(id)
+      if (hint && page && !hint.pageRoute) { hint.pageRoute = page; out.push(hint) }
+    }
+    if (out.length > 0) this.bumpHarvest('autorize.harvest.next_actions_paired', out.length)
     return out
   }
 
@@ -655,6 +677,13 @@ export class NextServerActionLedger {
    * caller's budgeted fetch so their page chunks enter the JS queue with the exact `pageRoute` before the JS pass runs.
    * Sequential and stop-aware; returns the number of pages visited.
    */
+  /** Repo App Router page templates (walked once per repo dir, cached). */
+  appRouterPageSeeds(reposDir: string | undefined): readonly AppRouterPageSeed[] {
+    const key = reposDir ?? ''
+    if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(reposDir))
+    return this.repoPageSeeds.get(key)!
+  }
+
   async visitPageSeeds(input: {
     readonly origin: string; readonly origins: readonly string[]; readonly reposDir?: string
     readonly scripts: readonly string[]; readonly links: readonly string[]
@@ -670,12 +699,14 @@ export class NextServerActionLedger {
      * authenticated redirect): they materialize `:param` templates and are never re-selected as seeds.
      */
     readonly concreteUrls?: readonly string[]
+    /** Page templates observed live (App Router page chunk paths) that the repo walk may not carry (black-box). */
+    readonly extraSeeds?: readonly AppRouterPageSeed[]
   }): Promise<number> {
     if (!input.scripts.some(isNextScript)) return 0
-    const key = input.reposDir ?? ''
-    if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(input.reposDir))
-    const repoSeeds = this.repoPageSeeds.get(key)!, max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
-    const visitedRoutes = new Set<string>(), excluded = new Set<string>(), concreteUrls: string[] = []
+    const repoSeeds = [...this.appRouterPageSeeds(input.reposDir), ...(input.extraSeeds ?? [])], max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
+    // Routes an earlier pass on this origin already visited are never re-selected (a post-harvest pass only adds pages).
+    const priorRoutes = this.pageRoutesByOrigin.get(input.origin) ?? new Set<string>()
+    const visitedRoutes = new Set<string>(), excluded = new Set<string>(priorRoutes), concreteUrls: string[] = []
     for (const url of input.concreteUrls ?? []) {
       const landed = url.split(/[?#]/, 1)[0]!.replace(/\/+$/, '')
       if (!landed || concreteUrls.includes(url)) continue
@@ -714,15 +745,17 @@ export class NextServerActionLedger {
         if (input.shouldStop()) break
         learned += await visit(route)
       }
-      if (learned > 0 || input.shouldStop()) continue
+      // Ids harvested from the bodies just visited (caller's `ids` re-read) bind nested templates: another pass.
+      if (learned > 0 || input.shouldStop() || idsNow().length > ids.length) continue
       // Nothing concrete learned yet while `:param` page templates stay unbound: the authenticated landing page's
       // redirect target is the canonical source of the session's tenant/scope ids (visited once, then re-select).
       const unbound = repoSeeds.some(seed => !materializeAppRouterRoute(seed.route, {
         concreteUrls: [...concreteUrls, ...input.links], ids: idsNow(),
       }))
-      if (rootProbed || !unbound) break
+      const root = liveNextPrefix(input.origin.trim().toLowerCase(), input.scripts) ?? '/'
+      if (rootProbed || !unbound || excluded.has(root)) break
       rootProbed = true
-      if ((await visit(liveNextPrefix(input.origin.trim().toLowerCase(), input.scripts) ?? '/')) === 0) break
+      if ((await visit(root)) === 0 && idsNow().length <= ids.length) break
     }
     this.pageSeedsVisited += visitedRoutes.size
     return visitedRoutes.size

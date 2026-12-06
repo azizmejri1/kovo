@@ -6,17 +6,17 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS,
-  MATRIX_SWEEP_UNBOUND_FALLBACK_TAG,
   PREPASS_REQUEST_CEILING_STOP_REASON,
   resolveMatrixSweepUnboundFallbackCap,
   resolvePrepassRequestCeiling,
   withPrepassRequestCeiling,
 } from '../src/server/run-safety-budgets.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
-  buildMatrixSweepPlan,
-  personasFromGridPrincipals,
-} from '../src/server/engine/matrix-sweep.ts'
-import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+  executeAutorizeReplay,
+  type AutorizeReplayTransport,
+} from '../src/server/engine/autorize-replay.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import {
   runOption7V9Engine,
   type Option7EngineDeps,
@@ -24,6 +24,7 @@ import {
 import { resolveMatrixSweepSlotStop } from '../src/server/orchestration/run-session-pre-swarm.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { runStaticObligationSweep } from '../src/server/engine/static-obligation-sweep.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 
 const ORIGIN = 'http://127.0.0.1:4777'
@@ -147,42 +148,42 @@ test('withPrepassRequestCeiling: host stop wins, trips once at the ceiling with 
   assert.equal(withPrepassRequestCeiling({ stage: 'x', shouldStop: upstream }).shouldStop, upstream)
 })
 
-test('matrix plan: speculative /:id fallbacks over a 250-route static surface are capped and ranked after bound slots', () => {
-  const plan = buildMatrixSweepPlan({
+test('static-obligation-sweep: speculative /:id fallbacks over a 250-route static surface are capped and ranked after bound routes', async () => {
+  const sent: string[] = []
+  const vault = new CapturedWireVault()
+  const ledger = seededLedger()
+  const res = await runStaticObligationSweep({
+    vault,
+    personaLedger: ledger,
+    principals: PRINCIPALS,
     routes: ROUTES,
-    ledger: seededLedger(),
-    catalog: new WireTemplateCatalog(),
-    personas: personasFromGridPrincipals(PRINCIPALS),
+    allowedOrigins: [ORIGIN],
+    transport: async req => {
+      sent.push(req.pathAndQuery)
+      return {
+        status: req.pathAndQuery.startsWith('/api/projects/') ? 200 : 404,
+        responseHeaders: { 'content-type': 'application/json' },
+        responseBody: '{"ok":true}',
+        hostExchangeId: `ex_cap_${sent.length}`,
+      }
+    },
   })
-  const isUnbound = (reason: string): boolean => reason.endsWith(MATRIX_SWEEP_UNBOUND_FALLBACK_TAG)
-  const unbound = plan.slots.filter(s => isUnbound(s.reason))
-  const bound = plan.slots.filter(s => s.request.path.startsWith('/api/projects/'))
-  assert.ok(bound.length >= 1, 'entity-bound route keeps its slot')
-  assert.ok(bound.every(s => !isUnbound(s.reason)))
-  const monoBound = plan.slots.filter(
-    s => s.request.path.startsWith('/api/mono/') && !isUnbound(s.reason),
-  )
-  assert.equal(
-    monoBound.length,
-    0,
-    'a `:id` placeholder never binds an `id`-kind ledger entry to an unrelated route',
-  )
-  assert.ok(unbound.length >= 1, 'speculative fallback is ranked + capped, not deleted')
-  const frames = new Set(plan.slots.map(s => s.attackerPersona)).size
+  assert.equal(res.activated, true)
+  const boundIdx = sent.findIndex(p => p.startsWith('/api/projects/'))
+  const monoProbes = sent.filter(p => p.startsWith('/api/mono/'))
+  assert.ok(boundIdx >= 0, 'entity-bound route is probed first')
+  assert.ok(monoProbes.length >= 1, 'speculative fallback is capped, not deleted')
   assert.ok(
-    unbound.length <= frames * MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS.ceiling,
-    `unbound=${unbound.length}`,
+    monoProbes.length <= MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS.ceiling,
+    `monoProbes=${monoProbes.length} must stay <= ceiling ${MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS.ceiling}`,
   )
-  const lastBound = Math.max(...bound.map(s => plan.slots.indexOf(s)))
-  const firstUnbound = Math.min(...unbound.map(s => plan.slots.indexOf(s)))
-  assert.ok(lastBound < firstUnbound, 'every evidence-bound slot runs before any speculative one')
-  const capSkips = plan.skipped.filter(s => s.reason === 'unbound_fallback_cap')
-  assert.ok(capSkips.length >= 1, 'cap emits structured skip telemetry')
+  const firstMonoIdx = sent.findIndex(p => p.startsWith('/api/mono/'))
+  assert.ok(boundIdx < firstMonoIdx, 'evidence-bound route runs before any speculative fallback')
 })
 
 /**
- * The agentic RunSession order: the shared pre-swarm stage sweeps under the pre-investigator slot stop (as
- * `runSessionPreSwarmStage` wires it over the run row), THEN the engine launches with the frozen `preSwarm` handoff.
+ * The agentic RunSession order: the shared pre-swarm Plane-1 Autorize stage sweeps under the pre-investigator
+ * slot stop (as `runSessionPreSwarmStage` wires it), THEN the engine launches with the frozen `preSwarm` handoff.
  */
 async function runEngine(phase0Spent: number) {
   let spent = phase0Spent,
@@ -199,13 +200,41 @@ async function runEngine(phase0Spent: number) {
     spent += 1
     if (req.path.startsWith('/api/mono/')) {
       monoSends += 1
-      if (/\/module\d+\/[^/]+$/.test(req.path)) blindIdProbes += 1 // un-observed template hydrated with a fallback id
+      if (/\/module\d+\/[^/]+$/.test(req.path)) blindIdProbes += 1
       return { status: 404, exchangeId: `ex_${spent}`, bodyText: '{}' }
     }
     return { status: 200, exchangeId: `ex_${spent}`, bodyText: '{"ok":true}' }
   }
+  const replayTransport: AutorizeReplayTransport = async req => {
+    const r = await transport({
+      origin: req.origin,
+      method: req.method,
+      path: req.pathAndQuery,
+      headers: req.headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+      ...(req.persona ? { principalId: req.persona } : {}),
+    })
+    return {
+      status: r.status,
+      responseHeaders: r.headers ?? { 'content-type': 'application/json' },
+      responseBody: r.bodyText ?? '',
+      hostExchangeId: r.exchangeId,
+    }
+  }
   const personaLedger = seededLedger(),
-    wireCatalog = new WireTemplateCatalog()
+    vault = new CapturedWireVault(),
+    wireCatalog = new WireTemplateCatalog({ vault })
+  const personas = new Map<string, ResolvedPersona>(
+    PRINCIPALS.map(p => [
+      p.id,
+      {
+        id: p.id,
+        handle: p.id,
+        tenantRef: p.tenantId,
+        originAllowlist: [ORIGIN],
+      } as unknown as ResolvedPersona,
+    ]),
+  )
   const slot = resolveMatrixSweepSlotStop({
     runStop,
     deadlineMs: Number.POSITIVE_INFINITY,
@@ -214,16 +243,23 @@ async function runEngine(phase0Spent: number) {
     spentRequests: () => spent,
     onEvent,
   })
-  const pipeline = await runOption7MatrixSweepPipeline({
-    allowedOrigins: [ORIGIN],
-    routes: ROUTES,
-    principals: PRINCIPALS,
-    transport,
-    wireCatalog,
+  const fallback = await runStaticObligationSweep({
+    vault,
     personaLedger,
+    principals: PRINCIPALS,
+    routes: ROUTES,
+    allowedOrigins: [ORIGIN],
+    transport: replayTransport,
     shouldStop: slot.shouldStop,
-    confirmShouldStop: runStop,
-    onEvent,
+  })
+  const replay = await executeAutorizeReplay({
+    vault,
+    personaLedger,
+    principals: PRINCIPALS,
+    personas,
+    allowedOrigins: [ORIGIN],
+    transport: replayTransport,
+    shouldStop: slot.shouldStop,
   })
   const deps: Option7EngineDeps = {
     hostRolePremises: [],
@@ -235,13 +271,27 @@ async function runEngine(phase0Spent: number) {
     maxTurnsPerBranch: 2,
     personaLedger,
     wireCatalog,
-    preSwarm: { matrixSweep: pipeline.result, confirmed: [], autorizeDossiers: [] },
+    preSwarm: {
+      matrixSweep: {
+        sweepId: 'autorize_prepass_test',
+        slotsPlanned: fallback.requestsSent + replay.framesConsidered,
+        slotsExecuted: fallback.requestsSent + replay.armsSent,
+        anomaliesFound: replay.anomalies.length,
+        confirmedCount: 0,
+        leadsProduced: [],
+        aborted: replay.aborted,
+        elapsedMs: fallback.elapsedMs + replay.elapsedMs,
+        enrichedRoutesCount: ROUTES.length,
+      },
+      confirmed: [],
+      autorizeDossiers: [],
+    },
     shouldStop: runStop,
     onEvent,
     transport,
     verifier: async () => ({ verified: false, reason: 'control and variant identical' }),
     turnDriver: async req => {
-      if (turns.length === 0) sweepEndSpent = spent // first LLM turn: every deterministic pre-investigator stage is done
+      if (turns.length === 0) sweepEndSpent = spent
       turns.push(req.turn)
       return [{ tool: 'complete' }]
     },

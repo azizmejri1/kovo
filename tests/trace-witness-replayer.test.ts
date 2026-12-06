@@ -509,8 +509,10 @@ test('verify_finding tool: Mode A/B/C dispatch, structured non-fatal rejection, 
   )
   assert.equal(c.verified, false, JSON.stringify(c))
   assert.ok(!c.verified && c.failureCode && c.nextHint)
-  const bad = await executeVerifyFinding({ exchangeIds: ids, scriptRunId: 'run_1' }, deps)
-  assert.ok(!bad.verified && bad.failureCode === 'ambiguous_trace_mode')
+  // C25: a multi-handle citation settles by precedence (scriptRunId > exchangeIds), never `ambiguous_trace_mode`.
+  const multi = await executeVerifyFinding({ exchangeIds: ids, scriptRunId: 'run_1' }, deps)
+  assert.equal(multi.verified, true, JSON.stringify(multi))
+  assert.equal(multi.mode, 'B')
   const missing = await executeVerifyFinding({ exchangeIds: ['nope'] }, deps)
   assert.ok(!missing.verified && missing.failureCode === 'trace_not_found')
   assert.equal(VERIFY_FINDING_PI_TOOL.name, 'verify_finding')

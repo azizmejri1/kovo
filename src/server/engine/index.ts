@@ -201,35 +201,18 @@ export type {
   WireExemplarCaptureInput,
   WireProtocolHeaders,
 } from './wire-template-catalog.ts'
-export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary } from './matrix-sweep.ts'
+export { resolveMatrixSweepActors } from './principal-topology.ts'
+export type { MatrixSweepPersona } from './principal-topology.ts'
 export type {
-  ExecuteMatrixSweepDeps,
-  MatrixSweepAnomaly,
-  MatrixSweepHttpRequest,
-  MatrixSweepHttpResponse,
-  MatrixSweepInput,
-  MatrixSweepOracleId,
-  MatrixSweepPersona,
-  MatrixSweepPlan,
-  MatrixSweepRequest,
+  MatrixSweepConfirmResult,
   MatrixSweepResult,
-  MatrixSweepSkip,
-  MatrixSweepSlot,
-  MatrixSweepSlotKind,
   MatrixSweepTelemetry,
-  MatrixSweepTransport,
-} from './matrix-sweep.ts'
+} from './option7-types.ts'
 export {
-  confirmMatrixSweepAnomalies,
   enrichMatrixSweepRoutes,
   extractRouteHintsFromObligationFile,
-  resolveMatrixSweepActors,
-} from './matrix-sweep-confirm.ts'
-export type {
-  EnrichMatrixSweepRoutesInput,
-  MatrixSweepConfirmDeps,
-  MatrixSweepConfirmResult,
-} from './matrix-sweep-confirm.ts'
+  type EnrichMatrixSweepRoutesInput,
+} from './static-obligation-sweep.ts'
 export { createV9LiveOracleHandlers, executeOracleToolAction } from './oracle-tool-handlers.ts'
 export type {
   BrowserVerifyArgs,
@@ -510,6 +493,9 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
             originsVisited: result.swarm.originsVisited,
             originsQuarantined: result.swarm.originsQuarantined,
             peakConcurrency: result.swarm.peakConcurrency,
+            codeAuditor: result.swarm.codeAuditor,
+            blueprintUnits: result.swarm.blackboard.blueprints,
+            blueprintsTruncated: result.swarm.blackboard.truncated.blueprints ?? 0,
           },
           ...(result.matrixSweep ? {
             matrixSweep: {

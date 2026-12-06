@@ -39,7 +39,7 @@ import {
 } from './app-knowledge-static-ops.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
-import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
+import { enrichMatrixSweepRoutes } from './static-obligation-sweep.ts'
 import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
 import {
   resolveStaticTenantHeaderSurface,

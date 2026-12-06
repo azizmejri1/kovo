@@ -29,23 +29,12 @@ import { parseOpenApiDoc } from '../openapi-doc.ts'
 import { PHASE0_INNER_CONCURRENCY, isHtmlLikeResponse } from '../origin-runtime.ts'
 import { isUsefulParamForLocation, isUsefulParamName } from '../param-discovery.ts'
 import { harvestRouteMapDocument, parseRouteMapDoc } from '../route-map.ts'
+import { fetchPageSeedAsPrimaryOwner } from './origin-next-pages.ts'
 import { stratifiedPrimaryOwnerFor } from './origin-setup.ts'
 import { browserHarvestSlice } from './origin-surface.ts'
 
-/**
- * Authenticated App Router page-seed fetch: the stratified primary owner/admin persona first (owner-only pages and
- * their privileged chunk manifests), then the default discovery persona when the owner view is refused.
- */
-export async function fetchPageSeedAsPrimaryOwner(
-  oc: Pick<Phase0OriginCtx, 'safeGet' | 'discoveryPersona'>,
-  owner: string | undefined,
-  path: string,
-): ReturnType<Phase0OriginCtx['safeGet']> {
-  if (!owner || owner === oc.discoveryPersona) return oc.safeGet(path)
-  const asOwner = await oc.safeGet(path, { persona: owner })
-  if (asOwner && asOwner.status < 400) return asOwner
-  return (await oc.safeGet(path)) ?? asOwner
-}
+/** Owner-first App Router page-seed transport (home: `origin-next-pages.ts`; re-exported for existing importers). */
+export { fetchPageSeedAsPrimaryOwner }
 
 export function phase0OriginParamRecorders(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
   const { capRecordedParams } = run.host

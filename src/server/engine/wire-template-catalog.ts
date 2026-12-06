@@ -30,7 +30,13 @@ import {
 } from '../core/fx/index.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
-import { redact, redactJsonValue, redactSignedUrlQueryParams, SENSITIVE_HTTP_HEADER_RE, type NamedSecret } from '../redact.ts'
+import {
+  redact,
+  redactJsonValue,
+  redactSignedUrlQueryParams,
+  SENSITIVE_HTTP_HEADER_RE,
+  type NamedSecret,
+} from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
 import {
   CapturedWireVault,
@@ -38,7 +44,11 @@ import {
   decodeWireResponsePayload,
   scrubWireJsonValue,
 } from './captured-wire-vault.ts'
-import { extractDeepEntityIds, TENANT_CONTEXT_HEADER_RE, type DeepExtractedEntityId } from './persona-object-ledger.ts'
+import {
+  extractDeepEntityIds,
+  TENANT_CONTEXT_HEADER_RE,
+  type DeepExtractedEntityId,
+} from './persona-object-ledger.ts'
 
 export interface WireProtocolHeaders {
   readonly nextAction?: string
@@ -119,21 +129,36 @@ const MAX_PARSE_BYTES = 64 * 1024
 const MAX_PATH_BYTES = 8 * 1024
 /** Credential-free protocol headers replayed with an exemplar (tenant-context headers are added by pattern). */
 const REPLAY_PROTOCOL_HEADERS: readonly string[] = Object.freeze([
-  'content-type', 'accept', 'next-action', 'x-trpc-source', 'apollo-require-preflight', 'rsc', 'next-router-state-tree',
-  'next-router-prefetch', 'x-requested-with',
+  'content-type',
+  'accept',
+  'next-action',
+  'x-trpc-source',
+  'apollo-require-preflight',
+  'rsc',
+  'next-router-state-tree',
+  'next-router-prefetch',
+  'x-requested-with',
 ])
 const GRAPHQL_OP_RE = /\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)/
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
-function lookupHeader(headers: Readonly<Record<string, string>> | undefined, lowerName: string): string | undefined {
+function lookupHeader(
+  headers: Readonly<Record<string, string>> | undefined,
+  lowerName: string,
+): string | undefined {
   if (!headers) return undefined
   for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lowerName && typeof v === 'string' && v.trim().length > 0) return v.trim()
+    if (k.toLowerCase() === lowerName && typeof v === 'string' && v.trim().length > 0)
+      return v.trim()
   }
   return undefined
 }
 
-function sanitizeHeaderValue(raw: string | undefined, secrets: readonly NamedSecret[], maxLen = 128): string | undefined {
+function sanitizeHeaderValue(
+  raw: string | undefined,
+  secrets: readonly NamedSecret[],
+  maxLen = 128,
+): string | undefined {
   if (!raw) return undefined
   const cleaned = redact(raw.replace(/[\r\n\0]+/g, ' ').trim(), secrets)
   if (!cleaned || cleaned === '[redacted]') return undefined
@@ -206,7 +231,10 @@ function extractReplayHeaders(
   return out
 }
 
-function sanitizePath(rawPath: string, secrets: readonly NamedSecret[]): { path: string; pathTemplate: string } {
+function sanitizePath(
+  rawPath: string,
+  secrets: readonly NamedSecret[],
+): { path: string; pathTemplate: string } {
   const normalized = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
   const redacted = redact(redactSignedUrlQueryParams(normalized), secrets)
   const pathname = redacted.split('?')[0]?.split('#')[0] || '/'
@@ -234,10 +262,12 @@ function jsonEnvelope(raw: string): Result<string, KovoBoundaryError> {
 
 /** Result-typed JSON capture parse. The parser error is deliberately not retained (it can echo body bytes). */
 function parseWireJson(raw: string): Result<unknown, KovoBoundaryError> {
-  return flatMapResult(jsonEnvelope(raw), trimmed => tryResult(
-    (): unknown => JSON.parse(trimmed.slice(0, MAX_PARSE_BYTES)),
-    () => boundaryError('invalid_envelope', 'malformed JSON body'),
-  ))
+  return flatMapResult(jsonEnvelope(raw), trimmed =>
+    tryResult(
+      (): unknown => JSON.parse(trimmed.slice(0, MAX_PARSE_BYTES)),
+      () => boundaryError('invalid_envelope', 'malformed JSON body'),
+    ),
+  )
 }
 
 function tryParseJson(raw: string): unknown {
@@ -250,7 +280,13 @@ function isTrpcShape(path: string, headers: WireProtocolHeaders, parsed: unknown
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>
     if ('json' in rec && (Object.keys(rec).length <= 2 || 'meta' in rec)) return true
-    if ('0' in rec && rec['0'] && typeof rec['0'] === 'object' && 'json' in (rec['0'] as Record<string, unknown>)) return true
+    if (
+      '0' in rec &&
+      rec['0'] &&
+      typeof rec['0'] === 'object' &&
+      'json' in (rec['0'] as Record<string, unknown>)
+    )
+      return true
   }
   return false
 }
@@ -264,7 +300,9 @@ function parseFormFields(body: string, contentType: string): string[] {
         if (fields.size >= 32) break
         if (key.trim()) fields.add(key.trim().slice(0, 64))
       }
-    } catch { /* ignore malformed form */ }
+    } catch {
+      /* ignore malformed form */
+    }
     return [...fields]
   }
   if (contentType.includes('multipart/form-data')) {
@@ -296,9 +334,15 @@ export function buildRedactedBodySkeleton(
       if (q && q.trim()) {
         const redactedQuery = redact(q.trim(), secrets).slice(0, MAX_QUERY_CHARS)
         const op = u.searchParams.get('operationName') || GRAPHQL_OP_RE.exec(redactedQuery)?.[1]
-        return { kind: 'graphql', ...(op ? { graphqlOperationName: op } : {}), graphqlQuery: redactedQuery }
+        return {
+          kind: 'graphql',
+          ...(op ? { graphqlOperationName: op } : {}),
+          graphqlQuery: redactedQuery,
+        }
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     return null
   }
   if (!body.trim()) return null
@@ -317,15 +361,22 @@ export function buildRedactedBodySkeleton(
   // 2) GraphQL JSON body (single object or batched array).
   if (parsed !== undefined) {
     const candidate = Array.isArray(parsed) ? parsed[0] : parsed
-    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate) && typeof (candidate as Record<string, unknown>).query === 'string') {
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      !Array.isArray(candidate) &&
+      typeof (candidate as Record<string, unknown>).query === 'string'
+    ) {
       const rec = candidate as Record<string, unknown>
       const redactedQuery = redact(String(rec.query).trim(), secrets).slice(0, MAX_QUERY_CHARS)
-      const op = typeof rec.operationName === 'string' && rec.operationName.trim()
-        ? rec.operationName.trim()
-        : GRAPHQL_OP_RE.exec(redactedQuery)?.[1]
-      const rawVars = rec.variables && typeof rec.variables === 'object' && !Array.isArray(rec.variables)
-        ? redactWireJson(rec.variables, secrets) as Record<string, unknown>
-        : undefined
+      const op =
+        typeof rec.operationName === 'string' && rec.operationName.trim()
+          ? rec.operationName.trim()
+          : GRAPHQL_OP_RE.exec(redactedQuery)?.[1]
+      const rawVars =
+        rec.variables && typeof rec.variables === 'object' && !Array.isArray(rec.variables)
+          ? (redactWireJson(rec.variables, secrets) as Record<string, unknown>)
+          : undefined
       return {
         kind: 'graphql',
         ...(op ? { graphqlOperationName: op } : {}),
@@ -344,7 +395,10 @@ export function buildRedactedBodySkeleton(
   }
 
   // 5) Form URL-encoded / multipart body (field names only, never raw secret values).
-  if (contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data')) {
+  if (
+    contentType.includes('application/x-www-form-urlencoded') ||
+    contentType.includes('multipart/form-data')
+  ) {
     const formFields = parseFormFields(body, contentType)
     return { kind: 'form', formFields }
   }
@@ -356,23 +410,44 @@ export function buildRedactedBodySkeleton(
 function decodeExemplarResponse(frame: CapturedWireFrame): Result<unknown, KovoBoundaryError> {
   if (!frame.rawResponseBody) return err(boundaryError('invalid_envelope', 'empty response body'))
   if (frame.responseMediaType !== 'text/x-component') return parseWireJson(frame.rawResponseBody)
-  const flight = decodeWireResponsePayload(frame.rawResponseBody, frame.responseHeaders, frame.origin)
-  return flight === undefined ? err(boundaryError('invalid_envelope', 'undecodable Flight body')) : ok(flight)
+  const flight = decodeWireResponsePayload(
+    frame.rawResponseBody,
+    frame.responseHeaders,
+    frame.origin,
+  )
+  return flight === undefined
+    ? err(boundaryError('invalid_envelope', 'undecodable Flight body'))
+    : ok(flight)
 }
 
 /**
  * Plane-2 projection of a Plane-1 frame: heuristic-redacted path, protocol + tenant headers, concrete body template,
  * and entity IDs from the JSON or Next.js Flight (`text/x-component`) response.
  */
-export function projectWireExemplar(frame: CapturedWireFrame, secrets: readonly NamedSecret[] = []): WireExemplar {
+export function projectWireExemplar(
+  frame: CapturedWireFrame,
+  secrets: readonly NamedSecret[] = [],
+): WireExemplar {
   const { path, pathTemplate } = sanitizePath(frame.pathAndQuery, secrets)
-  const csrf = frame.csrfHeaderName ? { hasCsrfToken: true, csrfHeaderName: frame.csrfHeaderName } : {}
-  const protocolHeaders: WireProtocolHeaders = { ...extractSafeProtocolHeaders(frame.requestHeaders, secrets), ...csrf }
+  const csrf = frame.csrfHeaderName
+    ? { hasCsrfToken: true, csrfHeaderName: frame.csrfHeaderName }
+    : {}
+  const protocolHeaders: WireProtocolHeaders = {
+    ...extractSafeProtocolHeaders(frame.requestHeaders, secrets),
+    ...csrf,
+  }
   const tenantHeaders = extractTenantContextHeaders(frame.requestHeaders, secrets)
   const requestHeaders = extractReplayHeaders(frame.requestHeaders, secrets)
-  const redactedBodySkeleton = buildRedactedBodySkeleton(frame.rawRequestBody ?? undefined, path, protocolHeaders, secrets)
+  const redactedBodySkeleton = buildRedactedBodySkeleton(
+    frame.rawRequestBody ?? undefined,
+    path,
+    protocolHeaders,
+    secrets,
+  )
   const extractedEntityIds = unwrapOr(
-    mapResult(decodeExemplarResponse(frame), payload => extractDeepEntityIds(payload, { path: pathTemplate, secrets })),
+    mapResult(decodeExemplarResponse(frame), payload =>
+      extractDeepEntityIds(payload, { path: pathTemplate, secrets }),
+    ),
     [],
   )
   return {
@@ -417,8 +492,10 @@ interface WireCatalogStats {
 }
 
 const routeIdentity = (ex: WireExemplar): string => `${ex.origin}|${ex.method}|${ex.pathTemplate}`
-const authIdentity = (ex: WireExemplar): string => `${routeIdentity(ex)}|${ex.personaLabel.toLowerCase()}`
-const statusIdentity = (ex: WireExemplar): string => `${routeIdentity(ex)}|${Math.floor(ex.responseStatus / 100)}`
+const authIdentity = (ex: WireExemplar): string =>
+  `${routeIdentity(ex)}|${ex.personaLabel.toLowerCase()}`
+const statusIdentity = (ex: WireExemplar): string =>
+  `${routeIdentity(ex)}|${Math.floor(ex.responseStatus / 100)}`
 
 function bump(counts: Map<string, number>, key: string, by: number): void {
   counts.set(key, (counts.get(key) ?? 0) + by)
@@ -428,68 +505,158 @@ function bump(counts: Map<string, number>, key: string, by: number): void {
  * Keep-score of `ex` given identity counts over the catalog (`ex` included when stored): richness plus a bonus for
  * each identity (route, route+auth, route+status class) that only `ex` covers.
  */
-function keepScore(ex: WireExemplar, counts: ReadonlyMap<string, number>, selfCounted: boolean): number {
+function keepScore(
+  ex: WireExemplar,
+  counts: ReadonlyMap<string, number>,
+  selfCounted: boolean,
+): number {
   const solo = (key: string): boolean => (counts.get(key) ?? 0) <= (selfCounted ? 1 : 0)
-  return exemplarRichness(ex)
-    + (solo(routeIdentity(ex)) ? DISTINCT_ROUTE_WEIGHT : 0)
-    + (solo(authIdentity(ex)) ? DISTINCT_AUTH_WEIGHT : 0)
-    + (solo(statusIdentity(ex)) ? DISTINCT_STATUS_WEIGHT : 0)
+  return (
+    exemplarRichness(ex) +
+    (solo(routeIdentity(ex)) ? DISTINCT_ROUTE_WEIGHT : 0) +
+    (solo(authIdentity(ex)) ? DISTINCT_AUTH_WEIGHT : 0) +
+    (solo(statusIdentity(ex)) ? DISTINCT_STATUS_WEIGHT : 0)
+  )
 }
 
 export class WireTemplateCatalog {
-  private readonly exemplars = new Map<string, WireExemplar>()
+  /** Single-source-of-truth view: indexes Plane-1 `captureId`s in `this.vault` (zero duplicate wire storage). */
+  private readonly projectedIds = new Map<string, string>()
+  private readonly projectionCache = new WeakMap<CapturedWireFrame, WireExemplar>()
   private readonly maxExemplars: number
   private readonly listeners = new Set<(exemplar: WireExemplar) => void>()
   private readonly runtime: RuntimeEnv
   private readonly scope = new RunScope()
+  private disposedSnapshot: readonly WireExemplar[] | null = null
+  private pendingSecrets: readonly NamedSecret[] = []
+  private lastIndexedResult: WireExemplar | null = null
   private lastRecordedAt: number | null = null
   private evicted = 0
   private rejected = 0
-  /** The run's Plane-1 lossless store; every capture lands here before it is projected. */
+  /** The run's Plane-1 lossless store; every capture lands here and is projected on read. */
   readonly vault: CapturedWireVault
 
-  constructor(opts: { readonly maxExemplars?: number; readonly runtime?: RuntimeEnv; readonly vault?: CapturedWireVault } = {}) {
+  constructor(
+    opts: {
+      readonly maxExemplars?: number
+      readonly runtime?: RuntimeEnv
+      readonly vault?: CapturedWireVault
+    } = {},
+  ) {
     this.maxExemplars = Math.max(16, opts.maxExemplars ?? DEFAULT_MAX_EXEMPLARS)
     this.runtime = opts.runtime ?? defaultRuntimeEnv()
     this.vault = opts.vault ?? new CapturedWireVault({ runtime: this.runtime })
-    // Run teardown drops subscribers (and Plane-1 frames) so run-scoped state never outlives the run.
+    for (const frame of this.vault.listReplayable()) this.indexFrame(frame, [])
+    const unsubscribeVault = this.vault.onRecord(frame => {
+      this.lastIndexedResult = this.indexFrame(frame, this.pendingSecrets)
+    })
+    // Run teardown freezes the redacted Plane-2 view before wiping Plane-1 frames so no raw bodies outlive the run.
     this.scope.defer(() => {
+      this.disposedSnapshot = this.liveExemplars()
+      unsubscribeVault()
+      this.projectedIds.clear()
       this.listeners.clear()
       this.vault.dispose()
     })
   }
 
+  private project(frame: CapturedWireFrame, secrets: readonly NamedSecret[] = []): WireExemplar {
+    const cached = secrets.length === 0 ? this.projectionCache.get(frame) : undefined
+    if (cached) return cached
+    const ex = projectWireExemplar(frame, secrets)
+    this.projectionCache.set(frame, ex)
+    return ex
+  }
+
+  private liveExemplars(): WireExemplar[] {
+    if (this.disposedSnapshot) return [...this.disposedSnapshot]
+    const out: WireExemplar[] = []
+    for (const [key, captureId] of this.projectedIds) {
+      const frame = this.vault.getById(captureId)
+      if (!frame) {
+        this.projectedIds.delete(key)
+        continue
+      }
+      out.push(this.project(frame))
+    }
+    return out
+  }
+
+  private indexFrame(
+    frame: CapturedWireFrame,
+    secrets: readonly NamedSecret[],
+  ): WireExemplar | null {
+    const exemplar = this.project(frame, secrets)
+    const key = [exemplar.personaLabel.toLowerCase(), exemplar.origin, exemplar.operationKey].join(
+      '|',
+    )
+    const prevId = this.projectedIds.get(key)
+    const prevFrame = prevId ? this.vault.getById(prevId) : undefined
+    if (prevFrame) {
+      const prev = this.project(prevFrame)
+      if (exemplarRichness(exemplar) > exemplarRichness(prev)) {
+        this.projectedIds.set(key, frame.captureId)
+        this.lastRecordedAt = this.runtime.now()
+        for (const fn of this.listeners) fn(exemplar)
+        return exemplar
+      }
+      return prev
+    }
+    if (this.projectedIds.size >= this.maxExemplars && !this.makeRoomFor(exemplar)) return null
+    this.projectedIds.set(key, frame.captureId)
+    this.lastRecordedAt = this.runtime.now()
+    for (const fn of this.listeners) fn(exemplar)
+    return exemplar
+  }
+
   get size(): number {
-    return this.exemplars.size
+    return this.liveExemplars().length
   }
 
   /** Structured capacity telemetry (size, ceiling, evictions, rejections). */
   stats(): WireCatalogStats {
-    return { size: this.exemplars.size, maxExemplars: this.maxExemplars, evicted: this.evicted, rejected: this.rejected }
+    return {
+      size: this.size,
+      maxExemplars: this.maxExemplars,
+      evicted: this.evicted,
+      rejected: this.rejected,
+    }
   }
 
   /**
-   * Richness-based eviction at the memory guard: displace the stored exemplar with the lowest keep-score (oldest on
-   * ties) when the newcomer scores strictly higher; otherwise refuse the newcomer. Both outcomes are counted.
+   * Richness-based eviction on the Plane-2 view: displace the indexed captureId with the lowest keep-score
+   * (oldest on ties) when the newcomer scores strictly higher; otherwise refuse the newcomer.
    */
   private makeRoomFor(candidate: WireExemplar): boolean {
+    const entries: Array<readonly [string, WireExemplar]> = []
     const counts = new Map<string, number>()
-    for (const ex of this.exemplars.values()) {
+    for (const [key, captureId] of this.projectedIds) {
+      const frame = this.vault.getById(captureId)
+      if (!frame) {
+        this.projectedIds.delete(key)
+        continue
+      }
+      const ex = this.project(frame)
+      entries.push([key, ex])
       bump(counts, routeIdentity(ex), 1)
       bump(counts, authIdentity(ex), 1)
       bump(counts, statusIdentity(ex), 1)
     }
+    if (entries.length < this.maxExemplars) return true
     let victimKey: string | undefined
     let victimScore = Number.POSITIVE_INFINITY
-    for (const [key, ex] of this.exemplars) {
+    for (const [key, ex] of entries) {
       const score = keepScore(ex, counts, true)
-      if (score < victimScore) { victimScore = score; victimKey = key }
+      if (score < victimScore) {
+        victimScore = score
+        victimKey = key
+      }
     }
     if (victimKey === undefined || keepScore(candidate, counts, false) <= victimScore) {
       this.rejected += 1
       return false
     }
-    this.exemplars.delete(victimKey)
+    this.projectedIds.delete(victimKey)
     this.evicted += 1
     return true
   }
@@ -512,38 +679,38 @@ export class WireTemplateCatalog {
   onRecord(listener: (exemplar: WireExemplar) => void): () => void {
     if (this.scope.disposed) return () => {}
     this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
+    return () => {
+      this.listeners.delete(listener)
+    }
   }
 
+  /** Delegates capture directly to the Plane-1 `CapturedWireVault`; the Plane-2 view updates via subscription. */
   record(input: WireExemplarCaptureInput): WireExemplar | null {
     if (this.scope.disposed) return null
-    const frame = this.vault.record(input)
-    if (!frame) return null
-    const exemplar = projectWireExemplar(frame, input.secrets ?? [])
-    const { personaLabel, origin, operationKey } = exemplar
-    const key = [personaLabel.toLowerCase(), origin, operationKey].join('|')
-    const prev = this.exemplars.get(key)
-    if (prev) {
-      if (exemplarRichness(exemplar) > exemplarRichness(prev)) {
-        this.exemplars.set(key, exemplar)
-        this.lastRecordedAt = this.runtime.now()
-        for (const fn of this.listeners) fn(exemplar)
-      }
-      return this.exemplars.get(key)!
+    this.pendingSecrets = input.secrets ?? []
+    this.lastIndexedResult = null
+    try {
+      const frame = this.vault.record(input)
+      return frame ? this.lastIndexedResult : null
+    } finally {
+      this.pendingSecrets = []
+      this.lastIndexedResult = null
     }
-    if (this.exemplars.size >= this.maxExemplars && !this.makeRoomFor(exemplar)) return null
-    this.exemplars.set(key, exemplar)
-    this.lastRecordedAt = this.runtime.now()
-    for (const fn of this.listeners) fn(exemplar)
-    return exemplar
   }
 
-  list(filter: { readonly origin?: string; readonly method?: string; readonly personaLabel?: string; readonly limit?: number } = {}): WireExemplar[] {
+  list(
+    filter: {
+      readonly origin?: string
+      readonly method?: string
+      readonly personaLabel?: string
+      readonly limit?: number
+    } = {},
+  ): WireExemplar[] {
     const o = filter.origin?.trim().toLowerCase()
     const m = filter.method?.trim().toUpperCase()
     const p = filter.personaLabel?.trim().toLowerCase()
     const out: WireExemplar[] = []
-    for (const ex of this.exemplars.values()) {
+    for (const ex of this.liveExemplars()) {
       if (o && ex.origin !== o) continue
       if (m && ex.method !== m) continue
       if (p && ex.personaLabel.toLowerCase() !== p) continue
@@ -554,20 +721,22 @@ export class WireTemplateCatalog {
 
   /** Return top working wire exemplars ranked by protocol richness + 2xx success for prompt views. */
   topTemplates(limit = 10, allowedOrigins?: readonly string[]): WireExemplar[] {
-    const allow = allowedOrigins && allowedOrigins.length > 0
-      ? new Set(allowedOrigins.map(o => o.trim().toLowerCase()))
-      : null
-    const candidates = [...this.exemplars.values()].filter(ex => !allow || allow.has(ex.origin))
-    candidates.sort((a, b) =>
-      exemplarRichness(b) - exemplarRichness(a)
-      || a.origin.localeCompare(b.origin)
-      || a.pathTemplate.localeCompare(b.pathTemplate),
+    const allow =
+      allowedOrigins && allowedOrigins.length > 0
+        ? new Set(allowedOrigins.map(o => o.trim().toLowerCase()))
+        : null
+    const candidates = this.liveExemplars().filter(ex => !allow || allow.has(ex.origin))
+    candidates.sort(
+      (a, b) =>
+        exemplarRichness(b) - exemplarRichness(a) ||
+        a.origin.localeCompare(b.origin) ||
+        a.pathTemplate.localeCompare(b.pathTemplate),
     )
     return candidates.slice(0, Math.max(1, limit))
   }
 
   snapshot(): WireExemplar[] {
-    return [...this.exemplars.values()].map(ex => ({
+    return this.liveExemplars().map(ex => ({
       ...ex,
       protocolHeaders: { ...ex.protocolHeaders },
       ...(ex.tenantHeaders ? { tenantHeaders: { ...ex.tenantHeaders } } : {}),
@@ -584,10 +753,13 @@ function releaseRunWireCatalog(runId: string): void {
   const catalog = runWireCatalogs.get(runId)
   runWireCatalogs.delete(runId)
   if (!catalog) return
-  void tryResultAsync(() => catalog.dispose(), cause => boundaryError('internal_error', 'wire catalog disposal failed', { cause }))
-    .then(result => {
-      if (isErr(result)) console.warn(`[v9-wire-template-catalog] run ${runId}: ${result.error.message}`)
-    })
+  void tryResultAsync(
+    () => catalog.dispose(),
+    cause => boundaryError('internal_error', 'wire catalog disposal failed', { cause }),
+  ).then(result => {
+    if (isErr(result))
+      console.warn(`[v9-wire-template-catalog] run ${runId}: ${result.error.message}`)
+  })
 }
 
 registerRunDisposer('v9-wire-template-catalog', releaseRunWireCatalog)
@@ -597,7 +769,9 @@ export function registerRunWireCatalog(runId: string, catalog: WireTemplateCatal
   if (key) runWireCatalogs.set(key, catalog)
 }
 
-export function getRunWireCatalog(runId: string | null | undefined): WireTemplateCatalog | undefined {
+export function getRunWireCatalog(
+  runId: string | null | undefined,
+): WireTemplateCatalog | undefined {
   const key = runId?.trim()
   return key ? runWireCatalogs.get(key) : undefined
 }

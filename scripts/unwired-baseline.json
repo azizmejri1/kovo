@@ -204,6 +204,7 @@
     "src/server/tier3-approval.ts::registerBatchStateChangeGrants",
     "src/server/unified-diff.ts::validateUnifiedDiff",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
+    "src/server/verify/adjudicator/transcript-adjudicator.ts::executeExperimentPlan",
     "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",
     "src/server/verify/floor/floor-recipes.ts::FLOOR_RECIPE_IDS",
     "src/server/verify/floor/floor-recipes.ts::browserSinkEnvelopeFromSteps",
@@ -699,6 +700,12 @@
       "owner": "tierb-trim-det-engine",
       "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
       "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/verify/adjudicator/transcript-adjudicator.ts::executeExperimentPlan",
+      "owner": "c25-w1a-verify-finding-factory",
+      "ticket": "C25-W1A-DELETE-EXECUTE-EXPERIMENT-PLAN",
+      "expires": "2026-12-19"
     },
     {
       "key": "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",

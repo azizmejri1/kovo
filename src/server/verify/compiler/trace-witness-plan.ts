@@ -22,7 +22,13 @@ import {
   type BaselineReadPlan,
   type HopCredentialBinding,
   type SecondaryFkWriteModePlan,
+  type TenantEntityRef,
 } from './trace-witness-modes.ts'
+import {
+  resolveFactorySeed,
+  type FactorySeedPlan,
+  type WitnessEntityFactoryPort,
+} from './trace-witness-factory-seed.ts'
 
 export { CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
@@ -132,7 +138,10 @@ export interface ReplayTraceInput {
   readonly observedTenantHeaders?: readonly string[]
   readonly personaLedger?: {
     listTenantHeaders(): readonly { headerName: string; value: string; tenant: string }[]
+    list?(): readonly TenantEntityRef[]
   } | null
+  /** Run entity factory: auto-seeds a fresh victim entity per round when no victim write is recorded. */
+  readonly entityFactory?: WitnessEntityFactoryPort | null
   readonly entitySlot?: string
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly transport: LiveChoreographTransport
@@ -162,6 +171,7 @@ export interface TracePlan {
   readonly hopCredentialBindings: readonly HopCredentialBinding[]
   readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
   readonly anchor: TraceStep | null
+  readonly factorySeed: FactorySeedPlan | null
 }
 
 export const fail = (
@@ -704,6 +714,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       hasSetupFreeRbac,
       allowedTenantHeaders: allow ?? new Set(),
       tenantHeadersByTenant,
+      tenantEntities: input.personaLedger?.list?.() ?? [],
       templateOf: f => templateOf(f, allow),
     },
     hopCreds,
@@ -729,6 +740,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     hopCredentialBindings: hopCreds,
     seedSlots: new Map(),
     anchor: null,
+    factorySeed: null,
     ...extra,
   })
   const anchorBase = decision.secondaryFk?.victimBaseline ?? decision.baselineRead?.victimBaseline
@@ -745,6 +757,14 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   if (decision.witnessMode === 'rbac_setup_free' && priv)
     return mkPlan(priv, { readback: pickReadback(input, steps, terminal, [], priv, allow) })
+  const seed =
+    !victim && input.entityFactory ? resolveFactorySeed(input.personas, terminal, hops) : null
+  if (seed) {
+    const victimPersona = seed.victimPersona
+    const readback = pickReadback(input, steps, terminal, [], victimPersona, allow)
+    const anonKeeps = anonKeepsMutation(input, terminal, victimPersona)
+    return mkPlan(victimPersona, { factorySeed: seed, readback, anonKeepsMutation: anonKeeps })
+  }
   if (!victim) {
     const msg =
       'no victim-persona write before the terminal (cited or in the session log) emits an id the terminal carries, and no same-tenant privileged persona is available for an RBAC control'

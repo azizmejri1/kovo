@@ -10,8 +10,10 @@ import {
   PHASE0_ORIGIN_DOWN_STATUSES,
   isHtmlLikeResponse,
 } from '../origin-runtime.ts'
-import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
+import type { Phase0OriginCtx, Phase0RequestLane, Phase0RunCtx } from '../context.ts'
 import { enqueuePrioritizedJsChunk } from '../../../nextjs-server-actions.ts'
+import { noteRouteParamBody } from '../../../next-route-param-bodies.ts'
+import { RESOURCE_STATIC_ASSET_RE } from '../../../../resource-harvest.ts'
 import { extractAssetReferences, normalizeDiscoveryTemplate } from '../js-harvest.ts'
 import {
   bodyStructuralSignature,
@@ -21,6 +23,9 @@ import {
 import type { EdgeProtectedOriginRecord } from '../types.ts'
 import { buildSoft404ProbePaths } from '../../../../boundary/browser/scoped-browser.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
+
+const isStaticAssetExchange = (pathAndQuery: string): boolean =>
+  pathAndQuery.startsWith('/_next/static/') || RESOURCE_STATIC_ASSET_RE.test(pathAndQuery)
 
 export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
   const { classifyEdgeProtectionWallResponse } = run.host
@@ -58,11 +63,14 @@ export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): voi
       /** Navigation seeds may use a small bounded overflow lane so earlier discovery probes
        *  cannot starve link-only HTML routes. */
       exceedCap?: boolean
+      /** Dedicated stage lane: its own request ceiling replaces the per-origin cap (still counted in `originUsed`). */
+      lane?: Phase0RequestLane
     },
   ): Promise<BrokerExchangeResult | null> => {
     if (oc.originHalted || signal.aborted) return null
     const effectiveCap = opts?.exceedCap ? perOriginCap + navOverflow : perOriginCap
-    if (oc.originUsed >= effectiveCap) return null
+    if (opts?.lane ? opts.lane.used >= opts.lane.ceiling : oc.originUsed >= effectiveCap)
+      return null
     if (run.requestsUsed >= prepassCeiling) {
       run.prepassBlocked += 1
       return null
@@ -77,6 +85,7 @@ export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): voi
     const dedupeKey = `${method} ${persona ?? ''} ${pathAndQuery}`
     if (probedPaths.has(dedupeKey)) return null
     probedPaths.add(dedupeKey)
+    if (opts?.lane) opts.lane.used += 1
     oc.originUsed += 1
     run.requestsUsed += 1
     try {
@@ -134,6 +143,15 @@ export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): voi
         }
       }
       noteDiscoveryResponse(ex)
+      // Structural App Router `[param]` candidates (RSC flight / JSON / href ids) for post-harvest page seeding.
+      // Static bundles / sourcemaps (`.js.map` is served as JSON) carry i18n dictionaries, never session ids.
+      if (
+        ex.status >= 200 &&
+        ex.status < 300 &&
+        /html|json|x-component/i.test(ex.mediaType) &&
+        !isStaticAssetExchange(ex.finalPathAndQuery ?? ex.pathAndQuery)
+      )
+        noteRouteParamBody(oc, ex.body)
       params.onExchange?.(ex)
       // Cross-persona object-ID harvesting runs for Phase-0 HTTP (authenticated and unauth alike).
       storage.trackExchangeResources({

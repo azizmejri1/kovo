@@ -437,6 +437,13 @@ export const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 export const SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX = 24
 
 /**
+ * Streaming Code Auditor OOM ceiling: distinct (deduped) Exploit Blueprint units one run's `SwarmBlackboard` admits.
+ * Never silent: an overflow blueprint is refused with a structured `BLUEPRINT_CEILING` tool error, counted under the
+ * board's `truncated.blueprints`, and reported on the `v9.option7.completed` event.
+ */
+export const SWARM_MAX_BLUEPRINT_UNITS = 1_000
+
+/**
  * Swarm work-unit sharding: a multiplexed protocol family module (GraphQL family, tRPC router, one page's Server
  * Actions) with more operations than this splits into op-domain chunk units, and post-param resource sharding keeps
  * at most `SWARM_MAX_RESOURCE_SHARD_DEPTH` child-resource families past the mount. Never silent: every op lands in
@@ -558,6 +565,15 @@ export const DISCOVERY_PARSE_CEILINGS = {
 // functions per entrypoint (bounds the per-entry AST walk), KV-cached briefing chars, declared OpenAPI operations.
 export const NEXT_ACTIONS_PER_CHUNK_MAX = 500
 export const NEXT_ACTIONS_PER_ORIGIN_MAX = 2_000
+/** Post-harvest App Router page lane: its own per-origin request ceiling (pages + their chunks), scaled by distinct page
+ * templates and bounded by a finite DoS ceiling; plus the per-origin structural route-param candidate index bounds. */
+export const NEXT_POST_HARVEST_PAGE_LANE = {
+  baseRequests: 16, requestsPerPageTemplate: 6, hardCeilingRequests: 640, paramCandidatesPerOrigin: 1_024, paramScanBodyBytes: 1_048_576,
+} as const
+export const resolveNextPostHarvestPageLaneRequests = (pageTemplates: number): number => {
+  const lane = NEXT_POST_HARVEST_PAGE_LANE
+  return Math.min(lane.hardCeilingRequests, lane.baseRequests + lane.requestsPerPageTemplate * Math.max(0, Math.floor(pageTemplates) || 0))
+}
 export const MAX_SINK_CALL_DEPTH = 3
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
@@ -622,9 +638,6 @@ export const PREPASS_REQUEST_CEILING_STOP_REASON = 'prepass_request_ceiling'
  */
 export const MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS = { floor: 4, perBoundSlot: 1, ceiling: 32 } as const
 
-/** Reason-suffix marking a speculative (no ledger entity match) matrix-sweep fallback slot. */
-export const MATRIX_SWEEP_UNBOUND_FALLBACK_TAG = '[unbound]'
-
 export function resolveMatrixSweepUnboundFallbackCap(boundSlots: number): number {
   const d = MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS, bound = Number.isFinite(boundSlots) ? Math.max(0, Math.floor(boundSlots)) : 0
   return Math.min(d.ceiling, Math.max(d.floor, bound * d.perBoundSlot))
@@ -660,25 +673,6 @@ export const AUTORIZE_HARVEST_NAV_BUDGET = {
   bootstrapPages: 8,
   maxDepth: 3,
 } as const
-
-/**
- * Scaled tenant-header swap slot budget (`matrix-sweep-tenant-headers.ts`): scales with candidate routes above the
- * `floor` up to a finite `hardMax` DoS ceiling, replacing the legacy unscaled micro-cap.
- */
-export const TENANT_HEADER_SWAP_SLOT_BUDGET = {
-  floor: 12,
-  perRoute: 1,
-  hardMax: 64,
-} as const
-
-export function resolveTenantHeaderSwapSlotBudget(candidateRoutes: number, explicit?: number): number {
-  const d = TENANT_HEADER_SWAP_SLOT_BUDGET
-  if (explicit !== undefined && Number.isFinite(explicit)) {
-    return Math.max(0, Math.min(d.hardMax, Math.floor(explicit)))
-  }
-  const routes = Number.isFinite(candidateRoutes) ? Math.max(0, Math.floor(candidateRoutes)) : 0
-  return Math.min(d.hardMax, Math.max(d.floor, routes * d.perRoute))
-}
 
 // ---- Table bindings for the resolver sub-modules (`src/server/core/budgets/run-safety-budgets-*.ts`) ----
 

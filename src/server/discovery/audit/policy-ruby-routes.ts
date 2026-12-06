@@ -629,7 +629,7 @@ interface EvalCtx {
 function modelOf(x: string, ctx: EvalCtx, def?: RubyDef, arg?: string): string | undefined {
   const e = x.trim()
   if (/^(?:::)?[A-Z][\w:]*$/.test(e)) return e.split('::').pop()
-  const ivar = /^@(\w+)$/.exec(e)
+  const ivar = /^[@:](\w+)$/.exec(e) // `@team` record or `:report` headless-policy symbol
   if (ivar) return camelize(ivar[1]!)
   if (/^\w+$/.test(e) && def?.params.includes(e)) return arg ? modelOf(arg, ctx) : ctx.ctrlModel
   return /controller_name\b/.test(e) ? ctx.ctrlModel : undefined

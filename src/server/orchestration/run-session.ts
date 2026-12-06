@@ -39,13 +39,21 @@ import {
   type V9LiveMetrics,
   type V9PriorQuarantine,
 } from '../engine/live-adapters.ts'
+import { normalizeHttpMethod } from '../engine/live-bootstrap.ts'
+import type { WorldSetupTransport } from '../engine/engine-types.ts'
+import type { RunEntityFactory, StaticCreateRecipe } from '../engine/entity-factory.ts'
+import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
+import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
 import {
   createV9CoverageLedger,
   markV9InvestigationPhase,
   seedV9BreakerFromPriorQuarantine,
   v9EdgeProtectedOrigins,
 } from '../engine/live-seam-helpers.ts'
-import { hydratePersonaLedgerFromStorage } from '../engine/persona-object-ledger.ts'
+import {
+  hydratePersonaLedgerFromStorage,
+  type PersonaObjectLedger,
+} from '../engine/persona-object-ledger.ts'
 import type { AutorizeAnomalyDossier } from '../engine/autorize-confirm.ts'
 import { loadRuntimeServerActionsFromStorage } from '../engine/probing-helpers.ts'
 import { closeRunSession } from './run-session-close.ts'
@@ -82,6 +90,7 @@ interface RunSessionDigest {
   readonly secrets: number
   readonly findingSinkBound: boolean
   readonly exchangeRecorder: boolean
+  readonly entityFactoryBound: boolean
 }
 
 export interface RunSession extends LiveRunSession {
@@ -217,9 +226,8 @@ export function openRunSession(
   for (const frame of graph.capturedWireVault.listReplayable()) {
     personaLedger.ingestCapturedFrame(frame, secrets)
   }
-  const unsubscribeVault = graph.capturedWireVault.onRecord(frame => {
-    personaLedger.ingestCapturedFrame(frame, secrets)
-  })
+  const emitTenantHeaders = createTenantHeaderEmitter(graph, run.id, assignment.id, personaLedger)
+  emitTenantHeaders()
   const autorizeDossiers: AutorizeAnomalyDossier[] = []
   const coverage = createV9CoverageLedger(graph, run, assignment.id)
   const findingSink = graph.findingSink.bind({
@@ -249,6 +257,27 @@ export function openRunSession(
     livePaths: routes.map(r => r.pathTemplate),
     runtimeServerActions,
   })
+  const primaryOrigin = approvedOrigins[0] ?? primaryAsset?.origin ?? 'http://127.0.0.1'
+  const entityFactory: RunEntityFactory = graph.canaryRegistry.createFactory({
+    ledger: personaLedger,
+    catalog: wireCatalog,
+    transport: createSessionSetupTransport(graph, run.id, assignment.id, grant, secrets, metrics),
+    allowedOrigins: approvedOrigins,
+  })
+  const mutationTemplatesView = {
+    listTemplates: () => graph.capturedWireVault.listTemplates().filter(f => f.isMutation),
+  }
+  entityFactory.learnFromVault(
+    mutationTemplatesView,
+    staticCreateRecipesFromSurface(statics, primaryOrigin),
+  )
+  const unsubscribeVault = graph.capturedWireVault.onRecord(frame => {
+    const ingested = personaLedger.ingestCapturedFrame(frame, secrets)
+    if (ingested.headersAdded > 0) emitTenantHeaders()
+    if (frame.isMutation && frame.status >= 200 && frame.status < 400) {
+      entityFactory.learnFromVault(mutationTemplatesView)
+    }
+  })
   // C19 W1 (C19-E1): ONE silent review-lead escrow per session, identical for both turn sources (the sink's confirm
   // hook above only fires once the session is open).
   const reviewLeadEscrow = createRunSessionLeadEscrow(graph, run, routes.length)
@@ -274,11 +303,12 @@ export function openRunSession(
     grant,
     personaLedger,
     wireCatalog,
+    entityFactory,
     coverage,
     findingSink,
     approvedOrigins,
     approvedCandidateOrigins,
-    primaryOrigin: approvedOrigins[0] ?? primaryAsset?.origin ?? 'http://127.0.0.1',
+    primaryOrigin,
     edgeProtectedOrigins: v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins),
     routes,
     repoDir,
@@ -341,6 +371,152 @@ function digestSession(session: RunSession): RunSessionDigest {
     secrets: session.secrets.length,
     findingSinkBound: session.graph.findingSink.bound === session.findingSink,
     exchangeRecorder: typeof session.graph.exchangeRecorder.record === 'function',
+    entityFactoryBound: typeof session.entityFactory.mintAndBind === 'function',
+  }
+}
+
+const STATIC_PARAM_RE = /(?::[A-Za-z_]|\[|\{)/
+
+/** Broker-backed setup transport for `RunSession.entityFactory` (routes through host breaker + exchange recorder). */
+function createSessionSetupTransport(
+  graph: LiveRunGraph,
+  runId: string,
+  assignmentId: string,
+  grant: LiveRunSession['grant'],
+  secrets: readonly NamedSecret[],
+  metrics: V9LiveMetrics,
+): WorldSetupTransport {
+  const breaker = graph.originBudgetBreaker
+  const hooks = {
+    aborted: () => graph.signal.aborted,
+    emitQuarantined: (msg: string, detail: Record<string, string | number>) => {
+      try {
+        graph.storage.event(runId, 'host.quarantined', msg, { assignmentId, ...detail })
+      } catch {
+        /* ignore if closed */
+      }
+    },
+  }
+  return async req => {
+    const method = normalizeHttpMethod(req.method)
+    const res = await sendThroughHostBreaker(breaker, req.origin, hooks, () =>
+      graph.broker.executeHttp(
+        {
+          origin: req.origin,
+          method,
+          pathAndQuery: req.path,
+          headers: { ...req.headers },
+          ...(req.body !== undefined ? { body: req.body } : {}),
+          persona: req.principalId,
+          sessionGroupRole: req.arm === 'control' ? 'control' : 'setup',
+          csrfBind: method !== 'GET' && method !== 'HEAD',
+          followRedirects: req.followRedirects ?? false,
+          assignmentId,
+          timeoutMs: breaker.requestTimeoutMs,
+          secrets,
+        },
+        grant,
+        graph.signal,
+      ),
+    )
+    metrics.probesSent += 1
+    const saved = graph.exchangeRecorder.record({
+      assignmentId,
+      exchange: res,
+      secrets,
+      requestedPersona: req.principalId,
+    })
+    return {
+      status: res.status,
+      exchangeId: saved.id,
+      headers: res.respHeaders ?? {},
+      bodyText: stripNamedSecrets(res.body ?? '', secrets),
+    }
+  }
+}
+
+/** Structural static create recipes from `SessionStaticSurface` (HTTP POST + paired Next.js Server Actions). */
+function staticCreateRecipesFromSurface(
+  surface: SessionStaticSurface,
+  primaryOrigin: string,
+): StaticCreateRecipe[] {
+  const origin = primaryOrigin.trim().toLowerCase()
+  if (!origin.startsWith('http://') && !origin.startsWith('https://')) return []
+  const out: StaticCreateRecipe[] = []
+  const seen = new Set<string>()
+  for (const rec of surface.routeIr) {
+    if (rec.protocol !== 'http' || rec.method.toUpperCase() !== 'POST') continue
+    const path = rec.pathTemplate.split('?')[0]?.trim() ?? ''
+    if (!path.startsWith('/') || STATIC_PARAM_RE.test(path)) continue
+    const bodySlots = rec.paramSlots.filter(s => s.location === 'body')
+    if (bodySlots.length === 0) continue
+    const key = `POST ${path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const payload = Object.fromEntries(bodySlots.map(s => [s.name, 'kovo']))
+    out.push({
+      origin,
+      method: 'POST',
+      path,
+      body: JSON.stringify(payload),
+      contentType: 'application/json',
+    })
+  }
+  for (const live of surface.serverActions.live) {
+    const actionId = live.action.actionId?.trim()
+    if (!actionId || !live.source) continue
+    const irRec = surface.routeIr.find(
+      r =>
+        r.protocol === 'server_action' &&
+        r.sourceFile === live.source!.file &&
+        r.line === live.source!.line,
+    )
+    const bodySlots = (irRec?.paramSlots ?? []).filter(s => s.location === 'body')
+    if (bodySlots.length === 0) continue
+    const page = (live.action.pageRoute ?? live.action.pagePath ?? '/').trim() || '/'
+    const key = `POST ${page}#next-action:${actionId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const payload = Object.fromEntries(bodySlots.map(s => [s.name, 'kovo']))
+    out.push({
+      origin: live.action.origin?.trim().toLowerCase() || origin,
+      method: 'POST',
+      path: page,
+      body: JSON.stringify([payload]),
+      contentType: 'text/plain;charset=UTF-8',
+      protocolHeaders: { 'next-action': actionId },
+    })
+  }
+  return out
+}
+
+/** Emit secret-free `autorize.ledger.tenant_headers_hydrated` whenever observed tenant headers grow above 0. */
+function createTenantHeaderEmitter(
+  graph: LiveRunGraph,
+  runId: string,
+  assignmentId: string,
+  personaLedger: PersonaObjectLedger,
+): () => void {
+  let emittedCount = 0
+  return () => {
+    const headers = personaLedger.listTenantHeaders()
+    if (headers.length <= emittedCount) return
+    emittedCount = headers.length
+    try {
+      graph.storage.event(
+        runId,
+        'autorize.ledger.tenant_headers_hydrated',
+        `Hydrated ${headers.length} tenant-context header(s) into PersonaObjectLedger.`,
+        {
+          assignmentId,
+          observed: headers.length,
+          count: headers.length,
+          headerNames: [...new Set(headers.map(h => h.headerName))].sort(),
+        },
+      )
+    } catch {
+      /* ignore if closed */
+    }
   }
 }
 

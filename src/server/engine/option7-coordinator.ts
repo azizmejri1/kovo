@@ -51,6 +51,7 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
+import { CODE_AUDITOR_TOOL_NAMES, type CodeAuditorTurnDriver } from './code-auditor-worker.ts'
 import { guardPersonasFromPrincipals } from './swarm-unverified-guard.ts'
 import {
   defaultSwarmContextBudget,
@@ -193,6 +194,8 @@ class SwarmEngineSession implements Option7ToolContext {
   }
   private readonly toolCounts = initialToolCounts()
   private readonly activeToolNames: readonly string[]
+  /** A white-box repository root is attached (source tools on): the streaming Code Auditor runs beside the swarm. */
+  private readonly whiteBox: boolean
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly mintedValues = new Set<string>()
   private readonly exchangeIds = new Set<string>()
@@ -217,6 +220,7 @@ class SwarmEngineSession implements Option7ToolContext {
     this.toolResultBytes = this.contextBudget.toolResultBytes
     this.scriptRunExchanges = deps.scriptRunExchanges ?? new Map()
     const source = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
+    this.whiteBox = source
     const oracle = deps.oracleHandlers
     this.activeToolNames = investigatorToolNames({
       source,
@@ -320,15 +324,17 @@ class SwarmEngineSession implements Option7ToolContext {
         score: 100,
       }
 
-      const driver: SwarmWorkerTurnDriver = async req => {
+      // One driver adapter per tool surface: hunters on the tactical pool; the read-only Code Auditor on the reasoning
+      // pool (the live driver falls back to the tactical pool when no reasoning profile is configured).
+      const turnDriverFor = (role: 'tactical' | 'reasoning', toolNames: readonly string[]): CodeAuditorTurnDriver => async req => {
         const messages: ContextMessage[] = [{ role: 'system', content: req.system }, ...req.messages]
         const actions = await this.deps.turnDriver({
           asset: swarmAsset,
           branchId: req.workerId,
           turn: req.turn,
           messages,
-          toolNames: this.activeToolNames,
-          role: 'tactical',
+          toolNames,
+          role,
           ...(req.signal ? { signal: req.signal } : {}),
         })
         // A deadline / abort / budget stop is never an idle model turn: surface it so the swarm stops pumping.
@@ -345,6 +351,7 @@ class SwarmEngineSession implements Option7ToolContext {
           ...(out?.thinking ? { thinking: out.thinking } : {}),
         }
       }
+      const driver: SwarmWorkerTurnDriver = turnDriverFor('tactical', this.activeToolNames)
 
       const executeTool = async (
         workerId: string,
@@ -424,6 +431,7 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
+        codeAuditor: this.whiteBox ? { driver: turnDriverFor('reasoning', CODE_AUDITOR_TOOL_NAMES) } : null,
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,

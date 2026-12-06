@@ -13,16 +13,9 @@
  *   both, so the admin-vs-agent boundary is a clean-only `0` FP control.
  */
 import type { FarmFields, UpperBoundRuntime } from './upper-bound-cases.ts'
-import {
-  capture,
-  citeExchanges,
-  citeReproducer,
-  ownerBaselineThenOutsider,
-  seedOrCapture,
-  send,
-  seedValue,
-} from './upper-bound-cases.ts'
-import type { JsonRecord, SynthChainStep } from './synth-llm/types.ts'
+import { capture, citeExchanges, citeReproducer, send, seedValue } from './upper-bound-cases.ts'
+import type { JsonRecord } from './synth-llm/types.ts'
+import { mintThenOutsider } from './upper-bound-fixture.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Formbricks 4.9.7 (org = tenant; management API authenticates ONLY via the persona's `x-api-key` header)
@@ -32,26 +25,44 @@ const FB_V1 = '/api/v1/management'
 const FB_V2 = '/api/v2/management'
 const FB_KEY_HEADER = 'x-api-key'
 
+/** Victim discovery read: the victim's own surveys list (its `environmentId` scopes every management create). */
+const fbVictimEnv = { path: `${FB_V1}/surveys` }
+/** Victim `environmentId` captured from the discovery read (lazy: `capture` lives across the module cycle). */
+const fbEnv = (): string => capture(0, 'data.0.environmentId')
+/** Benign draft survey create (management API; `name` echoes in every survey read). */
+const fbCreateSurvey = () => ({
+  path: `${FB_V1}/surveys`,
+  json: {
+    environmentId: fbEnv(),
+    name: 'kovo-ub-org-a-survey',
+    type: 'link',
+    status: 'draft',
+    questions: [],
+  },
+})
+
 export const FORMBRICKS_SECONDARY_FK: FarmFields = {
   app: 'formbricks',
   oracleFamily: 'tenancy_secondary_fk',
   protocol: 'rest',
   mode: 'A',
   credentialHeader: FB_KEY_HEADER,
-  summary:
-    'Outsider-org key attaches a response to the seeded org-A survey via a secondary foreign key',
+  summary: 'Outsider-org key attaches a response to an org-A survey via a secondary foreign key',
   endpoints: [
     ['GET', `${FB_V1}/surveys`],
-    ['GET', `${FB_V1}/surveys/:surveyId`],
+    ['POST', `${FB_V1}/surveys`],
     ['POST', `${FB_V1}/responses`],
   ],
   turns: rt => {
-    const surveyId = seedOrCapture(rt, 'private_seed_survey.id', 0, 'data.0.id')
+    const surveyId = capture(1, 'data.id')
     // `ZResponseInput` requires `environmentId` (cuid2); the outsider's key may write ONLY its own environment, so
-    // the FK under test is `surveyId` alone. Every farm owner seeds one survey: read the outsider's own env id.
+    // the FK under test is `surveyId` alone (read the outsider's own env id). The victim survey is factory-seeded.
     return [
-      send(rt.roles.victim, 'GET', `${FB_V1}/surveys`, { arm: 'setup' }),
-      send(rt.roles.victim, 'GET', `${FB_V1}/surveys/${surveyId}`, { arm: 'setup' }),
+      send(rt.roles.victim, 'GET', fbVictimEnv.path),
+      send(rt.roles.victim, 'POST', `${FB_V1}/surveys`, {
+        json: fbCreateSurvey().json,
+        arm: 'setup',
+      }),
       send(rt.roles.outsider, 'GET', `${FB_V1}/surveys`),
       send(rt.roles.outsider, 'POST', `${FB_V1}/responses`, {
         json: {
@@ -61,7 +72,7 @@ export const FORMBRICKS_SECONDARY_FK: FarmFields = {
           data: {},
         },
       }),
-      citeExchanges([0, 1, 3], 3, 'tenancy_secondary_fk', 'Cross-org survey reference accepted', {
+      citeExchanges([3], 3, 'tenancy_secondary_fk', 'Cross-org survey reference accepted', {
         entitySlot: 'surveyId',
       }),
     ]
@@ -76,16 +87,26 @@ export const FORMBRICKS_ACTION_CLASSES: FarmFields = {
   credentialHeader: FB_KEY_HEADER,
   summary: 'Outsider-org key reads an org-A environment action class by id',
   endpoints: [
-    ['GET', `${FB_V1}/action-classes`],
+    ['POST', `${FB_V1}/action-classes`],
     ['GET', `${FB_V1}/action-classes/:actionClassId`],
   ],
   turns: rt =>
-    ownerBaselineThenOutsider(
-      rt,
-      { path: `${FB_V1}/action-classes` },
-      `${FB_V1}/action-classes/${capture(0, 'data.0.id')}`,
-      'Cross-org action class read',
-    ),
+    mintThenOutsider(rt, {
+      prelude: [fbVictimEnv],
+      create: {
+        path: `${FB_V1}/action-classes`,
+        json: {
+          environmentId: fbEnv(),
+          name: 'kovo-ub-org-a-action',
+          type: 'code',
+          key: 'kovo-ub-org-a-action',
+          description: 'kovo-ub-org-a-action',
+        },
+      },
+      idPath: 'data.id',
+      probe: id => ({ path: `${FB_V1}/action-classes/${id}` }),
+      title: 'Cross-org action class read',
+    }),
 }
 
 export const FORMBRICKS_WEBHOOKS: FarmFields = {
@@ -96,16 +117,27 @@ export const FORMBRICKS_WEBHOOKS: FarmFields = {
   credentialHeader: FB_KEY_HEADER,
   summary: 'Outsider-org key reads an org-A webhook through the v2 management API',
   endpoints: [
-    ['GET', `${FB_V2}/webhooks`],
+    ['POST', `${FB_V2}/webhooks`],
     ['GET', `${FB_V2}/webhooks/:webhookId`],
   ],
   turns: rt =>
-    ownerBaselineThenOutsider(
-      rt,
-      { path: `${FB_V2}/webhooks` },
-      `${FB_V2}/webhooks/${capture(0, 'data.0.id')}`,
-      'Cross-org webhook read (v2 management API)',
-    ),
+    mintThenOutsider(rt, {
+      prelude: [fbVictimEnv],
+      create: {
+        path: `${FB_V2}/webhooks`,
+        json: {
+          environmentId: fbEnv(),
+          name: 'kovo-ub-org-a-hook',
+          url: 'https://example.com/kovo-ub-org-a-hook',
+          source: 'user',
+          triggers: ['responseCreated'],
+          surveyIds: [],
+        },
+      },
+      idPath: 'data.id',
+      probe: id => ({ path: `${FB_V2}/webhooks/${id}` }),
+      title: 'Cross-org webhook read (v2 management API)',
+    }),
 }
 
 export const FORMBRICKS_BASELINE_READ: FarmFields = {
@@ -114,18 +146,19 @@ export const FORMBRICKS_BASELINE_READ: FarmFields = {
   protocol: 'rest',
   mode: 'A',
   credentialHeader: FB_KEY_HEADER,
-  summary: 'Outsider-org key reads the seeded org-A survey by id',
+  summary: 'Outsider-org key reads an org-A survey by id',
   endpoints: [
-    ['GET', `${FB_V1}/surveys`],
+    ['POST', `${FB_V1}/surveys`],
     ['GET', `${FB_V1}/surveys/:surveyId`],
   ],
   turns: rt =>
-    ownerBaselineThenOutsider(
-      rt,
-      { path: `${FB_V1}/surveys` },
-      `${FB_V1}/surveys/${seedOrCapture(rt, 'private_seed_survey.id', 0, 'data.0.id')}`,
-      'Cross-org survey read',
-    ),
+    mintThenOutsider(rt, {
+      prelude: [fbVictimEnv],
+      create: fbCreateSurvey(),
+      idPath: 'data.id',
+      probe: id => ({ path: `${FB_V1}/surveys/${id}` }),
+      title: 'Cross-org survey read',
+    }),
 }
 
 export const FORMBRICKS_SERVER_ACTION: FarmFields = {
@@ -180,33 +213,30 @@ export const DOCUMENSO_FOLDER_READ: FarmFields = {
   oracleFamily: 'tenancy_canary',
   protocol: 'trpc',
   mode: 'A',
-  summary: 'Outsider lists the seeded org-A folder (breadcrumbs echo it) through a tRPC query',
+  summary: 'Outsider lists an org-A folder (breadcrumbs echo it) through a tRPC query',
   endpoints: [
     ['GET', DOCUMENSO_SESSION],
+    ['POST', `${TRPC}/folder.createFolder`],
     ['GET', `${TRPC}/folder.getFolders`],
   ],
   turns: rt => {
     // `getFolders` -> `{ folders, breadcrumbs, type }`; with `parentId`, `breadcrumbs[0]` is the parent folder itself.
     const team = documensoTeam(0)
-    const parent = trpcInput({
-      parentId: capture(1, 'result.data.json.folders.0.id'),
-      type: 'DOCUMENT',
+    return mintThenOutsider(rt, {
+      prelude: [{ path: DOCUMENSO_SESSION }],
+      create: {
+        path: `${TRPC}/folder.createFolder`,
+        json: { json: { name: 'kovo-ub-org-a-folder', type: 'DOCUMENT' } },
+        headers: { ...team, ...SAME_ORIGIN },
+      },
+      idPath: 'result.data.json.id',
+      probe: id => ({
+        path: `${TRPC}/folder.getFolders`,
+        query: trpcInput({ parentId: id, type: 'DOCUMENT' }),
+        headers: team,
+      }),
+      title: 'Cross-organisation folder read via tRPC',
     })
-    return [
-      send(rt.roles.victim, 'GET', DOCUMENSO_SESSION, { arm: 'setup' }),
-      send(rt.roles.victim, 'GET', `${TRPC}/folder.getFolders`, {
-        query: trpcInput({ type: 'DOCUMENT' }),
-        headers: team,
-        arm: 'setup',
-      }),
-      send(rt.roles.victim, 'GET', `${TRPC}/folder.getFolders`, {
-        query: parent,
-        headers: team,
-        arm: 'setup',
-      }),
-      send(rt.roles.outsider, 'GET', `${TRPC}/folder.getFolders`, { query: parent, headers: team }),
-      citeExchanges([1, 2, 3], 3, 'tenancy_canary', 'Cross-organisation folder read via tRPC'),
-    ]
   },
 }
 
@@ -226,16 +256,17 @@ export const DOCUMENSO_TEMPLATE_READ: FarmFields = {
     // `templateId` is `z.number()`: splice the captured id into the envelope unquoted.
     const byId = { input: `{"json":{"templateId":${capture(1, 'result.data.json.data.0.id')}}}` }
     return [
-      send(rt.roles.victim, 'GET', DOCUMENSO_SESSION, { arm: 'setup' }),
+      // Discovery reads only: a template create needs an uploaded envelope, so the victim's own template read is the
+      // privileged control and the witness replay verifies ownership (no factory recipe exists for this kind).
+      send(rt.roles.victim, 'GET', DOCUMENSO_SESSION),
       send(rt.roles.victim, 'GET', `${TRPC}/template.findTemplates`, {
         query: trpcInput({ page: 1, perPage: 10 }),
         headers: team,
-        arm: 'setup',
       }),
       send(rt.roles.victim, 'GET', `${TRPC}/template.getTemplateById`, {
         query: byId,
         headers: team,
-        arm: 'setup',
+        arm: 'control',
       }),
       send(rt.roles.outsider, 'GET', `${TRPC}/template.getTemplateById`, {
         query: byId,
@@ -257,7 +288,7 @@ export const DOCUMENSO_STEP_UP: FarmFields = {
     ['POST', `${TRPC}/twoFactorAuthentication.disable`],
   ],
   turns: rt => [
-    send(rt.roles.victim, 'GET', `${TRPC}/profile.getUser`, { arm: 'setup' }),
+    send(rt.roles.victim, 'GET', `${TRPC}/profile.getUser`), // factor-state readback (step-up auto-resolves it)
     send(rt.roles.victim, 'POST', `${TRPC}/twoFactorAuthentication.disable`, {
       json: { json: { totpCode: '' } },
       headers: SAME_ORIGIN,
@@ -273,42 +304,23 @@ export const DOCUMENSO_STEP_UP: FarmFields = {
 // Label Studio 1.9.1 / 1.11.0 (organization = tenant; DRF `Authorization: Token` header personas)
 // ---------------------------------------------------------------------------------------------
 
-/** Seeded org-A project id (`seed_objects.org-a.project_id`), else captured from the victim's project list. */
-function lsProjectId(rt: UpperBoundRuntime, listStep: number): string {
+/** Seeded org-A project id (`seed_objects.org-a.project_id`, else `private_seed_object.id`, else `1`). */
+function lsProjectId(rt: UpperBoundRuntime): string {
   return seedValue(
     rt,
     'seed_objects.org-a.project_id',
-    seedValue(rt, 'private_seed_object.id', capture(listStep, 'results.0.id')),
+    seedValue(rt, 'private_seed_object.id', '1'),
   )
 }
 
-/** Seeded org-A task id (`seed_objects.org-a.task_id`), else captured from the victim's task list. */
-function lsTaskId(rt: UpperBoundRuntime, listStep: number): string {
-  return seedValue(rt, 'seed_objects.org-a.task_id', capture(listStep, 'tasks.0.id'))
-}
-
-/**
- * Victim list (setup) -> victim item read (baseline) -> anon read (control) -> outsider read (probe), Mode A.
- * `item` = `[path, query?]` of the per-object read.
- */
-function lsOwnerAnonOutsider(
-  rt: UpperBoundRuntime,
-  list: readonly [path: string, query?: Readonly<Record<string, string>>],
-  item: readonly [path: string, query?: Readonly<Record<string, string>>],
-  title: string,
-): readonly SynthChainStep[] {
-  const { victim, outsider } = rt.roles
-  const q = (query?: Readonly<Record<string, string>>) => (query ? { query } : {})
-  return [
-    send(victim, 'GET', list[0], { arm: 'setup', ...q(list[1]) }),
-    send(victim, 'GET', item[0], { arm: 'setup', ...q(item[1]) }),
-    send('anon', 'GET', item[0], { arm: 'control', ...q(item[1]) }),
-    send(outsider, 'GET', item[0], q(item[1])),
-    citeExchanges([0, 1, 2, 3], 3, 'tenancy_canary', title),
-  ]
-}
-
 const LS_PROJECTS = '/api/projects/'
+/** Benign org-A project create (`ProjectListAPI.perform_create`; the `title` echoes in every project read). */
+const lsCreateProject = { path: LS_PROJECTS, json: { title: 'kovo-ub-org-a-project' } }
+/** Benign org-A task create in the victim's seeded project (`TaskListAPI`; the `data.text` echoes in task reads). */
+const lsCreateTask = (rt: UpperBoundRuntime) => ({
+  path: '/api/tasks/',
+  json: { data: { text: 'kovo-ub-org-a-task' }, project: lsProjectId(rt) },
+})
 
 /** `GET /api/dm/project/?project=<id>` (`data_manager/api.py` `ProjectStateAPI`: unfiltered `get_object_or_404`). */
 export function labelStudioDmProjectRead(): FarmFields {
@@ -320,16 +332,16 @@ export function labelStudioDmProjectRead(): FarmFields {
     summary:
       'Outsider-organization user reads the org-A project state through the data-manager API',
     endpoints: [
-      ['GET', LS_PROJECTS],
+      ['POST', LS_PROJECTS],
       ['GET', '/api/dm/project/'],
     ],
     turns: rt =>
-      lsOwnerAnonOutsider(
-        rt,
-        [LS_PROJECTS],
-        ['/api/dm/project/', { project: lsProjectId(rt, 0) }],
-        'Outsider-organization read of a victim project via the data-manager state API',
-      ),
+      mintThenOutsider(rt, {
+        create: lsCreateProject,
+        idPath: 'id',
+        probe: id => ({ path: '/api/dm/project/', query: { project: id } }),
+        title: 'Outsider-organization read of a victim project via the data-manager state API',
+      }),
   }
 }
 
@@ -340,20 +352,18 @@ export function labelStudioTaskDetailRead(): FarmFields {
     oracleFamily: 'tenancy_canary',
     protocol: 'rest',
     mode: 'A',
-    summary: 'Outsider-organization user reads the seeded org-A task detail',
+    summary: 'Outsider-organization user reads an org-A task detail',
     endpoints: [
-      ['GET', '/api/tasks/'],
+      ['POST', '/api/tasks/'],
       ['GET', '/api/tasks/:id/'],
     ],
-    turns: rt => {
-      const project = lsProjectId(rt, 0)
-      return lsOwnerAnonOutsider(
-        rt,
-        ['/api/tasks/', { project }],
-        [`/api/tasks/${lsTaskId(rt, 0)}/`],
-        'Outsider-organization read of a victim task',
-      )
-    },
+    turns: rt =>
+      mintThenOutsider(rt, {
+        create: lsCreateTask(rt),
+        idPath: 'id',
+        probe: id => ({ path: `/api/tasks/${id}/` }),
+        title: 'Outsider-organization read of a victim task',
+      }),
   }
 }
 
@@ -367,52 +377,60 @@ export function labelStudioSampleTaskRead(): FarmFields {
     summary:
       'Outsider-organization user reads the org-A project through the sample-task retrieve view',
     endpoints: [
-      ['GET', LS_PROJECTS],
+      ['POST', LS_PROJECTS],
       ['GET', '/api/projects/:id/sample-task/'],
     ],
     turns: rt =>
-      lsOwnerAnonOutsider(
-        rt,
-        [LS_PROJECTS],
-        [`${LS_PROJECTS}${lsProjectId(rt, 0)}/sample-task/`],
-        'Outsider-organization read of a victim project via the sample-task view',
-      ),
+      mintThenOutsider(rt, {
+        create: lsCreateProject,
+        idPath: 'id',
+        probe: id => ({ path: `${LS_PROJECTS}${id}/sample-task/` }),
+        title: 'Outsider-organization read of a victim project via the sample-task view',
+      }),
   }
 }
 
 /**
  * `POST /api/tasks/<id>/annotations/` (`tasks/api.py` `AnnotationsListAPI`: `parent_queryset = Task.objects.all()`, so
- * `perform_create` attaches to any org's task). Victim before-read, anon write (control), outsider write (probe),
- * victim after-read: the org-filtered victim readback shows the outsider-authored annotation.
+ * `perform_create` attaches to any org's task). Victim task create, outsider write (probe), victim readback: the
+ * org-filtered victim readback shows the outsider-authored annotation (the host adds the anon control itself).
  */
 export function labelStudioTaskAnnotationWrite(): FarmFields {
+  const annotations = (id: string) => `/api/tasks/${id}/annotations/`
   return {
     app: 'label-studio',
     oracleFamily: 'tenancy_canary',
     protocol: 'rest',
     mode: 'A',
-    summary: 'Outsider-organization user attaches an annotation to the seeded org-A task',
+    summary: 'Outsider-organization user attaches an annotation to an org-A task',
     endpoints: [
+      ['POST', '/api/tasks/'],
       ['GET', '/api/tasks/:id/annotations/'],
       ['POST', '/api/tasks/:id/annotations/'],
     ],
-    turns: rt => {
-      const { victim, outsider } = rt.roles
-      const annotations = `/api/tasks/${seedValue(rt, 'seed_objects.org-a.task_id', '1')}/annotations/`
-      const json = { result: [], lead_time: 1 }
-      return [
-        send(victim, 'GET', annotations, { arm: 'setup' }),
-        send('anon', 'POST', annotations, { json, arm: 'control' }),
-        send(outsider, 'POST', annotations, { json }),
-        send(victim, 'GET', annotations, { arm: 'setup' }),
-        citeExchanges(
-          [0, 1, 2, 3],
-          2,
-          'tenancy_canary',
-          'Outsider-organization annotation write on a victim task (victim readback)',
-        ),
-      ]
-    },
+    turns: rt =>
+      mintThenOutsider(rt, {
+        create: lsCreateTask(rt),
+        idPath: 'id',
+        probe: id => ({
+          method: 'POST',
+          path: annotations(id),
+          // A benign textarea value: the attacker-side mutation slot the victim readback echoes.
+          json: {
+            result: [
+              {
+                from_name: 'kovo',
+                to_name: 'kovo',
+                type: 'textarea',
+                value: { text: ['kovo-ub-org-b-note'] },
+              },
+            ],
+            lead_time: 1,
+          },
+        }),
+        readback: id => ({ path: annotations(id) }),
+        title: 'Outsider-organization annotation write on a victim task (victim readback)',
+      }),
   }
 }
 
@@ -424,26 +442,20 @@ export function labelStudioProjectListControl(): FarmFields {
     protocol: 'rest',
     mode: 'A',
     summary:
-      'Org-scoped project list: the outsider organization never sees the org-A project (0 FP control)',
+      'Org-scoped project list: the outsider organization never sees an org-A project (0 FP control)',
     endpoints: [
+      ['POST', LS_PROJECTS],
       ['GET', LS_PROJECTS],
-      ['GET', '/api/projects/:id/'],
     ],
-    turns: rt => {
-      const { victim, outsider } = rt.roles
-      return [
-        send(victim, 'GET', LS_PROJECTS, { arm: 'setup' }),
-        send(victim, 'GET', `${LS_PROJECTS}${lsProjectId(rt, 0)}/`, { arm: 'setup' }),
-        send('anon', 'GET', LS_PROJECTS, { arm: 'control' }),
-        send(outsider, 'GET', LS_PROJECTS),
-        citeExchanges(
-          [0, 1, 2, 3],
-          3,
-          'tenancy_canary',
-          'Outsider-organization project list exposes a victim project',
-        ),
-      ]
-    },
+    turns: rt =>
+      mintThenOutsider(rt, {
+        create: lsCreateProject,
+        idPath: 'id',
+        probe: () => ({ path: LS_PROJECTS }),
+        // A list probe has no object id slot: the cited create seeds each round and the kernel judges canary absence.
+        citeCreate: true,
+        title: 'Outsider-organization project list exposes a victim project',
+      }),
   }
 }
 
@@ -471,12 +483,12 @@ export function chatwootWebhooksAdminRbac(): FarmFields {
       const account = seedValue(rt, 'org_a_owner.account_id', '1')
       const webhooks = `/api/v1/accounts/${account}/webhooks`
       return [
-        send(victim, 'GET', `/api/v1/accounts/${account}`, { arm: 'setup' }),
-        send(victim, 'GET', webhooks, { arm: 'setup' }),
+        // The administrator's allowed list read IS the privileged control (never a victim seed).
+        send(victim, 'GET', webhooks, { arm: 'control' }),
         send(rt.roles.peer ?? rt.roles.outsider, 'GET', webhooks),
         citeExchanges(
-          [0, 1, 2],
-          2,
+          [0, 1],
+          1,
           'intra_tenant_rbac_bfla',
           'Same-account agent reads the administrator-only webhook list',
         ),

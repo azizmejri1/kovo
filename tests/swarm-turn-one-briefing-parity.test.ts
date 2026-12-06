@@ -32,10 +32,7 @@ import {
 import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import type { ContextMessage } from '../src/server/engine/context-fork.ts'
 import { withSuffixGraphqlOperations } from '../src/server/engine/matrix-sweep-graphql-ops.ts'
-import {
-  planTenantHeaderSwapSlots,
-  resolveStaticTenantHeaderSurface,
-} from '../src/server/engine/matrix-sweep-tenant-headers.ts'
+import { resolveStaticTenantHeaderSurface } from '../src/server/engine/matrix-sweep-tenant-headers.ts'
 import { mergeServerActions } from '../src/server/engine/next-action-hydrate.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.ts'
@@ -328,21 +325,9 @@ describe('agentic vs --no-llm protocol-surface seam parity', () => {
     const ledger = new PersonaObjectLedger({ principals: [...principals] })
     ledger.recordObservedTenantHeaders('team_a_owner', { 'x-team-id': 'team_a_9f2k' })
     ledger.recordObservedTenantHeaders('team_b_owner', { 'x-team-id': 'team_b_4c7q' })
-    const persona = (p: (typeof principals)[number]) => ({
-      persona: p.id,
-      tenant: p.tenantId,
-      role: p.role,
-      anonymous: false,
-    })
-    const slots = planTenantHeaderSwapSlots({
-      ledger,
-      routes: ROUTES,
-      repoDir,
-      victimOwner: persona(principals[0]),
-      attackerOwner: persona(principals[1]),
-    })
-    assert.ok(slots.length > 0, 'floor plans tenant-header swap slots')
-    for (const s of slots) assert.ok(names.has(s.tenantHeaderSwap!.headerName), s.slotId)
+    const hydrated = ledger.listTenantHeaders(undefined, { staticHeaderNames: statics.headers })
+    assert.ok(hydrated.length >= 2, 'ledger hydrates tenant headers for both personas')
+    for (const h of hydrated) assert.ok(names.has(h.headerName), h.headerName)
   })
 
   it('ledger-observed tenant headers and the full session host role premises reach the briefing', () => {

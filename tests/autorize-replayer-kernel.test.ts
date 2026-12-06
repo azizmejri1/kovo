@@ -17,6 +17,8 @@ import {
   type AutorizeReplayTransport,
 } from '../src/server/engine/autorize-replay.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
+import type { WorldSetupTransport } from '../src/server/engine/engine-types.ts'
+import { getRunCanaryRegistry, type RunEntityFactory } from '../src/server/engine/entity-factory.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { runStaticObligationSweep } from '../src/server/engine/static-obligation-sweep.ts'
@@ -228,6 +230,51 @@ function makeLoopbackTransport(): AutorizeReplayTransport {
   }
 }
 
+function makeTestPersonas(origin: string): ReadonlyMap<string, ResolvedPersona> {
+  return new Map<string, ResolvedPersona>(
+    PRINCIPALS.filter(p => p.role !== 'anon').map(p => [
+      p.id,
+      {
+        id: p.id,
+        handle: p.id,
+        tenantRef: p.tenantId,
+        loginConfig: { email: `${p.id}@${p.tenantId}.test` },
+        originAllowlist: [origin],
+      } as unknown as ResolvedPersona,
+    ]),
+  )
+}
+
+function makeTestEntityFactory(
+  runId: string,
+  origin: string,
+  ledger: PersonaObjectLedger,
+  transport: AutorizeReplayTransport,
+): RunEntityFactory {
+  const setupTransport: WorldSetupTransport = async req => {
+    const res = await transport({
+      origin: req.origin,
+      method: req.method,
+      pathAndQuery: req.path,
+      headers: req.headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+      ...(req.principalId ? { persona: req.principalId } : {}),
+    })
+    if (!res) return { status: 0, exchangeId: '', headers: {}, bodyText: '' }
+    return {
+      status: res.status,
+      exchangeId: res.hostExchangeId,
+      headers: res.responseHeaders,
+      bodyText: res.responseBody,
+    }
+  }
+  return getRunCanaryRegistry(runId).createFactory({
+    ledger,
+    allowedOrigins: [origin],
+    transport: setupTransport,
+  })
+}
+
 async function seedCapturedTraffic(
   origin: string,
   vault: CapturedWireVault,
@@ -301,6 +348,8 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
       vault,
       personaLedger: ledger,
       principals: PRINCIPALS,
+      personas: makeTestPersonas(origin),
+      allowedOrigins: [origin],
       transport,
     })
     const kinds = new Set(replay.anomalies.map(a => a.kind))
@@ -335,6 +384,7 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
       vault,
       principals: PRINCIPALS,
       transport,
+      entityFactory: makeTestEntityFactory('run-az-vuln-nopremise', origin, ledger, transport),
       canaryRunId: 'run-az-vuln-nopremise',
     })
     assert.ok(
@@ -382,6 +432,7 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
       vault,
       principals: PRINCIPALS,
       transport,
+      entityFactory: makeTestEntityFactory('run-az-vuln-premise', origin, ledger, transport),
       hostRolePremises: premises,
       canaryRunId: 'run-az-vuln-premise',
     })
@@ -402,6 +453,8 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
       vault,
       personaLedger: ledger,
       principals: PRINCIPALS,
+      personas: makeTestPersonas(origin),
+      allowedOrigins: [origin],
       transport,
     })
     assert.equal(
@@ -423,6 +476,7 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
       vault,
       principals: PRINCIPALS,
       transport,
+      entityFactory: makeTestEntityFactory('run-az-clean', origin, ledger, transport),
       canaryRunId: 'run-az-clean',
       hostRolePremises: [
         {
@@ -534,10 +588,13 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
       ],
     ])
     let sent = 0
+    const guardLedger = new PersonaObjectLedger({ principals: PRINCIPALS })
     const guardRes = await executeAutorizeReplay({
       vault: guardVault,
+      personaLedger: guardLedger,
       principals: PRINCIPALS.filter(p => p.id !== 'org_a_member'),
       personas,
+      allowedOrigins: ['https://app.test'],
       transport: async () => {
         sent += 1
         return { status: 200, responseHeaders: {}, responseBody: '{}', hostExchangeId: 'ex-g' }
@@ -698,7 +755,10 @@ describe('Autorize replay static-asset frame exclusion', () => {
     const sent: Sent[] = []
     const replay = await executeAutorizeReplay({
       vault,
+      personaLedger: new PersonaObjectLedger({ principals: PRINCIPALS }),
       principals: PRINCIPALS,
+      personas: makeTestPersonas(ORIGIN),
+      allowedOrigins: [ORIGIN],
       transport: jsonTransport(sent),
     })
     assert.equal(replay.armsSent, 0)
@@ -742,7 +802,10 @@ describe('Autorize replay static-asset frame exclusion', () => {
     const sent: Sent[] = []
     const replay = await executeAutorizeReplay({
       vault,
+      personaLedger: new PersonaObjectLedger({ principals: PRINCIPALS }),
       principals: PRINCIPALS,
+      personas: makeTestPersonas(ORIGIN),
+      allowedOrigins: [ORIGIN],
       transport: jsonTransport(sent),
     })
     const staticPaths = new Set(STATIC_FRAMES.map(([p]) => p))
@@ -879,9 +942,11 @@ describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tena
       vault,
       personaLedger: ledger,
       principals: PRINCIPALS,
+      personas: makeTestPersonas(origin),
+      allowedOrigins: [origin],
       transport,
     })
-    return { vault, replay }
+    return { vault, ledger, origin, replay }
   }
 
   const SETTINGS_PREMISE: IntraTenantRolePremise = {
@@ -900,7 +965,10 @@ describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tena
   test('intra-tenant RBAC mutation passes readbackField and confirms on vulnerable twin, 0 FP on clean twin', async t => {
     for (const mode of ['vulnerable', 'clean'] as const) {
       const transport = makeLoopbackTransport()
-      const { vault, replay } = await seedProjects(await startProjectTwin(t, mode), transport)
+      const { vault, ledger, origin, replay } = await seedProjects(
+        await startProjectTwin(t, mode),
+        transport,
+      )
       const rbac = replay.anomalies.filter(
         a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC' && a.method === 'PATCH',
       )
@@ -911,13 +979,15 @@ describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tena
           1,
           `expected PATCH RBAC anomaly, got ${replay.anomalies.map(a => a.kind)}`,
         )
+      const runId = `run-az-rbac-mut-${mode}`
       const confirm = await confirmAutorizeAnomalies({
         anomalies: mode === 'clean' ? replay.anomalies : rbac,
         vault,
         principals: PRINCIPALS,
         transport,
+        entityFactory: makeTestEntityFactory(runId, origin, ledger, transport),
         hostRolePremises: [SETTINGS_PREMISE],
-        canaryRunId: `run-az-rbac-mut-${mode}`,
+        canaryRunId: runId,
       })
       if (mode === 'clean') {
         assert.equal(confirm.confirmed.length, 0, 'clean twin must have 0 FP')
@@ -938,7 +1008,10 @@ describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tena
 
   test('earlier cross-tenant probe echoing the next victim id does not veto the next read confirmation', async t => {
     const transport = makeLoopbackTransport()
-    const { vault, replay } = await seedProjects(await startProjectTwin(t, 'vulnerable'), transport)
+    const { vault, ledger, origin, replay } = await seedProjects(
+      await startProjectTwin(t, 'vulnerable'),
+      transport,
+    )
     const reads = replay.anomalies.filter(
       a =>
         a.kind === 'ANOMALY_CROSS_TENANT_READ' &&
@@ -956,6 +1029,7 @@ describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tena
       vault,
       principals: PRINCIPALS,
       transport,
+      entityFactory: makeTestEntityFactory('run-az-read-scoped', origin, ledger, transport),
       canaryRunId: 'run-az-read-scoped',
     })
     assert.equal(
@@ -973,8 +1047,223 @@ describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tena
       vault: clean.vault,
       principals: PRINCIPALS,
       transport: cleanTransport,
+      entityFactory: makeTestEntityFactory(
+        'run-az-read-scoped-clean',
+        clean.origin,
+        clean.ledger,
+        cleanTransport,
+      ),
       canaryRunId: 'run-az-read-scoped-clean',
     })
     assert.equal(cleanConfirm.confirmed.length, 0, 'clean twin must have 0 FP')
+  })
+})
+
+describe('C25 W1-B — Mode-1 RunEntityFactory mintAndBind + coverage-gap static obligation sweep', () => {
+  test('Mode 1 FIRST: learned POST /api/widgets recipe mints fresh 128-bit kovo_tc_ victim object and confirms (0 FP on clean twin)', async t => {
+    for (const mode of ['vulnerable', 'clean'] as const) {
+      let nextId = 100
+      const widgets = new Map<string, { id: string; tenant: string; title: string }>([
+        ['1', { id: '1', tenant: 'org-a', title: 'Initial Victim Widget' }],
+      ])
+      const server = createServer((req, res) => {
+        const chunks: Buffer[] = []
+        req.on('data', c => chunks.push(Buffer.from(c)))
+        req.on('end', () => {
+          const send = (status: number, payload: unknown): void => {
+            const body = JSON.stringify(payload)
+            res.writeHead(status, { 'content-type': 'application/json' })
+            res.end(body)
+          }
+          const method = (req.method ?? 'GET').toUpperCase()
+          const path = (req.url ?? '/').split('?')[0] ?? '/'
+          const auth = String(req.headers.authorization ?? '')
+            .replace(/^Bearer\s+/i, '')
+            .trim()
+          const actor = ACTOR_BY_TOKEN[auth]
+          if (!actor) return send(401, { error: 'unauthenticated' })
+          if (method === 'POST' && path === '/api/widgets') {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+              title?: string
+            }
+            const id = String(++nextId)
+            const rec = { id, tenant: actor.tenant, title: parsed.title ?? 'untitled' }
+            widgets.set(id, rec)
+            return send(201, rec)
+          }
+          const m = /^\/api\/widgets\/([^/]+)$/.exec(path)
+          if (method === 'GET' && m) {
+            const row = widgets.get(m[1]!)
+            if (!row) return send(404, { error: 'not_found' })
+            if (mode === 'clean' && row.tenant !== actor.tenant) {
+              return send(403, { error: 'forbidden' })
+            }
+            return send(200, row)
+          }
+          return send(404, { error: 'not_found' })
+        })
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      t.after(() => server.close())
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      const transport = makeLoopbackTransport()
+      const vault = new CapturedWireVault()
+      const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+      const capture = async (method: string, path: string, body?: string) => {
+        const headers: Record<string, string> = {
+          accept: 'application/json',
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        }
+        const res = await transport({
+          origin,
+          method,
+          pathAndQuery: path,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          persona: 'org_a_owner',
+        })
+        assert.ok(res)
+        const frame = vault.record({
+          origin,
+          method,
+          path,
+          requestHeaders: headers,
+          ...(body !== undefined ? { requestBody: body } : {}),
+          responseStatus: res.status,
+          responseHeaders: res.responseHeaders,
+          responseBody: res.responseBody,
+          personaLabel: 'org_a_owner',
+          hostExchangeId: res.hostExchangeId,
+        })
+        if (frame) ledger.ingestCapturedFrame(frame)
+      }
+      await capture('POST', '/api/widgets', JSON.stringify({ title: 'Seed Widget' }))
+      await capture('GET', '/api/widgets/1')
+
+      const replay = await executeAutorizeReplay({
+        vault,
+        personaLedger: ledger,
+        principals: PRINCIPALS,
+        personas: makeTestPersonas(origin),
+        allowedOrigins: [origin],
+        transport,
+      })
+      const runId = `run-az-mode1-${mode}`
+      const factory = makeTestEntityFactory(runId, origin, ledger, transport)
+      const confirm = await confirmAutorizeAnomalies({
+        anomalies: replay.anomalies,
+        vault,
+        principals: PRINCIPALS,
+        transport,
+        entityFactory: factory,
+        canaryRunId: runId,
+      })
+      if (mode === 'clean') {
+        assert.equal(confirm.confirmed.length, 0, 'clean twin must produce 0 FP')
+        continue
+      }
+      assert.ok(
+        factory.snapshotCounters()['fixture.mints_ok'] >= 1,
+        `expected fixture.mints_ok >= 1, got ${JSON.stringify(factory.snapshotCounters())}`,
+      )
+      assert.ok(
+        confirm.setupWriteExchanges >= 1,
+        `expected setupWriteExchanges >= 1, got ${confirm.setupWriteExchanges}`,
+      )
+      assert.equal(
+        confirm.confirmed.length,
+        1,
+        `expected Mode-1 confirmation without list anchor; rejected=${confirm.rejectedReasons.join(',')}`,
+      )
+      assert.equal(confirm.confirmed[0]!.vulnClass, 'cross_tenant_data_access')
+      assert.ok(
+        confirm.confirmed[0]!.path.startsWith('/api/widgets/10'),
+        `probe must target freshly minted widget id, got ${confirm.confirmed[0]!.path}`,
+      )
+    }
+  })
+
+  test('coverage-gap static-obligation-sweep seeds uncovered routes even when vault is non-empty and skips covered ones', async t => {
+    const { origin } = await startAutorizeTwin(t, 'vulnerable')
+    const sentPaths: string[] = []
+    const baseTransport = makeLoopbackTransport()
+    const transport: AutorizeReplayTransport = async req => {
+      sentPaths.push(`${req.method} ${req.pathAndQuery}`)
+      return baseTransport(req)
+    }
+    const vault = new CapturedWireVault()
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    const seedRes = await baseTransport({
+      origin,
+      method: 'GET',
+      pathAndQuery: '/api/invoices',
+      headers: { accept: 'application/json' },
+      persona: 'org_a_owner',
+    })
+    assert.ok(seedRes)
+    const preFrame = vault.record({
+      origin,
+      method: 'GET',
+      path: '/api/invoices',
+      requestHeaders: { accept: 'application/json' },
+      responseStatus: seedRes.status,
+      responseHeaders: seedRes.responseHeaders,
+      responseBody: seedRes.responseBody,
+      personaLabel: 'org_a_owner',
+      hostExchangeId: seedRes.hostExchangeId,
+    })
+    assert.ok(preFrame)
+    ledger.ingestCapturedFrame(preFrame)
+
+    const routes: readonly GridRoute[] = [
+      {
+        routeKey: `${origin} GET /api/invoices`,
+        origin,
+        method: 'GET',
+        pathTemplate: '/api/invoices',
+        authSchemes: ['bearer'],
+        isMutation: false,
+        isAuthInfra: false,
+        authoritative: true,
+      },
+      {
+        routeKey: `${origin} GET /api/tenant-reports`,
+        origin,
+        method: 'GET',
+        pathTemplate: '/api/tenant-reports',
+        authSchemes: ['bearer'],
+        isMutation: false,
+        isAuthInfra: false,
+        authoritative: true,
+      },
+    ]
+    const gap = await runStaticObligationSweep({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      routes,
+      allowedOrigins: [origin],
+      transport,
+    })
+    assert.equal(gap.activated, true, 'must activate for uncovered routes even on non-empty vault')
+    assert.ok(
+      sentPaths.some(p => p === 'GET /api/tenant-reports'),
+      `uncovered route must be seeded, sent=${sentPaths.join(',')}`,
+    )
+    assert.equal(
+      sentPaths.some(p => p === 'GET /api/invoices'),
+      false,
+      `already-covered route must not be re-seeded, sent=${sentPaths.join(',')}`,
+    )
+    const repeat = await runStaticObligationSweep({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      routes,
+      allowedOrigins: [origin],
+      transport,
+    })
+    assert.equal(repeat.activated, false, 'once all routes are covered, sweep is a no-op')
+    assert.equal(repeat.requestsSent, 0)
   })
 })
