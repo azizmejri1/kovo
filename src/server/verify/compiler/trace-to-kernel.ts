@@ -193,6 +193,9 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'The attacker write did not persist into the victim object; cite a write that changes a stored field.',
   missing_role_restriction_premise:
     'Cite a stricter-guarded sibling route so the host can attest the role premise.',
+  priv_control_marker_conflict:
+    'A non-REST privileged control must be byte-identical to the probe, and only the probe may carry the readback marker: ' +
+    'resend the probe without the marker (same body as the privileged control) and prove the effect via a role-field readback.',
   attacker_step_invalid:
     'attackerSteps must be approved non-victim persona exchanges recorded before the terminal.',
   capability_unbound:

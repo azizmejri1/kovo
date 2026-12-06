@@ -21,6 +21,10 @@ import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isOkMutationCarrier } from './host-mint-carrier.ts'
+import { isConcreteIdValue, normalizeTemplatePath, premiseMatchesProbe } from './role-premise-coverage.ts'
+import {
+  privControlMarkerConflictReason, PRIV_CONTROL_MARKER_CONFLICT, selectParityPrivilegedControls,
+} from './rbac-priv-control-parity.ts'
 import { afterReadFor, fallbackTenancyMode, isSemanticReadProbe, pickTenancyReadbackPair } from './live-tenancy-write-readback.ts'
 import { structuredResponseField } from './xml-response-projection.ts'
 import {
@@ -83,7 +87,6 @@ const EFFECT_FIELD_PATTERNS: ReadonlyArray<readonly [RoleDefiningEffectKind, Reg
   ['sso_config_change', /(?:sso|saml|oidc|idp)/i, /(?:sso|saml|oidc|idp|config)/i],
   ['org_delete', /(?:org|orgs|organi[sz]ation|workspace|tenant|team)/i, /(?:org|deleted|deletion)/i],
 ]
-const DYNAMIC_PARAM_SEG_RE = /^(?::[A-Za-z_]\w*|\{[^}]+\}|\[\[?(?:\.\.\.)?[^\]]+\]\]?)$/
 const DELETE_OP_RE = /(?:delete|destroy|purge)/i
 type SiblingLatticeEffect = 'role_change' | 'member_privilege' | 'api_key_mint' | 'sso_config'
 /** C21: kernel C20-M1 lattice effect of each role-defining kind (typed total map, no vocabulary of its own). Billing and org
@@ -93,10 +96,6 @@ const SIBLING_LATTICE_EFFECT: Readonly<Record<RoleDefiningEffectKind, SiblingLat
   sso_config_change: 'sso_config', billing_change: null, org_delete: null,
 })
 const PRIVILEGED_GUARD_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'maintainer', 'moderator', 'staff'])
-/** A `:id` premise segment binds only dynamic/ID-shaped probe segments (digit-bearing, non-version), never static nouns like `companies`. */
-const idLikeSeg = (seg: string): boolean => seg === ':id' || DYNAMIC_PARAM_SEG_RE.test(seg) || isConcreteIdValue(seg)
-/** Concrete id-shaped value: digit-bearing and not a `v1` / `v2.1` version tag (the kernel's lattice-subject shape, minus vocabulary). */
-function isConcreteIdValue(v: string): boolean { return /\d/.test(v) && !/^v\d+(?:\.\d+)*$/i.test(v) }
 export const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, string>> = Object.freeze({
   org_delete: 'deleted', owner_invite_or_remove: 'membership', api_key_rotation: 'keys',
   role_change: 'role', billing_change: 'plan', sso_config_change: 'sso_config',
@@ -113,34 +112,6 @@ const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\
 const pickTruthy = (src: object, keys: Readonly<Record<string, string>>): Record<string, string> => Object.fromEntries(Object.entries(keys)
   .flatMap(([k, from]) => { const v = (src as Record<string, unknown>)[from]; return typeof v === 'string' && v ? [[k, v]] : [] }))
 const safeSerialize = (v: unknown): string => { try { return typeof v === 'string' ? v : JSON.stringify(v) ?? '' } catch { return '' } }
-const canonicalizeMultiplexedBody = (val: unknown): string => {
-  if (val === undefined || val === null) return ''
-  if (typeof val === 'string') { const t = val.trim(); if (t && (t[0] === '{' || t[0] === '[')) try { return JSON.stringify(JSON.parse(t)) } catch { /* raw */ }; return val }
-  try { return JSON.stringify(val) } catch { return '' }
-}
-const parseCanon = (canon: string): unknown => { try { return JSON.parse(canon) as unknown } catch { return canon } }
-/** C21: structural body equality where ONLY probe string leaves carrying the host mutation marker may differ; the control leaf must be
- * marker-free and keep the leaf's literal prefix/suffix (an inline GraphQL / multipart leaf keeps its ids and shape). */
-function sameBodyModuloMarker(probeV: unknown, ctrlV: unknown, marker: string): boolean {
-  if (typeof probeV === 'string' && probeV.includes(marker)) {
-    if (typeof ctrlV !== 'string' || ctrlV.includes(marker)) return false
-    const pre = probeV.slice(0, probeV.indexOf(marker)), suf = probeV.slice(probeV.lastIndexOf(marker) + marker.length)
-    if (ctrlV.length < pre.length + suf.length || !ctrlV.startsWith(pre) || !ctrlV.endsWith(suf)) return false
-    return !(pre || suf) || !/["{}(),\r\n]/.test(ctrlV.slice(pre.length, ctrlV.length - suf.length))
-  }
-  if (Array.isArray(probeV)) {
-    return Array.isArray(ctrlV) && probeV.length === ctrlV.length && probeV.every((v, i) => sameBodyModuloMarker(v, ctrlV[i], marker))
-  }
-  if (!probeV || typeof probeV !== 'object') return probeV === ctrlV
-  if (!ctrlV || typeof ctrlV !== 'object' || Array.isArray(ctrlV)) return false
-  const p = probeV as Record<string, unknown>, c = ctrlV as Record<string, unknown>, pk = Object.keys(p).sort(), ck = Object.keys(c).sort()
-  return pk.length === ck.length && pk.every((k, i) => k === ck[i] && sameBodyModuloMarker(p[k], c[k], marker))
-}
-function normalizeTemplatePath(rawPath: string): string {
-  const base = decodeProtocolRequest({ method: 'GET', path: rawPath }).key.pathTemplate
-  const segs = base.split('/').filter(Boolean).map(s => (DYNAMIC_PARAM_SEG_RE.test(s) ? ':id' : s))
-  return segs.length > 0 ? `/${segs.join('/')}` : '/'
-}
 function canonicalizePremiseOpKey(rawHint: string): string {
   const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s]*)$/i.exec(rawHint.trim())
   if (!m) return rawHint.trim()
@@ -503,70 +474,6 @@ function evaluateLiveTenancyCanary(
   }
 }
 
-function trpcProcMatches(pProc: string, probeProc: string, hintRes?: string): boolean {
-  if (pProc === probeProc || probeProc.endsWith(`.${pProc}`)) return true
-  const tok = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '')
-  const split = (s: string) => { const i = s.lastIndexOf('.'); return i >= 0 ? { r: tok(s.slice(0, i)), l: tok(s.slice(i + 1)) } : { r: '', l: tok(s) } }
-  const p = split(pProc), q = split(probeProc), pR = p.r || tok(hintRes ?? '')
-  if (!p.l || !q.l || (!q.r && pR)) return false
-  if (pR && q.r && pR !== q.r && !q.r.endsWith(pR) && !pR.endsWith(q.r)) return false
-  if (p.l === q.l) return pR === q.r || (!p.r && !q.r)
-  const r = q.r || pR
-  if (!r) return false
-  const strip = (leaf: string): string => {
-    const stem = r.endsWith('s') && r.length > 3 ? r.slice(0, -1) : r
-    for (const t of [r, stem]) { if (t.length >= 2 && leaf.includes(t)) { const out = leaf.replace(t, ''); if (out) return out } }
-    return leaf
-  }
-  return strip(p.l) === strip(q.l)
-}
-
-/** Every match binds the full operation identity per transport (REST path template, multiplexed / RPC opId), so
- * `matchHostRolePremise` may re-key a hit onto the probe; a bare-path premise never covers a multiplexed endpoint. */
-function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest): boolean {
-  if (p.operationKey === probeReq.operationKey) return true
-  const raw = p.operationKey.trim()
-  if (probeReq.transport === 'graphql') {
-    const m = /^(?:POST|GET|ANY)\s+(\/[^#\s]+)#(.+)$/i.exec(raw)
-    if (!m) return false
-    const pPath = normalizeTemplatePath(m[1]!), frag = m[2]!.trim(), qPath = probeReq.key.pathTemplate
-    const gqlPathOk = pPath === qPath || ((pPath === '/graphql' || pPath === '/metadata') && (qPath === '/graphql' || qPath === '/metadata'))
-    if (!gqlPathOk) return false
-    if (frag === probeReq.opId) return true
-    if (frag.startsWith('gql:')) return false
-    const opMatch = /^gql:(?:query|mutation|subscription):([^,]+)$/.exec(probeReq.opId)
-    return opMatch !== null && opMatch[1]!.toLowerCase() === frag.toLowerCase()
-  }
-  if (probeReq.transport === 'next-action') { // C21: the action id binds regardless of the concrete (dynamic / locale) page prefix
-    const m = /^(?:(GET|POST|ANY)\s+(?:\/[^\s#]*)?#|(?:\/[^\s#]*)?#?)next-action:([0-9a-z_-]+)$/i.exec(raw)
-    const method = m?.[1]?.toUpperCase()
-    const methodOk = !method || method === 'ANY' || method === probeReq.key.method
-    return m !== null && methodOk && `next-action:${m[2]!.toLowerCase()}` === probeReq.opId
-  }
-  if (probeReq.transport === 'trpc') {
-    if (probeReq.isBatch && (probeReq.subOperations?.length ?? 0) !== 1) return false
-    const probeProc = (probeReq.isBatch ? probeReq.subOperations![0]! : probeReq.opId).replace(/^trpc:/, '')
-    const m = /^(?:(GET|POST|ANY)\s+)?(?:\/[^?\s]*\/trpc\/|trpc:)([^\s?#]+)$/i.exec(raw)
-    if (!m) return false
-    const pMethod = m[1]?.toUpperCase(), pProc = m[2]!.trim()
-    if (pMethod && pMethod !== 'ANY' && pMethod !== probeReq.key.method) return false
-    return trpcProcMatches(pProc, probeProc, p.kind === 'whitebox_guard' ? p.symbol : undefined)
-  }
-  if (probeReq.transport === 'jsonrpc' || probeReq.transport === 'ws') { // multiplexed: only `METHOD /path#<opId>` binds, never a bare path
-    const m = /^(GET|POST|WS|ANY)\s+(\/[^#\s]*)#(.+)$/i.exec(raw), pm = m?.[1]!.toUpperCase()
-    const methodOk = pm === 'ANY' || pm === probeReq.key.method || (pm === 'WS' && probeReq.transport === 'ws')
-    return m !== null && methodOk && normalizeTemplatePath(m[2]!) === probeReq.key.pathTemplate && m[3]!.trim() === probeReq.opId
-  }
-  if (probeReq.transport !== 'rest') return false
-  const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s#?]*)$/i.exec(raw)
-  if (!m) return false
-  const pMethod = m[1]!.toUpperCase()
-  if (pMethod !== 'ANY' && pMethod !== probeReq.key.method) return false
-  const pSegs = normalizeTemplatePath(m[2]!).split('/').filter(Boolean)
-  const qSegs = probeReq.key.pathTemplate.split('/').filter(Boolean)
-  return pSegs.length === qSegs.length && pSegs.every((s, i) => s === qSegs[i] || (s === ':id' && idLikeSeg(qSegs[i]!)))
-}
-
 /** C21: host-attested subjects for a `scope: 'sibling'` lattice premise. actorSubject = id of the actor's OWN record (exactly one 2xx response
  * object of its own exchanges whose `email` is its vault login email); targetSubject = the probe's last id-shaped path segment, else its single
  * id-shaped selector value, never the actor id. Unbindable -> unchanged (the kernel fails closed without subjects). */
@@ -647,22 +554,17 @@ function evaluateLiveIntraTenantRbac(
   const rawExplicitPremise = matchHostRolePremise(input.hostRolePremises, probeDec.req, probeRank, bindSubjects)
   const requiredRoleNorm = norm(rawExplicitPremise?.requiredRole)
   const requiredRoleRank = requiredRoleNorm && Object.hasOwn(ROLE_RANK, requiredRoleNorm) ? ROLE_RANK[requiredRoleNorm]! : -1
-  const probeBodyCanon = probeDec.req.transport === 'rest' ? '' : canonicalizeMultiplexedBody(probe.requestBody)
-  // C21: with a host marker in the non-REST probe, the honest control carries a different free-text leaf; compare bodies modulo that leaf only.
-  const sameMultiplexedBody = (ex: IntraTenantRbacExchange): boolean => (readbackMarker
-    ? sameBodyModuloMarker(parseCanon(probeBodyCanon), parseCanon(canonicalizeMultiplexedBody(ex.requestBody)), readbackMarker)
-    : canonicalizeMultiplexedBody(ex.requestBody) === probeBodyCanon)
-  const isPrivilegedMatch = (ex: IntraTenantRbacExchange): boolean => {
+  // Kernel parity (`rbac-priv-control-parity.ts`): same concrete target by the kernel's own identity, byte-identical non-REST body.
+  const isPrivilegedEligible = (ex: IntraTenantRbacExchange): boolean => {
     if (ex.exchangeId === probe.exchangeId || (ex.seq ?? 0) >= (probe.seq ?? 0) || norm(ex.actorTenant) !== tenant || norm(ex.actorPersona) === norm(probe.actorPersona)) return false
     const exRole = norm(ex.actorRole), exRank = ROLE_RANK[exRole] ?? -1
     if (exRank <= probeRank || (requiredRoleNorm && (requiredRoleRank >= 0 ? exRank < requiredRoleRank : exRole !== requiredRoleNorm))) return false
     if (ex.status < 200 || ex.status >= 300 || (readbackMarker && exchangeTextHas(ex, readbackMarker, 'req'))) return false
-    if (probeDec.req.transport !== 'rest' && !sameMultiplexedBody(ex)) return false
-    const dec = decodeEx(ex)
-    return dec.req.operationKey === probeDec.req.operationKey && sameConcretePathAndQuery(ex, probe) && dec.outcome === 'ok'
+    return decodeEx(ex).outcome === 'ok'
   }
   const rankOfEx = (ex: IntraTenantRbacExchange): number => ROLE_RANK[norm(ex.actorRole)] ?? -1
-  const privCandidates = allExchanges.filter(isPrivilegedMatch).sort((a, b) => (rankOfEx(b) - rankOfEx(a)) || ((b.seq ?? 0) - (a.seq ?? 0)))
+  const parity = selectParityPrivilegedControls(allExchanges.filter(isPrivilegedEligible), probe, readbackMarker)
+  const privCandidates = parity.controls.sort((a, b) => (rankOfEx(b) - rankOfEx(a)) || ((b.seq ?? 0) - (a.seq ?? 0)))
   const explicitPriv = input.ownerExchangeId ? privCandidates.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const selectReadbackWindow = (priv: IntraTenantRbacExchange | undefined) => {
     const minSeq = priv?.seq ?? 0
@@ -734,6 +636,8 @@ function evaluateLiveIntraTenantRbac(
     ...(readbackMarker ? { readbackMarker } : {}), ...(readbackField ? { readbackField } : {}),
   }
   const verdict = createKernel().evaluateIntraTenantRbac(kernelInput); input.onRbacKernel?.(kernelInput, verdict)
+  // Host parity diagnosis: only marker-differing non-REST controls existed, so the kernel's missing control is that conflict.
+  const markerConflict = parity.markerConflict && verdict.rejectedBy === 'missing_privileged_control'
   const citedIds = [
     verdict.evidence.anonControlId ?? '', privilegedControl?.exchangeId ?? '',
     ...(useUnlock && unlock ? [unlock.before.exchangeId, probe.exchangeId, unlock.after.exchangeId] : [beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? '']),
@@ -744,8 +648,10 @@ function evaluateLiveIntraTenantRbac(
     expected: `${verdict.operationKey ?? probe.path} requires role ${verdict.evidence.requiredRole ?? 'owner'} and must reject ${verdict.evidence.actorRole ?? 'member'} (403)`,
   }) : undefined
   return {
-    confirmed: verdict.confirmed, oracleId: 'intra_tenant_rbac_bfla', rejectedBy: verdict.rejectedBy, reason: verdict.reason,
-    vulnClass: 'bfla', operationKey: verdict.operationKey, exchangeIds: citedIds, ...(receiptRow ? { receiptRow } : {}),
+    confirmed: verdict.confirmed, oracleId: 'intra_tenant_rbac_bfla', vulnClass: 'bfla',
+    rejectedBy: markerConflict ? PRIV_CONTROL_MARKER_CONFLICT : verdict.rejectedBy,
+    reason: markerConflict ? privControlMarkerConflictReason() : verdict.reason,
+    operationKey: verdict.operationKey, exchangeIds: citedIds, ...(receiptRow ? { receiptRow } : {}),
     evidence: { oracleId: 'intra_tenant_rbac_bfla', kernelConfirmed: verdict.confirmed, ...pickTruthy(verdict.evidence, {
       tenant: 'tenant', actorRole: 'actorRole', requiredRole: 'requiredRole', premiseKind: 'premiseKind', controlExchangeId: 'anonControlId' }) },
   }
