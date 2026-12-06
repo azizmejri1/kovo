@@ -89,7 +89,7 @@ import {
   resolveImpactClassForLabel,
   resolveReceiptRule,
 } from './oracle-spec.ts'
-
+import { isMissingAuthenticationLabel, verifyMissingAuthenticationReceipt } from './kernel/support/missing-authentication.ts'
 export const receiptIdSchema = z.string().trim().min(1).max(128)
 
 export const proofReceiptSchema = z.object({
@@ -543,8 +543,8 @@ export interface ReceiptVerification {
 }
 
 /** Classify a receipt's vulnerability label via the authoritative `OracleSpec` registry (`R3-13`). */
-export function receiptRuleFor(vulnClass: string, receipt?: { readonly oobEventIds: readonly string[] }): { rule: ReceiptVerification['rule']; impactClass?: ImpactClass } { const { rule, impactClass } = resolveReceiptRule(vulnClass, receipt); return impactClass ? { rule, impactClass } : { rule } }
-
+export function receiptRuleFor(vulnClass: string, receipt?: { readonly oobEventIds: readonly string[] }): { rule: ReceiptVerification['rule']; impactClass?: ImpactClass } { if (isMissingAuthenticationLabel(vulnClass)) return { rule: 'auth_bypass' }
+  const { rule, impactClass } = resolveReceiptRule(vulnClass, receipt); return impactClass ? { rule, impactClass } : { rule } }
 function reject(receipt: Pick<HostSanitizedReceipt, 'vulnClass' | 'claimedDelta'>, rule: ReceiptVerification['rule'], reason: string, failureCode: OracleFailureCode = 'oracle_disagreement'): ReceiptVerification { return { confirmed: false, vulnClass: receipt.vulnClass, rule, failureCode, reason, observed: receipt.claimedDelta, expected: 'host-recorded evidence that substantiates the claimed delta' } }
 
 function normalizePath(value: string | undefined): string { return (value ?? '').split('?')[0].split('#')[0].replace(/\/+$/, '').toLowerCase() }
@@ -1344,8 +1344,8 @@ export function verifyReceipt(
   if (rule === 'conserved_balance') {
     return verifyConservedBalanceReceipt(receipt, entriesById, transcriptOrder)
   }
-  if (rule === 'auth_bypass') {
-    return verifyAuthBypassReceipt(receipt, entriesById, entries)
+  if (rule === 'auth_bypass') { // CWE-306 (no denied control) has its own kernel verifier
+    return verifyMissingAuthenticationReceipt(receipt, entries) ?? verifyAuthBypassReceipt(receipt, entriesById, entries)
   }
 
   // Impact rules: re-run the shared oracle model over the recorded steps.
@@ -3674,19 +3674,19 @@ export function buildAgentScriptReceipt(input: {
       (headerValue(probe.requestHeaders, 'cookie') && headerValue(probe.requestHeaders, 'cookie') !== headerValue(control.requestHeaders, 'cookie')) ||
       probeWireHasHostCred,
     )
-    const isAuthBypass = isAuthBypassLabel(rawVuln) ||
+    const missingAuth = boundaryClass === 'auth' && isMissingAuthenticationLabel(rawVuln), isAuthBypass = isAuthBypassLabel(rawVuln) ||
       (boundaryClass === 'auth' && !rawVuln && !normalizedAuthHandle(control.actor) && !probeHasHostCredential)
     const probeMethod = probe.method.toUpperCase()
     // Mutating BOLA/BFLA boundary claims require persisted before/after readbacks (`impact` claim);
     // only non-mutating read boundaries map directly onto `bola`/`bfla`. Auth bypass / forged-token
     // proofs on protected endpoints may use GET/HEAD/POST when control is 401/403 and probe returns
     // structured protected data.
-    if (isAuthBypass) {
-      if (probeMethod !== 'GET' && probeMethod !== 'HEAD' && probeMethod !== 'POST') continue
+    if (missingAuth || isAuthBypass) { // CWE-306: assessMissingAuthenticationDifferential owns the method rule (explicit reject)
+      if (!missingAuth && !['GET', 'HEAD', 'POST'].includes(probeMethod)) continue
     } else if (probeMethod !== 'GET' && probeMethod !== 'HEAD') {
       continue
     }
-    const vulnClass = rawVuln && (isAuthBypassLabel(rawVuln) || resolveImpactClassForLabel(rawVuln))
+    const vulnClass = rawVuln && (missingAuth || isAuthBypassLabel(rawVuln) || resolveImpactClassForLabel(rawVuln))
       ? rawVuln
       : isAuthBypass
         ? 'auth_bypass'

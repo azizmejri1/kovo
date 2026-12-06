@@ -4056,16 +4056,16 @@ export function routeFamily(pathAndQuery: string | null | undefined): string {
 
 const MFA_CHALLENGE_RE = /\b(?:two[- ]?factor|2fa|mfa|otp|totp|one[- ]?time[- ]?(?:pass(?:word|code)?|code)|verification code|authenticator|challenge[- ]?required|mfa_required|step[- ]?up)\b/i
 const LOGIN_REDIRECT_RE = /\/(?:login|signin|sign-in|sso|auth|session|mfa|2fa|verify)\b/i
-/** Share-style routes: readable by anyone holding the link, so cross-tenant reads are by design. */
-const PUBLIC_ROUTE_RE = /\/(?:public|share|shared|embed|preview|open|link)(?:\/|$)/i
+/** Share-style routes: link holders may read them, so cross-tenant reads are by design. */
+export const PUBLIC_ROUTE_RE = /\/(?:public|share|shared|embed|preview|open|link)(?:\/|$)/i
 
-export type BoundaryArm = 'control_denied' | 'actor_differential' | null
+export type BoundaryArm = 'control_denied' | 'actor_differential' | 'auth_state_differential' | null
 
 export interface BoundaryAssessment {
   required: boolean
   satisfied: boolean
   boundaryClass: BoundaryClass
-  /** A control exchange that was denied or challenged (401/403, login redirect, MFA challenge, negative id). */
+  /** A denied/challenged control (401/403, login redirect, MFA challenge, negative id). */
   controlDenied: boolean
   controlKind: 'denied' | 'challenge' | 'negative_id' | null
   /** A variant exchange that crossed the same route family with data/state proof. */
@@ -4078,10 +4078,10 @@ export interface BoundaryAssessment {
 export interface BoundaryInput extends ImpactInput {
   /**
    * `true`  — the control arm is expected to be denied/challenged; a 2xx control is a spec error.
-   * `false` — documented escape for `access` claims whose control is legitimately allowed
+   * `false` — escape for `access` claims whose control is legitimately allowed
    *           (object differentials where both arms are served): the actor/precondition
-   *           differential is the boundary. Ignored for `auth` claims, which always need a denial.
-   * unset   — prefer control-denial evidence; fall back to the actor differential for `access`.
+   *           differential is the boundary. `auth` needs a denial (CWE-306 has its own kernel path).
+   * unset   — prefer a control denial; else the actor differential for `access`.
    */
   expectControlDenied?: boolean
 }
