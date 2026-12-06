@@ -15,6 +15,7 @@ import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { attestSiblingRolePremise, resolveVerifiedRolePremise } from '../src/server/discovery/audit/sibling-role-attestation.ts'
 import { autoResolvedRolePremises } from '../src/server/engine/tools/verify-finding-premises.ts'
+import { canonicalRoleOperationKey } from '../src/server/discovery/audit/policy-schema-premises.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>
@@ -757,19 +758,20 @@ function withRepo<T>(files: Files, fn: (root: string) => T): T {
   }
 }
 
-test('role premise lookup: /graphql and /metadata GraphQL mounts resolve one #gql: operation (never a bare path)', () => {
+test('role premise lookup: any GraphQL transport mount resolves one #gql: operation (never a bare path)', () => {
   const vuln = modelOf(gqlWorkspaceResolver('vulnerable'))
-  for (const mount of ['/graphql', '/metadata']) {
+  for (const mount of ['/graphql', '/metadata', '/api/metadata', '/metadata/graphql', '/v1/gql/:tenantId']) {
     const own = resolveVerifiedRolePremise(vuln, `POST ${mount}#gql:mutation:rotateApiKey`)
     assert.equal(own?.kind, 'whitebox_guard_premise', mount)
-    assert.equal(own?.operationKey, `POST ${mount}#gql:mutation:rotateApiKey`)
+    assert.equal(own?.operationKey, canonicalRoleOperationKey(`POST ${mount}#gql:mutation:rotateApiKey`))
   }
   for (const miss of [
     'POST /metadata#gql:mutation:unknownField',
+    'POST /metadata#gql:query:rotateApiKey',
     'POST /metadata',
-    'POST /api/metadata#gql:mutation:rotateApiKey',
-    'POST /metadata/graphql#gql:mutation:rotateApiKey',
+    'POST /graphql',
     'POST /metadata#rotateApiKey',
+    'POST /metadata#trpc:rotateApiKey',
   ]) {
     assert.equal(resolveVerifiedRolePremise(vuln, miss), undefined, miss)
   }

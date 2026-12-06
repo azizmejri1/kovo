@@ -105,13 +105,14 @@ export interface VerifiedRolePremise {
   readonly evidenceSummary: string
 }
 /**
- * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). GraphQL
- * operations keep their `#gql:` opId while the `/graphql` and `/metadata` mounts (one schema, two transports) collapse.
+ * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). A GraphQL
+ * operation is identified by its method and `#gql:` opId alone: the extractor's transport path is the universal default,
+ * never the deployed mount, so the opId binds on any GraphQL transport endpoint (a bare path never matches an opId).
  */
 const keyShape = (key: string): string =>
   key
     .replace(/\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|#|$)/g, '/:id')
-    .replace(/^(\S+ )\/(?:graphql|metadata)(?=#gql:)/i, '$1/graphql')
+    .replace(/^(\S+ )\/[^\s#]*(?=#gql:)/, '$1')
 const sameOperation = (hint: string, key: string): boolean =>
   keyShape(canonicalRoleOperationKey(hint)) === keyShape(key) || sameTrpcProcedure(hint, key)
 const floorOf = (roles: readonly string[]): string | undefined => rankRoles(privRoles(roles)).at(-1)
