@@ -35,8 +35,8 @@ import {
   carriedRequestText,
   isOkSetupWrite,
   isPatchableLeaf,
-  isSelfProfilePath,
   isStructuredOkRead,
+  latestPreferring,
   pickEchoingReadback,
   pruneIdOnlyActionSetup,
   seedSlotsOf,
@@ -311,16 +311,15 @@ function backResolveSetup(
   allow: ReadonlySet<string> | undefined,
 ): TraceStep | null {
   const carried = carriedValues([terminal])
+  // Only semantically ok victim writes back-resolve (also the same-path upsert resolver): a 4xx / error envelope
+  // (`{"id": <uuid>, "detail": ...}`) never minted the entity, so its leaves are never victim setup.
   const earlier = uncitedSteps(input, terminal, cited, allow, f => f.seq < terminal.fact.seq)
-  for (const s of earlier.reverse()) {
-    if (
-      !s.tpl.decoded.isReadOperation &&
-      isOkSetupWrite(s) &&
-      mintedValues(s).some(v => carried.has(v))
-    )
-      return s
-  }
-  return samePathVictimWrite(input.personas, terminal, earlier)
+    .filter(s => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s))
+    .reverse()
+  return (
+    earlier.find(s => mintedValues(s).some(v => carried.has(v))) ??
+    samePathVictimWrite(input.personas, terminal, earlier)
+  )
 }
 
 /**
@@ -338,6 +337,8 @@ function pickReadback(
   victimPersona: string,
   allow: ReadonlySet<string> | undefined,
   seedValues: readonly string[] = [],
+  // Victim entity values bound without a cited setup (the factory-seed target id the replayer rebinds every round).
+  boundValues: readonly string[] = [],
 ): TraceStep | null {
   const isVR = (s: TraceStep) =>
     s.persona === victimPersona && s !== terminal && s.tpl.decoded.isReadOperation
@@ -349,7 +350,7 @@ function pickReadback(
   const same = reads.find(s =>
     rest ? samePath(s) : s.tpl.operationKey === terminal.tpl.operationKey,
   )
-  const minted = new Set(setup.flatMap(mintedValues))
+  const minted = new Set([...setup.flatMap(mintedValues), ...boundValues])
   const bound = [...carriedValues([terminal])].filter(v => minted.has(v))
   const created = mintedValues(terminal)
   const binds = (s: TraceStep) =>
@@ -369,7 +370,7 @@ function pickReadback(
   // Cross-tenant write: the tenancy kernel's before readback must echo the victim seed, so a same-path read that never
   // echoes the setup's seeded value (a child listing) yields to a bound / structured victim read that does.
   const echoes = (s: TraceStep) => seedValues.some(v => (s.fact.rawResponseBody ?? '').includes(v))
-  const allowSelf = (s: TraceStep) => binds(s) || echoes(s)
+  const anchored = (s: TraceStep) => binds(s) || echoes(s)
   const needsEcho =
     seedValues.length > 0 &&
     !terminal.tpl.decoded.isReadOperation &&
@@ -392,21 +393,16 @@ function pickReadback(
   const structuredOk = (s: TraceStep) => !isNextAction || isStructuredOkRead(s)
   const hit =
     reads.find(s => binds(s) && structuredOk(s)) ??
-    bestFamilyRead(terminal, reads, allowSelf) ??
+    bestFamilyRead(terminal, reads, anchored) ??
     (!rest ? reads.find(s => samePath(s) && structuredOk(s)) : undefined) ??
-    (isNextAction
-      ? reads
-          .filter(isStructuredOkRead)
-          .filter(s => !isSelfProfilePath(s.tpl.decoded.key.pathTemplate))
-          .at(-1)
-      : undefined)
+    (isNextAction ? latestPreferring(reads.filter(isStructuredOkRead), anchored) : undefined)
   if (hit) return hit
   const logged = loggedReads()
   const loggedBound = logged.find(s => binds(s) && (rest || (samePath(s) && structuredOk(s))))
   if (loggedBound) return loggedBound
   return rest
     ? ([...logged].reverse().find(s => isOkRead(s) && samePath(s)) ?? null)
-    : bestFamilyRead(terminal, logged, allowSelf)
+    : bestFamilyRead(terminal, logged, anchored)
 }
 
 interface PlanSteps {
@@ -728,7 +724,8 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     }))
   const makeFactoryPlan = (factorySeed: FactorySeedPlan): TracePlan => {
     const victimPersona = factorySeed.victimPersona
-    const readback = pickReadback(input, steps, terminal, [], victimPersona, allow)
+    const bound = [factorySeed.targetValue]
+    const readback = pickReadback(input, steps, terminal, [], victimPersona, allow, [], bound)
     const anonKeeps = anonKeepsMutation(input, terminal, victimPersona)
     return mkPlan(victimPersona, { factorySeed, readback, anonKeepsMutation: anonKeeps })
   }
@@ -762,7 +759,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
         fail,
         jsonLeaves,
         templateOf: f => templateOf(f, allow),
-        maxTraceExchanges: MAX_TRACE_EXCHANGES,
       },
     )
     if (

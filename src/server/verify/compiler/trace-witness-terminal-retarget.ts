@@ -12,7 +12,7 @@
  * untouched confirmation kernel still settles the re-planned witness. Otherwise the original seed miss is returned.
  */
 import type { HostExchangeFact } from '../../host-fact-log.ts'
-import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
+import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type {
   JsonLeafWalk,
   ReplayTraceInput,
@@ -45,8 +45,7 @@ export interface SeedMissDeps {
     raw: string | null,
     headers: Readonly<Record<string, string>>,
   ) => JsonLeafWalk
-  readonly templateOf?: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
-  readonly maxTraceExchanges?: number
+  readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
 }
 
 const ALNUM_RE = /[A-Za-z0-9]/
@@ -106,16 +105,7 @@ function collectVictimWrites(
     if (f.seq >= writeSeq) break
     if (f.actor !== ctx.terminal.persona || citedIds.has(f.exchangeId)) continue
     if (f.status === null || f.status < 200 || f.status >= 300) continue
-    const tpl = deps.templateOf
-      ? deps.templateOf(f)
-      : decodeTemplate({
-          origin: f.origin,
-          method: f.method,
-          path: f.pathAndQuery,
-          headers: f.requestHeaders,
-          ...(f.rawRequestBody ? { body: f.rawRequestBody } : {}),
-        })
-    const step: TraceStep = { fact: f, persona: ctx.terminal.persona, tpl }
+    const step: TraceStep = { fact: f, persona: ctx.terminal.persona, tpl: deps.templateOf(f) }
     if (isWrite(step)) out.push(step)
   }
   return out
@@ -181,13 +171,8 @@ export function settleSeedMiss(
   const extraSetupIds: string[] = []
   const write = invertedTerminalWrite(ctx, deps, extraSetupIds)
   if (write) {
-    const withinCap =
-      deps.maxTraceExchanges === undefined ||
-      ctx.input.exchangeIds.length + extraSetupIds.length <= deps.maxTraceExchanges
-    const exchangeIds =
-      extraSetupIds.length > 0 && withinCap
-        ? [...extraSetupIds, ...ctx.input.exchangeIds]
-        : ctx.input.exchangeIds
+    // Every matched uncited parent write rides along; the planner's own cited-exchange ceiling fails loudly if exceeded.
+    const exchangeIds = [...extraSetupIds, ...ctx.input.exchangeIds]
     const replanned = deps.planTrace({
       ...ctx.input,
       exchangeIds,

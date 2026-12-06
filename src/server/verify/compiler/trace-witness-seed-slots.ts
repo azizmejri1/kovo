@@ -38,6 +38,8 @@ const SLUG_SEPARATOR_RE = /[_.:-]/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const UPPER_TOKEN_RE = /^[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*$/
 const LOWER_TOKEN_RE = /^[a-z0-9]+(?:[_.:-][a-z0-9]+)*$/
+// @syntactic-regex: identifier grammar — a single camelCase token (`inProgress`, `openText`) is a code literal, never prose.
+const CAMEL_TOKEN_RE = /^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$/
 const URL_OR_PATH_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|\/|www\.)/i
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const NUMERAL_RE = /^[-+]?\d+(?:[.,]\d+)*$/
@@ -54,50 +56,6 @@ const STRUCTURED_FORMATS: ReadonlySet<string> = new Set([
   'trpc-superjson',
   'trpc-batch',
 ])
-/**
- * Closed-set field keys (`status`, `type`, `kind`, ...): a single-token value under one of them (including camelCase
- * enum literals such as `inProgress` or `openText`) is an enum literal that never seeds (overwriting it turns the
- * replayed create into a 4xx).
- */
-const CLOSED_SET_KEYS: ReadonlySet<string> = new Set([
-  'type',
-  'status',
-  'kind',
-  'mode',
-  'role',
-  'state',
-  'format',
-  'locale',
-  'lang',
-  'language',
-  'currency',
-  'visibility',
-  'scope',
-  'provider',
-  'plan',
-  'tier',
-  'method',
-  'action',
-  'event',
-  'category',
-  'level',
-  'priority',
-  'frequency',
-  'interval',
-  'unit',
-  'direction',
-  'order',
-  'sort',
-  'theme',
-  'color',
-  'icon',
-  'channel',
-  'trigger',
-  'region',
-])
-
-const isClosedSetKey = (key: string): boolean => CLOSED_SET_KEYS.has(key.toLowerCase())
-
 export const isPatchableLeaf = (leaf: SlotNode): boolean =>
   leaf.mutable &&
   leaf.kind === 'scalar' &&
@@ -141,12 +99,19 @@ export function isEnumShaped(v: string): boolean {
   return LOWER_TOKEN_RE.test(v) && v.split(/[_.:-]/).length < SLUG_MIN_SEGMENTS
 }
 
-/** Closed-set literal of THIS slot: GraphQL String literals and non-Name variable values are never enum values. */
+/** Code-identifier literal (`OIDC`, `READ_WRITE`, `inProgress`): an UPPER_CASE or camelCase single token, never prose. */
+const isIdentifierLiteral = (v: string): boolean =>
+  v.length <= ENUM_TOKEN_CHARS && (UPPER_TOKEN_RE.test(v) || CAMEL_TOKEN_RE.test(v))
+
+/**
+ * Closed-set literal of THIS slot (enum-shaped or a camelCase identifier): GraphQL String literals and non-Name variable
+ * values are never enum values.
+ */
 function isClosedSetLeaf(leaf: SlotNode): boolean {
   const v = String(leaf.value)
   if (leaf.meta?.graphqlInlineArg === true) return false
   if (leaf.meta?.graphqlVariable === true && !GRAPHQL_NAME_RE.test(v)) return false
-  return isEnumShaped(v)
+  return isEnumShaped(v) || isIdentifierLiteral(v)
 }
 
 /**
@@ -246,9 +211,10 @@ function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
 }
 
 /**
- * Seed slot per victim setup step (exactly one path each): a free-text field the terminal response leaks, else one the
- * setup response echoes, else a leaked lower-case enum-shaped field, else (additive) a short lower-case token the setup
- * response echoes under a non-closed-set key (`data.q1: "hello"`, `name: "my-survey"`; never `status` / `type`). With no leaked / echoed slot in any
+ * Seed slot per victim setup step (exactly one path each), by value shape only (never by key name): a free-text field
+ * the terminal response leaks, else one the setup response echoes, else a leaked lower-case enum-shaped field, else
+ * (only when the terminal leaks no seedable slot of the step) a short lower-case token the setup response echoes
+ * (`data.q1: "hello"`). Code-identifier literals (`OIDC`, `inProgress`) never seed. With no leaked / echoed slot in any
  * step, the latest step's best unleaked free-text field. `carried` is the attacker request text (reused values never seed).
  * Last resort (no free-text slot anywhere): the latest step's client-authored slug (`log` attests it was never minted).
  */
@@ -261,10 +227,7 @@ export function seedSlotsOf(
   const out = new Map<TraceStep, string[]>()
   const free = (ls: readonly SlotNode[]) => ls.filter(l => !isClosedSetLeaf(l))
   const lowerEnum = (ls: readonly SlotNode[]) =>
-    ls.filter(l => isClosedSetLeaf(l) && !UPPER_TOKEN_RE.test(String(l.value)))
-  // Single-token values under closed-set keys (`status: "inProgress"`, `type: "link"`) are enum literals and never seed.
-  const openKeys = (ls: readonly SlotNode[]) =>
-    ls.filter(l => !isClosedSetKey(slotKey(l.path)) || /\s/.test(String(l.value).trim()))
+    ls.filter(l => isClosedSetLeaf(l) && !isIdentifierLiteral(String(l.value)))
   const seedable = (s: TraceStep) =>
     stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)) && isSeedableLeaf(l))
   for (const s of setup) {
@@ -272,15 +235,15 @@ export function seedSlotsOf(
     const leaked = leaves.filter(l => terminalResp.includes(String(l.value)))
     const echoed = leaves.filter(l => (s.fact.rawResponseBody ?? '').includes(String(l.value)))
     const pick =
-      bestSlot(openKeys(free(leaked))) ??
-      bestSlot(openKeys(free(echoed))) ??
-      bestSlot(openKeys(lowerEnum(leaked))) ??
-      bestSlot(openKeys(lowerEnum(echoed)))
+      bestSlot(free(leaked)) ??
+      bestSlot(free(echoed)) ??
+      bestSlot(lowerEnum(leaked)) ??
+      (leaked.length === 0 ? bestSlot(lowerEnum(echoed)) : null)
     if (pick) out.set(s, [pick.path])
   }
   if (out.size > 0) return out
   for (const s of [...setup].reverse()) {
-    const pick = bestSlot(openKeys(free(seedable(s))))
+    const pick = bestSlot(free(seedable(s)))
     if (pick) return new Map([[s, [pick.path]]])
   }
   if (!log) return out
@@ -325,20 +288,6 @@ export function seedSlotMissingDetail(
 // ---------------------------------------------------------------------------------------------------------------
 // Step response / readback family classifiers shared by witness planning, factory seeding, and replay mode selection
 // ---------------------------------------------------------------------------------------------------------------
-
-const SELF_PROFILE_SEGMENTS: ReadonlySet<string> = new Set([
-  'me',
-  'session',
-  'sessions',
-  'auth',
-  'profile',
-  'account',
-])
-export const isSelfProfilePath = (pathTemplate: string): boolean =>
-  pathTemplate
-    .toLowerCase()
-    .split('/')
-    .some(seg => SELF_PROFILE_SEGMENTS.has(seg))
 
 function headerContentType(headers: Readonly<Record<string, string>>): string {
   for (const [k, v] of Object.entries(headers)) {
@@ -473,11 +422,7 @@ const opParts = (tpl: CompiledRequestTemplate) => {
 const mountOf = (p: string): string => p.slice(0, p.lastIndexOf('/'))
 
 /** Same-resource read family of a multiplexed write (tRPC router, GraphQL stem, Next-Action page/API/Flight). */
-function sameFamilyRead(
-  terminal: TraceStep,
-  s: TraceStep,
-  allowSelf?: (step: TraceStep) => boolean,
-): boolean {
+function sameFamilyRead(terminal: TraceStep, s: TraceStep): boolean {
   const t = terminal.tpl.decoded
   const r = s.tpl.decoded
   if (t.key.origin !== r.key.origin) return false
@@ -497,7 +442,6 @@ function sameFamilyRead(
   }
   if (t.transport === 'next-action') {
     if (r.transport !== 'rest' || !r.isReadOperation || !isStructuredOkRead(s)) return false
-    if (isSelfProfilePath(r.key.pathTemplate) && !allowSelf?.(s)) return false
     if (r.key.pathTemplate === t.key.pathTemplate || r.key.pathTemplate.startsWith('/api/'))
       return true
     return headerContentType(s.fact.responseHeaders).includes('text/x-component')
@@ -515,23 +459,37 @@ function fieldOverlap(terminal: TraceStep, s: TraceStep): number {
   return [...sent].filter(k => seen.has(k)).length
 }
 
-/** Highest-overlap same-family readback candidate in `pool`. */
+/** Latest step in `pool` satisfying `preferred`, else the latest step (`null` for an empty pool). */
+export const latestPreferring = (
+  pool: readonly TraceStep[],
+  preferred: (s: TraceStep) => boolean,
+): TraceStep | null => [...pool].reverse().find(preferred) ?? pool.at(-1) ?? null
+
+/**
+ * Best same-family readback candidate in `pool`: an `anchored` read (binds the victim entity or echoes the victim seed)
+ * first, so an unanchored structured read (a caller-profile JSON that never binds the entity) only wins when nothing
+ * anchors; then the highest request/response field overlap, latest on ties.
+ */
 export function bestFamilyRead(
   terminal: TraceStep,
   pool: readonly TraceStep[],
-  allowSelf?: (step: TraceStep) => boolean,
+  anchored: (step: TraceStep) => boolean,
 ): TraceStep | null {
   let best: TraceStep | null = null
-  let bestScore = -1
+  let bestRank: readonly [number, number] = [-1, -1]
   for (const s of pool) {
-    if (!isOkStatus(s) || !sameFamilyRead(terminal, s, allowSelf)) continue
-    const score = fieldOverlap(terminal, s)
-    if (score >= bestScore) [best, bestScore] = [s, score]
+    if (!isOkStatus(s) || !sameFamilyRead(terminal, s)) continue
+    const rank = [anchored(s) ? 1 : 0, fieldOverlap(terminal, s)] as const
+    if (rank[0] > bestRank[0] || (rank[0] === bestRank[0] && rank[1] >= bestRank[1]))
+      [best, bestRank] = [s, rank]
   }
   return best
 }
 
-/** Pick the best structured (JSON/Flight, non-HTML) or victim Flight Server Action readback echoing a victim seed. */
+/**
+ * Pick the best structured (JSON/Flight, non-HTML) or victim Flight Server Action readback echoing a victim seed. Echo is
+ * required: a read that never returns the victim's seeded text (a caller-profile JSON) is never picked.
+ */
 export function pickEchoingReadback(args: {
   readonly citedReads: readonly TraceStep[]
   readonly loggedReads: readonly TraceStep[]
@@ -547,12 +505,8 @@ export function pickEchoingReadback(args: {
   const structured = [...citedStructured, ...loggedStructured]
   const restHit =
     structured.find(s => args.binds(s) && args.echoes(s)) ??
-    [...citedStructured]
-      .reverse()
-      .find(s => !isSelfProfilePath(s.tpl.decoded.key.pathTemplate) && args.echoes(s)) ??
-    [...loggedStructured]
-      .reverse()
-      .find(s => !isSelfProfilePath(s.tpl.decoded.key.pathTemplate) && args.echoes(s))
+    [...citedStructured].reverse().find(args.echoes) ??
+    [...loggedStructured].reverse().find(args.echoes)
   if (restHit) return restHit
   const flightPool = args.allSteps.filter(
     s => isVictimFlightReadback(s, args.victimPersona, args.terminal, args.setup) && args.echoes(s),

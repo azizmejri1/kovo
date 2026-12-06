@@ -14,6 +14,7 @@ import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
 import {
+  attackerOwnedValuesOf,
   resolveFactorySeed,
   type WitnessEntityFactoryPort,
 } from '../src/server/verify/compiler/trace-witness-factory-seed.ts'
@@ -25,6 +26,7 @@ import {
 } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import {
+  bestFamilyRead,
   carriedRequestText,
   seedSlotsOf,
 } from '../src/server/verify/compiler/trace-witness-seed-slots.ts'
@@ -402,23 +404,53 @@ test('1: short echoed answer seeds body.data.q1 on destructive Server Action (vu
     assert.equal(res.verdict.rejectedBy, 'kernel:tenancy_canary')
   }
 
-  // Closed-set keys (`status: 'inProgress'`, `type: 'link'`), UPPER_TOKEN enums, and non-echoed lower tokens never seed.
+  // Value shape only (never key names): camelCase / UPPER_CASE identifier literals never seed, even when echoed; an echoed
+  // short lower-case token is a last resort beneath echoed free text, and only when the terminal leaks no slot.
   const log = new HostFactLog()
   const origin = 'http://seed-guard.local'
-  const closedOnly = synthStep(log, origin, {
+  const identOnly = synthStep(log, origin, {
     persona: 'org_a_owner',
     method: 'POST',
     path: '/api/v1/management/surveys',
-    body: { status: 'inProgress', type: 'link', mode: 'OIDC', region: 'us-east' },
+    body: { status: 'inProgress', kind: 'openText', mode: 'OIDC', access: 'READ_WRITE' },
     resBody: JSON.stringify({
       id: 'srv1',
       status: 'inProgress',
-      type: 'link',
+      kind: 'openText',
       mode: 'OIDC',
-      region: 'us-east',
+      access: 'READ_WRITE',
     }),
   })
-  assert.equal(seedSlotsOf([closedOnly], '', '').size, 0, 'closed-set keys never seed')
+  assert.equal(seedSlotsOf([identOnly], '', '').size, 0, 'identifier literals never seed')
+  const mixed = synthStep(log, origin, {
+    persona: 'org_a_owner',
+    method: 'POST',
+    path: '/api/v1/management/surveys',
+    body: { status: 'inProgress', type: 'link', title: 'Quarterly feedback' },
+    resBody: JSON.stringify({
+      id: 'srv2',
+      status: 'inProgress',
+      type: 'link',
+      title: 'Quarterly feedback',
+    }),
+  })
+  assert.deepEqual(
+    [...seedSlotsOf([mixed], '', '').values()],
+    [['body.title']],
+    'echoed free text wins',
+  )
+  const leakedFree = synthStep(log, origin, {
+    persona: 'org_a_owner',
+    method: 'POST',
+    path: '/api/v1/management/surveys',
+    body: { type: 'link', note: 'see attached' },
+    resBody: JSON.stringify({ id: 'srv3', type: 'link' }),
+  })
+  assert.deepEqual(
+    [...seedSlotsOf([leakedFree], '', '{"note":"see attached"}').values()],
+    [['body.note']],
+    'a terminal-leaked free-text slot beats an echoed lower-case token',
+  )
   const upperOnly = synthStep(log, origin, {
     persona: 'org_a_owner',
     method: 'POST',
@@ -472,7 +504,59 @@ test('2: resolveFactorySeed picks body.0.surveyId regardless of key order; planT
   const attOrg = 'org-org-b'
   const attProj = 'proj-org-b'
   const victimSurvey = 'srv_991122'
-  const owned = new Set([attOrg, attProj])
+
+  // Attacker-owned scope ids come from the attacker's own recorded responses (values its request never carried), as on
+  // live scans; an IDOR read addressing the victim id carries it, and victim responses unpin it, so it is never owned.
+  const ownLog = new HostFactLog()
+  synthStep(ownLog, origin, {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: '/api/v2/me',
+    resBody: JSON.stringify({ data: { organizationId: attOrg, projectId: attProj } }),
+  })
+  synthStep(ownLog, origin, {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: `/api/v1/surveys/${victimSurvey}`,
+    resBody: JSON.stringify({ data: { id: victimSurvey, organizationId: 'org-org-a' } }),
+  })
+  synthStep(ownLog, origin, {
+    persona: 'org_a_owner',
+    method: 'GET',
+    path: '/api/v1/surveys',
+    resBody: JSON.stringify({ data: [{ id: victimSurvey, organizationId: 'org-org-a' }] }),
+  })
+  const ownTerm = synthStep(ownLog, origin, {
+    persona: 'org_b_owner',
+    method: 'POST',
+    path: '/surveys',
+    headers: actionHeaders(RESET_ACTION),
+    body: [{ organizationId: attOrg, projectId: attProj, surveyId: victimSurvey }],
+    resHeaders: { 'content-type': 'text/x-component' },
+    resBody: flightFrame({ success: true }),
+  })
+  const owned = attackerOwnedValuesOf({
+    sourceLog: ownLog,
+    personas,
+    terminal: ownTerm,
+    tenantHeadersByTenant: new Map(),
+    templateOf: f =>
+      decodeTemplate({
+        origin: f.origin,
+        method: f.method,
+        path: f.pathAndQuery,
+        headers: f.requestHeaders,
+        ...(f.rawRequestBody ? { body: f.rawRequestBody } : {}),
+      }),
+  })
+  assert.ok(
+    owned.has(attOrg) && owned.has(attProj),
+    'attacker response scope ids are attacker-owned',
+  )
+  assert.ok(
+    !owned.has(victimSurvey),
+    'victim id (carried by the IDOR read, seen by the victim) is never owned',
+  )
 
   const permutations: Array<Record<string, string>> = [
     { organizationId: attOrg, projectId: attProj, surveyId: victimSurvey },
@@ -490,14 +574,26 @@ test('2: resolveFactorySeed picks body.0.surveyId regardless of key order; planT
       resHeaders: { 'content-type': 'text/x-component' },
       resBody: flightFrame({ success: true }),
     })
-    // Both with attackerOwnedValues AND with container-key deprioritization alone, surveyId wins.
-    for (const attVals of [owned, undefined]) {
-      const seed = resolveFactorySeed(personas, term, [], attVals)
-      assert.ok(seed, JSON.stringify(argObj))
-      assert.equal(seed.targetSlot, 'body.0.surveyId', JSON.stringify(seed))
-      assert.equal(seed.targetValue, victimSurvey)
-      assert.equal(seed.kindHints[0], 'survey')
-    }
+    // Structural rank only (never key names): the attacker's own scope ids yield to the remaining entity ref.
+    const seed = resolveFactorySeed(personas, term, [], owned)
+    assert.ok(seed, JSON.stringify(argObj))
+    assert.equal(seed.targetSlot, 'body.0.surveyId', JSON.stringify(seed))
+    assert.equal(seed.targetValue, victimSurvey)
+    assert.equal(seed.kindHints[0], 'survey')
+
+    // With no attacker-owned evidence, the arg echoed in a terminal path segment wins.
+    const pathLog = new HostFactLog()
+    const pathTerm = synthStep(pathLog, origin, {
+      persona: 'org_b_owner',
+      method: 'POST',
+      path: `/environments/env-org-b/surveys/${victimSurvey}/summary`,
+      headers: actionHeaders(RESET_ACTION),
+      body: [argObj],
+      resHeaders: { 'content-type': 'text/x-component' },
+      resBody: flightFrame({ success: true }),
+    })
+    const pathSeed = resolveFactorySeed(personas, pathTerm, [])
+    assert.equal(pathSeed?.targetSlot, 'body.0.surveyId', JSON.stringify(pathSeed))
   }
 
   // planTrace fallback: victim only sent an ID-only Server Action read before terminal, with entityFactory wired.
@@ -995,4 +1091,74 @@ test('6: Mode D handleProveAccessBoundary with json/jsonBody preserves Server Ac
   assert.equal(sent[3]!.body, JSON.stringify([{ surveyId: 's2' }]))
   assert.deepEqual(outJsonBody.claim.controlRequestBody, [{ surveyId: 'own-s2' }])
   assert.deepEqual(outJsonBody.claim.probeRequestBody, [{ surveyId: 's2' }])
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// 7. Structural readback ranking + error-envelope back-resolution (no English path / key lists)
+// ---------------------------------------------------------------------------------------------------------------
+
+test('7: bestFamilyRead ranks an anchored read above a later unanchored caller-profile read; 2xx error envelopes never back-resolve', () => {
+  const origin = 'http://rank-guard.local'
+  const personas = makePersonas(origin)
+  const log = new HostFactLog()
+  const boundRead = synthStep(log, origin, {
+    persona: 'org_a_owner',
+    method: 'GET',
+    path: '/api/v1/surveys/srv_4242',
+    resBody: JSON.stringify({ data: { id: 'srv_4242', title: 'Retention' } }),
+  })
+  const profileRead = synthStep(log, origin, {
+    persona: 'org_a_owner',
+    method: 'GET',
+    path: '/api/v2/me',
+    resBody: JSON.stringify({ data: { organizationId: 'org-org-a', surveyId: 'x' } }),
+  })
+  const terminal = synthStep(log, origin, {
+    persona: 'org_b_owner',
+    method: 'POST',
+    path: '/environments/env-org-b/surveys/srv_4242/summary',
+    headers: actionHeaders(RESET_ACTION),
+    body: [{ surveyId: 'srv_4242' }],
+    resHeaders: { 'content-type': 'text/x-component' },
+    resBody: flightFrame({ success: true }),
+  })
+  const pool = [boundRead, profileRead]
+  assert.equal(
+    bestFamilyRead(terminal, pool, s => s === boundRead),
+    boundRead,
+    'anchored read wins',
+  )
+  assert.equal(
+    bestFamilyRead(terminal, pool, () => false),
+    profileRead,
+    'unanchored: latest/overlap',
+  )
+
+  // A victim same-path upsert answered `200 + errors[]` (an error envelope, not a write) never back-resolves as setup.
+  const elog = new HostFactLog()
+  const upsert = synthStep(elog, origin, {
+    persona: 'org_a_owner',
+    method: 'PUT',
+    path: '/api/v1/docs/doc_7711',
+    body: { content: 'Board minutes draft' },
+    resBody: JSON.stringify({
+      errors: [{ message: 'forbidden', extensions: { code: 'FORBIDDEN' } }],
+    }),
+  })
+  const read = synthStep(elog, origin, {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: '/api/v1/docs/doc_7711',
+    resBody: JSON.stringify({ id: 'doc_7711', content: 'Board minutes draft' }),
+  })
+  const planned = planTrace({
+    sourceLog: elog,
+    exchangeIds: [read.fact.exchangeId],
+    terminalExchangeId: read.fact.exchangeId,
+    personas,
+    transport: noTransport,
+  })
+  assert.ok(isFailure(planned), JSON.stringify(planned))
+  assert.equal(planned.failureCode, 'no_victim_setup', JSON.stringify(planned))
+  assert.ok(upsert.fact.status === 200)
 })

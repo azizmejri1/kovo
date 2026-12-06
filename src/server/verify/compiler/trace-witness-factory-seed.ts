@@ -20,7 +20,7 @@ import {
 } from './trace-witness-modes.ts'
 import type { TraceStep, WitnessReplayFailure } from './trace-witness-plan.ts'
 import { recordRoundExchange } from './trace-witness-round-recorder.ts'
-import { isOkSetupWrite, isSelfProfilePath } from './trace-witness-seed-slots.ts'
+import { isOkSetupWrite } from './trace-witness-seed-slots.ts'
 
 /** Setup-arm request/response as the factory sends it (structural `WorldSetupRequest` / `WorldSetupResponse`). */
 export interface FactorySetupRequest {
@@ -95,22 +95,6 @@ const idStem = (key: string): string => {
   const stem = key.replace(ID_SUFFIX_RE, '')
   return stem !== key ? stem : ''
 }
-/** Scope-container FK stems (`organizationId`, `projectId`, ...): deprioritized beneath leaf entity ids in body args. */
-const CONTAINER_ID_STEMS: ReadonlySet<string> = new Set([
-  'org',
-  'organization',
-  'organisation',
-  'workspace',
-  'account',
-  'project',
-  'environment',
-  'team',
-])
-const isContainerIdKey = (key: string): boolean => {
-  const stem = idStem(key).toLowerCase()
-  return stem !== '' && CONTAINER_ID_STEMS.has(stem)
-}
-
 /**
  * Entity-kind stem of a path-parameter id target: the template param name (`{surveyId}`), else any other slot in the
  * same frame carrying the same value (`0.surveyId` -> `survey`), else the singularized preceding path segment.
@@ -141,11 +125,11 @@ export const carriesSecondaryFkSlot = (terminal: TraceStep): boolean =>
   )
 
 /**
- * Rank non-REST body entity-ref leaves (`[{ organizationId, projectId, surveyId }]`):
- *   1. non-attacker-owned values ahead of values in `attackerOwnedValues`,
+ * Rank non-REST body entity-ref leaves (`[{ organizationId, projectId, surveyId }]`) purely structurally, never by key
+ * name:
+ *   1. non-attacker-owned values ahead of values in `attackerOwnedValues` (the attacker's own scope ids),
  *   2. values echoed in a URL path segment of `terminal` (deeper segment first),
- *   3. non-container entity keys ahead of scope-container keys (`organizationId`, `projectId`, `environmentId`, ...),
- *   4. original argument order.
+ *   3. original argument order.
  */
 function pickBodyTarget(
   bodyTargets: readonly SlotNode[],
@@ -158,15 +142,13 @@ function pickBodyTarget(
       const val = scalar(leaf) ?? ''
       const attackerOwned = attackerOwnedValues?.has(val) ? 1 : 0
       const pathIdx = val ? pathSegs.lastIndexOf(val) : -1
-      const container = isContainerIdKey(leafKey(leaf.path)) ? 1 : 0
-      return { leaf, idx, attackerOwned, pathIdx, container }
+      return { leaf, idx, attackerOwned, pathIdx }
     })
     .sort(
       (a, b) =>
         a.attackerOwned - b.attackerOwned ||
         (b.pathIdx >= 0 ? 1 : 0) - (a.pathIdx >= 0 ? 1 : 0) ||
         b.pathIdx - a.pathIdx ||
-        a.container - b.container ||
         a.idx - b.idx,
     )[0]?.leaf
 }
@@ -217,7 +199,10 @@ function resolveSeed(
   return { victimPersona, kindHints, targetValue, targetSlot: target.path }
 }
 
-/** Values structurally owned by the attacker tenant (tenantRef, ledger, tenant headers, self reads, own creates). */
+/**
+ * Values structurally owned by the attacker tenant: tenantRef, ledger, tenant headers, and every value an ok attacker
+ * response returned unprompted (self reads, own creates), minus values any victim-tenant response also returned.
+ */
 export function attackerOwnedValuesOf(args: {
   readonly sourceLog: HostFactLog
   readonly personas: ReadonlyMap<string, ResolvedPersona>
@@ -256,13 +241,12 @@ export function attackerOwnedValuesOf(args: {
       for (const v of leaves.values()) victimVals.add(v)
       continue
     }
+    // Unprompted values: a semantically ok attacker response (self read or own create) returning a value the attacker's
+    // request never carried (an IDOR read addressing a victim id carries it, so that id is never attacker-owned).
     const step: TraceStep = { fact: f, persona: f.actor, tpl: args.templateOf(f) }
-    if (isSelfProfilePath(step.tpl.decoded.key.pathTemplate)) {
-      for (const v of leaves.values()) owned.add(v)
-    } else if (!step.tpl.decoded.isReadOperation && isOkSetupWrite(step)) {
-      const sent = `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
-      for (const v of leaves.values()) if (!sent.includes(v)) owned.add(v)
-    }
+    if (!isOkSetupWrite(step)) continue
+    const sent = `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
+    for (const v of leaves.values()) if (!sent.includes(v)) owned.add(v)
   }
   for (const v of victimVals) if (!pinned.has(v)) owned.delete(v)
   return owned
