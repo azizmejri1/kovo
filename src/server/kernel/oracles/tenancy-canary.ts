@@ -4,8 +4,7 @@ import {
 } from '../../protocol/operation-ir.ts'
 import { gqlPartialSurvivingData, selectorValues } from '../fact-graph/builder.ts'
 import {
-  hasReflectionInRequest, hasSubstantiveJson, isHttp2xx,
-  isNotFoundOutcome, isSubstantiveSuccess,
+  hasReflectionInRequest, isHttp2xx, isSubstantiveSuccess,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
@@ -23,7 +22,7 @@ import { evaluateBoundaryWitness } from './boundary-witness.ts'
 import { assessPeerIsolation, assessPeerTier, assessUnauthClaim, assessUnauthPrivateWitness } from './tenancy-peer-unauth.ts'
 import { walkJsonLeaves } from '../wire-leaves.ts'
 import {
-  deleteParentFk, innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap,
+  deleteParentFk, innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap, victimCanaryDeleted,
 } from './tenancy-context-swap.ts'
 
 export type TenancyCanaryMode = 'read' | 'write' | 'delete' | 'secondary_fk_write'
@@ -468,11 +467,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
         || !objectBoundCanary(stripErrorSubtrees(responseLeaf(afterFact)), victimId, input.mutationCanary!)) {
         return fail('mutation_canary_not_in_bound_object', 'mutation absent from object', evPub)
       }
-    } else {
-      const deleted = isNotFoundOutcome(afterFact) || afterFact.semanticOutcome === 'not_found'
-        || (isSubstantiveSuccess(afterFact) && (afterFact.responseJson === undefined || hasSubstantiveJson(afterFact.responseJson))
-          && !dataPayloadContainsCanary(after, afterFact, input.victimCanary) && !rawResponseContainsCanary(after, input.victimCanary))
-      if (!deleted) return fail('victim_canary_not_deleted', 'deletion unproven', evPub)
+    } else if (!victimCanaryDeleted(after, anchorFact, afterFact, input.victimCanary)) {
+      return fail('victim_canary_not_deleted', 'deletion unproven', evPub)
     }
   }
   const endWindow = mode === 'read' ? probe : input.afterReadExchange!

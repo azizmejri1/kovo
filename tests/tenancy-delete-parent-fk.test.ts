@@ -12,8 +12,14 @@ import {
   type TenancyCanaryExchange,
   type TenancyCanaryInput,
 } from '../src/server/kernel/oracles/tenancy-canary.ts'
-import { deleteParentFk } from '../src/server/kernel/oracles/tenancy-context-swap.ts'
-import { buildOracleFactGraph } from '../src/server/kernel/oracles/tenancy-visibility.ts'
+import {
+  deleteParentFk,
+  victimCanaryDeleted,
+} from '../src/server/kernel/oracles/tenancy-context-swap.ts'
+import {
+  buildOracleFactGraph,
+  oracleFactId,
+} from '../src/server/kernel/oracles/tenancy-visibility.ts'
 
 const CANARY = 'kovo_tc_5d1e9a7c3b2f4e6a8c0d2b4f6e8a1c3d'
 const MUTATION = 'kovo_tc_a8c0d2b4f6e8a1c3d5e7f9b1d3c5e7a9'
@@ -393,4 +399,103 @@ test('tenancy delete parent FK: ownership is victim-persona bound (peer own pare
     deleteInput({ ...unscoped, transcript: [surveyRead({ id: SURVEY_A, name: 'nps' }), mint] }),
   )
   assert.equal(priv.confirmed, true, priv.reason)
+})
+
+// Empty-collection after-readback: `{"data":[...canary...]}` -> `{"data":[]}` (Formbricks list readback after the sole item is reset).
+const emptyRead = (responseJson: unknown, over: Partial<TenancyCanaryExchange> = {}) =>
+  tex({
+    exchangeId: 'after',
+    seq: 10,
+    method: 'GET',
+    path: listPath,
+    ...ownerA,
+    responseJson,
+    ...over,
+  })
+const envelopes = (rec: unknown) =>
+  [
+    [{ data: [rec] }, { data: [] }],
+    [[rec], []],
+    [{ data: { responses: [rec] } }, { data: { responses: [] } }],
+    [{ items: [rec], total: 1 }, { items: [] }],
+  ] as const
+
+test('tenancy delete empty collection: matched emptied canary list readback confirms', () => {
+  for (const [beforeJson, afterJson] of envelopes(victimRecord())) {
+    const v = verdictOf(
+      deleteInput({
+        before: { ...before(), responseJson: beforeJson },
+        after: emptyRead(afterJson),
+      }),
+    )
+    assert.equal(v.confirmed, true, `${JSON.stringify(afterJson)}: ${v.reason}`)
+    assert.equal(v.rejectedBy, null)
+  }
+})
+
+test('tenancy delete empty collection: clean twin (canary list survives) stays rejected', () => {
+  for (const [beforeJson] of envelopes(victimRecord())) {
+    const v = verdictOf(
+      deleteInput({
+        before: { ...before(), responseJson: beforeJson },
+        after: emptyRead(beforeJson),
+      }),
+    )
+    assert.equal(v.confirmed, false, JSON.stringify(beforeJson))
+    assert.equal(v.rejectedBy, 'victim_canary_not_deleted', JSON.stringify(beforeJson))
+  }
+})
+
+test('tenancy delete empty collection: bare empty / mismatched / denial bodies never prove deletion (0 FP)', () => {
+  const rejected: Array<[string, TenancyCanaryExchange]> = [
+    ['zero-byte 200', emptyRead(undefined, { responseBody: '' })],
+    ['200 {}', emptyRead({})],
+    ['200 null', emptyRead(null)],
+    ['204', emptyRead(undefined, { status: 204 })],
+    ['200 {"ok":true}', emptyRead({ ok: true })],
+    ['200 {"error"}', emptyRead({ error: 'not_found_or_forbidden' })],
+    ['mismatched key', emptyRead({ other: [] })],
+    ['extra foreign key', emptyRead({ data: [], message: 'forbidden' })],
+    ['error envelope', emptyRead({ data: [], error: { code: 'FORBIDDEN' } })],
+    ['success false', emptyRead({ data: [], success: false })],
+    ['denied status', emptyRead({ data: [] }, { status: 403 })],
+    ['top-level vs envelope', emptyRead([])],
+    ['envelope collapsed to object', emptyRead({ data: {} })],
+    ['nested list key moved', emptyRead({ data: { items: [] } })],
+  ]
+  for (const [label, afterEx] of rejected) {
+    const v = verdictOf(deleteInput({ after: afterEx }))
+    assert.equal(v.confirmed, false, label)
+    assert.equal(v.rejectedBy, 'victim_canary_not_deleted', label)
+  }
+  // A list that never held the canary (anchor canary lives elsewhere) cannot vouch by emptying.
+  const sideList = { data: [victimRecord()], related: [{ id: RESP_B }] }
+  const side = verdictOf(
+    deleteInput({
+      before: { ...before(), responseJson: sideList },
+      after: emptyRead({ related: [] }),
+    }),
+  )
+  assert.equal(side.confirmed, false)
+  assert.equal(side.rejectedBy, 'victim_canary_not_deleted')
+})
+
+test('tenancy delete empty collection: typed denial / job stub / masked empty lists never prove deletion', () => {
+  const b = before(),
+    a = emptyRead({ data: [] })
+  const g = buildOracleFactGraph([b, a])
+  const anchorFact = g.exchangesById.get(oracleFactId(b))!,
+    afterFact = g.exchangesById.get(oracleFactId(a))!
+  assert.equal(victimCanaryDeleted(a, anchorFact, afterFact, CANARY), true)
+  for (const flag of ['hasTypedDenialError', 'isJobStub', 'isMasked'] as const) {
+    assert.equal(
+      victimCanaryDeleted(a, anchorFact, { ...afterFact, [flag]: true }, CANARY),
+      false,
+      flag,
+    )
+  }
+  assert.equal(
+    victimCanaryDeleted(a, anchorFact, { ...afterFact, semanticOutcome: 'denied' }, CANARY),
+    false,
+  )
 })

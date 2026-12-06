@@ -4,7 +4,7 @@
  */
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
-import { hasPublicAccessVeto, isHttp2xx } from '../fact-graph/predicates.ts'
+import { hasPublicAccessVeto, hasSubstantiveJson, isHttp2xx, isNotFoundOutcome, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
   ID_KEY_RE, TENANT_MARKER_RE, dataPayloadContainsCanary, findObjectById, hasOwnId, isValidBaselineObjectId, rawResponseContainsCanary,
@@ -198,4 +198,22 @@ export function deleteParentFk(
     if (hasPublicAccessVeto(graph, { probeExchangeId: pf.exchangeId, targetObjectId: v }).ok) return v
   }
   return null
+}
+
+const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+/** Anchor canary array `a` reads back empty at the same key path of `b`; `b` keys must all exist in `a` (no error/foreign envelope). */
+function emptiedCanaryList(a: unknown, b: unknown, canary: string, d = 0): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) return b.length === 0 && subtreeContainsCanary(a, canary)
+  if (d > 3 || !isRec(a) || !isRec(b) || b.ok === false || b.success === false || b.denied === true) return false
+  const ks = Object.keys(b)
+  return ks.length > 0 && ks.every(k => Object.hasOwn(a, k)) && ks.some(k => emptiedCanaryList(a[k], b[k], canary, d + 1))
+}
+/** `delete` readback: not-found, or clean 2xx without the canary that is substantive or empties the anchor's canary list. */
+export function victimCanaryDeleted(after: OracleExchangeLike, anchorFact: FactExchange, f: FactExchange, canary: string): boolean {
+  if (isNotFoundOutcome(f) || f.semanticOutcome === 'not_found') return true
+  if (!isHttp2xx(f.status) || f.semanticOutcome !== 'ok' || f.hasTypedDenialError || f.isJobStub || f.isMasked
+    || dataPayloadContainsCanary(after, f, canary) || rawResponseContainsCanary(after, canary)) return false
+  const json = f.responseJson
+  return (isSubstantiveSuccess(f) && (json === undefined || hasSubstantiveJson(json)))
+    || emptiedCanaryList(stripErrorSubtrees(anchorFact.responseJson), json, canary)
 }
