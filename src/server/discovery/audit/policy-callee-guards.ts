@@ -134,8 +134,6 @@ const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
 /** `*PermissionGuard` / `*PermissionsGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
 const PERMISSION_GUARD_SUFFIX_RE = /Permissions?Guard$/
 const isPermissionNamedGuard = (name: string): boolean => PERMISSION_GUARD_SUFFIX_RE.test(name)
-/** Declarative policy / access guard names (`AccessPolicyGuard`, `TeamAccessGuard`): a name never certifies, the body must. */
-const isPolicyNamedGuard = (name: string): boolean => name.endsWith('PolicyGuard') || name.endsWith('AccessGuard')
 /** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
 export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
 
@@ -303,8 +301,7 @@ export function unanchoredRouteHint(hint: string | undefined): boolean {
 
 /** Guard-class identifiers whose NAME alone made a NestJS guard list restrictive (`*AdminGuard`, `*RoleGuard`, `*PermissionGuard`). */
 const nameTrustedGuardIds = (label: string): string[] =>
-  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0])
-    .filter(id => (ROLE_NAMED_GUARD_RE.test(id) || isPermissionNamedGuard(id) || isPolicyNamedGuard(id)) && !isOptOutGuard(id))
+  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0]).filter(id => (ROLE_NAMED_GUARD_RE.test(id) || isPermissionNamedGuard(id)) && !isOptOutGuard(id))
 
 /**
  * Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted).

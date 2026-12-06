@@ -1,12 +1,14 @@
 /**
  * NestJS declarative access-policy guards (`@UseGuards(AccessPolicyGuard(POLICY))`, mixin guard factories delegating to a
- * policy service) bind admin role premises from STRUCTURE: an asserting policy delegate (inline deny or a 1-hop proven
- * callee), a multi-line guard decorator that keeps its `@Mutation` route, generalized key consumers, and the four declarative
- * policy shapes (governance flags, privileged role lists, literal-`true` admin keys, a role-named policy behind a proven guard).
- * Sibling attestation normalizes qualified / `#gql:` refs, multi-word resolver stems and REST declarative-policy siblings.
+ * policy service) bind admin role premises from STRUCTURE only: a delegating `canActivate` is resolved ONE hop into the in-repo
+ * callee body, which `classifyGuardBody` classifies by its own deny exits and role / permission comparisons (never by the
+ * callee's or its arguments' names); a multi-line guard decorator keeps its `@Mutation` route; generalized key consumers; and
+ * static governance `requiredPermissionFlags` (inline, `Object.freeze`, `OBJ.PROP`). Sibling attestation normalizes qualified /
+ * `#gql:` refs, multi-word resolver stems and REST declarative-policy siblings.
  *
- * 0-FP clean twins: authn-only asserts, missing / vacuous callees, opt-out guards, empty / capability-only flags, unread keys,
- * `isAdminOnly: false`, a non-role policy name, a vacuous policy guard, reads, `< 2` admin siblings and explicit non-RBAC oracles.
+ * 0-FP clean twins: no callee body on disk, vacuous / ambiguous / return-only callees, authn-only callees, opt-out guards,
+ * empty / capability-only flags, unread keys, key-name / constant-name shapes (`isAdminOnly`, `requiredRoles`,
+ * `ADMIN_*_POLICY`), a vacuous policy guard, reads, `< 2` admin siblings and explicit non-RBAC oracles.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -66,25 +68,42 @@ ${body}
 }
 `
 const INLINE_DENY = `
-      const allowed = await this.accessPolicyService.assertAccessPolicy({ policy, workspaceId: request.workspace.id, user: request.user })
+      const allowed = await this.accessPolicyService.evaluateAccessPolicy({ policy, workspaceId: request.workspace.id, user: request.user })
       if (!allowed) throw new ForbiddenException()
       return true`
 const DELEGATE_ONLY = `
-      await this.accessPolicyService.assertAccessPolicy({ policy, user: request.user })
+      await this.accessPolicyService.assertRequestAccessPolicySatisfiedOrThrow({ policy, user: request.user })
       return true`
+/** In-repo callee performing a real structural permission check (static role / flag operands) and a throwing deny exit. */
 const POLICY_SERVICE = `
 @Injectable()
 export class AccessPolicyService {
-  async assertAccessPolicy({ policy, user }: { policy: AccessPolicy; user: UserEntity }): Promise<void> {
-    const granted = await this.roles.flagsForUser(user.id)
-    if (!policy.requiredPermissionFlags.every(flag => granted.includes(flag))) throw new ForbiddenException()
+  async assertRequestAccessPolicySatisfiedOrThrow({ policy, user }: { policy: AccessPolicy; user: UserEntity }): Promise<void> {
+    const { requiredPermissionFlags = [] } = policy
+    const member = await this.members.findOneOrFail({ where: { userId: user.id } })
+    if (member.role !== WorkspaceRole.ADMIN && !requiredPermissionFlags.every(flag => member.permissions.includes(flag))) {
+      throw new ForbiddenException()
+    }
+  }
+
+  async evaluateAccessPolicy({ policy, user }: { policy: AccessPolicy; user: UserEntity }): Promise<boolean> {
+    const member = await this.members.findOneOrFail({ where: { userId: user.id } })
+    return member.role === WorkspaceRole.ADMIN
   }
 }
 `
 const VACUOUS_SERVICE = `
 export class AccessPolicyService {
-  async assertAccessPolicy(args: AccessPolicyArgs): Promise<void> {
+  async assertRequestAccessPolicySatisfiedOrThrow(args: AccessPolicyArgs): Promise<void> {
     return
+  }
+}
+`
+/** Same structural check, but the callee only RETURNS its verdict: a discarded result never denies. */
+const RETURN_ONLY_SERVICE = `
+export class AccessPolicyService {
+  async assertRequestAccessPolicySatisfiedOrThrow({ user }: AccessPolicyArgs): Promise<boolean> {
+    return user.role === WorkspaceRole.ADMIN
   }
 }
 `
@@ -97,40 +116,50 @@ export class SessionService {
 `
 const verdictOf = (files: readonly string[], name = 'AccessPolicyGuard') =>
   collectGuardBodyVerdicts(files.map(text => ({ text }))).get(name)
+const ADMIN_PROVEN = { verdict: 'proven_enforced', admin: true, tenant: false }
 
-test('policy delegate guards: inline assert deny and 1-hop proven callee are admin; authn / missing / vacuous are not', () => {
-  assert.deepEqual(verdictOf([policyGuard(INLINE_DENY)]), {
-    verdict: 'proven_enforced',
-    admin: true,
+test('policy delegate guards: admin only from the structural 1-hop callee body; no callee on disk stays admin:false', () => {
+  // No callee body on disk: a delegating canActivate stays unknown / admin:false whatever the callee is called (C6-P1).
+  assert.deepEqual(verdictOf([policyGuard(DELEGATE_ONLY)]), {
+    verdict: 'unknown',
+    admin: false,
     tenant: false,
   })
-  // Pure delegation: unknown alone; the single proven in-repo callee upgrades it (caller's policy argument = privilege).
-  assert.equal(verdictOf([policyGuard(DELEGATE_ONLY)])?.verdict, 'unknown')
-  assert.deepEqual(verdictOf([policyGuard(DELEGATE_ONLY), POLICY_SERVICE]), {
-    verdict: 'proven_enforced',
-    admin: true,
-    tenant: false,
-  })
+  assert.equal(verdictOf([policyGuard(INLINE_DENY)])?.admin, false, 'bound result, no callee body')
+  // The in-repo callee body performs a structural permission comparison + throw: that body, not a name, proves admin.
+  assert.deepEqual(verdictOf([policyGuard(DELEGATE_ONLY), POLICY_SERVICE]), ADMIN_PROVEN)
+  // A bound result the caller denies on: the callee's returned verdict decides (a structural role comparison).
+  assert.deepEqual(verdictOf([policyGuard(INLINE_DENY), POLICY_SERVICE]), ADMIN_PROVEN)
+  // A returned delegate result decides too.
+  const returned = policyGuard(
+    '      return this.accessPolicyService.evaluateAccessPolicy({ policy, user: request.user })',
+  )
+  assert.equal(verdictOf([returned])?.admin, false)
+  assert.equal(verdictOf([returned, POLICY_SERVICE])?.admin, true)
   // Concise-arrow mixin factories resolve the callee across the whole index too.
   const arrow = `export const AccessPolicyGuard = (policy: AccessPolicy): Type<CanActivate> => mixin(class implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    await this.accessPolicyService.assertAccessPolicy({ policy, user: context.user })
+    await this.accessPolicyService.assertRequestAccessPolicySatisfiedOrThrow({ policy, user: context.user })
     return true
   }
 })`
-  assert.equal(
-    collectMixinFactoryVerdicts([arrow, POLICY_SERVICE].map(text => ({ text }))).get(
-      'AccessPolicyGuard',
-    )?.admin,
-    true,
-  )
-  // Fail closed: vacuous callee, no callee on disk, two disagreeing callee definitions.
+  const mixinAdmin = (files: readonly string[]) =>
+    collectMixinFactoryVerdicts(files.map(text => ({ text }))).get('AccessPolicyGuard')?.admin
+  assert.equal(mixinAdmin([arrow, POLICY_SERVICE]), true)
+  assert.equal(mixinAdmin([arrow]), false)
+  // Fail closed: vacuous callee, a return-only callee whose result is discarded, two disagreeing callee definitions.
   assert.equal(verdictOf([policyGuard(DELEGATE_ONLY), VACUOUS_SERVICE])?.verdict, 'unknown')
+  assert.equal(verdictOf([policyGuard(DELEGATE_ONLY), RETURN_ONLY_SERVICE])?.verdict, 'unknown')
   assert.equal(
     verdictOf([policyGuard(DELEGATE_ONLY), POLICY_SERVICE, VACUOUS_SERVICE])?.verdict,
     'unknown',
   )
-  // Authentication-only asserts never carry a privilege subject (inline or through a proven callee).
+  // A bound result the caller never checks is a discarded result.
+  const unchecked = policyGuard(`
+      const result = await this.accessPolicyService.evaluateAccessPolicy({ policy, user: request.user })
+      return true`)
+  assert.equal(verdictOf([unchecked, POLICY_SERVICE])?.verdict, 'unknown')
+  // Authentication-only callees never carry a privilege subject.
   const authn = policyGuard(`
       await this.sessionService.assertSessionValid({ req: request, token: request.token })
       return true`)
@@ -139,25 +168,14 @@ test('policy delegate guards: inline assert deny and 1-hop proven callee are adm
     admin: false,
     tenant: false,
   })
-  assert.equal(
-    classifyGuardBody(
-      'if (!this.auth.assertAuthenticated(request)) throw new UnauthorizedException()\nreturn true',
-    ).admin,
-    false,
-  )
-  assert.equal(
-    classifyGuardBody(
-      'const ok = await verifyJwt(token, secret)\nif (!ok) throw new UnauthorizedException()\nreturn true',
-    ).admin,
-    false,
-  )
-  assert.equal(
-    classifyGuardBody(
-      'await this.svc.assertWorkspacePolicy({ ...ctx })\nif (!ok) throw new ForbiddenException()',
-    ).admin,
-    false,
-    'a spread options object hides what is asserted',
-  )
+  // Asserting / policy-named calls never imply privilege by name alone.
+  for (const body of [
+    'if (!this.auth.assertAuthenticated(request)) throw new UnauthorizedException()\nreturn true',
+    'const ok = await verifyJwt(token, secret)\nif (!ok) throw new UnauthorizedException()\nreturn true',
+    'const ok = await this.svc.assertAccessPolicy({ policy, user: request.user })\nif (!ok) throw new ForbiddenException()',
+    'await this.svc.assertWorkspacePolicy({ ...ctx })\nif (!ok) throw new ForbiddenException()',
+  ])
+    assert.equal(classifyGuardBody(body).admin, false, body)
   assert.equal(
     verdictOf([policyGuard('      return true', 'NoPermissionGuard')], 'NoPermissionGuard')
       ?.verdict,
@@ -263,21 +281,7 @@ const shapeHints = (constName: string, policies: string, extra: Files = {}): str
     }),
   )
 
-test('declarative policy shapes bind admin: boolean admin key, role list, frozen flags, role-named policy + proven guard', () => {
-  assert.deepEqual(
-    shapeHints(
-      'ADMIN_PANEL_ACCESS_POLICY',
-      'export const ADMIN_PANEL_ACCESS_POLICY = { isAdminOnly: true }',
-    ),
-    [UPDATE_KEY],
-  )
-  assert.deepEqual(
-    shapeHints(
-      'ADMIN_PANEL_ACCESS_POLICY',
-      'export const ADMIN_PANEL_ACCESS_POLICY: AccessPolicy = { requiredRoles: [WorkspaceRole.ADMIN, WorkspaceRole.OWNER] }',
-    ),
-    [UPDATE_KEY],
-  )
+test('declarative governance flags bind admin: inline, Object.freeze and OBJ.PROP constants', () => {
   assert.deepEqual(
     shapeHints(
       'SECURITY_POLICY',
@@ -292,18 +296,9 @@ test('declarative policy shapes bind admin: boolean admin key, role list, frozen
     ),
     [UPDATE_KEY],
   )
-  // Role-named policy constant with no restriction keys, behind a factory whose canActivate body is proven (1-hop).
-  assert.deepEqual(
-    shapeHints(
-      'ADMIN_PANEL_ACCESS_POLICY',
-      'export const ADMIN_PANEL_ACCESS_POLICY = defineAccessPolicy({ apiKey: false })',
-      PROVEN_GUARD,
-    ),
-    [UPDATE_KEY],
-  )
 })
 
-test('0 FP: empty / capability flags, standard policy, isAdminOnly false, opt-out, unread keys, and vacuous guards bind nothing', () => {
+test('0 FP: empty / capability flags, key- and constant-name shapes, opt-out, unread keys, and vacuous guards bind nothing', () => {
   const empty = 'export const ADMIN_PANEL_ACCESS_POLICY = { requiredPermissionFlags: [] }'
   assert.deepEqual(shapeHints('ADMIN_PANEL_ACCESS_POLICY', empty, PROVEN_GUARD), [])
   const capability =
@@ -317,6 +312,13 @@ test('0 FP: empty / capability flags, standard policy, isAdminOnly false, opt-ou
   const mixedRoles =
     'export const P = { requiredRoles: [WorkspaceRole.ADMIN, WorkspaceRole.MEMBER] }'
   assert.deepEqual(shapeHints('P', mixedRoles), [])
+  // Key names and constant names never decide privilege, even when the key is read back and the guard body is proven.
+  for (const policy of [
+    'export const ADMIN_PANEL_ACCESS_POLICY = { isAdminOnly: true }',
+    'export const ADMIN_PANEL_ACCESS_POLICY: AccessPolicy = { requiredRoles: [WorkspaceRole.ADMIN, WorkspaceRole.OWNER] }',
+    'export const ADMIN_PANEL_ACCESS_POLICY = defineAccessPolicy({ apiKey: false })',
+  ])
+    assert.deepEqual(shapeHints('ADMIN_PANEL_ACCESS_POLICY', policy, PROVEN_GUARD), [], policy)
   for (const optOut of ['NoPermissionGuard', 'CustomPermissionGuard']) {
     const m = modelOf({
       [POLICY_FILE]: 'export const ADMIN_PANEL_ACCESS_POLICY = { isAdminOnly: true }',

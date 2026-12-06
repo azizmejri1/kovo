@@ -9,8 +9,7 @@
  * `{ requiredPermissionFlags } = policy`), so a policy object no guard consumes never restricts. 0-FP direction: an empty flag
  * list, any dynamic / spread flag item, an opt-out guard (`NoPermissionGuard`), an ambiguous or missing policy constant, a key
  * outside a `@UseGuards(...)` policy, or a guard list without `requiredPermissionFlags` (bare `WorkspaceAuthGuard`) yields
- * nothing. Role-bearing policy shapes (static role lists, literal-`true` keys, a named policy behind a body-proven factory) are
- * surfaced as raw tokens in `roleSignals`; the caller's role vocabulary decides whether they name a privileged role.
+ * nothing, as does a guard factory whose `canActivate` body is vacuous (`guardIndex`). Key and constant NAMES never decide.
  * Permission-guard FACTORIES (`SettingsPermissionGuard(Flag.X)`) are NOT read here: their admin default needs a proven
  * `canActivate` body (C6-P1, `nestGuardShape` in `policy-callee-guards.ts`).
  */
@@ -21,8 +20,6 @@ const OPT_OUT_GUARD_RE = /^(?:No|Public|Custom|Optional|Skip|Anonymous)(?=[A-Z])
 const FLAG_KEY = 'requiredPermissionFlags'
 /** Static flag item: an enum member (`PermissionFlagType.SECURITY` -> `SECURITY`) or a string literal (`'billing:manage'`). */
 const FLAG_ITEM_RE = /^(?:[A-Z]\w*(?:\.\w+)*\.(\w+)|(['"])([\w:. -]+)\2)$/
-/** Static role-list key of a declarative policy (`requiredRoles`, `allowedRoles`, `roles`). */
-const ROLE_LIST_KEY_RE = /^(?:required|allowed)?[Rr]oles$/
 /** One top-level `key: value` property of an object literal (quoted keys allowed). */
 const PROP_RE = /^(['"]?)([A-Za-z_$][\w$]*)\1\s*:\s*([\s\S]+)$/
 /**
@@ -37,18 +34,6 @@ const HTTP_DECOS: ReadonlySet<string> = new Set(['Get', 'Post', 'Put', 'Patch', 
 const MEMBER_RE = /^(?:[a-z]+\s+)*([A-Za-z_$][\w$]*)\s*[(<]/
 const CLASS_RE = /^(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/
 
-/**
- * A role-bearing declarative policy signal (grammar only; the caller maps tokens to roles):
- *   - `role_list`: every item of a static `requiredRoles` / `allowedRoles` / `roles` list the guard machinery reads back;
- *   - `admin_flag`: a top-level key set to literal `true` (`isAdminOnly: true`) the guard machinery reads back;
- *   - `role_named_policy`: the policy constant's name (`ADMIN_PANEL_ACCESS_POLICY`), guarded by a factory whose `canActivate`
- *     body is `proven_enforced` with a privilege subject; `flags` are the flags the resolved constant carries, if any.
- */
-export interface NestPolicyRoleSignal {
-  readonly reason: 'role_list' | 'admin_flag' | 'role_named_policy'
-  readonly tokens: readonly string[]
-  readonly flags?: readonly string[]
-}
 export interface NestPermissionFlagHit {
   readonly line: number
   readonly method: string
@@ -58,8 +43,6 @@ export interface NestPermissionFlagHit {
   readonly route?: string
   /** Static `requiredPermissionFlags` (only when some source reads the key back). */
   readonly flags: readonly string[]
-  /** Role-bearing policy signals (method- and class-level), see {@link NestPolicyRoleSignal}. */
-  readonly roleSignals?: readonly NestPolicyRoleSignal[]
 }
 interface FlagSource {
   readonly rel: string
@@ -145,40 +128,26 @@ function staticListItems(value: string): string[] | undefined {
   const items = topLevelItems(v.slice(1, -1))
   return items.every(i => FLAG_ITEM_RE.test(i)) ? items : undefined
 }
-/** What ONE policy object literal declares at its top level (nested objects such as `authPrincipals: { .. }` are opaque). */
-interface PolicyFacts {
-  /** Static `requiredPermissionFlags` (empty for `[]`); undefined when absent or dynamic. */
-  readonly flags?: readonly string[]
-  /** Static role-list items keyed by their key. */
-  readonly roleLists: ReadonlyMap<string, readonly string[]>
-  /** Top-level keys whose value is the literal `true`. */
-  readonly trueKeys: readonly string[]
-}
-function policyFacts(obj: string): PolicyFacts | undefined {
+/**
+ * Static `requiredPermissionFlags` of ONE policy object literal (nested objects such as `authPrincipals: { .. }` are opaque):
+ * `[]` when the key is absent or the list is empty; undefined when the literal is malformed, spreads, or lists a dynamic flag.
+ */
+function policyFlags(obj: string): string[] | undefined {
   const o = obj.trim()
   if (!o.startsWith('{') || jsClose(o, 0) !== o.length - 1) return undefined
-  let flags: string[] | undefined
-  const roleLists = new Map<string, string[]>(),
-    trueKeys: string[] = []
+  let flags: string[] = []
   for (const item of topLevelItems(o.slice(1, -1))) {
     if (item.startsWith('...')) return undefined // a spread hides (or overrides) what the policy declares
     const m = PROP_RE.exec(item)
-    if (!m) continue
-    const key = m[2]!,
-      value = stripItemComments(m[3]!)
-    if (key === FLAG_KEY) {
-      const items = staticListItems(value)
-      flags = items?.map(i => {
-        const fm = FLAG_ITEM_RE.exec(i)!
-        return fm[1] ?? fm[3]!
-      })
-      if (!items) return undefined // a dynamic flag list hides the policy: no signal at all
-    } else if (ROLE_LIST_KEY_RE.test(key)) {
-      const items = staticListItems(value)
-      if (items?.length) roleLists.set(key, items)
-    } else if (value === 'true') trueKeys.push(key)
+    if (m?.[2] !== FLAG_KEY) continue
+    const items = staticListItems(stripItemComments(m[3]!))
+    if (!items) return undefined // a dynamic flag list hides the policy: no signal at all
+    flags = items.map(i => {
+      const fm = FLAG_ITEM_RE.exec(i)!
+      return fm[1] ?? fm[3]!
+    })
   }
-  return { ...(flags ? { flags } : {}), roleLists, trueKeys }
+  return flags
 }
 
 /** Object-literal texts of every `const NAME = { .. }` / `const NAME: T = { .. }` declaration in `text`, keyed by name. */
@@ -204,9 +173,12 @@ function objectProp(obj: string, prop: string): string | undefined {
 
 const isIdentAt = (text: string, at: number, key: string): boolean =>
   !/[\w$]/.test(text[at - 1] ?? '') && !/[\w$]/.test(text[at + key.length] ?? '')
-/** Offset of the `{` opening the innermost brace pair enclosing `at` (strings ignored, bounded lookback), or -1. */
+/**
+ * Offset of the `{` opening the innermost brace pair enclosing `at`, or -1: walks back by bracket balance only, stopping at that
+ * `{`, at an unbalanced `(` / `[` (the key sits in a call / array, not a pattern), or at the file start.
+ */
 function enclosingBrace(text: string, at: number): number {
-  for (let k = at - 1, depth = 0; k >= 0 && at - k < 4_096; k -= 1) {
+  for (let k = at - 1, depth = 0; k >= 0; k -= 1) {
     const ch = text[k]!
     if (ch === '}' || ch === ')' || ch === ']') depth += 1
     else if (ch === '(' || ch === '[') {
@@ -261,64 +233,36 @@ export function hasKeyConsumer(files: readonly { readonly text: string }[], key:
   return false
 }
 
-interface GuardListSignals {
-  readonly flags: readonly string[]
-  readonly roleSignals: readonly NestPolicyRoleSignal[]
-}
 interface ResolveCtx {
   readonly resolve: (name: string) => string | undefined
   readonly consumed: (key: string) => boolean
   readonly guardIndex?: GuardVerdictIndex | undefined
 }
 /** Policy object of a guard-factory argument: inline literal, a resolved constant, or `OBJ.PROP` of a resolved constant. */
-function policyArg(
-  arg: string,
-  resolve: (name: string) => string | undefined,
-): { obj?: string; name?: string } {
-  if (arg.startsWith('{')) return { obj: arg }
+function policyArg(arg: string, resolve: (name: string) => string | undefined): string | undefined {
+  if (arg.startsWith('{')) return arg
   const m = /^([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?$/.exec(arg)
-  if (!m) return {}
-  const base = resolve(m[1]!),
-    name = m[2] ?? m[1]!
-  if (!m[2]) return { name, ...(base ? { obj: base } : {}) }
-  const prop = base ? objectProp(base, m[2]) : undefined
+  const base = m ? resolve(m[1]!) : undefined
+  if (!m || !base || !m[2]) return base
+  const prop = objectProp(base, m[2])
   const obj = prop && /^[A-Za-z_$][\w$]*$/.test(prop) ? resolve(prop) : prop
-  return { name, ...(obj?.startsWith('{') ? { obj } : {}) }
+  return obj?.startsWith('{') ? obj : undefined
 }
-/** Flags and role-bearing signals carried by a `@UseGuards(...)` argument list (opt-out guards never contribute). */
-function guardListSignals(inner: string, ctx: ResolveCtx): GuardListSignals {
-  const flags: string[] = [],
-    roleSignals: NestPolicyRoleSignal[] = []
+/** Static flags carried by a `@UseGuards(...)` argument list (opt-out and vacuous guards never contribute). */
+function guardListFlags(inner: string, ctx: ResolveCtx): string[] {
+  const flags: string[] = []
   for (const item of topLevelItems(inner)) {
     const m = /^(?:new\s+)?([\w$.]+)\s*\(([\s\S]*)\)$/.exec(item)
     const guard = m?.[1]?.split('.').pop() ?? ''
     if (!m || !/Guard$/.test(guard) || OPT_OUT_GUARD_RE.test(guard)) continue
-    const ev = ctx.guardIndex?.verdicts?.get(guard)
-    if (ctx.guardIndex?.has(guard) || ev?.verdict === 'vacuous') continue // a vacuous guard enforces nothing it declares
+    if (ctx.guardIndex?.has(guard) || ctx.guardIndex?.verdicts?.get(guard)?.verdict === 'vacuous')
+      continue // enforces nothing it declares
     const args = topLevelItems(m[2] ?? '')
-    if (args.length !== 1) continue
-    const { obj, name } = policyArg(args[0]!, ctx.resolve)
-    const facts = obj ? policyFacts(obj) : undefined
-    if (obj && !facts) continue
-    if (facts?.flags?.length && ctx.consumed(FLAG_KEY)) flags.push(...facts.flags)
-    for (const [key, items] of facts?.roleLists ?? [])
-      if (ctx.consumed(key)) roleSignals.push({ reason: 'role_list', tokens: items })
-    for (const key of facts?.trueKeys ?? [])
-      if (ctx.consumed(key)) roleSignals.push({ reason: 'admin_flag', tokens: [key] })
-    // A named policy behind a factory whose body proves a privilege deny; an explicit empty flag list declares no restriction.
-    if (
-      name &&
-      ev?.verdict === 'proven_enforced' &&
-      ev.admin &&
-      !(facts?.flags && facts.flags.length === 0)
-    )
-      roleSignals.push({
-        reason: 'role_named_policy',
-        tokens: [name],
-        ...(facts?.flags ? { flags: facts.flags } : {}),
-      })
+    const obj = args.length === 1 ? policyArg(args[0]!, ctx.resolve) : undefined
+    const found = obj ? policyFlags(obj) : undefined
+    if (found?.length && ctx.consumed(FLAG_KEY)) flags.push(...found)
   }
-  return { flags: [...new Set(flags)], roleSignals }
+  return [...new Set(flags)]
 }
 
 interface DecoGroup {
@@ -346,10 +290,10 @@ function decoGroupAt(text: string, at: number): DecoGroup | undefined {
 
 /**
  * Every decorated resolver / controller method guarded (method- or class-level) by a declarative access policy: a static
- * `requiredPermissionFlags` list or a role-bearing signal ({@link NestPolicyRoleSignal}), each key bound only when some source
- * reads it back (enforcement evidence). `files` is the whole source index: an identifier policy argument resolves to a
- * same-file constant first, else to the single repo-wide definition of that name (an ambiguous or missing definition binds no
- * object). `guardIndex` carries `canActivate` body verdicts for the role-named policy shape.
+ * `requiredPermissionFlags` list, bound only when some source reads the key back (enforcement evidence). `files` is the whole
+ * source index: an identifier policy argument resolves to a same-file constant first, else to the single repo-wide definition
+ * of that name (an ambiguous or missing definition binds no object). `guardIndex` carries `canActivate` body verdicts: a
+ * vacuous guard factory binds nothing.
  */
 export function extractNestPermissionFlagHits(
   files: readonly FlagSource[],
@@ -386,7 +330,10 @@ export function extractNestPermissionFlagHits(
     // Class-level guards / controller prefix keyed by the offset of their class declaration; a method binds the nearest preceding
     // class, so an undecorated sibling class in the same file never inherits another class's policy.
     const classAt = [...text.matchAll(/\bclass\s+[A-Za-z_$]/g)].map(m => m.index)
-    const classInfo = new Map<number, GuardListSignals & { readonly prefix: string }>()
+    const classInfo = new Map<
+      number,
+      { readonly flags: readonly string[]; readonly prefix: string }
+    >()
     const enclosingClass = (at: number) => {
       const decl = classAt.filter(c => c < at).pop()
       return decl === undefined ? undefined : classInfo.get(decl)
@@ -398,17 +345,16 @@ export function extractNestPermissionFlagHits(
         continue
       }
       const decl = text.slice(g.next, g.next + 256)
-      const lists = g.decos
-        .filter(d => d.name === 'UseGuards')
-        .map(d => guardListSignals(d.args, ctx))
-      const guardFlags = [...new Set(lists.flatMap(l => l.flags))],
-        guardRoles = lists.flatMap(l => l.roleSignals)
+      const guardFlags = [
+        ...new Set(
+          g.decos.filter(d => d.name === 'UseGuards').flatMap(d => guardListFlags(d.args, ctx)),
+        ),
+      ]
       const cls = CLASS_RE.exec(decl)
       if (cls) {
         const ctrl = g.decos.find(d => d.name === 'Controller')
         classInfo.set(g.next + cls[0].lastIndexOf('class'), {
           flags: guardFlags,
-          roleSignals: guardRoles,
           prefix: ctrl ? (firstStringArg(ctrl.args) ?? '') : '',
         })
       } else {
@@ -416,10 +362,9 @@ export function extractNestPermissionFlagHits(
           owner = enclosingClass(g.next),
           prefix = owner?.prefix ?? ''
         const flags = [...new Set([...(owner?.flags ?? []), ...guardFlags])]
-        const roleSignals = [...(owner?.roleSignals ?? []), ...guardRoles]
         const gql = g.decos.find(d => GQL_DECOS.has(d.name)),
           http = g.decos.find(d => HTTP_DECOS.has(d.name))
-        if (member && (flags.length || roleSignals.length) && (gql || http)) {
+        if (member && flags.length && (gql || http)) {
           const path = `/${[prefix, http ? (firstStringArg(http.args) ?? '') : '']
             .map(s => s.replace(/^\/+|\/+$/g, ''))
             .filter(Boolean)
@@ -428,7 +373,6 @@ export function extractNestPermissionFlagHits(
             line: lineOfOffset(text, g.next),
             method: member[1]!,
             flags,
-            ...(roleSignals.length ? { roleSignals } : {}),
             ...(gql
               ? { gql: { kind: gql.name.toLowerCase(), decoArgs: gql.args } }
               : { route: `${http!.name.toUpperCase()} ${path}` }),
