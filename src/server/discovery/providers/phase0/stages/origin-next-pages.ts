@@ -164,7 +164,10 @@ export async function phase0PostHarvestNextPages(
   })
   actionsAdded = Math.max(0, nextActionLedger.hints().length - actionsBefore)
   // Header-observed / harvester-only ids carry no export name: a mounted build manifest names them (no request).
-  const manifestNamed = nextActionLedger.nameFromBuildManifest(params.reposDir)
+  const { named: manifestNamed, manifest } = nextActionLedger.nameFromBuildManifest(
+    params.reposDir,
+    (category, cap, observed) => run.noteTruncation(category, cap, observed, origin),
+  )
   const { clipped } = routeParamCandidatesFor(oc)
   if (clipped > 0)
     run.noteTruncation(
@@ -175,7 +178,13 @@ export async function phase0PostHarvestNextPages(
     )
   if (lane.used >= lane.ceiling)
     run.noteTruncation('next_post_harvest_page_lane', lane.ceiling, lane.used, origin)
-  if (visited === 0 && harvester.stats.pages === 0 && manifestNamed === 0) return
+  if (
+    visited === 0 &&
+    harvester.stats.pages === 0 &&
+    manifestNamed === 0 &&
+    manifest.warnings.length === 0
+  )
+    return
   storage.event(
     runId,
     'phase0.next_page_seed_post_harvest',
@@ -191,6 +200,9 @@ export async function phase0PostHarvestNextPages(
       laneUsed: lane.used,
       actionsAdded,
       manifestNamed,
+      manifestDropped: manifest.dropped,
+      // Secret-free (kind + errno / error name): an unreadable or corrupt build manifest is visible, never a silent no-op.
+      manifestWarnings: manifest.warnings.map(w => `${w.kind}:${w.code}`),
       ...harvester.stats,
     },
   )

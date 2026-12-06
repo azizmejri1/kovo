@@ -41,10 +41,7 @@ import {
   NEXT_CLIENT_CHUNK_QUEUE_CEILING,
   NextServerActionLedger,
 } from '../src/server/discovery/nextjs-server-actions.ts'
-import {
-  discoverNextServerReferenceManifestActions,
-  parseNextServerReferenceManifest,
-} from '../src/server/discovery/next-server-reference-manifest.ts'
+import { discoverNextServerReferenceManifestActions } from '../src/server/discovery/next-server-reference-manifest.ts'
 import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   browserObservedNextChunk,
@@ -62,9 +59,14 @@ import {
   startHttpFixture,
   withEnv,
 } from './v4-tier-helpers.ts'
+import {
+  NEXT_ACTIONS_PER_ORIGIN_MAX,
+  NEXT_SERVER_REFERENCE_MANIFEST_CEILINGS,
+} from '../src/server/run-safety-budgets.ts'
 
 const hex40 = (n: number): string => n.toString(16).padStart(40, '0')
 const hex42 = (n: number): string => `7f${hex40(n)}`
+const range1 = (n: number): number[] => Array.from({ length: n }, (_, i) => i + 1)
 const MARKER = 'createServerReference'
 
 describe('export-name recovery for minified createServerReference calls', () => {
@@ -784,14 +786,19 @@ describe('Next.js server-reference-manifest naming (mounted build output)', () =
     const at = join(repoDir, 'apps', 'web', '.next', 'server', 'server-reference-manifest.json')
     mkdirSync(dirname(at), { recursive: true })
     writeFileSync(at, JSON.stringify(manifest))
-    assert.deepEqual(discoverNextServerReferenceManifestActions(repoDir), [
-      { actionId: NAMED, exportName: 'resetSurveyAction' },
-      { actionId: EDGE, exportName: 'archiveSurveyAction' },
-    ])
+    assert.deepEqual(discoverNextServerReferenceManifestActions(repoDir), {
+      actions: [
+        { actionId: NAMED, exportName: 'resetSurveyAction' },
+        { actionId: EDGE, exportName: 'archiveSurveyAction' },
+      ],
+      truncated: [],
+      dropped: 0,
+      warnings: [],
+    })
     const ledger = new NextServerActionLedger()
     ledger.addObserved({ origin: 'https://app.example.test', actionId: NAMED, pageRoute: '/x' })
     ledger.addObserved({ origin: 'https://app.example.test', actionId: UNNAMED, pageRoute: '/y' })
-    assert.equal(ledger.nameFromBuildManifest(repoDir), 1)
+    assert.equal(ledger.nameFromBuildManifest(repoDir).named, 1)
     assert.deepEqual(
       ledger.hints().map(h => [h.actionId, h.exportName]),
       [
@@ -801,7 +808,20 @@ describe('Next.js server-reference-manifest naming (mounted build output)', () =
     )
   })
 
-  it('an absent manifest, a source-only repo, or malformed JSON is a clean no-op', () => {
+  const EMPTY = { actions: [], truncated: [], dropped: 0, warnings: [] }
+  const writeManifest = (repoDir: string, appRel: string, body: string | Buffer): string => {
+    const at = join(repoDir, appRel, '.next', 'server', 'server-reference-manifest.json')
+    mkdirSync(dirname(at), { recursive: true })
+    writeFileSync(at, body)
+    return join(appRel, '.next', 'server', 'server-reference-manifest.json')
+  }
+  const namedTable = (ids: readonly number[]): Record<string, unknown> =>
+    Object.fromEntries(ids.map(i => [hex40(0x10_0000 + i), { exportedName: `action${i}` }]))
+  const sinkInto =
+    (calls: Array<[string, number, number]>) => (c: string, cap: number, observed: number) =>
+      calls.push([c, cap, observed])
+
+  it('an absent repo dir or a source-only repo is a clean no-op (no actions, no warnings, no truncation)', () => {
     const repoDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-src-'))
     roots.push(repoDir)
     mkdirSync(join(repoDir, 'app'), { recursive: true })
@@ -809,10 +829,137 @@ describe('Next.js server-reference-manifest naming (mounted build output)', () =
       join(repoDir, 'app', 'page.tsx'),
       'export default function Page() { return null }\n',
     )
-    assert.deepEqual(discoverNextServerReferenceManifestActions(repoDir), [])
-    assert.deepEqual(discoverNextServerReferenceManifestActions(undefined), [])
-    assert.deepEqual(discoverNextServerReferenceManifestActions(join(repoDir, 'missing')), [])
-    assert.deepEqual(parseNextServerReferenceManifest('{not json'), [])
-    assert.equal(new NextServerActionLedger().nameFromBuildManifest(repoDir), 0)
+    assert.deepEqual(discoverNextServerReferenceManifestActions(repoDir), EMPTY)
+    assert.deepEqual(discoverNextServerReferenceManifestActions(undefined), EMPTY)
+    assert.deepEqual(new NextServerActionLedger().nameFromBuildManifest(repoDir), {
+      named: 0,
+      manifest: EMPTY,
+    })
+  })
+
+  it('a missing repo dir or malformed / non-object manifest JSON is a structured warning, never a silent []', () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-bad-'))
+    roots.push(repoDir)
+    assert.deepEqual(discoverNextServerReferenceManifestActions(join(repoDir, 'missing')), {
+      ...EMPTY,
+      warnings: [{ kind: 'repo_realpath_failed', path: '.', code: 'ENOENT' }],
+    })
+    const arrayRel = writeManifest(repoDir, 'apps/arr', '[1]')
+    const corruptRel = writeManifest(repoDir, 'apps/web', '{"node": {')
+    const notObjectRel = writeManifest(repoDir, 'apps/edge', '"string"')
+    const goodRel = writeManifest(repoDir, 'apps/ok', JSON.stringify({ node: namedTable([1]) }))
+    assert.ok(goodRel)
+    const result = discoverNextServerReferenceManifestActions(repoDir)
+    assert.deepEqual(
+      result.actions,
+      [{ actionId: hex40(0x10_0001), exportName: 'action1' }],
+      'a corrupt sibling never hides a good build',
+    )
+    assert.deepEqual(result.warnings, [
+      { kind: 'manifest_not_object', code: 'array', path: arrayRel },
+      { kind: 'manifest_not_object', code: 'string', path: notObjectRel },
+      { kind: 'manifest_parse_failed', code: 'SyntaxError', path: corruptRel },
+    ])
+    assert.ok(
+      result.warnings.every(w => !w.path.startsWith('/')),
+      'warning paths are repo-relative',
+    )
+  })
+
+  it('a failed manifest read is not cached by the ledger: a later clean read names the hint', () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-retry-'))
+    roots.push(repoDir)
+    writeManifest(repoDir, '.', '{"node": {"partial')
+    const ledger = new NextServerActionLedger()
+    ledger.addObserved({ origin: 'https://app.example.test', actionId: NAMED, pageRoute: '/x' })
+    const first = ledger.nameFromBuildManifest(repoDir)
+    assert.equal(first.named, 0)
+    assert.deepEqual(
+      first.manifest.warnings.map(w => w.kind),
+      ['manifest_parse_failed'],
+    )
+    writeManifest(repoDir, '.', JSON.stringify(manifest))
+    const second = ledger.nameFromBuildManifest(repoDir)
+    assert.equal(
+      second.named,
+      1,
+      'the transient parse failure was retried, not cached as "no names"',
+    )
+    assert.deepEqual(second.manifest.warnings, [])
+    assert.equal(ledger.hints()[0]?.exportName, 'resetSurveyAction')
+    writeManifest(repoDir, '.', '{}')
+    assert.equal(
+      ledger.nameFromBuildManifest(repoDir).manifest.actions.length,
+      2,
+      'a clean read is cached per repo dir',
+    )
+  })
+
+  it('an oversized manifest is skipped with structured byte-ceiling truncation telemetry', () => {
+    const { manifestBytes } = NEXT_SERVER_REFERENCE_MANIFEST_CEILINGS
+    const repoDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-big-'))
+    roots.push(repoDir)
+    writeManifest(repoDir, 'apps/huge', Buffer.alloc(manifestBytes + 1, 0x20))
+    writeManifest(repoDir, 'apps/web', JSON.stringify({ node: namedTable([2]) }))
+    const calls: Array<[string, number, number]> = []
+    const result = discoverNextServerReferenceManifestActions(repoDir, {
+      onTruncated: sinkInto(calls),
+    })
+    assert.deepEqual(result.actions, [{ actionId: hex40(0x10_0002), exportName: 'action2' }])
+    assert.deepEqual(result.truncated, [
+      { category: 'next_manifest_bytes', cap: manifestBytes, observed: manifestBytes + 1 },
+    ])
+    assert.deepEqual(calls, [['next_manifest_bytes', manifestBytes, manifestBytes + 1]])
+    assert.deepEqual(result.warnings, [])
+  })
+
+  it('counts distinct action ids dropped past the per-origin ceiling (per manifest and across manifests)', () => {
+    const max = NEXT_ACTIONS_PER_ORIGIN_MAX
+    const range = (from: number, to: number): number[] =>
+      Array.from({ length: to - from }, (_, i) => from + i)
+    // edge repeats two of the ids dropped from node: they are counted once.
+    const oneDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-cap1-'))
+    roots.push(oneDir)
+    const oneBody = { node: namedTable(range(0, max + 3)), edge: namedTable([max, max + 1]) }
+    writeManifest(oneDir, '.', JSON.stringify(oneBody))
+    const one = discoverNextServerReferenceManifestActions(oneDir)
+    assert.equal(one.actions.length, max)
+    assert.equal(one.dropped, 3)
+    const repoDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-cap-'))
+    roots.push(repoDir)
+    writeManifest(repoDir, 'apps/a', JSON.stringify({ node: namedTable(range(0, max + 2)) }))
+    writeManifest(repoDir, 'apps/b', JSON.stringify({ node: namedTable(range(max + 1, max + 4)) }))
+    const calls: Array<[string, number, number]> = []
+    const result = discoverNextServerReferenceManifestActions(repoDir, {
+      onTruncated: sinkInto(calls),
+    })
+    assert.equal(result.actions.length, max)
+    assert.equal(result.dropped, 4, 'ids max..max+3 dropped once each across both builds')
+    assert.deepEqual(result.truncated, [
+      { category: 'next_manifest_actions', cap: max, observed: max + 4 },
+    ])
+    assert.deepEqual(calls, [['next_manifest_actions', max, max + 4]])
+  })
+
+  it('reports the app-root walk depth and entry ceilings instead of silently stopping', () => {
+    const { appRootDepth, walkEntries } = NEXT_SERVER_REFERENCE_MANIFEST_CEILINGS
+    const deepDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-deep-'))
+    roots.push(deepDir)
+    mkdirSync(join(deepDir, ...range1(appRootDepth + 1).map(i => `d${i}`)), { recursive: true })
+    const deep = discoverNextServerReferenceManifestActions(deepDir)
+    assert.deepEqual(deep.truncated, [
+      { category: 'next_manifest_walk_depth', cap: appRootDepth, observed: appRootDepth + 1 },
+    ])
+    const wideDir = mkdtempSync(join(tmpdir(), 'kovo-next-manifest-wide-'))
+    roots.push(wideDir)
+    for (let i = 0; i <= walkEntries; i += 1) writeFileSync(join(wideDir, `f${i}.txt`), '')
+    const calls: Array<[string, number, number]> = []
+    const wide = discoverNextServerReferenceManifestActions(wideDir, {
+      onTruncated: sinkInto(calls),
+    })
+    assert.deepEqual(wide.truncated, [
+      { category: 'next_manifest_walk_entries', cap: walkEntries, observed: walkEntries + 1 },
+    ])
+    assert.deepEqual(calls, [['next_manifest_walk_entries', walkEntries, walkEntries + 1]])
   })
 })

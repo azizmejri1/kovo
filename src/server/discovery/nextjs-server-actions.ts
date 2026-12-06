@@ -19,6 +19,7 @@ import { DISCOVERY_PARSE_CEILINGS, NEXT_ACTIONS_PER_CHUNK_MAX, NEXT_ACTIONS_PER_
 import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
 import { actionEntryNames, exportNameFromGetter, localBindingBefore, serverReferenceCallSites } from './next-action-export-names.ts'
 import { discoverNextServerReferenceManifestActions } from './next-server-reference-manifest.ts'
+import type { NextManifestDiscovery, NextManifestTruncationSink } from './next-server-reference-manifest.ts'
 
 const ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/
@@ -553,17 +554,24 @@ export class NextServerActionLedger {
     return hint
   }
 
-  private readonly manifestNames = new Map<string, ReadonlyMap<string, string>>()
-  /** Name unnamed hints from a mounted build's `server-reference-manifest.json` (read once per repo dir); returns hints named. */
-  nameFromBuildManifest(reposDir: string | undefined): number {
+  private readonly manifestReads = new Map<string, NextManifestDiscovery>()
+  /**
+   * Name unnamed hints from a mounted build's `server-reference-manifest.json`; returns hints `named` plus the read's
+   * structured `manifest` result. Only a warning-free read is cached per repo dir (a read / parse / walk error may be a
+   * build still being written, so it is retried); `onTruncated` fires on each fresh read.
+   */
+  nameFromBuildManifest(
+    reposDir: string | undefined,
+    onTruncated?: NextManifestTruncationSink,
+  ): { named: number; manifest: NextManifestDiscovery } {
     const key = reposDir ?? ''
-    const names = this.manifestNames.get(key)
-      ?? new Map(discoverNextServerReferenceManifestActions(reposDir).map(r => [r.actionId, r.exportName]))
-    this.manifestNames.set(key, names)
+    const manifest = this.manifestReads.get(key) ?? discoverNextServerReferenceManifestActions(reposDir, { onTruncated })
+    if (manifest.warnings.length === 0) this.manifestReads.set(key, manifest)
+    const names = new Map(manifest.actions.map(r => [r.actionId, r.exportName]))
     const named = this.hints().filter(h => !h.exportName && names.has(h.actionId))
     for (const h of named) h.exportName = names.get(h.actionId)
     if (named.length > 0) this.bumpHarvest('autorize.harvest.next_actions_manifest_named', named.length)
-    return named.length
+    return { named: named.length, manifest }
   }
 
   /** In-stream pairing counters (`autorize.harvest.next_actions_paired`: hints bound to a live page route). */
