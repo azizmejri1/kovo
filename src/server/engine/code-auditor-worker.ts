@@ -23,6 +23,7 @@
 import type { Tool } from '@earendil-works/pi-ai'
 import { num, obj, opt, str as strSchema } from '@earendil-works/pi-schema'
 import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
 import {
   NON_AUTHZ_PROVE_SDK_METHODS,
@@ -245,7 +246,11 @@ const codeAuditorRules = (toolNames: readonly string[]): string =>
   'handler that omits a check its siblings enforce is a blueprint: name the sibling guard it lacks in authGap, pass the ' +
   'paired Next-Action id from the entrypoint index as actionId (Server Actions are POST to their page path) or the tRPC ' +
   'procedure / GraphQL field as operation, give the exact JSON request body in requestShape, and set proofPath ' +
-  `${proofRef('isolation')} (reads) or ${proofRef('mutation')} (tenant / role writes). A handler that skips the ` +
+  `${proofRef('isolation')} (REST / RPC reads) or ${proofRef('mutation')} (REST / RPC tenant / role writes). A Server ` +
+  'Action tenant / role blueprint (reads and destructive writes) passes actionId and may omit proofPath: its hunter ' +
+  'runs run_sandbox_script (ctx.nextAction(...) + victim setup + readback) and submits verify_finding({ scriptRunId }), ' +
+  'which the host settles by 2x witness replay (tenancy_canary / intra_tenant_rbac_bfla, auto delete mode, JSON-array ' +
+  'argument rebinding). A handler that skips the ' +
   `authentication its siblings enforce gets vulnClass missing_authentication with proofPath ${proofRef('isolation')}: ` +
   'authGap names the guarded sibling verb + route, requestShape gives the body and content-type (multipart included). ' +
   'Start from the unpremised anomalies in the index.\n' +
@@ -383,6 +388,11 @@ function serveRepoSearch(
   )
 }
 
+/** Default suggestion for a paired Server Action AuthZ blueprint with no proofPath (host 2x witness replay). */
+const SERVER_ACTION_WITNESS_SUGGESTION =
+  'tenancy_canary / intra_tenant_rbac_bfla witness replay via run_sandbox_script ctx.nextAction + ' +
+  'verify_finding({ scriptRunId })'
+
 /**
  * Bind the optional entrypoint fields: `actionId` must be a paired live Next-Action id (exact case restored from the
  * surface), `proofPath` a staged `ctx.prove.*` method. Both fold into the blueprint's request shape / oracle text so the
@@ -391,6 +401,7 @@ function serveRepoSearch(
 function resolveEntrypointPairing(
   host: CodeAuditorHost,
   action: SwarmWorkerAction,
+  vulnClass: string,
 ): { readonly requestShape?: string; readonly oracleId?: string } | { readonly error: string } {
   const rawId = text(action.actionId)?.toLowerCase()
   const paired = rawId
@@ -424,7 +435,13 @@ function resolveEntrypointPairing(
     .join('; ')
   const oracle = text(action.oracleId)
   const proof = rawProof !== undefined ? proofRef(rawProof) : undefined
-  const oracleId = oracle && proof ? `${oracle} via ${proof}` : (oracle ?? proof)
+  // A paired Server Action AuthZ blueprint without a proof path defaults to the host witness replay (never forced
+  // onto ctx.prove.mutation); CWE-306 keeps its own Mode D recipe in the brief.
+  const witness =
+    paired && !oracle && !proof && !isMissingAuthClass(vulnClass)
+      ? SERVER_ACTION_WITNESS_SUGGESTION
+      : undefined
+  const oracleId = oracle && proof ? `${oracle} via ${proof}` : (oracle ?? proof ?? witness)
   return { ...(requestShape ? { requestShape } : {}), ...(oracleId ? { oracleId } : {}) }
 }
 
@@ -449,7 +466,7 @@ function serveEmitBlueprint(
   const origin = text(action.origin)?.toLowerCase() ?? host.origins[0]
   if (!origin || !host.origins.includes(origin))
     return fail('OUT_OF_SCOPE', `origin must be one of: ${host.origins.join(', ') || '(none)'}`)
-  const pairing = resolveEntrypointPairing(host, action)
+  const pairing = resolveEntrypointPairing(host, action, vulnClass)
   if ('error' in pairing) return pairing.error
   const line = action.sinkLine
   const optional = {

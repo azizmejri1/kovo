@@ -3,6 +3,7 @@
  * which re-exports them unchanged).
  */
 import type { BoundaryClass, ImpactClass } from '../../oracle-invariants.ts'
+import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isMissingAuthenticationLabel } from '../../kernel/support/missing-authentication.ts'
 import { isAuthBypassLabel } from '../../oracle-spec.ts'
@@ -19,10 +20,49 @@ import {
   parseJsonSafe,
   cleanPersona,
   normalizeArmTarget,
+  nextActionIdOf,
+  addressesNextAction,
+  armHasBody,
   proofEntry,
   readFieldValue,
   computeFieldDelta,
 } from './verify-prove-handlers-shared.ts'
+
+/** Top-level arm defaults shared by both boundary arms (only keys the caller actually set). */
+function sharedArmDefaults(args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const headers = asRecord(args.headers)
+  if (headers) out.headers = headers
+  for (const k of ['body', 'jsonBody', 'json', 'textBody'] as const)
+    if (args[k] !== undefined) out[k] = args[k]
+  const actionId = nextActionIdOf(args)
+  if (actionId) out.actionId = actionId
+  return out
+}
+
+/** Arm options over the shared defaults: headers merge per key (arm wins); an arm body replaces the shared body. */
+function withArmDefaults(
+  shared: Record<string, unknown>,
+  arm: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const own = arm ?? {}
+  const base = armHasBody(own)
+    ? Object.fromEntries(
+        Object.entries(shared).filter(
+          ([k]) => !['body', 'jsonBody', 'json', 'textBody'].includes(k),
+        ),
+      )
+    : shared
+  const sharedHeaders = asRecord(shared.headers)
+  const ownHeaders = asRecord(own.headers)
+  return {
+    ...base,
+    ...own,
+    ...(sharedHeaders || ownHeaders
+      ? { headers: { ...(sharedHeaders ?? {}), ...(ownHeaders ?? {}) } }
+      : {}),
+  }
+}
 
 export async function handleProveAccessBoundary(
   host: ProveHandlerHost,
@@ -34,8 +74,10 @@ export async function handleProveAccessBoundary(
   const probeRoute = args.probeRoute ?? args.probe_route ?? route
   const method =
     typeof args.method === 'string' && args.method.trim() ? args.method.trim().toUpperCase() : 'GET'
-  const controlOpts = asRecord(args.controlOptions ?? args.control_options) ?? {}
-  const probeOpts = asRecord(args.probeOptions ?? args.probe_options) ?? {}
+  // Top-level `headers` / `body` / `json` / `actionId` are shared defaults beneath each arm's own options.
+  const shared = sharedArmDefaults(args)
+  const controlOpts = withArmDefaults(shared, asRecord(args.controlOptions ?? args.control_options))
+  const probeOpts = withArmDefaults(shared, asRecord(args.probeOptions ?? args.probe_options))
   const controlPersona = cleanPersona(
     args.controlPersona ??
       args.control_persona ??
@@ -106,8 +148,9 @@ export async function handleProveAccessBoundary(
         : 'access'
   const parseOptBody = (b: unknown): unknown =>
     b === undefined || b === null ? undefined : typeof b === 'string' ? (parseJsonSafe(b) ?? b) : b
-  const controlReqBody = parseOptBody(controlOpts.body)
-  const probeReqBody = parseOptBody(probeOpts.body)
+  // The request body the arm actually sent (Server Action `[arg]` framing included) when it came from `body`.
+  const controlReqBody = parseOptBody(controlOpts.body === undefined ? undefined : controlArgs.body)
+  const probeReqBody = parseOptBody(probeOpts.body === undefined ? undefined : probeArgs.body)
   const actorRoles = asRecord(args.actorRoles ?? args.actor_roles) as Record<string, string> | null
   const actorTenants = asRecord(args.actorTenants ?? args.actor_tenants) as Record<
     string,
@@ -168,6 +211,44 @@ export async function handleProveAccessBoundary(
   })
 }
 
+/** Readback JSON: a JSON body, else the decoded Flight (`text/x-component`) Server Action result. */
+function readbackJson(ex: { headers: Record<string, string>; body: string }): unknown {
+  return parseJsonSafe(ex.body) ?? extractNextActionFlightData(ex.headers, ex.body)
+}
+
+const nonEmptyToEmpty = (before: unknown, after: unknown): boolean =>
+  Array.isArray(before) && before.length > 0 && Array.isArray(after) && after.length === 0
+
+/**
+ * Deletion readback: the targeted collection went from non-empty to empty. `fieldPath` naming the collection (or an
+ * item inside it, `data[0].id`) targets it directly; in `delete` mode without a fieldPath the root array, else the ONE
+ * top-level array that emptied, is the collection (several emptied arrays are ambiguous -> `null`, fail-closed).
+ */
+function collectionEmptied(
+  before: unknown,
+  after: unknown,
+  fieldPath: string,
+  deleteMode: boolean,
+): string | null {
+  if (fieldPath) {
+    const at = (p: string) => [readFieldValue(before, p), readFieldValue(after, p)] as const
+    const [b, a] = at(fieldPath)
+    if (b.found && a.found && nonEmptyToEmpty(b.value, a.value)) return fieldPath
+    if (!deleteMode) return null
+    const collection = fieldPath.split(/\[\d+\]|\.\d+(?=\.|$)/, 1)[0] ?? ''
+    if (!collection || collection === fieldPath) return null
+    const [cb, ca] = at(collection)
+    return cb.found && ca.found && nonEmptyToEmpty(cb.value, ca.value) ? collection : null
+  }
+  if (!deleteMode) return null
+  if (nonEmptyToEmpty(before, after)) return '$'
+  const b = asRecord(before)
+  const a = asRecord(after)
+  if (!b || !a) return null
+  const keys = Object.keys(b).filter(k => k in a && nonEmptyToEmpty(b[k], a[k]))
+  return keys.length === 1 ? keys[0]! : null
+}
+
 export async function handleProvePersistedMutation(
   host: ProveHandlerHost,
   args: Record<string, unknown>,
@@ -191,10 +272,15 @@ export async function handleProvePersistedMutation(
     mutRec?.persona
   const readPersona = cleanPersona(args.readPersona ?? args.read_persona ?? mutPersonaRaw)
   const mutatePersona = cleanPersona(args.mutatePersona ?? args.mutate_persona ?? mutPersonaRaw)
+  // A Server Action readback (`Next-Action` header / actionId on the read target) is a POST like `ctx.nextAction`.
   const readMethod =
     typeof (args.readMethod ?? args.read_method) === 'string'
       ? String(args.readMethod ?? args.read_method).toUpperCase()
-      : 'GET'
+      : addressesNextAction(readRoute)
+        ? 'POST'
+        : 'GET'
+  const mode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : ''
+  const topActionId = nextActionIdOf(args)
   const readSession = String(args.readSession ?? args.read_session ?? 'persisted-read')
 
   const before = await host.runHttpExchange(
@@ -216,6 +302,8 @@ export async function handleProvePersistedMutation(
     ...(mutatePersona ? { persona: mutatePersona } : {}),
     sessionGroupRole: 'probe',
     session: String(mutNested.session ?? mutRec?.session ?? readSession),
+    // A top-level `actionId` addresses the mutation (the spec's own id / Next-Action header wins).
+    ...(topActionId && !addressesNextAction(mutationSpec) ? { actionId: topActionId } : {}),
   })
   if (typeof mutArgs.body === 'string') {
     const h = asRecord(mutArgs.headers) as Record<string, string> | null
@@ -235,19 +323,22 @@ export async function handleProvePersistedMutation(
     hostAssignedStamp('control'),
   )
 
-  const beforeJson = parseJsonSafe(before.body)
-  const afterJson = parseJsonSafe(after.body)
+  const beforeJson = readbackJson(before)
+  const afterJson = readbackJson(after)
   const beforeField = readFieldValue(beforeJson, fieldPath)
   const afterField = readFieldValue(afterJson, fieldPath)
   const fields = computeFieldDelta(beforeJson, afterJson)
+  const emptied = collectionEmptied(beforeJson, afterJson, fieldPath, mode === 'delete')
   const delta = {
     fieldPath,
     before: beforeField.found ? beforeField.value : undefined,
     after: afterField.found ? afterField.value : undefined,
     changed:
-      beforeField.found &&
-      afterField.found &&
-      JSON.stringify(beforeField.value) !== JSON.stringify(afterField.value),
+      (beforeField.found &&
+        afterField.found &&
+        JSON.stringify(beforeField.value) !== JSON.stringify(afterField.value)) ||
+      emptied !== null,
+    ...(emptied !== null ? { collectionPath: emptied } : {}),
     ...fields,
   }
   const hasExpect =
@@ -300,6 +391,7 @@ export async function handleProvePersistedMutation(
   if (!(after.status >= 200 && after.status < 300)) missing.add('after_get')
   if (beforeJson === undefined || afterJson === undefined) missing.add('json_readback')
   if (fieldPath && !delta.changed) missing.add(`field_delta:${fieldPath}`)
+  if (mode === 'delete' && !delta.changed) missing.add('delete_readback')
   if (!expectationMatched) missing.add('expected_delta')
   const missingEvidence = [...missing]
   const ok = check.passed && missingEvidence.length === 0
