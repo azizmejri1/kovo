@@ -15,10 +15,11 @@
  *
  * The patterns are language / framework grammar only, with no target-app identifiers. When a handler shows any authz
  * or deny signal we cannot interpret, it is never a lead (conservative, 0-FP direction). The source walk is the
- * bounded, secret-free `buildRepoSourceIndex`. Truncation is reported, never silent.
+ * bounded, secret-free, server-first `buildPolicySourceIndex`. Truncation is reported, never silent.
  */
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
-import { buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
+import { enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
+import { buildPolicySourceIndex } from './policy-source-walk.ts' // server-first walk: backend guards read before UI/tests
 import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
@@ -573,7 +574,7 @@ export function extractPolicyModel(input: {
   readonly runtimeServerActions?: readonly NextServerActionBinding[]
 }): PolicyModel {
   const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
-  const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
+  const index = input.index ?? (input.repoRoot ? buildPolicySourceIndex(input.repoRoot, lim.walk) : undefined)
   if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], guardLevelLeads: [], guardTierCounts: emptyTierCounts(), truncated: false, filesScanned: 0 }
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated
