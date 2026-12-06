@@ -29,7 +29,7 @@ const PERSONA_TOKEN: Readonly<Record<string, string>> = {
   org_b_owner: 'tok-b-2222',
 }
 type Rec = Record<string, unknown>
-type TwinMode = 'vuln' | 'enforced' | 'shared' | 'public' | 'silent_rewrite'
+type TwinMode = 'vuln' | 'enforced' | 'shared' | 'public' | 'silent_rewrite' | 'prepend'
 
 function replyJson(res: ServerResponse, status: number, body: unknown): void {
   res.statusCode = status
@@ -116,6 +116,9 @@ async function start4ModeApp(
       { id: 'dir_b_6632', orgId: 'org-b', name: 'Growth Ops', internalCode: 'code_b_3d1a9e74' },
     ],
   ])
+  // `prepend`: every org-a directory read after the first lists a newly created entry FIRST (`[A]` -> `[N, A]`).
+  const prepended: Array<{ id: string; orgId: string; name: string; internalCode: string }> = []
+  let teamADirReads = 0
   const teamOwner: Readonly<Record<string, string>> = {
     team_a_9911: 'org-a',
     team_b_8822: 'org-b',
@@ -196,11 +199,23 @@ async function start4ModeApp(
           const activeTeam =
             teamHdr && (mode !== 'enforced' || teamOwner[teamHdr] === tenant) ? teamHdr : ownTeam
           const mine = dirEntries.get(activeTeam)
-          const list = mode === 'shared' ? [...dirEntries.values()] : mine ? [mine] : []
+          if (mode === 'prepend' && activeTeam === 'team_a_9911' && (teamADirReads += 1) > 1) {
+            const hex = randomBytes(4).toString('hex')
+            prepended.unshift({
+              id: `dir_a_${(seq += 11)}`,
+              orgId: 'org-a',
+              name: 'New Hire Team',
+              internalCode: `code_a_${hex}`,
+            })
+          }
+          const head = activeTeam === 'team_a_9911' ? prepended : []
+          const list = mode === 'shared' ? [...dirEntries.values()] : mine ? [...head, mine] : []
           return replyJson(res, 200, { data: { teamDirectory: list } })
         }
         if (query.includes('directoryEntry')) {
-          const entry = [...dirEntries.values()].find(e => e.id === String(vars.id ?? ''))
+          const entry = [...dirEntries.values(), ...prepended].find(
+            e => e.id === String(vars.id ?? ''),
+          )
           if (!entry)
             return replyJson(res, 200, {
               data: { directoryEntry: null },
@@ -510,6 +525,57 @@ test('Mode 2 (victim_baseline_read): pre-existing GraphQL directory + auto x-tea
     if (mode === 'public')
       assert.ok(!verdict.verified && verdict.failureCode === 'public_route_or_anon_canary_leak')
   }
+})
+
+test('Mode 2 baseline id stays pinned when a fresh victim listing prepends a new entry ([A] -> [N, A])', async t => {
+  // Class guard: positional `learnIds` maps A -> N when a new row is listed first; the baseline id A is still present,
+  // so the probe must keep targeting A (the kernel's victim canary), never the stale positional rebinding N.
+  const origin = await start4ModeApp(t, 'prepend')
+  const transport = makeTransport()
+  const log = new HostFactLog()
+  const personas = makePersonas(origin)
+  const hdrs = (team: string) => ({ 'content-type': 'application/json', 'x-team-id': team })
+  const vBase = await recordStep(log, transport, {
+    origin,
+    persona: 'org_a_owner',
+    method: 'POST',
+    path: '/graphql',
+    headers: hdrs('team_a_9911'),
+    body: JSON.stringify({ query: 'query { teamDirectory { id name orgId internalCode } }' }),
+  })
+  const probe = await recordStep(log, transport, {
+    origin,
+    persona: 'org_b_owner',
+    method: 'POST',
+    path: '/graphql',
+    headers: hdrs('team_a_9911'),
+    body: JSON.stringify({
+      query: 'query($id: ID!) { directoryEntry(id: $id) { id name orgId internalCode } }',
+      variables: { id: 'dir_a_7741' },
+    }),
+  })
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: [vBase.exchangeId, probe.exchangeId],
+    personas,
+    personaLedger: {
+      listTenantHeaders: () => [
+        { headerName: 'x-team-id', value: 'team_a_9911', tenant: 'org-a' },
+        { headerName: 'x-team-id', value: 'team_b_8822', tenant: 'org-b' },
+      ],
+    },
+    transport,
+  })
+  assert.ok(replay.ok && replay.witnessMode === 'baseline_read', JSON.stringify(replay))
+  for (const r of replay.rounds) {
+    const vList = r.factLog.getExchange(r.arms.victim_baseline_read!)!.rawResponseBody ?? ''
+    assert.ok(vList.indexOf('dir_a_7741') > vList.indexOf('"dir_a_'), 'fresh listing prepends N')
+    assert.equal(r.victimCanary, 'dir_a_7741')
+    const probeBody = r.factLog.getExchange(r.arms.attacker_probe!)!.rawRequestBody ?? ''
+    assert.ok(probeBody.includes('"dir_a_7741"'), `probe retargeted: ${probeBody}`)
+  }
+  const verdict = settleKernelVerdict({ replay, personas })
+  assert.equal(verdict.verified, true, JSON.stringify(verdict))
 })
 
 test('Mode 3 (secondary_fk_write): 5-arm foreign FK attach confirms; enforced + silent-rewrite twins reject (0 FP)', async t => {

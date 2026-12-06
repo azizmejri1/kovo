@@ -114,6 +114,10 @@ async function startDocsApp(
           if (typeof body.title === 'string') doc.title = body.title
           return send(res, 200, doc)
         }
+        if (method === 'DELETE') {
+          docs.delete(doc.id)
+          return send(res, 200, { deleted: true })
+        }
       }
       return send(res, 404, { error: 'no_route' })
     })().catch(() => send(res, 500, { error: 'internal' }))
@@ -330,6 +334,42 @@ test('plain-JSON cross-tenant REST write trace: mutation canary + before/after r
   assert.equal(twin.verdict.verified, false, JSON.stringify(twin.verdict))
   assert.ok(
     !twin.verdict.verified && twin.verdict.rejectedBy === 'kernel:tenancy_canary',
+    JSON.stringify(twin.verdict),
+  )
+})
+
+test('bodyless cross-tenant REST DELETE trace plans delete mode and confirms; clean twin 403 rejects (0 FP)', async t => {
+  // Class guard: a DELETE terminal settles on the kernel's `delete` branch (no mutation canary), the denied anon control
+  // runs BEFORE the probe, and no destructive privileged DELETE removes the victim object before the attacker probe.
+  const origin = await startDocsApp(t)
+  const del = (kind: string) => ({
+    persona: 'org_b_owner',
+    method: 'DELETE',
+    path: `/api/${kind}/docs/{id}`,
+  })
+  const leaky = await replayAndSettle(origin, [CREATE, del('leaky')])
+  assert.ok(leaky.replay.ok, JSON.stringify(leaky.replay))
+  assert.equal(leaky.replay.mode, 'delete')
+  assert.equal(leaky.events[0]!.mode, 'delete')
+  for (const r of leaky.replay.rounds) {
+    assert.equal(r.mutationCanary, null)
+    assert.equal(r.arms.privileged_control, undefined)
+    const seq = (arm: keyof typeof r.arms) => r.factLog.getExchange(r.arms[arm]!)!.seq
+    assert.ok(
+      seq('readback_before') < seq('anon_control') && seq('anon_control') < seq('attacker_probe'),
+    )
+    assert.ok(seq('attacker_probe') < seq('readback_after'))
+    assert.equal(r.factLog.getExchange(r.arms.readback_before!)!.status, 200)
+    assert.equal(r.factLog.getExchange(r.arms.readback_after!)!.status, 404)
+  }
+  assert.equal(leaky.verdict.verified, true, JSON.stringify(leaky.verdict))
+  const twin = await replayAndSettle(origin, [CREATE, del('secure')])
+  assert.ok(twin.replay.ok && twin.replay.mode === 'delete', JSON.stringify(twin.replay))
+  assert.equal(twin.verdict.verified, false, JSON.stringify(twin.verdict))
+  assert.ok(
+    !twin.verdict.verified &&
+      twin.verdict.rejectedBy === 'kernel:tenancy_canary' &&
+      twin.verdict.responsePreview.startsWith('403'),
     JSON.stringify(twin.verdict),
   )
 })

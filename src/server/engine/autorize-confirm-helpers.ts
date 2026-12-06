@@ -190,7 +190,7 @@ export function compileMutatedFrame(
   headers: Readonly<Record<string, string>>,
   slotPath: string | undefined,
   value: string,
-): { readonly pathAndQuery: string; readonly body?: string } | null {
+): { readonly pathAndQuery: string; readonly body?: string; readonly field: string } | null {
   if (!frame.rawRequestBody) return null
   const tpl = decodeTemplate({
     origin: frame.origin,
@@ -215,11 +215,17 @@ export function compileMutatedFrame(
         !frame.entityIds.includes(l.value.trim()),
     )?.path
   if (!targetPath) return null
+  // Mutated leaf key name: the kernel's `readbackField` for marker readback (`findFieldValue`).
+  const field =
+    tpl.tree.leaves.find(l => l.path === targetPath)?.name ??
+    targetPath.split('.').filter(Boolean).pop() ??
+    ''
   const res = compileVariant(tpl, { slotPath: targetPath, value })
-  return res.ok
+  return res.ok && field.trim()
     ? {
         pathAndQuery: res.request.path,
         ...(res.request.body !== undefined ? { body: res.request.body } : {}),
+        field,
       }
     : null
 }

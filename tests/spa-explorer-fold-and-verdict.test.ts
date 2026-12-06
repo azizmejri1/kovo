@@ -1,20 +1,17 @@
 /**
  * C14 Wave 2B: pure per-origin OperationLedger fold, broker redirect-truth access classes, paired-differential
- * `role_restricted`, and the novelty-driven SPA state explorer (unit + unconditional `crawlStateGraph` wiring).
+ * `role_restricted`, and the novelty-driven SPA state explorer (unit).
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { affordanceFingerprint } from '../src/server/boundary/browser/wire-tap.ts'
-import { decodeOperationIntent, OperationLedger, operationLedgerForRun } from '../src/server/boundary/ledger/operation-ledger.ts'
+import { decodeOperationIntent, OperationLedger } from '../src/server/boundary/ledger/operation-ledger.ts'
 import type { OperationLedgerRow } from '../src/server/core/discovery/operation-ledger-types.ts'
 import { classifyAccess, PairedAccessLedger, privilegeReasons } from '../src/server/discovery/explorer/access-verdict.ts'
 import type { AccessExchange } from '../src/server/discovery/explorer/access-verdict.ts'
-import { foldOperationLedger, persistLedgerFold } from '../src/server/discovery/explorer/ledger-fold.ts'
+import { foldOperationLedger } from '../src/server/discovery/explorer/ledger-fold.ts'
 import { SpaStateExplorer } from '../src/server/discovery/explorer/spa-state-explorer.ts'
 import type { ExplorerVisit } from '../src/server/discovery/explorer/spa-state-explorer.ts'
-import { crawlStateGraph } from '../src/server/discovery/providers/phase0-recon.ts'
-import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const APP = 'https://app.fixture.test'
 const API = 'https://api.fixture.test'
@@ -63,17 +60,6 @@ describe('ledger fold: strict true-origin buckets', () => {
       assert.deepEqual([...new Set(templates)], [routes[origin]], `${origin} holds only its own operations`)
       assert.equal([...bucket.operations.values()].reduce((n, op) => n + op.argSlots.size, 0), 50)
     }
-
-    const writes: Array<{ origin: string; pathTemplate: string }> = []
-    const storage = {
-      upsertEndpoint: (input: { origin: string; pathTemplate: string }) => { writes.push(input); return { id: `ep-${writes.length}` } },
-      upsertEndpointParam: () => ({}),
-    } as unknown as Parameters<typeof persistLedgerFold>[1]['storage']
-    const res = persistLedgerFold(fold, { storage, runId: 'fold-run', scopeRevision: 1, source: 'spa_crawl', canRead: o => o !== CDN, riskScore: () => 50 })
-    assert.equal(res.endpoints, 2)
-    assert.equal(writes.filter(w => w.origin === APP && w.pathTemplate === '/v1/records').length, 0, 'api exchange creates 0 rows on the app origin')
-    assert.ok(writes.some(w => w.origin === API && w.pathTemplate === '/v1/records'), 'api exchange lands on the api origin')
-    assert.equal(writes.filter(w => w.origin === CDN).length, 0, 'out-of-grant bucket is never written')
   })
 })
 
@@ -166,12 +152,9 @@ describe('novelty-driven SPA state explorer', () => {
     }
     for (const p of pages) assert.ok(seen.includes(p), `${p} visited`)
     assert.equal(seen.filter(p => p.startsWith('/items/')).length, 3, 'SPA_STATE_EXPLOSION_GUARD: 3 affordance variants per route template')
-    const fold = explorer.ledgerFold()
-    assert.ok(fold.get(API)!.operations.size >= pages.length)
-    assert.equal(fold.has(APP), false)
   })
 
-  test('exact-URL dedupe holds and an unvisited explorer yields an empty fold + no role_restricted keys', () => {
+  test('exact-URL dedupe holds and an unvisited explorer yields no role_restricted keys', () => {
     const explorer = new SpaStateExplorer({ origin: APP, maxDepth: 3, clean })
     explorer.beginPersona(undefined)
     const seen: string[] = []
@@ -181,58 +164,6 @@ describe('novelty-driven SPA state explorer', () => {
       if (item.pathAndQuery === '/') for (const id of [1001, 1001]) explorer.enqueue(`/items/${id}`, 1)
     }
     assert.deepEqual(seen, ['/', '/items/1001'])
-    assert.equal(explorer.ledgerFold().size, 0)
     assert.equal(explorer.roleRestrictedKeys().size, 0)
-  })
-})
-
-describe('crawlStateGraph wiring (SPA state explorer)', () => {
-  function fakeBrowser(runId: string, anonSeesAdmin: boolean): ScopedBrowser {
-    const visitPage = async (req: { pathAndQuery: string; persona?: string }) => {
-      const persona = req.persona
-      const path = req.pathAndQuery
-      const anonAdmin = !persona && path === '/admin'
-      const nav = exchange({
-        pathAndQuery: path,
-        status: 200,
-        personaHandle: persona ?? null,
-        ...(anonAdmin ? { redirectPaths: ['/login'], finalPathAndQuery: '/login' } : {}),
-      })
-      if (!anonAdmin) recordCall(operationLedgerForRun(runId), `${API}/v1/records?scope=team`, persona, `${APP}${path}`)
-      return {
-        origin: APP, finalUrl: `${APP}${path}`, title: 'fixture', status: 200, domSnippet: '',
-        links: path === '/' && (persona || anonSeesAdmin) ? ['/admin'] : [],
-        forms: [], xhrRequests: [], allRequests: [], blockedOrigins: [], consoleMessages: [],
-        postMessageListeners: { count: 0, hasOnMessage: false, handlers: [], observedEvents: 0, canaryHandledWithoutOriginCheck: false },
-        cookieNames: [], localStorageKeys: [], sessionStorageKeys: [], canaryCheck: { token: null, triggered: false, detail: null },
-        domSinkTraces: [], exchangeIds: [], exchanges: [nav], durationMs: 1,
-      }
-    }
-    return { visitPage } as unknown as ScopedBrowser
-  }
-
-  async function crawl(t: Parameters<typeof makeStore>[0], anonSeesAdmin: boolean) {
-    const { storage } = makeStore(t, 'kovo-c14-explorer-')
-    const { runId, run } = await setupApprovedRun(storage, { seeds: [APP, API], budgetRequests: 900 })
-    const res = await crawlStateGraph({
-      storage, runId, scopeRevision: run.scopeRevision, origin: APP, personas: ['admin'], maxPages: 8, maxDepth: 2,
-      browser: fakeBrowser(runId, anonSeesAdmin), grant: makeLabGrant(APP, { canRead: o => o === APP || o === API }), signal: AbortSignal.timeout(10_000),
-    })
-    return { res, storage, runId }
-  }
-
-  test('paired admin + anon login_shell -> role_restricted; API-origin ops fold onto the API origin only', async t => {
-    const { res, storage, runId } = await crawl(t, true)
-    assert.ok(res.roleRestrictedKeys?.includes('GET /admin'))
-    assert.match(res.privilegedEndpoints?.find(e => e.pathTemplate === '/admin')?.reason ?? '', /role_restricted/)
-    assert.ok(storage.listEndpoints(runId, { origin: API }).some(e => e.pathTemplate === '/v1/records'))
-    assert.equal(storage.listEndpoints(runId, { origin: APP }).some(e => e.pathTemplate === '/v1/records'), false)
-  })
-
-  test('anon never reaching /admin (budget-exhausted) -> no role_restricted (unpaired persona-union heuristic retired)', async t => {
-    const { res } = await crawl(t, false)
-    assert.deepEqual(res.roleRestrictedKeys, [])
-    assert.ok(res.spaExplorer, 'explorer termination telemetry is always reported')
-    assert.ok(!(res.privilegedEndpoints ?? []).some(e => e.reason.includes('role_restricted')))
   })
 })

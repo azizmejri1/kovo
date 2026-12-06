@@ -8,6 +8,8 @@
  *   2. if `--runs-dir` exists, runs `node scripts/recall-death-map.mjs --runs-dir <dir> --json` and
  *      attaches the ranked funnel cliff + trigger summary;
  *   3. diffs against the previous scorecard (`regression` = cleanTwinFp > 0 OR vulnConfirmed dropped),
+ *      projects the 5-stage recall ladder (`scripts/lib/recall-ladder-helpers.mjs`) into `ladderSummary`
+ *      (stage bottlenecks, S4->S5 Flash gaps, `$0` lift since the last live wave, `triggerLiveWave`),
  *      atomically writes the secret-free scorecard JSON and prints one status line:
  *      `SHADOW_SENTINEL: GREEN|REGRESSION sha=<short> ceiling=<v>/<t> cleanFp=<n> cliff=<summary>`.
  * `--watch` polls every `--interval-sec` seconds and does zero work while HEAD is unchanged.
@@ -22,6 +24,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { sentinelLadderSummary } from './lib/recall-ladder-helpers.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const SCHEMA = 'kovo.shadow-warm-farm-sentinel.v1'
@@ -297,6 +300,7 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
     }
     const ceiling = extractCeiling(ub)
     let deathMap = null
+    let deathMapReport = null
     if (dmCmd && dirExists(opts.runsDir)) {
       const dm = await exec(dmCmd.cmd, dmCmd.args, {
         cwd: opts.repo,
@@ -304,11 +308,12 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
         timeoutMs: DEATH_MAP_TIMEOUT_MS,
       })
       try {
-        deathMap =
-          dm.code === 0
-            ? extractDeathMap(JSON.parse(String(dm.stdout).trim()))
-            : { error: `exit_${dm.code}` }
+        if (dm.code === 0) {
+          deathMapReport = JSON.parse(String(dm.stdout).trim())
+          deathMap = extractDeathMap(deathMapReport)
+        } else deathMap = { error: `exit_${dm.code}` }
       } catch {
+        deathMapReport = null
         deathMap = { error: 'unparseable_json' }
       }
     }
@@ -328,6 +333,7 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
         ? { vulnConfirmed: previous.ceiling.vulnConfirmed, vulnTotal: previous.ceiling.vulnTotal }
         : null,
       deathMap,
+      ladderSummary: sentinelLadderSummary(ub, deathMapReport, previous),
       regression,
       regressionReasons,
     }

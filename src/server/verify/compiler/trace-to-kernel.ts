@@ -296,7 +296,7 @@ function bindRouterSiblingPremise(
 
 // A Mode 3 `secondary_fk_write` witness anchors on its victim baseline read (the readback pair is its own arm).
 const ownerArmOf = (replay: WitnessReplaySuccess, round: WitnessReplayRound): string | undefined =>
-  replay.mode === 'write' && replay.witnessMode !== 'secondary_fk_write'
+  replay.mode !== 'read' && replay.witnessMode !== 'secondary_fk_write'
     ? (round.arms.readback_before ?? round.arms.victim_setup)
     : round.arms.victim_setup
 

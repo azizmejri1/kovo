@@ -580,7 +580,11 @@ async function runBaselinePrelude(
     if (alt) freshId = alt
   }
   if (secFk) usedBaselineIds.add(freshId)
-  if (freshId !== recId) ctx.idMap.set(recId, freshId)
+  // Pin the resolved baseline id even when unchanged: a positional `learnIds` guess (`[A, C]` -> `[N, A, C]` maps A->N)
+  // must never retarget the probe away from the object the kernel binds as the victim canary.
+  ctx.idMap.set(recId, freshId)
+  ctx.pinned.add(recId)
+  if (freshId === recId) ctx.ambiguous.delete(recId)
   ledger.push({
     canary: freshId,
     ownerPersona: plan.victimPersona,
@@ -683,14 +687,19 @@ async function runRound(
     vTpl && rbPersona !== plan.victimPersona && plan.mode === 'write'
       ? canonicalBaseline(compileControlEnvelope(vTpl), vTpl)
       : null
-  if (plan.privilegedPersona && !isBaselineMode)
+  // Delete mode: the kernel binds only a denied control sent BEFORE the probe, and a tenancy privileged DELETE would
+  // destroy the victim object first (the RBAC kernel still requires its same-path privileged control).
+  const isDelete = plan.mode === 'delete'
+  const rbac = plan.witnessMode === 'rbac_setup_free' || input.oracle === 'intra_tenant_rbac_bfla'
+  if (plan.privilegedPersona && !isBaselineMode && (!isDelete || rbac))
     steps.push(['privileged_control', control, plan.privilegedPersona])
   if (!plan.baselineRead) steps.push(['readback_before', readback, rbPersona])
   if (victimRb) steps.push([null, victimRb, plan.victimPersona])
+  if (isDelete) steps.push(['anon_control', anon, null])
   steps.push(['attacker_probe', probe, plan.terminal.persona])
-  if (plan.mode === 'write') steps.push(['readback_after', readback, rbPersona])
+  if (plan.mode !== 'read') steps.push(['readback_after', readback, rbPersona])
   if (victimRb) steps.push([null, victimRb, plan.victimPersona])
-  steps.push(['anon_control', anon, null])
+  if (!isDelete) steps.push(['anon_control', anon, null])
   for (const [arm, frame, persona] of steps) {
     if (!frame) {
       const msg = `no protocol-safe ${arm} frame for ${plan.terminal.tpl.decoded.transport} write ${plan.terminal.tpl.operationKey}`

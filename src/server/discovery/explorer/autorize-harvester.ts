@@ -9,6 +9,10 @@
  *      paths plus the states the primary pass reached, so the shared {@link PairedAccessLedger} can pair the
  *      same routes across identities. Bootstrap passes never expand links and never submit forms.
  *
+ * The optional harvest wall clock is split into per-pass slices proportional to each pass's page budget (unused time
+ * rolls forward), so a slow primary crawl ends its own pass with `budget` and never starves the paired bootstrap
+ * passes; only the run signal aborts the whole harvest.
+ *
  * Captured wire frames and JS chunks are forwarded through structural callback ports; this module never imports
  * the engine layer. Counters are emitted as `autorize.harvest.*` names through `onCounter`.
  */
@@ -36,6 +40,8 @@ export const AUTORIZE_HARVEST_COUNTERS = {
   jsChunksCaptured: 'autorize.harvest.js_chunks_captured',
   formsSubmitted: 'autorize.harvest.forms_submitted',
   visitFailures: 'autorize.harvest.visit_failures',
+  /** Document 3xx handed to Chromium and followed natively to an in-origin landing page (redirect truth). */
+  documentRedirectPassthrough: 'autorize.harvest.document_redirect_passthrough',
 } as const
 
 export type AutorizeHarvestCounter =
@@ -84,7 +90,10 @@ export interface AutorizeHarvestOptions {
   readonly assetOrigins?: readonly string[]
   /** Same-origin path sanitizer (defaults to a strict same-origin, non-static-asset filter). */
   readonly clean?: (raw: string) => string | null
+  /** Run signal: aborting it halts every pass. */
   readonly signal: AbortSignal
+  /** Harvest wall clock (ms) split into per-pass slices; expiry ends a pass with `budget`, never the harvest. */
+  readonly wallClockMs?: number
 }
 
 export interface AutorizePersonaSummary {
@@ -96,6 +105,8 @@ export interface AutorizePersonaSummary {
   readonly framesCaptured: number
   readonly formsSubmitted: number
   readonly stoppedReason: AutorizeStopReason
+  /** The pass's wall-clock slice expired (`stoppedReason: 'budget'`). */
+  readonly wallClockExpired?: true
 }
 
 export type AutorizeStopReason =
@@ -272,6 +283,30 @@ class HarvestRun {
     return this.opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth
   }
 
+  /** Navigation budget (pages) of one primary / bootstrap pass. */
+  pageBudget(primary: boolean): number {
+    const { pageBudget } = this.opts
+    return Math.max(
+      0,
+      primary
+        ? (pageBudget?.primary ?? AUTORIZE_HARVEST_NAV_BUDGET.primaryPages)
+        : (pageBudget?.bootstrap ?? AUTORIZE_HARVEST_NAV_BUDGET.bootstrapPages),
+    )
+  }
+
+  /** Broker redirect truth: the navigation answered 3xx and Chromium landed on a different in-origin page. */
+  private noteRedirectPassthrough(item: ExplorerItem, visit: BrowserVisitResult): void {
+    const nav = visit.exchanges.find(
+      ex =>
+        ex.origin === this.origin &&
+        ex.method.toUpperCase() === 'GET' &&
+        ex.pathAndQuery === item.pathAndQuery,
+    )
+    if (!nav || nav.status < 300 || nav.status >= 400) return
+    if (this.pageBase(item, visit) !== `${this.origin}${item.pathAndQuery}`)
+      this.bump(AUTORIZE_HARVEST_COUNTERS.documentRedirectPassthrough)
+  }
+
   /** Same-origin URL of the page whose links were collected (the final post-redirect URL when available). */
   private pageBase(item: ExplorerItem, visit: BrowserVisitResult): string {
     const requested = `${this.origin}${item.pathAndQuery}`
@@ -303,16 +338,16 @@ class HarvestRun {
     who: AutorizeHarvestPersona,
     frontier: { readonly leads: readonly string[]; readonly fallback: readonly string[] },
     primary: boolean,
+    sliceMs?: number,
   ): Promise<PassOutcome> {
     const { opts } = this
     const harvestMode: BrowserHarvestMode =
       primary && (opts.grant.tier ?? 1) >= 2 ? 'safe_interactive' : 'read_only'
-    const budget = Math.max(
-      0,
-      primary
-        ? (opts.pageBudget?.primary ?? AUTORIZE_HARVEST_NAV_BUDGET.primaryPages)
-        : (opts.pageBudget?.bootstrap ?? AUTORIZE_HARVEST_NAV_BUDGET.bootstrapPages),
-    )
+    const budget = this.pageBudget(primary)
+    const deadline = sliceMs !== undefined ? AbortSignal.timeout(Math.max(1, sliceMs)) : null
+    const visitSignal = deadline ? AbortSignal.any([opts.signal, deadline]) : opts.signal
+    const sliceExpired = (): boolean => Boolean(deadline?.aborted) && !opts.signal.aborted
+    let wallClockExpired = false
     this.explorer.beginPersona(who.persona, frontier.leads)
     let fallback: readonly string[] | null = frontier.fallback.length > 0 ? frontier.fallback : null
     let rootConsumed = false
@@ -339,8 +374,9 @@ class HarvestRun {
         haltAll = true
         break
       }
-      if (visitedPaths.length >= budget) {
+      if (visitedPaths.length >= budget || sliceExpired()) {
         stoppedReason = 'budget'
+        wallClockExpired = sliceExpired()
         break
       }
       // The root item has been fully processed (visited + expanded, or failed): release the fallback seeds.
@@ -356,10 +392,16 @@ class HarvestRun {
         const visits = await this.ports.visitPages(
           [this.visitRequest(item, who, harvestMode, tally)],
           opts.grant,
-          opts.signal,
+          visitSignal,
         )
         visit = visits[0]
       } catch (err) {
+        // The pass's own wall-clock slice ended the in-flight visit: a budget stop, not a page failure.
+        if (sliceExpired()) {
+          stoppedReason = 'budget'
+          wallClockExpired = true
+          break
+        }
         this.bump(AUTORIZE_HARVEST_COUNTERS.visitFailures)
         this.lastFailureReason = sanitizeHarvestFailureReason(err)
         if (isFatalBrowserLaunchError(err)) {
@@ -384,6 +426,7 @@ class HarvestRun {
         break
       }
       visitedPaths.push(item.pathAndQuery)
+      this.noteRedirectPassthrough(item, visit)
       this.bump(
         primary
           ? AUTORIZE_HARVEST_COUNTERS.ownerStatesVisited
@@ -406,6 +449,7 @@ class HarvestRun {
         framesCaptured: tally.frames,
         formsSubmitted,
         stoppedReason,
+        ...(wallClockExpired ? { wallClockExpired: true as const } : {}),
       },
       haltAll,
     }
@@ -425,6 +469,26 @@ class HarvestRun {
 }
 
 /**
+ * Per-pass wall-clock slices in pass order: each pass gets the remaining time weighted by its page budget over the
+ * remaining passes' pages (the last pass takes everything left), so time a fast pass leaves unused rolls forward.
+ */
+function wallClockSlicer(
+  wallClockMs: number | undefined,
+  passPages: readonly number[],
+): () => number | undefined {
+  if (wallClockMs === undefined) return () => undefined
+  const deadlineAt = Date.now() + Math.max(1, wallClockMs)
+  let next = 0
+  return () => {
+    const pages = passPages[next] ?? 0
+    const remainingPages = passPages.slice(next).reduce((sum, n) => sum + n, 0)
+    next += 1
+    const share = remainingPages > 0 ? pages / remainingPages : 1
+    return Math.max(1, Math.floor((deadlineAt - Date.now()) * share))
+  }
+}
+
+/**
  * Run the stratified harvest: every `primary` persona first (full interactive harvest), then every other persona
  * as a read-only bootstrap over the primary-reached states, then the fallback seed paths.
  */
@@ -440,9 +504,13 @@ export async function runAutorizeHarvest(
   const reached: string[] = []
   let stoppedReason: AutorizeStopReason = 'exhausted'
   let halted = false
+  const slice = wallClockSlicer(opts.wallClockMs, [
+    ...primaries.map(() => run.pageBudget(true)),
+    ...bootstraps.map(() => run.pageBudget(false)),
+  ])
 
   for (const who of primaries) {
-    const outcome = await run.pass(who, { leads: [], fallback }, true)
+    const outcome = await run.pass(who, { leads: [], fallback }, true, slice())
     summaries.push(outcome.summary)
     reached.push(...outcome.summary.visitedPaths)
     if (outcome.haltAll) {
@@ -457,7 +525,7 @@ export async function runAutorizeHarvest(
     const seen = new Set(leads)
     const bootstrapFallback = fallback.filter(seed => !seen.has(seed))
     for (const who of bootstraps) {
-      const outcome = await run.pass(who, { leads, fallback: bootstrapFallback }, false)
+      const outcome = await run.pass(who, { leads, fallback: bootstrapFallback }, false, slice())
       summaries.push(outcome.summary)
       if (outcome.haltAll) {
         stoppedReason = outcome.summary.stoppedReason
@@ -466,6 +534,7 @@ export async function runAutorizeHarvest(
     }
   }
 
+  if (!halted && summaries.some(s => s.wallClockExpired)) stoppedReason = 'budget'
   const explorerSummary = run.explorer.summary()
   return {
     personas: summaries,

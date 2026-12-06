@@ -1,0 +1,106 @@
+{
+  "id": "bh11-review-fp-state-witness-labeled-redirect-control",
+  "side": "fp",
+  "source": "bh11_r305_independent_review",
+  "archetype": "fp-state-witness-labeled-non-denial-control",
+  "description": "BH11 #1 R3-05 independent review (second removed accept path): a 2-hop business_logic composite whose only dependency control is a clean-session, control-labeled read on the toHop route that returned a non-denial, non-2xx status (302 redirect) and was tagged evidenceRole \"invariant_preserved\" by the worker script. Before the fix a labeled non-denial control carrying that worker-supplied role became validAblation without any 401/403/404/409/412/422. A redirect is not a host-observed denial, and evidenceRole is copied verbatim from script RPC args, so the state_transition_binding witness must never bind on it. Auto-DAG derivation cites only denied ablations, so the chain fails at dag_topology; the explicit-edge witness rejection (edge_binding, not a denial) for 3xx/400/null-status variants is pinned in tests/v8-q33-econ-and-state.test.ts.",
+  "covers": {
+    "files": [
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "business_logic",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-841",
+    "category": "business_logic",
+    "title": "Invite grants readable after accepting an invite",
+    "impact": "A member reads invite grants after accepting the invite; the only control was a redirect, never a denial.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "business_logic"
+  },
+  "freeTextLabel": {
+    "title": "Grants listing returned after invite acceptance (redirect control)"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh11-review-redirect-org-a-member-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "invariant_preserved",
+      "method": "GET",
+      "pathAndQuery": "/v1/invites/inv_42/grants",
+      "persona": "org_a_member",
+      "status": 302,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html",
+        "location": "/login"
+      },
+      "body": "<html><body>Redirecting</body></html>"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/invites/inv_42/accept",
+      "persona": "org_a_member",
+      "requestJson": {
+        "accept": true
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_42\",\"accepted\":true}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/invites/inv_42/grants",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_42\",\"grants\":[\"billing:write\"]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-BH11-REVIEW-FP-STATE-WITNESS-LABELED-REDIRECT-CONTROL",
+    "terminalVulnClass": "business_logic",
+    "oracleFamily": "",
+    "claimedDelta": "Grants listing returned billing:write after invite acceptance; the invariant_preserved-tagged control was a 302 redirect, not a denial.",
+    "expectedFailedStage": "dag_topology"
+  }
+}

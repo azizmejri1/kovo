@@ -270,16 +270,33 @@ export function exportRunReceiptBundle(
   const findingsMetaById = new Map(
     findingRows.map(row => [row.id, { title: row.finding.title, severity: row.finding.severity, cwe: row.finding.cwe ?? null }]),
   )
-  const compositeInputByChain = new Map<string, CompositeReceiptExportInput>()
+  // Store-derived composites pass the same gate as single-hop records: only findings that survived
+  // the view (current goalRevision, in scope, untainted, not superseded, runtime-confirmed) may sign
+  // a composite into the bundle. Every composite (store or supplied) must keep all hops in scope.
+  const signedFindingIds = new Set(records.map(r => r.findingId))
+  const approvedOriginSet = hasScope ? new Set(approvedOrigins) : undefined
+  const hopsInScope = (item: CompositeReceiptExportInput) =>
+    !approvedOriginSet || item.receipt.hops.every(h => approvedOriginSet.has(h.target.origin))
+  // chainId is model-supplied and non-unique across findings: key by (findingId, chainId).
+  const compositeKey = (item: CompositeReceiptExportInput) => `${item.findingId ?? ''}\u0000${item.receipt.chainId}`
+  const compositeInputs = new Map<string, CompositeReceiptExportInput>()
   for (const extracted of extractStoreCompositeReceipts(specRows, retestRows, findingsMetaById, retestArtifactsById)) {
-    compositeInputByChain.set(extracted.receipt.chainId, extracted)
+    if (!extracted.findingId || !signedFindingIds.has(extracted.findingId) || !hopsInScope(extracted)) continue
+    compositeInputs.set(compositeKey(extracted), extracted)
   }
   for (const supplied of options.compositeReceipts ?? []) {
-    compositeInputByChain.set(supplied.receipt.chainId, supplied)
+    if (!hopsInScope(supplied)) continue
+    if (!supplied.findingId) {
+      // A finding-less explicit override replaces every store composite carrying the same chainId.
+      for (const [key, item] of compositeInputs) {
+        if (item.receipt.chainId === supplied.receipt.chainId) compositeInputs.delete(key)
+      }
+    }
+    compositeInputs.set(compositeKey(supplied), supplied)
   }
-  const compositeReceipts: PortableCompositeReceiptRecord[] = [...compositeInputByChain.values()]
+  const compositeReceipts: PortableCompositeReceiptRecord[] = [...compositeInputs.values()]
     .map(item => buildPortableCompositeReceiptRecord(item, { secrets, zdr, exchangesById }))
-    .sort((a, b) => a.chainId.localeCompare(b.chainId))
+    .sort((a, b) => a.chainId.localeCompare(b.chainId) || (a.findingId ?? '').localeCompare(b.findingId ?? ''))
 
   const coverageGaps = buildCoverageGapReport(storage, run.id, { secrets, zdr, now: nowMs })
   const payload: ProofReceiptExportPayload = {

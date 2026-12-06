@@ -11,7 +11,6 @@
   },
   "functions": {
     "src/server/discovery/audit/coverage-gaps.ts::buildCoverageGapReport": 504,
-    "src/server/discovery/providers/phase0-recon.ts::crawlStateGraph": 587,
     "src/server/oracle-invariants.ts::assessAuthorizationImpact": 321,
     "src/server/probes/workflow.ts::diffWorkflowInvariant": 577,
     "src/server/proof-receipt.ts::buildAgentScriptReceipt": 608,

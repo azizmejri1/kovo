@@ -45,7 +45,6 @@ const FACADE_VALUE_EXPORTS = [
   'compareDiscoveredParams',
   'computeAdaptivePhase0PerOriginCap',
   'countTolerantOpenApiOperations',
-  'crawlStateGraph',
   'deriveResponseFieldParams',
   'emptyCodeSliceSummary',
   'extractAssetReferences',
@@ -71,7 +70,6 @@ const FACADE_VALUE_EXPORTS = [
   'harvestValidationFieldHints',
   'hasPrototypePollutionSegment',
   'hasUnexpandedJsTemplateArtifact',
-  'inferXhrRequestShape',
   'ingestDeclaredApiSurface',
   'ingestDeclaredApiSurfaceAsync',
   'isPathLikeRouteLiteral',
@@ -179,7 +177,6 @@ describe('extracted phase0 modules reach the facade-pinned helpers through the b
     assert.ok(Object.isFrozen(host))
     assert.equal(host.scoreEndpointRisk, facade.scoreEndpointRisk)
     assert.equal(host.isPrivilegedPathTemplate, facade.isPrivilegedPathTemplate)
-    assert.equal(host.crawlStateGraph, facade.crawlStateGraph)
     assert.equal(host.DEFAULT_TOLERANT_OP_CAP, facade.DEFAULT_TOLERANT_OP_CAP)
   })
 

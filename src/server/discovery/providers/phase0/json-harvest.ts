@@ -1,16 +1,11 @@
 /**
- * Structural harvesting of JSON/XHR responses: link targets, field names, record ids, request
- * shapes, `Allow` methods, and validation-error field hints.
+ * Structural harvesting of JSON/XHR responses: link targets, field names, record ids, `Allow` methods, and
+ * validation-error field hints.
  */
 import { DISCOVERY_PARSE_CEILINGS } from '../../../run-safety-budgets.ts'
 import { operationSuffixOf, transportPathOf } from '../../graph/nest-graphql-resolvers.ts'
 import { phase0Host } from './host.ts'
-import {
-  hasPrototypePollutionSegment,
-  isSafeParamName,
-  type JsRequestParam,
-  type JsRequestSpec,
-} from './js-harvest.ts'
+import { hasPrototypePollutionSegment, isSafeParamName } from './js-harvest.ts'
 import { HTTP_METHOD_SET } from './param-provenance.ts'
 
 /**
@@ -199,81 +194,6 @@ export function extractJsonRecordIds(rawBody: string, max = 4): string[] {
     }
   }
   return out.slice(0, max)
-}
-
-/** Normalise a concrete request URL/body into endpoint + parameter shape (query/json/form/xml). */
-export function inferXhrRequestShape(input: {
-  url: string
-  method?: string | null
-  body?: string | null
-  contentType?: string | null
-}): JsRequestSpec | null {
-  const { capXhrShapeParams } = phase0Host()
-  const trimmedUrl = input.url.trim()
-  if (!trimmedUrl) return null
-  let parsed: URL
-  try {
-    parsed = new URL(trimmedUrl, 'http://kovo.invalid')
-  } catch {
-    return null
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-  const path = parsed.pathname
-  if (!path.startsWith('/') || path.length > 240) return null
-  const params: JsRequestParam[] = []
-  const seen = new Set<string>()
-  const push = (name: string, location: JsRequestParam['location']) => {
-    if (!isSafeParamName(name)) return
-    const dedupe = `${name}|${location}`
-    if (seen.has(dedupe)) return
-    seen.add(dedupe)
-    params.push({ name, location })
-  }
-  for (const name of parsed.searchParams.keys()) push(name, 'query')
-  const body = typeof input.body === 'string' ? input.body.trim() : ''
-  if (body) {
-    const contentType = (input.contentType ?? '').toLowerCase()
-    if (body.startsWith('{') || body.startsWith('[') || contentType.includes('json')) {
-      try {
-        const parsedBody = JSON.parse(body) as unknown
-        if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
-          for (const [key, value] of Object.entries(parsedBody as Record<string, unknown>)) {
-            if (value && typeof value === 'object' && !Array.isArray(value)) {
-              for (const [nestedKey, nestedValue] of Object.entries(
-                value as Record<string, unknown>,
-              )) {
-                if (nestedValue === null || typeof nestedValue !== 'object')
-                  push(`${key}.${nestedKey}`, 'json')
-              }
-            } else {
-              push(key, 'json')
-            }
-          }
-        }
-      } catch {
-        /* not JSON */
-      }
-    } else if (body.startsWith('<')) {
-      const tags = [...body.matchAll(/<([A-Za-z_][\w.:-]{0,63})[^>]*>/g)]
-        .map(match => match[1])
-        .filter(tag => !/^(?:\?xml|request|root|envelope|body|kovo)$/i.test(tag))
-      const last = tags[tags.length - 1]
-      if (last) push(last, 'xml')
-    } else if (/^[\w.-]+=[\s\S]*$/.test(body)) {
-      try {
-        for (const name of new URLSearchParams(body).keys()) push(name, 'form')
-      } catch {
-        /* ignore */
-      }
-    }
-    if (contentType.includes('multipart/form-data')) {
-      for (const match of body.matchAll(/name="([^"]{1,64})"/g)) push(match[1], 'form')
-    }
-  }
-  const method = HTTP_METHOD_SET.has((input.method ?? '').toUpperCase())
-    ? (input.method ?? 'GET').toUpperCase()
-    : 'GET'
-  return { method, path, params: capXhrShapeParams(params) }
 }
 
 /**

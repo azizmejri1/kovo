@@ -6,13 +6,10 @@
  * `api.lab` bucket only. There is no HTML gate — API-only origins that never served a document (and were
  * therefore skipped by the browser crawl) still receive every operation the SPA issued against them.
  *
- * `foldOperationLedger` is pure (no I/O, inputs untouched). `persistLedgerFold` is the single applier that
- * turns a fold into endpoint + parameter rows on each bucket's own origin.
+ * `foldOperationLedger` is pure (no I/O, inputs untouched).
  */
-import type { EndpointSource, ParamLocation } from '../../../domain.ts'
 import type { OperationDisposition, OperationLedgerRow } from '../../core/discovery/operation-ledger-types.ts'
 import type { ArgSlot, ProtocolTransport } from '../../protocol/operation-ir.ts'
-import type { EndpointRow, Store } from '../../store.ts'
 
 const ANONYMOUS = 'anonymous'
 
@@ -104,57 +101,4 @@ export function foldOperationLedger(
     foldRow(bucket, row)
   }
   return buckets
-}
-
-/** Map an Operation IR slot onto the endpoint-param location vocabulary. */
-function paramLocationOf(slot: ArgSlot, op: Pick<FoldedOperation, 'transport' | 'contentType'>): ParamLocation {
-  if (slot.location !== 'body') return slot.location
-  if (op.transport === 'graphql') return 'graphql_var'
-  const media = op.contentType ?? ''
-  if (media.includes('json')) return 'json'
-  if (media.includes('xml')) return 'xml'
-  return 'form'
-}
-
-export interface LedgerFoldSink {
-  readonly storage: Pick<Store, 'upsertEndpoint' | 'upsertEndpointParam'>
-  readonly runId: string
-  readonly scopeRevision: number
-  readonly source: EndpointSource
-  /** Scope gate per bucket origin (folded origins outside the grant are never written). */
-  readonly canRead: (origin: string) => boolean
-  readonly riskScore: (method: string, pathTemplate: string) => number
-}
-
-/** Persist each origin bucket onto ITS OWN origin; returns written endpoint / param counts. */
-export function persistLedgerFold(fold: ReadonlyMap<string, OriginOperationFold>, sink: LedgerFoldSink): { endpoints: number; params: number } {
-  let endpoints = 0
-  let params = 0
-  for (const bucket of fold.values()) {
-    if (!sink.canRead(bucket.origin)) continue
-    for (const op of bucket.operations.values()) {
-      const ep: EndpointRow = sink.storage.upsertEndpoint({
-        runId: sink.runId,
-        scopeRevision: sink.scopeRevision,
-        origin: bucket.origin,
-        method: op.method,
-        pathTemplate: op.routeTemplate,
-        source: sink.source,
-        riskScore: sink.riskScore(op.method, op.routeTemplate),
-      })
-      endpoints += 1
-      for (const slot of op.argSlots.values()) {
-        sink.storage.upsertEndpointParam({
-          runId: sink.runId,
-          endpointId: ep.id,
-          name: slot.name,
-          location: paramLocationOf(slot, op),
-          inferredType: slot.valueType,
-          source: sink.source,
-        })
-        params += 1
-      }
-    }
-  }
-  return { endpoints, params }
 }
