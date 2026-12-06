@@ -1,9 +1,9 @@
 /**
- * V10-P1 Next.js Server Action codec — a request carrying an unambiguous `Next-Action` header is the
+ * V10-P1 Next.js Server Action codec — a request with an unambiguous `Next-Action` header is the
  * logical operation `next-action:<actionId>` scoped to its page path (`POST /settings#next-action:<id>`),
- * so two actions posted to the same page never share negative-cache or dedup state.
+ * so two actions on one page never share negative-cache or dedup state.
  *
- * Response classification delegates to the single authoritative Flight classifier
+ * Response classification delegates to the one authoritative Flight classifier
  * (`classifyNextActionResponse` in `core/http/next-flight.ts`) and is fail-closed: auth redirects and
  * RSC auth-denial frames are `denied`; RSC error frames, stale action ids, and any unrecognized 2xx
  * shape are never `ok`. Defensive QA framing only; pure, synchronous, zero I/O.
@@ -11,17 +11,17 @@
 import { classifyNextActionResponse, decodeNextFlightPayload, extractNextActionHeader } from '../../core/http/next-flight.ts'
 import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView } from '../operation-ir.ts'
 import {
-  assignArgs, headerCI, isRecord, outcomeFromHttpStatus, parseMultipartFields, setArg, slotsFromRecord, valueTypeOf,
+  assignArgs, headerCI, isRecord, isSubstantive, outcomeFromHttpStatus, parseMultipartFields, setArg, slotsFromRecord, valueTypeOf,
 } from './rest.ts'
 
 const MAX_ACTION_ARGS = 32
-/** Action ids are opaque URL-safe tokens (Next.js emits 40-42 hex chars); spaces, commas, quotes, CR/LF are rejected. */
+/** Action ids are opaque URL-safe tokens (Next.js emits 40-42 hex chars); spaces, commas, quotes, CR/LF fail. */
 const ACTION_ID_RE = /^[0-9a-z_-]{1,128}$/i
 const NO_JS_ACTION_FIELD_RE = /^\$ACTION_ID_([0-9a-f]{8,128})$/i
 
 /**
  * Decode a Server Action request: an unambiguous, well-formed `Next-Action` header, or a no-JS progressive-enhancement
- * multipart form post carrying exactly one `$ACTION_ID_<hex>` field. `null` otherwise (absent, conflicting, malformed).
+ * multipart form post with exactly one `$ACTION_ID_<hex>` field. `null` otherwise (absent, conflicting, malformed).
  */
 export function decodeNextActionRequest(req: ProtocolRequestView): CodecRequestMatch | null {
   const fields = parseMultipartFields(req)
@@ -49,7 +49,7 @@ export function decodeNextActionRequest(req: ProtocolRequestView): CodecRequestM
   return { opId: `next-action:${actionId.toLowerCase()}`, isReadOperation: false, args, argSlots }
 }
 
-/** Classify a Server Action response via the shared Flight classifier; unrecognized shapes fail closed. */
+/** Shared Flight classifier; unknown shapes fail closed, void/`null` returns are not substantive. */
 export function decodeNextActionResponse(req: ProtocolRequestView, res: ProtocolResponseView): CodecResponseDecode {
   if (headerCI(res.headers, 'x-nextjs-action-not-found')) return { outcome: 'invalid', hasSubstantiveData: false }
   const cls = classifyNextActionResponse({
@@ -59,7 +59,7 @@ export function decodeNextActionResponse(req: ProtocolRequestView, res: Protocol
   if (cls === 'auth_redirect' || cls === 'rsc_auth_denial') return { outcome: 'denied', denialReason: cls, hasSubstantiveData: false }
   if (cls === 'success') {
     const data = decodeNextFlightPayload(res.bodyText ?? '', headerCI(res.headers, 'content-type'), req.origin ?? null)
-    return { outcome: 'ok', hasSubstantiveData: true, ...(data !== undefined ? { dataPayload: data } : {}) }
+    return { outcome: 'ok', hasSubstantiveData: isSubstantive(data), ...(data !== undefined ? { dataPayload: data } : {}) }
   }
   if (cls === 'rsc_error') return { outcome: 'error', hasSubstantiveData: false }
   const base = outcomeFromHttpStatus(res.status)

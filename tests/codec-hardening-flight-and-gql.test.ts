@@ -137,6 +137,45 @@ test('flight: 3xx Location / x-action-redirect / E-row redirects classify as den
   assert.equal(cls(`${ROOT}1:{"data":{"id":"p_1"},"validationErrors":{}}\n`), 'success')
 })
 
+test('flight: void / silent `return null` Server Action successes stay ok but are never substantive', () => {
+  const actionReq = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/settings',
+    headers: ACTION_HDRS,
+    body: [],
+  })
+  assert.equal(actionReq.transport, 'next-action')
+  const decode = (body: string) =>
+    decodeProtocolResponse(actionReq, { status: 200, headers: FLIGHT_HDRS, body })
+  const silent = [
+    '0:["$@1",["dev",null]]\n1:"$undefined"\n',
+    `${ROOT}1:null\n`,
+    `${ROOT}1:"$@2"\n2:null\n`,
+    `${ROOT}1:"$@2"\n2:"$undefined"\n`,
+    `${ROOT}1:[]\n`,
+    `${ROOT}1:{}\n`,
+    `${ROOT}1:{"data":null}\n`,
+  ]
+  for (const body of silent) {
+    assert.equal(cls(body), 'success', body)
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, false, body)
+  }
+  // Clean twins: decoded payloads with real field values remain substantive.
+  for (const body of [
+    `${ROOT}1:{"id":"p_1","email":"a@b.test"}\n`,
+    `${ROOT}1:"$@2"\n2:{"plan":"enterprise"}\n`,
+    `${ROOT}1:{"ok":true}\n`,
+    `${ROOT}1:"saved"\n`,
+  ]) {
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, true, body)
+  }
+})
+
 const gql = (body: unknown, extra: Partial<ProtocolRequestInput> = {}): ProtocolRequestInput => ({
   origin: ORIGIN,
   method: 'POST',
