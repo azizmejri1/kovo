@@ -350,7 +350,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       ? (requestContainsLiteral(anchorFact, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary))
       : (isSubstantiveSuccess(anchorFact) && dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary)))
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor unverified', ev)
-  const uc = unauth && assessUnauthClaim(anchor, anchorFact, probe, probeFact)
+  const uc = unauth && assessUnauthClaim(anchor, anchorFact, probe, probeFact, input)
   if (uc) return fail(uc, 'unauth', ev)
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
   if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId)) return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)

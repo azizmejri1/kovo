@@ -95,23 +95,39 @@ export function assessPeerIsolation(w: PeerIsolationInput): string | null {
   return anonDenied ? null : 'missing_same_object_anon_control'
 }
 
+/** Credential-named query keys / probe headers (normalized to [a-z0-9]): an anon probe may not authenticate out of band. */
+const CRED_KEYS: ReadonlySet<string> = new Set(['key', 'sid', 'sig', 'pat', 'auth'])
+const CRED_FRAGS: readonly string[] = ['token', 'apikey', 'authoriz', 'session', 'secret', 'signature', 'credential', 'passw', 'jwt', 'bearer']
+const isCredName = (k: string): boolean => {
+  const n = k.toLowerCase().replace(/[^a-z0-9]/g, '')
+  return CRED_KEYS.has(n) || CRED_FRAGS.some(f => n.includes(f))
+}
+const credParts = (v: string): string[] => [v, ...v.split(/[;\s]+/), ...v.split(/[;\s]+/).map(part => part.slice(part.indexOf('=') + 1))]
+
 /**
  * CWE-306 claim shape; returns the reject code or null. The seed anchor must be an authenticated 2xx POST/PUT write (never
  * a read-shaped or public page) and the probe truly credential-free: no auth-shaped header, no broker fingerprint, no
- * resent anchor header, and none of the victim's header values (or their bearer / cookie parts) anywhere in the probe request.
+ * resent anchor header, no credential-named query key or header, and no principal's header value (or its bearer / cookie
+ * parts) anywhere in the probe request.
  */
-export function assessUnauthClaim(anchor: Ex, anchorFact: FactExchange, probe: Ex, probeFact: FactExchange): string | null {
+export function assessUnauthClaim(anchor: Ex, anchorFact: FactExchange, probe: Ex, probeFact: FactExchange, input: TenancyCanaryInput): string | null {
   const write = ['POST', 'PUT'].includes(anchorFact.method.toUpperCase()) && !anchorFact.isReadOperation && isHttp2xx(anchorFact.status)
-  if (!write || isAnonExchange(anchor)) return 'victim_anchor_unverified'
   if (!isCredentialFreeAnon(probe, probeFact)) return 'invalid_tenant_attribution'
+  if (!write || isAnonExchange(anchor)) return 'victim_anchor_unverified'
   // R3-05 review: the victim's principal may ride in a custom (non AUTH_HDR_KEYS) header; the probe may not resend any
   // non-transport header the anchor carried (any value), nor any anchor header value anywhere in its request.
-  const anchorHdrs = Object.entries(anchor.requestHeaders ?? {}).filter(([k]) => !BENIGN_HDRS.has(k.trim().toLowerCase()))
-  const names = new Set(anchorHdrs.map(([k]) => k.trim().toLowerCase()))
-  if (Object.keys(probe.requestHeaders ?? {}).some(k => names.has(k.trim().toLowerCase()))) return 'invalid_tenant_attribution'
+  const nonBenign = (ex: Ex): [string, string][] => Object.entries(ex.requestHeaders ?? {}).filter(([k]) => !BENIGN_HDRS.has(k.trim().toLowerCase()))
+  const names = new Set(nonBenign(anchor).map(([k]) => k.trim().toLowerCase()))
+  if (nonBenign(probe).some(([k]) => names.has(k.trim().toLowerCase()) || isCredName(k))) return 'invalid_tenant_attribution'
+  // R3-05 review (wiring): a query-string credential (`?access_token=`) or ANY principal's credential value (a teammate's
+  // token, not only the anchor's) smuggled into the path, a header, or the body authenticates the "anonymous" probe.
+  const query = probeFact.pathAndQuery.split('#', 1)[0]?.split('?').slice(1).join('?') ?? ''
+  if (query.split('&').some(kv => isCredName(kv.split('=', 1)[0] ?? ''))) return 'invalid_tenant_attribution'
   const sent = [probeFact.pathAndQuery, safeSerialize(probe.requestHeaders ?? {}), safeSerialize(probe.requestBody ?? '')].join('\n')
-  const secrets = anchorHdrs.flatMap(([, v]) => [v, ...v.split(/[;\s]+/), ...v.split(/[;\s]+/).map(part => part.slice(part.indexOf('=') + 1))])
-    .map(v => v.trim()).filter(v => v.length >= 8)
+  const principals = [anchor, input.victimSetupExchange, input.attackerBaselineExchange, input.afterReadExchange, ...(input.controlExchanges ?? []),
+    ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
+    .filter((ex): ex is Ex => !!ex && ex !== probe && (!isAnonExchange(ex) || !!normStr(ex.credentialFingerprint)))
+  const secrets = principals.flatMap(ex => nonBenign(ex).flatMap(([, v]) => credParts(String(v)))).map(v => v.trim()).filter(v => v.length >= 8)
   return secrets.some(v => sent.includes(v)) ? 'invalid_tenant_attribution' : null
 }
 

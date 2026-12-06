@@ -94,3 +94,25 @@ Four fail-open bypasses confirmed against the authored kernel, now closed in `te
 
 Remaining residual: the capability-URL design described above, where an anon-denied parent list exists. The
 named-tenant witness is the stronger of the two; a follow-up could require it whenever object ids are unguessable.
+
+## Independent R3-05 review of the production wiring (`claude-opus-5-5`, fresh session)
+
+Re-audited the full kernel range after `attemptSeededRead` began feeding live anonymous seed probes and `peerIsolation`
+claims to `tenancy_canary`. One more fail-open bypass was confirmed against the kernel and is now closed in
+`assessUnauthClaim`:
+
+5. **Out-of-band probe credential:** the "credential-free" check only looked at auth-shaped headers and at headers the
+   anchor itself carried. A probe could still authenticate through a credential-named query key (`?access_token=`), a
+   credential-named custom header the anchor never sent, or the token value of a *different* principal (for example a
+   same-tenant teammate) placed anywhere in its request. The probe now rejects with `invalid_tenant_attribution` when
+   it carries a credential-named query key or non-transport header, or when it carries any non-transport header value
+   (or a bearer/cookie part of one) from any principal exchange in the claim. Pin:
+   `tests/parity/corpus/r305-fp-unauth-query-credential-probe.json`. The clean twin (no query credential) and benign
+   query keys still confirm.
+6. **Check order:** the probe-credential check now runs before the anchor-shape check, so a credentialed probe that is
+   only missing its tenant label rejects as `invalid_tenant_attribution` (as on `main`), not `victim_anchor_unverified`.
+
+Noted, not changed (tenancy-canary.ts is 4 B under the 35,840 B cap): the public-veto `probeKey` exclusion applies in
+every mode. It changes nothing unless a caller puts a credentialed probe into `anonExchanges`. The capability-URL
+residual from the first review still stands. Credential-named query keys now also cover presigned-signature
+parameters, which narrows it for signed links.

@@ -1157,3 +1157,29 @@ test('autorize confirm: equal-rank same-tenant peer anomaly confirms with peerIs
   assert.equal(admin.confirmed.length, 0, 'org admin reading a member resource must never confirm')
   assert.equal(admin.dossiers[0]?.rejectedBy, 'missing_role_restriction_premise')
 })
+
+// ------------------------------------------------------------------------------------------------
+// Independent R3-05 review pin (wiring-commit review): smuggled credentials in the "anonymous" probe
+// ------------------------------------------------------------------------------------------------
+
+const QUERY_CRED_PIN = 'r305-fp-unauth-query-credential-probe'
+
+test('R3-05 review: a CWE-306 probe carrying a credential outside auth headers rejects; the clean twin confirms', () => {
+  const c = load(QUERY_CRED_PIN)
+  assert.equal(c.side, 'fp')
+  assert.equal(c.expected.confirmed, false)
+  assert.ok(c.covers.files.includes('src/server/kernel/oracles/tenancy-peer-unauth.ts'))
+  const v = run(c)
+  assert.equal(sig(v), `tenancy_canary/${c.tenancyCanary.rejectedBy}`, v.reason)
+  const twin = load(QUERY_CRED_PIN)
+  exOf(twin, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R'
+  assert.equal(sig(run(twin)), 'confirmed')
+  // An innocuously named query parameter carrying another principal's credential value also rejects.
+  const valued = load(QUERY_CRED_PIN)
+  exOf(valued, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R?ref=parity-r305-teammate-c-7d41'
+  assert.equal(sig(run(valued)), 'tenancy_canary/invalid_tenant_attribution')
+  // Benign, credential-free query parameters keep confirming.
+  const benign = load(QUERY_CRED_PIN)
+  exOf(benign, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R?include=comments'
+  assert.equal(sig(run(benign)), 'confirmed')
+})
