@@ -6,7 +6,8 @@
  *     action ids share `serverActionOperationHint`), so a code-first resolver and its SDL field bind the same `operationKey`;
  *   - `schema_role_annotation` premises from GraphQL SDL directives (`@auth(requires: ADMIN)`, `@hasRole(role: OWNER)`) and
  *     OpenAPI operation role extensions / privileged OAuth scopes (JSON, YAML, or `@openapi` JSDoc blocks);
- *   - boolean privilege flag guards (`if (!req.accountability?.admin) throw ..`, `if not user.is_staff: raise ..`).
+ *   - boolean privilege flag guards (`if (!req.accountability?.admin) throw ..`, `if not user.is_staff: raise ..`);
+ *   - NestJS declarative access policies with static `requiredPermissionFlags` (`policy-nest-permission-flags.ts`).
  *
  * Grammar only: role vocabulary is injected by the extractor (`SchemaRoleTools`), never matched here. 0-FP direction: an
  * annotation that also admits a non-privileged role, an OR'd security requirement without a privileged scope, an ownership
@@ -19,6 +20,7 @@ import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.t
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
 import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
+import { extractNestPermissionFlagHits } from './policy-nest-permission-flags.ts'
 
 // ---- operation keys (one formatter per multiplexed transport) ------------------------------------------------------
 
@@ -521,11 +523,36 @@ export function extractSchemaRolePremises(
         out.push(...openApiPremises(doc, f.rel, f.text, tools))
     }
   }
+  out.push(...nestPermissionFlagPremises(files, tools))
   const seen = new Set<string>()
   return out.filter(
     p =>
       !seen.has(`${p.operationHint}|${p.requiredRoles[0]}`) &&
       !!seen.add(`${p.operationHint}|${p.requiredRoles[0]}`),
+  )
+}
+
+/** NestJS resolver / controller methods behind a static `requiredPermissionFlags` access policy (role injected via tools). */
+function nestPermissionFlagPremises(
+  files: readonly SchemaFile[],
+  t: SchemaRoleTools,
+): SchemaRolePremise[] {
+  const role = t.privRoles(t.rolesInArgs('ADMIN'))[0]
+  if (!role) return []
+  return extractNestPermissionFlagHits(files).flatMap(({ rel, hits }) =>
+    hits.map(h => ({
+      kind: 'schema_role_annotation' as const,
+      resource: h.method.toLowerCase(),
+      operationHint: h.gql ? nestGqlOperationHint(h.gql.kind, h.gql.decoArgs, h.method) : h.route!,
+      requiredRoles: [role],
+      file: rel,
+      line: h.line,
+      evidenceSummary:
+        `nest ${h.gql?.kind ?? 'route'} ${h.method} requiredPermissionFlags ${h.flags.join('|')} requires ${role}`.slice(
+          0,
+          200,
+        ),
+    })),
   )
 }
 
