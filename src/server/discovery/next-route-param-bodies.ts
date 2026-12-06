@@ -6,11 +6,14 @@
  * positional URL binding never sees them. Every 2xx HTML / JSON / RSC body Phase-0 fetches is indexed into a bounded,
  * per-origin candidate set (three structural shapes, no vocabulary):
  *   - `key`:       `"<name>Id":"<value>"` / `"<name>_id"` / `"<name>Slug"` (an explicit id-suffixed key);
- *   - `container`: `"<key>":[{ ... "id":"<value>" ... }]` / `"<key>":{ ... "id":"<value>" ... }` (first record id);
+ *   - `container`: `"<key>":[{ ... "id":"<value>" ... }]` / `"<key>":{ ... "id":"<value>" ... }` (first record id)
+ *                  and string arrays `"<key>":["<v1>","<v2>"]` (every element);
  *   - `path`:      `/<segment>/<value>` hrefs / paths (value must carry a digit: opaque ids, never static slugs).
  * Binding is template-aware and uses ONLY the template's own parameter name: `:param` binds from a `key` candidate whose
  * key equals the param (case-insensitive), from a `path` candidate whose segment equals the template's preceding static
  * segment, or from a `container` candidate whose key ends with the param's stem (`<anyPrefix><stem>s?`).
+ * Every value must have an opaque-identifier shape ({@link isOpaqueRouteParamValue}): human-readable labels
+ * (`"organizationId":"Organisations-ID"` in an i18n dictionary) are never route ids.
  */
 import { NEXT_POST_HARVEST_PAGE_LANE } from '../run-safety-budgets.ts'
 import type { RouteParamIdSource } from './nextjs-server-actions.ts'
@@ -29,7 +32,21 @@ const CONTAINER_RE =
   /"([A-Za-z_$][A-Za-z0-9_$]{0,63})"\s{0,4}:\s{0,4}\[?\s{0,4}\{[^{}[\]]{0,512}?"id"\s{0,4}:\s{0,4}"([A-Za-z0-9][A-Za-z0-9._~-]{0,127})"/g
 const PATH_RE =
   /\/([A-Za-z][A-Za-z0-9_-]{0,63})\/([A-Za-z0-9][A-Za-z0-9_~-]{2,127})(?=[/"'?#\s<>)\\]|$)/g
+const STRING_ARRAY_RE =
+  /"([A-Za-z_$][A-Za-z0-9_$]{0,63})"\s{0,4}:\s{0,4}\[(\s{0,4}"[^"\\[\]{}]{1,128}"(?:\s{0,4},\s{0,4}"[^"\\[\]{}]{1,128}"){0,255})\s{0,4}\]/g
+const ARRAY_ELEMENT_RE = /"([^"]{1,128})"/g
 const HAS_DIGIT_RE = /\d/
+const OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/
+/** Slugs are human-readable by design, but URL slugs are lower-case kebab (never capitalised UI copy). */
+const URL_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const SLUG_KEY_RE = /(?:Slug|_slug)$/
+
+/**
+ * Pure opaque-identifier shape: numeric ids, UUIDs, CUID / ULID / ObjectId / NanoID / prefixed tokens all carry a digit
+ * and no whitespace or template braces; purely alphabetic / hyphenated labels (`Organisations-ID`) are rejected.
+ */
+export const isOpaqueRouteParamValue = (value: string): boolean =>
+  OPAQUE_ID_RE.test(value) && HAS_DIGIT_RE.test(value)
 const STATIC_SEG_RE = /^[A-Za-z0-9._~-]{1,128}$/
 
 const normKey = (raw: string): string => raw.toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -44,12 +61,21 @@ export function extractRouteParamCandidates(body: string): RouteParamCandidate[]
     .slice(0, NEXT_POST_HARVEST_PAGE_LANE.paramScanBodyBytes)
     .replace(/\\+(["/])/g, '$1')
   const out: RouteParamCandidate[] = []
-  for (const m of text.matchAll(KEY_RE))
-    out.push({ kind: 'key', key: normKey(m[1]!), value: m[2]! })
+  for (const m of text.matchAll(KEY_RE)) {
+    const value = m[2]!
+    const ok = SLUG_KEY_RE.test(m[1]!) ? URL_SLUG_RE.test(value) : isOpaqueRouteParamValue(value)
+    if (ok) out.push({ kind: 'key', key: normKey(m[1]!), value })
+  }
   for (const m of text.matchAll(CONTAINER_RE))
-    out.push({ kind: 'container', key: normKey(m[1]!), value: m[2]! })
+    if (isOpaqueRouteParamValue(m[2]!))
+      out.push({ kind: 'container', key: normKey(m[1]!), value: m[2]! })
+  for (const m of text.matchAll(STRING_ARRAY_RE)) {
+    const key = normKey(m[1]!)
+    for (const el of m[2]!.matchAll(ARRAY_ELEMENT_RE))
+      if (isOpaqueRouteParamValue(el[1]!)) out.push({ kind: 'container', key, value: el[1]! })
+  }
   for (const m of text.matchAll(PATH_RE))
-    if (HAS_DIGIT_RE.test(m[2]!)) out.push({ kind: 'path', key: m[1]!, value: m[2]! })
+    if (isOpaqueRouteParamValue(m[2]!)) out.push({ kind: 'path', key: m[1]!, value: m[2]! })
   return out
 }
 

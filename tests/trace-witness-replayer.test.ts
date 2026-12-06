@@ -702,7 +702,11 @@ test('verify_finding routes all Wave 3 non-AuthZ custody oracles fail-closed via
     assert.equal(res.verified, false, `${oracle} must fail closed without custody evidence`)
     // csrf is host-choreographed only: no cited write -> explicit preflight diagnostic, never a kernel `canary: ''` run.
     if (oracle === 'csrf') assert.equal(res.failureCode, 'csrf_choreography_unavailable')
-    else assert.ok(res.rejectedBy.startsWith('kernel:'))
+    // Host-custody families: no host-minted challenge / sink custody -> typed preflight gap, never synthesized custody.
+    else if (oracle === 'ssti' || oracle === 'xss_reflected' || oracle === 'blind_time_sqli') {
+      assert.equal(res.rejectedBy, 'verify_finding_custody')
+      assert.match(res.failureCode, /_host_custody_missing$/)
+    } else assert.ok(res.rejectedBy.startsWith('kernel:'))
   }
 
   // Mode D script routing for non-AuthZ

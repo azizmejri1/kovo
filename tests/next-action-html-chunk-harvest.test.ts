@@ -26,6 +26,7 @@ import { NextServerActionLedger } from '../src/server/discovery/nextjs-server-ac
 import {
   bindRouteParamCandidates,
   extractRouteParamCandidates,
+  isOpaqueRouteParamValue,
 } from '../src/server/discovery/next-route-param-bodies.ts'
 import type {
   Phase0OriginCtx,
@@ -540,6 +541,47 @@ describe('phase0PostHarvestNextPages: dedicated lane + structural RSC/JSON param
 })
 
 describe('structural route-param candidates (pure)', () => {
+  it('rejects human-readable i18n labels and keeps opaque ids (numeric, uuid, cuid, prefixed)', () => {
+    for (const v of ['Organisations-ID', 'Umfrage-ID', 'Survey', 'new', 'Survey ID', '{id}'])
+      assert.equal(isOpaqueRouteParamValue(v), false, v)
+    for (const v of [
+      '42',
+      '3f1c9e2a-0b7d-4c1e-9a55-2d1f0c8b7a61',
+      'c5221eeedc8043d12f0d2477b',
+      'prj_77',
+    ])
+      assert.equal(isOpaqueRouteParamValue(v), true, v)
+    const body =
+      '{"organizationId":"Organisations-ID","surveyId":"Umfrage-ID","teams":[{"id":"Team-ID"}],' +
+      '"orgSlug":"Acme Corp","projectSlug":"acme-web"}'
+    const ids = bindRouteParamCandidates(extractRouteParamCandidates(body), [
+      '/organizations/:organizationId',
+      '/surveys/:surveyId',
+      '/teams/:teamId',
+      '/orgs/:orgSlug',
+      '/projects/:projectSlug',
+    ])
+    assert.deepEqual(
+      ids.map(i => [i.fieldName, i.resourceId]),
+      [['projectSlug', 'acme-web']],
+      'only the lower-case kebab URL slug survives',
+    )
+  })
+
+  it('binds every opaque element of raw and escaped string-array containers', () => {
+    const raw = '{"userEnvironments":["c5221eeedc8043d12f0d2477b","cm2abc9xyz", "Production"]}'
+    const escaped = `self.__next_f.push([1,"0:{\\"userEnvironments\\":[\\"c5221eeedc8043d12f0d2477b\\"]}"])`
+    const tpl = ['/environments/[environmentId]/surveys']
+    assert.deepEqual(
+      bindRouteParamCandidates(extractRouteParamCandidates(raw), tpl).map(i => i.resourceId),
+      ['c5221eeedc8043d12f0d2477b', 'cm2abc9xyz'],
+    )
+    assert.deepEqual(
+      bindRouteParamCandidates(extractRouteParamCandidates(escaped), tpl).map(i => i.resourceId),
+      ['c5221eeedc8043d12f0d2477b'],
+    )
+  })
+
   it('binds by exact key, parent path segment, and `<prefix><stem>s?` container using only the param name', () => {
     const body =
       '{"environmentId":"cl0envaaaa1","x":{"projects":[{"name":"p","id":"prj_77"}]}}' +
@@ -570,5 +612,75 @@ describe('structural route-param candidates (pure)', () => {
       resolveNextPostHarvestPageLaneRequests(Number.NaN),
       NEXT_POST_HARVEST_PAGE_LANE.baseRequests,
     )
+  })
+})
+
+describe('route-param body indexing skips static assets and binds RSC string arrays (loopback)', () => {
+  const ENV_ID = 'c5221eeedc8043d12f0d2477b'
+  const I18N = '{"organizationId":"Organisations-ID","surveyId":"Umfrage-ID"}'
+  const SOURCEMAP =
+    '{"version":3,"sourcesContent":["const t={\\"organizationId\\":\\"org9a8b7c6d5e\\",' +
+    '\\"surveyId\\":\\"Umfrage-ID\\"}"]}'
+  const REPO_FILES: Record<string, string> = {
+    'apps/web/app/environments/[environmentId]/surveys/page.tsx':
+      'export default function P() { return null }',
+    'apps/web/app/organizations/[organizationId]/settings/page.tsx':
+      'export default function P() { return null }',
+    'apps/web/app/environments/[environmentId]/surveys/[surveyId]/summary/page.tsx':
+      'export default function P() { return null }',
+  }
+
+  it('ignores `.js.map` / `.js` / i18n bodies and materializes `/environments/<id>/*` from the escaped array', async () => {
+    const seen = new Map<string, number>()
+    const srv = createServer((req, res) => {
+      const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname)
+      seen.set(path, (seen.get(path) ?? 0) + 1)
+      if (path === '/')
+        res
+          .writeHead(200, { 'content-type': 'text/html' })
+          .end(page(flight(`0:{"user":{"name":"u"},"userEnvironments":["${ENV_ID}"]}`)))
+      else if (path === `/environments/${ENV_ID}/surveys`)
+        res.writeHead(200, { 'content-type': 'text/html' }).end(page(''))
+      else if (path === '/_next/static/chunks/app.js.map')
+        res.writeHead(200, { 'content-type': 'application/json' }).end(SOURCEMAP)
+      else if (path === '/_next/static/chunks/i18n.js')
+        res.writeHead(200, { 'content-type': 'application/json' }).end(I18N)
+      else if (path === '/api/i18n')
+        res.writeHead(200, { 'content-type': 'application/json' }).end(I18N)
+      else if (path === '/_next/static/chunks/main.js')
+        res.writeHead(200, { 'content-type': 'application/javascript' }).end('self.m=1;')
+      else res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const o = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`
+    const root = mkdtempSync(join(tmpdir(), 'kovo-next-param-assets-'))
+    try {
+      for (const [rel, src] of Object.entries(REPO_FILES)) {
+        mkdirSync(dirname(join(root, rel)), { recursive: true })
+        writeFileSync(join(root, rel), src)
+      }
+      const { run, oc, ledger, events } = productCtx(o, root)
+      for (const p of [
+        '/_next/static/chunks/app.js.map',
+        '/_next/static/chunks/i18n.js',
+        '/api/i18n',
+      ])
+        await oc.safeGet(p)
+      await seedPass(ledger, oc, root)
+      oc.originUsed = run.perOriginCap + run.navOverflow + 38
+      await phase0PostHarvestNextPages(run, oc, [], () => {})
+
+      assert.equal(seen.get(`/environments/${ENV_ID}/surveys`), 1, 'string-array id bound')
+      const bogus = [...seen.keys()].filter(
+        p => p.startsWith('/organizations/') || /Organisations|Umfrage|org9a8b7c6d5e/.test(p),
+      )
+      assert.deepEqual(bogus, [], 'asset / i18n dictionary strings never become route ids')
+      const ev = events.find(e => e.kind === 'phase0.next_page_seed_post_harvest')?.data
+      assert.ok(ev)
+      assert.equal(ev.boundParams, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      srv.close()
+    }
   })
 })

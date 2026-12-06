@@ -5,23 +5,24 @@
  * Scripts execute strictly through 5 brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`,
  * `ctx.race`, `ctx.oast`) plus derived credential provenance (`ctx.deriveCredential`), while the
  * host's `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates fail-closed
- * through the pure confirmation kernel. Universal host-settled proofs (`ctx.prove.{isolation,mutation,headerContract,
- * revocation,conservation}`) and `ctx.promoteCapability` reuse the staged SDK's ONE claim-recording implementation
- * (`createUniversalProveApi` / `promoteCapabilityVia` in `kovo_verify.ts`); their verdicts are settled host-side.
+ * through the pure confirmation kernel. Host-settled proofs (`ctx.prove.{isolation,mutation,headerContract,revocation,
+ * conservation}` + non-AuthZ `ctx.prove.{booleanDiff,timingDiff,injection,oob}`) and `ctx.promoteCapability` reuse the
+ * staged SDK's ONE claim-recording implementation (`createVerifyProveApi` / `promoteCapabilityVia` in `kovo_verify.ts`);
+ * their verdicts are settled host-side.
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import type { BrowserExchange, HttpExchange, HttpOptions, HttpTarget, OobCheck, OobHandle, RaceBurstHopResult, RpcContext, RpcEnvelope, SealedCapabilityResult } from '../rpc-contract.ts'
 import {
   callableOobApi,
-  createUniversalProveApi,
+  createVerifyProveApi,
   promoteCapabilityVia,
   type CallableOobApi,
   type OobMintArg,
   type PromoteCapabilityInput,
   type PromotedArm,
   type ProofHost,
-  type UniversalProveApi,
+  type VerifyProveApi,
 } from './kovo_verify.ts'
 
 export const REPRODUCER_RUNTIME_VERSION = 'kovo_reproducer/v11'
@@ -93,7 +94,7 @@ export interface ReproducerContext {
     selector: string | { readonly jsonPath?: string; readonly header?: string; readonly setCookie?: string; readonly locationQuery?: string },
     opts?: { readonly kind?: string; readonly headerName?: string; readonly parentPersona?: string; readonly allowedOrigins?: string[] },
   ) => Promise<DerivedCredentialHandle>
-  readonly prove: UniversalProveApi
+  readonly prove: VerifyProveApi
   readonly promoteCapability: (input: PromoteCapabilityInput) => Promise<PromotedArm>
   readonly summary: (meta: ReproducerSummaryInput) => ReproducerRunOutput
 }
@@ -354,7 +355,7 @@ export function createReproducerContext(opts?: {
     callRpc: (op, args, timeoutMs) => callRpc(op, args, timeoutMs),
     recordProofClaims: () => {},
   }
-  const prove = createUniversalProveApi(proofHost)
+  const prove = createVerifyProveApi(proofHost)
   const promoteCapability: ReproducerContext['promoteCapability'] = input => promoteCapabilityVia(proofHost, input)
 
   const collectOutput = (meta: ReproducerSummaryInput = {}): ReproducerRunOutput => ({

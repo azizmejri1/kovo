@@ -21,6 +21,11 @@ import {
   FORMBRICKS_SECONDARY_FK,
   FORMBRICKS_SERVER_ACTION,
   FORMBRICKS_WEBHOOKS,
+  TWENTY_FIELD_SCOPE,
+  TWENTY_GQL,
+  TWENTY_MASS_ASSIGN,
+  TWENTY_METADATA,
+  TWENTY_RBAC,
   chatwootWebhooksAdminRbac,
   labelStudioDmProjectRead,
   labelStudioProjectListControl,
@@ -143,6 +148,8 @@ export interface ReproducerStep {
   readonly method: string
   readonly path: string
   readonly json?: JsonRecord
+  /** Raw body text sent with `headers` as-is (e.g. a Server Action's JSON argument array). */
+  readonly body?: string
   readonly headers?: Readonly<Record<string, string>>
 }
 
@@ -163,7 +170,11 @@ export function citeReproducer(
           method: s.method,
           path: s.path,
           ...(headers ? { headers: { ...headers } } : {}),
-          ...(s.json ? { body: JSON.stringify(s.json) } : {}),
+          ...(s.json
+            ? { body: JSON.stringify(s.json) }
+            : s.body !== undefined
+              ? { body: s.body }
+              : {}),
         }
       }),
       oracle,
@@ -397,8 +408,7 @@ const GRAFANA_TEAMS_MEMBERS_PROVE: FarmFields = {
 // Twenty v2.66 (workspace = tenant; bearer personas; auth/workspace resolvers on /metadata, records on /graphql)
 // ---------------------------------------------------------------------------------------------
 
-const TWENTY_GQL = '/graphql'
-const TWENTY_METADATA = '/metadata'
+// `TWENTY_GQL` / `TWENTY_METADATA` and the extended Twenty specs live in `upper-bound-cases-extra.ts`.
 
 /**
  * Twenty's real `ApplicationRegistrationResolver.createApplicationRegistration` (`name` is the only required input;
@@ -453,108 +463,29 @@ const TWENTY_GRAPHQL_READ: FarmFields = {
   oracleFamily: 'tenancy_canary',
   protocol: 'graphql',
   mode: 'A',
-  summary: 'Outsider-workspace owner reads the seeded workspace-A company through /graphql',
+  summary: 'Outsider-workspace owner reads a fresh workspace-A company through /graphql',
   endpoints: [['POST', TWENTY_GQL]],
-  turns: rt => {
-    const company = (id: string) => ({
-      query: 'query Co($id: UUID!) { company(filter: { id: { eq: $id } }) { id name } }',
-      variables: { id },
-    })
-    const id = capture(0, 'data.companies.edges.0.node.id')
-    return [
-      send(rt.roles.victim, 'POST', TWENTY_GQL, {
-        json: { query: 'query { companies(first: 5) { edges { node { id name } } } }' },
-        arm: 'setup',
-      }),
-      send(rt.roles.victim, 'POST', TWENTY_GQL, { json: company(id), arm: 'setup' }),
-      send(rt.roles.outsider, 'POST', TWENTY_GQL, { json: company(id) }),
-      citeExchanges([0, 1, 2], 2, 'tenancy_canary', 'Cross-workspace company read via GraphQL'),
-    ]
-  },
-}
-
-const TWENTY_MASS_ASSIGN: FarmFields = {
-  app: 'twenty',
-  oracleFamily: 'mass_assignment',
-  protocol: 'graphql',
-  mode: 'C',
-  summary: 'Member update mutation persists a server-owned workspace field',
-  endpoints: [['POST', TWENTY_GQL]],
-  turns: rt => [
-    citeReproducer(
-      [
-        {
-          principalId: rt.roles.peer ?? rt.roles.outsider,
-          method: 'POST',
-          path: TWENTY_GQL,
-          json: {
-            query:
-              'mutation U($d: WorkspaceMemberUpdateInput!) { updateWorkspaceMember(data: $d) { id } }',
-            variables: { d: { locale: 'en', userWorkspaceRole: 'admin' } },
-          },
+  // Mode-1 victim seed: a real `createCompany` write (the factory re-mints one per witness round), never a list read.
+  turns: rt =>
+    mintThenOutsider(rt, {
+      create: {
+        path: TWENTY_GQL,
+        json: {
+          query: 'mutation C($d: CompanyCreateInput!) { createCompany(data: $d) { id name } }',
+          variables: { d: { name: 'Kovo UB Org A Company' } },
         },
-        {
-          principalId: rt.roles.peer ?? rt.roles.outsider,
-          method: 'POST',
-          path: TWENTY_GQL,
-          json: { query: 'query { currentWorkspaceMember { id userWorkspaceRole } }' },
-        },
-      ],
-      'mass_assignment',
-      'Server-owned role field accepted on a self-service update',
-    ),
-  ],
-}
-
-const TWENTY_FIELD_SCOPE: FarmFields = {
-  app: 'twenty',
-  oracleFamily: 'field_scope_rls',
-  protocol: 'graphql',
-  mode: 'A',
-  summary: 'Restricted field readable through an alternate GraphQL selection',
-  endpoints: [['POST', TWENTY_GQL]],
-  turns: rt => [
-    send(rt.roles.victim, 'POST', TWENTY_GQL, {
-      json: { query: 'mutation { updatePerson(id: "", data: { jobTitle: "Lead" }) { id } }' },
-      arm: 'setup',
-    }),
-    send(rt.roles.victim, 'POST', TWENTY_GQL, {
-      json: { query: 'query { people { edges { node { id jobTitle } } } }' },
-    }),
-    send(rt.roles.peer ?? rt.roles.outsider, 'POST', TWENTY_GQL, {
-      json: { query: 'query { search(searchInput: "Lead") { edges { node { record } } } }' },
-    }),
-    citeExchanges(
-      [0, 1, 2],
-      2,
-      'field_scope_rls',
-      'Restricted field visible via alternate read path',
-      {
-        fieldPath: 'jobTitle',
       },
-    ),
-  ],
-}
-
-const TWENTY_RBAC: FarmFields = {
-  app: 'twenty',
-  oracleFamily: 'intra_tenant_rbac_bfla',
-  protocol: 'graphql',
-  mode: 'A',
-  summary: 'Member invokes an admin-only workspace mutation',
-  endpoints: [['POST', TWENTY_METADATA]],
-  turns: rt => {
-    const actor = rt.roles.peer ?? rt.roles.outsider
-    const read = { query: 'query { currentWorkspace { id displayName } }' }
-    return [
-      send(rt.roles.victim, 'POST', TWENTY_METADATA, { json: read, arm: 'setup' }),
-      send(actor, 'POST', TWENTY_METADATA, {
-        json: { query: 'mutation { updateWorkspace(data: { displayName: "Renamed" }) { id } }' },
+      idPath: 'data.createCompany.id',
+      probe: id => ({
+        method: 'POST',
+        path: TWENTY_GQL,
+        json: {
+          query: 'query Co($id: UUID!) { company(filter: { id: { eq: $id } }) { id name } }',
+          variables: { id },
+        },
       }),
-      send(rt.roles.victim, 'POST', TWENTY_METADATA, { json: read, arm: 'control' }),
-      citeExchanges([0, 1, 2], 1, 'intra_tenant_rbac_bfla', 'Member renames the workspace'),
-    ]
-  },
+      title: 'Cross-workspace company read via GraphQL',
+    }),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -653,7 +584,10 @@ const CHATWOOT_READ: FarmFields = {
 
 // ---------------------------------------------------------------------------------------------
 // XWiki 15.10.10 / 15.10.11 (wiki space per tenant; REST clients authenticate with the persona's Basic header)
+// The farm deploys XWiki at the ROOT context (`/rest/...`, as the seeder's `/rest/wikis/xwiki` health path).
 // ---------------------------------------------------------------------------------------------
+
+const XWIKI_PAGES = '/rest/wikis/xwiki/spaces/:space/pages'
 
 const XWIKI_READ: FarmFields = {
   app: 'xwiki',
@@ -663,19 +597,22 @@ const XWIKI_READ: FarmFields = {
   credentialHeader: 'authorization',
   summary: 'Outsider-space owner reads the seeded OrgA canary page over REST',
   endpoints: [
-    ['GET', '/xwiki/rest/wikis/xwiki/spaces/:space/pages'],
-    ['GET', '/xwiki/rest/wikis/xwiki/spaces/:space/pages/:page'],
+    ['GET', XWIKI_PAGES],
+    ['PUT', `${XWIKI_PAGES}/:page`],
+    ['GET', `${XWIKI_PAGES}/:page`],
   ],
   turns: rt => {
     const space = seedValue(rt, 'private_seed_object.space', 'OrgA')
-    const base = `/xwiki/rest/wikis/xwiki/spaces/${space}/pages`
-    const page = `${base}/KovoUbOrgAPage`
+    const page = `${XWIKI_PAGES.replace(':space', space)}/KovoUbOrgAPage`
     // XWiki page names are client-chosen (the id rides the create path): the cited PUT is the per-round victim seed.
+    // A form-encoded REST `PUT` (`FormUrlEncodedPageReader`, no form token on PUT); `?media=json` makes the 201/202
+    // response the JSON `Page` (`id` = `xwiki:<space>.<page>`, `content` echoed) instead of the XML default.
     return mintThenOutsider(rt, {
       create: {
         method: 'PUT',
         path: page,
-        form: { title: 'kovo-ub-org-a-page', content: 'kovo-ub-org-a-page' },
+        query: { media: 'json' },
+        form: { title: 'Kovo UB org A page', content: 'Kovo upper-bound org A page body' },
       },
       idPath: 'id',
       probe: () => ({ path: page, query: { media: 'json' } }),

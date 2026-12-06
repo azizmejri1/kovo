@@ -6,7 +6,7 @@
  * fixtures scoped inside the block so the merged suites share no symbols.
  */
 import assert from 'node:assert/strict'
-import { createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -1623,6 +1623,10 @@ describe('v8-prop-rpc-e2e', async () => {
   const RAW_JWT_SECRET = 'jwt_signing_key_live_8899aabbccddeeff'
   const RAW_DOWNLOAD_TOKEN = 'artifact_dl_tok_fedcba9876543210'
   const UNUSED_ORDER_SECRET = 'unused_order_tok_1234567890abcdef'
+  // Per-attempt job ids must template as a dynamic path segment in the cross-attempt causal fingerprint
+  // (`export-job_<n>_<rand>.json`): an all-letter random hex tail (~0.3%/attempt) reads as a literal word and
+  // the two replay attempts then disagree (transcript_mismatch flake). Always carry a digit in the random tail.
+  const mintFixtureJobId = (attempt: number): string => `job_${attempt}_${randomBytes(3).toString('hex')}${randomInt(10)}`
 
   const ALL_RAW_SECRETS = [
     DUAL_MEMBER_BEARER,
@@ -1863,7 +1867,7 @@ describe('v8-prop-rpc-e2e', async () => {
         return jsonRes(res, 403, { error: 'invalid_export_jwt' })
       }
       const parsed = rawBody ? JSON.parse(rawBody) as { targetTenant?: string; correlationId?: string } : {}
-      const jobId = `job_${activeState.attempt}_${randomBytes(3).toString('hex')}`
+      const jobId = mintFixtureJobId(activeState.attempt)
       const correlationId = parsed.correlationId ?? `corr_${activeState.attempt}_${randomBytes(3).toString('hex')}`
       activeState.jobs.set(jobId, {
         jobId,
@@ -1902,7 +1906,7 @@ describe('v8-prop-rpc-e2e', async () => {
     // --- Negative (a): Intermediate job/export & signed-URL stubs ---
     if (url.pathname === '/api/v1/exports/stub-job' && req.method === 'POST') {
       if (auth !== `Bearer ${MEMBER_B_BEARER}`) return jsonRes(res, 401, { error: 'auth_required' })
-      const jobId = `job_${activeState.attempt}_${randomBytes(3).toString('hex')}`
+      const jobId = mintFixtureJobId(activeState.attempt)
       return jsonRes(res, 202, {
         jobId,
         state: 'queued',
