@@ -18,7 +18,9 @@ import {
   type PolicyModel,
 } from '../../discovery/audit/policy-model-extractor.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
+import { replayedProbeOperationKey } from '../../verify/compiler/probe-operation-key.ts'
 import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
+import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
 import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
 
 export interface HostPremisesAttestedEvent {
@@ -86,13 +88,17 @@ export function autoResolvedRolePremises(
   return { premises: built.map(p => ({ ...p, operationKey })), kind: verified.kind }
 }
 
-/** Host role premises for one replayed operation (attested refs, else auto-resolved for RBAC verdicts). */
+/**
+ * Host role premises for one replayed operation (attested refs, else auto-resolved for RBAC verdicts), keyed on the
+ * operation the replayed attacker probe decodes to on the wire (`#gql:<kind>:<field>` on any GraphQL mount path).
+ */
 export function resolveHostRolePremises(
   args: { readonly handlerRef?: string; readonly siblingRef?: string },
   deps: VerifyFindingPremiseDeps,
-  operationKey: string,
+  replay: Pick<WitnessReplaySuccess, 'operationKey' | 'rounds'>,
   oracle: string | undefined,
 ): { premises: readonly IntraTenantRolePremise[]; routerSiblingGuard?: RouterSiblingGuard } {
+  const operationKey = replayedProbeOperationKey(replay)
   const base = [...(deps.hostRolePremises ?? [])]
   const handlerRef = args.handlerRef?.trim(),
     siblingRef = args.siblingRef?.trim()
