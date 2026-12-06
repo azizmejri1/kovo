@@ -32,6 +32,10 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { NONAUTHZ_UPPER_BOUND_CASES } from './lib/upper-bound-nonauthz-cases.ts'
+import {
+  applyCanaryHostResolution,
+  resolveCanaryHost,
+} from '../src/server/core/config/canary-host.ts'
 import type {
   SynthExecutionResult,
   SynthPersonaSnapshot,
@@ -657,6 +661,10 @@ export async function runUpperBound(opts: UpperBoundRunOptions): Promise<UpperBo
         results[i] = skipped(spec, target.skip)
         continue
       }
+      // Dockerized farm targets cannot reach a 127.0.0.1 canary: bind/advertise a container-reachable host
+      // (idempotent; no-op when KOVO_CANARY_HOST is pinned, on loopback twins, or under NODE_ENV=test).
+      const dockerTargets = opts.targetMode === 'farm'
+      applyCanaryHostResolution(process.env, resolveCanaryHost({ env: process.env, dockerTargets }))
       try {
         results[i] = await runUpperBoundCase(spec, target, ctx)
       } finally {

@@ -33,6 +33,7 @@ import type {
 } from './canary-broker-relay.ts'
 import { createSecondOrderSurfaceIndex } from './canary-broker-surfaces.ts'
 import { oobRelayModulePort, type CanaryRow } from '../../core/ports/storage-boundary-ports.ts'
+import { canaryListenerHosts } from '../../core/config/canary-host.ts'
 import { attempt, stageFault, stageOk } from '../../core/result/stage-result.ts'
 import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
 import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
@@ -443,7 +444,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     )
 
     if (!this.server) {
-      const host = (options.host ?? process.env.KOVO_CANARY_HOST ?? '127.0.0.1').trim() || '127.0.0.1'
+      const { host, advertiseHost: advertise } = canaryListenerHosts(options)
       const port = parsePort(options.port, 'KOVO_CANARY_PORT')
 
       const server = createServer(options.httpHandler ?? this.callbackHandler(host))
@@ -460,7 +461,9 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       this.server = server
       this.boundHost = addr.address
       this.boundPort = addr.port
-      this.localBaseUrl = `http://${formatHostForUrl(addr.address)}:${addr.port}`
+      // Wildcard binds (Dockerized targets) mint the advertised container-reachable host instead of loopback.
+      const wildcard = addr.address === '0.0.0.0' || addr.address === '::'
+      this.localBaseUrl = `http://${formatHostForUrl(wildcard && advertise ? advertise : addr.address)}:${addr.port}`
     }
 
     if (shouldStartDns && !this.dnsSocket) {
