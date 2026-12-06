@@ -1,3 +1,4 @@
+// @isolated: swaps the process-wide compute pool port (registerComputePoolPort) with no restore hook
 /**
  * Phase-0 browser crawl wall clock: a crawl-bounded abort that lands while an untrusted worker parse is queued or
  * running must stop the crawl cleanly and keep every page already harvested (ledger fold, persona visibility,
