@@ -104,7 +104,9 @@ export function tapAdjudicatedRejection(
     oracle: r.oracle,
     reasonCode: codes.find(isClassifiedRejectCode) ?? codes[0] ?? null,
     // BH16-04: the multiplexed `#<opId>` suffix stays part of the lead identity (wire path matching drops it).
-    ...(op ? { method: op[1]!, path: op[2]!, opId: splitOperationSuffix(r.operationKey).opId } : {}),
+    ...(op
+      ? { method: op[1]!, path: op[2]!, opId: splitOperationSuffix(r.operationKey).opId }
+      : {}),
     exchangeIds: r.exchangeIds,
   })
 }
