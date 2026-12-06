@@ -5,6 +5,7 @@
 import ts from 'typescript'
 import * as rsb from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
+import { isPassthroughMiddlewareFn } from '../route-ir/ts-extractors.ts'
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import { anchorRouteIrEntryFiles, repoRelSourcePath } from '../route-ir/walker.ts'
 import * as dao from './data-access-obligations.ts'
@@ -32,6 +33,14 @@ export function buildSinkEntryIndex(input: {
   const routeIr = input.routeIr.map(r => ({
     ...r,
     sourceFile: repoRelSourcePath(input.repoDir, r.sourceFile),
+    ...(r.guardOrigins
+      ? {
+          guardOrigins: r.guardOrigins.map(o => ({
+            ...o,
+            file: repoRelSourcePath(input.repoDir, o.file),
+          })),
+        }
+      : {}),
   }))
   const entryFiles = routeIr.map(r => r.sourceFile).filter(f => cg.underRelRoots(f, walked.roots))
   // Physical OOM ceilings only (the operator-tunable walk default must not decide which routes resolve).
@@ -258,4 +267,417 @@ export function dataBindingLabels(
     if (literal && schema) out.add(a.expression.getText(sf).replace(/\s+/g, ''))
   }
   return out
+}
+
+// ---- CWE-306 auth family: non-identity middleware + request shapes ---------------------------------------------
+
+/** Request validator middleware packages: a route-level request-shape binding, never identity. */
+const VALIDATOR_MODULES: readonly string[] = [
+  '@hono/standard-validator',
+  '@hono/zod-validator',
+  '@hono/valibot-validator',
+  '@hono/typebox-validator',
+  '@hono/arktype-validator',
+  'express-validator',
+  'celebrate',
+  'zod-express-middleware',
+]
+/**
+ * Built-in non-identity plumbing (context, CORS, CSRF, request ids, logging, headers, compression, caching, body
+ * parsing, rate limits, uploads). Identity modules (`hono/jwt`, `hono/basic-auth`, `hono/bearer-auth`, `passport`, ...)
+ * are deliberately absent: they stay identity guards.
+ */
+const PLUMBING_MODULES: readonly string[] = [
+  'hono/context-storage',
+  'hono/cors',
+  'hono/csrf',
+  'hono/request-id',
+  'hono/logger',
+  'hono/secure-headers',
+  'hono/compress',
+  'hono/etag',
+  'hono/timeout',
+  'hono/body-limit',
+  'hono/timing',
+  'hono/cache',
+  'hono/powered-by',
+  'hono/pretty-json',
+  'hono/trailing-slash',
+  'cors',
+  'helmet',
+  'compression',
+  'morgan',
+  'pino-http',
+  'cookie-parser',
+  'body-parser',
+  '@fastify/cors',
+  '@fastify/helmet',
+  '@fastify/compress',
+  '@fastify/cookie',
+  '@fastify/formbody',
+]
+const RATE_LIMIT_MODULES: readonly string[] = [
+  'express-rate-limit',
+  'rate-limiter-flexible',
+  '@upstash/ratelimit',
+  'hono-rate-limiter',
+  '@fastify/rate-limit',
+  'koa-ratelimit',
+  'express-slow-down',
+]
+const UPLOAD_MODULES: readonly string[] = [
+  'multer',
+  'busboy',
+  'formidable',
+  'express-fileupload',
+  '@fastify/multipart',
+  'multiparty',
+]
+const CSRF_MODULES: readonly string[] = ['hono/csrf', 'csurf', 'csrf-csrf', 'lusca']
+const CSRF_TOKENS: readonly string[] = ['csrf', 'xsrf']
+const RATE_TOKENS: readonly string[] = ['ratelimit', 'limiter', 'throttle', 'slowdown']
+const UPLOAD_TOKENS: readonly string[] = ['multer', 'upload', 'busboy', 'formidable', 'multipart']
+/** Identity nouns / lookup verbs of an in-handler principal helper (`getSession`, `requireUser`, `resolveUserId`). */
+const IDENTITY_NOUNS: readonly string[] = [
+  'auth',
+  'session',
+  'user',
+  'principal',
+  'identity',
+  'jwt',
+]
+const IDENTITY_NOUNS_2: readonly string[] = ['bearer', 'apikey', 'viewer', 'login', 'signedin']
+const IDENTITY_VERBS: readonly string[] = ['get', 'require', 'ensure', 'assert', 'verify', 'check']
+const IDENTITY_VERBS_2: readonly string[] = [
+  'validate',
+  'must',
+  'with',
+  'current',
+  'load',
+  'resolve',
+]
+const DENY_STATUS: ReadonlySet<string> = new Set(['401', '403'])
+const FILE_CTORS: ReadonlySet<string> = new Set(['File', 'Blob'])
+const OBJECT_SCHEMA_CALLS: ReadonlySet<string> = new Set(['object', 'strictObject', 'looseObject'])
+const SCHEMA_DEPTH = 4 // kovo-cap: physical:schema-alias-hops
+
+const lower = (s: string): string => s.toLowerCase().split('_').join('').split('-').join('')
+const moduleIn = (spec: string | undefined, list: readonly string[]): boolean =>
+  spec !== undefined && list.some(m => spec === m || spec.startsWith(`${m}/`))
+const rootIdent = (label: string): string => label.split(/[.(]/)[0] ?? ''
+
+export type PlumbingRole = 'csrf' | 'rate_limit' | 'upload'
+
+/** Non-identity middleware role of a guard label by name; a name carrying `auth` is never plumbing (fail-closed). */
+export function plumbingRoleOfName(label: string): PlumbingRole | undefined {
+  const n = lower(label)
+  if (n.includes('auth')) return undefined
+  if (RATE_TOKENS.some(t => n.includes(t))) return 'rate_limit'
+  if (CSRF_TOKENS.some(t => n.includes(t))) return 'csrf'
+  return UPLOAD_TOKENS.some(t => n.includes(t)) ? 'upload' : undefined
+}
+
+/** Principal-lookup helper name (`getSession`, `requireUser`, `resolveUserId`); `optional*` / `maybe*` never gate. */
+export function isIdentityCallName(callee: string): boolean {
+  const n = lower(callee.split('.').pop() ?? '')
+  if (n.startsWith('optional') || n.startsWith('maybe')) return false
+  if (n === 'auth' || n.startsWith('authenticate')) return true
+  const verb = [...IDENTITY_VERBS, ...IDENTITY_VERBS_2].some(v => n.startsWith(v))
+  return verb && [...IDENTITY_NOUNS, ...IDENTITY_NOUNS_2].some(t => n.includes(t))
+}
+
+/** The body denies on its own: a `throw` or a `401` / `403` status literal anywhere inside it. */
+export function bodyDenies(fn: ts.FunctionLikeDeclaration): boolean {
+  let hit = false
+  const visit = (n: ts.Node): void => {
+    if (hit) return
+    hit = ts.isThrowStatement(n) || (ts.isNumericLiteral(n) && DENY_STATUS.has(n.text))
+    if (!hit) ts.forEachChild(n, visit)
+  }
+  if (fn.body) visit(fn.body)
+  return hit
+}
+
+/** Module specifier a local identifier of `sf` is imported / required from (undefined when declared locally). */
+function importSpecOf(sf: ts.SourceFile, ident: string): string | undefined {
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier)) {
+      const c = st.importClause
+      const nb = c?.namedBindings
+      const named =
+        c?.name?.text === ident ||
+        (nb && ts.isNamespaceImport(nb) && nb.name.text === ident) ||
+        (nb && ts.isNamedImports(nb) && nb.elements.some(el => el.name.text === ident))
+      if (named) return st.moduleSpecifier.text
+    }
+    if (!ts.isVariableStatement(st)) continue
+    for (const d of st.declarationList.declarations) {
+      const init = d.initializer && strip(d.initializer)
+      const req =
+        init &&
+        ts.isCallExpression(init) &&
+        ts.isIdentifier(init.expression) &&
+        init.expression.text === 'require' &&
+        init.arguments[0] &&
+        ts.isStringLiteralLike(init.arguments[0])
+          ? init.arguments[0].text
+          : undefined
+      if (req && d.name.getText(sf).includes(ident)) return req
+    }
+  }
+  return undefined
+}
+
+function plumbingLabel(g: cg.SinkCallGraph, file: string, label: string): boolean {
+  if (plumbingRoleOfName(label)) return true
+  const sf = g.sourceFile(file)
+  const spec = sf ? importSpecOf(sf, rootIdent(label)) : undefined
+  return [VALIDATOR_MODULES, PLUMBING_MODULES, RATE_LIMIT_MODULES, UPLOAD_MODULES].some(list =>
+    moduleIn(spec, list),
+  )
+}
+
+/** A resolved passthrough body that also calls no principal-lookup helper (a session loader stays a guard). */
+function passthroughBody(fn: ts.FunctionLikeDeclaration): boolean {
+  if (!isPassthroughMiddlewareFn(fn)) return false
+  const sf = fn.getSourceFile()
+  let identity = false
+  const visit = (n: ts.Node): void => {
+    if (identity) return
+    if (ts.isCallExpression(n)) identity = isIdentityCallName(n.expression.getText(sf))
+    if (!identity) ts.forEachChild(n, visit)
+  }
+  if (fn.body) visit(fn.body)
+  return !identity
+}
+
+/** A middleware identifier resolving (binder resolver) to a passthrough function, or to a factory returning one. */
+function resolvedPassthrough(g: cg.SinkCallGraph, file: string, label: string): boolean {
+  if (!/^[A-Za-z_$][\w$]*$/.test(label) || !g.sourceFile(file)) return false
+  const fn = functionRef(g, file, label)
+  if (!fn) return false
+  if (passthroughBody(fn.node)) return true
+  const inner = returnedHandler(g, fn)
+  return inner !== undefined && passthroughBody(inner.node)
+}
+
+/**
+ * Guard-chain labels of `rec` that never establish identity (strict superset of {@link dataBindingLabels}):
+ *  1. data-binding validators (`validator('form', Schema)`) or labels imported from a validator package;
+ *  2. CSRF / rate-limit / upload middleware (by name, or by its package);
+ *  3. framework plumbing imported from a built-in non-identity package (`hono/cors`, `helmet`, ...);
+ *  4. AST-verified passthrough middleware: an inline function the route IR marked `inlinePassthrough`, or an identifier
+ *     resolving to a function (or `createMiddleware(fn)` / factory) that calls `next()`, never throws, has no `401` /
+ *     `403` literal and calls no principal-lookup helper.
+ * Fail-closed: an unresolved external middleware matching none of these stays an identity guard. A label repeated in
+ * the chain is non-identity only when EVERY occurrence is.
+ */
+export function nonIdentityGuardLabels(
+  g: cg.SinkCallGraph,
+  rec: RouteGuardIRRecord,
+): ReadonlySet<string> {
+  const data = dataBindingLabels(g, rec.sourceFile, rec.line)
+  const origins = rec.guardOrigins?.length === rec.guardChain.length ? rec.guardOrigins : undefined
+  const verdict = new Map<string, boolean>()
+  rec.guardChain.forEach((label, i) => {
+    const o = origins?.[i]
+    const file = o?.file ?? rec.sourceFile
+    const ok =
+      data.has(label) ||
+      o?.inlinePassthrough === true ||
+      plumbingLabel(g, file, label) ||
+      resolvedPassthrough(g, file, label)
+    verdict.set(label, (verdict.get(label) ?? true) && ok)
+  })
+  return new Set([...verdict].filter(([, ok]) => ok).map(([label]) => label))
+}
+
+/** Route-level request shape a hunter must reproduce (secret-free: field names and framing only). */
+export interface RequestShapeHints {
+  readonly contentType?: string
+  /** Body field names a validator schema / upload middleware declares. */
+  readonly fields: readonly string[]
+  readonly fileFields: readonly string[]
+  /** CSRF middleware guards the chain: a same-origin `Origin` header is required on every arm. */
+  readonly requiresSameOriginHeader: boolean
+  readonly hint?: string
+}
+
+/** Relative module of `from` -> an indexed repo file (extension / `index.*` probing); aliases stay unresolved. */
+function relModule(g: cg.SinkCallGraph, from: string, spec: string): string | undefined {
+  if (!spec.startsWith('.')) return undefined
+  const segs = from.split('/').slice(0, -1)
+  for (const s of spec.split('/')) {
+    if (s === '..') segs.pop()
+    else if (s && s !== '.') segs.push(s)
+  }
+  const base = segs.join('/').replace(/\.(?:[cm]?js|jsx)$/, '')
+  const exts = ['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs']
+  return [base, ...exts.map(e => `${base}${e}`), ...exts.map(e => `${base}/index${e}`)].find(f =>
+    g.files.has(f),
+  )
+}
+
+/** Initializer of a `const name = ...` declared in `file`, else in the relative module it is imported from. */
+function constInit(
+  g: cg.SinkCallGraph,
+  file: string,
+  name: string,
+): { readonly file: string; readonly init: ts.Expression } | undefined {
+  const sf = g.sourceFile(file)
+  if (!sf) return undefined
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st)) continue
+    for (const d of st.declarationList.declarations)
+      if (ts.isIdentifier(d.name) && d.name.text === name && d.initializer)
+        return { file, init: d.initializer }
+  }
+  const spec = importSpecOf(sf, name)
+  const target = spec ? relModule(g, file, spec) : undefined
+  return target && target !== file ? constInit(g, target, name) : undefined
+}
+
+/** `z.object({ ... })` field names (+ file-typed fields: `z.instanceof(File | Blob)` / `z.file()`) through aliases. */
+function schemaFields(
+  g: cg.SinkCallGraph,
+  file: string,
+  e: ts.Expression,
+  out: Map<string, boolean>,
+  depth = 0,
+): void {
+  const x = strip(e)
+  if (depth > SCHEMA_DEPTH) return
+  if (ts.isIdentifier(x)) {
+    const hit = constInit(g, file, x.text)
+    if (hit) schemaFields(g, hit.file, hit.init, out, depth + 1)
+    return
+  }
+  if (!ts.isCallExpression(x) || !ts.isPropertyAccessExpression(x.expression)) return
+  const member = x.expression.name.text
+  const obj = x.arguments[0] && strip(x.arguments[0])
+  if ((OBJECT_SCHEMA_CALLS.has(member) || member === 'extend') && obj) {
+    if (ts.isObjectLiteralExpression(obj))
+      for (const p of obj.properties) {
+        const key = p.name?.getText(obj.getSourceFile()).replace(/['"]/g, '')
+        if (key)
+          out.set(
+            key,
+            (out.get(key) ?? false) || (ts.isPropertyAssignment(p) && fileTyped(p.initializer)),
+          )
+      }
+  }
+  if (!OBJECT_SCHEMA_CALLS.has(member))
+    schemaFields(g, file, x.expression.expression, out, depth + 1)
+}
+
+function fileTyped(e: ts.Node): boolean {
+  let hit = false
+  const visit = (n: ts.Node): void => {
+    if (hit) return
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const m = n.expression.name.text
+      const a0 = n.arguments[0]
+      hit =
+        m === 'file' ||
+        (m === 'instanceof' && !!a0 && ts.isIdentifier(a0) && FILE_CTORS.has(a0.text))
+    }
+    if (!hit) ts.forEachChild(n, visit)
+  }
+  visit(e)
+  return hit
+}
+
+/** Body target a handler reads: `c.req.valid('form' | 'json')`, `c.req.parseBody()` / `formData()`, `req.json()`. */
+function handlerBodyTarget(fn: ts.FunctionLikeDeclaration): string | undefined {
+  let target: string | undefined
+  const visit = (n: ts.Node): void => {
+    if (target) return
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const m = n.expression.name.text
+      const a0 = n.arguments[0]
+      const recv = n.expression.expression.getText(n.getSourceFile()).toLowerCase()
+      if (
+        m === 'valid' &&
+        a0 &&
+        ts.isStringLiteralLike(a0) &&
+        (a0.text === 'form' || a0.text === 'json')
+      )
+        target = a0.text
+      else if (m === 'parseBody' || (m === 'formData' && recv.endsWith('req'))) target = 'form'
+      else if (m === 'json' && (recv.endsWith('req') || recv.endsWith('request'))) target = 'json'
+    }
+    if (!target) ts.forEachChild(n, visit)
+  }
+  if (fn.body) visit(fn.body)
+  return target
+}
+
+/**
+ * Request shape of a route registration: validator middleware targets + schema fields (`sValidator('form', Schema)`,
+ * `zValidator(...)`, `validator(...)`), upload middleware file fields (`upload.single('file')`), the handler's own body
+ * reader, and whether CSRF middleware in the chain requires a same-origin `Origin` header. Syntax-only; a schema that
+ * does not resolve (same file or relative import) contributes no fields.
+ */
+export function extractRequestShapeHints(
+  g: cg.SinkCallGraph,
+  rec: RouteGuardIRRecord,
+): RequestShapeHints {
+  const sf = g.sourceFile(rec.sourceFile)
+  const at = sf && anchorValue(sf, rec.line)
+  const call = at && strip(at.value)
+  const fields = new Map<string, boolean>()
+  let target: string | undefined
+  for (const a of sf && call && ts.isCallExpression(call)
+    ? call.arguments.slice(1, -1).map(strip)
+    : []) {
+    if (!ts.isCallExpression(a)) continue
+    const args = a.arguments.map(strip)
+    const lit = args.find(ts.isStringLiteralLike)
+    const member = ts.isPropertyAccessExpression(a.expression) ? a.expression.name.text : ''
+    const spec = importSpecOf(sf!, rootIdent(a.expression.getText(sf)))
+    if (
+      (member === 'single' || member === 'array') &&
+      lit &&
+      (moduleIn(spec, UPLOAD_MODULES) || plumbingRoleOfName(a.expression.getText(sf)) === 'upload')
+    ) {
+      fields.set(lit.text, true)
+      target ??= 'form'
+      continue
+    }
+    const schema = args.find(
+      x => x !== lit && (refText(x, sf!) !== undefined || ts.isCallExpression(x)),
+    )
+    if (!lit || !schema) continue
+    target ??= lit.text === 'form' || lit.text === 'json' ? lit.text : undefined
+    if (lit.text === 'form' || lit.text === 'json') schemaFields(g, rec.sourceFile, schema, fields)
+  }
+  const fn = resolveEntryHandler(g, rec.sourceFile, rec.line)
+  target ??= fn.kind === 'handler' ? handlerBodyTarget(fn.node) : undefined
+  const origins = rec.guardOrigins?.length === rec.guardChain.length ? rec.guardOrigins : undefined
+  const requiresSameOriginHeader = rec.guardChain.some((l, i) => {
+    if (plumbingRoleOfName(l) === 'csrf') return true
+    const file = g.sourceFile(origins?.[i]?.file ?? rec.sourceFile)
+    return file !== undefined && moduleIn(importSpecOf(file, rootIdent(l)), CSRF_MODULES)
+  })
+  const fileFields = [...fields].filter(([, f]) => f).map(([k]) => k)
+  const contentType =
+    target === 'form' || fileFields.length > 0
+      ? 'multipart/form-data'
+      : target === 'json'
+        ? 'application/json'
+        : undefined
+  const plain = [...fields].filter(([, f]) => !f).map(([k]) => k)
+  const parts = [
+    contentType,
+    fileFields.length > 0 ? `file field(s): ${fileFields.join(', ')}` : '',
+    plain.length > 0 ? `field(s): ${plain.join(', ')}` : '',
+    requiresSameOriginHeader ? 'include Origin: <origin:0> (CSRF middleware)' : '',
+  ].filter(Boolean)
+  return {
+    ...(contentType ? { contentType } : {}),
+    fields: [...fields.keys()],
+    fileFields,
+    requiresSameOriginHeader,
+    ...(parts.length > 0 ? { hint: parts.join('; ') } : {}),
+  }
 }

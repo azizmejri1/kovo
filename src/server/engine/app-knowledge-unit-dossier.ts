@@ -70,7 +70,7 @@ function unitHypotheses(
  */
 export function buildUnitSinkDossier(
   index: Pick<AppKnowledgeIndex, 'surface'>,
-  focus: { readonly module: string },
+  focus: { readonly module: string; readonly origin?: string },
   maxChars: number = APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
 ): UnitSinkDossier {
   const bound = unitHypotheses(index, focus.module)
@@ -85,6 +85,13 @@ export function buildUnitSinkDossier(
       `sink: ${h.file}:${h.line} hops=${h.hops}` +
         (h.unboundParams.length > 0 ? ` unbound=${h.unboundParams.join(',')}` : ''),
       `suggested oracle: ${h.suggestedOracle}`,
+      // CWE-306 request framing: the compiled `<origin:0>` placeholder renders as the unit's live origin.
+      ...(h.requestShapeHint
+        ? [
+            `request shape: ${h.requestShapeHint.split('<origin:0>').join(focus.origin ?? '<origin:0>')}`,
+          ]
+        : []),
+      ...(h.guardedSibling ? [`guarded sibling (401/403 guard): ${h.guardedSibling}`] : []),
       h.summary,
       ...(h.codeSlice ? ['```', h.codeSlice, '```'] : []),
     ].join('\n')

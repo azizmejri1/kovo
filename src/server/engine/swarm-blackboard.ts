@@ -259,14 +259,6 @@ export function sinkHypothesisRisk(
   return h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops)
 }
 
-/** Risk-ranked copy (stable tie-break by id, so the order is byte-stable for the shared KV prefix). */
-export function rankSinkHypotheses<T extends SwarmSinkHypothesisRef>(hs: readonly T[]): T[] {
-  return [...hs].sort(
-    (a, b) =>
-      sinkHypothesisRisk(b) - sinkHypothesisRisk(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  )
-}
-
 /** `hyp/<family>/<route cluster>` unit module of a hypothesis. */
 export function hypothesisUnitModuleOf(
   h: Pick<SwarmSinkHypothesisRef, 'family' | 'operationKey'>,
@@ -314,7 +306,11 @@ function planHypothesisUnits(
     brief:
       `Tier-0 sink hypotheses (${g.family}): ${g.ids} route-bound hypothesis(es) of kind ` +
       `${[...g.kinds].sort().join(', ')} compiled from the mounted source. Read each entrypoint and sink, then ` +
-      'prove or refute every one live with a verify_finding verdict.',
+      'prove or refute every one live with a verify_finding verdict.' +
+      (g.family === 'authentication' || g.kinds.has('missing_authentication')
+        ? ` CWE-306: confirm the missing identity check with read_source, then submit ONE Mode D verify_finding({ script }) ` +
+          `following the dossier request shape and guarded sibling; ${MISSING_AUTH_PROVE_RECIPE}`
+        : ''),
   }))
 }
 
@@ -361,10 +357,20 @@ export function swarmModuleIsDead(
   return seen
 }
 
+/** A source-derived (white-box) signal: planned only alongside white-box sink planning (`SwarmPlanOptions.hypotheses`). */
+export interface SwarmWhiteBoxSignal extends SwarmModuleSignal {
+  readonly whiteBox: true
+}
+export const isWhiteBoxSignal = (s: SwarmModuleSignal): boolean =>
+  (s as Partial<SwarmWhiteBoxSignal>).whiteBox === true
+
 export interface SwarmPlanOptions {
   /** Pre-planned Tier-0 units (the pre-swarm `$0` Autorize dossiers' `autorize/*` units), ahead of every module. */
   readonly leadUnits?: readonly SwarmWorkUnit[]
-  /** White-box route-bound sink hypotheses (`SessionStaticSurface.sinkHypotheses`): Tier-0 `hyp/*` units. */
+  /**
+   * White-box route-bound sink hypotheses (`SessionStaticSurface.sinkHypotheses`): Tier-0 `hyp/*` units. Present = white-box
+   * planning is on; absent (a `--seed-surface-only` ablation) also drops every {@link isWhiteBoxSignal} signal.
+   */
   readonly hypotheses?: readonly SwarmSinkHypothesisRef[]
   /** Host-known protocol clusters (Server Actions, tRPC, GraphQL, mutating REST): Tier-1 `proto/*` units. */
   readonly protocols?: readonly SwarmProtocolCluster[]
@@ -417,9 +423,10 @@ export function planSwarmWorkUnits(
     const shape = routeShapeOf(r.pathTemplate)
     noteModule(mods, shape, routeTier(r, shape.family), false)
   }
-  mintStaticOpModules(perOrigin, origins[0], signals)
+  const active = plan.hypotheses !== undefined ? signals : signals.filter(s => !isWhiteBoxSignal(s))
+  mintStaticOpModules(perOrigin, origins[0], active)
   const chunked = new Map([...perOrigin].map(([o, mods]) => [o, chunkOversizedFamilies(o, mods)]))
-  applySignals(perOrigin, chunked, signals)
+  applySignals(perOrigin, chunked, active)
   const ranked = [...perOrigin.entries()].map(([origin, mods]) => {
     const list = [...mods.values()]
       .map(m => ({

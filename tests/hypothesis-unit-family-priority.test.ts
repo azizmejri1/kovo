@@ -13,6 +13,8 @@ import {
   type SwarmSinkHypothesisRef,
 } from '../src/server/engine/swarm-blackboard.ts'
 import { orderHypothesisUnitsByFamilyDiversity } from '../src/server/engine/swarm-hypothesis-unit-order.ts'
+import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 
 const ORIGIN = 'http://app.test'
 
@@ -101,5 +103,78 @@ describe('hypothesis unit family-diversity priority', () => {
     })
     const hypUnits = units.filter(u => isHypothesisUnitModule(u.module)).map(u => u.module)
     assert.deepEqual(hypUnits, ['hyp/query_injection/high', 'hyp/query_injection/low'])
+  })
+})
+
+/** Full compiled hypothesis (the AppKnowledgeIndex surface shape). */
+function compiled(
+  id: string,
+  family: CompiledSinkHypothesis['family'],
+  kind: CompiledSinkHypothesis['kind'],
+  operationKey: string,
+  unboundParams: readonly string[],
+): CompiledSinkHypothesis {
+  return {
+    ...hyp(id, family, kind, operationKey, unboundParams),
+    family,
+    kind,
+    entrypointKind: 'http',
+    file: 'src/a.ts',
+    line: 1,
+    entrypointFile: 'src/a.ts',
+    entrypointLine: 1,
+    codeSlice: '',
+    suggestedOracle: kind,
+    summary: `${kind} lead`,
+  }
+}
+
+describe('sink hypothesis surface family-diversity order', () => {
+  it('ranks a lone missing_authentication lead first on the surface, Turn-1 briefing and architecture map', () => {
+    // 50 bulk ORM rows at risk 7 (2 unbound x2 + depth 3) vs one CWE-306 lead at risk 3 (no unbound names).
+    const orm = Array.from({ length: 50 }, (_, i) =>
+      compiled(
+        `orm-${String(i).padStart(2, '0')}`,
+        'orm_tenant_scope',
+        'unscoped_orm_access',
+        `http:GET /api/r${i}/{id}`,
+        ['id', 'teamId'],
+      ),
+    )
+    const auth = compiled(
+      'auth-0',
+      'authentication',
+      'missing_authentication',
+      'http:POST /api/uploads/pdf',
+      [],
+    )
+    const index = buildAppKnowledgeIndex({
+      routes: [],
+      staticSurface: {
+        routeIr: [],
+        sinkHypotheses: [...orm, auth],
+        serverActions: { sourceOnly: [] },
+      },
+    })
+    const hs = index.surface.sinkHypotheses
+    assert.equal(hs.length, 51, 'nothing dropped by the re-order')
+    assert.equal(hs[0]!.kind, 'missing_authentication')
+    // Within the bulk family the order stays risk desc then id (byte-stable).
+    assert.deepEqual(
+      hs.slice(1, 4).map(h => h.id),
+      ['orm-00', 'orm-01', 'orm-02'],
+    )
+    for (const [name, text] of [
+      ['turnOneBriefing', index.turnOneBriefing],
+      ['architectureMap', index.architectureMap],
+    ] as const) {
+      const authAt = text.indexOf('missing_authentication http:POST /api/uploads/pdf')
+      const ormAt = text.indexOf('unscoped_orm_access')
+      assert.ok(authAt >= 0, `${name} lists the CWE-306 lead`)
+      assert.ok(
+        ormAt < 0 || authAt < ormAt,
+        `${name} lists the CWE-306 lead before the bulk ORM rows`,
+      )
+    }
   })
 })

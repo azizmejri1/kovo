@@ -12,7 +12,7 @@
  * across files and emit fully mounted routes with their outermost-first middleware chain.
  */
 import ts from 'typescript'
-import type { RouteIRFramework, RouteIRParamSlot, RouteIRSourceFile } from './types.ts'
+import type { RouteIRFramework, RouteIRGuardOrigin, RouteIRParamSlot, RouteIRSourceFile } from './types.ts'
 
 const MAX_IMPORT_RESOLVE_DEPTH = 16
 /** Nested mount levels followed per HTTP mount chain (cycle-safe; deeper chains are reported, not walked). */
@@ -219,12 +219,18 @@ export function buildImportGraph(sources: readonly ParsedSource[], configs: read
 export interface PathPiece { readonly text: string; readonly proven: boolean }
 export type HttpUnitKind = 'app' | 'router' | 'plugin'
 export type HttpFramework = Extract<RouteIRFramework, 'express' | 'fastify' | 'hono'>
+/** Where a middleware argument was written (line) and whether an inline function body is a syntactic passthrough. */
+export interface GuardSite { readonly line: number; readonly inlinePassthrough?: boolean }
 /** One `use` / `route` / `register` argument: display name + an optional reference to a mountable unit. */
-export interface MountArg { readonly name: string; readonly ref?: { readonly ident: string } | { readonly spec: string } }
+export interface MountArg extends Partial<GuardSite> {
+  readonly name: string; readonly ref?: { readonly ident: string } | { readonly spec: string }
+}
 export interface HttpUnitFact { readonly key: string; readonly kind: HttpUnitKind; readonly framework: HttpFramework; readonly basePrefix?: PathPiece }
 export interface HttpRouteFact {
   readonly unit: string; readonly framework: HttpFramework; readonly method: string; readonly path: PathPiece
   readonly middleware: readonly string[]; readonly slots: readonly RouteIRParamSlot[]; readonly pos: number; readonly line: number
+  /** Declaration site of each `middleware` label (same order). */
+  readonly middlewareSites?: readonly GuardSite[]
   /** Handler is an inline function (or an `x.route(p).<verb>()` chain): a route even on an unrecognised receiver. */
   readonly strong: boolean
 }
@@ -235,7 +241,13 @@ export interface HttpFileFacts { readonly file: string; readonly units: readonly
 export interface LinkedHttpRoute {
   readonly file: string; readonly line: number; readonly framework: HttpFramework; readonly method: string; readonly path: string
   readonly mountChain: readonly string[]; readonly guardChain: readonly string[]; readonly slots: readonly RouteIRParamSlot[]; readonly proven: boolean
+  /** Declaration site of each `guardChain` label (same order and length). */
+  readonly guardOrigins: readonly RouteIRGuardOrigin[]
 }
+
+const originOf = (label: string, file: string, site: Partial<GuardSite> | undefined, fallbackLine: number): RouteIRGuardOrigin => ({
+  label, file, line: site?.line ?? fallbackLine, ...(site?.inlinePassthrough ? { inlinePassthrough: true } : {}),
+})
 
 /** Join two path pieces (`/api` + `/users/:id`); a trailing `/*` wildcard on the prefix is dropped. */
 export function joinRoutePath(prefix: string, path: string): string {
@@ -278,16 +290,17 @@ export function linkHttpMounts(facts: readonly HttpFileFacts[], graph: ImportGra
     return null
   }
   let unresolvedMounts = 0
-  const edges = new Map<string, Array<{ use: HttpUseFact; children: string[]; middleware: string[] }>>()
+  const edges = new Map<string, Array<{ use: HttpUseFact; children: string[]; middleware: RouteIRGuardOrigin[] }>>()
   const isChild = new Set<string>()
   for (const [id, n] of units) {
     const httpParent = !!n.info || n.routes.length > 0
     const list = n.uses.map(({ fact: use, file }) => {
       const children: string[] = []
-      const middleware: string[] = []
+      const middleware: RouteIRGuardOrigin[] = []
       for (const arg of use.args) {
         const child = childOf(file, arg)
-        if (child && child !== id) { children.push(child); isChild.add(child) } else if (!use.mountOnly) middleware.push(arg.name)
+        if (child && child !== id) { children.push(child); isChild.add(child) }
+        else if (!use.mountOnly) middleware.push(originOf(arg.name, file, arg, 0))
         else if (httpParent) unresolvedMounts++
       }
       return { use, children, middleware }
@@ -296,7 +309,8 @@ export function linkHttpMounts(facts: readonly HttpFileFacts[], graph: ImportGra
   }
   const out: LinkedHttpRoute[] = []
   let depthDropped = 0
-  const walk = (id: string, prefix: string, chain: string[], guards: string[], proven: boolean, stack: ReadonlySet<string>): void => {
+  type Guards = RouteIRGuardOrigin[]
+  const walk = (id: string, prefix: string, chain: string[], guards: Guards, proven: boolean, stack: ReadonlySet<string>): void => {
     if (stack.has(id)) return
     if (stack.size >= MAX_MOUNT_DEPTH) { depthDropped++; return }
     const n = units.get(id)!
@@ -305,13 +319,17 @@ export function linkHttpMounts(facts: readonly HttpFileFacts[], graph: ImportGra
     const myChain = base ? [...chain, base.text] : chain
     const okHere = proven && (base?.proven ?? true)
     const list = edges.get(id) ?? []
-    const before = (pos: number, path: string): string[] => list.filter(e => e.children.length === 0 && e.use.pos < pos && covers(e.use.prefix, path)).flatMap(e => e.middleware)
+    const before = (pos: number, path: string): Guards =>
+      list.filter(e => e.children.length === 0 && e.use.pos < pos && covers(e.use.prefix, path)).flatMap(e => e.middleware)
     const httpish = !!n.info || isChild.has(id) || list.some(e => e.children.length > 0)
     for (const { fact: r, file } of n.routes) {
       if (!httpish && !r.strong) continue
+      const own = r.middleware.map((label, i) => originOf(label, file, r.middlewareSites?.[i], r.line))
+      const guardOrigins = [...guards, ...before(r.pos, r.path.text), ...own]
       out.push({
         file, line: r.line, framework: n.info?.framework ?? r.framework, method: r.method,
-        path: joinRoutePath(here, r.path.text), mountChain: myChain, guardChain: [...guards, ...before(r.pos, r.path.text), ...r.middleware], slots: r.slots, proven: okHere && r.path.proven,
+        path: joinRoutePath(here, r.path.text), mountChain: myChain,
+        guardChain: guardOrigins.map(o => o.label), guardOrigins, slots: r.slots, proven: okHere && r.path.proven,
       })
     }
     const next = new Set(stack).add(id)

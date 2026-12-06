@@ -20,10 +20,7 @@
  *   - emits exactly one durable `Option7TurnRecord` per served or failed turn, so
  *     `turnsUsed > 0 => durableTranscriptTurns > 0` holds for every swarm worker.
  */
-import {
-  OPTION7_BRANCH_STALL_TURNS,
-  SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
-} from '../run-safety-budgets.ts'
+import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
 import {
   resolveCompactionTokens,
   resolvePromptPrefixChars,
@@ -45,23 +42,18 @@ import {
 } from './live-transcript-writer.ts'
 import { buildUnitSinkDossier, type UnitSinkDossier } from './app-knowledge-unit-dossier.ts'
 import {
-  graphqlOpTemplate,
   queryAppKnowledgeIndex,
   renderKnowledgeMatches,
   type AppKnowledgeIndex,
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
-import { PRIVILEGED_GRAPHQL_ORACLES } from './graphql-op-priority.ts'
 import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import {
   isHypothesisUnitModule,
   isProtocolUnitModule,
-  routeModuleOf,
   sinkHypothesisTransport,
-  SWARM_UNIT_TIER,
   swarmErrorText,
-  type SwarmModuleSignal,
   type SwarmProtocolCluster,
   type SwarmProtocolTransport,
   type SwarmWorkUnit,
@@ -77,6 +69,14 @@ import {
 } from './swarm-unverified-guard.ts'
 import { splitTextOnlyTurn, SWARM_IDLE_TURN_NUDGE } from './swarm-text-only-turn.ts'
 import { createVerifyNonProgressTracker } from './swarm-verify-non-progress.ts'
+import {
+  isMissingAuthHypothesisUnit,
+  MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE,
+  renderModuleFocusLeads,
+  REST_MUTATING_METHODS,
+} from './swarm-module-signals.ts'
+
+export { renderModuleFocusLeads, swarmModuleSignals } from './swarm-module-signals.ts'
 
 export type SwarmWorkerRole = 'scout' | 'hunter' | 'sibling_sweep'
 
@@ -307,7 +307,9 @@ export function buildSwarmHunterPrompt(
       : ''
   const dossier = spec.focus ? buildUnitSinkDossier(knowledge, spec.focus) : null
   const rule = hypothesisUnit
-    ? HYPOTHESIS_UNIT_KICKOFF_RULE
+    ? isMissingAuthHypothesisUnit(spec.focus!.module)
+      ? MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE
+      : HYPOTHESIS_UNIT_KICKOFF_RULE
     : protocolUnit
       ? PROTOCOL_UNIT_KICKOFF_RULE
       : spec.focus
@@ -646,75 +648,6 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
 }
 
 /**
- * Host-known swarm priority signals (C17 work-unit ranking): white-box role premises + guard asymmetries (tier 0),
- * policy-bound Server Actions (tier 0), other Server Actions / tRPC mutations / GraphQL mutations (tier 1). Purely
- * structural over the frozen index; deterministic order. `staticOp` signals (source-declared ops) mint a unit when no
- * live module binds them; read-tier signals never render as focus leads.
- */
-export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[] {
-  const { policy_lead: lead, protocol_mutation: proto, read } = SWARM_UNIT_TIER
-  const out: SwarmModuleSignal[] = []
-  for (const p of index.surface.rolePremises) {
-    out.push({
-      pathTemplate: p.operationKey,
-      tier: lead,
-      label: `${p.hostVerified ? 'host-verified role premise' : 'role-guard lead'} ${p.operationKey} requires ${p.requiredRoles.join('|')}`,
-      staticOp: true,
-    })
-  }
-  for (const e of index.entries) {
-    if (e.kind !== 'guard_asymmetry' || !e.pathTemplate) continue
-    out.push({ pathTemplate: e.pathTemplate, tier: lead, label: `guard asymmetry ${e.summary}` })
-  }
-  for (const a of index.surface.serverActions) {
-    if (!a.page) continue
-    if (a.sourceOnly) {
-      out.push({
-        origin: a.origin,
-        pathTemplate: `${a.page}#next-action:${a.exportName ?? ''}`,
-        tier: proto,
-        label: `server action ${a.exportName ?? '?'} on POST ${a.page} (source only: harvest its Next-Action id)`,
-      })
-      continue
-    }
-    out.push({
-      origin: a.origin,
-      pathTemplate: `${a.page}#next-action:${a.actionId}`,
-      tier: a.policyBound ? lead : proto,
-      label: `server action ${a.exportName ?? a.actionId} on POST ${a.page} (Next-Action: ${a.actionId})${a.policyBound ? ' [role-guard lead]' : ''}`,
-      staticOp: true,
-    })
-  }
-  // Every static tRPC procedure / GraphQL op mints work when no live frame binds its router; queries rank as reads.
-  for (const t of index.surface.trpcProcedures) {
-    const mutation = t.kind === 'mutation'
-    out.push({
-      ...(t.origin ? { origin: t.origin } : {}),
-      pathTemplate: t.path,
-      tier: mutation ? proto : read,
-      label: `tRPC ${mutation ? 'mutation' : t.kind} ${t.procedure} -> ${t.method} ${t.path}`,
-      staticOp: true,
-    })
-  }
-  // A guard-bound privileged mutation (role-guard lead / role premise) is a Tier-0 lead with its oracle families.
-  for (const op of index.surface.graphqlOperations) {
-    const mutation = op.type === 'Mutation'
-    const privileged = mutation && op.policyBound === true
-    const verify = privileged ? ` [role-guard lead: ${PRIVILEGED_GRAPHQL_ORACLES.join(' / ')}]` : ''
-    out.push({
-      pathTemplate: graphqlOpTemplate(op),
-      tier: privileged ? lead : mutation ? proto : read,
-      label: `GraphQL ${mutation ? 'mutation' : op.type.toLowerCase()} ${op.field} @ POST ${op.mount}${verify}`,
-      staticOp: true,
-    })
-  }
-  return out
-}
-
-/** Mutating REST methods counted into the Tier-1 `proto/rest` cluster. */
-const REST_MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-
-/**
  * Host-known protocol clusters (Tier-1 `proto/*` units), counts only: Server Actions (live + source-only), tRPC
  * procedures, GraphQL operations (on the first origin that carries a GraphQL mount), and mutating REST routes when
  * white-box REST sink hypotheses exist.
@@ -759,41 +692,4 @@ export function swarmProtocolClusters(
     operations: c.ops,
     mutations: c.muts,
   }))
-}
-
-/** True when `signalModule` binds to `focusModule` (same module or one is a family/ancestor of the other). */
-const moduleBinds = (signalModule: string, focusModule: string): boolean =>
-  signalModule === focusModule ||
-  signalModule.startsWith(`${focusModule}/`) ||
-  focusModule.startsWith(`${signalModule}/`)
-
-/**
- * Deterministic, bounded focus block for a hunter's kickoff: the policy leads / Server Actions / tRPC / GraphQL
- * mutations whose module binds to the hunter's work unit, policy leads first. Empty string when none bind.
- */
-export function renderModuleFocusLeads(
-  index: AppKnowledgeIndex,
-  focus: Pick<SwarmWorkUnit, 'origin' | 'module'>,
-  signals: readonly SwarmModuleSignal[] = swarmModuleSignals(index),
-): string {
-  const rows = signals
-    .filter(
-      s =>
-        s.tier < SWARM_UNIT_TIER.read &&
-        (s.origin === undefined || s.origin === focus.origin) &&
-        moduleBinds(routeModuleOf(s.pathTemplate), focus.module),
-    )
-    .sort((a, b) => a.tier - b.tier || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
-  const labels = [...new Set(rows.map(s => s.label))]
-  if (labels.length === 0) return ''
-  const shown = labels.slice(0, SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX).map(l => `- ${l}`)
-  const more =
-    labels.length > SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX
-      ? [`- …+${labels.length - SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX} more (repo_search)`]
-      : []
-  return [
-    `High-signal leads in ${focus.module} (host-known hypotheses; verify live):`,
-    ...shown,
-    ...more,
-  ].join('\n')
 }

@@ -31,13 +31,21 @@ import {
 } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { SandboxReplPool } from '../src/server/engine/sandbox-repl.ts'
-import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  isHypothesisUnitModule,
+  planSwarmWorkUnits,
+  routeModuleOf,
+  SwarmBlackboard,
+} from '../src/server/engine/swarm-blackboard.ts'
 import {
   runSwarm,
   SWARM_WORKER_RUNAWAY_TURN_BACKSTOP,
   type SwarmTranscriptSink,
 } from '../src/server/engine/swarm-coordinator.ts'
-import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
+import {
+  swarmModuleSignals,
+  type SwarmWorkerTurnDriver,
+} from '../src/server/engine/swarm-worker.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { SessionStaticSurface } from '../src/server/orchestration/session-static-surface.ts'
 import type { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
@@ -243,6 +251,82 @@ describe('swarm hypothesis cutover', () => {
       explore.trpcProcedures?.some(p => p.procedure === 'project.archive' && p.kind === 'mutation'),
     )
     assert.ok(explore.graphqlOperations?.some(o => o.field === 'renameProject'))
+  })
+
+  it('mints unguarded static REST mutations + CWE-306 leads ahead of the bulk ORM hyp units', () => {
+    const http = (
+      method: string,
+      path: string,
+      guardChain: readonly string[],
+    ): RouteGuardIRRecord => ({
+      opKey: `http:${method} ${path}`,
+      protocol: 'http',
+      framework: 'hono',
+      method,
+      pathTemplate: path,
+      sourceFile: 'server/uploads.ts',
+      line: 4,
+      mountChain: [],
+      guardChain,
+      paramSlots: [],
+      provenance: 'proven',
+      confidence: 0.9,
+    })
+    const ir = [
+      ...IR,
+      http('POST', '/api/uploads/pdf', []),
+      http('POST', '/api/admin/purge', ['requireAdmin']),
+      http('POST', '/api/auth/login', []),
+      http('GET', '/api/uploads/list', []),
+    ]
+    const bulk = Array.from({ length: 50 }, (_, i) =>
+      hypothesis({
+        id: `orm_${i}`,
+        operationKey: `http:GET /api/res${i}/{id}`,
+        unboundParams: ['id', 'teamId'],
+      }),
+    )
+    const auth = hypothesis({
+      id: 'sink_auth',
+      family: 'authentication',
+      kind: 'missing_authentication',
+      operationKey: 'http:POST /api/uploads/pdf',
+      unboundParams: [],
+      suggestedOracle: 'missing_authentication',
+    })
+    const index = buildAppKnowledgeIndex({
+      routes: ROUTES,
+      staticSurface: { ...STATIC_SURFACE, routeIr: ir, sinkHypotheses: [...bulk, ...SINKS, auth] },
+    })
+    const signals = swarmModuleSignals(index)
+    const mutations = signals.filter(s => s.label.startsWith('unguarded static mutation'))
+    assert.deepEqual(
+      mutations.map(s => [s.pathTemplate, s.tier, s.staticOp]),
+      [['POST /api/uploads/pdf', 1, true]],
+      'guarded, read and credential-lifecycle routes mint no static mutation signal',
+    )
+    assert.ok(signals.some(s => s.tier === 0 && s.pathTemplate === 'http:POST /api/uploads/pdf'))
+    const units = planSwarmWorkUnits([ORIGIN], ROUTES, signals, {
+      hypotheses: index.surface.sinkHypotheses,
+    })
+    assert.ok(
+      units.some(u => u.module === routeModuleOf('/api/uploads/pdf')),
+      'the static op mints a unit',
+    )
+    const hyp = units.filter(u => isHypothesisUnitModule(u.module)).map(u => u.module)
+    const authAt = hyp.indexOf('hyp/authentication/api/uploads/pdf')
+    const ormAt = hyp.flatMap((m, i) => (m.startsWith('hyp/orm_tenant_scope/') ? [i] : []))
+    assert.ok(authAt >= 0 && ormAt.length === 51, hyp.join(','))
+    // Rarest-family-first: the single CWE-306 unit runs in the first wave, before every bulk ORM unit.
+    assert.ok(authAt < ormAt[0]!, 'the CWE-306 unit precedes every bulk ORM unit')
+    const kinds = index.surface.sinkHypotheses.map(h => h.kind)
+    assert.ok(kinds.indexOf('missing_authentication') < kinds.indexOf('unscoped_orm_access'))
+    // White-box planning off (a seed-only ablation omits `hypotheses`): source-derived signals mint nothing.
+    const seedOnly = planSwarmWorkUnits([ORIGIN], ROUTES, signals)
+    assert.ok(
+      !seedOnly.some(u => u.module === routeModuleOf('/api/uploads/pdf')),
+      'no white-box unit leaks',
+    )
   })
 
   it('preserves >4,000-char briefings (300 ops) without a one-page truncation', () => {

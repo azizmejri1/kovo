@@ -91,13 +91,18 @@ const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string
  * kernel settles it only from ONE script that records the anonymous sibling auth guard AND the control/probe pair.
  */
 export const MISSING_AUTH_PROVE_RECIPE =
-  "missing_authentication (CWE-306) settles only via verify_finding({script}) (omit oracle; exchangeIds / scriptRunId / reproducer cannot settle it): " +
+  "missing_authentication (CWE-306) settles only via verify_finding({script}) (omit oracle; cited exchanges, sandbox runs or reproducers cannot settle it): " +
   "export default async function (ctx) { const guard = await ctx.http.get('/api/<ns>/<guarded>/<id>'); " +
   "await ctx.prove.isolation({ vulnClass: 'missing_authentication', route: '/api/<ns>/<create>', method: 'POST', " +
   "controlPersona: '<user>', probePersona: null, controlOptions: { body, headers }, probeOptions: { body, headers } }) }. " +
   'Wire rules: the anonymous guard must return 401/403 on a same-verb sibling or a deeper sub-route of the same namespace ' +
   '(never under the probed route) inside the SAME script; send the identical body on both arms; no query string, ' +
-  'tokens or custom headers on the probe; multipart bodies go as a raw string with the content-type boundary header.'
+  'tokens or custom headers on the probe; expectControlDenied: false (the authenticated control must succeed). ' +
+  "multipart/form-data: body is ONE raw string '--B\\r\\nContent-Disposition: form-data; name=\"<field>\"; " +
+  'filename="probe.<ext>"\\r\\nContent-Type: <part mime>\\r\\n\\r\\n<minimal valid file bytes, e.g. a tiny ' +
+  "%PDF-1.4 ... %%EOF document>\\r\\n--B--\\r\\n' with headers { 'content-type': 'multipart/form-data; boundary=B' }. " +
+  "When CSRF middleware applies send the same-origin Origin header (headers { origin: '<origin:0>' }, the target origin; " +
+  'a transport header) on BOTH arms.'
 /** Concise 6-line Mode D guide (rendered inside `VERIFY_FINDING_PROMPT_RULE`): when to hand choreography to the host. */
 export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   '- Mode D universal proofs: verify_finding({"script":"export default async function (ctx) { await ctx.prove.<method>({...}) }"}) (oracle optional); the host runs every arm, the kernel settles 2x and persists the finding, so never self-report a verdict.\n' +
