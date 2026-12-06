@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { HostFactLog, isReservedEvidenceRole } from '../../host-fact-log.ts'
+import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import {
   asRecord,
   describeMissingEvidence,
@@ -47,12 +48,115 @@ function renderStringLeaves(value: unknown, render: (tpl: string) => string): un
   return value
 }
 
+/** Extract an explicitly supplied persona field using the same key precedence as `normalizeArmTarget`. */
+function rawExplicitPersonaOf(spec: Record<string, unknown> | null): unknown {
+  if (!spec) return undefined
+  const nestedOpts = asRecord(spec.options)
+  const nestedTarget = asRecord(spec.target)
+  return (
+    nestedOpts?.persona ??
+    nestedOpts?.as_persona ??
+    nestedOpts?.as ??
+    spec.persona ??
+    spec.as_persona ??
+    spec.as ??
+    nestedTarget?.persona ??
+    nestedTarget?.as_persona ??
+    nestedTarget?.as
+  )
+}
+
+/** True when a pre-seeded persona (not a runtime-derived `cap:` handle) is privileged/elevated per `persona-privilege.ts`. */
+function isPrivilegedOobPersona(
+  handle: string,
+  roleLabel?: string | null,
+  privilege?: string | null,
+): boolean {
+  if (/^cap:/i.test(handle)) return false
+  return classifyPersonaPrivilege({
+    handle,
+    roleLabel: roleLabel ?? null,
+    privilege: privilege ?? null,
+  }).elevated
+}
+
+/** Fail-fast rejection for privileged/owner personas that `ProofReceipt` always rejects on non-AuthZ OOB entry hops. */
+function oobPrivilegedPersonaRejected(
+  persona: string,
+  opts: {
+    endpoint?: string | null
+    handle?: { exchangeId: string; token: string; url: string; dnsHost: string }
+    subscription?: { subscriptionId?: string; status?: string }
+    injection?: ProveHttpExchangeResult | null
+  } = {},
+): Record<string, unknown> {
+  const reason =
+    `ProofReceipt forbids privileged persona "${persona}" on non-AuthZ OOB entry hops ` +
+    `(owner/admin personas always fail attacker-origin verification). ` +
+    `Retry prove.oob using a non-owner member persona (e.g. "org_a_member" or "user") ` +
+    `or unauthenticated ("anon" / omit persona).`
+  const mintEntry = opts.handle
+    ? {
+        exchangeId: opts.handle.exchangeId,
+        role: 'oob_mint',
+        personaHandle: null,
+        method: 'MINT',
+        pathAndQuery: '/',
+        status: null,
+        durationMs: 0,
+      }
+    : null
+  return {
+    ok: false,
+    confirmed: false,
+    claims: [],
+    endpoint: opts.endpoint ?? opts.injection?.pathAndQuery ?? null,
+    token: opts.handle?.token ?? '',
+    url: opts.handle?.url ?? '',
+    dnsHost: opts.handle?.dnsHost ?? '',
+    hit: false,
+    stage: 'none',
+    promoted: false,
+    subscriptionId: opts.subscription?.subscriptionId ?? null,
+    exchanges: {
+      mint: opts.handle?.exchangeId ?? '',
+      injection: opts.injection?.exchangeId ?? null,
+      wait: null,
+    },
+    rejectedBy: 'oob_privileged_persona_forbidden',
+    missingEvidence: ['non_privileged_persona'],
+    reason,
+    transcriptSummary: [
+      ...(mintEntry ? [mintEntry] : []),
+      ...(opts.injection ? [proofEntry('oob_injection', opts.injection)] : []),
+    ],
+  }
+}
+
 export async function handleProveOob(
   host: ProveHandlerHost,
   args: Record<string, unknown>,
   nonce: string,
 ): Promise<unknown> {
   const phase = typeof args.phase === 'string' ? args.phase : 'full'
+  const injectRec = asRecord(args.inject)
+  const rawInjectPersona = rawExplicitPersonaOf(injectRec)
+  const rawExplicitPersona =
+    rawInjectPersona !== undefined ? rawInjectPersona : rawExplicitPersonaOf(args)
+  const explicitPersona = cleanPersona(rawExplicitPersona)
+  if (explicitPersona && isPrivilegedOobPersona(explicitPersona)) {
+    const rawTarget =
+      typeof args.inject === 'string'
+        ? args.inject
+        : typeof injectRec?.path === 'string'
+          ? injectRec.path
+          : typeof injectRec?.url === 'string'
+            ? injectRec.url
+            : typeof injectRec?.target === 'string'
+              ? injectRec.target
+              : null
+    return host.scrubRecord(oobPrivilegedPersonaRejected(explicitPersona, { endpoint: rawTarget }))
+  }
   const immediateMs = Number(args.immediateMs ?? args.immediate_ms ?? 3_000)
   const windowMsRaw = args.windowMs ?? args.window_ms
   const windowMs =
@@ -157,6 +261,25 @@ export async function handleProveOob(
       }
     } catch (error) {
       injectionError = error instanceof Error ? error.message : 'OOB injection failed.'
+    }
+  }
+
+  // Catch privileged personas supplied via function-form `inject(handle)` (phase === 'finish') or opaque handles
+  // whose grant roleLabel/privilege is elevated, only after confirming the handle belongs to this session.
+  if (injection && host.transcript.get(handle.exchangeId)) {
+    const txRec = host.transcript.get(injection.exchangeId)
+    const injPersona = cleanPersona(txRec?.request?.personaHandle ?? injection.personaHandle)
+    if (
+      injPersona &&
+      isPrivilegedOobPersona(
+        injPersona,
+        txRec?.request?.actorRoleLabel ?? null,
+        txRec?.request?.actorPrivilege ?? null,
+      )
+    ) {
+      return host.scrubRecord(
+        oobPrivilegedPersonaRejected(injPersona, { handle, subscription, injection }),
+      )
     }
   }
 
