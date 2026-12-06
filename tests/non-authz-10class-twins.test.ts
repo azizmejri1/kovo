@@ -402,7 +402,9 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
 
   it('ssrf: HMAC-bound HTTP callback + inert-carrier twin -> oob_custody', async () => {
     for (const fam of FAMILIES) {
-      const arm = async (role: 'live' | 'inert', id: string) => {
+      // minWatchMs mirrors the host collector contract: the inert control must be
+      // observed at least as long as the probe callback took to arrive (slow CI).
+      const arm = async (role: 'live' | 'inert', id: string, minWatchMs = 0) => {
         const issued = Date.now() - 1
         const token = `kovo-oob1.${issued}.${createHmac('sha256', OOB_KEY)
           .update(['kovo-oob1', RUN_ID, id, ORIGIN, String(issued)].join('\0'))
@@ -411,7 +413,7 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
         const startedAtMs = Date.now()
         await send('POST', `/${fam}/preview`, { json: { url: value } })
         const endedAtMs = Date.now()
-        await sleep(20)
+        await sleep(Math.max(20, startedAtMs + minWatchMs + 1 - Date.now()))
         const oobHits = (hits.get(token) ?? []).map(receivedAtMs => ({
           token,
           tokenRunId: RUN_ID,
@@ -434,7 +436,11 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
         }
       }
       const probe = await arm('live', `ex-ssrf-probe-${fam}`)
-      const inertControl = await arm('inert', `ex-ssrf-inert-${fam}`)
+      const probeLatencyMs = Math.max(
+        0,
+        ...probe.oobHits.map(h => h.receivedAtMs - probe.startedAtMs),
+      )
+      const inertControl = await arm('inert', `ex-ssrf-inert-${fam}`, probeLatencyMs)
       const o = dispatchNonAuthzCustody({
         family: 'oob_custody',
         input: { vulnClass: 'ssrf', runId: RUN_ID, hmacKey: OOB_KEY, probe, inertControl },
