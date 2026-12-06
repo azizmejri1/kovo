@@ -242,6 +242,95 @@ describe('sync-warm-farm.sh', () => {
   })
 })
 
+describe('sync-warm-farm.sh fast-forward-only guard', () => {
+  test('unrelated remote history -> NON_FAST_FORWARD, remote untouched; --force overwrites', t => {
+    const f = farm(t)
+    // Replace the remote with an unrelated history (the hermetic temp-repo leak scenario).
+    rmSync(f.remote, { recursive: true, force: true })
+    mkdirSync(f.remote, { recursive: true })
+    const rg = gitIn(f.remote)
+    rg('init', '-q', '-b', 'main')
+    commitFile(f.remote, 'farm-only.txt', 'precious\n')
+    const farmHead = rg('rev-parse', 'HEAD')
+    const r = f.sync('--host', 'kovo-worker-1')
+    assert.equal(r.status, 1, r.stdout + r.stderr)
+    assert.match(r.stdout, /^sync-warm-farm: NON_FAST_FORWARD host=kovo-worker-1 ref=main mode=full .*reason=non_fast_forward/m)
+    assert.equal(rg('rev-parse', 'HEAD'), farmHead, 'remote HEAD untouched')
+    assert.ok(existsSync(join(f.remote, 'farm-only.txt')), 'no reset --hard')
+    assert.equal(rg('for-each-ref', 'refs/kovo-warm-sync/'), '', 'staging ref cleaned up')
+    const forced = f.sync('--host', 'kovo-worker-1', '--force')
+    assert.equal(forced.status, 0, forced.stderr)
+    assert.match(forced.stdout, /SYNCED host=kovo-worker-1 ref=main mode=full/)
+    assert.equal(rg('rev-parse', 'HEAD'), f.git('rev-parse', 'HEAD'))
+  })
+
+  test('diverged remote known locally -> NON_FAST_FORWARD before anything is sent (dry-run too)', t => {
+    const f = farm(t)
+    commitFile(f.remote, 'remote-only.txt', 'r\n')
+    f.git('fetch', '-q', f.remote, 'main')
+    commitFile(f.local, 'local-only.txt', 'l\n')
+    const remoteHead = f.remoteGit('rev-parse', 'HEAD')
+    for (const extra of [[], ['--dry-run']]) {
+      const r = f.sync('--host', 'h', ...extra)
+      assert.equal(r.status, 1, r.stdout + r.stderr)
+      assert.match(r.stdout, /^sync-warm-farm: NON_FAST_FORWARD host=h ref=main .*reason=non_fast_forward/m)
+      assert.equal(f.remoteGit('rev-parse', 'HEAD'), remoteHead)
+    }
+    assert.ok(!existsSync(f.scratch) || readdirSync(f.scratch).length === 0, 'no bundle built')
+  })
+})
+
+describe('merge hook env opt-ins are scrubbed before any gate subprocess', () => {
+  test('consumeMergeHookEnv reads then deletes both keys', () => {
+    const env: NodeJS.ProcessEnv = { KOVO_MERGE_AUTO_PUSH: '1', KOVO_MERGE_AUTO_SYNC_FARM: '1', KEEP: 'x' }
+    assert.deepEqual(mb.consumeMergeHookEnv(env), { push: true, syncWarmFarm: true })
+    assert.deepEqual(env, { KEEP: 'x' })
+    assert.deepEqual(mb.MERGE_HOOK_ENV_KEYS, ['KOVO_MERGE_AUTO_PUSH', 'KOVO_MERGE_AUTO_SYNC_FARM'])
+  })
+
+  test('runMergeBatch: the default gate child env never carries the opt-ins', async t => {
+    const repo = tempDir(t, 'kovo-accel-mb-env-')
+    const stateDir = tempDir(t, 'kovo-accel-mb-env-state-')
+    const dump = join(stateDir, 'gate-env.txt')
+    const git = gitIn(repo)
+    git('init', '-q', '-b', 'main')
+    commitFile(repo, 'base.txt', 'base\n')
+    git('checkout', '-q', '-b', 'b1')
+    commitFile(repo, 'b1.txt', '1\n')
+    git('checkout', '-q', 'main')
+    const saved = Object.fromEntries(
+      [...mb.MERGE_HOOK_ENV_KEYS, 'KOVO_MERGE_BATCH_GATE_CMD'].map((k: string) => [k, process.env[k]]),
+    )
+    t.after(() => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    })
+    process.env.KOVO_MERGE_AUTO_PUSH = '1'
+    process.env.KOVO_MERGE_AUTO_SYNC_FARM = '1'
+    process.env.KOVO_MERGE_BATCH_GATE_CMD = `env > '${dump}'`
+    const hooks: string[] = []
+    const s = await mb.runMergeBatch(
+      { repo, branches: ['b1'], base: 'main', remoteGate: 'off', stateDir, opusReview: false },
+      {
+        kernelReview: () => ({ ok: true }),
+        skipSync: true,
+        runHook: (cmd: string) => {
+          hooks.push(cmd)
+          return { status: 0 }
+        },
+      },
+    )
+    assert.deepEqual(s.merged, ['b1'])
+    assert.deepEqual(s.hooks, { push: 'ok', sync: 'ok' }, 'opt-ins still honored by the parent')
+    const childEnv = spawnSync('cat', [dump], { encoding: 'utf8' }).stdout
+    assert.match(childEnv, /^KOVO_MERGE_BATCH_GATE_CMD=/m, 'gate really ran')
+    assert.doesNotMatch(childEnv, /^KOVO_MERGE_AUTO_(PUSH|SYNC_FARM)=/m)
+    assert.equal(process.env.KOVO_MERGE_AUTO_SYNC_FARM, undefined)
+  })
+})
+
 describe('merge-batch.mjs post-landing hooks', () => {
   test('parseArgs: --push and --sync-warm-farm', () => {
     const o = mb.parseArgs(['b1', '--push', '--sync-warm-farm'])
@@ -407,6 +496,20 @@ describe('merge-stream.sh --push / --sync-warm-farm', () => {
     assert.equal(r.status, 0, r.stderr)
     assert.match(r.stdout, /push=ok, sync=ok/)
     assert.equal(s.originGit('rev-parse', 'main'), s.git('rev-parse', 'feat/x'))
+  })
+
+  test('gate subprocess never inherits KOVO_MERGE_AUTO_PUSH / KOVO_MERGE_AUTO_SYNC_FARM', t => {
+    const s = setup(t)
+    const dump = join(tempDir(t, 'kovo-accel-ms-env-'), 'gate-env.txt')
+    const r = s.run(['feat/x', '--gate-cmd', `env > '${dump}'`], {
+      KOVO_MERGE_AUTO_PUSH: '1',
+      KOVO_MERGE_AUTO_SYNC_FARM: '1',
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /push=ok, sync=ok/, 'opt-ins still honored by merge-stream itself')
+    const childEnv = spawnSync('cat', [dump], { encoding: 'utf8' }).stdout
+    assert.match(childEnv, /^FAKE_SYNC_LOG=/m, 'gate really ran')
+    assert.doesNotMatch(childEnv, /^KOVO_MERGE_AUTO_(PUSH|SYNC_FARM)=/m)
   })
 
   test('failed gate and --dry-run never push or sync', t => {

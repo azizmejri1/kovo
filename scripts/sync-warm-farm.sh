@@ -8,22 +8,25 @@
 #   2. remote HEAD == local <ref>                     -> ALREADY_SYNCED (exit 0, 0 bytes).
 #      remote HEAD is an ancestor of local <ref>      -> incremental bundle `<remoteSha>..<ref>` (~KBs).
 #      local <ref> is an ancestor of remote HEAD      -> REMOTE_AHEAD (never rewinds; exit 1).
-#      remote HEAD unknown locally / diverged / unborn -> full bundle of <ref>.
+#      remote HEAD known locally but diverged        -> NON_FAST_FORWARD (exit 1, nothing sent).
+#      remote HEAD unknown locally / unborn            -> full bundle of <ref>.
 #   3. The bundle streams over ssh stdin into `<git-dir>/kovo-warm-sync.<pid>.bundle` on the remote,
 #      is verified, fetched into refs/kovo-warm-sync/<ref>, then the remote HEAD is CAS-checked against
-#      the SHA read in step 1 (a concurrent remote move fails closed) before `git reset --hard <sha>`
-#      (bare repos: `git update-ref HEAD <new> <old>`).
+#      the SHA read in step 1 (a concurrent remote move fails closed) and FAST-FORWARD-ONLY checked
+#      (remote HEAD unborn, or `git merge-base --is-ancestor <remoteHead> <sha>` on the remote) before
+#      `git reset --hard <sha>` (bare repos: `git update-ref HEAD <new> <old>`). Unrelated/diverged
+#      remote history fails closed with NON_FAST_FORWARD (no reset) unless --force is passed.
 #
 # Bundles carry committed history only: no untracked files, no working-tree state, no secrets. Local
 # scratch lives under ${KOVO_TMPDIR:-~/.cache/kovo/tmp} (never /tmp) and is removed on exit.
 #
 # Usage: bash scripts/sync-warm-farm.sh [--host kovo-worker-1] [--remote-repo ~/guardian-lab/repo]
-#                                       [--ref main] [--dry-run]
+#                                       [--ref main] [--dry-run] [--force]
 # Env:   KOVO_WARM_FARM_HOST (default host), KOVO_REMOTE_REPO_DIR (default remote repo),
 #        KOVO_SSH_BIN (ssh binary; tests inject a local shim), KOVO_SSH_CONNECT_TIMEOUT (default 5)
 # Output: one `sync-warm-farm: <STATUS> key=value...` line on stdout.
-#         STATUS = ALREADY_SYNCED | SYNCED | PLAN | REMOTE_AHEAD | UNREACHABLE | FAILED
-# Exit:  0 synced / already synced / dry-run plan, 1 sync failure or REMOTE_AHEAD, 2 usage,
+#         STATUS = ALREADY_SYNCED | SYNCED | PLAN | REMOTE_AHEAD | NON_FAST_FORWARD | UNREACHABLE | FAILED
+# Exit:  0 synced / already synced / dry-run plan, 1 sync failure / REMOTE_AHEAD / NON_FAST_FORWARD, 2 usage,
 #        75 host unreachable (ssh exit 255; callers treat it as a non-fatal warning).
 set -euo pipefail
 
@@ -31,6 +34,7 @@ HOST="${KOVO_WARM_FARM_HOST:-kovo-worker-1}"
 REMOTE_REPO="${KOVO_REMOTE_REPO_DIR:-~/guardian-lab/repo}"
 REF="main"
 DRY_RUN=0
+FORCE=0  # --force: allow overwriting unrelated/diverged remote history (never REMOTE_AHEAD rewinds)
 SSH_BIN="${KOVO_SSH_BIN:-ssh}"
 CONNECT_TIMEOUT="${KOVO_SSH_CONNECT_TIMEOUT:-5}"
 UNREACHABLE_EXIT=75
@@ -48,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --ref) REF="${2:-}"; [[ $# -ge 2 ]] || die_usage "--ref requires a value"; shift 2 ;;
     --ref=*) REF="${1#--ref=}"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die_usage "unknown argument: $1" ;;
   esac
@@ -100,6 +105,9 @@ if [[ "$REMOTE_SHA" != "-" ]] && git cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev
   elif git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA"; then
     emit "REMOTE_AHEAD host=${HOST} ref=${REF} local=${LOCAL_SHA:0:12} remote=${REMOTE_SHA:0:12} (never rewinds)"
     exit 1
+  elif (( FORCE == 0 )); then
+    emit "NON_FAST_FORWARD host=${HOST} ref=${REF} local=${LOCAL_SHA:0:12} remote=${REMOTE_SHA:0:12} reason=non_fast_forward (diverged; pass --force to overwrite)"
+    exit 1
   fi
 fi
 REMOTE_SHORT="$([[ "$REMOTE_SHA" == "-" ]] && echo none || echo "${REMOTE_SHA:0:12}")"
@@ -131,6 +139,13 @@ BYTES="$(wc -c <"$BUNDLE" | tr -d ' ')"
 
 OLD="$([[ "$REMOTE_SHA" == "-" ]] && echo "" || echo "$REMOTE_SHA")"
 SYNC_REF="refs/kovo-warm-sync/${REF}"
+# Fast-forward-only guard (runs remotely, after the fetch so unknown-locally remote heads are checkable):
+# remote HEAD must be unborn or an ancestor of the bundle tip, else exit 5 with zero reset.
+FF_GUARD=''
+if (( FORCE == 0 )); then
+  FF_GUARD='[ -z "$cur" ] || git merge-base --is-ancestor "$cur" '"'${LOCAL_SHA}'"' || '\
+'{ git update-ref -d '"'${SYNC_REF}'"' || true; echo non_fast_forward >&2; exit 5; }; '
+fi
 if [[ "$REMOTE_BARE" == "true" ]]; then
   APPLY="git update-ref HEAD '${LOCAL_SHA}'${OLD:+ '${OLD}'}"
 else
@@ -143,13 +158,17 @@ REMOTE_SCRIPT='set -e; cd '"${REMOTE_CD}"'; b="$(git rev-parse --absolute-git-di
 'cur="$(git rev-parse --verify --quiet "HEAD^{commit}" || true)"; '\
 '[ "$cur" = '"'${OLD}'"' ] || { echo "remote_moved:$cur" >&2; exit 3; }; '\
 '[ "$(git rev-parse '"'${SYNC_REF}'"')" = '"'${LOCAL_SHA}'"' ] || { echo bundle_tip_mismatch >&2; exit 4; }; '\
-"${APPLY}"
+"${FF_GUARD}${APPLY}"
 
 apply_rc=0
 remote "$REMOTE_SCRIPT" <"$BUNDLE" >/dev/null 2>"${WORK}/remote.err" || apply_rc=$?
 if (( apply_rc == 255 )); then
   emit "UNREACHABLE host=${HOST} reason=ssh-exit-255-during-apply mode=${MODE}"
   exit "$UNREACHABLE_EXIT"
+fi
+if (( apply_rc == 5 )); then
+  emit "NON_FAST_FORWARD host=${HOST} ref=${REF} mode=${MODE} remote=${REMOTE_SHORT} local=${LOCAL_SHA:0:12} reason=non_fast_forward (unrelated remote history; pass --force to overwrite)"
+  exit 1
 fi
 if (( apply_rc != 0 )); then
   reason="$(tail -n1 "${WORK}/remote.err" 2>/dev/null | tr -c 'A-Za-z0-9._:/-' '_' | cut -c1-120)"

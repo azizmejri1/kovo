@@ -180,6 +180,8 @@ AUTO_PUSH="${KOVO_MERGE_AUTO_PUSH:-0}"
 [[ "$AUTO_PUSH" == "1" ]] || AUTO_PUSH=0
 AUTO_SYNC_FARM="${KOVO_MERGE_AUTO_SYNC_FARM:-0}"
 [[ "$AUTO_SYNC_FARM" == "1" ]] || AUTO_SYNC_FARM=0
+# Consumed: never let the gate, child tests, or hermetic temp-repo merge-streams inherit the opt-ins.
+unset KOVO_MERGE_AUTO_PUSH KOVO_MERGE_AUTO_SYNC_FARM
 HOOK_NOTES=""  # post_landing_hooks outcomes (` push=ok sync=offline`), appended to the PASS status line
 
 while [[ $# -gt 0 ]]; do

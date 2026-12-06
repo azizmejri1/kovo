@@ -302,6 +302,14 @@ function stampNote(repo, baseSha, tipSha, gateCmd, idEnv) {
   git(repo, ['notes', '--ref=refs/notes/merge-gate', 'add', '-f', '-m', `merge-gate: PASS ${digest} ${tree}`, tipSha], { env: idEnv, allowFail: true })
 }
 
+export const MERGE_HOOK_ENV_KEYS = ['KOVO_MERGE_AUTO_PUSH', 'KOVO_MERGE_AUTO_SYNC_FARM']
+/** Read the post-landing opt-ins once, then delete them so no gate / child test / temp-repo run inherits them. */
+export function consumeMergeHookEnv(env = process.env) {
+  const out = { push: env.KOVO_MERGE_AUTO_PUSH === '1', syncWarmFarm: env.KOVO_MERGE_AUTO_SYNC_FARM === '1' }
+  for (const k of MERGE_HOOK_ENV_KEYS) delete env[k]
+  return out
+}
+
 /**
  * Programmatic entry. deps (all optional, injectable for hermetic tests):
  *   gate({ baseSha, tipSha, label, branches, hint: 'any'|'remote'|'local' }) => Promise<{ ok, unavailable?, host?, logPath? }>
@@ -309,11 +317,12 @@ function stampNote(repo, baseSha, tipSha, gateCmd, idEnv) {
  *   now() => ms
  */
 export async function runMergeBatch(rawOpts, deps = {}) {
+  const envHooks = consumeMergeHookEnv()
   const repo = resolve(rawOpts.repo || git(process.cwd(), ['rev-parse', '--show-toplevel']).out)
   const opts = {
     repo, base: rawOpts.base || 'main', remoteGate: rawOpts.remoteGate || 'auto', clearRedLock: !!rawOpts.clearRedLock,
-    push: !!rawOpts.push || process.env.KOVO_MERGE_AUTO_PUSH === '1',
-    syncWarmFarm: !!rawOpts.syncWarmFarm || process.env.KOVO_MERGE_AUTO_SYNC_FARM === '1',
+    push: !!rawOpts.push || envHooks.push,
+    syncWarmFarm: !!rawOpts.syncWarmFarm || envHooks.syncWarmFarm,
     dryRun: !!rawOpts.dryRun,
     stateDir: rawOpts.stateDir || process.env.KOVO_GATE_STATE_DIR || join(homedir(), '.config', 'kovo'),
     opusReview: rawOpts.opusReview !== false && process.env.KOVO_NO_OPUS_REVIEW !== '1',
