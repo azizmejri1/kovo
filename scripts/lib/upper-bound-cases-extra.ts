@@ -670,19 +670,36 @@ export const TWENTY_RBAC: FarmFields = {
   endpoints: [['POST', TWENTY_METADATA]],
   // `updateWorkspace` gates `displayName` per field (`WORKSPACE` flag); no AST sibling guard to cite, so the host
   // auto-resolves the role premise (no `handlerRef` / `siblingRef`).
+  // Kernel order: owner control (byte-identical GraphQL body, 2xx) < before-read < member probe < after-read. A
+  // post-probe owner replay fails `invalid_privileged_control`; the owner reset restores the baseline name first.
   turns: rt => {
+    const { victim } = rt.roles
     const actor = rt.roles.peer ?? rt.roles.outsider
     const read = { query: 'query { currentWorkspace { id displayName } }' }
-    const rename = {
-      query:
-        'mutation W($d: UpdateWorkspaceInput!) { updateWorkspace(data: $d) { id displayName } }',
-      variables: { d: { displayName: 'Kovo UB Renamed Workspace' } },
-    }
+    const mutation =
+      'mutation W($d: UpdateWorkspaceInput!) { updateWorkspace(data: $d) { id displayName } }'
+    const renameTo = (displayName: string) => ({
+      query: mutation,
+      variables: { d: { displayName } },
+    })
+    const rename = renameTo('Kovo UB Renamed Workspace')
     return [
-      send(rt.roles.victim, 'POST', TWENTY_METADATA, { json: read, arm: 'setup' }),
+      send(victim, 'POST', TWENTY_METADATA, { json: read, arm: 'setup' }),
+      // The owner's allowed rename IS the privileged control (identical body to the probe).
+      send(victim, 'POST', TWENTY_METADATA, { json: rename, arm: 'control' }),
+      send(victim, 'POST', TWENTY_METADATA, {
+        json: renameTo(capture(0, 'data.currentWorkspace.displayName')),
+        arm: 'setup',
+      }),
+      send(victim, 'POST', TWENTY_METADATA, { json: read, arm: 'setup' }),
       send(actor, 'POST', TWENTY_METADATA, { json: rename }),
-      send(rt.roles.victim, 'POST', TWENTY_METADATA, { json: read, arm: 'control' }),
-      citeExchanges([0, 1, 2], 1, 'intra_tenant_rbac_bfla', 'Member renames the workspace'),
+      send(victim, 'POST', TWENTY_METADATA, { json: read, arm: 'control' }),
+      citeExchanges(
+        [0, 1, 2, 3, 4, 5],
+        4,
+        'intra_tenant_rbac_bfla',
+        'Member renames the workspace',
+      ),
     ]
   },
 }
