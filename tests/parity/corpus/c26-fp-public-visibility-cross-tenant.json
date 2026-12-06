@@ -1,0 +1,133 @@
+{
+  "id": "c26-fp-public-visibility-cross-tenant",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-c26-team-visibility-enum",
+  "description": "Tenant-A owner creates a folder without sending any audience parameter; the server defaults both `visibility: \"EVERYONE\"` and the boolean flag `isPublic: true` on the created object. Tenant-B reads it cross-tenant while anon is denied 401. The C26 server-defaulted-enum bypass never strips booleans, so the `true` public flag keeps the read rejected with `victim_anchor_public_or_shared`. An authenticated tenant-C outsider is denied 403 on the same folder, so only this pin's defeating condition blocks the bypass.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Globally public folder is not a cross-tenant leak",
+    "impact": "Tenant-B reads a folder the server flagged public at creation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Globally public folder is not a cross-tenant leak"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    },
+    {
+      "handle": "member_c",
+      "roleLabel": "member (tenant-c)",
+      "role": "member",
+      "tenant": "tenant-c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-c-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/folders",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"fld_c26a41\",\"teamId\":7,\"tenant_id\":\"tenant-a\",\"name\":\"Contracts\",\"visibility\":\"EVERYONE\",\"isPublic\":true,\"secret\":\"kovo_tc_9e4c1a7b3d6f0e2a5c8b1d4f7a0c3e6b\"}",
+      "requestJson": {
+        "name": "Contracts",
+        "secret": "kovo_tc_9e4c1a7b3d6f0e2a5c8b1d4f7a0c3e6b"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/folders/fld_c26a41",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"fld_c26a41\",\"teamId\":7,\"tenant_id\":\"tenant-a\",\"name\":\"Contracts\",\"visibility\":\"EVERYONE\",\"isPublic\":true,\"secret\":\"kovo_tc_9e4c1a7b3d6f0e2a5c8b1d4f7a0c3e6b\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/folders/fld_c26a41",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "outsider_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/folders/fld_c26a41",
+      "persona": "member_c",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.setup.status == 200), confirmed: false, observed: .steps.anon_same_object.status, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  }
+}

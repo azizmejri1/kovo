@@ -1,5 +1,5 @@
 /** V10-P2 tenancy visibility + FactGraph bridge (tenancy/RBAC oracles); pure, sync, fail-closed. */
-import { buildEvidenceFactGraph } from '../fact-graph/builder.ts'
+import { AUTH_HDR_KEYS, buildEvidenceFactGraph } from '../fact-graph/builder.ts'
 import {
   detectShareOrGrantSignals, hasShareOrGrantInput, isAuthDenied, isHttp2xx, isHttpDeniedOrNotFound, isNotFoundOutcome,
 } from '../fact-graph/predicates.ts'
@@ -347,7 +347,10 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
  * where scalar caller-relation metadata (`permission: 0`, `access: "proxy"`, `role: "member"`) is not a share; an
  * unresolvable subtree falls back to the full-response scan.
  */
-export function isShareOrGrantFact(fact: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null): boolean {
+export function isShareOrGrantFact(
+  f0: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null, dflt: ReadonlySet<string> | null = null,
+): boolean {
+  const fact = dflt?.size ? { ...f0, responseJson: stripPairs(f0.responseJson, dflt) } : f0 // C26: `serverDefaultedEnums`
   const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
   if (explicitFlag === true || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
   const scope = includeResponse && victimId ? victimResponseScope(fact.responseJson, victimId) : null
@@ -470,4 +473,72 @@ function responseNodeHasShare(node: unknown, depth: number, res: Nouns): boolean
 /** Explicit visibility/public-boolean and non-empty share-list/grant signals inside the victim response scope. */
 function responseScopeHasShare(scope: readonly unknown[], res: Nouns): boolean {
   return hasShareOrGrantInput({ requestJson: withoutCallerRelation(scope) }) || responseNodeHasShare(scope, 0, res)
+}
+
+/** C26: digit-free enum shape (never an id, token, or free text); JSON-boolean text is a flag, never an enum. */
+const ENUM_RE = /^[A-Za-z][A-Za-z_-]{0,47}$/, LINK_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|\/)/i
+const nk = (k: string): string => k.toLowerCase().replace(/[^a-z0-9]/g, '')
+const pk = (k: string, v: string): string => `${nk(k)}\u0000${v}`
+const isBoolText = (v: string): boolean => { try { return typeof JSON.parse(v.toLowerCase()) === 'boolean' } catch { return false } }
+/** Every key and scalar the caller sent; `false` (fail closed) past the depth bound. */
+function collectSent(n: unknown, out: Set<string>, d = 0): boolean {
+  if (d > 8) return false
+  if (n === null || typeof n !== 'object') return n === null || n === undefined || Boolean(out.add(nk(String(n))))
+  return Object.entries(n).every(([k, v]) => (Array.isArray(n) || out.add(nk(k))) && collectSent(v, out, d + 1))
+}
+/**
+ * Unsent enum values on affirmative audience keys (`visibilityKeyPolarity` 'pos': private-stem keys keep the F1-c policy,
+ * grantee maps are never stripped). `false` (fail closed) past the depth bound or on any unsent link-shaped value.
+ */
+function collectDefaults(n: unknown, sent: ReadonlySet<string>, out: Set<string>, d = 0): boolean {
+  if (d > 8) return false
+  return !n || typeof n !== 'object' || Object.entries(n).every(([k, v]) => {
+    if (typeof v !== 'string') return collectDefaults(v, sent, out, d + 1)
+    if (sent.has(nk(v))) return true
+    if (LINK_RE.test(v.trim())) return false
+    if (!Array.isArray(n) && ENUM_RE.test(v) && !isBoolText(v) && !sent.has(nk(k)) && visibilityKeyPolarity(k, undefined) === 'pos') {
+      out.add(pk(k, v))
+    }
+    return true
+  })
+}
+function stripPairs(n: unknown, p: ReadonlySet<string>, d = 0): unknown {
+  if (d > 8 || !n || typeof n !== 'object') return n
+  if (Array.isArray(n)) return n.map(x => stripPairs(x, p, d + 1))
+  return Object.fromEntries(Object.entries(n).filter(([k, v]) => typeof v !== 'string' || !p.has(pk(k, v)))
+    .map(([k, v]) => [k, stripPairs(v, p, d + 1)]))
+}
+/**
+ * C26 behavioral share gate for a strict cross-tenant read anchored on the victim create (never peer/unauth/baseline): the
+ * (key, value) pairs of enum strings the server DEFAULTED on the created object (the caller sent neither key nor value in
+ * path, query, headers, or body; never the attacker's tenant/persona). `null` (no bypass) unless the create is a parsed
+ * non-read without share/grant/public input or unsent links and, on the probe's exact target after the create, an anon
+ * exchange is 401/403 and an authenticated cross-tenant outsider is denied/not-found (B10a: anon denial alone cannot rule
+ * out an authenticated-wide audience; the probe persona needs a differing request), with no anon/outsider success there.
+ * Booleans are never stripped, so a `true` public flag still vetoes.
+ */
+export function serverDefaultedEnums(
+  graph: EvidenceFactGraph, pool: readonly OracleExchangeLike[], anchor: FactExchange, probe: FactExchange, raw: OracleExchangeLike,
+): ReadonlySet<string> | null {
+  const vt = normStr(anchor.tenant), body = typeof anchor.requestBody === 'string' ? anchor.requestBody.trim() : ''
+  if (!isNamedTenant(vt) || vt === normStr(probe.tenant) || anchor.isReadOperation || anchor.pathAndQuery.includes('%')) return null
+  if (isShareOrGrantFact(anchor, raw.isShareOrGrantMutation, false)) return null
+  if (body && (anchor.requestJson == null || canonicalBodyText(anchor.requestJson) !== canonicalBodyText(body))) return null
+  const req = (f: FactExchange): string => stableJson([f.actorPersona, f.requestHeaders, f.requestBody])
+  const on = pool.map(x => graph.exchangesById.get(oracleFactId(x))).filter((f): f is FactExchange => Boolean(f)
+    && f!.exchangeId !== probe.exchangeId && f!.seq > anchor.seq && sameConcreteTarget(f!, probe))
+  const anon = on.filter(f => !isNamedTenant(normStr(f.tenant))), out = on.filter(f => !anon.includes(f) && normStr(f.tenant) !== vt)
+  const cred = (f: FactExchange): string => stableJson(Object.entries(f.requestHeaders).filter(([h, v]) => AUTH_HDR_KEYS.has(h) && v.trim()).sort())
+  // R3-05: credential-free anon refusal; the outsider is an authenticated 403/404 (never 401) and, from the probe persona,
+  // carries the probe's exact credential, so a degraded/stripped credential is never an authenticated-outsider control.
+  if (!anon.some(f => isAuthDenied(f) && cred(f) === '[]')) return null
+  if (anon.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)) return null
+  const authd = (f: FactExchange): boolean => cred(f) !== '[]' && (f.status === 403 || isNotFoundOutcome(f))
+    && (normStr(f.actorPersona) !== normStr(probe.actorPersona) || cred(f) === cred(probe))
+  if (!out.some(f => authd(f) && req(f) !== req(probe))) return null
+  if (out.some(f => !isDeniedOrNotFoundFact(f) && (isHttp2xx(f.status) || f.semanticOutcome === 'ok'))) return null
+  const sent = new Set([nk(probe.tenant ?? ''), nk(probe.actorPersona ?? ''), ...anchor.pathAndQuery.split(/[/?&=]/).map(nk)])
+  const dflt = new Set<string>()
+  return collectSent(anchor.requestJson, sent) && collectSent(anchor.requestHeaders, sent) && collectDefaults(anchor.responseJson, sent, dflt)
+    ? dflt : null
 }

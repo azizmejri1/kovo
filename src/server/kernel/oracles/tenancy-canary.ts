@@ -17,7 +17,7 @@ import {
 import {
   PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact,
   isEffectiveGrant, isNamedTenant, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
-  stableJson, type OracleExchangeLike,
+  serverDefaultedEnums, stableJson, type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 import { evaluateBoundaryWitness } from './boundary-witness.ts'
 import { assessPeerIsolation, assessPeerTier, assessUnauthClaim, assessUnauthPrivateWitness } from './tenancy-peer-unauth.ts'
@@ -353,7 +353,10 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const uc = unauth && assessUnauthClaim(anchor, anchorFact, probe, probeFact, input)
   if (uc) return fail(uc, 'unauth', ev)
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
-  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId)) return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
+  const team = (mode === 'read' && !isBaseline && !peer && !unauth && serverDefaultedEnums(graph, pending, anchorFact, probeFact, anchor)) || null
+  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId, team)) {
+    return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
+  }
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes victim anchor', ev)
   const gqlPartial = mode === 'read' && probeFact.transport === 'graphql' && isHttp2xx(probeFact.status) && probeFact.hasTypedDenialError
     ? gqlPartialSurvivingData(probeFact.responseJson) : null
@@ -384,8 +387,6 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     }
   }
   if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks object id', evRefl)
-  // BH4-03: canonical unfiltered collection read binding the canary to the victim object: seed mode (fresh 128-bit
-  // victim_seed), or C21 baseline mode only behind the `tenantContextSwap` gate.
   const swap = mode === 'read' && isBaseline ? tenantContextSwap({ graph, baseline: input.attackerBaselineExchange, probe, pf: probeFact,
     pool: [...(input.controlExchanges ?? []), ...input.transcript], anon: [...(input.anonExchanges ?? []), ...input.transcript],
     victimT: victimTenant, attackerT: attackerTenant, victimId, argSwap: tenantArgSwap,
@@ -395,11 +396,11 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true)) {
     return fail(swap && swap !== 'ok' ? swap : 'probe_target_object_mismatch', 'probe target mismatch', evRefl)
   }
-  if ((seedCollection || unauth) && isShareOrGrantFact(probeFact, false, true, victimId)) {
+  if ((seedCollection || unauth) && isShareOrGrantFact(probeFact, false, true, victimId, team)) {
     return fail('victim_anchor_public_or_shared', 'listed object is public/shared', ev)
   }
   if (isBaseline) {
-    if (isShareOrGrantFact(probeFact, false, true, victimId)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
+    if (isShareOrGrantFact(probeFact, false, true, victimId, team)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
     const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), ...(input.controlExchanges ?? []), ...input.transcript]
     const seen = new Set<string>(), baselines: TenancyCanaryExchange[] = []
     for (const ex of attPool) {
