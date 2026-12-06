@@ -28,6 +28,7 @@ import {
 } from '../../verify-claims.ts'
 import {
   checkDifferentialArmParity,
+  normalizeBooleanStyleArg,
   preflightPrivilegedPersona,
   prepareBooleanCandidate,
   probeBooleanStyleLadder,
@@ -38,7 +39,6 @@ import {
   armPersonaOf,
   BOOLEAN_PLACEHOLDERS,
   differentialRoundStopDiagnostic,
-  parseExplicitBooleanStyle,
   privilegedPersonaAdvisory,
   type BooleanPairResolution,
   type DifferentialRoundStop,
@@ -209,7 +209,7 @@ export async function prepareBooleanPlan(
 ): Promise<
   { ok: true; plan: PreparedDifferentialPlan } | { ok: false; response: Record<string, unknown> }
 > {
-  const styleParse = parseExplicitBooleanStyle(args.booleanStyle ?? args.boolean_style)
+  const styleParse = normalizeBooleanStyleArg(args.booleanStyle ?? args.boolean_style)
   if (!styleParse.ok) {
     return {
       ok: false,

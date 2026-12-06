@@ -21,6 +21,10 @@ import {
   parseExplicitBooleanStyle,
   type BooleanPairResolution,
 } from '../src/server/verify/inline/differential-arg-shaping.ts'
+import {
+  BOOLEAN_STYLE_INVALID_HINT,
+  normalizeBooleanStyleArg,
+} from '../src/server/verify/inline/boolean-diff-style-ladder.ts'
 import { dispatchNonAuthzCustody } from '../src/server/verify/inline/non-authz-dispatch.ts'
 import {
   VERIFY_NONCE_HEADER,
@@ -378,13 +382,80 @@ describe('parseExplicitBooleanStyle strict validation', () => {
     assert.equal(out.rejectedBy, 'boolean_style_invalid')
     assert.deepEqual(out.missingEvidence, ['valid_boolean_style'])
     assert.deepEqual(out.claims, [])
-    assert.match(
-      String((out.stats as Record<string, unknown>).reason),
-      /numeric, single_quote, double_quote/,
-    )
+    const reason = String((out.stats as Record<string, unknown>).reason)
+    assert.match(reason, /Omit booleanStyle/)
+    assert.match(reason, /'numeric' \| 'single_quote' \| 'double_quote'/)
     assert.equal(requests, 0)
     assert.equal(stampedCount, 0)
     assert.equal(custody.confirmed, false)
+  })
+})
+
+describe('normalizeBooleanStyleArg LLM synonym folding', () => {
+  test('obvious synonyms fold to canonical styles', () => {
+    const cases: Array<[unknown, string | null]> = [
+      ['string', 'single_quote'],
+      [' String ', 'single_quote'],
+      ['single', 'single_quote'],
+      ['single-quote', 'single_quote'],
+      ['Single Quote', 'single_quote'],
+      ['double', 'double_quote'],
+      ['double-quote', 'double_quote'],
+      ['number', 'numeric'],
+      ['int', 'numeric'],
+      ['INTEGER', 'numeric'],
+      ['numeric', 'numeric'],
+      [undefined, null],
+      [null, null],
+    ]
+    for (const [raw, style] of cases) {
+      assert.deepEqual(normalizeBooleanStyleArg(raw), { ok: true, style }, String(raw))
+    }
+  })
+
+  test('unrecognized values and non-strings fail closed with the actionable hint', () => {
+    for (const raw of ['bogus', 'arbitrary', 'toString', 'constructor', '__proto__', 7, true, {}]) {
+      const parsed = normalizeBooleanStyleArg(raw)
+      assert.equal(parsed.ok, false, String(raw))
+      if (parsed.ok) continue
+      assert.ok(parsed.reason.includes(BOOLEAN_STYLE_INVALID_HINT), parsed.reason)
+      assert.match(parsed.reason, /Omit booleanStyle/)
+    }
+  })
+
+  test('prove.differential accepts booleanStyle "string" as single_quote (no boolean_style_invalid)', async () => {
+    const { out } = await runDiff('json_single_quoted', {
+      method: 'POST',
+      path: FILTER_ROUTE,
+      persona: 'org_a_member',
+      booleanBase: '10',
+      booleanStyle: 'string',
+      baseline: { json: filterBody('{{boolBase}}') },
+      control: { json: filterBody('{{boolTrue}}') },
+      variant: { json: filterBody('{{boolFalse}}') },
+    })
+    assert.notEqual(out.rejectedBy, 'boolean_style_invalid')
+    assert.equal((out.stats as Record<string, unknown>).rounds, 3)
+    assert.equal((out.kernelCustody as { confirmed?: boolean } | undefined)?.confirmed, true)
+  })
+
+  test('prove.differential rejects booleanStyle "arbitrary" with the omit hint and zero traffic', async () => {
+    const { out, requests } = await runDiff('json_single_quoted', {
+      method: 'POST',
+      path: FILTER_ROUTE,
+      persona: 'org_a_member',
+      booleanBase: '10',
+      booleanStyle: 'arbitrary',
+      baseline: { json: filterBody('{{boolBase}}') },
+      control: { json: filterBody('{{boolTrue}}') },
+      variant: { json: filterBody('{{boolFalse}}') },
+    })
+    assert.equal(out.confirmed, false)
+    assert.equal(out.rejectedBy, 'boolean_style_invalid')
+    assert.ok(
+      String((out.stats as Record<string, unknown>).reason).includes(BOOLEAN_STYLE_INVALID_HINT),
+    )
+    assert.equal(requests, 0)
   })
 })
 

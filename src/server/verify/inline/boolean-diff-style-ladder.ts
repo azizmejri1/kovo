@@ -21,12 +21,14 @@ import {
   booleanStyleLadderForEmbedding,
   isPrivilegedDifferentialPersona,
   locatePlaceholderLeaf,
+  parseExplicitBooleanStyle,
   privilegedPersonaRejectionResponse,
   unresolvedBooleanStyleVerdict,
   type BooleanPairCandidateEntry,
   type BooleanPairCandidateOutcome,
   type BooleanPairResolution,
   type DifferentialRoundStop,
+  type ExplicitBooleanStyleParse,
 } from './differential-arg-shaping.ts'
 import {
   custodyExchangeOf,
@@ -47,6 +49,47 @@ import {
   type ProveHandlerHost,
   type ProveHttpExchangeResult,
 } from './verify-prove-handlers-shared.ts'
+
+/** Common LLM synonyms for the canonical `booleanStyle` values (keys are separator-normalized). */
+const BOOLEAN_STYLE_SYNONYMS: Readonly<Record<string, BooleanPairStyle>> = {
+  string: 'single_quote',
+  single_quoted: 'single_quote',
+  singlequote: 'single_quote',
+  double_quoted: 'double_quote',
+  doublequote: 'double_quote',
+  number: 'numeric',
+  int: 'numeric',
+  integer: 'numeric',
+}
+
+export const BOOLEAN_STYLE_INVALID_HINT =
+  'Omit booleanStyle to let the host try single_quote -> double_quote -> numeric automatically, ' +
+  "or pass one of: 'numeric' | 'single_quote' | 'double_quote'."
+
+/**
+ * Single caller-facing `booleanStyle` / `boolean_style` normalizer: trims, lowercases, folds `-` / spaces
+ * to `_`, maps obvious synonyms (`string` -> `single_quote`, `number` -> `numeric`, ...) and then defers to
+ * the strict {@link parseExplicitBooleanStyle}. Unrecognized values and non-strings still fail closed, with
+ * the actionable {@link BOOLEAN_STYLE_INVALID_HINT} appended.
+ */
+export function normalizeBooleanStyleArg(raw: unknown): ExplicitBooleanStyleParse {
+  let candidate = raw
+  if (typeof raw === 'string') {
+    const folded = raw
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_')
+    candidate = Object.hasOwn(BOOLEAN_STYLE_SYNONYMS, folded)
+      ? BOOLEAN_STYLE_SYNONYMS[folded]
+      : folded
+  }
+  const parsed = parseExplicitBooleanStyle(candidate)
+  if (parsed.ok) return parsed
+  return {
+    ok: false,
+    reason: `Invalid booleanStyle (${typeof raw}). ${BOOLEAN_STYLE_INVALID_HINT}`,
+  }
+}
 
 export interface PreparedDifferentialPlan {
   readonly mode: 'boolean' | 'timing'
