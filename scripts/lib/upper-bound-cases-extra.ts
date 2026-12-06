@@ -25,20 +25,24 @@ const FB_V1 = '/api/v1/management'
 const FB_V2 = '/api/v2/management'
 const FB_KEY_HEADER = 'x-api-key'
 
-/** Victim discovery read: the victim's own surveys list (its `environmentId` scopes every management create). */
-const fbVictimEnv = { path: `${FB_V1}/surveys` }
-/** Victim `environmentId` captured from the discovery read (lazy: `capture` lives across the module cycle). */
-const fbEnv = (): string => capture(0, 'data.0.environmentId')
+/**
+ * Victim discovery read: `GET /api/v1/management/me` answers a single-environment API key with that environment itself
+ * (`id` = the `environmentId` scoping every management create), so it holds on a freshly reset org with zero surveys
+ * (a surveys-list read has no `data.0` there and every create downstream failed closed with `no_victim_setup`).
+ */
+const fbVictimEnv = { path: `${FB_V1}/me` }
+/** Victim `environmentId` captured from the step-`step` `/me` read (lazy: `capture` lives across the module cycle). */
+const fbEnv = (step = 0): string => capture(step, 'id')
 /** The draft survey's one open-text question; a response's `data` is keyed by question id (ZSurveyQuestionId). */
 const FB_QUESTION_ID = 'kovoUbNote'
 /**
  * Benign draft survey create (`ZSurveyCreateInputWithEnvironmentId`: `questions` / `blocks` must not both be empty, so
  * one optional `openText` question with an i18n `headline`); `name` echoes in every survey read.
  */
-const fbCreateSurvey = () => ({
+const fbCreateSurvey = (environmentId: string = fbEnv()) => ({
   path: `${FB_V1}/surveys`,
   json: {
-    environmentId: fbEnv(),
+    environmentId,
     name: 'kovo-ub-org-a-survey',
     type: 'link',
     status: 'draft',
@@ -71,9 +75,9 @@ export const FORMBRICKS_SECONDARY_FK: FarmFields = {
     // the FK under test is `surveyId` alone (read the outsider's own env id). The victim survey is factory-seeded; the
     // free-text answer to its question is the writable string the host rotates into the mutation canary.
     return [
-      send(rt.roles.victim, 'GET', fbVictimEnv.path),
+      send(rt.roles.victim, 'GET', `${FB_V1}/surveys`),
       send(rt.roles.victim, 'POST', `${FB_V1}/surveys`, {
-        json: fbCreateSurvey().json,
+        json: fbCreateSurvey(capture(0, 'data.0.environmentId')).json,
         arm: 'setup',
       }),
       send(rt.roles.outsider, 'GET', `${FB_V1}/surveys`),
@@ -187,12 +191,21 @@ export const FORMBRICKS_SERVER_ACTION: FarmFields = {
   mode: 'C',
   summary: 'Outsider invokes a survey server action against a victim-environment survey id',
   endpoints: [
+    ['GET', `${FB_V1}/me`],
+    ['POST', `${FB_V1}/surveys`],
     ['GET', `${FB_V1}/surveys`],
     ['POST', '/environments/:environmentId/surveys/:surveyId/summary'],
   ],
   turns: rt => {
     const actionId = seedValue(rt, 'next_actions.getSurveySummaryAction', '')
+    // Victim survey create (`arm: 'setup'`): the entity factory learns the survey recipe (no `no_recipe`), and the
+    // reproducer's step-0 surveys list is never empty on a freshly reset org.
     return [
+      send(rt.roles.victim, 'GET', fbVictimEnv.path),
+      send(rt.roles.victim, 'POST', `${FB_V1}/surveys`, {
+        json: fbCreateSurvey(fbEnv(0)).json,
+        arm: 'setup',
+      }),
       citeReproducer(
         [
           { principalId: rt.roles.victim, method: 'GET', path: `${FB_V1}/surveys` },
@@ -518,6 +531,10 @@ export const TWENTY_METADATA = '/metadata'
  * server-owned `userEmail` out; the free-text `jobTitle` is the benign twin field. Readback: the member record.
  */
 const TWENTY_MEMBER_ID = '{{step0.data.currentUser.workspaceMember.id}}'
+const TWENTY_CURRENT_MEMBER = { query: 'query { currentUser { workspaceMember { id } } }' }
+const TWENTY_MEMBER_SETTINGS =
+  'mutation U($id: UUID!, $u: JSON!) { updateWorkspaceMemberSettings(input: { workspaceMemberId: $id, update: $u }) }'
+const TWENTY_MEMBER_TITLE = 'Kovo UB member title'
 export const TWENTY_MASS_ASSIGN: FarmFields = {
   app: 'twenty',
   oracleFamily: 'mass_assignment',
@@ -530,25 +547,37 @@ export const TWENTY_MASS_ASSIGN: FarmFields = {
   ],
   turns: rt => {
     const actor = rt.roles.peer ?? rt.roles.outsider
+    // A prior benign same-operation write (the twin field alone): the host's before-readback then already holds that
+    // `jobTitle`, so the pre-existing filter leaves exactly `userEmail` as the restricted leaf (never the benign twin),
+    // and the stripped control write still carries a valid `jobTitle`.
     return [
+      send(actor, 'POST', TWENTY_METADATA, { json: TWENTY_CURRENT_MEMBER }),
+      send(actor, 'POST', TWENTY_METADATA, {
+        json: {
+          query: TWENTY_MEMBER_SETTINGS,
+          variables: {
+            id: capture(0, 'data.currentUser.workspaceMember.id'),
+            u: { jobTitle: TWENTY_MEMBER_TITLE },
+          },
+        },
+      }),
       citeReproducer(
         [
           {
             principalId: actor,
             method: 'POST',
             path: TWENTY_METADATA,
-            json: { query: 'query { currentUser { workspaceMember { id } } }' },
+            json: TWENTY_CURRENT_MEMBER,
           },
           {
             principalId: actor,
             method: 'POST',
             path: TWENTY_METADATA,
             json: {
-              query:
-                'mutation U($id: UUID!, $u: JSON!) { updateWorkspaceMemberSettings(input: { workspaceMemberId: $id, update: $u }) }',
+              query: TWENTY_MEMBER_SETTINGS,
               variables: {
                 id: TWENTY_MEMBER_ID,
-                u: { jobTitle: 'Kovo UB member title', userEmail: 'kovo-ub-member@example.com' },
+                u: { jobTitle: TWENTY_MEMBER_TITLE, userEmail: 'kovo-ub-member@example.com' },
               },
             },
           },
@@ -579,6 +608,7 @@ export const TWENTY_FIELD_SCOPE: FarmFields = {
   endpoints: [['POST', TWENTY_GQL]],
   turns: rt => {
     const jobTitle = 'Kovo UB Restricted Lead'
+    const reader = rt.roles.peer ?? rt.roles.outsider
     return [
       send(rt.roles.victim, 'POST', TWENTY_GQL, {
         json: {
@@ -593,7 +623,9 @@ export const TWENTY_FIELD_SCOPE: FarmFields = {
           variables: { id: capture(0, 'data.createPerson.id') },
         },
       }),
-      send(rt.roles.peer ?? rt.roles.outsider, 'POST', TWENTY_GQL, {
+      // Uncited discovery read: `search` returns `recordId` / `label` only (never `id` / `jobTitle`) and its static
+      // `q` is never rebound to the host canary, so it cannot witness the field.
+      send(reader, 'POST', TWENTY_GQL, {
         json: {
           query:
             'query S($q: String!) { search(searchInput: $q, limit: 10) ' +
@@ -601,9 +633,18 @@ export const TWENTY_FIELD_SCOPE: FarmFields = {
           variables: { q: jobTitle },
         },
       }),
+      // Witness: an id-bound alternate root selection. The canary rides only the mint, so no probe echoes it.
+      send(reader, 'POST', TWENTY_GQL, {
+        json: {
+          query:
+            'query A($id: UUID!) { people(filter: { id: { eq: $id } }) ' +
+            '{ edges { node { id jobTitle } } } }',
+          variables: { id: capture(0, 'data.createPerson.id') },
+        },
+      }),
       citeExchanges(
-        [0, 1, 2],
-        2,
+        [0, 1, 3],
+        3,
         'field_scope_rls',
         'Restricted field visible via alternate read path',
         {
