@@ -18,7 +18,7 @@
  * bounded, secret-free, server-first `buildPolicySourceIndex`. Truncation is reported, never silent.
  */
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
-import { enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
+import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { buildPolicySourceIndex } from './policy-source-walk.ts' // server-first walk: backend guards read before UI/tests
 import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
@@ -92,7 +92,7 @@ export const ROLE_RANK: readonly string[] = [
 ]
 /** Canonical tier ladder for the C21 lattice: ranks at or above `admin` are `tenant_admin_or_owner`. */
 export const ROLE_LADDER: RoleLadder = { roles: ROLE_RANK, adminRank: ROLE_RANK.indexOf('admin') }
-const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
+const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(ROLE_RANK.slice(0, ROLE_RANK.indexOf('billing') + 1)) // superadmin .. billing
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
 const roleOf = (token: string): string | undefined => {
@@ -378,18 +378,18 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   const trpcRouterAt = (i: number): string | undefined =>
     trpcRouters.filter(r => r.start < i && i <= r.end).sort((a, b) => b.start - a.start)[0]?.name
   const routerDir = lang === 'typescript' ? trpcRouterDirInfo(f.rel) : undefined
-  const units: Unit[] = [], covered = new Uint8Array(lines.length)
+  const units: Unit[] = [], covered = new Uint8Array(lines.length), astDecls = lang === 'typescript' ? jsDeclarations(lines) : []
   const inDecoArgs = lang === 'typescript' ? decoratorArgSpanLines(lines) : undefined
   for (let i = 0, lastEnd = -1; i < lines.length; i += 1) {
     if (i <= lastEnd || inDecoArgs?.[i]) continue // nested decorator properties (`authPrincipals: {`) are never handlers
-    const raw = lines[i] ?? '', c = classAt(i)
-    let name = enclosingSymbolAt([raw], 1, style).name
+    const raw = lines[i] ?? '', c = classAt(i), ast = /^\s*@/.test(raw) ? undefined : astDecls.find(d => d.line === i + 1)
+    let name = ast?.name ?? enclosingSymbolAt([raw], 1, style).name
     if (name === '(module)' && lang === 'typescript' && c) name = multiLineTsMethodName(lines, i) ?? '(module)'
     if (name === '(module)' || (lang === 'typescript' && /^\s*(?:if|for|while|switch|catch|return)\b/.test(raw))) continue
     const chainHead = lang === 'typescript' && !c && /^\s*\??\./.test(raw) ? chainDeclAt(lines, i) : undefined // `client.schema(..).action(..)`
     if (chainHead) name = chainHead.name
     const isTrpcProc = lang === 'typescript' && /\b\w*procedure\b/i.test(raw)
-    const end = isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace)
+    const end = Math.max(isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace), (ast?.endLine ?? 0) - 1)
     const deco = decoratorGroupStart(lines, chainHead?.line ?? i, c ? c.start : -1, 24, brace, (t, k) => {
       const decoAbove = lines.slice(Math.max(0, k - 11), k).some(x => /^\s*@/.test(x))
       const continuation = decoAbove && !/[;{}]$/.test(t) && enclosingSymbolAt([t], 1, style).name === '(module)'
@@ -697,7 +697,7 @@ export function extractPolicyModel(input: {
   const isTenantPriv = (u: Unit): boolean => !SELF_SERVICE_RE.test(u.name) && tenantPrivilegedAction(u.name, u.resource)
   const isPriv = (u: Unit): boolean => u.mutatesRole || isTenantPriv(u)
     || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
-  const isMutation = (u: Unit): boolean => u.mutatesRole || ['create', 'update', 'delete'].includes(verbOf(u.name))
+  const isMutation = (u: Unit): boolean => u.mutatesRole || (verbOf(u.name) !== 'read' && (u.isServerAction || verbOf(u.name) !== 'manage'))
     || Boolean(u.routeHint && (u.routeHint.includes('#gql:mutation:') || u.routeHint.startsWith('POST /api/trpc/') || u.routeHint.includes('#next-action:')))
   const pushPremise = (raw: ExtractedRolePremise): ExtractedRolePremise => { // C25: canonical OperationKey at extraction time
     const p = { ...raw, operationHint: canonicalRoleOperationKey(raw.operationHint) }

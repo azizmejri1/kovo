@@ -16,10 +16,12 @@
  *     write payload) reached only through object / array literals, never through a `data:` / `where:` / write key;
  *     or a positional array argument of the call itself;
  *   - the call is the condition of a negated `if (!call(..))` whose consequent is an authorization deny (a validation
- *     error is input checking), or its result is discarded
- *     (`await call(..);`) / passed to `.use(..)` AND every same-named in-repo definition carries a live deny signal
- *     (the helper throws / rejects; an unresolved helper never counts). Assigned, returned and property values are
- *     data, never a guard;
+ *     error is input checking), or its result is discarded (`await call(..);`) / passed to `.use(..)` / returned
+ *     (`return call(..)`, a concise arrow body `=> call(..)`) AND every same-named in-repo definition carries a live
+ *     deny signal (the helper throws / rejects; an unresolved helper never counts). A definition with no deny exit of
+ *     its own still denies when it discards / returns a call to a directly denying helper that forwards one of its own
+ *     parameters as the role set (`{ roles }`, `roles: allowed`): ONE hop, never transitive. A boolean predicate has no
+ *     deny exit, so returning it never guards. Assigned and property values are data, never a guard;
  *   - a role-keyed object inside an array has no sibling element without a role-set key (`access: [{ roles }, { team }]`
  *     is an OR of grant paths, so the roles alone restrict nobody).
  * Language grammar only, zero target-app identifiers; every scan is bounded by the enclosing statement / file.
@@ -68,6 +70,13 @@ const IDENT_CHAR_RE = /[\w$]/
 const NEG_IF_LEAD_RE = /(?:^|\belse)\s*\bif\s*(\()\s*!\s*\(?\s*(?:await\s+)?$/d
 const DISCARDED_LEAD_RE = /^\s*(?:await\s+)?$/
 const USE_ARG_LEAD_RE = /\.\s*use\s*\(\s*$/
+/** Returned call: explicit `return` or a concise arrow body (guards only through a denying callee). */
+const RETURNED_LEAD_RE = /(?:=>|\breturn)\s*(?:await\s+)?$/
+/** Callee identifier immediately followed by its argument list. */
+const CALL_SITE_RE = /([A-Za-z_$][\w$]*)\s*\(/g
+/** Role-set key bound to an identifier: `roles: allowed` (group 2) or shorthand `{ roles }` (group 1). */
+const ROLE_SET_KEY_IDENT_RE =
+  /\b(roles|[a-z]\w*Roles?)\s*(?::\s*([A-Za-z_$][\w$]*)\s*)?(?=[,}\]\n])/g
 /** Exit statement of a helper body: `throw`, promise `reject(..)`, or a 401 / 403 status response. */
 const DENY_EXIT_RE = /\bthrow\b|\breject\s*\(|\bstatus\s*[:(]\s*40[13]\b/
 
@@ -223,6 +232,37 @@ function negatedIfDenies(
   return deniesOnMatch('if ', `${cond}${tail}`, post) && tools.deniesAuthz(consequent)
 }
 
+/**
+ * True when unit `u` (live lines `ls`) discards / returns a call to a directly denying in-repo helper (`direct`) whose
+ * argument list binds a role-set key to one of `u`'s own parameters. Fail-closed: a unit whose first parameter list is
+ * not immediately followed by its body (`=>` / `{` / return type) has no resolvable parameters.
+ */
+function forwardsToDenier(
+  ls: readonly string[],
+  u: CallArgUnitLike,
+  direct: ReadonlyMap<string, boolean>,
+): boolean {
+  const mk = maskSource(ls.slice(u.start - 1, u.end).join('\n'))
+  const p0 = mk.indexOf('('),
+    p1 = p0 < 0 ? -1 : closeOf(mk, p0)
+  if (p1 < 0 || !/^\s*(?:=>|\{|:)/.test(mk.slice(p1 + 1))) return false
+  const params = new Set(mk.slice(p0 + 1, p1).match(/[A-Za-z_$][\w$]*/g) ?? [])
+  for (const m of mk.slice(p1 + 1).matchAll(CALL_SITE_RE)) {
+    const at = p1 + 1 + m.index,
+      open = at + m[0].length - 1
+    if (m[1] === u.name || direct.get(m[1]!) !== true) continue
+    const head = chainStart(mk, at),
+      lead = mk.slice(statementStart(mk, head), head)
+    if (!DISCARDED_LEAD_RE.test(lead) && !RETURNED_LEAD_RE.test(lead)) continue
+    const close = closeOf(mk, open)
+    if (close < 0) continue
+    for (const k of mk.slice(open + 1, close).matchAll(ROLE_SET_KEY_IDENT_RE)) {
+      if (params.has(k[2] ?? k[1]!)) return true
+    }
+  }
+  return false
+}
+
 /** Every token of a role-set literal is a privileged role. */
 function privilegedSet(list: string, tools: CallArgRoleTools): string[] {
   const tokens = list
@@ -267,6 +307,15 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
     if (list) list.push(u)
     else byFile.set(u.file, [u])
   }
+  // One bounded hop over the DIRECT deny map: a delegating wrapper denies when every same-named definition denies
+  // directly or forwards its own role-set parameter to a directly denying helper whose result it discards / returns.
+  const direct = new Map(denies),
+    hop = new Map<string, boolean>()
+  for (const u of units) {
+    if (direct.get(u.name) === true) continue
+    hop.set(u.name, (hop.get(u.name) ?? true) && forwardsToDenier(liveLines(u.file), u, direct))
+  }
+  for (const [name, d] of hop) if (d) denies.set(name, true)
   for (const f of files) {
     const owners = byFile.get(f.rel)
     if (!owners || !TS_EXT_RE.test(f.ext)) continue
@@ -304,7 +353,9 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
       const negIf = NEG_IF_LEAD_RE.exec(lead)
       const guarded = negIf
         ? negatedIfDenies(src, mk, lines, head - lead.length + negIf.indices![1]![0], tools)
-        : (DISCARDED_LEAD_RE.test(lead) || USE_ARG_LEAD_RE.test(lead)) &&
+        : (DISCARDED_LEAD_RE.test(lead) ||
+            USE_ARG_LEAD_RE.test(lead) ||
+            RETURNED_LEAD_RE.test(lead)) &&
           denies.get(call.callee) === true
       if (!guarded) continue
       const line = src.slice(0, a.at).split('\n').length

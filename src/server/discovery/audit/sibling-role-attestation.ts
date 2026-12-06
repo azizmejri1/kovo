@@ -29,7 +29,10 @@ import {
   type GuardLevelLead,
   type PolicyModel,
 } from './policy-model-extractor.ts'
-import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
+import {
+  canonicalRoleOperationKey,
+  type NextServerActionBinding,
+} from './policy-schema-premises.ts'
 
 /** Structural mirror of the kernel `IntraTenantRolePremise` members this attestation can emit. */
 export type AttestedRolePremise =
@@ -83,6 +86,8 @@ export interface SiblingAttestationOptions {
   readonly index?: RepoSourceIndex
   /** Prebuilt (memoized) policy model of the repo: skips extraction entirely (wins over `index`). */
   readonly model?: PolicyModel
+  /** Phase-0 live Server Actions bound onto `'use server'` handlers when the model is extracted here (no `model`). */
+  readonly runtimeServerActions?: readonly NextServerActionBinding[]
 }
 
 const no = (reason: SiblingAttestationRejectReason): SiblingRoleAttestation => ({
@@ -137,13 +142,21 @@ export interface VerifiedRolePremise {
  * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). A GraphQL
  * operation is identified by its method and `#gql:` opId alone: the extractor's transport path is the universal default,
  * never the deployed mount, so the opId binds on any GraphQL transport endpoint (a bare path never matches an opId).
+ * A Next.js Server Action is likewise identified by its `#next-action:` id on any page it is posted from (the Phase-0
+ * pairing page `/` or a concrete dynamic page), mirroring the live verifier's next-action probe binding.
  */
 const keyShape = (key: string): string =>
   key
     .replace(/\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|#|$)/g, '/:id')
-    .replace(/^(\S+ )\/[^\s#]*(?=#gql:)/, '$1')
+    .replace(/^(\S+ )\/[^\s#]*(?=#(?:gql|next-action):)/, '$1')
+    .replace(/#next-action:([\w-]+)$/, (_, id: string) => `#next-action:${id.toLowerCase()}`)
+/** Server Action id of a key / ref (`POST /p#next-action:<id>`, `/#next-action:<id>`, bare `next-action:<id>`). */
+const nextActionId = (s: string): string | undefined =>
+  /(?:^|#)next-action:([\w-]+)$/.exec(s.trim())?.[1]?.toLowerCase()
 const sameOperation = (hint: string, key: string): boolean =>
-  keyShape(canonicalRoleOperationKey(hint)) === keyShape(key) || sameTrpcProcedure(hint, key)
+  keyShape(canonicalRoleOperationKey(hint)) === keyShape(key) ||
+  sameTrpcProcedure(hint, key) ||
+  (nextActionId(hint) !== undefined && nextActionId(hint) === nextActionId(key))
 const floorOf = (roles: readonly string[]): string | undefined => rankRoles(privRoles(roles)).at(-1)
 /** Read operations never bind a sibling inference (speculative on a read), mirroring the kernel premise builder. */
 const READ_KEY_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
@@ -315,6 +328,18 @@ export function resolveVerifiedRolePremise(
   return resolvePremise(model, operationKey, true)
 }
 
+/** Route-shaped ref (`METHOD /path`, a `#gql:` / `#next-action:` operation id) that binds through `sameOperation`. */
+const OPERATION_REF_RE = /^[A-Za-z]+\s+\/|#(?:gql|next-action):/
+/** `path/to/file.ts#symbol` citation: the cited file path (group 1) and its exported symbol (group 2). */
+const FILE_SYMBOL_REF_RE = /^([^\s#]+\.\w+)#([A-Za-z_$][\w$]*)$/
+/** True when `ref` cites `file#symbol` for this handler's file (repo-relative suffix either way) and symbol. */
+function fileSymbolRef(ref: string, sym: string, file: string | undefined): boolean {
+  const m = FILE_SYMBOL_REF_RE.exec(ref.trim())
+  if (!m || !file || m[2]!.toLowerCase() !== sym.toLowerCase()) return false
+  const cited = m[1]!.replace(/^\.\//, '')
+  return file === cited || file.endsWith(`/${cited}`) || cited.endsWith(`/${file}`)
+}
+
 /**
  * Attest that `siblingRef` (symbol or route hint) enforces a stricter privileged role guard than `handlerRef` in the
  * same scope. Fail-closed: unknown refs, unprivileged siblings, cross-scope pairs and equally guarded handlers attest
@@ -327,24 +352,41 @@ export function attestSiblingRolePremise(
   opts: SiblingAttestationOptions = {},
 ): SiblingRoleAttestation {
   const model =
-    opts.model ?? extractPolicyModel({ repoRoot, ...(opts.index ? { index: opts.index } : {}) })
-  const is = (ref: string, sym: string, hint?: string): boolean =>
+    opts.model ??
+    extractPolicyModel({
+      repoRoot,
+      ...(opts.index ? { index: opts.index } : {}),
+      ...(opts.runtimeServerActions?.length
+        ? { runtimeServerActions: opts.runtimeServerActions }
+        : {}),
+    })
+  const is = (ref: string, sym: string, hint?: string, file?: string): boolean =>
     sym.toLowerCase() === ref.trim().toLowerCase() ||
     // A qualified (`Resolver.op`, `file.ts:op`) or opId-cited (`#gql:mutation:op`) ref names its bare symbol.
     ((hint === undefined || !ref.includes('#gql:')) &&
       sym.toLowerCase() === refSymbol(ref).toLowerCase()) ||
+    fileSymbolRef(ref, sym, file) ||
     hint === ref.trim() ||
     sameTrpcProcedure(hint, ref) ||
-    // A GraphQL op binds on its opId whatever transport mount it was cited on (`/metadata#gql:..` vs `/graphql#gql:..`).
+    // A GraphQL op / Server Action binds on its opId / action id whatever mount or page it was cited on
+    // (`/metadata#gql:..` vs `/graphql#gql:..`, `/#next-action:..` vs `/env/x/settings#next-action:..`).
     (hint !== undefined &&
-      ref.includes('#gql:') &&
+      OPERATION_REF_RE.test(ref.trim()) &&
       sameOperation(hint, canonicalRoleOperationKey(ref.trim())))
-  const lead = model.missingGuardLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
-  const handlerRules = model.rules.filter(r => is(handlerRef, r.enclosingSymbol, r.routeHint))
-  const levelLead = model.guardLevelLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
+  const lead = model.missingGuardLeads.find(l =>
+    is(handlerRef, l.enclosingSymbol, l.routeHint, l.file),
+  )
+  const handlerRules = model.rules.filter(r =>
+    is(handlerRef, r.enclosingSymbol, r.routeHint, r.file),
+  )
+  const levelLead = model.guardLevelLeads.find(l =>
+    is(handlerRef, l.enclosingSymbol, l.routeHint, l.file),
+  )
   const handlerFile = lead?.file ?? handlerRules[0]?.file ?? levelLead?.file
   if (!handlerFile) return no('handler_not_found')
-  const ruleSiblings = model.rules.filter(r => is(siblingRef, r.enclosingSymbol, r.routeHint))
+  const ruleSiblings = model.rules.filter(r =>
+    is(siblingRef, r.enclosingSymbol, r.routeHint, r.file),
+  )
   const handlerKey = canonicalRoleOperationKey(
     opts.operationKey ?? lead?.routeHint ?? levelLead?.routeHint ?? handlerRef.trim(),
   )
@@ -461,12 +503,13 @@ interface PremiseSibling {
 function schemaPremiseSiblings(
   model: Pick<PolicyModel, 'rolePremises'>,
   siblingRef: string,
-  is: (ref: string, sym: string, hint?: string) => boolean,
+  is: (ref: string, sym: string, hint?: string, file?: string) => boolean,
 ): PremiseSibling[] {
   return model.rolePremises.flatMap(p => {
     const role = floorOf(p.requiredRoles)
     if (p.kind !== 'schema_role_annotation' || !role || p.operationHint.includes('#gql:')) return []
-    if (READ_KEY_RE.test(p.operationHint) || !is(siblingRef, p.resource, p.operationHint)) return []
+    if (READ_KEY_RE.test(p.operationHint) || !is(siblingRef, p.resource, p.operationHint, p.file))
+      return []
     return [
       {
         file: p.file,

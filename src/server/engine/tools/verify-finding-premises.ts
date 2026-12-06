@@ -3,8 +3,9 @@
  *   - C17-E7 on-demand AST sibling-guard attestation when the investigator cites `handlerRef` + `siblingRef`
  *     (adds ONLY kernel-bindable premises, re-keyed to the replayed probe; an attested router-directory admin sibling
  *     guard binds per round; a GraphQL resolver sibling group binds its `scope: 'target'` guard);
- *   - C25 auto-resolution when both refs are omitted, or when cited refs bind nothing on an explicit RBAC oracle for a
- *     non-read operation with no premise yet (no router sibling guard either): the ONE authoritative
+ *   - C25 auto-resolution when both refs are omitted, or when cited refs bind nothing on an RBAC (or omitted) oracle
+ *     with no premise yet (no router sibling guard either) for a non-read operation, or for a read whose cited handler
+ *     already enforces its own guard (`handler_not_weaker`: only its OWN premise binds on a read): the ONE authoritative
  *     `resolveVerifiedRolePremise` lookup over the run repo's extracted policy model, bound to the replayed probe's
  *     operation key and converted through the shared `buildHostRolePremisesFromPolicy` (a guard whose evidence does not
  *     name the role binds nothing; an attested sibling-handler premise binds only the mutation-scoped premises it derives).
@@ -56,7 +57,10 @@ const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
  * verdict too (as for omitted refs), while an explicit non-RBAC oracle (`idor`, `tenancy_canary`) never falls back.
  */
 const RBAC_FALLBACK_ORACLES: ReadonlySet<string> = new Set([RBAC_ORACLE, 'bfla'])
-/** Read operations never take the cited-ref fallback (a privileged premise binds mutations / privileged ops only). */
+/**
+ * Read operations take the cited-ref fallback only when the cited handler is not weaker than its sibling (it carries its own
+ * guard): `resolveVerifiedRolePremise` never binds a sibling inference on a read, only the operation's OWN premise.
+ */
 const READ_OPERATION_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
 // kovo-cap: physical:policy models memoized per repo root (one white-box repo per run; bounded heap)
 const MAX_CACHED_MODELS = 4
@@ -190,7 +194,8 @@ export function resolveHostRolePremises(
   else if (
     !routerSiblingGuard &&
     (oracle === undefined || RBAC_FALLBACK_ORACLES.has(oracle)) &&
-    !READ_OPERATION_RE.test(operationKey)
+    (!READ_OPERATION_RE.test(operationKey) ||
+      (!res.attested && res.reason === 'handler_not_weaker'))
   )
     return autoResolve() // cited refs bound nothing: the operation's own verified premise (kernel re-validates it)
   return { premises: base, ...(routerSiblingGuard ? { routerSiblingGuard } : {}) }

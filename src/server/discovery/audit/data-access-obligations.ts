@@ -295,7 +295,7 @@ const jsDeclCache = new WeakMap<readonly string[], readonly JsDeclaration[]>()
  * `const x = <fn>` / `key: <fn>` whose initializer is a function or a builder chain ending in one, so a multiline
  * `export const x = client\n  .schema(z.object({...}))\n  .action(async () => ...)` resolves to `x` with its schema keys.
  */
-function jsDeclarations(lines: readonly string[]): readonly JsDeclaration[] {
+export function jsDeclarations(lines: readonly string[]): readonly JsDeclaration[] {
   const hit = jsDeclCache.get(lines)
   if (hit) return hit
   const out: JsDeclaration[] = []
