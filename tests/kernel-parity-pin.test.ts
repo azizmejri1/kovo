@@ -294,6 +294,8 @@ const TENANCY_CANARY_RE = /kovo_tc_[0-9a-fA-F]{32}/i
 
 interface TenancyPin {
   mode: 'read' | 'write' | 'delete' | 'secondary_fk_write'
+  /** Same-tenant peer mode (`peerIsolation: true` on the oracle input). */
+  peerIsolation?: boolean
   purpose?: 'victim_seed' | 'victim_baseline_id'
   secondaryFkField?: string
   anchor?: string
@@ -354,6 +356,10 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   },
   'v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp': {
     mode: 'write', anchor: 'before', mintedIn: 'setup', after: 'after', anon: ['anon_same_object'],
+  },
+  'v10-tenancy-canary-opus-bypass-r3-delete-parent-fk-peer-own-parent-fp': {
+    mode: 'delete', peerIsolation: true, anchor: 'before', mintedIn: 'setup', after: 'after', attackerBaseline: 'attacker_list',
+    anon: ['anon_same_object'],
   },
   'v10-tenancy-canary-opus-bypass-r3-negated-private-visible-to-authenticated-fp': {
     mode: 'read', anchor: 'setup', anon: ['anon_same_object'],
@@ -713,7 +719,7 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
   ]
   const attackerBaseline = cfg.attackerBaseline ? byId.get(cfg.attackerBaseline) : undefined
   const res = evaluateTenancyCanary({
-    mode: cfg.mode, victimCanary: victimCanary ?? '', hostMintLedger: ledger,
+    mode: cfg.mode, victimCanary: victimCanary ?? '', hostMintLedger: ledger, ...(cfg.peerIsolation ? { peerIsolation: true } : {}),
     ...(isWriteLike && mutationCanary ? { mutationCanary } : {}),
     ...(cfg.secondaryFkField ? { secondaryFkField: cfg.secondaryFkField } : {}),
     ...(cfg.mode === 'read' || cfg.mode === 'secondary_fk_write' ? { victimSetupExchange: anchor } : { beforeReadExchange: anchor }),
@@ -998,7 +1004,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-tenancy-canary-denied-graphql-error-fp`,
   'tenancy_canary/probe_target_object_mismatch': `
     k1-fuzz-ambiguous-target-opus-bypass-fp v10-tenancy-canary-k1-fuzz-fragment-request-target-fp v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp
-    v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp`,
+    v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp v10-tenancy-canary-opus-bypass-r3-delete-parent-fk-peer-own-parent-fp`,
   'tenancy_canary/public_route_or_anon_canary_leak': `
     v10-tenancy-canary-public-route-fp v10-tenancy-canary-opus-bypass-bh4-05-double-slash-anon-alias-fp`,
   'tenancy_canary/victim_anchor_public_or_shared': `
