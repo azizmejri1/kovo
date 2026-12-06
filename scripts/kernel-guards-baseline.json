@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 85,
-    "totalBytes": 2627337,
+    "totalBytes": 2630413,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -309,9 +309,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-peer-unauth.ts": {
-      "bytes": 6967,
+      "bytes": 10043,
       "longLines": 0,
-      "maxLineLength": 154,
+      "maxLineLength": 144,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

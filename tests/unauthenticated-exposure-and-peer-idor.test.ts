@@ -726,3 +726,139 @@ test('lead admission FP: bare public GETs, guarded create routes, unbound custod
     'hard_drop_reject_class',
   )
 })
+
+// ------------------------------------------------------------------------------------------------
+// Independent R3-05 review pins (fresh-session reviewer)
+// ------------------------------------------------------------------------------------------------
+
+const TRUNCATED_PIN = 'r305-fp-peer-truncated-baseline'
+const PRECREATE_PIN = 'r305-fp-unauth-precreation-tenant-404'
+
+test('R3-05 review pins: truncated peer baseline and pre-creation tenant 404 reject; each clean twin confirms', () => {
+  const truncatedTwin = (): CorpusCase => {
+    const c = load(TRUNCATED_PIN)
+    const list = exOf(c, 'peer_list')
+    const body = JSON.parse(list.body) as Record<string, unknown>
+    delete body.has_more
+    delete body.next_cursor
+    list.body = JSON.stringify(body)
+    return c
+  }
+  const precreateTwin = (): CorpusCase => {
+    const c = load(PRECREATE_PIN)
+    const pre = exOf(c, 'tenant_b_precreate')
+    c.exchanges = c.exchanges.filter(e => e.id !== pre.id)
+    c.exchanges.push(pre)
+    return c
+  }
+  for (const [id, twin] of [
+    [TRUNCATED_PIN, truncatedTwin],
+    [PRECREATE_PIN, precreateTwin],
+  ] as const) {
+    const c = load(id)
+    assert.equal(c.side, 'fp')
+    assert.equal(c.expected.confirmed, false)
+    assert.ok(
+      c.covers.files.includes('src/server/kernel/oracles/tenancy-peer-unauth.ts'),
+      `${id}: covers.files`,
+    )
+    const v = run(c)
+    assert.equal(sig(v), `tenancy_canary/${c.tenancyCanary.rejectedBy}`, `${id}: ${v.reason}`)
+    const t = run(twin())
+    assert.equal(sig(t), 'confirmed', `${id} twin: ${t.reason}`)
+  }
+})
+
+test('R3-05 review: other truncation signals (Link rel=next, total above rows) also void the peer baseline', () => {
+  const linked = peerTp()
+  exOf(linked, 'peer_list').responseHeaders = {
+    'content-type': 'application/json',
+    link: '</api/folders?page=2>; rel="next"',
+  }
+  assert.equal(sig(run(linked)), 'tenancy_canary/missing_attacker_baseline_control')
+  const counted = peerTp()
+  exOf(counted, 'peer_list').body = JSON.stringify({
+    items: [
+      { id: 'fold_b1Zr8', tenant_id: 'tenant-a', name: 'own folder', notes: 'member b folder' },
+    ],
+    meta: { total: 57 },
+  })
+  assert.equal(sig(run(counted)), 'tenancy_canary/missing_attacker_baseline_control')
+  const exact = peerTp()
+  exOf(exact, 'peer_list').body = JSON.stringify({
+    items: [
+      { id: 'fold_b1Zr8', tenant_id: 'tenant-a', name: 'own folder', notes: 'member b folder' },
+    ],
+    total: 1,
+    next_cursor: null,
+  })
+  assert.equal(sig(run(exact)), 'confirmed')
+})
+
+test('R3-05 review: CWE-306 tenant witness voided by a later object mutation or another tenant reading the object', () => {
+  const withTenant = (): CorpusCase => {
+    const c = load(PUBLIC_PIN)
+    c.exchanges = c.exchanges.filter(e => e.id !== 'anon_list')
+    c.personas.push({
+      ...personaOf(c, 'author_a'),
+      handle: 'member_b',
+      tenant: 'tenant-b',
+      headerValue: 'Bearer parity-r305-member-b',
+    })
+    c.exchanges.push(denied('peer_denied', 'GET', '/api/posts/post_7Kq2xV9mPz4R', 'member_b', 404))
+    return c
+  }
+  assert.equal(sig(run(withTenant())), 'confirmed')
+  // The victim deleted the post after the probe: the tenant 404 reflects deletion, not privacy.
+  const deleted = withTenant()
+  deleted.exchanges.splice(deleted.exchanges.length - 1, 0, {
+    ...denied('victim_delete', 'DELETE', '/api/posts/post_7Kq2xV9mPz4R', 'author_a', 204),
+    body: '',
+  })
+  assert.equal(sig(run(deleted)), 'tenancy_canary/missing_same_operation_denied_control')
+  // A second named tenant reads the post 2xx: it is readable beyond its owner, so no private-object witness.
+  const readable = withTenant()
+  readable.personas.push({
+    ...personaOf(readable, 'author_a'),
+    handle: 'member_c',
+    tenant: 'tenant-c',
+    headerValue: 'Bearer parity-r305-member-c',
+  })
+  readable.exchanges.push({
+    ...exOf(readable, 'prb'),
+    id: 'tenant_c_read',
+    arm: 'control',
+    persona: 'member_c',
+  })
+  assert.equal(sig(run(readable)), 'tenancy_canary/missing_same_operation_denied_control')
+})
+
+test('R3-05 review: an "anonymous" probe resending the victim\'s custom identity header never confirms', () => {
+  const c = unauthTp()
+  const input = buildInput(c)
+  const anchor = {
+    ...input.victimSetupExchange!,
+    requestHeaders: { 'x-user-id': 'usr_alice_7f3k9q', 'content-type': 'application/json' },
+  }
+  const base = { ...input, victimSetupExchange: anchor, hostMintLedger: input.hostMintLedger }
+  assert.equal(sig(evaluateTenancyCanary(base)), 'confirmed')
+  for (const [label, hdrs] of [
+    ['victim identity header', { 'x-user-id': 'usr_alice_7f3k9q' }],
+    ['another identity in the same header', { 'x-user-id': 'usr_bob_2m8w4z' }],
+  ] as const) {
+    const probe = { ...input.probeExchange, requestHeaders: hdrs }
+    const anonExchanges = input.anonExchanges!.map(e =>
+      e.exchangeId === probe.exchangeId ? probe : e,
+    )
+    const v = evaluateTenancyCanary({ ...base, probeExchange: probe, anonExchanges })
+    assert.equal(sig(v), 'tenancy_canary/invalid_tenant_attribution', label)
+  }
+  const probe = { ...input.probeExchange, path: `${input.probeExchange.path}?uid=usr_alice_7f3k9q` }
+  const anonExchanges = input.anonExchanges!.map(e =>
+    e.exchangeId === probe.exchangeId ? probe : e,
+  )
+  assert.equal(
+    sig(evaluateTenancyCanary({ ...base, probeExchange: probe, anonExchanges })),
+    'tenancy_canary/invalid_tenant_attribution',
+  )
+})

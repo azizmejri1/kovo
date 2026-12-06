@@ -75,3 +75,22 @@ classified code.
 - No production producer sets `peerIsolation` or sends an anonymous seed probe to the kernel yet. Wiring the live
   verifier (`verify/inline/live-tenancy-verifier.ts`) and mapping the CWE (CWE-306 / CWE-639) on confirmed verdicts
   are follow-ups outside this lease.
+
+## Independent R3-05 review (`claude-opus-5-5`, fresh session)
+
+Four fail-open bypasses confirmed against the authored kernel, now closed in `tenancy-peer-unauth.ts`:
+
+1. **Truncated peer baseline** (`assessPeerIsolation`): a paginated peer list (has-more flag, next cursor, Link
+   `rel="next"`, or a total above the listed rows) omits a team-shared object without proving it is private. It now
+   rejects with `missing_attacker_baseline_control`. Pin: `tests/parity/corpus/r305-fp-peer-truncated-baseline.json`.
+2. **Pre-creation tenant 404** (`assessUnauthPrivateWitness`): a named non-victim tenant's 404 on a predictable id
+   *before* the setup write proved nothing. Tenant denials now count only after the setup write. Pin:
+   `tests/parity/corpus/r305-fp-unauth-precreation-tenant-404.json`.
+3. **Deleted or readable object** (`assessUnauthPrivateWitness`): a tenant denial after the victim mutated or deleted
+   the object no longer counts, and any non-victim tenant reading the object 2xx voids the witness.
+4. **Custom identity header** (`assessUnauthClaim`): the victim principal could ride in a non-`AUTH_HDR_KEYS` header
+   (for example `x-user-id`). The "anonymous" probe may not resend any non-transport header the anchor carried, and no
+   anchor header value may appear anywhere in its request.
+
+Remaining residual: the capability-URL design described above, where an anon-denied parent list exists. The
+named-tenant witness is the stronger of the two; a follow-up could require it whenever object ids are unguessable.
