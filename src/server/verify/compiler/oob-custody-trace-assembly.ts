@@ -96,6 +96,34 @@ function requestSlots(fact: Readonly<HostExchangeFact>): [string, string][] {
   return out
 }
 
+/** Host wall-clock window of one live exchange, as stamped on `HostExchangeFact.startedAt` / `endedAt`. */
+export interface LiveExchangeWallClock {
+  readonly startedAt: number
+  readonly endedAt: number
+}
+
+/**
+ * The one host primitive every live HTTP recording path uses to stamp `startedAt` / `endedAt` on the fact log:
+ * `custodyOf` / `armOf` bind carrier sends and callback receipts to this clock, so a fact without it can never carry
+ * OOB custody. `sentAtMs` is a host reading taken immediately before the request left (a sound lower bound: no
+ * callback can precede it); without one the start is derived from the transport-measured duration. Always returns
+ * safe integers with `startedAt <= endedAt` (never NaN timing).
+ */
+export function liveExchangeWallClock(input: {
+  readonly durationMs?: number
+  readonly sentAtMs?: number
+  readonly endedAtMs?: number
+}): LiveExchangeWallClock {
+  const now = input.endedAtMs ?? Date.now()
+  const endedAt = Number.isFinite(now) ? Math.max(0, Math.round(now)) : Date.now()
+  const sent = input.sentAtMs
+  if (sent !== undefined && Number.isSafeInteger(sent) && sent >= 0 && sent <= endedAt)
+    return { startedAt: sent, endedAt }
+  const d = input.durationMs
+  const duration = d !== undefined && Number.isFinite(d) ? Math.max(0, Math.ceil(d)) : 0
+  return { startedAt: Math.max(0, endedAt - duration), endedAt }
+}
+
 function carriersOf(
   fact: Readonly<HostExchangeFact>,
   collector: HostOobCollectorCustody,

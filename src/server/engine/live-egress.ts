@@ -25,6 +25,7 @@ import type { NamedSecret } from '../redact.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
+import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import {
   registerBaselineIdsFromExchange,
   type HostCanaryMintRecord,
@@ -334,8 +335,11 @@ function recordV9Exchange(
   sent: Pick<BrokerHttpRequest, 'headers' | 'pathAndQuery'>,
   res: BrokerExchangeResult,
   raw: RawResponseCapture | null,
+  sentAtMs: number,
 ): EngineHttpResponse {
   const { host, run, assignmentId, secrets } = e
+  // Read the host clock once, as the response lands: the fact log's startedAt/endedAt is the clock OOB custody binds to.
+  const clock = liveExchangeWallClock({ sentAtMs, durationMs: res.durationMs })
   e.metrics.probesSent += 1
   const saved = host.exchangeRecorder.record({
     assignmentId,
@@ -380,7 +384,7 @@ function recordV9Exchange(
     responseBody: traceBody,
     responseJson: respJson,
     responseHeaders: traceHeaders,
-    timestampMs: Date.now(),
+    timestampMs: clock.endedAt,
     brokerResult: res,
   })
   e.exchangeMeta.set(saved.id, meta)
@@ -403,6 +407,8 @@ function recordV9Exchange(
     actorPrivilege: pRec?.privilege ?? null,
     sessionRole: req.arm ?? 'probe',
     durationMs: res.durationMs,
+    startedAt: clock.startedAt,
+    endedAt: clock.endedAt,
   })
   if (res.status >= 200 && res.status < 400) {
     const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon',
@@ -491,10 +497,11 @@ export const createV9BrokerTransport =
         e.breaker.requestTimeoutMs,
       ),
     )
+    const sentAtMs = Date.now()
     const res = await viaHostBreaker(e, req.origin, () =>
       e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal),
     )
-    return recordV9Exchange(e, req, usePersona, brokerReq, res, raw)
+    return recordV9Exchange(e, req, usePersona, brokerReq, res, raw, sentAtMs)
   }
 
 export const createV9BrokerRaceTransport =
@@ -524,6 +531,7 @@ export const createV9BrokerRaceTransport =
         ),
       ),
     )
+    const sentAtMs = Date.now()
     const { results } = await viaHostBreaker(e, req.origin, () =>
       e.host.broker.executeRaceBurst(
         built.map(b => b.brokerReq),
@@ -539,6 +547,7 @@ export const createV9BrokerRaceTransport =
         built[i]?.brokerReq ?? { headers: {}, pathAndQuery: res.pathAndQuery },
         res,
         raws[i] ?? null,
+        sentAtMs,
       ),
     )
   }
