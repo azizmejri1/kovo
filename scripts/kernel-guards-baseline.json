@@ -6,10 +6,10 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 85,
-    "totalBytes": 2640997,
+    "manifestFiles": 86,
+    "totalBytes": 2662897,
     "over35KB": 11,
-    "over160CharLines": 479,
+    "over160CharLines": 478,
     "is2xxCopies": 0,
     "deniedStatusCopies": 0
   },
@@ -399,6 +399,13 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/support/missing-authentication.ts": {
+      "bytes": 20932,
+      "longLines": 0,
+      "maxLineLength": 132,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/kernel/support/signed-url-exchange.ts": {
       "bytes": 8860,
       "longLines": 0,
@@ -470,7 +477,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/oracle-invariants.ts": {
-      "bytes": 230446,
+      "bytes": 230427,
       "longLines": 103,
       "maxLineLength": 888,
       "is2xxCopies": 0,
@@ -519,8 +526,8 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 230079,
-      "longLines": 92,
+      "bytes": 229371,
+      "longLines": 91,
       "maxLineLength": 630,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
@@ -603,7 +610,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/verify-claims.ts": {
-      "bytes": 115960,
+      "bytes": 116438,
       "longLines": 3,
       "maxLineLength": 264,
       "is2xxCopies": 0,
