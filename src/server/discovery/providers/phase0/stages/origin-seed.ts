@@ -5,6 +5,7 @@ import type { ParamLocation } from '../../../../../domain.ts'
 import { mergeTechTags, techTagsFromResponse } from '../../../../../templates/tech-tags.ts'
 import { normalizeRouteTemplate } from '../../../../core/url/route-template.ts'
 import { accessKey } from '../../../explorer/access-verdict.ts'
+import { appRouterCanonicalPaths } from '../../../next-flight-canonical.ts'
 import { extractNextChunkMapUrls } from '../../../nextjs-server-actions.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
@@ -136,6 +137,11 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
     }
     const html = await safeExtractHtmlInWorker(body, origin, signal)
     queuePageAssets(html.scripts, body, '/')
+    // Next.js runtime / flight chunk references inlined in the root document (escaped `static/chunks/*.js` literals).
+    for (const sc of extractNextChunkMapUrls(body, (category, cap, observed) =>
+      noteTruncation(category, cap, observed, origin),
+    ))
+      queueJsChunk(sc, '/')
     if (html.links.length > 160) noteTruncation('html_links', 160, html.links.length, origin)
     for (const l of capRootHtmlLinks(html.links)) {
       dynamicPaths.add(normalizeRouteTemplate(l))
@@ -168,6 +174,8 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
       reposDir: params.reposDir,
       scripts: html.scripts,
       links: html.links,
+      // The root document's flight canonical path names an authenticated landing reached through a redirect.
+      concreteUrls: appRouterCanonicalPaths(body),
       shouldStop: () =>
         oc.originHalted || signal.aborted || oc.originUsed + jsReserve >= perOriginCap,
       visit: async p => {
@@ -177,6 +185,7 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
         const landed = [
           ...(ex.redirectPaths ?? []),
           ...(ex.finalPathAndQuery ? [ex.finalPathAndQuery] : []),
+          ...appRouterCanonicalPaths(ex.body),
         ]
         const finalPage = (ex.finalPathAndQuery ?? p).split(/[?#]/, 1)[0] || p
         const surface = await safeExtractHtmlInWorker(ex.body, origin, signal)

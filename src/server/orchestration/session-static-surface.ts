@@ -262,6 +262,7 @@ export function buildSessionStaticSurface(
     routeIrTruncated: (routeIrStage.value?.truncated.length ?? 0) > 0,
     serverActionsPaired: serverActions.live.filter(a => a.source !== undefined).length,
     serverActionsSourceOnly: serverActions.sourceOnly.length,
+    ...serverActionPairingFunnel(serverActions.live),
     obligations: surface.obligations.length,
     policyLeads: surface.policyLeads.length,
     sinkHypotheses: surface.sinkHypotheses.length,
@@ -269,6 +270,29 @@ export function buildSessionStaticSurface(
     trpcProcedures: projectionStage.value?.projection.trpcProcedures.length ?? 0,
   })
   return surface
+}
+
+/**
+ * Counts-only Server Action pairing funnel: separates "live ids never harvested" (low `serverActionsLive`) from
+ * "harvested but unnamed" (no export name to pair on) and "named but no static export matched" (name drift).
+ */
+export function serverActionPairingFunnel(live: SessionStaticSurface['serverActions']['live']): {
+  serverActionsLive: number
+  serverActionsLiveNamed: number
+  serverActionsLiveUnnamed: number
+  serverActionsLiveNamedUnmatched: number
+  serverActionsLiveWithPageRoute: number
+} {
+  const named = live.filter(a => Boolean(a.action.exportName))
+  return {
+    serverActionsLive: live.length,
+    serverActionsLiveNamed: named.length,
+    serverActionsLiveUnnamed: live.length - named.length,
+    serverActionsLiveNamedUnmatched: named.filter(a => a.source === undefined).length,
+    serverActionsLiveWithPageRoute: live.filter(a =>
+      Boolean(a.action.pageRoute ?? a.action.pagePath),
+    ).length,
+  }
 }
 
 /** Counts-only multi-repo coverage: mounted repos detected, and how many of them the route IR indexed. */
