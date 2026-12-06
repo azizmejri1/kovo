@@ -7,8 +7,14 @@
  *     the Synth-LLM server in `realistic-kv` mode; prints one structured JSON scorecard per arm.
  *   --stage live --target <app> [--arms 128000,200000,400000] [--seeds 1,2] [--db <kovo.sqlite>] [--run-ids a,b]
  *     Paired live-runner scaffold: plans the cells and summarizes secret-free per-run aggregates from `kovo.sqlite`.
+ *   --stage live --dirs 128K=<dir1>,200K=<dir2>,400K=<dir3>
+ *     Paired warm-farm A/B scorecard: reads each arm dir's `data/kovo.sqlite` (+ optional `scorecard.json`) and prints
+ *     one secret-free comparison table plus a `winner` (>= 88% KV-cache hit rate, 0 overflows, most confirmed, then
+ *     lowest cost). Arms are applied per run via the model profile's existing `contextWindow` field (clamped by
+ *     `resolveProfileContextWindow`); the compaction trigger can be tuned with the existing numeric
+ *     `KOVO_WORKING_SET_COMPACT_TOKENS` budget override. No pipeline flag is involved.
  */
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -328,6 +334,211 @@ export async function runLiveStage(opts: {
   }
 }
 
+/** Winner gate for the paired live A/B (C22 Stage-B acceptance: KV-cache reuse floor, zero context overflows). */
+export const LIVE_AB_GATE = Object.freeze({ minKvCacheHitRatePct: 88, maxOverflowErrors: 0 })
+
+export interface LiveArmRow {
+  arm: string
+  contextWindowTokens: number | null
+  runs: number
+  confirmed: number
+  costUsd: number | null
+  turnsUsed: number
+  durableTranscriptTurns: number
+  kvCacheHitRatePct: number | null
+  kvCacheSource: 'llm.spend' | 'scorecard' | null
+  compactionFolds: number
+  overflowErrors: number
+  wallSec: number | null
+  eligible: boolean
+  error?: 'missing_db'
+}
+
+/** `128K` -> 128000, `200000` -> 200000; anything else -> null (label stays as-is in the table). */
+export function armWindowTokens(label: string): number | null {
+  const upper = label.trim().toUpperCase()
+  const kilo = upper.endsWith('K')
+  const n = Number(kilo ? upper.slice(0, -1) : upper)
+  return Number.isFinite(n) && n > 0 ? Math.round(kilo ? n * 1000 : n) : null
+}
+
+const round = (n: number, places: number): number => Math.round(n * 10 ** places) / 10 ** places
+const finite = (v: unknown): number | null => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN
+  return Number.isFinite(n) ? n : null
+}
+
+function readScorecard(dir: string): JsonRecord {
+  const path = join(dir, 'scorecard.json')
+  if (!existsSync(path)) return {}
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as JsonRecord)
+      : {}
+  } catch (err) {
+    throw new Error(`${TAG}: unreadable scorecard.json for arm dir (${(err as Error).name})`)
+  }
+}
+
+/** Scorecard KV-cache hit rate (pct): explicit `kvCacheHitRatePct`, else a 0..1 `cacheHitRate` (top-level or `tokenTelemetry`). */
+function scorecardKvPct(card: JsonRecord): number | null {
+  const pct = finite(card.kvCacheHitRatePct)
+  if (pct !== null) return pct
+  const tele =
+    card.tokenTelemetry && typeof card.tokenTelemetry === 'object'
+      ? (card.tokenTelemetry as JsonRecord)
+      : {}
+  const rate = finite(card.cacheHitRate) ?? finite(tele.cacheHitRate)
+  return rate === null ? null : rate * 100
+}
+
+/** Secret-free aggregates for one arm dir (numeric columns / event counts only; never bodies, prompts, or messages). */
+async function summarizeArmDir(arm: string, dir: string): Promise<LiveArmRow> {
+  const card = readScorecard(dir)
+  const dbPath = [join(dir, 'data', 'kovo.sqlite'), join(dir, 'kovo.sqlite')].find(p =>
+    existsSync(p),
+  )
+  const base = { arm, contextWindowTokens: armWindowTokens(arm) }
+  if (!dbPath) {
+    return {
+      ...base,
+      runs: 0,
+      confirmed: 0,
+      costUsd: null,
+      turnsUsed: 0,
+      durableTranscriptTurns: 0,
+      kvCacheHitRatePct: null,
+      kvCacheSource: null,
+      compactionFolds: 0,
+      overflowErrors: 0,
+      wallSec: null,
+      eligible: false,
+      error: 'missing_db',
+    }
+  }
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const one = (sql: string): JsonRecord => (db.prepare(sql).get() ?? {}) as JsonRecord
+  const countKind = (kind: string): number =>
+    Number(
+      (
+        db.prepare('SELECT COUNT(*) AS n FROM events WHERE kind = ?').get(kind) as
+          | JsonRecord
+          | undefined
+      )?.n ?? 0,
+    )
+  try {
+    const runs = one(
+      'SELECT COUNT(*) AS n, SUM(spent_usd) AS usd, SUM(turns_used) AS turns FROM runs',
+    )
+    const confirmed = Number(
+      one(
+        `SELECT COUNT(*) AS n FROM findings WHERE json_extract(finding, '$.status') = 'confirmed'`,
+      ).n ?? 0,
+    )
+    const spend = one(
+      `SELECT COUNT(*) AS n, SUM(json_extract(detail, '$.inputTokens')) AS input,
+              SUM(json_extract(detail, '$.cachedInputTokens')) AS cached,
+              SUM(json_extract(detail, '$.costUsd')) AS usd
+         FROM events WHERE kind = 'llm.spend' AND json_valid(detail)`,
+    )
+    const spendInput = finite(spend.input)
+    const spendPct =
+      spendInput && spendInput > 0 ? ((finite(spend.cached) ?? 0) / spendInput) * 100 : null
+    const cardPct = scorecardKvPct(card)
+    const kvCacheHitRatePct = spendPct ?? cardPct
+    const runCount = Number(runs.n ?? 0)
+    const costUsd =
+      (runCount > 0 ? finite(runs.usd) : null) ?? finite(spend.usd) ?? finite(card.costUsd)
+    const span = one('SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM events')
+    const lo = finite(span.lo)
+    const hi = finite(span.hi)
+    const cardMs = finite(card.durationMs)
+    const wallSec =
+      finite(card.wallSec) ??
+      (cardMs !== null ? cardMs / 1000 : lo !== null && hi !== null ? (hi - lo) / 1000 : null)
+    const overflowErrors = countKind('swarm.compactor.overflow_recovered')
+    const pct = kvCacheHitRatePct === null ? null : round(kvCacheHitRatePct, 2)
+    return {
+      ...base,
+      runs: runCount,
+      confirmed,
+      costUsd: costUsd === null ? null : round(costUsd, 6),
+      turnsUsed: Number(runs.turns ?? 0),
+      durableTranscriptTurns: countKind('swarm.durable_transcript.turns_written'),
+      kvCacheHitRatePct: pct,
+      kvCacheSource: spendPct !== null ? 'llm.spend' : cardPct !== null ? 'scorecard' : null,
+      compactionFolds: countKind('swarm.compactor.folded'),
+      overflowErrors,
+      wallSec: wallSec === null ? null : round(wallSec, 1),
+      eligible:
+        pct !== null &&
+        pct >= LIVE_AB_GATE.minKvCacheHitRatePct &&
+        overflowErrors <= LIVE_AB_GATE.maxOverflowErrors,
+    }
+  } finally {
+    db.close()
+  }
+}
+
+/** Winner: among gate-eligible arms, most confirmed, then lowest cost (unknown cost ranks last), then label order. */
+export function pickLiveWinner(rows: readonly LiveArmRow[]): {
+  arm: string | null
+  reason: string
+} {
+  const eligible = rows.filter(r => r.eligible)
+  if (!eligible.length) {
+    return {
+      arm: null,
+      reason: `no arm met >= ${LIVE_AB_GATE.minKvCacheHitRatePct}% KV-cache hit rate with ${LIVE_AB_GATE.maxOverflowErrors} overflows`,
+    }
+  }
+  const cost = (r: LiveArmRow): number => r.costUsd ?? Number.POSITIVE_INFINITY
+  const best = [...eligible].sort((a, b) => b.confirmed - a.confirmed || cost(a) - cost(b))[0]!
+  return {
+    arm: best.arm,
+    reason: `${eligible.length}/${rows.length} arms passed the gate; highest confirmed (${best.confirmed}), lowest cost tie-break`,
+  }
+}
+
+/** Paired warm-farm live A/B: one secret-free comparison table across `{ arm, dir }` pairs. */
+export async function runLiveDirsStage(
+  pairs: ReadonlyArray<{ arm: string; dir: string }>,
+): Promise<JsonRecord> {
+  const arms: LiveArmRow[] = []
+  for (const { arm, dir } of pairs) arms.push(await summarizeArmDir(arm, dir))
+  return {
+    stage: 'live',
+    mode: 'paired-dirs',
+    gate: { ...LIVE_AB_GATE },
+    windowControl: {
+      profileField: 'contextWindow',
+      compactTriggerEnv: 'KOVO_WORKING_SET_COMPACT_TOKENS',
+    },
+    arms,
+    winner: pickLiveWinner(arms),
+  }
+}
+
+/** `128K=a,200K=b` -> pairs; fails fast on a malformed or duplicate entry. */
+export function parseDirsArg(raw: string): Array<{ arm: string; dir: string }> {
+  const pairs = raw
+    .split(',')
+    .filter(Boolean)
+    .map(entry => {
+      const at = entry.indexOf('=')
+      const arm = at > 0 ? entry.slice(0, at).trim() : ''
+      const dir = at > 0 ? entry.slice(at + 1).trim() : ''
+      if (!arm || !dir)
+        throw new Error(`${TAG}: --dirs entries must be <arm>=<dir> (got an entry without '=')`)
+      return { arm, dir: resolve(dir) }
+    })
+  if (new Set(pairs.map(p => p.arm)).size !== pairs.length)
+    throw new Error(`${TAG}: --dirs has a duplicate arm label`)
+  return pairs
+}
+
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const str = { type: 'string' } as const
   const { values: v } = parseArgs({
@@ -342,6 +553,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       seeds: str,
       db: str,
       'run-ids': str,
+      dirs: str,
     },
   })
   const list = (x: string | undefined): string[] | undefined => x?.split(',').filter(Boolean)
@@ -354,6 +566,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       ...(v.cassettes ? { cassettes: resolve(v.cassettes) } : {}),
       ...(v.arms ? { arms: list(v.arms)! } : {}),
     })
+  } else if (stage === 'live' && v.dirs) {
+    out = await runLiveDirsStage(parseDirsArg(v.dirs))
   } else if (stage === 'live' && v.target) {
     const dataDir = process.env.KOVO_DATA_DIR
     const db = v.db ?? (dataDir ? join(dataDir, 'kovo.sqlite') : undefined)
@@ -365,7 +579,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       ...(v['run-ids'] ? { runIds: list(v['run-ids'])! } : {}),
     })
   } else {
-    console.error(`${TAG}: --stage wire | --stage live --target <app>`)
+    console.error(
+      `${TAG}: --stage wire | --stage live --target <app> | --stage live --dirs 128K=<dir>,200K=<dir>`,
+    )
     return 2
   }
   console.log(JSON.stringify(out, null, 2))
