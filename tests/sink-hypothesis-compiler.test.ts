@@ -764,10 +764,16 @@ def is_allowed_host(url):
 `
   const deny = (v: string, pad = '    '): string =>
     `${pad}if not is_allowed_host(${v}):\n${pad}    return HttpResponse(status=400)\n`
-  const GUARDED = VIEWS.replace('session = requests.Session()\n', `${GUARD}session = requests.Session()\n`)
+  const GUARDED = VIEWS.replace(
+    'session = requests.Session()\n',
+    `${GUARD}session = requests.Session()\n`,
+  )
     .replace('    resp = requests.get(url)', `${deny('url')}    resp = requests.get(url)`)
     .replace('    resp = requests.request(', `${deny('target')}    resp = requests.request(`)
-    .replace('        return Response(session.get(', `${deny('link', '        ')}        return Response(session.get(`)
+    .replace(
+      '        return Response(session.get(',
+      `${deny('link', '        ')}        return Response(session.get(`,
+    )
   const lineOf = (text: string, needle: string): number =>
     text.split('\n').findIndex(l => l.includes(needle)) + 1
   /** Lexical polyglot pass over each view with its handler location bound (Django function views + DRF CBV). */
@@ -799,7 +805,10 @@ def is_allowed_host(url):
 
   it('suggests the verify_finding-accepted ssrf oracle, never oob-custody', () => {
     const hs = compile(repo(VULN)).filter(h => h.kind === 'outbound_ssrf_sink')
-    assert.ok(hs.some(h => h.file === 'services/py/app.py'), JSON.stringify(hs.map(h => h.file)))
+    assert.ok(
+      hs.some(h => h.file === 'services/py/app.py'),
+      JSON.stringify(hs.map(h => h.file)),
+    )
     assert.ok(hs.length > 0 && hs.every(h => h.suggestedOracle === 'ssrf'))
   })
 })

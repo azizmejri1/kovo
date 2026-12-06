@@ -68,7 +68,9 @@ export const isTenantHeader = (name: string, extra: ReadonlySet<string>): boolea
 const POLY_MEMBER = 'member access belong assert ensure verify check authoriz can'.split(' ')
 const POLY_OUTBOUND = 'requests.get( requests.post( requests.put( requests.head( requests.request('
   .split(' ')
-  .concat('httpx.get( httpx.post( httpx.request( session.get( client.get( urlopen( http.Get('.split(' '))
+  .concat(
+    'httpx.get( httpx.post( httpx.request( session.get( client.get( urlopen( http.Get('.split(' '),
+  )
   .concat(
     'http.Post( http.NewRequest( Net::HTTP.get( HTTParty.get( Faraday.get( getForObject( URI.open('.split(
       ' ',
