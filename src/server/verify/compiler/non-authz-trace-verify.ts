@@ -209,15 +209,30 @@ const jwtAlg = (headerSeg: string): string | null => {
 const isAnonymousActor = (actor: string | null | undefined): boolean =>
   !actor || actor === 'anon' || actor === 'anonymous'
 
-/** Exact compact JWTs presented by persona-bound exchanges other than the probe: genuine, never forgeries. */
+const ISSUED_JWT_RE = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g
+
+/** Signed compact JWTs the server issued in a response body or `Set-Cookie` header (e.g. a login/signup reply). */
+function issuedJwts(fact: Readonly<HostExchangeFact>): string[] {
+  const cookies = Object.entries(fact.responseHeaders ?? {})
+    .filter(([k]) => k.toLowerCase() === 'set-cookie')
+    .map(([, v]) => v)
+  const text = [fact.rawResponseBody ?? '', ...cookies].join('\n') // bodies are bounded at record time
+  return text.match(ISSUED_JWT_RE) ?? []
+}
+
+/**
+ * Exact compact JWTs that are genuine, never forgeries: presented by persona-bound exchanges other than the probe,
+ * or issued by the server in any non-probe exchange's response body / `Set-Cookie` header (login/signup tokens).
+ */
 export function genuinePersonaJwts(
   facts: readonly Readonly<HostExchangeFact>[],
   probe: Readonly<HostExchangeFact> | undefined,
 ): Set<string> {
   const out = new Set<string>()
   for (const f of facts) {
-    if (f.exchangeId !== probe?.exchangeId && !isAnonymousActor(f.actor))
-      for (const t of presentedJwts(f)) out.add(t.join('.'))
+    if (f.exchangeId === probe?.exchangeId) continue
+    if (!isAnonymousActor(f.actor)) for (const t of presentedJwts(f)) out.add(t.join('.'))
+    for (const t of issuedJwts(f)) out.add(t)
   }
   return out
 }
@@ -387,10 +402,12 @@ function persistNonAuthzConfirmed(
   outcome: NonAuthzCustodyOutcome,
   facts: readonly Readonly<HostExchangeFact>[],
   exchangeIds: readonly string[],
+  mutatingTarget?: Readonly<HostExchangeFact>,
 ): { findingId: string | null; created: boolean } {
   if (!input.sink) return { findingId: null, created: false }
   const secrets = [...(input.secrets ?? [])]
-  const target = facts.at(-1)
+  // Choreographies end on the readback GET; the finding binds to the mutating arm they name explicitly.
+  const target = mutatingTarget ?? facts.at(-1)
   const origin = target?.origin ?? 'http://127.0.0.1'
   const method = normMethod(target?.method ?? 'GET')
   const pathAndQuery = target?.pathAndQuery ?? '/'
@@ -657,6 +674,7 @@ export async function verifyNonAuthzFinding(
     input.exchangeIds,
   )
   let req: NonAuthzCustodyRequest
+  let target: Readonly<HostExchangeFact> | undefined
   try {
     if (input.custodyRequest) {
       req = input.custodyRequest
@@ -677,6 +695,7 @@ export async function verifyNonAuthzFinding(
       if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
       req = choreo.request
       facts = choreo.facts
+      target = choreo.target
     } else if (input.oracle === 'csrf' || input.oracle === 'prototype_pollution') {
       const choreo: ChoreoOutcome = input.transport
         ? input.oracle === 'csrf'
@@ -695,6 +714,7 @@ export async function verifyNonAuthzFinding(
       if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
       req = choreo.request
       facts = choreo.facts
+      target = choreo.target
     } else if (NON_AUTHZ_ORACLE_FAMILY[input.oracle] === 'oob_custody') {
       const oob = assembleOobCustodyFromTrace(input.oracle, facts, input.oobCollector, input.runId)
       req = oob.request
@@ -731,7 +751,7 @@ export async function verifyNonAuthzFinding(
   })
   if (outcome.confirmed) {
     const ids = [...new Set(facts.map(f => f.exchangeId))]
-    const persisted = persistNonAuthzConfirmed(input, outcome, facts, ids)
+    const persisted = persistNonAuthzConfirmed(input, outcome, facts, ids, target)
     return {
       verified: true,
       oracleId: outcome.oracle,
