@@ -20,7 +20,7 @@
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import { buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
-import { nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
+import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, buildServerActionMap, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameKey, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
@@ -28,6 +28,7 @@ export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
+import { collectCallArgRoleGuards } from './policy-call-arg-guards.ts' // multi-line role-set call arguments (Next.js / tRPC)
 import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' // Go route-group table -> METHOD /full/path
 import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.rb + filters + Pundit -> METHOD /full/path
 import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
@@ -128,6 +129,13 @@ const args = (s: string | undefined): GuardPart => ({ roles: rolesInArgs(s ?? ''
 const named = (s: string | undefined): GuardPart => ({ roles: rolesInName(s ?? '') })
 /** True when a `role:` key sits inside a query filter (`where: { role: ... }`) rather than a write payload. */
 const inWhereCtx = (before: string): boolean => before.lastIndexOf('where') > Math.max(before.lastIndexOf('data'), before.lastIndexOf('values'))
+/** `if (x.role === 'owner') throw` DENIES the named role (owners may not do X): never a requirement on the caller. */
+function deniesNamedRole(m: RegExpExecArray, before: string, post: string): boolean {
+  const lineBefore = before.slice(before.lastIndexOf('\n') + 1), after = m.input.slice(m.index + m[0].length)
+  if (/!==|!=|\bnot\s+in\b/.test(m[0]) || /(?:!|\bnot\s|\bunless\b)[^&|]*$/.test(lineBefore)) return false
+  return /\b(?:if|elif|elsif)\b/.test(lineBefore) && deniesOnMatch(lineBefore, `${m[0]}${after}`, post)
+}
+const cmp = (m: RegExpExecArray, b: string, post: string): GuardPart | undefined => (deniesNamedRole(m, b, post) ? undefined : args(m[1]))
 const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permissions\.IsAuthenticated|permissions\.AllowAny)$/
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
@@ -156,10 +164,11 @@ const GUARD_RULES: readonly GuardRule[] = [
     'role_flag', null, m => named(m[0])],
   [/\.(admin|owner|superuser|superadmin|staff|manager)\?/g, 'role_flag', L('ruby'), m => named(m[1])],
   [BOOLEAN_FLAG_READ_RE, 'role_flag', null, (m, b, post) => booleanFlagGuardPart(m, b, post, flagRoles)], // `if (!x.admin) throw`
-  [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, m => args(m[1])],
-  [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
-  [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],
-  [/(?:\.|\[['"])role\w*['"]?\]?\s+(?:not\s+)?in\s+[[({]([^\])}]*)/gi, 'role_comparison', L('python'), m => args(m[1])],
+  // Member reads only (`membership.role`): a bare `role` binding is as often the REQUESTED role (input validation) as the caller's.
+  [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, cmp],
+  [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, cmp],
+  [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, cmp],
+  [/(?:\.|\[['"])role\w*['"]?\]?\s+(?:not\s+)?in\s+[[({]([^\])}]*)/gi, 'role_comparison', L('python'), cmp],
   [/\b(roles?)\s*:\s*(?:\{\s*in\s*:\s*\[([^\]]*)\]|\[([^\]]*)\]|([\w.'"]+)(?:\[\s*['"]([\w-]+)['"]\s*\])?)/g, 'role_comparison', L('typescript'), (m, b) => roleKeyGuardPart(m, b, rolesInArgs)],
   [/\b(?:ability|abilities|caslAbility|currentAbility)\.(?:can|cannot)\s*\(\s*['"](\w+)['"]\s*,\s*['"]?(\w+)/g, 'ability_check', L('typescript'),
     m => ({ action: m[1], objectType: m[2] })],
@@ -315,6 +324,15 @@ function multiLineTsMethodName(lines: readonly string[], i: number): string | un
   return undefined
 }
 
+/** Declaration (`export const X = client`) heading the leading-dot method chain that continues on line `i`. */
+function chainDeclAt(lines: readonly string[], i: number): { readonly name: string; readonly line: number } | undefined {
+  for (let j = i - 1; j >= 0; j -= 1) {
+    const m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=(?![=>])/.exec(lines[j] ?? '')
+    if (m) return { name: m[1]!, line: j }
+    if (!/^\s*\??\./.test(lines[j] ?? '') && !/^\s*[)\]}]/.test(lines[j] ?? '')) return undefined
+  }
+  return undefined
+}
 interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string; readonly prefix?: string }
 interface Unit {
   readonly name: string; readonly file: string; readonly lang: PolicyLanguage; readonly start: number; readonly end: number; readonly deco: number
@@ -356,9 +374,11 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     let name = enclosingSymbolAt([raw], 1, style).name
     if (name === '(module)' && lang === 'typescript' && c) name = multiLineTsMethodName(lines, i) ?? '(module)'
     if (name === '(module)' || (lang === 'typescript' && /^\s*(?:if|for|while|switch|catch|return)\b/.test(raw))) continue
+    const chainHead = lang === 'typescript' && !c && /^\s*\??\./.test(raw) ? chainDeclAt(lines, i) : undefined // `client.schema(..).action(..)`
+    if (chainHead) name = chainHead.name
     const isTrpcProc = lang === 'typescript' && /\b\w*procedure\b/i.test(raw)
     const end = isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace)
-    let deco = i
+    let deco = chainHead?.line ?? i
     while (deco > 0 && i - deco < 24) {
       const t = (lines[deco - 1] ?? '').trim()
       const decoAbove = lines.slice(Math.max(0, deco - 12), deco - 1).some(x => /^\s*@/.test(x))
@@ -560,6 +580,10 @@ export function extractPolicyModel(input: {
   }
   applyJaxRsRoutes(parsed, index.files)
   const units = parsed.flatMap(p => p.units)
+  const callArgTools = { rolesInArgs, privRoles, deniesAuthz: (t: string) => DENY_SIGNAL_RE.test(t) }
+  for (const [u, gs] of collectCallArgRoleGuards(index.files, units, callArgTools)) {
+    u.guards.push(...gs.map(g => ({ kind: 'role_call' as const, roles: [...g.roles], line: g.line, text: g.text })))
+  }
   // Helper guards (`require_owner!`, `requireOrgAdmin()`, DRF `IsOrgOwner`) and policy abilities (Pundit / Laravel / Gate).
   const helperRoles = new Map<string, string[]>(), policyRoles = new Map<string, string[]>()
   const addRoles = (m: Map<string, string[]>, k: string, roles: readonly string[]): void => {
