@@ -1,7 +1,6 @@
 /**
- * C17-E6 + C21-W0e witness replay PLAN — pure (no transport) half of `TraceWitnessReplayer`.
- * Resolves victim setup (or back-resolution), 4 AuthZ modes (`victim_seed`, `baseline_read`,
- * `secondary_fk_write`, `hop_cap_auth`, plus setup-free RBAC), auto tenant headers, and readbacks.
+ * C17-E6 + C21-W0e witness replay PLAN — pure (no transport) half of `TraceWitnessReplayer`: victim setup (or
+ * back-resolution), the `AuthzWitnessMode` arms plus setup-free RBAC, auto tenant headers, and readbacks.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
@@ -37,6 +36,7 @@ import {
   stringBodyLeaves,
 } from './trace-witness-seed-slots.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
+import { samePathVictimWrite } from './trace-witness-victim-resolve.ts'
 import {
   attackerStepInvalidDetail,
   victimPersonaStepDetail,
@@ -305,7 +305,7 @@ function backResolveSetup(
   for (const s of earlier.reverse()) {
     if (!s.tpl.decoded.isReadOperation && mintedValues(s).some(v => carried.has(v))) return s
   }
-  return null
+  return samePathVictimWrite(input.personas, terminal, earlier)
 }
 
 const identWords = (ident: string): string[] =>

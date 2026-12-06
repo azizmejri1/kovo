@@ -291,6 +291,8 @@ export function buildV9LiveSeam(
     personaLedger,
     wireCatalog,
     vault: host.capturedWireVault,
+    // Static create recipes the session factory learned from source (Phase-0 may never have captured a create).
+    fallbackRecipes: session.entityFactory,
     allowedOrigins: [...approvedOrigins],
     transport: async req => {
       const res = await v9Transport({ ...req, arm: 'setup' })
@@ -563,6 +565,8 @@ export function createLiveEntityFactory(input: {
   readonly personaLedger: PersonaObjectLedger
   readonly wireCatalog: WireTemplateCatalog | null
   readonly vault: Pick<CapturedWireVaultPort, 'listTemplates'> | null
+  /** Recipe source consulted only when neither the wire catalog nor the vault taught this factory the kind. */
+  readonly fallbackRecipes?: Pick<RunEntityFactory, 'recipeFor'> | null
   readonly allowedOrigins: readonly string[]
   readonly transport: WorldSetupTransport
   readonly mintCanary: (persona: string, purpose: string) => string
@@ -575,10 +579,12 @@ export function createLiveEntityFactory(input: {
     mintCanary: input.mintCanary,
   })
   const port: LiveEntityFactoryPort = {
-    mintAndBind: (...a) => {
+    mintAndBind: (persona, kind, ...rest) => {
       factory.learnFromCatalog()
       factory.learnFromVault(input.vault)
-      return factory.mintAndBind(...a)
+      // The fallback recipe still runs through THIS factory: origin allowlist, canary binding and transport unchanged.
+      const fallback = typeof kind === 'string' && !factory.recipeFor(kind) ? input.fallbackRecipes?.recipeFor(kind) : undefined
+      return factory.mintAndBind(persona, fallback ?? kind, ...rest)
     },
     harvestBaselinePair: (...a) => factory.harvestBaselinePair(...a),
   }
