@@ -62,8 +62,8 @@ test('non-authz catalog: four paired vuln + clean-twin warm-farm specs', () => {
   assert.deepEqual([...ids].sort(), [...REQUIRED_IDS].sort())
   assert.deepEqual([...new Set(NONAUTHZ_UPPER_BOUND_CASES.map(c => c.app))].sort(), [
     'chatwoot',
+    'directus',
     'label-studio',
-    'unauth-admin',
     'xwiki',
   ])
 
@@ -108,6 +108,20 @@ test('non-authz ids never collide with the existing AuthZ catalog', () => {
 
 test('turn scripts are deterministic, host-settled, and credential/probe free', () => {
   const secret = 'ubtok_never_in_non_authz_turns'
+  // The real `ctx.prove` surface (`worker/kovo_verify/kovo_verify.ts` `createVerifyProveApi` + universal ops). Every
+  // Mode-D trace must call one of these; an invented method name would throw inside the worker and collapse to
+  // `claims_missing` instead of a kernel verdict.
+  const PROVE_METHODS = new Set([
+    'booleanDiff',
+    'timingDiff',
+    'injection',
+    'oob',
+    'isolation',
+    'mutation',
+    'headerContract',
+    'revocation',
+    'conservation',
+  ])
   for (const c of NONAUTHZ_UPPER_BOUND_CASES) {
     const a = c.turns(RT)
     assert.deepEqual(a, c.turns(RT), `${c.id}: deterministic`)
@@ -117,6 +131,12 @@ test('turn scripts are deterministic, host-settled, and credential/probe free', 
     const script = args.script
     assert.equal(typeof script, 'string', `${c.id}: Mode-D script`)
     assert.ok(String(script).includes('ctx.prove.'), `${c.id}: host-settled prove call`)
+    const called = [...String(script).matchAll(/ctx\.prove\.([A-Za-z_$][\w$]*)\s*\(/g)].map(
+      m => m[1]!,
+    )
+    assert.ok(called.length > 0, `${c.id}: calls the host proof API`)
+    for (const method of called)
+      assert.ok(PROVE_METHODS.has(method!), `${c.id}: ctx.prove.${method} exists on the host API`)
     const pinned = args.oracle
     const allowed = familyOracle[c.oracleFamily] ?? []
     if (allowed.length > 0) {
@@ -137,15 +157,26 @@ test('turn scripts are deterministic, host-settled, and credential/probe free', 
 test('source-verified routes land on the expected app surfaces', () => {
   const xwiki = byId.get('xwiki-solr-ssti-vuln')!
   const solr = String(xwiki.turns(RT)[0]!.args.script)
-  assert.match(solr, /\/xwiki\/bin\/get\/Main\/SolrSearch/)
+  // The farm deploys XWiki at the ROOT web context: `/bin/get/...`, never `/xwiki/bin/get/...` (404 on both twins).
+  assert.match(solr, /\/bin\/get\/Main\/SolrSearch/)
+  assert.doesNotMatch(solr, /\/xwiki\/bin\//)
+  assert.match(solr, /media=rss/)
+  // Percent-encoded macro frame (upstream PoC form) with a literal host-minted `{{expr}}` placeholder.
+  assert.match(solr, /text=%7D%7D%7D%7B%7Basync/)
+  assert.match(solr, /println\(\{\{expr\}\}\)/)
   assert.match(solr, /ctx\.prove\.injection/)
   assert.match(solr, /expressionFamily/)
 
   const chatwoot = byId.get('chatwoot-contacts-filter-sqli-vuln')!
   const sqli = String(chatwoot.turns(RT)[0]!.args.script)
   assert.match(sqli, /\/api\/v1\/accounts\/1\/contacts\/filter/)
-  assert.match(sqli, /ctx\.prove\.boolean_or_timing_diff/)
+  assert.match(sqli, /ctx\.prove\.booleanDiff/)
+  assert.doesNotMatch(sqli, /boolean_or_timing_diff/)
   assert.match(sqli, /attribute_key/)
+  // The injection lands only in the interpolated `query_operator` slot; the value slot stays parameterized.
+  assert.match(sqli, /query_operator/)
+  assert.match(sqli, /"booleanBase":"AND 1=1"/)
+  assert.match(sqli, /"booleanStyle":"numeric"/)
 
   const labelStudio = byId.get('label-studio-ssrf-oob-vuln')!
   const ssrf = String(labelStudio.turns(RT)[0]!.args.script)
@@ -154,10 +185,11 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.match(ssrf, /\{\{canaryUrl\}\}/)
 
   const unauth = byId.get('unauth-admin-mutation-cwe306-vuln')!
+  assert.equal(unauth.app, 'directus', 'CWE-306 model runs on a real warm-farm app twin')
   const mutation = String(unauth.turns(RT)[0]!.args.script)
-  assert.match(mutation, /\/api\/admin\/settings/)
+  assert.match(mutation, /"readRoute":"\/settings"/)
   assert.match(mutation, /ctx\.prove\.mutation/)
-  assert.match(mutation, /maintenanceMode/)
+  assert.match(mutation, /default_language/)
 })
 
 test('--suite filtering: authz is the default, non-authz is disjoint, all is the union', () => {
