@@ -7,13 +7,16 @@
  *
  * The premise type mirrors the kernel `IntraTenantRolePremise` members structurally (the `discovery` layer may not
  * import `kernel`). Only a premise the kernel accepts as-is is marked `kernelBindable`: the target handler's OWN
- * role-defining mutation. A `scope: 'sibling'` white-box guard is advisory here: the live verifier binds sibling lattice
- * premises (and their host-attested subjects) per replayed probe, so this attestation never launders one onto the target.
+ * role-defining mutation, or the target-scoped guard of a GraphQL resolver sibling group (below). A `scope: 'sibling'`
+ * white-box guard is advisory here: the live verifier binds sibling lattice premises (and their host-attested subjects)
+ * per replayed probe, so this attestation never launders one onto the target.
  *
  * Scope: same file, or (C21) the same router / action directory (one-procedure-per-file tRPC routers, Next.js
  * action folders) when the sibling enforces an explicit admin-or-higher guard and the handler is a mutation.
  * GraphQL resolvers key every operation on its own field, so a weakly guarded resolver mutation instead attests against
  * >= 2 admin-or-higher guarded mutations on the same resource stem in the same resolver file (`gqlResolverSiblings`).
+ * That group is the resolver's own resource-level policy, so it binds as a kernel `scope: 'target'` white-box guard at
+ * the probed mutation's resolver handler (a GraphQL mount carries no path subject a sibling lattice premise could bind).
  */
 import { basename, dirname } from 'node:path'
 import type { RepoSourceIndex } from './data-access-obligations.ts'
@@ -43,7 +46,7 @@ export type AttestedRolePremise =
       readonly hostVerified: true
       readonly operationKey: string
       readonly requiredRole: string
-      readonly scope: 'sibling'
+      readonly scope: 'sibling' | 'target'
       readonly file: string
       readonly line: number
       readonly symbol: string
@@ -63,7 +66,10 @@ export type SiblingRoleAttestation =
       readonly handlerRoles: readonly string[]
       readonly siblingRoles: readonly string[]
       readonly requiredRole: string
-      /** True only when the kernel accepts the premise as-is (the handler's OWN role-defining mutation). */
+      /**
+       * True only when the kernel accepts the premise as-is: the handler's OWN role-defining mutation, or the target guard
+       * of a GraphQL resolver sibling group (`gqlTargetGuard`).
+       */
       readonly kernelBindable: boolean
       readonly premise: AttestedRolePremise
       readonly file: string
@@ -106,6 +112,8 @@ export interface VerifiedRolePremise {
   readonly file: string
   readonly line: number
   readonly evidenceSummary: string
+  /** Kernel-bindable host guard premise (GraphQL resolver sibling group only; keyed on the canonical operation). */
+  readonly kernelPremise?: AttestedRolePremise
 }
 /**
  * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). A GraphQL
@@ -203,9 +211,30 @@ function gqlResolverSiblings(model: PremiseModel, key: string): GqlResolverSibli
   return { lead, opId, stem, floor, siblings }
 }
 
+/**
+ * Kernel `scope: 'target'` white-box guard of a resolver sibling group, bound at the probed mutation's own resolver handler
+ * (`lead`) and naming the floor role every counted sibling mutation enforces. No positive handler line => fail closed.
+ */
+function gqlTargetGuard(g: GqlResolverSiblings, key: string): AttestedRolePremise | undefined {
+  if (!Number.isInteger(g.lead.line) || g.lead.line <= 0) return undefined
+  const names = g.siblings.map(s => s.opId).join(', ')
+  return {
+    kind: 'whitebox_guard',
+    hostVerified: true,
+    operationKey: key,
+    requiredRole: g.floor,
+    scope: 'target',
+    file: g.lead.file,
+    line: g.lead.line,
+    symbol: g.opId,
+    guardPattern: `resolver ${g.stem} sibling mutations (${names}) require ${g.floor}; ${g.opId} omits it`,
+  }
+}
+
 function gqlSiblingPremise(model: PremiseModel, key: string): VerifiedRolePremise | undefined {
   const g = gqlResolverSiblings(model, key)
-  if (!g) return undefined
+  const kernelPremise = g && gqlTargetGuard(g, key)
+  if (!g || !kernelPremise) return undefined
   const names = g.siblings.map(s => s.opId)
   return {
     operationKey: key,
@@ -217,6 +246,7 @@ function gqlSiblingPremise(model: PremiseModel, key: string): VerifiedRolePremis
     evidenceSummary:
       `${g.siblings.length} sibling resolver mutation(s) on ${g.stem} (${names.join(', ')}) enforce ${g.floor}; ` +
       `${g.opId} enforces no role guard`,
+    kernelPremise,
   }
 }
 
@@ -353,8 +383,8 @@ export function attestSiblingRolePremise(
 
 /**
  * GraphQL resolver fallback of `attestSiblingRolePremise`: the cited sibling must be one of the >= 2 admin-or-higher
- * guarded mutations of the handler mutation's same-file resolver sibling group (`gqlResolverSiblings`). Advisory only
- * (`scope: 'sibling'`, never kernel-bindable).
+ * guarded mutations of the handler mutation's same-file resolver sibling group (`gqlResolverSiblings`); binds the group's
+ * kernel `scope: 'target'` guard (`gqlTargetGuard`), the same premise `resolveVerifiedRolePremise` resolves.
  */
 function gqlSiblingAttestation(
   model: PremiseModel,
@@ -366,25 +396,15 @@ function gqlSiblingAttestation(
   const sib = g?.siblings.find(
     s => s.opId.toLowerCase() === ref.toLowerCase() || sameOperation(ref, s.premise.operationHint),
   )
-  if (!g || !sib) return undefined
-  const siblingRoles = rankRoles(privRoles(sib.premise.requiredRoles))
+  const premise = g && sib && gqlTargetGuard(g, key)
+  if (!g || !sib || !premise) return undefined
   return {
     attested: true,
     handlerRoles: [],
-    siblingRoles,
+    siblingRoles: rankRoles(privRoles(sib.premise.requiredRoles)),
     requiredRole: g.floor,
-    kernelBindable: false,
-    premise: {
-      kind: 'whitebox_guard',
-      hostVerified: true,
-      operationKey: key,
-      requiredRole: g.floor,
-      scope: 'sibling',
-      file: sib.premise.file,
-      line: sib.premise.line,
-      symbol: sib.opId,
-      guardPattern: `${sib.premise.kind} on ${sib.opId} requires ${siblingRoles.join('|')}`,
-    },
+    kernelBindable: true,
+    premise,
     file: g.lead.file,
   }
 }

@@ -1,7 +1,8 @@
 /**
  * Host role premises for a `verify_finding` RBAC witness verdict (never from investigator prose):
  *   - C17-E7 on-demand AST sibling-guard attestation when the investigator cites `handlerRef` + `siblingRef`
- *     (adds ONLY kernel-bindable premises; an attested router-directory admin sibling guard binds per round);
+ *     (adds ONLY kernel-bindable premises, re-keyed to the replayed probe; an attested router-directory admin sibling
+ *     guard binds per round; a GraphQL resolver sibling group binds its `scope: 'target'` guard);
  *   - C25 auto-resolution when both refs are omitted: the ONE authoritative `resolveVerifiedRolePremise` lookup over the
  *     run repo's extracted policy model, bound to the replayed probe's operation key and converted through the shared
  *     `buildHostRolePremisesFromPolicy` (a guard whose evidence does not name the role binds nothing; an attested
@@ -85,7 +86,9 @@ export function autoResolvedRolePremises(
       evidenceSummary: verified.evidenceSummary,
     },
   ])
-  return { premises: built.map(p => ({ ...p, operationKey })), kind: verified.kind }
+  // A GraphQL resolver sibling group also carries its host-attested `scope: 'target'` guard (kernel re-validates it).
+  const host = verified.kernelPremise ? [verified.kernelPremise as IntraTenantRolePremise] : []
+  return { premises: [...built, ...host].map(p => ({ ...p, operationKey })), kind: verified.kind }
 }
 
 /**
@@ -120,7 +123,7 @@ export function resolveHostRolePremises(
   // lattice premise (the kernel re-validates rank, non-self subject and router prefix on every replayed probe).
   const p = res.attested ? res.premise : null
   const routerSiblingGuard: RouterSiblingGuard | undefined =
-    p?.kind === 'whitebox_guard'
+    p?.kind === 'whitebox_guard' && p.scope === 'sibling'
       ? {
           file: p.file,
           line: p.line,
@@ -136,6 +139,7 @@ export function resolveHostRolePremises(
     attested: res.attested,
     kernelBindable: res.attested ? res.kernelBindable || routerSiblingGuard !== undefined : false,
   })
-  if (res.attested && res.kernelBindable) base.push(res.premise as IntraTenantRolePremise)
+  if (res.attested && res.kernelBindable)
+    base.push({ ...res.premise, operationKey } as IntraTenantRolePremise)
   return { premises: base, ...(routerSiblingGuard ? { routerSiblingGuard } : {}) }
 }
