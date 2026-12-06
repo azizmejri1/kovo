@@ -117,6 +117,7 @@ import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveSwarmContextBudget } from './swarm-worker.ts'
 import { createSessionLeadTap, settleVerifyFindingRejection } from './verify-reject-leads.ts'
 import { tenantCustodyKeysForActors, withTenantCustodyLease, type TenantCustodyActor } from '../verify/inline/tenant-custody-lease.ts'
+import type { PolicyOperationIndex } from '../verify/inline/role-premise-coverage.ts'
 
 export {
   bootstrapV9Routes,
@@ -258,7 +259,9 @@ export function assertV9ModelConfigured(
  * the swarm's own).
  */
 export function buildV9LiveSeam(
-  session: LiveRunSession & { readonly staticSurface?: AppKnowledgeStaticSurface },
+  session: LiveRunSession & {
+    readonly staticSurface?: AppKnowledgeStaticSurface & { readonly policyOperationIndex?: PolicyOperationIndex }
+  },
   handoff: { readonly preSwarm?: Option7PreSwarmHandoff; readonly executed?: readonly RecordedRequestExchange[] } = {},
 ): V9Option7ExecutionSeam {
   const { graph: host, run, assignment, metrics, deadlineMs, maxDurationMs, grant, secrets, principals, scopePolicy } = session
@@ -445,7 +448,8 @@ export function buildV9LiveSeam(
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
     } satisfies LiveVerifyFindingDeps), host.signal))
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
-    const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges) // C19 coverage + tap
+    const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges,
+      session.staticSurface?.policyOperationIndex) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {
       verified: out.verified, outcome: out.verified ? 'confirmed' : 'rejected', mode: out.mode,
       ...(out.verified
@@ -454,6 +458,7 @@ export function buildV9LiveSeam(
             failedStage: out.failureCode, rejectedBy: out.rejectedBy, offendingKey: out.offendingKey,
             reason: settled?.reason ?? out.failureCode, oracleId: settled?.oracleId ?? args.oracle ?? null,
             operationKey: settled?.operationKey ?? null, ...(settled ? { family: settled.family, rejectClass: settled.rejectClass } : {}),
+            ...(settled?.premiseCoverage ? { premiseCoverage: settled.premiseCoverage } : {}),
           }),
     })
     return out

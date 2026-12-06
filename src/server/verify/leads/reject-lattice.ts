@@ -97,6 +97,8 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   downgraded_role_control_invalid: F,
   // BH6-C23: a caller-labelled logout / token revocation without a host revocation witness or witnessed effect is suppliable.
   revocation_effect_unwitnessed: F,
+  // Host RBAC pre-reject: only marker-differing non-REST privileged controls exist (a byte-identical, marker-free control is suppliable).
+  priv_control_marker_conflict: F,
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
@@ -180,7 +182,26 @@ const HOST_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   throttled_503: G,
   tier3_approval_required: S,
   tier3_redirect_approval_required: S,
+  // The static policy model extracted the probed operation with NO restricting guard: a role premise cannot apply (final).
+  premise_not_applicable: 'refuted',
 })
+
+/** Missing-premise codes a structural `op_unguarded` coverage settles as final `premise_not_applicable`. */
+const MISSING_PREMISE_CODES: ReadonlySet<string> = new Set([
+  'missing_role_restriction_premise',
+  'unverified_role_restriction_premise',
+])
+
+/** Final RBAC reject code: a missing role premise on a policy-extracted operation that carries no restricting guard
+ * (`op_unguarded`) is `premise_not_applicable`; guarded / unbound operations keep their `premise_gap` code. */
+export function finalRbacPremiseRejectCode(
+  code: string,
+  premiseCoverage: string | null | undefined,
+): string {
+  return premiseCoverage === 'op_unguarded' && MISSING_PREMISE_CODES.has(code.trim().toLowerCase())
+    ? 'premise_not_applicable'
+    : code
+}
 
 /** Shared-object reject that is `refuted` unless paired with a same-object host `anon -> 401/403` witness. */
 const VICTIM_ANCHOR_PUBLIC_OR_SHARED = 'victim_anchor_public_or_shared'

@@ -7,7 +7,16 @@
  * `proofGapReason` (`<class>:<code>`). The same structured codes feed the run's review-lead escrow through the tap;
  * nothing here changes the tool response returned to the model.
  */
-import { classifyKernelRejectCode, isClassifiedRejectCode } from '../verify/leads/reject-lattice.ts'
+import {
+  classifyKernelRejectCode,
+  finalRbacPremiseRejectCode,
+  isClassifiedRejectCode,
+} from '../verify/leads/reject-lattice.ts'
+import {
+  classifyExchangePremiseCoverage,
+  type PolicyOperationIndex,
+  type PremiseCoverage,
+} from '../verify/inline/role-premise-coverage.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import {
   createLeadRejectionTap,
@@ -122,6 +131,8 @@ export interface VerifyFindingRejectSettlement {
   readonly rejectClass: string
   readonly failedStage: string
   readonly operationKey: string | null
+  /** RBAC only: structural policy coverage of the terminal operation (`op_guarded | op_unguarded | op_unbound`). */
+  readonly premiseCoverage?: PremiseCoverage
 }
 
 /**
@@ -130,6 +141,7 @@ export interface VerifyFindingRejectSettlement {
  * `no_issue_found`.
  */
 const WITNESS_REPLAY_REJECTOR = 'witness_replay'
+const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
 
 /**
  * C17 `verify_finding` kernel rejection (Modes A/B/C) -> the ONE settlement (`settleV9RejectedVerify`: coverage cell +
@@ -159,6 +171,7 @@ export function settleVerifyFindingRejection(
   },
   exchangeIds: readonly string[],
   recordedExchanges: readonly RecordedRequestExchange[],
+  policyIndex?: PolicyOperationIndex | null,
 ): VerifyFindingRejectSettlement | null {
   if (out.verified || out.mode === 'D' || out.rejectedBy === 'verify_finding_args') return null
   const requested = args.oracle?.trim() || null
@@ -180,6 +193,11 @@ export function settleVerifyFindingRejection(
     ? { origin: termEx.origin, method: termEx.method, path: termEx.pathAndQuery }
     : last
   const failedStage = failureCode ?? out.rejectedBy ?? 'rejected'
+  // An RBAC premise miss on an operation the policy model extracted WITHOUT a restricting guard is final (not a premise gap).
+  const premiseCoverage =
+    oracle === RBAC_ORACLE && !preflight && termEx
+      ? classifyExchangePremiseCoverage(termEx, policyIndex)
+      : undefined
   const r: Omit<V9RejectedVerify, 'origin' | 'method' | 'path'> = {
     vulnClass: family,
     // AuthZ (incl. the omitted-oracle default) covers the access-control cell; non-AuthZ families are class names.
@@ -187,7 +205,8 @@ export function settleVerifyFindingRejection(
     cleanReason: `verify_finding ${failedStage}`,
     gap: preflight ? `preflight_${failureCode ?? WITNESS_REPLAY_REJECTOR}` : 'v9_kernel_rejected',
     kernelRan: !preflight,
-    kernelReason: preflight ? null : failureCode,
+    kernelReason:
+      preflight || !failureCode ? null : finalRbacPremiseRejectCode(failureCode, premiseCoverage),
     kernelRejectedBy: preflight ? null : (out.rejectedBy ?? null),
     oracle,
     terminalExchangeId: termEx?.exchangeId ?? probeExchangeId ?? '',
@@ -203,6 +222,7 @@ export function settleVerifyFindingRejection(
     rejectClass: classifyKernelRejectCode(reason),
     failedStage,
     operationKey: target ? leadOperationKey(target.method, target.path) : null,
+    ...(premiseCoverage ? { premiseCoverage } : {}),
   }
   if (!target) {
     tap?.observe({

@@ -48,6 +48,10 @@ import {
   buildHostRolePremisesFromPolicy,
   type IntraTenantRolePremise,
 } from '../verify/inline/live-tenancy-verifier.ts'
+import {
+  buildPolicyOperationIndex,
+  type PolicyOperationIndex,
+} from '../verify/inline/role-premise-coverage.ts'
 import { correlateSessionSca } from './session-sca.ts'
 
 const SESSION_ORM_ADAPTERS = [
@@ -67,6 +71,8 @@ export interface SessionStaticSurface {
   readonly diskSdlOperations: readonly GraphqlSdlOperation[]
   readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
+  /** Read-only guarded / unguarded operation keys of the policy model (RBAC premise-miss coverage telemetry). */
+  readonly policyOperationIndex: PolicyOperationIndex
   readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
   /** Background catalog-only SCA x config results per deployed unit (never rejects; `[]` on abort / black-box). */
   readonly sca: Promise<readonly ScaCorrelationResult[]>
@@ -94,6 +100,7 @@ function emptySurface(): SessionStaticSurface {
     diskSdlOperations: [],
     policyLeads: [],
     hostRolePremises: [],
+    policyOperationIndex: buildPolicyOperationIndex(null),
     sinkHypotheses: [],
     sca: Promise.resolve([]),
     release: () => {},
@@ -253,6 +260,7 @@ export function buildSessionStaticSurface(
     hostRolePremises: policyStage.value
       ? buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)
       : [],
+    policyOperationIndex: buildPolicyOperationIndex(policyStage.value),
     sinkHypotheses: sinkReport?.hypotheses ?? [],
     sca,
     release,
