@@ -19,14 +19,12 @@ const parentTemplate = (pf: FactExchange): string => pf.pathTemplate.replace(/\/
 const factOf = (graph: EvidenceFactGraph, ex: Ex): FactExchange | undefined => graph.exchangesById.get(oracleFactId(ex))
 /** Truly credential-free anonymous exchange: anon labels, no auth-shaped header, no broker credential fingerprint. */
 const isCredentialFreeAnon = (ex: Ex, f: FactExchange): boolean => isAnonExchange(ex) && !f.hasAuthHeaders && !normStr(ex.credentialFingerprint)
-/** RFC 9110 / Fetch transport headers that never carry a principal; any other header may (custom identity headers). */
+/** RFC 9110 / Fetch transport headers that never carry a principal (exact registered names, never a prefix). */
 const BENIGN_HDRS: ReadonlySet<string> = new Set(['accept', 'accept-encoding', 'accept-language', 'accept-charset', 'content-type',
   'content-length', 'user-agent', 'host', 'origin', 'referer', 'connection', 'cache-control', 'pragma', 'x-requested-with', 'dnt', 'te',
-  'priority', 'if-none-match', 'if-modified-since', 'upgrade-insecure-requests'])
-const isTransportHdr = (k: string): boolean => {
-  const n = k.trim().toLowerCase()
-  return BENIGN_HDRS.has(n) || n.startsWith('sec-fetch-') || n.startsWith('sec-ch-')
-}
+  'priority', 'if-none-match', 'if-modified-since', 'upgrade-insecure-requests', 'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site',
+  'sec-fetch-user', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'])
+const isTransportHdr = (k: string): boolean => BENIGN_HDRS.has(k.trim().toLowerCase())
 const nonTransport = (ex: Ex): [string, string][] => Object.entries(ex.requestHeaders ?? {}).filter(([k]) => !isTransportHdr(k))
 const MORE_KEYS: ReadonlySet<string> = new Set(['has_more', 'hasmore', 'has_next', 'hasnext', 'has_next_page', 'hasnextpage', 'next',
   'next_cursor', 'nextcursor', 'next_page', 'nextpage', 'next_page_token', 'nextpagetoken', 'next_url', 'nexturl', 'next_link', 'nextlink'])
@@ -109,15 +107,17 @@ const credParts = (v: string): string[] => [v, ...v.split(/[;\s]+/), ...v.split(
  * semantics from header / query key names):
  *   - no auth-shaped header, no broker fingerprint, and no non-transport header at all (a custom identity header may
  *     authenticate out of band);
- *   - no query string: a query parameter may carry a credential (`?access_token=`), and no key name can prove it does not;
+ *   - no query string, no REST read body, and no URL userinfo: each may carry a credential, and no key name can prove
+ *     it does not;
  *   - no principal's header value (or its bearer / cookie parts) anywhere in the probe request.
  */
 export function assessUnauthClaim(anchor: Ex, anchorFact: FactExchange, probe: Ex, probeFact: FactExchange, input: TenancyCanaryInput): string | null {
   const write = ['POST', 'PUT'].includes(anchorFact.method.toUpperCase()) && !anchorFact.isReadOperation && isHttp2xx(anchorFact.status)
   if (!isCredentialFreeAnon(probe, probeFact)) return 'invalid_tenant_attribution'
   if (!write || isAnonExchange(anchor)) return 'victim_anchor_unverified'
-  const query = (probeFact.pathAndQuery.split('#', 1)[0] ?? '').includes('?')
-  if (query || nonTransport(probe).length > 0) return 'invalid_tenant_attribution'
+  const query = (probeFact.pathAndQuery.split('#', 1)[0] ?? '').includes('?') || normStr(probe.origin).includes('@')
+  const restBody = probeFact.transport === 'rest' && (!!(probeFact.requestBody ?? '').trim() || probeFact.requestJson != null)
+  if (query || restBody || nonTransport(probe).length > 0) return 'invalid_tenant_attribution'
   const principals = [anchor, input.victimSetupExchange, input.attackerBaselineExchange, input.afterReadExchange, ...(input.controlExchanges ?? []),
     ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
     .filter((ex): ex is Ex => !!ex && oracleFactId(ex) !== oracleFactId(probe) && (!isAnonExchange(ex) || !!normStr(ex.credentialFingerprint)))

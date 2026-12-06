@@ -1186,24 +1186,51 @@ test('R3-05 review: a CWE-306 probe carrying a credential outside auth headers r
   // Headers likewise: RFC 9110 / Fetch transport headers keep confirming; any other header rejects, whatever its name.
   const clean = load(QUERY_CRED_PIN)
   exOf(clean, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R'
-  const withProbeHeaders = (requestHeaders: Record<string, string>): string => {
+  const withProbe = (over: Partial<TenancyCanaryExchange>): string => {
     const input = buildInput(clean)
-    const probe = { ...input.probeExchange, requestHeaders }
+    const probe = { ...input.probeExchange, ...over }
     const anonExchanges = input.anonExchanges!.map(e =>
       e.exchangeId === probe.exchangeId ? probe : e,
     )
     return sig(evaluateTenancyCanary({ ...input, probeExchange: probe, anonExchanges }))
   }
   assert.equal(
-    withProbeHeaders({
-      accept: 'application/json',
-      'sec-fetch-mode': 'cors',
-      'if-none-match': 'W/"1"',
+    withProbe({
+      requestHeaders: {
+        accept: 'application/json',
+        'sec-fetch-mode': 'cors',
+        'if-none-match': 'W/"1"',
+      },
     }),
     'confirmed',
   )
-  assert.equal(
-    withProbeHeaders({ accept: 'application/json', 'x-client-context': 'opaque-value-0001' }),
-    'tenancy_canary/invalid_tenant_attribution',
-  )
+  // Rejecting: a custom header (any name, including a look-alike of a registered fetch-metadata prefix), an
+  // unrecorded opaque value in a REST read body, and URL userinfo in the probe origin.
+  for (const [label, over] of [
+    [
+      'custom header',
+      { requestHeaders: { accept: 'application/json', 'x-client-context': 'opaque-value-0001' } },
+    ],
+    ['prefix look-alike header', { requestHeaders: { 'sec-ch-session': 'opaque-value-0002' } }],
+    ['rest read body', { requestBody: { handle: 'opaque-value-0003' } }],
+    ['origin userinfo', { origin: 'http://reader:opaque-value-0004@app.test' }],
+  ] as const satisfies ReadonlyArray<readonly [string, Partial<TenancyCanaryExchange>]>) {
+    assert.equal(withProbe(over), 'tenancy_canary/invalid_tenant_attribution', label)
+  }
+})
+
+// Independent R3-05 review pin (R2 structural fix): an opaque handle seen only in a teammate's response body, resent
+// under a benign query key, carried no credential-named key and no recorded header value, so the name lists confirmed it.
+const OPAQUE_HANDLE_PIN = 'r305-fp-unauth-opaque-handle-benign-query-probe'
+
+test('R3-05 review: an opaque handle under a benign query key on the anonymous probe rejects; the clean twin confirms', () => {
+  const c = load(OPAQUE_HANDLE_PIN)
+  assert.equal(c.side, 'fp')
+  assert.equal(c.expected.confirmed, false)
+  assert.ok(c.covers.files.includes('src/server/kernel/oracles/tenancy-peer-unauth.ts'))
+  const v = run(c)
+  assert.equal(sig(v), `tenancy_canary/${c.tenancyCanary.rejectedBy}`, v.reason)
+  const twin = load(OPAQUE_HANDLE_PIN)
+  exOf(twin, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R'
+  assert.equal(sig(run(twin)), 'confirmed')
 })

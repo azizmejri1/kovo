@@ -122,14 +122,17 @@ parameters, which narrows it for signed links.
 The item-5 fix guessed credential semantics from hardcoded key-name word lists (`CRED_KEYS` / `CRED_FRAGS`), which
 rule R2 forbids. Those lists are gone. The CWE-306 anonymous probe is now proven credential-free structurally:
 
-- **Headers:** only RFC 9110 / Fetch transport headers are allowed (a wire-protocol allowlist, plus the `sec-fetch-*` /
-  `sec-ch-*` metadata prefixes). Any other header rejects, whatever its name, because a custom identity header may
-  authenticate out of band.
+- **Headers:** only RFC 9110 / Fetch transport headers are allowed, as an allowlist of exact registered names (never a
+  prefix, so a look-alike `sec-ch-*` name rejects). Any other header rejects, whatever its name, because a custom
+  identity header may authenticate out of band.
 - **Query string:** any query rejects (`invalid_tenant_attribution`). No key name can prove a parameter carries no
   credential, and a query copied verbatim from a victim control can still carry a token captured with the frame.
+- **REST read body / URL userinfo:** a REST-transport probe with any non-empty request body (text or JSON) rejects,
+  and so does a probe origin carrying userinfo (`@`). Both may carry a credential that no name can disprove.
 - **Values:** unchanged. No principal's non-transport header value (or a bearer/cookie part of one) may appear anywhere
   in the probe.
 
-Every query case is stricter than before (benign-named keys now reject too). The header rule is stricter except for
-browser-set fetch-metadata headers, which cannot carry a principal. The production seeded-read twins in
+Every query, header, and body case is at least as strict as before (benign-named keys and headers now reject too).
+Independent review pin: `tests/parity/corpus/r305-fp-unauth-opaque-handle-benign-query-probe.json` (an opaque handle
+that appears only in a teammate's response body is resent under a benign query key; the old name lists confirmed it). The production seeded-read twins in
 `tests/unauthenticated-exposure-and-peer-idor.test.ts` still confirm, and every FP pin still rejects.
