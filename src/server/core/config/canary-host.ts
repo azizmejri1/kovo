@@ -93,3 +93,9 @@ export function canaryListenerHosts(overrides: { host?: string; advertiseHost?: 
   ).trim()
   return { host: host || LOOPBACK_CANARY_HOST, advertiseHost }
 }
+
+/** Host minted into callback URLs: wildcard binds (Dockerized targets) use the advertised container-reachable host. */
+export function canaryUrlHost(boundAddress: string, advertiseHost: string): string {
+  const wildcard = boundAddress === '0.0.0.0' || boundAddress === '::'
+  return wildcard && advertiseHost ? advertiseHost : boundAddress
+}
