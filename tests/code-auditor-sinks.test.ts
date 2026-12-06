@@ -350,12 +350,106 @@ describe('code auditor sink index: sibling auth-guard asymmetry', () => {
           guardedHandlers: 2,
           unguardedLines: [5],
         })
-        assert.equal(byFile.get('src/billing.controller.ts')?.wrapper, 'UseGuards')
+        assert.equal(byFile.get('src/billing.controller.ts')?.wrapper, 'UseGuards(SeatGate)')
         assert.deepEqual(byFile.get('src/billing.controller.ts')?.unguardedLines, [9])
         assert.equal(byFile.get('api/notes.py')?.wrapper, 'Depends(current_principal)')
         assert.deepEqual(byFile.get('api/notes.py')?.unguardedLines, [7])
         assert.ok(!byFile.has('src/routes/uniform.js'))
       },
+    )
+  })
+})
+
+describe('code auditor sink index: NestJS guard-list arguments', () => {
+  const resolver = (lastGuard: string, classGuard = '') =>
+    [
+      '@Resolver()',
+      ...(classGuard ? [classGuard] : []),
+      'export class WidgetResolver {',
+      '  @Mutation(() => Widget)',
+      '  @UseGuards(SessionGuard, PolicyGuard(Perm.WIDGETS))',
+      '  async createWidget() { return {} }',
+      '  @Mutation(() => Widget)',
+      '  @UseGuards(',
+      '    SessionGuard,',
+      '    PolicyGuard(Perm.WIDGETS),',
+      '  )',
+      '  async updateWidget() { return {} }',
+      '  @Mutation(() => Widget)',
+      `  ${lastGuard}`,
+      '  async destroyWidget() { return {} }',
+      '}',
+    ].join('\n')
+
+  it('reports the per-guard wrapper a sibling lacks (whatever other guard it wears)', () => {
+    withRepo(
+      {
+        'src/a.resolver.ts': resolver('@UseGuards(SessionGuard)'),
+        'src/b.resolver.ts': resolver('@UseGuards(SessionGuard, NoPermissionGuard)'),
+      },
+      dir => {
+        const byFile = new Map(
+          buildCodeAuditorSinkIndex(dir).guardAsymmetries.map(a => [a.file, a]),
+        )
+        assert.deepEqual(byFile.get('src/a.resolver.ts'), {
+          file: 'src/a.resolver.ts',
+          wrapper: 'UseGuards(PolicyGuard)',
+          guardedHandlers: 2,
+          unguardedLines: [12],
+        })
+        assert.equal(byFile.get('src/b.resolver.ts')?.wrapper, 'UseGuards(PolicyGuard)')
+        assert.deepEqual(byFile.get('src/b.resolver.ts')?.unguardedLines, [12])
+      },
+    )
+  })
+
+  it('records every guard callee verbatim: a sibling wearing a different guard still lacks the shared one', () => {
+    withRepo(
+      {
+        'src/f.resolver.ts': resolver('@UseGuards(WorkspaceGuard)'),
+        'src/g.resolver.ts': resolver('@UseGuards(new SessionGuard(), AuditGuard)'),
+      },
+      dir => {
+        const byFile = new Map(
+          buildCodeAuditorSinkIndex(dir).guardAsymmetries.map(a => [a.file, a]),
+        )
+        // f: SessionGuard and PolicyGuard both on 2/3 siblings; the first-counted wrapper wins the tie.
+        assert.equal(byFile.get('src/f.resolver.ts')?.wrapper, 'UseGuards(SessionGuard)')
+        assert.deepEqual(byFile.get('src/f.resolver.ts')?.unguardedLines, [12])
+        // g: `new SessionGuard()` resolves to its constructor callee, so only PolicyGuard is missing.
+        assert.equal(byFile.get('src/g.resolver.ts')?.wrapper, 'UseGuards(PolicyGuard)')
+        assert.deepEqual(byFile.get('src/g.resolver.ts')?.unguardedLines, [12])
+      },
+    )
+  })
+
+  it('class-level guards apply to every method, including ones with their own guard list', () => {
+    withRepo(
+      {
+        'src/c.resolver.ts': resolver(
+          '@UseGuards(SessionGuard, NoPermissionGuard)',
+          '@UseGuards(TenantGuard)',
+        ),
+      },
+      dir => {
+        const asyms = buildCodeAuditorSinkIndex(dir).guardAsymmetries
+        assert.equal(asyms.length, 1)
+        assert.equal(asyms[0]?.wrapper, 'UseGuards(PolicyGuard)')
+        assert.deepEqual(asyms[0]?.unguardedLines, [13])
+      },
+    )
+  })
+
+  it('clean twin: every sibling wears the policy guard -> zero asymmetries', () => {
+    withRepo(
+      {
+        'src/d.resolver.ts': resolver('@UseGuards(SessionGuard, PolicyGuard(Perm.WIDGETS))'),
+        'src/e.resolver.ts': resolver(
+          '@UseGuards(SessionGuard, PolicyGuard(Perm.WIDGETS))',
+          '@UseGuards(TenantGuard)',
+        ),
+      },
+      dir => assert.deepEqual(buildCodeAuditorSinkIndex(dir).guardAsymmetries, []),
     )
   })
 })

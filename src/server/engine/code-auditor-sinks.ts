@@ -352,6 +352,8 @@ const NON_GATING_DECORATORS: ReadonlySet<string> = new Set([
 const DEF_LINE =
   /^\s*(export\s+)?(public\s+|private\s+|protected\s+)?(async\s+)?(def|function|fun|\w[\w<>,\s]*\s+\w+\s*\(|\w+\s*\()/
 
+const CLASS_DECL = /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+\w/
+
 interface HandlerSite {
   readonly line: number
   readonly wrappers: ReadonlySet<string>
@@ -407,12 +409,46 @@ function jsRouteSite(lines: readonly string[], i: number, m: RegExpExecArray): H
   return { line: i + 1, wrappers, publicHandler: isPublicHandler(args[0] ?? '') }
 }
 
-function decoratedSite(decorators: readonly string[], start: number, defLine: string): HandlerSite {
+/** Guard-list decorators whose ARGUMENTS are the protective wrappers (`@UseGuards(AuthGuard, PolicyGuard(..))`). */
+const GUARD_LIST_DECORATORS: ReadonlySet<string> = new Set(['UseGuards', 'Guards'])
+
+/**
+ * Every guard callee of the guard-list decorators, recorded verbatim (`UseGuards(PolicyGuard)`,
+ * `UseGuards(NoPermissionGuard)`): a guard's NAME is never interpreted, so a sibling missing a guard its peers wear is
+ * a purely structural asymmetry. A guard list with no identifiable callee (spread / computed) keeps the bare decorator
+ * name. `null` when no guard-list decorator is present.
+ */
+function guardListOf(decorators: readonly string[]): readonly string[] | null {
+  let found = false
+  const wrappers: string[] = []
+  for (const d of decorators) {
+    const base = decoratorName(d)?.split('.').pop() ?? ''
+    if (!GUARD_LIST_DECORATORS.has(base) || !d.includes('(')) continue
+    found = true
+    const callees = topLevelArgs(d.slice(d.indexOf('(') + 1))
+      .map(arg => calleeOf(arg.startsWith('new ') ? arg.slice(4).trimStart() : arg))
+      .filter((c): c is string => c !== null)
+    wrappers.push(...(callees.length > 0 ? callees.map(c => `${base}(${c})`) : [base]))
+  }
+  return found ? wrappers : null
+}
+
+function decoratedSite(
+  decorators: readonly string[],
+  start: number,
+  defLine: string,
+  classGuards: readonly string[],
+): HandlerSite {
   const wrappers = new Set<string>()
+  const guardList = guardListOf(decorators)
   for (const d of decorators) {
     const name = decoratorName(d)
+    if (guardList && GUARD_LIST_DECORATORS.has(name?.split('.').pop() ?? '')) continue
     if (name && !isRouteDecorator(d) && !NON_GATING_DECORATORS.has(name)) wrappers.add(name)
   }
+  for (const w of guardList ?? []) wrappers.add(w)
+  // Class-level guards run before (and in addition to) any method-level guard list, so every method inherits them.
+  for (const w of classGuards) wrappers.add(w)
   for (const dep of defLine.matchAll(/\bDepends\(\s*([A-Za-z_][\w.]*)/g))
     wrappers.add(`Depends(${dep[1]!})`)
   return {
@@ -427,6 +463,7 @@ function handlerSites(file: RepoSourceFile, derivedBuilders: ReadonlySet<string>
   const out: HandlerSite[] = []
   let decorators: string[] = []
   let decoratorStart = 0
+  let classGuards: readonly string[] = []
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!
     if (isCommentLine(line) && !/^\s*@/.test(line)) continue
@@ -453,9 +490,14 @@ function handlerSites(file: RepoSourceFile, derivedBuilders: ReadonlySet<string>
       decorators.push(line)
       continue
     }
+    if (CLASS_DECL.test(line)) {
+      classGuards = guardListOf(decorators) ?? []
+      decorators = []
+      continue
+    }
     if (decorators.length > 0 && line.trim() !== '') {
       if (decorators.some(isRouteDecorator) && DEF_LINE.test(line) && !/\bclass\b/.test(line)) {
-        out.push(decoratedSite(decorators, decoratorStart, line))
+        out.push(decoratedSite(decorators, decoratorStart, line, classGuards))
       }
       decorators = []
     }
