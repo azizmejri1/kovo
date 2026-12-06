@@ -307,6 +307,8 @@ interface TenancyPin {
   controls?: readonly string[]
   victimCanary?: string
   mutationCanary?: string
+  /** C-7: the ledger also lists the victim canary as a mint for the probe (requesting) persona, after the victim record. */
+  requesterOwnedMint?: 'victim_seed' | 'attacker_mutation'
   seq?: Readonly<Record<string, number>>
 }
 interface IntraRbacPin {
@@ -356,6 +358,9 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   },
   'v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp': {
     mode: 'write', anchor: 'before', mintedIn: 'setup', after: 'after', anon: ['anon_same_object'],
+  },
+  'tenancy-canary-requester-owned-canary-echo-fp': {
+    mode: 'read', anchor: 'seed', anon: ['denied'], requesterOwnedMint: 'victim_seed',
   },
   'v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp': {
     mode: 'delete', anchor: 'before', after: 'after', anon: ['anon_same_object'],
@@ -720,6 +725,10 @@ function tenancyVerdict(c: Case): Verdict & { rejectedBy?: string } {
       ? [{ canary: mutationCanary, ownerPersona: probe.actorPersona ?? '', ownerTenant: probe.actorTenant ?? '',
           purpose: 'attacker_mutation' as const }]
       : []),
+    ...(cfg.requesterOwnedMint
+      ? [{ canary: victimCanary ?? '', ownerPersona: probe.actorPersona ?? '', ownerTenant: probe.actorTenant ?? '',
+          purpose: cfg.requesterOwnedMint }]
+      : []),
   ]
   const attackerBaseline = cfg.attackerBaseline ? byId.get(cfg.attackerBaseline) : undefined
   const res = evaluateTenancyCanary({
@@ -982,6 +991,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     c10-fp-tenancy-review-bypass`,
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
+  'tenancy_canary/canary_owned_by_attacker_tenant': `
+    tenancy-canary-requester-owned-canary-echo-fp`,
   'tenancy_canary/victim_canary_not_deleted': `
     v10-tenancy-canary-opus-bypass-r3-delete-empty-list-session-lapse-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `

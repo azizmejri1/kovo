@@ -11,7 +11,7 @@ import {
   stripErrorSubtrees, targetsExactObject,
 } from './tenancy-secondary-fk.ts'
 import {
-  PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral,
+  PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral,
   type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 
@@ -225,4 +225,42 @@ export function victimCanaryDeleted(after: OracleExchangeLike, anchorFact: FactE
   const json = f.responseJson
   return (isSubstantiveSuccess(f) && (json === undefined || hasSubstantiveJson(json)))
     || emptiedCanaryList(stripErrorSubtrees(anchorFact.responseJson), json, canary)
+}
+
+export interface CanaryOwnershipInput {
+  readonly graph: EvidenceFactGraph; readonly anchor: OracleExchangeLike; readonly mode: string; readonly isBaseline: boolean
+  readonly victimTenant: string; readonly attackerTenant: string; readonly attackerPersona: string; readonly peer: boolean
+  readonly input: {
+    readonly victimCanary: string; readonly probeExchange: OracleExchangeLike
+    readonly hostMintLedger: readonly { readonly canary: string; readonly ownerTenant: string; readonly ownerPersona: string }[]
+  }
+}
+const isScalar = (v: unknown): v is string | number => typeof v === 'string' || typeof v === 'number'
+/** A record whose own scalar carries `canary` declares tenant marker `t` (e.g. the attacker's own inbox echoed into the data). */
+function tenantMarkedCarrier(node: unknown, canary: string, t: string, d = 0): boolean {
+  if (d > 8 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(x => tenantMarkedCarrier(x, canary, t, d + 1))
+  const ents = Object.entries(node as Record<string, unknown>)
+  if (ents.some(([, v]) => isScalar(v) && String(v).includes(canary))
+    && ents.some(([k, v]) => TENANT_MARKER_RE.test(k) && isScalar(v) && normStr(String(v)) === t)) return true
+  return ents.some(([, v]) => tenantMarkedCarrier(v, canary, t, d + 1))
+}
+/**
+ * C-7 victim-exclusive canary custody (fail-closed): a credited victim canary has NO host mint owned outside the victim tenant (or by the
+ * attacker persona for peers), and a cross-tenant seed-read canary is never carried by a record marked with the attacker tenant.
+ */
+export function canaryOwnershipVeto(w: CanaryOwnershipInput): string | null {
+  const { graph, input, victimTenant: vT, attackerTenant: aT, attackerPersona: aP, peer } = w, canary = input.victimCanary
+  const isAttacker = (t: string, p: string): boolean => t === aT && (!peer || p === aP)
+  for (const m of input.hostMintLedger) {
+    const t = normStr(m.ownerTenant), p = normStr(m.ownerPersona)
+    if (m.canary !== canary || (t === vT && !isAttacker(t, p))) continue
+    return isAttacker(t, p) ? 'canary_owned_by_attacker_tenant' : 'canary_not_exclusively_victim_owned'
+  }
+  if (w.mode !== 'read' || w.isBaseline || peer || !isNamedTenant(aT)) return null
+  const marked = [w.anchor, input.probeExchange].some(ex => {
+    const f = graph.exchangesById.get(oracleFactId(ex))
+    return f !== undefined && tenantMarkedCarrier(stripErrorSubtrees(responseLeaf(f)), canary, aT)
+  })
+  return marked ? 'canary_owned_by_attacker_tenant' : null
 }

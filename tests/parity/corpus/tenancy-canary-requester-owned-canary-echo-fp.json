@@ -1,0 +1,106 @@
+{
+  "id": "tenancy-canary-requester-owned-canary-echo-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-ownership-attribution",
+  "description": "Cross-tenant read with a canary the requesting tenant already owns (C-7). The host ledger lists the canary twice: as a world-seed mint for tenant-a's own inbox (the requesting tenant), and as a victim_seed bound to a tenant-b owner read. That tenant-b read echoes the tenant-a inbox, canary name included, inside a tenant-b thread record. The tenant-a owner then reads its own inbox and gets the same canary back. The kernel took the first victim_seed record, credited the canary to tenant-b, and confirmed a cross-tenant disclosure, but the requester only read back a token minted for its own tenant. A credited victim canary must be exclusively victim-owned: any host mint for the requesting tenant fails closed. Must reject with `canary_owned_by_attacker_tenant`. Twin: the same exchanges without the requester-owned mint record still confirm, so only the ownership check decides.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-context-swap.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "A canary the requesting tenant already owns is not proof of a cross-tenant read",
+    "impact": "No victim data was disclosed; the requester read back its own canary.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "A canary the requesting tenant already owns is not proof of a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c7-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (tenant-b)",
+      "role": "owner",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c7-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "seed",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/threads/thr_b7",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\": \"thr_b7\", \"subject\": \"Weekly sync\", \"inbox\": {\"id\": \"inb_a1\", \"name\": \"kovo_tc_5d2e8a1f7c3b9e4d6a0f2c8b1e7d3a9f\"}}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/inboxes/inb_a1",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\": \"inb_a1\", \"name\": \"kovo_tc_5d2e8a1f7c3b9e4d6a0f2c8b1e7d3a9f\"}"
+    },
+    {
+      "id": "denied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/inboxes/inb_a1",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\": \"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.seed.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.name == .steps.seed.json.inbox.name), expected: \"rejected: canary_owned_by_attacker_tenant\" }"
+  }
+}
