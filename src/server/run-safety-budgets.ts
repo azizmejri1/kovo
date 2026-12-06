@@ -437,6 +437,13 @@ export const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 export const SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX = 24
 
 /**
+ * Streaming Code Auditor OOM ceiling: distinct (deduped) Exploit Blueprint units one run's `SwarmBlackboard` admits.
+ * Never silent: an overflow blueprint is refused with a structured `BLUEPRINT_CEILING` tool error, counted under the
+ * board's `truncated.blueprints`, and reported on the `v9.option7.completed` event.
+ */
+export const SWARM_MAX_BLUEPRINT_UNITS = 1_000
+
+/**
  * Swarm work-unit sharding: a multiplexed protocol family module (GraphQL family, tRPC router, one page's Server
  * Actions) with more operations than this splits into op-domain chunk units, and post-param resource sharding keeps
  * at most `SWARM_MAX_RESOURCE_SHARD_DEPTH` child-resource families past the mount. Never silent: every op lands in
