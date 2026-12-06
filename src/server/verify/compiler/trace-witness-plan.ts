@@ -31,6 +31,10 @@ import {
   type WitnessEntityFactoryPort,
 } from './trace-witness-factory-seed.ts'
 import { isPatchableLeaf, seedSlotsOf, stringBodyLeaves } from './trace-witness-seed-slots.ts'
+import {
+  attackerStepInvalidDetail,
+  victimPersonaStepDetail,
+} from './trace-witness-step-diagnostics.ts'
 
 export { CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
@@ -544,8 +548,10 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
   for (const id of hopIds) {
     if (id === terminal.fact.exchangeId) continue
     const hop = byId(id)
-    const msg = `attacker step ${id} is not an approved-persona exchange before the terminal`
-    if (!hop || hop.fact.seq >= terminal.fact.seq) return fail('attacker_step_invalid', msg, key)
+    if (!hop || hop.fact.seq >= terminal.fact.seq) {
+      const msg = attackerStepInvalidDetail(id, facts, input.personas, terminal)
+      return fail('attacker_step_invalid', msg, key)
+    }
     hops.push(hop)
   }
   hops.sort((a, b) => a.fact.seq - b.fact.seq)
@@ -717,8 +723,8 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   if (anchorBase) {
     const baseErr = overLimit([anchorBase])
     if (baseErr) return baseErr
-    if (hops.some(h => h.persona === anchorBase.persona))
-      return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)
+    const victimHop = victimPersonaStepDetail(hops, anchorBase.persona, terminal)
+    if (victimHop) return fail('attacker_step_invalid', victimHop, key)
     return mkPlan(anchorBase.persona, {
       baselineRead: decision.baselineRead,
       secondaryFk: decision.secondaryFk,
@@ -750,8 +756,8 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     })
     return fail('no_victim_setup', detail, key)
   }
-  if (hops.some(h => h.persona === victim))
-    return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)
+  const victimHop = victimPersonaStepDetail(hops, victim, terminal)
+  if (victimHop) return fail('attacker_step_invalid', victimHop, key)
   if (allSeeds.size === 0) {
     const ops = setup.map(s => s.tpl.operationKey).join(', ')
     return fail(
