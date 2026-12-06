@@ -27,7 +27,8 @@ import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import { captureIntraTenantRbacSnapshot } from '../replay/kernel-input-snapshot.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { protocolOpIdOf, splitOperationSuffix } from '../../protocol/operation-key.ts'
-import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import { decodeFact } from '../inline/choreograph-primitives.ts'
+import { attackerProbeOf } from './probe-operation-key.ts'
 import { agentProofAttribution } from '../inline/exec-verify-finding-identity.ts'
 import {
   dispatchHostClaimCustody,
@@ -260,17 +261,9 @@ function bindRouterSiblingPremise(
   replay: WitnessReplaySuccess,
   round: WitnessReplayRound,
 ): IntraTenantRolePremise | null {
-  const probe = round.arms.attacker_probe
-    ? round.factLog.getExchange(round.arms.attacker_probe)
-    : undefined
+  const probe = attackerProbeOf(round)
   if (!probe) return null
-  const dec = decodeProtocolRequest({
-    origin: probe.origin,
-    method: probe.method,
-    path: probe.pathAndQuery,
-    headers: probe.requestHeaders,
-    ...(probe.rawRequestBody !== null ? { body: probe.rawRequestBody } : {}),
-  })
+  const dec = decodeFact(probe)
   const q = dec.key.pathTemplate.split('/').filter(Boolean)
   const c = (probe.pathAndQuery.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
   if (q.length !== c.length) return null

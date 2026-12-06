@@ -446,7 +446,7 @@ async function settleWitnessReplay(
     ...(deps.emit ? { emit: ev => deps.emit?.(ev) } : {}),
   })
   const resolved = replay.ok
-    ? resolveHostRolePremises(args, deps, replay.operationKey, oracle)
+    ? resolveHostRolePremises(args, deps, replay, oracle)
     : { premises: deps.hostRolePremises ?? [] }
   const hostRolePremises = resolved.premises
   const verdict = settleKernelVerdict({
