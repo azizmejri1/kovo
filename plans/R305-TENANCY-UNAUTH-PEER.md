@@ -116,3 +116,20 @@ Noted, not changed (tenancy-canary.ts is 4 B under the 35,840 B cap): the public
 every mode. It changes nothing unless a caller puts a credentialed probe into `anonExchanges`. The capability-URL
 residual from the first review still stands. Credential-named query keys now also cover presigned-signature
 parameters, which narrows it for signed links.
+
+### Opus pre-merge review R2 (semantic keyword heuristic)
+
+The item-5 fix guessed credential semantics from hardcoded key-name word lists (`CRED_KEYS` / `CRED_FRAGS`), which
+rule R2 forbids. Those lists are gone. The CWE-306 anonymous probe is now proven credential-free structurally:
+
+- **Headers:** only RFC 9110 / Fetch transport headers are allowed (a wire-protocol allowlist, plus the `sec-fetch-*` /
+  `sec-ch-*` metadata prefixes). Any other header rejects, whatever its name, because a custom identity header may
+  authenticate out of band.
+- **Query string:** any query rejects (`invalid_tenant_attribution`). No key name can prove a parameter carries no
+  credential, and a query copied verbatim from a victim control can still carry a token captured with the frame.
+- **Values:** unchanged. No principal's non-transport header value (or a bearer/cookie part of one) may appear anywhere
+  in the probe.
+
+Every query case is stricter than before (benign-named keys now reject too). The header rule is stricter except for
+browser-set fetch-metadata headers, which cannot carry a principal. The production seeded-read twins in
+`tests/unauthenticated-exposure-and-peer-idor.test.ts` still confirm, and every FP pin still rejects.

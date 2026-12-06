@@ -1178,8 +1178,32 @@ test('R3-05 review: a CWE-306 probe carrying a credential outside auth headers r
   const valued = load(QUERY_CRED_PIN)
   exOf(valued, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R?ref=parity-r305-teammate-c-7d41'
   assert.equal(sig(run(valued)), 'tenancy_canary/invalid_tenant_attribution')
-  // Benign, credential-free query parameters keep confirming.
-  const benign = load(QUERY_CRED_PIN)
-  exOf(benign, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R?include=comments'
-  assert.equal(sig(run(benign)), 'confirmed')
+  // Structural, not name-based: no query key name can prove a parameter credential-free, so any query on the
+  // anonymous probe rejects (fail closed), whatever the key is called.
+  const named = load(QUERY_CRED_PIN)
+  exOf(named, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R?include=comments'
+  assert.equal(sig(run(named)), 'tenancy_canary/invalid_tenant_attribution')
+  // Headers likewise: RFC 9110 / Fetch transport headers keep confirming; any other header rejects, whatever its name.
+  const clean = load(QUERY_CRED_PIN)
+  exOf(clean, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R'
+  const withProbeHeaders = (requestHeaders: Record<string, string>): string => {
+    const input = buildInput(clean)
+    const probe = { ...input.probeExchange, requestHeaders }
+    const anonExchanges = input.anonExchanges!.map(e =>
+      e.exchangeId === probe.exchangeId ? probe : e,
+    )
+    return sig(evaluateTenancyCanary({ ...input, probeExchange: probe, anonExchanges }))
+  }
+  assert.equal(
+    withProbeHeaders({
+      accept: 'application/json',
+      'sec-fetch-mode': 'cors',
+      'if-none-match': 'W/"1"',
+    }),
+    'confirmed',
+  )
+  assert.equal(
+    withProbeHeaders({ accept: 'application/json', 'x-client-context': 'opaque-value-0001' }),
+    'tenancy_canary/invalid_tenant_attribution',
+  )
 })
