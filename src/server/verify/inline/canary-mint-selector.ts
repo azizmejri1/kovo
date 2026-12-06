@@ -7,7 +7,10 @@
  * one while a kernel-eligible mint exists, this swaps in the eligible mint instead. Purely structural (purpose + the kernel's own
  * entropy predicate); it never weakens the kernel — the swapped-in mint still goes through the full untouched kernel.
  */
-import type { HostCanaryMintRecord, TenancyCanaryMode } from '../../kernel/oracles/tenancy-canary.ts'
+import type {
+  HostCanaryMintRecord,
+  TenancyCanaryMode,
+} from '../../kernel/oracles/tenancy-canary.ts'
 import { isHighEntropyTenancyCanary } from '../../kernel/oracles/tenancy-secondary-fk.ts'
 
 export interface CanaryMintSelectionInput {
@@ -21,7 +24,10 @@ export interface CanaryMintSelectionInput {
 }
 
 /** True when the kernel would accept `m` past its canary-shape gate in `mode` (read-mode baseline exemption preserved as-is). */
-export function isKernelEligibleVictimMint(mode: TenancyCanaryMode, m: HostCanaryMintRecord): boolean {
+export function isKernelEligibleVictimMint(
+  mode: TenancyCanaryMode,
+  m: HostCanaryMintRecord,
+): boolean {
   if (m.purpose === 'victim_seed') return isHighEntropyTenancyCanary(m.canary)
   return m.purpose === 'victim_baseline_id' && mode === 'read'
 }
@@ -31,7 +37,9 @@ export function isKernelEligibleVictimMint(mode: TenancyCanaryMode, m: HostCanar
  * reject). Otherwise returns the best eligible candidate: first match of each preference in order, then a bound mint, then the
  * first eligible candidate. `secondary_fk_write` uses its own evaluator and planner, so it is passed through untouched.
  */
-export function selectKernelEligibleMint(input: CanaryMintSelectionInput): HostCanaryMintRecord | undefined {
+export function selectKernelEligibleMint(
+  input: CanaryMintSelectionInput,
+): HostCanaryMintRecord | undefined {
   const { mode, selected } = input
   if (mode === 'secondary_fk_write') return selected
   if (selected && isKernelEligibleVictimMint(mode, selected)) return selected
