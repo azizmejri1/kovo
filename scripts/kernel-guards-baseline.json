@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 85,
-    "totalBytes": 2640997,
+    "manifestFiles": 86,
+    "totalBytes": 2646466,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -15,7 +15,7 @@
   },
   "files": {
     "src/server/composite-receipt.ts": {
-      "bytes": 128255,
+      "bytes": 128002,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,
@@ -347,6 +347,13 @@
       "bytes": 34561,
       "longLines": 0,
       "maxLineLength": 160,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/receipts/composite-clean-replay.ts": {
+      "bytes": 5745,
+      "longLines": 0,
+      "maxLineLength": 123,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
