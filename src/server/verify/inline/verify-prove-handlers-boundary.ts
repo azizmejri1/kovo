@@ -90,7 +90,9 @@ export async function handleProveAccessBoundary(
   const rawVuln = args.vulnClass ?? args.vuln_class
   // Explicit CWE-306 aliases (`missing_auth`, `cwe-306`, ...) take the kernel label; `unauthenticated_*` stays as is.
   const vulnClass =
-    typeof rawVuln === 'string' && rawVuln.trim() ? canonicalMissingAuthLabel(rawVuln.trim()) : undefined
+    typeof rawVuln === 'string' && rawVuln.trim()
+      ? canonicalMissingAuthLabel(rawVuln.trim())
+      : undefined
   // Authoritative label resolvers (`OracleSpec` registry + the CWE-306 kernel label), never a local regex table.
   const isAuthVuln = Boolean(
     vulnClass && (isAuthBypassLabel(vulnClass) || isMissingAuthenticationLabel(vulnClass)),

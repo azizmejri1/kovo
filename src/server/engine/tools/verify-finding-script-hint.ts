@@ -9,7 +9,10 @@
 import ts from 'typescript'
 
 /** Legacy single-call boundary proofs (`ctx.prove_access_boundary` / `ctx.proveAccessBoundary`) declare a vulnClass too. */
-const ACCESS_BOUNDARY_METHODS: ReadonlySet<string> = new Set(['prove_access_boundary', 'proveAccessBoundary'])
+const ACCESS_BOUNDARY_METHODS: ReadonlySet<string> = new Set([
+  'prove_access_boundary',
+  'proveAccessBoundary',
+])
 
 /** Mode D: the string `vulnClass` a script passes to `<ctx>.prove.<method>({ vulnClass })` (first call wins). */
 export function scriptProveVulnClass(script: string): string | undefined {
