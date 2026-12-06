@@ -4,7 +4,7 @@
  * callee body, which `classifyGuardBody` classifies by its own deny exits and role / permission comparisons (never by the
  * callee's or its arguments' names); a multi-line guard decorator keeps its `@Mutation` route; generalized key consumers; and
  * static governance `requiredPermissionFlags` (inline, `Object.freeze`, `OBJ.PROP`). Sibling attestation normalizes qualified /
- * `#gql:` refs, multi-word resolver stems and REST declarative-policy siblings.
+ * `#gql:` refs, exact multi-word resolver file stems and REST declarative-policy siblings.
  *
  * 0-FP clean twins: no callee body on disk, vacuous / ambiguous / return-only callees, authn-only callees, opt-out guards,
  * empty / capability-only flags, unread keys, key-name / constant-name shapes (`isAdminOnly`, `requiredRoles`,
@@ -386,9 +386,9 @@ const sibFiles: Files = {
     query('getWorkspace'),
   ]),
   [INVITE_FILE]: resolverClass('WorkspaceInvitationResolver', [
-    mutation('resendInvitation'),
-    mutation('sendInvitations', `WorkspaceAuthGuard, ${ADMIN_FLAGS}`),
-    mutation('deleteInvitation', `WorkspaceAuthGuard, ${ADMIN_FLAGS}`),
+    mutation('resendWorkspaceInvitation'),
+    mutation('sendWorkspaceInvitations', `WorkspaceAuthGuard, ${ADMIN_FLAGS}`),
+    mutation('deleteWorkspaceInvitation', `WorkspaceAuthGuard, ${ADMIN_FLAGS}`),
   ]),
   'packages/server/src/engine/core-modules/approved-access/approved-access.controller.ts': `
 @Controller('rest/approved-access')
@@ -411,7 +411,7 @@ export class ApprovedAccessController {
 const sibIndex = indexOf(sibFiles)
 const METADATA = (op: string, kind = 'mutation') => `POST /metadata#gql:${kind}:${op}`
 
-test('attestSiblingRolePremise: qualified refs, #gql: refs, multi-word resolver stems, REST declarative-policy siblings', () => {
+test('attestSiblingRolePremise: qualified refs, #gql: refs, exact multi-word resolver file stem, REST declarative-policy siblings', () => {
   const model = extractPolicyModel({ index: sibIndex, env: {} })
   const cases: Array<[string, string, string]> = [
     [
@@ -424,7 +424,12 @@ test('attestSiblingRolePremise: qualified refs, #gql: refs, multi-word resolver 
       'POST /metadata#gql:mutation:activateWorkspace',
       METADATA('updateWorkspace'),
     ],
-    ['resendInvitation', `${INVITE_FILE}:sendInvitations`, METADATA('resendInvitation')],
+    // Multi-word resolver file: the probed and sibling ops name the exact file stem (`workspaceinvitation`).
+    [
+      'resendWorkspaceInvitation',
+      `${INVITE_FILE}:sendWorkspaceInvitations`,
+      METADATA('resendWorkspaceInvitation'),
+    ],
   ]
   for (const [handler, sibling, operationKey] of cases) {
     const res = attestSiblingRolePremise('/nonexistent', handler, sibling, { model, operationKey })
@@ -432,9 +437,29 @@ test('attestSiblingRolePremise: qualified refs, #gql: refs, multi-word resolver 
     assert.equal(res.requiredRole, 'admin')
   }
   assert.equal(
-    resolveVerifiedRolePremise(model, METADATA('resendInvitation'))?.requiredRole,
+    resolveVerifiedRolePremise(model, METADATA('resendWorkspaceInvitation'))?.requiredRole,
     'admin',
   )
+  // Clean twin: ops naming only a word of the multi-word file stem (`invitation`) form no structural sibling group.
+  const partialStem = extractPolicyModel({
+    index: indexOf({
+      ...sibFiles,
+      [INVITE_FILE]: resolverClass('WorkspaceInvitationResolver', [
+        mutation('resendInvitation'),
+        mutation('sendInvitations', `WorkspaceAuthGuard, ${ADMIN_FLAGS}`),
+        mutation('deleteInvitation', `WorkspaceAuthGuard, ${ADMIN_FLAGS}`),
+      ]),
+    }),
+    env: {},
+  })
+  assert.equal(resolveVerifiedRolePremise(partialStem, METADATA('resendInvitation')), undefined)
+  const partial = attestSiblingRolePremise(
+    '/nonexistent',
+    'resendInvitation',
+    `${INVITE_FILE}:sendInvitations`,
+    { model: partialStem, operationKey: METADATA('resendInvitation') },
+  )
+  assert.equal(partial.attested, false)
   // REST: the sibling controller method carries only its declarative policy premise (no role rule).
   const rest = attestSiblingRolePremise(
     '/nonexistent',

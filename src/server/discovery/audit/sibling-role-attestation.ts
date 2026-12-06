@@ -178,23 +178,6 @@ const GQL_GROUP_MIN = 2
 /** Resource stem of a resolver file (`workspace-member.resolver.ts` -> `workspacemember`). */
 const fileStem = (file: string): string =>
   (basename(file).split('.')[0] ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
-/** Structural file-name words that never name a resource on their own (`admin-panel.resolver.ts` -> no `panel` stem). */
-const GENERIC_STEMS: ReadonlySet<string> = new Set(
-  'panel service module core base common admin shared default index'.split(' '),
-)
-/**
- * Resource stems an operation of a resolver file may name: the full stem, plus (for a multi-word file name such as
- * `workspace-invitation.resolver.ts`) its singular trailing resource noun (`invitation`, >= 4 chars, never a generic word).
- */
-function resolverStems(file: string): string[] {
-  const words = (basename(file).split('.')[0] ?? '').toLowerCase().split(/[-_]+/).filter(Boolean)
-  const full = words.join('').replace(/[^a-z0-9]/g, '')
-  const noun =
-    words.length > 1
-      ? words[words.length - 1]!.replace(/[^a-z0-9]/g, '').replace(/(?<=[^s])s$/, '')
-      : ''
-  return noun.length >= 4 && !GENERIC_STEMS.has(noun) && noun !== full ? [full, noun] : [full]
-}
 /** Model view the GraphQL resolver sibling fallback reads (weak-guard leads are optional: absent => fail closed). */
 type PremiseModel = Pick<PolicyModel, 'rolePremises'> &
   Partial<Pick<PolicyModel, 'guardLevelLeads'>>
@@ -233,15 +216,14 @@ function gqlResolverSiblings(model: PremiseModel, key: string): GqlResolverSibli
     weak.find(l => l.routeHint !== undefined && sameOperation(l.routeHint, key)) ??
     (bySymbol.length === 1 ? bySymbol[0] : undefined)
   const stem = lead ? fileStem(lead.file) : ''
-  const stems = lead ? resolverStems(lead.file).filter(s => s.length >= 3) : []
-  const namesStem = (op: string): boolean => stems.some(s => op.toLowerCase().includes(s))
-  if (!lead || stem.length < 3 || !namesStem(opId)) return undefined
+  if (!lead || stem.length < 3 || !opId.toLowerCase().includes(stem)) return undefined
   const byOp = new Map<string, ExtractedRolePremise>()
   for (const p of model.rolePremises) {
     const sib = GQL_MUTATION_RE.exec(p.operationHint)?.[1]
     if (!sib || p.kind === 'sibling_handler_premise' || p.file !== lead.file || sib === opId)
       continue
-    if (!namesStem(sib) || rankOf(floorOf(p.requiredRoles)) > rankOf('admin')) continue
+    if (!sib.toLowerCase().includes(stem) || rankOf(floorOf(p.requiredRoles)) > rankOf('admin'))
+      continue
     const prev = byOp.get(sib)
     if (!prev || rankOf(floorOf(p.requiredRoles)) > rankOf(floorOf(prev.requiredRoles)))
       byOp.set(sib, p)
