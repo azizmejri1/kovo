@@ -622,9 +622,6 @@ export const PREPASS_REQUEST_CEILING_STOP_REASON = 'prepass_request_ceiling'
  */
 export const MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS = { floor: 4, perBoundSlot: 1, ceiling: 32 } as const
 
-/** Reason-suffix marking a speculative (no ledger entity match) matrix-sweep fallback slot. */
-export const MATRIX_SWEEP_UNBOUND_FALLBACK_TAG = '[unbound]'
-
 export function resolveMatrixSweepUnboundFallbackCap(boundSlots: number): number {
   const d = MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS, bound = Number.isFinite(boundSlots) ? Math.max(0, Math.floor(boundSlots)) : 0
   return Math.min(d.ceiling, Math.max(d.floor, bound * d.perBoundSlot))
@@ -660,25 +657,6 @@ export const AUTORIZE_HARVEST_NAV_BUDGET = {
   bootstrapPages: 8,
   maxDepth: 3,
 } as const
-
-/**
- * Scaled tenant-header swap slot budget (`matrix-sweep-tenant-headers.ts`): scales with candidate routes above the
- * `floor` up to a finite `hardMax` DoS ceiling, replacing the legacy unscaled micro-cap.
- */
-export const TENANT_HEADER_SWAP_SLOT_BUDGET = {
-  floor: 12,
-  perRoute: 1,
-  hardMax: 64,
-} as const
-
-export function resolveTenantHeaderSwapSlotBudget(candidateRoutes: number, explicit?: number): number {
-  const d = TENANT_HEADER_SWAP_SLOT_BUDGET
-  if (explicit !== undefined && Number.isFinite(explicit)) {
-    return Math.max(0, Math.min(d.hardMax, Math.floor(explicit)))
-  }
-  const routes = Number.isFinite(candidateRoutes) ? Math.max(0, Math.floor(candidateRoutes)) : 0
-  return Math.min(d.hardMax, Math.max(d.floor, routes * d.perRoute))
-}
 
 // ---- Table bindings for the resolver sub-modules (`src/server/core/budgets/run-safety-budgets-*.ts`) ----
 

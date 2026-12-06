@@ -76,7 +76,6 @@ export const isSecondaryFkName = (raw: string): boolean => {
 }
 export const entityForFkName = (raw: string): string => FK_NORM_TO_ENTITY.get(normKey(raw)) ?? canonicalEntity(raw.replace(/_?id$/i, ''))
 export const isMutatingActionName = (name: string): boolean => { const n = name.trim(); return Boolean(n && !AUTH_SKIP_RE.test(n) && !READ_PREFIX_RE.test(n) && (MUTATING_PREFIX_RE.test(n) || MUTATING_INNER_RE.test(n))) }
-export const inferActionChildResource = (name: string): string => canonicalEntity(name.trim().replace(/^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove|destroy|assign|invite|transfer|revoke|rotate|generate)/i, '').replace(/(?:ServerAction|Action|Mutation|Handler)$/i, ''))
 function readBalancedGroup(src: string, openIdx: number, openChar: string, closeChar: string, maxChars: number): string | null {
   if (src[openIdx] !== openChar) return null
   let depth = 0, quote: string | null = null

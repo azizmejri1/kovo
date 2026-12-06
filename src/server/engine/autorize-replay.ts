@@ -17,7 +17,7 @@ import {
 } from '../boundary/cross-tenant-self-grant-guard.ts'
 import { isStaticAssetFrame } from '../core/discovery/harvest-route-class.ts'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
-import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+import { resolveMatrixSweepActors } from './principal-topology.ts'
 import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 import {
@@ -77,9 +77,9 @@ export interface ExecuteAutorizeReplayDeps {
   readonly vault: CapturedWireVaultPort
   readonly principals: readonly GridPrincipal[]
   readonly transport: AutorizeReplayTransport
-  readonly personaLedger?: PersonaObjectLedger | null
-  readonly personas?: ReadonlyMap<string, ResolvedPersona>
-  readonly allowedOrigins?: readonly string[]
+  readonly personaLedger: PersonaObjectLedger
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly allowedOrigins: readonly string[]
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
   readonly onCounter?: (name: AutorizeReplayCounter, delta: number) => void
@@ -110,9 +110,7 @@ export async function executeAutorizeReplay(
   }
   const actors = resolveMatrixSweepActors(deps.principals)
   const selfGrantIndex = selfGrantGuardIndexFor(deps.personas)
-  const allowed = new Set(
-    (deps.allowedOrigins ?? []).map(o => o.trim().toLowerCase()).filter(Boolean),
-  )
+  const allowed = new Set(deps.allowedOrigins.map(o => o.trim().toLowerCase()).filter(Boolean))
   const vetoCounts: Record<AutorizeDiffVeto, number> = {
     PUBLIC_OR_ANON: 0,
     DENIED_CLEAN: 0,
@@ -232,7 +230,7 @@ export async function executeAutorizeReplay(
       aborted = true
       break
     }
-    if (allowed.size > 0 && !allowed.has(frame.origin.toLowerCase())) continue
+    if (!allowed.has(frame.origin.toLowerCase())) continue
     const ownerActor = actors.byId.get(frame.persona)
     const fallbackId = ownerActor
       ? null

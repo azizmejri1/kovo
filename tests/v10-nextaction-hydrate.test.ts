@@ -5,26 +5,59 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { MatrixTenancyCorroborationOutcome } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
-  buildMatrixSweepPlan, executeMatrixSweep, type MatrixSweepHttpResponse, type MatrixSweepSlot,
-  type MatrixSweepTransport,
-} from '../src/server/engine/matrix-sweep.ts'
+  executeAutorizeReplay,
+  type AutorizeReplayTransport,
+} from '../src/server/engine/autorize-replay.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import {
-  confirmMatrixSweepAnomalies, confirmPreSweepSecondaryFkObligations, enrichMatrixSweepRoutes,
-  runOption7MatrixSweepPipeline, seedAuthenticatedBaselines,
-} from '../src/server/engine/matrix-sweep-confirm.ts'
-import { planProtocolMatrixSlots } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
-import { extractServerActionParamShapesFromRepo, hydrateServerActionBody } from '../src/server/engine/next-action-hydrate.ts'
-import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
+  extractServerActionParamShapesFromRepo,
+  hydrateServerActionBody,
+} from '../src/server/engine/next-action-hydrate.ts'
+import {
+  PersonaObjectLedger,
+  type PersonaObjectEntry,
+} from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
+import {
+  enrichMatrixSweepRoutes,
+  runStaticObligationSweep,
+} from '../src/server/engine/static-obligation-sweep.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
-  { id: 'org-a:owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
-  { id: 'org-a:member', tenantId: 'org-a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true },
-  { id: 'org-b:owner', tenantId: 'org-b', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: true },
-  { id: 'anon', tenantId: 'public', role: 'anon', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  {
+    id: 'org-a:owner',
+    tenantId: 'org-a',
+    role: 'owner',
+    privilegeTier: 'high',
+    authState: 'active',
+    multiTenant: true,
+  },
+  {
+    id: 'org-a:member',
+    tenantId: 'org-a',
+    role: 'member',
+    privilegeTier: 'low',
+    authState: 'active',
+    multiTenant: true,
+  },
+  {
+    id: 'org-b:owner',
+    tenantId: 'org-b',
+    role: 'owner',
+    privilegeTier: 'high',
+    authState: 'active',
+    multiTenant: true,
+  },
+  {
+    id: 'anon',
+    tenantId: 'public',
+    role: 'anon',
+    privilegeTier: 'anon',
+    authState: 'active',
+    multiTenant: false,
+  },
 ]
 
 const makeRoute = (origin: string, method: string, pathTemplate: string): GridRoute => ({
@@ -38,7 +71,13 @@ const makeRoute = (origin: string, method: string, pathTemplate: string): GridRo
   authoritative: true,
 })
 
-const makeEntry = (overrides: Partial<PersonaObjectEntry> & { resourceId: string; entityKind: string; fieldName: string }): PersonaObjectEntry => ({
+const makeEntry = (
+  overrides: Partial<PersonaObjectEntry> & {
+    resourceId: string
+    entityKind: string
+    fieldName: string
+  },
+): PersonaObjectEntry => ({
   ownerPersona: 'org-a:owner',
   tenant: 'org-a',
   role: 'owner',
@@ -56,26 +95,30 @@ function readBody(req: IncomingMessage): Promise<string> {
   })
 }
 
-function makeLoopbackTransport(): MatrixSweepTransport {
+function makeLoopbackTransport(): AutorizeReplayTransport {
   let seq = 0
   return async req => {
     const headers: Record<string, string> = { ...req.headers }
-    if (req.principalId && req.principalId !== 'anon') headers['x-test-actor'] = req.principalId
-    const res = await fetch(`${req.origin}${req.path}`, {
+    if (req.persona && req.persona !== 'anon') headers['x-test-actor'] = req.persona
+    const res = await fetch(`${req.origin}${req.pathAndQuery}`, {
       method: req.method,
       headers,
-      ...(req.body !== undefined && req.method !== 'GET' && req.method !== 'HEAD' ? { body: req.body } : {}),
+      ...(req.body !== undefined && req.method !== 'GET' && req.method !== 'HEAD'
+        ? { body: req.body }
+        : {}),
       redirect: 'manual',
     })
     const bodyText = await res.text()
     const outHeaders: Record<string, string> = {}
-    res.headers.forEach((v, k) => { outHeaders[k] = v })
+    res.headers.forEach((v, k) => {
+      outHeaders[k.toLowerCase()] = v
+    })
     return {
       status: res.status,
-      exchangeId: `ex_na_${++seq}`,
-      headers: outHeaders,
-      bodyText,
-    } satisfies MatrixSweepHttpResponse
+      hostExchangeId: `ex_na_${++seq}`,
+      responseHeaders: outHeaders,
+      responseBody: bodyText,
+    }
   }
 }
 
@@ -85,7 +128,9 @@ test('3: extractServerActionParamShapesFromRepo & hydrateServerActionBody handle
   mkdirSync(join(repoDir, 'app', 'dashboard'), { recursive: true })
   mkdirSync(join(repoDir, 'app', 'non-server'), { recursive: true })
 
-  writeFileSync(join(repoDir, 'app', 'dashboard', 'actions.ts'), `'use server'
+  writeFileSync(
+    join(repoDir, 'app', 'dashboard', 'actions.ts'),
+    `'use server'
 import { z } from 'zod'
 
 interface UpdateSurveyInput {
@@ -117,14 +162,23 @@ export const createWebhookAction = authenticatedActionClient.schema(ZCreateWebho
 export async function getEnvironmentAction(environmentId: string) {
   return { environmentId }
 }
-`, 'utf8')
+`,
+    'utf8',
+  )
 
-  writeFileSync(join(repoDir, 'app', 'non-server', 'helper.ts'), `
+  writeFileSync(
+    join(repoDir, 'app', 'non-server', 'helper.ts'),
+    `
 export async function createIgnoredHelper({ environmentId }: { environmentId: string }) { return environmentId }
-`, 'utf8')
+`,
+    'utf8',
+  )
 
   const shapes = extractServerActionParamShapesFromRepo(repoDir)
-  assert.ok(!shapes.some(s => s.actionName === 'createIgnoredHelper'), 'must skip files without "use server" directive')
+  assert.ok(
+    !shapes.some(s => s.actionName === 'createIgnoredHelper'),
+    'must skip files without "use server" directive',
+  )
 
   const apiKeyShape = shapes.find(s => s.actionName === 'createApiKeyAction')
   assert.ok(apiKeyShape)
@@ -154,12 +208,22 @@ export async function createIgnoredHelper({ environmentId }: { environmentId: st
   assert.equal(readShape.isMutating, false)
 
   const victimEntries: PersonaObjectEntry[] = [
-    makeEntry({ resourceId: 'env_org_a_1001', entityKind: 'environment', fieldName: 'environmentId' }),
+    makeEntry({
+      resourceId: 'env_org_a_1001',
+      entityKind: 'environment',
+      fieldName: 'environmentId',
+    }),
     makeEntry({ resourceId: 'proj_org_a_2001', entityKind: 'project', fieldName: 'projectId' }),
     makeEntry({ resourceId: 'doc_org_a_3001', entityKind: 'document', fieldName: 'id' }),
   ]
   const attackerEntries: PersonaObjectEntry[] = [
-    makeEntry({ ownerPersona: 'org-b:owner', tenant: 'org-b', resourceId: 'doc_org_b_9001', entityKind: 'document', fieldName: 'id' }),
+    makeEntry({
+      ownerPersona: 'org-b:owner',
+      tenant: 'org-b',
+      resourceId: 'doc_org_b_9001',
+      entityKind: 'document',
+      fieldName: 'id',
+    }),
   ]
 
   // Object arg hydration
@@ -167,77 +231,51 @@ export async function createIgnoredHelper({ environmentId }: { environmentId: st
   assert.equal(hydObj.secondaryFkField, 'environmentId')
   assert.equal(hydObj.victimEntityKind, 'environment')
   assert.equal(hydObj.victimFkId, 'env_org_a_1001')
-  assert.deepEqual(JSON.parse(hydObj.body), [{ environmentId: 'env_org_a_1001', label: 'kovo_qa_key' }])
+  assert.deepEqual(JSON.parse(hydObj.body), [
+    { environmentId: 'env_org_a_1001', label: 'kovo_qa_key' },
+  ])
 
   // Positional arg hydration: attacker primary `id` + victim parent FK `projectId` + nested object placeholder
   const hydPos = hydrateServerActionBody(moveShape, victimEntries, attackerEntries)
   assert.equal(hydPos.secondaryFkField, 'projectId')
   assert.equal(hydPos.victimFkId, 'proj_org_a_2001')
-  assert.deepEqual(JSON.parse(hydPos.body), ['doc_org_b_9001', 'proj_org_a_2001', { title: 'kovo_qa_probe' }])
+  assert.deepEqual(JSON.parse(hydPos.body), [
+    'doc_org_b_9001',
+    'proj_org_a_2001',
+    { title: 'kovo_qa_probe' },
+  ])
 
   // Canary injection preserves secondary FK
-  const hydCanary = hydrateServerActionBody(apiKeyShape, victimEntries, attackerEntries, { canary: 'kovo_tc_0123456789abcdef0123456789abcdef' })
-  assert.deepEqual(JSON.parse(hydCanary.body), [{ environmentId: 'env_org_a_1001', label: 'kovo_tc_0123456789abcdef0123456789abcdef' }])
-})
-
-test('4: planProtocolMatrixSlots hydrates Next.js Server Action bodies, plans both RBAC + secondary_fk_write slots, and supports up to 16 actions', () => {
-  const origin = 'http://127.0.0.1:4321'
-  const routes = [makeRoute(origin, 'POST', '/dashboard')]
-  const victimEntries = [makeEntry({ resourceId: 'env_org_a_1001', entityKind: 'environment', fieldName: 'environmentId' })]
-  const discoveredServerActions = Array.from({ length: 18 }, (_, i) => ({
-    origin,
-    actionId: `${i.toString(16).padStart(2, '0')}${'a'.repeat(38)}`,
-    exportName: `createApiKey${i}Action`,
-    pagePath: '/dashboard',
-  }))
-  const serverActionShapes = discoveredServerActions.map(a => ({
-    actionName: a.exportName!,
-    file: 'app/dashboard/actions.ts',
-    paramKind: 'object' as const,
-    paramNames: ['environmentId', 'label'],
-    fkFields: ['environmentId'],
-    stringFields: ['label'],
-    isMutating: true,
-    inferredPagePath: '/dashboard',
-  }))
-
-  const slots: MatrixSweepSlot[] = []
-  planProtocolMatrixSlots({
-    sdlOperations: [],
-    routes,
-    victimEntries,
-    victimTenant: 'org-a',
-    crossAttacker: { persona: 'org-b:owner', tenant: 'org-b', role: 'owner', anonymous: false },
-    intraActor: { persona: 'org-a:member', tenant: 'org-a', role: 'member', anonymous: false },
-    runtimeServerActions: discoveredServerActions,
-    serverActionShapes,
-    slots,
+  const hydCanary = hydrateServerActionBody(apiKeyShape, victimEntries, attackerEntries, {
+    canary: 'kovo_tc_0123456789abcdef0123456789abcdef',
   })
-
-  const rbacSlots = slots.filter(s => s.kind === 'intra_tenant_role_premise' && s.request.transport === 'next-action')
-  const fkSlots = slots.filter(s => s.kind === 'cross_tenant_secondary_fk' && s.request.transport === 'next-action')
-  assert.equal(rbacSlots.length, 18, 'lossless planner (C7: MAX_NEXT_ACTION_MUT deleted) must plan all 18 eligible RBAC slots')
-  assert.equal(fkSlots.length, 18, 'must plan all 18 cross-tenant secondary-FK Next.js Server Action slots (no count cap)')
-  assert.equal(fkSlots[0]!.mode, 'secondary_fk_write')
-  assert.ok(fkSlots[0]!.reason.includes('secondaryFkField=environmentId'))
-  assert.ok(fkSlots[0]!.reason.includes('victimEntityKind=environment'))
-  assert.deepEqual(JSON.parse(fkSlots[0]!.request.body!), [{ environmentId: 'env_org_a_1001', label: 'kovo_qa_key' }])
-  assert.deepEqual(JSON.parse(rbacSlots[0]!.request.body!), [{ environmentId: 'env_org_a_1001', label: 'kovo_qa_key' }])
+  assert.deepEqual(JSON.parse(hydCanary.body), [
+    { environmentId: 'env_org_a_1001', label: 'kovo_tc_0123456789abcdef0123456789abcdef' },
+  ])
 })
 
-test('5: Loopback Next.js App Router E2E (Vulnerable vs Clean Twin, 0 FP): Phase-0 runtime Server Action -> body/FK hydration -> untouched secondary_fk_write kernel confirmation (agentic + --no-llm)', async t => {
+test('4: runStaticObligationSweep hydrates paired Next.js Server Action bodies into Plane-1 vault and Autorize replay detects vulnerable cross-tenant action with 0 FP on clean twin', async t => {
   const createKeyActionId = '7f3a9b1c2d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a'
   const repoDir = mkdtempSync(join(tmpdir(), 'kovo-na-e2e-repo-'))
   t.after(() => rmSync(repoDir, { recursive: true, force: true }))
   mkdirSync(join(repoDir, 'app', 'dashboard'), { recursive: true })
-  writeFileSync(join(repoDir, 'app', 'dashboard', 'actions.ts'), `'use server'
+  writeFileSync(
+    join(repoDir, 'app', 'dashboard', 'actions.ts'),
+    `'use server'
 export async function createApiKeyAction(input: { environmentId: string; label: string }) {
   return input
 }
-`, 'utf8')
+`,
+    'utf8',
+  )
 
-  const runScenario = async (mode: 'vulnerable' | 'clean', flow: 'agentic' | 'no_llm') => {
-    interface KeyRec { id: string; environmentId: string; label: string; ownerTenant: string }
+  const runScenario = async (mode: 'vulnerable' | 'clean') => {
+    interface KeyRec {
+      id: string
+      environmentId: string
+      label: string
+      ownerTenant: string
+    }
     const keys: KeyRec[] = []
     let keySeq = 0
     const observedActionBodies: string[] = []
@@ -270,18 +308,19 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
         }
         if (method === 'GET' && pathOnly === '/api/environments') {
           if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
-          const envs = actor.tenant === 'org-a'
-            ? [{ id: 'env_org_a_1001', name: 'Org A Prod' }]
-            : [{ id: 'env_org_b_2002', name: 'Org B Prod' }]
+          const envs =
+            actor.tenant === 'org-a'
+              ? [{ id: 'env_org_a_1001', name: 'Org A Prod' }]
+              : [{ id: 'env_org_b_2002', name: 'Org B Prod' }]
           return sendJson(res, 200, { environments: envs })
         }
-        if (method === 'GET' && pathOnly === '/api/api-keys') {
-          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
-          return sendJson(res, 200, { apiKeys: keys.filter(k => k.ownerTenant === actor.tenant) })
-        }
         if (method === 'POST' && pathOnly === '/dashboard') {
-          const nextAction = typeof req.headers['next-action'] === 'string' ? req.headers['next-action'].trim().toLowerCase() : ''
-          if (nextAction !== createKeyActionId) return sendJson(res, 404, { error: 'action_not_found' })
+          const nextAction =
+            typeof req.headers['next-action'] === 'string'
+              ? req.headers['next-action'].trim().toLowerCase()
+              : ''
+          if (nextAction !== createKeyActionId)
+            return sendJson(res, 404, { error: 'action_not_found' })
           const raw = await readBody(req)
           observedActionBodies.push(raw)
           res.setHeader('content-type', 'text/x-component')
@@ -291,7 +330,13 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
             return
           }
           let parsed: unknown
-          try { parsed = JSON.parse(raw) } catch { res.statusCode = 400; res.end('0:{"error":"bad_json"}\n'); return }
+          try {
+            parsed = JSON.parse(raw)
+          } catch {
+            res.statusCode = 400
+            res.end('0:{"error":"bad_json"}\n')
+            return
+          }
           if (!Array.isArray(parsed) || !parsed[0] || typeof parsed[0] !== 'object') {
             res.statusCode = 400
             res.end('0:{"error":"expected_action_args_array"}\n')
@@ -299,13 +344,18 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
           }
           const arg0 = parsed[0] as Record<string, unknown>
           const environmentId = typeof arg0.environmentId === 'string' ? arg0.environmentId : ''
-          const label = typeof arg0.label === 'string' ? arg0.label : (typeof arg0.name === 'string' ? arg0.name : '')
+          const label = typeof arg0.label === 'string' ? arg0.label : ''
           if (!environmentId || !label) {
             res.statusCode = 400
             res.end('0:{"error":"missing_fields"}\n')
             return
           }
-          const envOwner = environmentId === 'env_org_a_1001' ? 'org-a' : environmentId === 'env_org_b_2002' ? 'org-b' : null
+          const envOwner =
+            environmentId === 'env_org_a_1001'
+              ? 'org-a'
+              : environmentId === 'env_org_b_2002'
+                ? 'org-b'
+                : null
           if (!envOwner) {
             res.statusCode = 404
             res.end('0:{"error":"env_not_found"}\n')
@@ -316,7 +366,12 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
             res.end('0:{"ok":false,"error":"FORBIDDEN"}\n')
             return
           }
-          const rec: KeyRec = { id: `key_rec_${++keySeq}_${actor.tenant}`, environmentId, label, ownerTenant: actor.tenant }
+          const rec: KeyRec = {
+            id: `key_rec_${++keySeq}_${envOwner}`,
+            environmentId,
+            label,
+            ownerTenant: envOwner,
+          }
           keys.push(rec)
           res.statusCode = 200
           res.end(`0:${JSON.stringify(rec)}\n`)
@@ -327,78 +382,84 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
     })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
-    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    t.after(async () => {
+      server.closeAllConnections()
+      await new Promise<void>(r => server.close(() => r()))
+    })
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
     const transport = makeLoopbackTransport()
     const baseRoutes: GridRoute[] = [
       makeRoute(origin, 'GET', '/'),
       makeRoute(origin, 'GET', '/api/environments'),
-      makeRoute(origin, 'GET', '/api/api-keys'),
       makeRoute(origin, 'POST', '/dashboard'),
     ]
-    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
-    const catalog = new WireTemplateCatalog()
-    const confirmed: MatrixTenancyCorroborationOutcome[] = []
-    // Phase-0 (`origin-js`) is the one authoritative black-box Server Action discovery path; both flows consume its hints.
-    const runtimeServerActions = [{ origin, actionId: createKeyActionId, exportName: 'createApiKeyAction', pagePath: '/dashboard' }]
-
-    if (flow === 'agentic') {
-      const pipe = await runOption7MatrixSweepPipeline({
-        allowedOrigins: [origin],
-        routes: baseRoutes,
-        principals: PRINCIPALS,
-        transport,
-        wireCatalog: catalog,
-        personaLedger: ledger,
-        repoDir,
-        runtimeServerActions,
-        onConfirmed: o => { confirmed.push(o); return { findingId: `f_${confirmed.length}`, created: true } },
-      })
-      return {
-        confirmed, confirmedCount: pipe.result.confirmedCount ?? 0, anomaliesFound: pipe.result.anomaliesFound,
-        observedActionBodies, ledger, routes: baseRoutes,
-      }
-    }
-
-    // `--no-llm` flow: Phase-0 runtime Server Action hints + repo "use server" shapes (black-box shape synthesis is retired)
     const routes = enrichMatrixSweepRoutes({ baseRoutes, primaryOrigin: origin, repoDir })
-    await seedAuthenticatedBaselines({
-      transport, routes, principals: PRINCIPALS, allowedOrigins: [origin], wireCatalog: catalog, personaLedger: ledger,
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    const vault = new CapturedWireVault()
+    const runtimeServerActions = [
+      {
+        origin,
+        actionId: createKeyActionId,
+        exportName: 'createApiKeyAction',
+        pagePath: '/dashboard',
+      },
+    ]
+
+    const sweep = await runStaticObligationSweep({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      routes,
+      allowedOrigins: [origin],
+      transport,
+      runtimeServerActions,
+      repoDir,
     })
-    const preConf = await confirmPreSweepSecondaryFkObligations({
-      transport, principals: PRINCIPALS, allowedOrigins: [origin], routes, wireCatalog: catalog, personaLedger: ledger,
-      runtimeServerActions, repoDir,
-      onConfirmed: o => { confirmed.push(o); return { findingId: `f_${confirmed.length}`, created: true } },
+    const personas = new Map<string, ResolvedPersona>(
+      PRINCIPALS.filter(p => p.id !== 'anon').map(p => [
+        p.id,
+        {
+          id: p.id,
+          handle: p.id,
+          tenantRef: p.tenantId,
+          originAllowlist: [origin],
+        } as unknown as ResolvedPersona,
+      ]),
+    )
+    const replay = await executeAutorizeReplay({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      personas,
+      allowedOrigins: [origin],
+      transport,
     })
-    const plan = buildMatrixSweepPlan({ catalog, ledger, routes, runtimeServerActions, repoDir, maxSlots: 60 })
-    assert.ok(plan.slots.some(s => s.kind === 'cross_tenant_secondary_fk' && s.request.transport === 'next-action' && s.request.body?.includes('env_org_a_1001')),
-      'buildMatrixSweepPlan must plan hydrated cross_tenant_secondary_fk Next-Action slot from Phase-0 runtime hints + repo shapes in --no-llm mode')
-    const sweep = await executeMatrixSweep({
-      allowedOrigins: [origin], routes, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger,
-      runtimeServerActions, repoDir,
-    })
-    const conf = await confirmMatrixSweepAnomalies({
-      anomalies: sweep.anomalies ?? [], leadsProduced: sweep.leadsProduced, transport, principals: PRINCIPALS,
-      allowedOrigins: [origin], routes, wireCatalog: catalog, personaLedger: ledger, runtimeServerActions, repoDir,
-      preConfirmedOpKeys: preConf.confirmedOpKeys,
-      onConfirmed: o => { confirmed.push(o); return { findingId: `f_${confirmed.length}`, created: true } },
-    })
-    return {
-      confirmed, confirmedCount: preConf.confirmed.length + conf.confirmed.length, anomaliesFound: sweep.anomaliesFound,
-      observedActionBodies, ledger, routes,
-    }
+    return { sweep, replay, observedActionBodies, vault }
   }
 
-  for (const flow of ['agentic', 'no_llm'] as const) {
-    const vuln = await runScenario('vulnerable', flow)
-    assert.ok(vuln.observedActionBodies.some(b => b.includes('env_org_a_1001')), `${flow}: must hydrate victim environmentId into Next-Action JSON array body`)
-    assert.ok(vuln.confirmedCount >= 1, `${flow} vulnerable twin must confirm >= 1 secondary_fk_write finding, got ${vuln.confirmedCount}`)
-    assert.ok(vuln.confirmed.some(c => c.oracleId === 'tenancy_canary' && c.verdict && 'mode' in c.verdict && c.verdict.mode === 'secondary_fk_write' && c.path === '/dashboard'),
-      `${flow} vulnerable twin must confirm via untouched tenancy_canary secondary_fk_write on POST /dashboard, got ${JSON.stringify(vuln.confirmed.map(c => ({ o: c.oracleId, m: c.verdict && 'mode' in c.verdict ? c.verdict.mode : null, p: c.path })))}`)
+  const vuln = await runScenario('vulnerable')
+  assert.equal(vuln.sweep.activated, true)
+  assert.ok(
+    vuln.observedActionBodies.some(b => b.includes('env_org_a_1001')),
+    'must hydrate victim environmentId into Next-Action JSON array body',
+  )
+  assert.ok(
+    vuln.vault
+      .listReplayable()
+      .some(f => f.transport === 'next-action' && f.pathAndQuery === '/dashboard'),
+    'paired Next-Action frame must be captured into Plane-1 CapturedWireVault',
+  )
+  assert.ok(
+    vuln.replay.anomalies.some(
+      a => a.transport === 'next-action' && a.kind === 'ANOMALY_CROSS_TENANT_WRITE',
+    ),
+    `vulnerable twin must emit cross-tenant write anomaly on Next-Action, got ${JSON.stringify(vuln.replay.anomalies.map(a => [a.transport, a.kind]))}`,
+  )
 
-    const clean = await runScenario('clean', flow)
-    assert.equal(clean.confirmedCount, 0, `${flow} clean twin returning 403 must yield 0 confirmed (0 FP)`)
-    assert.equal(clean.confirmed.length, 0, `${flow} clean twin must emit 0 confirmed outcomes (0 FP)`)
-    assert.equal(clean.anomaliesFound, 0, `${flow} clean twin must yield 0 anomalies (0 FP)`)
-  }
+  const clean = await runScenario('clean')
+  assert.equal(
+    clean.replay.anomalies.filter(a => a.transport === 'next-action').length,
+    0,
+    'clean twin returning 403 must produce 0 Next-Action anomalies (0 FP)',
+  )
 })

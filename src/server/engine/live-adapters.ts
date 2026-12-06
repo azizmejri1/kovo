@@ -83,7 +83,7 @@ import {
   v9Wave2RoundOf,
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver } from './live-turn-driver.ts'
-import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
+import { resolveMatrixSweepActors } from './principal-topology.ts'
 import {
   attachSessionContextBudget,
   attachSessionStaticSurface,

@@ -22,9 +22,10 @@ import {
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
-import {
-  buildMatrixSweepPlan,
-} from '../src/server/engine/matrix-sweep.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
+import { executeAutorizeReplay } from '../src/server/engine/autorize-replay.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 
 // Host-minted, >=128-bit, non-degenerate canaries (32 hex chars after the prefix).
@@ -936,7 +937,8 @@ test('v10 matrix-sweep: unconditional deterministic plan feeds the live tenancy 
   const setup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'matrix-target' })
   const itemId = (setup.responseJson as { id: string }).id
 
-  const catalog = new WireTemplateCatalog()
+  const vault = new CapturedWireVault()
+  const catalog = new WireTemplateCatalog({ vault })
   catalog.record({ origin, method: 'GET', path: `/api/items/${itemId}`, responseStatus: 200, responseBody: JSON.stringify(setup.responseJson), personaLabel: 'org-a:owner' })
   catalog.record({ origin, method: 'POST', path: '/api/orgs/org-a/api-keys/rotate', requestBody: JSON.stringify({ label: 'x' }),
     responseStatus: 200, responseBody: JSON.stringify({ keys: [{ id: 'key_9' }] }), personaLabel: 'org-a:owner' })
@@ -956,31 +958,71 @@ test('v10 matrix-sweep: unconditional deterministic plan feeds the live tenancy 
       enclosingSymbol: 'POST', missingPredicates: ['organizationId'], secondaryFkFields: ['role'], severityHint: 'high', summary: 'permissive mass assignment' },
   ]
 
-  const plan = buildMatrixSweepPlan({ catalog, ledger, obligations })
-  assert.equal(plan.counts.cross_tenant_primary_id >= 1, true, JSON.stringify(plan.counts))
-  assert.equal(plan.counts.cross_tenant_secondary_fk >= 1, true, JSON.stringify(plan.counts))
-  assert.equal(plan.counts.intra_tenant_role_premise >= 1, true, JSON.stringify(plan.counts))
-  assert.equal(plan.counts.permissive_mass_assignment >= 1, true, JSON.stringify(plan.counts))
-  const intra = plan.slots.filter(slot => slot.kind === 'intra_tenant_role_premise')
-  assert.equal(intra.every(slot => slot.requiresExplicitPremise && slot.requiredRole === 'owner'), true)
-  assert.equal(plan.slots.every(slot => slot.attackerPersona !== 'org-b:owner' || slot.oracleId === 'tenancy_canary'), true)
-
-  const again = buildMatrixSweepPlan({ catalog, ledger, obligations })
-  assert.equal(again.sweepId, plan.sweepId)
-  assert.deepEqual(again.slots.map(slot => slot.slotId), plan.slots.map(slot => slot.slotId))
-
-  const primary = plan.slots.find(slot => slot.kind === 'cross_tenant_primary_id')
+  assert.equal(obligations.length, 3)
+  const leakySeed = await call(origin, 'GET', `/api/leaky/items/${itemId}`, owner)
+  assert.equal(leakySeed.status, 200)
+  const leakyFrame = vault.record({
+    origin,
+    method: 'GET',
+    path: `/api/leaky/items/${itemId}`,
+    requestHeaders: { accept: 'application/json' },
+    responseStatus: leakySeed.status,
+    responseHeaders: { 'content-type': 'application/json' },
+    responseBody: JSON.stringify(leakySeed.responseJson ?? {}),
+    personaLabel: 'org-a:owner',
+    hostExchangeId: leakySeed.exchangeId,
+  })
+  assert.ok(leakyFrame)
+  const gridPrincipals: readonly GridPrincipal[] = [
+    ...PERSONAS.map(p => ({
+      id: p.handle,
+      tenantId: p.tenant,
+      role: p.role,
+      privilegeTier: (p.role === 'owner' ? 'high' : 'low') as 'high' | 'low',
+      authState: 'active' as const,
+      multiTenant: false,
+    })),
+    { id: 'anon', tenantId: 'public', role: 'anon', privilegeTier: 'anon', authState: 'unverified', multiTenant: false },
+  ]
+  const resolvedPersonas = new Map<string, ResolvedPersona>(
+    PERSONAS.map(p => [
+      p.handle,
+      { id: p.handle, handle: p.handle, tenantRef: p.tenant, originAllowlist: [origin] } as unknown as ResolvedPersona,
+    ]),
+  )
+  const replay = await executeAutorizeReplay({
+    vault,
+    personaLedger: ledger,
+    principals: gridPrincipals,
+    personas: resolvedPersonas,
+    allowedOrigins: [origin],
+    transport: async req => {
+      const actor = req.persona ? PERSONAS.find(p => p.handle === req.persona) : undefined
+      const r = actor
+        ? await call(req.origin, req.method, req.pathAndQuery, actor)
+        : await anonCall(req.origin, req.method, req.pathAndQuery)
+      return {
+        status: r.status,
+        responseHeaders: { 'content-type': 'application/json' },
+        responseBody: JSON.stringify(r.responseJson ?? {}),
+        hostExchangeId: r.exchangeId,
+      }
+    },
+  })
+  const primary = replay.anomalies.find(
+    a => a.kind === 'ANOMALY_CROSS_TENANT_READ' && a.pathAndQuery === `/api/leaky/items/${itemId}`,
+  )
   assert.ok(primary)
   assert.equal(primary.attackerTenant, 'org-b')
-  const probe = await call(origin, primary.request.method, primary.request.path, attacker)
-  assert.equal(probe.status, 200, `${primary.slotId} ${primary.request.path}`)
-  const anon = await anonCall(origin, primary.request.method, primary.request.path)
+  const probe = await call(origin, primary.method, primary.pathAndQuery, attacker)
+  assert.equal(probe.status, 200, `${primary.captureId} ${primary.pathAndQuery}`)
+  const anon = await anonCall(origin, primary.method, primary.pathAndQuery)
   const verdict = evaluateTenancyCanary({
     mode: 'read', victimCanary: READ_CANARY, hostMintLedger: mintLedger(setup.exchangeId),
     victimSetupExchange: toTenancy(setup, 1), probeExchange: toTenancy(probe, 2), anonExchanges: [toTenancy(anon, 3)], transcript: [],
   })
   assert.equal(verdict.confirmed, true, verdict.reason)
-  assert.equal(verdict.operationKey, primary.request.operationKey)
+  assert.equal(verdict.operationKey, primary.operationKey)
 })
 
 test('v10 kernel upgrade #2: intra-tenant RBAC enum-role escalation, benign PATCH readback, and capability-unlock', () => {

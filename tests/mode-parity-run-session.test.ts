@@ -383,3 +383,213 @@ test('RunGraph.browser, CapturedWireVault -> PersonaObjectLedger subscription, a
     'shared $0 Autorize pre-swarm stage confirms cross-tenant read via untouched kernel',
   )
 })
+
+test('C25 W1-B: single Plane-1 pre-swarm cutover wires session.entityFactory (Mode-1 mints_ok > 0, setupWriteExchanges > 0), assertNoCrossTenantSelfGrant, and tenant_headers_hydrated (vulnerable TP, clean twin 0 FP)', async t => {
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `kovo-c25-w1b-${mode}-`))
+    const storage = new Store(dir)
+    const { runId } = await setupApprovedRun(storage, {
+      environment: 'public',
+      seeds: [ORIGIN],
+      tier: 2,
+      budgetRequests: 200,
+      personas: [
+        {
+          handle: 'org_a_owner',
+          roleLabel: 'org-a owner',
+          tenantRef: 'org-a',
+          authKind: 'bearer',
+          secret: `tok_c25_a_${randomUUID().replace(/-/g, '')}`,
+        },
+        {
+          handle: 'org_b_owner',
+          roleLabel: 'org-b owner',
+          tenantRef: 'org-b',
+          authKind: 'bearer',
+          secret: `tok_c25_b_${randomUUID().replace(/-/g, '')}`,
+        },
+      ],
+    })
+    storage.upsertEndpoint({
+      runId,
+      origin: ORIGIN,
+      method: 'POST',
+      pathTemplate: '/api/widgets',
+      source: 'openapi',
+    })
+    storage.upsertEndpoint({
+      runId,
+      origin: ORIGIN,
+      method: 'GET',
+      pathTemplate: '/api/widgets/:id',
+      source: 'openapi',
+    })
+    storage.updateRun(runId, { status: 'running', phase: 'threat_model' })
+    const canaryBroker = new CanaryBroker({ storage })
+    t.after(() => {
+      disposeRunScope(runId)
+      storage.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    let nextWidgetId = 500
+    let selfGrantWireCalls = 0
+    const widgets = new Map<string, { id: string; tenant: string; title: string }>([
+      ['widget_a_1001', { id: 'widget_a_1001', tenant: 'org-a', title: 'Initial Org A Widget' }],
+    ])
+    const tenantOf = (persona: string | null): string | null =>
+      persona === 'org_a_owner' ? 'org-a' : persona === 'org_b_owner' ? 'org-b' : null
+
+    const widgetBroker = {
+      executeHttp: async (req: BrokerHttpRequest) => {
+        const persona = req.persona ?? null
+        const tenant = tenantOf(persona)
+        const reply = (status: number, payload: unknown) => ({
+          origin: req.origin,
+          finalOrigin: req.origin,
+          redirectOrigins: [],
+          method: req.method,
+          pathAndQuery: req.pathAndQuery,
+          personaHandle: persona,
+          status,
+          mediaType: 'application/json',
+          reqHeaders: req.headers ?? {},
+          respHeaders: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          durationMs: 1,
+        })
+        if (req.pathAndQuery === '/api/members/invite') {
+          selfGrantWireCalls += 1
+          return reply(200, { ok: true })
+        }
+        if (!tenant) return reply(401, { error: 'unauthenticated' })
+        if (req.method === 'POST' && req.pathAndQuery === '/api/widgets') {
+          const parsed = req.body ? (JSON.parse(req.body) as { title?: string }) : {}
+          const id = `widget_${tenant.replace('-', '')}_${++nextWidgetId}`
+          const row = { id, tenant, title: parsed.title ?? 'untitled' }
+          widgets.set(id, row)
+          return reply(201, row)
+        }
+        const m = /^\/api\/widgets\/([^/]+)$/.exec(req.pathAndQuery.split('?')[0] ?? '')
+        if (req.method === 'GET' && m) {
+          const row = widgets.get(m[1]!)
+          if (!row) return reply(404, { error: 'not_found' })
+          if (mode === 'clean' && row.tenant !== tenant) return reply(403, { error: 'forbidden' })
+          return reply(200, row)
+        }
+        return reply(404, { error: 'not_found' })
+      },
+    }
+
+    const graph = composeRun(
+      {
+        storage,
+        broker: widgetBroker as never,
+        personaAuth: new PersonaAuthManager(),
+        canaryBroker,
+        profiles: [],
+        signal: new AbortController().signal,
+        maxDurationMs: 60_000,
+        permitted: () => true,
+      },
+      storage.run(runId),
+    )
+    // Pre-populate Plane-1 vault with:
+    //  1) create recipe (`POST /api/widgets`) + `x-tenant-id` header (triggers Mode-1 mint + tenant_headers_hydrated),
+    //  2) detail read (`GET /api/widgets/widget_a_1001`) with NO list anchor,
+    //  3) cross-tenant self-grant invite (`POST /api/members/invite` naming `org_a_owner`) -> must be blocked!
+    graph.capturedWireVault.record({
+      origin: ORIGIN,
+      method: 'POST',
+      path: '/api/widgets',
+      requestHeaders: { 'content-type': 'application/json', 'x-tenant-id': 'org-a' },
+      requestBody: JSON.stringify({ title: 'Baseline Widget' }),
+      responseStatus: 201,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({
+        id: 'widget_a_1001',
+        tenant: 'org-a',
+        title: 'Baseline Widget',
+      }),
+      personaLabel: 'org_a_owner',
+      hostExchangeId: 'ex-seed-create',
+    })
+    graph.capturedWireVault.record({
+      origin: ORIGIN,
+      method: 'GET',
+      path: '/api/widgets/widget_a_1001',
+      requestHeaders: { accept: 'application/json' },
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({
+        id: 'widget_a_1001',
+        tenant: 'org-a',
+        title: 'Initial Org A Widget',
+      }),
+      personaLabel: 'org_a_owner',
+      hostExchangeId: 'ex-seed-get',
+    })
+    graph.capturedWireVault.record({
+      origin: ORIGIN,
+      method: 'POST',
+      path: '/api/members/invite',
+      requestHeaders: { 'content-type': 'application/json' },
+      requestBody: JSON.stringify({ note: 'team invite', member: 'org_a_owner' }),
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({ invited: true }),
+      personaLabel: 'org_a_owner',
+      hostExchangeId: 'ex-seed-invite',
+    })
+
+    const nullSource = createNullTurnSource()
+    let mintsOk = 0
+    let recipesLearned = 0
+    const summary = await runRunSession(graph, storage.run(runId), {
+      ...nullSource,
+      drive: async session => {
+        const res = await nullSource.drive(session)
+        const counters = session.entityFactory.snapshotCounters()
+        mintsOk = counters['fixture.mints_ok']
+        recipesLearned = counters['fixture.recipes_learned']
+        return res
+      },
+    })
+
+    const events = storage.eventsAfter(runId, 0)
+    const headerHydrated = events.find(e => e.kind === 'autorize.ledger.tenant_headers_hydrated')
+    assert.ok(headerHydrated, `${mode}: must emit autorize.ledger.tenant_headers_hydrated`)
+    assert.ok(Number(headerHydrated.detail?.observed ?? 0) >= 1)
+    assert.deepEqual(headerHydrated.detail?.headerNames, ['x-tenant-id'])
+
+    const completedEv = events.find(e => e.kind === 'autorize.pre_swarm.completed')
+    assert.ok(completedEv, `${mode}: must emit autorize.pre_swarm.completed`)
+    assert.ok(
+      Number(completedEv.detail?.framesSkippedSelfGrant ?? 0) >= 1,
+      `${mode}: assertNoCrossTenantSelfGrant must block cross-tenant self-grant replay`,
+    )
+    assert.equal(selfGrantWireCalls, 0, `${mode}: self-grant invite must never reach the wire`)
+    assert.ok(
+      recipesLearned >= 1,
+      `${mode}: entityFactory must learn POST /api/widgets from Plane-1 vault`,
+    )
+
+    if (mode === 'clean') {
+      assert.equal(summary.confirmedPersisted, 0, 'clean twin must persist 0 findings (0 FP)')
+      continue
+    }
+    assert.ok(mintsOk >= 1, `vulnerable twin: expected fixture.mints_ok >= 1, got ${mintsOk}`)
+    assert.ok(
+      Number(completedEv.detail?.fixtureMintsOk ?? 0) >= 1,
+      'autorize.pre_swarm.completed must report fixtureMintsOk >= 1',
+    )
+    assert.ok(
+      Number(completedEv.detail?.setupWriteExchanges ?? 0) >= 1,
+      'autorize.pre_swarm.completed must report setupWriteExchanges >= 1',
+    )
+    assert.ok(
+      summary.confirmedPersisted >= 1,
+      'vulnerable twin must persist >= 1 Mode-1 kernel-confirmed finding through FindingSink',
+    )
+  }
+})

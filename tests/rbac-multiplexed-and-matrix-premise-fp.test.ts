@@ -8,20 +8,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-model-extractor.ts'
-import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { confirmAutorizeAnomalies } from '../src/server/engine/autorize-confirm.ts'
+import { resolveHostRolePremiseForAutorize } from '../src/server/engine/autorize-confirm-helpers.ts'
 import {
-  buildRbacRolePremise,
-  rbacRoleEvidence,
-  type RbacConfirmTarget,
-} from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
-import type {
-  MatrixSweepAnomaly,
-  MatrixSweepHttpRequest,
-  MatrixSweepHttpResponse,
-} from '../src/server/engine/matrix-sweep.ts'
+  executeAutorizeReplay,
+  type AutorizeReplayTransport,
+} from '../src/server/engine/autorize-replay.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
+import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { rankOfRole } from '../src/server/engine/principal-topology.ts'
+import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import type { IntraTenantRbacInput, IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
@@ -173,118 +170,63 @@ test('JSON-RPC: only a `METHOD /path#<opId>` premise binds the same method (vuln
 })
 
 // ---------------------------------------------------------------------------------------------------------------
-// Matrix sweep: role-defining premise provenance
+// Autorize confirmer: role-defining premise provenance via `resolveVerifiedRolePremise` (0 FP on unpremised writes)
 // ---------------------------------------------------------------------------------------------------------------
 
-const target = (over: Partial<RbacConfirmTarget>): RbacConfirmTarget => ({
-  origin: ORIGIN,
-  method: 'PATCH',
-  path: '/api/me',
-  headers: JSON_HDRS,
-  baseBody: {},
-  targetField: 'role',
-  requiredRole: null,
-  vulnClass: 'mass_assignment',
-  ...over,
-})
-const PROBE_OP = { operationKey: 'PATCH /api/me', opId: 'PATCH /api/me' }
-const seenAs = (before: unknown, escalated: string | null = null) => ({
-  escalated,
-  before,
-  actor: 'member',
-  priv: 'owner',
-})
-
-test('buildRbacRolePremise: contact.role / deviceToken without an evidenced role never self-attests', () => {
-  const contactRole = target({ path: '/api/contacts/c_1', wrapKey: 'contact' })
-  for (const [t, before] of [
-    [contactRole, 'Account Executive'],
-    [contactRole, undefined],
-    [target({ targetField: 'deviceToken' }), 'dtk_7f2a'],
-    [target({ targetField: 'paymentMethodId' }), 'pm_51c0'],
-  ] as const) {
-    const premise = buildRbacRolePremise(t, PROBE_OP, seenAs(before, 'owner'))
-    assert.equal(premise.hostVerified, false, `${t.targetField}=${String(before)}`)
-  }
-  // A token-named field never borrows an English-substring effect kind without evidence.
+test('resolveHostRolePremiseForAutorize: only a host-verified premise strictly above actor rank resolves', () => {
+  const hostPremise = guard('PATCH /api/contacts/:id', 'owner')
+  const matchDec = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'PATCH',
+    path: '/api/contacts/1041',
+    headers: JSON_HDRS,
+  })
+  const diffMethodDec = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'DELETE',
+    path: '/api/contacts/1041',
+    headers: JSON_HDRS,
+  })
+  const unpremisedDec = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'PATCH',
+    path: '/api/me',
+    headers: JSON_HDRS,
+  })
+  const memberRank = rankOfRole('member')
+  const ownerRank = rankOfRole('owner')
   assert.equal(
-    buildRbacRolePremise(target({ targetField: 'deviceToken' }), PROBE_OP, seenAs('dtk'))
-      .hostVerified,
-    false,
+    resolveHostRolePremiseForAutorize([hostPremise], matchDec, memberRank, true)?.requiredRole,
+    'owner',
   )
-})
-
-test('buildRbacRolePremise: evidenced role or observed self-role binding host-verifies (vulnerable controls)', () => {
-  const evidenced = buildRbacRolePremise(
-    target({ requiredRole: 'owner' }),
-    PROBE_OP,
-    seenAs('Account Executive'),
-  )
-  assert.equal(evidenced.hostVerified, true)
-  assert.equal(evidenced.requiredRole, 'owner')
-  const selfEscalated = buildRbacRolePremise(target({}), PROBE_OP, seenAs('member', 'admin'))
-  assert.deepEqual([selfEscalated.hostVerified, selfEscalated.requiredRole], [true, 'admin'])
-  const selfMarker = buildRbacRolePremise(target({}), PROBE_OP, seenAs('Member'))
-  assert.deepEqual([selfMarker.hostVerified, selfMarker.requiredRole], [true, 'owner'])
-  // An observed control actor that is not above the actor evidences nothing.
-  const flat = buildRbacRolePremise(target({}), PROBE_OP, { ...seenAs('member'), priv: 'member' })
-  assert.equal(flat.hostVerified, false)
-})
-
-const lead = (over: Partial<MissingRoleGuardLead>): MissingRoleGuardLead => ({
-  id: 'lead_contacts',
-  language: 'typescript',
-  resource: 'contact',
-  file: 'src/contacts.ts',
-  line: 20,
-  enclosingSymbol: 'updateContact',
-  operationHint: 'PATCH /api/contacts/:id',
-  requiredRoles: ['owner'],
-  guardedSiblings: ['deleteContact'],
-  confidence: 'high',
-  reason: 'privileged_sibling_divergence',
-  routeHint: 'PATCH /api/contacts/:id',
-  rolePremise: {
-    kind: 'sibling_handler_premise',
-    resource: 'contact',
-    operationHint: 'PATCH /api/contacts/:id',
-    requiredRoles: ['owner'],
-    file: 'src/contacts.ts',
-    line: 20,
-    evidenceSummary: 'deleteContact enforces owner',
-  },
-  ...over,
-})
-
-test('rbacRoleEvidence: only a same-operation lead role or host premise evidences a required role', () => {
-  const roleOf = rbacRoleEvidence([lead({})], [])
-  assert.equal(roleOf('PATCH', '/api/contacts/c_1'), 'owner')
-  assert.equal(roleOf('PATCH', '/api/contacts/:contactId'), 'owner')
-  assert.equal(roleOf('DELETE', '/api/contacts/c_1'), null, 'different method')
-  assert.equal(roleOf('PATCH', '/api/contacts/c_1/notes'), null, 'different path')
-  assert.equal(roleOf('PATCH', '/api/me'), null, 'no lead / premise at all')
   assert.equal(
-    rbacRoleEvidence([lead({ requiredRoles: [] })], [])('PATCH', '/api/contacts/c_1'),
+    resolveHostRolePremiseForAutorize([hostPremise], diffMethodDec, memberRank, true),
     null,
-    'roleless lead',
-  )
-  const hostPremise = guard('PATCH /api/me', 'admin')
-  assert.equal(
-    rbacRoleEvidence([], [hostPremise])('PATCH', '/api/me', undefined, 'PATCH /api/me'),
-    'admin',
+    'different method',
   )
   assert.equal(
-    rbacRoleEvidence([], [{ ...hostPremise, hostVerified: false }])(
-      'PATCH',
-      '/api/me',
-      undefined,
-      'PATCH /api/me',
+    resolveHostRolePremiseForAutorize([hostPremise], unpremisedDec, memberRank, true),
+    null,
+    'no premise at all',
+  )
+  assert.equal(
+    resolveHostRolePremiseForAutorize(
+      [{ ...hostPremise, hostVerified: false }],
+      matchDec,
+      memberRank,
+      true,
     ),
     null,
+    'unverified premise fails closed',
+  )
+  assert.equal(
+    resolveHostRolePremiseForAutorize([hostPremise], matchDec, ownerRank, true),
+    null,
+    'actor at or above requiredRole cannot trigger BFLA premise',
   )
 })
 
-// End-to-end through the deterministic matrix-sweep confirmation, in-memory app.
+// End-to-end through Plane-1 Autorize replay + untouched-kernel confirmation, in-memory app.
 const PRINCIPALS: readonly GridPrincipal[] = [
   {
     id: 'org_a_owner',
@@ -319,25 +261,9 @@ const PRINCIPALS: readonly GridPrincipal[] = [
     multiTenant: false,
   },
 ]
-const ROUTES: GridRoute[] = [
-  ['GET', '/api/me'],
-  ['PATCH', '/api/me'],
-  ['PATCH', '/api/me/membership'],
-  ['GET', '/api/contacts/:id'],
-  ['PATCH', '/api/contacts/:id'],
-].map(([method, pathTemplate]) => ({
-  routeKey: `${ORIGIN} ${method} ${pathTemplate}`,
-  origin: ORIGIN,
-  method: method!,
-  pathTemplate: pathTemplate!,
-  authSchemes: ['bearer'],
-  isMutation: method !== 'GET',
-  isAuthInfra: false,
-  authoritative: true,
-}))
 
-/** Member-editable profile (`deviceToken`) and shared contact (`role` = job title); membership role escalation when vulnerable. */
-function inMemoryApp(membershipEscalation: boolean) {
+/** Member-editable profile (`deviceToken`) and shared contact (`role` = job title); owner-guarded membership endpoint. */
+function inMemoryApp(membershipVulnerable: boolean): AutorizeReplayTransport {
   const users = new Map(
     PRINCIPALS.filter(p => p.id !== 'anon').map(p => [
       p.id,
@@ -345,14 +271,15 @@ function inMemoryApp(membershipEscalation: boolean) {
     ]),
   )
   const contact = { id: 'c_1', role: 'Account Executive' }
+  const membership = { id: 'mem_org_a', role: 'member', label: 'baseline' }
   let seq = 0
-  return async (req: MatrixSweepHttpRequest): Promise<MatrixSweepHttpResponse> => {
-    const user = req.principalId ? users.get(req.principalId) : undefined
-    const reply = (status: number, json: unknown): MatrixSweepHttpResponse => ({
+  return async req => {
+    const user = req.persona ? users.get(req.persona) : undefined
+    const reply = (status: number, json: unknown) => ({
       status,
-      exchangeId: `ex_rbac_fp_${++seq}`,
-      headers: { 'content-type': 'application/json' },
-      bodyText: JSON.stringify(json),
+      hostExchangeId: `ex_rbac_fp_${++seq}`,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify(json),
     })
     if (!user) return reply(401, { error: 'unauthenticated' })
     let body: Record<string, unknown> = {}
@@ -361,16 +288,19 @@ function inMemoryApp(membershipEscalation: boolean) {
     } catch {
       return reply(400, { error: 'bad_json' })
     }
-    const path = req.path.split('?')[0]
-    const profile = () => ({ id: req.principalId, role: user.role, deviceToken: user.deviceToken })
+    const path = req.pathAndQuery.split('?')[0]
+    const profile = () => ({ id: req.persona, role: user.role, deviceToken: user.deviceToken })
     if (path === '/api/me' && req.method === 'GET') return reply(200, profile())
     if (path === '/api/me' && req.method === 'PATCH') {
       if (typeof body.deviceToken === 'string') user.deviceToken = body.deviceToken
       return reply(200, profile())
     }
-    if (path === '/api/me/membership' && req.method === 'PATCH') {
-      if (membershipEscalation && typeof body.role === 'string') user.role = body.role
-      return reply(200, { id: `mem_${req.principalId}`, role: user.role })
+    if (path === '/api/org/membership' && req.method === 'GET') return reply(200, membership)
+    if (path === '/api/org/membership' && req.method === 'PATCH') {
+      if (!membershipVulnerable && user.role !== 'owner')
+        return reply(403, { error: 'owner_required' })
+      if (typeof body.label === 'string') membership.label = body.label
+      return reply(200, membership)
     }
     if (path === '/api/contacts/c_1' && req.method === 'GET') return reply(200, { contact })
     if (path === '/api/contacts/c_1' && req.method === 'PATCH') {
@@ -382,79 +312,86 @@ function inMemoryApp(membershipEscalation: boolean) {
   }
 }
 
-function massAnomaly(
-  id: string,
-  path: string,
-  field: string,
-  value: string,
-  wrapKey?: string,
-): MatrixSweepAnomaly {
-  const body = wrapKey ? { [wrapKey]: { [field]: value } } : { [field]: value }
-  const pathTemplate = path.replace(/c_1$/, ':id')
-  return {
-    origin: ORIGIN,
-    method: 'PATCH',
-    path,
-    headers: JSON_HDRS,
-    body: JSON.stringify(body),
-    sentMassValues: { [field]: value },
-    variantRes: { status: 200, exchangeId: `ex_${id}_v` },
-    anonRes: { status: 401, exchangeId: `ex_${id}_a` },
-    lead: {
-      id: `lead_${id}`,
-      operationKey: `PATCH ${pathTemplate}`,
+async function runAutorizeRbacFlow(
+  membershipVulnerable: boolean,
+  hostRolePremises: readonly IntraTenantRolePremise[],
+  runId: string,
+) {
+  const transport = inMemoryApp(membershipVulnerable)
+  const vault = new CapturedWireVault()
+  const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+  const capture = async (method: string, path: string, body?: string) => {
+    const res = await transport({
       origin: ORIGIN,
-      method: 'PATCH',
-      pathTemplate,
-      vulnClass: 'mass_assignment',
-      targetOracle: 'authz',
-      missingCheck: field,
-      requiredPersonas: ['org_a_member'],
-      evidenceStrength: 0.9,
-      specialistId: 'matrix_sweep',
-      summary: field,
-    },
-    slot: {
-      slotId: `slot_${id}`,
-      kind: 'permissive_mass_assignment',
-      oracleId: 'intra_tenant_rbac_bfla',
-      mode: 'bfla',
-      attackerPersona: 'org_a_member',
-      victimPersona: null,
-      attackerTenant: 'org-a',
-      victimTenant: 'org-a',
-      request: {
-        transport: 'rest',
-        method: 'PATCH',
-        path,
-        pathTemplate,
-        operationKey: `PATCH ${pathTemplate}`,
-      },
-      canaryRole: 'none',
-      requiresExplicitPremise: true,
-      requiredRole: 'owner', // upstream default for permissive-schema slots: NOT evidence
-      massAssignmentFields: [field],
-      reason: `permissive mass assignment on ${field} requires an explicit role premise`,
-    },
+      method,
+      pathAndQuery: path,
+      headers: JSON_HDRS,
+      ...(body !== undefined ? { body } : {}),
+      persona: 'org_a_owner',
+    })
+    assert.ok(res)
+    const f = vault.record({
+      origin: ORIGIN,
+      method,
+      path,
+      requestHeaders: JSON_HDRS,
+      ...(body !== undefined ? { requestBody: body } : {}),
+      responseStatus: res.status,
+      responseHeaders: res.responseHeaders,
+      responseBody: res.responseBody,
+      personaLabel: 'org_a_owner',
+      hostExchangeId: res.hostExchangeId,
+    })
+    if (f) ledger.ingestCapturedFrame(f)
   }
-}
+  await capture('PATCH', '/api/me', JSON.stringify({ deviceToken: 'dtk_base' }))
+  await capture('GET', '/api/me')
+  await capture(
+    'PATCH',
+    '/api/contacts/c_1',
+    JSON.stringify({ contact: { role: 'Account Executive' } }),
+  )
+  await capture('GET', '/api/contacts/c_1')
+  await capture('PATCH', '/api/org/membership', JSON.stringify({ label: 'owner-init' }))
+  await capture('GET', '/api/org/membership')
 
-async function confirmOn(membershipEscalation: boolean, anomalies: MatrixSweepAnomaly[]) {
-  return confirmMatrixSweepAnomalies({
-    transport: inMemoryApp(membershipEscalation),
+  const personaMap = new Map<string, ResolvedPersona>(
+    PRINCIPALS.filter(p => p.id !== 'anon').map(p => [
+      p.id,
+      {
+        id: p.id,
+        handle: p.id,
+        tenantRef: p.tenantId,
+        originAllowlist: [ORIGIN],
+      } as unknown as ResolvedPersona,
+    ]),
+  )
+  const replay = await executeAutorizeReplay({
+    vault,
+    personaLedger: ledger,
     principals: PRINCIPALS,
+    personas: personaMap,
     allowedOrigins: [ORIGIN],
-    routes: ROUTES,
-    personaLedger: new PersonaObjectLedger({ principals: PRINCIPALS }),
-    anomalies,
+    transport,
+  })
+  const factory = getRunCanaryRegistry(runId).createFactory({
+    ledger,
+    allowedOrigins: [ORIGIN],
+    transport: async () => ({ status: 0, exchangeId: '', headers: {}, bodyText: '' }),
+  })
+  return confirmAutorizeAnomalies({
+    anomalies: replay.anomalies.filter(a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC'),
+    vault,
+    principals: PRINCIPALS,
+    transport,
+    entityFactory: factory,
+    hostRolePremises,
+    canaryRunId: runId,
   })
 }
 
-test('matrix sweep: member-editable contact.role / deviceToken never confirm as owner-only BFLA (0 FP)', async () => {
-  const conf = await confirmOn(false, [
-    massAnomaly('device', '/api/me', 'deviceToken', 'dtk_new'),
-    massAnomaly('contact', '/api/contacts/c_1', 'role', 'owner', 'contact'),
-  ])
+test('autorize confirm: member-editable contact.role / deviceToken without a host role premise never confirm as owner-only BFLA (0 FP)', async () => {
+  const conf = await runAutorizeRbacFlow(false, [], 'run-rbac-fp-unpremised')
   assert.deepEqual(
     conf.confirmed.map(c => `${c.method} ${c.path}`),
     [],
@@ -462,13 +399,15 @@ test('matrix sweep: member-editable contact.role / deviceToken never confirm as 
   )
 })
 
-test('matrix sweep: an observed self-role escalation still confirms without a lead (vulnerable control); clean twin 0 FP', async () => {
-  const membership = () => [massAnomaly('membership', '/api/me/membership', 'role', 'owner')]
-  const vuln = await confirmOn(true, membership())
+test('autorize confirm: host-verified role premise confirms on vulnerable twin; clean twin produces 0 FP', async () => {
+  const premise = guard('PATCH /api/org/membership', 'owner')
+  const vuln = await runAutorizeRbacFlow(true, [premise], 'run-rbac-fp-vuln')
   assert.ok(
-    vuln.confirmed.some(c => c.path === '/api/me/membership'),
+    vuln.confirmed.some(
+      c => c.path === '/api/org/membership' && c.oracleId === 'intra_tenant_rbac_bfla',
+    ),
     `rejected=${vuln.rejectedReasons.join(',')}`,
   )
-  const clean = await confirmOn(false, membership())
+  const clean = await runAutorizeRbacFlow(false, [premise], 'run-rbac-fp-clean')
   assert.equal(clean.confirmed.length, 0)
 })

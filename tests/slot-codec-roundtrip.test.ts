@@ -14,10 +14,8 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import {
-  inferIdSlotFromRequest,
-  substituteVictimIdInRequest,
-} from '../src/server/engine/matrix-sweep-protocol-slots.ts'
+import { rebindFrameEntityId } from '../src/server/engine/autorize-confirm-helpers.ts'
+import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import {
   BidirectionalSlotCodec,
   decodeWireEnvelope,
@@ -35,8 +33,18 @@ function assertLensLaws(
   req: WireEnvelopeInput,
   slotPath: string,
   nextValue: SlotValue,
-  opts?: { readonly expectedCoerced?: SlotValue; readonly checkFraming?: (encoded: ReturnType<typeof encodeWireEnvelope>, orig: WireEnvelopeInput) => void },
-): { readonly before: SlotTree; readonly after: SlotTree; readonly encoded: ReturnType<typeof encodeWireEnvelope> } {
+  opts?: {
+    readonly expectedCoerced?: SlotValue
+    readonly checkFraming?: (
+      encoded: ReturnType<typeof encodeWireEnvelope>,
+      orig: WireEnvelopeInput,
+    ) => void
+  },
+): {
+  readonly before: SlotTree
+  readonly after: SlotTree
+  readonly encoded: ReturnType<typeof encodeWireEnvelope>
+} {
   const before = decodeWireEnvelope(req)
   const roundTripped = encodeWireEnvelope(before)
 
@@ -51,7 +59,10 @@ function assertLensLaws(
 
   // Snapshot original leaf values to prove immutability of `before` and non-interference on sibling leaves.
   const beforeSnapshot = new Map(before.leaves.map(l => [l.path, l.value]))
-  assert.ok(before.nodes.has(slotPath), `expected slot "${slotPath}" in ${before.format} tree; got [${[...before.nodes.keys()].join(', ')}]`)
+  assert.ok(
+    before.nodes.has(slotPath),
+    `expected slot "${slotPath}" in ${before.format} tree; got [${[...before.nodes.keys()].join(', ')}]`,
+  )
 
   // Law 2: PutGet — patch -> encode -> re-decode yields `nextValue` at `slotPath` and leaves all siblings intact.
   const patched = patchWireSlot(before, slotPath, nextValue)
@@ -69,26 +80,47 @@ function assertLensLaws(
     headers: encoded.headers,
     ...(encoded.body !== undefined ? { body: encoded.body } : {}),
   })
-  assert.equal(redecoded.format, before.format, `PutGet format drifted: ${before.format} -> ${redecoded.format}`)
+  assert.equal(
+    redecoded.format,
+    before.format,
+    `PutGet format drifted: ${before.format} -> ${redecoded.format}`,
+  )
   const expectedVal = opts?.expectedCoerced !== undefined ? opts.expectedCoerced : nextValue
-  assert.equal(redecoded.nodes.get(slotPath)?.value, expectedVal, `PutGet target slot "${slotPath}" mismatch`)
+  assert.equal(
+    redecoded.nodes.get(slotPath)?.value,
+    expectedVal,
+    `PutGet target slot "${slotPath}" mismatch`,
+  )
 
   for (const [p, oldVal] of beforeSnapshot) {
     if (p === slotPath) continue
-    assert.equal(redecoded.nodes.get(p)?.value, oldVal, `PutGet disturbed sibling slot "${p}" in ${before.format}`)
+    assert.equal(
+      redecoded.nodes.get(p)?.value,
+      oldVal,
+      `PutGet disturbed sibling slot "${p}" in ${before.format}`,
+    )
   }
 
   // Law 3: PutPut — sequential patch to same slot equals single patch with final value.
   const patchedTwice = patchWireSlot(patched, slotPath, 'putput_final_val')
   const patchedOnce = patchWireSlot(before, slotPath, 'putput_final_val')
-  assert.equal(encodeWireEnvelope(patchedTwice).body, encodeWireEnvelope(patchedOnce).body, `PutPut body mismatch for ${before.format}`)
-  assert.equal(encodeWireEnvelope(patchedTwice).path, encodeWireEnvelope(patchedOnce).path, `PutPut path mismatch for ${before.format}`)
+  assert.equal(
+    encodeWireEnvelope(patchedTwice).body,
+    encodeWireEnvelope(patchedOnce).body,
+    `PutPut body mismatch for ${before.format}`,
+  )
+  assert.equal(
+    encodeWireEnvelope(patchedTwice).path,
+    encodeWireEnvelope(patchedOnce).path,
+    `PutPut path mismatch for ${before.format}`,
+  )
 
   return { before, after: redecoded, encoded }
 }
 
 test('1: application/json — GetPut, PutGet, PutPut across nested objects, arrays, path segments, and query params', () => {
-  const prettyBody = '{\n  "id": "doc_a_1001",\n  "nested": {\n    "projectId": "proj_a_1",\n    "count": 3,\n    "active": true\n  },\n  "tags": ["alpha", "beta"]\n}'
+  const prettyBody =
+    '{\n  "id": "doc_a_1001",\n  "nested": {\n    "projectId": "proj_a_1",\n    "count": 3,\n    "active": true\n  },\n  "tags": ["alpha", "beta"]\n}'
   const req: WireEnvelopeInput = {
     method: 'PATCH',
     path: '/api/v1/workspaces/ws_100/docs/doc_a_1001?expand=owner&rev=2',
@@ -127,7 +159,10 @@ test('2: application/x-www-form-urlencoded — GetPut/PutGet/PutPut preserving r
   const { encoded } = assertLensLaws(req, 'body.projectId', 'proj_b_2002', {
     checkFraming: enc => {
       // Untouched raw encoding (`tok%2F123`, `Hello+World`) and order stay verbatim.
-      assert.equal(enc.body, 'csrf=tok%2F123&projectId=proj_b_2002&title=Hello+World&tag=one&tag=two')
+      assert.equal(
+        enc.body,
+        'csrf=tok%2F123&projectId=proj_b_2002&title=Hello+World&tag=one&tag=two',
+      )
     },
   })
   assert.equal(encoded.format, 'form-urlencoded')
@@ -135,7 +170,9 @@ test('2: application/x-www-form-urlencoded — GetPut/PutGet/PutPut preserving r
   // Duplicate key addressing (`body.tag[1]`) and special characters round-trip cleanly.
   assertLensLaws(req, 'body.tag[1]', 'two & three=four', {
     checkFraming: enc => {
-      assert.ok(enc.body!.startsWith('csrf=tok%2F123&projectId=proj_a_1001&title=Hello+World&tag=one&tag='))
+      assert.ok(
+        enc.body!.startsWith('csrf=tok%2F123&projectId=proj_a_1001&title=Hello+World&tag=one&tag='),
+      )
     },
   })
 })
@@ -165,17 +202,25 @@ test('3: multipart/form-data — boundary-preserving GetPut/PutGet/PutPut (CRLF,
   const req: WireEnvelopeInput = {
     method: 'POST',
     path: '/api/upload',
-    headers: { 'Content-Type': `multipart/form-data; boundary="${boundary}"`, 'Content-Length': String(crlfBody.length) },
+    headers: {
+      'Content-Type': `multipart/form-data; boundary="${boundary}"`,
+      'Content-Length': String(crlfBody.length),
+    },
     body: crlfBody,
   }
 
   assertLensLaws(req, 'body.organizationId', 'org_b_2002', {
     checkFraming: enc => {
       assert.equal(enc.headers['Content-Type'], `multipart/form-data; boundary="${boundary}"`)
-      assert.equal(enc.headers['Content-Length'], String(new TextEncoder().encode(enc.body!).byteLength))
+      assert.equal(
+        enc.headers['Content-Length'],
+        String(new TextEncoder().encode(enc.body!).byteLength),
+      )
       assert.ok(enc.body!.includes(`--${boundary}\r\n`))
       assert.ok(enc.body!.endsWith(`--${boundary}--\r\n`))
-      assert.ok(enc.body!.includes('X-Custom-Header: keep-me\r\n\r\nPNG_BINARY_PLACEHOLDER_BYTES\r\n'))
+      assert.ok(
+        enc.body!.includes('X-Custom-Header: keep-me\r\n\r\nPNG_BINARY_PLACEHOLDER_BYTES\r\n'),
+      )
     },
   })
 
@@ -192,7 +237,12 @@ test('3: multipart/form-data — boundary-preserving GetPut/PutGet/PutPut (CRLF,
   const lfBoundary = 'simpleBoundary42'
   const lfBody = `preamble-note\n--${lfBoundary}\nContent-Disposition: form-data; name="id"\n\nitem_1\n--${lfBoundary}--\nepilogue-note`
   assertLensLaws(
-    { method: 'POST', path: '/upload', headers: { 'content-type': `multipart/form-data; boundary=${lfBoundary}` }, body: lfBody },
+    {
+      method: 'POST',
+      path: '/upload',
+      headers: { 'content-type': `multipart/form-data; boundary=${lfBoundary}` },
+      body: lfBody,
+    },
     'body.id',
     'item_2',
     {
@@ -232,8 +282,16 @@ test('4: GraphQL JSON (single, batched, GET, inline args) & GraphQL Raw — GetP
     path: '/graphql',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify([
-      { operationName: 'Op0', query: 'query Op0($id: ID!) { doc(id: $id) { id } }', variables: { id: 'doc_0' } },
-      { operationName: 'Op1', query: 'query Op1($id: ID!) { doc(id: $id) { id } }', variables: { id: 'doc_1' } },
+      {
+        operationName: 'Op0',
+        query: 'query Op0($id: ID!) { doc(id: $id) { id } }',
+        variables: { id: 'doc_0' },
+      },
+      {
+        operationName: 'Op1',
+        query: 'query Op1($id: ID!) { doc(id: $id) { id } }',
+        variables: { id: 'doc_1' },
+      },
     ]),
   }
   assertLensLaws(gqlBatch, 'body.1.variables.id', 'doc_1_patched', {
@@ -275,14 +333,23 @@ test('4: GraphQL JSON (single, batched, GET, inline args) & GraphQL Raw — GetP
     headers: { 'Content-Type': 'application/graphql' },
     body: rawDoc,
   }
-  const { before } = assertLensLaws(gqlRaw, 'body.args.input.id', 'doc_much_longer_victim_identifier_9999', {
-    checkFraming: enc => {
-      assert.ok(enc.body!.startsWith('# Lookup document by inline filter\n'))
-      assert.ok(enc.body!.includes('limit: 10'))
-      assert.ok(enc.body!.includes('includeArchived: false'))
-      assert.ok(enc.body!.includes('doc: document(input: { id: "doc_much_longer_victim_identifier_9999", limit: 10 }'))
+  const { before } = assertLensLaws(
+    gqlRaw,
+    'body.args.input.id',
+    'doc_much_longer_victim_identifier_9999',
+    {
+      checkFraming: enc => {
+        assert.ok(enc.body!.startsWith('# Lookup document by inline filter\n'))
+        assert.ok(enc.body!.includes('limit: 10'))
+        assert.ok(enc.body!.includes('includeArchived: false'))
+        assert.ok(
+          enc.body!.includes(
+            'doc: document(input: { id: "doc_much_longer_victim_identifier_9999", limit: 10 }',
+          ),
+        )
+      },
     },
-  })
+  )
   assert.equal(before.format, 'graphql-raw')
 
   // Verify sequential multi-patch after length shift recomputes exact spans without drift
@@ -290,7 +357,11 @@ test('4: GraphQL JSON (single, batched, GET, inline args) & GraphQL Raw — GetP
   const p2 = patchWireSlot(p1, 'body.args.input.limit', 25)
   const p3 = patchWireSlot(p2, 'body.args.includeArchived', true)
   const rawOut = encodeWireEnvelope(p3).body!
-  assert.ok(rawOut.includes('input: { id: "doc_much_longer_victim_identifier_9999", limit: 25 }, includeArchived: true'))
+  assert.ok(
+    rawOut.includes(
+      'input: { id: "doc_much_longer_victim_identifier_9999", limit: 25 }, includeArchived: true',
+    ),
+  )
 })
 
 test('5: Next.js Flight Array & Next.js Flight Multipart — GetPut/PutGet/PutPut preserving $ACTION_*, $K*, $undefined, and boundaries', () => {
@@ -300,13 +371,27 @@ test('5: Next.js Flight Array & Next.js Flight Multipart — GetPut/PutGet/PutPu
   const flightArrReq: WireEnvelopeInput = {
     method: 'POST',
     path: '/dashboard/settings',
-    headers: { 'Next-Action': actionId, Accept: 'text/x-component', 'Content-Type': 'text/plain;charset=UTF-8' },
-    body: JSON.stringify(['doc_a_1001', { projectId: 'proj_a_1', mode: 'edit' }, '$undefined', '$K1']),
+    headers: {
+      'Next-Action': actionId,
+      Accept: 'text/x-component',
+      'Content-Type': 'text/plain;charset=UTF-8',
+    },
+    body: JSON.stringify([
+      'doc_a_1001',
+      { projectId: 'proj_a_1', mode: 'edit' },
+      '$undefined',
+      '$K1',
+    ]),
   }
   const { before: arrTree } = assertLensLaws(flightArrReq, 'body.1.projectId', 'proj_b_2002', {
     checkFraming: enc => {
       assert.equal(enc.headers['Next-Action'], actionId)
-      assert.deepEqual(JSON.parse(enc.body!), ['doc_a_1001', { projectId: 'proj_b_2002', mode: 'edit' }, '$undefined', '$K1'])
+      assert.deepEqual(JSON.parse(enc.body!), [
+        'doc_a_1001',
+        { projectId: 'proj_b_2002', mode: 'edit' },
+        '$undefined',
+        '$K1',
+      ])
     },
   })
   assert.equal(arrTree.format, 'next-flight-array')
@@ -390,7 +475,10 @@ test('6: tRPC SuperJSON & Batch (GET & POST, object & array batches) — GetPut/
   })
   assert.equal(superTree.format, 'trpc-superjson')
   // SuperJSON `meta` must never be exposed as a mutable user slot.
-  assert.equal(superTree.leaves.some(l => l.path.includes('.meta')), false)
+  assert.equal(
+    superTree.leaves.some(l => l.path.includes('.meta')),
+    false,
+  )
 
   // 6b: tRPC GET batch=1 with object indices "0" and "1"
   const batchPayload = {
@@ -402,16 +490,21 @@ test('6: tRPC SuperJSON & Batch (GET & POST, object & array batches) — GetPut/
     path: `/api/trpc/doc.get,doc.summary?batch=1&input=${encodeURIComponent(JSON.stringify(batchPayload))}`,
     headers: { Accept: 'application/json' },
   }
-  const { before: batchTree } = assertLensLaws(trpcGetBatch, 'query.input.1.json.id', 'doc_b_9999', {
-    checkFraming: enc => {
-      const u = new URL(`http://127.0.0.1${enc.path}`)
-      assert.equal(u.searchParams.get('batch'), '1')
-      assert.deepEqual(JSON.parse(u.searchParams.get('input')!), {
-        '0': { json: { id: 'doc_a_1001' }, meta: { values: { at: ['Date'] } } },
-        '1': { json: { id: 'doc_b_9999', mode: 'summary' } },
-      })
+  const { before: batchTree } = assertLensLaws(
+    trpcGetBatch,
+    'query.input.1.json.id',
+    'doc_b_9999',
+    {
+      checkFraming: enc => {
+        const u = new URL(`http://127.0.0.1${enc.path}`)
+        assert.equal(u.searchParams.get('batch'), '1')
+        assert.deepEqual(JSON.parse(u.searchParams.get('input')!), {
+          '0': { json: { id: 'doc_a_1001' }, meta: { values: { at: ['Date'] } } },
+          '1': { json: { id: 'doc_b_9999', mode: 'summary' } },
+        })
+      },
     },
-  })
+  )
   assert.equal(batchTree.format, 'trpc-batch')
 
   // 6c: tRPC POST array batch
@@ -423,64 +516,102 @@ test('6: tRPC SuperJSON & Batch (GET & POST, object & array batches) — GetPut/
   }
   assertLensLaws(trpcArrBatch, 'body.0.json.id', 'doc_0_new', {
     checkFraming: enc => {
-      assert.deepEqual(JSON.parse(enc.body!), [{ json: { id: 'doc_0_new' } }, { json: { id: 'doc_1' } }])
+      assert.deepEqual(JSON.parse(enc.body!), [
+        { json: { id: 'doc_0_new' } },
+        { json: { id: 'doc_1' } },
+      ])
     },
   })
 })
 
 test('7: fail-closed on unknown or immutable slots (file upload part, Flight $ACTION_ control part, missing path)', () => {
-  const mpBody = '--b1\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\nhello\r\n--b1--\r\n'
-  const mpTree = decodeWireEnvelope({ method: 'POST', path: '/upload', headers: { 'content-type': 'multipart/form-data; boundary=b1' }, body: mpBody })
+  const mpBody =
+    '--b1\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\nhello\r\n--b1--\r\n'
+  const mpTree = decodeWireEnvelope({
+    method: 'POST',
+    path: '/upload',
+    headers: { 'content-type': 'multipart/form-data; boundary=b1' },
+    body: mpBody,
+  })
   assert.throws(() => patchWireSlot(mpTree, 'body.file', 'tampered'), /non-patchable|unknown/i)
   assert.throws(() => patchWireSlot(mpTree, 'body.missing.deep', 'x'), /non-patchable|unknown/i)
 
-  const flightMp = '--b2\r\nContent-Disposition: form-data; name="1_$ACTION_ID_abc"\r\n\r\n\r\n--b2--\r\n'
+  const flightMp =
+    '--b2\r\nContent-Disposition: form-data; name="1_$ACTION_ID_abc"\r\n\r\n\r\n--b2--\r\n'
   const fTree = decodeWireEnvelope({
     method: 'POST',
     path: '/dash',
     headers: { 'next-action': 'abc', 'content-type': 'multipart/form-data; boundary=b2' },
     body: flightMp,
   })
-  assert.throws(() => patchWireSlot(fTree, 'body.1_$ACTION_ID_abc', 'tampered'), /non-patchable|unknown/i)
+  assert.throws(
+    () => patchWireSlot(fTree, 'body.1_$ACTION_ID_abc', 'tampered'),
+    /non-patchable|unknown/i,
+  )
 })
 
-test('8: matrix-sweep-protocol-slots integration — substituteVictimIdInRequest & inferIdSlotFromRequest across all non-JSON wire formats', () => {
-  // 8a: application/x-www-form-urlencoded
+test('8: autorize-confirm-helpers integration — rebindFrameEntityId across all non-JSON wire formats', () => {
+  const vault = new CapturedWireVault()
+  const makeFrame = (
+    path: string,
+    headers: Record<string, string>,
+    body: string,
+    entityId: string,
+  ) => {
+    const f = vault.record({
+      origin: 'https://codec.test',
+      method: 'POST',
+      path,
+      requestHeaders: headers,
+      requestBody: body,
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'application/json' },
+      responseBody: JSON.stringify({ id: entityId }),
+      personaLabel: 'org_a_owner',
+    })
+    assert.ok(f)
+    return f
+  }
+
+  // 8a: application/x-www-form-urlencoded (non-secret fields preserved; secret keys like `csrf` are redacted by vault)
   const formHeaders = { 'content-type': 'application/x-www-form-urlencoded' }
-  const formBody = 'csrf=abc123&projectId=proj_a_1001&title=Hello+World'
-  const formSlot = inferIdSlotFromRequest({ method: 'POST', path: '/api/projects', headers: formHeaders, body: formBody })
-  assert.equal(formSlot?.fieldName, 'projectId')
-  assert.equal(formSlot?.originalValue, 'proj_a_1001')
-  const formSub = substituteVictimIdInRequest({ method: 'POST', path: '/api/projects', headers: formHeaders, body: formBody, idSlot: formSlot, victimId: 'proj_b_9999' })
-  assert.equal(formSub.ok, true)
-  assert.equal(formSub.body, 'csrf=abc123&projectId=proj_b_9999&title=Hello+World')
+  const formBody = 'tab=overview&projectId=proj_a_1001&title=Hello+World'
+  const formFrame = makeFrame('/api/projects', formHeaders, formBody, 'proj_a_1001')
+  const formSub = rebindFrameEntityId(formFrame, formHeaders, 'proj_b_9999')
+  assert.ok(formSub)
+  assert.equal(formSub.body, 'tab=overview&projectId=proj_b_9999&title=Hello+World')
 
   // 8b: multipart/form-data (boundary & file part preserved)
   const b = '----FormBound555'
   const mpHeaders = { 'content-type': `multipart/form-data; boundary=${b}` }
   const mpBody = `--${b}\r\nContent-Disposition: form-data; name="documentId"\r\n\r\ndoc_a_1001\r\n--${b}\r\nContent-Disposition: form-data; name="attachment"; filename="f.bin"\r\nContent-Type: application/octet-stream\r\n\r\nRAW_BIN\r\n--${b}--\r\n`
-  const mpSlot = inferIdSlotFromRequest({ method: 'POST', path: '/api/docs/attach', headers: mpHeaders, body: mpBody })
-  assert.equal(mpSlot?.fieldName, 'documentId')
-  const mpSub = substituteVictimIdInRequest({ method: 'POST', path: '/api/docs/attach', headers: mpHeaders, body: mpBody, idSlot: mpSlot, victimId: 'doc_b_9999' })
-  assert.equal(mpSub.ok, true)
-  assert.ok(mpSub.body!.includes(`--${b}\r\nContent-Disposition: form-data; name="documentId"\r\n\r\ndoc_b_9999\r\n`))
+  const mpFrame = makeFrame('/api/docs/attach', mpHeaders, mpBody, 'doc_a_1001')
+  const mpSub = rebindFrameEntityId(mpFrame, mpHeaders, 'doc_b_9999')
+  assert.ok(mpSub)
+  assert.ok(
+    mpSub.body!.includes(
+      `--${b}\r\nContent-Disposition: form-data; name="documentId"\r\n\r\ndoc_b_9999\r\n`,
+    ),
+  )
   assert.ok(mpSub.body!.includes('RAW_BIN'))
   assert.ok(mpSub.body!.endsWith(`--${b}--\r\n`))
 
   // 8c: GraphQL Raw (`application/graphql`)
   const gqlRawHeaders = { 'content-type': 'application/graphql' }
   const gqlRawBody = 'query { document(id: "doc_a_1001") { id title } }'
-  const gqlRawSlot = inferIdSlotFromRequest({ method: 'POST', path: '/graphql', headers: gqlRawHeaders, body: gqlRawBody })
-  assert.equal(gqlRawSlot?.transport, 'graphql')
-  assert.equal(gqlRawSlot?.originalValue, 'doc_a_1001')
-  const gqlRawSub = substituteVictimIdInRequest({ method: 'POST', path: '/graphql', headers: gqlRawHeaders, body: gqlRawBody, idSlot: gqlRawSlot, victimId: 'doc_b_9999' })
-  assert.equal(gqlRawSub.ok, true)
+  const gqlFrame = makeFrame('/graphql', gqlRawHeaders, gqlRawBody, 'doc_a_1001')
+  const gqlRawSub = rebindFrameEntityId(gqlFrame, gqlRawHeaders, 'doc_b_9999')
+  assert.ok(gqlRawSub)
   assert.equal(gqlRawSub.body, 'query { document(id: "doc_b_9999") { id title } }')
 
   // 8d: Next.js Flight Multipart (patches `1_projectId` and never touches `$ACTION_ID` or `$K1`)
   const nb = '----NextBound888'
   const actionId = 'b'.repeat(40)
-  const naHeaders = { 'Next-Action': actionId, Accept: 'text/x-component', 'Content-Type': `multipart/form-data; boundary=${nb}` }
+  const naHeaders = {
+    'Next-Action': actionId,
+    Accept: 'text/x-component',
+    'Content-Type': `multipart/form-data; boundary=${nb}`,
+  }
   const naBody = [
     `--${nb}`,
     `Content-Disposition: form-data; name="1_$ACTION_ID_${actionId}"`,
@@ -497,15 +628,9 @@ test('8: matrix-sweep-protocol-slots integration — substituteVictimIdInRequest
     `--${nb}--`,
     '',
   ].join('\r\n')
-  const naSub = substituteVictimIdInRequest({
-    method: 'POST',
-    path: '/projects',
-    headers: naHeaders,
-    body: naBody,
-    idSlot: { transport: 'next-action', location: 'body', fieldName: 'projectId', originalValue: 'proj_a_1001' },
-    victimId: 'proj_b_9999',
-  })
-  assert.equal(naSub.ok, true)
+  const naFrame = makeFrame('/projects', naHeaders, naBody, 'proj_a_1001')
+  const naSub = rebindFrameEntityId(naFrame, naHeaders, 'proj_b_9999')
+  assert.ok(naSub)
   assert.ok(naSub.body!.includes('proj_b_9999'))
   assert.ok(naSub.body!.includes(`name="1_$ACTION_ID_${actionId}"`))
   assert.ok(naSub.body!.includes('["$K1"]'))
@@ -514,8 +639,14 @@ test('8: matrix-sweep-protocol-slots integration — substituteVictimIdInRequest
 
 test('9: non-kernel isolation — slot-codec.ts is absent from kernel manifest and never imported by src/server/kernel/*', () => {
   const root = process.cwd()
-  const manifest = JSON.parse(readFileSync(join(root, 'scripts', 'kernel-manifest.json'), 'utf8')) as { files: string[] }
-  assert.equal(manifest.files.includes('src/server/protocol/slot-codec.ts'), false, 'slot-codec.ts must stay strictly non-kernel')
+  const manifest = JSON.parse(
+    readFileSync(join(root, 'scripts', 'kernel-manifest.json'), 'utf8'),
+  ) as { files: string[] }
+  assert.equal(
+    manifest.files.includes('src/server/protocol/slot-codec.ts'),
+    false,
+    'slot-codec.ts must stay strictly non-kernel',
+  )
 
   const walk = (dir: string): string[] => {
     const out: string[] = []
@@ -528,6 +659,10 @@ test('9: non-kernel isolation — slot-codec.ts is absent from kernel manifest a
   }
   for (const file of walk(join(root, 'src', 'server', 'kernel'))) {
     const src = readFileSync(file, 'utf8')
-    assert.equal(src.includes('slot-codec'), false, `kernel file ${file} must never import slot-codec`)
+    assert.equal(
+      src.includes('slot-codec'),
+      false,
+      `kernel file ${file} must never import slot-codec`,
+    )
   }
 })

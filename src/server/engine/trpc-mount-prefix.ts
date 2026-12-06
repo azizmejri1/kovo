@@ -48,7 +48,7 @@ export function trpcMountOfPath(path: string): string | null {
 }
 
 /** Project a static `trpc:<proc>` (or already-wired path) onto `mount`. */
-export function trpcWirePath(pathTemplate: string, mount: string): string {
+function trpcWirePath(pathTemplate: string, mount: string): string {
   const t = pathTemplate.trim()
   return t.startsWith(TRPC_SCHEME) ? `${mount}/${t.slice(TRPC_SCHEME.length)}` : t
 }

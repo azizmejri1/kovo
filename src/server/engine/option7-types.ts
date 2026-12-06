@@ -21,16 +21,17 @@ import type {
   CodeAuditHypothesis,
   CompiledReplayDraft,
   CrownJewelAsset,
+  ExecutableLeadInput,
   SecurityInvariant,
   SecurityInvariantKind,
 } from './engine-types.ts'
 import type { EvidenceBusStats } from './evidence-bus.ts'
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
-import type { MatrixSweepResult } from './matrix-sweep.ts'
 import type { NegativeKnowledgeCache } from './negative-knowledge.ts'
 import type { Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
+import type { HelperFaultEvent } from './proposer-sandbox.ts'
 import type { ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { RepoBashExecutor } from './repo-bash.ts'
@@ -138,9 +139,53 @@ export interface Option7VerifyVerdict {
 
 export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>
 
+/** Pre-swarm `$0` stage summary (projected from the unified Plane-1 Autorize stage). */
+export interface MatrixSweepResult {
+  readonly sweepId: string
+  readonly slotsPlanned: number
+  readonly slotsExecuted: number
+  readonly anomaliesFound: number
+  readonly leadsProduced: readonly ExecutableLeadInput[]
+  readonly anomalies?: readonly {
+    readonly origin: string
+    readonly method: string
+    readonly slot: { readonly request: { readonly pathTemplate: string } }
+  }[]
+  readonly confirmedCount?: number
+  readonly seededObjectsCount?: number
+  readonly enrichedRoutesCount?: number
+  readonly elapsedMs: number
+  readonly aborted: boolean
+  readonly slotsTotal?: number
+  readonly slotsProbed?: number
+  readonly slotsUnreached?: number
+  readonly stopReason?: string
+}
+
+export interface MatrixSweepConfirmResult {
+  readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]
+  readonly findingIds: readonly string[]
+  readonly remainingLeads: readonly ExecutableLeadInput[]
+  readonly attempted: number
+  readonly rejected: number
+  readonly rejectedReasons: readonly string[]
+  readonly elapsedMs: number
+  readonly helperFaults?: readonly HelperFaultEvent[]
+}
+
+export interface MatrixSweepTelemetry {
+  readonly note: string
+  readonly fact: {
+    readonly kind: 'note'
+    readonly origin: string
+    readonly summary: string
+    readonly data: Record<string, unknown>
+  }
+}
+
 /**
- * C24: the shared `$0` stage `RunSession` ran BEFORE the swarm (Autorize replay/confirm + the matrix-sweep pipeline):
- * its sweep aggregate, its kernel-confirmed outcomes (already persisted; `findingId` from the run `FindingSink`), and
+ * C25: the shared `$0` Plane-1 Autorize stage `RunSession` ran BEFORE the swarm:
+ * its summary, its kernel-confirmed outcomes (already persisted; `findingId` from the run `FindingSink`), and
  * the frozen Autorize dossiers (unconfirmed ones become Tier-0 `autorize/*` units and `autorize_anomalies` rows).
  */
 export interface Option7PreSwarmHandoff {

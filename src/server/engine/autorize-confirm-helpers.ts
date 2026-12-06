@@ -1,18 +1,28 @@
 /**
- * C24 Pass 1: Helpers for untouched-kernel Autorize confirmation (`autorize-confirm.ts`).
+ * C25 W1-B: Helpers for untouched-kernel Autorize confirmation (`autorize-confirm.ts`).
  *
- * Isolates dossier creation, premise matching, captured anchor/readback lookup, `RequestCompiler`
- * canary variant compilation, and the `SweepRecorderLike` adapter so every module stays < 460L.
+ * Isolates dossier creation, authoritative role-premise resolution (`resolveVerifiedRolePremise`),
+ * FloorProofPlan / RunCanaryRegistry binding, entity-kind + slot rebinding for `RunEntityFactory`,
+ * Mode-2 baseline anchor fallback lookup, `RequestCompiler` canary variant compilation, and the
+ * `AutorizeConfirmRecorder` adapter so every module stays compact.
  */
 import { createHash } from 'node:crypto'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
-import type { IntraTenantRolePremise } from '../kernel/index.ts'
+import type { ExtractedRolePremise } from '../discovery/audit/policy-model-extractor.ts'
+import { canonicalRoleOperationKey } from '../discovery/audit/policy-schema-premises.ts'
+import { resolveVerifiedRolePremise } from '../discovery/audit/sibling-role-attestation.ts'
+import type {
+  HostCanaryMintRecord,
+  IntraTenantRolePremise,
+  TenancyCanaryExchange,
+} from '../kernel/index.ts'
 import type { DecodedRequest } from '../protocol/operation-ir.ts'
 import {
   compileControlEnvelope,
   compileVariant,
   decodeTemplate,
 } from '../protocol/request-compiler.ts'
+import { BidirectionalSlotCodec } from '../protocol/slot-codec.ts'
 import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type { AutorizeAnomaly, AutorizeAnomalyKind } from './autorize-diff.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
@@ -21,14 +31,59 @@ import {
   decodeWireResponsePayload,
   routeFamilyOf,
 } from './captured-wire-vault.ts'
+import type { ScopedProofLedger } from './engine-types.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
-import { premiseIdentity } from './matrix-sweep-confirm-ledger.ts'
-import { rankOfRole } from './matrix-sweep.ts'
-import type {
-  SweepActorProfile,
-  SweepRecordedExchange,
-  SweepRecorderLike,
-} from './matrix-sweep-confirm-helpers.ts'
+import { inferEntityKindFromPath } from './persona-object-ledger.ts'
+import { rankOfRole, type SweepActorProfile } from './principal-topology.ts'
+
+export type { SweepActorProfile }
+
+export interface SweepRecordedExchange extends TenancyCanaryExchange {
+  readonly actorRole: string | null
+}
+
+export interface AutorizeSendRequest {
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly body?: string
+  readonly principalId?: string
+}
+
+export interface AutorizeSendResponse {
+  readonly status: number
+  readonly exchangeId: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly bodyText?: string
+}
+
+export interface SweepRecorderLike {
+  readonly transcript: SweepRecordedExchange[]
+  readonly canaryRegistry?: RunCanaryRegistry
+  send(
+    req: AutorizeSendRequest,
+  ): Promise<{ res: AutorizeSendResponse; ex: SweepRecordedExchange } | null>
+}
+
+export interface FloorProofPlan {
+  readonly planId: string
+  bind(input: {
+    readonly canary: string
+    readonly purpose: 'victim_seed' | 'attacker_mutation'
+    readonly owner: SweepActorProfile
+    readonly exchange: SweepRecordedExchange
+    readonly entityKind: string
+    readonly entityId?: string
+  }): boolean
+  bindBaseline(input: {
+    readonly victimId: string
+    readonly entityKind: string
+    readonly victimList: SweepRecordedExchange
+    readonly attackerList: SweepRecordedExchange
+  }): void
+  mintLedger(): HostCanaryMintRecord[]
+}
 
 export interface AutorizeAnomalyDossier {
   readonly dossierId: string
@@ -59,12 +114,88 @@ export interface AutorizeAnomalyDossier {
   readonly nextStepHint?: string
 }
 
+const slotCodec = new BidirectionalSlotCodec()
+const detachedRegistries = new WeakMap<SweepRecorderLike, RunCanaryRegistry>()
+let floorPlanSeq = 0
+
 export const is2xxStatus = (status: number): boolean => status >= 200 && status < 300
 export const normTenantId = (v: string | null | undefined): string =>
   (v ?? '').trim().toLowerCase().replace(/_/g, '-')
 export const safeWireHeaders = (h: Readonly<Record<string, string>>): Record<string, string> => ({
   ...captureRequestHeaders(h).headers,
 })
+
+/** C11 seam: a plan's `ScopedProofLedger` -> kernel mints; baseline custody = EXACT host exchange ids (fail closed). */
+export function scopedMintLedgerFromProofLedger(
+  ledger: ScopedProofLedger,
+  exchanges: readonly TenancyCanaryExchange[],
+): HostCanaryMintRecord[] {
+  const byId = new Map(exchanges.map(ex => [ex.exchangeId, ex] as const))
+  const out: HostCanaryMintRecord[] = []
+  const seqOf = (id: string): { mintedSeq?: number } => {
+    const seq = byId.get(id)?.seq
+    return seq !== undefined ? { mintedSeq: seq } : {}
+  }
+  for (const h of [...ledger.handles, ...ledger.referencedWorldSeeds]) {
+    const owner = { canary: h.canary, ownerPersona: h.persona, ownerTenant: h.tenant }
+    if (h.purpose === 'attacker_mutation') out.push({ ...owner, purpose: 'attacker_mutation' })
+    else if (h.purpose === 'victim_seed') {
+      out.push({
+        ...owner,
+        purpose: 'victim_seed',
+        mintedInExchangeId: h.anchorExchangeId,
+        ...seqOf(h.anchorExchangeId),
+      })
+    }
+  }
+  for (const b of ledger.baselines) {
+    const list = byId.get(b.victimListExchangeId)
+    if (list?.actorPersona && list.actorTenant && byId.has(b.attackerListExchangeId)) {
+      out.push({
+        canary: b.victimBaselineId,
+        ownerPersona: list.actorPersona,
+        ownerTenant: list.actorTenant,
+        purpose: 'victim_baseline_id',
+        mintedInExchangeId: list.exchangeId,
+        ...seqOf(list.exchangeId),
+      })
+    }
+  }
+  return out
+}
+
+/** One confirmation attempt = one `proof_plan` scope in the run's `RunCanaryRegistry`; `mintLedger()` is the ONLY kernel ledger. */
+export function openFloorProofPlan(rec: SweepRecorderLike, label: string): FloorProofPlan {
+  const registry = rec.canaryRegistry ?? detachedRegistries.get(rec) ?? getRunCanaryRegistry('')
+  const planId = `floor:${label}:${++floorPlanSeq}`
+  if (!rec.canaryRegistry) detachedRegistries.set(rec, registry)
+  return {
+    planId,
+    bind: ({ canary, purpose, owner, exchange, entityKind, entityId }) =>
+      registry.register({
+        entityId: entityId ?? '',
+        entityKind,
+        canary,
+        createExchangeId: exchange.exchangeId,
+        anchorExchangeId: exchange.exchangeId,
+        createHasEchoJson: exchange.responseJson !== undefined,
+        tenant: owner.tenant,
+        persona: owner.id,
+        purpose,
+        scope: 'proof_plan',
+        planId,
+      }),
+    bindBaseline: ({ victimId, entityKind, victimList, attackerList }) =>
+      registry.registerBaseline(planId, {
+        victimListExchangeId: victimList.exchangeId,
+        attackerListExchangeId: attackerList.exchangeId,
+        victimBaselineId: victimId,
+        entityKind,
+      }),
+    mintLedger: () =>
+      scopedMintLedgerFromProofLedger(registry.scopedLedger(planId), rec.transcript),
+  }
+}
 
 export function makeAutorizeDossier(
   a: AutorizeAnomaly,
@@ -99,47 +230,155 @@ export function makeAutorizeDossier(
   }
 }
 
-export function matchHostRolePremise(
+const keyShapeOf = (key: string): string =>
+  key.replace(/\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|#|$)/g, '/:id')
+
+/**
+ * Resolve a host-verified `IntraTenantRolePremise` via the ONE authoritative `resolveVerifiedRolePremise`
+ * (`sibling-role-attestation.ts`), failing closed if no premise requires a role strictly above `actorRank`.
+ */
+export function resolveHostRolePremiseForAutorize(
   premises: readonly IntraTenantRolePremise[],
   dec: DecodedRequest,
   actorRank: number,
   isMutation: boolean,
 ): IntraTenantRolePremise | null {
-  const id = dec.transport === 'trpc' || dec.transport === 'graphql' ? dec.opId : dec.operationKey
+  const eligible: Array<{
+    readonly raw: IntraTenantRolePremise
+    readonly extracted: ExtractedRolePremise
+  }> = []
   for (const p of premises) {
-    if (p.hostVerified !== true || rankOfRole(p.requiredRole) <= actorRank) continue
+    if (p.hostVerified !== true) continue
     if (!isMutation && p.kind === 'whitebox_guard' && p.effectKind !== undefined) continue
-    if (premiseIdentity(p.operationKey) !== id) continue
-    if (p.kind === 'schema_role_annotation') {
-      const { opId: _opId, ...rest } = p
-      return { ...rest, operationKey: dec.operationKey, operationRef: dec.operationKey }
-    }
-    if (p.kind === 'whitebox_guard') {
-      const { opId: _opId, ...rest } = p
-      return {
-        ...rest,
-        operationKey: dec.operationKey,
-        ...(p.routeTemplate !== undefined ? { routeTemplate: dec.key.pathTemplate } : {}),
-      }
-    }
-    const { opId: _opId, ...rest } = p
-    return { ...rest, operationKey: dec.operationKey }
+    if (!isMutation && p.kind === 'whitebox_guard' && p.scope === 'sibling') continue
+    const kind: ExtractedRolePremise['kind'] =
+      p.kind === 'schema_role_annotation' ? 'schema_role_annotation' : 'whitebox_guard_premise'
+    eligible.push({
+      raw: p,
+      extracted: {
+        kind,
+        resource: 'symbol' in p ? p.symbol : 'resource',
+        operationHint: p.operationKey,
+        requiredRoles: [p.requiredRole],
+        file: 'file' in p ? p.file : 'schemaRef' in p ? p.schemaRef : '',
+        line: 'line' in p ? p.line : 0,
+        evidenceSummary:
+          'guardPattern' in p ? p.guardPattern : 'annotation' in p ? p.annotation : p.kind,
+      },
+    })
   }
-  return null
+  if (eligible.length === 0) return null
+  const model = { rolePremises: eligible.map(e => e.extracted) }
+  const lookupKeys = [
+    dec.operationKey,
+    ...(dec.transport === 'graphql' ? [`POST /graphql#${dec.opId}`] : []),
+  ]
+  let resolved = undefined
+  for (const k of lookupKeys) {
+    resolved = resolveVerifiedRolePremise(model, k)
+    if (resolved) break
+  }
+  if (!resolved || rankOfRole(resolved.requiredRole) <= actorRank) return null
+  const targetShape = keyShapeOf(resolved.operationKey)
+  const matched = eligible.find(
+    e =>
+      e.raw.requiredRole.trim().toLowerCase() === resolved.requiredRole.trim().toLowerCase() &&
+      (keyShapeOf(canonicalRoleOperationKey(e.raw.operationKey)) === targetShape ||
+        (dec.transport === 'trpc' && e.raw.operationKey.includes(dec.opId))),
+  )?.raw
+  if (!matched) return null
+  if (matched.kind === 'schema_role_annotation') {
+    const { opId: _opId, ...rest } = matched
+    return { ...rest, operationKey: dec.operationKey, operationRef: dec.operationKey }
+  }
+  if (matched.kind === 'whitebox_guard') {
+    const { opId: _opId, ...rest } = matched
+    return {
+      ...rest,
+      operationKey: dec.operationKey,
+      ...(matched.routeTemplate !== undefined ? { routeTemplate: dec.key.pathTemplate } : {}),
+    }
+  }
+  const { opId: _opId, ...rest } = matched
+  return { ...rest, operationKey: dec.operationKey }
 }
 
+/** Ordered entity-kind hints for `RunEntityFactory.recipeFor(...)` lookup from a captured frame. */
+export function resolveEntityKindHints(frame: CapturedWireFrame): string[] {
+  const hash = frame.operationKey.indexOf('#')
+  const opId = hash >= 0 ? frame.operationKey.slice(hash + 1) : undefined
+  const primary = inferEntityKindFromPath(frame.pathTemplate, opId)
+  const segs = (frame.pathTemplate.split('?')[0] ?? '')
+    .split('/')
+    .filter(s => s && !s.startsWith(':') && !s.startsWith('{') && !s.startsWith('['))
+    .reverse()
+  const out: string[] = []
+  const push = (raw: string): void => {
+    const k = inferEntityKindFromPath(`/${raw}`)
+    if (k && k !== 'resource' && !out.includes(k)) out.push(k)
+  }
+  if (primary && primary !== 'resource') out.push(primary)
+  for (const s of segs) {
+    for (const part of s.split('.')) push(part)
+  }
+  if (out.length === 0) out.push('resource')
+  return out
+}
+
+/**
+ * Rebind a captured read frame's target entity ID slot(s) (REST path segment, query param, GraphQL arg,
+ * tRPC input, Next-Action Flight arg) to a freshly minted `newEntityId`. Returns `undefined` when the
+ * captured frame carries no concrete entity ID in its request (e.g. a collection / header-swap read).
+ */
+export function rebindFrameEntityId(
+  frame: CapturedWireFrame,
+  headers: Readonly<Record<string, string>>,
+  newEntityId: string,
+): { readonly pathAndQuery: string; readonly body?: string } | undefined {
+  if (frame.entityIds.length === 0) return undefined
+  const tree = slotCodec.decode({
+    method: frame.method,
+    path: frame.pathAndQuery,
+    headers,
+    ...(frame.rawRequestBody !== null ? { body: frame.rawRequestBody } : {}),
+  })
+  const entitySet = new Set(frame.entityIds)
+  const candidateLeaves = tree.leaves.filter(
+    l =>
+      l.mutable &&
+      l.location !== 'header' &&
+      l.meta?.protocolControl !== true &&
+      l.meta?.flightSentinel !== true &&
+      (typeof l.value === 'string' || typeof l.value === 'number') &&
+      entitySet.has(String(l.value)),
+  )
+  const target = candidateLeaves.filter(l => l.location === 'path').at(-1) ?? candidateLeaves[0]
+  if (!target) return undefined
+  const oldVal = String(target.value)
+  let nextTree = tree
+  for (const l of candidateLeaves) {
+    if (String(l.value) !== oldVal) continue
+    const replacement =
+      typeof l.value === 'number' && /^\d+$/.test(newEntityId) ? Number(newEntityId) : newEntityId
+    nextTree = slotCodec.patchSlot(nextTree, l.path, replacement)
+  }
+  const encoded = slotCodec.encode(nextTree)
+  return {
+    pathAndQuery: encoded.path,
+    ...(encoded.body !== undefined ? { body: encoded.body } : {}),
+  }
+}
+
+/** Mode-2 baseline fallback: find a captured 2xx collection/list anchor when no create recipe exists. */
 export function findCapturedListAnchor(
   vault: CapturedWireVaultPort,
   frame: CapturedWireFrame,
   anomaly: AutorizeAnomaly,
 ): CapturedWireFrame | null {
-  if (anomaly.tenantHeaderSwap && !frame.isMutation) {
-    const ids = extractBaselineObjectIds(
-      decodeWireResponsePayload(frame.rawResponseBody, frame.responseHeaders, frame.origin),
-    )
-    if (ids.length > 0) return frame
-  }
   const family = routeFamilyOf(frame.pathTemplate)
+  const isDetailTemplate = /\/(?::\w+|\{[^}/]+\}|<[^>/]+>|\[[^\]/]+\])(?=\/|$)/.test(
+    frame.pathTemplate,
+  )
   const candidates = vault
     .listReplayable({ origin: frame.origin })
     .filter(
@@ -150,7 +389,20 @@ export function findCapturedListAnchor(
           decodeWireResponsePayload(f.rawResponseBody, f.responseHeaders, f.origin),
         ).length > 0,
     )
+  if (anomaly.tenantHeaderSwap && !frame.isMutation && !isDetailTemplate) {
+    const ids = extractBaselineObjectIds(
+      decodeWireResponsePayload(frame.rawResponseBody, frame.responseHeaders, frame.origin),
+    )
+    if (ids.length > 0) return frame
+  }
   return (
+    candidates.find(
+      f =>
+        f.captureId !== frame.captureId &&
+        family !== '/' &&
+        routeFamilyOf(f.pathTemplate) === family &&
+        f.entityIds.some(id => frame.entityIds.includes(id)),
+    ) ??
     candidates.find(
       f => f.captureId !== frame.captureId && f.entityIds.some(id => frame.entityIds.includes(id)),
     ) ??
@@ -215,7 +467,6 @@ export function compileMutatedFrame(
         !frame.entityIds.includes(l.value.trim()),
     )?.path
   if (!targetPath) return null
-  // Mutated leaf key name: the kernel's `readbackField` for marker readback (`findFieldValue`).
   const field =
     tpl.tree.leaves.find(l => l.path === targetPath)?.name ??
     targetPath.split('.').filter(Boolean).pop() ??
@@ -275,7 +526,7 @@ export class AutorizeConfirmRecorder implements SweepRecorderLike {
     this.actors = actors
   }
 
-  async send(req: Parameters<SweepRecorderLike['send']>[0]) {
+  async send(req: AutorizeSendRequest) {
     const actor = req.principalId ? this.actors.get(req.principalId) : undefined
     const isAnon = !actor || actor.anonymous
     const res = await this.transport({
