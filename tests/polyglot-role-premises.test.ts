@@ -191,6 +191,69 @@ test('code-first SDL in a typeDefs template and a NestJS resolver share one oper
   )
 })
 
+test('directive grammar: only access argument keys or role-named directives restrict; unrelated directives never relax', () => {
+  const m = modelOf({
+    'src/schema/admin.graphql': `
+type Query @hasRole(roles: [ADMIN]) {
+  auditTrail: [Entry] @cacheControl(maxAge: 30, scope: PRIVATE)
+  legacyStats: Stats @deprecated(reason: "use stats")
+  billing: Billing @join__field(graph: ACCOUNTS, requires: "id")
+  orgSettings: Settings @isAdmin
+  feed: [Post] @auth(requires: USER)
+}
+type Mutation {
+  purgeCache: Boolean @trace(level: ADMIN)
+  rotateKeys: Boolean @aws_auth(cognito_groups: ["Admin"])
+  inviteUser: Boolean @hasPermission(permissions: [ADMIN, MEMBER])
+}
+`,
+  })
+  assert.deepEqual(hintsOf(m, 'schema_role_annotation'), [
+    'POST /graphql#gql:mutation:rotateKeys',
+    'POST /graphql#gql:query:auditTrail',
+    'POST /graphql#gql:query:legacyStats',
+    'POST /graphql#gql:query:orgSettings',
+  ])
+  // `@trace(level: ADMIN)` is not an access argument; a field-level `requires:` (even a field-set one) and a
+  // member-admitting permission list override the type-level role and bind nothing (0-FP direction).
+  for (const op of ['mutation:purgeCache', 'query:billing', 'query:feed', 'mutation:inviteUser']) {
+    assert.equal(premiseFor(m, `POST /graphql#gql:${op}`), undefined, op)
+  }
+})
+
+test('live entrypoint: extractPolicyModel({ repoRoot }) walks .graphql / .gql SDL and openapi.yaml into schema premises', () => {
+  const m = withRepo(
+    {
+      'server/schema/metadata.graphql':
+        'type Mutation {\n  updateWorkspaceMember(id: ID!): Member @auth(requires: ADMIN)\n}\n',
+      'server/schema/core.gql':
+        'type Query {\n  workspaces: [Workspace] @hasRole(role: OWNER)\n}\n',
+      'server/openapi.yaml':
+        'openapi: 3.0.0\npaths:\n  /admin/flags:\n    patch:\n      x-roles: [admin]\n',
+      'server/README.graphql.md': 'type Query {\n  ignored: Int @auth(requires: ADMIN)\n}\n',
+    },
+    root => extractPolicyModel({ repoRoot: root, env: {} }),
+  )
+  assert.deepEqual(hintsOf(m, 'schema_role_annotation'), [
+    'PATCH /admin/flags',
+    'POST /graphql#gql:mutation:updateWorkspaceMember',
+    'POST /graphql#gql:query:workspaces',
+  ])
+  const member = premiseFor(m, 'POST /graphql#gql:mutation:updateWorkspaceMember')!
+  assert.equal(member.file, 'server/schema/metadata.graphql')
+  assert.deepEqual(member.requiredRoles, ['admin'])
+  assert.equal(premiseFor(m, 'POST /graphql#gql:query:workspaces')?.file, 'server/schema/core.gql')
+  assert.equal(premiseFor(m, 'PATCH /admin/flags')?.file, 'server/openapi.yaml')
+  const host = buildHostRolePremisesFromPolicy(m.rolePremises)
+  assert.ok(
+    host.some(
+      p =>
+        p.kind === 'schema_role_annotation' &&
+        p.operationKey === 'POST /graphql#gql:mutation:updateWorkspaceMember',
+    ),
+  )
+})
+
 // ---- OpenAPI role extensions / privileged scopes -> schema_role_annotation ----------------------------------------
 
 const OPENAPI_JSON = JSON.stringify({
@@ -356,6 +419,36 @@ export async function listItems(req, res) {
 `,
   })
   assert.deepEqual(hintsOf(m, 'whitebox_guard_premise'), [])
+})
+
+test('boolean flag deny consequents share the callee-guard deny grammar (next(new ..), inline Python raise)', () => {
+  const m = modelOf({
+    'src/controllers/flags.ts': `
+import { Router } from 'express'
+const router = Router()
+router.delete('/flags/:id', deleteFlag)
+router.get('/flags/export', exportFlags)
+export async function deleteFlag(req, res, next) {
+  if (!req.accountability?.admin) return next(new ForbiddenError())
+  return res.json(await flags.remove(req.params.id))
+}
+export async function exportFlags(req, res) {
+  if (!req.accountability?.admin) console.warn('non-admin export')
+  return res.json(await flags.all())
+}
+`,
+    'app/views.py': `
+def purge_sessions(request):
+    if not request.user.is_staff: raise PermissionDenied
+    return JsonResponse(sessions.purge())
+`,
+  })
+  assert.deepEqual(premiseFor(m, 'DELETE /flags/:id')?.requiredRoles, ['admin'])
+  assert.deepEqual(m.rolePremises.find(p => p.operationHint === 'purge_sessions')?.requiredRoles, [
+    'staff',
+  ])
+  // A negated flag whose consequent only logs is not a deny: no premise.
+  assert.equal(premiseFor(m, 'GET /flags/export'), undefined)
 })
 
 // ---- host premise binding on read operations ------------------------------------------------------------------------

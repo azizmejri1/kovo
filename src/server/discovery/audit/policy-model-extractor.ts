@@ -380,7 +380,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     }
     if (!routeHint && lang === 'typescript' && deco < i) {
       const gqlM = GQL_DECO_RE.exec(lines.slice(deco, i).join('\n'))
-      if (gqlM) routeHint = nestGqlOperationHint(gqlM[1]!, gqlM[2] ?? '', name, f.rel) // same key as the SDL field
+      if (gqlM) routeHint = nestGqlOperationHint(gqlM[1]!, gqlM[2] ?? '', name) // same key as the SDL field
     }
     if (!routeHint && lang === 'typescript' && (isTrpcProc || (/\.(?:mutation|query)\s*\(/.test(text) && /procedure/i.test(text)))) {
       const isQueryOnly = /\.query\s*\(/.test(text) && !/\.mutation\s*\(/.test(text)

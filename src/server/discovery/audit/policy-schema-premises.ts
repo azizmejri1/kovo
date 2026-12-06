@@ -17,25 +17,23 @@ import { join } from 'node:path'
 import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
-import { indentOf } from './policy-callee-guards.ts'
+import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
 
 // ---- operation keys (one formatter per multiplexed transport) ------------------------------------------------------
 
-/** `POST /graphql#gql:<kind>:<field>` (`/metadata` for metadata-schema files): shared by resolver decorators and SDL fields. */
-const gqlOperationHint = (kind: string, field: string, rel: string): string =>
-  `POST ${/(?:^|\/)metadata(?:[-_/]|$)/i.test(rel) ? '/metadata' : '/graphql'}#gql:${kind.toLowerCase()}:${field}`
+/**
+ * `POST /graphql#gql:<kind>:<field>`: shared by resolver decorators and SDL fields. The transport path is the universal GraphQL
+ * default, never inferred from file names; the host matcher binds the `#gql:` operation id on any GraphQL transport endpoint.
+ */
+const gqlOperationHint = (kind: string, field: string): string =>
+  `POST /graphql#gql:${kind.toLowerCase()}:${field}`
 /** Operation key of a NestJS `@Query(..)` / `@Mutation(..)` decorator: explicit `name:` / leading string, else the method name. */
-export function nestGqlOperationHint(
-  kind: string,
-  decoArgs: string,
-  method: string,
-  rel: string,
-): string {
+export function nestGqlOperationHint(kind: string, decoArgs: string, method: string): string {
   const opName =
     /\bname\s*:\s*['"]([A-Za-z_]\w*)['"]/.exec(decoArgs)?.[1] ??
     /^\s*['"]([A-Za-z_]\w*)['"]/.exec(decoArgs)?.[1] ??
     method
-  return gqlOperationHint(kind, opName, rel)
+  return gqlOperationHint(kind, opName)
 }
 
 export interface NextServerActionBinding {
@@ -159,22 +157,39 @@ function topLevelItems(s: string): string[] {
   }
   return [...out, cur].filter(x => x.trim())
 }
-const ROLE_KEY_RE = /role|require|group|scope|perm|rule/i
 /**
- * Role values of a directive argument list: positional values plus values under role-ish keys (`requires:`, `roles:`, `rules:`);
- * descriptive keys (`message:`) are ignored. A non-group access strategy (`allow: owner|public|private`) admits callers by
- * ownership or authentication alone, so it contributes a non-role value that defeats the all-privileged test.
+ * Access-restricting directive argument keys (GraphQL arguments are always named): graphql-tools `requires:`, `@hasRole(role:)` /
+ * `roles:`, Amplify `rules:` / `groups:`, AppSync `cognito_groups:`, scope directives `scopes:`, `@hasPermission(permissions:)`.
+ * Descriptive (`message:`, `reason:`) and unrelated (`fields:`, `maxAge:`, `scope:` of `@cacheControl`) arguments never count.
  */
-function annotationValues(args: string): string[] {
+const ACCESS_ARG_KEYS: ReadonlySet<string> = new Set([
+  'requires',
+  'require',
+  'role',
+  'roles',
+  'rules',
+  'group',
+  'groups',
+  'cognito_groups',
+  'scopes',
+  'permission',
+  'permissions',
+])
+const NAMED_ARG_RE = /^\s*([A-Za-z_]\w*)\s*:(?!:)([\s\S]*)$/
+/**
+ * Role values under the access argument keys of a directive argument list, or `undefined` when no access key is present. A
+ * non-group access strategy (`allow: owner|public|private`) admits callers by ownership or authentication alone, so it
+ * contributes a non-role value that defeats the all-privileged test.
+ */
+function accessValues(args: string | undefined): string[] | undefined {
+  if (args === undefined) return undefined
   const open = args
     .replace(/\ballow\s*:\s*['"]?groups\b['"]?/gi, ' ')
     .replace(/\ballow\s*:\s*['"]?\w+['"]?/gi, ' open_access ')
-  const items = topLevelItems(open),
-    keyed = items.map(p => /^\s*([A-Za-z_]\w*)\s*:(?!:)([\s\S]*)$/.exec(p))
-  return items.flatMap((p, i) => {
-    const k = keyed[i]
-    return k ? (ROLE_KEY_RE.test(k[1]!) ? valueTokens(k[2]!) : []) : valueTokens(p)
-  })
+  const access = topLevelItems(open)
+    .map(p => NAMED_ARG_RE.exec(p))
+    .filter((k): k is RegExpExecArray => !!k && ACCESS_ARG_KEYS.has(k[1]!))
+  return access.length ? access.flatMap(k => valueTokens(k[2]!)) : undefined
 }
 /**
  * The least-privileged role an annotation admits, when EVERY admitted value is a privileged role (`[ADMIN, OWNER]` -> admin);
@@ -215,7 +230,6 @@ const SDL_SKIP_RE = /(?:\s|,|#[^\n]*|"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*")*/y
 const SDL_NAME_RE = /[A-Za-z_]\w*/y
 const SDL_TYPE_REF_RE = /\s*:\s*\[*\s*[A-Za-z_]\w*\s*!?\s*(?:\]\s*!?\s*)*/y
 const SDL_DIRECTIVE_RE = /\s*@([A-Za-z_]\w*)/y
-const DIRECTIVE_NAME_RE = /auth|role|perm|scope|access|secur/i
 const sticky = (re: RegExp, text: string, at: number): RegExpExecArray | null => {
   re.lastIndex = at
   return re.exec(text)
@@ -232,22 +246,27 @@ function directivesAt(text: string, at: number): [string[], number] {
   }
   return [out, at]
 }
-const directiveName = (d: string): string => /^@(\w+)/.exec(d)?.[1] ?? ''
-const isRoleDirective = (d: string, t: SchemaRoleTools): boolean =>
-  DIRECTIVE_NAME_RE.test(directiveName(d)) ||
-  t.privRoles(t.rolesInName(directiveName(d))).length > 0
+const DIRECTIVE_PARTS_RE = /^@(\w+)(?:\(([\s\S]*)\))?$/
+/**
+ * Access semantics of one directive, from its grammar alone: it restricts when it carries an access argument key (its role is
+ * the least-privileged admitted value) or its name carries privileged role vocabulary (`@admin`, `@isAdmin`, via the injected
+ * `rolesInName`). Any other directive (`@deprecated`, `@cacheControl`, `@key`) is not an access directive.
+ */
+function directiveAccess(d: string, t: SchemaRoleTools): { restricts: boolean; role?: string } {
+  const m = DIRECTIVE_PARTS_RE.exec(d)
+  if (!m) return { restricts: false }
+  const values = accessValues(m[2])
+  const role = values ? annotationRole(values, t) : t.privRoles(t.rolesInName(m[1]!))[0]
+  return { restricts: values !== undefined || role !== undefined, ...(role ? { role } : {}) }
+}
+const isRoleDirective = (d: string, t: SchemaRoleTools): boolean => directiveAccess(d, t).restricts
 /** Privileged role required by a directive list (any role-restricting directive suffices: directives compose with AND). */
 function directiveRole(
   directives: readonly string[],
   t: SchemaRoleTools,
 ): { role: string; directive: string } | undefined {
   for (const d of directives) {
-    const m = /^@(\w+)(?:\(([\s\S]*)\))?$/.exec(d)
-    if (!m || !isRoleDirective(d, t)) continue
-    const role =
-      m[2] === undefined
-        ? t.privRoles(t.rolesInName(m[1]!))[0]
-        : annotationRole(annotationValues(m[2]), t)
+    const role = directiveAccess(d, t).role
     if (role) return { role, directive: d.replace(/\s+/g, ' ') }
   }
   return undefined
@@ -288,7 +307,7 @@ function sdlPremises(f: SchemaFile, t: SchemaRoleTools): SchemaRolePremise[] {
       out.push({
         kind: 'schema_role_annotation',
         resource: name[0].toLowerCase(),
-        operationHint: gqlOperationHint(kind, name[0], f.rel),
+        operationHint: gqlOperationHint(kind, name[0]),
         requiredRoles: [hit.role],
         file: f.rel,
         line: lineOfOffset(text, fieldAt),
@@ -580,11 +599,9 @@ export function readOpenApiSpecFiles(
 export const BOOLEAN_FLAG_READ_RE =
   /(?:\bnot\s+|!\s*)?(?:[A-Za-z_$][\w$]*(?:\?\.|\.|->))+([A-Za-z_$][\w$]*)\b(?!\s*(?:[(?.]|->))(?:\s*([!=]==?)\s*(true|false)\b)?/gi
 const FLAG_COND_RE = /\b(?:if|unless|elif|elsif)\b[^;{}]*$/
-const FLAG_DENY_RE =
-  /\b(?:throw|raise|abort|deny|halt)\b|\b40[13]\b|forbidden|\bnext\s*\(\s*(?:new\b|err)|\breturn\s+(?:false|null|nil|None)\b/i
 /**
  * Boolean privilege flag guard: a negated flag read (`!x.admin`, `x.admin !== true`, `x.admin === false`, `not x.is_staff`,
- * `unless x.admin`) in an `if` / `unless` condition whose consequent denies. `flagRoles` maps the flag name to its privileged
+ * `unless x.admin`) in an `if` / `unless` condition whose consequent denies (shared `deniesOnMatch` grammar). `flagRoles` maps the flag name to its privileged
  * role(s) (`is_active` maps to none: never a guard). Any other read (data scoping, ternaries, grant fast-paths) yields nothing.
  */
 export function booleanFlagGuardPart(
@@ -601,7 +618,6 @@ export function booleanFlagGuardPart(
     cmp = m[2]
   const negated = cmp ? !prefixNeg && cmp.startsWith('!') === /^true$/i.test(m[3] ?? '') : prefixNeg
   if (negated === /^unless\b/.test(cond[0]) || /!\s*\(?\s*$/.test(lineBefore)) return undefined
-  const after = m.input.slice(m.index + m[0].length),
-    next = post.split('\n').find(l => l.trim()) ?? ''
-  return FLAG_DENY_RE.test(`${after}\n${next}`) ? { roles } : undefined
+  const after = m.input.slice(m.index + m[0].length)
+  return deniesOnMatch(lineBefore, `${m[0]}${after}`, post) ? { roles } : undefined
 }
