@@ -1031,7 +1031,8 @@ function verifyEmbeddedProofs(c: ReceiptCtx) { const inHop = (ids: StrArr, allow
     const hr = evalOne(h.proofReceipt, h, `hop "${h.hopId}" proofReceipt`)
     if (!hr.ok) return { ...no(hr.reason, hr.rejectedBy), ...(hr.ver ? { terminalVerification: hr.ver } : {}) } }
   if (c.ti.proofReceipt) { const prContract = resolveTerminalContract(c.ti.proofReceipt.vulnClass)
-    if (!c.contract || !prContract || prContract !== c.contract) {
+    const maSkew = isMissingAuthenticationLabel(c.ti.proofReceipt.vulnClass) !== isMissingAuthenticationLabel(c.cls)
+    if (!c.contract || !prContract || prContract !== c.contract || maSkew) {
       return no(`terminal_proof_class_mismatch: proofReceipt.vulnClass "${c.ti.proofReceipt.vulnClass}" ` +
         `is incompatible with terminalVulnClass "${c.r.terminalVulnClass}".`, 'terminal_proof_class_mismatch') }
     const tr = evalOne(c.ti.proofReceipt, c.termHop, 'terminalImpact.proofReceipt'); termVer = tr.ver
