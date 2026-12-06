@@ -347,7 +347,10 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
  * where scalar caller-relation metadata (`permission: 0`, `access: "proxy"`, `role: "member"`) is not a share; an
  * unresolvable subtree falls back to the full-response scan.
  */
-export function isShareOrGrantFact(fact: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null): boolean {
+export function isShareOrGrantFact(
+  f0: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null, teamAudience = false,
+): boolean {
+  const fact = (teamAudience && withoutTeamAudience(f0)) || f0
   const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
   if (explicitFlag === true || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
   const scope = includeResponse && victimId ? victimResponseScope(fact.responseJson, victimId) : null
@@ -470,4 +473,58 @@ function responseNodeHasShare(node: unknown, depth: number, res: Nouns): boolean
 /** Explicit visibility/public-boolean and non-empty share-list/grant signals inside the victim response scope. */
 function responseScopeHasShare(scope: readonly unknown[], res: Nouns): boolean {
   return hasShareOrGrantInput({ requestJson: withoutCallerRelation(scope) }) || responseNodeHasShare(scope, 0, res)
+}
+
+/**
+ * C26 (R3-05): within-team audience enum values (Documenso `visibility: "EVERYONE"` = everyone in the OWNER's team, plus
+ * strictly narrower role tiers). Never the public internet, never another tenant.
+ */
+const TEAM_AUDIENCE_VALUES: Readonly<Record<string, 1>> = Object.freeze({
+  everyone: 1, team: 1, teammembers: 1, org: 1, organization: 1, workspace: 1, members: 1, allmembers: 1, managerandabove: 1, admin: 1,
+})
+const TEAM_AUDIENCE_KEYS: Readonly<Record<string, 1>> = Object.freeze({ visibility: 1, visibilitylevel: 1, audience: 1 })
+const GLOBAL_PUBLIC_TOKENS: ReadonlySet<string> = new Set([
+  'public', 'publicly', 'anyone', 'anonymous', 'anon', 'unauthenticated', 'world', 'guest',
+])
+const GLOBAL_PUBLIC_KEY_RE = /(?:share|sharing|publiclink|publicurl|publictoken|token|link|url|anonymous|guest|world)/
+const normKey = (k: string): string => k.toLowerCase().replace(/[^a-z0-9]/g, '')
+const isTeamAudienceEntry = (k: string, v: unknown): boolean =>
+  Object.hasOwn(TEAM_AUDIENCE_KEYS, normKey(k)) && typeof v === 'string' && Object.hasOwn(TEAM_AUDIENCE_VALUES, normKey(v))
+/** Fail-closed global-public marker anywhere: public-ish key head/stem, share/link/token key, or public-ish string token. */
+function hasGlobalPublicMarker(node: unknown, d = 0): boolean {
+  if (d > 8) return true
+  if (typeof node === 'string') return splitKeyTokens(node).some(t => GLOBAL_PUBLIC_TOKENS.has(t))
+  if (!node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(x => hasGlobalPublicMarker(x, d + 1))
+  return Object.entries(node as Record<string, unknown>).some(([k, v]) => keyHasPublicHead(k) || GLOBAL_PUBLIC_KEY_RE.test(normKey(k))
+    || splitKeyTokens(k).some(t => GLOBAL_PUBLIC_TOKENS.has(t)) || hasGlobalPublicMarker(v, d + 1))
+}
+function stripTeamAudience(node: unknown, d = 0): unknown {
+  if (d > 8 || !node || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(x => stripTeamAudience(x, d + 1))
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (!isTeamAudienceEntry(k, v)) out[k] = stripTeamAudience(v, d + 1)
+  return out
+}
+/**
+ * C26: the fact minus intra-tenant audience entries, or `null` (no bypass) on any global-public marker, an unparsed
+ * request body, or a raw body that is not the parsed JSON. Callers gate this on strict cross-tenant + anon proven denied.
+ */
+export function withoutTeamAudience(fact: FactExchange): FactExchange | null {
+  if (hasGlobalPublicMarker(fact.requestJson) || hasGlobalPublicMarker(fact.responseJson)) return null
+  const body = typeof fact.requestBody === 'string' ? fact.requestBody.trim() : ''
+  const parsed = fact.requestJson !== undefined && fact.requestJson !== null
+  if (body && (!parsed || canonicalBodyText(fact.requestJson) !== canonicalBodyText(body))) return null
+  const requestJson = stripTeamAudience(fact.requestJson)
+  const requestBody = body ? JSON.stringify(requestJson) : fact.requestBody
+  return { ...fact, requestJson, requestBody, responseJson: stripTeamAudience(fact.responseJson) }
+}
+/**
+ * C26: the intra-tenant audience bypass gate: some anonymous exchange on the probe's exact target is auth-denied
+ * (401/403) and none on that target succeeded. Strict cross-tenant (never peer/unauth) is the caller's conjunct.
+ */
+export function teamAudienceAnonDenied(graph: EvidenceFactGraph, anon: readonly OracleExchangeLike[], probe: FactExchange): boolean {
+  const facts = anon.filter(isAnonExchange).map(a => graph.exchangesById.get(oracleFactId(a)))
+    .filter((f): f is FactExchange => Boolean(f) && f!.exchangeId !== probe.exchangeId && sameConcreteTarget(f!, probe))
+  return facts.some(isAuthDenied) && !facts.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)
 }
