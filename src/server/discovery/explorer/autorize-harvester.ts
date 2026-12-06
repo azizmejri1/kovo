@@ -22,6 +22,10 @@ import type {
   BrowserVisitRequest,
   BrowserVisitResult,
 } from '../../boundary/browser/scoped-browser-types.ts'
+import {
+  hasStaticAssetExtension,
+  isAuthFlowPath,
+} from '../../core/discovery/harvest-route-class.ts'
 import type { OperationLedgerRow } from '../../core/discovery/operation-ledger-types.ts'
 import { AUTORIZE_HARVEST_NAV_BUDGET } from '../../run-safety-budgets.ts'
 import { SpaStateExplorer } from './spa-state-explorer.ts'
@@ -143,32 +147,8 @@ function sanitizeHarvestFailureReason(err: unknown): string {
     : redacted
 }
 
-const staticAssetExtensions = new Set([
-  'js',
-  'mjs',
-  'cjs',
-  'css',
-  'map',
-  'png',
-  'jpg',
-  'jpeg',
-  'gif',
-  'svg',
-  'ico',
-  'webp',
-  'avif',
-  'woff',
-  'woff2',
-  'ttf',
-  'otf',
-  'eot',
-  'mp4',
-  'webm',
-  'mp3',
-  'pdf',
-  'zip',
-  'wasm',
-])
+/** Navigation-only extras on top of the shared static-asset extensions (downloads, never crawlable pages). */
+const nonNavigableExtensions = new Set(['pdf', 'zip'])
 
 /** Strict same-origin path sanitizer: http(s) only, no static assets; returns `path?query#hash`. */
 export function sameOriginHarvestPath(raw: string, origin: string): string | null {
@@ -182,7 +162,8 @@ export function sameOriginHarvestPath(raw: string, origin: string): string | nul
   if (url.origin !== new URL(origin).origin) return null
   const lastSegment = url.pathname.split('/').pop() ?? ''
   const dot = lastSegment.lastIndexOf('.')
-  if (dot > 0 && staticAssetExtensions.has(lastSegment.substring(dot + 1).toLowerCase()))
+  if (hasStaticAssetExtension(url.pathname)) return null
+  if (dot > 0 && nonNavigableExtensions.has(lastSegment.substring(dot + 1).toLowerCase()))
     return null
   if (/[\r\n\0]/.test(url.pathname) || url.pathname.startsWith('//')) return null
   return `${url.pathname}${url.search}${url.hash}`
@@ -200,6 +181,8 @@ class HarvestRun {
   readonly opts: AutorizeHarvestOptions
   readonly ports: AutorizeHarvestPorts
   private readonly clean: (raw: string) => string | null
+  /** Set per pass: authenticated personas never crawl auth-flow pages (public, zero authorization signal). */
+  private dropAuthFlow = false
 
   constructor(opts: AutorizeHarvestOptions, ports: AutorizeHarvestPorts) {
     this.opts = opts
@@ -207,10 +190,15 @@ class HarvestRun {
     this.origin = new URL(opts.origin).origin
     const clean = opts.clean ?? ((raw: string) => sameOriginHarvestPath(raw, this.origin))
     this.clean = clean
+    // One persona-aware sanitizer for every frontier entry (seeds, expanded links, interactive traversal URLs).
+    const frontierClean = (raw: string): string | null => {
+      const path = clean(raw)
+      return path !== null && this.dropAuthFlow && isAuthFlowPath(path) ? null : path
+    }
     this.explorer = new SpaStateExplorer({
       origin: this.origin,
       maxDepth: opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth,
-      clean,
+      clean: frontierClean,
       ...(ports.ledgerRows ? { ledgerRows: ports.ledgerRows } : {}),
     })
   }
@@ -269,14 +257,44 @@ class HarvestRun {
     }
   }
 
-  /** Expand a novel primary state: links, GET form actions, and traversal URLs (the explorer adds the latter). */
+  /**
+   * Expand a novel primary state: links, GET form actions, and traversal URLs (the explorer adds the latter).
+   * Relative links resolve against the post-redirect page (`visit.finalUrl`), so `/` redirecting into the
+   * authenticated app expands the app's own links; application links queue ahead of auth-flow links.
+   */
   private expand(item: ExplorerItem, visit: BrowserVisitResult): void {
     if (item.depth >= (this.opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth)) return
-    for (const link of visit.links) this.explorer.enqueue(link, item.depth + 1)
-    for (const form of visit.forms) {
-      if (form.method.toUpperCase() === 'GET' && form.action) {
-        this.explorer.enqueue(form.action, item.depth + 1)
-      }
+    const base = this.pageBase(item, visit)
+    const targets = [
+      ...visit.links,
+      ...visit.forms.filter(f => f.method.toUpperCase() === 'GET' && f.action).map(f => f.action),
+    ]
+    const resolved = targets.map(raw => this.resolveAgainst(raw, base))
+    const deferred: string[] = []
+    for (const target of resolved) {
+      if (isAuthFlowPath(this.clean(target) ?? '')) deferred.push(target)
+      else this.explorer.enqueue(target, item.depth + 1)
+    }
+    for (const target of deferred) this.explorer.enqueue(target, item.depth + 1)
+  }
+
+  /** Same-origin URL of the page whose links were collected (the final post-redirect URL when available). */
+  private pageBase(item: ExplorerItem, visit: BrowserVisitResult): string {
+    const requested = `${this.origin}${item.pathAndQuery}`
+    if (!visit.finalUrl) return requested
+    try {
+      const final = new URL(visit.finalUrl, requested)
+      return final.origin === this.origin ? final.href : requested
+    } catch {
+      return requested
+    }
+  }
+
+  private resolveAgainst(raw: string, base: string): string {
+    try {
+      return new URL(raw, base).href
+    } catch {
+      return raw
     }
   }
 
@@ -288,6 +306,7 @@ class HarvestRun {
     const { opts } = this
     const harvestMode: BrowserHarvestMode =
       primary && (opts.grant.tier ?? 1) >= 2 ? 'safe_interactive' : 'read_only'
+    this.dropAuthFlow = who.stratum !== 'anonymous'
     const budget = Math.max(
       0,
       primary

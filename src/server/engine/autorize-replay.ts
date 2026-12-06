@@ -15,6 +15,7 @@ import {
   CrossTenantSelfGrantBlocked,
   selfGrantGuardIndexFor,
 } from '../boundary/cross-tenant-self-grant-guard.ts'
+import { nonApplicationRouteClass } from '../core/discovery/harvest-route-class.ts'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -40,6 +41,7 @@ export { patchMutationReplayLeaf }
 
 export const AUTORIZE_REPLAY_COUNTERS = {
   framesConsidered: 'autorize.replay.frames_considered',
+  framesSkippedNonApplication: 'autorize.replay.frames_skipped_non_application',
   framesSkippedDestructive: 'autorize.replay.frames_skipped_destructive',
   framesSkippedSelfGrant: 'autorize.replay.frames_skipped_self_grant',
   armsSent: 'autorize.replay.arms_sent',
@@ -86,6 +88,8 @@ export interface ExecuteAutorizeReplayDeps {
 
 export interface AutorizeReplayResult {
   readonly framesConsidered: number
+  /** Static assets (path or media type) and auth-flow pages: persona-invariant, never replayed. */
+  readonly framesSkippedNonApplication: number
   readonly framesSkippedDestructive: number
   readonly framesSkippedSelfGrant: number
   readonly armsSent: number
@@ -118,6 +122,7 @@ export async function executeAutorizeReplay(
   }
   const anomalies: AutorizeAnomaly[] = []
   let framesConsidered = 0
+  let framesSkippedNonApplication = 0
   let framesSkippedDestructive = 0
   let framesSkippedSelfGrant = 0
   let armsSent = 0
@@ -237,6 +242,11 @@ export async function executeAutorizeReplay(
       ? ownerActor.anonymous
       : fallbackId!.role === 'anon' || fallbackId!.tenant === 'public'
     if (ownerAnon) continue
+    if (nonApplicationRouteClass(frame) !== null) {
+      framesSkippedNonApplication += 1
+      bump(AUTORIZE_REPLAY_COUNTERS.framesSkippedNonApplication)
+      continue
+    }
 
     framesConsidered += 1
     bump(AUTORIZE_REPLAY_COUNTERS.framesConsidered)
@@ -368,6 +378,7 @@ export async function executeAutorizeReplay(
 
   return Object.freeze({
     framesConsidered,
+    framesSkippedNonApplication,
     framesSkippedDestructive,
     framesSkippedSelfGrant,
     armsSent,

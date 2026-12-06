@@ -13,6 +13,10 @@ import type {
   BrowserVisitResult,
   ScopedBrowser,
 } from '../src/server/boundary/browser/scoped-browser.ts'
+import {
+  runAutorizeHarvest,
+  type AutorizeHarvestPorts,
+} from '../src/server/discovery/explorer/autorize-harvester.ts'
 import { NextServerActionLedger } from '../src/server/discovery/nextjs-server-actions.ts'
 import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import type {
@@ -23,6 +27,7 @@ import { fetchPageSeedAsPrimaryOwner } from '../src/server/discovery/providers/p
 import { selectStratifiedCrawlPersonas } from '../src/server/discovery/providers/phase0/stages/origin-setup.ts'
 import {
   browserHarvestSlice,
+  phase0CrawlSeedPaths,
   phase0ReserveBrowserSlice,
   releaseBrowserSlice,
 } from '../src/server/discovery/providers/phase0/stages/origin-surface.ts'
@@ -377,5 +382,103 @@ describe('Phase-0 multi-persona browser harvest end to end', () => {
     const paired = actions.find(a => a.actionId === ACTION_ID)
     assert.equal(paired?.pageRoute, '/settings')
     assert.equal(paired?.exportName, 'updateBillingOwnerAction')
+  })
+})
+
+describe('authenticated harvest seed priority', () => {
+  const AUTH_SEEDS = [
+    '/auth/login',
+    '/auth/signup',
+    '/auth/forgot-password',
+    '/auth/verify',
+    '/auth/verify-email',
+    '/signin',
+    '/logout',
+  ]
+  const APP_ROOT = '/environments/env1/surveys'
+
+  /** `/` redirects into the authenticated app; relative links resolve against the post-redirect page. */
+  function harvestBrowser(visits: Array<{ path: string; persona: string | undefined }>) {
+    const visitPages: AutorizeHarvestPorts['visitPages'] = async requests =>
+      requests.map(req => {
+        visits.push({ path: req.pathAndQuery, persona: req.persona })
+        const redirected = req.pathAndQuery === '/' && req.persona !== undefined
+        const finalPath = redirected ? APP_ROOT : req.pathAndQuery
+        const links =
+          finalPath === APP_ROOT
+            ? ['settings/general', 'responses', '/auth/login', `${ORIGIN}/auth/signup`]
+            : [`${finalPath}/detail`]
+        return {
+          origin: req.origin,
+          pathAndQuery: req.pathAndQuery,
+          finalUrl: `${ORIGIN}${finalPath}`,
+          status: 200,
+          title: 'app',
+          links,
+          forms: [],
+          xhrRequests: [],
+          allRequests: [],
+          exchanges: [],
+          localStorageKeys: [],
+          sessionStorageKeys: [],
+          postMessageListeners: { count: 0, hasOnMessage: false },
+          domSnippet: '<html></html>',
+        } as unknown as BrowserVisitResult
+      })
+    return { visitPages }
+  }
+
+  test('authenticated personas skip auth-flow seeds and explore / plus post-redirect app routes first', async () => {
+    const visits: Array<{ path: string; persona: string | undefined }> = []
+    const result = await runAutorizeHarvest(
+      {
+        origin: ORIGIN,
+        runId: 'run-seed-priority',
+        grant: makeGrant(),
+        personas: [
+          { persona: 'org_a_owner', stratum: 'primary' },
+          { persona: 'org_b_owner', stratum: 'peer_tenant' },
+          { persona: undefined, stratum: 'anonymous' },
+        ],
+        seedPaths: [...AUTH_SEEDS, '/dashboard'],
+        pageBudget: { primary: 6, bootstrap: 20 },
+        signal: AbortSignal.timeout(10_000),
+      },
+      harvestBrowser(visits),
+    )
+    const owner = visits.filter(v => v.persona === 'org_a_owner').map(v => v.path)
+    assert.equal(owner[0], '/', 'the authenticated frontier always starts at /')
+    assert.deepEqual(owner.slice(1, 4), [
+      '/dashboard',
+      '/environments/env1/settings/general',
+      '/environments/env1/responses',
+    ])
+    for (const persona of ['org_a_owner', 'org_b_owner']) {
+      const authVisits = visits.filter(
+        v => v.persona === persona && /^\/(?:auth|signin|logout)/.test(v.path),
+      )
+      assert.deepEqual(authVisits, [], `${persona} must never crawl auth-flow pages`)
+    }
+    const anon = visits.filter(v => v.persona === undefined).map(v => v.path)
+    assert.ok(anon.includes('/auth/login'), 'the anonymous stratum may still visit auth-flow pages')
+    assert.equal(result.starvedPersonas, 0)
+    assert.equal(result.counters['autorize.harvest.forms_submitted'], 0)
+  })
+
+  test('phase0CrawlSeedPaths queues auth-flow pages after app pages so they never consume the cap', () => {
+    const routes = [...AUTH_SEEDS, '/surveys', '/settings', '/billing']
+    const run = {
+      host: { STATIC_ASSET_RE: /\.(?:js|css)$/i },
+      nextActionLedger: { crawlSeedRoutes: () => routes },
+      runtimeSpaMap: new Map(),
+    } as unknown as Phase0RunCtx
+    const oc = { origin: ORIGIN } as unknown as Phase0OriginCtx
+    assert.deepEqual(phase0CrawlSeedPaths(run, oc, 4), [
+      '/surveys',
+      '/settings',
+      '/billing',
+      '/auth/login',
+    ])
+    assert.deepEqual(phase0CrawlSeedPaths(run, oc, 2), ['/surveys', '/settings'])
   })
 })

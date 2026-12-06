@@ -639,3 +639,123 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
     assert.equal(second.requestsSent, 0)
   })
 })
+
+describe('Autorize replay non-application frame exclusion', () => {
+  const ORIGIN = 'https://app.example.test'
+  type Sent = { path: string; persona: string | undefined }
+  const jsonTransport =
+    (sent: Sent[]): AutorizeReplayTransport =>
+    async req => {
+      sent.push({ path: req.pathAndQuery, persona: req.persona })
+      return {
+        status: 200,
+        responseHeaders: { 'content-type': 'application/json' },
+        responseBody: JSON.stringify({ ok: true, path: req.pathAndQuery }),
+        hostExchangeId: `ex-na-${sent.length}`,
+      }
+    }
+  const recordFrame = (
+    vault: CapturedWireVault,
+    method: string,
+    path: string,
+    contentType: string,
+    body = '',
+    requestHeaders: Record<string, string> = { accept: '*/*' },
+    requestBody?: string,
+  ) => {
+    const frame = vault.record({
+      origin: ORIGIN,
+      method,
+      path,
+      requestHeaders,
+      ...(requestBody !== undefined ? { requestBody } : {}),
+      responseStatus: 200,
+      responseHeaders: { 'content-type': contentType },
+      responseBody: body,
+      personaLabel: 'org_a_owner',
+      hostExchangeId: `cap-${path}`,
+    })
+    assert.ok(frame, `vault records ${path}`)
+  }
+  const STATIC_FRAMES: ReadonlyArray<readonly [string, string]> = [
+    ['/_next/static/chunks/main-abc.js', 'application/javascript'],
+    ['/styles/app.css', 'text/css'],
+    ['/media/inter.ttf', 'font/ttf'],
+    ['/assets/logo', 'text/html'],
+    ['/static/chunks/vendor', 'text/plain'],
+    ['/blob/brand', 'image/png'],
+    ['/font-face', 'font/woff2'],
+    ['/signin', 'text/html'],
+    ['/auth/forgot-password', 'text/html'],
+  ]
+
+  test('static-asset and auth-flow frames send 0 arms', async () => {
+    const vault = new CapturedWireVault()
+    for (const [path, ct] of STATIC_FRAMES) recordFrame(vault, 'GET', path, ct, 'x')
+    const sent: Sent[] = []
+    const replay = await executeAutorizeReplay({
+      vault,
+      principals: PRINCIPALS,
+      transport: jsonTransport(sent),
+    })
+    assert.equal(replay.armsSent, 0)
+    assert.equal(sent.length, 0)
+    assert.equal(replay.framesConsidered, 0)
+    assert.equal(replay.framesSkippedNonApplication, vault.listTemplates().length)
+    assert.ok(replay.framesSkippedNonApplication > 0)
+  })
+
+  test('API, tRPC, GraphQL, and Next-Action frames still replay across every arm beside static noise', async () => {
+    const vault = new CapturedWireVault()
+    for (const [path, ct] of STATIC_FRAMES) recordFrame(vault, 'GET', path, ct, 'x')
+    const json = 'application/json'
+    recordFrame(vault, 'GET', '/api/projects', json, JSON.stringify({ items: [{ name: 'a' }] }))
+    recordFrame(vault, 'GET', '/api/trpc/project.list', json, JSON.stringify({ result: {} }))
+    recordFrame(vault, 'GET', '/assets/api/manifest', json, JSON.stringify({ assets: 1 }))
+    recordFrame(
+      vault,
+      'POST',
+      '/graphql',
+      json,
+      JSON.stringify({ data: { projects: [] } }),
+      { 'content-type': 'application/json' },
+      JSON.stringify({ query: 'query Projects { projects { name } }' }),
+    )
+    recordFrame(
+      vault,
+      'POST',
+      '/dashboard',
+      'text/x-component',
+      '0:{"a":1}',
+      { 'next-action': 'ab'.repeat(20), 'content-type': 'text/plain;charset=UTF-8' },
+      '[]',
+    )
+    const sent: Sent[] = []
+    const replay = await executeAutorizeReplay({
+      vault,
+      principals: PRINCIPALS,
+      transport: jsonTransport(sent),
+    })
+    const staticPaths = new Set(STATIC_FRAMES.map(([p]) => p))
+    assert.deepEqual(
+      sent.filter(s => staticPaths.has(s.path.split('?')[0]!)),
+      [],
+      'no static or auth-flow frame is ever replayed',
+    )
+    const armsFor = (path: string) =>
+      new Set(sent.filter(s => s.path.startsWith(path)).map(s => s.persona ?? 'anon'))
+    for (const path of ['/api/projects', '/api/trpc/project.list', '/assets/api/manifest']) {
+      assert.deepEqual(
+        [...armsFor(path)].sort(),
+        ['anon', 'org_a_member', 'org_b_owner'],
+        `${path} replays the anon control, cross-tenant, and intra-tenant arms`,
+      )
+      assert.equal(sent.filter(s => s.path.startsWith(path)).length, 4, `${path} sends all 4 arms`)
+    }
+    for (const path of ['/graphql', '/dashboard']) {
+      assert.ok(armsFor(path).has('anon'), `${path} still replays`)
+      assert.ok(armsFor(path).has('org_b_owner'), `${path} reaches the cross-tenant arm`)
+    }
+    assert.equal(replay.framesSkippedNonApplication, STATIC_FRAMES.length)
+  })
+})
