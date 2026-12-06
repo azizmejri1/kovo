@@ -43,10 +43,11 @@ function handleInteractiveScanError(
 }
 
 /**
- * Collect non-destructive SPA navigation affordances (tabs, drawers, pagination, filters, modals).
- * Form submits and destructive controls are excluded in read-only mode. With `readOnly: false` (pass 1 of
- * `safe_interactive`) sidebar nav buttons, menu items, collapsed disclosures and dialog triggers join the
- * candidate set; session-destructive controls are always skipped.
+ * Collect non-destructive SPA affordances STRUCTURALLY (ARIA roles / disclosure attributes / landmarks, never
+ * `data-testid` or class wordlists). Read-only mode clicks only tabs, disclosures and popup triggers. With
+ * `readOnly: false` (`safe_interactive`) every visible, enabled, non-submit `button` / `[role="button"]` /
+ * `[role="menuitem"]` joins — `<main>` creation triggers first, then nav / aside landmarks. Controls inside forms,
+ * destructive wording and session-destructive controls are always skipped.
  */
 async function collectInteractiveCandidates(
   page: PlaywrightPage,
@@ -59,23 +60,16 @@ async function collectInteractiveCandidates(
         /(?:^|\b)(?:delete|remove|destroy|drop|revoke|deactivate|logout|sign\s*out|pay|purchase|checkout|refund|charge|transfer|send|publish|deploy|reset|purge|wipe|approve|grant)(?:\b|$)/i
       const selectors = [
         '[role="tab"]',
-        '[role="tablist"] [role="tab"]',
-        '[data-testid*="tab" i]',
-        '[data-test*="tab" i]',
         'a[rel="next"]',
-        '[aria-label*="next" i]',
-        '[data-testid*="pagination" i] a',
-        '.pagination a',
         '[aria-expanded][aria-controls]',
-        '[data-testid*="drawer" i] button',
-        '[data-testid*="menu" i] button',
-        '[data-testid*="filter" i] button',
         '[aria-haspopup="dialog"]',
         '[aria-haspopup="listbox"]',
         'button[aria-controls]',
         ...(readOnly
           ? []
           : [
+              'main button',
+              'main [role="button"]',
               'nav button',
               'aside button',
               '[role="navigation"] button',
@@ -83,6 +77,8 @@ async function collectInteractiveCandidates(
               '[aria-expanded="false"]',
               '[aria-haspopup="menu"]',
               '[aria-haspopup="true"]',
+              '[role="button"]',
+              'button',
             ]),
       ]
       const cssPath = (el: Element): string => {
@@ -131,6 +127,9 @@ async function collectInteractiveCandidates(
           const tag = el.tagName.toLowerCase()
           if (tag === 'input' || tag === 'select' || tag === 'textarea') continue
           if (el.getAttribute('type') === 'submit') continue
+          if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue
+          const box = el.getBoundingClientRect()
+          if (box.width === 0 && box.height === 0) continue
           const text = (
             el.textContent ||
             el.getAttribute('aria-label') ||
@@ -246,7 +245,36 @@ async function fillAndSubmitHarvestForm(
         el.dispatchEvent(new Event('input', { bubbles: true }))
         el.dispatchEvent(new Event('change', { bubbles: true }))
       }
+      const radioGroups = new Set<string>()
+      /** Tick a required checkbox / the first radio of a required group through a native click (React observes it). */
+      const tick = (el: HTMLInputElement) => {
+        if (el.checked) return
+        el.click()
+        if (!el.checked) {
+          el.checked = true
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+      }
       for (const el of Array.from(form.querySelectorAll('input, textarea, select'))) {
+        if (el instanceof HTMLInputElement && !el.disabled) {
+          const kind = (el.getAttribute('type') || '').toLowerCase()
+          if (kind === 'checkbox') {
+            if (el.hasAttribute('required')) tick(el)
+            continue
+          }
+          if (kind === 'radio') {
+            const group = el.getAttribute('name') || ''
+            if (radioGroups.has(group)) continue
+            radioGroups.add(group)
+            const radios = Array.from(
+              form.querySelectorAll('input[type="radio"]'),
+            ) as HTMLInputElement[]
+            const members = radios.filter(r => (r.getAttribute('name') || '') === group)
+            if (members.some(r => r.hasAttribute('required')) && !members.some(r => r.checked))
+              tick(el)
+            continue
+          }
+        }
         if (el instanceof HTMLSelectElement) {
           const option = Array.from(el.options).find(o => o.value && !o.disabled)
           if (option) {
@@ -306,6 +334,82 @@ export interface InteractiveTraversalOptions {
   onDiagnostic?: (stage: string, detail: string) => void
 }
 
+/** Visible dialogs + forms: a click that grows either opened a modal / inline form worth harvesting right away. */
+async function overlaySurface(
+  page: PlaywrightPage,
+  onDiagnostic?: (stage: string, detail: string) => void,
+): Promise<{ dialogs: number; forms: number } | null> {
+  try {
+    return await page.evaluate(() => {
+      const visible = (el: Element) => {
+        const box = el.getBoundingClientRect()
+        return box.width > 0 || box.height > 0
+      }
+      const count = (selector: string) =>
+        Array.from(document.querySelectorAll(selector)).filter(visible).length
+      return {
+        dialogs: count('[role="dialog"], [role="alertdialog"], dialog'),
+        forms: count('form'),
+      }
+    })
+  } catch (err) {
+    handleInteractiveScanError('collect_forms', err, onDiagnostic)
+    return null
+  }
+}
+
+async function clickCandidate(
+  page: PlaywrightPage,
+  selector: string,
+  timeoutMs: number,
+): Promise<void> {
+  if (typeof page.click === 'function') {
+    await page.click(selector, { timeout: Math.min(2_500, timeoutMs) })
+    return
+  }
+  await page.evaluate((sel: string) => {
+    const el = document.querySelector(sel) as HTMLElement | null
+    if (!el) throw new Error('candidate missing')
+    el.click()
+  }, selector)
+}
+
+/** Bounded benign form submitter shared by the per-click (modal-first) passes and the final top-level pass. */
+function createFormHarvester(
+  page: PlaywrightPage,
+  opts: InteractiveTraversalOptions,
+  noteUrl: (before: string) => void,
+): { submit(): Promise<void>; submitted: number; failed: number } {
+  const budget = Math.max(0, opts.maxFormSubmits ?? 0)
+  const fingerprints = opts.submittedFormFingerprints ?? new Set<string>()
+  const tally = { submitted: 0, failed: 0 }
+  return Object.assign(tally, {
+    async submit() {
+      if (tally.submitted >= budget) return
+      for (const form of await collectHarvestForms(page, opts.onDiagnostic)) {
+        if (tally.submitted >= budget) break
+        if (fingerprints.has(form.fingerprint)) continue
+        fingerprints.add(form.fingerprint)
+        try {
+          const before = page.url()
+          if (await fillAndSubmitHarvestForm(page, form.selector, randomBytes(4).toString('hex'))) {
+            tally.submitted += 1
+            await waitForBrowserSettle(page, Math.min(2_000, opts.timeoutMs))
+            noteUrl(before)
+          }
+        } catch {
+          tally.failed += 1
+        }
+      }
+    },
+  })
+}
+
+/**
+ * Click structural affordances; in `safe_interactive` (not read-only) every click that opens a dialog or adds a
+ * form runs the benign form pass IMMEDIATELY, before the next click can dismiss it, then a final pass covers the
+ * remaining top-level forms.
+ */
 export async function traverseInteractive(
   page: PlaywrightPage,
   opts: InteractiveTraversalOptions,
@@ -321,51 +425,36 @@ export async function traverseInteractive(
       visitedUrls.push(redact(after, [...opts.secrets]).slice(0, 512))
     }
   }
+  const harvestMode: BrowserHarvestMode = opts.harvestMode ?? 'read_only'
+  const forms =
+    harvestMode === 'safe_interactive' && !readOnly && (opts.maxFormSubmits ?? 0) > 0
+      ? createFormHarvester(page, opts, noteUrl)
+      : null
   for (const candidate of candidates) {
     if (clicked >= opts.maxClicks) break
     try {
       const before = page.url()
-      if (typeof page.click === 'function') {
-        await page.click(candidate.selector, { timeout: Math.min(2_500, opts.timeoutMs) })
-      } else {
-        await page.evaluate((selector: string) => {
-          const el = document.querySelector(selector) as HTMLElement | null
-          if (!el) throw new Error('candidate missing')
-          el.click()
-        }, candidate.selector)
-      }
+      const surfaceBefore = forms ? await overlaySurface(page, opts.onDiagnostic) : null
+      await clickCandidate(page, candidate.selector, opts.timeoutMs)
       await waitForBrowserSettle(page, Math.min(2_000, opts.timeoutMs))
       clicked += 1
       noteUrl(before)
+      const surfaceAfter = surfaceBefore ? await overlaySurface(page, opts.onDiagnostic) : null
+      const opened =
+        surfaceBefore &&
+        surfaceAfter &&
+        (surfaceAfter.dialogs > surfaceBefore.dialogs || surfaceAfter.forms > surfaceBefore.forms)
+      if (forms && opened) await forms.submit()
     } catch {
       skipped += 1
     }
   }
-  let formsSubmitted = 0
-  const harvestMode: BrowserHarvestMode = opts.harvestMode ?? 'read_only'
-  const formBudget = Math.max(0, opts.maxFormSubmits ?? 0)
-  if (harvestMode === 'safe_interactive' && !readOnly && formBudget > 0) {
-    const submitted = opts.submittedFormFingerprints ?? new Set<string>()
-    for (const form of await collectHarvestForms(page, opts.onDiagnostic)) {
-      if (formsSubmitted >= formBudget) break
-      if (submitted.has(form.fingerprint)) continue
-      submitted.add(form.fingerprint)
-      try {
-        const before = page.url()
-        if (await fillAndSubmitHarvestForm(page, form.selector, randomBytes(4).toString('hex'))) {
-          formsSubmitted += 1
-          await waitForBrowserSettle(page, Math.min(2_000, opts.timeoutMs))
-          noteUrl(before)
-        }
-      } catch {
-        skipped += 1
-      }
-    }
-  }
+  if (forms) await forms.submit()
+  const formsSubmitted = forms?.submitted ?? 0
   return {
     candidates: candidates.length,
     clicked,
-    skipped: skipped + Math.max(0, candidates.length - clicked - skipped),
+    skipped: skipped + (forms?.failed ?? 0) + Math.max(0, candidates.length - clicked - skipped),
     visitedUrls,
     readOnlyMode: opts.readOnlyMode,
     harvestMode,

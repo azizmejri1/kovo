@@ -59,15 +59,11 @@ import {
   translateFindings,
 } from '../scripts/benchmark-realistic.ts'
 import type { Finding } from '../src/domain.ts'
-import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
-import { affordanceFingerprint } from '../src/server/boundary/browser/wire-tap.ts'
-import { decodeOperationIntent, operationLedgerForRun } from '../src/server/boundary/ledger/operation-ledger.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   bodyStructuralSignature,
-  crawlStateGraph,
   extractStaticFrameworkRoutes,
   isPathLikeRouteLiteral,
   isSoftNotFound,
@@ -75,7 +71,6 @@ import {
   runPhase0Recon,
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/runtime/llm/model-settings.ts'
-import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { Store } from '../src/server/store.ts'
 import { normalizeEphemeralNoise, probeDifferential, responseSimilarity } from '../src/server/surface-engine.ts'
 import { loadSafeTemplates, selectSafeTemplates } from '../src/templates/loader.ts'
@@ -870,116 +865,6 @@ describe('discovered-route probing and soft-404 calibration', () => {
         !paths.some(path => /\bselect\b|\bfrom\b|\bwhere\b|\s/i.test(path)),
         `no SQL fragment should become a route: ${paths.join(', ')}`,
       )
-    })
-  })
-
-  describe('v5 M2 recon probing: XHR route-map documents', () => {
-    const config = {
-      apiPrefix: '/api',
-      routes: {
-        issues: { method: 'GET', path: '/api/issues' },
-        issueGet: { method: 'GET', path: '/api/issues/:issueId' },
-        issueView: { method: 'GET', path: '/api/issues/:issueId/view' },
-        issueNoteCreate: { method: 'POST', path: '/api/issues/:issueId/notes' },
-      },
-      params: { noteBody: 'note' },
-    }
-
-    /** Emulates the WireTap the real ScopedBrowser installs: every XHR becomes a ledger row keyed by its page `stateId`. */
-    function visitFor(runId: string, origin: string, pathAndQuery: string, xhr: Array<{ path: string; body: string }>) {
-      const page = new URL(pathAndQuery, origin)
-      for (const item of xhr) {
-        const intent = decodeOperationIntent({
-          url: new URL(item.path, origin), method: 'GET', headers: { accept: 'application/json' }, body: null, secrets: [],
-        })
-        const stateId = affordanceFingerprint(['', page.origin, page.pathname, ''])
-        operationLedgerForRun(runId).record(intent, { persona: null, stateId, disposition: 'sent', source: 'wire' })
-      }
-      const requests = xhr.map(item => ({
-        method: 'GET',
-        url: `${origin}${item.path}`,
-        origin,
-        resourceType: 'fetch',
-        status: 200,
-        mediaType: 'application/json',
-        bodyPreview: item.body,
-      }))
-      return {
-        origin,
-        finalUrl: `${origin}${pathAndQuery}`,
-        title: 'fixture',
-        status: 200,
-        domSnippet: '',
-        links: [],
-        forms: [],
-        xhrRequests: requests,
-        allRequests: requests,
-        blockedOrigins: [],
-        consoleMessages: [],
-        postMessageListeners: { count: 0, hasOnMessage: false, handlers: [], observedEvents: 0, canaryHandledWithoutOriginCheck: false },
-        cookieNames: [],
-        localStorageKeys: [],
-        sessionStorageKeys: [],
-        canaryCheck: { token: null, triggered: false, detail: null },
-        domSinkTraces: [],
-        exchangeIds: [],
-        exchanges: [],
-        durationMs: 1,
-      }
-    }
-
-    test('expands route maps and walks collection ids into detail templates', async (t: TestContext) => {
-      const { storage } = makeStore(t, 'kovo-v5m2-crawl-')
-      const origin = 'https://recon.fixture.test'
-      const { runId, run } = await setupApprovedRun(storage, { seeds: [origin], budgetRequests: 900 })
-      t.after(() => runAllRunDisposers(runId))
-      const visited: string[] = []
-      const browser = {
-        visitPage: async (req: { origin: string; pathAndQuery: string }) => {
-          visited.push(req.pathAndQuery)
-          if (req.pathAndQuery === '/') {
-            return visitFor(runId, origin, '/', [{ path: '/app-config.json', body: JSON.stringify(config) }])
-          }
-          if (req.pathAndQuery === '/api/issues') {
-            return visitFor(runId, origin, '/api/issues', [{
-              path: '/api/issues',
-              body: JSON.stringify({ items: [{ ext_id: 'AX-9', subject: 'first' }] }),
-            }])
-          }
-          if (req.pathAndQuery.startsWith('/api/issues/')) {
-            return visitFor(runId, origin, req.pathAndQuery, [{
-              path: req.pathAndQuery,
-              body: JSON.stringify({ ext_id: req.pathAndQuery.split('/').at(-1) }),
-            }])
-          }
-          return visitFor(runId, origin, req.pathAndQuery, [])
-        },
-      } as unknown as ScopedBrowser
-
-      const result = await crawlStateGraph({
-        storage,
-        runId,
-        scopeRevision: run.scopeRevision,
-        origin,
-        maxPages: 8,
-        maxDepth: 2,
-        browser,
-        grant: makeLabGrant(origin),
-        signal: AbortSignal.timeout(10_000),
-      })
-
-      const endpoints = storage.listEndpoints(runId, { origin })
-      const routeMapGet = endpoints.find(e => e.method === 'GET' && e.pathTemplate === '/api/issues')
-      assert.ok(routeMapGet, 'route-map GET entry expanded from the intercepted config body')
-      const detail = endpoints.find(e => e.method === 'GET' && /\/api\/issues\/:issueId$/.test(e.pathTemplate))
-      assert.ok(detail, 'templated detail entry expanded')
-      const noteCreate = endpoints.find(e => e.method === 'POST' && e.pathTemplate.endsWith('/:issueId/notes'))
-      assert.ok(noteCreate, 'templated write entry expanded')
-      const detailParams = storage.listEndpointParams(runId).filter(p => p.endpointId === detail.id)
-      assert.ok(detailParams.some(p => p.name === 'issueId' && p.location === 'path'))
-      assert.ok(visited.includes('/api/issues'), 'collection route was explored')
-      assert.ok(visited.includes('/api/issues/AX-9'), 'collection id was walked into the detail template')
-      assert.ok((result.routeMapEndpoints ?? 0) >= 3)
     })
   })
 

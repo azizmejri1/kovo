@@ -189,9 +189,16 @@ export function captureProbeSnapshot(page: PlaywrightPage, probeOptions: ProbeSn
           .slice(0, 30),
       }))
 
-    // Capture ONLY cookie & storage key names — never raw values!
+    // Capture ONLY cookie & storage key names — never raw values! Sandboxed / opaque-origin documents throw
+    // `SecurityError` on `document.cookie`; that must never fail the visit.
+    let cookieJar = ''
+    try {
+      cookieJar = document.cookie || ''
+    } catch {
+      /* opaque origin */
+    }
     // kovo-cap: render:browser-snapshot-window (bounded page capture returned in the visit report)
-    const cookieNames = (document.cookie || '')
+    const cookieNames = cookieJar
       .split(';')
       .map(pair => pair.split('=', 1)[0]?.trim() || '')
       .filter(Boolean)
@@ -269,12 +276,33 @@ export function capturePooledSnapshot(page: PlaywrightPage) {
           .filter(Boolean)
           .slice(0, 30),
       }))
+    let cookieJar = ''
+    try {
+      cookieJar = document.cookie || '' // sandboxed / opaque-origin documents throw `SecurityError`
+    } catch {
+      /* opaque origin */
+    }
     // kovo-cap: render:browser-snapshot-window (bounded page capture returned in the visit report)
-    const cookieNames = (document.cookie || '')
+    const cookieNames = cookieJar
       .split(';')
       .map(pair => pair.split('=', 1)[0]?.trim() || '')
       .filter(Boolean)
       .slice(0, 64)
+    // Drain the WireTap router-history trail: client-side router states (pathname + hash route, value-free).
+    const routerTrail: string[] = []
+    try {
+      const trail = (
+        window as unknown as { __kovoRouterTrail?: Array<{ path?: unknown; hashRoute?: unknown }> }
+      ).__kovoRouterTrail
+      if (Array.isArray(trail)) {
+        for (const entry of trail.splice(0, trail.length)) {
+          const route = `${typeof entry.path === 'string' ? entry.path : ''}${typeof entry.hashRoute === 'string' ? entry.hashRoute : ''}`
+          if (route.startsWith('/') && !routerTrail.includes(route)) routerTrail.push(route)
+        }
+      }
+    } catch {
+      /* never break the snapshot */
+    }
     let localStorageKeys: string[] = []
     let sessionStorageKeys: string[] = []
     try {
@@ -292,6 +320,7 @@ export function capturePooledSnapshot(page: PlaywrightPage) {
     return {
       domHtml,
       links,
+      routerTrail,
       forms,
       cookieNames,
       localStorageKeys,
@@ -523,8 +552,13 @@ export async function assemblePooledVisitResult(
     title,
     status: navResponse ? navResponse.status() : (primaryExchange?.status ?? null),
     domSnippet: egress.redactText(snapshot.domHtml, 'browser_result').slice(0, maxDomSnippetChars),
+    // Router-trail states lead so the page's own link window never crowds out real client-side navigations.
     links: [
-      ...new Set(snapshot.links.map(link => egress.redactText(link, 'browser_result'))),
+      ...new Set(
+        [...(snapshot.routerTrail ?? []), ...snapshot.links].map(link =>
+          egress.redactText(link, 'browser_result'),
+        ),
+      ),
     ].slice(0, 160),
     forms: snapshot.forms,
     xhrRequests: state.xhrRequests.slice(0, 100),

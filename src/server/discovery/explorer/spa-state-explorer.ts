@@ -1,7 +1,7 @@
 /**
  * C14 Wave 2B: novelty-driven SPA state explorer (the only crawl path).
  *
- * The single crawl frontier of `crawlStateGraph`. It explores UI STATES:
+ * The single crawl frontier of the Phase-0 Autorize browser harvest (`runAutorizeHarvest`). It explores UI STATES:
  *   - identity `(origin, normalizedRouteWithHash, affordanceFingerprint, persona)`;
  *   - at most {@link MAX_AFFORDANCES_PER_ROUTE} distinct affordance fingerprints per route template (a
  *     `/items/:id` or `#/page/:id` tarpit saturates its template after 3 UI variants);
@@ -19,7 +19,6 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { accessKey, classifyAccess, PairedAccessLedger } from './access-verdict.ts'
 import type { AccessCalibration, AccessExchange } from './access-verdict.ts'
 import { foldOperationLedger } from './ledger-fold.ts'
-import type { OriginOperationFold } from './ledger-fold.ts'
 
 // kovo-cap: physical:SPA_STATE_EXPLOSION_GUARD — distinct UI variants admitted per route template.
 const MAX_AFFORDANCES_PER_ROUTE = 3
@@ -104,7 +103,6 @@ function ledgerStateIds(raw: string, origin: string, persona: string | undefined
 export class SpaStateExplorer {
   readonly access = new PairedAccessLedger()
   private readonly opts: SpaStateExplorerOptions
-  private readonly stateIds = new Set<string>()
   private readonly states = new Set<string>()
   private frontier: PersonaFrontier | null = null
   private starvedPersonas = 0
@@ -213,7 +211,6 @@ export class SpaStateExplorer {
     if (variants.size >= MAX_AFFORDANCES_PER_ROUTE) f.closedRoutes.add(route)
     this.states.add(JSON.stringify([origin, route, fingerprint, f.who]))
     const ids = new Set([...ledgerStateIds(item.pathAndQuery, origin, f.persona), ...(visit.finalUrl ? ledgerStateIds(visit.finalUrl, origin, f.persona) : [])])
-    for (const id of ids) this.stateIds.add(id)
     let novel = 0
     const mark = (token: string): void => { if (!f.seen.has(token)) { f.seen.add(token); novel += 1 } }
     mark(`a:${fingerprint}`)
@@ -226,11 +223,6 @@ export class SpaStateExplorer {
     }
     if (novel === 0) f.closedRoutes.add(route)
     return novel
-  }
-
-  /** Per-origin fold of every ledger row issued from a state this explorer visited. */
-  ledgerFold(): ReadonlyMap<string, OriginOperationFold> {
-    return foldOperationLedger(this.opts.ledgerRows?.() ?? [], row => this.stateIds.has(row.stateId))
   }
 
   /** Paired-proof `role_restricted` keys for `origin`. */

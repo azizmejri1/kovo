@@ -15,7 +15,6 @@ import {
   harvestJsRequestParams,
   harvestRouteMapParamHints,
   hasPrototypePollutionSegment,
-  inferXhrRequestShape,
   isUsefulParamName,
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
@@ -456,19 +455,6 @@ describe('R2-C-2: Prototype-pollution dotted-path ingress rejected in phase0-rec
     assert.ok(fields.includes('validLeaf'))
     for (const f of fields) {
       assert.equal(hasPrototypePollutionSegment(f), false, `extractJsonFieldNames leaked ${f}`)
-    }
-
-    const xhr = inferXhrRequestShape({
-      url: 'https://target.invalid/api/save?__proto__.x=1&q=ok',
-      method: 'POST',
-      contentType: 'application/json',
-      body: JSON.stringify({ user: { prototype: 'bad', name: 'alice' }, constructor: { prototype: 'bad' } }),
-    })
-    assert.ok(xhr)
-    assert.ok(xhr.params.some(p => p.name === 'q'))
-    assert.ok(xhr.params.some(p => p.name === 'user.name'))
-    for (const p of xhr.params) {
-      assert.equal(hasPrototypePollutionSegment(p.name), false, `inferXhrRequestShape leaked ${p.name}`)
     }
 
     const jsCode = [

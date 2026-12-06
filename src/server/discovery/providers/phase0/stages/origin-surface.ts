@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { BrowserVisitResult } from '../../../../boundary/browser/scoped-browser-types.ts'
+import { operationLedgerForRun } from '../../../../boundary/ledger/operation-ledger.ts'
 import type { BrokerExchangeResult } from '../../../../boundary/transport/broker.ts'
 import { bodyStructuralSignature } from '../param-provenance.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
@@ -18,35 +19,6 @@ import {
 } from '../../../nextjs-server-actions.ts'
 import { classifyPersonaPrivilege } from '../../../../persona-privilege.ts'
 import { stratifiedCrawlPersonasFor, stratifiedPrimaryOwnerFor } from './origin-setup.ts'
-
-/** Optional structural `crawlStateGraph` fields (standalone-safe; the browser stream may enrich exchanges later). */
-export interface Phase0CrawlStreamFields {
-  /** Concrete static App Router / JS router-table page routes enqueued into every authenticated persona frontier. */
-  seedPaths?: readonly string[]
-  /** Every same-origin exchange a page visit produced, with the visited page and the crawling persona. */
-  onVisitExchange?: (
-    ex: BrokerExchangeResult,
-    pageRoute: string,
-    persona: string | undefined,
-  ) => void
-}
-
-/**
- * Await a crawl-bounded untrusted worker parse. When the crawl signal (run abort or browser wall clock) fired mid-parse,
- * resolve `null` so the crawl stops cleanly and still returns every page it already harvested; any other failure,
- * including an unregistered compute pool, still propagates.
- */
-export async function untilCrawlAborted<T>(
-  parse: Promise<T>,
-  signal: AbortSignal,
-): Promise<T | null> {
-  try {
-    return await parse
-  } catch (err) {
-    if (signal.aborted) return null
-    throw err
-  }
-}
 
 /** Share of the per-origin request cap reserved for the browser crawl on HTML origins with a browser. */
 const BROWSER_HARVEST_SLICE_RATIO = 0.35
@@ -151,6 +123,16 @@ export function phase0IngestCrawlExchange(
       if (key && !oc.jsPageByScript.has(key)) oc.jsPageByScript.set(key, page)
   }
   return []
+}
+
+/** Same-origin page route (`pathname`) of the document that loaded a JS chunk; `/` when unknown or cross-origin. */
+function chunkPageRoute(pageUrl: string, origin: string): string {
+  try {
+    const page = new URL(pageUrl, origin)
+    return page.origin === origin ? page.pathname || '/' : '/'
+  } catch {
+    return '/'
+  }
 }
 
 /** Synthetic action endpoint + `POST <pageRoute>` carrying the `Next-Action` header param (mirrors the JS pass). */
@@ -457,9 +439,9 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
           })
           harvestPersonas.push({ persona: undefined, stratum: 'anonymous' })
           const seedPaths = phase0CrawlSeedPaths(run, oc, maxPages)
-          // Bounded wall clock for the reserved slice: one request timeout per page the slice can pay for.
+          // Bounded wall clock for the reserved slice: one request timeout per page the slice can pay for. The
+          // harvester splits it per pass (bootstrap personas keep a reserved slice); only `signal` aborts the run.
           const wallClockMs = Math.max(1, requestTimeoutMs) * Math.max(1, maxPages)
-          const crawlSignal = AbortSignal.any([signal, AbortSignal.timeout(wallClockMs)])
           storage.event(
             runId,
             'phase0.browser_harvest_plan',
@@ -474,21 +456,18 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               wallClockMs,
             },
           )
-          let activePageRoute = '/'
           const primaryBudget = Math.max(1, Math.min(maxPages, crawlBudget))
           const bootstrapBudget = Math.max(
             1,
             Math.min(Math.ceil(primaryBudget * 0.5), primaryBudget),
           )
           const visitPages: AutorizeHarvestPorts['visitPages'] = async (requests, g, sig) => {
+            // The harvester's per-stratum traversal stands; the caller can only switch it off.
             const enriched = requests.map(req => ({
               ...req,
               apqVerifiedReadOnlyHashes: apqReadOnlyHashes,
-              ...(params.interactiveTraversal !== undefined
-                ? { interactiveTraversal: params.interactiveTraversal }
-                : {}),
+              ...(params.interactiveTraversal === false ? { interactiveTraversal: false } : {}),
             }))
-            activePageRoute = enriched[0]?.pathAndQuery ?? '/'
             const visits: BrowserVisitResult[] =
               typeof params.browser!.visitPages === 'function'
                 ? await params.browser!.visitPages(enriched, g, sig)
@@ -496,7 +475,6 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
                     const out: BrowserVisitResult[] = []
                     for (const req of enriched) {
                       if (sig.aborted) break
-                      activePageRoute = req.pathAndQuery
                       out.push(await params.browser!.visitPage(req, g, sig))
                     }
                     return out
@@ -556,10 +534,12 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               pageBudget: { primary: primaryBudget, bootstrap: bootstrapBudget },
               ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
               clean: raw => sanitizePathCandidate(raw, origin),
-              signal: crawlSignal,
+              signal,
+              wallClockMs,
             },
             {
               visitPages,
+              ledgerRows: () => operationLedgerForRun(runId).snapshot().rows,
               onCapturedFrame: (frame, ctx) => {
                 if (!params.capturedWireVault) return
                 let path = '/'
@@ -585,7 +565,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
                 const hints = run.nextActionLedger.ingestChunkBody(
                   chunk.url,
                   chunk.body,
-                  activePageRoute,
+                  chunkPageRoute(chunk.pageUrl, origin),
                 )
                 recordNextActionHints(run, oc, hints)
               },
@@ -612,7 +592,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
           const unaccountedPages = Math.max(0, harvestRes.statesExplored - browserExchanges)
           oc.originUsed += unaccountedPages
           run.requestsUsed += unaccountedPages
-          if (crawlSignal.aborted && !signal.aborted) {
+          if (harvestRes.personas.some(p => p.wallClockExpired) && !signal.aborted) {
             storage.event(
               runId,
               'phase0.browser_harvest_wall_clock',

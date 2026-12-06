@@ -3,7 +3,7 @@
  * - Adaptive multi-host `computeAdaptivePhase0PerOriginCap` scaling across 1, 5, 10, 27, 50 hosts
  * - Bounded multi-host concurrency in `runPhase0Recon` (6 delayed origins finish in < 2.5x single-origin time)
  * - Fast-fail dead/525 and transport-timeout hosts (<= 5 requests, skip templates & Playwright, sibling healthy hosts unaffected)
- * - Parallel Playwright `crawlStateGraph` bounded by browser semaphore + automatic skip on non-HTML hosts
+ * - Parallel Playwright Phase-0 browser harvest bounded by browser semaphore + automatic skip on non-HTML hosts
  * - `surface-engine.ts` forwards explicit bounded `timeoutMs <= 12_000` on template probes
  */
 import assert from 'node:assert/strict'
@@ -292,7 +292,7 @@ describe('Option C Part 2: Fast-fail dead/525 hosts & browser concurrency', () =
     assert.ok(healthyEndpoints.some(ep => ep.pathTemplate === '/api/orders'))
   })
 
-  test('Playwright crawlStateGraph runs in parallel up to browser semaphore cap and skips JSON-only hosts', async t => {
+  test('Playwright Phase-0 browser harvest runs in parallel up to browser semaphore cap and skips JSON-only hosts', async t => {
     const htmlOrigins = [
       'https://spa-1.example.test',
       'https://spa-2.example.test',
