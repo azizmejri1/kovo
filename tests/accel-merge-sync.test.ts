@@ -254,7 +254,10 @@ describe('sync-warm-farm.sh fast-forward-only guard', () => {
     const farmHead = rg('rev-parse', 'HEAD')
     const r = f.sync('--host', 'kovo-worker-1')
     assert.equal(r.status, 1, r.stdout + r.stderr)
-    assert.match(r.stdout, /^sync-warm-farm: NON_FAST_FORWARD host=kovo-worker-1 ref=main mode=full .*reason=non_fast_forward/m)
+    assert.match(
+      r.stdout,
+      /^sync-warm-farm: NON_FAST_FORWARD host=kovo-worker-1 ref=main mode=full .*reason=non_fast_forward/m,
+    )
     assert.equal(rg('rev-parse', 'HEAD'), farmHead, 'remote HEAD untouched')
     assert.ok(existsSync(join(f.remote, 'farm-only.txt')), 'no reset --hard')
     assert.equal(rg('for-each-ref', 'refs/kovo-warm-sync/'), '', 'staging ref cleaned up')
@@ -273,7 +276,10 @@ describe('sync-warm-farm.sh fast-forward-only guard', () => {
     for (const extra of [[], ['--dry-run']]) {
       const r = f.sync('--host', 'h', ...extra)
       assert.equal(r.status, 1, r.stdout + r.stderr)
-      assert.match(r.stdout, /^sync-warm-farm: NON_FAST_FORWARD host=h ref=main .*reason=non_fast_forward/m)
+      assert.match(
+        r.stdout,
+        /^sync-warm-farm: NON_FAST_FORWARD host=h ref=main .*reason=non_fast_forward/m,
+      )
       assert.equal(f.remoteGit('rev-parse', 'HEAD'), remoteHead)
     }
     assert.ok(!existsSync(f.scratch) || readdirSync(f.scratch).length === 0, 'no bundle built')
@@ -282,7 +288,11 @@ describe('sync-warm-farm.sh fast-forward-only guard', () => {
 
 describe('merge hook env opt-ins are scrubbed before any gate subprocess', () => {
   test('consumeMergeHookEnv reads then deletes both keys', () => {
-    const env: NodeJS.ProcessEnv = { KOVO_MERGE_AUTO_PUSH: '1', KOVO_MERGE_AUTO_SYNC_FARM: '1', KEEP: 'x' }
+    const env: NodeJS.ProcessEnv = {
+      KOVO_MERGE_AUTO_PUSH: '1',
+      KOVO_MERGE_AUTO_SYNC_FARM: '1',
+      KEEP: 'x',
+    }
     assert.deepEqual(mb.consumeMergeHookEnv(env), { push: true, syncWarmFarm: true })
     assert.deepEqual(env, { KEEP: 'x' })
     assert.deepEqual(mb.MERGE_HOOK_ENV_KEYS, ['KOVO_MERGE_AUTO_PUSH', 'KOVO_MERGE_AUTO_SYNC_FARM'])
@@ -299,7 +309,10 @@ describe('merge hook env opt-ins are scrubbed before any gate subprocess', () =>
     commitFile(repo, 'b1.txt', '1\n')
     git('checkout', '-q', 'main')
     const saved = Object.fromEntries(
-      [...mb.MERGE_HOOK_ENV_KEYS, 'KOVO_MERGE_BATCH_GATE_CMD'].map((k: string) => [k, process.env[k]]),
+      [...mb.MERGE_HOOK_ENV_KEYS, 'KOVO_MERGE_BATCH_GATE_CMD'].map((k: string) => [
+        k,
+        process.env[k],
+      ]),
     )
     t.after(() => {
       for (const [k, v] of Object.entries(saved)) {
