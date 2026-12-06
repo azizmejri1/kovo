@@ -645,7 +645,7 @@ export async function verifyNonAuthzFinding(
       failureCode: res.failedStage ?? 'kernel_rejected',
       rejectedBy: res.rejectedBy ?? `kernel:${input.oracle}`,
       offendingKey: null,
-      reason: redact(res.reason, secrets).slice(0, 240),
+      reason: redact(res.reason, secrets).slice(0, RESPONSE_PREVIEW_CHARS),
       responsePreview: redact(res.stderrPreview ?? '', secrets).slice(0, RESPONSE_PREVIEW_CHARS),
       nextHint:
         res.usageHint?.trim() ||
