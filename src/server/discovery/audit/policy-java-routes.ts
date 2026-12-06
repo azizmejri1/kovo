@@ -6,24 +6,12 @@
  *     plus an optional method-level `@Path`, resolve to one canonical `METHOD /joined/path` template.
  *   - Interface-declared resources bind to the same-named method body of every class that `implements` the interface
  *     (one body per class; overloads never bind). Brace-on-next-line (Allman) bodies are first-class.
- *   - Body guards: only statement-level checks of a `Right.X`-style constant count: `if (!<chain>.hasAccess(Right.X, ..))`
- *     whose consequent starts with `throw`, or a bare `<chain>.checkAccess(Right.X, ..);` (throws by contract). A check in
- *     a nested block, a compound condition, or a non-throwing branch proves nothing (0-FP direction).
- *   - A right's roles come from the caller-supplied `rolesOf` on its name, else (one hop at a time, cycle-safe) on the
- *     same-type constants referenced in its own `X = new Right(...)` initializer (implied rights such as programming
- *     implying admin). Only the least privileged such role is claimed (lower bound).
+ *   - Guards are NOT parsed here: the extractor reads standard `@RolesAllowed` / `@Secured` / `@PreAuthorize`
+ *     annotations on the bound method head and on the class. App-specific body checks are never interpreted.
  */
 import type { RepoSourceFile } from './data-access-obligations.ts'
 import { maskGoSource as maskSource, matchClose } from './policy-go-routes.ts' // C-family masker + bracket matcher
 
-/** Ranked privileged roles implied by one identifier / text (the extractor's role vocabulary). */
-export type JavaRolesOf = (text: string) => readonly string[]
-/** One statement-level right check in a resource method body. */
-export interface JavaRightCheck {
-  readonly roles: readonly string[]
-  readonly line: number
-  readonly text: string
-}
 /** One JAX-RS resource method bound to its implementing body. */
 export interface JaxRsMethodBinding {
   readonly method: string
@@ -37,12 +25,9 @@ export interface JaxRsMethodBinding {
   readonly deco: number
   readonly start: number
   readonly end: number
-  readonly rightChecks: readonly JavaRightCheck[]
 }
 
 type Span = readonly [number, number]
-/** Rights a right constant `Type.X` directly implies (`Type.Y` keys). */
-type Implications = (key: string) => readonly string[]
 interface JavaMethod {
   readonly name: string
   readonly head: Span
@@ -65,20 +50,11 @@ const CALL_RE = /(@?)([A-Za-z_$][\w$]*)\s*\(/g
 const VERB_RE = /@(GET|PUT|POST|DELETE|PATCH|HEAD|OPTIONS)\b/
 const PATH_ANNOTATION_RE = /@(?:javax\.ws\.rs\.|jakarta\.ws\.rs\.)?Path\s*\(/
 const STRING_CONST_RE = /\bString\s+([A-Za-z_$][\w$]*)\s*=\s*"([^"\n]*)"\s*;/g
-const HAS_CHECK_RE =
-  /\bif\s*\(\s*!\s*(?:[\w$]+\s*\.\s*)*hasAccess\s*\(\s*(?:[\w$]+\.)*([A-Z]\w*)\.([A-Z]\w*)\b/g
-const CHECK_STMT_RE = /(?:[\w$]+\s*\.\s*)*checkAccess\s*\(\s*(?:[\w$]+\.)*([A-Z]\w*)\.([A-Z]\w*)\b/g
 const IMPLEMENTS_RE = /\bimplements\s+([^{;]+)\{/g
-const CONST_INIT_RE = /\b([A-Z][A-Z0-9_]*)\s*=\s*new\s+([A-Z]\w*)\s*\(/g
 
 const stripComments = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ')
 const lineAt = (text: string, idx: number): number => text.slice(0, idx).split('\n').length
-/** Trimmed source line starting at `idx` (through end of file when it is the last line). */
-const lineTextAt = (text: string, idx: number): string => {
-  const eol = text.indexOf('\n', idx)
-  return (eol < 0 ? text.slice(idx) : text.slice(idx, eol)).trim()
-}
 const idents = (s: string): string[] => s.match(/[A-Za-z_$][\w$]*/g) ?? []
 const joinPath = (...parts: readonly string[]): string =>
   `/${parts
@@ -98,8 +74,14 @@ function memberStart(masked: string, idx: number, floor: number): number {
 function typeMethods(masked: string, open: number, close: number): JavaMethod[] {
   const out: JavaMethod[] = []
   for (let i = open + 1; i < close;) {
+    // Member terminator outside any `(...)`: annotation argument lists may hold `{...}` arrays (`@Secured({..})`).
     const end = (() => {
-      for (let k = i; k < close; k += 1) if (';{'.includes(masked[k]!)) return k
+      for (let k = i, d = 0; k < close; k += 1) {
+        const c = masked[k]!
+        if (c === '(') d += 1
+        else if (c === ')') d -= 1
+        else if (d <= 0 && ';{'.includes(c)) return k
+      }
       return close
     })()
     const seg = masked.slice(i, end)
@@ -118,7 +100,7 @@ function typeMethods(masked: string, open: number, close: number): JavaMethod[] 
       ;[name, nameIdx, after] = [m[2], at + m[1]!.length, matchClose(masked, paren) + 1]
       break
     }
-    // Annotation argument lists may hold `{...}` arrays; re-find the terminator past the parameter list.
+    // Re-find the terminator past the parameter list.
     const term = name
       ? (() => {
           for (let k = after; k < close; k += 1) if (';{'.includes(masked[k]!)) return k
@@ -179,90 +161,8 @@ function pathValue(text: string, consts: ReadonlyMap<string, string>): string | 
   return out
 }
 
-/** Same-type constant references in each `X = new Type(...)` initializer of the files declaring `Type`, keyed `Type.X`. */
-function typeImplications(type: string, files: readonly RepoSourceFile[]): Map<string, string[]> {
-  const raw = new Map<string, string[]>()
-  for (const f of files) {
-    if (!f.text.includes(`class ${type}`) && !f.text.includes(`enum ${type}`)) continue
-    const masked = maskSource(f.text)
-    for (const m of masked.matchAll(CONST_INIT_RE)) {
-      if (m[2] !== type) continue
-      const open = m.index + m[0].length - 1
-      raw.set(m[1]!, idents(masked.slice(open + 1, matchClose(masked, open))))
-    }
-  }
-  return new Map(
-    [...raw].map(([k, refs]) => [
-      `${type}.${k}`,
-      refs.filter(r => raw.has(r)).map(r => `${type}.${r}`),
-    ]),
-  )
-}
-
-/** Least privileged role a right constant `Type.X` implies (by name, else through the rights it implies). */
-function rightRoles(
-  key: string,
-  implied: Implications,
-  rolesOf: JavaRolesOf,
-  seen = new Set<string>(),
-): string[] {
-  const own = rolesOf(key.split('.').pop()!)
-  if (own.length) return [own.at(-1)!]
-  seen.add(key)
-  const via = implied(key)
-    .filter(r => !seen.has(r))
-    .flatMap(r => rightRoles(r, implied, rolesOf, seen))
-  return via.length ? [rolesOf(via.join(' ')).at(-1)!] : []
-}
-
-/** Statement-level right checks directly in a method body (depth 1). */
-function bodyRightChecks(
-  t: JavaType,
-  body: Span,
-  implied: Implications,
-  rolesOf: JavaRolesOf,
-): JavaRightCheck[] {
-  const { masked } = t
-  const text = t.file.text
-  const depthAt = (idx: number): number => {
-    let d = 0
-    for (let i = body[0]; i < idx; i += 1)
-      d += '({['.includes(masked[i]!) ? 1 : ')}]'.includes(masked[i]!) ? -1 : 0
-    return d
-  }
-  const seg = masked.slice(body[0], body[1])
-  const out: JavaRightCheck[] = []
-  const push = (idx: number, type: string, name: string): void => {
-    const roles = rightRoles(`${type}.${name}`, implied, rolesOf)
-    if (roles.length)
-      out.push({
-        roles,
-        line: lineAt(text, idx),
-        text: lineTextAt(text, idx),
-      })
-  }
-  for (const m of seg.matchAll(HAS_CHECK_RE)) {
-    const at = body[0] + m.index
-    if (depthAt(at) !== 1) continue
-    const cOpen = masked.indexOf('(', at)
-    const cClose = matchClose(masked, cOpen)
-    if (/&&|\|\||\?/.test(masked.slice(cOpen, cClose))) continue // compound condition: no single proof
-    const rest = masked.slice(cClose + 1).trimStart()
-    if (/^\{?\s*throw\b/.test(rest)) push(at, m[1]!, m[2]!)
-  }
-  for (const m of seg.matchAll(CHECK_STMT_RE)) {
-    const at = body[0] + m.index
-    const prev = masked.slice(body[0], at).trimEnd().at(-1)
-    if (depthAt(at) === 1 && (prev === '{' || prev === ';' || prev === '}')) push(at, m[1]!, m[2]!)
-  }
-  return out
-}
-
 /** Every JAX-RS resource method in the index bound to its implementing body (interface methods via `implements`). */
-export function collectJaxRsRoutes(
-  files: readonly RepoSourceFile[],
-  rolesOf: JavaRolesOf,
-): JaxRsMethodBinding[] {
+export function collectJaxRsRoutes(files: readonly RepoSourceFile[]): JaxRsMethodBinding[] {
   const javaFiles = files.filter(f => f.ext === '.java')
   const resourceFiles = javaFiles.filter(f => PATH_ANNOTATION_RE.test(f.text))
   if (!resourceFiles.length) return []
@@ -277,12 +177,6 @@ export function collectJaxRsRoutes(
   const consts = new Map<string, string>()
   for (const t of types) {
     for (const m of t.file.text.matchAll(STRING_CONST_RE)) consts.set(`${t.name}.${m[1]}`, m[2]!)
-  }
-  const byType = new Map<string, Map<string, string[]>>()
-  const implied: Implications = key => {
-    const type = key.split('.')[0]!
-    if (!byType.has(type)) byType.set(type, typeImplications(type, javaFiles))
-    return byType.get(type)!.get(key) ?? []
   }
   const implementors = new Map<string, JavaType[]>()
   for (const t of types) {
@@ -324,7 +218,6 @@ export function collectJaxRsRoutes(
           deco: lineAt(it.file.text, im.head[0] + Math.max(0, decoIdx)),
           start: lineAt(it.file.text, im.nameIdx),
           end: lineAt(it.file.text, im.body![1]),
-          rightChecks: bodyRightChecks(it, im.body!, implied, rolesOf),
         })
       }
     }

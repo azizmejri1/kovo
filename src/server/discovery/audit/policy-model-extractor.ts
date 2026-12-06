@@ -463,10 +463,10 @@ function collectRoutes(f: RepoSourceFile, lang: PolicyLanguage, into: Map<string
   })
 }
 
-/** JAX-RS resource methods -> routed units (Allman-style bodies the line parser misses become units) + right-check guards. */
+/** JAX-RS resource methods -> routed units (Allman-style bodies the line parser misses become units); annotation guards only. */
 function applyJaxRsRoutes(parsed: ParsedFile[], files: readonly RepoSourceFile[]): void {
   const textOf = new Map(files.map(f => [f.rel, f.text]))
-  for (const b of collectJaxRsRoutes(files, t => privRoles(rolesInArgs(t)))) {
+  for (const b of collectJaxRsRoutes(files)) {
     let p = parsed.find(x => x.file === b.file)
     if (!p) parsed.push((p = { file: b.file, lang: 'java', units: [], classGuards: [] }))
     // Java class-level guards are annotations ABOVE the class; body lines the class scan saw (Allman members) are member guards.
@@ -476,7 +476,7 @@ function applyJaxRsRoutes(parsed: ParsedFile[], files: readonly RepoSourceFile[]
     if (u?.routeHint) continue // one route per handler unit (first binding wins)
     if (!u) {
       const lines = maskDeadCode(textOf.get(b.file) ?? '').split('\n'), span = lines.slice(b.deco - 1, b.end)
-      const annotations = span.slice(0, b.start - b.deco + 1) // body evidence comes only from the strict `rightChecks`
+      const annotations = span.slice(0, b.start - b.deco + 1) // guards come only from standard annotations
       u = { name: b.symbol, file: b.file, lang: 'java', start: b.start, end: b.end, deco: b.deco, cls: b.cls, resource: normRes(b.cls),
         isPrivate: false, policyClass: false, handlerLike: true, isServerAction: false, mutatesRole: false,
         tokens: new Set(identifiersIn(span.join('\n'))), denySignal: opaqueDeny(lines.slice(b.start, b.end).join('\n'), 'java'),
@@ -484,7 +484,6 @@ function applyJaxRsRoutes(parsed: ParsedFile[], files: readonly RepoSourceFile[]
       p.units.push(u)
     }
     u.routeHint = `${b.method} ${b.path}`; u.handlerLike = true
-    u.guards.push(...b.rightChecks.map(c => ({ kind: 'role_call' as const, roles: [...c.roles], line: c.line, text: c.text })))
   }
 }
 

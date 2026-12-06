@@ -1,7 +1,7 @@
 /**
  * Polyglot canonical-OperationKey role premises: NestJS GraphQL class / factory guards, Rails Pundit headless (symbol)
  * policies, Go route-group middleware (chi pathless `Group` + `Use`, `With` chains), and Java JAX-RS resources
- * (interface `@Path` + implementing bodies, `Right.X` checks with structural right implication). Every positive case
+ * (interface `@Path` + implementing bodies, standard `@RolesAllowed` / `@Secured` / `@PreAuthorize` annotations). Every positive case
  * has a clean-twin / open-route negative control that must emit ZERO premises, and every premise key is the canonical
  * `OperationKey`. `resolveVerifiedRolePremise` is the one fail-closed lookup consumers use.
  */
@@ -275,21 +275,6 @@ test('Go clean twin: lower-role / authn-only / unrecognized middleware => ZERO p
 
 // ---- Java JAX-RS --------------------------------------------------------------------------------------------------
 
-const RIGHT = `package org.example.security;
-public final class Right
-{
-    public static final Right VIEW;
-    public static final Right ADMIN;
-    public static final Right PROGRAM;
-    static {
-        VIEW = new Right("view", ALLOW, DENY, true, null, WIKI_ALL, true);
-        ADMIN = new Right("admin", DENY, ALLOW, false,
-            new RightSet(VIEW), WIKI_ONLY, false);
-        PROGRAM = new Right("programming", DENY, ALLOW, false,
-            new RightSet(VIEW, ADMIN), FARM_ONLY, true);
-    }
-}
-`
 const jobsIface = `package org.example.rest.resources;
 @Path("/" + JobsResource.NAME)
 public interface JobsResource
@@ -301,36 +286,34 @@ public interface JobsResource
     JobStatus executeJob(@QueryParam("jobType") String jobType, JobRequest jobRequest) throws RestException;
 }
 `
-const jobsImpl = (check: string): string => `package org.example.rest.internal;
+const jobsImpl = (guard: string): string => `package org.example.rest.internal;
 @Component
 public class JobsResourceImpl extends BaseResource implements JobsResource
 {
     @Override
+${guard}
     public JobStatus executeJob(String jobType, JobRequest request) throws RestException
     {
-${check}
         return this.executor.execute(jobType, request);
     }
 }
 `
-const PROGRAM_CHECK = `        if (!this.authorization.hasAccess(Right.PROGRAM, null)) {
-            throw new WebApplicationException(Status.UNAUTHORIZED);
-        }`
+const ADMIN_GUARD = `    @RolesAllowed("ADMIN")`
 const wikiResource = `package org.example.rest.internal;
 @Path("/wikis/{wikiName: [a-z]+}")
 public class WikiResourceImpl extends BaseResource
 {
     @PUT
     @Path("/config")
+    @Secured({"ROLE_ADMIN"})
     public Response updateConfig(@PathParam("wikiName") String wikiName, String body) throws RestException
     {
-        this.authorization.checkAccess(Right.ADMIN, new WikiReference(wikiName));
         return Response.ok().build();
     }
 
     @POST
     @Path("/pages")
-    @RolesAllowed("admin")
+    @PreAuthorize("hasRole('ADMIN')")
     public Response importPages(@PathParam("wikiName") String wikiName) throws RestException
     {
         return Response.ok().build();
@@ -339,59 +322,59 @@ public class WikiResourceImpl extends BaseResource
     @GET
     public Wiki get(@PathParam("wikiName") String wikiName) throws RestException
     {
-        if (this.authorization.hasAccess(Right.ADMIN, null)) {
-            return this.full(wikiName);
-        }
         return this.summary(wikiName);
     }
 
     @DELETE
+    @RolesAllowed("USER")
     public Response delete(@PathParam("wikiName") String wikiName) throws RestException
     {
-        if (!this.authorization.hasAccess(Right.ADMIN, null) && !this.isOwner(wikiName)) {
-            throw new WebApplicationException(Status.FORBIDDEN);
-        }
         return Response.ok().build();
     }
 }
 `
-const javaApp = (check: string): Files => ({
-  'core/security/src/main/java/org/example/security/Right.java': RIGHT,
+const javaApp = (guard: string): Files => ({
   'rest/api/src/main/java/org/example/rest/resources/JobsResource.java': jobsIface,
-  'rest/server/src/main/java/org/example/rest/internal/JobsResourceImpl.java': jobsImpl(check),
+  'rest/server/src/main/java/org/example/rest/internal/JobsResourceImpl.java': jobsImpl(guard),
   'rest/server/src/main/java/org/example/rest/internal/WikiResourceImpl.java': wikiResource,
 })
 
-test('Java JAX-RS: interface @Path + implementing body, Allman methods, @RolesAllowed and implied rights bind premises', () => {
-  assert.deepEqual(premises(modelOf(javaApp(PROGRAM_CHECK))), [
-    'POST /wikis/{wikiName}/pages [admin]', // method-level @RolesAllowed never leaks onto sibling methods
-    'PUT /jobs [admin]', // Right.PROGRAM implies Right.ADMIN (structural initializer reference)
-    'PUT /wikis/{wikiName}/config [admin]', // bare checkAccess statement throws by contract
+test('Java JAX-RS: interface @Path + implementing body, Allman methods, standard role annotations bind premises', () => {
+  assert.deepEqual(premises(modelOf(javaApp(ADMIN_GUARD))), [
+    'POST /wikis/{wikiName}/pages [admin]', // @PreAuthorize hasRole; never leaks onto sibling methods
+    'PUT /jobs [admin]', // @RolesAllowed on the implementing method of an interface-declared resource
+    'PUT /wikis/{wikiName}/config [admin]', // @Secured
   ])
 })
 
-test('Java clean twin: view rights, nested / non-throwing / compound checks and unresolved rights emit ZERO premises', () => {
-  const view = `        this.authorization.checkAccess(Right.VIEW, null);`
-  const nested = `        if (request != null) {\n            this.authorization.checkAccess(Right.ADMIN, null);\n        }`
-  for (const check of [view, nested, '']) {
-    const hits = premises(modelOf(javaApp(check)))
+test('Java clean twin: unguarded, non-privileged and app-specific body checks emit ZERO premises', () => {
+  const user = `    @RolesAllowed("USER")`
+  const permitAll = `    @PermitAll`
+  for (const guard of [user, permitAll, '']) {
+    const hits = premises(modelOf(javaApp(guard)))
     assert.ok(
       !hits.some(p => p.startsWith('PUT /jobs')),
-      `no premise for: ${check || '(no check)'}`,
+      `no premise for: ${guard || '(no guard)'}`,
     )
   }
-  const noRightClass = modelOf({
-    ...javaApp(PROGRAM_CHECK),
-    'core/security/src/main/java/org/example/security/Right.java': '',
+  // A body-level app-specific authorization call is NOT standard framework grammar: never interpreted.
+  const bodyCheck = modelOf({
+    ...javaApp(''),
+    'rest/server/src/main/java/org/example/rest/internal/JobsResourceImpl.java': jobsImpl(
+      '',
+    ).replace(
+      '    {\n        return',
+      '    {\n        this.authorization.checkAccess(Right.ADMIN, null);\n        return',
+    ),
   })
   assert.ok(
-    !premises(noRightClass).some(p => p.startsWith('PUT /jobs')),
-    'an unresolvable right never maps to a role',
+    !premises(bodyCheck).some(p => p.startsWith('PUT /jobs')),
+    'app-specific body checks never map to a role',
   )
-  const all = premises(modelOf(javaApp(PROGRAM_CHECK)))
+  const all = premises(modelOf(javaApp(ADMIN_GUARD)))
   assert.ok(
     !all.some(p => p.startsWith('GET ') || p.startsWith('DELETE ')),
-    'branch-only / compound checks prove nothing',
+    'unguarded / non-privileged siblings prove nothing',
   )
 })
 
@@ -405,7 +388,7 @@ test('every extracted premise key is the canonical OperationKey', () => {
     }),
     modelOf(railsApp('@account_user.administrator?')),
     modelOf(goApp('RequireOrgAdmin')),
-    modelOf(javaApp(PROGRAM_CHECK)),
+    modelOf(javaApp(ADMIN_GUARD)),
   ]
   for (const m of models) {
     assert.ok(m.rolePremises.length > 0)
@@ -417,7 +400,7 @@ test('every extracted premise key is the canonical OperationKey', () => {
 })
 
 test('resolveVerifiedRolePremise: one fail-closed lookup across route shapes (param-agnostic, gql suffix)', () => {
-  const java = modelOf(javaApp(PROGRAM_CHECK))
+  const java = modelOf(javaApp(ADMIN_GUARD))
   assert.equal(resolveVerifiedRolePremise(java, 'put /jobs')?.requiredRole, 'admin')
   assert.equal(resolveVerifiedRolePremise(java, 'PUT /wikis/:wiki/config')?.requiredRole, 'admin')
   assert.equal(
