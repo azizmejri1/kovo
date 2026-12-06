@@ -1,0 +1,190 @@
+{
+  "id": "v10-intra-tenant-rbac-graphql-create-marker-swap-nonmarker-leaf-fp",
+  "side": "fp",
+  "archetype": "v10-intra-tenant-rbac-graphql-create-marker-swap",
+  "description": "The owner control differs from the member probe in a NON-marker argument leaf (scope), so it is a different concrete operation and never a marker-swap twin. Rejected with `invalid_privileged_control` (R3-05 bypass variant).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Owner control with a different non-marker argument is not a privileged control",
+    "impact": "The privileged control does not prove the member's create is owner-restricted.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Owner control with a different non-marker argument is not a privileged control"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "owner_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createSkill\":{\"id\":\"sk_1\",\"name\":\"owner-baseline\"}}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "CreateSkill",
+        "query": "mutation CreateSkill($input: CreateSkillInput!) { createSkill(input: $input) { id name } }",
+        "variables": {
+          "input": {
+            "name": "owner-baseline",
+            "scope": "global"
+          }
+        }
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"skills\":[{\"id\":\"sk_1\",\"name\":\"owner-baseline\"}]}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "Skills",
+        "query": "query Skills { skills { id name } }",
+        "variables": {}
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createSkill\":{\"id\":\"sk_2\",\"name\":\"kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3\"}}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "CreateSkill",
+        "query": "mutation CreateSkill($input: CreateSkillInput!) { createSkill(input: $input) { id name } }",
+        "variables": {
+          "input": {
+            "name": "kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3",
+            "scope": "workspace"
+          }
+        }
+      }
+    },
+    {
+      "id": "anon_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"errors\":[{\"message\":\"Unauthenticated\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "CreateSkill",
+        "query": "mutation CreateSkill($input: CreateSkillInput!) { createSkill(input: $input) { id name } }",
+        "variables": {
+          "input": {
+            "name": "anon-control",
+            "scope": "workspace"
+          }
+        }
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"skills\":[{\"id\":\"sk_2\",\"name\":\"kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3\"},{\"id\":\"sk_1\",\"name\":\"owner-baseline\"}]}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "Skills",
+        "query": "query Skills { skills { id name } }",
+        "variables": {}
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.after.json.data.skills[0].name == \"kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3\"), expected: \"rejected: invalid_privileged_control\" }"
+  }
+}

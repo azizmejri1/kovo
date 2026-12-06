@@ -3,10 +3,10 @@
  *
  * The host selects a privileged control with the kernel's OWN target identity (`sameConcreteTarget` over
  * `buildOracleFactGraph([control, probe])`, read-only import): same operation, base path and query, and for a non-REST
- * transport a byte-identical request body. A non-REST probe carrying the host readback marker can therefore never have a
- * kernel-valid control (an identical body repeats the marker, which taints provenance; a marker-free body differs). The host
- * never hands the kernel such a control; when the only same-target candidates differ from the probe solely in marker-bearing
- * body leaves, the kernel's resulting `missing_privileged_control` is named `priv_control_marker_conflict` (actionable hint).
+ * transport a byte-identical request body, OR the kernel's `markerSwapControl`: a same-tenant non-REST mutation
+ * whose body equals the probe's except the probe's host-marker leaves, swapped for a benign marker-free scalar. When the only
+ * same-target candidates differ in marker-bearing leaves but fail that strict swap (e.g. a non-benign replacement), the
+ * kernel's resulting `missing_privileged_control` is named `priv_control_marker_conflict` (actionable hint).
  */
 import {
   buildOracleFactGraph,
@@ -15,6 +15,7 @@ import {
   sameConcreteTarget,
   type OracleExchangeLike,
 } from '../../kernel/oracles/tenancy-visibility.ts'
+import { markerSwapControl } from '../../kernel/oracles/intra-tenant-rbac.ts'
 
 export const PRIV_CONTROL_MARKER_CONFLICT = 'priv_control_marker_conflict'
 export type PrivControlParity = 'parity' | 'marker_conflict' | 'mismatch'
@@ -29,7 +30,8 @@ export function privControlParity(
   const cF = facts.get(oracleFactId(control)),
     pF = facts.get(oracleFactId(probe))
   if (!cF || !pF) return 'mismatch'
-  if (sameConcreteTarget(cF, pF)) return 'parity'
+  // Kernel's own marker-swap predicate (no drift): same-tenant non-REST mutation control modulo host-marker leaves.
+  if (sameConcreteTarget(cF, pF) || markerSwapControl(cF, pF, readbackMarker)) return 'parity'
   if (
     pF.transport === 'rest' ||
     !readbackMarker ||
@@ -100,4 +102,4 @@ export function selectParityPrivilegedControls<T extends OracleExchangeLike>(
 /** Structured pre-reject reason (code-prefixed, secret-free). */
 export const privControlMarkerConflictReason = (): string =>
   `${PRIV_CONTROL_MARKER_CONFLICT}: every same-operation privileged control differs from the non-REST probe in its host ` +
-  'readback-marker body; the kernel requires a byte-identical control body and a probe-only marker'
+  'readback-marker body beyond a benign marker-leaf swap; the kernel requires an otherwise identical body and a probe-only marker'

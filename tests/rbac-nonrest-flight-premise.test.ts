@@ -154,7 +154,7 @@ const opKeyOf = (
 ): string =>
   decodeProtocolRequest({ origin: ORIGIN, method: 'POST', path, headers, body }).operationKey
 
-test('tRPC / GraphQL / Next-Action: a marked non-REST probe has no kernel-parity control -> priv_control_marker_conflict', () => {
+test('tRPC / GraphQL / Next-Action: a marked non-REST probe confirms via the marker-swap privileged control', () => {
   const trpcPath = '/api/trpc/notes.update'
   const trpcBody = (note: string) => ({ json: { noteId: 'n_81f2', note } })
   const trpcRead = `/api/trpc/notes.get?input=${encodeURIComponent(JSON.stringify({ json: { noteId: 'n_81f2' } }))}`
@@ -190,17 +190,25 @@ test('tRPC / GraphQL / Next-Action: a marked non-REST probe has no kernel-parity
     },
   ] as const
   for (const c of cases) {
-    const readBody = (note: string) => ({ id: 'n_81f2', note })
+    const readBody = (note: string) =>
+      c.name === 'trpc' ? { result: { data: { json: { id: 'n_81f2', note } } } } : { id: 'n_81f2', note }
     const recorded = markedWriteTranscript(c.path, c.body, c.read, readBody, c.extra)
     const premise = targetGuard(
       opKeyOf(c.path, c.body(MARK), (c.extra as Partial<Rec>).requestHeaders ?? JSON_HDRS),
     )
     const { out, kernelIn } = runRbac(recorded, [premise])
-    // The kernel's `sameConcreteTarget` needs a byte-identical non-REST body: a marker-differing control is never selected.
-    assert.equal(kernelIn?.privilegedControlExchange, undefined, `${c.name}: no parity control`)
+    // Kernel `markerSwapControl`: the owner control equals the probe except the host-marker leaf (benign swap) -> selected.
+    assert.equal(kernelIn?.privilegedControlExchange?.exchangeId, 'priv', `${c.name}: marker-swap parity control`)
     assert.equal(kernelIn?.readbackMarker, MARK, c.name)
-    assert.equal(out.confirmed, false, c.name)
-    assert.equal(out.rejectedBy, 'priv_control_marker_conflict', `${c.name}: ${out.reason}`)
+    assert.equal(out.confirmed, true, `${c.name}: ${out.reason}`)
+
+    // Variant: a structural (non-scalar) replacement of the marker leaf is never a swap twin -> named marker conflict.
+    const nonBenign = recorded.map(e =>
+      e.exchangeId === 'priv' ? write('priv', 'org_a_owner', c.path, c.body('owner"} {x'), 200, c.extra) : e,
+    )
+    const conflict = runRbac(nonBenign, [premise])
+    assert.equal(conflict.kernelIn?.privilegedControlExchange, undefined, `${c.name}: non-benign swap`)
+    assert.equal(conflict.out.rejectedBy, 'priv_control_marker_conflict', `${c.name}: ${conflict.out.reason}`)
 
     // Variant: a control on a DIFFERENT target selector is a plain missing control (not the marker conflict).
     const otherTarget = recorded.map(e =>

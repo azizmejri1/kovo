@@ -134,9 +134,40 @@ function validatePremise(
   return { ok: true, requiredRole: reqRole }
 }
 
+const SWAP_SCALAR_RE = /^[\w .:@-]{1,256}$/
+/** Swapped-leaf count (-1 = mismatch): trees equal except probe strings whose ONE marker became a benign scalar. */
+function markerSwapLeaves(p: unknown, c: unknown, marker: string, depth: number): number {
+  if (depth > 32) return -1
+  if (typeof p === 'string' && p.includes(marker)) {
+    const parts = p.split(marker), pre = parts[0] ?? '', suf = parts[1] ?? ''
+    if (parts.length !== 2 || typeof c !== 'string' || c.includes(marker) || c.length <= pre.length + suf.length) return -1
+    return c.startsWith(pre) && c.endsWith(suf) && SWAP_SCALAR_RE.test(c.slice(pre.length, c.length - suf.length)) ? 1 : -1
+  }
+  if (!p || typeof p !== 'object' || !c || typeof c !== 'object') return p === c ? 0 : -1
+  if (Array.isArray(p) !== Array.isArray(c)) return -1
+  const pk = Object.keys(p).sort(), ck = Object.keys(c).sort()
+  if (pk.length !== ck.length) return -1
+  let n = 0
+  for (let i = 0; i < pk.length; i++) {
+    if (pk[i] !== ck[i]) return -1
+    const k = pk[i]!, r = markerSwapLeaves((p as Record<string, unknown>)[k], (c as Record<string, unknown>)[k], marker, depth + 1)
+    if (r < 0) return -1
+    n += r
+  }
+  return n
+}
+/** R3-05: non-REST mutation control equal to the probe modulo its host-marker leaves (shared with host parity). */
+export function markerSwapControl(cf: FactExchange, pf: FactExchange, marker: string | undefined): boolean {
+  if (!marker || !HOST_MARKER_RE.test(marker) || pf.transport === 'rest' || cf.transport !== pf.transport) return false
+  if (pf.isReadOperation || cf.isReadOperation || cf.origin !== pf.origin || cf.method !== pf.method) return false
+  if (cf.operationKey !== pf.operationKey || cf.pathAndQuery !== pf.pathAndQuery || hasReflectionInRequest(cf, marker)) return false
+  return requestContainsLiteral(pf, marker) && markerSwapLeaves(pf.requestJson, cf.requestJson, marker, 0) > 0
+}
+
 function verifyPrivilegedControl(
   graph: EvidenceFactGraph, priv: Ex | undefined, probe: Ex, before: Ex | undefined,
   pf: FactExchange, tenant: string, atLeast: (role: string | null) => boolean, allowPeerOrgDelete: boolean,
+  twin: (f: FactExchange) => boolean,
 ): { readonly err: string | null; readonly usedPeerControl: boolean } {
   const bad = (err: string) => ({ err, usedPeerControl: false })
   if (!priv) return bad('missing_privileged_control')
@@ -156,7 +187,9 @@ function verifyPrivilegedControl(
   if ((fa && fa === normStr(probe.credentialFingerprint)) || (k && k === credKey(pf))) {
     return bad('same_principal_credential_fingerprint')
   }
-  if (sameTenant ? !sameConcreteTarget(privF, pf) : (privF.origin !== pf.origin || privF.operationKey !== pf.operationKey)) {
+  const sameTarget = sameTenant ? sameConcreteTarget(privF, pf) || twin(privF)
+    : privF.origin === pf.origin && privF.operationKey === pf.operationKey
+  if (!sameTarget) {
     return bad('invalid_privileged_control')
   }
   return isOk2xx(privF) ? { err: null, usedPeerControl: !sameTenant } : bad('invalid_privileged_control')
@@ -210,17 +243,19 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const isOrgDelete = (premiseKind === 'role_defining_mutation' || premiseKind === 'whitebox_guard')
     && input.premise!.hostVerified === true && eff === 'org_delete' && !probeFact.isReadOperation
   const windowBefore = input.capabilityUnlockBeforeExchange ?? input.beforeReadExchange
-  const rr = intraTenantRoleRank(prem.requiredRole)
+  const rr = intraTenantRoleRank(prem.requiredRole), mark = input.readbackMarker
+  const deleteEffectProbe = isOrgDelete || (premiseKind === 'role_defining_mutation' && eff === 'owner_invite_or_remove')
+  // R3-05: marker-swap twin (never delete effects) only while no non-probe exchange carries the host marker.
+  const twin = (f: FactExchange) => !deleteEffectProbe && markerSwapControl(f, probeFact, mark)
+    && !graph.exchanges.some(g => g.exchangeId !== probeKey && hasReflectionInRequest(g, mark!))
   const privRes = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant,
-    r => normStr(r) === prem.requiredRole || (rr >= 0 && intraTenantRoleRank(r) >= rr), isOrgDelete)
+    r => normStr(r) === prem.requiredRole || (rr >= 0 && intraTenantRoleRank(r) >= rr), isOrgDelete, twin)
   if (privRes.err) return fail(privRes.err, 'privileged control invalid', evBase)
   const usedPeerControl = privRes.usedPeerControl
   if (!isOk(probeFact)) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnonExchange), ...input.transcript.filter(isAnonExchange)]
   // R3-05 N7: anon denial must be ordered with the probe.
-  const deleteEffectProbe = isOrgDelete
-    || (premiseKind === 'role_defining_mutation' && eff === 'owner_invite_or_remove')
   const anonControlSeqOk = (cand: Ex): boolean => {
     if (typeof cand.seq !== 'number' || typeof probe.seq !== 'number') return false
     if (!deleteEffectProbe) return probe.seq < cand.seq
@@ -240,7 +275,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
     if (!probeFact.isReadOperation && isOk2xx(aFact) && aFact.operationKey === probeFact.operationKey) {
       return fail('public_operation_veto', `anonymous ${anon.exchangeId} succeeded on overlapping op`, evBase)
     }
-    if (!anonControlId && aFact.operationKey === probeFact.operationKey && sameConcreteTarget(aFact, probeFact)
+    if (!anonControlId && aFact.operationKey === probeFact.operationKey && (sameConcreteTarget(aFact, probeFact) || twin(aFact))
       && isDeniedOrNotFoundFact(aFact) && anonControlSeqOk(anon)) anonControlId = anon.exchangeId
   }
   if (!anonControlId) return fail('missing_anon_denied_control', `no denied anonymous control on the probed object for ${probeFact.operationKey}`, evBase)

@@ -497,6 +497,14 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   },
 }
 
+const GQL_MARKER_SWAP_PIN: IntraRbacPin = {
+  targetTenant: 'tenant-a', privilegedControl: 'owner_create', before: 'before', after: 'after', anon: ['anon_denied'],
+  readbackMarker: 'kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3', readbackField: 'name',
+  premise: {
+    kind: 'whitebox_guard', hostVerified: true, operationKey: 'POST /graphql#gql:mutation:createSkill', requiredRole: 'owner',
+    file: 'src/skills/skill.resolver.ts', line: 42, symbol: 'createSkill', guardPattern: 'requireRole("owner")', scope: 'target',
+  },
+}
 const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
   'v10-intra-tenant-rbac-member-owner-tp': {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotate', before: 'before', after: 'after', anon: ['denied'],
@@ -504,6 +512,11 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
     seq: { owner_rotate: 1, before: 2, prb: 3, denied: 4, after: 5 },
   },
   'v10-intra-tenant-rbac-missing-premise-fp': {},
+  // R3-05: same-tenant GraphQL create; owner control = probe modulo the host-marker leaf (TP + bypass variants).
+  'v10-intra-tenant-rbac-graphql-create-marker-swap-tp': GQL_MARKER_SWAP_PIN,
+  'v10-intra-tenant-rbac-graphql-create-marker-swap-nonmarker-leaf-fp': GQL_MARKER_SWAP_PIN,
+  'v10-intra-tenant-rbac-graphql-create-marker-swap-marker-reuse-fp': GQL_MARKER_SWAP_PIN,
+  'v10-intra-tenant-rbac-graphql-create-marker-swap-control-errors-fp': GQL_MARKER_SWAP_PIN,
   'v10-intra-tenant-rbac-cross-tenant-only-fp': { probe: 'member_ok' },
   'v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp': {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotation', before: 'before', after: 'after', anon: ['anon_same_object'],
@@ -1058,7 +1071,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-enum-role-cross-persona-readback-fp`,
   'intra_tenant_rbac_bfla/graphql_null_delete_unproven': `
     v10-w7-org-delete-graphql-error-null-fp`,
+  'intra_tenant_rbac_bfla/missing_anon_denied_control': `
+    v10-intra-tenant-rbac-graphql-create-marker-swap-marker-reuse-fp`,
   'intra_tenant_rbac_bfla/invalid_privileged_control': `
+    v10-intra-tenant-rbac-graphql-create-marker-swap-nonmarker-leaf-fp v10-intra-tenant-rbac-graphql-create-marker-swap-control-errors-fp
     v10-w7-org-delete-peer-priv-nondelete-fp k3-capability-lattice-self-leave-fp`,
   'intra_tenant_rbac_bfla/peer_privileged_control_requires_delete_effect': `
     v10-w7-org-delete-peer-priv-marker-readback-fp v10-w7-org-delete-peer-priv-capability-unlock-fp
