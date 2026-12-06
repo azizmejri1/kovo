@@ -37,11 +37,17 @@ const loc = (file: string, line: number): string => (line > 0 ? `${file}:${line}
 
 /** `auditor_sink_hypotheses` lane: compiled route-bound sink hypotheses (omitted by the caller when empty). */
 export function sinkHypothesisLane(knowledge: AppKnowledgeIndex): PromptLane {
-  const items = knowledge.surface.sinkHypotheses.map(
-    h =>
+  const items = knowledge.surface.sinkHypotheses.map(h => {
+    // Unbound parameter names and request framing feed emit_blueprint's requestShape directly (zero source text).
+    const framing = [
+      h.unboundParams.length > 0 ? ` [unbound: ${h.unboundParams.join(', ')}]` : '',
+      h.requestShapeHint ? ` [request shape: ${h.requestShapeHint}]` : '',
+    ].join('')
+    return (
       `sink-hypothesis ${h.kind} ${h.operationKey} @ ${loc(h.entrypointFile, h.entrypointLine)} -> ` +
-      `${loc(h.file, h.line)} (oracle ${h.suggestedOracle}): ${h.summary}`,
-  )
+      `${loc(h.file, h.line)} (oracle ${h.suggestedOracle}): ${h.summary}${framing}`
+    )
+  })
   return {
     id: 'auditor_sink_hypotheses',
     priority: 1,

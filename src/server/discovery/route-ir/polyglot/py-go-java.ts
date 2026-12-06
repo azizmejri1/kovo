@@ -557,6 +557,18 @@ function jaxrsSlots(s: TokenStream, open: number): RouteIRParamSlot[] {
   })
 }
 
+/** Jakarta Servlet spec: `@WebServlet` class URL patterns, dispatched to the `doX` / `service` handler methods. */
+const SERVLET_VERBS: ReadonlyMap<string, string> = new Map([
+  ['doGet', 'GET'], ['doPost', 'POST'], ['doPut', 'PUT'], ['doDelete', 'DELETE'],
+  ['doPatch', 'PATCH'], ['doHead', 'HEAD'], ['service', 'ALL'],
+])
+/** `@WebServlet("/a")` / `@WebServlet(urlPatterns | value = {"/a", "/b"}, name = "x")` -> URL patterns. */
+function servletPatterns(s: TokenStream, a: JavaAnnotation | undefined): string[] {
+  if (!a || a.open < 0) return []
+  const args = argSpans(s, a.open).map(x => keyedArg(s, x))
+  return args.filter(x => x.key === null || x.key === 'value' || x.key === 'urlPatterns').flatMap(x => literalsIn(s, x.value))
+}
+
 /** `@XMapping(value|path = "/a" | {"/a","/b"}, method = RequestMethod.X)` -> paths + methods (`ALL` when unspecified). */
 function springMapping(s: TokenStream, a: JavaAnnotation): { paths: string[]; methods: string[] } {
   const verb = SPRING_MAPPINGS.get(a.name)!
@@ -586,7 +598,7 @@ function springSlots(s: TokenStream, open: number): RouteIRParamSlot[] {
 
 const extractJava: PolyExtractor = (_file, s) => {
   const t = s.toks, facts = emptyFacts()
-  const classes: Array<{ end: number; prefixes: string[]; guards: string[] }> = []
+  const classes: Array<{ end: number; prefixes: string[]; guards: string[]; servlet: string[] }> = []
   let pending: JavaAnnotation[] = []
   const guardsOf = (list: readonly JavaAnnotation[]): string[] => list.filter(a => JAVA_SECURITY.has(a.name)).map(a => exprText(s, a.span))
   for (let i = 0; i < t.length; i++) {
@@ -606,7 +618,8 @@ const extractJava: PolyExtractor = (_file, s) => {
       const outer = classes[classes.length - 1]
       const prefixes = mapping ? springMapping(s, mapping).paths : jaxrs ? [jaxrsPath(s, jaxrs)] : outer?.prefixes ?? ['']
       const guards = [...(outer?.guards ?? []), ...guardsOf(pending)]
-      classes.push({ end: matchOf(s, body) < 0 ? t.length : matchOf(s, body), prefixes, guards })
+      const servlet = servletPatterns(s, pending.find(a => a.name === 'WebServlet'))
+      classes.push({ end: matchOf(s, body) < 0 ? t.length : matchOf(s, body), prefixes, guards, servlet })
       pending = []
       i = body
     } else if (isP(tok, '(') && t[i - 1]?.kind === 'id' && classes.length > 0) {
@@ -626,6 +639,12 @@ const extractJava: PolyExtractor = (_file, s) => {
           const line = t[verb.span.s]!.line, mountChain = prefix ? [prefix] : []
           facts.routes.push({ unit: null, framework: 'jaxrs', method: verb.name, path, line, guards, slots, proven: true, mountChain })
         }
+      }
+      const servletVerb = mapping || verb ? undefined : SERVLET_VERBS.get(t[i - 1]!.text)
+      if (servletVerb) {
+        const guards = [...cls.guards, ...guardsOf(pending)], line = t[i - 1]!.line
+        const base = { unit: null, framework: 'jaxrs' as const, method: servletVerb, line, guards, slots: [], proven: true, mountChain: [] }
+        for (const path of cls.servlet) facts.routes.push({ ...base, path })
       }
       pending = []
       i = Math.max(i, matchOf(s, i))

@@ -7,14 +7,21 @@
  *   - `dynamic_sql_query`: string-interpolated / concatenated SQL or HQL reaching a query API;
  *   - `template_expression_eval`: caller data reaching an expression / template evaluator;
  *   - outbound SSRF, tenant-context header and step-up omission (the original single-hop pass).
- * Template documents (Velocity `.vm`, FreeMarker `.ftl`, JSP, wiki `.xml` pages with script macros) are their own
- * entrypoints: a request read flowing into an evaluator, a query string, or raw wiki-syntax macro output.
+ * Template documents (Velocity `.vm`, FreeMarker `.ftl`, JSP, wiki `.xml` pages) live in `sink-template-family.ts`
+ * (re-exported here for existing importers).
  * Every table is framework / language grammar (API names), never an application noun. Hypotheses are leads.
  */
-import * as rsb from '../../run-safety-budgets.ts'
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
-import * as cg from './sink-callgraph-binder.ts'
+import { argOf, firstSink } from './sink-template-family.ts'
+
+export {
+  compileTemplateSites,
+  type CompiledTemplateSite,
+  type TemplateCompileResult,
+  type TemplateSite,
+  templateSites,
+} from './sink-template-family.ts'
 
 export type PolyglotSinkKind =
   | 'outbound_ssrf_sink'
@@ -115,37 +122,8 @@ const RB_EVAL = 'eval( instance_eval( class_eval( ERB.new( Template.parse( .cons
 const PY_EVAL = 'eval( exec( render_template_string( Template( .from_string('.split(' ')
 /** Sanitizing conversions inside an interpolation (`#{id.to_i}`, `quote(x)`): the value is no longer SQL text. */
 const SQL_SANITIZE = '.to_i .to_f .to_d .to_r Integer( Float( quote sanitize'.split(' ')
-const TEMPLATE_EXTS: ReadonlySet<string> = new Set(['.vm', '.ftl', '.jsp', '.xml'])
-/** Script-capable template markers (a plain `.xml` config / build file carries none of them). */
-const TEMPLATE_SCRIPT = '{{velocity {{groovy {{python #set #if( #foreach <#assign <#if <% ${'.split(
-  ' ',
-)
-const TEMPLATE_REQUEST = '$request. $!request. ${request. $!{request. request.getParameter('
-  .split(' ')
-  .concat(['RequestParameters'])
-const TEMPLATE_EVAL = '#evaluate( .evaluate( .parseContent( .renderText( ?eval ?interpret'
-  .split(' ')
-  .concat('.getRenderedContent( .parseGroovyFromString( {{groovy {{python'.split(' '))
-const TEMPLATE_QUERY = '.hql( .xwql( .sql( .createQuery( .search( .searchDocuments('.split(' ')
-const TEMPLATE_ESCAPE =
-  'escapetool .escape( $services.rendering.escape .xml( .url( urlencode'.split(' ')
 
 const ALL_CAPS = /^[A-Z][A-Z0-9_]*$/
-const callAt = (line: string, call: string): number => {
-  const i = line.indexOf(call)
-  if (i < 0) return -1
-  const next = line[i + call.length] ?? ''
-  // `.select` must not match `.select_all`; a paren-less Ruby call takes a space before its argument.
-  return call.endsWith('(') || call.endsWith(':') || next === '(' || next === ' ' ? i : -1
-}
-const firstSink = (line: string, calls: readonly string[]): string | undefined =>
-  calls.find(c => callAt(line, c) >= 0)
-/** The call's own argument text: the balanced `(...)` slice (a chained `.bindValue(x)` is not the argument). */
-const argOf = (line: string, call: string): string => {
-  const end = callAt(line, call) + call.length
-  const open = call.endsWith('(') ? end - 1 : line[end] === '(' ? end : -1
-  return open >= 0 ? dao.balancedSlice(line, open) || line.slice(open + 1) : line.slice(end)
-}
 const lineIdents = (text: string): string[] =>
   dao.identifiersIn(text).filter(id => !ALL_CAPS.test(id))
 
@@ -472,111 +450,4 @@ export function polyglotEntry(
   const why = `${name} disables a second factor without a step-up (TOTP / re-auth) check`
   emit('step_up_factor_omission', at, rec.line, [], why)
   return true
-}
-
-export interface TemplateSite {
-  readonly kind: 'dynamic_sql_query' | 'template_expression_eval'
-  readonly file: string
-  readonly line: number
-  /** First request read of the document: the template entrypoint. */
-  readonly entryLine: number
-  readonly unbound: readonly string[]
-  readonly why: string
-}
-
-const parenDelta = (text: string): number => {
-  let d = 0
-  for (const ch of text) d += ch === '(' || ch === '[' ? 1 : ch === ')' || ch === ']' ? -1 : 0
-  return d
-}
-/**
- * Direct `$request.x` / `$!{request.x}` reads printed at paren depth 0 (`open` = depth carried from earlier lines of a
- * multi-line call / directive): output, never a call argument or a condition operand.
- */
-function printedRequestReads(line: string, open: number): string[] {
-  const out: string[] = []
-  for (const m of line.matchAll(/\$!?\{?request\.(\w+)/g)) {
-    if (open + parenDelta(line.slice(0, m.index)) <= 0) out.push(m[1]!)
-  }
-  return out
-}
-
-/** `$name` / `$!name` / `${name}` / `$!{name}` Velocity references in `text`. */
-const velocityRefs = (text: string): string[] =>
-  [...text.matchAll(/\$!?\{?([A-Za-z_]\w*)/g)].map(m => m[1]!)
-
-/**
- * Sites of ONE template document: request reads (`$request.x`, `request.getParameter`) and the variables assigned from
- * them (`#set ($q = $request.q)`, `String q = request.getParameter(..)`) reaching an evaluator, a query string
- * (Velocity interpolates `$var` inside double-quoted strings), or raw wiki-syntax macro output (no escaping, outside an
- * `{{html}}` block) where the caller can close the script macro and open another.
- */
-export function templateSites(rel: string, text: string): TemplateSite[] {
-  if (!has(text, TEMPLATE_SCRIPT) || !has(text, TEMPLATE_REQUEST)) return []
-  const lines = text.split('\n')
-  const tainted = new Set<string>(['request'])
-  const wikiMacro = text.includes('{{velocity') && !text.includes('{{velocity wiki="false"')
-  const out: TemplateSite[] = []
-  let entryLine = 0
-  let inHtml = false
-  let inScript = false
-  let depth = 0
-  lines.forEach((l, k) => {
-    const open = depth
-    depth = l.includes('{{/velocity}}') ? 0 : Math.max(0, depth + parenDelta(l))
-    const refs = velocityRefs(l).filter(r => tainted.has(r))
-    const reads = has(l, TEMPLATE_REQUEST) || refs.length > 0
-    if (l.includes('{{velocity')) inScript = true
-    if (l.includes('{{/velocity}}')) inScript = false
-    if (l.includes('{{html') && !l.includes('wiki="true"')) inHtml = true
-    if (l.includes('{{/html}}')) inHtml = false
-    // Velocity comments (`## x`, `#* x *#`, ` * @param $request`) are never code.
-    if (!reads || /^\s*(?:##|#\*|\*)/.test(l)) return
-    if (!entryLine) entryLine = k + 1
-    const set = /#set\s*\(\s*\$(\w+)\s*=/.exec(l) ?? /String\s+(\w+)\s*=/.exec(l)
-    if (set) tainted.add(set[1]!)
-    const unbound = [...new Set(refs.length ? refs : ['request'])]
-    const site = (kind: TemplateSite['kind'], why: string): number =>
-      out.push({ kind, file: rel, line: k + 1, entryLine, unbound, why })
-    const ev = firstSink(l, TEMPLATE_EVAL)
-    const q = firstSink(l, TEMPLATE_QUERY)
-    const arg = (call: string): string => argOf(l, call)
-    const argReads = (call: string): boolean =>
-      has(arg(call), TEMPLATE_REQUEST) || velocityRefs(arg(call)).some(r => tainted.has(r))
-    if (ev && argReads(ev))
-      site('template_expression_eval', `template evaluates caller-supplied ${unbound.join(', ')}`)
-    else if (q && argReads(q))
-      site(
-        'dynamic_sql_query',
-        `template builds query text from caller-supplied ${unbound.join(', ')}`,
-      )
-    else if (wikiMacro && inScript && !inHtml && !/^\s*#/.test(l) && !has(l, TEMPLATE_ESCAPE)) {
-      const printed = printedRequestReads(l, open)
-      if (printed.length)
-        out.push({
-          kind: 'template_expression_eval',
-          file: rel,
-          line: k + 1,
-          entryLine,
-          unbound: printed,
-          why: `template renders caller-supplied request ${printed.join(', ')} into wiki-syntax macro output unescaped`,
-        })
-    }
-  })
-  return out
-}
-
-/** Template documents under the deployed roots, walked with the obligation scan budgets (bounded, total). */
-export function compileTemplateSites(input: {
-  readonly repoDir: string
-  readonly allowedRelRoots?: readonly string[] | undefined
-}): { readonly sites: readonly TemplateSite[]; readonly truncated: boolean } {
-  const budgets = rsb.resolveDataAccessObligationScanBudgets({})
-  const walked = cg.walkRelRoots(input, budgets, (dir, b) =>
-    dao.buildRepoSourceIndex(dir, b, { exts: TEMPLATE_EXTS }),
-  )
-  return {
-    sites: walked.files.flatMap(f => templateSites(f.rel, f.text)),
-    truncated: walked.truncated,
-  }
 }

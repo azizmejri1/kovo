@@ -92,6 +92,8 @@ export interface CompileSinkHypothesesInput {
   readonly sdlOperations?: readonly dao.GraphqlSdlOperation[]
   /** Extra tenant-context header names beyond the structural `x-<tenant stem>[-id]` grammar. */
   readonly tenantHeaders?: readonly string[]
+  /** Phase-0 live route paths: template entry documents bind to the live route serving them (structural suffix). */
+  readonly livePaths?: readonly string[]
 }
 export interface CompiledSinkReport {
   readonly hypotheses: readonly CompiledSinkHypothesis[]
@@ -596,6 +598,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   let slicesDropped = 0
   let unresolved = 0,
     nonHandler = 0
+  let templateFiles: ReadonlyMap<string, string> = new Map()
   const mk =
     (
       entry: Pick<Entry, 'kind' | 'operationKey'> & {
@@ -606,7 +609,8 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       const key = `${kind}|${at.file}|${line}|${entry.rec.sourceFile}|${entry.rec.line}`
       if (out.has(key)) return
       const from = Math.max(0, line - RENDER.before)
-      const raw = (g.files.get(at.file) ?? '').split('\n').slice(from, from + RENDER.lines)
+      const text = g.files.get(at.file) ?? templateFiles.get(at.file) ?? ''
+      const raw = text.split('\n').slice(from, from + RENDER.lines)
       const clip = (l: string): string =>
         l.length > RENDER.lineChars ? `${l.slice(0, RENDER.lineChars)}…` : l
       let codeSlice = raw.map(clip).join('\n')
@@ -712,15 +716,17 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   )
   authFamily(entries, g, (e, labels) => entryTier(e, g, labels), mk)
   const templates = pf.compileTemplateSites(input)
+  templateFiles = templates.files
   const templateDocs = new Set<string>()
   for (const t of templates.sites) {
-    templateDocs.add(t.file)
+    templateDocs.add(t.entrypointFile)
     const ref = {
-      rec: { sourceFile: t.file, line: t.entryLine },
+      rec: { sourceFile: t.entrypointFile, line: t.entrypointLine },
       kind: 'template' as const,
-      operationKey: `template:${t.file}`,
+      operationKey: t.operationKey,
     }
-    mk(ref)(t.kind, { file: t.file, depth: 0 }, t.line, t.unbound, t.why)
+    const shape = t.requestShapeHint ? { requestShapeHint: t.requestShapeHint } : undefined
+    mk(ref)(t.kind, { file: t.file, depth: t.hops }, t.line, t.unbound, t.why, shape)
   }
   const order = (a: CompiledSinkHypothesis, b: CompiledSinkHypothesis): number =>
     a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || (a.kind < b.kind ? -1 : 1)

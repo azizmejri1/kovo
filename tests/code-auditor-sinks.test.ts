@@ -158,7 +158,10 @@ describe('code auditor sink index: template-language and JVM template-eval sinks
         ])
         assert.deepEqual(sinksIn(index, 'core/pom.xml'), [])
         assert.deepEqual(sinksIn(index, 'core/src/test/resources/templates/fixture.vm'), [])
-        assert.ok(index.filesScanned >= 4)
+        assert.ok(
+          index.filesScanned >= 3,
+          'pom.xml build descriptors are skipped before the budget count',
+        )
       },
     )
   })

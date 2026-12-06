@@ -610,7 +610,11 @@ export function orderRepoWalkEntries(names: readonly string[]): string[] {
 export function buildRepoSourceIndex(
   repoRoot: string,
   budgets: DataAccessObligationScanBudgets,
-  opts: { readonly extraSkipDirs?: ReadonlySet<string>; readonly exts?: ReadonlySet<string> } = {},
+  opts: {
+    readonly extraSkipDirs?: ReadonlySet<string>; readonly exts?: ReadonlySet<string>
+    /** Exact file names skipped before read / budget count; `preserveLexOrder` keeps UI / web modules un-demoted. */
+    readonly skipFileNames?: ReadonlySet<string>; readonly preserveLexOrder?: boolean
+  } = {},
 ): RepoSourceIndex {
   const skipDir = (name: string): boolean => WALK_SKIP_DIRS.has(name) || opts.extraSkipDirs?.has(name) === true
   const exts = opts.exts ?? SOURCE_EXTS
@@ -621,10 +625,10 @@ export function buildRepoSourceIndex(
   const visit = (abs: string, rel: string, depth: number): void => {
     if (truncated) return
     let names: string[]
-    try { names = orderRepoWalkEntries(readdirSync(abs)) } catch { return }
+    try { names = opts.preserveLexOrder ? [...readdirSync(abs)].sort() : orderRepoWalkEntries(readdirSync(abs)) } catch { return }
     for (const name of names) {
       if (files.length >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) { truncated = true; return }
-      if (name.startsWith('.') && name !== '.') continue
+      if ((name.startsWith('.') && name !== '.') || opts.skipFileNames?.has(name)) continue
       const childAbs = join(abs, name), childRel = rel ? `${rel}/${name}` : name
       const st = lstatSync(childAbs, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink()) continue
