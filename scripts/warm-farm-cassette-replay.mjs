@@ -102,6 +102,12 @@ export function redactPath(p, home = homedir()) {
 
 /** Clean twins are scanned as `<app>-twin` (warm farm `--twin`) or `<app>-clean`; any confirm is an FP. */
 export const isCleanTwin = target => TWIN_SUFFIX_RE.test(target)
+/** Twin polarity for scoring: target suffix, or the pack entry's `kind` / `variant` / `cleanTwin` marker. */
+export const isCleanTwinTarget = (target, entry) =>
+  isCleanTwin(target) ||
+  entry?.kind === 'clean_twin' ||
+  entry?.variant === 'clean' ||
+  entry?.cleanTwin === true
 
 function parseTargets(raw) {
   if (raw === undefined) return null
@@ -611,7 +617,8 @@ async function replayOne(step, plan, exec, env, startLlm) {
 
 /**
  * Pure before/after scorer. Per target: confirmed lift, top-rejection drop, and fail-closed verdicts
- * (`twin_fp` when a clean twin confirms anything or is unknown, `regression` on a confirmed drop,
+ * (`twin_fp` when a clean twin confirms anything or is unknown, `fp_cleared` when a clean twin drops
+ * to 0 confirms, `regression` on a vuln-target confirmed drop,
  * `scan_failed` / `replay_missing` when the replay produced no metrics). Exit 1 on any failure.
  */
 export function scoreDelta(manifest, after, scanFailures = {}, scanStderr = {}) {
@@ -619,7 +626,7 @@ export function scoreDelta(manifest, after, scanFailures = {}, scanStderr = {}) 
   for (const target of Object.keys(after).sort()) {
     const base = manifest.targets?.[target]?.baseline ?? null
     const now = after[target]
-    const twin = isCleanTwin(target)
+    const twin = isCleanTwinTarget(target, manifest.targets?.[target])
     const row = {
       target,
       kind: twin ? 'clean_twin' : 'vuln',
@@ -651,8 +658,10 @@ export function scoreDelta(manifest, after, scanFailures = {}, scanStderr = {}) 
       .sort((a, b) => a.delta - b.delta || (a.reasonCode < b.reasonCode ? -1 : 1))
     if (scanFailures[target]) row.status = 'scan_failed'
     else if (now === null || now === undefined) row.status = 'replay_missing'
-    else if (twin && !(row.confirmedAfter === 0)) row.status = 'twin_fp'
+    else if (twin && row.confirmedAfter !== 0) row.status = 'twin_fp'
     else if (row.confirmedBefore === null) row.status = 'no_baseline'
+    // Inverted polarity: a clean-twin confirm drop (e.g. 1 -> 0) is an FP cleared, never a regression.
+    else if (twin) row.status = row.confirmedDelta < 0 ? 'fp_cleared' : 'flat'
     else if (row.confirmedDelta < 0) row.status = 'regression'
     else if (row.confirmedDelta > 0) row.status = 'lift'
     if (scanFailures[target]) row.failure = sanitizeCode(scanFailures[target])
@@ -661,15 +670,17 @@ export function scoreDelta(manifest, after, scanFailures = {}, scanStderr = {}) 
   }
   const failing = new Set(['scan_failed', 'replay_missing', 'twin_fp', 'regression'])
   const sum = key => rows.reduce((a, r) => a + (r[key] ?? 0), 0)
+  const vuln = rows.filter(r => r.kind === 'vuln') // twin drops are FP fixes, not lost recall
   const failures = rows.filter(r => failing.has(r.status)).map(r => `${r.target}:${r.status}`)
   return {
     targets: rows,
     totals: {
       confirmedBefore: sum('confirmedBefore'),
       confirmedAfter: sum('confirmedAfter'),
-      confirmedLift: sum('confirmedDelta'),
+      confirmedLift: vuln.reduce((a, r) => a + (r.confirmedDelta ?? 0), 0),
       rejectedDelta: sum('rejectedDelta'),
       cleanTwinFp: rows.filter(r => r.status === 'twin_fp').length,
+      cleanTwinFpCleared: rows.filter(r => r.status === 'fp_cleared').length,
     },
     failures,
     verdict: failures.length ? 'REGRESSION' : 'PASS',

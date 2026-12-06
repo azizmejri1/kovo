@@ -40,6 +40,7 @@ interface Metrics {
 }
 interface Row {
   target: string
+  kind: string
   status: string
   confirmedDelta: number | null
   rejectedDelta: number | null
@@ -50,7 +51,12 @@ interface Score {
   failures: string[]
   verdict: string
   exitCode: number
-  totals: { confirmedLift: number; rejectedDelta: number; cleanTwinFp: number }
+  totals: {
+    confirmedLift: number
+    rejectedDelta: number
+    cleanTwinFp: number
+    cleanTwinFpCleared: number
+  }
 }
 
 const scratchRoot = mkdtempSync(join(resolveKovoTmpDir(), 'warm-farm-cassette-replay-test-'))
@@ -896,7 +902,51 @@ describe('warm-farm cassette replay delta scorer', () => {
       confirmedLift: 1,
       rejectedDelta: -4,
       cleanTwinFp: 0,
+      cleanTwinFpCleared: 0,
     })
+  })
+
+  it('inverts polarity for clean twins: grafana-clean 1 -> 0 is an FP cleared, 0 -> 1 fails closed', () => {
+    const twins = {
+      schema: harness.PACK_SCHEMA,
+      targets: {
+        'grafana-clean': { baseline: metrics(1) },
+        'keycloak-clean': { baseline: metrics(0) },
+        grafana: { baseline: metrics(2) },
+        'grafana-v2': { kind: 'clean_twin', baseline: metrics(1) },
+        'grafana-v3': { variant: 'clean', baseline: metrics(0) },
+      },
+    }
+    const cleared: Score = harness.scoreDelta(twins, {
+      'grafana-clean': metrics(0),
+      grafana: metrics(2),
+      'grafana-v2': metrics(0),
+    })
+    assert.equal(cleared.exitCode, 0)
+    assert.equal(cleared.verdict, 'PASS')
+    assert.deepEqual(cleared.failures, [])
+    const row = cleared.targets.find(r => r.target === 'grafana-clean') as Row
+    assert.equal(row.kind, 'clean_twin')
+    assert.equal(row.confirmedDelta, -1)
+    assert.equal(row.status, 'fp_cleared')
+    assert.equal((cleared.targets.find(r => r.target === 'grafana-v2') as Row).status, 'fp_cleared')
+    assert.equal(cleared.totals.confirmedLift, 0, 'twin FP drops must not count as lost recall')
+    assert.equal(cleared.totals.cleanTwinFpCleared, 2)
+
+    const flat: Score = harness.scoreDelta(twins, { 'keycloak-clean': metrics(0) })
+    assert.equal((flat.targets[0] as Row).status, 'flat')
+    assert.equal(flat.exitCode, 0)
+
+    const fp: Score = harness.scoreDelta(twins, {
+      'keycloak-clean': metrics(1),
+      'grafana-v3': metrics(1),
+    })
+    assert.equal(fp.exitCode, 1)
+    assert.deepEqual(fp.failures, ['grafana-v3:twin_fp', 'keycloak-clean:twin_fp'])
+    assert.equal(fp.totals.cleanTwinFp, 2)
+
+    const drop: Score = harness.scoreDelta(twins, { grafana: metrics(1) })
+    assert.deepEqual(drop.failures, ['grafana:regression'], 'vuln polarity unchanged')
   })
 
   it('fails closed (exit 1) on any clean-twin confirm, unknown twin count, or confirmed drop', () => {
