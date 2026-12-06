@@ -268,6 +268,90 @@ describe('missing_authentication receipt (CWE-306 auth-state differential)', () 
     assert.equal(r.confirmed, false)
     assert.equal(r.rejectedBy, 'missing_arms')
   })
+
+  // R3-05 review: "credential-free" is structural; every out-of-band carrier on the anonymous probe rejects.
+  test('out-of-band probe credential carriers and a version-only namespace never confirm', () => {
+    const actor = (handle: string | null, auth: string) => ({
+      handle,
+      role: handle ? 'owner' : null,
+      tenant: null,
+      auth,
+    })
+    const step = (
+      id: string,
+      arm: string,
+      status: number,
+      body: string,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      exchangeId: id,
+      origin: ORIGIN,
+      step: {
+        id,
+        arm,
+        method: 'POST',
+        pathAndQuery: UPLOAD,
+        status,
+        body,
+        actor: actor(null, 'unknown'),
+        requestHeaders: { 'content-type': 'application/json' },
+        ...extra,
+      },
+    })
+    const run = (
+      probeExtra: Record<string, unknown>,
+      guardPath = SIBLING,
+      route = UPLOAD,
+      extra: object[] = [],
+    ) =>
+      assessMissingAuthenticationDifferential({
+        entries: [
+          ...extra,
+          step('g', 'setup', 401, '{"error":"no"}', { pathAndQuery: guardPath }),
+          step('c', 'control', 200, '{"id":"doc_1"}', {
+            pathAndQuery: route,
+            actor: actor('alice', 'bearer'),
+            requestHeaders: { authorization: 'Bearer tok-alice-0123456789' },
+          }),
+          step('p', 'probe', 200, '{"id":"doc_2"}', { pathAndQuery: route, ...probeExtra }),
+        ] as never,
+        controlId: 'c',
+        probeId: 'p',
+      })
+    assert.equal(run({}).confirmed, true, run({}).reason)
+    const login = step('l', 'setup', 200, '{"token":"minted-session-9f8e7d6c"}', {
+      pathAndQuery: '/api/auth/login',
+    })
+    const carriers: Array<[string, Record<string, unknown>, object[]]> = [
+      ['query key', { pathAndQuery: `${UPLOAD}?k=v` }, []],
+      [
+        'custom header',
+        {
+          requestHeaders: { 'content-type': 'application/json', 'x-org-key': 'opaque-value-1234' },
+        },
+        [],
+      ],
+      ['principal value in body', { requestJson: { note: 'tok-alice-0123456789' } }, []],
+      ['minted session in body', { requestBody: '{"note":"minted-session-9f8e7d6c"}' }, [login]],
+    ]
+    for (const [name, probeExtra, extra] of carriers) {
+      const r = run(probeExtra, SIBLING, UPLOAD, extra)
+      assert.equal(r.confirmed, false, name)
+      assert.equal(r.rejectedBy, 'probe_not_anonymous', name)
+    }
+    for (const requestBody of [
+      'name=a.pdf&access_token=unknownvalue99',
+      '--b\r\nContent-Disposition: form-data; name="password"\r\n\r\nx\r\n--b--',
+    ]) {
+      assert.equal(
+        run({ requestBody }).rejectedBy,
+        'credential_lifecycle',
+        requestBody.slice(0, 12),
+      )
+    }
+    const v1 = run({}, '/api/v1/posts', '/api/v1/contact')
+    assert.equal(v1.rejectedBy, 'missing_non_public_premise', v1.reason)
+  })
 })
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -17,6 +17,9 @@
  *   5. non-public premise: a host-recorded credential-free 401/403 on a same-verb sibling operation in the same
  *      (at least two-segment) API namespace, which proves that namespace enforces authentication, plus the
  *      shared `must_be_non_public` stage (any other anonymous same-verb 2xx on the operation proves it public).
+ * R3-05 review: "credential-free" is structural, never header-name based. The probe has no query, URL userinfo or
+ * non-transport header, and no principal credential value (any request header value of a credentialed exchange, or any
+ * session/token minted in a response) appears anywhere in its request. A version segment (`v1`) is not a namespace.
  */
 import type { HostTranscriptEntry } from '../../composite-receipt.ts'
 import { PUBLIC_ROUTE_RE, type ImpactStep } from '../../oracle-invariants.ts'
@@ -40,11 +43,35 @@ const VOLATILE_ID_KEY_RE =
 /** Credential material in an anonymous request body marks a credential-lifecycle exchange (login, MFA, token grant). */
 const CREDENTIAL_BODY_KEY_RE =
   /^(?:passw(?:or)?d|pass(?:code)?|pin|t?otp|(?:mfa|verification)[_-]?code|(?:client[_-]?)?secret)$/i
-const TOKEN_BODY_KEY_RE = /^(?:(?:refresh|id)?[_-]?token|assertion|credentials?|api[_-]?key)$/i
+const TOKEN_BODY_KEY_RE =
+  /^(?:(?:access|refresh|id|auth|session|bearer)?[_-]?token|assertion|credentials?|(?:api|access)[_-]?key|apikey|auth(?:orization)?|jwt|sid|session[_-]?id)$/i
 /** Session or credential material returned to the anonymous caller (the exchange minted a login). */
 const MINTED_CREDENTIAL_KEY_RE =
   /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|jwt|session|session[_-]?token|api[_-]?key|secret|bearer)$/i
 const ERROR_ENVELOPE_KEY_RE = /^(?:error|errors)$/i
+const VERSION_SEG_RE = /^v\d+$/i
+/** RFC 9110 / Fetch transport headers and host-set trace headers that never carry a principal (exact names). */
+const TRANSPORT_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'content-type',
+  'content-length',
+  'user-agent',
+  'host',
+  'origin',
+  'referer',
+  'connection',
+  'cache-control',
+  'pragma',
+  'x-requested-with',
+  'sec-fetch-dest',
+  'sec-fetch-mode',
+  'sec-fetch-site',
+  'x-kovo-trace-id',
+  'x-kovo-verify-nonce',
+  'x-kovo-sdk-version',
+])
 
 export type MissingAuthenticationRejectCode =
   | 'missing_arms'
@@ -204,14 +231,63 @@ function isSoftDenied(step: ImpactStep): boolean {
   )
 }
 
+/** Request body keys: JSON leaves, `k=v&...` form fields and multipart part names. */
+function requestBodyKeys(step: ImpactStep): string[] {
+  const body = step.requestBody ?? ''
+  const form = /^[^=&\s{[]+=/.test(body.trim()) ? [...new URLSearchParams(body.trim()).keys()] : []
+  const parts = [...body.matchAll(/\bname="([^"]+)"/gi)].map(m => m[1]!)
+  return [...jsonLeaves(requestJsonOf(step)).map(([, key]) => key), ...form, ...parts]
+}
+
+/** Credential-bearing parts of a header value: the whole value, the token after an auth scheme, cookie pair values. */
+const credentialParts = (v: string): string[] =>
+  [v, v.replace(/^\S+\s+/, ''), ...v.split(';').map(p => p.split('=').slice(1).join('=').trim())]
+    .map(p => p.trim())
+    .filter(p => p.length >= 8)
+
+/** Out-of-band credential carrier on the anonymous probe (see the module header), or null. */
+function outOfBandCredential(
+  probe: ReceiptTranscriptEntry,
+  entries: readonly ReceiptTranscriptEntry[],
+): string | null {
+  const step = probe.step,
+    raw = step.pathAndQuery ?? step.route ?? ''
+  if (raw.includes('?') || (probe.origin ?? step.origin ?? '').includes('@'))
+    return 'a query string or URL userinfo'
+  const headers = Object.entries(step.requestHeaders ?? {})
+  if (headers.some(([k]) => !TRANSPORT_HEADERS.has(k.trim().toLowerCase())))
+    return 'a non-transport request header'
+  const sent = [
+    raw,
+    JSON.stringify(headers),
+    step.requestBody ?? '',
+    JSON.stringify(requestJsonOf(step) ?? ''),
+  ].join('\n')
+  const secrets = entries
+    .filter(e => e !== probe)
+    .flatMap(e => [
+      ...(isCredentialFree(e) ? [] : Object.entries(e.step.requestHeaders ?? {}))
+        .filter(([k]) => !TRANSPORT_HEADERS.has(k.trim().toLowerCase()))
+        .flatMap(([, v]) => credentialParts(String(v))),
+      ...jsonLeaves(parsedJson(e.step)).flatMap(([, k, v]) =>
+        MINTED_CREDENTIAL_KEY_RE.test(k) ? [v] : [],
+      ),
+      ...Object.entries(e.step.responseHeaders ?? {})
+        .filter(([k]) => k.trim().toLowerCase() === 'set-cookie')
+        .flatMap(([, v]) => credentialParts(String(v).split(';', 1)[0]!)),
+    ])
+    .filter(v => v.trim().length >= 8)
+  return secrets.some(v => sent.includes(v.trim())) ? 'a principal credential value' : null
+}
+
 function credentialLifecycleReason(probe: ImpactStep): string | null {
   if (isCredentialIssuanceSegments(segmentsOf(routeOf(probe)))) {
     return 'the probed route issues or lists credentials/sessions'
   }
   if (PUBLIC_ROUTE_RE.test(routeOf(probe))) return 'the probed route is a public/share-link surface'
   if (
-    jsonLeaves(requestJsonOf(probe)).some(
-      ([, key]) => CREDENTIAL_BODY_KEY_RE.test(key) || TOKEN_BODY_KEY_RE.test(key),
+    requestBodyKeys(probe).some(
+      key => CREDENTIAL_BODY_KEY_RE.test(key) || TOKEN_BODY_KEY_RE.test(key),
     )
   ) {
     return 'the anonymous request submits credential material (login / MFA / token grant)'
@@ -245,7 +321,7 @@ function findSiblingAuthGuard(
   const route = routeOf(probe.step),
     parent = parentOf(route),
     method = probe.step.method.toUpperCase()
-  if (segmentsOf(parent).length < 2) return null
+  if (segmentsOf(parent).filter(s => !VERSION_SEG_RE.test(s)).length < 2) return null
   return (
     entries.find(
       e =>
@@ -301,12 +377,11 @@ export function assessMissingAuthenticationDifferential(
       { ...base, probeDenied: true },
     )
   }
-  if (!isCredentialFree(probe)) {
-    return reject(
-      'probe_not_anonymous',
-      'the probe carried an actor, session, capability or credential header.',
-      base,
-    )
+  const oob = isCredentialFree(probe)
+    ? outOfBandCredential(probe, input.entries)
+    : 'an actor, session or credential header'
+  if (oob) {
+    return reject('probe_not_anonymous', `the probe carried ${oob}.`, base)
   }
   if (!isAuthenticated(control) || !isHttp2xx(control.step.status)) {
     return reject(
@@ -375,7 +450,7 @@ export function assessMissingAuthenticationDifferential(
     return reject(
       'missing_non_public_premise',
       `no host-recorded credential-free 401/403 on a same-verb sibling operation under ${parentOf(route)} ` +
-        '(a namespace of at least two segments) proves this API namespace enforces authentication.',
+        '(a namespace of at least two non-version segments) proves this API namespace enforces authentication.',
       { ...base, mintedIdKey: minted[0] },
     )
   }
