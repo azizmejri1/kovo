@@ -8,9 +8,13 @@
  *
  * Release is instance-aware: a superseded task can never tear down a newer task's catalog, and catalogs are keyed
  * per run (zero cross-run sharing). The `v9-wire-template-catalog` run disposer remains the final backstop.
+ *
+ * C24 W0-A: each catalog owns the run's Plane-1 `CapturedWireVault` (opened with the catalog, so Phase-0 captures are
+ * kept losslessly); `composeRun` binds it onto `RunGraph.capturedWireVault` via `resolveRunCapturedWireVault`.
  */
 import type { NamedSecret } from '../redact.ts'
 import type { Store } from '../store.ts'
+import type { CapturedWireVault } from './captured-wire-vault.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import { getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 
@@ -24,6 +28,17 @@ export function openV9RunWorldState(runId: string): WireTemplateCatalog {
   const catalog = new WireTemplateCatalog()
   registerRunWireCatalog(runId, catalog)
   return catalog
+}
+
+/**
+ * The run's Plane-1 vault, bound to `runId`: the live catalog's vault (opened before Phase 0) or, when no live
+ * catalog exists (resume / direct composition), a freshly registered catalog's vault that the seam later adopts.
+ */
+export function resolveRunCapturedWireVault(runId: string): CapturedWireVault {
+  const existing = getRunWireCatalog(runId)
+  const catalog = existing && !existing.disposed ? existing : openV9RunWorldState(runId)
+  catalog.vault.bindRun(runId)
+  return catalog.vault
 }
 
 /** Instance-aware, idempotent release: unregister only while `catalog` is still the run's registered one; else dispose the orphan. */
@@ -54,10 +69,15 @@ export function hydrateWireCatalogFromStoredExchanges(
   let recorded = 0
   for (const row of [...rows].reverse()) { // oldest first, so a later richer exemplar upgrades an earlier one
     if (approved.size > 0 && !approved.has(row.origin.toLowerCase())) continue
-    const isJson = /\bjson\b/i.test(row.mediaType)
+    // JSON and Next.js Flight (`text/x-component`) previews both carry entity IDs; the catalog decodes either.
+    const decodable = /\bjson\b|^text\/x-component\b/i.test(row.mediaType)
+    const respHeaders = row.respHeaders ?? {}
+    const hasContentType = Object.keys(respHeaders).some(k => k.toLowerCase() === 'content-type')
+    const responseHeaders = hasContentType || !row.mediaType ? respHeaders : { ...respHeaders, 'content-type': row.mediaType }
     const ex = catalog.record({
       origin: row.origin, method: row.method, path: row.pathAndQuery, requestHeaders: row.reqHeaders ?? {}, responseStatus: row.status,
-      ...(isJson && row.bodyPreview ? { responseBody: row.bodyPreview } : {}), personaLabel: row.personaHandle?.trim() || 'anon', secrets,
+      responseHeaders, ...(decodable && row.bodyPreview ? { responseBody: row.bodyPreview } : {}),
+      personaLabel: row.personaHandle?.trim() || 'anon', hostExchangeId: row.id, secrets,
     })
     if (ex) recorded += 1
   }

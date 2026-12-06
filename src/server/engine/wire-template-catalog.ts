@@ -1,14 +1,17 @@
 /**
- * V10-P1 WireTemplateCatalog — secret-redacted catalog of live browser & runtime Wire Exemplars.
+ * V10-P1 / C24 W0-A WireTemplateCatalog — the thin Plane-2 projection of the run's Plane-1 `CapturedWireVault`.
  *
- * Retains protocol headers (`Next-Action`, `x-trpc-source`, `apollo-require-preflight`,
- * `content-type`, CSRF header presence), redacted body skeletons (GraphQL query + variable shape,
- * tRPC JSON/SuperJSON shape, Next.js Flight array, REST JSON keys, form field names), response
- * status, and extracted non-secret entity IDs so downstream investigators never probe blind.
+ * Every capture lands losslessly in the catalog's vault first (`catalog.vault`); the catalog then projects the frame
+ * into a secret-scrubbed, prompt-safe `WireExemplar`: protocol headers (`Next-Action`, `x-trpc-source`,
+ * `apollo-require-preflight`, `rsc`, `next-router-state-tree`, `content-type`, CSRF header presence), tenant-context
+ * headers (`x-team-id`, `x-org-id`, ...), concrete body templates that KEEP real JSON types (GraphQL query +
+ * variables, tRPC JSON/SuperJSON incl. `meta`, Next.js Flight arrays, REST JSON, form field names), response status,
+ * and non-secret entity IDs extracted from JSON or `text/x-component` Flight responses.
  *
- * Strict privacy invariant: NEVER stores raw cookies, Authorization headers, API keys, CSRF token
- * values, or secrets (reuses `redact` / `redactJsonValue` / `redactSignedUrlQueryParams`).
+ * Strict privacy invariant: NEVER stores raw cookies, Authorization headers, API keys, CSRF token values, or secrets
+ * (`redact` / `redactJsonValue` / `redactSignedUrlQueryParams` plus secret-keyed field scrubbing).
  */
+import type { CapturedWireFrame } from '../core/ports/run-graph.ts'
 import {
   boundaryError,
   defaultRuntimeEnv,
@@ -29,7 +32,13 @@ import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import { redact, redactJsonValue, redactSignedUrlQueryParams, SENSITIVE_HTTP_HEADER_RE, type NamedSecret } from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
-import { extractDeepEntityIds, type DeepExtractedEntityId } from './persona-object-ledger.ts'
+import {
+  CapturedWireVault,
+  CSRF_HEADER_NAMES,
+  decodeWireResponsePayload,
+  scrubWireJsonValue,
+} from './captured-wire-vault.ts'
+import { extractDeepEntityIds, TENANT_CONTEXT_HEADER_RE, type DeepExtractedEntityId } from './persona-object-ledger.ts'
 
 export interface WireProtocolHeaders {
   readonly nextAction?: string
@@ -37,6 +46,9 @@ export interface WireProtocolHeaders {
   readonly apolloRequirePreflight?: string
   readonly contentType?: string
   readonly accept?: string
+  /** Next.js App Router RSC request marker (`rsc: 1`). */
+  readonly rsc?: string
+  readonly nextRouterStateTree?: string
   readonly hasCsrfToken?: boolean
   readonly csrfHeaderName?: string
 }
@@ -65,6 +77,13 @@ export interface WireExemplar {
   readonly personaLabel: string
   /** Canonical protocol `OperationKey` (`POST /graphql#gql:mutation:createInvoice`): the multiplexed-endpoint identity. */
   readonly operationKey?: string
+  /** Tenant-context request headers (`x-team-id`, `x-org-id`, `x-workspace-id`, ...), secret-scrubbed. */
+  readonly tenantHeaders?: Readonly<Record<string, string>>
+  /** Credential-free replay headers: tenant-context + protocol headers (never cookies / auth / CSRF values). */
+  readonly requestHeaders?: Readonly<Record<string, string>>
+  /** Plane-1 `CapturedWireVault` frame this exemplar projects (host-side replay lookup). */
+  readonly captureId?: string
+  readonly hostExchangeId?: string
 }
 
 export interface WireExemplarCaptureInput {
@@ -77,6 +96,7 @@ export interface WireExemplarCaptureInput {
   readonly responseHeaders?: Readonly<Record<string, string>>
   readonly responseBody?: string
   readonly personaLabel?: string
+  readonly hostExchangeId?: string
   readonly secrets?: readonly NamedSecret[]
 }
 
@@ -94,14 +114,14 @@ const MAX_QUERY_CHARS = 4_096 // kovo-cap: physical:WIRE_QUERY_SKELETON_OOM_GUAR
 const DISTINCT_ROUTE_WEIGHT = 400
 const DISTINCT_AUTH_WEIGHT = 200
 const DISTINCT_STATUS_WEIGHT = 100
-const MAX_SKELETON_DEPTH = 8
-const MAX_SKELETON_KEYS = 24
-const MAX_SKELETON_ARRAY = 4
-const MAX_STRING_SAMPLE = 96
 const MAX_PARSE_BYTES = 64 * 1024
-
-const CSRF_HEADER_NAMES: ReadonlySet<string> = new Set(['x-csrf-token', 'x-xsrf-token', 'csrf-token', 'x-csrftoken', 'xsrf-token'])
-const SECRET_FIELD_KEY_RE = /(?:password|passwd|secret|token|apikey|api_key|cookie|authorization|bearer|jwt|private_key|signing_key|hmac|salt|csrf|xsrf|credential|signature)/i
+/** Concrete path + query ceiling (matches the Plane-1 vault): long cursors / filters survive replay. */
+const MAX_PATH_BYTES = 8 * 1024
+/** Credential-free protocol headers replayed with an exemplar (tenant-context headers are added by pattern). */
+const REPLAY_PROTOCOL_HEADERS: readonly string[] = Object.freeze([
+  'content-type', 'accept', 'next-action', 'x-trpc-source', 'apollo-require-preflight', 'rsc', 'next-router-state-tree',
+  'next-router-prefetch', 'x-requested-with',
+])
 const GRAPHQL_OP_RE = /\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)/
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
@@ -144,51 +164,62 @@ export function extractSafeProtocolHeaders(
   const rawCt = safeGet('content-type', 128)
   const contentType = rawCt ? rawCt.split(';')[0]!.trim() : undefined
   const accept = safeGet('accept', 128)
+  const rsc = safeGet('rsc', 16)
+  const nextRouterStateTree = safeGet('next-router-state-tree', 2048)
   return {
     ...(nextAction ? { nextAction } : {}),
     ...(xTrpcSource ? { xTrpcSource } : {}),
     ...(apolloRequirePreflight ? { apolloRequirePreflight } : {}),
     ...(contentType ? { contentType } : {}),
     ...(accept ? { accept } : {}),
+    ...(rsc ? { rsc } : {}),
+    ...(nextRouterStateTree ? { nextRouterStateTree } : {}),
     ...(csrfHeaderName ? { hasCsrfToken: true, csrfHeaderName } : {}),
   }
+}
+
+/** Tenant-context headers (`TENANT_CONTEXT_HEADER_RE`), secret-scrubbed; never a credential header. */
+export function extractTenantContextHeaders(
+  requestHeaders: Readonly<Record<string, string>> | undefined,
+  secrets: readonly NamedSecret[] = [],
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [rawKey, rawVal] of Object.entries(requestHeaders ?? {})) {
+    const name = rawKey.trim().toLowerCase()
+    if (!TENANT_CONTEXT_HEADER_RE.test(name) || SENSITIVE_HTTP_HEADER_RE.test(name)) continue
+    const value = sanitizeHeaderValue(rawVal, secrets, 256)
+    if (value) out[name] = value
+  }
+  return out
+}
+
+/** Credential-free replay headers: allowlisted protocol headers + tenant-context headers. */
+function extractReplayHeaders(
+  requestHeaders: Readonly<Record<string, string>> | undefined,
+  secrets: readonly NamedSecret[],
+): Record<string, string> {
+  const out: Record<string, string> = extractTenantContextHeaders(requestHeaders, secrets)
+  for (const name of REPLAY_PROTOCOL_HEADERS) {
+    const value = sanitizeHeaderValue(lookupHeader(requestHeaders, name), secrets, 2048)
+    if (value) out[name] = value
+  }
+  return out
 }
 
 function sanitizePath(rawPath: string, secrets: readonly NamedSecret[]): { path: string; pathTemplate: string } {
   const normalized = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
   const redacted = redact(redactSignedUrlQueryParams(normalized), secrets)
   const pathname = redacted.split('?')[0]?.split('#')[0] || '/'
-  return { path: redacted.slice(0, 512), pathTemplate: normalizeRouteTemplate(pathname) }
+  return { path: redacted.length <= MAX_PATH_BYTES ? redacted : redacted.slice(0, MAX_PATH_BYTES), pathTemplate: normalizeRouteTemplate(pathname) }
 }
 
-function buildJsonShape(node: unknown, depth: number, secrets: readonly NamedSecret[]): unknown {
-  if (node === null || node === undefined) return null
-  if (typeof node === 'boolean') return '<boolean>'
-  if (typeof node === 'number') return '<number>'
-  if (typeof node === 'string') {
-    const clean = redact(node, secrets)
-    if (clean !== node || clean.includes('[redacted')) return '[redacted]'
-    return clean.length <= MAX_STRING_SAMPLE ? clean : `${clean.slice(0, MAX_STRING_SAMPLE)}…`
-  }
-  if (depth >= MAX_SKELETON_DEPTH) return '<nested>'
-  if (Array.isArray(node)) {
-    return node.slice(0, MAX_SKELETON_ARRAY).map(item => buildJsonShape(item, depth + 1, secrets))
-  }
-  if (typeof node === 'object') {
-    const out: Record<string, unknown> = {}
-    let count = 0
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      if (count >= MAX_SKELETON_KEYS) break
-      count += 1
-      if (SECRET_FIELD_KEY_RE.test(k)) {
-        out[k] = '[redacted]'
-      } else {
-        out[k] = buildJsonShape(v, depth + 1, secrets)
-      }
-    }
-    return out
-  }
-  return '<unknown>'
+/**
+ * Plane-2 concrete JSON template: heuristic + registered-secret redaction (`redactJsonValue`) and secret-keyed field
+ * scrubbing, while real numbers, booleans, nulls, full arrays and SuperJSON `meta` keep their values and types (a
+ * schema-validated replay of tRPC / GraphQL / Next.js Flight never sees `"<number>"` placeholders).
+ */
+export function redactWireJson(node: unknown, secrets: readonly NamedSecret[] = []): unknown {
+  return scrubWireJsonValue(redactJsonValue(node, secrets)).value
 }
 
 function jsonEnvelope(raw: string): Result<string, KovoBoundaryError> {
@@ -274,8 +305,8 @@ export function buildRedactedBodySkeleton(
   // 1) Next.js Server Action (React Flight positional array).
   if (protocolHeaders.nextAction) {
     if (parsed !== undefined) {
-      const redactedParsed = redactJsonValue(parsed, secrets)
-      return { kind: 'next_action', jsonShape: buildJsonShape(redactedParsed, 0, secrets) }
+      const redactedParsed = redactWireJson(parsed, secrets)
+      return { kind: 'next_action', jsonShape: redactedParsed }
     }
     return { kind: 'next_action', preview: redact(body.trim(), secrets).slice(0, 240) }
   }
@@ -290,7 +321,7 @@ export function buildRedactedBodySkeleton(
         ? rec.operationName.trim()
         : GRAPHQL_OP_RE.exec(redactedQuery)?.[1]
       const rawVars = rec.variables && typeof rec.variables === 'object' && !Array.isArray(rec.variables)
-        ? buildJsonShape(redactJsonValue(rec.variables, secrets), 0, secrets) as Record<string, unknown>
+        ? redactWireJson(rec.variables, secrets) as Record<string, unknown>
         : undefined
       return {
         kind: 'graphql',
@@ -302,11 +333,11 @@ export function buildRedactedBodySkeleton(
 
     // 3) tRPC / SuperJSON body.
     if (isTrpcShape(path, protocolHeaders, parsed)) {
-      return { kind: 'trpc', jsonShape: buildJsonShape(redactJsonValue(parsed, secrets), 0, secrets) }
+      return { kind: 'trpc', jsonShape: redactWireJson(parsed, secrets) }
     }
 
     // 4) REST JSON body.
-    return { kind: 'json', jsonShape: buildJsonShape(redactJsonValue(parsed, secrets), 0, secrets) }
+    return { kind: 'json', jsonShape: redactWireJson(parsed, secrets) }
   }
 
   // 5) Form URL-encoded / multipart body (field names only, never raw secret values).
@@ -316,6 +347,47 @@ export function buildRedactedBodySkeleton(
   }
 
   return { kind: 'text', preview: redact(body.trim(), secrets).slice(0, 200) }
+}
+
+/** Result-typed response decode: JSON, or Next.js Flight when the frame was served as `text/x-component`. */
+function decodeExemplarResponse(frame: CapturedWireFrame): Result<unknown, KovoBoundaryError> {
+  if (!frame.rawResponseBody) return err(boundaryError('invalid_envelope', 'empty response body'))
+  if (frame.responseMediaType !== 'text/x-component') return parseWireJson(frame.rawResponseBody)
+  const flight = decodeWireResponsePayload(frame.rawResponseBody, frame.responseHeaders, frame.origin)
+  return flight === undefined ? err(boundaryError('invalid_envelope', 'undecodable Flight body')) : ok(flight)
+}
+
+/**
+ * Plane-2 projection of a Plane-1 frame: heuristic-redacted path, protocol + tenant headers, concrete body template,
+ * and entity IDs from the JSON or Next.js Flight (`text/x-component`) response.
+ */
+export function projectWireExemplar(frame: CapturedWireFrame, secrets: readonly NamedSecret[] = []): WireExemplar {
+  const { path, pathTemplate } = sanitizePath(frame.pathAndQuery, secrets)
+  const csrf = frame.csrfHeaderName ? { hasCsrfToken: true, csrfHeaderName: frame.csrfHeaderName } : {}
+  const protocolHeaders: WireProtocolHeaders = { ...extractSafeProtocolHeaders(frame.requestHeaders, secrets), ...csrf }
+  const tenantHeaders = extractTenantContextHeaders(frame.requestHeaders, secrets)
+  const requestHeaders = extractReplayHeaders(frame.requestHeaders, secrets)
+  const redactedBodySkeleton = buildRedactedBodySkeleton(frame.rawRequestBody ?? undefined, path, protocolHeaders, secrets)
+  const extractedEntityIds = unwrapOr(
+    mapResult(decodeExemplarResponse(frame), payload => extractDeepEntityIds(payload, { path: pathTemplate, secrets })),
+    [],
+  )
+  return {
+    origin: frame.origin,
+    method: frame.method,
+    path,
+    pathTemplate,
+    protocolHeaders,
+    redactedBodySkeleton,
+    responseStatus: frame.status,
+    extractedEntityIds,
+    personaLabel: frame.persona,
+    operationKey: frame.operationKey,
+    tenantHeaders,
+    requestHeaders,
+    captureId: frame.captureId,
+    ...(frame.hostExchangeId ? { hostExchangeId: frame.hostExchangeId } : {}),
+  }
 }
 
 function exemplarRichness(ex: WireExemplar): number {
@@ -370,12 +442,18 @@ export class WireTemplateCatalog {
   private lastRecordedAt: number | null = null
   private evicted = 0
   private rejected = 0
+  /** The run's Plane-1 lossless store; every capture lands here before it is projected. */
+  readonly vault: CapturedWireVault
 
-  constructor(opts: { readonly maxExemplars?: number; readonly runtime?: RuntimeEnv } = {}) {
+  constructor(opts: { readonly maxExemplars?: number; readonly runtime?: RuntimeEnv; readonly vault?: CapturedWireVault } = {}) {
     this.maxExemplars = Math.max(16, opts.maxExemplars ?? DEFAULT_MAX_EXEMPLARS)
     this.runtime = opts.runtime ?? defaultRuntimeEnv()
-    // Run teardown drops subscribers so run-scoped listeners never outlive the run.
-    this.scope.defer(() => { this.listeners.clear() })
+    this.vault = opts.vault ?? new CapturedWireVault({ runtime: this.runtime })
+    // Run teardown drops subscribers (and Plane-1 frames) so run-scoped state never outlives the run.
+    this.scope.defer(() => {
+      this.listeners.clear()
+      this.vault.dispose()
+    })
   }
 
   get size(): number {
@@ -436,35 +514,10 @@ export class WireTemplateCatalog {
 
   record(input: WireExemplarCaptureInput): WireExemplar | null {
     if (this.scope.disposed) return null
-    const origin = input.origin.trim().toLowerCase()
-    if (!origin.startsWith('http://') && !origin.startsWith('https://')) return null
-    const method = input.method.trim().toUpperCase() || 'GET'
-    const secrets = input.secrets ?? []
-    const { path, pathTemplate } = sanitizePath(input.path, secrets)
-    const protocolHeaders = extractSafeProtocolHeaders(input.requestHeaders, secrets)
-    const redactedBodySkeleton = buildRedactedBodySkeleton(input.requestBody, path, protocolHeaders, secrets)
-    const extractedEntityIds = typeof input.responseBody === 'string'
-      ? unwrapOr(mapResult(parseWireJson(input.responseBody), json => extractDeepEntityIds(json, { path: pathTemplate, secrets })), [])
-      : []
-    const personaLabel = input.personaLabel?.trim() || 'browser'
-    // Decode over the sanitized path (never the raw query) so GraphQL / tRPC batch / JSON-RPC / Next-Action share no key.
-    const operationKey = decodeProtocolRequest({
-      origin, method, path,
-      ...(input.requestHeaders ? { headers: input.requestHeaders } : {}),
-      ...(input.requestBody !== undefined ? { body: input.requestBody } : {}),
-    }).operationKey
-    const exemplar: WireExemplar = {
-      origin,
-      method,
-      path,
-      pathTemplate,
-      protocolHeaders,
-      redactedBodySkeleton,
-      responseStatus: input.responseStatus,
-      extractedEntityIds,
-      personaLabel,
-      operationKey,
-    }
+    const frame = this.vault.record(input)
+    if (!frame) return null
+    const exemplar = projectWireExemplar(frame, input.secrets ?? [])
+    const { personaLabel, origin, operationKey } = exemplar
     const key = [personaLabel.toLowerCase(), origin, operationKey].join('|')
     const prev = this.exemplars.get(key)
     if (prev) {
@@ -514,6 +567,8 @@ export class WireTemplateCatalog {
     return [...this.exemplars.values()].map(ex => ({
       ...ex,
       protocolHeaders: { ...ex.protocolHeaders },
+      ...(ex.tenantHeaders ? { tenantHeaders: { ...ex.tenantHeaders } } : {}),
+      ...(ex.requestHeaders ? { requestHeaders: { ...ex.requestHeaders } } : {}),
       extractedEntityIds: ex.extractedEntityIds.map(id => ({ ...id })),
     }))
   }

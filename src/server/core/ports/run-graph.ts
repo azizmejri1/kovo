@@ -11,6 +11,7 @@
  * has ZERO optional `?` members — a missing service fails at composition time, never as a silent `?? new X()`.
  */
 import type { RunScope as NativeRunScope } from '../fx/run-scope.ts'
+import type { NamedSecret } from '../redact/redact-types.ts'
 
 /** C22 LLM runtime seam edges (profile resolution, wire compat, prompt budget, compactor, tool-result bytes). */
 const C22_LLM_SEAM_COUNTERS = [
@@ -140,6 +141,102 @@ export function createRunScopePort(native: NativeRunScope, trace: SeamTrace): Ru
   }
 }
 
+/** C24 W0-A wire transport family of a captured exchange (`jsonrpc` / `ws` fold into `rest`). */
+export type CapturedWireTransport = 'rest' | 'trpc' | 'graphql' | 'next-action' | 'form'
+
+/**
+ * Plane-1 scrub contract: body / query field keys whose VALUES the vault (and the Plane-2 catalog) always redact.
+ * Every other field keeps its verbatim value and JSON type.
+ */
+export const CAPTURED_WIRE_SECRET_FIELD_KEY_RE = /(?:password|passwd|secret|token|apikey|api_key|cookie|authorization|bearer|jwt|private_key|signing_key|hmac|salt|csrf|xsrf|credential|signature)/i
+
+/** One verified HTTP exchange as the host saw it (input to the Plane-1 vault; raw, never persisted as-is). */
+export interface CapturedWireInput {
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly requestHeaders?: Readonly<Record<string, string>>
+  readonly requestBody?: string
+  readonly responseStatus: number
+  readonly responseHeaders?: Readonly<Record<string, string>>
+  readonly responseBody?: string
+  readonly personaLabel?: string
+  /** Host `broker_exchanges.id` when the exchange was recorded by the broker. */
+  readonly hostExchangeId?: string
+  readonly secrets?: readonly NamedSecret[]
+}
+
+/**
+ * Plane-1 host-only lossless capture: concrete path/query, every non-credential request header (tenant-context and
+ * protocol headers verbatim), verbatim bodies (only secret-keyed fields / registered secrets scrubbed). Credential
+ * headers (`cookie`, `authorization`, `proxy-authorization`, `x-api-key`, CSRF values) are never retained; the CSRF
+ * header NAME is kept in `csrfHeaderName` so a replay can re-mint it from the persona's own session.
+ */
+export interface CapturedWireFrame {
+  readonly captureId: string
+  readonly persona: string
+  readonly origin: string
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly pathTemplate: string
+  readonly pathTruncated: boolean
+  readonly requestHeaders: Readonly<Record<string, string>>
+  readonly csrfHeaderName: string | null
+  readonly rawRequestBody: string | null
+  readonly requestBodyTruncated: boolean
+  readonly status: number
+  readonly responseHeaders: Readonly<Record<string, string>>
+  readonly responseMediaType: string
+  readonly rawResponseBody: string | null
+  readonly responseBodyTruncated: boolean
+  readonly hostExchangeId: string | null
+  readonly transport: CapturedWireTransport
+  readonly operationKey: string
+  readonly isMutation: boolean
+  /** Concrete non-secret entity ids seen in the path, request body, and (JSON or Flight) response body. */
+  readonly entityIds: readonly string[]
+  readonly capturedAtMs: number
+}
+
+export interface CapturedWireFilter {
+  readonly origin?: string
+  readonly persona?: string
+  readonly method?: string
+  readonly transport?: CapturedWireTransport
+  readonly operationKey?: string
+  readonly pathTemplate?: string
+  readonly limit?: number
+}
+
+/** `M -> R` causal link: a successful readback `R` observed after mutation `M` (shared entity id or route family). */
+export interface CausalReadbackLink {
+  readonly mutationId: string
+  readonly readbackId: string
+  readonly via: 'entity_id' | 'route_family'
+  readonly sharedEntityIds: readonly string[]
+}
+
+export interface CapturedWireVaultCounters {
+  readonly 'autorize.vault.bound': number
+  readonly 'autorize.harvest.wire_frames_captured': number
+  readonly 'autorize.vault.frames_retained': number
+  readonly 'autorize.vault.frames_evicted': number
+  readonly 'autorize.vault.frames_rejected': number
+  readonly 'autorize.vault.causal_links': number
+  readonly 'autorize.vault.bytes_retained': number
+}
+
+/** Structural port of the run's Plane-1 `CapturedWireVault` (engine implementation; `core` names no engine type). */
+export interface CapturedWireVaultPort {
+  readonly boundRunId: string | null
+  record(input: CapturedWireInput): CapturedWireFrame | null
+  getById(captureId: string): CapturedWireFrame | undefined
+  listReplayable(filter?: CapturedWireFilter): readonly CapturedWireFrame[]
+  listTemplates(filter?: CapturedWireFilter): readonly CapturedWireFrame[]
+  causalReadbacks(captureId: string): readonly CausalReadbackLink[]
+  snapshotCounters(): CapturedWireVaultCounters
+}
+
 /** Concrete service types a layer binds into `RunGraph` (the engine binds `LiveRunGraphBindings`). */
 interface RunGraphBindings {
   readonly config: unknown
@@ -187,6 +284,8 @@ export interface RunGraph<T extends RunGraphBindings> {
   readonly exchangeRecorder: T['exchangeRecorder']
   /** C20: the run's ONE per-tenant custody lease, held by every proof pass's `seed -> probe -> anon` window. */
   readonly tenantCustodyLease: T['tenantCustodyLease']
+  /** C24 W0-A: the run's ONE Plane-1 lossless wire capture store (shared by browser, broker, and replay lanes). */
+  readonly capturedWireVault: CapturedWireVaultPort
   readonly scope: RunScope
   readonly trace: SeamTrace
 }

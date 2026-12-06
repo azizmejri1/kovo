@@ -4,8 +4,8 @@
  * `composeRun(deps, run)` builds the ONE frozen, zero-optional `RunGraph` for a run: a single
  * `CredentialProvenanceStore`, a single `RunCanaryRegistry` bound to `run.id` (never detached), a single
  * `HostTimeoutBreaker` (origin budget breaker), a single `PersonaObjectLedger`, the durable asset `FrontierStore`
- * descriptor, the run's ONE `FindingSink` slot + `ExchangeRecorder`, a child `RunScope` of the run's native scope,
- * and a fresh `SeamTrace`. Both `agentic` and `--no-llm` sessions (`orchestration/run-session.ts`) run over it; every
+ * descriptor, the run's ONE `FindingSink` slot + `ExchangeRecorder`, the run's ONE Plane-1 `CapturedWireVault`
+ * (owned by the run's `WireTemplateCatalog`), a child `RunScope` of the run's native scope, and a fresh `SeamTrace`. Both `agentic` and `--no-llm` sessions (`orchestration/run-session.ts`) run over it; every
  * default (`?? new X()`) is resolved HERE, once, never at a call site.
  */
 import type { PersonaAuthManager } from '../../boundary/auth/persona-auth.ts'
@@ -28,6 +28,7 @@ import {
 } from '../../engine/live-adapters.ts'
 import type { V9TurnTimeoutOverrides } from '../../engine/live-turn-driver.ts'
 import { PersonaObjectLedger } from '../../engine/persona-object-ledger.ts'
+import { resolveRunCapturedWireVault } from '../../engine/run-world-state.ts'
 import { liveRunScope } from '../../run-disposers.ts'
 import type { ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
 import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
@@ -122,6 +123,8 @@ export function composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
   const credentialProvenance = new CredentialProvenanceStore()
   trace.count('seam.credprov.instances')
   const { storage } = deps
+  // Torn down with the run's catalog (`releaseV9RunWorldState` / the `v9-wire-template-catalog` run disposer).
+  const capturedWireVault = resolveRunCapturedWireVault(runId)
   const graph: LiveRunGraph = {
     runId,
     config: Object.freeze({
@@ -148,6 +151,7 @@ export function composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
     findingSink: createFindingSinkSlot(storage, run),
     exchangeRecorder: { record: input => recordWireExchange(storage, { run, ...input }) },
     tenantCustodyLease: createTenantCustodyLease(),
+    capturedWireVault,
     scope: createRunScopePort(native.child(), trace),
     trace,
   }
