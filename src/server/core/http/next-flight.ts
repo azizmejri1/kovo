@@ -343,7 +343,7 @@ function classifyFlightObjectRow(
 }
 
 interface FlightScanResult {
-  /** Stream truncated mid length-prefixed chunk, over the byte ceiling, or with cyclic / over-deep / amplified refs. */
+  /** Stream cut mid length-prefixed chunk, over the byte ceiling, or cyclic / over-deep / amplified refs. */
   failClosed: boolean
   flightRowCount: number
   sawAuthRedirect: boolean
@@ -390,7 +390,7 @@ function scanFlightErrorFrame(payload: string, res: FlightScanResult, requestOri
 
 interface FlightRow { readonly id: string; readonly payload: string; readonly text?: string }
 
-/** Char index after consuming exactly `bytes` UTF-8 bytes from `s[start..]`; `-1` when the text ends first or mid-character. */
+/** Char index after exactly `bytes` UTF-8 bytes from `s[start..]`; `-1` if the text ends first or mid-character. */
 function utf8CharEnd(s: string, start: number, bytes: number): number {
   let i = start, b = 0
   while (b < bytes) {
@@ -403,7 +403,7 @@ function utf8CharEnd(s: string, start: number, bytes: number): number {
   return b === bytes ? i : -1
 }
 
-/** NF-01/NF-02 cursor reader: `<id>:<tag><hexlen>,` rows consume an exact byte length; other rows end at `\n` only. */
+/** NF-01/NF-02 cursor reader: `<id>:<tag><hexlen>,` rows consume exact bytes; other rows end at `\n` only. */
 function readFlightRows(body: string): { rows: FlightRow[]; truncated: boolean } {
   const rows: FlightRow[] = []
   let p = 0
@@ -427,11 +427,13 @@ function readFlightRows(body: string): { rows: FlightRow[]; truncated: boolean }
   return { rows, truncated: false }
 }
 
-interface FlightRefState { bad: boolean; dangling: boolean; n: number; readonly active: Set<string>; readonly memo: Map<string, [unknown, number]> }
+interface FlightRefState {
+  bad: boolean; dangling: boolean; readonly strict: boolean; n: number; readonly active: Set<string>; readonly memo: Map<string, [unknown, number]>
+}
 
 /**
- * NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>`/`$Q<id>`.. resolution; `__proto__`-safe. A ref to a missing
- * row sets `dangling` (payload dropped); other unresolved sentinels (`$undefined`, `$T..`) are no data.
+ * NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` resolution; `__proto__`-safe. `strict` (codec): typed refs
+ * resolve, missing-row refs drop the payload, other sentinels are no data; else unresolved tokens stay raw (stub reads).
  * Expanded size (memo hits add subtree size) is capped at the body ceiling, so shared-ref DAGs never amplify.
  */
 function resolveFlightValue(v: unknown, rows: ReadonlyMap<string, unknown>, st: FlightRefState, depth: number): unknown {
@@ -439,10 +441,10 @@ function resolveFlightValue(v: unknown, rows: ReadonlyMap<string, unknown>, st: 
   if (typeof v === 'string') {
     if (!v.startsWith('$')) return v
     if (v.startsWith('$$')) return v.slice(1)
-    const m = FLIGHT_REF_RE.exec(v), t = FLIGHT_TYPED_REF_RE.exec(v)
+    const m = FLIGHT_REF_RE.exec(v), t = st.strict ? FLIGHT_TYPED_REF_RE.exec(v) : null
     const id = [m?.[1], t?.[1]].map(x => x?.toLowerCase()).find(x => x !== undefined && rows.has(x))
     if (id === undefined) {
-      if (FLIGHT_SCALAR_RE.test(v)) return v
+      if (!st.strict || FLIGHT_SCALAR_RE.test(v)) return v === '$undefined' ? undefined : v
       return m || t ? void (st.dangling = true) : undefined
     }
     const hit = st.memo.get(id)
@@ -481,7 +483,7 @@ function classifyFlightJsonRow(rowId: string, parsed: unknown, res: FlightScanRe
   }
 }
 
-function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: string | null): FlightScanResult {
+function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: string | null, strict = false): FlightScanResult {
   const res: FlightScanResult = {
     failClosed: false,
     flightRowCount: 0,
@@ -540,7 +542,7 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
   if (dup) res.firstDataValue = undefined
   else if (ref) res.firstDataValue = values.get(ref.slice(2).toLowerCase())
   if (res.firstDataValue !== undefined) {
-    const st: FlightRefState = { bad: false, dangling: false, n: 0, active: new Set(), memo: new Map() }
+    const st: FlightRefState = { bad: false, dangling: false, strict, n: 0, active: new Set(), memo: new Map() }
     res.firstDataValue = resolveFlightValue(res.firstDataValue, values, st, 0)
     if (st.bad) Object.assign(res, { failClosed: true, firstDataValue: undefined })
     else if (st.dangling) res.firstDataValue = undefined
@@ -552,9 +554,11 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
  * Clean Flight stream (`0:{"a":"$@1",..}\n1:{..}`) -> the envelope-named (else first) data row, refs resolved; `undefined` for
  * non-Flight `contentType`, duplicate row ids, or a truncated / error / denial / redirect stream. Raw bytes never rewritten.
  */
-export function decodeNextFlightPayload(rawBody: string, contentType?: string, requestOrigin?: string | null): unknown {
+export function decodeNextFlightPayload(
+  rawBody: string, contentType?: string, requestOrigin?: string | null, strict = false,
+): unknown {
   if (contentType !== undefined && !isFlightMediaType({ 'content-type': contentType })) return undefined
-  const scan = scanFlightBody(rawBody, requestOrigin)
+  const scan = scanFlightBody(rawBody, requestOrigin, strict)
   return scan.failClosed || scan.sawAuthRedirect || scan.sawRscAuthDenial || scan.sawRscError ? undefined : scan.firstDataValue
 }
 

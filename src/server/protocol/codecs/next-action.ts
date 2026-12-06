@@ -58,7 +58,7 @@ export function decodeNextActionResponse(req: ProtocolRequestView, res: Protocol
   })
   if (cls === 'auth_redirect' || cls === 'rsc_auth_denial') return { outcome: 'denied', denialReason: cls, hasSubstantiveData: false }
   if (cls === 'success') {
-    const data = decodeNextFlightPayload(res.bodyText ?? '', headerCI(res.headers, 'content-type'), req.origin ?? null)
+    const data = decodeNextFlightPayload(res.bodyText ?? '', headerCI(res.headers, 'content-type'), req.origin ?? null, true)
     return { outcome: 'ok', hasSubstantiveData: isSubstantive(data), ...(data !== undefined ? { dataPayload: data } : {}) }
   }
   if (cls === 'rsc_error') return { outcome: 'error', hasSubstantiveData: false }

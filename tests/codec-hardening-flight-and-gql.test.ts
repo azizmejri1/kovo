@@ -101,8 +101,9 @@ test('flight: $@<id> outlined rows resolve; $undefined / $$ handled; cycles term
   const dag = extract(`${ROOT}${diamond(3, 4)}`) as unknown[]
   assert.equal(dag.length, 3)
   assert.equal(JSON.stringify(dag).match(/leaf/g)?.length, 81)
-  // Unknown ref ids never survive as raw-string data: a dangling ref drops the whole payload (BH9).
-  assert.equal(extract(`${ROOT}1:{"el":"$L7"}\n`), undefined)
+  // Shared extractor: unknown ref ids stay raw tokens (never invented data; stub detectors read them as tokens).
+  // The next-action codec decodes strictly and drops a dangling-ref payload instead (BH9, pinned below).
+  assert.deepEqual(extract(`${ROOT}1:{"el":"$L7"}\n`), { el: '$L7' })
 })
 
 test('flight: __proto__ keys never mutate prototypes in resolved data', () => {
@@ -206,7 +207,12 @@ test('flight: dangling row refs / unresolved sentinels are never substantive Ser
     assert.equal(d.outcome, 'ok', body)
     assert.equal(d.hasSubstantiveData, false, body)
   }
-  assert.equal(extract(`${ROOT}1:{"name":"alice","x":"$@7"}\n`), undefined)
+  assert.equal(decode(`${ROOT}1:{"name":"alice","x":"$@7"}\n`).dataPayload, undefined)
+  // R3-05 review: the shared extractor (composite stub detection, kernel oracles) keeps unresolved tokens raw, so a
+  // GET Flight readback whose root is a dangling ref still reads as a bare token stub, never an undefined payload.
+  assert.equal(extract(`${ROOT}1:"$@9"\n`), '$@9')
+  assert.deepEqual(extract(`${ROOT}1:{"name":"alice","x":"$@7"}\n`), { name: 'alice', x: '$@7' })
+  assert.equal(extract(`${ROOT}1:"$Sreact.suspense"\n`), '$Sreact.suspense')
   // Clean twins: resolvable typed refs, escaped `$$`, and Flight data scalars stay substantive.
   for (const body of [
     `${ROOT}1:"$Q2"\n2:[["k","v"]]\n`,
