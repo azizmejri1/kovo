@@ -148,9 +148,10 @@ export async function handleProveAccessBoundary(
         : 'access'
   const parseOptBody = (b: unknown): unknown =>
     b === undefined || b === null ? undefined : typeof b === 'string' ? (parseJsonSafe(b) ?? b) : b
-  // The request body the arm actually sent (Server Action `[arg]` framing included) when it came from `body`.
-  const controlReqBody = parseOptBody(controlOpts.body === undefined ? undefined : controlArgs.body)
-  const probeReqBody = parseOptBody(probeOpts.body === undefined ? undefined : probeArgs.body)
+  // The request body the arm actually sent (Server Action `[arg]` framing included) for any arm body key
+  // (`body` / `jsonBody` / `json` / `textBody`, same precedence as `armHasBody`).
+  const controlReqBody = parseOptBody(armHasBody(controlOpts) ? controlArgs.body : undefined)
+  const probeReqBody = parseOptBody(armHasBody(probeOpts) ? probeArgs.body : undefined)
   const actorRoles = asRecord(args.actorRoles ?? args.actor_roles) as Record<string, string> | null
   const actorTenants = asRecord(args.actorTenants ?? args.actor_tenants) as Record<
     string,

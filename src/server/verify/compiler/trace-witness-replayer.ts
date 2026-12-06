@@ -24,14 +24,19 @@ import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import {
   extractBaselineObjectIds,
   extractChildFkRefValues,
-  baselineIdKeyKind,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
 import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
-import { isEnumShaped, isPatchableLeaf, stringBodyLeaves } from './trace-witness-seed-slots.ts'
+import {
+  hasFreeTextBodySlot,
+  isEnumShaped,
+  isPatchableLeaf,
+  nextActionReadEchoedSeeds,
+  stringBodyLeaves,
+} from './trace-witness-seed-slots.ts'
 import {
   ANON_PRINCIPAL,
   carriedValues,
@@ -83,11 +88,19 @@ const normTenant = (t: string | null | undefined): string => (t ?? '').trim().to
 export const isGrantorPrivilege = (p: string | null | undefined): boolean =>
   GRANTOR_PRIVILEGES.has(normTenant(p))
 
-/** Entity-ref leaf: an id-keyed field (`surveyId`, `organizationId`, ...), an id-shaped value, or a closed-set enum. */
-function isEntityRefLeaf(leaf: SlotNode): boolean {
-  if (baselineIdKeyKind(leafKey(leaf.path)) !== null) return true
-  const text = String(leaf.value).trim()
-  return isEnumShaped(text) || (isValidBaselineId(text) && /\d/.test(text))
+/**
+ * A Next.js Server Action terminal with no free-text writable body slot whose recorded Flight response leaks a recorded
+ * victim seed value (absent from the attacker request) is a read-semantics Server Action (`getSurvey` / `getResponses`),
+ * not a destructive write: replay in `read` mode so the untouched `tenancy_canary` kernel settles directly on the leaked
+ * victim canary without demanding a before/after deletion pair.
+ */
+function plansNextActionRead(plan: TracePlan): boolean {
+  return (
+    plan.mode === 'write' &&
+    !plan.secondaryFk &&
+    plan.witnessMode !== 'rbac_setup_free' &&
+    nextActionReadEchoedSeeds(plan.terminal, plan.seedSlots).size > 0
+  )
 }
 
 /**
@@ -102,7 +115,7 @@ function plansDestructiveStateDeletion(plan: TracePlan): boolean {
     plan.mode === 'write' &&
     !plan.secondaryFk &&
     plan.witnessMode !== 'rbac_setup_free' &&
-    !stringBodyLeaves(plan.terminal.tpl).some(leaf => !isEntityRefLeaf(leaf))
+    !hasFreeTextBodySlot(plan.terminal.tpl)
   )
 }
 
@@ -629,11 +642,19 @@ async function runRound(
       : null
   // Delete mode: the kernel binds only a denied control sent BEFORE the probe, and a tenancy privileged DELETE would
   // destroy the victim object first (the RBAC kernel still requires its same-path privileged control).
+  // Read mode on a non-read transport (Next.js Server Action read): the kernel anchors directly on `victim_setup`,
+  // and replaying a POST Server Action between `victim_setup` and `attacker_probe` trips `intervening_victim_mutation`.
   const isDelete = plan.mode === 'delete'
   const rbac = plan.witnessMode === 'rbac_setup_free' || input.oracle === 'intra_tenant_rbac_bfla'
+  const skipActionReadback =
+    plan.mode === 'read' &&
+    !(plan.readback
+      ? plan.readback.tpl.decoded.isReadOperation
+      : plan.terminal.tpl.decoded.isReadOperation)
   if (plan.privilegedPersona && !isBaselineMode && (!isDelete || rbac))
     steps.push(['privileged_control', control, plan.privilegedPersona])
-  if (!plan.baselineRead) steps.push(['readback_before', readback, rbPersona])
+  if (!plan.baselineRead && !skipActionReadback)
+    steps.push(['readback_before', readback, rbPersona])
   if (victimRb) steps.push([null, victimRb, plan.victimPersona])
   if (isDelete) steps.push(['anon_control', anon, null])
   steps.push(['attacker_probe', probe, plan.terminal.persona])
@@ -675,9 +696,11 @@ export async function replayTraceWithHostCanaries(
 ): Promise<WitnessReplayResult> {
   const planned = planTrace(input)
   if (isFailure(planned)) return planned
-  const plan: TracePlan = plansDestructiveStateDeletion(planned)
-    ? { ...planned, mode: 'delete' }
-    : planned
+  const plan: TracePlan = plansNextActionRead(planned)
+    ? { ...planned, mode: 'read' }
+    : plansDestructiveStateDeletion(planned)
+      ? { ...planned, mode: 'delete' }
+      : planned
   const tOf = (h: string | null) => input.personas.get(h ?? '')?.tenantRef ?? ''
   const poisonedBy = tenantIsolationPoisoning(
     input.sourceLog,

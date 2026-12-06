@@ -11,10 +11,18 @@
  * of the terminal's persona minted before it. The victim reads stay cited, so they are the replay's readbacks; the
  * untouched confirmation kernel still settles the re-planned witness. Otherwise the original seed miss is returned.
  */
-import type { JsonLeafWalk, ReplayTraceInput, TracePlan, TraceStep } from './trace-witness-plan.ts'
-import type { WitnessReplayFailure, WitnessReplayFailureCode } from './trace-witness-plan.ts'
+import type { HostExchangeFact } from '../../host-fact-log.ts'
+import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
+import type {
+  JsonLeafWalk,
+  ReplayTraceInput,
+  TracePlan,
+  TraceStep,
+  WitnessReplayFailure,
+  WitnessReplayFailureCode,
+} from './trace-witness-plan.ts'
 import { baselineIdKeyKind } from '../inline/live-tenancy-baseline-helpers.ts'
-import { seedSlotMissingDetail, slotKey } from './trace-witness-seed-slots.ts'
+import { hasFreeTextBodySlot, seedSlotMissingDetail, slotKey } from './trace-witness-seed-slots.ts'
 
 export interface SeedMissContext {
   readonly input: ReplayTraceInput
@@ -37,6 +45,7 @@ export interface SeedMissDeps {
     raw: string | null,
     headers: Readonly<Record<string, string>>,
   ) => JsonLeafWalk
+  readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
 }
 
 const ALNUM_RE = /[A-Za-z0-9]/
@@ -66,23 +75,87 @@ function mintedIds(s: TraceStep, deps: SeedMissDeps): string[] {
     .filter(v => !hasToken(sent, v))
 }
 
+function isReadLikeTerminal(
+  terminal: TraceStep,
+  before: readonly TraceStep[],
+  deps: SeedMissDeps,
+): boolean {
+  if (terminal.tpl.decoded.isReadOperation) return true
+  if (terminal.tpl.decoded.transport !== 'next-action' || !isOk(terminal)) return false
+  if (hasFreeTextBodySlot(terminal.tpl)) return false
+  if (deps.jsonLeaves(terminal.fact.rawResponseBody, terminal.fact.responseHeaders).leaves.size > 0)
+    return true
+  return before.some(
+    s =>
+      s.persona === terminal.persona && s.tpl.operationKey === terminal.tpl.operationKey && isOk(s),
+  )
+}
+
+function collectVictimWrites(
+  ctx: SeedMissContext,
+  before: readonly TraceStep[],
+  writeSeq: number,
+  deps: SeedMissDeps,
+): TraceStep[] {
+  const citedIds = new Set(ctx.steps.map(s => s.fact.exchangeId))
+  const out: TraceStep[] = before.filter(
+    s => s.persona === ctx.terminal.persona && s.fact.seq < writeSeq && isWrite(s),
+  )
+  for (const f of ctx.input.sourceLog.orderedExchanges()) {
+    if (f.seq >= writeSeq) break
+    if (f.actor !== ctx.terminal.persona || citedIds.has(f.exchangeId)) continue
+    if (f.status === null || f.status < 200 || f.status >= 300) continue
+    const step: TraceStep = { fact: f, persona: ctx.terminal.persona, tpl: deps.templateOf(f) }
+    if (isWrite(step)) out.push(step)
+  }
+  return out
+}
+
 /**
  * The attacker write an inverted cited terminal (victim readback) should have been, else `null`: both the write and the
- * cited read reference one id a 2xx write of the reading persona minted before the attacker wrote.
+ * cited read (or its response / cited prior read on the same concrete readback) reference one id a 2xx write of the
+ * reading persona minted before the attacker wrote. When `extraSetupIds` is provided, any uncited `sourceLog` victim
+ * parent writes that minted a matched id are appended for inclusion in the re-planned trace.
  */
-export function invertedTerminalWrite(ctx: SeedMissContext, deps: SeedMissDeps): TraceStep | null {
+export function invertedTerminalWrite(
+  ctx: SeedMissContext,
+  deps: SeedMissDeps,
+  extraSetupIds?: string[],
+): TraceStep | null {
   const { input, steps, terminal, hops } = ctx
-  if (!terminal.tpl.decoded.isReadOperation || hops.length > 0) return null
-  if ((input.attackerSteps?.length ?? 0) > 0) return null
+  if (hops.length > 0 || (input.attackerSteps?.length ?? 0) > 0) return null
   const before = steps.filter(s => s.fact.seq < terminal.fact.seq)
+  if (!isReadLikeTerminal(terminal, before, deps)) return null
   const write = [...before].reverse().find(s => s.persona !== terminal.persona && isWrite(s))
   if (!write) return null
-  const victimWrites = before.filter(
-    s => s.persona === terminal.persona && s.fact.seq < write.fact.seq && isWrite(s),
-  )
+  const victimWrites = collectVictimWrites(ctx, before, write.fact.seq, deps)
   const [sent, read] = [requestText(write), requestText(terminal)]
-  const ids = victimWrites.flatMap(v => mintedIds(v, deps))
-  return ids.some(v => hasToken(sent, v) && hasToken(read, v)) ? write : null
+  const termResp = terminal.fact.rawResponseBody ?? ''
+  const priorSameReads = before.filter(
+    s =>
+      s.persona === terminal.persona &&
+      isOk(s) &&
+      s.tpl.operationKey === terminal.tpl.operationKey &&
+      s.fact.pathAndQuery === terminal.fact.pathAndQuery &&
+      (s.fact.rawRequestBody ?? '') === (terminal.fact.rawRequestBody ?? ''),
+  )
+  const readMentions = (v: string): boolean =>
+    hasToken(read, v) ||
+    hasToken(termResp, v) ||
+    priorSameReads.some(r => hasToken(r.fact.rawResponseBody ?? '', v))
+  const citedIds = new Set(steps.map(s => s.fact.exchangeId))
+  let matched = false
+  for (const vw of victimWrites) {
+    if (!mintedIds(vw, deps).some(v => hasToken(sent, v) && readMentions(v))) continue
+    matched = true
+    if (
+      extraSetupIds &&
+      !citedIds.has(vw.fact.exchangeId) &&
+      !extraSetupIds.includes(vw.fact.exchangeId)
+    )
+      extraSetupIds.push(vw.fact.exchangeId)
+  }
+  return matched ? write : null
 }
 
 /**
@@ -95,9 +168,16 @@ export function settleSeedMiss(
   deps: SeedMissDeps,
 ): TracePlan | WitnessReplayFailure {
   const key = ctx.terminal.tpl.operationKey
-  const write = invertedTerminalWrite(ctx, deps)
+  const extraSetupIds: string[] = []
+  const write = invertedTerminalWrite(ctx, deps, extraSetupIds)
   if (write) {
-    const replanned = deps.planTrace({ ...ctx.input, terminalExchangeId: write.fact.exchangeId })
+    // Every matched uncited parent write rides along; the planner's own cited-exchange ceiling fails loudly if exceeded.
+    const exchangeIds = [...extraSetupIds, ...ctx.input.exchangeIds]
+    const replanned = deps.planTrace({
+      ...ctx.input,
+      exchangeIds,
+      terminalExchangeId: write.fact.exchangeId,
+    })
     if ((replanned as WitnessReplayFailure).ok !== false) {
       const plan = replanned as TracePlan
       const seedPlan = plan.seedSlots.size > 0 && plan.victimPersona === ctx.terminal.persona
