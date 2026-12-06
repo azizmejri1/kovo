@@ -101,7 +101,8 @@ test('flight: $@<id> outlined rows resolve; $undefined / $$ handled; cycles term
   const dag = extract(`${ROOT}${diamond(3, 4)}`) as unknown[]
   assert.equal(dag.length, 3)
   assert.equal(JSON.stringify(dag).match(/leaf/g)?.length, 81)
-  // Unknown ref ids stay raw strings (never invented data).
+  // Shared extractor: unknown ref ids stay raw tokens (never invented data; stub detectors read them as tokens).
+  // The next-action codec decodes strictly and drops a dangling-ref payload instead (BH9, pinned below).
   assert.deepEqual(extract(`${ROOT}1:{"el":"$L7"}\n`), { el: '$L7' })
 })
 
@@ -135,6 +136,96 @@ test('flight: 3xx Location / x-action-redirect / E-row redirects classify as den
   assert.equal(cls(`${ROOT}1:{"fieldErrors":{"email":["bad"]}}\n`), 'rsc_error')
   assert.equal(cls(`${ROOT}1:{"formErrors":["bad"]}\n`), 'rsc_error')
   assert.equal(cls(`${ROOT}1:{"data":{"id":"p_1"},"validationErrors":{}}\n`), 'success')
+})
+
+test('flight: void / silent `return null` Server Action successes stay ok but are never substantive', () => {
+  const actionReq = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/settings',
+    headers: ACTION_HDRS,
+    body: [],
+  })
+  assert.equal(actionReq.transport, 'next-action')
+  const decode = (body: string) =>
+    decodeProtocolResponse(actionReq, { status: 200, headers: FLIGHT_HDRS, body })
+  const silent = [
+    '0:["$@1",["dev",null]]\n1:"$undefined"\n',
+    `${ROOT}1:null\n`,
+    `${ROOT}1:"$@2"\n2:null\n`,
+    `${ROOT}1:"$@2"\n2:"$undefined"\n`,
+    `${ROOT}1:[]\n`,
+    `${ROOT}1:{}\n`,
+    `${ROOT}1:{"data":null}\n`,
+  ]
+  for (const body of silent) {
+    assert.equal(cls(body), 'success', body)
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, false, body)
+  }
+  // Clean twins: decoded payloads with real field values remain substantive.
+  for (const body of [
+    `${ROOT}1:{"id":"p_1","email":"a@b.test"}\n`,
+    `${ROOT}1:"$@2"\n2:{"plan":"enterprise"}\n`,
+    `${ROOT}1:{"ok":true}\n`,
+    `${ROOT}1:"saved"\n`,
+  ]) {
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, true, body)
+  }
+})
+
+test('flight: dangling row refs / unresolved sentinels are never substantive Server Action data', () => {
+  const actionReq = decodeProtocolRequest({
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/settings',
+    headers: ACTION_HDRS,
+    body: [],
+  })
+  const decode = (body: string) =>
+    decodeProtocolResponse(actionReq, { status: 200, headers: FLIGHT_HDRS, body })
+  const dangling = [
+    '0:{"a":"$@1"}\n1:"$@2"\n',
+    `${ROOT}1:{"x":"$@7"}\n`,
+    `${ROOT}1:{"name":"alice","x":"$@7"}\n`,
+    `${ROOT}1:["$7"]\n`,
+    `${ROOT}1:"$Q2"\n`,
+    `${ROOT}1:"$W2"\n`,
+    `${ROOT}1:"$K2"\n`,
+    `${ROOT}1:"$F2"\n`,
+    `${ROOT}1:"$L2"\n`,
+    `${ROOT}1:"$Tsome-temp-ref"\n`,
+    `${ROOT}1:{"k":"$Kform"}\n`,
+    `${ROOT}1:"$Sreact.suspense"\n`,
+  ]
+  for (const body of dangling) {
+    assert.equal(cls(body), 'success', body)
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, false, body)
+  }
+  assert.equal(decode(`${ROOT}1:{"name":"alice","x":"$@7"}\n`).dataPayload, undefined)
+  // R3-05 review: the shared extractor (composite stub detection, kernel oracles) keeps unresolved tokens raw, so a
+  // GET Flight readback whose root is a dangling ref still reads as a bare token stub, never an undefined payload.
+  assert.equal(extract(`${ROOT}1:"$@9"\n`), '$@9')
+  assert.deepEqual(extract(`${ROOT}1:{"name":"alice","x":"$@7"}\n`), { name: 'alice', x: '$@7' })
+  assert.equal(extract(`${ROOT}1:"$Sreact.suspense"\n`), '$Sreact.suspense')
+  // Clean twins: resolvable typed refs, escaped `$$`, and Flight data scalars stay substantive.
+  for (const body of [
+    `${ROOT}1:"$Q2"\n2:[["k","v"]]\n`,
+    `${ROOT}1:{"x":"$@2"}\n2:{"plan":"enterprise"}\n`,
+    `${ROOT}1:"$$100"\n`,
+    `${ROOT}1:{"at":"$D2026-12-05T00:00:00.000Z"}\n`,
+    `${ROOT}1:{"n":"$n42"}\n`,
+  ]) {
+    const d = decode(body)
+    assert.equal(d.outcome, 'ok', body)
+    assert.equal(d.hasSubstantiveData, true, body)
+  }
+  assert.deepEqual(extract(`${ROOT}1:"$$100"\n`), '$100')
 })
 
 const gql = (body: unknown, extra: Partial<ProtocolRequestInput> = {}): ProtocolRequestInput => ({
