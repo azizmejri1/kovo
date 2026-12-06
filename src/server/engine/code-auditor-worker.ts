@@ -10,7 +10,9 @@
  *
  * No turn cap: the loop ends on `complete()`, an idle stall (`OPTION7_BRANCH_STALL_TURNS` turns without a tool
  * call), the run's shared workload-scaled turn budget, or a driver-surfaced run stop (abort / deadline / USD budget).
- * Every served or failed turn reaches the durable transcript sink.
+ * Every served or failed turn reaches the durable transcript sink. A text-only turn (the live driver's synthetic
+ * `complete` settle) is an idle turn, never a completion: it keeps its durable row, is answered with a nudge back onto
+ * the tools, and only the idle stall ends it. A first `complete()` with zero blueprints and no repo sweep is refused once with a reminder.
  *
  * Two audit tracks run interleaved: Track 1 diffs auth / tenant / role middleware across sibling handlers (AuthZ,
  * BOLA / BFLA, CWE-306) and Track 2 traces user input into SQL / template / outbound-fetch / file / command sinks. The
@@ -177,6 +179,11 @@ const CODE_AUDITOR_RULES =
   'The moment a trace closes, call emit_blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
   'operation, requestShape, proofPath, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
   'highest-risk first; never wait to batch. Call complete() once both tracks are exhausted.\n' +
+  'The entrypoint index and Phase-0 leads are only a starting list, never the whole audit. Always run open-ended ' +
+  'repo_search / grep_source sweeps beyond them: (a) Server Actions, RPC routers, GraphQL resolvers and REST ' +
+  'controllers whose tenant or role guard is missing compared to sibling handlers; (b) non-AuthZ sinks (SQL ' +
+  'interpolation, template / macro eval, outbound URL fetch, file / path). Keep calling tools every turn: a reply ' +
+  'without a tool call is not a completion.\n' +
   `Valid proofPath values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
 
 function renderAuditorSystem(host: CodeAuditorHost): string {
@@ -399,17 +406,45 @@ function serveEmitBlueprint(
   return ok({ enqueued: true, unit: unit.module, emitted: counter.emitted })
 }
 
+interface AuditorLoopState {
+  emitted: number
+  completed: boolean
+  repoSearches: number
+  greps: number
+  prematureCompleteRefused: boolean
+  readonly toolResultBytes: number
+}
+
 async function executeAuditorAction(
   opts: RunCodeAuditorOptions,
   action: SwarmWorkerAction,
-  state: { emitted: number; completed: boolean; readonly toolResultBytes: number },
+  state: AuditorLoopState,
 ): Promise<string> {
   const { host, workerId } = opts
   if (action.tool === EMIT_BLUEPRINT_TOOL.name)
     return serveEmitBlueprint(workerId, host, action, state)
-  if (action.tool === REPO_SEARCH_TOOL.name)
+  if (action.tool === REPO_SEARCH_TOOL.name) {
+    state.repoSearches += 1
     return serveRepoSearch(host.knowledge, action, state.toolResultBytes)
+  }
+  if (action.tool === GREP_SOURCE_TOOL.name) state.greps += 1
   if (action.tool === COMPLETE_TOOL.name) {
+    const unsearched =
+      state.emitted === 0 && state.repoSearches === 0 && state.greps < AUDITOR_SWEEP_FLOOR_GREPS
+    if (unsearched && !state.prematureCompleteRefused) {
+      state.prematureCompleteRefused = true
+      host.onEvent('swarm.code_auditor.premature_complete_refused', {
+        workerId,
+        repoSearches: state.repoSearches,
+        greps: state.greps,
+      })
+      return fail(
+        'PREMATURE_COMPLETE',
+        'zero blueprints and no repo sweep yet: run repo_search / grep_source across routers, controllers, ' +
+          'resolvers and Server Actions (missing tenant / role guards vs siblings) and across SQL / template / ' +
+          'outbound-fetch / file sinks before calling complete() again',
+      )
+    }
     state.completed = true
     return ok({ completed: true, blueprintsEmitted: state.emitted })
   }
@@ -425,6 +460,33 @@ async function executeAuditorAction(
     if (host.isRunStop(err)) throw err
     return fail('TOOL_FAILED', swarmErrorText(err))
   }
+}
+
+/** Host nudge after a text-only (zero tool call) turn. */
+const IDLE_TURN_NUDGE =
+  'Continue your audit using read_source, grep_source, repo_search, or emit_blueprint; call complete() only after ' +
+  'finishing both AuthZ and non-AuthZ sink sweeps.'
+
+/**
+ * grep_source sweeps below which a zero-blueprint, zero-repo_search `complete()` counts as "never searched the repo"
+ * (one sweep per Track 1 handler family plus the Track 2 sink families named in the rules).
+ */
+const AUDITOR_SWEEP_FLOOR_GREPS = 5
+
+/**
+ * The live driver maps a text-only assistant turn to a synthetic `complete` (no provider call id, `summary` only).
+ * Model-issued tool calls always carry a provider call id, so this never swallows a real `complete()`.
+ */
+function isSyntheticSettle(actions: readonly SwarmWorkerAction[]): boolean {
+  if (actions.length !== 1) return false
+  const { tool, callId, ...args } = actions[0]!
+  const keys = Object.keys(args).filter(k => args[k] !== undefined)
+  return (
+    tool === COMPLETE_TOOL.name &&
+    callId === undefined &&
+    keys.length === 1 &&
+    typeof args.summary === 'string'
+  )
 }
 
 const isContextOverflow = (err: unknown): boolean =>
@@ -448,14 +510,18 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
       .filter(Boolean)
       .join('\n'),
   }
-  const state = {
+  const state: AuditorLoopState = {
     emitted: 0,
     completed: false,
+    repoSearches: 0,
+    greps: 0,
+    prematureCompleteRefused: false,
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
     idle = 0,
-    callSeq = 0
+    callSeq = 0,
+    nudge: string | null = null
   const summary = (
     stopReason: SwarmWorkerStopReason,
     terminationReason?: TurnTerminationReason,
@@ -486,7 +552,13 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     if (host.turnBudgetExhausted()) return summary('turn_budget')
     const live: ContextMessage = {
       role: 'user',
-      content: `Audit turn ${turn}: ${state.emitted} blueprint(s) streamed.\n${host.blackboard.renderDigest()}`,
+      content: [
+        `Audit turn ${turn}: ${state.emitted} blueprint(s) streamed.`,
+        nudge,
+        host.blackboard.renderDigest(),
+      ]
+        .filter(Boolean)
+        .join('\n'),
     }
     let res: SwarmWorkerTurnResult | undefined
     while (res === undefined) {
@@ -511,9 +583,23 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     opts.onDriverOutcome({ ok: true })
     turnsUsed += 1
     const entries: Option7TurnEntry[] = []
+    // A text-only turn keeps its durable row (turnsUsed => durable transcript) but is answered with the nudge.
+    const textOnly = isSyntheticSettle(res.actions)
+    const actions = textOnly ? [] : res.actions
+    if (textOnly) {
+      const { tool, callId: _c, ...args } = res.actions[0]!
+      entries.push(
+        toTurnEntry(
+          `${workerId}_${++callSeq}`,
+          tool,
+          args,
+          fail('TEXT_ONLY_TURN', IDLE_TURN_NUDGE),
+        ),
+      )
+    }
     let unwound: { readonly err: unknown } | null = null
     try {
-      for (const action of res.actions) {
+      for (const action of actions) {
         if (host.signal.aborted) throw new Error('Run aborted.')
         const { tool, callId, ...args } = action
         const result = await executeAuditorAction(opts, action, state)
@@ -523,8 +609,8 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
       unwound = { err }
       throw err
     } finally {
-      for (let k = entries.length; unwound && k < res.actions.length; k += 1) {
-        const action = res.actions[k]!
+      for (let k = entries.length - (textOnly ? 1 : 0); unwound && k < actions.length; k += 1) {
+        const action = actions[k]!
         entries.push(
           unwoundCallEntry(action.callId ?? `${workerId}_${++callSeq}`, action, unwound.err),
         )
@@ -533,7 +619,9 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     }
     compactor.push(turn, res.text, entries)
     if (state.completed) return summary('complete')
-    idle = entries.length === 0 ? idle + 1 : 0
+    idle = textOnly || entries.length === 0 ? idle + 1 : 0
     if (idle >= OPTION7_BRANCH_STALL_TURNS) return summary('stalled')
+    nudge = idle > 0 ? IDLE_TURN_NUDGE : null
+    if (idle > 0) host.onEvent('swarm.code_auditor.idle_nudge', { workerId, turn, idle })
   }
 }
