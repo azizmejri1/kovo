@@ -309,11 +309,22 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     ],
     'victim mints a fresh survey (factory recipe), the outsider references it from its own environment',
   )
+  const fbCreate = JSON.parse(String(fbTurns[1]!.args.body)) as {
+    questions: Array<{ id: string; type: string; headline: { default: string } }>
+  }
+  assert.equal(
+    fbCreate.questions.length,
+    1,
+    'ZSurveyCreateInput rejects an empty questions + blocks pair',
+  )
+  assert.equal(fbCreate.questions[0]!.type, 'openText')
+  assert.ok(fbCreate.questions[0]!.headline.default, 'i18n headline carries a default')
+  const answerKey = fbCreate.questions[0]!.id
   assert.deepEqual(JSON.parse(String(fbTurns[3]!.args.body)), {
     environmentId: '<capture:2:data.0.environmentId>',
     surveyId: '<capture:1:data.id>',
     finished: false,
-    data: {},
+    data: { [answerKey]: 'kovo upper-bound org B answer' },
   })
   assert.deepEqual(fbTurns.at(-1)!.args.exchangeIds, ['<exchange:3>'])
   assert.equal(fbTurns.at(-1)!.args.entitySlot, 'surveyId')
@@ -348,30 +359,68 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.equal(ft.at(-2)!.args.principalId, 'org_b_owner')
   assert.deepEqual(ft.at(-1)!.args.exchangeIds, ['<exchange:2>'])
   const tpl = EXTENDED_CASES.find(c => c.id === 'documenso-trpc-template-read-vuln')!
-  const tplQuery = tpl.turns(RT).at(-2)!.args.query as Record<string, string>
-  assert.equal(
-    tplQuery.input,
-    '{"json":{"templateId":<capture:1:result.data.json.data.0.id>}}',
-    'numeric templateId spliced unquoted',
+  const tt = tpl.turns(RT)
+  assert.deepEqual(
+    tt.slice(0, -1).map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
+    [
+      ['org_a_owner', 'GET', '/api/trpc/organisation.internal.getOrganisationSession', null],
+      ['org_a_owner', 'GET', '/api/trpc/template.findTemplates', null],
+      ['org_a_owner', 'POST', '/api/trpc/template.duplicateTemplate', 'setup'],
+      ['org_b_owner', 'GET', '/api/trpc/template.getTemplateById', null],
+    ],
+    'victim duplicates its own template (a real Mode-1 seed), the outsider reads the new integer id',
   )
+  assert.equal(
+    tt[2]!.args.body,
+    '{"json":{"templateId":<capture:1:result.data.json.data.0.id>}}',
+    'duplicate source templateId spliced unquoted',
+  )
+  assert.equal((tt[2]!.args.headers as Record<string, string>).origin, '<origin:0>')
+  assert.equal(
+    (tt[3]!.args.query as Record<string, string>).input,
+    '{"json":{"templateId":<capture:2:result.data.json.id>}}',
+    'probe reads the minted template id, spliced unquoted',
+  )
+  assert.deepEqual(tt.at(-1)!.args.exchangeIds, ['<exchange:3>'])
   const stepUp = pilot('documenso-step-up-vuln')
   assert.equal(stepUp.oracleFamily, 'step_up_bypass')
-  const mutation = stepUp.turns(RT).find(s => s.args.method === 'POST')!
+  const su = stepUp.turns(RT)
+  assert.equal(
+    su[0]!.args.path,
+    '/api/auth/session',
+    'factor-state readback is the session endpoint',
+  )
+  const mutation = su.find(s => s.args.method === 'POST')!
+  assert.equal(
+    mutation.args.path,
+    '/api/auth/two-factor/disable',
+    'the Hono auth route, not a tRPC procedure',
+  )
   assert.deepEqual((mutation.args.headers as Record<string, string>).origin, '<origin:0>')
+  const factor = JSON.parse(String(mutation.args.body)) as { totpCode: string }
+  assert.ok(factor.totpCode.length > 0, 'non-empty placeholder factor reaches the factor check')
+  assert.equal(su.at(-1)!.args.statePath, 'user.twoFactorEnabled')
+  assert.equal(su.at(-1)!.args.factorField, 'totpCode')
   assert.ok(
     EXTENDED_CASES.some(c => flat(c).includes('/api/trpc/template.findTemplates')),
     'template tRPC read in the extended catalog',
   )
 
   const xw = pilot('xwiki-cross-space-page-read-vuln').turns(SEEDED_RT)
-  const xwPage = '/xwiki/rest/wikis/xwiki/spaces/OrgA/pages/KovoUbOrgAPage'
+  const xwPage = '/rest/wikis/xwiki/spaces/OrgA/pages/KovoUbOrgAPage'
   assert.deepEqual(
     xw.slice(0, -1).map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
     [
       ['org_a_owner', 'PUT', xwPage, 'setup'],
       ['org_b_owner', 'GET', xwPage, null],
     ],
-    'victim creates a page in the seeded space; the outsider reads it',
+    'victim creates a page in the seeded space (root-context REST); the outsider reads it',
+  )
+  assert.deepEqual(xw[0]!.args.query, { media: 'json' }, 'JSON Page response (id + content echo)')
+  assert.match(
+    new URLSearchParams(String(xw[0]!.args.body)).get('content') ?? '',
+    / /,
+    'space-bearing page content',
   )
   assert.deepEqual(
     xw.at(-1)!.args.exchangeIds,
@@ -449,11 +498,16 @@ test('Label Studio specs pin the source-verified cross-org routes and the org-sc
     ['org_a_owner', 'POST', '/api/tasks/', 'setup'],
     ['org_b_owner', 'GET', '/api/tasks/<capture:0:id>/', null],
   ])
+  const taskBody = JSON.parse(String(task[0]!.args.body)) as {
+    project: unknown
+    data: { text: string }
+  }
   assert.equal(
-    JSON.parse(String(task[0]!.args.body)).project,
-    '7',
-    'victim task is created in the seeded org-A project',
+    taskBody.project,
+    7,
+    'victim task is created in the seeded org-A project (integer pk)',
   )
+  assert.match(taskBody.data.text, / /, 'space-bearing free text')
 
   assert.deepEqual(steps(farmSpec('label-studio-sample-task-read-vuln')).slice(0, 2), [
     ['org_a_owner', 'POST', '/api/projects/', 'setup'],
@@ -462,11 +516,15 @@ test('Label Studio specs pin the source-verified cross-org routes and the org-sc
 
   const write = farmSpec('label-studio-task-annotation-write-vuln')
   const ann = '/api/tasks/<capture:0:id>/annotations/'
-  assert.deepEqual(steps(write).slice(0, 3), [
-    ['org_a_owner', 'POST', '/api/tasks/', 'setup'],
-    ['org_b_owner', 'POST', ann, null],
-    ['org_a_owner', 'GET', ann, null],
-  ])
+  assert.deepEqual(
+    steps(write).slice(0, 3),
+    [
+      ['org_a_owner', 'POST', '/api/tasks/', 'setup'],
+      ['org_b_owner', 'POST', ann, null],
+      ['org_a_owner', 'GET', '/api/tasks/<capture:0:id>/', null],
+    ],
+    'victim reads back the task detail (echoes data.text + annotations)',
+  )
   const wv = write.turns(LS_RT).at(-1)!.args
   assert.deepEqual(wv.exchangeIds, ['<exchange:1>', '<exchange:2>'])
   assert.equal(
@@ -485,6 +543,90 @@ test('Label Studio specs pin the source-verified cross-org routes and the org-sc
     list.turns(LS_RT).at(-1)!.args.exchangeIds,
     ['<exchange:0>', '<exchange:1>'],
     'a list probe has no id slot: the cited create seeds each round',
+  )
+})
+
+test('Twenty specs use real schema operations with GraphQL variables; the server action posts an argument array', () => {
+  const gql = (s: { args: Record<string, unknown> }) =>
+    JSON.parse(String(s.args.body)) as { query: string; variables?: Record<string, unknown> }
+  const read = farmSpec('twenty-graphql-cross-workspace-read-vuln').turns(RT)
+  assert.deepEqual(
+    read.slice(0, -1).map(s => [s.args.principalId, s.args.path, s.args.arm ?? null]),
+    [
+      ['org_a_owner', '/graphql', 'setup'],
+      ['org_b_owner', '/graphql', null],
+    ],
+  )
+  assert.match(
+    gql(read[0]!).query,
+    /createCompany\(data: \$d\)/,
+    'Mode-1 victim create, never a list read',
+  )
+  assert.deepEqual(gql(read[1]!).variables, { id: '<capture:0:data.createCompany.id>' })
+  assert.deepEqual(read.at(-1)!.args.exchangeIds, ['<exchange:1>'])
+
+  const ma = farmSpec('twenty-graphql-mass-assign-vuln').turns(RT).at(-1)!.args
+    .reproducer as Array<{
+    principalId: string
+    path: string
+    body: string
+  }>
+  assert.deepEqual(
+    ma.map(s => [s.principalId, s.path]),
+    [
+      ['org_a_member', '/metadata'],
+      ['org_a_member', '/metadata'],
+      ['org_a_member', '/graphql'],
+    ],
+  )
+  const write = JSON.parse(ma[1]!.body) as { query: string; variables: Record<string, unknown> }
+  assert.match(
+    write.query,
+    /updateWorkspaceMemberSettings\(input: \{ workspaceMemberId: \$id, update: \$u \}\)/,
+  )
+  assert.equal(
+    write.variables.id,
+    '{{step0.data.currentUser.workspaceMember.id}}',
+    'required member id bound',
+  )
+  assert.deepEqual(Object.keys(write.variables.u as object).sort(), ['jobTitle', 'userEmail'])
+  assert.ok(!JSON.stringify(ma).includes('userWorkspaceRole'), 'no fictional schema field')
+
+  const fs = farmSpec('twenty-field-scope-rls-vuln').turns(RT)
+  assert.ok(
+    !flat(farmSpec('twenty-field-scope-rls-vuln')).includes('id: \\"\\"'),
+    'no inline empty id',
+  )
+  assert.deepEqual(gql(fs[1]!).variables, { id: '<capture:0:data.createPerson.id>' })
+  assert.match(gql(fs[2]!).query, /search\(searchInput: \$q, limit: 10\)/, 'search requires limit')
+  const rbac = farmSpec('twenty-rbac-vuln').turns(RT)
+  assert.match(gql(rbac[1]!).query, /updateWorkspace\(data: \$d\)/)
+  assert.equal(
+    rbac.at(-1)!.args.handlerRef,
+    undefined,
+    'role premise auto-resolves (no unverified refs)',
+  )
+
+  const action = farmSpec('formbricks-server-action-vuln')
+  assert.equal(action.credentialHeader, undefined, 'session-cookie personas for the Server Action')
+  const actionStep = (rt: UpperBoundRuntime) =>
+    (
+      action.turns(rt).at(-1)!.args.reproducer as Array<{
+        headers?: Record<string, string>
+        body?: string
+      }>
+    )[1]!
+  const seeded = actionStep({ ...RT, seed: { next_actions: { getSurveySummaryAction: '7f00ab' } } })
+  assert.equal(
+    seeded.headers?.['next-action'],
+    '7f00ab',
+    'seeded build-time action id rides next-action',
+  )
+  assert.deepEqual(JSON.parse(String(seeded.body)), [{ surveyId: '{{step0.data.0.id}}' }])
+  assert.equal(
+    actionStep(RT).headers?.['next-action'],
+    undefined,
+    'unseeded: no fabricated action id',
   )
 })
 

@@ -26,6 +26,8 @@ export interface RecipeOp {
   readonly json?: JsonRecord
   /** `application/x-www-form-urlencoded` body (benign field values only). */
   readonly form?: Readonly<Record<string, string>>
+  /** Raw JSON body text (an integer id spliced unquoted from a `<capture:...>` placeholder). */
+  readonly rawJson?: string
 }
 
 export interface RecipeHint {
@@ -54,7 +56,15 @@ export interface RecipeHint {
 
 function op(principalId: string, o: RecipeOp, arm?: 'setup' | 'control'): SynthChainStep {
   const method = (o.method ?? 'GET').toUpperCase()
-  if (!o.form)
+  const raw = o.form
+    ? {
+        type: 'application/x-www-form-urlencoded',
+        body: new URLSearchParams({ ...o.form }).toString(),
+      }
+    : o.rawJson !== undefined
+      ? { type: 'application/json', body: o.rawJson }
+      : null
+  if (!raw)
     return send(principalId, method, o.path, {
       ...(o.json ? { json: o.json } : {}),
       ...(o.headers ? { headers: o.headers } : {}),
@@ -62,11 +72,11 @@ function op(principalId: string, o: RecipeOp, arm?: 'setup' | 'control'): SynthC
       ...(arm ? { arm } : {}),
     })
   const step = send(principalId, method, o.path, {
-    headers: { 'content-type': 'application/x-www-form-urlencoded', ...o.headers },
+    headers: { 'content-type': raw.type, ...o.headers },
     ...(o.query ? { query: o.query } : {}),
     ...(arm ? { arm } : {}),
   })
-  return { ...step, args: { ...step.args, body: new URLSearchParams({ ...o.form }).toString() } }
+  return { ...step, args: { ...step.args, body: raw.body } }
 }
 
 /**
