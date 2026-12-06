@@ -26,7 +26,7 @@ import { createKvPrefixGuard, decodeAssistantTurn, type KvPrefixTelemetry } from
 import { createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { ContextTurnUsage } from './context-compactor.ts'
-import { attachAssistantOutput } from './live-transcript-writer.ts'
+import { attachAssistantOutput, markTextOnlySettle } from './live-transcript-writer.ts'
 import { estimatePromptTokens } from './prompt-budget.ts'
 import { attachTurnUsage } from './swarm-worker.ts'
 import { createHash } from 'node:crypto'
@@ -311,7 +311,8 @@ export function extractActionsFromContent(
   }
   const text = clip('text', textParts.join('\n'), ASSISTANT_TURN_TEXT_MAX_CHARS)
   const thinking = thinkingParts.length > 0 ? clip('thinking', thinkingParts.join('\n'), ASSISTANT_TURN_THINKING_MAX_CHARS) : undefined
-  const out = actions.length > 0 ? actions : [{ tool: 'complete', summary: text || 'investigator settled' } as InvestigatorAction]
+  const settle = { tool: 'complete', summary: text || 'investigator settled' } as InvestigatorAction
+  const out = actions.length > 0 ? actions : [markTextOnlySettle(settle)]
   return attachAssistantOutput(out, { ...(thinking ? { thinking } : {}), ...(text ? { text } : {}) })
 }
 

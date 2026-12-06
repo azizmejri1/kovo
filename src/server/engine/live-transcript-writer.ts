@@ -54,6 +54,19 @@ export function attachAssistantOutput<T extends readonly object[]>(actions: T, o
 
 export const assistantOutputOf = (actions: readonly object[]): Option7AssistantOutput | undefined => ASSISTANT_OUTPUTS.get(actions)
 
+const TEXT_ONLY_SETTLES = new WeakSet<object>()
+
+/**
+ * Driver -> consumer brand for the synthetic `complete` a turn driver substitutes for a zero-tool-call assistant turn.
+ * Consumers detect text-only turns by this brand, never by action shape (scripted drivers issue call-id-less completes).
+ */
+export function markTextOnlySettle<T extends object>(action: T): T {
+  TEXT_ONLY_SETTLES.add(action)
+  return action
+}
+
+export const isTextOnlySettle = (action: object): boolean => TEXT_ONLY_SETTLES.has(action)
+
 /** Host-handled turn owners whose drivers are recorded outside the engine branch loop. */
 export type HostTurnOwner = 'lead_market' | 'world_seeder'
 
