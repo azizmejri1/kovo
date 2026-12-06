@@ -38,6 +38,7 @@ import { ensureKovoTmpEnv, resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_TIMEOUT_SEC as OPUS_TIMEOUT_SEC, appendQueue, changedProdFiles } from './opus-diff-review.mjs'
+import { BUILD_SHA_STAMP, UI_BUILD_INPUT_RE_SRC } from './sync-remote-main.mjs'
 import { loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -130,12 +131,47 @@ function runLogged(cmd, args, { cwd, env, logPath }) {
   })
 }
 
-function pickPoolHost(repo) {
+const UI_BUILD_INPUT_RE = new RegExp(UI_BUILD_INPUT_RE_SRC)
+
+/**
+ * BH16-03: may the main checkout's build/ be shared with a gate worktree for base..tip? Only when its
+ * `.kovo-build-sha` stamp is exactly `baseSha` AND base..tip touches no UI/SSR build input (mirrors
+ * merge-stream.sh prepare_build + pool-scheduler remote-gate). Otherwise worker-gate.sh prebuilds fresh.
+ */
+export function buildReusable(repo, baseSha, tipSha) {
+  if (!existsSync(join(repo, 'build'))) return { ok: false, reason: 'no build/' }
+  let stamp = ''
+  try { stamp = readFileSync(join(repo, BUILD_SHA_STAMP), 'utf8').split('\n')[0].trim() } catch { /* unstamped */ }
+  if (!/^[0-9a-f]{40}$/.test(stamp)) return { ok: false, reason: `${BUILD_SHA_STAMP} missing` }
+  if (stamp !== baseSha) return { ok: false, reason: `${BUILD_SHA_STAMP} ${short(stamp)} != base ${short(baseSha)}` }
+  const diff = git(repo, ['diff', '--name-only', '--no-renames', baseSha, tipSha], { allowFail: true })
+  if (!diff.ok) return { ok: false, reason: 'base..tip diff failed' }
+  const hit = diff.out.split('\n').find((f) => f && UI_BUILD_INPUT_RE.test(f))
+  return hit ? { ok: false, reason: `UI/SSR build input changed (${hit})` } : { ok: true, reason: '' }
+}
+
+/**
+ * Pick a merge-gate pool node. Returns `{ host, leaseId }`: `host` is '' unless a remote node was placed;
+ * `leaseId` is the placement lease pool-scheduler recorded (the caller MUST releasePoolLease it).
+ */
+export function pickPoolHost(repo, run = spawnSync) {
   const sched = join(SCRIPT_DIR, 'pool-scheduler.mjs')
-  if (!existsSync(sched)) return ''
+  if (!existsSync(sched)) return { host: '', leaseId: '' }
   const argv = [sched, 'pick', '--job', 'merge-gate', '--json']
-  const r = spawnSync(process.execPath, argv, { cwd: repo, env: ensureKovoTmpEnv(), encoding: 'utf8', timeout: 20_000 })
-  try { const d = JSON.parse(r.stdout || ''); return d?.action === 'place' && d.local === false && typeof d.host === 'string' ? d.host : '' } catch { return '' }
+  const r = run(process.execPath, argv, { cwd: repo, env: ensureKovoTmpEnv(), encoding: 'utf8', timeout: 20_000 })
+  let d = null
+  try { d = JSON.parse(String(r?.stdout || '').trim().split('\n').pop() || '') } catch { return { host: '', leaseId: '' } }
+  const leaseId = typeof d?.leaseId === 'string' ? d.leaseId : ''
+  const host = d?.action === 'place' && d.local === false && typeof d.host === 'string' ? d.host : ''
+  return { host, leaseId }
+}
+
+/** Release a pool-scheduler placement lease (best-effort: a failed release only warns; leases also expire). */
+export function releasePoolLease(repo, leaseId, run = spawnSync) {
+  if (!leaseId) return
+  const argv = [join(SCRIPT_DIR, 'pool-scheduler.mjs'), 'release', '--lease-id', leaseId, '--json']
+  const r = run(process.execPath, argv, { cwd: repo, env: ensureKovoTmpEnv(), encoding: 'utf8', timeout: 20_000 })
+  if (r?.status !== 0) process.stderr.write(`merge-batch: warning: pool lease ${leaseId} release exited ${r?.status}\n`)
 }
 
 /**
@@ -178,8 +214,13 @@ export async function defaultBisectHosts() {
   }
 }
 
-/** Default gate: remote via pool-scheduler remote-gate (exit 75 => unreachable), else local worktree gate. */
-function makeDefaultGate(opts) {
+/**
+ * Default gate: remote via pool-scheduler remote-gate (exit 75 => unreachable), else local worktree gate.
+ * io (tests): { spawnSync, runLogged } replace the pool-scheduler pick/release and gate process runners.
+ */
+export function makeDefaultGate(opts, io = {}) {
+  const runSync = io.spawnSync || spawnSync
+  const runGate = io.runLogged || runLogged
   const customCmd = process.env.KOVO_MERGE_BATCH_GATE_CMD || ''
   const gateCmd = customCmd || DEFAULT_GATE_CMD
   const remoteHost = process.env.KOVO_MERGE_BATCH_REMOTE_HOST || 'kovo-worker-1'
@@ -189,8 +230,16 @@ function makeDefaultGate(opts) {
     rmSync(wt, { recursive: true, force: true })
     try {
       git(opts.repo, ['worktree', 'add', '--quiet', '--detach', wt, tipSha])
-      for (const rel of ['node_modules', 'worker/node_modules', 'build']) linkInto(opts.repo, wt, rel)
-      const rc = await runLogged('bash', ['-c', gateCmd], { cwd: wt, logPath, env: { KOVO_CONTRACT_BASE: baseSha, KOVO_GATE_BASE_REF: baseSha, KOVO_MERGE_STREAM_BASE: opts.base, KOVO_MERGE_BATCH_TIP: tipSha } })
+      for (const rel of ['node_modules', 'worker/node_modules']) linkInto(opts.repo, wt, rel)
+      const reuse = buildReusable(opts.repo, baseSha, tipSha)
+      if (reuse.ok) linkInto(opts.repo, wt, 'build')
+      else if (existsSync(join(opts.repo, 'build'))) {
+        process.stderr.write(`merge-batch: not sharing build/ with the gate worktree (${reuse.reason}); gate prebuilds fresh\n`)
+      }
+      const env = {
+        KOVO_CONTRACT_BASE: baseSha, KOVO_GATE_BASE_REF: baseSha, KOVO_MERGE_STREAM_BASE: opts.base, KOVO_MERGE_BATCH_TIP: tipSha,
+      }
+      const rc = await runGate('bash', ['-c', gateCmd], { cwd: wt, logPath, env })
       return { ok: rc === 0, host: 'local', rc }
     } finally {
       git(opts.repo, ['worktree', 'remove', '--force', wt], { allowFail: true })
@@ -202,18 +251,29 @@ function makeDefaultGate(opts) {
     const logPath = join(logDir, `${slug(label)}-${Date.now()}.log`)
     const mode = customCmd ? 'off' : opts.remoteGate
     let host = ''
+    let leaseId = ''
     if (mode !== 'off' && pinned && pinned !== 'local') host = pinned // bisect placement (top-2 pool nodes)
     else if (mode !== 'off' && pinned === 'local' && mode !== 'force') host = ''
     else if (mode !== 'off' && (hint === 'remote' || mode === 'force')) host = remoteHost
-    else if (mode !== 'off' && hint === 'any') host = pickPoolHost(opts.repo) || (mode === 'force' ? remoteHost : '')
-    if (host) {
-      const args = [join(SCRIPT_DIR, 'pool-scheduler.mjs'), 'remote-gate', '--host', host, '--repo', opts.repo, '--sha', tipSha, '--base-sha', baseSha, '--base-ref', opts.base, '--gate-cmd', gateCmd]
-      if (LABEL_RE.test(label)) args.push('--branch', label)
-      const rc = await runLogged(process.execPath, args, { cwd: opts.repo, logPath, env: {} })
-      if (rc !== REMOTE_UNREACHABLE) return { ok: rc === 0, host, rc, logPath }
-      if (mode === 'force') return { ok: false, unavailable: true, host, rc, logPath }
+    else if (mode !== 'off' && hint === 'any') {
+      const pick = pickPoolHost(opts.repo, runSync)
+      leaseId = pick.leaseId
+      host = pick.host || (mode === 'force' ? remoteHost : '')
     }
-    return { ...(await local({ baseSha, tipSha, logPath })), logPath }
+    // The placement lease covers the whole gate (remote, or local fallback) and is always released.
+    try {
+      if (host) {
+        const args = [join(SCRIPT_DIR, 'pool-scheduler.mjs'), 'remote-gate', '--host', host, '--repo', opts.repo, '--sha', tipSha,
+          '--base-sha', baseSha, '--base-ref', opts.base, '--gate-cmd', gateCmd]
+        if (LABEL_RE.test(label)) args.push('--branch', label)
+        const rc = await runGate(process.execPath, args, { cwd: opts.repo, logPath, env: {} })
+        if (rc !== REMOTE_UNREACHABLE) return { ok: rc === 0, host, rc, logPath }
+        if (mode === 'force') return { ok: false, unavailable: true, host, rc, logPath }
+      }
+      return { ...(await local({ baseSha, tipSha, logPath })), logPath }
+    } finally {
+      releasePoolLease(opts.repo, leaseId, runSync)
+    }
   }
 }
 
@@ -268,7 +328,8 @@ export function blameBranches(repo, baseSha, group, blocking) {
 }
 
 const REF_UPDATE_SH = `set -u
-base_ref="$1"; old="$2"; new="$3"; label="$4"
+base_ref="$1"; old="$2"; new="$3"; label="$4"; red_lock="\${5:-}"
+if [ -n "$red_lock" ] && [ -e "$red_lock" ]; then echo "BLOCKED_RED_MAIN $red_lock"; exit 5; fi
 cur="$(git rev-parse --verify --quiet "refs/heads/$base_ref^{commit}")" || { echo "FF_FAILED base ref missing"; exit 4; }
 [ "$cur" = "$old" ] || { echo "BASE_MOVED $cur"; exit 3; }
 wt=""; path=""
@@ -281,11 +342,14 @@ if [ -n "$wt" ]; then git -C "$wt" merge --ff-only --quiet "$new" >/dev/null 2>&
 else git update-ref -m "merge-batch: Fast-forward $label" "refs/heads/$base_ref" "$new" "$old" || { echo "FF_FAILED update-ref refused"; exit 4; }; fi
 echo OK`
 
-/** CAS fast-forward of refs/heads/<base> under a short repo-wide flock (.git/kovo-ref-update.lock). */
-export function fastForward(repo, base, oldSha, newSha, label) {
+/**
+ * CAS fast-forward of refs/heads/<base> under a short repo-wide flock (.git/kovo-ref-update.lock).
+ * `redLockFile` (optional): refuse with BLOCKED_RED_MAIN when it exists, checked under that same flock.
+ */
+export function fastForward(repo, base, oldSha, newSha, label, redLockFile = '') {
   const common = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).out
   const lock = join(common, 'kovo-ref-update.lock')
-  const shArgs = ['-c', REF_UPDATE_SH, 'merge-batch-ff', base, oldSha, newSha, label]
+  const shArgs = ['-c', REF_UPDATE_SH, 'merge-batch-ff', base, oldSha, newSha, label, redLockFile]
   const hasFlock = spawnSync('flock', ['--version'], { encoding: 'utf8' }).status === 0
   const r = hasFlock
     ? spawnSync('flock', ['-w', '10', lock, 'bash', ...shArgs], { cwd: repo, encoding: 'utf8' })
@@ -293,6 +357,7 @@ export function fastForward(repo, base, oldSha, newSha, label) {
   const line = (r.stdout || '').trim().split('\n').pop() || (r.stderr || '').trim()
   if (r.status === 0) return { ok: true }
   if (r.status === 3) return { ok: false, status: 'BASE_MOVED', current: line.split(' ')[1] || '' }
+  if (r.status === 5) return { ok: false, status: 'BLOCKED_RED_MAIN', reason: 'main-red.lock appeared before the fast-forward' }
   return { ok: false, status: 'FF_FAILED', reason: line || `ref update exited ${r.status}` }
 }
 
@@ -358,8 +423,15 @@ export async function runMergeBatch(rawOpts, deps = {}) {
 
   // --- Step 1: preflight ------------------------------------------------------------------------
   const lockFile = join(opts.stateDir, 'main-red.lock')
+  const redWhy = () => {
+    try { return readFileSync(lockFile, 'utf8').trim().split('\n')[0].slice(0, 120) } catch { return 'lock vanished' }
+  }
+  const blockRed = (group, ctx) => {
+    const note = `${ctx} (${redWhy()}); ${opts.base} not moved — fix base and re-run with --clear-red-lock`
+    for (const b of group) set(b.name, 'BLOCKED_RED_MAIN', b.sha, note)
+  }
   if (existsSync(lockFile) && !opts.clearRedLock) {
-    const why = readFileSync(lockFile, 'utf8').trim().split('\n')[0].slice(0, 120)
+    const why = redWhy()
     for (const n of branchNames) set(n, 'BLOCKED_RED_MAIN', '', `main is locked red (${why}); fix base and re-run with --clear-red-lock`)
     return summary()
   }
@@ -453,8 +525,13 @@ export async function runMergeBatch(rawOpts, deps = {}) {
       for (const b of res.group) set(b.name, 'WOULD_MERGE', res.tip, `dry-run tip ${short(res.tip)}${opusNote(b)}`)
       return
     }
+    // BH16-02: main may have been locked red (CI failure, ci-auto-heal, --set-red-lock) while this tip
+    // gated. Never land onto red main: re-check right before stamp + fast-forward (and again under the flock).
+    const redLock = opts.clearRedLock ? '' : lockFile
+    if (redLock && existsSync(redLock)) { blockRed(res.group, 'main became locked red while the gate ran'); return }
     stampNote(repo, res.baseSha, res.tip, gateCmd, idEnv)
-    const ff = fastForward(repo, opts.base, res.baseSha, res.tip, `batch [${names}]`)
+    const ff = fastForward(repo, opts.base, res.baseSha, res.tip, `batch [${names}]`, redLock)
+    if (ff.status === 'BLOCKED_RED_MAIN') { blockRed(res.group, 'main became locked red during the fast-forward'); return }
     if (ff.ok) {
       state.base = res.tip
       landings += 1
