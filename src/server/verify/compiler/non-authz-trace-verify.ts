@@ -62,10 +62,15 @@ import {
   type HostOobCollectorCustody,
 } from './oob-custody-trace-assembly.ts'
 import {
+  hostCustodyRequestFromFacts,
+  NonAuthzHostCustodyMissingError,
+} from './non-authz-host-custody.ts'
+import {
   decodeResponseJson,
   extractProtocolInputScope,
   protocolArmOf,
 } from './protocol-input-scope.ts'
+import type { NonAuthzProveSdkMethod } from '../script/plain-reproducer-shim.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
 // kovo-cap: render:investigator-facing rejection preview
@@ -263,7 +268,6 @@ export function buildNonAuthzCustodyFromFactLog(
   runId = 'verify_finding',
 ): NonAuthzCustodyRequest {
   const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
-  const last = facts.at(-1)
   switch (family) {
     case 'query_differential': {
       const [b, t1, f1, t2, f2] = facts
@@ -290,73 +294,13 @@ export function buildNonAuthzCustodyFromFactLog(
         },
       }
     }
-    case 'compute_expr': {
-      const [ctrl, a, b] = facts
-      const empty = {
-        exchangeId: '',
-        seq: Number.NaN,
-        method: 'GET',
-        pathAndQuery: '/',
-        status: 0,
-        responseBody: '',
-      }
-      return {
-        family: 'compute_expr',
-        input: {
-          vulnClass: oracle as 'ssti' | 'cmdi' | 'code_eval',
-          benignControl: { literal: '', exchange: ctrl ? toOutcomeExchange(ctrl) : empty },
-          challengeA: {
-            expr: '',
-            factors: ['', ''] as const,
-            expected: '',
-            exchange: a ? toOutcomeExchange(a) : empty,
-          },
-          challengeB: {
-            expr: '',
-            factors: ['', ''] as const,
-            expected: '',
-            exchange: b ? toOutcomeExchange(b) : empty,
-          },
-        },
-      }
-    }
-    case 'timing_dose': {
-      const mechanism = oracle === 'blind_time_cmdi' ? 'shell_sleep' : 'mysql_sleep'
-      const trials = facts.map(f => ({
-        seq: f.seq,
-        doseSeconds: 0,
-        latencyMs: f.durationMs ?? Number.NaN,
-      }))
-      return { family: 'timing_dose', input: { mechanism, trials } }
-    }
+    case 'compute_expr':
+    case 'timing_dose':
+      return hostCustodyRequestFromFacts(family, oracle, facts, runId)
     case 'oob_custody':
       return assembleOobCustodyFromTrace(oracle, facts, undefined, runId).request
-    case 'browser_exec': {
-      const at = last?.timestampMs ?? Number.NaN
-      return {
-        family: 'browser_exec',
-        input: {
-          vulnClass: oracle as 'xss_stored' | 'xss_reflected' | 'xss_dom',
-          runId,
-          targetOrigin: last?.origin ?? '',
-          sinkNonce: { runId, nonce: '' },
-          probe: {
-            navigationId: last?.exchangeId ?? '',
-            browserContextId: '',
-            persona: last?.actor ?? null,
-            origin: last?.origin ?? '',
-            pathTemplate: pathOnly(last?.pathAndQuery ?? '/'),
-            startedAtMs: at,
-            endedAtMs: at,
-            bindingInstalled: false,
-            bindingInvoked: false,
-            carriesNonce: false,
-            witnesses: [],
-          },
-          cleanTwin: null,
-        },
-      }
-    }
+    case 'browser_exec':
+      return hostCustodyRequestFromFacts(family, oracle, facts, runId)
     case 'protocol_state': {
       if (oracle === 'jwt_oauth') {
         const [valid, invalid, probe] = facts
@@ -559,21 +503,23 @@ function persistNonAuthzConfirmed(
   return { findingId: ref.findingId, created: ref.created }
 }
 
+const proveRef = (m: NonAuthzProveSdkMethod): string => `ctx.prove.${m}`
+
 function nextHintForNonAuthz(oracle: NonAuthzOracleId, outcome: NonAuthzCustodyOutcome): string {
   const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
   const missing = outcome.missingEvidence.length
     ? ` Missing: ${outcome.missingEvidence.join(', ')}.`
     : ''
   if (family === 'query_differential')
-    return `Provide 5 ordered exchangeIds [baseline, true1, false1, true2, false2] (true ≈ baseline != false) or a script using ctx.prove.booleanDiff.${missing}`
+    return `Provide 5 ordered exchangeIds [baseline, true1, false1, true2, false2] (true ≈ baseline != false) or a script using ${proveRef('booleanDiff')}({ control, variant }).${missing}`
   if (family === 'compute_expr')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.injection so the host mints two independent arithmetic challenges + benign control.${missing}`
+    return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('injection')}({ control, probe }) with {{expr}} in the probe so the host mints two independent arithmetic challenges + benign control.${missing}`
   if (family === 'oob_custody')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.oob (host HMAC OOB token + inert control twin).${missing}`
+    return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('oob')}({ inject }) (host HMAC OOB token + inert control twin).${missing}`
   if (family === 'browser_exec')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ctx.browser so the host installs the isolated sink nonce + clean twin.${missing}`
+    return `No host browser-exec custody path exists for ${oracle} yet; keep it as an unconfirmed lead with ctx.browser evidence.${missing}`
   if (family === 'timing_dose')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.timingDiff for interleaved multi-dose trials.${missing}`
+    return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('timingDiff')}({ control, variant }) with {{delayToken}} for interleaved multi-dose trials.${missing}`
   return `Supply all required control and probe arms (or a script reproducer) for ${outcome.oracle}.${missing}`
 }
 
@@ -608,6 +554,20 @@ function jwtTamperNotObserved(code: string): KernelVerdictSettlement {
     nextHint:
       'jwt_oauth needs a probe presenting a forged compact JWT (alg none, stripped/altered signature, or altered ' +
       "claims under the baseline signature); a different persona's genuine credential is not a bypass.",
+    round: null,
+  }
+}
+
+/** The host recorded no verifiable custody for the cited exchanges: a preflight rejection (the kernel never ran). */
+function hostCustodyMissing(err: NonAuthzHostCustodyMissingError): KernelVerdictSettlement {
+  return {
+    verified: false,
+    failureCode: err.failureCode,
+    rejectedBy: 'verify_finding_custody',
+    offendingKey: null,
+    reason: `${err.message} Missing: ${err.missingEvidence.join(', ')}.`,
+    responsePreview: '',
+    nextHint: err.hint,
     round: null,
   }
 }
@@ -719,9 +679,10 @@ export async function verifyNonAuthzFinding(
         const tamper = observeJwtTamper(facts[0], facts[2], genuine)
         if (!tamper.ok) return jwtTamperNotObserved(tamper.code)
       }
-      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId ?? input.factLog.runId)
     }
   } catch (err) {
+    if (err instanceof NonAuthzHostCustodyMissingError) return hostCustodyMissing(err)
     if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
     return {
       verified: false,
