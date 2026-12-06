@@ -74,7 +74,7 @@ import {
   extractProtocolInputScope,
   protocolArmOf,
 } from './protocol-input-scope.ts'
-import { nonAuthzFamilyScriptHint } from './non-authz-script-hints.ts'
+import { nonAuthzFamilyScriptHint, nonAuthzOracleOverrideHint } from './non-authz-script-hints.ts'
 import { resolveReceiptRule } from '../../oracle-spec.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
@@ -542,8 +542,14 @@ function jwtTamperNotObserved(code: string): KernelVerdictSettlement {
   }
 }
 
-/** The host recorded no verifiable custody for the cited exchanges: a preflight rejection (the kernel never ran). */
-function hostCustodyMissing(err: NonAuthzHostCustodyMissingError): KernelVerdictSettlement {
+/**
+ * The host recorded no verifiable custody for the cited exchanges: a preflight rejection (the kernel never ran). An
+ * oracle-specific hint (`sqli_error` -> relabel as `sqli_boolean`) wins over the family's generic custody hint.
+ */
+function hostCustodyMissing(
+  oracle: NonAuthzOracleId,
+  err: NonAuthzHostCustodyMissingError,
+): KernelVerdictSettlement {
   return {
     verified: false,
     failureCode: err.failureCode,
@@ -551,7 +557,7 @@ function hostCustodyMissing(err: NonAuthzHostCustodyMissingError): KernelVerdict
     offendingKey: null,
     reason: `${err.message} Missing: ${err.missingEvidence.join(', ')}.`,
     responsePreview: '',
-    nextHint: err.hint,
+    nextHint: nonAuthzOracleOverrideHint(oracle) ?? err.hint,
     round: null,
   }
 }
@@ -698,7 +704,7 @@ export async function verifyNonAuthzFinding(
       req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, runId, input.factLog)
     }
   } catch (err) {
-    if (err instanceof NonAuthzHostCustodyMissingError) return hostCustodyMissing(err)
+    if (err instanceof NonAuthzHostCustodyMissingError) return hostCustodyMissing(input.oracle, err)
     if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
     return {
       verified: false,

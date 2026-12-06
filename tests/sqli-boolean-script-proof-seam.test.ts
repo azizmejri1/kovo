@@ -311,7 +311,8 @@ describe('sqli_boolean hints never teach an AuthZ helper', () => {
         'booleanBase',
         "method: 'POST'",
         'json:',
-        'title',
+        // sqli_error spends its budget relabelling to sqli_boolean / blind_time_sqli instead.
+        ...(cls === 'sqli_error' ? ['"sqli_boolean"', 'ctx.prove.timingDiff'] : ['title']),
       ])
         assert.ok(hint.includes(h), `${cls}: hint names ${h}`)
       for (const authz of AUTHZ_HELPERS)
