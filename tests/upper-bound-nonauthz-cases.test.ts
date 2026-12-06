@@ -232,6 +232,21 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.match(upload, /"controlPersona":"org_a_owner"/)
   assert.match(upload, /"probePersona":null/)
   assert.match(upload, /"expectControlDenied":false/)
+  // The `/api/files` namespace auth guard is recorded first: a credential-free GET on the session-guarded
+  // envelope-item sub-route (401 on both twins), before the upload isolation settles.
+  const guardAt = upload.indexOf(
+    '"route":"/api/files/envelope/env_1/envelopeItem/item_1","method":"GET"',
+  )
+  assert.ok(guardAt >= 0, 'records the nested GET sub-route guard')
+  assert.ok(
+    guardAt < upload.indexOf('"route":"/api/files/upload-pdf"'),
+    'guard precedes the upload',
+  )
+  assert.equal(
+    [...upload.matchAll(/"probePersona":null/g)].length,
+    2,
+    'both probes are credential-free',
+  )
   // Real multipart PDF bytes (never a toy body), same bytes on the allowed control and the anonymous probe.
   assert.match(upload, /"content-type":"multipart\/form-data; boundary=kovo-ub-cwe306-upload"/)
   assert.match(upload, /name=\\"file\\"; filename=\\"kovo-ub\.pdf\\"/)

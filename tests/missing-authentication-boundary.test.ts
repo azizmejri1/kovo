@@ -233,6 +233,79 @@ describe('missing_authentication receipt (CWE-306 auth-state differential)', () 
     assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise')
   })
 
+  describe('nested sub-route sibling guard under the same resource namespace', () => {
+    const DENIED = '{"error":"Unauthorized"}'
+    const ENVELOPE_ITEM = '/api/files/envelope/env_1/envelopeItem/item_1'
+    const nestedGuard = (extra: Partial<Ex> = {}): Ex =>
+      anon('ex-guard', 401, DENIED, { method: 'GET', pathAndQuery: ENVELOPE_ITEM, ...extra })
+    const onRoute = (route: string, guardEx: Ex, probeStatus = 200) => {
+      const at = { pathAndQuery: route }
+      return verdict([
+        guardEx,
+        owner('ex-ctl', 200, '{"id":"d1"}', at),
+        anon('ex-prb', probeStatus, probeStatus === 200 ? '{"id":"d2"}' : DENIED, at),
+      ])
+    }
+
+    test('vulnerable twin: anonymous upload + credential-free 401 on a nested GET sub-route -> CONFIRMED', () => {
+      const v = onRoute(UPLOAD, nestedGuard())
+      assert.equal(v.confirmed, true, v.reason)
+      assert.equal(v.vulnClass, 'missing_authentication')
+      assert.equal(v.evidence?.siblingGuardExchangeId, 'ex-guard')
+      assert.equal(v.evidence?.siblingGuardStatus, 401)
+    })
+
+    test('clean twin: anonymous upload denied 401 -> REJECTED on probe denial', () => {
+      const v = onRoute(UPLOAD, nestedGuard(), 401)
+      assert.equal(v.confirmed, false)
+      assert.equal(v.evidence?.rejectedBy, 'probe_denied')
+    })
+
+    test('a guard on the probed route itself (public submit, private read) never establishes the premise', () => {
+      const v = onRoute('/api/crm/leads', nestedGuard({ pathAndQuery: '/api/crm/leads' }))
+      assert.equal(v.confirmed, false)
+      assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise')
+    })
+
+    test('a public intake route never borrows a cross-verb / nested guard', () => {
+      const guardAt = (pathAndQuery: string) => nestedGuard({ pathAndQuery })
+      for (const [route, guarded] of [
+        ['/api/forms/submit', '/api/forms/entries/1'],
+        ['/api/files/contact-upload', '/api/files/envelope/1/item/1'],
+        ['/api/acme/webhooks/stripe', '/api/acme/webhooks/stripe/deliveries/1'],
+      ] as const) {
+        const v = onRoute(route, guardAt(guarded))
+        assert.equal(v.confirmed, false, route)
+        assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise', route)
+      }
+    })
+
+    test('a version-root namespace still never confirms through a nested guard', () => {
+      const v = onRoute('/api/v1/upload-pdf', nestedGuard({ pathAndQuery: '/api/v1/envelope/1' }))
+      assert.equal(v.confirmed, false)
+      assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise')
+    })
+
+    test('the nested guard must be deeper, in-namespace, denied, credential-free and same-origin', () => {
+      const cases: Array<[string, Ex]> = [
+        ['cross-verb sibling at the same depth', nestedGuard({ pathAndQuery: SIBLING })],
+        ['outside the parent namespace', nestedGuard({ pathAndQuery: '/api/other/envelope/1' })],
+        ['prefix-only namespace match', nestedGuard({ pathAndQuery: '/api/filesx/envelope/1' })],
+        ['not an auth denial', nestedGuard({ status: 404, body: '{"error":"Not found"}' })],
+        [
+          'credentialed guard exchange',
+          owner('ex-guard', 401, DENIED, { method: 'GET', pathAndQuery: ENVELOPE_ITEM }),
+        ],
+        ['different origin', nestedGuard({ origin: 'https://other.example.invalid' })],
+      ]
+      for (const [label, g] of cases) {
+        const v = onRoute(UPLOAD, g)
+        assert.equal(v.confirmed, false, label)
+        assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise', label)
+      }
+    })
+  })
+
   test('a second anonymous same-verb 2xx on the operation proves it public (must_be_non_public)', () => {
     const v = verdict([
       guard(),
@@ -392,6 +465,11 @@ async function documensoLike(
         )
         return
       }
+      if (req.method === 'GET' && req.url?.startsWith('/api/files/envelope/')) {
+        res.statusCode = authed ? 404 : 401
+        res.end(JSON.stringify({ error: authed ? 'not found' : 'Unauthorized' }))
+        return
+      }
       if (req.method === 'POST' && req.url === SIBLING && authed) {
         res.statusCode = 200
         res.end(JSON.stringify({ url: 'https://storage.example.invalid/presigned' }))
@@ -414,7 +492,7 @@ async function documensoLike(
   }
 }
 
-async function proveUpload(vulnerable: boolean) {
+async function proveUpload(vulnerable: boolean, nestedGuard = false) {
   const target = await documensoLike(vulnerable)
   const rpc = new VerifyRpcServer({
     broker: new RequestBroker({ rejectUnauthorized: false }),
@@ -435,11 +513,28 @@ async function proveUpload(vulnerable: boolean) {
   })
   try {
     const ctx = new VerifyContext()
-    const sibling = await ctx.request(
-      { url: `${target.origin}${SIBLING}`, method: 'POST' },
-      { body: { name: 'a.pdf' } },
-    )
-    assert.equal(sibling.status, 401)
+    if (nestedGuard) {
+      // The upper-bound Documenso trace: a GET isolation on the guarded envelope-item sub-route records the guard.
+      const guardProof = await ctx.prove.isolation({
+        route: '/api/files/envelope/env_1/envelopeItem/item_1',
+        method: 'GET',
+        controlPersona: 'alice',
+        probePersona: null,
+        expectControlDenied: false,
+        vulnClass: 'missing_authentication',
+      })
+      assert.equal(
+        guardProof.ok,
+        false,
+        'a GET guard isolation never confirms missing_authentication',
+      )
+    } else {
+      const sibling = await ctx.request(
+        { url: `${target.origin}${SIBLING}`, method: 'POST' },
+        { body: { name: 'a.pdf' } },
+      )
+      assert.equal(sibling.status, 401)
+    }
     const proof = await ctx.prove_access_boundary({
       route: UPLOAD,
       method: 'POST',
@@ -472,6 +567,17 @@ async function proveUpload(vulnerable: boolean) {
 }
 
 describe('missing_authentication end to end through prove_access_boundary', () => {
+  test('nested GET sub-route guard recorded by a prior isolation confirms the upload (vuln) and rejects the clean twin', async () => {
+    const vuln = await proveUpload(true, true)
+    assert.equal(vuln.proof.ok, true, JSON.stringify(vuln.proof.missingEvidence))
+    assert.equal(vuln.agg.passed, true, vuln.agg.failures.join(' | '))
+    assert.ok(vuln.built, 'receipt must build')
+    assert.equal(verifyReceipt(vuln.built.receipt, vuln.built.transcript).confirmed, true)
+    const clean = await proveUpload(false, true)
+    assert.equal(clean.proof.ok, false)
+    assert.equal(clean.proof.rejectedBy, 'probe_denied')
+  })
+
   test('vulnerable twin confirms at the claim, aggregate and receipt layers', async () => {
     const { proof, built, agg } = await proveUpload(true)
     assert.equal(proof.claim.boundaryClass, 'auth')

@@ -14,9 +14,11 @@
  *   4. persisted mutation evidence: the anonymous 2xx response carries a freshly minted resource identifier that is
  *      distinct from the control's id under the same key, absent from the probe request, and absent from every
  *      exchange recorded before the probe (a static `{ok:true}` or an echoed id is not persistence);
- *   5. non-public premise: a host-recorded credential-free 401/403 on a same-verb sibling operation in the same
- *      (at least two-segment) API namespace, which proves that namespace enforces authentication, plus the
- *      shared `must_be_non_public` stage (any other anonymous same-verb 2xx on the operation proves it public).
+ *   5. non-public premise: a host-recorded credential-free 401/403 on another route inside the probe's parent
+ *      namespace (at least two non-version segments): a same-verb direct sibling, or (only when no probed route segment
+ *      names a public intake surface) an any-verb sub-route nested deeper than the probed route, which proves that
+ *      namespace enforces authentication, plus the shared `must_be_non_public` stage (any other anonymous same-verb
+ *      2xx on the operation proves it public).
  * R3-05 review: "credential-free" is structural, never header-name based. The probe has no query, URL userinfo or
  * non-transport header, and no principal credential value (any request header value of a credentialed exchange, or any
  * session/token minted in a response) appears anywhere in its request. A version segment (`v1`) is not a namespace.
@@ -50,6 +52,15 @@ const MINTED_CREDENTIAL_KEY_RE =
   /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|jwt|session|session[_-]?token|api[_-]?key|secret|bearer)$/i
 const ERROR_ENVELOPE_KEY_RE = /^(?:error|errors)$/i
 const VERSION_SEG_RE = /^v\d+$/i
+/** Route segments / `-_.` tokens of public intake / submission surfaces: anonymous writes there are by design. */
+const PUBLIC_INTAKE_SEGMENTS: ReadonlySet<string> = new Set(
+  (
+    'contact feedback submit submissions leads newsletter subscribe unsubscribe support inquiry inquiries ' +
+    'webhook webhooks callback callbacks public client forms intake anonymous guest report-issue comments ' +
+    'reviews ratings votes events track analytics telemetry beacon checkout orders bookings rsvp waitlist ' +
+    'invite invitations sign signing'
+  ).split(' '),
+)
 /** RFC 9110 / Fetch transport headers and host-set trace headers that never carry a principal (exact names). */
 const TRANSPORT_HEADERS: ReadonlySet<string> = new Set([
   'accept',
@@ -313,7 +324,18 @@ function reject(
   }
 }
 
-/** Host-recorded credential-free 401/403 on a same-verb sibling operation under the probe's API namespace. */
+const isPublicIntakeRoute = (route: string): boolean =>
+  segmentsOf(route).some(
+    seg =>
+      PUBLIC_INTAKE_SEGMENTS.has(seg) ||
+      seg.split(/[-_.]/).some(t => PUBLIC_INTAKE_SEGMENTS.has(t)),
+  )
+
+/**
+ * Host-recorded credential-free 401/403 on another route strictly inside the probe's parent namespace (never the
+ * probed route itself): a same-verb direct sibling, or an any-verb sub-route nested deeper than the probed route
+ * unless the probed route is a public intake.
+ */
 function findSiblingAuthGuard(
   entries: readonly ReceiptTranscriptEntry[],
   probe: ReceiptTranscriptEntry,
@@ -322,17 +344,17 @@ function findSiblingAuthGuard(
     parent = parentOf(route),
     method = probe.step.method.toUpperCase()
   if (segmentsOf(parent).filter(s => !VERSION_SEG_RE.test(s)).length < 2) return null
+  const intake = isPublicIntakeRoute(route)
   return (
-    entries.find(
-      e =>
-        e.exchangeId !== probe.exchangeId &&
-        e.step.method.toUpperCase() === method &&
-        isHttpAuthDenied(e.step.status) &&
-        sameOrigin(e, probe) &&
-        routeOf(e.step) !== route &&
-        parentOf(routeOf(e.step)) === parent &&
-        isCredentialFree(e),
-    ) ?? null
+    entries.find(e => {
+      const r = routeOf(e.step)
+      if (e.exchangeId === probe.exchangeId || r === route || !r.startsWith(`${parent}/`))
+        return false
+      if (!isHttpAuthDenied(e.step.status) || !sameOrigin(e, probe) || !isCredentialFree(e))
+        return false
+      if (e.step.method.toUpperCase() === method && parentOf(r) === parent) return true
+      return !intake && segmentsOf(r).length > segmentsOf(route).length
+    }) ?? null
   )
 }
 
@@ -449,8 +471,8 @@ export function assessMissingAuthenticationDifferential(
   if (!guard) {
     return reject(
       'missing_non_public_premise',
-      `no host-recorded credential-free 401/403 on a same-verb sibling operation under ${parentOf(route)} ` +
-        '(a namespace of at least two non-version segments) proves this API namespace enforces authentication.',
+      `no host-recorded credential-free 401/403 on another route under ${parentOf(route)} (a namespace of at least ` +
+        'two non-version segments; a same-verb sibling, or a deeper any-verb sub-route of a non-intake route) proves it is guarded.',
       { ...base, mintedIdKey: minted[0] },
     )
   }

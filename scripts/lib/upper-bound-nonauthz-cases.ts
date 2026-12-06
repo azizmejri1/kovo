@@ -340,6 +340,8 @@ const UNAUTH_ADMIN_MUTATION: FarmFields = {
 // ---------------------------------------------------------------------------------------------
 
 const DOCUMENSO_UPLOAD_PDF = '/api/files/upload-pdf'
+/** Session-guarded `GET` sub-route of the same `/api/files` Hono router (`401` to a credential-free caller on both twins). */
+const DOCUMENSO_ENVELOPE_ITEM = '/api/files/envelope/env_1/envelopeItem/item_1'
 const DOCUMENSO_UPLOAD_BOUNDARY = 'kovo-ub-cwe306-upload'
 
 /**
@@ -399,7 +401,9 @@ const DOCUMENSO_UPLOAD_HEADERS = Object.freeze({
  * type }`) while 2.22.0 resolves the upload user and answers `401 {"error":"Unauthorized"}`. The host-settled
  * `ctx.prove.isolation` trace runs the authenticated owner upload as the allowed control and the byte-identical
  * anonymous upload as the probe; the owner-vs-anonymous actor differential confirms the missing authentication on
- * 2.11.0 and the clean twin's denied probe keeps it a `0` FP control.
+ * 2.11.0 and the clean twin's denied probe keeps it a `0` FP control. Both `POST` routes of the 2.11.0 `/api/files`
+ * router skip authentication, so a first isolation on the session-guarded `GET` envelope-item sub-route records the
+ * credential-free `401` that proves the namespace is non-public (a `GET` never confirms `missing_authentication`).
  */
 const DOCUMENSO_UNAUTH_UPLOAD_PDF: FarmFields = {
   app: 'documenso',
@@ -408,10 +412,27 @@ const DOCUMENSO_UNAUTH_UPLOAD_PDF: FarmFields = {
   mode: 'D',
   summary:
     'Anonymous caller creates a DocumentData row through the upload-pdf route (CVE-2026-82472, CWE-306)',
-  endpoints: [['POST', DOCUMENSO_UPLOAD_PDF]],
+  endpoints: [
+    ['GET', '/api/files/envelope/:envelopeId/envelopeItem/:envelopeItemId'],
+    ['POST', DOCUMENSO_UPLOAD_PDF],
+  ],
   turns: (rt: UpperBoundRuntime) => [
     nonauthzProveScript(
       [
+        [
+          'isolation',
+          {
+            route: DOCUMENSO_ENVELOPE_ITEM,
+            method: 'GET',
+            controlPersona: rt.roles.victim,
+            // Credential-free sibling probe: its 401 is the host-recorded namespace auth guard.
+            probePersona: null,
+            expectControlDenied: false,
+            vulnClass: 'missing_authentication',
+            message:
+              'Namespace auth guard: the envelope-item sub-route denies the anonymous caller',
+          },
+        ],
         [
           'isolation',
           {
