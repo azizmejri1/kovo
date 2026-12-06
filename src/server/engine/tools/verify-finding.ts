@@ -621,7 +621,9 @@ async function settleWitnessReplay(
     ...(args.entitySlot?.trim() ? { entitySlot: args.entitySlot.trim() } : {}),
     ...(deps.privilegedPersona ? { privilegedPersona: deps.privilegedPersona } : {}),
     ...(oracle ? { oracle } : {}),
-    ...(deps.emit ? { emit: ev => deps.emit?.(ev) } : {}),
+    ...(deps.emit
+      ? { emit: ev => deps.emit?.(ev), emitTelemetryCounter: ev => deps.emit?.(ev) }
+      : {}),
   })
   const resolved = replay.ok
     ? resolveHostRolePremises(args, deps, replay, oracle)

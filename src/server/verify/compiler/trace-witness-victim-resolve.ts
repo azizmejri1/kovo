@@ -6,11 +6,15 @@
  *   4. `selectWitnessReadback` — setup-id-bound, parent-scoped, and anchored-before-unanchored readback selection.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
+  WITNESS_RESPONSE_MAX_JSON_LEAVES,
+} from '../../run-safety-budgets.ts'
 import { baselineIdKeyKind } from '../inline/live-tenancy-baseline-helpers.ts'
 import {
   extractFlightAwareJsonLeaves,
   isEntityRefSlotValue,
+  type LeafTruncationSink,
   parseJsonOrFlight,
 } from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
@@ -106,6 +110,7 @@ export function parentScopedChildVictimWrite(args: {
   readonly attackerOwnedValues: ReadonlySet<string>
   readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
   readonly victimReadSteps?: readonly TraceStep[]
+  readonly onTruncated?: LeafTruncationSink
 }): TraceStep | null {
   const { personas, terminal, earlierLatestFirst, attackerOwnedValues, tenantHeadersByTenant } =
     args
@@ -124,7 +129,7 @@ export function parentScopedChildVictimWrite(args: {
     const victimTenant = tenantOf(personas, s.persona)
     if (victimTenant === '' || victimTenant === attackerTenant) continue
     if (s.fact.origin !== terminal.fact.origin) continue
-    const minted = mintedEntityIdsOf(s)
+    const minted = mintedEntityIdsOf(s, args.onTruncated)
     if (minted.length === 0) continue
     const tenantHdrVals = new Set(tenantHeadersByTenant.get(victimTenant)?.values() ?? [])
     let matched = false
@@ -182,15 +187,17 @@ export function sharedCascadeParentIds(args: {
 }
 
 /** True iff `step`'s JSON/Flight response contains a plain object with own `'self'` id equal to `pid` (bounded). */
-function responseHasOwnObjectId(step: TraceStep, pid: string, maxLeaves = 4096): boolean {
+function responseHasOwnObjectId(
+  step: TraceStep,
+  pid: string,
+  onTruncated?: LeafTruncationSink,
+): boolean {
   const raw = step.fact.rawResponseBody ?? ''
   if (!raw.includes(pid)) return false
-  if (extractFlightAwareJsonLeaves(raw, step.fact.responseHeaders, maxLeaves).truncated)
-    return false
   const root = parseJsonOrFlight(raw, step.fact.responseHeaders)
   if (root === undefined) return false
   let leaves = 0
-  let truncated = false
+  let truncated = extractFlightAwareJsonLeaves(raw, step.fact.responseHeaders).truncated
   let found = false
   const walk = (node: unknown, depth: number): void => {
     if (found || truncated || !node || typeof node !== 'object') return
@@ -203,7 +210,7 @@ function responseHasOwnObjectId(step: TraceStep, pid: string, maxLeaves = 4096):
     if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return void (truncated ||= entries.length > 0)
     for (const [k, v] of entries) {
       if (typeof v === 'string' || typeof v === 'number') {
-        if (leaves >= maxLeaves) return void (truncated = true)
+        if (leaves >= WITNESS_RESPONSE_MAX_JSON_LEAVES) return void (truncated = true)
         leaves += 1
         if (baselineIdKeyKind(k) === 'self' && String(v).trim() === pid) return void (found = true)
       } else if (v && typeof v === 'object') {
@@ -212,6 +219,7 @@ function responseHasOwnObjectId(step: TraceStep, pid: string, maxLeaves = 4096):
     }
   }
   walk(root, 0)
+  if (truncated) onTruncated?.('response_own_id', step.fact.exchangeId)
   return !truncated && found
 }
 
@@ -227,8 +235,9 @@ export function findVictimParentOwnershipRead(args: {
   readonly readback: TraceStep | null
   readonly prelude: readonly TraceStep[]
   readonly candidateReads: readonly TraceStep[]
+  readonly onTruncated?: LeafTruncationSink
 }): TraceStep | null {
-  const { parentIds, victimPersona, origin, readback, prelude, candidateReads } = args
+  const { parentIds, victimPersona, origin, readback, prelude, candidateReads, onTruncated } = args
   if (parentIds.length === 0) return null
   const rbCarried = readback ? carriedValues([readback]) : new Set<string>()
   const eligible = candidateReads.filter(
@@ -240,9 +249,9 @@ export function findVictimParentOwnershipRead(args: {
   )
   for (const pid of parentIds) {
     if (rbCarried.has(pid)) return null
-    if (prelude.some(s => s.persona === victimPersona && responseHasOwnObjectId(s, pid)))
-      return null
-    const hit = eligible.find(r => responseHasOwnObjectId(r, pid))
+    const ownsPid = (s: TraceStep) => responseHasOwnObjectId(s, pid, onTruncated)
+    if (prelude.some(s => s.persona === victimPersona && ownsPid(s))) return null
+    const hit = eligible.find(ownsPid)
     if (hit) return hit
   }
   return null
@@ -257,6 +266,7 @@ export function resolveVictimBackSetup(args: {
   readonly uncitedOk: () => readonly TraceStep[]
   readonly attackerOwned: () => ReadonlySet<string>
   readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+  readonly onTruncated?: LeafTruncationSink
 }): TraceStep | null {
   const { personas, steps, terminal, earlierWrites, attackerOwned, tenantHeadersByTenant } = args
   const carried = carriedValues([terminal])
@@ -287,6 +297,7 @@ export function resolveVictimBackSetup(args: {
     attackerOwnedValues: attackerOwned(),
     tenantHeadersByTenant,
     victimReadSteps,
+    onTruncated: args.onTruncated,
   })
 }
 
@@ -297,6 +308,7 @@ export function gatherVictimReadbackEcho(args: {
   readonly steps: readonly TraceStep[]
   readonly setup: readonly TraceStep[]
   readonly uncitedVictimOk: readonly TraceStep[]
+  readonly onTruncated?: LeafTruncationSink
 }): Map<TraceStep, SetupReadbackEcho> {
   const { victim, terminal, steps, setup, uncitedVictimOk } = args
   const setupIds = new Set(setup.map(s => s.fact.exchangeId))
@@ -311,7 +323,7 @@ export function gatherVictimReadbackEcho(args: {
     ...steps.filter(s => s.persona === victim && !setupIds.has(s.fact.exchangeId) && okWrite(s)),
     ...uncitedVictimOk.filter(okWrite),
   ]
-  return collectSetupReadbackEcho(setup, victimReads, priorWrites)
+  return collectSetupReadbackEcho(setup, victimReads, priorWrites, args.onTruncated)
 }
 
 /** Resolve an optional victim parent-ownership prelude read (cited newest-first, then logged newest-first). */
@@ -323,6 +335,7 @@ export function resolveParentOwnershipPrelude(args: {
   readonly uncitedVictimOk: readonly TraceStep[]
   readonly readback: TraceStep | null
   readonly basePrelude: readonly TraceStep[]
+  readonly onTruncated?: LeafTruncationSink
 }): TraceStep | null {
   const { parentIds, victimPersona, terminal, steps, uncitedVictimOk, readback, basePrelude } = args
   if (parentIds.length === 0) return null
@@ -338,6 +351,7 @@ export function resolveParentOwnershipPrelude(args: {
     readback,
     prelude: basePrelude,
     candidateReads: [...citedReads, ...loggedReads],
+    onTruncated: args.onTruncated,
   })
 }
 
@@ -351,6 +365,7 @@ export interface SelectReadbackArgs {
   readonly boundValues: readonly string[]
   readonly sharedParentIds: readonly string[]
   readonly loggedAll: () => readonly TraceStep[]
+  readonly onTruncated?: LeafTruncationSink
 }
 
 /**
@@ -369,6 +384,7 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     boundValues,
     sharedParentIds,
     loggedAll,
+    onTruncated,
   } = args
   const isVR = (s: TraceStep) =>
     s.persona === victimPersona &&
@@ -409,7 +425,7 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     bound.some(v => carriedValues([s]).has(v)) ||
     (s.fact.seq > terminal.fact.seq && created.some(v => responseValues(s).has(v)))
   const echoes = (s: TraceStep) => seedValues.some(v => (s.fact.rawResponseBody ?? '').includes(v))
-  const setupMintedIds = new Set(setup.flatMap(s => mintedEntityIdsOf(s)))
+  const setupMintedIds = new Set(setup.flatMap(s => mintedEntityIdsOf(s, onTruncated)))
   const cascadeParents = new Set(sharedParentIds)
   const isStructuredOrFlight = (s: TraceStep) =>
     isStructuredOkRead(s) || isVictimFlightReadback(s, victimPersona, terminal, setup)
@@ -438,7 +454,7 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
             !isOkSetupWrite(w)
           )
             continue
-          for (const id of mintedEntityIdsOf(w)) sameOpIdsCache.add(id)
+          for (const id of mintedEntityIdsOf(w, onTruncated)) sameOpIdsCache.add(id)
         }
       }
     }

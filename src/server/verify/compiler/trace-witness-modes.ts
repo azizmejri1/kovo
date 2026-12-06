@@ -7,7 +7,10 @@ import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
+  WITNESS_RESPONSE_MAX_JSON_LEAVES,
+} from '../../run-safety-budgets.ts'
 import {
   baselineIdKeyKind,
   extractBaselineObjectIds,
@@ -15,6 +18,7 @@ import {
   isCleanEmptyQueryGet,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
+import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
 
 export type AuthzWitnessMode =
@@ -146,7 +150,7 @@ export function parseJsonOrFlight(
 export function extractFlightAwareJsonLeaves(
   raw: string | null | undefined,
   hdrs?: Readonly<Record<string, string>> | null,
-  maxLeaves = 4096,
+  maxLeaves = WITNESS_RESPONSE_MAX_JSON_LEAVES,
 ): JsonLeafWalk {
   const leaves = new Map<string, string>()
   let truncated = false
@@ -182,6 +186,38 @@ export function extractFlightAwareJsonLeaves(
     }
   }
   return { leaves, truncated }
+}
+
+/** Planner stage whose bounded response walk hit `WITNESS_RESPONSE_MAX_JSON_LEAVES` / `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. */
+export type LeafTruncationStage = 'response_own_id' | 'minted_entity_ids' | 'readback_echo'
+export type LeafTruncationSink = (stage: LeafTruncationStage, exchangeId: string) => void
+const leafTruncationSinks = new WeakMap<object, LeafTruncationSink>()
+
+/**
+ * Per-plan truncation sink memoized on `key` (one `planTrace` input): each distinct `(stage, exchangeId)` clip emits
+ * one secret-free `verify.witness_replay.response_leaf_truncated.<stage>` counter, so a fail-closed walk that drops a
+ * candidate (no minted ids / no own-id match / no readback echo) is never a silent miss.
+ */
+export function witnessLeafTruncationSink(
+  key: object,
+  emit: ((event: VerifyTelemetryCounterEvent) => void) | undefined,
+  oracleId: string,
+): LeafTruncationSink {
+  const memo = leafTruncationSinks.get(key)
+  if (memo) return memo
+  const seen = new Set<string>()
+  const sink: LeafTruncationSink = (stage, exchangeId) => {
+    const k = `${stage}\u0000${exchangeId}`
+    if (seen.has(k)) return
+    seen.add(k)
+    emit?.({
+      type: 'swarm.verify_finding.telemetry_counter',
+      counter: `verify.witness_replay.response_leaf_truncated.${stage}`,
+      oracleId,
+    })
+  }
+  leafTruncationSinks.set(key, sink)
+  return sink
 }
 
 /** Detect credentials minted by earlier `attackerSteps` (`hop_k`) consumed in `consumer`'s auth headers. */

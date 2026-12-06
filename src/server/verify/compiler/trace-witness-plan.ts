@@ -8,7 +8,10 @@ import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
+  WITNESS_RESPONSE_MAX_JSON_LEAVES,
+} from '../../run-safety-budgets.ts'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import {
   detectHopMintedCredentialRef,
@@ -21,7 +24,9 @@ import {
   type HopCredentialBinding,
   type SecondaryFkWriteModePlan,
   type TenantEntityRef,
+  witnessLeafTruncationSink,
 } from './trace-witness-modes.ts'
+import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import {
   attackerOwnedValuesOf,
   carriesSecondaryFkSlot,
@@ -61,9 +66,9 @@ export const WITNESS_REPLAY_ROUNDS = 2
 export const MAX_TRACE_EXCHANGES = 32
 // kovo-cap: physical:WITNESS_HOP_EGRESS_GUARD — ordered attacker hops (terminal included) replayed per round.
 export const MAX_ATTACKER_HOPS = 4
-// kovo-cap: physical:WITNESS_JSON_WALK_OOM_GUARD — response leaves diffed per frame; a larger body fails closed
-// (`response_leaf_limit_exceeded`) instead of silently dropping victim ids / canaries past the ceiling.
-export const MAX_JSON_LEAVES = 4096
+// Response leaves diffed per frame; a larger body fails closed (`response_leaf_limit_exceeded`) instead of silently
+// dropping victim ids / canaries past the ceiling (candidate-selection clips emit `response_leaf_truncated.<stage>`).
+export const MAX_JSON_LEAVES = WITNESS_RESPONSE_MAX_JSON_LEAVES
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
 const isNonBrokerCredHeader = (name: string): boolean =>
@@ -172,6 +177,8 @@ export interface ReplayTraceInput {
   readonly oracle?: string
   readonly rounds?: number
   readonly emit?: (event: WitnessReplaysExecutedEvent) => void
+  /** Secret-free planner counters (`verify.witness_replay.response_leaf_truncated.<stage>`). */
+  readonly emitTelemetryCounter?: (event: VerifyTelemetryCounterEvent) => void
 }
 
 export interface TraceStep {
@@ -262,6 +269,8 @@ export function leafLimitFailure(
   const msg = `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH}`
   return walk.truncated ? fail('response_leaf_limit_exceeded', msg, key) : null
 }
+const leafSinkOf = (input: ReplayTraceInput) =>
+  witnessLeafTruncationSink(input, input.emitTelemetryCounter, input.oracle ?? 'witness_replay')
 
 export function jsonPointer(raw: string): string {
   const segs = segments(raw.trim().replace(/^\$/, ''))
@@ -324,6 +333,7 @@ function pickReadback(
     boundValues,
     sharedParentIds,
     loggedAll,
+    onTruncated: leafSinkOf(input),
   })
 }
 
@@ -487,7 +497,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   if (isFailure(resolved)) return resolved
   const { allow, tenantHeadersByTenant, cited, steps, terminal } = resolved
   const hops = [...resolved.hops]
-  const key = terminal.tpl.operationKey
+  const [key, onTruncated] = [terminal.tpl.operationKey, leafSinkOf(input)]
   const overLimit = (frames: readonly TraceStep[]): WitnessReplayFailure | null => {
     for (const s of frames) {
       const f = leafLimitFailure(
@@ -567,6 +577,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       uncitedOk: () => uncitedSteps(input, terminal, cited, allow, isOkFact),
       attackerOwned,
       tenantHeadersByTenant,
+      onTruncated,
     })
     if (found) [victim, setup] = [found.persona, [found]]
   }
@@ -580,7 +591,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       )
     : []
   const readbackEcho = victim
-    ? gatherVictimReadbackEcho({ victim, terminal, steps, setup, uncitedVictimOk })
+    ? gatherVictimReadbackEcho({ victim, terminal, steps, setup, uncitedVictimOk, onTruncated })
     : undefined
   setup = pruneIdOnlyActionSetup(
     setup,
@@ -763,6 +774,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     uncitedVictimOk,
     readback,
     basePrelude,
+    onTruncated,
   })
   if (parentRead) {
     const parentErr = overLimit([parentRead])

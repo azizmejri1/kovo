@@ -15,7 +15,11 @@ import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
-import { isEntityRefSlotValue } from '../src/server/verify/compiler/trace-witness-modes.ts'
+import {
+  isEntityRefSlotValue,
+  witnessLeafTruncationSink,
+  type LeafTruncationStage,
+} from '../src/server/verify/compiler/trace-witness-modes.ts'
 import {
   isFailure,
   planTrace,
@@ -25,8 +29,14 @@ import {
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import {
   collectSetupReadbackEcho,
+  mintedEntityIdsOf,
   seedSlotsOf,
 } from '../src/server/verify/compiler/trace-witness-seed-slots.ts'
+import { findVictimParentOwnershipRead } from '../src/server/verify/compiler/trace-witness-victim-resolve.ts'
+import {
+  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
+  WITNESS_RESPONSE_MAX_JSON_LEAVES,
+} from '../src/server/run-safety-budgets.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 const RESET_ACTION = 'a9'.repeat(20)
@@ -990,4 +1000,97 @@ test('7: page-agnostic Server Action RBAC witness matches across page URLs and p
   const itp = inheritPlan as TracePlan
   assert.deepEqual([...itp.seedSlots.values()][0], ['body.data.q1'])
   assert.equal(itp.readback?.fact.exchangeId, priorRead.id)
+})
+
+test('8: response walks past the leaf-count / depth budget report truncation telemetry instead of silently dropping', () => {
+  const log = new HostFactLog()
+  const json = { 'content-type': 'application/json' }
+  const mk = (exchangeId: string, actor: string, method: string, path: string, body: string) => {
+    const reqBody = method === 'GET' ? null : '{"name":"widget-alpha"}'
+    const fact = log.recordExchange({
+      exchangeId,
+      origin: 'http://unit.local',
+      method,
+      pathAndQuery: path,
+      status: 200,
+      requestHeaders: reqBody ? json : {},
+      rawRequestBody: reqBody,
+      responseHeaders: json,
+      rawResponseBody: body,
+      actor,
+    })
+    const tpl = decodeTemplate({
+      origin: 'http://unit.local',
+      method,
+      path,
+      headers: reqBody ? json : {},
+      ...(reqBody ? { body: reqBody } : {}),
+    })
+    return { persona: actor, fact, tpl } satisfies TraceStep
+  }
+  const wide = (id: string) =>
+    JSON.stringify({
+      data: Array.from({ length: WITNESS_RESPONSE_MAX_JSON_LEAVES + 1 }, (_, i) => ({
+        id: `${id}_${i}`,
+      })),
+    })
+  let deep: unknown = { id: PARENT_B }
+  for (let d = 0; d <= VERIFY_PAYLOAD_MAX_LEAF_DEPTH; d += 1) deep = { child: deep }
+  const clips: Array<[LeafTruncationStage, string]> = []
+  const onTruncated = (stage: LeafTruncationStage, exchangeId: string) =>
+    clips.push([stage, exchangeId])
+
+  const create = mk('ex_create', 'org_b_owner', 'POST', '/api/items', '{"id":"itm_v1"}')
+  const wideCreate = mk('ex_wide_create', 'org_b_owner', 'POST', '/api/items', wide('itm'))
+  const wideList = mk('ex_wide_list', 'org_b_owner', 'GET', '/api/items', wide('itm_v1'))
+  const deepRead = mk(
+    'ex_deep_read',
+    'org_b_owner',
+    'GET',
+    `/api/parents/${PARENT_B}`,
+    JSON.stringify(deep),
+  )
+  assert.deepEqual(mintedEntityIdsOf(create, onTruncated), ['itm_v1'])
+  assert.deepEqual(clips, [], 'within-budget walks report nothing')
+  assert.deepEqual(mintedEntityIdsOf(wideCreate, onTruncated), [])
+  assert.equal(collectSetupReadbackEcho([create], [wideList], undefined, onTruncated).size, 0)
+  const parentRead = findVictimParentOwnershipRead({
+    parentIds: [PARENT_B],
+    victimPersona: 'org_b_owner',
+    origin: 'http://unit.local',
+    readback: null,
+    prelude: [],
+    candidateReads: [deepRead],
+    onTruncated,
+  })
+  assert.equal(parentRead, null, 'fail closed: a depth-clipped body never proves parent ownership')
+  assert.deepEqual(clips, [
+    ['minted_entity_ids', 'ex_wide_create'],
+    ['readback_echo', 'ex_wide_list'],
+    ['response_own_id', 'ex_deep_read'],
+  ])
+
+  // planTrace wiring: the per-plan sink emits one deduped secret-free counter per (stage, exchange).
+  const counters: string[] = []
+  const emitTelemetryCounter = (e: { readonly counter: string; readonly oracleId: string }) =>
+    counters.push(`${e.counter}|${e.oracleId}`)
+  const sink = witnessLeafTruncationSink({}, emitTelemetryCounter, 'cross_tenant_idor')
+  sink('readback_echo', 'ex_wide_list')
+  sink('readback_echo', 'ex_wide_list')
+  assert.deepEqual(counters, [
+    'verify.witness_replay.response_leaf_truncated.readback_echo|cross_tenant_idor',
+  ])
+  counters.length = 0
+  mk('ex_terminal', 'org_a_owner', 'DELETE', '/api/items/itm_v1', '{"ok":true}')
+  planTrace({
+    sourceLog: log,
+    exchangeIds: ['ex_create', 'ex_wide_list', 'ex_terminal'],
+    terminalExchangeId: 'ex_terminal',
+    personas: makePersonas('http://unit.local'),
+    transport: noTransport,
+    emitTelemetryCounter,
+  })
+  assert.deepEqual(counters, [
+    'verify.witness_replay.response_leaf_truncated.readback_echo|witness_replay',
+  ])
 })

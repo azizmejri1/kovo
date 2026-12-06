@@ -526,6 +526,8 @@ export const MAX_FK_DEPTH = 4
  * A body nested deeper fails closed (`payload_leaf_depth_exceeded`) instead of silently dropping the deeper fields.
  */
 export const VERIFY_PAYLOAD_MAX_LEAF_DEPTH = 16
+/** Witness replay: JSON/Flight leaves walked per recorded response; past it the planner fails closed + emits telemetry. */
+export const WITNESS_RESPONSE_MAX_JSON_LEAVES = 4096
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 

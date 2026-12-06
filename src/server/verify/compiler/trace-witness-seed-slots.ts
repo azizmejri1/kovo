@@ -21,10 +21,14 @@ import type { HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
+  WITNESS_RESPONSE_MAX_JSON_LEAVES,
+} from '../../run-safety-budgets.ts'
 import { TENANCY_CANARY_RE } from '../inline/choreograph-primitives.ts'
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractFlightAwareJsonLeaves, parseJsonOrFlight } from './trace-witness-modes.ts'
+import type { LeafTruncationSink } from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
 
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
@@ -232,13 +236,12 @@ export function hasToken(text: string, v: string): boolean {
 }
 
 /** Response entity IDs minted by `step`: id-keyed JSON/Flight leaves absent from `step`'s own request (fails closed on truncation). */
-export function mintedEntityIdsOf(step: TraceStep, maxLeaves = 4096): string[] {
-  const walk = extractFlightAwareJsonLeaves(
-    step.fact.rawResponseBody,
-    step.fact.responseHeaders,
-    maxLeaves,
-  )
-  if (walk.truncated) return []
+export function mintedEntityIdsOf(step: TraceStep, onTruncated?: LeafTruncationSink): string[] {
+  const walk = extractFlightAwareJsonLeaves(step.fact.rawResponseBody, step.fact.responseHeaders)
+  if (walk.truncated) {
+    onTruncated?.('minted_entity_ids', step.fact.exchangeId)
+    return []
+  }
   const sent = `${step.fact.pathAndQuery}\n${step.fact.rawRequestBody ?? ''}`
   const seen = new Set<string>()
   const out: string[] = []
@@ -275,11 +278,8 @@ function ownIdValuesOf(obj: Record<string, unknown>): string[] {
   return out
 }
 
-interface LeafBudget {
-  count: number
-  readonly maxLeaves: number
-  truncated: boolean
-}
+type LeafBudget = { count: number; truncated: boolean }
+type EchoEvidence = Readonly<{ objectValues: Set<string>; siblingRepeatedValues: Set<string> }>
 
 function collectRelativeLeaves(
   node: unknown,
@@ -296,7 +296,7 @@ function collectRelativeLeaves(
     for (const [k, v] of entries)
       collectRelativeLeaves(v, `${relPath}/${k}`, depth + 1, budget, out)
   } else if (typeof node === 'string' || typeof node === 'number') {
-    if (budget.count >= budget.maxLeaves) return void (budget.truncated = true)
+    if (budget.count >= WITNESS_RESPONSE_MAX_JSON_LEAVES) return void (budget.truncated = true)
     budget.count += 1
     if (typeof node === 'string' && node.length > 0) out.push([relPath, node])
   }
@@ -306,14 +306,13 @@ function extractReadbackObjectEvidence(
   raw: string,
   headers: Readonly<Record<string, string>>,
   idSet: ReadonlySet<string>,
-  maxLeaves: number,
-): { readonly objectValues: Set<string>; readonly siblingRepeatedValues: Set<string> } | null {
-  if (extractFlightAwareJsonLeaves(raw, headers, maxLeaves).truncated) return null
+): EchoEvidence | 'truncated' | null {
+  if (extractFlightAwareJsonLeaves(raw, headers).truncated) return 'truncated'
   const root = parseJsonOrFlight(raw, headers)
   if (root === undefined) return null
   const objectValues = new Set<string>()
   const siblingRepeatedValues = new Set<string>()
-  const budget: LeafBudget = { count: 0, maxLeaves, truncated: false }
+  const budget: LeafBudget = { count: 0, truncated: false }
   const visit = (node: unknown, depth: number, enclosing: readonly unknown[] | null): void => {
     if (budget.truncated || !node || typeof node !== 'object') return
     if (Array.isArray(node)) {
@@ -348,7 +347,7 @@ function extractReadbackObjectEvidence(
     for (const [, v] of entries) if (v && typeof v === 'object') visit(v, depth + 1, null)
   }
   visit(root, 0, null)
-  return budget.truncated ? null : { objectValues, siblingRepeatedValues }
+  return budget.truncated ? 'truncated' : { objectValues, siblingRepeatedValues }
 }
 
 /**
@@ -361,7 +360,7 @@ export function collectSetupReadbackEcho(
   setup: readonly TraceStep[],
   victimReads: readonly TraceStep[],
   priorSamePersonaWrites?: readonly TraceStep[],
-  maxLeaves = 4096,
+  onTruncated?: LeafTruncationSink,
 ): Map<TraceStep, SetupReadbackEcho> {
   const out = new Map<TraceStep, SetupReadbackEcho>()
   const eligibleReads = victimReads.filter(isOkReadbackStep)
@@ -374,15 +373,16 @@ export function collectSetupReadbackEcho(
       if (r.fact.origin !== step.fact.origin || r.fact.seq <= step.fact.seq) continue
       const raw = r.fact.rawResponseBody ?? ''
       if (!ids.some(id => raw.includes(id))) continue
-      const ev = extractReadbackObjectEvidence(raw, r.fact.responseHeaders, idSet, maxLeaves)
-      if (!ev) continue
+      const ev = extractReadbackObjectEvidence(raw, r.fact.responseHeaders, idSet)
+      if (ev === 'truncated') onTruncated?.('readback_echo', r.fact.exchangeId)
+      if (!ev || ev === 'truncated') continue
       ev.objectValues.forEach(v => objectValues.add(v))
       ev.siblingRepeatedValues.forEach(v => siblingRepeatedValues.add(v))
     }
     return { objectValues, siblingRepeatedValues }
   }
   for (const s of setup) {
-    const ids = mintedEntityIdsOf(s, maxLeaves)
+    const ids = mintedEntityIdsOf(s, onTruncated)
     if (ids.length === 0) continue
     const { objectValues, siblingRepeatedValues } = gather(s, ids)
     const inheritedEchoPaths = new Set<string>()
@@ -398,7 +398,7 @@ export function collectSetupReadbackEcho(
         )
         .sort((a, b) => b.fact.seq - a.fact.seq)
       for (const prev of priors) {
-        const prevIds = mintedEntityIdsOf(prev, maxLeaves)
+        const prevIds = mintedEntityIdsOf(prev, onTruncated)
         const prevEv = prevIds.length > 0 ? gather(prev, prevIds) : null
         if (!prevEv || prevEv.objectValues.size === 0) continue
         const matched = stringBodyLeaves(prev.tpl).filter(
@@ -739,14 +739,15 @@ export function pickEchoingReadback(args: {
   const citedStructured = args.citedReads.filter(isStructuredOkRead)
   const loggedStructured = args.loggedReads.filter(isStructuredOkRead)
   const structured = [...citedStructured, ...loggedStructured]
+  // Unbound tiers rank newest-first (cited, then logged): a post-terminal readback outranks a pre-attack one.
+  const newest = [...[...citedStructured].reverse(), ...[...loggedStructured].reverse()]
   const restHit =
     (args.prefers ? structured.find(s => args.prefers!(s) && args.echoes(s)) : undefined) ??
     structured.find(s => args.binds(s) && args.echoes(s)) ??
     (args.returnsSetupId
-      ? structured.find(s => args.returnsSetupId!(s) && args.echoes(s))
+      ? newest.find(s => args.returnsSetupId!(s) && args.echoes(s))
       : undefined) ??
-    [...citedStructured].reverse().find(args.echoes) ??
-    [...loggedStructured].reverse().find(args.echoes)
+    newest.find(args.echoes)
   if (restHit) return restHit
   const flightPool = args.allSteps.filter(
     s => isVictimFlightReadback(s, args.victimPersona, args.terminal, args.setup) && args.echoes(s),
