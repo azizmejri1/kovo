@@ -8,7 +8,8 @@
  * `broker_cross_persona_membership_grant_blocked` and telemetry kind `broker.cross_tenant_self_grant_blocked`.
  *
  * Structural only: method (`POST`/`PUT`), caller tenant, and a whole-value match of a foreign scan-persona identifier
- * (JSON / form / query leaf, a quoted token inside a text leaf, or a `PUT` path segment). Free-text mentions never
+ * (JSON / form / query leaf, a quoted token inside a text leaf, or a `PUT` path segment; an email-shaped value also
+ * matches by its local-part, so `<handle>@<any-domain>` names persona `<handle>`). Free-text mentions never
  * match. Enforced for EVERY authenticated persona with a tenant, regardless of its role/privilege label (no role
  * vocabulary). Opaque object ids, the caller's own identifiers, and identifiers shared ambiguously across tenants never
  * match.
@@ -30,6 +31,8 @@ const PATH_GRANT_METHODS: ReadonlySet<string> = new Set(['PUT'])
 const MIN_IDENTITY_CHARS = 4
 // @syntactic-regex: wire-grammar — double-quoted string tokens inside a text leaf (inline GraphQL literals).
 const QUOTED_TOKEN_RE = /"([^"\\\s]{4,})"/g
+// @syntactic-regex: wire-grammar — RFC 5322 addr-spec shape (`local@domain.tld`) of a whole candidate value.
+const EMAIL_SHAPED_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 
 /** Seeded scan persona identity (labels only — never secrets). */
 export interface SelfGrantPersona {
@@ -187,7 +190,14 @@ function frameValues(method: string, url: string, body: string | null | undefine
   const out = new Set<string>()
   const add = (v: string) => {
     const t = norm(v)
-    if (t.length >= MIN_IDENTITY_CHARS) out.add(t)
+    if (t.length < MIN_IDENTITY_CHARS) return
+    out.add(t)
+    // An email-shaped value also names its local-part: `org_b_owner@org-b.example.com` grants persona `org_b_owner`
+    // even when the persona has no declared login email (cookie personas with `loginConfig: null`).
+    if (EMAIL_SHAPED_RE.test(t)) {
+      const local = t.slice(0, t.indexOf('@'))
+      if (local.length >= MIN_IDENTITY_CHARS) out.add(local)
+    }
   }
   const addText = (v: string) => {
     add(v)

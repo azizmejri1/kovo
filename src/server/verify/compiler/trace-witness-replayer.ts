@@ -3,6 +3,10 @@
  * `victim_seed`, `baseline_read` (`victim_baseline_id`), `secondary_fk_write`, and same-round
  * host-sealed `cap:hop_k:<path>` credentials across 2 isolated rounds. Untouched kernel decides.
  */
+import {
+  detectCrossTenantSelfGrant,
+  selfGrantGuardIndexFor,
+} from '../../boundary/cross-tenant-self-grant-guard.ts'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
@@ -67,95 +71,16 @@ export type {
   WitnessReplaysExecutedEvent,
 } from './trace-witness-plan.ts'
 
-/** Cross-tenant persona-grant taint (zero-FP guard for `tenancy_canary`). */
+/**
+ * Cross-tenant persona-grant taint (zero-FP guard for `tenancy_canary`). Detection is delegated to the single
+ * authoritative `detectCrossTenantSelfGrant` (the same detector the pre-egress guard refuses with), so pre-egress
+ * blocking and post-egress tainting can never drift.
+ */
 const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
-const GRANT_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
-const MIN_IDENTITY_CHARS = 3
-// @syntactic-regex: wire-grammar — double-quoted string tokens inside a text leaf (inline GraphQL literals).
-const QUOTED_TOKEN_RE = /"([^"\\\s]{3,320})"/g
 
-export type ScanPersonaIdentityIndex = ReadonlyMap<
-  string,
-  { readonly handle: string; readonly tenant: string }
->
 const normTenant = (t: string | null | undefined): string => (t ?? '').trim().toLowerCase()
 export const isGrantorPrivilege = (p: string | null | undefined): boolean =>
   GRANTOR_PRIVILEGES.has(normTenant(p))
-
-export function scanPersonaIdentityIndex(
-  personas: Iterable<ResolvedPersona> | undefined,
-): ScanPersonaIdentityIndex {
-  const out = new Map<string, { readonly handle: string; readonly tenant: string }>()
-  const ambiguous = new Set<string>()
-  for (const p of personas ?? []) {
-    const tenant = normTenant(p.tenantRef)
-    if (!tenant) continue
-    for (const raw of [p.handle, p.loginConfig?.email]) {
-      const v = normTenant(raw)
-      if (v.length < MIN_IDENTITY_CHARS || ambiguous.has(v)) continue
-      const prior = out.get(v)
-      if (prior && prior.tenant !== tenant) {
-        out.delete(v)
-        ambiguous.add(v)
-      } else if (!prior) out.set(v, { handle: p.handle, tenant })
-    }
-  }
-  return out
-}
-
-function frameValues(pathAndQuery: string, body: string | null): Set<string> {
-  const out = new Set<string>()
-  const add = (v: string) => {
-    const t = v.trim().toLowerCase()
-    if (t.length >= MIN_IDENTITY_CHARS) out.add(t)
-  }
-  const addText = (v: string) => {
-    add(v)
-    for (const m of v.matchAll(QUOTED_TOKEN_RE)) add(m[1]!)
-  }
-  const [path = '', query = ''] = pathAndQuery.split('?', 2)
-  for (const seg of path.split('/')) {
-    try {
-      add(decodeURIComponent(seg))
-    } catch {
-      add(seg)
-    }
-  }
-  for (const v of new URLSearchParams(query).values()) addText(v)
-  if (!body) return out
-  const walk = jsonLeaves(body)
-  if (walk.leaves.size > 0) for (const v of walk.leaves.values()) addText(v)
-  else if (/^[^\s{[]+=/.test(body)) for (const v of new URLSearchParams(body).values()) addText(v)
-  else addText(body)
-  return out
-}
-
-export interface CrossTenantPersonaGrant {
-  readonly grantorTenant: string
-  readonly granteeTenant: string
-  readonly granteeHandle: string
-}
-
-export function crossTenantPersonaGrant(
-  frame: {
-    readonly method: string
-    readonly pathAndQuery: string
-    readonly body: string | null
-    readonly actorTenant: string | null | undefined
-    readonly actorPrivileged: boolean
-  },
-  index: ScanPersonaIdentityIndex,
-): CrossTenantPersonaGrant | null {
-  const grantor = normTenant(frame.actorTenant)
-  const ok = frame.actorPrivileged && grantor && index.size > 0
-  if (!ok || !GRANT_METHODS.has(frame.method.toUpperCase())) return null
-  for (const v of frameValues(frame.pathAndQuery, frame.body)) {
-    const hit = index.get(v)
-    if (hit && hit.tenant !== grantor)
-      return { grantorTenant: grantor, granteeTenant: hit.tenant, granteeHandle: hit.handle }
-  }
-  return null
-}
 
 const taintLedger = new WeakMap<HostFactLog, Map<string, string>>()
 const pairKey = (victim: string, attacker: string) =>
@@ -192,24 +117,22 @@ export function tenantIsolationPoisoning(
   if (!victim || !attacker || victim === attacker) return null
   const marked = tenantPairTaintSource(log, victim, attacker)
   if (marked) return marked
-  const index = scanPersonaIdentityIndex(personas.values())
+  const index = selfGrantGuardIndexFor(personas)
   for (const f of log.orderedExchanges()) {
     if (f.status === null || f.status < 200 || f.status >= 300) continue
-    const p = f.actor ? personas.get(f.actor) : undefined
-    const grant = crossTenantPersonaGrant(
-      {
-        method: f.method,
-        pathAndQuery: f.pathAndQuery,
-        body: f.rawRequestBody,
-        actorTenant: p?.tenantRef ?? f.actorTenant,
-        actorPrivileged: isGrantorPrivilege(p?.privilege ?? f.actorPrivilege ?? f.actorRole),
-      },
-      index,
-    )
-    if (grant && grant.grantorTenant === victim && grant.granteeTenant === attacker) {
-      markTenantPairTainted(log, victim, attacker, f.exchangeId)
-      return f.exchangeId
-    }
+    const grant = detectCrossTenantSelfGrant(index, {
+      personaHandle: f.actor,
+      method: f.method,
+      url: f.pathAndQuery,
+      bodyText: f.rawRequestBody,
+    })
+    if (!grant || grant.granteeTenant !== attacker) continue
+    // Unattributed grantor (actor not a seeded tenant persona): fall back to the recorded actor tenant, else fail
+    // closed — an unattributed grant of the attacker persona poisons every victim tenant.
+    const grantor = grant.grantorTenant ?? (normTenant(f.actorTenant) || null)
+    if (grantor !== null && grantor !== victim) continue
+    markTenantPairTainted(log, victim, attacker, f.exchangeId)
+    return f.exchangeId
   }
   return null
 }
