@@ -92,7 +92,7 @@ export const ROLE_RANK: readonly string[] = [
 ]
 /** Canonical tier ladder for the C21 lattice: ranks at or above `admin` are `tenant_admin_or_owner`. */
 export const ROLE_LADDER: RoleLadder = { roles: ROLE_RANK, adminRank: ROLE_RANK.indexOf('admin') }
-const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(ROLE_RANK.slice(0, ROLE_RANK.indexOf('billing') + 1)) // superadmin .. billing
+const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
 const roleOf = (token: string): string | undefined => {

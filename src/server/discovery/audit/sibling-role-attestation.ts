@@ -29,10 +29,7 @@ import {
   type GuardLevelLead,
   type PolicyModel,
 } from './policy-model-extractor.ts'
-import {
-  canonicalRoleOperationKey,
-  type NextServerActionBinding,
-} from './policy-schema-premises.ts'
+import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
 
 /** Structural mirror of the kernel `IntraTenantRolePremise` members this attestation can emit. */
 export type AttestedRolePremise =
@@ -86,8 +83,6 @@ export interface SiblingAttestationOptions {
   readonly index?: RepoSourceIndex
   /** Prebuilt (memoized) policy model of the repo: skips extraction entirely (wins over `index`). */
   readonly model?: PolicyModel
-  /** Phase-0 live Server Actions bound onto `'use server'` handlers when the model is extracted here (no `model`). */
-  readonly runtimeServerActions?: readonly NextServerActionBinding[]
 }
 
 const no = (reason: SiblingAttestationRejectReason): SiblingRoleAttestation => ({
@@ -352,14 +347,7 @@ export function attestSiblingRolePremise(
   opts: SiblingAttestationOptions = {},
 ): SiblingRoleAttestation {
   const model =
-    opts.model ??
-    extractPolicyModel({
-      repoRoot,
-      ...(opts.index ? { index: opts.index } : {}),
-      ...(opts.runtimeServerActions?.length
-        ? { runtimeServerActions: opts.runtimeServerActions }
-        : {}),
-    })
+    opts.model ?? extractPolicyModel({ repoRoot, ...(opts.index ? { index: opts.index } : {}) })
   const is = (ref: string, sym: string, hint?: string, file?: string): boolean =>
     sym.toLowerCase() === ref.trim().toLowerCase() ||
     // A qualified (`Resolver.op`, `file.ts:op`) or opId-cited (`#gql:mutation:op`) ref names its bare symbol.

@@ -19,9 +19,10 @@
  *     error is input checking), or its result is discarded (`await call(..);`) / passed to `.use(..)` / returned
  *     (`return call(..)`, a concise arrow body `=> call(..)`) AND every same-named in-repo definition carries a live
  *     deny signal (the helper throws / rejects; an unresolved helper never counts). A definition with no deny exit of
- *     its own still denies when it discards / returns a call to a directly denying helper that forwards one of its own
- *     parameters as the role set (`{ roles }`, `roles: allowed`): ONE hop, never transitive. A boolean predicate has no
- *     deny exit, so returning it never guards. Assigned and property values are data, never a guard;
+ *     its own still denies when it discards / returns a call to a directly denying helper whose argument list forwards
+ *     the very declared parameter (positional slot, or destructured property key) that receives the role-set literal at
+ *     the guarded call site: ONE hop, never transitive, purely structural parameter forwarding. A boolean predicate has
+ *     no deny exit, so returning it never guards. Assigned and property values are data, never a guard;
  *   - a role-keyed object inside an array has no sibling element without a role-set key (`access: [{ roles }, { team }]`
  *     is an OR of grant paths, so the roles alone restrict nobody).
  * Language grammar only, zero target-app identifiers; every scan is bounded by the enclosing statement / file.
@@ -74,9 +75,8 @@ const USE_ARG_LEAD_RE = /\.\s*use\s*\(\s*$/
 const RETURNED_LEAD_RE = /(?:=>|\breturn)\s*(?:await\s+)?$/
 /** Callee identifier immediately followed by its argument list. */
 const CALL_SITE_RE = /([A-Za-z_$][\w$]*)\s*\(/g
-/** Role-set key bound to an identifier: `roles: allowed` (group 2) or shorthand `{ roles }` (group 1). */
-const ROLE_SET_KEY_IDENT_RE =
-  /\b(roles|[a-z]\w*Roles?)\s*(?::\s*([A-Za-z_$][\w$]*)\s*)?(?=[,}\]\n])/g
+const IDENT_TOKEN_RE = /[A-Za-z_$][\w$]*/g
+const IDENT_ONLY_RE = /^[A-Za-z_$][\w$]*$/
 /** Exit statement of a helper body: `throw`, promise `reject(..)`, or a 401 / 403 status response. */
 const DENY_EXIT_RE = /\bthrow\b|\breject\s*\(|\bstatus\s*[:(]\s*40[13]\b/
 
@@ -232,21 +232,90 @@ function negatedIfDenies(
   return deniesOnMatch('if ', `${cond}${tail}`, post) && tools.deniesAuthz(consequent)
 }
 
+/** Top-level comma-separated parts of `t` between `from` and `to` (bracket-balanced). */
+function topLevelParts(t: string, from: number, to: number): string[] {
+  const out: string[] = []
+  let s = from
+  for (let k = from, depth = 0; k <= to; k += 1) {
+    const c = t[k]
+    if (k < to && (c === '(' || c === '[' || c === '{')) depth += 1
+    else if (k < to && (c === ')' || c === ']' || c === '}')) depth -= 1
+    if (k === to || (c === ',' && depth === 0)) {
+      out.push(t.slice(s, k).trim())
+      s = k + 1
+    }
+  }
+  return out
+}
+
+/** Offset of the first top-level type annotation / optional mark / default of a declaration (or its length). */
+function bindingCut(t: string): number {
+  for (let k = 0, depth = 0; k < t.length; k += 1) {
+    const c = t[k]
+    if (c === '(' || c === '[' || c === '{') depth += 1
+    else if (c === ')' || c === ']' || c === '}') depth -= 1
+    else if (depth === 0 && (c === ':' || c === '=' || c === '?')) return k
+  }
+  return t.length
+}
+const bindingHead = (t: string): string => t.slice(0, bindingCut(t)).trim()
+
 /**
- * True when unit `u` (live lines `ls`) discards / returns a call to a directly denying in-repo helper (`direct`) whose
- * argument list binds a role-set key to one of `u`'s own parameters. Fail-closed: a unit whose first parameter list is
- * not immediately followed by its body (`=>` / `{` / return type) has no resolvable parameters.
+ * Forwardable slots of the declared parameter `t` at position `i`: `#i` binds the whole positional parameter, `.key`
+ * one destructured object property. Rest elements and nested patterns bind no slot; any other shape is unresolvable
+ * (`undefined`, fail-closed for the whole parameter list).
  */
-function forwardsToDenier(
+function paramSlots(t: string, i: number): Array<readonly [string, string]> | undefined {
+  const head = bindingHead(t.replace(/^\.\.\./, ''))
+  if (IDENT_ONLY_RE.test(head)) return [[`#${i}`, head]]
+  if (!head.startsWith('{') || !head.endsWith('}')) return undefined
+  const out: Array<readonly [string, string]> = []
+  for (const prop of topLevelParts(head, 1, head.length - 1)) {
+    if (!prop || prop.startsWith('...')) continue
+    const cut = bindingCut(prop),
+      key = prop.slice(0, cut).trim()
+    const value = prop[cut] === ':' ? bindingHead(prop.slice(cut + 1)) : key
+    if (IDENT_ONLY_RE.test(key) && IDENT_ONLY_RE.test(value)) out.push([`.${key}`, value])
+  }
+  return out
+}
+
+/** Identifiers referenced as values inside `mk[from, to)`: property names (`a.b`, `a?.b`) and object keys excluded. */
+function valueIdents(mk: string, from: number, to: number): Set<string> {
+  const refs = new Set<string>()
+  for (const m of mk.slice(from, to).matchAll(IDENT_TOKEN_RE)) {
+    const at = from + m.index,
+      prev = prevNonSpace(mk, at)
+    if (IDENT_CHAR_RE.test(mk[at - 1] ?? '')) continue
+    if (mk[prev] === '.' && mk.slice(prev - 2, prev + 1) !== '...') continue
+    if (mk[nextNonSpace(mk, at + m[0].length)] === ':') continue
+    refs.add(m[0])
+  }
+  return refs
+}
+
+/**
+ * Parameter slots unit `u` (live lines `ls`) forwards into a discarded / returned call to a directly denying in-repo
+ * helper (`direct`): a slot counts when its declared binding is referenced as a value in that call's argument list.
+ * Fail-closed: a unit whose first parameter list is not immediately followed by its body (`=>` / `{` / return type), or
+ * holds an unresolvable parameter shape, forwards nothing.
+ */
+function forwardedSlots(
   ls: readonly string[],
   u: CallArgUnitLike,
   direct: ReadonlyMap<string, boolean>,
-): boolean {
+): Set<string> {
+  const out = new Set<string>()
   const mk = maskSource(ls.slice(u.start - 1, u.end).join('\n'))
   const p0 = mk.indexOf('('),
     p1 = p0 < 0 ? -1 : closeOf(mk, p0)
-  if (p1 < 0 || !/^\s*(?:=>|\{|:)/.test(mk.slice(p1 + 1))) return false
-  const params = new Set(mk.slice(p0 + 1, p1).match(/[A-Za-z_$][\w$]*/g) ?? [])
+  if (p1 < 0 || !/^\s*(?:=>|\{|:)/.test(mk.slice(p1 + 1))) return out
+  const bindings: Array<readonly [string, string]> = []
+  for (const [i, part] of topLevelParts(mk, p0 + 1, p1).entries()) {
+    const slots = part ? paramSlots(part, i) : []
+    if (!slots) return out
+    bindings.push(...slots)
+  }
   for (const m of mk.slice(p1 + 1).matchAll(CALL_SITE_RE)) {
     const at = p1 + 1 + m.index,
       open = at + m[0].length - 1
@@ -256,11 +325,22 @@ function forwardsToDenier(
     if (!DISCARDED_LEAD_RE.test(lead) && !RETURNED_LEAD_RE.test(lead)) continue
     const close = closeOf(mk, open)
     if (close < 0) continue
-    for (const k of mk.slice(open + 1, close).matchAll(ROLE_SET_KEY_IDENT_RE)) {
-      if (params.has(k[2] ?? k[1]!)) return true
-    }
+    const refs = valueIdents(mk, open + 1, close)
+    for (const [slot, name] of bindings) if (refs.has(name)) out.add(slot)
   }
-  return false
+  return out
+}
+
+/** Index of the top-level argument of the call opened at `open` that holds offset `at`. */
+function argIndexAt(mk: string, open: number, at: number): number {
+  let n = 0
+  for (let k = open + 1, depth = 0; k < at; k += 1) {
+    const c = mk[k]
+    if (c === '(' || c === '[' || c === '{') depth += 1
+    else if (c === ')' || c === ']' || c === '}') depth -= 1
+    else if (c === ',' && depth === 0) n += 1
+  }
+  return n
 }
 
 /** Every token of a role-set literal is a privileged role. */
@@ -307,15 +387,28 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
     if (list) list.push(u)
     else byFile.set(u.file, [u])
   }
-  // One bounded hop over the DIRECT deny map: a delegating wrapper denies when every same-named definition denies
-  // directly or forwards its own role-set parameter to a directly denying helper whose result it discards / returns.
-  const direct = new Map(denies),
-    hop = new Map<string, boolean>()
+  // One bounded hop over the DIRECT deny map: a delegating definition (no deny exit of its own) denies only through the
+  // parameter slots it forwards into a discarded / returned call to a directly denying helper; the slots of every
+  // same-named delegating definition intersect (a directly denying definition admits every slot).
+  const hop = new Map<string, ReadonlySet<string>>()
   for (const u of units) {
-    if (direct.get(u.name) === true) continue
-    hop.set(u.name, (hop.get(u.name) ?? true) && forwardsToDenier(liveLines(u.file), u, direct))
+    if (denies.get(u.name) === true || denyExit(u)) continue
+    const slots = forwardedSlots(liveLines(u.file), u, denies),
+      prev = hop.get(u.name)
+    hop.set(u.name, prev ? new Set([...prev].filter(x => slots.has(x))) : slots)
   }
-  for (const [name, d] of hop) if (d) denies.set(name, true)
+  /** The call-site role set reaches a forwarded slot of a 1-hop delegating callee (positional or direct object key). */
+  const viaHop = (
+    mk: string,
+    call: EnclosingCall,
+    at: number,
+    key: string | undefined,
+  ): boolean => {
+    const slots = hop.get(call.callee)
+    if (!slots?.size) return false
+    if (slots.has(`#${argIndexAt(mk, call.open, call.path.at(-1) ?? at)}`)) return true
+    return call.path.length === 1 && mk[call.path[0]!] === '{' && slots.has(`.${key}`)
+  }
   for (const f of files) {
     const owners = byFile.get(f.rel)
     if (!owners || !TS_EXT_RE.test(f.ext)) continue
@@ -327,10 +420,17 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
       readonly at: number
       readonly roles: string[]
       readonly keyed: boolean
+      readonly key?: string
     }> = []
     for (const m of src.matchAll(ROLE_SET_KEY_RE)) {
-      if (mk[m.index] === src[m.index])
-        anchors.push({ at: m.index, roles: privilegedSet(m[1] ?? m[2] ?? '', tools), keyed: true })
+      if (mk[m.index] !== src[m.index]) continue
+      const roles = privilegedSet(m[1] ?? m[2] ?? '', tools)
+      anchors.push({
+        at: m.index,
+        roles,
+        keyed: true,
+        key: m[0].slice(0, m[0].indexOf(':')).trim(),
+      })
     }
     for (const m of src.matchAll(ROLE_ARRAY_RE)) {
       const prev = mk[prevNonSpace(mk, m.index)],
@@ -356,7 +456,7 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
         : (DISCARDED_LEAD_RE.test(lead) ||
             USE_ARG_LEAD_RE.test(lead) ||
             RETURNED_LEAD_RE.test(lead)) &&
-          denies.get(call.callee) === true
+          (denies.get(call.callee) === true || viaHop(mk, call, a.at, a.key))
       if (!guarded) continue
       const line = src.slice(0, a.at).split('\n').length
       const unit = owners

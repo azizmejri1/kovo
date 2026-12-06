@@ -2,9 +2,11 @@
  * Next.js App Router Server Action role premises (framework grammar only, zero app identifiers):
  *   - HOF-wrapped builder chains (`client.inputSchema(Z).action(withWrapper(.., async () => ..))`) resolve to the real
  *     exported action symbol (never the inner wrapper) and bind Phase-0 `POST <page>#next-action:<id>` keys;
- *   - a 1-hop delegating authz wrapper (returned from a concise arrow) guards only when it forwards its role-set parameter
- *     to a directly denying helper; boolean predicates and non-forwarding wrappers bind nothing (0 FP);
- *   - `billing` is a privileged floor; mixed OR-grant access arrays (org roles OR project-team membership) mint nothing;
+ *   - a 1-hop delegating authz wrapper (returned from a concise arrow / discarded) guards only when it structurally
+ *     forwards the declared parameter that receives the call-site role set (destructured key or positional slot) into a
+ *     directly denying helper; boolean predicates and wrappers forwarding only other parameters bind nothing (0 FP);
+ *   - org-only privileged role sets bind their floor; mixed OR-grant access arrays (org roles OR project-team membership)
+ *     mint nothing;
  *   - premise lookup and sibling attestation bind a Server Action by its action id on any page (`/`, env A, env B), cite
  *     `file#symbol` / `#next-action:<id>` refs, and fall back to the operation's own premise (vuln twin binds, clean twin
  *     binds nothing).
@@ -208,6 +210,12 @@ export const updateOrgIgnoringRoles = async ({ userId, organizationId, roles, da
   await checkAuthorizationUpdated({ userId, organizationId, access: [{ type: 'organization', roles: ownRoles }] })
   return persistOrganization(organizationId, data)
 }
+export async function requireOrgRole(userId: string, organizationId: string, allowed: string[]) {
+  await checkAuthorizationUpdated({ userId, organizationId, access: [{ type: 'organization', roles: allowed }] })
+}
+export async function requireOrgMember(userId: string, organizationId: string, allowed: string[]) {
+  await checkAuthorizationUpdated({ userId, organizationId, access: [{ type: 'organization', roles: memberRoles }] })
+}
 `
 const conciseAction = (name: string, callee: string): string => `
 export const ${name} = authenticatedActionClient
@@ -222,7 +230,17 @@ export const ${name} = authenticatedActionClient
   )
 `
 
-test('1-hop delegating wrapper returned from a concise arrow guards; predicates and non-forwarding wrappers mint nothing', () => {
+/** Discarded positional call: the role array is the wrapper's third argument. */
+const positionalAction = (name: string, callee: string): string => `
+export const ${name} = authenticatedActionClient
+  .inputSchema(ZOrganizationInput)
+  .action(async ({ ctx, parsedInput }) => {
+    await ${callee}(ctx.user.id, parsedInput.organizationId, ['owner', 'manager'])
+    return await persistOrganization(parsedInput.organizationId, parsedInput.data)
+  })
+`
+
+test('1-hop delegating wrapper guards only through the forwarded role-set slot; predicates and other-slot forwarding mint nothing', () => {
   const m = modelOf({
     [MIDDLEWARE]: middleware,
     [HELPERS]: helpers,
@@ -230,36 +248,38 @@ test('1-hop delegating wrapper returned from a concise arrow guards; predicates 
       conciseAction('transferOwnershipAction', 'updateOrgWithAccess'),
       conciseAction('archiveOrganizationAction', 'hasOrgRole'),
       conciseAction('renameOrganizationAction', 'updateOrgIgnoringRoles'),
+      positionalAction('updateOrganizationPlanAction', 'requireOrgRole'),
+      positionalAction('updateOrganizationLogoAction', 'requireOrgMember'),
     ),
   })
   const owned = m.rolePremises.filter(
     p => p.kind === 'whitebox_guard_premise' && p.file === ACTIONS,
   )
   assert.deepEqual(
-    owned.map(p => `${p.operationHint} [${p.requiredRoles.join('|')}]`),
-    ['transferOwnershipAction [owner]'],
-    'only the forwarding wrapper over a denying helper guards (boolean predicate / ignored roles: 0 FP)',
+    owned.map(p => `${p.operationHint} [${p.requiredRoles.join('|')}]`).sort(),
+    ['transferOwnershipAction [owner]', 'updateOrganizationPlanAction [owner|manager]'],
+    'only wrappers forwarding the role-set slot to a denying helper guard (predicate / other-slot forwarding: 0 FP)',
   )
 })
 
-// ---- 3. billing floor + mixed OR-grant ----------------------------------------------------------------------------
+// ---- 3. org-only privileged floor + mixed OR-grant -----------------------------------------------------------------
 
-test('org-only roles naming billing bind a billing floor; a mixed OR-grant access array mints no org-role premise', () => {
-  const billing = modelOf(
+test('org-only privileged roles bind their floor; a mixed OR-grant access array mints no org-role premise', () => {
+  const orgOnly = modelOf(
     {
       [MIDDLEWARE]: middleware,
       [ACTIONS]: actionsFile(
-        hofAction('updateOrganizationNameAction', orgAccess(`'owner', 'manager', 'billing'`)),
+        hofAction('updateOrganizationNameAction', orgAccess(`'owner', 'manager', 'admin'`)),
       ),
     },
     ACTIONS_AT(ENV_A),
   )
-  assert.deepEqual(guardPremises(billing), [
-    `POST ${ENV_A}#next-action:${UPDATE_ID} [owner|manager|billing]`,
+  assert.deepEqual(guardPremises(orgOnly), [
+    `POST ${ENV_A}#next-action:${UPDATE_ID} [owner|admin|manager]`,
   ])
   assert.equal(
-    resolveVerifiedRolePremise(billing, `POST ${ENV_A}#next-action:${UPDATE_ID}`)?.requiredRole,
-    'billing',
+    resolveVerifiedRolePremise(orgOnly, `POST ${ENV_A}#next-action:${UPDATE_ID}`)?.requiredRole,
+    'manager',
   )
   const mixed = modelOf(
     {
@@ -313,7 +333,8 @@ test('a next-action premise paired on / or env A binds a probe posted from env B
 
 test('attestSiblingRolePremise binds runtime Server Actions via file#symbol and #next-action refs', () => {
   withRepo(VULN, root => {
-    const opts = { runtimeServerActions: ACTIONS_AT(ENV_A), operationKey: ENV_B_KEY(ROTATE_ID) }
+    const model = extractPolicyModel({ repoRoot: root, runtimeServerActions: ACTIONS_AT(ENV_A) })
+    const opts = { model, operationKey: ENV_B_KEY(ROTATE_ID) }
     for (const [handlerRef, siblingRef] of [
       [`#next-action:${ROTATE_ID}`, `${ACTIONS}#updateOrganizationNameAction`],
       [`POST /#next-action:${ROTATE_ID}`, `/repo/${ACTIONS}#updateOrganizationNameAction`],
@@ -346,7 +367,7 @@ test('resolveHostRolePremises falls back to the own premise on omitted oracle / 
   const replay = { operationKey: ENV_B_KEY(DELETE_ID), rounds: [] }
   withRepo(VULN, root => {
     const attest = attestSiblingRolePremise(root, refs.handlerRef, refs.siblingRef, {
-      runtimeServerActions: ACTIONS_AT(ENV_A),
+      model: extractPolicyModel({ repoRoot: root, runtimeServerActions: ACTIONS_AT(ENV_A) }),
       operationKey: replay.operationKey,
     })
     assert.deepEqual(attest, { attested: false, reason: 'handler_not_weaker' })
