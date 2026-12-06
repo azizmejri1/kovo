@@ -624,9 +624,7 @@ export function collectGuardBodyVerdicts(
   const calleeNames = new Set([...defs.values()].flat().filter(needsCallee).flatMap(d => d.calls.map(c => c.name)))
   const calleeTexts = (): string[] => {
     if (!calleeFiles) return texts
-    const acc: string[] = []
-    for (const f of calleeFiles) { if (acc.length >= MAX_VACUOUS_GUARD_FILES) break; acc.push(f.content ?? f.text ?? '') }
-    return acc
+    return Array.from(calleeFiles, f => f.content ?? f.text ?? '')
   }
   const callees = calleeNames.size ? collectCalleeEvidence(calleeTexts(), calleeNames) : new Map<string, CalleeEvidence[]>()
   const out = new Map<string, GuardBodyEvidence>()

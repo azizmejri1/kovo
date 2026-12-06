@@ -18,6 +18,7 @@ import test from 'node:test'
 import {
   classifyGuardBody,
   collectGuardBodyVerdicts,
+  MAX_VACUOUS_GUARD_FILES,
 } from '../src/server/discovery/audit/guard-body-liveness.ts'
 import { collectMixinFactoryVerdicts } from '../src/server/discovery/audit/policy-callee-guards.ts'
 import {
@@ -147,6 +148,19 @@ test('policy delegate guards: admin only from the structural 1-hop callee body; 
     collectMixinFactoryVerdicts(files.map(text => ({ text }))).get('AccessPolicyGuard')?.admin
   assert.equal(mixinAdmin([arrow, POLICY_SERVICE]), true)
   assert.equal(mixinAdmin([arrow]), false)
+  // The callee index is the caller's already-budgeted repo index: no second silent file cut drops a late callee
+  // (27k-file monorepos), while a vacuous late callee still fails closed.
+  const filler = Array.from({ length: MAX_VACUOUS_GUARD_FILES + 1 }, () => '')
+  assert.equal(
+    mixinAdmin([arrow, ...filler, POLICY_SERVICE]),
+    true,
+    'callee past the guard-scan file budget',
+  )
+  assert.equal(
+    mixinAdmin([arrow, ...filler, VACUOUS_SERVICE]),
+    false,
+    'vacuous callee past the budget',
+  )
   // Fail closed: vacuous callee, a return-only callee whose result is discarded, two disagreeing callee definitions.
   assert.equal(verdictOf([policyGuard(DELEGATE_ONLY), VACUOUS_SERVICE])?.verdict, 'unknown')
   assert.equal(verdictOf([policyGuard(DELEGATE_ONLY), RETURN_ONLY_SERVICE])?.verdict, 'unknown')
