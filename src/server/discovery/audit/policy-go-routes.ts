@@ -22,6 +22,8 @@ export interface GoRouteBinding {
   readonly path: string
   readonly symbol: string
   readonly qualifier?: string
+  /** Selector chain before the symbol when it is a struct-field method expression (`hs.svc.Handle` -> hs, svc). */
+  readonly selector?: readonly string[]
   readonly roles: readonly string[]
   readonly file: string
   readonly line: number
@@ -60,6 +62,8 @@ const WITH_HEAD_RE = /(?:\b(\w+)\s*:?=\s*)?(?:\b(\w+)|(\)))\s*\.\s*With\s*$/
 const ALIAS_RE = /\b(\w+)\s*(?::=|=(?!=))\s*([^\n;]+)/g
 const IDENT_RE = /[A-Za-z_]\w*/g
 const PARAM_SEG_RE = /^(?::|\*|\{|<)/
+/** Trailing dotted selector chain of a handler expression prefix (`wrap(hs.svc.` -> `hs.svc.`). */
+const SELECTOR_TAIL_RE = /(?:\b[A-Za-z_]\w*\s*\.\s*)+$/
 
 const uniq = <T>(xs: readonly T[]): T[] => [...new Set(xs)]
 const idents = (s: string): string[] => s.match(IDENT_RE) ?? []
@@ -384,6 +388,7 @@ function fileRoutes(
     const hText = text.slice(last[0], last[1])
     const before = hText.slice(0, hText.lastIndexOf(symbol)).trimEnd()
     const qualifier = before.endsWith('.') ? idents(before).pop() : undefined
+    const selector = idents(SELECTOR_TAIL_RE.exec(before)?.[0] ?? '')
     const chain = m[1] === ')' ? withChainAt(masked, m.index) : undefined
     const chained =
       m[1] !== ')' ? [] : (chain?.mw ?? [[masked.lastIndexOf('\n', m.index) + 1, m.index] as Span])
@@ -395,6 +400,7 @@ function fileRoutes(
       path: joinPath(ctx.prefix, path),
       symbol,
       ...(qualifier ? { qualifier } : {}),
+      ...(selector.length >= 2 ? { selector } : {}),
       roles: uniq([...ctx.roles, ...own]),
       file: f.rel,
       line: lineAt(text, m.index),
@@ -441,13 +447,44 @@ export interface GoUnitShape {
 }
 
 const RECV_VAR_RE = /^\s*func\s*\(\s*(\w+)\s/
+const RECV_TYPE_RE = /^\s*func\s*\(\s*\w+\s+\*?\s*([A-Za-z_]\w*)/
+const STRUCT_DECL_RE = /\btype\s+[A-Za-z_]\w*\s+struct\s*\{/g
+/** One named struct field line: `Name, Other *pkg.Type` + optional (masked) tag; embedded / composite types never match. */
+const STRUCT_FIELD_RE =
+  /^\s*([^\W\d]\w*(?:\s*,\s*[^\W\d]\w*)*)\s+\*?(?:([^\W\d]\w*)\.)?([^\W\d]\w*)\s*(?:`[^`]*`\s*)?$/
 const dirName = (rel: string): string => rel.split('/').slice(-2, -1)[0] ?? ''
+
+interface GoFieldType {
+  /** Package qualifier of the field type (`pushhttp` in `*pushhttp.Gateway`), else the declaring file's package dir. */
+  readonly pkg: string
+  readonly type: string
+}
+/** Named struct field -> declared field types across every Go struct in the index (tags / comments masked out). */
+function goStructFieldTypes(files: readonly RepoSourceFile[]): Map<string, GoFieldType[]> {
+  const out = new Map<string, GoFieldType[]>()
+  for (const f of files) {
+    if (f.ext !== '.go' || !f.text.includes('struct')) continue
+    const masked = maskGoSource(f.text)
+    for (const m of masked.matchAll(STRUCT_DECL_RE)) {
+      const open = m.index + m[0].length - 1
+      for (const line of masked.slice(open + 1, matchClose(masked, open)).split('\n')) {
+        const fm = STRUCT_FIELD_RE.exec(line)
+        if (!fm) continue
+        const type: GoFieldType = { pkg: fm[2] ?? dirName(f.rel), type: fm[3]! }
+        for (const name of fm[1]!.split(',').map(n => n.trim()))
+          out.set(name, [...(out.get(name) ?? []), type])
+      }
+    }
+  }
+  return out
+}
 
 /**
  * Bind Go route-table entries onto handler units: the full `METHOD /path` becomes the unit's route hint and the
  * group / route middleware roles (when EVERY registration of the handler requires them) become a `middleware` guard.
- * A symbol binds to the unit whose receiver variable / package matches the handler qualifier, else to the only Go
- * unit of that name; ambiguous symbols never bind. Returns the units bound this way.
+ * A symbol binds to the unit whose receiver variable / package matches the handler qualifier, or (struct-field method
+ * expression `hs.svc.Handle`) whose receiver type is the field's declared type, else to the only Go unit of that name;
+ * ambiguous symbols never bind. Returns the units bound this way.
  */
 export function applyGoRouteTable<U extends GoUnitShape>(
   units: readonly U[],
@@ -462,13 +499,26 @@ export function applyGoRouteTable<U extends GoUnitShape>(
   const byName = new Map<string, U[]>()
   for (const u of units) if (u.lang === 'go') byName.set(u.name, [...(byName.get(u.name) ?? []), u])
   const regs = new Map<U, GoRouteBinding[]>()
+  let fieldTypes: Map<string, GoFieldType[]> | undefined
+  const declOf = (u: U): string => textOf.get(u.file)?.[u.start - 1] ?? ''
   for (const b of table) {
     const cands = byName.get(b.symbol) ?? []
-    const recvOf = (u: U): string | undefined =>
-      RECV_VAR_RE.exec(textOf.get(u.file)?.[u.start - 1] ?? '')?.[1]
     const qualified = b.qualifier
-      ? cands.filter(u => recvOf(u) === b.qualifier || dirName(u.file) === b.qualifier)
+      ? cands.filter(
+          u => RECV_VAR_RE.exec(declOf(u))?.[1] === b.qualifier || dirName(u.file) === b.qualifier,
+        )
       : []
+    // Struct-field method expression (`hs.svc.Handle`): bind through the field's declared type to the one method
+    // whose receiver type (and package dir) it names; an interface / unknown / ambiguous field type adds nothing.
+    if (!qualified.length && b.selector && b.qualifier) {
+      fieldTypes ??= goStructFieldTypes(files)
+      const types = fieldTypes.get(b.qualifier) ?? []
+      const viaField = cands.filter(u => {
+        const recvType = RECV_TYPE_RE.exec(declOf(u))?.[1]
+        return types.some(t => t.type === recvType && t.pkg === dirName(u.file))
+      })
+      if (viaField.length === 1) qualified.push(viaField[0]!)
+    }
     const pick = qualified.length ? qualified : cands
     if (pick.length !== 1) continue
     regs.set(pick[0]!, [...(regs.get(pick[0]!) ?? []), b])
