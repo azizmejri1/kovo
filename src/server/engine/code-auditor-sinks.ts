@@ -14,10 +14,14 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   buildRepoSourceIndex,
-  orderRepoWalkEntries,
   type RepoSourceFile,
   type RepoSourceIndex,
 } from '../discovery/audit/data-access-obligations.ts'
+import {
+  TEMPLATE_LANGUAGE_EXTS,
+  TEMPLATE_SKIP_FILENAMES,
+  templateSites,
+} from '../discovery/audit/sink-template-family.ts'
 import {
   resolveCodeAuditorSinkScanBudgets,
   SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
@@ -74,19 +78,12 @@ export interface CodeAuditorSinkScanTruncation {
 const isCommentLine = (line: string): boolean => /^\s*(\/\/|#(?!\{)|\*|\/\*|--)/.test(line)
 
 /**
- * Template-language files the shared source walk never reads (Velocity / FreeMarker / Twig / ERB views, and XML
- * documents that embed template macros). Their directives start with `#` / `<#`, so they use their own comment syntax.
+ * Template-language files (`TEMPLATE_LANGUAGE_EXTS`, shared with the sink compiler) use their own comment syntax; the
+ * supplemental template walk reads them plus Groovy scripts (code-shaped).
  */
-const TEMPLATE_LANGUAGE_EXTS: ReadonlySet<string> = new Set([
-  '.vm',
-  '.ftl',
-  '.twig',
-  '.erb',
-  '.xml',
-])
-/** Extensions the supplemental template walk reads: template languages plus Groovy scripts (code-shaped). */
 const TEMPLATE_WALK_EXTS: ReadonlySet<string> = new Set([...TEMPLATE_LANGUAGE_EXTS, '.groovy'])
-const isTemplateCommentLine = (line: string): boolean => /^\s*(##|#\*|<#--|\{#|<%#|<!--)/.test(line)
+const isTemplateCommentLine = (line: string): boolean =>
+  /^\s*(##|#\*|<#--|\{#|<%#|<%--|<!--)/.test(line)
 /** JVM-style `import a.b.C;` / `package a.b;` declarations name a type, never call it. */
 const isJvmDeclarationLine = (line: string): boolean =>
   /^\s*(import(\s+static)?|package)\s+[\w.]+(\.\*)?\s*;?\s*$/.test(line)
@@ -172,16 +169,20 @@ function isSqlSink(line: string): boolean {
   return false
 }
 
-/** JVM / server template + expression engines evaluating a runtime string (Java, Groovy, Kotlin, or embedded macros). */
+/**
+ * JVM / server template + expression engines evaluating a runtime string (Java, Groovy, Kotlin, or embedded macros).
+ * Evaluation CALL shapes only: a bare engine type name (field / parameter / return type) is never a sink.
+ */
 const ENGINE_TEMPLATE_EVAL: readonly RegExp[] = [
-  /\bVelocity\.evaluate\s*\(|\bVelocityEngine\b/,
+  /\bVelocity\.evaluate\s*\(/,
   /[Vv]elocity\w*(\(\s*\))?\.evaluate\s*\(/,
-  /\bGroovyShell\b|\bGroovyClassLoader\b/,
+  /\bnew\s+GroovyShell\s*\([^)]*\)\s*\.(evaluate|parse|run)\s*\(/,
+  /\bnew\s+GroovyClassLoader\s*\([^)]*\)\s*\.parseClass\s*\(|\.parseClass\s*\(\s*[A-Za-z_$]/,
+  /\b\w*([Ss]hell|[Ee]ngine)\.(evaluate|eval|parse)\s*\(\s*[A-Za-z_$]/,
   /\bEval\.(me|x|xy|xyz)\s*\(/,
   /\bnew\s+ScriptEngineManager\s*\(|\.getEngineBy(Name|Extension|MimeType)\s*\(/,
   /\bnew\s+Template\s*\([^)]*\bnew\s+StringReader\s*\(|\bnew\s+StringTemplateLoader\s*\(/,
   /\bnew\s+JexlBuilder\s*\(|\b\w*[Jj]exl\w*\.create(Expression|Script)\s*\(/,
-  /\bSpelExpressionParser\b/,
   /\.parseExpression\s*\(\s*[A-Za-z_$]/,
   /\b(Ognl|MVEL)\.(getValue|setValue|parseExpression|eval|executeExpression|compileExpression)\s*\(/,
 ]
@@ -192,6 +193,7 @@ const TEMPLATE_DIRECTIVE_EVAL: readonly RegExp[] = [
   /[\w)\]]\?(eval|interpret)(?![\w=])/,
   /[\w")\]]\?new\s*\(/,
   /\btemplate_from_string\s*\(/,
+  /\.(parseContent|renderText|getRenderedContent|parseGroovyFromString)\s*\(\s*["']?\$/,
 ]
 
 const TEMPLATE_EVAL: readonly RegExp[] = [
@@ -491,17 +493,26 @@ function derivedBuildersOf(index: RepoSourceIndex): Set<string> {
 
 // ---- index + render --------------------------------------------------------------------------------------------
 
+/** Template documents: taint-proven sink-compiler sites first, then directive-level matches (deduped by line). */
 function sinksOfFile(file: RepoSourceFile): CodeAuditorSinkSite[] {
-  const out: CodeAuditorSinkSite[] = []
-  const comment = TEMPLATE_LANGUAGE_EXTS.has(file.ext) ? isTemplateCommentLine : isCommentLine
+  const template = TEMPLATE_LANGUAGE_EXTS.has(file.ext)
+  const out: CodeAuditorSinkSite[] = template
+    ? templateSites(file.rel, file.text).map(t => ({
+        file: file.rel,
+        line: t.line,
+        sinkClass: t.kind === 'dynamic_sql_query' ? 'sql_interpolation' : 'template_eval',
+      }))
+    : []
+  const proven = new Set(out.map(s => s.line))
+  const comment = template ? isTemplateCommentLine : isCommentLine
   const lines = file.text.split('\n')
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!
-    if (comment(line)) continue
+    if (proven.has(i + 1) || comment(line)) continue
     const sinkClass = sinkClassOf(line, file.ext)
     if (sinkClass !== null) out.push({ file: file.rel, line: i + 1, sinkClass })
   }
-  return out
+  return out.sort((a, b) => a.line - b.line)
 }
 
 /** Scan an already-walked repo source index (pure; no I/O). */
@@ -585,7 +596,8 @@ function scanTemplateFiles(repoDir: string, budgets: ScanBudgets): TemplateWalk 
   const visit = (abs: string, rel: string, depth: number): void => {
     let names: string[]
     try {
-      names = orderRepoWalkEntries(readdirSync(abs))
+      // Lexical order: template / view modules (`*-ui`, `*-web`, `webapp`) are never demoted behind code modules.
+      names = [...readdirSync(abs)].sort()
     } catch {
       return
     }
@@ -595,7 +607,7 @@ function scanTemplateFiles(repoDir: string, budgets: ScanBudgets): TemplateWalk 
         truncated = true
         return
       }
-      if (name.startsWith('.')) continue
+      if (name.startsWith('.') || TEMPLATE_SKIP_FILENAMES.has(name)) continue
       const childAbs = join(abs, name)
       const childRel = rel ? `${rel}/${name}` : name
       const st = lstatSync(childAbs, { throwIfNoEntry: false })
@@ -679,14 +691,29 @@ const SINK_CLASS_ORDER: readonly CodeAuditorSinkClass[] = [
   'outbound_fetch',
 ]
 
-/** Round-robin across sink classes so one noisy class never crowds the others out of the rendered lane. */
-function interleaveByClass(sinks: readonly CodeAuditorSinkSite[]): CodeAuditorSinkSite[] {
-  const byClass = SINK_CLASS_ORDER.map(c => sinks.filter(s => s.sinkClass === c))
-  const out: CodeAuditorSinkSite[] = []
-  for (let k = 0; out.length < sinks.length; k += 1) {
-    for (const lane of byClass) if (k < lane.length) out.push(lane[k]!)
+const isTemplateSink = (s: CodeAuditorSinkSite): boolean =>
+  TEMPLATE_LANGUAGE_EXTS.has(s.file.slice(s.file.lastIndexOf('.')).toLowerCase())
+
+function roundRobin<T>(lanes: readonly (readonly T[])[]): T[] {
+  const total = lanes.reduce((n, lane) => n + lane.length, 0)
+  const out: T[] = []
+  for (let k = 0; out.length < total; k += 1) {
+    for (const lane of lanes) if (k < lane.length) out.push(lane[k]!)
   }
   return out
+}
+
+/**
+ * Round-robin across sink classes so one noisy class never crowds the others out of the rendered lane; inside a class,
+ * template-document sinks alternate with code sinks (template first) so code type noise never starves templates.
+ */
+function interleaveByClass(sinks: readonly CodeAuditorSinkSite[]): CodeAuditorSinkSite[] {
+  return roundRobin(
+    SINK_CLASS_ORDER.map(c => {
+      const lane = sinks.filter(s => s.sinkClass === c)
+      return roundRobin([lane.filter(isTemplateSink), lane.filter(s => !isTemplateSink(s))])
+    }),
+  )
 }
 
 /** Compact `file:line class` render for the auditor's system prefix; empty string when nothing was found. */

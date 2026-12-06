@@ -569,6 +569,13 @@ export const MAX_SINK_CALL_DEPTH = 3
 /** Route-IR `'use server'` binding: page -> layout / client wrappers -> action module hops (`importDepth` truncation). */
 export const MAX_SERVER_ACTION_BIND_DEPTH = 6
 export const SINK_REACH_FANOUT_MAX = 64
+/** Template sink indexing bounds (reverse include walk, live-route projection, taint fixpoint; truncation reported). */
+export const TEMPLATE_SINK_SCAN_BUDGETS = {
+  maxIncludeHops: 4,
+  maxIncludeCallersPerTemplate: 8,
+  maxLiveRoutesPerTemplate: 2,
+  maxTaintPasses: 2,
+} as const
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
 export const OPENAPI_DECLARED_OPERATIONS_MAX = 2_000
 // C21 W1-A session SCA x config pass (catalog-only, Trivy off): physical ceiling on in-scope app units scanned per run
