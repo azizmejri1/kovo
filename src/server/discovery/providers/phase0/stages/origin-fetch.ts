@@ -65,7 +65,8 @@ export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): voi
   ): Promise<BrokerExchangeResult | null> => {
     if (oc.originHalted || signal.aborted) return null
     const effectiveCap = opts?.exceedCap ? perOriginCap + navOverflow : perOriginCap
-    if (opts?.lane ? opts.lane.used >= opts.lane.ceiling : oc.originUsed >= effectiveCap) return null
+    if (opts?.lane ? opts.lane.used >= opts.lane.ceiling : oc.originUsed >= effectiveCap)
+      return null
     if (run.requestsUsed >= prepassCeiling) {
       run.prepassBlocked += 1
       return null
