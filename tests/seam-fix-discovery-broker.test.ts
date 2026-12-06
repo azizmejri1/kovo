@@ -16,7 +16,7 @@ import { resolveRunOriginBudgetBreaker } from '../src/server/boundary/transport/
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { codeRoutesProviders, repoQualifiedPath, repoRelativeCodeLocation } from '../src/server/discovery/providers/code-routes.ts'
 import { foldOperationLedgerIntoSurface, runPhase0DiscoverySpi, type Phase0SurfaceClassifier } from '../src/server/discovery/providers/index.ts'
-import { crawlStateGraph, runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
+import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import { createBroker } from '../src/server/execution.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { buildStaticWorkspaceSnapshot } from '../src/server/static-workspace-snapshot.ts'
@@ -216,20 +216,6 @@ describe('discovery/broker seam wiring', () => {
     assert.ok(visits.length > 0, 'Phase-0 browser crawl ran')
     const hashes = visits[0]!.apqVerifiedReadOnlyHashes as ReadonlySet<string> | undefined
     assert.ok(hashes?.has(createHash('sha256').update(GQL_QUERY).digest('hex')), 'bundle-verified read-only APQ hash forwarded to the browser visit')
-  })
-
-  test('crawlStateGraph forwards bundle-verified APQ hashes on every visit request', async t => {
-    const { storage } = makeStore(t, 'seam-crawl-db-')
-    const setup = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 1 })
-    const visits: Array<Record<string, unknown>> = []
-    const hashes = new Set(['a'.repeat(64)])
-    await crawlStateGraph({
-      storage, runId: setup.runId, scopeRevision: 1, origin: ORIGIN, maxPages: 1, grant: grantFor([ORIGIN]), signal: AbortSignal.timeout(5_000),
-      browser: { visitPage: async (req: Record<string, unknown>) => { visits.push(req); throw new Error('fake browser') } } as never,
-      apqVerifiedReadOnlyHashes: hashes,
-    })
-    assert.ok(visits.length >= 1)
-    assert.equal(visits[0]!.apqVerifiedReadOnlyHashes, hashes)
   })
 
   test('production createBroker constructs the run-scoped OriginBudgetBreaker (pre-dial wire budget + tarpit)', async t => {

@@ -60,7 +60,7 @@
     "src/server/discovery/graph/world-graph.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 12, "UNPAGED-STORE-READ": 2 },
     "src/server/discovery/nextjs-server-actions.ts": { "ARBITRARY-SLICE": 2, "COUNT-CAP-CONST": 5 },
     "src/server/discovery/providers/greybox-behavioral-dossier.ts": { "ARBITRARY-SLICE": 15, "COUNT-CAP-CONST": 3, "WORDLIST-REGEX": 11 },
-    "src/server/discovery/providers/phase0-recon.ts": { "WORDLIST-REGEX": 26 },
+    "src/server/discovery/providers/phase0-recon.ts": { "WORDLIST-REGEX": 25 },
     "src/server/discovery/providers/phase0-sibling-verbs.ts": { "COUNT-CAP-CONST": 3 },
     "src/server/discovery/surface/subdomain-discovery.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/discovery/workspace-file-budget.ts": { "WORDLIST-REGEX": 4 },

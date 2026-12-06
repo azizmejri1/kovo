@@ -86,7 +86,7 @@ export function verifyStateTransitionWitness(p: StateTransitionWitnessParams): S
     const ablParity = evaluateOriginParity(ab, pair.to); if (!ablParity.ok) { diags.push(`${abId}: ${ablParity.rejectedBy}`); continue }
     if (ab.cleanSession === false) return witnessFail(`Ablation exchange "${abId}" had cleanSession=false (session/entity already mutated); run the ablation control BEFORE Hop "${fromHop.hopId}" or on a fresh untouched sibling entity (pass entityId).`)
     if (typeof st === 'number' && st >= 500) return witnessFail(`Ablation exchange "${abId}" returned server error ${st} [status=5xx].`)
-    if (is2xx(st) && (logicalFallback || ab.step.evidenceRole !== 'invariant_preserved')) {
+    if (is2xx(st)) { // 2xx passes only via a host-proven pre-mutation denial (evidenceRole is worker-supplied)
       const pre = findPreMutationDeniedControl({ citedTwoXx: ab, mutationEx: pair.from, toEx: pair.to, entityId: edge.entityId, entriesById: entriesById, excludedIds: hopExSet, toUsesNewCap, normRouteFam, sameCredIdentity, isLoginCap, canonicalNonAuthQuery }); if (pre) { validAblation = pre; continue }; return witnessFail(`Ablation control "${abId}" succeeded (${st}) [status=2xx]; Hop j is not dependent on Hop i.`) }
     const labeled = ab.cleanSession === true && (ab.step.arm === 'control' || ab.replayAttempt === 'ablation_control')
     const sameRouteFam = Boolean(toFam) && normRouteFam(ab.step.route ?? ab.step.pathAndQuery, ab.entityId ?? edge.entityId) === toFam
@@ -100,7 +100,7 @@ export function verifyStateTransitionWitness(p: StateTransitionWitnessParams): S
     const abRaw = actorOf(ab)
     if (abRaw?.startsWith('cap:') && abRaw !== toRawActor && !isLoginCap(abRaw)) return witnessFail(`Ablation "${abId}" uses unbound capability credential "${abRaw}" [actor_mismatch].`)
     if (!toUsesNewCap && toAuth && (logicalFallback ? !sameCredIdentity(ab, pair.to) : (abRaw !== null && !sameCredIdentity(ab, pair.to)))) return witnessFail(`Ablation "${abId}" actor "${abRaw ?? 'anon'}" mismatches toHop actor "${toRawActor}" [actor_mismatch].`)
-    if (denied || (!logicalFallback && labeled && ab.step.evidenceRole === 'invariant_preserved')) validAblation = ab
+    if (denied) validAblation = ab
     else diags.push(`${abId}: status=${st ?? 'null'} not a denial (401/403/404/409/412/422)`)
   }
   if (!validAblation) return witnessFail(`state_transition_binding on "${edge.entityId}" lacks a passing clean-session ablation control [${diags.join('; ') || 'no ablationExchangeIds cited'}].`)

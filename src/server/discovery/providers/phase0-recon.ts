@@ -1,29 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { join } from 'node:path'
-import type { EndpointSource } from '../../../domain.ts'
-import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
-import { operationLedgerForRun } from '../../boundary/ledger/operation-ledger.ts'
-import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
-import { classifySurface, type RuntimeSpaRoute } from '../../invariant-synthesizer.ts'
 import type { EndpointRow, Store } from '../../store.ts'
-import { accessKey, privilegeReasons } from '../explorer/access-verdict.ts'
-import { persistLedgerFold } from '../explorer/ledger-fold.ts'
-import { SpaStateExplorer } from '../explorer/spa-state-explorer.ts'
 import type { Phase0SurfaceClassifier } from './index.ts'
 import { mapOriginsWithConcurrency } from './phase0-concurrency.ts'
 import type { Phase0OriginCtx, Phase0RunCtx, Phase0StageId } from './phase0/context.ts'
-import { ingestDeclaredApiSurfaceWithDocs, safeExtractHtmlInWorker, safeParseJsonOrYamlInWorker } from './phase0/declared-surface.ts'
+import { ingestDeclaredApiSurfaceWithDocs } from './phase0/declared-surface.ts'
 import { classifyEdgeProtectionWallResponse } from './phase0/edge-wall.ts'
 import { bindPhase0Host } from './phase0/host.ts'
 import {
-  CSRF_PARAM_RE, extractAssetReferences, extractJsModuleImports, harvestJsRouteTable, hasPrototypePollutionSegment,
-  hasUnexpandedJsTemplateArtifact, normalizeDiscoveryTemplate, OBJECT_ID_PARAM_RE, type JsRequestParam,
-  type JsRequestSpec, type RouteMapParamBinding, type TrpcProcedure,
+  CSRF_PARAM_RE, hasUnexpandedJsTemplateArtifact, normalizeDiscoveryTemplate, OBJECT_ID_PARAM_RE,
+  type JsRequestParam, type JsRequestSpec, type RouteMapParamBinding, type TrpcProcedure,
 } from './phase0/js-harvest.ts'
-import {
-  extractJsonFieldNames, extractJsonLinkTargets, extractJsonRecordIds, harvestAllowMethods, inferXhrRequestShape,
-} from './phase0/json-harvest.ts'
+import { extractJsonFieldNames, extractJsonLinkTargets, extractJsonRecordIds, harvestAllowMethods } from './phase0/json-harvest.ts'
 import { computeAdaptivePhase0PerOriginCap } from './phase0/origin-runtime.ts'
 import { isUsefulParamForLocation, scoreParamDiscoveryConfidence } from './phase0/param-discovery.ts'
 import {
@@ -33,7 +22,6 @@ import {
 import { mergeStaticRouteExtractions, type RepoProgramGraphExtraction } from './phase0/program-graph-merge.ts'
 import { readRepoManifests } from './phase0/repo-files.ts'
 import { buildRepoProgramGraphExtraction } from './phase0/repo-graph.ts'
-import { harvestRouteMapDocument, parseRouteMapDoc } from './phase0/route-map.ts'
 import {
   attachCodeSlicesToPhase0Hypotheses, emptyCodeSliceSummary, type AstRouteCluster, type RankedAstProbePlan,
 } from './phase0/route-ranking.ts'
@@ -42,27 +30,33 @@ import {
   ENDPOINT_PAGE_SIZE, listEndpointsPaged, type PagedReadMetric, type ParsedOpenApiOperation, type RouteMapEntry,
   type RouteMapParamHints, type RouteMapParseOptions, type TolerantOpenApiOperation,
 } from './phase0/surface-catalog.ts'
-import { extractHtmlLinksAndScripts, parseJsonOrYaml, parseYamlLikeDocument, sanitizeSameOriginPath } from './phase0/surface-parsers.ts'
+import {
+  extractHtmlLinksAndScripts, parseJsonOrYaml, parseYamlLikeDocument, sanitizeSameOriginPath,
+} from './phase0/surface-parsers.ts'
 import type {
-  CrawlStateGraphParams, CrawlStateGraphResult, DeclaredSurfaceSummary, EdgeProtectedOriginRecord,
-  EdgeProtectionVendor, Phase0ReconParams, Phase0ReconResult, Phase0TruncationRecord, StaticExtractedRoute,
-  StaticServerActionHint,
+  DeclaredSurfaceSummary, EdgeProtectedOriginRecord, EdgeProtectionVendor, Phase0ReconParams, Phase0ReconResult,
+  Phase0TruncationRecord, StaticExtractedRoute, StaticServerActionHint,
 } from './phase0/types.ts'
 import { phase0OriginQueues, phase0OriginSafeGet, phase0OriginSeedRoot } from './phase0/stages/origin-fetch.ts'
 import { phase0OriginJsChunks, phase0OriginJsonDocsAndTemplates } from './phase0/stages/origin-js.ts'
 import { phase0OriginParamDiscovery } from './phase0/stages/origin-params.ts'
 import { phase0OriginCandidateProbes, phase0OriginNavigation } from './phase0/stages/origin-probes.ts'
-import { phase0OriginParamRecorders, phase0OriginRootSurface, phase0OriginSeedPool } from './phase0/stages/origin-seed.ts'
+import {
+  phase0OriginParamRecorders, phase0OriginRootSurface, phase0OriginSeedPool,
+} from './phase0/stages/origin-seed.ts'
 import {
   phase0OriginOpen, phase0OriginReadHelpers, phase0OriginResponseObserver, phase0PrepareOriginPool,
 } from './phase0/stages/origin-setup.ts'
 import { phase0OriginApiDependencies, phase0OriginStatefulProbes } from './phase0/stages/origin-stateful.ts'
 import {
-  phase0OriginClose, phase0OriginCrawl, phase0OriginSiblingSurface, phase0ReserveBrowserSlice, type Phase0CrawlStreamFields,
-  untilCrawlAborted,
+  phase0OriginClose, phase0OriginCrawl, phase0OriginSiblingSurface, phase0ReserveBrowserSlice,
 } from './phase0/stages/origin-surface.ts'
-import { phase0BuildResult, phase0FinalizeRun, phase0PersistRuntimeCatalogs, phase0StaticOnlyResult } from './phase0/stages/run-finalize.ts'
-import { phase0DefineCatalogMergers, phase0PrepareRun, phase0PrepareRunTelemetry } from './phase0/stages/run-prepare.ts'
+import {
+  phase0BuildResult, phase0FinalizeRun, phase0PersistRuntimeCatalogs, phase0StaticOnlyResult,
+} from './phase0/stages/run-finalize.ts'
+import {
+  phase0DefineCatalogMergers, phase0PrepareRun, phase0PrepareRunTelemetry,
+} from './phase0/stages/run-prepare.ts'
 import { phase0ExtractStaticGraph, phase0IngestDeclaredSurface } from './phase0/stages/run-static.ts'
 
 export { ingestDeclaredApiSurfaceAsync } from './phase0/declared-surface.ts'
@@ -74,7 +68,7 @@ export {
 export { extractXmlHintTags, harvestConfigParamBindings, harvestJsRequestParams, harvestTrpcProcedures } from './phase0/js-params.ts'
 export {
   extractJsonFieldNames, extractJsonLinkTargets, extractJsonRecordIds, harvestAllowMethods,
-  harvestValidationFieldHints, inferXhrRequestShape,
+  harvestValidationFieldHints,
 } from './phase0/json-harvest.ts'
 export { countTolerantOpenApiOperations, harvestTolerantOpenApiOperations, parseOpenApiDoc } from './phase0/openapi-doc.ts'
 export { computeAdaptivePhase0PerOriginCap, resolveSpaCrawlMaxPages, type AdaptivePhase0CapInput } from './phase0/origin-runtime.ts'
@@ -106,7 +100,7 @@ export {
 } from './phase0/surface-catalog.ts'
 export { extractHtmlLinksAndScripts, parseJsonOrYaml, parseYamlLikeDocument } from './phase0/surface-parsers.ts'
 export type {
-  CrawlStateGraphParams, CrawlStateGraphResult, DeclaredSurfaceSummary, EdgeProtectedOriginRecord,
+  DeclaredSurfaceSummary, EdgeProtectedOriginRecord,
   EdgeProtectionVendor, Phase0ReconParams, Phase0ReconResult, Phase0TruncationRecord, RepoStaticExtractionSummary,
   StaticExtractedRoute, StaticServerActionHint,
 } from './phase0/types.ts'
@@ -122,7 +116,6 @@ const PHASE0_DISCOVERY_PARSE_CEILINGS = Object.freeze({
   ranked_repo_routes: 24,
   js_request_params: 40,
   json_link_walk_items: 80,
-  xhr_shape_params: 24,
   allow_methods: 6,
   validation_walk_items: 12,
   validation_field_hints: 8,
@@ -188,9 +181,6 @@ const PHASE0_DISCOVERY_PARSE_CEILINGS = Object.freeze({
   static_dynamic_paths: 500,
   static_dynamic_params: 250,
   stage_event_frameworks: 12,
-  crawl_route_map_entries: 120,
-  crawl_doc_links: 8,
-  crawl_collection_ids: 2,
   repo_graph_files: 10_000,
   repo_dockerfiles: 128,
   repo_manifests: 256,
@@ -240,7 +230,6 @@ function phase0ParseCeiling(id: Phase0ParseCeilingId): <T>(xs: readonly T[]) => 
 const capRankedRepoRoutes = phase0ParseCeiling('ranked_repo_routes')
 const capJsRequestParams = phase0ParseCeiling('js_request_params')
 const capJsonLinkWalkItems = phase0ParseCeiling('json_link_walk_items')
-const capXhrShapeParams = phase0ParseCeiling('xhr_shape_params')
 const capAllowMethods = phase0ParseCeiling('allow_methods')
 const capValidationWalkItems = phase0ParseCeiling('validation_walk_items')
 const capValidationFieldHints = phase0ParseCeiling('validation_field_hints')
@@ -311,9 +300,6 @@ const capResultDynamicParams = phase0ParseCeiling('result_dynamic_params')
 const capStaticDynamicPaths = phase0ParseCeiling('static_dynamic_paths')
 const capStaticDynamicParams = phase0ParseCeiling('static_dynamic_params')
 const capStageEventFrameworks = phase0ParseCeiling('stage_event_frameworks')
-const capCrawlRouteMapEntries = phase0ParseCeiling('crawl_route_map_entries')
-const capCrawlDocLinks = phase0ParseCeiling('crawl_doc_links')
-const capCrawlCollectionIds = phase0ParseCeiling('crawl_collection_ids')
 const GLOBAL_AUTH_GUARD_RE = /\b(?:auth|session|jwt|guard|login|authorize)/i
 const XML_HINT_NOISE_TAG_RE = /^(?:error|errors|html|body|head|request|response|root|result|results|message|status|code|detail|details)$/i
 const trpcClientCallRe = (): RegExp => /\btrpc[ \t]{0,8}\.[ \t]{0,8}([A-Za-z_$][\w$]{0,63})[ \t]{0,8}\.[ \t]{0,8}([A-Za-z_$][\w$]{0,63})[ \t]{0,8}\.[ \t]{0,8}(?:useQuery|useMutation|useInfiniteQuery|query|mutation|fetch|mutate)\b/g
@@ -650,8 +636,8 @@ const PHASE0_HOST = Object.freeze({
   capSpecRouteMapEntries, capStatefulHtmlLinks, capStaticDynamicParams, capStaticDynamicPaths,
   capStaticExtractionWarnings, capStorageConsumers, capTemplateApiPaths, capTemplateProbeIds,
   capTemplateProtectedPaths, capUniqueJsonDocs, capValidationFieldHints, capValidationWalkItems, capVercelIdHeader,
-  capWebhookConsumers, capXhrShapeParams, capXmlCandidates, classifyEdgeProtectionWallResponse, configBindingUsageRe,
-  crawlStateGraph, createPhase0StageEmitter, DEFAULT_TOLERANT_OP_CAP, detectSinksAndGuards,
+  capWebhookConsumers, capXmlCandidates, classifyEdgeProtectionWallResponse, configBindingUsageRe,
+  createPhase0StageEmitter, DEFAULT_TOLERANT_OP_CAP, detectSinksAndGuards,
   emitStaticPhase0DiscoveryCounts, extractJsonFieldNames, FILE_ROUTE_HINT, GLOBAL_AUTH_GUARD_RE,
   GQL_PRIVILEGED_FIELD_RE, harvestAllowMethods, INTERESTING_FIELD_NAME_RE, isPathLikeRouteLiteral,
   isPrivilegedPathTemplate, JS_RESERVED_BODY_KEYS, JSON_COLLECTION_BODY_RE, JSON_CONFIG_DOC_PATH_RE, JSON_LINK_KEYS,
@@ -719,587 +705,4 @@ async function runPhase0ReconStages(run: Phase0RunCtx): Promise<Phase0ReconResul
   await phase0FinalizeRun(run)
   phase0PersistRuntimeCatalogs(run)
   return await phase0BuildResult(run)
-}
-
-/**
- * Stateful multi-persona SPA explorer (`crawl_state_graph`, SPEC-v4 §4.3A).
- * Crawls anonymous + approved personas through 100%-brokered ScopedBrowser,
- * enforcing maxPages, maxDepth, budgetRemaining, and strict origin scope,
- * and populates SQLite `endpoints` + `endpoint_params` (including CSRF flags,
- * XHR/fetch/GraphQL/Next-Action traffic, postMessage listeners, and key-only storage inventory).
- */
-export async function crawlStateGraph(params: CrawlStateGraphParams & Phase0CrawlStreamFields): Promise<CrawlStateGraphResult> {
-  const { storage, runId, scopeRevision, browser, grant, signal } = params
-  const normalizedOrigin = new URL(params.origin).origin
-  const requestedMaxPages = Math.max(1, Math.min(params.maxPages ?? 25, 60))
-  const effectiveMaxPages = params.budgetRemaining !== undefined
-    ? Math.max(0, Math.min(requestedMaxPages, Math.floor(params.budgetRemaining)))
-    : requestedMaxPages
-  const maxDepth = Math.max(0, Math.min(params.maxDepth ?? 3, 4))
-
-  const personaList: Array<string | undefined> = [undefined]
-  for (const p of params.personas ?? []) {
-    if (p && !personaList.includes(p)) personaList.push(p)
-  }
-  const authenticatedPersonas = personaList.filter((p): p is string => Boolean(p))
-  // Reserve most of the page budget for authenticated personas so anonymous pagination cannot
-  // starve the views that render authenticated XHR traffic.
-  const anonymousPageCap = authenticatedPersonas.length > 0
-    ? Math.max(1, Math.floor(effectiveMaxPages * 0.4))
-    : effectiveMaxPages
-
-  let pagesVisited = 0
-  let endpointsDiscovered = 0
-  let paramsDiscovered = 0
-  let routeMapEndpoints = 0
-  const crawlDynamicPaths = new Set<string>()
-  const crawlDynamicParams = new Set<string>()
-  const idsByCollection = new Map<string, string[]>()
-  const parsedXhrDocuments = new Set<string>()
-  const crawlTemplates = new Set<string>()
-  const storageKeySet = new Set<string>()
-  let hasPostMessageListener = false
-  const personasCrawled: string[] = []
-  let stoppedReason: string | undefined
-  const visibility = new Map<string, Set<string>>()
-  const privilegedByKey = new Map<string, { method: string; pathTemplate: string; personas: string[]; reason: string }>()
-  const crawlSpaMap = new Map<string, {
-    apiCalls: Map<string, { method: string; path: string; surface: ReturnType<typeof classifySurface>; serviceOrigin?: string }>
-    stateActions: Set<string>
-    personas: Set<string>
-  }>()
-  const noteCrawlSpaPage = (
-    pageTemplate: string,
-    who: string,
-    call?: { method: string; path: string; serviceOrigin?: string },
-    actionText?: string,
-  ): void => {
-    let entry = crawlSpaMap.get(pageTemplate)
-    if (!entry) {
-      if (crawlSpaMap.size >= 48) return
-      entry = { apiCalls: new Map(), stateActions: new Set(), personas: new Set() }
-      crawlSpaMap.set(pageTemplate, entry)
-    }
-    entry.personas.add(who)
-    if (call && entry.apiCalls.size < 10) {
-      const key = `${call.serviceOrigin ?? normalizedOrigin}|${call.method}|${call.path}`
-      if (!entry.apiCalls.has(key)) {
-        entry.apiCalls.set(key, {
-          method: call.method,
-          path: call.path,
-          surface: classifySurface(call.path, call.method),
-          ...(call.serviceOrigin && call.serviceOrigin !== normalizedOrigin ? { serviceOrigin: call.serviceOrigin } : {}),
-        })
-      }
-    }
-    if (call && /^(?:POST|PUT|PATCH|DELETE)$/i.test(call.method) && entry.stateActions.size < 10) {
-      const tail = call.path.split('/').filter(s => s && !/^[:{]/.test(s)).pop()?.toLowerCase()
-      if (tail) entry.stateActions.add(tail)
-    }
-  }
-
-  // Intercepted-query, Next-Action and persona-union lookups must see the whole stored surface.
-  // `storage.listEndpoints(runId, { origin })` pages at the store default (500 rows) and silently
-  // truncates large apps, so those lookups go through one paged index in the store's stable
-  // (risk, coverage, id) order and report a `phase0.crawl_paged` metric.
-  const crawlPagedMetric: PagedReadMetric = {
-    phase: 'state_graph',
-    origin: normalizedOrigin,
-    considered: 0,
-    used: 0,
-    truncated: false,
-    reads: 0,
-    pages: 0,
-  }
-  const crawlRouteKey = (method: string, pathTemplate: string): string =>
-    `${method.trim().toUpperCase()} ${pathTemplate.trim()}`
-  let crawlSurfaceIndex: Map<string, EndpointRow> | null = null
-  let crawlPagedKeys = new Set<string>()
-  const crawlResolvedKeys = new Set<string>()
-  /** Load the full-origin index once; later upserts are folded in by `noteCrawlEndpoint`. */
-  const crawlSurface = (): Map<string, EndpointRow> => {
-    if (crawlSurfaceIndex) return crawlSurfaceIndex
-    const rows = listEndpointsPaged(storage, runId, { origin: normalizedOrigin })
-    const index = new Map<string, EndpointRow>()
-    const pagedKeys = new Set<string>()
-    // Paged order is deterministic (risk desc, coverage asc, id asc); first row wins a duplicate
-    // route key so the index keeps the store's priority order and never double-counts a route.
-    for (const row of rows) {
-      const key = crawlRouteKey(row.method, row.pathTemplate)
-      if (!index.has(key)) index.set(key, row)
-      pagedKeys.add(key)
-    }
-    crawlSurfaceIndex = index
-    crawlPagedKeys = pagedKeys
-    crawlPagedMetric.considered += rows.length
-    crawlPagedMetric.reads += 1
-    crawlPagedMetric.pages += Math.max(1, Math.ceil(rows.length / ENDPOINT_PAGE_SIZE))
-    return index
-  }
-  /** Keep a freshly upserted row visible to later lookups without re-reading the whole surface. */
-  const noteCrawlEndpoint = (row: EndpointRow): EndpointRow => {
-    if (crawlSurfaceIndex) crawlSurfaceIndex.set(crawlRouteKey(row.method, row.pathTemplate), row)
-    return row
-  }
-  const findCrawlEndpoint = (method: string, pathTemplate: string): EndpointRow | undefined => {
-    const key = crawlRouteKey(method, pathTemplate)
-    const hit = crawlSurface().get(key)
-    if (hit && crawlPagedKeys.has(key)) crawlResolvedKeys.add(key)
-    return hit
-  }
-
-  const tagVisibility = (method: string, rawPath: string, who: string): void => {
-    const key = accessKey(method, rawPath)
-    const set = visibility.get(key) ?? new Set<string>()
-    set.add(who)
-    visibility.set(key, set)
-  }
-
-  const recordFormAndParams = (
-    actionRaw: string,
-    methodRaw: string,
-    inputNames: readonly string[],
-    who: string,
-  ) => {
-    const cleanAction = sanitizePathCandidate(actionRaw || '/', normalizedOrigin)
-    if (!cleanAction) return
-    const method = (methodRaw || 'GET').toUpperCase()
-    const pathTemplate = normalizeRouteTemplate(cleanAction)
-    const ep = noteCrawlEndpoint(storage.upsertEndpoint({
-      runId,
-      scopeRevision,
-      origin: normalizedOrigin,
-      method,
-      pathTemplate,
-      source: 'spa_crawl',
-      riskScore: scoreEndpointRisk(method, pathTemplate),
-    }))
-    tagVisibility(method, pathTemplate, who)
-    endpointsDiscovered += 1
-    for (const name of inputNames) {
-      if (!name) continue
-      storage.upsertEndpointParam({
-        runId,
-        endpointId: ep.id,
-        name,
-        location: method === 'GET' ? 'query' : 'form',
-        isCsrf: CSRF_PARAM_RE.test(name),
-        isObjectId: OBJECT_ID_PARAM_RE.test(name),
-        source: 'spa_crawl',
-      })
-      paramsDiscovered += 1
-    }
-  }
-
-  const explorer = new SpaStateExplorer({
-    origin: normalizedOrigin, maxDepth, ledgerRows: () => operationLedgerForRun(runId).snapshot().rows,
-    clean: raw => { const clean = sanitizePathCandidate(raw, normalizedOrigin); return clean && !STATIC_ASSET_RE.test(clean) ? clean : null },
-  })
-  for (let personaIndex = 0; personaIndex < personaList.length; personaIndex += 1) {
-    const persona = personaList[personaIndex]
-    if (signal.aborted) { stoppedReason = 'aborted'; break }
-    if (effectiveMaxPages === 0) break
-    if (!grant.canRead(normalizedOrigin)) { stoppedReason = 'scope_revoked'; break }
-
-    explorer.beginPersona(persona)
-    // Static App Router / JS router-table page seeds join authenticated frontiers (anonymous only when crawling alone).
-    if (persona || authenticatedPersonas.length === 0) for (const seed of params.seedPaths ?? []) explorer.enqueue(seed, 1)
-    let personaPages = 0
-    // Fair per-persona share: no single persona may consume the whole page budget, otherwise the
-    // admin/privileged pass never runs and the persona union collapses to persona[0].
-    const remainingPages = params.budgetRemaining !== undefined
-      ? Math.max(1, effectiveMaxPages - pagesVisited)
-      : requestedMaxPages
-    const remainingSlots = Math.max(1, personaList.length - personaIndex)
-    const fairShare = Math.max(1, Math.floor(remainingPages / remainingSlots))
-    const personaPageCap = persona
-      ? Math.max(1, Math.min(fairShare, Math.max(1, effectiveMaxPages - pagesVisited)))
-      : Math.max(1, Math.min(anonymousPageCap, fairShare, Math.max(1, effectiveMaxPages - pagesVisited)))
-
-    if (params.budgetRemaining !== undefined && pagesVisited >= effectiveMaxPages) break
-
-    let personaTouched = false
-    while (personaPages < personaPageCap) {
-      if (params.budgetRemaining !== undefined && pagesVisited >= effectiveMaxPages) break
-      if (signal.aborted) { stoppedReason = 'aborted'; break }
-      if (!grant.canRead(normalizedOrigin)) { stoppedReason = 'scope_revoked'; break }
-      // Single frontier: exact-URL dedupe + route-template caps (legacy) or novelty-driven UI states (C14).
-      const next = explorer.next()
-      if (!next) break
-
-      const who = persona ?? 'anonymous'
-      let visit
-      try {
-        const visitRequest = {
-          origin: normalizedOrigin,
-          pathAndQuery: next.pathAndQuery,
-          persona,
-          runId,
-          assignmentId: params.assignmentId,
-          waitAfterLoadMs: 120,
-          interactiveTraversal: params.interactiveTraversal !== false,
-          readOnlyMode: params.readOnlyMode !== false,
-          ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
-          ...(params.onExchange ? { onExchange: params.onExchange } : {}),
-          ...(params.apqVerifiedReadOnlyHashes?.size ? { apqVerifiedReadOnlyHashes: params.apqVerifiedReadOnlyHashes } : {}),
-        }
-        const pooledBrowser = browser as unknown as { visitPages?: ScopedBrowser['visitPages'] }
-        if (typeof pooledBrowser.visitPages === 'function') {
-          const visits = await pooledBrowser.visitPages([visitRequest], grant, signal)
-          visit = visits[0]
-        } else {
-          visit = await browser.visitPage(visitRequest, grant, signal)
-        }
-        if (!visit) { stoppedReason = 'browser_unavailable'; break }
-      } catch (err) {
-        if (err instanceof BrokerCircuitOpen && err.scope !== 'route') {
-          stoppedReason = 'circuit_open'
-          break
-        }
-        if (err instanceof BrokerDenied) {
-          stoppedReason = 'denied'
-          break
-        }
-        continue
-      }
-
-      personaTouched = true
-      personaPages += 1
-      pagesVisited += 1
-
-      // Harvest object IDs from every intercepted XHR/fetch/page exchange for this persona
-      // (including anonymous crawl passes) so cross-persona BOLA queues have concrete samples.
-      for (const ex of visit.exchanges) {
-        if (ex.origin !== normalizedOrigin) continue
-        params.onVisitExchange?.(ex, next.pathAndQuery, persona)
-        storage.trackExchangeResources({
-          runId,
-          scopeRevision,
-          exchange: ex,
-          source: 'spa_crawl',
-        })
-      }
-      if (visit.domSnippet) {
-        storage.trackExchangeResources({
-          runId,
-          scopeRevision,
-          exchange: {
-            origin: normalizedOrigin,
-            method: 'GET',
-            pathAndQuery: next.pathAndQuery,
-            personaHandle: persona ?? null,
-            status: 200,
-            mediaType: 'text/html',
-            body: visit.domSnippet,
-          },
-          source: 'spa_crawl',
-        })
-      }
-
-      // Record visited route
-      const routeTemplate = normalizeRouteTemplate(next.pathAndQuery)
-      const routeEp = noteCrawlEndpoint(storage.upsertEndpoint({
-        runId,
-        scopeRevision,
-        origin: normalizedOrigin,
-        method: 'GET',
-        pathTemplate: routeTemplate,
-        source: 'spa_crawl',
-        authRequirement: persona ? `persona:${persona}` : null,
-        riskScore: scoreEndpointRisk('GET', routeTemplate),
-      }))
-      tagVisibility('GET', routeTemplate, who)
-      noteCrawlSpaPage(routeTemplate, who, undefined, routeTemplate)
-      endpointsDiscovered += 1
-
-      // Record query params from URL
-      try {
-        const u = new URL(next.pathAndQuery, normalizedOrigin)
-        for (const qk of u.searchParams.keys()) {
-          storage.upsertEndpointParam({
-            runId,
-            endpointId: routeEp.id,
-            name: qk,
-            location: 'query',
-            isCsrf: CSRF_PARAM_RE.test(qk),
-            isObjectId: OBJECT_ID_PARAM_RE.test(qk),
-            source: 'spa_crawl',
-          })
-          paramsDiscovered += 1
-        }
-      } catch { /* ignore */ }
-
-      // Record storage key names ONLY (never values!)
-      for (const key of [...visit.localStorageKeys, ...visit.sessionStorageKeys]) {
-        if (key) storageKeySet.add(key)
-      }
-      if (visit.postMessageListeners.count > 0 || visit.postMessageListeners.hasOnMessage) {
-        hasPostMessageListener = true
-      }
-
-      // Record HTML forms & inputs (including CSRF fields)
-      for (const form of visit.forms) {
-        recordFormAndParams(form.action, form.method, form.inputNames, who)
-      }
-      // Also parse raw domSnippet forms in case hidden inputs weren't captured
-      if (visit.domSnippet && /<form\b/i.test(visit.domSnippet)) {
-        const parsedHtml = await untilCrawlAborted(safeExtractHtmlInWorker(visit.domSnippet, normalizedOrigin, signal), signal)
-        for (const f of parsedHtml?.forms ?? []) {
-          recordFormAndParams(f.action, f.method, f.inputs, who)
-        }
-      }
-
-      // Record intercepted XHR / fetch / WebSocket / GraphQL / Next-Action calls, including query
-      // parameters and (when the browser record exposes it) request-body shape.
-      const intercepted = [...visit.xhrRequests, ...(visit.allRequests ?? [])]
-      const pageDocs: Array<{ entries: RouteMapEntry[]; ids: string[]; links: string[]; detailPaths: string[] }> = []
-      for (const req of intercepted) {
-        if (req.origin !== normalizedOrigin) continue
-        if (!['xhr', 'fetch', 'websocket'].includes(req.resourceType) && !/\/api\/|\/graphql|\/trpc/i.test(req.url)) {
-          continue
-        }
-        const clean = sanitizePathCandidate(req.url, normalizedOrigin)
-        if (!clean || STATIC_ASSET_RE.test(clean)) continue
-        // Same-origin JSON bodies captured by the scoped browser may be route maps/config tables or
-        // navigation listings: expand them structurally instead of only recording the call itself.
-        const bodyPreview = (req as { bodyPreview?: string }).bodyPreview
-        if (bodyPreview) {
-          const docKey = `${clean.split('?')[0]}|${bodyPreview.length}|${bodyPreview.slice(0, 48)}`
-          if (!parsedXhrDocuments.has(docKey) &&
-              (/json|yaml/i.test(req.mediaType ?? '') || /^\s*[{[]/.test(bodyPreview.slice(0, 64)))) {
-            parsedXhrDocuments.add(docKey)
-            const doc = await untilCrawlAborted(safeParseJsonOrYamlInWorker(bodyPreview, signal), signal)
-            if (doc && typeof doc === 'object') {
-              const expanded = parseRouteMapDoc(
-                bodyPreview, normalizedOrigin, storage, runId, scopeRevision, crawlDynamicPaths, crawlDynamicParams,
-                { parsedDoc: doc },
-              )
-              endpointsDiscovered += expanded.endpoints
-              paramsDiscovered += expanded.params
-              routeMapEndpoints += expanded.endpoints
-              const ids = extractJsonRecordIds(bodyPreview)
-              const entries = capCrawlRouteMapEntries(harvestRouteMapDocument(doc))
-              const isCollection = /"(?:items|data|results|rows|records|list|values)"\s*:\s*\[/.test(bodyPreview)
-              pageDocs.push({
-                entries,
-                ids,
-                links: extractJsonLinkTargets(bodyPreview, normalizedOrigin),
-                detailPaths: isCollection && ids[0]
-                  ? [`${(clean.split('?')[0] || '/').replace(/\/+$/, '')}/${encodeURIComponent(ids[0])}`]
-                  : [],
-              })
-              for (const entry of entries) {
-                if (entry.method !== 'GET' && entry.method !== 'HEAD') continue
-                const tmpl = normalizeDiscoveryTemplate(entry.path)
-                if (/:[A-Za-z_][A-Za-z0-9_-]*/.test(tmpl)) crawlTemplates.add(tmpl)
-              }
-              if (ids.length > 0) {
-                idsByCollection.set(normalizeDiscoveryTemplate(clean.split('?')[0] || '/'), ids)
-              }
-            }
-          }
-        }
-        const record = req as { body?: unknown; postData?: unknown }
-        const rawBody = typeof record.body === 'string' ? record.body : typeof record.postData === 'string' ? record.postData : null
-        const shape = inferXhrRequestShape({ url: req.url, method: req.method, body: rawBody })
-        if (!shape || hasUnexpandedJsTemplateArtifact(shape.path)) continue
-        const tmpl = normalizeRouteTemplate(shape.path)
-        if (hasUnexpandedJsTemplateArtifact(tmpl)) continue
-        const src: EndpointSource = /graphql|trpc/i.test(tmpl) ? 'graphql' : 'spa_crawl'
-        const ep = noteCrawlEndpoint(storage.upsertEndpoint({
-          runId,
-          scopeRevision,
-          origin: normalizedOrigin,
-          method: shape.method,
-          pathTemplate: tmpl,
-          source: src,
-          authRequirement: persona ? `persona:${persona}` : null,
-          riskScore: scoreEndpointRisk(shape.method, tmpl),
-        }))
-        tagVisibility(shape.method, tmpl, who)
-        noteCrawlSpaPage(routeTemplate, who, { method: shape.method, path: tmpl }, tmpl)
-        endpointsDiscovered += 1
-        for (const p of shape.params) {
-          storage.upsertEndpointParam({
-            runId,
-            endpointId: ep.id,
-            name: p.name,
-            location: p.location,
-            isCsrf: CSRF_PARAM_RE.test(p.name),
-            isObjectId: OBJECT_ID_PARAM_RE.test(p.name),
-            source: 'spa_crawl',
-          })
-          paramsDiscovered += 1
-        }
-      }
-      // Broker exchanges expose the concrete query string of every intercepted call even when the
-      // browser record only carries the URL; keep those parameter names too.
-      for (const ex of visit.exchanges) {
-        if (ex.origin !== normalizedOrigin) continue
-        const tmpl = normalizeRouteTemplate(ex.pathAndQuery)
-        const known = findCrawlEndpoint(ex.method, tmpl)
-        if (known) {
-          const shape = inferXhrRequestShape({ url: ex.pathAndQuery, method: ex.method })
-          for (const p of shape?.params ?? []) {
-            if (p.location !== 'query') continue
-            storage.upsertEndpointParam({
-              runId,
-              endpointId: known.id,
-              name: p.name,
-              location: 'query',
-              isCsrf: CSRF_PARAM_RE.test(p.name),
-              isObjectId: OBJECT_ID_PARAM_RE.test(p.name),
-              source: 'spa_crawl',
-            })
-            paramsDiscovered += 1
-          }
-        }
-        const nextAction = ex.reqHeaders['next-action']
-        if (nextAction) {
-          noteCrawlEndpoint(storage.upsertEndpoint({
-            runId,
-            scopeRevision,
-            origin: normalizedOrigin,
-            method: ex.method.toUpperCase(),
-            pathTemplate: tmpl,
-            source: 'spa_crawl',
-            framework: 'nextjs',
-            sinkKinds: ['server_action'],
-            riskScore: 88,
-          }))
-          endpointsDiscovered += 1
-          const actionEp = findCrawlEndpoint(ex.method, tmpl)
-          if (actionEp) {
-            storage.upsertEndpointParam({
-              runId,
-              endpointId: actionEp.id,
-              name: 'Next-Action',
-              location: 'header',
-              isCsrf: false,
-              isObjectId: false,
-              source: 'spa_crawl',
-            })
-          }
-        }
-      }
-
-      // Enqueue same-origin links strictly within maxDepth
-      if (explorer.observe(next, visit) && next.depth < maxDepth) {
-        const enqueuePath = (rawPath: string) => explorer.enqueue(rawPath, next.depth + 1)
-        for (const href of visit.links) enqueuePath(href)
-        // JSON navigation/detail responses: follow HATEOAS links and walk collection ids into the
-        // templated detail routes the same documents advertise.
-        for (const doc of pageDocs) {
-          for (const link of capCrawlDocLinks(doc.links)) enqueuePath(link)
-          for (const detailPath of doc.detailPaths) enqueuePath(detailPath)
-          for (const entry of doc.entries) {
-            if (entry.method !== 'GET' && entry.method !== 'HEAD') continue
-            const tmpl = normalizeDiscoveryTemplate(entry.path)
-            if (!/:|\{/.test(tmpl)) { enqueuePath(entry.path); continue }
-          }
-        }
-        // Templates learned on an earlier page become probeable once a listing supplied record ids.
-        for (const tmpl of crawlTemplates) {
-          const templateMatch = /^(.*?)\/:[A-Za-z_][A-Za-z0-9_-]*(.*)$/.exec(tmpl)
-          if (!templateMatch) continue
-          const [, base = '', rest = ''] = templateMatch
-          for (const id of capCrawlCollectionIds(idsByCollection.get(normalizeDiscoveryTemplate(base)) ?? [])) {
-            enqueuePath(`${base}/${encodeURIComponent(id)}${rest}`)
-          }
-        }
-      }
-    }
-
-    if (personaTouched) personasCrawled.push(persona ?? 'anonymous')
-    if (stoppedReason === 'circuit_open' || stoppedReason === 'scope_revoked' || stoppedReason === 'aborted') {
-      break
-    }
-  }
-
-  // C14: SPA operations fold onto their TRUE origin (API-only origins included); `role_restricted` needs a paired proof.
-  const ledgerFold = explorer.ledgerFold(), pairedRoleKeys = explorer.roleRestrictedKeys()
-  endpointsDiscovered += persistLedgerFold(ledgerFold, {
-    storage, runId, scopeRevision, source: 'spa_crawl', canRead: o => grant.canRead(o), riskScore: scoreEndpointRisk }).endpoints
-  const visibleToPersonas: Record<string, string[]> = {}
-  for (const [key, set] of visibility) {
-    const spaceAt = key.indexOf(' ')
-    const method = key.slice(0, spaceAt)
-    const pathTemplate = key.slice(spaceAt + 1)
-    const personas = [...set].sort()
-    visibleToPersonas[key] = personas
-    const rolePersonas = personas.filter(handle => handle !== 'anonymous')
-    const reasons = privilegeReasons({ key, personas, privilegedPath: isPrivilegedPathTemplate(pathTemplate), minPersonas: 1, paired: pairedRoleKeys })
-    if (reasons.length === 0) continue
-    privilegedByKey.set(key, { method, pathTemplate, personas, reason: reasons.join('+') })
-    try {
-      const existing = findCrawlEndpoint(method, pathTemplate)
-      if (existing) {
-        noteCrawlEndpoint(storage.upsertEndpoint({
-          runId,
-          scopeRevision,
-          origin: normalizedOrigin,
-          method,
-          pathTemplate,
-          source: existing.source,
-          authRequirement: rolePersonas.map(handle => `persona:${handle}`).join(',') || null,
-          riskScore: isPrivilegedPathTemplate(pathTemplate) ? Math.max(existing.riskScore, 85) : existing.riskScore,
-        }))
-      }
-    } catch { /* visibility tagging is best-effort */ }
-  }
-  const privilegedEndpoints = [...privilegedByKey.values()]
-  if (privilegedEndpoints.length > 0) {
-    storage.event(runId, 'phase0.privileged_surface',
-      `Persona union surfaced ${privilegedEndpoints.length} privileged/role-restricted route(s).`,
-      { origin: normalizedOrigin, routes: capPrivilegedSurfaceEvent(privilegedEndpoints) })
-  }
-  // Crawl-read accounting: `considered` is every stored row the index paged through, `used` is the
-  // distinct route keys a lookup resolved from it, and `truncated` is always false because the read
-  // pages until a short page proves completeness. Routes inserted during the crawl are folded into
-  // the index without re-paging, so they never inflate `used` beyond what the paged read supplied.
-  crawlPagedMetric.used = crawlResolvedKeys.size
-  if (crawlPagedMetric.reads > 0) {
-    storage.event(runId, 'phase0.crawl_paged',
-      `State-graph crawl read ${crawlPagedMetric.considered} endpoint row(s) across ${crawlPagedMetric.pages} page(s); ${crawlPagedMetric.used} route(s) resolved.`,
-      crawlPagedMetric)
-  }
-
-  const spaRoutes: RuntimeSpaRoute[] = []
-  for (const [pagePath, entry] of crawlSpaMap) {
-    const apiCalls = [...entry.apiCalls.values()]
-    const stateActions = [...entry.stateActions]
-    const personas = [...entry.personas]
-    const rolePersonas = personas.filter(p => p !== 'anonymous')
-    const requiredRoles: string[] = []
-    if (privilegeReasons({ key: accessKey('GET', pagePath), personas, privilegedPath: false, minPersonas: 1, paired: pairedRoleKeys }).length > 0) {
-      for (const handle of rolePersonas) requiredRoles.push(handle)
-    } else if (isPrivilegedPathTemplate(pagePath)) {
-      requiredRoles.push('admin')
-    }
-    if (apiCalls.length === 0 && stateActions.length === 0 && requiredRoles.length === 0) continue
-    spaRoutes.push({
-      path: pagePath,
-      serviceOrigin: normalizedOrigin,
-      ...(apiCalls.length > 0 ? { apiCalls } : {}),
-      ...(stateActions.length > 0 ? { stateActions } : {}),
-      ...(requiredRoles.length > 0 ? { requiredRoles } : {}),
-    })
-  }
-
-  return {
-    origin: normalizedOrigin,
-    pagesVisited,
-    endpointsDiscovered,
-    paramsDiscovered,
-    storageKeys: [...storageKeySet],
-    hasPostMessageListener,
-    personasCrawled,
-    routeMapEndpoints,
-    visibleToPersonas,
-    ...(crawlPagedMetric.reads > 0 ? { crawlPaged: { ...crawlPagedMetric } } : {}),
-    ...(privilegedEndpoints.length > 0 ? { privilegedEndpoints } : {}),
-    ...(spaRoutes.length > 0 ? { spaRoutes } : {}),
-    roleRestrictedKeys: [...pairedRoleKeys].sort(), spaExplorer: explorer.summary(),
-    ...(stoppedReason ? { stoppedReason } : {}),
-  }
 }

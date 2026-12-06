@@ -46,7 +46,7 @@ import {
   extractStoreCompositeReceipts,
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
-import { replaySpecs, retestRuns } from '../src/server/storage/schema.ts'
+import { findings as findingsTable, replaySpecs, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { withEnv } from './helpers/with-env.ts'
@@ -510,6 +510,23 @@ test('Q8-1: Production Gate-6 composite retest reproduces on unpatched lab, conf
   assert.equal(retestArt.kind, 'composite_patch_retest')
   assert.equal(retestArt.compositeVerdict, 'fixed')
   assert.equal(retestArt.patchBrokeHopId, 'hop-3')
+
+  // Composite receipts are signed only for persisted, runtime-confirmed, in-scope findings
+  // (same view gate as single-hop records), so persist the confirmed finding row first.
+  storage.db.insert(findingsTable).values({
+    id: finding.id,
+    runId: run.id,
+    assetId: run.candidates[0]!.id,
+    goalRevision: run.goalRevision,
+    checkId: 'chain',
+    caseId: 'q8-composite',
+    findingKind: 'multi_step_chain',
+    replaySpecId: specRow.id,
+    sourceOrigins: [origin],
+    status: 'confirmed',
+    origin,
+    finding,
+  }).run()
 
   // Verify signed receipt bundle export reads structured patchBrokeHopId & compositeVerdict cleanly from retest artifact
   const secret = 'q8-export-hmac-secret-test'
