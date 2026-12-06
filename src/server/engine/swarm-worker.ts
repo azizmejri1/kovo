@@ -74,6 +74,7 @@ import {
   type GuardPersona,
   type UnverifiedAnomalyGuard,
 } from './swarm-unverified-guard.ts'
+import { splitTextOnlyTurn, SWARM_IDLE_TURN_NUDGE } from './swarm-text-only-turn.ts'
 
 export type SwarmWorkerRole = 'scout' | 'hunter' | 'sibling_sweep'
 
@@ -520,6 +521,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     actionsExecuted = 0,
     idle = 0,
     callSeq = 0
+  const nextCallId = (): string => `${spec.workerId}_${++callSeq}`
   const summary = (
     stopReason: SwarmWorkerStopReason,
     terminationReason?: TurnTerminationReason,
@@ -557,7 +559,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     if (spec.focus && host.isOriginQuarantined(spec.focus.origin)) return summary('quarantined')
     const live: ContextMessage = {
       role: 'user',
-      content: `Live blackboard (turn ${turn}):\n${host.blackboard.renderDigest()}`,
+      content: `Live blackboard (turn ${turn}):\n${host.blackboard.renderDigest()}${idle > 0 ? `\n${SWARM_IDLE_TURN_NUDGE}` : ''}`,
     }
     let res: SwarmWorkerTurnResult | undefined
     while (res === undefined) {
@@ -591,11 +593,12 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     }
     opts.onDriverOutcome?.({ ok: true })
     turnsUsed += 1
-    const entries: Option7TurnEntry[] = []
+    // A text-only turn (synthetic settle) is idle, never a completion: durable nudge row, zero executed actions.
+    const { textOnly, actions, entries } = splitTextOnlyTurn(res.actions, nextCallId)
     // B3: a stop / budget / abort unwinding mid-turn still flushes this durable turn (unexecuted calls recorded)
     let unwound: { readonly err: unknown } | null = null
     try {
-      for (const action of res.actions) {
+      for (const action of actions) {
         if (host.signal?.aborted) throw new Error('Run aborted.')
         const { tool, callId, ...args } = action
         const result = await executeAction(spec, host, opts.executeTool, action, state)
@@ -607,8 +610,8 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       unwound = { err }
       throw err
     } finally {
-      for (let k = entries.length; unwound && k < res.actions.length; k += 1) {
-        const action = res.actions[k]!
+      for (let k = entries.length; unwound && k < actions.length; k += 1) {
+        const action = actions[k]!
         entries.push(
           unwoundCallEntry(action.callId ?? `${spec.workerId}_${++callSeq}`, action, unwound.err),
         )
@@ -628,8 +631,9 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       ...compactor.stats(),
     })
     if (state.completed) return summary('complete')
-    idle = entries.length === 0 ? idle + 1 : 0
+    idle = textOnly || entries.length === 0 ? idle + 1 : 0
     if (idle >= stallLimit) return summary('stalled')
+    if (textOnly) seam('swarm.worker.idle_nudge', { turn, idle })
   }
   return summary('max_turns')
 }
