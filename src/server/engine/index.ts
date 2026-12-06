@@ -493,6 +493,9 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
             originsVisited: result.swarm.originsVisited,
             originsQuarantined: result.swarm.originsQuarantined,
             peakConcurrency: result.swarm.peakConcurrency,
+            codeAuditor: result.swarm.codeAuditor,
+            blueprintUnits: result.swarm.blackboard.blueprints,
+            blueprintsTruncated: result.swarm.blackboard.truncated.blueprints ?? 0,
           },
           ...(result.matrixSweep ? {
             matrixSweep: {

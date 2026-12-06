@@ -23,6 +23,20 @@ import {
   NextPageChunkHarvester,
 } from '../src/server/discovery/next-page-chunk-harvest.ts'
 import { NextServerActionLedger } from '../src/server/discovery/nextjs-server-actions.ts'
+import {
+  bindRouteParamCandidates,
+  extractRouteParamCandidates,
+} from '../src/server/discovery/next-route-param-bodies.ts'
+import type {
+  Phase0OriginCtx,
+  Phase0RunCtx,
+} from '../src/server/discovery/providers/phase0/context.ts'
+import { phase0OriginSafeGet } from '../src/server/discovery/providers/phase0/stages/origin-fetch.ts'
+import { phase0PostHarvestNextPages } from '../src/server/discovery/providers/phase0/stages/origin-next-pages.ts'
+import {
+  NEXT_POST_HARVEST_PAGE_LANE,
+  resolveNextPostHarvestPageLaneRequests,
+} from '../src/server/run-safety-budgets.ts'
 
 const hex42 = (n: number): string => n.toString(16).padStart(42, 'a')
 const action = (n: number, name: string): string =>
@@ -272,6 +286,289 @@ describe('post-harvest App Router page materialization + chunk ingestion (loopba
     assert.equal(
       ledger.hints().find(h => h.exportName === 'createWebhookAction')?.pageRoute,
       `${SCOPE}/webhooks`,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Product pass: `phase0PostHarvestNextPages` driven through the real Phase-0 `safeGet` against a loopback app whose
+// authenticated root carries the session's entity id ONLY inside an escaped RSC flight payload (no redirect).
+// ---------------------------------------------------------------------------------------------------------------
+const ENV = 'env_abc123'
+const SRV = 'srv_xyz789'
+const PASS1_CHUNK = '/_next/static/chunks/0_~wr7ze4j84r.js'
+const PASS2_CHUNK = '/_next/static/chunks/0.cvqlxt1ixwp.js'
+const flight = (payload: string): string =>
+  `<script>self.__next_f.push([1,"${payload.replaceAll('"', '\\"')}"])</script>`
+const PRODUCT_PAGES = (rootFlight: string): Record<string, string> => ({
+  '/': page(flight(`0:{"user":{"name":"u"},"userEnvironments":[{"id":"${rootFlight}"}]}`)),
+  [`/environments/${ENV}/surveys`]: page(
+    `<script src="${PASS1_CHUNK}" async=""></script>` +
+      flight(`5:{"surveys":[{"name":"s","id":"${SRV}","status":"draft"}]}`),
+  ),
+  [`/environments/${ENV}/surveys/${SRV}/responses`]: page(
+    flight(`3:I["9",["static/chunks/0.cvqlxt1ixwp.js"],"default"]`),
+  ),
+})
+const PRODUCT_CHUNKS: Record<string, string> = {
+  '/_next/static/chunks/main.js': 'self.__next_main=1;',
+  [PASS1_CHUNK]: `var a=${action(11, 'copySurveyToOtherEnvironmentAction')};`,
+  [PASS2_CHUNK]: `var b=${action(12, 'deleteResponseAction')},c=${action(13, 'updateResponseNoteAction')};`,
+}
+const PRODUCT_REPO: Record<string, string> = {
+  'apps/web/app/environments/[environmentId]/surveys/page.tsx':
+    'export default function P() { return null }',
+  'apps/web/app/environments/[environmentId]/surveys/[surveyId]/responses/page.tsx':
+    "'use server'\nexport default function P() { return <form /> }",
+}
+
+async function withProductApp(
+  rootEnvId: string | undefined,
+  fn: (o: string, hits: Map<string, number>) => Promise<void>,
+): Promise<void> {
+  const productHits = new Map<string, number>()
+  const pages = PRODUCT_PAGES(rootEnvId ?? '')
+  if (!rootEnvId) pages['/'] = page(flight('0:{"user":{"name":"u"}}'))
+  const srv = createServer((req, res) => {
+    const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname)
+    productHits.set(path, (productHits.get(path) ?? 0) + 1)
+    const html = pages[path],
+      js = PRODUCT_CHUNKS[path]
+    if (html !== undefined)
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html)
+    else if (js !== undefined)
+      res.writeHead(200, { 'content-type': 'application/javascript' }).end(js)
+    else res.writeHead(404).end()
+  })
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+  try {
+    await fn(`http://127.0.0.1:${(srv.address() as AddressInfo).port}`, productHits)
+  } finally {
+    srv.close()
+  }
+}
+
+/** Minimal Phase-0 run/origin contexts wired to the real `phase0OriginSafeGet` over a loopback fetch broker. */
+function productCtx(o: string, reposDir: string) {
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = []
+  const truncations: string[] = []
+  const ledger = new NextServerActionLedger()
+  const run = {
+    host: { classifyEdgeProtectionWallResponse: () => null },
+    signal: new AbortController().signal,
+    perOriginCap: 250,
+    navOverflow: 16,
+    prepassCeiling: Number.MAX_SAFE_INTEGER,
+    requestsUsed: 0,
+    authRequests: 0,
+    grant: { canRead: () => true },
+    broker: {
+      executeHttp: async (req: { origin: string; method: string; pathAndQuery: string }) => {
+        const res = await fetch(`${req.origin}${req.pathAndQuery}`)
+        const u = new URL(res.url)
+        const finalPathAndQuery = `${u.pathname}${u.search}`
+        return {
+          origin: req.origin,
+          method: req.method,
+          pathAndQuery: req.pathAndQuery,
+          status: res.status,
+          mediaType: res.headers.get('content-type') ?? '',
+          body: await res.text(),
+          personaHandle: null,
+          ...(finalPathAndQuery !== req.pathAndQuery ? { finalPathAndQuery } : {}),
+        }
+      },
+    },
+    runId: 'run_1',
+    params: { reposDir },
+    requestTimeoutMs: 5_000,
+    scopeRevision: 1,
+    storage: {
+      trackExchangeResources: () => [],
+      event: (_runId: string, kind: string, _msg: string, data: Record<string, unknown>) =>
+        events.push({ kind, data }),
+    },
+    nextActionLedger: ledger,
+    normalizedOrigins: [o],
+    noteTruncation: (category: string) => truncations.push(category),
+  } as unknown as Phase0RunCtx
+  const oc = {
+    origin: o,
+    originUsed: 0,
+    originHalted: false,
+    probedPaths: new Set<string>(),
+    edgeWallDistinctPaths: new Set<string>(),
+    edgeWallMatch: null,
+    nonEdgeWallResponses: 0,
+    healthyResponses: 0,
+    consecutiveDeadResponses: 0,
+    htmlResponsesObserved: 0,
+    rejectedPersonas: new Set<string>(),
+    discoveryPersona: undefined,
+    noteDiscoveryResponse: () => {},
+    isPersonaWideAuthInvalidation: () => false,
+    nextUsablePersona: () => undefined,
+    personaForOrigin: () => undefined,
+    jsQueue: ['/_next/static/chunks/main.js'],
+    navVisited: new Set<string>(),
+    idsByCollection: new Map<string, string[]>(),
+    softNotFoundResponse: () => false,
+    recordEndpoint: () => ({}),
+  } as unknown as Phase0OriginCtx
+  phase0OriginSafeGet(run, oc)
+  return { run, oc, ledger, events, truncations }
+}
+
+/** The Phase-0 seed pass (`origin-seed.ts`): repo templates + ledger root probe through the shared `safeGet`. */
+async function seedPass(
+  ledger: NextServerActionLedger,
+  oc: Phase0OriginCtx,
+  reposDir: string,
+): Promise<string[]> {
+  const visited: string[] = []
+  await ledger.visitPageSeeds({
+    origin: oc.origin,
+    origins: [oc.origin],
+    reposDir,
+    scripts: ['/_next/static/chunks/main.js'],
+    links: [],
+    shouldStop: () => false,
+    visit: async route => {
+      visited.push(route)
+      await oc.safeGet(route)
+      return []
+    },
+  })
+  return visited
+}
+
+describe('phase0PostHarvestNextPages: dedicated lane + structural RSC/JSON param binding + nested 2-pass expansion', () => {
+  it('runs past an exhausted origin cap, binds environmentId from the escaped flight payload, then surveyId from pass 1', async () => {
+    await withProductApp(ENV, async (o, productHits) => {
+      const root = mkdtempSync(join(tmpdir(), 'kovo-next-post-harvest-'))
+      try {
+        for (const [rel, src] of Object.entries(PRODUCT_REPO)) {
+          mkdirSync(dirname(join(root, rel)), { recursive: true })
+          writeFileSync(join(root, rel), src)
+        }
+        const { run, oc, ledger, events } = productCtx(o, root)
+        // The Phase-0 seed pass probed the authenticated root (200 HTML, NO redirect): every template stayed unbound.
+        assert.deepEqual(await seedPass(ledger, oc, root), ['/'])
+        // Browser harvest + late JS lane already drained the origin cap and the sanctioned overflow.
+        oc.originUsed = run.perOriginCap + run.navOverflow + 38
+        const bound: string[] = []
+        await phase0PostHarvestNextPages(run, oc, [], hints =>
+          bound.push(...hints.map(h => h.actionId)),
+        )
+
+        assert.equal(
+          productHits.get(`/environments/${ENV}/surveys`),
+          1,
+          'pass 1 page fetched under the dedicated lane',
+        )
+        assert.equal(
+          productHits.get(`/environments/${ENV}/surveys/${SRV}/responses`),
+          1,
+          'pass 2 nested page fetched',
+        )
+        assert.equal(productHits.get(PASS1_CHUNK), 1, 'turbopack chunk with `~` / `_` fetched once')
+        assert.equal(
+          productHits.get(PASS2_CHUNK),
+          1,
+          'escaped flight `static/chunks/` literal with dots fetched once',
+        )
+        assert.equal(productHits.get('/'), 1, 'the root is never re-fetched')
+
+        const hints = ledger.hints()
+        assert.equal(hints.length, 3)
+        const byName = new Map(hints.map(h => [h.exportName, h.pageRoute]))
+        assert.equal(
+          byName.get('copySurveyToOtherEnvironmentAction'),
+          `/environments/${ENV}/surveys`,
+        )
+        assert.equal(
+          byName.get('deleteResponseAction'),
+          `/environments/${ENV}/surveys/${SRV}/responses`,
+        )
+        assert.equal(
+          byName.get('updateResponseNoteAction'),
+          `/environments/${ENV}/surveys/${SRV}/responses`,
+        )
+        assert.ok(
+          hints.every(h => h.exportName && h.pageRoute),
+          '100% named + paired',
+        )
+        assert.equal(new Set(bound).size, 3)
+
+        const ev = events.find(e => e.kind === 'phase0.next_page_seed_post_harvest')?.data
+        assert.ok(ev, 'structured post-harvest telemetry emitted')
+        assert.equal(ev.pagesVisited, 2)
+        assert.equal(ev.pagesVisitedPass1, 1)
+        assert.equal(ev.pagesVisitedPass2, 1)
+        assert.equal(ev.boundParams, 2)
+        assert.equal(ev.actionsAdded, 3)
+        assert.equal(ev.chunksFetched, 3, 'main + pass-1 + pass-2 chunks, each once')
+        assert.equal(productHits.get('/_next/static/chunks/main.js'), 1)
+        assert.ok(Number(ev.laneUsed) <= Number(ev.laneCeiling))
+        assert.equal(ev.laneCeiling, resolveNextPostHarvestPageLaneRequests(2))
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it('clean twin: a root without entity ids binds nothing and never guesses a page (0 fetches past the root)', async () => {
+    await withProductApp(undefined, async (o, productHits) => {
+      const root = mkdtempSync(join(tmpdir(), 'kovo-next-post-harvest-clean-'))
+      try {
+        for (const [rel, src] of Object.entries(PRODUCT_REPO)) {
+          mkdirSync(dirname(join(root, rel)), { recursive: true })
+          writeFileSync(join(root, rel), src)
+        }
+        const { run, oc, ledger, events } = productCtx(o, root)
+        await seedPass(ledger, oc, root)
+        oc.originUsed = run.perOriginCap + run.navOverflow + 38
+        await phase0PostHarvestNextPages(run, oc, [], () => {})
+        assert.deepEqual([...productHits.keys()], ['/'])
+        assert.equal(ledger.hints().length, 0)
+        assert.equal(events.length, 0)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+})
+
+describe('structural route-param candidates (pure)', () => {
+  it('binds by exact key, parent path segment, and `<prefix><stem>s?` container using only the param name', () => {
+    const body =
+      '{"environmentId":"cl0envaaaa1","x":{"projects":[{"name":"p","id":"prj_77"}]}}' +
+      '<a href="/workspaces/ws_42/settings">s</a><a href="/workspaces/new">n</a>'
+    const cands = extractRouteParamCandidates(body)
+    const ids = bindRouteParamCandidates(cands, [
+      '/environments/:environmentId/x',
+      '/projects/[projectId]',
+      '/workspaces/:workspaceId/settings',
+      '/teams/:teamId',
+    ])
+    const byParam = new Map(ids.map(i => [i.fieldName, i.resourceId]))
+    assert.equal(byParam.get('environmentId'), 'cl0envaaaa1')
+    assert.equal(byParam.get('projectId'), 'prj_77')
+    assert.equal(byParam.get('workspaceId'), 'ws_42', 'digit-free static slug `new` never binds')
+    assert.equal(byParam.has('teamId'), false, 'unrelated params stay unbound (fail-closed)')
+  })
+
+  it('the lane ceiling scales with page templates and is finite', () => {
+    assert.ok(
+      resolveNextPostHarvestPageLaneRequests(10) > resolveNextPostHarvestPageLaneRequests(1),
+    )
+    assert.equal(
+      resolveNextPostHarvestPageLaneRequests(Number.POSITIVE_INFINITY),
+      NEXT_POST_HARVEST_PAGE_LANE.hardCeilingRequests,
+    )
+    assert.equal(
+      resolveNextPostHarvestPageLaneRequests(Number.NaN),
+      NEXT_POST_HARVEST_PAGE_LANE.baseRequests,
     )
   })
 })

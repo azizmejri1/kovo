@@ -9,8 +9,17 @@ import { NextPageChunkHarvester, liveAppRouterPageSeeds } from '../../../next-pa
 import {
   routeParamIdsFromCollections,
   type NextServerActionHint,
+  type RouteParamIdSource,
 } from '../../../nextjs-server-actions.ts'
-import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
+import {
+  bindRouteParamCandidates,
+  routeParamCandidatesFor,
+} from '../../../next-route-param-bodies.ts'
+import {
+  NEXT_POST_HARVEST_PAGE_LANE,
+  resolveNextPostHarvestPageLaneRequests,
+} from '../../../../run-safety-budgets.ts'
+import type { Phase0OriginCtx, Phase0RequestLane, Phase0RunCtx } from '../context.ts'
 import { safeExtractHtmlInWorker } from '../declared-surface.ts'
 import { PHASE0_INNER_CONCURRENCY } from '../origin-runtime.ts'
 import { stratifiedPrimaryOwnerFor } from './origin-setup.ts'
@@ -23,9 +32,9 @@ export async function fetchPageSeedAsPrimaryOwner(
   oc: Pick<Phase0OriginCtx, 'safeGet' | 'discoveryPersona'>,
   owner: string | undefined,
   path: string,
-  opts?: { readonly exceedCap?: boolean },
+  opts?: { readonly exceedCap?: boolean; readonly lane?: Phase0RequestLane },
 ): ReturnType<Phase0OriginCtx['safeGet']> {
-  const lane = opts?.exceedCap ? { exceedCap: true } : undefined
+  const lane = opts?.lane ? { lane: opts.lane } : opts?.exceedCap ? { exceedCap: true } : undefined
   if (!owner || owner === oc.discoveryPersona) return oc.safeGet(path, lane)
   const asOwner = await oc.safeGet(path, { persona: owner, ...lane })
   if (asOwner && asOwner.status < 400) return asOwner
@@ -45,9 +54,13 @@ function sameOriginPath(raw: string, origin: string): string | undefined {
 /**
  * Post-harvest App Router page pass (runs after the post-crawl JS drain, before origin close / ledger flush): the
  * Phase-0 seed pass ran before the session's tenant / entity ids were known, so `[param]` page templates stayed
- * unbound. The concrete documents the browser harvest reached now bind them positionally; each newly materialized
- * page is fetched as the primary owner and every chunk it references is harvested into the ledger bound to that page.
- * Budget: the origin request cap plus the sanctioned late overflow lane (the same physical ceiling as the late JS lane).
+ * unbound. They now bind from (a) the concrete documents the browser harvest reached (positionally) and (b) structural
+ * id candidates indexed from every 2xx HTML / RSC flight / JSON body Phase-0 observed, including the pages this pass
+ * fetches (`next-route-param-bodies.ts`), so a visited `/<scope>/<id>/<list>` page unlocks its nested
+ * `/<scope>/:a/<list>/:b/*` templates on the next ledger pass. Each materialized page is fetched as the primary owner
+ * and every chunk it references is harvested into the ledger bound to that page.
+ * Budget: a dedicated request lane scaled by the distinct page templates (`resolveNextPostHarvestPageLaneRequests`),
+ * never the leftover per-origin cap (which the browser harvest routinely exhausts before this pass starts).
  */
 export async function phase0PostHarvestNextPages(
   run: Phase0RunCtx,
@@ -56,13 +69,24 @@ export async function phase0PostHarvestNextPages(
   /** Records the action endpoints of hints this pass bound (the caller's single action-endpoint recorder). */
   onHints: (hints: readonly NextServerActionHint[]) => void,
 ): Promise<void> {
-  const { nextActionLedger, signal, perOriginCap, navOverflow, storage, runId, params } = run
+  const { nextActionLedger, signal, storage, runId, params } = run
   const { origin, jsQueue } = oc
   if (oc.originHalted || signal.aborted) return
   const nextScripts = jsQueue.filter(path => path.includes('/_next/'))
   if (nextScripts.length === 0) return
-  const shouldStop = (): boolean =>
-    oc.originHalted || signal.aborted || oc.originUsed >= perOriginCap + navOverflow
+  const extraSeeds = liveAppRouterPageSeeds(jsQueue, nextActionLedger.hints())
+  const templates = [
+    ...new Set(
+      [...nextActionLedger.appRouterPageSeeds(params.reposDir), ...extraSeeds].map(
+        seed => seed.route,
+      ),
+    ),
+  ]
+  const lane: Phase0RequestLane = {
+    ceiling: resolveNextPostHarvestPageLaneRequests(templates.length),
+    used: 0,
+  }
+  const shouldStop = (): boolean => oc.originHalted || signal.aborted || lane.used >= lane.ceiling
   const concreteUrls = [
     ...new Set(
       [...harvestedDocuments, ...oc.navVisited]
@@ -70,17 +94,29 @@ export async function phase0PostHarvestNextPages(
         .filter((path): path is string => Boolean(path)),
     ),
   ]
+  const boundParams = new Set<string>()
+  const bodyIds = (): RouteParamIdSource[] => {
+    const ids = bindRouteParamCandidates(routeParamCandidatesFor(oc).candidates, templates)
+    for (const id of ids) boundParams.add(id.fieldName)
+    return ids
+  }
   const harvester = new NextPageChunkHarvester(nextActionLedger, {
     concurrency: PHASE0_INNER_CONCURRENCY,
     shouldStop,
     onTruncate: (category, cap, observed) => run.noteTruncation(category, cap, observed, origin),
     fetchChunk: async chunkUrl => {
       const path = sameOriginPath(chunkUrl, origin)
-      const ex = path ? await oc.safeGet(path, { exceedCap: true }) : undefined
+      const ex = path ? await oc.safeGet(path, { lane }) : undefined
       return ex && ex.status < 400 && ex.body ? ex.body : undefined
     },
   })
   const owner = stratifiedPrimaryOwnerFor(oc)
+  // Pass index per visited page: 1 = bound by URLs / ids known when the pass started, 2+ = unlocked by bodies it fetched.
+  const idsAtStart = bodyIds().length
+  let pagesVisitedPass1 = 0,
+    pagesVisitedPass2 = 0,
+    actionsAdded = 0
+  const actionsBefore = nextActionLedger.hints().length
   const visited = await nextActionLedger.visitPageSeeds({
     origin,
     origins: run.normalizedOrigins,
@@ -88,11 +124,13 @@ export async function phase0PostHarvestNextPages(
     scripts: nextScripts,
     links: [],
     concreteUrls,
-    extraSeeds: liveAppRouterPageSeeds(jsQueue, nextActionLedger.hints()),
-    ids: () => routeParamIdsFromCollections(oc.idsByCollection),
+    extraSeeds,
+    ids: () => [...routeParamIdsFromCollections(oc.idsByCollection), ...bodyIds()],
     shouldStop,
     visit: async route => {
-      const ex = await fetchPageSeedAsPrimaryOwner(oc, owner, route, { exceedCap: true })
+      if (bodyIds().length > idsAtStart) pagesVisitedPass2 += 1
+      else pagesVisitedPass1 += 1
+      const ex = await fetchPageSeedAsPrimaryOwner(oc, owner, route, { lane })
       if (!ex || ex.status >= 400 || oc.softNotFoundResponse(ex) || !/html/i.test(ex.mediaType))
         return []
       const landed = [
@@ -112,11 +150,33 @@ export async function phase0PostHarvestNextPages(
       return landed
     },
   })
+  actionsAdded = Math.max(0, nextActionLedger.hints().length - actionsBefore)
+  const { clipped } = routeParamCandidatesFor(oc)
+  if (clipped > 0)
+    run.noteTruncation(
+      'next_route_param_candidates',
+      NEXT_POST_HARVEST_PAGE_LANE.paramCandidatesPerOrigin,
+      NEXT_POST_HARVEST_PAGE_LANE.paramCandidatesPerOrigin + clipped,
+      origin,
+    )
+  if (lane.used >= lane.ceiling)
+    run.noteTruncation('next_post_harvest_page_lane', lane.ceiling, lane.used, origin)
   if (visited === 0 && harvester.stats.pages === 0) return
   storage.event(
     runId,
     'phase0.next_page_seed_post_harvest',
     `Post-harvest App Router page pass on ${origin}.`,
-    { origin, concreteUrls: concreteUrls.length, pagesVisited: visited, ...harvester.stats },
+    {
+      origin,
+      concreteUrls: concreteUrls.length,
+      pagesVisited: visited,
+      pagesVisitedPass1,
+      pagesVisitedPass2,
+      boundParams: boundParams.size,
+      laneCeiling: lane.ceiling,
+      laneUsed: lane.used,
+      actionsAdded,
+      ...harvester.stats,
+    },
   )
 }

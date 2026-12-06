@@ -37,6 +37,7 @@ import {
 } from '../src/server/engine/autorize-replay.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
+import { CODE_AUDITOR_ROLE } from '../src/server/engine/code-auditor-worker.ts'
 import { maybeRunV9Option7Engine, type V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
 import type {
   InvestigatorAction,
@@ -99,6 +100,9 @@ const isSwarmTurn = (req: Option7TurnRequest): boolean =>
 /** Worker kickoff (`--- Worker <id> (<role>) ---`) is the first user message; the LAST message is the live blackboard. */
 const kickoffOf = (req: Option7TurnRequest): string =>
   String(req.messages.find(m => m.role === 'user')?.content ?? '')
+/** The read-only white-box Code Auditor is a swarm worker (own system prompt, kickoff `(code_auditor) ---`), never a planner. */
+const isCodeAuditorTurn = (req: Option7TurnRequest): boolean =>
+  req.asset.assetId === 'asset_swarm' && kickoffOf(req).includes(`(${CODE_AUDITOR_ROLE}) ---`)
 const isHunterWorker = (req: Option7TurnRequest): boolean =>
   isSwarmTurn(req) && kickoffOf(req).includes('(hunter) ---')
 
@@ -432,6 +436,8 @@ test(
           sdlOperations: SDL_OPERATIONS,
           dataAccessObligations: noLlmObligations,
           v9TurnDriver: async req => {
+            if (isCodeAuditorTurn(req))
+              return [act({ tool: 'complete', summary: 'audit exhausted' })]
             if (!isSwarmTurn(req)) {
               nonSwarmTurns += 1
               return [act({ tool: 'complete', summary: 'n/a' })]
@@ -605,6 +611,7 @@ test('3: aborted mid-hunt — turnsUsed > 0 => durableTranscriptTurns > 0 (no tu
         },
         v9TurnDriver: async req => {
           if (ac.signal.aborted) turnsAfterAbort += 1
+          if (isCodeAuditorTurn(req)) return [act({ tool: 'complete', summary: 'audit exhausted' })]
           if (!isSwarmTurn(req)) return [act({ tool: 'complete', summary: 'n/a' })]
           // The first swarm hunter's provider stream dies with the run abort (keyed by branchId, never by the shared asset).
           if (isHunterWorker(req) && !thrownBy) {

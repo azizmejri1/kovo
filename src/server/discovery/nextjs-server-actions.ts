@@ -677,6 +677,13 @@ export class NextServerActionLedger {
    * caller's budgeted fetch so their page chunks enter the JS queue with the exact `pageRoute` before the JS pass runs.
    * Sequential and stop-aware; returns the number of pages visited.
    */
+  /** Repo App Router page templates (walked once per repo dir, cached). */
+  appRouterPageSeeds(reposDir: string | undefined): readonly AppRouterPageSeed[] {
+    const key = reposDir ?? ''
+    if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(reposDir))
+    return this.repoPageSeeds.get(key)!
+  }
+
   async visitPageSeeds(input: {
     readonly origin: string; readonly origins: readonly string[]; readonly reposDir?: string
     readonly scripts: readonly string[]; readonly links: readonly string[]
@@ -696,9 +703,7 @@ export class NextServerActionLedger {
     readonly extraSeeds?: readonly AppRouterPageSeed[]
   }): Promise<number> {
     if (!input.scripts.some(isNextScript)) return 0
-    const key = input.reposDir ?? ''
-    if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(input.reposDir))
-    const repoSeeds = [...this.repoPageSeeds.get(key)!, ...(input.extraSeeds ?? [])], max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
+    const repoSeeds = [...this.appRouterPageSeeds(input.reposDir), ...(input.extraSeeds ?? [])], max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
     // Routes an earlier pass on this origin already visited are never re-selected (a post-harvest pass only adds pages).
     const priorRoutes = this.pageRoutesByOrigin.get(input.origin) ?? new Set<string>()
     const visitedRoutes = new Set<string>(), excluded = new Set<string>(priorRoutes), concreteUrls: string[] = []
@@ -740,7 +745,8 @@ export class NextServerActionLedger {
         if (input.shouldStop()) break
         learned += await visit(route)
       }
-      if (learned > 0 || input.shouldStop()) continue
+      // Ids harvested from the bodies just visited (caller's `ids` re-read) bind nested templates: another pass.
+      if (learned > 0 || input.shouldStop() || idsNow().length > ids.length) continue
       // Nothing concrete learned yet while `:param` page templates stay unbound: the authenticated landing page's
       // redirect target is the canonical source of the session's tenant/scope ids (visited once, then re-select).
       const unbound = repoSeeds.some(seed => !materializeAppRouterRoute(seed.route, {
@@ -749,7 +755,7 @@ export class NextServerActionLedger {
       const root = liveNextPrefix(input.origin.trim().toLowerCase(), input.scripts) ?? '/'
       if (rootProbed || !unbound || excluded.has(root)) break
       rootProbed = true
-      if ((await visit(root)) === 0) break
+      if ((await visit(root)) === 0 && idsNow().length <= ids.length) break
     }
     this.pageSeedsVisited += visitedRoutes.size
     return visitedRoutes.size

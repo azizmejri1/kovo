@@ -20,6 +20,7 @@ import {
   armedRunSeedSurface, armRunSeedSurface, disarmRunSeedSurface, maybeRunV9Option7Engine, MAX_SEED_SURFACE_LEADS, parseSeedSurfaceLeads,
   type InvestigatorAction, type Option7TurnRequest, type SeedSurfaceConfig, type V9Option7ExecutionSeam,
 } from '../src/server/engine/index.ts'
+import { CODE_AUDITOR_ROLE } from '../src/server/engine/code-auditor-worker.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { routeModuleOf } from '../src/server/engine/swarm-blackboard.ts'
 import { Execution } from '../src/server/execution.ts'
@@ -158,6 +159,9 @@ const isSwarmTurn = (req: Option7TurnRequest): boolean =>
   req.asset.assetId === 'asset_swarm' && String(req.messages[0]?.content ?? '').includes(SWARM_SYSTEM_MARKER)
 /** Worker kickoff (`--- Worker <id> (<role>) ---` + `Focus: <module> on <origin>.`); the LAST message is the live blackboard. */
 const kickoffOf = (req: Option7TurnRequest): string => String(req.messages.find(m => m.role === 'user')?.content ?? '')
+/** The read-only white-box Code Auditor is a swarm worker (own system prompt, kickoff `(code_auditor) ---`), never a planner. */
+const isCodeAuditorTurn = (req: Option7TurnRequest): boolean =>
+  req.asset.assetId === 'asset_swarm' && kickoffOf(req).includes(`(${CODE_AUDITOR_ROLE}) ---`)
 const routeCatalogOf = (system: string): string[] =>
   system.slice(system.indexOf('Route catalog:\n') + 'Route catalog:\n'.length).split('\n').filter(Boolean)
 type SeamVerifyFinding = NonNullable<NonNullable<V9Option7ExecutionSeam['swarmRuntime']>['verifyFinding']>
@@ -283,6 +287,7 @@ async function runSeededEngine(
     ...(opts.kernel === 'real' ? {} : { swarmRuntime: { verifyFinding: standInKernel } }),
     onEvent: (kind, _m, detail) => { swarmEvents.push({ kind, ...(detail ? { detail } : {}) }) },
     v9TurnDriver: async req => {
+      if (isCodeAuditorTurn(req)) return [act({ tool: 'complete', summary: 'audit exhausted' })]
       if (!isSwarmTurn(req)) { nonSwarmTurns += 1; return [act({ tool: 'complete', summary: 'n/a' })] }
       const routes = req.asset.routes.map(r => `${r.method} ${r.pathTemplate}`)
       firstRoutes ??= routes
@@ -318,6 +323,8 @@ test('engine: --seed-surface-only scopes the swarm to ONLY the seeded lead (no m
   assert.deepEqual(applied && { only: applied.only, seeded: applied.seeded, routesAdded: applied.routesAdded, operations: applied.operations },
     { only: true, seeded: 1, routesAdded: 1, operations: [`GET ${SEED_PATH}`] })
   assert.equal(vuln.nonSwarmTurns(), 0, 'no planner / legacy hunter turn reaches the LLM driver')
+  assert.equal(vuln.swarmEvents.find(e => e.kind === 'swarm.code_auditor.skipped')?.detail?.reason, 'seed_surface_only',
+    'the whole-repo Code Auditor never widens a seed-only ablation')
   // C17 equivalent of "only the seeded lead": every swarm worker's surface (asset routes + system-prompt route catalog) is
   // the seeded route, and the hunter pool's work units cover only the seeded module.
   assert.ok(vuln.workers.has('scout-1'), 'World & Auth Scout launched')
@@ -368,6 +375,7 @@ test('engine: --seed-surface without -only keeps full swarm discovery (hunter po
   assert.equal(applied?.only, false)
   assert.equal(applied?.routesAdded, 1, 'the seeded route is registered beside the discovered surface')
   assert.equal(full.nonSwarmTurns(), 0)
+  assert.ok(full.swarmEvents.some(e => e.kind === 'swarm.code_auditor.started'), 'a full white-box run keeps the Code Auditor')
   const modules = hunterModules(full)
   assert.ok(modules.includes(routeModuleOf('/api/projects/{id}')) && modules.includes(routeModuleOf(SEED_PATH)),
     `the hunter pool covers the discovered surface AND the seed: ${modules.join(',')}`)

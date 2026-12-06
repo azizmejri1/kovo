@@ -15,7 +15,7 @@
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
-import { MAX_SINK_CALL_DEPTH } from '../run-safety-budgets.ts'
+import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
 import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
@@ -82,6 +82,7 @@ export type SwarmTruncationKind =
   | 'antipatterns'
   | 'observations'
   | 'tenants'
+  | 'blueprints'
 
 export type SwarmBlackboardEvent =
   | { readonly kind: 'tenant_attested'; readonly tenantId: string }
@@ -93,6 +94,11 @@ export type SwarmBlackboardEvent =
   | { readonly kind: 'observation_ingested'; readonly observation: SwarmObservation }
   | { readonly kind: 'truncated'; readonly collection: SwarmTruncationKind; readonly limit: number }
   | { readonly kind: 'prompt_budget_allocated'; readonly allocation: PromptBudgetAllocatedEvent }
+  | {
+      readonly kind: 'blueprint_enqueued'
+      readonly unit: SwarmWorkUnit
+      readonly blueprint: SwarmExploitBlueprint
+    }
 
 export const DEFAULT_SWARM_BLACKBOARD_LIMITS = Object.freeze({
   maxTenants: 256,
@@ -100,6 +106,7 @@ export const DEFAULT_SWARM_BLACKBOARD_LIMITS = Object.freeze({
   maxFindings: 1_000,
   maxAntipatterns: 512,
   maxObservations: 4_000,
+  maxBlueprints: SWARM_MAX_BLUEPRINT_UNITS,
 })
 export type SwarmBlackboardLimits = {
   readonly [K in keyof typeof DEFAULT_SWARM_BLACKBOARD_LIMITS]: number
@@ -121,6 +128,8 @@ export interface SwarmBlackboardSnapshot {
   readonly confirmedFindings: number
   readonly antipatterns: number
   readonly observations: number
+  /** Exploit Blueprint units streamed by the white-box Code Auditor (deduped). */
+  readonly blueprints: number
   readonly originsVisited: readonly string[]
   readonly truncated: Readonly<Partial<Record<SwarmTruncationKind, number>>>
 }
@@ -144,6 +153,54 @@ export interface SwarmWorkUnit {
   readonly claimKey: string
   /** Host-authored brief of a `hyp/*` / `proto/*` unit (route-module units use the generic hunt brief). */
   readonly brief?: string
+}
+
+/** Prefix of the streaming Code Auditor's Exploit Blueprint units (claimed ahead of every planned unit). */
+export const SWARM_BLUEPRINT_UNIT_PREFIX = 'bp/'
+
+/**
+ * Read-only Code Auditor lead (source-derived, never a finding): one sink the auditor traced to a live entrypoint. A
+ * hunter claims it as a work unit and proves or refutes it live through `verify_finding` (the kernel decides).
+ */
+export interface SwarmExploitBlueprint {
+  readonly vulnClass: string
+  readonly origin: string
+  readonly method: string
+  readonly endpoint: string
+  readonly sinkFile: string
+  readonly sinkLine?: number
+  readonly authGap?: string
+  readonly requestShape?: string
+  readonly oracleId?: string
+  readonly rationale?: string
+  readonly emittedBy: string
+}
+
+/** Outcome of `enqueueBlueprintUnit`: never a silent drop (a ceiling refusal carries the registered limit). */
+export type SwarmBlueprintEnqueueResult =
+  | { readonly enqueued: true; readonly unit: SwarmWorkUnit }
+  | { readonly enqueued: false; readonly reason: 'duplicate' }
+  | { readonly enqueued: false; readonly reason: 'ceiling'; readonly limit: number }
+
+/** Canonical dedupe key `(method, endpoint, vulnClass, sinkFile)` of a blueprint. */
+export const blueprintCanonicalKey = (
+  b: Pick<SwarmExploitBlueprint, 'method' | 'endpoint' | 'vulnClass' | 'sinkFile'>,
+): string => `${b.method.toUpperCase()} ${b.endpoint}|${b.vulnClass}|${b.sinkFile}`
+
+function blueprintBrief(b: SwarmExploitBlueprint): string {
+  const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
+  return [
+    `Exploit Blueprint (white-box Code Auditor, ${b.vulnClass}): ${b.method} ${b.endpoint} on ${b.origin} reaches ` +
+      `sink ${sink}.`,
+    b.authGap ? `Auth gap: ${clip(b.authGap)}` : '',
+    b.requestShape ? `Request shape: ${clip(b.requestShape)}` : '',
+    b.oracleId ? `Suggested oracle: ${b.oracleId}` : '',
+    b.rationale ? `Rationale: ${clip(b.rationale)}` : '',
+    'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
+      'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 /** Prefix of the Tier-0 white-box sink-hypothesis units (one per sink family x route cluster). */
@@ -422,6 +479,8 @@ export class SwarmBlackboard {
   private readonly observations: SwarmObservation[] = []
   private readonly visited = new Set<string>()
   private readonly truncated: Partial<Record<SwarmTruncationKind, number>> = {}
+  private readonly blueprints = new Set<string>()
+  private readonly blueprintListeners = new Set<(unit: SwarmWorkUnit) => void>()
   private readonly listeners = new Set<(event: SwarmBlackboardEvent) => void>()
   private readonly findingListeners = new Set<(finding: SwarmConfirmedFinding) => void>()
   private listenerFailed = false
@@ -444,6 +503,35 @@ export class SwarmBlackboard {
   onConfirmedFinding(cb: (finding: SwarmConfirmedFinding) => void): () => void {
     this.findingListeners.add(cb)
     return () => this.findingListeners.delete(cb)
+  }
+
+  /** Fires synchronously once per newly enqueued Exploit Blueprint unit (the coordinator queues it ahead of planned work). */
+  onBlueprintUnit(cb: (unit: SwarmWorkUnit) => void): () => void {
+    this.blueprintListeners.add(cb)
+    return () => this.blueprintListeners.delete(cb)
+  }
+
+  /**
+   * Stream one Code Auditor blueprint onto the board as a prioritized `bp/*` work unit. Deduped by the canonical
+   * `(method, endpoint, vulnClass, sinkFile)` key; bounded by `SWARM_MAX_BLUEPRINT_UNITS` (each refusal counted under
+   * `truncated.blueprints`). Every outcome is explicit: the new unit, or why it was not enqueued.
+   */
+  enqueueBlueprintUnit(blueprint: SwarmExploitBlueprint): SwarmBlueprintEnqueueResult {
+    const key = blueprintCanonicalKey(blueprint)
+    if (this.blueprints.has(key)) return { enqueued: false, reason: 'duplicate' }
+    if (!this.admit('blueprints', this.blueprints.size, 'maxBlueprints'))
+      return { enqueued: false, reason: 'ceiling', limit: this.limits.maxBlueprints }
+    this.blueprints.add(key)
+    const module = `${SWARM_BLUEPRINT_UNIT_PREFIX}${this.blueprints.size}/${blueprint.vulnClass}`
+    const unit: SwarmWorkUnit = {
+      origin: blueprint.origin,
+      module,
+      claimKey: swarmClaimKey(blueprint.origin, module),
+      brief: blueprintBrief(blueprint),
+    }
+    this.emit({ kind: 'blueprint_enqueued', unit, blueprint })
+    for (const cb of this.blueprintListeners) this.safely(() => cb(unit))
+    return { enqueued: true, unit }
   }
 
   attestTenant(tenantId: string): boolean {
@@ -590,6 +678,7 @@ export class SwarmBlackboard {
       confirmedFindings: this.findings.size,
       antipatterns: this.antipatterns.size,
       observations: this.observations.length,
+      blueprints: this.blueprints.size,
       originsVisited: this.originsVisited(),
       truncated: { ...this.truncated },
     }

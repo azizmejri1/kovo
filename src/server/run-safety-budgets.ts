@@ -437,6 +437,13 @@ export const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 export const SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX = 24
 
 /**
+ * Streaming Code Auditor OOM ceiling: distinct (deduped) Exploit Blueprint units one run's `SwarmBlackboard` admits.
+ * Never silent: an overflow blueprint is refused with a structured `BLUEPRINT_CEILING` tool error, counted under the
+ * board's `truncated.blueprints`, and reported on the `v9.option7.completed` event.
+ */
+export const SWARM_MAX_BLUEPRINT_UNITS = 1_000
+
+/**
  * Swarm work-unit sharding: a multiplexed protocol family module (GraphQL family, tRPC router, one page's Server
  * Actions) with more operations than this splits into op-domain chunk units, and post-param resource sharding keeps
  * at most `SWARM_MAX_RESOURCE_SHARD_DEPTH` child-resource families past the mount. Never silent: every op lands in
@@ -558,6 +565,15 @@ export const DISCOVERY_PARSE_CEILINGS = {
 // functions per entrypoint (bounds the per-entry AST walk), KV-cached briefing chars, declared OpenAPI operations.
 export const NEXT_ACTIONS_PER_CHUNK_MAX = 500
 export const NEXT_ACTIONS_PER_ORIGIN_MAX = 2_000
+/** Post-harvest App Router page lane: its own per-origin request ceiling (pages + their chunks), scaled by distinct page
+ * templates and bounded by a finite DoS ceiling; plus the per-origin structural route-param candidate index bounds. */
+export const NEXT_POST_HARVEST_PAGE_LANE = {
+  baseRequests: 16, requestsPerPageTemplate: 6, hardCeilingRequests: 640, paramCandidatesPerOrigin: 1_024, paramScanBodyBytes: 1_048_576,
+} as const
+export const resolveNextPostHarvestPageLaneRequests = (pageTemplates: number): number => {
+  const lane = NEXT_POST_HARVEST_PAGE_LANE
+  return Math.min(lane.hardCeilingRequests, lane.baseRequests + lane.requestsPerPageTemplate * Math.max(0, Math.floor(pageTemplates) || 0))
+}
 export const MAX_SINK_CALL_DEPTH = 3
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
