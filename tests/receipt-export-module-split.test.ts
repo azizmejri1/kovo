@@ -242,52 +242,66 @@ function seedScopedRun(storage: Store) {
     consent: true,
     capabilityTier: 2,
   })
-  const worker = storage.makeWorker(storage.run(runId), 'investigation', assets[0]!, 'Probe', 'gate')
+  const worker = storage.makeWorker(
+    storage.run(runId),
+    'investigation',
+    assets[0]!,
+    'Probe',
+    'gate',
+  )
   const seed = (s: CompositeFindingSeed): string => {
     const findingId = randomUUID()
     const specId = randomUUID()
     const status = s.status ?? 'confirmed'
     const goalRevision = s.goalRevision ?? 0
-    storage.db.insert(replaySpecs).values({
-      id: specId,
-      runId,
-      findingId,
-      assignmentId: worker.id,
-      scopeRevision: 1,
-      goalRevision,
-      spec: { kind: 'idor', origin: ORIGIN, pathAndQuery: '/api/hop-2' } as never,
-      specSha256: createHash('sha256').update(specId).digest('hex'),
-      sourceOrigins: [ORIGIN],
-      lastVerificationDiff: { verdict: status === 'confirmed' ? 'confirmed' : 'inconclusive' } as never,
-      proofReceipt: { compositeReceipt: compositeFixture(s.chainId, s.hopOrigin) } as never,
-      createdAt: 1_765_000_000_000,
-    }).run()
-    storage.db.insert(findingsTable).values({
-      id: findingId,
-      runId,
-      assetId: assets[0]!.id,
-      goalRevision,
-      checkId: 'chain',
-      caseId: `case-${findingId}`,
-      findingKind: 'multi_step_chain',
-      replaySpecId: specId,
-      sourceOrigins: [ORIGIN],
-      status,
-      origin: ORIGIN,
-      ...(s.supersededBy ? { supersededByFindingId: s.supersededBy } : {}),
-      fingerprintHash: createHash('sha256').update(findingId).digest('hex'),
-      finding: {
+    storage.db
+      .insert(replaySpecs)
+      .values({
+        id: specId,
+        runId,
+        findingId,
+        assignmentId: worker.id,
+        scopeRevision: 1,
+        goalRevision,
+        spec: { kind: 'idor', origin: ORIGIN, pathAndQuery: '/api/hop-2' } as never,
+        specSha256: createHash('sha256').update(specId).digest('hex'),
+        sourceOrigins: [ORIGIN],
+        lastVerificationDiff: {
+          verdict: status === 'confirmed' ? 'confirmed' : 'inconclusive',
+        } as never,
+        proofReceipt: { compositeReceipt: compositeFixture(s.chainId, s.hopOrigin) } as never,
+        createdAt: 1_765_000_000_000,
+      })
+      .run()
+    storage.db
+      .insert(findingsTable)
+      .values({
         id: findingId,
-        title: `composite ${s.chainId}`,
-        severity: 'high',
-        category: 'broken-access-control',
-        origin: ORIGIN,
+        runId,
+        assetId: assets[0]!.id,
+        goalRevision,
+        checkId: 'chain',
+        caseId: `case-${findingId}`,
+        findingKind: 'multi_step_chain',
+        replaySpecId: specId,
+        sourceOrigins: [ORIGIN],
         status,
-        reason: 'control vs. variant differential',
-        exchangeIds: [],
-        evidenceIds: [],
-      } as never,
-    }).run()
+        origin: ORIGIN,
+        ...(s.supersededBy ? { supersededByFindingId: s.supersededBy } : {}),
+        fingerprintHash: createHash('sha256').update(findingId).digest('hex'),
+        finding: {
+          id: findingId,
+          title: `composite ${s.chainId}`,
+          severity: 'high',
+          category: 'broken-access-control',
+          origin: ORIGIN,
+          status,
+          reason: 'control vs. variant differential',
+          exchangeIds: [],
+          evidenceIds: [],
+        } as never,
+      })
+      .run()
     return findingId
   }
   return { runId, seed }
@@ -309,7 +323,10 @@ describe('receipt-export composite gate', () => {
       const bundle = facade.exportRunReceiptBundle(storage, runId, {
         signing: { algorithm: 'hmac-sha256', secret: SECRET },
         compositeReceipts: [
-          { findingId: sharedA, receipt: compositeFixture('chain-supplied-out-of-scope', OUT_OF_SCOPE_ORIGIN) },
+          {
+            findingId: sharedA,
+            receipt: compositeFixture('chain-supplied-out-of-scope', OUT_OF_SCOPE_ORIGIN),
+          },
         ],
         now: 1_765_000_000_000,
       })
@@ -336,10 +353,18 @@ describe('receipt-export composite gate', () => {
       // A finding-scoped explicit override still replaces its own store composite only.
       const overridden = facade.exportRunReceiptBundle(storage, runId, {
         signing: { algorithm: 'hmac-sha256', secret: SECRET },
-        compositeReceipts: [{ findingId: sharedA, receipt: compositeFixture('chain-shared'), compositeVerdict: 'fixed' }],
+        compositeReceipts: [
+          {
+            findingId: sharedA,
+            receipt: compositeFixture('chain-shared'),
+            compositeVerdict: 'fixed',
+          },
+        ],
         now: 1_765_000_000_000,
       })
-      const byFinding = new Map((overridden.payload.compositeReceipts ?? []).map(c => [c.findingId, c]))
+      const byFinding = new Map(
+        (overridden.payload.compositeReceipts ?? []).map(c => [c.findingId, c]),
+      )
       assert.equal(byFinding.size, 2)
       assert.equal(byFinding.get(sharedA)?.patchRetestVerdict, 'fixed')
       assert.notEqual(byFinding.get(sharedB)?.patchRetestVerdict, 'fixed')
