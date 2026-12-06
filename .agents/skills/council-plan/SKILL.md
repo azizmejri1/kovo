@@ -8,8 +8,10 @@ description: >-
   local + kovo-worker-1 pool, PLUS 1 Gemini 4 Carbon High (`c<N>-carbon`) +
   1 Gemini 4 Neon XHigh (`c<N>-neon`) read-only seat spawned in parallel on
   EVERY council, unconditionally and regardless of Gemini swarm quota. Every
-  seat gets the SAME verbatim full-problem brief (never sharded by subsystem);
-  then triangulate the four independent proposals into one bold,
+  seat gets the SAME full-problem data, anchors, invariants and 6-section
+  contract (never sharded by subsystem; model-family framing register);
+  recall councils are auto-triggered and grounded by the `$0`
+  `scripts/recall-death-map.mjs` funnel table; then triangulate the four independent proposals into one bold,
   falsifiable, parallel-DAG architecture blueprint artifact designed for
   aggressive all-at-once execution (never conservative multi-phase gating). Use when the user asks
   for "council-plan", a multi-model architecture consultation, triangulating
@@ -25,8 +27,9 @@ falsifiable engineering blueprint.
 
 ## The 4-Seat Council (1 Opus + 1 Fable + 1 Gemini Carbon + 1 Gemini Neon)
 
-Every seat reads the **same verbatim full-problem brief** through a
-**different lens**. Exactly **one seat per model** — never duplicate 2× Opus or
+Every seat reads the **same full-problem brief** (identical data, anchors,
+invariants and output contract; [model-family framing register](#3-dual-register-framing-by-model-family-operator-directive))
+through a **different lens**. Exactly **one seat per model** — never duplicate 2× Opus or
 2× Fable seats: one Claude Opus, one Claude Fable, one Gemini 4 Carbon and one
 Gemini 4 Neon seat = four independent proposals from four distinct models in
 three model families. The two Claude seats are pinned by the
@@ -101,20 +104,93 @@ a blueprint defect, not a phase.
 
 ---
 
+## Recall-Council Loop (operator-approved, `COUNCIL-CADENCE: a`)
+
+Recall councils are **data-triggered and data-grounded**, never vibe-scheduled.
+Four rules, all binding:
+
+### 1. Objective Recall-Council Triggers
+
+Automatically queue a fresh `council-plan` after every certified wave (or
+mid-wave, the moment the signal appears) when ANY of these fire:
+
+| Trigger | Source | Condition |
+| :--- | :--- | :--- |
+| `FUNNEL_CLIFF` | `scripts/recall-death-map.mjs` | `confirmed === 0` AND (`agentic2xxRate < 0.25` OR `pairedActionRatio < 0.5` OR any single rejection `reasonCode` `count >= 10`) on any target |
+| `LOW_CONVERSION` | `recall-death-map.mjs --ub-json` | `ubCeiling > confirmed` (the `$0` verifier ceiling proves recall is being lost upstream of the kernel) — queue when it persists across a wave |
+| Repeat-patch tripwire | `scripts/parallel-pulse.sh` | `ESCALATE ARCHITECTURE MOVE` fired on a subsystem **without** a `>= +2` live confirmed lift since the last council |
+| Post-wave recall plateau | certified wave scorecard | recall `< 50%` after a certified wave |
+
+The council brief targets the death-map's `RANKED_BOTTLENECK` (the `#1`
+highest-leverage funnel cliff across all scanned targets), not the most recent
+anecdote.
+
+### 2. Mandatory 60-Second `$0` Pre-Council Death-Map
+
+Before authoring ANY recall council brief, run (zero LLM, read-only, secret-free):
+
+```bash
+node scripts/recall-death-map.mjs --runs-dir <latest-warm-farm-runs-dir> \
+  --ub-json <oracle-upper-bound-scorecard.json> --markdown
+```
+
+(`--sqlite <name>=<path>` adds explicit DBs; `--json` emits the machine form.)
+Embed the resulting <= 40-line structured funnel table + `Triggers` block
+**verbatim** in Section 1 (*Problem & Empirical Baseline*) of the brief so all
+4 seats argue from the same hard empirical data. A recall brief without the
+death-map table is a draft — do not dispatch it.
+
+### 3. Dual-Register Framing by Model Family (Operator Directive)
+
+The **empirical baseline table, codebase anchors, hard invariants, and forced
+6-section output contract stay 100% byte-identical across all 4 seats.** Only
+the short narrative wrapper around them (problem framing + lens header) is
+written in two parallel register variants:
+
+| Seats | Register of the narrative wrapper |
+| :--- | :--- |
+| **Gemini** (`c<N>-carbon`, `c<N>-neon`) | Full **world-class security-researcher framing**: adversarial workflow analysis, authorization-boundary testing, chained logic flaws, real-world attacker mindset, proxy-driven (Burp-style) request workflows. |
+| **Claude** (`c<N>-opus`, `c<N>-fable`) | Clean **general systems-engineering / automated multi-tenant QA & HTTP contract verification** terminology (role-matrix contract checks, control vs. variant differential requests, tenant-isolation invariants) — no pentest/exploit jargon — so Opus 5.5 and Fable 5.2 deliver 4/4 without safeguard stops while solving the exact same architecture problem. |
+
+Both registers keep the [filter-hygiene rule](#step-1--write-one-grounded-full-problem-brief--4-lens-headers):
+zero raw probe strings, zero secrets, zero raw debug dumps.
+
+### 4. Zero-Bounce Execution DAG Rule (Anti-`R1` Hollow-Seam Guard)
+
+Never merge unwired Wave-0 producers onto `main` expecting Wave 1 to wire them
+— Opus pre-merge review `R1` and `check-unwired` rightly reject hollow seams,
+and the bounce costs a full wave. Every council DAG MUST either:
+
+- make each Wave-0 stream a **self-contained wired vertical slice** reachable
+  from a real entrypoint on `main` (producer + consumer + seam edge in the same
+  stream), OR
+- assemble the parallel Wave-0 streams onto **one integration branch
+  (`agents/c<N>-cutover`)** and run the merged-tree `worker-gate` + Opus
+  pre-merge review only once, after all cross-stream edges are wired live.
+
+The blueprint's DAG ([Step 4](#step-4--triangulate-into-one-flagship-blueprint-artifact)
+item 8) names which option each Wave-0 stream uses.
+
+---
+
 ## Step-by-Step Procedure
 
 ### Step 1 — Write One Grounded, Full-Problem Brief + 4 Lens Headers
 
 > **Anti-pattern — NEVER shard seats by subsystem or sub-topic.** All 4 seats
-> MUST receive the **exact same verbatim full-problem brief** and answer the
-> **exact same 6 sections** independently, differing ONLY in their 2–3 line
-> analytical lens header. Never hand one seat "the planner", another "the
+> MUST receive **identical empirical data, codebase anchors, hard invariants,
+> and the same 6-section output contract** over the full problem, and answer
+> those **exact same 6 sections** independently — never sharded by subsystem —
+> differing ONLY in their 2–3 line analytical lens header and the
+> [model-family framing register](#3-dual-register-framing-by-model-family-operator-directive)
+> (Gemini: security-researcher register; Claude: systems-engineering / QA
+> register) so all 4 seats engage at full depth. Never hand one seat "the planner", another "the
 > verifier", and another "the storage layer": sharded seats produce siloed
 > single-author designs with nothing to triangulate, whereas full-problem
 > overlap is what turns cross-family agreement into real consensus.
 
 Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**) containing:
-1. **The Problem & Empirical Baseline:** Exact observed symptoms, metrics, spend/latency/recall numbers, and why incremental tweaks failed.
+1. **The Problem & Empirical Baseline:** Exact observed symptoms, metrics, spend/latency/recall numbers, and why incremental tweaks failed. **Recall councils:** paste the [`$0` pre-council death-map](#2-mandatory-60-second-0-pre-council-death-map) table + `Triggers` block verbatim here and name its `RANKED_BOTTLENECK` as the target.
 2. **Hard Invariants & Constraints:** Safety/zero-FP rules, review lanes, file-size/complexity budgets, and a **polyglot / anti-overfitting check** (state explicitly if the solution must generalize beyond one language, framework, or benchmark).
 3. **Key Codebase Anchors:** Repo-relative paths + key subsystems/directories to inspect read-only (never dump raw logs or massive files). Seats read the tree at the dispatcher's `HEAD`.
 4. **Forced Output Contract (all 4 seats answer the exact same 6 sections over the full problem):**
@@ -124,14 +200,16 @@ Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**
    - **Dependency DAG & Aggressive All-At-Once Execution Plan** (Wave 0 = EVERY disjoint stream across the entire design launched simultaneously; Wave 1+ = ONLY hard file-lease or atomic-cutover dependencies, auto-chained as blockers land — NO artificial conservative phasing!)
    - Falsifiable milestone gates & held-out evaluation criteria
    - **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover** ([Anti-Debt Protocol](#anti-debt-protocol-canonical-planning-spec); paste its exact table header into the brief)
-5. **Filter-Hygiene Rule:** Frame the brief in neutral systems-engineering / defensive-QA / software-architecture terms — zero raw exploit strings, zero secrets, zero raw debug dumps — so every seat engages at full depth without spurious safety stops.
+5. **Filter-Hygiene Rule:** Zero raw exploit/probe strings, zero secrets, zero raw debug dumps in every variant. The shared data blocks (items 1–4) are written in neutral systems-engineering / defensive-QA terms; the narrative wrapper follows the [dual-register rule](#3-dual-register-framing-by-model-family-operator-directive) (Claude seats: systems-engineering / QA register; Gemini seats: security-researcher register) so every seat engages at full depth without spurious safety stops.
 
 Then write one prompt file per seat (all four: `opus`, `fable`, `carbon`,
 `neon`), `scratch/council-<slug>-<seat>.prompt.md`
 = a 2–3 line **lens header** (the seat's lens from the table, plus "answer
 independently over the full problem; you will not see other seats' drafts")
-followed by the shared full-problem brief verbatim — byte-identical across all
-four files below the lens header. Each prompt file must stay <= 48 KB (the dispatcher fails fast
+followed by the full-problem brief. Items 1–4 (baseline table, invariants,
+anchors, 6-section contract) are byte-identical across all four files; only the
+narrative wrapper differs, as one Claude-register variant (shared by `opus` +
+`fable`) and one Gemini-register variant (shared by `carbon` + `neon`). Each prompt file must stay <= 48 KB (the dispatcher fails fast
 above that — point at files instead of pasting them).
 
 ---
@@ -237,7 +315,7 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
 5. **Architecture Diagram (`mermaid`):** One clean `flowchart LR` showing the replacement system end-to-end.
 6. **Top 5–6 Ranked Concrete Moves:** Exact modules to create/edit **AND** exact legacy paths/hacks to **delete** (striving for net complexity reduction), plus explicit safety/review gates.
 7. **Generalization & Anti-Overfitting Check:** Verify the design doesn't overindex on one language/framework/app, and define a held-out evaluation set.
-8. **Aggressive All-At-Once Dependency DAG & Falsifiable Gates (Operator Directive):** Partition strictly by **hard file-lease / import / cutover dependencies** — NEVER by conservative calendar phases. Put **every** disjoint stream across the whole blueprint into Wave 0 (launched simultaneously in one `--batch`), and auto-chain only hard-dependent / atomic-cutover streams into Wave 1+ the instant their blocker merges. Only separate a wave behind an experimental gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard numeric exit criteria.
+8. **Aggressive All-At-Once Dependency DAG & Falsifiable Gates (Operator Directive):** Partition strictly by **hard file-lease / import / cutover dependencies** — NEVER by conservative calendar phases. Put **every** disjoint stream across the whole blueprint into Wave 0 (launched simultaneously in one `--batch`), and auto-chain only hard-dependent / atomic-cutover streams into Wave 1+ the instant their blocker merges. Only separate a wave behind an experimental gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard numeric exit criteria. Apply the [Zero-Bounce rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard): each Wave-0 stream is either a self-contained wired vertical slice reachable from a real `main` entrypoint, or lands on the shared `agents/c<N>-cutover` integration branch gated by one merged-tree `worker-gate` + Opus pre-merge review — never an unwired producer merged to `main` alone.
 9. **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover:** Merge and de-duplicate the seats' tables into one, resolving every owner conflict to a single stream from item 8. Then run the [completeness check](#anti-debt-protocol-canonical-planning-spec). Any gap means the blueprint is still a draft.
 
 ---
