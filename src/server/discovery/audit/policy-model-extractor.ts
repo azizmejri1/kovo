@@ -28,7 +28,7 @@ import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-gua
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
 import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' // Go route-group table -> METHOD /full/path
-
+import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.rb + filters + Pundit -> METHOD /full/path
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
   | 'role_procedure' | 'policy_authorize' | 'before_action' | 'middleware' | 'policy_method' | 'permission_class' | 'dependency'
@@ -370,7 +370,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`, () => lines.slice(i + 1, i + 5).join('\n'))))
   const classes: ClassInfo[] = []
   lines.forEach((l, i) => {
-    const m = CLASS_RE.exec(l)
+    const m = CLASS_RE.exec(l.replace(/\bclass\s+(?:\w+::)+/, 'class ')) // Ruby `class A::B::C` -> `C`
     if (!m || (lang === 'typescript' && /^\s*\*|\/\//.test(l))) return
     let prefix: string | undefined
     for (let j = i - 1; j >= 0 && i - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) prefix ??= classRoutePrefix(lines[j] ?? '')
@@ -456,6 +456,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   const classGuards: Array<{ cls: string; g: Guard }> = []
   for (const c of classes) {
     const scoped = (i: number, gs: readonly Guard[]): void => {
+      if (lang === 'ruby' && /\bskip_\w+|\b(?:if|unless):/.test(lines[i] ?? '')) return // conditional / skipped Rails filters prove no role
       const only = actionFilter(lines[i] ?? '', 'only'), except = actionFilter(lines[i] ?? '', 'except')
       for (const g of gs) classGuards.push({ cls: c.name, g: { ...g, ...(only ? { only } : {}), ...(except ? { except } : {}) } })
     }
@@ -681,6 +682,7 @@ export function extractPolicyModel(input: {
     }
   }
   const goBound = applyGoRouteTable(units, index.files, (ids, a) => privRoles(rankRoles([...ids.flatMap(rolesInName), ...rolesInArgs(a)])))
+  for (const u of applyRailsRouteTable(units, index.files, n => privRoles(rolesInName(n)))) goBound.add(u) // Rails route-bound units
   // Rules.
   const rules: PolicyRule[] = []
   for (const u of units) {
@@ -701,7 +703,7 @@ export function extractPolicyModel(input: {
     groups.set(`${groupScope}|${u.resource}`, [...(groups.get(`${groupScope}|${u.resource}`) ?? []), u])
   }
   const resourcePolicies: ResourcePolicySummary[] = [], rolePremises: ExtractedRolePremise[] = [], missingGuardLeads: MissingRoleGuardLead[] = []
-  const urPriv = (u: Unit): string[] => privRoles(u.guards.flatMap(g => g.roles))
+  const urPriv = (u: Unit): string[] => privRoles(rankRoles(u.guards.flatMap(g => g.roles))) // two guards on one line may share a role
   const isTenantPriv = (u: Unit): boolean => !SELF_SERVICE_RE.test(u.name) && tenantPrivilegedAction(u.name, u.resource)
   const isPriv = (u: Unit): boolean => u.mutatesRole || isTenantPriv(u)
     || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
