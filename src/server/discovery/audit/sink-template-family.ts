@@ -216,6 +216,10 @@ export interface TemplateDoc {
   readonly page: string | undefined
   readonly includes: readonly { readonly ref: string; readonly line: number }[]
   readonly calls: readonly TemplateMacroCall[]
+  /** `#set ($v = 'Space.Page')` static document-reference constants (first assignment wins). */
+  readonly constDocRefs: ReadonlyMap<string, string>
+  /** `{{include reference="$v" /}}` includes whose target is a variable (resolved through `constDocRefs`). */
+  readonly dynamicIncludeVars: readonly { readonly name: string; readonly line: number }[]
   /** `{{velocity output='false'}}`: a macro library whose own render prints nothing. */
   readonly suppressesOwnOutput: boolean
 }
@@ -295,10 +299,31 @@ const INCLUDE_RES: readonly RegExp[] = [
   /<#(?:include|import)\s+["']([^"']+)["']/g,
   /<(?:%@\s*include\s+file|jsp:include\s+page)=["']([^"']+)["']/g,
 ]
-function includesOf(lines: readonly string[], base: number): TemplateDoc['includes'] {
-  return lines.flatMap((l, k) =>
+type IncludeEdges = Pick<TemplateDoc, 'includes' | 'dynamicIncludeVars'>
+/** Static include refs, plus `$v` / `${v}` variable refs split out for constant resolution. */
+function includesOf(lines: readonly string[], base: number): IncludeEdges {
+  const all = lines.flatMap((l, k) =>
     INCLUDE_RES.flatMap(re => [...l.matchAll(re)].map(m => ({ ref: m[1]!, line: base + k + 1 }))),
   )
+  const varOf = (ref: string): string | undefined =>
+    /^\$!?\{?([A-Za-z_]\w*)\}?$/.exec(ref.trim())?.[1]
+  return {
+    includes: all.filter(i => varOf(i.ref) === undefined),
+    dynamicIncludeVars: all.flatMap(i => {
+      const name = varOf(i.ref)
+      return name ? [{ name, line: i.line }] : []
+    }),
+  }
+}
+/** `#set ($v = 'Space.Page')` / `<#assign v = "Space.Page">`: a quoted dotted document reference constant. */
+function constDocRefsOf(lines: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const l of lines) {
+    const a = assignOf(l, false)
+    const ref = a && /^\s*["']([A-Za-z_][\w.]*\.[A-Za-z_][\w.]*)["']\s*\/?\s*$/.exec(a.rhs)?.[1]
+    if (a && ref && !out.has(a.lhs)) out.set(a.lhs, ref)
+  }
+  return out
 }
 
 const XML_ENTITIES: Readonly<Record<string, string>> = {
@@ -505,8 +530,9 @@ export function scanTemplateDoc(rel: string, text: string): TemplateDocScan {
     rel,
     space: slice.space,
     page: slice.page,
-    includes: includesOf(lines, slice.lineOffset),
+    ...includesOf(lines, slice.lineOffset),
     calls: s.calls,
+    constDocRefs: constDocRefsOf(lines),
     suppressesOwnOutput: /\{\{velocity\b[^}]*\boutput=["']false["']/.test(slice.text),
   }
   const skip = TEMPLATE_SKIP_FILENAMES.has(rel.slice(rel.lastIndexOf('/') + 1))

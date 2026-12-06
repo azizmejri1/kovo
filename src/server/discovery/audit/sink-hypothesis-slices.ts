@@ -4,14 +4,19 @@
  * The compiler emits families in a fixed order (route families first, template documents last, each in file-lex order),
  * so spending the briefing char budget at emit time starves whatever emits late. Instead every hypothesis is collected
  * first, ranked structurally, and the budget is allocated round-robin across hypothesis kinds in rank order:
- *   1. live-bound (a Phase-0 operation key) before unrouted (`template:<file>`);
+ *   1. route evidence tier: exact Phase-0 live route > same-space projection > cross-space projection > unrouted
+ *      (`template:<file>`); a non-template operation key is a Phase-0 operation (exact) unless unrouted;
  *   2. a request-shape hint (dispatch guards / framing) before none;
  *   3. more caller-controlled unbound names first;
  *   4. fewer call / include hops first;
  *   5. deterministic `file:line` (then id).
  * No vocabulary: only operation-key shape, hint presence and counts.
  */
-import { UNROUTED_TEMPLATE_OPERATION_PREFIX } from './sink-template-compile.ts'
+import {
+  ROUTE_MATCH_TIER,
+  type RouteMatchTier,
+  UNROUTED_TEMPLATE_OPERATION_PREFIX,
+} from './sink-template-compile.ts'
 
 export interface SliceCandidate {
   readonly id: string
@@ -22,6 +27,7 @@ export interface SliceCandidate {
   readonly hops: number
   readonly unboundParams: readonly string[]
   readonly requestShapeHint?: string
+  readonly routeMatchTier?: RouteMatchTier
 }
 
 export interface SliceAllocation {
@@ -35,11 +41,18 @@ export interface SliceAllocation {
 export const isLiveBoundOperation = (operationKey: string): boolean =>
   !operationKey.startsWith(UNROUTED_TEMPLATE_OPERATION_PREFIX)
 
+/** Route evidence tier of a hypothesis: the compiled template tier, else exact for a live-bound operation key. */
+export const routeMatchTierOf = (
+  h: Pick<SliceCandidate, 'operationKey' | 'routeMatchTier'>,
+): RouteMatchTier =>
+  h.routeMatchTier ??
+  (isLiveBoundOperation(h.operationKey) ? ROUTE_MATCH_TIER.exact : ROUTE_MATCH_TIER.unrouted)
+
 /** Structural slice priority (negative = `a` first). */
 export function compareSliceCandidates(a: SliceCandidate, b: SliceCandidate): number {
   const flag = (x: boolean): number => (x ? 0 : 1)
   return (
-    flag(isLiveBoundOperation(a.operationKey)) - flag(isLiveBoundOperation(b.operationKey)) ||
+    routeMatchTierOf(b) - routeMatchTierOf(a) ||
     flag(a.requestShapeHint !== undefined) - flag(b.requestShapeHint !== undefined) ||
     b.unboundParams.length - a.unboundParams.length ||
     a.hops - b.hops ||

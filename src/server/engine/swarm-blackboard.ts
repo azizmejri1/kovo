@@ -15,7 +15,8 @@
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
-import { isLiveBoundOperation } from '../discovery/audit/sink-hypothesis-slices.ts'
+import { routeMatchTierOf } from '../discovery/audit/sink-hypothesis-slices.ts'
+import type { RouteMatchTier } from '../discovery/audit/sink-template-compile.ts'
 import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
@@ -227,6 +228,8 @@ export interface SwarmSinkHypothesisRef {
   readonly entrypointKind: string
   readonly hops: number
   readonly unboundParams: readonly string[]
+  readonly requestShapeHint?: string
+  readonly routeMatchTier?: RouteMatchTier
 }
 
 export type SwarmProtocolTransport = 'graphql' | 'trpc' | 'next-action' | 'rest'
@@ -251,15 +254,20 @@ export const sinkHypothesisTransport = (h: Pick<SwarmSinkHypothesisRef, 'entrypo
   ENTRYPOINT_TRANSPORT[h.entrypointKind] ?? 'rest'
 
 /**
- * Structural risk score of a sink hypothesis (higher first): caller-controlled names reaching the sink unchecked weigh
- * double, a sink nearer its entrypoint (fewer call hops) ranks above a deep one, and a live-bound entry (a Phase-0
- * operation) outranks an offline `template:<file>` lead by more than any hop difference. No vocabulary, no family table.
+ * Structural risk score of a sink hypothesis (higher first), lexicographic by construction: route evidence tier (exact
+ * Phase-0 live route > same-space > cross-space projection > offline `template:<file>`), then a request-shape hint
+ * (dispatch guards / framing), then the base score (unchecked caller-controlled names weigh double, fewer call hops
+ * rank higher). The base is squashed into `[0, 1)` so no unbound count can cross a tier. No vocabulary.
  */
 export function sinkHypothesisRisk(
-  h: Pick<SwarmSinkHypothesisRef, 'hops' | 'unboundParams' | 'operationKey'>,
+  h: Pick<
+    SwarmSinkHypothesisRef,
+    'hops' | 'unboundParams' | 'operationKey' | 'requestShapeHint' | 'routeMatchTier'
+  >,
 ): number {
-  const live = isLiveBoundOperation(h.operationKey) ? MAX_SINK_CALL_DEPTH + 1 : 0
-  return h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops) + live
+  const base = h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops)
+  const hint = h.requestShapeHint ? 1 : 0
+  return routeMatchTierOf(h) * 2 + hint + Math.floor((base / (base + 1)) * 1000) / 1000
 }
 
 /** `hyp/<family>/<route cluster>` unit module of a hypothesis. */

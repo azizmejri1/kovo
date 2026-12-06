@@ -47,6 +47,10 @@ function resolveRef(
   return idx.docs.find(d => d.rel === rel || d.rel.endsWith(`/${rel}`))
 }
 
+/**
+ * Include edges: static refs, plus `{{include reference="$v" /}}` resolved through a `#set ($v = 'Space.Page')` constant
+ * of the including document or of a document it statically includes (1-hop config include; never deeper).
+ */
 function indexDocs(docs: readonly TemplateDoc[]): DocIndex {
   const byRef = new Map<string, TemplateDoc>()
   for (const d of docs) {
@@ -54,14 +58,21 @@ function indexDocs(docs: readonly TemplateDoc[]): DocIndex {
     if (ref && !byRef.has(ref)) byRef.set(ref, d)
   }
   const includedBy = new Map<string, { caller: TemplateDoc; line: number }[]>()
+  const edge = (d: TemplateDoc, target: TemplateDoc | undefined, line: number): void => {
+    if (!target || target === d) return
+    const prev = includedBy.get(target.rel) ?? []
+    if (!prev.some(e => e.caller === d)) includedBy.set(target.rel, [...prev, { caller: d, line }])
+  }
   for (const d of docs) {
-    for (const inc of d.includes) {
-      const target = resolveRef(inc.ref, d, { docs, byRef })
-      if (target && target !== d)
-        includedBy.set(target.rel, [
-          ...(includedBy.get(target.rel) ?? []),
-          { caller: d, line: inc.line },
-        ])
+    const statics = d.includes.map(inc => ({
+      inc,
+      target: resolveRef(inc.ref, d, { docs, byRef }),
+    }))
+    for (const { inc, target } of statics) edge(d, target, inc.line)
+    for (const v of d.dynamicIncludeVars) {
+      const configs = statics.flatMap(x => (x.target && x.target !== d ? [x.target] : []))
+      const ref = [d, ...configs].map(c => c.constDocRefs.get(v.name)).find(r => r !== undefined)
+      if (ref) edge(d, resolveRef(ref, d, { docs, byRef }), v.line)
     }
   }
   return { docs, byRef, includedBy }
@@ -139,6 +150,7 @@ function bindEntrypoint(
   site: TemplateSite,
   home: TemplateDoc,
   idx: DocIndex,
+  tierOf: (doc: TemplateDoc) => RouteMatchTier,
 ): Binding & { truncated: boolean } {
   const seed: Closure = new Map(site.enclosingMacro ? [[site.enclosingMacro, []]] : [])
   const own = macroClosure(home, seed)
@@ -151,8 +163,11 @@ function bindEntrypoint(
     guards: selfCall ? [...own.closure.get(selfCall.name)!, ...selfCall.guards] : [],
   }
   const useSelf = !home.suppressesOwnOutput && (!site.enclosingMacro || selfCall !== undefined)
+  // A caller served by a better-matched live route wins (a crawled entry beats an uncrawled intermediate), then nearest.
   const byNearest = (a: Binding, b: Binding): number =>
-    a.hops - b.hops || (a.doc.rel < b.doc.rel ? -1 : a.doc.rel > b.doc.rel ? 1 : a.line - b.line)
+    tierOf(b.doc) - tierOf(a.doc) ||
+    a.hops - b.hops ||
+    (a.doc.rel < b.doc.rel ? -1 : a.doc.rel > b.doc.rel ? 1 : a.line - b.line)
   const pick = useSelf ? self : ([...callers.candidates].sort(byNearest)[0] ?? self)
   const guards = [...new Set([...(site.dispatchGuards ?? []), ...pick.guards])]
   return { ...pick, guards, truncated: own.truncated || callers.truncated }
@@ -188,21 +203,41 @@ function siblingPrefixes(idx: DocIndex, live: readonly LivePath[]): string[] {
   return [...out]
 }
 
-/** Live routes serving `entry`: exact suffix, else sibling-prefix projection, else direct template-file match. */
-function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath[]): string[] {
-  if (live.length === 0) return []
+/**
+ * How a template entry binds to Phase-0 live paths (higher = stronger evidence the crawler reached it):
+ * `exact` suffix / direct template-file match, `same_space` sibling projection into a crawled space,
+ * `projected` sibling projection into a space Phase-0 never reached, `unrouted` (`template:<file>`).
+ */
+export const ROUTE_MATCH_TIER = { unrouted: 0, projected: 1, same_space: 2, exact: 3 } as const
+export type RouteMatchTier = (typeof ROUTE_MATCH_TIER)[keyof typeof ROUTE_MATCH_TIER]
+type LiveRoutes = { readonly routes: readonly string[]; readonly tier: RouteMatchTier }
+const UNROUTED: LiveRoutes = { routes: [], tier: ROUTE_MATCH_TIER.unrouted }
+
+/** Live routes serving `entry` (best tier first): exact suffix, else sibling-prefix projection, else file match. */
+function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath[]): LiveRoutes {
+  if (live.length === 0) return UNROUTED
   const suffix = coordSuffix(entry)
   const sorted = (xs: Iterable<string>): string[] => [...new Set(xs)].sort()
+  const exactly = (routes: string[]): LiveRoutes =>
+    routes.length > 0 ? { routes, tier: ROUTE_MATCH_TIER.exact } : UNROUTED
   if (suffix) {
     const exact = live.filter(p => p.path === suffix || p.path.endsWith(suffix)).map(p => p.path)
-    if (exact.length > 0) return sorted(exact)
-    return sorted(siblingPrefixes(idx, live).map(prefix => `${prefix}${suffix}`))
+    if (exact.length > 0) return exactly(sorted(exact))
+    const space = suffix.slice(0, suffix.lastIndexOf('/'))
+    const crawled = (prefix: string): boolean =>
+      live.some(p => p.path === `${prefix}${space}` || p.path.startsWith(`${prefix}${space}/`))
+    const ranked = sorted(siblingPrefixes(idx, live))
+      .map(prefix => ({ route: `${prefix}${suffix}`, same: crawled(prefix) }))
+      .sort((a, b) => Number(b.same) - Number(a.same))
+    if (ranked.length === 0) return UNROUTED
+    const tier = ranked[0]!.same ? ROUTE_MATCH_TIER.same_space : ROUTE_MATCH_TIER.projected
+    return { routes: ranked.map(r => r.route), tier }
   }
   const segs = entry.rel.split('/')
   const file = segs.at(-1)!
   const stem = file.slice(0, file.length - extOf(file).length)
   const tails = [`/${file}`, ...(segs.length > 1 ? [`/${segs.at(-2)}/${stem}`] : [])]
-  return sorted(live.filter(p => tails.some(t => p.path.endsWith(t))).map(p => p.path))
+  return exactly(sorted(live.filter(p => tails.some(t => p.path.endsWith(t))).map(p => p.path)))
 }
 
 /** `GET query params: k=v, p=<expr>; alternate routes: /a` (dispatch guards, root parameters, extra live routes). */
@@ -228,6 +263,8 @@ export interface CompiledTemplateSite extends TemplateSite {
   readonly hops: number
   /** `http:GET <live path>` when a Phase-0 live route serves the entry document, else `template:<entry file>`. */
   readonly operationKey: string
+  /** Live-route evidence tier of `operationKey` (`ROUTE_MATCH_TIER`); ranks hypotheses and code slices. */
+  readonly routeMatchTier: RouteMatchTier
   readonly requestShapeHint?: string
 }
 /** Operation-key prefix of a template entry no Phase-0 live route serves (an offline, unrouted lead). */
@@ -244,6 +281,48 @@ export interface TemplateCompileResult {
   readonly bindTruncated: boolean
   /** Template documents skipped for exceeding the per-file byte ceiling (never scanned). */
   readonly oversizeSkipped: number
+}
+
+type TemplateSiteDraft = Pick<
+  CompiledTemplateSite,
+  'entrypointFile' | 'entrypointLine' | 'hops' | 'operationKey' | 'routeMatchTier'
+> & {
+  readonly site: TemplateSite
+  readonly guards: readonly string[]
+  readonly alternates: readonly string[]
+}
+
+/**
+ * One site per `(operationKey, kind)`: a document printing the same caller data N times is ONE lead, never N lane slots.
+ * Representative: best route tier, then dispatch-guarded, then earliest `file:line`; unbound names and guards merge.
+ */
+function dedupeByOperation(drafts: readonly TemplateSiteDraft[]): CompiledTemplateSite[] {
+  const rank = (a: TemplateSiteDraft, b: TemplateSiteDraft): number =>
+    b.routeMatchTier - a.routeMatchTier ||
+    Number(b.guards.length > 0) - Number(a.guards.length > 0) ||
+    (a.site.file < b.site.file ? -1 : a.site.file > b.site.file ? 1 : 0) ||
+    a.site.line - b.site.line
+  const groups = new Map<string, TemplateSiteDraft[]>()
+  for (const d of drafts) {
+    const key = `${d.operationKey}|${d.site.kind}`
+    groups.set(key, [...(groups.get(key) ?? []), d])
+  }
+  return [...groups.values()].map(group => {
+    const [rep, ...rest] = [...group].sort(rank)
+    const { site, alternates } = rep!
+    const { entrypointFile, entrypointLine, hops, operationKey, routeMatchTier } = rep!
+    const binding = { entrypointFile, entrypointLine, hops, operationKey, routeMatchTier }
+    const guards = [...new Set(group.flatMap(d => d.guards))]
+    const unbound = [...new Set([site, ...rest.map(d => d.site)].flatMap(x => x.unbound))]
+    const hint = shapeHintOf(guards, unbound, alternates)
+    return {
+      ...site,
+      unbound,
+      ...(guards.length > 0 ? { dispatchGuards: guards } : {}),
+      ...binding,
+      ...(hint ? { requestShapeHint: hint } : {}),
+    }
+  })
 }
 
 /** Template documents under the deployed roots, walked with the obligation scan budgets (bounded, total). */
@@ -268,29 +347,36 @@ export function compileTemplateSites(input: {
   const idx = indexDocs(scans.map(s => s.doc))
   const live = (input.livePaths ?? []).map(normLive)
   const maxRoutes = rsb.TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
+  const routesOf = new Map<TemplateDoc, LiveRoutes>()
+  const routed = (doc: TemplateDoc): LiveRoutes => {
+    const hit = routesOf.get(doc) ?? liveRoutesOf(doc, idx, live)
+    routesOf.set(doc, hit)
+    return hit
+  }
   let bindTruncated = false
-  const sites: CompiledTemplateSite[] = []
+  const raw: TemplateSiteDraft[] = []
   const texts = new Map<string, string>()
   for (const scan of scans) {
     for (const site of scan.sites) {
-      const b = bindEntrypoint(site, scan.doc, idx)
-      const routes = liveRoutesOf(b.doc, idx, live)
+      const b = bindEntrypoint(site, scan.doc, idx, doc => routed(doc).tier)
+      const { routes, tier } = routed(b.doc)
       // Live-route fan-out past the budget is structured truncation telemetry, like include callers/hops.
       bindTruncated ||= b.truncated || routes.length > maxRoutes
       texts.set(site.file, scan.text)
-      const hint = shapeHintOf(b.guards, site.unbound, routes.slice(1, maxRoutes))
       const offline = `${UNROUTED_TEMPLATE_OPERATION_PREFIX}${b.doc.rel}`
-      sites.push({
-        ...site,
-        ...(b.guards.length > 0 ? { dispatchGuards: b.guards } : {}),
+      raw.push({
+        site,
+        guards: b.guards,
+        alternates: routes.slice(1, maxRoutes),
         entrypointFile: b.doc.rel,
         entrypointLine: b.line,
         hops: b.hops,
         operationKey: routes[0] ? `http:GET ${routes[0]}` : offline,
-        ...(hint ? { requestShapeHint: hint } : {}),
+        routeMatchTier: tier,
       })
     }
   }
+  const sites = dedupeByOperation(raw)
   const walkTruncated = walked.truncated
   const truncated = walkTruncated || bindTruncated
   return { sites, files: texts, truncated, walkTruncated, bindTruncated, oversizeSkipped }

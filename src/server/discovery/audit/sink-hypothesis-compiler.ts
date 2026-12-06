@@ -29,7 +29,7 @@ import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
 import { allocateCodeSlices, isLiveBoundOperation } from './sink-hypothesis-slices.ts'
-import { compileTemplateSites } from './sink-template-compile.ts'
+import { compileTemplateSites, type RouteMatchTier } from './sink-template-compile.ts'
 import * as er from './sink-entry-records.ts'
 
 export type SinkFamily =
@@ -83,6 +83,8 @@ export interface CompiledSinkHypothesis {
   readonly requestShapeHint?: string
   /** `missing_authentication`: identity-guarded sibling (`METHOD /path`) whose anonymous 401/403 is the premise. */
   readonly guardedSibling?: string
+  /** `template`: live-route evidence tier of `operationKey` (ranks slices and `sinkHypothesisRisk`). */
+  readonly routeMatchTier?: RouteMatchTier
 }
 /** Phase-0 Server Action binding: the policy extractor's shape (one authoritative binding type for both consumers). */
 export type SinkServerActionBinding = NextServerActionBinding
@@ -257,7 +259,7 @@ type Emit = (
   line: number,
   unbound: readonly string[],
   why: string,
-  extra?: AuthHypothesisExtra,
+  extra?: AuthHypothesisExtra & Pick<CompiledSinkHypothesis, 'routeMatchTier'>,
 ) => void
 
 function sitesOf(e: Entry, g: cg.SinkCallGraph): Site[] {
@@ -727,8 +729,9 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       kind: 'template' as const,
       operationKey: t.operationKey,
     }
-    const shape = t.requestShapeHint ? { requestShapeHint: t.requestShapeHint } : undefined
-    mk(ref)(t.kind, { file: t.file, depth: t.hops }, t.line, t.unbound, t.why, shape)
+    const shape = t.requestShapeHint ? { requestShapeHint: t.requestShapeHint } : {}
+    const extra = { ...shape, routeMatchTier: t.routeMatchTier }
+    mk(ref)(t.kind, { file: t.file, depth: t.hops }, t.line, t.unbound, t.why, extra)
   }
   const sliceOf = (h: { readonly file: string; readonly line: number }): string => {
     const from = Math.max(0, h.line - RENDER.before)

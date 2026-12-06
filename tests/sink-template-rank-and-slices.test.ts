@@ -196,3 +196,82 @@ describe('per-cause template truncation telemetry', () => {
     assert.equal(out.oversizeSkipped, 0)
   })
 })
+
+describe('per-(operationKey, kind) template dedup', () => {
+  const printed = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(k => `Value: $request.${k}`)
+  const text = page('SpaceA', 'Noisy', velocity(...printed))
+
+  it('seven unescaped prints of one document collapse into one site with merged unbound names', () => {
+    const perDoc = templateSites('SpaceA/Noisy.xml', text)
+    assert.equal(perDoc.length, 7, 'the per-document scan sees 7')
+    const dir = repo({ 'SpaceA/Noisy.xml': text })
+    const tpl = compileTemplateSites({ repoDir: dir, livePaths: ['/app/view/SpaceA/Noisy'] })
+    assert.equal(tpl.sites.length, 1)
+    const site = tpl.sites[0]!
+    assert.deepEqual([...site.unbound].sort(), ['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+    assert.equal(site.line, Math.min(...perDoc.map(s => s.line)))
+    assert.ok(site.requestShapeHint?.includes('g=<expr>'), site.requestShapeHint ?? '')
+    const report = compileSinkHypotheses({ repoDir: dir, routeIr: [] })
+    assert.equal(report.hypotheses.length, 1, 'one hypothesis slot, not seven')
+    assert.equal(report.hypotheses[0]!.unboundParams.length, 7)
+  })
+})
+
+describe('route-match tier ranking (exact > same-space > cross-space projection > unrouted)', () => {
+  const printing = (space: string, name: string): string =>
+    page(space, name, velocity('#set ($t = $request.text)', '$t'))
+  const files = {
+    'A0/Early.xml': printing('A0', 'Early'),
+    'SpaceA/Doc.xml': printing('SpaceA', 'Doc'),
+    'SpaceA/Entry.xml': printing('SpaceA', 'Entry'),
+    'SpaceZ/Other.xml': printing('SpaceZ', 'Other'),
+    'aa/zz.vm': '#evaluate($request.q)\n',
+  }
+  const livePaths = ['/app/view/SpaceA/Entry']
+  const byFile = (xs: readonly { file: string }[]): string[] => xs.map(x => x.file)
+
+  it('classifies each entry and ranks slices + risk by tier regardless of alphabetical order', () => {
+    const dir = repo(files)
+    const tpl = compileTemplateSites({ repoDir: dir, livePaths })
+    const tiers = Object.fromEntries(
+      tpl.sites.map(s => [s.file, [s.routeMatchTier, s.operationKey]]),
+    )
+    assert.deepEqual(tiers, {
+      'A0/Early.xml': [1, 'http:GET /app/view/A0/Early'],
+      'SpaceA/Doc.xml': [2, 'http:GET /app/view/SpaceA/Doc'],
+      'SpaceA/Entry.xml': [3, 'http:GET /app/view/SpaceA/Entry'],
+      'SpaceZ/Other.xml': [1, 'http:GET /app/view/SpaceZ/Other'],
+      'aa/zz.vm': [0, 'template:aa/zz.vm'],
+    })
+    const hyps = compileSinkHypotheses({ repoDir: dir, routeIr: [], livePaths }).hypotheses
+    const want = [
+      'SpaceA/Entry.xml',
+      'SpaceA/Doc.xml',
+      'A0/Early.xml',
+      'SpaceZ/Other.xml',
+      'aa/zz.vm',
+    ]
+    assert.deepEqual(byFile(sliceAllocationOrder(hyps)), want)
+    const risky = [...hyps].sort((a, b) => sinkHypothesisRisk(b) - sinkHypothesisRisk(a))
+    assert.deepEqual(byFile(risky).slice(0, 2), want.slice(0, 2))
+    assert.equal(byFile(risky).at(-1), 'aa/zz.vm')
+  })
+
+  it('tier dominates unbound count, and a request-shape hint dominates the base score', () => {
+    const op = 'http:GET /a'
+    const wide = { hops: 0, unboundParams: Array.from({ length: 40 }, (_, i) => `p${i}`) }
+    const narrow = { hops: MAX_SINK_CALL_DEPTH, unboundParams: ['q'], operationKey: op }
+    assert.ok(
+      sinkHypothesisRisk({ ...narrow, routeMatchTier: 3 }) >
+        sinkHypothesisRisk({ ...wide, operationKey: op, routeMatchTier: 2 }),
+    )
+    assert.ok(
+      sinkHypothesisRisk({ ...narrow, routeMatchTier: 1 }) >
+        sinkHypothesisRisk({ ...wide, operationKey: 'template:a.vm' }),
+    )
+    assert.ok(
+      sinkHypothesisRisk({ ...narrow, requestShapeHint: 'GET query params: k=v' }) >
+        sinkHypothesisRisk({ ...wide, operationKey: op }),
+    )
+  })
+})

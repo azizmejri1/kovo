@@ -193,6 +193,85 @@ describe('template sinks: multi-file XML + Velocity macro include binding', () =
   })
 })
 
+describe('template sinks: 1-hop constant include resolution', () => {
+  const leaf = (render: string): string =>
+    page(
+      'SpaceA',
+      'Macros',
+      [
+        "{{velocity output='false'}}",
+        '#macro (leaf)',
+        '#set ($t = $request.text)',
+        render,
+        '#end',
+        '{{/velocity}}',
+      ].join('\n'),
+    )
+  const target = (topCall: boolean): string =>
+    page(
+      'SpaceA',
+      'Target',
+      [
+        '{{include reference="SpaceA.Macros" /}}',
+        "{{velocity output='false'}}",
+        '#macro (dispatch)',
+        "#if ($request.media == 'rss')",
+        '#leaf()',
+        '#end',
+        '#end',
+        '{{/velocity}}',
+        ...(topCall ? ['{{velocity}}', '#dispatch()', '{{/velocity}}'] : []),
+      ].join('\n'),
+    )
+  const entry = [
+    '{{include reference="SpaceB.Config" /}}',
+    '{{velocity}}',
+    '{{include reference="$target" /}}',
+    '#dispatch()',
+    '{{/velocity}}',
+  ].join('\n')
+  const files = (
+    render: string,
+    opts: { readonly topCall?: boolean; readonly constName?: string } = {},
+  ): Record<string, string> => ({
+    'SpaceA/Entry.xml': page('SpaceA', 'Entry', entry),
+    'SpaceB/Config.xml': page(
+      'SpaceB',
+      'Config',
+      `{{velocity output='false'}}\n#set ($${opts.constName ?? 'target'} = 'SpaceA.Target')\n{{/velocity}}`,
+    ),
+    'SpaceA/Target.xml': target(opts.topCall ?? false),
+    'SpaceA/Macros.xml': leaf(render),
+  })
+  const live = ['/app/view/SpaceA/Entry']
+
+  it('resolves the config-include constant to the target document and binds the crawled entry', () => {
+    const hyps = evalsOf(compileRepo(files('$t'), live))
+    assert.equal(hyps.length, 1)
+    const h = hyps[0]!
+    assert.equal(h.entrypointFile, 'SpaceA/Entry.xml')
+    assert.equal(h.file, 'SpaceA/Macros.xml')
+    assert.equal(h.hops, 2)
+    assert.equal(h.operationKey, 'http:GET /app/view/SpaceA/Entry')
+    assert.equal(h.routeMatchTier, 3)
+    assert.deepEqual(h.unboundParams, ['text'])
+    assert.ok(h.requestShapeHint?.includes('media=rss'), h.requestShapeHint ?? '')
+  })
+
+  it('a crawled farther caller wins over a nearer uncrawled one', () => {
+    const [h] = evalsOf(compileRepo(files('$t', { topCall: true }), live))
+    assert.equal(h?.entrypointFile, 'SpaceA/Entry.xml')
+    assert.equal(h?.operationKey, 'http:GET /app/view/SpaceA/Entry')
+  })
+
+  it('an unresolved variable never invents an edge, and clean twins bind 0', () => {
+    const [h] = evalsOf(compileRepo(files('$t', { constName: 'other' }), live))
+    assert.notEqual(h?.entrypointFile, 'SpaceA/Entry.xml')
+    for (const render of ['$escapetool.xml($t)', '#writeRaw($t)'])
+      assert.deepEqual(evalsOf(compileRepo(files(render), live)), [], render)
+  })
+})
+
 describe('template sinks: FreeMarker, JSP and Groovy evaluators', () => {
   const ftl = (line: string): string =>
     `<#assign x = RequestParameters.x>\n<#assign cls = RequestParameters.c>\n${line}\n`
