@@ -678,16 +678,21 @@ describe('Autorize replay static-asset frame exclusion', () => {
     assert.ok(frame, `vault records ${path}`)
   }
   const STATIC_FRAMES: ReadonlyArray<readonly [string, string]> = [
+    // Static file extension (classified even when the server mislabels the media type).
     ['/_next/static/chunks/main-abc.js', 'application/javascript'],
-    ['/styles/app.css', 'text/css'],
-    ['/media/inter.ttf', 'font/ttf'],
-    ['/assets/logo', 'text/html'],
-    ['/static/chunks/vendor', 'text/plain'],
-    ['/blob/brand', 'image/png'],
+    ['/styles/app.css', 'text/plain'],
+    ['/media/inter.woff2', 'application/octet-stream'],
+    ['/img/hero.png', 'application/octet-stream'],
+    ['/icons/logo.svg', 'text/plain'],
+    ['/bundle/main.js.map', 'application/json'],
+    // Static response media type with no file extension.
+    ['/theme', 'text/css'],
+    ['/runtime', 'application/javascript'],
     ['/font-face', 'font/woff2'],
+    ['/blob/brand', 'image/png'],
   ]
 
-  test('static-asset frames (extension, build dir, or media type) send 0 arms', async () => {
+  test('static-asset frames (file extension or response media type) send 0 arms', async () => {
     const vault = new CapturedWireVault()
     for (const [path, ct] of STATIC_FRAMES) recordFrame(vault, 'GET', path, ct, 'x')
     const sent: Sent[] = []
@@ -710,6 +715,10 @@ describe('Autorize replay static-asset frame exclusion', () => {
     recordFrame(vault, 'GET', '/api/projects', json, JSON.stringify({ items: [{ name: 'a' }] }))
     recordFrame(vault, 'GET', '/api/trpc/project.list', json, JSON.stringify({ result: {} }))
     recordFrame(vault, 'GET', '/assets/api/manifest', json, JSON.stringify({ assets: 1 }))
+    // No path-substring heuristic: application endpoints under `/assets/` or `/static/` stay replayable.
+    recordFrame(vault, 'GET', '/assets/123', json, JSON.stringify({ id: 123 }))
+    recordFrame(vault, 'GET', '/assets/catalog', 'text/html', '<html>catalog</html>')
+    recordFrame(vault, 'GET', '/static/chunks/vendor', 'text/plain', 'vendor')
     recordFrame(
       vault,
       'POST',
@@ -752,7 +761,14 @@ describe('Autorize replay static-asset frame exclusion', () => {
       )
       assert.equal(sent.filter(s => s.path.startsWith(path)).length, 4, `${path} sends all 4 arms`)
     }
-    for (const path of ['/graphql', '/dashboard', '/auth/settings']) {
+    for (const path of [
+      '/graphql',
+      '/dashboard',
+      '/auth/settings',
+      '/assets/123',
+      '/assets/catalog',
+      '/static/chunks/vendor',
+    ]) {
       assert.ok(armsFor(path).has('anon'), `${path} still replays`)
       assert.ok(armsFor(path).has('org_b_owner'), `${path} reaches the cross-tenant arm`)
     }
