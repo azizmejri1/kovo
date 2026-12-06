@@ -2842,7 +2842,6 @@ function extractXmlParamValue(body: string, param: string): string | null | unde
 }
 
 const stripBodyParamPrefix = (p: string): string => (p.startsWith('body:') ? p.slice(5) : p)
-
 function extractRequestParamValue(entry: ReceiptTranscriptEntry, rawParam: string): string | null {
   const p = stripBodyParamPrefix(rawParam)
   const st = entry.step, pq = st.pathAndQuery ?? '', qi = pq.indexOf('?'), h = st.requestHeaders
@@ -3769,29 +3768,16 @@ export function buildAgentScriptReceipt(input: {
       const controls = cited(stringArray(recordField(claim, 'controlIds')))
       const variants = cited(stringArray(recordField(claim, 'variantIds')))
       if (controls.length < 2 || controls.length !== variants.length) continue
-      // Host-recorded baseline arms (`prove.booleanDiff({ baseline, control, variant })`) carry the benign
-      // side of the triangle; cite them so the boolean rule can prove `true ≈ baseline != false` per round.
+      // Host baseline arms (`prove.booleanDiff({ baseline })`) carry the benign side: `true ≈ baseline != false` per round.
       const armSet = new Set([...controls, ...variants])
-      const pairIds = new Set(
-        [...armSet]
-          .map(id => factLog.getExchange(id)?.hostBooleanPair?.challengeId)
-          .filter((id): id is string => Boolean(id)),
-      )
+      const pairIds = new Set([...armSet].map(id => factLog.getExchange(id)?.hostBooleanPair?.challengeId).filter((id): id is string => Boolean(id)))
       const explicitBases = cited(stringArray(recordField(claim, 'baselineIds'))).filter(id => !armSet.has(id))
-      const baselines = explicitBases.length > 0
-        ? explicitBases
-        : pairIds.size > 0
-          ? factLog.orderedExchanges()
-              .filter(ex => !armSet.has(ex.exchangeId) && ex.hostBooleanPair?.arm === 'baseline' && pairIds.has(ex.hostBooleanPair.challengeId))
-              .map(ex => ex.exchangeId)
-          : []
-      const armOverrides = new Map<string, ImpactStep['arm']>()
-      const evidenceRoleOverrides = new Map<string, string>()
+      const baselines = explicitBases.length > 0 ? explicitBases : pairIds.size > 0 ? factLog.orderedExchanges()
+        .filter(ex => !armSet.has(ex.exchangeId) && ex.hostBooleanPair?.arm === 'baseline' && pairIds.has(ex.hostBooleanPair.challengeId))
+        .map(ex => ex.exchangeId) : []
+      const armOverrides = new Map<string, ImpactStep['arm']>(), evidenceRoleOverrides = new Map<string, string>()
       for (const id of baselines) {
-        if (!factLog.getExchange(id)?.hostBooleanPair) {
-          armOverrides.set(id, 'control')
-          evidenceRoleOverrides.set(id, 'benign_baseline')
-        }
+        if (!factLog.getExchange(id)?.hostBooleanPair) { armOverrides.set(id, 'control'); evidenceRoleOverrides.set(id, 'benign_baseline') }
       }
       for (const id of controls) armOverrides.set(id, 'control')
       for (const id of variants) armOverrides.set(id, 'probe')
@@ -4054,20 +4040,13 @@ export function buildAgentScriptReceipt(input: {
     const allCarriers = allFacts.filter(carriesToken)
     const explicitCarrier = explicitInjectId ? factLog.getExchange(explicitInjectId) : undefined
     // Never let worker-chosen `explicitInjectId` pick a non-carrying (echo-only) exchange!
-    const carryingExchanges = explicitCarrier
-      ? (carriesToken(explicitCarrier) ? [explicitCarrier] : [])
-      : allCarriers
+    const carryingExchanges = explicitCarrier ? (carriesToken(explicitCarrier) ? [explicitCarrier] : []) : allCarriers
     const primaryCarrier = carryingExchanges.length === 1 ? carryingExchanges[0]! : null
-    // Only cite host-signed setup/wait exchanges when the carrier itself is signed; an unsigned
-    // mint/wait would fail the 1-node custody envelope and turn a valid callback into a rejection.
+    // Cite host-signed mint/wait only beside a signed carrier (an unsigned one fails the 1-node custody envelope).
     const signedCarrier = Boolean(primaryCarrier?.hostSignature)
-    const citeOob = (id: string | null): boolean =>
-      Boolean(id && (!signedCarrier || factLog.getExchange(id)?.hostSignature))
-    const exchangeIds = sortByHostOrder([
-      ...(citeOob(mintId) ? [mintId!] : []),
-      ...carryingExchanges.map(ex => ex.exchangeId),
-      ...(citeOob(derivedWaitId) ? [derivedWaitId!] : []),
-    ])
+    const citeOob = (id: string | null): boolean => Boolean(id && (!signedCarrier || factLog.getExchange(id)?.hostSignature))
+    const exchangeIds = sortByHostOrder([...(citeOob(mintId) ? [mintId!] : []), ...carryingExchanges.map(ex => ex.exchangeId),
+      ...(citeOob(derivedWaitId) ? [derivedWaitId!] : [])])
     if (exchangeIds.length === 0) continue
 
     const armOverrides = new Map<string, ImpactStep['arm']>()
@@ -4075,19 +4054,10 @@ export function buildAgentScriptReceipt(input: {
     if (citeOob(mintId) && !armOverrides.has(mintId!)) armOverrides.set(mintId!, 'setup')
     if (citeOob(derivedWaitId) && !armOverrides.has(derivedWaitId!)) armOverrides.set(derivedWaitId!, 'control')
     const baseTranscript = buildTranscript(armOverrides)
-    const rawVuln = typeof recordField(claim, 'vulnClass') === 'string'
-      ? (recordField(claim, 'vulnClass') as string).trim().toLowerCase()
-      : ''
+    const rawVuln = typeof recordField(claim, 'vulnClass') === 'string' ? (recordField(claim, 'vulnClass') as string).trim().toLowerCase() : ''
     const msg = `${input.title} ${String(recordField(claim, 'message') ?? '')}`.toLowerCase()
-    const vulnClass = rawVuln && isOobLabel(rawVuln)
-      ? rawVuln
-      : /\bxxe\b|xml external/.test(msg)
-        ? 'xxe'
-        : /\bssrf\b|server-side request/.test(msg)
-          ? 'ssrf'
-          : /webhook/.test(msg)
-            ? 'webhook_forgery'
-            : 'oob'
+    const vulnClass = rawVuln && isOobLabel(rawVuln) ? rawVuln : /\bxxe\b|xml external/.test(msg) ? 'xxe'
+      : /\bssrf\b|server-side request/.test(msg) ? 'ssrf' : /webhook/.test(msg) ? 'webhook_forgery' : 'oob'
     const injectedAtMs = primaryCarrier?.startedAt ?? oobEvent.injectedAtMs
     const normalizedOobEvent: ReceiptOobEvent = {
       ...oobEvent,
@@ -4106,10 +4076,7 @@ export function buildAgentScriptReceipt(input: {
         claimedDelta: `${input.title} — host-verified out-of-band callback (${normalizedOobEvent.id}) delivered after canary injection.`.slice(0, 1200),
         ...(injectedAtMs !== undefined ? { injectedAtMs } : {}),
       }),
-      transcript: {
-        ...baseTranscript,
-        oobEvents: [normalizedOobEvent],
-      },
+      transcript: { ...baseTranscript, oobEvents: [normalizedOobEvent] },
       factLog,
       armOverrides,
     }

@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 85,
-    "totalBytes": 2637044,
+    "totalBytes": 2638974,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -519,7 +519,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 226691,
+      "bytes": 228586,
       "longLines": 92,
       "maxLineLength": 630,
       "is2xxCopies": 0,
@@ -582,7 +582,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/terminal-oracle-registry.ts": {
-      "bytes": 48207,
+      "bytes": 48242,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,

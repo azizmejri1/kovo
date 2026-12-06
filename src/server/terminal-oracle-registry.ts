@@ -703,5 +703,5 @@ export function evaluateSingleHopProductionEnvelope(factLog: HostFactLog,
   return registry.evaluate(factLog, { kind: 'single_hop', receipt: built.receipt, enforceCompositeEnvelope: true,
       ...opt({ armOverrides: built.armOverrides, evidenceRoleOverrides: built.evidenceRoleOverrides }), }, { strictHostDerivation: true,
       compositeOptions,...opt({ signingKey: policy.signingKey, forbiddenShortcutPersonas: compositeOptions.forbiddenShortcutPersonas,
-        trustedOracleEvents: built.receipt.oracleEvents?.length ? built.receipt.oracleEvents : undefined, }), },)
+        runId: factLog.runId || undefined, trustedOracleEvents: built.receipt.oracleEvents?.length ? built.receipt.oracleEvents : undefined, }), },)
 }

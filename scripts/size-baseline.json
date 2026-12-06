@@ -13,7 +13,7 @@
     "src/server/discovery/audit/coverage-gaps.ts::buildCoverageGapReport": 504,
     "src/server/oracle-invariants.ts::assessAuthorizationImpact": 321,
     "src/server/probes/workflow.ts::diffWorkflowInvariant": 577,
-    "src/server/proof-receipt.ts::buildAgentScriptReceipt": 608,
+    "src/server/proof-receipt.ts::buildAgentScriptReceipt": 605,
     "src/server/proof-receipt.ts::verifyConservedBalanceReceipt": 430,
     "src/server/proof-receipt.ts::verifyReceipt": 883,
     "src/server/runtime/llm/provider.ts::makeFetch": 565,

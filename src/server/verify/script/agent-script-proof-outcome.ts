@@ -7,9 +7,8 @@ import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import type { DerivedCapabilityMeta } from '../../boundary/custody/derived.ts'
 import type { V8CompositeProofBundle } from '../../kernel/receipts/composite-script.ts'
 import type { EgressSanitizer } from '../../boundary/egress/sanitizer.ts'
-import { buildAgentScriptReceipt, receiptRuleFor } from '../../proof-receipt.ts'
+import { buildAgentScriptReceipt } from '../../proof-receipt.ts'
 import type { ReceiptVerification, ScriptProofExchange } from '../../proof-receipt.ts'
-import { defaultTerminalOracleRegistry } from '../../terminal-oracle-registry.ts'
 import type { VerifyTranscriptRecord, VerifyVerdict } from '../rpc/verify-rpc.ts'
 import { classifyAgentScriptOracleFailure } from '../../retest-health.ts'
 import type {
@@ -196,10 +195,7 @@ const NON_AUTHZ_PROOF_CLAIM_KINDS: ReadonlySet<string> = new Set([
   'timing',
   'oob',
   'race',
-  'host_evaluated_expression',
 ])
-/** AuthZ shortcut-persona rejection emitted by 1-node composite provenance for pre-seeded owner personas. */
-const PRE_SEEDED_FORBIDDEN_PERSONA_RE = /\b(?:base|pre-seeded) persona "[^"]+" is forbidden\./i
 /** Placeholder tokens that name no concrete proof evidence (receipt assembly / script plumbing only). */
 const GENERIC_MISSING_EVIDENCE: ReadonlySet<string> = new Set([
   'claim_evidence',
@@ -305,18 +301,14 @@ function singleHopOutcome(
   // receipt whose 1-node envelope fails attacker provenance, replay mode, or the terminal gate is
   // rejected exactly like a composite.
   const oracleRes = captured.evaluateSingleHop(built)
-  const nonAuthzHostVer = !oracleRes.confirmed
-    ? evaluateNonAuthzHostCustodySingleHop(captured.claims, built, oracleRes, params.runId)
-    : null
-  const verification: ReceiptVerification = nonAuthzHostVer ??
-    oracleRes.singleHop ?? {
-      confirmed: oracleRes.confirmed,
-      vulnClass: built.receipt.vulnClass,
-      rule: 'none',
-      reason: oracleRes.reason,
-      observed: built.receipt.claimedDelta,
-      expected: 'host-custody verified single-hop receipt',
-    }
+  const verification: ReceiptVerification = oracleRes.singleHop ?? {
+    confirmed: oracleRes.confirmed,
+    vulnClass: built.receipt.vulnClass,
+    rule: 'none',
+    reason: oracleRes.reason,
+    observed: built.receipt.claimedDelta,
+    expected: 'host-custody verified single-hop receipt',
+  }
   if (!verification.confirmed) {
     const reason = classifyAgentScriptOracleFailure({
       hasCompositeFailure: false,
@@ -362,79 +354,4 @@ function singleHopOutcome(
     hostTranscript,
     ...attribution,
   }
-}
-
-/**
- * Host-custody single-hop verification for the four non-AuthZ `ctx.prove.*` proof families
- * (`booleanDiff` / `timingDiff` / `injection` / `oob`) after the 1-node composite envelope has
- * already verified `schema`, `dag_topology`, and `transcript_integrity` (host HMAC signatures).
- *
- * The 1-node composite envelope drops `runId` (required by per-run HMAC `NonceLedger` stamps) and
- * applies AuthZ `forbiddenShortcutPersonas` even to non-AuthZ probes on authenticated routes.
- * Re-evaluating strictly these 4 families via `defaultTerminalOracleRegistry` with the host `runId`
- * preserves full fail-closed `0`-FP verification while keeping every AuthZ, composite, signature,
- * capability, and `cleanSession` gate untouched.
- */
-function evaluateNonAuthzHostCustodySingleHop(
-  claims: readonly Record<string, unknown>[],
-  built: NonNullable<ReturnType<typeof buildAgentScriptReceipt>>,
-  oracleRes: ReturnType<AgentScriptAttemptCapture['evaluateSingleHop']>,
-  runId?: string,
-): ReceiptVerification | null {
-  if (claims.length === 0 || !claims.every(isNonAuthzProofClaim)) return null
-  const { rule, impactClass } = receiptRuleFor(built.receipt.vulnClass, built.receipt)
-  const isHostBoolean = rule === 'boolean' && claims.some(c => c.kind === 'structural_diff')
-  const isHostTiming = rule === 'timing' && claims.some(c => c.kind === 'timing')
-  const isHostExpr =
-    rule === 'impact' &&
-    impactClass === 'injection' &&
-    claims.some(c => c.kind === 'host_evaluated_expression')
-  const isHostOob = rule === 'oob' && claims.some(c => c.kind === 'oob')
-  if (!isHostBoolean && !isHostTiming && !isHostExpr && !isHostOob) return null
-
-  const comp = oracleRes.composite
-  if (!comp) return null
-  const nonceBound = isHostBoolean || isHostTiming || isHostExpr
-  const isRunIdEnvelopeGap = nonceBound && comp.failedStage === 'terminal_impact'
-  const isPreSeededOwnerBlock =
-    comp.failedStage === 'attacker_provenance' &&
-    comp.rejectedBy !== 'actor_continuity' &&
-    comp.rejectedBy !== 'privileged_victim_tenant_actor' &&
-    PRE_SEEDED_FORBIDDEN_PERSONA_RE.test(comp.reason)
-  if (!isRunIdEnvelopeGap && !isPreSeededOwnerBlock) return null
-
-  if (isPreSeededOwnerBlock) {
-    for (const id of built.receipt.exchangeIds) {
-      const fact = built.factLog.getExchange(id)
-      if (!fact || fact.cleanSession === false) return null
-      if ((fact.actor ?? '').startsWith('cap:')) return null
-      if (fact.consumedCapabilityId || (fact.consumedCapabilities?.length ?? 0) > 0) return null
-    }
-  }
-
-  const effectiveRunId = (built.factLog.runId || runId || '').trim()
-  if (nonceBound && !effectiveRunId) return null
-
-  const direct = defaultTerminalOracleRegistry.evaluate(
-    built.factLog,
-    {
-      kind: 'single_hop',
-      receipt: built.receipt,
-      ...(built.armOverrides ? { armOverrides: built.armOverrides } : {}),
-      ...(built.evidenceRoleOverrides
-        ? { evidenceRoleOverrides: built.evidenceRoleOverrides }
-        : {}),
-    },
-    {
-      strictHostDerivation: true,
-      ...(effectiveRunId ? { runId: effectiveRunId } : {}),
-      ...(built.receipt.oracleEvents?.length
-        ? { trustedOracleEvents: built.receipt.oracleEvents }
-        : {}),
-    },
-  )
-  const ver = direct.singleHop
-  if (!ver) return null
-  if (isHostExpr && ver.confirmed && ver.evidence?.hostMinted !== true) return null
-  return ver
 }

@@ -11,9 +11,10 @@
  *      assessment/extraction strips that transport prefix before matching body fields.
  *   3. Host-recorded `baseline` arms of the boolean triangle are cited (and role-tagged when the
  *      host did not stamp them), so `true ~= baseline != false` is provable per round.
- *   4. The 1-node composite envelope drops the host `runId` (per-run HMAC nonce stamps), so passing
- *      non-AuthZ proof receipts are re-evaluated through the same terminal rule handlers with the
- *      host `runId`; every other envelope failure still fails closed.
+ *   4. The authoritative 1-node production envelope binds the host-owned fact-log `runId` (per-run
+ *      HMAC nonce stamps) into its embedded terminal rule handlers, so non-AuthZ proofs confirm through
+ *      the envelope itself. There is no outcome-layer re-evaluation: every envelope stage
+ *      (attacker_provenance, replay_mode, terminal_impact contract vetoes) stays fail-closed.
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
@@ -50,11 +51,18 @@ interface TwinOptions {
     pair: HostMintedBooleanPairChallenge
     minted: HostStampedBooleanPair
   }) => HostStampedBooleanPair | null
-  /** Attach a consumed capability to the cited arms (shortcut-provenance FP guard). */
-  consumedCapability?: string
   /** Mark cited exchanges as dirty-session (shortcut-provenance FP guard). */
   cleanSession?: boolean
+  /** Persona recorded on every arm (default `attacker`). */
+  actor?: string
+  /** False-predicate arm returns a bare token-sized stub (terminal contract `isStub` veto shape). */
+  tokenStubFalseArm?: boolean
+  /** Host fact-log runId (default RUN_ID; `null` = log without a runId). */
+  logRunId?: string | null
 }
+
+/** Realistic false-predicate login response: no user, plus a human-facing error message. */
+const FALSE_ARM_BODY = { user: null, errors: ['Invalid login credentials. Please try again.'] }
 
 interface Twin {
   log: HostFactLog
@@ -63,7 +71,8 @@ interface Twin {
 
 /** Chatwoot-shaped login differential: the boolean predicate rides in the JSON request body. */
 function booleanTwin(opts: TwinOptions = {}): Twin {
-  const log = new HostFactLog({ runId: RUN_ID })
+  const logRunId = opts.logRunId === undefined ? RUN_ID : opts.logRunId
+  const log = new HostFactLog(logRunId ? { runId: logRunId } : {})
   const baselineIds: string[] = []
   const controlIds: string[] = []
   const variantIds: string[] = []
@@ -96,9 +105,8 @@ function booleanTwin(opts: TwinOptions = {}): Twin {
         origin: ORIGIN,
         pathAndQuery: ROUTE,
         status: 200,
-        actor: 'attacker',
+        actor: opts.actor ?? 'attacker',
         ...(opts.cleanSession !== undefined ? { cleanSession: opts.cleanSession } : {}),
-        ...(opts.consumedCapability ? { consumedCapabilityId: opts.consumedCapability } : {}),
         requestHeaders: { 'content-type': 'application/json' },
         rawRequestBody: JSON.stringify({ email: minted.mintedValue }),
         rawResponseBody: JSON.stringify(responseJson),
@@ -115,7 +123,11 @@ function booleanTwin(opts: TwinOptions = {}): Twin {
       variantId,
       'probe',
       'false',
-      opts.hardened ? { user: { id: 7, name: 'alice' } } : { user: null },
+      opts.hardened
+        ? { user: { id: 7, name: 'alice' } }
+        : opts.tokenStubFalseArm
+          ? { user: null }
+          : FALSE_ARM_BODY,
     )
     baselineIds.push(baselineId)
     controlIds.push(controlId)
@@ -274,9 +286,9 @@ describe('Mode-D booleanDiff body-parameter receipts', () => {
   })
 })
 
-describe('Mode-D other non-AuthZ families share the runId envelope-gap re-evaluation', () => {
+describe('Mode-D other non-AuthZ families confirm only through the authoritative envelope', () => {
   const EXPR_ROUTE = '/api/v1/templates/render'
-  const expressionTwin = (evaluated: boolean) => {
+  const expressionTwin = (evaluated: boolean, tokenSizedBody = false) => {
     const log = new HostFactLog({ runId: RUN_ID })
     const mint = (id: string) =>
       defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', {
@@ -317,7 +329,9 @@ describe('Mode-D other non-AuthZ families share the runId envelope-gap re-evalua
         status: 200,
         actor: 'attacker',
         cleanSession: true,
-        rawResponseBody: `<p>${evaluated ? challenge.expectedOutput : 'literal'}</p>`,
+        rawResponseBody: tokenSizedBody
+          ? `<p>${evaluated ? challenge.expectedOutput : 'literal'}</p>`
+          : `<p>Rendered preview: ${evaluated ? challenge.expectedOutput : 'literal'}</p>`,
         hostExpressionChallenge: challenge,
         arm: 'probe',
       })
@@ -356,19 +370,51 @@ describe('Mode-D other non-AuthZ families share the runId envelope-gap re-evalua
     )
     assert.equal(cleanRes.verdict.confirmed, false)
   })
+
+  test('terminal contract veto: a token-sized evaluated body passes the rule handler but the envelope rejects', () => {
+    const stub = expressionTwin(true, true)
+    const built = buildReceipt(stub)
+    assert.equal(verifyReceipt(built.receipt, built.transcript, { runId: RUN_ID }).confirmed, true)
+    const envelope = evaluateSingleHopProductionEnvelope(stub.log, built, {})
+    assert.equal(envelope.confirmed, false)
+    assert.equal(envelope.composite?.failedStage, 'terminal_impact')
+    const res = outcomeForTwin(stub, receipt =>
+      evaluateSingleHopProductionEnvelope(stub.log, receipt, {}),
+    )
+    assert.equal(res.verdict.confirmed, false)
+    assert.equal(res.receipt, null)
+  })
 })
 
-describe('Mode-D single-hop outcome: runId envelope gap vs fail-closed rejections', () => {
-  test('the 1-node production envelope drops runId and fails at terminal_impact (documented gap)', () => {
+describe('Mode-D single-hop outcome: one authoritative envelope, every stage fail-closed', () => {
+  test('the 1-node production envelope binds the host fact-log runId and confirms the vulnerable twin', () => {
     const twin = booleanTwin()
     const built = buildReceipt(twin)
     const envelope = evaluateSingleHopProductionEnvelope(twin.log, built, {})
-    assert.equal(envelope.confirmed, false)
-    assert.equal(envelope.composite?.failedStage, 'terminal_impact')
-    assert.match(String(envelope.reason), /runId/)
+    assert.equal(envelope.confirmed, true, envelope.reason)
+    assert.equal(envelope.singleHop?.rule, 'boolean')
   })
 
-  test('vulnerable twin: outcome confirms through the host-custody re-evaluation and returns a verifiable receipt', () => {
+  test('nonce-bound proofs fail closed when the host fact log carries no runId', () => {
+    const twin = booleanTwin({ logRunId: null })
+    const built = buildAgentScriptReceipt({
+      origin: ORIGIN,
+      runId: RUN_ID,
+      title: 'Boolean SQLi login differential',
+      factLog: twin.log,
+      exchanges: [],
+      claims: [twin.claim],
+    })
+    if (built) {
+      assert.equal(evaluateSingleHopProductionEnvelope(twin.log, built, {}).confirmed, false)
+    }
+    const res = outcomeForTwin(twin, receipt =>
+      evaluateSingleHopProductionEnvelope(twin.log, receipt, {}),
+    )
+    assert.equal(res.verdict.confirmed, false)
+  })
+
+  test('vulnerable twin: outcome confirms through the envelope and returns a verifiable receipt', () => {
     const twin = booleanTwin()
     const res = outcomeForTwin(twin, built =>
       evaluateSingleHopProductionEnvelope(twin.log, built, {}),
@@ -382,7 +428,7 @@ describe('Mode-D single-hop outcome: runId envelope gap vs fail-closed rejection
     assert.equal(reverified.confirmed, true, reverified.reason)
   })
 
-  test('clean twin: outcome still rejects after the host-custody re-evaluation (0 FP)', () => {
+  test('clean twin: outcome rejects through the envelope (0 FP)', () => {
     const twin = booleanTwin({ hardened: true })
     const res = outcomeForTwin(twin, built =>
       evaluateSingleHopProductionEnvelope(twin.log, built, {}),
@@ -391,48 +437,64 @@ describe('Mode-D single-hop outcome: runId envelope gap vs fail-closed rejection
     assert.equal(res.receipt, null)
   })
 
-  test('unrelated composite rejection never reaches the re-evaluation fallback', () => {
-    const res = outcomeForTwin(booleanTwin(), () =>
-      compositeEnvelopeFailure({ failedStage: 'dag_topology', reason: 'receipt DAG rejected' }),
+  test('terminal contract veto: a stub-only false arm passes the boolean rule but the outcome rejects', () => {
+    const twin = booleanTwin({ tokenStubFalseArm: true })
+    const built = buildReceipt(twin)
+    assert.equal(verifyReceipt(built.receipt, built.transcript, { runId: RUN_ID }).confirmed, true)
+    const envelope = evaluateSingleHopProductionEnvelope(twin.log, built, {})
+    assert.equal(envelope.confirmed, false)
+    assert.equal(envelope.composite?.failedStage, 'terminal_impact')
+    const res = outcomeForTwin(twin, receipt =>
+      evaluateSingleHopProductionEnvelope(twin.log, receipt, {}),
     )
     assert.equal(res.verdict.confirmed, false)
     assert.equal(res.receipt, null)
   })
 
-  test('pre-seeded owner persona block: proof confirms only for a clean, capability-free attacker session', () => {
-    const blocked = (reason: string) =>
-      compositeEnvelopeFailure({ failedStage: 'attacker_provenance', reason })
-    const clean = outcomeForTwin(booleanTwin({ cleanSession: true }), () =>
-      blocked(
-        'Attacker-origin violation on "hop-1" ("true-1"): base persona "owner" is forbidden.',
-      ),
-    )
-    assert.equal(clean.verdict.confirmed, true, clean.verdict.detail ?? clean.verdict.reason)
-
-    const capabilityBound = outcomeForTwin(
-      booleanTwin({ cleanSession: true, consumedCapability: 'cap:hop_1:token' }),
-      () =>
-        blocked(
-          'Attacker-origin violation on "hop-1" ("true-1"): pre-seeded persona "owner" is forbidden.',
-        ),
-    )
-    assert.equal(capabilityBound.verdict.confirmed, false)
-
-    const dirtySession = outcomeForTwin(booleanTwin({ cleanSession: false }), () =>
-      blocked(
-        'Attacker-origin violation on "hop-1" ("true-1"): pre-seeded persona "owner" is forbidden.',
-      ),
-    )
-    assert.equal(dirtySession.verdict.confirmed, false)
-
-    const actorContinuity = outcomeForTwin(booleanTwin({ cleanSession: true }), () =>
-      compositeEnvelopeFailure({
+  test('no outcome-layer fallback: any envelope rejection of a passing proof stays rejected', () => {
+    for (const failure of [
+      { failedStage: 'dag_topology', reason: 'receipt DAG rejected' },
+      {
+        failedStage: 'replay_mode',
+        reason: 'Clean host replay rejected a dirty-session exchange.',
+      },
+      { failedStage: 'terminal_impact', reason: 'terminal hop is a host capability operation' },
+      {
         failedStage: 'attacker_provenance',
-        rejectedBy: 'actor_continuity',
         reason:
           'Attacker-origin violation on "hop-1" ("true-1"): pre-seeded persona "owner" is forbidden.',
-      }),
+      },
+    ]) {
+      const res = outcomeForTwin(booleanTwin({ cleanSession: true }), () =>
+        compositeEnvelopeFailure(failure),
+      )
+      assert.equal(res.verdict.confirmed, false, failure.failedStage)
+      assert.equal(res.receipt, null, failure.failedStage)
+    }
+  })
+
+  test('forbidden shortcut persona: the envelope rejects at attacker_provenance even for a clean session', () => {
+    const policy = {
+      compositeOptions: { attackerPersonas: ['attacker'], forbiddenShortcutPersonas: ['owner'] },
+    }
+    const allowed = booleanTwin({ cleanSession: true })
+    const allowedRes = outcomeForTwin(allowed, built =>
+      evaluateSingleHopProductionEnvelope(allowed.log, built, policy),
     )
-    assert.equal(actorContinuity.verdict.confirmed, false)
+    assert.equal(
+      allowedRes.verdict.confirmed,
+      true,
+      allowedRes.verdict.detail ?? allowedRes.verdict.reason,
+    )
+
+    const owner = booleanTwin({ cleanSession: true, actor: 'owner' })
+    const envelope = evaluateSingleHopProductionEnvelope(owner.log, buildReceipt(owner), policy)
+    assert.equal(envelope.confirmed, false)
+    assert.equal(envelope.composite?.failedStage, 'attacker_provenance')
+    const ownerRes = outcomeForTwin(owner, built =>
+      evaluateSingleHopProductionEnvelope(owner.log, built, policy),
+    )
+    assert.equal(ownerRes.verdict.confirmed, false)
+    assert.equal(ownerRes.receipt, null)
   })
 })
