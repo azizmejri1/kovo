@@ -10,6 +10,7 @@ import { SKIP_HDR_NAMES, canonicalPathSegments, canonicalTenantOf, collectCitedR
 } from './composite-terminal.ts'
 import { enforceAutoDagEdgesOnly, evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
 import { foldStatus, outcomeIsAblationDenial } from './kernel/support/typed-outcome.ts'
+import { isMissingAuthenticationLabel } from './kernel/support/missing-authentication.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { type ReplayGate, resolveDeferredDiffArms, verifyFreshCleanReplay } from './kernel/receipts/composite-clean-replay.ts'
 import { extractNextActionFlightData, nextActionHeadersAgree } from './core/http/next-flight.ts'
@@ -1151,7 +1152,10 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   if (contract === 'browser') return (hasBoundBrowser || customEvOk || prOk) ? okTerm() : reqMsg('hop-bound browser sink trace or verified proofReceipt')
   if (contract === 'injection_or_redirect') return ((customEvOk || prOk) && !isStub) ? okTerm() : reqMsg('verified class-matched proofReceipt')
   if (!termEx) return failUnproven(`Terminal hop "${termHop.hopId}" has no succeeding terminal evidence.`)
-  if (rejectedZeroDelta) return failUnproven(ZERO_DELTA_READBACK_REASON); if (isStub && !effPostMut) return failUnproven(roleMutErr ?? undefined)
+  // CWE-306: a confirmed 1-hop missing-auth kernel proof owns persisted-mutation evidence (fresh distinct minted id).
+  const stubUnproven = isStub && !(c.r.hops.length === 1 && termVer?.confirmed && isMissingAuthenticationLabel(cls)
+    && isMissingAuthenticationLabel(termVer.vulnClass) && typeof termVer.evidence?.mintedIdKey === 'string')
+  if (rejectedZeroDelta) return failUnproven(ZERO_DELTA_READBACK_REASON); if (stubUnproven && !effPostMut) return failUnproven(roleMutErr ?? undefined)
   const crossOrReplay = c.isCross || contract === 'v8_pivot' || contract === 'v8_crypto'; const shProofOk = Boolean(prOk && c.r.hops.length === 1 && !v8Default)
   const dagMintedCaps = new Set<string>(), unprovenAttCaps = new Set<string>(); for (const att of termEx.cryptoAttestations ?? []) {
     const minted = isFiniteTs(att.timestampMs) && isFiniteTs(termEx.timestampMs) && att.timestampMs <= termEx.timestampMs
@@ -1208,7 +1212,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
     && isSinglePrincipalChain([...c.chainExs.filter(e => isExecArm(e) && is2xx(e.step.status)), effCtrlView], termEx, c.sameAcct, [c.tenantOf, roleOf])
   if (!v8Default && (c.isCross || soloOwn) && !crossTenantSatisfied && !vsiOk) return failUnproven(c.isCross || !soloRd
     ? CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON : SPSF)
-  if (!effPostMut && (!hasBody || isStub || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven(); return okTerm(v8Default?.family)
+  if (!effPostMut && (!hasBody || stubUnproven || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven(); return okTerm(v8Default?.family)
 }
 
 export function verifyCompositeReceipt(rawReceipt: unknown, hostTranscript: HostSignedTranscript, options: CompositeVerifyOptions = {},

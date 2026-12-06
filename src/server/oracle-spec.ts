@@ -1,12 +1,7 @@
 /**
- * Authoritative Typed OracleSpec Registry & Admission Contract (`R3-13`).
- *
- * Single source of truth for confirmation-kernel oracle identity, CWE ownership,
- * strongest-wins `labelToOracle()` resolution, terminal contract mapping, impact-class
- * alignment, boundary classification, and claim-evaluator dispatch.
- *
- * Pure leaf module (zero runtime imports from other `src/server/*` modules); its only runtime
- * import is `src/vuln-taxonomy.ts`, used to enforce taxonomy closure (D1) at registry build time.
+ * Typed OracleSpec Registry & Admission Contract (`R3-13`): oracle identity, CWE ownership, strongest-wins
+ * `labelToOracle()`, terminal contracts, impact alignment, boundary classes, and claim-evaluator dispatch.
+ * Pure leaf module: its only runtime import is `src/vuln-taxonomy.ts` (D1 taxonomy closure).
  */
 import { lookupVulnTaxonomy } from '../vuln-taxonomy.ts'
 
@@ -554,7 +549,7 @@ export function registerOracle(spec: OracleSpec, registry: OracleSpecRegistry = 
   return registry.register(spec)
 }
 
-// Declarative table builders for BUILTIN_ORACLE_SPECS (zero behavioral change; exact OracleSpec shapes).
+// Declarative table builders for BUILTIN_ORACLE_SPECS (exact OracleSpec shapes).
 type InputDef = string | OracleInputSpec
 const mint = (name: string, required = true): OracleInputSpec => ({ name, provenance: 'host_minted', required })
 const cite = (name = 'exchange_citations'): OracleInputSpec => ({ name, provenance: 'worker_citation', required: true })
@@ -1070,10 +1065,13 @@ export function resolveImpactClassForLabel(vulnClass: string): Exclude<OracleImp
 export const canonicalVulnClassForImpact = (impactClass: string): string | undefined =>
   REGISTERED_IMPACT_CLASSES.has(impactClass) ? impactClass : undefined
 
+/** CWE-306 has no single-hop spec and is never an `auth_bypass` label (no denied-control / R4-H-7 stage). */
+const TERMINAL_ONLY_CONTRACTS: Readonly<Record<string, OracleTerminalContractKind>> = { missing_authentication: 'auth_or_logic' }
+
 /** Derived `TERMINAL_CLASS_CONTRACT` map for `v8-oracle-hydrate.ts` (single path via `resolveByExactLabel`). */
 export function buildTerminalClassContractMap(): Readonly<Record<string, OracleTerminalContractKind>> {
-  const entries: Array<[string, OracleTerminalContractKind]> = []
-  const seen = new Set<string>()
+  const entries: Array<[string, OracleTerminalContractKind]> = Object.entries(TERMINAL_ONLY_CONTRACTS)
+  const seen = new Set(Object.keys(TERMINAL_ONLY_CONTRACTS))
   for (const spec of DEFAULT_ORACLE_SPEC_REGISTRY.list()) {
     for (const label of spec.labels) {
       if (seen.has(label)) continue
@@ -1085,8 +1083,8 @@ export function buildTerminalClassContractMap(): Readonly<Record<string, OracleT
   return Object.freeze(Object.fromEntries(entries))
 }
 
-export const resolveTerminalContractKind = (cls: string): OracleTerminalContractKind | null =>
-  DEFAULT_ORACLE_SPEC_REGISTRY.resolveByExactLabel(cls, { scope: 'all' })?.terminalContract ?? null
+export const resolveTerminalContractKind = (cls: string): OracleTerminalContractKind | null => Object.hasOwn(TERMINAL_ONLY_CONTRACTS, cls)
+  ? TERMINAL_ONLY_CONTRACTS[cls]! : (DEFAULT_ORACLE_SPEC_REGISTRY.resolveByExactLabel(cls, { scope: 'all' })?.terminalContract ?? null)
 
 /** Inbound forged webhook deliveries (`webhook_forgery`/`webhook`, 0 OOB) use `auth_or_logic`; OOB uses `'oob'`. */
 export function resolveCompositeTerminalContract(cls: string, hasOobEvents = false): OracleTerminalContractKind | null {
@@ -1151,9 +1149,7 @@ export function resolveBoundaryClassForCwe(cwe: string): 'auth' | 'access' | nul
   return AUTH_BOUNDARY_CWE_SET.has(norm) ? 'auth' : ACCESS_BOUNDARY_CWE_SET.has(norm) ? 'access' : null
 }
 
-// ---------------------------------------------------------------------------
 // Registered Claim Evaluator Dispatch (verify-claims.ts -> OracleSpec, fail-closed & sealed)
-// ---------------------------------------------------------------------------
 
 export type OracleClaimEvaluator<TStore = unknown, TClaim = unknown, TContext = unknown, TResult = unknown> = (
   store: TStore,
