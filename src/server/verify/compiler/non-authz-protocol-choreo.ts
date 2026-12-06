@@ -35,11 +35,9 @@ import {
   benignShape,
   disjointBenign,
   findDiffLeaves,
-  isDecodedRead,
   isProtoSeg,
   JSON_CONTENT_TYPE,
   makeSender,
-  MUTATING_METHODS,
   observeCsrfTokenTags,
   parseJsonObj,
   pathOnly,
@@ -62,6 +60,7 @@ import {
   toProtocolArm,
   type ScalarLeaf,
 } from './non-authz-choreo-primitives.ts'
+import { decodedOperationKey, isDecodedRead, isDecodedWrite } from './non-authz-decoded-op.ts'
 import {
   choreoInputScope,
   hasGraphqlErrors,
@@ -107,7 +106,8 @@ export const isAuthenticatedActor = (actor: string | null | undefined): actor is
 const sameWriteOp = (a: Readonly<HostExchangeFact>, b: Readonly<HostExchangeFact>): boolean =>
   a.origin === b.origin &&
   a.method.toUpperCase() === b.method.toUpperCase() &&
-  pathOnly(a.pathAndQuery) === pathOnly(b.pathAndQuery)
+  pathOnly(a.pathAndQuery) === pathOnly(b.pathAndQuery) &&
+  decodedOperationKey(a) === decodedOperationKey(b)
 
 interface WriteSession {
   readonly fact: Readonly<HostExchangeFact>
@@ -162,7 +162,7 @@ export function needsMassAssignChoreography(facts: readonly Readonly<HostExchang
   const [before, benign, clean, variant, after] = facts
   if (!before || !benign || !clean || !variant || !after) return true
   if ([before, clean, after].some(f => !isDecodedRead(f))) return true
-  if ([benign, variant].some(f => !MUTATING_METHODS.has(f.method.toUpperCase()))) return true
+  if ([benign, variant].some(f => !isDecodedWrite(f))) return true
   // Both writes must share one authenticated session; otherwise re-choreograph under one writer.
   if (!isAuthenticatedActor(variant.actor) || benign.actor !== variant.actor) return true
   const benignObj = inputRoot(benign.rawRequestBody)
@@ -177,31 +177,31 @@ function findExplicitMassDiff(
   variantLeaves: readonly ScalarLeaf[],
   mutating: readonly Readonly<HostExchangeFact>[],
   sourceLog: HostFactLog,
+  scope: readonly string[] | null,
 ): ScalarLeaf[] {
-  const targetPath = pathOnly(variantFact.pathAndQuery)
-  const sameOp = (f: Readonly<HostExchangeFact>) =>
-    f.origin === variantFact.origin &&
-    f.method.toUpperCase() === variantFact.method.toUpperCase() &&
-    pathOnly(f.pathAndQuery) === targetPath
+  // Same logical write only (never a POST query on a multiplexed route); leaves compared inside the input scope.
+  const sameOp = (f: Readonly<HostExchangeFact>) => isDecodedWrite(f) && sameWriteOp(f, variantFact)
+  const scopedLeaves = (f: Readonly<HostExchangeFact>): ScalarLeaf[] => {
+    const obj = inputRoot(f.rawRequestBody)
+    return obj ? scalarLeaves(obj).filter(inScope(scope)) : []
+  }
   const prior = mutating.slice(0, -1).reverse().find(sameOp)
-  const priorObj = prior ? inputRoot(prior.rawRequestBody) : null
-  if (priorObj) {
-    const diff = findDiffLeaves(scalarLeaves(priorObj), variantLeaves)
+  const priorLeaves = prior ? scopedLeaves(prior) : []
+  if (priorLeaves.length > 0) {
+    const diff = findDiffLeaves(priorLeaves, variantLeaves)
     if (diff.length > 0) return diff
   }
   const subset = sourceLog.orderedExchanges().findLast(f => {
     if (f.exchangeId === variantFact.exchangeId || !sameOp(f)) return false
     if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300) return false
-    const obj = inputRoot(f.rawRequestBody)
-    if (!obj) return false
-    const leaves = scalarLeaves(obj)
+    const leaves = scopedLeaves(f)
     return (
       leaves.length > 0 &&
       leaves.length < variantLeaves.length &&
       leaves.every(([lp]) => variantLeaves.some(([vp]) => samePath(vp, lp)))
     )
   })
-  return subset ? findDiffLeaves(scalarLeaves(inputRoot(subset.rawRequestBody)), variantLeaves) : []
+  return subset ? findDiffLeaves(scopedLeaves(subset), variantLeaves) : []
 }
 
 const MISSING_BENIGN = unavailable(
@@ -285,9 +285,7 @@ export async function choreographMassAssignment(
   transport: LiveChoreographTransport,
   writers: readonly WriterPersona[] = [],
 ): Promise<ChoreoOutcome> {
-  const mutating = citedFacts.filter(
-    f => MUTATING_METHODS.has(f.method.toUpperCase()) && inputRoot(f.rawRequestBody) !== null,
-  )
+  const mutating = citedFacts.filter(f => isDecodedWrite(f) && inputRoot(f.rawRequestBody) !== null)
   if (mutating.length === 0)
     return unavailable(
       'mass_assignment: no cited state-changing exchange carries a decodable JSON input body',
@@ -316,7 +314,8 @@ export async function choreographMassAssignment(
     variantLeaves,
     priorAndVariant,
     sourceLog,
-  ).filter(inScope(scope))
+    scope,
+  )
   const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog, {
     preferKeys: variantLeaves.map(([p]) => p.at(-1)!),
   })
@@ -501,9 +500,7 @@ export async function choreographCsrf(
   sourceLog: HostFactLog,
   transport: LiveChoreographTransport,
 ): Promise<ChoreoOutcome> {
-  const mutating = citedFacts.filter(
-    f => MUTATING_METHODS.has(f.method.toUpperCase()) && decodeRequestBody(f) !== null,
-  )
+  const mutating = citedFacts.filter(f => isDecodedWrite(f) && decodeRequestBody(f) !== null)
   const probeFact = mutating.at(-1)
   if (!probeFact)
     return unavailable(
@@ -513,12 +510,8 @@ export async function choreographCsrf(
   const { codec, obj: probeBodyRaw } = decodeRequestBody(probeFact)!
   scalarLeaves(probeBodyRaw) // Fail closed on depth ceiling before any network I/O.
 
-  const targetPath = pathOnly(probeFact.pathAndQuery)
   const sameTarget = (f: Readonly<HostExchangeFact>): boolean =>
-    f.origin === probeFact.origin &&
-    f.method.toUpperCase() === probeFact.method.toUpperCase() &&
-    pathOnly(f.pathAndQuery) === targetPath &&
-    decodeRequestBody(f) !== null
+    isDecodedWrite(f) && sameWriteOp(f, probeFact) && decodeRequestBody(f) !== null
 
   const validBase =
     mutating.find(f => sameTarget(f) && hasAntiForgeryArtifact(f)) ??
@@ -601,9 +594,12 @@ export async function choreographCsrf(
   if (!validFact || !unauthFact || !beforeFact)
     return unavailable('csrf: ' + TRANSPORT_HINT, TRANSPORT_HINT)
 
-  const stringLeaves = scalarLeaves(probeBody).filter(
-    ([p, v]) => typeof v === 'string' && !isAntiForgeryName(p.at(-1)!),
-  )
+  // Canary only inside the input DTO (GraphQL `variables`, tRPC `{ json }`), never the envelope's document / op name.
+  const probeScope =
+    codec === 'json' ? (choreoInputScope(probeFact.rawRequestBody)?.scope ?? null) : null
+  const stringLeaves = scalarLeaves(probeBody)
+    .filter(inScope(probeScope))
+    .filter(([p, v]) => typeof v === 'string' && !isAntiForgeryName(p.at(-1)!))
   const chosen = pickFreeTextLeaf(stringLeaves, parseJsonSafe(beforeFact.rawResponseBody ?? ''))
   if (!chosen)
     return unavailable(
@@ -703,7 +699,7 @@ export async function choreographPrototypePollution(
   writers: readonly WriterPersona[] = [],
 ): Promise<ChoreoOutcome> {
   const protoLeaf = (f: Readonly<HostExchangeFact>) =>
-    MUTATING_METHODS.has(f.method.toUpperCase())
+    isDecodedWrite(f)
       ? scalarLeaves(parseJsonObj(f.rawRequestBody)).find(([p]) => p.some(isProtoSeg))
       : undefined
   const protoWrites = citedFacts.filter(f => protoLeaf(f) !== undefined)

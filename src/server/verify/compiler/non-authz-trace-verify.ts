@@ -42,7 +42,6 @@ import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph
 import {
   CREDENTIAL_HEADERS,
   isProtoSeg,
-  MUTATING_METHODS,
   NonAuthzLeafDepthExceededError,
   readJsonPath,
   samePath,
@@ -80,6 +79,7 @@ import {
   normalizeComputeExprAlias,
 } from './non-authz-script-hints.ts'
 import { resolveReceiptRule } from '../../oracle-spec.ts'
+import { isDecodedWrite } from './non-authz-decoded-op.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
 // kovo-cap: render:investigator-facing rejection preview
@@ -683,7 +683,7 @@ export async function verifyNonAuthzFinding(
       input.oracle === 'mass_assignment' &&
       needsMassAssignChoreography(facts) &&
       // With no cited write the kernel rejects on its own (a mutating probe arm is mandatory).
-      facts.some(f => MUTATING_METHODS.has(f.method.toUpperCase()))
+      facts.some(isDecodedWrite)
     ) {
       const choreo = await choreographMassAssignment(
         facts,
