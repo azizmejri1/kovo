@@ -543,8 +543,8 @@ export function finishBooleanDifferential(
     factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }),
   })
   const obs = check.observed ?? {}
-  const missingHostPair = !booleanPair || baselineExchanges.length === 0
-  const hasHostPairCustody = Boolean(!missingHostPair && kernelCustody?.confirmed === true)
+  const hostPairAbsent = !booleanPair || baselineExchanges.length === 0
+  const hasHostPairCustody = Boolean(!hostPairAbsent && kernelCustody?.confirmed === true)
   const vulnNorm =
     typeof args.vulnClass === 'string'
       ? args.vulnClass
@@ -558,9 +558,12 @@ export function finishBooleanDifferential(
     vulnNorm === 'sqli_error' ||
     vulnNorm === 'nosqli',
   )
+  // Unstamped fail-closed guard is scoped to host-pair claims (SQLi family / minted pair); a generic
+  // structural_diff settles on the structural oracle alone, so `confirmed` always mirrors `ok`.
+  const missingHostPair = requiresHostPair && hostPairAbsent
   const structuralOk = complete && workerDiff.passed && check.passed && baselineOk
   const ok = requiresHostPair ? structuralOk && hasHostPairCustody : structuralOk
-  const confirmed = Boolean(ok && hasHostPairCustody)
+  const confirmed = ok
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!workerDiff.passed) {
     missing.add(workerDiff.stableDeltaCount === 0 ? 'stable_variant_delta' : 'arm_differential')
