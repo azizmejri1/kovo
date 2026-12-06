@@ -6,7 +6,10 @@ import { mergeTechTags, techTagsFromResponse } from '../../../../../templates/te
 import { normalizeRouteTemplate } from '../../../../core/url/route-template.ts'
 import { accessKey } from '../../../explorer/access-verdict.ts'
 import { appRouterCanonicalPaths } from '../../../next-flight-canonical.ts'
-import { extractNextChunkMapUrls } from '../../../nextjs-server-actions.ts'
+import {
+  extractNextChunkMapUrls,
+  routeParamIdsFromCollections,
+} from '../../../nextjs-server-actions.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { safeExtractHtmlInWorker, safeParseJsonOrYamlInWorker } from '../declared-surface.ts'
@@ -195,6 +198,9 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
       links: html.links,
       // The root document's flight canonical path names an authenticated landing reached through a redirect.
       concreteUrls: appRouterCanonicalPaths(body),
+      // Tenant / entity ids harvested from JSON collection listings so far (re-read per pass) bind `:param` templates
+      // (`/environments/:environmentId/surveys`); redirect-URL query ids are added by the ledger itself.
+      ids: () => routeParamIdsFromCollections(oc.idsByCollection),
       shouldStop: () =>
         oc.originHalted ||
         signal.aborted ||
