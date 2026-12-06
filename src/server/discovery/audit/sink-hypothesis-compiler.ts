@@ -13,7 +13,7 @@
  *   6. `unverified_identity_merge` (auth / invite handler linking a user by email, no verified check)
  *   7. `missing_authentication` (CWE-306: a mutating route with no identity evidence; see {@link authFamily})
  *   8. `dynamic_sql_query` / `template_expression_eval` (polyglot handlers + template documents, see
- *      `sink-polyglot-families.ts`)
+ *      `sink-polyglot-families.ts` / `sink-template-family.ts`)
  * Every suppression is PARAMETER-BOUND: a check only dominates a sink when it consumes the same
  * caller value (or an object fetched by it). Hypotheses are kernel leads, never findings.
  */
@@ -28,6 +28,7 @@ import * as sei from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
+import { compileTemplateSites } from './sink-template-family.ts'
 import * as er from './sink-entry-records.ts'
 
 export type SinkFamily =
@@ -715,7 +716,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     mk,
   )
   authFamily(entries, g, (e, labels) => entryTier(e, g, labels), mk)
-  const templates = pf.compileTemplateSites(input)
+  const templates = compileTemplateSites(input)
   templateFiles = templates.files
   const templateDocs = new Set<string>()
   for (const t of templates.sites) {

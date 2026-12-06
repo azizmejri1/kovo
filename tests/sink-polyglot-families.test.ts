@@ -20,7 +20,7 @@ import {
   resolveEntryHandler,
 } from '../src/server/discovery/audit/sink-entry-index.ts'
 import { staticEarlyBypass } from '../src/server/discovery/audit/middleware-path-bypass.ts'
-import { templateSites } from '../src/server/discovery/audit/sink-polyglot-families.ts'
+import { templateSites } from '../src/server/discovery/audit/sink-template-family.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
 

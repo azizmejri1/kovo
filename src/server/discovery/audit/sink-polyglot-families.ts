@@ -7,21 +7,12 @@
  *   - `dynamic_sql_query`: string-interpolated / concatenated SQL or HQL reaching a query API;
  *   - `template_expression_eval`: caller data reaching an expression / template evaluator;
  *   - outbound SSRF, tenant-context header and step-up omission (the original single-hop pass).
- * Template documents (Velocity `.vm`, FreeMarker `.ftl`, JSP, wiki `.xml` pages) live in `sink-template-family.ts`
- * (re-exported here for existing importers).
+ * Template documents (Velocity `.vm`, FreeMarker `.ftl`, JSP, wiki `.xml` pages) live in `sink-template-family.ts`.
  * Every table is framework / language grammar (API names), never an application noun. Hypotheses are leads.
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import { argOf, firstSink } from './sink-template-family.ts'
-
-export {
-  compileTemplateSites,
-  type CompiledTemplateSite,
-  type TemplateCompileResult,
-  type TemplateSite,
-  templateSites,
-} from './sink-template-family.ts'
 
 export type PolyglotSinkKind =
   | 'outbound_ssrf_sink'

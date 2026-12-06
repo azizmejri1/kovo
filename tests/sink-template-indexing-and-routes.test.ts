@@ -26,7 +26,6 @@ import {
   compileTemplateSites,
   templateSites,
 } from '../src/server/discovery/audit/sink-template-family.ts'
-import { templateSites as reexportedTemplateSites } from '../src/server/discovery/audit/sink-polyglot-families.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import {
   buildCodeAuditorSinkIndex,
@@ -193,11 +192,6 @@ describe('template sinks: multi-file XML + Velocity macro include binding', () =
     assert.deepEqual(templateSites('SpaceB/Solo.xml', doc('## $request.x\n#* $request.y *#')), [])
     assert.deepEqual(templateSites('SpaceB/Solo.xml', doc('$response.setHeader($request.h)')), [])
     assert.deepEqual(templateSites('pom.xml', '<project>${x} $request.x</project>'), [])
-    assert.equal(
-      reexportedTemplateSites,
-      templateSites,
-      'sink-polyglot-families re-exports one parser',
-    )
   })
 })
 
