@@ -567,6 +567,8 @@ export const DISCOVERY_PARSE_CEILINGS = {
 // functions per entrypoint (bounds the per-entry AST walk), KV-cached briefing chars, declared OpenAPI operations.
 export const NEXT_ACTIONS_PER_CHUNK_MAX = 500
 export const NEXT_ACTIONS_PER_ORIGIN_MAX = 2_000
+/** Mounted-build `server-reference-manifest.json` read: byte cap, app-root walk depth, walk entries examined (truncation reported). */
+export const NEXT_SERVER_REFERENCE_MANIFEST_CEILINGS = { manifestBytes: 8_000_000, appRootDepth: 4, walkEntries: 4_000 } as const
 /** Post-harvest App Router page lane: its own per-origin request ceiling (pages + their chunks), scaled by distinct page
  * templates and bounded by a finite DoS ceiling; plus the per-origin structural route-param candidate index bounds. */
 export const NEXT_POST_HARVEST_PAGE_LANE = {
@@ -577,6 +579,8 @@ export const resolveNextPostHarvestPageLaneRequests = (pageTemplates: number): n
   return Math.min(lane.hardCeilingRequests, lane.baseRequests + lane.requestsPerPageTemplate * Math.max(0, Math.floor(pageTemplates) || 0))
 }
 export const MAX_SINK_CALL_DEPTH = 3
+/** Route-IR `'use server'` binding: page -> layout / client wrappers -> action module hops (`importDepth` truncation). */
+export const MAX_SERVER_ACTION_BIND_DEPTH = 6
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
 export const OPENAPI_DECLARED_OPERATIONS_MAX = 2_000

@@ -23,6 +23,10 @@ import type { Phase0OriginCtx, Phase0RequestLane, Phase0RunCtx } from '../contex
 import { safeExtractHtmlInWorker } from '../declared-surface.ts'
 import { PHASE0_INNER_CONCURRENCY } from '../origin-runtime.ts'
 import { stratifiedPrimaryOwnerFor } from './origin-setup.ts'
+import { browserObservedNextChunk } from './origin-browser-next-signals.ts'
+
+/** Placeholder Next.js script marker for origins proven Next.js only by browser-observed Server Action invocations. */
+const OBSERVED_NEXT_SCRIPT = '/_next/static/chunks/observed.js'
 
 /**
  * Authenticated App Router page-seed fetch: the stratified primary owner/admin persona first (owner-only pages and
@@ -73,6 +77,14 @@ export async function phase0PostHarvestNextPages(
   const { origin, jsQueue } = oc
   if (oc.originHalted || signal.aborted) return
   const nextScripts = jsQueue.filter(path => path.includes('/_next/'))
+  // The broker JS queue misses Next.js when `/` redirected and the browser rendered the app: a browser-loaded client
+  // chunk or a live `Next-Action` invocation on this origin still proves it (the `[param]` page pass must not skip).
+  if (nextScripts.length === 0) {
+    const observedChunk = browserObservedNextChunk(oc)
+    if (observedChunk) nextScripts.push(observedChunk)
+    else if (nextActionLedger.hints().some(h => h.origin === origin))
+      nextScripts.push(OBSERVED_NEXT_SCRIPT)
+  }
   if (nextScripts.length === 0) return
   const extraSeeds = liveAppRouterPageSeeds(jsQueue, nextActionLedger.hints())
   const templates = [
@@ -151,6 +163,11 @@ export async function phase0PostHarvestNextPages(
     },
   })
   actionsAdded = Math.max(0, nextActionLedger.hints().length - actionsBefore)
+  // Header-observed / harvester-only ids carry no export name: a mounted build manifest names them (no request).
+  const { named: manifestNamed, manifest } = nextActionLedger.nameFromBuildManifest(
+    params.reposDir,
+    (category, cap, observed) => run.noteTruncation(category, cap, observed, origin),
+  )
   const { clipped } = routeParamCandidatesFor(oc)
   if (clipped > 0)
     run.noteTruncation(
@@ -161,7 +178,13 @@ export async function phase0PostHarvestNextPages(
     )
   if (lane.used >= lane.ceiling)
     run.noteTruncation('next_post_harvest_page_lane', lane.ceiling, lane.used, origin)
-  if (visited === 0 && harvester.stats.pages === 0) return
+  if (
+    visited === 0 &&
+    harvester.stats.pages === 0 &&
+    manifestNamed === 0 &&
+    manifest.warnings.length === 0
+  )
+    return
   storage.event(
     runId,
     'phase0.next_page_seed_post_harvest',
@@ -176,6 +199,10 @@ export async function phase0PostHarvestNextPages(
       laneCeiling: lane.ceiling,
       laneUsed: lane.used,
       actionsAdded,
+      manifestNamed,
+      manifestDropped: manifest.dropped,
+      // Secret-free (kind + errno / error name): an unreadable or corrupt build manifest is visible, never a silent no-op.
+      manifestWarnings: manifest.warnings.map(w => `${w.kind}:${w.code}`),
       ...harvester.stats,
     },
   )

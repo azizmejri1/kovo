@@ -18,6 +18,8 @@ import { readBoundedText } from './bounded-read.ts'
 import { DISCOVERY_PARSE_CEILINGS, NEXT_ACTIONS_PER_CHUNK_MAX, NEXT_ACTIONS_PER_ORIGIN_MAX } from '../run-safety-budgets.ts'
 import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
 import { actionEntryNames, exportNameFromGetter, localBindingBefore, serverReferenceCallSites } from './next-action-export-names.ts'
+import { discoverNextServerReferenceManifestActions } from './next-server-reference-manifest.ts'
+import type { NextManifestDiscovery, NextManifestTruncationSink } from './next-server-reference-manifest.ts'
 
 const ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/
@@ -409,82 +411,8 @@ export function selectNextPageSeeds(input: {
   return [...scored].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([route]) => route).slice(0, Math.max(0, input.max ?? MAX_NEXT_PAGE_SEEDS_PER_ORIGIN))
 }
 
-const CHUNK_LITERAL_RE = /["'`]((?:\/?_next\/)?static\/chunks\/[A-Za-z0-9_.~%@()[\]\/-]{1,240}\.m?js)\\?["'`]/g
-const WEBPACK_CHUNK_TEMPLATE_MARKER = '"static/chunks/"'
-const CHUNK_MAP_ENTRY_RE = /(?:^|[{,])\s*(?:"([^"\\]{1,128})"|(\d{1,12}))\s*:\s*"([^"\\]{1,128})"/g
-const HEX_HASH_RE = /^[0-9a-f]{6,64}$/i
 const chunkIdentity = (origin: string, chunkPath: string): string => `${origin}${chunkPath.split(/[?#]/, 1)[0]}`
-const {
-  nextChunkMapUrlsPerBody: chunkUrlCeiling, nextChunkTemplateWindowChars: chunkTemplateWindow,
-  nextChunkMapLiteralEntries: chunkMapEntryCeiling, nextChunkTemplateSepLookbehindChars: chunkSepLookbehind,
-} = DISCOVERY_PARSE_CEILINGS
-
-/** Structured truncation sink (`category`, `cap`, `observed` lower bound) — Phase-0 `noteTruncation`. */
-export type ChunkMapTruncationSink = (category: string, cap: number, observed: number) => void
-
-/** One chunk id->value object literal; `clipped` = entries seen past the registered per-literal ceiling (reported). */
-function parseChunkMapLiteral(text: string): { readonly map: Map<string, string>; readonly clipped: number } {
-  const map = new Map<string, string>()
-  let clipped = 0
-  CHUNK_MAP_ENTRY_RE.lastIndex = 0
-  for (let m = CHUNK_MAP_ENTRY_RE.exec(text); m; m = CHUNK_MAP_ENTRY_RE.exec(text)) {
-    const id = m[1] ?? m[2]!
-    if (map.size < chunkMapEntryCeiling || map.has(id)) map.set(id, m[3]!)
-    else clipped += 1
-  }
-  return { map, clipped }
-}
-
-/**
- * C20: every client chunk URL a Next.js runtime or build manifest can load, so Server Action references in lazily
- * loaded route chunks are not missed. Harvests (1) `static/chunks/*.js` literals (`__BUILD_MANIFEST`, turbopack chunk
- * lists, app-build manifests) and (2) the webpack runtime chunk-URL template `"static/chunks/"+(names[e]||e)+"."+hashes[e]+".js"`,
- * reconstructing one URL per chunk id from its id->hash (and optional id->name) object literals. Same-origin
- * `/_next/static/chunks/...` paths only; pure and bounded by {@link DISCOVERY_PARSE_CEILINGS}. Every ceiling hit is
- * reported to `onTruncate` (`next_chunk_map_urls` / `next_chunk_template_window` / `next_chunk_map_literal_entries`)
- * instead of being dropped silently.
- */
-export function extractNextChunkMapUrls(code: string, onTruncate?: ChunkMapTruncationSink): string[] {
-  if (!code || !code.includes('static/chunks/')) return []
-  const out = new Set<string>()
-  let full = false, oversizedTemplates = 0, widestTemplate = 0, widestLiteral = 0
-  const add = (raw: string): void => {
-    if (raw.includes('//') || raw.includes('..')) return
-    const url = `/_next/${raw.replace(/^\/?(?:_next\/)?/, '')}`
-    if (out.size < chunkUrlCeiling) out.add(url)
-    else if (!out.has(url)) full = true
-  }
-  CHUNK_LITERAL_RE.lastIndex = 0
-  for (let m = CHUNK_LITERAL_RE.exec(code); m && !full; m = CHUNK_LITERAL_RE.exec(code)) add(m[1]!)
-  const marker = WEBPACK_CHUNK_TEMPLATE_MARKER
-  for (let at = code.indexOf(marker); at >= 0 && !full; at = code.indexOf(marker, at + 1)) {
-    const end = code.indexOf('".js"', at)
-    if (end < 0) continue
-    if (end - at > chunkTemplateWindow) { oversizedTemplates += 1; widestTemplate = Math.max(widestTemplate, end - at); continue }
-    const tmpl = code.slice(at + marker.length, end)
-    const maps: Array<{ map: Map<string, string>; sep: string }> = []
-    for (let i = tmpl.indexOf('{'); i >= 0; i = tmpl.indexOf('{', i + 1)) {
-      const close = tmpl.indexOf('}', i)
-      if (close < 0) break
-      const { map, clipped } = parseChunkMapLiteral(tmpl.slice(i, close + 1))
-      if (clipped > 0) widestLiteral = Math.max(widestLiteral, map.size + clipped)
-      const sepWindow = tmpl.slice(Math.max(0, i - chunkSepLookbehind), i)
-      if (map.size > 0) maps.push({ map, sep: /"([.-])"\s*\+\s*\(?\s*$/.exec(sepWindow)?.[1] ?? '.' })
-      i = close
-    }
-    const hashes = [...maps].reverse().find(e => [...e.map.values()].every(v => HEX_HASH_RE.test(v)))
-    if (!hashes) continue
-    const names = maps.find(e => e !== hashes)?.map
-    for (const [id, hash] of hashes.map) {
-      const name = names?.get(id) ?? id
-      if (/^[A-Za-z0-9_.~@()[\]\/-]{1,200}$/.test(name)) add(`static/chunks/${name}${hashes.sep}${hash}.js`)
-    }
-  }
-  if (full) onTruncate?.('next_chunk_map_urls', chunkUrlCeiling, chunkUrlCeiling + 1)
-  if (oversizedTemplates > 0) onTruncate?.('next_chunk_template_window', chunkTemplateWindow, widestTemplate)
-  if (widestLiteral > 0) onTruncate?.('next_chunk_map_literal_entries', chunkMapEntryCeiling, widestLiteral)
-  return [...out]
-}
+export { extractNextChunkMapUrls, type ChunkMapTruncationSink } from './next-chunk-map-urls.ts'
 
 export interface NextServerActionHint extends NextServerActionRef {
   origin: string
@@ -605,6 +533,45 @@ export class NextServerActionLedger {
       out.push(bucket.get(ref.actionId)!)
     }
     return out
+  }
+
+  /**
+   * A browser request frame carried `Next-Action: <id>` (no chunk had to expose the hash): record the id bound to the page
+   * route it was POSTed to (an already-known route is kept). `null` for a malformed id or a full origin bucket (counted).
+   */
+  addObserved(input: { origin: string; actionId: string; pageRoute?: string }): NextServerActionHint | null {
+    const actionId = input.actionId.trim().toLowerCase(), page = input.pageRoute?.split(/[?#]/, 1)[0] || undefined
+    if (!ACTION_ID_RE.test(actionId)) return null
+    const bucket = this.byOrigin.get(input.origin) ?? new Map<string, NextServerActionHint>()
+    this.byOrigin.set(input.origin, bucket)
+    let hint = bucket.get(actionId)
+    if (!hint) {
+      if (bucket.size >= MAX_NEXT_ACTIONS_PER_ORIGIN) { this.dropped += 1; return null }
+      bucket.set(actionId, (hint = { origin: input.origin, actionId, headerHint: 'Next-Action' }))
+      this.bumpHarvest('autorize.harvest.next_actions_observed', 1)
+    }
+    if (page && page.startsWith('/') && !hint.pageRoute) hint.pageRoute = page
+    return hint
+  }
+
+  private readonly manifestReads = new Map<string, NextManifestDiscovery>()
+  /**
+   * Name unnamed hints from a mounted build's `server-reference-manifest.json`; returns hints `named` plus the read's
+   * structured `manifest` result. Only a warning-free read is cached per repo dir (a read / parse / walk error may be a
+   * build still being written, so it is retried); `onTruncated` fires on each fresh read.
+   */
+  nameFromBuildManifest(
+    reposDir: string | undefined,
+    onTruncated?: NextManifestTruncationSink,
+  ): { named: number; manifest: NextManifestDiscovery } {
+    const key = reposDir ?? ''
+    const manifest = this.manifestReads.get(key) ?? discoverNextServerReferenceManifestActions(reposDir, { onTruncated })
+    if (manifest.warnings.length === 0) this.manifestReads.set(key, manifest)
+    const names = new Map(manifest.actions.map(r => [r.actionId, r.exportName]))
+    const named = this.hints().filter(h => !h.exportName && names.has(h.actionId))
+    for (const h of named) h.exportName = names.get(h.actionId)
+    if (named.length > 0) this.bumpHarvest('autorize.harvest.next_actions_manifest_named', named.length)
+    return { named: named.length, manifest }
   }
 
   /** In-stream pairing counters (`autorize.harvest.next_actions_paired`: hints bound to a live page route). */

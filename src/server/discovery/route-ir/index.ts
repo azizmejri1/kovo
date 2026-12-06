@@ -12,6 +12,8 @@
  *   5. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
  */
 import ts from 'typescript'
+import { MAX_SERVER_ACTION_BIND_DEPTH } from '../../run-safety-budgets.ts'
+import { stripNextAppRouterUrlLessSegments } from '../../core/url/next-app-route.ts'
 import { MAX_MOUNT_DEPTH, buildImportGraph, joinRoutePath, linkHttpMounts } from './import-graph.ts'
 import type { ImportGraph, ParsedSource } from './import-graph.ts'
 import { createPolyglotBackend, normalizePolyPath, polyglotLanguageOf } from './polyglot/backend.ts'
@@ -36,8 +38,6 @@ export type { RouteGuardIRRecord, RouteIRBudget, RouteIRResult, RouteIRSourceFil
 
 const PROVEN_CONFIDENCE = 0.9
 const INFERRED_CONFIDENCE = 0.6
-/** Page -> client component -> action module hops followed when binding server actions. */
-const MAX_ACTION_BIND_DEPTH = 3
 const MAX_TRPC_NEST_DEPTH = 32
 const ABORT_CHECK_EVERY = 256
 /** Controller / view inheritance hops followed when collecting handler guards. */
@@ -150,10 +150,20 @@ function linkTrpc(facts: readonly FileFacts[], graph: ImportGraph, sink: RecordS
   return { unresolved, depthDropped }
 }
 
+interface ServerActionBinding {
+  /** Unimported actions that fell back to the root route (no colocated `app/` route). */
+  readonly unbound: number
+  /** Unimported actions bound `inferred` to their colocated (non-root) `app/` route. */
+  readonly colocated: number
+  /** Import edges left unfollowed because a page's BFS hit {@link MAX_SERVER_ACTION_BIND_DEPTH} (lower bound). */
+  readonly depthDropped: number
+}
+
 /** Bind `'use server'` actions to the page routes that import them (direct import = `proven`, transitive = `inferred`). */
-function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink: RecordSink): number {
+function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink: RecordSink): ServerActionBinding {
   const byFile = new Map(facts.map(f => [f.file, f] as const))
   const bound = new Set<string>()
+  let depthDropped = 0
   const actionsOf = (f: FileFacts) => (f.pageRoute !== null ? f.exportedActions : [...f.exportedActions, ...f.inlineActions])
   for (const page of facts) {
     if (page.pageRoute === null) continue
@@ -161,7 +171,7 @@ function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink
     for (const a of page.inlineActions) sink.add({ protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: route, file: page.file, line: a.line, guardChain: [], slots: a.slots, proven: true, action: a.name })
     const seen = new Set<string>([page.file])
     let frontier = [page.file]
-    for (let depth = 1; depth <= MAX_ACTION_BIND_DEPTH && frontier.length > 0; depth++) {
+    for (let depth = 1; depth <= MAX_SERVER_ACTION_BIND_DEPTH && frontier.length > 0; depth++) {
       const nextFrontier: string[] = []
       for (const from of frontier) {
         for (const target of graph.importsOf(from)) {
@@ -181,21 +191,59 @@ function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink
       }
       frontier = nextFrontier
     }
+    // Depth ceiling hit with frontier left: count the unseen import edges the BFS did not follow.
+    for (const from of frontier) for (const target of graph.importsOf(from)) if (!seen.has(target)) depthDropped++
   }
   // Actions no page imports (client-component / aliased imports) are still reachable operations: emit them `inferred` on
-  // the root route instead of silently dropping them; the count stays as structured binding telemetry.
+  // their colocated `app/` route (nearest page directory at or above the action module, else the module's own
+  // directory template), else on the root route; root-route bindings stay counted as binding telemetry.
+  const pageRouteByDir = new Map<string, string>()
+  for (const f of facts) if (f.pageRoute !== null) pageRouteByDir.set(f.file.slice(0, f.file.lastIndexOf('/')), f.pageRoute)
   let unbound = 0
+  let colocatedCount = 0
   for (const f of facts) {
+    const colocated = colocatedAppRoute(f.file, pageRouteByDir)
     for (const a of f.exportedActions) {
       if (bound.has(`${f.file}#${a.name}`)) continue
-      unbound++
+      if (colocated === null || colocated === '/') unbound++
+      else colocatedCount++
       sink.add({
-        protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: '/', file: f.file, line: a.line,
+        protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: colocated ?? '/', file: f.file, line: a.line,
         guardChain: a.guardChain ?? [], slots: a.slots, proven: false, action: a.name,
       })
     }
   }
-  return unbound
+  return { unbound, colocated: colocatedCount, depthDropped }
+}
+
+/** Next.js App Router folder segment -> route segment (`[id]` -> `:id`, `[...p]` -> `:p*`); `null` for an unroutable folder. */
+function appFolderSegment(seg: string): string | null {
+  if (seg.startsWith('_') || seg.startsWith('(.') || seg.startsWith('[[')) return null
+  if (seg.startsWith('[...') && seg.endsWith(']')) return `:${seg.slice(4, -1)}*`
+  if (seg.startsWith('[') && seg.endsWith(']')) return `:${seg.slice(1, -1)}`
+  return seg
+}
+
+/**
+ * Route of an unbound `'use server'` module under `app/`: the nearest directory at or above it that hosts a page (its
+ * page route), else the module's own directory template (route groups / parallel slots stripped); `null` outside `app/`
+ * or when a folder on the way is private / intercepting / optional catch-all.
+ */
+function colocatedAppRoute(file: string, pageRouteByDir: ReadonlyMap<string, string>): string | null {
+  const segs = file.split('/')
+  const appAt = segs.lastIndexOf('app', segs.length - 2)
+  if (appAt < 0 || segs.includes('pages')) return null
+  for (let end = segs.length - 1; end > appAt; end--) {
+    const page = pageRouteByDir.get(segs.slice(0, end).join('/'))
+    if (page !== undefined) return page
+  }
+  const route: string[] = []
+  for (const seg of stripNextAppRouterUrlLessSegments(segs.slice(appAt + 1, -1))) {
+    const mapped = appFolderSegment(seg)
+    if (mapped === null) return null
+    route.push(mapped)
+  }
+  return joinRoutePath('', route.join('/'))
 }
 
 interface PolyFile { readonly file: string; readonly language: PolyglotLanguage; readonly facts: PolyFileFacts }
@@ -368,18 +416,28 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
   const http = linkHttpMounts(facts.map(f => f.http), graph)
   for (const r of http.routes) sink.add({ protocol: 'http', framework: r.framework, method: r.method, path: r.path, file: r.file, line: r.line, mountChain: r.mountChain, guardChain: r.guardChain, slots: r.slots, proven: r.proven })
   const trpc = linkTrpc(facts, graph, sink)
-  const unboundServerActions = bindServerActions(facts, graph, sink)
+  const actions = bindServerActions(facts, graph, sink)
   const poly = linkPolyglot(polyFiles, sink)
   const truncated: RouteIRTruncation[] = [...input.truncated]
   if (sink.dropped > 0) truncated.push({ budget: 'maxRecords', limit: budget.maxRecords, dropped: sink.dropped })
   if (http.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: http.depthDropped, reason: 'http mount chain' })
   if (poly.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: poly.depthDropped, reason: 'polyglot mount chain' })
   if (trpc.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_TRPC_NEST_DEPTH, dropped: trpc.depthDropped, reason: 'trpc router nesting' })
+  if (actions.depthDropped > 0) {
+    const dropped = actions.depthDropped
+    truncated.push({ budget: 'importDepth', limit: MAX_SERVER_ACTION_BIND_DEPTH, dropped, reason: 'server action binding' })
+  }
   const records = [...sink.byKey.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, r]) => r)
   return {
     records,
     filesScanned: parsed.length + polyFiles.length,
     truncated,
-    diagnostics: { unresolvedMounts: http.unresolvedMounts + poly.unresolved, unboundServerActions, unresolvedTrpcRefs: trpc.unresolved, parseFailures },
+    diagnostics: {
+      unresolvedMounts: http.unresolvedMounts + poly.unresolved,
+      unboundServerActions: actions.unbound,
+      colocatedServerActions: actions.colocated,
+      unresolvedTrpcRefs: trpc.unresolved,
+      parseFailures,
+    },
   }
 }
