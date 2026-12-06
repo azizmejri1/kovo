@@ -134,6 +134,7 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
             factLog: latestCapture!.factLog,
             origin: fallbackOrigin,
             title: params.title?.trim() || verdict.claimTitle || 'Agent script proof',
+            ...(params.runId ? { runId: params.runId } : {}),
           })
         : null
     // A2: failure classification uses the SAME production single-hop envelope as confirmation (host
@@ -269,6 +270,7 @@ function singleHopOutcome(
     factLog: captured.factLog,
     origin,
     title: params.title?.trim() || verdict.claimTitle || 'Agent script proof',
+    ...(params.runId ? { runId: params.runId } : {}),
   })
   if (!built) {
     return {
