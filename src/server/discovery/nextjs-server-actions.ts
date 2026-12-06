@@ -17,12 +17,11 @@ import type { Store } from '../store.ts'
 import { readBoundedText } from './bounded-read.ts'
 import { DISCOVERY_PARSE_CEILINGS, NEXT_ACTIONS_PER_CHUNK_MAX, NEXT_ACTIONS_PER_ORIGIN_MAX } from '../run-safety-budgets.ts'
 import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
+import { actionEntryNames, exportNameFromGetter, localBindingBefore } from './next-action-export-names.ts'
 
 const MARKER = 'createServerReference'
 const ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/
-/** `name = ` / `name = (0, mod.` / `name = mod.` immediately before the marker (bounded lookbehind slice). */
-const BINDING_BEFORE_RE = /([A-Za-z_$][A-Za-z0-9_$]{0,127})\s{0,4}=\s{0,4}(?:\(\s{0,4}0\s{0,4},\s{0,4})?(?:[A-Za-z_$][A-Za-z0-9_$]{0,63}\s{0,4}\.\s{0,4})?$/
 const MAX_ARG_SCAN_CHARS = 2_000
 const MAX_ARGS = 8
 /** Minified bindings (`a`, `n`, `eR`) are not export names; only trust longer binding names. */
@@ -89,20 +88,42 @@ export function isAppRouterPageChunkPath(chunkPath: string): boolean {
   return inferAppRouterPageRoute(chunkPath) !== undefined
 }
 
+const NEXT_CLIENT_CHUNK_MARKER = '/_next/static/chunks/'
+const NEXT_CLIENT_CHUNK_FILE_RE = /\.m?js$/i
+
+/**
+ * C21 Unlock-1: a same-origin Next.js build client chunk (`[<basePath>]/_next/static/chunks/**.js`). Any of them may
+ * carry `createServerReference` calls (split chunks hold the actions of client modules shared across pages), so they
+ * ride the Next.js action-chunk lane: queued up to the build-wide chunk-URL ceiling instead of the generic JS queue.
+ */
+export function isNextClientChunkPath(chunkPath: string): boolean {
+  const path = chunkPath.split(/[?#]/, 1)[0] ?? ''
+  return path.includes(NEXT_CLIENT_CHUNK_MARKER) && !path.includes('//') && NEXT_CLIENT_CHUNK_FILE_RE.test(path)
+}
+
+/**
+ * Queue ceiling for Next.js client chunks: a build's chunk set is enumerated by its runtime / manifests, so the
+ * registered per-body chunk-URL ceiling ({@link DISCOVERY_PARSE_CEILINGS}.nextChunkMapUrlsPerBody) also bounds the
+ * per-origin union (strings only; the per-origin request budget bounds what is actually fetched).
+ */
+export const NEXT_CLIENT_CHUNK_QUEUE_CEILING = DISCOVERY_PARSE_CEILINGS.nextChunkMapUrlsPerBody
+
 /**
  * C9-A: bounded JS-chunk queue insert that fetches App Router page chunks before generic
  * vendor/shared chunks. Page chunks go ahead of every unprocessed (index >= `cursor`) non-page
  * chunk (FIFO among page chunks); when the queue is full a page chunk evicts the last unprocessed
- * non-page chunk. Returns false when the chunk was not queued.
+ * non-page chunk. Returns false when the chunk was not queued. C21: Next.js client chunks may grow the
+ * queue past `maxQueue` up to {@link NEXT_CLIENT_CHUNK_QUEUE_CEILING} (generic chunks keep `maxQueue`).
  */
 export function enqueuePrioritizedJsChunk(queue: string[], chunkPath: string, cursor: number, maxQueue: number): boolean {
+  const cap = isNextClientChunkPath(chunkPath) ? Math.max(maxQueue, NEXT_CLIENT_CHUNK_QUEUE_CEILING) : maxQueue
   if (!isAppRouterPageChunkPath(chunkPath)) {
-    if (queue.length >= maxQueue) return false
+    if (queue.length >= cap) return false
     queue.push(chunkPath)
     return true
   }
   const start = Math.max(0, Math.min(cursor, queue.length))
-  if (queue.length >= maxQueue) {
+  if (queue.length >= cap) {
     let evict = -1
     for (let i = queue.length - 1; i >= start; i -= 1) if (!isAppRouterPageChunkPath(queue[i]!)) { evict = i; break }
     if (evict < 0) return false
@@ -481,16 +502,23 @@ function stringLiteralValue(arg: string | undefined): string | undefined {
   return inner.includes('\\') || inner.includes(q) ? undefined : inner
 }
 
-function bindingNameBefore(code: string, markerIdx: number): string | undefined {
-  const m = BINDING_BEFORE_RE.exec(code.slice(Math.max(0, markerIdx - 160), markerIdx))
-  const name = m?.[1]
-  return name && name.length >= MIN_BINDING_NAME_LEN ? name : undefined
+/**
+ * Export name of one reference: the trailing name literal (Next 14.1+/15), else the same module's bundler export
+ * getter for the minified binding (`n.d(t,{updateFoo:()=>s})`), else a non-minified binding name.
+ */
+function exportNameAt(code: string, markerIdx: number, args: readonly string[]): string | undefined {
+  const trailing = args.slice(1).map(stringLiteralValue).filter((v): v is string => v !== undefined && JS_IDENT_RE.test(v))
+  if (trailing.length > 0) return trailing[trailing.length - 1]
+  const binding = localBindingBefore(code, markerIdx)
+  if (!binding) return undefined
+  return exportNameFromGetter(code, binding, markerIdx) ?? (binding.length >= MIN_BINDING_NAME_LEN ? binding : undefined)
 }
 
 /** Extract `(actionId, exportName?)` pairs from one JS chunk; deduped by action id, first export name wins. */
 export function extractNextServerActionRefs(code: string, max = MAX_NEXT_ACTIONS_PER_CHUNK): NextServerActionRef[] {
   const byId = new Map<string, NextServerActionRef>()
   if (typeof code !== 'string' || code.length === 0) return []
+  const annotated = code.includes('__next_internal_action_entry_do_not_use__') ? actionEntryNames(code) : undefined
   for (let idx = code.indexOf(MARKER); idx >= 0 && byId.size < max; idx = code.indexOf(MARKER, idx + MARKER.length)) {
     let i = skipWs(code, idx + MARKER.length)
     if (code[i] === ')') i = skipWs(code, i + 1)
@@ -498,8 +526,7 @@ export function extractNextServerActionRefs(code: string, max = MAX_NEXT_ACTIONS
     const args = readCallArgs(code, i)
     const actionId = stringLiteralValue(args?.[0])?.toLowerCase()
     if (!args || !actionId || !ACTION_ID_RE.test(actionId)) continue
-    const trailing = args.slice(1).map(stringLiteralValue).filter((v): v is string => v !== undefined && JS_IDENT_RE.test(v))
-    const exportName = trailing[trailing.length - 1] ?? bindingNameBefore(code, idx)
+    const exportName = annotated?.get(actionId) ?? exportNameAt(code, idx, args)
     const prev = byId.get(actionId)
     if (!prev) byId.set(actionId, { actionId, ...(exportName ? { exportName } : {}) })
     else if (!prev.exportName && exportName) prev.exportName = exportName
@@ -565,12 +592,23 @@ export class NextServerActionLedger {
     readonly visit: (route: string) => Promise<readonly string[] | void>; readonly shouldStop: () => boolean
     /** Seed / persona object ids forwarded to {@link materializeAppRouterRoute} for multi-param page templates. */
     readonly ids?: readonly RouteParamIdSource[]
+    /**
+     * Concrete URLs the caller already landed on (e.g. the root document's flight canonical path after an unseen
+     * authenticated redirect): they materialize `:param` templates and are never re-selected as seeds.
+     */
+    readonly concreteUrls?: readonly string[]
   }): Promise<number> {
     if (!input.scripts.some(isNextScript)) return 0
     const key = input.reposDir ?? ''
     if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(input.reposDir))
     const repoSeeds = this.repoPageSeeds.get(key)!, max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
     const visitedRoutes = new Set<string>(), excluded = new Set<string>(), concreteUrls: string[] = []
+    for (const url of input.concreteUrls ?? []) {
+      const landed = url.split(/[?#]/, 1)[0]!.replace(/\/+$/, '')
+      if (!landed || concreteUrls.includes(url)) continue
+      concreteUrls.push(url)
+      excluded.add(landed)
+    }
     const visit = async (route: string): Promise<number> => {
       visitedRoutes.add(route)
       excluded.add(route)

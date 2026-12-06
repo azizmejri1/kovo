@@ -5,7 +5,7 @@ import type { ParamLocation } from '../../../../../domain.ts'
 import { BrokerCircuitOpen } from '../../../../boundary/transport/broker.ts'
 import { normalizeRouteTemplate } from '../../../../core/url/route-template.ts'
 import { runSafeTemplates, surfaceProbeTimeoutMs } from '../../../../surface-engine.ts'
-import { extractNextChunkMapUrls } from '../../../nextjs-server-actions.ts'
+import { extractNextChunkMapUrls, isNextClientChunkPath } from '../../../nextjs-server-actions.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { safeJsHarvestInWorker, safeParseJsonOrYamlInWorker } from '../declared-surface.ts'
@@ -37,6 +37,26 @@ import {
   extractRuntimeSpaRoutesFromJs,
 } from '../runtime-catalogs.ts'
 
+/** Request budget of the tech-matched safe-template stage (2c); reserved behind the Next.js action-chunk lane. */
+const SAFE_TEMPLATE_STAGE_REQUESTS = 20
+
+/**
+ * C21 Unlock-1 JS fetch ceilings. Generic chunks keep the registered `js_chunks_fetch` ceiling. On an origin whose queue
+ * holds Next.js build client chunks (`isNextClientChunkPath`), those chunks may also use the remaining per-origin
+ * request budget (the physical guard) minus the safe-template stage's reserve, because split chunks for authenticated
+ * App Router pages carry most `createServerReference` action ids. Non-Next origins are unchanged.
+ */
+export function resolveJsChunkFetchCeilings(input: {
+  readonly genericCeiling: number
+  readonly remainingRequests: number
+  readonly nextClientChunksQueued: boolean
+}): { readonly total: number; readonly generic: number } {
+  const remaining = Math.max(0, input.remainingRequests)
+  const generic = Math.min(input.genericCeiling, remaining)
+  if (!input.nextClientChunksQueued) return { total: generic, generic }
+  return { total: Math.max(generic, remaining - SAFE_TEMPLATE_STAGE_REQUESTS), generic }
+}
+
 export async function phase0OriginJsChunks(
   run: Phase0RunCtx,
   oc: Phase0OriginCtx,
@@ -48,7 +68,12 @@ export async function phase0OriginJsChunks(
   // 2b. Fetch same-origin JS chunks in a bounded concurrent BFS pool. The queue is drained
   // breadth-first (imports, manifests, webpack/Vite chunk maps) within a scaled 96-bundle budget;
   // seed probes reserved jsReserve.
-  const maxJsChunks = Math.min(MAX_JS_CHUNKS_FETCH, Math.max(0, perOriginCap - oc.originUsed))
+  const ceilings = resolveJsChunkFetchCeilings({
+    genericCeiling: MAX_JS_CHUNKS_FETCH,
+    remainingRequests: perOriginCap - oc.originUsed,
+    nextClientChunksQueued: jsQueue.some(isNextClientChunkPath),
+  })
+  const maxJsChunks = ceilings.total
   oc.maxJsChunks = maxJsChunks
   if (!oc.originHalted && !signal.aborted && jsQueue.length > 0 && maxJsChunks > 0) {
     emitPhase0Stage(
@@ -64,8 +89,26 @@ export async function phase0OriginJsChunks(
     oc.originUsed >= perOriginCap + (oc.jsLateLane ? navOverflow : 0) ||
     signal.aborted ||
     oc.jsFetched >= maxJsChunks
-  const processJsChunk = (jsPath: string): Promise<void> =>
-    harvestOriginJsChunk(run, oc, jsStop, jsPath)
+  // Generic (non-Next client) chunks stay within the generic ceiling; budget-skipped ones are reported, never silent.
+  let genericFetched = 0,
+    genericSkipped = 0
+  const processJsChunk = async (jsPath: string): Promise<void> => {
+    if (isNextClientChunkPath(jsPath)) {
+      await harvestOriginJsChunk(run, oc, jsStop, jsPath)
+      return
+    }
+    if (genericFetched >= ceilings.generic) {
+      genericSkipped += 1
+      run.noteTruncation(
+        'js_generic_chunk_fetches',
+        ceilings.generic,
+        genericFetched + genericSkipped,
+        origin,
+      )
+      return
+    }
+    if (await harvestOriginJsChunk(run, oc, jsStop, jsPath)) genericFetched += 1
+  }
   const drainJs = () =>
     drainJsChunkQueue(
       jsQueue,
@@ -135,13 +178,13 @@ function createJsChunkEndpointRecorder(
   return addJsEndpoint
 }
 
-/** Fetches one same-origin JS chunk and harvests its routes, params, actions and follow-up chunks. */
+/** Fetches one same-origin JS chunk and harvests its routes, params, actions and follow-up chunks (true = fetched). */
 async function harvestOriginJsChunk(
   run: Phase0RunCtx,
   oc: Phase0OriginCtx,
   jsStop: () => boolean,
   jsPath: string,
-): Promise<void> {
+): Promise<boolean> {
   const { capNextActionId, capNextServerActions, sanitizePathCandidate } = run.host
   const {
     perOriginCap,
@@ -167,9 +210,9 @@ async function harvestOriginJsChunk(
     configBindings,
     queueJsChunk,
   } = oc
-  if (jsStop()) return
+  if (jsStop()) return false
   const ex = await safeGet(jsPath, { exceedCap: oc.jsLateLane })
-  if (!ex || ex.status >= 400 || !ex.body) return
+  if (!ex || ex.status >= 400 || !ex.body) return false
   oc.jsFetched += 1
 
   const harvested = (await safeJsHarvestInWorker(
@@ -327,6 +370,7 @@ async function harvestOriginJsChunk(
       }
     }
   }
+  return true
 }
 
 export async function phase0OriginJsonDocsAndTemplates(
@@ -525,7 +569,7 @@ async function probeOriginSafeTemplates(run: Phase0RunCtx, oc: Phase0OriginCtx):
       `Probing API templates & methods on ${origin} (${originIndex + 1}/${hostsTotal}).`,
       { origin, hostsDone: run.hostsDone, hostsTotal },
     )
-    const templateBudget = Math.min(20, remainingForTemplates)
+    const templateBudget = Math.min(SAFE_TEMPLATE_STAGE_REQUESTS, remainingForTemplates)
     const templateApiPaths = new Set<string>()
     const considerApiPath = (rawPath: string): void => {
       const bare = rawPath.split('?')[0] || '/'
