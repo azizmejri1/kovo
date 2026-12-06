@@ -481,6 +481,60 @@ export function compileMutatedFrame(
     : null
 }
 
+const READ_FALLBACK_ERROR_KEYS: ReadonlySet<string> = new Set(['error', 'errors'])
+const MAX_READ_FALLBACK_DEPTH = 8 // kovo-cap: physical:READ_FALLBACK_WALK_GUARD
+
+/** True when a decoded payload carries >=1 non-empty string / finite number leaf outside error envelopes. */
+function hasSubstantiveLeaf(value: unknown, depth: number): boolean {
+  if (depth > MAX_READ_FALLBACK_DEPTH || value === null || value === undefined) return false
+  if (typeof value === 'string') return value.trim().length > 0 && !value.startsWith('$')
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (Array.isArray(value)) return value.some(v => hasSubstantiveLeaf(v, depth + 1))
+  if (typeof value !== 'object') return false
+  return Object.entries(value as Record<string, unknown>).some(
+    ([k, v]) => !READ_FALLBACK_ERROR_KEYS.has(k.toLowerCase()) && hasSubstantiveLeaf(v, depth + 1),
+  )
+}
+
+/**
+ * Read-like POST RPC (Next-Action / GraphQL / tRPC / JSON POST) whose attacker variant returned a substantive
+ * 2xx structured payload: eligible to re-route a `no_mutable_leaf` write anomaly to the cross-tenant READ
+ * confirmer (which still needs a Mode-1 victim mint or Mode-2 baseline anchor + the untouched kernel).
+ */
+export function isReadLikeRpcWithoutWriteLeaf(
+  anomaly: AutorizeAnomaly,
+  frame: CapturedWireFrame,
+  headers: Readonly<Record<string, string>>,
+): boolean {
+  if (frame.method.toUpperCase() !== 'POST') return false
+  const v = anomaly.variantObservation
+  if (!is2xxStatus(v.status)) return false
+  if (compileMutatedFrame(frame, headers, anomaly.patchedSlotPath, 'kovo_leaf_probe')) return false
+  return hasSubstantiveLeaf(
+    decodeWireResponsePayload(v.responseBody, v.responseHeaders, frame.origin),
+    0,
+  )
+}
+
+/** Structured (secret-free) `onEvent` tuple for the write -> read fallback so the re-route is never silent. */
+export function readFallbackEvent(
+  anomaly: AutorizeAnomaly,
+): [kind: string, message: string, detail: Record<string, unknown>] {
+  const { captureId, operationKey, transport } = anomaly
+  return [
+    'autorize.confirm.read_fallback',
+    `Read-like POST RPC ${operationKey} has no mutable write leaf; routing to cross-tenant read confirmation`,
+    { captureId, operationKey, transport, reasonCode: 'autorize_write:no_mutable_leaf' },
+  ]
+}
+
+/** REST parent collection of a bound object path (query dropped, last segment removed); `null` off REST / at root. */
+export const restParentPath = (frame: CapturedWireFrame, pathAndQuery: string): string | null => {
+  const path = pathAndQuery.split(/[?#]/, 1)[0] ?? ''
+  const cut = path.replace(/\/+$/, '').lastIndexOf('/')
+  return frame.transport === 'rest' && cut > 0 ? path.slice(0, cut) : null
+}
+
 export function compileSanitizedAnonBody(
   frame: CapturedWireFrame,
   headers: Readonly<Record<string, string>>,

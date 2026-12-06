@@ -32,10 +32,13 @@ import {
   findCapturedListAnchor,
   findCapturedReadback,
   is2xxStatus,
+  isReadLikeRpcWithoutWriteLeaf,
   makeAutorizeDossier,
   normTenantId,
   openFloorProofPlan,
+  readFallbackEvent,
   rebindFrameEntityId,
+  restParentPath,
   resolveEntityKindHints,
   resolveHostRolePremiseForAutorize,
   safeWireHeaders,
@@ -103,6 +106,7 @@ interface AutorizeAttemptCtx {
   readonly baseHeaders: Record<string, string>
   readonly replayExIds: readonly string[]
   readonly noteSetupWrite: () => void
+  readonly noteReadFallback: () => void
 }
 
 /** Per-anomaly step result: kernel outcome, structured dossier, counted rejection, dialect mismatch, or `null` (silent skip). */
@@ -202,6 +206,13 @@ export async function confirmAutorizeAnomalies(
   }
 
   let learnedRecipes = false
+  const learnRecipes = (): void => {
+    if (learnedRecipes) return
+    learnedRecipes = true
+    deps.entityFactory.learnFromVault({
+      listTemplates: () => deps.vault.listTemplates().filter(f => f.isMutation),
+    })
+  }
   const runStage = async (
     stage: string,
     attemptStage: string,
@@ -211,12 +222,7 @@ export async function confirmAutorizeAnomalies(
   ): Promise<void> => {
     if (!eligible || stopped()) return
     await sandbox('*', stage, async () => {
-      if (!learnedRecipes && items.length > 0 && stage !== 'cross_tenant_writes') {
-        learnedRecipes = true
-        deps.entityFactory.learnFromVault({
-          listTemplates: () => deps.vault.listTemplates().filter(f => f.isMutation),
-        })
-      }
+      if (items.length > 0 && stage !== 'cross_tenant_writes') learnRecipes()
       for (const anomaly of items) {
         if (stopped()) break
         const frame = deps.vault.getById(anomaly.captureId)
@@ -252,6 +258,10 @@ export async function confirmAutorizeAnomalies(
           replayExIds,
           noteSetupWrite: () => {
             setupWriteExchanges += 1
+          },
+          noteReadFallback: () => {
+            learnRecipes()
+            deps.onEvent?.(...readFallbackEvent(anomaly))
           },
         }
         const step = await sandbox(
@@ -373,13 +383,6 @@ async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<Autorize
 }
 
 type SeededReadArm = 'cross_tenant' | 'peer' | 'unauth'
-
-/** REST parent collection of a bound object path (query dropped, last segment removed); `null` off REST / at root. */
-const restParentPath = (frame: CapturedWireFrame, pathAndQuery: string): string | null => {
-  const path = pathAndQuery.split(/[?#]/, 1)[0] ?? ''
-  const cut = path.replace(/\/+$/, '').lastIndexOf('/')
-  return frame.transport === 'rest' && cut > 0 ? path.slice(0, cut) : null
-}
 
 /**
  * Mode 1 seeded read through `tenancy_canary` (`mode: 'read'`): mint a fresh 128-bit `victim_seed` object, victim
@@ -609,6 +612,15 @@ async function attemptBaselineCrossTenantRead(
 /** `ANOMALY_CROSS_TENANT_WRITE` -> `tenancy_canary` (`mode: 'write'`) with a captured causal readback. */
 async function attemptCrossTenantWrite(ctx: AutorizeAttemptCtx): Promise<AutorizeAttemptStep> {
   const { anomaly, frame, rec, victimActor, attackerActor, baseHeaders } = ctx
+  const swap = anomaly.tenantHeaderSwap
+  const mutHdrs = swap
+    ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
+    : baseHeaders
+  // Read-like POST RPC (`[]` / ID-only body) leaking substantive data: READ confirmer (same untouched kernel).
+  if (isReadLikeRpcWithoutWriteLeaf(anomaly, frame, mutHdrs)) {
+    ctx.noteReadFallback()
+    return attemptCrossTenantRead(ctx)
+  }
   const readback = findCapturedReadback(ctx.vault, frame)
   if (!readback) {
     return {
@@ -622,10 +634,6 @@ async function attemptCrossTenantWrite(ctx: AutorizeAttemptCtx): Promise<Autoriz
     }
   }
   const rbHdrs = safeWireHeaders(readback.requestHeaders)
-  const swap = anomaly.tenantHeaderSwap
-  const mutHdrs = swap
-    ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
-    : baseHeaders
   const victimCanary = mintHostTenancyCanary(victimActor.id)
   const mutCanary = mintHostTenancyCanary(attackerActor.id, 'attacker_mutation')
   const seedReq = compileMutatedFrame(frame, mutHdrs, anomaly.patchedSlotPath, victimCanary)
