@@ -7,8 +7,10 @@
  *   3. `--suite authz|non-authz|all` wiring: default remains the historical AuthZ catalog; `non-authz` selects only
  *      the new file; `all` is the disjoint union; `--case` / `--app` narrow every suite.
  *   4. Authenticated Mode-D arms: the Chatwoot filter and Label Studio import routes are authenticated, so every
- *      proof arm carries the runtime victim persona (`org_a_owner`) — anonymous arms 401 on both predicates and can
- *      never settle a differential.
+ *      proof arm carries a runtime persona — anonymous arms 401 on both predicates and can never settle a
+ *      differential. Chatwoot arms use the attacker-eligible same-tenant peer (`org_a_member`, falling back to the
+ *      victim only when no peer is seeded) because the owner is a forbidden shortcut persona at `attacker_provenance`;
+ *      the Label Studio canary arm carries the runtime victim persona (`org_a_owner`).
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -184,11 +186,13 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.match(sqli, /"booleanBase":"AND 1=1"/)
   assert.match(sqli, /"booleanStyle":"numeric"/)
   // Authenticated arms: an anonymous filter request 401s on both predicates, so all three arms (baseline, control,
-  // variant) present the seeded owner persona and only the host-minted operator differs.
+  // variant) present the seeded same-tenant peer and only the host-minted operator differs. The owner is a forbidden
+  // shortcut persona at `attacker_provenance`, so it never carries the proof arms while a peer is seeded.
   assert.deepEqual(
     [...sqli.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
-    ['org_a_owner', 'org_a_owner', 'org_a_owner'],
+    ['org_a_member', 'org_a_member', 'org_a_member'],
   )
+  assert.doesNotMatch(sqli, /org_a_owner/, 'chatwoot arms never carry the forbidden owner persona')
   // No arm may omit the persona (the builder always emits it between `method` and `headers`).
   assert.doesNotMatch(sqli, /"method":"POST","headers"/)
 
@@ -242,21 +246,34 @@ test('source-verified routes land on the expected app surfaces', () => {
   )
 })
 
-test('authenticated proof arms follow the runtime victim persona (never anonymous, never hardcoded)', () => {
-  // Swap the tenant owner: every authenticated arm must track `rt.roles.victim`, never a baked-in handle.
+test('authenticated proof arms follow the runtime roles (never anonymous, never hardcoded)', () => {
+  // Swap the tenant: every authenticated arm must track `rt.roles`, never a baked-in handle.
   const alt: UpperBoundRuntime = {
     ...RT,
     roles: { victim: 'org_b_owner', peer: 'org_b_member', outsider: 'org_a_owner' },
   }
-  const scriptOf = (id: string): string => String(byId.get(id)!.turns(alt)[0]!.args.script)
+  const scriptOf = (id: string, rt: UpperBoundRuntime = alt): string =>
+    String(byId.get(id)!.turns(rt)[0]!.args.script)
+  const personasOf = (script: string): Array<string | undefined> =>
+    [...script.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1])
 
   const chatwoot = scriptOf('chatwoot-contacts-filter-sqli-vuln')
-  // Three authenticated boolean arms (baseline/control/variant), each with the same persona.
-  assert.deepEqual(
-    [...chatwoot.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
-    ['org_b_owner', 'org_b_owner', 'org_b_owner'],
+  // Three authenticated boolean arms (baseline/control/variant), each with the same `rt.roles.peer ?? rt.roles.victim`.
+  assert.deepEqual(personasOf(chatwoot), ['org_b_member', 'org_b_member', 'org_b_member'])
+  assert.doesNotMatch(
+    chatwoot,
+    /org_a_owner|org_b_owner/,
+    'chatwoot arms never carry an owner while a peer exists',
   )
-  assert.doesNotMatch(chatwoot, /org_a_owner/, 'chatwoot arms never hardcode the default owner')
+  // No seeded peer: the arms fall back to the runtime victim (still authenticated, never anonymous).
+  const noPeer: UpperBoundRuntime = { ...alt, roles: { ...alt.roles, peer: null } }
+  for (const id of ['chatwoot-contacts-filter-sqli-vuln', 'chatwoot-contacts-filter-sqli-clean']) {
+    assert.deepEqual(personasOf(scriptOf(id, noPeer)), [
+      'org_b_owner',
+      'org_b_owner',
+      'org_b_owner',
+    ])
+  }
 
   const labelStudio = scriptOf('label-studio-ssrf-oob-vuln')
   assert.deepEqual(

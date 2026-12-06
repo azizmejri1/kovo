@@ -17,8 +17,9 @@
  *   (`validate_query_operator`, `filter_helper.rb`), so the same filter payload yields a hostile boolean only on the
  *   vulnerable instance. A host-minted `numeric` boolean pair is injected through that operator slot with a valid
  *   `AND 1=1` base, keeping the baseline a healthy 200. The filter route is authenticated, so EVERY arm runs as the
- *   seeded owner persona (`rt.roles.victim`): anonymous requests 401 on both the true and the false arm, which settles
- *   as `baseline_error` instead of a boolean differential.
+ *   seeded same-tenant agent (`rt.roles.peer ?? rt.roles.victim`): anonymous requests 401 on both the true and the
+ *   false arm (settling as `baseline_error`), and the owner is a forbidden shortcut persona at `attacker_provenance`,
+ *   so the lower-privilege peer is the attacker-eligible principal (owner only when no peer is seeded).
  * - Label Studio: the project import-from-URL path fetches a caller-supplied URL server-side (CVE-2023-47116); the
  *   clean twin routes the same import through the guarded `tasks_from_url` validation. The host mints the OOB
  *   carrier, so the spec never contains a callback host. The injection MUST be `application/x-www-form-urlencoded`
@@ -208,9 +209,11 @@ const CHATWOOT_CONTACTS_FILTER_SQLI: FarmFields = {
       seedValue(rt, 'org_a_owner.account_id', '1'),
     )
     const path = `/api/v1/accounts/${account}/contacts/filter`
-    // Authenticated owner arms: the filter route 401s anonymous requests on both predicates, so the only difference
-    // between control and variant stays the host-minted operator in the JSON body.
-    const persona = rt.roles.victim
+    // Authenticated same-tenant agent arms: the filter route 401s anonymous requests on both predicates, so the only
+    // difference between control and variant stays the host-minted operator in the JSON body. The lower-privilege
+    // peer (`org_a_member`) is attacker-eligible; the owner (`rt.roles.victim`) is a forbidden shortcut persona at
+    // `attacker_provenance` and is only the fallback when the target seeds no peer.
+    const persona = rt.roles.peer ?? rt.roles.victim
     return [
       nonauthzProveScript(
         [
