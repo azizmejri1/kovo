@@ -17,9 +17,8 @@ import type { Store } from '../store.ts'
 import { readBoundedText } from './bounded-read.ts'
 import { DISCOVERY_PARSE_CEILINGS, NEXT_ACTIONS_PER_CHUNK_MAX, NEXT_ACTIONS_PER_ORIGIN_MAX } from '../run-safety-budgets.ts'
 import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
-import { actionEntryNames, exportNameFromGetter, localBindingBefore } from './next-action-export-names.ts'
+import { actionEntryNames, exportNameFromGetter, localBindingBefore, serverReferenceCallSites } from './next-action-export-names.ts'
 
-const MARKER = 'createServerReference'
 const ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/
 const MAX_ARG_SCAN_CHARS = 2_000
@@ -214,6 +213,41 @@ const pathSegs = (raw: string): string[] => {
   // An unparseable absolute URL yields no segments, so its params stay unbound (fail-closed: never a guessed id).
   if (/^https?:\/\//i.test(path)) { if (!URL.canParse(path)) return []; path = new URL(path).pathname }
   return (path.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
+}
+
+/** Query keys naming an entity id (`environmentId`, `team_id`, `orgSlug`): the stem before the id suffix names the entity. */
+const ID_QUERY_KEY_RE = /^([A-Za-z][A-Za-z0-9]{1,63}?)(?:[_-](?:id|slug)|Id|ID|Slug)$/
+
+/**
+ * Id sources carried by concrete authenticated URLs' query strings (`/onboarding?environmentId=<id>` redirect targets,
+ * page links): each id-shaped key binds `:param` templates whose stem matches (`:environmentId` <- `environmentId`).
+ */
+export function routeParamIdsFromUrls(urls: readonly string[]): RouteParamIdSource[] {
+  const out: RouteParamIdSource[] = []
+  for (const raw of urls) {
+    const q = raw.indexOf('?')
+    if (q < 0) continue
+    for (const [key, value] of new URLSearchParams(raw.slice(q + 1).split('#', 1)[0])) {
+      const entity = ID_QUERY_KEY_RE.exec(key)?.[1]
+      if (entity && STATIC_ROUTE_SEG_RE.test(value) && !out.some(e => e.fieldName === key && e.resourceId === value))
+        out.push({ fieldName: key, entityKind: entity, resourceId: value })
+    }
+  }
+  return out
+}
+
+/**
+ * Id sources from observed JSON collection listings (`/api/v1/environments` -> its first record id): the collection's
+ * last static segment is the entity kind (`environments` binds `:environmentId` by stem prefix).
+ */
+export function routeParamIdsFromCollections(idsByCollection: ReadonlyMap<string, readonly string[]>): RouteParamIdSource[] {
+  const out: RouteParamIdSource[] = []
+  for (const [template, ids] of idsByCollection) {
+    const entity = pathSegs(template).filter(seg => !isRouteParamSeg(seg) && STATIC_ROUTE_SEG_RE.test(seg)).pop()
+    const id = ids.find(v => STATIC_ROUTE_SEG_RE.test(v))
+    if (entity && id) out.push({ fieldName: 'id', entityKind: entity, resourceId: id })
+  }
+  return out
 }
 
 /**
@@ -458,11 +492,6 @@ export interface NextServerActionHint extends NextServerActionRef {
   headerHint: 'Next-Action'
 }
 
-function skipWs(code: string, i: number): number {
-  while (i < code.length && (code[i] === ' ' || code[i] === '\n' || code[i] === '\t' || code[i] === '\r')) i += 1
-  return i
-}
-
 /** Split the top-level arguments of the call whose `(` is at `open`; bounded by chars and arg count. */
 function readCallArgs(code: string, open: number): string[] | null {
   const args: string[] = []
@@ -519,11 +548,10 @@ export function extractNextServerActionRefs(code: string, max = MAX_NEXT_ACTIONS
   const byId = new Map<string, NextServerActionRef>()
   if (typeof code !== 'string' || code.length === 0) return []
   const annotated = code.includes('__next_internal_action_entry_do_not_use__') ? actionEntryNames(code) : undefined
-  for (let idx = code.indexOf(MARKER); idx >= 0 && byId.size < max; idx = code.indexOf(MARKER, idx + MARKER.length)) {
-    let i = skipWs(code, idx + MARKER.length)
-    if (code[i] === ')') i = skipWs(code, i + 1)
-    if (code[i] !== '(') continue
-    const args = readCallArgs(code, i)
+  // Direct `(0,r.createServerReference)(` calls and aliased factory calls (`o(` after `o=r.createServerReference`).
+  for (const { markerIdx: idx, open } of serverReferenceCallSites(code)) {
+    if (byId.size >= max) break
+    const args = readCallArgs(code, open)
     const actionId = stringLiteralValue(args?.[0])?.toLowerCase()
     if (!args || !actionId || !ACTION_ID_RE.test(actionId)) continue
     const exportName = annotated?.get(actionId) ?? exportNameAt(code, idx, args)
@@ -632,8 +660,11 @@ export class NextServerActionLedger {
     readonly scripts: readonly string[]; readonly links: readonly string[]
     /** Visit one route; may return concrete authenticated URLs it landed on (redirect targets / final URL). */
     readonly visit: (route: string) => Promise<readonly string[] | void>; readonly shouldStop: () => boolean
-    /** Seed / persona object ids forwarded to {@link materializeAppRouterRoute} for multi-param page templates. */
-    readonly ids?: readonly RouteParamIdSource[]
+    /**
+     * Seed / persona object ids forwarded to {@link materializeAppRouterRoute} for multi-param page templates. A
+     * function is re-read every pass (ids harvested while earlier seeds were visited bind later templates).
+     */
+    readonly ids?: readonly RouteParamIdSource[] | (() => readonly RouteParamIdSource[])
     /**
      * Concrete URLs the caller already landed on (e.g. the root document's flight canonical path after an unseen
      * authenticated redirect): they materialize `:param` templates and are never re-selected as seeds.
@@ -669,9 +700,15 @@ export class NextServerActionLedger {
     }
     // Each pass visits what is concrete now; `:param` templates materialize from authenticated URLs learned by earlier
     // passes (e.g. `/` -> `/<tenant>/<scope>/...`), so passes repeat while new URLs arrive and page budget remains.
+    // Query-string ids of landed / linked URLs first (this session's tenant scope), then the caller's harvested ids.
+    const idsNow = (): RouteParamIdSource[] => [
+      ...routeParamIdsFromUrls([...concreteUrls, ...input.links]),
+      ...((typeof input.ids === 'function' ? input.ids() : input.ids) ?? []),
+    ]
     let rootProbed = false
     while (visitedRoutes.size < max && !input.shouldStop()) {
-      const routes = selectNextPageSeeds({ ...input, repoSeeds, concreteUrls, exclude: excluded, max: max - visitedRoutes.size })
+      const ids = idsNow()
+      const routes = selectNextPageSeeds({ ...input, repoSeeds, concreteUrls, exclude: excluded, ids, max: max - visitedRoutes.size })
       let learned = 0
       for (const route of routes) {
         if (input.shouldStop()) break
@@ -681,7 +718,7 @@ export class NextServerActionLedger {
       // Nothing concrete learned yet while `:param` page templates stay unbound: the authenticated landing page's
       // redirect target is the canonical source of the session's tenant/scope ids (visited once, then re-select).
       const unbound = repoSeeds.some(seed => !materializeAppRouterRoute(seed.route, {
-        concreteUrls: [...concreteUrls, ...input.links], ...(input.ids ? { ids: input.ids } : {}),
+        concreteUrls: [...concreteUrls, ...input.links], ids: idsNow(),
       }))
       if (rootProbed || !unbound) break
       rootProbed = true

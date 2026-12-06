@@ -2,9 +2,11 @@
  * V10 General Next.js App Router Server Action Discovery & Body/Secondary-FK Hydration (`layer: v9`).
  * Zero app-specific heuristics, zero dev-only deps, static regexes only.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { extname, join, relative, sep } from 'node:path'
+import { existsSync } from 'node:fs'
+import { extname, sep } from 'node:path'
 import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
+import { extractServerActionDeclarations } from '../discovery/route-ir/index.ts'
+import { walkRouteIRFiles } from '../discovery/route-ir/walker.ts'
 import type { PersonaObjectEntry } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
@@ -26,11 +28,9 @@ export interface HydratedServerActionBody {
   readonly body: string; readonly secondaryFkField?: string; readonly victimEntityKind?: string; readonly victimFkId?: string
 }
 
-const MAX_REPO_FILES_SCAN = 2_500, MAX_SERVER_FILE_BYTES = 131_072
 const JS_IDENT_RE = /^[A-Za-z_$][\w$]{0,127}$/
 const USE_SERVER_DIRECTIVE_RE = /^\s*(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n|\s)*["']use server["']/
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs'])
-const SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'coverage', 'out', '.turbo', 'tests', '__tests__', 'benchmarks'])
 const EXPORT_FN_RE = /export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>{]*>)?\s*\(/g
 const EXPORT_ARROW_RE = /export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?\(/g
 const EXPORT_CONST_HEAD_RE = /export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*([A-Za-z_$][\w$]*)/g
@@ -234,24 +234,20 @@ function parseServerActionShapesFromSource(src: string, relFile: string): Server
   return out
 }
 
-/** Scan `"use server"` TS/JS files in `repoDir` to extract exported Server Action parameter shapes. */
+/**
+ * Exported Server Action parameter shapes of `repoDir`: a thin adapter over the single authoritative route-IR inputs —
+ * the route-IR walker's source set (gitignore-aware, budgeted, symlinks never followed) and its syntax-only AST
+ * `'use server'` declarations. The shape parser only describes actions the AST declared (no second repo walk).
+ */
 export function extractServerActionParamShapesFromRepo(repoDir: string): ServerActionParamShape[] {
   if (!repoDir || !existsSync(repoDir)) return []
-  const shapes: ServerActionParamShape[] = []; let scanned = 0
-  const walk = (dir: string): void => {
-    if (scanned >= MAX_REPO_FILES_SCAN) return
-    let entries; try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
-    entries.sort((a, b) => a.name.localeCompare(b.name))
-    for (const e of entries) {
-      if (scanned >= MAX_REPO_FILES_SCAN || e.isSymbolicLink()) continue
-      const full = join(dir, e.name)
-      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(full); continue }
-      if (!e.isFile() || !SOURCE_EXTS.has(extname(e.name).toLowerCase()) || e.name.endsWith('.d.ts')) continue
-      scanned += 1
-      try { const st = statSync(full); if (st.size === 0 || st.size > MAX_SERVER_FILE_BYTES) continue; const text = readFileSync(full, 'utf8'); if (text.includes('use server')) shapes.push(...parseServerActionShapesFromSource(text, relative(repoDir, full).split(sep).join('/'))) } catch { /* unreadable */ }
-    }
+  const shapes: ServerActionParamShape[] = []
+  for (const f of walkRouteIRFiles(repoDir).files) {
+    if (!SOURCE_EXTS.has(extname(f.path).toLowerCase()) || !f.content.includes('use server')) continue
+    const declared = new Set(extractServerActionDeclarations(f.path, f.content).map(d => d.name))
+    if (declared.size > 0) shapes.push(...parseServerActionShapesFromSource(f.content, f.path).filter(sh => declared.has(sh.actionName)))
   }
-  walk(repoDir); return shapes
+  return shapes
 }
 
 function pickEntryForField(fieldName: string, entries: readonly PersonaObjectEntry[]): PersonaObjectEntry | undefined {

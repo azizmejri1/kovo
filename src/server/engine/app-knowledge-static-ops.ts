@@ -63,6 +63,33 @@ function pageMatches(template: string, live: string): boolean {
   )
 }
 
+/**
+ * Route-module closure fallback: a live action left unpaired by export name (minified / unrecovered name) that is the
+ * ONLY unpaired live action on its concrete page, where exactly ONE still-unpaired static `'use server'` export is
+ * bound to a template matching that page, pairs with it (a 1:1 page-scoped bijection; any ambiguity leaves both
+ * unpaired). The site root is skipped: it also holds the route IR's unbound-action fallback records.
+ */
+function routeClosurePairs(
+  actions: readonly RuntimeServerAction[],
+  bySource: Array<StaticActionSource | undefined>,
+  all: readonly StaticActionSource[],
+  paired: Set<StaticActionSource>,
+): void {
+  const unpairedByPage = new Map<string, number[]>()
+  actions.forEach((action, i) => {
+    const page = (action.pageRoute ?? action.pagePath)?.split(/[?#]/, 1)[0]
+    if (bySource[i] || !page || pageSegs(page).length === 0) return
+    unpairedByPage.set(page, [...(unpairedByPage.get(page) ?? []), i])
+  })
+  for (const [page, idxs] of unpairedByPage) {
+    if (idxs.length !== 1) continue
+    const candidates = all.filter(s => !paired.has(s) && s.pages.some(p => pageMatches(p, page)))
+    if (candidates.length !== 1) continue
+    bySource[idxs[0]!] = candidates[0]!
+    paired.add(candidates[0]!)
+  }
+}
+
 /** Source-only `server_action` index entry fields (a static export no harvested live `Next-Action` id paired with). */
 export interface SourceOnlyActionDraft {
   readonly id: string
@@ -74,8 +101,9 @@ export interface SourceOnlyActionDraft {
 }
 
 /**
- * Pair every live action with the static `'use server'` export of the same name (`file:line`), and return the static
- * exports no live id paired with as source-only entries (first bound page + the count of further pages).
+ * Pair every live action with the static `'use server'` export of the same name (`file:line`) — else, when its page
+ * leaves exactly one unpaired action on each side, through {@link routeClosurePairs} — and return the static exports
+ * no live id paired with as source-only entries (first bound page + the count of further pages).
  */
 export function pairStaticServerActions(
   actions: readonly RuntimeServerAction[],
@@ -89,13 +117,18 @@ export function pairStaticServerActions(
 } {
   const sources = staticActionSources(records)
   const paired = new Set<StaticActionSource>()
-  const live = actions.map(action => {
+  const bySource = actions.map(action => {
     const source = pickStaticActionSource(
       sources,
       action.exportName,
       action.pageRoute ?? action.pagePath,
     )
     if (source) paired.add(source)
+    return source
+  })
+  routeClosurePairs(actions, bySource, [...sources.values()].flat(), paired)
+  const live = actions.map((action, i) => {
+    const source = bySource[i]
     return source ? { action, source } : { action }
   })
   const sourceOnly = [...sources.values()]
