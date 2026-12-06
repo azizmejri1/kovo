@@ -296,6 +296,12 @@ describe('live egress stamps the wall clock OOB custody binds to (no hand-stampe
       assert.ok(Number.isSafeInteger(f.endedAt), 'live egress stamps a safe-integer endedAt')
       assert.ok(f.startedAt! <= f.endedAt!)
     }
+    // Watch the control at least as long as the whole probe exchange took (>= its callback latency), as a real
+    // collector does; otherwise CI timer jitter on the probe trips oob_control_window_too_short first.
+    const pf = factLog.getExchange(probe.exchangeId)!
+    const cf = factLog.getExchange(control.exchangeId)!
+    const watchUntil = cf.startedAt! + (pf.endedAt! - pf.startedAt!) + 1
+    while (Date.now() < watchUntil) await new Promise(r => setTimeout(r, watchUntil - Date.now()))
     return verifyNonAuthzFinding({
       oracle: 'ssrf',
       factLog,
