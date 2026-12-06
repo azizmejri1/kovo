@@ -21,8 +21,17 @@ import {
   type PolicyModel,
 } from '../../discovery/audit/policy-model-extractor.ts'
 import type { NextServerActionBinding } from '../../discovery/audit/policy-schema-premises.ts'
+import {
+  READ_OPERATION_KEY_RE as READ_OPERATION_RE,
+  routerSiblingPremiseEligible,
+  type SiblingProbeShape,
+} from '../../discovery/audit/sibling-premise-eligibility.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
-import { replayedProbeOperationKey } from '../../verify/compiler/probe-operation-key.ts'
+import { decodeFact } from '../../verify/inline/choreograph-primitives.ts'
+import {
+  attackerProbeOf,
+  replayedProbeOperationKey,
+} from '../../verify/compiler/probe-operation-key.ts'
 import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
 import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
 import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
@@ -57,11 +66,8 @@ const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
  * verdict too (as for omitted refs), while an explicit non-RBAC oracle (`idor`, `tenancy_canary`) never falls back.
  */
 const RBAC_FALLBACK_ORACLES: ReadonlySet<string> = new Set([RBAC_ORACLE, 'bfla'])
-/**
- * Read operations take the cited-ref fallback only when the cited handler is not weaker than its sibling (it carries its own
- * guard): `resolveVerifiedRolePremise` never binds a sibling inference on a read, only the operation's OWN premise.
- */
-const READ_OPERATION_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
+// Read operations take the cited-ref fallback only when the cited handler is not weaker than its sibling (it carries its
+// own guard) or a cited sibling guard can never bind: `resolveVerifiedRolePremise` binds only the OWN premise on a read.
 // kovo-cap: physical:policy models memoized per repo root (one white-box repo per run; bounded heap)
 const MAX_CACHED_MODELS = 4
 const modelCache = new Map<string, PolicyModel>()
@@ -135,6 +141,20 @@ export function autoResolvedRolePremises(
   return { premises: [...built, ...host].map(p => ({ ...p, operationKey })), kind: verified.kind }
 }
 
+/** Replay view the premise resolver reads (the attacker persona is the router sibling guard's non-self actor subject). */
+type PremiseReplay = Pick<WitnessReplaySuccess, 'operationKey' | 'rounds'> &
+  Partial<Pick<WitnessReplaySuccess, 'attackerPersona'>>
+
+/** Decoded template + concrete wire path of every round's replayed attacker probe (rounds without one are skipped). */
+function replayedProbeShapes(replay: PremiseReplay): SiblingProbeShape[] {
+  return replay.rounds.flatMap(round => {
+    const probe = attackerProbeOf(round)
+    return probe
+      ? [{ pathTemplate: decodeFact(probe).key.pathTemplate, concretePath: probe.pathAndQuery }]
+      : []
+  })
+}
+
 /**
  * Host role premises for one replayed operation (attested refs, else auto-resolved for RBAC verdicts), keyed on the
  * operation the replayed attacker probe decodes to on the wire (`#gql:<kind>:<field>` on any GraphQL mount path).
@@ -142,7 +162,7 @@ export function autoResolvedRolePremises(
 export function resolveHostRolePremises(
   args: { readonly handlerRef?: string; readonly siblingRef?: string },
   deps: VerifyFindingPremiseDeps,
-  replay: Pick<WitnessReplaySuccess, 'operationKey' | 'rounds'>,
+  replay: PremiseReplay,
   oracle: string | undefined,
 ): { premises: readonly IntraTenantRolePremise[]; routerSiblingGuard?: RouterSiblingGuard } {
   const operationKey = replayedProbeOperationKey(replay)
@@ -172,14 +192,25 @@ export function resolveHostRolePremises(
   // C21: an attested same-file / router-directory admin sibling guard binds per round as a `tenant_resource_admin`
   // lattice premise (the kernel re-validates rank, non-self subject and router prefix on every replayed probe).
   const p = res.attested ? res.premise : null
+  // A sibling guard the kernel can never accept on these probes (read, sub-admin role, short / self subject) must not
+  // shadow the operation's own verified premise: it binds nothing and the cited refs fall back like a failed citation.
+  const sibling = p?.kind === 'whitebox_guard' && p.scope === 'sibling' ? p : null
+  const siblingBindable =
+    sibling !== null &&
+    routerSiblingPremiseEligible({
+      operationKey,
+      requiredRole: sibling.requiredRole,
+      actorSubject: replay.attackerPersona,
+      probes: replayedProbeShapes(replay),
+    })
   const routerSiblingGuard: RouterSiblingGuard | undefined =
-    p?.kind === 'whitebox_guard' && p.scope === 'sibling'
+    sibling && siblingBindable
       ? {
-          file: p.file,
-          line: p.line,
-          symbol: p.symbol,
-          guardPattern: p.guardPattern,
-          requiredRole: p.requiredRole,
+          file: sibling.file,
+          line: sibling.line,
+          symbol: sibling.symbol,
+          guardPattern: sibling.guardPattern,
+          requiredRole: sibling.requiredRole,
         }
       : undefined
   deps.emit?.({
@@ -195,6 +226,7 @@ export function resolveHostRolePremises(
     !routerSiblingGuard &&
     (oracle === undefined || RBAC_FALLBACK_ORACLES.has(oracle)) &&
     (!READ_OPERATION_RE.test(operationKey) ||
+      (sibling !== null && !siblingBindable) ||
       (!res.attested && res.reason === 'handler_not_weaker'))
   )
     return autoResolve() // cited refs bound nothing: the operation's own verified premise (kernel re-validates it)

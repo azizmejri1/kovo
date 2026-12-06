@@ -30,6 +30,10 @@ import {
   type PolicyModel,
 } from './policy-model-extractor.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
+import {
+  READ_OPERATION_KEY_RE as READ_KEY_RE,
+  slotResolvedRouteKey,
+} from './sibling-premise-eligibility.ts'
 
 /** Structural mirror of the kernel `IntraTenantRolePremise` members this attestation can emit. */
 export type AttestedRolePremise =
@@ -153,8 +157,6 @@ const sameOperation = (hint: string, key: string): boolean =>
   sameTrpcProcedure(hint, key) ||
   (nextActionId(hint) !== undefined && nextActionId(hint) === nextActionId(key))
 const floorOf = (roles: readonly string[]): string | undefined => rankRoles(privRoles(roles)).at(-1)
-/** Read operations never bind a sibling inference (speculative on a read), mirroring the kernel premise builder. */
-const READ_KEY_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
 
 /**
  * A `sibling_handler_premise` (the probed handler omits the guard its siblings enforce) counts only when the model
@@ -186,9 +188,12 @@ const GQL_GROUP_MIN = 2
 /** Resource stem of a resolver file (`workspace-member.resolver.ts` -> `workspacemember`). */
 const fileStem = (file: string): string =>
   (basename(file).split('.')[0] ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
-/** Model view the GraphQL resolver sibling fallback reads (weak-guard leads are optional: absent => fail closed). */
+/**
+ * Model view the premise lookup reads: weak-guard leads are optional (absent => the GraphQL resolver sibling fallback
+ * fails closed); rule / lead route hints join the premise hints as the extracted route table for slot matching.
+ */
 type PremiseModel = Pick<PolicyModel, 'rolePremises'> &
-  Partial<Pick<PolicyModel, 'guardLevelLeads'>>
+  Partial<Pick<PolicyModel, 'guardLevelLeads' | 'rules' | 'missingGuardLeads'>>
 interface GqlResolverSiblings {
   readonly lead: GuardLevelLead
   readonly opId: string
@@ -281,12 +286,28 @@ function gqlSiblingPremise(model: PremiseModel, key: string): VerifiedRolePremis
   }
 }
 
+/**
+ * Concrete REST key bound onto the extracted route table: a non-digit concrete segment (slug / channel) is never folded
+ * to `:id` on the wire key, so it binds the unique most specific `:param` template; any exact route always wins.
+ */
+function routeTableKey(model: PremiseModel, key: string): string {
+  const routes = [
+    ...model.rolePremises.map(p => p.operationHint),
+    ...[
+      ...(model.rules ?? []),
+      ...(model.guardLevelLeads ?? []),
+      ...(model.missingGuardLeads ?? []),
+    ].flatMap(r => (r.routeHint ? [r.routeHint] : [])),
+  ].map(canonicalRoleOperationKey)
+  return slotResolvedRouteKey(key, new Set(routes), r => sameOperation(r, key))
+}
+
 function resolvePremise(
   model: PremiseModel,
   operationKey: string,
   withSiblings: boolean,
 ): VerifiedRolePremise | undefined {
-  const key = canonicalRoleOperationKey(operationKey)
+  const key = routeTableKey(model, canonicalRoleOperationKey(operationKey))
   const hits = model.rolePremises.filter(
     p =>
       sameOperation(p.operationHint, key) &&
