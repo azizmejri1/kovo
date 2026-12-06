@@ -344,6 +344,24 @@ function callArgs(text: string, open: number): string[] {
   return close > open ? splitTop(text.slice(open + 1, close), ',').filter(Boolean) : []
 }
 
+/**
+ * Arguments of a predicate call, with ONE object-literal argument (`fn({ userId, setting: flag })`) read as its property
+ * values (shorthand `userId` -> `userId`, `key: value` -> `value`), so a named-options helper is judged like its positional
+ * twin. A spread / computed / method property (`{ ...ctx }`) hides what is passed: `undefined` (never a privilege check).
+ */
+function objectArgValues(args: readonly string[]): readonly string[] | undefined {
+  const only = args.length === 1 ? unwrap(args[0]!) : ''
+  if (!only.startsWith(BLOCK_OPEN) || matchBrace(only, 0) !== only.length - 1) return args
+  const values: string[] = []
+  for (const prop of splitTop(only.slice(1, -1), ',').filter(Boolean)) {
+    if (/^[\w$]+$/.test(prop)) { values.push(prop); continue }
+    const kv = /^([\w$]+|"")\s*:\s*([\s\S]+)$/.exec(prop)
+    if (!kv) return undefined
+    values.push(unwrap(kv[2]!))
+  }
+  return values
+}
+
 /** Privilege shape of one identity-bearing check segment (strings already stripped); see the section notes. */
 function isPrivilegeCheck(seg: string): boolean {
   if ([...seg.matchAll(COMPARE_RHS_RE)].some(m => isStaticOperand(m[1]!))) return true
@@ -352,7 +370,8 @@ function isPrivilegeCheck(seg: string): boolean {
   if ([...seg.matchAll(STATIC_SET_RECEIVER_RE)].some(m => isStaticOperand(m[1]!))) return true
   if ([...seg.matchAll(IN_OPERAND_RE)].some(m => isStaticOperand(m[1]!))) return true
   for (const m of seg.matchAll(PREDICATE_CALL_RE)) {
-    const args = callArgs(seg, m.index + m[0].length - 1)
+    const args = objectArgValues(callArgs(seg, m.index + m[0].length - 1))
+    if (!args) continue
     // A bound privilege argument, or the principal read off the request / context (`fn(request.user)`); a lone local
     // credential (`isValid(token)`) or a no-arg probe (`req.isAuthenticated()`) is authentication only.
     if (args.length >= 2 || args.some(a => isStaticOperand(a) || (MEMBER_CHAIN_RE.test(a) && hasIdentitySignal(a)))) return true

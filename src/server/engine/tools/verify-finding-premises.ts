@@ -3,10 +3,11 @@
  *   - C17-E7 on-demand AST sibling-guard attestation when the investigator cites `handlerRef` + `siblingRef`
  *     (adds ONLY kernel-bindable premises, re-keyed to the replayed probe; an attested router-directory admin sibling
  *     guard binds per round; a GraphQL resolver sibling group binds its `scope: 'target'` guard);
- *   - C25 auto-resolution when both refs are omitted: the ONE authoritative `resolveVerifiedRolePremise` lookup over the
- *     run repo's extracted policy model, bound to the replayed probe's operation key and converted through the shared
- *     `buildHostRolePremisesFromPolicy` (a guard whose evidence does not name the role binds nothing; an attested
- *     sibling-handler premise binds only the mutation-scoped premises that builder derives from it).
+ *   - C25 auto-resolution when both refs are omitted, or when cited refs bind nothing on an explicit RBAC oracle for a
+ *     non-read operation with no premise yet (no router sibling guard either): the ONE authoritative
+ *     `resolveVerifiedRolePremise` lookup over the run repo's extracted policy model, bound to the replayed probe's
+ *     operation key and converted through the shared `buildHostRolePremisesFromPolicy` (a guard whose evidence does not
+ *     name the role binds nothing; an attested sibling-handler premise binds only the mutation-scoped premises it derives).
  * The kernel still runs with `attestedPremiseOnly: true` (no role-defining inference) and re-validates every premise.
  */
 import {
@@ -50,6 +51,10 @@ export interface VerifyFindingPremiseDeps {
 }
 
 const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
+/** Explicit RBAC oracles whose failed sibling citation falls back to the operation's own verified premise (never `idor`). */
+const RBAC_FALLBACK_ORACLES: ReadonlySet<string> = new Set([RBAC_ORACLE, 'bfla'])
+/** Read operations never take the cited-ref fallback (a privileged premise binds mutations / privileged ops only). */
+const READ_OPERATION_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
 // kovo-cap: physical:policy models memoized per repo root (one white-box repo per run; bounded heap)
 const MAX_CACHED_MODELS = 4
 const modelCache = new Map<string, PolicyModel>()
@@ -138,10 +143,11 @@ export function resolveHostRolePremises(
   const handlerRef = args.handlerRef?.trim(),
     siblingRef = args.siblingRef?.trim()
   if (!deps.repoRoot) return { premises: base }
-  if (!handlerRef || !siblingRef) {
-    const rbac = oracle === undefined || oracle === RBAC_ORACLE
-    if (!rbac || base.some(p => p.operationKey === operationKey)) return { premises: base }
-    const auto = autoResolvedRolePremises(deps.repoRoot, operationKey, deps.runtimeServerActions)
+  const repoRoot = deps.repoRoot
+  /** C25 lookup of the replayed operation's verified role premise (skipped when a premise already binds it). */
+  const autoResolve = (): { premises: readonly IntraTenantRolePremise[] } => {
+    if (base.some(p => p.operationKey === operationKey)) return { premises: base }
+    const auto = autoResolvedRolePremises(repoRoot, operationKey, deps.runtimeServerActions)
     deps.emit?.({
       type: 'swarm.verify_finding.host_premises_resolved',
       resolved: auto.kind !== null,
@@ -150,6 +156,8 @@ export function resolveHostRolePremises(
     })
     return { premises: [...base, ...auto.premises] }
   }
+  if (!handlerRef || !siblingRef)
+    return oracle === undefined || oracle === RBAC_ORACLE ? autoResolve() : { premises: base }
   const res = attestSiblingRolePremise(deps.repoRoot, handlerRef, siblingRef, { operationKey })
   // C21: an attested same-file / router-directory admin sibling guard binds per round as a `tenant_resource_admin`
   // lattice premise (the kernel re-validates rank, non-self subject and router prefix on every replayed probe).
@@ -173,5 +181,11 @@ export function resolveHostRolePremises(
   })
   if (res.attested && res.kernelBindable)
     base.push({ ...res.premise, operationKey } as IntraTenantRolePremise)
+  else if (
+    !routerSiblingGuard &&
+    RBAC_FALLBACK_ORACLES.has(oracle ?? '') &&
+    !READ_OPERATION_RE.test(operationKey)
+  )
+    return autoResolve() // cited refs bound nothing: the operation's own verified premise (kernel re-validates it)
   return { premises: base, ...(routerSiblingGuard ? { routerSiblingGuard } : {}) }
 }

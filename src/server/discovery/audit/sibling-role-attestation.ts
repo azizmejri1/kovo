@@ -312,7 +312,11 @@ export function attestSiblingRolePremise(
   const is = (ref: string, sym: string, hint?: string): boolean =>
     sym.toLowerCase() === ref.trim().toLowerCase() ||
     hint === ref.trim() ||
-    sameTrpcProcedure(hint, ref)
+    sameTrpcProcedure(hint, ref) ||
+    // A GraphQL op binds on its opId whatever transport mount it was cited on (`/metadata#gql:..` vs `/graphql#gql:..`).
+    (hint !== undefined &&
+      ref.includes('#gql:') &&
+      sameOperation(hint, canonicalRoleOperationKey(ref.trim())))
   const lead = model.missingGuardLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
   const handlerRules = model.rules.filter(r => is(handlerRef, r.enclosingSymbol, r.routeHint))
   const levelLead = model.guardLevelLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
