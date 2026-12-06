@@ -207,6 +207,7 @@ export function buildSessionStaticSurface(
         count: sinkReport.hypotheses.length,
         byKind: { ...sinkReport.byKind },
         entrypoints: sinkReport.entrypoints,
+        templateEntrypoints: sinkReport.templateEntrypoints,
         unresolvedEntrypoints: sinkReport.unresolvedEntrypoints,
         truncated: sinkReport.truncated,
         slicesDropped: sinkReport.slicesDropped,

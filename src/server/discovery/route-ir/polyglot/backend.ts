@@ -34,7 +34,10 @@ export interface PolyglotParserBackend {
 }
 
 /** Polyglot fact contract shared by the extractors and the cross-file linker in `../index.ts`. */
-export type PolyFramework = Extract<RouteIRFramework, 'fastapi' | 'django' | 'flask' | 'gin' | 'chi' | 'echo' | 'net-http' | 'spring' | 'rails' | 'laravel' | 'axum' | 'actix'>
+export type PolyFramework = Extract<
+  RouteIRFramework,
+  'fastapi' | 'django' | 'flask' | 'gin' | 'chi' | 'echo' | 'net-http' | 'spring' | 'jaxrs' | 'rails' | 'laravel' | 'axum' | 'actix'
+>
 /** Cross-file reference: `module` is a dotted / `::` / slash path hint matched against the declaring file path. */
 export interface PolyRef { readonly name: string; readonly module?: string; readonly member?: string }
 export interface PolyUnit {
@@ -57,7 +60,11 @@ export interface PolyMount {
 }
 export interface PolyScopedGuard { readonly guard: string; readonly only?: readonly string[]; readonly except?: readonly string[]; readonly skip?: boolean }
 /** Controller / view / handler symbol whose guards apply to every route bound to it (inherited through `parents`). */
-export interface PolyHandler { readonly name: string; readonly parents: readonly string[]; readonly guards: readonly PolyScopedGuard[] }
+export interface PolyHandler {
+  readonly name: string; readonly parents: readonly string[]; readonly guards: readonly PolyScopedGuard[]
+  /** Member (action method) -> 1-based declaration line. */
+  readonly members?: Readonly<Record<string, number>>
+}
 export interface PolyFileFacts { readonly units: PolyUnit[]; readonly routes: PolyRoute[]; readonly mounts: PolyMount[]; readonly handlers: PolyHandler[]; readonly rootRefs: PolyRef[] }
 export type PolyExtractor = (file: string, stream: TokenStream) => PolyFileFacts
 export const emptyFacts = (): PolyFileFacts => ({ units: [], routes: [], mounts: [], handlers: [], rootRefs: [] })

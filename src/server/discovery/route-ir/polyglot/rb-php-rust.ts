@@ -178,7 +178,12 @@ function rubyControllers(s: TokenStream, blocks: ReadonlyMap<number, number>, fa
     if (t.kind !== 'id' || t.text !== 'class' || end === undefined) return
     let j = i + 1, name = '', parent = ''
     for (; j < end && !s.toks[j]!.first && !isP(s, j, '<'); j++) if (isId(s, j)) name = s.toks[j]!.text
-    if (isP(s, j, '<')) for (j++; j < end && !s.toks[j]!.first; j++) if (isId(s, j)) parent = s.toks[j]!.text
+    // The superclass keeps its constant path (`Api::V1::BaseController`) so the linker can disambiguate same-named bases.
+    if (isP(s, j, '<')) {
+      for (j++; j < end && !s.toks[j]!.first; j++) {
+        if (isId(s, j)) parent = parent && isP(s, j - 1, '::') ? `${parent}::${s.toks[j]!.text}` : s.toks[j]!.text
+      }
+    }
     const guards: PolyScopedGuard[] = []
     for (let k = j; k < end; k++) {
       if (!isId(s, k) || !s.toks[k]!.first || !RUBY_BEFORE_HOOKS.has(s.toks[k]!.text)) continue
@@ -188,7 +193,11 @@ function rubyControllers(s: TokenStream, blocks: ReadonlyMap<number, number>, fa
         guards.push({ guard: g, ...(list('only') ? { only: list('only') } : {}), ...(list('except') ? { except: list('except') } : {}), ...(s.toks[k]!.text.startsWith('skip_') ? { skip: true } : {}) })
       }
     }
-    if (name) facts.handlers.push({ name, parents: parent ? [parent] : [], guards })
+    const members: Record<string, number> = {}
+    for (let k = j; k < end; k++) {
+      if (isId(s, k, 'def') && s.toks[k]!.first && isId(s, k + 1) && !isP(s, k + 2, '.')) members[s.toks[k + 1]!.text] ??= s.toks[k]!.line
+    }
+    if (name) facts.handlers.push({ name, parents: parent ? [parent] : [], guards, members })
   })
 }
 

@@ -211,6 +211,12 @@ function anchorValue(
     return n.initializer && { value: n.initializer, name: n.name.getText(sf) }
   if (ts.isShorthandPropertyAssignment(n)) return { value: n.name, name: n.name.text }
   if (ts.isExpressionStatement(n) || ts.isExportAssignment(n)) return { value: n.expression }
+  // A construction-chain link (`new Hono()\n  .post(path, h)`) anchors on its member name: the registration call.
+  const link = n.parent
+  if (ts.isIdentifier(n) && ts.isPropertyAccessExpression(link) && link.name === n) {
+    const call = link.parent
+    if (ts.isCallExpression(call) && call.expression === link) return { value: call }
+  }
   return ts.isCallExpression(n) ? { value: n } : undefined
 }
 
@@ -228,4 +234,28 @@ export function resolveEntryHandler(g: cg.SinkCallGraph, rel: string, line: numb
       ? hit.node.name.getText(hit.node.getSourceFile())
       : 'handler'
   return { kind: 'handler', file: hit.file, node: hit.node, name: at.name ?? own }
+}
+
+/**
+ * Guard-chain labels of a route registration's data-binding middleware (`validator('json', Schema)`: a literal target
+ * plus a schema reference shapes the request, it never establishes identity). Labels match the route IR's own
+ * (`callee` text without whitespace); a non-registration anchor (exported handler, decorator) yields none.
+ */
+export function dataBindingLabels(
+  g: cg.SinkCallGraph,
+  rel: string,
+  line: number,
+): ReadonlySet<string> {
+  const sf = g.sourceFile(rel)
+  const at = sf && anchorValue(sf, line)
+  const call = at && strip(at.value)
+  const out = new Set<string>()
+  if (!sf || !call || !ts.isCallExpression(call)) return out
+  for (const a of call.arguments.slice(1, -1).map(strip)) {
+    if (!ts.isCallExpression(a)) continue
+    const literal = a.arguments.some(x => ts.isStringLiteralLike(strip(x)))
+    const schema = a.arguments.some(x => refText(x, sf) !== undefined)
+    if (literal && schema) out.add(a.expression.getText(sf).replace(/\s+/g, ''))
+  }
+  return out
 }

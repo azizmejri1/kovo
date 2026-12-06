@@ -11,6 +11,9 @@
  *   4. `outbound_ssrf_sink` (caller URL reaching an HTTP client without an allowlist / pinning guard)
  *   5. `step_up_factor_omission` (MFA disable / account deletion without a TOTP / re-auth check)
  *   6. `unverified_identity_merge` (auth / invite handler linking a user by email, no verified check)
+ *   7. `missing_authentication` (CWE-306: a mutating route with no identity evidence; see {@link authFamily})
+ *   8. `dynamic_sql_query` / `template_expression_eval` (polyglot handlers + template documents, see
+ *      `sink-polyglot-families.ts`)
  * Every suppression is PARAMETER-BOUND: a check only dominates a sink when it consumes the same
  * caller value (or an object fetched by it). Hypotheses are kernel leads, never findings.
  */
@@ -20,7 +23,8 @@ import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
-import { buildSinkEntryIndex, resolveEntryHandler } from './sink-entry-index.ts'
+import { buildSinkEntryIndex, dataBindingLabels, resolveEntryHandler } from './sink-entry-index.ts'
+import * as pf from './sink-polyglot-families.ts'
 
 export type SinkFamily =
   | 'orm_tenant_scope'
@@ -29,6 +33,9 @@ export type SinkFamily =
   | 'outbound_ssrf'
   | 'step_up_factor'
   | 'identity_merge'
+  | 'authentication'
+  | 'query_injection'
+  | 'expression_eval'
 export type SinkHypothesisKind =
   | 'unscoped_orm_access'
   | 'secondary_fk_binding'
@@ -37,12 +44,15 @@ export type SinkHypothesisKind =
   | 'outbound_ssrf_sink'
   | 'step_up_factor_omission'
   | 'unverified_identity_merge'
+  | 'missing_authentication'
+  | pf.PolyglotSinkKind
 export type SinkEntrypointKind =
   | 'http'
   | 'server_action'
   | 'trpc'
   | 'graphql'
   | 'polyglot_controller'
+  | 'template'
 
 export interface CompiledSinkHypothesis {
   readonly id: string
@@ -78,6 +88,8 @@ export interface CompileSinkHypothesesInput {
 export interface CompiledSinkReport {
   readonly hypotheses: readonly CompiledSinkHypothesis[]
   readonly entrypoints: number
+  /** Template documents (Velocity / FreeMarker / JSP / wiki pages) whose request reads bound >= 1 hypothesis. */
+  readonly templateEntrypoints: number
   readonly unresolvedEntrypoints: number
   /** Route-IR records whose value is pure data (generated client type maps), not a handler (never unresolved). */
   readonly nonHandlerRecords: number
@@ -98,15 +110,16 @@ const KIND_META: Readonly<Record<SinkHypothesisKind, readonly [SinkFamily, strin
   outbound_ssrf_sink: ['outbound_ssrf', 'oob-custody'],
   step_up_factor_omission: ['step_up_factor', 'protocol-state'],
   unverified_identity_merge: ['identity_merge', 'identity-binding'],
+  missing_authentication: ['authentication', 'missing_authentication'],
+  dynamic_sql_query: ['query_injection', 'sqli_boolean'],
+  template_expression_eval: ['expression_eval', 'compute_expr'],
 }
 const PK_OPS = new Set(
   'findUnique findUniqueOrThrow findFirst findFirstOrThrow update upsert delete findOne findOneBy'
     .split(' ')
-    .concat('findOneOrFail findOneByOrFail softDelete remove'.split(' ')),
+    .concat('findOneOrFail findOneByOrFail softDelete remove deleteMany updateMany'.split(' ')),
 )
 const WRITE_OPS = new Set('create createMany update updateMany upsert save insert'.split(' '))
-/** Line-based polyglot (no TS AST) membership grammar; every JS/TS path uses the structural {@link gateCall}. */
-const POLY_MEMBER = 'member access belong assert ensure verify check authoriz can'.split(' ')
 const OUTBOUND = new Set(
   'fetch axios axios.get axios.post axios.put axios.patch axios.request got got.get got.post'
     .split(' ')
@@ -116,20 +129,6 @@ const OUTBOUND = new Set(
       ),
     ),
 )
-const URL_GUARD = 'allowlist allowedhost allowedorigin isallowed validateurl safeurl isprivate ssrf'
-  .split(' ')
-  .concat('assertpublic hostallow whitelist pinned'.split(' '))
-/** Matched against CALLEE names only (a `totpSecret: null` data key is the sink, never the check). */
-const STEP_UP_CALL = 'totp otp authenticator verifytwofactor verify2fa verifycode reauthenticat'
-  .split(' ')
-  .concat(
-    'verifypassword comparepassword checkpassword bcryptcompare argon2verify stepup webauthn'.split(
-      ' ',
-    ),
-  )
-const FACTOR_KEYS = 'twofactorenabled mfaenabled totpenabled otpenabled twofactorsecret totpsecret'
-  .split(' ')
-  .concat('mfasecret otpsecret'.split(' '))
 const FACTOR_CALLS = 'disable2fa disabletwofactor disablemfa removemfa disabletotp removetwofactor'
   .split(' ')
   .concat('deleteuser deleteaccount'.split(' '))
@@ -138,16 +137,6 @@ const IDENTITY_CTX = 'auth sso oauth callback invite signin login link saml oidc
   ' ',
 )
 const LINK_MODELS = 'account identity membership member oauthaccount provider'.split(' ')
-const POLY_OUTBOUND = 'requests.get( requests.post( httpx.get( httpx.post( urlopen( http.Get('
-  .split(' ')
-  .concat(
-    'http.Post( http.NewRequest( Net::HTTP.get( HTTParty.get( Faraday.get( getForObject( URI.open('.split(
-      ' ',
-    ),
-  )
-const POLY_REQUEST = 'request.args request.GET request.json request.data request.form params['
-  .split(' ')
-  .concat('r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'.split(' '))
 const EQ_OPS = new Set([
   ts.SyntaxKind.EqualsEqualsEqualsToken,
   ts.SyntaxKind.ExclamationEqualsEqualsToken,
@@ -156,8 +145,7 @@ const EQ_OPS = new Set([
 ])
 // kovo-cap: render:per-hypothesis code slice (lines before / total lines / chars per line) and summary chars in the briefing
 const RENDER = { before: 6, lines: 30, lineChars: 200, summaryChars: 240 } as const
-const norm = (s: string): string => s.toLowerCase().replace(/[_.-]/g, '')
-const has = (text: string, toks: readonly string[]): boolean => toks.some(t => text.includes(t))
+const { norm, has, URL_GUARD, STEP_UP_CALL, FACTOR_KEYS, isTenantHeader } = pf
 /** A structural deny gate (`cg.denyGateShape`) that is not itself an ORM data operation (`repo.update(id, data)`). */
 const gateCall = (c: ts.CallExpression, op: string): cg.DenyGateCall | undefined =>
   PK_OPS.has(op) || WRITE_OPS.has(op) ? undefined : cg.denyGateShape(c)
@@ -374,16 +362,6 @@ function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
   }
 }
 
-const isTenantHeader = (name: string, extra: ReadonlySet<string>): boolean => {
-  const n = name.toLowerCase()
-  const stems = n
-    .slice(2)
-    .split('-')
-    .filter(s => s !== 'id' && s !== 'key')
-  const tenant = stems.some(s => dao.TENANT_STEMS.has(s) && s !== 'user')
-  return extra.has(n) || (n.startsWith('x-') && stems.length > 0 && stems.length <= 2 && tenant)
-}
-
 function headerFamily(e: Entry, g: cg.SinkCallGraph, extra: ReadonlySet<string>, emit: Emit): void {
   const sites = sitesOf(e, g)
   const membership = (names: ReadonlySet<string>): boolean =>
@@ -524,9 +502,13 @@ const roleLits = (ns: readonly ts.Node[]): cg.GuardEvidence[] =>
  * Entry tier evidence (structural): IR guard chain (a route-level gate), guard-call shapes + their role literals, and
  * role literals compared / membership-tested in the handler and 1st hop. Second-factor callees reuse {@link STEP_UP_CALL}.
  */
-function entryTier(e: Entry, g: cg.SinkCallGraph): cg.PrivilegeTier {
-  const ev = cg.guardChainEvidence(e.rec.guardChain)
-  if (e.rec.guardChain.some(n => has(norm(n), STEP_UP_CALL))) ev.push({ kind: 'step_up' })
+function entryTier(
+  e: Entry,
+  g: cg.SinkCallGraph,
+  chain: readonly string[] = e.rec.guardChain,
+): cg.PrivilegeTier {
+  const ev = cg.guardChainEvidence(chain)
+  if (chain.some(n => has(norm(n), STEP_UP_CALL))) ev.push({ kind: 'step_up' })
   for (const s of sitesOf(e, g)) {
     if (s.r.depth > 1 || !gateCall(s.c, s.op)) continue
     if (has(norm(s.callee), STEP_UP_CALL)) ev.push({ kind: 'step_up' })
@@ -585,51 +567,49 @@ function roleTierFamily(entries: readonly Entry[], mk: (e: Entry) => Emit): void
   }
 }
 
-/** Lexical single-hop pass over a polyglot controller body (outbound SSRF, tenant header, step-up). */
-function polyglotEntry(e: Entry, text: string, extra: ReadonlySet<string>, emit: Emit): void {
-  const lines = text.split('\n')
-  const start = e.rec.line - 1
-  const at = { file: e.rec.sourceFile, depth: 0 }
-  const indent = (l: string): number => l.length - l.trimStart().length
-  const opener = /^\s*(?:def |func |public |private |@|class |end\b|})/
-  // The body ends at the next declaration opener at or above the handler's indentation (else EOF).
-  let end = lines.length
-  for (let i = start + 2; i < end; i += 1) {
-    if (
-      lines[i]!.trim() &&
-      indent(lines[i]!) <= indent(lines[start] ?? '') &&
-      opener.test(lines[i]!)
-    )
-      end = i
+/** Frameworks whose whole middleware chain (app / mount / route `use`) is visible in the route IR. */
+const VISIBLE_CHAIN: ReadonlySet<string> = new Set(['express', 'fastify', 'hono'])
+/** Polyglot frameworks declaring routes in a table apart from the handler (`routes.rb`, `routes/web.php`, `urls.py`). */
+const ROUTE_TABLE: ReadonlySet<string> = new Set(['rails', 'laravel', 'django'])
+const MUTATING = (method: string): boolean =>
+  !'GET HEAD OPTIONS QUERY SUBSCRIPTION'.split(' ').includes(method.toUpperCase())
+
+/**
+ * `missing_authentication` (CWE-306) over mutating REST entrypoints with NO identity evidence: no route / mount guard
+ * label beyond data-binding validators, and no deny gate in the handler or its first hop (tier `public`). Where the
+ * middleware chain is fully visible (a proven Express / Fastify / Hono record) that alone binds; where a global layer can be invisible
+ * (Next.js middleware, Nest global guards, polyglot filter chains / base controllers) it binds only when at least half
+ * of the same framework's sibling mutations DO carry identity evidence (sibling divergence).
+ */
+function authFamily(entries: readonly Entry[], g: cg.SinkCallGraph, mk: (e: Entry) => Emit): void {
+  const unauth = new Map<Entry, boolean>()
+  for (const e of entries) {
+    if (!e.mutation || (e.kind !== 'http' && e.kind !== 'polyglot_controller')) continue
+    if (e.kind === 'polyglot_controller') {
+      // A route-table verb whose controller action never resolved has an unknown guard lineage: no evidence either way.
+      if (!e.rec.handler && ROUTE_TABLE.has(e.rec.framework)) continue
+      unauth.set(e, e.rec.guardChain.length === 0)
+      continue
+    }
+    const data = dataBindingLabels(g, e.rec.sourceFile, e.rec.line)
+    const labels = e.rec.guardChain.filter(l => !data.has(l))
+    const tier = labels.length === e.rec.guardChain.length ? e.tier : entryTier(e, g, labels)
+    unauth.set(e, tier === 'public')
   }
-  const body = lines.slice(start, end)
-  const lower = norm(body.join('\n'))
-  const assigned = /^\s*(?:var\s+|let\s+|final\s+)?([A-Za-z_]\w*)\s*:?=/
-  const reqVars = new Set(
-    body.filter(l => has(l, POLY_REQUEST)).map(l => assigned.exec(l)?.[1] ?? ''),
-  )
-  body.forEach((l, k) => {
-    const sink = POLY_OUTBOUND.find(s => l.includes(s))
-    const arg = sink ? l.slice(l.indexOf(sink) + sink.length) : ''
-    const bound = dao.identifiersIn(arg.split(')')[0] ?? '').filter(id => reqVars.has(id))
-    if (sink && !has(lower, URL_GUARD) && (bound.length || has(arg, POLY_REQUEST))) {
-      const why = `${sink.slice(0, -1)} in ${e.name} fetches a caller-supplied URL without a host allowlist`
-      emit('outbound_ssrf_sink', at, start + k + 1, bound.length ? bound : ['request'], why)
-    }
-    for (const m of l.matchAll(/["']([Xx]-[A-Za-z-]+)["']/g)) {
-      const v = assigned.exec(l)?.[1]
-      const h = m[1]!.toLowerCase()
-      if (!isTenantHeader(h, extra) || !/header/i.test(l)) continue
-      if (v && body.slice(k + 1).some(x => x.includes(v) && has(norm(x), POLY_MEMBER))) continue
-      const why = `${e.name} reads tenant-context header ${h} without a membership predicate`
-      emit('unchecked_tenant_header', at, start + k + 1, [h], why)
-    }
-  })
-  const checks = body.filter(l => l.includes('(') && !has(norm(l), FACTOR_KEYS)).map(norm)
-  if (!has(lower, FACTOR_KEYS) || !/false|nil|none|null/i.test(lower)) return
-  if (checks.some(l => has(l, STEP_UP_CALL))) return
-  const why = `${e.name} disables a second factor without a step-up (TOTP / re-auth) check`
-  emit('step_up_factor_omission', at, e.rec.line, [], why)
+  for (const [e, open] of unauth) {
+    if (!open) continue
+    const sibs = [...unauth].filter(([s]) => s !== e && s.rec.framework === e.rec.framework)
+    const guarded = sibs.filter(([, o]) => !o).length
+    // Only a proven record (every path piece and mount edge bound in the AST) shows its WHOLE chain.
+    const visible = VISIBLE_CHAIN.has(e.rec.framework) && e.rec.provenance === 'proven'
+    if (!visible && (guarded === 0 || guarded * 2 < sibs.length)) continue
+    const why = visible
+      ? `${e.rec.method} ${e.name} mutates state with no authentication middleware or identity check`
+      : `${e.rec.method} ${e.name} carries no identity guard while ${guarded}/${sibs.length} sibling mutation(s) do`
+    const at = e.rec.handler ?? { file: e.rec.sourceFile, line: e.rec.line }
+    const names = e.inputKeys.length ? e.inputKeys : e.rec.paramSlots.map(p => p.name)
+    mk(e)('missing_authentication', { file: at.file, depth: 0 }, at.line, names, why)
+  }
 }
 
 /** SDL root fields with no IR record bind to a same-named resolver member (AST, see {@link cg.resolverMemberLine}). */
@@ -689,7 +669,11 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   let unresolved = 0,
     nonHandler = 0
   const mk =
-    (entry: Entry): Emit =>
+    (
+      entry: Pick<Entry, 'kind' | 'operationKey'> & {
+        readonly rec: Pick<RouteGuardIRRecord, 'sourceFile' | 'line'>
+      },
+    ): Emit =>
     (kind, at, line, unbound, summary) => {
       const key = `${kind}|${at.file}|${line}|${entry.rec.sourceFile}|${entry.rec.line}`
       if (out.has(key)) return
@@ -741,14 +725,13 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       rec,
       kind: poly ? ('polyglot_controller' as const) : rec.protocol,
       operationKey: bound ? `${page}#next-action:${bound.actionId.toLowerCase()}` : rec.opKey,
-      mutation: !'GET HEAD OPTIONS QUERY SUBSCRIPTION'
-        .split(' ')
-        .includes(rec.method.toUpperCase()),
+      mutation: MUTATING(rec.method),
       tier: 'public' as cg.PrivilegeTier,
     }
     if (poly) {
       const e: Entry = { ...base, name: rec.pathTemplate, inputKeys: [], reached: [] }
-      polyglotEntry(e, g.files.get(rec.sourceFile) ?? '', extra, mk(e))
+      if (pf.polyglotEntry(rec, e.name, g.files, extra, mk(e))) entries.push(e)
+      else unresolved += 1
       continue
     }
     const fn = resolveEntryHandler(g, rec.sourceFile, rec.line)
@@ -777,17 +760,34 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     stepUpFamily(e, g, emit)
     identityFamily(e, g, emit)
   }
-  roleTierFamily(entries, mk)
+  roleTierFamily(
+    entries.filter(e => e.kind !== 'polyglot_controller'),
+    mk,
+  )
+  authFamily(entries, g, mk)
+  const templates = pf.compileTemplateSites(input)
+  const templateDocs = new Set<string>()
+  for (const t of templates.sites) {
+    templateDocs.add(t.file)
+    const ref = {
+      rec: { sourceFile: t.file, line: t.entryLine },
+      kind: 'template' as const,
+      operationKey: `template:${t.file}`,
+    }
+    mk(ref)(t.kind, { file: t.file, depth: 0 }, t.line, t.unbound, t.why)
+  }
   const order = (a: CompiledSinkHypothesis, b: CompiledSinkHypothesis): number =>
     a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || (a.kind < b.kind ? -1 : 1)
   const hypotheses = [...out.values()].sort(order)
   const byKind: Partial<Record<SinkHypothesisKind, number>> = {}
   for (const h of hypotheses) byKind[h.kind] = (byKind[h.kind] ?? 0) + 1
   const reachFanoutTruncated = g.fanoutTruncatedEntries()
-  const truncated = index.truncated || slicesDropped > 0 || reachFanoutTruncated > 0
+  const truncated =
+    index.truncated || templates.truncated || slicesDropped > 0 || reachFanoutTruncated > 0
   return {
     hypotheses,
     entrypoints: entries.length,
+    templateEntrypoints: templateDocs.size,
     unresolvedEntrypoints: unresolved,
     nonHandlerRecords: nonHandler,
     byKind,

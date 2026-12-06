@@ -603,7 +603,10 @@ export function orderRepoWalkEntries(names: readonly string[]): string[] {
 }
 
 /** Bounded, symlink-free, secret-free repo-root source walk shared by every adapter (one read per file). */
-export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObligationScanBudgets): RepoSourceIndex {
+/** `exts` selects another source family over the same walk (skip dirs, test / secret files, budgets). */
+export function buildRepoSourceIndex(
+  repoRoot: string, budgets: DataAccessObligationScanBudgets, exts: ReadonlySet<string> = SOURCE_EXTS,
+): RepoSourceIndex {
   let root: string
   try { root = realpathSync(repoRoot) } catch { return { files: [], truncated: false, bytesRead: 0 } }
   const files: RepoSourceFile[] = []
@@ -620,7 +623,7 @@ export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObliga
       if (!st || st.isSymbolicLink()) continue
       if (st.isDirectory()) { if (depth < budgets.maxDepth && !WALK_SKIP_DIRS.has(name)) visit(childAbs, childRel, depth + 1); continue }
       const ext = extOf(name)
-      if (!st.isFile() || !SOURCE_EXTS.has(ext) || isTestFile(name) || isSecretWorkspacePath(childRel)) continue
+      if (!st.isFile() || !exts.has(ext) || isTestFile(name) || isSecretWorkspacePath(childRel)) continue
       if (st.size > budgets.maxFileBytes) continue
       let text: string
       try { text = readFileSync(childAbs, 'utf8') } catch { continue }
