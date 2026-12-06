@@ -44,6 +44,8 @@ import type { GridPrincipal } from './proxy-grid.ts'
 
 export type { AutorizeAnomalyDossier }
 
+const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
 export interface ConfirmAutorizeAnomaliesDeps {
   readonly anomalies: readonly AutorizeAnomaly[]
   readonly vault: CapturedWireVaultPort
@@ -260,6 +262,12 @@ async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<Autorize
   const probe = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs)
   const anon = probe ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs) : null
   if (!probe || !anon) return null
+  // Scope custody evidence to this anomaly's baseline window (plus mutations), mirroring
+  // `matrix-sweep-confirm.ts`: an earlier anomaly's probe echoing this victim id must not veto it.
+  const anchorSeq = victimList.ex.seq ?? 0
+  const scopedTranscript = rec.transcript.filter(
+    e => (e.seq ?? 0) >= anchorSeq || MUTATION_METHODS.has(e.method.toUpperCase()),
+  )
   return {
     outcome: evaluateMatrixTenancyCorroboration({
       kind: 'tenancy_canary',
@@ -272,7 +280,7 @@ async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<Autorize
         attackerBaselineExchange: attackerList.ex,
         probeExchange: probe.ex,
         anonExchanges: [anon.ex],
-        transcript: [...rec.transcript],
+        transcript: scopedTranscript,
       },
     }),
   }
@@ -444,7 +452,7 @@ async function attemptIntraTenantRbac(
         privilegedControlExchange: priv.ex,
         ...(before ? { beforeReadExchange: before.ex } : {}),
         ...(after ? { afterReadExchange: after.ex } : {}),
-        ...(mutReq ? { readbackMarker: marker } : {}),
+        ...(mutReq ? { readbackMarker: marker, readbackField: mutReq.field } : {}),
         anonExchanges: [anon.ex],
         transcript: [...rec.transcript],
         targetTenant: attackerActor.tenant,
