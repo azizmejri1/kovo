@@ -104,11 +104,21 @@ export const defaultGitOps = {
     Number(git(repo, ['rev-list', '--count', `${base}..${br}`]) ?? -1),
 }
 
-/** Runs merge-batch asynchronously (signals stay responsive) and parses its `--json` summary. */
-export function defaultExecMergeBatch({ repo, branches }) {
+/**
+ * merge-batch argv. `--base` is always forwarded so the sweeper's `already in <base>` check and the
+ * actual merge target never split-brain (merge-batch would otherwise fall back to `main`).
+ */
+export function mergeBatchArgv({ branches, base }) {
   const args = [join(SCRIPT_DIR, 'merge-batch.mjs'), ...branches, '--remote-gate', 'auto', '--json']
+  if (base) args.push('--base', base)
+  return args
+}
+
+/** Runs merge-batch asynchronously (signals stay responsive) and parses its `--json` summary. */
+export function defaultExecMergeBatch({ repo, branches, base, spawnFn = spawn }) {
+  const args = mergeBatchArgv({ branches, base })
   return new Promise(done => {
-    const child = spawn(process.execPath, args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawnFn(process.execPath, args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] })
     const out = []
     let err = ''
     child.stdout.on('data', d => out.push(d))

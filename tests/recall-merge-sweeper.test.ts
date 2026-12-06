@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -339,5 +340,54 @@ describe('recall-merge-sweeper', () => {
     assert.throws(() => sw.parseArgs(['once', '--bogus']), /unknown/i)
     const o = sw.parseArgs(['run', '--interval-sec', '5', '--max-batch', '20', '--stop-when-idle'])
     assert.deepEqual([o.cmd, o.intervalSec, o.maxBatch, o.stopWhenIdle], ['run', 5, 8, true])
+  })
+  test('sweepOnce --base reaches the spawned merge-batch argv (never silently falls back to main)', async t => {
+    const env = setup(t, [ready('a')])
+    const spawned: string[][] = []
+    // Fake child: records argv and emits a merge-batch `--json` summary; no real process or merge.
+    const spawnFn = (_bin: string, args: string[]) => {
+      spawned.push(args)
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      })
+      const at = args.indexOf('--base')
+      const summary = {
+        baseSha: 'tip',
+        results: [{ branch: 'agents/a', status: 'MERGED', sha: 'tip' }],
+      }
+      setImmediate(() => {
+        child.stdout.emit(
+          'data',
+          Buffer.from(`${JSON.stringify({ ...summary, base: args[at + 1] })}\n`),
+        )
+        child.emit('close', 0)
+      })
+      return child
+    }
+    const seenBases: unknown[] = []
+    const s = await sw.sweepOnce({
+      queue: env.queue,
+      stateDir: env.stateDir,
+      repo: env.dir,
+      base: 'release/test',
+      gitOps: fakeGit(),
+      execMergeBatch: (a: Call & { base?: string }) => {
+        seenBases.push(a.base)
+        return sw.defaultExecMergeBatch({ ...a, spawnFn })
+      },
+    })
+    assert.equal(s.action, 'SWEPT')
+    assert.deepEqual(seenBases, ['release/test'])
+    assert.equal(spawned.length, 1)
+    const argv = spawned[0]
+    const at = argv.indexOf('--base')
+    assert.ok(at > 0, 'merge-batch argv carries --base')
+    assert.deepEqual(argv.slice(at, at + 2), ['--base', 'release/test'])
+    assert.equal(argv.filter(x => x === '--base').length, 1)
+    assert.deepEqual(
+      sw.mergeBatchArgv({ branches: ['agents/a'], base: 'release/test' }).slice(-2),
+      ['--base', 'release/test'],
+    )
   })
 })
