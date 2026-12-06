@@ -139,7 +139,12 @@ interface FindingSinkDeps {
   /** Live run metrics the counter writes through to (`getMetrics()` / worker outcome text). */
   readonly metrics?: { confirmedPersisted: number }
   /** C19 W1: every confirmed operation suppresses the run's review leads on it (`RunSession` escrow). */
-  readonly onConfirmedOperation?: (origin: string, method: string, path: string) => void
+  readonly onConfirmedOperation?: (
+    origin: string,
+    method: string,
+    path: string,
+    opId?: string,
+  ) => void
 }
 
 export interface FindingSink {
@@ -286,7 +291,11 @@ interface FindingAttribution extends Pick<Finding, 'fingerprintHash' | 'codeLoca
 function resolveFindingAttribution(
   deps: Pick<FindingSinkDeps, 'storage' | 'run' | 'secrets'>,
   outcome: ConfirmedOutcome,
-): { readonly attribution: FindingAttribution; readonly operationKey: string } {
+): {
+  readonly attribution: FindingAttribution
+  readonly operationKey: string
+  readonly opId: string
+} {
   const resolved = resolveFindingEndpoint(deps.storage, deps.run, outcome)
   const opId = confirmedOpIdOf(outcome)
   // Multiplexed transports (one `/graphql`, one page receiving several Server Actions) key on the opId so distinct
@@ -318,7 +327,7 @@ function resolveFindingAttribution(
     fingerprintHash,
     ...(codeLocations.length > 0 ? { codeLocations } : {}),
   }
-  return { attribution, operationKey }
+  return { attribution, operationKey, opId }
 }
 
 /** Build the run-bound sink every confirmer persists through (one per live seam / `--no-llm` sweep). */
@@ -348,7 +357,7 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
     ) {
       return { findingId, created: false }
     }
-    const { attribution, operationKey } = resolveFindingAttribution(deps, outcome)
+    const { attribution, operationKey, opId } = resolveFindingAttribution(deps, outcome)
     const artifact = storage.addArtifact(
       run,
       assignment,
@@ -407,8 +416,9 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
       route: `${outcome.method.toUpperCase()} ${outcome.path.split('?')[0]}`,
       exchangeIds: [...(finding.exchangeIds ?? [])],
     })
+    // BH16-04: the repository matches the minted key and its canonical lead form (`:id` params, `#<opId>` kept).
     storage.supersedeVerificationLeadByOperation(run.id, outcome.origin, operationKey, persistedId)
-    deps.onConfirmedOperation?.(outcome.origin, outcome.method, outcome.path)
+    deps.onConfirmedOperation?.(outcome.origin, outcome.method, outcome.path, opId || undefined)
     const ref = { findingId: persistedId, created: persistedId === findingId }
     count(ref)
     return ref
