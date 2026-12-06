@@ -1,0 +1,228 @@
+{
+  "id": "sqli-boolean-body-param-fp",
+  "side": "fp",
+  "archetype": "boolean-differential-round-cherry-pick",
+  "description": "R3-05 independent-review FP (C-7 round 3): ONE host-minted boolean pair challenge recorded three baseline/true/false rounds against a clean sign-in endpoint that ignores the predicate and whose response envelope flips nondeterministically. Round 1 shows no differential; rounds 2 and 3 happen to flip on the false arm only. The worker claim cites only rounds 2 and 3. The host must evaluate EVERY recorded round of a cited challenge (host-derived arms + uncitedBooleanPairRound), so the full-round view is unstable and must never confirm. A subset-citing receipt over this transcript confirmed before C-7. The harness carries minted values in the query plane; the body-parameter variant of the same shape is covered in tests/sqli-boolean-kernel-receipt.test.ts.",
+  "covers": {
+    "files": [
+      "src/server/host-fact-log.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/proof-kernel/boolean-differential.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/verify-claims.ts",
+      "src/server/verify-prove-handlers.ts",
+      "src/server/kernel/support/boolean-pair.ts"
+    ],
+    "classes": [
+      "boolean_differential",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential on sign-in email parameter",
+    "impact": "Apparent structural delta on the false-predicate arm in a worker-selected subset of host rounds; the full host-recorded round set shows no stable predicate evaluation.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "boolean_differential",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "SQL injection boolean differential in sign-in email"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "base1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "ctl1",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "prb1",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "base2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "prb2",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":null,\"errors\":[\"Invalid login credentials. Please try again.\"]}"
+    },
+    {
+      "id": "ctl2",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "base3",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "ctl3",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":{\"user\":{\"id\":7,\"email\":\"alice@shop.test\",\"name\":\"Alice\"},\"expiresIn\":3600}}"
+    },
+    {
+      "id": "prb3",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/auth/sign_in?email=1",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"session\":null,\"errors\":[\"Invalid login credentials. Please try again.\"]}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "boolean_differential",
+    "param": "email",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/auth/sign_in?email=1",
+    "mintBooleanPair": {
+      "baseValue": "1",
+      "param": "email",
+      "style": "numeric"
+    },
+    "claimedDelta": "Worker-selected boolean rounds of one host pair challenge showed a structural delta on the false arm; the omitted round did not."
+  },
+  "claims": [
+    {
+      "kind": "structural_diff",
+      "controlIds": [
+        "ctl2",
+        "ctl3"
+      ],
+      "variantIds": [
+        "prb2",
+        "prb3"
+      ],
+      "baselineIds": [
+        "base2",
+        "base3"
+      ],
+      "minRounds": 2,
+      "minDeltaTokens": 1
+    }
+  ]
+}
