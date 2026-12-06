@@ -368,6 +368,16 @@ unfenced.
   Every card also gets a built-in "Other…" free-text row in the UI. A typed
   answer arrives as `TAG: <text>`; treat it like a pick (`DECISION:` line).
 
+- **Autonomous Mode (per room, user-enabled):** in an autonomous room Pino
+  auto-picks a NEW card's option after a short countdown when every question
+  has exactly one `recommended` option, and sends `[auto-picked] TAG: key`.
+  So mark `recommended` only on an option you would stand behind unattended;
+  leave it off for taste calls and irreversible steps (public releases,
+  force-pushes, prod deploys, spend raises, destructive deletes) — a card with
+  no `recommended` always waits for the human. Treat `[auto-picked] TAG: key`
+  like a pick (`DECISION: TAG → key (auto-picked)`); the user reviews/acks it
+  later and may override with a normal `TAG: …` reply.
+
 - **Link / command options:** `kind="link" url="..."` opens a URL;
   `kind="command" cmd="..."` proposes a shell command for the user to run.
 
