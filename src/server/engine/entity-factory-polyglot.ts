@@ -29,13 +29,16 @@ const FORM_PLACEHOLDER = 'kovo'
 const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
 const codec = new BidirectionalSlotCodec()
 
-/** A learned by-id read: encoded wire request + the codec slot path carrying the entity id. */
+/**
+ * A learned readback: encoded wire request + the codec slot path carrying the entity id (`null` = collection readback
+ * replayed verbatim; it attests only when its listing carries both the freshly minted id and the canary).
+ */
 export interface ReadbackWire {
   readonly method: string
   readonly path: string
   readonly headers?: Readonly<Record<string, string>>
   readonly body?: string
-  readonly idSlot: string
+  readonly idSlot: string | null
   readonly numericId: boolean
 }
 export interface ReadbackRequest {
@@ -93,9 +96,56 @@ function frameTree(f: CapturedWireFrame): SlotTree {
   })
 }
 
+/** Last literal (non-parameter) path segment of a route template (`/api/v1/client/:id/items` -> `items`). */
+function trailingLiteralSegment(pathTemplate: string): string | undefined {
+  return pathTemplate
+    .split('/')
+    .filter(s => s && !s.startsWith(':') && !s.startsWith('{'))
+    .at(-1)
+}
+
+/** Same-kind read for a create: identical entity kind, or (non-multiplexed routes) the same trailing collection segment. */
+function sameKindRead(
+  create: CapturedWireFrame,
+  r: CapturedWireFrame,
+  entityKind: string,
+): boolean {
+  if (frameEntityKind(r) === entityKind) return true
+  if (create.operationKey.includes('#') || r.operationKey.includes('#')) return false
+  const seg = trailingLiteralSegment(create.pathTemplate)
+  return seg !== undefined && seg === trailingLiteralSegment(r.pathTemplate)
+}
+
+/** Replay-eligible read frame: successful same-origin non-mutation frame with an untruncated response body. */
+function readableFrame(create: CapturedWireFrame, r: CapturedWireFrame): boolean {
+  if (r === create || r.isMutation || r.origin !== create.origin || !ok2xx(r.status)) return false
+  return !(
+    r.pathTruncated ||
+    r.requestBodyTruncated ||
+    r.responseBodyTruncated ||
+    !r.rawResponseBody
+  )
+}
+
+function wireOf(tree: SlotTree, idSlot: string | null, numericId: boolean): ReadbackWire {
+  const wire = codec.encode(tree)
+  return {
+    method: wire.method,
+    path: wire.path,
+    ...(Object.keys(wire.headers).length > 0 ? { headers: wire.headers } : {}),
+    ...(wire.body !== undefined ? { body: wire.body } : {}),
+    idSlot,
+    numericId,
+  }
+}
+
 /**
- * By-id readback for a create frame: the first successful same-origin, same-kind non-mutation frame whose request
- * carries a vault-classified entity id (path segment, query JSON, GraphQL variable / inline arg) echoed by its response.
+ * Readback for a create frame:
+ *   1. By-id: first successful same-origin, same-kind non-mutation frame carrying a vault-classified entity id echoed
+ *      by its response.
+ *   2. Collection (non-echoing creates with no by-id read): first such frame whose response lists a minted id from the
+ *      create (absent from the create's request). Kind matching also accepts a non-multiplexed read sharing the create's
+ *      trailing collection segment when wrapper words shift inferred path kinds; the minted id binds the listing.
  */
 export function learnReadbackWire(
   create: CapturedWireFrame,
@@ -103,32 +153,37 @@ export function learnReadbackWire(
   entityKind: string,
 ): ReadbackWire | null {
   for (const r of frames) {
-    if (r === create || r.isMutation || r.origin !== create.origin || !ok2xx(r.status)) continue
-    if (r.pathTruncated || r.requestBodyTruncated || r.responseBodyTruncated || !r.rawResponseBody)
-      continue
-    if (frameEntityKind(r) !== entityKind) continue
+    if (!readableFrame(create, r) || frameEntityKind(r) !== entityKind) continue
     const ids = new Set(r.entityIds)
     const tree = frameTree(r)
     const leaf = tree.leaves.find(l => {
       const v = l.mutable ? scalarText(l) : undefined
       return v !== undefined && ids.has(v) && r.rawResponseBody!.includes(v)
     })
-    if (!leaf) continue
-    const wire = codec.encode(tree)
-    return {
-      method: wire.method,
-      path: wire.path,
-      ...(Object.keys(wire.headers).length > 0 ? { headers: wire.headers } : {}),
-      ...(wire.body !== undefined ? { body: wire.body } : {}),
-      idSlot: leaf.path,
-      numericId: typeof leaf.value === 'number',
-    }
+    if (leaf) return wireOf(tree, leaf.path, typeof leaf.value === 'number')
   }
-  return null
+  const sent = `${create.pathAndQuery}\n${create.rawRequestBody ?? ''}`
+  const minted = create.entityIds.filter(id => !sent.includes(id))
+  if (minted.length === 0) return null
+  const listing = frames.find(
+    r =>
+      readableFrame(create, r) &&
+      sameKindRead(create, r, entityKind) &&
+      minted.some(id => r.rawResponseBody!.includes(id)),
+  )
+  return listing ? wireOf(frameTree(listing), null, false) : null
 }
 
-/** Encode a learned readback with `entityId` patched into its id slot (framing preserved by the codec). */
+/** Encode a learned readback with `entityId` patched into its id slot (framing preserved; collection reads verbatim). */
 export function readbackRequest(rb: ReadbackWire, entityId: string): ReadbackRequest {
+  if (rb.idSlot === null) {
+    return {
+      method: rb.method,
+      path: rb.path,
+      ...(rb.headers ? { headers: rb.headers } : {}),
+      ...(rb.body !== undefined ? { body: rb.body } : {}),
+    }
+  }
   const tree = codec.decode({
     method: rb.method,
     path: rb.path,

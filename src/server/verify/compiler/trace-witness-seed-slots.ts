@@ -21,9 +21,10 @@ import type { HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import { TENANCY_CANARY_RE } from '../inline/choreograph-primitives.ts'
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
-import { extractFlightAwareJsonLeaves } from './trace-witness-modes.ts'
+import { extractFlightAwareJsonLeaves, parseJsonOrFlight } from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
 
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
@@ -46,6 +47,7 @@ const NUMERAL_RE = /^[-+]?\d+(?:[.,]\d+)*$/
 const LITERAL_RE = /^(?:true|false|null|undefined|nan)$/i
 const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}\S*)?$/
 const GRAPHQL_NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/
+const ALNUM_RE = /[A-Za-z0-9]/
 const GRAPHQL_FORMATS: ReadonlySet<string> = new Set(['graphql-json', 'graphql-raw'])
 /** Structured envelopes whose raw body text carries key syntax (`"surveyId"`) the attacker never authored as a value. */
 const STRUCTURED_FORMATS: ReadonlySet<string> = new Set([
@@ -210,10 +212,215 @@ function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
   return ranked[0] ?? null
 }
 
+/** Values carried by the patchable slots of `steps` (path segments, query, body, attested headers). */
+export function carriedValues(steps: readonly TraceStep[]): Set<string> {
+  const out = new Set<string>()
+  for (const s of steps)
+    for (const l of s.tpl.tree.leaves)
+      if (isPatchableLeaf(l) && l.value !== null && l.value !== undefined) out.add(String(l.value))
+  return out
+}
+
+/** Whole-token check so short numeric ids (`16`) never match inside longer alphanumeric runs (`v16`, `160`). */
+export function hasToken(text: string, v: string): boolean {
+  for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + 1)) {
+    const before = text[i - 1] ?? ''
+    const after = text[i + v.length] ?? ''
+    if (!ALNUM_RE.test(before) && !ALNUM_RE.test(after)) return true
+  }
+  return false
+}
+
+/** Response entity IDs minted by `step`: id-keyed JSON/Flight leaves absent from `step`'s own request (fails closed on truncation). */
+export function mintedEntityIdsOf(step: TraceStep, maxLeaves = 4096): string[] {
+  const walk = extractFlightAwareJsonLeaves(
+    step.fact.rawResponseBody,
+    step.fact.responseHeaders,
+    maxLeaves,
+  )
+  if (walk.truncated) return []
+  const sent = `${step.fact.pathAndQuery}\n${step.fact.rawRequestBody ?? ''}`
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const [path, raw] of walk.leaves) {
+    const v = raw.trim()
+    if (!v || seen.has(v) || baselineIdKeyKind(slotKey(path)) === null) continue
+    if (!hasToken(sent, v)) {
+      seen.add(v)
+      out.push(v)
+    }
+  }
+  return out
+}
+
+export interface SetupReadbackEcho {
+  /** Exact scalar string values inside the victim readback object(s) carrying this setup step's minted id. */
+  readonly objectValues: ReadonlySet<string>
+  /** Values repeated at the same relative key path in sibling records with a different id (schema defaults / enums). */
+  readonly siblingRepeatedValues: ReadonlySet<string>
+  /** Slot paths proven echoed on an earlier same-operationKey create of the same persona (when this create has no readback yet). */
+  readonly inheritedEchoPaths: ReadonlySet<string>
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v)
+
+function ownIdValuesOf(obj: Record<string, unknown>): string[] {
+  const out: string[] = []
+  for (const [k, v] of Object.entries(obj)) {
+    if ((typeof v !== 'string' && typeof v !== 'number') || baselineIdKeyKind(k) === null) continue
+    const trimmed = String(v).trim()
+    if (trimmed) out.push(trimmed)
+  }
+  return out
+}
+
+interface LeafBudget {
+  count: number
+  readonly maxLeaves: number
+  truncated: boolean
+}
+
+function collectRelativeLeaves(
+  node: unknown,
+  relPath: string,
+  depth: number,
+  budget: LeafBudget,
+  out: Array<readonly [string, string]>,
+): void {
+  if (budget.truncated) return
+  if (node && typeof node === 'object') {
+    const entries = Object.entries(node as Record<string, unknown>)
+    if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
+      return void (budget.truncated ||= entries.length > 0)
+    for (const [k, v] of entries)
+      collectRelativeLeaves(v, `${relPath}/${k}`, depth + 1, budget, out)
+  } else if (typeof node === 'string' || typeof node === 'number') {
+    if (budget.count >= budget.maxLeaves) return void (budget.truncated = true)
+    budget.count += 1
+    if (typeof node === 'string' && node.length > 0) out.push([relPath, node])
+  }
+}
+
+function extractReadbackObjectEvidence(
+  raw: string,
+  headers: Readonly<Record<string, string>>,
+  idSet: ReadonlySet<string>,
+  maxLeaves: number,
+): { readonly objectValues: Set<string>; readonly siblingRepeatedValues: Set<string> } | null {
+  if (extractFlightAwareJsonLeaves(raw, headers, maxLeaves).truncated) return null
+  const root = parseJsonOrFlight(raw, headers)
+  if (root === undefined) return null
+  const objectValues = new Set<string>()
+  const siblingRepeatedValues = new Set<string>()
+  const budget: LeafBudget = { count: 0, maxLeaves, truncated: false }
+  const visit = (node: unknown, depth: number, enclosing: readonly unknown[] | null): void => {
+    if (budget.truncated || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return void (budget.truncated ||= node.length > 0)
+      for (const item of node) visit(item, depth + 1, node)
+      return
+    }
+    const obj = node as Record<string, unknown>
+    if (ownIdValuesOf(obj).some(v => idSet.has(v))) {
+      const objLeaves: Array<readonly [string, string]> = []
+      collectRelativeLeaves(obj, '', depth, budget, objLeaves)
+      if (budget.truncated) return
+      for (const [, val] of objLeaves) objectValues.add(val)
+      if (enclosing) {
+        const sibPairs = new Set<string>()
+        for (const sib of enclosing) {
+          if (sib === obj || !isPlainObject(sib)) continue
+          const sibIds = ownIdValuesOf(sib)
+          if (sibIds.length === 0 || sibIds.some(v => idSet.has(v))) continue
+          const sibLeaves: Array<readonly [string, string]> = []
+          collectRelativeLeaves(sib, '', depth, budget, sibLeaves)
+          if (budget.truncated) return
+          for (const [p, val] of sibLeaves) sibPairs.add(`${p}\u0000${val}`)
+        }
+        for (const [p, val] of objLeaves)
+          if (sibPairs.has(`${p}\u0000${val}`)) siblingRepeatedValues.add(val)
+      }
+    }
+    const entries = Object.entries(obj)
+    if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
+      return void (budget.truncated ||= entries.length > 0)
+    for (const [, v] of entries) if (v && typeof v === 'object') visit(v, depth + 1, null)
+  }
+  visit(root, 0, null)
+  return budget.truncated ? null : { objectValues, siblingRepeatedValues }
+}
+
+/**
+ * Bounded object-subtree readback evidence for non-echoing victim creates: matches each setup step's minted entity id
+ * against later structured victim reads (`isStructuredOkRead` or read-shaped Flight Server Actions) to collect exact
+ * persisted scalar string values and sibling-repeated schema defaults, with same-operationKey inheritance when a newer
+ * create has no recorded readback yet.
+ */
+export function collectSetupReadbackEcho(
+  setup: readonly TraceStep[],
+  victimReads: readonly TraceStep[],
+  priorSamePersonaWrites?: readonly TraceStep[],
+  maxLeaves = 4096,
+): Map<TraceStep, SetupReadbackEcho> {
+  const out = new Map<TraceStep, SetupReadbackEcho>()
+  const eligibleReads = victimReads.filter(isOkReadbackStep)
+  if (setup.length === 0 || eligibleReads.length === 0) return out
+  const gather = (step: TraceStep, ids: readonly string[]) => {
+    const idSet = new Set(ids)
+    const objectValues = new Set<string>()
+    const siblingRepeatedValues = new Set<string>()
+    for (const r of eligibleReads) {
+      if (r.fact.origin !== step.fact.origin || r.fact.seq <= step.fact.seq) continue
+      const raw = r.fact.rawResponseBody ?? ''
+      if (!ids.some(id => raw.includes(id))) continue
+      const ev = extractReadbackObjectEvidence(raw, r.fact.responseHeaders, idSet, maxLeaves)
+      if (!ev) continue
+      ev.objectValues.forEach(v => objectValues.add(v))
+      ev.siblingRepeatedValues.forEach(v => siblingRepeatedValues.add(v))
+    }
+    return { objectValues, siblingRepeatedValues }
+  }
+  for (const s of setup) {
+    const ids = mintedEntityIdsOf(s, maxLeaves)
+    if (ids.length === 0) continue
+    const { objectValues, siblingRepeatedValues } = gather(s, ids)
+    const inheritedEchoPaths = new Set<string>()
+    if (objectValues.size === 0 && priorSamePersonaWrites?.length) {
+      const priors = priorSamePersonaWrites
+        .filter(
+          p =>
+            p.persona === s.persona &&
+            p.fact.seq < s.fact.seq &&
+            p.tpl.operationKey === s.tpl.operationKey &&
+            !p.tpl.decoded.isReadOperation &&
+            isOkSetupWrite(p),
+        )
+        .sort((a, b) => b.fact.seq - a.fact.seq)
+      for (const prev of priors) {
+        const prevIds = mintedEntityIdsOf(prev, maxLeaves)
+        const prevEv = prevIds.length > 0 ? gather(prev, prevIds) : null
+        if (!prevEv || prevEv.objectValues.size === 0) continue
+        const matched = stringBodyLeaves(prev.tpl).filter(
+          l => isSeedableLeaf(l) && prevEv.objectValues.has(String(l.value)),
+        )
+        if (matched.length === 0) continue
+        const uniq = matched.filter(l => !prevEv.siblingRepeatedValues.has(String(l.value)))
+        for (const l of uniq.length > 0 ? uniq : matched) inheritedEchoPaths.add(l.path)
+        break
+      }
+    }
+    if (objectValues.size > 0 || inheritedEchoPaths.size > 0)
+      out.set(s, { objectValues, siblingRepeatedValues, inheritedEchoPaths })
+  }
+  return out
+}
+
 /**
  * Seed slot per victim setup step (exactly one path each), by value shape only (never by key name): a free-text field
- * the terminal response leaks, else one the setup response echoes, else a leaked lower-case enum-shaped field, else
- * (only when the terminal leaks no seedable slot of the step) a short lower-case token the setup response echoes
+ * the terminal response leaks, else one the setup response or proven victim readback echoes (preferring values unique
+ * to the created record over sibling-repeated defaults), else a leaked lower-case enum-shaped field, else (only when
+ * the terminal leaks no seedable slot of the step) a short lower-case token echoed by the setup response or readback
  * (`data.q1: "hello"`). Code-identifier literals (`OIDC`, `inProgress`) never seed. With no leaked / echoed slot in any
  * step, the latest step's best unleaked free-text field. `carried` is the attacker request text (reused values never seed).
  * Last resort (no free-text slot anywhere): the latest step's client-authored slug (`log` attests it was never minted).
@@ -223,6 +430,7 @@ export function seedSlotsOf(
   carried: string,
   terminalResp: string,
   log?: HostFactLog,
+  readbackEcho?: ReadonlyMap<TraceStep, SetupReadbackEcho>,
 ): Map<TraceStep, string[]> {
   const out = new Map<TraceStep, string[]>()
   const free = (ls: readonly SlotNode[]) => ls.filter(l => !isClosedSetLeaf(l))
@@ -232,13 +440,23 @@ export function seedSlotsOf(
     stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)) && isSeedableLeaf(l))
   for (const s of setup) {
     const leaves = seedable(s)
+    const rb = readbackEcho?.get(s)
     const leaked = leaves.filter(l => terminalResp.includes(String(l.value)))
-    const echoed = leaves.filter(l => (s.fact.rawResponseBody ?? '').includes(String(l.value)))
+    const isEchoed = (l: SlotNode) =>
+      (s.fact.rawResponseBody ?? '').includes(String(l.value)) ||
+      Boolean(rb?.objectValues.has(String(l.value))) ||
+      Boolean(rb?.inheritedEchoPaths.has(l.path))
+    const echoed = leaves.filter(isEchoed)
+    const uniqueEchoed = (ls: readonly SlotNode[]) =>
+      ls.filter(l => !rb?.siblingRepeatedValues.has(String(l.value)))
     const pick =
       bestSlot(free(leaked)) ??
+      bestSlot(uniqueEchoed(free(echoed))) ??
       bestSlot(free(echoed)) ??
       bestSlot(lowerEnum(leaked)) ??
-      (leaked.length === 0 ? bestSlot(lowerEnum(echoed)) : null)
+      (leaked.length === 0
+        ? (bestSlot(uniqueEchoed(lowerEnum(echoed))) ?? bestSlot(lowerEnum(echoed)))
+        : null)
     if (pick) out.set(s, [pick.path])
   }
   if (out.size > 0) return out
@@ -338,28 +556,42 @@ export function isStructuredOkRead(s: TraceStep): boolean {
   }
 }
 
+function isOkFlightReadAction(s: TraceStep): boolean {
+  if (s.tpl.decoded.transport !== 'next-action' || hasFreeTextBodySlot(s.tpl)) return false
+  if (!isOkStatus(s) || !headerContentType(s.fact.responseHeaders).includes('text/x-component'))
+    return false
+  const { status, responseHeaders: headers, rawResponseBody: body } = s.fact
+  return (
+    decodeProtocolResponse(s.tpl.decoded, {
+      status: status!,
+      headers,
+      ...(body !== null ? { body } : {}),
+    }).outcome === 'ok'
+  )
+}
+
 /** Victim 2xx Server Action returning Flight data with no free-text body slots (read-shaped Flight readback). */
-function isVictimFlightReadback(
+export function isVictimFlightReadback(
   s: TraceStep,
   victimPersona: string,
   terminal: TraceStep,
   setup: readonly TraceStep[],
 ): boolean {
-  if (s.persona !== victimPersona || s === terminal || setup.includes(s)) return false
-  if (s.tpl.decoded.transport !== 'next-action' || hasFreeTextBodySlot(s.tpl)) return false
-  if (!isOkStatus(s) || !headerContentType(s.fact.responseHeaders).includes('text/x-component'))
-    return false
-  const { status, responseHeaders: headers, rawResponseBody: body } = s.fact
   if (
-    decodeProtocolResponse(s.tpl.decoded, {
-      status: status!,
-      headers,
-      ...(body !== null ? { body } : {}),
-    }).outcome !== 'ok'
+    s.persona !== victimPersona ||
+    s.fact.exchangeId === terminal.fact.exchangeId ||
+    setup.some(x => x.fact.exchangeId === s.fact.exchangeId) ||
+    !isOkFlightReadAction(s)
   )
     return false
-  return extractFlightAwareJsonLeaves(body, headers).leaves.size > 0
+  return (
+    extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.size > 0
+  )
 }
+
+/** 2xx structured read (`isStructuredOkRead` + read op) OR semantically ok read-shaped Flight Server Action. */
+export const isOkReadbackStep = (s: TraceStep): boolean =>
+  isStructuredOkRead(s) && (s.tpl.decoded.isReadOperation || isOkFlightReadAction(s))
 
 /** Drop ID-only victim Server Action steps (e.g. Flight reads) when another seedable victim write exists. */
 export function pruneIdOnlyActionSetup(
@@ -367,9 +599,11 @@ export function pruneIdOnlyActionSetup(
   carried: string,
   terminalResp: string,
   log?: HostFactLog,
+  readbackEcho?: ReadonlyMap<TraceStep, SetupReadbackEcho>,
 ): TraceStep[] {
   if (setup.length <= 1) return [...setup]
-  const hasSeed = (s: TraceStep) => seedSlotsOf([s], carried, terminalResp, log).size > 0
+  const hasSeed = (s: TraceStep) =>
+    seedSlotsOf([s], carried, terminalResp, log, readbackEcho).size > 0
   const pruned = setup.filter(s => s.tpl.decoded.transport !== 'next-action' || hasSeed(s))
   return pruned.length > 0 && pruned.some(hasSeed) ? pruned : [...setup]
 }
@@ -499,19 +733,31 @@ export function pickEchoingReadback(args: {
   readonly setup: readonly TraceStep[]
   readonly binds: (s: TraceStep) => boolean
   readonly echoes: (s: TraceStep) => boolean
+  readonly prefers?: (s: TraceStep) => boolean
+  readonly returnsSetupId?: (s: TraceStep) => boolean
 }): TraceStep | null {
   const citedStructured = args.citedReads.filter(isStructuredOkRead)
   const loggedStructured = args.loggedReads.filter(isStructuredOkRead)
   const structured = [...citedStructured, ...loggedStructured]
   const restHit =
+    (args.prefers ? structured.find(s => args.prefers!(s) && args.echoes(s)) : undefined) ??
     structured.find(s => args.binds(s) && args.echoes(s)) ??
+    (args.returnsSetupId
+      ? structured.find(s => args.returnsSetupId!(s) && args.echoes(s))
+      : undefined) ??
     [...citedStructured].reverse().find(args.echoes) ??
     [...loggedStructured].reverse().find(args.echoes)
   if (restHit) return restHit
   const flightPool = args.allSteps.filter(
     s => isVictimFlightReadback(s, args.victimPersona, args.terminal, args.setup) && args.echoes(s),
   )
-  return flightPool.find(args.binds) ?? flightPool.at(-1) ?? null
+  return (
+    (args.prefers ? flightPool.find(args.prefers) : undefined) ??
+    flightPool.find(args.binds) ??
+    (args.returnsSetupId ? flightPool.find(args.returnsSetupId) : undefined) ??
+    flightPool.at(-1) ??
+    null
+  )
 }
 
 /**

@@ -1,14 +1,34 @@
 /**
- * Same-path victim upsert back-resolution for witness replay planning. A client-named upsert (`PUT /spaces/S/pages/P`)
- * carries its identifiers in the REQUEST, so the response-minted back-resolution never binds it to the attacker's read
- * of the same resource. This resolver accepts such an uncited victim write only under strict structural evidence:
- * cross-tenant personas, same origin, REST on both sides, a 2xx `PUT`/`PATCH`/`POST` on EXACTLY the terminal's path,
- * a read terminal, and a terminal response that returns a victim-authored body string the attacker never sent. The
- * replayer then re-runs that write with a fresh canary per round and the untouched kernel decides.
+ * Victim setup back-resolution & readback selection helpers for witness replay planning:
+ *   1. `samePathVictimWrite` — client-named REST upsert back-resolution on exact terminal path.
+ *   2. `parentScopedChildVictimWrite` — parent-container cascade back-resolution for destructive terminals.
+ *   3. `sharedCascadeParentIds` + `findVictimParentOwnershipRead` — victim parent-ownership prelude discovery.
+ *   4. `selectWitnessReadback` — setup-id-bound, parent-scoped, and anchored-before-unanchored readback selection.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import { baselineIdKeyKind } from '../inline/live-tenancy-baseline-helpers.ts'
+import {
+  extractFlightAwareJsonLeaves,
+  isEntityRefSlotValue,
+  parseJsonOrFlight,
+} from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
-import { stringBodyLeaves } from './trace-witness-seed-slots.ts'
+import {
+  bestFamilyRead,
+  carriedValues,
+  collectSetupReadbackEcho,
+  isOkReadbackStep,
+  isOkSetupWrite,
+  isPatchableLeaf,
+  isStructuredOkRead,
+  isVictimFlightReadback,
+  latestPreferring,
+  mintedEntityIdsOf,
+  pickEchoingReadback,
+  stringBodyLeaves,
+  type SetupReadbackEcho,
+} from './trace-witness-seed-slots.ts'
 
 const UPSERT_METHODS: ReadonlySet<string> = new Set(['PUT', 'PATCH', 'POST'])
 // Shorter body strings (enums, flags) echo by coincidence.
@@ -24,6 +44,24 @@ const barePath = (pathAndQuery: string): string => {
 }
 
 const isRest = (s: TraceStep): boolean => s.tpl.decoded.transport === 'rest'
+const isOkStatus = (s: TraceStep): boolean =>
+  s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
+
+function terminalEntityRefs(
+  terminal: TraceStep,
+  excludedValues: ReadonlySet<string>,
+  excludedTenants: readonly string[],
+): Map<string, boolean> {
+  const refs = new Map<string, boolean>()
+  const loweredTenants = new Set(excludedTenants.filter(Boolean))
+  for (const l of terminal.tpl.tree.leaves) {
+    if (!isPatchableLeaf(l) || !isEntityRefSlotValue(l)) continue
+    const v = String(l.value)
+    if (excludedValues.has(v) || loweredTenants.has(v.toLowerCase())) continue
+    refs.set(v, (refs.get(v) ?? false) || l.location === 'body')
+  }
+  return refs
+}
 
 /**
  * Latest uncited victim write (from `earlierLatestFirst`, newest first) that upserted the very resource the attacker's
@@ -46,8 +84,7 @@ export function samePathVictimWrite(
     if (victimTenant === '' || victimTenant === attackerTenant) continue
     if (s.fact.origin !== terminal.fact.origin || !isRest(s)) continue
     if (!UPSERT_METHODS.has(s.fact.method.toUpperCase())) continue
-    const status = s.fact.status ?? 0
-    if (status < 200 || status >= 300) continue
+    if (!isOkStatus(s)) continue
     if (barePath(s.fact.pathAndQuery) !== path) continue
     const leaked = stringBodyLeaves(s.tpl).some(l => {
       const v = String(l.value)
@@ -56,4 +93,427 @@ export function samePathVictimWrite(
     if (leaked) return s
   }
   return null
+}
+
+/**
+ * Uncited cross-tenant victim child-create write targeting a pre-existing parent container that a non-read terminal
+ * also targets. Ranked purely by structure: body-to-body FK match > has victim readback > recency (`seq` desc).
+ */
+export function parentScopedChildVictimWrite(args: {
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly terminal: TraceStep
+  readonly earlierLatestFirst: readonly TraceStep[]
+  readonly attackerOwnedValues: ReadonlySet<string>
+  readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+  readonly victimReadSteps?: readonly TraceStep[]
+}): TraceStep | null {
+  const { personas, terminal, earlierLatestFirst, attackerOwnedValues, tenantHeadersByTenant } =
+    args
+  if (terminal.tpl.decoded.isReadOperation) return null
+  const attackerTenant = tenantOf(personas, terminal.persona)
+  if (attackerTenant === '') return null
+  const terminalRefs = terminalEntityRefs(terminal, attackerOwnedValues, [attackerTenant])
+  if (terminalRefs.size === 0) return null
+  const readSteps = (args.victimReadSteps ?? []).filter(isOkReadbackStep)
+  const scored: Array<{
+    readonly step: TraceStep
+    readonly bodyToBody: number
+    readonly hasReadback: number
+  }> = []
+  for (const s of earlierLatestFirst) {
+    const victimTenant = tenantOf(personas, s.persona)
+    if (victimTenant === '' || victimTenant === attackerTenant) continue
+    if (s.fact.origin !== terminal.fact.origin) continue
+    const minted = mintedEntityIdsOf(s)
+    if (minted.length === 0) continue
+    const tenantHdrVals = new Set(tenantHeadersByTenant.get(victimTenant)?.values() ?? [])
+    let matched = false
+    let bodyToBody = false
+    for (const l of s.tpl.tree.leaves) {
+      if (!isPatchableLeaf(l) || !isEntityRefSlotValue(l)) continue
+      const v = String(l.value)
+      if (!terminalRefs.has(v) || v.toLowerCase() === victimTenant || tenantHdrVals.has(v)) continue
+      matched = true
+      if (l.location === 'body' && terminalRefs.get(v) === true) bodyToBody = true
+    }
+    if (!matched) continue
+    const hasReadback = readSteps.some(
+      r =>
+        r.persona === s.persona &&
+        r.fact.origin === s.fact.origin &&
+        r.fact.seq > s.fact.seq &&
+        minted.some(id => (r.fact.rawResponseBody ?? '').includes(id)),
+    )
+    scored.push({ step: s, bodyToBody: bodyToBody ? 1 : 0, hasReadback: hasReadback ? 1 : 0 })
+  }
+  scored.sort(
+    (a, b) =>
+      b.bodyToBody - a.bodyToBody ||
+      b.hasReadback - a.hasReadback ||
+      b.step.fact.seq - a.step.fact.seq,
+  )
+  return scored[0]?.step ?? null
+}
+
+/** Shared non-attacker parent entity IDs carried by both `setup` and `terminal`, ordered body-to-body first. */
+export function sharedCascadeParentIds(args: {
+  readonly setup: readonly TraceStep[]
+  readonly terminal: TraceStep
+  readonly victimTenant: string
+  readonly attackerOwnedValues: ReadonlySet<string>
+  readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+}): string[] {
+  const { setup, terminal, victimTenant, attackerOwnedValues, tenantHeadersByTenant } = args
+  const tenantHdrVals = new Set(tenantHeadersByTenant.get(victimTenant)?.values() ?? [])
+  const excluded = new Set([...attackerOwnedValues, ...tenantHdrVals])
+  const terminalRefs = terminalEntityRefs(terminal, excluded, [victimTenant])
+  if (terminalRefs.size === 0) return []
+  const shared = new Map<string, boolean>()
+  for (const s of setup) {
+    for (const l of s.tpl.tree.leaves) {
+      if (!isPatchableLeaf(l) || !isEntityRefSlotValue(l)) continue
+      const v = String(l.value)
+      if (!terminalRefs.has(v)) continue
+      const b2b = l.location === 'body' && terminalRefs.get(v) === true
+      shared.set(v, (shared.get(v) ?? false) || b2b)
+    }
+  }
+  return [...shared.entries()].sort((a, b) => Number(b[1]) - Number(a[1])).map(([id]) => id)
+}
+
+/** True iff `step`'s JSON/Flight response contains a plain object with own `'self'` id equal to `pid` (bounded). */
+function responseHasOwnObjectId(step: TraceStep, pid: string, maxLeaves = 4096): boolean {
+  const raw = step.fact.rawResponseBody ?? ''
+  if (!raw.includes(pid)) return false
+  if (extractFlightAwareJsonLeaves(raw, step.fact.responseHeaders, maxLeaves).truncated)
+    return false
+  const root = parseJsonOrFlight(raw, step.fact.responseHeaders)
+  if (root === undefined) return false
+  let leaves = 0
+  let truncated = false
+  let found = false
+  const walk = (node: unknown, depth: number): void => {
+    if (found || truncated || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return void (truncated ||= node.length > 0)
+      for (const item of node) walk(item, depth + 1)
+      return
+    }
+    const entries = Object.entries(node as Record<string, unknown>)
+    if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return void (truncated ||= entries.length > 0)
+    for (const [k, v] of entries) {
+      if (typeof v === 'string' || typeof v === 'number') {
+        if (leaves >= maxLeaves) return void (truncated = true)
+        leaves += 1
+        if (baselineIdKeyKind(k) === 'self' && String(v).trim() === pid) return void (found = true)
+      } else if (v && typeof v === 'object') {
+        walk(v, depth + 1)
+      }
+    }
+  }
+  walk(root, 0)
+  return !truncated && found
+}
+
+/**
+ * Victim parent-ownership prelude read for cascade-delete terminals: when neither `readback` carries a shared parent id
+ * nor any step in `prelude` already returns that parent as an own object, finds the first structured 2xx victim read in
+ * `candidateReads` (caller supplies cited newest-first, then logged newest-first) returning `{ id: pid }`.
+ */
+export function findVictimParentOwnershipRead(args: {
+  readonly parentIds: readonly string[]
+  readonly victimPersona: string
+  readonly origin: string
+  readonly readback: TraceStep | null
+  readonly prelude: readonly TraceStep[]
+  readonly candidateReads: readonly TraceStep[]
+}): TraceStep | null {
+  const { parentIds, victimPersona, origin, readback, prelude, candidateReads } = args
+  if (parentIds.length === 0) return null
+  const rbCarried = readback ? carriedValues([readback]) : new Set<string>()
+  const eligible = candidateReads.filter(
+    r =>
+      r.persona === victimPersona &&
+      r.fact.origin === origin &&
+      r.tpl.decoded.isReadOperation &&
+      isStructuredOkRead(r),
+  )
+  for (const pid of parentIds) {
+    if (rbCarried.has(pid)) return null
+    if (prelude.some(s => s.persona === victimPersona && responseHasOwnObjectId(s, pid)))
+      return null
+    const hit = eligible.find(r => responseHasOwnObjectId(r, pid))
+    if (hit) return hit
+  }
+  return null
+}
+
+/** Back-resolve an uncited victim setup write: direct minted-id match -> same-path upsert -> parent-scoped child create. */
+export function resolveVictimBackSetup(args: {
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly steps: readonly TraceStep[]
+  readonly terminal: TraceStep
+  readonly earlierWrites: readonly TraceStep[]
+  readonly uncitedOk: () => readonly TraceStep[]
+  readonly attackerOwned: () => ReadonlySet<string>
+  readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+}): TraceStep | null {
+  const { personas, steps, terminal, earlierWrites, attackerOwned, tenantHeadersByTenant } = args
+  const carried = carriedValues([terminal])
+  const earlier = earlierWrites
+    .filter(s => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s))
+    .reverse()
+  const mintedOf = (s: TraceStep): string[] => {
+    const sent = `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
+    return [
+      ...extractFlightAwareJsonLeaves(
+        s.fact.rawResponseBody,
+        s.fact.responseHeaders,
+      ).leaves.values(),
+    ].filter(v => !sent.includes(v))
+  }
+  const direct =
+    earlier.find(s => mintedOf(s).some(v => carried.has(v))) ??
+    samePathVictimWrite(personas, terminal, earlier)
+  if (direct) return direct
+  const victimReadSteps = [
+    ...steps.filter(s => s.persona !== terminal.persona && s !== terminal),
+    ...args.uncitedOk(),
+  ].filter(isOkReadbackStep)
+  return parentScopedChildVictimWrite({
+    personas,
+    terminal,
+    earlierLatestFirst: earlier,
+    attackerOwnedValues: attackerOwned(),
+    tenantHeadersByTenant,
+    victimReadSteps,
+  })
+}
+
+/** Collect bounded readback echo evidence for `setup` from cited + uncited victim reads and prior writes. */
+export function gatherVictimReadbackEcho(args: {
+  readonly victim: string
+  readonly terminal: TraceStep
+  readonly steps: readonly TraceStep[]
+  readonly setup: readonly TraceStep[]
+  readonly uncitedVictimOk: readonly TraceStep[]
+}): Map<TraceStep, SetupReadbackEcho> {
+  const { victim, terminal, steps, setup, uncitedVictimOk } = args
+  const setupIds = new Set(setup.map(s => s.fact.exchangeId))
+  const okWrite = (s: TraceStep) => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s)
+  const victimReads = [
+    ...steps.filter(
+      s => s.persona === victim && s !== terminal && !setupIds.has(s.fact.exchangeId),
+    ),
+    ...uncitedVictimOk,
+  ].filter(isOkReadbackStep)
+  const priorWrites = [
+    ...steps.filter(s => s.persona === victim && !setupIds.has(s.fact.exchangeId) && okWrite(s)),
+    ...uncitedVictimOk.filter(okWrite),
+  ]
+  return collectSetupReadbackEcho(setup, victimReads, priorWrites)
+}
+
+/** Resolve an optional victim parent-ownership prelude read (cited newest-first, then logged newest-first). */
+export function resolveParentOwnershipPrelude(args: {
+  readonly parentIds: readonly string[]
+  readonly victimPersona: string
+  readonly terminal: TraceStep
+  readonly steps: readonly TraceStep[]
+  readonly uncitedVictimOk: readonly TraceStep[]
+  readonly readback: TraceStep | null
+  readonly basePrelude: readonly TraceStep[]
+}): TraceStep | null {
+  const { parentIds, victimPersona, terminal, steps, uncitedVictimOk, readback, basePrelude } = args
+  if (parentIds.length === 0) return null
+  const isRead = (s: TraceStep) => s.tpl.decoded.isReadOperation && isStructuredOkRead(s)
+  const citedReads = steps
+    .filter(s => s.persona === victimPersona && s !== terminal && isRead(s))
+    .reverse()
+  const loggedReads = uncitedVictimOk.filter(isRead).reverse()
+  return findVictimParentOwnershipRead({
+    parentIds,
+    victimPersona,
+    origin: terminal.fact.origin,
+    readback,
+    prelude: basePrelude,
+    candidateReads: [...citedReads, ...loggedReads],
+  })
+}
+
+export interface SelectReadbackArgs {
+  readonly steps: readonly TraceStep[]
+  readonly terminal: TraceStep
+  readonly setup: readonly TraceStep[]
+  readonly victimPersona: string
+  readonly sameTenantAsTerminal: boolean
+  readonly seedValues: readonly string[]
+  readonly boundValues: readonly string[]
+  readonly sharedParentIds: readonly string[]
+  readonly loggedAll: () => readonly TraceStep[]
+}
+
+/**
+ * Victim readback selector: same-template read (skipping 405/501), echoing structured/Flight readbacks ranked by
+ * parent scope + setup-id binding, anchored cited/logged reads (before any unanchored cited read), same-family reads,
+ * and REST non-read setup-id/same-op fallbacks.
+ */
+export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | null {
+  const {
+    steps,
+    terminal,
+    setup,
+    victimPersona,
+    sameTenantAsTerminal,
+    seedValues,
+    boundValues,
+    sharedParentIds,
+    loggedAll,
+  } = args
+  const isVR = (s: TraceStep) =>
+    s.persona === victimPersona &&
+    s.fact.exchangeId !== terminal.fact.exchangeId &&
+    s.tpl.decoded.isReadOperation
+  const reads = steps.filter(isVR)
+  const rest = terminal.tpl.decoded.transport === 'rest'
+  const isNextAction = terminal.tpl.decoded.transport === 'next-action'
+  const samePath = (s: TraceStep) =>
+    s.tpl.decoded.key.pathTemplate === terminal.tpl.decoded.key.pathTemplate
+  const sameMatch = (s: TraceStep) =>
+    rest ? samePath(s) : s.tpl.operationKey === terminal.tpl.operationKey
+  const same =
+    reads.find(s => isOkStatus(s) && sameMatch(s)) ??
+    reads.find(s => s.fact.status !== 405 && s.fact.status !== 501 && sameMatch(s))
+  const respValsCache = new Map<string, Set<string>>()
+  const responseValues = (s: TraceStep): Set<string> => {
+    let set = respValsCache.get(s.fact.exchangeId)
+    if (!set) {
+      set = new Set(
+        extractFlightAwareJsonLeaves(
+          s.fact.rawResponseBody,
+          s.fact.responseHeaders,
+        ).leaves.values(),
+      )
+      respValsCache.set(s.fact.exchangeId, set)
+    }
+    return set
+  }
+  const mintedOf = (s: TraceStep): string[] => {
+    const sent = `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
+    return [...responseValues(s)].filter(v => !sent.includes(v))
+  }
+  const minted = new Set([...setup.flatMap(mintedOf), ...boundValues])
+  const bound = [...carriedValues([terminal])].filter(v => minted.has(v))
+  const created = mintedOf(terminal)
+  const binds = (s: TraceStep) =>
+    bound.some(v => carriedValues([s]).has(v)) ||
+    (s.fact.seq > terminal.fact.seq && created.some(v => responseValues(s).has(v)))
+  const echoes = (s: TraceStep) => seedValues.some(v => (s.fact.rawResponseBody ?? '').includes(v))
+  const setupMintedIds = new Set(setup.flatMap(s => mintedEntityIdsOf(s)))
+  const cascadeParents = new Set(sharedParentIds)
+  const isStructuredOrFlight = (s: TraceStep) =>
+    isStructuredOkRead(s) || isVictimFlightReadback(s, victimPersona, terminal, setup)
+  const returnsSetupId = (s: TraceStep) =>
+    setupMintedIds.size > 0 &&
+    isStructuredOrFlight(s) &&
+    [...setupMintedIds].some(id => responseValues(s).has(id))
+  const carriesParent = (s: TraceStep) =>
+    cascadeParents.size > 0 && [...cascadeParents].some(pid => carriedValues([s]).has(pid))
+  const loggedReads = () => loggedAll().filter(isVR)
+  let sameOpIdsCache: Set<string> | null = null
+  const sameOpReadback = (s: TraceStep): boolean => {
+    if (!sameOpIdsCache) {
+      sameOpIdsCache = new Set()
+      const lastSetup = setup.at(-1)
+      const allReads = [...reads, ...loggedReads()]
+      if (lastSetup && !allReads.some(r => echoes(r) || returnsSetupId(r))) {
+        const setupIds = new Set(setup.map(x => x.fact.exchangeId))
+        for (const w of [...steps, ...loggedAll()]) {
+          if (
+            w.persona !== victimPersona ||
+            w.fact.seq >= lastSetup.fact.seq ||
+            setupIds.has(w.fact.exchangeId) ||
+            w.tpl.operationKey !== lastSetup.tpl.operationKey ||
+            w.tpl.decoded.isReadOperation ||
+            !isOkSetupWrite(w)
+          )
+            continue
+          for (const id of mintedEntityIdsOf(w)) sameOpIdsCache.add(id)
+        }
+      }
+    }
+    return (
+      sameOpIdsCache.size > 0 &&
+      isStructuredOkRead(s) &&
+      [...sameOpIdsCache].some(id => responseValues(s).has(id))
+    )
+  }
+  const anchored = (s: TraceStep) => binds(s) || echoes(s) || returnsSetupId(s) || sameOpReadback(s)
+  const needsEcho =
+    seedValues.length > 0 && !terminal.tpl.decoded.isReadOperation && !sameTenantAsTerminal
+  if (same && (!needsEcho || echoes(same))) return same
+  if (needsEcho) {
+    const picked = pickEchoingReadback({
+      citedReads: reads,
+      loggedReads: loggedReads(),
+      allSteps: [...steps, ...loggedAll()],
+      victimPersona,
+      terminal,
+      setup,
+      binds,
+      echoes,
+      prefers: s => carriesParent(s) && (binds(s) || returnsSetupId(s)),
+      returnsSetupId,
+    })
+    if (picked) return picked
+    if (same) return same
+  }
+  const structuredOk = (s: TraceStep) => !isNextAction || isStructuredOkRead(s)
+  const allowSetupFallback = !rest || !terminal.tpl.decoded.isReadOperation
+  const isAnchoredStep = (s: TraceStep) =>
+    binds(s) || (allowSetupFallback && (returnsSetupId(s) || sameOpReadback(s)))
+  const rankAnchored = (pool: readonly TraceStep[]): TraceStep | undefined => {
+    const eligible = pool.filter(s => isAnchoredStep(s) && (rest || structuredOk(s)))
+    if (eligible.length === 0) return undefined
+    const rev = [...eligible].reverse()
+    return (
+      (rest ? rev.find(s => isOkStatus(s) && samePath(s)) : undefined) ??
+      rev.find(s => carriesParent(s) && isStructuredOkRead(s)) ??
+      rev.find(carriesParent) ??
+      rev.find(s => binds(s) && isStructuredOkRead(s)) ??
+      rev.find(s => returnsSetupId(s) && isStructuredOkRead(s)) ??
+      rev.find(s => sameOpReadback(s) && isStructuredOkRead(s)) ??
+      eligible.find(binds) ??
+      rev[0]
+    )
+  }
+  const citedAnchored =
+    (!rest && !isNextAction ? bestFamilyRead(terminal, reads.filter(anchored), anchored) : null) ??
+    rankAnchored(reads)
+  if (citedAnchored) return citedAnchored
+  const logged = loggedReads()
+  const loggedAnchored = rest
+    ? rankAnchored(logged)
+    : isNextAction
+      ? rankAnchored(logged)
+      : (bestFamilyRead(terminal, logged.filter(anchored), anchored) ??
+        rankAnchored(logged.filter(s => samePath(s) && structuredOk(s))))
+  if (loggedAnchored) return loggedAnchored
+  if (isNextAction) {
+    const flightAnchored = [...steps, ...loggedAll()].filter(
+      s =>
+        isVictimFlightReadback(s, victimPersona, terminal, setup) &&
+        (binds(s) || returnsSetupId(s)),
+    )
+    if (flightAnchored.length > 0)
+      return flightAnchored.find(carriesParent) ?? flightAnchored.at(-1)!
+  }
+  const unanchoredCited =
+    bestFamilyRead(terminal, reads, anchored) ??
+    (!rest ? reads.find(s => samePath(s) && structuredOk(s)) : undefined) ??
+    (isNextAction ? latestPreferring(reads.filter(isStructuredOkRead), anchored) : undefined)
+  if (unanchoredCited) return unanchoredCited
+  return rest
+    ? ([...logged].reverse().find(s => isOkStatus(s) && samePath(s)) ?? null)
+    : bestFamilyRead(terminal, logged, anchored)
 }

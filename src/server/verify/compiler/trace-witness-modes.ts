@@ -104,6 +104,9 @@ const alnum = (s: string) => norm(s).replace(/[^a-z0-9]/g, '')
 const pathSegsOf = (f: Readonly<HostExchangeFact>) =>
   (f.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
 
+// @syntactic-regex: wire-grammar — API version path segment (`v1`, `v2`, `v1.0`), never a resource identifier.
+const PATH_VERSION_SEG_RE = /^v\d+(?:\.\d+)?$/i
+
 /**
  * Target-entity / FK slot value (the ONE predicate the planner, Mode 2 list vetting, and factory seeding share): a
  * digit-bearing path segment, or a query / body baseline-shaped id or id-keyed scalar (`id`, `surveyId`; integer PKs).
@@ -113,8 +116,8 @@ export function isEntityRefSlotValue(slot: Pick<SlotNode, 'location' | 'path' | 
   if (typeof slot.value !== 'string' && typeof slot.value !== 'number') return false
   const v = String(slot.value)
   if (!v || v.trim() !== v || v.length > 128 || !/^[A-Za-z0-9_.:~-]+$/.test(v)) return false
-  // Path segments need a digit: procedure / route words (`doc.byId`, `conversations`) are never entity refs.
-  if (slot.location === 'path') return /\d/.test(v)
+  // Path segments need a digit: procedure / route words (`doc.byId`, `conversations`) and API versions (`v1`) are never entity refs.
+  if (slot.location === 'path') return /\d/.test(v) && !PATH_VERSION_SEG_RE.test(v)
   return isValidBaselineId(v) || baselineIdKeyKind(leafKey(slot.path)) !== null
 }
 
@@ -126,10 +129,10 @@ function isFlight(raw: string, hdrs?: Readonly<Record<string, string>> | null): 
   return rows.length > 0 && rows.every(l => FLIGHT_ROW_RE.test(l))
 }
 
-function parseJsonOrFlight(
+export function parseJsonOrFlight(
   raw: string | null | undefined,
   hdrs?: Readonly<Record<string, string>> | null,
-) {
+): unknown {
   const t = raw?.trim()
   if (!t) return undefined
   try {

@@ -22,7 +22,14 @@ import type {
   WitnessReplayFailureCode,
 } from './trace-witness-plan.ts'
 import { baselineIdKeyKind } from '../inline/live-tenancy-baseline-helpers.ts'
-import { hasFreeTextBodySlot, seedSlotMissingDetail, slotKey } from './trace-witness-seed-slots.ts'
+import { isEntityRefSlotValue } from './trace-witness-modes.ts'
+import {
+  hasFreeTextBodySlot,
+  hasToken,
+  isPatchableLeaf,
+  seedSlotMissingDetail,
+  slotKey,
+} from './trace-witness-seed-slots.ts'
 
 export interface SeedMissContext {
   readonly input: ReplayTraceInput
@@ -48,22 +55,11 @@ export interface SeedMissDeps {
   readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
 }
 
-const ALNUM_RE = /[A-Za-z0-9]/
 const isOk = (s: TraceStep): boolean =>
   s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
 const isWrite = (s: TraceStep): boolean => !s.tpl.decoded.isReadOperation && isOk(s)
 const requestText = (s: TraceStep): string =>
   `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
-
-/** `v` occurs in `text` as a whole token (not inside a longer alphanumeric run: `16` never matches `v16` / `160`). */
-function hasToken(text: string, v: string): boolean {
-  for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + 1)) {
-    const before = text[i - 1] ?? ''
-    const after = text[i + v.length] ?? ''
-    if (!ALNUM_RE.test(before) && !ALNUM_RE.test(after)) return true
-  }
-  return false
-}
 
 /** Ids a write minted: response leaves under an id key (`id`, `uid`, `teamId`) the request never carried. */
 function mintedIds(s: TraceStep, deps: SeedMissDeps): string[] {
@@ -131,7 +127,8 @@ export function invertedTerminalWrite(
   const victimWrites = collectVictimWrites(ctx, before, write.fact.seq, deps)
   const [sent, read] = [requestText(write), requestText(terminal)]
   const termResp = terminal.fact.rawResponseBody ?? ''
-  const priorSameReads = before.filter(
+  const citedIds = new Set(steps.map(s => s.fact.exchangeId))
+  const priorSameReads: TraceStep[] = before.filter(
     s =>
       s.persona === terminal.persona &&
       isOk(s) &&
@@ -139,14 +136,46 @@ export function invertedTerminalWrite(
       s.fact.pathAndQuery === terminal.fact.pathAndQuery &&
       (s.fact.rawRequestBody ?? '') === (terminal.fact.rawRequestBody ?? ''),
   )
+  for (const f of input.sourceLog.orderedExchanges()) {
+    if (f.seq >= write.fact.seq) break
+    if (f.actor !== terminal.persona || citedIds.has(f.exchangeId)) continue
+    if (f.status === null || f.status < 200 || f.status >= 300) continue
+    if (
+      f.pathAndQuery !== terminal.fact.pathAndQuery ||
+      (f.rawRequestBody ?? '') !== (terminal.fact.rawRequestBody ?? '')
+    )
+      continue
+    const tpl = deps.templateOf(f)
+    if (tpl.operationKey === terminal.tpl.operationKey)
+      priorSameReads.push({ fact: f, persona: terminal.persona, tpl })
+  }
   const readMentions = (v: string): boolean =>
     hasToken(read, v) ||
     hasToken(termResp, v) ||
     priorSameReads.some(r => hasToken(r.fact.rawResponseBody ?? '', v))
-  const citedIds = new Set(steps.map(s => s.fact.exchangeId))
+  const victimTenant = (input.personas.get(terminal.persona)?.tenantRef ?? '').trim().toLowerCase()
+  const attackerTenant = (input.personas.get(write.persona)?.tenantRef ?? '').trim().toLowerCase()
   let matched = false
   for (const vw of victimWrites) {
-    if (!mintedIds(vw, deps).some(v => hasToken(sent, v) && readMentions(v))) continue
+    const vwMinted = mintedIds(vw, deps)
+    const directHit = vwMinted.some(v => hasToken(sent, v) && readMentions(v))
+    let parentHit = false
+    if (!directHit && vwMinted.length > 0) {
+      const vwCarryRefs = vw.tpl.tree.leaves
+        .filter(l => isPatchableLeaf(l) && isEntityRefSlotValue(l))
+        .map(l => String(l.value))
+        .filter(v => {
+          const lc = v.toLowerCase()
+          return lc !== victimTenant && lc !== attackerTenant
+        })
+      parentHit = vwCarryRefs.some(
+        parentId =>
+          hasToken(sent, parentId) &&
+          ((vwMinted.some(readMentions) && readMentions(parentId)) ||
+            (citedIds.has(vw.fact.exchangeId) && hasToken(read, parentId))),
+      )
+    }
+    if (!directHit && !parentHit) continue
     matched = true
     if (
       extraSetupIds &&
