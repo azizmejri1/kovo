@@ -13,10 +13,11 @@
  * records claims, so every exchange stays host-recorded and host-adjudicated.
  *
  * Universal host-settled proofs: `ctx.prove.{isolation,mutation,headerContract,revocation,conservation}` and
- * `ctx.promoteCapability` are native `VerifyContext` members of the staged SDK (`createUniversalProveApi` in
+ * `ctx.promoteCapability` are native `VerifyContext` members of the staged SDK (`createVerifyProveApi` in
  * `kovo_verify.ts`, shared verbatim with the plain reproducer runtime), as are the non-AuthZ
- * `ctx.prove.{booleanDiff,timingDiff,injection,oob}` (delegating to the native `prove_*` members), so this bridge never re-implements them. The host
- * runs every arm, the kernel settles twice, and confirmations persist through the run `FindingSink`.
+ * `ctx.prove.{booleanDiff,timingDiff,injection,oob}` (the same host-based implementation behind the native `prove_*`
+ * members), so this bridge never re-implements them. The host runs every arm, the kernel settles twice, and
+ * confirmations persist through the run `FindingSink`.
  *
  * `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation', principalId })` mints a REAL `kovo_tc_` tenancy
  * canary into the host mint ledger via the `mint_tenancy_canary` host RPC op (the tenancy oracle's provenance source).

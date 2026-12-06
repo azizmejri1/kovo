@@ -391,13 +391,65 @@ export interface PromotedArm { readonly arm: string; readonly target: string; re
 /** Persisted-mutation proof (`prove_persisted_mutation` / `ctx.prove.mutation`): route aliases, client `expectDelta` fn, claim recording. */ export async function provePersistedMutationVia(host: ProofHost, input: PersistedMutationInput | Record<string, unknown>, op = 'prove.persistedMutation', errMsg = 'prove_persisted_mutation requires { readRoute, mutation, fieldPath, expectDelta }.'): Promise<PersistedMutationProof> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = input as Record<string, unknown>, expectFn = typeof raw.expectDelta === 'function' ? raw.expectDelta : null, payload: Record<string, unknown> = { ...raw }; if (payload.mutation === undefined && payload.write === undefined) { const m = raw.mutate ?? raw.mutationRoute ?? raw.writeRoute ?? raw.mutationTarget; if (m !== undefined) payload.mutation = m }; if (payload.readRoute === undefined && payload.read_route === undefined) { const rr = raw.read ?? raw.beforeRoute ?? raw.readTarget ?? (payload.mutation !== undefined || payload.write !== undefined ? raw.route : undefined); if (rr !== undefined) payload.readRoute = rr }; if (expectFn) { delete payload.expectDelta; payload.hasCustomExpectFn = true }; const res = hydrateFields(await host.callRpc(op, normalizeProofCapabilities(payload) as Record<string, unknown>, 70_000) as Record<string, unknown>, ['before', 'mutation', 'after']) as unknown as PersistedMutationProof; if (expectFn && !Boolean(expectFn(res.delta.before, res.delta.after, res.delta))) { if (res.claim) host.recordProofClaims(false, [res.claim]); return { ...res, ok: false, confirmed: false, expectationMatched: false, rejectedBy: res.rejectedBy ?? 'impact', missingEvidence: [...new Set([...res.missingEvidence, 'expected_delta'])] } }; if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); return res }
 /** `ctx.prove.*`: `isolation` / `mutation` take the claim-recording proof paths; the rest forward capability-normalized args. */ export function createUniversalProveApi(host: ProofHost): UniversalProveApi { const argObject = (m: UniversalProveMethod, i: unknown): Record<string, unknown> => { if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`); return i as Record<string, unknown> }; const forward = (m: UniversalProveMethod) => async (i: Record<string, unknown>): Promise<Record<string, unknown>> => await host.callRpc(UNIVERSAL_PROVE_OPS[m], normalizeProofCapabilities(argObject(m, i)) as Record<string, unknown>, UNIVERSAL_PROVE_TIMEOUT_MS[m]) as Record<string, unknown>; return Object.freeze({ isolation: async i => await callProofVia<Record<string, unknown>>(host, UNIVERSAL_PROVE_OPS.isolation, argObject('isolation', i), 'ctx.prove.isolation requires { route, probePersona|probeArm }.', UNIVERSAL_PROVE_TIMEOUT_MS.isolation, ['control', 'probe']), mutation: async i => await provePersistedMutationVia(host, argObject('mutation', i), UNIVERSAL_PROVE_OPS.mutation, 'ctx.prove.mutation requires { readRoute, mutation, fieldPath }.') as unknown as Record<string, unknown>, headerContract: forward('headerContract'), revocation: forward('revocation'), conservation: forward('conservation'), }) }
 /** `ctx.promoteCapability`: bind a credential leaf from a host-recorded exchange as a promoted arm (`exchangeId` or `exchange`). */ export async function promoteCapabilityVia(host: ProofHost, input: PromoteCapabilityInput): Promise<PromotedArm> { if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('ctx.promoteCapability requires { exchangeId, leafPath }.'); const { exchange, ...rest } = input, exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange?.exchangeId); return await host.callRpc(PROMOTE_CAPABILITY_RPC_OP, { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30_000) as PromotedArm } /** Callable OOB / canary namespaces: `await ctx.canary('label')` / `await ctx.oast('label')` mint exactly like `.mint(...)`, while `.mint/.check/.wait/.poll` stay attached (one shape for the staged SDK `VerifyContext` and the plain reproducer runtime). */ export type OobMintArg = string | { readonly label?: string; readonly purpose?: string; readonly principalId?: string; readonly persona?: string }; export type OobWaitFn = (handle: string | OobHandle, opts?: number | { timeoutMs?: number; immediateMs?: number }) => Promise<OobCheck>; export interface OobNamespace { mint(opts?: OobMintArg): Promise<OobHandle>; check(handle: string | OobHandle): Promise<OobCheck>; wait?: OobWaitFn }; export type CallableOobApi = ((opts?: OobMintArg) => Promise<OobHandle>) & { readonly mint: (opts?: OobMintArg) => Promise<OobHandle>; readonly check: (handle: string | OobHandle) => Promise<OobCheck>; readonly wait: OobWaitFn; readonly poll: OobWaitFn }; /** Wrap an OOB namespace so it is callable (`ns(arg)` === `ns.mint(arg)`); a namespace without `wait` polls via `check`. */ export function callableOobApi(api: OobNamespace): CallableOobApi { const mint = (opts?: OobMintArg): Promise<OobHandle> => api.mint(opts); const check = (handle: string | OobHandle): Promise<OobCheck> => api.check(handle); const wait: OobWaitFn = (handle, opts) => (api.wait ? api.wait(handle, opts) : api.check(handle)); return Object.freeze(Object.assign((opts?: OobMintArg) => mint(opts), { mint, check, wait, poll: wait })) }; /** Prototype-chain getter for `key` (the host reproducer bridge installs tenancy-aware `canary` / `oast` getters there). */ function protoGetter(obj: object, key: string): ((this: unknown) => unknown) | undefined { for (let p: object | null = Object.getPrototypeOf(obj); p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, key); if (d) return d.get }; return undefined }
-/** Non-AuthZ `ctx.prove.*` -> existing native proof members (`prove.differential` boolean|timing, `prove.injection`, `prove.oob`); never a second confirmation path. */
-type NonAuthzProveApi = { readonly booleanDiff: (input: Record<string, unknown>) => Promise<DifferentialProof>; readonly timingDiff: (input: Record<string, unknown>) => Promise<DifferentialProof>
-  readonly injection: (input: Record<string, unknown>) => Promise<InjectionDifferentialProof>; readonly oob: (input: Record<string, unknown>) => Promise<OobCallbackProof> }
-type VerifyProveApi = UniversalProveApi & NonAuthzProveApi
-function createNonAuthzProveApi(ctx: VerifyContext): NonAuthzProveApi { const argObject = (m: string, i: unknown): Record<string, unknown> => { if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`); return i as Record<string, unknown> }
-  return Object.freeze({ booleanDiff: async i => await ctx.prove_boolean_or_timing_diff({ ...argObject('booleanDiff', i), mode: 'boolean' }), timingDiff: async i => await ctx.prove_boolean_or_timing_diff({ ...argObject('timingDiff', i), mode: 'timing' }),
-    injection: async i => await ctx.prove_injection_differential(argObject('injection', i)), oob: async i => await ctx.prove_oob_callback(argObject('oob', i)) }) }
+/** Non-AuthZ proofs over a `ProofHost`: ONE implementation behind the staged SDK `prove_*` members AND `ctx.prove.*` in both runtimes. */
+export async function proveDifferentialVia(
+  host: ProofHost, input: BooleanOrTimingDiffInput | Record<string, unknown>,
+): Promise<DifferentialProof> {
+  const res = await callProofVia<DifferentialProof>(host, 'prove.differential', input,
+    'prove_boolean_or_timing_diff requires { control, variant, mode: "boolean"|"timing", rounds? }.', 120_000)
+  if (res.exchanges) {
+    res.exchanges = { control: res.exchanges.control.map(hydrateExchange), variant: res.exchanges.variant.map(hydrateExchange) }
+  }
+  return res
+}
+export function proveInjectionVia(
+  host: ProofHost, input: InjectionDifferentialInput | Record<string, unknown>,
+): Promise<InjectionDifferentialProof> {
+  return callProofVia<InjectionDifferentialProof>(host, 'prove.injection', input,
+    'prove_injection_differential requires { control, probe, expectedOutput?, vulnClass? }.', 70_000, ['control', 'probe'])
+}
+export async function proveOobCallbackVia(host: ProofHost, input: OobCallbackInput | Record<string, unknown>): Promise<OobCallbackProof> {
+  const raw = input as Record<string, unknown>, timeoutMs = Number(raw.timeoutMs ?? 6_000); let res: OobCallbackProof
+  const immediate = raw.immediateMs !== undefined ? { immediateMs: Number(raw.immediateMs) } : {}
+  if (typeof raw.inject === 'function') {
+    const injectFn = raw.inject as (canary: OobHandle) => Promise<HttpExchange | void> | HttpExchange | void
+    const started = await host.callRpc('prove.oob', { phase: 'start', ...(raw.token ? { token: raw.token } : {}), ...immediate,
+      ...(raw.windowMs !== undefined ? { windowMs: Number(raw.windowMs) } : {}) }, 30_000) as
+      { handle: OobHandle; subscription: Record<string, unknown> }
+    let injection: HttpExchange | null = null, injectionError: string | null = null
+    try { injection = (await injectFn(started.handle)) ?? null } catch (err) {
+      injectionError = err instanceof Error ? err.message : 'OOB injection failed.'
+    }
+    res = await host.callRpc('prove.oob', { phase: 'finish', handle: started.handle, subscription: started.subscription,
+      ...(injection ? { injection } : {}), ...(injectionError ? { injectionError } : {}), ...immediate, timeoutMs,
+      ...(raw.message ? { message: raw.message } : {}) }, timeoutMs + 15_000) as OobCallbackProof
+  } else {
+    const args = normalizeProofCapabilities(raw) as Record<string, unknown>
+    res = await host.callRpc('prove.oob', args, timeoutMs + 20_000) as OobCallbackProof
+  }
+  if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); return res
+}
+type ProveArgFn<R> = (input: Record<string, unknown>) => Promise<R>
+export type NonAuthzProveApi = { readonly booleanDiff: ProveArgFn<DifferentialProof>; readonly timingDiff: ProveArgFn<DifferentialProof>
+  readonly injection: ProveArgFn<InjectionDifferentialProof>; readonly oob: ProveArgFn<OobCallbackProof> }
+export type VerifyProveApi = UniversalProveApi & NonAuthzProveApi
+function proveArgObject(m: string, i: unknown): Record<string, unknown> {
+  if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`)
+  return i as Record<string, unknown>
+}
+/** Non-AuthZ `ctx.prove.*` -> native proof ops (`prove.differential` boolean|timing, `prove.injection`, `prove.oob`). */
+export function createNonAuthzProveApi(host: ProofHost): NonAuthzProveApi {
+  return Object.freeze({
+    booleanDiff: async i => await proveDifferentialVia(host, { ...proveArgObject('booleanDiff', i), mode: 'boolean' }),
+    timingDiff: async i => await proveDifferentialVia(host, { ...proveArgObject('timingDiff', i), mode: 'timing' }),
+    injection: async i => await proveInjectionVia(host, proveArgObject('injection', i)),
+    oob: async i => await proveOobCallbackVia(host, proveArgObject('oob', i)),
+  })
+}
+/** Full `ctx.prove` surface, shared verbatim by the staged SDK `VerifyContext` and the plain reproducer runtime (mode parity). */
+export function createVerifyProveApi(host: ProofHost): VerifyProveApi {
+  return Object.freeze({ ...createUniversalProveApi(host), ...createNonAuthzProveApi(host) })
+}
 export class VerifyContext {
   readonly nonce: string; readonly runId: string; readonly targetOrigins: string[]; readonly targetOrigin: string; readonly sdkVersion: string
   readonly claims: VerifyClaim[] = []; readonly expect: Expectations; readonly assert: Expectations
@@ -610,23 +662,13 @@ export class VerifyContext {
   prove_access_boundary(input: AccessBoundaryInput | Record<string, unknown>): Promise<AccessBoundaryProof> { return this.callProof<AccessBoundaryProof>('prove.accessBoundary', input, 'prove_access_boundary requires { controlPersona?, probePersona?, route, method?, boundaryClass?, vulnClass?, expectControlDenied? }.', 70_000, ['control', 'probe']) }
   prove_persisted_mutation(input: PersistedMutationInput | Record<string, unknown>): Promise<PersistedMutationProof> {
     return provePersistedMutationVia(this.proofHost, input) }; private _prove: VerifyProveApi | undefined
-  /** `ctx.prove`: universal host-settled proofs + non-AuthZ methods that delegate to the native `prove_*` members (one claim-recording path each). */
-  get prove(): VerifyProveApi { return this._prove ??= Object.freeze({ ...createUniversalProveApi(this.proofHost), ...createNonAuthzProveApi(this) }) }
+  /** `ctx.prove`: universal + non-AuthZ host-settled proofs (`createVerifyProveApi`, shared with the plain reproducer runtime). */
+  get prove(): VerifyProveApi { return this._prove ??= createVerifyProveApi(this.proofHost) }
   promoteCapability(input: PromoteCapabilityInput): Promise<PromotedArm> { return promoteCapabilityVia(this.proofHost, input) }
-  async prove_boolean_or_timing_diff(input: BooleanOrTimingDiffInput | Record<string, unknown>): Promise<DifferentialProof> {
-    const res = await this.callProof<DifferentialProof>('prove.differential', input, 'prove_boolean_or_timing_diff requires { control, variant, mode: "boolean"|"timing", rounds? }.', 120_000)
-    if (res.exchanges) res.exchanges = { control: res.exchanges.control.map(hydrateExchange), variant: res.exchanges.variant.map(hydrateExchange) }; return res
-  }
-  async prove_oob_callback(input: OobCallbackInput | Record<string, unknown>): Promise<OobCallbackProof> {
-    const raw = input as Record<string, unknown>, timeoutMs = Number(raw.timeoutMs ?? 6_000); let res: OobCallbackProof
-    if (typeof raw.inject === 'function') {
-      const injectFn = raw.inject as (canary: OobHandle) => Promise<HttpExchange | void> | HttpExchange | void
-      const started = await this.callRpc('prove.oob', { phase: 'start', ...(raw.token ? { token: raw.token } : {}), ...(raw.immediateMs !== undefined ? { immediateMs: Number(raw.immediateMs) } : {}), ...(raw.windowMs !== undefined ? { windowMs: Number(raw.windowMs) } : {}) }, 30_000) as { handle: OobHandle; subscription: Record<string, unknown> }
-      let injection: HttpExchange | null = null, injectionError: string | null = null; try { injection = (await injectFn(started.handle)) ?? null } catch (err) { injectionError = err instanceof Error ? err.message : 'OOB injection failed.' }
-      res = await this.callRpc('prove.oob', { phase: 'finish', handle: started.handle, subscription: started.subscription, ...(injection ? { injection } : {}), ...(injectionError ? { injectionError } : {}), ...(raw.immediateMs !== undefined ? { immediateMs: Number(raw.immediateMs) } : {}), timeoutMs, ...(raw.message ? { message: raw.message } : {}) }, timeoutMs + 15_000) as OobCallbackProof
-    } else { res = await this.callRpc('prove.oob', normalizeProofCapabilities(raw) as Record<string, unknown>, timeoutMs + 20_000) as OobCallbackProof }
-    if (res.claim) this.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); return res
-  }
+  prove_boolean_or_timing_diff(input: BooleanOrTimingDiffInput | Record<string, unknown>): Promise<DifferentialProof> {
+    return proveDifferentialVia(this.proofHost, input) }
+  prove_oob_callback(input: OobCallbackInput | Record<string, unknown>): Promise<OobCallbackProof> {
+    return proveOobCallbackVia(this.proofHost, input) }
   async prove_race_burst(input: RaceBurstInput | Record<string, unknown>): Promise<RaceBurstProof> {
     const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>, reqCount = Array.isArray(raw.requests) ? raw.requests.length : 0
     const res = hydrateFields(await this.callRpc('prove.race', normalizeProofCapabilities(raw) as Record<string, unknown>, Math.max(40_000, Math.min(80_000, 25_000 + reqCount * 2_000))) as Record<string, unknown>, ['baseline', 'post', 'serial', 'serialPost']) as unknown as RaceBurstProof
@@ -638,7 +680,8 @@ export class VerifyContext {
     }
     return res
   }
-  prove_injection_differential(input: InjectionDifferentialInput | Record<string, unknown>): Promise<InjectionDifferentialProof> { return this.callProof<InjectionDifferentialProof>('prove.injection', input, 'prove_injection_differential requires { control, probe, expectedOutput?, vulnClass? }.', 70_000, ['control', 'probe']) }
+  prove_injection_differential(input: InjectionDifferentialInput | Record<string, unknown>): Promise<InjectionDifferentialProof> {
+    return proveInjectionVia(this.proofHost, input) }
   prove_signed_url_mint(input: SignedUrlMintInput | Record<string, unknown>): Promise<SignedUrlMintProof> { return this.callProof<SignedUrlMintProof>('prove.signedUrlMint', input, 'prove_signed_url_mint requires { control, probe } (or route + controlBody/probeBody, or controlExchangeId/probeExchangeId).', 70_000, ['control', 'probe']) }
   proveAccessBoundary(i: AccessBoundaryInput | Record<string, unknown>) { return this.prove_access_boundary(i) }; provePersistedMutation(i: PersistedMutationInput | Record<string, unknown>) { return this.prove_persisted_mutation(i) }; proveBooleanOrTimingDiff(i: BooleanOrTimingDiffInput | Record<string, unknown>) { return this.prove_boolean_or_timing_diff(i) }
   proveInjectionDifferential(i: InjectionDifferentialInput | Record<string, unknown>) { return this.prove_injection_differential(i) }; proveSignedUrlMint(i: SignedUrlMintInput | Record<string, unknown>) { return this.prove_signed_url_mint(i) }; proveOobCallback(i: OobCallbackInput | Record<string, unknown>) { return this.prove_oob_callback(i) }; proveRaceBurst(i: RaceBurstInput | Record<string, unknown>) { return this.prove_race_burst(i) }

@@ -32,6 +32,7 @@ import {
   withReproducerPrimitives,
 } from '../src/server/verify/script/plain-reproducer-shim.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { createReproducerContext } from '../worker/kovo_verify/reproducer.ts'
 
 const ORIGIN = 'http://127.0.0.1:4010'
 const ROUTE = '/render'
@@ -188,6 +189,30 @@ describe('ctx.prove non-AuthZ parity', () => {
       ],
     )
     await assert.rejects(() => ctx.prove.injection(null as never), /requires an argument object/)
+  })
+
+  test('plain reproducer runtime exposes the same ctx.prove surface and op routing as the staged SDK (mode parity)', async () => {
+    const plainCalls: Call[] = []
+    const { ctx: plain } = createReproducerContext({
+      context: { runId: 'run-parity', targetOrigins: [ORIGIN] },
+      rpc: async (op, args) => {
+        plainCalls.push({ op, args })
+        return { ok: false, confirmed: false }
+      },
+    })
+    const { ctx: staged, calls: stagedCalls } = stubContext()
+    assert.deepEqual(Object.keys(plain.prove).sort(), Object.keys(staged.prove).sort())
+    for (const m of NON_AUTHZ_PROVE_SDK_METHODS)
+      assert.equal(typeof plain.prove[m], 'function', `plain ctx.prove.${m}`)
+    for (const c of [plain, staged]) {
+      await c.prove.booleanDiff({ control: '/a', variant: '/b', mode: 'timing' })
+      await c.prove.timingDiff({ control: '/a', variant: '/b' })
+      await c.prove.injection({ control: '/a', probe: '/b' })
+      await c.prove.oob({ target: '/a' })
+    }
+    const shape = (calls: Call[]) => calls.map(c => [c.op, c.args.mode ?? null])
+    assert.deepEqual(shape(plainCalls), shape(stagedCalls))
+    await assert.rejects(() => plain.prove.oob([] as never), /requires an argument object/)
   })
 })
 
