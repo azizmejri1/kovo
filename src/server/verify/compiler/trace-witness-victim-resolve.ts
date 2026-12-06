@@ -275,12 +275,9 @@ export function resolveVictimBackSetup(args: {
     .reverse()
   const mintedOf = (s: TraceStep): string[] => {
     const sent = `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
-    return [
-      ...extractFlightAwareJsonLeaves(
-        s.fact.rawResponseBody,
-        s.fact.responseHeaders,
-      ).leaves.values(),
-    ].filter(v => !sent.includes(v))
+    const walk = extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders)
+    if (walk.truncated) args.onTruncated?.('back_resolve_minted', s.fact.exchangeId)
+    return [...walk.leaves.values()].filter(v => !sent.includes(v))
   }
   const direct =
     earlier.find(s => mintedOf(s).some(v => carried.has(v))) ??
@@ -404,12 +401,9 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
   const responseValues = (s: TraceStep): Set<string> => {
     let set = respValsCache.get(s.fact.exchangeId)
     if (!set) {
-      set = new Set(
-        extractFlightAwareJsonLeaves(
-          s.fact.rawResponseBody,
-          s.fact.responseHeaders,
-        ).leaves.values(),
-      )
+      const walk = extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders)
+      if (walk.truncated) onTruncated?.('readback_values', s.fact.exchangeId)
+      set = new Set(walk.leaves.values())
       respValsCache.set(s.fact.exchangeId, set)
     }
     return set

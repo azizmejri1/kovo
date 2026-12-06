@@ -189,7 +189,12 @@ export function extractFlightAwareJsonLeaves(
 }
 
 /** Planner stage whose bounded response walk hit `WITNESS_RESPONSE_MAX_JSON_LEAVES` / `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. */
-export type LeafTruncationStage = 'response_own_id' | 'minted_entity_ids' | 'readback_echo'
+export type LeafTruncationStage =
+  | 'response_own_id'
+  | 'minted_entity_ids'
+  | 'readback_echo'
+  | 'back_resolve_minted'
+  | 'readback_values'
 export type LeafTruncationSink = (stage: LeafTruncationStage, exchangeId: string) => void
 const leafTruncationSinks = new WeakMap<object, LeafTruncationSink>()
 

@@ -32,7 +32,11 @@ import {
   mintedEntityIdsOf,
   seedSlotsOf,
 } from '../src/server/verify/compiler/trace-witness-seed-slots.ts'
-import { findVictimParentOwnershipRead } from '../src/server/verify/compiler/trace-witness-victim-resolve.ts'
+import {
+  findVictimParentOwnershipRead,
+  resolveVictimBackSetup,
+  selectWitnessReadback,
+} from '../src/server/verify/compiler/trace-witness-victim-resolve.ts'
 import {
   VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
   WITNESS_RESPONSE_MAX_JSON_LEAVES,
@@ -1093,4 +1097,46 @@ test('8: response walks past the leaf-count / depth budget report truncation tel
   assert.deepEqual(counters, [
     'verify.witness_replay.response_leaf_truncated.readback_echo|witness_replay',
   ])
+  // Back-resolve minted-id walk and readback response-value walk report their own clipped stages.
+  // (Read via an accessor: earlier assert.deepEqual calls narrowed `clips`.)
+  const clipped = (): ReadonlyArray<[LeafTruncationStage, string]> => clips
+  clips.length = 0
+  const terminalStep = mk(
+    'ex_term_unit',
+    'org_a_owner',
+    'DELETE',
+    '/api/items/itm_v1',
+    '{"ok":true}',
+  )
+  resolveVictimBackSetup({
+    personas: makePersonas('http://unit.local'),
+    steps: [terminalStep],
+    terminal: terminalStep,
+    earlierWrites: [wideCreate],
+    uncitedOk: () => [],
+    attackerOwned: () => new Set(),
+    tenantHeadersByTenant: new Map(),
+    onTruncated,
+  })
+  assert.deepEqual(
+    clipped().filter(([stage]) => stage === 'back_resolve_minted'),
+    [['back_resolve_minted', 'ex_wide_create']],
+  )
+  clips.length = 0
+  selectWitnessReadback({
+    steps: [wideList],
+    terminal: terminalStep,
+    setup: [wideCreate],
+    victimPersona: 'org_b_owner',
+    sameTenantAsTerminal: false,
+    seedValues: [],
+    boundValues: [],
+    sharedParentIds: [],
+    loggedAll: () => [],
+    onTruncated,
+  })
+  assert.ok(
+    clipped().some(([stage, ex]) => stage === 'readback_values' && ex === 'ex_wide_create'),
+    `readback_values clip missing: ${JSON.stringify(clips)}`,
+  )
 })
