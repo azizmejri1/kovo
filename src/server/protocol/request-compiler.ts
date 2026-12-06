@@ -246,7 +246,7 @@ function verifyOperationIdentity(
       if (Number.isInteger(idx)) patchedPathIndices.add(idx)
     }
   }
-  if (tpl.decoded.transport !== 'rest' || patchedPathIndices.size === 0) {
+  if (patchedPathIndices.size === 0) {
     if (post.operationKey !== tpl.operationKey) {
       return {
         ok: false,
@@ -255,23 +255,31 @@ function verifyOperationIdentity(
     }
     return { ok: true, operationKey: post.operationKey }
   }
+  // A rebound path segment is an intentional fresh-entity projection (a victim id minted this round): identity holds
+  // on transport (checked above), method, the multiplexed operation selector (`opId`), and every UNPATCHED segment.
+  // This is the same rule REST always used; Next.js Server Action / tRPC / GraphQL paths that carry a fresh entity id
+  // must not drift the whole operation key (`operation_identity_drift` -> `frame_compile_failed` preflight).
   if (post.key.method !== tpl.decoded.key.method) {
     return {
       ok: false,
-      detail: `REST method drifted: ${tpl.decoded.key.method} -> ${post.key.method}`,
+      detail: `method drifted: ${tpl.decoded.key.method} -> ${post.key.method}`,
     }
+  }
+  // REST's opId is derived from the (freshly rebound) path, so only a multiplexed operation selector must be stable.
+  if (tpl.decoded.transport !== 'rest' && post.key.opId !== tpl.decoded.key.opId) {
+    return { ok: false, detail: `opId drifted: ${tpl.decoded.key.opId} -> ${post.key.opId}` }
   }
   const origSegs = tpl.tree.framing.pathSegments
   const postSegs = curTree.framing.pathSegments
   if (postSegs.length !== origSegs.length) {
     return {
       ok: false,
-      detail: `REST path segment count drifted: ${origSegs.length} -> ${postSegs.length}`,
+      detail: `path segment count drifted: ${origSegs.length} -> ${postSegs.length}`,
     }
   }
   for (let i = 0; i < origSegs.length; i += 1) {
     if (!patchedPathIndices.has(i) && postSegs[i] !== origSegs[i]) {
-      return { ok: false, detail: `unpatched REST path segment ${i} drifted` }
+      return { ok: false, detail: `unpatched path segment ${i} drifted` }
     }
   }
   const hasParamTpl =
@@ -280,10 +288,11 @@ function verifyOperationIdentity(
   if (hasParamTpl) {
     for (const idx of patchedPathIndices) {
       if (tpl.tree.nodes.get(`path.${idx}`)?.meta?.isTemplateParam !== true) {
-        return { ok: false, detail: `static REST path segment ${idx} mutated against pathTemplate` }
+        return { ok: false, detail: `static path segment ${idx} mutated against pathTemplate` }
       }
     }
   }
+  // The canonical operation key never carries a fresh per-round entity id (the path template is the identity).
   return { ok: true, operationKey: tpl.operationKey }
 }
 
