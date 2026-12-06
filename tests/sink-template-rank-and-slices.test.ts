@@ -151,6 +151,37 @@ describe('live-bound sink hypothesis risk', () => {
     })
     assert.ok(live > offline)
   })
+  it('a concrete dispatch guard outranks an unguarded free-param hint at equal tier and unbound count', () => {
+    const op = 'http:GET /a'
+    const guarded = sinkHypothesisRisk({
+      hops: 1,
+      unboundParams: ['q'],
+      operationKey: op,
+      routeMatchTier: 2,
+      requestShapeHint: 'GET query params: fmt=feed, q=<expr>',
+    })
+    const unguarded = sinkHypothesisRisk({
+      hops: 0,
+      unboundParams: ['action'],
+      operationKey: op,
+      routeMatchTier: 2,
+      requestShapeHint: 'GET query params: action=<expr>',
+    })
+    assert.ok(guarded > unguarded)
+  })
+  it('a dispatch guard never crosses a route evidence tier', () => {
+    const op = 'http:GET /a'
+    const guarded = { hops: MAX_SINK_CALL_DEPTH, unboundParams: ['q'], operationKey: op }
+    const wide = { hops: 0, unboundParams: Array.from({ length: 40 }, (_, i) => `p${i}`) }
+    assert.ok(
+      sinkHypothesisRisk({ ...wide, operationKey: op, routeMatchTier: 3 }) >
+        sinkHypothesisRisk({
+          ...guarded,
+          routeMatchTier: 2,
+          requestShapeHint: 'GET query params: k=v',
+        }),
+    )
+  })
 })
 
 describe('per-cause template truncation telemetry', () => {
