@@ -25,6 +25,8 @@ import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extrac
 import * as cg from './sink-callgraph-binder.ts'
 import { buildSinkEntryIndex, dataBindingLabels, resolveEntryHandler } from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
+import * as ps from './sink-polyglot-scope.ts'
+import * as er from './sink-entry-records.ts'
 
 export type SinkFamily =
   | 'orm_tenant_scope'
@@ -540,9 +542,12 @@ function roleTierFamily(entries: readonly Entry[], mk: (e: Entry) => Emit): void
   const groups = new Map<string, Map<string, Entry>>()
   for (const e of entries.filter(x => x.mutation)) {
     const router = e.rec.pathTemplate.replace('#trpc:', '').split('.').slice(0, -1).join('.')
-    const key = e.kind === 'trpc' ? `trpc|${router}` : `${e.kind}|${e.rec.sourceFile}`
+    // Polyglot siblings share a route group: the declaring file AND its mount chain (Go `Group`, Django `include`).
+    const poly = e.kind === 'polyglot_controller' ? `|${e.rec.mountChain.join('')}` : ''
+    const key = e.kind === 'trpc' ? `trpc|${router}` : `${e.kind}|${e.rec.sourceFile}${poly}`
     const group = groups.get(key) ?? new Map<string, Entry>()
-    const loc = `${e.rec.sourceFile}:${e.rec.line}`
+    const at = e.rec.handler ?? { file: e.rec.sourceFile, line: e.rec.line }
+    const loc = `${at.file}:${at.line}`
     groups.set(key, group.set(loc, group.get(loc) ?? e))
   }
   const admin = cg.tierRank('tenant_admin_or_owner')
@@ -556,13 +561,8 @@ function roleTierFamily(entries: readonly Entry[], mk: (e: Entry) => Emit): void
       const why =
         `${e.name} enforces only ${e.tier} while ${strong.length}/${sibs.length} sibling mutation(s) ` +
         `(${strong.map(s => s.name).join(', ')}) enforce tenant_admin_or_owner`
-      mk(e)(
-        'weak_or_missing_role_guard',
-        { file: e.rec.sourceFile, depth: 0 },
-        e.rec.line,
-        [e.tier],
-        why,
-      )
+      const at = e.rec.handler ?? { file: e.rec.sourceFile, line: e.rec.line }
+      mk(e)('weak_or_missing_role_guard', { file: at.file, depth: 0 }, at.line, [e.tier], why)
     }
   }
 }
@@ -588,7 +588,13 @@ function authFamily(entries: readonly Entry[], g: cg.SinkCallGraph, mk: (e: Entr
     if (e.kind === 'polyglot_controller') {
       // A route-table verb whose controller action never resolved has an unknown guard lineage: no evidence either way.
       if (!e.rec.handler && ROUTE_TABLE.has(e.rec.framework)) continue
-      unauth.set(e, e.rec.guardChain.length === 0)
+      if (
+        e.rec.framework === 'django' &&
+        ps.drfDefaultAuth(g.files) &&
+        !ps.optsOutOfAuth(e.rec, g.files)
+      )
+        continue
+      unauth.set(e, e.rec.guardChain.every(ps.isOpenGuard))
       continue
     }
     const data = dataBindingLabels(g, e.rec.sourceFile, e.rec.line)
@@ -601,7 +607,9 @@ function authFamily(entries: readonly Entry[], g: cg.SinkCallGraph, mk: (e: Entr
     const sibs = [...unauth].filter(([s]) => s !== e && s.rec.framework === e.rec.framework)
     const guarded = sibs.filter(([, o]) => !o).length
     // Only a proven record (every path piece and mount edge bound in the AST) shows its WHOLE chain.
-    const visible = VISIBLE_CHAIN.has(e.rec.framework) && e.rec.provenance === 'proven'
+    const visible =
+      (VISIBLE_CHAIN.has(e.rec.framework) && e.rec.provenance === 'proven') ||
+      ps.optsOutOfAuth(e.rec, g.files)
     if (!visible && (guarded === 0 || guarded * 2 < sibs.length)) continue
     const why = visible
       ? `${e.rec.method} ${e.name} mutates state with no authentication middleware or identity check`
@@ -610,46 +618,6 @@ function authFamily(entries: readonly Entry[], g: cg.SinkCallGraph, mk: (e: Entr
     const names = e.inputKeys.length ? e.inputKeys : e.rec.paramSlots.map(p => p.name)
     mk(e)('missing_authentication', { file: at.file, depth: 0 }, at.line, names, why)
   }
-}
-
-/** SDL root fields with no IR record bind to a same-named resolver member (AST, see {@link cg.resolverMemberLine}). */
-function sdlRecords(
-  ops: readonly dao.GraphqlSdlOperation[],
-  records: readonly RouteGuardIRRecord[],
-  g: cg.SinkCallGraph,
-): RouteGuardIRRecord[] {
-  const out: RouteGuardIRRecord[] = []
-  const seen = new Set(records.filter(r => r.protocol === 'graphql').map(r => r.pathTemplate))
-  for (const op of ops) {
-    const pathTemplate = `#gql:${op.field}`
-    const method = op.type.toUpperCase()
-    for (const rel of seen.has(pathTemplate) ? [] : g.files.keys()) {
-      const sf = cg.isTsLike(rel) ? g.sourceFile(rel) : undefined
-      const line = sf && cg.resolverMemberLine(sf, op.field, op.type)
-      if (!line) continue
-      const opKey = `graphql:${method} ${pathTemplate}`
-      const extra = {
-        mountChain: [],
-        guardChain: [],
-        paramSlots: [],
-        provenance: 'inferred' as const,
-      }
-      out.push({
-        opKey,
-        protocol: 'graphql',
-        framework: 'graphql',
-        method,
-        pathTemplate,
-        sourceFile: rel,
-        line,
-        ...extra,
-        confidence: 0.4,
-      })
-      seen.add(pathTemplate)
-      break
-    }
-  }
-  return out
 }
 
 /** Compile route-bound sink hypotheses from the unified route IR over one repo (bounded, total). */
@@ -711,7 +679,9 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       })
     }
   const entries: Entry[] = []
-  for (const rec of [...routeIr, ...sdlRecords(input.sdlOperations ?? [], routeIr, g)]) {
+  // Python / Go route-table records bind to their handler bodies (one record per class-based-view verb).
+  const records = routeIr.flatMap(r => er.expandPolyglotRecord(r, g.files))
+  for (const rec of [...records, ...er.sdlRecords(input.sdlOperations ?? [], routeIr, g)]) {
     if (!g.files.has(rec.sourceFile)) {
       unresolved += cg.underRelRoots(rec.sourceFile, index.roots) ? 1 : 0
       continue
@@ -730,8 +700,12 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     }
     if (poly) {
       const e: Entry = { ...base, name: rec.pathTemplate, inputKeys: [], reached: [] }
-      if (pf.polyglotEntry(rec, e.name, g.files, extra, mk(e))) entries.push(e)
-      else unresolved += 1
+      if (!pf.polyglotEntry(rec, e.name, g.files, extra, mk(e))) unresolved += 1
+      else {
+        e.tier = entryTier(e, g) // route / mount / class guard chain only (no TS reach)
+        entries.push(e)
+        ps.polyglotScopeFamily(rec, e.name, g.files, mk(e))
+      }
       continue
     }
     const fn = resolveEntryHandler(g, rec.sourceFile, rec.line)
@@ -760,8 +734,9 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     stepUpFamily(e, g, emit)
     identityFamily(e, g, emit)
   }
+  // Ruby / Java / PHP / Rust tiers are not modeled from their guard chains yet (no evidence either way).
   roleTierFamily(
-    entries.filter(e => e.kind !== 'polyglot_controller'),
+    entries.filter(e => e.kind !== 'polyglot_controller' || /\.(?:py|go)$/.test(e.rec.sourceFile)),
     mk,
   )
   authFamily(entries, g, mk)
