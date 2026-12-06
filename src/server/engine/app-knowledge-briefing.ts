@@ -3,9 +3,21 @@
  * the frozen `ProtocolSurface` (sink hypotheses first, then role premises, Server Actions, tRPC, GraphQL, tenant
  * headers) that leads every swarm worker's kickoff. Bounded only by the caller's character budget (default: the
  * context-window ceiling `APP_KNOWLEDGE_BRIEFING_MAX_CHARS`); every dropped row is counted in `truncated`.
+ *
+ * Live Wire Contract & Captured Anomalies (`liveWireContractLanes`): budget lanes for the Persona World State page —
+ * the detected tRPC transformer (`superjson` | `plain`, from captured wire through the shared slot codec) with its
+ * exact GET / POST wire template, each persona's observed non-secret tenant headers, high-signal captured anomalies
+ * pointing at `ctx.captured()` / `ctx.replay()` with their pre-recorded `hostExchangeId`s, and every working wire
+ * template ranked by richness (the page allocator trims and counts the remainder).
  */
+import {
+  detectTrpcSuperjson,
+  type ExploreProtocolFrame,
+} from '../verify/rpc/explore-rpc-protocol.ts'
 import type { ProtocolSurface } from './app-knowledge-index.ts'
 import type { GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
+import type { PromptLane } from './prompt-budget.ts'
+import type { WireExemplar } from './wire-template-catalog.ts'
 
 export type BriefingSection =
   | 'sink_hypotheses'
@@ -171,4 +183,143 @@ export function renderTurnOneBriefing(
   lines.push(footer)
   const text = lines.join('\n')
   return { text, stats: { chars: text.length, listed, truncated, charBudgetHit } }
+}
+
+// ---- Live Wire Contract & Captured Anomalies (Persona World State lanes) ------------------------------------------
+
+/** Secret-free observed tenant header of one persona (`PersonaObjectLedger.listTenantHeaders` row). */
+export interface LiveWireTenantHeader {
+  readonly personaId: string
+  readonly headerName: string
+  readonly value: string
+}
+
+/** Captured differential anomaly pointing at a replayable template (`ctx.captured()` / `ctx.replay()`). */
+export interface LiveWireAnomaly {
+  readonly captureId: string
+  readonly operationKey: string
+  readonly diffClass?: string
+  readonly persona?: string | null
+  readonly exchangeIds: readonly string[]
+}
+
+export interface LiveWireContractInput {
+  /** Working wire templates, richest first (rendered whole; the page allocator trims and counts). */
+  readonly wireTemplates?: readonly WireExemplar[]
+  readonly tenantHeaders?: readonly LiveWireTenantHeader[]
+  readonly anomalies?: readonly LiveWireAnomaly[]
+  /** One-line renderer for a working template (the Persona World State exemplar format). */
+  readonly formatTemplate?: (ex: WireExemplar) => string
+}
+
+const isTrpcExemplar = (ex: WireExemplar): boolean =>
+  ex.redactedBodySkeleton?.kind === 'trpc' ||
+  Boolean(ex.protocolHeaders.xTrpcSource) ||
+  (ex.operationKey ?? '').includes('#trpc:')
+
+/** Redacted wire exemplars as protocol-detection frames (body skeletons keep the envelope keys). */
+export function wireExemplarProtocolFrames(
+  exemplars: readonly WireExemplar[],
+): ExploreProtocolFrame[] {
+  return exemplars.map(ex => {
+    const shape = ex.redactedBodySkeleton?.jsonShape
+    const ct = ex.protocolHeaders.contentType
+    return {
+      method: ex.method,
+      pathAndQuery: ex.path,
+      ...(ct ? { headers: { 'content-type': ct } } : {}),
+      body: shape === undefined ? null : JSON.stringify(shape),
+      ...(isTrpcExemplar(ex) ? { transport: 'trpc' } : {}),
+    }
+  })
+}
+
+/** Detected tRPC transformer over captured templates (`undefined` when no tRPC template carries a signal). */
+export function detectWireTrpcTransformer(
+  exemplars: readonly WireExemplar[],
+): 'superjson' | 'plain' | undefined {
+  const verdict = detectTrpcSuperjson(wireExemplarProtocolFrames(exemplars.filter(isTrpcExemplar)))
+  return verdict === undefined ? undefined : verdict ? 'superjson' : 'plain'
+}
+
+function wireContractRows(templates: readonly WireExemplar[]): string[] {
+  const transformer = detectWireTrpcTransformer(templates)
+  if (!transformer) return []
+  const input = transformer === 'superjson' ? '{"json":<input>}' : '<input>'
+  const rows = [
+    `tRPC transformer: ${transformer} — query GET <mount>/<procedure>?input=<url-encoded ${input}>; ` +
+      `mutation POST <mount>/<procedure> body ${input} (ctx.trpc frames this automatically)`,
+  ]
+  const trpc = templates.filter(isTrpcExemplar)
+  for (const ex of [trpc.find(t => t.method === 'GET'), trpc.find(t => t.method !== 'GET')])
+    if (ex)
+      rows.push(
+        `captured ${ex.method} ${ex.origin}${ex.path} [status=${ex.responseStatus}; persona=${ex.personaLabel}]`,
+      )
+  return rows
+}
+
+function tenantHeaderRows(headers: readonly LiveWireTenantHeader[]): string[] {
+  const byPersona = new Map<string, string[]>()
+  for (const h of headers) {
+    const pairs = byPersona.get(h.personaId) ?? []
+    const pair = `${h.headerName}=${h.value}`
+    if (!pairs.includes(pair)) byPersona.set(h.personaId, [...pairs, pair])
+  }
+  return [...byPersona.keys()].sort().map(p => `${p}: ${byPersona.get(p)!.join(', ')}`)
+}
+
+function anomalyRows(anomalies: readonly LiveWireAnomaly[]): string[] {
+  return anomalies.map(a => {
+    const ids = a.exchangeIds.length > 0 ? ` hostExchangeIds=${a.exchangeIds.join(',')}` : ''
+    return (
+      `captureId=${a.captureId} ${a.operationKey}` +
+      `${a.diffClass ? ` diff=${a.diffClass}` : ''}${a.persona ? ` persona=${a.persona}` : ''}${ids}` +
+      ` -> ctx.replay("${a.captureId}", { persona })`
+    )
+  })
+}
+
+/**
+ * Persona World State lanes for the Live Wire Contract & Captured Anomalies section: wire contract, persona tenant
+ * headers, and anomalies at priority 1 (small, high-signal), working templates at priority 2. Pure and byte-stable.
+ */
+export function liveWireContractLanes(input: LiveWireContractInput): PromptLane[] {
+  const templates = input.wireTemplates ?? []
+  const lanes: PromptLane[] = [
+    {
+      id: 'live_wire_contract',
+      priority: 1,
+      header: 'Live Wire Contract (captured protocol framing; reuse it verbatim):',
+      items: wireContractRows(templates),
+    },
+    {
+      id: 'persona_tenant_headers',
+      priority: 1,
+      header:
+        'Observed tenant headers per persona (auto-attached by ctx.trpc / ctx.gql / ctx.nextAction / ' +
+        'ctx.replay; pass opts.headers to swap for cross-tenant checks):',
+      items: tenantHeaderRows(input.tenantHeaders ?? []),
+    },
+    {
+      id: 'autorize_anomalies',
+      priority: 1,
+      header:
+        'Captured anomalies (ctx.captured({ anomalyOnly: true }) lists them; ctx.replay(captureId, { persona }) ' +
+        're-sends one host-side):',
+      items: anomalyRows(input.anomalies ?? []),
+      reach: 'ctx.captured({ anomalyOnly: true })',
+    },
+  ]
+  if (input.formatTemplate)
+    lanes.push({
+      id: 'wire_templates',
+      priority: 2,
+      header:
+        'Working redacted wire templates (reuse exact protocol headers and body skeletons; ' +
+        'ctx.captured() returns the concrete frames):',
+      items: templates.map(input.formatTemplate),
+      reach: 'ctx.captured()',
+    })
+  return lanes
 }

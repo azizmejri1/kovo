@@ -22,7 +22,12 @@
  *
  * Catalog-seeded Turn 1: optional `surface` (static + live Server Actions, tRPC procedures, GraphQL operations,
  * resolved tRPC mount + SuperJSON flag) hydrates `ctx.actions()` / `ctx.nextAction(exportNameOrId, ...)` /
- * `ctx.trpc` framing, and an optional secret-free `personaLedger` backs `ctx.ids(persona?)`.
+ * `ctx.trpc` framing, and an optional secret-free `personaLedger` backs `ctx.ids(persona?)` and auto-attaches each
+ * persona's observed tenant headers to `ctx.nextAction` / `ctx.trpc` / `ctx.gql` / `ctx.replay` (caller headers win).
+ * Captured wire (`explore-rpc-captured.ts`): `ctx.captured(filter?)` lists secret-scrubbed concrete templates from the
+ * optional `capturedWireStore` (else the host-recorded exchange plane); `ctx.replay(captureId, opts?)` re-sends one
+ * host-side through the broker as any persona (fresh credentials + CSRF binding), counted on
+ * `autorize.repl.template_replays`. SuperJSON framing unset by the catalog is detected from captured tRPC frames.
  *
  * Owner calls are auto-tagged `arm: 'setup'` (seeding the caller's own data is setup, not a probe) unless the
  * script set an explicit arm: explicit `ownerPersonas` only; with no owner set, home-tenant personas that are not
@@ -44,8 +49,6 @@ import {
   selfGrantPersonasOf,
   type SelfGrantGuardIndex,
 } from '../../boundary/cross-tenant-self-grant-guard.ts'
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { relative, resolve, sep } from 'node:path'
 import type { HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
@@ -56,15 +59,27 @@ import type { VerifyTranscriptRecord } from '../../verify-claims.ts'
 import {
   assertAuthChannel,
   catalogActionSummaries,
+  detectTrpcSuperjson,
   personaIdsView,
   resolveNextActionArgs,
   shapeGql,
   shapeNextAction,
   shapeTrpc,
+  tenantHeaderDefaults,
   type ExploreActionSummary,
   type ExplorePersonaLedgerPort,
   type ExploreProtocolSurface,
 } from './explore-rpc-protocol.ts'
+import {
+  AUTORIZE_REPL_TEMPLATE_REPLAYS,
+  capturedListView,
+  capturedProtocolFrames,
+  capturedStoreFromExchanges,
+  personaCredentialHeaders,
+  prepareCapturedReplay,
+  type ExploreCapturedWireStore,
+} from './explore-rpc-captured.ts'
+import { listRepoDir, readRepoFile } from './explore-rpc-repos.ts'
 import { VerifyRpcServer } from './verify-rpc.ts'
 import type { VerifyRpcSessionOptions, RpcPayload } from './verify-rpc-types.ts'
 
@@ -73,7 +88,7 @@ export const CROSS_TENANT_PERSONA_INVITE_BLOCKED = 'cross_tenant_persona_invite_
 const EXPLORE_RPC_MODE = 'explore'
 
 /** Exploration RPC surface (the container-side `ctx` prelude calls exactly these ops). */
-const EXPLORE_RPC_OPS = [
+export const EXPLORE_RPC_OPS = [
   'ctx.hello',
   'ctx.http',
   'ctx.browser',
@@ -91,17 +106,16 @@ const EXPLORE_RPC_OPS = [
   'ctx.gql',
   'ctx.seal',
   'ctx.ids',
+  'ctx.captured',
+  'ctx.replay',
 ] as const
 export type ExploreRpcOp = (typeof EXPLORE_RPC_OPS)[number]
 
 const EXPLORE_OP_SET: ReadonlySet<string> = new Set(EXPLORE_RPC_OPS)
 const RECORDED_OPS: ReadonlySet<string> = new Set(['http', 'http2', 'race', 'browser'])
 const EXPLICIT_ARM_KEYS = ['arm', 'sessionGroupRole'] as const
-const MAX_REPO_READ_BYTES = 256 * 1024
 // kovo-cap: render:per-exchange body preview in the model-facing exchange list (scripts get full bodies)
 const BODY_PREVIEW_CHARS = 2048
-// kovo-cap: physical:REPO_DIR_LIST_OOM_GUARD
-const MAX_REPO_LIST_ENTRIES = 500
 // kovo-cap: render:echoed unsupported-op label in the RPC error
 const MAX_SAFE_OP_CHARS = 40
 // kovo-cap: physical:per-call decode window over the newest recorded exchanges (ctx.world / ctx.actions)
@@ -136,6 +150,12 @@ export type ExploreSeamEvent =
       readonly granteeHandle: string
       readonly granteeTenant: string
     }
+  | {
+      /** One captured template replayed host-side (`count` = 1 replay request). */
+      readonly name: typeof AUTORIZE_REPL_TEMPLATE_REPLAYS
+      readonly count: 1
+      readonly op: ExploreRpcOp
+    }
 
 export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   /** Run fact log every broker exchange is mirrored into (keyed by its real host exchange id). */
@@ -150,6 +170,8 @@ export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   readonly surface?: ExploreProtocolSurface
   /** Secret-free run `PersonaObjectLedger` view (resource ids + observed tenant headers) behind `ctx.ids()`. */
   readonly personaLedger?: ExplorePersonaLedgerPort
+  /** Captured working wire templates behind `ctx.captured()` / `ctx.replay()` (else the recorded exchange plane). */
+  readonly capturedWireStore?: ExploreCapturedWireStore
   readonly onSeamEvent?: (event: ExploreSeamEvent) => void
 }
 
@@ -186,6 +208,7 @@ interface ObservedRequest {
   readonly persona: string | null
   readonly headers: Readonly<Record<string, string>>
   readonly body: string | null
+  readonly responseBody: string | null
 }
 
 /** Newest-last decode window plus explicit truncation facts (a `MAX_OBSERVED_SCAN` hit is never silent). */
@@ -221,6 +244,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
   private readonly sealedSelectors = new Map<string, string>()
   private readonly ownerSet: ReadonlySet<string>
   private readonly selfGrantIndex: SelfGrantGuardIndex
+  private readonly observedStore = capturedStoreFromExchanges(() => this.observedRequests().items)
 
   constructor(options: ExploreRpcServerOptions) {
     super(options)
@@ -303,9 +327,9 @@ export class ExploreRpcServer extends VerifyRpcServer {
       case 'ctx.deriveCredential':
         return this.deriveCredential(args, nonce)
       case 'ctx.repos.read':
-        return this.readRepoFile(args)
+        return readRepoFile(this.explore.reposDir, args, t => this.redactForCaller(t))
       case 'ctx.repos.list':
-        return this.listRepoDir(args)
+        return listRepoDir(this.explore.reposDir, args)
       case 'ctx.personas':
         return this.listPersonas()
       case 'ctx.world':
@@ -318,16 +342,28 @@ export class ExploreRpcServer extends VerifyRpcServer {
           this.explore.surface?.serverActions ?? [],
           this.observedServerActions(),
         )
-        return this.handleHttp(this.guarded(shapeNextAction(resolved), args, op), nonce, 'http')
+        const shaped = shapeNextAction(resolved, this.shapeContext(resolved))
+        return this.handleHttp(this.guarded(shaped, args, op), nonce, 'http')
       }
-      case 'ctx.trpc':
+      case 'ctx.trpc': {
+        const shaped = shapeTrpc(args, this.protocolSurface(), this.shapeContext(args))
+        return this.handleHttp(this.guarded(shaped, args, op), nonce, 'http')
+      }
+      case 'ctx.gql':
         return this.handleHttp(
-          this.guarded(shapeTrpc(args, this.explore.surface), args, op),
+          this.guarded(shapeGql(args, this.shapeContext(args)), args, op),
           nonce,
           'http',
         )
-      case 'ctx.gql':
-        return this.handleHttp(this.guarded(shapeGql(args), args, op), nonce, 'http')
+      case 'ctx.captured': {
+        const scrub = (t: string) => this.redactForCaller(t)
+        const store = this.capturedStore()
+        return this.scrubRecord(
+          capturedListView(store, asRecord(args.filter) ?? {}, this.credentialHeaders(), scrub),
+        )
+      }
+      case 'ctx.replay':
+        return this.replayCaptured(args, nonce, op)
       case 'ctx.seal':
         return this.sealSelector(args, nonce)
       case 'ctx.ids': {
@@ -341,6 +377,49 @@ export class ExploreRpcServer extends VerifyRpcServer {
         return this.scrubRecord(JSON.parse(this.redactForCaller(JSON.stringify(view))))
       }
     }
+  }
+
+  /** Acting persona's observed tenant headers (`opts.persona` overrides the positional persona). */
+  private shapeContext(args: Record<string, unknown>): { tenantHeaders: Record<string, string> } {
+    const opts = asRecord(args.opts) ?? {}
+    const persona = nonEmpty(opts.persona === undefined ? args.persona : opts.persona)
+    return { tenantHeaders: tenantHeaderDefaults(this.explore.personaLedger, persona) }
+  }
+
+  /** `surface` with `trpcSuperjson` detected from captured tRPC frames when the catalog left it unset. */
+  private protocolSurface(): ExploreProtocolSurface | undefined {
+    const surface = this.explore.surface
+    if (typeof surface?.trpcSuperjson === 'boolean') return surface
+    const frames = [
+      ...(this.explore.capturedWireStore?.list({ transport: 'trpc' }) ?? []),
+      ...this.observedStore.list({ transport: 'trpc' }),
+    ]
+    const detected = detectTrpcSuperjson(capturedProtocolFrames(frames))
+    return detected === undefined ? surface : { ...surface, trpcSuperjson: detected }
+  }
+
+  private capturedStore(): ExploreCapturedWireStore {
+    return this.explore.capturedWireStore ?? this.observedStore
+  }
+
+  private credentialHeaders(): Set<string> {
+    return personaCredentialHeaders(this.options.grant.personas?.values() ?? [])
+  }
+
+  /** `ctx.replay(captureId, opts?)`: re-send a captured template host-side as `opts.persona` (broker credentials). */
+  private async replayCaptured(args: Record<string, unknown>, nonce: string, op: ExploreRpcOp) {
+    const { frame, persona, request, patched, authArgs } = prepareCapturedReplay(
+      this.capturedStore(),
+      args,
+      {
+        tenantHeadersOf: p => tenantHeaderDefaults(this.explore.personaLedger, p),
+        credentialHeaders: this.credentialHeaders(),
+      },
+    )
+    const sent = await this.handleHttp(this.guarded(request, authArgs, op), nonce, 'http')
+    this.bumpSeamCounter(AUTORIZE_REPL_TEMPLATE_REPLAYS)
+    this.explore.onSeamEvent?.({ name: AUTORIZE_REPL_TEMPLATE_REPLAYS, count: 1, op })
+    return { ...(asRecord(sent) ?? {}), captureId: frame.captureId, persona, patched }
   }
 
   private listPersonas(): ExplorePersonaSummary[] {
@@ -365,6 +444,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
           persona: f.actor,
           headers: f.requestHeaders,
           body: f.rawRequestBody,
+          responseBody: f.rawResponseBody,
         }))
       : this.transcript.list().flatMap(rec =>
           RECORDED_OPS.has(rec.op) && rec.request
@@ -378,6 +458,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
                   persona: rec.request.personaHandle ?? null,
                   headers: rec.request.headers,
                   body: this.exchangeProvenance.get(rec.exchangeId)?.rawRequestBody ?? null,
+                  responseBody: this.rawBodies.get(rec.exchangeId) ?? null,
                 },
               ]
             : [],
@@ -660,60 +741,5 @@ export class ExploreRpcServer extends VerifyRpcServer {
       timestampMs: rec.startedAt,
       durationMs: rec.durationMs,
     })
-  }
-
-  private repoRoot(): string {
-    const dir = this.explore.reposDir
-    if (!dir)
-      throw new Error('ctx.repos is unavailable: no repository snapshot is mounted for this run.')
-    return realpathSync(dir)
-  }
-
-  /** Resolve a caller path strictly inside the repo snapshot (symlink escapes and `..` fail closed). */
-  private resolveRepoPath(raw: unknown): { root: string; abs: string; rel: string } {
-    const root = this.repoRoot()
-    const input = typeof raw === 'string' ? raw.trim() : ''
-    if (input.length > 4096 || input.includes('\0')) throw new Error('ctx.repos path is invalid.')
-    const stripped = input.startsWith('/repos/')
-      ? input.slice('/repos/'.length)
-      : input === '/repos'
-        ? ''
-        : input
-    const inside = (p: string): boolean => p === root || p.startsWith(root + sep)
-    const lexical = resolve(root, stripped.startsWith('/') ? stripped.slice(1) : stripped)
-    if (!inside(lexical)) throw new Error('ctx.repos path escapes the repository snapshot.')
-    let abs: string
-    try {
-      abs = realpathSync(lexical)
-    } catch {
-      throw new Error(`ctx.repos path not found: ${relative(root, lexical) || '.'}`)
-    }
-    if (!inside(abs)) throw new Error('ctx.repos path escapes the repository snapshot.')
-    return { root, abs, rel: relative(root, abs) }
-  }
-
-  private readRepoFile(args: Record<string, unknown>): unknown {
-    const { abs, rel } = this.resolveRepoPath(args.path)
-    const st = statSync(abs)
-    if (!st.isFile()) throw new Error('ctx.repos.read requires a file path.')
-    const truncated = st.size > MAX_REPO_READ_BYTES
-    const buf = readFileSync(abs).subarray(0, MAX_REPO_READ_BYTES)
-    return {
-      path: rel,
-      bytes: st.size,
-      truncated,
-      content: this.redactForCaller(buf.toString('utf8')),
-    }
-  }
-
-  private listRepoDir(args: Record<string, unknown>): unknown {
-    const { abs, rel } = this.resolveRepoPath(args.path ?? '')
-    if (!statSync(abs).isDirectory()) throw new Error('ctx.repos.list requires a directory path.')
-    const all = readdirSync(abs, { withFileTypes: true })
-    const entries = all.slice(0, MAX_REPO_LIST_ENTRIES).map(d => ({
-      name: d.name,
-      kind: d.isDirectory() ? 'dir' : d.isFile() ? 'file' : 'other',
-    }))
-    return { path: rel, entries, truncated: all.length > entries.length }
   }
 }

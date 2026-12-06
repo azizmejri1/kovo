@@ -72,9 +72,23 @@ export interface UniversalProveHost {
    * the exchange has no host wire record). Absent => no recorder is bound and cited exchanges cannot be persisted.
    */
   persistWireExchange?(exchangeId: string): string | null
+  /**
+   * Captured working wire template by `captureId` / `templateId` (credential / CSRF headers already dropped). Lets a
+   * request spec settle a captured template directly; explicit spec fields override the template's.
+   */
+  capturedTemplate?(id: string): CapturedRequestTemplate | undefined
   bump(counter: string): void
   /** Secret + canary scrub of a value leaving for Plane-2. */
   scrubRecord<T>(value: T): T
+}
+
+/** Concrete captured request a prove arm may start from (`UniversalProveHost.capturedTemplate`). */
+export interface CapturedRequestTemplate {
+  readonly origin: string
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly body?: string
 }
 
 // kovo-cap: physical:UNIVERSAL_PROVE_ROUNDS — two isolated rounds with fresh canaries (replay-stability floor).
@@ -151,20 +165,43 @@ function targetOf(host: UniversalProveHost, id: string): RoundOutcome['target'] 
   return { origin: w.origin, method: w.method, path: pathOnly(w.pathAndQuery) }
 }
 
-const requestArgs = (spec: unknown, dflt: string): Arm => {
+const templateIdOf = (spec: unknown): string => str(rec(spec).captureId ?? rec(spec).templateId)
+/** A spec names a request when it carries a path / route or a captured template id. */
+const namesRequest = (spec: unknown): boolean =>
+  Boolean(str(rec(spec).path ?? rec(spec).route) || templateIdOf(spec))
+
+function capturedTemplateOf(
+  host: UniversalProveHost | undefined,
+  id: string,
+): CapturedRequestTemplate | null {
+  if (!id) return null
+  const tpl = host?.capturedTemplate?.(id)
+  if (!tpl)
+    throw new Error(
+      `Unknown captured template "${id.slice(0, 80)}"; list working templates with ctx.captured().`,
+    )
+  return tpl
+}
+
+/** Request spec -> transport args; `captureId` / `templateId` seed every field the spec leaves unset. */
+const requestArgs = (spec: unknown, dflt: string, host?: UniversalProveHost): Arm => {
   const r = rec(spec)
-  const path = str(r.path ?? r.route ?? (typeof spec === 'string' ? spec : ''))
+  const tpl = capturedTemplateOf(host, templateIdOf(spec))
+  const path = str(r.path ?? r.route ?? (typeof spec === 'string' ? spec : '')) || tpl?.pathAndQuery
   if (!path) throw new Error('universal prove request spec requires a path.')
+  const headers = tpl ? { ...tpl.headers, ...rec(r.headers) } : r.headers
   return {
     path,
-    method: str(r.method).toUpperCase() || dflt,
-    ...(r.headers !== undefined ? { headers: r.headers } : {}),
+    method: str(r.method).toUpperCase() || tpl?.method.toUpperCase() || dflt,
+    ...(headers !== undefined ? { headers } : {}),
     ...(typeof r.body === 'string'
       ? { body: r.body }
       : r.json !== undefined
         ? { json: r.json }
-        : {}),
-    ...(typeof r.origin === 'string' ? { origin: r.origin } : {}),
+        : tpl?.body !== undefined
+          ? { body: tpl.body }
+          : {}),
+    ...(typeof r.origin === 'string' ? { origin: r.origin } : tpl ? { origin: tpl.origin } : {}),
   }
 }
 
@@ -177,7 +214,7 @@ async function corsRound(
   nonce: string,
 ): Promise<RoundOutcome> {
   const victim = armArgs(host, args.victim ?? args.arm ?? args.persona)
-  const req = requestArgs(args, 'GET')
+  const req = requestArgs(args, 'GET', host)
   const canaryRef = mintCanaryRef(
     host.canaryVault,
     { persona: victim.principal, arm: 'probe', round },
@@ -257,7 +294,7 @@ async function redirectRound(
   nonce: string,
 ): Promise<RoundOutcome> {
   const actor = armArgs(host, args.arm ?? args.persona)
-  const req = requestArgs(args, 'GET')
+  const req = requestArgs(args, 'GET', host)
   const param = str(args.param) || 'next'
   const canaryRef = mintCanaryRef(
     host.canaryVault,
@@ -324,16 +361,17 @@ async function revocationRound(
 ): Promise<RoundOutcome> {
   const subject = armArgs(host, args.arm ?? args.persona)
   const read = requestArgs(
-    rec(args.read).path ? args.read : { path: args.readRoute ?? args.route },
+    namesRequest(args.read) ? args.read : { path: args.readRoute ?? args.route },
     'GET',
+    host,
   )
   // Optional witnessed effect: the same binding reads another authenticated surface before and after the revocation.
   const effectSpec = args.effect ?? args.effectRoute
-  const effectRead = effectSpec ? requestArgs(effectSpec, 'GET') : null
+  const effectRead = effectSpec ? requestArgs(effectSpec, 'GET', host) : null
   const probe = async (req: Arm): Promise<string> =>
     (await host.send({ ...req, ...subject.args, sessionGroupRole: 'probe' }, nonce)).exchangeId
   if (!event.current) {
-    const revocation = requestArgs(args.revocation, 'POST')
+    const revocation = requestArgs(args.revocation, 'POST', host)
     const base = await probe(read)
     const effectBefore = effectRead ? await probe(effectRead) : null
     event.current = { base, effectBefore, rev: await probe(revocation) }
@@ -386,11 +424,12 @@ async function conservationRound(
 ): Promise<RoundOutcome> {
   const actor = armArgs(host, args.arm ?? args.persona)
   const read = requestArgs(
-    rec(args.read).path ? args.read : { path: args.readRoute ?? args.route },
+    namesRequest(args.read) ? args.read : { path: args.readRoute ?? args.route },
     'GET',
+    host,
   )
   const mutation = {
-    ...requestArgs(args.mutation, 'POST'),
+    ...requestArgs(args.mutation, 'POST', host),
     ...actor.args,
     sessionGroupRole: 'probe',
   }
@@ -398,7 +437,7 @@ async function conservationRound(
     MAX_BURST,
     Math.max(2, Number.isSafeInteger(args.count) ? Number(args.count) : DEFAULT_BURST),
   )
-  const reset = args.reset !== undefined ? requestArgs(args.reset, 'POST') : null
+  const reset = args.reset !== undefined ? requestArgs(args.reset, 'POST', host) : null
   const readArm = { ...read, ...actor.args, sessionGroupRole: 'control' }
   const twin = async (
     concurrent: boolean,

@@ -25,8 +25,14 @@
  *   (`opts.base` / `opts.superjson` default to the target's resolved tRPC mount and SuperJSON convention)
  * - `ctx.gql(persona, endpoint, query, variables?, opts?)` -> POST JSON `{ query, variables }` (`opts.method: 'GET'` supported)
  * - `ctx.seal(exchangeId, jsonPath)` -> `{ handle, exchangeId, jsonPath }` (sealed `cap:` handle, never the raw value)
+ * - `ctx.captured(filter?)` -> `{ templates: [{ captureId, operationKey, method, pathAndQuery, replayHeaders, concreteBody,
+ *   diffClass?, exchangeIds }], total, truncated }` (concrete captured wire, cookies / credentials / CSRF stripped;
+ *   filter `{ transport, method, pathContains, anomalyOnly, limit }`)
+ * - `ctx.replay(captureId, { persona, headers, patch, body }?)` -> exchange (+ `captureId`, `patched` slot paths):
+ *   re-sends the captured request host-side as `persona` with fresh credentials, CSRF and observed tenant headers
  * `opts` may carry `headers`, `origin`, `arm`, `method`, `authChannel` (`cookie` | `apiKey` | `bearer`); `persona`
- * may be `null` for an anonymous call. Every exchange-returning helper adds `json` (JSON, `application/*+json`, or
+ * may be `null` for an anonymous call. Each persona's observed tenant headers (`ctx.ids()`) ride `ctx.nextAction` /
+ * `ctx.trpc` / `ctx.gql` / `ctx.replay` automatically; an explicit `opts.headers` entry always wins. Every exchange-returning helper adds `json` (JSON, `application/*+json`, or
  * the decoded data row of a Next.js Flight `text/x-component` stream) and `data` (tRPC result / SuperJSON
  * `{ json, meta }` / next-safe-action `{ data }` unwrapped; the action envelope rides as `action`).
  *
@@ -67,7 +73,12 @@ export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
     'ctx.repos.list(path). Helpers: ctx.personas(), ctx.world(), ctx.actions(), ctx.ids(persona?), ' +
     'ctx.nextAction(exportNameOrId, args, { persona, path }?), ctx.trpc(persona, procedure, input, opts?), ' +
     'ctx.gql(persona, endpoint, query, variables?, opts?), ctx.seal(exchangeId, jsonPath) -> { handle } ' +
-    '(pass the cap:... handle inline in a later ctx.http header/path/body). ' +
+    '(pass the cap:... handle inline in a later ctx.http header/path/body), ' +
+    'ctx.captured({ transport, method, pathContains, anomalyOnly, limit }?) -> { templates: [{ captureId, ' +
+    'operationKey, method, pathAndQuery, replayHeaders, concreteBody, exchangeIds }] }, ' +
+    'ctx.replay(captureId, { persona, headers, patch, body }?) (re-send a captured working request as another ' +
+    'persona; patch rewrites body/query leaves). Observed per-persona tenant headers ride ctx.trpc/ctx.gql/' +
+    'ctx.nextAction/ctx.replay automatically (explicit headers win). ' +
     'Responses carry .json (JSON or decoded Next.js Flight) and .data (tRPC/SuperJSON/next-safe-action unwrapped). ' +
     'Credentials are injected host-side. Returns the snippet result, stdout, and every ' +
     'broker exchange with its hostExchangeId. Exploration only: it never confirms a finding and costs no verify budget.',
@@ -368,6 +379,8 @@ const ctx = Object.freeze({
   gql: (persona, endpoint, query, variables, opts) =>
     __kovoRpc('ctx.gql', { persona, endpoint, query, variables, opts }).then(__kovoJson),
   seal: (exchangeId, jsonPath) => __kovoRpc('ctx.seal', { exchangeId, jsonPath }),
+  captured: filter => __kovoRpc('ctx.captured', { filter: filter ?? {} }),
+  replay: (captureId, opts) => __kovoRpc('ctx.replay', { captureId, opts: opts ?? {} }).then(__kovoJson),
   log: (...a) => console.log(...a),
 })
 `

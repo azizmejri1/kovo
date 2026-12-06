@@ -6,11 +6,17 @@
  * - `ExploreProtocolSurface`: secret-free static + live catalog (Server Actions, tRPC procedures, GraphQL operations,
  *   resolved tRPC mount) that hydrates `ctx.actions()` on Turn 1 and resolves `ctx.nextAction(exportNameOrId, ...)`
  *   to its bound page + `Next-Action` id.
- * - `ExplorePersonaLedgerPort`: structural, secret-free view of the run `PersonaObjectLedger` behind `ctx.ids()`.
+ * - `ExplorePersonaLedgerPort`: structural, secret-free view of the run `PersonaObjectLedger` behind `ctx.ids()`;
+ *   its observed per-persona tenant headers (`tenantHeaderDefaults`) ride every shaped request unless the caller
+ *   sets that header explicitly (explicit caller headers always win, so cross-tenant header swaps stay exact).
+ * - `detectTrpcSuperjson`: SuperJSON framing detected from captured tRPC request/response frames through the shared
+ *   slot codec (`decodeWireEnvelope`), never guessed.
  * Pure structural logic: zero app-specific vocabulary.
  */
+import { isSensitiveHttpHeaderName } from '../../../secret-redaction.ts'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
-import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, type ProtocolTransport } from '../../protocol/operation-ir.ts'
+import { decodeWireEnvelope } from '../../protocol/slot-codec.ts'
 import { asRecord } from '../../verify-claims.ts'
 
 /** Opaque Server Action id shape (URL-safe token); structural only. */
@@ -27,6 +33,8 @@ const PASSTHROUGH_OPT_KEYS = [
 ] as const
 // kovo-cap: render:known Server Action names echoed in an unresolved ctx.nextAction error
 const MAX_HINT_ACTIONS = 20
+// kovo-cap: physical:per-frame response parse guard for tRPC SuperJSON detection
+const MAX_DETECT_RESPONSE_BYTES = 256 * 1024
 const AUTH_CHANNELS = ['cookie', 'apiKey', 'bearer'] as const
 type AuthChannel = (typeof AUTH_CHANNELS)[number]
 
@@ -138,20 +146,49 @@ export function assertAuthChannel(args: Record<string, unknown>, persona?: Resol
     )
 }
 
-/** Merge protocol defaults < caller `opts.headers` (lower-cased) < protocol-mandatory headers. */
+/** Host-known request context for protocol shaping (secret-free). */
+export interface ExploreShapeContext {
+  /** Acting persona's observed non-secret tenant headers (lower-cased name -> value). */
+  readonly tenantHeaders?: Readonly<Record<string, string>>
+}
+
+/**
+ * The acting persona's observed tenant-context headers from the run ledger (first observed value per header name).
+ * Credential-shaped header names never qualify; anonymous calls carry none.
+ */
+export function tenantHeaderDefaults(
+  ledger: Pick<ExplorePersonaLedgerPort, 'listTenantHeaders'> | undefined,
+  persona: string,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!ledger || !persona) return out
+  for (const h of ledger.listTenantHeaders(persona)) {
+    const name = h.headerName.trim().toLowerCase()
+    if (h.personaId !== persona || !name || isSensitiveHttpHeaderName(name) || name in out) continue
+    out[name] = h.value
+  }
+  return out
+}
+
+/**
+ * Merge protocol defaults < observed persona tenant headers < caller `opts.headers` (lower-cased) < protocol-mandatory
+ * headers. `opts.tenantHeaders: false` opts out of the observed tenant headers.
+ */
 function shapedRequest(
   args: Record<string, unknown>,
   req: { method: string; path: string; body?: string },
   defaults: Record<string, string>,
   mandatory: Record<string, string> = {},
+  shape: ExploreShapeContext = {},
 ): Record<string, unknown> {
   const opts = asRecord(args.opts) ?? {}
   const callerHeaders = Object.fromEntries(
     Object.entries(asRecord(opts.headers) ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
   )
+  const tenant = opts.tenantHeaders === false ? {} : (shape.tenantHeaders ?? {})
   const out: Record<string, unknown> = {
     ...req,
-    headers: { ...defaults, ...callerHeaders, ...mandatory },
+    headers: { ...defaults, ...tenant, ...callerHeaders, ...mandatory },
   }
   const persona = nonEmpty(args.persona)
   if (persona) out.persona = persona
@@ -188,7 +225,10 @@ export function resolveNextActionArgs(
 }
 
 /** Next.js Server Action: POST to the page path with the `next-action` id and a JSON-array argument body. */
-export function shapeNextAction(args: Record<string, unknown>): Record<string, unknown> {
+export function shapeNextAction(
+  args: Record<string, unknown>,
+  shape: ExploreShapeContext = {},
+): Record<string, unknown> {
   const actionId = nonEmpty(args.actionId)
   if (!ACTION_ID_SHAPE.test(actionId))
     throw new Error(
@@ -205,6 +245,7 @@ export function shapeNextAction(args: Record<string, unknown>): Record<string, u
     { method: 'POST', path: nonEmpty(args.path) || '/', body: JSON.stringify(list) },
     { accept: 'text/x-component', 'content-type': 'text/plain;charset=UTF-8' },
     { 'next-action': actionId },
+    shape,
   )
 }
 
@@ -215,6 +256,7 @@ export function shapeNextAction(args: Record<string, unknown>): Record<string, u
 export function shapeTrpc(
   args: Record<string, unknown>,
   surface: ExploreProtocolSurface | undefined,
+  shape: ExploreShapeContext = {},
 ): Record<string, unknown> {
   const opts = asRecord(args.opts) ?? {}
   const procedure = nonEmpty(args.procedure)
@@ -235,16 +277,22 @@ export function shapeTrpc(
       args,
       { method: 'POST', path, ...(body !== undefined ? { body } : {}) },
       { 'content-type': 'application/json' },
+      {},
+      shape,
     )
   }
   const sep = path.includes('?') ? '&' : '?'
   const query =
     input === undefined ? '' : `${sep}input=${encodeURIComponent(JSON.stringify(input))}`
-  return shapedRequest(args, { method: 'GET', path: path + query }, { accept: 'application/json' })
+  const get = { method: 'GET', path: path + query }
+  return shapedRequest(args, get, { accept: 'application/json' }, {}, shape)
 }
 
 /** GraphQL: POST JSON `{ query, variables, operationName }` (or GET query params with `opts.method: 'GET'`). */
-export function shapeGql(args: Record<string, unknown>): Record<string, unknown> {
+export function shapeGql(
+  args: Record<string, unknown>,
+  shape: ExploreShapeContext = {},
+): Record<string, unknown> {
   const opts = asRecord(args.opts) ?? {}
   const query = typeof args.query === 'string' ? args.query : ''
   if (!query.trim()) throw new Error('ctx.gql requires a GraphQL document string.')
@@ -258,7 +306,7 @@ export function shapeGql(args: Record<string, unknown>): Record<string, unknown>
     if (variables !== undefined) params.set('variables', JSON.stringify(variables))
     if (operationName) params.set('operationName', operationName)
     const sep = path.includes('?') ? '&' : '?'
-    return shapedRequest(args, { method: 'GET', path: `${path}${sep}${params}` }, accept)
+    return shapedRequest(args, { method: 'GET', path: `${path}${sep}${params}` }, accept, {}, shape)
   }
   const body = JSON.stringify({
     query,
@@ -269,7 +317,84 @@ export function shapeGql(args: Record<string, unknown>): Record<string, unknown>
     args,
     { method: 'POST', path, body },
     { ...accept, 'content-type': 'application/json' },
+    {},
+    shape,
   )
+}
+
+/** One captured request (and optional response) frame used for protocol-convention detection. */
+export interface ExploreProtocolFrame {
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: string | null
+  readonly responseBody?: string | null
+  readonly transport?: string
+}
+
+const isSuperjsonEnvelope = (v: unknown): boolean =>
+  v !== null &&
+  typeof v === 'object' &&
+  !Array.isArray(v) &&
+  'json' in v &&
+  Object.keys(v).every(k => k === 'json' || k === 'meta')
+
+/** tRPC response `{ result: { data: { json, meta? } } }` (single or batched array). */
+function responseIsSuperjson(body: string | null | undefined): boolean {
+  if (!body || body.length > MAX_DETECT_RESPONSE_BYTES) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return false
+  }
+  const first = Array.isArray(parsed) ? parsed[0] : parsed
+  return isSuperjsonEnvelope(asRecord(asRecord(asRecord(first)?.result)?.data))
+}
+
+/** Slot-codec verdict for one frame: `true` SuperJSON, `false` plain tRPC, `null` not tRPC / no payload signal. */
+function frameSuperjson(frame: ExploreProtocolFrame): boolean | null {
+  let tree: ReturnType<typeof decodeWireEnvelope>
+  try {
+    tree = decodeWireEnvelope({
+      method: frame.method,
+      path: frame.pathAndQuery,
+      ...(frame.headers ? { headers: frame.headers } : {}),
+      ...(typeof frame.body === 'string' ? { body: frame.body } : {}),
+      ...(frame.transport ? { transport: frame.transport } : {}),
+    })
+  } catch {
+    return null
+  }
+  const trpc = tree.framing.trpc
+  // A payload-free tRPC call (no `input`) has no request framing; its transport still comes from the shared decoder.
+  const isTrpc =
+    Boolean(trpc) ||
+    frame.transport === 'trpc' ||
+    decodeProtocolRequest({
+      origin: 'http://frame.invalid',
+      method: frame.method,
+      path: frame.pathAndQuery,
+    }).transport === 'trpc'
+  if (!isTrpc) return null
+  if (trpc?.superjson || responseIsSuperjson(frame.responseBody)) return true
+  const hasPayload = tree.leaves.some(l => l.location !== 'path') || Boolean(frame.responseBody)
+  return hasPayload ? false : null
+}
+
+/**
+ * SuperJSON detection over captured tRPC frames: `true` when any frame carries the `{ json, meta? }` envelope (request
+ * `input` / body, single or batched, or the response `result.data`), `false` when tRPC frames with payloads exist and
+ * none do, `undefined` when no tRPC frame carries a signal.
+ */
+export function detectTrpcSuperjson(frames: Iterable<ExploreProtocolFrame>): boolean | undefined {
+  let sawPlain = false
+  for (const frame of frames) {
+    const verdict = frameSuperjson(frame)
+    if (verdict === true) return true
+    if (verdict === false) sawPlain = true
+  }
+  return sawPlain ? false : undefined
 }
 
 /** Catalog rows for `ctx.actions()` (Server Actions with export/page/param shape, tRPC procedures, GraphQL ops). */

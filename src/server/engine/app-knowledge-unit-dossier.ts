@@ -4,13 +4,19 @@
  *   - `buildUnitSinkDossier`: the full, risk-ranked sink dossier a swarm hunter's kickoff carries for its work unit
  *     (`hyp/*` group, `proto/*` transport, or route module), bounded only by the context-window ceiling.
  *   - `buildExploreProtocolSurface`: the `ExploreRpcServer` `ctx.actions()` / `ctx.nextAction` / `ctx.trpc` catalog over
- *     the run session's already-built inputs (I/O-free: no repo re-walk).
+ *     the run session's already-built inputs (I/O-free: no repo re-walk), with `trpcSuperjson` detected from captured
+ *     wire (working templates / captured frames) so `ctx.trpc` frames tRPC v11 + SuperJSON targets on the first call.
  */
 import type { GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import { APP_KNOWLEDGE_BRIEFING_MAX_CHARS } from '../run-safety-budgets.ts'
-import type { ExploreProtocolSurface } from '../verify/rpc/explore-rpc-protocol.ts'
+import {
+  detectTrpcSuperjson,
+  type ExploreProtocolFrame,
+  type ExploreProtocolSurface,
+} from '../verify/rpc/explore-rpc-protocol.ts'
+import { wireExemplarProtocolFrames } from './app-knowledge-briefing.ts'
 import {
   buildProtocolSurface,
   type AppKnowledgeIndex,
@@ -27,6 +33,7 @@ import {
   sinkHypothesisTransport,
 } from './swarm-blackboard.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
+import type { WireExemplar } from './wire-template-catalog.ts'
 
 export interface UnitSinkDossier {
   readonly text: string
@@ -101,7 +108,9 @@ const TRPC_IR_MARK = '#trpc:'
 /**
  * The `ExploreRpcServer` protocol catalog for the REPL: live Server Actions (static exports paired by name), tRPC
  * procedures from live routes + the session route IR, GraphQL operations on their resolved mounts, and the resolved
- * tRPC mount. I/O-free (no repo re-walk): it reads only the session's already-built inputs.
+ * tRPC mount. I/O-free (no repo re-walk): it reads only the session's already-built inputs. `trpcSuperjson` is set only
+ * when captured tRPC wire (`wireTemplates` / `capturedFrames`) carries a framing signal; otherwise the explore server
+ * detects it from the frames it records.
  */
 export function buildExploreProtocolSurface(input: {
   readonly routes: readonly GridRoute[]
@@ -109,6 +118,8 @@ export function buildExploreProtocolSurface(input: {
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly staticSurface?: AppKnowledgeStaticSurface | null
+  readonly wireTemplates?: readonly WireExemplar[]
+  readonly capturedFrames?: readonly ExploreProtocolFrame[]
 }): ExploreProtocolSurface {
   const surface = buildProtocolSurface({
     routes: input.routes,
@@ -130,6 +141,10 @@ export function buildExploreProtocolSurface(input: {
     if (procedure && !trpc.has(key))
       trpc.set(key, { procedure, kind, path: `${mount}/${procedure}` })
   }
+  const superjson = detectTrpcSuperjson([
+    ...wireExemplarProtocolFrames(input.wireTemplates ?? []),
+    ...(input.capturedFrames ?? []),
+  ])
   return {
     serverActions: surface.serverActions
       .filter(a => !a.sourceOnly)
@@ -146,5 +161,6 @@ export function buildExploreProtocolSurface(input: {
       mount: op.mount,
     })),
     trpcMount: mount,
+    ...(superjson !== undefined ? { trpcSuperjson: superjson } : {}),
   }
 }

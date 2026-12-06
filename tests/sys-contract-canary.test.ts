@@ -109,7 +109,8 @@ import {
 import { SECURITY_GUARD_ENTRY_REGISTRY } from '../scripts/check-security-optional.ts'
 import { expandOption7ToolNames, OPTION7_PI_TOOLS, option7ActiveTools } from '../src/server/engine/live-turn-driver.ts'
 import { armOnlyPrincipalIdsOf } from '../src/server/engine/prompt-views.ts'
-import { RUN_SANDBOX_SCRIPT_PI_TOOL } from '../src/server/engine/sandbox-repl.ts'
+import { buildReplScript, RUN_SANDBOX_SCRIPT_PI_TOOL } from '../src/server/engine/sandbox-repl.ts'
+import { EXPLORE_RPC_OPS } from '../src/server/verify/rpc/explore-rpc.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
 import { buildSwarmHunterPrompt, runSwarmWorkerLoop } from '../src/server/engine/swarm-worker.ts'
@@ -1781,4 +1782,18 @@ test('Check 14: C23 — Mode D ctx.prove.* / ctx.promoteCapability: prompt guide
   for (const m of UNIVERSAL_PROVE_SDK_METHODS) assert.ok(idiomLine.includes(m), `Mode D idiom names ctx.prove.${m}`)
   assert.ok(VERIFY_FINDING_PI_TOOL.description.includes('ctx.promoteCapability'), 'verify_finding schema description names ctx.promoteCapability')
   assert.equal(VERIFY_FINDING_MODE_D_PROVE_GUIDE.split('\n').length, 6, 'Mode D guide stays a concise 6-line rule')
+})
+
+test('Check 15: C24 W0-F — ExploreRpcServer ops <-> container ctx prelude <-> run_sandbox_script description never drift', () => {
+  const prelude = buildReplScript('return 1')
+  for (const op of EXPLORE_RPC_OPS.filter(o => o !== 'ctx.hello')) {
+    assert.ok(prelude.includes(`__kovoRpc('${op}'`), `the container prelude must call ${op}`)
+  }
+  const declared = RUN_SANDBOX_SCRIPT_PI_TOOL.description
+  for (const helper of ['ctx.captured(', 'ctx.replay(', 'ctx.trpc(', 'ctx.ids(']) {
+    assert.ok(declared.includes(helper), `run_sandbox_script description must declare ${helper}`)
+  }
+  for (const key of ['captureId', 'persona', 'patch', 'anomalyOnly', 'concreteBody', 'replayHeaders']) {
+    assert.ok(declared.includes(key), `run_sandbox_script description must document ${key}`)
+  }
 })

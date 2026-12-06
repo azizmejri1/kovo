@@ -6,6 +6,7 @@
  * terminology. Bounded views route through the shared priority-ranked `allocatePromptBudget` (whole lines only,
  * every trimmed or omitted lane counted in the text), never a private "render until the counter runs out" loop.
  */
+import { liveWireContractLanes, type LiveWireAnomaly } from './app-knowledge-briefing.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { personaAllowsOrigin } from './broker-policy.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
@@ -15,8 +16,12 @@ import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 
 export interface PersonaWorldStateInput {
-  readonly personaLedger?: Pick<PersonaObjectLedger, 'list' | 'size'> | null
+  readonly personaLedger?:
+    | (Pick<PersonaObjectLedger, 'list' | 'size'> & Partial<Pick<PersonaObjectLedger, 'listTenantHeaders'>>)
+    | null
   readonly wireCatalog?: Pick<WireTemplateCatalog, 'topTemplates' | 'size'> | null
+  /** High-signal captured anomalies (captured-wire store rows) rendered with their `captureId` + host exchange ids. */
+  readonly capturedAnomalies?: readonly LiveWireAnomaly[]
   readonly allowedOrigins?: readonly string[]
   readonly maxChars?: number
 }
@@ -38,7 +43,7 @@ export interface ServiceOriginCorrelationInput {
 }
 
 /** Persona World State page (chars) when the caller passes none. */
-const DEFAULT_WORLD_STATE_BUDGET = 1600 // kovo-cap: render:lane=persona_world_state
+const DEFAULT_WORLD_STATE_BUDGET = 2400 // kovo-cap: render:lane=persona_world_state
 const GENERIC_PATH_SEGMENTS: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'svc', 'service', 'services', ':id'])
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READONLY_ROLE_TOKENS: ReadonlySet<string> = new Set([
@@ -218,16 +223,19 @@ function formatWireExemplarSummary(ex: WireExemplar): string {
 const objectRef = (e: PersonaObjectEntry): string => `${e.fieldName}=${e.resourceId} (${e.entityKind})`
 
 /**
- * One-way Persona World State block (non-secret entity IDs grouped by persona/tenant/role + top wire templates),
- * fitted to its page by `allocatePromptBudget`: every persona group lists all of its IDs, and groups or templates
- * past the page are counted in an explicit notice.
+ * One-way Persona World State block (non-secret entity IDs grouped by persona/tenant/role + the Live Wire Contract &
+ * Captured Anomalies lanes + every working wire template, richest first), fitted to its page by
+ * `allocatePromptBudget`: every persona group lists all of its IDs, and lanes or items past the page are counted in an
+ * explicit notice.
  */
 export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
   const entries: readonly PersonaObjectEntry[] = input.personaLedger && input.personaLedger.size > 0 ? input.personaLedger.list() : []
   const templates: readonly WireExemplar[] = input.wireCatalog && input.wireCatalog.size > 0
-    ? input.wireCatalog.topTemplates(6, input.allowedOrigins)
+    ? input.wireCatalog.topTemplates(input.wireCatalog.size, input.allowedOrigins)
     : []
-  if (entries.length === 0 && templates.length === 0) return ''
+  const tenantHeaders = input.personaLedger?.listTenantHeaders?.() ?? []
+  const anomalies = input.capturedAnomalies ?? []
+  if (entries.length === 0 && templates.length === 0 && tenantHeaders.length === 0 && anomalies.length === 0) return ''
   const grouped = new Map<string, { ownerPersona: string; tenant: string; role: string; items: PersonaObjectEntry[] }>()
   for (const entry of entries) {
     const key = `${entry.ownerPersona.toLowerCase()}|${entry.tenant}|${entry.role}`
@@ -244,11 +252,7 @@ export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
       header: 'Known non-secret object IDs by persona (use for cross-org and intra-tenant role/secondary-FK differential checks):',
       items: groups.map(g => `- ${g.ownerPersona} [tenant=${g.tenant} role=${g.role}]: ${g.items.map(objectRef).join(', ')}`),
     },
-    {
-      id: 'wire_templates', priority: 2,
-      header: 'Working redacted wire templates (reuse exact protocol headers and body skeletons):',
-      items: templates.map(formatWireExemplarSummary),
-    },
+    ...liveWireContractLanes({ wireTemplates: templates, tenantHeaders, anomalies, formatTemplate: formatWireExemplarSummary }),
   ]
   const budget = clampBudget(input.maxChars, DEFAULT_WORLD_STATE_BUDGET)
   return allocatePromptBudget(budget, lanes, { surface: 'persona_world_state', cost: promptLineChars }).text
