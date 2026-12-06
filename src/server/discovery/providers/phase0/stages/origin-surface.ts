@@ -18,6 +18,7 @@ import {
   type NextServerActionHint,
 } from '../../../nextjs-server-actions.ts'
 import { classifyPersonaPrivilege } from '../../../../persona-privilege.ts'
+import { phase0PostHarvestNextPages } from './origin-next-pages.ts'
 import { stratifiedCrawlPersonasFor, stratifiedPrimaryOwnerFor } from './origin-setup.ts'
 
 /** Share of the per-origin request cap reserved for the browser crawl on HTML origins with a browser. */
@@ -400,6 +401,8 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
   // The credited slice is a floor: sanctioned overflow lanes (nav / late JS) may run past the debited cap, but the
   // worst-case origin total stays `perOriginCap + navOverflow` because those lanes stopped `reservedSlice` earlier.
   const reservedSlice = releaseBrowserSlice(oc)
+  /** Concrete documents the browser harvest reached: they bind `[param]` page templates in the post-harvest pass. */
+  const harvestedDocuments = new Set<string>()
   const crawlBudgetNow = (): number => Math.max(0, perOriginCap - oc.originUsed, reservedSlice)
   const remainingForCrawl = crawlBudgetNow()
   if (
@@ -484,7 +487,10 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               const who = enriched[i]?.persona ?? 'anonymous'
               const reqPath = enriched[i]?.pathAndQuery || '/'
               const pagePath = reqPath.split(/[?#]/, 1)[0] || '/'
+              harvestedDocuments.add(reqPath)
               for (const ex of visit.exchanges ?? []) {
+                if (ex.status < 400 && /html/i.test(ex.mediaType))
+                  harvestedDocuments.add(ex.pathAndQuery)
                 phase0IngestCrawlExchange(run, oc, ex, reqPath)
                 browserExchanges += 1
                 oc.originUsed += 1
@@ -624,6 +630,9 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
   }
   // In-stream pairing: chunks queued from crawled documents drain on the late lane bound to their live page route.
   await lateDrain('post_crawl')
+  await phase0PostHarvestNextPages(run, oc, [...harvestedDocuments], hints =>
+    recordNextActionHints(run, oc, hints),
+  )
 }
 
 export function phase0OriginClose(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
