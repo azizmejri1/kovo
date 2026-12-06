@@ -185,13 +185,18 @@ function gqlResolverSiblings(model: PremiseModel, key: string): GqlResolverSibli
   const own = (p: ExtractedRolePremise): boolean =>
     p.kind !== 'sibling_handler_premise' && sameOperation(p.operationHint, key)
   if (model.rolePremises.some(own)) return undefined
-  const lead = model.guardLevelLeads.find(
+  const weak = model.guardLevelLeads.filter(
     l =>
       l.sensitivity !== 'privileged_read' &&
-      (l.guardStrengthTier === 'none' || l.guardStrengthTier === 'authn_only') &&
-      l.routeHint !== undefined &&
-      sameOperation(l.routeHint, key),
+      (l.guardStrengthTier === 'none' || l.guardStrengthTier === 'authn_only'),
   )
+  // NestJS resolver leads may carry no route hint: bind those by their exact resolver symbol, only when unambiguous.
+  const bySymbol = weak.filter(
+    l => l.routeHint === undefined && l.enclosingSymbol.toLowerCase() === opId.toLowerCase(),
+  )
+  const lead =
+    weak.find(l => l.routeHint !== undefined && sameOperation(l.routeHint, key)) ??
+    (bySymbol.length === 1 ? bySymbol[0] : undefined)
   const stem = lead ? fileStem(lead.file) : ''
   if (!lead || stem.length < 3 || !opId.toLowerCase().includes(stem)) return undefined
   const byOp = new Map<string, ExtractedRolePremise>()

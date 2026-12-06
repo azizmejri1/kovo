@@ -418,3 +418,52 @@ test('0 FP: queries and < 2 admin sibling resolvers bind no kernel premise and t
   )
   assert.equal(loneCited.attested, false)
 })
+
+// ---- Live Twenty shape: the NestJS resolver weak-guard lead carries NO route hint. ----
+
+/** Strip every route hint from the `updateWorkspace` weak-guard lead (the live `workspace.resolver.ts` extraction). */
+const withoutLeadRouteHint = (m: PolicyModel, symbol = 'updateWorkspace'): PolicyModel => ({
+  ...m,
+  guardLevelLeads: m.guardLevelLeads.map(l => {
+    if (l.enclosingSymbol !== symbol) return l
+    const { routeHint: _drop, ...rest } = l
+    return rest
+  }),
+})
+
+test('a route-hint-less resolver mutation lead binds by exact symbol and the untouched kernel confirms', () => {
+  const m = withoutLeadRouteHint(modelOf(workspaceIndex))
+  const lead = m.guardLevelLeads.find(l => l.enclosingSymbol === 'updateWorkspace')
+  assert.ok(lead)
+  assert.equal(lead.routeHint, undefined)
+  assert.equal(lead.sensitivity, 'mutation')
+  assert.equal(lead.guardStrengthTier === 'none' || lead.guardStrengthTier === 'authn_only', true)
+  const v = resolveVerifiedRolePremise(m, METADATA_KEY)
+  assert.ok(v)
+  assert.equal(v.requiredRole, 'admin')
+  assert.equal(v.resource, 'workspace')
+  assert.equal(v.kernelPremise?.kind, 'whitebox_guard')
+  const res = verdict(v.kernelPremise as IntraTenantRolePremise)
+  assert.equal(res.confirmed, true, `${res.rejectedBy} ${res.reason}`)
+})
+
+test('0 FP: route-hint-less leads never bind a query, a read lead, or an ambiguous symbol', () => {
+  const m = withoutLeadRouteHint(modelOf(workspaceIndex))
+  assert.equal(resolveVerifiedRolePremise(m, 'POST /metadata#gql:query:updateWorkspace'), undefined)
+  const asRead: PolicyModel = {
+    ...m,
+    guardLevelLeads: m.guardLevelLeads.map(l =>
+      l.enclosingSymbol === 'updateWorkspace' ? { ...l, sensitivity: 'privileged_read' } : l,
+    ),
+  }
+  assert.equal(resolveVerifiedRolePremise(asRead, METADATA_KEY), undefined)
+  const lead = m.guardLevelLeads.find(l => l.enclosingSymbol === 'updateWorkspace')!
+  const ambiguous: PolicyModel = {
+    ...m,
+    guardLevelLeads: [
+      ...m.guardLevelLeads,
+      { ...lead, id: `${lead.id}-dup`, file: 'packages/server/src/other/workspace.controller.ts' },
+    ],
+  }
+  assert.equal(resolveVerifiedRolePremise(ambiguous, METADATA_KEY), undefined)
+})
