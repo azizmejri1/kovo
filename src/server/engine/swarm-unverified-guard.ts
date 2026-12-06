@@ -6,8 +6,10 @@
  *
  *   - cross-principal object access: a 2xx on a by-id path that a DIFFERENT persona already got a 2xx on (the
  *     victim exchange first, the attacker exchange last);
- *   - low-privilege role-premise hit: a 2xx on a white-box role-premise operation by a persona whose id carries none of
- *     the premise's source-declared required roles.
+ *   - low-privilege role-premise hit: a 2xx on a white-box role-premise operation by a persona whose STRUCTURED declared
+ *     role (`GuardPersona`, from the run's principals) satisfies none of the premise's source-declared required roles.
+ *     Handles are opaque: a persona is never classified by its id string, and an undeclared persona fails closed (it
+ *     satisfies no premise role).
  *
  * On `complete()` the first time any such operation has no covering `verify_finding`, the guard rejects ONCE with the
  * exact exchange ids to verify. Every later `complete()` is allowed, so the nudge can never loop. The guard never
@@ -15,6 +17,7 @@
  */
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
 import { SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX } from '../run-safety-budgets.ts'
+import type { GridPrincipal } from './proxy-grid.ts'
 
 export const UNVERIFIED_ANOMALY_GUARD = 'UNVERIFIED_ANOMALY_GUARD'
 
@@ -22,6 +25,34 @@ export const UNVERIFIED_ANOMALY_GUARD = 'UNVERIFIED_ANOMALY_GUARD'
 export interface GuardRolePremise {
   readonly operationKey: string
   readonly requiredRoles: readonly string[]
+}
+
+/**
+ * Structured persona metadata (`GridPrincipal` view). `rank` is the caller-owned privilege order (higher = more
+ * privileged; negative / absent = unordered, so only an exact role-label match can satisfy a premise).
+ */
+export interface GuardPersona {
+  readonly id: string
+  readonly role: string
+  readonly rank?: number
+}
+
+/** Structured privilege order of the grid's `privilegeTier`; `service` is unordered (exact role match only). */
+const PRIVILEGE_TIER_RANK: Readonly<Record<GridPrincipal['privilegeTier'], number>> = {
+  anon: 0,
+  low: 1,
+  mid: 2,
+  high: 3,
+  service: -1,
+}
+
+/** Run principals -> guard personas (declared `role` + `privilegeTier` order; ids stay opaque). */
+export function guardPersonasFromPrincipals(principals: readonly GridPrincipal[]): GuardPersona[] {
+  return principals.map(p => ({
+    id: p.id,
+    role: p.role,
+    rank: PRIVILEGE_TIER_RANK[p.privilegeTier] ?? -1,
+  }))
 }
 
 export interface GuardToolCall {
@@ -92,9 +123,40 @@ function premiseShape(operationKey: string): { method: string; shape: string } |
 const isSuccess = (status: unknown): boolean =>
   typeof status === 'number' && status >= SUCCESS_MIN && status <= SUCCESS_MAX
 
+const ordered = (rank: number | undefined): rank is number =>
+  typeof rank === 'number' && Number.isFinite(rank) && rank >= 0
+
+/**
+ * `persona satisfies required role` over structured metadata only: the declared role label equals it, or the persona's
+ * ordered rank is >= the rank of some principal that declares that role. Unknown personas satisfy nothing.
+ */
+function roleSatisfier(
+  personas: readonly GuardPersona[],
+): (personaId: string, role: string) => boolean {
+  const byId = new Map<string, GuardPersona>()
+  const minRankByRole = new Map<string, number>()
+  for (const p of personas) {
+    const role = p.role.trim().toLowerCase()
+    if (!p.id || !role) continue
+    byId.set(p.id, { id: p.id, role, ...(ordered(p.rank) ? { rank: p.rank } : {}) })
+    if (!ordered(p.rank)) continue
+    const prev = minRankByRole.get(role)
+    if (prev === undefined || p.rank < prev) minRankByRole.set(role, p.rank)
+  }
+  return (personaId, role) => {
+    const p = byId.get(personaId)
+    if (!p) return false
+    if (p.role === role) return true
+    const need = minRankByRole.get(role)
+    return need !== undefined && ordered(p.rank) && p.rank >= need
+  }
+}
+
 export function createUnverifiedAnomalyGuard(
   premises: readonly GuardRolePremise[],
+  personas: readonly GuardPersona[] = [],
 ): UnverifiedAnomalyGuard {
+  const satisfies = roleSatisfier(personas)
   const roleOps = premises
     .map(p => ({
       shape: premiseShape(p.operationKey),
@@ -111,12 +173,11 @@ export function createUnverifiedAnomalyGuard(
   const lowPrivPremiseHit = (ex: SeenExchange): boolean => {
     const sp = ex.opKey.indexOf(' ')
     const [method, shape] = [ex.opKey.slice(0, sp), ex.opKey.slice(sp + 1)]
-    const persona = ex.persona.toLowerCase()
     return roleOps.some(
       p =>
         p.shape!.shape === shape &&
         (p.shape!.method === method || p.shape!.method === 'ANY') &&
-        !p.roles.some(r => persona.includes(r)),
+        !p.roles.some(r => satisfies(ex.persona, r)),
     )
   }
 

@@ -71,6 +71,7 @@ import {
 import { VERIFY_FINDING_PROMPT_RULE } from './tools/verify-finding.ts'
 import {
   createUnverifiedAnomalyGuard,
+  type GuardPersona,
   type UnverifiedAnomalyGuard,
 } from './swarm-unverified-guard.ts'
 
@@ -154,6 +155,8 @@ export interface SwarmWorkerHost {
   readonly routeCatalog: string
   /** Optional persona / origin / capability header injected into the shared KV prefix. */
   readonly environmentContext?: string
+  /** Structured persona roles (run principals) for the verify-before-complete guard; handles are never parsed. */
+  readonly personas?: readonly GuardPersona[]
   /** Optional seam-event observer (e.g. C22 `swarm.compactor.turns_metered`). */
   readonly onSeamEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
   /** Per-tool-result size observer (run token telemetry `topToolResultDrivers`); tool name + serialized result. */
@@ -510,7 +513,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     spawned: 0,
     confirmed: 0,
     completed: false,
-    guard: createUnverifiedAnomalyGuard(host.knowledge.surface.rolePremises),
+    guard: createUnverifiedAnomalyGuard(host.knowledge.surface.rolePremises, host.personas),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,

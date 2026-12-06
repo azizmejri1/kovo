@@ -29,6 +29,7 @@ import {
 } from '../src/server/run-safety-budgets.ts'
 import {
   createUnverifiedAnomalyGuard,
+  guardPersonasFromPrincipals,
   UNVERIFIED_ANOMALY_GUARD,
 } from '../src/server/engine/swarm-unverified-guard.ts'
 
@@ -333,10 +334,14 @@ describe('UNVERIFIED_ANOMALY_GUARD', () => {
           },
         ],
       })
-    const admin = createUnverifiedAnomalyGuard(premises)
+    const personas = [
+      { id: 'org_a_admin', role: 'admin', rank: 3 },
+      { id: 'org_a_member', role: 'member', rank: 1 },
+    ]
+    const admin = createUnverifiedAnomalyGuard(premises, personas)
     admin.observe({ tool: 'run_sandbox_script' }, exchanges('org_a_admin', 'x-1'))
     assert.equal(admin.checkComplete(), null)
-    const member = createUnverifiedAnomalyGuard(premises)
+    const member = createUnverifiedAnomalyGuard(premises, personas)
     member.observe({ tool: 'run_sandbox_script' }, exchanges('org_a_member', 'x-2'))
     const nudge = JSON.parse(member.checkComplete() ?? '{}') as {
       verify?: { kind: string; exchangeIds: string[] }[]
@@ -346,12 +351,107 @@ describe('UNVERIFIED_ANOMALY_GUARD', () => {
       [['role_premise', ['x-2']]],
     )
     assert.equal(member.checkComplete(), null, 'bounded: one nudge per unit')
-    const covered = createUnverifiedAnomalyGuard(premises)
+    const covered = createUnverifiedAnomalyGuard(premises, personas)
     covered.observe({ tool: 'run_sandbox_script' }, exchanges('org_a_member', 'x-3'))
     covered.observe(
       { tool: 'verify_finding', scriptRunId: 'repl-x-3' },
       JSON.stringify({ verified: false }),
     )
     assert.equal(covered.checkComplete(), null)
+  })
+
+  it('classifies role-premise hits from structured principal roles only — persona handles are never substring-matched', () => {
+    const premises = [{ operationKey: 'POST /api/projects/{id}/archive', requiredRoles: ['admin'] }]
+    const hit = (persona: string, id: string) =>
+      JSON.stringify({
+        tool: 'run_sandbox_script',
+        exchanges: [
+          {
+            hostExchangeId: id,
+            origin: A,
+            method: 'POST',
+            path: '/api/projects/3/archive',
+            status: 200,
+            persona,
+          },
+        ],
+      })
+    const kinds = (raw: string | null) =>
+      (
+        (JSON.parse(raw ?? '{}') as { verify?: { kind: string; exchangeIds: string[] }[] })
+          .verify ?? []
+      ).map(v => [v.kind, v.exchangeIds])
+    const personas = guardPersonasFromPrincipals([
+      {
+        id: 'alice',
+        tenantId: 't1',
+        role: 'member',
+        privilegeTier: 'low',
+        authState: 'active',
+        multiTenant: false,
+      },
+      {
+        id: 'bob',
+        tenantId: 't1',
+        role: 'admin',
+        privilegeTier: 'high',
+        authState: 'active',
+        multiTenant: false,
+      },
+      {
+        id: 'carol',
+        tenantId: 't1',
+        role: 'owner',
+        privilegeTier: 'high',
+        authState: 'active',
+        multiTenant: false,
+      },
+      // A handle that CONTAINS the premise role but declares a low-privilege role: must still be flagged.
+      {
+        id: 'admin_lookalike',
+        tenantId: 't1',
+        role: 'viewer',
+        privilegeTier: 'low',
+        authState: 'active',
+        multiTenant: false,
+      },
+    ])
+    const run = (persona: string, id: string) => {
+      const g = createUnverifiedAnomalyGuard(premises, personas)
+      g.observe({ tool: 'run_sandbox_script' }, hit(persona, id))
+      return kinds(g.checkComplete())
+    }
+    assert.deepEqual(
+      run('alice', 'a-1'),
+      [['role_premise', ['a-1']]],
+      'declared member -> low-privilege hit',
+    )
+    assert.deepEqual(
+      run('bob', 'b-1'),
+      [],
+      'declared admin satisfies the premise without any handle text',
+    )
+    assert.deepEqual(
+      run('carol', 'c-1'),
+      [],
+      'owner outranks admin via the structured privilege tier',
+    )
+    assert.deepEqual(
+      run('admin_lookalike', 'l-1'),
+      [['role_premise', ['l-1']]],
+      'handle text never grants a role',
+    )
+    assert.deepEqual(
+      run('ghost_admin', 'g-1'),
+      [['role_premise', ['g-1']]],
+      'undeclared persona fails closed',
+    )
+    const noMetadata = createUnverifiedAnomalyGuard(premises)
+    noMetadata.observe({ tool: 'run_sandbox_script' }, hit('org_a_admin', 'n-1'))
+    assert.deepEqual(
+      kinds(noMetadata.checkComplete()),
+      [['role_premise', ['n-1']]],
+      'no metadata -> fail closed',
+    )
   })
 })
