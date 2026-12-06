@@ -7,6 +7,7 @@ import {
   compileSinkHypotheses,
   type CompiledSinkReport,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import { expandPolyglotRecord } from '../src/server/discovery/audit/sink-entry-records.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 
 const roots: string[] = []
@@ -193,6 +194,135 @@ class WriteAPI(APIView):
 `,
     })
     assert.equal(r.hypotheses.filter(h => h.kind === 'missing_authentication').length, 0)
+  })
+})
+
+describe('sink compiler: Django authorization evidence is exact framework API, never English substrings', () => {
+  const urls = `
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('logged/<int:pk>/', views.LoggedAPI.as_view()),
+    path('counted/<int:pk>/', views.CountedAPI.as_view()),
+    path('perm/<int:pk>/', views.PermAPI.as_view()),
+]
+`
+  const views = `
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from .audit import log_access_event
+from .models import Project
+
+
+class LoggedAPI(APIView):
+    def get(self, request, pk):
+        project = Project.objects.get(pk=pk)
+        log_access_event(request, project)
+        return Response({"name": project.name})
+
+
+class CountedAPI(APIView):
+    def get(self, request, pk):
+        project = Project.objects.get(pk=pk)
+        member_count = project.member_count
+        return Response({"members": member_count})
+
+
+class PermAPI(APIView):
+    def get(self, request, pk):
+        project = Project.objects.get(pk=pk)
+        if not request.user.has_perm("view_project", project):
+            return Response(status=403)
+        return Response({"name": project.name})
+`
+  it('a helper / field named with `access` or `member` does not suppress an unscoped lookup; has_perm does', () => {
+    const r = compile({ 'app/urls.py': urls, 'app/views.py': views })
+    const ops = r.hypotheses.filter(h => h.kind === 'unscoped_orm_access').map(h => h.operationKey)
+    assert.deepEqual(ops.sort(), ['http:GET /counted/:pk', 'http:GET /logged/:pk'])
+  })
+})
+
+describe('sink compiler: Django / DRF class-based view inheritance walks the whole chain', () => {
+  const urls = `
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('exports/<int:pk>/', views.ExportView.as_view()),
+    path('loops/', views.LoopA.as_view()),
+    path('self/', views.SelfLoop.as_view()),
+]
+`
+  const views = `
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from .models import Project
+
+
+class BaseView(APIView):
+    def post(self, request, pk):
+        project = Project.objects.get(pk=pk)
+        return Response({"name": project.name})
+
+
+class OrgView(BaseView):
+    pass
+
+
+class ProjectView(OrgView):
+    pass
+
+
+class ExportView(ProjectView):
+    pass
+
+
+class LoopA(LoopB):
+    pass
+
+
+class LoopB(LoopA):
+    pass
+
+
+class SelfLoop(SelfLoop):
+    pass
+`
+  const records = () => {
+    const root = mkdtempSync(join(tmpdir(), 'sink-py-go-'))
+    roots.push(root)
+    mkdirSync(join(root, 'app'), { recursive: true })
+    writeFileSync(join(root, 'app/urls.py'), urls)
+    writeFileSync(join(root, 'app/views.py'), views)
+    const files = new Map([
+      ['app/urls.py', urls],
+      ['app/views.py', views],
+    ])
+    return extractRouteGuardIR({ root }).records.flatMap(r => expandPolyglotRecord(r, files))
+  }
+
+  it('a 3-level ancestor post resolves to POST at the ancestor method (no GET fallback)', () => {
+    const exp = records().filter(r => r.pathTemplate === '/exports/:pk')
+    assert.deepEqual(
+      exp.map(r => r.method),
+      ['POST'],
+    )
+    assert.equal(
+      exp[0]!.handler?.line,
+      views.split('\n').indexOf('    def post(self, request, pk):') + 1,
+    )
+    const r = compile({ 'app/urls.py': urls, 'app/views.py': views })
+    assert.ok(pick(r, 'unscoped_orm_access', 'http:POST /exports/:pk'))
+  })
+
+  it('terminates on a synthetic inheritance cycle with a read record', () => {
+    const recs = records()
+    for (const path of ['/loops', '/self'])
+      assert.deepEqual(
+        recs.filter(r => r.pathTemplate === path).map(r => r.method),
+        ['GET'],
+      )
   })
 })
 

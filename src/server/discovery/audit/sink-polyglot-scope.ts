@@ -6,14 +6,14 @@
  *     `db.First(&x, id)`) keyed by a caller-supplied row id with no tenant predicate. The same shared DAO
  *     predicates as the TS family decide "row id" and "tenant key"; a related manager (`request.user.projects`,
  *     `self.get_queryset()`) is already scoped, and any later check consuming the id or the fetched row with a
- *     tenant key / membership call dominates the sink (parameter-bound suppression);
+ *     tenant key / Django-DRF object-permission call dominates the sink (parameter-bound suppression);
  *   - explicit authentication opt-out (`permission_classes = []`, `AllowAny`, `authentication_classes = []`) that
  *     makes a DRF view's whole guard chain visible to `missing_authentication`.
  * Tables are framework API names only (request accessors, query / ORM methods), never application nouns.
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
-import { handlerBody, has, norm } from './sink-polyglot-families.ts'
+import { handlerBody, has } from './sink-polyglot-families.ts'
 
 export type ScopeEmit = (
   k: 'unscoped_orm_access',
@@ -47,11 +47,12 @@ const GO_LOOKUP =
     .concat('.SQL( .Where( .ID( .First( .Find( .Take( .Delete( .Raw('.split(' '))
 /** Python parameters the framework injects (never caller data). */
 const PY_INJECTED = new Set(['self', 'cls', 'request', 'args', 'format'])
-/** Membership / ownership check calls (shared polyglot grammar, normalized). */
-const MEMBER_CALL =
-  'checkobjectpermissions haspermission hasobjectpermission member belong authoriz access'.split(
-    ' ',
-  )
+/**
+ * Django / DRF object-permission APIs, matched as exact member calls on the raw line (`self.check_object_permissions(`,
+ * `request.user.has_perm(`). No English substrings: `log_access_event(` / `member_count` never read as a check.
+ */
+const PY_PERMISSION_CALL =
+  /\.(?:check_object_permissions|check_permissions|has_object_permission|has_permission|has_perms?)\s*\(/
 
 /** Python `def` / Go `func` (method) declaration name. */
 const DEF_NAME = /^\s*(?:async\s+)?(?:def|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(/
@@ -147,8 +148,8 @@ function goLookup(stmt: string, caller: ReadonlySet<string>): Lookup | undefined
 }
 
 /**
- * One lexical hop: the id / row handed to a same-file function (`self.handle(request, task)`) whose body runs a
- * membership / tenant check. The helper renames its parameter, so any check in it dominates (conservative, 0 FP).
+ * One lexical hop: the id / row handed to a same-file function (`self.handle(request, task)`) whose body runs an
+ * object-permission / tenant check. The helper renames its parameter, so any check in it dominates (conservative, 0 FP).
  */
 function helperChecks(
   line: string,
@@ -173,7 +174,7 @@ function helperChecks(
 
 /**
  * `unscoped_orm_access` over a Python / Go handler body: a caller-id lookup with no tenant key in its predicate and no
- * later check consuming the id or the fetched row together with a tenant key or a membership call.
+ * later check consuming the id or the fetched row together with a tenant key or an object-permission call.
  */
 export function polyglotScopeFamily(
   rec: RouteGuardIRRecord,
@@ -206,7 +207,7 @@ export function polyglotScopeFamily(
         for (const n of lhsNames(x)) names.add(n)
     }
     const checks = (x: string, bound: ReadonlySet<string>): boolean =>
-      has(norm(x), MEMBER_CALL) || (CHECK_SHAPE.test(x) && stemsBeyond(x, bound) > 0)
+      (py && PY_PERMISSION_CALL.test(x)) || (CHECK_SHAPE.test(x) && stemsBeyond(x, bound) > 0)
     const dominated = body.some(
       (x, j) =>
         j !== k &&

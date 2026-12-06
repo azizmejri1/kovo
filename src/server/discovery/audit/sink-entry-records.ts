@@ -200,15 +200,16 @@ const derive = (
 
 /**
  * Class-based view -> one record per verb method / viewset action, plus generic-base verbs at the class line. A class
- * implementing no verb itself inherits its parent's (up to two lexical hops); a view with no verb evidence at all is
- * a read (`GET`), never a guessed mutation.
+ * implementing no verb itself inherits its nearest ancestor's (the whole lexical chain, cycle-safe: each class is
+ * visited once); a view with no verb evidence anywhere on the chain is a read (`GET`), never a guessed mutation.
  */
 function classRecords(
   rec: RouteGuardIRRecord,
   cls: Sym,
   files: ReadonlyMap<string, string>,
-  hops = 0,
+  visited = new Set<string>(),
 ): RouteGuardIRRecord[] {
+  visited.add(`${cls.file}:${cls.line}`)
   const lines = (files.get(cls.file) ?? '').split('\n')
   const body = handlerBody(lines, cls.line - 1)
   const detail = /\/:pk$/.test(rec.pathTemplate)
@@ -229,10 +230,9 @@ function classRecords(
     if (!own.has(verb)) out.push(derive(rec, verb, cls.file, cls.line))
   if (out.length) return out
   const parent = bases.split(',').pop()?.trim()
-  const up =
-    parent && hops < 2 ? resolveSym(symbolsOf(files), parent, cls.file, ['class']) : undefined
-  return up && up !== cls
-    ? classRecords(rec, up, files, hops + 1)
+  const up = parent ? resolveSym(symbolsOf(files), parent, cls.file, ['class']) : undefined
+  return up && !visited.has(`${up.file}:${up.line}`)
+    ? classRecords(rec, up, files, visited)
     : [derive(rec, 'GET', cls.file, cls.line)]
 }
 
