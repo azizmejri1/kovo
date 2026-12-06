@@ -22,7 +22,8 @@ import {
 import type { V11IdentityBindingClaim, V11KisSink } from './v11-claim-adjudicator.ts'
 
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
-export type ScriptProofAdjudicationTrigger = 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class'
+export type ScriptProofAdjudicationTrigger =
+  | 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class' | 'rbac_role_premise'
 
 /** Confirmation-kernel evaluator behind a Mode-D script class that has no single-hop receipt rule. */
 export type ScriptKernelOracle = 'identity_binding' | 'jwt_oauth_bypass'
@@ -69,7 +70,7 @@ export function scriptKernelOracleFor(vulnClass: string | null | undefined): Scr
 
 /** Structural view of `AgentScriptProofResult` (structural so `verify/script` stays the demoted I/O shell). */
 export interface ScriptProofTranscriptView {
-  readonly verdict: { readonly confirmed: boolean; readonly reason: string }
+  readonly verdict: { readonly confirmed: boolean; readonly reason: string; readonly rejectedBy?: string | null }
   readonly receipt: { readonly verification: { readonly confirmed: boolean } } | null
   readonly compositeReceipt: {
     readonly receipt: { readonly terminalVulnClass: string; readonly causalEdges: readonly unknown[] }
@@ -104,6 +105,10 @@ function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): bool
  *     (zero agent-declared causal edges, or a tenancy/RBAC/anon class) — never a multi-hop chain verdict.
  *   - `kernel_oracle_class`: a `claims_missing` / `receipt_unbuildable` script whose class (`identity_binding`,
  *     `jwt_oauth`) has no single-hop receipt rule but does have a confirmation-kernel evaluator.
+ *   - `rbac_role_premise`: a same-tenant RBAC / BFLA script (e.g. `ctx.prove.isolation({ vulnClass: 'bfla' })`) whose
+ *     single-hop receipt rejected it. That 1-node envelope never sees the host role premises, so its verdict is
+ *     uninformed; the transcript adjudicator re-runs the untouched `intra_tenant_rbac_bfla` kernel WITH them (a denied
+ *     probe or a missing `role_restriction_premise` still rejects).
  * Every other rejection (bad claims, multi-hop edge failures, preflight) stays final.
  */
 export function scriptProofAdjudicationTrigger(
@@ -114,6 +119,7 @@ export function scriptProofAdjudicationTrigger(
   if (!hasTranscriptEvidence(proof.hostTranscript)) return null
   if (KERNEL_ORACLE_CLASS_REASONS.has(proof.verdict.reason) && scriptKernelOracleFor(vulnClassHint)) return 'kernel_oracle_class'
   if (proof.verdict.reason === 'claims_missing') return 'claims_missing'
+  if (proof.verdict.rejectedBy === 'receipt' && bugClassFromVulnClassHint(vulnClassHint) === 'authz_rbac') return 'rbac_role_premise'
   const comp = proof.compositeReceipt
   if (!comp || comp.verification.failedStage !== 'edge_binding') return null
   const authz = (h: string | null | undefined): boolean => {
