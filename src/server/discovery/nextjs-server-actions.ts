@@ -574,11 +574,53 @@ export class NextServerActionLedger {
     return out
   }
 
+  /** In-stream pairing counters (`autorize.harvest.next_actions_paired`: hints bound to a live page route). */
+  private readonly harvestCounters = new Map<string, number>()
+  private readonly ingestedChunks = new Set<string>()
+
+  /**
+   * In-stream chunk pairing: a `/_next/static/chunks/*.js` body observed while the browser rendered `pageRoute` binds
+   * its `(actionId, exportName)` refs to that live page (an App Router page chunk path still wins). Non-client chunks,
+   * empty bodies, unparsable URLs and repeat `(chunk, page)` pairs are ignored.
+   */
+  ingestChunkBody(chunkUrl: string, jsBody: string, pageRoute: string | undefined): NextServerActionHint[] {
+    let url: URL
+    try { url = new URL(chunkUrl) } catch { return [] }
+    if (!isNextClientChunkPath(url.pathname) || typeof jsBody !== 'string' || jsBody.length === 0) return []
+    const page = pageRoute?.split(/[?#]/, 1)[0] || undefined
+    const key = `${url.origin}${url.pathname}|${page ?? ''}`
+    if (this.ingestedChunks.has(key)) return []
+    this.ingestedChunks.add(key)
+    const out = this.add({ origin: url.origin, chunkPath: url.pathname, code: jsBody, ...(page ? { pageRoute: page } : {}) })
+    const paired = out.filter(hint => hint.pageRoute).length
+    if (paired > 0) this.bumpHarvest('autorize.harvest.next_actions_paired', paired)
+    return out
+  }
+
+  private bumpHarvest(counter: string, by: number): void {
+    this.harvestCounters.set(counter, (this.harvestCounters.get(counter) ?? 0) + by)
+  }
+
+  harvestCounts(): Record<string, number> { return Object.fromEntries(this.harvestCounters) }
+
   hints(): NextServerActionHint[] { return [...this.byOrigin.values()].flatMap(bucket => [...bucket.values()]) }
 
   /** Per-run memo of the repo App Router page walk (one bounded walk per `reposDir`, shared by every origin). */
   private readonly repoPageSeeds = new Map<string, AppRouterPageSeed[]>()
   private pageSeedsVisited = 0
+  /** Concrete App Router page routes visited / landed per origin: browser-crawl frontier seeds. */
+  private readonly pageRoutesByOrigin = new Map<string, Set<string>>()
+
+  /** Concrete (param-free) App Router page routes this ledger visited or landed on for `origin`, in visit order. */
+  crawlSeedRoutes(origin: string): string[] { return [...(this.pageRoutesByOrigin.get(origin) ?? [])] }
+
+  private notePageRoute(origin: string, raw: string): void {
+    const route = raw.split(/[?#]/, 1)[0]!.replace(/\/+$/, '') || '/'
+    if (!route.startsWith('/') || route.startsWith('//') || route.includes(':') || route.includes('[')) return
+    const routes = this.pageRoutesByOrigin.get(origin) ?? new Set<string>()
+    this.pageRoutesByOrigin.set(origin, routes)
+    routes.add(route)
+  }
 
   /**
    * C10-A: on a Next.js origin, visit the selected high-value page routes (see {@link selectNextPageSeeds}) through the
@@ -612,9 +654,11 @@ export class NextServerActionLedger {
     const visit = async (route: string): Promise<number> => {
       visitedRoutes.add(route)
       excluded.add(route)
+      this.notePageRoute(input.origin, route)
       let added = 0
       for (const url of (await input.visit(route)) ?? []) {
         if (!url || concreteUrls.includes(url)) continue
+        this.notePageRoute(input.origin, url)
         concreteUrls.push(url)
         added += 1
         // A landed URL (redirect target / final URL) was already fetched by this visit: never re-select it as a seed.
@@ -654,6 +698,7 @@ export class NextServerActionLedger {
     storage.event(runId, 'phase0.next_server_actions', `Phase-0 extracted ${all.length} Next.js Server Action reference(s) from client chunks.`, {
       actions: all.length, named: all.filter(h => h.exportName).length, withPageRoute: all.filter(h => h.pageRoute).length, dropped: this.dropped,
       pageSeedsVisited: this.pageSeedsVisited, distinctPageRoutes: new Set(all.map(h => h.pageRoute).filter(Boolean)).size,
+      harvest: this.harvestCounts(),
     })
     const runRow = storage.run(runId)
     const assignmentRow = assignmentId ? storage.worker(assignmentId) : undefined

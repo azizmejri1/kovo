@@ -5,6 +5,150 @@ import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { resolveSpaCrawlMaxPages } from '../origin-runtime.ts'
 import { privilegeReasons } from '../../../explorer/access-verdict.ts'
 import type { EndpointRow } from '../../../../store.ts'
+import {
+  extractNextChunkMapUrls,
+  isNextClientChunkPath,
+  type NextServerActionHint,
+} from '../../../nextjs-server-actions.ts'
+import { stratifiedCrawlPersonasFor } from './origin-setup.ts'
+
+/** Optional structural `crawlStateGraph` fields (standalone-safe; the browser stream may enrich exchanges later). */
+export interface Phase0CrawlStreamFields {
+  /** Concrete static App Router / JS router-table page routes enqueued into every authenticated persona frontier. */
+  seedPaths?: readonly string[]
+  /** Every same-origin exchange a page visit produced, with the visited page and the crawling persona. */
+  onVisitExchange?: (
+    ex: BrokerExchangeResult,
+    pageRoute: string,
+    persona: string | undefined,
+  ) => void
+}
+
+/** Share of the per-origin request cap reserved for the browser crawl on HTML origins with a browser. */
+const BROWSER_HARVEST_SLICE_RATIO = 0.35
+const browserSliceByOrigin = new WeakMap<Phase0OriginCtx, number>()
+
+/** Requests reserved for the Phase-0 browser harvest out of `perOriginCap` (0 when too small to visit a page). */
+export function browserHarvestSlice(perOriginCap: number): number {
+  const slice = Math.floor(Math.max(0, perOriginCap) * BROWSER_HARVEST_SLICE_RATIO)
+  return slice >= 2 ? slice : 0
+}
+
+/**
+ * Debit the browser harvest slice from the origin's request ledger right after the root seed proves an HTML origin,
+ * so seed pools, JS chunk fetches and blind candidate probes run against the remaining share and cannot starve the
+ * browser crawl to 0 pages. `phase0OriginCrawl` credits it back immediately before crawling.
+ */
+export function phase0ReserveBrowserSlice(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
+  if (!run.params.browser || oc.originHalted || run.signal.aborted) return
+  if (oc.htmlResponsesObserved === 0 || !run.grant.canRead(oc.origin)) return
+  const slice = Math.min(
+    browserHarvestSlice(run.perOriginCap),
+    Math.max(0, run.perOriginCap - oc.originUsed),
+  )
+  if (slice < 2) return
+  oc.originUsed += slice
+  browserSliceByOrigin.set(oc, slice)
+  run.storage.event(
+    run.runId,
+    'phase0.browser_slice_reserved',
+    `Reserved browser harvest slice on ${oc.origin}.`,
+    {
+      origin: oc.origin,
+      reserved: slice,
+      perOriginCap: run.perOriginCap,
+    },
+  )
+}
+
+/** Credit a reserved browser slice back to the origin ledger; returns the credited request count. */
+export function releaseBrowserSlice(oc: Phase0OriginCtx): number {
+  const slice = browserSliceByOrigin.get(oc) ?? 0
+  browserSliceByOrigin.delete(oc)
+  oc.originUsed -= slice
+  return slice
+}
+
+/** Concrete crawl frontier seeds: ledger-visited App Router pages, then this origin's JS router-table routes. */
+export function phase0CrawlSeedPaths(
+  run: Phase0RunCtx,
+  oc: Phase0OriginCtx,
+  max: number,
+): string[] {
+  const { STATIC_ASSET_RE } = run.host
+  const out = new Set<string>()
+  const add = (raw: string): void => {
+    const path = raw.split(/[?#]/, 1)[0] ?? ''
+    if (out.size >= max || !path.startsWith('/') || path.startsWith('//') || path === '/') return
+    if (
+      path.includes(':') ||
+      path.includes('[') ||
+      path.includes('*') ||
+      STATIC_ASSET_RE.test(path)
+    )
+      return
+    out.add(path)
+  }
+  for (const route of run.nextActionLedger.crawlSeedRoutes(oc.origin)) add(route)
+  for (const route of run.runtimeSpaMap.values()) {
+    if (!route.serviceOrigin || route.serviceOrigin === oc.origin) add(route.path)
+  }
+  return [...out]
+}
+
+/**
+ * In-stream Next.js pairing for one browser exchange: a client chunk body binds its actions to the live page; an HTML
+ * document queues its chunk URLs bound to that page for the post-crawl late JS drain.
+ */
+export function phase0IngestCrawlExchange(
+  run: Phase0RunCtx,
+  oc: Phase0OriginCtx,
+  ex: BrokerExchangeResult,
+  pageRoute: string,
+): NextServerActionHint[] {
+  if (!ex.body || ex.status >= 400) return []
+  const page = pageRoute.split(/[?#]/, 1)[0] || '/'
+  if (isNextClientChunkPath(ex.pathAndQuery)) {
+    const hints = run.nextActionLedger.ingestChunkBody(
+      `${ex.origin}${ex.pathAndQuery}`,
+      ex.body,
+      page,
+    )
+    recordNextActionHints(run, oc, hints)
+    return hints
+  }
+  if (!/html/i.test(ex.mediaType)) return []
+  const noteCap = (category: string, cap: number, observed: number): void =>
+    run.noteTruncation(category, cap, observed, oc.origin)
+  for (const chunk of extractNextChunkMapUrls(ex.body, noteCap)) {
+    const clean = run.host.sanitizePathCandidate(chunk, `${oc.origin}${page}`)
+    oc.queueJsChunk(chunk, page)
+    for (const key of [chunk, clean])
+      if (key && !oc.jsPageByScript.has(key)) oc.jsPageByScript.set(key, page)
+  }
+  return []
+}
+
+/** Synthetic action endpoint + `POST <pageRoute>` carrying the `Next-Action` header param (mirrors the JS pass). */
+function recordNextActionHints(
+  run: Phase0RunCtx,
+  oc: Phase0OriginCtx,
+  hints: readonly NextServerActionHint[],
+): void {
+  const { capNextServerActions, capNextActionId } = run.host
+  for (const act of capNextServerActions(hints)) {
+    oc.recordEndpoint('POST', `/_next/action/${capNextActionId(act.actionId)}`, 'spa_crawl', {
+      framework: 'nextjs',
+      riskScore: 85,
+    })
+    if (!act.pageRoute) continue
+    const ep = oc.recordEndpoint('POST', act.pageRoute, 'spa_crawl', {
+      framework: 'nextjs',
+      riskScore: 88,
+    })
+    oc.recordParams(ep.id, [{ name: 'Next-Action', location: 'header' }], 'spa_crawl')
+  }
+}
 
 export async function phase0OriginSiblingSurface(
   run: Phase0RunCtx,
@@ -212,6 +356,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
     scopeRevision,
     apqReadOnlyHashes,
     mergeRuntimeSpaRoute,
+    requestTimeoutMs,
   } = run
   const {
     jsCursor,
@@ -220,31 +365,38 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
     drainJs,
     origin,
     originIndex,
-    lowPrivOriginPersonas,
-    orderedOriginPersonas,
     noteDiscoveryResponse,
     pairedRoleKeys,
     phase0Visibility,
   } = oc
   // 2d-quater. Deferred JS drain: scripts queued after 2b (nav crawl / persona shells) are fetched now, bounded by the
   // remaining chunk budget + nav overflow lane, so their Server Action ids are extracted instead of silently unfetched.
-  if (jsCursor.i < jsQueue.length && maxJsChunks > 0) {
+  // The reserved browser harvest slice stays debited through this drain and is credited back only for the crawl.
+  const lateDrain = async (lane: 'deferred' | 'post_crawl'): Promise<void> => {
+    if (jsCursor.i >= jsQueue.length || maxJsChunks <= 0 || oc.originHalted || signal.aborted)
+      return
     const before = { fetched: oc.jsFetched, cursor: jsCursor.i }
     oc.jsLateLane = true
     await drainJs()
     oc.jsLateLane = false
     storage.event(runId, 'phase0.js_late_drain', `Deferred JS drain on ${origin}.`, {
       origin,
+      lane,
       queued: jsQueue.length - before.cursor,
       fetched: oc.jsFetched - before.fetched,
       unattempted: jsQueue.length - jsCursor.i,
     })
   }
+  await lateDrain('deferred')
 
   // 2e. Optional browser SPA crawl when caller supplies ScopedBrowser, origin served HTML, and
   // budget remains. Bounded across live origins by `browserSemaphore` (`resolveTargetLoadPolicy().lanes`)
   // and skipped automatically on dead/525/JSON-only/static origins with 0 HTML pages.
-  const remainingForCrawl = perOriginCap - oc.originUsed
+  // The credited slice is a floor: sanctioned overflow lanes (nav / late JS) may run past the debited cap, but the
+  // worst-case origin total stays `perOriginCap + navOverflow` because those lanes stopped `reservedSlice` earlier.
+  const reservedSlice = releaseBrowserSlice(oc)
+  const crawlBudgetNow = (): number => Math.max(0, perOriginCap - oc.originUsed, reservedSlice)
+  const remainingForCrawl = crawlBudgetNow()
   if (
     params.browser &&
     !oc.originHalted &&
@@ -258,7 +410,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
       try {
         await browserSemaphore.withPermit(async () => {
           if (oc.originHalted || signal.aborted || !grant.canRead(origin)) return
-          const crawlBudget = Math.max(0, perOriginCap - oc.originUsed)
+          const crawlBudget = crawlBudgetNow()
           if (crawlBudget < 2) return
           emitPhase0Stage(
             'crawl_state_graph',
@@ -266,19 +418,42 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
             { origin, hostsDone: run.hostsDone, hostsTotal },
           )
           let browserExchanges = 0
+          const maxPages = resolveSpaCrawlMaxPages(crawlBudget, hostsTotal)
+          const personas = stratifiedCrawlPersonasFor(oc)
+          const seedPaths = phase0CrawlSeedPaths(run, oc, maxPages)
+          // Bounded wall clock for the reserved slice: one request timeout per page the slice can pay for.
+          const wallClockMs = Math.max(1, requestTimeoutMs) * Math.max(1, maxPages)
+          const crawlSignal = AbortSignal.any([signal, AbortSignal.timeout(wallClockMs)])
+          storage.event(
+            runId,
+            'phase0.browser_harvest_plan',
+            `Browser harvest plan on ${origin}.`,
+            {
+              origin,
+              reservedSlice,
+              crawlBudget,
+              maxPages,
+              personas: personas.length,
+              seedPaths: seedPaths.length,
+              wallClockMs,
+            },
+          )
           const crawlRes = await crawlStateGraph({
             storage,
             runId,
             scopeRevision,
             origin,
-            personas:
-              lowPrivOriginPersonas.length > 0 ? lowPrivOriginPersonas : orderedOriginPersonas,
-            maxPages: resolveSpaCrawlMaxPages(crawlBudget, hostsTotal),
+            personas,
+            seedPaths,
+            onVisitExchange: (ex, pageRoute) => {
+              phase0IngestCrawlExchange(run, oc, ex, pageRoute)
+            },
+            maxPages,
             maxDepth: 3,
             budgetRemaining: crawlBudget,
             browser: params.browser!,
             grant,
-            signal,
+            signal: crawlSignal,
             apqVerifiedReadOnlyHashes: apqReadOnlyHashes,
             assignmentId: params.assignmentId,
             ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
@@ -311,12 +486,26 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
           const unaccountedPages = Math.max(0, crawlRes.pagesVisited - browserExchanges)
           oc.originUsed += unaccountedPages
           run.requestsUsed += unaccountedPages
+          if (crawlSignal.aborted && !signal.aborted) {
+            storage.event(
+              runId,
+              'phase0.browser_harvest_wall_clock',
+              `Browser harvest wall clock hit on ${origin}.`,
+              {
+                origin,
+                wallClockMs,
+                pagesVisited: crawlRes.pagesVisited,
+              },
+            )
+          }
         }, signal)
       } catch {
         if (signal.aborted) run.stoppedReason = 'aborted'
       }
     }
   }
+  // In-stream pairing: chunks queued from crawled documents drain on the late lane bound to their live page route.
+  await lateDrain('post_crawl')
 }
 
 export function phase0OriginClose(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
