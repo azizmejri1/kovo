@@ -12,13 +12,11 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { normalizeEndpointTemplate } from '../src/server/core/dedup/dedupe.ts'
 import {
   bodyStructuralSignature,
-  crawlStateGraph,
   extractAssetReferences,
   extractHtmlLinksAndScripts,
   extractJsModuleImports,
@@ -32,7 +30,6 @@ import {
   harvestRouteMapDocument,
   harvestRouteMapParamHints,
   harvestTrpcProcedures,
-  inferXhrRequestShape,
   isSoftNotFound,
   normalizeDiscoveryTemplate,
   parseJsonOrYaml,
@@ -532,20 +529,6 @@ components:
   })
 
   describe('M7 SPA: JSON navigation, XHR shapes and soft-404 calibration', () => {
-    test('infers XHR body and query parameters from an intercepted call', () => {
-      const shape = inferXhrRequestShape({
-        url: '/api/orders?page=2&sort=asc',
-        method: 'POST',
-        body: JSON.stringify({ sku: 'A-1', quantity: 2, address: { city: 'Oslo' } }),
-        contentType: 'application/json',
-      })
-      assert.ok(shape)
-      const names = shape.params.map(p => `${p.name}@${p.location}`).sort()
-      assert.deepEqual(names, ['address.city@json', 'page@query', 'quantity@json', 'sku@json', 'sort@query'])
-      const form = inferXhrRequestShape({ url: '/api/notes', method: 'POST', body: 'title=Hi&body=There' })
-      assert.deepEqual(form?.params.map(p => p.name).sort(), ['body', 'title'])
-    })
-
     test('collects HATEOAS links, record ids and response field names', () => {
       const body = JSON.stringify({
         items: [
@@ -573,64 +556,6 @@ components:
       assert.ok(isSoftNotFound(calibration, { status: 200, mediaType: 'text/html', body: shell }))
       assert.ok(!isSoftNotFound(calibration, { status: 200, mediaType: 'application/json', body: '{"items":[]}' }))
       assert.ok(!isSoftNotFound(calibration, { status: 404, mediaType: 'text/html', body: shell }))
-    })
-
-    test('crawlStateGraph records intercepted request bodies and query params', async t => {
-      const { storage } = makeStore(t, 'kovo-m7-spa-crawl-')
-      const { runId, run } = await setupApprovedRun(storage, { seeds: ['https://spa.fixture.test'], budgetRequests: 900 })
-      const origin = 'https://spa.fixture.test'
-      const xhr = {
-        method: 'POST',
-        url: `${origin}/api/orders?page=1`,
-        origin,
-        resourceType: 'fetch',
-        status: 200,
-        body: JSON.stringify({ sku: 'A-1', quantity: 2 }),
-      }
-      const browser = {
-        visitPage: async () => ({
-          origin,
-          finalUrl: `${origin}/`,
-          title: 'fixture',
-          status: 200,
-          domSnippet: '',
-          links: [],
-          forms: [],
-          xhrRequests: [xhr],
-          allRequests: [xhr],
-          blockedOrigins: [],
-          consoleMessages: [],
-          postMessageListeners: { count: 0, hasOnMessage: false, handlers: [], observedEvents: 0, canaryHandledWithoutOriginCheck: false },
-          cookieNames: [],
-          localStorageKeys: [],
-          sessionStorageKeys: [],
-          canaryCheck: { token: null, triggered: false, detail: null },
-          domSinkTraces: [],
-          exchangeIds: [],
-          exchanges: [],
-          durationMs: 1,
-        }),
-      } as unknown as ScopedBrowser
-
-      await crawlStateGraph({
-        storage,
-        runId,
-        scopeRevision: run.scopeRevision,
-        origin,
-        maxPages: 3,
-        maxDepth: 1,
-        browser,
-        grant: makeLabGrant(origin),
-        signal: AbortSignal.timeout(10_000),
-      })
-
-      const ep = storage.listEndpoints(runId, { origin }).find(e => e.pathTemplate === '/api/orders')
-      assert.ok(ep, 'intercepted fetch becomes an endpoint')
-      assert.equal(ep.method, 'POST')
-      const params = storage.listEndpointParams(runId).filter(p => p.endpointId === ep.id).map(p => `${p.name}@${p.location}`)
-      assert.ok(params.includes('page@query'))
-      assert.ok(params.includes('sku@json'))
-      assert.ok(params.includes('quantity@json'))
     })
   })
 

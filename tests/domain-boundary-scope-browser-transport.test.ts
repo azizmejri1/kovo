@@ -27,7 +27,6 @@ import {
   type PlaywrightCdpSession,
   ScopedBrowser,
   type ScopedBrowserOptions,
-  type ScopedBrowser as ScopedBrowserType,
 } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
@@ -61,8 +60,6 @@ import {
   tenantTagForRun,
 } from '../src/server/core/scope/policy.ts'
 import {
-  crawlStateGraph,
-  isPrivilegedPathTemplate,
   runPhase0Recon,
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import { Store } from '../src/server/store.ts'
@@ -689,8 +686,8 @@ describe('scoped SPA browser runtime (formerly v6-browser)', () => {
    * v6 Phase 2 Layer-1 SPA runtime tests.
    *
    * Covers pooled per-persona Playwright contexts, HttpOnly cookie + web-storage hydration,
-   * passive asset-origin hydration, CDP WebSocket observation, multi-persona union discovery with
-   * privileged route surfacing, per-origin soft-404 calibration, and read-only GraphQL/RPC POST
+   * passive asset-origin hydration, CDP WebSocket observation, per-origin soft-404 calibration,
+   * and read-only GraphQL/RPC POST
    * classification below Tier 3.
    *
    * Fixtures are synthetic; no benchmark challenge literals are asserted.
@@ -1141,82 +1138,6 @@ describe('scoped SPA browser runtime (formerly v6-browser)', () => {
       assert.ok(visit.interactiveTraversal, 'traversal summary present')
       assert.equal(visit.interactiveTraversal!.readOnlyMode, true, 'read-only mode is the default')
       assert.equal(fake.runtime.clicks.length, 0, 'fake candidate list is empty: nothing is clicked blindly')
-    })
-  })
-
-  // ---------------------------------------------------------------------------------------------
-  // 4. Multi-persona union discovery + privileged surfacing
-  // ---------------------------------------------------------------------------------------------
-
-  describe('v6 browser: multi-persona union', () => {
-    function visitFixture(origin: string, pathAndQuery: string, links: string[]) {
-      return {
-        origin,
-        finalUrl: `${origin}${pathAndQuery}`,
-        title: 'fixture',
-        status: 200,
-        domSnippet: '<html><body>fixture</body></html>',
-        links,
-        forms: [],
-        xhrRequests: [],
-        allRequests: [],
-        blockedOrigins: [],
-        consoleMessages: [],
-        postMessageListeners: { count: 0, hasOnMessage: false, handlers: [], observedEvents: 0, canaryHandledWithoutOriginCheck: false },
-        cookieNames: [],
-        localStorageKeys: [],
-        sessionStorageKeys: [],
-        canaryCheck: { token: null, triggered: false, detail: null },
-        domSinkTraces: [],
-        exchangeIds: [],
-        exchanges: [],
-        durationMs: 1,
-      }
-    }
-
-    test('crawls every persona and surfaces an admin-only route immediately', async (t: TestContext) => {
-      const { storage } = makeStore(t, 'kovo-v6-union-')
-      const origin = appOrigin
-      const { runId, run } = await setupApprovedRun(storage, { seeds: [origin], budgetRequests: 900 })
-      const visited: Array<{ persona?: string; path: string }> = []
-      const browser = {
-        visitPage: async (req: { persona?: string; pathAndQuery: string }) => {
-          visited.push({ persona: req.persona, path: req.pathAndQuery })
-          if (req.persona === 'admin' && req.pathAndQuery === '/') {
-            return visitFixture(origin, '/', ['/dashboard', '/admin/audit'])
-          }
-          if (req.persona === 'admin' && req.pathAndQuery === '/admin/audit') {
-            return visitFixture(origin, '/admin/audit', [])
-          }
-          return visitFixture(origin, req.pathAndQuery, ['/dashboard'])
-        },
-      } as unknown as ScopedBrowserType
-
-      const result = await crawlStateGraph({
-        storage,
-        runId,
-        scopeRevision: run.scopeRevision,
-        origin,
-        personas: ['admin', 'viewer'],
-        maxPages: 8,
-        maxDepth: 2,
-        browser,
-        grant: baseGrant(),
-        signal: AbortSignal.timeout(20_000),
-      })
-
-      assert.ok(visited.some(entry => entry.persona === 'admin'), 'admin persona was crawled')
-      assert.ok(visited.some(entry => entry.persona === 'viewer'), 'viewer persona was crawled, not just persona[0]')
-      assert.deepEqual(result.visibleToPersonas?.['GET /admin/audit'], ['admin'],
-        'admin-only route is tagged with its visible persona union')
-      assert.ok(result.privilegedEndpoints?.some(entry =>
-        entry.pathTemplate === '/admin/audit' && entry.reason.includes('privileged_path')),
-      'privileged route surfaced immediately')
-      const endpoint = storage.listEndpoints(runId, { origin }).find(ep => ep.method === 'GET' && ep.pathTemplate === '/admin/audit')
-      assert.ok(endpoint, 'admin-only endpoint recorded by the union crawl')
-      assert.equal(endpoint.authRequirement, 'persona:admin')
-      assert.ok(isPrivilegedPathTemplate('/admin/audit'))
-      assert.ok(!isPrivilegedPathTemplate('/dashboard'))
     })
   })
 

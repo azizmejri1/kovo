@@ -471,8 +471,8 @@ test(
     `every oversized function must exceed the ${DEFAULT_MAX_FN_LINES}L default cap`,
   )
   assert.ok(
-    live.oversizedFunctions.some(fn => fn.name === 'crawlStateGraph' && fn.file.endsWith(canonicalServerRel('phase0-recon.ts'))),
-    'analyzer should detect known oversized function crawlStateGraph in phase0-recon.ts',
+    live.oversizedFunctions.some(fn => fn.name === 'verifyReceipt' && fn.file.endsWith(canonicalServerRel('proof-receipt.ts'))),
+    'analyzer should detect known oversized function verifyReceipt in proof-receipt.ts',
   )
 
   // 2. Deterministic synthetic fixture: warn-only exits 0; --strict exits 1 on oversized and 0 on clean.

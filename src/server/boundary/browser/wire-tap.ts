@@ -49,6 +49,10 @@ const frameResponseBodyChars = 65_536
 const frameCharsPerVisit = 1_048_576
 /** Per-chunk ceiling for same-grant script bodies forwarded to the chunk sink. */
 const jsChunkChars = 524_288
+// kovo-cap: physical:BROWSER_STATIC_CHUNK_CACHE — per-run immutable same-origin script entries / total body chars.
+const STATIC_CHUNK_CACHE_ENTRIES = 512
+// kovo-cap: physical:BROWSER_STATIC_CHUNK_CACHE
+const STATIC_CHUNK_CACHE_CHARS = 33_554_432
 /** Textual response media types worth forwarding (JSON, RSC Flight `text/x-component`, HTML, plain text). */
 const capturableResponseMediaRe = /json|x-component|text\/|javascript|graphql/i
 const APQ_NOT_FOUND_BODY = JSON.stringify({ errors: [{ message: 'PersistedQueryNotFound', extensions: { code: 'PERSISTED_QUERY_NOT_FOUND' } }] })
@@ -108,6 +112,8 @@ export interface WireTapJsChunk {
   readonly status: number
   readonly body: string
   readonly truncated: boolean
+  /** Document that loaded the chunk (request `Referer`, else the visit's page origin root); redacted. */
+  readonly pageUrl: string
 }
 
 export interface WireTapEvent {
@@ -215,13 +221,46 @@ function captureXhrJsonBody(exchange: BrokerExchangeResult, eligible: boolean, s
   return { mediaType: exchange.mediaType, bodyPreview }
 }
 
-function safeFulfillHeaders(respHeaders: Record<string, string>): Record<string, string> {
+/**
+ * Fulfill headers: hop-by-hop / jar headers dropped. For a document 3xx passthrough (`redirect` given) `location` is
+ * replaced by the scope-validated absolute target, or dropped (`null`); other responses keep theirs (e.g. 201).
+ */
+function safeFulfillHeaders(respHeaders: Record<string, string>, redirect?: URL | null): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(respHeaders)) {
     if (/^(?:transfer-encoding|content-encoding|content-length|connection|set-cookie)$/i.test(k)) continue
+    if (redirect !== undefined && k.toLowerCase() === 'location') continue
     out[k] = v
   }
+  if (redirect) out.location = redirect.href
   return out
+}
+
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  return Object.entries(headers).find(([k]) => k.toLowerCase() === name)?.[1]
+}
+
+function rotatesJar(exchange: BrokerExchangeResult): boolean {
+  return Boolean(headerValue(exchange.respHeaders, 'set-cookie')) || (exchange.setCookies?.length ?? 0) > 0
+    || (exchange.redirectPaths?.length ?? 0) > 0
+}
+
+/**
+ * Document 3xx passthrough: the redirect target Chromium should follow natively (so `window.location` and the SPA
+ * router hydrate at the real post-redirect URL). Out-of-grant targets are reported as blocked and never passed on
+ * (`null`); `undefined` when the response is not a document redirect.
+ */
+function documentRedirectTarget(site: WireTapSite, req: TappedRequest, exchange: BrokerExchangeResult): URL | null | undefined {
+  if (req.resourceType !== 'document' || exchange.status < 300 || exchange.status >= 400) return undefined
+  const raw = headerValue(exchange.respHeaders, 'location')
+  if (!raw) return null
+  let target: URL
+  try { target = new URL(raw, req.url) } catch { return null }
+  if ((target.protocol !== 'http:' && target.protocol !== 'https:') || !site.grant.canRead(target.origin)) {
+    site.onDenied(target.origin)
+    return null
+  }
+  return target
 }
 
 /** Asset-scoped grant: broker transport still enforces DNS/SSRF/rate limits and audit. Never widens the primary grant. */
@@ -289,18 +328,97 @@ function buildCapturedFrame(
   }
 }
 
+/** The document that issued a sub-resource request: its `Referer` when in-grant, else the visit's page origin root. */
+function requestPageUrl(site: WireTapSite, req: TappedRequest): string {
+  const referer = headerValue(req.headers, 'referer')
+  if (referer) {
+    try {
+      const page = new URL(referer)
+      if (site.grant.canRead(page.origin)) return redact(page.href, site.secrets)
+    } catch { /* fall back to the page origin */ }
+  }
+  return `${site.pageOrigin}/`
+}
+
 /** Forward an in-grant script chunk to the chunk sink (never passive asset-origin hydration). */
-function emitJsChunk(site: WireTapSite, req: TappedRequest, exchange: BrokerExchangeResult): void {
+function emitJsChunk(site: WireTapSite, req: TappedRequest, exchange: Pick<BrokerExchangeResult, 'status' | 'body'>): void {
   if (!site.onJsChunk || !exchange.body || exchange.status < 200 || exchange.status >= 400) return
   if (req.resourceType !== 'script' && !/\.m?js$/i.test(req.url.pathname)) return
   const redacted = redact(exchange.body, site.secrets)
   const body = redacted.substring(0, jsChunkChars)
   try {
     const url = redact(req.url.href, site.secrets)
-    site.onJsChunk({ url, origin: req.url.origin, status: exchange.status, body, truncated: body.length < redacted.length })
+    site.onJsChunk({
+      url, origin: req.url.origin, status: exchange.status, body, truncated: body.length < redacted.length,
+      pageUrl: requestPageUrl(site, req),
+    })
   } catch {
     // Sink failures never break the page.
   }
+}
+
+/** One immutable same-origin script response, replayed to later visits of the same run without a broker round trip. */
+interface CachedStaticChunk {
+  readonly status: number
+  readonly mediaType: string
+  readonly headers: Record<string, string>
+  readonly body: string
+}
+
+interface StaticChunkCache {
+  readonly entries: Map<string, CachedStaticChunk>
+  chars: number
+}
+
+/** Keyed by the run's grant object (one per run / assignment), so a cache is collected with its run. */
+const staticChunkCaches = new WeakMap<Grant, Map<string, StaticChunkCache>>()
+
+function staticChunkCacheFor(grant: Grant, runId: string, create: boolean): StaticChunkCache | undefined {
+  let byRun = staticChunkCaches.get(grant)
+  if (!byRun && create) staticChunkCaches.set(grant, (byRun = new Map()))
+  let cache = byRun?.get(runId)
+  if (!cache && byRun && create) byRun.set(runId, (cache = { entries: new Map(), chars: 0 }))
+  return cache
+}
+
+/** `Cache-Control` admits cross-visit reuse: `immutable`, or `public` + positive `max-age`, never private / no-store. */
+function isImmutableCacheControl(value: string | undefined): boolean {
+  if (!value) return false
+  const directives = new Set(value.toLowerCase().split(',').map(d => d.trim().split('=')[0] ?? ''))
+  if (directives.has('private') || directives.has('no-store') || directives.has('no-cache')) return false
+  if (directives.has('immutable')) return true
+  const maxAge = /max-age=(\d+)/i.exec(value)
+  return directives.has('public') && Number(maxAge?.[1] ?? 0) > 0
+}
+
+/** Cache key for a same-origin, credential-free script GET (null when the request is not cache-eligible). */
+function staticChunkKey(site: WireTapSite, req: TappedRequest, assetHydration: boolean): { runId: string; url: string } | null {
+  const runId = site.brokerScope.runId
+  if (!runId || assetHydration || req.method !== 'GET' || req.resourceType !== 'script') return null
+  return req.url.origin === site.pageOrigin ? { runId, url: req.url.href } : null
+}
+
+function rememberStaticChunk(grant: Grant, key: { runId: string; url: string }, exchange: BrokerExchangeResult): void {
+  if (exchange.status < 200 || exchange.status >= 300 || !exchange.body || rotatesJar(exchange)) return
+  if (!isImmutableCacheControl(headerValue(exchange.respHeaders, 'cache-control'))) return
+  const cache = staticChunkCacheFor(grant, key.runId, true)!
+  if (cache.entries.has(key.url) || cache.entries.size >= STATIC_CHUNK_CACHE_ENTRIES) return
+  if (cache.chars + exchange.body.length > STATIC_CHUNK_CACHE_CHARS) return
+  cache.chars += exchange.body.length
+  const headers = safeFulfillHeaders(exchange.respHeaders)
+  cache.entries.set(key.url, { status: exchange.status, mediaType: exchange.mediaType, headers, body: exchange.body })
+}
+
+/** Serve a cached immutable chunk locally (chunk sink still sees it, stamped with this visit's page URL). */
+async function serveCachedStaticChunk(
+  route: WireTapRoute, site: WireTapSite, req: TappedRequest, assetHydration: boolean,
+): Promise<boolean> {
+  const key = staticChunkKey(site, req, assetHydration)
+  const hit = key ? staticChunkCacheFor(site.grant, key.runId, false)?.entries.get(key.url) : undefined
+  if (!hit) return false
+  emitJsChunk(site, req, hit)
+  await route.fulfill({ status: hit.status, headers: hit.headers, contentType: hit.mediaType, body: hit.body }).catch(() => undefined)
+  return true
 }
 
 function failureDisposition(err: unknown): { disposition: OperationDisposition; reason: string } {
@@ -360,6 +478,7 @@ async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, s
   }
   const scope = Object.fromEntries(Object.entries(site.brokerScope).filter(([, v]) => v !== undefined)) as WireTapBrokerScope
   const base = { method, url: '', origin: url.origin, resourceType }
+  if (await serveCachedStaticChunk(route, site, req, assetHydration)) return
   try {
     const exchange = await site.broker.executeHttp({
       origin: url.origin,
@@ -369,12 +488,17 @@ async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, s
       body: req.body ?? undefined,
       ...(persona ? { persona } : {}),
       ...scope,
-      followRedirects: true,
+      // Documents keep their 3xx so Chromium follows natively and SPA routers hydrate at the real URL.
+      followRedirects: resourceType !== 'document',
       secrets: site.secrets,
       timeoutMs: site.timeoutMs,
     }, assetHydration ? assetScopedGrant(site.grant, url.origin) : site.grant, site.signal)
-    if (!assetHydration) await mirrorJarCookies(context, site, persona, url.origin)
+    // Only responses that rotate the jar (`Set-Cookie`, incl. on followed hops) need a Playwright cookie mirror.
+    if (!assetHydration && rotatesJar(exchange)) await mirrorJarCookies(context, site, persona, url.origin)
     tap?.('sent', persona)
+    const cacheKey = staticChunkKey(site, req, assetHydration)
+    if (cacheKey) rememberStaticChunk(site.grant, cacheKey, exchange)
+    const redirectTarget = documentRedirectTarget(site, req, exchange)
     const previewEligible = url.origin === site.pageOrigin || (!assetHydration && site.grant.canRead(url.origin))
     let frame: WireTapCapturedFrame | undefined
     if (!assetHydration && previewEligible) {
@@ -392,7 +516,7 @@ async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, s
     }, { url, exchange, assetHydration, ...(frame ? { frame } : {}) })
     await route.fulfill({
       status: exchange.status,
-      headers: safeFulfillHeaders(exchange.respHeaders),
+      headers: safeFulfillHeaders(exchange.respHeaders, redirectTarget),
       contentType: exchange.mediaType === 'unknown' ? 'application/octet-stream' : exchange.mediaType,
       body: exchange.body,
     }).catch(() => undefined)
