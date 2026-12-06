@@ -191,24 +191,40 @@ test('tRPC / GraphQL / Next-Action: a marked non-REST probe confirms via the mar
   ] as const
   for (const c of cases) {
     const readBody = (note: string) =>
-      c.name === 'trpc' ? { result: { data: { json: { id: 'n_81f2', note } } } } : { id: 'n_81f2', note }
+      c.name === 'trpc'
+        ? { result: { data: { json: { id: 'n_81f2', note } } } }
+        : { id: 'n_81f2', note }
     const recorded = markedWriteTranscript(c.path, c.body, c.read, readBody, c.extra)
     const premise = targetGuard(
       opKeyOf(c.path, c.body(MARK), (c.extra as Partial<Rec>).requestHeaders ?? JSON_HDRS),
     )
     const { out, kernelIn } = runRbac(recorded, [premise])
     // Kernel `markerSwapControl`: the owner control equals the probe except the host-marker leaf (benign swap) -> selected.
-    assert.equal(kernelIn?.privilegedControlExchange?.exchangeId, 'priv', `${c.name}: marker-swap parity control`)
+    assert.equal(
+      kernelIn?.privilegedControlExchange?.exchangeId,
+      'priv',
+      `${c.name}: marker-swap parity control`,
+    )
     assert.equal(kernelIn?.readbackMarker, MARK, c.name)
     assert.equal(out.confirmed, true, `${c.name}: ${out.reason}`)
 
     // Variant: a structural (non-scalar) replacement of the marker leaf is never a swap twin -> named marker conflict.
     const nonBenign = recorded.map(e =>
-      e.exchangeId === 'priv' ? write('priv', 'org_a_owner', c.path, c.body('owner"} {x'), 200, c.extra) : e,
+      e.exchangeId === 'priv'
+        ? write('priv', 'org_a_owner', c.path, c.body('owner"} {x'), 200, c.extra)
+        : e,
     )
     const conflict = runRbac(nonBenign, [premise])
-    assert.equal(conflict.kernelIn?.privilegedControlExchange, undefined, `${c.name}: non-benign swap`)
-    assert.equal(conflict.out.rejectedBy, 'priv_control_marker_conflict', `${c.name}: ${conflict.out.reason}`)
+    assert.equal(
+      conflict.kernelIn?.privilegedControlExchange,
+      undefined,
+      `${c.name}: non-benign swap`,
+    )
+    assert.equal(
+      conflict.out.rejectedBy,
+      'priv_control_marker_conflict',
+      `${c.name}: ${conflict.out.reason}`,
+    )
 
     // Variant: a control on a DIFFERENT target selector is a plain missing control (not the marker conflict).
     const otherTarget = recorded.map(e =>
