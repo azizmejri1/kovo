@@ -52,7 +52,7 @@ const guardPremise: IntraTenantRolePremise = {
 const MEMBERS = { members: [{ userId: 2, login: 'teammate', email: 'teammate@corp.test' }] }
 
 /** Admin control -> 2x viewer probe rounds -> anon denied control, all on the same team-members read. */
-function scriptLog(probeStatus: number): HostFactLog {
+function scriptLog(probeStatus: number, anonStatus = 401): HostFactLog {
   const log = new HostFactLog()
   const ex = (id: string, actor: string | null, status: number, sessionRole: string): void => {
     log.recordExchange({
@@ -71,7 +71,7 @@ function scriptLog(probeStatus: number): HostFactLog {
   ex('ex_control', 'org_a_admin', 200, 'control')
   ex('ex_probe_1', 'org_a_viewer', probeStatus, 'probe')
   ex('ex_probe_2', 'org_a_viewer', probeStatus, 'probe')
-  ex('ex_anon', null, 401, 'control')
+  ex('ex_anon', null, anonStatus, 'control')
   return log
 }
 
@@ -164,4 +164,19 @@ test('trigger scope: only receipt-rejected RBAC-class scripts take the role-prem
   )
   // No host transcript evidence -> nothing to adjudicate.
   assert.equal(scriptProofAdjudicationTrigger(receiptRejected(new HostFactLog()), 'bfla'), null)
+})
+
+test('public endpoint: an anonymous 200 with the same substantive data rejects even with an attested premise (0 FP)', () => {
+  const out = adjudicateScriptProofTranscript({
+    proof: receiptRejected(scriptLog(200, 200)),
+    runId: 'run-mode-d-bfla',
+    personas: personas(),
+    vulnClassHint: 'bfla',
+    hostRolePremises: [guardPremise],
+  })
+  assert.ok(out)
+  assert.equal(out.trigger, 'rbac_role_premise')
+  assert.equal(out.confirmed, false)
+  assert.equal(out.receiptRow, undefined)
+  assert.equal(out.rejectedBy, 'public_operation_veto')
 })
