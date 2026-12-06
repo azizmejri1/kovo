@@ -10,13 +10,15 @@ description: >-
   browser / fuzz / overflow-coding work onto it over secret-free git-bundle
   transport, run a 20× faster zero-blind-debugging
   inner loop (warm target farm → seed-surface ablation → `$0` cassette playback →
-  KVM only for certification), launch zero-stall 4–6 wide Opus waves with the
-  optimistic kernel post-review lane, and run an autonomous Opus bug-hunt /
+  KVM only for certification), run a Continuous AIMD Feeder (hard cap 32,
+  target cluster utilization via `pool-scheduler.mjs status`, never stall on
+  wave barriers) with the optimistic kernel post-review lane, and run an
+  autonomous Opus bug-hunt /
   `kovo.sqlite` forensics factory — without ever relaxing the `0` FP, no-heuristic,
   and structured-evidence guardrails.
 ---
 
-# Max-Throughput Skill — Compute Pool, Fast Inner Loop, Zero-Stall Waves
+# Max-Throughput Skill — Compute Pool, Fast Inner Loop, Continuous AIMD Feeder
 
 Load this skill (alongside [`coordinator`](../coordinator/SKILL.md) /
 [`room-manager`](../room-manager/SKILL.md)) whenever the operator says *go
@@ -130,17 +132,39 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
 5. **Clean-room KVM** (`oss-dogfood-vm.sh --local-images --parallel-vms`) —
    **strictly** milestone / release certification, run async on the pool.
 
-## 3. Zero-stall parallel waves & kernel post-review lane
+## 3. Continuous AIMD Feeder & kernel post-review lane
 
-- **One call, every disjoint Opus stream:** launch every independent lease in
-  a single `node scripts/run-batch.mjs --pool auto --job-kind coding-worker`
-  call (Opus-first; Gemini Neon High only on `exit 42`, OpenCode last; never
-  sticky). Width comes from live pool headroom (§1), not a fixed `4–6` or
-  `6 → 12` cap. Remote-capable heavy jobs (`worker-gate`, `tsc`,
-  `docker-build`, `bench-scan`, `warm-farm`, `kvm-cert`) carry a `remoteCmd`
-  so the scheduler can spill them to the pool.
-- **Batch merge train:** `node scripts/merge-queue-daemon.mjs --once --push
-  --cleanup-worktrees --branches <b1>,<b2>,…` — never serial turn-by-turn merges.
+**Standing policy (locked):** feed work continuously up to the AIMD hard cap
+(`32` concurrent streams), targeting cluster utilization reported by
+`node scripts/pool-scheduler.mjs status`. Never batch into fixed-width waves
+and never stall on a wave barrier: the moment a stream finishes, its lease
+frees and the next disjoint item launches. `node scripts/recall-feeder.mjs run
+--hard-cap 32` is the feeder (lease-disjoint admission; the AIMD window halves
+on provider rate limits and ramps back to the cap). Opus-first; Gemini Neon
+High only on `exit 42`, OpenCode last; never sticky. Remote-capable heavy jobs
+(`worker-gate`, `tsc`, `docker-build`, `bench-scan`, `warm-farm`, `kvm-cert`)
+carry a `remoteCmd` so the scheduler can spill them to the pool.
+
+**The 5 standing velocity primitives:**
+
+1. **Persistent on-disk queue, read on EVERY wakeup and post-compaction
+   turn.** `~/.config/kovo/recall-queue.md` (operator queue) plus the feeder
+   state (`node scripts/recall-feeder.mjs status`). Context compaction never
+   resets the queue, and the queue never waits on chat memory.
+2. **`$0` 5-second auto-forensics after every live probe.** Run
+   `scripts/wave-forensics-summary.mjs` **(planned)** over the persisted
+   `kovo.sqlite` and act on its structured `top_rejected_attempts` tuples.
+   Don't dig through raw logs by hand. Until the helper lands, use the §4
+   structured `node -e` queries.
+3. **Rolling per-app verification on merge.** Replay that app's `$0` 3s
+   cassette, then run a 5-min single-app live micro-probe, right after each
+   merge. Save full multi-app waves for milestone certs.
+4. **Rolling `merge-batch.mjs` sweeps.** Batch 3–5 completed non-kernel
+   branches into ONE ~60s gate (`node scripts/merge-batch.mjs <b1> … <b5>
+   --remote-gate auto`, `O(log N)` bisect on FAIL) instead of N serialized
+   `--auto-merge` gates.
+5. **R3-05 #7 optimistic post-merge review for kernel recall fixes**, as
+   described below. It still hard-blocks every flip and release while pending.
 - **Architectural multi-stream waves** follow the Anti-Debt pattern (§6):
   seam owners in the manifest, `agents/<wave>-int` batch merges, seam audit
   overlapped with certification.
@@ -199,7 +223,7 @@ prove (AGENTS.md *Fast inner loop* + *Record & replay*):
 
 ## 6. Anti-Debt waves at full speed
 
-`ANTI-DEBT-PROTOCOL: a` runs inside the normal wave cadence (§3) and adds no
+`ANTI-DEBT-PROTOCOL: a` runs inside the continuous feeder cadence (§3) and adds no
 serial step. The spec lives elsewhere: the Seam-Edge Table and the *Legacy
 Dual Paths Deleted* list are in
 [`council-plan`](../council-plan/SKILL.md#anti-debt-protocol-canonical-planning-spec),
