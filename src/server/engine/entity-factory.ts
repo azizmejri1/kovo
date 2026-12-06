@@ -40,7 +40,11 @@ import type {
   WorldSetupResponse, WorldSetupTransport,
 } from './engine-types.ts'
 import { inferEntityKindFromPath, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
-import type { RedactedBodySkeleton, WireExemplar, WireProtocolHeaders, WireTemplateCatalog } from './wire-template-catalog.ts'
+import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
+import {
+  exemplarBody, frameEntityKind, learnReadbackWire, PROTOCOL_HEADER_NAMES, protocolHeadersOf, protocolHeadersOfFrame,
+  type ReadbackWire, readbackRequest,
+} from './entity-factory-polyglot.ts'
 
 // kovo-cap: physical:ECHO_REFLECTION_REQUESTS — bounds create sends spent discovering one recipe's canary slot and
 // readback sends spent attesting candidate entity ids per mint (setup-traffic request budget, never a frontier draw).
@@ -54,14 +58,10 @@ const ID_PLACEHOLDER = '{id}'
 const CREATE_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
 const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
-const FORM_PLACEHOLDER = 'kovo'
-const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
 const QUERY_CANARY_TARGETS: ReadonlySet<string> = new Set(['query_json', 'query_graphql_inline_arg'])
 const FLIGHT_MEDIA = Object.freeze({ 'content-type': 'text/x-component' })
 // @syntactic-regex: wire-grammar — React Flight row prefix (`<hex id>:`) on every non-empty line of an RSC payload.
 const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
-/** Protocol framing headers a replayed create must carry verbatim (never credentials). */
-const PROTOCOL_HEADER_NAMES: readonly string[] = ['content-type', 'next-action', 'x-trpc-source', 'apollo-require-preflight']
 const codec = new BidirectionalSlotCodec()
 
 export type EntityMintFailureCode =
@@ -120,6 +120,10 @@ interface WireRecipe extends EntityRecipe {
   readonly wireBody?: string
   /** Protocol headers replayed on every create send (`next-action`, `x-trpc-source`, `apollo-require-preflight`). */
   readonly wireHeaders?: Readonly<Record<string, string>>
+  /** Learned by-id read for multiplexed creates (GraphQL / tRPC) with no REST child route; id patched via the codec. */
+  readonly readbackWire?: ReadbackWire
+  /** Values the vault classified as entity ids (FKs / duplicate sources): never canary slots. */
+  readonly idLiterals?: readonly string[]
 }
 /** A list / readback operation as forwarded to the transport (body + headers verbatim; Invariant I3 checked on reply). */
 export interface FactoryListOperation extends ProofOperationRef {
@@ -139,7 +143,6 @@ interface MintCtx {
   readonly io?: EntityMintIo
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 const ok2xx = (s: number): boolean => s >= 200 && s < 300
 const lower = (s: string): string => s.trim().toLowerCase()
 const escPtr = (k: string): string => k.replace(/~/g, '~0').replace(/\//g, '~1')
@@ -170,21 +173,21 @@ function recipeFromFrame(f: CapturedWireFrame, all: readonly CapturedWireFrame[]
   // Create shape: the response (or Location) names an entity id the request did not carry (updates echo their own id).
   const sent = `${f.pathAndQuery}\n${body}`
   if (!f.entityIds.some(id => !sent.includes(id))) return null
-  const hash = f.operationKey.indexOf('#')
-  const entityKind = inferEntityKindFromPath(f.pathTemplate, hash >= 0 ? f.operationKey.slice(hash + 1) : undefined)
-  const headers: Record<string, string> = {}
-  for (const name of PROTOCOL_HEADER_NAMES) { const v = headerOf(f.requestHeaders, name); if (v) headers[name] = v }
+  const entityKind = frameEntityKind(f), headers = protocolHeadersOfFrame(f.requestHeaders)
   const { 'content-type': contentType, ...wireHeaders } = headers
   const createSegs = pathSegs(f.pathTemplate)
   const child = all.find(r => r.method === 'GET' && r.origin === f.origin && ok2xx(r.status) && (() => {
     const segs = pathSegs(r.pathTemplate)
     return segs.length === createSegs.length + 1 && PARAM_SEG_RE.test(segs.at(-1)!) && createSegs.every((s, i) => s === segs[i])
   })())
+  const readbackWire = child ? null : learnReadbackWire(f, all, entityKind)
+  const idLiterals = f.entityIds.filter(id => sent.includes(id))
   return {
     entityKind, origin: lower(f.origin), method, path: f.pathAndQuery, source: 'observed_create', wireBody: body,
+    ...(readbackWire ? { readbackWire } : {}), ...(idLiterals.length > 0 ? { idLiterals } : {}),
     ...(contentType ? { contentType } : {}), ...(Object.keys(wireHeaders).length > 0 ? { wireHeaders } : {}),
     ...(child ? { readbackPath: `${pathOnly(f.pathAndQuery).replace(/\/+$/, '')}/${ID_PLACEHOLDER}` } : {}),
-    ...passiveCanarySlot(f.rawRequestBody, f.rawResponseBody, headers, method, f.pathAndQuery),
+    ...passiveCanarySlot(f.rawRequestBody, f.rawResponseBody, headers, method, f.pathAndQuery, new Set(idLiterals)),
   }
 }
 
@@ -208,11 +211,13 @@ function recipeFromStatic(spec: StaticCreateRecipe): WireRecipe | null {
 /** Passive reflection: the codec slot whose recorded request value echoes verbatim in the recorded create response. */
 function passiveCanarySlot(
   reqBody: string | null, resBody: string | null, headers: Readonly<Record<string, string>>, method: string, path: string,
+  idLiterals: ReadonlySet<string>,
 ): { canarySlot?: string } {
   if (!reqBody || !resBody) return {}
   const tree = codec.decode({ method, path, headers, body: reqBody })
   const echoed = new Set(jsonLeaves(parseJson(resBody)).map(l => String(l.value)))
-  const leaf = tree.leaves.find(l => isCanaryLeaf(tree, l) && String(l.value).length >= 3 && echoed.has(String(l.value)))
+  const leaf = tree.leaves.find(l => isCanaryLeaf(tree, l) && String(l.value).length >= 3 && echoed.has(String(l.value))
+    && !idLiterals.has(String(l.value)))
   return leaf ? { canarySlot: leaf.path } : {}
 }
 
@@ -241,22 +246,6 @@ function setPointer(root: unknown, pointer: string, value: unknown): unknown {
   for (let i = 0; i < keys.length - 1; i += 1) cur = (cur as Record<string, unknown>)[keys[i]!]
   if (cur !== null && typeof cur === 'object' && keys.length > 0) (cur as Record<string, unknown>)[keys[keys.length - 1]!] = value
   return clone
-}
-
-/** Rebuild a sendable body template from a redacted wire skeleton (placeholders -> neutral literals; redactions dropped). */
-function templateFromShape(node: unknown): unknown {
-  if (typeof node === 'string') {
-    if (node === '<number>') return 1
-    if (node === '<boolean>') return false
-    return node.startsWith('[redacted') || node === '<nested>' || node === '<unknown>' ? undefined : node
-  }
-  if (Array.isArray(node)) return node.map(templateFromShape).filter(v => v !== undefined)
-  if (isRecord(node)) {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(node)) { const t = templateFromShape(v); if (t !== undefined) out[k] = t }
-    return out
-  }
-  return node ?? null
 }
 
 function headerOf(headers: Readonly<Record<string, string>> | undefined, name: string): string | undefined {
@@ -292,37 +281,6 @@ function semanticOk(origin: string, req: WireRequest, res: WorldSetupResponse): 
   const reqBody = req.body !== undefined ? { body: req.body } : {}, resBody = res.bodyText !== undefined ? { body: res.bodyText } : {}
   const decoded = decodeProtocolRequest({ origin, method: req.method, path: req.path, headers: req.headers ?? {}, ...reqBody })
   return decodeProtocolResponse(decoded, { status: res.status, headers: res.headers ?? {}, ...resBody }).outcome === 'ok'
-}
-
-function protocolHeadersOf(h: WireProtocolHeaders): Record<string, string> | undefined {
-  const out: Record<string, string> = {
-    ...(h.nextAction ? { 'next-action': h.nextAction } : {}), ...(h.xTrpcSource ? { 'x-trpc-source': h.xTrpcSource } : {}),
-    ...(h.apolloRequirePreflight ? { 'apollo-require-preflight': h.apolloRequirePreflight } : {}),
-  }
-  return Object.keys(out).length > 0 ? out : undefined
-}
-
-/** Sendable create body per skeleton kind: JSON-shaped kinds keep a JSON template; GraphQL / form / multipart ride as wire text. */
-type ExemplarBody = Pick<WireRecipe, 'bodyTemplate' | 'wireBody' | 'contentType'>
-function exemplarBody(sk: RedactedBodySkeleton, ct: string | undefined): ExemplarBody | null {
-  if (sk.kind === 'json' || sk.kind === 'trpc' || sk.kind === 'next_action') {
-    return sk.jsonShape === undefined ? null : { bodyTemplate: templateFromShape(sk.jsonShape), ...(ct ? { contentType: ct } : {}) }
-  }
-  if (sk.kind === 'graphql') {
-    if (!sk.graphqlQuery) return null
-    const variables = sk.variablesShape ? { variables: templateFromShape(sk.variablesShape) } : {}
-    const op = sk.graphqlOperationName ? { operationName: sk.graphqlOperationName } : {}
-    return { wireBody: JSON.stringify({ query: sk.graphqlQuery, ...op, ...variables }), contentType: 'application/json' }
-  }
-  const fields = sk.kind === 'form' ? sk.formFields ?? [] : []
-  if (fields.length === 0) return null
-  if ((ct ?? '').toLowerCase().includes('multipart/form-data')) {
-    const parts = fields.map(n => `--${MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name="${n}"\r\n\r\n${FORM_PLACEHOLDER}\r\n`)
-    const contentType = `multipart/form-data; boundary=${MULTIPART_BOUNDARY}`
-    return { wireBody: `${parts.join('')}--${MULTIPART_BOUNDARY}--\r\n`, contentType }
-  }
-  const wireBody = fields.map(n => `${encodeURIComponent(n)}=${FORM_PLACEHOLDER}`).join('&')
-  return { wireBody, contentType: 'application/x-www-form-urlencoded' }
 }
 
 /** Multiplexed exemplars (GraphQL/tRPC/JSON-RPC) carry their canonical `opId` after `#` in `operationKey`. */
@@ -593,15 +551,16 @@ export class RunEntityFactory {
 
   /** Candidate canary slots (id -> slot path): hinted / attested slot first, then remaining string leaves (never FK / known ids). */
   private slotOrder(recipe: WireRecipe, bound: BoundRequest): Map<string, string> {
-    const known = this.knownIds(), t = bound.tree
-    const leaves = t.leaves.filter(l => isCanaryLeaf(t, l) && !bound.fkValues.has(String(l.value)) && !known.has(String(l.value)))
+    const known = this.knownIds(), t = bound.tree, ids = new Set(recipe.idLiterals)
+    const leaves = t.leaves.filter(l => isCanaryLeaf(t, l) && !bound.fkValues.has(String(l.value)) && !known.has(String(l.value))
+      && !ids.has(String(l.value)))
     const ordered = leaves.map(l => [slotId(t, l, recipe.wireBody === undefined), l.path] as const)
       .sort(([a], [b]) => Number(b === recipe.canarySlot) - Number(a === recipe.canarySlot))
     return new Map(ordered.filter((p, i) => i < MAX_ECHO_LEAVES))
   }
 
   private async bindResponse(
-    ctx: MintCtx, recipe: EntityRecipe, bound: BoundRequest, sent: SentRequest, res: WorldSetupResponse,
+    ctx: MintCtx, recipe: WireRecipe, bound: BoundRequest, sent: SentRequest, res: WorldSetupResponse,
     canaries: readonly string[], slots: readonly string[],
   ): Promise<Binding | EntityMintFailure> {
     const reqValues = new Set(sent.tree.leaves.map(scalarText).filter((v): v is string => v !== undefined))
@@ -624,15 +583,19 @@ export class RunEntityFactory {
       ids = [...new Set(leaves.filter(fresh).map(l => String(l.value)))]
     }
     if (ids.length === 0) return fail(echoLeaf ? 'no_resource_id' : 'canary_unattested', ctx.requests, res.status)
-    const readTemplate = bound.readbackPath ?? (echoLeaf ? undefined : `${pathOnly(bound.tree.path).replace(/\/+$/, '')}/${ID_PLACEHOLDER}`)
+    const rbWire = bound.readbackPath ? undefined : recipe.readbackWire
+    const readTemplate = bound.readbackPath
+      ?? (echoLeaf || rbWire ? undefined : `${pathOnly(bound.tree.path).replace(/\/+$/, '')}/${ID_PLACEHOLDER}`)
     let readbacks = 0
     for (const id of ids) {
-      if (!readTemplate || readbacks >= MAX_ECHO_LEAVES) break
+      if ((!readTemplate && !rbWire) || readbacks >= MAX_ECHO_LEAVES) break
       readbacks += 1
-      const readPath = readTemplate.split(ID_PLACEHOLDER).join(encodeURIComponent(id))
-      const read = await this.send(ctx.persona, recipe.origin, { method: 'GET', path: readPath }, ctx.io)
+      const req: WireRequest = rbWire ? readbackRequest(rbWire, id)
+        : { method: 'GET', path: readTemplate!.split(ID_PLACEHOLDER).join(encodeURIComponent(id)) }
+      const read = await this.send(ctx.persona, recipe.origin, req, ctx.io)
       ctx.requests += 1
-      const canary = ok2xx(read.status) ? (echoLeaf ? echoIn(String(echoLeaf.value)) : echoIn(read.bodyText)) : undefined
+      const readOk = rbWire ? semanticOk(recipe.origin, req, read) : ok2xx(read.status)
+      const canary = readOk ? (echoLeaf ? echoIn(String(echoLeaf.value)) : echoIn(read.bodyText)) : undefined
       if (canary && (read.bodyText ?? '').includes(canary)) {
         return { canary, slot: slotOf(canary), entityId: id, readbackExchangeId: read.exchangeId, createHasEchoJson: Boolean(echoLeaf) }
       }
