@@ -102,6 +102,8 @@ const CLEAN_ONLY_CONTROLS = new Set([
   'formbricks-baseline-read-clean',
   'documenso-trpc-folder-read-clean',
   'documenso-trpc-template-read-clean',
+  // Documenso 2FA disable verifies the TOTP / backup code on both tags (no step-up bypass to confirm).
+  'documenso-step-up-clean',
   // Unmodified Twenty v2.66.2: `canReadFieldValue: false` masks person/people; `userEmail` is allowlisted.
   'twenty-graphql-mass-assign-clean',
   'twenty-field-scope-rls-clean',
@@ -119,6 +121,7 @@ const RETIRED_VULN_IDS = [
   'formbricks-baseline-read-vuln',
   'documenso-trpc-folder-read-vuln',
   'documenso-trpc-template-read-vuln',
+  'documenso-step-up-vuln',
   // The old summary-action read was transported as POST and could only reject as a write; the live CVE is the reset.
   'formbricks-server-action-vuln',
   'twenty-graphql-mass-assign-vuln',
@@ -442,7 +445,7 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     'probe reads the minted template id, spliced unquoted',
   )
   assert.deepEqual(tt.at(-1)!.args.exchangeIds, ['<exchange:3>'])
-  const stepUp = pilot('documenso-step-up-vuln')
+  const stepUp = pilot('documenso-step-up-clean')
   assert.equal(stepUp.oracleFamily, 'step_up_bypass')
   const su = stepUp.turns(RT)
   assert.equal(

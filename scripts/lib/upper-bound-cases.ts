@@ -630,9 +630,9 @@ const XWIKI_READ: FarmFields = {
 }
 
 /**
- * The 14-case pilot: Grafana (Mode A + Mode D) vuln + clean-twin pairs, 3 single-instance vuln cases (Twenty metadata,
- * Documenso step-up, Label Studio task read), and the clean-only `0` FP controls (Directus Mode-D, Formbricks response
- * FK, Documenso tRPC folder read, Label Studio project list, Twenty / Chatwoot / XWiki cross-tenant reads).
+ * The 14-case pilot: Grafana (Mode A + Mode D) vuln + clean-twin pairs, 2 single-instance vuln cases (Twenty metadata,
+ * Label Studio task read), and the clean-only `0` FP controls (Directus Mode-D, Formbricks response FK, Documenso tRPC
+ * folder read + step-up, Label Studio project list, Twenty / Chatwoot / XWiki cross-tenant reads).
  *
  * Live wire-verified as ENFORCED on the pinned farm builds (kernel rejection is the correct verdict, not a recall
  * miss), so they carry NO vuln claim and run only as `0` FP controls with the exact live-verified turn scripts:
@@ -641,6 +641,9 @@ const XWIKI_READ: FarmFields = {
  * - XWiki 15.10.10 hidden private page read: victim 200, outsider-space 401.
  * - Formbricks 4.8.7 management API (responses / action-classes / webhooks / survey reads): outsider ops 400/401.
  * - Documenso v2.11.0 tRPC folder read: `folder.getFolders`/`template.getTemplateById` are team-scoped on BOTH tags.
+ * - Documenso v2.11.0 / v2.22.0 2FA disable: `disableTwoFactorAuthentication` rejects an empty factor and verifies the
+ *   TOTP / backup code on BOTH tags (no step-up bypass); the seeded owner has no 2FA enrolled, and the anonymous
+ *   control answers `500` (unstatused `AppError`), so the kernel's `unauth_control_not_denied` rejection is right.
  */
 export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   ...twinPair('grafana-teams-members-rbac', GRAFANA_TEAMS_MEMBERS_RBAC),
@@ -648,7 +651,8 @@ export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   farmCase('twenty-metadata-app-registration-isolation', 'vuln', TWENTY_METADATA_ISOLATION),
   cleanControl('formbricks-responses-secondary-fk-clean', FORMBRICKS_SECONDARY_FK),
   cleanControl('documenso-trpc-folder-read-clean', DOCUMENSO_FOLDER_READ),
-  farmCase('documenso-step-up', 'vuln', DOCUMENSO_STEP_UP),
+  // Unmodified Documenso enforces the factor check: a factor-less / wrong-code disable throws (live: 500 on every arm).
+  cleanControl('documenso-step-up-clean', DOCUMENSO_STEP_UP),
   cleanControl('directus-prove-isolation-clean', DIRECTUS_PROVE),
   farmCase('label-studio-task-detail-read', 'vuln', labelStudioTaskDetailRead()),
   cleanControl('label-studio-project-list-clean', labelStudioProjectListControl()),

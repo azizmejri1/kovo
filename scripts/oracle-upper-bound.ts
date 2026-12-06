@@ -37,6 +37,7 @@ import {
   type UpperBoundCaseDiagnostics,
 } from './lib/upper-bound-diagnostics.ts'
 import { NONAUTHZ_UPPER_BOUND_CASES } from './lib/upper-bound-nonauthz-cases.ts'
+import * as oobRelay from './lib/upper-bound-oob-relay.ts'
 import {
   applyCanaryHostResolution,
   resolveCanaryHost,
@@ -129,6 +130,8 @@ export interface ResolvedUpperBoundTarget {
   readonly seed: Readonly<Record<string, unknown>>
   /** White-box source tree (`<farmDir>/repos/<app>[-clean]`) attached to the run as `bench/<app>`. */
   readonly repoDir?: string
+  /** Farm container-to-container OOB relay (`personaSeed.ssrf_canary.oob_relay`), bridged per case. */
+  readonly oobRelay?: oobRelay.FarmOobRelay
   stop(): Promise<void>
 }
 
@@ -459,11 +462,13 @@ export async function resolveFarmTarget(
   if (!origin) return { skip: 'target_origin_missing' }
   if (!(await reachable(origin))) return { skip: 'target_unreachable' }
   const repoDir = resolveFarmRepoDir(spec, opts)
+  const relay = opts.targetUrl ? null : oobRelay.resolveFarmOobRelay(stateDir, farm)
   return {
     origin: new URL(origin).origin,
     personas: parseFarmPersonas(readJson(personasFile)),
     seed: (scrubSeed(farm?.personaSeed ?? {}) ?? {}) as Record<string, unknown>,
     ...(repoDir ? { repoDir } : {}),
+    ...(relay ? { oobRelay: relay } : {}),
     stop: async () => undefined,
   }
 }
@@ -650,6 +655,7 @@ export async function runUpperBound(opts: UpperBoundRunOptions): Promise<UpperBo
   }
   const results = new Array<UpperBoundCaseResult>(specs.length)
   let next = 0
+  const canaryPinned = oobRelay.operatorPinnedCanary(process.env)
   const lane = async (): Promise<void> => {
     for (let i = next++; i < specs.length; i = next++) {
       const spec = specs[i]!
@@ -665,13 +671,15 @@ export async function runUpperBound(opts: UpperBoundRunOptions): Promise<UpperBo
         results[i] = skipped(spec, target.skip)
         continue
       }
-      // Dockerized farm targets cannot reach a 127.0.0.1 canary: bind/advertise a container-reachable host
-      // (idempotent; no-op when KOVO_CANARY_HOST is pinned, on loopback twins, or under NODE_ENV=test).
+      // Farm OOB relay -> host AF_UNIX bridge (as `warm-oss-farm.sh scan`), else a container-reachable docker host.
+      const canary = await oobRelay.leaseCaseCanary(canaryPinned ? undefined : target.oobRelay)
       const dockerTargets = opts.targetMode === 'farm'
-      applyCanaryHostResolution(process.env, resolveCanaryHost({ env: process.env, dockerTargets }))
+      const host = resolveCanaryHost({ env: process.env, dockerTargets })
+      if (!canary.relayed) applyCanaryHostResolution(process.env, host)
       try {
         results[i] = await runUpperBoundCase(spec, target, ctx)
       } finally {
+        await canary.release()
         await target.stop()
       }
     }
