@@ -237,6 +237,8 @@ export interface SecondOrderSurface {
 
 export interface CanaryListenerOptions {
   host?: string
+  /** Host minted into callback URLs when `host` is a wildcard bind (e.g. `host.docker.internal`). */
+  advertiseHost?: string
   port?: number
   publicBaseUrl?: string
   dnsDomain?: string
