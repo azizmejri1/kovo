@@ -313,3 +313,57 @@ test('0-FP: middleware aliases are scoped to their own top-level function', () =
   assert.equal(h.SaveSettings, 'POST /settings [admin]', 'package-level aliases stay visible')
   assert.equal(h.Profile, 'GET /profile []', 'a same-named alias in another func must not bleed in')
 })
+
+const orgRoutesFile = [
+  `package api`,
+  `func (hs *HTTPServer) registerRoutes(r RouteRegister) {`,
+  `\treqOrgAdmin := middleware.ReqOrgAdmin`,
+  `\treqOrgAdminFolderAdminOrTeamAdmin := middleware.OrgAdminFolderAdminOrTeamAdmin`,
+  `\treqSignedIn := middleware.ReqSignedIn`,
+  `\tr.Group("/api", func(apiRoute RouteRegister) {`,
+  `\t\tapiRoute.Group("/org", func(orgRoute RouteRegister) {`,
+  `\t\t\torgRoute.Get("/users/lookup", authorize(reqOrgAdminFolderAdminOrTeamAdmin, ac.EvalPermission(ac.ActionOrgUsersRead, ac.ScopeUsersAll)), routing.Wrap(hs.GetOrgUsersLookup))`,
+  `\t\t\torgRoute.Get("/preferences", authorize(reqOrgAdmin, ac.EvalPermission(ac.ActionOrgsPreferencesRead)), routing.Wrap(hs.GetOrgPreferences))`,
+  `\t\t\torgRoute.Get("/editors", authorize(middleware.AdminOrEditorAndFeatureEnabled(cfg)), routing.Wrap(hs.GetOrgEditors))`,
+  `\t\t})`,
+  `\t}, reqSignedIn)`,
+  `}`,
+].join('\n')
+const orgHandlersFile = [
+  `package api`,
+  [`func (hs *HTTPServer) GetOrgUsersLookup(c *Ctx) Response {`, LIST_BODY, `\treturn JSON(200, nil)`, `}`].join('\n'),
+  [`func (hs *HTTPServer) GetOrgPreferences(c *Ctx) Response {`, LIST_BODY, `\treturn JSON(200, nil)`, `}`].join('\n'),
+  [`func (hs *HTTPServer) GetOrgEditors(c *Ctx) Response {`, LIST_BODY, `\treturn JSON(200, nil)`, `}`].join('\n'),
+].join('\n')
+
+test('Clean twin: disjunctive OrgAdmin-or-FolderAdmin-or-TeamAdmin middleware emits no org-wide admin premise', () => {
+  const m = modelOf({ 'pkg/api/api.go': orgRoutesFile, 'pkg/api/org_users.go': orgHandlersFile })
+  const premiseOn = (hint: string) =>
+    m.rolePremises.filter(x => x.kind === 'whitebox_guard_premise' && x.operationHint === hint)
+  assert.deepEqual(premiseOn('GET /api/org/users/lookup'), [], JSON.stringify(m.rolePremises))
+  assert.deepEqual(premiseOn('GET /api/org/editors'), [], JSON.stringify(m.rolePremises))
+  const prefs = premiseOn('GET /api/org/preferences')
+  assert.equal(prefs.length, 1, JSON.stringify(m.rolePremises))
+  assert.deepEqual(prefs[0]!.requiredRoles, ['admin'])
+})
+
+test('Go route table: Or-compound middleware drops roles only when a disjunct admits a lower or scoped principal', () => {
+  const h = hintsOf(
+    [
+      `func Setup(e *gin.Engine, h *Handlers) {`,
+      `\te.GET("/a", mw.OrgAdminFolderAdminOrTeamAdmin, h.A)`,
+      `\te.GET("/b", mw.AdminOrOwnerOrMember(), h.B)`,
+      `\te.GET("/c", mw.ReqOrgAdminOrEditorsCanAdmin(cfg), h.C)`,
+      `\te.GET("/d", mw.AdminOrFeatureEnabled(cfg), h.D)`,
+      `\te.GET("/e", mw.ReqGrafanaAdmin, h.E)`,
+      `\te.GET("/f", mw.RequireOrgAdmin(), h.F)`,
+      `}`,
+    ].join('\n'),
+  )
+  assert.equal(h.A, 'GET /a []')
+  assert.equal(h.B, 'GET /b []')
+  assert.equal(h.C, 'GET /c []')
+  assert.equal(h.D, 'GET /d [admin]')
+  assert.equal(h.E, 'GET /e [admin]')
+  assert.equal(h.F, 'GET /f [admin]')
+})
