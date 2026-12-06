@@ -1151,3 +1151,81 @@ test('an explicit tenancy_secondary_fk on an FK-carrying write fails closed when
   ])
     assert.ok(!isFailure(plan) || plan.failureCode !== 'secondary_fk_unplannable')
 })
+
+// ---- Next.js Server Action positional JSON-array setup bodies (`#next-action:<id>`, `text/plain` flight array) ----
+
+const SA_ENV = 'cm7k2p9x4q1w8e5r3t6y0u2i4'
+function serverActionStep(
+  log: HostFactLog,
+  persona: string,
+  actionId: string,
+  body: unknown,
+  res: unknown,
+): TraceStep {
+  const path = `/environments/${SA_ENV}/segments`
+  const headers = { 'next-action': actionId, 'content-type': 'text/plain;charset=UTF-8' }
+  const raw = JSON.stringify(body)
+  const fact = log.recordExchange({
+    exchangeId: `seam_${(seamSeq += 1)}`,
+    origin: SEAM_ORIGIN,
+    method: 'POST',
+    pathAndQuery: path,
+    status: 200,
+    requestHeaders: headers,
+    rawRequestBody: raw,
+    responseHeaders: { 'content-type': 'application/json' },
+    rawResponseBody: JSON.stringify(res),
+    actor: persona,
+  })
+  const tpl = decodeTemplate({ origin: SEAM_ORIGIN, method: 'POST', path, headers, body: raw })
+  return { fact, persona, tpl }
+}
+
+test('Next.js Server Action JSON-array setup seeds one free-text element; env / id elements are never overwritten', () => {
+  const planFor = (setupBody: unknown) => {
+    const log = new HostFactLog()
+    const victimSeg = 'seg_8f3a2c19d4'
+    const setup = serverActionStep(log, 'org_a_owner', '7f1c00aa11bb22cc', setupBody, {
+      data: { id: victimSeg, environmentId: SA_ENV },
+    })
+    const term = serverActionStep(
+      log,
+      'org_b_owner',
+      '7f2d00aa11bb22dd',
+      [{ segmentId: victimSeg }],
+      {
+        data: { id: victimSeg, environmentId: SA_ENV },
+      },
+    )
+    assert.ok(setup.tpl.operationKey.includes('#next-action:'), setup.tpl.operationKey)
+    const plan = planTrace({
+      sourceLog: log,
+      exchangeIds: [setup.fact.exchangeId, term.fact.exchangeId],
+      personas: boardPersonas(SEAM_ORIGIN),
+      transport: noTransport,
+    })
+    return plan
+  }
+  const seeds = (setupBody: unknown) => {
+    const plan = planFor(setupBody)
+    assert.ok(!isFailure(plan), JSON.stringify(plan))
+    return isFailure(plan) ? [] : [...plan.seedSlots.values()].flat()
+  }
+  // Object inside element 0: the free-text title, never the environment FK or the boolean / empty siblings.
+  assert.deepEqual(
+    seeds([{ environmentId: SA_ENV, title: 'Test Segment', isPrivate: false, filters: [] }]),
+    ['body.0.title'],
+  )
+  // Nested data object (`0.data.name`) beside the environment FK key.
+  assert.deepEqual(seeds([{ environmentId: SA_ENV, data: { name: 'Quarterly churn cohort' } }]), [
+    'body.0.data.name',
+  ])
+  // Positional string elements: the non-id free-text element `[1]`, never the cuid element `[0]`.
+  assert.deepEqual(seeds([SA_ENV, 'My Label']), ['body.1'])
+  // An id / enum / boolean-only action body has no free-text slot: fail closed, never overwrite an FK element.
+  const idOnly = planFor([{ environmentId: SA_ENV, type: 'OIDC', isPrivate: true }, SA_ENV])
+  assert.ok(
+    isFailure(idOnly) && idOnly.failureCode === 'victim_seed_slot_missing',
+    JSON.stringify(idOnly),
+  )
+})
