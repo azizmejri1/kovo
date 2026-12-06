@@ -286,6 +286,21 @@ describe('missing_authentication receipt (CWE-306 auth-state differential)', () 
       assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise')
     })
 
+    test('R3-05 review: a sub-route of the probed route, or a dot-segment / escaped guard path, is no premise', () => {
+      for (const [route, guarded] of [
+        ['/api/pastebin/pastes', '/api/pastebin/pastes/pst_0999'],
+        ['/api/pastebin/pastes', '/api/pastebin/pastes/pst_0999/raw'],
+        [UPLOAD, '/api/files/x/../../admin/users'],
+        [UPLOAD, '/api/files/x/..%2f..%2fadmin/users'],
+        [UPLOAD, '/api/files/x/..\\..\\admin/users'],
+        ['/api/files/x/../upload', ENVELOPE_ITEM],
+      ] as const) {
+        const v = onRoute(route, nestedGuard({ pathAndQuery: guarded }))
+        assert.equal(v.confirmed, false, `${route} <- ${guarded}`)
+        assert.equal(v.evidence?.rejectedBy, 'missing_non_public_premise', `${route} <- ${guarded}`)
+      }
+    })
+
     test('the nested guard must be deeper, in-namespace, denied, credential-free and same-origin', () => {
       const cases: Array<[string, Ex]> = [
         ['cross-verb sibling at the same depth', nestedGuard({ pathAndQuery: SIBLING })],

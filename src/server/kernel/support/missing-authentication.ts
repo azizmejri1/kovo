@@ -14,9 +14,10 @@
  *   4. persisted mutation evidence: the anonymous 2xx response carries a freshly minted resource identifier that is
  *      distinct from the control's id under the same key, absent from the probe request, and absent from every
  *      exchange recorded before the probe (a static `{ok:true}` or an echoed id is not persistence);
- *   5. non-public premise: a host-recorded credential-free 401/403 on another route inside the probe's parent
- *      namespace (at least two non-version segments): a same-verb direct sibling, or (only when no probed route segment
- *      names a public intake surface) an any-verb sub-route nested deeper than the probed route, which proves that
+ *   5. non-public premise: a host-recorded credential-free 401/403 on another plain (no dot segment / escape) route
+ *      inside the probe's parent namespace (at least two non-version segments), never a sub-route of the probed route
+ *      itself: a same-verb direct sibling, or (only when no probed route segment names a public intake surface) an
+ *      any-verb sub-route nested deeper than the probed route, which proves that
  *      namespace enforces authentication, plus the shared `must_be_non_public` stage (any other anonymous same-verb
  *      2xx on the operation proves it public).
  * R3-05 review: "credential-free" is structural, never header-name based. The probe has no query, URL userinfo or
@@ -331,10 +332,14 @@ const isPublicIntakeRoute = (route: string): boolean =>
       seg.split(/[-_.]/).some(t => PUBLIC_INTAKE_SEGMENTS.has(t)),
   )
 
+/** No dot segment, `%`-escape or backslash: the server may resolve such a path outside the recorded namespace. */
+const isPlainPath = (p: string): boolean =>
+  !p.includes('%') && !p.includes('\\') && !segmentsOf(p).some(s => s === '.' || s === '..')
+
 /**
- * Host-recorded credential-free 401/403 on another route strictly inside the probe's parent namespace (never the
- * probed route itself): a same-verb direct sibling, or an any-verb sub-route nested deeper than the probed route
- * unless the probed route is a public intake.
+ * Host-recorded credential-free 401/403 on another plain route strictly inside the probe's parent namespace (never the
+ * probed route itself nor its descendants: public write + private read is a by-design shape): a same-verb direct
+ * sibling, or an any-verb sub-route nested deeper than the probed route unless the probed route is a public intake.
  */
 function findSiblingAuthGuard(
   entries: readonly ReceiptTranscriptEntry[],
@@ -343,13 +348,15 @@ function findSiblingAuthGuard(
   const route = routeOf(probe.step),
     parent = parentOf(route),
     method = probe.step.method.toUpperCase()
-  if (segmentsOf(parent).filter(s => !VERSION_SEG_RE.test(s)).length < 2) return null
+  if (!isPlainPath(route) || segmentsOf(parent).filter(s => !VERSION_SEG_RE.test(s)).length < 2)
+    return null
   const intake = isPublicIntakeRoute(route)
   return (
     entries.find(e => {
       const r = routeOf(e.step)
       if (e.exchangeId === probe.exchangeId || r === route || !r.startsWith(`${parent}/`))
         return false
+      if (r.startsWith(`${route}/`) || !isPlainPath(r)) return false
       if (!isHttpAuthDenied(e.step.status) || !sameOrigin(e, probe) || !isCredentialFree(e))
         return false
       if (e.step.method.toUpperCase() === method && parentOf(r) === parent) return true
