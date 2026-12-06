@@ -255,6 +255,7 @@ test('TP 1: inherited before_action deny-unless-admin filter (only:) emits white
     'DELETE /api/v1/accounts/:account_id/teams/:id [admin]',
     'PATCH /api/v1/accounts/:account_id/teams/:id [admin]',
     'POST /api/v1/accounts/:account_id/teams [admin]',
+    'PUT /api/v1/accounts/:account_id/teams/:id [admin]',
   ])
   assert.ok(
     m.rolePremises.every(p => p.resource === 'teams'),
@@ -278,6 +279,7 @@ test('TP 2: Pundit filter (super(Model) delegation) + administrator? policy bind
     'PATCH /api/v1/accounts/:account_id/agents/:id [admin]',
     'POST /api/v1/accounts/:account_id/agents [admin]',
     'POST /api/v1/accounts/:account_id/agents/bulk_create [admin]',
+    'PUT /api/v1/accounts/:account_id/agents/:id [admin]',
   ])
   assert.equal(
     m.rolePremises.some(p => p.operationHint.startsWith('GET ')),
@@ -304,6 +306,7 @@ test('TP 3: explicit `authorize @team` in the action resolves TeamPolicy roles',
   })
   assert.deepEqual(premisesOf(m, 'whitebox_guard_premise'), [
     'PATCH /api/v1/accounts/:account_id/teams/:id [admin]',
+    'PUT /api/v1/accounts/:account_id/teams/:id [admin]',
   ])
 })
 
@@ -399,4 +402,75 @@ test('role-list filters: an all-privileged list proves its roles; a list admitti
     'DELETE /api/v1/accounts/:account_id/teams/:id [owner|admin]',
   ])
   assert.deepEqual(app('%w[owner member]').rolePremises, [])
+})
+
+test('0-FP: filter names alone never prove roles (unindexed or body without a role deny)', () => {
+  const m = modelOf({
+    ...RAILS_APP,
+    'app/controllers/api/v1/accounts/teams_controller.rb': teamsController(
+      [`  before_action :require_admin`, `  before_action :ensure_owner_only`].join('\n'),
+    ).replace(
+      `  def fetch_team`,
+      [`  def ensure_owner_only`, `    @owner_view = true`, `  end`, ``, `  def fetch_team`].join(
+        '\n',
+      ),
+    ),
+  })
+  assert.deepEqual(m.rolePremises, [])
+})
+
+test('0-FP: only an exact `role` attribute is a role comparison (no `*role*` look-alikes)', () => {
+  const app = (lhs: string): PolicyModel =>
+    modelOf({
+      ...RAILS_APP,
+      'app/controllers/api/v1/accounts/teams_controller.rb': teamsController(
+        `  before_action :gate, only: [:destroy]`,
+      ).replace(
+        `  def fetch_team`,
+        [
+          `  def gate`,
+          `    head :forbidden unless ${lhs} == "admin"`,
+          `  end`,
+          ``,
+          `  def fetch_team`,
+        ].join('\n'),
+      ),
+    })
+  assert.deepEqual(premisesOf(app('Current.account_user&.role'), 'whitebox_guard_premise'), [
+    'DELETE /api/v1/accounts/:account_id/teams/:id [admin]',
+  ])
+  assert.deepEqual(app('params[:controller_role_label]').rolePremises, [])
+  assert.deepEqual(app('user.roles_count').rolePremises, [])
+})
+
+test('mutually recursive policy helpers terminate without proving a role; deep helper chains still resolve', () => {
+  const app = (helpers: string[]): PolicyModel =>
+    modelOf({
+      ...RAILS_APP,
+      'app/controllers/api/v1/accounts/teams_controller.rb': teamsController(``).replace(
+        `    @team.update!(team_params)`,
+        `    authorize @team\n    @team.update!(team_params)`,
+      ),
+      'app/policies/team_policy.rb': [
+        `class TeamPolicy < ApplicationPolicy`,
+        `  def update?`,
+        `    a?`,
+        `  end`,
+        ...helpers,
+        `end`,
+      ].join('\n'),
+    })
+  const cyclic = app([`  def a?`, `    b?`, `  end`, `  def b?`, `    a?`, `  end`])
+  assert.deepEqual(cyclic.rolePremises, [])
+  const deep = app(
+    ['a', 'b', 'c', 'd', 'e', 'f'].flatMap((n, k, all) => [
+      `  def ${n}?`,
+      k + 1 < all.length ? `    ${all[k + 1]}?` : `    @account_user.administrator?`,
+      `  end`,
+    ]),
+  )
+  assert.deepEqual(premisesOf(deep, 'whitebox_guard_premise'), [
+    'PATCH /api/v1/accounts/:account_id/teams/:id [admin]',
+    'PUT /api/v1/accounts/:account_id/teams/:id [admin]',
+  ])
 })

@@ -507,16 +507,19 @@ function findDef(chain: readonly RubyClass[], name: string, from = 0): DefHit | 
 }
 
 // ---- role predicates & Pundit policies ------------------------------------------------------------------------
-const DEPTH_LIMIT = 4
 const RECORD_RECEIVER_RE = /(?:^|[.\s(])@?(?:record|resource|scope)$/
 /** Privileged roles one conjunct requires (`user.admin?`, `x&.administrator?`, `has_role?(:admin)`), else none. */
 function predicateRoles(term: string, rolesOf: RubyRolesOf): string[] {
   let t = term.trim()
   while (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim()
   if (/^(?:!|not\b)/.test(t)) return []
-  const cmp = /^\S*\brole\w*\s*==\s*['":]*(\w+)['"]?$/.exec(t) // `member.role == "owner"` / `role == :admin`
+  // Exactly a `role` attribute / method (bare or on a receiver chain): `member.role == "owner"` / `role == :admin`.
+  const cmp = /^(?:@?[A-Za-z_]\w*(?:&?\.\w+)*&?\.)?role\s*==\s*['":]*(\w+)['"]?$/.exec(t)
   if (cmp) return [...rolesOf(cmp[1]!)]
-  const list = /^(?:%[iw][[(]([^\])]*)[\])]|\[([^\]]*)\])\.include\?\(\s*\S*\brole\w*\s*\)$/.exec(t)
+  const list =
+    /^(?:%[iw][[(]([^\])]*)[\])]|\[([^\]]*)\])\.include\?\(\s*(?:@?[A-Za-z_]\w*(?:&?\.\w+)*&?\.)?role\s*\)$/.exec(
+      t,
+    )
   if (list) {
     const each = idents(list[1] ?? list[2] ?? '').map(w => rolesOf(w))
     return each.length && each.every(r => r.length) ? uniq(each.flat()) : []
@@ -528,21 +531,25 @@ function predicateRoles(term: string, rolesOf: RubyRolesOf): string[] {
 }
 /**
  * Roles a boolean condition strictly requires: EVERY `||` / `or` disjunct must carry a privileged predicate in one of
- * its `&&` conjuncts (policy helper predicates are followed in `chain`). Otherwise none.
+ * its `&&` conjuncts (policy helper predicates are followed in `chain`; `visited` holds the helper names already on
+ * the call stack, so mutually recursive helpers terminate as "no proof"). Otherwise none.
  */
 function conditionRoles(
   cond: string,
   rolesOf: RubyRolesOf,
   chain: readonly RubyClass[],
-  depth: number,
+  visited: ReadonlySet<string>,
 ): string[] {
   const roles: string[] = []
   for (const disj of cond.split(/\|\||\bor\b/)) {
     const conj = disj.split(/&&|\band\b/)
     const own = conj.flatMap(c => {
       const bare = /^\s*(\w+\?)\s*$/.exec(c)?.[1]
-      const helper = bare && depth < DEPTH_LIMIT ? findDef(chain, bare) : undefined
-      return helper ? queryRoles(helper.def, rolesOf, chain, depth + 1) : predicateRoles(c, rolesOf)
+      if (bare && visited.has(bare)) return [] // cycle: a helper never proves its own role requirement
+      const helper = bare ? findDef(chain, bare) : undefined
+      return helper
+        ? queryRoles(helper.def, rolesOf, chain, new Set([...visited, bare!]))
+        : predicateRoles(c, rolesOf)
     })
     if (!own.length) return []
     roles.push(...own)
@@ -555,7 +562,7 @@ function queryRoles(
   def: RubyDef,
   rolesOf: RubyRolesOf,
   chain: readonly RubyClass[],
-  depth: number,
+  visited: ReadonlySet<string>,
 ): string[] {
   const conds: string[] = []
   def.body.forEach((s, k) => {
@@ -570,7 +577,7 @@ function queryRoles(
     else conds.push('')
   })
   if (!conds.length || conds.some(c => !c)) return []
-  const perCond = conds.map(c => conditionRoles(c, rolesOf, chain, depth))
+  const perCond = conds.map(c => conditionRoles(c, rolesOf, chain, visited))
   return perCond.every(r => r.length) ? uniq(perCond.flat()) : []
 }
 const DENY_HEAD_RE = /^(?:raise|head|render|redirect_to|return|fail)\b/
@@ -589,17 +596,11 @@ function denyFilterRoles(body: readonly string[], rolesOf: RubyRolesOf): string[
       unless?.[1] ??
       ifNot?.[1] ??
       (block && DENY_HEAD_RE.test(body[k + 1] ?? '') ? block[1] : undefined)
-    if (cond) roles.push(...conditionRoles(cond, rolesOf, [], DEPTH_LIMIT))
+    if (cond) roles.push(...conditionRoles(cond, rolesOf, [], new Set()))
     seen ||= !!cond
   })
   return seen ? uniq(roles) : undefined
 }
-const GUARD_VERBS: ReadonlySet<string> = new Set(
-  'require ensure check verify authorize authenticate restrict validate'.split(' '),
-)
-/** Filter names shaped like a guard (`require_x`, `ensure_x!`, `x_only`, `x_required`), used only when no body is indexed. */
-const guardShapedName = (n: string): boolean =>
-  (n.includes('_') && GUARD_VERBS.has(n.split('_')[0]!)) || /_(?:only|required)[?!]?$/.test(n)
 const AUTHORIZE_RE =
   /\bauthorize\b(?![!?])[ \t]*\(?[ \t]*([^,)\n]+?)[ \t]*(?:,[ \t]*:(\w+)\??[ \t]*)?(?:\)|,|$)/m
 const SUPER_RE = /\bsuper\b\s*(?:\(\s*([^)]*?)\s*\)|\s+([A-Z][\w:]*))?/
@@ -636,27 +637,32 @@ function policyCheck(model: string | undefined, query: string, ctx: EvalCtx): Ch
   if (uniq(pols.map(p => p.name)).length !== 1) return { roles: [], checked: true, text }
   const chain = ctx.idx.chain(pols[0]!)
   const hit = findDef(chain, `${query}?`)
-  return { roles: hit ? queryRoles(hit.def, ctx.rolesOf, chain, 0) : [], checked: true, text }
+  return {
+    roles: hit ? queryRoles(hit.def, ctx.rolesOf, chain, new Set([hit.def.name])) : [],
+    checked: true,
+    text,
+  }
 }
-/** Verdict of one method body run before / as the action (Pundit `authorize`, `super` delegation, role deny). */
+/**
+ * Verdict of one method body run before / as the action (Pundit `authorize`, `super` delegation, role deny). Roles
+ * come only from the parsed body; a `super` hop always resolves strictly further up `chain`, so it terminates.
+ */
 function bodyCheck(
   chain: readonly RubyClass[],
   hit: DefHit,
   arg: string | undefined,
   ctx: EvalCtx,
-  depth: number,
 ): Check {
   const body = hit.def.body.join('\n')
   const auth = AUTHORIZE_RE.exec(body)
   if (auth)
     return policyCheck(modelOf(auth[1]!, hit.def.params, arg, ctx), auth[2] ?? ctx.action, ctx)
   const sup = SUPER_RE.exec(body)
-  if (sup && depth < DEPTH_LIMIT) {
+  if (sup) {
     const next = findDef(chain, hit.def.name, hit.at + 1)
-    if (next) return bodyCheck(chain, next, sup[1] || sup[2] || arg, ctx, depth + 1)
+    if (next) return bodyCheck(chain, next, sup[1] || sup[2] || arg, ctx)
   }
-  const read = denyFilterRoles(hit.def.body, ctx.rolesOf)
-  const roles = read ?? (guardShapedName(hit.def.name) ? [...ctx.rolesOf(hit.def.name)] : [])
+  const roles = denyFilterRoles(hit.def.body, ctx.rolesOf) ?? []
   return { roles, checked: roles.length > 0, text: `${hit.def.name}: ${roles.join('|')}` }
 }
 /** Effective `before_action` filters of `action` (ancestors first, `skip_before_action` applied). */
@@ -694,16 +700,17 @@ function actionChecks(
   const out: Check[] = []
   for (const { name, f } of effectiveFilters(chain, def.name)) {
     const hit = findDef(chain, name)
+    // An unindexed filter body (gem / engine helper) proves no role: names alone are never evidence.
     const c = hit
-      ? bodyCheck(chain, hit, undefined, ctx, 0)
-      : { roles: guardShapedName(name) ? [...rolesOf(name)] : [], checked: false, text: f.text }
+      ? bodyCheck(chain, hit, undefined, ctx)
+      : { roles: [], checked: false, text: f.text }
     // A conditional filter (`if:` / `unless:`) never proves a role requirement, but still marks a check.
     out.push(
       f.conditional ? { roles: [], checked: c.checked || c.roles.length > 0, text: f.text } : c,
     )
   }
   const own = AUTHORIZE_RE.exec(def.body.join('\n'))
-  if (own) out.push(bodyCheck(chain, { def, at: 0 }, undefined, ctx, DEPTH_LIMIT))
+  if (own) out.push(bodyCheck(chain, { def, at: chain.length }, undefined, ctx))
   return out
 }
 
@@ -728,12 +735,13 @@ const controllerKey = (cls: string): string =>
   underscore(cls.replace(/::/g, '/')).replace(/_controller$/, '')
 /**
  * Bind Rails route-table entries onto Ruby controller action units: the routed `METHOD /full/path` becomes the
- * unit's route hint; inherited `before_action` role filters and Pundit policy roles become guards. A routed action
+ * unit's route hint. An action mounted on several routes (`PATCH` + `PUT`, nested + shallow) keeps the first route on
+ * the unit and gets one appended clone per further route, so every bound route carries the same guards; inherited `before_action` role filters and Pundit policy roles become guards. A routed action
  * whose Pundit query is NOT strictly privileged gets an empty-role `policy_authorize` guard so it is never mistaken
  * for an unguarded sibling. Returns the units bound this way.
  */
 export function applyRailsRouteTable<U extends RubyUnitShape>(
-  units: readonly U[],
+  units: U[],
   files: readonly RepoSourceFile[],
   rolesOf: RubyRolesOf,
 ): Set<U> {
@@ -746,6 +754,7 @@ export function applyRailsRouteTable<U extends RubyUnitShape>(
     byKey.set(k, [...(byKey.get(k) ?? []), b])
   }
   const idx = new RubyIndex(files.filter(f => f.ext === '.rb' && !ROUTES_FILE_RE.test(f.rel)))
+  const extra: U[] = []
   for (const u of units) {
     if (u.lang !== 'ruby') continue
     const cls = idx.classAt(u.file, u.start)
@@ -777,6 +786,12 @@ export function applyRailsRouteTable<U extends RubyUnitShape>(
     const marker = checks.find(c => c.checked)
     if (!added && marker && !u.guards.length)
       u.guards.push({ kind: 'policy_authorize', roles: [], line: def.line, text: marker.text })
+    for (const r of routes.slice(1)) {
+      const guards = u.guards.map(g => ({ ...g, roles: [...g.roles] }))
+      extra.push({ ...u, routeHint: `${r.method} ${r.path}`, guards })
+    }
   }
+  units.push(...extra)
+  extra.forEach(u => bound.add(u))
   return bound
 }
