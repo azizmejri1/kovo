@@ -8,7 +8,6 @@ import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
-import type { SlotNode } from '../../protocol/slot-codec.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
@@ -29,6 +28,7 @@ import {
   type FactorySeedPlan,
   type WitnessEntityFactoryPort,
 } from './trace-witness-factory-seed.ts'
+import { isPatchableLeaf, seedSlotsOf, stringBodyLeaves } from './trace-witness-seed-slots.ts'
 
 export { CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
@@ -44,11 +44,8 @@ export const MAX_ATTACKER_HOPS = 4
 export const MAX_JSON_LEAVES = 4096
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
-// kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
-const ENUM_TOKEN_CHARS = 32
 const isNonBrokerCredHeader = (name: string): boolean =>
   CREDENTIAL_HEADERS.has(name) && name.startsWith('x-')
-const ENUM_SHAPE_RE = /^(?:[a-z0-9]+(?:[_.:-][a-z0-9]+)*|[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*)$/
 export const ANON_PRINCIPAL = 'anon'
 
 export type WitnessArm =
@@ -188,24 +185,6 @@ export const fail = (
 export const isFailure = (v: unknown): v is WitnessReplayFailure =>
   typeof v === 'object' && v !== null && (v as { ok?: unknown }).ok === false
 
-export const isPatchableLeaf = (leaf: SlotNode): boolean =>
-  leaf.mutable &&
-  leaf.kind === 'scalar' &&
-  leaf.meta?.protocolControl !== true &&
-  leaf.meta?.flightSentinel !== true &&
-  leaf.meta?.flightControlPart !== true
-
-export const stringBodyLeaves = (tpl: CompiledRequestTemplate): SlotNode[] =>
-  tpl.tree.leaves.filter(
-    l =>
-      isPatchableLeaf(l) &&
-      l.location === 'body' &&
-      typeof l.value === 'string' &&
-      l.value.length > 0,
-  )
-
-export const isEnumShaped = (v: string): boolean =>
-  v.length <= ENUM_TOKEN_CHARS && ENUM_SHAPE_RE.test(v)
 const segments = (p: string): string[] => p.split(/[./[\]]+/).filter(Boolean)
 export const leafKey = (slotPath: string): string => segments(slotPath).at(-1) ?? slotPath
 const requestText = (s: TraceStep): string =>
@@ -398,6 +377,7 @@ function pickReadback(
   setup: readonly TraceStep[],
   victimPersona: string,
   allow: ReadonlySet<string> | undefined,
+  seedValues: readonly string[] = [],
 ): TraceStep | null {
   const isVR = (s: TraceStep) =>
     s.persona === victimPersona && s !== terminal && s.tpl.decoded.isReadOperation
@@ -408,59 +388,40 @@ function pickReadback(
   const same = reads.find(s =>
     rest ? samePath(s) : s.tpl.operationKey === terminal.tpl.operationKey,
   )
-  if (same) return same
   const minted = new Set(setup.flatMap(mintedValues))
   const bound = [...carriedValues([terminal])].filter(v => minted.has(v))
   const created = mintedValues(terminal)
   const binds = (s: TraceStep) =>
     bound.some(v => carriedValues([s]).has(v)) ||
     (s.fact.seq > terminal.fact.seq && created.some(v => responseValues(s).has(v)))
+  const citedIds = new Set(steps.map(s => s.fact.exchangeId))
+  const loggedReads = () =>
+    uncitedSteps(input, terminal, citedIds, allow, f => f.actor === victimPersona).filter(isVR)
+  // Cross-tenant write: the tenancy kernel's before readback must echo the victim seed, so a same-path read that never
+  // echoes the setup's seeded value (a child listing) yields to a bound victim read that does (the parent record).
+  const echoes = (s: TraceStep) => seedValues.some(v => (s.fact.rawResponseBody ?? '').includes(v))
+  const needsEcho =
+    seedValues.length > 0 &&
+    !terminal.tpl.decoded.isReadOperation &&
+    !sameTenant(input, victimPersona, terminal.persona)
+  if (same && (!needsEcho || echoes(same))) return same
+  const echoing = needsEcho
+    ? [...reads, ...loggedReads()].find(s => isOkRead(s) && binds(s) && echoes(s))
+    : undefined
+  const kept = echoing ?? same
+  if (kept) return kept
   const hit =
     reads.find(binds) ??
     bestFamilyRead(terminal, reads) ??
     (!rest ? reads.find(samePath) : undefined) ??
     (terminal.tpl.decoded.transport === 'next-action' ? reads.at(-1) : undefined)
   if (hit) return hit
-  const citedIds = new Set(steps.map(s => s.fact.exchangeId))
-  const logged = uncitedSteps(
-    input,
-    terminal,
-    citedIds,
-    allow,
-    f => f.actor === victimPersona,
-  ).filter(isVR)
+  const logged = loggedReads()
   const loggedBound = logged.find(s => binds(s) && (rest || samePath(s)))
   if (loggedBound) return loggedBound
   return rest
     ? ([...logged].reverse().find(s => isOkRead(s) && samePath(s)) ?? null)
     : bestFamilyRead(terminal, logged)
-}
-
-function seedSlotsOf(
-  setup: readonly TraceStep[],
-  carried: string,
-  terminalResp: string,
-): Map<TraceStep, string[]> {
-  const out = new Map<TraceStep, string[]>()
-  const safe = (ls: SlotNode[]) => {
-    const free = ls.filter(l => !isEnumShaped(String(l.value)))
-    return free.length > 0 ? free : ls
-  }
-  for (const s of setup) {
-    const leaves = stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)))
-    const leaked = leaves.filter(l => terminalResp.includes(String(l.value)))
-    const echoed = leaves.filter(l => (s.fact.rawResponseBody ?? '').includes(String(l.value)))
-    const paths = (leaked.length > 0 ? safe(leaked) : safe(echoed)).map(l => l.path)
-    if (paths.length > 0) out.set(s, paths)
-  }
-  if (out.size > 0) return out
-  for (const s of [...setup].reverse()) {
-    const free = stringBodyLeaves(s.tpl).filter(
-      l => !carried.includes(String(l.value)) && !isEnumShaped(String(l.value)),
-    )
-    if (free.length > 0) return new Map([[s, free.map(l => l.path)]])
-  }
-  return out
 }
 
 interface PlanSteps {
@@ -783,9 +744,12 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
   const seedSlots = anchor === bound ? new Map([[anchor, allSeeds.get(anchor)!]]) : allSeeds
+  const seedValues = [...seedSlots].flatMap(([s, paths]) =>
+    s.tpl.tree.leaves.filter(l => paths.includes(l.path)).map(l => String(l.value)),
+  )
   return mkPlan(victim, {
     prelude: [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq),
-    readback: pickReadback(input, steps, terminal, setup, victim, allow),
+    readback: pickReadback(input, steps, terminal, setup, victim, allow, seedValues),
     anonKeepsMutation: anonKeepsMutation(input, terminal, victim),
     seedSlots,
     anchor,
