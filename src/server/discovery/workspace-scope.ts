@@ -78,8 +78,8 @@ const SERVER_RUNTIMES: ReadonlySet<string> = new Set(
 /** API protocol frameworks that only mark a server when paired with an ORM (a bare `graphql` dep may be a client). */
 const API_PROTOCOLS = words('graphql trpc')
 const ORMS = words('prisma drizzle')
-/** Live path markers of a backend API surface (GraphQL / metadata / REST endpoints). */
-const LIVE_API_MARKERS = words('/graphql /metadata /api/ /rest/ /trpc/')
+/** Live path markers of a backend API surface (GraphQL / REST / tRPC endpoints). */
+const LIVE_API_MARKERS = words('/graphql /api/ /rest/ /trpc/')
 /** Signals that tie a unit to the deployed origin by deploy configuration (vs. weak route / framework overlap). */
 const DEPLOY_EVIDENCE = words('origin-hint: deploy-config: root-deploy-ref:')
 const REPO_MARKERS = words('.git package.json pnpm-workspace.yaml go.mod pyproject.toml Cargo.toml')

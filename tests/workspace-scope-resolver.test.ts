@@ -64,8 +64,8 @@ const MONOREPO: Record<string, string> = {
   'packages/app-shared/src/index.ts': 'export const x = 1\n',
 }
 
-/** Live surface the website matches on route overlap (its `/api/*` tree), plus the server's GraphQL endpoints. */
-const LIVE = ['/api/enterprise/checkout', '/pricing', '/releases', '/graphql', '/metadata']
+/** Live surface the website matches on route overlap (its `/api/*` tree), plus the server's GraphQL endpoint. */
+const LIVE = ['/api/enterprise/checkout', '/pricing', '/releases', '/graphql']
 const HINTS = ['nestjs', 'nextjs', 'graphql']
 
 function assertServerKept(scope: ReturnType<typeof resolveDeployedWorkspaceScope>): void {
