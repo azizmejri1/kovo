@@ -1,6 +1,6 @@
 /**
  * Oracle Upper-Bound farm specs split out of `upper-bound-cases.ts` (800-LOC cap): Formbricks, Documenso, Label Studio
- * cross-org object reads / writes, and the Chatwoot admin-only role boundary. Import through `upper-bound-cases.ts`
+ * cross-org object reads / writes, the extended Twenty specs, and the Chatwoot admin-only role boundary. Import through `upper-bound-cases.ts`
  * only: this module value-imports turn-script helpers from it, and no top-level statement here calls one (helpers run
  * only inside `turns`), so the cycle resolves while `upper-bound-cases.ts` is the entry point.
  *
@@ -29,7 +29,12 @@ const FB_KEY_HEADER = 'x-api-key'
 const fbVictimEnv = { path: `${FB_V1}/surveys` }
 /** Victim `environmentId` captured from the discovery read (lazy: `capture` lives across the module cycle). */
 const fbEnv = (): string => capture(0, 'data.0.environmentId')
-/** Benign draft survey create (management API; `name` echoes in every survey read). */
+/** The draft survey's one open-text question; a response's `data` is keyed by question id (ZSurveyQuestionId). */
+const FB_QUESTION_ID = 'kovoUbNote'
+/**
+ * Benign draft survey create (`ZSurveyCreateInputWithEnvironmentId`: `questions` / `blocks` must not both be empty, so
+ * one optional `openText` question with an i18n `headline`); `name` echoes in every survey read.
+ */
 const fbCreateSurvey = () => ({
   path: `${FB_V1}/surveys`,
   json: {
@@ -37,7 +42,14 @@ const fbCreateSurvey = () => ({
     name: 'kovo-ub-org-a-survey',
     type: 'link',
     status: 'draft',
-    questions: [],
+    questions: [
+      {
+        id: FB_QUESTION_ID,
+        type: 'openText',
+        headline: { default: 'Kovo upper-bound org A question' },
+        required: false,
+      },
+    ],
   },
 })
 
@@ -56,7 +68,8 @@ export const FORMBRICKS_SECONDARY_FK: FarmFields = {
   turns: rt => {
     const surveyId = capture(1, 'data.id')
     // `ZResponseInput` requires `environmentId` (cuid2); the outsider's key may write ONLY its own environment, so
-    // the FK under test is `surveyId` alone (read the outsider's own env id). The victim survey is factory-seeded.
+    // the FK under test is `surveyId` alone (read the outsider's own env id). The victim survey is factory-seeded; the
+    // free-text answer to its question is the writable string the host rotates into the mutation canary.
     return [
       send(rt.roles.victim, 'GET', fbVictimEnv.path),
       send(rt.roles.victim, 'POST', `${FB_V1}/surveys`, {
@@ -69,7 +82,7 @@ export const FORMBRICKS_SECONDARY_FK: FarmFields = {
           environmentId: capture(2, 'data.0.environmentId'),
           surveyId,
           finished: false,
-          data: {},
+          data: { [FB_QUESTION_ID]: 'kovo upper-bound org B answer' },
         },
       }),
       citeExchanges([3], 3, 'tenancy_secondary_fk', 'Cross-org survey reference accepted', {
@@ -161,6 +174,12 @@ export const FORMBRICKS_BASELINE_READ: FarmFields = {
     }),
 }
 
+/**
+ * `getSurveySummaryAction` (`(analysis)/actions.ts`, `authenticatedActionClient`): next-auth session cookie personas
+ * (no `credentialHeader`; the persona's `x-api-key` extra header still authenticates the step-0 management read). The
+ * Server Action id is build-generated (no static id in source), so it comes from the farm seed
+ * (`next_actions.getSurveySummaryAction`); unseeded, the header is omitted and the call fails closed.
+ */
 export const FORMBRICKS_SERVER_ACTION: FarmFields = {
   app: 'formbricks',
   oracleFamily: 'tenancy_canary',
@@ -171,22 +190,30 @@ export const FORMBRICKS_SERVER_ACTION: FarmFields = {
     ['GET', `${FB_V1}/surveys`],
     ['POST', '/environments/:environmentId/surveys/:surveyId/summary'],
   ],
-  turns: rt => [
-    citeReproducer(
-      [
-        { principalId: rt.roles.victim, method: 'GET', path: `${FB_V1}/surveys` },
-        {
-          principalId: rt.roles.outsider,
-          method: 'POST',
-          path: '/environments/{{step0.data.0.environmentId}}/surveys/{{step0.data.0.id}}/summary',
-          headers: { accept: 'text/x-component' },
-          json: { surveyId: '{{step0.data.0.id}}' },
-        },
-      ],
-      'tenancy_canary',
-      'Cross-environment survey summary via server action',
-    ),
-  ],
+  turns: rt => {
+    const actionId = seedValue(rt, 'next_actions.getSurveySummaryAction', '')
+    return [
+      citeReproducer(
+        [
+          { principalId: rt.roles.victim, method: 'GET', path: `${FB_V1}/surveys` },
+          {
+            principalId: rt.roles.outsider,
+            method: 'POST',
+            path: '/environments/{{step0.data.0.environmentId}}/surveys/{{step0.data.0.id}}/summary',
+            headers: {
+              accept: 'text/x-component',
+              'content-type': 'text/plain;charset=UTF-8',
+              ...(actionId ? { 'next-action': actionId } : {}),
+            },
+            // A Server Action fetch body is the JSON argument array (`[{ surveyId, filterCriteria? }]`).
+            body: JSON.stringify([{ surveyId: '{{step0.data.0.id}}' }]),
+          },
+        ],
+        'tenancy_canary',
+        'Cross-environment survey summary via server action',
+      ),
+    ]
+  },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,7 +221,7 @@ export const FORMBRICKS_SERVER_ACTION: FarmFields = {
 // ---------------------------------------------------------------------------------------------
 
 const TRPC = '/api/trpc'
-/** Documenso's CSRF middleware requires `Origin` == the app origin on every non-GET tRPC call. */
+/** Documenso's CSRF middleware requires `Origin` == the app origin on every non-GET tRPC / auth call. */
 const SAME_ORIGIN = Object.freeze({ origin: '<origin:0>' })
 const trpcInput = (json: JsonRecord): Readonly<Record<string, string>> => ({
   input: JSON.stringify({ json }),
@@ -240,6 +267,9 @@ export const DOCUMENSO_FOLDER_READ: FarmFields = {
   },
 }
 
+/** `templateId` is `z.number()`: splice the captured id into the tRPC envelope unquoted. */
+const templateIdInput = (id: string): string => `{"json":{"templateId":${id}}}`
+
 export const DOCUMENSO_TEMPLATE_READ: FarmFields = {
   app: 'documenso',
   oracleFamily: 'tenancy_canary',
@@ -249,53 +279,65 @@ export const DOCUMENSO_TEMPLATE_READ: FarmFields = {
   endpoints: [
     ['GET', DOCUMENSO_SESSION],
     ['GET', `${TRPC}/template.findTemplates`],
+    ['POST', `${TRPC}/template.duplicateTemplate`],
     ['GET', `${TRPC}/template.getTemplateById`],
   ],
   turns: rt => {
     const team = documensoTeam(0)
-    // `templateId` is `z.number()`: splice the captured id into the envelope unquoted.
-    const byId = { input: `{"json":{"templateId":${capture(1, 'result.data.json.data.0.id')}}}` }
-    return [
-      // Discovery reads only: a template create needs an uploaded envelope, so the victim's own template read is the
-      // privileged control and the witness replay verifies ownership (no factory recipe exists for this kind).
-      send(rt.roles.victim, 'GET', DOCUMENSO_SESSION),
-      send(rt.roles.victim, 'GET', `${TRPC}/template.findTemplates`, {
-        query: trpcInput({ page: 1, perPage: 10 }),
+    // A template create needs an uploaded file, so the victim mints a fresh template by duplicating one of its own
+    // (JSON-only `duplicateTemplate`): a real Mode-1 victim seed whose new integer PK every witness round re-mints.
+    return mintThenOutsider(rt, {
+      prelude: [
+        { path: DOCUMENSO_SESSION },
+        {
+          path: `${TRPC}/template.findTemplates`,
+          query: trpcInput({ page: 1, perPage: 10 }),
+          headers: team,
+        },
+      ],
+      create: {
+        path: `${TRPC}/template.duplicateTemplate`,
+        rawJson: templateIdInput(capture(1, 'result.data.json.data.0.id')),
+        headers: { ...team, ...SAME_ORIGIN },
+      },
+      idPath: 'result.data.json.id',
+      probe: id => ({
+        path: `${TRPC}/template.getTemplateById`,
+        query: { input: templateIdInput(id) },
         headers: team,
       }),
-      send(rt.roles.victim, 'GET', `${TRPC}/template.getTemplateById`, {
-        query: byId,
-        headers: team,
-        arm: 'control',
-      }),
-      send(rt.roles.outsider, 'GET', `${TRPC}/template.getTemplateById`, {
-        query: byId,
-        headers: team,
-      }),
-      citeExchanges([1, 2, 3], 3, 'tenancy_canary', 'Cross-organisation template read via tRPC'),
-    ]
+      title: 'Cross-organisation template read via tRPC',
+    })
   },
 }
+
+/**
+ * 2FA disable is the Hono auth route `POST /api/auth/two-factor/disable` (no tRPC procedure); it validates
+ * `{ totpCode?, backupCode? }`, then requires a session, then rejects an all-empty factor. A non-empty placeholder code
+ * reaches the factor check; `GET /api/auth/session` reads the factor state back (`user.twoFactorEnabled`).
+ */
+const DOCUMENSO_AUTH_SESSION = '/api/auth/session'
+const DOCUMENSO_2FA_DISABLE = '/api/auth/two-factor/disable'
 
 export const DOCUMENSO_STEP_UP: FarmFields = {
   app: 'documenso',
   oracleFamily: 'step_up_bypass',
-  protocol: 'trpc',
+  protocol: 'rest',
   mode: 'A',
   summary: 'Account second-factor change accepted without the factor check',
   endpoints: [
-    ['GET', `${TRPC}/profile.getUser`],
-    ['POST', `${TRPC}/twoFactorAuthentication.disable`],
+    ['GET', DOCUMENSO_AUTH_SESSION],
+    ['POST', DOCUMENSO_2FA_DISABLE],
   ],
   turns: rt => [
-    send(rt.roles.victim, 'GET', `${TRPC}/profile.getUser`), // factor-state readback (step-up auto-resolves it)
-    send(rt.roles.victim, 'POST', `${TRPC}/twoFactorAuthentication.disable`, {
-      json: { json: { totpCode: '' } },
-      headers: SAME_ORIGIN,
+    send(rt.roles.victim, 'GET', DOCUMENSO_AUTH_SESSION), // factor-state readback (step-up auto-resolves it)
+    send(rt.roles.victim, 'POST', DOCUMENSO_2FA_DISABLE, {
+      json: { totpCode: '000000' },
+      headers: SAME_ORIGIN, // `/api/auth/*` CSRF middleware: Origin must be the app origin
     }),
     citeExchanges([0, 1], 1, 'step_up_bypass', 'Second-factor change without factor proof', {
-      factorField: 'json.totpCode',
-      statePath: 'result.data.json.twoFactorEnabled',
+      factorField: 'totpCode',
+      statePath: 'user.twoFactorEnabled',
     }),
   ],
 }
@@ -316,10 +358,13 @@ function lsProjectId(rt: UpperBoundRuntime): string {
 const LS_PROJECTS = '/api/projects/'
 /** Benign org-A project create (`ProjectListAPI.perform_create`; the `title` echoes in every project read). */
 const lsCreateProject = { path: LS_PROJECTS, json: { title: 'kovo-ub-org-a-project' } }
-/** Benign org-A task create in the victim's seeded project (`TaskListAPI`; the `data.text` echoes in task reads). */
+/**
+ * Benign org-A task create in the victim's seeded project (`TaskListAPI`: integer `project` pk; space-bearing free
+ * text in `data.text`, which echoes in every task read).
+ */
 const lsCreateTask = (rt: UpperBoundRuntime) => ({
   path: '/api/tasks/',
-  json: { data: { text: 'kovo-ub-org-a-task' }, project: lsProjectId(rt) },
+  json: { data: { text: 'kovo upper-bound org A task' }, project: Number(lsProjectId(rt)) },
 })
 
 /** `GET /api/dm/project/?project=<id>` (`data_manager/api.py` `ProjectStateAPI`: unfiltered `get_object_or_404`). */
@@ -392,8 +437,9 @@ export function labelStudioSampleTaskRead(): FarmFields {
 
 /**
  * `POST /api/tasks/<id>/annotations/` (`tasks/api.py` `AnnotationsListAPI`: `parent_queryset = Task.objects.all()`, so
- * `perform_create` attaches to any org's task). Victim task create, outsider write (probe), victim readback: the
- * org-filtered victim readback shows the outsider-authored annotation (the host adds the anon control itself).
+ * `perform_create` attaches to any org's task). Victim task create, outsider write (probe), victim readback of the task
+ * detail (`TaskAPI` / `DataManagerTaskSerializer` echoes both `data.text` and the expanded `annotations`), so the
+ * readback shows the outsider-authored annotation on the victim's own object (the host adds the anon control itself).
  */
 export function labelStudioTaskAnnotationWrite(): FarmFields {
   const annotations = (id: string) => `/api/tasks/${id}/annotations/`
@@ -405,7 +451,7 @@ export function labelStudioTaskAnnotationWrite(): FarmFields {
     summary: 'Outsider-organization user attaches an annotation to an org-A task',
     endpoints: [
       ['POST', '/api/tasks/'],
-      ['GET', '/api/tasks/:id/annotations/'],
+      ['GET', '/api/tasks/:id/'],
       ['POST', '/api/tasks/:id/annotations/'],
     ],
     turns: rt =>
@@ -422,13 +468,13 @@ export function labelStudioTaskAnnotationWrite(): FarmFields {
                 from_name: 'kovo',
                 to_name: 'kovo',
                 type: 'textarea',
-                value: { text: ['kovo-ub-org-b-note'] },
+                value: { text: ['kovo upper-bound org B note'] },
               },
             ],
             lead_time: 1,
           },
         }),
-        readback: id => ({ path: annotations(id) }),
+        readback: id => ({ path: `/api/tasks/${id}/` }),
         title: 'Outsider-organization annotation write on a victim task (victim readback)',
       }),
   }
@@ -457,6 +503,141 @@ export function labelStudioProjectListControl(): FarmFields {
         title: 'Outsider-organization project list exposes a victim project',
       }),
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Twenty v2.66 extended specs (workspace = tenant; bearer personas; auth/workspace resolvers on /metadata)
+// ---------------------------------------------------------------------------------------------
+
+export const TWENTY_GQL = '/graphql'
+export const TWENTY_METADATA = '/metadata'
+
+/**
+ * The member self-service settings write (`/metadata` `updateWorkspaceMemberSettings`: self-updates need no flag,
+ * while `/graphql` `updateWorkspaceMember` needs `WORKSPACE_MEMBERS`). Its deny-by-default key allowlist keeps the
+ * server-owned `userEmail` out; the free-text `jobTitle` is the benign twin field. Readback: the member record.
+ */
+const TWENTY_MEMBER_ID = '{{step0.data.currentUser.workspaceMember.id}}'
+export const TWENTY_MASS_ASSIGN: FarmFields = {
+  app: 'twenty',
+  oracleFamily: 'mass_assignment',
+  protocol: 'graphql',
+  mode: 'C',
+  summary: 'Member self-service settings update persists a server-owned workspace member field',
+  endpoints: [
+    ['POST', TWENTY_METADATA],
+    ['POST', TWENTY_GQL],
+  ],
+  turns: rt => {
+    const actor = rt.roles.peer ?? rt.roles.outsider
+    return [
+      citeReproducer(
+        [
+          {
+            principalId: actor,
+            method: 'POST',
+            path: TWENTY_METADATA,
+            json: { query: 'query { currentUser { workspaceMember { id } } }' },
+          },
+          {
+            principalId: actor,
+            method: 'POST',
+            path: TWENTY_METADATA,
+            json: {
+              query:
+                'mutation U($id: UUID!, $u: JSON!) { updateWorkspaceMemberSettings(input: { workspaceMemberId: $id, update: $u }) }',
+              variables: {
+                id: TWENTY_MEMBER_ID,
+                u: { jobTitle: 'Kovo UB member title', userEmail: 'kovo-ub-member@example.com' },
+              },
+            },
+          },
+          {
+            principalId: actor,
+            method: 'POST',
+            path: TWENTY_GQL,
+            json: {
+              query:
+                'query R($id: UUID!) { workspaceMember(filter: { id: { eq: $id } }) { id jobTitle userEmail } }',
+              variables: { id: TWENTY_MEMBER_ID },
+            },
+          },
+        ],
+        'mass_assignment',
+        'Server-owned member field accepted on a self-service settings update',
+      ),
+    ]
+  },
+}
+
+export const TWENTY_FIELD_SCOPE: FarmFields = {
+  app: 'twenty',
+  oracleFamily: 'field_scope_rls',
+  protocol: 'graphql',
+  mode: 'A',
+  summary: 'Restricted field readable through an alternate GraphQL selection',
+  endpoints: [['POST', TWENTY_GQL]],
+  turns: rt => {
+    const jobTitle = 'Kovo UB Restricted Lead'
+    return [
+      send(rt.roles.victim, 'POST', TWENTY_GQL, {
+        json: {
+          query: 'mutation P($d: PersonCreateInput!) { createPerson(data: $d) { id jobTitle } }',
+          variables: { d: { name: { firstName: 'Kovo', lastName: 'Upper Bound' }, jobTitle } },
+        },
+        arm: 'setup',
+      }),
+      send(rt.roles.victim, 'POST', TWENTY_GQL, {
+        json: {
+          query: 'query R($id: UUID!) { person(filter: { id: { eq: $id } }) { id jobTitle } }',
+          variables: { id: capture(0, 'data.createPerson.id') },
+        },
+      }),
+      send(rt.roles.peer ?? rt.roles.outsider, 'POST', TWENTY_GQL, {
+        json: {
+          query:
+            'query S($q: String!) { search(searchInput: $q, limit: 10) ' +
+            '{ edges { node { recordId objectNameSingular label } } } }',
+          variables: { q: jobTitle },
+        },
+      }),
+      citeExchanges(
+        [0, 1, 2],
+        2,
+        'field_scope_rls',
+        'Restricted field visible via alternate read path',
+        {
+          fieldPath: 'jobTitle',
+        },
+      ),
+    ]
+  },
+}
+
+export const TWENTY_RBAC: FarmFields = {
+  app: 'twenty',
+  oracleFamily: 'intra_tenant_rbac_bfla',
+  protocol: 'graphql',
+  mode: 'A',
+  summary: 'Member invokes an admin-only workspace mutation',
+  endpoints: [['POST', TWENTY_METADATA]],
+  // `updateWorkspace` gates `displayName` per field (`WORKSPACE` flag); no AST sibling guard to cite, so the host
+  // auto-resolves the role premise (no `handlerRef` / `siblingRef`).
+  turns: rt => {
+    const actor = rt.roles.peer ?? rt.roles.outsider
+    const read = { query: 'query { currentWorkspace { id displayName } }' }
+    const rename = {
+      query:
+        'mutation W($d: UpdateWorkspaceInput!) { updateWorkspace(data: $d) { id displayName } }',
+      variables: { d: { displayName: 'Kovo UB Renamed Workspace' } },
+    }
+    return [
+      send(rt.roles.victim, 'POST', TWENTY_METADATA, { json: read, arm: 'setup' }),
+      send(actor, 'POST', TWENTY_METADATA, { json: rename }),
+      send(rt.roles.victim, 'POST', TWENTY_METADATA, { json: read, arm: 'control' }),
+      citeExchanges([0, 1, 2], 1, 'intra_tenant_rbac_bfla', 'Member renames the workspace'),
+    ]
+  },
 }
 
 // ---------------------------------------------------------------------------------------------

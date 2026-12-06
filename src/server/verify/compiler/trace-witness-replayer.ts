@@ -26,20 +26,18 @@ import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph
 import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
 import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
+import { isEnumShaped, isPatchableLeaf, stringBodyLeaves } from './trace-witness-seed-slots.ts'
 import {
   ANON_PRINCIPAL,
   carriedValues,
   CREDENTIAL_HEADERS,
   fail,
-  isEnumShaped,
   isFailure,
-  isPatchableLeaf,
   jsonLeaves,
   leafLimitFailure,
   jsonPointer,
   leafKey,
   planTrace,
-  stringBodyLeaves,
   WITNESS_REPLAY_ROUNDS,
   type HopCredentialBinding,
   type ReplayTraceInput,

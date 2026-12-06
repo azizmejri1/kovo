@@ -271,6 +271,18 @@ export function isUnscopedListRead(s: TraceStep, terminalCarried: ReadonlySet<st
   })
 }
 
+/**
+ * Mode 2 / Mode 3 baseline anchor, in parity with the verifier's `isCleanEmptyQueryGet` anchor harvest: an unscoped
+ * listing that replays as a clean empty-input read. Only a bodyless REST GET query is canonicalized away at replay
+ * (`canonicalBaseline`); a tRPC / GraphQL envelope is replayed as recorded, so any non-empty argument (`first: 5`)
+ * would leave the verifier without a victim anchor. Such a listing is never planned, leaving the seed / factory modes.
+ */
+function isReplayableBaselineAnchor(s: TraceStep, terminalCarried: ReadonlySet<string>): boolean {
+  if (!isUnscopedListRead(s, terminalCarried)) return false
+  if (isCleanEmptyGet(s.fact)) return true
+  return s.tpl.decoded.transport === 'rest' && !(s.fact.rawRequestBody ?? '').trim()
+}
+
 /** Terminal request text plus the values of attested tenant headers it sent (header-carried ids). */
 function terminalReqBlob(ctx: ModePlanContext): string {
   const hdrs = Object.entries(ctx.terminal.fact.requestHeaders)
@@ -307,7 +319,7 @@ function collectPool(ctx: ModePlanContext) {
       return false
     return (
       !ctx.hops.includes(s) &&
-      Boolean(vt && vt !== attT && isUnscopedListRead(s, carried) && seen.add(id))
+      Boolean(vt && vt !== attT && isReplayableBaselineAnchor(s, carried) && seen.add(id))
     )
   })
   return { pool, candidates, carried }
@@ -330,7 +342,7 @@ function attBaseSetup(
       !sentHdrs.includes(id)
     return (
       s.fact.exchangeId !== ctx.terminal.fact.exchangeId &&
-      isUnscopedListRead(s, carried) &&
+      isReplayableBaselineAnchor(s, carried) &&
       tOf(ctx.personas, s.persona) === attT &&
       same
     )
@@ -436,11 +448,17 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
     return ok && !NON_FK_KEY_RE.test(leafKey(l.path)) && isValidBaselineId(String(l.value).trim())
   })
   if (fkLeaves.length === 0) return null
-  // A Server Action whose positional args (`[{ surveyId }]`) carry only id refs is read-semantics: no write shape to bind.
-  const hasWriteShape = ctx.terminal.tpl.tree.leaves.some(
-    l => isArgLeaf(l) && l.location === 'body' && !fkLeaves.includes(l) && !isEntityRefSlotValue(l),
+  // An id-only write on ANY transport (REST `{ projectId }`, Server Action `[{ surveyId }]`) has no free string slot to
+  // carry the attacker mutation canary, so Mode 3 can never bind it: fall back to the seed / setup-free modes instead.
+  const hasCanarySlot = ctx.terminal.tpl.tree.leaves.some(
+    l =>
+      isArgLeaf(l) &&
+      l.location === 'body' &&
+      typeof l.value === 'string' &&
+      !fkLeaves.includes(l) &&
+      !isEntityRefSlotValue(l),
   )
-  if (ctx.terminal.tpl.decoded.transport === 'next-action' && !hasWriteShape) return null
+  if (!hasCanarySlot) return null
   const { pool, candidates, carried } = collectPool(ctx)
   const reads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
   const termPath = ctx.terminal.tpl.decoded.key.pathTemplate

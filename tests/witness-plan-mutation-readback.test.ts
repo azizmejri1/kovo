@@ -5,7 +5,9 @@
  * twin rejects (0 FP):
  *   - tRPC mutation auto-resolves a same-router run-observed readback (never another router's read);
  *   - GraphQL `createX` mutation auto-resolves an observed entity-stem query readback;
- *   - Mode B REST write script without a before read synthesizes before + after collection readbacks.
+ *   - Mode B REST write script without a before read synthesizes before + after collection readbacks;
+ *   - the victim seed is ONE free-text slot (never an FK / URL / enum field) and a cross-tenant child-resource write
+ *     reads back on the parent record that echoes it; Mode 2 / Mode 3 planning stays in parity with the verifier.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -18,7 +20,20 @@ import {
   type VerifyFindingDeps,
 } from '../src/server/engine/tools/verify-finding.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
+import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
+import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
+import { buildRecordedExchangesFromFactLog } from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
+import {
+  planBaselineReadArms,
+  planSecondaryFkWriteArms,
+  type ModePlanContext,
+} from '../src/server/verify/compiler/trace-witness-modes.ts'
+import type { TraceStep } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import {
+  evaluateLiveTenancyOrRbac,
+  mintTenancyCanaryIntoLedger,
+} from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -235,12 +250,14 @@ function wsPersonas(origin: string): Map<string, ResolvedPersona> {
   ])
 }
 
-function wsTransport(): LiveChoreographTransport {
+function wsTransport(
+  tokens: Readonly<Record<string, string>> = WS_PERSONA_TOKEN,
+): LiveChoreographTransport {
   let n = 0
   return async req => {
     n += 1
     const headers: Record<string, string> = { ...req.headers }
-    const tok = req.principalId ? WS_PERSONA_TOKEN[req.principalId] : undefined
+    const tok = req.principalId ? tokens[req.principalId] : undefined
     if (tok) headers.authorization = `Bearer ${tok}`
     const r = await fetch(`${req.origin}${req.path}`, {
       method: req.method,
@@ -261,8 +278,8 @@ async function wsRecord(
   log: HostFactLog,
   origin: string,
   steps: readonly Step[],
+  transport: LiveChoreographTransport = wsTransport(),
 ): Promise<string[]> {
-  const transport = wsTransport()
   const ids: string[] = [],
     prev: Rec[] = []
   for (const s of steps) {
@@ -625,4 +642,411 @@ test('setup-free GraphQL admin mutation BFLA skips the victim seed slot; FORBIDD
     transport: wsTransport(),
   })
   assert.ok(!denied.ok && denied.failureCode === 'victim_seed_slot_missing', JSON.stringify(denied))
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Board app: victim tasks carry FK / URL / enum fields beside one free-text slug title, plus a child annotations
+// collection. The create validates every structured field (400), so an overwritten FK / URL / enum breaks the setup.
+// ---------------------------------------------------------------------------------------------------------------
+
+const BOARD_TOKENS: Readonly<Record<string, string>> = {
+  'tok-ba-7731': 'org-a',
+  'tok-bb-8842': 'org-b',
+}
+const BOARD_PERSONA_TOKEN: Readonly<Record<string, string>> = {
+  org_a_owner: 'tok-ba-7731',
+  org_b_owner: 'tok-bb-8842',
+}
+const BOARD_PROJECTS: Readonly<Record<string, string>> = {
+  'org-a': 'prj_a_4410',
+  'org-b': 'prj_b_5520',
+}
+const BOARD_ENVS: Readonly<Record<string, string>> = {
+  'org-a': 'clx7a2kq9env41ta',
+  'org-b': 'clx7b5mw3env86tb',
+}
+
+async function startBoardApp(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  enforce: boolean,
+): Promise<string> {
+  type Note = { id: string; task: string; text: string }
+  const tasks = new Map<string, Rec & { tenant: string; annotations: Note[] }>()
+  let seq = 4100
+  const server = createServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase()
+      const route = (req.url ?? '/').split('?')[0]!.replace(/\/+$/, '')
+      const tenant = BOARD_TOKENS[req.headers.authorization?.replace(/^Bearer\s+/, '') ?? '']
+      const raw = method === 'GET' ? '' : await readBody(req)
+      const body = (raw ? JSON.parse(raw) : {}) as Rec
+      if (!tenant) return reply(res, 401, { error: 'auth_required' })
+      const view = (task: Rec & { tenant: string }) => {
+        const { tenant: _owner, ...rest } = task
+        return rest
+      }
+      if (route === '/api/tasks' && method === 'POST') {
+        const ok =
+          body.project === BOARD_PROJECTS[tenant] &&
+          body.environmentId === BOARD_ENVS[tenant] &&
+          (body.type === 'page' || body.type === 'task') &&
+          typeof body.url === 'string' &&
+          body.url.startsWith('https://') &&
+          typeof body.title === 'string'
+        if (!ok) return reply(res, 400, { error: 'invalid_task' })
+        const task = { ...body, id: `tsk_${(seq += 7)}`, tenant, annotations: [] as Note[] }
+        tasks.set(task.id, task)
+        return reply(res, 201, view(task))
+      }
+      const m = /^\/api\/tasks\/([^/]+)(\/annotations)?$/.exec(route)
+      const task = m ? tasks.get(m[1]!) : undefined
+      if (!m || !task || (enforce && task.tenant !== tenant))
+        return reply(res, 404, { error: 'not_found' })
+      if (m[2] && method === 'POST') {
+        const note = {
+          id: `ann_${(seq += 3)}`,
+          task: String(task.id),
+          text: String(body.text ?? ''),
+        }
+        task.annotations.push(note)
+        return reply(res, 201, note)
+      }
+      if (m[2] && method === 'GET') return reply(res, 200, { results: task.annotations })
+      if (method === 'GET') return reply(res, 200, view(task))
+      return reply(res, 405, { error: 'method_not_allowed' })
+    })().catch(() => reply(res, 500, { error: 'internal' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise<void>(r => server.close(() => r())))
+  const addr = server.address()
+  return `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+}
+
+function boardPersonas(origin: string): Map<string, ResolvedPersona> {
+  const mk = (handle: string, tenantRef: string): ResolvedPersona =>
+    ({
+      id: `p_${handle}`,
+      handle,
+      roleLabel: `${handle} (${tenantRef} owner)`,
+      tenantRef,
+      privilege: 'owner',
+      originAllowlist: [origin],
+      authKind: 'bearer',
+      headerName: 'Authorization',
+      secret: BOARD_PERSONA_TOKEN[handle]!,
+      canaryMarkers: [],
+    }) as ResolvedPersona
+  return new Map([
+    ['org_a_owner', mk('org_a_owner', 'org-a')],
+    ['org_b_owner', mk('org_b_owner', 'org-b')],
+  ])
+}
+
+const taskId = (p: readonly Rec[]) => String(p[0]!.id)
+const createTask = (title: string): Step => ({
+  persona: 'org_a_owner',
+  method: 'POST',
+  path: () => '/api/tasks/',
+  body: () => ({
+    project: BOARD_PROJECTS['org-a'],
+    environmentId: BOARD_ENVS['org-a'],
+    type: 'page',
+    url: 'https://docs.example.test/spec',
+    title,
+  }),
+})
+const readTask = (persona: string): Step => ({
+  persona,
+  method: 'GET',
+  path: p => `/api/tasks/${taskId(p)}`,
+})
+const readNotes = (persona: string): Step => ({
+  persona,
+  method: 'GET',
+  path: p => `/api/tasks/${taskId(p)}/annotations/`,
+})
+const addNote = (persona: string | null, text: string): Step => ({
+  persona,
+  method: 'POST',
+  path: p => `/api/tasks/${taskId(p)}/annotations/`,
+  body: () => ({ text }),
+})
+
+/** Same recorded board session against the vulnerable app and its enforced twin, through verify_finding. */
+async function boardVerify(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  steps: readonly Step[],
+  cite: (ids: readonly string[]) => { exchangeIds: string[]; terminalExchangeId: string },
+) {
+  const out = []
+  for (const enforce of [false, true]) {
+    const origin = await startBoardApp(t, enforce)
+    const log = new HostFactLog()
+    const ids = await wsRecord(log, origin, steps, wsTransport(BOARD_PERSONA_TOKEN))
+    const args: VerifyFindingArgs = { ...cite(ids), oracle: 'tenancy_canary' }
+    out.push(
+      await executeVerifyFinding(args, {
+        factLog: log,
+        personas: boardPersonas(origin),
+        transport: wsTransport(BOARD_PERSONA_TOKEN),
+      }),
+    )
+  }
+  return out as [(typeof out)[0], (typeof out)[0]]
+}
+
+async function boardReplay(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  steps: readonly Step[],
+  cite: (ids: readonly string[]) => { exchangeIds: string[]; terminalExchangeId: string },
+) {
+  const origin = await startBoardApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, steps, wsTransport(BOARD_PERSONA_TOKEN))
+  return replayTraceWithHostCanaries({
+    sourceLog: log,
+    ...cite(ids),
+    oracle: 'tenancy_canary',
+    personas: boardPersonas(origin),
+    transport: wsTransport(BOARD_PERSONA_TOKEN),
+  })
+}
+
+test('victim seed is the single free-text slug slot: FK / URL / enum fields replay untouched; twin rejects (0 FP)', async t => {
+  // Live class: a hyphenated free-text title (`kovo-ub-org-a-task`) was dropped as enum-shaped, so the seed fell back to
+  // the URL / FK / enum fields -> HTTP 400 on the replayed create -> `victim_anchor_unverified`.
+  const steps: Step[] = [createTask('kovo-ub-org-a-task'), readTask('org_b_owner')]
+  const cite = (ids: readonly string[]) => ({ exchangeIds: [...ids], terminalExchangeId: ids[1]! })
+  const [leaky, twin] = await boardVerify(t, steps, cite)
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+
+  const replay = await boardReplay(t, steps, cite)
+  assert.ok(replay.ok, JSON.stringify(replay))
+  const r0 = replay.ok ? replay.rounds[0]! : null
+  const setup = r0?.factLog.getExchange(r0.arms.victim_setup!)
+  assert.equal(setup?.status, 201, 'the replayed victim create is accepted')
+  const sent = JSON.parse(setup?.rawRequestBody ?? '{}') as Rec
+  assert.equal(sent.title, r0?.victimCanary, 'the slug title carries the victim canary')
+  assert.equal(sent.project, BOARD_PROJECTS['org-a'])
+  assert.equal(sent.environmentId, BOARD_ENVS['org-a'])
+  assert.equal(sent.type, 'page')
+  assert.equal(sent.url, 'https://docs.example.test/spec')
+})
+
+test('cross-tenant child-resource write reads back on the parent record echoing the seed; twin rejects (0 FP)', async t => {
+  // Live class: POST /api/tasks/:id/annotations/ with the cited child listing as readback. The child listing never echoes
+  // the parent's seeded title, so the tenancy kernel could never bind its before readback.
+  const steps: Step[] = [
+    createTask('Quarterly launch checklist'),
+    readNotes('org_a_owner'),
+    readTask('org_a_owner'),
+    addNote('org_b_owner', 'Vendor review comment'),
+    readNotes('org_a_owner'),
+  ]
+  const cite = (ids: readonly string[]) => ({
+    exchangeIds: [ids[0]!, ids[1]!, ids[3]!, ids[4]!],
+    terminalExchangeId: ids[3]!,
+  })
+  const [leaky, twin] = await boardVerify(t, steps, cite)
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+
+  const replay = await boardReplay(t, steps, cite)
+  assert.ok(replay.ok, JSON.stringify(replay))
+  const r0 = replay.ok ? replay.rounds[0]! : null
+  const line = (id: string | undefined) => {
+    const f = id ? r0?.factLog.getExchange(id) : undefined
+    return f ? `${f.method} ${f.pathAndQuery.replace(/tsk_\d+/, ':id')} ${f.actor}` : null
+  }
+  assert.equal(line(r0?.arms.readback_before), 'GET /api/tasks/:id org_a_owner')
+  assert.equal(line(r0?.arms.readback_after), 'GET /api/tasks/:id org_a_owner')
+})
+
+// ---- Pure planner / verifier seams (recorded facts, no transport) ----
+
+const SEAM_ORIGIN = 'http://board.test'
+let seamSeq = 0
+function seamStep(
+  log: HostFactLog,
+  persona: string | null,
+  method: string,
+  path: string,
+  opts: { body?: unknown; res?: unknown; status?: number } = {},
+): TraceStep {
+  const body = opts.body === undefined ? undefined : JSON.stringify(opts.body)
+  const headers: Record<string, string> = body ? { 'content-type': 'application/json' } : {}
+  const fact = log.recordExchange({
+    exchangeId: `seam_${(seamSeq += 1)}`,
+    origin: SEAM_ORIGIN,
+    method,
+    pathAndQuery: path,
+    status: opts.status ?? 200,
+    requestHeaders: headers,
+    rawRequestBody: body ?? null,
+    responseHeaders: { 'content-type': 'application/json' },
+    rawResponseBody: JSON.stringify(opts.res ?? {}),
+    actor: persona,
+  })
+  const tpl = decodeTemplate({
+    origin: SEAM_ORIGIN,
+    method,
+    path,
+    headers,
+    ...(body ? { body } : {}),
+  })
+  return { fact, persona: persona ?? 'anon', tpl }
+}
+
+function seamCtx(log: HostFactLog, terminal: TraceStep, steps: TraceStep[]): ModePlanContext {
+  return {
+    sourceLog: log,
+    personas: boardPersonas(SEAM_ORIGIN),
+    steps,
+    terminal,
+    hops: [],
+    hasVictimSeedSetup: false,
+    hasSetupFreeRbac: false,
+    allowedTenantHeaders: new Set(),
+    tenantHeadersByTenant: new Map(),
+    templateOf: f =>
+      decodeTemplate({
+        origin: f.origin,
+        method: f.method,
+        path: f.pathAndQuery,
+        headers: f.requestHeaders,
+        ...(f.rawRequestBody ? { body: f.rawRequestBody } : {}),
+      }),
+  }
+}
+
+test('Mode 2 never plans a GraphQL list the verifier cannot harvest (`first: 5`); a clean list still plans', () => {
+  const target = 'doc_7f3a9c21'
+  const gql = (query: string, variables?: Rec) => ({ query, ...(variables ? { variables } : {}) })
+  const listing = { data: { docs: [{ id: target, title: 'Roadmap draft' }] } }
+  const terminalBody = gql('query Doc($id: ID!) { doc(id: $id) { id title } }', { id: target })
+  const planFor = (listVars: Rec | undefined) => {
+    const log = new HostFactLog()
+    const list = seamStep(log, 'org_a_owner', 'POST', '/graphql', {
+      body: gql('query Docs($first: Int) { docs(first: $first) { id title } }', listVars),
+      res: listing,
+    })
+    const term = seamStep(log, 'org_b_owner', 'POST', '/graphql', {
+      body: terminalBody,
+      res: { data: { doc: { id: target, title: 'Roadmap draft' } } },
+    })
+    return planBaselineReadArms(seamCtx(log, term, [list, term]))
+  }
+  assert.equal(
+    planFor({ first: 5 }),
+    null,
+    'a paginated GraphQL envelope is replayed as recorded: no clean anchor',
+  )
+  assert.ok(planFor(undefined), 'an unfiltered GraphQL list is a clean Mode 2 anchor')
+})
+
+test('an id-only write on any transport is never a Mode 3 secondary-FK write; the verifier falls back cleanly', () => {
+  const victimProject = BOARD_PROJECTS['org-a']!
+  const planFor = (body: Rec) => {
+    const log = new HostFactLog()
+    const list = seamStep(log, 'org_a_owner', 'GET', '/api/projects', {
+      res: { results: [{ id: victimProject, name: 'Launch' }] },
+    })
+    const term = seamStep(log, 'org_b_owner', 'POST', '/api/memberships', {
+      body,
+      res: { id: 'mbr_9911aa', projectId: victimProject },
+      status: 201,
+    })
+    return { log, term, plan: planSecondaryFkWriteArms(seamCtx(log, term, [list, term])) }
+  }
+  const idOnly = planFor({ projectId: victimProject })
+  assert.equal(
+    idOnly.plan,
+    null,
+    'a REST id-only write has no slot for the attacker mutation canary',
+  )
+  const withText = planFor({ projectId: victimProject, note: 'Weekly sync notes' })
+  assert.equal(
+    withText.plan?.fkField,
+    'projectId',
+    'a write with a free text slot still plans Mode 3',
+  )
+
+  // A requested secondary_fk_write with no resolvable FK plan settles on the probe-derived kernel mode.
+  const outcome = evaluateLiveTenancyOrRbac({
+    oracle: 'tenancy_canary',
+    mode: 'secondary_fk_write',
+    recordedExchanges: buildRecordedExchangesFromFactLog(idOnly.log),
+    personas: boardPersonas(SEAM_ORIGIN),
+    terminalExchangeId: idOnly.term.fact.exchangeId,
+  })
+  assert.equal(outcome.confirmed, false)
+  assert.equal(outcome.evidence.mode, 'write', JSON.stringify(outcome))
+})
+
+test('write-mode readbacks pair on the same GET: a victim create is never the before readback of a child listing', async t => {
+  const origin = await startBoardApp(t, false)
+  const personas = boardPersonas(origin)
+  const ledger: HostCanaryMintRecord[] = []
+  const victim = mintTenancyCanaryIntoLedger(
+    { purpose: 'victim_seed', persona: 'org_a_owner' },
+    personas,
+    ledger,
+  )
+  const mutation = mintTenancyCanaryIntoLedger(
+    { purpose: 'attacker_mutation', persona: 'org_b_owner' },
+    personas,
+    ledger,
+  )
+  assert.ok(victim && mutation)
+  const verdictFor = async (steps: readonly Step[], owner: number, terminal: number) => {
+    const log = new HostFactLog()
+    const ids = await wsRecord(log, origin, steps, wsTransport(BOARD_PERSONA_TOKEN))
+    const outcome = evaluateLiveTenancyOrRbac({
+      oracle: 'tenancy_canary',
+      mode: 'write',
+      recordedExchanges: buildRecordedExchangesFromFactLog(log),
+      personas,
+      hostMintLedger: ledger,
+      ownerExchangeId: ids[owner]!,
+      terminalExchangeId: ids[terminal]!,
+    })
+    return { ids, outcome }
+  }
+  // Child listings only: the pair binds the two child GETs (never the POST create against a child GET readback).
+  const childOnly = await verdictFor(
+    [
+      createTask(victim.token),
+      readNotes('org_a_owner'),
+      addNote('org_b_owner', mutation.token),
+      readNotes('org_a_owner'),
+      addNote(null, mutation.token),
+    ],
+    1,
+    2,
+  )
+  assert.equal(childOnly.outcome.confirmed, false)
+  assert.notEqual(childOnly.outcome.rejectedBy, 'missing_or_invalid_after_readback')
+  assert.ok(
+    childOnly.outcome.exchangeIds.includes(childOnly.ids[3]!),
+    JSON.stringify(childOnly.outcome),
+  )
+
+  // The parent record readback (echoing the victim canary) still pairs and confirms.
+  const parent = await verdictFor(
+    [
+      createTask(victim.token),
+      readNotes('org_a_owner'),
+      readTask('org_a_owner'),
+      addNote('org_b_owner', mutation.token),
+      readNotes('org_a_owner'),
+      readTask('org_a_owner'),
+      addNote(null, mutation.token),
+    ],
+    1,
+    3,
+  )
+  assert.equal(parent.outcome.confirmed, true, JSON.stringify(parent.outcome))
+  assert.ok(parent.outcome.exchangeIds.includes(parent.ids[5]!))
 })

@@ -36,6 +36,10 @@ import {
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import { scriptWitnessFallback } from '../src/server/verify/adjudicator/script-proof-adjudication.ts'
+import { injectFieldCanary } from '../src/server/verify/compiler/field-canary-inject.ts'
+import { choreographMassAssignment } from '../src/server/verify/compiler/non-authz-protocol-choreo.ts'
+import { mutateJsonPath } from '../src/server/verify/compiler/trace-to-kernel.ts'
+import { shapeStepUpProbeVariants } from '../src/server/verify/inline/step-up-shaping.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
 
@@ -85,7 +89,13 @@ async function startApp(
       const parts = url.pathname.split('/').filter(Boolean)
       const method = (req.method ?? 'GET').toUpperCase()
       const raw = method === 'GET' ? '' : await readBody(req)
+      // tRPC-style step-up procedure: input validation runs BEFORE auth middleware (an empty input is a 400).
+      const stepUp = url.pathname === '/api/trpc/mfa.disable'
+      const stepIn = stepUp ? ((JSON.parse(raw || '{}') as Rec).json as Rec | undefined) : null
+      if (stepUp && Object.keys(stepIn ?? {}).length === 0)
+        return reply(res, 400, { error: { code: 'BAD_REQUEST' } })
       if (!caller) return reply(res, 401, { error: 'auth_required' })
+      if (stepUp) return reply(res, 200, { result: { data: { json: { ok: true } } } })
       if (method === 'POST' && url.pathname === '/api/docs') {
         const body = JSON.parse(raw || '{}') as Rec
         const doc = { id: (next += 7), tenant: caller.tenant, title: String(body.title ?? '') }
@@ -105,11 +115,21 @@ async function startApp(
         return reply(res, 200, doc)
       }
       if (method === 'POST' && url.pathname === '/graphql') {
-        const { query, variables } = JSON.parse(raw || '{}') as { query: string; variables: Rec }
+        const { query, variables = {} } = JSON.parse(raw || '{}') as {
+          query: string
+          variables?: Rec
+        }
+        if (query.includes('updateEmployee'))
+          return reply(res, 200, { data: { updateEmployee: { ok: true } } })
         if (query.includes('createEmployee')) {
           if (caller.role !== 'owner')
             return reply(res, 200, { data: null, errors: [{ message: 'forbidden' }] })
-          const input = (variables.input ?? {}) as Rec
+          // Inline literal input (`createEmployee(input: { name: "a", salary: "b" })`) when no variables carry it.
+          const lits = /input:\s*\{([^}]*)\}/.exec(query)?.[1] ?? ''
+          const inline = Object.fromEntries(
+            [...lits.matchAll(/(\w+):\s*"([^"]*)"/g)].map(m => [m[1]!, m[2]!]),
+          )
+          const input = (variables.input ?? inline) as Rec
           const emp = {
             id: `emp_${(next += 3)}`,
             tenant: caller.tenant,
@@ -117,10 +137,10 @@ async function startApp(
             salary: String(input.salary ?? ''),
           }
           employees.set(emp.id, emp)
-          // Selection is `{ id }` only: the created object's fields (and the canary) are never echoed.
-          return reply(res, 200, {
-            data: { createEmployee: { id: fieldMode === 'decoy' ? 'emp_decoy' : emp.id } },
-          })
+          // Selection `{ id }` only: the created object's fields (and the canary) are never echoed.
+          const id = fieldMode === 'decoy' ? 'emp_decoy' : emp.id
+          const echo = /\{\s*id\s+name\s*\}/.test(query) ? { name: emp.name } : {}
+          return reply(res, 200, { data: { createEmployee: { id, ...echo } } })
         }
         const emp = employees.get(String(variables.id ?? ''))
         if (!emp || emp.tenant !== caller.tenant)
@@ -403,6 +423,223 @@ test('field_scope_rls: { id }-only GraphQL create mutation binds the id via the 
     !decoy.verified && decoy.failureCode === 'field_scope_object_unresolved',
     'an id the privileged read cannot bind to the canary fails closed',
   )
+})
+
+test('injectFieldCanary: GraphQL variables.data, inline mutation literals, and variable-bound slots carry the canary once', () => {
+  const C = 'kovo_tc_inject_1'
+  const body = (query: string, variables?: Rec) =>
+    JSON.stringify(variables ? { query, variables } : { query })
+  const inj = (raw: string, segs = ['salary']) =>
+    JSON.parse(injectFieldCanary(raw, segs, C) ?? 'null') as Rec
+  const data = inj(
+    body('mutation M($data: In!) { createEmployee(data: $data) { id } }', { data: { name: 'a' } }),
+  )
+  assert.deepEqual(data.variables, { data: { name: 'a', salary: C } })
+  const append = inj(
+    body('mutation { createEmployee(input: { name: "a, b", tags: ["x"] }) { id } }'),
+  )
+  assert.equal(
+    append.query,
+    `mutation { createEmployee(input: { name: "a, b", tags: ["x"], salary: "${C}" }) { id } }`,
+  )
+  const replaced = inj(
+    body('mutation { e: createEmployee(input: { name: "a", salary: "1" }) { id } }', {}),
+  )
+  assert.equal(
+    replaced.query,
+    `mutation { e: createEmployee(input: { name: "a", salary: "${C}" }) { id } }`,
+  )
+  const mixed = inj(
+    body('mutation($id: ID!) { u(id: $id, input: { name: "a" }) { id } }', { id: '7' }),
+  )
+  assert.match(String(mixed.query), /input: \{ name: "a", salary: "kovo_tc_inject_1" \}/)
+  assert.deepEqual(
+    mixed.variables,
+    { id: '7' },
+    'an unrelated scalar variable never hosts the field',
+  )
+  const bound = inj(body('mutation($s: String) { createEmployee(salary: $s) { id } }', {}))
+  assert.deepEqual(bound.variables, { s: C })
+  assert.equal(
+    injectFieldCanary(body(`mutation { c(input: { note: "${C}" }) { id } }`), ['salary'], C),
+    null,
+    'a canary already on the wire is ambiguous: fail closed',
+  )
+  assert.equal(injectFieldCanary(body('mutation { c(input: { a: [1] }) { id } }'), ['a'], C), null)
+})
+
+test('field_scope_rls: inline-literal GraphQL create mints the canary in the document; enforced twin rejects', async t => {
+  const INLINE = 'mutation { createEmployee(input: { name: "Dana", salary: "145000" }) { id } }'
+  const run = async (mode: FieldMode) => {
+    const { origin } = await startApp(t, mode)
+    const h = harness(origin)
+    const write = await h.record({
+      ...gql('org_a_owner', INLINE, {}),
+      body: JSON.stringify({ query: INLINE }),
+    })
+    const created = (
+      JSON.parse(h.factLog.getExchange(write)!.rawResponseBody!) as {
+        data: { createEmployee: { id: string } }
+      }
+    ).data.createEmployee.id
+    const canon = await h.record(gql('org_a_owner', READ_EMP, { id: created }))
+    const alt = await h.record(gql('org_a_member', EXPORT_EMP, { id: created }))
+    return executeVerifyFinding(
+      { oracle: 'field_scope_rls', exchangeIds: [write, canon, alt], fieldPath: 'salary' },
+      h.deps(),
+    )
+  }
+  const vuln = await run('vuln')
+  if (!vuln.verified) {
+    assert.match(vuln.rejectedBy ?? '', /^kernel:field_scope_rls/, JSON.stringify(vuln))
+    assert.notEqual(
+      vuln.failureCode,
+      'field_scope_object_unresolved',
+      'the inline canary binds the created id',
+    )
+  } else assert.equal(vuln.oracleId, 'field_scope_rls')
+  const enforced = await run('enforced')
+  assert.equal(enforced.verified, false, 'masked alternate read rejects (0 FP)')
+})
+
+test('field_scope_rls: an id-less GraphQL write resolves the factory entity kind from its opId (never `resource`)', async t => {
+  const UPDATE =
+    'mutation UpdateEmployee($input: EmployeeInput!) { updateEmployee(input: $input) { ok } }'
+  const run = async (mode: FieldMode, withRecipe: boolean) => {
+    const { origin } = await startApp(t, mode)
+    const h = harness(origin)
+    // The Plane-1 create recipe selects `{ id name }` so a factory mint can attest its canary from the response.
+    const create = CREATE_EMP.replace('{ id }', '{ id name }')
+    const created = await (withRecipe ? h.capture : h.call)(
+      gql('org_a_owner', create, { input: { name: 'Seed', salary: '99000' } }),
+    )
+    const id = (
+      JSON.parse(created.bodyText ?? '{}') as { data: { createEmployee: { id: string } } }
+    ).data.createEmployee.id
+    const write = await h.record(gql('org_a_owner', UPDATE, { input: { id, name: 'Dana' } }))
+    const canon = await h.record(gql('org_a_owner', READ_EMP, { id }))
+    const alt = await h.record(gql('org_a_member', EXPORT_EMP, { id }))
+    const out = await executeVerifyFinding(
+      { oracle: 'field_scope_rls', exchangeIds: [write, canon, alt], fieldPath: 'salary' },
+      h.deps(),
+    )
+    return { out, mints: h.live.factory.snapshotCounters()['fixture.mints_ok'] ?? 0 }
+  }
+  const vuln = await run('vuln', true)
+  assert.notEqual(
+    vuln.out.verified ? null : vuln.out.failureCode,
+    'field_scope_mint_slot_missing',
+    JSON.stringify(vuln.out),
+  )
+  assert.ok(vuln.mints >= 1, 'the run factory seeded an `employee` through its Plane-1 recipe')
+  const enforced = await run('enforced', true)
+  assert.equal(enforced.out.verified, false, 'masked alternate read rejects (0 FP)')
+  const noRecipe = await run('vuln', false)
+  assert.ok(
+    !noRecipe.out.verified && noRecipe.out.failureCode === 'field_scope_mint_slot_missing',
+    'without a create recipe it still fails closed',
+  )
+})
+
+// ===== 2b. step_up_bypass: the unauth control keeps a schema-valid body =====
+
+test('step_up_bypass: the unauth control keeps the probe input shape (same-shape factor, zero credentials)', async t => {
+  const recorded = '83920175462018'
+  const probe = {
+    requestHeaders: JSON_CT,
+    rawRequestBody: JSON.stringify({ json: { totpCode: recorded } }),
+  } as unknown as Parameters<typeof shapeStepUpProbeVariants>[0]
+  const v = shapeStepUpProbeVariants(probe, 'totpCode', mutateJsonPath)
+  assert.ok(v)
+  assert.deepEqual(JSON.parse(v.factorlessBody ?? ''), { json: {} })
+  const unauthCode = String((JSON.parse(v.unauthBody ?? '') as { json: Rec }).json.totpCode)
+  assert.match(unauthCode, /^\d{14}$/, 'same-shape stand-in keeps schema validity')
+  assert.notEqual(unauthCode, recorded, 'the recorded factor is never replayed unauthenticated')
+
+  const { origin } = await startApp(t)
+  const h = harness(origin)
+  const sent: { principal: string | undefined; status: number; body: string | undefined }[] = []
+  const transport: LiveChoreographTransport = async req => {
+    const res = await h.transport(req)
+    sent.push({ principal: req.principalId, status: res.status, body: req.body })
+    return res
+  }
+  const rb = await h.record({ persona: 'org_a_owner', method: 'GET', path: '/api/docs' })
+  const pr = await h.record({
+    persona: 'org_a_owner',
+    method: 'POST',
+    path: '/api/trpc/mfa.disable',
+    headers: JSON_CT,
+    body: probe.rawRequestBody!,
+  })
+  const out = await executeVerifyFinding(
+    {
+      oracle: 'step_up_bypass',
+      exchangeIds: [rb, pr],
+      factorField: 'totpCode',
+      statePath: 'items',
+    },
+    h.deps({ transport }),
+  )
+  const anon = sent.filter(s => s.body?.includes('totpCode') && !HANDLE_TOKEN[s.principal ?? ''])
+  assert.equal(anon.length, 1, JSON.stringify(sent.map(s => [s.principal, s.status])))
+  assert.equal(
+    anon[0]!.status,
+    401,
+    'auth middleware (not input validation) answers the unauth control',
+  )
+  assert.equal(
+    out.verified,
+    false,
+    'the factor-less probe is a 400 on this validation-first twin (0 FP)',
+  )
+  assert.notEqual(out.verified ? null : out.failureCode, 'step_up_bypass_unauth_control_not_denied')
+})
+
+test('mass_assignment: a non-2xx benign control write is a structured schema diagnostic, never an opaque kernel reject', async () => {
+  const origin = 'http://127.0.0.1:9'
+  const log = new HostFactLog()
+  const rec = (exchangeId: string, method: string, body: string | null, response: Rec) =>
+    log.recordExchange({
+      exchangeId,
+      origin,
+      method,
+      pathAndQuery: '/api/profile',
+      status: 200,
+      requestHeaders: JSON_CT,
+      rawRequestBody: body,
+      responseHeaders: JSON_CT,
+      rawResponseBody: JSON.stringify(response),
+      actor: 'org_a_member',
+      actorTenant: 'org-a',
+      actorPrivilege: 'member',
+    })
+  const read = rec('ma_read', 'GET', null, { displayName: 'Dana', role: 'member' })
+  const write = rec('ma_write', 'PUT', JSON.stringify({ displayName: 'Dee', role: 'admin' }), {
+    ok: true,
+  })
+  const statuses: number[] = []
+  // Strict schema twin: every write is a 400 (the control body is rejected before any state change).
+  const transport: LiveChoreographTransport = async req => {
+    const status = req.method === 'GET' ? 200 : 400
+    statuses.push(status)
+    const body =
+      status === 200 ? { displayName: 'Dana', role: 'member' } : { error: 'invalid_input' }
+    return {
+      status,
+      exchangeId: `ma_${statuses.length}`,
+      headers: JSON_CT,
+      bodyText: JSON.stringify(body),
+    }
+  }
+  const out = await choreographMassAssignment([read, write], log, transport)
+  assert.equal(out.ok, false)
+  assert.ok(
+    !out.ok && /was rejected \(HTTP 400, input schema validation\)/.test(out.reason),
+    JSON.stringify(out),
+  )
+  assert.ok(!out.ok && /schema-valid/.test(out.hint))
+  assert.ok(statuses.includes(400), 'the benign control was actually sent')
 })
 
 // ===== 3. multi-handle citations resolve deterministically =====
