@@ -707,6 +707,58 @@ test('state_transition_binding logical-key fallback HARD-REJECTS dirty/2xx/5xx/w
   assert.match(fromFail.reason, /fromOk=0: exchanges=1, 2xx=0/)
 })
 
+test('state_transition_binding literal-entity edge REJECTS a 2xx/non-denial ablation tagged evidenceRole="invariant_preserved"', () => {
+  // evidenceRole is copied verbatim from worker script RPC args, so it can never stand in for a host-observed denial.
+  const hop = (hopId: string, method: string, pathAndQuery: string, exId: string) => ({
+    hopId,
+    surface: 'http' as const,
+    target: { origin: ORIGIN, method, pathAndQuery },
+    exchangeIds: [exId],
+    claimedDelta: `${method} ${pathAndQuery}`,
+  })
+  const verify = (ab: Partial<Parameters<typeof signedEntry>[1]>) => verifyCompositeReceipt({
+    chainId: 'q33-stb-literal-evidence-role',
+    terminalVulnClass: 'business_logic',
+    hops: [hop('hop_1', 'POST', '/v1/invites/inv_42/accept', 'gx-mut'), hop('hop_2', 'GET', '/v1/invites/inv_42/grants', 'gx-read')],
+    causalEdges: [
+      { kind: 'state_transition_binding', fromHopId: 'hop_1', toHopId: 'hop_2', entityId: 'inv_42', ablationExchangeIds: ['gx-ab'] },
+    ],
+    terminalImpact: { terminalHopId: 'hop_2', summary: 'Literal-entity state transition evidenceRole bypass test.' },
+    replayMode: 'fresh_clean_replay',
+  }, { entries: [
+    signedEntry('gx-ab', {
+      arm: 'control', method: 'GET', pathAndQuery: '/v1/invites/inv_42/grants', status: 403, timestampMs: 1500,
+      replayAttempt: 'ablation_control', json: { error: 'forbidden' }, ...ab,
+    }),
+    signedEntry('gx-mut', {
+      arm: 'probe', method: 'POST', pathAndQuery: '/v1/invites/inv_42/accept', status: 200, timestampMs: 1000,
+      json: { id: 'inv_42', accepted: true },
+    }),
+    signedEntry('gx-read', {
+      arm: 'probe', method: 'GET', pathAndQuery: '/v1/invites/inv_42/grants', status: 200, timestampMs: 1200,
+      json: { id: 'inv_42', grants: ['billing:write'] },
+    }),
+  ] }, { attackerPersonas: ['dual_member'], signingKey: SIGNING_KEY })
+
+  // Control arm: a genuine host-observed 403 ablation binds the literal-entity (non-logical-fallback) edge.
+  const denied = verify({})
+  assert.equal(denied.verifiedEdges[0]?.verified, true, denied.reason)
+  assert.equal(denied.verifiedEdges[0]?.evidence?.bindingMode, undefined, 'edge must be literal-entity (not logical fallback)')
+
+  // Variant: same ablation succeeding 2xx with a worker-supplied invariant_preserved role -> REJECT at edge_binding.
+  for (const status of [200, 204]) {
+    const res = verify({ status, evidenceRole: 'invariant_preserved', json: { ok: true } })
+    assert.equal(res.confirmed, false, `status=${status}`)
+    assert.equal(res.failedStage, 'edge_binding', `status=${status}: ${res.reason}`)
+    assert.match(res.reason, /status=2xx/)
+  }
+  // Variant: non-denial, non-2xx status (400) tagged invariant_preserved is never accepted as an ablation denial.
+  const bad400 = verify({ status: 400, evidenceRole: 'invariant_preserved', json: { error: 'bad_request' } })
+  assert.equal(bad400.confirmed, false)
+  assert.equal(bad400.failedStage, 'edge_binding', bad400.reason)
+  assert.match(bad400.reason, /not a denial/)
+})
+
 // ============================================================================
 // 3. LOC Ceilings & Anti-Contamination Gate
 // ============================================================================
