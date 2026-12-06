@@ -61,10 +61,14 @@ export function isAuthzFinding(f) {
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 /** Accept only short identifier-shaped codes (oracle ids, stages, enum reasons); anything else becomes null. */
 export function codeOrNull(raw) {
   if (typeof raw !== 'string') return null
   const t = raw.trim()
+  // Canonical UUIDs (run ids) may start with a digit; no segment reaches the 16-hex digest threshold.
+  if (UUID_RE.test(t)) return t
   if (!/^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/.test(t) || /[0-9a-f]{16,}/i.test(t)) return null
   return t
 }
@@ -153,6 +157,9 @@ const EVENT_KINDS = Object.freeze({
   sinkCompiler: 'session.sink_compiler.hypotheses_bound',
   hypothesisUnits: 'swarm.hypothesis_units.scheduled',
   runAborted: 'swarm.run_aborted',
+  unitsDropped: 'swarm.units_dropped',
+  runTerminated: 'swarm.run_terminated',
+  stallCircuitOpen: 'swarm.stall_circuit_open',
   premisesAttested: 'swarm.verify_finding.host_premises_attested',
   kernelEvaluations: 'swarm.verify_finding.kernel_evaluations',
   leadEvaluated: 'v9.lead.evaluated',
@@ -169,6 +176,31 @@ function lastEvent(db, runId, kind, keys) {
       kind,
     ) ?? null
   )
+}
+
+/**
+ * Every swarm event that carries `dropAccounting()` (`unitsDropped` + `pendingDropped`). One stop can emit
+ * several (e.g. `swarm.run_terminated` then `swarm.units_dropped`) with the same snapshot, so the largest
+ * snapshot wins instead of summing duplicates.
+ */
+const DROP_EVENT_KINDS = Object.freeze([
+  EVENT_KINDS.runAborted,
+  EVENT_KINDS.unitsDropped,
+  EVENT_KINDS.runTerminated,
+  EVENT_KINDS.stallCircuitOpen,
+])
+
+function dropAccounting(db, runId) {
+  const marks = DROP_EVENT_KINDS.map(() => '?').join(', ')
+  const r = db.get(
+    `SELECT count(*) AS n,
+            max(coalesce(json_extract(detail, '$.unitsDropped'), 0)
+              + coalesce(json_extract(detail, '$.pendingDropped'), 0)) AS dropped
+       FROM events WHERE run_id = ? AND kind IN (${marks})`,
+    runId,
+    ...DROP_EVENT_KINDS,
+  )
+  return { stopped: numOr(r?.n) > 0, dropped: Math.max(0, numOr(r?.dropped)) }
 }
 
 function countEvents(db, runId, kind) {
@@ -448,7 +480,7 @@ function summarizeRun(db, runId, app, dataDir) {
     }
   }
 
-  const aborted = ev(EVENT_KINDS.runAborted, ['unitsDropped', 'pendingDropped'])
+  const drops = hasEvents ? dropAccounting(db, runId) : { stopped: false, dropped: 0 }
   const runRow = db.get('SELECT status, phase FROM runs WHERE id = ?', runId)
   const findings = confirmedFindings(db, runId, confirmedVerifies, schemaGaps)
 
@@ -473,8 +505,8 @@ function summarizeRun(db, runId, app, dataDir) {
     kernelSnapshots,
     hostPremisesAttested,
     topRejectedAttempts,
-    runAborted: Boolean(aborted),
-    unitsDropped: aborted ? numOr(aborted.unitsDropped) + numOr(aborted.pendingDropped) : 0,
+    runAborted: drops.stopped,
+    unitsDropped: drops.dropped,
     schemaGaps,
   }
   summary.redFlags = redFlags(summary)

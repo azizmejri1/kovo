@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, describe, it } from 'node:test'
 
@@ -335,7 +335,49 @@ describe('wave-forensics-summary', () => {
     }
   })
 
+  it('counts drops from every drop-emitting swarm event and keeps digit-leading UUID run ids', () => {
+    const runId = '8f3c2a1e-4b5d-4c6e-9f70-123456789abc'
+    const dataDir = join(mkdtempSync(join(tmpdir(), 'wave-forensics-uuid-')), 'data')
+    after(() => rmSync(dirname(dataDir), { recursive: true, force: true }))
+    mkdirSync(dataDir, { recursive: true })
+    const dbPath = join(dataDir, 'kovo.sqlite')
+    const db = new DatabaseSync(dbPath)
+    db.exec(STORE_DDL)
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?)').run(runId, 'failed', 'hunt', 1)
+    const event = (kind: string, detail: Record<string, unknown>) =>
+      db
+        .prepare('INSERT INTO events (run_id, kind, message, detail) VALUES (?, ?, ?, ?)')
+        .run(runId, kind, '', JSON.stringify(detail))
+    // One termination emits run_terminated + units_dropped with the same snapshot: never double-counted.
+    event('swarm.run_terminated', { workerId: 'w', unitsDropped: 3, pendingDropped: 2 })
+    event('swarm.units_dropped', { unitsDropped: 3, pendingDropped: 2 })
+    db.close()
+    const [s] = wf.summarizeDb(dbPath)
+    assert.equal(s.runId, runId)
+    assert.equal(s.runAborted, true)
+    assert.equal(s.unitsDropped, 5)
+    assert.ok(s.redFlags.includes('RUN_ABORTED_UNITS_DROPPED'))
+
+    const db2 = new DatabaseSync(dbPath)
+    db2.exec('DELETE FROM events')
+    db2
+      .prepare('INSERT INTO events (run_id, kind, message, detail) VALUES (?, ?, ?, ?)')
+      .run(
+        runId,
+        'swarm.stall_circuit_open',
+        '',
+        JSON.stringify({ unitsDropped: 7, pendingDropped: 0 }),
+      )
+    db2.close()
+    assert.equal(wf.summarizeDb(dbPath)[0].unitsDropped, 7)
+  })
+
   it('code-shape filter refuses URLs, paths, free text and hex digests', () => {
+    assert.equal(
+      wf.codeOrNull('8f3c2a1e-4b5d-4c6e-9f70-123456789abc'),
+      '8f3c2a1e-4b5d-4c6e-9f70-123456789abc',
+    )
+    assert.equal(wf.codeOrNull('8f3c2a1e4b5d4c6e9f70123456789abc'), null)
     assert.equal(wf.codeOrNull('oracle_failed'), 'oracle_failed')
     assert.equal(wf.codeOrNull('https://x.test/a'), null)
     assert.equal(wf.codeOrNull('/etc/passwd'), null)

@@ -68,6 +68,14 @@ function fixtureCassette(name: string): string {
   return file
 }
 
+/** A warm-farm checkout (`<dir>/scripts/warm-oss-farm.sh`); replay and live both need it. */
+function fixtureFoundry(): string {
+  const foundry = join(scratch, 'foundry')
+  mkdirSync(join(foundry, 'scripts'), { recursive: true })
+  writeFileSync(join(foundry, 'scripts', 'warm-oss-farm.sh'), '#!/usr/bin/env bash\n')
+  return foundry
+}
+
 function fixtureRunsDir(app: string): string {
   const dir = join(scratch, 'runs')
   mkdirSync(join(dir, app, 'cassettes'), { recursive: true })
@@ -417,7 +425,18 @@ describe('rolling-app-probe execution (injected exec)', () => {
       return ok()
     }
     const r = await run(
-      ['--app', 'twenty', '--mode', 'cassette', '--cassette', cassette, '--out-dir', outDir],
+      [
+        '--app',
+        'twenty',
+        '--mode',
+        'cassette',
+        '--cassette',
+        cassette,
+        '--foundry-dir',
+        fixtureFoundry(),
+        '--out-dir',
+        outDir,
+      ],
       { exec },
     )
     assert.equal(r.code, 0, r.err)
@@ -453,6 +472,8 @@ describe('rolling-app-probe execution (injected exec)', () => {
         'cassette',
         '--runs-dir',
         runsDir,
+        '--foundry-dir',
+        fixtureFoundry(),
         '--out-dir',
         outDir,
         '--json',
@@ -570,6 +591,66 @@ describe('rolling-app-probe execution (injected exec)', () => {
     const report = json(r.out)
     assert.equal(report.forensics.ran, true)
     assert.deepEqual(report.forensics.summary, { cliff: 'S4' })
+  })
+
+  it('cassette mode runs wave-forensics-summary on <out>/replay (where replay copies kovo.sqlite)', async () => {
+    const outDir = join(scratch, 'exec-cassette-forensics')
+    const runsDir = fixtureRunsDir('twenty')
+    let forensicsRunsDir: string | null = null
+    const exec: Exec = async (_cmd, args) => {
+      if (args[0] === 'scripts/wave-forensics-summary.mjs') {
+        forensicsRunsDir = args[args.indexOf('--runs-dir') + 1]
+        return ok(JSON.stringify({ runs: [] }))
+      }
+      if (args.includes('replay'))
+        writeFileSync(
+          args[args.indexOf('--out') + 1],
+          JSON.stringify({
+            verdict: 'PASS',
+            targets: [{ target: 'twenty', kind: 'vuln', status: 'flat' }],
+          }),
+        )
+      return ok()
+    }
+    const argv = ['--app', 'twenty', '--mode', 'cassette', '--runs-dir', runsDir]
+    const r = await run(
+      [...argv, '--foundry-dir', fixtureFoundry(), '--out-dir', outDir, '--json'],
+      { exec, exists: () => true },
+    )
+    assert.equal(r.code, 0, r.err)
+    assert.equal(forensicsRunsDir, join(outDir, 'replay'))
+    assert.equal(json(r.out).forensics.ran, true)
+  })
+
+  it('cassette mode: a missing warm-farm script is infra (exit 3) before any step runs', async () => {
+    const r = await run([
+      '--app',
+      'twenty',
+      '--mode',
+      'cassette',
+      '--runs-dir',
+      fixtureRunsDir('twenty'),
+      '--foundry-dir',
+      join(scratch, 'no-such-foundry'),
+      '--out-dir',
+      join(scratch, 'exec-cassette-no-farm'),
+    ])
+    assert.equal(r.code, 3)
+    assert.ok(/warm_farm_script_missing/.test(r.err), r.err)
+  })
+
+  it('resolveFoundry pins --foundry-dir for a non-env hit even when $KOVO_WARM_FARM_SCRIPT is stale', () => {
+    const env = { KOVO_WARM_FARM_SCRIPT: join(scratch, 'stale', 'warm-oss-farm.sh') }
+    const sibling = join(homedir(), 'guardian-lab', 'foundry', 'scripts', 'warm-oss-farm.sh')
+    const r = probe.resolveFoundry({}, env, (p: string) => p === sibling)
+    assert.equal(r.found, true)
+    assert.equal(r.foundryDir, dirname(dirname(r.script)))
+    const viaEnv = probe.resolveFoundry(
+      {},
+      { KOVO_WARM_FARM_SCRIPT: fixtureFoundry() + '/scripts/warm-oss-farm.sh' },
+    )
+    assert.equal(viaEnv.found, true)
+    assert.equal(viaEnv.foundryDir, null)
   })
 
   it('remote lane relays the remote JSON report; an unreachable host exits 3', async () => {

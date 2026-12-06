@@ -65,6 +65,7 @@ import {
   transactPlacement,
 } from './lib/pool-leases.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { resolveRemoteRepoDir } from './lib/pool-remote-repo-dir.mjs'
 
 export const USAGE_EXIT_CODE = 2
 export const WAIT_EXIT_CODE = 3
@@ -939,7 +940,10 @@ export async function runRemoteGate({
   if (typeof host !== 'string' || !NODE_NAME_RE.test(host)) {
     throw new PoolConfigError(`invalid remote host ${JSON.stringify(host)}`)
   }
-  const targetRepoDir = validateRemoteRepoDir(remoteRepoDir ?? env.KOVO_REMOTE_REPO_DIR ?? DEFAULT_REMOTE_REPO_DIR)
+  const loadPool = deps.loadPool ?? loadPoolConfig
+  const targetRepoDir = validateRemoteRepoDir(
+    resolveRemoteRepoDir({ host, remoteRepoDir, env, loadPool, defaultDir: DEFAULT_REMOTE_REPO_DIR }),
+  )
   if (branch) validateBranchName(branch)
   if (baseSha) validateSha(baseSha, 'baseSha')
 
@@ -1096,7 +1100,10 @@ export async function runRemoteJob({
   if (typeof cmd !== 'string' || !cmd.trim()) {
     throw new PoolConfigError('remote-exec requires a non-empty --cmd')
   }
-  const targetRepoDir = validateRemoteRepoDir(remoteRepoDir ?? env.KOVO_REMOTE_REPO_DIR ?? DEFAULT_REMOTE_REPO_DIR)
+  const loadPool = deps.loadPool ?? loadPoolConfig
+  const targetRepoDir = validateRemoteRepoDir(
+    resolveRemoteRepoDir({ host, remoteRepoDir, env, loadPool, defaultDir: DEFAULT_REMOTE_REPO_DIR }),
+  )
   const destBranch = branch
     ? validateBranchName(branch)
     : validateBranchName(`kovo-remote/${String(jobName).replace(/[^A-Za-z0-9._-]/g, '_') || 'job'}`)

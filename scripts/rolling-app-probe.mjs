@@ -259,8 +259,11 @@ export function resolveFoundry(opts, env, exists = existsSync) {
         join(d, FARM_SCRIPT_REL),
       )
   const script = shared.script ?? extra.find(c => exists(c)) ?? null
-  const foundryDir =
-    script && !env.KOVO_WARM_FARM_SCRIPT ? dirname(dirname(script)) : (opts.foundryDir ?? null)
+  // Replay re-resolves via `resolveFarmScript`: omit `--foundry-dir` only when it would pick the same
+  // `$KOVO_WARM_FARM_SCRIPT` hit; any other hit (incl. a lab sibling) is pinned so both lanes agree.
+  const viaEnv =
+    !opts.foundryDir && Boolean(env.KOVO_WARM_FARM_SCRIPT) && script === shared.candidates[0]
+  const foundryDir = opts.foundryDir ?? (script && !viaEnv ? dirname(dirname(script)) : null)
   return { script: script ?? shared.candidates[0], found: script !== null, foundryDir }
 }
 
@@ -343,6 +346,7 @@ export function planProbe(opts, deps = {}) {
         join(outDir, 'replay-delta.json'),
       ],
       timeoutMs: REPLAY_TIMEOUT_MS,
+      farmScriptFound: farm.found,
     })
   } else {
     const durationMin = Math.ceil(opts.wallClockSec / 60)
@@ -375,7 +379,14 @@ export function planProbe(opts, deps = {}) {
   const forensics = {
     script: FORENSICS_SCRIPT_REL,
     found: forensicsFound,
-    argv: ['node', FORENSICS_SCRIPT_REL, '--runs-dir', outDir, ...(opts.json ? ['--json'] : [])],
+    // Cassette replay copies each `kovo.sqlite` to `<out>/replay/<app>/`, one level below `<out>`.
+    argv: [
+      'node',
+      FORENSICS_SCRIPT_REL,
+      '--runs-dir',
+      opts.mode === 'cassette' ? join(outDir, 'replay') : outDir,
+      ...(opts.json ? ['--json'] : []),
+    ],
     fallback:
       opts.mode === 'cassette'
         ? join(outDir, 'replay-delta.json')
@@ -590,8 +601,8 @@ export async function runProbe(opts, deps = {}) {
     return EXIT.PASS
   }
   if (opts.host) return runRemote(plan, opts, exec, env, write)
-  const scan = plan.steps.find(s => s.id === 'scan')
-  if (scan && !scan.farmScriptFound)
+  // Both lanes need the warm-farm script (live scans with it; replay re-runs it): missing is infra (3).
+  if (plan.steps.some(s => s.farmScriptFound === false))
     throw new InfraError(
       'warm_farm_script_missing: pass --foundry-dir <dir> containing scripts/warm-oss-farm.sh',
     )
