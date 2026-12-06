@@ -23,6 +23,7 @@ import type {
 import type { Run, Store } from '../store.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
+import { hostOobCollectorFromBroker } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import {
   mintTenancyCanaryIntoLedger,
   seedHostMintLedgerFromGrant,
@@ -390,6 +391,8 @@ export function buildV9LiveSeam(
         return { exchangeId: res.exchangeId, status: res.status, headers: res.headers ?? {}, bodyText: res.bodyText ?? '' }
       },
       sink: findingSink, secrets, hostRolePremises: [...hostRolePremises],
+      // Mode A/B ssrf / xxe / blind_oob: the run's canary broker is the host OOB collector (receipts + run binding).
+      oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
     }), host.signal))

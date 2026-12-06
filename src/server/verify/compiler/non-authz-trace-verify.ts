@@ -58,6 +58,10 @@ import {
   type ChoreoOutcome,
 } from './non-authz-protocol-choreo.ts'
 import {
+  assembleOobCustodyFromTrace,
+  type HostOobCollectorCustody,
+} from './oob-custody-trace-assembly.ts'
+import {
   decodeResponseJson,
   extractProtocolInputScope,
   protocolArmOf,
@@ -145,6 +149,8 @@ export interface VerifyNonAuthzInput {
   readonly transport?: LiveChoreographTransport
   /** Low-privilege authenticated personas (lowest first) an anonymous cited authority-twin write is re-issued under. */
   readonly writerPersonas?: readonly WriterPersona[]
+  /** Live host OOB collector custody (`hostOobCollectorFromBroker`) for Mode A/B `oob_custody` settlement. */
+  readonly oobCollector?: HostOobCollectorCustody
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -323,31 +329,8 @@ export function buildNonAuthzCustodyFromFactLog(
       }))
       return { family: 'timing_dose', input: { mechanism, trials } }
     }
-    case 'oob_custody': {
-      const started = last?.startedAt ?? last?.timestampMs ?? Number.NaN
-      return {
-        family: 'oob_custody',
-        input: {
-          vulnClass: oracle,
-          runId,
-          hmacKey: '',
-          probe: {
-            exchangeId: last?.exchangeId ?? '',
-            carrierRole: 'live',
-            origin: last?.origin ?? '',
-            method: last?.method ?? 'GET',
-            pathTemplate: pathOnly(last?.pathAndQuery ?? '/'),
-            carrierSlot: 'inject',
-            token: '',
-            startedAtMs: started,
-            endedAtMs: started + (last?.durationMs ?? 0),
-            observedUntilMs: started + (last?.durationMs ?? 0),
-            oobHits: [],
-          },
-          inertControl: null,
-        },
-      }
-    }
+    case 'oob_custody':
+      return assembleOobCustodyFromTrace(oracle, facts, undefined, runId).request
     case 'browser_exec': {
       const at = last?.timestampMs ?? Number.NaN
       return {
@@ -725,6 +708,10 @@ export async function verifyNonAuthzFinding(
       if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
       req = choreo.request
       facts = choreo.facts
+    } else if (NON_AUTHZ_ORACLE_FAMILY[input.oracle] === 'oob_custody') {
+      const oob = assembleOobCustodyFromTrace(input.oracle, facts, input.oobCollector, input.runId)
+      req = oob.request
+      facts = oob.facts
     } else {
       // Fewer than 3 arms: arm custody is the gap; the builder withholds the tamper kind so the kernel rejects.
       if (input.oracle === 'jwt_oauth' && facts.length >= 3) {

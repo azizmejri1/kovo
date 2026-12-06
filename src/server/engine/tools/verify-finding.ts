@@ -1,17 +1,16 @@
 /**
- * C17 Phase 2B — THE single unified `verify_finding` verdict tool (AuthZ + all 10 Wave 3 Non-AuthZ oracles).
- * The investigator cites WHAT it observed; the host owns every verification ceremony (canaries, controls, readbacks,
- * fresh entities, AST sibling-guard attestation, non-authz custody dispatch) and the UNTOUCHED confirmation kernel
- * (`src/server/kernel/**`) decides every verdict:
+ * C17 Phase 2B — THE single unified `verify_finding` verdict tool (AuthZ + all 10 Wave 3 Non-AuthZ oracles). The
+ * investigator cites WHAT it observed; the host owns every verification ceremony (canaries, controls, readbacks, fresh
+ * entities, AST sibling-guard attestation, non-authz custody dispatch) and the UNTOUCHED kernel (`src/server/kernel/**`) decides:
  *   - AuthZ (`tenancy_canary`, `intra_tenant_rbac_bfla` — default when `oracle` omitted — plus `tenancy_secondary_fk`,
  *     `flow_canary`, `identity_binding`): 2x isolated `replayTraceWithHostCanaries` -> `settleKernelVerdict`, plus
  *     optional on-demand AST `attestSiblingRolePremise`. Multi-step chains cite ordered `attackerSteps` (+ optional
  *     `seals` jsonPaths, e.g. from the REPL's `ctx.seal`); `allowHeaderNames` forwards attested tenant-context
  *     headers; `entitySlot` pins the victim entity when fresh setup slots compete.
- *   - Non-AuthZ (`ssti`, `cmdi`, `code_eval`, `sqli_boolean`, `sqli_error`, `nosqli`, `ssrf`, `xxe`, `blind_oob`,
- *     `xss_stored`, `xss_reflected`, `xss_dom`, `jwt_oauth`, `csrf`, `race_condition`, `mass_assignment`,
- *     `prototype_pollution`, `blind_time_sqli`, `blind_time_cmdi`): routed through `verifyNonAuthzFinding` ->
- *     `dispatchNonAuthzCustody` (`non-authz-dispatch.ts`) or the host `runScriptProof` seam (`prove.*`).
+ *   - Non-AuthZ (`ssti`, `cmdi`, `code_eval`, `sqli_boolean`, `sqli_error`, `nosqli`, `ssrf`, `xxe`, `blind_oob`, `xss_stored`,
+ *     `xss_reflected`, `xss_dom`, `jwt_oauth`, `csrf`, `race_condition`, `mass_assignment`, `prototype_pollution`, `blind_time_sqli`,
+ *     `blind_time_cmdi`): `verifyNonAuthzFinding` -> `dispatchNonAuthzCustody` (`non-authz-dispatch.ts`; Mode A/B OOB over
+ *     the live host `oobCollector`) or the host `runScriptProof` seam (`prove.*`).
  *   - Host-claim (`step_up_bypass`, `field_scope_rls`, `signed_url_upload_policy`, `anti_abuse_parity`): the host
  *     choreographs (step-up 5-arm factor controls; field-scope canary mint + bracketing masked reads) or attests (AST
  *     signed-URL handler witness; anti-abuse burst completeness) the custody, then `settleHostClaimVerdict`.
@@ -193,6 +192,7 @@ export interface VerifyFindingDeps {
   readonly runScriptProof?: NonAuthzScriptProofRunner
   /** Optional host-constructed non-AuthZ custody request override (never investigator prose). */
   readonly nonAuthzCustodyRequest?: NonAuthzCustodyRequest
+  readonly oobCollector?: Parameters<typeof verifyNonAuthzFinding>[0]['oobCollector'] // live host OOB collector custody
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
@@ -428,6 +428,7 @@ async function dispatchVerifyFinding(
       ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
       ...(deps.runId ? { runId: deps.runId } : {}),
       ...(deps.nonAuthzCustodyRequest ? { custodyRequest: deps.nonAuthzCustodyRequest } : {}),
+      ...(deps.oobCollector ? { oobCollector: deps.oobCollector } : {}),
       transport: deps.transport,
       writerPersonas: lowPrivWriterPersonas(deps.personas),
       ...(deps.runScriptProof ? { runScriptProof: deps.runScriptProof } : {}),
