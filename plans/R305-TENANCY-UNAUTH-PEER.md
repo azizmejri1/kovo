@@ -136,3 +136,26 @@ Every query, header, and body case is at least as strict as before (benign-named
 Independent review pin: `tests/parity/corpus/r305-fp-unauth-opaque-handle-benign-query-probe.json` (an opaque handle
 that appears only in a teammate's response body is resent under a benign query key; the old name lists confirmed it). The production seeded-read twins in
 `tests/unauthenticated-exposure-and-peer-idor.test.ts` still confirm, and every FP pin still rejects.
+
+### Independent R3-05 review of the R2 structural fix (`claude-opus-5-5`, fresh session)
+
+The R2 rules made the header, query, body and userinfo carriers structural, but the **path** was still trusted. One
+fail-open bypass in the same class (a credential on the anonymous probe) is confirmed and closed in
+`tenancy-peer-unauth.ts`:
+
+7. **Capability key in a trailing path segment** (`assessUnauthClaim`): the setup response mints a per-object read key
+   (a capability-link secret), and the probe resends it as a trailing segment (item path plus key). The anonymous read
+   of the bare item path is a 401, and its template equals the probe's parent template, so it passed as the
+   "anonymous-denied parent collection". On REST the object id must now be the probe's last path segment, or the probe
+   rejects with `invalid_tenant_attribution`.
+8. **Sibling parent witness** (`assessUnauthPrivateWitness`): the parent-collection witness only matched templates, so
+   an anonymous 401 on a *different* parent (another project's list, for example a private project) vouched for an
+   object under a public parent. The witness must now be the probe's own concrete parent path (trailing slashes
+   normalized).
+
+Pin: `tests/parity/corpus/r305-fp-unauth-capability-key-path-segment.json`. It is pinned in
+`tests/unauthenticated-exposure-and-peer-idor.test.ts` together with the sibling-parent variant, and it fails on the
+pre-fix kernel. The clean twin, the trailing-slash twin, the same-parent nested twin, and the production seeded-read
+twins still confirm. The file is byte-neutral net (comments compressed): totalBytes 2631897 -> 2631617.
+Still residual: a capability that is the object id itself (an unguessable id that is link-readable, with no other secret).
+The named-tenant witness defeats it, but the own-parent witness does not.

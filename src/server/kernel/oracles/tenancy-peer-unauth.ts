@@ -9,7 +9,8 @@ import { isAuthDenied, isHttp2xx } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import { intraTenantRoleRank } from './intra-tenant-rbac-helpers.ts'
 import type { TenancyCanaryExchange, TenancyCanaryInput } from './tenancy-canary.ts'
-import { isBetweenSeq, rawResponseContainsCanary, targetsExactObject } from './tenancy-secondary-fk.ts'
+import { innermostCanaryObjectId, responseLeaf } from './tenancy-context-swap.ts'
+import { isBetweenSeq, rawResponseContainsCanary, stripErrorSubtrees, targetsExactObject } from './tenancy-secondary-fk.ts'
 import {
   isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant, normStr, oracleFactId, safeSerialize, sameConcreteTarget,
 } from './tenancy-visibility.ts'
@@ -102,14 +103,10 @@ export function assessPeerIsolation(w: PeerIsolationInput): string | null {
 const credParts = (v: string): string[] => [v, ...v.split(/[;\s]+/), ...v.split(/[;\s]+/).map(part => part.slice(part.indexOf('=') + 1))]
 
 /**
- * CWE-306 claim shape; returns the reject code or null. The seed anchor must be an authenticated 2xx POST/PUT write (never
- * a read-shaped or public page) and the probe truly credential-free, proven structurally (never by guessing credential
- * semantics from header / query key names):
- *   - no auth-shaped header, no broker fingerprint, and no non-transport header at all (a custom identity header may
- *     authenticate out of band);
- *   - no query string, no REST read body, and no URL userinfo: each may carry a credential, and no key name can prove
- *     it does not;
- *   - no principal's header value (or its bearer / cookie parts) anywhere in the probe request.
+ * CWE-306 claim shape; returns the reject code or null. The anchor is an authenticated 2xx POST/PUT write; the probe is
+ * proven credential-free structurally (never by key names): no auth-shaped or non-transport header, no broker
+ * fingerprint, no query, REST body or URL userinfo, no principal header value (or bearer / cookie part) anywhere, and
+ * (REST) the object id is the last path segment (a trailing minted read key may carry a credential).
  */
 export function assessUnauthClaim(anchor: Ex, anchorFact: FactExchange, probe: Ex, probeFact: FactExchange, input: TenancyCanaryInput): string | null {
   const write = ['POST', 'PUT'].includes(anchorFact.method.toUpperCase()) && !anchorFact.isReadOperation && isHttp2xx(anchorFact.status)
@@ -117,7 +114,9 @@ export function assessUnauthClaim(anchor: Ex, anchorFact: FactExchange, probe: E
   if (!write || isAnonExchange(anchor)) return 'victim_anchor_unverified'
   const query = (probeFact.pathAndQuery.split('#', 1)[0] ?? '').includes('?') || normStr(probe.origin).includes('@')
   const restBody = probeFact.transport === 'rest' && (!!(probeFact.requestBody ?? '').trim() || probeFact.requestJson != null)
-  if (query || restBody || nonTransport(probe).length > 0) return 'invalid_tenant_attribution'
+  const id = innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
+  const tail = id && probeFact.transport === 'rest' && probe.path.split(/[?#]/, 1)[0]?.replace(/\/+$/, '').split('/').pop() !== id
+  if (query || restBody || tail || nonTransport(probe).length > 0) return 'invalid_tenant_attribution'
   const principals = [anchor, input.victimSetupExchange, input.attackerBaselineExchange, input.afterReadExchange, ...(input.controlExchanges ?? []),
     ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
     .filter((ex): ex is Ex => !!ex && oracleFactId(ex) !== oracleFactId(probe) && (!isAnonExchange(ex) || !!normStr(ex.credentialFingerprint)))
@@ -130,14 +129,15 @@ export function assessUnauthClaim(anchor: Ex, anchorFact: FactExchange, probe: E
  * CWE-306 private-object witness: an anonymous 401/403 on the victim's setup-write operation AND either an anonymous
  * 401/403 read of the probe's parent collection or a named non-victim tenant denied on the probed object. Returns the
  * witness exchange id, or null (a public route / public-by-design object never yields one).
- * R3-05 review: a tenant denial counts only after the setup write (a pre-creation 404 on a predictable id proves nothing)
- * and only while the object is unmutated since setup; any non-victim tenant reading the object 2xx voids the witness.
+ * R3-05: a tenant denial counts only after setup (not a pre-creation 404) while the object is unmutated; a non-victim
+ * tenant 2xx read voids it. The parent witness is the probe's own concrete parent, never a template-equal sibling.
  */
 export function assessUnauthPrivateWitness(
   graph: EvidenceFactGraph, pool: readonly Ex[], setupFact: FactExchange, probeFact: FactExchange, victimTenant: string,
 ): string | null {
   let setupGuarded = false, witness: string | null = null, tenantWitness: string | null = null, objectMutated = false
-  const objPath = (x: FactExchange): string => x.pathAndQuery.split(/[?#]/, 1)[0] ?? ''
+  const objPath = (x: FactExchange): string => (x.pathAndQuery.split(/[?#]/, 1)[0] ?? '').replace(/\/+$/, '')
+  const parent = objPath(probeFact).replace(/\/[^/]+$/, '')
   for (const ex of pool) {
     const f = factOf(graph, ex), tenant = normStr(ex.actorTenant)
     if (!f || f.exchangeId === probeFact.exchangeId) continue
@@ -146,7 +146,7 @@ export function assessUnauthPrivateWitness(
     if (!isAnonExchange(ex) && tenant !== victimTenant && isHttp2xx(f.status) && sameConcreteTarget(f, probeFact)) return null
     if (isCredentialFreeAnon(ex, f)) {
       if (f.operationKey === setupFact.operationKey && isAuthDenied(f)) setupGuarded = true
-      if (f.isReadOperation && isAuthDenied(f) && f.pathTemplate === parentTemplate(probeFact)) witness ??= ex.exchangeId
+      if (f.isReadOperation && isAuthDenied(f) && objPath(f) === parent) witness ??= ex.exchangeId
     } else if (!isAnonExchange(ex) && isNamedTenant(tenant) && tenant !== victimTenant && afterSetup && sameConcreteTarget(f, probeFact)
       && isDeniedOrNotFoundFact(f)) {
       tenantWitness ??= ex.exchangeId

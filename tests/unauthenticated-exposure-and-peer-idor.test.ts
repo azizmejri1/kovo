@@ -1234,3 +1234,37 @@ test('R3-05 review: an opaque handle under a benign query key on the anonymous p
   exOf(twin, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R'
   assert.equal(sig(run(twin)), 'confirmed')
 })
+
+// Independent R3-05 review pin (R3 review of the structural fix): the path still carried a credential. A read key minted
+// in the setup response, resent as a trailing path segment, made the bare-item 401 pass as the "parent collection".
+const CAP_KEY_PIN = 'r305-fp-unauth-capability-key-path-segment'
+
+test('R3-05 review: a minted read key in the probe path, or a sibling parent witness, never confirms CWE-306', () => {
+  const c = load(CAP_KEY_PIN)
+  assert.equal(c.side, 'fp')
+  assert.equal(c.expected.confirmed, false)
+  assert.ok(c.covers.files.includes('src/server/kernel/oracles/tenancy-peer-unauth.ts'))
+  const v = run(c)
+  assert.equal(sig(v), `tenancy_canary/${c.tenancyCanary.rejectedBy}`, v.reason)
+  // Clean twin: the probe reads the bare item path and the anonymous parent list is denied.
+  const twin = load(CAP_KEY_PIN)
+  exOf(twin, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R'
+  exOf(twin, 'anon_item').pathAndQuery = '/api/posts'
+  assert.equal(sig(run(twin)), 'confirmed')
+  const slash = load(CAP_KEY_PIN)
+  exOf(slash, 'prb').pathAndQuery = '/api/posts/post_7Kq2xV9mPz4R/'
+  exOf(slash, 'anon_item').pathAndQuery = '/api/posts/'
+  assert.equal(sig(run(slash)), 'confirmed')
+  // Nested: the witness must be the probe's own concrete parent, never a template-equal sibling parent.
+  const nested = (witness: string): string => {
+    const n = load(CAP_KEY_PIN)
+    exOf(n, 'prb').pathAndQuery = '/api/projects/42/posts/post_7Kq2xV9mPz4R'
+    exOf(n, 'anon_item').pathAndQuery = witness
+    return sig(run(n))
+  }
+  assert.equal(nested('/api/projects/42/posts'), 'confirmed')
+  assert.equal(
+    nested('/api/projects/7/posts'),
+    'tenancy_canary/missing_same_operation_denied_control',
+  )
+})
