@@ -339,6 +339,7 @@ function runCli(f: Fakes, args: string[], extraEnv: Record<string, string> = {})
   Object.assign(env, {
     PATH: `${f.binDir}:${process.env.PATH}`,
     KOVO_WORKER_MEM_CAP: '1', // opt in under node --test (hermetic default is off)
+    NODE_TEST_CONTEXT: 'child-v8', // isolation=none batches omit it; keeps the host-RAM default out
     KOVO_DISPATCH_CLAUDE_BIN: f.claudeBin,
     KOVO_DISPATCH_LOG_DIR: join(f.dir, 'logs'),
     KOVO_WORKER_REGISTRY: '0',
