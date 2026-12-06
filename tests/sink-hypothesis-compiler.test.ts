@@ -19,6 +19,11 @@ import {
 } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
 import { ROLE_LADDER, ROLE_RANK } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
+import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
+import {
+  polyglotEntry,
+  type PolyEmit,
+} from '../src/server/discovery/audit/sink-polyglot-families.ts'
 
 const roots: string[] = []
 after(() => {
@@ -717,5 +722,93 @@ describe('sink call-graph binder: structural deny-gate shapes (no callee-name gr
     )
     assert.equal(shapeOf('const m = await svc.find(id, uid)\nreturn m', 'svc.find'), undefined)
     assert.equal(shapeOf('if (await svc.decide(id, uid)) console.log(id)', 'svc.decide'), undefined)
+  })
+})
+
+describe('sink hypothesis compiler: Django / DRF outbound SSRF sinks route to the ssrf oracle', () => {
+  const VIEWS = `import requests
+from django.http import HttpResponse
+from rest_framework.views import APIView
+from rest_framework.response import Response
+
+session = requests.Session()
+
+def preview(request):
+    url = request.POST.get("url")
+    resp = requests.get(url)
+    return HttpResponse(resp.text)
+
+def mirror(request):
+    target = request.POST["target"]
+    resp = requests.request("GET", target)
+    return HttpResponse(resp.status_code)
+
+class FetchView(APIView):
+    def get(self, request):
+        link = request.query_params.get("link")
+        return Response(session.get(link).text)
+
+def cached(request):
+    key = request.GET.get("k")
+    note = request.session.get(key)
+    value = redis_client.get(key)
+    return HttpResponse(str(note) + str(value))
+`
+  const GUARD = `from urllib.parse import urlparse
+ALLOWED_HOSTS = {"cdn.example.com"}
+
+def is_allowed_host(url):
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and parsed.hostname in ALLOWED_HOSTS
+
+`
+  const deny = (v: string, pad = '    '): string =>
+    `${pad}if not is_allowed_host(${v}):\n${pad}    return HttpResponse(status=400)\n`
+  const GUARDED = VIEWS.replace(
+    'session = requests.Session()\n',
+    `${GUARD}session = requests.Session()\n`,
+  )
+    .replace('    resp = requests.get(url)', `${deny('url')}    resp = requests.get(url)`)
+    .replace('    resp = requests.request(', `${deny('target')}    resp = requests.request(`)
+    .replace(
+      '        return Response(session.get(',
+      `${deny('link', '        ')}        return Response(session.get(`,
+    )
+  const lineOf = (text: string, needle: string): number =>
+    text.split('\n').findIndex(l => l.includes(needle)) + 1
+  /** Lexical polyglot pass over each view with its handler location bound (Django function views + DRF CBV). */
+  const ssrf = (text: string): [string, number, readonly string[]][] => {
+    const out: [string, number, readonly string[]][] = []
+    const files = new Map([['shop/views.py', text]])
+    for (const view of ['def preview(', 'def mirror(', 'def get(self', 'def cached(']) {
+      const line = lineOf(text, view)
+      const rec = { sourceFile: 'shop/urls.py', line: 1, handler: { file: 'shop/views.py', line } }
+      const emit: PolyEmit = (k, _at, l, unbound) => {
+        if (k === 'outbound_ssrf_sink') out.push([view, l, unbound])
+      }
+      assert.ok(polyglotEntry(rec as unknown as RouteGuardIRRecord, view, files, new Set(), emit))
+    }
+    return out
+  }
+
+  it('binds form-POST, requests.request and DRF query_params URL fetchers (not request.session / redis_client)', () => {
+    assert.deepEqual(ssrf(VIEWS), [
+      ['def preview(', lineOf(VIEWS, 'requests.get(url)'), ['url']],
+      ['def mirror(', lineOf(VIEWS, 'requests.request('), ['target']],
+      ['def get(self', lineOf(VIEWS, 'session.get(link)'), ['link']],
+    ])
+  })
+
+  it('stays silent on the host-allowlist guarded clean twin (0 FP)', () => {
+    assert.deepEqual(ssrf(GUARDED), [])
+  })
+
+  it('suggests the verify_finding-accepted ssrf oracle, never oob-custody', () => {
+    const hs = compile(repo(VULN)).filter(h => h.kind === 'outbound_ssrf_sink')
+    assert.ok(
+      hs.some(h => h.file === 'services/py/app.py'),
+      JSON.stringify(hs.map(h => h.file)),
+    )
+    assert.ok(hs.length > 0 && hs.every(h => h.suggestedOracle === 'ssrf'))
   })
 })

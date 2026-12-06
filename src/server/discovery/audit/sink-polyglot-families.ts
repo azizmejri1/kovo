@@ -66,8 +66,11 @@ export const isTenantHeader = (name: string, extra: ReadonlySet<string>): boolea
 
 /** Line-based polyglot membership grammar; every JS/TS path uses the structural deny-gate shapes instead. */
 const POLY_MEMBER = 'member access belong assert ensure verify check authoriz can'.split(' ')
-const POLY_OUTBOUND = 'requests.get( requests.post( httpx.get( httpx.post( urlopen( http.Get('
+const POLY_OUTBOUND = 'requests.get( requests.post( requests.put( requests.head( requests.request('
   .split(' ')
+  .concat(
+    'httpx.get( httpx.post( httpx.request( session.get( client.get( urlopen( http.Get('.split(' '),
+  )
   .concat(
     'http.Post( http.NewRequest( Net::HTTP.get( HTTParty.get( Faraday.get( getForObject( URI.open('.split(
       ' ',
@@ -75,6 +78,7 @@ const POLY_OUTBOUND = 'requests.get( requests.post( httpx.get( httpx.post( urlop
   )
 const POLY_REQUEST = 'request.args request.GET request.json request.data request.form params['
   .split(' ')
+  .concat('request.POST request.FILES request.query_params'.split(' '))
   .concat('r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'.split(' '))
 /** Query APIs whose string argument is SQL / HQL text (ActiveRecord + Arel, JDBC / JPA / Hibernate, DB-API). */
 const RB_QUERY = '.where .order .reorder .having .group .joins .select .pluck .from .find_by_sql'
@@ -157,6 +161,15 @@ export function handlerBody(lines: readonly string[], start: number): readonly s
       return lines.slice(start, i)
   }
   return lines.slice(start)
+}
+
+/** Sink token at an identifier boundary (`redis_client.get(` is no `client.get(`); a Django `request.session` is no HTTP session. */
+const outboundAt = (line: string, sink: string): number => {
+  for (let at = line.indexOf(sink); at >= 0; at = line.indexOf(sink, at + 1)) {
+    const prev = at > 0 ? line[at - 1]! : ' '
+    if (!/\w/.test(prev) && !line.slice(0, at).endsWith('request.')) return at
+  }
+  return -1
 }
 
 type Lang = 'ruby' | 'java' | 'python' | 'other'
@@ -385,8 +398,8 @@ export function polyglotEntry(
     body.filter(l => has(l, POLY_REQUEST)).map(l => assigned.exec(l)?.[1] ?? ''),
   )
   body.forEach((l, k) => {
-    const sink = POLY_OUTBOUND.find(s => l.includes(s))
-    const arg = sink ? l.slice(l.indexOf(sink) + sink.length) : ''
+    const sink = POLY_OUTBOUND.find(s => outboundAt(l, s) >= 0)
+    const arg = sink ? l.slice(outboundAt(l, sink) + sink.length) : ''
     const bound = dao.identifiersIn(arg.split(')')[0] ?? '').filter(id => reqVars.has(id))
     if (sink && !has(lower, URL_GUARD) && (bound.length || has(arg, POLY_REQUEST))) {
       const why = `${sink.slice(0, -1)} in ${name} fetches a caller-supplied URL without a host allowlist`
