@@ -76,14 +76,21 @@ function scriptLog(probeStatus: number): HostFactLog {
 }
 
 /** The observed Grafana Mode-D rejection: single-hop receipt said `probe_unhealthy` (no role premise in its envelope). */
-const receiptRejected = (log: HostFactLog, reason = 'probe_unhealthy'): ScriptProofTranscriptView => ({
+const receiptRejected = (
+  log: HostFactLog,
+  reason = 'probe_unhealthy',
+): ScriptProofTranscriptView => ({
   verdict: { confirmed: false, reason, rejectedBy: 'receipt' },
   receipt: null,
   compositeReceipt: null,
   hostTranscript: log.toHostSignedTranscript(),
 })
 
-const adjudicate = (probeStatus: number, premises: readonly IntraTenantRolePremise[], hint = 'bfla') =>
+const adjudicate = (
+  probeStatus: number,
+  premises: readonly IntraTenantRolePremise[],
+  hint = 'bfla',
+) =>
   adjudicateScriptProofTranscript({
     proof: receiptRejected(scriptLog(probeStatus)),
     runId: 'run-mode-d-bfla',
@@ -130,14 +137,29 @@ test('org-shared read: a 200 probe without an attested role premise still reject
 
 test('trigger scope: only receipt-rejected RBAC-class scripts take the role-premise path', () => {
   const log = scriptLog(200)
-  for (const reason of ['probe_unhealthy', 'receipt_unbuildable', 'baseline_unhealthy', 'claim_not_reproduced'])
-    assert.equal(scriptProofAdjudicationTrigger(receiptRejected(log, reason), 'bfla'), 'rbac_role_premise', reason)
+  for (const reason of [
+    'probe_unhealthy',
+    'receipt_unbuildable',
+    'baseline_unhealthy',
+    'claim_not_reproduced',
+  ])
+    assert.equal(
+      scriptProofAdjudicationTrigger(receiptRejected(log, reason), 'bfla'),
+      'rbac_role_premise',
+      reason,
+    )
   // Non-RBAC classes keep the single-hop receipt verdict final.
   for (const hint of ['tenancy_canary', 'sqli', null])
     assert.equal(scriptProofAdjudicationTrigger(receiptRejected(log), hint), null, String(hint))
   // Non-receipt rejections (preflight / script errors) stay final even for bfla.
   assert.equal(
-    scriptProofAdjudicationTrigger({ ...receiptRejected(log), verdict: { confirmed: false, reason: 'probe_unhealthy', rejectedBy: 'oracle' } }, 'bfla'),
+    scriptProofAdjudicationTrigger(
+      {
+        ...receiptRejected(log),
+        verdict: { confirmed: false, reason: 'probe_unhealthy', rejectedBy: 'oracle' },
+      },
+      'bfla',
+    ),
     null,
   )
   // No host transcript evidence -> nothing to adjudicate.
