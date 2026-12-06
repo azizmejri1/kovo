@@ -26,6 +26,7 @@ import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, scriptWitnessFallback, type ScriptProofAdjudication, type ScriptWitnessFallback } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
 import { nonAuthzScriptUsageHint } from '../verify/compiler/non-authz-trace-verify.ts'
+import { adjudicateReceiptQueryDifferentialCustody } from '../verify/adjudicator/script-nonauthz-custody.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
@@ -96,8 +97,14 @@ export interface SubmitVerifyScriptOutcome {
   readonly stderrPreview?: string
   /** Concise SDK usage hint surfaced on preflight / claims_missing / script execution rejections. */
   readonly usageHint?: string
-  /** Transcript-adjudicated rejections only: typed missing evidence slots, fixed host recovery hint, adjudicator path. */
-  readonly missingFacts?: readonly MissingFactSlot[]; readonly recoveryHint?: string; readonly adjudicatorPath?: TranscriptAdjudicationOutcome['adjudicatorPath']
+  /** Transcript-adjudicated rejections only: typed missing evidence slots, fixed host recovery hint. */
+  readonly missingFacts?: readonly MissingFactSlot[]; readonly recoveryHint?: string
+  /**
+   * Host path that settled the verdict: the adjudicator on transcript-adjudicated rejections and confirmations, and on
+   * single-hop receipt confirmations `single_hop_kernel` (or the family custody kernel that re-judged it). Absent on
+   * universal `ctx.prove.*` and composite confirmations.
+   */
+  readonly adjudicatorPath?: TranscriptAdjudicationOutcome['adjudicatorPath']
   /** Recorded-transcript rejections only: adjudicable exchanges left unscanned past `OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES`. */
   readonly adjudicationCandidatesTruncated?: number
   /**
@@ -363,7 +370,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
       const universal = createUniversalProveSinkTap(sink, secrets, (o, d) => emit(true, o.reason, false, null, null, o.findingId, d))
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
-        const proof = await runAgentScriptProof({
+        const proofRaw = await runAgentScriptProof({
           script: executedScript, runtime: 'ts', title,
           broker: host.broker, grant, backend: verifyBackend,
           runId: run.id,
@@ -376,6 +383,12 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
           ...(deps.capturedWireStore ? { capturedWireStore: deps.capturedWireStore } : {}),
         })
+        // A single-hop-confirmed query_differential receipt (sqli_error / nosqli error signature, ...) must also clear the
+        // family's host custody kernel; a rejection strips the receipt so it is neither persisted nor co-persisted.
+        const custodyGate = adjudicateReceiptQueryDifferentialCustody(proofRaw, run.id, args.vulnClass)
+        const custodyReject = custodyGate && !custodyGate.confirmed
+          ? { ...custodyGate, trigger: 'non_authz_custody_class' as const } : null
+        const proof = custodyReject ? { ...proofRaw, receipt: null } : proofRaw
         const persistBase = { host, run, assignment, proof, script: executedScript, approvedOrigins, secrets, sink,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}) }
         const persistAndEmit = async (reason: string, composite: boolean, r?: ReplayProofReceiptRow) => {
@@ -391,7 +404,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         if (proof.hostTranscript) bindHostMintsFromSignedTranscript(deps.hostMintLedger, proof.hostTranscript, run.id, grant.personas ?? new Map())
         // One authoritative seam: claim-less (plain 5-primitive) transcripts and single-boundary composite
         // `edge_binding` rejections are judged by the HostTranscriptAdjudicator over the HMAC-signed host transcript.
-        const adj = confirmed ? null : adjudicateScriptProofTranscript({
+        const adj = confirmed ? null : custodyReject ?? adjudicateScriptProofTranscript({
           proof, runId: run.id, personas: grant.personas ?? new Map(),
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
           ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
@@ -400,6 +413,9 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         })
         if (adj) rawReason = adj.reason
         if (adj?.confirmed && adj.receiptRow) { confirmed = true; adjudicatedReceiptRow = adj.receiptRow }
+        // Host path that settled a confirmation (verify_finding requires the custody kernel for query_differential).
+        const singlePath = single && !comp ? (custodyGate?.adjudicatorPath ?? 'single_hop_kernel') : undefined
+        const adjudicatorPath = adj?.confirmed ? adj.adjudicatorPath : singlePath
         if (!confirmed) {
           rejectedScriptDigests.add(scriptLoopKey)
           const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
@@ -411,7 +427,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
         const persisted = await persistAndEmit(reason, Boolean(comp), adjudicatedReceiptRow)
-        return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass }
+        return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin,
+          method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass, ...(adjudicatorPath ? { adjudicatorPath } : {}) }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
         const universalOutcome = universal.settle(); if (universalOutcome) return universalOutcome // throw after confirm keeps it
