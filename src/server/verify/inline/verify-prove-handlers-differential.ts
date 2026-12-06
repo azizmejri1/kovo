@@ -5,10 +5,6 @@
 import { randomBytes } from 'node:crypto'
 import { HostFactLog } from '../../host-fact-log.ts'
 import {
-  verifyBooleanArmBaseParity,
-  type BooleanPairStyle,
-} from '../../kernel/support/boolean-pair.ts'
-import {
   evaluateWorkerStructuralDiff,
   normalizeStructuralTokens,
   structuralDiffNormalized,
@@ -27,6 +23,12 @@ import {
   type VerifyClaim,
 } from '../../verify-claims.ts'
 import {
+  booleanParityDefectHint,
+  checkBooleanArmBaseParity,
+  normalizeBooleanDiffArgs,
+  type BooleanArmParityResult,
+} from './boolean-diff-arm-normalizer.ts'
+import {
   checkDifferentialArmParity,
   normalizeBooleanStyleArg,
   preflightPrivilegedPersona,
@@ -37,7 +39,6 @@ import {
 } from './boolean-diff-style-ladder.ts'
 import {
   armPersonaOf,
-  BOOLEAN_PLACEHOLDERS,
   differentialRoundStopDiagnostic,
   privilegedPersonaAdvisory,
   type BooleanPairResolution,
@@ -219,35 +220,49 @@ export async function prepareBooleanPlan(
         'boolean_style_invalid',
         'valid_boolean_style',
         styleParse.reason,
+        null,
+        undefined,
+        { hint: styleParse.reason },
       ),
     }
   }
-  const rawBoolBase = args.booleanBase ?? args.boolean_base ?? args.baseValue ?? args.base_value
-  const hasPlaceholders = Boolean(
-    hasAnyPlaceholder(args.control, BOOLEAN_PLACEHOLDERS) ||
-    hasAnyPlaceholder(args.variant, BOOLEAN_PLACEHOLDERS) ||
-    (args.baseline !== undefined && hasAnyPlaceholder(args.baseline, BOOLEAN_PLACEHOLDERS)),
-  )
-  if (typeof rawBoolBase === 'string' || hasPlaceholders) {
-    const baseVal = typeof rawBoolBase === 'string' ? rawBoolBase : '1'
-    if (baseVal.trim().length === 0) {
-      return {
-        ok: false,
-        response: rejectDifferential(
-          host,
-          'boolean',
-          'boolean_base_mismatch',
-          'boolean_base_value_parity',
-          'Boolean base value must be non-empty (empty-base standalone predicates are forbidden).',
-        ),
-      }
+  const normalized = normalizeBooleanDiffArgs(host.defaultOrigin, args, session)
+  if (!normalized.ok) {
+    return {
+      ok: false,
+      response: rejectDifferential(
+        host,
+        'boolean',
+        normalized.rejectedBy,
+        normalized.missingEvidence,
+        normalized.reason,
+        normalized.endpoint,
+        normalized.differingParam ? { differingParam: normalized.differingParam } : undefined,
+        { parityDefect: normalized.parityDefect, hint: normalized.hint },
+      ),
     }
+  }
+  if (normalized.kind === 'host_pair') {
     const explicitStyle = styleParse.style
-    if (explicitStyle === null && hasPlaceholders) {
-      return probeBooleanStyleLadder(host, args, nonce, session, baseVal, rounds, nonAuthz)
+    if (explicitStyle === null) {
+      return probeBooleanStyleLadder(
+        host,
+        normalized.args,
+        nonce,
+        session,
+        normalized.baseValue,
+        rounds,
+        nonAuthz,
+        normalized.preferredStyle,
+      )
     }
-    const chosenStyle: BooleanPairStyle = explicitStyle ?? 'numeric'
-    const prep = prepareBooleanCandidate(host, args, session, baseVal, chosenStyle)
+    const prep = prepareBooleanCandidate(
+      host,
+      normalized.args,
+      session,
+      normalized.baseValue,
+      explicitStyle,
+    )
     if (!prep.ok) return prep
     const privPre = preflightPrivilegedPersona(host, 'boolean', nonAuthz, prep.plan.baseVariantArgs)
     if (privPre) return { ok: false, response: privPre }
@@ -256,7 +271,7 @@ export async function prepareBooleanPlan(
       plan: {
         ...prep.plan,
         booleanPairResolution: {
-          style: chosenStyle,
+          style: explicitStyle,
           persona: armPersonaOf(prep.plan.baseVariantArgs),
           candidateMatrix: [],
         },
@@ -291,12 +306,13 @@ export async function prepareBooleanPlan(
   const ctlP = paramMapFromArmArgs(baseControlArgs)
   const varP = paramMapFromArmArgs(baseVariantArgs)
   const baseP = baseBaselineArgs ? paramMapFromArmArgs(baseBaselineArgs) : null
-  const boolParity = verifyBooleanArmBaseParity({
+  const boolParity = checkBooleanArmBaseParity({
     controlValue: ctlP[parity.differingParam] ?? '',
     variantValue: varP[parity.differingParam] ?? '',
     ...(baseP ? { baselineValue: baseP[parity.differingParam] ?? '' } : {}),
   })
   if (!boolParity.ok) {
+    const defect = boolParity.parityDefect
     return {
       ok: false,
       response: rejectDifferential(
@@ -307,6 +323,10 @@ export async function prepareBooleanPlan(
         `Boolean base-value parity rejected: ${boolParity.reason}`,
         String(baseVariantArgs.path ?? ''),
         { differingParam: parity.differingParam },
+        {
+          parityDefect: defect,
+          hint: booleanParityDefectHint(defect, parity.differingParam),
+        },
       ),
     }
   }
@@ -446,7 +466,7 @@ export function finishTimingDifferential(
 
 export function finishBooleanDifferential(
   a: DifferentialArms,
-  boolParity: ReturnType<typeof verifyBooleanArmBaseParity> | null,
+  boolParity: BooleanArmParityResult | null,
   booleanPair: HostMintedBooleanPairChallenge | null,
 ): unknown {
   const {
@@ -523,21 +543,37 @@ export function finishBooleanDifferential(
     factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }),
   })
   const obs = check.observed ?? {}
-  const ok =
-    complete &&
-    workerDiff.passed &&
-    check.passed &&
-    baselineOk &&
-    kernelCustody?.confirmed !== false
+  const hostPairAbsent = !booleanPair || baselineExchanges.length === 0
+  const hasHostPairCustody = Boolean(!hostPairAbsent && kernelCustody?.confirmed === true)
+  const vulnNorm =
+    typeof args.vulnClass === 'string'
+      ? args.vulnClass
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_')
+      : ''
+  const requiresHostPair = Boolean(
+    booleanPair ||
+    vulnNorm === 'sqli_boolean' ||
+    vulnNorm === 'sqli_error' ||
+    vulnNorm === 'nosqli',
+  )
+  // Unstamped fail-closed guard is scoped to host-pair claims (SQLi family / minted pair); a generic
+  // structural_diff settles on the structural oracle alone, so `confirmed` always mirrors `ok`.
+  const missingHostPair = requiresHostPair && hostPairAbsent
+  const structuralOk = complete && workerDiff.passed && check.passed && baselineOk
+  const ok = requiresHostPair ? structuralOk && hasHostPairCustody : structuralOk
+  const confirmed = ok
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!workerDiff.passed) {
     missing.add(workerDiff.stableDeltaCount === 0 ? 'stable_variant_delta' : 'arm_differential')
   }
   if (!baselineOk) missing.add('boolean_true_matches_baseline')
+  if (missingHostPair) missing.add('host_boolean_pair_custody_missing')
   if (kernelCustody && !kernelCustody.confirmed) missing.add(custodyMissingEvidence(kernelCustody))
   return host.scrubRecord({
     ok,
-    confirmed: ok,
+    confirmed,
     mode: 'boolean',
     endpoint: variantExchanges[0]?.pathAndQuery ?? null,
     controlIds,
@@ -567,14 +603,21 @@ export function finishBooleanDifferential(
       control: controlExchanges,
       variant: variantExchanges,
     },
-    rejectedBy: ok
+    rejectedBy: confirmed
       ? null
       : typeof obs.rejectedBy === 'string'
         ? obs.rejectedBy
         : !baselineOk
           ? 'boolean_baseline_mismatch'
-          : 'structural_diff',
-    missingEvidence: ok ? [] : [...missing],
+          : missingHostPair
+            ? 'host_boolean_pair_custody_missing'
+            : kernelCustody && !kernelCustody.confirmed
+              ? custodyMissingEvidence(kernelCustody)
+              : 'structural_diff',
+    missingEvidence: confirmed ? [] : [...missing],
+    ...(missingHostPair
+      ? { hint: booleanParityDefectHint('missing_host_boolean_pair', a.differingParam) }
+      : {}),
     transcriptSummary: [
       ...baselineExchanges.map(ex => proofEntry('setup', ex, 'boolean_baseline')),
       ...controlExchanges.map(ex => proofEntry('control', ex)),

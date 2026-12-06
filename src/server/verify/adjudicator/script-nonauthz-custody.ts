@@ -28,6 +28,7 @@ import {
   nonAuthzScriptUsageHint,
   type NonAuthzOracleId,
 } from '../compiler/non-authz-trace-verify.ts'
+import { consumeBooleanDiffPreflightRejection } from '../inline/boolean-diff-style-ladder.ts'
 import { dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import type { TranscriptAdjudicationOutcome } from './transcript-adjudicator.ts'
 
@@ -128,6 +129,54 @@ export function adjudicateScriptNonAuthzCustody(
   })
   const factLog = HostFactLog.fromTranscript({ ...hostTranscript, entries }, { runId })
   const ordered = factLog.orderedExchanges()
+  const family = NON_AUTHZ_ORACLE_FAMILY[oracle]
+  const hasBooleanStamp = ordered.some(f => Boolean(f.hostBooleanPair))
+  const preflight =
+    family === 'query_differential' && !hasBooleanStamp
+      ? consumeBooleanDiffPreflightRejection(
+          runId,
+          ordered.map(f => f.exchangeId),
+        )
+      : null
+  if (preflight) {
+    const probe = ordered.at(-1)
+    const decoded = probe
+      ? decodeProtocolRequest({
+          origin: probe.origin,
+          method: probe.method,
+          path: probe.pathAndQuery,
+          headers: probe.requestHeaders,
+          ...(probe.rawRequestBody !== null ? { body: probe.rawRequestBody } : {}),
+        })
+      : null
+    const recoveryHint = preflight.hint?.trim() || nonAuthzScriptUsageHint(oracle)
+    return {
+      confirmed: false,
+      adjudicatorPath: 'v8_family_kernel',
+      oracleId: oracle,
+      vulnClass: oracle,
+      transport: decoded?.transport ?? 'unknown',
+      operationKey: decoded?.operationKey ?? null,
+      reason: `${oracle}: booleanDiff preflight rejected (${preflight.rejectedBy}): ${preflight.reason}`,
+      rejectedBy: preflight.rejectedBy,
+      missingFact: null,
+      ...(recoveryHint ? { recoveryHint } : {}),
+      exchangeIds: probe ? [probe.exchangeId] : [],
+      oobEventIds: [],
+      browserTraceIds: [],
+      evidence: {
+        adjudicator: 'host_transcript_adjudicator',
+        kernelOracle: oracle,
+        kernelConfirmed: false,
+        reasonCode: preflight.rejectedBy,
+        booleanPairPreflightRejected: true,
+        ...(preflight.missingEvidence.length > 0
+          ? { missingEvidence: preflight.missingEvidence.join(',') }
+          : {}),
+        ...(preflight.parityDefect ? { parityDefect: preflight.parityDefect } : {}),
+      },
+    }
+  }
   const facts = custodyFactsFor(oracle, ordered)
   let out: {
     readonly oracle: string
