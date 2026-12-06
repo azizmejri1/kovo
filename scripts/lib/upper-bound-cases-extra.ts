@@ -26,13 +26,14 @@ const FB_V2 = '/api/v2/management'
 const FB_KEY_HEADER = 'x-api-key'
 
 /**
- * Victim discovery read: `GET /api/v1/management/me` answers a single-environment API key with that environment itself
- * (`id` = the `environmentId` scoping every management create), so it holds on a freshly reset org with zero surveys
- * (a surveys-list read has no `data.0` there and every create downstream failed closed with `no_victim_setup`).
+ * Victim discovery read: Formbricks 4.9.7 rejects `GET /api/v1/management/me` for an organization-scoped API key
+ * (HTTP 400), while `GET /api/v2/me` answers it with the key's `environmentPermissions` (each carrying the
+ * `environmentId` that scopes every management create), so it holds on a freshly reset org with zero surveys.
  */
-const fbVictimEnv = { path: `${FB_V1}/me` }
+const FB_ME = '/api/v2/me'
+const fbVictimEnv = { path: FB_ME }
 /** Victim `environmentId` captured from the step-`step` `/me` read (lazy: `capture` lives across the module cycle). */
-const fbEnv = (step = 0): string => capture(step, 'id')
+const fbEnv = (step = 0): string => capture(step, 'data.environmentPermissions.0.environmentId')
 /** The draft survey's one open-text question; a response's `data` is keyed by question id (ZSurveyQuestionId). */
 const FB_QUESTION_ID = 'kovoUbNote'
 /**
@@ -191,7 +192,7 @@ export const FORMBRICKS_SERVER_ACTION: FarmFields = {
   mode: 'C',
   summary: 'Outsider invokes a survey server action against a victim-environment survey id',
   endpoints: [
-    ['GET', `${FB_V1}/me`],
+    ['GET', FB_ME],
     ['POST', `${FB_V1}/surveys`],
     ['GET', `${FB_V1}/surveys`],
     ['POST', '/environments/:environmentId/surveys/:surveyId/summary'],
