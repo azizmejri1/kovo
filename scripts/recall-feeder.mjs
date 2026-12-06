@@ -172,30 +172,92 @@ export function writeQueueAtomic(path, queue) {
   fs.renameSync(tmp, path)
 }
 
-/** Serialize read-modify-write across feeder processes (`add` during `run`) via an O_EXCL lock. */
-export function withQueueLock(path, fn) {
-  fs.mkdirSync(dirname(path), { recursive: true })
-  const lock = `${path}.lock`
-  const deadline = Date.now() + LOCK_WAIT_MS
-  let fd
-  for (;;) {
+const sleepMs = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+/** Parsed owner record `{ pid, token, acquiredAt }`, or null when the lock is missing/unreadable/corrupt. */
+export function readQueueLockOwner(lock) {
+  try {
+    const o = JSON.parse(fs.readFileSync(lock, 'utf8'))
+    return Number.isInteger(o?.pid) && typeof o?.token === 'string' && o.token ? o : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Stale only when the recorded owner pid is dead, or the record is unreadable/corrupt AND older
+ * than LOCK_STALE_MS (a writer may still be mid-create). A live owner's lock is NEVER stale.
+ */
+export function isQueueLockStale(owner, mtimeMs, { nowMs = Date.now(), isAlive = pidAlive } = {}) {
+  if (owner) return !isAlive(owner.pid)
+  return nowMs - mtimeMs > LOCK_STALE_MS
+}
+
+/** Create the lock with its owner record atomically: write a private temp file, then hard-link it. */
+function tryCreateLock(lock, owner) {
+  const tmp = `${lock}.${owner.token}.tmp`
+  fs.writeFileSync(tmp, `${JSON.stringify(owner)}\n`, { flag: 'wx', mode: 0o600 })
+  try {
+    fs.linkSync(tmp, lock)
+    return true
+  } catch (err) {
+    if (err.code === 'EEXIST') return false
+    throw err
+  } finally {
+    fs.rmSync(tmp, { force: true })
+  }
+}
+
+/**
+ * Reclaim a stale lock without racing another reclaimer: rename it to a private tombstone, then
+ * confirm the tombstone is the record judged stale. If a fresh lock was grabbed instead, put it back.
+ */
+function reclaimStaleLock(lock, seen) {
+  const tomb = `${lock}.stale-${randomUUID()}`
+  try {
+    fs.renameSync(lock, tomb)
+  } catch (err) {
+    if (err.code === 'ENOENT') return
+    throw err
+  }
+  const got = readQueueLockOwner(tomb)
+  if ((got?.token ?? null) !== (seen?.token ?? null)) {
     try {
-      fd = fs.openSync(lock, 'wx')
-      break
+      fs.linkSync(tomb, lock)
     } catch (err) {
       if (err.code !== 'EEXIST') throw err
-      const st = fs.statSync(lock, { throwIfNoEntry: false })
-      if (!st) continue // lock vanished between open and stat: retry immediately
-      if (Date.now() - st.mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true })
-      else if (Date.now() > deadline) throw fail(`queue lock ${lock} held > ${LOCK_WAIT_MS}ms`, 2)
-      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS)
     }
+  }
+  fs.rmSync(tomb, { force: true })
+}
+
+/**
+ * ONE authoritative queue lock (`<queue>.lock`) shared by recall-feeder and recall-merge-sweeper.
+ * Owner record `{ pid, token, acquiredAt }`; reclaimed only per `isQueueLockStale`; released only
+ * while its token is still ours. Keep `fn` a short read-modify-write: never hold it across slow
+ * external commands (pool probes, merge-batch).
+ */
+export function withQueueLock(path, fn, deps = {}) {
+  const isAlive = deps.isAlive ?? pidAlive
+  const waitMs = deps.waitMs ?? LOCK_WAIT_MS
+  fs.mkdirSync(dirname(path), { recursive: true })
+  const lock = `${path}.lock`
+  const owner = { pid: process.pid, token: randomUUID(), acquiredAt: new Date().toISOString() }
+  const deadline = Date.now() + waitMs
+  while (!tryCreateLock(lock, owner)) {
+    const st = fs.statSync(lock, { throwIfNoEntry: false })
+    if (!st) continue // lock vanished between create and stat: retry immediately
+    const seen = readQueueLockOwner(lock)
+    if (isQueueLockStale(seen, st.mtimeMs, { isAlive })) reclaimStaleLock(lock, seen)
+    else if (Date.now() > deadline) {
+      const by = seen ? ` by live pid ${seen.pid}` : ''
+      throw fail(`queue lock ${lock} held${by} > ${waitMs}ms`, 2)
+    } else sleepMs(LOCK_RETRY_MS)
   }
   try {
     return fn()
   } finally {
-    fs.closeSync(fd)
-    fs.rmSync(lock, { force: true })
+    if (readQueueLockOwner(lock)?.token === owner.token) fs.rmSync(lock, { force: true })
   }
 }
 
@@ -466,7 +528,8 @@ const AIMD_KEYS = ['effectiveLimit', 'allowedNewSpawns', 'eligibleNodes', 'block
 /**
  * One feeder pass. Side effects are injectable: `getPoolStatus`, `readLocalSignals`, `readLogTail`,
  * `isAlive`, `readExit`, `spawnJob`, `redLockExists`, `now`. `dryRun` leaves the queue file (and its
- * persisted `aimdState`) untouched and spawns nothing.
+ * persisted `aimdState`) untouched and spawns nothing. Pool/local/red-lock probes run outside the
+ * queue lock; only reap + admission + detached (non-blocking) spawns run inside it.
  */
 export function runTick(opts = {}) {
   const given = Object.entries(opts).filter(([, v]) => v !== undefined)
@@ -474,6 +537,11 @@ export function runTick(opts = {}) {
   if (!Number.isInteger(o.hardCap) || o.hardCap < 1 || o.hardCap > HARD_MAX_CONCURRENT)
     throw fail(`hardCap must be an int in [1, ${HARD_MAX_CONCURRENT}] (got ${o.hardCap})`)
   const aimdOpts = { hardCap: o.hardCap }
+  // Slow probes (pool-scheduler SSH, ps, git) run BEFORE the queue lock: the locked section below is
+  // a short read-modify-write, so the merge sweeper's patches never wait on (or clobber) a probe.
+  const pool = o.getPoolStatus()
+  const localSignals = o.readLocalSignals()
+  const redLock = Boolean(o.redLockExists())
   const body = q => {
     const nowMs = o.now().getTime()
     const { events, rateLimits } = reapFinished(q, o, nowMs)
@@ -483,8 +551,7 @@ export function runTick(opts = {}) {
       const { cwnd, cooldownUntilMs } = q.aimdState
       events.push({ event: 'AIMD_BACKOFF', from: prevAimd.cwnd, cwnd, cooldownUntilMs })
     }
-    const pool = o.getPoolStatus()
-    const nodes = buildNodeMetrics(pool, o.readLocalSignals())
+    const nodes = buildNodeMetrics(pool, localSignals)
     const running = q.items.filter(i => i.status === 'running').length
     const opts = { ...o.healthThresholds, ...aimdOpts }
     const budget = computeDynamicSlotBudget({
@@ -496,7 +563,6 @@ export function runTick(opts = {}) {
     })
     const burst = budget.eligibleNodes.length * o.spawnBurstPerNode
     const slots = Math.max(0, Math.min(budget.allowedNewSpawns, burst))
-    const redLock = Boolean(o.redLockExists())
     const { selected, blocked } = selectDispatchableItems(q.items, { slots, redLock })
     for (const item of selected) {
       if (item.mode === 'implement') item.mergeMode = o.decoupledMerge ? 'decoupled' : 'inline'

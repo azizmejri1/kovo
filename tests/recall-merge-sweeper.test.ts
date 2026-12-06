@@ -18,11 +18,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const sw = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'recall-merge-sweeper.mjs')).href)
+const rf = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'recall-feeder.mjs')).href)
 
 type Item = Record<string, unknown>
 type Call = { branches: string[] }
 
-function setup(t: TestContext, items: Item[] | { items: Item[] }) {
+function setup(t: TestContext, items: Item[] | { version?: number; items: Item[] }) {
   const scratch = join(REPO_ROOT, '.kovo', 'test-scratch')
   mkdirSync(scratch, { recursive: true })
   const dir = mkdtempSync(join(scratch, 'recall-sweeper-'))
@@ -284,6 +285,53 @@ describe('recall-merge-sweeper', () => {
     const again = sw.acquireSweepLock(env.stateDir)
     assert.ok(again)
     again()
+  })
+
+  test('persistUpdates coordinates through the feeder queue lock without clobbering feeder writes', async t => {
+    const env = setup(t, {
+      version: 1,
+      items: [ready('a'), { stream: 'b', status: 'queued', files: ['src/b.ts'] }],
+    })
+    const calls: Call[] = []
+    const inner = fakeBatch({}, calls)
+    const s = await sw.sweepOnce({
+      queue: env.queue,
+      stateDir: env.stateDir,
+      repo: env.dir,
+      gitOps: fakeGit(),
+      execMergeBatch: async (args: Call) => {
+        assert.equal(existsSync(`${env.queue}.lock`), false, 'lock never held across merge-batch')
+        // A concurrent feeder tick marks `b` running through the shared lock mid-gate.
+        rf.updateQueue(env.queue, (q: { items: Item[] }) => {
+          Object.assign(
+            q.items.find(i => i.stream === 'b')!,
+            { status: 'running', pid: 4242 },
+          )
+        })
+        return inner(args)
+      },
+    })
+    assert.equal(s.action, 'SWEPT')
+    const q = byStream(env.read())
+    assert.equal(q.a.status, 'merged')
+    assert.deepEqual([q.b.status, q.b.pid], ['running', 4242], 'feeder running update survives')
+    assert.equal(existsSync(`${env.queue}.lock`), false)
+  })
+
+  test('persistUpdates waits on a live feeder lock instead of writing past it', t => {
+    const env = setup(t, { version: 1, items: [ready('a', { id: 'a1' })] })
+    const live = JSON.stringify({ pid: process.pid, token: 'feeder-tick', acquiredAt: 'x' })
+    writeFileSync(`${env.queue}.lock`, live)
+    const updates = new Map([['id:a1', { status: 'merged' }]])
+    assert.throws(
+      () => sw.persistUpdates(env.queue, updates, { waitMs: 150 }),
+      (e: { exitCode?: number }) => e.exitCode === 2,
+    )
+    assert.equal(byStream(env.read()).a.status, 'ready_to_merge')
+    assert.equal(readFileSync(`${env.queue}.lock`, 'utf8'), live)
+    rmSync(`${env.queue}.lock`)
+    assert.equal(sw.persistUpdates(env.queue, updates), 1)
+    assert.equal(byStream(env.read()).a.status, 'merged')
   })
 
   test('parseArgs validates subcommands and flags', () => {
