@@ -22,6 +22,7 @@ import { buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSource
 import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
+import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, buildServerActionMap, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameKey, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
@@ -29,6 +30,7 @@ import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' /
 import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
 import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' // Go route-group table -> METHOD /full/path
 import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.rb + filters + Pundit -> METHOD /full/path
+import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
   | 'role_procedure' | 'policy_authorize' | 'before_action' | 'middleware' | 'policy_method' | 'permission_class' | 'dependency'
@@ -461,6 +463,31 @@ function collectRoutes(f: RepoSourceFile, lang: PolicyLanguage, into: Map<string
   })
 }
 
+/** JAX-RS resource methods -> routed units (Allman-style bodies the line parser misses become units) + right-check guards. */
+function applyJaxRsRoutes(parsed: ParsedFile[], files: readonly RepoSourceFile[]): void {
+  const textOf = new Map(files.map(f => [f.rel, f.text]))
+  for (const b of collectJaxRsRoutes(files, t => privRoles(rolesInArgs(t)))) {
+    let p = parsed.find(x => x.file === b.file)
+    if (!p) parsed.push((p = { file: b.file, lang: 'java', units: [], classGuards: [] }))
+    // Java class-level guards are annotations ABOVE the class; body lines the class scan saw (Allman members) are member guards.
+    const cg = p.classGuards
+    for (let k = cg.length - 1; k >= 0; k -= 1) if (cg[k]!.cls === b.cls && cg[k]!.g.line > b.classLine) cg.splice(k, 1)
+    let u = p.units.find(x => x.name === b.symbol && x.cls === b.cls)
+    if (u?.routeHint) continue // one route per handler unit (first binding wins)
+    if (!u) {
+      const lines = maskDeadCode(textOf.get(b.file) ?? '').split('\n'), span = lines.slice(b.deco - 1, b.end)
+      const annotations = span.slice(0, b.start - b.deco + 1) // body evidence comes only from the strict `rightChecks`
+      u = { name: b.symbol, file: b.file, lang: 'java', start: b.start, end: b.end, deco: b.deco, cls: b.cls, resource: normRes(b.cls),
+        isPrivate: false, policyClass: false, handlerLike: true, isServerAction: false, mutatesRole: false,
+        tokens: new Set(identifiersIn(span.join('\n'))), denySignal: opaqueDeny(lines.slice(b.start, b.end).join('\n'), 'java'),
+        guards: annotations.flatMap((l, k) => detectGuards(l, 'java', b.deco + k)) }
+      p.units.push(u)
+    }
+    u.routeHint = `${b.method} ${b.path}`; u.handlerLike = true
+    u.guards.push(...b.rightChecks.map(c => ({ kind: 'role_call' as const, roles: [...c.roles], line: c.line, text: c.text })))
+  }
+}
+
 // ---- assembly ---------------------------------------------------------------------------------------------------
 
 const emptyTierCounts = (): Record<GuardStrengthTier, number> => ({ none: 0, authn_only: 0, weak_perm: 0, role_perm: 0, owner_only: 0 })
@@ -532,6 +559,7 @@ export function extractPolicyModel(input: {
     if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, lang, routes)
     if (hasGuardWords(f.text) || isHandlerPath(f.rel)) parsed.push(parseFile(f, lang, trpcKeys))
   }
+  applyJaxRsRoutes(parsed, index.files)
   const units = parsed.flatMap(p => p.units)
   // Helper guards (`require_owner!`, `requireOrgAdmin()`, DRF `IsOrgOwner`) and policy abilities (Pundit / Laravel / Gate).
   const helperRoles = new Map<string, string[]>(), policyRoles = new Map<string, string[]>()
@@ -625,7 +653,11 @@ export function extractPolicyModel(input: {
     || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
   const isMutation = (u: Unit): boolean => u.mutatesRole || ['create', 'update', 'delete'].includes(verbOf(u.name))
     || Boolean(u.routeHint && (u.routeHint.includes('#gql:mutation:') || u.routeHint.startsWith('POST /api/trpc/') || u.routeHint.includes('#next-action:')))
-  const pushPremise = (p: ExtractedRolePremise): void => { if (rolePremises.length < lim.maxPremises) rolePremises.push(p); else truncated = true }
+  const pushPremise = (raw: ExtractedRolePremise): ExtractedRolePremise => { // C25: canonical OperationKey at extraction time
+    const p = { ...raw, operationHint: canonicalRoleOperationKey(raw.operationHint) }
+    if (rolePremises.length < lim.maxPremises) rolePremises.push(p); else truncated = true
+    return p
+  }
   for (const hs of groups.values()) {
     const guarded = hs.filter(u => urPriv(u).length > 0), priv = hs.filter(isPriv), first = hs[0]!
     if (!hs.some(u => u.guards.length > 0)) continue
@@ -659,13 +691,13 @@ export function extractPolicyModel(input: {
       for (const s of sibs) for (const r of urPriv(s)) counts.set(r, (counts.get(r) ?? 0) + 1)
       const requiredRoles = rankRoles([...counts].filter(([, n]) => n * 2 >= sibs.length).map(([r]) => r))
       const names = sibs.slice(0, 6).map(s => s.name), operationHint = c.routeHint ?? `${verbOf(c.name)} ${c.resource} (${c.name})`
-      const rolePremise: ExtractedRolePremise = {
+      const siblingPremise: ExtractedRolePremise = {
         kind: 'sibling_handler_premise', resource: c.resource, operationHint, requiredRoles, file: c.file, line: c.start,
         evidenceSummary: `${sibs.length} sibling handler(s) on ${c.resource} (${names.join(', ')}) enforce ${requiredRoles.join('|')}; `
           + `${c.name} enforces no role guard${c.mutatesRole ? ' and performs a role-defining mutation' : ''}`,
       }
       if (missingGuardLeads.length >= lim.maxLeads) { truncated = true; break }
-      pushPremise(rolePremise)
+      const rolePremise = pushPremise(siblingPremise)
       missingGuardLeads.push({ guardStrengthTier: 'none', id: `rbac_${fnv(`${c.file}:${c.start}:${c.name}`)}`, language: c.lang, resource: c.resource, file: c.file, line: c.start,
         enclosingSymbol: c.name, operationHint, requiredRoles, guardedSiblings: names, confidence, reason, ...(c.routeHint ? { routeHint: c.routeHint } : {}),
         ...(c.nextActionId ? { nextActionId: c.nextActionId } : {}), rolePremise,

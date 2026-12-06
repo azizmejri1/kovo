@@ -14,6 +14,7 @@
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { mintOperationKey } from '../../protocol/operation-key.ts'
 import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
@@ -27,6 +28,14 @@ import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
  */
 const gqlOperationHint = (kind: string, field: string): string =>
   `POST /graphql#gql:${kind.toLowerCase()}:${field}`
+/**
+ * C25: canonical `OperationKey` of a route-shaped role-premise operation hint (`METHOD /path[#opId]`, minted with the
+ * identity path normalizer so REST keys stay byte-identical); a non-route hint (`delete team (deleteTeam)`) stays verbatim.
+ */
+export function canonicalRoleOperationKey(hint: string): string {
+  const m = /^([A-Za-z]+)\s+(\/\S*)$/.exec(hint.trim())
+  return m ? mintOperationKey({ method: m[1]!, endpoint: m[2]! }) : hint.trim()
+}
 /** Operation key of a NestJS `@Query(..)` / `@Mutation(..)` decorator: explicit `name:` / leading string, else the method name. */
 export function nestGqlOperationHint(kind: string, decoArgs: string, method: string): string {
   const opName =
