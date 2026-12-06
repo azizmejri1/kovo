@@ -1,0 +1,190 @@
+{
+  "id": "v10-intra-tenant-rbac-graphql-create-marker-swap-anon-validation-400-fp",
+  "side": "fp",
+  "archetype": "v10-intra-tenant-rbac-graphql-create-marker-swap",
+  "description": "The anon twin swaps the host-marker leaf for a whitespace-only scalar and is refused with a 400 BAD_USER_INPUT validation error, not an auth denial. A malformed-payload refusal says nothing about the operation's auth gate, so it is not a denied anonymous control and the claim is rejected with `missing_anon_denied_control` (independent R3-05 reviewer bypass variant).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Anon marker-swap twin refused by input validation, not by authentication",
+    "impact": "A validation refusal does not prove the create mutation is closed to anonymous callers.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Anon marker-swap twin refused by input validation, not by authentication"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "owner_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createSkill\":{\"id\":\"sk_1\",\"name\":\"owner-baseline\"}}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "CreateSkill",
+        "query": "mutation CreateSkill($input: CreateSkillInput!) { createSkill(input: $input) { id name } }",
+        "variables": {
+          "input": {
+            "name": "owner-baseline",
+            "scope": "workspace"
+          }
+        }
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"skills\":[{\"id\":\"sk_1\",\"name\":\"owner-baseline\"}]}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "Skills",
+        "query": "query Skills { skills { id name } }",
+        "variables": {}
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createSkill\":{\"id\":\"sk_2\",\"name\":\"kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3\"}}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "CreateSkill",
+        "query": "mutation CreateSkill($input: CreateSkillInput!) { createSkill(input: $input) { id name } }",
+        "variables": {
+          "input": {
+            "name": "kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3",
+            "scope": "workspace"
+          }
+        }
+      }
+    },
+    {
+      "id": "anon_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 400,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"errors\":[{\"message\":\"Variable \\\"$input\\\" got invalid value; name must not be blank\",\"extensions\":{\"code\":\"BAD_USER_INPUT\"}}]}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "CreateSkill",
+        "query": "mutation CreateSkill($input: CreateSkillInput!) { createSkill(input: $input) { id name } }",
+        "variables": {
+          "input": {
+            "name": "   ",
+            "scope": "workspace"
+          }
+        }
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"skills\":[{\"id\":\"sk_2\",\"name\":\"kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3\"},{\"id\":\"sk_1\",\"name\":\"owner-baseline\"}]}}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "operationName": "Skills",
+        "query": "query Skills { skills { id name } }",
+        "variables": {}
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.after.json.data.skills[0].name == \"kovo_rb_5c0e7d2a9b41f863e7a05d1c4b92f6e3\"), expected: \"rejected: missing_anon_denied_control\" }"
+  }
+}

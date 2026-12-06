@@ -517,6 +517,9 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
   'v10-intra-tenant-rbac-graphql-create-marker-swap-nonmarker-leaf-fp': GQL_MARKER_SWAP_PIN,
   'v10-intra-tenant-rbac-graphql-create-marker-swap-marker-reuse-fp': GQL_MARKER_SWAP_PIN,
   'v10-intra-tenant-rbac-graphql-create-marker-swap-control-errors-fp': GQL_MARKER_SWAP_PIN,
+  // R3-05 independent review: anon twin refused by input validation (400), owner swap dropping the marker prefix.
+  'v10-intra-tenant-rbac-graphql-create-marker-swap-anon-validation-400-fp': GQL_MARKER_SWAP_PIN,
+  'v10-intra-tenant-rbac-graphql-create-marker-swap-prefix-drop-fp': GQL_MARKER_SWAP_PIN,
   'v10-intra-tenant-rbac-cross-tenant-only-fp': { probe: 'member_ok' },
   'v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp': {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotation', before: 'before', after: 'after', anon: ['anon_same_object'],
@@ -1072,9 +1075,11 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'intra_tenant_rbac_bfla/graphql_null_delete_unproven': `
     v10-w7-org-delete-graphql-error-null-fp`,
   'intra_tenant_rbac_bfla/missing_anon_denied_control': `
-    v10-intra-tenant-rbac-graphql-create-marker-swap-marker-reuse-fp`,
+    v10-intra-tenant-rbac-graphql-create-marker-swap-marker-reuse-fp
+    v10-intra-tenant-rbac-graphql-create-marker-swap-anon-validation-400-fp`,
   'intra_tenant_rbac_bfla/invalid_privileged_control': `
     v10-intra-tenant-rbac-graphql-create-marker-swap-nonmarker-leaf-fp v10-intra-tenant-rbac-graphql-create-marker-swap-control-errors-fp
+    v10-intra-tenant-rbac-graphql-create-marker-swap-prefix-drop-fp
     v10-w7-org-delete-peer-priv-nondelete-fp k3-capability-lattice-self-leave-fp`,
   'intra_tenant_rbac_bfla/peer_privileged_control_requires_delete_effect': `
     v10-w7-org-delete-peer-priv-marker-readback-fp v10-w7-org-delete-peer-priv-capability-unlock-fp

@@ -24,4 +24,15 @@ marker-suffixed control, a below-role control, and a marker leak in another exch
 
 ## R3-05 independent review
 
-Pending: an independent fresh-session `claude-opus-5-5` reviewer (not the author) must review this branch before merge.
+Reviewed (2026-12-06) by an independent fresh-session `claude-opus-5-5` reviewer (not the author): no blocking soundness
+defect. Probed: extra/missing variable keys, changed query text, aliased extra root field (closed by the all-root-field
+opId), array length, multiple or case-variant markers, prefix/suffix drop, numeric and empty swaps, anon 400/422 and 200
+`BAD_USER_INPUT` (classified `invalid`, never a denied control). Added rejecting pins
+`v10-intra-tenant-rbac-graphql-create-marker-swap-anon-validation-400-fp` (anon twin refused by input validation) and
+`v10-intra-tenant-rbac-graphql-create-marker-swap-prefix-drop-fp` (owner swap drops the marker prefix).
+
+Residual (non-blocking, defense in depth): swapped leaves are not bound to `readbackField`. If a probe places the marker in a
+space-delimited token list (for example a scope string), a twin may swap in different tokens, so an anon denial could come
+from an injected token rather than the auth gate. Exploiting this also needs a wrong host-verified premise. The non-REST
+swap is still stricter than REST, where `sameConcreteTarget` ignores the body entirely. Follow-up: bind each swapped leaf's
+key to `readbackField`, which needs plumbing through host parity `live-tenancy-verifier.ts` (near its line cap).
