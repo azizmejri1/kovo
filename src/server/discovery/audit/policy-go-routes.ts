@@ -170,13 +170,48 @@ function calleeIdents(expr: string): string[] {
   return idents(outer)
 }
 
+/** camelCase / PascalCase words of an identifier (`reqOrgAdminOrTeamAdmin` -> req Org Admin Or Team Admin). */
+const camelWords = (id: string): string[] => id.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+/g) ?? []
+/**
+ * Disjunctive compound middleware (`OrgAdminFolderAdminOrTeamAdmin`, `AdminOrEditorAndFeatureEnabled`) that admits a
+ * lower or resource-scoped principal: never an unconditional org-wide role premise (0-FP direction). Structural split
+ * on the `Or` word; roles come only from the caller's `rolesOf` (no local vocabulary). Any disjunct with no role
+ * (`SignedIn`, `Editor`, `FeatureEnabled`) or two or more distinctly scoped role segments across the disjuncts
+ * (`OrgAdmin` / `FolderAdmin` / `TeamAdmin`) disqualifies the name.
+ */
+function admitsLowerDisjunct(id: string, rolesOf: GoRolesOf): boolean {
+  const words = camelWords(id)
+  const disjuncts: string[][] = [[]]
+  words.forEach((w, i) => {
+    if (w === 'Or' && i > 0 && i < words.length - 1) disjuncts.push([])
+    else disjuncts[disjuncts.length - 1]!.push(w)
+  })
+  if (disjuncts.length < 2) return false
+  const privileged = (name: string): boolean => rolesOf([name], '').length > 0
+  if (disjuncts.some(d => !privileged(d.join('')))) return true
+  const segments = new Set<string>()
+  for (const d of disjuncts) {
+    let acc = ''
+    for (const w of d) {
+      acc += w
+      if (!privileged(w)) continue
+      segments.add(acc)
+      acc = ''
+    }
+  }
+  return segments.size >= 2
+}
+
 /** Roles of one middleware expression, following local alias assignments (cycle-safe). */
 function exprRoles(
-  expr: string,
+  rawExpr: string,
   aliases: ReadonlyMap<string, string>,
   rolesOf: GoRolesOf,
   seen: Set<string>,
 ): string[] {
+  const expr = rawExpr.replace(IDENT_RE, id =>
+    admitsLowerDisjunct(id, rolesOf) ? ' '.repeat(id.length) : id,
+  )
   const callee = calleeIdents(expr)
   const open = expr.indexOf('(')
   const own = [...rolesOf(callee, open >= 0 ? expr.slice(open) : '')]
