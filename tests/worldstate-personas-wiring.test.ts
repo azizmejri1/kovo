@@ -115,7 +115,8 @@ test('every host verify gap classifies to a distinct, dogfood-accepted failedSta
 })
 
 test('claim-free host preflight rejections keep their concrete code as the stage (never opaque claims_missing)', () => {
-  const kernel = (kernelRejectedBy: string | null) => classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: 'claims_missing', kernelRejectedBy })
+  const kernel = (kernelRejectedBy: string | null) =>
+    classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: 'claims_missing', kernelRejectedBy })
   for (const code of ['oob_privileged_persona_forbidden', 'boolean_privileged_persona_forbidden', 'missing_victim_seed_canary']) {
     assert.deepEqual(kernel(code), { failedStage: code, rejectedBy: code })
   }

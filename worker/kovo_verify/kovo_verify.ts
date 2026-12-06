@@ -399,7 +399,8 @@ export async function proveOobCallbackVia(host: ProofHost, input: unknown): Prom
     res = await host.callRpc('prove.oob', { phase: 'finish', handle: started.handle, subscription: started.subscription, ...injected,
       ...num('immediateMs'), timeoutMs, ...str('message') }, timeoutMs + 15_000) as OobCallbackProof
   } else res = await host.callRpc('prove.oob', normalizeProofCapabilities(raw) as ProveIn, timeoutMs + 20_000) as OobCallbackProof
-  if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); recordProofPreflight(host, res, res.claim ? 1 : 0); return res }
+  if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim])
+  recordProofPreflight(host, res, res.claim ? 1 : 0); return res }
 type ProveIn = Record<string, unknown>; const proveArg = (m: string, i: unknown): ProveIn => {
   if (i && typeof i === 'object' && !Array.isArray(i)) return i as ProveIn; throw new Error(`ctx.prove.${m} requires an argument object.`) }
 /** `ctx.prove` = universal + non-AuthZ (`prove.differential` boolean|timing, `prove.injection`, `prove.oob`); SDK + reproducer parity. */
@@ -610,7 +611,11 @@ export class VerifyContext {
   }
   oob_create(label = 'oob', origin?: string): Promise<OobHandle> { return this.oob.mint(label, origin) }; oob_mint(label = 'oob', origin?: string): Promise<OobHandle> { return this.oob.mint(label, origin) }
   oob_poll(handle: OobHandle | string, opts?: number | { timeoutMs?: number; immediateMs?: number }): Promise<OobCheck> { return this.oob.wait(handle, opts) }; oob_check(handle: OobHandle | string): Promise<OobCheck> { return this.oob.check(handle) }
-  private get proofHost(): ProofHost { return { callRpc: this.callRpc.bind(this), recordProofClaims: this.recordProofClaims.bind(this), recordPreflightFailure: (rejectedBy, reason, evidence) => { this._lastPreflightError = { rejectedBy, reason, ...(evidence ? { evidence } : {}) } } } }
+  private get proofHost(): ProofHost {
+    return { callRpc: this.callRpc.bind(this), recordProofClaims: this.recordProofClaims.bind(this),
+      recordPreflightFailure: (rejectedBy, reason, evidence) => {
+        this._lastPreflightError = { rejectedBy, reason, ...(evidence ? { evidence } : {}) } } }
+  }
   private callProof<T extends ProofResultShape>(op: string, input: unknown, errMsg: string, timeoutMs: number,
     hydrateKeys?: readonly string[]): Promise<T> { return callProofVia<T>(this.proofHost, op, input, errMsg, timeoutMs, hydrateKeys) }
   prove_access_boundary(input: AccessBoundaryInput | Record<string, unknown>): Promise<AccessBoundaryProof> { return this.callProof<AccessBoundaryProof>('prove.accessBoundary', input, 'prove_access_boundary requires { controlPersona?, probePersona?, route, method?, boundaryClass?, vulnClass?, expectControlDenied? }.', 70_000, ['control', 'probe']) }

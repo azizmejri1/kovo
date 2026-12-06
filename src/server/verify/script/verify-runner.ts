@@ -352,7 +352,16 @@ async function runAttempt(
           checkpointOps,
         }
       }
-      return { report: { ...base, title: rawTitle, failures: [redact(error instanceof Error ? error.message : 'Invalid result.')], rejectedBy: preflight?.rejectedBy ?? 'claims', missingEvidence: preflight?.missingEvidence ?? ['valid_proof_document'] }, fingerprints: [] }
+      return {
+        report: {
+          ...base,
+          title: rawTitle,
+          failures: [redact(error instanceof Error ? error.message : 'Invalid result.')],
+          rejectedBy: preflight?.rejectedBy ?? 'claims',
+          missingEvidence: preflight?.missingEvidence ?? ['valid_proof_document'],
+        },
+        fingerprints: [],
+      }
     }
     const safeTitle = typeof parsed.title === 'string' ? redact(parsed.title) : null
     if (typeof parsed.nonce === 'string' && parsed.nonce !== nonce) {
