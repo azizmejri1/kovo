@@ -1,0 +1,322 @@
+/**
+ * Multi-line role-set call-argument guards for the polyglot policy-model extractor (`policy-model-extractor.ts`).
+ *
+ * Next.js App Router route handlers, `'use server'` Server Actions and tRPC `.use(...)` chains often hand the allowed
+ * role set to an authorization helper as an object or positional argument that spans several lines:
+ *
+ *   await assertAccess({ userId, access: [{ type: 'org', roles: ['owner', 'manager'] }] })
+ *   if (!isRoleIn(membership.role, ['owner', 'manager'])) return forbidden()
+ *   .use(requireRoleIn({ allowedRoles: ['OWNER', 'ADMIN'] }))
+ *
+ * The line-local guard grammar cannot see the call that encloses a multi-line argument. This pass balances brackets
+ * backwards from each role-set literal to its enclosing call, and emits a guard ONLY when (0-FP direction):
+ *   - the literal is an explicit role set whose every token is a privileged role (an allow set naming `member`,
+ *     `viewer` or an unknown token does not restrict ordinary members);
+ *   - it is a role-set key (`roles:`, or a qualified `allowedRoles:` / `minRole:`; a bare singular `role:` is a
+ *     write payload) reached only through object / array literals, never through a `data:` / `where:` / write key;
+ *     or a positional array argument of the call itself;
+ *   - the call is the condition of a negated `if (!call(..))` whose consequent is an authorization deny (a validation
+ *     error is input checking), or its result is discarded
+ *     (`await call(..);`) / passed to `.use(..)` AND every same-named in-repo definition carries a live deny signal
+ *     (the helper throws / rejects; an unresolved helper never counts). Assigned, returned and property values are
+ *     data, never a guard;
+ *   - a role-keyed object inside an array has no sibling element without a role-set key (`access: [{ roles }, { team }]`
+ *     is an OR of grant paths, so the roles alone restrict nobody).
+ * Language grammar only, zero target-app identifiers; every scan is bounded by the enclosing statement / file.
+ */
+import { maskDeadCode } from './guard-body-liveness.ts'
+import { deniesOnMatch } from './policy-callee-guards.ts'
+
+/** Role / deny vocabulary of the extractor (injected so this module carries no word list of its own). */
+export interface CallArgRoleTools {
+  readonly rolesInArgs: (text: string) => string[]
+  readonly privRoles: (roles: readonly string[]) => string[]
+  /** True when a deny-exit statement carries authorization-deny grammar (`throw new ForbiddenError(..)`). */
+  readonly deniesAuthz: (statement: string) => boolean
+}
+/** Structural shape of an extractor handler / helper unit (1-based inclusive line span). */
+export interface CallArgUnitLike {
+  readonly name: string
+  readonly file: string
+  readonly deco: number
+  readonly start: number
+  readonly end: number
+}
+export interface CallArgSourceFile {
+  readonly rel: string
+  readonly ext: string
+  readonly text: string
+}
+export interface CallArgRoleGuard {
+  readonly line: number
+  readonly roles: readonly string[]
+  readonly text: string
+}
+
+const TS_EXT_RE = /^\.[cm]?[jt]sx?$/
+/** Role-set key + its literal value (group 1 array body, group 2 scalar). */
+const ROLE_SET_KEY_RE =
+  /\b(?:roles|[a-z]\w*Roles?)\s*:\s*(?:\[([^\]]*)\]|('[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+))/g
+const ROLE_SET_KEY_TEST_RE = /\b(?:roles|[a-z]\w*Roles?)\s*:/
+/** Positional array literal of role tokens (group 1 body). */
+const ROLE_ARRAY_RE =
+  /\[\s*((?:'[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+)(?:\s*,\s*(?:'[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+))*)\s*,?\s*\]/g
+const ROLE_ARRAY_TEST_RE = /\[\s*['"A-Z]/
+const PAYLOAD_KEY_RE = /^(?:data|values|create|update|set|where)$/
+const CONTROL_RE = /^(?:if|for|while|switch|catch|return)$/
+const IDENT_CHAR_RE = /[\w$]/
+const NEG_IF_LEAD_RE = /(?:^|\belse)\s*\bif\s*(\()\s*!\s*\(?\s*(?:await\s+)?$/d
+const DISCARDED_LEAD_RE = /^\s*(?:await\s+)?$/
+const USE_ARG_LEAD_RE = /\.\s*use\s*\(\s*$/
+/** Exit statement of a helper body: `throw`, promise `reject(..)`, or a 401 / 403 status response. */
+const DENY_EXIT_RE = /\bthrow\b|\breject\s*\(|\bstatus\s*[:(]\s*40[13]\b/
+
+/** Same-length masking of string / comment contents so bracket balancing never counts quoted or commented text. */
+function maskSource(text: string): string {
+  const blank = (s: string): string => s.replace(/[^\n]/g, ' ')
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, blank)
+    .split('\n')
+    .map(l =>
+      l
+        .replace(/(["'`])(?:\\.|(?!\1).)*\1/g, s => `${s[0]}${blank(s.slice(1, -1))}${s[0]}`)
+        .replace(/\/\/.*$/, blank),
+    )
+    .join('\n')
+}
+
+const prevNonSpace = (mk: string, k: number): number => {
+  let i = k - 1
+  while (i >= 0 && /\s/.test(mk[i]!)) i -= 1
+  return i
+}
+const nextNonSpace = (mk: string, k: number): number => {
+  let i = k
+  while (i < mk.length && /\s/.test(mk[i]!)) i += 1
+  return i
+}
+/** Identifier ending right before index `k` (whitespace skipped). */
+function identBefore(
+  mk: string,
+  k: number,
+): { readonly name: string; readonly start: number } | undefined {
+  const end = prevNonSpace(mk, k) + 1
+  let start = end
+  while (start > 0 && IDENT_CHAR_RE.test(mk[start - 1]!)) start -= 1
+  return start < end && !/^\d/.test(mk.slice(start, end))
+    ? { name: mk.slice(start, end), start }
+    : undefined
+}
+
+interface EnclosingCall {
+  readonly callee: string
+  readonly calleeStart: number
+  readonly open: number
+  /** Unmatched `{` / `[` literal openers between the anchor and the call, innermost first. */
+  readonly path: readonly number[]
+}
+/** Innermost call whose argument list holds index `p`, reached only through object / array literals. */
+function enclosingCall(mk: string, p: number): EnclosingCall | undefined {
+  const path: number[] = []
+  let pending = 0
+  for (let k = p - 1; k >= 0; k -= 1) {
+    const c = mk[k]
+    if (c === ')' || c === ']' || c === '}') pending += 1
+    else if (c === '(' || c === '[' || c === '{') {
+      if (pending > 0) {
+        pending -= 1
+        continue
+      }
+      if (c === '(') {
+        const id = identBefore(mk, k)
+        return id && !CONTROL_RE.test(id.name)
+          ? { callee: id.name, calleeStart: id.start, open: k, path }
+          : undefined
+      }
+      const prev = mk[prevNonSpace(mk, k)]
+      if (prev !== '(' && prev !== ',' && prev !== ':' && prev !== '[') return undefined // block body / index access
+      if (prev === ':') {
+        const key = identBefore(mk, prevNonSpace(mk, k))
+        if (key && PAYLOAD_KEY_RE.test(key.name)) return undefined
+      }
+      path.push(k)
+    }
+  }
+  return undefined
+}
+
+/** Index of the bracket closing the opener at `open` (or -1). */
+function closeOf(mk: string, open: number): number {
+  for (let k = open, depth = 0; k < mk.length; k += 1) {
+    const c = mk[k]
+    if (c === '(' || c === '[' || c === '{') depth += 1
+    else if ((c === ')' || c === ']' || c === '}') && (depth -= 1) === 0) return k
+  }
+  return -1
+}
+
+/** Top-level elements of the array literal opened at `open` (source text, same offsets as the mask). */
+function arrayElements(src: string, mk: string, open: number): string[] {
+  const close = closeOf(mk, open),
+    out: string[] = []
+  if (close < 0) return out
+  let from = open + 1
+  for (let k = from, depth = 0; k <= close; k += 1) {
+    const c = mk[k]
+    if (c === '(' || c === '[' || c === '{') depth += 1
+    else if (c === ')' || c === ']' || c === '}') depth -= 1
+    if ((c === ',' && depth === 0) || k === close) {
+      if (src.slice(from, k).trim()) out.push(src.slice(from, k))
+      from = k + 1
+    }
+  }
+  return out
+}
+
+/** Start of the statement holding `k`: after the previous `;` / `{` / `}`, or an ASI newline outside any bracket. */
+function statementStart(mk: string, k: number): number {
+  let i = k - 1
+  while (i >= 0 && mk[i] !== ';' && mk[i] !== '{' && mk[i] !== '}') i -= 1
+  let start = i + 1
+  for (let j = start, depth = 0; j < k; j += 1) {
+    const c = mk[j]
+    if (c === '(' || c === '[') depth += 1
+    else if (c === ')' || c === ']') depth -= 1
+    else if (c === '\n' && depth <= 0) start = j + 1
+  }
+  return start
+}
+
+/** Start of the member chain ending at the callee (`this.authz.check` -> `this`). */
+function chainStart(mk: string, calleeStart: number): number {
+  let start = calleeStart
+  for (;;) {
+    let dot = prevNonSpace(mk, start)
+    if (mk[dot] !== '.') return start
+    if (mk[dot - 1] === '?') dot -= 1
+    const id = identBefore(mk, dot)
+    if (!id) return start
+    start = id.start
+  }
+}
+
+/**
+ * True when the negated `if (!call(..))` opened by the lead's `(` has a deny consequent carrying authorization-deny
+ * grammar (`throw new ForbiddenError(..)`, a 403 response); a validation error is input checking, not a role gate.
+ */
+function negatedIfDenies(
+  src: string,
+  mk: string,
+  lines: readonly string[],
+  ifOpen: number,
+  tools: CallArgRoleTools,
+): boolean {
+  const close = closeOf(mk, ifOpen)
+  if (close < 0) return false
+  const lineEnd = src.indexOf('\n', close),
+    stop = lineEnd < 0 ? src.length : lineEnd
+  const closeLine = src.slice(0, close).split('\n').length
+  const cond = mk.slice(ifOpen, close + 1).replace(/\s+/g, ' '),
+    tail = src.slice(close + 1, stop)
+  const post = lines.slice(closeLine, closeLine + 3).join('\n')
+  const consequent = `${tail} ${post.replace(/^\s*[{}]?\s*/, '')}`.trim()
+  return deniesOnMatch('if ', `${cond}${tail}`, post) && tools.deniesAuthz(consequent)
+}
+
+/** Every token of a role-set literal is a privileged role. */
+function privilegedSet(list: string, tools: CallArgRoleTools): string[] {
+  const tokens = list
+    .split(',')
+    .map(t => t.trim())
+    .filter(Boolean)
+  const roles = tools.rolesInArgs(list)
+  const allRoles = tokens.length > 0 && tokens.every(t => tools.rolesInArgs(t).length > 0)
+  return allRoles && roles.length > 0 && tools.privRoles(roles).length === roles.length ? roles : []
+}
+
+/**
+ * Role-set call-argument guards per unit. `units` resolve both the guarded unit (innermost span holding the anchor line)
+ * and the callee deny evidence: every same-named unit has a live deny-exit statement with authorization-deny grammar
+ * (a helper that only throws validation errors, or never exits, is not a guard).
+ */
+export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
+  files: readonly CallArgSourceFile[],
+  units: readonly U[],
+  tools: CallArgRoleTools,
+): Map<U, CallArgRoleGuard[]> {
+  const denies = new Map<string, boolean>(),
+    byFile = new Map<string, U[]>(),
+    out = new Map<U, CallArgRoleGuard[]>()
+  const textOf = new Map(files.map(f => [f.rel, f.text])),
+    live = new Map<string, readonly string[]>()
+  const liveLines = (rel: string): readonly string[] => {
+    let ls = live.get(rel)
+    if (!ls) live.set(rel, (ls = maskDeadCode(textOf.get(rel) ?? '').split('\n')))
+    return ls
+  }
+  const denyExit = (u: U): boolean => {
+    const ls = liveLines(u.file)
+    for (let k = u.start - 1; k < u.end && k < ls.length; k += 1) {
+      if (DENY_EXIT_RE.test(ls[k]!) && tools.deniesAuthz(`${ls[k]} ${ls[k + 1] ?? ''}`)) return true
+    }
+    return false
+  }
+  for (const u of units) {
+    denies.set(u.name, (denies.get(u.name) ?? true) && denyExit(u))
+    const list = byFile.get(u.file)
+    if (list) list.push(u)
+    else byFile.set(u.file, [u])
+  }
+  for (const f of files) {
+    const owners = byFile.get(f.rel)
+    if (!owners || !TS_EXT_RE.test(f.ext)) continue
+    if (!ROLE_SET_KEY_TEST_RE.test(f.text) && !ROLE_ARRAY_TEST_RE.test(f.text)) continue
+    const lines = liveLines(f.rel),
+      src = lines.join('\n'),
+      mk = maskSource(src)
+    const anchors: Array<{
+      readonly at: number
+      readonly roles: string[]
+      readonly keyed: boolean
+    }> = []
+    for (const m of src.matchAll(ROLE_SET_KEY_RE)) {
+      if (mk[m.index] === src[m.index])
+        anchors.push({ at: m.index, roles: privilegedSet(m[1] ?? m[2] ?? '', tools), keyed: true })
+    }
+    for (const m of src.matchAll(ROLE_ARRAY_RE)) {
+      const prev = mk[prevNonSpace(mk, m.index)],
+        next = mk[nextNonSpace(mk, m.index + m[0].length)]
+      if (mk[m.index] === '[' && (prev === '(' || prev === ',') && (next === ',' || next === ')')) {
+        anchors.push({ at: m.index, roles: privilegedSet(m[1] ?? '', tools), keyed: false })
+      }
+    }
+    for (const a of anchors) {
+      if (a.roles.length === 0) continue
+      const call = enclosingCall(mk, a.at)
+      if (!call || (a.keyed ? call.path.length === 0 : call.path.length > 0)) continue
+      const holder = call.path[0],
+        arr = call.path[1]
+      if (holder !== undefined && arr !== undefined && mk[arr] === '[' && mk[holder] === '{') {
+        if (!arrayElements(src, mk, arr).every(el => ROLE_SET_KEY_TEST_RE.test(el))) continue // OR of grant paths
+      }
+      const head = chainStart(mk, call.calleeStart),
+        lead = mk.slice(statementStart(mk, head), head)
+      const negIf = NEG_IF_LEAD_RE.exec(lead)
+      const guarded = negIf
+        ? negatedIfDenies(src, mk, lines, head - lead.length + negIf.indices![1]![0], tools)
+        : (DISCARDED_LEAD_RE.test(lead) || USE_ARG_LEAD_RE.test(lead)) &&
+          denies.get(call.callee) === true
+      if (!guarded) continue
+      const line = src.slice(0, a.at).split('\n').length
+      const unit = owners
+        .filter(u => u.deco <= line && line <= u.end)
+        .sort((x, y) => y.deco - x.deco)[0]
+      if (!unit) continue
+      out.set(unit, [
+        ...(out.get(unit) ?? []),
+        { line, roles: a.roles, text: `${call.callee}(..)` },
+      ])
+    }
+  }
+  return out
+}
