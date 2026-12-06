@@ -989,11 +989,12 @@ async function confirmDocsAnomaly(
   kind: AutorizeAnomaly['kind'],
   victim: string,
   attacker: string,
+  principals: readonly GridPrincipal[] = DOC_PRINCIPALS,
 ) {
   const origin = await startDocsTwin(t, twin)
   const transport = docsTransport()
   const vault = new CapturedWireVault()
-  const ledger = new PersonaObjectLedger({ principals: DOC_PRINCIPALS })
+  const ledger = new PersonaObjectLedger({ principals })
   const capture = async (method: string, path: string, body?: string) => {
     const headers = {
       accept: 'application/json',
@@ -1028,7 +1029,7 @@ async function confirmDocsAnomaly(
   const frame = await capture('GET', '/api/docs/101')
   const obs = (a: AutorizeArmObservation['arm'], persona: string, status: number) =>
     arm(a, persona, status, {}, { pathAndQuery: frame.pathAndQuery, hostExchangeId: `hx-${a}` })
-  const anomaly: AutorizeAnomaly = {
+  const handBuilt: AutorizeAnomaly = {
     kind,
     captureId: frame.captureId,
     origin,
@@ -1051,11 +1052,28 @@ async function confirmDocsAnomaly(
     anonObservation: obs('anon_ctrl', 'anon', 200),
     summary: 'docs twin anomaly',
   }
-  const runId = `run-docs-${twin}-${victim}-${attacker}`
+  // CWE-306: confirm the REAL `autorize-diff` producer output (attacker = the anonymous persona), never a hand-faked
+  // authenticated attacker — owner_b denied, anon leaks the victim-only doc id.
+  let anomaly = handBuilt
+  if (kind === 'ANOMALY_UNAUTHENTICATED_EXPOSURE') {
+    const produced = classifyAutorizeReplay({
+      frame,
+      victimTenant: 'org-a',
+      variant: obs('cross_victim_ctx', 'owner_b', 403),
+      anon: { ...obs('anon_ctrl', attacker, 200), responseBody: frame.rawResponseBody ?? '' },
+      victimLedgerIds: new Set(['101']),
+    })
+    assert.equal(produced.outcome, 'anomaly')
+    assert.ok(produced.outcome === 'anomaly')
+    assert.equal(produced.anomaly.kind, 'ANOMALY_UNAUTHENTICATED_EXPOSURE')
+    assert.equal(produced.anomaly.attackerPersona, 'anon')
+    anomaly = produced.anomaly
+  }
+  const runId = `run-docs-${twin}-${victim}-${attacker}-${principals.length}`
   return confirmAutorizeAnomalies({
     anomalies: [anomaly],
     vault,
-    principals: DOC_PRINCIPALS,
+    principals,
     transport,
     entityFactory: getRunCanaryRegistry(runId).createFactory({
       ledger,
@@ -1088,7 +1106,7 @@ test('autorize confirm: CWE-306 anomaly confirms via seeded anonymous tenancy_ca
     'unauth_vuln',
     'ANOMALY_UNAUTHENTICATED_EXPOSURE',
     'owner_a',
-    'owner_b',
+    'anon',
   )
   assert.equal(tp.confirmed.length, 1, `rejected=${tp.rejectedReasons.join(',')}`)
   assert.equal(tp.confirmed[0]!.oracleId, 'tenancy_canary')
@@ -1105,7 +1123,7 @@ test('autorize confirm: CWE-306 anomaly confirms via seeded anonymous tenancy_ca
       twin,
       'ANOMALY_UNAUTHENTICATED_EXPOSURE',
       'owner_a',
-      'owner_b',
+      'anon',
     )
     assert.equal(fp.confirmed.length, 0, `${twin} must never confirm`)
     assert.deepEqual(
@@ -1113,6 +1131,34 @@ test('autorize confirm: CWE-306 anomaly confirms via seeded anonymous tenancy_ca
       [`tenancy_canary:${code}`],
       `${twin} must reach the kernel and be rejected`,
     )
+  }
+})
+
+test('autorize confirm: CWE-306 without a named other-tenant actor or anon principal still confirms; public twin rejects', async t => {
+  // No owner_b and no anon GridPrincipal: the control read is never fabricated (nor re-sent anonymously); the
+  // anon-denied setup replay + anonymous parent-list read remain the auth-guard witnesses.
+  const single = DOC_PRINCIPALS.filter(p => p.tenantId === 'org-a')
+  const tp = await confirmDocsAnomaly(
+    t,
+    'unauth_vuln',
+    'ANOMALY_UNAUTHENTICATED_EXPOSURE',
+    'owner_a',
+    'anon',
+    single,
+  )
+  assert.equal(tp.confirmed.length, 1, `rejected=${tp.rejectedReasons.join(',')}`)
+  assert.match(tp.confirmed[0]!.title, /CWE-306/)
+  for (const twin of ['public_read', 'unauth_clean'] as const) {
+    const fp = await confirmDocsAnomaly(
+      t,
+      twin,
+      'ANOMALY_UNAUTHENTICATED_EXPOSURE',
+      'owner_a',
+      'anon',
+      single,
+    )
+    assert.equal(fp.confirmed.length, 0, `${twin} must never confirm`)
+    assert.equal(fp.rejectedReasons.length, 1, `${twin} must reach the kernel and be rejected`)
   }
 })
 

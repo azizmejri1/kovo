@@ -34,7 +34,11 @@ import {
 import type { ScopedProofLedger } from './engine-types.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import { inferEntityKindFromPath } from './persona-object-ledger.ts'
-import { rankOfRole, type SweepActorProfile } from './principal-topology.ts'
+import {
+  rankOfRole,
+  type resolveMatrixSweepActors,
+  type SweepActorProfile,
+} from './principal-topology.ts'
 
 export type { SweepActorProfile }
 
@@ -121,6 +125,34 @@ let floorPlanSeq = 0
 export const is2xxStatus = (status: number): boolean => status >= 200 && status < 300
 export const normTenantId = (v: string | null | undefined): string =>
   (v ?? '').trim().toLowerCase().replace(/_/g, '-')
+/**
+ * Victim + attacker actors for one anomaly. `ANOMALY_UNAUTHENTICATED_EXPOSURE` carries the anonymous persona as its
+ * attacker (the probe runs with zero credentials via `anonId`), so its attacker slot instead names a real authenticated
+ * other-tenant actor for the cross-tenant negative control read, falling back to the anon actor (control skipped).
+ */
+export function resolveAutorizeAnomalyActors(
+  anomaly: AutorizeAnomaly,
+  actors: ReturnType<typeof resolveMatrixSweepActors>,
+): { victimActor: SweepActorProfile | null; attackerActor: SweepActorProfile | null } {
+  const victimTenant = normTenantId(anomaly.victimTenant)
+  const victimActor =
+    actors.byId.get(anomaly.ownerPersona) ??
+    actors.pairs.find(p => normTenantId(p.victim.tenant) === victimTenant)?.victim ??
+    actors.victimOwner
+  if (anomaly.kind !== 'ANOMALY_UNAUTHENTICATED_EXPOSURE') {
+    return { victimActor, attackerActor: actors.byId.get(anomaly.attackerPersona) ?? null }
+  }
+  const tenant = normTenantId(victimActor?.tenant ?? anomaly.victimTenant)
+  const isOtherTenant = (a: SweepActorProfile): boolean =>
+    !a.anonymous && normTenantId(a.tenant) !== tenant
+  const otherTenantActor =
+    actors.pairs.find(p => normTenantId(p.victim.tenant) === tenant && isOtherTenant(p.attacker))
+      ?.attacker ??
+    [...actors.byId.values()].find(isOtherTenant) ??
+    null
+  return { victimActor, attackerActor: otherTenantActor ?? actors.anon }
+}
+
 export const safeWireHeaders = (h: Readonly<Record<string, string>>): Record<string, string> => ({
   ...captureRequestHeaders(h).headers,
 })

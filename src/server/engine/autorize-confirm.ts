@@ -39,6 +39,7 @@ import {
   readFallbackEvent,
   rebindFrameEntityId,
   restParentPath,
+  resolveAutorizeAnomalyActors,
   resolveEntityKindHints,
   resolveHostRolePremiseForAutorize,
   safeWireHeaders,
@@ -226,13 +227,7 @@ export async function confirmAutorizeAnomalies(
       for (const anomaly of items) {
         if (stopped()) break
         const frame = deps.vault.getById(anomaly.captureId)
-        const victimActor =
-          actors.byId.get(anomaly.ownerPersona) ??
-          actors.pairs.find(
-            p => normTenantId(p.victim.tenant) === normTenantId(anomaly.victimTenant),
-          )?.victim ??
-          actors.victimOwner
-        const attackerActor = actors.byId.get(anomaly.attackerPersona)
+        const { victimActor, attackerActor } = resolveAutorizeAnomalyActors(anomaly, actors)
         const replayExIds = [anomaly.hostExchangeIds.variant, anomaly.hostExchangeIds.anon]
         if (!frame || !victimActor || !attackerActor) {
           dossiers.push(
@@ -494,7 +489,11 @@ async function attemptSeededRead(
       : null
     const parent = await readParent(ctx.anonId)
     anons.push(...[guard?.ex, parent?.ex].filter(e => e !== undefined))
-    if (normTenantId(attackerActor.tenant) !== normTenantId(victimActor.tenant)) {
+    // Named other-tenant control only: an anonymous "tenant" read would trip the public-leak veto.
+    if (
+      !attackerActor.anonymous &&
+      normTenantId(attackerActor.tenant) !== normTenantId(victimActor.tenant)
+    ) {
       const tenantRead = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs, boundReq)
       if (tenantRead) controls.push(tenantRead.ex)
     }

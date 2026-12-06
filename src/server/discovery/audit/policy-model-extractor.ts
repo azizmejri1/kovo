@@ -32,6 +32,7 @@ import { collectCallArgRoleGuards } from './policy-call-arg-guards.ts' // multi-
 import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' // Go route-group table -> METHOD /full/path
 import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.rb + filters + Pundit -> METHOD /full/path
 import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
+import { JAVA_RAILS_PREFILTER_RE, javaMethodOverridesClassSecurity, javaRailsGuardRules } from './policy-java-rails-extractors.ts'
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
   | 'role_procedure' | 'policy_authorize' | 'before_action' | 'middleware' | 'policy_method' | 'permission_class' | 'dependency'
@@ -153,9 +154,7 @@ const GUARD_RULES: readonly GuardRule[] = [
     (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) && !isOptOutGuard(m[1]!) ? named(m[1]) : undefined)],
   [/@(?:RequirePermissions?|Permissions|CheckPolicies|CheckAbility)\s*\(\s*['"]?([\w:.-]*)/g, 'permission_decorator', L('typescript'),
     m => ({ action: m[1] || 'permission' })],
-  [/@PreAuthorize\(\s*"([^"]*)"/g, 'role_decorator', L('java'), m => args(m[1])],
-  [/@(?:Secured|RolesAllowed)\s*\(\s*\{?([^)}]*)/g, 'role_decorator', L('java'), m => args(m[1])],
-  [/\b(?:[rR]equire|[aA]ssert|[hH]as|[cC]heck|[eE]nsure)(?:Any)?Roles?\s*\(([^)]*)\)/g, 'role_call', null, m => args(m[1])],
+  [/\b(?:[rR]equire|[aA]ssert|[hH]as|[cC]heck|[eE]nsure)(?:Any)?Roles?\s*\(([^)]*)\)/g, 'role_call', null, (m, b) => (/@(?:Pre|Post)Authorize\b[^\n]*$/.test(b) ? undefined : args(m[1]))],
   [/\b(?:has_role\?|has_any_role\?|require_role|ensure_role|check_role)\s*\(?([^)\n]*)/g, 'role_call', L('ruby', 'python'), m => args(m[1])],
   [/\b(?:require|assert|ensure|must|check|verify|only)\w{0,16}?(?:admin|owner|superuser|staff|manager|maintainer)\w*[!?]?/gi,
     'role_call', null, m => named(m[0])],
@@ -188,10 +187,12 @@ const GUARD_RULES: readonly GuardRule[] = [
   }],
   [/\b(?:Depends|Security)\(\s*(\w+)\s*(?:\(([^)]*)\))?/g, 'dependency', L('python'),
     m => ({ roles: rankRoles([...rolesInArgs(m[2] ?? ''), ...rolesInName(m[1] ?? '')]), refs: [m[1] ?? ''] })],
+  ...javaRailsGuardRules({ rolesInArgs, rolesInName, privRoles, rankRoles }), // Spring SpEL / JSR-250 / XWiki rights / Rails predicates
 ]
 const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|superuser|procedure|secured|gate::|middleware|depends/i
 const GUARD_PREFILTER_B = /security\(|passes_test|only|manager|maintainer|moderator|\bcan\b|->can/i
-const hasGuardWords = (text: string): boolean => GUARD_PREFILTER_A.test(text) || GUARD_PREFILTER_B.test(text)
+const hasGuardWords = (text: string): boolean =>
+  GUARD_PREFILTER_A.test(text) || GUARD_PREFILTER_B.test(text) || JAVA_RAILS_PREFILTER_RE.test(text)
 
 function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = '', post: () => string = () => ''): Guard[] {
   if (!hasGuardWords(text)) return []
@@ -618,6 +619,12 @@ export function extractPolicyModel(input: {
     return { ...g, roles: rankRoles(roles) }
   }
   const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles), vacuousGuards = collectVacuousGuardNames(index.files) // OWN guards, pre-resolution; body-inspected vacuous guard classes
+  const fileLines = new Map<string, readonly string[]>()
+  const linesOf = (rel: string): readonly string[] | undefined => {
+    let ls = fileLines.get(rel)
+    if (!ls) { const text = fileByRel.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
+    return ls
+  }
   const guardIndex = withMixinFactoryVerdicts(vacuousGuards, collectMixinFactoryVerdicts(index.files)) // + arrow `mixin(class ..)`
   const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
     .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
@@ -628,7 +635,9 @@ export function extractPolicyModel(input: {
   for (const p of parsed) {
     for (const u of p.units) {
       const lname = u.name.toLowerCase(), helperHits = [...helperRoles].filter(([h]) => h !== u.name && !helperRoles.has(u.name) && u.tokens.has(h))
-      const classGs = p.classGuards.filter(x => x.cls === u.cls && (!x.g.only || x.g.only.includes(lname)) && !(x.g.except ?? []).includes(lname)).map(x => x.g)
+      const ownSecurity = u.lang === 'java' && javaMethodOverridesClassSecurity(linesOf(u.file), u.deco, u.start) // replaces class-level
+      const classGs = ownSecurity ? [] : p.classGuards
+        .filter(x => x.cls === u.cls && (!x.g.only || x.g.only.includes(lname)) && !(x.g.except ?? []).includes(lname)).map(x => x.g)
       const exact = routes.get(`${u.resource}#${lname}`) ?? [], byName = u.handlerLike ? routes.get(`#${lname}`) ?? [] : []
       if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
       u.routeHint ??= (exact[0] ?? byName[0])?.hint; if (unanchoredRouteHint(u.routeHint)) delete u.routeHint // `GET /:a/:b` binds every route
@@ -733,12 +742,6 @@ export function extractPolicyModel(input: {
   for (const p of extractSchemaRolePremises([...index.files, ...specs.files], SCHEMA_TOOLS)) pushPremise(p)
   // v11 recall leads: tier every handler; weakly guarded sensitive handlers (incl. privileged reads) become upstream leads.
   const guardTierCounts = emptyTierCounts(), guardLevelLeads: GuardLevelLead[] = [], leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
-  const fileLines = new Map<string, readonly string[]>()
-  const linesOf = (rel: string): readonly string[] | undefined => {
-    let ls = fileLines.get(rel)
-    if (!ls) { const text = fileByRel.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
-    return ls
-  }
   for (const hs of groups.values()) {
     for (const u of hs) {
       const guardTier = guardStrengthTierOf(u.guards)

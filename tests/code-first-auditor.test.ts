@@ -23,7 +23,10 @@ import {
   type CodeAuditorTurnDriver,
   type CodeAuditorTurnRequest,
 } from '../src/server/engine/code-auditor-worker.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
+import {
+  OPTION7_PI_TOOLS,
+  extractActionsFromContent,
+} from '../src/server/engine/live-turn-driver.ts'
 import {
   runOption7V9Engine,
   type Option7EngineDeps,
@@ -34,7 +37,10 @@ import {
   SwarmBlackboard,
   blueprintCanonicalKey,
 } from '../src/server/engine/swarm-blackboard.ts'
-import { SWARM_MAX_BLUEPRINT_UNITS } from '../src/server/run-safety-budgets.ts'
+import {
+  OPTION7_BRANCH_STALL_TURNS,
+  SWARM_MAX_BLUEPRINT_UNITS,
+} from '../src/server/run-safety-budgets.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
 import {
   defaultSwarmContextBudget,
@@ -597,5 +603,80 @@ describe('Code Auditor entrypoint index + two-track blueprints', () => {
     }))
     assert.equal(summary.stopReason, 'complete')
     assert.ok(!kickoffText(requests[0]!).includes('Code Auditor entrypoint index'))
+  })
+
+  /** Exactly what the live driver hands the auditor for a text-only (zero tool call) assistant turn. */
+  const textOnlyTurn = (text: string) => ({
+    actions: extractActionsFromContent([{ type: 'text', text }]),
+    text,
+  })
+
+  it('a mid-audit text-only turn is an idle turn: the auditor is nudged and keeps auditing', async () => {
+    const { summary, requests, briefs, events, results } = await runAuditor(
+      whiteBoxKnowledge,
+      async req => {
+        if (req.turn === 1)
+          return { actions: [{ tool: 'grep_source', callId: 'c1', pattern: 'fetch' }] }
+        if (req.turn === 2)
+          return textOnlyTurn('Continuing audit. Let me trace outbound fetch sinks next.')
+        if (req.turn === 3)
+          return {
+            actions: [
+              { ...blueprint('ssrf', 'POST', '/api/export', 'src/export.ts'), callId: 'c2' },
+              { tool: 'repo_search', callId: 'c3', query: 'export' },
+            ],
+          }
+        return { actions: [{ tool: 'complete', callId: 'c4', reason: 'both tracks exhausted' }] }
+      },
+    )
+    assert.equal(summary.stopReason, 'complete', 'the text-only turn did not end the audit')
+    assert.equal(summary.turnsUsed, 4)
+    assert.equal(summary.blueprintsEmitted, 1)
+    assert.equal(briefs.length, 1)
+    const nudged = (n: number) => String(requests[n]!.messages.at(-1)?.content)
+    assert.match(nudged(2), /Continue your audit using read_source, grep_source, repo_search/)
+    assert.ok(!/Continue your audit/.test(nudged(3)), 'the nudge clears once tools resume')
+    assert.ok(events.some(e => e.kind === 'swarm.code_auditor.idle_nudge'))
+    assert.ok(
+      results.some(r => r.includes('TEXT_ONLY_TURN')),
+      'the text-only turn keeps a durable row answered with the nudge',
+    )
+  })
+
+  it('consecutive text-only turns stall through the shared idle counter (no new turn cap)', async () => {
+    const { summary } = await runAuditor(whiteBoxKnowledge, async () => textOnlyTurn('Thinking.'))
+    assert.equal(summary.stopReason, 'stalled')
+    assert.equal(summary.turnsUsed, OPTION7_BRANCH_STALL_TURNS)
+  })
+
+  it('refuses a zero-blueprint complete() once until the repo is searched', async () => {
+    const { summary, results, events } = await runAuditor(whiteBoxKnowledge, async req =>
+      req.turn === 2
+        ? { actions: [{ tool: 'repo_search', callId: 'r1', query: 'action' }] }
+        : { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'leads checked' }] },
+    )
+    assert.ok(results[0]!.includes('PREMATURE_COMPLETE'), 'first premature complete() is refused')
+    assert.equal(summary.stopReason, 'complete')
+    assert.equal(summary.turnsUsed, 3)
+    assert.equal(
+      events.filter(e => e.kind === 'swarm.code_auditor.premature_complete_refused').length,
+      1,
+    )
+  })
+
+  it('refuses the premature complete() only once, and never after a blueprint', async () => {
+    const stubborn = await runAuditor(whiteBoxKnowledge, async () => ({
+      actions: [{ tool: 'complete', reason: 'nothing found' }],
+    }))
+    assert.equal(stubborn.summary.stopReason, 'complete')
+    assert.equal(stubborn.summary.turnsUsed, 2)
+    const emitted = await runAuditor(whiteBoxKnowledge, async () => ({
+      actions: [
+        blueprint('bola', 'GET', '/api/reports/:id', 'src/reports.ts'),
+        { tool: 'complete', reason: 'done' },
+      ],
+    }))
+    assert.equal(emitted.summary.turnsUsed, 1)
+    assert.ok(!emitted.results.some(r => r.includes('PREMATURE_COMPLETE')))
   })
 })

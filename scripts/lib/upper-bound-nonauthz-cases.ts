@@ -19,7 +19,9 @@
  *   `AND 1=1` base, keeping the baseline a healthy 200.
  * - Label Studio: the project import-from-URL path fetches a caller-supplied URL server-side (CVE-2023-47116); the
  *   clean twin routes the same import through the guarded `tasks_from_url` validation. The host mints the OOB
- *   carrier, so the spec never contains a callback host.
+ *   carrier, so the spec never contains a callback host. The injection MUST be `application/x-www-form-urlencoded`
+ *   (`url=<canaryUrl>`): 1.9.1 treats a JSON body as an inline task array, so only the form-encoded `url=` field
+ *   reaches `tasks_from_url` and produces the server-side fetch.
  * - The unauthenticated CWE-306 server-settings mutation (`app: directus`, the farm's Missing-Authentication model):
  *   `PATCH /settings` writes the administrator-only `directus_settings` singleton (`controllers/settings.ts`). The same
  *   Mode-D trace reads the settings, mutates one field, and reads it back; the anonymous caller is denied on both
@@ -220,6 +222,17 @@ const CHATWOOT_CONTACTS_FILTER_SQLI: FarmFields = {
 
 const LABEL_STUDIO_IMPORT = '/api/projects/:projectId/import'
 
+/**
+ * Label Studio 1.9.1 `POST /api/projects/<id>/import` only reaches `tasks_from_url` (the server-side fetch,
+ * `data_import.py`) for a form-encoded `url=` field. A JSON body is parsed as an inline task array (or rejected as a
+ * malformed import payload), so the SSRF primitive never fires; the host-minted canary URL therefore has to travel as
+ * the raw `url=<canaryUrl>` form value. The placeholder stays literal (`url={{canaryUrl}}`) because the prove.oob host
+ * executor substitutes the minted URL by plain string replace before sending — URL-encoding the placeholder would hide
+ * it from that substitution pass. Colons/slashes are valid unescaped in `application/x-www-form-urlencoded` values, so
+ * the rendered body parses back to the exact canary URL on both twins.
+ */
+const FORM_HEADERS = Object.freeze({ 'content-type': 'application/x-www-form-urlencoded' })
+
 const LABEL_STUDIO_SSRF_OOB: FarmFields = {
   app: 'label-studio',
   oracleFamily: 'oob_custody',
@@ -243,8 +256,8 @@ const LABEL_STUDIO_SSRF_OOB: FarmFields = {
               inject: {
                 target: `/api/projects/${project}/import`,
                 method: 'POST',
-                headers: JSON_HEADERS,
-                body: JSON.stringify([{ url: '{{canaryUrl}}' }]),
+                headers: FORM_HEADERS,
+                body: 'url={{canaryUrl}}',
                 as: rt.roles.victim,
               },
               vulnClass: 'ssrf',
