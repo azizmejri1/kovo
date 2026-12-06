@@ -16,6 +16,7 @@ import {
   type HostStampedBooleanPair,
 } from '../../proof-receipt.ts'
 import { asRecord, TranscriptStore, type VerifyCanaryBroker } from '../../verify-claims.ts'
+import { describeArgKeys } from './differential-arg-shaping.ts'
 
 export type ProveHttpExchangeResult = {
   exchangeId: string
@@ -166,6 +167,23 @@ function normalizeBodyAndHeaders(
   return { body: serialized, ...(nextHeaders ? { headers: nextHeaders } : {}) }
 }
 
+/** Arm body with the same precedence as `ctx.http` (`body`, then `jsonBody`, `json`, `textBody`): never silently dropped. */
+function armBodyOf(arm: Record<string, unknown>): unknown {
+  if (arm.body !== undefined) return arm.body
+  if (arm.jsonBody !== undefined) return arm.jsonBody
+  return arm.json !== undefined ? arm.json : arm.textBody
+}
+
+/** Actionable target-shape error naming the accepted keys and the keys actually received (names only, never values). */
+function targetShapeError(raw: unknown): Error {
+  const rec = asRecord(raw)
+  const got = rec ? `object keys [${describeArgKeys(rec)}]` : typeof raw
+  return new Error(
+    'HTTP target requires a path/URL string or object: pass "/path" or { url|path|pathAndQuery|endpoint|route, method, ' +
+      `json|body, headers, persona } (got ${got}).`,
+  )
+}
+
 export function normalizeArmTarget(
   defaultOrigin: string | undefined,
   input: unknown,
@@ -186,7 +204,7 @@ export function normalizeArmTarget(
       return { ...(fallbackOrigin ? { origin: fallbackOrigin } : {}), path }
     }
     const rec = asRecord(rawTarget)
-    if (!rec) throw new Error('HTTP target requires a path/URL string or object.')
+    if (!rec) throw targetShapeError(rawTarget)
     const direct = rec.url ?? rec.path ?? rec.pathAndQuery ?? rec.endpoint ?? rec.route
     if (typeof direct === 'string' && direct.trim()) {
       const res = split(direct, typeof rec.origin === 'string' ? rec.origin : fallbackOrigin)
@@ -210,7 +228,7 @@ export function normalizeArmTarget(
         path: nested.path,
       }
     }
-    throw new Error('HTTP target requires a path/URL string or object.')
+    throw targetShapeError(rec)
   }
 
   const rec = asRecord(input)
@@ -222,7 +240,7 @@ export function normalizeArmTarget(
   const target = split(targetSrc, defaultOrigin)
   const merged: Record<string, unknown> = { ...(rec ?? {}), ...nestedOpts, ...overrides }
   const rawHeaders = asRecord(merged.headers) as Record<string, string> | null
-  const { body, headers } = normalizeBodyAndHeaders(merged.body, rawHeaders ?? undefined)
+  const { body, headers } = normalizeBodyAndHeaders(armBodyOf(merged), rawHeaders ?? undefined)
   const rawPersona = merged.persona ?? merged.as_persona ?? merged.as
   const persona = cleanPersona(rawPersona)
   const role =

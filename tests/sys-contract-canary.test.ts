@@ -123,10 +123,18 @@ import {
 } from '../src/server/engine/tools/verify-finding.ts'
 import { PROMOTE_CAPABILITY_RPC_OP, UNIVERSAL_PROVE_OPS, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import {
+  NON_AUTHZ_PROVE_SDK_METHODS,
   UNIVERSAL_PROVE_SDK_METHODS,
   VERIFY_FINDING_MODE_D_PROVE_GUIDE,
   withReproducerPrimitives,
 } from '../src/server/verify/script/plain-reproducer-shim.ts'
+import { NON_AUTHZ_ORACLE_IDS, nonAuthzScriptUsageHint } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
+import {
+  BOOLEAN_DIFF_EXAMPLE_ARGS,
+  BOOLEAN_DIFF_SCRIPT_EXAMPLE,
+  shapeDifferentialArgs,
+} from '../src/server/verify/inline/differential-arg-shaping.ts'
+import { checkArmIdentityParity, normalizeArmTarget } from '../src/server/verify/inline/verify-prove-handlers-shared.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -1795,5 +1803,28 @@ test('Check 15: C24 W0-F — ExploreRpcServer ops <-> container ctx prelude <-> 
   }
   for (const key of ['captureId', 'persona', 'patch', 'anomalyOnly', 'concreteBody', 'replayHeaders']) {
     assert.ok(declared.includes(key), `run_sandbox_script description must document ${key}`)
+  }
+})
+
+test('Check 16: non-AuthZ script hints <-> staged-SDK ctx.prove.* <-> host differential arm shaping never drift', () => {
+  const declared = new Set<string>([...UNIVERSAL_PROVE_SDK_METHODS, ...NON_AUTHZ_PROVE_SDK_METHODS])
+  for (const oracle of NON_AUTHZ_ORACLE_IDS) {
+    const hint = nonAuthzScriptUsageHint(oracle)
+    assert.ok(hint && hint.length <= 320, `${oracle}: class hint exists and fits the 320-char tool bound`)
+    for (const authz of ['prove_access_boundary', 'ctx.prove.isolation']) assert.equal(hint.includes(authz), false, `${oracle} never teaches ${authz}`)
+    for (const m of hint.matchAll(/ctx\.prove\.([A-Za-z_]\w*)/g)) assert.ok(declared.has(m[1]!), `${oracle}: ctx.prove.${m[1]} is a declared SDK method`)
+  }
+  assert.ok(nonAuthzScriptUsageHint('sqli_boolean')!.includes(BOOLEAN_DIFF_SCRIPT_EXAMPLE), 'sqli_boolean teaches the exact booleanDiff example')
+  // The documented example must be accepted verbatim by the host executor's shaping + arm identity parity.
+  const shaped = shapeDifferentialArgs({ ...BOOLEAN_DIFF_EXAMPLE_ARGS })
+  assert.equal(shaped.ok, true, 'documented booleanDiff example shapes cleanly')
+  if (!shaped.ok) return
+  const arm = (k: string) => normalizeArmTarget('http://127.0.0.1:9', shaped.args[k])
+  const parity = checkArmIdentityParity('http://127.0.0.1:9', arm('control'), arm('variant'))
+  assert.equal(parity.ok, true, 'example arms share origin/method/path/persona and differ in one JSON leaf')
+  for (const k of ['baseline', 'control', 'variant']) {
+    assert.equal(arm(k).method, 'POST')
+    assert.equal(arm(k).persona, BOOLEAN_DIFF_EXAMPLE_ARGS.persona)
+    assert.ok(String(arm(k).body).includes('{{bool'), `${k} carries a host boolean placeholder in its JSON body`)
   }
 })

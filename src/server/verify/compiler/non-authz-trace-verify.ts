@@ -74,7 +74,8 @@ import {
   extractProtocolInputScope,
   protocolArmOf,
 } from './protocol-input-scope.ts'
-import type { NonAuthzProveSdkMethod } from '../script/plain-reproducer-shim.ts'
+import { nonAuthzFamilyScriptHint } from './non-authz-script-hints.ts'
+import { resolveReceiptRule } from '../../oracle-spec.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
 // kovo-cap: render:investigator-facing rejection preview
@@ -477,24 +478,33 @@ function persistNonAuthzConfirmed(
   return { findingId: ref.findingId, created: ref.created }
 }
 
-const proveRef = (m: NonAuthzProveSdkMethod): string => `ctx.prove.${m}`
-
 function nextHintForNonAuthz(oracle: NonAuthzOracleId, outcome: NonAuthzCustodyOutcome): string {
-  const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
   const missing = outcome.missingEvidence.length
     ? ` Missing: ${outcome.missingEvidence.join(', ')}.`
     : ''
-  if (family === 'query_differential')
-    return `Run ${proveRef('booleanDiff')}({ baseline, control, variant, booleanBase }) so the host mints the boolean pair, then cite every host-stamped round (true ≈ baseline != false).${missing}`
-  if (family === 'compute_expr')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('injection')}({ control, probe }) with {{expr}} in the probe so the host mints two independent arithmetic challenges + benign control.${missing}`
-  if (family === 'oob_custody')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('oob')}({ inject }) (host HMAC OOB token + inert control twin).${missing}`
-  if (family === 'browser_exec')
-    return `No host browser-exec custody path exists for ${oracle} yet; keep it as an unconfirmed lead with ctx.browser evidence.${missing}`
-  if (family === 'timing_dose')
-    return `Run verify_finding({ oracle: "${oracle}", script }) using ${proveRef('timingDiff')}({ control, variant }) with {{delayToken}} for interleaved multi-dose trials.${missing}`
-  return `Supply all required control and probe arms (or a script reproducer) for ${outcome.oracle}.${missing}`
+  return `${nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[oracle]!, oracle)}${missing}`
+}
+
+/** Single-hop label rule (`oracle-spec`) -> non-AuthZ family + the oracle id its hint names (AuthZ rules map to none). */
+const RULE_FAMILY: Readonly<Record<string, readonly [NonAuthzOracleFamily, NonAuthzOracleId]>> =
+  Object.freeze({
+    boolean: ['query_differential', 'sqli_boolean'],
+    status_differential: ['query_differential', 'sqli_boolean'],
+    timing: ['timing_dose', 'blind_time_sqli'],
+    oob: ['oob_custody', 'blind_oob'],
+  })
+
+/**
+ * Class-aware script usage hint for a non-AuthZ `vulnClass` (exact oracle id, else its registered single-hop label
+ * rule). `null` = AuthZ / unknown class: the caller keeps its AuthZ `ctx.prove.*` hint.
+ */
+export function nonAuthzScriptUsageHint(vulnClass: string | null | undefined): string | null {
+  const key = (vulnClass ?? '').trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
+  if (!key) return null
+  if (isNonAuthzOracle(key)) return nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[key]!, key)
+  const { rule } = resolveReceiptRule(key)
+  const byRule = Object.hasOwn(RULE_FAMILY, rule) ? RULE_FAMILY[rule] : undefined
+  return byRule ? nonAuthzFamilyScriptHint(byRule[0], byRule[1]) : null
 }
 
 const NO_TRANSPORT_HINT =
