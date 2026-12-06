@@ -31,6 +31,7 @@ export type WorkspaceScopeReason =
   | 'single_web_unit'
   | 'no_discriminating_signal'
   | 'root_app_deployed'
+  | 'ambiguous_server_frontend'
 export interface DeployedWorkspaceApp {
   readonly appId: string
   readonly relRoot: string
@@ -69,6 +70,18 @@ const RUNTIME_MARKERS = words(`/_next/=nextjs-app+nextjs-pages __NEXT_DATA__=nex
   const [marker, families] = entry.split('=') as [string, string]
   return { marker, families: families.split('+') }
 })
+/** Server-runtime frameworks: a unit carrying one is a backend server (never quarantined on frontend-only evidence). */
+const SERVER_RUNTIMES: ReadonlySet<string> = new Set(
+  words(`express hono fastify koa nestjs strapi python-fastapi python-flask python-django
+    go-net-http go-gin go-chi go-echo go-fiber`),
+)
+/** API protocol frameworks that only mark a server when paired with an ORM (a bare `graphql` dep may be a client). */
+const API_PROTOCOLS = words('graphql trpc')
+const ORMS = words('prisma drizzle')
+/** Live path markers of a backend API surface (GraphQL / metadata / REST endpoints). */
+const LIVE_API_MARKERS = words('/graphql /metadata /api/ /rest/ /trpc/')
+/** Signals that tie a unit to the deployed origin by deploy configuration (vs. weak route / framework overlap). */
+const DEPLOY_EVIDENCE = words('origin-hint: deploy-config: root-deploy-ref:')
 const REPO_MARKERS = words('.git package.json pnpm-workspace.yaml go.mod pyproject.toml Cargo.toml')
 const MIN_DEPLOY_SCORE = 2
 // Physical readdir/stat ceiling per unit for the route-token walk (hostile/vendored trees); tokens only score a unit,
@@ -132,8 +145,15 @@ function unitRouteTokens(absRoot: string): Set<string> {
   return tokens
 }
 
+const isServerUnit = (unit: Unit): boolean =>
+  unit.frameworks.some(f => SERVER_RUNTIMES.has(f)) ||
+  (unit.frameworks.some(f => API_PROTOCOLS.includes(f)) &&
+    unit.frameworks.some(f => ORMS.includes(f)))
+
 interface ScoreCtx {
   readonly host: string
+  /** Live probing observed a backend API surface (GraphQL / REST / tRPC endpoint or protocol marker). */
+  readonly liveApi: boolean
   readonly port: string
   readonly rootDeployTexts: ReadonlyArray<{ readonly file: string; readonly text: string }>
   readonly liveSegments: ReadonlyArray<readonly string[]>
@@ -176,6 +196,12 @@ function scoreUnit(unit: Unit, units: readonly Unit[], ctx: ScoreCtx) {
   const hinted = ctx.frameworkHints.filter(h => fw.some(f => f.startsWith(h) || h.startsWith(f)))
   if (hinted.length > 0) signals.push([1, `framework-hint:${hinted.length}`])
   if (ctx.serverActions && fw.includes('nextjs-app')) signals.push([2, 'server-actions'])
+  const serverHinted = fw.filter(
+    f => SERVER_RUNTIMES.has(f) && ctx.frameworkHints.some(h => f.startsWith(h)),
+  )
+  if (isServerUnit(unit) && (ctx.liveApi || serverHinted.length > 0)) {
+    signals.push([4, `live-backend:${ctx.liveApi ? 'api' : serverHinted.join('+')}`])
+  }
   const score = signals.reduce((sum, [n]) => sum + n, 0)
   return { appId: unit.appId, relRoot: unit.relRoot, score, signals: signals.map(([, s]) => s) }
 }
@@ -192,12 +218,18 @@ function buildScoreCtx(input: WorkspaceScopeInput, origin: URL, repoAbs: string)
     return text === undefined ? [] : [{ file, text }]
   })
   const hints = (input.frameworkHints ?? []).map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ''))
+  const runtimeFamilies = new Set(markers.flatMap(m => m.families))
+  const lowerPaths = paths.map(p => p.split('?')[0]!.toLowerCase())
+  const liveApi =
+    API_PROTOCOLS.some(f => runtimeFamilies.has(f)) ||
+    lowerPaths.some(p => LIVE_API_MARKERS.some(m => p.includes(m) || `${p}/`.endsWith(m)))
   return {
     host: origin.hostname.toLowerCase(),
+    liveApi,
     port: origin.port,
     rootDeployTexts,
     liveSegments: paths.map(segmentsOf).filter(segs => segs.length > 0),
-    runtimeFamilies: new Set(markers.flatMap(m => m.families)),
+    runtimeFamilies,
     frameworkHints: [...new Set(hints.filter(h => h.length >= 3))],
     serverActions: (input.runtimeServerActions?.length ?? 0) > 0,
   }
@@ -229,7 +261,9 @@ export function resolveDeployedWorkspaceScope(input: WorkspaceScopeInput): Deplo
   const ctx = buildScoreCtx(input, origin, detection.absRoot)
   const scored = candidates.map(u => ({ unit: u, app: scoreUnit(u, units, ctx) }))
   const top = Math.max(...scored.map(s => s.app.score))
-  const deployed = scored.filter(s => s.app.score >= MIN_DEPLOY_SCORE && s.app.score * 2 >= top)
+  const selected = scored.filter(s => s.app.score >= MIN_DEPLOY_SCORE && s.app.score * 2 >= top)
+  const deployed = retainBackendServers(scored, selected)
+  if (deployed === null) return openScope('ambiguous_server_frontend')
   if (deployed.length === 0 || deployed.length === candidates.length) {
     return openScope('no_discriminating_signal')
   }
@@ -248,6 +282,37 @@ export function resolveDeployedWorkspaceScope(input: WorkspaceScopeInput): Deplo
     counts: countsOf(deployed.length, quarantined.length, allowedRelRoots.length),
     reason: 'scoped',
   }
+}
+
+type ScoredUnit = { readonly unit: Unit; readonly app: DeployedWorkspaceApp }
+const hasDeployEvidence = (s: ScoredUnit): boolean =>
+  s.app.signals.some(sig => DEPLOY_EVIDENCE.some(p => sig.startsWith(p)))
+
+/**
+ * Never quarantine a backend server unit solely because a frontend / docs / marketing sibling out-scored it. When the
+ * selected set holds no server: servers with live backend evidence are added next to the matched web unit(s); with no
+ * live evidence, the server stays excluded only when exactly one unit carries deploy evidence and it is a selected
+ * non-server unit. Anything else is ambiguous across a server + frontend monorepo and fails open (`null`).
+ */
+function retainBackendServers(
+  scored: readonly ScoredUnit[],
+  selected: readonly ScoredUnit[],
+): ScoredUnit[] | null {
+  const servers = scored.filter(s => isServerUnit(s.unit))
+  if (selected.length === 0 || servers.length === 0 || selected.some(s => isServerUnit(s.unit))) {
+    return [...selected]
+  }
+  const live = servers.filter(s => s.app.signals.some(sig => sig.startsWith('live-backend:')))
+  if (live.length > 0) {
+    const retained = live.map(s => ({
+      ...s,
+      app: { ...s.app, signals: [...s.app.signals, 'backend-retained'] },
+    }))
+    return [...selected, ...retained]
+  }
+  const withDeploy = scored.filter(hasDeployEvidence)
+  const unambiguous = withDeploy.length === 1 && selected.includes(withDeploy[0]!)
+  return unambiguous ? [...selected] : null
 }
 
 export interface WorkspaceRootScope {
