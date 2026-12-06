@@ -8,13 +8,12 @@
  * or the `request` object itself) into the callee's matching parameters, so the hypothesis binds on the real
  * `urls.py` route of the view, while every body on the call chain is checked for a host allowlist / private-address
  * guard (a guarded chain stays silent). Resolution is import grammar only (module path -> file); never an app noun.
+ * Chains of any depth resolve: each `file#function` is entered at most once (a `visited` set over the finite indexed
+ * helper table), so the walk terminates on cycles without an arbitrary hop cap.
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import * as pf from './sink-polyglot-families.ts'
-
-/** View -> helper -> helper's helper: the call depth a lexical (untyped) Python trace stays precise at. */
-const HELPER_HOP_DEPTH = 2
 
 interface Fn {
   readonly file: string
@@ -141,7 +140,7 @@ interface Scope {
 }
 
 const CALL = /(?<![\w.])([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?\s*\(/g
-const fnKey = (f: Fn): string => `${f.file}:${f.line}`
+const fnKey = (f: Fn): string => `${f.file}#${f.name}`
 
 /**
  * Caller-bound outbound fetches reached from a Python view through imported / same-module / `self.` helpers.
@@ -202,7 +201,7 @@ export function pythonHelperSsrf(
         const callee = calleeOf(scope.fn, m)
         const own = m[1] === 'self' || m[1] === 'cls'
         const depth = scope.depth + (own ? 0 : 1)
-        if (!callee || visited.has(fnKey(callee)) || depth > HELPER_HOP_DEPTH) continue
+        if (!callee || visited.has(fnKey(callee))) continue
         const params = defParams(bodyOf(callee))
         const next = new Set<string>()
         splitArgs(dao.balancedSlice(l, m.index! + m[0].length - 1)).forEach((a, i) => {

@@ -631,4 +631,57 @@ def _download(link):
     })
     assert.deepEqual(ssrf(r), [])
   })
+
+  it('resolves helper chains of any depth (no hop cap) and terminates on a cyclic helper pair', () => {
+    const chainViews = views
+      .replace('from data_import import uploader', 'from data_import.chain import h1, c1')
+      .replace('uploader.load_tasks(request)', 'c1(request.data.get("url"))')
+      .replace('fetch_remote_data(request.POST.get("url"))', 'h1(request.POST.get("url"))')
+    // view -> h1 -> h2 -> h3 -> requests.get: three cross-function hops (past the retired 2-hop literal).
+    // view -> c1 -> c2 -> c1 (cycle) -> c2 reaches urlopen once; the visited set ends the recursion.
+    const chain = `
+import requests
+from urllib.request import urlopen
+
+
+def h1(url):
+    return h2(url)
+
+
+def h2(target):
+    return h3(target)
+
+
+def h3(link):
+    return requests.get(link, timeout=10).json()
+
+
+def c1(url):
+    return c2(url)
+
+
+def c2(link):
+    if link.startswith("again:"):
+        return c1(link)
+    with urlopen(link) as fh:
+        return fh.read()
+`
+    const r = compile({
+      'projects/urls.py': urls,
+      'projects/api.py': chainViews,
+      'data_import/chain.py': chain,
+    })
+    const deep = pick(r, 'outbound_ssrf_sink', 'http:POST /api/projects/:pk/import')
+    assert.ok(deep, `3-hop helper chain reaches requests.get: ${ssrf(r).join(' | ')}`)
+    assert.equal(deep.file, 'data_import/chain.py')
+    assert.equal(deep.hops, 3)
+    assert.deepEqual(deep.unboundParams, ['link'])
+    const cyclic = r.hypotheses.filter(
+      h =>
+        h.kind === 'outbound_ssrf_sink' &&
+        h.operationKey === 'http:POST /api/projects/:pk/reimport',
+    )
+    assert.equal(cyclic.length, 1, `cyclic helper pair binds exactly once: ${ssrf(r).join(' | ')}`)
+    assert.equal(cyclic[0]!.hops, 2)
+  })
 })
