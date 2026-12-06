@@ -34,6 +34,7 @@ import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' /
 import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.rb + filters + Pundit -> METHOD /full/path
 import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
 import { JAVA_RAILS_PREFILTER_RE, javaMethodOverridesClassSecurity, javaRailsGuardRules } from './policy-java-rails-extractors.ts'
+import { createPolicyRoleIndex, declaresPolicyClass, isPolicyClassName, isSelfScopePolicyMethod } from './policy-class-scope.ts' // class-scoped policy keys + self_scope
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
   | 'role_procedure' | 'policy_authorize' | 'before_action' | 'middleware' | 'policy_method' | 'permission_class' | 'dependency'
@@ -179,7 +180,7 @@ const GUARD_RULES: readonly GuardRule[] = [
     m => ({ action: m[1], objectType: m[2] })],
   [/\bauthorize!\s*\(?\s*:(\w+)\s*,\s*@?(\w+)/g, 'ability_check', L('ruby'), m => ({ action: m[1], objectType: m[2] })],
   [/\bauthorize[\s(]+@?(\w+)(?:\s*,\s*:(\w+)\??)?/g, 'policy_authorize', L('ruby'), m => ({ objectType: m[1], ...(m[2] ? { action: m[2] } : {}) })],
-  [/\$this->authorize\(\s*['"]([\w-]+)['"]/g, 'policy_authorize', L('php'), m => ({ action: m[1] })],
+  [/\$this->authorize\(\s*['"]([\w-]+)['"](?:\s*,\s*(?:\$(?:\w+->)*(\w+)|\[?\s*(\w+)::class))?/g, 'policy_authorize', L('php'), m => ({ action: m[1], ...(m[2] ?? m[3] ? { objectType: m[2] ?? m[3] } : {}) })],
   [/\bGate::(?:authorize|allows|denies|check|inspect|any)\(\s*\[?\s*['"]([\w-]+)['"]/g, 'policy_authorize', L('php'), m => ({ action: m[1] })],
   [/->(?:can|cannot)\(\s*['"]([\w-]+)['"]/g, 'policy_authorize', L('php'), m => ({ action: m[1] })],
   [/middleware\(\s*\[?\s*['"](can|role|permission|ability|abilities):([^'"]+)['"]/g, 'middleware', L('php'),
@@ -583,7 +584,7 @@ export function extractPolicyModel(input: {
     const lang = LANG_BY_EXT[f.ext]
     if (!lang) continue
     if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, lang, routes)
-    if (hasGuardWords(f.text) || isHandlerPath(f.rel)) parsed.push(parseFile(f, lang, trpcKeys))
+    if (hasGuardWords(f.text) || isHandlerPath(f.rel) || declaresPolicyClass(f.text)) parsed.push(parseFile(f, lang, trpcKeys))
   }
   applyJaxRsRoutes(parsed, index.files)
   const units = parsed.flatMap(p => p.units)
@@ -592,45 +593,50 @@ export function extractPolicyModel(input: {
     u.guards.push(...gs.map(g => ({ kind: 'role_call' as const, roles: [...g.roles], line: g.line, text: g.text })))
   }
   // Helper guards (`require_owner!`, `requireOrgAdmin()`, DRF `IsOrgOwner`) and policy abilities (Pundit / Laravel / Gate).
-  const helperRoles = new Map<string, string[]>(), policyRoles = new Map<string, string[]>()
+  // Policy methods are keyed by class only (`InboxPolicy#show?` -> `inbox.show`, never bare `show`); Gate abilities by name.
+  const helperRoles = new Map<string, string[]>(), gateRoles = new Map<string, string[]>(), policyIdx = createPolicyRoleIndex(rankRoles)
   const addRoles = (m: Map<string, string[]>, k: string, roles: readonly string[]): void => {
     if (roles.length) m.set(k, rankRoles([...(m.get(k) ?? []), ...roles]))
   }
+  const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), fileLines = new Map<string, readonly string[]>()
+  const linesOf = (rel: string): readonly string[] | undefined => {
+    let ls = fileLines.get(rel)
+    if (!ls) { const text = fileByRel.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
+    return ls
+  }
+  const selfScoped = (u: Unit): boolean => isSelfScopePolicyMethod((linesOf(u.file) ?? []).slice(u.start - 1, u.end),
+    k => u.guards.some(g => g.line === u.start + k && privRoles(g.roles).length > 0)) // membership / ownership grant: no role tier
   for (let pass = 0; pass < 2; pass += 1) {
     for (const u of units) {
-      const roles = privRoles([...u.guards.flatMap(g => g.roles), ...[...helperRoles].filter(([h]) => h !== u.name && u.tokens.has(h)).flatMap(([, r]) => r)])
+      const helperHits = [...helperRoles].filter(([h]) => h !== u.name && u.tokens.has(h)).flatMap(([, r]) => r)
+      const all = privRoles([...u.guards.flatMap(g => g.roles), ...helperHits])
       if (u.policyClass && u.cls) {
+        const policyMethod = isPolicyClassName(u.cls), roles = all.length && policyMethod && selfScoped(u) ? [] : all
         addRoles(helperRoles, u.cls, roles.length ? roles : privRoles(rolesInName(u.cls)))
-        if (/(?:Policy|Ability)$/.test(u.cls)) {
-          addRoles(policyRoles, u.name.toLowerCase(), roles); addRoles(policyRoles, `${normRes(u.cls)}.${u.name.toLowerCase()}`, roles)
-        }
+        if (policyMethod) policyIdx.record(u.cls, `${u.file}#${u.cls}`, u.name, roles)
       } else if (!u.handlerLike || /^(?:require|assert|ensure|check|authori[sz]e|must|verify|guard|only|is|has|can)|(?:required|only|guard)$/i.test(u.name)) {
-        if (/require|assert|ensure|check|authori|must|verify|guard|only|admin|owner|staff|role/i.test(u.name)) addRoles(helperRoles, u.name, roles)
-        else if (u.name === 'canActivate' && u.cls && /Guard$/.test(u.cls)) addRoles(helperRoles, u.cls, roles) // NestJS guard class body
+        if (/require|assert|ensure|check|authori|must|verify|guard|only|admin|owner|staff|role/i.test(u.name)) addRoles(helperRoles, u.name, all)
+        else if (u.name === 'canActivate' && u.cls && /Guard$/.test(u.cls)) addRoles(helperRoles, u.cls, all) // NestJS guard class body
       }
     }
   }
   for (const f of index.files) {
     if (f.ext !== '.php' || !f.text.includes('Gate::define')) continue
     for (const m of f.text.matchAll(/Gate::define\(\s*['"]([\w-]+)['"]([\s\S]{0,600}?)\}\s*\)/g)) {
-      addRoles(policyRoles, m[1]!.toLowerCase(), privRoles(m[2]!.split('\n').flatMap(l => detectGuards(l, 'php', 0)).flatMap(g => g.roles)))
+      addRoles(gateRoles, m[1]!.toLowerCase(), privRoles(m[2]!.split('\n').flatMap(l => detectGuards(l, 'php', 0)).flatMap(g => g.roles)))
     }
   }
   const resolve = (g: Guard, unit?: Unit): Guard => {
     const roles = [...g.roles, ...(g.refs ?? []).flatMap(r => helperRoles.get(r) ?? [])]
     if (g.kind === 'policy_authorize' || g.kind === 'middleware' || g.kind === 'ability_check') {
       const action = (g.action ?? unit?.name ?? '').toLowerCase().replace(/\?$/, '')
-      roles.push(...(policyRoles.get(`${resKey(g.objectType ?? '')}.${action}`) ?? policyRoles.get(action) ?? []))
+      const gate = unit?.lang === 'php' ? gateRoles.get(action) : undefined // Laravel `Gate::define` named abilities
+      roles.push(...((g.objectType ? policyIdx.lookup(g.objectType, action) : undefined) ?? gate ?? [])) // unresolved: fail closed
     }
     return { ...g, roles: rankRoles(roles) }
   }
-  const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles), vacuousGuards = collectVacuousGuardNames(index.files) // OWN guards, pre-resolution; body-inspected vacuous guard classes
-  const fileLines = new Map<string, readonly string[]>()
-  const linesOf = (rel: string): readonly string[] | undefined => {
-    let ls = fileLines.get(rel)
-    if (!ls) { const text = fileByRel.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
-    return ls
-  }
+  const callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles) // OWN guards, pre-resolution
+  const vacuousGuards = collectVacuousGuardNames(index.files) // body-inspected vacuous guard classes
   const guardIndex = withMixinFactoryVerdicts(vacuousGuards, collectMixinFactoryVerdicts(index.files)) // + arrow `mixin(class ..)`
   const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
     .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
