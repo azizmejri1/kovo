@@ -82,9 +82,14 @@ export interface PolicyModelScanBudget {
   readonly maxLeads: number
   readonly maxPremises: number
   readonly maxResources: number
+  /** Weak-guard tier leads (`PolicyModel.guardLevelLeads`), ranked sibling-bearing files first before this cap. */
+  readonly maxGuardLevelLeads: number
 }
 export type PolicyModelScanOverrides = Partial<
-  Pick<PolicyModelScanBudget, 'maxRules' | 'maxLeads' | 'maxPremises' | 'maxResources'> &
+  Pick<
+    PolicyModelScanBudget,
+    'maxRules' | 'maxLeads' | 'maxPremises' | 'maxResources' | 'maxGuardLevelLeads'
+  > &
     Pick<DataAccessObligationScanBudgets, 'maxFiles' | 'maxTotalBytes'>
 >
 
@@ -133,6 +138,13 @@ export function resolvePolicyModelScanBudgetWith(
       k.maxResources,
       d.maxResources,
       h.maxResources,
+      env,
+    ),
+    maxGuardLevelLeads: resolveBoundedBudgetCap(
+      o.maxGuardLevelLeads,
+      k.maxGuardLevelLeads,
+      d.maxGuardLevelLeads,
+      h.maxGuardLevelLeads,
       env,
     ),
   }

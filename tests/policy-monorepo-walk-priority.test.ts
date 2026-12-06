@@ -8,7 +8,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { buildRepoSourceIndex } from '../src/server/discovery/audit/data-access-obligations.ts'
+import {
+  buildRepoSourceIndex,
+  type RepoSourceIndex,
+} from '../src/server/discovery/audit/data-access-obligations.ts'
 import {
   extractPolicyModel,
   type PolicyModel,
@@ -18,7 +21,12 @@ import {
   isPolicyNoiseFile,
   policyFileReadTier,
 } from '../src/server/discovery/audit/policy-source-walk.ts'
-import { resolvePolicyModelScanBudget } from '../src/server/run-safety-budgets.ts'
+import { resolveVerifiedRolePremise } from '../src/server/discovery/audit/sibling-role-attestation.ts'
+import {
+  POLICY_MODEL_SCAN_DEFAULTS,
+  POLICY_MODEL_SCAN_ENV_KEYS,
+  resolvePolicyModelScanBudget,
+} from '../src/server/run-safety-budgets.ts'
 
 const RESOLVER = `
 import { UseGuards } from '@nestjs/common'
@@ -210,4 +218,88 @@ test('read tiers: handler-shaped and server-language files first, UI and fronten
     assert.equal(isPolicyNoiseFile(n), true, n)
   }
   assert.equal(isPolicyNoiseFile('workspace.resolver.ts'), false)
+})
+
+// ---- weak-guard lead ranking: sibling-bearing resolver files survive the finite lead ceiling ----
+
+const WORKSPACE_FLAG = 'WorkspaceAuthGuard, SettingsPermissionGuard(PermissionFlagType.WORKSPACE)'
+const gqlMutation = (name: string, guards = 'WorkspaceAuthGuard'): string => `
+  @UseGuards(${guards})
+  @Mutation(() => Boolean)
+  async ${name}(@Args('data') data: UpdateInput, @AuthWorkspace() { id }: WorkspaceEntity) {
+    return this.svc.${name}(id, data)
+  }
+`
+const resolverOf = (cls: string, members: readonly string[]): string => `
+import { UseGuards } from '@nestjs/common'
+import { Args, Mutation } from '@nestjs/graphql'
+import { PermissionFlagType } from 'shared/constants'
+
+@MetadataResolver()
+export class ${cls} {
+  constructor(private readonly svc: Service) {}
+${members.join('')}
+}
+`
+const WORKSPACE_RESOLVER = 'packages/server/src/engine/core-modules/workspace/workspace.resolver.ts'
+/** 250 unrelated resolvers (each with one weakly guarded mutation) walk BEFORE the sibling-bearing workspace resolver. */
+const crowdedIndex = (): RepoSourceIndex => ({
+  files: Object.entries({
+    ...noise(
+      250,
+      i =>
+        `packages/server/src/engine/core-modules/a${String(i).padStart(3, '0')}/a${i}.resolver.ts`,
+      i => resolverOf(`Area${i}Resolver`, [gqlMutation(`updateArea${i}`)]),
+    ),
+    [WORKSPACE_RESOLVER]: resolverOf('WorkspaceResolver', [
+      gqlMutation('updateWorkspace'),
+      gqlMutation('updateWorkspaceAllowedEmbeddingOrigins', WORKSPACE_FLAG),
+      gqlMutation('updateWorkspaceIframeMediaPermissions', WORKSPACE_FLAG),
+      gqlMutation('deleteCurrentWorkspace', WORKSPACE_FLAG),
+    ]),
+    'packages/server/src/engine/guards/settings-permission.guard.ts': SETTINGS_GUARD,
+  }).map(([rel, text]) => ({ rel, ext: rel.slice(rel.lastIndexOf('.')), text })),
+  truncated: false,
+  bytesRead: 0,
+})
+const METADATA_UPDATE_WORKSPACE = 'POST /metadata#gql:mutation:updateWorkspace'
+
+test('weak-guard leads: 250 earlier unguarded resolvers never displace the sibling-bearing workspace mutation', () => {
+  const index = crowdedIndex()
+  assert.ok(
+    index.files.findIndex(f => f.rel === WORKSPACE_RESOLVER) >= 250,
+    'control: resolver walks last',
+  )
+  const model = extractPolicyModel({ index, env: {} })
+  assert.ok(
+    model.guardLevelLeads.length > 250,
+    `every weak mutation kept (got ${model.guardLevelLeads.length})`,
+  )
+  assert.equal(model.truncated, false)
+  const v = resolveVerifiedRolePremise(model, METADATA_UPDATE_WORKSPACE)
+  assert.ok(v, 'updateWorkspace binds its same-file admin sibling floor')
+  assert.equal(v.requiredRole, 'admin')
+  assert.equal(v.file, WORKSPACE_RESOLVER)
+  assert.equal(v.kernelPremise?.kind, 'whitebox_guard')
+})
+
+test('weak-guard leads: sibling-bearing files rank first ahead of a hit lead ceiling, which is reported', () => {
+  const env = { [POLICY_MODEL_SCAN_ENV_KEYS.maxGuardLevelLeads]: '5' }
+  const model = extractPolicyModel({ index: crowdedIndex(), env })
+  assert.equal(model.guardLevelLeads.length, 5)
+  assert.equal(
+    model.guardLevelLeads[0]?.file,
+    WORKSPACE_RESOLVER,
+    'sibling-bearing resolver ranks first',
+  )
+  assert.equal(
+    model.truncated,
+    true,
+    'hitting the guard-level lead ceiling is reported, never silent',
+  )
+  assert.equal(resolveVerifiedRolePremise(model, METADATA_UPDATE_WORKSPACE)?.requiredRole, 'admin')
+  // The LLM-facing policy lead ceiling stays independent of the in-memory weak-guard lead ceiling.
+  const budget = resolvePolicyModelScanBudget({ env: {} })
+  assert.equal(budget.maxLeads, POLICY_MODEL_SCAN_DEFAULTS.maxLeads)
+  assert.ok(budget.maxGuardLevelLeads > budget.maxLeads)
 })

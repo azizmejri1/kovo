@@ -747,7 +747,11 @@ export function extractPolicyModel(input: {
   if (specs.truncated) truncated = true
   for (const p of extractSchemaRolePremises([...index.files, ...specs.files], SCHEMA_TOOLS)) pushPremise(p)
   // v11 recall leads: tier every handler; weakly guarded sensitive handlers (incl. privileged reads) become upstream leads.
-  const guardTierCounts = emptyTierCounts(), guardLevelLeads: GuardLevelLead[] = [], leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
+  // Ranked BEFORE the finite cap: weak handlers in files that already carry a verified guard premise (sibling-bearing
+  // resolvers / controllers, the highest-signal BFLA candidates) first, so walk order never truncates them away.
+  const guardTierCounts = emptyTierCounts(), leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
+  const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
+  const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []]
   for (const hs of groups.values()) {
     for (const u of hs) {
       const guardTier = guardStrengthTierOf(u.guards)
@@ -757,12 +761,14 @@ export function extractPolicyModel(input: {
       const verb = verbOf(u.name), privileged = isPriv(u)
       const sensitivity = privileged ? 'privileged_action' as const : verb === 'read' && PRIV_OBJECT_RE.test(`${u.name} ${u.resource}`) && !SELF_SERVICE_RE.test(u.name) ? 'privileged_read' as const : isMutation(u) ? 'mutation' as const : undefined
       if (!sensitivity) continue
-      if (guardLevelLeads.length >= lim.maxLeads) { truncated = true; break }
-      guardLevelLeads.push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang, resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
+      rankedLeads[premiseFiles.has(u.file) ? 0 : 1].push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang,
+        resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
         operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
         ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}) })
     }
   }
+  const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
+  if (guardLevelLeads.length < allGuardLevelLeads.length) truncated = true
   // CanCanCan ability rows (`can :manage, Project if user.admin?`) are rules without a handler unit.
   for (const f of index.files) {
     if (f.ext !== '.rb' || !/^\s*can\s+:/m.test(f.text)) continue

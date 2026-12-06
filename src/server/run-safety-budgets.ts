@@ -241,19 +241,21 @@ export const DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS = {
  * The policy extractor reuses the bounded, secret-free repo source walk (`buildRepoSourceIndex`), so its walk ceilings
  * (`maxFiles`, `maxTotalBytes`) fall back to the resolved `KOVO_DAO_*` obligation-scan caps when no `KOVO_POLICY_*`
  * override is set (one operator knob widens both passes on large monorepos). The model caps bound the in-memory
- * policy model; hitting any of them sets `PolicyModel.truncated` (never silent).
+ * policy model; hitting any of them sets `PolicyModel.truncated` (never silent). `maxGuardLevelLeads` bounds the
+ * in-memory weak-guard tier leads separately from the LLM-facing `maxLeads` (`missingGuardLeads` -> `policyLeads`).
  */
 export const POLICY_MODEL_SCAN_DEFAULTS = {
   maxFiles: DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS.maxFiles, maxTotalBytes: DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS.maxTotalBytes,
-  maxRules: 5_000, maxLeads: 200, maxPremises: 1_000, maxResources: 1_000,
+  maxRules: 5_000, maxLeads: 200, maxPremises: 1_000, maxResources: 1_000, maxGuardLevelLeads: 2_000,
 } as const
 export const POLICY_MODEL_SCAN_HARD_CEILINGS = {
   maxFiles: DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxFiles, maxTotalBytes: DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxTotalBytes,
-  maxRules: 50_000, maxLeads: 2_000, maxPremises: 10_000, maxResources: 10_000,
+  maxRules: 50_000, maxLeads: 2_000, maxPremises: 10_000, maxResources: 10_000, maxGuardLevelLeads: 20_000,
 } as const
 export const POLICY_MODEL_SCAN_ENV_KEYS = {
   maxFiles: 'KOVO_POLICY_MAX_FILES', maxTotalBytes: 'KOVO_POLICY_MAX_TOTAL_BYTES', maxRules: 'KOVO_POLICY_MAX_RULES',
   maxLeads: 'KOVO_POLICY_MAX_LEADS', maxPremises: 'KOVO_POLICY_MAX_PREMISES', maxResources: 'KOVO_POLICY_MAX_RESOURCES',
+  maxGuardLevelLeads: 'KOVO_POLICY_MAX_GUARD_LEVEL_LEADS',
 } as const
 
 // ---- v10: Bounded `repo_bash` read-only worker session pool (shards no longer serialize on one session) ----
