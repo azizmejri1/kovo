@@ -757,6 +757,13 @@ test('state_transition_binding literal-entity edge REJECTS a 2xx/non-denial abla
   assert.equal(bad400.confirmed, false)
   assert.equal(bad400.failedStage, 'edge_binding', bad400.reason)
   assert.match(bad400.reason, /not a denial/)
+  // R3-05 review: redirect / informational / missing statuses tagged invariant_preserved stay non-denials too.
+  for (const status of [302, 101, undefined]) {
+    const res = verify({ status, evidenceRole: 'invariant_preserved', json: undefined })
+    assert.equal(res.confirmed, false, `status=${status}`)
+    assert.equal(res.failedStage, 'edge_binding', `status=${status}: ${res.reason}`)
+    assert.match(res.reason, /not a denial/, `status=${status}`)
+  }
 })
 
 // ============================================================================
