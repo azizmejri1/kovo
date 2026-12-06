@@ -68,6 +68,7 @@ import {
 } from './swarm-worker.ts'
 import type { GuardPersona } from './swarm-unverified-guard.ts'
 import {
+  CODE_AUDITOR_TOOL_NAMES,
   runCodeAuditorLoop,
   type CodeAuditorSummary,
   type CodeAuditorTurnDriver,
@@ -563,7 +564,8 @@ export class SwarmCoordinator {
     const workerId = `code_auditor-${++this.seq}`
     this.active += 1
     this.codeAuditorActive = true
-    this.event('swarm.code_auditor.started', { workerId })
+    const toolNames = [...(launch.toolNames ?? CODE_AUDITOR_TOOL_NAMES)]
+    this.event('swarm.code_auditor.started', { workerId, toolNames })
     void runCodeAuditorLoop({
       workerId,
       driver: launch.driver,
@@ -600,7 +602,7 @@ export class SwarmCoordinator {
         this.active -= 1
         this.codeAuditorActive = false
         this.codeAuditorSummary = summary
-        this.event('swarm.code_auditor.finished', { ...summary })
+        this.event('swarm.code_auditor.finished', { ...summary, toolNames })
         if (summary.stopReason === 'terminated' && summary.terminationReason !== 'request_aborted')
           this.stop()
         this.pump()

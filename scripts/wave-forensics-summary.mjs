@@ -528,6 +528,10 @@ export function redFlags(s) {
   }
   if (ca.sinkIndex?.truncated) flags.push('SINK_INDEX_TRUNCATED')
   const sc = s.sinkCompiler
+  // The tool WAS offered and the auditor worked, yet streamed nothing despite host-bound sink seeds.
+  const seeded = sc.hypothesesBound > 0 || (ca.sinkIndex?.sinks ?? 0) > 0
+  if (ca.started && ca.hasEmitBlueprint && ca.turnsUsed > 0 && ca.blueprintsEmitted === 0 && seeded)
+    flags.push('AUDITOR_ZERO_BLUEPRINTS')
   if ((ca.started && !sc.observed) || (sc.observed && sc.hypothesesBound === 0))
     flags.push('SINK_COMPILER_INERT')
   else if (sc.hypothesesBound > 0 && sc.hypothesisUnitsScheduled === 0)

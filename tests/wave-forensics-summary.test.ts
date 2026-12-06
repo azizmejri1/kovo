@@ -372,6 +372,37 @@ describe('wave-forensics-summary', () => {
     assert.equal(wf.summarizeDb(dbPath)[0].unitsDropped, 7)
   })
 
+  it('an offered-but-unused emit_blueprint raises AUDITOR_ZERO_BLUEPRINTS, never MISSING_EMIT_BLUEPRINT', () => {
+    const dataDir = join(mkdtempSync(join(tmpdir(), 'wave-forensics-zero-bp-')), 'data')
+    after(() => rmSync(dirname(dataDir), { recursive: true, force: true }))
+    mkdirSync(dataDir, { recursive: true })
+    const dbPath = join(dataDir, 'kovo.sqlite')
+    const db = new DatabaseSync(dbPath)
+    db.exec(STORE_DDL)
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?)').run('run-z', 'completed', 'report', 1)
+    const event = (kind: string, detail: Record<string, unknown>) =>
+      db
+        .prepare('INSERT INTO events (run_id, kind, message, detail) VALUES (?, ?, ?, ?)')
+        .run('run-z', kind, '', JSON.stringify(detail))
+    const toolNames = ['read_source', 'grep_source', 'repo_search', 'emit_blueprint', 'complete']
+    event('swarm.code_auditor.started', { workerId: 'code_auditor-1', toolNames })
+    event('swarm.code_auditor.finished', {
+      workerId: 'code_auditor-1',
+      turnsUsed: 20,
+      blueprintsEmitted: 0,
+      stopReason: 'turn_budget',
+      toolNames,
+    })
+    event('session.sink_compiler.hypotheses_bound', { count: 14, byKind: {}, entrypoints: 9 })
+    db.close()
+    const [s] = wf.summarizeDb(dbPath)
+    assert.equal(s.codeAuditor.toolSurfaceSource, 'event')
+    assert.equal(s.codeAuditor.hasEmitBlueprint, true)
+    assert.ok(s.sinkCompiler.hypothesesBound > 0)
+    assert.ok(!s.redFlags.includes('MISSING_EMIT_BLUEPRINT'))
+    assert.ok(s.redFlags.includes('AUDITOR_ZERO_BLUEPRINTS'))
+  })
+
   it('code-shape filter refuses URLs, paths, free text and hex digests', () => {
     assert.equal(
       wf.codeOrNull('8f3c2a1e-4b5d-4c6e-9f70-123456789abc'),

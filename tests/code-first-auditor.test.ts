@@ -38,9 +38,13 @@ import {
   blueprintCanonicalKey,
 } from '../src/server/engine/swarm-blackboard.ts'
 import {
+  AUDITOR_DRY_STREAK_NUDGE_TURNS,
+  AUDITOR_NUDGE_SEED_LIMIT,
+  AUDITOR_REFUSAL_TARGET_LIMIT,
   OPTION7_BRANCH_STALL_TURNS,
   SWARM_MAX_BLUEPRINT_UNITS,
 } from '../src/server/run-safety-budgets.ts'
+import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
 import {
   defaultSwarmContextBudget,
@@ -228,6 +232,13 @@ describe('streaming Code Auditor inside SwarmCoordinator', () => {
       executed.filter(e => e.workerId === auditorId).map(e => e.tool),
       ['read_source'],
     )
+    for (const kind of ['swarm.code_auditor.started', 'swarm.code_auditor.finished']) {
+      const toolNames = events.find(e => e.kind === kind)?.detail.toolNames
+      assert.ok(
+        Array.isArray(toolNames) && toolNames.includes('emit_blueprint'),
+        `${kind} carries the offered tool surface`,
+      )
+    }
     assert.ok(
       executed.some(e => e.workerId !== auditorId && e.tool === 'read_source'),
       'hunter executed its blueprint',
@@ -703,5 +714,195 @@ describe('Code Auditor entrypoint index + two-track blueprints', () => {
     }))
     assert.equal(emitted.summary.turnsUsed, 1)
     assert.ok(!emitted.results.some(r => r.includes('PREMATURE_COMPLETE')))
+  })
+
+  const hypothesis = (
+    id: string,
+    operationKey: string,
+    entrypointFile: string,
+    sinkFile: string,
+  ): CompiledSinkHypothesis => ({
+    id,
+    family: 'role_guard_tier',
+    kind: 'weak_or_missing_role_guard',
+    file: sinkFile,
+    line: 40,
+    entrypointFile,
+    entrypointLine: 20,
+    entrypointKind: 'graphql',
+    operationKey,
+    hops: 1,
+    unboundParams: [],
+    codeSlice: '',
+    suggestedOracle: 'intra_tenant_rbac_bfla',
+    summary: 'sibling mutations carry a role guard this one lacks',
+  })
+  const hypothesisKnowledge: AppKnowledgeIndex = {
+    ...whiteBoxKnowledge,
+    surface: {
+      ...whiteBoxKnowledge.surface,
+      sinkHypotheses: [
+        hypothesis(
+          'h1',
+          'Mutation.destroyWidget',
+          'src/widget.resolver.ts',
+          'src/widget.service.ts',
+        ),
+        hypothesis(
+          'h2',
+          'Mutation.renameGadget',
+          'src/gadget.resolver.ts',
+          'src/gadget.service.ts',
+        ),
+      ],
+    },
+  }
+
+  it('renders the auditor_sink_hypotheses lane when hypotheses exist and omits it otherwise', async () => {
+    const withHyps = await runAuditor(hypothesisKnowledge, async () => ({
+      actions: [{ tool: 'complete', reason: 'done' }],
+    }))
+    const kickoff = kickoffText(withHyps.requests[0]!)
+    assert.ok(
+      kickoff.includes(
+        'sink-hypothesis weak_or_missing_role_guard Mutation.destroyWidget @ src/widget.resolver.ts:20 -> ' +
+          'src/widget.service.ts:40 (oracle intra_tenant_rbac_bfla)',
+      ),
+    )
+    const without = await runAuditor(whiteBoxKnowledge, async () => ({
+      actions: [{ tool: 'complete', reason: 'done' }],
+    }))
+    assert.ok(!kickoffText(without.requests[0]!).includes('sink-hypothesis'))
+    assert.match(withHyps.requests[0]!.system, /GraphQL resolvers: method "POST"/)
+  })
+
+  it('dry-streak checkpoint nudges name unread seeds, then reset on emit', async () => {
+    const N = AUDITOR_DRY_STREAK_NUDGE_TURNS
+    const { requests, events, summary } = await runAuditor(hypothesisKnowledge, async req => {
+      if (req.turn === 1)
+        return { actions: [{ tool: 'read_source', callId: 'r1', path: 'src/gadget.resolver.ts' }] }
+      if (req.turn === N + 1)
+        return {
+          actions: [
+            { ...blueprint('bfla', 'POST', '/graphql', 'src/widget.resolver.ts'), callId: 'b1' },
+          ],
+        }
+      if (req.turn === 2 * N + 2)
+        return { actions: [{ tool: 'complete', callId: 'c', reason: 'done' }] }
+      return { actions: [{ tool: 'grep_source', callId: `g${req.turn}`, pattern: 'Guard' }] }
+    })
+    assert.equal(summary.stopReason, 'complete')
+    const live = (turn: number) => String(requests[turn - 1]!.messages.at(-1)?.content)
+    assert.ok(!/Checkpoint/.test(live(N)), 'no nudge before the checkpoint')
+    const first = live(N + 1)
+    assert.match(first, new RegExp(`Checkpoint: ${N} turns without streaming a single blueprint`))
+    assert.ok(
+      first.includes(
+        'weak_or_missing_role_guard Mutation.destroyWidget @ src/widget.resolver.ts:20',
+      ),
+    )
+    assert.ok(!first.includes('Mutation.renameGadget'), 'an already-read seed is not re-cited')
+    assert.match(first, /emit_blueprint/)
+    assert.ok(!/Checkpoint/.test(live(N + 2)), 'the nudge clears after one turn')
+    assert.match(
+      live(2 * N + 2),
+      new RegExp(`Checkpoint: ${N} turns since your last blueprint \\(1 streamed\\)`),
+    )
+    const nudges = events.filter(e => e.kind === 'swarm.code_auditor.emission_nudge')
+    assert.deepEqual(
+      nudges.map(e => e.detail),
+      [
+        {
+          workerId: 'auditor-1',
+          turn: N,
+          turnsSinceEmit: N,
+          emitted: 0,
+          totalUnreadSeeds: 3, // h1 + the guard asymmetry + the unverified role premise (h2 was read)
+          truncated: false,
+        },
+        {
+          workerId: 'auditor-1',
+          turn: 2 * N + 1,
+          turnsSinceEmit: N,
+          emitted: 1,
+          totalUnreadSeeds: 0,
+          truncated: false,
+        },
+      ],
+    )
+  })
+
+  it('refuses a zero-blueprint complete() once while no sink hypothesis file was read', async () => {
+    const { summary, results, events } = await runAuditor(hypothesisKnowledge, async req =>
+      req.turn === 1
+        ? { actions: [{ tool: 'repo_search', callId: 'r1', text: 'resolver' }] }
+        : { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'leads checked' }] },
+    )
+    const refusal = results.find(r => r.includes('PREMATURE_COMPLETE'))
+    assert.ok(
+      refusal?.includes(
+        'weak_or_missing_role_guard Mutation.destroyWidget @ src/widget.resolver.ts:20',
+      ),
+    )
+    assert.equal(summary.stopReason, 'complete')
+    assert.equal(summary.turnsUsed, 3, 'the second complete() is accepted')
+    const refused = events.filter(e => e.kind === 'swarm.code_auditor.premature_complete_refused')
+    assert.deepEqual(
+      refused.map(e => [e.detail.unauditedHypotheses, e.detail.unauditedHypothesesOverflow]),
+      [[2, 0]],
+    )
+    assert.ok(!refusal?.includes('more via repo_search'), 'no overflow line under the display cap')
+    const audited = await runAuditor(hypothesisKnowledge, async req =>
+      req.turn === 1
+        ? {
+            actions: [
+              { tool: 'read_source', callId: 'r1', path: './src/widget.service.ts' },
+              { tool: 'repo_search', callId: 'r2', text: 'x' },
+            ],
+          }
+        : { actions: [{ tool: 'complete', callId: 'c', reason: 'done' }] },
+    )
+    assert.equal(audited.summary.turnsUsed, 2)
+    assert.ok(!audited.results.some(r => r.includes('PREMATURE_COMPLETE')))
+  })
+
+  it('reports the full unread count and overflow when seeds exceed the registered display caps', async () => {
+    const many = AUDITOR_REFUSAL_TARGET_LIMIT + 2
+    const manyKnowledge: AppKnowledgeIndex = {
+      ...hypothesisKnowledge,
+      surface: {
+        ...hypothesisKnowledge.surface,
+        sinkHypotheses: Array.from({ length: many }, (_, i) =>
+          hypothesis(`m${i}`, `Mutation.op${i}`, `src/m${i}.resolver.ts`, `src/m${i}.service.ts`),
+        ),
+      },
+    }
+    const refusedRun = await runAuditor(manyKnowledge, async req =>
+      req.turn === 1
+        ? { actions: [{ tool: 'repo_search', callId: 'r1', text: 'resolver' }] }
+        : { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'done' }] },
+    )
+    const refusal = refusedRun.results.find(r => r.includes('PREMATURE_COMPLETE'))
+    assert.ok(refusal?.includes(`Mutation.op${AUDITOR_REFUSAL_TARGET_LIMIT - 1} @`))
+    assert.ok(!refusal?.includes(`Mutation.op${AUDITOR_REFUSAL_TARGET_LIMIT} @`))
+    assert.ok(refusal?.includes('…+2 more via repo_search kinds [sink_hypothesis]'))
+    const refused = refusedRun.events.find(
+      e => e.kind === 'swarm.code_auditor.premature_complete_refused',
+    )
+    assert.equal(refused?.detail.unauditedHypotheses, many)
+    assert.equal(refused?.detail.unauditedHypothesesOverflow, 2)
+
+    const N = AUDITOR_DRY_STREAK_NUDGE_TURNS
+    const nudged = await runAuditor(manyKnowledge, async req =>
+      req.turn > N
+        ? { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'done' }] }
+        : { actions: [{ tool: 'grep_source', callId: `g${req.turn}`, pattern: 'Guard' }] },
+    )
+    const nudge = nudged.events.find(e => e.kind === 'swarm.code_auditor.emission_nudge')
+    assert.ok(Number(nudge?.detail.totalUnreadSeeds) >= many)
+    assert.equal(nudge?.detail.truncated, true)
+    const text = String(nudged.requests[N]!.messages.at(-1)?.content)
+    const overflow = Number(nudge?.detail.totalUnreadSeeds) - AUDITOR_NUDGE_SEED_LIMIT
+    assert.ok(text.includes(`(…+${overflow} more via repo_search)`))
   })
 })

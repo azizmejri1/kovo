@@ -12,7 +12,9 @@
  * call), the run's shared workload-scaled turn budget, or a driver-surfaced run stop (abort / deadline / USD budget).
  * Every served or failed turn reaches the durable transcript sink. A text-only turn (the live driver's synthetic
  * `complete` settle) is an idle turn, never a completion: it keeps its durable row, is answered with a nudge back onto
- * the tools, and only the idle stall ends it. A first `complete()` with zero blueprints and no repo sweep is refused once with a reminder.
+ * the tools, and only the idle stall ends it. A first `complete()` with zero blueprints and no repo sweep (or no read of any
+ * host sink hypothesis) is refused once with a reminder; every `AUDITOR_DRY_STREAK_NUDGE_TURNS` turns without a new
+ * blueprint the host injects an emission checkpoint naming unread seeds (`code-auditor-nudges.ts`).
  *
  * Two audit tracks run interleaved: Track 1 diffs auth / tenant / role middleware across sibling handlers (AuthZ,
  * BOLA / BFLA, CWE-306) and Track 2 traces user input into SQL / template / outbound-fetch / file / command sinks. The
@@ -36,6 +38,13 @@ import {
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
 import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
+import {
+  dryStreakNudge,
+  isDryStreakCheckpoint,
+  recordAuditorReadFile,
+  sinkHypothesisLane,
+  unauditedHypothesisTargets,
+} from './code-auditor-nudges.ts'
 import { createContextCompactor } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
 import {
@@ -254,7 +263,11 @@ const codeAuditorRules = (toolNames: readonly string[]): string =>
   'argument rebinding). A handler that skips the ' +
   `authentication its siblings enforce gets vulnClass missing_authentication with proofPath ${proofRef('isolation')}: ` +
   'authGap names the guarded sibling verb + route, requestShape gives the body and content-type (multipart included). ' +
-  'Start from the unpremised anomalies in the index.\n' +
+  'GraphQL resolvers: method "POST", endpoint the GraphQL mount path (e.g. /graphql), operation the ' +
+  `query / mutation field name, sinkFile + sinkLine at the resolver method, proofPath ${proofRef('mutation')} (writes) ` +
+  `or ${proofRef('isolation')} (reads); a confirmed sibling guard omission or weak_or_missing_role_guard hypothesis is ` +
+  'already a complete Track 1 blueprint, so emit it immediately rather than proving it statically. ' +
+  'Start from the unpremised anomalies and sink hypotheses in the index.\n' +
   'Track 2 (non-AuthZ, high severity): trace user-controlled input (path / query / body / headers / action and RPC ' +
   `arguments) into raw SQL or interpolated ORM where clauses (proofPath ${proofRef('booleanDiff')}, or ` +
   `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
@@ -318,6 +331,7 @@ function entrypointIndexLanes(knowledge: AppKnowledgeIndex): PromptLane[] {
     ),
   ]
   return [
+    sinkHypothesisLane(knowledge),
     {
       id: 'auditor_authz_anomalies',
       priority: 1,
@@ -516,6 +530,8 @@ interface AuditorLoopState {
   repoSearches: number
   greps: number
   prematureCompleteRefused: boolean
+  /** Repo files inspected through `read_source` / `repo_search` (premature-complete + dry-streak seed filter). */
+  readonly readFiles: Set<string>
   readonly toolResultBytes: number
 }
 
@@ -527,26 +543,41 @@ async function executeAuditorAction(
   const { host, workerId } = opts
   if (action.tool === EMIT_BLUEPRINT_TOOL.name)
     return serveEmitBlueprint(workerId, host, action, state)
+  if (action.tool === READ_SOURCE_TOOL.name || action.tool === REPO_SEARCH_TOOL.name)
+    recordAuditorReadFile(state.readFiles, action)
   if (action.tool === REPO_SEARCH_TOOL.name) {
     state.repoSearches += 1
     return serveRepoSearch(host.knowledge, action, state.toolResultBytes)
   }
   if (action.tool === GREP_SOURCE_TOOL.name) state.greps += 1
   if (action.tool === COMPLETE_TOOL.name) {
-    const unsearched =
-      state.emitted === 0 && state.repoSearches === 0 && state.greps < AUDITOR_SWEEP_FLOOR_GREPS
-    if (unsearched && !state.prematureCompleteRefused) {
+    const unsearched = state.repoSearches === 0 && state.greps < AUDITOR_SWEEP_FLOOR_GREPS
+    const unaudited = unauditedHypothesisTargets(host.knowledge, state.readFiles)
+    if (
+      state.emitted === 0 &&
+      (unsearched || unaudited.total > 0) &&
+      !state.prematureCompleteRefused
+    ) {
       state.prematureCompleteRefused = true
       host.onEvent('swarm.code_auditor.premature_complete_refused', {
         workerId,
         repoSearches: state.repoSearches,
         greps: state.greps,
+        unauditedHypotheses: unaudited.total,
+        unauditedHypothesesOverflow: unaudited.overflow,
       })
       return fail(
         'PREMATURE_COMPLETE',
-        'zero blueprints and no repo sweep yet: run repo_search / grep_source across routers, controllers, ' +
-          'resolvers and Server Actions (missing tenant / role guards vs siblings) and across SQL / template / ' +
-          'outbound-fetch / file sinks before calling complete() again',
+        [
+          unsearched
+            ? 'zero blueprints and no repo sweep yet: run repo_search / grep_source across routers, controllers, ' +
+              'resolvers and Server Actions (missing tenant / role guards vs siblings) and across SQL / template / ' +
+              'outbound-fetch / file sinks before calling complete() again'
+            : '',
+          unaudited.reason,
+        ]
+          .filter(Boolean)
+          .join('; '),
       )
     }
     state.completed = true
@@ -625,9 +656,11 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     repoSearches: 0,
     greps: 0,
     prematureCompleteRefused: false,
+    readFiles: new Set<string>(),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
+    turnsSinceEmit = 0,
     idle = 0,
     callSeq = 0,
     nudge: string | null = null,
@@ -702,6 +735,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     opts.onDriverOutcome({ ok: true })
     turnsUsed += 1
     const entries: Option7TurnEntry[] = []
+    const emittedBefore = state.emitted
     // A text-only turn keeps its durable row (turnsUsed => durable transcript) but is answered with the nudge.
     const textOnly = isSyntheticSettle(res.actions)
     const actions = textOnly ? [] : res.actions
@@ -737,5 +771,23 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     if (idle >= OPTION7_BRANCH_STALL_TURNS) return summary('stalled')
     nudge = idle > 0 ? idleNudge : null
     if (idle > 0) host.onEvent('swarm.code_auditor.idle_nudge', { workerId, turn, idle })
+    turnsSinceEmit = state.emitted > emittedBefore ? 0 : turnsSinceEmit + 1
+    if (windDown === null && idle === 0 && isDryStreakCheckpoint(turnsSinceEmit)) {
+      const checkpoint = dryStreakNudge(
+        host.knowledge,
+        state.readFiles,
+        turnsSinceEmit,
+        state.emitted,
+      )
+      nudge = checkpoint.text
+      host.onEvent('swarm.code_auditor.emission_nudge', {
+        workerId,
+        turn,
+        turnsSinceEmit,
+        emitted: state.emitted,
+        totalUnreadSeeds: checkpoint.totalUnreadSeeds,
+        truncated: checkpoint.truncated,
+      })
+    }
   }
 }

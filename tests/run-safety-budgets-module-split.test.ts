@@ -17,11 +17,15 @@ import { resolveBranchEconomyBudgetsWith } from '../src/server/core/budgets/run-
 import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
 import { resolvePolicyModelScanBudgetWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
 import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
+import * as swarmBudgets from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import * as budgets from '../src/server/run-safety-budgets.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const FACADE_RUNTIME_EXPORTS = [
   'ASSISTANT_TURN_TEXT_MAX_CHARS',
+  'AUDITOR_DRY_STREAK_NUDGE_TURNS',
+  'AUDITOR_NUDGE_SEED_LIMIT',
+  'AUDITOR_REFUSAL_TARGET_LIMIT',
   'ASSISTANT_TURN_THINKING_MAX_CHARS',
   'BRANCH_COMPACTION_BUDGET',
   'BRANCH_ECONOMY_DEFAULTS',
@@ -322,4 +326,16 @@ test('review-lead escrow budget scales with workload, honors explicit/env overri
     withLiveEnv({ [key]: '7' }, () => budgets.resolveReviewLeadRunBudget().maxLeads),
     7,
   )
+})
+
+test('auditor dry-streak nudge cadence is a positive integer checkpoint registered on the facade', () => {
+  assert.equal(budgets.AUDITOR_DRY_STREAK_NUDGE_TURNS, 10)
+  assert.ok(Number.isSafeInteger(budgets.AUDITOR_DRY_STREAK_NUDGE_TURNS))
+})
+
+test('auditor emission-steering seed display caps live in the swarm budgets module and ride the facade', () => {
+  assert.equal(budgets.AUDITOR_NUDGE_SEED_LIMIT, 3)
+  assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, 5)
+  assert.equal(budgets.AUDITOR_NUDGE_SEED_LIMIT, swarmBudgets.AUDITOR_NUDGE_SEED_LIMIT)
+  assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, swarmBudgets.AUDITOR_REFUSAL_TARGET_LIMIT)
 })
