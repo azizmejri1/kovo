@@ -314,16 +314,29 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
   return drafts
 }
 
+/** Live action id (lower-cased) -> the static `'use server'` export `file:line` it paired with. */
+function pairedLiveSourceMap(
+  live: ReturnType<typeof pairStaticServerActions>['live'],
+): Map<string, { readonly file: string; readonly line: number }> {
+  const out = new Map<string, { readonly file: string; readonly line: number }>()
+  for (const { action, source } of live) {
+    const id = action.actionId.trim().toLowerCase()
+    if (source && id && !out.has(id)) out.set(id, { file: source.file, line: source.line })
+  }
+  return out
+}
+
 /** Build the frozen read-only index (inputs pre-bounded by their own scan budgets; the only I/O is the bounded
  * static tenant-header scan shared with the `--no-llm` planner). */
 export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowledgeIndex {
   const staticRoutes = staticRoutesOf(input)
-  const sourceOnly =
-    input.staticSurface?.serverActions.sourceOnly ??
-    pairStaticServerActions(input.serverActions ?? [], staticRoutes).sourceOnly
+  const pairing = pairStaticServerActions(input.serverActions ?? [], staticRoutes)
+  const sourceOnly = input.staticSurface?.serverActions.sourceOnly ?? pairing.sourceOnly
+  const pairedLiveSources = pairedLiveSourceMap(pairing.live)
   // The engine's AuthXRay report carries the repo root the `--no-llm` tenant-header planner scans (seam parity).
   const surface = buildProtocolSurface({
     ...(sourceOnly.length > 0 ? { staticServerActions: sourceOnly } : {}),
+    ...(pairedLiveSources.size > 0 ? { pairedLiveSources } : {}),
     ...(input.staticSurface ? { sinkHypotheses: input.staticSurface.sinkHypotheses } : {}),
     routes: input.routes,
     ...(input.policyLeads ? { policyLeads: input.policyLeads } : {}),
@@ -479,6 +492,8 @@ export interface ProtocolSurfaceInput {
   readonly authXRay?: AuthXRayReport | null
   /** Static `'use server'` exports no live id paired with (`SessionStaticSurface.serverActions.sourceOnly`). */
   readonly staticServerActions?: readonly SourceOnlyActionDraft[]
+  /** Live action id (lower-cased) -> paired static export `file:line` (`pairStaticServerActions(...).live`). */
+  readonly pairedLiveSources?: ReadonlyMap<string, { readonly file: string; readonly line: number }>
   readonly sinkHypotheses?: readonly CompiledSinkHypothesis[]
 }
 
@@ -604,13 +619,18 @@ export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurfa
   const sinkCount = (n: number | undefined) => (n ? { sinkHypotheses: n } : {})
   const live: BriefingServerAction[] = actions.map(a => {
     const page = a.pageRoute ?? a.pagePath
+    const id = a.actionId.trim().toLowerCase()
+    const src = input.pairedLiveSources?.get(id)
     return {
       actionId: a.actionId,
       origin: a.origin,
       ...(a.exportName ? { exportName: a.exportName } : {}),
       ...(page ? { page } : {}),
-      policyBound: boundIds.has(a.actionId.trim().toLowerCase()),
-      ...sinkCount(sinksAt.get(`id:${a.actionId.trim().toLowerCase()}`)),
+      policyBound: boundIds.has(id),
+      ...(src ? { file: src.file, line: src.line } : {}),
+      ...sinkCount(
+        sinksAt.get(`id:${id}`) ?? (src ? sinksAt.get(`at:${src.file}:${src.line}`) : undefined),
+      ),
     }
   })
   // Every static `'use server'` export is part of the surface, even when no live Next-Action id was harvested.

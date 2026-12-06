@@ -436,6 +436,7 @@ export function buildV9LiveSeam(
         : {}),
       transport: verifyFindingTransport, // never follows redirects: a 307 -> login IS the anon control's denial
       sink: findingSink, secrets, hostRolePremises: [...hostRolePremises],
+      ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
       // Mode A/B ssrf / xxe / blind_oob: the run's canary broker is the host OOB collector (receipts + run binding).
       oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),

@@ -22,6 +22,7 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeStaticSurface,
 } from './app-knowledge-index.ts'
+import { getServerActionShapes, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import {
@@ -105,6 +106,20 @@ export function buildUnitSinkDossier(
 
 const TRPC_IR_MARK = '#trpc:'
 
+/** Secret-free `ctx.actions()` param shape (names only; no file paths, no values): `[{ surveyId }]` -> object fields. */
+function exploreParamShape(shape: ServerActionParamShape): Record<string, unknown> {
+  const positional = (shape.positionalParams ?? []).map(p => ({
+    name: p.name,
+    ...(p.isObject ? { objectFields: [...(p.objectFields ?? [])] } : {}),
+  }))
+  return {
+    paramKind: shape.paramKind,
+    paramNames: [...shape.paramNames],
+    ...(positional.length > 0 ? { positionalParams: positional } : {}),
+    isMutating: shape.isMutating,
+  }
+}
+
 /**
  * The `ExploreRpcServer` protocol catalog for the REPL: live Server Actions (static exports paired by name), tRPC
  * procedures from live routes + the session route IR, GraphQL operations on their resolved mounts, and the resolved
@@ -145,15 +160,24 @@ export function buildExploreProtocolSurface(input: {
     ...wireExemplarProtocolFrames(input.wireTemplates ?? []),
     ...(input.capturedFrames ?? []),
   ])
+  const shapeByName = new Map<string, ServerActionParamShape>()
+  for (const sh of getServerActionShapes(input.routes)) {
+    const key = sh.actionName.toLowerCase()
+    if (!shapeByName.has(key)) shapeByName.set(key, sh)
+  }
   return {
     serverActions: surface.serverActions
       .filter(a => !a.sourceOnly)
-      .map(a => ({
-        actionId: a.actionId,
-        origin: a.origin,
-        ...(a.exportName ? { exportName: a.exportName } : {}),
-        ...(a.page ? { page: a.page } : {}),
-      })),
+      .map(a => {
+        const shape = a.exportName ? shapeByName.get(a.exportName.toLowerCase()) : undefined
+        return {
+          actionId: a.actionId,
+          origin: a.origin,
+          ...(a.exportName ? { exportName: a.exportName } : {}),
+          ...(a.page ? { page: a.page } : {}),
+          ...(shape ? { paramShape: exploreParamShape(shape) } : {}),
+        }
+      }),
     trpcProcedures: [...trpc.values()],
     graphqlOperations: surface.graphqlOperations.map(op => ({
       type: op.type,

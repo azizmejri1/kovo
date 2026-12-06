@@ -5,6 +5,7 @@
  */
 import type { ArmProvenance } from '../../evidence-provenance.ts'
 import type { NonceBinding } from '../../nonce-ledger.ts'
+import { NEXT_ACTION_HEADER } from '../../core/http/next-flight.ts'
 import { isReservedEvidenceRole } from '../../host-fact-log.ts'
 import {
   defaultHostMintedOracle,
@@ -152,11 +153,63 @@ export function cleanPersona(value: unknown): string | undefined {
   return trimmed
 }
 
+/** Next.js Server Action wire defaults (`ctx.nextAction` parity): Flight request body, Flight response. */
+export const NEXT_ACTION_CONTENT_TYPE = 'text/plain;charset=UTF-8'
+export const NEXT_ACTION_ACCEPT = 'text/x-component'
+
+const hasHeader = (headers: Record<string, string> | undefined, name: string): boolean =>
+  Object.keys(headers ?? {}).some(k => k.toLowerCase() === name)
+
+/** Explicit `actionId` / `nextAction` arm field (an opaque Next-Action id; whitespace / control chars refused). */
+export function nextActionIdOf(
+  rec: Record<string, unknown> | null | undefined,
+): string | undefined {
+  const raw = rec?.actionId ?? rec?.action_id ?? rec?.nextAction ?? rec?.next_action
+  if (typeof raw !== 'string') return undefined
+  const id = raw.trim()
+  return id && !/[\s\0]/.test(id) ? id : undefined
+}
+
+/** A target / arm object that addresses a Server Action (explicit id, or a `Next-Action` header at any nesting). */
+export function addressesNextAction(input: unknown): boolean {
+  const rec = asRecord(input)
+  if (!rec) return false
+  if (
+    nextActionIdOf(rec) ||
+    hasHeader(asRecord(rec.headers) as Record<string, string>, NEXT_ACTION_HEADER)
+  )
+    return true
+  return asRecord(rec.options) ? addressesNextAction(rec.options) : false
+}
+
+/** `[body]` for a non-array object Server Action argument (string JSON objects included); arrays / scalars unchanged. */
+function nextActionArgsBody(rawBody: unknown): unknown {
+  if (typeof rawBody === 'string') {
+    const parsed = parseJsonSafe(rawBody)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? JSON.stringify([parsed])
+      : rawBody
+  }
+  return rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? [rawBody] : rawBody
+}
+
 function normalizeBodyAndHeaders(
-  rawBody: unknown,
+  rawBodyIn: unknown,
   rawHeaders?: Record<string, string>,
+  actionId?: string,
 ): { body?: string; headers?: Record<string, string> } {
-  const headers = rawHeaders ? { ...rawHeaders } : undefined
+  let headers = rawHeaders ? { ...rawHeaders } : undefined
+  let rawBody = rawBodyIn
+  if (actionId || hasHeader(headers, NEXT_ACTION_HEADER)) {
+    // Server Action arm: Flight framing defaults beneath any explicit header (explicit values always win).
+    headers = {
+      ...(actionId && !hasHeader(headers, NEXT_ACTION_HEADER) ? { 'Next-Action': actionId } : {}),
+      ...(hasHeader(headers, 'content-type') ? {} : { 'content-type': NEXT_ACTION_CONTENT_TYPE }),
+      ...(hasHeader(headers, 'accept') ? {} : { accept: NEXT_ACTION_ACCEPT }),
+      ...(headers ?? {}),
+    }
+    rawBody = nextActionArgsBody(rawBody)
+  }
   if (rawBody === undefined || rawBody === null) return { ...(headers ? { headers } : {}) }
   if (typeof rawBody === 'string') return { body: rawBody, ...(headers ? { headers } : {}) }
   const serialized = JSON.stringify(rawBody)
@@ -165,6 +218,11 @@ function normalizeBodyAndHeaders(
     ? headers
     : { 'content-type': 'application/json', ...(headers ?? {}) }
   return { body: serialized, ...(nextHeaders ? { headers: nextHeaders } : {}) }
+}
+
+/** True when the arm carries any body key `armBodyOf` reads. */
+export function armHasBody(arm: Record<string, unknown>): boolean {
+  return armBodyOf(arm) !== undefined
 }
 
 /** Arm body with the same precedence as `ctx.http` (`body`, then `jsonBody`, `json`, `textBody`): never silently dropped. */
@@ -240,7 +298,11 @@ export function normalizeArmTarget(
   const target = split(targetSrc, defaultOrigin)
   const merged: Record<string, unknown> = { ...(rec ?? {}), ...nestedOpts, ...overrides }
   const rawHeaders = asRecord(merged.headers) as Record<string, string> | null
-  const { body, headers } = normalizeBodyAndHeaders(armBodyOf(merged), rawHeaders ?? undefined)
+  const { body, headers } = normalizeBodyAndHeaders(
+    armBodyOf(merged),
+    rawHeaders ?? undefined,
+    nextActionIdOf(merged),
+  )
   const rawPersona = merged.persona ?? merged.as_persona ?? merged.as
   const persona = cleanPersona(rawPersona)
   const role =

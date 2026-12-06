@@ -67,6 +67,7 @@ import {
   resolveHostRolePremises,
   type HostPremisesAttestedEvent,
   type HostPremisesResolvedEvent,
+  type VerifyFindingPremiseDeps,
 } from './verify-finding-premises.ts'
 import { scriptProveVulnClass } from './verify-finding-script-hint.ts'
 import {
@@ -204,6 +205,8 @@ export interface VerifyFindingDeps extends VerifyFindingHostClaimDeps {
   /** Approved target origins (Mode D witness fallback replays only these). */
   readonly allowedOrigins?: readonly string[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  /** Phase-0 live Server Actions threaded into the on-demand policy model (`autoResolvedRolePremises`). */
+  readonly runtimeServerActions?: VerifyFindingPremiseDeps['runtimeServerActions']
   readonly privilegedPersona?: string
   /** Run persona ledger (observed tenant headers, back-resolved victim tenants) forwarded to witness replay. */
   readonly personaLedger?: ReplayTraceInput['personaLedger']

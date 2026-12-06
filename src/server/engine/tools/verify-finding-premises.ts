@@ -18,6 +18,7 @@ import {
   extractPolicyModel,
   type PolicyModel,
 } from '../../discovery/audit/policy-model-extractor.ts'
+import type { NextServerActionBinding } from '../../discovery/audit/policy-schema-premises.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
 import { replayedProbeOperationKey } from '../../verify/compiler/probe-operation-key.ts'
 import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
@@ -43,6 +44,8 @@ export interface HostPremisesResolvedEvent {
 export interface VerifyFindingPremiseDeps {
   readonly repoRoot?: string | null
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  /** Phase-0 live Server Actions: bind `POST <page>#next-action:<id>` onto matching static `'use server'` leads. */
+  readonly runtimeServerActions?: readonly NextServerActionBinding[]
   readonly emit?: (event: HostPremisesAttestedEvent | HostPremisesResolvedEvent) => void
 }
 
@@ -51,13 +54,38 @@ const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
 const MAX_CACHED_MODELS = 4
 const modelCache = new Map<string, PolicyModel>()
 
-/** Static per-repo policy model (the repo tree is immutable during a run): extracted once, then memoized. */
-function policyModelFor(repoRoot: string): PolicyModel {
-  const hit = modelCache.get(repoRoot)
+/** Order-independent cache key of the live Server Action bindings (ids, names and pages only). */
+function serverActionsKey(actions: readonly NextServerActionBinding[] | undefined): string {
+  if (!actions || actions.length === 0) return ''
+  return actions
+    .map(a =>
+      [
+        a.actionId.trim().toLowerCase(),
+        a.exportName ?? a.actionName ?? '',
+        a.pageRoute ?? a.pagePath ?? '',
+      ].join('|'),
+    )
+    .sort()
+    .join('\n')
+}
+
+/**
+ * Static per-repo policy model (the repo tree is immutable during a run): extracted once per (repo, live Server Action
+ * set), then memoized. Live actions bind `POST <page>#next-action:<id>` onto matching `'use server'` leads / premises.
+ */
+function policyModelFor(
+  repoRoot: string,
+  runtimeServerActions?: readonly NextServerActionBinding[],
+): PolicyModel {
+  const key = `${repoRoot}\0${serverActionsKey(runtimeServerActions)}`
+  const hit = modelCache.get(key)
   if (hit) return hit
-  const model = extractPolicyModel({ repoRoot })
+  const model = extractPolicyModel({
+    repoRoot,
+    ...(runtimeServerActions && runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
+  })
   if (modelCache.size >= MAX_CACHED_MODELS) modelCache.delete(modelCache.keys().next().value!)
-  modelCache.set(repoRoot, model)
+  modelCache.set(key, model)
   return model
 }
 
@@ -65,11 +93,15 @@ function policyModelFor(repoRoot: string): PolicyModel {
 export function autoResolvedRolePremises(
   repoRoot: string,
   operationKey: string,
+  runtimeServerActions?: readonly NextServerActionBinding[],
 ): {
   readonly premises: readonly IntraTenantRolePremise[]
   readonly kind: HostPremisesResolvedEvent['premiseKind']
 } {
-  const verified = resolveVerifiedRolePremise(policyModelFor(repoRoot), operationKey)
+  const verified = resolveVerifiedRolePremise(
+    policyModelFor(repoRoot, runtimeServerActions),
+    operationKey,
+  )
   if (!verified) return { premises: [], kind: null }
   const built = buildHostRolePremisesFromPolicy([
     {
@@ -109,7 +141,7 @@ export function resolveHostRolePremises(
   if (!handlerRef || !siblingRef) {
     const rbac = oracle === undefined || oracle === RBAC_ORACLE
     if (!rbac || base.some(p => p.operationKey === operationKey)) return { premises: base }
-    const auto = autoResolvedRolePremises(deps.repoRoot, operationKey)
+    const auto = autoResolvedRolePremises(deps.repoRoot, operationKey, deps.runtimeServerActions)
     deps.emit?.({
       type: 'swarm.verify_finding.host_premises_resolved',
       resolved: auto.kind !== null,
