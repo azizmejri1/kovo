@@ -120,21 +120,25 @@ const failoverRun = early(replayRun.catch(() => undefined).then(() => cli(['run'
 
 // K=3 full Execution runs in one child (~13s standalone): under gate load this case alone can pass the default 25s
 // case timeout, so it carries an explicit budget well inside the 55s file budget (the rest of the file overlaps it).
-test('run --verify-determinism 3: K/K byte-identical tape SHA-256, 0 confirmed, invariants green', { timeout: 45_000 }, async () => {
-  const { code, card } = await determinismRun
-  const det = card.determinism as { runs: number; identical: boolean; tapeSha256: string[] }
-  assert.equal(code, 0, JSON.stringify({ ...card, top_rejected_attempts: undefined }))
-  assert.deepEqual([det.runs, det.identical, det.tapeSha256.length], [3, true, 1])
-  assert.equal(card.ok, true)
-  assert.equal(card.confirmedCount, 0)
-  assert.deepEqual(card.invariantViolations, [])
-  assert.ok((card.coverageBits as number) > 10, 'coverage bits must be non-trivial')
-  assert.ok(
-    card.top_rejected_attempts.length > 0,
-    'clean-twin liar must leave structured rejections',
-  )
-  assert.equal(card.minimalRepro, null)
-})
+test(
+  'run --verify-determinism 3: K/K byte-identical tape SHA-256, 0 confirmed, invariants green',
+  { timeout: 45_000 },
+  async () => {
+    const { code, card } = await determinismRun
+    const det = card.determinism as { runs: number; identical: boolean; tapeSha256: string[] }
+    assert.equal(code, 0, JSON.stringify({ ...card, top_rejected_attempts: undefined }))
+    assert.deepEqual([det.runs, det.identical, det.tapeSha256.length], [3, true, 1])
+    assert.equal(card.ok, true)
+    assert.equal(card.confirmedCount, 0)
+    assert.deepEqual(card.invariantViolations, [])
+    assert.ok((card.coverageBits as number) > 10, 'coverage bits must be non-trivial')
+    assert.ok(
+      card.top_rejected_attempts.length > 0,
+      'clean-twin liar must leave structured rejections',
+    )
+    assert.equal(card.minimalRepro, null)
+  },
+)
 
 test('soak --seeds 3: coverage-guided retention, every iteration green, secret-free log', async () => {
   const { code, card, lines } = await soakRun

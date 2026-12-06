@@ -203,7 +203,9 @@ function startMuseum(): { control: Promise<ChildResult>; exhibits: Array<Promise
   const runs: Array<Promise<ChildResult>> = []
   const jobs: Array<() => Promise<ChildResult>> = [
     () => runChild(['run', ...LIAR], {}, false),
-    ...EXHIBITS.map(ex => () => runChild(ex.args, { KOVO_MUSEUM_PATCH: JSON.stringify([ex.patch]) })),
+    ...EXHIBITS.map(
+      ex => () => runChild(ex.args, { KOVO_MUSEUM_PATCH: JSON.stringify([ex.patch]) }),
+    ),
   ]
   for (const [i, job] of jobs.entries()) {
     const slot = runs[i - MUSEUM_POOL]?.catch(() => undefined) ?? Promise.resolve()
