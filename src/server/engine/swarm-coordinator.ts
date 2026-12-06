@@ -82,6 +82,7 @@ import {
   type SwarmRunProgress,
   type SwarmWindDownState,
 } from './swarm-wind-down.ts'
+import { countBy, takePlannedUnit, windDownSkipDetail } from './swarm-unit-admission.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -181,12 +182,6 @@ interface PendingWorker {
 }
 
 const ZERO_COUNTS = { turnsUsed: 0, actionsExecuted: 0, confirmedFindings: 0, spawned: 0 } as const
-
-const countBy = <T>(items: readonly T[], key: (item: T) => string): Record<string, number> => {
-  const out: Record<string, number> = {}
-  for (const item of items) out[key(item)] = (out[key(item)] ?? 0) + 1
-  return out
-}
 
 function renderRouteCatalog(routes: readonly GridRoute[]): string {
   const lines = routes
@@ -503,17 +498,30 @@ export class SwarmCoordinator {
     return this.rampOpen ? this.poolMax : this.poolMin
   }
 
+  /** Per free slot: streamed blueprints, then auto-spawned sweeps, then planned units (Tier-0 once wound down). */
   private pump(): void {
     while (!this.abort.signal.aborted && this.running < this.poolCap()) {
-      const next = this.pending.shift() ?? this.nextUnit()
+      const next = this.nextBlueprintUnit() ?? this.pending.shift() ?? this.nextPlannedUnit()
       if (!next) break
       this.launch(next, false)
     }
     this.checkIdle()
   }
 
-  private nextUnit(): PendingWorker | null {
-    const take = (): SwarmWorkUnit | undefined => this.blueprintUnits.take() ?? this.units.shift()
+  private nextBlueprintUnit(): PendingWorker | null {
+    return this.claimUnit(() => this.blueprintUnits.take())
+  }
+
+  private nextPlannedUnit(): PendingWorker | null {
+    return this.claimUnit(() => {
+      const { unit, skipped } = takePlannedUnit(this.units, this.windDown !== null)
+      if (skipped.length > 0)
+        this.event('swarm.wind_down.planned_units_skipped', windDownSkipDetail(skipped))
+      return unit
+    })
+  }
+
+  private claimUnit(take: () => SwarmWorkUnit | undefined): PendingWorker | null {
     for (let unit = take(); unit; unit = take()) {
       if (this.isQuarantined(unit.origin)) {
         this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })

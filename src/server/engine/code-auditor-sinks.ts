@@ -23,6 +23,13 @@ import {
   SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
 } from '../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../static-workspace-snapshot.ts'
+import {
+  calleeOf,
+  chainsRouteCalls,
+  jsRouteCallsAt,
+  parenDepth,
+  topLevelArgs,
+} from './code-auditor-route-calls.ts'
 
 export type CodeAuditorSinkClass = 'sql_interpolation' | 'template_eval' | 'outbound_fetch'
 
@@ -312,8 +319,6 @@ const isPublicHandler = (text: string): boolean =>
     .split(/[^a-z0-9]+/)
     .some(t => PUBLIC_HANDLER_TOKENS.has(t))
 
-const JS_ROUTE_CALL =
-  /\b(app|router|api|routes?|server|[a-z]\w*Router)\.(get|post|put|patch|delete|all)\s*\(/
 const PROCEDURE_ENTRY = /^\s*['"]?\w+['"]?\s*:\s*([A-Za-z_]\w*)\s*\./
 /** `name = base.use(..)` — a middleware-derived builder (tRPC `protectedProcedure = t.procedure.use(..)`). */
 const DERIVED_BUILDER = /\b([A-Za-z_]\w*)\s*=\s*[\w.]+\.use\s*\(/g
@@ -358,55 +363,6 @@ interface HandlerSite {
   readonly line: number
   readonly wrappers: ReadonlySet<string>
   readonly publicHandler: boolean
-}
-
-const parenDepth = (text: string): number =>
-  (text.match(/\(/g) ?? []).length - (text.match(/\)/g) ?? []).length
-
-/** Split a call's argument text at top-level commas (string literals and nested brackets are respected). */
-function topLevelArgs(text: string): string[] {
-  const args: string[] = []
-  let depth = 0,
-    quote: string | null = null,
-    cur = ''
-  for (const ch of text) {
-    if (quote) {
-      cur += ch
-      if (ch === quote) quote = null
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === '`') quote = ch
-    else if (ch === '(' || ch === '[' || ch === '{') depth += 1
-    else if (ch === ')' || ch === ']' || ch === '}') {
-      if (depth === 0) break
-      depth -= 1
-    } else if (ch === ',' && depth === 0) {
-      args.push(cur.trim())
-      cur = ''
-      continue
-    }
-    cur += ch
-  }
-  if (cur.trim()) args.push(cur.trim())
-  return args
-}
-
-/** Leading identifier chain of a middleware argument (`passport.authenticate('jwt')` -> `passport.authenticate`). */
-const calleeOf = (arg: string): string | null =>
-  /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)/.exec(arg)?.[1] ?? null
-
-function jsRouteSite(lines: readonly string[], i: number, m: RegExpExecArray): HandlerSite {
-  // Middleware may wrap onto the next lines: read until the call's argument list closes (bounded lookahead).
-  let span = lines[i]!.slice(m.index + m[0].length)
-  for (let k = i + 1; k < lines.length && k - i <= 2 && parenDepth(`(${span}`) > 0; k += 1)
-    span += ` ${lines[k]!}`
-  const args = topLevelArgs(span)
-  const wrappers = new Set<string>()
-  for (const arg of args.slice(1, -1)) {
-    const callee = calleeOf(arg)
-    if (callee && callee !== 'async' && callee !== 'function') wrappers.add(callee)
-  }
-  return { line: i + 1, wrappers, publicHandler: isPublicHandler(args[0] ?? '') }
 }
 
 /** Guard-list decorators whose ARGUMENTS are the protective wrappers (`@UseGuards(AuthGuard, PolicyGuard(..))`). */
@@ -460,6 +416,7 @@ function decoratedSite(
 
 function handlerSites(file: RepoSourceFile, derivedBuilders: ReadonlySet<string>): HandlerSite[] {
   const lines = file.text.split('\n')
+  const chained = chainsRouteCalls(file.text)
   const out: HandlerSite[] = []
   let decorators: string[] = []
   let decoratorStart = 0
@@ -467,9 +424,10 @@ function handlerSites(file: RepoSourceFile, derivedBuilders: ReadonlySet<string>
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!
     if (isCommentLine(line) && !/^\s*@/.test(line)) continue
-    const js = /^\s*@/.test(line) ? null : JS_ROUTE_CALL.exec(line)
-    if (js && /^\s*["'`]/.test(line.slice(js.index + js[0].length))) {
-      out.push(jsRouteSite(lines, i, js))
+    const calls = /^\s*@/.test(line) ? [] : jsRouteCallsAt(lines, i, chained)
+    if (calls.length > 0) {
+      for (const c of calls)
+        out.push({ line: c.line, wrappers: c.wrappers, publicHandler: isPublicHandler(c.pathArg) })
       continue
     }
     const proc = PROCEDURE_ENTRY.exec(line)

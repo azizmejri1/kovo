@@ -10,8 +10,17 @@ import assert from 'node:assert/strict'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import type { CodeAuditorTurnDriver } from '../src/server/engine/code-auditor-worker.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { swarmClaimKey, type SwarmWorkUnit } from '../src/server/engine/swarm-blackboard.ts'
-import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
+import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import {
+  SwarmBlackboard,
+  swarmClaimKey,
+  type SwarmWorkUnit,
+} from '../src/server/engine/swarm-blackboard.ts'
+import {
+  runSwarm,
+  SwarmCoordinator,
+  type SwarmTranscriptSink,
+} from '../src/server/engine/swarm-coordinator.ts'
 import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
 import {
   BlueprintUnitQueue,
@@ -361,5 +370,175 @@ describe('SwarmCoordinator graceful wind-down', () => {
     assert.equal(detail.windDown, false)
     assert.equal(result.codeAuditor?.stopReason, 'terminated')
     assert.equal(result.blueprintVerification.launched, 0)
+  })
+})
+
+describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission', () => {
+  const B = 'https://b.test'
+  const missingAuthBlueprint = (endpoint: string) => ({
+    vulnClass: 'missing_authentication',
+    origin: A,
+    method: 'POST',
+    endpoint,
+    sinkFile: 'src/routes/upload.ts',
+    emittedBy: 'code-auditor',
+  })
+  /** Launch sequence: claimed module for hunters, role for unclaimed (spawned) workers. */
+  function launchLog(bb: SwarmBlackboard) {
+    const claimed = new Map<string, string>()
+    const launched: string[] = []
+    bb.onEvent(e => {
+      if (e.kind === 'work_claimed') claimed.set(e.claim.workerId, e.claim.module)
+    })
+    const onEvent = (kind: string, detail: Readonly<Record<string, unknown>>) => {
+      if (kind !== 'worker_started' || detail.role === 'scout') return
+      launched.push(claimed.get(String(detail.workerId)) ?? String(detail.role))
+    }
+    return { launched, onEvent }
+  }
+  const completeTurn = (req: { readonly workerId: string; readonly turn: number }) => ({
+    actions: [{ tool: 'complete', callId: `k_${req.workerId}_${req.turn}`, reason: 'done' }],
+  })
+
+  it('a free hunter slot claims a queued Code Auditor blueprint before a queued sibling sweep', async () => {
+    const bb = new SwarmBlackboard()
+    const log = launchLog(bb)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => (release = resolve))
+    let gated = false
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role === 'hunter' && !gated) {
+        gated = true
+        await gate // the only hunter slot stays busy while both queues fill
+      }
+      return completeTurn(req)
+    }
+    const coord = new SwarmCoordinator({
+      runId: 'run_blueprint_preempts_sweep',
+      origins: [A],
+      routes: ROUTES,
+      knowledge: buildAppKnowledgeIndex({ routes: ROUTES }),
+      blackboard: bb,
+      driver,
+      executeTool: async () => '{"ok":true}',
+      transcript: memorySink(),
+      hunterPoolMin: 1,
+      hunterPoolMax: 1,
+      maxTotalTurns: 200,
+      onEvent: log.onEvent,
+    })
+    const done = coord.run()
+    const sweep = coord.spawnWorker({
+      role: 'sibling_sweep',
+      brief: 'Sweep sibling handlers of a confirmed finding.',
+      focus: { origin: A, module: 'reports' },
+      parentId: 'hunter-x',
+    })
+    assert.equal(sweep.accepted, true)
+    const queued = bb.enqueueBlueprintUnit(missingAuthBlueprint('/api/uploads/pdf'))
+    assert.equal(queued.enqueued, true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(
+      log.launched.length,
+      1,
+      'the single slot is still held by the first planned hunter',
+    )
+    release()
+    await withTimeout(done, 3_000, 'blueprint preemption')
+    const bpModule = queued.enqueued ? queued.unit.module : ''
+    assert.match(bpModule, /^bp\/\d+\/missing_authentication$/)
+    assert.equal(log.launched[1], bpModule, 'the blueprint claims the freed slot first')
+    assert.equal(log.launched[2], 'sibling_sweep', 'the sibling sweep runs after the blueprint')
+  })
+
+  it('once wound down, blueprints and Tier-0 hyp/* units run and low-tier planned units never launch', async () => {
+    const routes = [
+      ...ROUTES,
+      { ...route('GET', '/api/items/:id'), origin: B, routeKey: `GET ${B}/api/items/:id` },
+    ]
+    const hypothesis: CompiledSinkHypothesis = {
+      id: 'sink_orm',
+      family: 'orm_tenant_scope',
+      kind: 'unscoped_orm_access',
+      file: 'src/orders.ts',
+      line: 12,
+      entrypointFile: 'src/orders.ts',
+      entrypointLine: 4,
+      entrypointKind: 'http',
+      operationKey: 'http:POST /api/orders',
+      hops: 0,
+      unboundParams: ['orderId'],
+      codeSlice: '',
+      suggestedOracle: 'tenancy_canary',
+      summary: 'ORM write keyed by a caller-controlled id without a tenant predicate',
+    }
+    const knowledge = buildAppKnowledgeIndex({
+      routes,
+      staticSurface: {
+        routeIr: [],
+        sinkHypotheses: [hypothesis],
+        serverActions: { sourceOnly: [] },
+      },
+    })
+    const bb = new SwarmBlackboard()
+    const log = launchLog(bb)
+    let wallClock = 0.1
+    let firstHunter = true
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role === 'hunter' && firstHunter) {
+        firstHunter = false
+        wallClock = 0.9 // the run crosses the wind-down threshold while the first planned hunter works
+        bb.enqueueBlueprintUnit(missingAuthBlueprint('/api/uploads/pdf'))
+      }
+      return completeTurn(req)
+    }
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'run_wind_down_tier0_admission',
+        origins: [A, B],
+        routes,
+        knowledge,
+        blackboard: bb,
+        driver,
+        executeTool: async () => '{"ok":true}',
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 1,
+        maxTotalTurns: 200,
+        runProgress: () => ({ wallClock, spend: null }),
+        onEvent: (kind, detail) => {
+          events.push([kind, detail])
+          log.onEvent(kind, detail)
+        },
+      }),
+      3_000,
+      'wind-down admission',
+    )
+    assert.equal(result.windDown?.trigger, 'wall_clock')
+    const [first, ...afterWindDown] = log.launched
+    assert.ok(
+      first && !first.startsWith('bp/') && !first.startsWith('hyp/'),
+      'a planned unit ran first',
+    )
+    assert.equal(
+      afterWindDown.length,
+      2,
+      `only Tier-0 / blueprint work launched: ${afterWindDown.join(', ')}`,
+    )
+    assert.match(afterWindDown[0]!, /^bp\/\d+\/missing_authentication$/)
+    assert.match(afterWindDown[1]!, /^hyp\//)
+    const skipped = events.filter(([k]) => k === 'swarm.wind_down.planned_units_skipped')
+    assert.equal(
+      skipped.length,
+      1,
+      'skipped low-tier units are accounted for, never silently dropped',
+    )
+    assert.ok(
+      Number(skipped[0]![1].skipped) >= 2,
+      'the origin-B first-wave unit and the A rest unit were skipped',
+    )
+    assert.equal(result.blueprintVerification.launched, 1)
+    assert.ok(!events.some(([k]) => k === 'swarm.units_dropped'))
   })
 })
