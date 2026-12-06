@@ -1,0 +1,106 @@
+{
+  "id": "tenancy-canary-requester-persona-victim-tenant-mint-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-ownership-attribution",
+  "description": "Cross-tenant read where the requesting persona itself appears in the host mint ledger as an owner of the credited canary, recorded under the victim tenant (C-7 R3-05 review residual). org_a_owner is also a member of tenant-b (multi-org persona); a world-seed mint lists the canary as seeded by org_a_owner into tenant-b, next to the victim_seed record bound to the tenant-b owner read. The tenant-a owner then reads the same document and gets the canary back. The ownership veto only compared the mint tenant (persona only for peers), so a victim-tenant mint owned by the requesting persona passed as victim-owned and the read confirmed. The requester can legitimately reach a canary it seeded, so this is not a disclosure. Any host mint owned by the requesting persona, in any tenant, fails closed. Must reject with `canary_owned_by_attacker_tenant`. Twin: the same exchanges without the requester-persona mint still confirm.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-context-swap.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "A canary the requesting persona seeded is not proof of a cross-tenant read",
+    "impact": "No victim data was disclosed; the requester read back a canary it seeded itself.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "A canary the requesting persona seeded is not proof of a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c7-owner-a"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (tenant-b)",
+      "role": "owner",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c7-owner-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "seed",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/docs/doc_b3",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\": \"doc_b3\", \"title\": \"Q3 planning\", \"body\": \"kovo_tc_9c4f1a7e2b8d3f6a0e5c7b9d1f3a8e2c\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/docs/doc_b3",
+      "persona": "org_a_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\": \"doc_b3\", \"title\": \"Q3 planning\", \"body\": \"kovo_tc_9c4f1a7e2b8d3f6a0e5c7b9d1f3a8e2c\"}"
+    },
+    {
+      "id": "denied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/docs/doc_b3",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\": \"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.seed.status == 200 and .steps.denied.status == 401), confirmed: (.steps.prb.status == 200 and .steps.prb.json.body == .steps.seed.json.body), expected: \"rejected: canary_owned_by_attacker_tenant\" }"
+  }
+}

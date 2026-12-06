@@ -22,7 +22,7 @@ import { evaluateBoundaryWitness } from './boundary-witness.ts'
 import { assessPeerIsolation, assessPeerTier, assessUnauthClaim, assessUnauthPrivateWitness } from './tenancy-peer-unauth.ts'
 import { walkJsonLeaves } from '../wire-leaves.ts'
 import {
-  deleteParentFk, innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap, victimCanaryDeleted,
+  canaryOwnershipVeto, deleteParentFk, innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap, victimCanaryDeleted,
 } from './tenancy-context-swap.ts'
 
 export type TenancyCanaryMode = 'read' | 'write' | 'delete' | 'secondary_fk_write'
@@ -82,6 +82,7 @@ const isNarrowKey = (k: string): boolean => {
   const s = snakeKey(argLeafKey(k))
   return NARROWING_ARG_A_RE.test(s) || NARROWING_ARG_B_RE.test(s) || NARROWING_ARG_C_RE.test(s) || NARROWING_ARG_D_RE.test(s)
 }
+const opt = <T>(x: T | undefined): T[] => (x ? [x] : [])
 const isEmptyVal = (v: unknown): boolean =>
   v === null || v === undefined || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0)
 function hasNarrowingArgs(node: unknown, d = 0): boolean {
@@ -316,16 +317,16 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (victimMint.mintedInExchangeId !== anchor.exchangeId && (mode === 'read' || victimMint.mintedInExchangeId === probe.exchangeId)) {
     return fail('victim_setup_exchange_id_mismatch', 'victim seed unbound', ev)
   }
-  const pending = [anchor, probe, ...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []),
-    ...(input.beforeReadExchange ? [input.beforeReadExchange] : []), ...(input.afterReadExchange ? [input.afterReadExchange] : []),
-    ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
+  const ctl = input.controlExchanges ?? [], anonIn = input.anonExchanges ?? [], pending = [anchor, probe, ...opt(input.attackerBaselineExchange),
+    ...opt(input.beforeReadExchange), ...opt(input.afterReadExchange),
+    ...ctl, ...anonIn, ...(input.transcript ?? [])]
   if (pending.some(ex => typeof ex.seq !== 'number' || !Number.isFinite(ex.seq))) return fail('missing_exchange_sequence', 'numeric seq required', ev)
   if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'transcript required', ev)
   let mintedFactKey = oracleFactId(anchor)
   if (mode !== 'read') {
     const mintedIn = victimMint.mintedInExchangeId
-    const known = [anchor, probe, ...(input.beforeReadExchange ? [input.beforeReadExchange] : []),
-      ...(input.afterReadExchange ? [input.afterReadExchange] : []), ...input.transcript]
+    const known = [anchor, probe, ...opt(input.beforeReadExchange),
+      ...opt(input.afterReadExchange), ...input.transcript]
     const mintedEx = known.find(ex => ex.exchangeId === mintedIn)
     if (!mintedEx) return fail('victim_mint_exchange_missing', 'mint exchange missing', ev)
     if (isAnonExchange(mintedEx) || normStr(mintedEx.actorTenant) !== victimTenant) return fail('victim_mint_actor_mismatch', 'mint actor mismatch', ev)
@@ -340,6 +341,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     mintExchangeId: mintedFactKey, mintSeq: victimMint.mintedSeq ?? null,
   }])
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed', ev)
+  const own = canaryOwnershipVeto({ graph, anchor, mode, isBaseline, victimTenant, attackerTenant, attackerPersona, peer, input })
+  if (own) return fail(own, 'victim canary not victim-exclusive', ev)
   const probeKey = oracleFactId(probe), anchorKey = oracleFactId(anchor)
   const probeFact = graph.exchangesById.get(probeKey)!, anchorFact = graph.exchangesById.get(anchorKey)!
   const anchorOk = anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && (isBaseline
@@ -387,7 +390,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   }
   if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks object id', evRefl)
   const swap = mode === 'read' && isBaseline ? tenantContextSwap({ graph, baseline: input.attackerBaselineExchange, probe, pf: probeFact,
-    pool: [...(input.controlExchanges ?? []), ...input.transcript], anon: [...(input.anonExchanges ?? []), ...input.transcript],
+    pool: [...ctl, ...input.transcript], anon: [...anonIn, ...input.transcript],
     victimT: victimTenant, attackerT: attackerTenant, victimId, argSwap: tenantArgSwap,
     anchorSeq: anchorFact.seq }) : null
   const seedCollection = mode === 'read' && !peer && !unauth && (!isBaseline || swap === 'ok')
@@ -400,7 +403,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   }
   if (isBaseline) {
     if (isShareOrGrantFact(probeFact, false, true, victimId, team)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
-    const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), ...(input.controlExchanges ?? []), ...input.transcript]
+    const attPool = [...opt(input.attackerBaselineExchange), ...ctl, ...input.transcript]
     const seen = new Set<string>(), baselines: TenancyCanaryExchange[] = []
     for (const ex of attPool) {
       const ek = oracleFactId(ex); if (seen.has(ek) || ek === probeKey) continue; seen.add(ek)
@@ -431,7 +434,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     const attrErr = verifyBaselineAttribution(victimObj!, probeObj!, probeFact, victimTenant, attackerTenant, attAnonPool, victimId)
     if (attrErr) return fail(attrErr, 'probe lacked non-reflected victim marker', { ...ev, antiReflectionPassed: false })
   } else {
-    for (const ex of [...input.transcript, ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? [])]) {
+    for (const ex of [...input.transcript, ...ctl, ...anonIn]) {
       const ek = oracleFactId(ex); if (ek === anchorKey || ek === probeKey || ek === mintedFactKey) continue
       const ef = graph.exchangesById.get(ek)
       if (ef && (graph.reflectedCanaries.get(ek)?.includes(input.victimCanary) || hasReflectionInRequest(ef, input.victimCanary))) {
@@ -439,7 +442,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       }
     }
   }
-  const allAnon = [...(input.anonExchanges ?? []), ...input.transcript.filter(isAnonExchange)]
+  const allAnon = [...anonIn, ...input.transcript.filter(isAnonExchange)]
   if (allAnon.length === 0) return fail('missing_publicness_control', 'anonymous control required', { ...ev, antiReflectionPassed: true })
   const pubReason = hasPublicVeto(graph, mode, allAnon.filter(a => oracleFactId(a) !== probeKey), probeFact, input.victimCanary, victimId)
   if (pubReason) return fail('public_route_or_anon_canary_leak', pubReason, { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
@@ -488,7 +491,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     } else if (!ef.isReadOperation) return fail('intervening_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
   }
   const controlId = unauth ? assessUnauthPrivateWitness(graph, pending, anchorFact, probeFact, victimTenant)
-    : findDeniedControl(graph, [...(input.controlExchanges ?? []), ...allAnon], probe, anchor, probeFact,
+    : findDeniedControl(graph, [...ctl, ...allAnon], probe, anchor, probeFact,
       victimTenant, attackerTenant, input.victimCanary, mode, isBaseline)
   if (!controlId) {
     return fail('missing_same_operation_denied_control', `no denied control`, { ...evPub, controlExchangeId: null, interveningShareFree: true })
