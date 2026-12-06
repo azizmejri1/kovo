@@ -254,7 +254,8 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
 }
 
 /** Build the live host-backed oracle tool handlers wired to `host.canaryBroker`, scoped browser, and `runAgentScriptProof`. */
-export function createV9LiveOracleHandlers(deps: {
+/** Live-seam inputs for {@link createV9LiveOracleHandlers}. */
+interface V9LiveOracleHandlerDeps {
   readonly host: LiveRunGraph
   readonly run: Run
   readonly assignment: Assignment
@@ -281,7 +282,9 @@ export function createV9LiveOracleHandlers(deps: {
   readonly toolResultBytes?: number
   /** Run Plane-1 captured wire templates (`RunGraph.capturedWireVault`): script `ctx.prove.*({ captureId })` seeds. */
   readonly capturedWireStore?: ExploreCapturedWireStore
-}): Option7OracleHandlers {
+}
+
+export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const sink = deps.findingSink ?? createFindingSink({ storage: host.storage, run, assignment, secrets, metrics })
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)

@@ -86,7 +86,8 @@ export interface AutorizeAnomaly {
   readonly summary: string
 }
 
-export type AutorizeDiffVerdict =
+/** Candidate triage only (anomaly or veto); confirmation stays with the kernel via `confirmAutorizeAnomalies`. */
+export type AutorizeDiffTriage =
   | { readonly outcome: 'vetoed'; readonly veto: AutorizeDiffVeto; readonly detail: string }
   | { readonly outcome: 'anomaly'; readonly anomaly: AutorizeAnomaly }
 
@@ -188,7 +189,7 @@ const bodyMentionsAny = (body: string, ids: ReadonlySet<string>): boolean => {
   return false
 }
 
-const veto = (code: AutorizeDiffVeto, detail: string): AutorizeDiffVerdict => ({
+const veto = (code: AutorizeDiffVeto, detail: string): AutorizeDiffTriage => ({
   outcome: 'vetoed',
   veto: code,
   detail,
@@ -198,7 +199,7 @@ const veto = (code: AutorizeDiffVeto, detail: string): AutorizeDiffVerdict => ({
  * 4-gate fail-closed differential classifier for one replayed `CapturedWireFrame`.
  * Never emits an anomaly if any veto gate fires.
  */
-export function classifyAutorizeReplay(input: ClassifyAutorizeReplayInput): AutorizeDiffVerdict {
+export function classifyAutorizeReplay(input: ClassifyAutorizeReplayInput): AutorizeDiffTriage {
   const { frame, victimTenant, variant, anon, ownCtx, tenantHeaderSwap } = input
   const isRead = !frame.isMutation
 

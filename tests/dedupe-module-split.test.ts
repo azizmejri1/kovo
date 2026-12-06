@@ -47,6 +47,8 @@ describe('dedupe facade surface', () => {
       'ORIGIN_WIDE_CWE_KEYS',
       'checkStructuralDuplicate',
       'computeFindingFingerprint',
+      // C24: shared with captured-wire-vault path-entity-id extraction (single safe-decode primitive).
+      'decodeURIComponentSafe',
       'evaluateSubmissionDedupe',
       'extractGraphqlRootField',
       'extractSpecDedupeFields',
