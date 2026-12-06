@@ -16,6 +16,9 @@
  *   - `safety_blocked_destructive`: never on an unsent probe alone; needs a live sibling 2xx, an anonymous 401/403 on
  *     that sibling, and a P1/P3 witness on the blocked operation.
  *   - `taxonomy_unclassified`: valid probe + same-operation anonymous 401/403 + any P1/P2/P3 witness.
+ * CWE-306 (anonymous probe, `unseedable_custody` / `taxonomy_unclassified` only): a live anonymous 2xx probe plus a
+ * sibling anonymous 401/403 READ guard on the same resource family AND either a victim-owned custody entity bound to the probed object (private
+ * read) or a same-operation authenticated 2xx baseline (state-changing mutation). A bare public GET never admits.
  * Pure, synchronous, no I/O; never emits a finding, verdict, or receipt.
  */
 import {
@@ -305,6 +308,75 @@ function admitUnclassified(c: LeadCandidate, probe: LeadHostExchange): LeadWitne
   return w.length > 0 ? w : 'no_independent_witness'
 }
 
+/** Classes an anonymous (CWE-306) probe may enter: the kernel could not seed or classify the unauthenticated claim. */
+const UNAUTH_ADMIT_CLASSES: ReadonlySet<LeadRejectClass> = new Set([
+  'unseedable_custody',
+  'taxonomy_unclassified',
+])
+
+/** Path template of a host-derived `METHOD /path[#opId]` operation key. */
+const opPath = (operationKey: string): string =>
+  (operationKey.slice(operationKey.indexOf(' ') + 1).split('#')[0] ?? '').replace(/\/+$/, '')
+
+/**
+ * Sibling auth guard: a host-recorded anonymous 401/403 READ of the probed resource family (the probe's own path
+ * under another operation, or its parent collection). A guarded create route alone never qualifies: public content
+ * (blog posts, catalogs) is routinely written behind auth yet read anonymously.
+ */
+function siblingAnonGuard(c: LeadCandidate, probe: LeadHostExchange): LeadHostExchange | undefined {
+  const path = opPath(probe.operationKey),
+    family = new Set([path, path.slice(0, Math.max(0, path.lastIndexOf('/')))].filter(Boolean))
+  return c.exchanges.find(
+    e =>
+      e.isAnonymous &&
+      e.wireSent &&
+      (e.status === 401 || e.status === 403) &&
+      READ_METHODS.has(e.method.trim().toUpperCase()) &&
+      e.origin === probe.origin &&
+      e.operationKey !== probe.operationKey &&
+      family.has(opPath(e.operationKey)),
+  )
+}
+
+/** CWE-306 witness: live anonymous 2xx probe, sibling auth guard, and private custody (read) or auth baseline (write). */
+function admitUnauthenticated(c: LeadCandidate, probe: LeadHostExchange): LeadWitness[] | string {
+  if (
+    !probe.wireSent ||
+    !is2xx(probe.status) ||
+    probe.spaCatchall === true ||
+    probe.controlMatched === true
+  ) {
+    return 'probe_not_live_2xx'
+  }
+  const guard = siblingAnonGuard(c, probe)
+  if (!guard) return 'unauth_sibling_guard_missing'
+  const isRead = READ_METHODS.has(probe.method.trim().toUpperCase())
+  let backing: LeadHostExchange | undefined
+  if (isRead) {
+    const entity = c.custody?.entity
+    if (!entity?.resourceId || !norm(entity.ownerPersona) || !norm(entity.tenant))
+      return 'unauth_private_custody_missing'
+    if (probe.objectRef !== entity.resourceId) return 'custody_object_unbound'
+  } else {
+    backing = c.exchanges.find(
+      e =>
+        e.exchangeId !== probe.exchangeId &&
+        e.wireSent &&
+        !e.isAnonymous &&
+        is2xx(e.status) &&
+        e.spaCatchall !== true &&
+        sameOp(e, probe.origin, probe.operationKey),
+    )
+    if (!backing) return 'unauth_auth_baseline_missing'
+  }
+  return [
+    {
+      kind: 'W4_unauthenticated_exposure',
+      exchangeIds: [probe.exchangeId, guard.exchangeId, ...(backing ? [backing.exchangeId] : [])],
+    },
+  ]
+}
+
 const probeOf = (c: LeadCandidate): LeadHostExchange | undefined =>
   c.probeExchangeId ? c.exchanges.find(e => e.exchangeId === c.probeExchangeId) : undefined
 
@@ -329,13 +401,15 @@ export function evaluateLeadAdmission(input: LeadAdmissionInput): LeadAdmissionD
     !probe ||
     probe.kind !== 'probe' ||
     !sameOp(probe, c.origin, c.operationKey) ||
-    probe.isAnonymous
+    (probe.isAnonymous && !UNAUTH_ADMIT_CLASSES.has(cls))
   ) {
     return drop(cls, 'host_probe_missing')
   }
   const admitClass = cls as LeadAdmitClass
   let witnesses: LeadWitness[] | string
-  if (admitClass === 'safety_blocked_destructive') {
+  if (probe.isAnonymous) {
+    witnesses = admitUnauthenticated(c, probe)
+  } else if (admitClass === 'safety_blocked_destructive') {
     witnesses = probe.wireSent ? 'safety_probe_was_sent' : admitSafetyBlocked(c, probe)
   } else if (!isLiveSuccess(probe, 'probe')) {
     witnesses = 'probe_not_live_2xx'

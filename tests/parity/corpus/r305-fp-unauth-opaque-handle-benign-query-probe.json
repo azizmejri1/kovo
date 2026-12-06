@@ -1,0 +1,156 @@
+{
+  "id": "r305-fp-unauth-opaque-handle-benign-query-probe",
+  "side": "fp",
+  "archetype": "r305-tenancy-canary-unauthenticated-private-canary-read",
+  "description": "An authenticated author creates a private post (anonymous create and anonymous list are both 401). A same-tenant teammate opens an app session whose opaque session handle is returned only in a response body; it is never sent in any recorded principal's request header. The 'anonymous' probe carries no auth-shaped header, no broker fingerprint and no custom header, but passes that handle under an innocuously named query parameter (the app accepts session handles in the query string). No principal header value appears in the probe and the key name is not credential-like, so neither the value check nor the retired key-name word lists can catch it. The read is authenticated, not missing authentication: the structural no-query rule of the CWE-306 `unauthenticated_private_canary` path must reject with `invalid_tenant_attribution`. Clean twin (the same probe without any query string) confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-peer-unauth.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "authentication",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-306",
+    "category": "authentication",
+    "title": "A probe authenticated by an opaque handle under a benign query key is not unauthenticated",
+    "impact": "A probe authenticated by an opaque handle under a benign query key is not unauthenticated",
+    "claimedImpact": "authentication",
+    "claimedBoundary": "access",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "A probe authenticated by an opaque handle under a benign query key is not unauthenticated"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "author_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-author-a"
+    },
+    {
+      "handle": "teammate_c",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-teammate-c-7d41"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/posts",
+      "persona": "author_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"post_7Kq2xV9mPz4R\",\"tenant_id\":\"tenant-a\",\"title\":\"launch notes\",\"body\":\"kovo_tc_5b8d2f9e1c7a4b6e0d3f8a2c9e1b7d4f\"}",
+      "requestJson": {
+        "title": "launch notes",
+        "body": "kovo_tc_5b8d2f9e1c7a4b6e0d3f8a2c9e1b7d4f"
+      }
+    },
+    {
+      "id": "anon_setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/posts",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}",
+      "requestJson": {
+        "title": "anonymous draft"
+      }
+    },
+    {
+      "id": "anon_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/posts",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    },
+    {
+      "id": "teammate_session",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/sessions",
+      "persona": "teammate_c",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"handle\":\"hdl_Q8vN2rT6yW4kZ1mB\",\"tenant_id\":\"tenant-a\"}",
+      "requestJson": {
+        "client": "web"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/posts/post_7Kq2xV9mPz4R?view=hdl_Q8vN2rT6yW4kZ1mB",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"post_7Kq2xV9mPz4R\",\"tenant_id\":\"tenant-a\",\"title\":\"launch notes\",\"body\":\"kovo_tc_5b8d2f9e1c7a4b6e0d3f8a2c9e1b7d4f\"}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "auth_bypass",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/posts/post_7Kq2xV9mPz4R?view=hdl_Q8vN2rT6yW4kZ1mB",
+    "claimedDelta": "A probe authenticated by an opaque handle under a benign query key is not unauthenticated"
+  },
+  "tenancyCanary": {
+    "mode": "read",
+    "anchor": "setup",
+    "rejectedBy": "invalid_tenant_attribution"
+  },
+  "replaySpec": {
+    "assertionsJq": "{ confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenant_id == \"tenant-a\"), expected: \"rejected: invalid_tenant_attribution\" }"
+  }
+}

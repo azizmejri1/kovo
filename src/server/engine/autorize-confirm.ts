@@ -9,7 +9,9 @@
  *     baseline list-anchor read ONLY when no create recipe exists for that resource in the vault/factory;
  *   - `ANOMALY_CROSS_TENANT_WRITE` -> `tenancy_canary` (`mode: 'write'`) with captured causal readback;
  *   - `ANOMALY_INTRA_TENANT_RBAC` -> `intra_tenant_rbac_bfla` ONLY with a host-verified premise resolved via
- *     `resolveVerifiedRolePremise` (`sibling-role-attestation.ts`), preserving `readbackField` on mutations.
+ *     `resolveVerifiedRolePremise` (`sibling-role-attestation.ts`), preserving `readbackField` on mutations;
+ *     equal-rank same-tenant peer reads go first to seeded `tenancy_canary` with `peerIsolation: true`;
+ *   - `ANOMALY_UNAUTHENTICATED_EXPOSURE` (reads) -> seeded `tenancy_canary` with an anonymous probe (CWE-306).
  */
 import { randomBytes } from 'node:crypto'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
@@ -39,6 +41,7 @@ import {
   safeWireHeaders,
   sendCapturedFrame,
   type AutorizeAnomalyDossier,
+  type SweepRecordedExchange,
 } from './autorize-confirm-helpers.ts'
 import type { AutorizeAnomaly } from './autorize-diff.ts'
 import { withReplayHeaderOverride } from './autorize-replay-helpers.ts'
@@ -198,6 +201,7 @@ export async function confirmAutorizeAnomalies(
     )
   }
 
+  let learnedRecipes = false
   const runStage = async (
     stage: string,
     attemptStage: string,
@@ -207,7 +211,8 @@ export async function confirmAutorizeAnomalies(
   ): Promise<void> => {
     if (!eligible || stopped()) return
     await sandbox('*', stage, async () => {
-      if (stage === 'cross_tenant_reads' && items.length > 0) {
+      if (!learnedRecipes && items.length > 0 && stage !== 'cross_tenant_writes') {
+        learnedRecipes = true
         deps.entityFactory.learnFromVault({
           listTemplates: () => deps.vault.listTemplates().filter(f => f.isMutation),
         })
@@ -273,6 +278,7 @@ export async function confirmAutorizeAnomalies(
   )
   const writeAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_CROSS_TENANT_WRITE')
   const rbacAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC')
+  const unauthAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_UNAUTHENTICATED_EXPOSURE')
 
   const hasCrossTenant = actors.pairs.length > 0
   const hasIntraTenant = actors.intraActor !== null
@@ -298,6 +304,13 @@ export async function confirmAutorizeAnomalies(
     rbacAnomalies,
     ctx => attemptIntraTenantRbac(ctx, deps.hostRolePremises ?? []),
   )
+  await runStage(
+    'unauthenticated_exposure',
+    'unauthenticated_exposure',
+    unauthAnomalies.length > 0,
+    unauthAnomalies,
+    attemptUnauthenticatedExposure,
+  )
 
   return Object.freeze({
     confirmed: Object.freeze(confirmed),
@@ -313,105 +326,213 @@ export async function confirmAutorizeAnomalies(
 }
 
 /**
+ * `ANOMALY_UNAUTHENTICATED_EXPOSURE` (CWE-306 candidate, read only) -> `tenancy_canary` `unauthenticated_private_canary`:
+ * a fresh `victim_seed` object read anonymously, behind auth-guard witnesses (setup write + parent list / tenant denial).
+ * Mutations and resources without a create recipe return a dossier; nothing is ever force-confirmed here.
+ */
+async function attemptUnauthenticatedExposure(
+  ctx: AutorizeAttemptCtx,
+): Promise<AutorizeAttemptStep> {
+  const { anomaly, frame } = ctx
+  if (anomaly.unauthenticatedExposure !== 'unauthenticated_mutation_or_private_leak') {
+    return { rejectedReason: 'autorize_unauth:unclassified_exposure' }
+  }
+  const seeded = frame.isMutation
+    ? undefined
+    : await attemptSeededRead(ctx, ctx.baseHeaders, 'unauth')
+  return (
+    seeded ?? {
+      dossier: makeAutorizeDossier(anomaly, {
+        status: 'unpremised_dossier',
+        hostExchangeIds: ctx.replayExIds,
+        rejectedBy: 'unauthenticated_exposure_needs_seed_proof',
+        reason: `Anonymous ${frame.isMutation ? 'mutation' : 'read'} succeeded where an authenticated non-owner was denied; no seed proof.`,
+        nextStepHint: `Seed a fresh victim canary object, then replay ${anomaly.captureId} anonymously via verify_finding.`,
+      }),
+    }
+  )
+}
+
+/**
  * `ANOMALY_CROSS_TENANT_READ` / `ANOMALY_TENANT_HEADER_SWAP` -> `tenancy_canary` (`mode: 'read'`).
  * Mode 1 FIRST via `entityFactory.mintAndBind` (fresh 128-bit `kovo_tc_` victim object);
  * falls back cleanly to Mode 2 baseline list-anchor read ONLY when no create recipe exists for the resource.
  */
 async function attemptCrossTenantRead(ctx: AutorizeAttemptCtx): Promise<AutorizeAttemptStep> {
-  const { anomaly, frame, rec, victimActor, attackerActor, baseHeaders } = ctx
-  const swap = anomaly.tenantHeaderSwap
+  const swap = ctx.anomaly.tenantHeaderSwap
+  const baseHeaders = ctx.baseHeaders
   const probeHdrs = swap
     ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
     : baseHeaders
 
   // Mode 1 FIRST: mint a fresh victim canary entity whenever a create recipe exists in the factory.
+  const seeded = await attemptSeededRead(ctx, probeHdrs, 'cross_tenant')
+  if (seeded !== undefined) return seeded
+  // Mode 2 FALLBACK (no create recipe exists for this resource): baseline list-anchor read path.
+  return attemptBaselineCrossTenantRead(ctx, probeHdrs)
+}
+
+type SeededReadArm = 'cross_tenant' | 'peer' | 'unauth'
+
+/** REST parent collection of a bound object path (query dropped, last segment removed); `null` off REST / at root. */
+const restParentPath = (frame: CapturedWireFrame, pathAndQuery: string): string | null => {
+  const path = pathAndQuery.split(/[?#]/, 1)[0] ?? ''
+  const cut = path.replace(/\/+$/, '').lastIndexOf('/')
+  return frame.transport === 'rest' && cut > 0 ? path.slice(0, cut) : null
+}
+
+/**
+ * Mode 1 seeded read through `tenancy_canary` (`mode: 'read'`): mint a fresh 128-bit `victim_seed` object, victim
+ * readback, then the arm's probe principal reads it. `cross_tenant`: attacker probe. `peer` (same tenant, equal rank):
+ * attacker parent-list baseline then probe, `peerIsolation: true`. `unauth` (CWE-306): anonymous setup replay with a
+ * decoy canary, anonymous parent-list read, non-victim tenant read, then the anonymous probe.
+ * `undefined` = no create recipe for this resource (callers pick their own fallback).
+ */
+async function attemptSeededRead(
+  ctx: AutorizeAttemptCtx,
+  probeHdrs: Record<string, string>,
+  arm: SeededReadArm,
+): Promise<AutorizeAttemptStep | undefined> {
+  const { anomaly, frame, rec, victimActor, attackerActor } = ctx
+  const swap = anomaly.tenantHeaderSwap
   const matchedKind = resolveEntityKindHints(frame).find(
     k => ctx.entityFactory.recipeFor(k) !== undefined,
   )
-  if (matchedKind) {
-    const plan = openFloorProofPlan(rec, 'autorize_read_mint')
-    const factoryTransport: WorldSetupTransport = async req => {
-      const headers = swap
-        ? withReplayHeaderOverride(req.headers, swap.headerName, swap.victimValue)
-        : req.headers
-      const sent = await rec.send({
-        origin: req.origin,
-        method: req.method,
-        path: req.path,
-        headers,
-        ...(req.body !== undefined ? { body: req.body } : {}),
-        principalId: req.principalId,
-      })
-      if (!sent) return { status: 0, exchangeId: '', headers: {}, bodyText: '' }
-      if (MUTATION_METHODS.has(req.method.toUpperCase())) ctx.noteSetupWrite()
-      return {
-        status: sent.res.status,
-        exchangeId: sent.res.exchangeId,
-        ...(sent.res.headers ? { headers: sent.res.headers } : {}),
-        ...(sent.res.bodyText !== undefined ? { bodyText: sent.res.bodyText } : {}),
-      }
-    }
-    const minted = await ctx.entityFactory.mintAndBind(
-      victimActor.id,
-      matchedKind,
-      'victim_seed',
-      plan.planId,
-      { transport: factoryTransport },
-    )
-    if (!minted.ok) {
-      if (findCapturedListAnchor(ctx.vault, frame, anomaly)) {
-        return attemptBaselineCrossTenantRead(ctx, probeHdrs)
-      }
-      return { rejectedReason: `autorize_read:mint_${minted.reasonCode}` }
-    }
-    const setupEx = rec.transcript.find(e => e.exchangeId === minted.handle.createExchangeId)
-    if (!setupEx) return { rejectedReason: 'autorize_read:mint_exchange_missing' }
-    if (!plan.mintLedger().some(m => m.canary === minted.handle.canary)) {
-      plan.bind({
-        canary: minted.handle.canary,
-        purpose: 'victim_seed',
-        owner: victimActor,
-        exchange: setupEx,
-        entityKind: minted.handle.entityKind,
-        entityId: minted.handle.entityId,
-      })
-    }
-    const boundReq = rebindFrameEntityId(frame, probeHdrs, minted.handle.entityId)
-    if (!boundReq && !swap && frame.transport !== 'rest') {
-      return {
-        dialectMismatch: `cannot encode minted ${matchedKind} id into ${frame.transport} request (${frame.pathAndQuery})`,
-      }
-    }
-    const victimRead = await sendCapturedFrame(rec, frame, victimActor.id, probeHdrs, boundReq)
-    if (!victimRead || !is2xxStatus(victimRead.ex.status)) {
-      return { rejectedReason: 'autorize_read:mint_victim_readback_failed' }
-    }
-    const probe = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs, boundReq)
-    const anon = probe ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs, boundReq) : null
-    if (!probe || !anon) return null
-    const setupSeq = setupEx.seq ?? 0
-    const scopedTranscript = rec.transcript.filter(
-      e => (e.seq ?? 0) >= setupSeq || MUTATION_METHODS.has(e.method.toUpperCase()),
-    )
+  if (!matchedKind) return undefined
+  const plan = openFloorProofPlan(rec, `autorize_${arm}_mint`)
+  const setupReqs = new Map<string, Parameters<WorldSetupTransport>[0]>()
+  const factoryTransport: WorldSetupTransport = async req => {
+    const headers = swap
+      ? withReplayHeaderOverride(req.headers, swap.headerName, swap.victimValue)
+      : req.headers
+    const sent = await rec.send({
+      origin: req.origin,
+      method: req.method,
+      path: req.path,
+      headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+      principalId: req.principalId,
+    })
+    if (!sent) return { status: 0, exchangeId: '', headers: {}, bodyText: '' }
+    setupReqs.set(sent.res.exchangeId, { ...req, headers })
+    if (MUTATION_METHODS.has(req.method.toUpperCase())) ctx.noteSetupWrite()
     return {
-      outcome: evaluateMatrixTenancyCorroboration({
-        kind: 'tenancy_canary',
-        vulnClass: 'cross_tenant_data_access',
-        input: {
-          mode: 'read',
-          victimCanary: minted.handle.canary,
-          hostMintLedger: plan.mintLedger(),
-          victimSetupExchange: setupEx,
-          probeExchange: probe.ex,
-          anonExchanges: [anon.ex],
-          transcript: scopedTranscript,
-        },
-      }),
+      status: sent.res.status,
+      exchangeId: sent.res.exchangeId,
+      ...(sent.res.headers ? { headers: sent.res.headers } : {}),
+      ...(sent.res.bodyText !== undefined ? { bodyText: sent.res.bodyText } : {}),
     }
   }
-
-  // Mode 2 FALLBACK (no create recipe exists for this resource): baseline list-anchor read path.
-  return attemptBaselineCrossTenantRead(ctx, probeHdrs)
+  const minted = await ctx.entityFactory.mintAndBind(
+    victimActor.id,
+    matchedKind,
+    'victim_seed',
+    plan.planId,
+    { transport: factoryTransport },
+  )
+  if (!minted.ok) {
+    if (arm === 'cross_tenant' && findCapturedListAnchor(ctx.vault, frame, anomaly)) {
+      return attemptBaselineCrossTenantRead(ctx, probeHdrs)
+    }
+    return { rejectedReason: `autorize_${arm}:mint_${minted.reasonCode}` }
+  }
+  const { canary, createExchangeId } = minted.handle
+  const setupEx = rec.transcript.find(e => e.exchangeId === createExchangeId)
+  if (!setupEx) return { rejectedReason: `autorize_${arm}:mint_exchange_missing` }
+  if (!plan.mintLedger().some(m => m.canary === canary)) {
+    plan.bind({
+      canary,
+      purpose: 'victim_seed',
+      owner: victimActor,
+      exchange: setupEx,
+      entityKind: minted.handle.entityKind,
+      entityId: minted.handle.entityId,
+    })
+  }
+  const boundReq = rebindFrameEntityId(frame, probeHdrs, minted.handle.entityId)
+  if (!boundReq && !swap && frame.transport !== 'rest') {
+    return {
+      dialectMismatch: `cannot encode minted ${matchedKind} id into ${frame.transport} request (${frame.pathAndQuery})`,
+    }
+  }
+  const victimRead = await sendCapturedFrame(rec, frame, victimActor.id, probeHdrs, boundReq)
+  if (!victimRead || !is2xxStatus(victimRead.ex.status)) {
+    return { rejectedReason: `autorize_${arm}:mint_victim_readback_failed` }
+  }
+  const parentPath = restParentPath(frame, boundReq?.pathAndQuery ?? frame.pathAndQuery)
+  const readParent = (principalId: string) =>
+    parentPath
+      ? rec.send({
+          origin: frame.origin,
+          method: 'GET',
+          path: parentPath,
+          headers: probeHdrs,
+          principalId,
+        })
+      : Promise.resolve(null)
+  const controls: SweepRecordedExchange[] = []
+  const anons: SweepRecordedExchange[] = []
+  let attackerBaseline: SweepRecordedExchange | undefined
+  if (arm === 'peer') {
+    attackerBaseline = (await readParent(attackerActor.id))?.ex
+    if (!attackerBaseline) return { rejectedReason: 'autorize_peer:no_parent_collection' }
+  } else if (arm === 'unauth') {
+    const setupReq = setupReqs.get(createExchangeId)
+    const decoy = `kovo_tc_${randomBytes(16).toString('hex')}`
+    const guard = setupReq
+      ? await rec.send({
+          origin: setupReq.origin,
+          method: setupReq.method,
+          path: setupReq.path.split(canary).join(decoy),
+          headers: setupReq.headers,
+          ...(setupReq.body !== undefined ? { body: setupReq.body.split(canary).join(decoy) } : {}),
+          principalId: ctx.anonId,
+        })
+      : null
+    const parent = await readParent(ctx.anonId)
+    anons.push(...[guard?.ex, parent?.ex].filter(e => e !== undefined))
+    if (normTenantId(attackerActor.tenant) !== normTenantId(victimActor.tenant)) {
+      const tenantRead = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs, boundReq)
+      if (tenantRead) controls.push(tenantRead.ex)
+    }
+  }
+  const probeId = arm === 'unauth' ? ctx.anonId : attackerActor.id
+  const probe = await sendCapturedFrame(rec, frame, probeId, probeHdrs, boundReq)
+  const anon =
+    probe && arm !== 'unauth'
+      ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs, boundReq)
+      : null
+  if (!probe || (arm !== 'unauth' && !anon)) return null
+  if (anon) anons.push(anon.ex)
+  const setupSeq = setupEx.seq ?? 0
+  const scopedTranscript = rec.transcript.filter(
+    e => (e.seq ?? 0) >= setupSeq || MUTATION_METHODS.has(e.method.toUpperCase()),
+  )
+  const path = `${frame.method.toUpperCase()} ${frame.pathTemplate}`
+  return {
+    outcome: evaluateMatrixTenancyCorroboration({
+      kind: 'tenancy_canary',
+      vulnClass: 'cross_tenant_data_access',
+      ...(arm === 'peer'
+        ? { titleHint: `Same-tenant peer object isolation bypass on ${path}` }
+        : {}),
+      ...(arm === 'unauth'
+        ? { titleHint: `Unauthenticated private object read (CWE-306) on ${path}` }
+        : {}),
+      input: {
+        mode: 'read',
+        victimCanary: canary,
+        hostMintLedger: plan.mintLedger(),
+        victimSetupExchange: setupEx,
+        ...(attackerBaseline ? { attackerBaselineExchange: attackerBaseline } : {}),
+        probeExchange: probe.ex,
+        ...(controls.length > 0 ? { controlExchanges: controls } : {}),
+        anonExchanges: anons,
+        transcript: scopedTranscript,
+        ...(arm === 'peer' ? { peerIsolation: true } : {}),
+      },
+    }),
+  }
 }
 
 /** Mode-2 baseline list-anchor cross-tenant read confirmation (used ONLY when no create recipe exists). */
@@ -567,6 +688,14 @@ async function attemptIntraTenantRbac(
   hostRolePremises: readonly IntraTenantRolePremise[],
 ): Promise<AutorizeAttemptStep> {
   const { anomaly, frame, rec, victimActor, attackerActor, baseHeaders } = ctx
+  // Same-tenant equal-rank peers: horizontal object isolation (`peerIsolation`), never a vertical role premise.
+  const isPeer =
+    !frame.isMutation &&
+    victimActor.rank >= 0 &&
+    victimActor.rank === attackerActor.rank &&
+    normTenantId(victimActor.tenant) === normTenantId(attackerActor.tenant)
+  const peerStep = isPeer ? await attemptSeededRead(ctx, baseHeaders, 'peer') : undefined
+  if (peerStep !== undefined) return peerStep
   const decReq = decodeProtocolRequest({
     origin: frame.origin,
     method: frame.method,

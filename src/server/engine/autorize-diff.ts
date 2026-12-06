@@ -3,7 +3,10 @@
  *
  * Evaluates a captured baseline (`CapturedWireFrame`) against live 4-arm replays
  * (`cross_victim_ctx`, `cross_own_ctx`, `intra_member`, `anon_ctrl`) via `decodeProtocolResponse`:
- *   1. `PUBLIC_OR_ANON`        — anonymous control succeeded with substantive data (or mutation ok).
+ *   1. `PUBLIC_OR_ANON`        — anonymous control succeeded with substantive data (or mutation ok), UNLESS the
+ *      same operation denied an authenticated non-owner (401/403) while the anonymous arm succeeded without minting a
+ *      session AND it was a state-changing mutation or leaked the owner's private marker (host `kovo_tc_` canary /
+ *      victim-only ledger id): that fail-open is `ANOMALY_UNAUTHENTICATED_EXPOSURE` (CWE-306 candidate only).
  *   2. `DENIED_CLEAN`          — variant was non-2xx, decoded non-ok, or lacked substantive read data.
  *   3. `SELF_SCOPED_CLEAN`     — cross-tenant variant returned attacker's own tenant/entities or ignored swap.
  *      `SHARED_STATIC_CLEAN`   — cross-tenant variant matched static/shared own-context body with zero victim IDs.
@@ -32,6 +35,7 @@ export type AutorizeAnomalyKind =
   | 'ANOMALY_TENANT_HEADER_SWAP'
   | 'ANOMALY_CROSS_TENANT_WRITE'
   | 'ANOMALY_INTRA_TENANT_RBAC'
+  | 'ANOMALY_UNAUTHENTICATED_EXPOSURE'
 
 export interface AutorizeTenantHeaderSwap {
   readonly headerName: string
@@ -80,6 +84,8 @@ export interface AutorizeAnomaly {
     readonly ownCtx?: string
     readonly anon: string
   }
+  /** CWE-306 classification (`ANOMALY_UNAUTHENTICATED_EXPOSURE` only); the denied variant stays `variantObservation`. */
+  readonly unauthenticatedExposure?: 'unauthenticated_mutation_or_private_leak'
   readonly variantObservation: AutorizeArmObservation
   readonly anonObservation: AutorizeArmObservation
   readonly ownCtxObservation?: AutorizeArmObservation
@@ -189,6 +195,40 @@ const bodyMentionsAny = (body: string, ids: ReadonlySet<string>): boolean => {
   return false
 }
 
+const HOST_TENANCY_CANARY_RE = /kovo_tc_[A-Za-z0-9_-]{22,128}/g
+const isAuthDeniedStatus = (status: number): boolean => status === 401 || status === 403
+const setsSession = (headers: Readonly<Record<string, string>>): boolean =>
+  Object.keys(headers).some(k => k.toLowerCase() === 'set-cookie')
+
+/** Owner-private markers the anonymous arm leaked: host canaries from the owner capture, or victim-only ledger ids. */
+function leaksOwnerPrivateMarker(input: ClassifyAutorizeReplayInput): boolean {
+  const body = input.anon.responseBody
+  if (!body) return false
+  const ownerCanaries = new Set(input.frame.rawResponseBody?.match(HOST_TENANCY_CANARY_RE) ?? [])
+  if ((body.match(HOST_TENANCY_CANARY_RE) ?? []).some(c => ownerCanaries.has(c))) return true
+  const attackerIds = input.attackerLedgerIds ?? new Set<string>()
+  const victimOnly = new Set([...(input.victimLedgerIds ?? [])].filter(id => !attackerIds.has(id)))
+  const anonIds = inspectPayload(
+    body,
+    input.anon.responseHeaders,
+    input.frame.origin,
+    input.frame.pathTemplate,
+  ).ids
+  return hasAnyOverlap(anonIds, victimOnly)
+}
+
+/**
+ * CWE-306 fail-open (`unauthenticated_mutation_or_private_leak`): the anonymous arm succeeded where an authenticated
+ * non-owner was denied (401/403) on the same operation, without minting a session (login / signup flows), and it either
+ * changed state or leaked an owner-private marker. Public read routes (no authenticated denial, no private marker)
+ * stay vetoed.
+ */
+function isUnauthenticatedExposure(input: ClassifyAutorizeReplayInput, isRead: boolean): boolean {
+  if (!isAuthDeniedStatus(input.variant.status) || setsSession(input.anon.responseHeaders))
+    return false
+  return !isRead || leaksOwnerPrivateMarker(input)
+}
+
 const veto = (code: AutorizeDiffVeto, detail: string): AutorizeDiffTriage => ({
   outcome: 'vetoed',
   veto: code,
@@ -206,6 +246,7 @@ export function classifyAutorizeReplay(input: ClassifyAutorizeReplayInput): Auto
   // Gate 1: PUBLIC_OR_ANON — anonymous control succeeded.
   const anonDec = decodeArmResponse(frame, anon)
   if (is2xx(anon.status) && anonDec.outcome === 'ok' && (!isRead || anonDec.hasSubstantiveData)) {
+    if (isUnauthenticatedExposure(input, isRead)) return unauthenticatedAnomaly(input)
     return veto(
       'PUBLIC_OR_ANON',
       `anon control succeeded (${anon.status}) on ${frame.operationKey}`,
@@ -371,6 +412,40 @@ export function classifyAutorizeReplay(input: ClassifyAutorizeReplayInput): Auto
       anonObservation: anon,
       ...(ownCtx ? { ownCtxObservation: ownCtx } : {}),
       summary: `${kind} on ${frame.operationKey} (capture=${frame.captureId}, ${variant.persona} HTTP ${variant.status} vs anon HTTP ${anon.status})`,
+    },
+  }
+}
+
+/** CWE-306 candidate: the anonymous arm is the probe; kernel confirmation needs `tenancy_canary` `unauthenticated_private_canary`. */
+function unauthenticatedAnomaly(input: ClassifyAutorizeReplayInput): AutorizeDiffTriage {
+  const { frame, victimTenant, variant, anon } = input
+  const kind: AutorizeAnomalyKind = 'ANOMALY_UNAUTHENTICATED_EXPOSURE'
+  return {
+    outcome: 'anomaly',
+    anomaly: {
+      kind,
+      captureId: frame.captureId,
+      origin: frame.origin,
+      method: anon.method,
+      pathAndQuery: anon.pathAndQuery,
+      pathTemplate: frame.pathTemplate,
+      transport: frame.transport,
+      operationKey: frame.operationKey,
+      isMutation: frame.isMutation,
+      ownerPersona: frame.persona,
+      victimTenant,
+      attackerPersona: anon.persona,
+      attackerTenant: anon.tenant,
+      attackerRole: anon.role,
+      hostExchangeIds: {
+        owner: frame.hostExchangeId,
+        variant: variant.hostExchangeId,
+        anon: anon.hostExchangeId,
+      },
+      unauthenticatedExposure: 'unauthenticated_mutation_or_private_leak',
+      variantObservation: variant,
+      anonObservation: anon,
+      summary: `${kind} on ${frame.operationKey} (capture=${frame.captureId}, anon HTTP ${anon.status} vs ${variant.persona} HTTP ${variant.status})`,
     },
   }
 }

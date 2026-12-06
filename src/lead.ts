@@ -14,13 +14,14 @@ export type LeadAdmitClass =
   | 'taxonomy_unclassified'
 /** Closed classification of every kernel / host reject code (unknown codes fail closed to `refuted`). */
 export type LeadRejectClass = 'refuted' | 'integrity' | 'glue' | 'flash_suppliable' | LeadAdmitClass
-/** Independent host witnesses (P* = premise gap, W* = custody / safety-blocked). */
+/** Independent host witnesses (P* = premise gap, W* = custody / safety-blocked / CWE-306 unauthenticated exposure). */
 export type LeadWitnessKind =
   | 'P1_lower_role_denied'
   | 'P2_higher_principal_mutation'
   | 'P3_static_guard_asymmetry'
   | 'W1_cross_tenant_custody'
   | 'W3_safety_blocked_sibling'
+  | 'W4_unauthenticated_exposure'
 export type OperatorLeadDisposition = 'open' | 'dismissed' | 'reverify_requested'
 
 /** One host-recorded exchange (never a model-authored claim). `operationKey` is the host-derived operation identity. */
