@@ -26,6 +26,23 @@ import { parseOpenApiDoc } from '../openapi-doc.ts'
 import { PHASE0_INNER_CONCURRENCY, isHtmlLikeResponse } from '../origin-runtime.ts'
 import { isUsefulParamForLocation, isUsefulParamName } from '../param-discovery.ts'
 import { harvestRouteMapDocument, parseRouteMapDoc } from '../route-map.ts'
+import { stratifiedPrimaryOwnerFor } from './origin-setup.ts'
+import { browserHarvestSlice } from './origin-surface.ts'
+
+/**
+ * Authenticated App Router page-seed fetch: the stratified primary owner/admin persona first (owner-only pages and
+ * their privileged chunk manifests), then the default discovery persona when the owner view is refused.
+ */
+export async function fetchPageSeedAsPrimaryOwner(
+  oc: Pick<Phase0OriginCtx, 'safeGet' | 'discoveryPersona'>,
+  owner: string | undefined,
+  path: string,
+): ReturnType<Phase0OriginCtx['safeGet']> {
+  if (!owner || owner === oc.discoveryPersona) return oc.safeGet(path)
+  const asOwner = await oc.safeGet(path, { persona: owner })
+  if (asOwner && asOwner.status < 400) return asOwner
+  return (await oc.safeGet(path)) ?? asOwner
+}
 
 export function phase0OriginParamRecorders(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
   const { capRecordedParams } = run.host
@@ -104,7 +121,6 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
     queueJsonDoc,
     navSeeds,
     jsReserve,
-    safeGet,
     softNotFoundResponse,
     queueJsChunk,
     jsPageByScript,
@@ -168,6 +184,9 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
       }
     }
     // C10-A: visit high-value App Router pages (repo `app/<route>/page.tsx` + root links) so their page chunks queue with the exact pageRoute.
+    // Visits run as the stratified primary owner and never eat into the reserved browser harvest slice.
+    const pageSeedOwner = stratifiedPrimaryOwnerFor(oc)
+    const browserSlice = params.browser ? browserHarvestSlice(perOriginCap) : 0
     await nextActionLedger.visitPageSeeds({
       origin,
       origins: normalizedOrigins,
@@ -177,9 +196,11 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
       // The root document's flight canonical path names an authenticated landing reached through a redirect.
       concreteUrls: appRouterCanonicalPaths(body),
       shouldStop: () =>
-        oc.originHalted || signal.aborted || oc.originUsed + jsReserve >= perOriginCap,
+        oc.originHalted ||
+        signal.aborted ||
+        oc.originUsed + jsReserve + browserSlice >= perOriginCap,
       visit: async p => {
-        const ex = await safeGet(p)
+        const ex = await fetchPageSeedAsPrimaryOwner(oc, pageSeedOwner, p)
         if (!ex || ex.status >= 400 || softNotFoundResponse(ex)) return []
         // Authenticated redirect targets / final URL materialize `[param]` page templates in the next pass.
         const landed = [

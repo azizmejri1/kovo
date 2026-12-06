@@ -13,7 +13,11 @@ import {
   extractPolicyModel,
   type PolicyModel,
 } from '../src/server/discovery/audit/policy-model-extractor.ts'
-import { collectRailsRouteTable } from '../src/server/discovery/audit/policy-ruby-routes.ts'
+import {
+  applyRailsRouteTable,
+  collectRailsRouteTable,
+  type RubyUnitShape,
+} from '../src/server/discovery/audit/policy-ruby-routes.ts'
 
 type Files = Readonly<Record<string, string>>
 
@@ -473,4 +477,137 @@ test('mutually recursive policy helpers terminate without proving a role; deep h
     'PATCH /api/v1/accounts/:account_id/teams/:id [admin]',
     'PUT /api/v1/accounts/:account_id/teams/:id [admin]',
   ])
+})
+
+/** Teams controller whose `gate` filter (declared by `decl`) runs `body`. */
+const gateApp = (
+  body: readonly string[],
+  decl = `  before_action :gate, only: [:destroy]`,
+): PolicyModel =>
+  modelOf({
+    ...RAILS_APP,
+    'app/controllers/api/v1/accounts/teams_controller.rb': teamsController(decl).replace(
+      `  def fetch_team`,
+      [`  def gate`, ...body.map(s => `    ${s}`), `  end`, ``, `  def fetch_team`].join('\n'),
+    ),
+  })
+const DELETE_TEAM = 'DELETE /api/v1/accounts/:account_id/teams/:id'
+const ADMIN_DENY = `head :forbidden unless Current.account_user.administrator?`
+
+test('0-FP: multi-line before_action options (only: / if:) stay attached to their filter', () => {
+  const only = gateApp([ADMIN_DENY], `  before_action :gate,\n                only: %i[destroy]`)
+  assert.deepEqual(premisesOf(only, 'whitebox_guard_premise'), [`${DELETE_TEAM} [admin]`])
+  const paren = gateApp([ADMIN_DENY], `  before_action(\n    :gate,\n    only: [:destroy]\n  )`)
+  assert.deepEqual(premisesOf(paren, 'whitebox_guard_premise'), [`${DELETE_TEAM} [admin]`])
+  const cond = gateApp([ADMIN_DENY], `  before_action :gate,\n    if: :restricted_mode?`)
+  assert.deepEqual(cond.rolePremises, [], 'a continued `if:` keeps the filter conditional')
+})
+
+test('0-FP: a non-halting `return` is never a deny, and it skips the denies after it', () => {
+  const bare = gateApp([
+    `return unless Current.account_user&.administrator?`,
+    `@admin_banner = true`,
+  ])
+  assert.deepEqual(bare.rolePremises, [], '`return unless admin?` only skips instrumentation')
+  const skip = gateApp([`return if request.format.json?`, ADMIN_DENY])
+  assert.deepEqual(skip.rolePremises, [], 'an early non-halting return bypasses the later deny')
+  const nested = gateApp([`if request.get?`, `  ${ADMIN_DENY}`, `end`])
+  assert.deepEqual(nested.rolePremises, [], 'a deny nested in an unrelated block is conditional')
+  for (const halting of [
+    `return head :forbidden unless Current.account_user.administrator?`,
+    `return redirect_to(root_path) unless Current.account_user.administrator?`,
+    `throw :abort unless Current.account_user.administrator?`,
+  ])
+    assert.deepEqual(premisesOf(gateApp([halting]), 'whitebox_guard_premise'), [
+      `${DELETE_TEAM} [admin]`,
+    ])
+  const block = gateApp([`unless Current.account_user.administrator?`, `  head :forbidden`, `end`])
+  assert.deepEqual(premisesOf(block, 'whitebox_guard_premise'), [`${DELETE_TEAM} [admin]`])
+  const guarded = gateApp([`return if Current.account_user.administrator?`, `head :forbidden`])
+  assert.deepEqual(
+    guarded.rolePremises,
+    [],
+    'an unconditional trailing deny is never read as a role proof',
+  )
+})
+
+test('0-FP: has_any_role? is a disjunction; an all-privileged role set still proves its roles', () => {
+  const anyMember = gateApp([`head :forbidden unless current_user.has_any_role?(:admin, :member)`])
+  assert.deepEqual(anyMember.rolePremises, [])
+  const allPriv = gateApp([
+    `head :forbidden unless current_user.has_any_role?(:admin, :super_admin)`,
+  ])
+  assert.deepEqual(premisesOf(allPriv, 'whitebox_guard_premise'), [
+    `${DELETE_TEAM} [superadmin|admin]`,
+  ])
+  const single = gateApp([`head :forbidden unless current_user.has_role?(:admin)`])
+  assert.deepEqual(premisesOf(single, 'whitebox_guard_premise'), [`${DELETE_TEAM} [admin]`])
+})
+
+test('0-FP: negated compound deny conditions are evaluated as boolean expressions', () => {
+  const u = 'Current.account_user'
+  const both = gateApp([`head :forbidden if !${u}.administrator? && !${u}.member?`])
+  assert.deepEqual(both.rolePremises, [], 'admin OR member is allowed: no exclusive role')
+  const notOr = gateApp([`head :forbidden unless !(!${u}.administrator? && !${u}.agent?)`])
+  assert.deepEqual(notOr.rolePremises, [])
+  const kw = gateApp([
+    `raise Pundit::NotAuthorizedError if not ${u}.administrator? and not ${u}.agent?`,
+  ])
+  assert.deepEqual(kw.rolePremises, [])
+  const negAdmin = gateApp([`head :forbidden if !${u}.administrator?`])
+  assert.deepEqual(premisesOf(negAdmin, 'whitebox_guard_premise'), [`${DELETE_TEAM} [admin]`])
+  const privPair = gateApp([`head :forbidden if !${u}.administrator? && !${u}.super_admin?`])
+  assert.deepEqual(premisesOf(privPair, 'whitebox_guard_premise'), [
+    `${DELETE_TEAM} [superadmin|admin]`,
+  ])
+  const isMember = gateApp([`head :forbidden if ${u}.agent?`])
+  assert.deepEqual(
+    isMember.rolePremises,
+    [],
+    'denying a role never proves the complement is privileged',
+  )
+})
+
+test('Rails guards carry the real guard source expression, not a synthesized role string', () => {
+  const ctrl = gateApp([ADMIN_DENY])
+  assert.ok(ctrl.rolePremises.length)
+  const units: RubyUnitShape[] = [
+    {
+      name: 'destroy',
+      lang: 'ruby',
+      file: 'app/controllers/teams_controller.rb',
+      start: 4,
+      handlerLike: false,
+      guards: [],
+    },
+  ]
+  const files = [
+    {
+      rel: 'config/routes.rb',
+      ext: '.rb',
+      text: `Rails.application.routes.draw do\n  resources :teams\nend`,
+    },
+    {
+      rel: 'app/controllers/teams_controller.rb',
+      ext: '.rb',
+      text: [
+        `class TeamsController < ApplicationController`,
+        `  before_action :gate,`,
+        `    only: [:destroy]`,
+        `  def destroy; end`,
+        `  private`,
+        `  def gate`,
+        `    ${ADMIN_DENY}`,
+        `  end`,
+        `end`,
+      ].join('\n'),
+    },
+  ]
+  applyRailsRouteTable(units, files, n => (/admin/.test(n) ? ['admin'] : []))
+  assert.equal(units[0]!.routeHint, DELETE_TEAM.replace('/api/v1/accounts/:account_id', ''))
+  assert.deepEqual(
+    units[0]!.guards.map(g => g.roles),
+    [['admin']],
+  )
+  assert.match(units[0]!.guards[0]!.text, /Current\.account_user\.administrator\?/)
 })

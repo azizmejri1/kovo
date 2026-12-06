@@ -57,7 +57,9 @@ import {
   phase0OriginOpen, phase0OriginReadHelpers, phase0OriginResponseObserver, phase0PrepareOriginPool,
 } from './phase0/stages/origin-setup.ts'
 import { phase0OriginApiDependencies, phase0OriginStatefulProbes } from './phase0/stages/origin-stateful.ts'
-import { phase0OriginClose, phase0OriginCrawl, phase0OriginSiblingSurface } from './phase0/stages/origin-surface.ts'
+import {
+  phase0OriginClose, phase0OriginCrawl, phase0OriginSiblingSurface, phase0ReserveBrowserSlice, type Phase0CrawlStreamFields,
+} from './phase0/stages/origin-surface.ts'
 import { phase0BuildResult, phase0FinalizeRun, phase0PersistRuntimeCatalogs, phase0StaticOnlyResult } from './phase0/stages/run-finalize.ts'
 import { phase0DefineCatalogMergers, phase0PrepareRun, phase0PrepareRunTelemetry } from './phase0/stages/run-prepare.ts'
 import { phase0ExtractStaticGraph, phase0IngestDeclaredSurface } from './phase0/stages/run-static.ts'
@@ -673,6 +675,7 @@ async function runPhase0OriginStages(run: Phase0RunCtx, origin: string, originIn
   phase0OriginQueues(run, oc)
   phase0OriginRootSurface(run, oc)
   if (await phase0OriginSeedRoot(run, oc)) return
+  phase0ReserveBrowserSlice(run, oc)
   await phase0OriginSeedPool(run, oc)
   if (await phase0OriginJsChunks(run, oc)) return
   await phase0OriginJsonDocsAndTemplates(run, oc)
@@ -724,7 +727,7 @@ async function runPhase0ReconStages(run: Phase0RunCtx): Promise<Phase0ReconResul
  * and populates SQLite `endpoints` + `endpoint_params` (including CSRF flags,
  * XHR/fetch/GraphQL/Next-Action traffic, postMessage listeners, and key-only storage inventory).
  */
-export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<CrawlStateGraphResult> {
+export async function crawlStateGraph(params: CrawlStateGraphParams & Phase0CrawlStreamFields): Promise<CrawlStateGraphResult> {
   const { storage, runId, scopeRevision, browser, grant, signal } = params
   const normalizedOrigin = new URL(params.origin).origin
   const requestedMaxPages = Math.max(1, Math.min(params.maxPages ?? 25, 60))
@@ -893,17 +896,13 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
   })
   for (let personaIndex = 0; personaIndex < personaList.length; personaIndex += 1) {
     const persona = personaList[personaIndex]
-    if (signal.aborted) {
-      stoppedReason = 'aborted'
-      break
-    }
+    if (signal.aborted) { stoppedReason = 'aborted'; break }
     if (effectiveMaxPages === 0) break
-    if (!grant.canRead(normalizedOrigin)) {
-      stoppedReason = 'scope_revoked'
-      break
-    }
+    if (!grant.canRead(normalizedOrigin)) { stoppedReason = 'scope_revoked'; break }
 
     explorer.beginPersona(persona)
+    // Static App Router / JS router-table page seeds join authenticated frontiers (anonymous only when crawling alone).
+    if (persona || authenticatedPersonas.length === 0) for (const seed of params.seedPaths ?? []) explorer.enqueue(seed, 1)
     let personaPages = 0
     // Fair per-persona share: no single persona may consume the whole page budget, otherwise the
     // admin/privileged pass never runs and the persona union collapses to persona[0].
@@ -921,14 +920,8 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     let personaTouched = false
     while (personaPages < personaPageCap) {
       if (params.budgetRemaining !== undefined && pagesVisited >= effectiveMaxPages) break
-      if (signal.aborted) {
-        stoppedReason = 'aborted'
-        break
-      }
-      if (!grant.canRead(normalizedOrigin)) {
-        stoppedReason = 'scope_revoked'
-        break
-      }
+      if (signal.aborted) { stoppedReason = 'aborted'; break }
+      if (!grant.canRead(normalizedOrigin)) { stoppedReason = 'scope_revoked'; break }
       // Single frontier: exact-URL dedupe + route-template caps (legacy) or novelty-driven UI states (C14).
       const next = explorer.next()
       if (!next) break
@@ -980,6 +973,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
       // (including anonymous crawl passes) so cross-persona BOLA queues have concrete samples.
       for (const ex of visit.exchanges) {
         if (ex.origin !== normalizedOrigin) continue
+        params.onVisitExchange?.(ex, next.pathAndQuery, persona)
         storage.trackExchangeResources({
           runId,
           scopeRevision,
