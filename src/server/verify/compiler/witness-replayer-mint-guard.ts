@@ -7,6 +7,7 @@
  * (planner-validated) baseline id only when it is itself a valid baseline id.
  */
 import { isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
+import { fail, type WitnessReplayFailure } from './trace-witness-plan.ts'
 
 export interface BaselineMintChoice {
   /** Id the round pins as the probe target and mints into its scoped ledger. */
@@ -32,4 +33,29 @@ export function chooseBaselineMintId(args: {
   const valid = ordered.find(isValidBaselineId)
   if (valid !== undefined) return { id: valid, valid: true }
   return { id: present ? rec : (args.rebound.find(id => Boolean(id)) ?? rec), valid: false }
+}
+
+/**
+ * Fail-closed scoped-ledger pin: the baseline prelude mints only a `valid` choice. With no valid candidate the round
+ * fails as `victim_setup_failed` and carries no id, so the invalid raw choice is never pinned or minted (never an
+ * empty / low-entropy `victim_baseline_id` that would replace a bindable mint).
+ */
+export function resolveBaselineMintId(
+  args: Parameters<typeof chooseBaselineMintId>[0] & { readonly operationKey: string },
+): { readonly ok: true; readonly id: string } | WitnessReplayFailure {
+  const choice = chooseBaselineMintId(args)
+  if (choice.valid) return { ok: true, id: choice.id }
+  const msg =
+    'fresh victim baseline listing yields no valid baseline id: refusing to mint an invalid victim canary'
+  return fail('victim_setup_failed', msg, args.operationKey)
+}
+
+/**
+ * Only a write prelude step rebinds `ctx.idMap` via `learnIds`: a read-only step (parent-ownership listing) replays
+ * pre-existing rows whose live array-index shifts would positionally remap a recorded id to an unrelated fresh row.
+ */
+export function preludeStepLearnsIds(tpl: {
+  readonly decoded: { readonly isReadOperation: boolean }
+}): boolean {
+  return !tpl.decoded.isReadOperation
 }

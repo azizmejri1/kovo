@@ -31,7 +31,7 @@ import {
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
-import { chooseBaselineMintId } from './witness-replayer-mint-guard.ts'
+import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-mint-guard.ts'
 import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
 import {
   hasFreeTextBodySlot,
@@ -432,7 +432,9 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
       if (setupFailed) return setupFailed
       setupId = fact.exchangeId
     }
-    const overLimit = learnIds(ctx, s.fact, fact, s.tpl.operationKey)
+    const overLimit = preludeStepLearnsIds(s.tpl)
+      ? learnIds(ctx, s.fact, fact, s.tpl.operationKey)
+      : null
     if (overLimit) return overLimit
   }
   return { setupId, hopIds }
@@ -545,11 +547,14 @@ async function runBaselinePrelude(
     : undefined
   // A fresh rebinding replaces the recorded baseline id only when valid: never an invalid / empty scoped-ledger mint.
   const rebound = [ctx.idMap.get(recId), leafId]
-  let freshId = chooseBaselineMintId({
+  const mint = resolveBaselineMintId({
     recordedId: recId,
     freshBody: vFact.rawResponseBody,
     rebound,
-  }).id
+    operationKey: plan.terminal.tpl.operationKey,
+  })
+  if (isFailure(mint)) return mint
+  let freshId = mint.id
   if (secFk && usedBaselineIds.has(freshId)) {
     const alt = extractBaselineObjectIds(parseJson(vFact.rawResponseBody)).find(
       id => !usedBaselineIds.has(id) && isValidBaselineId(id),

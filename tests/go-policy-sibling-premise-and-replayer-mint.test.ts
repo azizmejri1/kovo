@@ -7,7 +7,9 @@
  *   3. An attested router sibling guard the kernel can never accept (read probe, 1–2 char subject, sub-admin role)
  *      does not shadow the operation's own verified premise.
  *   4. The witness replayer never replaces a valid recorded baseline id with an invalid fresh rebinding, so the scoped
- *      ledger always carries a bindable `victim_baseline_id` mint (never an empty victim canary).
+ *      ledger always carries a bindable `victim_baseline_id` mint (never an empty victim canary); with no valid
+ *      candidate the baseline prelude fails closed instead of minting the raw id, and read-only prelude steps never
+ *      rebind the id map.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -33,7 +35,12 @@ import { resolveHostRolePremises } from '../src/server/engine/tools/verify-findi
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { WitnessReplayRound } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
-import { chooseBaselineMintId } from '../src/server/verify/compiler/witness-replayer-mint-guard.ts'
+import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
+import {
+  chooseBaselineMintId,
+  preludeStepLearnsIds,
+  resolveBaselineMintId,
+} from '../src/server/verify/compiler/witness-replayer-mint-guard.ts'
 import { isValidBaselineId } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
@@ -352,6 +359,43 @@ test('baseline mint choice keeps a valid recorded id over an invalid / empty fre
       valid: false,
     },
   )
+})
+
+test('baseline prelude fails closed and mints nothing when no candidate is a valid baseline id', () => {
+  const listing = JSON.stringify([{ id: '42', name: 'alpha' }])
+  const operationKey = 'GET /api/items/:id'
+  for (const recordedId of ['', '42', 'ab'])
+    for (const rebound of [['42'], ['', undefined], ['ab', '7']]) {
+      const args = { recordedId, freshBody: listing, rebound, operationKey }
+      assert.equal(chooseBaselineMintId(args).valid, false)
+      const mint = resolveBaselineMintId(args)
+      assert.ok(!mint.ok && mint.failureCode === 'victim_setup_failed', JSON.stringify(mint))
+      assert.equal(mint.offendingKey, operationKey)
+      assert.ok(!('id' in mint), 'an invalid raw choice never reaches the scoped-ledger mint')
+    }
+  assert.deepEqual(
+    resolveBaselineMintId({
+      recordedId: 'item_a_7741',
+      freshBody: listing,
+      rebound: ['42'],
+      operationKey,
+    }),
+    { ok: true, id: 'item_a_7741' },
+  )
+})
+
+test('a read-only prelude step never rebinds the id map; a write step still learns fresh ids', () => {
+  const origin = 'http://127.0.0.1:9'
+  const read = decodeTemplate({ origin, method: 'GET', path: '/api/parents', headers: {} })
+  assert.equal(preludeStepLearnsIds(read), false)
+  const write = decodeTemplate({
+    origin,
+    method: 'POST',
+    path: '/api/parents',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'alpha' }),
+  })
+  assert.equal(preludeStepLearnsIds(write), true)
 })
 
 const TOKENS: Readonly<Record<string, string>> = { 'tok-a-1111': 'org-a', 'tok-b-2222': 'org-b' }
