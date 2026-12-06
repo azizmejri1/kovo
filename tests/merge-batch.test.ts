@@ -5,7 +5,7 @@
 import { describe, test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -31,7 +31,7 @@ function setup(t: TestContext, branches: Record<string, Record<string, string>>)
     return r.stdout.trim()
   }
   const commit = (files: Record<string, string>, msg: string) => {
-    for (const [f, c] of Object.entries(files)) writeFileSync(join(repo, f), c)
+    for (const [f, c] of Object.entries(files)) { mkdirSync(dirname(join(repo, f)), { recursive: true }); writeFileSync(join(repo, f), c) }
     git('add', '-A')
     git('commit', '-q', '-m', msg)
   }
@@ -175,5 +175,106 @@ describe('merge-batch speculative train', () => {
     assert.equal(spawnSync(process.execPath, [SCRIPT, 'b1', '--remote-gate', 'maybe'], { encoding: 'utf8' }).status, 2)
     const o = mb.parseArgs(['b1', 'b2', '--base=dev', '--remote-gate', 'force', '--clear-red-lock', '--push', '--dry-run', '--json'])
     assert.deepEqual(o, { branches: ['b1', 'b2'], base: 'dev', remoteGate: 'force', clearRedLock: true, push: true, dryRun: true, json: true, help: false })
+  })
+})
+
+describe('merge-batch landing guards (red main, build reuse, pool leases)', () => {
+  test('main-red.lock written mid-gate blocks the landing; main and the lock stay put', async (t) => {
+    const env = setup(t, { b1: { 'b1.txt': '1' }, b2: { 'b2.txt': '2' } })
+    const before = env.git('rev-parse', 'main')
+    const lock = join(env.stateDir, 'main-red.lock')
+    const gate = async () => { writeFileSync(lock, 'verify.yml red mid-gate\n'); return { ok: true } }
+    const s = await run(env, ['b1', 'b2'], { gate })
+    assert.equal(s.gateCalls, 1)
+    assert.equal(s.landings, 0)
+    for (const r of s.results) {
+      assert.equal(r.status, 'BLOCKED_RED_MAIN')
+      assert.match(r.note, /locked red while the gate ran/)
+    }
+    assert.equal(env.git('rev-parse', 'main'), before)
+    assert.ok(existsSync(lock))
+  })
+
+  test('fastForward re-checks the red lock under the ref-update flock', (t) => {
+    const env = setup(t, { b1: { 'b1.txt': '1' } })
+    const before = env.git('rev-parse', 'main')
+    const tip = env.git('rev-parse', 'b1')
+    const lock = join(env.stateDir, 'main-red.lock')
+    writeFileSync(lock, 'red\n')
+    assert.equal(mb.fastForward(env.repo, 'main', before, tip, 'b1', lock).status, 'BLOCKED_RED_MAIN')
+    assert.equal(env.git('rev-parse', 'main'), before)
+    rmSync(lock)
+    assert.equal(mb.fastForward(env.repo, 'main', before, tip, 'b1', lock).ok, true)
+    assert.equal(env.git('rev-parse', 'main'), tip)
+  })
+
+  /** Run the default local gate and report whether the gate worktree saw build/ as a symlink. */
+  async function localGateSawBuildLink(env: ReturnType<typeof setup>, tipSha: string, stamp: string) {
+    mkdirSync(join(env.repo, 'build'), { recursive: true })
+    writeFileSync(join(env.repo, 'build', '.kovo-build-sha'), `${stamp}\n`)
+    let linked: boolean | null = null
+    const gate = mb.makeDefaultGate({ repo: env.repo, base: 'main', remoteGate: 'off', stateDir: env.stateDir }, {
+      runLogged: async (_cmd: string, _args: string[], { cwd }: { cwd: string }) => {
+        linked = existsSync(join(cwd, 'build')) && lstatSync(join(cwd, 'build')).isSymbolicLink()
+        return 0
+      },
+    })
+    const r = await gate({ baseSha: env.git('rev-parse', 'main'), tipSha, label: 'lbl', hint: 'local' })
+    assert.equal(r.ok, true)
+    return linked
+  }
+
+  test('local gate shares build/ only when stamped with the base SHA and no UI/SSR input changed', async (t) => {
+    const env = setup(t, { srv: { 'scripts/x.mjs': 'x' }, ui: { 'src/components/x.tsx': 'x' } })
+    const base = env.git('rev-parse', 'main')
+    assert.equal(await localGateSawBuildLink(env, env.git('rev-parse', 'srv'), base), true)
+    assert.equal(await localGateSawBuildLink(env, env.git('rev-parse', 'ui'), base), false)
+    assert.equal(await localGateSawBuildLink(env, env.git('rev-parse', 'srv'), env.git('rev-parse', 'srv')), false)
+    assert.equal(await localGateSawBuildLink(env, env.git('rev-parse', 'srv'), 'not-a-sha'), false)
+    assert.equal(mb.buildReusable(env.repo, base, env.git('rev-parse', 'ui')).ok, false)
+  })
+
+  /** Fake pool-scheduler pick/release; returns the release calls. */
+  function fakePool(pick: Record<string, unknown>) {
+    const released: string[] = []
+    const spawnSync = (_bin: string, argv: string[]) => {
+      if (argv[1] === 'pick') return { status: 0, stdout: `${JSON.stringify(pick)}\n` }
+      if (argv[1] === 'release') { released.push(argv[argv.indexOf('--lease-id') + 1]); return { status: 0, stdout: '' } }
+      throw new Error(`unexpected pool-scheduler call: ${argv.join(' ')}`)
+    }
+    return { released, spawnSync }
+  }
+
+  test('merge-gate pool lease is released after a remote gate and after a local fallback', async (t) => {
+    const env = setup(t, { b1: { 'b1.txt': '1' } })
+    const baseSha = env.git('rev-parse', 'main')
+    const tipSha = env.git('rev-parse', 'b1')
+    const opts = { repo: env.repo, base: 'main', remoteGate: 'auto', stateDir: env.stateDir }
+    const prev = process.env.KOVO_MERGE_BATCH_GATE_CMD
+    delete process.env.KOVO_MERGE_BATCH_GATE_CMD
+    t.after(() => { if (prev !== undefined) process.env.KOVO_MERGE_BATCH_GATE_CMD = prev })
+
+    // Remote placement: gate runs remote, lease released.
+    const remote = fakePool({ action: 'place', local: false, host: 'w1', leaseId: 'L1' })
+    const calls: string[] = []
+    const g1 = mb.makeDefaultGate(opts, { spawnSync: remote.spawnSync, runLogged: async (cmd: string) => { calls.push(cmd); return 0 } })
+    const r1 = await g1({ baseSha, tipSha, label: 'lbl', hint: 'any' })
+    assert.deepEqual([r1.ok, r1.host], [true, 'w1'])
+    assert.deepEqual(remote.released, ['L1'])
+
+    // Remote unreachable (75) -> local fallback; lease still released exactly once.
+    const fb = fakePool({ action: 'place', local: false, host: 'w2', leaseId: 'L2' })
+    const rcs = [mb.REMOTE_UNREACHABLE, 0]
+    const g2 = mb.makeDefaultGate(opts, { spawnSync: fb.spawnSync, runLogged: async () => rcs.shift() })
+    const r2 = await g2({ baseSha, tipSha, label: 'lbl', hint: 'any' })
+    assert.deepEqual([r2.ok, r2.host], [true, 'local'])
+    assert.deepEqual(fb.released, ['L2'])
+
+    // Local placement still records a lease -> released; gate failure releases too.
+    const loc = fakePool({ action: 'place', local: true, host: 'local', leaseId: 'L3' })
+    const g3 = mb.makeDefaultGate(opts, { spawnSync: loc.spawnSync, runLogged: async () => 1 })
+    const r3 = await g3({ baseSha, tipSha, label: 'lbl', hint: 'any' })
+    assert.deepEqual([r3.ok, r3.host], [false, 'local'])
+    assert.deepEqual(loc.released, ['L3'])
   })
 })
