@@ -7,11 +7,12 @@
 import { createHash } from 'node:crypto'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
-import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import { ANTI_FORGERY_BODY_KEYS } from '../inline/choreograph-primitives.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
+import { isDecodedRead, protocolRequestOf } from './non-authz-decoded-op.ts'
 
 export type JsonScalar = string | number | boolean
 export type ScalarLeaf = readonly [readonly string[], JsonScalar]
@@ -19,7 +20,6 @@ export type ScalarLeaf = readonly [readonly string[], JsonScalar]
 export { CREDENTIAL_HEADERS }
 
 const ANON_PRINCIPAL = 'anon'
-export const MUTATING_METHODS: ReadonlySet<string> = new Set('POST PUT PATCH DELETE'.split(' '))
 /** Hop-by-hop framing headers; `host` / `content-length` ride `BROKER_OWNED_HEADERS`. */
 const HOP_HEADERS: ReadonlySet<string> = new Set(['connection', 'transfer-encoding'])
 export const ANTI_FORGERY_HEADERS: ReadonlySet<string> = new Set(
@@ -576,21 +576,6 @@ export async function sendBrowserReachableProbe(p: {
   return CONTENT_TYPE_REFUSAL_STATUSES.has(status)
     ? { kind: 'preflight_protected', status }
     : { kind: 'sent', fact: simple }
-}
-
-const protocolRequestOf = (f: Readonly<HostExchangeFact>) => ({
-  origin: f.origin,
-  method: f.method,
-  path: f.pathAndQuery,
-  headers: f.requestHeaders,
-  ...(f.rawRequestBody ? { body: f.rawRequestBody } : {}),
-})
-
-/** A read the kernel readback view accepts: a GET, or a non-batch GraphQL / tRPC query on any method. */
-export function isDecodedRead(f: Readonly<HostExchangeFact>): boolean {
-  if (f.method.toUpperCase() === 'GET') return true
-  const d = decodeProtocolRequest(protocolRequestOf(f))
-  return d.isReadOperation && !d.isBatch && (d.transport === 'graphql' || d.transport === 'trpc')
 }
 
 /** Decoded data payload of a non-GET protocol read (GraphQL `data`, tRPC result); `undefined` unless it decoded `ok`. */
