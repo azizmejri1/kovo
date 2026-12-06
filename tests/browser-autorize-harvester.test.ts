@@ -984,4 +984,84 @@ describe('SpaStateExplorer seeds and the stratified harvest', () => {
     )
     assert.deepEqual(seenModes, ['read_only'])
   })
+
+  test('a missing-executable browser launch error stops on the first visit and surfaces the reason', async () => {
+    let calls = 0
+    const grant = {
+      origin: APP,
+      tier: 2,
+      maxRpsPerOrigin: 10,
+      canRead: (o: string) => o === APP,
+      audit: () => {},
+    } as Grant
+    const result = await runAutorizeHarvest(
+      {
+        origin: APP,
+        runId: 'run-launch',
+        grant,
+        signal: AbortSignal.timeout(5_000),
+        seedPaths: ['/dashboard', '/settings', '/projects', '/team'],
+        personas: [
+          { persona: 'owner', stratum: 'primary' },
+          { persona: 'admin', stratum: 'primary' },
+          { persona: 'peer', stratum: 'peer_tenant' },
+          { persona: 'anon', stratum: 'anonymous' },
+        ],
+      },
+      {
+        visitPages: async () => {
+          calls += 1
+          throw new Error(
+            "browserType.launch: Executable doesn't exist at /ms-playwright/chromium_headless_shell-1200/chrome-headless-shell\n" +
+              '╔════ Looks like Playwright was just installed ════╗',
+          )
+        },
+      },
+    )
+    assert.equal(calls, 1, 'no retry across seeds or personas after a fatal launch error')
+    assert.equal(result.counters[AUTORIZE_HARVEST_COUNTERS.visitFailures], 1)
+    assert.equal(result.stoppedReason, 'browser_unavailable')
+    assert.equal(result.personas.length, 1)
+    assert.ok(result.lastFailureReason, 'lastFailureReason populated')
+    assert.match(result.lastFailureReason, /Executable doesn't exist/)
+    assert.ok(result.lastFailureReason.length <= 200)
+    assert.doesNotMatch(
+      result.lastFailureReason,
+      /Playwright was just installed/,
+      'first line only',
+    )
+  })
+
+  test('transient visit errors keep crawling but still record a redacted failure reason', async () => {
+    let calls = 0
+    const grant = {
+      origin: APP,
+      tier: 2,
+      maxRpsPerOrigin: 10,
+      canRead: (o: string) => o === APP,
+      audit: () => {},
+    } as Grant
+    const result = await runAutorizeHarvest(
+      {
+        origin: APP,
+        runId: 'run-transient',
+        grant,
+        signal: AbortSignal.timeout(5_000),
+        seedPaths: ['/dashboard', '/settings'],
+        personas: [{ persona: 'owner', stratum: 'primary' }],
+      },
+      {
+        visitPages: async () => {
+          calls += 1
+          throw new Error(
+            'page.goto: net::ERR_CONNECTION_RESET Bearer abc.def.ghi ?sid=s3cr3tvalue',
+          )
+        },
+      },
+    )
+    assert.equal(calls, 3, 'every seed is still attempted')
+    assert.equal(result.stoppedReason, 'exhausted')
+    assert.match(result.lastFailureReason ?? '', /ERR_CONNECTION_RESET/)
+    assert.doesNotMatch(result.lastFailureReason ?? '', /abc\.def\.ghi|s3cr3tvalue/)
+  })
 })
