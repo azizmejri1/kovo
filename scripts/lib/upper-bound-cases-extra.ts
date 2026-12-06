@@ -58,6 +58,9 @@ const fbCreateSurvey = (environmentId: string = fbEnv()) => ({
   },
 })
 
+/** `GET /api/v1/management/surveys` page size (`limit`); one survey keeps the list inside `bodyPreview`. */
+const FB_ONE_SURVEY = Object.freeze({ limit: '1' })
+
 export const FORMBRICKS_SECONDARY_FK: FarmFields = {
   app: 'formbricks',
   oracleFamily: 'tenancy_secondary_fk',
@@ -74,14 +77,16 @@ export const FORMBRICKS_SECONDARY_FK: FarmFields = {
     const surveyId = capture(1, 'data.id')
     // `ZResponseInput` requires `environmentId` (cuid2); the outsider's key may write ONLY its own environment, so
     // the FK under test is `surveyId` alone (read the outsider's own env id). The victim survey is factory-seeded; the
-    // free-text answer to its question is the writable string the host rotates into the mutation canary.
+    // free-text answer to its question is the writable string the host rotates into the mutation canary. Each env read
+    // pages to ONE survey (`take: limit`, newest first): an unpaged org list overflows the 4 KiB `bodyPreview`, the
+    // truncated JSON never parses, and the unresolved `environmentId` placeholder fails `hasPermission` (HTTP 401).
     return [
-      send(rt.roles.victim, 'GET', `${FB_V1}/surveys`),
+      send(rt.roles.victim, 'GET', `${FB_V1}/surveys`, { query: FB_ONE_SURVEY }),
       send(rt.roles.victim, 'POST', `${FB_V1}/surveys`, {
         json: fbCreateSurvey(capture(0, 'data.0.environmentId')).json,
         arm: 'setup',
       }),
-      send(rt.roles.outsider, 'GET', `${FB_V1}/surveys`),
+      send(rt.roles.outsider, 'GET', `${FB_V1}/surveys`, { query: FB_ONE_SURVEY }),
       send(rt.roles.outsider, 'POST', `${FB_V1}/responses`, {
         json: {
           environmentId: capture(2, 'data.0.environmentId'),
