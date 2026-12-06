@@ -12,6 +12,11 @@ import {
   compileSinkHypotheses,
   type CompiledSinkReport,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import { buildSinkCallGraph } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
+import {
+  buildSinkEntryIndex,
+  resolveEntryHandler,
+} from '../src/server/discovery/audit/sink-entry-index.ts'
 import { templateSites } from '../src/server/discovery/audit/sink-polyglot-families.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
@@ -349,5 +354,236 @@ describe('sink compiler: destructive safe-action Server Actions', () => {
       ACTION('{ itemId: parsedInput.itemId, organizationId: ctx.organizationId }'),
     )
     assert.deepEqual(ofKind(report, 'unscoped_orm_access'), [])
+  })
+})
+
+/** Hono app with global non-identity plumbing (`hono/csrf` + a 429 rate limiter); `routes` is the uploads router body. */
+const HONO_PLUMBED = (
+  routes: string,
+  extra: Readonly<Record<string, string>> = {},
+): Record<string, string> => ({
+  'package.json': JSON.stringify({ name: 'api' }),
+  'server/db.ts': 'export const db: any = {}\n',
+  'server/schemas.ts': `import { z } from 'zod'
+export const ZUploadSchema = z.object({ file: z.instanceof(File), title: z.string().optional() })
+`,
+  'server/middleware.ts': `import { createMiddleware } from 'hono/factory'
+import { HTTPException } from 'hono/http-exception'
+export const appContext = createMiddleware(async (c, next) => {
+  c.set('requestMetadata', { ip: c.req.header('x-forwarded-for') ?? '' })
+  await next()
+})
+export const csrfMiddleware = createMiddleware(async (c, next) => {
+  if (c.req.method !== 'GET' && !c.req.header('origin')) throw new HTTPException(403)
+  await next()
+})
+const hits = new Map<string, number>()
+export const rateLimitMiddleware = createMiddleware(async (c, next) => {
+  const key = c.req.header('x-forwarded-for') ?? ''
+  const n = (hits.get(key) ?? 0) + 1
+  hits.set(key, n)
+  if (n > 100) return c.json({ error: 'Too many requests' }, 429)
+  await next()
+})
+export const loadSession = createMiddleware(async (c, next) => {
+  c.set('session', await getSession(c))
+  await next()
+})
+export const requireAuth = createMiddleware(async (c, next) => {
+  if (!c.req.header('authorization')) return c.json({ error: 'Unauthorized' }, 401)
+  await next()
+})
+export async function resolveUserId(c: any): Promise<string | null> {
+  return c.req.header('authorization') ?? null
+}
+export async function getSession(c: any) {
+  const token = c.req.header('authorization')
+  if (!token) throw new HTTPException(401, { message: 'Unauthorized' })
+  return { user: { id: token } }
+}
+`,
+  'server/uploads.ts': `import { Hono } from 'hono'
+import { sValidator } from '@hono/standard-validator'
+import { db } from './db'
+import { ZUploadSchema } from './schemas'
+import { getSession, requireAuth, resolveUserId } from './middleware'
+export const uploadsRouter = new Hono()
+${routes}
+  .get('/items/:id', requireAuth, async (c) => c.json(await db.document.findFirst({ where: { id: c.req.param('id') } })))
+`,
+  'server/app.ts': `import { Hono } from 'hono'
+import { contextStorage } from 'hono/context-storage'
+import { csrf } from 'hono/csrf'
+import { requestId } from 'hono/request-id'
+import { appContext, csrfMiddleware, loadSession, rateLimitMiddleware } from './middleware'
+import { uploadsRouter } from './uploads'
+const app = new Hono()
+app.use(contextStorage())
+app.use(appContext)
+app.use('*', requestId())
+app.use('*', async (c, next) => {
+  const started = Date.now()
+  await next()
+  console.log(c.req.method, c.req.path, Date.now() - started)
+})
+app.use('/api/*', csrf())
+app.use('/api/*', rateLimitMiddleware)
+app.route('/api/uploads', uploadsRouter)
+export default app
+`,
+  ...extra,
+})
+const UPLOAD = (
+  body: string,
+): string => `  .post('/pdf', sValidator('form', ZUploadSchema), async (c) => {
+${body}
+    const { file } = c.req.valid('form')
+    const row = await db.document.create({ data: { name: file.name } })
+    return c.json({ id: row.id })
+  })`
+const HONO_PLUMBED_VULN = HONO_PLUMBED(UPLOAD(''))
+
+describe('sink compiler: missing_authentication through non-identity Hono plumbing', () => {
+  it('binds the upload behind global plumbing with request shape, schema fields and a guarded sibling', () => {
+    const { ir, report } = compile(HONO_PLUMBED_VULN)
+    const rec = ir.find(r => r.opKey === 'http:POST /api/uploads/pdf')
+    assert.ok(rec, 'POST /api/uploads/pdf extracted')
+    assert.equal(
+      rec.guardOrigins?.length,
+      rec.guardChain.length,
+      'guard origins parallel the chain',
+    )
+    assert.ok(rec.paramSlots.some(s => s.name === 'file' && s.location === 'body'))
+    assert.ok(
+      rec.guardOrigins?.some(o => o.inlinePassthrough === true && o.label.startsWith('inline@L')),
+      'the inline logger is marked a syntactic passthrough',
+    )
+    const auth = ofKind(report, 'missing_authentication')
+    assert.deepEqual(
+      auth.map(h => h.operationKey),
+      ['http:POST /api/uploads/pdf'],
+    )
+    const h = auth[0]!
+    assert.ok(h.unboundParams.includes('file'), `unbound ${h.unboundParams.join(',')}`)
+    assert.ok(h.unboundParams.includes('title'), 'validator schema fields merge into unboundParams')
+    assert.ok(h.requestShapeHint?.includes('multipart/form-data'), String(h.requestShapeHint))
+    assert.ok(h.requestShapeHint?.includes('file field(s): file'), String(h.requestShapeHint))
+    assert.ok(h.requestShapeHint?.includes('Origin: <origin:0>'), String(h.requestShapeHint))
+    assert.equal(h.guardedSibling, 'GET /api/uploads/items/:id')
+  })
+
+  it('binds nothing when the handler body denies via a 401 identity lookup (clean twin A)', () => {
+    const body = `    const userId = await resolveUserId(c)
+    if (!userId) return c.json({ error: 'Unauthorized' }, 401)`
+    assert.deepEqual(
+      ofKind(compile(HONO_PLUMBED(UPLOAD(body))).report, 'missing_authentication'),
+      [],
+    )
+  })
+
+  it('binds nothing when a first-hop principal helper throws (clean twin B)', () => {
+    const body = '    const { user } = await getSession(c)\n    void user'
+    assert.deepEqual(
+      ofKind(compile(HONO_PLUMBED(UPLOAD(body))).report, 'missing_authentication'),
+      [],
+    )
+  })
+
+  it('binds nothing when a real auth middleware returning 401 guards the mount (clean twin C)', () => {
+    const files = HONO_PLUMBED_VULN
+    const guarded = {
+      ...files,
+      'server/app.ts': files['server/app.ts']!.replace(
+        'import { appContext,',
+        'import { requireAuth, appContext,',
+      ).replace(
+        "app.route('/api/uploads'",
+        "app.use('/api/*', requireAuth)\napp.route('/api/uploads'",
+      ),
+    }
+    assert.deepEqual(ofKind(compile(guarded).report, 'missing_authentication'), [])
+  })
+
+  /** HONO_PLUMBED_VULN with `app.ts` rewritten by `edit`. */
+  const withApp = (edit: (app: string) => string): Record<string, string> => ({
+    ...HONO_PLUMBED_VULN,
+    'server/app.ts': edit(HONO_PLUMBED_VULN['server/app.ts']!),
+  })
+
+  it('keeps a hand-rolled CSRF middleware that throws 403 as an identity guard (fail-closed, clean twin D)', () => {
+    const files = withApp(app =>
+      app.replace("app.use('/api/*', csrf())", "app.use('/api/*', csrfMiddleware)"),
+    )
+    assert.deepEqual(ofKind(compile(files).report, 'missing_authentication'), [])
+  })
+
+  it('keeps a next()-calling middleware whose first-hop callee throws as an identity guard (clean twin E)', () => {
+    const files = withApp(app =>
+      app.replace(
+        "app.route('/api/uploads'",
+        "app.use('/api/*', loadSession)\napp.route('/api/uploads'",
+      ),
+    )
+    assert.deepEqual(ofKind(compile(files).report, 'missing_authentication'), [])
+  })
+
+  it('treats a 429-returning rate limiter as passthrough plumbing (the upload still binds)', () => {
+    const { ir, report } = compile(HONO_PLUMBED_VULN)
+    const rec = ir.find(r => r.opKey === 'http:POST /api/uploads/pdf')
+    assert.ok(rec?.guardChain.includes('rateLimitMiddleware'), String(rec?.guardChain.join(',')))
+    assert.deepEqual(
+      ofKind(report, 'missing_authentication').map(h => h.operationKey),
+      ['http:POST /api/uploads/pdf'],
+    )
+  })
+
+  it('never suppresses by path words: an open login-shaped mutation binds like any other', () => {
+    const extra = {
+      'server/public.ts': `import { Hono } from 'hono'
+import { db } from './db'
+export const publicRouter = new Hono()
+  .post('/auth/login', async (c) => c.json(await db.session.create({ data: await c.req.json() })))
+`,
+    }
+    const { 'server/uploads.ts': _uploads, ...files } = HONO_PLUMBED(UPLOAD(''), extra)
+    files['server/app.ts'] = files['server/app.ts']!.replace(
+      "import { uploadsRouter } from './uploads'",
+      "import { publicRouter } from './public'",
+    ).replace("app.route('/api/uploads', uploadsRouter)", "app.route('/api', publicRouter)")
+    const auth = ofKind(compile(files).report, 'missing_authentication')
+    assert.deepEqual(
+      auth.map(h => h.operationKey),
+      ['http:POST /api/auth/login'],
+    )
+    assert.equal(auth[0]!.guardedSibling, undefined, 'no guarded route shares the namespace')
+  })
+
+  it('anchors identifier-rooted chain links on their own lines and handlers', () => {
+    const root = repo({
+      'package.json': JSON.stringify({ name: 'api' }),
+      'server/handlers.ts': `export async function h1(c: any) { return c.text('a') }
+export async function h2(c: any) { return c.text('b') }
+export async function h3(c: any) { return c.text('c') }
+`,
+      'server/app.ts': `import { Hono } from 'hono'
+import { h1, h2, h3 } from './handlers'
+const app = new Hono()
+app
+  .all('/a', h1)
+  .all('/b', h2)
+  .all('/c', h3)
+export default app
+`,
+    })
+    const ir = extractRouteGuardIR({ root }).records.filter(r => r.sourceFile.endsWith('app.ts'))
+    const lines = new Map(ir.map(r => [r.pathTemplate, r.line]))
+    assert.deepEqual([lines.get('/a'), lines.get('/b'), lines.get('/c')], [5, 6, 7])
+    const index = buildSinkEntryIndex({ repoDir: root, routeIr: ir })
+    const g = buildSinkCallGraph(root, index.files)
+    const names = index.routeIr.map(r => {
+      const h = resolveEntryHandler(g, r.sourceFile, r.line)
+      return `${r.pathTemplate}=${h.kind === 'handler' ? h.name : h.kind}`
+    })
+    assert.deepEqual(names.sort(), ['/a=h1', '/b=h2', '/c=h3'])
   })
 })

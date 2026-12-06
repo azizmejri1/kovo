@@ -51,7 +51,8 @@ import { allocatePromptBudget, architectureMapLanes, promptLineChars } from './p
 import type { PromptBudgetAllocatedEvent } from './prompt-budget.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
-import { rankSinkHypotheses, routeModuleOf } from './swarm-blackboard.ts'
+import { routeModuleOf, sinkHypothesisRisk } from './swarm-blackboard.ts'
+import { orderHypothesisUnitsByFamilyDiversity } from './swarm-hypothesis-unit-order.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 import {
   buildHostRolePremisesFromPolicy,
@@ -92,6 +93,8 @@ export interface AppKnowledgeEntry {
   readonly symbol?: string
   readonly summary: string
   readonly tokens: readonly string[]
+  /** `static_route`: the source declares no route / mount guard at all (empty guard chain). */
+  readonly unguarded?: boolean
 }
 
 export interface AppKnowledgeIndexInput {
@@ -206,6 +209,7 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       pathTemplate: r.path,
       ...at(r.file, r.line, r.handlerName),
       summary: `${r.service} ${r.method} ${r.path} guards=${guards}`,
+      ...(r.guards.length === 0 ? { unguarded: true } : {}),
     })
   }
   // Route-IR HTTP handlers (App Router `route.ts`, Pages API, mounted routers) the AuthXRay pass did not already list.
@@ -217,6 +221,7 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       pathTemplate: r.pathTemplate,
       ...at(r.sourceFile, r.line),
       summary: `${r.framework} ${r.method} ${r.pathTemplate} guards=${r.guardChain.join(',') || 'none'}`,
+      ...(r.guardChain.length === 0 ? { unguarded: true } : {}),
     })
   }
   for (const a of input.authXRay?.asymmetries ?? []) {
@@ -595,6 +600,25 @@ function surfaceRolePremises(
 }
 
 /**
+ * Family-diversified sink hypothesis order (the Tier-0 unit invariant, `orderHypothesisUnitsByFamilyDiversity`, applied
+ * per hypothesis): round-robin across sink families, rarest family first, riskiest (`sinkHypothesisRisk`) then `id`
+ * within a family. A bulk family (dozens of ORM rows) can never bury a single CWE-306 lead on every downstream surface
+ * (index, Turn-1 briefing, architecture map, dossiers). Byte-stable for identical input.
+ */
+export function orderSinkHypothesesByFamilyDiversity<
+  T extends Pick<CompiledSinkHypothesis, 'id' | 'family' | 'hops' | 'unboundParams'>,
+>(hs: readonly T[]): T[] {
+  const groups = hs.map(h => ({
+    h,
+    module: h.id,
+    family: h.family,
+    risk: sinkHypothesisRisk(h),
+    ids: 1,
+  }))
+  return orderHypothesisUnitsByFamilyDiversity(groups).map(g => g.h)
+}
+
+/**
  * Resolve the host-known protocol surfaces through the SAME primitives the `--no-llm` matrix sweep uses
  * (`mergeServerActions` + `bindServerActionsToPolicyLeads`, `withSuffixGraphqlOperations` via `resolveGraphqlSurface`,
  * `resolveStaticTenantHeaderSurface`, `buildHostRolePremisesFromPolicy`), so the agentic briefing can never silently
@@ -606,7 +630,7 @@ export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurfa
   const boundIds = new Set(
     leads.map(l => l.nextActionId?.trim().toLowerCase()).filter((id): id is string => !!id),
   )
-  const sinkHypotheses = rankSinkHypotheses(input.sinkHypotheses ?? [])
+  const sinkHypotheses = orderSinkHypothesesByFamilyDiversity(input.sinkHypotheses ?? [])
   // Sink hypotheses per action entrypoint: live ids via `#next-action:<id>`, static exports via `file:line`.
   const sinksAt = new Map<string, number>()
   const bump = (key: string): void => void sinksAt.set(key, (sinksAt.get(key) ?? 0) + 1)

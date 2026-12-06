@@ -26,6 +26,7 @@ import type {
   RouteGuardIRRecord,
   RouteIRBudget,
   RouteIRFramework,
+  RouteIRGuardOrigin,
   RouteIRParamSlot,
   RouteIRProtocol,
   RouteIRResult,
@@ -60,6 +61,7 @@ export interface ExtractRouteGuardIROptions {
 interface Draft {
   readonly protocol: RouteIRProtocol; readonly framework: RouteIRFramework; readonly method: string; readonly path: string
   readonly file: string; readonly line: number; readonly mountChain?: readonly string[]; readonly guardChain: readonly string[]
+  readonly guardOrigins?: readonly RouteIRGuardOrigin[]
   readonly slots: readonly RouteIRParamSlot[]; readonly proven: boolean; readonly action?: string
   readonly handler?: { readonly file: string; readonly line: number }
 }
@@ -83,6 +85,7 @@ class RecordSink {
     this.byKey.set(key, {
       opKey, protocol: d.protocol, framework: d.framework, method: d.method, pathTemplate: d.path, sourceFile: d.file, line: d.line,
       mountChain: d.mountChain ?? [], guardChain: d.guardChain, paramSlots: [...slots.values()],
+      ...(d.guardOrigins && d.guardOrigins.length > 0 ? { guardOrigins: d.guardOrigins } : {}),
       ...(d.handler ? { handler: d.handler } : {}),
       provenance: d.proven ? 'proven' : 'inferred', confidence: d.proven ? PROVEN_CONFIDENCE : INFERRED_CONFIDENCE,
     })
@@ -414,7 +417,11 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
     }
   }
   const http = linkHttpMounts(facts.map(f => f.http), graph)
-  for (const r of http.routes) sink.add({ protocol: 'http', framework: r.framework, method: r.method, path: r.path, file: r.file, line: r.line, mountChain: r.mountChain, guardChain: r.guardChain, slots: r.slots, proven: r.proven })
+  for (const r of http.routes) {
+    const { file, line, mountChain, guardChain, guardOrigins, slots, proven } = r
+    const { framework, method, path } = r
+    sink.add({ protocol: 'http', framework, method, path, file, line, mountChain, guardChain, guardOrigins, slots, proven })
+  }
   const trpc = linkTrpc(facts, graph, sink)
   const actions = bindServerActions(facts, graph, sink)
   const poly = linkPolyglot(polyFiles, sink)

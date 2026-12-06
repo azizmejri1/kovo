@@ -36,6 +36,17 @@ export interface RouteIRParamSlot {
   readonly location: RouteIRParamLocation
 }
 
+/**
+ * Where one `guardChain` label was written: its file / line and, for an inline middleware function, whether its body is a
+ * syntactic passthrough (calls `next`, never throws, no `401` / `403` literal). Parallel to `guardChain` when present.
+ */
+export interface RouteIRGuardOrigin {
+  readonly label: string
+  readonly file: string
+  readonly line: number
+  readonly inlinePassthrough?: boolean
+}
+
 export interface RouteGuardIRRecord {
   /** Stable operation key: `<protocol>:<METHOD> <pathTemplate>` (server actions append `#action:<name>`). */
   readonly opKey: string
@@ -52,6 +63,8 @@ export interface RouteGuardIRRecord {
   readonly mountChain: readonly string[]
   /** Ordered middleware / guard identifiers as written (outermost mount first, route-level last). */
   readonly guardChain: readonly string[]
+  /** Declaration site of each `guardChain` label (same order and length); absent when not tracked (non-HTTP-mount records). */
+  readonly guardOrigins?: readonly RouteIRGuardOrigin[]
   readonly paramSlots: readonly RouteIRParamSlot[]
   /**
    * Handler body location when it lives apart from the declaration (a Rails `routes.rb` verb -> the resolved

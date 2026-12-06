@@ -23,7 +23,8 @@ import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
-import { buildSinkEntryIndex, dataBindingLabels, resolveEntryHandler } from './sink-entry-index.ts'
+import { authFamily, type AuthHypothesisExtra } from './sink-auth-family.ts'
+import * as sei from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
@@ -76,6 +77,10 @@ export interface CompiledSinkHypothesis {
   readonly codeSlice: string
   readonly suggestedOracle: string
   readonly summary: string
+  /** `missing_authentication`: request framing to reproduce (content type, file / schema fields, CSRF `Origin`). */
+  readonly requestShapeHint?: string
+  /** `missing_authentication`: identity-guarded sibling (`METHOD /path`) whose anonymous 401/403 is the premise. */
+  readonly guardedSibling?: string
 }
 /** Phase-0 Server Action binding: the policy extractor's shape (one authoritative binding type for both consumers). */
 export type SinkServerActionBinding = NextServerActionBinding
@@ -215,6 +220,7 @@ interface Entry {
   readonly inputKeys: readonly string[]
   readonly reached: readonly cg.ReachedFn[]
   readonly mutation: boolean
+  readonly shape?: sei.RequestShapeHints
   tier: cg.PrivilegeTier
 }
 interface Site {
@@ -235,6 +241,7 @@ type Emit = (
   line: number,
   unbound: readonly string[],
   why: string,
+  extra?: AuthHypothesisExtra,
 ) => void
 
 function sitesOf(e: Entry, g: cg.SinkCallGraph): Site[] {
@@ -521,6 +528,8 @@ function entryTier(
       ...cg.lookupCallEvidence(s.c),
     )
   }
+  // A first-hop callee that denies on its own (`const { user } = await getSession(c)` throwing / 401): structural only.
+  if (sei.firstHopDenies(e.reached)) ev.push({ kind: 'identity_gate' })
   for (const r of e.reached.filter(x => x.depth <= 1)) {
     const visit = (n: ts.Node): void => {
       if (ts.isBinaryExpression(n) && EQ_OPS.has(n.operatorToken.kind))
@@ -568,63 +577,13 @@ function roleTierFamily(entries: readonly Entry[], mk: (e: Entry) => Emit): void
   }
 }
 
-/** Frameworks whose whole middleware chain (app / mount / route `use`) is visible in the route IR. */
-const VISIBLE_CHAIN: ReadonlySet<string> = new Set(['express', 'fastify', 'hono'])
-/** Polyglot frameworks declaring routes in a table apart from the handler (`routes.rb`, `routes/web.php`, `urls.py`). */
-const ROUTE_TABLE: ReadonlySet<string> = new Set(['rails', 'laravel', 'django'])
 const MUTATING = (method: string): boolean =>
   !'GET HEAD OPTIONS QUERY SUBSCRIPTION'.split(' ').includes(method.toUpperCase())
-
-/**
- * `missing_authentication` (CWE-306) over mutating REST entrypoints with NO identity evidence: no route / mount guard
- * label beyond data-binding validators, and no deny gate in the handler or its first hop (tier `public`). Where the
- * middleware chain is fully visible (a proven Express / Fastify / Hono record) that alone binds; where a global layer can be invisible
- * (Next.js middleware, Nest global guards, polyglot filter chains / base controllers) it binds only when at least half
- * of the same framework's sibling mutations DO carry identity evidence (sibling divergence).
- */
-function authFamily(entries: readonly Entry[], g: cg.SinkCallGraph, mk: (e: Entry) => Emit): void {
-  const unauth = new Map<Entry, boolean>()
-  for (const e of entries) {
-    if (!e.mutation || (e.kind !== 'http' && e.kind !== 'polyglot_controller')) continue
-    if (e.kind === 'polyglot_controller') {
-      // A route-table verb whose controller action never resolved has an unknown guard lineage: no evidence either way.
-      if (!e.rec.handler && ROUTE_TABLE.has(e.rec.framework)) continue
-      if (
-        e.rec.framework === 'django' &&
-        ps.drfDefaultAuth(g.files) &&
-        !ps.optsOutOfAuth(e.rec, g.files)
-      )
-        continue
-      unauth.set(e, e.rec.guardChain.every(ps.isOpenGuard))
-      continue
-    }
-    const data = dataBindingLabels(g, e.rec.sourceFile, e.rec.line)
-    const labels = e.rec.guardChain.filter(l => !data.has(l))
-    const tier = labels.length === e.rec.guardChain.length ? e.tier : entryTier(e, g, labels)
-    unauth.set(e, tier === 'public')
-  }
-  for (const [e, open] of unauth) {
-    if (!open) continue
-    const sibs = [...unauth].filter(([s]) => s !== e && s.rec.framework === e.rec.framework)
-    const guarded = sibs.filter(([, o]) => !o).length
-    // Only a proven record (every path piece and mount edge bound in the AST) shows its WHOLE chain.
-    const visible =
-      (VISIBLE_CHAIN.has(e.rec.framework) && e.rec.provenance === 'proven') ||
-      ps.optsOutOfAuth(e.rec, g.files)
-    if (!visible && (guarded === 0 || guarded * 2 < sibs.length)) continue
-    const why = visible
-      ? `${e.rec.method} ${e.name} mutates state with no authentication middleware or identity check`
-      : `${e.rec.method} ${e.name} carries no identity guard while ${guarded}/${sibs.length} sibling mutation(s) do`
-    const at = e.rec.handler ?? { file: e.rec.sourceFile, line: e.rec.line }
-    const names = e.inputKeys.length ? e.inputKeys : e.rec.paramSlots.map(p => p.name)
-    mk(e)('missing_authentication', { file: at.file, depth: 0 }, at.line, names, why)
-  }
-}
 
 /** Compile route-bound sink hypotheses from the unified route IR over one repo (bounded, total). */
 const ACTION_MARK = '#action:'
 export function compileSinkHypotheses(input: CompileSinkHypothesesInput): CompiledSinkReport {
-  const index = buildSinkEntryIndex(input)
+  const index = sei.buildSinkEntryIndex(input)
   const routeIr = index.routeIr
   const g = cg.buildSinkCallGraph(input.repoDir, index.files)
   const extra = new Set((input.tenantHeaders ?? []).map(h => h.toLowerCase()))
@@ -643,7 +602,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
         readonly rec: Pick<RouteGuardIRRecord, 'sourceFile' | 'line'>
       },
     ): Emit =>
-    (kind, at, line, unbound, summary) => {
+    (kind, at, line, unbound, summary, extra) => {
       const key = `${kind}|${at.file}|${line}|${entry.rec.sourceFile}|${entry.rec.line}`
       if (out.has(key)) return
       const from = Math.max(0, line - RENDER.before)
@@ -677,6 +636,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
         codeSlice,
         suggestedOracle,
         summary: summary.slice(0, RENDER.summaryChars),
+        ...extra,
       })
     }
   const entries: Entry[] = []
@@ -710,7 +670,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       }
       continue
     }
-    const fn = resolveEntryHandler(g, rec.sourceFile, rec.line)
+    const fn = sei.resolveEntryHandler(g, rec.sourceFile, rec.line)
     if (fn.kind !== 'handler') {
       if (fn.kind === 'non_handler') nonHandler += 1
       else unresolved += 1
@@ -724,9 +684,18 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     )
     const schemaKeys = zod ? keysOf(objArg(zod)!, sf) : []
     const dtoKeys = g.inputDtoKeys(fn.file, fn.node)
-    const inputKeys = [...new Set([...rec.paramSlots.map(p => p.name), ...schemaKeys, ...dtoKeys])]
+    // Validator middleware schemas (`sValidator('form', Schema)`) bind the request body like an inline schema.
+    const shape = rec.protocol === 'http' ? sei.extractRequestShapeHints(g, rec) : undefined
+    const keys = [
+      ...rec.paramSlots.map(p => p.name),
+      ...schemaKeys,
+      ...dtoKeys,
+      ...(shape?.fields ?? []),
+    ]
+    const inputKeys = [...new Set(keys)]
     const name = actionName ?? fn.name
-    const e: Entry = { ...base, name, inputKeys, reached: g.reach(fn.file, fn.node, name) }
+    const reached = g.reach(fn.file, fn.node, name)
+    const e: Entry = { ...base, name, inputKeys, reached, ...(shape ? { shape } : {}) }
     e.tier = entryTier(e, g)
     entries.push(e)
     const emit = mk(e)
@@ -741,7 +710,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     entries.filter(e => e.kind !== 'polyglot_controller' || /\.(?:py|go)$/.test(e.rec.sourceFile)),
     mk,
   )
-  authFamily(entries, g, mk)
+  authFamily(entries, g, (e, labels) => entryTier(e, g, labels), mk)
   const templates = pf.compileTemplateSites(input)
   const templateDocs = new Set<string>()
   for (const t of templates.sites) {

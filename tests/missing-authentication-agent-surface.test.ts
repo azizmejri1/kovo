@@ -14,8 +14,17 @@ import {
   runCodeAuditorLoop,
   type CodeAuditorTurnRequest,
 } from '../src/server/engine/code-auditor-worker.ts'
-import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
-import { defaultSwarmContextBudget } from '../src/server/engine/swarm-worker.ts'
+import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import { planSwarmWorkUnits, SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  isMissingAuthHypothesisUnit,
+  MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE,
+} from '../src/server/engine/swarm-module-signals.ts'
+import {
+  buildSwarmHunterPrompt,
+  defaultSwarmContextBudget,
+  swarmModuleSignals,
+} from '../src/server/engine/swarm-worker.ts'
 import {
   executeVerifyFinding,
   VERIFY_FINDING_PI_TOOL,
@@ -76,8 +85,93 @@ describe('missing_authentication agent surface', () => {
       'probePersona: null',
       '401/403',
       'multipart',
+      'multipart/form-data',
+      'Content-Disposition: form-data',
+      'filename=',
+      'Origin',
+      "origin: '<origin:0>'",
+      'expectControlDenied: false',
     ])
       assert.ok(MISSING_AUTH_PROVE_RECIPE.includes(token), `recipe names ${token}`)
+    assert.ok(
+      !MISSING_AUTH_PROVE_RECIPE.includes('scriptRunId'),
+      'the recipe never primes a scriptRunId',
+    )
+  })
+
+  it('hyp/authentication units brief + kickoff ONE Mode D script with the dossier request shape and guarded sibling', () => {
+    const origin = 'https://a.test'
+    const sink: CompiledSinkHypothesis = {
+      id: 'sink_auth',
+      family: 'authentication',
+      kind: 'missing_authentication',
+      file: 'server/uploads.ts',
+      line: 7,
+      entrypointFile: 'server/uploads.ts',
+      entrypointLine: 7,
+      entrypointKind: 'http',
+      operationKey: 'http:POST /api/uploads/pdf',
+      hops: 0,
+      unboundParams: ['file'],
+      codeSlice: '',
+      suggestedOracle: 'missing_authentication',
+      summary: 'POST handler mutates state with no authentication middleware or identity check',
+      requestShapeHint:
+        'multipart/form-data; file field(s): file; include Origin: <origin:0> (CSRF middleware)',
+      guardedSibling: 'GET /api/uploads/items/:id',
+    }
+    const knowledge = buildAppKnowledgeIndex({
+      routes: [],
+      staticSurface: { routeIr: [], sinkHypotheses: [sink], serverActions: { sourceOnly: [] } },
+    })
+    const signals = swarmModuleSignals(knowledge)
+    assert.ok(
+      signals.some(
+        s => s.tier === 0 && s.staticOp && s.label.includes('missing authentication (CWE-306)'),
+      ),
+      'every missing_authentication hypothesis is a Tier-0 static lead',
+    )
+    const units = planSwarmWorkUnits([origin], [], signals, {
+      hypotheses: knowledge.surface.sinkHypotheses,
+    })
+    const unit = units.find(u => isMissingAuthHypothesisUnit(u.module))
+    assert.equal(unit?.module, 'hyp/authentication/api/uploads/pdf')
+    const { kickoff, dossier } = buildSwarmHunterPrompt(
+      {
+        workerId: 'hunter-1',
+        role: 'hunter',
+        brief: unit!.brief ?? '',
+        maxTurns: 1,
+        focus: { origin, module: unit!.module },
+      },
+      knowledge,
+    )
+    const text = String(kickoff.content)
+    assert.equal(dossier?.total, 1)
+    assert.ok(text.includes(MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE), 'CWE-306 kickoff rule')
+    for (const [name, t] of [
+      ['brief', unit!.brief ?? ''],
+      ['kickoff', text],
+    ] as const) {
+      assert.ok(t.includes(MISSING_AUTH_PROVE_RECIPE), `${name} carries the recipe`)
+      assert.match(
+        t,
+        /verify_finding\(\{ ?script ?\}\)/,
+        `${name} names verify_finding({ script })`,
+      )
+      assert.ok(t.includes('ctx.prove.isolation('), `${name} names ctx.prove.isolation`)
+      assert.ok(!t.includes('scriptRunId'), `${name} never directs CWE-306 to a scriptRunId`)
+      assert.ok(
+        !t.includes('3-request run_sandbox_script proof'),
+        `${name} has no generic sandbox proof rule`,
+      )
+    }
+    assert.ok(
+      text.includes(
+        `request shape: multipart/form-data; file field(s): file; include Origin: ${origin}`,
+      ),
+    )
+    assert.ok(text.includes('guarded sibling (401/403 guard): GET /api/uploads/items/:id'))
   })
 
   it('the rendered Code Auditor system prompt pairs missing_authentication with ctx.prove.isolation', async () => {

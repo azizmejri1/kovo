@@ -14,7 +14,7 @@
  */
 import ts from 'typescript'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
-import type { HttpFileFacts, HttpFramework, HttpRouteFact, HttpUnitFact, HttpUseFact, MountArg, PathPiece } from './import-graph.ts'
+import type { GuardSite, HttpFileFacts, HttpFramework, HttpRouteFact, HttpUnitFact, HttpUseFact, MountArg, PathPiece } from './import-graph.ts'
 import { joinRoutePath } from './import-graph.ts'
 import type { RouteIRFramework, RouteIRParamLocation, RouteIRParamSlot, RouteIRProtocol } from './types.ts'
 
@@ -67,6 +67,13 @@ const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map
   ['Param', 'path'], ['Query', 'query'], ['Body', 'body'], ['Args', 'body'],
 ])
 const LABEL_MAX_CHARS = 96
+/** Hono request validator / body targets (`c.req.valid('form')`) -> slot location. */
+const VALID_TARGETS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
+  ['form', 'body'], ['json', 'body'], ['query', 'query'], ['param', 'path'],
+])
+/** Fetch / Hono body readers whose result carries the request body (`await c.req.parseBody()`, `await req.formData()`). */
+const BODY_READERS: ReadonlySet<string> = new Set(['json', 'parseBody', 'formData'])
+const DENY_STATUS: ReadonlySet<string> = new Set(['401', '403'])
 
 type FnLike = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration
 
@@ -76,6 +83,35 @@ const propName = (n: ts.PropertyName | undefined): string | null =>
   !n ? null : ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n) || ts.isPrivateIdentifier(n) ? n.text : null
 const calleeName = (call: ts.CallExpression): string | null =>
   ts.isIdentifier(call.expression) ? call.expression.text : ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : null
+
+/**
+ * Syntactic passthrough middleware: the body calls its `next` parameter, never throws, carries no `401` / `403` literal,
+ * and every own `return` hands back the `next()` result or ends with an explicit non-auth error status (`c.json(e, 429)`).
+ */
+export function isPassthroughMiddlewareFn(fn: ts.FunctionLikeDeclaration): boolean {
+  if (!fn.body) return false
+  const p1 = fn.parameters[1]
+  const next = p1 && ts.isIdentifier(p1.name) ? p1.name.text : 'next'
+  const isNext = (e: ts.Expression | undefined, status = false): boolean => {
+    let x = e
+    while (x && (ts.isAwaitExpression(x) || ts.isParenthesizedExpression(x))) x = x.expression
+    return !!x && ts.isCallExpression(x) && ((ts.isIdentifier(x.expression) && x.expression.text === next)
+      || (status && x.arguments.some(a => ts.isNumericLiteral(a) && Number(a.text) >= 400 && Number(a.text) < 600)))
+  }
+  let calls = false
+  let denies = false
+  const visit = (n: ts.Node, own: boolean): void => {
+    if (denies) return
+    if (ts.isThrowStatement(n) || (ts.isNumericLiteral(n) && DENY_STATUS.has(n.text))) denies = true
+    else if (own && ts.isReturnStatement(n) && !isNext(n.expression, true)) denies = true
+    else if (ts.isCallExpression(n) && isNext(n)) calls = true
+    ts.forEachChild(n, c => visit(c, own && !isFnLike(c)))
+  }
+  if (ts.isBlock(fn.body)) visit(fn.body, true)
+  else if (!isNext(fn.body)) visit(fn.body, false)
+  else calls = true
+  return calls && !denies
+}
 
 function asObject(e: ts.Node | undefined): ts.ObjectLiteralExpression | null {
   let cur = e
@@ -162,13 +198,22 @@ class FileWalker {
     return ident
   }
 
+  /** Declaration site of a middleware argument (inline function bodies are checked for a syntactic passthrough). */
+  site(e: ts.Expression): GuardSite {
+    return { line: this.line(e), ...(isFnLike(e) && isPassthroughMiddlewareFn(e) ? { inlinePassthrough: true } : {}) }
+  }
+
   mountArg(e: ts.Expression): MountArg {
+    return { ...this.mountRef(e), ...this.site(e) }
+  }
+
+  mountRef(e: ts.Expression): MountArg {
     if (ts.isIdentifier(e)) return { name: e.text, ref: { ident: e.text } }
     if (ts.isCallExpression(e) && e.arguments.length === 1 && ts.isStringLiteralLike(e.arguments[0]!)
       && ((ts.isIdentifier(e.expression) && e.expression.text === 'require') || e.expression.kind === ts.SyntaxKind.ImportKeyword)) {
       return { name: `module:${e.arguments[0].text}`, ref: { spec: e.arguments[0].text } }
     }
-    if (ts.isAwaitExpression(e)) return this.mountArg(e.expression)
+    if (ts.isAwaitExpression(e)) return this.mountRef(e.expression)
     return { name: this.label(e) }
   }
 
@@ -177,15 +222,35 @@ class FileWalker {
     const out = new Map<string, RouteIRParamSlot>()
     const add = (name: string, location: RouteIRParamLocation) => { if (name) out.set(`${location}:${name}`, { name, location }) }
     const formParams = new Set(isFnLike(fn) ? fn.parameters.filter(p => ts.isIdentifier(p.name) && p.type?.getText(this.sf) === 'FormData').map(p => (p.name as ts.Identifier).text) : [])
+    /** Locals bound to a whole body / validated target (`const body = await c.req.parseBody()`). */
+    const boundLocals = new Map<string, RouteIRParamLocation>()
+    /** Location a body reader / validator call yields (`c.req.valid('form')` -> body, `c.req.parseBody()` -> body). */
+    /** `strict`: a generic reader (`json` / `formData`) counts only on a request receiver (never an outbound response). */
+    const readerLoc = (e: ts.Expression, strict = true): RouteIRParamLocation | undefined => {
+      let x = e
+      while (ts.isAwaitExpression(x) || ts.isParenthesizedExpression(x)) x = x.expression
+      if (!ts.isCallExpression(x)) return undefined
+      const callee = calleeName(x)
+      const a0 = x.arguments[0]
+      if (callee === 'valid' && a0 && ts.isStringLiteralLike(a0)) return VALID_TARGETS.get(a0.text)
+      const recv = ts.isPropertyAccessExpression(x.expression) ? x.expression.expression.getText(this.sf).toLowerCase() : ''
+      const request = recv.endsWith('req') || recv.endsWith('request')
+      return callee && BODY_READERS.has(callee) && (!strict || callee === 'parseBody' || request) ? 'body' : undefined
+    }
     const visit = (n: ts.Node): void => {
       if (ts.isPropertyAccessExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
         const loc = INPUT_CONTAINERS.get(n.expression.name.text)
         if (loc && !(ts.isCallExpression(n.parent) && n.parent.expression === n)) add(n.name.text, loc)
+      } else if (ts.isPropertyAccessExpression(n) && !(ts.isCallExpression(n.parent) && n.parent.expression === n)) {
+        const loc = ts.isIdentifier(n.expression) ? boundLocals.get(n.expression.text) : readerLoc(n.expression)
+        if (loc) add(n.name.text, loc)
+      } else if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.name)) {
+        const loc = readerLoc(n.initializer)
+        if (loc) boundLocals.set(n.name.text, loc)
       } else if (ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) && n.initializer) {
         let init: ts.Expression = n.initializer
         while (ts.isAwaitExpression(init) || ts.isParenthesizedExpression(init)) init = init.expression
-        const loc = ts.isPropertyAccessExpression(init) ? INPUT_CONTAINERS.get(init.name.text)
-          : ts.isCallExpression(init) && calleeName(init) === 'json' ? 'body' : undefined
+        const loc = ts.isPropertyAccessExpression(init) ? INPUT_CONTAINERS.get(init.name.text) : readerLoc(init, false)
         if (loc) for (const el of n.name.elements) add(propName(el.propertyName) ?? (ts.isIdentifier(el.name) ? el.name.text : ''), loc)
       } else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0])) {
         const m = n.expression.name.text
@@ -224,9 +289,10 @@ class FileWalker {
     return null
   }
 
-  hookMiddleware(opts: ts.Expression | undefined): string[] {
+  hookMiddleware(opts: ts.Expression | undefined): ts.Expression[] {
     if (!opts || !ts.isObjectLiteralExpression(opts)) return []
-    return opts.properties.flatMap(p => (ts.isPropertyAssignment(p) && FASTIFY_HOOK_KEYS.has(propName(p.name) ?? '') ? this.flatten([p.initializer]).map(x => this.label(x)) : []))
+    return opts.properties.flatMap(p =>
+      (ts.isPropertyAssignment(p) && FASTIFY_HOOK_KEYS.has(propName(p.name) ?? '') ? this.flatten([p.initializer]) : []))
   }
 
   /** `recv.<verb>(path, ...mw, handler)`, `recv.route(path).<verb>(...)`, `recv.route({ method, url, ... })`. */
@@ -268,7 +334,7 @@ class FileWalker {
       if (ts.isIdentifier(base) && call.arguments.length >= 2) {
         const p = this.path(call.arguments[0])
         if (!p?.text.startsWith('/')) return false
-        this.addRoute(base.text, 'hono', verb, p, call.arguments.slice(1), call, false)
+        this.addRoute(base.text, 'hono', verb, p, call.arguments.slice(1), call, false, pa.name)
         return true
       }
       if (!ts.isCallExpression(base) || !ts.isPropertyAccessExpression(base.expression) || base.expression.name.text !== 'route' || base.arguments.length !== 1) return false
@@ -283,7 +349,7 @@ class FileWalker {
       const dynamic = !p && !ts.isStringLiteralLike(call.arguments[0]!)
       if (!p && !dynamic) return false
       if (p && !p.text.startsWith('/') && p.text !== '*') return false
-      this.addRoute(recv.text, 'express', verb, p ?? { text: '/:param', proven: false }, call.arguments.slice(1), call, false)
+      this.addRoute(recv.text, 'express', verb, p ?? { text: '/:param', proven: false }, call.arguments.slice(1), call, false, pa.name)
       return true
     }
     if (name === 'route' && call.arguments.length === 1 && ts.isObjectLiteralExpression(call.arguments[0]!)) {
@@ -307,11 +373,13 @@ class FileWalker {
     const args = this.flatten([...rest])
     const handler = args.length > 0 ? args[args.length - 1] : undefined
     const mid = args.slice(0, Math.max(0, args.length - 1))
-    const middleware = mid.flatMap(a => (ts.isObjectLiteralExpression(a) ? this.hookMiddleware(a) : [this.label(a)]))
+    const items = mid.flatMap(a => (ts.isObjectLiteralExpression(a) ? this.hookMiddleware(a) : [a]))
+    const middleware = items.map(a => this.label(a))
     const fw: HttpFramework = mid.some(ts.isObjectLiteralExpression) ? 'fastify' : framework
     this.receivers.add(recv)
     this.routes.push({
-      unit: this.unitKey(recv), framework: fw, method, path, middleware, slots: this.slots(isFnLike(handler) ? handler : undefined),
+      unit: this.unitKey(recv), framework: fw, method, path, middleware, middlewareSites: items.map(a => this.site(a)),
+      slots: this.slots(isFnLike(handler) ? handler : undefined),
       pos: at.getStart(this.sf), line: this.line(at), strong: chained || isFnLike(handler),
     })
   }
