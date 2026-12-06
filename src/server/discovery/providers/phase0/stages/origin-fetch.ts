@@ -13,6 +13,7 @@ import {
 import type { Phase0OriginCtx, Phase0RequestLane, Phase0RunCtx } from '../context.ts'
 import { enqueuePrioritizedJsChunk } from '../../../nextjs-server-actions.ts'
 import { noteRouteParamBody } from '../../../next-route-param-bodies.ts'
+import { RESOURCE_STATIC_ASSET_RE } from '../../../../resource-harvest.ts'
 import { extractAssetReferences, normalizeDiscoveryTemplate } from '../js-harvest.ts'
 import {
   bodyStructuralSignature,
@@ -22,6 +23,9 @@ import {
 import type { EdgeProtectedOriginRecord } from '../types.ts'
 import { buildSoft404ProbePaths } from '../../../../boundary/browser/scoped-browser.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
+
+const isStaticAssetExchange = (pathAndQuery: string): boolean =>
+  pathAndQuery.startsWith('/_next/static/') || RESOURCE_STATIC_ASSET_RE.test(pathAndQuery)
 
 export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
   const { classifyEdgeProtectionWallResponse } = run.host
@@ -140,7 +144,13 @@ export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): voi
       }
       noteDiscoveryResponse(ex)
       // Structural App Router `[param]` candidates (RSC flight / JSON / href ids) for post-harvest page seeding.
-      if (ex.status >= 200 && ex.status < 300 && /html|json|x-component/i.test(ex.mediaType))
+      // Static bundles / sourcemaps (`.js.map` is served as JSON) carry i18n dictionaries, never session ids.
+      if (
+        ex.status >= 200 &&
+        ex.status < 300 &&
+        /html|json|x-component/i.test(ex.mediaType) &&
+        !isStaticAssetExchange(ex.finalPathAndQuery ?? ex.pathAndQuery)
+      )
         noteRouteParamBody(oc, ex.body)
       params.onExchange?.(ex)
       // Cross-persona object-ID harvesting runs for Phase-0 HTTP (authenticated and unauth alike).
