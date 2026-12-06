@@ -11,11 +11,16 @@ import {
   type SwarmWorkerAction,
   type SwarmWorkerTurnRequest,
 } from '../src/server/engine/swarm-worker.ts'
-import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
+import {
+  markTextOnlySettle,
+  type Option7TurnRecord,
+} from '../src/server/engine/live-transcript-writer.ts'
+import { extractActionsFromContent } from '../src/server/engine/live-turn-driver.ts'
 import { OPTION7_BRANCH_STALL_TURNS } from '../src/server/run-safety-budgets.ts'
 
-/** The live driver's mapping of a zero-tool-call assistant turn (no provider call id, `summary` only). */
-const narration = (text: string): SwarmWorkerAction => ({ tool: 'complete', summary: text })
+/** The live driver's mapping of a zero-tool-call assistant turn (branded synthetic `complete`). */
+const narration = (text: string): SwarmWorkerAction =>
+  markTextOnlySettle({ tool: 'complete', summary: text })
 
 async function runWorker(script: (turn: number) => SwarmWorkerAction[]) {
   const requests: SwarmWorkerTurnRequest[] = []
@@ -92,10 +97,30 @@ test('swarm hunter: a model-issued complete() (provider call id) still completes
   assert.equal(run.summary.turnsUsed, 1)
 })
 
-test('isSyntheticSettle only matches the driver-synthesized shape', () => {
+test('swarm hunter: an unbranded call-id-less complete() (scripted driver) still completes', async () => {
+  const run = await runWorker(() => [{ tool: 'complete', summary: 'Scripted recipe executed.' }])
+  assert.equal(run.summary.stopReason, 'complete')
+  assert.equal(run.summary.turnsUsed, 1)
+  assert.deepEqual(run.seams.includes('swarm.worker.idle_nudge'), false)
+})
+
+test('live driver brands its text-only settle; tool-call turns stay unbranded', () => {
+  const textOnly = extractActionsFromContent([
+    { type: 'text', text: 'Let me check the readback next.' },
+  ])
+  assert.equal(isSyntheticSettle(textOnly), true)
+  const empty = extractActionsFromContent([])
+  assert.equal(isSyntheticSettle(empty), true)
+  const toolTurn = extractActionsFromContent([
+    { type: 'toolCall', name: 'complete', id: 'call_1', arguments: { summary: 'done' } },
+  ])
+  assert.equal(isSyntheticSettle(toolTurn), false)
+})
+
+test('isSyntheticSettle matches only the branded lone settle, never by shape', () => {
   assert.equal(isSyntheticSettle([narration('x')]), true)
+  assert.equal(isSyntheticSettle([{ tool: 'complete', summary: 'x' }]), false)
   assert.equal(isSyntheticSettle([{ tool: 'complete', callId: 'c', summary: 'x' }]), false)
-  assert.equal(isSyntheticSettle([{ tool: 'complete', reason: 'x' }]), false)
   assert.equal(isSyntheticSettle([narration('x'), narration('y')]), false)
-  assert.equal(isSyntheticSettle([{ tool: 'http_send', summary: 'x' }]), false)
+  assert.equal(isSyntheticSettle([markTextOnlySettle({ tool: 'http_send', summary: 'x' })]), false)
 })
