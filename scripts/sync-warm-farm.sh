@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# sync-warm-farm: synchronous, single-host incremental git-bundle sync of a local ref to a warm-farm
+# checkout (default kovo-worker-1:~/guardian-lab/repo). Companion to the fire-and-forget pool-wide
+# scripts/sync-remote-main.mjs --async hook; this one blocks and reports, for `merge-stream.sh
+# --sync-warm-farm` / `merge-batch.mjs --sync-warm-farm`.
+#
+#   1. ONE `ssh -o BatchMode=yes` call reads the remote `HEAD` SHA (+ bare/non-bare).
+#   2. remote HEAD == local <ref>                     -> ALREADY_SYNCED (exit 0, 0 bytes).
+#      remote HEAD is an ancestor of local <ref>      -> incremental bundle `<remoteSha>..<ref>` (~KBs).
+#      local <ref> is an ancestor of remote HEAD      -> REMOTE_AHEAD (never rewinds; exit 1).
+#      remote HEAD unknown locally / diverged / unborn -> full bundle of <ref>.
+#   3. The bundle streams over ssh stdin into `<git-dir>/kovo-warm-sync.<pid>.bundle` on the remote,
+#      is verified, fetched into refs/kovo-warm-sync/<ref>, then the remote HEAD is CAS-checked against
+#      the SHA read in step 1 (a concurrent remote move fails closed) before `git reset --hard <sha>`
+#      (bare repos: `git update-ref HEAD <new> <old>`).
+#
+# Bundles carry committed history only: no untracked files, no working-tree state, no secrets. Local
+# scratch lives under ${KOVO_TMPDIR:-~/.cache/kovo/tmp} (never /tmp) and is removed on exit.
+#
+# Usage: bash scripts/sync-warm-farm.sh [--host kovo-worker-1] [--remote-repo ~/guardian-lab/repo]
+#                                       [--ref main] [--dry-run]
+# Env:   KOVO_WARM_FARM_HOST (default host), KOVO_REMOTE_REPO_DIR (default remote repo),
+#        KOVO_SSH_BIN (ssh binary; tests inject a local shim), KOVO_SSH_CONNECT_TIMEOUT (default 5)
+# Output: one `sync-warm-farm: <STATUS> key=value...` line on stdout.
+#         STATUS = ALREADY_SYNCED | SYNCED | PLAN | REMOTE_AHEAD | UNREACHABLE | FAILED
+# Exit:  0 synced / already synced / dry-run plan, 1 sync failure or REMOTE_AHEAD, 2 usage,
+#        75 host unreachable (ssh exit 255; callers treat it as a non-fatal warning).
+set -euo pipefail
+
+HOST="${KOVO_WARM_FARM_HOST:-kovo-worker-1}"
+REMOTE_REPO="${KOVO_REMOTE_REPO_DIR:-~/guardian-lab/repo}"
+REF="main"
+DRY_RUN=0
+SSH_BIN="${KOVO_SSH_BIN:-ssh}"
+CONNECT_TIMEOUT="${KOVO_SSH_CONNECT_TIMEOUT:-5}"
+UNREACHABLE_EXIT=75
+
+usage() { sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+die_usage() { printf 'sync-warm-farm: %s\n' "$1" >&2; exit 2; }
+emit() { printf 'sync-warm-farm: %s\n' "$*"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) HOST="${2:-}"; [[ $# -ge 2 ]] || die_usage "--host requires a value"; shift 2 ;;
+    --host=*) HOST="${1#--host=}"; shift ;;
+    --remote-repo) REMOTE_REPO="${2:-}"; [[ $# -ge 2 ]] || die_usage "--remote-repo requires a value"; shift 2 ;;
+    --remote-repo=*) REMOTE_REPO="${1#--remote-repo=}"; shift ;;
+    --ref) REF="${2:-}"; [[ $# -ge 2 ]] || die_usage "--ref requires a value"; shift 2 ;;
+    --ref=*) REF="${1#--ref=}"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die_usage "unknown argument: $1" ;;
+  esac
+done
+
+[[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$ ]] || die_usage "invalid --host '${HOST}'"
+# Remote path is interpolated into a remote shell command: absolute or ~/-relative, safe charset only.
+[[ "$REMOTE_REPO" =~ ^(/|~/)[A-Za-z0-9._/+-]*$ && "$REMOTE_REPO" != *..* ]] || die_usage "invalid --remote-repo '${REMOTE_REPO}' (absolute or ~/ path, [A-Za-z0-9._/+-])"
+[[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] && git check-ref-format --allow-onelevel "$REF" \
+  || die_usage "invalid --ref '${REF}'"
+[[ "$CONNECT_TIMEOUT" =~ ^[0-9]+$ ]] || CONNECT_TIMEOUT=5
+
+LOCAL_SHA="$(git rev-parse --verify --quiet "${REF}^{commit}" 2>/dev/null || true)"
+[[ -n "$LOCAL_SHA" ]] || die_usage "local ref '${REF}' does not resolve to a commit"
+REF_FULL="$(git rev-parse --symbolic-full-name "$REF" 2>/dev/null || true)"
+[[ "$REF_FULL" == refs/* ]] || REF_FULL="refs/heads/${REF}"
+
+# `~/x` -> "$HOME"/'x' on the remote (the remote shell expands its own $HOME).
+if [[ "$REMOTE_REPO" == "~/"* ]]; then
+  REMOTE_CD="\"\$HOME\"/'${REMOTE_REPO#\~/}'"
+else
+  REMOTE_CD="'${REMOTE_REPO}'"
+fi
+
+remote() { "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout="$CONNECT_TIMEOUT" -- "$HOST" "$1"; }
+
+# 1. Remote state: "<head-sha|-> <bare:true|false>".
+probe_rc=0
+probe="$(remote "cd ${REMOTE_CD} && printf '%s %s\n' \"\$(git rev-parse --verify --quiet 'HEAD^{commit}' || echo -)\" \"\$(git rev-parse --is-bare-repository)\"" </dev/null 2>/dev/null)" || probe_rc=$?
+if (( probe_rc == 255 )); then
+  emit "UNREACHABLE host=${HOST} reason=ssh-exit-255"
+  exit "$UNREACHABLE_EXIT"
+fi
+read -r REMOTE_SHA REMOTE_BARE <<<"${probe:-}" || true
+if (( probe_rc != 0 )) || [[ ! "${REMOTE_SHA:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64}|-)$ ]]; then
+  emit "FAILED host=${HOST} reason=remote-probe-failed rc=${probe_rc} repo=${REMOTE_REPO}"
+  exit 1
+fi
+
+if [[ "$REMOTE_SHA" == "$LOCAL_SHA" ]]; then
+  emit "ALREADY_SYNCED host=${HOST} ref=${REF} sha=${LOCAL_SHA:0:12} bytes=0"
+  exit 0
+fi
+
+# 2. Plan.
+MODE="full"
+if [[ "$REMOTE_SHA" != "-" ]] && git cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null; then
+  if git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA"; then
+    MODE="incremental"
+  elif git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA"; then
+    emit "REMOTE_AHEAD host=${HOST} ref=${REF} local=${LOCAL_SHA:0:12} remote=${REMOTE_SHA:0:12} (never rewinds)"
+    exit 1
+  fi
+fi
+REMOTE_SHORT="$([[ "$REMOTE_SHA" == "-" ]] && echo none || echo "${REMOTE_SHA:0:12}")"
+if (( DRY_RUN == 1 )); then
+  if [[ "$MODE" == "incremental" ]]; then
+    range="${REMOTE_SHA:0:12}..${REF}"
+    commits="$(git rev-list --count "${REMOTE_SHA}..${LOCAL_SHA}")"
+  else
+    range="${REF}"
+    commits="$(git rev-list --count "$LOCAL_SHA")"
+  fi
+  emit "PLAN host=${HOST} ref=${REF} mode=${MODE} remote=${REMOTE_SHORT} local=${LOCAL_SHA:0:12} range=${range} commits=${commits} repo=${REMOTE_REPO} (dry-run: nothing sent)"
+  exit 0
+fi
+
+# 3. Bundle locally (scratch off /tmp), stream over ssh stdin, verify + fetch + CAS reset remotely.
+TMP_ROOT="${KOVO_TMPDIR:-$HOME/.cache/kovo/tmp}"
+mkdir -p "$TMP_ROOT"
+WORK="$(mktemp -d "${TMP_ROOT%/}/sync-warm-farm.XXXXXX")"
+trap 'rm -rf -- "$WORK"' EXIT
+BUNDLE="${WORK}/sync.bundle"
+BUNDLE_ARGS=("$REF_FULL")
+[[ "$MODE" == "incremental" ]] && BUNDLE_ARGS=("^${REMOTE_SHA}" "$REF_FULL")
+if ! git bundle create "$BUNDLE" "${BUNDLE_ARGS[@]}" >/dev/null 2>&1; then
+  emit "FAILED host=${HOST} ref=${REF} mode=${MODE} reason=local-bundle-create-failed"
+  exit 1
+fi
+BYTES="$(wc -c <"$BUNDLE" | tr -d ' ')"
+
+OLD="$([[ "$REMOTE_SHA" == "-" ]] && echo "" || echo "$REMOTE_SHA")"
+SYNC_REF="refs/kovo-warm-sync/${REF}"
+if [[ "$REMOTE_BARE" == "true" ]]; then
+  APPLY="git update-ref HEAD '${LOCAL_SHA}'${OLD:+ '${OLD}'}"
+else
+  APPLY="git reset -q --hard '${LOCAL_SHA}'"
+fi
+# shellcheck disable=SC2016 # $vars below expand on the REMOTE host
+REMOTE_SCRIPT='set -e; cd '"${REMOTE_CD}"'; b="$(git rev-parse --absolute-git-dir)/kovo-warm-sync.$$.bundle"; '\
+'trap '"'"'rm -f "$b"'"'"' EXIT; cat >"$b"; git bundle verify -q "$b" >/dev/null 2>&1; '\
+'git fetch -q --no-tags --force "$b" '"'${REF_FULL}:${SYNC_REF}'"'; '\
+'cur="$(git rev-parse --verify --quiet "HEAD^{commit}" || true)"; '\
+'[ "$cur" = '"'${OLD}'"' ] || { echo "remote_moved:$cur" >&2; exit 3; }; '\
+'[ "$(git rev-parse '"'${SYNC_REF}'"')" = '"'${LOCAL_SHA}'"' ] || { echo bundle_tip_mismatch >&2; exit 4; }; '\
+"${APPLY}"
+
+apply_rc=0
+remote "$REMOTE_SCRIPT" <"$BUNDLE" >/dev/null 2>"${WORK}/remote.err" || apply_rc=$?
+if (( apply_rc == 255 )); then
+  emit "UNREACHABLE host=${HOST} reason=ssh-exit-255-during-apply mode=${MODE}"
+  exit "$UNREACHABLE_EXIT"
+fi
+if (( apply_rc != 0 )); then
+  reason="$(tail -n1 "${WORK}/remote.err" 2>/dev/null | tr -c 'A-Za-z0-9._:/-' '_' | cut -c1-120)"
+  emit "FAILED host=${HOST} ref=${REF} mode=${MODE} rc=${apply_rc} reason=${reason:-remote-apply-failed}"
+  exit 1
+fi
+emit "SYNCED host=${HOST} ref=${REF} mode=${MODE} ${REMOTE_SHORT}..${LOCAL_SHA:0:12} bytes=${BYTES}"

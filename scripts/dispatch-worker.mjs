@@ -55,7 +55,8 @@
  *
  *  - Memory caps (scripts/lib/worker-memcap.mjs): every worker child (claude + the opencode fallback)
  *    runs in its own transient `systemd-run --user --scope` unit (`kovo-worker-<slug>-<ts>-<pid>`)
- *    under `kovo-workers.slice` with MemoryMax (default 12G; `--mem-tier heavy` 32G; slice total 64G)
+ *    under `kovo-workers.slice` with MemoryMax (default 18G on >= 64 GiB hosts, else 12G; `--mem-tier heavy`
+ *    32G; slice total 64G)
  *    and MemorySwapMax=0, so one runaway kills only its own scope — never the room pane's scope.
  *    A cap kill reports `status=oom exit=137` (no handoff/escalation; worktree preserved); every
  *    DONE line carries `mem_peak=<bytes|-> mem_cap=<size|off>`. No user bus -> warn once, run uncapped.
@@ -74,12 +75,12 @@
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, totalmem } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { kovoStateDir, readJson, reconcileRegistry, writeFileAtomic } from './sync-priorities.mjs'
-import { buildScopeArgs, createMemCap, memCapToken, MEM_TIERS, OOM_EXIT_CODE, resolveMemCapConfig, WORKERS_SLICE } from './lib/worker-memcap.mjs'
+import { buildScopeArgs, createMemCap, DEFAULT_WORKER_MEM_MAX, memCapToken, MEM_TIERS, OOM_EXIT_CODE, parseMemSize, resolveMemCapConfig, WORKERS_SLICE } from './lib/worker-memcap.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 
 export const HANDOFF_EXIT_CODE = 42
@@ -187,7 +188,8 @@ Options:
                                        [dispatch-worker] DONE status=<clean|handoff|opencode|oom|error> exit=<n> ...
                                        mem_peak=<bytes|-> mem_cap=<size|off> log=<path>
   --mem-max <size>                     Per-worker memory cap (systemd MemoryMax, e.g. 12G, 4096M; swap off).
-                                       Default \$KOVO_WORKER_MEM_MAX or 12G. Beats --mem-tier.
+                                       Default \$KOVO_WORKER_MEM_MAX, else 18G on hosts with >= 64 GiB RAM
+                                       (12G on smaller hosts). Beats --mem-tier.
   --mem-tier <standard|heavy>          heavy = 32G for benchmark / VM / dogfood jobs (default: standard).
   --dry-run                            Print the JSON plan (incl. the systemd-run wrapper); spawn nothing.
   -h, --help                           Show this help.
@@ -201,7 +203,7 @@ KOVO_STATE_DIR (worker-registry.json + priorities.md dir, default ~/.config/kovo
 KOVO_WORKER_REGISTRY=0 (skip the worker registry + priorities.md auto-sync),
 KOVO_DISPATCH_TRANSIENT_RETRY_MS (backoff before the ONE retry of a transient claude failure —
 is_error / no result frame / spawn error / non-zero exit with safety_stops=0 — default ${TRANSIENT_RETRY_DELAY_MS}),
-KOVO_WORKER_MEM_MAX (per-worker cap, default 12G), KOVO_WORKERS_MEM_MAX (${WORKERS_SLICE} total, default 64G),
+KOVO_WORKER_MEM_MAX (per-worker cap, default 18G on >= 64 GiB hosts, else 12G), KOVO_WORKERS_MEM_MAX (${WORKERS_SLICE} total, default 64G),
 KOVO_WORKER_MEM_CAP=0 (run uncapped; capping also falls back to uncapped, with one warning, when
 systemd-run --user is unavailable: no user bus, CI, macOS).
 Exit codes: 0 clean (incl. status=${CLEAN_FALLBACK_STATUS}), ${USAGE_EXIT_CODE} usage error, ${HANDOFF_EXIT_CODE} handoff to Gemini Neon, ${OOM_EXIT_CODE} worker
@@ -298,6 +300,33 @@ export function parseArgs(argv) {
     opts[key] = value
   }
   return opts.help ? opts : validateOptions(opts)
+}
+
+/** Host RAM at/above which the default per-worker cap rises to HIGH_RAM_WORKER_MEM_MAX (92 GB pool nodes). */
+export const HIGH_RAM_HOST_BYTES = 64 * 1024 ** 3
+export const HIGH_RAM_WORKER_MEM_MAX = '18G'
+
+/**
+ * Host-sized default per-worker MemoryMax: 18G on >= 64 GiB hosts (12G OOM-killed sim-gate.sh runs on
+ * 92 GB nodes), else the worker-memcap default (12G). Unknown / non-finite RAM keeps the 12G floor.
+ */
+export function resolveDefaultWorkerMemMax(totalMemBytes) {
+  return Number.isFinite(totalMemBytes) && totalMemBytes >= HIGH_RAM_HOST_BYTES ? HIGH_RAM_WORKER_MEM_MAX : DEFAULT_WORKER_MEM_MAX
+}
+
+/**
+ * resolveMemCapConfig + the host-sized default. Precedence is unchanged: `--mem-max` > `--mem-tier heavy`
+ * > `KOVO_WORKER_MEM_MAX` > host default; only the `source: 'default'` tier is resized. Under
+ * `node --test` (NODE_TEST_CONTEXT) the host RAM is not probed unless `totalMemBytes` is injected, so
+ * test expectations never depend on the machine running them.
+ */
+export function resolveDispatchMemCapConfig(flags, env = process.env, { totalMemBytes } = {}) {
+  const config = resolveMemCapConfig(flags, env)
+  if (config.source !== 'default') return config
+  const hostBytes = totalMemBytes ?? (env?.NODE_TEST_CONTEXT ? undefined : totalmem())
+  const memMax = resolveDefaultWorkerMemMax(hostBytes)
+  if (memMax === config.memMax) return config
+  return { ...config, memMax, memMaxBytes: parseMemSize(memMax), source: 'default:host-ram>=64GiB' }
 }
 
 /** Validate a (possibly programmatic) options object; returns it with defaults applied. */
@@ -1322,7 +1351,7 @@ export async function runDispatch(options, deps = {}) {
     prompt = resolvePrompt(opts)
     retryDelayMs = deps.transientRetryDelayMs ?? resolveTransientRetryDelayMs(env)
     try {
-      memConfig = resolveMemCapConfig({ memMax: opts.memMax, memTier: opts.memTier }, env)
+      memConfig = resolveDispatchMemCapConfig({ memMax: opts.memMax, memTier: opts.memTier }, env, { totalMemBytes: deps.totalMemBytes })
     } catch (err) {
       throw new DispatchUsageError(err.message) // invalid KOVO_WORKER_MEM_MAX / KOVO_WORKERS_MEM_MAX
     }

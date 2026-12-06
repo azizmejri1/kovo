@@ -54,6 +54,10 @@
 #                            worker-gate.sh via git bundle + scp in an isolated remote worktree, fail-closed
 #                            on non-zero exit, and auto-fallback to local if SSH is unreachable.
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
+#   --push                   After a PASS fast-forward of <base>: `git push origin <base>` (non-fatal warning
+#                            on failure; the local landing stands). Never on --dry-run or a failed gate.
+#   --sync-warm-farm         After a PASS fast-forward: `bash scripts/sync-warm-farm.sh --ref <base>` (blocking,
+#                            incremental bundle; offline host / sync failure = non-fatal warning)
 #   --json                   Emit machine-readable JSON summary to stdout
 #   --verbose                Stream progress/gate output to the terminal (default: quiet, logged to a file)
 #   -h, --help               Show usage
@@ -83,6 +87,10 @@
 #   KOVO_MERGE_LOCK_HELD     Set to 1 when the caller already holds the merge lock (never re-acquired)
 #   KOVO_DEFER_RED_LOCK_CLEAR With --clear-red-lock: bypass main-red.lock but leave it on disk (caller clears after push)
 #   KOVO_NO_REMOTE_SYNC      Set to 1 to skip the post-landing scripts/sync-remote-main.mjs --async hook
+#   KOVO_MERGE_AUTO_PUSH     Set to 1 for --push
+#   KOVO_MERGE_AUTO_SYNC_FARM Set to 1 for --sync-warm-farm
+#   KOVO_SYNC_WARM_FARM_BIN  Override the --sync-warm-farm script (default: scripts/sync-warm-farm.sh)
+#   KOVO_WARM_FARM_HOST      Host for --sync-warm-farm (sync-warm-farm.sh default: kovo-worker-1)
 #
 # Concurrency (speculative pre-gate): the gate runs WITHOUT any serial lock (parallel merge-stream /
 # merge-batch runs gate concurrently). Single-branch mode records SPEC_BASE (= `<base>` at start), merges
@@ -168,6 +176,11 @@ REMOTE_REPO_DIR="${KOVO_REMOTE_REPO_DIR:-}"
 POOL_SCHEDULER="${KOVO_POOL_SCHEDULER_BIN:-${SCRIPT_DIR}/pool-scheduler.mjs}"
 GATE_CMD="${KOVO_MERGE_GATE_CMD:-$DEFAULT_GATE_CMD}"
 GH_BIN="${KOVO_GH_BIN:-gh}"
+AUTO_PUSH="${KOVO_MERGE_AUTO_PUSH:-0}"
+[[ "$AUTO_PUSH" == "1" ]] || AUTO_PUSH=0
+AUTO_SYNC_FARM="${KOVO_MERGE_AUTO_SYNC_FARM:-0}"
+[[ "$AUTO_SYNC_FARM" == "1" ]] || AUTO_SYNC_FARM=0
+HOOK_NOTES=""  # post_landing_hooks outcomes (` push=ok sync=offline`), appended to the PASS status line
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -239,6 +252,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --json)
       JSON_OUT=1
+      shift
+      ;;
+    --push)
+      AUTO_PUSH=1
+      shift
+      ;;
+    --sync-warm-farm)
+      AUTO_SYNC_FARM=1
       shift
       ;;
     --verbose)
@@ -387,9 +408,9 @@ emit_result() {
   local lock_cleared="$7"
   local status_line
   if [[ "$ok" == "true" ]]; then
-    status_line="$(printf 'merge-stream: %s (base=%s %s..%s, stream=%s, elapsed=%ss%s%s)' \
+    status_line="$(printf 'merge-stream: %s (base=%s %s..%s, stream=%s, elapsed=%ss%s%s%s)' \
       "$status" "$BASE_REF" "${old_sha:0:8}" "${new_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" \
-      "$([[ "$lock_cleared" == "true" ]] && echo ', red-lock=cleared' || echo '')" "$(log_suffix)")"
+      "$([[ "$lock_cleared" == "true" ]] && echo ', red-lock=cleared' || echo '')" "${HOOK_NOTES// /, }" "$(log_suffix)")"
   else
     status_line="$(printf 'merge-stream: %s — %s (base=%s %s, stream=%s, elapsed=%ss%s)' \
       "$status" "$reason" "$BASE_REF" "${old_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" "$(log_suffix)")"
@@ -1242,6 +1263,41 @@ sync_remote_main() {
   return 0
 }
 
+# post_landing_hooks: opt-in (--push / --sync-warm-farm) actions that run ONLY after BASE_REF was
+# fast-forwarded on a PASS gate. Both are non-fatal: the local landing already happened, so a rejected
+# push or an offline warm-farm host only warns (on the real stderr in quiet mode) and never flips the
+# result. HOOK_NOTES collects `push=ok|failed sync=ok|offline|failed` for the final status line.
+hook_warn() {
+  local msg="merge-stream: warning: $*"
+  printf '%s\n' "$msg" >&2
+  if [[ "$ERR_FD" != "2" ]]; then printf '%s\n' "$msg" >&"$ERR_FD" || true; fi  # quiet mode: also the real stderr
+}
+post_landing_hooks() {
+  local rc=0 sync_bin
+  (( AUTO_PUSH == 1 || AUTO_SYNC_FARM == 1 )) || return 0
+  release_merge_lock  # BASE_REF already landed: never hold peers' merge lock across a push / ssh round-trip
+  if (( AUTO_PUSH == 1 )); then
+    if git -C "$REPO_ROOT" push origin "$BASE_REF" >&2; then
+      HOOK_NOTES+=" push=ok"
+    else
+      rc=$?
+      HOOK_NOTES+=" push=failed"
+      hook_warn "--push: git push origin ${BASE_REF} failed (rc=${rc}); '${BASE_REF}' landed locally — push manually"
+    fi
+  fi
+  if (( AUTO_SYNC_FARM == 1 )); then
+    sync_bin="${KOVO_SYNC_WARM_FARM_BIN:-${SCRIPT_DIR}/sync-warm-farm.sh}"
+    rc=0
+    (cd "$REPO_ROOT" && bash "$sync_bin" --ref "$BASE_REF" </dev/null >&2) || rc=$?
+    case "$rc" in
+      0) HOOK_NOTES+=" sync=ok" ;;
+      75) HOOK_NOTES+=" sync=offline"; hook_warn "--sync-warm-farm: warm-farm host unreachable; skipped (local merge unaffected)" ;;
+      *) HOOK_NOTES+=" sync=failed"; hook_warn "--sync-warm-farm: sync-warm-farm.sh exited ${rc}; local merge unaffected" ;;
+    esac
+  fi
+  return 0
+}
+
 # retry_on_base_moved: single-branch only. When BASE_REF moved while the gate ran and a retry is left,
 # release every resource (slot flock, temp dirs, quiet-log redirection) and re-exec this script with the
 # original arguments so the stream is re-merged onto the NEW base and re-gated. Returns only when no
@@ -1534,6 +1590,7 @@ if (( TRAIN == 1 )); then
   if (( DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )); then
     sync_priorities
     sync_remote_main "$CUR_BASE"
+    post_landing_hooks
   fi
 
   not_landed=$(( ${#TRAIN_FAILED[@]} + ${#TRAIN_CONFLICT[@]} + ${#TRAIN_SKIP_KERNEL[@]} + ${#TRAIN_SKIP_MISSING[@]} ))
@@ -1576,9 +1633,9 @@ if (( TRAIN == 1 )); then
       "$(json_escape "$LOCK_FILE")" "$LOCK_CLEARED" "$elapsed" \
       "$(json_escape "${TRAIN_ABORT_REASON:-$summary}")" >&"$OUT_FD"
   fi
-  train_line="$(printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s%s)' \
+  train_line="$(printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s%s%s)' \
     "$train_status" "$BASE_REF" "${BASE_SHA:0:8}" "${CUR_BASE:0:8}" "$TRAIN_GATE_RUNS" "$elapsed" \
-    "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" \
+    "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" "${HOOK_NOTES// /, }" \
     "${TRAIN_ABORT_REASON:+, reason=${TRAIN_ABORT_REASON}}" "$(log_suffix)")"
   if (( JSON_OUT == 0 )); then printf '%s\n%s\n' "$summary" "$train_line" >&"$OUT_FD"; fi
   if (( train_rc != 0 )) && [[ -n "$MERGE_LOG" ]]; then failure_digest >&"$ERR_FD"; fi
@@ -1746,6 +1803,7 @@ fi
 #    fire-and-forget the incremental remote-pool sync of the new base (only when it actually moved).
 sync_priorities
 [[ "$MERGED_SHA" != "$BASE_SHA" ]] && sync_remote_main "$MERGED_SHA"
+[[ "$MERGED_SHA" != "$BASE_SHA" ]] && post_landing_hooks
 
 elapsed=$(( $(date +%s) - t0 ))
 emit_result "PASS" "true" "merged tree passed gate and fast-forwarded ${BASE_REF}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "$LOCK_CLEARED"

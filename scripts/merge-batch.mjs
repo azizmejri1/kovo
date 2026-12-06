@@ -19,8 +19,11 @@
  *     external push) the group is re-merged on the new base and re-gated before it lands.
  *
  * Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] [--base main]
- *          [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--dry-run] [--no-opus-review] [--json]
+ *          [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--sync-warm-farm] [--dry-run] [--no-opus-review] [--json]
  * Env:   KOVO_NO_OPUS_REVIEW=1        same as --no-opus-review
+ *        KOVO_MERGE_AUTO_PUSH=1       same as --push
+ *        KOVO_MERGE_AUTO_SYNC_FARM=1  same as --sync-warm-farm
+ *        KOVO_SYNC_WARM_FARM_BIN      override the --sync-warm-farm script (default scripts/sync-warm-farm.sh)
  *        KOVO_REVIEW_QUEUE_FILE       Opus review audit queue (default <state dir>/review-queue.json)
  *        KOVO_MERGE_BATCH_GATE_CMD   custom gate command (runs locally in the tip worktree)
  *        KOVO_MERGE_BATCH_REMOTE_HOST remote pool node for bisect left halves (default kovo-worker-1)
@@ -44,7 +47,8 @@ const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
 const FALLBACK_ID = { GIT_AUTHOR_NAME: 'kovo-merge-batch', GIT_AUTHOR_EMAIL: 'merge-batch@kovo.local', GIT_COMMITTER_NAME: 'kovo-merge-batch', GIT_COMMITTER_EMAIL: 'merge-batch@kovo.local' }
 
 export const USAGE = `Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] [--base main]
-         [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--dry-run] [--no-opus-review] [--json]
+         [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--sync-warm-farm] [--dry-run]
+         [--no-opus-review] [--json]
 
 Speculative batch merge train: combines N disjoint ready branches into ONE ephemeral merge tip,
 runs ONE gate, fast-forwards <base> on PASS, and on FAIL bisects both halves in parallel
@@ -54,7 +58,10 @@ until the guilty branch(es) are isolated.
   --base <ref>          branch to fast-forward (default: main)
   --remote-gate <mode>  auto (pool node, local fallback) | force (remote only) | off (local only)
   --clear-red-lock      allow running while main-red.lock exists; removed after a PASS landing
-  --push                git push origin <base> after landing
+  --push                git push origin <base> after a PASS landing (also KOVO_MERGE_AUTO_PUSH=1;
+                        a failed push only warns — the local landing stands)
+  --sync-warm-farm      bash scripts/sync-warm-farm.sh --ref <base> after a PASS landing (also
+                        KOVO_MERGE_AUTO_SYNC_FARM=1; offline host / sync failure only warns)
   --dry-run             gate + bisect, but never stamp notes or move <base>
   --no-opus-review      skip the parallel 8-Rule Opus seam gate (also KOVO_NO_OPUS_REVIEW=1)
   --json                machine-readable result on stdout
@@ -305,7 +312,9 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   const repo = resolve(rawOpts.repo || git(process.cwd(), ['rev-parse', '--show-toplevel']).out)
   const opts = {
     repo, base: rawOpts.base || 'main', remoteGate: rawOpts.remoteGate || 'auto', clearRedLock: !!rawOpts.clearRedLock,
-    push: !!rawOpts.push, dryRun: !!rawOpts.dryRun,
+    push: !!rawOpts.push || process.env.KOVO_MERGE_AUTO_PUSH === '1',
+    syncWarmFarm: !!rawOpts.syncWarmFarm || process.env.KOVO_MERGE_AUTO_SYNC_FARM === '1',
+    dryRun: !!rawOpts.dryRun,
     stateDir: rawOpts.stateDir || process.env.KOVO_GATE_STATE_DIR || join(homedir(), '.config', 'kovo'),
     opusReview: rawOpts.opusReview !== false && process.env.KOVO_NO_OPUS_REVIEW !== '1',
   }
@@ -335,7 +344,8 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     results: order.map((n) => results.get(n) || { branch: n, status: 'UNRESOLVED', sha: '', elapsedMs: now() - t0, note: 'internal: no verdict recorded' }),
     merged: order.filter((n) => ['MERGED', 'WOULD_MERGE'].includes(results.get(n)?.status)),
     failed: order.filter((n) => results.get(n)?.status === 'GATE_FAILED'),
-    opusFindings })
+    opusFindings, ...(Object.keys(hooks).length ? { hooks } : {}) })
+  let hooks = {}
 
   // --- Step 1: preflight ------------------------------------------------------------------------
   const lockFile = join(opts.stateDir, 'main-red.lock')
@@ -491,12 +501,39 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     if (existsSync(sync) && !deps.skipSync) {
       try { spawn(process.execPath, [sync, '--async'], { cwd: repo, detached: true, stdio: 'ignore' }).unref() } catch { /* best-effort */ }
     }
-    if (opts.push) {
-      const p = git(repo, ['push', 'origin', opts.base], { allowFail: true })
-      if (!p.ok) process.stderr.write(`merge-batch: push failed: ${p.err.split('\n').slice(-1)[0]}\n`)
-    }
+    hooks = runPostLandingHooks(opts, deps)
   }
   return summary()
+}
+
+/**
+ * Opt-in post-landing hooks (only after <base> fast-forwarded on a PASS gate; never on --dry-run). Both
+ * are non-fatal — the landing already happened — so a rejected push or an offline warm-farm host
+ * (sync-warm-farm.sh exit 75) only warns. Returns `{ push?: 'ok'|'failed', sync?: 'ok'|'offline'|'failed' }`.
+ * deps.runHook(cmd, args, { cwd }) => { status, stderr } is the test seam.
+ */
+export function runPostLandingHooks(opts, deps = {}) {
+  const spawnHook = (cmd, args, o) =>
+    spawnSync(cmd, args, { ...o, env: ensureKovoTmpEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const run = deps.runHook || spawnHook
+  const warn = deps.warn || ((m) => process.stderr.write(`merge-batch: warning: ${m}\n`))
+  const out = {}
+  if (opts.push) {
+    const p = run('git', ['push', 'origin', opts.base], { cwd: opts.repo })
+    out.push = p.status === 0 ? 'ok' : 'failed'
+    const why = String(p.stderr || '').trim().split('\n').slice(-1)[0]
+    if (p.status !== 0) warn(`--push: git push origin ${opts.base} failed (rc=${p.status}): ${why}; landed locally — push manually`)
+  }
+  if (opts.syncWarmFarm) {
+    const bin = process.env.KOVO_SYNC_WARM_FARM_BIN || join(SCRIPT_DIR, 'sync-warm-farm.sh')
+    const r = run('bash', [bin, '--ref', opts.base], { cwd: opts.repo })
+    out.sync = r.status === 0 ? 'ok' : r.status === 75 ? 'offline' : 'failed'
+    const line = String(r.stdout || '').trim().split('\n').slice(-1)[0]
+    if (line) (deps.info || ((m) => process.stderr.write(`${m}\n`)))(line) // `sync-warm-farm: SYNCED ... bytes=N`
+    if (out.sync === 'offline') warn('--sync-warm-farm: warm-farm host unreachable; skipped (local merge unaffected)')
+    else if (out.sync === 'failed') warn(`--sync-warm-farm: sync-warm-farm.sh exited ${r.status}; local merge unaffected`)
+  }
+  return out
 }
 
 export function formatTable(s) {
@@ -504,6 +541,7 @@ export function formatTable(s) {
   const w = [0, 1, 2, 3].map((i) => Math.max(...rows.map((r) => r[i].length)))
   const lines = rows.map((r) => r.map((c, i) => (i < 4 ? c.padEnd(w[i]) : c)).join(' | ').trimEnd())
   if (s.opusFindings?.length) lines.push(`merge-batch: opus-review P0 findings: ${JSON.stringify(s.opusFindings)}`)
+  if (s.hooks) lines.push(`merge-batch: post-landing ${Object.entries(s.hooks).map(([k, v]) => `${k}=${v}`).join(' ')}`)
   lines.push(`merge-batch: ${s.merged.length}/${s.results.length} landed on ${s.base}@${short(s.baseSha)} with ${s.gateCalls} gate run(s) in ${(s.elapsedMs / 1000).toFixed(1)}s${s.dryRun ? ' (dry-run)' : ''}`)
   return `${lines.join('\n')}\n`
 }
@@ -520,6 +558,7 @@ export function parseArgs(argv) {
     else if (a.startsWith('--remote-gate=')) o.remoteGate = a.slice(14)
     else if (a === '--clear-red-lock') o.clearRedLock = true
     else if (a === '--push') o.push = true
+    else if (a === '--sync-warm-farm') o.syncWarmFarm = true
     else if (a === '--dry-run') o.dryRun = true
     else if (a === '--no-opus-review') o.opusReview = false
     else if (a === '--json') o.json = true
