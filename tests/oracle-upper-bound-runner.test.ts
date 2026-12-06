@@ -43,6 +43,13 @@ import {
   toApprovedRunPersona,
 } from '../scripts/lib/synth-llm/execution-harness.ts'
 import {
+  collectUpperBoundDiagnostics,
+  formatVerifyResultDetail,
+  UPPER_BOUND_DETAIL_MAX_CHARS,
+  UPPER_BOUND_EXCHANGE_STATUS_CAP,
+} from '../scripts/lib/upper-bound-diagnostics.ts'
+import { createSynthLlmServer } from '../scripts/lib/synth-llm/server.ts'
+import {
   aggregateUpperBound,
   main,
   parseFarmPersonas,
@@ -50,7 +57,9 @@ import {
   resolveFarmRepoDir,
   resolveFarmTarget,
   resolveRoles,
+  runUpperBoundCase,
   scoreUpperBoundRun,
+  startLoopbackNotesTwin,
   UPPER_BOUND_SCORECARD_FORMAT,
   upperBoundRunPersonas,
   type UpperBoundScorecard,
@@ -1013,5 +1022,105 @@ test('resolveFarmTarget auto-attaches <farmDir>/repos/<app> (clean: <app>-clean,
   } finally {
     await new Promise<void>(r => server.close(() => r()))
     rmSync(farmDir, { recursive: true, force: true })
+  }
+})
+
+test('failing-case diagnostics: allowlisted verify detail + exchange statuses, zero headers / bodies / secrets', () => {
+  const secret = 'ubtok_fixture_secret_value'
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl'
+  const queries: string[] = []
+  const exchanges = Array.from({ length: 20 }, (_, i) => ({
+    persona_handle: i % 2 ? 'org_b_owner' : 'org_a_owner',
+    method: i === 0 ? 'post' : 'GET',
+    path_and_query: `/api/notes/n-${i}?access_token=${secret}`,
+    status: i % 2 ? 404 : 200,
+    req_headers: JSON.stringify({ authorization: `Bearer ${secret}` }),
+    body_preview: `{"title":"${secret}"}`,
+  }))
+  const store = {
+    client: {
+      prepare(sql: string) {
+        queries.push(sql)
+        return {
+          all: (...params: unknown[]) =>
+            sql.includes('FROM events')
+              ? [
+                  {
+                    detail: JSON.stringify({
+                      verified: false,
+                      failedStage: 'witness_replay',
+                      rejectedBy: 'kernel:bola',
+                      reason: 'no_victim_setup',
+                      offendingKey: `Bearer ${secret} ${jwt}`,
+                      operationKey: 'GET /api/notes/{id}',
+                      requestBody: secret,
+                    }),
+                  },
+                ]
+              : exchanges.slice(-Number(params[1])).reverse(),
+        }
+      },
+    },
+  }
+  const diag = collectUpperBoundDiagnostics(store, 'run-1', [secret])
+  assert.ok(
+    queries.every(q => !/headers|body|preview|secret_matches/.test(q)),
+    'no header/body column read',
+  )
+  assert.ok(diag.detail && diag.detail.length <= UPPER_BOUND_DETAIL_MAX_CHARS)
+  assert.match(
+    diag.detail,
+    /^rejected failedStage=witness_replay rejectedBy=kernel:bola reason=no_victim_setup /,
+  )
+  assert.match(diag.detail, /operationKey=GET \/api\/notes\/\{id\}/)
+  assert.equal(diag.exchangeStatuses.length, UPPER_BOUND_EXCHANGE_STATUS_CAP)
+  assert.deepEqual(diag.exchangeStatuses.at(-1), {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: '/api/notes/n-19',
+    status: 404,
+  })
+  for (const row of diag.exchangeStatuses)
+    assert.deepEqual(Object.keys(row).sort(), ['method', 'path', 'persona', 'status'])
+  const json = JSON.stringify(diag)
+  for (const leak of [secret, jwt, 'access_token', 'requestBody', 'authorization', 'title'])
+    assert.ok(!json.includes(leak), `diagnostics leak ${leak}`)
+  assert.equal(formatVerifyResultDetail({ verified: false }, []), null)
+  const long = formatVerifyResultDetail({ verified: false, reason: 'x'.repeat(400) }, [])
+  assert.equal(long?.length, UPPER_BOUND_DETAIL_MAX_CHARS)
+})
+
+test('a failing loopback case row carries secret-free detail + exchangeStatuses through real Execution', async () => {
+  const spec = LOOPBACK_CASES.find(c => c.variant === 'vuln' && c.mode === 'A')!
+  const passing = LOOPBACK_CASES.find(c => c.variant === 'clean' && c.mode === 'A')!
+  const server = await createSynthLlmServer()
+  try {
+    const ctx = { server, timeoutMs: 20_000, verifier: 'stub' as const, seq: 0 }
+    // Vuln spec against the clean twin: the kernel rejects, so the row fails and must carry diagnostics.
+    const twin = await startLoopbackNotesTwin('clean')
+    const failing = await runUpperBoundCase(spec, twin, ctx).finally(() => twin.stop())
+    assert.equal(failing.passed, false)
+    assert.ok(failing.rejectedBy && failing.failedStage, 'legacy fields stay populated')
+    assert.ok(failing.detail && failing.detail.length <= UPPER_BOUND_DETAIL_MAX_CHARS)
+    assert.match(failing.detail, /^rejected failedStage=/)
+    const rows = failing.exchangeStatuses ?? []
+    assert.ok(rows.length > 0 && rows.length <= UPPER_BOUND_EXCHANGE_STATUS_CAP)
+    for (const row of rows) {
+      assert.deepEqual(Object.keys(row).sort(), ['method', 'path', 'persona', 'status'])
+      assert.ok(Number.isInteger(row.status) && !row.path.includes('?'))
+    }
+    assert.ok(
+      rows.some(r => r.persona === 'org_b_owner'),
+      'outsider probe recorded',
+    )
+    const json = JSON.stringify(failing)
+    for (const leak of ['ubtok_', 'Bearer', 'authorization', 'cookie'])
+      assert.ok(!json.includes(leak), `failing row leaks ${leak}`)
+    const cleanTwin = await startLoopbackNotesTwin('clean')
+    const ok = await runUpperBoundCase(passing, cleanTwin, ctx).finally(() => cleanTwin.stop())
+    assert.equal(ok.passed, true)
+    assert.ok(!('detail' in ok) && !('exchangeStatuses' in ok), 'passing rows keep the v1 shape')
+  } finally {
+    await server.close()
   }
 })

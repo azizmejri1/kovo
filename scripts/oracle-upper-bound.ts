@@ -31,6 +31,11 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import {
+  collectUpperBoundDiagnostics,
+  topRejectedAttempts,
+  type UpperBoundCaseDiagnostics,
+} from './lib/upper-bound-diagnostics.ts'
 import { NONAUTHZ_UPPER_BOUND_CASES } from './lib/upper-bound-nonauthz-cases.ts'
 import {
   applyCanaryHostResolution,
@@ -154,6 +159,10 @@ export interface UpperBoundCaseResult {
   /** True when the case ran white-box (the farm repo was attached to the run's project repo dir). */
   readonly whiteboxAttached: boolean
   readonly durationMs: number
+  /** Failing ran cases only: secret-free digest of the last `verify_result` event (`<= 200` chars). */
+  readonly detail?: UpperBoundCaseDiagnostics['detail']
+  /** Failing ran cases only: last `16` exchanges as `{ persona, method, path, status }` (no headers / bodies). */
+  readonly exchangeStatuses?: UpperBoundCaseDiagnostics['exchangeStatuses']
 }
 
 export interface UpperBoundScorecard {
@@ -463,16 +472,6 @@ export async function resolveFarmTarget(
 // Case execution through the REAL Execution + confirmation kernel
 // ---------------------------------------------------------------------------------------------
 
-function topRejectedAttempts(topRejected: SynthExecutionResult['topRejected']) {
-  return Object.entries(topRejected)
-    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-    .slice(0, 5)
-    .map(([key, count]) => {
-      const [failedStage = '-', reasonCode = '-'] = key.split('|')
-      return { failedStage, reasonCode, count }
-    })
-}
-
 function baseResult(spec: UpperBoundCaseSpec) {
   return {
     id: spec.id,
@@ -555,14 +554,16 @@ export async function runUpperBoundCase(
     seed: target.seed,
   }
   const sid = `ub-${spec.id}-${(ctx.seq += 1)}`
+  const secrets = target.personas.flatMap(personaSecrets)
   ctx.server.registerSession(sid, {
     policy: idealOraclePolicy,
     seed: spec.id,
     manifest: { origins: [origin], chain: [...spec.turns(rt)], verdictTools: ['verify_finding'] },
-    secrets: target.personas.flatMap(personaSecrets),
+    secrets,
   })
   const personas = upperBoundRunPersonas(target.personas, spec.credentialHeader)
   const started = Date.now()
+  const diag: { value?: UpperBoundCaseDiagnostics } = {}
   const run = await runSynthExecution({
     target: {
       seeds: [target.origin],
@@ -576,6 +577,8 @@ export async function runUpperBoundCase(
     sessionIds: [sid],
     timeoutMs: ctx.timeoutMs,
     verifier: ctx.verifier,
+    onBeforeTeardown: (storage, runId) =>
+      void (diag.value = collectUpperBoundDiagnostics(storage, runId, secrets)),
   })
   const { confirmed, passed } = scoreUpperBoundRun(spec.expectedConfirmed, run)
   const top = topRejectedAttempts(run.topRejected)
@@ -594,6 +597,7 @@ export async function runUpperBoundCase(
     personas: run.personas,
     whiteboxAttached: target.repoDir !== undefined,
     durationMs: Date.now() - started,
+    ...(passed ? {} : diag.value),
   }
 }
 

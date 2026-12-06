@@ -99,6 +99,11 @@ export interface SynthExecutionInput {
   readonly budgetRequests?: number
   /** Default `stub`; `docker` runs sandbox trace modes (scriptRunId / `ctx.prove.*`) on the real worker image. */
   readonly verifier?: SynthVerifierKind
+  /**
+   * Read-only inspection of the run's `Store` after the run settles and before its data dir is torn down (callers
+   * extract secret-free structured diagnostics; never persist or return raw rows).
+   */
+  readonly onBeforeTeardown?: (storage: Store, runId: string) => void
 }
 
 export interface SynthExecutionResult {
@@ -340,6 +345,7 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
     await stopExecution(execution as never)
     execution = null
     const turns = transcriptTurns(storage, setup.runId)
+    input.onBeforeTeardown?.(storage, setup.runId)
     return {
       status: run.status,
       phase: run.phase,
@@ -373,7 +379,10 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
  * Structured-clone variant of `SynthExecutionInput` for `streamSynthExecutionBatch`: session base URLs (`baseUrlFor`)
  * resolved by the thread that owns the Synth-LLM server, so a batch can run on a `worker_threads` worker.
  */
-export interface SynthExecutionJob extends Omit<SynthExecutionInput, 'server'> {
+export interface SynthExecutionJob extends Omit<
+  SynthExecutionInput,
+  'server' | 'onBeforeTeardown'
+> {
   readonly baseUrls: Readonly<Record<string, string>>
 }
 
