@@ -23,6 +23,8 @@ import type {
   WireTapSite,
 } from '../src/server/boundary/browser/wire-tap.ts'
 import { traverseInteractive } from '../src/server/boundary/browser/scoped-browser-interactive.ts'
+import { BrowserLaunchUnavailableError } from '../src/server/boundary/browser/scoped-browser-launch-guards.ts'
+import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { BrowserWirePlaceholderVault } from '../src/server/boundary/browser/scoped-browser-wire-vault.ts'
 import { hydrateContextSession } from '../src/server/boundary/browser/scoped-browser-context-capture.ts'
 import type {
@@ -1011,7 +1013,7 @@ describe('SpaStateExplorer seeds and the stratified harvest', () => {
       {
         visitPages: async () => {
           calls += 1
-          throw new Error(
+          throw new BrowserLaunchUnavailableError(
             "browserType.launch: Executable doesn't exist at /ms-playwright/chromium_headless_shell-1200/chrome-headless-shell\n" +
               '╔════ Looks like Playwright was just installed ════╗',
           )
@@ -1030,6 +1032,64 @@ describe('SpaStateExplorer seeds and the stratified harvest', () => {
       /Playwright was just installed/,
       'first line only',
     )
+  })
+
+  test('fatal-launch detection is typed: an ENOENT errno fails fast, untyped launch-looking text does not', async () => {
+    const grant = {
+      origin: APP,
+      tier: 2,
+      maxRpsPerOrigin: 10,
+      canRead: (o: string) => o === APP,
+      audit: () => {},
+    } as Grant
+    const harvest = async (makeErr: () => Error) => {
+      let calls = 0
+      const result = await runAutorizeHarvest(
+        {
+          origin: APP,
+          runId: 'run-typed-launch',
+          grant,
+          signal: AbortSignal.timeout(5_000),
+          seedPaths: ['/dashboard', '/settings'],
+          personas: [{ persona: 'owner', stratum: 'primary' }],
+        },
+        {
+          visitPages: async () => {
+            calls += 1
+            throw makeErr()
+          },
+        },
+      )
+      return { calls, result }
+    }
+    const enoent = await harvest(() =>
+      Object.assign(new Error('spawn chrome failed'), { code: 'ENOENT' }),
+    )
+    assert.equal(enoent.calls, 1)
+    assert.equal(enoent.result.stoppedReason, 'browser_unavailable')
+    const untyped = await harvest(() => new Error("Executable doesn't exist: Failed to launch"))
+    assert.equal(untyped.calls, 3, 'message text alone never classifies a launch failure')
+    assert.equal(untyped.result.stoppedReason, 'exhausted')
+  })
+
+  test('the browser pool wraps launch failures in BrowserLaunchUnavailableError, preserving message, code, and cause', async () => {
+    const original = Object.assign(new Error('spawn headless_shell ENOENT'), { code: 'ENOENT' })
+    const pool = new ScopedBrowser({} as RequestBrokerType, {
+      launchBrowser: async () => {
+        throw original
+      },
+    })
+    const err = await (pool as unknown as { ensurePoolBrowser(): Promise<unknown> })
+      .ensurePoolBrowser()
+      .then(
+        () => assert.fail('launch should reject'),
+        (e: unknown) => e,
+      )
+    assert.ok(err instanceof BrowserLaunchUnavailableError)
+    assert.equal(err.message, original.message)
+    assert.equal(err.code, 'ENOENT')
+    assert.equal(err.cause, original)
+    assert.equal(BrowserLaunchUnavailableError.wrap(err), err, 'wrap is idempotent')
   })
 
   test('transient visit errors keep crawling but still record a redacted failure reason', async () => {

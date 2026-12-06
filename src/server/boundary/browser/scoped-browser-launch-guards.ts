@@ -188,12 +188,41 @@ export async function installWebSocketGuard(
   })
 }
 
+/**
+ * Typed marker for "the browser process itself could not start" (missing executable, sandbox refusal,
+ * spawn ENOENT, disconnect before pool init). Every later page visit would fail identically, so callers
+ * fail fast on `instanceof` instead of matching message text. Message, `code`, and `cause` are preserved.
+ */
+export class BrowserLaunchUnavailableError extends Error {
+  readonly code?: string
+  constructor(message: string, options?: { cause?: unknown; code?: string }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause })
+    this.name = 'BrowserLaunchUnavailableError'
+    if (options?.code !== undefined) this.code = options.code
+  }
+
+  /** Wrap any launch failure once; an existing `BrowserLaunchUnavailableError` passes through unchanged. */
+  static wrap(err: unknown): BrowserLaunchUnavailableError {
+    if (err instanceof BrowserLaunchUnavailableError) return err
+    const message = err instanceof Error ? err.message : String(err)
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    return new BrowserLaunchUnavailableError(message, {
+      cause: err,
+      ...(typeof code === 'string' ? { code } : {}),
+    })
+  }
+}
+
 export async function launchChromium(deps?: {
   launch?: ChromiumPlaywrightLauncher<PlaywrightBrowserLike>['launch']
   env?: NodeJS.ProcessEnv
 }): Promise<PlaywrightBrowserLike> {
   const launchOptions = buildChromiumLaunchOptions({ env: deps?.env })
-  return await launchPlaywrightChromium(launchOptions, deps?.launch)
+  try {
+    return await launchPlaywrightChromium(launchOptions, deps?.launch)
+  } catch (err) {
+    throw BrowserLaunchUnavailableError.wrap(err)
+  }
 }
 
 export const postMessageInstrumentationScript = `

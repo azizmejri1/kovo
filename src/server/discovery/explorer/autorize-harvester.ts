@@ -12,6 +12,7 @@
  * Captured wire frames and JS chunks are forwarded through structural callback ports; this module never imports
  * the engine layer. Counters are emitted as `autorize.harvest.*` names through `onCounter`.
  */
+import { BrowserLaunchUnavailableError } from '../../boundary/browser/scoped-browser-launch-guards.ts'
 import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
 import type { Grant } from '../../boundary/transport/broker.ts'
 import type {
@@ -118,13 +119,13 @@ export interface AutorizeHarvestResult {
 }
 
 const FAILURE_REASON_MAX_CHARS = 200
-const FATAL_BROWSER_LAUNCH_RE =
-  /Executable doesn't exist|Failed to launch|browserType\.launch|\bENOENT\b|chromium_headless_shell|chrome-headless-shell|sandbox (?:is )?unavailable|No usable sandbox/i
 
 /** True when a visit error means the browser itself cannot start, so every further page would fail identically. */
 function isFatalBrowserLaunchError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
-  return FATAL_BROWSER_LAUNCH_RE.test(message)
+  return (
+    err instanceof BrowserLaunchUnavailableError ||
+    (err as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+  )
 }
 
 /** First line of an error message with credential-shaped values redacted, capped at 200 chars. */
