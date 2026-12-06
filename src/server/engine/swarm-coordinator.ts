@@ -48,6 +48,7 @@ import {
   isProtocolUnitModule,
   type SwarmBlackboardSnapshot,
   type SwarmConfirmedFinding,
+  type SwarmExploitBlueprint,
   type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
 import {
@@ -71,6 +72,15 @@ import {
   type CodeAuditorSummary,
   type CodeAuditorTurnDriver,
 } from './code-auditor-worker.ts'
+import {
+  BlueprintUnitQueue,
+  blueprintVerificationOutcome,
+  renderAuditorWindDownNotice,
+  swarmWindDownTrigger,
+  type BlueprintQueueStats,
+  type SwarmRunProgress,
+  type SwarmWindDownState,
+} from './swarm-wind-down.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -127,6 +137,8 @@ export interface SwarmCoordinatorOptions {
   readonly signal?: AbortSignal
   /** B3: a worker unwinding on a run stop (budget / abort / deadline) halts the whole pool. */
   readonly isRunStop?: (err: unknown) => boolean
+  /** Run wall-clock / USD consumption: past `SWARM_WIND_DOWN_BUDGET_FRACTION` the swarm winds down (flush + verify). */
+  readonly runProgress?: () => SwarmRunProgress
   readonly onEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
 }
 
@@ -148,6 +160,10 @@ export interface SwarmRunResult {
   readonly blackboard: SwarmBlackboardSnapshot
   /** Streaming Code Auditor outcome (`null` when no white-box repo was attached). */
   readonly codeAuditor: CodeAuditorSummary | null
+  /** Soft wind-down entered before the run ended (`null` when the run never crossed the threshold). */
+  readonly windDown: SwarmWindDownState | null
+  /** Streamed blueprint verification accounting (launched / confirmed / refuted / still queued). */
+  readonly blueprintVerification: BlueprintQueueStats
 }
 
 const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
@@ -185,8 +201,11 @@ export class SwarmCoordinator {
   private readonly abort = new AbortController()
   private readonly host: SwarmWorkerHost
   private readonly units: SwarmWorkUnit[]
-  /** Streamed Code Auditor `bp/*` units (FIFO), claimed ahead of every planned unit. */
-  private readonly blueprintUnits: SwarmWorkUnit[] = []
+  /** Streamed Code Auditor `bp/*` units (signal-density ranked), claimed ahead of every planned unit. */
+  private readonly blueprintUnits = new BlueprintUnitQueue()
+  /** Latched soft wind-down (run wall-clock / USD share crossed the threshold). */
+  private windDown: SwarmWindDownState | null = null
+  private codeAuditorActive = false
   private codeAuditorSummary: CodeAuditorSummary | null = null
   private readonly pending: PendingWorker[] = []
   private readonly summaries: SwarmWorkerSummary[] = []
@@ -264,7 +283,7 @@ export class SwarmCoordinator {
       signal: this.abort.signal,
     }
     this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
-    this.blackboard.onBlueprintUnit(unit => this.queueBlueprintUnit(unit))
+    this.blackboard.onBlueprintUnit((unit, bp) => this.queueBlueprintUnit(unit, bp))
   }
 
   /**
@@ -356,20 +375,33 @@ export class SwarmCoordinator {
   }
 
   stop(): void {
+    if (!this.abort.signal.aborted) {
+      const drop = this.dropAccounting()
+      // Never a silent drop: every unit / pending worker a stop discards is accounted for (wind-down state included).
+      if (drop.unitsDropped + drop.pendingDropped > 0) this.event('swarm.units_dropped', drop)
+    }
     this.abort.abort()
     this.pending.length = 0
     this.units.length = 0
-    this.blueprintUnits.length = 0
+    this.blueprintUnits.clear()
     this.checkIdle()
   }
 
-  private externalAbort(): void {
-    if (!this.abort.signal.aborted) {
-      this.event('swarm.run_aborted', {
-        unitsDropped: this.units.length,
-        pendingDropped: this.pending.length,
-      })
+  /** Queue state a stop would discard: planned vs. unverified blueprint units, pending spawns, wind-down state. */
+  private dropAccounting() {
+    return {
+      unitsDropped: this.units.length + this.blueprintUnits.length,
+      plannedUnitsDropped: this.units.length,
+      blueprintUnitsDropped: this.blueprintUnits.length,
+      pendingDropped: this.pending.length,
+      windDown: this.windDown !== null,
+      windDownTrigger: this.windDown?.trigger ?? null,
+      blueprintVerification: this.blueprintUnits.stats(),
     }
+  }
+
+  private externalAbort(): void {
+    if (!this.abort.signal.aborted) this.event('swarm.run_aborted', this.dropAccounting())
     this.stop()
   }
 
@@ -405,7 +437,38 @@ export class SwarmCoordinator {
       peakConcurrency: this.peak,
       blackboard: this.blackboard.snapshot(),
       codeAuditor: this.codeAuditorSummary,
+      windDown: this.windDown,
+      blueprintVerification: this.blueprintUnits.stats(),
     }
+  }
+
+  /**
+   * Latch the soft wind-down once the run's wall-clock / USD share crosses the threshold: the Code Auditor flushes its
+   * pending blueprints and hands off, and queued blueprint units (signal-density ranked) keep winning every free slot.
+   */
+  private checkWindDown(): SwarmWindDownState | null {
+    if (this.windDown || !this.opts.runProgress || this.abort.signal.aborted) return this.windDown
+    let progress: SwarmRunProgress
+    try {
+      progress = this.opts.runProgress()
+    } catch (err) {
+      this.event('swarm.wind_down.progress_failed', { error: swarmErrorText(err) })
+      return null
+    }
+    const state = swarmWindDownTrigger(progress)
+    if (!state) return null
+    this.windDown = state
+    this.event('swarm.wind_down.entered', {
+      ...state,
+      turnsUsed: this.turnsUsed,
+      codeAuditorActive: this.codeAuditorActive,
+      plannedUnitsQueued: this.units.length,
+      blueprintUnitsQueued: this.blueprintUnits.length,
+      pendingWorkers: this.pending.length,
+      runningWorkers: this.running,
+      blueprintVerification: this.blueprintUnits.stats(),
+    })
+    return state
   }
 
   private spec(
@@ -449,7 +512,7 @@ export class SwarmCoordinator {
   }
 
   private nextUnit(): PendingWorker | null {
-    const take = (): SwarmWorkUnit | undefined => this.blueprintUnits.shift() ?? this.units.shift()
+    const take = (): SwarmWorkUnit | undefined => this.blueprintUnits.take() ?? this.units.shift()
     for (let unit = take(); unit; unit = take()) {
       if (this.isQuarantined(unit.origin)) {
         this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })
@@ -476,10 +539,10 @@ export class SwarmCoordinator {
     return null
   }
 
-  /** A streamed blueprint: queued ahead of planned units and pumped now (a free slot claims it immediately). */
-  private queueBlueprintUnit(unit: SwarmWorkUnit): void {
+  /** A streamed blueprint: ranked ahead of planned units and pumped now (a free slot claims it immediately). */
+  private queueBlueprintUnit(unit: SwarmWorkUnit, blueprint: SwarmExploitBlueprint): void {
     if (this.abort.signal.aborted) return
-    this.blueprintUnits.push(unit)
+    this.blueprintUnits.push(unit, blueprint)
     this.event('swarm.blueprint_unit.queued', {
       origin: unit.origin,
       module: unit.module,
@@ -499,6 +562,7 @@ export class SwarmCoordinator {
     }
     const workerId = `code_auditor-${++this.seq}`
     this.active += 1
+    this.codeAuditorActive = true
     this.event('swarm.code_auditor.started', { workerId })
     void runCodeAuditorLoop({
       workerId,
@@ -512,6 +576,10 @@ export class SwarmCoordinator {
         signal: this.abort.signal,
         turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
         isRunStop: err => this.isRunStop(err),
+        windDownNotice: () => {
+          const state = this.checkWindDown()
+          return state ? renderAuditorWindDownNotice(state) : null
+        },
         onEvent: (kind, detail) => this.event(kind, { ...detail }),
       },
       onTurn: record => this.recordTurn(record),
@@ -530,6 +598,7 @@ export class SwarmCoordinator {
       })
       .then(summary => {
         this.active -= 1
+        this.codeAuditorActive = false
         this.codeAuditorSummary = summary
         this.event('swarm.code_auditor.finished', { ...summary })
         if (summary.stopReason === 'terminated' && summary.terminationReason !== 'request_aborted')
@@ -595,8 +664,10 @@ export class SwarmCoordinator {
     if (!isScout) this.running -= 1
     this.summaries.push(summary)
     const key = item.spec.focus?.claimKey
-    if (key && item.claimOnLaunch)
+    if (key && item.claimOnLaunch) {
       this.blackboard.releaseClaim(key, item.spec.workerId, summary.stopReason)
+      this.blueprintUnits.recordOutcome(key, blueprintVerificationOutcome(summary))
+    }
     this.event('worker_finished', {
       workerId: summary.workerId,
       stopReason: summary.stopReason,
@@ -620,8 +691,7 @@ export class SwarmCoordinator {
         this.event('swarm.run_terminated', {
           workerId: summary.workerId,
           terminationReason: summary.terminationReason ?? null,
-          unitsDropped: this.units.length,
-          pendingDropped: this.pending.length,
+          ...this.dropAccounting(),
         })
       }
       this.stop()
@@ -636,8 +706,7 @@ export class SwarmCoordinator {
       consecutiveZeroActionStalls: this.zeroActionStalls,
       threshold: SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS,
       lastWorkerId: summary.workerId,
-      unitsDropped: this.units.length,
-      pendingDropped: this.pending.length,
+      ...this.dropAccounting(),
       workersFinished: this.summaries.length,
     })
     this.stop()
@@ -645,6 +714,7 @@ export class SwarmCoordinator {
 
   private recordTurn(record: Option7TurnRecord): void {
     this.turnsUsed += 1
+    this.checkWindDown()
     this.opts.transcript.recordTurn(record)
     this.event('swarm.durable_transcript.turns_written', {
       workerId: record.branchId,

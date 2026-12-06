@@ -66,6 +66,7 @@ import {
 } from './seed-surface.ts'
 import { SwarmBlackboard } from './swarm-blackboard.ts'
 import { runSwarm, SwarmCoordinator, type SwarmQuarantineView } from './swarm-coordinator.ts'
+import { projectSwarmRunMetrics } from './swarm-wind-down.ts'
 import {
   executeVerifyFinding,
   VERIFY_FINDING_PI_TOOL,
@@ -484,19 +485,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           authXRayRoutes: result.authXRaySummary?.totalRoutes ?? 0,
           authXRayAsymmetries: result.authXRaySummary?.asymmetryCount ?? 0,
           toolCounts: result.toolCounts,
-          swarm: {
-            workers: result.swarm.workers.length,
-            turnsUsed: result.swarm.turnsUsed,
-            durableTranscriptTurns: result.swarm.durableTranscriptTurns,
-            transcriptInvariantOk: result.swarm.transcriptInvariantOk,
-            siblingSweepsSpawned: result.swarm.siblingSweepsSpawned,
-            originsVisited: result.swarm.originsVisited,
-            originsQuarantined: result.swarm.originsQuarantined,
-            peakConcurrency: result.swarm.peakConcurrency,
-            codeAuditor: result.swarm.codeAuditor,
-            blueprintUnits: result.swarm.blackboard.blueprints,
-            blueprintsTruncated: result.swarm.blackboard.truncated.blueprints ?? 0,
-          },
+          swarm: projectSwarmRunMetrics(result.swarm),
           ...(result.matrixSweep ? {
             matrixSweep: {
               slotsPlanned: result.matrixSweep.slotsPlanned,

@@ -182,6 +182,9 @@ export type SwarmBlueprintEnqueueResult =
   | { readonly enqueued: false; readonly reason: 'duplicate' }
   | { readonly enqueued: false; readonly reason: 'ceiling'; readonly limit: number }
 
+/** Blueprint-unit listener: the queued unit plus the blueprint it came from (signal-density ranking input). */
+export type SwarmBlueprintListener = (unit: SwarmWorkUnit, blueprint: SwarmExploitBlueprint) => void
+
 /** Canonical dedupe key `(method, endpoint, vulnClass, sinkFile)` of a blueprint. */
 export const blueprintCanonicalKey = (
   b: Pick<SwarmExploitBlueprint, 'method' | 'endpoint' | 'vulnClass' | 'sinkFile'>,
@@ -480,7 +483,7 @@ export class SwarmBlackboard {
   private readonly visited = new Set<string>()
   private readonly truncated: Partial<Record<SwarmTruncationKind, number>> = {}
   private readonly blueprints = new Set<string>()
-  private readonly blueprintListeners = new Set<(unit: SwarmWorkUnit) => void>()
+  private readonly blueprintListeners = new Set<SwarmBlueprintListener>()
   private readonly listeners = new Set<(event: SwarmBlackboardEvent) => void>()
   private readonly findingListeners = new Set<(finding: SwarmConfirmedFinding) => void>()
   private listenerFailed = false
@@ -506,7 +509,7 @@ export class SwarmBlackboard {
   }
 
   /** Fires synchronously once per newly enqueued Exploit Blueprint unit (the coordinator queues it ahead of planned work). */
-  onBlueprintUnit(cb: (unit: SwarmWorkUnit) => void): () => void {
+  onBlueprintUnit(cb: SwarmBlueprintListener): () => void {
     this.blueprintListeners.add(cb)
     return () => this.blueprintListeners.delete(cb)
   }
@@ -530,7 +533,7 @@ export class SwarmBlackboard {
       brief: blueprintBrief(blueprint),
     }
     this.emit({ kind: 'blueprint_enqueued', unit, blueprint })
-    for (const cb of this.blueprintListeners) this.safely(() => cb(unit))
+    for (const cb of this.blueprintListeners) this.safely(() => cb(unit, blueprint))
     return { enqueued: true, unit }
   }
 

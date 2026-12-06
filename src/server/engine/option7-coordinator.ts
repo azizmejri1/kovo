@@ -51,6 +51,7 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
+import { resolveSwarmRunProgress } from './swarm-wind-down.ts'
 import {
   assertCodeAuditorToolSurface,
   codeAuditorToolNames,
@@ -442,6 +443,10 @@ class SwarmEngineSession implements Option7ToolContext {
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
         isRunStop: err => isRunStopError(this, err),
+        runProgress: () => resolveSwarmRunProgress({
+          nowMs: this.now(), runStartedAtMs: this.deps.runStartedAtMs, deadlineMs: this.deps.deadlineMs,
+          budgetUsd: this.deps.budgetUsd, spentUsd: this.deps.spentUsd?.(),
+        }),
         hunterPoolMin: poolMin,
         hunterPoolMax: poolMax,
         maxTotalTurns,
