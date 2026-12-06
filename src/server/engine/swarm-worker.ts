@@ -69,6 +69,10 @@ import {
   type SwarmObservation,
 } from './swarm-blackboard.ts'
 import { VERIFY_FINDING_PROMPT_RULE } from './tools/verify-finding.ts'
+import {
+  createUnverifiedAnomalyGuard,
+  type UnverifiedAnomalyGuard,
+} from './swarm-unverified-guard.ts'
 
 export type SwarmWorkerRole = 'scout' | 'hunter' | 'sibling_sweep'
 
@@ -343,6 +347,8 @@ interface LoopState {
   spawned: number
   confirmed: number
   completed: boolean
+  /** Verify-before-complete guard: rejects the first `complete()` that leaves an observed anomaly unverified. */
+  readonly guard: UnverifiedAnomalyGuard
   /** `SwarmContextBudget.toolResultBytes`: the host-served `repo_search` result budget. */
   readonly toolResultBytes: number
 }
@@ -417,9 +423,12 @@ function handleHostTool(
       }
       return ok({ recorded: host.blackboard.recordRecipe(recipe) })
     }
-    case 'complete':
+    case 'complete': {
+      const nudge = state.guard.checkComplete()
+      if (nudge !== null) return nudge
       state.completed = true
       return ok({ completed: true })
+    }
     default:
       return null
   }
@@ -441,6 +450,7 @@ async function executeAction(
     if (host.isRunStop?.(err)) throw err
     return fail('TOOL_FAILED', swarmErrorText(err))
   }
+  state.guard.observe(action, typeof outcome === 'string' ? outcome : outcome.result)
   if (typeof outcome === 'string') return outcome
   for (const id of outcome.attestedTenantIds ?? []) host.blackboard.attestTenant(id)
   for (const o of outcome.observations ?? []) host.blackboard.ingestObservation(o)
@@ -500,6 +510,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     spawned: 0,
     confirmed: 0,
     completed: false,
+    guard: createUnverifiedAnomalyGuard(host.knowledge.surface.rolePremises),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
@@ -623,16 +634,18 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
 /**
  * Host-known swarm priority signals (C17 work-unit ranking): white-box role premises + guard asymmetries (tier 0),
  * policy-bound Server Actions (tier 0), other Server Actions / tRPC mutations / GraphQL mutations (tier 1). Purely
- * structural over the frozen index; deterministic order. Signals re-rank existing modules only (never mint work).
+ * structural over the frozen index; deterministic order. `staticOp` signals (source-declared ops) mint a unit when no
+ * live module binds them; read-tier signals never render as focus leads.
  */
 export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[] {
-  const { policy_lead: lead, protocol_mutation: proto } = SWARM_UNIT_TIER
+  const { policy_lead: lead, protocol_mutation: proto, read } = SWARM_UNIT_TIER
   const out: SwarmModuleSignal[] = []
   for (const p of index.surface.rolePremises) {
     out.push({
       pathTemplate: p.operationKey,
       tier: lead,
       label: `${p.hostVerified ? 'host-verified role premise' : 'role-guard lead'} ${p.operationKey} requires ${p.requiredRoles.join('|')}`,
+      staticOp: true,
     })
   }
   for (const e of index.entries) {
@@ -655,23 +668,27 @@ export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[
       pathTemplate: `${a.page}#next-action:${a.actionId}`,
       tier: a.policyBound ? lead : proto,
       label: `server action ${a.exportName ?? a.actionId} on POST ${a.page} (Next-Action: ${a.actionId})${a.policyBound ? ' [role-guard lead]' : ''}`,
+      staticOp: true,
     })
   }
+  // Every static tRPC procedure / GraphQL op mints work when no live frame binds its router; queries rank as reads.
   for (const t of index.surface.trpcProcedures) {
-    if (t.kind !== 'mutation') continue
+    const mutation = t.kind === 'mutation'
     out.push({
-      origin: t.origin,
+      ...(t.origin ? { origin: t.origin } : {}),
       pathTemplate: t.path,
-      tier: proto,
-      label: `tRPC mutation ${t.procedure} -> ${t.method} ${t.path}`,
+      tier: mutation ? proto : read,
+      label: `tRPC ${mutation ? 'mutation' : t.kind} ${t.procedure} -> ${t.method} ${t.path}`,
+      staticOp: true,
     })
   }
   for (const op of index.surface.graphqlOperations) {
-    if (op.type !== 'Mutation') continue
+    const mutation = op.type === 'Mutation'
     out.push({
       pathTemplate: graphqlOpTemplate(op),
-      tier: proto,
-      label: `GraphQL mutation ${op.field} @ POST ${op.mount}`,
+      tier: mutation ? proto : read,
+      label: `GraphQL ${mutation ? 'mutation' : op.type.toLowerCase()} ${op.field} @ POST ${op.mount}`,
+      staticOp: true,
     })
   }
   return out
@@ -745,6 +762,7 @@ export function renderModuleFocusLeads(
   const rows = signals
     .filter(
       s =>
+        s.tier < SWARM_UNIT_TIER.read &&
         (s.origin === undefined || s.origin === focus.origin) &&
         moduleBinds(routeModuleOf(s.pathTemplate), focus.module),
     )

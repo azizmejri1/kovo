@@ -16,7 +16,8 @@ import {
 } from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import {
-  ASSISTANT_TURN_TEXT_MAX_CHARS, ASSISTANT_TURN_THINKING_MAX_CHARS, resolveV9GlobalTurnBudget, TOOL_ARGUMENTS_ERROR_MAX_CHARS,
+  ASSISTANT_TURN_TEXT_MAX_CHARS, ASSISTANT_TURN_THINKING_MAX_CHARS, resolveSwarmTurnWindow, resolveV9GlobalTurnBudget,
+  TOOL_ARGUMENTS_ERROR_MAX_CHARS,
 } from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
@@ -519,9 +520,18 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       })
     } catch { /* telemetry is additive */ }
   }
-  const turnWindowMs = deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now())
+  // Swarm-start turn window: pre-swarm wall clock never shrinks the turn ceiling (the deadline still stops each turn).
+  const turnWindow = resolveSwarmTurnWindow({ maxDurationMs: deps.maxDurationMs, deadlineMs: deps.deadlineMs, nowMs: Date.now() })
+  const turnWindowMs = turnWindow.windowMs
   const turnBudgetUsd = deps.budgetUsd ?? Number(deps.run.budgetUsd)
   const maxGlobalTurns = computeV9MaxGlobalTurns(turnWindowMs, turnBudgetUsd)
+  if (turnWindow.preSwarmShrinkAbsorbed) {
+    try {
+      deps.storage.event(deps.run.id, 'v9.turn_budget.swarm_window', `Option 7 v9 turn ceiling sized from the swarm window (${maxGlobalTurns} turns), not the ${turnWindow.remainingMs}ms left after pre-swarm stages.`, {
+        maxTurns: maxGlobalTurns, windowMs: turnWindowMs, remainingMs: turnWindow.remainingMs, source: turnWindow.source,
+      })
+    } catch { /* telemetry is additive */ }
+  }
   let logicalTurns = 0, turnCapReported = false
   // Structured truncation telemetry, emitted once: the host stop seam reads `terminationReason` to stop popping leads.
   const onTurnCap = (): readonly InvestigatorAction[] => {

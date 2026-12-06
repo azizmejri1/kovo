@@ -1,0 +1,160 @@
+/**
+ * Swarm work-unit planning primitives (split from `swarm-blackboard.ts`, which re-exports the tier table and signal
+ * type): structural unit tiers, per-origin planned modules, static-op minting, bounded protocol-family chunking, and
+ * signal re-ranking. `planSwarmWorkUnits` (blackboard) composes them.
+ */
+import {
+  chunkProtocolFamily,
+  isRouteTemplate,
+  protocolChunkBrief,
+  routeShapeOf,
+  staticModuleBrief,
+} from './swarm-route-shape.ts'
+
+/**
+ * Structural priority tier of a work unit (lower runs first):
+ *   0 `policy_lead`        — a white-box role-guard lead / guard asymmetry / host role premise binds into the module;
+ *   1 `protocol_mutation`  — Server Actions, tRPC mutations, GraphQL mutations;
+ *   2 `mutation`           — mutating REST routes;
+ *   3 `read`               — GET-only / static surface.
+ */
+export type SwarmUnitTier = 0 | 1 | 2 | 3
+export const SWARM_UNIT_TIER = Object.freeze({
+  policy_lead: 0,
+  protocol_mutation: 1,
+  mutation: 2,
+  read: 3,
+} as const satisfies Record<string, SwarmUnitTier>)
+
+/** Host-known priority signal for a module (derived from the AppKnowledgeIndex; never a model claim). */
+export interface SwarmModuleSignal {
+  /** Absent = applies to the module on every origin that has it. */
+  readonly origin?: string
+  /** Route template, `METHOD /path` route hint, or protocol op template (`/graphql#gql:mutation:x`). */
+  readonly pathTemplate: string
+  readonly tier: SwarmUnitTier
+  /** Compact host-known label (hunter focus kickoff); never a raw body. */
+  readonly label: string
+  /** Source-declared op (white-box): mints a unit when no live module binds it (`mintStaticOpModules`). */
+  readonly staticOp?: boolean
+}
+
+export interface PlannedModule {
+  readonly module: string
+  readonly order: number
+  tier: SwarmUnitTier
+  /** Routes + signals at a tier better than `read` (tie-break: denser high-signal modules first). */
+  weight: number
+  /** Protocol op names -> best tier (family modules; chunked past `SWARM_MAX_OPS_PER_PROTOCOL_UNIT`). */
+  readonly ops: Map<string, SwarmUnitTier>
+  /** Source-known ops that minted this module (no live wire frame bound it); 0 for a live module. */
+  minted: number
+  brief?: string
+}
+export type PlannedModules = Map<string, PlannedModule>
+
+export function noteModule(
+  mods: PlannedModules,
+  shape: ReturnType<typeof routeShapeOf>,
+  tier: SwarmUnitTier,
+  minted: boolean,
+): void {
+  let m = mods.get(shape.module)
+  if (!m) {
+    m = { module: shape.module, order: mods.size, tier, weight: 0, ops: new Map(), minted: 0 }
+    mods.set(shape.module, m)
+  }
+  m.tier = Math.min(m.tier, tier) as SwarmUnitTier
+  if (minted) m.minted += 1
+  else if (tier < SWARM_UNIT_TIER.read) m.weight += 1
+  if (shape.op !== undefined)
+    m.ops.set(shape.op, Math.min(m.ops.get(shape.op) ?? tier, tier) as SwarmUnitTier)
+}
+
+/** Module a signal binds to on one origin: exact module, else its nearest planned ancestor (`graphql` for `graphql/mutations`). */
+function signalTarget<T>(mods: ReadonlyMap<string, T>, module: string): T | undefined {
+  const exact = mods.get(module)
+  if (exact) return exact
+  const segs = module.split('/')
+  for (let n = segs.length - 1; n > 0; n -= 1) {
+    const hit = mods.get(segs.slice(0, n).join('/'))
+    if (hit) return hit
+  }
+  return undefined
+}
+
+/**
+ * Static-op work minting: a `staticOp` signal (white-box tRPC procedure, GraphQL op, paired Server Action, route-shaped
+ * role premise) whose module no live route binds mints a unit on its own in-scope origin, else on `origins[0]`, so a
+ * zero-wire-frame harvest still hands every source-declared router / module to a hunter.
+ */
+export function mintStaticOpModules(
+  perOrigin: ReadonlyMap<string, PlannedModules>,
+  mintOrigin: string | undefined,
+  signals: ReadonlyArray<SwarmModuleSignal>,
+): void {
+  const live = new Map(
+    [...perOrigin].map(([o, mods]) => [o, new Map([...mods.keys()].map(k => [k, k]))]),
+  )
+  for (const s of signals) {
+    const origin = s.origin ?? mintOrigin
+    const mods = origin !== undefined ? perOrigin.get(origin) : undefined
+    if (!s.staticOp || !mods || !isRouteTemplate(s.pathTemplate)) continue
+    const shape = routeShapeOf(s.pathTemplate)
+    if (signalTarget(live.get(origin!)!, shape.module) === undefined)
+      noteModule(mods, shape, s.tier, true)
+  }
+}
+
+/** Splits every protocol family module past `SWARM_MAX_OPS_PER_PROTOCOL_UNIT` ops into op-domain chunk modules. */
+export function chunkOversizedFamilies(
+  origin: string,
+  mods: PlannedModules,
+): Map<string, Map<string, string>> {
+  const chunkOf = new Map<string, Map<string, string>>()
+  for (const m of [...mods.values()]) {
+    const chunks = chunkProtocolFamily(m.module, [...m.ops.keys()])
+    if (chunks.length < 2) continue
+    mods.delete(m.module)
+    const route = new Map<string, string>()
+    chunks.forEach((c, k) => {
+      const tiers = c.ops.map(op => m.ops.get(op)!)
+      mods.set(c.module, {
+        module: c.module,
+        order: m.order + k / chunks.length,
+        tier: Math.min(...tiers) as SwarmUnitTier,
+        weight: tiers.filter(t => t < SWARM_UNIT_TIER.read).length,
+        ops: new Map(c.ops.map(op => [op, m.ops.get(op)!])),
+        minted: m.minted > 0 ? c.ops.length : 0,
+        brief: protocolChunkBrief(origin, c, k, chunks.length),
+      })
+      for (const op of c.ops) route.set(op, c.module)
+    })
+    chunkOf.set(m.module, route)
+  }
+  return chunkOf
+}
+
+/** Signal re-rank: chunked families bind by op; everything else by exact module or nearest planned ancestor. */
+export function applySignals(
+  perOrigin: ReadonlyMap<string, PlannedModules>,
+  chunked: ReadonlyMap<string, ReadonlyMap<string, ReadonlyMap<string, string>>>,
+  signals: ReadonlyArray<SwarmModuleSignal>,
+): void {
+  for (const s of signals) {
+    const shape = routeShapeOf(s.pathTemplate)
+    for (const [origin, mods] of perOrigin) {
+      if (s.origin !== undefined && s.origin !== origin) continue
+      const byOp = chunked.get(origin)?.get(shape.module)
+      const m = byOp ? mods.get(byOp.get(shape.op ?? '') ?? '') : signalTarget(mods, shape.module)
+      if (!m) continue
+      m.tier = Math.min(m.tier, s.tier) as SwarmUnitTier
+      if (s.tier < SWARM_UNIT_TIER.read) m.weight += 1
+    }
+  }
+}
+
+/** Host-authored brief of a planned module: chunk brief, else the static-mint brief, else none (generic hunt brief). */
+export const plannedModuleBrief = (origin: string, m: PlannedModule): string | undefined =>
+  m.brief ??
+  (m.minted > 0 ? staticModuleBrief(origin, m.module, m.minted, [...m.ops.keys()]) : undefined)

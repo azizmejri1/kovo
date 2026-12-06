@@ -44,6 +44,7 @@ import {
   resolvePrepassRequestCeilingWith,
   resolveRunWallClockBudgetWith,
   resolveRunWorkerConcurrencyWith,
+  resolveSwarmTurnWindowWith,
   resolveV9GlobalTurnBudgetWith,
   resolveVerifyScriptSubmissionCapWith,
   withPrepassRequestCeilingWith,
@@ -54,10 +55,12 @@ import type {
   ResolvedPrepassRequestCeiling,
   ResolvedRunWallClockBudget,
   ResolvedRunWorkerConcurrency,
+  ResolvedSwarmTurnWindow,
   ResolvedV9GlobalTurnBudget,
   ResolvedVerifyScriptSubmissionCap,
   RunWallClockBudgetInput,
   RunWorkerConcurrencyInput,
+  SwarmTurnWindowInput,
   V9GlobalTurnBudgetInput,
   VerifyScriptSubmissionCapInput,
   WorkloadBudgetTables,
@@ -85,6 +88,7 @@ export type {
   ResolvedPrepassRequestCeiling,
   ResolvedRunWallClockBudget,
   ResolvedRunWorkerConcurrency,
+  ResolvedSwarmTurnWindow,
   ResolvedV9GlobalTurnBudget,
   ResolvedVerifyScriptSubmissionCap,
   RunWallClockBudgetInput,
@@ -433,6 +437,15 @@ export const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 export const SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX = 24
 
 /**
+ * Swarm work-unit sharding: a multiplexed protocol family module (GraphQL family, tRPC router, one page's Server
+ * Actions) with more operations than this splits into op-domain chunk units, and post-param resource sharding keeps
+ * at most `SWARM_MAX_RESOURCE_SHARD_DEPTH` child-resource families past the mount. Never silent: every op lands in
+ * exactly one chunk (the chunk count scales with the op count).
+ */
+export const SWARM_MAX_OPS_PER_PROTOCOL_UNIT = 16
+export const SWARM_MAX_RESOURCE_SHARD_DEPTH = 2
+
+/**
  * C17 exact kernel rejection feedback: ceiling (chars) on the engine-redacted terminal `responsePreview` returned with
  * a `verify_chain` rejection. Never silent: a longer body reports the dropped tail as `responsePreviewTruncatedChars`.
  */
@@ -741,6 +754,11 @@ export function resolveRunWorkerConcurrency(input: RunWorkerConcurrencyInput = {
 /** v9 global turn ceiling from the run window and optional USD budget (`resolveV9GlobalTurnBudgetWith`). */
 export function resolveV9GlobalTurnBudget(input: V9GlobalTurnBudgetInput = {}): ResolvedV9GlobalTurnBudget {
   return resolveV9GlobalTurnBudgetWith(WORKLOAD_TABLES, input)
+}
+
+/** Swarm-start turn window: pre-swarm wall clock never crushes the global turn ceiling (`resolveSwarmTurnWindowWith`). */
+export function resolveSwarmTurnWindow(input: SwarmTurnWindowInput): ResolvedSwarmTurnWindow {
+  return resolveSwarmTurnWindowWith(WORKLOAD_TABLES, input)
 }
 
 /** Per-run verify-script submission cap (`resolveVerifyScriptSubmissionCapWith`). */
