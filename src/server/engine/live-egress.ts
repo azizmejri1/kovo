@@ -2,7 +2,6 @@
  * C17 Live Broker Egress — HTTP, synchronized race burst, WebSocket transport adapters,
  * verbatim `hostExchangeId` + `arm` recording, and `HostFactLog` mirroring (split from `live-adapters.ts`).
  */
-import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import {
   assertNoCrossTenantSelfGrant,
   CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT,
@@ -127,16 +126,6 @@ function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>
   for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v))
   return `${u.pathname}${u.search}`
 }
-const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean =>
-  Boolean(
-    p &&
-    (p.authKind === 'cookie' ||
-      p.authKind === 'login' ||
-      p.headerName?.trim().toLowerCase() === 'cookie' ||
-      p.session?.headerType === 'cookie' ||
-      p.session?.headerName?.trim().toLowerCase() === 'cookie' ||
-      (p.session?.bundle?.cookies?.length ?? 0) > 0),
-  )
 const hasHeaderCI = (h: Readonly<Record<string, string>>, targetLower: string): boolean =>
   Object.keys(h).some(k => k.toLowerCase() === targetLower)
 
@@ -213,7 +202,9 @@ export function toBrokerRequest(
       headers,
       ...(req.body !== undefined ? { body: req.body } : {}),
       ...(usePersona && req.principalId ? { persona: req.principalId } : {}),
-      ...(isAuthMutation && !omitCsrf && isCookieAuthPersona(persona) ? { csrfBind: true } : {}),
+      // Every authenticated mutation binds CSRF: a header-credential persona's jar can still hold a passive server
+      // session (`sessionid` + `csrftoken` Set-Cookie) that the framework CSRF-checks once it rides the request.
+      ...(isAuthMutation && !omitCsrf ? { csrfBind: true } : {}),
       ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}),
       ...(typeof req.followRedirects === 'boolean' ? { followRedirects: req.followRedirects } : {}),
       runId: e.run.id,

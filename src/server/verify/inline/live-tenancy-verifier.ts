@@ -327,7 +327,7 @@ function findVictimSeedExchange(
   const search = (matchActor: (ex: TenancyCanaryExchange) => boolean): TenancyCanaryExchange | undefined => {
     const okBefore = (ex: TenancyCanaryExchange) => matchActor(ex) && (ex.seq ?? 0) < probeSeq && isBindableCreateResponse(ex.status, ex.responseHeaders)
     return allExchanges.find(ex => okBefore(ex) && exchangeTextHas(ex, marker, 'req'))
-      ?? (ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === ownerExchangeId && matchActor(ex) && (ex.seq ?? 0) < probeSeq && exchangeTextHas(ex, marker, 'any')) : undefined)
+      ?? allExchanges.find(ex => ex.exchangeId === (ownerExchangeId || null) && okBefore(ex) && exchangeTextHas(ex, marker, 'any'))
       ?? allExchanges.find(ex => okBefore(ex) && exchangeTextHas(ex, marker, 'res'))
   }
   return search(byPersona) ?? (ownerPersona ? search(byTenant) : undefined)
