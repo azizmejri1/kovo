@@ -169,7 +169,9 @@ export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestG
     const ev = vacuous?.verdicts?.get(name), proven = ev?.verdict === 'proven_enforced' && ev.admin
     if (isOptOutGuard(name) || (vacuous?.verdicts && !proven)) continue // C6-P1: with body evidence, an unproven body never restricts
     const permNamed = isPermissionNamedGuard(name)
-    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !permNamed)) { restricts = adminDefault = true; continue }
+    // A proven body certifies a bare guard class; a generic policy FACTORY (`AccessPolicyGuard(policy)`) restricts only as its
+    // policy argument does (`extractNestPermissionFlagHits`), never by its proven body or a CONST_CASE argument alone.
+    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !permNamed && m[2] === undefined)) { restricts = adminDefault = true; continue }
     if (!permNamed) continue
     restricts = true
     if (m[2] === undefined) refs.push(name)
@@ -339,15 +341,16 @@ function closeBraceAt(text: string, open: number): number {
  * as block-bodied factories (`collectGuardBodyVerdicts`), so a factory is never "unresolved" merely for its arrow shape.
  */
 export function collectMixinFactoryVerdicts(files: Iterable<{ readonly text: string }>): Map<string, GuardBodyEvidence> {
-  const shims: Array<{ readonly text: string }> = [], names = new Set<string>()
-  for (const f of files) {
+  const shims: Array<{ readonly text: string }> = [], names = new Set<string>(), all = [...files]
+  for (const f of all) {
     if (!f.text.includes('mixin') || !f.text.includes('canActivate')) continue
     for (const m of f.text.matchAll(CONCISE_MIXIN_FACTORY_RE)) {
       const open = m.index + m[0].length - 1, close = closeBraceAt(f.text, open)
       if (close > open) { shims.push({ text: `const ${m[1]} = () => {\n${m[2]}${f.text.slice(open, close + 1)}\n}` }); names.add(m[1]!) }
     }
   }
-  return new Map(shims.length ? [...collectGuardBodyVerdicts(shims)].filter(([n]) => names.has(n)) : []) // factory names only
+  // Factory names only; a delegating `canActivate` resolves its 1-hop callee across the whole source index.
+  return new Map(shims.length ? [...collectGuardBodyVerdicts(shims, all)].filter(([n]) => names.has(n)) : [])
 }
 /** `index` plus mixin-factory verdicts; a name resolved both ways keeps a verdict only when both agree (ambiguity never certifies). */
 export function withMixinFactoryVerdicts(index: GuardVerdictIndex, mixins: ReadonlyMap<string, GuardBodyEvidence>): GuardVerdictIndex {

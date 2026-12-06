@@ -81,6 +81,8 @@ export interface SiblingAttestationOptions {
   readonly operationKey?: string
   /** Prebuilt source index (skips the bounded repo walk). */
   readonly index?: RepoSourceIndex
+  /** Prebuilt (memoized) policy model of the repo: skips extraction entirely (wins over `index`). */
+  readonly model?: PolicyModel
 }
 
 const no = (reason: SiblingAttestationRejectReason): SiblingRoleAttestation => ({
@@ -98,6 +100,22 @@ const trpcPath = (s: string): string | undefined => {
 const sameTrpcProcedure = (hint: string | undefined, ref: string): boolean => {
   const h = hint ? trpcPath(hint) : undefined
   return h !== undefined && h === trpcPath(ref)
+}
+/**
+ * Bare symbol a cited ref names: `WorkspaceResolver.deleteWorkspace` -> `deleteWorkspace`, `src/a/b.ts:deleteWorkspace` ->
+ * `deleteWorkspace`, `POST /metadata#gql:mutation:deleteWorkspace` -> `deleteWorkspace`; any other ref is returned trimmed
+ * (a route `POST /x`, a tRPC path, or a lowercase `router.proc` key is never reduced to its last segment).
+ */
+function refSymbol(ref: string): string {
+  const r = ref.trim()
+  const gql = /#gql:(?:query|mutation|subscription):([\w$]+)$/.exec(r)
+  if (gql) return gql[1]!
+  if (/\s/.test(r) || r.startsWith('/')) return r
+  return (
+    (
+      /^[A-Z][\w$]*\.([A-Za-z_$][\w$]*)$/.exec(r) ?? /^[\w$./-]+\.\w+:([A-Za-z_$][\w$]*)$/.exec(r)
+    )?.[1] ?? r
+  )
 }
 const rankOf = (role: string | undefined): number =>
   role === undefined ? ROLE_RANK.length : ROLE_RANK.indexOf(role)
@@ -308,9 +326,13 @@ export function attestSiblingRolePremise(
   siblingRef: string,
   opts: SiblingAttestationOptions = {},
 ): SiblingRoleAttestation {
-  const model = extractPolicyModel({ repoRoot, ...(opts.index ? { index: opts.index } : {}) })
+  const model =
+    opts.model ?? extractPolicyModel({ repoRoot, ...(opts.index ? { index: opts.index } : {}) })
   const is = (ref: string, sym: string, hint?: string): boolean =>
     sym.toLowerCase() === ref.trim().toLowerCase() ||
+    // A qualified (`Resolver.op`, `file.ts:op`) or opId-cited (`#gql:mutation:op`) ref names its bare symbol.
+    ((hint === undefined || !ref.includes('#gql:')) &&
+      sym.toLowerCase() === refSymbol(ref).toLowerCase()) ||
     hint === ref.trim() ||
     sameTrpcProcedure(hint, ref) ||
     // A GraphQL op binds on its opId whatever transport mount it was cited on (`/metadata#gql:..` vs `/graphql#gql:..`).
@@ -322,15 +344,18 @@ export function attestSiblingRolePremise(
   const levelLead = model.guardLevelLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
   const handlerFile = lead?.file ?? handlerRules[0]?.file ?? levelLead?.file
   if (!handlerFile) return no('handler_not_found')
-  const siblingRules = model.rules.filter(r => is(siblingRef, r.enclosingSymbol, r.routeHint))
-  if (siblingRules.length === 0) {
-    const handlerKey =
-      opts.operationKey ?? lead?.routeHint ?? levelLead?.routeHint ?? handlerRef.trim()
-    return (
-      gqlSiblingAttestation(model, canonicalRoleOperationKey(handlerKey), siblingRef) ??
-      no('sibling_not_found')
-    )
-  }
+  const ruleSiblings = model.rules.filter(r => is(siblingRef, r.enclosingSymbol, r.routeHint))
+  const handlerKey = canonicalRoleOperationKey(
+    opts.operationKey ?? lead?.routeHint ?? levelLead?.routeHint ?? handlerRef.trim(),
+  )
+  // REST declarative-policy siblings (`@UseGuards(AccessPolicyGuard(ADMIN_POLICY))` controller methods) carry no role RULE,
+  // only their own schema annotation premise: a cited one stands in as the sibling guard (never for a GraphQL / read handler).
+  const siblingRules =
+    ruleSiblings.length > 0 || handlerKey.includes('#gql:') || READ_KEY_RE.test(handlerKey)
+      ? ruleSiblings
+      : schemaPremiseSiblings(model, siblingRef, is)
+  if (siblingRules.length === 0)
+    return gqlSiblingAttestation(model, handlerKey, siblingRef) ?? no('sibling_not_found')
   const siblingRoles = rankRoles(privRoles(siblingRules.map(r => r.role)))
   if (siblingRoles.length === 0) return no('sibling_not_privileged')
   // Least-privileged role the sibling accepts: the actor must sit below it (conservative 0-FP direction).
@@ -403,7 +428,9 @@ function gqlSiblingAttestation(
   const g = gqlResolverSiblings(model, key)
   const ref = siblingRef.trim()
   const sib = g?.siblings.find(
-    s => s.opId.toLowerCase() === ref.toLowerCase() || sameOperation(ref, s.premise.operationHint),
+    s =>
+      s.opId.toLowerCase() === refSymbol(ref).toLowerCase() ||
+      sameOperation(ref, s.premise.operationHint),
   )
   const premise = g && sib && gqlTargetGuard(g, key)
   if (!g || !sib || !premise) return undefined
@@ -416,4 +443,39 @@ function gqlSiblingAttestation(
     premise,
     file: g.lead.file,
   }
+}
+
+/** Sibling-guard view of a privileged non-GraphQL `schema_role_annotation` premise (the shape `attestSiblingRolePremise` reads). */
+interface PremiseSibling {
+  readonly file: string
+  readonly line: number
+  readonly enclosingSymbol: string
+  readonly role: string
+  readonly guardKind: string
+  readonly routeHint?: string
+}
+/**
+ * Cited REST siblings guarded by their own declarative access policy: privileged `schema_role_annotation` premises on a
+ * non-GraphQL, non-read operation, matched by the cited symbol (the premise resource is its method name) or route.
+ */
+function schemaPremiseSiblings(
+  model: Pick<PolicyModel, 'rolePremises'>,
+  siblingRef: string,
+  is: (ref: string, sym: string, hint?: string) => boolean,
+): PremiseSibling[] {
+  return model.rolePremises.flatMap(p => {
+    const role = floorOf(p.requiredRoles)
+    if (p.kind !== 'schema_role_annotation' || !role || p.operationHint.includes('#gql:')) return []
+    if (READ_KEY_RE.test(p.operationHint) || !is(siblingRef, p.resource, p.operationHint)) return []
+    return [
+      {
+        file: p.file,
+        line: p.line,
+        enclosingSymbol: p.resource,
+        role,
+        guardKind: 'schema_role_annotation',
+        routeHint: p.operationHint,
+      },
+    ]
+  })
 }

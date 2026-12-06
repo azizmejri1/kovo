@@ -20,6 +20,7 @@ import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.t
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
 import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
+import type { GuardVerdictIndex } from './guard-body-liveness.ts'
 import { extractNestPermissionFlagHits } from './policy-nest-permission-flags.ts'
 
 // ---- operation keys (one formatter per multiplexed transport) ------------------------------------------------------
@@ -503,6 +504,7 @@ const SPEC_TEXT_RE = /^\s*\{?\s*["']?(?:openapi|swagger)["']?\s*:/m
 export function extractSchemaRolePremises(
   files: readonly SchemaFile[],
   tools: SchemaRoleTools,
+  guardIndex?: GuardVerdictIndex,
 ): SchemaRolePremise[] {
   const out: SchemaRolePremise[] = []
   for (const f of files) {
@@ -523,7 +525,7 @@ export function extractSchemaRolePremises(
         out.push(...openApiPremises(doc, f.rel, f.text, tools))
     }
   }
-  out.push(...nestPermissionFlagPremises(files, tools))
+  out.push(...nestPermissionFlagPremises(files, tools, guardIndex))
   const seen = new Set<string>()
   return out.filter(
     p =>
@@ -573,15 +575,16 @@ function isGovernanceFlag(flag: string): boolean {
 /**
  * NestJS resolver / controller methods behind a static `requiredPermissionFlags` access policy (role injected via tools). The policy
  * requires ALL its flags, so it binds admin when at least one flag is a governance flag; a list of capability flags only
- * (`[PermissionFlagType.AI]`) binds nothing (0-FP: user-tier feature flags never imply admin).
+ * (`[PermissionFlagType.AI]`) binds nothing (0-FP: user-tier feature flags never imply admin). `guardIndex` drops vacuous guards.
  */
 function nestPermissionFlagPremises(
   files: readonly SchemaFile[],
   t: SchemaRoleTools,
+  guardIndex?: GuardVerdictIndex,
 ): SchemaRolePremise[] {
   const role = t.privRoles(t.rolesInArgs('ADMIN'))[0]
   if (!role) return []
-  return extractNestPermissionFlagHits(files).flatMap(({ rel, hits }) =>
+  return extractNestPermissionFlagHits(files, guardIndex).flatMap(({ rel, hits }) =>
     hits.flatMap(h => {
       const governance = h.flags.filter(isGovernanceFlag)
       if (!governance.length) return []

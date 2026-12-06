@@ -51,7 +51,10 @@ export interface VerifyFindingPremiseDeps {
 }
 
 const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
-/** Explicit RBAC oracles whose failed sibling citation falls back to the operation's own verified premise (never `idor`). */
+/**
+ * RBAC oracles whose failed sibling citation falls back to the operation's own verified premise; an omitted oracle is an RBAC
+ * verdict too (as for omitted refs), while an explicit non-RBAC oracle (`idor`, `tenancy_canary`) never falls back.
+ */
 const RBAC_FALLBACK_ORACLES: ReadonlySet<string> = new Set([RBAC_ORACLE, 'bfla'])
 /** Read operations never take the cited-ref fallback (a privileged premise binds mutations / privileged ops only). */
 const READ_OPERATION_RE = /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i
@@ -158,7 +161,10 @@ export function resolveHostRolePremises(
   }
   if (!handlerRef || !siblingRef)
     return oracle === undefined || oracle === RBAC_ORACLE ? autoResolve() : { premises: base }
-  const res = attestSiblingRolePremise(deps.repoRoot, handlerRef, siblingRef, { operationKey })
+  const res = attestSiblingRolePremise(deps.repoRoot, handlerRef, siblingRef, {
+    operationKey,
+    model: policyModelFor(repoRoot, deps.runtimeServerActions), // memoized: no per-verdict repo re-walk
+  })
   // C21: an attested same-file / router-directory admin sibling guard binds per round as a `tenant_resource_admin`
   // lattice premise (the kernel re-validates rank, non-self subject and router prefix on every replayed probe).
   const p = res.attested ? res.premise : null
@@ -183,7 +189,7 @@ export function resolveHostRolePremises(
     base.push({ ...res.premise, operationKey } as IntraTenantRolePremise)
   else if (
     !routerSiblingGuard &&
-    RBAC_FALLBACK_ORACLES.has(oracle ?? '') &&
+    (oracle === undefined || RBAC_FALLBACK_ORACLES.has(oracle)) &&
     !READ_OPERATION_RE.test(operationKey)
   )
     return autoResolve() // cited refs bound nothing: the operation's own verified premise (kernel re-validates it)
