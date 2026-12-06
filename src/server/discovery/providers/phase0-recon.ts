@@ -59,6 +59,7 @@ import {
 import { phase0OriginApiDependencies, phase0OriginStatefulProbes } from './phase0/stages/origin-stateful.ts'
 import {
   phase0OriginClose, phase0OriginCrawl, phase0OriginSiblingSurface, phase0ReserveBrowserSlice, type Phase0CrawlStreamFields,
+  untilCrawlAborted,
 } from './phase0/stages/origin-surface.ts'
 import { phase0BuildResult, phase0FinalizeRun, phase0PersistRuntimeCatalogs, phase0StaticOnlyResult } from './phase0/stages/run-finalize.ts'
 import { phase0DefineCatalogMergers, phase0PrepareRun, phase0PrepareRunTelemetry } from './phase0/stages/run-prepare.ts'
@@ -949,10 +950,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams & Phase0Craw
         } else {
           visit = await browser.visitPage(visitRequest, grant, signal)
         }
-        if (!visit) {
-          stoppedReason = 'browser_unavailable'
-          break
-        }
+        if (!visit) { stoppedReason = 'browser_unavailable'; break }
       } catch (err) {
         if (err instanceof BrokerCircuitOpen && err.scope !== 'route') {
           stoppedReason = 'circuit_open'
@@ -1045,8 +1043,8 @@ export async function crawlStateGraph(params: CrawlStateGraphParams & Phase0Craw
       }
       // Also parse raw domSnippet forms in case hidden inputs weren't captured
       if (visit.domSnippet && /<form\b/i.test(visit.domSnippet)) {
-        const parsedHtml = await safeExtractHtmlInWorker(visit.domSnippet, normalizedOrigin, signal)
-        for (const f of parsedHtml.forms) {
+        const parsedHtml = await untilCrawlAborted(safeExtractHtmlInWorker(visit.domSnippet, normalizedOrigin, signal), signal)
+        for (const f of parsedHtml?.forms ?? []) {
           recordFormAndParams(f.action, f.method, f.inputs, who)
         }
       }
@@ -1070,7 +1068,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams & Phase0Craw
           if (!parsedXhrDocuments.has(docKey) &&
               (/json|yaml/i.test(req.mediaType ?? '') || /^\s*[{[]/.test(bodyPreview.slice(0, 64)))) {
             parsedXhrDocuments.add(docKey)
-            const doc = await safeParseJsonOrYamlInWorker(bodyPreview, signal)
+            const doc = await untilCrawlAborted(safeParseJsonOrYamlInWorker(bodyPreview, signal), signal)
             if (doc && typeof doc === 'object') {
               const expanded = parseRouteMapDoc(
                 bodyPreview, normalizedOrigin, storage, runId, scopeRevision, crawlDynamicPaths, crawlDynamicParams,

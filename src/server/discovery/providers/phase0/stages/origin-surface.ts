@@ -31,6 +31,23 @@ export interface Phase0CrawlStreamFields {
   ) => void
 }
 
+/**
+ * Await a crawl-bounded untrusted worker parse. When the crawl signal (run abort or browser wall clock) fired mid-parse,
+ * resolve `null` so the crawl stops cleanly and still returns every page it already harvested; any other failure,
+ * including an unregistered compute pool, still propagates.
+ */
+export async function untilCrawlAborted<T>(
+  parse: Promise<T>,
+  signal: AbortSignal,
+): Promise<T | null> {
+  try {
+    return await parse
+  } catch (err) {
+    if (signal.aborted) return null
+    throw err
+  }
+}
+
 /** Share of the per-origin request cap reserved for the browser crawl on HTML origins with a browser. */
 const BROWSER_HARVEST_SLICE_RATIO = 0.35
 const browserSliceByOrigin = new WeakMap<Phase0OriginCtx, number>()
@@ -605,8 +622,20 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
             )
           }
         }, signal)
-      } catch {
+      } catch (err) {
         if (signal.aborted) run.stoppedReason = 'aborted'
+        else {
+          // Secret-free: the error class only (never its message, target URLs, or stack).
+          storage.event(
+            runId,
+            'phase0.browser_harvest_failed',
+            `Browser harvest failed on ${origin}.`,
+            {
+              origin,
+              errorName: err instanceof Error ? err.name : typeof err,
+            },
+          )
+        }
       }
     }
   }
