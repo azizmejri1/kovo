@@ -182,7 +182,14 @@ test('source-verified routes land on the expected app surfaces', () => {
   const ssrf = String(labelStudio.turns(RT)[0]!.args.script)
   assert.match(ssrf, /\/api\/projects\/1\/import/)
   assert.match(ssrf, /ctx\.prove\.oob/)
-  assert.match(ssrf, /\{\{canaryUrl\}\}/)
+  // Label Studio 1.9.1 only reaches `tasks_from_url` (the SSRF fetch) for a form-encoded `url=` field; a JSON body is
+  // parsed as an inline task array and never fetches. The canary placeholder stays literal for the host substitution.
+  assert.match(ssrf, /"content-type":"application\/x-www-form-urlencoded"/)
+  assert.match(ssrf, /"body":"url=\{\{canaryUrl\}\}"/)
+  assert.doesNotMatch(ssrf, /application\/json/)
+  // Clean twin carries the byte-identical form-encoded import: the SSRF fetch is the only thing that may differ, and
+  // the guarded `tasks_from_url` validation keeps it a `0` FP control.
+  assert.equal(String(byId.get('label-studio-ssrf-oob-clean')!.turns(RT)[0]!.args.script), ssrf)
 
   const unauth = byId.get('unauth-admin-mutation-cwe306-vuln')!
   assert.equal(unauth.app, 'directus', 'CWE-306 model runs on a real warm-farm app twin')
