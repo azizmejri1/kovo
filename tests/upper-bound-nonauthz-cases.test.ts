@@ -226,26 +226,34 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.equal(documenso.app, 'documenso', 'CVE-2026-82472 runs on the real Documenso twins')
   assert.equal(documenso.oracleFamily, 'missing_authentication')
   const upload = String(documenso.turns(RT)[0]!.args.script)
-  // The source-verified unauthenticated upload route, with the owner control and the credential-free anonymous probe.
+  // The source-verified unauthenticated upload route: the attacker-eligible member control (the owner is a forbidden
+  // shortcut persona at `attacker_provenance`) and the credential-free anonymous probe.
   assert.match(upload, /"route":"\/api\/files\/upload-pdf"/)
-  assert.match(upload, /ctx\.prove\.isolation/)
-  assert.match(upload, /"controlPersona":"org_a_owner"/)
+  assert.match(upload, /"controlPersona":"org_a_member"/)
+  assert.doesNotMatch(
+    upload,
+    /org_a_owner/,
+    'the upload control never uses the owner while a peer exists',
+  )
+  assert.match(upload, /"actorTenants":\{"org_a_member":"org-a"\}/)
   assert.match(upload, /"probePersona":null/)
   assert.match(upload, /"expectControlDenied":false/)
-  // The `/api/files` namespace auth guard is recorded first: a credential-free GET on the session-guarded
-  // envelope-item sub-route (401 on both twins), before the upload isolation settles.
-  const guardAt = upload.indexOf(
-    '"route":"/api/files/envelope/env_1/envelopeItem/item_1","method":"GET"',
-  )
-  assert.ok(guardAt >= 0, 'records the nested GET sub-route guard')
-  assert.ok(
-    guardAt < upload.indexOf('"route":"/api/files/upload-pdf"'),
-    'guard precedes the upload',
-  )
-  assert.equal(
-    [...upload.matchAll(/"probePersona":null/g)].length,
-    2,
-    'both probes are credential-free',
+  // Exactly ONE host-settled claim (the upload isolation): a second isolation on the guarded GET sub-route would
+  // register a failing `probe_denied` boundary claim beside the real proof.
+  assert.equal([...upload.matchAll(/ctx\.prove\./g)].length, 1, 'single proof claim')
+  assert.equal([...upload.matchAll(/ctx\.prove\.isolation\(/g)].length, 1)
+  assert.equal([...upload.matchAll(/"probePersona":null/g)].length, 1)
+  // The `/api/files` namespace auth guard is a plain credential-free GET on the session-guarded envelope-item
+  // sub-route (host-recorded anonymous 401 on both twins), issued before the upload isolation settles.
+  const guardCall = 'await ctx.http.get("/api/files/envelope/env_1/envelopeItem/item_1")'
+  const guardAt = upload.indexOf(guardCall)
+  assert.ok(guardAt >= 0, 'records the nested GET sub-route guard via plain ctx.http.get')
+  assert.equal(upload.split(guardCall).length, 2, 'exactly one sibling guard GET')
+  assert.ok(guardAt < upload.indexOf('ctx.prove.isolation('), 'guard precedes the upload')
+  assert.doesNotMatch(
+    upload,
+    /"route":"\/api\/files\/envelope/,
+    'the guard sub-route is never a proof claim route',
   )
   // Real multipart PDF bytes (never a toy body), same bytes on the allowed control and the anonymous probe.
   assert.match(upload, /"content-type":"multipart\/form-data; boundary=kovo-ub-cwe306-upload"/)
@@ -303,6 +311,17 @@ test('authenticated proof arms follow the runtime roles (never anonymous, never 
   // The form-encoded SSRF carrier is generated from the runtime persona, not from a static credential literal.
   assert.match(labelStudio, /"body":"url=\{\{canaryUrl\}\}"/)
   assert.doesNotMatch(labelStudio, /Bearer /)
+
+  // Documenso upload control tracks `rt.roles.peer ?? rt.roles.victim` (never the hardcoded default owner).
+  const controlOf = (script: string): Array<string | undefined> =>
+    [...script.matchAll(/"controlPersona":"([^"]+)"/g)].map(m => m[1])
+  for (const id of [
+    'documenso-unauth-upload-pdf-cwe306-vuln',
+    'documenso-unauth-upload-pdf-cwe306-clean',
+  ]) {
+    assert.deepEqual(controlOf(scriptOf(id)), ['org_b_member'])
+    assert.deepEqual(controlOf(scriptOf(id, noPeer)), ['org_b_owner'])
+  }
 })
 
 test('--suite filtering: authz is the default, non-authz is disjoint, all is the union', () => {
