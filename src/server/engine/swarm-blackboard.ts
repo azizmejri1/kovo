@@ -15,6 +15,7 @@
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
+import { isLiveBoundOperation } from '../discovery/audit/sink-hypothesis-slices.ts'
 import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
@@ -251,12 +252,14 @@ export const sinkHypothesisTransport = (h: Pick<SwarmSinkHypothesisRef, 'entrypo
 
 /**
  * Structural risk score of a sink hypothesis (higher first): caller-controlled names reaching the sink unchecked weigh
- * double, and a sink nearer its entrypoint (fewer call hops) ranks above a deep one. No vocabulary, no family table.
+ * double, a sink nearer its entrypoint (fewer call hops) ranks above a deep one, and a live-bound entry (a Phase-0
+ * operation) outranks an offline `template:<file>` lead by more than any hop difference. No vocabulary, no family table.
  */
 export function sinkHypothesisRisk(
-  h: Pick<SwarmSinkHypothesisRef, 'hops' | 'unboundParams'>,
+  h: Pick<SwarmSinkHypothesisRef, 'hops' | 'unboundParams' | 'operationKey'>,
 ): number {
-  return h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops)
+  const live = isLiveBoundOperation(h.operationKey) ? MAX_SINK_CALL_DEPTH + 1 : 0
+  return h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops) + live
 }
 
 /** `hyp/<family>/<route cluster>` unit module of a hypothesis. */

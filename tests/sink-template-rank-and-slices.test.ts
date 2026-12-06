@@ -1,0 +1,198 @@
+/**
+ * Template hypothesis ranking, rank-then-allocate code slices, per-cause truncation telemetry and printed-taint precision
+ * (defensive white-box QA, `$0` LLM). Hermetic temp repos, synthetic generic fixtures only.
+ */
+import { after, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { compileSinkHypotheses } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import {
+  allocateCodeSlices,
+  sliceAllocationOrder,
+  type SliceCandidate,
+} from '../src/server/discovery/audit/sink-hypothesis-slices.ts'
+import { compileTemplateSites } from '../src/server/discovery/audit/sink-template-compile.ts'
+import { templateSites } from '../src/server/discovery/audit/sink-template-family.ts'
+import { sinkHypothesisRisk } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
+  MAX_SINK_CALL_DEPTH,
+  resolveDataAccessObligationScanBudgets,
+} from '../src/server/run-safety-budgets.ts'
+
+const roots: string[] = []
+after(() => {
+  for (const r of roots) rmSync(r, { recursive: true, force: true })
+})
+function repo(files: Readonly<Record<string, string>>): string {
+  const root = mkdtempSync(join(tmpdir(), 'sink-template-rank-'))
+  roots.push(root)
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true })
+    writeFileSync(join(root, rel), text)
+  }
+  return root
+}
+const page = (space: string, name: string, content: string): string =>
+  `<?xml version="1.1" encoding="UTF-8"?>\n<document>\n<web>${space}</web>\n<name>${name}</name>\n` +
+  `<content>${content}</content>\n</document>\n`
+const velocity = (...lines: string[]): string =>
+  ['{{velocity}}', ...lines, '{{/velocity}}'].join('\n')
+const sitesOf = (...lines: string[]): number =>
+  templateSites('SpaceA/Doc.xml', page('SpaceA', 'Doc', velocity(...lines))).length
+
+describe('printed-taint precision (an untainted receiver lookup is not caller output)', () => {
+  it('a bare request read inside an untainted receiver call prints no caller text', () => {
+    assert.equal(sitesOf('$obj.lookup($request.k)'), 0)
+    assert.equal(sitesOf('Result: $obj.lookup($request.k).name'), 0)
+  })
+  it('a printed request read binds', () => {
+    assert.equal(sitesOf('$!{request.k}'), 1)
+  })
+  it('a printed tainted local binds', () => {
+    assert.equal(sitesOf('#set ($t = $request.k)', '$t'), 1)
+  })
+  it('a formatter call passing a receiver-mutated local binds', () => {
+    const lines = [
+      '#set ($feed = $svc.newFeed())',
+      '#set ($discard = $feed.setTitle($request.k))',
+      '$svc.format($feed)',
+    ]
+    assert.equal(sitesOf(...lines), 1)
+  })
+  it('clean twins (directive-wrapped / escaped output) bind 0', () => {
+    assert.equal(sitesOf('#set ($t = $request.k)', '#writeRaw($t)'), 0)
+    assert.equal(sitesOf('#set ($t = $request.k)', '$escapetool.xml($t)'), 0)
+    assert.equal(sitesOf('$escapetool.xml($request.k)'), 0)
+  })
+})
+
+const cand = (over: Partial<SliceCandidate> & Pick<SliceCandidate, 'id'>): SliceCandidate => ({
+  kind: 'unscoped_orm_access',
+  file: 'a.ts',
+  line: 1,
+  operationKey: 'http:POST /a',
+  hops: 0,
+  unboundParams: ['x'],
+  ...over,
+})
+
+describe('rank-then-allocate code slices', () => {
+  it('route families exhausting the budget never starve a live-bound template hypothesis emitted last', () => {
+    const per = 1000
+    const routes = Array.from({ length: 100 }, (_, i) =>
+      cand({ id: `r${i}`, file: `a/r${String(i).padStart(3, '0')}.ts`, line: i + 1 }),
+    )
+    const late = cand({
+      id: 'tpl-live',
+      kind: 'template_expression_eval',
+      file: 'z/Doc.xml',
+      operationKey: 'http:GET /app/view/SpaceA/Doc',
+    })
+    const all = [...routes, late]
+    const out = allocateCodeSlices(all, () => 'x'.repeat(per), APP_KNOWLEDGE_BRIEFING_MAX_CHARS)
+    assert.ok(out.slices.get('tpl-live'), 'the live-bound template hypothesis keeps its slice')
+    const fits = Math.floor(APP_KNOWLEDGE_BRIEFING_MAX_CHARS / per)
+    assert.ok(fits < all.length, 'fixture exhausts the briefing budget')
+    assert.equal(out.slicesDropped, all.length - fits)
+    assert.equal(out.slices.size, fits)
+  })
+
+  it('live-bound before unrouted, shape hint before none, then unbound count, hops, file:line', () => {
+    const order = sliceAllocationOrder([
+      cand({ id: 'unrouted', operationKey: 'template:a/Doc.xml', unboundParams: ['a', 'b', 'c'] }),
+      cand({ id: 'deep', hops: 2 }),
+      cand({ id: 'hinted', requestShapeHint: 'GET query params: k=v' }),
+      cand({ id: 'wide', unboundParams: ['a', 'b'] }),
+      cand({ id: 'shallow-b', file: 'b.ts' }),
+      cand({ id: 'shallow-a' }),
+    ])
+    assert.deepEqual(
+      order.map(c => c.id),
+      ['hinted', 'wide', 'shallow-a', 'shallow-b', 'deep', 'unrouted'],
+    )
+  })
+
+  it('allocates round-robin across kinds and stays deterministic', () => {
+    const xs = [
+      cand({ id: 'o1', line: 1 }),
+      cand({ id: 'o2', line: 2 }),
+      cand({ id: 'o3', line: 3 }),
+      cand({ id: 't1', kind: 'template_expression_eval', file: 'z.xml', line: 9 }),
+    ]
+    const ids = sliceAllocationOrder(xs).map(c => c.id)
+    assert.deepEqual(ids, ['o1', 't1', 'o2', 'o3'])
+    assert.deepEqual(
+      sliceAllocationOrder([...xs].reverse()).map(c => c.id),
+      ids,
+    )
+  })
+})
+
+describe('live-bound sink hypothesis risk', () => {
+  it('a live-bound hypothesis strictly outranks an unrouted template lead at equal unbound and hops', () => {
+    const base = { hops: 1, unboundParams: ['q'] }
+    const live = sinkHypothesisRisk({ ...base, operationKey: 'http:GET /app/view/SpaceA/Doc' })
+    const offline = sinkHypothesisRisk({ ...base, operationKey: 'template:SpaceA/Doc.xml' })
+    assert.ok(live > offline)
+  })
+  it('the live bonus exceeds any hop difference', () => {
+    const live = sinkHypothesisRisk({
+      hops: MAX_SINK_CALL_DEPTH,
+      unboundParams: ['q'],
+      operationKey: 'http:GET /a',
+    })
+    const offline = sinkHypothesisRisk({
+      hops: 0,
+      unboundParams: ['q'],
+      operationKey: 'template:a.vm',
+    })
+    assert.ok(live > offline)
+  })
+})
+
+describe('per-cause template truncation telemetry', () => {
+  const feed = page('SpaceA', 'Feed', velocity('#set ($t = $request.text)', '$t'))
+  const huge = (): string => {
+    const max = resolveDataAccessObligationScanBudgets({}).maxFileBytes
+    return page('SpaceA', 'Huge', velocity('#set ($t = $request.text)', '$t', 'x'.repeat(max + 1)))
+  }
+
+  it('an oversize template is counted (not silently skipped) and routed / unrouted sites are split', () => {
+    const files = { 'SpaceA/Feed.xml': feed, 'SpaceA/Huge.xml': huge() }
+    const dir = repo(files)
+    const tpl = compileTemplateSites({ repoDir: dir })
+    assert.equal(tpl.oversizeSkipped, 1)
+    assert.equal(tpl.walkTruncated, false)
+    assert.equal(tpl.bindTruncated, false)
+    assert.equal(tpl.sites.length, 1)
+
+    const offline = compileSinkHypotheses({ repoDir: dir, routeIr: [] })
+    assert.equal(offline.walkTruncated, false)
+    assert.equal(offline.templateWalkTruncated, false)
+    assert.equal(offline.templateBindTruncated, false)
+    assert.equal(offline.oversizeSkipped, 1)
+    assert.equal(offline.templateSitesRouted, 0)
+    assert.equal(offline.templateSitesUnrouted, 1)
+    assert.equal(offline.slicesDropped, 0)
+    assert.equal(offline.truncated, true, 'an oversize skip is structured truncation')
+    assert.ok(offline.hypotheses.every(h => h.codeSlice.length > 0))
+
+    const live = compileSinkHypotheses({
+      repoDir: dir,
+      routeIr: [],
+      livePaths: ['/app/view/SpaceA/Feed'],
+    })
+    assert.equal(live.templateSitesRouted, 1)
+    assert.equal(live.templateSitesUnrouted, 0)
+    assert.equal(live.hypotheses[0]!.operationKey, 'http:GET /app/view/SpaceA/Feed')
+  })
+
+  it('a clean repo reports no truncation cause', () => {
+    const out = compileSinkHypotheses({ repoDir: repo({ 'SpaceA/Feed.xml': feed }), routeIr: [] })
+    assert.equal(out.truncated, false)
+    assert.equal(out.oversizeSkipped, 0)
+  })
+})

@@ -22,10 +22,8 @@ import {
   type CompiledSinkHypothesis,
   type CompiledSinkReport,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
-import {
-  compileTemplateSites,
-  templateSites,
-} from '../src/server/discovery/audit/sink-template-family.ts'
+import { compileTemplateSites } from '../src/server/discovery/audit/sink-template-compile.ts'
+import { templateSites } from '../src/server/discovery/audit/sink-template-family.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import {
   buildCodeAuditorSinkIndex,

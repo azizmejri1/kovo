@@ -606,7 +606,10 @@ function surfaceRolePremises(
  * (index, Turn-1 briefing, architecture map, dossiers). Byte-stable for identical input.
  */
 export function orderSinkHypothesesByFamilyDiversity<
-  T extends Pick<CompiledSinkHypothesis, 'id' | 'family' | 'hops' | 'unboundParams'>,
+  T extends Pick<
+    CompiledSinkHypothesis,
+    'id' | 'family' | 'hops' | 'unboundParams' | 'operationKey'
+  >,
 >(hs: readonly T[]): T[] {
   const groups = hs.map(h => ({
     h,

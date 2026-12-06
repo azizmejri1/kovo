@@ -73,7 +73,11 @@ export interface SchemaTenantKeys {
 }
 
 export interface RepoSourceFile { readonly rel: string; readonly ext: string; readonly text: string }
-export interface RepoSourceIndex { readonly files: readonly RepoSourceFile[]; readonly truncated: boolean; readonly bytesRead: number }
+export interface RepoSourceIndex {
+  readonly files: readonly RepoSourceFile[]; readonly truncated: boolean; readonly bytesRead: number
+  /** Files skipped for exceeding `maxFileBytes` (never read; structured truncation telemetry). */
+  readonly oversizeSkipped?: number
+}
 
 export interface AdapterObligationResult { readonly obligations: readonly DataAccessObligation[]; readonly sites: readonly OrmAccessSite[] }
 
@@ -615,13 +619,13 @@ export function buildRepoSourceIndex(
     /** Exact file names skipped before read / budget count; `preserveLexOrder` keeps UI / web modules un-demoted. */
     readonly skipFileNames?: ReadonlySet<string>; readonly preserveLexOrder?: boolean
   } = {},
-): RepoSourceIndex {
+): RepoSourceIndex & { readonly oversizeSkipped: number } {
   const skipDir = (name: string): boolean => WALK_SKIP_DIRS.has(name) || opts.extraSkipDirs?.has(name) === true
   const exts = opts.exts ?? SOURCE_EXTS
   let root: string
-  try { root = realpathSync(repoRoot) } catch { return { files: [], truncated: false, bytesRead: 0 } }
+  try { root = realpathSync(repoRoot) } catch { return { files: [], truncated: false, bytesRead: 0, oversizeSkipped: 0 } }
   const files: RepoSourceFile[] = []
-  let bytesRead = 0, truncated = false
+  let bytesRead = 0, truncated = false, oversizeSkipped = 0
   const visit = (abs: string, rel: string, depth: number): void => {
     if (truncated) return
     let names: string[]
@@ -635,7 +639,7 @@ export function buildRepoSourceIndex(
       if (st.isDirectory()) { if (depth < budgets.maxDepth && !skipDir(name)) visit(childAbs, childRel, depth + 1); continue }
       const ext = extOf(name)
       if (!st.isFile() || !exts.has(ext) || isTestFile(name) || isSecretWorkspacePath(childRel)) continue
-      if (st.size > budgets.maxFileBytes) continue
+      if (st.size > budgets.maxFileBytes) { oversizeSkipped += 1; continue }
       let text: string
       try { text = readFileSync(childAbs, 'utf8') } catch { continue }
       if (text.includes('\u0000')) continue
@@ -644,7 +648,7 @@ export function buildRepoSourceIndex(
     }
   }
   visit(root, '', 0)
-  return { files, truncated, bytesRead }
+  return { files, truncated, bytesRead, oversizeSkipped }
 }
 
 /** Keep only files under one of `roots` (repo-relative, `./` / trailing `/` tolerated); identity when no roots are given. */

@@ -28,7 +28,8 @@ import * as sei from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
-import { compileTemplateSites } from './sink-template-family.ts'
+import { allocateCodeSlices, isLiveBoundOperation } from './sink-hypothesis-slices.ts'
+import { compileTemplateSites } from './sink-template-compile.ts'
 import * as er from './sink-entry-records.ts'
 
 export type SinkFamily =
@@ -105,8 +106,20 @@ export interface CompiledSinkReport {
   /** Route-IR records whose value is pure data (generated client type maps), not a handler (never unresolved). */
   readonly nonHandlerRecords: number
   readonly byKind: Readonly<Partial<Record<SinkHypothesisKind, number>>>
-  /** Walk, reach fan-out, or briefing char ceiling was hit (structured truncation telemetry). */
+  /** Any per-cause ceiling below was hit (structured truncation telemetry). */
   readonly truncated: boolean
+  /** Source walk hit its file / byte ceiling. */
+  readonly walkTruncated: boolean
+  /** Template walk hit its file / byte ceiling. */
+  readonly templateWalkTruncated: boolean
+  /** Template include-hop / fan-out / macro-closure / live-route fan-out ceiling was hit while binding. */
+  readonly templateBindTruncated: boolean
+  /** Template documents skipped for exceeding the per-file byte ceiling. */
+  readonly oversizeSkipped: number
+  /** Template sites bound to a Phase-0 live route vs offline `template:<file>` leads. */
+  readonly templateSitesRouted: number
+  readonly templateSitesUnrouted: number
+  /** Hypotheses whose code slice did not fit the ranked briefing budget. */
   readonly slicesDropped: number
   /** Entrypoints whose call reach hit `SINK_REACH_FANOUT_MAX` (deeper callees were not inspected). */
   readonly reachFanoutTruncated: number
@@ -595,8 +608,6 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     for (const n of [a.exportName, a.actionName]) if (n) actions.set(n.toLowerCase(), a)
   }
   const out = new Map<string, CompiledSinkHypothesis>()
-  let briefingChars = 0
-  let slicesDropped = 0
   let unresolved = 0,
     nonHandler = 0
   let templateFiles: ReadonlyMap<string, string> = new Map()
@@ -609,16 +620,6 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     (kind, at, line, unbound, summary, extra) => {
       const key = `${kind}|${at.file}|${line}|${entry.rec.sourceFile}|${entry.rec.line}`
       if (out.has(key)) return
-      const from = Math.max(0, line - RENDER.before)
-      const text = g.files.get(at.file) ?? templateFiles.get(at.file) ?? ''
-      const raw = text.split('\n').slice(from, from + RENDER.lines)
-      const clip = (l: string): string =>
-        l.length > RENDER.lineChars ? `${l.slice(0, RENDER.lineChars)}…` : l
-      let codeSlice = raw.map(clip).join('\n')
-      if (briefingChars + codeSlice.length > APP_KNOWLEDGE_BRIEFING_MAX_CHARS) {
-        codeSlice = ''
-        slicesDropped += 1
-      } else briefingChars += codeSlice.length
       const [family, suggestedOracle] = KIND_META[kind]
       const entrypoint = {
         entrypointFile: entry.rec.sourceFile,
@@ -638,7 +639,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
         kind,
         ...sink,
         ...entrypoint,
-        codeSlice,
+        codeSlice: '', // allocated after every family emitted (rank-then-allocate)
         suggestedOracle,
         summary: summary.slice(0, RENDER.summaryChars),
         ...extra,
@@ -729,14 +730,34 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     const shape = t.requestShapeHint ? { requestShapeHint: t.requestShapeHint } : undefined
     mk(ref)(t.kind, { file: t.file, depth: t.hops }, t.line, t.unbound, t.why, shape)
   }
+  const sliceOf = (h: { readonly file: string; readonly line: number }): string => {
+    const from = Math.max(0, h.line - RENDER.before)
+    const text = g.files.get(h.file) ?? templateFiles.get(h.file) ?? ''
+    const clip = (l: string): string =>
+      l.length > RENDER.lineChars ? `${l.slice(0, RENDER.lineChars)}…` : l
+    return text
+      .split('\n')
+      .slice(from, from + RENDER.lines)
+      .map(clip)
+      .join('\n')
+  }
+  const alloc = allocateCodeSlices([...out.values()], sliceOf, APP_KNOWLEDGE_BRIEFING_MAX_CHARS)
+  const slicesDropped = alloc.slicesDropped
   const order = (a: CompiledSinkHypothesis, b: CompiledSinkHypothesis): number =>
     a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || (a.kind < b.kind ? -1 : 1)
-  const hypotheses = [...out.values()].sort(order)
+  const hypotheses = [...out.values()]
+    .map(h => ({ ...h, codeSlice: alloc.slices.get(h.id) ?? '' }))
+    .sort(order)
   const byKind: Partial<Record<SinkHypothesisKind, number>> = {}
   for (const h of hypotheses) byKind[h.kind] = (byKind[h.kind] ?? 0) + 1
   const reachFanoutTruncated = g.fanoutTruncatedEntries()
+  const routed = templates.sites.filter(t => isLiveBoundOperation(t.operationKey)).length
   const truncated =
-    index.truncated || templates.truncated || slicesDropped > 0 || reachFanoutTruncated > 0
+    index.truncated ||
+    templates.truncated ||
+    templates.oversizeSkipped > 0 ||
+    slicesDropped > 0 ||
+    reachFanoutTruncated > 0
   return {
     hypotheses,
     entrypoints: entries.length,
@@ -745,6 +766,12 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     nonHandlerRecords: nonHandler,
     byKind,
     truncated,
+    walkTruncated: index.truncated,
+    templateWalkTruncated: templates.walkTruncated,
+    templateBindTruncated: templates.bindTruncated,
+    oversizeSkipped: templates.oversizeSkipped,
+    templateSitesRouted: routed,
+    templateSitesUnrouted: templates.sites.length - routed,
     slicesDropped,
     reachFanoutTruncated,
   }
