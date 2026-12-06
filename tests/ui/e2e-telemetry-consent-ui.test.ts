@@ -7,21 +7,18 @@
  * never produce an outbound request. Set `KOVO_UI_SCREENSHOT_DIR=<dir>` to also write screenshots.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import type { ChildProcess } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { existsSync, mkdirSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer as createNetServer } from 'node:net'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, Locator, Page } from '@playwright/test'
 import { newRun } from '../../src/domain.ts'
-import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { spawnKovoServer } from '../helpers/kovo-server.ts'
+import type { KovoServerProcess } from '../helpers/kovo-server.ts'
 import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
 const SYSTEM_CHROMIUM = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
@@ -50,15 +47,6 @@ async function loadPlaywright(): Promise<{ pw: PlaywrightModule; executablePath:
   return null
 }
 
-async function freePort(): Promise<number> {
-  const srv = createNetServer().listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  const addr = srv.address()
-  if (!addr || typeof addr === 'string') throw new Error('no ephemeral port')
-  await new Promise<void>(done => srv.close(() => done()))
-  return addr.port
-}
-
 interface Kovo { origin: string; bootstrap: string; dataDir: string; runId: string | null; stop(): Promise<void> }
 
 async function startKovo(seedRun: boolean): Promise<Kovo> {
@@ -79,47 +67,35 @@ async function startKovo(seedRun: boolean): Promise<Kovo> {
       store.close()
     }
   }
-  const port = await freePort()
-  const origin = `http://127.0.0.1:${port}`
-  let output = ''
-  const child: ChildProcess = spawn(process.execPath, [...HARDENED_NODE_FLAGS, 'scripts/serve.ts'], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      KOVO_DATA_DIR: dataDir,
-      KOVO_ALLOW_LOCAL_MODEL: '1',
-      KOVO_OFFLINE: '',
-      KOVO_PUBLIC_ORIGIN: '',
-      KOVO_POSTHOG_KEY: 'phc_preview_local',
-      KOVO_TELEMETRY: '',
-      DO_NOT_TRACK: '',
-      NODE_ENV: 'test',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  child.stdout?.on('data', c => { output += String(c) })
-  child.stderr?.on('data', c => { output += String(c) })
+  // Race-free spawn: readiness is THIS child's own `listening` line (EADDRINUSE retries a fresh port),
+  // so a parallel suite's server can never answer our `/health` and reject our bootstrap secret.
+  let server: KovoServerProcess
+  try {
+    server = await spawnKovoServer({
+      dataDir,
+      env: {
+        KOVO_ALLOW_LOCAL_MODEL: '1',
+        KOVO_OFFLINE: '',
+        KOVO_PUBLIC_ORIGIN: '',
+        KOVO_POSTHOG_KEY: 'phc_preview_local',
+        KOVO_TELEMETRY: '',
+        DO_NOT_TRACK: '',
+        NODE_ENV: 'test',
+      },
+    })
+  } catch (error) {
+    await rm(dataDir, { recursive: true, force: true })
+    throw error
+  }
+  const origin = server.origin
   const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3000).then(() => true)])) child.kill('SIGKILL')
-    }
+    await server.stop()
     await rm(dataDir, { recursive: true, force: true })
   }
-  for (let i = 0; i < 150; i += 1) {
-    if (child.exitCode !== null) break
-    try { if ((await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })).ok) break } catch { /* not bound yet */ }
-    await delay(70)
-  }
-  let bootstrap = ''
-  for (let i = 0; i < 40 && !bootstrap; i += 1) {
-    try { bootstrap = (await readFile(join(dataDir, 'bootstrap'), 'utf8')).trim() } catch { await delay(50) }
-  }
+  const bootstrap = await server.readBootstrapSecret()
   if (!bootstrap) {
     await stop()
-    throw new Error(`Kovo did not start.\n${output}`)
+    throw new Error(`Kovo did not write a bootstrap secret.\n${server.output()}`)
   }
   return { origin, bootstrap, dataDir, runId, stop }
 }
