@@ -17,10 +17,7 @@ import { randomBytes } from 'node:crypto'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import type { IntraTenantRolePremise } from '../kernel/index.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
-import {
-  extractBaselineObjectIds,
-  mintHostTenancyCanary,
-} from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import {
   evaluateMatrixTenancyCorroboration,
   type MatrixTenancyCorroborationOutcome,
@@ -40,7 +37,6 @@ import {
   rebindFrameEntityId,
   restParentPath,
   resolveAutorizeAnomalyActors,
-  resolveEntityKindHints,
   resolveHostRolePremiseForAutorize,
   safeWireHeaders,
   sendCapturedFrame,
@@ -49,6 +45,7 @@ import {
 } from './autorize-confirm-helpers.ts'
 import type { AutorizeAnomaly } from './autorize-diff.ts'
 import { withReplayHeaderOverride } from './autorize-replay-helpers.ts'
+import { bindBaselineProbe, seedKindHints, victimReadbackReject } from './autorize-seed-binding.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
 import type { WorldSetupTransport } from './engine-types.ts'
 import type { RunEntityFactory } from './entity-factory.ts'
@@ -393,9 +390,8 @@ async function attemptSeededRead(
 ): Promise<AutorizeAttemptStep | undefined> {
   const { anomaly, frame, rec, victimActor, attackerActor } = ctx
   const swap = anomaly.tenantHeaderSwap
-  const matchedKind = resolveEntityKindHints(frame).find(
-    k => ctx.entityFactory.recipeFor(k) !== undefined,
-  )
+  // Witness parity: mint ONLY the kind of the target slot the probe rebinds.
+  const matchedKind = seedKindHints(frame).find(k => ctx.entityFactory.recipeFor(k) !== undefined)
   if (!matchedKind) return undefined
   const plan = openFloorProofPlan(rec, `autorize_${arm}_mint`)
   const setupReqs = new Map<string, Parameters<WorldSetupTransport>[0]>()
@@ -454,9 +450,8 @@ async function attemptSeededRead(
     }
   }
   const victimRead = await sendCapturedFrame(rec, frame, victimActor.id, probeHdrs, boundReq)
-  if (!victimRead || !is2xxStatus(victimRead.ex.status)) {
-    return { rejectedReason: `autorize_${arm}:mint_victim_readback_failed` }
-  }
+  const readbackReject = victimReadbackReject(victimRead, canary) // victim's own read must surface the canary
+  if (readbackReject || !victimRead) return { rejectedReason: `autorize_${arm}:${readbackReject}` }
   const parentPath = restParentPath(frame, boundReq?.pathAndQuery ?? frame.pathAndQuery)
   const readParent = (principalId: string) =>
     parentPath
@@ -564,12 +559,11 @@ async function attemptBaselineCrossTenantRead(
     ? withReplayHeaderOverride(listBase, swap.headerName, swap.attackerValue)
     : listBase
   const victimList = await sendCapturedFrame(rec, listAnchor, victimActor.id, victimListHdrs)
-  const victimIds =
-    victimList && is2xxStatus(victimList.ex.status)
-      ? extractBaselineObjectIds(victimList.ex.responseJson)
-      : []
-  const victimId = frame.entityIds.find(id => victimIds.includes(id)) ?? victimIds[0]
-  if (!victimList || !victimId) return { rejectedReason: 'autorize_read:anchor_missing_id' }
+  // The probe targets the anchored victim object (never an unrelated list's first id).
+  const bound = bindBaselineProbe(frame, listAnchor, victimList?.ex ?? null, probeHdrs)
+  if (!bound.ok || !victimList)
+    return { rejectedReason: `autorize_read:${bound.ok ? 'anchor_missing_id' : bound.reason}` }
+  const { victimId, probeReq: boundProbe } = bound
   const attackerList = await sendCapturedFrame(rec, listAnchor, attackerActor.id, attackerListHdrs)
   if (!attackerList || !is2xxStatus(attackerList.ex.status)) {
     return { rejectedReason: 'autorize_read:attacker_baseline_failed' }
@@ -581,8 +575,8 @@ async function attemptBaselineCrossTenantRead(
     victimList: victimList.ex,
     attackerList: attackerList.ex,
   })
-  const probe = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs)
-  const anon = probe ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs) : null
+  const probe = await sendCapturedFrame(rec, frame, attackerActor.id, probeHdrs, boundProbe)
+  const anon = probe ? await sendCapturedFrame(rec, frame, ctx.anonId, probeHdrs, boundProbe) : null
   if (!probe || !anon) return null
   // Scope custody evidence to this anomaly's baseline window (plus mutations): an earlier anomaly's probe
   // echoing this victim id must not veto it.
