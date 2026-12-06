@@ -18,6 +18,24 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+/** Repo-relative paths of `seeds` plus every file reachable via relative static/dynamic imports (`./`, `../`). */
+function withRelativeImportClosure(seeds: string[]): string[] {
+  const seen = new Set<string>()
+  const queue = [...seeds]
+  while (queue.length > 0) {
+    const rel = queue.shift() as string
+    if (seen.has(rel)) continue
+    seen.add(rel)
+    if (!/\.(mjs|js|ts)$/.test(rel)) continue
+    const text = readFileSync(join(REPO_ROOT, rel), 'utf8')
+    for (const m of text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)['"](\.\.?\/[^'"]+)['"]/g)) {
+      const dep = join(dirname(rel), m[1])
+      if (existsSync(join(REPO_ROOT, dep))) queue.push(dep)
+    }
+  }
+  return [...seen]
+}
 const poolMod = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'pool-scheduler.mjs')).href)
 const daemonMod = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'pool-daemon.mjs')).href)
 const execMod = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'pool-exec.mjs')).href)
@@ -707,7 +725,9 @@ describe('run-fast-tests.sh --pool: proportional sharding, fallback guards, and 
     // Populate minimal runnable harness in the synthetic repo (tests-mini/ avoids default-dir EXCLUDE_SPECS check)
     mkdirSync(join(localRepo, 'scripts', 'lib'), { recursive: true })
     mkdirSync(join(localRepo, 'tests-mini'), { recursive: true })
-    for (const rel of [
+    // Seed entry points + their transitive relative-import closure, so a new scripts/lib/*.mjs helper
+    // imported by pool-scheduler (etc.) can never break this fixture with ERR_MODULE_NOT_FOUND.
+    for (const rel of withRelativeImportClosure([
       'scripts/run-fast-tests.sh',
       'scripts/pool-scheduler.mjs',
       'scripts/pool-daemon.mjs',
@@ -715,9 +735,8 @@ describe('run-fast-tests.sh --pool: proportional sharding, fallback guards, and 
       'scripts/test-tiers.ts',
       'scripts/runtime-profile.ts',
       'scripts/lib/fast-test-batches.mjs',
-      'scripts/lib/pool-leases.mjs',
-      'scripts/lib/kovo-tmpdir.mjs',
-    ]) {
+    ])) {
+      mkdirSync(dirname(join(localRepo, rel)), { recursive: true })
       copyFileSync(join(REPO_ROOT, rel), join(localRepo, rel))
     }
     chmodSync(join(localRepo, 'scripts/run-fast-tests.sh'), 0o755)
