@@ -11,6 +11,7 @@ import { SKIP_HDR_NAMES, canonicalPathSegments, canonicalTenantOf, collectCitedR
 import { enforceAutoDagEdgesOnly, evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
 import { foldStatus, outcomeIsAblationDenial } from './kernel/support/typed-outcome.ts'
 import { HostFactLog } from './host-fact-log.ts'
+import { type ReplayGate, resolveDeferredDiffArms, verifyFreshCleanReplay } from './kernel/receipts/composite-clean-replay.ts'
 import { extractNextActionFlightData, nextActionHeadersAgree } from './core/http/next-flight.ts'
 import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, ZERO_DELTA_READBACK_REASON, canAllowCredentiallessRootWithoutAuthHop, collectMintedCapabilities,
   evaluateBaselineDisclosureInvariant, evaluateKernelInvariants, evaluateStateWitnessInvariant, hasBracketingBaselineDelta, isCredentiallessEntry,
@@ -859,14 +860,9 @@ function verifyAttackerProvenance(c: ReceiptCtx): ProvenanceOk | { ok: false; re
   return actorContErr ?? { ...OK, derivedCapabilities: [...dagCaps], attackerTenants: acctSpan ? admPT : probeTenants, victimSetup, victimSetupHelpers }
 }
 
-function verifyReplayMode(c: ReceiptCtx) {
-  if (c.r.replayMode === 'fresh_clean_replay' || (c.r.replayMode as string) === 'clean_host_replay') { let minMutTs = Infinity
-    for (const { e } of c.execItems) {
-      if (!isEntryReadOperation(e) && !stepReadsState(e.step) && isFiniteTs(e.timestampMs) && e.timestampMs < minMutTs) minMutTs = e.timestampMs }
-    for (const { id, e } of c.execItems) { const afterMut = isFiniteTs(e.timestampMs) && e.timestampMs > minMutTs
-      if (e.cleanSession === false && !afterMut) return no(`Clean host replay rejected exchange "${id}" marked cleanSession=false.`)
-      if (c.opt.requireCleanSessionFlag && e.cleanSession !== true && !afterMut) return no(`Clean host replay requires cleanSession=true on "${id}".`) }
-    return OK }
+function verifyReplayMode(c: ReceiptCtx): ReplayGate {
+  if (c.r.replayMode === 'fresh_clean_replay' || (c.r.replayMode as string) === 'clean_host_replay') {
+    const res = verifyFreshCleanReplay(c); return res.ok ? res : no(res.reason) }
   if (c.r.benchmarkMode === true || c.opt.benchmarkMode === true) return no('Mode B (one_shot_transcript) is forbidden in benchmarkMode.')
   if (!c.ti.modeAFailureExchangeId) return no('Mode B requires terminalImpact.modeAFailureExchangeId.')
   const failEx = c.exOf(c.ti.modeAFailureExchangeId)!, st = failEx.step.status
@@ -1264,6 +1260,7 @@ export function verifyCompositeReceipt(rawReceipt: unknown, hostTranscript: Host
   const replayRes = verifyReplayMode(rc); if (!replayRes.ok) return fail('replay_mode', replayRes.reason, verifiedEdges)
   const termRes = verifyTerminalImpactGate(rc, provRes, explicitEdgeCount, causalReceipt.causalEdges.length)
   if (!termRes.ok) return fail('terminal_impact', termRes.reason, verifiedEdges, termRes.terminalVerification, termRes.rejectedBy, termRes.missingEvidence)
+  const diffErr = resolveDeferredDiffArms(replayRes, rc, termRes.terminalVerification); if (diffErr) return fail('replay_mode', diffErr, verifiedEdges)
   const chainErr = evaluateCompositeChainCompletenessGuard({
     hopCount: receipt.hops.length, causalEdgeCount: receipt.causalEdges.length, terminalVulnClass: receipt.terminalVulnClass,
     termEx: resolveCompositeTerminalExchange(receipt, idx.entriesById),

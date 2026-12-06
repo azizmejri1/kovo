@@ -7,6 +7,7 @@
     "files": [
       "src/server/kernel/receipts/composite-script.ts",
       "src/server/composite-receipt.ts",
+      "src/server/kernel/receipts/composite-clean-replay.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
