@@ -85,14 +85,13 @@ export interface AdjudicateTranscriptInput {
   readonly oracleHint?: LiveTenancyOracleId
   readonly mode?: LiveTenancyVerifyMode
   readonly vulnClassHint?: string
-  readonly factLog?: HostFactLog | null
-  readonly hostTranscript?: HostSignedTranscript | null
+  readonly factLog?: HostFactLog | null; readonly hostTranscript?: HostSignedTranscript | null
+  readonly onSecondaryFkScanTruncated?: (counter: string) => void // secondary-FK scan-budget truncation telemetry sink
   readonly runId?: string
   readonly recordedExchanges?: readonly RecordedRequestExchange[]
   readonly personas?: ReadonlyMap<string, ResolvedPersona>
   readonly terminalExchangeId?: string
-  readonly ownerExchangeId?: string
-  readonly controlExchangeId?: string
+  readonly ownerExchangeId?: string; readonly controlExchangeId?: string
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]
   /** C11: plan-scoped mint ledger forwarded cleanly to the tenancy/v11 adjudicator with zero run-wide shadowing. */
   readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
@@ -487,6 +486,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       oracle: targetOracle, ...(input.mode ? { mode: input.mode } : {}), recordedExchanges: exchanges, personas,
       ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
+      ...(input.onSecondaryFkScanTruncated ? { onSecondaryFkScanTruncated: input.onSecondaryFkScanTruncated } : {}),
       ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}), ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
     })
     const tenancyMode = typeof out.evidence.mode === 'string' ? out.evidence.mode : (input.mode ?? null)

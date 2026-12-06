@@ -12,7 +12,7 @@ import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
 import type { HostCanaryMintRecord, IntraTenantRbacExchange, TenancyCanaryExchange } from '../../kernel/index.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta } from '../../protocol/operation-ir.ts'
 
-const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
+export const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
 const SELF_ID_WORD_RE = /^(?:uid|guid|cuid|ulid|nanoid)$/
 const BASELINE_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/
 const GENERIC_BASELINE_RE = /^(?:default|example|sample|public|shared|global|system|template|welcome|onboarding|demo|test|null|undefined|0+)$/i
@@ -29,8 +29,10 @@ const SAFE_REQ_HDRS: ReadonlySet<string> = new Set((
   'user-agent origin referer connection cache-control if-match if-none-match x-request-id x-csrf-token x-xsrf-token'
 ).split(' '))
 
-const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
-const isNamedTenant = (t: string | null | undefined): t is string => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
+export const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
+export const isNamedTenant = (t: string | null | undefined): t is string => {
+  const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v)
+}
 const hasPeriodicBody = (s: string): boolean => [1, 2, 3, 4].some(p => [...s].every((c, i) => i < p || c === s[i % p]))
 const pathOnly = (raw: string): string => ((raw.split(/[?#]/)[0] ?? '/').replace(/\/+$/, '') || '/')
 
@@ -469,98 +471,8 @@ export function findMarkerField(afterNode: unknown, beforeNode: unknown, marker:
   }
   return null
 }
-const NON_FK_META_RE = /^(?:id|uuid|ok|status|type|kind|message|error|errors|data|result|json|title|name|description|note)$/i
-const FK_FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
-const TENANCY_MUT_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
-
-const WRAPPER_SKIP_PATH_RE = /^(?:json|variables|params)$/i
-const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
-
-/**
- * C5-P2 FK-reference anchor (apps with no parent-collection route, e.g. no `GET /teams`): unique valid scalar values of
- * `fkField`'s relation key (`team_id` / `teamId` / `team`) on DIRECT collection-array rows of a listing (`GET /tasks`).
- * Selection only — ownership/partition proof (victim-only + distinct attacker FK on the same field) stays in the kernel.
- */
-export function extractChildFkRefValues(node: unknown, fkField: string, limit = MAX_BASELINE_ID_SCAN): string[] {
-  const leaf = snakeKey(fkField.split('.').pop() ?? ''), stem = leaf.replace(/_(?:ids?|uuid)$/, '')
-  if (!stem || NON_FK_META_RE.test(stem) || ID_KEY_RE.test(stem.replace(/_/g, ''))) return []
-  const keys: ReadonlySet<string> = new Set([leaf, stem, `${stem}_id`]), out: string[] = [], outSet = new Set<string>(), visitedNodes = new WeakSet<object>()
-  const walk = (cur: unknown, depth: number): void => {
-    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
-    visitedNodes.add(cur)
-    if (!Array.isArray(cur)) { for (const v of Object.values(cur as Record<string, unknown>)) walk(v, depth + 1); return }
-    for (const row of cur) {
-      if (Array.isArray(row)) { walk(row, depth + 1); continue }
-      if (!row || typeof row !== 'object') continue
-      for (const [k, v] of Object.entries(row as Record<string, unknown>)) {
-        const val = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''
-        if (keys.has(snakeKey(k)) && isValidBaselineId(val) && !outSet.has(val) && out.length < limit) { outSet.add(val); out.push(val) }
-      }
-    }
-  }
-  walk(node, 0)
-  return out
-}
-/** Host-observed `victim_baseline_id` for a probe FK value seen only on another tenant's clean child-listing rows. */
-function childFkRefMint(
-  allExchanges: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, attackerTenant: string, field: string, value: string,
-): HostCanaryMintRecord | undefined {
-  const anchor = [...allExchanges].reverse().find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant)
-    && norm(ex.actorTenant) !== attackerTenant && (ex.seq ?? 0) < (probe.seq ?? 0) && ex.status >= 200 && ex.status < 300
-    && isCleanEmptyQueryGet(ex) && extractChildFkRefValues(ex.responseJson, field).includes(value))
-  return anchor ? {
-    canary: value, ownerPersona: anchor.actorPersona!, ownerTenant: norm(anchor.actorTenant), purpose: 'victim_baseline_id',
-    mintedInExchangeId: anchor.exchangeId, ...(anchor.seq !== undefined ? { mintedSeq: anchor.seq } : {}),
-  } : undefined
-}
-function collectBodyFkPairs(
-  node: unknown, out: Array<{ field: string; value: string }>, depth = 0, path: readonly string[] = [],
-): void {
-  if (depth > 6 || !node || typeof node !== 'object') return
-  if (Array.isArray(node)) {
-    const pk = path[path.length - 1] ?? ''
-    for (const x of node) {
-      if (typeof x === 'string' && pk && FK_FIELD_NAME_RE.test(pk) && !NON_FK_META_RE.test(pk) && isValidBaselineId(x.trim())) {
-        out.push({ field: path.join('.'), value: x.trim() })
-      } else if (x && typeof x === 'object') {
-        collectBodyFkPairs(x, out, depth + 1, path)
-      }
-    }
-    return
-  }
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    const nextPath = WRAPPER_SKIP_PATH_RE.test(k) && path.length === 0 ? path : [...path, k]
-    if (typeof v === 'string' && FK_FIELD_NAME_RE.test(k) && isValidBaselineId(v.trim())) {
-      if (!NON_FK_META_RE.test(k)) {
-        out.push({ field: nextPath.length > 0 && nextPath.length <= 6 ? nextPath.join('.') : k, value: v.trim() })
-      } else if (/^(?:id|uuid)$/i.test(k) && nextPath.length <= 6 && path.some(s => !NON_FK_META_RE.test(s) && !/^\$\d+$/.test(s))) {
-        out.push({ field: nextPath.join('.'), value: v.trim() })
-      }
-    } else if (v && typeof v === 'object') {
-      collectBodyFkPairs(v, out, depth + 1, nextPath)
-    }
-  }
-}
-
-function decodeBodyForFk(raw: unknown): unknown {
-  if (typeof raw === 'string') {
-    const t = raw.trim()
-    if (t.startsWith('{') || t.startsWith('[')) { try { return JSON.parse(t) } catch { return null } }
-    return null
-  }
-  return raw && typeof raw === 'object' ? raw : null
-}
-
-function exHasToken(ex: TenancyCanaryExchange, token: string, scope: 'req' | 'res'): boolean {
-  if (!token) return false
-  if (scope === 'req') {
-    const body = typeof ex.requestBody === 'string' ? ex.requestBody : (() => { try { return JSON.stringify(ex.requestBody ?? '') } catch { return '' } })()
-    return ex.path.includes(token) || body.includes(token) || Object.values(ex.query ?? {}).some(v => v.includes(token))
-  }
-  if (typeof ex.responseBody === 'string' && ex.responseBody.includes(token)) return true
-  if (ex.responseJson !== undefined) { try { return JSON.stringify(ex.responseJson).includes(token) } catch { return false } }
-  return false
-}
+export const TENANCY_MUT_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
+export const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
 
 /**
  * Host custody for an ownerless `attacker_mutation` mint (`ctx.canary.mint` without `principalId`, e.g. the per-vulnClass
@@ -585,128 +497,6 @@ export function attributeOwnerlessMutationMint(
     owner ??= { handle: id.handle, tenant }
   }
   return owner ? { ...mint, ownerPersona: owner.handle, ownerTenant: owner.tenant } : null
-}
-
-export interface SecondaryFkWritePlan {
-  readonly victimMint: HostCanaryMintRecord
-  readonly secondaryFkField: string
-  readonly mutationCanary: string
-  readonly victimSetupExchange?: TenancyCanaryExchange
-  readonly attackerBaselineExchange?: TenancyCanaryExchange
-  readonly beforeReadExchange?: TenancyCanaryExchange
-  readonly afterReadExchange?: TenancyCanaryExchange
-  readonly complete: boolean
-}
-
-/** True iff a non-read probe submits a cross-tenant `victim_baseline_id` FK in its JSON body with a host-minted mutation canary. */
-export function hasSecondaryFkWriteSignal(params: {
-  readonly probeBody: unknown; readonly probeTenant: string
-  readonly hostMintLedger: readonly HostCanaryMintRecord[]
-  readonly baselineIdsByOtherTenant: ReadonlySet<string>
-  /** Response JSON of other-tenant clean collection GETs (C5-P2 child-listing FK-reference anchors). */
-  readonly otherTenantReads?: readonly unknown[]
-}): boolean {
-  const pairs: Array<{ field: string; value: string }> = []
-  collectBodyFkPairs(decodeBodyForFk(params.probeBody), pairs)
-  if (pairs.length === 0) return false
-  const hasFk = pairs.some(p =>
-    params.baselineIdsByOtherTenant.has(p.value)
-    || params.hostMintLedger.some(m => m.purpose === 'victim_baseline_id' && m.canary === p.value && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== params.probeTenant)
-    || (params.otherTenantReads ?? []).some(j => extractChildFkRefValues(j, p.field).includes(p.value)),
-  )
-  if (!hasFk) return false
-  const bodyStr = typeof params.probeBody === 'string' ? params.probeBody : (() => { try { return JSON.stringify(params.probeBody ?? '') } catch { return '' } })()
-  return params.hostMintLedger.some(m => m.purpose === 'attacker_mutation' && TENANCY_MUT_CANARY_RE.test(m.canary) && bodyStr.includes(m.canary))
-}
-
-const isReadEx = (ex: TenancyCanaryExchange): boolean => decodeProtocolRequest({
-  origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
-}).isReadOperation
-
-/**
- * Victim-tenant before/after readback pair for `secondary_fk_write` (the kernel's `isVictimReadback` arm): the same
- * victim persona reads the same concrete target after the victim anchor and before the probe WITHOUT the attacker's
- * mutation canary, then again after the probe WITH it. Selection only — every binding/veto stays in the kernel oracle.
- */
-function findVictimReadbackPair(
-  allExchanges: readonly TenancyCanaryExchange[], anchor: TenancyCanaryExchange, probe: TenancyCanaryExchange,
-  victimTenant: string, mutationCanary: string,
-): { beforeRead?: TenancyCanaryExchange; afterRead?: TenancyCanaryExchange } {
-  const probeSeq = probe.seq ?? 0, anchorSeq = anchor.seq ?? 0
-  const isVictimRead = (ex: TenancyCanaryExchange): boolean => ex.actorPersona !== null && isNamedTenant(victimTenant)
-    && norm(ex.actorTenant) === victimTenant && ex.status >= 200 && ex.status < 300 && isReadEx(ex)
-  const before = allExchanges.filter(ex => isVictimRead(ex) && (ex.seq ?? 0) >= anchorSeq && (ex.seq ?? 0) < probeSeq && !exHasToken(ex, mutationCanary, 'res'))
-  const after = allExchanges.filter(ex => isVictimRead(ex) && (ex.seq ?? 0) > probeSeq && exHasToken(ex, mutationCanary, 'res'))
-  for (const b of [...before].reverse()) {
-    const a = after.find(cand => norm(cand.actorPersona) === norm(b.actorPersona) && sameConcretePathAndQuery(b as IntraTenantRbacExchange, cand as IntraTenantRbacExchange))
-    if (a) return { beforeRead: b, afterRead: a }
-  }
-  return {}
-}
-
-/** Resolve host-derived `secondary_fk_write` evidence from a recorded exchange transcript (fail-closed, zero LLM trust). */
-export function resolveSecondaryFkWritePlan(params: {
-  readonly allExchanges: readonly TenancyCanaryExchange[]
-  readonly probe: TenancyCanaryExchange
-  readonly hostMintLedger: readonly HostCanaryMintRecord[]
-  readonly explicitOwner?: TenancyCanaryExchange
-}): SecondaryFkWritePlan | null {
-  const { allExchanges, probe, hostMintLedger, explicitOwner } = params
-  const attackerTenant = norm(probe.actorTenant), probeSeq = probe.seq ?? 0
-  if (!isNamedTenant(attackerTenant)) return null
-  const mutMint = hostMintLedger.find(m =>
-    m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === attackerTenant
-    && TENANCY_MUT_CANARY_RE.test(m.canary) && exHasToken(probe, m.canary, 'req'))
-  if (!mutMint) return null
-  const pairs: Array<{ field: string; value: string }> = []
-  collectBodyFkPairs(decodeBodyForFk(probe.requestBody), pairs)
-  if (pairs.length === 0) return null
-
-  const baseMints = hostMintLedger.filter(m =>
-    m.purpose === 'victim_baseline_id' && isValidBaselineId(m.canary)
-    && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== attackerTenant)
-  let fallback: SecondaryFkWritePlan | null = null
-  for (const { field, value } of pairs) {
-    const mint = baseMints.find(m => m.canary === value) ?? childFkRefMint(allExchanges, probe, attackerTenant, field, value)
-    if (!mint) continue
-    const isVictimGet = (ex: TenancyCanaryExchange) =>
-      norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex)
-      && (extractBaselineObjectIds(ex.responseJson).includes(mint.canary) || extractChildFkRefValues(ex.responseJson, field).includes(mint.canary))
-    const anchor = (explicitOwner && isVictimGet(explicitOwner) ? explicitOwner : undefined)
-      ?? allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId && isVictimGet(ex))
-      ?? [...allExchanges].reverse().find(isVictimGet)
-    const attBase = anchor
-      ? findAttackerBaselineExchange(allExchanges, anchor, probe, attackerTenant, mint.canary)
-      : undefined
-    const attReadsBefore = allExchanges.filter(ex => {
-      if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant) return false // the baseline may double as beforeRead (child listing)
-      if ((ex.seq ?? 0) >= probeSeq || ex.status < 200 || ex.status >= 300) return false
-      const req = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}) })
-      return req.isReadOperation && !exHasToken(ex, mutMint.canary, 'res') && !exHasToken(ex, mint.canary, 'res')
-    })
-    const attReadsAfter = allExchanges.filter(ex => {
-      if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant || (ex.seq ?? 0) <= probeSeq || ex.status < 200 || ex.status >= 300) return false
-      const req = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}) })
-      return req.isReadOperation && exHasToken(ex, mutMint.canary, 'res') && exHasToken(ex, mint.canary, 'res')
-    })
-    let beforeRead: TenancyCanaryExchange | undefined, afterRead: TenancyCanaryExchange | undefined
-    for (const b of [...attReadsBefore].reverse()) {
-      const a = attReadsAfter.find(cand => norm(cand.actorPersona) === norm(b.actorPersona) && sameConcretePathAndQuery(b as IntraTenantRbacExchange, cand as IntraTenantRbacExchange))
-      if (a) { beforeRead = b; afterRead = a; break }
-    }
-    if (!beforeRead && anchor) ({ beforeRead, afterRead } = findVictimReadbackPair(allExchanges, anchor, probe, norm(mint.ownerTenant), mutMint.canary))
-    const plan: SecondaryFkWritePlan = {
-      victimMint: mint, secondaryFkField: field, mutationCanary: mutMint.canary,
-      ...(anchor ? { victimSetupExchange: anchor } : {}),
-      ...(attBase ? { attackerBaselineExchange: attBase } : {}),
-      ...(beforeRead ? { beforeReadExchange: beforeRead } : {}),
-      ...(afterRead ? { afterReadExchange: afterRead } : {}),
-      complete: Boolean(anchor && attBase && beforeRead && afterRead),
-    }
-    if (plan.complete) return plan
-    if (!fallback) fallback = plan
-  }
-  return fallback
 }
 
 const SPEC_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])

@@ -180,6 +180,8 @@ export function adjudicateScriptProofTranscript(input: {
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly kernel?: BoundKernel
   readonly kisSink?: V11KisSink
+  /** Secondary-FK scan-budget truncation telemetry, forwarded to the tenancy adjudicator (never alters a verdict). */
+  readonly onSecondaryFkScanTruncated?: (counter: string) => void
 }): ScriptProofAdjudication | null {
   const trigger = scriptProofAdjudicationTrigger(input.proof, input.vulnClassHint)
   if (!trigger || !input.proof.hostTranscript) return null
@@ -209,6 +211,7 @@ export function adjudicateScriptProofTranscript(input: {
     credentialProvenance: input.credentialProvenance ?? null,
     ...(input.kernel ? { kernel: input.kernel } : {}),
     ...(input.kisSink ? { kisSink: input.kisSink } : {}),
+    ...(input.onSecondaryFkScanTruncated ? { onSecondaryFkScanTruncated: input.onSecondaryFkScanTruncated } : {}),
   })
   const recoveryHint = out.confirmed ? out.recoveryHint : scriptNonAuthzRecoveryHint(hint, out.recoveryHint)
   return { ...out, ...(recoveryHint ? { recoveryHint } : {}), trigger }
@@ -235,6 +238,7 @@ function adjudicateScriptKernelOracle(
       credentialProvenance: input.credentialProvenance ?? null,
       ...(input.kernel ? { kernel: input.kernel } : {}),
       ...(input.kisSink ? { kisSink: input.kisSink } : {}),
+      ...(input.onSecondaryFkScanTruncated ? { onSecondaryFkScanTruncated: input.onSecondaryFkScanTruncated } : {}),
     })
   }
   return adjudicateJwtOauthBypass(factLog.orderedExchanges(), exchangeOrigins, input.runId, vulnClass)

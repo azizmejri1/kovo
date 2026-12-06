@@ -24,10 +24,10 @@ import type { SlotNode, SlotValue } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import {
   extractBaselineObjectIds,
-  extractChildFkRefValues,
   isBindableCreateResponse,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
+import { extractChildFkRefValues } from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
@@ -35,11 +35,13 @@ import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-
 import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
 import {
   hasFreeTextBodySlot,
-  isEnumShaped,
   isPatchableLeaf,
   nextActionReadEchoedSeeds,
-  stringBodyLeaves,
 } from './trace-witness-seed-slots.ts'
+import {
+  selectMutationCanaryBinding,
+  witnessSecondaryFkScanSink,
+} from './trace-witness-slot-helpers.ts'
 import {
   ANON_PRINCIPAL,
   carriedValues,
@@ -49,7 +51,6 @@ import {
   jsonLeaves,
   leafLimitFailure,
   jsonPointer,
-  leafKey,
   planTrace,
   WITNESS_REPLAY_ROUNDS,
   type HopCredentialBinding,
@@ -440,25 +441,6 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
   return { setupId, hopIds }
 }
 
-function mutationBinding(
-  plan: TracePlan,
-  ids: readonly VariantBinding[],
-  canary: string | null,
-): VariantBinding[] {
-  if (canary === null) return []
-  const seedKeys = new Set([...plan.seedSlots.values()].flat().map(leafKey))
-  const rank = (l: SlotNode): number => {
-    const v = String(l.value)
-    const stored = seedKeys.has(leafKey(l.path))
-    return isEnumShaped(v) ? (stored ? 1 : 0) : (stored ? 5 : 0) + (/\s/.test(v.trim()) ? 3 : 2)
-  }
-  const best = stringBodyLeaves(plan.terminal.tpl)
-    .filter(l => !ids.some(b => b.slotPath === l.path))
-    .map(l => ({ l, r: rank(l) }))
-    .sort((a, b) => b.r - a.r || String(b.l.value).length - String(a.l.value).length)[0]
-  return best ? [{ slotPath: best.l.path, value: canary }] : []
-}
-
 function anonControl(probe: CompileVariantResult, canary: string | null): CompileVariantResult {
   if (!probe.ok) return probe
   const { origin, method, path, body } = probe.request
@@ -594,7 +576,9 @@ async function runBaselinePrelude(
     const attJson = parseJson(attBaseFact.rawResponseBody)
     const ownFk = [
       ...extractBaselineObjectIds(attJson),
-      ...extractChildFkRefValues(attJson, secFk.fkField),
+      ...extractChildFkRefValues(attJson, secFk.fkField, {
+        onScanTruncated: witnessSecondaryFkScanSink(ctx.input),
+      }),
     ].find(id => id !== freshId && isValidBaselineId(id))
     if (ownFk) {
       const ownFrame = compileVariant(plan.terminal.tpl, [
@@ -654,7 +638,7 @@ async function runRound(
   const ambiguous = ambiguityOf(ctx, plan.terminal.tpl)
   if (ambiguous) return ambiguous
   const ids = idRebindings(plan.terminal.tpl, ctx.idMap)
-  const mutation = mutationBinding(plan, ids, mutationCanary)
+  const mutation = selectMutationCanaryBinding(plan, ids, mutationCanary)
   const probe = compileWith(plan.terminal.tpl, [...ids, ...mutation])
   const readback = plan.baselineRead ? null : readbackFrame(plan, ctx.idMap)
   const rbPersona = plan.secondaryFk

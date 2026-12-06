@@ -21,6 +21,7 @@ import {
 import type { TraceStep, WitnessReplayFailure } from './trace-witness-plan.ts'
 import { recordRoundExchange } from './trace-witness-round-recorder.ts'
 import { isOkSetupWrite } from './trace-witness-seed-slots.ts'
+import { entityKindStem, idStem, slotPropertyKey } from './trace-witness-slot-key.ts'
 
 /** Setup-arm request/response as the factory sends it (structural `WorldSetupRequest` / `WorldSetupResponse`). */
 export interface FactorySetupRequest {
@@ -74,9 +75,6 @@ export interface FactorySeedPlan {
 // kovo-cap: render:diagnostic detail shown to the investigator (mirrors the planner's failure detail ceiling)
 const DETAIL_CHARS = 240
 const norm = (s: string | null | undefined) => (s ?? '').trim().toLowerCase()
-const leafKey = (p: string) => p.split(/[./[\]]+/).pop() ?? p
-// @syntactic-regex: identifier grammar — strip a trailing id suffix from a camel/snake FK key (`surveyId` -> `survey`).
-const ID_SUFFIX_RE = /[_-]?(?:id|uuid|guid)$/i
 const scalar = (l: SlotNode): string | null =>
   typeof l.value === 'string' || typeof l.value === 'number' ? String(l.value) : null
 
@@ -91,10 +89,6 @@ export function singularizeSegment(seg: string): string {
   for (const [re, to] of PLURAL_RULES) if (re.test(seg)) return seg.replace(re, to)
   return seg
 }
-const idStem = (key: string): string => {
-  const stem = key.replace(ID_SUFFIX_RE, '')
-  return stem !== key ? stem : ''
-}
 /**
  * Entity-kind stem of a path-parameter id target: the template param name (`{surveyId}`), else any other slot in the
  * same frame carrying the same value (`0.surveyId` -> `survey`), else the singularized preceding path segment.
@@ -104,7 +98,7 @@ function pathTargetStem(terminal: TraceStep, target: SlotNode, targetValue: stri
   if (param) return param
   const sibling = terminal.tpl.tree.leaves
     .filter(l => l !== target && l.location !== 'path' && scalar(l) === targetValue)
-    .map(l => idStem(leafKey(l.path)))
+    .map(l => idStem(slotPropertyKey(l.path)))
     .find(Boolean)
   if (sibling) return sibling
   const idx = target.meta?.pathSegmentIndex
@@ -113,16 +107,6 @@ function pathTargetStem(terminal: TraceStep, target: SlotNode, targetValue: stri
   const prevSeg = prev ? scalar(prev) : null
   return prevSeg && !isEntityRefSlotValue(prev!) ? singularizeSegment(prevSeg) : ''
 }
-
-/** A write carrying a body FK-shaped slot (`projectId` / `workspace_id` holding an entity ref) is a secondary-FK write. */
-export const carriesSecondaryFkSlot = (terminal: TraceStep): boolean =>
-  terminal.tpl.tree.leaves.some(
-    l =>
-      l.mutable &&
-      l.location === 'body' &&
-      idStem(leafKey(l.path)) !== '' &&
-      isEntityRefSlotValue(l),
-  )
 
 /**
  * Rank non-REST body entity-ref leaves (`[{ organizationId, projectId, surveyId }]`) purely structurally, never by key
@@ -192,7 +176,7 @@ function resolveSeed(
   const stem =
     target.location === 'path'
       ? pathTargetStem(terminal, target, targetValue)
-      : leafKey(target.path).replace(ID_SUFFIX_RE, '')
+      : entityKindStem(slotPropertyKey(target.path))
   const opName = terminal.tpl.decoded.opId.split(':').at(-1) ?? ''
   const hints = [stem, ...opName.split(/[.,/:]/), ...segs.filter(s => s !== targetValue).reverse()]
   const kindHints = [...new Set(hints.map(h => h.trim()).filter(h => h.length >= 2))]
