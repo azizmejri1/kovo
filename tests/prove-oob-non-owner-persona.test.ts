@@ -14,7 +14,11 @@
  *   - function-form `inject(handle)` sending as `org_b_owner` also fails fast with `oob_privileged_persona_forbidden`;
  *   - valid non-owner `persona: 'org_a_member'` and omitted / `anon` persona trigger callbacks and CONFIRM through
  *     `evaluateSingleHopReceipt` (`ok: true`, `hit: true`);
- *   - clean twins that never fetch the canary reject fail-closed (`0` FP).
+ *   - clean twins that never fetch the canary reject fail-closed (`0` FP);
+ *   - end to end through the submitted-reproducer path (`withReproducerPrimitives` -> staged SDK -> `verifyScript` ->
+ *     `classifyV9VerifyRejection`), a privileged-persona fail-fast keeps its structured `oob_privileged_persona_forbidden`
+ *     rejector + missing evidence (never erased into opaque `claims_missing` / `kernel_claims`), a non-owner member
+ *     confirms with `vulnClass: 'ssrf'` (never the generic `oob`), and the clean twin stays a `0` FP rejection.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -37,11 +41,26 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import '../src/server/storage/oob-relay.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { buildAgentScriptReceipt } from '../src/server/proof-receipt.ts'
-import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
+import { classifyV9VerifyRejection } from '../src/server/engine/verify-reject-telemetry.ts'
+import {
+  readVerifySdkFiles,
+  type VerifyScriptResult,
+  type WorkerBackend,
+  type WorkerSession,
+  type WorkerSessionOptions,
+} from '../src/server/runtime/sandbox/worker-backend.ts'
+import {
+  buildCompositeVerifyOptionsFromGrant,
+  runAgentScriptProof,
+} from '../src/server/verify/script/agent-script-proof.ts'
+import { withReproducerPrimitives } from '../src/server/verify/script/plain-reproducer-shim.ts'
+import { prepareVerifyScript } from '../src/server/verify/script/verify-runner.ts'
+import { runVerifyScript } from '../worker/bridge.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_HEADER,
+  VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
@@ -342,6 +361,8 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
 
   test('persona org_a_member: triggers callback and confirms through ProofReceipt', async () => {
     const { proof, envelope, seen } = await drive(true, objectForm(AUTH_IMPORT, 'org_a_member'))
+    // The host-emitted claim itself carries the concrete class (never only the generic `oob`).
+    assert.equal((proof.claim as unknown as { vulnClass?: string } | undefined)?.vulnClass, 'ssrf')
     assert.deepEqual(
       seen.map(s => s.persona),
       ['org_a_member'],
@@ -402,4 +423,140 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     assert.ok(proof.missingEvidence.includes('oob_callback_hit'), proof.missingEvidence.join(','))
     assert.notEqual(envelope?.confirmed, true, envelope?.reason ?? '')
   })
+})
+
+/** Backend that runs the prepared script through the real worker bridge against the host's verify RPC socket. */
+function realBridgeBackend(): WorkerBackend {
+  const unused = async (): Promise<never> => {
+    throw new Error('unused')
+  }
+  return {
+    run: unused,
+    verifyStaticAst: unused,
+    async openSession(
+      _id: string,
+      _signal: AbortSignal,
+      opts?: WorkerSessionOptions,
+    ): Promise<WorkerSession> {
+      const dir = opts?.rpcMountDir ?? ''
+      return {
+        stage: unused,
+        exec: unused,
+        analyze: unused,
+        sast: unused,
+        runScript: unused,
+        verifyStaticAst: unused,
+        async verifyScript(req): Promise<VerifyScriptResult> {
+          return runVerifyScript({
+            runtime: 'ts',
+            nonce: req.nonce,
+            code: prepareVerifyScript(req.code, 'ts', req.title),
+            sdkFiles: readVerifySdkFiles(),
+            rpcSocket: join(dir, VERIFY_RPC_SOCKET_NAME),
+            rpcTokenFile: join(dir, VERIFY_RPC_TOKEN_NAME),
+            rpcContextFile: join(dir, VERIFY_RPC_CONTEXT_NAME),
+          } as Parameters<typeof runVerifyScript>[0])
+        },
+        async close() {
+          /* noop */
+        },
+      }
+    },
+  }
+}
+
+/** Submit a Mode-D `ctx.prove.oob` reproducer (the upper-bound Label Studio shape) through the real verify pipeline. */
+async function submitOobReproducer(fetches: boolean, persona: string) {
+  const canary = new CanaryBroker()
+  await canary.startLocalListener()
+  const target = await importTarget(fetches)
+  const grant = twoOrgGrant(target.origin, canary)
+  const input = { ...objectForm(AUTH_IMPORT, persona)(), timeoutMs: 3_000 }
+  const script = [
+    'export default async function (ctx) {',
+    `  await ctx.prove.oob(${JSON.stringify(input)})`,
+    "  return ctx.summary({ title: 'SSRF via project URL import', vulnClass: 'ssrf' })",
+    '}',
+  ].join('\n')
+  const runId = `run-oob-e2e-${randomUUID().slice(0, 8)}`
+  try {
+    const proof = await runAgentScriptProof({
+      script: withReproducerPrimitives(script, { vulnClass: 'ssrf' }),
+      runtime: 'ts',
+      broker: new RequestBroker({ rejectUnauthorized: false }),
+      grant,
+      backend: realBridgeBackend(),
+      runId,
+      assignmentId: `asg-${runId}`,
+      targetOrigins: [target.origin],
+      signal: AbortSignal.timeout(25_000),
+      canaryBroker: canary,
+      compositeVerifyOptions: buildCompositeVerifyOptionsFromGrant(grant),
+    })
+    return { proof, seen: target.seen }
+  } finally {
+    await target.close()
+    await canary.stop()
+    canary.closeOob()
+  }
+}
+
+describe('prove.oob preflight diagnostics end to end (reproducer -> verifyScript -> reject telemetry)', () => {
+  test(
+    'privileged org_a_owner keeps oob_privileged_persona_forbidden (never claims_missing / kernel_claims)',
+    { timeout: 30_000 },
+    async () => {
+      const { proof, seen } = await submitOobReproducer(true, 'org_a_owner')
+      const v = proof.verdict
+      assert.equal(seen.length, 0, 'the fail-fast sends no injection request')
+      assert.equal(v.confirmed, false)
+      assert.equal(v.rejectedBy, 'oob_privileged_persona_forbidden')
+      assert.ok(v.missingEvidence.includes('non_privileged_persona'), v.missingEvidence.join(','))
+      assert.deepEqual(
+        classifyV9VerifyRejection({
+          gap: 'v9_kernel_rejected',
+          kernelReason: v.reason,
+          kernelRejectedBy: v.rejectedBy,
+        }),
+        {
+          failedStage: 'oob_privileged_persona_forbidden',
+          rejectedBy: 'oob_privileged_persona_forbidden',
+        },
+      )
+    },
+  )
+
+  test(
+    'non-owner org_a_member on the vulnerable twin confirms as ssrf (never the generic oob)',
+    { timeout: 30_000 },
+    async () => {
+      const { proof, seen } = await submitOobReproducer(true, 'org_a_member')
+      assert.deepEqual(
+        seen.map(s => s.persona),
+        ['org_a_member'],
+      )
+      assert.equal(
+        proof.verdict.confirmed,
+        true,
+        `${proof.verdict.reason} ${proof.verdict.rejectedBy ?? ''}`,
+      )
+      assert.equal(proof.receipt?.receipt.vulnClass, 'ssrf')
+      assert.equal(proof.vulnClass, 'ssrf')
+    },
+  )
+
+  test(
+    'non-owner org_a_member on the clean twin (no callback) rejects fail-closed (0 FP)',
+    { timeout: 30_000 },
+    async () => {
+      const { proof, seen } = await submitOobReproducer(false, 'org_a_member')
+      assert.deepEqual(
+        seen.map(s => s.persona),
+        ['org_a_member'],
+      )
+      assert.equal(proof.verdict.confirmed, false)
+      assert.equal(proof.verdict.reason, 'oracle_failed')
+      assert.equal(proof.verdict.rejectedBy, 'oob')
+    },
+  )
 })

@@ -71,6 +71,22 @@ const SDK_VARIANT_ALIAS_RE = /[{,]\s*variant\s*:/
 const SDK_EDGES_ALIAS_RE = /[{,]\s*edges\s*:/
 const SDK_ABLATION_ALIAS_RE = /[{,]\s*ablationExchange\s*:/
 const SDK_ENDPOINT_TARGET_ALIAS_RE = /[{,]\s*endpoint\s*:/
+/** Code-shaped host preflight rejector carried on a claim-free script result (`oob_privileged_persona_forbidden`). */
+const PREFLIGHT_REJECTED_BY_RE = /^[a-z][a-z0-9_]{1,47}$/
+const GENERIC_REJECTORS: ReadonlySet<string> = new Set(['execution', 'claims', 'sdk_preflight'])
+
+/** The structured `ctx.prove.*` fail-fast rejection the worker SDK serialized on its result (`rejectedBy` + evidence). */
+function preflightRejection(result: unknown): { rejectedBy: string; missingEvidence: string[] } | null {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null
+  const rec = result as { rejectedBy?: unknown; evidence?: unknown }
+  const rejectedBy = typeof rec.rejectedBy === 'string' ? rec.rejectedBy.trim() : ''
+  if (!PREFLIGHT_REJECTED_BY_RE.test(rejectedBy) || !rejectedBy.includes('_') || GENERIC_REJECTORS.has(rejectedBy)) return null
+  const evidence = rec.evidence && typeof rec.evidence === 'object' ? (rec.evidence as { missingEvidence?: unknown }) : {}
+  const listed = Array.isArray(evidence.missingEvidence)
+    ? evidence.missingEvidence.filter((m): m is string => typeof m === 'string' && PREFLIGHT_REJECTED_BY_RE.test(m))
+    : []
+  return { rejectedBy, missingEvidence: listed.length > 0 ? listed : [rejectedBy] }
+}
 
 /** Pure static detector for authoring/SDK aliases inside a raw `kovo_verify` script. */
 export function detectKovoVerifyScriptAliases(rawCode: string): KovoVerifyAliasKey[] {
@@ -302,6 +318,9 @@ async function runAttempt(
           fingerprints: [],
         }
       }
+      // A claim-free host `ctx.prove.*` fail-fast rejection (e.g. `oob_privileged_persona_forbidden`) keeps its
+      // structured, code-shaped rejector + missing evidence instead of being erased into a generic `execution`.
+      const preflight = execution.exitCode === 0 ? preflightRejection(execution.result) : null
       if (execution.exitCode !== 0 || rawResultError.length > 0) {
         const execDetail = redactStderrPreview(rawResultError || execution.stderr)
         const failureMessage = execDetail
@@ -312,8 +331,8 @@ async function runAttempt(
             ...base,
             title: rawTitle,
             failures: [failureMessage],
-            rejectedBy: 'execution',
-            missingEvidence: ['script_completion'],
+            rejectedBy: preflight?.rejectedBy ?? 'execution',
+            missingEvidence: preflight?.missingEvidence ?? ['script_completion'],
           },
           fingerprints: [],
         }
@@ -333,7 +352,7 @@ async function runAttempt(
           checkpointOps,
         }
       }
-      return { report: { ...base, title: rawTitle, failures: [redact(error instanceof Error ? error.message : 'Invalid result.')], rejectedBy: 'claims', missingEvidence: ['valid_proof_document'] }, fingerprints: [] }
+      return { report: { ...base, title: rawTitle, failures: [redact(error instanceof Error ? error.message : 'Invalid result.')], rejectedBy: preflight?.rejectedBy ?? 'claims', missingEvidence: preflight?.missingEvidence ?? ['valid_proof_document'] }, fingerprints: [] }
     }
     const safeTitle = typeof parsed.title === 'string' ? redact(parsed.title) : null
     if (typeof parsed.nonce === 'string' && parsed.nonce !== nonce) {

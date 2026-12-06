@@ -300,10 +300,14 @@ export async function handleProveOob(
     promoted?: boolean
     subscriptionId?: string | null
   }
-  const claim: Extract<VerifyClaim, { kind: 'oob' }> = {
+  const oobVulnClass =
+    typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
+  // The concrete class (e.g. `ssrf`) rides the claim so confirmed receipts report it instead of the generic `oob`.
+  const claim: Extract<VerifyClaim, { kind: 'oob' }> & { vulnClass?: string } = {
     kind: 'oob',
     exchangeId: handle.exchangeId,
     expectHit: true,
+    ...(oobVulnClass !== 'blind_oob' ? { vulnClass: oobVulnClass } : {}),
     ...(message ? { message } : {}),
   }
   const canary = host.canaryBroker
@@ -320,8 +324,6 @@ export async function handleProveOob(
   const ok = check.passed && missingEvidence.length === 0
   // C13 S5 shadow: relay the oob-custody kernel verdict over the host-observed collector hits (non-gating until
   // the seam mints kernel-signed custody tokens and sends an inert-carrier twin).
-  const oobVulnClass =
-    typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
   const kernelCustody = injection
     ? dispatchNonAuthzCustody(
         oobCustodyRequest({

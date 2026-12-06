@@ -24,6 +24,7 @@ import { Execution } from '../src/server/execution.ts'
 import { hydrateWireCatalogFromStoredExchanges, openV9RunWorldState, releaseV9RunWorldState } from '../src/server/engine/run-world-state.ts'
 import type { Option7RunResult } from '../src/server/engine/option7-coordinator.ts'
 import { classifyV9VerifyRejection, toVerifyRejectCode, type V9VerifyGap } from '../src/server/engine/verify-reject-telemetry.ts'
+import { REGISTERED_SINGLE_HOP_RULES } from '../src/server/oracle-spec.ts'
 import { getRunWireCatalog, WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
@@ -111,6 +112,24 @@ test('every host verify gap classifies to a distinct, dogfood-accepted failedSta
   assert.deepEqual(classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: 'claims_missing', kernelRejectedBy: 'status_differential' }), { failedStage: 'claims_missing', rejectedBy: 'status_differential' })
   assert.equal(classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: 'confirmed' }).failedStage, 'receipt_unconfirmed')
   assert.equal(classifyV9VerifyRejection({ gap: 'v9_kernel_compile_failed', kernelReason: 'oracle_failed' }).failedStage, 'trace_compile_failed', 'host gaps never borrow kernel codes')
+})
+
+test('claim-free host preflight rejections keep their concrete code as the stage (never opaque claims_missing)', () => {
+  const kernel = (kernelRejectedBy: string | null) => classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: 'claims_missing', kernelRejectedBy })
+  for (const code of ['oob_privileged_persona_forbidden', 'boolean_privileged_persona_forbidden', 'missing_victim_seed_canary']) {
+    assert.deepEqual(kernel(code), { failedStage: code, rejectedBy: code })
+  }
+  // Generic runner buckets and kernel single-hop rule validators still settle as claims_missing.
+  assert.deepEqual(kernel('claims'), { failedStage: 'claims_missing', rejectedBy: 'kernel_claims' })
+  assert.deepEqual(kernel('execution'), { failedStage: 'claims_missing', rejectedBy: 'kernel_execution' })
+  assert.deepEqual(kernel(null), { failedStage: 'claims_missing', rejectedBy: 'confirmation_kernel' })
+  assert.deepEqual(kernel('sdk_preflight'), { failedStage: 'claims_missing', rejectedBy: 'sdk_preflight' })
+  // Every registered kernel single-hop rule validator stays a claims_missing validator, never a promoted stage.
+  for (const rule of REGISTERED_SINGLE_HOP_RULES) {
+    assert.equal(kernel(rule).failedStage, 'claims_missing', `${rule} must stay listed in NON_PREFLIGHT_REJECTORS`)
+  }
+  // Free-form text is never promoted into a stage.
+  assert.deepEqual(kernel('https://victim.example.com/x'), { failedStage: 'claims_missing', rejectedBy: 'confirmation_kernel' })
 })
 
 test('free-form or sensitive rejection inputs are refused, never rewritten into telemetry codes', () => {

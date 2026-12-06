@@ -31,6 +31,21 @@ const GAP_CODES: Readonly<Record<V9VerifyGap, V9VerifyRejectCodes>> = {
   v9_no_matched_host_exchanges: { failedStage: 'exchange_match_missing', rejectedBy: 'host_preflight' },
 }
 
+/**
+ * Rejectors that name no concrete preflight stage: generic runner buckets plus the kernel's own multi-word single-hop
+ * rule validators (`status_differential` stays a `claims_missing` validator, never a stage). Engine may not import the
+ * kernel oracle registry, so `tests/worldstate-personas-wiring.test.ts` pins this set against
+ * `REGISTERED_SINGLE_HOP_RULES` (single-word rules are namespaced to `kernel_*` and never promoted).
+ */
+const NON_PREFLIGHT_REJECTORS: ReadonlySet<string> = new Set([
+  'claims',
+  'execution',
+  'sdk_preflight',
+  'status_differential',
+  'conserved_balance',
+  'auth_bypass',
+])
+
 /** Final code shape (identical to the dogfood scorecard's acceptance shape): snake_case with >= 1 underscore. */
 export const VERIFY_REJECT_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/
 const MAX_CODE_LEN = 48
@@ -64,5 +79,11 @@ export function classifyV9VerifyRejection(input: {
   const reason = input.kernelReason?.trim().toLowerCase()
   const failedStage = reason === 'confirmed' ? 'receipt_unconfirmed' : toVerifyRejectCode(reason, 'kernel') ?? base.failedStage
   const rejectedBy = toVerifyRejectCode(input.kernelRejectedBy, 'kernel') ?? base.rejectedBy
+  // A concrete host/SDK preflight rejector (`oob_privileged_persona_forbidden`) IS the stage: never erase it into the
+  // opaque `claims_missing` a claim-free fail-fast result otherwise settles as.
+  const rawRejectedBy = input.kernelRejectedBy?.trim().toLowerCase()
+  if (failedStage === 'claims_missing' && rejectedBy === rawRejectedBy && !NON_PREFLIGHT_REJECTORS.has(rejectedBy)) {
+    return { failedStage: rejectedBy, rejectedBy }
+  }
   return { failedStage, rejectedBy }
 }

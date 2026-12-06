@@ -10,7 +10,8 @@
  *      proof arm carries a runtime persona — anonymous arms 401 on both predicates and can never settle a
  *      differential. Chatwoot arms use the attacker-eligible same-tenant peer (`org_a_member`, falling back to the
  *      victim only when no peer is seeded) because the owner is a forbidden shortcut persona at `attacker_provenance`;
- *      the Label Studio canary arm carries the runtime victim persona (`org_a_owner`).
+ *      the Label Studio canary arm carries the same peer (`org_a_member`, victim only when no peer is seeded) because
+ *      `prove.oob` fails fast on a privileged owner persona (`oob_privileged_persona_forbidden`).
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -200,10 +201,16 @@ test('source-verified routes land on the expected app surfaces', () => {
   const ssrf = String(labelStudio.turns(RT)[0]!.args.script)
   assert.match(ssrf, /\/api\/projects\/1\/import/)
   assert.match(ssrf, /ctx\.prove\.oob/)
-  // The import route is authenticated: the OOB inject arm holds the seeded owner persona.
+  // The import route is authenticated: the OOB inject arm holds the seeded non-owner peer (`prove.oob` forbids the
+  // privileged owner with `oob_privileged_persona_forbidden`).
   assert.deepEqual(
     [...ssrf.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
-    ['org_a_owner'],
+    ['org_a_member'],
+  )
+  assert.doesNotMatch(
+    ssrf,
+    /org_a_owner/,
+    'the OOB canary arm never carries the forbidden owner persona',
   )
   assert.match(ssrf, /"url=\{\{canaryUrl\}\}"/)
   // Label Studio 1.9.1 only reaches `tasks_from_url` (the SSRF fetch) for a form-encoded `url=` field; a JSON body is
@@ -299,15 +306,18 @@ test('authenticated proof arms follow the runtime roles (never anonymous, never 
   }
 
   const labelStudio = scriptOf('label-studio-ssrf-oob-vuln')
-  assert.deepEqual(
-    [...labelStudio.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
-    ['org_b_owner'],
-  )
+  // `rt.roles.peer ?? rt.roles.victim`: the seeded peer while one exists, never an owner.
+  assert.deepEqual(personasOf(labelStudio), ['org_b_member'])
   assert.doesNotMatch(
     labelStudio,
-    /org_a_owner/,
-    'the OOB canary arm never hardcodes the default owner',
+    /org_a_owner|org_b_owner/,
+    'the OOB canary arm never carries an owner while a peer exists',
   )
+  for (const id of ['label-studio-ssrf-oob-vuln', 'label-studio-ssrf-oob-clean']) {
+    assert.deepEqual(personasOf(scriptOf(id)), ['org_b_member'])
+    // No seeded peer: falls back to the runtime victim (still authenticated, never anonymous).
+    assert.deepEqual(personasOf(scriptOf(id, noPeer)), ['org_b_owner'])
+  }
   // The form-encoded SSRF carrier is generated from the runtime persona, not from a static credential literal.
   assert.match(labelStudio, /"body":"url=\{\{canaryUrl\}\}"/)
   assert.doesNotMatch(labelStudio, /Bearer /)

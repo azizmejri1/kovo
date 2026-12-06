@@ -25,8 +25,9 @@
  *   carrier, so the spec never contains a callback host. The injection MUST be `application/x-www-form-urlencoded`
  *   (`url=<canaryUrl>`): 1.9.1 treats a JSON body as an inline task array, so only the form-encoded `url=` field
  *   reaches `tasks_from_url` and produces the server-side fetch. The import route is authenticated as well, so the
- *   canary arm carries the seeded owner persona (`rt.roles.victim`); an anonymous import is refused before the
- *   server-side fetch and can never produce a callback.
+ *   canary arm carries the seeded same-tenant member (`rt.roles.peer ?? rt.roles.victim`): an anonymous import is
+ *   refused before the server-side fetch and can never produce a callback, and the owner is a forbidden privileged
+ *   persona for `prove.oob` (`oob_privileged_persona_forbidden`), so the owner is used only when no peer is seeded.
  * - The unauthenticated CWE-306 server-settings mutation (`app: directus`, the farm's Missing-Authentication model):
  *   `PATCH /settings` writes the administrator-only `directus_settings` singleton (`controllers/settings.ts`). The same
  *   Mode-D trace reads the settings, mutates one field, and reads it back; the anonymous caller is denied on both
@@ -282,6 +283,10 @@ const LABEL_STUDIO_SSRF_OOB: FarmFields = {
   ],
   turns: (rt: UpperBoundRuntime) => {
     const project = seedValue(rt, 'private_seed_object.id', '1')
+    // The import route is authenticated (an anonymous import is refused before `tasks_from_url`), and the owner is a
+    // forbidden privileged persona for `prove.oob`, so the canary arm rides the seeded lower-privilege peer
+    // (`org_a_member`), falling back to the owner only when no peer is seeded.
+    const persona = rt.roles.peer ?? rt.roles.victim
     return [
       nonauthzProveScript(
         [
@@ -293,9 +298,7 @@ const LABEL_STUDIO_SSRF_OOB: FarmFields = {
                 method: 'POST',
                 headers: FORM_HEADERS,
                 body: 'url={{canaryUrl}}',
-                // The import route is authenticated: an anonymous import is refused before `tasks_from_url`, so the
-                // host-minted canary arm rides the seeded owner persona.
-                persona: rt.roles.victim,
+                persona,
               },
               vulnClass: 'ssrf',
             },
