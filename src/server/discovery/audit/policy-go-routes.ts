@@ -212,93 +212,20 @@ function exprRoles(
   rolesOf: GoRolesOf,
   lowerRole: GoLowerRole,
   seen: Set<string>,
-  grants: GoGrantIndex = new Map(),
 ): string[] {
   const expr = rawExpr.replace(IDENT_RE, id =>
     admitsLowerDisjunct(id, rolesOf, lowerRole) ? ' '.repeat(id.length) : id,
   )
   const callee = calleeIdents(expr)
   const open = expr.indexOf('(')
-  const own = [
-    ...rolesOf(callee, open >= 0 ? expr.slice(open) : ''),
-    ...evaluatorRoles(expr, grants, rolesOf),
-  ]
+  const own = [...rolesOf(callee, open >= 0 ? expr.slice(open) : '')]
   for (const id of idents(expr)) {
     const def = aliases.get(id)
     if (def === undefined || seen.has(id)) continue
     seen.add(id)
-    own.push(...exprRoles(def, aliases, rolesOf, lowerRole, seen, grants))
+    own.push(...exprRoles(def, aliases, rolesOf, lowerRole, seen))
   }
   return uniq(own)
-}
-
-// ---- RBAC permission evaluators (`ac.EvalPermission(action)` resolved through `RoleRegistration` grant tables) ----
-
-/** Permission action key -> least-privileged ladder role granted it; `''` when a lower / unrecognized principal holds it. */
-type GoGrantIndex = ReadonlyMap<string, string>
-const REGISTRATION_RE = /\bRoleRegistration\s*\{/g
-const GRANT_LIST_RE = /\bGrants\s*:\s*\[\]\s*string\s*\{/
-const ACTION_FIELD_RE = /\bAction\s*:\s*(?:([\w.]+)|"([^"\n]*)")/g
-const EVALUATOR_RE = /\bEvalPermission\s*\(/g
-/** Action key of an action expression: the last identifier (`ac.ActionOrgUsersAdd`) or a string literal's value. */
-const actionKey = (expr: string): string | undefined => {
-  const t = expr.trim()
-  return /^"[^"]*"$/.test(t) ? t.slice(1, -1) : /^[\w.]+$/.test(t) ? idents(t).pop() : undefined
-}
-/** The less privileged of two ladder roles (`''` = open wins); ranking comes from the caller's `rolesOf` vocabulary. */
-const leastPrivileged = (a: string | undefined, b: string, rolesOf: GoRolesOf): string =>
-  a === undefined ? b : a === '' || b === '' ? '' : (rolesOf([], `${a} ${b}`).at(-1) ?? '')
-
-/**
- * Grant tables of `RoleRegistration{ Role: {..., Permissions: [{Action: X}]}, Grants: []string{...} }` literals across Go
- * files: every action maps to the least privileged role any registration grants it. A grant naming a lower ladder role
- * (`org.RoleViewer`) or no recognizable privileged role opens the action (`''`, fail-closed); unregistered actions are absent.
- */
-function collectGoPermissionGrants(
-  files: readonly RepoSourceFile[],
-  rolesOf: GoRolesOf,
-  lowerRole: GoLowerRole,
-): Map<string, string> {
-  const out = new Map<string, string>()
-  for (const f of files) {
-    if (f.ext !== '.go' || !f.text.includes('RoleRegistration')) continue
-    const masked = maskGoSource(f.text)
-    for (const m of masked.matchAll(REGISTRATION_RE)) {
-      const open = m.index + m[0].length - 1
-      const close = matchClose(masked, open)
-      const g = GRANT_LIST_RE.exec(masked.slice(open, close))
-      if (!g) continue
-      const gOpen = open + g.index + g[0].length - 1
-      let granted: string | undefined
-      for (const span of splitArgs(masked, gOpen, matchClose(masked, gOpen))) {
-        const ids = idents(f.text.slice(span[0], span[1]))
-        const roles = ids.some(id => camelWords(id).some(lowerRole)) ? [] : rolesOf(ids, '')
-        granted = leastPrivileged(granted, roles.at(-1) ?? '', rolesOf)
-      }
-      if (granted === undefined) continue
-      for (const a of f.text.slice(open, close).matchAll(ACTION_FIELD_RE)) {
-        const key = a[2] ?? idents(a[1]!).pop()
-        if (key) out.set(key, leastPrivileged(out.get(key), granted, rolesOf))
-      }
-    }
-  }
-  return out
-}
-
-/**
- * Roles of the scope-less `EvalPermission(action)` evaluators in a middleware expression. Fail-closed: any evaluator with
- * a scope argument (resource-scoped principals such as a team admin may hold it), an unregistered action, or an open grant
- * yields none; otherwise the least privileged granted role across them (a lower bound for both `EvalAny` and `EvalAll`).
- */
-function evaluatorRoles(expr: string, grants: GoGrantIndex, rolesOf: GoRolesOf): string[] {
-  let role: string | undefined
-  for (const m of expr.matchAll(EVALUATOR_RE)) {
-    const open = m.index + m[0].length - 1
-    const args = splitArgs(expr, open, matchClose(expr, open))
-    const key = args.length === 1 ? actionKey(expr.slice(args[0]![0], args[0]![1])) : undefined
-    role = leastPrivileged(role, (key !== undefined ? grants.get(key) : undefined) ?? '', rolesOf)
-  }
-  return role ? [role] : []
 }
 
 const lineAt = (text: string, idx: number): number => text.slice(0, idx).split('\n').length
@@ -347,7 +274,6 @@ function fileRoutes(
   f: RepoSourceFile,
   rolesOf: GoRolesOf,
   lowerRole: GoLowerRole,
-  grants: GoGrantIndex,
 ): GoRouteBinding[] {
   const { text } = f
   const masked = maskGoSource(text)
@@ -373,7 +299,7 @@ function fileRoutes(
     ])
   }
   const roles = (s: Span): string[] =>
-    exprRoles(text.slice(s[0], s[1]), aliasesAt(s[0]), rolesOf, lowerRole, new Set(), grants)
+    exprRoles(text.slice(s[0], s[1]), aliasesAt(s[0]), rolesOf, lowerRole, new Set())
   const topFuncAt = (idx: number): number => masked.lastIndexOf('\nfunc ', idx)
   const uses: UseCall[] = []
   for (const m of masked.matchAll(USE_RE)) {
@@ -484,7 +410,6 @@ export function collectGoRouteTable(
   rolesOf: GoRolesOf,
   lowerRole: GoLowerRole,
 ): GoRouteBinding[] {
-  const grants = collectGoPermissionGrants(files, rolesOf, lowerRole)
   return files
     .filter(
       f =>
@@ -493,7 +418,7 @@ export function collectGoRouteTable(
           f.text,
         ),
     )
-    .flatMap(f => fileRoutes(f, rolesOf, lowerRole, grants))
+    .flatMap(f => fileRoutes(f, rolesOf, lowerRole))
 }
 
 // ---- binding onto extractor handler units ---------------------------------------------------------------------

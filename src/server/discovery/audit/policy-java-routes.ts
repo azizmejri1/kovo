@@ -74,6 +74,11 @@ const CONST_INIT_RE = /\b([A-Z][A-Z0-9_]*)\s*=\s*new\s+([A-Z]\w*)\s*\(/g
 const stripComments = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ')
 const lineAt = (text: string, idx: number): number => text.slice(0, idx).split('\n').length
+/** Trimmed source line starting at `idx` (through end of file when it is the last line). */
+const lineTextAt = (text: string, idx: number): string => {
+  const eol = text.indexOf('\n', idx)
+  return (eol < 0 ? text.slice(idx) : text.slice(idx, eol)).trim()
+}
 const idents = (s: string): string[] => s.match(/[A-Za-z_$][\w$]*/g) ?? []
 const joinPath = (...parts: readonly string[]): string =>
   `/${parts
@@ -233,7 +238,7 @@ function bodyRightChecks(
       out.push({
         roles,
         line: lineAt(text, idx),
-        text: text.slice(idx, text.indexOf('\n', idx)).trim().slice(0, 160),
+        text: lineTextAt(text, idx),
       })
   }
   for (const m of seg.matchAll(HAS_CHECK_RE)) {

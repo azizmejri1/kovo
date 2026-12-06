@@ -1,6 +1,6 @@
 /**
  * Polyglot canonical-OperationKey role premises: NestJS GraphQL class / factory guards, Rails Pundit headless (symbol)
- * policies, Go RBAC permission evaluators resolved through `RoleRegistration` grant tables, and Java JAX-RS resources
+ * policies, Go route-group middleware (chi pathless `Group` + `Use`, `With` chains), and Java JAX-RS resources
  * (interface `@Path` + implementing bodies, `Right.X` checks with structural right implication). Every positive case
  * has a clean-twin / open-route negative control that must emit ZERO premises, and every premise key is the canonical
  * `OperationKey`. `resolveVerifiedRolePremise` is the one fail-closed lookup consumers use.
@@ -233,68 +233,43 @@ test('Rails clean twin: member-open symbol policies emit ZERO premises', () => {
   assert.deepEqual(premises(m), [])
 })
 
-// ---- Go RBAC permission evaluators ----------------------------------------------------------------------------------
+// ---- Go route-group middleware ------------------------------------------------------------------------------------
 
-const goApp = (writerGrants: string): Files => ({
-  'pkg/api/accesscontrol.go': `package api
-func (hs *HTTPServer) declareFixedRoles() error {
-	usersReader := ac.RoleRegistration{
-		Role: ac.RoleDTO{
-			Name: "fixed:org.users:reader",
-			Permissions: []ac.Permission{
-				{Action: ac.ActionOrgUsersRead, Scope: ac.ScopeUsersAll},
-			},
-		},
-		Grants: []string{string(org.RoleAdmin), string(org.RoleViewer)},
-	}
-	usersWriter := ac.RoleRegistration{
-		Role: ac.RoleDTO{
-			Name: "fixed:org.users:writer",
-			Permissions: ac.ConcatPermissions(usersReader.Role.Permissions, []ac.Permission{
-				{Action: ac.ActionOrgUsersAdd, Scope: ac.ScopeUsersAll},
-				{Action: ac.ActionOrgUsersRemove, Scope: ac.ScopeUsersAll},
-			}),
-		},
-		Grants: []string{${writerGrants}},
-	}
-	return hs.ac.DeclareFixedRoles(usersReader, usersWriter)
-}
-`,
-  'pkg/api/api.go': `package api
-func (hs *HTTPServer) registerRoutes() {
-	reqSignedIn := middleware.ReqSignedIn
-	authorize := ac.Middleware(hs.AccessControl)
-	r := hs.RouteRegister
-	r.Group("/api", func(apiRoute routing.RouteRegister) {
-		apiRoute.Group("/org", func(orgRoute routing.RouteRegister) {
-			orgRoute.Get("/users", authorize(ac.EvalPermission(ac.ActionOrgUsersRead)), routing.Wrap(hs.GetOrgUsers))
-			orgRoute.Post("/users", authorize(ac.EvalPermission(ac.ActionOrgUsersAdd)), routing.Wrap(hs.AddOrgUser))
-			orgRoute.Delete("/users/:userId", authorize(ac.EvalPermission(ac.ActionOrgUsersRemove, userIDScope)), routing.Wrap(hs.RemoveOrgUser))
-			orgRoute.Patch("/users/:userId", authorize(ac.EvalPermission(ac.ActionOrgUsersUnregistered)), routing.Wrap(hs.UpdateOrgUser))
+const goApp = (writeGuard: string): Files => ({
+  'internal/api/router.go': `package api
+func (s *Server) routes(r chi.Router) {
+	r.Use(middleware.RequestID)
+	r.Route("/api", func(r chi.Router) {
+		r.Group(func(r chi.Router) {
+			r.Use(${writeGuard})
+			r.Post("/org/users", s.AddOrgUser)
 		})
-	}, reqSignedIn)
+		r.With(${writeGuard}).Delete("/org/users/{userID}", s.RemoveOrgUser)
+		r.Get("/org/users", s.GetOrgUsers)
+	})
 }
 `,
-  'pkg/api/org_users.go': `package api
-func (hs *HTTPServer) GetOrgUsers(c *Ctx) response.Response { return nil }
-func (hs *HTTPServer) AddOrgUser(c *Ctx) response.Response { return nil }
-func (hs *HTTPServer) RemoveOrgUser(c *Ctx) response.Response { return nil }
-func (hs *HTTPServer) UpdateOrgUser(c *Ctx) response.Response { return nil }
+  'internal/api/org_users.go': `package api
+func (s *Server) GetOrgUsers(w http.ResponseWriter, r *http.Request) {}
+func (s *Server) AddOrgUser(w http.ResponseWriter, r *http.Request) {}
+func (s *Server) RemoveOrgUser(w http.ResponseWriter, r *http.Request) {}
 `,
 })
 
-test('Go: a scope-less EvalPermission whose action only admin is granted binds an admin premise to the full route', () => {
-  const m = modelOf(goApp('string(org.RoleAdmin)'))
-  // GET: a Viewer grant opens it; DELETE: a scoped evaluator (resource principals); PATCH: unregistered action.
-  assert.deepEqual(premises(m), ['POST /api/org/users [admin]'])
+test('Go: chi pathless-group Use and With middleware bind an admin premise to the full METHOD /path', () => {
+  assert.deepEqual(premises(modelOf(goApp('RequireOrgAdmin'))), [
+    'DELETE /api/org/users/{userID} [admin]',
+    'POST /api/org/users [admin]',
+  ])
 })
 
-test('Go clean twin: an Editor (lower ladder role) grant opens the evaluator => ZERO premises', () => {
-  assert.deepEqual(premises(modelOf(goApp('string(org.RoleAdmin), string(org.RoleEditor)'))), [])
+test('Go clean twin: lower-role / authn-only / unrecognized middleware => ZERO premises', () => {
+  assert.deepEqual(premises(modelOf(goApp('RequireEditor'))), [])
+  assert.deepEqual(premises(modelOf(goApp('middleware.RequireSignedIn'))), [])
   assert.deepEqual(
-    premises(modelOf(goApp('ac.SomeCustomPrincipal'))),
+    premises(modelOf(goApp('mw.Custom(cfg)'))),
     [],
-    'an unrecognized grant is fail-closed',
+    'an unrecognized guard is fail-closed',
   )
 })
 
@@ -429,7 +404,7 @@ test('every extracted premise key is the canonical OperationKey', () => {
       'src/api-key/api-key.resolver.ts': nestResolver,
     }),
     modelOf(railsApp('@account_user.administrator?')),
-    modelOf(goApp('string(org.RoleAdmin)')),
+    modelOf(goApp('RequireOrgAdmin')),
     modelOf(javaApp(PROGRAM_CHECK)),
   ]
   for (const m of models) {
