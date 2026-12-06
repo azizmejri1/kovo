@@ -12,8 +12,10 @@
  *
  * Scope: same file, or (C21) the same router / action directory (one-procedure-per-file tRPC routers, Next.js
  * action folders) when the sibling enforces an explicit admin-or-higher guard and the handler is a mutation.
+ * GraphQL resolvers key every operation on its own field, so a weakly guarded resolver mutation instead attests against
+ * >= 2 admin-or-higher guarded mutations on the same resource stem in the same resolver file (`gqlResolverSiblings`).
  */
-import { dirname } from 'node:path'
+import { basename, dirname } from 'node:path'
 import type { RepoSourceIndex } from './data-access-obligations.ts'
 import {
   extractPolicyModel,
@@ -21,6 +23,7 @@ import {
   rankRoles,
   ROLE_RANK,
   type ExtractedRolePremise,
+  type GuardLevelLead,
   type PolicyModel,
 } from './policy-model-extractor.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
@@ -144,8 +147,81 @@ function attestedSibling(
   )
 }
 
+const GQL_MUTATION_RE = /#gql:mutation:([\w$]+)$/
+const GQL_GROUP_MIN = 2
+/** Resource stem of a resolver file (`workspace-member.resolver.ts` -> `workspacemember`). */
+const fileStem = (file: string): string =>
+  (basename(file).split('.')[0] ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+/** Model view the GraphQL resolver sibling fallback reads (weak-guard leads are optional: absent => fail closed). */
+type PremiseModel = Pick<PolicyModel, 'rolePremises'> &
+  Partial<Pick<PolicyModel, 'guardLevelLeads'>>
+interface GqlResolverSiblings {
+  readonly lead: GuardLevelLead
+  readonly opId: string
+  readonly stem: string
+  /** Least privileged role every counted sibling requires (admin-or-higher). */
+  readonly floor: string
+  readonly siblings: readonly { readonly premise: ExtractedRolePremise; readonly opId: string }[]
+}
+
+/**
+ * GraphQL resolver sibling group for the mutation `key`: the probed mutation is a weakly guarded (no / authn-only guard)
+ * resolver mutation with NO verified premise of its own, and its resolver file carries >= 2 DISTINCT other mutations with
+ * a verified admin-or-higher guard premise. The probed and counted mutations must all name the file's resource stem, so
+ * a stray admin mutation in an unrelated resolver never flags user-self-service mutations. Never on a query / read.
+ */
+function gqlResolverSiblings(model: PremiseModel, key: string): GqlResolverSiblings | undefined {
+  const opId = GQL_MUTATION_RE.exec(key)?.[1]
+  if (!opId || READ_KEY_RE.test(key) || !model.guardLevelLeads) return undefined
+  // The probed operation's own white-box guard / schema annotation (any role, incl. member) always wins (fail-closed).
+  const own = (p: ExtractedRolePremise): boolean =>
+    p.kind !== 'sibling_handler_premise' && sameOperation(p.operationHint, key)
+  if (model.rolePremises.some(own)) return undefined
+  const lead = model.guardLevelLeads.find(
+    l =>
+      l.sensitivity !== 'privileged_read' &&
+      (l.guardStrengthTier === 'none' || l.guardStrengthTier === 'authn_only') &&
+      l.routeHint !== undefined &&
+      sameOperation(l.routeHint, key),
+  )
+  const stem = lead ? fileStem(lead.file) : ''
+  if (!lead || stem.length < 3 || !opId.toLowerCase().includes(stem)) return undefined
+  const byOp = new Map<string, ExtractedRolePremise>()
+  for (const p of model.rolePremises) {
+    const sib = GQL_MUTATION_RE.exec(p.operationHint)?.[1]
+    if (!sib || p.kind === 'sibling_handler_premise' || p.file !== lead.file || sib === opId)
+      continue
+    if (!sib.toLowerCase().includes(stem) || rankOf(floorOf(p.requiredRoles)) > rankOf('admin'))
+      continue
+    const prev = byOp.get(sib)
+    if (!prev || rankOf(floorOf(p.requiredRoles)) > rankOf(floorOf(prev.requiredRoles)))
+      byOp.set(sib, p)
+  }
+  if (byOp.size < GQL_GROUP_MIN) return undefined
+  const siblings = [...byOp].map(([sib, premise]) => ({ premise, opId: sib }))
+  const floor = rankRoles(siblings.map(s => floorOf(s.premise.requiredRoles)!)).at(-1)!
+  return { lead, opId, stem, floor, siblings }
+}
+
+function gqlSiblingPremise(model: PremiseModel, key: string): VerifiedRolePremise | undefined {
+  const g = gqlResolverSiblings(model, key)
+  if (!g) return undefined
+  const names = g.siblings.map(s => s.opId)
+  return {
+    operationKey: key,
+    requiredRole: g.floor,
+    kind: 'sibling_handler_premise',
+    resource: g.stem,
+    file: g.lead.file,
+    line: g.lead.line,
+    evidenceSummary:
+      `${g.siblings.length} sibling resolver mutation(s) on ${g.stem} (${names.join(', ')}) enforce ${g.floor}; ` +
+      `${g.opId} enforces no role guard`,
+  }
+}
+
 function resolvePremise(
-  model: Pick<PolicyModel, 'rolePremises'>,
+  model: PremiseModel,
   operationKey: string,
   withSiblings: boolean,
 ): VerifiedRolePremise | undefined {
@@ -156,7 +232,8 @@ function resolvePremise(
       (p.kind !== 'sibling_handler_premise' || (withSiblings && attestedSibling(model, p, key))),
   )
   const floors = hits.map(p => floorOf(p.requiredRoles))
-  if (floors.length === 0 || floors.some(r => r === undefined)) return undefined
+  if (floors.length === 0) return withSiblings ? gqlSiblingPremise(model, key) : undefined
+  if (floors.some(r => r === undefined)) return undefined
   const requiredRole = rankRoles(floors as string[]).at(-1)!
   const p = hits[floors.indexOf(requiredRole)]!
   return {
@@ -175,10 +252,11 @@ function resolvePremise(
  * shape: REST template, `#gql:` / `#next-action:` suffix, tRPC procedure path), normalized to the canonical
  * `OperationKey` the extractor emits. A sibling-handler premise (an UNGUARDED handler) counts only when attested by a
  * verified sibling guard (`attestedSibling`); a key bound by several premises resolves to the least privileged role any
- * of them requires; no privileged premise => `undefined`.
+ * of them requires; no privileged premise => `undefined`. An unpremised weakly guarded GraphQL resolver mutation resolves
+ * its same-file resolver sibling group (`gqlResolverSiblings`) when the model carries its weak-guard leads.
  */
 export function resolveVerifiedRolePremise(
-  model: Pick<PolicyModel, 'rolePremises'>,
+  model: PremiseModel,
   operationKey: string,
 ): VerifiedRolePremise | undefined {
   return resolvePremise(model, operationKey, true)
@@ -206,7 +284,14 @@ export function attestSiblingRolePremise(
   const handlerFile = lead?.file ?? handlerRules[0]?.file ?? levelLead?.file
   if (!handlerFile) return no('handler_not_found')
   const siblingRules = model.rules.filter(r => is(siblingRef, r.enclosingSymbol, r.routeHint))
-  if (siblingRules.length === 0) return no('sibling_not_found')
+  if (siblingRules.length === 0) {
+    const handlerKey =
+      opts.operationKey ?? lead?.routeHint ?? levelLead?.routeHint ?? handlerRef.trim()
+    return (
+      gqlSiblingAttestation(model, canonicalRoleOperationKey(handlerKey), siblingRef) ??
+      no('sibling_not_found')
+    )
+  }
   const siblingRoles = rankRoles(privRoles(siblingRules.map(r => r.role)))
   if (siblingRoles.length === 0) return no('sibling_not_privileged')
   // Least-privileged role the sibling accepts: the actor must sit below it (conservative 0-FP direction).
@@ -263,5 +348,43 @@ export function attestSiblingRolePremise(
     kernelBindable,
     premise,
     file: handlerFile,
+  }
+}
+
+/**
+ * GraphQL resolver fallback of `attestSiblingRolePremise`: the cited sibling must be one of the >= 2 admin-or-higher
+ * guarded mutations of the handler mutation's same-file resolver sibling group (`gqlResolverSiblings`). Advisory only
+ * (`scope: 'sibling'`, never kernel-bindable).
+ */
+function gqlSiblingAttestation(
+  model: PremiseModel,
+  key: string,
+  siblingRef: string,
+): SiblingRoleAttestation | undefined {
+  const g = gqlResolverSiblings(model, key)
+  const ref = siblingRef.trim()
+  const sib = g?.siblings.find(
+    s => s.opId.toLowerCase() === ref.toLowerCase() || sameOperation(ref, s.premise.operationHint),
+  )
+  if (!g || !sib) return undefined
+  const siblingRoles = rankRoles(privRoles(sib.premise.requiredRoles))
+  return {
+    attested: true,
+    handlerRoles: [],
+    siblingRoles,
+    requiredRole: g.floor,
+    kernelBindable: false,
+    premise: {
+      kind: 'whitebox_guard',
+      hostVerified: true,
+      operationKey: key,
+      requiredRole: g.floor,
+      scope: 'sibling',
+      file: sib.premise.file,
+      line: sib.premise.line,
+      symbol: sib.opId,
+      guardPattern: `${sib.premise.kind} on ${sib.opId} requires ${siblingRoles.join('|')}`,
+    },
+    file: g.lead.file,
   }
 }
