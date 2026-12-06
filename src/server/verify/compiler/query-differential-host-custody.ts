@@ -12,18 +12,60 @@
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { uncitedBooleanPairRound } from '../../proof-kernel/boolean-differential.ts'
 import { buildAgentScriptReceipt, verifyReceipt } from '../../proof-receipt.ts'
+import { BOOLEAN_DIFF_SCRIPT_EXAMPLE } from '../inline/differential-arg-shaping.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import { NonAuthzHostCustodyMissingError } from './non-authz-host-custody.ts'
 
 type Fact = Readonly<HostExchangeFact>
 export type QueryDifferentialOracle = 'sqli_boolean' | 'sqli_error' | 'nosqli'
 
-const BOOLEAN_CUSTODY_HINT =
-  'Run verify_finding({ oracle, script }) with ctx.prove.booleanDiff({ baseline, control, variant, booleanBase }) ' +
-  'so the host mints and stamps the boolean pair, then cite EVERY host round (baseline/true/false) it recorded.'
+/**
+ * Oracle-specific actionable recovery hint for `query_differential` custody gaps.
+ * - Mode A `sqli_boolean` / `nosqli`: never asks the model to cite more raw `http_send` rounds;
+ *   points straight to Mode D script proof via `ctx.prove.booleanDiff`.
+ * - `sqli_error`: never auto-relabels `oracle`; explains error-only evidence cannot confirm and
+ *   shows concrete templates for `ctx.prove.booleanDiff`, `ctx.prove.timingDiff`, and `ctx.prove.injection`.
+ */
+export function queryDifferentialCustodyHint(
+  oracle: QueryDifferentialOracle,
+  failureCode: string,
+): string {
+  if (oracle === 'sqli_error') {
+    return (
+      `No error-only proof (raw http_send unstamped): "sqli_boolean" ${BOOLEAN_DIFF_SCRIPT_EXAMPLE} ` +
+      '| blind_time_sqli ctx.prove.timingDiff | ctx.prove.injection'
+    )
+  }
+  if (failureCode === 'uncited_boolean_pair_round') {
+    return (
+      'Cited exchanges omitted a round of the host-minted boolean pair; pass every stamped ' +
+      `baseline/true/false exchangeId from that ctx.prove.booleanDiff call, or re-run verify_finding({ oracle: "${oracle}", script }).`
+    )
+  }
+  if (failureCode === 'host_boolean_pair_custody_missing') {
+    return (
+      `Raw http_send citations carry no hostBooleanPair stamp; switch to verify_finding({ oracle: "${oracle}", script }) ` +
+      `with ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}.`
+    )
+  }
+  return (
+    `Run verify_finding({ oracle: "${oracle}", script }) with ${BOOLEAN_DIFF_SCRIPT_EXAMPLE} ` +
+    'so the host mints and stamps a complete baseline plus >=2 paired true/false rounds.'
+  )
+}
 
-const missing = (code: string, reason: string, evidence: readonly string[]): never => {
-  throw new NonAuthzHostCustodyMissingError(code, reason, evidence, BOOLEAN_CUSTODY_HINT)
+const missing = (
+  oracle: QueryDifferentialOracle,
+  code: string,
+  reason: string,
+  evidence: readonly string[],
+): never => {
+  throw new NonAuthzHostCustodyMissingError(
+    code,
+    reason,
+    evidence,
+    queryDifferentialCustodyHint(oracle, code),
+  )
 }
 
 const toOutcomeExchange = (fact: Fact) => ({
@@ -51,6 +93,7 @@ export function queryDifferentialCustodyFromFacts(
   const unstamped = facts.filter(f => !f.hostBooleanPair)
   if (!factLog || facts.length === 0 || unstamped.length > 0) {
     missing(
+      oracle,
       'host_boolean_pair_custody_missing',
       `${oracle}: ${unstamped.length || facts.length} cited exchange(s) carry no host-minted hostBooleanPair stamp; ` +
         'worker-selected requests are never boolean differential arms.',
@@ -63,6 +106,7 @@ export function queryDifferentialCustodyFromFacts(
   const skipped = uncitedBooleanPairRound(log.toReceiptTranscript().entries ?? [], cited)
   if (skipped) {
     missing(
+      oracle,
       'uncited_boolean_pair_round',
       `${oracle}: cited exchanges omit host round ${skipped} of a cited host-minted boolean pair challenge.`,
       ['uncited_boolean_pair_round'],
@@ -72,6 +116,7 @@ export function queryDifferentialCustodyFromFacts(
   const [baselines, trues, falses] = [byArm('baseline'), byArm('true'), byArm('false')]
   if (baselines.length === 0 || trues.length < 2 || trues.length !== falses.length) {
     missing(
+      oracle,
       'host_boolean_pair_rounds_incomplete',
       `${oracle}: host-stamped arms (${baselines.length} baseline / ${trues.length} true / ${falses.length} false) ` +
         'do not form a baseline plus >=2 paired true/false rounds.',
@@ -96,6 +141,7 @@ export function queryDifferentialCustodyFromFacts(
   })
   if (!built) {
     return missing(
+      oracle,
       'host_boolean_pair_custody_missing',
       `${oracle}: host-stamped arms could not assemble a boolean differential receipt.`,
       ['host_boolean_pair_custody_missing'],
@@ -104,6 +150,7 @@ export function queryDifferentialCustodyFromFacts(
   const verdict = verifyReceipt(built.receipt, built.transcript, runId ? { runId } : {})
   if (!verdict.confirmed) {
     missing(
+      oracle,
       'host_boolean_pair_custody_rejected',
       `${oracle}: host boolean custody gate rejected: ${verdict.reason}`.slice(0, 400),
       [verdict.failureCode ?? 'verified_host_boolean_pair_round'],

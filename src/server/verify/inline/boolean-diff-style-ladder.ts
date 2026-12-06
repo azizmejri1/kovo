@@ -11,11 +11,14 @@ import {
   normalizeStructuralTokens,
   structuralDiffNormalized,
 } from '../../kernel/support/structural-diff.ts'
+import type { RunScope } from '../../core/fx/run-scope.ts'
 import {
   defaultHostMintedOracle,
   type HostMintedBooleanPairChallenge,
   type HostMintedTimingChallenge,
 } from '../../proof-receipt.ts'
+import { deferRunCleanup, liveRunScope } from '../../run-disposers.ts'
+import { booleanParityDefectHint, type BooleanParityDefect } from './boolean-diff-arm-normalizer.ts'
 import {
   armPersonaOf,
   booleanStyleLadderForEmbedding,
@@ -110,6 +113,106 @@ export interface PreparedDifferentialPlan {
   readonly startRound: number
 }
 
+export interface BooleanDiffPreflightRejection {
+  readonly rejectedBy: string
+  readonly reason: string
+  readonly missingEvidence: readonly string[]
+  readonly parityDefect?: BooleanParityDefect
+  readonly hint?: string
+  readonly endpoint?: string | null
+  readonly transcriptExchangeIds: readonly string[]
+  readonly recordedAtMs: number
+}
+
+const PREFLIGHT_TTL_MS = 10 * 60_000
+const scopePreflightRejections = new WeakMap<RunScope, BooleanDiffPreflightRejection[]>()
+
+/** Record a host `ctx.prove.booleanDiff` preflight rejection on the run's `RunScope` so Mode D preserves it. */
+function recordBooleanDiffPreflightRejection(
+  runId: string,
+  rejection: Omit<BooleanDiffPreflightRejection, 'recordedAtMs'>,
+): void {
+  const scope = liveRunScope(runId)
+  if (!scope) return
+  const now = Date.now()
+  const active = (scopePreflightRejections.get(scope) ?? []).filter(
+    r => now - r.recordedAtMs <= PREFLIGHT_TTL_MS,
+  )
+  active.push({ ...rejection, recordedAtMs: now })
+  scopePreflightRejections.set(scope, active)
+  deferRunCleanup(runId, 'boolean-diff-preflight-rejections', () => {
+    scopePreflightRejections.delete(scope)
+  })
+}
+
+/** Match and consume the latest preflight rejection for an unstamped `query_differential` transcript. */
+export function consumeBooleanDiffPreflightRejection(
+  runId: string,
+  transcriptExchangeIds: readonly string[],
+): BooleanDiffPreflightRejection | null {
+  const scope = liveRunScope(runId)
+  const list = scope ? scopePreflightRejections.get(scope) : undefined
+  if (!scope || !list || list.length === 0) return null
+  const idSet = new Set(transcriptExchangeIds)
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const entry = list[i]!
+    if (
+      entry.transcriptExchangeIds.length > 0 &&
+      entry.transcriptExchangeIds.every(id => idSet.has(id))
+    ) {
+      list.splice(i, 1)
+      if (list.length === 0) scopePreflightRejections.delete(scope)
+      return entry
+    }
+  }
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]!.transcriptExchangeIds.length === 0) {
+      const [entry] = list.splice(i, 1)
+      if (list.length === 0) scopePreflightRejections.delete(scope)
+      return entry!
+    }
+  }
+  return null
+}
+
+export function classifyBoolParityDefect(reason: string): BooleanParityDefect {
+  const low = reason.toLowerCase()
+  if (low.includes('standalone')) return 'standalone_predicate_forbidden'
+  if (low.includes('empty')) return 'empty_boolean_base'
+  if (low.includes('non-predicate')) return 'baseline_contains_predicate'
+  if (low.includes('opposite')) return 'same_truth_predicates'
+  if (low.includes('baseline')) return 'baseline_base_value_mismatch'
+  return 'arm_base_value_mismatch'
+}
+
+function recordBooleanRejection(
+  host: ProveHandlerHost,
+  verdict: Record<string, unknown>,
+  parityDefect?: BooleanParityDefect,
+): void {
+  const rejectedBy = typeof verdict.rejectedBy === 'string' ? verdict.rejectedBy : ''
+  if (!rejectedBy) return
+  const stats =
+    verdict.stats && typeof verdict.stats === 'object'
+      ? (verdict.stats as Record<string, unknown>)
+      : {}
+  const reason = typeof stats.reason === 'string' ? stats.reason : rejectedBy
+  const missingEvidence = Array.isArray(verdict.missingEvidence)
+    ? verdict.missingEvidence.filter((m): m is string => typeof m === 'string')
+    : []
+  const hint = typeof verdict.hint === 'string' ? verdict.hint : undefined
+  const endpoint = typeof verdict.endpoint === 'string' ? verdict.endpoint : null
+  recordBooleanDiffPreflightRejection(host.runId, {
+    rejectedBy,
+    reason,
+    missingEvidence,
+    ...(parityDefect ? { parityDefect } : {}),
+    ...(hint ? { hint } : {}),
+    endpoint,
+    transcriptExchangeIds: host.transcript.list().map(r => r.exchangeId),
+  })
+}
+
 export function rejectDifferential(
   host: ProveHandlerHost,
   mode: 'boolean' | 'timing',
@@ -118,8 +221,9 @@ export function rejectDifferential(
   reason: string,
   endpoint: string | null = null,
   extraStats?: Record<string, unknown>,
+  opts?: { readonly parityDefect?: BooleanParityDefect; readonly hint?: string },
 ): Record<string, unknown> {
-  return host.scrubRecord({
+  const verdict = host.scrubRecord({
     ok: false,
     confirmed: false,
     mode,
@@ -127,12 +231,20 @@ export function rejectDifferential(
     controlIds: [],
     variantIds: [],
     claims: [],
-    stats: { reason, ...(extraStats ?? {}) },
+    stats: {
+      reason,
+      ...(opts?.parityDefect ? { parityDefect: opts.parityDefect } : {}),
+      ...(extraStats ?? {}),
+    },
     exchanges: { control: [], variant: [] },
     rejectedBy,
+    ...(opts?.parityDefect ? { parityDefect: opts.parityDefect } : {}),
+    ...(opts?.hint ? { hint: opts.hint } : {}),
     missingEvidence: [missing],
     transcriptSummary: [],
   })
+  if (mode === 'boolean') recordBooleanRejection(host, verdict, opts?.parityDefect)
+  return verdict
 }
 
 export function checkDifferentialArmParity(
@@ -154,6 +266,13 @@ export function checkDifferentialArmParity(
         'arm_identity_parity',
         `Differential arm identity rejected: ${parity.reason}`,
         endpoint,
+        undefined,
+        mode === 'boolean'
+          ? {
+              parityDefect: 'arm_identity_parity',
+              hint: booleanParityDefectHint('arm_identity_parity'),
+            }
+          : undefined,
       ),
     }
   }
@@ -172,6 +291,16 @@ export function checkDifferentialArmParity(
           'arm_identity_parity',
           `Differential baseline arm identity rejected: ${why}`,
           endpoint,
+          { differingParam: parity.differingParam },
+          mode === 'boolean'
+            ? {
+                parityDefect: 'baseline_arm_identity_mismatch',
+                hint: booleanParityDefectHint(
+                  'baseline_arm_identity_mismatch',
+                  parity.differingParam,
+                ),
+              }
+            : undefined,
         ),
       }
     }
@@ -187,13 +316,15 @@ export function preflightPrivilegedPersona(
 ): Record<string, unknown> | null {
   const persona = armPersonaOf(variantArgs)
   if (!nonAuthz || !persona || !isPrivilegedDifferentialPersona(persona)) return null
-  return host.scrubRecord(
+  const response = host.scrubRecord(
     privilegedPersonaRejectionResponse({
       mode,
       endpoint: String(variantArgs.path ?? ''),
       persona,
     }),
   )
+  if (mode === 'boolean') recordBooleanRejection(host, response)
+  return response
 }
 
 export function checkTranscriptPrivilegedPersona(
@@ -212,7 +343,7 @@ export function checkTranscriptPrivilegedPersona(
   ) {
     return null
   }
-  return host.scrubRecord(
+  const response = host.scrubRecord(
     privilegedPersonaRejectionResponse({
       mode,
       endpoint: ex.pathAndQuery,
@@ -220,6 +351,8 @@ export function checkTranscriptPrivilegedPersona(
       transcriptSummary: summary,
     }),
   )
+  if (mode === 'boolean') recordBooleanRejection(host, response)
+  return response
 }
 
 export function prepareBooleanCandidate(
@@ -281,6 +414,7 @@ export function prepareBooleanCandidate(
     hostPair: booleanPair,
   })
   if (!boolParity.ok) {
+    const defect = classifyBoolParityDefect(boolParity.reason)
     return {
       ok: false,
       response: rejectDifferential(
@@ -291,6 +425,10 @@ export function prepareBooleanCandidate(
         `Boolean base-value parity rejected: ${boolParity.reason}`,
         String(baseVariantArgs.path ?? ''),
         { differingParam: parity.differingParam },
+        {
+          parityDefect: defect,
+          hint: booleanParityDefectHint(defect, parity.differingParam),
+        },
       ),
     }
   }
@@ -343,11 +481,15 @@ export async function probeBooleanStyleLadder(
   baseVal: string,
   rounds: number,
   nonAuthz: boolean,
+  preferredStyle: BooleanPairStyle | null = null,
 ): Promise<
   { ok: true; plan: PreparedDifferentialPlan } | { ok: false; response: Record<string, unknown> }
 > {
   const leaf = locatePlaceholderLeaf(args.control, args.variant, args.baseline)
-  const ladder = booleanStyleLadderForEmbedding(leaf?.embedding)
+  const baseLadder = booleanStyleLadderForEmbedding(leaf?.embedding)
+  const ladder: readonly BooleanPairStyle[] = preferredStyle
+    ? [preferredStyle, ...baseLadder.filter(s => s !== preferredStyle)]
+    : baseLadder
   const candidateMatrix: BooleanPairCandidateEntry[] = []
   const ladderSummary: Array<Record<string, unknown>> = []
   const twoXx: Array<{
@@ -544,20 +686,19 @@ export async function probeBooleanStyleLadder(
           falseArms: [cx(twoXx[0]!.falseEx), cx(twoXx[1]!.falseEx)],
         })
       : null
-  return {
-    ok: false,
-    response: host.scrubRecord(
-      unresolvedBooleanStyleVerdict({
-        endpoint: lastEndpoint,
-        rounds,
-        differingParam: lastDiffParam,
-        persona: resolvedPersona,
-        leaf,
-        candidateMatrix,
-        stop: ladderStop,
-        kernelCustody: fallbackReq ? dispatchNonAuthzCustody(fallbackReq) : undefined,
-        transcriptSummary: ladderSummary,
-      }),
-    ),
-  }
+  const unresolved = host.scrubRecord(
+    unresolvedBooleanStyleVerdict({
+      endpoint: lastEndpoint,
+      rounds,
+      differingParam: lastDiffParam,
+      persona: resolvedPersona,
+      leaf,
+      candidateMatrix,
+      stop: ladderStop,
+      kernelCustody: fallbackReq ? dispatchNonAuthzCustody(fallbackReq) : undefined,
+      transcriptSummary: ladderSummary,
+    }),
+  )
+  recordBooleanRejection(host, unresolved)
+  return { ok: false, response: unresolved }
 }

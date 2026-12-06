@@ -66,6 +66,7 @@ import {
 } from './non-authz-host-custody.ts'
 import {
   queryDifferentialCustodyFromFacts,
+  queryDifferentialCustodyHint,
   type QueryDifferentialOracle,
 } from './query-differential-host-custody.ts'
 import {
@@ -503,7 +504,11 @@ function nextHintForNonAuthz(oracle: NonAuthzOracleId, outcome: NonAuthzCustodyO
   const missing = outcome.missingEvidence.length
     ? ` Missing: ${outcome.missingEvidence.join(', ')}.`
     : ''
-  return `${nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[oracle]!, oracle)}${missing}`
+  const base =
+    oracle === 'sqli_error'
+      ? queryDifferentialCustodyHint('sqli_error', outcome.reasonCode)
+      : nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[oracle]!, oracle)
+  return `${base}${missing}`
 }
 
 /** Single-hop label rule (`oracle-spec`) -> non-AuthZ family + the oracle id its hint names (AuthZ rules map to none). */
@@ -565,13 +570,18 @@ function jwtTamperNotObserved(code: string): KernelVerdictSettlement {
 }
 
 /**
- * The host recorded no verifiable custody for the cited exchanges: a preflight rejection (the kernel never ran). An
- * oracle-specific hint (`sqli_error` -> relabel as `sqli_boolean`) wins over the family's generic custody hint.
+ * The host recorded no verifiable custody for the cited exchanges: a preflight rejection (the kernel never ran).
+ * `query_differential` errors already carry oracle-specific hints (`queryDifferentialCustodyHint`, never auto-relabeling
+ * `sqli_error` and never telling Mode A `sqli_boolean` to cite more raw `http_send` rounds).
  */
 function hostCustodyMissing(
   oracle: NonAuthzOracleId,
   err: NonAuthzHostCustodyMissingError,
 ): KernelVerdictSettlement {
+  const nextHint =
+    NON_AUTHZ_ORACLE_FAMILY[oracle] === 'query_differential'
+      ? err.hint
+      : (nonAuthzOracleOverrideHint(oracle) ?? err.hint)
   return {
     verified: false,
     failureCode: err.failureCode,
@@ -579,7 +589,7 @@ function hostCustodyMissing(
     offendingKey: null,
     reason: `${err.message} Missing: ${err.missingEvidence.join(', ')}.`,
     responsePreview: '',
-    nextHint: nonAuthzOracleOverrideHint(oracle) ?? err.hint,
+    nextHint,
     round: null,
   }
 }
