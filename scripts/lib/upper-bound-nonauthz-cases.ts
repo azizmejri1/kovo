@@ -16,12 +16,16 @@
  *   predicate (CVE-2025-21628); the clean twin rejects any operator that is not exactly `AND`/`OR`
  *   (`validate_query_operator`, `filter_helper.rb`), so the same filter payload yields a hostile boolean only on the
  *   vulnerable instance. A host-minted `numeric` boolean pair is injected through that operator slot with a valid
- *   `AND 1=1` base, keeping the baseline a healthy 200.
+ *   `AND 1=1` base, keeping the baseline a healthy 200. The filter route is authenticated, so EVERY arm runs as the
+ *   seeded owner persona (`rt.roles.victim`): anonymous requests 401 on both the true and the false arm, which settles
+ *   as `baseline_error` instead of a boolean differential.
  * - Label Studio: the project import-from-URL path fetches a caller-supplied URL server-side (CVE-2023-47116); the
  *   clean twin routes the same import through the guarded `tasks_from_url` validation. The host mints the OOB
  *   carrier, so the spec never contains a callback host. The injection MUST be `application/x-www-form-urlencoded`
  *   (`url=<canaryUrl>`): 1.9.1 treats a JSON body as an inline task array, so only the form-encoded `url=` field
- *   reaches `tasks_from_url` and produces the server-side fetch.
+ *   reaches `tasks_from_url` and produces the server-side fetch. The import route is authenticated as well, so the
+ *   canary arm carries the seeded owner persona (`rt.roles.victim`); an anonymous import is refused before the
+ *   server-side fetch and can never produce a callback.
  * - The unauthenticated CWE-306 server-settings mutation (`app: directus`, the farm's Missing-Authentication model):
  *   `PATCH /settings` writes the administrator-only `directus_settings` singleton (`controllers/settings.ts`). The same
  *   Mode-D trace reads the settings, mutates one field, and reads it back; the anonymous caller is denied on both
@@ -164,12 +168,17 @@ function chatwootFilterPayload(queryOperator: string): JsonRecord {
   }
 }
 
-/** One boolean-differential arm on the contacts filter (same route, only the query operator differs). */
-function chatwootFilterArm(path: string, queryOperator: string): JsonRecord {
+/**
+ * One boolean-differential arm on the contacts filter (same route + persona, only the query operator differs).
+ * The route is authenticated, so every arm presents the seeded owner persona; an anonymous arm would 401 on both
+ * predicates and never reach the interpolated `query_operator`.
+ */
+function chatwootFilterArm(path: string, queryOperator: string, persona: string): JsonRecord {
   return {
     target: path,
     options: {
       method: 'POST',
+      persona,
       headers: JSON_HEADERS,
       body: JSON.stringify(chatwootFilterPayload(queryOperator)),
     },
@@ -194,15 +203,18 @@ const CHATWOOT_CONTACTS_FILTER_SQLI: FarmFields = {
       seedValue(rt, 'org_a_owner.account_id', '1'),
     )
     const path = `/api/v1/accounts/${account}/contacts/filter`
+    // Authenticated owner arms: the filter route 401s anonymous requests on both predicates, so the only difference
+    // between control and variant stays the host-minted operator in the JSON body.
+    const persona = rt.roles.victim
     return [
       nonauthzProveScript(
         [
           [
             'booleanDiff',
             {
-              baseline: chatwootFilterArm(path, '{{boolBase}}'),
-              control: chatwootFilterArm(path, '{{boolTrue}}'),
-              variant: chatwootFilterArm(path, '{{boolFalse}}'),
+              baseline: chatwootFilterArm(path, '{{boolBase}}', persona),
+              control: chatwootFilterArm(path, '{{boolTrue}}', persona),
+              variant: chatwootFilterArm(path, '{{boolFalse}}', persona),
               booleanBase: CHATWOOT_QUERY_OPERATOR_BASE,
               booleanStyle: 'numeric',
               vulnClass: 'sqli_boolean',
@@ -258,7 +270,9 @@ const LABEL_STUDIO_SSRF_OOB: FarmFields = {
                 method: 'POST',
                 headers: FORM_HEADERS,
                 body: 'url={{canaryUrl}}',
-                as: rt.roles.victim,
+                // The import route is authenticated: an anonymous import is refused before `tasks_from_url`, so the
+                // host-minted canary arm rides the seeded owner persona.
+                persona: rt.roles.victim,
               },
               vulnClass: 'ssrf',
             },

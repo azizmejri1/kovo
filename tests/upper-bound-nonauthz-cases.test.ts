@@ -6,6 +6,9 @@
  *   2. Clean twins: `expectedConfirmed: false`, identical turn scripts, and `0` FP semantics.
  *   3. `--suite authz|non-authz|all` wiring: default remains the historical AuthZ catalog; `non-authz` selects only
  *      the new file; `all` is the disjoint union; `--case` / `--app` narrow every suite.
+ *   4. Authenticated Mode-D arms: the Chatwoot filter and Label Studio import routes are authenticated, so every
+ *      proof arm carries the runtime victim persona (`org_a_owner`) — anonymous arms 401 on both predicates and can
+ *      never settle a differential.
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -177,11 +180,25 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.match(sqli, /query_operator/)
   assert.match(sqli, /"booleanBase":"AND 1=1"/)
   assert.match(sqli, /"booleanStyle":"numeric"/)
+  // Authenticated arms: an anonymous filter request 401s on both predicates, so all three arms (baseline, control,
+  // variant) present the seeded owner persona and only the host-minted operator differs.
+  assert.deepEqual(
+    [...sqli.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
+    ['org_a_owner', 'org_a_owner', 'org_a_owner'],
+  )
+  // No arm may omit the persona (the builder always emits it between `method` and `headers`).
+  assert.doesNotMatch(sqli, /"method":"POST","headers"/)
 
   const labelStudio = byId.get('label-studio-ssrf-oob-vuln')!
   const ssrf = String(labelStudio.turns(RT)[0]!.args.script)
   assert.match(ssrf, /\/api\/projects\/1\/import/)
   assert.match(ssrf, /ctx\.prove\.oob/)
+  // The import route is authenticated: the OOB inject arm holds the seeded owner persona.
+  assert.deepEqual(
+    [...ssrf.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
+    ['org_a_owner'],
+  )
+  assert.match(ssrf, /"url=\{\{canaryUrl\}\}"/)
   // Label Studio 1.9.1 only reaches `tasks_from_url` (the SSRF fetch) for a form-encoded `url=` field; a JSON body is
   // parsed as an inline task array and never fetches. The canary placeholder stays literal for the host substitution.
   assert.match(ssrf, /"content-type":"application\/x-www-form-urlencoded"/)
@@ -197,6 +214,37 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.match(mutation, /"readRoute":"\/settings"/)
   assert.match(mutation, /ctx\.prove\.mutation/)
   assert.match(mutation, /default_language/)
+})
+
+test('authenticated proof arms follow the runtime victim persona (never anonymous, never hardcoded)', () => {
+  // Swap the tenant owner: every authenticated arm must track `rt.roles.victim`, never a baked-in handle.
+  const alt: UpperBoundRuntime = {
+    ...RT,
+    roles: { victim: 'org_b_owner', peer: 'org_b_member', outsider: 'org_a_owner' },
+  }
+  const scriptOf = (id: string): string => String(byId.get(id)!.turns(alt)[0]!.args.script)
+
+  const chatwoot = scriptOf('chatwoot-contacts-filter-sqli-vuln')
+  // Three authenticated boolean arms (baseline/control/variant), each with the same persona.
+  assert.deepEqual(
+    [...chatwoot.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
+    ['org_b_owner', 'org_b_owner', 'org_b_owner'],
+  )
+  assert.doesNotMatch(chatwoot, /org_a_owner/, 'chatwoot arms never hardcode the default owner')
+
+  const labelStudio = scriptOf('label-studio-ssrf-oob-vuln')
+  assert.deepEqual(
+    [...labelStudio.matchAll(/"persona":"([^"]+)"/g)].map(m => m[1]),
+    ['org_b_owner'],
+  )
+  assert.doesNotMatch(
+    labelStudio,
+    /org_a_owner/,
+    'the OOB canary arm never hardcodes the default owner',
+  )
+  // The form-encoded SSRF carrier is generated from the runtime persona, not from a static credential literal.
+  assert.match(labelStudio, /"body":"url=\{\{canaryUrl\}\}"/)
+  assert.doesNotMatch(labelStudio, /Bearer /)
 })
 
 test('--suite filtering: authz is the default, non-authz is disjoint, all is the union', () => {
