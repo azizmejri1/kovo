@@ -82,6 +82,7 @@ export type WitnessReplayFailureCode =
   | 'terminal_not_cited'
   | 'terminal_actor_unapproved'
   | 'no_victim_setup'
+  | 'victim_setup_failed'
   | 'victim_seed_slot_missing'
   | 'frame_compile_failed'
   | 'readback_unavailable'
@@ -147,6 +148,8 @@ export type WitnessReplayResult = WitnessReplaySuccess | WitnessReplayFailure
 
 export interface ReplayTraceInput {
   readonly sourceLog: HostFactLog
+  /** Extra session logs scanned only for prior cross-tenant invites (Mode D fallback: the run's `deps.factLog`). */
+  readonly taintLogs?: readonly HostFactLog[]
   readonly exchangeIds: readonly string[]
   readonly terminalExchangeId?: string
   readonly attackerSteps?: readonly string[]

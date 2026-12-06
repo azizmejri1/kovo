@@ -19,11 +19,13 @@ import {
   type CompileVariantResult,
   type VariantBinding,
 } from '../../protocol/request-compiler.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { SlotNode, SlotValue } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import {
   extractBaselineObjectIds,
   extractChildFkRefValues,
+  isBindableCreateResponse,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
@@ -386,6 +388,23 @@ async function replayHop(
   return record(ctx, sent, hop.persona, { emitted })
 }
 
+/** A replayed victim setup that did not land (non-bindable status or protocol error envelope) cannot anchor a round. */
+function victimSetupFailure(
+  s: TraceStep,
+  fact: Readonly<HostExchangeFact>,
+): WitnessReplayFailure | null {
+  const status = fact.status ?? 0
+  const body = fact.rawResponseBody !== null ? { body: fact.rawResponseBody } : {}
+  const res = { status, headers: fact.responseHeaders, ...body }
+  if (
+    isBindableCreateResponse(status, fact.responseHeaders) &&
+    decodeProtocolResponse(s.tpl.decoded, res).outcome === 'ok'
+  )
+    return null
+  const msg = `replayed victim setup ${s.tpl.operationKey} returned HTTP ${status}: no fresh victim entity to target`
+  return fail('victim_setup_failed', msg, s.tpl.operationKey)
+}
+
 async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: string) {
   let setupId = ''
   const hopIds: string[] = []
@@ -407,7 +426,11 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
       s.persona,
     )
     if (isFailure(fact)) return fact
-    if (s === plan.anchor) setupId = fact.exchangeId
+    if (s === plan.anchor) {
+      const setupFailed = victimSetupFailure(s, fact)
+      if (setupFailed) return setupFailed
+      setupId = fact.exchangeId
+    }
     const overLimit = learnIds(ctx, s.fact, fact, s.tpl.operationKey)
     if (overLimit) return overLimit
   }
@@ -702,12 +725,11 @@ export async function replayTraceWithHostCanaries(
       ? { ...planned, mode: 'delete' }
       : planned
   const tOf = (h: string | null) => input.personas.get(h ?? '')?.tenantRef ?? ''
-  const poisonedBy = tenantIsolationPoisoning(
-    input.sourceLog,
-    input.personas,
-    tOf(plan.victimPersona),
-    tOf(plan.terminal.persona),
-  )
+  const [victimT, attackerT] = [tOf(plan.victimPersona), tOf(plan.terminal.persona)]
+  // Every log the session wrote (Mode D fallback transcripts carry a fresh log): a prior invite in ANY of them taints.
+  let poisonedBy: string | null = null
+  for (const log of [input.sourceLog, ...(input.taintLogs ?? [])])
+    poisonedBy ??= tenantIsolationPoisoning(log, input.personas, victimT, attackerT)
   if (poisonedBy) {
     const msg =
       `prior exchange ${poisonedBy}: ${plan.victimPersona}'s tenant granted ` +
