@@ -348,12 +348,18 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
           csrfToken.value,
           this.options.storage ?? grant.storage,
         )
+        const fromCookie =
+          csrfToken.sourceKind === 'cookie' || csrfToken.sourceKind === 'vault_cookie'
+        const detectedLower = fromCookie ? csrfToken.detectedName?.toLowerCase() : undefined
+        // Each double-submit cookie convention reads its own header: Angular `XSRF-TOKEN` -> `X-XSRF-TOKEN`,
+        // Django `csrftoken` -> `X-CSRFToken` (`HTTP_X_CSRFTOKEN`); everything else -> `X-CSRF-Token`.
         const headerName =
           cfg.headerName ??
-          ((csrfToken.sourceKind === 'cookie' || csrfToken.sourceKind === 'vault_cookie') &&
-          csrfToken.detectedName?.toLowerCase() === 'xsrf-token'
+          (detectedLower === 'xsrf-token'
             ? 'X-XSRF-TOKEN'
-            : 'X-CSRF-Token')
+            : detectedLower === 'csrftoken'
+              ? 'X-CSRFToken'
+              : 'X-CSRF-Token')
         const hasHeaderAlready = Object.keys(outboundHeaders).some(
           k => k.toLowerCase() === headerName.toLowerCase(),
         )
@@ -362,7 +368,12 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
           s.injectedCsrfHeaderName = headerName.toLowerCase()
         }
         const method = s.activeMethod
-        if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+        // A header-credential persona only needs the header to satisfy a passive jar session's CSRF check; never
+        // rewrite its probe body (the body is the exchange's evidence).
+        const headerOnlyHop = s.vaultCookies.size === 0 && s.vaultHeaderNames.length > 0
+        const unsafe =
+          method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
+        if (unsafe && !headerOnlyHop) {
           const ct =
             Object.entries(outboundHeaders)
               .find(([k]) => k.toLowerCase() === 'content-type')?.[1]
