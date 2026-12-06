@@ -15,6 +15,10 @@
  * workers share ONE physical LLM-turn budget. Quarantined (tarpit) origins are skipped at launch and
  * abandoned mid-run via the injected breaker view, never stalling the pool. Every turn reaches the
  * durable transcript sink; `transcriptInvariantOk` reports `turnsUsed > 0 => durableTranscriptTurns > 0`.
+ *
+ * White-box runs (`codeAuditor` set) also launch ONE read-only streaming Code Auditor at T=0 beside the scout: every
+ * Exploit Blueprint it streams onto the board becomes a `bp/*` unit claimed ahead of every planned unit, and the swarm
+ * stays alive while the auditor audits (no fixed-turn barrier: hunters never wait on it).
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
@@ -47,6 +51,7 @@ import {
   type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
 import {
+  defaultSwarmContextBudget,
   runSwarmWorkerLoop,
   swarmModuleSignals,
   swarmProtocolClusters,
@@ -61,6 +66,11 @@ import {
   type SwarmWorkerTurnDriver,
 } from './swarm-worker.ts'
 import type { GuardPersona } from './swarm-unverified-guard.ts'
+import {
+  runCodeAuditorLoop,
+  type CodeAuditorSummary,
+  type CodeAuditorTurnDriver,
+} from './code-auditor-worker.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -74,6 +84,11 @@ export interface SwarmTranscriptSink {
   turnsWritten(): number
 }
 
+/** White-box Code Auditor launch (its source tools run through the swarm's `executeTool`). */
+export interface SwarmCodeAuditorLaunch {
+  readonly driver: CodeAuditorTurnDriver
+}
+
 export interface SwarmCoordinatorOptions {
   readonly runId: string
   readonly origins: readonly string[]
@@ -83,6 +98,8 @@ export interface SwarmCoordinatorOptions {
   readonly executeTool: SwarmToolExecutor
   readonly transcript: SwarmTranscriptSink
   readonly blackboard?: SwarmBlackboard
+  /** White-box repo attached: launch the streaming Code Auditor; `null` / omitted on black-box scans (skipped). */
+  readonly codeAuditor?: SwarmCodeAuditorLaunch | null
   /** Pre-swarm `$0` Autorize dossiers (`RunSession.autorizeDossiers`): unconfirmed ones become Tier-0 `autorize/*` units. */
   readonly autorizeDossiers?: readonly AutorizeAnomalyDossier[]
   /** Kernel-confirmed pre-swarm findings: recorded on the board at launch, so each fans out its Sibling-Sweep worker. */
@@ -127,6 +144,8 @@ export interface SwarmRunResult {
   readonly spawnRejected: number
   readonly peakConcurrency: number
   readonly blackboard: SwarmBlackboardSnapshot
+  /** Streaming Code Auditor outcome (`null` when no white-box repo was attached). */
+  readonly codeAuditor: CodeAuditorSummary | null
 }
 
 const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
@@ -164,6 +183,9 @@ export class SwarmCoordinator {
   private readonly abort = new AbortController()
   private readonly host: SwarmWorkerHost
   private readonly units: SwarmWorkUnit[]
+  /** Streamed Code Auditor `bp/*` units (FIFO), claimed ahead of every planned unit. */
+  private readonly blueprintUnits: SwarmWorkUnit[] = []
+  private codeAuditorSummary: CodeAuditorSummary | null = null
   private readonly pending: PendingWorker[] = []
   private readonly summaries: SwarmWorkerSummary[] = []
   private readonly sweptSiblings = new Set<string>()
@@ -237,6 +259,7 @@ export class SwarmCoordinator {
       signal: this.abort.signal,
     }
     this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
+    this.blackboard.onBlueprintUnit(unit => this.queueBlueprintUnit(unit))
   }
 
   /**
@@ -293,6 +316,7 @@ export class SwarmCoordinator {
       this.opts.scoutBrief ??
       'Map the world: attest tenants, record entity-creation recipes, share auth facts.'
     this.launch({ spec: this.spec('scout', brief), claimOnLaunch: false }, true)
+    this.launchCodeAuditor()
     this.pump()
     for (const finding of this.opts.preConfirmed ?? [])
       this.blackboard.recordConfirmedFinding(finding)
@@ -330,6 +354,7 @@ export class SwarmCoordinator {
     this.abort.abort()
     this.pending.length = 0
     this.units.length = 0
+    this.blueprintUnits.length = 0
     this.checkIdle()
   }
 
@@ -374,6 +399,7 @@ export class SwarmCoordinator {
       spawnRejected: this.spawnRejected,
       peakConcurrency: this.peak,
       blackboard: this.blackboard.snapshot(),
+      codeAuditor: this.codeAuditorSummary,
     }
   }
 
@@ -418,7 +444,8 @@ export class SwarmCoordinator {
   }
 
   private nextUnit(): PendingWorker | null {
-    for (let unit = this.units.shift(); unit; unit = this.units.shift()) {
+    const take = (): SwarmWorkUnit | undefined => this.blueprintUnits.shift() ?? this.units.shift()
+    for (let unit = take(); unit; unit = take()) {
       if (this.isQuarantined(unit.origin)) {
         this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })
         continue
@@ -442,6 +469,65 @@ export class SwarmCoordinator {
       return { spec: this.spec('hunter', brief, focus), claimOnLaunch: true }
     }
     return null
+  }
+
+  /** A streamed blueprint: queued ahead of planned units and pumped now (a free slot claims it immediately). */
+  private queueBlueprintUnit(unit: SwarmWorkUnit): void {
+    if (this.abort.signal.aborted) return
+    this.blueprintUnits.push(unit)
+    this.event('swarm.blueprint_unit.queued', {
+      origin: unit.origin,
+      module: unit.module,
+      queued: this.blueprintUnits.length,
+    })
+    queueMicrotask(() => this.pump())
+  }
+
+  /** T=0 white-box Code Auditor beside the scout (no hunter slot); black-box scans skip it cleanly. */
+  private launchCodeAuditor(): void {
+    const launch = this.opts.codeAuditor
+    if (!launch) {
+      this.event('swarm.code_auditor.skipped', { reason: 'no_whitebox_repo' })
+      return
+    }
+    const workerId = `code_auditor-${++this.seq}`
+    this.active += 1
+    this.event('swarm.code_auditor.started', { workerId })
+    void runCodeAuditorLoop({
+      workerId,
+      driver: launch.driver,
+      executeSource: this.opts.executeTool,
+      host: {
+        blackboard: this.blackboard,
+        knowledge: this.opts.knowledge,
+        origins: this.opts.origins.filter(o => !this.isQuarantined(o)),
+        signal: this.abort.signal,
+        turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
+        isRunStop: err => this.isRunStop(err),
+        onEvent: (kind, detail) => this.event(kind, { ...detail }),
+      },
+      onTurn: record => this.recordTurn(record),
+      onDriverOutcome: o => {
+        if (o.ok) this.driverOk += 1
+        else this.firstDriverError ??= { err: o.err }
+      },
+      contextBudget: this.opts.contextBudget ?? defaultSwarmContextBudget(),
+    })
+      .catch((err): CodeAuditorSummary => {
+        const stopped = this.isRunStop(err)
+        this.event('worker_crashed', { workerId, error: swarmErrorText(err) })
+        if (stopped) this.stop()
+        const stopReason = stopped ? 'aborted' : 'driver_error'
+        return { workerId, turnsUsed: 0, blueprintsEmitted: 0, stopReason }
+      })
+      .then(summary => {
+        this.active -= 1
+        this.codeAuditorSummary = summary
+        this.event('swarm.code_auditor.finished', { ...summary })
+        if (summary.stopReason === 'terminated' && summary.terminationReason !== 'request_aborted')
+          this.stop()
+        this.pump()
+      })
   }
 
   private launch(item: PendingWorker, isScout: boolean): void {
@@ -595,7 +681,13 @@ export class SwarmCoordinator {
   }
 
   private isIdle(): boolean {
-    return this.started && this.active === 0 && this.pending.length === 0 && this.units.length === 0
+    return (
+      this.started &&
+      this.active === 0 &&
+      this.pending.length === 0 &&
+      this.units.length === 0 &&
+      this.blueprintUnits.length === 0
+    )
   }
 
   private checkIdle(): void {

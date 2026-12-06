@@ -1,0 +1,356 @@
+/**
+ * C25 streaming read-only Code Auditor (white-box strategy flip).
+ *
+ * When a white-box repository is attached, ONE Code Auditor conversation runs concurrently with the Flash swarm. It
+ * only inspects source (`read_source` / `grep_source` / `repo_search` — zero HTTP, zero sandbox) and streams
+ * prioritized Exploit Blueprints through `emit_blueprint`: each validated blueprint is enqueued on the
+ * `SwarmBlackboard` as a `bp/*` work unit that idle hunters claim ahead of planned crawl modules, so Blueprint #1 is
+ * verified live while the auditor keeps auditing #2..N. Blueprints are leads, never findings: confirmation stays with
+ * `verify_finding` and the kernel.
+ *
+ * No turn cap: the loop ends on `complete()`, an idle stall (`OPTION7_BRANCH_STALL_TURNS` turns without a tool
+ * call), the run's shared workload-scaled turn budget, or a driver-surfaced run stop (abort / deadline / USD budget).
+ * Every served or failed turn reaches the durable transcript sink.
+ */
+import type { Tool } from '@earendil-works/pi-ai'
+import { num, obj, opt, str as strSchema } from '@earendil-works/pi-schema'
+import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import {
+  queryAppKnowledgeIndex,
+  renderKnowledgeMatches,
+  type AppKnowledgeIndex,
+  type AppKnowledgeKind,
+} from './app-knowledge-index.ts'
+import { createContextCompactor } from './context-compactor.ts'
+import type { ContextMessage } from './context-fork.ts'
+import {
+  failedTurnEntry,
+  toTurnEntry,
+  unwoundCallEntry,
+  type Option7TurnEntry,
+  type Option7TurnRecord,
+} from './live-transcript-writer.ts'
+import { fitPagedToolResult, resolveToolResultBytes } from './source-tools.ts'
+import {
+  COMPLETE_TOOL,
+  GREP_SOURCE_TOOL,
+  READ_SOURCE_TOOL,
+  REPO_SEARCH_TOOL,
+} from './tools/registry.ts'
+import { swarmErrorText, type SwarmBlackboard } from './swarm-blackboard.ts'
+import type {
+  SwarmContextBudget,
+  SwarmToolExecutor,
+  SwarmWorkerAction,
+  SwarmWorkerStopReason,
+  SwarmWorkerTurnResult,
+  TurnTerminationReason,
+} from './swarm-worker.ts'
+
+export const EMIT_BLUEPRINT_TOOL = {
+  name: 'emit_blueprint' as const,
+  description:
+    'Code Auditor only: stream one Exploit Blueprint (a source-traced sink reachable from a live entrypoint) onto the ' +
+    'shared SwarmBlackboard. A live hunter claims it immediately and proves or refutes it with verify_finding; keep ' +
+    'auditing and emit the next one. Highest-risk first. Deduped by (method, endpoint, vulnClass, sinkFile).',
+  parameters: obj({
+    vulnClass: strSchema(),
+    method: strSchema(),
+    endpoint: strSchema(),
+    sinkFile: strSchema(),
+    sinkLine: opt(num()),
+    origin: opt(strSchema()),
+    authGap: opt(strSchema()),
+    requestShape: opt(strSchema()),
+    oracleId: opt(strSchema()),
+    rationale: opt(strSchema()),
+  }),
+} satisfies Tool
+
+/** The auditor's entire tool surface (read-only source inspection + blueprint streaming + complete). */
+export const CODE_AUDITOR_TOOL_NAMES: readonly string[] = Object.freeze([
+  READ_SOURCE_TOOL.name,
+  GREP_SOURCE_TOOL.name,
+  REPO_SEARCH_TOOL.name,
+  EMIT_BLUEPRINT_TOOL.name,
+  COMPLETE_TOOL.name,
+])
+/** Registry tools the auditor delegates to the run's source executor (everything else is host-served or refused). */
+const delegatedToSourceExecutor = (tool: string): boolean =>
+  tool === READ_SOURCE_TOOL.name || tool === GREP_SOURCE_TOOL.name
+
+export const CODE_AUDITOR_BLUEPRINTS_EMITTED = 'swarm.code_auditor.blueprints_emitted'
+export const CODE_AUDITOR_ROLE = 'code_auditor'
+
+export interface CodeAuditorTurnRequest {
+  readonly workerId: string
+  readonly turn: number
+  readonly system: string
+  readonly messages: readonly ContextMessage[]
+  readonly signal?: AbortSignal
+}
+
+/** Routed by the engine to the `reasoning` pool (the live driver falls back to the tactical pool when it is empty). */
+export type CodeAuditorTurnDriver = (req: CodeAuditorTurnRequest) => Promise<SwarmWorkerTurnResult>
+
+export interface CodeAuditorHost {
+  readonly blackboard: SwarmBlackboard
+  readonly knowledge: AppKnowledgeIndex
+  /** In-scope origins; a blueprint without an origin binds to the first. */
+  readonly origins: readonly string[]
+  readonly signal: AbortSignal
+  turnBudgetExhausted(): boolean
+  isRunStop(err: unknown): boolean
+  onEvent(kind: string, detail: Readonly<Record<string, unknown>>): void
+}
+
+export interface CodeAuditorSummary {
+  readonly workerId: string
+  readonly turnsUsed: number
+  readonly blueprintsEmitted: number
+  readonly stopReason: SwarmWorkerStopReason
+  readonly terminationReason?: TurnTerminationReason
+}
+
+export interface RunCodeAuditorOptions {
+  readonly workerId: string
+  readonly driver: CodeAuditorTurnDriver
+  /** Run source executor; only `read_source` / `grep_source` ever reach it. */
+  readonly executeSource: SwarmToolExecutor
+  readonly host: CodeAuditorHost
+  readonly onTurn: (record: Option7TurnRecord) => void
+  readonly onDriverOutcome: (
+    outcome: { readonly ok: true } | { readonly ok: false; readonly err: unknown },
+  ) => void
+  readonly contextBudget: SwarmContextBudget
+}
+
+const text = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() ? v.trim() : undefined
+const ok = (data: Record<string, unknown>): string => JSON.stringify({ ok: true, ...data })
+const fail = (error: string, detail: string): string => JSON.stringify({ ok: false, error, detail })
+
+/** Byte-stable auditor operating rules (one prose block in the shared system prefix). */
+const CODE_AUDITOR_RULES =
+  'You are the read-only Code Auditor of a defensive security QA verification swarm on an authorized white-box app. ' +
+  'You never send traffic: your tools are read_source, grep_source, repo_search, emit_blueprint and complete.\n' +
+  'Audit the mounted source systematically: authentication middleware, routing / RPC mounts, tenant-scoping hooks, ' +
+  'role checks, and dangerous sinks (raw SQL, template evaluation, outbound HTTP, file reads / paths, unescaped HTML ' +
+  'output, missing authentication, missing tenant or role checks).\n' +
+  'The moment you trace a sink to a live entrypoint, call emit_blueprint {vulnClass, method, endpoint, sinkFile, ' +
+  'sinkLine, authGap, requestShape, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
+  'highest-risk first; never wait to batch. Call complete() once the audit is exhausted.'
+
+function renderAuditorSystem(host: CodeAuditorHost): string {
+  const origins = `In-scope origins: ${host.origins.join(', ') || '(none)'}`
+  return [CODE_AUDITOR_RULES, origins, host.knowledge.architectureMap].filter(Boolean).join('\n')
+}
+
+function serveRepoSearch(
+  knowledge: AppKnowledgeIndex,
+  action: SwarmWorkerAction,
+  maxBytes: number,
+): string {
+  const kinds = Array.isArray(action.kinds)
+    ? (action.kinds.filter(k => typeof k === 'string') as AppKnowledgeKind[])
+    : undefined
+  const matches = queryAppKnowledgeIndex(knowledge, {
+    text: text(action.text),
+    kinds,
+    origin: text(action.origin),
+    method: text(action.method),
+    pathPrefix: text(action.pathPrefix),
+    file: text(action.file),
+    limit: typeof action.limit === 'number' ? action.limit : undefined,
+  })
+  return JSON.stringify(
+    fitPagedToolResult(matches, maxBytes, (shown, meta) => ({
+      ...(JSON.parse(renderKnowledgeMatches(shown)) as Record<string, unknown>),
+      ...(meta ? { ...meta, total: matches.length } : {}),
+    })).result,
+  )
+}
+
+/** Validate + enqueue one `emit_blueprint` call (structured error for every malformed / out-of-scope field). */
+function serveEmitBlueprint(
+  workerId: string,
+  host: CodeAuditorHost,
+  action: SwarmWorkerAction,
+  counter: { emitted: number },
+): string {
+  const vulnClass = text(action.vulnClass)
+    ?.toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+  const method = text(action.method)?.toUpperCase()
+  const endpoint = text(action.endpoint)?.split('?')[0]
+  const sinkFile = text(action.sinkFile)
+  if (!vulnClass || !method || !/^[A-Z]+$/.test(method) || !endpoint?.startsWith('/') || !sinkFile)
+    return fail(
+      'INVALID_ARGS',
+      'emit_blueprint needs vulnClass, an HTTP method, an endpoint path starting with /, and sinkFile',
+    )
+  const origin = text(action.origin)?.toLowerCase() ?? host.origins[0]
+  if (!origin || !host.origins.includes(origin))
+    return fail('OUT_OF_SCOPE', `origin must be one of: ${host.origins.join(', ') || '(none)'}`)
+  const line = action.sinkLine
+  const optional = {
+    ...(typeof line === 'number' && Number.isInteger(line) && line > 0 ? { sinkLine: line } : {}),
+    ...(text(action.authGap) ? { authGap: text(action.authGap) } : {}),
+    ...(text(action.requestShape) ? { requestShape: text(action.requestShape) } : {}),
+    ...(text(action.oracleId) ? { oracleId: text(action.oracleId) } : {}),
+    ...(text(action.rationale) ? { rationale: text(action.rationale) } : {}),
+  }
+  const unit = host.blackboard.enqueueBlueprintUnit({
+    vulnClass,
+    origin,
+    method,
+    endpoint,
+    sinkFile,
+    ...optional,
+    emittedBy: workerId,
+  })
+  if (!unit) return ok({ enqueued: false, reason: 'duplicate or board full' })
+  counter.emitted += 1
+  host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {
+    workerId,
+    emitted: counter.emitted,
+    vulnClass,
+    module: unit.module,
+  })
+  return ok({ enqueued: true, unit: unit.module, emitted: counter.emitted })
+}
+
+async function executeAuditorAction(
+  opts: RunCodeAuditorOptions,
+  action: SwarmWorkerAction,
+  state: { emitted: number; completed: boolean; readonly toolResultBytes: number },
+): Promise<string> {
+  const { host, workerId } = opts
+  if (action.tool === EMIT_BLUEPRINT_TOOL.name)
+    return serveEmitBlueprint(workerId, host, action, state)
+  if (action.tool === REPO_SEARCH_TOOL.name)
+    return serveRepoSearch(host.knowledge, action, state.toolResultBytes)
+  if (action.tool === COMPLETE_TOOL.name) {
+    state.completed = true
+    return ok({ completed: true, blueprintsEmitted: state.emitted })
+  }
+  if (!delegatedToSourceExecutor(action.tool))
+    return fail(
+      'READ_ONLY_AUDITOR',
+      `${action.tool} is not available to the Code Auditor (${CODE_AUDITOR_TOOL_NAMES.join(', ')})`,
+    )
+  try {
+    const outcome = await opts.executeSource(workerId, action)
+    return typeof outcome === 'string' ? outcome : outcome.result
+  } catch (err) {
+    if (host.isRunStop(err)) throw err
+    return fail('TOOL_FAILED', swarmErrorText(err))
+  }
+}
+
+const isContextOverflow = (err: unknown): boolean =>
+  typeof err === 'object' && err !== null && (err as { kind?: unknown }).kind === 'context_overflow'
+
+/** Run the streaming Code Auditor until it completes, stalls, or the run's budget / signal stops it. */
+export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<CodeAuditorSummary> {
+  const { host, workerId, contextBudget: budget } = opts
+  const compactor = createContextCompactor({
+    triggerTokens: budget.compactTriggerTokens,
+    targetTokens: budget.compactTargetTokens,
+  })
+  const system = renderAuditorSystem(host)
+  const kickoff: ContextMessage = {
+    role: 'user',
+    content: [host.knowledge.turnOneBriefing, `--- Worker ${workerId} (${CODE_AUDITOR_ROLE}) ---`]
+      .filter(Boolean)
+      .join('\n'),
+  }
+  const state = {
+    emitted: 0,
+    completed: false,
+    toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
+  }
+  let turnsUsed = 0,
+    idle = 0,
+    callSeq = 0
+  const summary = (
+    stopReason: SwarmWorkerStopReason,
+    terminationReason?: TurnTerminationReason,
+  ): CodeAuditorSummary => ({
+    workerId,
+    turnsUsed,
+    blueprintsEmitted: state.emitted,
+    stopReason,
+    ...(terminationReason !== undefined ? { terminationReason } : {}),
+  })
+  const record = (turn: number, entries: Option7TurnEntry[], res?: SwarmWorkerTurnResult): void => {
+    try {
+      opts.onTurn({
+        assetId: `swarm:${CODE_AUDITOR_ROLE}`,
+        branchId: workerId,
+        turn,
+        turnsExecuted: turnsUsed,
+        entries,
+        ...(res?.text?.trim() ? { text: res.text } : {}),
+        ...(res?.thinking?.trim() ? { thinking: res.thinking } : {}),
+      })
+    } catch {
+      /* transcript observers must never break the auditor loop */
+    }
+  }
+  for (let turn = 1; ; turn += 1) {
+    if (host.signal.aborted) return summary('aborted')
+    if (host.turnBudgetExhausted()) return summary('turn_budget')
+    const live: ContextMessage = {
+      role: 'user',
+      content: `Audit turn ${turn}: ${state.emitted} blueprint(s) streamed.\n${host.blackboard.renderDigest()}`,
+    }
+    let res: SwarmWorkerTurnResult | undefined
+    while (res === undefined) {
+      try {
+        res = await opts.driver({
+          workerId,
+          turn,
+          system,
+          messages: [kickoff, ...compactor.messages(), live],
+          signal: host.signal,
+        })
+      } catch (err) {
+        if (isContextOverflow(err) && !host.signal.aborted && compactor.compactEmergency()) continue
+        turnsUsed += 1
+        record(turn, [failedTurnEntry(`${workerId}_${++callSeq}`, err)])
+        if (!host.signal.aborted) opts.onDriverOutcome({ ok: false, err })
+        return summary(host.signal.aborted ? 'aborted' : 'driver_error')
+      }
+    }
+    if (res.terminated !== undefined) return summary('terminated', res.terminated)
+    if (res.usage) compactor.observeTurnUsage(res.usage)
+    opts.onDriverOutcome({ ok: true })
+    turnsUsed += 1
+    const entries: Option7TurnEntry[] = []
+    let unwound: { readonly err: unknown } | null = null
+    try {
+      for (const action of res.actions) {
+        if (host.signal.aborted) throw new Error('Run aborted.')
+        const { tool, callId, ...args } = action
+        const result = await executeAuditorAction(opts, action, state)
+        entries.push(toTurnEntry(callId ?? `${workerId}_${++callSeq}`, tool, args, result))
+      }
+    } catch (err) {
+      unwound = { err }
+      throw err
+    } finally {
+      for (let k = entries.length; unwound && k < res.actions.length; k += 1) {
+        const action = res.actions[k]!
+        entries.push(
+          unwoundCallEntry(action.callId ?? `${workerId}_${++callSeq}`, action, unwound.err),
+        )
+      }
+      record(turn, entries, res)
+    }
+    compactor.push(turn, res.text, entries)
+    if (state.completed) return summary('complete')
+    idle = entries.length === 0 ? idle + 1 : 0
+    if (idle >= OPTION7_BRANCH_STALL_TURNS) return summary('stalled')
+  }
+}
