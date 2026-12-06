@@ -1050,13 +1050,18 @@ function formatDuration(ms) {
  * The compact stdout summary (<= SUMMARY_MAX_LINES lines). Line 1 is machine-readable:
  * `[dispatch-worker] DONE status=<clean|handoff|opencode|error> exit=<n> mode=<m> model=<..> branch=<b> head=<sha> dur=<d> subagents=<n> mem_peak=<..> mem_cap=<..> log=<path>`.
  */
-export function formatDispatchSummary({ res, mode, models = [], branch, head, durationMs = 0, logPath, resultText, memCap = 'off', subagents = 0 }) {
+export function formatDispatchSummary({
+  res, mode, models = [], branch, head, durationMs = 0, logPath, resultText, memCap = 'off', subagents = 0,
+}) {
   const one = (v) => String(v ?? '').replace(/\s+/g, '_') || '-'
   const memPeak = Number.isFinite(res.memPeak) ? String(res.memPeak) : '-'
   const af = res.autoFallback
   const fallbackToken = af ? ` fallback=${af.tool}${af.outcome === CLEAN_FALLBACK_STATUS ? '' : '-failed'}` : ''
+  const subagentCount = Number.isInteger(subagents) && subagents > 0 ? subagents : 0
   const lines = [
-    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode}${fallbackToken} mode=${one(mode)} model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)} dur=${formatDuration(durationMs)} subagents=${Number.isInteger(subagents) && subagents > 0 ? subagents : 0} mem_peak=${memPeak} mem_cap=${one(memCap)} log=${logPath ?? '-'}`,
+    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode}${fallbackToken} mode=${one(mode)}` +
+      ` model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)}` +
+      ` dur=${formatDuration(durationMs)} subagents=${subagentCount} mem_peak=${memPeak} mem_cap=${one(memCap)} log=${logPath ?? '-'}`,
   ]
   if (res.oom) {
     lines.push(`oom: worker scope ${res.oomUnit ?? '-'} killed at MemoryMax=${one(memCap)} (${res.oomEvidence ?? 'oom'}); worktree preserved, no escalation — split the task or re-dispatch with --mem-tier heavy / --mem-max`)
