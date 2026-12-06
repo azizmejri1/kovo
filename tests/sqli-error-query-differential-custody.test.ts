@@ -8,12 +8,18 @@
  *   1. claim-less script transcripts route `sqli_error` / `nosqli` through `adjudicateScriptNonAuthzCustody`;
  *   2. a single-hop-CONFIRMED claim-bearing receipt in the family must also clear the custody kernel
  *      (`adjudicateReceiptQueryDifferentialCustody`, used by `submit_verify_script` before persisting);
- *   3. `verify_finding` rejects a confirmed family proof whose `adjudicatorPath` is not the custody kernel.
+ *   3. `verify_finding` rejects a confirmed family proof whose `adjudicatorPath` is not the custody kernel;
+ *   4. `submit_verify_script` gates EVERY confirmation path (composite, transcript adjudication, universal
+ *      `ctx.prove.*`) pre-persist, so a verdict verify_finding would reject never leaves a finding row behind.
  * Host-stamped boolean differential twins keep confirming (recall preserved).
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
+import {
+  gateQueryDifferentialCustodyPrePersist,
+  queryDifferentialCustodySink,
+} from '../src/server/engine/oracle-tool-handlers.ts'
 import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import {
@@ -361,5 +367,140 @@ describe('recall preserved: host-stamped boolean differential twins still confir
       assert.equal(gate?.confirmed, true, `hint=${hint}: ${gate?.reason}`)
       assert.equal(gate?.adjudicatorPath, 'v8_family_kernel')
     }
+  })
+})
+
+describe('submit_verify_script pre-persist custody gate: every confirmation path, zero finding rows', () => {
+  const recordingSink = () => {
+    const persistedFindings: unknown[] = []
+    const sink = {
+      confirm(outcome: unknown) {
+        persistedFindings.push(outcome)
+        return { findingId: `f-${persistedFindings.length}`, created: true }
+      },
+      adoptPersisted() {},
+      get confirmedPersisted() {
+        return persistedFindings.length
+      },
+    } as unknown as FindingSink
+    return { sink, persistedFindings }
+  }
+  const view = (log: HostFactLog) => ({
+    receipt: null,
+    hostTranscript: log.toHostSignedTranscript(),
+    transcriptRecords: recordsOf(log),
+  })
+
+  test('composite receipt with a family terminal class (no custody kernel) is rejected pre-persist', () => {
+    const runId = 'run-qd-pre-persist-composite'
+    const log = cleanTwinErrorLog(runId)
+    for (const terminal of ['sqli_error', 'nosqli', 'SQLi Error']) {
+      for (const hint of [undefined, 'sqli_error', 'ssrf']) {
+        const gate = gateQueryDifferentialCustodyPrePersist({
+          proof: view(log),
+          runId,
+          vulnClassHint: hint ?? null,
+          adjudicatorPath: 'composite_kernel',
+          confirmedClasses: [terminal],
+        })
+        const label = `${terminal}/${hint}`
+        assert.ok(gate, `${label}: gated`)
+        assert.equal(gate.confirmed, false, label)
+        assert.equal(gate.receiptRow, undefined, `${label}: no receipt row to persist`)
+        assert.equal(gate.adjudicatorPath, 'v8_family_kernel', label)
+        assert.equal(gate.rejectedBy, 'host_boolean_pair_custody_missing', label)
+      }
+    }
+  })
+
+  test('generic single_hop_kernel transcript confirmation under sqli_error is rejected pre-persist', () => {
+    const runId = 'run-qd-pre-persist-generic'
+    const log = cleanTwinErrorLog(runId)
+    const generic = adjudicateTranscript({
+      hostTranscript: log.toHostSignedTranscript(),
+      exchangeOrigins: new Map(recordsOf(log).map(r => [r.exchangeId, ORIGIN])),
+      runId,
+      personas: new Map(),
+      vulnClassHint: 'sqli_error',
+      credentialProvenance: null,
+    })
+    assert.equal(generic.confirmed, true, 'precondition: the bypass shape confirms single-hop')
+    assert.equal(generic.adjudicatorPath, 'single_hop_kernel')
+    const gate = gateQueryDifferentialCustodyPrePersist({
+      proof: view(log),
+      runId,
+      vulnClassHint: 'sqli_error',
+      adjudicatorPath: generic.adjudicatorPath,
+      confirmedClasses: [generic.vulnClass, generic.receiptRow?.receipt.vulnClass],
+    })
+    assert.equal(gate?.confirmed, false)
+    assert.equal(gate?.receiptRow, undefined)
+    assert.equal(gate?.rejectedBy, 'host_boolean_pair_custody_missing')
+  })
+
+  test('universal ctx.prove.* verdicts under a family hint or class write 0 finding rows', () => {
+    const outcome = (vulnClass: string) => ({ kind: 'kernel', vulnClass }) as never
+    for (const [hint, vulnClass] of [
+      ['sqli_error', 'bola'],
+      ['sqli_boolean', 'bola'],
+      [undefined, 'nosqli'],
+    ] as const) {
+      const { sink, persistedFindings } = recordingSink()
+      const gated = queryDifferentialCustodySink(sink, hint ?? null)
+      assert.throws(() => gated.confirm(outcome(vulnClass)), /query_differential_custody_missing/)
+      assert.equal(persistedFindings.length, 0, `${hint}/${vulnClass}: zero rows written`)
+      assert.deepEqual(gated.blockedClasses, [vulnClass])
+      const runId = `run-qd-universal-${vulnClass}`
+      const gate = gateQueryDifferentialCustodyPrePersist({
+        proof: view(cleanTwinErrorLog(runId)),
+        runId,
+        vulnClassHint: hint ?? null,
+        adjudicatorPath: 'universal_prove',
+        confirmedClasses: gated.blockedClasses,
+      })
+      assert.equal(gate?.confirmed, false, `${hint}/${vulnClass}: typed custody rejection`)
+    }
+    const { sink, persistedFindings } = recordingSink()
+    const passthrough = queryDifferentialCustodySink(sink, 'ssrf')
+    assert.equal(passthrough.confirm(outcome('bola')).findingId, 'f-1')
+    assert.equal(persistedFindings.length, 1, 'non-family universal verdicts persist unchanged')
+    assert.equal(passthrough.confirmedPersisted, 1)
+  })
+
+  test('recall: v8_family_kernel confirmations pass; a stamped twin re-judged from a composite confirms', () => {
+    const runId = 'run-qd-pre-persist-recall'
+    const log = stampedBooleanLog(runId)
+    for (const hint of ['sqli_boolean', 'sqli_error', null])
+      assert.equal(
+        gateQueryDifferentialCustodyPrePersist({
+          proof: view(log),
+          runId,
+          vulnClassHint: hint,
+          adjudicatorPath: 'v8_family_kernel',
+          confirmedClasses: ['sqli_boolean'],
+        }),
+        null,
+        `hint=${hint}: custody-kernel confirmation is not re-gated`,
+      )
+    const rejudged = gateQueryDifferentialCustodyPrePersist({
+      proof: view(log),
+      runId,
+      vulnClassHint: 'sqli_boolean',
+      adjudicatorPath: 'composite_kernel',
+      confirmedClasses: ['sqli_boolean'],
+    })
+    assert.equal(rejudged?.confirmed, true, rejudged?.reason ?? 'no outcome')
+    assert.equal(rejudged?.adjudicatorPath, 'v8_family_kernel')
+    assert.ok(rejudged?.receiptRow, 'custody receipt row is what gets persisted')
+    // Outside the family and with no family hint: never gated.
+    assert.equal(
+      gateQueryDifferentialCustodyPrePersist({
+        proof: view(log),
+        runId,
+        adjudicatorPath: 'composite_kernel',
+        confirmedClasses: ['ssrf', 'bola'],
+      }),
+      null,
+    )
   })
 })

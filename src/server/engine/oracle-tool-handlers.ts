@@ -25,8 +25,12 @@ import { adjudicateTranscriptWithChoreography, mergePathAndQuery, type Experimen
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, scriptWitnessFallback, type ScriptProofAdjudication, type ScriptWitnessFallback } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
-import { nonAuthzScriptUsageHint } from '../verify/compiler/non-authz-trace-verify.ts'
-import { adjudicateReceiptQueryDifferentialCustody } from '../verify/adjudicator/script-nonauthz-custody.ts'
+import { NON_AUTHZ_ORACLE_FAMILY, nonAuthzScriptUsageHint, type NonAuthzOracleId } from '../verify/compiler/non-authz-trace-verify.ts'
+import { QUERY_DIFFERENTIAL_CUSTODY_PATH } from '../verify/compiler/query-differential-script-gate.ts'
+import {
+  adjudicateReceiptQueryDifferentialCustody, adjudicateScriptNonAuthzCustody, receiptQueryDifferentialOracles,
+  scriptNonAuthzCustodyOracleFor, type ReceiptCustodyProofView,
+} from '../verify/adjudicator/script-nonauthz-custody.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
@@ -259,6 +263,77 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
   }
 }
 
+/** The `query_differential` oracle an exact (normalized) class label names, else null (same keys as verify_finding's gate). */
+const queryDifferentialOracleOf = (label: string | null | undefined): NonAuthzOracleId | null => {
+  const oracle = scriptNonAuthzCustodyOracleFor(label)
+  return oracle && NON_AUTHZ_ORACLE_FAMILY[oracle] === 'query_differential' ? oracle : null
+}
+
+/** One `submit_verify_script` confirmation awaiting persistence: the host path that settled it and its confirmed classes. */
+export interface QueryDifferentialPrePersistInput {
+  readonly proof: ReceiptCustodyProofView
+  readonly runId: string
+  readonly vulnClassHint?: string | null
+  /** Host adjudicator path that settled the confirmation (`v8_family_kernel` passes untouched). */
+  readonly adjudicatorPath?: string
+  /** Receipt / composite terminal / adjudicated / universal classes of the confirmation. */
+  readonly confirmedClasses: readonly (string | null | undefined)[]
+}
+
+/**
+ * The ONE pre-persist `query_differential` custody gate for every `submit_verify_script` confirmation path (single-hop
+ * receipt, composite receipt, transcript adjudication, universal `ctx.prove.*`). When the routing hint or a confirmed
+ * class is in the family and the confirmation was not settled by the family's custody kernel, the host transcript is
+ * re-judged by `adjudicateScriptNonAuthzCustody`: its outcome replaces the confirmation (a custody confirmation carries
+ * the kernel's own receipt row; a rejection means no finding row is ever written). `null` = not gated.
+ */
+export function gateQueryDifferentialCustodyPrePersist(input: QueryDifferentialPrePersistInput): TranscriptAdjudicationOutcome | null {
+  if (input.adjudicatorPath === QUERY_DIFFERENTIAL_CUSTODY_PATH) return null
+  const oracles = new Set<NonAuthzOracleId>()
+  for (const label of [input.vulnClassHint, ...input.confirmedClasses]) {
+    const oracle = queryDifferentialOracleOf(label)
+    if (oracle) oracles.add(oracle)
+  }
+  const verification = input.proof.receipt?.verification
+  if (verification?.confirmed === true) for (const o of receiptQueryDifferentialOracles(verification, input.vulnClassHint)) oracles.add(o)
+  if (oracles.size === 0) return null
+  const origins = new Map<string, string>()
+  for (const r of input.proof.transcriptRecords ?? []) {
+    const origin = r.request?.origin?.trim()
+    if (origin) origins.set(r.exchangeId, origin)
+  }
+  let rejected: TranscriptAdjudicationOutcome | null = null
+  for (const oracle of oracles) {
+    const out = adjudicateScriptNonAuthzCustody(oracle, input.proof.hostTranscript ?? {}, input.runId, origins)
+    if (out.confirmed && out.receiptRow) return out
+    rejected ??= out.confirmed ? { ...out, confirmed: false } : out
+  }
+  return rejected
+}
+
+/**
+ * Universal `ctx.prove.*` verdicts persist from INSIDE the script run (never via the custody kernel): one whose routing hint
+ * or class is in the `query_differential` family is refused before the run sink writes a row (fail closed; the script
+ * sees a typed RPC error) and recorded in `blockedClasses` for the pre-persist gate.
+ */
+export function queryDifferentialCustodySink(
+  sink: FindingSink, vulnClassHint?: string | null,
+): FindingSink & { readonly blockedClasses: readonly string[] } {
+  const blockedClasses: string[] = []
+  return {
+    blockedClasses,
+    confirm: outcome => {
+      if (queryDifferentialOracleOf(vulnClassHint) || queryDifferentialOracleOf(outcome.vulnClass)) {
+        blockedClasses.push(outcome.vulnClass)
+        throw new Error('query_differential_custody_missing: only host-stamped boolean pair rounds (ctx.prove.booleanDiff) can confirm this class.')
+      }
+      return sink.confirm(outcome)
+    },
+    adoptPersisted: ref => sink.adoptPersisted(ref),
+    get confirmedPersisted() { return sink.confirmedPersisted },
+  }
+}
+
 /** Build the live host-backed oracle tool handlers wired to `host.canaryBroker`, scoped browser, and `runAgentScriptProof`. */
 /** Live-seam inputs for {@link createV9LiveOracleHandlers}. */
 interface V9LiveOracleHandlerDeps {
@@ -368,7 +443,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
       const title = (args.title ?? 'v11 plain brokered reproducer').trim().slice(0, 160)
       // The staged worker SDK is `kovo_verify.ts`; bridge the plain 5-primitive names onto it (persisted verbatim so retest replays identically).
       const executedScript = withReproducerPrimitives(trimmedScript, { vulnClass: args.vulnClass ?? null }) // purpose-less ctx.canary.mint defaults per vulnClass
-      const universal = createUniversalProveSinkTap(sink, secrets, (o, d) => emit(true, o.reason, false, null, null, o.findingId, d))
+      const qdSink = queryDifferentialCustodySink(sink, args.vulnClass) // universal family verdicts never write a row
+      const universal = createUniversalProveSinkTap(qdSink, secrets, (o, d) => emit(true, o.reason, false, null, null, o.findingId, d))
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
         const proofRaw = await runAgentScriptProof({
@@ -389,7 +465,17 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         const custodyGate = adjudicateReceiptQueryDifferentialCustody(proofRaw, run.id, args.vulnClass)
         const custodyReject = custodyGate && !custodyGate.confirmed
           ? { ...custodyGate, trigger: 'non_authz_custody_class' as const } : null
-        const proof = custodyReject ? { ...proofRaw, receipt: null } : proofRaw
+        let proof: AgentScriptProofResult = custodyReject ? { ...proofRaw, receipt: null } : proofRaw
+        // Pre-persist query_differential custody (every path, BEFORE any row is written): a family receipt / composite
+        // the custody kernel did not settle is stripped here, so neither persistence nor universal co-persistence sees it.
+        const qdGate = (adjudicatorPath: string | undefined, confirmedClasses: readonly (string | null | undefined)[]) =>
+          gateQueryDifferentialCustodyPrePersist({ proof, runId: run.id, vulnClassHint: args.vulnClass ?? null, ...(adjudicatorPath ? { adjudicatorPath } : {}), confirmedClasses })
+        const comp0 = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
+        const single0 = proof.receipt?.verification.confirmed === true ? proof.receipt : null
+        const receiptPath = comp0 ? 'composite_kernel' : single0 ? (custodyGate?.adjudicatorPath ?? 'single_hop_kernel') : undefined
+        const receiptGate = proof.verdict.confirmed && receiptPath
+          ? qdGate(receiptPath, [comp0?.verification.terminalVulnClass, comp0?.receipt.terminalVulnClass, single0?.verification.vulnClass]) : null
+        if (receiptGate) proof = { ...proof, receipt: null, compositeReceipt: null }
         const persistBase = { host, run, assignment, proof, script: executedScript, approvedOrigins, secrets, sink,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}) }
         const persistAndEmit = async (reason: string, composite: boolean, r?: ReplayProofReceiptRow) => {
@@ -405,7 +491,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         if (proof.hostTranscript) bindHostMintsFromSignedTranscript(deps.hostMintLedger, proof.hostTranscript, run.id, grant.personas ?? new Map())
         // One authoritative seam: claim-less (plain 5-primitive) transcripts and single-boundary composite
         // `edge_binding` rejections are judged by the HostTranscriptAdjudicator over the HMAC-signed host transcript.
-        const adj = confirmed ? null : custodyReject ?? adjudicateScriptProofTranscript({
+        const custodyTrigger = 'non_authz_custody_class' as const
+        let adj: ScriptProofAdjudication | null = confirmed ? null : receiptGate ? { ...receiptGate, trigger: custodyTrigger } : custodyReject ?? adjudicateScriptProofTranscript({
           proof, runId: run.id, personas: grant.personas ?? new Map(),
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
           ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
@@ -413,6 +500,10 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           credentialProvenance: deps.credentialProvenance ?? null, kisSink: liveKisSink(host.storage, run.id),
           onSecondaryFkScanTruncated: liveTelemetryCounterSink(host.storage, run.id, 'v9.option7.telemetry_counter'),
         })
+        // Generic transcript confirmations and universal verdicts refused by `qdSink` clear the same pre-persist gate.
+        const lateGate = adj?.confirmed ? qdGate(adj.adjudicatorPath, [adj.vulnClass, adj.receiptRow?.receipt.vulnClass])
+          : !confirmed && qdSink.blockedClasses.length > 0 ? qdGate('universal_prove', qdSink.blockedClasses) : null
+        if (lateGate) adj = { ...lateGate, trigger: custodyTrigger }
         if (adj) rawReason = adj.reason
         if (adj?.confirmed && adj.receiptRow) { confirmed = true; adjudicatedReceiptRow = adj.receiptRow }
         // Host path that settled a confirmation (verify_finding requires the custody kernel for query_differential).
