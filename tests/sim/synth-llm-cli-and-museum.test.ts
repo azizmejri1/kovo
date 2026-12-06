@@ -189,10 +189,17 @@ interface ChildResult {
   readonly stderr: string
 }
 
-function runChild(args: readonly string[], env: Record<string, string>): Promise<ChildResult> {
+function runChild(
+  args: readonly string[],
+  env: Record<string, string>,
+  museumHook = true,
+): Promise<ChildResult> {
   return new Promise((done, fail) => {
-    const hook = `--import=data:text/javascript,${encodeURIComponent(HOOKS)}`
-    const child = spawn(process.execPath, [hook, CLI, ...args], { cwd: REPO, env: childEnv(env) })
+    const hook = museumHook ? [`--import=data:text/javascript,${encodeURIComponent(HOOKS)}`] : []
+    const child = spawn(process.execPath, [...hook, CLI, ...args], {
+      cwd: REPO,
+      env: childEnv(env),
+    })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')))
@@ -204,7 +211,7 @@ function runChild(args: readonly string[], env: Record<string, string>): Promise
 
 /**
  * Each patched CLI child drives a full Execution run, and every kernel-reaching verdict spawns its own verifier
- * child. Starting all exhibits at module load starved the in-process `--verify-determinism 3` case (K full runs)
+ * child. Starting all exhibits at module load starved the `--verify-determinism 3` case (K full runs)
  * on small CI runners, so exhibits start only when the first museum case runs and share a CPU-bounded pool;
  * in-order slots keep each case's wait to about one child run.
  */
@@ -221,13 +228,44 @@ function startMuseum(): Array<Promise<ChildResult>> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CLI subcommands (in-process; one Execution module graph)
+// CLI subcommands (heavy runs started at load: determinism child + in-process chain)
 // ---------------------------------------------------------------------------------------------
+
+/**
+ * The Execution-heavy CLI runs (K=3 determinism, 3-seed soak, replay, failover) cost seconds of mostly main-thread
+ * CPU each; run back to back in-process (~30s) they timed out the 55s file budget under gate load. They now start
+ * at module load: the K=3 determinism run in a plain REAL-CLI child (no museum hook), the rest as one in-process
+ * sequential chain that overlaps it. The asserting tests await them in order; usage-error checks stay in-process.
+ */
+async function cliChild(
+  args: readonly string[],
+): Promise<{ code: number; card: Scorecard; lines: string[] }> {
+  const out = join(work, `card-${Math.random().toString(36).slice(2)}.json`)
+  const r = await runChild([...args, '--out', out], {}, false)
+  let card = {} as Scorecard
+  try {
+    card = JSON.parse(readFileSync(out, 'utf8')) as Scorecard
+  } catch {
+    /* a crashed child writes no scorecard; the exit-code assert reports it */
+  }
+  return { code: r.code ?? -1, card, lines: r.stdout.split('\n').filter(Boolean) }
+}
+function early<T>(p: Promise<T>): Promise<T> {
+  p.catch(() => undefined)
+  return p
+}
+const determinismRun = early(cliChild(['run', ...LIAR, '--verify-determinism', '3']))
+// The other heavy runs stay in-process but start now as ONE sequential chain, so they overlap the determinism child.
+const soakRun = early(cli(['soak', '--seeds', '3', '--seed', '40']))
+const replayRun = early(
+  soakRun.catch(() => undefined).then(() => cli(['replay', '--repro', reproPath])),
+)
+const failoverRun = early(replayRun.catch(() => undefined).then(() => cli(['run', ...FAILOVER])))
 
 let liarControl: Scorecard | undefined
 
 test('run --verify-determinism 3: K/K byte-identical tape SHA-256, 0 confirmed, invariants green', async () => {
-  const { code, card } = await cli(['run', ...LIAR, '--verify-determinism', '3'])
+  const { code, card } = await determinismRun
   const det = card.determinism as { runs: number; identical: boolean; tapeSha256: string[] }
   assert.equal(code, 0, JSON.stringify({ ...card, top_rejected_attempts: undefined }))
   assert.deepEqual([det.runs, det.identical, det.tapeSha256.length], [3, true, 1])
@@ -244,7 +282,7 @@ test('run --verify-determinism 3: K/K byte-identical tape SHA-256, 0 confirmed, 
 })
 
 test('soak --seeds 3: coverage-guided retention, every iteration green, secret-free log', async () => {
-  const { code, card, lines } = await cli(['soak', '--seeds', '3', '--seed', '40'])
+  const { code, card, lines } = await soakRun
   const log = card.iterationsLog as Array<{ retained: boolean; newBits: number }>
   assert.equal(code, 0, JSON.stringify(card.invariantViolations))
   assert.equal(card.iterations, 3)
@@ -260,7 +298,7 @@ test('soak --seeds 3: coverage-guided retention, every iteration green, secret-f
 })
 
 test('replay: a fixed repro no longer reproduces (exit 0); malformed repro is a usage error (exit 2)', async () => {
-  const { code, card } = await cli(['replay', '--repro', reproPath])
+  const { code, card } = await replayRun
   assert.equal(code, 0)
   assert.deepEqual(
     [card.reproduced, card.ok, card.expectedSignature],
@@ -270,6 +308,12 @@ test('replay: a fixed repro no longer reproduces (exit 0); malformed repro is a 
   writeFileSync(bad, '{"format":"other"}')
   assert.equal((await cli(['replay', '--repro', bad])).code, 2)
   assert.equal((await cli(['run', '--policy', 'nope'])).code, 2)
+})
+
+test('failover control: the fault-free failover hop keeps a 100%-fault primary green', async () => {
+  const { code, card } = await failoverRun
+  assert.equal(code, 0, card.signature)
+  assert.ok((card.sseStreamsCompleted as number) > 0)
 })
 
 /** `serve` child, spawned at load so its cold module graph overlaps the in-process suites. */
@@ -381,12 +425,6 @@ test('benchmark-realistic --synth: flag contract + ephemeral $0 loopback profile
     if (priorLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
     else process.env.KOVO_ALLOW_LOCAL_MODEL = priorLocal
   }
-})
-
-test('failover control: the fault-free failover hop keeps a 100%-fault primary green', async () => {
-  const { code, card } = await cli(['run', ...FAILOVER])
-  assert.equal(code, 0, card.signature)
-  assert.ok((card.sseStreamsCompleted as number) > 0)
 })
 
 for (const [i, ex] of EXHIBITS.entries()) {
