@@ -28,6 +28,7 @@ import {
 import { TENANCY_CANARY_RE } from '../inline/choreograph-primitives.ts'
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractFlightAwareJsonLeaves, parseJsonOrFlight } from './trace-witness-modes.ts'
+import { slotPropertyKey as slotKey } from './trace-witness-slot-key.ts'
 import type { LeafTruncationSink } from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
 
@@ -78,12 +79,6 @@ export const stringBodyLeaves = (tpl: CompiledRequestTemplate): SlotNode[] =>
       l.value.length > 0,
   )
 
-export const slotKey = (slotPath: string): string =>
-  slotPath
-    .split(/[./[\]]+/)
-    .filter(Boolean)
-    .at(-1) ?? slotPath
-
 /** Entity-ref leaf: an id-keyed field (`surveyId`, `organizationId`, ...), an id-shaped value, or a closed-set enum. */
 function isEntityRefLeaf(leaf: SlotNode): boolean {
   if (baselineIdKeyKind(slotKey(leaf.path)) !== null) return true
@@ -106,14 +101,14 @@ export function isEnumShaped(v: string): boolean {
 }
 
 /** Code-identifier literal (`OIDC`, `READ_WRITE`, `inProgress`): an UPPER_CASE or camelCase single token, never prose. */
-const isIdentifierLiteral = (v: string): boolean =>
+export const isIdentifierLiteral = (v: string): boolean =>
   v.length <= ENUM_TOKEN_CHARS && (UPPER_TOKEN_RE.test(v) || CAMEL_TOKEN_RE.test(v))
 
 /**
  * Closed-set literal of THIS slot (enum-shaped or a camelCase identifier): GraphQL String literals and non-Name variable
  * values are never enum values.
  */
-function isClosedSetLeaf(leaf: SlotNode): boolean {
+export function isClosedSetLeaf(leaf: SlotNode): boolean {
   const v = String(leaf.value)
   if (leaf.meta?.graphqlInlineArg === true) return false
   if (leaf.meta?.graphqlVariable === true && !GRAPHQL_NAME_RE.test(v)) return false
@@ -163,7 +158,7 @@ const VALUE_REJECTIONS: readonly (readonly [RegExp, SeedRejection])[] = [
 ]
 
 /** Why a body slot can never carry a canary (`null` = free text the host may overwrite without breaking the create). */
-function seedRejection(leaf: SlotNode): SeedRejection | null {
+export function seedRejection(leaf: SlotNode): SeedRejection | null {
   const v = String(leaf.value).trim()
   if (!v || baselineIdKeyKind(slotKey(leaf.path)) !== null || isIdShapedValue(v)) return 'id_ref'
   return VALUE_REJECTIONS.find(([re]) => re.test(v))?.[1] ?? null

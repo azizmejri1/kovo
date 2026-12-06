@@ -30,10 +30,11 @@ import { afterReadFor, fallbackTenancyMode, isSemanticReadProbe, pickTenancyRead
 import { structuredResponseField } from './xml-response-projection.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
-  findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
-  parsePathAndQuery, registerBaselineIdsFromExchange, resolveSecondaryFkWritePlan, responseHasRoleField,
+  findMarkerField, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
+  parsePathAndQuery, registerBaselineIdsFromExchange, responseHasRoleField,
   sameConcretePathAndQuery, walkJsonBfs,
 } from './live-tenancy-baseline-helpers.ts'
+import { hasSecondaryFkWriteSignal, resolveSecondaryFkWritePlan } from './live-tenancy-secondary-fk-plan.ts'
 
 export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange, type HostCanaryMintRecord, type IntraTenantRolePremise }
 export type LiveTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'; export type LiveTenancyVerifyMode = TenancyCanaryMode
@@ -61,6 +62,8 @@ export interface LiveTenancyVerifierInput {
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly attestedPremiseOnly?: boolean
   readonly onRbacKernel?: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) => void // diagnostic KIS tap; never alters a verdict
   readonly onTenancyCanaryEvaluated?: (i: TenancyCanaryInput, v: TenancyCanaryVerdict) => void // KIS tap: confirmed AND rejected
+  /** R3 sink: a secondary-FK body / readback walk hit `SECONDARY_FK_SCAN_BUDGETS` (structured counter, never silent). */
+  readonly onSecondaryFkScanTruncated?: (counter: string) => void
 }
 export interface LiveTenancyVerificationOutcome {
   readonly confirmed: boolean; readonly oracleId: LiveTenancyOracleId; readonly rejectedBy: string | null; readonly reason: string
@@ -386,7 +389,10 @@ function evaluateLiveTenancyCanary(
   const probeIsRead = isSemanticReadProbe({ decoded: probeDec.req, method: probe.method, victimSeedCanaries: victimSeeds.map(m => m.canary),
     attackerMutationCanaries: attackerMuts.map(m => m.canary), has: (t, sc) => exchangeTextHas(probe, t, sc) }) // POST read: no verb-force
   const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeIsRead && probe.method !== 'DELETE'))
-    ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) }) : null
+    ? resolveSecondaryFkWritePlan({
+      allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}),
+      ...(input.onSecondaryFkScanTruncated ? { onScanTruncated: input.onSecondaryFkScanTruncated } : {}),
+    }) : null
   const useSecFk = Boolean(secFkPlan && (input.mode === 'secondary_fk_write' || secFkPlan.complete || victimSeeds.length === 0))
   const mode = useSecFk ? 'secondary_fk_write' : fallbackTenancyMode(input.mode, probeIsRead, probe.method)
   const victimMints = hostMintLedger.filter(m => isVictim(m.ownerTenant)

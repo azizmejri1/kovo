@@ -1,0 +1,104 @@
+/**
+ * Structural witness slot policies (pure, zero transport) shared by the planner and the replayer:
+ *   - the `secondary_fk_unplannable` gate: an explicit `tenancy_secondary_fk` fails closed ONLY on a write Mode 3 could
+ *     carry (FK-shaped body slot + distinct canary slot) that is not a direct victim-object mutation; every other
+ *     unplannable write settles on the untouched `tenancy_canary` kernel via its victim seed / entity factory;
+ *   - the mutation-canary slot ranking (never an id / FK ref, prefer free prose over URLs, enums and array elements).
+ */
+import type { VariantBinding } from '../../protocol/request-compiler.ts'
+import type { SlotNode } from '../../protocol/slot-codec.ts'
+import { isEntityRefSlotValue, secondaryFkWriteSlots } from './trace-witness-modes.ts'
+import type { ReplayTraceInput, TracePlan, TraceStep } from './trace-witness-plan.ts'
+import {
+  isClosedSetLeaf,
+  isIdentifierLiteral,
+  seedRejection,
+  stringBodyLeaves,
+} from './trace-witness-seed-slots.ts'
+import {
+  isArrayElementSlot,
+  isFkShapedBodySlot,
+  slotPropertyKey,
+} from './trace-witness-slot-key.ts'
+
+/** A write Mode 3 could carry: an FK-shaped body slot (`tagIds.0`, `projectId`) AND a distinct mutation-canary slot. */
+function canCarrySecondaryFkWrite(terminal: TraceStep): boolean {
+  const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(terminal.tpl)
+  return hasCanarySlot && fkLeaves.some(l => isFkShapedBodySlot(l) && isEntityRefSlotValue(l))
+}
+
+/** True when the terminal body names one of the attacker's own scope entities (a host container for a victim FK). */
+function hasAttackerOwnedBodyRef(terminal: TraceStep, attackerOwned: ReadonlySet<string>): boolean {
+  return terminal.tpl.tree.leaves.some(
+    l =>
+      l.mutable &&
+      l.location === 'body' &&
+      isEntityRefSlotValue(l) &&
+      attackerOwned.has(String(l.value).trim()),
+  )
+}
+
+/**
+ * `secondary_fk_unplannable` gate for an explicit `tenancy_secondary_fk` Mode 3 did NOT plan. Fails closed iff the write
+ * could carry Mode 3 and is not a direct victim-object mutation (a bound victim seed with no attacker-owned host ref in
+ * the body). Id-only writes (`[{ tagId }]`) and direct victim mutations fall back to the victim-seed `tenancy_canary`
+ * kernel instead, counted as `verify.witness_replay.secondary_fk_fallback_to_tenancy_canary`.
+ */
+export function failsUnplannedSecondaryFk(
+  input: Pick<ReplayTraceInput, 'oracle' | 'emitTelemetryCounter'>,
+  args: {
+    readonly planned: unknown
+    readonly terminal: TraceStep
+    readonly hasVictimSeedSetup: boolean
+    readonly attackerOwned: () => ReadonlySet<string>
+  },
+): boolean {
+  if (input.oracle !== 'tenancy_secondary_fk' || args.planned) return false
+  const { terminal } = args
+  const carries = !terminal.tpl.decoded.isReadOperation && canCarrySecondaryFkWrite(terminal)
+  if (
+    carries &&
+    (!args.hasVictimSeedSetup || hasAttackerOwnedBodyRef(terminal, args.attackerOwned()))
+  )
+    return true
+  input.emitTelemetryCounter?.({
+    type: 'swarm.verify_finding.telemetry_counter',
+    counter: 'verify.witness_replay.secondary_fk_fallback_to_tenancy_canary',
+    oracleId: 'tenancy_canary',
+  })
+  return false
+}
+
+/**
+ * Mutation-canary slot of the terminal write (structural, zero word lists). Never an id-bound / id-ref slot (attacker
+ * scope ids, victim FK array elements); free text the host may overwrite outranks structured literals (URL, email,
+ * timestamp); within a tier: stored seed key > free prose / slug > short lower-case token > direct property (not an
+ * array element) > whitespace, then the longest value.
+ */
+export function selectMutationCanaryBinding(
+  plan: Pick<TracePlan, 'terminal' | 'seedSlots'>,
+  ids: readonly VariantBinding[],
+  canary: string | null,
+): VariantBinding[] {
+  if (canary === null) return []
+  const seedKeys = new Set([...plan.seedSlots.values()].flat().map(slotPropertyKey))
+  const score = (l: SlotNode): number => {
+    const v = String(l.value).trim()
+    const shape = !isClosedSetLeaf(l) ? 6 : !isIdentifierLiteral(v) ? 3 : 0
+    return (
+      (seedKeys.has(slotPropertyKey(l.path)) ? 10 : 0) +
+      shape +
+      (isArrayElementSlot(l.path) ? 0 : 2) +
+      (/\s/.test(v) ? 1 : 0)
+    )
+  }
+  const best = stringBodyLeaves(plan.terminal.tpl)
+    .filter(l => !ids.some(b => b.slotPath === l.path))
+    .map(l => ({ l, rej: seedRejection(l) }))
+    .filter(c => c.rej !== 'id_ref')
+    .map(c => ({ l: c.l, tier: c.rej === null ? 1 : 0, r: score(c.l) }))
+    .sort(
+      (a, b) => b.tier - a.tier || b.r - a.r || String(b.l.value).length - String(a.l.value).length,
+    )[0]
+  return best ? [{ slotPath: best.l.path, value: canary }] : []
+}

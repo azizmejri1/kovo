@@ -44,10 +44,8 @@ import {
   registerBaselineIdsFromExchange,
   type HostCanaryMintRecord,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import {
-  attributeOwnerlessMutationMint,
-  extractChildFkRefValues,
-} from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
+import { attributeOwnerlessMutationMint } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
+import { extractChildFkRefValues } from '../src/server/verify/inline/live-tenancy-secondary-fk-plan.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_CONTEXT_NAME,

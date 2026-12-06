@@ -29,7 +29,6 @@ import {
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import {
   attackerOwnedValuesOf,
-  carriesSecondaryFkSlot,
   noVictimSetupDetail,
   resolveFactorySeed,
   type FactorySeedPlan,
@@ -44,6 +43,7 @@ import {
   seedSlotsOf,
   selectEchoedSeedsAndAnchor,
 } from './trace-witness-seed-slots.ts'
+import { failsUnplannedSecondaryFk } from './trace-witness-slot-helpers.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   gatherVictimReadbackEcho,
@@ -221,7 +221,6 @@ export const isFailure = (v: unknown): v is WitnessReplayFailure =>
   typeof v === 'object' && v !== null && (v as { ok?: unknown }).ok === false
 
 const segments = (p: string): string[] => p.split(/[./[\]]+/).filter(Boolean)
-export const leafKey = (slotPath: string): string => segments(slotPath).at(-1) ?? slotPath
 const requestText = (s: TraceStep): string =>
   `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
 
@@ -624,6 +623,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     samePriv &&
     ((!victim && allowsSetupFree(input.oracle)) ||
       (Boolean(victim) && allSeeds.size === 0 && isSetupFreeAdminMutation(input, terminal, priv!)))
+  const hasVictimSeedSetup = Boolean(victim && allSeeds.size > 0 && seedBound)
   const decision = planAuthzWitnessMode(
     {
       sourceLog: input.sourceLog,
@@ -632,7 +632,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       terminal,
       hops,
       ...(input.oracle ? { oracle: input.oracle } : {}),
-      hasVictimSeedSetup: Boolean(victim && allSeeds.size > 0 && seedBound),
+      hasVictimSeedSetup,
       hasSetupFreeRbac,
       allowedTenantHeaders: allow ?? new Set(),
       tenantHeadersByTenant,
@@ -641,9 +641,8 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     },
     hopCreds,
   )
-  // An explicit `tenancy_secondary_fk` on an FK-carrying write Mode 3 cannot bind fails closed (never tenancy_canary).
-  const fkWrite = !terminal.tpl.decoded.isReadOperation && carriesSecondaryFkSlot(terminal)
-  if (input.oracle === 'tenancy_secondary_fk' && fkWrite && !decision.secondaryFk)
+  const fkGate = { planned: decision.secondaryFk, terminal, hasVictimSeedSetup, attackerOwned }
+  if (failsUnplannedSecondaryFk(input, fkGate))
     return fail('secondary_fk_unplannable', SECONDARY_FK_UNPLANNABLE, key)
   // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
   const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation

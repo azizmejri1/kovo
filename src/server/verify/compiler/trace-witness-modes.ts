@@ -14,12 +14,13 @@ import {
 import {
   baselineIdKeyKind,
   extractBaselineObjectIds,
-  extractChildFkRefValues,
   isCleanEmptyQueryGet,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
+import { extractChildFkRefValues } from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
+import { fkBodySlotField, fkRelationFields, slotPropertyKey } from './trace-witness-slot-key.ts'
 
 export type AuthzWitnessMode =
   | 'victim_seed'
@@ -78,8 +79,6 @@ export interface TenantEntityRef {
 
 const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
 const FLIGHT_MEDIA = Object.freeze({ 'content-type': 'text/x-component' })
-const NON_FK_KEY_RE =
-  /^(?:id|uuid|ok|status|type|kind|message|error|errors|data|result|json|title|name|description|note|body|content|text|query|operationName)$/i
 export const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(
   'authorization proxy-authorization cookie x-api-key x-auth-token'.split(' '),
 )
@@ -103,7 +102,6 @@ const tOf = (ps: ReadonlyMap<string, ResolvedPersona>, p: string) => norm(ps.get
 const isOk = (f: Readonly<HostExchangeFact>) =>
   f.status !== null && f.status >= 200 && f.status < 300
 const reqBlob = (f: Readonly<HostExchangeFact>) => `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
-const leafKey = (p: string) => p.split(/[./[\]]+/).pop() ?? p
 const alnum = (s: string) => norm(s).replace(/[^a-z0-9]/g, '')
 const pathSegsOf = (f: Readonly<HostExchangeFact>) =>
   (f.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
@@ -122,7 +120,7 @@ export function isEntityRefSlotValue(slot: Pick<SlotNode, 'location' | 'path' | 
   if (!v || v.trim() !== v || v.length > 128 || !/^[A-Za-z0-9_.:~-]+$/.test(v)) return false
   // Path segments need a digit: procedure / route words (`doc.byId`, `conversations`) and API versions (`v1`) are never entity refs.
   if (slot.location === 'path') return /\d/.test(v) && !PATH_VERSION_SEG_RE.test(v)
-  return isValidBaselineId(v) || baselineIdKeyKind(leafKey(slot.path)) !== null
+  return isValidBaselineId(v) || baselineIdKeyKind(slotPropertyKey(slot.path)) !== null
 }
 
 function isFlight(raw: string, hdrs?: Readonly<Record<string, string>> | null): boolean {
@@ -484,17 +482,18 @@ export function planBaselineReadArms(ctx: ModePlanContext): BaselineReadPlan | n
   return null
 }
 
-/** Mode 3 planner: 5-arm `secondary_fk_write` round for `tenancy_secondary_fk`. */
-export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWriteModePlan | null {
-  if (ctx.terminal.tpl.decoded.isReadOperation) return null
-  const fkLeaves = ctx.terminal.tpl.tree.leaves.filter(l => {
-    const ok = l.mutable && l.location === 'body' && typeof l.value === 'string'
-    return ok && !NON_FK_KEY_RE.test(leafKey(l.path)) && isValidBaselineId(String(l.value).trim())
-  })
-  if (fkLeaves.length === 0) return null
-  // An id-only write on ANY transport (REST `{ projectId }`, Server Action `[{ surveyId }]`) has no free string slot to
-  // carry the attacker mutation canary, so Mode 3 can never bind it: fall back to the seed / setup-free modes instead.
-  const hasCanarySlot = ctx.terminal.tpl.tree.leaves.some(
+/**
+ * Mode 3 slot shape of a write: its FK-shaped body slots (`fkBodySlotField`: relation keys, array elements
+ * `tagIds.0`, nested ORM `parent.connect.id`) and whether a DISTINCT free string slot can carry the attacker mutation
+ * canary. An id-only write on ANY transport (REST `{ projectId }`, Server Action `[{ tagId }]`) has none, so Mode 3
+ * can never bind it and the seed / setup-free modes take over.
+ */
+export function secondaryFkWriteSlots(tpl: CompiledRequestTemplate): {
+  readonly fkLeaves: readonly SlotNode[]
+  readonly hasCanarySlot: boolean
+} {
+  const fkLeaves = tpl.tree.leaves.filter(l => fkBodySlotField(l) !== null)
+  const hasCanarySlot = tpl.tree.leaves.some(
     l =>
       isArgLeaf(l) &&
       l.location === 'body' &&
@@ -502,9 +501,20 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
       !fkLeaves.includes(l) &&
       !isEntityRefSlotValue(l),
   )
-  if (!hasCanarySlot) return null
+  return { fkLeaves, hasCanarySlot }
+}
+
+/** Mode 3 planner: 5-arm `secondary_fk_write` round for `tenancy_secondary_fk`. */
+export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWriteModePlan | null {
+  if (ctx.terminal.tpl.decoded.isReadOperation) return null
+  const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(ctx.terminal.tpl)
+  if (fkLeaves.length === 0 || !hasCanarySlot) return null
   const { pool, candidates, carried } = collectPool(ctx)
-  const reads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
+  // Structured (JSON / Flight) readbacks outrank an HTML page GET on the same route: only they expose the bound record.
+  const structured = (s: TraceStep) =>
+    parseJsonOrFlight(s.fact.rawResponseBody, s.fact.responseHeaders) !== undefined
+  const okReads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
+  const reads = [...okReads.filter(structured), ...okReads.filter(s => !structured(s))]
   const termPath = ctx.terminal.tpl.decoded.key.pathTemplate
   const termSeq = ctx.terminal.fact.seq
   for (const cand of candidates) {
@@ -514,20 +524,24 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
     const baseIds = new Set(extractBaselineObjectIds(json))
     for (const leaf of fkLeaves) {
       const victimFkId = String(leaf.value).trim()
-      const fkField = leafKey(leaf.path)
-      if (!baseIds.has(victimFkId) && !extractChildFkRefValues(json, fkField).includes(victimFkId))
-        continue
+      // A nested ORM `id` tests every relation ancestor against child-listing rows (`parent.connect.id` -> `parent`).
+      const fields = fkRelationFields(leaf)
+      const childField = fields.find(f => extractChildFkRefValues(json, f).includes(victimFkId))
+      if (!baseIds.has(victimFkId) && !childField) continue
+      const fkField = childField ?? fields[0]!
       const att = attBaseSetup(ctx, pool, cand, victimFkId, carried)
       const cid = cand.fact.exchangeId
       const aid = att.attackerBaseline?.fact.exchangeId
-      const isAtt = (s: TraceStep) => {
-        if (s.fact.exchangeId === cid || s.persona !== ctx.terminal.persona) return false
-        const hit = s.fact.seq > termSeq && (s.fact.rawResponseBody ?? '').includes(victimFkId)
-        return s.tpl.decoded.key.pathTemplate === termPath || hit
-      }
+      const isOwn = (s: TraceStep) =>
+        s.fact.exchangeId !== cid && s.persona === ctx.terminal.persona
+      const isHit = (s: TraceStep) =>
+        isOwn(s) && s.fact.seq > termSeq && (s.fact.rawResponseBody ?? '').includes(victimFkId)
+      const isAtt = (s: TraceStep) =>
+        isHit(s) || (isOwn(s) && s.tpl.decoded.key.pathTemplate === termPath)
       const isVic = (s: TraceStep) =>
         s.fact.exchangeId !== cid && s.persona === cand.persona && s.fact.seq > termSeq
       const readback =
+        reads.find(s => s.fact.exchangeId !== aid && isHit(s)) ??
         reads.find(s => s.fact.exchangeId !== aid && isAtt(s)) ??
         reads.find(isAtt) ??
         reads.find(isVic) ??

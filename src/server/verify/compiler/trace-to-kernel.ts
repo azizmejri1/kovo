@@ -209,8 +209,13 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
   response_leaf_limit_exceeded:
     'A replayed response is too large to diff safely: cite a narrower request (paginate or select fewer fields).',
   secondary_fk_unplannable:
-    'Mode 3 needs a victim listing, recorded before the write, that returns the FK id as an opaque (non-integer) id; ' +
-    'otherwise cite the victim create of the parent object.',
+    'Mode 3 (tenancy_secondary_fk) binds a victim FK onto an attacker-owned resource: cite an unfiltered victim listing, ' +
+    'recorded before the write, returning that opaque FK id (or child rows carrying it). If the operation directly reads, ' +
+    'mutates or deletes a victim-owned object, retry with oracle: "tenancy_canary" (or omit oracle) citing the victim ' +
+    'setup write, the attacker probe and the victim readback.',
+  missing_secondary_fk_field:
+    'Mode 3 found no valid secondary FK body field on the probe: send the victim FK id under a relation-named field, ' +
+    'or retry with oracle: "tenancy_canary" when the operation targets the victim object directly.',
 })
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
@@ -383,6 +388,8 @@ function judgeLiveRound(
     // Write/delete anchors on the victim read BEFORE the probe (same concrete target as the after-readback).
     ...(ownerArmOf(replay, round) ? { ownerExchangeId: ownerArmOf(replay, round) } : {}),
     ...(premises.length > 0 ? { hostRolePremises: premises } : {}),
+    onSecondaryFkScanTruncated: counter =>
+      input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle }),
   })
 }
 

@@ -28,8 +28,8 @@ import {
   hasToken,
   isPatchableLeaf,
   seedSlotMissingDetail,
-  slotKey,
 } from './trace-witness-seed-slots.ts'
+import { slotPropertyKey } from './trace-witness-slot-key.ts'
 
 export interface SeedMissContext {
   readonly input: ReplayTraceInput
@@ -66,7 +66,7 @@ function mintedIds(s: TraceStep, deps: SeedMissDeps): string[] {
   const sent = requestText(s)
   const leaves = deps.jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves
   return [...leaves]
-    .filter(([path, v]) => v.trim() !== '' && baselineIdKeyKind(slotKey(path)) !== null)
+    .filter(([path, v]) => v.trim() !== '' && baselineIdKeyKind(slotPropertyKey(path)) !== null)
     .map(([, v]) => v)
     .filter(v => !hasToken(sent, v))
 }
