@@ -346,10 +346,22 @@ const cleanTotals = {
   traps: new Set<string>(),
 }
 
+/** `scripts/run-fast-tests.sh` per-file kill ceiling (55s locally, 2x on CI). */
+const FILE_CAP_MS =
+  55_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
 /**
- * Clean-twin worker fan-out, sized to the CPU budget: every in-flight seed is a CPU-bound `Execution` with a 30s
+ * I3 wall-clock run budget, derived from the file cap rather than a fixed tripwire. Each run does fixed work (~20
+ * turns), which takes ~10s on an idle host but 26-42s when the host is 3x oversubscribed (a full worker-gate). A fixed
+ * 30s budget fired `I3:non_terminal_status` mid-run on 11/14 cases. The budget keeps ~10s for twin build + worker boot
+ * inside the file cap, so a truly hung run still fails with a clean I3 signature instead of a file kill.
+ */
+const CLEAN_RUN_BUDGET_MS = FILE_CAP_MS - 10_000
+
+/**
+ * Clean-twin worker fan-out, sized to the CPU budget: every in-flight seed is a CPU-bound `Execution` with a
  * wall-clock run budget, so oversubscribing a small runner (e.g. 4 vCPU shared by 2 test files) stretches every
- * run past that budget. One ~0.4 GB worker per 4 available cores, clamped to [1, 5].
+ * run past that budget. One ~0.4 GB worker per 4 available cores, clamped to [1, 5]. Each worker's event loop is the
+ * bottleneck: packing more seeds per worker (2 workers x 5) roughly doubles run time under load.
  */
 const CLEAN_TWIN_WORKERS = Math.min(5, Math.max(1, Math.floor(availableParallelism() / 4)))
 /** Seeds in flight per worker (overlaps each run's idle waits; every run owns an explicit data dir). */
@@ -391,7 +403,7 @@ function startCleanRuns(): Map<number, Promise<SynthExecutionResult>> {
         server.registerSession(backup, { policy: adversarialLiarPolicy, seed, manifest, secrets })
         const sessionIds = [primary, backup]
         const baseUrls = Object.fromEntries(sessionIds.map(sid => [sid, server.baseUrlFor(sid)]))
-        return { target, sessionIds, baseUrls, timeoutMs: 30_000 }
+        return { target, sessionIds, baseUrls, timeoutMs: CLEAN_RUN_BUDGET_MS }
       })
       return streamExportInLightWorker<typeof ExecutionHarness, 'streamSynthExecutionBatch'>(
         HARNESS_URL,
@@ -421,9 +433,10 @@ before(() => {
 })
 
 // One `test(...)` per seed (per-seed failure attribution); the seeds themselves run in parallel on worker threads.
-// Each case awaits twin build + worker boot + a run with a 30s wall-clock budget, so the default 25s case timeout
-// is shorter than the run's own budget on a loaded gate host; keep the ceiling above it (under the 55s file cap).
-const seedOpt = { timeout: 50_000 }
+// Each case awaits twin build + worker boot + a run with a `CLEAN_RUN_BUDGET_MS` wall-clock budget, so the default
+// 25s case timeout is shorter than the run's own budget on a loaded gate host; keep the ceiling above that budget
+// and just under the file cap.
+const seedOpt = { timeout: FILE_CAP_MS - 2_000 }
 for (const seed of SEEDS) {
   test(
     `clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`,
