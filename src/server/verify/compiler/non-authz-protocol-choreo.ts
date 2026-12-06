@@ -9,12 +9,11 @@
  *     (valid same-origin control, anonymous unauth control, before readback, cross-origin
  *     token-stripped probe, after readback). Fails closed before any write unless the victim session cookie is
  *     host-recorded `SameSite=None` (`csrf_samesite_blocked`); non-simple methods need a credentialed preflight grant.
- *   - `prototype_pollution` (`evaluateAuthorityTwinMassAssign`, PP class): benign twin without the
- *     prototype segment vs. a variant writing a host-minted `kovo_pp_<20hex>` canary under it.
+ *   - `prototype_pollution` (`evaluateAuthorityTwinMassAssign`, PP class): benign twin without the prototype
+ *     segment vs. a variant writing a host-minted `kovo_pp_<20hex>` canary under it.
  * `csrf` / `prototype_pollution` return a structured `ChoreoOutcome` (never a silent static fallback).
- *
- * Pure structural logic (zero app-specific vocabulary/regexes, depth bounded by
- * `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`); every verdict still comes from the untouched confirmation kernel.
+ * Pure structural logic (zero app-specific vocabulary/regexes, depth bounded by `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`);
+ * every verdict comes from the untouched confirmation kernel.
  */
 import { randomBytes } from 'node:crypto'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
@@ -80,6 +79,7 @@ import {
 export interface NonAuthzChoreoResult {
   readonly request: NonAuthzCustodyRequest
   readonly facts: readonly Readonly<HostExchangeFact>[]
+  readonly target?: Readonly<HostExchangeFact> // mutating arm the finding binds to (facts end on the readback)
 }
 /** Choreography verdict: the 5-arm custody request, or a structured reason it could not be built (never a fallback). */
 export type ChoreoOutcome =
@@ -460,6 +460,7 @@ export async function choreographMassAssignment(
       },
     },
     facts: [beforeFact, benignFact, cleanFact, probeFact, afterFact],
+    target: probeFact,
   }
 }
 
@@ -685,6 +686,7 @@ export async function choreographCsrf(
       },
     },
     facts: [validFact, unauthFact, beforeFact, crossFact, afterFact],
+    target: crossFact,
   }
 }
 
@@ -793,5 +795,6 @@ export async function choreographPrototypePollution(
       },
     },
     facts: [beforeFact, benignFact, cleanFact, probeFact, afterFact],
+    target: probeFact,
   }
 }
