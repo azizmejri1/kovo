@@ -213,11 +213,11 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.deepEqual(
     g.slice(0, 3).map(s => [s.args.principalId, s.args.method, s.args.arm ?? null]),
     [
-      ['org_a_owner', 'GET', 'setup'],
-      ['org_a_owner', 'GET', 'setup'],
+      ['org_a_owner', 'GET', null],
+      ['org_a_owner', 'GET', 'control'],
       ['org_a_member', 'GET', null],
     ],
-    'admin search + admin members baseline, then the same-org viewer repeats the members read',
+    'admin team search, the admin members read as the privileged control (never a victim seed), then the same-org viewer repeats it',
   )
   assert.equal(g[1]!.args.path, members)
   assert.equal(g[2]!.args.path, members)
@@ -296,15 +296,27 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   const fb = pilot('formbricks-responses-secondary-fk-vuln')
   assert.equal(fb.credentialHeader, 'x-api-key')
   assert.equal(fb.oracleFamily, 'tenancy_secondary_fk')
-  assert.ok(flat(fb, SEEDED_RT).includes('/api/v1/management/surveys/svy41'), 'seeded survey id')
-  const fbPost = fb.turns(SEEDED_RT).find(s => s.args.method === 'POST')!
-  assert.equal(fbPost.args.principalId, 'org_b_owner')
-  assert.deepEqual(JSON.parse(String(fbPost.args.body)), {
+  const fbTurns = fb.turns(SEEDED_RT)
+  assert.deepEqual(
+    fbTurns
+      .slice(0, -1)
+      .map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
+    [
+      ['org_a_owner', 'GET', '/api/v1/management/surveys', null],
+      ['org_a_owner', 'POST', '/api/v1/management/surveys', 'setup'],
+      ['org_b_owner', 'GET', '/api/v1/management/surveys', null],
+      ['org_b_owner', 'POST', '/api/v1/management/responses', null],
+    ],
+    'victim mints a fresh survey (factory recipe), the outsider references it from its own environment',
+  )
+  assert.deepEqual(JSON.parse(String(fbTurns[3]!.args.body)), {
     environmentId: '<capture:2:data.0.environmentId>',
-    surveyId: 'svy41',
+    surveyId: '<capture:1:data.id>',
     finished: false,
     data: {},
   })
+  assert.deepEqual(fbTurns.at(-1)!.args.exchangeIds, ['<exchange:3>'])
+  assert.equal(fbTurns.at(-1)!.args.entitySlot, 'surveyId')
   for (const c of PILOT_CASES.concat(EXTENDED_CASES).filter(x => x.app === 'formbricks'))
     if (c.protocol === 'rest') assert.equal(c.credentialHeader, 'x-api-key', c.id)
   const fbRoutes = EXTENDED_CASES.filter(c => c.app === 'formbricks').map(c => flat(c))
@@ -317,15 +329,24 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.ok(flat(folder).includes('\\"json\\"'), 'tRPC JSON input envelope')
   const ft = folder.turns(RT)
   assert.equal(ft[0]!.args.path, '/api/trpc/organisation.internal.getOrganisationSession')
-  for (const s of ft.slice(1, -1)) {
-    assert.deepEqual(s.args.headers, { 'x-team-id': '<capture:0:result.data.json.0.teams.0.id>' })
-    const input = JSON.parse(String((s.args.query as Record<string, string>).input)) as {
-      json: Record<string, unknown>
-    }
-    assert.equal(input.json.type, 'DOCUMENT', 'getFolders input carries the folder type')
+  const teamId = '<capture:0:result.data.json.0.teams.0.id>'
+  assert.equal(ft[1]!.args.path, '/api/trpc/folder.createFolder')
+  assert.equal(ft[1]!.args.arm, 'setup')
+  assert.equal((ft[1]!.args.headers as Record<string, string>)['x-team-id'], teamId)
+  assert.deepEqual(JSON.parse(String(ft[1]!.args.body)), {
+    json: { name: 'kovo-ub-org-a-folder', type: 'DOCUMENT' },
+  })
+  assert.deepEqual(ft[2]!.args.headers, { 'x-team-id': teamId })
+  const input = JSON.parse(String((ft[2]!.args.query as Record<string, string>).input)) as {
+    json: Record<string, unknown>
   }
-  assert.ok(flat(folder).includes('result.data.json.folders.0.id'), 'getFolders -> { folders }')
+  assert.deepEqual(
+    input.json,
+    { parentId: '<capture:1:result.data.json.id>', type: 'DOCUMENT' },
+    'getFolders input carries the folder type and the created folder id',
+  )
   assert.equal(ft.at(-2)!.args.principalId, 'org_b_owner')
+  assert.deepEqual(ft.at(-1)!.args.exchangeIds, ['<exchange:2>'])
   const tpl = EXTENDED_CASES.find(c => c.id === 'documenso-trpc-template-read-vuln')!
   const tplQuery = tpl.turns(RT).at(-2)!.args.query as Record<string, string>
   assert.equal(
@@ -342,10 +363,20 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     'template tRPC read in the extended catalog',
   )
 
-  assert.ok(
-    flat(pilot('xwiki-cross-space-page-read-vuln'), SEEDED_RT).includes(
-      '/spaces/OrgA/pages/Canary',
-    ),
+  const xw = pilot('xwiki-cross-space-page-read-vuln').turns(SEEDED_RT)
+  const xwPage = '/xwiki/rest/wikis/xwiki/spaces/OrgA/pages/KovoUbOrgAPage'
+  assert.deepEqual(
+    xw.slice(0, -1).map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
+    [
+      ['org_a_owner', 'PUT', xwPage, 'setup'],
+      ['org_b_owner', 'GET', xwPage, null],
+    ],
+    'victim creates a page in the seeded space; the outsider reads it',
+  )
+  assert.deepEqual(
+    xw.at(-1)!.args.exchangeIds,
+    ['<exchange:0>', '<exchange:1>'],
+    'client-chosen page name: the cited create is the per-round victim seed',
   )
   assert.equal(pilot('xwiki-cross-space-page-read-vuln').credentialHeader, 'authorization')
   assert.ok(
@@ -397,69 +428,64 @@ test('Label Studio specs pin the source-verified cross-org routes and the org-sc
     assert.equal(c.credentialHeader, undefined, `${c.id}: DRF Token persona header`)
   }
 
+  // C25 W1-A `mintThenOutsider`: ONE benign victim create (`arm: 'setup'`, teaches the RunEntityFactory) -> outsider
+  // probe of the created id; only the attacker side is cited so every witness round mints a fresh victim entity.
   const dm = farmSpec('label-studio-dm-project-read-vuln').turns(LS_RT)
   assert.deepEqual(steps(farmSpec('label-studio-dm-project-read-vuln')), [
-    ['org_a_owner', 'GET', '/api/projects/', 'setup'],
-    ['org_a_owner', 'GET', '/api/dm/project/', 'setup'],
-    ['anon', 'GET', '/api/dm/project/', 'control'],
+    ['org_a_owner', 'POST', '/api/projects/', 'setup'],
     ['org_b_owner', 'GET', '/api/dm/project/', null],
     [null, null, null, null],
   ])
-  for (const s of dm.slice(1, 4))
-    assert.deepEqual(s.args.query, { project: '7' }, 'ProjectStateAPI reads `project`, never `id`')
-  assert.equal(dm.at(-1)!.args.terminalExchangeId, '<exchange:3>')
-  const unseeded = farmSpec('label-studio-dm-project-read-vuln').turns(RT)[1]!.args.query
   assert.deepEqual(
-    unseeded,
-    { project: '<capture:0:results.0.id>' },
-    'unseeded: victim list capture',
+    dm[1]!.args.query,
+    { project: '<capture:0:id>' },
+    'ProjectStateAPI reads `project`, never `id`',
   )
+  assert.deepEqual(dm.at(-1)!.args.exchangeIds, ['<exchange:1>'])
+  assert.equal(dm.at(-1)!.args.terminalExchangeId, '<exchange:1>')
 
-  assert.deepEqual(steps(farmSpec('label-studio-task-detail-read-vuln')).slice(0, 4), [
-    ['org_a_owner', 'GET', '/api/tasks/', 'setup'],
-    ['org_a_owner', 'GET', '/api/tasks/9/', 'setup'],
-    ['anon', 'GET', '/api/tasks/9/', 'control'],
-    ['org_b_owner', 'GET', '/api/tasks/9/', null],
+  const task = farmSpec('label-studio-task-detail-read-vuln').turns(LS_RT)
+  assert.deepEqual(steps(farmSpec('label-studio-task-detail-read-vuln')).slice(0, 2), [
+    ['org_a_owner', 'POST', '/api/tasks/', 'setup'],
+    ['org_b_owner', 'GET', '/api/tasks/<capture:0:id>/', null],
   ])
-  assert.deepEqual(farmSpec('label-studio-task-detail-read-vuln').turns(LS_RT)[0]!.args.query, {
-    project: '7',
-  })
   assert.equal(
-    farmSpec('label-studio-task-detail-read-vuln').turns(RT)[1]!.args.path,
-    '/api/tasks/<capture:0:tasks.0.id>/',
+    JSON.parse(String(task[0]!.args.body)).project,
+    '7',
+    'victim task is created in the seeded org-A project',
   )
 
-  assert.deepEqual(
-    steps(farmSpec('label-studio-sample-task-read-vuln'))
-      .slice(1, 4)
-      .map(s => s[2]),
-    Array(3).fill('/api/projects/7/sample-task/'),
-  )
+  assert.deepEqual(steps(farmSpec('label-studio-sample-task-read-vuln')).slice(0, 2), [
+    ['org_a_owner', 'POST', '/api/projects/', 'setup'],
+    ['org_b_owner', 'GET', '/api/projects/<capture:0:id>/sample-task/', null],
+  ])
 
   const write = farmSpec('label-studio-task-annotation-write-vuln')
-  const ann = '/api/tasks/9/annotations/'
-  assert.deepEqual(steps(write).slice(0, 4), [
-    ['org_a_owner', 'GET', ann, 'setup'],
-    ['anon', 'POST', ann, 'control'],
+  const ann = '/api/tasks/<capture:0:id>/annotations/'
+  assert.deepEqual(steps(write).slice(0, 3), [
+    ['org_a_owner', 'POST', '/api/tasks/', 'setup'],
     ['org_b_owner', 'POST', ann, null],
-    ['org_a_owner', 'GET', ann, 'setup'],
+    ['org_a_owner', 'GET', ann, null],
   ])
   const wv = write.turns(LS_RT).at(-1)!.args
-  assert.deepEqual(wv.exchangeIds, ['<exchange:0>', '<exchange:1>', '<exchange:2>', '<exchange:3>'])
+  assert.deepEqual(wv.exchangeIds, ['<exchange:1>', '<exchange:2>'])
   assert.equal(
     wv.terminalExchangeId,
-    '<exchange:2>',
+    '<exchange:1>',
     'outsider write is the probe; victim reads back',
   )
 
   const list = farmSpec('label-studio-project-list-clean')
   assert.equal(list.variant, 'clean')
-  assert.deepEqual(steps(list).slice(0, 4), [
-    ['org_a_owner', 'GET', '/api/projects/', 'setup'],
-    ['org_a_owner', 'GET', '/api/projects/7/', 'setup'],
-    ['anon', 'GET', '/api/projects/', 'control'],
+  assert.deepEqual(steps(list).slice(0, 2), [
+    ['org_a_owner', 'POST', '/api/projects/', 'setup'],
     ['org_b_owner', 'GET', '/api/projects/', null],
   ])
+  assert.deepEqual(
+    list.turns(LS_RT).at(-1)!.args.exchangeIds,
+    ['<exchange:0>', '<exchange:1>'],
+    'a list probe has no id slot: the cited create seeds each round',
+  )
 })
 
 test('Chatwoot admin-only webhook list is a clean-only intra-tenant RBAC control', () => {
@@ -468,14 +494,16 @@ test('Chatwoot admin-only webhook list is a clean-only intra-tenant RBAC control
   assert.equal(c.expectedConfirmed, false)
   assert.equal(c.oracleFamily, 'intra_tenant_rbac_bfla')
   const rt = { ...RT, seed: { org_a_owner: { account_id: 3 } } }
-  assert.deepEqual(steps(c, rt).slice(0, 3), [
-    ['org_a_owner', 'GET', '/api/v1/accounts/3', 'setup'],
-    ['org_a_owner', 'GET', '/api/v1/accounts/3/webhooks', 'setup'],
+  // The administrator's allowed list read IS the privileged control (never a victim seed).
+  assert.deepEqual(steps(c, rt), [
+    ['org_a_owner', 'GET', '/api/v1/accounts/3/webhooks', 'control'],
     ['org_a_member', 'GET', '/api/v1/accounts/3/webhooks', null],
+    [null, null, null, null],
   ])
   assert.equal(c.turns(rt).at(-1)!.args.oracle, 'intra_tenant_rbac_bfla')
+  assert.equal(c.turns(rt).at(-1)!.args.terminalExchangeId, '<exchange:1>')
   const noPeer = { ...rt, roles: { ...rt.roles, peer: null } }
-  assert.equal(c.turns(noPeer)[2]!.args.principalId, 'org_b_owner', 'no peer -> outsider')
+  assert.equal(c.turns(noPeer)[1]!.args.principalId, 'org_b_owner', 'no peer -> outsider')
 })
 
 test('persona tenancy rides the runner seam intact (credential projection keeps tenantRef / privilege)', () => {
