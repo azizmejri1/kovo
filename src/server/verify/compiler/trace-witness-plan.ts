@@ -26,6 +26,8 @@ import {
 
 export { CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
+/** Tenancy-kernel replay mode: a bodyless `DELETE` terminal settles on the kernel's `delete` branch (no mutation canary). */
+export type TraceReplayMode = 'read' | 'write' | 'delete'
 export const WITNESS_REPLAY_ROUNDS = 2
 // kovo-cap: physical:WITNESS_REPLAY_EGRESS_GUARD — cited exchanges re-executed per round (bounds target egress).
 export const MAX_TRACE_EXCHANGES = 32
@@ -74,7 +76,7 @@ export interface WitnessReplaysExecutedEvent {
   readonly type: 'swarm.verify_finding.witness_replays_executed'
   readonly rounds: number
   readonly exchangesExecuted: number
-  readonly mode: 'read' | 'write'
+  readonly mode: TraceReplayMode
   readonly witnessMode: AuthzWitnessMode
   readonly transport: string
   readonly arms: readonly WitnessArm[]
@@ -98,7 +100,7 @@ export interface WitnessReplayRound {
 
 export interface WitnessReplaySuccess {
   readonly ok: true
-  readonly mode: 'read' | 'write'
+  readonly mode: TraceReplayMode
   readonly witnessMode: AuthzWitnessMode
   readonly operationKey: string
   readonly transport: string
@@ -153,7 +155,7 @@ export interface TracePlan {
   readonly victimPersona: string
   readonly privilegedPersona: string | null
   readonly anonKeepsMutation: boolean
-  readonly mode: 'read' | 'write'
+  readonly mode: TraceReplayMode
   readonly witnessMode: AuthzWitnessMode
   readonly baselineRead: BaselineReadPlan | null
   readonly secondaryFk: SecondaryFkWriteModePlan | null
@@ -671,7 +673,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   const setupErr = overLimit(setup)
   if (setupErr) return setupErr
-  const mode = terminal.tpl.decoded.isReadOperation ? 'read' : 'write'
   const carried = [terminal, ...hops].map(requestText).join('\n')
   const allSeeds = victim
     ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
@@ -707,6 +708,12 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     },
     hopCreds,
   )
+  // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
+  const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation
+    ? 'read'
+    : terminal.fact.method.toUpperCase() === 'DELETE' && !decision.secondaryFk
+      ? 'delete'
+      : 'write'
   const mkPlan = (victimPersona: string, extra: Partial<TracePlan>): TracePlan => ({
     terminal,
     hops,
