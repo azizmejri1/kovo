@@ -18,12 +18,12 @@
  * bounded, secret-free `buildRepoSourceIndex`. Truncation is reported, never silent.
  */
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
-import {
-  buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
-} from './data-access-obligations.ts'
-import {
-  classRoutePrefix, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
-} from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
+import { buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
+import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
+import { nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
+import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
+import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, buildServerActionMap, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameKey, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
+export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
@@ -43,14 +43,11 @@ export interface ResourcePolicySummary {
   readonly resource: string; readonly file: string; readonly language: PolicyLanguage; readonly handlers: number; readonly guardedHandlers: number
   readonly roles: readonly string[]; readonly unguardedPrivileged: readonly string[]
 }
-/** Explicit role-restriction premise (white-box guard or sibling-handler evidence) for `intra_tenant_rbac_bfla`. */
+/** Explicit role-restriction premise (white-box guard, sibling-handler, or schema annotation evidence) for `intra_tenant_rbac_bfla`. */
 export interface ExtractedRolePremise {
-  readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise'; readonly resource: string; readonly operationHint: string
-  readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number; readonly evidenceSummary: string
-}
-export interface NextServerActionBinding {
-  readonly actionId: string; readonly exportName?: string; readonly actionName?: string
-  readonly pagePath?: string; readonly pageRoute?: string; readonly origin?: string
+  readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise' | 'schema_role_annotation'; readonly resource: string
+  readonly operationHint: string; readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number
+  readonly evidenceSummary: string
 }
 export interface MissingRoleGuardLead {
   /** v11: guard strength observed on the handler (sibling-divergence leads are always unguarded => `none`). */
@@ -110,6 +107,10 @@ const rolesInName = (name: string): string[] => {
   return rankRoles(hits.includes('superadmin') ? hits.filter(h => h !== 'admin') : hits)
 }
 export const privRoles = (roles: readonly string[]): string[] => roles.filter(r => PRIVILEGED_ROLES.has(r))
+/** Boolean privilege flag (`admin`, `isAdmin`, `is_staff`, `is_superuser`) -> its tier; `isOwner` flags bind a resource, never a tier. */
+const flagRoles = (flag: string): string[] =>
+  privRoles(rolesInArgs(flag.replace(/^(?:is|has)_?(?=[A-Za-z])/i, ''))).filter(r => r !== 'owner')
+const SCHEMA_TOOLS: SchemaRoleTools = { rolesInArgs, rolesInName, privRoles, rankRoles }
 
 // ---- guard grammar ---------------------------------------------------------------------------------------------
 
@@ -118,7 +119,8 @@ interface Guard {
   readonly refs?: readonly string[]; readonly only?: readonly string[]; readonly except?: readonly string[]
 }
 type GuardPart = Partial<Pick<Guard, 'roles' | 'action' | 'objectType' | 'refs'>>
-type GuardRule = readonly [RegExp, PolicyGuardKind, ReadonlySet<PolicyLanguage> | null, (m: RegExpExecArray, before: string) => GuardPart | undefined]
+type GuardRule = readonly [RegExp, PolicyGuardKind, ReadonlySet<PolicyLanguage> | null,
+  (m: RegExpExecArray, before: string, post: string) => GuardPart | undefined]
 const L = (...langs: PolicyLanguage[]): ReadonlySet<PolicyLanguage> => new Set(langs)
 const args = (s: string | undefined): GuardPart => ({ roles: rolesInArgs(s ?? '') })
 const named = (s: string | undefined): GuardPart => ({ roles: rolesInName(s ?? '') })
@@ -132,7 +134,7 @@ const GUARD_RULES: readonly GuardRule[] = [
     if (!shape.restricts) return undefined // dynamic `*PermissionGuard` never defaults to admin; bare guard classes resolve `canActivate`
     return { roles: explicit.length ? explicit : shape.adminDefault ? ['admin'] : [], action: inner.trim().slice(0, 80) || 'guard', ...(shape.refs.length ? { refs: [...shape.refs] } : {}) }
   }],
-  [/\b\w*PermissionGuard\s*\(([^)]*)\)/g, 'permission_decorator', L('typescript'), (m, b) => {
+  [/\b\w*Permissions?Guard\s*\(([^)]*)\)/g, 'permission_decorator', L('typescript'), (m, b) => {
     if (/@UseGuards\s*\([^)\n]*$/.test(b) || isOptOutGuard(m[0])) return undefined
     const inner = m[1] ?? '', explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)]), admin = nestGuardShape(m[0]).adminDefault
     return { roles: explicit.length ? explicit : admin ? ['admin'] : [], action: inner.trim().slice(0, 80) || 'permission' }
@@ -151,6 +153,7 @@ const GUARD_RULES: readonly GuardRule[] = [
   [/\b(?:is|can)_?(?:org|team|workspace|organi[sz]ation|project|account|super|site|tenant|instance)?_?(?:admin|owner|superuser|superadmin|staff)\b/gi,
     'role_flag', null, m => named(m[0])],
   [/\.(admin|owner|superuser|superadmin|staff|manager)\?/g, 'role_flag', L('ruby'), m => named(m[1])],
+  [BOOLEAN_FLAG_READ_RE, 'role_flag', null, (m, b, post) => booleanFlagGuardPart(m, b, post, flagRoles)], // `if (!x.admin) throw`
   [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, m => args(m[1])],
   [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
   [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],
@@ -186,7 +189,7 @@ function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = ''
     if (langs && !langs.has(lang)) continue
     re.lastIndex = 0
     for (let m = re.exec(text); m; m = re.exec(text)) {
-      const g = fn(m, pre + text.slice(0, m.index)), soft = kind === 'role_comparison' || kind === 'role_flag'
+      const g = fn(m, pre + text.slice(0, m.index), post()), soft = kind === 'role_comparison' || kind === 'role_flag'
       if (g && !(soft && nonRestrictiveRoleCheck(pre + text.slice(0, m.index), m[0], text.slice(m.index + m[0].length), post())) && ((g.roles?.length ?? 0) > 0 || g.action || g.objectType || (g.refs?.length ?? 0) > 0)) {
         out.push({ kind, roles: g.roles ?? [], line, text: text.trim().slice(0, 160), ...(g.action ? { action: g.action } : {}),
           ...(g.objectType ? { objectType: g.objectType } : {}), ...(g.refs ? { refs: g.refs } : {}) })
@@ -297,52 +300,7 @@ function fileRes(rel: string): string {
     .replace(/[._-]?(?:controller|handlers?|router|routes?|views?|resolver|api|endpoints?|actions?|procedures?|service)$/i, '')
   return resKey(!stem || GENERIC_STEMS.has(stem.toLowerCase()) ? (parts[parts.length - 2] ?? stem) : stem)
 }
-const stripStrings = (l: string): string => l.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\/\/.*$/, '')
-const indentOf = (l: string): number => l.length - l.trimStart().length
 const joinPath = (a = '', b = ''): string => `/${[a, b].map(s => s.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`
-
-/** Last line (0-based) of the block opened at `start`: brace balance, or indentation for Python / Ruby. */
-function blockEnd(lines: readonly string[], start: number, brace: boolean): number {
-  if (!brace) {
-    const ind = indentOf(lines[start] ?? '')
-    for (let i = start + 1; i < lines.length; i += 1) {
-      const t = (lines[i] ?? '').trim()
-      if (t && !t.startsWith('#') && indentOf(lines[i] ?? '') <= ind) return t === 'end' ? i : i - 1
-    }
-    return lines.length - 1
-  }
-  let depth = 0, opened = false
-  for (let i = start; i < lines.length && i - start < 4_000; i += 1) {
-    const s = stripStrings(lines[i] ?? ''), t = s.trim()
-    for (const ch of s) { if (ch === '{') { depth += 1; opened = true } else if (ch === '}') depth -= 1 }
-    if (depth < 0) return i
-    if (opened && depth === 0 && (i === start ? t.endsWith('}') : t.startsWith('}') || t.endsWith('}'))) return i
-    if (!opened && (t.endsWith(';') || i - start >= 12)) return i
-  }
-  return Math.min(lines.length - 1, start + 4_000)
-}
-
-/** End line of a tRPC procedure chain (`prop: authenticatedProcedure.meta({...}).input(...).mutation(...)`). */
-function trpcProcedureEnd(lines: readonly string[], start: number): number {
-  let braces = 0, parens = 0, seenCall = false
-  for (let i = start; i < lines.length && i - start < 4_000; i += 1) {
-    const s = stripStrings(lines[i] ?? '')
-    for (const ch of s) {
-      if (ch === '{') braces += 1
-      else if (ch === '}') braces -= 1
-      else if (ch === '(') { parens += 1; seenCall = true }
-      else if (ch === ')') parens -= 1
-    }
-    if (braces < 0 || parens < 0) return Math.max(start, i - 1)
-    if (braces === 0 && parens === 0) {
-      let next = i + 1
-      while (next < lines.length && !(lines[next] ?? '').trim()) next += 1
-      if ((lines[next] ?? '').trim().startsWith('.')) continue
-      if (seenCall || s.trim().endsWith(',') || s.trim().endsWith(';')) return i
-    }
-  }
-  return Math.min(lines.length - 1, start + 4_000)
-}
 
 function multiLineTsMethodName(lines: readonly string[], i: number): string | undefined {
   const m = TS_MULTILINE_METHOD_RE.exec(lines[i] ?? '')
@@ -422,12 +380,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     }
     if (!routeHint && lang === 'typescript' && deco < i) {
       const gqlM = GQL_DECO_RE.exec(lines.slice(deco, i).join('\n'))
-      if (gqlM) {
-        const gqlKind = gqlM[1]!.toLowerCase(), gqlArgs = gqlM[2] ?? ''
-        const opName = /\bname\s*:\s*['"]([A-Za-z_]\w*)['"]/.exec(gqlArgs)?.[1] ?? /^\s*['"]([A-Za-z_]\w*)['"]/.exec(gqlArgs)?.[1] ?? name
-        const endpoint = /(?:^|\/)metadata(?:[-_/]|$)/i.test(f.rel) ? '/metadata' : '/graphql'
-        routeHint = `POST ${endpoint}#gql:${gqlKind}:${opName}`
-      }
+      if (gqlM) routeHint = nestGqlOperationHint(gqlM[1]!, gqlM[2] ?? '', name, f.rel) // same key as the SDL field
     }
     if (!routeHint && lang === 'typescript' && (isTrpcProc || (/\.(?:mutation|query)\s*\(/.test(text) && /procedure/i.test(text)))) {
       const isQueryOnly = /\.query\s*\(/.test(text) && !/\.mutation\s*\(/.test(text)
@@ -559,45 +512,6 @@ const fnv = (s: string): string => {
   return h.toString(16).padStart(8, '0')
 }
 
-interface ResolvedServerAction { readonly actionId: string; readonly pageRoute: string }
-const SERVER_ACTION_ID_BAD_RE = /[\s\r\n\0]/
-function normServerActionPage(a: Pick<NextServerActionBinding, 'pagePath' | 'pageRoute'>): string {
-  const raw = (a.pagePath ?? a.pageRoute ?? '/').trim()
-  if (!raw) return '/'
-  const clean = (raw.startsWith('/') ? raw : `/${raw}`).split(/[?#]/, 1)[0]!.replace(/\/{2,}/g, '/')
-  return clean.length > 1 && clean.endsWith('/') ? clean.slice(0, -1) : (clean || '/')
-}
-function buildServerActionMap(actions: readonly NextServerActionBinding[] | undefined): Map<string, ResolvedServerAction> {
-  const byName = new Map<string, ResolvedServerAction>()
-  for (const a of actions ?? []) {
-    const actionId = typeof a.actionId === 'string' ? a.actionId.trim() : ''
-    const rawName = (a.exportName ?? a.actionName ?? '').trim().toLowerCase()
-    if (!actionId || SERVER_ACTION_ID_BAD_RE.test(actionId) || !rawName) continue
-    const pageRoute = normServerActionPage(a)
-    const prev = byName.get(rawName)
-    if (!prev || (prev.pageRoute === '/' && pageRoute !== '/')) byName.set(rawName, { actionId, pageRoute })
-  }
-  return byName
-}
-/** Bind Phase-0 discovered Next.js Server Actions (`POST <pageRoute>#next-action:<id>`) onto pre-extracted `'use server'` leads. */
-export function bindServerActionsToPolicyLeads(
-  leads: readonly MissingRoleGuardLead[],
-  actions: readonly NextServerActionBinding[] | undefined,
-): readonly MissingRoleGuardLead[] {
-  const byName = buildServerActionMap(actions)
-  if (byName.size === 0 || leads.length === 0) return leads
-  return leads.map(lead => {
-    if (lead.nextActionId || lead.routeHint?.includes('#next-action:')) return lead
-    const hit = byName.get(lead.enclosingSymbol.trim().toLowerCase())
-    if (!hit || (lead.routeHint && lead.routeHint.trim().startsWith('/'))) return lead
-    const routeHint = `POST ${hit.pageRoute}#next-action:${hit.actionId.toLowerCase()}`
-    return {
-      ...lead, routeHint, operationHint: routeHint, nextActionId: hit.actionId,
-      rolePremise: { ...lead.rolePremise, operationHint: routeHint },
-    }
-  })
-}
-
 /** Extract the whole-app policy model (rules, role premises, sibling RBAC divergence leads) from a repo root or a prebuilt index. */
 export function extractPolicyModel(input: {
   readonly repoRoot?: string; readonly index?: RepoSourceIndex; readonly env?: Readonly<Record<string, string | undefined>>
@@ -653,6 +567,7 @@ export function extractPolicyModel(input: {
     return { ...g, roles: rankRoles(roles) }
   }
   const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles), vacuousGuards = collectVacuousGuardNames(index.files) // OWN guards, pre-resolution; body-inspected vacuous guard classes
+  const guardIndex = withMixinFactoryVerdicts(vacuousGuards, collectMixinFactoryVerdicts(index.files)) // + arrow `mixin(class ..)`
   const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
     .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
   if (callee.capped || builders.truncatedDefinitions > 0) truncated = true
@@ -667,15 +582,15 @@ export function extractPolicyModel(input: {
       if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
       u.routeHint ??= (exact[0] ?? byName[0])?.hint; if (unanchoredRouteHint(u.routeHint)) delete u.routeHint // `GET /:a/:b` binds every route
       if (u.isServerAction && !u.routeHint && serverActions.size > 0) {
-        const hit = serverActions.get(lname)
-        if (hit) { u.routeHint = `POST ${hit.pageRoute}#next-action:${hit.actionId.toLowerCase()}`; u.nextActionId = hit.actionId }
+        const hit = serverActions.get(serverActionNameKey(u.name))
+        if (hit) { u.routeHint = serverActionOperationHint(hit); u.nextActionId = hit.actionId }
       }
       u.guards = dropVacuousGuards([
         ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
         ...helperHits.map(([h, roles]) => ({ kind: 'role_call' as const, roles, line: u.start, text: h, refs: [h] })),
         ...(bld.byUnit.get(u) ?? []).map(b => ({ kind: 'role_procedure' as const, roles: [...b.roles], line: b.line, text: b.text })),
         ...(callee.byUnit.get(u) ?? []).filter(c => !helperHits.some(([h]) => h === c.ref)).map(c => ({ kind: 'role_call' as const, roles: [...c.roles], line: u.start, text: c.text, refs: [c.ref] })),
-      ], vacuousGuards).map(g => resolve(g, u))
+      ], guardIndex).map(g => resolve(g, u))
         .filter(g => g.roles.length > 0 || KEEP_WITHOUT_ROLES.has(g.kind)
           || (g.kind === 'before_action' && /authori|permission|polic|access/i.test(g.action ?? '')))
         .filter((g, k, all) => all.findIndex(o => o.line === g.line && o.roles.join() === g.roles.join() && (o.action ?? '') === (g.action ?? '')) === k)
@@ -756,6 +671,10 @@ export function extractPolicyModel(input: {
       })
     }
   }
+  // Schema annotations (SDL directives, OpenAPI role extensions / privileged scopes) bind their own operation keys.
+  const specs = input.repoRoot ? readOpenApiSpecFiles(input.repoRoot, lim.walk) : { files: [], truncated: false }
+  if (specs.truncated) truncated = true
+  for (const p of extractSchemaRolePremises([...index.files, ...specs.files], SCHEMA_TOOLS)) pushPremise(p)
   // v11 recall leads: tier every handler; weakly guarded sensitive handlers (incl. privileged reads) become upstream leads.
   const guardTierCounts = emptyTierCounts(), guardLevelLeads: GuardLevelLead[] = [], leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
   const fileLines = new Map<string, readonly string[]>()

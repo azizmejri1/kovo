@@ -7,7 +7,7 @@
  * in different files) never resolve, and nothing is followed past one hop (0-FP direction). Language grammar only, no
  * target-app identifiers. Hitting the per-handler ceiling is reported (`capped`), never silent.
  */
-import { isVacuousGuardLabel, type GuardVerdictIndex } from './guard-body-liveness.ts'
+import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
 export const MAX_CALLEE_GUARDS_PER_UNIT = 8
@@ -131,8 +131,8 @@ export const stripOptOutGuards = (inner: string): string => inner.replace(OPT_OU
 /** Fixed permission-flag arguments (`PermissionFlagType.WORKSPACE`, `MANAGE_BILLING`, `'billing:manage'`): privileged by design. */
 const STATIC_PERM_ARGS_RE = /^\s*\[?\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+")(?:\s*,\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+"))*\s*,?\s*\]?\s*$/
 const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
-/** `*PermissionGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
-const PERMISSION_GUARD_SUFFIX_RE = /PermissionGuard$/
+/** `*PermissionGuard` / `*PermissionsGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
+const PERMISSION_GUARD_SUFFIX_RE = /Permissions?Guard$/
 const isPermissionNamedGuard = (name: string): boolean => PERMISSION_GUARD_SUFFIX_RE.test(name)
 /** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
 export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
@@ -272,4 +272,96 @@ export function dropVacuousGuards<G extends { readonly text: string }>(guards: r
     const named = verdicts ? nameTrustedGuardIds(g.text) : []
     return named.length === 0 || named.some(id => { const ev = verdicts!.get(id); return ev?.verdict === 'proven_enforced' && ev.admin })
   })
+}
+
+// ---- NestJS `mixin(...)` guard factories ------------------------------------------------------------------------
+
+/** Concise-arrow guard factory returning an inline mixin class: `export const XGuard = (flag): Type<CanActivate> => mixin(class .. {`. */
+const CONCISE_MIXIN_FACTORY_RE = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:<[^>()]*>\s*)?\([^)]*\)\s*(?::\s*[^=;{]+?)?=>\s*mixin\s*\(\s*(class\b[^{]*)\{/g
+/** Index of the `}` closing `text[open]`, skipping string / template literals and comments; -1 when unbalanced. */
+function closeBraceAt(text: string, open: number): number {
+  for (let k = open, d = 0; k < text.length; k += 1) {
+    const ch = text[k]!
+    if (ch === '"' || ch === "'" || ch === '`') { for (k += 1; k < text.length && text[k] !== ch; k += text[k] === '\\' ? 2 : 1); continue }
+    if (ch === '/' && text[k + 1] === '/') { k = text.indexOf('\n', k); if (k < 0) return -1; continue }
+    if (ch === '/' && text[k + 1] === '*') { k = text.indexOf('*/', k + 2) + 1; if (k <= 0) return -1; continue }
+    if (ch === '{') d += 1
+    else if (ch === '}' && (d -= 1) === 0) return k
+  }
+  return -1
+}
+/**
+ * Body verdicts of concise-arrow NestJS `mixin(class ..)` guard factories, recorded under the FACTORY name the call sites use
+ * (`@UseGuards(SettingsPermissionsGuard(FLAG))`). Each inline class is classified by the same `canActivate` body classifier
+ * as block-bodied factories (`collectGuardBodyVerdicts`), so a factory is never "unresolved" merely for its arrow shape.
+ */
+export function collectMixinFactoryVerdicts(files: Iterable<{ readonly text: string }>): Map<string, GuardBodyEvidence> {
+  const shims: Array<{ readonly text: string }> = [], names = new Set<string>()
+  for (const f of files) {
+    if (!f.text.includes('mixin') || !f.text.includes('canActivate')) continue
+    for (const m of f.text.matchAll(CONCISE_MIXIN_FACTORY_RE)) {
+      const open = m.index + m[0].length - 1, close = closeBraceAt(f.text, open)
+      if (close > open) { shims.push({ text: `const ${m[1]} = () => {\n${m[2]}${f.text.slice(open, close + 1)}\n}` }); names.add(m[1]!) }
+    }
+  }
+  return new Map(shims.length ? [...collectGuardBodyVerdicts(shims)].filter(([n]) => names.has(n)) : []) // factory names only
+}
+/** `index` plus mixin-factory verdicts; a name resolved both ways keeps a verdict only when both agree (ambiguity never certifies). */
+export function withMixinFactoryVerdicts(index: GuardVerdictIndex, mixins: ReadonlyMap<string, GuardBodyEvidence>): GuardVerdictIndex {
+  if (mixins.size === 0) return index
+  const verdicts = new Map(index.verdicts ?? [])
+  for (const [name, ev] of mixins) {
+    const prev = verdicts.get(name)
+    const agreed = prev?.verdict === ev.verdict
+      ? { verdict: ev.verdict, admin: prev.admin && ev.admin, tenant: prev.tenant && ev.tenant } : undefined
+    verdicts.set(name, !prev ? ev : agreed ?? { verdict: 'unknown', admin: false, tenant: false })
+  }
+  return Object.assign(new Set([...verdicts].filter(([, e]) => e.verdict === 'vacuous').map(([n]) => n)), { verdicts })
+}
+
+// ---- source block grammar (shared by the extractor and its schema parser) ----------------------------------------
+
+export const stripStrings = (l: string): string => l.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\/\/.*$/, '')
+export const indentOf = (l: string): number => l.length - l.trimStart().length
+/** Last line (0-based) of the block opened at `start`: brace balance, or indentation for Python / Ruby. */
+export function blockEnd(lines: readonly string[], start: number, brace: boolean): number {
+  if (!brace) {
+    const ind = indentOf(lines[start] ?? '')
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const t = (lines[i] ?? '').trim()
+      if (t && !t.startsWith('#') && indentOf(lines[i] ?? '') <= ind) return t === 'end' ? i : i - 1
+    }
+    return lines.length - 1
+  }
+  let depth = 0, opened = false
+  for (let i = start; i < lines.length && i - start < 4_000; i += 1) {
+    const s = stripStrings(lines[i] ?? ''), t = s.trim()
+    for (const ch of s) { if (ch === '{') { depth += 1; opened = true } else if (ch === '}') depth -= 1 }
+    if (depth < 0) return i
+    if (opened && depth === 0 && (i === start ? t.endsWith('}') : t.startsWith('}') || t.endsWith('}'))) return i
+    if (!opened && (t.endsWith(';') || i - start >= 12)) return i
+  }
+  return Math.min(lines.length - 1, start + 4_000)
+}
+
+/** End line of a tRPC procedure chain (`prop: authenticatedProcedure.meta({...}).input(...).mutation(...)`). */
+export function trpcProcedureEnd(lines: readonly string[], start: number): number {
+  let braces = 0, parens = 0, seenCall = false
+  for (let i = start; i < lines.length && i - start < 4_000; i += 1) {
+    const s = stripStrings(lines[i] ?? '')
+    for (const ch of s) {
+      if (ch === '{') braces += 1
+      else if (ch === '}') braces -= 1
+      else if (ch === '(') { parens += 1; seenCall = true }
+      else if (ch === ')') parens -= 1
+    }
+    if (braces < 0 || parens < 0) return Math.max(start, i - 1)
+    if (braces === 0 && parens === 0) {
+      let next = i + 1
+      while (next < lines.length && !(lines[next] ?? '').trim()) next += 1
+      if ((lines[next] ?? '').trim().startsWith('.')) continue
+      if (seenCall || s.trim().endsWith(',') || s.trim().endsWith(';')) return i
+    }
+  }
+  return Math.min(lines.length - 1, start + 4_000)
 }
