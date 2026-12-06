@@ -58,6 +58,11 @@ import {
   type ChoreoOutcome,
 } from './non-authz-protocol-choreo.ts'
 import {
+  assembleOobCustodyFromTrace,
+  oobCustodyUnassembled,
+  type HostOobCollectorCustody,
+} from './oob-custody-trace-assembly.ts'
+import {
   decodeResponseJson,
   extractProtocolInputScope,
   protocolArmOf,
@@ -145,6 +150,8 @@ export interface VerifyNonAuthzInput {
   readonly transport?: LiveChoreographTransport
   /** Low-privilege authenticated personas (lowest first) an anonymous cited authority-twin write is re-issued under. */
   readonly writerPersonas?: readonly WriterPersona[]
+  /** Host OOB collector custody (HMAC key + receipts) for Mode A/B `oob_custody` settlement. */
+  readonly oobCollector?: HostOobCollectorCustody
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -725,6 +732,11 @@ export async function verifyNonAuthzFinding(
       if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
       req = choreo.request
       facts = choreo.facts
+    } else if (NON_AUTHZ_ORACLE_FAMILY[input.oracle] === 'oob_custody') {
+      const oob = assembleOobCustodyFromTrace(input.oracle, facts, input.oobCollector)
+      if (!oob.ok) return oobCustodyUnassembled(input.oracle, oob)
+      req = oob.request
+      facts = oob.facts
     } else {
       // Fewer than 3 arms: arm custody is the gap; the builder withholds the tamper kind so the kernel rejects.
       if (input.oracle === 'jwt_oauth' && facts.length >= 3) {
