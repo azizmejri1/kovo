@@ -51,6 +51,7 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
+import { PRIVILEGED_GRAPHQL_ORACLES } from './graphql-op-priority.ts'
 import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import {
@@ -689,12 +690,15 @@ export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[
       staticOp: true,
     })
   }
+  // A guard-bound privileged mutation (role-guard lead / role premise) is a Tier-0 lead with its oracle families.
   for (const op of index.surface.graphqlOperations) {
     const mutation = op.type === 'Mutation'
+    const privileged = mutation && op.policyBound === true
+    const verify = privileged ? ` [role-guard lead: ${PRIVILEGED_GRAPHQL_ORACLES.join(' / ')}]` : ''
     out.push({
       pathTemplate: graphqlOpTemplate(op),
-      tier: mutation ? proto : read,
-      label: `GraphQL ${mutation ? 'mutation' : op.type.toLowerCase()} ${op.field} @ POST ${op.mount}`,
+      tier: privileged ? lead : mutation ? proto : read,
+      label: `GraphQL ${mutation ? 'mutation' : op.type.toLowerCase()} ${op.field} @ POST ${op.mount}${verify}`,
       staticOp: true,
     })
   }

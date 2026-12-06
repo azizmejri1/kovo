@@ -17,6 +17,7 @@ import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import { decodeTemplate } from '../../protocol/request-compiler.ts'
 import type { NamedSecret } from '../../redact.ts'
 import {
   createHostFactLog,
@@ -316,14 +317,15 @@ async function mintFieldScopeObject(
   privActor: string,
   segs: readonly string[],
   mintLedger: HostCanaryMintRecord[],
-): Promise<FieldScopeObject | KernelVerdictRejected | null> {
+): Promise<FieldScopeObject | KernelVerdictRejected | FieldScopeMiss> {
   const minted = mintTenancyCanaryIntoLedger(
     { purpose: 'victim_seed', principalId: privActor },
     deps.personas,
     mintLedger,
   )
-  const mintBody = minted ? injectFieldCanary(writeFact.rawRequestBody, segs, minted.token) : null
-  if (!minted || !mintBody) return null
+  if (!minted) return { miss: 'no canary could be minted for the privileged persona' }
+  const mintBody = injectFieldCanary(writeFact.rawRequestBody, segs, minted.token)
+  if (!mintBody) return { miss: fieldPathUnshapeable(writeFact, segs) }
   const wHdrs = stripHdrs(writeFact.requestHeaders)
   if (!Object.keys(wHdrs).some(k => k.toLowerCase() === 'content-type'))
     wHdrs['content-type'] = 'application/json'
@@ -338,7 +340,35 @@ async function mintFieldScopeObject(
     }
   const anchored = extractPrimaryId(mintEx.rawResponseBody, minted.token)
   const sole = anchored ?? extractPrimaryId(mintEx.rawResponseBody)
-  return sole ? { canary: minted.token, newId: sole, needsReadProof: anchored === null } : null
+  if (sole) return { canary: minted.token, newId: sole, needsReadProof: anchored === null }
+  return {
+    miss: `the canary mint at fieldPath ${segs.join('.')} returned ${mintEx.status ?? 'no response'} without a created id (select the id in the mutation response)`,
+  }
+}
+
+/** Mint miss: why the privileged write could not carry the canary (slot paths only, never recorded values). */
+interface FieldScopeMiss {
+  readonly miss: string
+}
+
+/** Actionable detail for a `fieldPath` the write body cannot carry: the write's string-capable body slot paths. */
+function fieldPathUnshapeable(
+  writeFact: Readonly<HostExchangeFact>,
+  segs: readonly string[],
+): string {
+  const path = writeFact.pathAndQuery.split(/[?#]/)[0] ?? '/'
+  const tpl = decodeTemplate({
+    origin: writeFact.origin,
+    method: writeFact.method,
+    path,
+    headers: writeFact.requestHeaders,
+    ...(writeFact.rawRequestBody !== null ? { body: writeFact.rawRequestBody } : {}),
+  })
+  const slots = tpl.tree.leaves
+    .filter(l => l.location === 'body' && l.kind === 'scalar')
+    .map(l => l.path)
+  const listed = slots.length > 0 ? slots.join(', ') : 'none'
+  return `fieldPath ${segs.join('.')} resolves to no unique body slot of ${tpl.operationKey} (body slots: ${listed})`
 }
 
 /** Factory pre-seed: a fresh benign entity minted as the privileged persona (setup sends recorded in the claim log). */
@@ -416,13 +446,15 @@ async function verifyFieldScopeClaim(
   const mintLedger: HostCanaryMintRecord[] = []
   const log = createHostFactLog()
   const minted = await mintFieldScopeObject(deps, log, writeFact, privActor, segs, mintLedger)
-  if (minted && 'verified' in minted) return minted
+  if ('verified' in minted) return minted
   const obj =
-    minted ?? (await factorySeedFieldScopeObject(deps, log, writeFact, privActor, mintLedger))
+    'miss' in minted
+      ? await factorySeedFieldScopeObject(deps, log, writeFact, privActor, mintLedger)
+      : minted
   if (!obj)
     return reject(
       'field_scope_mint_slot_missing',
-      'privilegedWrite must accept the canary at fieldPath and return the created id (or the run must know a create recipe).',
+      `privilegedWrite must accept the canary at fieldPath and return the created id (or the run must know a create recipe): ${'miss' in minted ? minted.miss : ''}; ${deps.entityFactory ? 'entity factory has no create recipe for this kind' : 'no entity factory wired'}.`,
     )
   const oldId = extractPrimaryId(writeFact.rawResponseBody)
   const rb = (f: Readonly<HostExchangeFact>, credsOnly = false): ArmOverrides => {

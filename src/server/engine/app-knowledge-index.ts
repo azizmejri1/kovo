@@ -38,6 +38,7 @@ import {
   type SourceOnlyActionDraft,
 } from './app-knowledge-static-ops.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
+import { rankGraphqlOperations, type RankedGraphqlOperation } from './graphql-op-priority.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
 import { enrichMatrixSweepRoutes } from './static-obligation-sweep.ts'
 import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
@@ -459,7 +460,7 @@ export interface ProtocolSurface {
   readonly serverActions: readonly BriefingServerAction[]
   readonly trpcProcedures: readonly BriefingTrpcProcedure[]
   readonly graphqlMounts: readonly string[]
-  readonly graphqlOperations: readonly GraphqlOperationAtMount[]
+  readonly graphqlOperations: readonly RankedGraphqlOperation[]
   readonly tenantHeaders: readonly StaticTenantHeaderHint[]
   readonly rolePremises: readonly BriefingRolePremise[]
   /** Route-bound sink hypotheses, risk-ranked (`sinkHypothesisRisk`); Tier-0 `hyp/*` units + dossiers read these. */
@@ -646,13 +647,20 @@ export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurfa
     repoDir: input.repoDir ?? null,
     ...(input.observedTenantHeaders ? { staticHeaders: input.observedTenantHeaders } : {}),
   })
+  const rolePremises = surfaceRolePremises(leads, input.hostRolePremises ?? [])
+  // Guard-bound (role-guard lead / role premise) privileged mutations rank first on every downstream surface.
+  const graphqlOperations = rankGraphqlOperations(
+    graphql.operations,
+    input.policyLeads ?? [],
+    rolePremises.map(p => p.operationKey),
+  )
   return Object.freeze({
     serverActions: Object.freeze(serverActions),
     trpcProcedures: Object.freeze(surfaceTrpcProcedures(trpcSurfaceRoutes(input))),
     graphqlMounts: Object.freeze([...graphql.mounts]),
-    graphqlOperations: Object.freeze([...graphql.operations]),
+    graphqlOperations: Object.freeze(graphqlOperations),
     tenantHeaders: Object.freeze([...tenant.hints]),
-    rolePremises: Object.freeze(surfaceRolePremises(leads, input.hostRolePremises ?? [])),
+    rolePremises: Object.freeze(rolePremises),
     sinkHypotheses: Object.freeze(sinkHypotheses),
   })
 }
