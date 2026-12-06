@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 87,
-    "totalBytes": 2679505,
+    "totalBytes": 2680712,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -295,14 +295,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 35828,
+      "bytes": 35506,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-context-swap.ts": {
-      "bytes": 13339,
+      "bytes": 14868,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,
