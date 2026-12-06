@@ -10,6 +10,7 @@ import type { EgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { buildAgentScriptReceipt } from '../../proof-receipt.ts'
 import type { ReceiptVerification, ScriptProofExchange } from '../../proof-receipt.ts'
 import type { VerifyTranscriptRecord, VerifyVerdict } from '../rpc/verify-rpc.ts'
+import { redact } from '../../redact.ts'
 import { classifyAgentScriptOracleFailure } from '../../retest-health.ts'
 import type {
   AgentScriptAttemptCapture,
@@ -171,7 +172,7 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
             missingEvidence: proofMissing,
             detail: `Host proof oracle rejected the ctx.prove claim (missing-evidence: ${proofMissing.join(', ')}): ${verdict.detail}`,
           }
-        : { ...verdict, reason: classified }
+        : { ...verdict, reason: classified, detail: withFirstAttemptFailure(verdict) }
   }
   return {
     verdict: typedVerdict,
@@ -189,12 +190,25 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
   }
 }
 
+/**
+ * Classified `oracle_failed` detail keeps the attempt's own (redacted) transcript re-check failure: the generic
+ * "Claims did not survive transcript re-check" sentence alone never says which check failed (e.g. a non-2xx probe).
+ */
+function withFirstAttemptFailure(verdict: VerifyVerdict): string {
+  const first = verdict.attempts[0]?.failures.find(f => typeof f === 'string' && f.trim())
+  if (!first) return verdict.detail
+  return `${verdict.detail} First attempt: ${redact(first.trim()).slice(0, MAX_ATTEMPT_FAILURE_CHARS)}`
+}
+// kovo-cap: render:redacted-diagnostic-preview
+const MAX_ATTEMPT_FAILURE_CHARS = 240
+
 /** Claim kinds recorded by the non-AuthZ `ctx.prove.*` handlers (booleanDiff / timingDiff / injection / oob / race). */
 const NON_AUTHZ_PROOF_CLAIM_KINDS: ReadonlySet<string> = new Set([
   'structural_diff',
   'timing',
   'oob',
   'race',
+  'host_evaluated_expression',
 ])
 /** Placeholder tokens that name no concrete proof evidence (receipt assembly / script plumbing only). */
 const GENERIC_MISSING_EVIDENCE: ReadonlySet<string> = new Set([

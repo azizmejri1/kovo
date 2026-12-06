@@ -119,17 +119,21 @@ const SUBMIT_PREFLIGHT_REJECT_CODES = {
 } as const satisfies Record<string, V9VerifyRejectCodes>
 
 const SCRIPT_DIAG_HINT_REASONS: ReadonlySet<string> = new Set(['claims_missing', 'script_failed', 'invalid_result', 'receipt_unbuildable'])
+/** A failed non-AuthZ `ctx.prove.*` proof (5xx probe / oracle re-check) also gets its class hint, never silence. */
+const CLASS_DIAG_HINT_REASONS: ReadonlySet<string> = new Set([...SCRIPT_DIAG_HINT_REASONS, 'probe_unhealthy', 'oracle_failed'])
 
 function extractRedactedScriptDiagnostics(
   proof: AgentScriptProofResult,
   secrets: readonly NamedSecret[],
   fallbackHint: string = SUBMIT_SCRIPT_USAGE_HINT,
+  classAware = false,
 ): { readonly stderrPreview?: string; readonly usageHint?: string } {
   const rawStderr = proof.verdict.stderrPreview?.trim()
     || proof.verdict.attempts.map(a => (typeof a.stderr === 'string' ? a.stderr.trim() : '')).filter(Boolean).join('\n')
   const stderrPreview = rawStderr ? redact(rawStderr, secrets).trim().slice(0, 400) : ''
+  const hintReasons = classAware ? CLASS_DIAG_HINT_REASONS : SCRIPT_DIAG_HINT_REASONS
   const rawHint = proof.verdict.usageHint?.trim()
-    || (SCRIPT_DIAG_HINT_REASONS.has(proof.verdict.reason) ? fallbackHint : '')
+    || (hintReasons.has(proof.verdict.reason) ? fallbackHint : '')
   const usageHint = rawHint ? redact(rawHint, secrets).trim().slice(0, 320) : ''
   return { ...(stderrPreview ? { stderrPreview } : {}), ...(usageHint ? { usageHint } : {}) }
 }
@@ -400,7 +404,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           rejectedScriptDigests.add(scriptLoopKey)
           const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
           tapScriptProofRejection(deps.leadTap, adj, proof, args.vulnClass) // C19 W1 silent tap (response unchanged)
-          const rejected = reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets, scriptHint), undefined, adj)
+          const diag = extractRedactedScriptDiagnostics(proof, secrets, scriptHint, classHint !== null)
+          const rejected = reject(null, rawReason, codes, diag, undefined, adj)
           const witnessFallback = scriptWitnessFallback(proof, adj, run.id) // C25 Mode-D: host witness replay, not claims_missing
           return witnessFallback ? { ...rejected, witnessFallback } : rejected
         }

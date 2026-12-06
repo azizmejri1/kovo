@@ -14,8 +14,15 @@
  *     `blind_time_sqli` + `ctx.prove.timingDiff` for blind queries.
  *   - `ssrf` / `xxe` / `blind_oob`: the object-form `ctx.prove.oob` call with the `{{canaryUrl}}` placeholder, the
  *     `vulnClass`, and the owning `persona` (authenticated URL-import endpoints reject anonymous injections).
+ *
+ * `compute_expr` (`ssti` / `cmdi` / `code_eval`, plus free-form aliases such as `template_injection`) teaches the exact
+ * `ctx.prove.injection` example from `differential-arg-shaping.ts`: a benign literal control and a probe whose same
+ * slot carries the host `{{expr}}` placeholder (two host-minted bounded `a*b` challenges).
  */
-import { BOOLEAN_DIFF_SCRIPT_EXAMPLE } from '../inline/differential-arg-shaping.ts'
+import {
+  BOOLEAN_DIFF_SCRIPT_EXAMPLE,
+  INJECTION_SCRIPT_EXAMPLE,
+} from '../inline/differential-arg-shaping.ts'
 import type { NonAuthzOracleFamily } from '../inline/non-authz-dispatch.ts'
 
 const FAMILY_HINT: Readonly<Record<NonAuthzOracleFamily, (oracle: string) => string>> =
@@ -26,8 +33,8 @@ const FAMILY_HINT: Readonly<Record<NonAuthzOracleFamily, (oracle: string) => str
       `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.timingDiff({ control, variant }) with ` +
       '{{delayToken}} for interleaved multi-dose trials.',
     compute_expr: (oracle: string) =>
-      `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.injection({ control, probe }) with {{expr}} ` +
-      'in the probe so the host mints two independent arithmetic challenges + benign control.',
+      `verify_finding({ oracle: "${oracle}", script }): ${INJECTION_SCRIPT_EXAMPLE} + vulnClass: '${oracle}'. ` +
+      'Control = benign literal; probe = same slot; host mints 2 a*b challenges.',
     oob_custody: (oracle: string) =>
       `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.oob({ inject }) (host HMAC OOB token + inert control twin).`,
     browser_exec: (oracle: string) =>
@@ -56,6 +63,25 @@ const ORACLE_HINT: Readonly<Record<string, () => string>> = Object.freeze({
   xxe: () => oobObjectFormHint('xxe'),
   blind_oob: () => oobObjectFormHint('blind_oob'),
 })
+
+/** Free-form compute-expression class labels -> the `compute_expr` oracle id whose hint / custody path applies. */
+const COMPUTE_EXPR_ALIASES: Readonly<Record<string, 'ssti' | 'code_eval' | 'cmdi'>> = Object.freeze(
+  {
+    template_expression: 'ssti',
+    template_expression_eval: 'ssti',
+    template_injection: 'ssti',
+    expression_eval: 'code_eval',
+    command_injection: 'cmdi',
+  },
+)
+
+/** Normalized compute-expression alias (`template_injection` -> `ssti`, ...), else `null`. */
+export function normalizeComputeExprAlias(
+  vulnClass: string | null | undefined,
+): 'ssti' | 'code_eval' | 'cmdi' | null {
+  const key = (vulnClass ?? '').trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
+  return Object.hasOwn(COMPUTE_EXPR_ALIASES, key) ? COMPUTE_EXPR_ALIASES[key]! : null
+}
 
 /**
  * The oracle-specific override hint, or `null` when the family hint applies. Generic family custody-gap hints (e.g.

@@ -74,7 +74,11 @@ import {
   extractProtocolInputScope,
   protocolArmOf,
 } from './protocol-input-scope.ts'
-import { nonAuthzFamilyScriptHint, nonAuthzOracleOverrideHint } from './non-authz-script-hints.ts'
+import {
+  nonAuthzFamilyScriptHint,
+  nonAuthzOracleOverrideHint,
+  normalizeComputeExprAlias,
+} from './non-authz-script-hints.ts'
 import { resolveReceiptRule } from '../../oracle-spec.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
@@ -499,7 +503,8 @@ const RULE_FAMILY: Readonly<Record<string, readonly [NonAuthzOracleFamily, NonAu
  * rule). `null` = AuthZ / unknown class: the caller keeps its AuthZ `ctx.prove.*` hint.
  */
 export function nonAuthzScriptUsageHint(vulnClass: string | null | undefined): string | null {
-  const key = (vulnClass ?? '').trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
+  const raw = (vulnClass ?? '').trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
+  const key = normalizeComputeExprAlias(raw) ?? raw
   if (!key) return null
   if (isNonAuthzOracle(key)) return nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[key]!, key)
   const { rule } = resolveReceiptRule(key)
@@ -640,10 +645,11 @@ export async function verifyNonAuthzFinding(
       failureCode: res.failedStage ?? 'kernel_rejected',
       rejectedBy: res.rejectedBy ?? `kernel:${input.oracle}`,
       offendingKey: null,
+      reason: redact(res.reason, secrets).slice(0, 240),
       responsePreview: redact(res.stderrPreview ?? '', secrets).slice(0, RESPONSE_PREVIEW_CHARS),
       nextHint:
-        res.usageHint ??
-        `Adjust the ${input.oracle} script reproducer and retry: ${redact(res.reason, secrets).slice(0, 180)}`,
+        res.usageHint?.trim() ||
+        nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[input.oracle]!, input.oracle),
       round: null,
     }
   }

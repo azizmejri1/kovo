@@ -32,6 +32,7 @@ import {
   hostScriptProofVulnClass,
   isNonAuthzOracle,
   NON_AUTHZ_ORACLE_IDS,
+  nonAuthzScriptUsageHint,
   unlabelledScriptProofRejection,
   verifyNonAuthzFinding,
   type NonAuthzScriptProofResult,
@@ -552,7 +553,9 @@ async function verifyScriptTrace(
         responsePreview: res.stderrPreview ?? '',
         nextHint:
           missingAuthHintFromReason(res.reason) ??
-          (res.usageHint?.trim() || nextHintFor(res.failedStage ?? 'kernel_rejected')),
+          (res.usageHint?.trim() ||
+            nonAuthzScriptUsageHint(hint) ||
+            nextHintFor(res.failedStage ?? 'kernel_rejected')),
         round: null,
         mode: 'D',
       }

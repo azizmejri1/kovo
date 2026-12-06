@@ -155,6 +155,7 @@ export function createAgentScriptAttemptOpener(
     }
     return {
       nonce: input.nonce,
+      ...(params.runId ? { runId: params.runId } : {}),
       transcript: server.transcript,
       async execute(candidate, signal) {
         const execution = await verify(
@@ -194,6 +195,7 @@ export function createAgentScriptAttemptOpener(
           rawRequestBodies,
           hostTranscript,
           sanitizer: workerSanitizer,
+          ...(params.runId ? { runId: params.runId } : {}),
         })
         attempts.set(input.attempt, {
           claims,

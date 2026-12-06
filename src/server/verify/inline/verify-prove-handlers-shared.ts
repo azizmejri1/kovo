@@ -242,6 +242,24 @@ function targetShapeError(raw: unknown): Error {
   )
 }
 
+/** Append a plain-object `query` (scalar or scalar-array values, URL-encoded) to the arm path. */
+function withQueryObject<T extends { path: string }>(
+  target: T,
+  query: Record<string, unknown> | null,
+): T {
+  if (!query) return target
+  const params = new URLSearchParams()
+  for (const [k, v] of Object.entries(query)) {
+    for (const item of Array.isArray(v) ? v : [v]) {
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+        params.append(k, String(item))
+    }
+  }
+  const qs = params.toString()
+  if (!qs) return target
+  return { ...target, path: `${target.path}${target.path.includes('?') ? '&' : '?'}${qs}` }
+}
+
 export function normalizeArmTarget(
   defaultOrigin: string | undefined,
   input: unknown,
@@ -295,8 +313,8 @@ export function normalizeArmTarget(
     rec && rec.target !== undefined && (rec.options !== undefined || typeof rec.target !== 'string')
       ? rec.target
       : input
-  const target = split(targetSrc, defaultOrigin)
   const merged: Record<string, unknown> = { ...(rec ?? {}), ...nestedOpts, ...overrides }
+  const target = withQueryObject(split(targetSrc, defaultOrigin), asRecord(merged.query))
   const rawHeaders = asRecord(merged.headers) as Record<string, string> | null
   const { body, headers } = normalizeBodyAndHeaders(
     armBodyOf(merged),
@@ -478,7 +496,8 @@ export function paramMapFromArmArgs(armArgs: Record<string, unknown>): Record<st
   }
   if (typeof armArgs.body === 'string' && armArgs.body.trim()) {
     const parsed = parseJsonSafe(armArgs.body)
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    // JSON objects and arrays flatten alike (`body:[0].f`), matching the host request-param extractor.
+    if (parsed && typeof parsed === 'object') {
       const flatten = (val: unknown, prefix = '', depth = 0): void => {
         if (depth > 4 || val === null || val === undefined) return
         if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {

@@ -597,8 +597,10 @@ describe('sqli_boolean transcript adjudication rule resolution (pure)', () => {
       scriptProofAdjudicationTrigger(proof, 'blind_time_sqli'),
       'non_authz_custody_class',
     )
-    for (const cls of ['sqli_error', 'nosqli', 'tenancy_canary', 'ssti'])
+    for (const cls of ['sqli_error', 'nosqli', 'tenancy_canary'])
       assert.equal(scriptProofAdjudicationTrigger(proof, cls), 'claims_missing', cls)
+    // compute_expr classes confirm only from host expression stamps, so they always take the custody route.
+    assert.equal(scriptProofAdjudicationTrigger(proof, 'ssti'), 'non_authz_custody_class')
     const receiptRejected = {
       ...proof,
       verdict: { ...proof.verdict, reason: 'receipt_unbuildable' },

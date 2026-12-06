@@ -2,7 +2,8 @@
  * Mode-D non-AuthZ host-custody adjudication for claim-less (`claims_missing`) script transcripts.
  *
  * Some non-AuthZ script classes have no single-hop receipt rule: `sqli_boolean`, `blind_time_sqli` and
- * `blind_time_cmdi` resolve to rule `none` in the R3-05 oracle registry. For these classes the generic transcript
+ * `blind_time_cmdi` resolve to rule `none` in the R3-05 oracle registry; `compute_expr` classes (`ssti` / `cmdi` /
+ * `code_eval`) confirm only from host-minted `hostExpressionChallenge` stamps. For these classes the generic transcript
  * adjudicator used to build a single-hop receipt that the kernel always rejected with "No confirmation rule ...".
  * They do have a pure kernel custody family (`query_differential`, `timing_dose`), and that family is fed only by
  * host-minted stamps (`hostBooleanPair`, `hostTimingChallenge`). This module routes such transcripts through the
@@ -19,6 +20,7 @@ import { resolveReceiptRule } from '../../oracle-spec.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { NonAuthzLeafDepthExceededError } from '../compiler/non-authz-choreo-primitives.ts'
 import { NonAuthzHostCustodyMissingError } from '../compiler/non-authz-host-custody.ts'
+import { normalizeComputeExprAlias } from '../compiler/non-authz-script-hints.ts'
 import {
   buildNonAuthzCustodyFromFactLog,
   isNonAuthzOracle,
@@ -30,22 +32,33 @@ import { dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import type { TranscriptAdjudicationOutcome } from './transcript-adjudicator.ts'
 
 /** Families whose kernel input is assembled only from verifiable host stamps (safe to select from a whole transcript). */
-const HOST_STAMPED_FAMILIES: ReadonlySet<string> = new Set(['query_differential', 'timing_dose'])
+const HOST_STAMPED_FAMILIES: ReadonlySet<string> = new Set([
+  'query_differential',
+  'timing_dose',
+  'compute_expr',
+])
 
 /**
  * Exact (normalized) script `vulnClass` that is a non-AuthZ oracle id with a host-stamped custody family and no
  * single-hop receipt rule. `null` keeps the generic receipt / transcript path, which still applies to classes that
  * have a rule (`sqli_error`, `nosqli`) and to every AuthZ class.
+ *
+ * `compute_expr` classes (`ssti` / `cmdi` / `code_eval` and aliases such as `template_injection`) always take the
+ * custody route: their only confirming kernel input is the pair of host-minted `hostExpressionChallenge` stamps,
+ * so a claim-less transcript is judged by that kernel (or fails closed with its typed gap), whatever single-hop
+ * label rule the class also resolves to.
  */
 export function scriptNonAuthzCustodyOracleFor(
   vulnClass: string | null | undefined,
 ): NonAuthzOracleId | null {
-  const key =
+  const raw =
     typeof vulnClass === 'string'
       ? vulnClass.trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
       : ''
+  const key = normalizeComputeExprAlias(raw) ?? raw
   if (!key || !isNonAuthzOracle(key) || !HOST_STAMPED_FAMILIES.has(NON_AUTHZ_ORACLE_FAMILY[key]!))
     return null
+  if (NON_AUTHZ_ORACLE_FAMILY[key] === 'compute_expr') return key
   return resolveReceiptRule(key).rule === 'none' ? key : null
 }
 
@@ -68,8 +81,35 @@ function booleanCustodyFacts(ordered: readonly HostExchangeFact[]): readonly Hos
   return newest ? ordered.filter(f => f.hostBooleanPair?.challengeId === newest) : ordered
 }
 
+/**
+ * Benign control + rounds of the newest host-minted expression differential: the stamped probes of the latest
+ * `prove.injection` call (its two challenges are recorded back to back) and the unstamped exchange that precedes
+ * them. Older differentials on the transcript never mix into the newest one; nothing stamped = the whole transcript.
+ */
+function computeExprCustodyFacts(
+  ordered: readonly HostExchangeFact[],
+): readonly HostExchangeFact[] {
+  const lastProbe = ordered.findLastIndex(f => f.hostExpressionChallenge)
+  if (lastProbe < 0) return ordered
+  let firstProbe = lastProbe
+  while (firstProbe > 0 && ordered[firstProbe - 1]!.hostExpressionChallenge) firstProbe -= 1
+  const prior = ordered.slice(0, firstProbe)
+  const control = prior.findLast(f => !f.hostExpressionChallenge)
+  return [...(control ? [control] : []), ...ordered.slice(firstProbe, lastProbe + 1)]
+}
+
 const isStamped = (f: HostExchangeFact): boolean =>
-  Boolean(f.hostBooleanPair || f.hostTimingChallenge)
+  Boolean(f.hostBooleanPair || f.hostTimingChallenge || f.hostExpressionChallenge)
+
+/** Kernel family -> the transcript slice its host custody builder judges. */
+const custodyFactsFor = (
+  oracle: NonAuthzOracleId,
+  ordered: readonly HostExchangeFact[],
+): readonly HostExchangeFact[] => {
+  const family = NON_AUTHZ_ORACLE_FAMILY[oracle]
+  if (family === 'query_differential') return booleanCustodyFacts(ordered)
+  return family === 'compute_expr' ? computeExprCustodyFacts(ordered) : ordered
+}
 
 /**
  * Adjudicate a claim-less script transcript through its non-AuthZ host-custody kernel family. Signed entries carry
@@ -88,10 +128,7 @@ export function adjudicateScriptNonAuthzCustody(
   })
   const factLog = HostFactLog.fromTranscript({ ...hostTranscript, entries }, { runId })
   const ordered = factLog.orderedExchanges()
-  const facts =
-    NON_AUTHZ_ORACLE_FAMILY[oracle] === 'query_differential'
-      ? booleanCustodyFacts(ordered)
-      : ordered
+  const facts = custodyFactsFor(oracle, ordered)
   let out: {
     readonly oracle: string
     readonly confirmed: boolean
@@ -115,7 +152,11 @@ export function adjudicateScriptNonAuthzCustody(
   const probe = cited.at(-1) ?? facts.at(-1)
   const exchangeIds = (cited.length > 0 ? cited : probe ? [probe] : []).map(f => f.exchangeId)
   const confirmed = out.confirmed && cited.length > 0 && probe !== undefined
-  const recoveryHint = confirmed ? null : (custodyHint ?? nonAuthzScriptUsageHint(oracle))
+  // compute_expr: the class hint carries the exact ctx.prove.injection example (the generic custody hint does not).
+  const computeExpr = NON_AUTHZ_ORACLE_FAMILY[oracle] === 'compute_expr'
+  const recoveryHint = confirmed
+    ? null
+    : ((computeExpr ? null : custodyHint) ?? nonAuthzScriptUsageHint(oracle))
   const decoded = probe
     ? decodeProtocolRequest({
         origin: probe.origin,
@@ -159,9 +200,12 @@ export function adjudicateScriptNonAuthzCustody(
               vulnClass: oracle,
               rule: out.oracle,
               reason: out.reason,
-              observed: 'host-stamped differential arms diverge on the injected parameter',
-              expected:
-                'the parameter is treated as data so every host-minted arm returns the same response',
+              observed: computeExpr
+                ? 'both host-minted arithmetic challenges were evaluated server-side; the benign control stayed clean'
+                : 'host-stamped differential arms diverge on the injected parameter',
+              expected: computeExpr
+                ? 'the parameter is rendered as data so no host-minted product appears in any response'
+                : 'the parameter is treated as data so every host-minted arm returns the same response',
             },
           },
         }

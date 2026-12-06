@@ -399,7 +399,7 @@ export function bugClassFromVulnClassHint(vulnClassHint: string | null | undefin
   if (hint.includes('xss') || hint.includes('dom') || hint.includes('markup')) return 'xss_dom'
   if (hint.includes('redirect')) return 'open_redirect'
   if (hint.includes('race') || hint.includes('economic') || hint.includes('double_spend') || hint.includes('conservation')) return 'race_state'
-  if (hint.includes('sqli') || hint.includes('ssti') || hint.includes('cmdi') || hint.includes('traversal') || hint.includes('lfi') || hint.includes('injection')) return 'injection_file_read'
+  if (/sqli|ssti|cmdi|code_eval|template_expression|expression_eval|traversal|lfi|injection/.test(hint)) return 'injection_file_read'
   if (hint.includes('missing_auth') || hint.includes('unauth')) return 'authz_anon'
   const registered = resolveHypothesisClass(hint) // authoritative authz alias table (taxonomy + Lead Market + oracle ids)
   if (registered && !registered.umbrella) return registered.bugClass

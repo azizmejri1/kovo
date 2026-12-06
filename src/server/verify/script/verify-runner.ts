@@ -345,7 +345,7 @@ async function runAttempt(
     const descriptorText = `${safeTitle ?? ''} ${parsed.description ?? ''}`
     const declaredCwe = /\bCWE-\d{1,4}\b/i.exec(descriptorText)?.[0] ?? null
     const effRunId = session.runId ?? options.runId ?? session.transcript.runId
-    const factLog = HostFactLog.fromTranscriptStore(session.transcript)
+    const factLog = HostFactLog.fromTranscriptStore(session.transcript, effRunId ? { runId: effRunId } : undefined)
     const oracle = evaluateClaims(session.transcript, parsed.claims, {
       factLog,
       ...(effRunId ? { runId: effRunId } : {}),

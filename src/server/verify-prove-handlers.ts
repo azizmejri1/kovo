@@ -55,6 +55,9 @@ import {
   differentialRoundStopDiagnostic,
   privilegedPersonaAdvisory,
   shapeDifferentialArgs,
+  shapeInjectionArgs,
+  injectionExpressionIntent,
+  computeExprRejectionReason,
   type DifferentialRoundStop,
 } from './verify/inline/differential-arg-shaping.ts'
 
@@ -501,20 +504,11 @@ function finishBooleanDifferential(
   })
 }
 
-export async function handleProveInjection(host: ProveHandlerHost, args: Record<string, unknown>, nonce: string): Promise<unknown> {
-  const baseRoute = args.url ?? args.path ?? args.pathAndQuery ?? args.endpoint ?? args.route
-  const baseOpts: Record<string, unknown> = {
-    ...(typeof args.method === 'string' ? { method: args.method } : {}),
-    ...(asRecord(args.headers) ? { headers: args.headers } : {}),
-    ...(typeof (args.as ?? args.as_persona ?? args.persona) === 'string' ? { persona: args.as ?? args.as_persona ?? args.persona } : {}),
-  }
-  const controlBodyArg = args.controlBody ?? args.control_body
-  const probeBodyArg = args.probeBody ?? args.probe_body
-  const rawControl = args.control ?? (baseRoute && controlBodyArg !== undefined ? { target: baseRoute, options: { ...baseOpts, body: controlBodyArg } } : undefined)
-  const rawProbe = args.probe ?? args.variant ?? (baseRoute && probeBodyArg !== undefined ? { target: baseRoute, options: { ...baseOpts, body: probeBodyArg } } : undefined)
-  if (!rawControl || !rawProbe) {
-    throw new Error('prove_injection_differential requires `control` and `probe` (or base route with `controlBody` and `probeBody`).')
-  }
+export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Record<string, unknown>, nonce: string): Promise<unknown> {
+  const shaped = shapeInjectionArgs(rawArgs) // arm aliases + shared request fields + bare-object arms (one shape table)
+  if (!shaped.ok) throw new Error(shaped.error)
+  const args = shaped.args
+  const rawControl = args.control, rawProbe = args.probe
   const session = typeof args.session === 'string' && args.session ? args.session : 'injection-diff'
   const expectedRaw = args.expectedOutput ?? args.expected_output
   const workerExpected = typeof expectedRaw === 'string' ? expectedRaw.trim() : ''
@@ -522,23 +516,23 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
   const vulnRaw = args.vulnClass ?? args.vuln_class
   const vulnClass = typeof vulnRaw === 'string' && vulnRaw.trim() ? vulnRaw.trim() : undefined
   const message = typeof args.message === 'string' && args.message ? args.message : undefined
-
-  const exprPlaceholders = ['{{expr}}', '{{operandA}}', '{{operandB}}']
-  const usesHostMintedExpression = Boolean(
-    rawFamily || hasAnyPlaceholder(rawProbe, exprPlaceholders),
-  )
+  const intent = injectionExpressionIntent(rawFamily, vulnClass)
+  const hasExprPlaceholder = hasAnyPlaceholder(rawProbe, ['{{expr}}', '{{operandA}}', '{{operandB}}'])
+  // Fail fast: a compute-expression class confirms only through host-minted challenges, never the impact fallback.
+  const preflight = (rejectedBy: string, missing: string, reason: string, endpoint = '') => host.scrubRecord({
+    ok: false, confirmed: false, endpoint, evaluated: false, claims: [], rejectedBy, missingEvidence: [missing], reason,
+    transcriptSummary: [],
+  })
+  if (intent.computeIntent && !hasExprPlaceholder && workerExpected.length === 0) {
+    return preflight('compute_expr_placeholder_missing', 'host_expression_placeholder', `${intent.label} proofs need the host ` +
+      '{{expr}} (or {{operandA}}/{{operandB}}) placeholder in the probe slot; no request was sent.')
+  }
 
   // R2-C-6: Host-minted evaluated-expression differential oracle.
   // Mints two distinct randomized operand challenges per call and verifies each host-computed
   // output appears only in its own probe response, absent from controls and probe requests.
-  if (usesHostMintedExpression) {
-    const family: ExpressionConstructFamily = rawFamily === 'cmdi' || rawFamily === 'command_injection'
-      ? 'cmdi'
-      : rawFamily === 'sqli' || rawFamily === 'sqli_error'
-        ? 'sqli'
-        : rawFamily === 'expression'
-          ? 'expression'
-          : 'ssti'
+  if (rawFamily || hasExprPlaceholder) {
+    const family: ExpressionConstructFamily = intent.family
     const exprBind = proveMintBinding(host)
     const ch1: HostMintedExpressionChallenge = defaultHostMintedOracle.mintExpressionChallenge(family, '*', exprBind)
     let ch2: HostMintedExpressionChallenge = defaultHostMintedOracle.mintExpressionChallenge(family, '*', exprBind)
@@ -566,6 +560,13 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
         reason,
         transcriptSummary: [],
       })
+    }
+
+    const benignLiteral = paramMapFromArmArgs(controlArgs)[parity1.differingParam] ?? ''
+    if (!benignLiteral.trim()) {
+      const why = `The control arm's ${parity1.differingParam} value is empty; send a benign literal in the slot the probe ` +
+        'wraps around {{expr}}. No request was sent.'
+      return preflight('compute_expr_control_literal_empty', 'benign_control_literal', why, String(probeArgs1.path ?? ''))
     }
 
     // R4-C-2 / R3-16: Bind full target/arm tuple and stamp per-exchange `hostExpressionChallenge` + provenance.
@@ -620,7 +621,7 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
     const custodyEx = (ex: ProveHttpExchangeResult) => custodyExchangeOf(host.transcript, ex)
     const kernelCustody = dispatchNonAuthzCustody(computeExprCustodyRequest({
       vulnClass: computeExprVulnClassOf(family),
-      benignLiteral: paramMapFromArmArgs(controlArgs)[parity1.differingParam] ?? '',
+      benignLiteral,
       control: custodyEx(control),
       challenges: [
         { ...ch1, expressionCarrier: renderedExpressionCarrier(rawProbe, ch1), exchange: custodyEx(probe1) },
@@ -668,6 +669,7 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
       evaluated: ok,
       rejectedBy: ok ? null : 'injection_differential',
       missingEvidence,
+      ...(ok ? {} : { reason: computeExprRejectionReason(family, kernelCustody.reasonCode, missingEvidence) }),
       transcriptSummary,
     })
   }

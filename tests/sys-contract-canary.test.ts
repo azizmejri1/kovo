@@ -132,7 +132,10 @@ import { NON_AUTHZ_ORACLE_IDS, nonAuthzScriptUsageHint } from '../src/server/ver
 import {
   BOOLEAN_DIFF_EXAMPLE_ARGS,
   BOOLEAN_DIFF_SCRIPT_EXAMPLE,
+  INJECTION_EXAMPLE_ARGS,
+  INJECTION_SCRIPT_EXAMPLE,
   shapeDifferentialArgs,
+  shapeInjectionArgs,
 } from '../src/server/verify/inline/differential-arg-shaping.ts'
 import { checkArmIdentityParity, normalizeArmTarget } from '../src/server/verify/inline/verify-prove-handlers-shared.ts'
 
@@ -1827,4 +1830,16 @@ test('Check 16: non-AuthZ script hints <-> staged-SDK ctx.prove.* <-> host diffe
     assert.equal(arm(k).persona, BOOLEAN_DIFF_EXAMPLE_ARGS.persona)
     assert.ok(String(arm(k).body).includes('{{bool'), `${k} carries a host boolean placeholder in its JSON body`)
   }
+  // compute_expr: every class hint teaches the exact ctx.prove.injection example, which the host executor accepts verbatim.
+  for (const oracle of ['ssti', 'cmdi', 'code_eval']) {
+    assert.ok(nonAuthzScriptUsageHint(oracle)!.includes(INJECTION_SCRIPT_EXAMPLE), `${oracle} teaches the exact injection example`)
+  }
+  const injection = shapeInjectionArgs({ ...INJECTION_EXAMPLE_ARGS })
+  assert.equal(injection.ok, true, 'documented injection example shapes cleanly')
+  if (!injection.ok) return
+  const control = normalizeArmTarget('http://127.0.0.1:9', injection.args.control)
+  const probe = normalizeArmTarget('http://127.0.0.1:9', injection.args.probe)
+  assert.equal(checkArmIdentityParity('http://127.0.0.1:9', control, probe).ok, true, 'example arms differ in one query slot')
+  assert.equal(probe.persona, INJECTION_EXAMPLE_ARGS.persona)
+  assert.ok(decodeURIComponent(String(probe.path)).includes('{{expr}}'), 'probe carries the host {{expr}} placeholder')
 })

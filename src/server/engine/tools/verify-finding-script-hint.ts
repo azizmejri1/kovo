@@ -1,10 +1,11 @@
 /**
  * Mode-D `verify_finding({ script })` oracle routing hint. An explicit `oracle` arg is always mapped faithfully by
- * the caller; when it is omitted, the script's own `<ctx>.prove.<method>({ vulnClass: '<literal>' })` (or `<ctx>.prove_access_boundary(...)`) declaration
- * (e.g. `ctx.prove.isolation({ vulnClass: 'bfla' })` -> `intra_tenant_rbac_bfla` with host role premises, or a
- * `csrf` proof -> the csrf oracle) routes the script-proof adjudication instead of the blanket cross-tenant
- * `tenancy_canary` default. Parser-only AST scan (no typechecker, no regex); routing only — the kernel still
- * decides every verdict and fails closed without its premises.
+ * the caller; when it is omitted, the script's own `<ctx>.prove.<method>({ vulnClass: '<literal>' })` (or
+ * `<ctx>.prove_access_boundary(...)`) declaration (e.g. `ctx.prove.isolation({ vulnClass: 'bfla' })` ->
+ * `intra_tenant_rbac_bfla` with host role premises, or a `csrf` proof -> the csrf oracle) routes the script-proof
+ * adjudication instead of the blanket cross-tenant `tenancy_canary` default; a vulnClass-less
+ * `ctx.prove.injection(...)` routes to its `compute_expr` oracle. Parser-only AST scan (no typechecker, no regex);
+ * routing only — the kernel still decides every verdict and fails closed without its premises.
  */
 import ts from 'typescript'
 
@@ -14,22 +15,49 @@ const ACCESS_BOUNDARY_METHODS: ReadonlySet<string> = new Set([
   'proveAccessBoundary',
 ])
 
-/** Mode D: the string `vulnClass` a script passes to `<ctx>.prove.<method>({ vulnClass })` (first call wins). */
+/** `expressionFamily` literal of a vulnClass-less `ctx.prove.injection` call -> its `compute_expr` oracle id. */
+const INJECTION_FAMILY_ORACLE: Readonly<Record<string, string>> = Object.freeze({
+  ssti: 'ssti',
+  cmdi: 'cmdi',
+  command_injection: 'cmdi',
+  expression: 'code_eval',
+  code_eval: 'code_eval',
+})
+
+/**
+ * Mode D: the string `vulnClass` a script passes to `<ctx>.prove.<method>({ vulnClass })` (first call wins). A
+ * `<ctx>.prove.injection(...)` call without one is a host-minted compute-expression proof, so it routes to the
+ * `compute_expr` oracle its `expressionFamily` names (`ssti` by default, the host handler's own default family).
+ */
 export function scriptProveVulnClass(script: string): string | undefined {
+  let injectionOracle: string | undefined
   const find = (node: ts.Node): string | undefined => {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const target = node.expression.expression,
         arg = node.arguments[0]
+      const method = node.expression.name.text
       const isProve =
         (ts.isPropertyAccessExpression(target) && target.name.text === 'prove') ||
-        ACCESS_BOUNDARY_METHODS.has(node.expression.name.text)
+        ACCESS_BOUNDARY_METHODS.has(method)
+      const literals = new Map<string, string>()
       for (const p of isProve && arg && ts.isObjectLiteralExpression(arg) ? arg.properties : []) {
         if (!ts.isPropertyAssignment(p) || !ts.isStringLiteralLike(p.initializer)) continue
         const key = ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : ''
-        if (key === 'vulnClass' && p.initializer.text.trim()) return p.initializer.text.trim()
+        if (key && p.initializer.text.trim()) literals.set(key, p.initializer.text.trim())
+      }
+      const declared = literals.get('vulnClass')
+      if (declared) return declared
+      if (isProve && method === 'injection' && injectionOracle === undefined) {
+        const family = (literals.get('expressionFamily') ?? '').toLowerCase()
+        injectionOracle = Object.hasOwn(INJECTION_FAMILY_ORACLE, family)
+          ? INJECTION_FAMILY_ORACLE[family]!
+          : 'ssti'
       }
     }
     return ts.forEachChild(node, find)
   }
-  return find(ts.createSourceFile('verify-script.ts', script, ts.ScriptTarget.Latest, false))
+  return (
+    find(ts.createSourceFile('verify-script.ts', script, ts.ScriptTarget.Latest, false)) ??
+    injectionOracle
+  )
 }

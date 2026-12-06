@@ -398,6 +398,7 @@ export async function runAgentScriptProof(params: AgentScriptProofParams): Promi
   const verdict = await verifyScript({
     candidate: { name: `agent-proof-${params.runId}.ts`, runtime: 'ts', code },
     openAttempt,
+    ...(params.runId ? { runId: params.runId } : {}),
     signal: params.signal,
     fastFailOnAttempt1: true,
     ...(useDoubleReplay ? { doubleReplay: true } : {}),
