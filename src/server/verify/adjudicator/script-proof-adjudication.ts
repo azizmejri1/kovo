@@ -29,6 +29,7 @@ import {
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
 export type ScriptProofAdjudicationTrigger =
   | 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class' | 'rbac_role_premise' | 'non_authz_custody_class'
+  | 'authz_receipt_unbuildable'
 
 /** Confirmation-kernel evaluator behind a Mode-D script class that has no single-hop receipt rule. */
 export type ScriptKernelOracle = 'identity_binding' | 'jwt_oauth_bypass'
@@ -99,6 +100,23 @@ function hostExchangeOrigins(records: ScriptProofTranscriptView['transcriptRecor
   return out
 }
 
+/** Distinct authenticated (persona-attributed) actors in the HMAC-signed transcript; anonymous exchanges carry no actor. */
+function distinctAuthenticatedActors(t: HostSignedTranscript): number {
+  return new Set(HostFactLog.fromTranscript(t).orderedExchanges().map(f => f.actor).filter(Boolean)).size
+}
+
+/**
+ * AuthZ bug class of a `receipt_unbuildable` script (the single-hop receipt only models GET/HEAD access probes, so POST
+ * queries / mutations on GraphQL / RPC endpoints are unbuildable by construction): the hinted single-boundary AuthZ
+ * class, or `'auto'` for an unlabeled script whose signed transcript cites >= 2 distinct authenticated actors.
+ */
+function receiptUnbuildableAuthzClass(t: HostSignedTranscript, hint: string | null | undefined): AdjudicatorBugClass | null {
+  const c = bugClassFromVulnClassHint(hint)
+  if (c) return SINGLE_BOUNDARY_AUTHZ_CLASSES.has(c) ? c : null
+  const h = hint?.trim().toLowerCase() ?? ''
+  return (h === '' || h === 'script') && distinctAuthenticatedActors(t) >= 2 ? 'auto' : null
+}
+
 function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): boolean {
   return Boolean(t) && ((t!.entries?.length ?? 0) > 0 || (t!.oobEvents?.length ?? 0) > 0 || (t!.browserTraces?.length ?? 0) > 0)
 }
@@ -116,6 +134,8 @@ function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): bool
  *     single-hop receipt rejected it. That 1-node envelope never sees the host role premises, so its verdict is
  *     uninformed; the transcript adjudicator re-runs the untouched `intra_tenant_rbac_bfla` kernel WITH them (a denied
  *     probe or a missing `role_restriction_premise` still rejects).
+ *   - `authz_receipt_unbuildable`: a `receipt_unbuildable` script (any rejector, incl. `boundary`) whose class is a
+ *     single-boundary AuthZ class (or unlabeled with >= 2 authenticated actors); RBAC-class hits map to `rbac_role_premise`.
  * Every other rejection (bad claims, multi-hop edge failures, preflight) stays final.
  */
 export function scriptProofAdjudicationTrigger(
@@ -127,6 +147,11 @@ export function scriptProofAdjudicationTrigger(
   if (KERNEL_ORACLE_CLASS_REASONS.has(proof.verdict.reason) && scriptKernelOracleFor(vulnClassHint)) return 'kernel_oracle_class'
   if (proof.verdict.reason === 'claims_missing' && scriptNonAuthzCustodyOracleFor(vulnClassHint)) return 'non_authz_custody_class'
   if (proof.verdict.reason === 'claims_missing') return 'claims_missing'
+  // Any rejector (`boundary` included): the receipt never judged the POST probe, so the transcript kernels must.
+  const unbuildable = proof.verdict.reason === 'receipt_unbuildable' && proof.hostTranscript
+    ? receiptUnbuildableAuthzClass(proof.hostTranscript, vulnClassHint)
+    : null
+  if (unbuildable) return unbuildable === 'authz_rbac' ? 'rbac_role_premise' : 'authz_receipt_unbuildable'
   if (proof.verdict.rejectedBy === 'receipt' && bugClassFromVulnClassHint(vulnClassHint) === 'authz_rbac') return 'rbac_role_premise'
   const comp = proof.compositeReceipt
   if (!comp || comp.verification.failedStage !== 'edge_binding') return null
@@ -316,6 +341,15 @@ const WITNESS_RECOVERABLE_SLOTS: ReadonlySet<MissingFactSlot> = new Set<MissingF
   'attacker_baseline',
 ])
 
+/**
+ * Triggers whose rejection never reached a host-built receipt: claim-less scripts, and AuthZ scripts whose single-hop
+ * receipt was unbuildable (an RBAC `rbac_role_premise` only when the receipt was unbuildable, not when it judged the probe).
+ */
+function witnessFallbackTrigger(proof: ScriptProofTranscriptView, trigger: ScriptProofAdjudicationTrigger): boolean {
+  if (trigger === 'claims_missing' || trigger === 'authz_receipt_unbuildable') return true
+  return trigger === 'rbac_role_premise' && proof.verdict.reason === 'receipt_unbuildable'
+}
+
 /** A claim-less script transcript handed to the AuthZ witness replay: its HMAC-signed host fact log + ordered exchange ids. */
 export interface ScriptWitnessFallback {
   readonly factLog: HostFactLog
@@ -323,9 +357,9 @@ export interface ScriptWitnessFallback {
 }
 
 /**
- * C25 Mode-D fallback: a claim-less (`claims_missing`) script whose transcript adjudication failed SOLELY for a missing
- * seed / control exchange yields its signed host fact log (origins backfilled from the same capture's host records) for
- * the host witness replay instead of a final `claims_missing`. Only authenticated persona exchanges are cited; worker
+ * C25 Mode-D fallback: a claim-less (`claims_missing`) or receipt-unbuildable AuthZ script whose transcript adjudication
+ * failed SOLELY for a missing seed / control exchange yields its signed host fact log (origins backfilled from the same
+ * capture's host records) for the host witness replay instead of a final rejection. Only authenticated persona exchanges are cited; worker
  * claims and prose are never read. `null` = the rejection stays final.
  */
 export function scriptWitnessFallback(
@@ -333,7 +367,7 @@ export function scriptWitnessFallback(
   adj: Pick<ScriptProofAdjudication, 'trigger' | 'confirmed' | 'missingFact'> | null,
   runId: string,
 ): ScriptWitnessFallback | null {
-  if (!adj || adj.confirmed || adj.trigger !== 'claims_missing') return null
+  if (!adj || adj.confirmed || !witnessFallbackTrigger(proof, adj.trigger)) return null
   if (!adj.missingFact || !WITNESS_RECOVERABLE_SLOTS.has(adj.missingFact) || !proof.hostTranscript)
     return null
   const origins = hostExchangeOrigins(proof.transcriptRecords)
