@@ -10,21 +10,18 @@ import {
   createKernel,
   type BoundKernel,
   type HostCanaryMintRecord,
-  type IntraTenantRbacInput,
-  type IntraTenantRbacVerdict,
   type IntraTenantRolePremise,
 } from '../../kernel/index.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import { buildRecordedExchangesFromFactLog } from '../adjudicator/transcript-adjudicator.ts'
 import {
   evaluateV11Claim,
+  liveKernelKisTaps,
   parseJsonSafe,
-  persistV11Kis,
   type V11KisSink,
   type V11OracleClaim,
 } from '../adjudicator/v11-claim-adjudicator.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
-import { captureIntraTenantRbacSnapshot } from '../replay/kernel-input-snapshot.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { protocolOpIdOf, splitOperationSuffix } from '../../protocol/operation-key.ts'
 import { decodeFact } from '../inline/choreograph-primitives.ts'
@@ -129,7 +126,7 @@ export interface SettleKernelVerdictInput {
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
   readonly emit?: (event: SettleKernelEvent) => void
-  /** Fresh diagnostic KIS sink per RBAC kernel evaluation (feeds the C19 review-lead tap); never alters a verdict. */
+  /** Fresh diagnostic KIS sink per tenancy / RBAC kernel evaluation (feeds the C19 review-lead tap); never alters a verdict. */
   readonly kisSink?: () => V11KisSink | undefined
 }
 
@@ -368,14 +365,8 @@ function judgeLiveRound(
     // verify_finding RBAC needs a host-attested premise (policy model / AST sibling attestation): a heuristic role-defining
     // inference would confirm premise-stripped twins whose intended policy the host never observed.
     attestedPremiseOnly: true,
-    ...(input.kisSink && oracle === 'intra_tenant_rbac_bfla'
-      ? {
-          onRbacKernel: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) =>
-            persistV11Kis({ kisSink: input.kisSink!(), personas: input.personas }, oracle, ps =>
-              captureIntraTenantRbacSnapshot(i, v, { opId: v.operationKey, personas: ps }),
-            ),
-        }
-      : {}),
+    // Diagnostic KIS taps: confirmed AND rejected tenancy / RBAC kernel evaluations (never alter a verdict).
+    ...(input.kisSink ? liveKernelKisTaps(input.kisSink, input.personas) : {}),
     ...(round.arms.attacker_probe ? { terminalExchangeId: round.arms.attacker_probe } : {}),
     ...(round.arms.anon_control ? { controlExchangeId: round.arms.anon_control } : {}),
     // Write/delete anchors on the victim read BEFORE the probe (same concrete target as the after-readback).

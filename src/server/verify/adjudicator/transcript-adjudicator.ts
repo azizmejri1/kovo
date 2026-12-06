@@ -35,7 +35,7 @@ import {
 } from '../inline/verify-auto-choreograph.ts'
 import { experimentActorFacts, planForReplayPass, ReplayCreatedObjectBinder } from './experiment-replay-pass.ts'
 import { tenantCustodyKeysForArms, withOptionalTenantCustody, type TenantCustodyLease } from '../inline/tenant-custody-lease.ts'
-import { evaluateV11Claim, hostTenantMembershipsFromFactLog, parseJsonSafe } from './v11-claim-adjudicator.ts'
+import { evaluateV11Claim, hostTenantMembershipsFromFactLog, liveKernelKisTaps, parseJsonSafe } from './v11-claim-adjudicator.ts'
 import type { V11KisSink, V11OracleClaim } from './v11-claim-adjudicator.ts'
 
 export { choreographMissingControls, mergePathAndQuery }
@@ -483,7 +483,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
     }
     const targetOracle: LiveTenancyOracleId = bugClass === 'authz_tenancy' ? 'tenancy_canary' : 'intra_tenant_rbac_bfla'
-    const out = evaluateLiveTenancyOrRbac({
+    const out = evaluateLiveTenancyOrRbac({ ...(input.kisSink ? liveKernelKisTaps(() => input.kisSink, personas) : {}),
       oracle: targetOracle, ...(input.mode ? { mode: input.mode } : {}), recordedExchanges: exchanges, personas,
       ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),

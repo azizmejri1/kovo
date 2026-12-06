@@ -214,7 +214,6 @@
     "src/server/verify/inline/exec-verify.ts::guardConfirmedFindingMutation",
     "src/server/verify/inline/exec-verify.ts::isCweConsistentWithReceiptClass",
     "src/server/verify/inline/exec-verify.ts::runV8AgentScriptProof",
-    "src/server/verify/replay/kernel-input-snapshot.ts::captureTenancyCanarySnapshot",
     "src/server/verify/replay/replay-verifier.ts::assertNotRecipeWiredLegacyCall",
     "src/server/verify/rpc/verify-rpc.ts::createLocalAttemptFactory",
     "src/server/verify/script/verify-support.ts::getRunAsyncPollBudgetUsage",
@@ -742,12 +741,6 @@
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/verify/replay/kernel-input-snapshot.ts::captureTenancyCanarySnapshot",
-      "owner": "c3-p1-kis-counterfactual-kovo-why",
-      "ticket": "C3-P1-KIS-WIRE-V11-CLAIM-ADJUDICATOR",
-      "expires": "2026-12-11"
     },
     {
       "key": "src/server/verify/replay/replay-verifier.ts::assertNotRecipeWiredLegacyCall",

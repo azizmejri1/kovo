@@ -19,12 +19,13 @@ import {
   assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
   type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange, type IntraTenantRbacInput,
   type FlowCanaryFact, type FlowCanaryMint, type IntraTenantRolePremise, type MintedCanaryInput, type RawFactExchangeInput,
+  type IntraTenantRbacVerdict, type TenancyCanaryInput, type TenancyCanaryVerdict,
 } from '../../kernel/index.ts'
 import { decodeProtocolRequest, type ProtocolTransport } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import {
-  captureFlowCanarySnapshot, captureIntraTenantRbacSnapshot, saveKernelInputSnapshot, type KernelInputSnapshotV1, type KisPersona,
-  type KisStoreLike,
+  captureFlowCanarySnapshot, captureIntraTenantRbacSnapshot, captureTenancyCanarySnapshot, saveKernelInputSnapshot,
+  type KernelInputSnapshotV1, type KisPersona, type KisStoreLike,
 } from '../replay/kernel-input-snapshot.ts'
 
 /** K2a field-scope RLS claim: the kernel derives the mint object identity itself (never from the claim). */
@@ -128,6 +129,31 @@ export function persistV11Kis(
     else if (!result.saved) process.emitWarning(`KIS ${oracle} snapshot not persisted: ${result.reason}`, { code: 'KOVO_KIS_PERSIST' })
   } catch (err) {
     process.emitWarning(`KIS onResult callback threw (${err instanceof Error ? err.name : typeof err})`, { code: 'KOVO_KIS_PERSIST' })
+  }
+}
+
+/** Observer callbacks of `evaluateLiveTenancyOrRbac` (structurally identical to its `onRbacKernel` / `onTenancyCanaryEvaluated`). */
+export interface LiveKernelKisTaps {
+  readonly onRbacKernel: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) => void
+  readonly onTenancyCanaryEvaluated: (i: TenancyCanaryInput, v: TenancyCanaryVerdict) => void
+}
+
+/**
+ * The ONE live KIS wiring for host-brokered tenancy / RBAC verification: every kernel evaluation (confirmed AND
+ * rejected) persists a secret-free capsule through `persistV11Kis`. `getSink` is read per evaluation so a lazily
+ * minted run sink (`verify_finding`) is honoured; an absent sink makes both taps inert.
+ */
+export function liveKernelKisTaps(
+  getSink: () => V11KisSink | undefined, personas: V11ClaimContext['personas'],
+): LiveKernelKisTaps {
+  // `opId: null` falls back to the kernel's protocol-aware `operationKey` inside the capture.
+  const tap = (oracle: string, capture: (opId: string | null, ps: readonly KisPersona[]) => KernelInputSnapshotV1): void => {
+    const kisSink = getSink()
+    persistV11Kis({ kisSink, personas }, oracle, ps => capture(kisSink?.opId ?? null, ps))
+  }
+  return {
+    onRbacKernel: (i, v) => tap('intra_tenant_rbac_bfla', (opId, ps) => captureIntraTenantRbacSnapshot(i, v, { opId, personas: ps })),
+    onTenancyCanaryEvaluated: (i, v) => tap('tenancy_canary', (opId, ps) => captureTenancyCanarySnapshot(i, v, { opId, personas: ps })),
   }
 }
 
