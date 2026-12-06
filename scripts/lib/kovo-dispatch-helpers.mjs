@@ -10,16 +10,12 @@
  *      blip worth ONE retry; any `safetyStops > 0` is a genuine stop that keeps the exit-42 escalation ladder.
  *   3. File-size headroom preflight: backticked `src/` / `scripts/` files in a brief that are already
  *      `>= 720` lines get a `## File-Size Headroom Warning` section (the 800-line layer cap).
- *   4. Unconditional PRE_GATE_OXFMT: every oxfmt-drifted changed file is formatted and committed
- *      before the merge gate, even alongside unfixable legacy >140-char line failures.
  */
 
-import { spawnSync as nodeSpawnSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractCitedPaths, indexTrackedFiles, resolveCitedPath } from './dispatch-preflight.mjs'
-import { PRE_GATE_OXFMT_MSG, buildMergeCommand, defaultGit } from './kovo-dispatch-results.mjs'
-import { ensureKovoTmpEnv } from './kovo-tmpdir.mjs'
+import { buildMergeCommand } from './kovo-dispatch-results.mjs'
 
 // ---------------------------------------------------------------------------------------------
 // 1. Integration branch
@@ -356,126 +352,4 @@ export function repoLineCounter(repoRoot, readFile = p => readFileSync(p, 'utf8'
       return null
     }
   }
-}
-
-// ---------------------------------------------------------------------------------------------
-// 4. Unconditional PRE_GATE_OXFMT (merge_bounce_rate)
-// ---------------------------------------------------------------------------------------------
-
-const OXFMT_CHECK_SCRIPT = 'scripts/check-oxfmt-changed.mjs'
-const KERNEL_MANIFEST = 'scripts/kernel-manifest.json'
-
-/**
- * Confirmation-kernel file set of a worktree (R3-05: never auto-format these). Fails CLOSED: returns
- * `null` when the manifest is missing, unparseable, or has no `files` array, so callers refuse to format.
- */
-export function readKernelFiles(wt, read = p => readFileSync(p, 'utf8')) {
-  try {
-    const files = JSON.parse(read(join(wt, KERNEL_MANIFEST)))?.files
-    return Array.isArray(files) ? new Set(files) : null
-  } catch {
-    return null
-  }
-}
-
-/** Diff base for check-oxfmt-changed: explicit `deps.base`, else the job's integration branch, else `main`. */
-export function oxfmtBase(job, base) {
-  return base || job.targetBranch || job.targetMerge?.into || 'main'
-}
-
-/**
- * Drifted (oxfmt-fixable) paths in a check-oxfmt-changed `--json` report: failures without a `line`
- * (canonical-tier format misses), deduped, minus confirmation-kernel files. Legacy line-length
- * failures are counted in `legacy` (oxfmt never reformats legacy files; they need a manual wrap).
- */
-export function planOxfmtFix(report, kernelFiles = new Set()) {
-  const failures = Array.isArray(report?.failures) ? report.failures : []
-  const drifted = new Set()
-  let legacy = 0
-  let kernel = 0
-  for (const f of failures) {
-    if (!f || typeof f.path !== 'string') continue
-    if (f.line) legacy++
-    else if (kernelFiles.has(f.path)) kernel++
-    else drifted.add(f.path)
-  }
-  return { drifted: [...drifted].sort(), legacy, kernel }
-}
-
-/**
- * Zero-LLM pre-gate on a CLEAN implement worktree checked out on `job.branch`: if check-oxfmt-changed
- * (diffed against `oxfmtBase(job, deps.base)`) reports ANY oxfmt drift, run `--write` on ONLY the drifted
- * files (never non-drifted, never kernel files), re-check them, and commit `style: auto-oxfmt before merge
- * gate`. An unreadable kernel manifest fails closed before anything runs. Any failure after the write
- * hard-resets to the starting HEAD and verifies the rollback (`<reason>+rollback-failed` if it did not
- * restore a clean tree at that HEAD). Unfixable legacy line failures are reported as `legacy=<n>` for the
- * merge gate. Never throws and never fails the job. Returns `{ fixed, reason, files, legacy }`.
- */
-export function runPreGateOxfmtAll(job, deps = {}) {
-  const { env = process.env, say = () => {}, spawnSync = nodeSpawnSync, git = defaultGit } = deps
-  const exists = deps.exists ?? existsSync
-  const wt = job.localWorktree
-  let files = []
-  let legacy = 0
-  const done = (fixed, reason) => {
-    const tail = `${fixed ? ` files=${files.length}` : ''}${reason ? ` reason=${reason}` : ''}${legacy ? ` legacy=${legacy}` : ''}`
-    say(`[kovo-dispatch] PRE_GATE_OXFMT job=${job.stream} fixed=${fixed ? 1 : 0}${tail}`)
-    return { fixed, reason, files, legacy }
-  }
-  if (job.mode !== 'implement' || !job.branch || !wt || !exists(wt))
-    return done(false, 'no-worktree')
-  if (git(wt, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout !== job.branch)
-    return done(false, 'not-on-branch')
-  const head = git(wt, ['rev-parse', 'HEAD'])
-  if (head.code !== 0 || !head.stdout) return done(false, 'no-head')
-  if (git(wt, ['diff', '--quiet', 'HEAD']).code !== 0) return done(false, 'dirty')
-  const kernelFiles = deps.kernelFiles ?? readKernelFiles(wt)
-  if (!kernelFiles) return done(false, 'kernel-manifest-unreadable')
-  const base = oxfmtBase(job, deps.base)
-  const check = extra => {
-    const r = spawnSync(process.execPath, [OXFMT_CHECK_SCRIPT, '--base', base, ...extra], {
-      cwd: wt,
-      env: ensureKovoTmpEnv(env),
-      encoding: 'utf8',
-      maxBuffer: 16 << 20,
-    })
-    let json = null
-    try {
-      json = JSON.parse(r.stdout ?? '')
-    } catch {
-      json = null
-    }
-    return { code: r.status ?? 1, json }
-  }
-  const first = check(['--json'])
-  if (first.code === 0) return done(false, 'clean')
-  if (first.code !== 1 || !Array.isArray(first.json?.failures)) return done(false, 'check-error')
-  const plan = planOxfmtFix(first.json, kernelFiles)
-  legacy = plan.legacy
-  if (plan.drifted.length === 0)
-    return done(false, plan.kernel ? 'kernel-only' : 'legacy-lines-only')
-  const only = ['--files', plan.drifted.join(',')]
-  // Single rollback path: hard-reset index + tracked files to the starting HEAD, then verify it held.
-  const restore = reason => {
-    git(wt, ['reset', '-q', '--hard', head.stdout])
-    const back =
-      git(wt, ['rev-parse', 'HEAD']).stdout === head.stdout &&
-      git(wt, ['diff', '--quiet', 'HEAD']).code === 0
-    return done(false, back ? reason : `${reason}+rollback-failed`)
-  }
-  check([...only, '--write'])
-  const diff = git(wt, ['diff', '--name-only'])
-  if (diff.code !== 0) return restore('diff-failed')
-  const changed = diff.stdout.split('\n').filter(Boolean)
-  if (changed.length === 0) return done(false, 'write-noop')
-  if (changed.some(p => !plan.drifted.includes(p))) return restore('touched-non-drifted')
-  if (check(only).code !== 0) return restore('still-failing')
-  const ident = git(wt, ['config', 'user.email']).stdout
-    ? []
-    : ['-c', 'user.name=kovo-dispatch', '-c', 'user.email=kovo-dispatch@localhost']
-  if (git(wt, ['add', '--', ...changed]).code !== 0) return restore('add-failed')
-  if (git(wt, [...ident, 'commit', '--no-verify', '-q', '-m', PRE_GATE_OXFMT_MSG]).code !== 0)
-    return restore('commit-failed')
-  files = changed
-  return done(true, null)
 }

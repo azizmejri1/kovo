@@ -20,7 +20,7 @@ const {
 const { KERNEL_REVIEW_FAILED, KERNEL_REVIEW_MODEL, buildKernelReviewPrompt, kernelFilesTouched } =
   kernelReview
 const { parseKernelManifest, runKernelReviewChain } = kernelReview
-const { PRE_GATE_OXFMT_MSG, runJobDone, runPreGateOxfmt } = results
+const { PRE_GATE_OXFMT_MSG, runJobDone, runPreGateOxfmtAll } = results
 const { parseDispatchArgs, runKovoDispatch } = dispatch
 
 const TRACKED = [
@@ -205,7 +205,8 @@ describe('pre-gate oxfmt', () => {
       if (args[0] === 'rev-parse') return { code: 0, stdout: 'agents/s1', stderr: '' }
       if (args.join(' ') === 'diff --quiet HEAD')
         return { code: dirty ? 1 : 0, stdout: '', stderr: '' }
-      if (args.join(' ') === 'diff --quiet') return { code: 1, stdout: '', stderr: '' }
+      if (args.join(' ') === 'diff --name-only')
+        return { code: 0, stdout: 'scripts/x.mjs', stderr: '' }
       if (args[0] === 'config') return { code: 0, stdout: 'x@y', stderr: '' }
       return { code: 0, stdout: '', stderr: '' }
     }
@@ -216,10 +217,11 @@ describe('pre-gate oxfmt', () => {
       return { status: 0, stdout: '' }
     }
     const lines: string[] = []
-    const r = runPreGateOxfmt(job, {
+    const r = runPreGateOxfmtAll(job, {
       git,
       spawnSync,
       exists: () => true,
+      kernelFiles: new Set<string>(),
       say: (l: string) => lines.push(l),
     })
     return { r, gitCalls, lines, checks: () => checks }
@@ -234,7 +236,7 @@ describe('pre-gate oxfmt', () => {
 
   test('legacy line-length failures and dirty trees are left untouched', () => {
     const legacy = harness([{ path: 'scripts/x.mjs', line: 3, length: 200 }])
-    assert.deepEqual([legacy.r.fixed, legacy.r.reason], [false, 'not-format-only'])
+    assert.deepEqual([legacy.r.fixed, legacy.r.reason], [false, 'legacy-lines-only'])
     assert.ok(!legacy.gitCalls.some(c => c.startsWith('commit')))
     const dirty = harness([{ path: 'scripts/x.mjs' }], { dirty: true })
     assert.deepEqual([dirty.r.fixed, dirty.r.reason, dirty.checks()], [false, 'dirty', 0])

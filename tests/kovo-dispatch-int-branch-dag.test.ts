@@ -24,11 +24,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'kovo-dispatch.mjs')
 const HELPERS = join(REPO_ROOT, 'scripts', 'lib', 'kovo-dispatch-helpers.mjs')
+const RESULTS = join(REPO_ROOT, 'scripts', 'lib', 'kovo-dispatch-results.mjs')
 const RUN_BATCH = join(REPO_ROOT, 'scripts', 'run-batch.mjs')
 
 type Fn = (...args: any[]) => any
 const mod = (await import(pathToFileURL(SCRIPT).href)) as Record<string, Fn>
 const h = (await import(pathToFileURL(HELPERS).href)) as Record<string, any>
+const res = (await import(pathToFileURL(RESULTS).href)) as Record<string, any>
 const rb = (await import(pathToFileURL(RUN_BATCH).href)) as { runBatch: Fn }
 
 const tmpRoots: string[] = []
@@ -702,7 +704,7 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
     const { wt, job } = fmtBranch()
     const seen: string[][] = []
     const said: string[] = []
-    const r = h.runPreGateOxfmtAll(job, {
+    const r = res.runPreGateOxfmtAll(job, {
       spawnSync: fakeCheck(wt, seen),
       kernelFiles: new Set([KERNEL]),
       say: (l: string) => said.push(l),
@@ -727,14 +729,14 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
   })
 
   it('legacy-only failures are left for the gate; a write touching non-drifted files is rolled back', () => {
-    const plan = h.planOxfmtFix(
+    const plan = res.planOxfmtFix(
       { failures: [{ path: 'scripts/legacy.mjs', line: 2 }, { path: KERNEL }] },
       new Set([KERNEL]),
     )
     assert.deepEqual(plan, { drifted: [], legacy: 1, kernel: 1 })
     const { wt, job } = fmtBranch()
     const head = git(wt, 'rev-parse', 'HEAD')
-    const r = h.runPreGateOxfmtAll(job, {
+    const r = res.runPreGateOxfmtAll(job, {
       spawnSync: fakeCheck(wt, [], { writeExtra: 'scripts/b.mjs' }),
       kernelFiles: new Set([KERNEL]),
     })
@@ -744,16 +746,16 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
   })
 
   it('fails closed on a missing or corrupt kernel manifest without formatting any file', () => {
-    assert.equal(h.readKernelFiles('/nonexistent-kovo-wt'), null)
+    assert.equal(res.readKernelFiles('/nonexistent-kovo-wt'), null)
     assert.equal(
-      h.readKernelFiles('/x', () => '{not json'),
+      res.readKernelFiles('/x', () => '{not json'),
       null,
     )
     assert.equal(
-      h.readKernelFiles('/x', () => '{"files":"nope"}'),
+      res.readKernelFiles('/x', () => '{"files":"nope"}'),
       null,
     )
-    assert.deepEqual([...h.readKernelFiles('/x', () => '{"files":["a.ts"]}')], ['a.ts'])
+    assert.deepEqual([...res.readKernelFiles('/x', () => '{"files":["a.ts"]}')], ['a.ts'])
     for (const manifest of [null, '{not json']) {
       const { wt, job } = fmtBranch()
       const manifestPath = join(wt, 'scripts', 'kernel-manifest.json')
@@ -764,7 +766,7 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
       }
       const head = git(wt, 'rev-parse', 'HEAD')
       const seen: string[][] = []
-      const r = h.runPreGateOxfmtAll(job, { spawnSync: fakeCheck(wt, seen) })
+      const r = res.runPreGateOxfmtAll(job, { spawnSync: fakeCheck(wt, seen) })
       assert.deepEqual([r.fixed, r.reason, r.files], [false, 'kernel-manifest-unreadable', []])
       assert.equal(seen.length, 0, 'check-oxfmt-changed never spawned')
       assert.equal(git(wt, 'rev-parse', 'HEAD'), head)
@@ -780,7 +782,7 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
     ] as const) {
       const { wt, job } = fmtBranch()
       const seen: string[][] = []
-      const r = h.runPreGateOxfmtAll(
+      const r = res.runPreGateOxfmtAll(
         { ...job, ...extra },
         { spawnSync: fakeCheck(wt, seen), kernelFiles: new Set([KERNEL]) },
       )
@@ -790,5 +792,31 @@ describe('unconditional PRE_GATE_OXFMT (merge_bounce_rate: no not-format-only ba
       assert.equal(git(wt, 'log', '-1', '--format=%s'), MSG)
       assert.equal(readFileSync(join(wt, KERNEL), 'utf8'), 'k=1\n')
     }
+  })
+
+  it('is the ONE PRE_GATE_OXFMT path: no legacy export, and runJobDone defaults to it', async () => {
+    assert.equal(typeof res.runPreGateOxfmtAll, 'function')
+    assert.equal('runPreGateOxfmt' in res, false, 'legacy not-format-only implementation is gone')
+    assert.equal('runPreGateOxfmtAll' in h, false, 'no second copy in kovo-dispatch-helpers')
+    assert.equal('runPreGateOxfmt' in mod, false)
+    const { wt, job } = fmtBranch()
+    writeFileSync(join(wt, 'scripts', 'kernel-manifest.json'), JSON.stringify({ files: [KERNEL] }))
+    git(wt, 'add', '-A')
+    git(wt, 'commit', '-q', '-m', 'chore: kernel manifest')
+    const dir = tmp()
+    const ctxFile = join(dir, 'ctx.json')
+    const jobs = { fmt: { ...job, autoMerge: true, deferMerge: true } }
+    writeFileSync(ctxFile, JSON.stringify({ repoRoot: wt, resultsDir: dir, jobs }))
+    const said: string[] = []
+    await res.runJobDone(['--ctx', ctxFile], {
+      env: { JOB_NAME: 'fmt', JOB_EXIT: '0' },
+      stderr: { write: (l: string) => said.push(l) },
+      spawnSync: fakeCheck(wt, []),
+    })
+    const text = said.join('')
+    assert.match(text, /PRE_GATE_OXFMT job=fmt fixed=1 files=1 legacy=1/)
+    assert.doesNotMatch(text, /not-format-only/)
+    assert.equal(git(wt, 'log', '-1', '--format=%s'), MSG)
+    assert.equal(readFileSync(join(wt, KERNEL), 'utf8'), 'k=1\n')
   })
 })
