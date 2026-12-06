@@ -76,6 +76,7 @@ import {
   type UnverifiedAnomalyGuard,
 } from './swarm-unverified-guard.ts'
 import { splitTextOnlyTurn, SWARM_IDLE_TURN_NUDGE } from './swarm-text-only-turn.ts'
+import { createVerifyNonProgressTracker } from './swarm-verify-non-progress.ts'
 
 export type SwarmWorkerRole = 'scout' | 'hunter' | 'sibling_sweep'
 
@@ -354,6 +355,8 @@ interface LoopState {
   completed: boolean
   /** Verify-before-complete guard: rejects the first `complete()` that leaves an observed anomaly unverified. */
   readonly guard: UnverifiedAnomalyGuard
+  /** Per-unit `verify_finding` non-progress budget (pivot directive, then exhausted pairs answered unexecuted). */
+  readonly nonProgress: ReturnType<typeof createVerifyNonProgressTracker>
   /** `SwarmContextBudget.toolResultBytes`: the host-served `repo_search` result budget. */
   readonly toolResultBytes: number
 }
@@ -435,7 +438,7 @@ function handleHostTool(
       return ok({ completed: true })
     }
     default:
-      return null
+      return state.nonProgress.precheck(action)
   }
 }
 
@@ -455,15 +458,17 @@ async function executeAction(
     if (host.isRunStop?.(err)) throw err
     return fail('TOOL_FAILED', swarmErrorText(err))
   }
-  state.guard.observe(action, typeof outcome === 'string' ? outcome : outcome.result)
-  if (typeof outcome === 'string') return outcome
+  const raw = typeof outcome === 'string' ? outcome : outcome.result
+  state.guard.observe(action, raw)
+  const result = state.nonProgress.observe(action, raw)
+  if (typeof outcome === 'string') return result
   for (const id of outcome.attestedTenantIds ?? []) host.blackboard.attestTenant(id)
   for (const o of outcome.observations ?? []) host.blackboard.ingestObservation(o)
   if (outcome.confirmedFinding) {
     const finding = { ...outcome.confirmedFinding, workerId: spec.workerId }
     if (host.blackboard.recordConfirmedFinding(finding)) state.confirmed += 1
   }
-  return outcome.result
+  return result
 }
 
 export interface RunSwarmWorkerOptions {
@@ -516,6 +521,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     confirmed: 0,
     completed: false,
     guard: createUnverifiedAnomalyGuard(host.knowledge.surface.rolePremises, host.personas),
+    nonProgress: createVerifyNonProgressTracker(seam),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
