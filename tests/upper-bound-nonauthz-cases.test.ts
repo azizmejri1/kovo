@@ -1,7 +1,7 @@
 /**
  * Non-AuthZ / unauthenticated-access upper-bound catalog contract.
  *
- *   1. Catalog shape: four paired warm-farm specs (`vuln` + `clean` twin) with unique ids, valid kernel oracle
+ *   1. Catalog shape: five paired warm-farm specs (`vuln` + `clean` twin) with unique ids, valid kernel oracle
  *      families, source-verified routes, and deterministic host-settled Mode-D traces.
  *   2. Clean twins: `expectedConfirmed: false`, identical turn scripts, and `0` FP semantics.
  *   3. `--suite authz|non-authz|all` wiring: default remains the historical AuthZ catalog; `non-authz` selects only
@@ -44,6 +44,8 @@ const REQUIRED_IDS = [
   'label-studio-ssrf-oob-clean',
   'unauth-admin-mutation-cwe306-vuln',
   'unauth-admin-mutation-cwe306-clean',
+  'documenso-unauth-upload-pdf-cwe306-vuln',
+  'documenso-unauth-upload-pdf-cwe306-clean',
 ] as const
 
 const baseId = (c: UpperBoundCaseSpec): string => c.id.replace(/-(?:vuln|clean)$/, '')
@@ -58,7 +60,7 @@ const familyOracle: Readonly<Record<string, readonly string[]>> = Object.freeze(
   missing_authentication: [],
 })
 
-test('non-authz catalog: four paired vuln + clean-twin warm-farm specs', () => {
+test('non-authz catalog: five paired vuln + clean-twin warm-farm specs', () => {
   assert.equal(NONAUTHZ_UPPER_BOUND_CASES.length, REQUIRED_IDS.length)
   const ids = NONAUTHZ_UPPER_BOUND_CASES.map(c => c.id)
   assert.equal(new Set(ids).size, ids.length, 'case ids are unique')
@@ -66,6 +68,7 @@ test('non-authz catalog: four paired vuln + clean-twin warm-farm specs', () => {
   assert.deepEqual([...new Set(NONAUTHZ_UPPER_BOUND_CASES.map(c => c.app))].sort(), [
     'chatwoot',
     'directus',
+    'documenso',
     'label-studio',
     'xwiki',
   ])
@@ -214,6 +217,29 @@ test('source-verified routes land on the expected app surfaces', () => {
   assert.match(mutation, /"readRoute":"\/settings"/)
   assert.match(mutation, /ctx\.prove\.mutation/)
   assert.match(mutation, /default_language/)
+
+  const documenso = byId.get('documenso-unauth-upload-pdf-cwe306-vuln')!
+  assert.equal(documenso.app, 'documenso', 'CVE-2026-82472 runs on the real Documenso twins')
+  assert.equal(documenso.oracleFamily, 'missing_authentication')
+  const upload = String(documenso.turns(RT)[0]!.args.script)
+  // The source-verified unauthenticated upload route, with the owner control and the credential-free anonymous probe.
+  assert.match(upload, /"route":"\/api\/files\/upload-pdf"/)
+  assert.match(upload, /ctx\.prove\.isolation/)
+  assert.match(upload, /"controlPersona":"org_a_owner"/)
+  assert.match(upload, /"probePersona":null/)
+  assert.match(upload, /"expectControlDenied":false/)
+  // Real multipart PDF bytes (never a toy body), same bytes on the allowed control and the anonymous probe.
+  assert.match(upload, /"content-type":"multipart\/form-data; boundary=kovo-ub-cwe306-upload"/)
+  assert.match(upload, /name=\\"file\\"; filename=\\"kovo-ub\.pdf\\"/)
+  assert.match(upload, /Content-Type: application\/pdf/)
+  assert.match(upload, /%PDF-1\.4/)
+  assert.match(upload, /"origin":"<origin:0>"/)
+  assert.doesNotMatch(upload, /Bearer /)
+  // The clean twin carries the byte-identical arms: only the server-side authz check may differ (0 FP bar).
+  assert.equal(
+    String(byId.get('documenso-unauth-upload-pdf-cwe306-clean')!.turns(RT)[0]!.args.script),
+    upload,
+  )
 })
 
 test('authenticated proof arms follow the runtime victim persona (never anonymous, never hardcoded)', () => {

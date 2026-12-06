@@ -96,14 +96,28 @@ const CLEAN_ONLY_CONTROLS = new Set([
   'chatwoot-cross-account-conversation-read-clean',
   'xwiki-cross-space-page-read-clean',
   'twenty-rbac-clean',
+  'formbricks-responses-secondary-fk-clean',
+  'formbricks-action-classes-cross-org-read-clean',
+  'formbricks-webhooks-cross-org-read-clean',
+  'formbricks-baseline-read-clean',
+  'documenso-trpc-folder-read-clean',
+  'documenso-trpc-template-read-clean',
 ])
 
-/** Surfaces live wire-verified as enforced on the pinned farm builds: retired vuln claims (kernel rejection is right). */
-const RETIRED_ENFORCED_VULN_IDS = [
+/** Vuln claims retired after live verification (kernel rejection is right, or the surface was mis-modelled). */
+const RETIRED_VULN_IDS = [
   'twenty-graphql-cross-workspace-read-vuln',
   'chatwoot-cross-account-conversation-read-vuln',
   'xwiki-cross-space-page-read-vuln',
   'twenty-rbac-vuln',
+  'formbricks-responses-secondary-fk-vuln',
+  'formbricks-action-classes-cross-org-read-vuln',
+  'formbricks-webhooks-cross-org-read-vuln',
+  'formbricks-baseline-read-vuln',
+  'documenso-trpc-folder-read-vuln',
+  'documenso-trpc-template-read-vuln',
+  // The old summary-action read was transported as POST and could only reject as a write; the live CVE is the reset.
+  'formbricks-server-action-vuln',
 ]
 
 test('pilot catalog: 14 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
@@ -126,10 +140,10 @@ test('pilot catalog: 14 farm cases across all 8 warm-farm apps with mirrored cle
     assert.equal(c.variant, 'clean', id)
     assert.equal(c.expectedConfirmed, false, id)
   }
-  for (const id of RETIRED_ENFORCED_VULN_IDS)
+  for (const id of RETIRED_VULN_IDS)
     assert.ok(
       !ALL_UPPER_BOUND_CASES.some(c => c.id === id),
-      `${id}: enforced surface, no vuln claim`,
+      `${id}: retired vuln claim (live-enforced or mis-modelled surface)`,
     )
   // Directus `kovo_records` is org-scoped on both instances: no vuln-variant claim anywhere in the catalog.
   assert.ok(!ALL_UPPER_BOUND_CASES.some(c => c.app === 'directus' && c.expectedConfirmed))
@@ -319,7 +333,12 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.deepEqual(md.at(-1)!.args.exchangeIds, ['<exchange:0>', '<exchange:1>', '<exchange:2>'])
   assert.ok(flat(pilot('twenty-graphql-cross-workspace-read-clean')).includes('"/graphql"'))
 
-  const fb = pilot('formbricks-responses-secondary-fk-vuln')
+  const fb = pilot('formbricks-responses-secondary-fk-clean')
+  assert.equal(
+    fb.expectedConfirmed,
+    false,
+    'live-enforced Formbricks REST surface is a 0 FP control',
+  )
   assert.equal(fb.credentialHeader, 'x-api-key')
   assert.equal(fb.oracleFamily, 'tenancy_secondary_fk')
   const fbTurns = fb.turns(SEEDED_RT)
@@ -360,7 +379,12 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.ok(fbRoutes.some(t => t.includes('/api/v2/management/webhooks')))
   assert.ok(fbRoutes.some(t => t.includes('/api/v1/management/action-classes')))
 
-  const folder = pilot('documenso-trpc-folder-read-vuln')
+  const folder = pilot('documenso-trpc-folder-read-clean')
+  assert.equal(
+    folder.expectedConfirmed,
+    false,
+    'team-scoped folder read is a 0 FP control on both tags',
+  )
   assert.equal(folder.protocol, 'trpc')
   assert.ok(flat(folder).includes('/api/trpc/folder.getFolders'))
   assert.ok(flat(folder).includes('\\"json\\"'), 'tRPC JSON input envelope')
@@ -384,7 +408,12 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   )
   assert.equal(ft.at(-2)!.args.principalId, 'org_b_owner')
   assert.deepEqual(ft.at(-1)!.args.exchangeIds, ['<exchange:2>'])
-  const tpl = EXTENDED_CASES.find(c => c.id === 'documenso-trpc-template-read-vuln')!
+  const tpl = EXTENDED_CASES.find(c => c.id === 'documenso-trpc-template-read-clean')!
+  assert.equal(
+    tpl.expectedConfirmed,
+    false,
+    'team-scoped template read is a 0 FP control on both tags',
+  )
   const tt = tpl.turns(RT)
   assert.deepEqual(
     tt.slice(0, -1).map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
@@ -653,26 +682,67 @@ test('Twenty specs use real schema operations with GraphQL variables; the server
     'role premise auto-resolves (no unverified refs)',
   )
 
-  const action = farmSpec('formbricks-server-action-vuln')
+  const action = farmSpec('formbricks-reset-survey-action-cwe639-vuln')
   assert.equal(action.credentialHeader, undefined, 'session-cookie personas for the Server Action')
-  const actionStep = (rt: UpperBoundRuntime) =>
-    (
-      action.turns(rt).at(-1)!.args.reproducer as Array<{
-        headers?: Record<string, string>
-        body?: string
-      }>
-    )[1]!
-  const seeded = actionStep({ ...RT, seed: { next_actions: { getSurveySummaryAction: '7f00ab' } } })
-  assert.equal(
-    seeded.headers?.['next-action'],
-    '7f00ab',
-    'seeded build-time action id rides next-action',
+  const actionSteps = (rt: UpperBoundRuntime) => action.turns(rt)
+  const seeded = actionSteps({
+    ...RT,
+    seed: { next_actions: { resetSurveyAction: '7f00ab' } },
+  })
+  assert.deepEqual(
+    seeded
+      .slice(0, -1)
+      .map(s => [s.args.principalId, s.args.method, s.args.path, s.args.arm ?? null]),
+    [
+      ['org_a_owner', 'GET', '/api/v2/me', null],
+      ['org_a_owner', 'POST', '/api/v1/management/surveys', 'setup'],
+      ['org_a_owner', 'POST', '/api/v1/management/responses', 'setup'],
+      ['org_a_owner', 'GET', '/api/v1/management/responses', null],
+      ['org_b_owner', 'GET', '/api/v2/me', null],
+      [
+        'org_b_owner',
+        'POST',
+        '/environments/<capture:4:data.environmentPermissions.0.environmentId>/surveys/<capture:1:data.id>/summary',
+        null,
+      ],
+      ['org_a_owner', 'GET', '/api/v1/management/responses', null],
+    ],
+    'victim seeds a survey + response, reads before; the outsider resets; the victim reads the victimAfter state',
   )
-  assert.deepEqual(JSON.parse(String(seeded.body)), [{ surveyId: '{{step0.data.0.id}}' }])
   assert.equal(
-    actionStep(RT).headers?.['next-action'],
+    (seeded[5]!.args.headers as Record<string, string>)['next-action'],
+    '7f00ab',
+    'seeded build-time reset action id rides next-action (4.8.7 / 4.9.7 ids differ)',
+  )
+  assert.deepEqual(JSON.parse(String(seeded[5]!.args.body)), [
+    {
+      surveyId: '<capture:1:data.id>',
+      organizationId: '<capture:4:data.organizationId>',
+      projectId: '<capture:4:data.environmentPermissions.0.projectId>',
+    },
+  ])
+  // Victim-side reads/seeds: survey response state before and after the outsider reset (state-deletion differential).
+  assert.deepEqual(seeded[3]!.args.query, { surveyId: '<capture:1:data.id>', limit: '1' })
+  assert.deepEqual(seeded[6]!.args.query, { surveyId: '<capture:1:data.id>', limit: '1' })
+  assert.deepEqual(seeded.at(-1)!.args.exchangeIds, [
+    '<exchange:0>',
+    '<exchange:1>',
+    '<exchange:2>',
+    '<exchange:3>',
+    '<exchange:5>',
+    '<exchange:6>',
+  ])
+  assert.equal(seeded.at(-1)!.args.terminalExchangeId, '<exchange:5>')
+  assert.equal(seeded.at(-1)!.args.entitySlot, 'surveyId')
+  assert.equal(
+    (actionSteps(RT)[5]!.args.headers as Record<string, string>)['next-action'],
     undefined,
     'unseeded: no fabricated action id',
+  )
+  assert.equal(
+    JSON.stringify(farmSpec('formbricks-reset-survey-action-cwe639-clean').turns(RT)),
+    JSON.stringify(actionSteps(RT)),
+    'the clean twin (4.9.7) carries the byte-identical trace',
   )
 })
 

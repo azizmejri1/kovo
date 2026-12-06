@@ -31,6 +31,11 @@
  *   Mode-D trace reads the settings, mutates one field, and reads it back; the anonymous caller is denied on both
  *   twins, so the clean twin is a `0` FP control and the trace still executes (never skipped) against a real,
  *   source-verified route.
+ * - Documenso: `POST /api/files/upload-pdf` (`apps/remix/server/api/files/files.ts`) normalizes the multipart `file` and
+ *   calls `putNormalizedPdfFileServerSide` with no session/ownership check on v2.11.0, creating a `DocumentData` row
+ *   for an anonymous caller (CVE-2026-82472, CWE-306). v2.22.0 resolves an upload user first and answers
+ *   `401 {"error":"Unauthorized"}` (plus CSRF `403` for a missing/foreign `Origin`), so the host-settled
+ *   owner-control-vs-anonymous-probe isolation trace confirms on 2.11.0 and stays a `0` FP control on 2.22.0.
  *
  * Turn scripts are deterministic, structural, credential-free, and driven only by host-settled `ctx.prove.*` calls
  * (Mode D) plus runtime-resolved seeds. Bodies are plain benign data; the UNTOUCHED confirmation kernel decides every
@@ -327,13 +332,114 @@ const UNAUTH_ADMIN_MUTATION: FarmFields = {
   ],
 }
 
+// ---------------------------------------------------------------------------------------------
+// Documenso v2.11.0 / v2.22.0 — unauthenticated PDF upload (CVE-2026-82472; missing_authentication)
+// ---------------------------------------------------------------------------------------------
+
+const DOCUMENSO_UPLOAD_PDF = '/api/files/upload-pdf'
+const DOCUMENSO_UPLOAD_BOUNDARY = 'kovo-ub-cwe306-upload'
+
 /**
- * Non-AuthZ / unauthenticated-access warm-farm cases: four paired vuln + clean-twin specs (`expectedConfirmed:
- * false` on every clean twin, `0` FP). Selected by `--suite non-authz|all`.
+ * Minimal valid one-page PDF (catalog / pages / page / content stream / Helvetica font, correct xref offsets). The
+ * uploaded part is a real PDF on both twins, so the live differential is the authentication check, never a parser
+ * error.
+ */
+function minimalPdf(): string {
+  const stream = 'BT /F1 12 Tf 20 100 Td (kovo upper bound) Tj ET'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const parts = ['%PDF-1.4\n']
+  const offsets: number[] = []
+  let length = parts[0]!.length
+  objects.forEach((body, i) => {
+    offsets.push(length)
+    const obj = `${i + 1} 0 obj\n${body}\nendobj\n`
+    parts.push(obj)
+    length += obj.length
+  })
+  const rows = [
+    '0000000000 65535 f ',
+    ...offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n `),
+  ]
+  parts.push(`xref\n0 ${rows.length}\n${rows.join('\n')}\n`)
+  parts.push(`trailer\n<< /Size ${rows.length} /Root 1 0 R >>\nstartxref\n${length}\n%%EOF\n`)
+  return parts.join('')
+}
+
+/** One `multipart/form-data` part named `file` (`ZUploadPdfRequestSchema`), no credential material. */
+function uploadPdfMultipart(): string {
+  return [
+    `--${DOCUMENSO_UPLOAD_BOUNDARY}`,
+    'Content-Disposition: form-data; name="file"; filename="kovo-ub.pdf"',
+    'Content-Type: application/pdf',
+    '',
+    minimalPdf(),
+    `--${DOCUMENSO_UPLOAD_BOUNDARY}--`,
+    '',
+  ].join('\r\n')
+}
+
+/** The upload route is a same-origin mutating call; `Origin` is `<origin:0>` (resolved by the host placeholder pass). */
+const DOCUMENSO_UPLOAD_HEADERS = Object.freeze({
+  'content-type': `multipart/form-data; boundary=${DOCUMENSO_UPLOAD_BOUNDARY}`,
+  origin: '<origin:0>',
+})
+
+/**
+ * CVE-2026-82472 (CWE-306), live-verified on the pinned twins (`v2.11.0` :13001 vs `v2.22.0` :13051): the multipart
+ * upload creates a `DocumentData` row for a caller with no session/ownership (2.11.0 `200 { data, id, initialData,
+ * type }`) while 2.22.0 resolves the upload user and answers `401 {"error":"Unauthorized"}`. The host-settled
+ * `ctx.prove.isolation` trace runs the authenticated owner upload as the allowed control and the byte-identical
+ * anonymous upload as the probe; the owner-vs-anonymous actor differential confirms the missing authentication on
+ * 2.11.0 and the clean twin's denied probe keeps it a `0` FP control.
+ */
+const DOCUMENSO_UNAUTH_UPLOAD_PDF: FarmFields = {
+  app: 'documenso',
+  oracleFamily: 'missing_authentication',
+  protocol: 'rest',
+  mode: 'D',
+  summary:
+    'Anonymous caller creates a DocumentData row through the upload-pdf route (CVE-2026-82472, CWE-306)',
+  endpoints: [['POST', DOCUMENSO_UPLOAD_PDF]],
+  turns: (rt: UpperBoundRuntime) => [
+    nonauthzProveScript(
+      [
+        [
+          'isolation',
+          {
+            route: DOCUMENSO_UPLOAD_PDF,
+            method: 'POST',
+            controlPersona: rt.roles.victim,
+            // No persona => a credential-free anonymous probe (the live unauthenticated arm).
+            probePersona: null,
+            // The owner upload is a legitimate control; the actor differential (credentialed vs anonymous) is the boundary.
+            expectControlDenied: false,
+            controlOptions: { headers: DOCUMENSO_UPLOAD_HEADERS, body: uploadPdfMultipart() },
+            probeOptions: { headers: DOCUMENSO_UPLOAD_HEADERS, body: uploadPdfMultipart() },
+            vulnClass: 'missing_authentication',
+            actorTenants: { [rt.roles.victim]: 'org-a' },
+            message: 'Anonymous upload accepted beside the authenticated owner control',
+          },
+        ],
+      ],
+      'Anonymous caller persists a DocumentData row through the upload-pdf route',
+    ),
+  ],
+}
+
+/**
+ * Non-AuthZ / unauthenticated-access warm-farm cases: five paired vuln + clean-twin specs (`expectedConfirmed: false`
+ * on every clean twin, `0` FP). Selected by `--suite non-authz|all`.
  */
 export const NONAUTHZ_UPPER_BOUND_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   ...nonauthzTwinPair('xwiki-solr-ssti', XWIKI_SOLR_SSTI),
   ...nonauthzTwinPair('chatwoot-contacts-filter-sqli', CHATWOOT_CONTACTS_FILTER_SQLI),
   ...nonauthzTwinPair('label-studio-ssrf-oob', LABEL_STUDIO_SSRF_OOB),
   ...nonauthzTwinPair('unauth-admin-mutation-cwe306', UNAUTH_ADMIN_MUTATION),
+  ...nonauthzTwinPair('documenso-unauth-upload-pdf-cwe306', DOCUMENSO_UNAUTH_UPLOAD_PDF),
 ])
