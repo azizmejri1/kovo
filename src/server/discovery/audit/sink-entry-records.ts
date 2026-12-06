@@ -12,6 +12,7 @@
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import * as cg from './sink-callgraph-binder.ts'
+import { dottedModuleSegment } from './dotted-module-path.ts'
 import { handlerBody } from './sink-polyglot-families.ts'
 
 /** SDL root fields with no IR record bind to a same-named resolver member (AST, see {@link cg.resolverMemberLine}). */
@@ -271,7 +272,8 @@ const goOpen = (l: string): number => {
 
 /**
  * Python / Go route-table record -> the record(s) bound to its handler body. Records that already carry a handler,
- * other languages, inline Go closures (the declaration line opens the body) and unresolvable references pass through.
+ * other languages, inline Go closures (the declaration line opens the body) and unresolvable references pass through;
+ * a dotted module pseudo-path (`/pkg.mod.fn`) yields no record.
  */
 export function expandPolyglotRecord(
   rec: RouteGuardIRRecord,
@@ -279,6 +281,8 @@ export function expandPolyglotRecord(
 ): RouteGuardIRRecord[] {
   const go = rec.sourceFile.endsWith('.go')
   if (rec.handler || (!go && !rec.sourceFile.endsWith('.py'))) return [rec]
+  // `@mock.patch('pkg.mod.fn')` lexed as a route verb: import grammar, never a mounted path (no entrypoint).
+  if (dottedModuleSegment(rec.pathTemplate)) return []
   const text = files.get(rec.sourceFile) ?? ''
   const args = declArgs(text, rec.line, go ? goOpen : pyOpen)
   if (go) {

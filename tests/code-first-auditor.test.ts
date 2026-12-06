@@ -597,6 +597,31 @@ describe('Code Auditor entrypoint index + two-track blueprints', () => {
     )
   })
 
+  it('refuses a dotted module pseudo-path endpoint with a trace-back hint and enqueues the real route', async () => {
+    const ssrf = (endpoint: string) => ({
+      tool: 'emit_blueprint',
+      vulnClass: 'ssrf',
+      method: 'POST',
+      endpoint,
+      sinkFile: 'data_import/uploader.py',
+      sinkLine: 7,
+    })
+    const { summary, results, events } = await runAuditor(whiteBoxKnowledge, async req =>
+      req.turn === 1
+        ? {
+            actions: [
+              ssrf('/data_import.uploader.validate_upload_url'),
+              ssrf('/api/projects/:pk/import'),
+            ],
+          }
+        : { actions: [{ tool: 'complete', reason: 'done' }] },
+    )
+    assert.equal(summary.blueprintsEmitted, 1, 'only the real route is enqueued')
+    const refused = results.find(r => r.includes('PSEUDO_MODULE_ENDPOINT'))
+    assert.ok(refused && refused.includes('urls.py'), 'the refusal names where to find the route')
+    assert.ok(events.some(e => e.kind === 'swarm.code_auditor.pseudo_endpoint_refused'))
+  })
+
   it('omits the entrypoint index cleanly when the surface is empty', async () => {
     const { requests, summary } = await runAuditor(base, async () => ({
       actions: [{ tool: 'complete', reason: 'done' }],

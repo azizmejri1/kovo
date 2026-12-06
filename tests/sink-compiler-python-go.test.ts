@@ -496,3 +496,192 @@ describe('sink compiler: Go route registrations bind to their handler functions'
     assert.deepEqual(put?.guardChain, ['reqSignedIn', 'reqOrgAdmin', 'routing.Wrap'])
   })
 })
+
+describe('sink compiler: Django views reaching an imported URL-fetcher helper (cross-file SSRF)', () => {
+  const urls = `
+from django.urls import path
+from projects import api
+
+urlpatterns = [
+    path('api/projects/<int:pk>/import', api.ProjectImportAPI.as_view()),
+    path('api/projects/<int:pk>/reimport', api.ProjectReimportAPI.as_view()),
+]
+`
+  const views = `
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from data_import.uploader import fetch_remote_data
+from data_import import uploader
+
+
+class ProjectImportAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        tasks = fetch_remote_data(request.POST.get("url"))
+        return Response({"count": len(tasks)})
+
+
+class ProjectReimportAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        return Response(self._load(request))
+
+    def _load(self, request):
+        return uploader.load_tasks(request)
+`
+  const vulnUploader = `
+import requests
+from urllib.request import urlopen
+
+
+def fetch_remote_data(url):
+    resp = requests.get(url, timeout=10)
+    return resp.json()
+
+
+def load_tasks(request):
+    target = request.data.get("url")
+    return _download(target)
+
+
+def _download(link):
+    with urlopen(link) as fh:
+        return fh.read()
+`
+  const guardedUploader = `
+import ipaddress
+import socket
+from urllib.parse import urlparse
+import requests
+from urllib.request import urlopen
+
+ALLOWED_HOSTS = {"files.example.org"}
+
+
+def _check_host(url):
+    host = urlparse(url).hostname
+    if host not in ALLOWED_HOSTS or ipaddress.ip_address(socket.gethostbyname(host)).is_private:
+        raise ValueError("blocked")
+
+
+def fetch_remote_data(url):
+    _check_host(url)
+    resp = requests.get(url, timeout=10)
+    return resp.json()
+
+
+def load_tasks(request):
+    target = request.data.get("url")
+    validate_url(target)
+    return _download(target)
+
+
+def _download(link):
+    with urlopen(link) as fh:
+        return fh.read()
+`
+  const ssrf = (r: CompiledSinkReport) =>
+    r.hypotheses
+      .filter(h => h.kind === 'outbound_ssrf_sink')
+      .map(h => `${h.operationKey} ${h.file}:${h.line} hops=${h.hops}`)
+
+  it('binds outbound_ssrf_sink on the real urls.py route, not the helper module path', () => {
+    const r = compile({
+      'projects/urls.py': urls,
+      'projects/api.py': views,
+      'data_import/uploader.py': vulnUploader,
+    })
+    const direct = pick(r, 'outbound_ssrf_sink', 'http:POST /api/projects/:pk/import')
+    assert.ok(direct, `imported helper fetch binds the view route: ${ssrf(r).join(' | ')}`)
+    assert.equal(direct.suggestedOracle, 'ssrf')
+    assert.equal(direct.file, 'data_import/uploader.py')
+    assert.equal(direct.entrypointFile, 'projects/urls.py')
+    assert.equal(direct.hops, 1)
+    assert.deepEqual(direct.unboundParams, ['url'])
+    const deep = pick(r, 'outbound_ssrf_sink', 'http:POST /api/projects/:pk/reimport')
+    assert.ok(deep, 'self method -> module helper -> helper chain reaches urlopen')
+    assert.equal(deep.hops, 2)
+    assert.deepEqual(deep.unboundParams, ['link'])
+    assert.ok(
+      r.hypotheses.every(h => !/\/[\w]+\.[\w]+\.[\w]+/.test(h.operationKey)),
+      'no dotted module pseudo-path ever becomes an operation key',
+    )
+  })
+
+  it('stays silent when the helper chain enforces a host allowlist / private-address block (0 FP)', () => {
+    const r = compile({
+      'projects/urls.py': urls,
+      'projects/api.py': views,
+      'data_import/uploader.py': guardedUploader,
+    })
+    assert.deepEqual(ssrf(r), [])
+    assert.ok(r.entrypoints >= 2)
+  })
+
+  it('a helper fed only a path id or server-side request state never binds', () => {
+    const r = compile({
+      'projects/urls.py': urls,
+      'projects/api.py': views
+        .replace('fetch_remote_data(request.POST.get("url"))', 'fetch_remote_data(pk)')
+        .replace('uploader.load_tasks(request)', 'uploader.load_tasks(request.user)'),
+      'data_import/uploader.py': vulnUploader,
+    })
+    assert.deepEqual(ssrf(r), [])
+  })
+
+  it('resolves helper chains of any depth (no hop cap) and terminates on a cyclic helper pair', () => {
+    const chainViews = views
+      .replace('from data_import import uploader', 'from data_import.chain import h1, c1')
+      .replace('uploader.load_tasks(request)', 'c1(request.data.get("url"))')
+      .replace('fetch_remote_data(request.POST.get("url"))', 'h1(request.POST.get("url"))')
+    // view -> h1 -> h2 -> h3 -> requests.get: three cross-function hops (past the retired 2-hop literal).
+    // view -> c1 -> c2 -> c1 (cycle) -> c2 reaches urlopen once; the visited set ends the recursion.
+    const chain = `
+import requests
+from urllib.request import urlopen
+
+
+def h1(url):
+    return h2(url)
+
+
+def h2(target):
+    return h3(target)
+
+
+def h3(link):
+    return requests.get(link, timeout=10).json()
+
+
+def c1(url):
+    return c2(url)
+
+
+def c2(link):
+    if link.startswith("again:"):
+        return c1(link)
+    with urlopen(link) as fh:
+        return fh.read()
+`
+    const r = compile({
+      'projects/urls.py': urls,
+      'projects/api.py': chainViews,
+      'data_import/chain.py': chain,
+    })
+    const deep = pick(r, 'outbound_ssrf_sink', 'http:POST /api/projects/:pk/import')
+    assert.ok(deep, `3-hop helper chain reaches requests.get: ${ssrf(r).join(' | ')}`)
+    assert.equal(deep.file, 'data_import/chain.py')
+    assert.equal(deep.hops, 3)
+    assert.deepEqual(deep.unboundParams, ['link'])
+    const cyclic = r.hypotheses.filter(
+      h =>
+        h.kind === 'outbound_ssrf_sink' &&
+        h.operationKey === 'http:POST /api/projects/:pk/reimport',
+    )
+    assert.equal(cyclic.length, 1, `cyclic helper pair binds exactly once: ${ssrf(r).join(' | ')}`)
+    assert.equal(cyclic[0]!.hops, 2)
+  })
+})
