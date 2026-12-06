@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
+import ts from 'typescript'
 import {
   compileSinkHypotheses,
   type CompiledSinkReport,
@@ -15,8 +16,10 @@ import {
 import { buildSinkCallGraph } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
 import {
   buildSinkEntryIndex,
+  nonIdentityGuardLabels,
   resolveEntryHandler,
 } from '../src/server/discovery/audit/sink-entry-index.ts'
+import { staticEarlyBypass } from '../src/server/discovery/audit/middleware-path-bypass.ts'
 import { templateSites } from '../src/server/discovery/audit/sink-polyglot-families.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
@@ -585,5 +588,165 @@ export default app
       return `${r.pathTemplate}=${h.kind === 'handler' ? h.name : h.kind}`
     })
     assert.deepEqual(names.sort(), ['/a=h1', '/b=h2', '/c=h3'])
+  })
+})
+
+/** Global page-only middlewares that hand non-page paths straight to `next()` (Hono SSR app shape). */
+const HONO_PAGE_ONLY = (authMw: string, extraUse = ''): Record<string, string> => ({
+  'package.json': JSON.stringify({ name: 'web' }),
+  'server/db.ts': 'export const db: any = {}\n',
+  'server/paths.ts': 'export const nonPagePathRegex = /^(\\/api\\/|\\/assets\\/|\\/__manifest)/\n',
+  'server/security-headers.ts': `import { createMiddleware } from 'hono/factory'
+type HonoEnv = { Variables: { nonce: string } }
+const NON_PAGE_PATH_REGEX = /^(\\/api\\/|\\/assets\\/)/
+function generateNonce(): string {
+  const n = globalThis.crypto?.randomUUID?.()
+  if (!n) throw new Error('nonce unavailable')
+  return n
+}
+export const securityHeadersMiddleware = createMiddleware<HonoEnv>(async (c, next) => {
+  if (NON_PAGE_PATH_REGEX.test(c.req.path)) {
+    return next()
+  }
+  c.set('nonce', generateNonce())
+  await next()
+  c.res.headers.set('X-Frame-Options', 'DENY')
+})
+${authMw}
+`,
+  'server/app-middleware.ts': `import type { Context, Next } from 'hono'
+import { nonPagePathRegex } from './paths'
+async function handleRedirects(c: Context): Promise<string | null> {
+  return c.req.query('next') ?? null
+}
+export const appMiddleware = async (c: Context, next: Next) => {
+  const { path } = c.req
+  if (nonPagePathRegex.test(path)) return next()
+  const r = await handleRedirects(c)
+  if (r) return c.redirect(r)
+  return next()
+}
+`,
+  'server/app.ts': `import { Hono } from 'hono'
+import { db } from './db'
+import { securityHeadersMiddleware, authGate } from './security-headers'
+import { appMiddleware } from './app-middleware'
+const app = new Hono()
+app.use(securityHeadersMiddleware)
+app.use('*', appMiddleware)
+${extraUse}
+app.post('/api/uploads/pdf', async (c) => c.json(await db.document.create({ data: await c.req.json() })))
+app.post('/documents/submit', async (c) => c.json(await db.document.update({ where: { id: 1 }, data: {} })))
+void authGate
+export default app
+`,
+})
+const NO_AUTH = 'export const authGate = undefined'
+
+describe('sink compiler: missing_authentication through statically bypassed page-only middleware', () => {
+  const labelsFor = (files: Record<string, string>, opKey: string): string[] => {
+    const root = repo(files)
+    const ir = extractRouteGuardIR({ root }).records
+    const index = buildSinkEntryIndex({ repoDir: root, routeIr: ir })
+    const g = buildSinkCallGraph(root, index.files)
+    const rec = index.routeIr.find(r => r.opKey === opKey)
+    assert.ok(rec, `${opKey} extracted`)
+    return [...nonIdentityGuardLabels(g, rec)].sort()
+  }
+
+  it('filters generic createMiddleware<Env> + regex early-return middlewares on a non-page route', () => {
+    const files = HONO_PAGE_ONLY(NO_AUTH)
+    assert.deepEqual(labelsFor(files, 'http:POST /api/uploads/pdf'), [
+      'appMiddleware',
+      'securityHeadersMiddleware',
+    ])
+    assert.deepEqual(
+      ofKind(compile(files).report, 'missing_authentication').map(h => h.operationKey),
+      ['http:POST /api/uploads/pdf'],
+    )
+  })
+
+  it('keeps both middlewares as guards on a page route the regex does not match (fail-closed)', () => {
+    assert.deepEqual(labelsFor(HONO_PAGE_ONLY(NO_AUTH), 'http:POST /documents/submit'), [])
+  })
+
+  it('binds nothing when a real auth middleware only bypasses non-matching or runtime-gated paths (clean twins)', () => {
+    const twins = [
+      // Bypass regex does not cover /api/: the 401 branch runs.
+      `export const authGate = createMiddleware(async (c, next) => {
+  if (/^\\/assets\\//.test(c.req.path)) return next()
+  if (!c.req.header('authorization')) return c.json({ error: 'Unauthorized' }, 401)
+  await next()
+})`,
+      // Runtime conjunct: the bypass is not static.
+      `export const authGate = createMiddleware(async (c, next) => {
+  if (NON_PAGE_PATH_REGEX.test(c.req.path) && c.req.header('x-internal')) return next()
+  if (!c.req.header('authorization')) return c.json({ error: 'Unauthorized' }, 401)
+  await next()
+})`,
+      // Negated test: the bypass is taken only for page paths.
+      `export const authGate = createMiddleware(async (c, next) => {
+  if (!NON_PAGE_PATH_REGEX.test(c.req.path)) return next()
+  if (!c.req.header('authorization')) throw new Error('Unauthorized')
+  await next()
+})`,
+      // A denying call runs before the bypass.
+      `async function requireUser(c: any) {
+  if (!c.req.header('authorization')) throw new Error('Unauthorized')
+  return c.req.header('authorization')
+}
+export const authGate = createMiddleware(async (c, next) => {
+  const user = await requireUser(c)
+  if (NON_PAGE_PATH_REGEX.test(c.req.path)) return next()
+  c.set('nonce', user)
+  await next()
+})`,
+    ]
+    for (const mw of twins) {
+      const files = HONO_PAGE_ONLY(mw, 'app.use(authGate)')
+      assert.ok(!labelsFor(files, 'http:POST /api/uploads/pdf').includes('authGate'), mw)
+      assert.deepEqual(ofKind(compile(files).report, 'missing_authentication'), [], mw)
+    }
+  })
+
+  it('decides only prefix-sound tests: end anchors, lookaheads and branches returning a response fail closed', () => {
+    const fnOf = (src: string): ts.FunctionLikeDeclaration => {
+      const sf = ts.createSourceFile('m.ts', src, ts.ScriptTarget.Latest, true)
+      let fn: ts.FunctionLikeDeclaration | undefined
+      const visit = (n: ts.Node): void => {
+        if (!fn && ts.isArrowFunction(n)) fn = n
+        else ts.forEachChild(n, visit)
+      }
+      visit(sf)
+      return fn!
+    }
+    const none = (): undefined => undefined
+    const decide = (body: string, path: string): boolean =>
+      staticEarlyBypass(fnOf(`const m = async (c, next) => {\n${body}\n}`), path, none)
+    assert.equal(
+      decide(
+        "if (c.req.path.startsWith('/x') || c.req.path.startsWith('/api/')) return next()",
+        '/api/a',
+      ),
+      true,
+    )
+    assert.equal(
+      decide('const p = c.req.path\nif (/^\\/api\\//.test(p)) { return await next() }', '/api/:id'),
+      true,
+    )
+    assert.equal(decide('if (/^\\/api\\/a$/.test(c.req.path)) return next()', '/api/a'), false)
+    assert.equal(decide('if (/^\\/api\\/(?!a)/.test(c.req.path)) return next()', '/api/b'), false)
+    assert.equal(decide('if (/^\\/api\\/a/.test(c.req.path)) return next()', '/api/:id'), false)
+    assert.equal(
+      decide("if (/^\\/api\\//.test(c.req.path)) return c.text('no', 404)", '/api/a'),
+      false,
+    )
+    assert.equal(decide("if (/^\\/api\\//.test(c.req.header('x'))) return next()", '/api/a'), false)
+    assert.equal(
+      decide('const RE = /x/\nif (RE.test(c.req.path)) return next()', '/x'),
+      false,
+      'local consts shadow; only module consts resolve',
+    )
+    assert.equal(decide('if (RE.test(c.req.path)) return next()', '/x'), false, 'unresolved const')
   })
 })
