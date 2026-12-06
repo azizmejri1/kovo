@@ -112,7 +112,7 @@ export const isAuthzVerifyFindingOracle = (oracle: string): boolean => AUTHZ_ORA
 /** Byte-stable operating rule rendered in system prompts (`check-seam-reachability.ts` C3a contract). */
 export const VERIFY_FINDING_PROMPT_RULE =
   '- Single verdict tool: verify_finding({"exchangeIds":[...]} | {"scriptRunId":"..."} | {"reproducer":[...]} | {"oracle":"...","script":"..."}). ' +
-  'Reproducer steps are 0-indexed ({{step0.id}} / {{step0.data[0].id}} read the FIRST step\'s JSON or Next.js Flight response); prefer exchangeIds for requests already sent via http_send. ' +
+  "Reproducer steps are 0-indexed ({{step0.id}} / {{step0.data[0].id}} read the FIRST step's JSON or Next.js Flight response); prefer exchangeIds for requests already sent via http_send. " +
   'Cite ONE trace mode (several handles settle by precedence scriptRunId > exchangeIds > reproducer > script; AuthZ: tenancy_canary, intra_tenant_rbac_bfla — omit oracle to auto-select; the host auto-resolves verified role premises, ' +
   'handlerRef + siblingRef add AST sibling attestation; also tenancy_secondary_fk, flow_canary, identity_binding. ' +
   'Multi-step chains: attackerSteps (ordered attacker exchange ids, <=4, last = terminal) + optional seals [{exchangeId,jsonPath}] from ctx.seal; allowHeaderNames forwards recorded tenant-context headers; entitySlot pins the victim id slot when ambiguous. ' +
@@ -280,7 +280,9 @@ function decodeStepBody(step: ExecutedStep | undefined): { media: StepMedia; val
     return { media: 'json', value: JSON.parse(raw) as unknown }
   } catch {
     const flight = extractNextActionFlightData(step?.headers, raw)
-    return flight === undefined ? { media: 'non-json', value: undefined } : { media: 'flight', value: flight }
+    return flight === undefined
+      ? { media: 'non-json', value: undefined }
+      : { media: 'flight', value: flight }
   }
 }
 
@@ -301,7 +303,10 @@ function jsonField(
   headers: Readonly<Record<string, string>> | null | undefined,
   segs: readonly RefSegment[],
 ): string | undefined {
-  return walkRef(decodeStepBody({ status: 0, headers: headers ?? {}, bodyText: raw ?? null }).value, segs)
+  return walkRef(
+    decodeStepBody({ status: 0, headers: headers ?? {}, bodyText: raw ?? null }).value,
+    segs,
+  )
 }
 
 /** Up to {@link MAX_REF_KEY_PATHS} key paths (`data.items[0].id`) — keys only, never response values. */
@@ -343,7 +348,12 @@ function unresolvedRef(stepIndex: number, token: string, why: string): Reproduce
 }
 
 /** Why a well-formed `{{stepN...}}` ref failed at step `stepIndex` (secret-free: keys, status, media only). */
-function explainRef(stepIndex: number, idx: number, segs: RefSegment[] | null, executed: readonly ExecutedStep[]): string {
+function explainRef(
+  stepIndex: number,
+  idx: number,
+  segs: RefSegment[] | null,
+  executed: readonly ExecutedStep[],
+): string {
   if (segs === null) return 'prototype keys (__proto__, constructor, prototype) are refused.'
   if (idx >= stepIndex)
     return stepIndex === 0
@@ -372,12 +382,21 @@ async function recordReproducer(
         const idx = Number(rawIdx),
           segs = refSegments(path)
         const prior = executed[idx]
-        const v = segs && prior && idx < stepIndex ? jsonField(prior.bodyText, prior.headers, segs) : undefined
-        if (v === undefined) state.failure = unresolvedRef(stepIndex, token, explainRef(stepIndex, idx, segs, executed))
+        const v =
+          segs && prior && idx < stepIndex
+            ? jsonField(prior.bodyText, prior.headers, segs)
+            : undefined
+        if (v === undefined)
+          state.failure = unresolvedRef(
+            stepIndex,
+            token,
+            explainRef(stepIndex, idx, segs, executed),
+          )
         return v ?? ''
       })
       const leftover = state.failure ? null : LEFTOVER_STEP_REF_RE.exec(out)
-      if (leftover) state.failure = unresolvedRef(stepIndex, leftover[0], 'malformed step reference.')
+      if (leftover)
+        state.failure = unresolvedRef(stepIndex, leftover[0], 'malformed step reference.')
       return out
     }
     const path = fill(step.path),
@@ -414,7 +433,11 @@ async function recordReproducer(
         ...(!persona && !hasCredHdr ? { wireCredentialProvenance: ANON_WIRE_PROVENANCE } : {}),
       })
       ids.push(res.exchangeId)
-      executed.push({ status: res.status, headers: res.headers ?? {}, bodyText: res.bodyText ?? null })
+      executed.push({
+        status: res.status,
+        headers: res.headers ?? {},
+        bodyText: res.bodyText ?? null,
+      })
     } catch {
       return {
         ok: false,
