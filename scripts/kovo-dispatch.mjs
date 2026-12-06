@@ -59,8 +59,8 @@ import { MERGE_BATCH_SCRIPT, MERGE_LOCK_NAME, MERGE_LOCK_TIMEOUT_MS, MERGE_REMOT
 import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './lib/kovo-dispatch-results.mjs'
 import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER } from './lib/kovo-dispatch-results.mjs'
 import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
-import { mergeFailureDetail, resolveJobExit, runJobDone, runPreGateOxfmt, statusForExit } from './lib/kovo-dispatch-results.mjs'
-import { runMergeStream, withMergeLock } from './lib/kovo-dispatch-results.mjs'
+import { mergeFailureDetail, resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
+import { runMergeStream, runPreGateOxfmtAll, withMergeLock } from './lib/kovo-dispatch-results.mjs'
 import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
 import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
 import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
@@ -699,15 +699,6 @@ function rescueRemoteWorktree(wt, { stream, exitCode, git = defaultGit }) {
   return `${RESCUE_MARKER}exit=${exitCode} committed=${committed ? 1 : 0} handoff_b64=${handoffB64}`
 }
 
-/** Re-point runPreGateOxfmt's `check-oxfmt-changed --base main` at `base` (a remote clone's `main` may be stale/absent). */
-export function withOxfmtBase(spawnImpl, base) {
-  return (cmd, args, opts) => {
-    const i = Array.isArray(args) ? args.indexOf('--base') : -1
-    const isCheck = i > 0 && String(args[0]).endsWith('check-oxfmt-changed.mjs')
-    return spawnImpl(cmd, isCheck ? args.map((a, k) => (k === i + 1 ? base : a)) : args, opts)
-  }
-}
-
 /**
  * Zero-LLM PRE_GATE_OXFMT inside worker-exec, right after a clean implement exit 0 and BEFORE remote-exec
  * bundles the branch back: identical on local and remote nodes, so a remote branch (no local worktree at
@@ -717,7 +708,7 @@ export function runWorkerExecOxfmt(worktree, { stream, base, env, say, git = def
   try {
     const branch = git(worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout
     const job = { stream, mode: 'implement', branch: branch && branch !== 'HEAD' ? branch : null, localWorktree: worktree }
-    return runPreGateOxfmt(job, { env, say, git, spawnSync: withOxfmtBase(spawnImpl, base) })
+    return runPreGateOxfmtAll(job, { env, say, git, base, spawnSync: spawnImpl })
   } catch (err) {
     say(`[kovo-dispatch] PRE_GATE_OXFMT job=${stream} fixed=0 reason=error:${String(err?.message ?? err).split('\n')[0]}`)
     return { fixed: false, reason: 'error' }
@@ -733,7 +724,7 @@ export function preGateOxfmtWithScratch(job, deps = {}) {
   const exists = deps.exists ?? existsSync
   const say = deps.say ?? (() => {})
   if (job.mode !== 'implement' || !job.branch || (job.localWorktree && exists(job.localWorktree)) || !deps.repoRoot) {
-    return runPreGateOxfmt(job, deps)
+    return runPreGateOxfmtAll(job, deps)
   }
   const git = deps.git ?? defaultGit
   const dir = mkdtempSync(join(resolveKovoTmpDir(deps.env ?? process.env), 'kovo-pregate-oxfmt-'))
@@ -747,7 +738,7 @@ export function preGateOxfmtWithScratch(job, deps = {}) {
       const src = join(deps.repoRoot, nm)
       if (existsSync(src) && existsSync(dirname(join(wt, nm))) && !existsSync(join(wt, nm))) symlinkSync(src, join(wt, nm))
     }
-    return runPreGateOxfmt({ ...job, localWorktree: wt }, { ...deps, git })
+    return runPreGateOxfmtAll({ ...job, localWorktree: wt }, { ...deps, git })
   } finally {
     git(deps.repoRoot, ['worktree', 'remove', '--force', wt])
     rmSync(dir, { recursive: true, force: true })
