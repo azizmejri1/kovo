@@ -21,6 +21,7 @@ import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shi
 import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
+import { orderHypothesisUnitsByFamilyDiversity } from './swarm-hypothesis-unit-order.ts'
 import {
   applySignals,
   chunkOversizedFamilies,
@@ -284,7 +285,10 @@ export const protocolUnitTransport = (module: string): SwarmProtocolTransport | 
     ? (module.slice(SWARM_PROTOCOL_UNIT_PREFIX.length) as SwarmProtocolTransport)
     : undefined
 
-/** Tier-0 units: hypotheses grouped by sink family x route cluster, ranked by their riskiest member. */
+/**
+ * Tier-0 units: hypotheses grouped by sink family x route cluster, round-robin across families (rarest family first,
+ * then riskiest member) so a bulk family can never starve a rare one (`orderHypothesisUnitsByFamilyDiversity`).
+ */
 function planHypothesisUnits(
   origin: string,
   hypotheses: readonly SwarmSinkHypothesisRef[],
@@ -301,19 +305,17 @@ function planHypothesisUnits(
     g.kinds.add(h.kind)
     groups.set(module, g)
   }
-  return [...groups.entries()]
-    .sort(
-      ([am, a], [bm, b]) => b.risk - a.risk || b.ids - a.ids || (am < bm ? -1 : am > bm ? 1 : 0),
-    )
-    .map(([module, g]) => ({
-      origin,
-      module,
-      claimKey: swarmClaimKey(origin, module),
-      brief:
-        `Tier-0 sink hypotheses (${g.family}): ${g.ids} route-bound hypothesis(es) of kind ` +
-        `${[...g.kinds].sort().join(', ')} compiled from the mounted source. Read each entrypoint and sink, then ` +
-        'prove or refute every one live with a verify_finding verdict.',
-    }))
+  return orderHypothesisUnitsByFamilyDiversity(
+    [...groups].map(([module, g]) => ({ module, ...g })),
+  ).map(({ module, ...g }) => ({
+    origin,
+    module,
+    claimKey: swarmClaimKey(origin, module),
+    brief:
+      `Tier-0 sink hypotheses (${g.family}): ${g.ids} route-bound hypothesis(es) of kind ` +
+      `${[...g.kinds].sort().join(', ')} compiled from the mounted source. Read each entrypoint and sink, then ` +
+      'prove or refute every one live with a verify_finding verdict.',
+  }))
 }
 
 /** Tier-1 units: one per (origin, transport) cluster with at least one operation, mutation-dense clusters first. */
