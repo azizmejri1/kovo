@@ -6,7 +6,10 @@
  * signed composite bundle round trip plus patch-retest resolution across the module seams.
  */
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, test } from 'node:test'
 
 import type { CompositeProofReceipt } from '../src/server/composite-receipt.ts'
@@ -17,6 +20,8 @@ import { sha256Hex } from '../src/server/app/export/receipt-export-common.ts'
 import * as compositeModule from '../src/server/app/export/receipt-export-composite.ts'
 import * as retestModule from '../src/server/app/export/receipt-export-retest.ts'
 import * as signingModule from '../src/server/app/export/receipt-export-signing.ts'
+import { findings as findingsTable, replaySpecs } from '../src/server/storage/schema.ts'
+import { Store } from '../src/server/store.ts'
 
 const FACADE_RUNTIME_EXPORTS = [
   'buildCommandHint',
@@ -34,11 +39,11 @@ const FACADE_RUNTIME_EXPORTS = [
 const SECRET = 'receipt-export-split-hmac-secret'
 const ORIGIN = 'https://app.example.test'
 
-function compositeFixture(): CompositeProofReceipt {
+function compositeFixture(chainId = 'chain-split-1', hopOrigin = ORIGIN): CompositeProofReceipt {
   const hop = (hopId: string, produced: string[], consumed: string[]) => ({
     hopId,
     surface: 'http' as const,
-    target: { origin: ORIGIN, method: 'GET', pathAndQuery: `/api/${hopId}` },
+    target: { origin: hopOrigin, method: 'GET', pathAndQuery: `/api/${hopId}` },
     exchangeIds: [`ex-${hopId}`],
     oobEventIds: [],
     browserTraceIds: [],
@@ -47,7 +52,7 @@ function compositeFixture(): CompositeProofReceipt {
     consumedCapabilities: consumed,
   })
   return {
-    chainId: 'chain-split-1',
+    chainId,
     terminalVulnClass: 'dual_tenant_abac',
     // Declared out of topological order: export must order hops by causal edges.
     hops: [hop('hop-2', [], ['cap:a']), hop('hop-1', ['cap:a'], [])],
@@ -194,5 +199,178 @@ describe('receipt-export module split', () => {
         ['rt-new', 'reproduced', null],
       ],
     )
+  })
+})
+
+const OUT_OF_SCOPE_ORIGIN = 'https://unapproved.example.test'
+
+interface CompositeFindingSeed {
+  chainId: string
+  status?: 'confirmed' | 'needs_review'
+  goalRevision?: number
+  supersededBy?: string
+  hopOrigin?: string
+}
+
+function seedScopedRun(storage: Store) {
+  const { id: projectId } = storage.createProject({
+    requestId: randomUUID(),
+    name: 'composite export gate',
+    seeds: [ORIGIN],
+    environment: 'public',
+  })
+  const { id: runId } = storage.createRun({
+    requestId: randomUUID(),
+    projectId,
+    goal: 'composite receipt export gate',
+    sourceMode: 'public',
+    capabilityTier: 2,
+    budgetUsd: 1,
+    budgetRequests: 10,
+    maxRpsPerOrigin: 1,
+    workerConcurrency: 1,
+    workerMaxTurns: 1,
+  })
+  storage.command({ requestId: randomUUID(), runId, action: 'discover', consent: true })
+  const assets = storage.run(runId).candidates.filter(c => c.origin === ORIGIN)
+  storage.command({
+    requestId: randomUUID(),
+    runId,
+    action: 'scope',
+    expectedScopeRevision: 0,
+    assetIds: assets.map(a => a.id),
+    consent: true,
+    capabilityTier: 2,
+  })
+  const worker = storage.makeWorker(
+    storage.run(runId),
+    'investigation',
+    assets[0]!,
+    'Probe',
+    'gate',
+  )
+  const seed = (s: CompositeFindingSeed): string => {
+    const findingId = randomUUID()
+    const specId = randomUUID()
+    const status = s.status ?? 'confirmed'
+    const goalRevision = s.goalRevision ?? 0
+    storage.db
+      .insert(replaySpecs)
+      .values({
+        id: specId,
+        runId,
+        findingId,
+        assignmentId: worker.id,
+        scopeRevision: 1,
+        goalRevision,
+        spec: { kind: 'idor', origin: ORIGIN, pathAndQuery: '/api/hop-2' } as never,
+        specSha256: createHash('sha256').update(specId).digest('hex'),
+        sourceOrigins: [ORIGIN],
+        lastVerificationDiff: {
+          verdict: status === 'confirmed' ? 'confirmed' : 'inconclusive',
+        } as never,
+        proofReceipt: { compositeReceipt: compositeFixture(s.chainId, s.hopOrigin) } as never,
+        createdAt: 1_765_000_000_000,
+      })
+      .run()
+    storage.db
+      .insert(findingsTable)
+      .values({
+        id: findingId,
+        runId,
+        assetId: assets[0]!.id,
+        goalRevision,
+        checkId: 'chain',
+        caseId: `case-${findingId}`,
+        findingKind: 'multi_step_chain',
+        replaySpecId: specId,
+        sourceOrigins: [ORIGIN],
+        status,
+        origin: ORIGIN,
+        ...(s.supersededBy ? { supersededByFindingId: s.supersededBy } : {}),
+        fingerprintHash: createHash('sha256').update(findingId).digest('hex'),
+        finding: {
+          id: findingId,
+          title: `composite ${s.chainId}`,
+          severity: 'high',
+          category: 'broken-access-control',
+          origin: ORIGIN,
+          status,
+          reason: 'control vs. variant differential',
+          exchangeIds: [],
+          evidenceIds: [],
+        } as never,
+      })
+      .run()
+    return findingId
+  }
+  return { runId, seed }
+}
+
+describe('receipt-export composite gate', () => {
+  test('store composites follow the single-hop view gate and never collide on chainId', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'receipt-composite-gate-'))
+    const storage = new Store(join(dir, 'data'))
+    try {
+      const { runId, seed } = seedScopedRun(storage)
+      const sharedA = seed({ chainId: 'chain-shared' })
+      const sharedB = seed({ chainId: 'chain-shared' })
+      seed({ chainId: 'chain-unconfirmed', status: 'needs_review' })
+      seed({ chainId: 'chain-superseded', supersededBy: sharedA })
+      seed({ chainId: 'chain-stale-goal', goalRevision: 7 })
+      const hopEscape = seed({ chainId: 'chain-hop-out-of-scope', hopOrigin: OUT_OF_SCOPE_ORIGIN })
+
+      const bundle = facade.exportRunReceiptBundle(storage, runId, {
+        signing: { algorithm: 'hmac-sha256', secret: SECRET },
+        compositeReceipts: [
+          {
+            findingId: sharedA,
+            receipt: compositeFixture('chain-supplied-out-of-scope', OUT_OF_SCOPE_ORIGIN),
+          },
+        ],
+        now: 1_765_000_000_000,
+      })
+      const composites = bundle.payload.compositeReceipts ?? []
+      assert.deepEqual(
+        composites.map(c => [c.chainId, c.findingId]),
+        [
+          ['chain-shared', sharedA],
+          ['chain-shared', sharedB],
+        ].sort((a, b) => a[1]!.localeCompare(b[1]!)),
+      )
+      // The hop-escape finding's own origin is in scope, so its single-hop record survives; only its
+      // composite (with an unapproved hop origin) is dropped.
+      assert.deepEqual(
+        new Set(bundle.payload.records.map(r => r.findingId)),
+        new Set([sharedA, sharedB, hopEscape]),
+      )
+      assert.deepEqual(facade.verifyProofReceiptBundle(bundle, { secret: SECRET }), {
+        valid: true,
+        verifiedRecords: 3,
+        verifiedCompositeRecords: 2,
+      })
+
+      // A finding-scoped explicit override still replaces its own store composite only.
+      const overridden = facade.exportRunReceiptBundle(storage, runId, {
+        signing: { algorithm: 'hmac-sha256', secret: SECRET },
+        compositeReceipts: [
+          {
+            findingId: sharedA,
+            receipt: compositeFixture('chain-shared'),
+            compositeVerdict: 'fixed',
+          },
+        ],
+        now: 1_765_000_000_000,
+      })
+      const byFinding = new Map(
+        (overridden.payload.compositeReceipts ?? []).map(c => [c.findingId, c]),
+      )
+      assert.equal(byFinding.size, 2)
+      assert.equal(byFinding.get(sharedA)?.patchRetestVerdict, 'fixed')
+      assert.notEqual(byFinding.get(sharedB)?.patchRetestVerdict, 'fixed')
+    } finally {
+      storage.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
