@@ -22,6 +22,11 @@
  *      orphan_skill         — a `src/skills/*.md` no `src/server|worker` source references (not in `orphanSkills`).
  *      phantom_skill_tool   — a bare `snake_case(` tool call in a skill that is neither offered nor dispatched
  *                             (not in `phantomSkillToolRefs`; `ctx.*` script-SDK calls are not tool calls).
+ *   C4 code_auditor_surface — the Code Auditor tool manifest (`codeAuditorToolNames`, `code-auditor-worker.ts`) must
+ *                             list `emit_blueprint` as a direct, unconditional element; every name it can return
+ *                             (conditional spreads included) must have a schema in `OPTION7_PI_TOOLS`; and the swarm
+ *                             launch (`option7-coordinator.ts`) must build it via `assertCodeAuditorToolSurface(
+ *                             codeAuditorToolNames(...))` (never a hand-built list that can silently drop a tool).
  *
  * Baseline lists only move DOWN: entries no longer present are reported as lowerable (PASS) and
  * `--update-baseline` rewrites them away; it refuses (exit 1) while any current entry is missing from the baseline.
@@ -55,9 +60,16 @@ export const SCHEMA_CONST = 'OPTION7_PI_TOOLS'
 export const VERDICT_TOOL = 'verify_finding'
 export const VERDICT_SCHEMA_CONST = 'VERIFY_FINDING_PI_TOOL'
 export const VERDICT_PROMPT_CONST = 'VERIFY_FINDING_PROMPT_RULE'
+export const AUDITOR_FILE = 'src/server/engine/code-auditor-worker.ts'
+export const AUDITOR_MANIFEST_FN = 'codeAuditorToolNames'
+export const AUDITOR_ASSERT_FN = 'assertCodeAuditorToolSurface'
+export const AUDITOR_LAUNCH_FILE = 'src/server/engine/option7-coordinator.ts'
+export const AUDITOR_REQUIRED_TOOL = 'emit_blueprint'
 const SKILL_TOOL_CALL_RE = /(?<![.\w$])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\(/g
 
-export type SeamRule = 'pipeline_flag' | 'unregistered_tool' | 'unresolved_schema' | 'verdict_tool_orphan' | 'orphan_skill' | 'phantom_skill_tool' | 'missing_seam_file'
+export type SeamRule =
+  | 'pipeline_flag' | 'unregistered_tool' | 'unresolved_schema' | 'verdict_tool_orphan' | 'orphan_skill' | 'phantom_skill_tool'
+  | 'code_auditor_surface' | 'missing_seam_file'
 export interface SeamViolation { readonly rule: SeamRule; readonly file: string; readonly line: number; readonly detail: string }
 export interface SeamBaseline { readonly pipelineFlags: readonly string[]; readonly orphanSkills: readonly string[]; readonly phantomSkillToolRefs: readonly string[] }
 export interface SeamReport {
@@ -249,6 +261,74 @@ function checkVerdictTool(ctx: SeamCtx, schema: Map<string, string>, dispatched:
   return out
 }
 
+/** Resolve a manifest element (`'x'`, `CONST`, or `X_TOOL.name`) to its tool name. */
+function resolveToolNameRef(ctx: SeamCtx, sfRel: string, el: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(el) && el.name.text === 'name' && ts.isIdentifier(el.expression)) {
+    const r = resolveSchemaElement(ctx, sfRel, el.expression)
+    return 'name' in r ? r.name : null
+  }
+  return resolveString(ctx, sfRel, el)
+}
+
+/**
+ * C4: the Code Auditor manifest always exposes `emit_blueprint` (direct element), every name it may return has a
+ * provider schema, and the swarm launch builds it through the resolver + completeness assertion.
+ */
+function checkCodeAuditorSurface(ctx: SeamCtx, schema: ReadonlyMap<string, string>): SeamViolation[] {
+  const out: SeamViolation[] = []
+  const push = (file: string, line: number, detail: string): void => {
+    out.push({ rule: 'code_auditor_surface', file, line, detail })
+  }
+  const sf = ctx.source(AUDITOR_FILE)
+  const fn = sf?.statements.find(
+    (s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === AUDITOR_MANIFEST_FN,
+  )
+  if (!sf || !fn?.body) {
+    return [{ rule: 'missing_seam_file', file: AUDITOR_FILE, line: 0, detail: `cannot find function '${AUDITOR_MANIFEST_FN}'` }]
+  }
+  const arrays: ts.ArrayLiteralExpression[] = []
+  const visit = (node: ts.Node): void => { if (ts.isArrayLiteralExpression(node)) arrays.push(node); ts.forEachChild(node, visit) }
+  visit(fn.body)
+  // The manifest is the outermost array literal; nested arrays only live inside conditional spreads.
+  const manifest = arrays.find(a => !arrays.some(o => o !== a && o.pos <= a.pos && a.end <= o.end))
+  if (!manifest) {
+    push(AUDITOR_FILE, lineOf(sf, fn), `${AUDITOR_MANIFEST_FN} must return an array literal of tool names`)
+    return out
+  }
+  const direct = manifest.elements.filter(e => !ts.isSpreadElement(e)).map(e => resolveToolNameRef(ctx, AUDITOR_FILE, e))
+  if (!direct.includes(AUDITOR_REQUIRED_TOOL)) {
+    const detail = `${AUDITOR_MANIFEST_FN} must list '${AUDITOR_REQUIRED_TOOL}' as a direct, unconditional element`
+    push(AUDITOR_FILE, lineOf(sf, manifest), detail)
+  }
+  for (const arr of arrays) {
+    for (const el of arr.elements) {
+      if (ts.isSpreadElement(el)) continue
+      const name = resolveToolNameRef(ctx, AUDITOR_FILE, el)
+      const ref = el.getText().slice(0, 60)
+      if (name === null) push(AUDITOR_FILE, lineOf(sf, el), `${AUDITOR_MANIFEST_FN}: element '${ref}' has no statically resolvable tool name`)
+      else if (!schema.has(name)) {
+        push(AUDITOR_FILE, lineOf(sf, el), `Code Auditor tool '${name}' has no schema in ${SCHEMA_CONST} (the live driver would drop it silently)`)
+      }
+    }
+  }
+  const launch = ctx.source(AUDITOR_LAUNCH_FILE)
+  let built = false
+  const scan = (node: ts.Node): void => {
+    if (built) return
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === AUDITOR_ASSERT_FN) {
+      const arg = node.arguments[0]
+      built = arg !== undefined && ts.isCallExpression(arg) && ts.isIdentifier(arg.expression)
+        && arg.expression.text === AUDITOR_MANIFEST_FN
+    }
+    ts.forEachChild(node, scan)
+  }
+  if (launch) scan(launch)
+  if (!built) {
+    push(AUDITOR_LAUNCH_FILE, 0, `the Code Auditor launch must build its surface via ${AUDITOR_ASSERT_FN}(${AUDITOR_MANIFEST_FN}(...))`)
+  }
+  return out
+}
+
 /** C3b: skill files referenced by no source (orphans) and bare tool calls no seam offers or dispatches (phantoms). */
 function scanSkills(root: string, sourceTexts: readonly string[], knownTools: ReadonlySet<string>): { skills: string[]; orphans: string[]; phantoms: string[] } {
   const dir = join(root, SKILLS_DIR)
@@ -293,6 +373,7 @@ export function checkSeamReachability(root: string = REPO_ROOT, baseline: SeamBa
     if (!schema.names.has(tool)) violations.push({ rule: 'unregistered_tool', file: TOOLS_FILE, line, detail: `'${tool}' is dispatched by ${DISPATCH_FN} but has no schema in ${SCHEMA_CONST} (the model can never call it)` })
   }
   violations.push(...checkVerdictTool(ctx, schema.names, dispatched.tools))
+  violations.push(...checkCodeAuditorSurface(ctx, schema.names))
   const known = new Set([...schema.names.keys(), ...dispatched.tools.keys()])
   const skills = scanSkills(root, texts, known)
   const allowedOrphans = new Set(baseline.orphanSkills), allowedPhantoms = new Set(baseline.phantomSkillToolRefs)

@@ -19,7 +19,7 @@ import {
   type RepoSourceIndex,
 } from '../discovery/audit/data-access-obligations.ts'
 import {
-  resolveDataAccessObligationScanBudgets,
+  resolveCodeAuditorSinkScanBudgets,
   SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
 } from '../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../static-workspace-snapshot.ts'
@@ -47,6 +47,19 @@ export interface CodeAuditorSinkIndex {
   readonly filesScanned: number
   /** The repo walk hit a file / byte ceiling (structured truncation telemetry, never silent). */
   readonly truncated: boolean
+  /** Which walk ceiling truncated the index (set by `buildCodeAuditorSinkIndex`; `reason: null` = complete walk). */
+  readonly truncation?: CodeAuditorSinkScanTruncation
+}
+
+export type CodeAuditorSinkScanTruncationReason = 'max_files' | 'max_total_bytes'
+
+export interface CodeAuditorSinkScanTruncation {
+  readonly reason: CodeAuditorSinkScanTruncationReason | null
+  /** Walk that truncated first (`source` = shared code walk, `template` = supplemental template walk). */
+  readonly walk: 'source' | 'template' | null
+  readonly maxFiles: number
+  readonly maxTotalBytes: number
+  readonly bytesRead: number
 }
 
 // ---- sink detection --------------------------------------------------------------------------------------------
@@ -504,10 +517,24 @@ export function scanCodeAuditorSinks(index: RepoSourceIndex): CodeAuditorSinkInd
   return { sinks, guardAsymmetries, filesScanned: index.files.length, truncated: index.truncated }
 }
 
-type ScanBudgets = ReturnType<typeof resolveDataAccessObligationScanBudgets>
+type ScanBudgets = ReturnType<typeof resolveCodeAuditorSinkScanBudgets>
+
+/**
+ * Generated / story trees skipped by the sink-index source walk BEFORE they count against `maxFiles` (codegen GraphQL
+ * clients, OpenAPI SDKs, Storybook stories: never request handlers or server sinks). Shared DAO / policy walks keep
+ * their own skip set; only the sink index opts in.
+ */
+export const CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS: ReadonlySet<string> = new Set([
+  'generated',
+  '__generated__',
+  'generated-metadata',
+  '__stories__',
+  'stories',
+])
 
 /** Build / test / vendored trees the template walk never descends into (views live under `src/main/resources` etc.). */
 const TEMPLATE_WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
+  ...CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
   'node_modules',
   'dist',
   'build',
@@ -544,10 +571,7 @@ const TEMPLATE_WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
  * reads code extensions only). Each file is scanned and dropped immediately; files above `maxFileBytes` (large XML
  * exports) are skipped, and the file / byte ceilings surface as `truncated`.
  */
-function scanTemplateFiles(
-  repoDir: string,
-  budgets: ScanBudgets,
-): { sinks: CodeAuditorSinkSite[]; filesScanned: number; truncated: boolean } {
+function scanTemplateFiles(repoDir: string, budgets: ScanBudgets): TemplateWalk {
   const sinks: CodeAuditorSinkSite[] = []
   let filesScanned = 0,
     bytesRead = 0,
@@ -556,7 +580,7 @@ function scanTemplateFiles(
   try {
     root = realpathSync(repoDir)
   } catch {
-    return { sinks, filesScanned, truncated }
+    return { sinks, filesScanned, truncated, bytesRead }
   }
   const visit = (abs: string, rel: string, depth: number): void => {
     let names: string[]
@@ -598,22 +622,54 @@ function scanTemplateFiles(
     }
   }
   visit(root, '', 0)
-  return { sinks, filesScanned, truncated }
+  return { sinks, filesScanned, truncated, bytesRead }
 }
+
+interface TemplateWalk {
+  sinks: CodeAuditorSinkSite[]
+  filesScanned: number
+  truncated: boolean
+  bytesRead: number
+}
+
+const truncationReasonOf = (
+  files: number,
+  budgets: ScanBudgets,
+): CodeAuditorSinkScanTruncationReason =>
+  files >= budgets.maxFiles ? 'max_files' : 'max_total_bytes'
 
 /**
  * Walk `repoDir` under the resolved DAO scan budgets (shared source walk + supplemental template walk) and build the
  * sink index (missing repo => empty index).
  */
-export function buildCodeAuditorSinkIndex(repoDir: string): CodeAuditorSinkIndex {
-  const budgets = resolveDataAccessObligationScanBudgets()
-  const code = scanCodeAuditorSinks(buildRepoSourceIndex(repoDir, budgets))
+export function buildCodeAuditorSinkIndex(
+  repoDir: string,
+  budgets: ScanBudgets = resolveCodeAuditorSinkScanBudgets(),
+): CodeAuditorSinkIndex {
+  const source = buildRepoSourceIndex(repoDir, budgets, {
+    extraSkipDirs: CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
+  })
+  const code = scanCodeAuditorSinks(source)
   const templates = scanTemplateFiles(repoDir, budgets)
+  const walk = code.truncated ? 'source' : templates.truncated ? 'template' : null
+  const reason =
+    walk === 'source'
+      ? truncationReasonOf(source.files.length, budgets)
+      : walk === 'template'
+        ? truncationReasonOf(templates.filesScanned, budgets)
+        : null
   return {
     sinks: [...code.sinks, ...templates.sinks],
     guardAsymmetries: code.guardAsymmetries,
     filesScanned: code.filesScanned + templates.filesScanned,
-    truncated: code.truncated || templates.truncated,
+    truncated: walk !== null,
+    truncation: {
+      reason,
+      walk,
+      maxFiles: budgets.maxFiles,
+      maxTotalBytes: budgets.maxTotalBytes,
+      bytesRead: source.bytesRead + templates.bytesRead,
+    },
   }
 }
 

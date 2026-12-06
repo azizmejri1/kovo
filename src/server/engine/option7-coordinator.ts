@@ -51,7 +51,11 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
-import { CODE_AUDITOR_TOOL_NAMES, type CodeAuditorTurnDriver } from './code-auditor-worker.ts'
+import {
+  assertCodeAuditorToolSurface,
+  codeAuditorToolNames,
+  type CodeAuditorTurnDriver,
+} from './code-auditor-worker.ts'
 import { buildCodeAuditorSinkIndex, renderCodeAuditorSinkIndex } from './code-auditor-sinks.ts'
 import { guardPersonasFromPrincipals } from './swarm-unverified-guard.ts'
 import {
@@ -433,7 +437,7 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
-        codeAuditor: this.whiteBox ? { driver: this.withSinkIndex(turnDriverFor('reasoning', CODE_AUDITOR_TOOL_NAMES)) } : null,
+        codeAuditor: this.codeAuditorLaunch(turnDriverFor),
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
@@ -521,6 +525,20 @@ class SwarmEngineSession implements Option7ToolContext {
     }
   }
 
+  /**
+   * White-box only: the Code Auditor launch on THE single resolved surface (`emit_blueprint` unconditional, `code_graph`
+   * when the run has a code graph), asserted complete so no auditor tool is ever dropped silently.
+   */
+  private codeAuditorLaunch(
+    turnDriverFor: (role: 'reasoning', toolNames: readonly string[]) => CodeAuditorTurnDriver,
+  ): { driver: CodeAuditorTurnDriver; toolNames: readonly string[] } | null {
+    if (!this.whiteBox) return null
+    const toolNames = assertCodeAuditorToolSurface(
+      codeAuditorToolNames({ code_graph: this.activeToolNames.includes('code_graph') }),
+    )
+    return { driver: this.withSinkIndex(turnDriverFor('reasoning', toolNames)), toolNames }
+  }
+
   /** Run-level stop (abort / deadline / budget) behind an empty turn; `request_aborted` for a stage-scoped abort. */
   /**
    * White-box only: one `$0` deterministic pre-scan of the repo (dangerous sink call-sites + sibling auth-guard
@@ -535,6 +553,11 @@ class SwarmEngineSession implements Option7ToolContext {
       guardAsymmetries: index.guardAsymmetries.length,
       filesScanned: index.filesScanned,
       truncated: index.truncated,
+      truncationReason: index.truncation?.reason ?? null,
+      truncatedWalk: index.truncation?.walk ?? null,
+      maxFiles: index.truncation?.maxFiles ?? null,
+      maxTotalBytes: index.truncation?.maxTotalBytes ?? null,
+      bytesRead: index.truncation?.bytesRead ?? null,
       renderedChars: rendered.length,
     })
     if (rendered.length === 0) return driver

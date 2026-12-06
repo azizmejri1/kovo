@@ -602,8 +602,16 @@ export function orderRepoWalkEntries(names: readonly string[]): string[] {
     .map(e => e.name)
 }
 
-/** Bounded, symlink-free, secret-free repo-root source walk shared by every adapter (one read per file). */
-export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObligationScanBudgets): RepoSourceIndex {
+/**
+ * Bounded, symlink-free, secret-free repo-root source walk shared by every adapter (one read per file). `extraSkipDirs`
+ * lets a caller skip more non-source trees (e.g. generated artifacts) BEFORE they count against `maxFiles`.
+ */
+export function buildRepoSourceIndex(
+  repoRoot: string,
+  budgets: DataAccessObligationScanBudgets,
+  opts: { readonly extraSkipDirs?: ReadonlySet<string> } = {},
+): RepoSourceIndex {
+  const skipDir = (name: string): boolean => WALK_SKIP_DIRS.has(name) || opts.extraSkipDirs?.has(name) === true
   let root: string
   try { root = realpathSync(repoRoot) } catch { return { files: [], truncated: false, bytesRead: 0 } }
   const files: RepoSourceFile[] = []
@@ -618,7 +626,7 @@ export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObliga
       const childAbs = join(abs, name), childRel = rel ? `${rel}/${name}` : name
       const st = lstatSync(childAbs, { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink()) continue
-      if (st.isDirectory()) { if (depth < budgets.maxDepth && !WALK_SKIP_DIRS.has(name)) visit(childAbs, childRel, depth + 1); continue }
+      if (st.isDirectory()) { if (depth < budgets.maxDepth && !skipDir(name)) visit(childAbs, childRel, depth + 1); continue }
       const ext = extOf(name)
       if (!st.isFile() || !SOURCE_EXTS.has(ext) || isTestFile(name) || isSecretWorkspacePath(childRel)) continue
       if (st.size > budgets.maxFileBytes) continue

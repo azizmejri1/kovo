@@ -87,6 +87,8 @@ export interface SwarmTranscriptSink {
 /** White-box Code Auditor launch (its source tools run through the swarm's `executeTool`). */
 export interface SwarmCodeAuditorLaunch {
   readonly driver: CodeAuditorTurnDriver
+  /** The surface `driver` offers (`codeAuditorToolNames`); omitted => the minimal surface. */
+  readonly toolNames?: readonly string[]
 }
 
 export interface SwarmCoordinatorOptions {
@@ -501,6 +503,7 @@ export class SwarmCoordinator {
     void runCodeAuditorLoop({
       workerId,
       driver: launch.driver,
+      ...(launch.toolNames ? { toolNames: launch.toolNames } : {}),
       executeSource: this.opts.executeTool,
       host: {
         blackboard: this.blackboard,
