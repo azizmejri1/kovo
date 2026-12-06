@@ -9,7 +9,15 @@
  *  6. Infra: upper-bound producing no scorecard exits 3 without overwriting the previous card.
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -53,7 +61,14 @@ function fixtureDirs() {
 }
 
 function vuln(id: string, confirmed: boolean): Case {
-  return { id, expectedConfirmed: true, confirmed, passed: confirmed, outcome: 'ran', failedStage: confirmed ? null : 'replay' }
+  return {
+    id,
+    expectedConfirmed: true,
+    confirmed,
+    passed: confirmed,
+    outcome: 'ran',
+    failedStage: confirmed ? null : 'replay',
+  }
 }
 function clean(id: string, confirmed: boolean): Case {
   return { id, expectedConfirmed: false, confirmed, passed: !confirmed, outcome: 'ran' }
@@ -83,7 +98,12 @@ const DEATH_MAP = {
     { target: 'app-one', triggers: ['FUNNEL_CLIFF', 'LOW_CONVERSION'] },
     { target: 'app-two', triggers: [] },
   ],
-  rankedBottleneck: { target: 'app-one', cliff: 'low_2xx_rate', cliffReasons: ['low_2xx_rate'], cliffScore: 1.2 },
+  rankedBottleneck: {
+    target: 'app-one',
+    cliff: 'low_2xx_rate',
+    cliffReasons: ['low_2xx_rate'],
+    cliffScore: 1.2,
+  },
 }
 
 /** Mock exec: upper-bound writes `--out`, death-map prints JSON; records every call. */
@@ -91,7 +111,8 @@ function mockExec(cases: Case[] | null, calls: ExecCall[], deathMap: unknown = D
   return async (cmd: string, args: string[]) => {
     calls.push({ cmd, args })
     if (args.includes('scripts/oracle-upper-bound.ts')) {
-      if (cases) writeFileSync(args[args.indexOf('--out') + 1], JSON.stringify(upperBoundDoc(cases)))
+      if (cases)
+        writeFileSync(args[args.indexOf('--out') + 1], JSON.stringify(upperBoundDoc(cases)))
       return { code: cases && cases.every(c => c.passed) ? 0 : 1, timedOut: false, stdout: '' }
     }
     if (args.includes('scripts/recall-death-map.mjs'))
@@ -102,7 +123,15 @@ function mockExec(cases: Case[] | null, calls: ExecCall[], deathMap: unknown = D
 
 function opts(dirs: ReturnType<typeof fixtureDirs>, extra: string[] = []) {
   return sentinel.parseCli([
-    '--farm-dir', dirs.farmDir, '--repo', dirs.repo, '--runs-dir', dirs.runsDir, '--out', dirs.out, ...extra,
+    '--farm-dir',
+    dirs.farmDir,
+    '--repo',
+    dirs.repo,
+    '--runs-dir',
+    dirs.runsDir,
+    '--out',
+    dirs.out,
+    ...extra,
   ])
 }
 
@@ -110,8 +139,14 @@ describe('shadow-warm-farm-sentinel CLI parsing', () => {
   it('requires --farm-dir and --repo and rejects conflicting modes', () => {
     assert.throws(() => sentinel.parseCli(['--repo', '.']), /--farm-dir/)
     assert.throws(() => sentinel.parseCli(['--farm-dir', '.']), /--repo/)
-    assert.throws(() => sentinel.parseCli(['--farm-dir', '.', '--repo', '.', '--once', '--watch']), /only one/)
-    assert.throws(() => sentinel.parseCli(['--farm-dir', '.', '--repo', '.', '--interval-sec', '5']), /--watch/)
+    assert.throws(
+      () => sentinel.parseCli(['--farm-dir', '.', '--repo', '.', '--once', '--watch']),
+      /only one/,
+    )
+    assert.throws(
+      () => sentinel.parseCli(['--farm-dir', '.', '--repo', '.', '--interval-sec', '5']),
+      /--watch/,
+    )
     assert.throws(
       () => sentinel.parseCli(['--farm-dir', '.', '--repo', '.', '--watch', '--interval-sec', '0']),
       /positive integer/,
@@ -150,29 +185,69 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     const lines: string[] = []
     const r = await sentinel.tick(opts(dirs, ['--once']), {
       readHead: async () => SHA_A,
-      exec: mockExec([vuln('v1', true), vuln('v2', true), clean('c1', false), { ...clean('c2', false), outcome: 'skipped' }], calls),
+      exec: mockExec(
+        [
+          vuln('v1', true),
+          vuln('v2', true),
+          clean('c1', false),
+          { ...clean('c2', false), outcome: 'skipped' },
+        ],
+        calls,
+      ),
       log: (l: string) => lines.push(l),
       tmpRoot: dirs.tmpRoot,
     })
     assert.equal(r.exitCode, sentinel.EXIT.GREEN)
-    assert.deepEqual(calls.map(c => c.cmd), ['npx', 'node'])
+    assert.deepEqual(
+      calls.map(c => c.cmd),
+      ['npx', 'node'],
+    )
     const ubArgs = calls[0].args
-    assert.deepEqual(ubArgs.slice(ubArgs.indexOf('--mode'), ubArgs.indexOf('--mode') + 2), ['--mode', 'farm'])
+    assert.deepEqual(ubArgs.slice(ubArgs.indexOf('--mode'), ubArgs.indexOf('--mode') + 2), [
+      '--mode',
+      'farm',
+    ])
     assert.equal(ubArgs[ubArgs.indexOf('--verifier') + 1], 'stub')
-    assert.ok(ubArgs[ubArgs.indexOf('--out') + 1].startsWith(dirs.tmpRoot), 'scratch lives under the kovo tmp root')
+    assert.ok(
+      ubArgs[ubArgs.indexOf('--out') + 1].startsWith(dirs.tmpRoot),
+      'scratch lives under the kovo tmp root',
+    )
     const card = JSON.parse(readFileSync(dirs.out, 'utf8'))
     assert.equal(card.schema, sentinel.SCHEMA)
     assert.equal(card.lastCheckedSha, SHA_A)
     assert.equal(card.regression, false)
     assert.deepEqual(
       { ...card.ceiling, failedCases: undefined },
-      { passed: 3, total: 3, vulnConfirmed: 2, vulnTotal: 2, cleanTwinFp: 0, skipped: 1, failedCases: undefined },
+      {
+        passed: 3,
+        total: 3,
+        vulnConfirmed: 2,
+        vulnTotal: 2,
+        cleanTwinFp: 0,
+        skipped: 1,
+        failedCases: undefined,
+      },
     )
-    assert.deepEqual(card.deathMap.topFunnelCliff, { target: 'app-one', cliff: 'low_2xx_rate', cliffScore: 1.2 })
-    assert.deepEqual(card.deathMap.triggers, { targets: 2, fired: 1, counts: { FUNNEL_CLIFF: 1, LOW_CONVERSION: 1 } })
-    assert.equal(lines.at(-1), `SHADOW_SENTINEL: GREEN sha=${SHA_A.slice(0, 12)} ceiling=2/2 cleanFp=0 cliff=app-one:low_2xx_rate`)
+    assert.deepEqual(card.deathMap.topFunnelCliff, {
+      target: 'app-one',
+      cliff: 'low_2xx_rate',
+      cliffScore: 1.2,
+    })
+    assert.deepEqual(card.deathMap.triggers, {
+      targets: 2,
+      fired: 1,
+      counts: { FUNNEL_CLIFF: 1, LOW_CONVERSION: 1 },
+    })
+    assert.equal(
+      lines.at(-1),
+      `SHADOW_SENTINEL: GREEN sha=${SHA_A.slice(0, 12)} ceiling=2/2 cleanFp=0 cliff=app-one:low_2xx_rate`,
+    )
     assert.equal(statSync(dirs.out).mode & 0o777, 0o600)
-    assert.deepEqual(readdirSync(join(dirs.out, '..')), ['scorecard.json'], 'no leftover temp files')
+    assert.deepEqual(
+      readdirSync(join(dirs.out, '..')),
+      ['scorecard.json'],
+      'no leftover temp files',
+    )
     assert.deepEqual(readdirSync(dirs.tmpRoot), [], 'scratch dir cleaned up')
   })
 
@@ -209,15 +284,27 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     assert.deepEqual(second.card.regressionReasons, ['ceiling_drop=2->1'])
     assert.equal(second.card.previousSha, SHA_A)
     assert.deepEqual(second.card.ceiling.failedCases, [
-      { id: 'v2', expectedConfirmed: true, confirmed: false, failedStage: 'replay', rejectedBy: null },
+      {
+        id: 'v2',
+        expectedConfirmed: true,
+        confirmed: false,
+        failedStage: 'replay',
+        rejectedBy: null,
+      },
     ])
   })
 
   it('computeRegression stays GREEN when the ceiling holds or rises', () => {
     const base = { cleanTwinFp: 0, vulnConfirmed: 3 }
     assert.equal(sentinel.computeRegression(base, null).regression, false)
-    assert.equal(sentinel.computeRegression(base, { ceiling: { vulnConfirmed: 3 } }).regression, false)
-    assert.equal(sentinel.computeRegression(base, { ceiling: { vulnConfirmed: 2 } }).regression, false)
+    assert.equal(
+      sentinel.computeRegression(base, { ceiling: { vulnConfirmed: 3 } }).regression,
+      false,
+    )
+    assert.equal(
+      sentinel.computeRegression(base, { ceiling: { vulnConfirmed: 2 } }).regression,
+      false,
+    )
   })
 
   it('--watch dedup: unchanged HEAD does zero work, an advanced HEAD runs once', async () => {
@@ -240,7 +327,11 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     const next = await sentinel.tick(o, deps)
     assert.equal(next.skipped, false)
     assert.equal(next.card.lastCheckedSha, SHA_B)
-    assert.equal(sentinel.shouldCheck(SHA_B, { lastCheckedSha: SHA_B }, 'once'), true, '--once always runs')
+    assert.equal(
+      sentinel.shouldCheck(SHA_B, { lastCheckedSha: SHA_B }, 'once'),
+      true,
+      '--once always runs',
+    )
   })
 
   it('watch loop sleeps between ticks and only checks each new SHA once', async () => {
@@ -248,7 +339,17 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     const calls: ExecCall[] = []
     const sleeps: number[] = []
     const code = await sentinel.main(
-      ['--farm-dir', dirs.farmDir, '--repo', dirs.repo, '--out', dirs.out, '--watch', '--interval-sec', '7'],
+      [
+        '--farm-dir',
+        dirs.farmDir,
+        '--repo',
+        dirs.repo,
+        '--out',
+        dirs.out,
+        '--watch',
+        '--interval-sec',
+        '7',
+      ],
       {
         readHead: async () => SHA_A,
         exec: mockExec([vuln('v1', true)], calls),
@@ -259,15 +360,27 @@ describe('shadow-warm-farm-sentinel cycles', () => {
       },
     )
     assert.equal(code, sentinel.EXIT.GREEN)
-    assert.equal(calls.length, 1, 'no --runs-dir: only the upper-bound step, and only for the first tick')
+    assert.equal(
+      calls.length,
+      1,
+      'no --runs-dir: only the upper-bound step, and only for the first tick',
+    )
     assert.deepEqual(sleeps, [7000, 7000])
   })
 
   it('upper-bound without a scorecard is INFRA (exit 3) and keeps the previous card', async () => {
     const dirs = fixtureDirs()
     const deps = { log: () => {}, tmpRoot: dirs.tmpRoot }
-    await sentinel.tick(opts(dirs, ['--once']), { ...deps, readHead: async () => SHA_A, exec: mockExec([vuln('v1', true)], []) })
-    const r = await sentinel.tick(opts(dirs, ['--once']), { ...deps, readHead: async () => SHA_B, exec: mockExec(null, []) })
+    await sentinel.tick(opts(dirs, ['--once']), {
+      ...deps,
+      readHead: async () => SHA_A,
+      exec: mockExec([vuln('v1', true)], []),
+    })
+    const r = await sentinel.tick(opts(dirs, ['--once']), {
+      ...deps,
+      readHead: async () => SHA_B,
+      exec: mockExec(null, []),
+    })
     assert.equal(r.exitCode, sentinel.EXIT.INFRA)
     assert.equal(JSON.parse(readFileSync(dirs.out, 'utf8')).lastCheckedSha, SHA_A)
   })
@@ -276,7 +389,14 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     const dirs = fixtureDirs()
     const leaky = {
       ...DEATH_MAP,
-      targets: [{ target: 'app-one', triggers: ['FUNNEL_CLIFF'], rawBody: SECRET_CANARY, path: dirs.runsDir }],
+      targets: [
+        {
+          target: 'app-one',
+          triggers: ['FUNNEL_CLIFF'],
+          rawBody: SECRET_CANARY,
+          path: dirs.runsDir,
+        },
+      ],
     }
     await sentinel.tick(opts(dirs, ['--once']), {
       readHead: async () => SHA_A,
@@ -286,7 +406,8 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     })
     const raw = readFileSync(dirs.out, 'utf8')
     assert.equal(raw.includes(SECRET_CANARY), false)
-    for (const p of [dirs.farmDir, dirs.runsDir, dirs.repo, dirs.tmpRoot]) assert.equal(raw.includes(p), false)
+    for (const p of [dirs.farmDir, dirs.runsDir, dirs.repo, dirs.tmpRoot])
+      assert.equal(raw.includes(p), false)
   })
 
   it('unparseable death-map output degrades to an error summary without failing the cycle', async () => {
@@ -294,7 +415,8 @@ describe('shadow-warm-farm-sentinel cycles', () => {
     const r = await sentinel.tick(opts(dirs, ['--once']), {
       readHead: async () => SHA_A,
       exec: async (cmd: string, args: string[]) => {
-        if (args.includes('scripts/recall-death-map.mjs')) return { code: 0, timedOut: false, stdout: 'not json' }
+        if (args.includes('scripts/recall-death-map.mjs'))
+          return { code: 0, timedOut: false, stdout: 'not json' }
         return mockExec([vuln('v1', true)], [])(cmd, args)
       },
       log: () => {},

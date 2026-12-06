@@ -62,7 +62,8 @@ export function parseCli(argv) {
   if (values.once && values.watch) throw new UsageError('pass only one of --once / --watch')
   if (values['interval-sec'] !== undefined && !values.watch)
     throw new UsageError('--interval-sec only applies to --watch')
-  const intervalSec = values['interval-sec'] === undefined ? DEFAULT_INTERVAL_SEC : Number(values['interval-sec'])
+  const intervalSec =
+    values['interval-sec'] === undefined ? DEFAULT_INTERVAL_SEC : Number(values['interval-sec'])
   if (!Number.isInteger(intervalSec) || intervalSec <= 0)
     throw new UsageError('--interval-sec must be a positive integer')
   return {
@@ -130,7 +131,9 @@ export function readScorecard(path) {
     const doc = JSON.parse(readFileSync(path, 'utf8'))
     return doc && doc.schema === SCHEMA ? doc : null
   } catch {
-    process.stderr.write('shadow-warm-farm-sentinel: previous scorecard unreadable; treating as first run\n')
+    process.stderr.write(
+      'shadow-warm-farm-sentinel: previous scorecard unreadable; treating as first run\n',
+    )
     return null
   }
 }
@@ -154,7 +157,9 @@ export function extractCeiling(ub) {
     total: Number(agg.totalCases ?? ran.length),
     vulnConfirmed: vulns.filter(c => c.confirmed === true).length,
     vulnTotal: vulns.length,
-    cleanTwinFp: Number(agg.cleanTwinFp ?? ran.filter(c => !c.expectedConfirmed && c.confirmed).length),
+    cleanTwinFp: Number(
+      agg.cleanTwinFp ?? ran.filter(c => !c.expectedConfirmed && c.confirmed).length,
+    ),
     skipped: Number(agg.skipped ?? cases.length - ran.length),
     failedCases: ran
       .filter(c => !c.passed)
@@ -173,7 +178,8 @@ export function extractDeathMap(report) {
   const b = report?.rankedBottleneck ?? null
   const targets = Array.isArray(report?.targets) ? report.targets : []
   const triggerCounts = {}
-  for (const t of targets) for (const trig of t.triggers ?? []) triggerCounts[trig] = (triggerCounts[trig] ?? 0) + 1
+  for (const t of targets)
+    for (const trig of t.triggers ?? []) triggerCounts[trig] = (triggerCounts[trig] ?? 0) + 1
   return {
     topFunnelCliff: b
       ? { target: String(b.target), cliff: String(b.cliff), cliffScore: Number(b.cliffScore) }
@@ -214,7 +220,18 @@ export function plannedCommands(opts, tmpJson = '<kovo-tmp>/upper-bound.json') {
     {
       step: 'upper-bound',
       cmd: 'npx',
-      args: ['tsx', 'scripts/oracle-upper-bound.ts', '--mode', 'farm', '--farm-dir', opts.farmDir, '--verifier', 'stub', '--out', tmpJson],
+      args: [
+        'tsx',
+        'scripts/oracle-upper-bound.ts',
+        '--mode',
+        'farm',
+        '--farm-dir',
+        opts.farmDir,
+        '--verifier',
+        'stub',
+        '--out',
+        tmpJson,
+      ],
     },
   ]
   if (opts.runsDir)
@@ -243,17 +260,30 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
   const now = deps.now ?? (() => new Date())
   const log = deps.log ?? (l => process.stdout.write(`${l}\n`))
   if (opts.dryRun) {
-    log(JSON.stringify({ dryRun: true, sha: headSha.slice(0, 12), previousSha: previous?.lastCheckedSha?.slice(0, 12) ?? null, plan: plannedCommands(opts).map(p => p.step) }))
+    log(
+      JSON.stringify({
+        dryRun: true,
+        sha: headSha.slice(0, 12),
+        previousSha: previous?.lastCheckedSha?.slice(0, 12) ?? null,
+        plan: plannedCommands(opts).map(p => p.step),
+      }),
+    )
     return { exitCode: EXIT.GREEN, card: null }
   }
   const startedAt = now()
-  const scratch = mkdtempSync(join(deps.tmpRoot ?? resolveKovoTmpDir(process.env), 'shadow-warm-farm-'))
+  const scratch = mkdtempSync(
+    join(deps.tmpRoot ?? resolveKovoTmpDir(process.env), 'shadow-warm-farm-'),
+  )
   const env = { ...process.env, TMPDIR: dirname(scratch), KOVO_TMPDIR: dirname(scratch) }
   delete env.KOVO_LLM_CASSETTE_RECORD
   try {
     const tmpJson = join(scratch, 'upper-bound.json')
     const [ubCmd, dmCmd] = plannedCommands(opts, tmpJson)
-    const ubRun = await exec(ubCmd.cmd, ubCmd.args, { cwd: opts.repo, env, timeoutMs: UPPER_BOUND_TIMEOUT_MS })
+    const ubRun = await exec(ubCmd.cmd, ubCmd.args, {
+      cwd: opts.repo,
+      env,
+      timeoutMs: UPPER_BOUND_TIMEOUT_MS,
+    })
     let ub = null
     try {
       ub = JSON.parse(readFileSync(tmpJson, 'utf8'))
@@ -268,9 +298,16 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
     const ceiling = extractCeiling(ub)
     let deathMap = null
     if (dmCmd && dirExists(opts.runsDir)) {
-      const dm = await exec(dmCmd.cmd, dmCmd.args, { cwd: opts.repo, env, timeoutMs: DEATH_MAP_TIMEOUT_MS })
+      const dm = await exec(dmCmd.cmd, dmCmd.args, {
+        cwd: opts.repo,
+        env,
+        timeoutMs: DEATH_MAP_TIMEOUT_MS,
+      })
       try {
-        deathMap = dm.code === 0 ? extractDeathMap(JSON.parse(String(dm.stdout).trim())) : { error: `exit_${dm.code}` }
+        deathMap =
+          dm.code === 0
+            ? extractDeathMap(JSON.parse(String(dm.stdout).trim()))
+            : { error: `exit_${dm.code}` }
       } catch {
         deathMap = { error: 'unparseable_json' }
       }
@@ -284,7 +321,9 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
       durationMs: now().getTime() - startedAt.getTime(),
       upperBoundExit: ubRun.code,
       ceiling,
-      verifierCeilingPct: ceiling.vulnTotal ? Math.round((ceiling.vulnConfirmed / ceiling.vulnTotal) * 1000) / 10 : 0,
+      verifierCeilingPct: ceiling.vulnTotal
+        ? Math.round((ceiling.vulnConfirmed / ceiling.vulnTotal) * 1000) / 10
+        : 0,
       previousCeiling: previous?.ceiling
         ? { vulnConfirmed: previous.ceiling.vulnConfirmed, vulnTotal: previous.ceiling.vulnTotal }
         : null,
@@ -304,7 +343,8 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
 export async function tick(opts, deps = {}) {
   const head = await (deps.readHead ?? (r => readHeadSha(r, deps.exec)))(opts.repo)
   const previous = readScorecard(opts.out)
-  if (!shouldCheck(head, previous, opts.mode)) return { skipped: true, exitCode: EXIT.GREEN, card: previous }
+  if (!shouldCheck(head, previous, opts.mode))
+    return { skipped: true, exitCode: EXIT.GREEN, card: previous }
   return { skipped: false, ...(await runCheck(opts, head, previous, deps)) }
 }
 
@@ -313,11 +353,15 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   try {
     opts = parseCli(argv)
   } catch (error) {
-    process.stderr.write(`shadow-warm-farm-sentinel: ${String(error.message).slice(0, 240)}\n${USAGE}\n`)
+    process.stderr.write(
+      `shadow-warm-farm-sentinel: ${String(error.message).slice(0, 240)}\n${USAGE}\n`,
+    )
     return EXIT.USAGE
   }
   if (!dirExists(opts.farmDir) || !dirExists(opts.repo)) {
-    process.stderr.write('shadow-warm-farm-sentinel: --farm-dir and --repo must be existing directories\n')
+    process.stderr.write(
+      'shadow-warm-farm-sentinel: --farm-dir and --repo must be existing directories\n',
+    )
     return EXIT.USAGE
   }
   if (opts.mode === 'once') return (await tick(opts, deps)).exitCode
@@ -335,7 +379,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       try {
         last = (await tick(opts, deps)).exitCode
       } catch (error) {
-        process.stderr.write(`shadow-warm-farm-sentinel: tick failed: ${String(error?.message).slice(0, 160)}\n`)
+        process.stderr.write(
+          `shadow-warm-farm-sentinel: tick failed: ${String(error?.message).slice(0, 160)}\n`,
+        )
         last = EXIT.INFRA
       }
       if (!stop && i + 1 < maxTicks) await sleep(opts.intervalSec * 1000)
