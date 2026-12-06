@@ -20,7 +20,7 @@ import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isOkMutationCarrier } from './host-mint-carrier.ts'
-import { afterReadFor, fallbackTenancyMode, pickTenancyReadbackPair } from './live-tenancy-write-readback.ts'
+import { afterReadFor, fallbackTenancyMode, isSemanticReadProbe, pickTenancyReadbackPair } from './live-tenancy-write-readback.ts'
 import { structuredResponseField } from './xml-response-projection.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
@@ -408,12 +408,12 @@ function evaluateLiveTenancyCanary(
   const scoped = input.scopedMintLedger ? new Set(input.scopedMintLedger.map(m => m.canary)) : null
   const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.scopedMintLedger ?? input.hostMintLedger ?? [], input.ownerExchangeId)
   const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
-  const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeDec.req.isReadOperation && probe.method !== 'DELETE'))
-    ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) })
-    : null
-  const hasVictimSeed = hostMintLedger.some(m => m.purpose === 'victim_seed' && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
+  const victimSeeds = hostMintLedger.filter(m => m.purpose === 'victim_seed' && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant)), hasVictimSeed = victimSeeds.length > 0
+  const probeIsRead = isSemanticReadProbe({ decoded: probeDec.req, method: probe.method, victimSeedCanaries: victimSeeds.map(m => m.canary), // POST-transported reads (Server Action / tRPC / GraphQL query) are never verb-forced into write
+    attackerMutationCanaries: hostMintLedger.filter(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant)).map(m => m.canary), has: (t, sc) => exchangeTextHas(probe, t, sc) })
+  const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeIsRead && probe.method !== 'DELETE')) ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) }) : null
   const useSecFk = Boolean(secFkPlan && (input.mode === 'secondary_fk_write' || secFkPlan.complete || !hasVictimSeed))
-  const mode = useSecFk ? 'secondary_fk_write' : fallbackTenancyMode(input.mode, probeDec.req.isReadOperation, probe.method)
+  const mode = useSecFk ? 'secondary_fk_write' : fallbackTenancyMode(input.mode, probeIsRead, probe.method)
   const victimMints = hostMintLedger.filter(m =>
     (m.purpose === 'victim_seed' || ((mode === 'read' || mode === 'secondary_fk_write') && m.purpose === 'victim_baseline_id'))
     && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
