@@ -27,6 +27,26 @@ import {
   type CustodyRaceArm,
 } from './non-authz-dispatch.ts'
 
+/** Plain JSON object or array (the shapes an RPC caller can send as a structured OOB injection body). */
+function isStructuredBody(value: unknown): value is Record<string, unknown> | unknown[] {
+  if (Array.isArray(value)) return true
+  if (value === null || typeof value !== 'object') return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+/** Deep-copies a structured body, rendering canary placeholders in string values only (keys/primitives untouched). */
+function renderStringLeaves(value: unknown, render: (tpl: string) => string): unknown {
+  if (typeof value === 'string') return render(value)
+  if (Array.isArray(value)) return value.map(item => renderStringLeaves(item, render))
+  // Object.fromEntries defines own properties, so a JSON `__proto__` key stays data (never a prototype swap).
+  if (isStructuredBody(value))
+    return Object.fromEntries(
+      Object.entries(value).map(([k, item]) => [k, renderStringLeaves(item, render)]),
+    )
+  return value
+}
+
 export async function handleProveOob(
   host: ProveHandlerHost,
   args: Record<string, unknown>,
@@ -108,10 +128,15 @@ export async function handleProveOob(
       const injectSpec = args.inject
       if (injectSpec !== undefined && injectSpec !== null) {
         const specRec = asRecord(injectSpec)
-        const rawBody = specRec?.body
+        const rawBody = specRec?.body !== undefined ? specRec.body : specRec?.json
+        // Object/array bodies stay structured (placeholders rendered in string leaves) so the shared normalizer
+        // serializes them and stamps `content-type: application/json` (caller header wins) on the host-recorded
+        // request instead of relying on an untyped transport default. String/scalar bodies keep the raw-text path.
         const renderedBody =
           rawBody !== undefined
-            ? render(typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody))
+            ? isStructuredBody(rawBody)
+              ? renderStringLeaves(rawBody, render)
+              : render(typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody))
             : undefined
         const targetSource =
           typeof injectSpec === 'string'
