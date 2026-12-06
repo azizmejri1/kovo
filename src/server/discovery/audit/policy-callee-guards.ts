@@ -180,10 +180,16 @@ export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestG
 
 const ROLE_WORD_RE = /role|admin|owner|staff|superuser|manager|maintainer|moderator/i
 const GRANT_RE = /^(?:return\s+(?:await\s+)?(?:true\b|next\s*\((?!\s*(?:new\b|err))|handler\s*\(|resolve\s*\()|(?:await\s+)?next\s*\(\s*\))/i
-/** Error-passing / halting deny statements (`next(new ForbiddenError())`, `next(err)`, Sinatra `halt`, Ruby `return nil`). */
-const DENY_NEXT_RE = /^(?:halt\b|return\s+nil\b|(?:return\s+)?next\s*\(\s*(?:new\b|err))/i
-const DENY_STMT_RE = /^(?:throw\b|raise\b|abort\b|deny\b|return\s+(?:false|null|none)\b|(?:return\s+)?(?:res|response|reply|ctx|c)\.(?:status|code|sendStatus)\(\s*40[13]|return\b.*\b(?:40[13]|forbidden|unauthori[sz]ed|permissiondenied|accessdenied)\b|head\s*\(?\s*:forbidden|render\b.*:forbidden)/i
+/** Halting deny statements (`throw`, `next(new ForbiddenError())`, `next(err)`, Sinatra `halt`, Ruby `return nil`, `res.status(403)`). */
+const DENY_NEXT_RE =
+  /^(?:halt\b|return\s+nil\b|(?:return\s+)?next\s*\(\s*(?:new\b|err)|throw\b|raise\b|abort\b|deny\b|return\s+(?:false|null|none)\b|(?:return\s+)?(?:res|response|reply|ctx|c)\.(?:status|code|sendStatus)\(\s*40[13])/i
+/** Named deny returns / renders, incl. Go writers (`c.JsonApiErr(403, ..)`, `http.Error(w, .., http.StatusForbidden)`, `c.AbortWithStatus(401)`). */
+const DENY_STMT_RE =
+  /^(?:return\b.*\b(?:40[13]|forbidden|unauthori[sz]ed|permissiondenied|accessdenied)\b|head\s*\(?\s*:forbidden|render\b.*:forbidden|(?:\w+\.)?(?:JsonApiErr|Abort\w*|WriteHeader|(?:http|response)\.Error)\(.*?\b(?:40[13]|Status(?:Forbidden|Unauthorized)))/i
 const isDenyStatement = (stmt: string): boolean => DENY_STMT_RE.test(stmt) || DENY_NEXT_RE.test(stmt)
+/** Local data-scoping statement (`coreFilter = "1"`, `filter := x`, `scope = scope.where(..)`, `@items <<`): narrows data, never denies. */
+const ASSIGN_STMT_RE = /^(?:(?:let|var|const|my|local)\s+)?[@$]{0,2}[A-Za-z_][\w$.@]*(?:\[[^\]]*\])?\s*(?:[-+*|&]?=(?![=~>])|:=|\|\|=|<<)/
+const PREFIX_COND_RE = /^\s*(?:\}\s*)?(?:else\s*)?(?:if|elif|elsif|unless)\b/
 /**
  * A privileged branch's consequent that GRANTS: `return true` / `next()`, or an early data return (`return this.svc.a(id)`,
  * `return ctx.db.project.findMany()`) that is not itself a deny (`return res.status(403)`, `return null`).
@@ -221,7 +227,7 @@ export function nonRestrictiveRoleCheck(before: string, matched: string, after: 
   const [cond, tail] = conditionOf(lineBefore, `${matched}${after}`)
   const parts = cond.split(negated ? /&&|\band\b/ : /\|\||\bor\b/)
   if (parts.length > 1 && parts.some(p => p.trim() && !ROLE_WORD_RE.test(p))) return true
-  if (negated || /\bunless\b/.test(lineBefore)) return false
+  if (negated || /\bunless\b/.test(lineBefore)) return scopesDataOnMiss(lineBefore, `${matched}${after}`, post)
   const postfix = /\b(return\s+\S[^;]*?|next)\s+if\b[^;]*$/.exec(lineBefore)?.[1]
   if (!postfix && !/\b(?:if|elif|elsif)\b/.test(lineBefore)) return false
   const lines = stmtLines(post), inline = postfix ? '' : tail.replace(/^\s*:?\s*\{?\s*/, '').trim()
@@ -235,9 +241,33 @@ export function nonRestrictiveRoleCheck(before: string, matched: string, after: 
  * Python `cond: stmt` tail), else its next statement line, is a deny statement. One deny grammar with {@link nonRestrictiveRoleCheck}.
  */
 export function deniesOnMatch(lineBefore: string, matchedAndAfter: string, post: string): boolean {
+  return isDenyStatement(consequentStatements(lineBefore, matchedAndAfter, post)[0] ?? '')
+}
+
+/**
+ * Consequent statements of the `if` / `unless` holding a match: the inline tail after the balanced condition, a one-line
+ * brace block (`if !c.HasRole(x) { f = "1" }`), or a Python `cond: stmt` tail (never a Ruby `:symbol`), then the next lines.
+ */
+function consequentStatements(lineBefore: string, matchedAndAfter: string, post: string): string[] {
   const [cond, tail] = conditionOf(lineBefore, matchedAndAfter)
-  const inline = (tail || /(?<!:):(?!:)\s*(\S.*)$/.exec(cond)?.[1] || '').replace(/^\s*:?\s*\{?\s*/, '').trim()
-  return isDenyStatement(inline || stmtLines(post)[0] || '')
+  const block = /^[^{}]*\{\s*([^{}]*?\S)\s*\}\s*$/.exec(matchedAndAfter)?.[1]
+  const inline = (tail || block || /(?<!:):(?![:\w])\s*(\S.*)$/.exec(cond)?.[1] || '').replace(/^\s*:?\s*\{?\s*/, '').trim()
+  const lines = stmtLines(post)
+  return inline ? [inline, ...lines] : lines
+}
+
+/**
+ * A NEGATED role check (`if !c.HasRole(ADMIN) {`, `unless user.admin?`, `scope = x unless admin?`) whose consequent only
+ * narrows data (assignment) and is not followed by a deny scopes results for non-privileged callers: never a role guard.
+ * A denying consequent, an unrecognized one, or a negation outside an `if` / `unless` keeps today's (restrictive) behavior.
+ */
+function scopesDataOnMiss(lineBefore: string, matchedAndAfter: string, post: string): boolean {
+  if (!PREFIX_COND_RE.test(lineBefore)) {
+    const postfix = /^\s*(\S.*?)\s+(?:if|unless)\b/.exec(lineBefore)?.[1]
+    return postfix !== undefined && ASSIGN_STMT_RE.test(postfix) && !isDenyStatement(postfix)
+  }
+  const [first = '', next = ''] = consequentStatements(lineBefore, matchedAndAfter, post)
+  return ASSIGN_STMT_RE.test(first) && !isDenyStatement(first) && !isDenyStatement(next)
 }
 
 /** Sentinel class prefix for `@Controller(SOME_CONST)` / multi-line / template prefixes the extractor cannot resolve. */
