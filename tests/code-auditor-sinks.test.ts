@@ -243,6 +243,51 @@ describe('code auditor sink index: sibling auth-guard asymmetry', () => {
     )
   })
 
+  it('flags chained Hono registrations; schema validators are never guards', () => {
+    withRepo(
+      {
+        'src/routes/files.ts': [
+          "import { Hono } from 'hono'",
+          "export const filesRoute = new Hono().post('/a', authMw, h).post('/b', authMw, h).post('/c', sValidator('form', S), h)",
+        ].join('\n'),
+        'src/routes/multi.ts': [
+          "import { Hono } from 'hono'",
+          'export const uploadRoutes = new Hono()',
+          "  .post('/a', authMw, zValidator('json', A), h)",
+          "  .post('/b', authMw, h)",
+          "  .post('/c', zValidator('form', C), h)",
+          "uploadRoutes.post('/d', authMw, h)",
+        ].join('\n'),
+        'src/routes/validators-only.ts': [
+          "import { Hono } from 'hono'",
+          "export const r = new Hono().post('/a', sValidator('form', S), h).post('/b', sValidator('form', S), h).post('/c', h)",
+        ].join('\n'),
+        'src/lib/not-routes.ts': [
+          "const x = build().get('key')",
+          "const y = build().get('other')",
+        ].join('\n'),
+      },
+      dir => {
+        const byFile = Object.fromEntries(
+          buildCodeAuditorSinkIndex(dir).guardAsymmetries.map(a => [a.file, a]),
+        )
+        assert.deepEqual(byFile['src/routes/files.ts'], {
+          file: 'src/routes/files.ts',
+          wrapper: 'authMw',
+          guardedHandlers: 2,
+          unguardedLines: [2],
+        })
+        assert.deepEqual(byFile['src/routes/multi.ts'], {
+          file: 'src/routes/multi.ts',
+          wrapper: 'authMw',
+          guardedHandlers: 3,
+          unguardedLines: [5],
+        })
+        assert.deepEqual(Object.keys(byFile).sort(), ['src/routes/files.ts', 'src/routes/multi.ts'])
+      },
+    )
+  })
+
   it('flags decorator-guarded Flask, Spring and tRPC siblings', () => {
     withRepo(
       {

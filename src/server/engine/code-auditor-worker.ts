@@ -19,7 +19,8 @@
  * Two audit tracks run interleaved: Track 1 diffs auth / tenant / role middleware across sibling handlers (AuthZ,
  * BOLA / BFLA, CWE-306) and Track 2 traces user input into SQL / template / outbound-fetch / file / command sinks. The
  * kickoff carries a compact entrypoint index built from the host-known protocol surface (paired Server Action export
- * -> Next-Action id, tRPC / GraphQL operations, unpremised role / guard anomalies), absent when the surface is empty.
+ * -> Next-Action id, tRPC / GraphQL operations, unpremised role / guard / missing-authentication anomalies, mutating
+ * static HTTP routes, lead-targeted first; `code-auditor-entrypoint-lanes.ts`), absent when the surface is empty.
  * `emit_blueprint` validates `actionId` against that pairing and `proofPath` against the staged `ctx.prove.*` SDK.
  */
 import type { Tool } from '@earendil-works/pi-ai'
@@ -38,11 +39,11 @@ import {
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
 import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
+import { entrypointIndexLanes } from './code-auditor-entrypoint-lanes.ts'
 import {
   dryStreakNudge,
   isDryStreakCheckpoint,
   recordAuditorReadFile,
-  sinkHypothesisLane,
   unauditedHypothesisTargets,
 } from './code-auditor-nudges.ts'
 import { createContextCompactor } from './context-compactor.ts'
@@ -58,7 +59,6 @@ import {
   allocatePromptBudget,
   PROMPT_BUDGET_ALLOCATED_EVENT,
   promptLineChars,
-  type PromptLane,
 } from './prompt-budget.ts'
 import { fitPagedToolResult, resolveToolResultBytes } from './source-tools.ts'
 import {
@@ -263,6 +263,9 @@ const codeAuditorRules = (toolNames: readonly string[]): string =>
   'argument rebinding). A handler that skips the ' +
   `authentication its siblings enforce gets vulnClass missing_authentication with proofPath ${proofRef('isolation')}: ` +
   'authGap names the guarded sibling verb + route, requestShape gives the body and content-type (multipart included). ' +
+  "For a form / file-upload handler (sValidator('form', ...), zValidator('form', ...), multer), requestShape names " +
+  'multipart/form-data, the exact form field name(s) and the file MIME type, plus an Origin header set to the ' +
+  'in-scope origin when CSRF middleware is mounted. ' +
   'GraphQL resolvers: method "POST", endpoint the GraphQL mount path (e.g. /graphql), operation the ' +
   `query / mutation field name, sinkFile + sinkLine at the resolver method, proofPath ${proofRef('mutation')} (writes) ` +
   `or ${proofRef('isolation')} (reads); a confirmed sibling guard omission or weak_or_missing_role_guard hypothesis is ` +
@@ -289,71 +292,6 @@ function renderAuditorSystem(host: CodeAuditorHost, toolNames: readonly string[]
   return [codeAuditorRules(toolNames), origins, host.knowledge.architectureMap]
     .filter(Boolean)
     .join('\n')
-}
-
-const at = (file: string | undefined, line: number | undefined): string =>
-  file ? ` @ ${file}${line !== undefined && line > 0 ? `:${line}` : ''}` : ''
-
-/** Index lanes: unpremised AuthZ anomalies, paired Server Actions (paired ids first), and tRPC / GraphQL operations. */
-function entrypointIndexLanes(knowledge: AppKnowledgeIndex): PromptLane[] {
-  const { surface } = knowledge
-  const anomalies = [
-    ...surface.rolePremises
-      .filter(p => !p.hostVerified)
-      .map(
-        p =>
-          `role-premise ${p.operationKey} requires ${p.requiredRoles.join('|')} (${p.reason}, ${p.confidence})` +
-          at(p.file, p.line),
-      ),
-    ...knowledge.entries
-      .filter(e => e.kind === 'guard_asymmetry')
-      .map(e => `guard-asymmetry ${e.summary}${at(e.file, e.line)}`),
-  ]
-  const paired = surface.serverActions.filter(a => a.actionId && !a.sourceOnly)
-  const unpaired = surface.serverActions.filter(a => !a.actionId || a.sourceOnly)
-  const actions = [
-    ...paired.map(
-      a =>
-        `${a.exportName ?? '(unnamed export)'} -> ${a.actionId} (POST ${a.page ?? '/'} @ ${a.origin})` +
-        `${a.policyBound ? ' [role-guard lead]' : ''}${at(a.file, a.line)}`,
-    ),
-    ...unpaired.map(
-      a =>
-        `${a.exportName ?? '(unnamed export)'} -> (no live id paired; source only)${at(a.file, a.line)}`,
-    ),
-  ]
-  const operations = [
-    ...surface.trpcProcedures.map(
-      t => `trpc ${t.kind} ${t.procedure} -> ${t.method} ${t.path} @ ${t.origin}`,
-    ),
-    ...surface.graphqlOperations.map(
-      op => `graphql ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field} @ ${op.mount}`,
-    ),
-  ]
-  return [
-    sinkHypothesisLane(knowledge),
-    {
-      id: 'auditor_authz_anomalies',
-      priority: 1,
-      header: `## Unpremised RBAC / tenant anomalies (Track 1 seeds) (${anomalies.length})`,
-      items: anomalies,
-      reach: 'repo_search kinds [role_premise, live_route]',
-    },
-    {
-      id: 'auditor_server_actions',
-      priority: 1,
-      header: `## Server Actions: export -> Next-Action id (${actions.length})`,
-      items: actions,
-      reach: 'repo_search kinds [server_action]',
-    },
-    {
-      id: 'auditor_rpc_operations',
-      priority: 1,
-      header: `## tRPC / GraphQL operations (${operations.length})`,
-      items: operations,
-      reach: 'repo_search kinds [live_route, sdl_operation]',
-    },
-  ]
 }
 
 const ENTRYPOINT_INDEX_TITLE =

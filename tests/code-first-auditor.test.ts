@@ -641,6 +641,92 @@ describe('Code Auditor entrypoint index + two-track blueprints', () => {
     assert.ok(!kickoffText(requests[0]!).includes('Code Auditor entrypoint index'))
   })
 
+  it('a tRPC-heavy surface never crowds out an unguarded static upload route or a missing-auth hypothesis', async () => {
+    const staticRoute = (method: string, path: string, guards: string, line: number) => ({
+      id: `ir:src/routes/files.ts:${line}`,
+      kind: 'static_route' as const,
+      method,
+      pathTemplate: path,
+      file: 'src/routes/files.ts',
+      line,
+      summary: `hono ${method} ${path} guards=${guards}`,
+      tokens: [],
+    })
+    const missingAuth = {
+      id: 'h_upload',
+      family: 'route_auth',
+      kind: 'missing_authentication',
+      file: 'src/routes/files.ts',
+      line: 30,
+      entrypointFile: 'src/routes/files.ts',
+      entrypointLine: 28,
+      entrypointKind: 'http',
+      operationKey: 'http:POST /api/uploads/pdf',
+      hops: 0,
+      unboundParams: [],
+      codeSlice: '',
+      suggestedOracle: 'missing_authentication',
+      summary: 'handler omits the authentication middleware its siblings mount',
+      guardedSibling: 'POST /api/files',
+      requestShapeHint: 'multipart/form-data field file (application/pdf)',
+    }
+    const trpcHeavy: AppKnowledgeIndex = {
+      ...base,
+      entries: [
+        ...base.entries,
+        staticRoute('POST', '/api/files', 'authMw', 12),
+        staticRoute('POST', '/api/auth/login', 'none', 8),
+        staticRoute('GET', '/api/files/:id', 'none', 20),
+        staticRoute('POST', '/api/uploads/pdf', 'none', 28),
+      ],
+      surface: {
+        ...base.surface,
+        sinkHypotheses: [missingAuth as unknown as CompiledSinkHypothesis],
+        trpcProcedures: Array.from({ length: 2_000 }, (_, i) => ({
+          procedure: `router${i}.procedureWithAVeryDescriptiveName${i}`,
+          kind: 'mutation' as const,
+          origin: A,
+          method: 'POST',
+          path: `/api/trpc/router${i}.procedureWithAVeryDescriptiveName${i}`,
+        })),
+      },
+    }
+    const { requests, events } = await runAuditor(trpcHeavy, async () => ({
+      actions: [{ tool: 'complete', reason: 'done' }],
+    }))
+    const kickoff = kickoffText(requests[0]!)
+    const allocated = events.find(
+      e =>
+        e.kind === 'swarm.prompt_budget.allocated' &&
+        e.detail.surface === 'code_auditor_entrypoint_index',
+    )
+    assert.ok(allocated, 'index allocation emits prompt-budget telemetry')
+    assert.ok(
+      kickoff.includes('trpc mutation router0.') && !kickoff.includes('router1999.'),
+      'the tRPC lane is trimmed to the budget',
+    )
+    assert.ok(
+      kickoff.includes(
+        'missing-authentication http:POST /api/uploads/pdf @ src/routes/files.ts:28 (oracle missing_authentication): ' +
+          'handler omits the authentication middleware its siblings mount [guarded sibling: POST /api/files] ' +
+          '[request shape: multipart/form-data field file (application/pdf)]',
+      ),
+      'the missing-auth hypothesis leads the AuthZ anomalies lane with its hints',
+    )
+    assert.match(kickoff, /## Mutating HTTP routes, lead-targeted first/)
+    const upload = kickoff.indexOf(
+      'hono POST /api/uploads/pdf guards=none @ src/routes/files.ts:28',
+    )
+    const guarded = kickoff.indexOf('hono POST /api/files guards=authMw @ src/routes/files.ts:12')
+    assert.ok(
+      upload >= 0 && guarded > upload,
+      'the hypothesis-targeted upload route ranks ahead of its guarded sibling',
+    )
+    assert.ok(!kickoff.includes('POST /api/auth/login guards='), 'auth-infra routes are excluded')
+    assert.ok(!kickoff.includes('GET /api/files/:id guards='), 'reads are not mutation seeds')
+    assert.match(requests[0]!.system, /form \/ file-upload handler .*multipart\/form-data/)
+  })
+
   /** Exactly what the live driver hands the auditor for a text-only (zero tool call) assistant turn. */
   const textOnlyTurn = (text: string) => ({
     actions: extractActionsFromContent([{ type: 'text', text }]),
