@@ -601,9 +601,11 @@ async function settleWitnessReplay(
   ids: readonly string[],
   mode: TraceMode,
   oracle: string | undefined,
+  taintLogs: readonly HostFactLog[] = [],
 ): Promise<VerifyFindingOutcome> {
   const replay = await replayTraceWithHostCanaries({
     sourceLog,
+    ...(taintLogs.length > 0 ? { taintLogs } : {}),
     exchangeIds: ids,
     personas: deps.personas,
     transport: deps.transport,
@@ -677,7 +679,9 @@ async function verifyScriptTrace(
     : witnessFallbackIds(res.witnessFallback, deps.allowedOrigins)
   if (fallback) {
     const authzOracle = oracle && isAuthzVerifyFindingOracle(oracle) ? oracle : undefined
-    return settleWitnessReplay(args, deps, fallback.factLog, fallback.ids, 'D', authzOracle)
+    // The fresh transcript log misses invites the session sent earlier: scan the run log for tenant poisoning too.
+    const taint = fallback.factLog === deps.factLog ? [] : [deps.factLog]
+    return settleWitnessReplay(args, deps, fallback.factLog, fallback.ids, 'D', authzOracle, taint)
   }
   const hostVulnClass = res.confirmed ? hostScriptProofVulnClass(res) : null
   if (res.confirmed && !hostVulnClass)

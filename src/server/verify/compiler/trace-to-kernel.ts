@@ -167,6 +167,8 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Re-send the terminal request via http_send as an approved attacker persona (anon/unattributed exchanges cannot be the terminal) and cite that hostExchangeId.',
   no_victim_setup:
     'Cite the victim write that created the target object (or run it first via http_send); for a same-tenant role bypass on a create/config action, cite the privileged persona running the same request and use oracle intra_tenant_rbac_bfla.',
+  victim_setup_failed:
+    'The replayed victim create was refused or errored: re-run the victim setup so it succeeds, then cite it.',
   victim_seed_slot_missing:
     'Have the victim create the object with a free-text field (name, label, description) so the host can seed a canary into it.',
   reproducer_step_ref_unresolved:
