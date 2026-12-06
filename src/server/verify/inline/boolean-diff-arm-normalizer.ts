@@ -1,7 +1,10 @@
 /**
  * Structural arm normalizer for `ctx.prove.booleanDiff` (`prove.differential`, mode `boolean`).
  */
-import type { BooleanPairStyle } from '../../kernel/support/boolean-pair.ts'
+import {
+  verifyBooleanArmBaseParity,
+  type BooleanPairStyle,
+} from '../../kernel/support/boolean-pair.ts'
 import {
   parseBooleanPredicate,
   parseStandaloneBooleanPredicate,
@@ -20,6 +23,7 @@ import {
 export type BooleanParityDefect =
   | 'empty_boolean_base'
   | 'missing_boolean_base'
+  | 'invalid_boolean_base_object'
   | 'baseline_base_value_mismatch'
   | 'arm_base_value_mismatch'
   | 'baseline_arm_identity_mismatch'
@@ -31,13 +35,6 @@ export type BooleanParityDefect =
   | 'missing_host_boolean_pair'
   | 'arm_identity_parity'
 
-export type BooleanBaseSource =
-  | 'explicit'
-  | 'request_object'
-  | 'baseline_arm'
-  | 'literal_predicate'
-  | 'embedded_placeholder'
-
 export type BooleanDiffNormalizationResult =
   | {
       readonly ok: true
@@ -45,10 +42,6 @@ export type BooleanDiffNormalizationResult =
       readonly baseValue: string
       readonly args: Record<string, unknown>
       readonly differingParam: string
-      readonly baselineSynthesized: boolean
-      readonly baseDerivedFrom: BooleanBaseSource
-      readonly normalizedEmbedding: boolean
-      readonly convertedLiteralPredicate: boolean
       readonly preferredStyle: BooleanPairStyle | null
     }
   | { readonly ok: true; readonly kind: 'non_predicate_passthrough' }
@@ -67,6 +60,8 @@ const QD_CLASSES: ReadonlySet<string> = new Set(['sqli_boolean', 'sqli_error', '
 const DEFECT_HINTS: Readonly<Record<BooleanParityDefect, string>> = {
   empty_boolean_base: 'Pass a non-empty booleanBase or concrete baseline arm value.',
   missing_boolean_base: "Pass booleanBase: '<value>' or a concrete baseline arm on {p}.",
+  invalid_boolean_base_object:
+    "Object booleanBase must be a request target (path/url + query/json) carrying {p}; or pass booleanBase: '<value>'.",
   baseline_base_value_mismatch:
     'Match baseline {p} to booleanBase (with affixes), or omit baseline.',
   arm_base_value_mismatch: 'Share one base on {p}; use {{boolBase}}/{{boolTrue}}/{{boolFalse}}.',
@@ -224,15 +219,22 @@ export function normalizeBooleanDiffArgs(
   const bVal = baseN ? (paramMapFromArmArgs(baseN)[param] ?? '') : undefined
   let objB: string | null = null
   if (exp === null && asRecord(rawBase)) {
+    let baseTarget: Record<string, unknown>
     try {
-      const v = paramMapFromArmArgs(
-        normalizeArmTarget(defaultOrigin, rawBase, { sessionGroupRole: 'setup', session }),
-      )[param]
-      if (typeof v === 'string' && v.trim() && !BOOLEAN_PLACEHOLDERS.some(p => v.includes(p)))
-        objB = v
-    } catch {
-      objB = null
+      baseTarget = normalizeArmTarget(defaultOrigin, rawBase, {
+        sessionGroupRole: 'setup',
+        session,
+      })
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      return bad(
+        'invalid_boolean_base_object',
+        `Object booleanBase is not a request target: ${detail}`,
+      )
     }
+    const v = paramMapFromArmArgs(baseTarget)[param]
+    if (typeof v === 'string' && v.trim() && !BOOLEAN_PLACEHOLDERS.some(p => v.includes(p)))
+      objB = v
   }
   const rawExp = exp ?? objB,
     cPh = parsePh(cVal),
@@ -243,9 +245,6 @@ export function normalizeBooleanDiffArgs(
   const okHost = (
     baseValue: string,
     cTrue: boolean,
-    src: BooleanBaseSource,
-    emb: boolean,
-    lit: boolean,
     pref: BooleanPairStyle | null,
     keep = false,
   ): BooleanDiffNormalizationResult => ({
@@ -253,10 +252,6 @@ export function normalizeBooleanDiffArgs(
     kind: 'host_pair',
     baseValue,
     differingParam: param!,
-    baselineSynthesized: !baseN,
-    baseDerivedFrom: src,
-    normalizedEmbedding: emb,
-    convertedLiteralPredicate: lit,
     preferredStyle: pref,
     args:
       keep && baseN
@@ -280,17 +275,14 @@ export function normalizeBooleanDiffArgs(
       return bad('placeholder_affix_mismatch')
     const affix = Boolean(cPh.pre || cPh.suf),
       cTrue = cPh.tok === '{{boolTrue}}' || cPh.tok === '{{boolTrueSuffix}}'
-    let eff = '',
-      src: BooleanBaseSource = 'explicit'
+    let eff = ''
     if (suf && `${cPh.pre}${cPh.suf}`.trim()) {
       eff = `${cPh.pre}${cPh.suf}`
-      src = 'embedded_placeholder'
       if ((exp !== null && exp !== eff) || (bPh?.k === 'v' && bPh.v !== eff))
         return bad('baseline_base_value_mismatch')
     } else if (rawExp !== null) {
       eff = suf ? rawExp : `${cPh.pre}${rawExp}${cPh.suf}`
       if (bPh?.k === 'v' && bPh.v !== eff) return bad('baseline_base_value_mismatch')
-      src = affix && !suf ? 'embedded_placeholder' : exp !== null ? 'explicit' : 'request_object'
     } else if (bPh?.k === 'v') {
       if (!bPh.v.trim()) return bad('empty_boolean_base')
       if (
@@ -301,19 +293,10 @@ export function normalizeBooleanDiffArgs(
       )
         return bad('baseline_base_value_mismatch')
       eff = bPh.v
-      src = 'baseline_arm'
     } else return bad('missing_boolean_base')
     return !eff.trim()
       ? bad('empty_boolean_base')
-      : okHost(
-          eff,
-          cTrue,
-          src,
-          affix || suf,
-          false,
-          null,
-          full && !affix && bPh?.k === 'p' && !bPh.pre && !bPh.suf,
-        )
+      : okHost(eff, cTrue, null, full && !affix && bPh?.k === 'p' && !bPh.pre && !bPh.suf)
   }
 
   if (bPh?.k === 'p' && bPh.tok !== '{{boolBase}}') return bad('baseline_contains_predicate')
@@ -342,9 +325,6 @@ export function normalizeBooleanDiffArgs(
     return okHost(
       cP.baseValue,
       cP.truth,
-      'literal_predicate',
-      false,
-      true,
       q === null ? null : q === "'" ? 'single_quote' : q === '"' ? 'double_quote' : 'numeric',
     )
   }
@@ -362,4 +342,52 @@ export function normalizeBooleanDiffArgs(
   return exp !== null || hasPh || QD_CLASSES.has(vc)
     ? bad('missing_host_boolean_pair', undefined, 'host_boolean_pair_custody_missing')
     : { ok: true, kind: 'non_predicate_passthrough' }
+}
+
+type ArmParityInput = Parameters<typeof verifyBooleanArmBaseParity>[0]
+export type BooleanArmParityResult =
+  | Extract<ReturnType<typeof verifyBooleanArmBaseParity>, { ok: true }>
+  | { readonly ok: false; readonly reason: string; readonly parityDefect: BooleanParityDefect }
+
+/**
+ * Kernel boolean base-value parity verdict plus a typed `parityDefect`. The verdict is the kernel's alone; the
+ * defect is derived from the same structural facts the kernel branches on (predicate truth, base values, host pair),
+ * never from its `reason` prose, so hints cannot drift when the kernel rewords a rejection.
+ */
+export function checkBooleanArmBaseParity(input: ArmParityInput): BooleanArmParityResult {
+  const verdict = verifyBooleanArmBaseParity(input)
+  return verdict.ok
+    ? verdict
+    : { ok: false, reason: verdict.reason, parityDefect: armParityDefect(input) }
+}
+
+function armParityDefect(input: ArmParityInput): BooleanParityDefect {
+  const { controlValue: cv, variantValue: vv, baselineValue: bv, hostPair: hp } = input
+  if (hp) {
+    if (!hp.baseValue.trim()) return 'empty_boolean_base'
+    return bv !== undefined && bv !== hp.baseValue
+      ? 'baseline_base_value_mismatch'
+      : 'arm_base_value_mismatch'
+  }
+  const standalone = (raw: string, truth: boolean | null) =>
+    truth === null && parseStandaloneBooleanPredicate(raw) !== null
+  if (
+    bv !== undefined &&
+    (stripBooleanPredicateSuffix(bv).predicateTruth !== null || standalone(bv, null))
+  )
+    return 'baseline_contains_predicate'
+  const c = stripBooleanPredicateSuffix(cv),
+    v = stripBooleanPredicateSuffix(vv)
+  if (standalone(cv, c.predicateTruth) || standalone(vv, v.predicateTruth))
+    return 'standalone_predicate_forbidden'
+  const both = c.predicateTruth !== null && v.predicateTruth !== null
+  if (both && c.predicateTruth === v.predicateTruth) return 'same_truth_predicates'
+  // The arms agree on one base; the rejection is the baseline disagreeing with it.
+  const armBase = both ? c.baseValue : c.predicateTruth !== null ? vv : cv
+  const armsAgree = both
+    ? c.baseValue === v.baseValue
+    : (c.predicateTruth !== null ? c : v).baseValue === armBase
+  return armsAgree && bv !== undefined && bv !== armBase
+    ? 'baseline_base_value_mismatch'
+    : 'arm_base_value_mismatch'
 }

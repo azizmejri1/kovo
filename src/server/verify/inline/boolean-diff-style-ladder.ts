@@ -2,11 +2,7 @@
  * Bounded 3-style candidate ladder and preflight helpers for `prove.boolean_or_timing_diff`
  * (`ctx.prove.booleanDiff` / `ctx.prove.timingDiff`).
  */
-import {
-  mintHostBooleanPair,
-  verifyBooleanArmBaseParity,
-  type BooleanPairStyle,
-} from '../../kernel/support/boolean-pair.ts'
+import { mintHostBooleanPair, type BooleanPairStyle } from '../../kernel/support/boolean-pair.ts'
 import {
   normalizeStructuralTokens,
   structuralDiffNormalized,
@@ -18,7 +14,12 @@ import {
   type HostMintedTimingChallenge,
 } from '../../proof-receipt.ts'
 import { deferRunCleanup, liveRunScope } from '../../run-disposers.ts'
-import { booleanParityDefectHint, type BooleanParityDefect } from './boolean-diff-arm-normalizer.ts'
+import {
+  booleanParityDefectHint,
+  checkBooleanArmBaseParity,
+  type BooleanArmParityResult,
+  type BooleanParityDefect,
+} from './boolean-diff-arm-normalizer.ts'
 import {
   armPersonaOf,
   booleanStyleLadderForEmbedding,
@@ -98,7 +99,7 @@ export interface PreparedDifferentialPlan {
   readonly mode: 'boolean' | 'timing'
   readonly booleanPair: HostMintedBooleanPairChallenge | null
   readonly timingChallenge: HostMintedTimingChallenge | null
-  readonly boolParity: ReturnType<typeof verifyBooleanArmBaseParity> | null
+  readonly boolParity: BooleanArmParityResult | null
   readonly baseControlArgs: Record<string, unknown>
   readonly baseVariantArgs: Record<string, unknown>
   readonly baseBaselineArgs: Record<string, unknown> | null
@@ -119,7 +120,6 @@ export interface BooleanDiffPreflightRejection {
   readonly missingEvidence: readonly string[]
   readonly parityDefect?: BooleanParityDefect
   readonly hint?: string
-  readonly endpoint?: string | null
   readonly transcriptExchangeIds: readonly string[]
   readonly recordedAtMs: number
 }
@@ -175,16 +175,6 @@ export function consumeBooleanDiffPreflightRejection(
   return null
 }
 
-export function classifyBoolParityDefect(reason: string): BooleanParityDefect {
-  const low = reason.toLowerCase()
-  if (low.includes('standalone')) return 'standalone_predicate_forbidden'
-  if (low.includes('empty')) return 'empty_boolean_base'
-  if (low.includes('non-predicate')) return 'baseline_contains_predicate'
-  if (low.includes('opposite')) return 'same_truth_predicates'
-  if (low.includes('baseline')) return 'baseline_base_value_mismatch'
-  return 'arm_base_value_mismatch'
-}
-
 function recordBooleanRejection(
   host: ProveHandlerHost,
   verdict: Record<string, unknown>,
@@ -201,14 +191,12 @@ function recordBooleanRejection(
     ? verdict.missingEvidence.filter((m): m is string => typeof m === 'string')
     : []
   const hint = typeof verdict.hint === 'string' ? verdict.hint : undefined
-  const endpoint = typeof verdict.endpoint === 'string' ? verdict.endpoint : null
   recordBooleanDiffPreflightRejection(host.runId, {
     rejectedBy,
     reason,
     missingEvidence,
     ...(parityDefect ? { parityDefect } : {}),
     ...(hint ? { hint } : {}),
-    endpoint,
     transcriptExchangeIds: host.transcript.list().map(r => r.exchangeId),
   })
 }
@@ -407,14 +395,14 @@ export function prepareBooleanCandidate(
   const ctlP = paramMapFromArmArgs(baseControlArgs)
   const varP = paramMapFromArmArgs(baseVariantArgs)
   const baseP = baseBaselineArgs ? paramMapFromArmArgs(baseBaselineArgs) : null
-  const boolParity = verifyBooleanArmBaseParity({
+  const boolParity = checkBooleanArmBaseParity({
     controlValue: ctlP[parity.differingParam] ?? '',
     variantValue: varP[parity.differingParam] ?? '',
     ...(baseP ? { baselineValue: baseP[parity.differingParam] ?? '' } : {}),
     hostPair: booleanPair,
   })
   if (!boolParity.ok) {
-    const defect = classifyBoolParityDefect(boolParity.reason)
+    const defect = boolParity.parityDefect
     return {
       ok: false,
       response: rejectDifferential(

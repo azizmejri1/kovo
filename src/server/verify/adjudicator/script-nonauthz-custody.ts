@@ -28,10 +28,7 @@ import {
   nonAuthzScriptUsageHint,
   type NonAuthzOracleId,
 } from '../compiler/non-authz-trace-verify.ts'
-import {
-  consumeBooleanDiffPreflightRejection,
-  type BooleanDiffPreflightRejection,
-} from '../inline/boolean-diff-style-ladder.ts'
+import { consumeBooleanDiffPreflightRejection } from '../inline/boolean-diff-style-ladder.ts'
 import { dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import type { TranscriptAdjudicationOutcome } from './transcript-adjudicator.ts'
 
@@ -125,7 +122,6 @@ export function adjudicateScriptNonAuthzCustody(
   hostTranscript: HostSignedTranscript,
   runId: string,
   exchangeOrigins: ReadonlyMap<string, string>,
-  preflightRejection?: BooleanDiffPreflightRejection | null,
 ): TranscriptAdjudicationOutcome {
   const entries = (hostTranscript.entries ?? []).map(e => {
     const origin = (e as { origin?: string }).origin || exchangeOrigins.get(e.exchangeId)
@@ -137,11 +133,10 @@ export function adjudicateScriptNonAuthzCustody(
   const hasBooleanStamp = ordered.some(f => Boolean(f.hostBooleanPair))
   const preflight =
     family === 'query_differential' && !hasBooleanStamp
-      ? (preflightRejection ??
-        consumeBooleanDiffPreflightRejection(
+      ? consumeBooleanDiffPreflightRejection(
           runId,
           ordered.map(f => f.exchangeId),
-        ))
+        )
       : null
   if (preflight) {
     const probe = ordered.at(-1)
@@ -162,11 +157,7 @@ export function adjudicateScriptNonAuthzCustody(
       vulnClass: oracle,
       transport: decoded?.transport ?? 'unknown',
       operationKey: decoded?.operationKey ?? null,
-      reason:
-        `${oracle}: booleanDiff preflight rejected (${preflight.rejectedBy}): ${preflight.reason}`.slice(
-          0,
-          400,
-        ),
+      reason: `${oracle}: booleanDiff preflight rejected (${preflight.rejectedBy}): ${preflight.reason}`,
       rejectedBy: preflight.rejectedBy,
       missingFact: null,
       ...(recoveryHint ? { recoveryHint } : {}),
@@ -179,6 +170,9 @@ export function adjudicateScriptNonAuthzCustody(
         kernelConfirmed: false,
         reasonCode: preflight.rejectedBy,
         booleanPairPreflightRejected: true,
+        ...(preflight.missingEvidence.length > 0
+          ? { missingEvidence: preflight.missingEvidence.join(',') }
+          : {}),
         ...(preflight.parityDefect ? { parityDefect: preflight.parityDefect } : {}),
       },
     }

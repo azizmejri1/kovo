@@ -4,7 +4,6 @@
  */
 import { randomBytes } from 'node:crypto'
 import { HostFactLog } from '../../host-fact-log.ts'
-import { verifyBooleanArmBaseParity } from '../../kernel/support/boolean-pair.ts'
 import {
   evaluateWorkerStructuralDiff,
   normalizeStructuralTokens,
@@ -23,10 +22,14 @@ import {
   evaluateClaim,
   type VerifyClaim,
 } from '../../verify-claims.ts'
-import { booleanParityDefectHint, normalizeBooleanDiffArgs } from './boolean-diff-arm-normalizer.ts'
+import {
+  booleanParityDefectHint,
+  checkBooleanArmBaseParity,
+  normalizeBooleanDiffArgs,
+  type BooleanArmParityResult,
+} from './boolean-diff-arm-normalizer.ts'
 import {
   checkDifferentialArmParity,
-  classifyBoolParityDefect,
   normalizeBooleanStyleArg,
   preflightPrivilegedPersona,
   prepareBooleanCandidate,
@@ -303,13 +306,13 @@ export async function prepareBooleanPlan(
   const ctlP = paramMapFromArmArgs(baseControlArgs)
   const varP = paramMapFromArmArgs(baseVariantArgs)
   const baseP = baseBaselineArgs ? paramMapFromArmArgs(baseBaselineArgs) : null
-  const boolParity = verifyBooleanArmBaseParity({
+  const boolParity = checkBooleanArmBaseParity({
     controlValue: ctlP[parity.differingParam] ?? '',
     variantValue: varP[parity.differingParam] ?? '',
     ...(baseP ? { baselineValue: baseP[parity.differingParam] ?? '' } : {}),
   })
   if (!boolParity.ok) {
-    const defect = classifyBoolParityDefect(boolParity.reason)
+    const defect = boolParity.parityDefect
     return {
       ok: false,
       response: rejectDifferential(
@@ -463,7 +466,7 @@ export function finishTimingDifferential(
 
 export function finishBooleanDifferential(
   a: DifferentialArms,
-  boolParity: ReturnType<typeof verifyBooleanArmBaseParity> | null,
+  boolParity: BooleanArmParityResult | null,
   booleanPair: HostMintedBooleanPairChallenge | null,
 ): unknown {
   const {

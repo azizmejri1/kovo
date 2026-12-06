@@ -54,6 +54,10 @@ type Twin = 'vulnerable' | 'clean'
 const qRef = (ref: string) => `${QUERY_ROUTE}?ref=${ref}`
 const jPost = (ref: string) => ({ method: 'POST', path: POST_ROUTE, json: { filter: { ref } } })
 const normOf = (args: Record<string, unknown>) => normalizeBooleanDiffArgs(ORIGIN, args, 's1')
+/** Whole-leaf placeholder (an entire JSON string value) on baseline / control / variant after normalization. */
+const leafOf = (arm: unknown) => /"(\{\{bool\w+\}\})"/.exec(JSON.stringify(arm))?.[1]
+const armRefs = (a: Record<string, unknown>) => [a.baseline, a.control, a.variant].map(leafOf)
+const WHOLE_LEAF = ['{{boolBase}}', '{{boolTrue}}', '{{boolFalse}}']
 const ROWS = {
   count: 2,
   records: [
@@ -318,8 +322,7 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     assert.equal(queryNorm.ok && queryNorm.kind, 'host_pair')
     if (!queryNorm.ok || queryNorm.kind !== 'host_pair') return
     assert.equal(queryNorm.baseValue, 'item_77')
-    assert.equal(queryNorm.baseDerivedFrom, 'baseline_arm')
-    assert.equal(queryNorm.baselineSynthesized, false)
+    assert.deepEqual(armRefs(queryNorm.args), WHOLE_LEAF)
 
     const jsonNorm = normOf({
       baseline: jPost('slug-42'),
@@ -339,7 +342,7 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     assert.equal(norm.ok, true)
     if (!norm.ok || norm.kind !== 'host_pair') return
     assert.equal(norm.baseValue, 'real-99')
-    assert.equal(norm.baseDerivedFrom, 'request_object')
+    assert.deepEqual(armRefs(norm.args), WHOLE_LEAF)
   })
 
   test('synthesizes missing baseline arm when booleanBase and true/false arms are present', () => {
@@ -350,8 +353,8 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     })
     assert.equal(norm.ok, true)
     if (!norm.ok || norm.kind !== 'host_pair') return
-    assert.equal(norm.baselineSynthesized, true)
     assert.equal(norm.baseValue, 'item_77')
+    assert.deepEqual(armRefs(norm.args), WHOLE_LEAF)
     const baseArm = norm.args.baseline as { json?: { filter?: { ref?: string } } }
     assert.equal(baseArm.json?.filter?.ref, '{{boolBase}}')
   })
@@ -366,7 +369,7 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     assert.equal(prefNorm.ok, true)
     if (prefNorm.ok && prefNorm.kind === 'host_pair') {
       assert.equal(prefNorm.baseValue, 'ns:item_77')
-      assert.equal(prefNorm.normalizedEmbedding, true)
+      assert.deepEqual(armRefs(prefNorm.args), WHOLE_LEAF)
       assert.equal(
         (prefNorm.args.control as { query?: Record<string, string> }).query?.ref,
         '{{boolTrue}}',
@@ -381,8 +384,7 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     assert.equal(wrapNorm.ok, true)
     if (wrapNorm.ok && wrapNorm.kind === 'host_pair') {
       assert.equal(wrapNorm.baseValue, 'pre_item_77_post')
-      assert.equal(wrapNorm.baseDerivedFrom, 'baseline_arm')
-      assert.equal(wrapNorm.normalizedEmbedding, true)
+      assert.deepEqual(armRefs(wrapNorm.args), WHOLE_LEAF)
     }
 
     const sufNorm = normOf({
@@ -393,7 +395,7 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     assert.equal(sufNorm.ok, true)
     if (sufNorm.ok && sufNorm.kind === 'host_pair') {
       assert.equal(sufNorm.baseValue, 'item_77')
-      assert.equal(sufNorm.baseDerivedFrom, 'embedded_placeholder')
+      assert.deepEqual(armRefs(sufNorm.args), WHOLE_LEAF)
     }
 
     const mismatch = normOf({
@@ -417,8 +419,7 @@ describe('boolean-diff-arm-normalizer unit behavior', () => {
     assert.equal(lit.ok, true)
     if (lit.ok && lit.kind === 'host_pair') {
       assert.equal(lit.baseValue, 'item_77')
-      assert.equal(lit.convertedLiteralPredicate, true)
-      assert.equal(lit.baselineSynthesized, true)
+      assert.deepEqual(armRefs(lit.args), WHOLE_LEAF)
       assert.equal(lit.preferredStyle, 'single_quote')
     }
 
@@ -622,6 +623,7 @@ describe('Mode D preflight preservation in script-nonauthz-custody.ts', () => {
       assert.equal(c1.adj.rejectedBy, 'boolean_base_mismatch')
       assert.equal(c1.adj.evidence.booleanPairPreflightRejected, true)
       assert.equal(c1.adj.evidence.parityDefect, 'baseline_base_value_mismatch')
+      assert.equal(c1.adj.evidence.missingEvidence, 'boolean_base_value_parity')
       assert.ok((c1.adj.recoveryHint ?? '').includes('booleanBase'), c1.adj.recoveryHint ?? '')
 
       // (2) Exploratory ctx.http + boolean_privileged_persona_forbidden preserves persona error.
