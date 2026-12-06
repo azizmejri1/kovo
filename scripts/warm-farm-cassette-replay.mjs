@@ -5,7 +5,7 @@
  *   node scripts/warm-farm-cassette-replay.mjs promote --runs-dir <dir> --pack-dir <dir>
  *        [--targets a,b,...] [--force] [--dry-run]
  *   node scripts/warm-farm-cassette-replay.mjs replay --pack-dir <dir> --farm-dir <dir> [--foundry-dir <dir>]
- *        [--kovo-repo <dir>] [--data-dir <dir>] [--targets a,b,...] [--concurrency 4] [--out-dir <dir>]
+ *        [--kovo-repo <dir>] [--targets a,b,...] [--concurrency 4] [--out-dir <dir>]
  *        [--out <json>] [--no-reset] [--dry-run]
  *
  * `promote` pins live `--record-cassettes` output from `<runs-dir>/<app>/` into a secret-free pack:
@@ -22,10 +22,15 @@
  *
  * `replay` re-runs every pinned target in parallel (bounded by `--concurrency`) through the warm farm:
  *   `bash <foundry>/scripts/warm-oss-farm.sh scan [--reset] --target <app> [--variant clean]
- *        --farm-dir <dir> [--kovo-repo <dir>] [--data-dir <dir>] --out-dir <out-dir>/scans/<target>
- *        --playback-cassettes <pack-dir>/<target>/<file>.jsonl`
+ *        --farm-dir <dir> [--kovo-repo <dir>] --data-dir <out-dir>/llm/<target> --out-dir <out-dir>/scans/<target>
+ *        --env KOVO_ALLOW_LOCAL_MODEL=1`
  *   (`<app>-twin` / `<app>-clean` scan the clean variant of `<app>`; the cassette is one exact file:
- *   `cassettes__<app>.jsonl`, else `<app>.jsonl`, else the target's only file). The scan's
+ *   `cassettes__<app>.jsonl`, else `<app>.jsonl`, else the target's only file). The cassette is served over
+ *   the real `/v1/responses` SSE wire by a per-target Synth-LLM `replayCassettePolicy` listener on
+ *   `127.0.0.1:0` (`scripts/lib/warm-farm-llm-replay.ts`): the farm's `scan --dry-run` plan supplies the
+ *   `<origin:0>` binding, `--data-dir` is a throwaway `$0` profile source pointing at that listener (no
+ *   real key; the retired `KOVO_LLM_CASSETTE_PLAYBACK` is never set), and the listener + data dir are torn
+ *   down in `finally`. A scan that served zero cassette turns fails closed (`replay_llm_unserved`). The scan's
  *   `kovo.sqlite` (`WARM_FARM_SCAN` line `db` / `out_dir`, else `<scan-out>/data/kovo.sqlite`) is copied to
  *   `<out-dir>/<app>/`, then `recall-death-map` (`--runs-dir <out-dir>/<app> --json` semantics) is
  *   diffed against the manifest baseline: a Markdown delta table is printed and the structured JSON
@@ -37,7 +42,7 @@
  * paths only: never bodies, probe strings, credentials, or URLs. Scratch defaults live under the Kovo
  * tmp dir (`resolveKovoTmpDir()`), never `/tmp`.
  */
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs'
 import { rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -46,6 +51,8 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { hasSecretLeak, parseCassetteContent } from '../src/server/engine/cassette.ts'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { mapBounded, parseFarmPlanOrigin, REPLAY_SCAN_ENV } from './lib/warm-farm-llm-replay.ts'
+import { spawnBounded, startReplayLlm } from './lib/warm-farm-llm-replay.ts'
 import { buildReport, discoverSqlite, sanitizeCode, SQLITE_NAME } from './recall-death-map.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
@@ -68,7 +75,7 @@ export const STDERR_TAIL_BYTES = 64 * 1024 // kovo-cap: physical:WARM_FARM_REPLA
 export const USAGE = `usage:
   node scripts/warm-farm-cassette-replay.mjs promote --runs-dir <dir> --pack-dir <dir> [--targets a,b] [--force] [--dry-run]
   node scripts/warm-farm-cassette-replay.mjs replay --pack-dir <dir> --farm-dir <dir> [--foundry-dir <dir>]
-       [--kovo-repo <dir>] [--data-dir <dir>] [--targets a,b] [--concurrency ${DEFAULT_CONCURRENCY}] [--out-dir <dir>]
+       [--kovo-repo <dir>] [--targets a,b] [--concurrency ${DEFAULT_CONCURRENCY}] [--out-dir <dir>]
        [--out <json>] [--no-reset] [--dry-run]`
 
 export class UsageError extends Error {}
@@ -131,7 +138,6 @@ export function parseCli(argv) {
       'farm-dir': { type: 'string' },
       'foundry-dir': { type: 'string' },
       'kovo-repo': { type: 'string' },
-      'data-dir': { type: 'string' },
       'out-dir': { type: 'string' },
       out: { type: 'string' },
       targets: { type: 'string' },
@@ -146,15 +152,7 @@ export function parseCli(argv) {
   const dryRun = values['dry-run'] === true
   if (command === 'promote') {
     if (!values['runs-dir']) throw new UsageError('promote: --runs-dir <dir> is required')
-    for (const k of [
-      'farm-dir',
-      'foundry-dir',
-      'kovo-repo',
-      'data-dir',
-      'out-dir',
-      'out',
-      'concurrency',
-    ])
+    for (const k of ['farm-dir', 'foundry-dir', 'kovo-repo', 'out-dir', 'out', 'concurrency'])
       if (values[k] !== undefined) throw new UsageError(`promote does not accept --${k}`)
     return {
       command,
@@ -179,7 +177,6 @@ export function parseCli(argv) {
     farmDir: absDir(values['farm-dir']),
     foundryDir: opt('foundry-dir'),
     kovoRepo: opt('kovo-repo'),
-    dataDir: opt('data-dir'),
     outDir: opt('out-dir'),
     out: values.out === undefined ? null : resolve(expandHome(values.out)),
     targets,
@@ -416,9 +413,9 @@ export function resolveFarmScript(opts, env = process.env) {
 }
 
 /**
- * The one cassette file the farm replays for a pinned target (`KOVO_LLM_CASSETTE_PLAYBACK` is a single
+ * The one cassette file Synth-LLM replays for a pinned target (`replayCassettePolicy` takes a single
  * file): `cassettes__<app>.jsonl` (promoted `--record-cassettes` output), else `<app>.jsonl`, else the
- * target's only file. Passing a dir would make the farm look for `<dir>/<app>.jsonl`, which packs never hold.
+ * target's only file.
  */
 export function resolvePackCassette(packDir, target, files) {
   const app = target.replace(TWIN_SUFFIX_RE, '')
@@ -432,9 +429,12 @@ export function resolvePackCassette(packDir, target, files) {
   return file
 }
 
-/** Exact warm-farm scan argv (only flags `warm-oss-farm.sh scan` accepts; `<app>-twin` -> `--variant clean`). */
+/**
+ * Exact warm-farm scan argv (only flags `warm-oss-farm.sh scan` accepts; `<app>-twin` -> `--variant clean`).
+ * `dataDir` is the throwaway Synth-LLM replay profile source; never `--playback-cassettes`.
+ */
 export function buildScanArgv(step) {
-  const { farmScript, farmDir, kovoRepo, dataDir, scanOutDir, cassette, target, reset } = step
+  const { farmScript, farmDir, kovoRepo, dataDir, scanOutDir, target, reset } = step
   const twin = isCleanTwin(target)
   return [
     'bash',
@@ -447,11 +447,11 @@ export function buildScanArgv(step) {
     '--farm-dir',
     farmDir,
     ...(kovoRepo ? ['--kovo-repo', kovoRepo] : []),
-    ...(dataDir ? ['--data-dir', dataDir] : []),
+    '--data-dir',
+    dataDir,
     '--out-dir',
     scanOutDir,
-    '--playback-cassettes',
-    cassette,
+    ...REPLAY_SCAN_ENV.flatMap(kv => ['--env', kv]),
   ]
 }
 
@@ -476,11 +476,12 @@ export function planReplay(opts, deps = {}) {
   const steps = targets.map(target => {
     const scanOutDir = join(outDir, 'scans', target)
     const cassette = resolvePackCassette(opts.packDir, target, manifest.targets[target]?.files)
-    const argv = buildScanArgv({ ...opts, farmScript, scanOutDir, cassette, target })
+    const dataDir = join(outDir, 'llm', target)
+    const argv = buildScanArgv({ ...opts, farmScript, scanOutDir, dataDir, target })
     const kind = isCleanTwin(target) ? 'clean_twin' : 'vuln'
     const runDir = join(outDir, target)
     const fallbackDb = join(scanOutDir, 'data', SQLITE_NAME)
-    return { target, kind, argv, runDir, fallbackDb }
+    return { target, kind, argv, cassette, dataDir, runDir, fallbackDb }
   })
   return {
     manifest,
@@ -519,6 +520,7 @@ export function redactPlan(plan, opts) {
       target: s.target,
       kind: s.kind,
       argv: s.argv.map(r),
+      llm: { policy: 'replayCassettePolicy', wire: '/v1/responses SSE', cassette: r(s.cassette) },
       runDir: r(s.runDir),
       fallbackDb: r(s.fallbackDb),
       baselineConfirmed: plan.manifest.targets[s.target]?.baseline?.confirmed ?? null,
@@ -526,41 +528,15 @@ export function redactPlan(plan, opts) {
   }
 }
 
-export function defaultExec(cmd, args, { cwd, env, timeoutMs } = {}) {
-  return new Promise(res => {
-    const child = spawn(cmd, args, {
-      cwd,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-    })
-    let stdout = ''
-    let stderr = ''
-    let timedOut = false
-    child.stdout.on('data', chunk => {
-      if (stdout.length < STDOUT_CAP_BYTES) stdout += chunk
-    })
-    child.stderr.on('data', chunk => {
-      stderr = (stderr + chunk).slice(-STDERR_TAIL_BYTES)
-    })
-    const timer = setTimeout(() => {
-      timedOut = true
-      try {
-        process.kill(-child.pid, 'SIGKILL')
-      } catch {
-        child.kill('SIGKILL')
-      }
-    }, timeoutMs ?? SCAN_TIMEOUT_MS)
-    child.on('error', () => {
-      clearTimeout(timer)
-      res({ code: 127, timedOut, stdout, stderr })
-    })
-    child.on('close', code => {
-      clearTimeout(timer)
-      res({ code: code ?? 1, timedOut, stdout, stderr })
-    })
+/** Bounded detached child runner (group SIGKILL on timeout); the caps above stay authoritative here. */
+export const defaultExec = (cmd, args, { cwd, env, timeoutMs } = {}) =>
+  spawnBounded(cmd, args, {
+    cwd,
+    env,
+    timeoutMs: timeoutMs ?? SCAN_TIMEOUT_MS,
+    stdoutCapBytes: STDOUT_CAP_BYTES,
+    stderrTailBytes: STDERR_TAIL_BYTES,
   })
-}
 
 const safeAbs = p =>
   typeof p === 'string' && p && !p.split('/').includes('..') ? expandHome(p) : null
@@ -588,19 +564,6 @@ export function parseScanDb(stdout) {
   return null
 }
 
-async function mapBounded(items, limit, fn) {
-  const out = new Array(items.length)
-  let next = 0
-  const lane = async () => {
-    while (next < items.length) {
-      const i = next++
-      out[i] = await fn(items[i], i)
-    }
-  }
-  await Promise.all(Array.from({ length: Math.max(1, limit) }, lane))
-  return out
-}
-
 /** Last non-empty stderr line, `~`-redacted; dropped (never echoed) when it trips the secret scanner. */
 export function lastStderrLine(stderr) {
   const line = String(stderr ?? '')
@@ -612,20 +575,38 @@ export function lastStderrLine(stderr) {
   return line.split(homedir()).join('~').slice(0, 240) // kovo-cap: render:lane=stderr-diagnostic
 }
 
-async function replayOne(step, plan, exec, env) {
-  const r = await exec(step.argv[0], step.argv.slice(1), {
-    cwd: plan.cwd,
-    env,
-    timeoutMs: SCAN_TIMEOUT_MS,
+/** Farm dry-run (origin) -> Synth-LLM replay listener + `$0` profile source -> scan; listener torn down in `finally`. */
+async function replayOne(step, plan, exec, env, startLlm) {
+  const execOpts = { cwd: plan.cwd, env, timeoutMs: SCAN_TIMEOUT_MS }
+  const fail = (failure, stderr) => ({
+    target: step.target,
+    failure,
+    stderr: lastStderrLine(stderr),
   })
-  const fail = failure => ({ target: step.target, failure, stderr: lastStderrLine(r.stderr) })
-  if (r.timedOut) return fail('scan_timeout')
-  if (r.code !== 0) return fail(`scan_exit_${Number(r.code) || 1}`)
-  const db = [parseScanDb(r.stdout), step.fallbackDb].find(p => p && existsSync(p))
-  if (!db) return { target: step.target, failure: 'replay_db_missing' }
-  mkdirSync(step.runDir, { recursive: true, mode: 0o700 })
-  copyFileSync(db, join(step.runDir, SQLITE_NAME))
-  return { target: step.target, failure: null }
+  const dry = await exec(step.argv[0], [...step.argv.slice(1), '--dry-run'], execOpts)
+  const origin = dry.code === 0 && !dry.timedOut ? parseFarmPlanOrigin(dry.stdout) : null
+  if (!origin) return fail('scan_origin_unresolved', dry.stderr)
+  let llm
+  try {
+    llm = await startLlm({ cassette: step.cassette, origins: [origin], dataDir: step.dataDir })
+  } catch (error) {
+    return fail('replay_llm_start_failed', String(error?.message ?? error))
+  }
+  try {
+    const r = await exec(step.argv[0], step.argv.slice(1), execOpts)
+    if (r.timedOut) return fail('scan_timeout', r.stderr)
+    if (r.code !== 0) return fail(`scan_exit_${Number(r.code) || 1}`, r.stderr)
+    const wire = llm.telemetry()
+    if (wire.secretLeaksDetected > 0) return fail('replay_llm_secret_leak', null)
+    if (wire.served === 0) return fail('replay_llm_unserved', r.stderr)
+    const db = [parseScanDb(r.stdout), step.fallbackDb].find(p => p && existsSync(p))
+    if (!db) return { target: step.target, failure: 'replay_db_missing', wire }
+    mkdirSync(step.runDir, { recursive: true, mode: 0o700 })
+    copyFileSync(db, join(step.runDir, SQLITE_NAME))
+    return { target: step.target, failure: null, wire }
+  } finally {
+    await llm.close()
+  }
 }
 
 /**
@@ -745,8 +726,9 @@ export async function runReplay(opts, deps = {}) {
   mkdirSync(plan.outDir, { recursive: true, mode: 0o700 })
   const exec = deps.exec ?? defaultExec
   const results = await mapBounded(plan.steps, plan.concurrency, step =>
-    replayOne(step, plan, exec, env),
+    replayOne(step, plan, exec, env, deps.startReplayLlm ?? startReplayLlm),
   )
+  const llmWire = Object.fromEntries(results.filter(r => r.wire).map(r => [r.target, r.wire]))
   const failed = results.filter(r => r.failure)
   const scanFailures = Object.fromEntries(failed.map(r => [r.target, r.failure]))
   const scanStderr = Object.fromEntries(failed.map(r => [r.target, r.stderr]))
@@ -763,6 +745,7 @@ export async function runReplay(opts, deps = {}) {
     replayedAt: (deps.now ?? (() => new Date()))().toISOString(),
     reset: opts.reset,
     concurrency: plan.concurrency,
+    llmWire,
     ...score,
   }
   mkdirSync(dirname(plan.out), { recursive: true })
