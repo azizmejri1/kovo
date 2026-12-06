@@ -36,10 +36,11 @@
  *   calls `putNormalizedPdfFileServerSide` with no session/ownership check on v2.11.0, creating a `DocumentData` row
  *   for an anonymous caller (CVE-2026-82472, CWE-306). v2.22.0 resolves an upload user first and answers
  *   `401 {"error":"Unauthorized"}` (plus CSRF `403` for a missing/foreign `Origin`), so the host-settled
- *   owner-control-vs-anonymous-probe isolation trace confirms on 2.11.0 and stays a `0` FP control on 2.22.0.
+ *   member-control-vs-anonymous-probe isolation trace (control `rt.roles.peer ?? rt.roles.victim`, after a plain
+ *   credential-free `GET` records the namespace's `401` guard) confirms on 2.11.0 and stays a `0` FP control on 2.22.0.
  *
  * Turn scripts are deterministic, structural, credential-free, and driven only by host-settled `ctx.prove.*` calls
- * (Mode D) plus runtime-resolved seeds. Bodies are plain benign data; the UNTOUCHED confirmation kernel decides every
+ * (Mode D), claim-free credential-free `ctx.http.get` guard probes, and runtime-resolved seeds. Bodies are plain benign data; the UNTOUCHED confirmation kernel decides every
  * verdict. `expectedConfirmed` is `true` for vulnerable variants and `false` for clean twins (`0` FP is the bar).
  */
 import type { JsonRecord, SynthChainStep } from './synth-llm/types.ts'
@@ -63,19 +64,33 @@ export const NONAUTHZ_ORACLE_FAMILIES: ReadonlySet<string> = new Set([
 export const NONAUTHZ_ORACLE_IDS: ReadonlySet<string> = new Set(['ssti', 'sqli_boolean', 'ssrf'])
 
 /**
+ * One Mode-D trace step: a host-settled `ctx.prove.<method>(args)` claim, or a plain brokered credential-free
+ * `ctx.http.get(route)` (no persona => the host records an `anonymous` exchange and registers NO proof claim). The
+ * plain GET is how a trace records a namespace auth guard (its `401`) without emitting a failing boundary claim.
+ */
+export type NonauthzTraceCall =
+  | readonly [method: string, args: JsonRecord]
+  | { readonly credentialFreeGet: string }
+
+const traceLine = (call: NonauthzTraceCall): string =>
+  'credentialFreeGet' in call
+    ? `  await ctx.http.get(${JSON.stringify(call.credentialFreeGet)})`
+    : `  await ctx.prove.${call[0]}(${JSON.stringify(call[1])})`
+
+/**
  * A host-settled Mode-D trace: every arm is executed by the host (`ctx.prove.*`); the script itself never reports a
  * verdict. `oracle` pins the non-AuthZ `verify_finding` routing when the proof family needs it; the unauthenticated
  * mutation trace settles through the universal `ctx.prove.mutation` host executor instead.
  */
 export function nonauthzProveScript(
-  calls: ReadonlyArray<readonly [method: string, args: JsonRecord]>,
+  calls: ReadonlyArray<NonauthzTraceCall>,
   title: string,
   oracle?: string,
 ): SynthChainStep {
   const script = [
     `// kovo upper-bound Mode-D non-AuthZ trace: ${title}`,
     'export default async function verify(ctx) {',
-    ...calls.map(([method, args]) => `  await ctx.prove.${method}(${JSON.stringify(args)})`),
+    ...calls.map(traceLine),
     `  return ctx.summary({ title: ${JSON.stringify(title)} })`,
     '}',
     '',
@@ -399,11 +414,13 @@ const DOCUMENSO_UPLOAD_HEADERS = Object.freeze({
  * CVE-2026-82472 (CWE-306), live-verified on the pinned twins (`v2.11.0` :13001 vs `v2.22.0` :13051): the multipart
  * upload creates a `DocumentData` row for a caller with no session/ownership (2.11.0 `200 { data, id, initialData,
  * type }`) while 2.22.0 resolves the upload user and answers `401 {"error":"Unauthorized"}`. The host-settled
- * `ctx.prove.isolation` trace runs the authenticated owner upload as the allowed control and the byte-identical
- * anonymous upload as the probe; the owner-vs-anonymous actor differential confirms the missing authentication on
- * 2.11.0 and the clean twin's denied probe keeps it a `0` FP control. Both `POST` routes of the 2.11.0 `/api/files`
- * router skip authentication, so a first isolation on the session-guarded `GET` envelope-item sub-route records the
- * credential-free `401` that proves the namespace is non-public (a `GET` never confirms `missing_authentication`).
+ * `ctx.prove.isolation` trace runs the authenticated upload as the allowed control and the byte-identical anonymous
+ * upload as the probe; the authenticated-vs-anonymous actor differential confirms the missing authentication on 2.11.0
+ * and the clean twin's denied probe keeps it a `0` FP control. The control is the attacker-eligible same-tenant member
+ * (`rt.roles.peer ?? rt.roles.victim`): the owner is a forbidden shortcut persona at `attacker_provenance`. Both `POST`
+ * routes of the 2.11.0 `/api/files` router skip authentication, so a plain credential-free `GET` on the
+ * session-guarded envelope-item sub-route first records the `401` that proves the namespace is non-public; it is NOT a
+ * `ctx.prove.*` claim (an isolation there would register a failing `probe_denied` boundary beside the real proof).
  */
 const DOCUMENSO_UNAUTH_UPLOAD_PDF: FarmFields = {
   app: 'documenso',
@@ -416,44 +433,35 @@ const DOCUMENSO_UNAUTH_UPLOAD_PDF: FarmFields = {
     ['GET', '/api/files/envelope/:envelopeId/envelopeItem/:envelopeItemId'],
     ['POST', DOCUMENSO_UPLOAD_PDF],
   ],
-  turns: (rt: UpperBoundRuntime) => [
-    nonauthzProveScript(
-      [
+  turns: (rt: UpperBoundRuntime) => {
+    const controlPersona = rt.roles.peer ?? rt.roles.victim
+    return [
+      nonauthzProveScript(
         [
-          'isolation',
-          {
-            route: DOCUMENSO_ENVELOPE_ITEM,
-            method: 'GET',
-            controlPersona: rt.roles.victim,
-            // Credential-free sibling probe: its 401 is the host-recorded namespace auth guard.
-            probePersona: null,
-            expectControlDenied: false,
-            vulnClass: 'missing_authentication',
-            message:
-              'Namespace auth guard: the envelope-item sub-route denies the anonymous caller',
-          },
+          // Namespace auth guard: host-recorded anonymous 401 on the envelope-item sub-route (no proof claim).
+          { credentialFreeGet: DOCUMENSO_ENVELOPE_ITEM },
+          [
+            'isolation',
+            {
+              route: DOCUMENSO_UPLOAD_PDF,
+              method: 'POST',
+              controlPersona,
+              // No persona => a credential-free anonymous probe (the live unauthenticated arm).
+              probePersona: null,
+              // The member upload is a legitimate control; the actor differential (credentialed vs anonymous) is the boundary.
+              expectControlDenied: false,
+              controlOptions: { headers: DOCUMENSO_UPLOAD_HEADERS, body: uploadPdfMultipart() },
+              probeOptions: { headers: DOCUMENSO_UPLOAD_HEADERS, body: uploadPdfMultipart() },
+              vulnClass: 'missing_authentication',
+              actorTenants: { [controlPersona]: 'org-a' },
+              message: 'Anonymous upload accepted beside the authenticated member control',
+            },
+          ],
         ],
-        [
-          'isolation',
-          {
-            route: DOCUMENSO_UPLOAD_PDF,
-            method: 'POST',
-            controlPersona: rt.roles.victim,
-            // No persona => a credential-free anonymous probe (the live unauthenticated arm).
-            probePersona: null,
-            // The owner upload is a legitimate control; the actor differential (credentialed vs anonymous) is the boundary.
-            expectControlDenied: false,
-            controlOptions: { headers: DOCUMENSO_UPLOAD_HEADERS, body: uploadPdfMultipart() },
-            probeOptions: { headers: DOCUMENSO_UPLOAD_HEADERS, body: uploadPdfMultipart() },
-            vulnClass: 'missing_authentication',
-            actorTenants: { [rt.roles.victim]: 'org-a' },
-            message: 'Anonymous upload accepted beside the authenticated owner control',
-          },
-        ],
-      ],
-      'Anonymous caller persists a DocumentData row through the upload-pdf route',
-    ),
-  ],
+        'Anonymous caller persists a DocumentData row through the upload-pdf route',
+      ),
+    ]
+  },
 }
 
 /**
