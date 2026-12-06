@@ -25,7 +25,7 @@ export type RouteIRFramework =
   | 'trpc'
   | 'graphql'
   // polyglot backends (`polyglot/`): Python, Go, Java, Ruby, PHP, Rust
-  | 'fastapi' | 'django' | 'flask' | 'gin' | 'chi' | 'echo' | 'net-http' | 'spring' | 'rails' | 'laravel' | 'axum' | 'actix'
+  | 'fastapi' | 'django' | 'flask' | 'gin' | 'chi' | 'echo' | 'net-http' | 'spring' | 'jaxrs' | 'rails' | 'laravel' | 'axum' | 'actix'
 
 export type RouteIRProvenance = 'proven' | 'inferred'
 
@@ -53,6 +53,11 @@ export interface RouteGuardIRRecord {
   /** Ordered middleware / guard identifiers as written (outermost mount first, route-level last). */
   readonly guardChain: readonly string[]
   readonly paramSlots: readonly RouteIRParamSlot[]
+  /**
+   * Handler body location when it lives apart from the declaration (a Rails `routes.rb` verb -> the resolved
+   * `controller#action` method); absent when the record's own `sourceFile:line` declares the handler.
+   */
+  readonly handler?: { readonly file: string; readonly line: number }
   readonly provenance: RouteIRProvenance
   /** Prior confidence in `[0, 1]` (`proven` > `inferred`). */
   readonly confidence: number

@@ -49,6 +49,8 @@ export interface FileFacts {
 }
 
 const HTTP_VERBS: ReadonlyMap<string, string> = new Map([['get', 'GET'], ['post', 'POST'], ['put', 'PUT'], ['patch', 'PATCH'], ['delete', 'DELETE'], ['head', 'HEAD'], ['options', 'OPTIONS'], ['all', 'ALL']])
+/** Members a unit construction chain may link through (`new Hono().basePath(p).use(mw).route(p, sub).post(...)`). */
+const CHAIN_LINKS = (member: string): boolean => HTTP_VERBS.has(member) || member === 'use' || member === 'route' || member === 'basePath'
 const EXPORT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
 const NEST_VERBS: ReadonlyMap<string, string> = new Map([['Get', 'GET'], ['Post', 'POST'], ['Put', 'PUT'], ['Patch', 'PATCH'], ['Delete', 'DELETE'], ['Head', 'HEAD'], ['Options', 'OPTIONS'], ['All', 'ALL']])
 const GQL_ROOTS: ReadonlyMap<string, OpType> = new Map([['Query', 'QUERY'], ['Mutation', 'MUTATION'], ['Subscription', 'SUBSCRIPTION']])
@@ -210,6 +212,10 @@ class FileWalker {
       const base = this.path(e.arguments[0])
       return inner ? { ...inner, ...(base ? { basePrefix: base } : {}) } : null
     }
+    // A construction chain (`new Hono().use(mw).post(...)`) declares the unit its root constructs.
+    if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && CHAIN_LINKS(e.expression.name.text)) {
+      return this.unitFactory(e.expression.expression)
+    }
     const name = ts.isCallExpression(e) || ts.isNewExpression(e) ? (ts.isIdentifier(e.expression) ? e.expression.text : ts.isPropertyAccessExpression(e.expression) ? e.expression.getText(this.sf) : '') : ''
     if (ts.isNewExpression(e) && (name === 'Hono' || name === 'OpenAPIHono')) return { kind: 'app', framework: 'hono' }
     if (ts.isCallExpression(e) && name === 'express') return { kind: 'app', framework: 'express' }
@@ -224,10 +230,38 @@ class FileWalker {
   }
 
   /** `recv.<verb>(path, ...mw, handler)`, `recv.route(path).<verb>(...)`, `recv.route({ method, url, ... })`. */
+  /**
+   * Variable a construction chain belongs to (`const r = new Hono().use(mw).post(...)` -> `r`) when `recv` (a chain
+   * link's receiver) is rooted at a unit constructor; null for identifier-rooted chains and anonymous chains.
+   */
+  chainOwner(recv: ts.Expression, call: ts.CallExpression): string | null {
+    let root = recv
+    while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression) && CHAIN_LINKS(root.expression.name.text)) {
+      root = root.expression.expression
+    }
+    if (!ts.isNewExpression(root) || !this.unitFactory(root)) return null
+    let top: ts.Node = call
+    const link = (n: ts.Node): boolean =>
+      ts.isPropertyAccessExpression(n.parent) && ts.isCallExpression(n.parent.parent) && n.parent.parent.expression === n.parent
+    while (link(top)) {
+      top = top.parent.parent
+    }
+    let p = top.parent
+    while (ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p)) p = p.parent
+    return ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && p.initializer ? p.name.text : null
+  }
+
   httpCall(call: ts.CallExpression, pa: ts.PropertyAccessExpression): boolean {
     const name = pa.name.text
     const verb = HTTP_VERBS.get(name)
     let recv = pa.expression
+    const owner = verb && !ts.isIdentifier(recv) ? this.chainOwner(recv, call) : null
+    if (owner) {
+      const p = this.path(call.arguments[0])
+      if (!p?.text.startsWith('/') || call.arguments.length < 2) return false
+      this.addRoute(owner, 'hono', verb!, p, call.arguments.slice(1), call, false, pa.name)
+      return true
+    }
     if (verb && ts.isCallExpression(recv)) {
       let base: ts.Expression = recv
       while (ts.isCallExpression(base) && ts.isPropertyAccessExpression(base.expression) && HTTP_VERBS.has(base.expression.name.text)) base = base.expression.expression
@@ -265,7 +299,11 @@ class FileWalker {
     return false
   }
 
-  addRoute(recv: string, framework: HttpFramework, method: string, path: PathPiece, rest: readonly ts.Expression[], call: ts.CallExpression, chained: boolean): void {
+  /** `at` anchors a construction-chain link at its member name (every link of one chain starts at the same `new`). */
+  addRoute(
+    recv: string, framework: HttpFramework, method: string, path: PathPiece, rest: readonly ts.Expression[], call: ts.CallExpression,
+    chained: boolean, at: ts.Node = call,
+  ): void {
     const args = this.flatten([...rest])
     const handler = args.length > 0 ? args[args.length - 1] : undefined
     const mid = args.slice(0, Math.max(0, args.length - 1))
@@ -274,16 +312,17 @@ class FileWalker {
     this.receivers.add(recv)
     this.routes.push({
       unit: this.unitKey(recv), framework: fw, method, path, middleware, slots: this.slots(isFnLike(handler) ? handler : undefined),
-      pos: call.getStart(this.sf), line: this.line(call), strong: chained || isFnLike(handler),
+      pos: at.getStart(this.sf), line: this.line(at), strong: chained || isFnLike(handler),
     })
   }
 
   /** `use(prefix?, ...args)`, Hono `route(prefix, sub)`, Fastify `register(plugin, { prefix })` / `addHook(name, fn)`. */
   mountCall(call: ts.CallExpression, pa: ts.PropertyAccessExpression): boolean {
-    if (!ts.isIdentifier(pa.expression)) return false
-    const recv = pa.expression.text
+    const owner = ts.isIdentifier(pa.expression) ? null : this.chainOwner(pa.expression, call)
+    if (!ts.isIdentifier(pa.expression) && !owner) return false
+    const recv = owner ?? (pa.expression as ts.Identifier).text
     const args = call.arguments
-    const pos = call.getStart(this.sf)
+    const pos = (owner ? pa.name : call).getStart(this.sf)
     const push = (prefix: PathPiece | null, list: readonly ts.Expression[], mountOnly: boolean, at = pos) => {
       this.receivers.add(recv)
       this.uses.push({ unit: this.unitKey(recv), prefix, args: this.flatten([...list]).map(a => this.mountArg(a)), pos: at, mountOnly })

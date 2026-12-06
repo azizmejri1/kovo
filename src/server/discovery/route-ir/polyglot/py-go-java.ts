@@ -456,6 +456,30 @@ const JAVA_SECURITY: ReadonlySet<string> = new Set(['PreAuthorize', 'PostAuthori
 
 interface JavaAnnotation { readonly name: string; readonly open: number; readonly span: Span }
 
+/** Jakarta / JAX-RS resource grammar: bare verb annotations plus `@Path` templates on the class and the method. */
+const JAXRS_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'])
+const JAXRS_SLOTS: ReadonlyMap<string, RouteIRParamSlot['location']> = new Map([['QueryParam', 'query'], ['FormParam', 'body']])
+
+/** `@Path("/a/{id}")` value (empty when absent or dynamic). */
+function jaxrsPath(s: TokenStream, a: JavaAnnotation | undefined): string {
+  if (!a || a.open < 0) return ''
+  const arg = argSpans(s, a.open).map(x => keyedArg(s, x)).find(x => x.key === null || x.key === 'value')
+  return arg ? (literalsIn(s, arg.value)[0] ?? '') : ''
+}
+
+/** `@QueryParam("q")` -> query, `@FormParam("f")` -> body (named by the annotation value, else the parameter). */
+function jaxrsSlots(s: TokenStream, open: number): RouteIRParamSlot[] {
+  const t = s.toks
+  return argSpans(s, open).flatMap(a => {
+    let at = a.s
+    while (at < a.e && !(isP(t[at - 1], '@') && JAXRS_SLOTS.has(t[at]!.text))) at++
+    if (at >= a.e) return []
+    const named = isP(t[at + 1], '(') ? strOf(s, argSpans(s, at + 1)[0] ?? { s: 0, e: 0 }) : null
+    const name = named ?? [...t.slice(a.s, a.e)].reverse().find(x => x.kind === 'id')?.text ?? ''
+    return [{ name, location: JAXRS_SLOTS.get(t[at]!.text)! }]
+  })
+}
+
 /** `@XMapping(value|path = "/a" | {"/a","/b"}, method = RequestMethod.X)` -> paths + methods (`ALL` when unspecified). */
 function springMapping(s: TokenStream, a: JavaAnnotation): { paths: string[]; methods: string[] } {
   const verb = SPRING_MAPPINGS.get(a.name)!
@@ -501,8 +525,11 @@ const extractJava: PolyExtractor = (_file, s) => {
       let body = i + 1
       while (body < t.length && !isP(t[body], '{')) body++
       const mapping = pending.find(a => a.name === 'RequestMapping')
+      const jaxrs = pending.find(a => a.name === 'Path')
       const outer = classes[classes.length - 1]
-      classes.push({ end: matchOf(s, body) < 0 ? t.length : matchOf(s, body), prefixes: mapping ? springMapping(s, mapping).paths : outer?.prefixes ?? [''], guards: [...(outer?.guards ?? []), ...guardsOf(pending)] })
+      const prefixes = mapping ? springMapping(s, mapping).paths : jaxrs ? [jaxrsPath(s, jaxrs)] : outer?.prefixes ?? ['']
+      const guards = [...(outer?.guards ?? []), ...guardsOf(pending)]
+      classes.push({ end: matchOf(s, body) < 0 ? t.length : matchOf(s, body), prefixes, guards })
       pending = []
       i = body
     } else if (isP(tok, '(') && t[i - 1]?.kind === 'id' && classes.length > 0) {
@@ -512,6 +539,15 @@ const extractJava: PolyExtractor = (_file, s) => {
         const { paths, methods } = springMapping(s, mapping), slots = springSlots(s, i)
         for (const prefix of cls.prefixes) for (const path of paths) for (const method of methods) {
           facts.routes.push({ unit: null, framework: 'spring', method, path, line: t[mapping.span.s]!.line, guards: [...cls.guards, ...guardsOf(pending)], slots, proven: true, mountChain: prefix ? [prefix] : [] })
+        }
+      }
+      const verb = mapping ? undefined : pending.find(a => JAXRS_VERBS.has(a.name))
+      if (verb) {
+        const path = jaxrsPath(s, pending.find(a => a.name === 'Path')), slots = jaxrsSlots(s, i)
+        const guards = [...cls.guards, ...guardsOf(pending)]
+        for (const prefix of cls.prefixes) {
+          const line = t[verb.span.s]!.line, mountChain = prefix ? [prefix] : []
+          facts.routes.push({ unit: null, framework: 'jaxrs', method: verb.name, path, line, guards, slots, proven: true, mountChain })
         }
       }
       pending = []

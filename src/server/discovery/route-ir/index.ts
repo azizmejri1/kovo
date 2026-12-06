@@ -61,6 +61,7 @@ interface Draft {
   readonly protocol: RouteIRProtocol; readonly framework: RouteIRFramework; readonly method: string; readonly path: string
   readonly file: string; readonly line: number; readonly mountChain?: readonly string[]; readonly guardChain: readonly string[]
   readonly slots: readonly RouteIRParamSlot[]; readonly proven: boolean; readonly action?: string
+  readonly handler?: { readonly file: string; readonly line: number }
 }
 
 class RecordSink {
@@ -82,6 +83,7 @@ class RecordSink {
     this.byKey.set(key, {
       opKey, protocol: d.protocol, framework: d.framework, method: d.method, pathTemplate: d.path, sourceFile: d.file, line: d.line,
       mountChain: d.mountChain ?? [], guardChain: d.guardChain, paramSlots: [...slots.values()],
+      ...(d.handler ? { handler: d.handler } : {}),
       provenance: d.proven ? 'proven' : 'inferred', confidence: d.proven ? PROVEN_CONFIDENCE : INFERRED_CONFIDENCE,
     })
   }
@@ -217,6 +219,20 @@ function resolvePolyRef<T extends { readonly file: string }>(index: ReadonlyMap<
   return hits.length === 1 ? hits[0]! : (hits.find(c => c.file === from.file) ?? null)
 }
 
+/**
+ * Superclass of a handler: a qualified constant (`Api::V1::BaseController`) resolves module-suffix-wise; a bare name
+ * that stays ambiguous prefers the candidate in the subclass's own directory (lexically nested modules).
+ */
+function resolveParent(index: ReadonlyMap<string, readonly PolyHandlerNode[]>, from: PolyFile, parent: string): PolyHandlerNode | null {
+  const segs = parent.split('::').filter(seg => seg.length > 0)
+  const name = segs.pop() ?? parent
+  const hit = resolvePolyRef(index, from, segs.length > 0 ? { name, module: segs.join('::') } : { name })
+  if (hit) return hit
+  const dir = from.file.slice(0, from.file.lastIndexOf('/') + 1)
+  const near = (index.get(`${from.language}:${name}`) ?? []).filter(c => c.file.slice(0, c.file.lastIndexOf('/') + 1) === dir)
+  return near.length === 1 ? near[0]! : null
+}
+
 /** Link polyglot facts: mount chains (prefix + guards) across files, controller / view guards, two-tier provenance. */
 function linkPolyglot(files: readonly PolyFile[], sink: RecordSink): { unresolved: number; depthDropped: number } {
   const langOf = new Map(files.map(f => [f.file, f] as const))
@@ -241,7 +257,7 @@ function linkPolyglot(files: readonly PolyFile[], sink: RecordSink): { unresolve
     for (let h = resolvePolyRef(handlerIndex, from, ref); h && lineage.length < MAX_HANDLER_PARENT_DEPTH && !lineage.includes(h);) {
       lineage.unshift(h)
       const parent = h.parents[0]
-      h = parent ? resolvePolyRef(handlerIndex, langOf.get(h.file)!, { name: parent }) : null
+      h = parent ? resolveParent(handlerIndex, langOf.get(h.file)!, parent) : null
     }
     const out: string[] = []
     for (const g of lineage.flatMap(h => h.guards)) {
@@ -256,7 +272,13 @@ function linkPolyglot(files: readonly PolyFile[], sink: RecordSink): { unresolve
     const mountChain = chain.filter(p => p.length > 0).map(p => normalizePolyPath(p))
     const path = [...mountChain, normalizePolyPath(r.path)].reduce((acc, p) => joinRoutePath(acc, p), '')
     const guardChain = [...new Set([...guards, ...r.guards, ...handlerGuards(f, r.handler)])]
-    sink.add({ protocol: 'http', framework: r.framework, method: r.method.toUpperCase(), path, file: f.file, line: r.line, mountChain, guardChain, slots: r.slots, proven: proven && r.proven })
+    const owner = r.handler ? resolvePolyRef(handlerIndex, f, r.handler) : null
+    const at = owner && r.handler?.member ? owner.members?.[r.handler.member] : undefined
+    const handler = owner && at !== undefined ? { handler: { file: owner.file, line: at } } : {}
+    sink.add({
+      protocol: 'http', framework: r.framework, method: r.method.toUpperCase(), path, file: f.file, line: r.line, mountChain, guardChain,
+      slots: r.slots, proven: proven && r.proven, ...handler,
+    })
   }
   const children = new Set<string>()
   const roots = new Set<string>()
