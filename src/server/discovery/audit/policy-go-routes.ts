@@ -172,26 +172,12 @@ function calleeIdents(expr: string): string[] {
 
 /** camelCase / PascalCase words of an identifier (`reqOrgAdminOrTeamAdmin` -> req Org Admin Or Team Admin). */
 const camelWords = (id: string): string[] => id.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+/g) ?? []
-/** Unprivileged principal words: a disjunct naming one admits callers below every privileged tier. */
-const LOWER_PRINCIPAL_WORDS: ReadonlySet<string> = new Set([
-  'editor',
-  'editors',
-  'viewer',
-  'viewers',
-  'user',
-  'users',
-  'signed',
-  'member',
-  'members',
-  'guest',
-  'guests',
-])
-
 /**
  * Disjunctive compound middleware (`OrgAdminFolderAdminOrTeamAdmin`, `AdminOrEditorAndFeatureEnabled`) that admits a
  * lower or resource-scoped principal: never an unconditional org-wide role premise (0-FP direction). Structural split
- * on the `Or` word; role segments come from the caller's `rolesOf`. Two or more distinctly scoped role segments
- * (`OrgAdmin` / `FolderAdmin` / `TeamAdmin`) or one unprivileged principal disjunct (`Editor`) disqualify the name.
+ * on the `Or` word; roles come only from the caller's `rolesOf` (no local vocabulary). Any disjunct with no role
+ * (`SignedIn`, `Editor`, `FeatureEnabled`) or two or more distinctly scoped role segments across the disjuncts
+ * (`OrgAdmin` / `FolderAdmin` / `TeamAdmin`) disqualifies the name.
  */
 function admitsLowerDisjunct(id: string, rolesOf: GoRolesOf): boolean {
   const words = camelWords(id)
@@ -202,10 +188,7 @@ function admitsLowerDisjunct(id: string, rolesOf: GoRolesOf): boolean {
   })
   if (disjuncts.length < 2) return false
   const privileged = (name: string): boolean => rolesOf([name], '').length > 0
-  const unprivPrincipal = disjuncts.some(
-    d => !privileged(d.join('')) && d.some(w => LOWER_PRINCIPAL_WORDS.has(w.toLowerCase())),
-  )
-  if (unprivPrincipal) return true
+  if (disjuncts.some(d => !privileged(d.join('')))) return true
   const segments = new Set<string>()
   for (const d of disjuncts) {
     let acc = ''

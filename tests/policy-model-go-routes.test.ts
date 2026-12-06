@@ -70,7 +70,7 @@ test('Go route table: nested Group / chi Route / Gin assignment groups join full
       {
         rel: 'pkg/api/api.go',
         ext: '.go',
-        text: routesFile('canAccess', `\tcanAccess := mw.AdminOrFeatureEnabled(cfg)`),
+        text: routesFile('canAccess', `\tcanAccess := mw.ReqOrgAdmin(cfg)`),
       },
       {
         rel: 'internal/http/chi.go',
@@ -117,7 +117,7 @@ test('Go route table: nested Group / chi Route / Gin assignment groups join full
 
 test('TP 1: privileged group middleware alias emits a whitebox_guard_premise on the full METHOD /path', () => {
   const m = modelOf({
-    'pkg/api/api.go': routesFile('canAccess', `\tcanAccess := mw.AdminOrFeatureEnabled(cfg)`),
+    'pkg/api/api.go': routesFile('canAccess', `\tcanAccess := mw.ReqOrgAdmin(cfg)`),
     'pkg/api/members.go': membersFile(LIST_BODY, LIST_BODY),
   })
   const p = m.rolePremises.find(
@@ -362,7 +362,7 @@ test('Clean twin: disjunctive OrgAdmin-or-FolderAdmin-or-TeamAdmin middleware em
   assert.deepEqual(prefs[0]!.requiredRoles, ['admin'])
 })
 
-test('Go route table: Or-compound middleware drops roles only when a disjunct admits a lower or scoped principal', () => {
+test('Go route table: Or-compound middleware drops roles when any disjunct is role-less or scopes differ', () => {
   const h = hintsOf(
     [
       `func Setup(e *gin.Engine, h *Handlers) {`,
@@ -372,13 +372,17 @@ test('Go route table: Or-compound middleware drops roles only when a disjunct ad
       `\te.GET("/d", mw.AdminOrFeatureEnabled(cfg), h.D)`,
       `\te.GET("/e", mw.ReqGrafanaAdmin, h.E)`,
       `\te.GET("/f", mw.RequireOrgAdmin(), h.F)`,
+      `\te.GET("/g", mw.AdminOrSignedIn, h.G)`,
+      `\te.GET("/i", mw.AdminOrViewer(), h.I)`,
       `}`,
     ].join('\n'),
   )
   assert.equal(h.A, 'GET /a []')
   assert.equal(h.B, 'GET /b []')
   assert.equal(h.C, 'GET /c []')
-  assert.equal(h.D, 'GET /d [admin]')
+  assert.equal(h.D, 'GET /d []', 'a role-less disjunct (FeatureEnabled) admits non-admins')
   assert.equal(h.E, 'GET /e [admin]')
   assert.equal(h.F, 'GET /f [admin]')
+  assert.equal(h.G, 'GET /g []')
+  assert.equal(h.I, 'GET /i []')
 })
