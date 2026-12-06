@@ -245,7 +245,10 @@ const codeAuditorRules = (toolNames: readonly string[]): string =>
   'handler that omits a check its siblings enforce is a blueprint: name the sibling guard it lacks in authGap, pass the ' +
   'paired Next-Action id from the entrypoint index as actionId (Server Actions are POST to their page path) or the tRPC ' +
   'procedure / GraphQL field as operation, give the exact JSON request body in requestShape, and set proofPath ' +
-  `${proofRef('isolation')} (reads) or ${proofRef('mutation')} (writes). Start from the unpremised anomalies in the index.\n` +
+  `${proofRef('isolation')} (reads) or ${proofRef('mutation')} (tenant / role writes). A handler that skips the ` +
+  `authentication its siblings enforce gets vulnClass missing_authentication with proofPath ${proofRef('isolation')}: ` +
+  'authGap names the guarded sibling verb + route, requestShape gives the body and content-type (multipart included). ' +
+  'Start from the unpremised anomalies in the index.\n' +
   'Track 2 (non-AuthZ, high severity): trace user-controlled input (path / query / body / headers / action and RPC ' +
   `arguments) into raw SQL or interpolated ORM where clauses (proofPath ${proofRef('booleanDiff')}, or ` +
   `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
