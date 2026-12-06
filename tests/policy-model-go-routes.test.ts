@@ -215,3 +215,101 @@ test('Clean twin: GetMembers also enforcing CanAdmin yields zero missingGuardLea
   assert.deepEqual(m.missingGuardLeads, [])
   assert.ok(m.rolePremises.every(p => p.kind === 'whitebox_guard_premise'))
 })
+
+const ADMIN_ROLES = (ids: readonly string[]): string[] =>
+  ids.some(i => /Admin/.test(i)) ? ['admin'] : []
+const tableOf = (text: string) =>
+  collectGoRouteTable([{ rel: 'internal/http/routes.go', ext: '.go', text }], ADMIN_ROLES)
+const hintsOf = (text: string): Record<string, string> =>
+  Object.fromEntries(
+    tableOf(text).map(b => [b.symbol, `${b.method} ${b.path} [${b.roles.join('|')}]`]),
+  )
+
+test('0-FP: chi pathless Group middleware applies only inside its func-literal body', () => {
+  const h = hintsOf(
+    [
+      `func Mount(r chi.Router, h *Handlers) {`,
+      `\tr.Group(func(r chi.Router) {`,
+      `\t\tr.Use(AdminOnly)`,
+      `\t\tr.Get("/admin", h.AdminPanel)`,
+      `\t})`,
+      `\tr.Get("/public", h.PublicPage)`,
+      `\tr.Route("/api", func(r chi.Router) {`,
+      `\t\tr.Group(func(r chi.Router) {`,
+      `\t\t\tr.Use(RequireAdmin)`,
+      `\t\t\tr.Delete("/teams/{id}", h.DeleteTeam)`,
+      `\t\t})`,
+      `\t\tr.Get("/teams", h.ListTeams)`,
+      `\t})`,
+      `}`,
+    ].join('\n'),
+  )
+  assert.equal(h.AdminPanel, 'GET /admin [admin]')
+  assert.equal(h.PublicPage, 'GET /public []', 'pathless group Use must not leak to later siblings')
+  assert.equal(h.DeleteTeam, 'DELETE /api/teams/{id} [admin]')
+  assert.equal(h.ListTeams, 'GET /api/teams []')
+})
+
+test('0-FP: chi With middleware binds only the chained route / group, never later siblings', () => {
+  const h = hintsOf(
+    [
+      `func Mount(r chi.Router, h *Handlers) {`,
+      `\tr.Use(AdminAudit)`,
+      `\tr.With(AdminOnly).Get("/only-this", h.OnlyThis)`,
+      `\tr.Get("/next", h.Next)`,
+      `\tr.With(AdminOnly).Route("/ops", func(r chi.Router) {`,
+      `\t\tr.Post("/purge", h.Purge)`,
+      `\t})`,
+      `\tr.With(AdminOnly).Group(func(r chi.Router) {`,
+      `\t\tr.Post("/rotate", h.Rotate)`,
+      `\t})`,
+      `\tr.Get("/after", h.After)`,
+      `}`,
+      `func Other(r chi.Router, h *Handlers) {`,
+      `\tr.Get("/other", h.OtherPage)`,
+      `}`,
+    ].join('\n'),
+  )
+  assert.equal(h.OnlyThis, 'GET /only-this [admin]')
+  assert.equal(h.Purge, 'POST /ops/purge [admin]')
+  assert.equal(h.Rotate, 'POST /rotate [admin]')
+  assert.equal(h.Next, 'GET /next [admin]', 'an earlier r.Use still applies to later routes')
+  const open = tableOf(
+    [
+      `func Mount(r chi.Router, h *Handlers) {`,
+      `\tr.With(AdminOnly).Get("/only-this", h.OnlyThis)`,
+      `\tr.Get("/next", h.Next)`,
+      `\tr.With(AdminOnly).Group(func(r chi.Router) {`,
+      `\t\tr.Use(AdminOnly)`,
+      `\t\tr.Post("/rotate", h.Rotate)`,
+      `\t})`,
+      `\tr.Get("/after", h.After)`,
+      `}`,
+    ].join('\n'),
+  )
+  assert.deepEqual(
+    open.filter(b => b.symbol === 'Next' || b.symbol === 'After').map(b => b.roles),
+    [[], []],
+    'With / pathless-group middleware must not leak to later siblings',
+  )
+})
+
+test('0-FP: middleware aliases are scoped to their own top-level function', () => {
+  const h = hintsOf(
+    [
+      `var siteAdmin = mw.RequireSiteAdmin()`,
+      `func AdminRoutes(r chi.Router, h *Handlers) {`,
+      `\tguard := mw.RequireAdmin()`,
+      `\tr.With(guard).Delete("/users/{id}", h.DeleteUser)`,
+      `\tr.With(siteAdmin).Post("/settings", h.SaveSettings)`,
+      `}`,
+      `func PublicRoutes(r chi.Router, h *Handlers) {`,
+      `\tguard := mw.RequireSignedIn()`,
+      `\tr.With(guard).Get("/profile", h.Profile)`,
+      `}`,
+    ].join('\n'),
+  )
+  assert.equal(h.DeleteUser, 'DELETE /users/{id} [admin]')
+  assert.equal(h.SaveSettings, 'POST /settings [admin]', 'package-level aliases stay visible')
+  assert.equal(h.Profile, 'GET /profile []', 'a same-named alias in another func must not bleed in')
+})

@@ -6,9 +6,12 @@
  *
  *   - Macaron-style `r.Group("/p", func(sub T) { ... }, mw...)` (middleware before or after the func literal);
  *   - chi `r.Route("/p", func(r chi.Router) { r.Use(mw); r.Get(...) })` (`Use` applies to later registrations);
- *   - Gin / Echo `g := r.Group("/p", mw...); g.GET(...)` (assigned group variables chain their parent prefix).
+ *   - Gin / Echo `g := r.Group("/p", mw...); g.GET(...)` (assigned group variables chain their parent prefix);
+ *   - chi pathless `r.Group(func(r chi.Router) { r.Use(mw); ... })` and `r.With(mw...)` chains (`.Get`, `.Group`,
+ *     `.Route`): middleware is bounded by the func-literal body / the chained call and never leaks to siblings.
  *
- * Local middleware aliases (`guard := mw.SomethingAdmin(cfg)`) resolve to their defining expression. Roles come from
+ * Local middleware aliases (`guard := mw.SomethingAdmin(cfg)`) resolve to their defining expression within the same
+ * top-level function (package-level declarations are visible file-wide). Roles come from
  * the caller-supplied `rolesOf` (the extractor's role vocabulary), so authentication-only middleware yields none.
  */
 import type { RepoSourceFile } from './data-access-obligations.ts'
@@ -47,10 +50,11 @@ interface UseCall {
   readonly roles: readonly string[]
 }
 
-const GROUP_RE = /(?:\b(\w+)\s*:?=\s*)?\b(\w+)\s*\.\s*(?:Group|Route)\s*\(/g
+const GROUP_RE = /(?:\b(\w+)\s*:?=\s*)?(?:\b(\w+)|(\)))\s*\.\s*(?:Group|Route)\s*\(/g
 const USE_RE = /\b(\w+)\s*\.\s*Use\s*\(/g
 const ROUTE_RE =
   /(\w+|\))\s*\.\s*(Get|Post|Put|Patch|Delete|Head|Options|Any|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Handle|HandleFunc)\s*\(/g
+const WITH_HEAD_RE = /(?:\b(\w+)\s*:?=\s*)?(?:\b(\w+)|(\)))\s*\.\s*With\s*$/
 const ALIAS_RE = /\b(\w+)\s*(?::=|=(?!=))\s*([^\n;]+)/g
 const IDENT_RE = /[A-Za-z_]\w*/g
 const PARAM_SEG_RE = /^(?::|\*|\{|<)/
@@ -98,6 +102,20 @@ function matchClose(masked: string, open: number): number {
     }
   }
   return masked.length
+}
+
+/** Index of the bracket opening the closer at `close` in masked source (or -1 when unbalanced). */
+function matchOpen(masked: string, close: number): number {
+  let depth = 0
+  for (let i = close; i >= 0; i -= 1) {
+    const ch = masked[i]
+    if (ch === ')' || ch === ']' || ch === '}') depth += 1
+    else if (ch === '(' || ch === '[' || ch === '{') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
 }
 
 /** Top-level comma-separated argument spans between `open` (exclusive) and `close` (exclusive). */
@@ -173,21 +191,72 @@ function exprRoles(
 
 const lineAt = (text: string, idx: number): number => text.slice(0, idx).split('\n').length
 
+/** chi `recv.With(mw...)[.With(...)]` chain whose last call closes at `close`: base receiver, assignment, middleware. */
+interface WithChain {
+  readonly receiver: string
+  readonly assigned?: string
+  readonly mw: readonly Span[]
+}
+function withChainAt(masked: string, close: number): WithChain | undefined {
+  const mw: Span[] = []
+  for (let end = close; ;) {
+    const open = matchOpen(masked, end)
+    if (open < 0) return undefined
+    mw.push(...splitArgs(masked, open, end))
+    const lineStart = masked.lastIndexOf('\n', open) + 1
+    const head = WITH_HEAD_RE.exec(masked.slice(lineStart, open))
+    if (!head) return undefined
+    if (head[2]) return { receiver: head[2], ...(head[1] ? { assigned: head[1] } : {}), mw }
+    end = lineStart + head.index + head[0].lastIndexOf(')')
+  }
+}
+
+/** Spans of top-level `func` declarations (signature start .. body close) in masked source. */
+function topFuncSpans(masked: string): Span[] {
+  const spans: Span[] = []
+  for (const m of masked.matchAll(/(?:^|\n)func\b/g)) {
+    const start = m.index + (m[0].startsWith('\n') ? 1 : 0)
+    let depth = 0
+    for (let i = start + 4; i < masked.length; i += 1) {
+      const ch = masked[i]
+      if (ch === '(' || ch === '[') depth += 1
+      else if (ch === ')' || ch === ']') depth -= 1
+      else if (ch === '{' && depth === 0) {
+        spans.push([start, matchClose(masked, i)])
+        break
+      } else if (ch === '\n' && depth === 0) break
+    }
+  }
+  return spans
+}
+
 /** Walk one Go file into route bindings. */
 function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
   const { text } = f
   const masked = maskGoSource(text)
-  const aliases = new Map<string, string>()
+  const funcs = topFuncSpans(masked)
+  /** Start of the top-level func declaration enclosing `idx`, or -1 at package level. */
+  const funcScopeAt = (idx: number): number =>
+    funcs.find(([s, e]) => s <= idx && idx <= e)?.[0] ?? -1
+  /** Alias definitions keyed by enclosing top-level func (-1 = package level, visible file-wide). */
+  const aliasScopes = new Map<number, Map<string, string>>()
   for (const m of masked.matchAll(ALIAS_RE)) {
     const rhs = m[2]!.trim()
-    if (!/\.\s*(?:Group|Route)\s*\(/.test(rhs) && !rhs.startsWith('func'))
-      aliases.set(
-        m[1]!,
-        text.slice(m.index + m[0].length - m[2]!.length, m.index + m[0].length).trim(),
-      )
+    if (/\.\s*(?:Group|Route)\s*\(/.test(rhs) || rhs.startsWith('func')) continue
+    const scope = funcScopeAt(m.index)
+    const defs = aliasScopes.get(scope) ?? new Map<string, string>()
+    aliasScopes.set(scope, defs)
+    defs.set(m[1]!, text.slice(m.index + m[0].length - m[2]!.length, m.index + m[0].length).trim())
+  }
+  const aliasesAt = (idx: number): Map<string, string> => {
+    const scope = funcScopeAt(idx)
+    return new Map([
+      ...(aliasScopes.get(-1) ?? []),
+      ...(scope < 0 ? [] : (aliasScopes.get(scope) ?? [])),
+    ])
   }
   const roles = (s: Span): string[] =>
-    exprRoles(text.slice(s[0], s[1]), aliases, rolesOf, new Set())
+    exprRoles(text.slice(s[0], s[1]), aliasesAt(s[0]), rolesOf, new Set())
   const topFuncAt = (idx: number): number => masked.lastIndexOf('\nfunc ', idx)
   const uses: UseCall[] = []
   for (const m of masked.matchAll(USE_RE)) {
@@ -222,22 +291,29 @@ function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
   for (const m of masked.matchAll(GROUP_RE)) {
     const open = m.index + m[0].length - 1
     const args = splitArgs(masked, open, matchClose(masked, open))
-    const rel = args[0] ? literalOf(text, args[0]) : undefined
-    if (rel === undefined) continue
+    const chain = m[3] ? withChainAt(masked, m.index) : undefined
+    const receiver = m[2] ?? chain?.receiver
+    const assigned = m[1] ?? chain?.assigned
+    if (!receiver) continue
+    const lit0 = args[0] ? literalOf(text, args[0]) : undefined
     let fn: ReturnType<typeof funcLiteral>
-    const mw: string[] = []
-    for (const a of args.slice(1)) {
+    const mw: string[] = [...(chain?.mw ?? []).flatMap(roles)]
+    for (const a of lit0 === undefined ? args : args.slice(1)) {
       const lit = funcLiteral(masked, a)
       if (lit) fn = lit
-      else mw.push(...roles(a))
+      else if (a !== args[0] || lit0 !== undefined) mw.push(...roles(a))
     }
-    const parent = ctxAt(m.index, m[2]!)
+    // A pathless group (chi `Group(func ...)`, or a non-literal prefix) still bounds its `Use` calls to its body;
+    // an assigned one (`adm := r.With(mw).Group(nil)`) still chains its middleware onto later `adm.*` routes.
+    if (lit0 === undefined && !fn && !assigned) continue
+    const rel = lit0 ?? ''
+    const parent = ctxAt(m.index, receiver)
     const node: GroupNode = {
       idx: m.index,
-      receiver: m[2]!,
+      receiver,
       rel,
       roles: mw,
-      ...(m[1] ? { assigned: m[1] } : {}),
+      ...(assigned ? { assigned } : {}),
       ...(fn ? { body: fn.body, ...(fn.param ? { param: fn.param } : {}) } : {}),
     }
     groups.push({
@@ -265,8 +341,10 @@ function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
     const hText = text.slice(last[0], last[1])
     const before = hText.slice(0, hText.lastIndexOf(symbol)).trimEnd()
     const qualifier = before.endsWith('.') ? idents(before).pop() : undefined
-    const chained = m[1] === ')' ? [[masked.lastIndexOf('\n', m.index) + 1, m.index] as Span] : []
-    const ctx = ctxAt(m.index, m[1] === ')' ? '' : m[1]!)
+    const chain = m[1] === ')' ? withChainAt(masked, m.index) : undefined
+    const chained =
+      m[1] !== ')' ? [] : (chain?.mw ?? [[masked.lastIndexOf('\n', m.index) + 1, m.index] as Span])
+    const ctx = ctxAt(m.index, m[1] === ')' ? (chain?.receiver ?? '') : m[1]!)
     const own = [...chained, ...args.slice(1, -1)].flatMap(roles)
     const verb = m[2]!.toUpperCase()
     out.push({
