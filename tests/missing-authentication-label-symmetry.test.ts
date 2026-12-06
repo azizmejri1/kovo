@@ -172,6 +172,31 @@ describe('missing_authentication composite label symmetry', () => {
     assert.equal(v.rejectedBy, 'terminal_proof_class_mismatch', v.reason)
   })
 
+  test('R3-05 review: case-drifted proof labels and hop-only placement never settle an auth-family composite', () => {
+    const composite = singleReceiptToComposite(built.receipt)
+    const drifted = {
+      ...built.receipt,
+      vulnClass: ' MISSING_AUTHENTICATION ' as typeof built.receipt.vulnClass,
+    }
+    const viaDrift = rpc.verifyComposite({
+      ...composite,
+      terminalVulnClass: 'jwt_forgery',
+      hops: composite.hops.map(h => ({ ...h, proofReceipt: drifted })),
+      terminalImpact: { ...composite.terminalImpact, proofReceipt: drifted },
+    })
+    assert.equal(viaDrift.confirmed, false, viaDrift.reason)
+    assert.equal(viaDrift.rejectedBy, 'terminal_proof_class_mismatch', viaDrift.reason)
+    const { proofReceipt: _omit, ...hopOnlyImpact } = composite.terminalImpact
+    for (const label of ['jwt_forgery', 'auth_bypass']) {
+      const v = rpc.verifyComposite({
+        ...composite,
+        terminalVulnClass: label,
+        terminalImpact: hopOnlyImpact,
+      })
+      assert.equal(v.confirmed, false, `${label} hop-only: ${v.reason}`)
+    }
+  })
+
   test('class-level: every auth_or_logic sibling label rejects a missing_authentication proof', () => {
     for (const label of [
       'broken_auth',

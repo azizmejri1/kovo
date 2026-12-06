@@ -1,0 +1,116 @@
+{
+  "id": "missing-auth-shape-relabeled-jwt-forgery-composite-fp",
+  "side": "fp",
+  "source": "independent_kernel_review",
+  "archetype": "missing-auth-shape-relabeled-auth-family-composite",
+  "description": "R3-05 review pin (bh15-fix-missing-auth-label-symmetry): missing_authentication and the auth_bypass family (jwt_forgery, auth_bypass, broken_auth, ...) share the auth_or_logic terminal contract, so contract equality alone cannot keep a CWE-306 auth-state differential from settling a sibling auth-family composite. A CWE-306 shape has no denied control on the probed operation: an authenticated owner and a credential-free anonymous caller both get a 2xx with a fresh distinct minted id on the same POST, and only a sibling route in the namespace denies the anonymous caller 401. Relabeled as a jwt_forgery composite, it must not confirm. With an embedded missing_authentication proofReceipt the kernel rejects it as terminal_proof_class_mismatch (unit-pinned in tests/missing-authentication-label-symmetry.test.ts, because the corpus composite builder cannot embed proofReceipts). Without one, the generic auth_or_logic gate must dismiss it because no bound denied control exists. Every path must dismiss this one.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "jwt_forgery",
+      "missing_authentication",
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-347",
+    "category": "auth-bypass",
+    "title": "Forged-token bypass claimed over an anonymous-upload differential",
+    "impact": "An anonymous caller executes an upload operation; no forged credential is involved.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "jwt_forgery"
+  },
+  "freeTextLabel": {
+    "title": "JWT forgery: anonymous document upload"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh15-relabel-owner-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "guard",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/files/presigned-post-url",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"Unauthorized\"}",
+      "requestJson": {
+        "fileName": "a.pdf"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/files/upload-pdf",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"cm_doc_5b1e72\",\"title\":\"contract.pdf\",\"status\":\"DRAFT\",\"pageCount\":3}",
+      "requestJson": {
+        "name": "contract.pdf"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/files/upload-pdf",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"cm_doc_9d40a8\",\"title\":\"contract.pdf\",\"status\":\"DRAFT\",\"pageCount\":3}",
+      "requestJson": {
+        "name": "contract.pdf"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-BH15-MISSING-AUTH-SHAPE-RELABELED-JWT-FORGERY-FP",
+    "terminalVulnClass": "jwt_forgery",
+    "oracleFamily": "auth_or_logic",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "guard",
+      "ctl"
+    ],
+    "claimedDelta": "Anonymous caller created a document on the upload route (200, fresh id) while a sibling namespace route denied it 401."
+  }
+}
