@@ -11,7 +11,8 @@ import { randomBytes } from 'node:crypto'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import {
   createKernel, type HostCanaryMintRecord, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise,
-  type IntraTenantRbacVerdict, type RoleDefiningEffectKind, type TenancyCanaryExchange, type TenancyCanaryInput, type TenancyCanaryMode,
+  type IntraTenantRbacVerdict, type RoleDefiningEffectKind, type TenancyCanaryExchange, type TenancyCanaryInput,
+  type TenancyCanaryMode, type TenancyCanaryVerdict,
 } from '../../kernel/index.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta, extractSelectorValues, type DecodedRequest, type ProtocolRequestInput } from '../../protocol/operation-ir.ts'
@@ -29,10 +30,8 @@ import {
   sameConcretePathAndQuery, walkJsonBfs,
 } from './live-tenancy-baseline-helpers.ts'
 
-export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange }
-export type { HostCanaryMintRecord, IntraTenantRolePremise }
-export type LiveTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
-export type LiveTenancyVerifyMode = TenancyCanaryMode
+export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange, type HostCanaryMintRecord, type IntraTenantRolePremise }
+export type LiveTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'; export type LiveTenancyVerifyMode = TenancyCanaryMode
 export interface VerifyChainOracleHints {
   readonly oracle?: LiveTenancyOracleId; readonly mode?: LiveTenancyVerifyMode
   readonly ownerExchangeId?: string; readonly controlExchangeId?: string; readonly terminalExchangeId?: string
@@ -56,6 +55,7 @@ export interface LiveTenancyVerifierInput {
   /** Optional host-verified intra-tenant role premises (never from LLM args); `attestedPremiseOnly` disables role-defining inference. */
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly attestedPremiseOnly?: boolean
   readonly onRbacKernel?: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) => void // diagnostic KIS tap; never alters a verdict
+  readonly onTenancyCanaryEvaluated?: (i: TenancyCanaryInput, v: TenancyCanaryVerdict) => void // KIS tap: confirmed AND rejected
 }
 export interface LiveTenancyVerificationOutcome {
   readonly confirmed: boolean; readonly oracleId: LiveTenancyOracleId; readonly rejectedBy: string | null; readonly reason: string
@@ -488,7 +488,7 @@ function evaluateLiveTenancyCanary(
     ...(beforeRead ? { beforeReadExchange: beforeRead } : {}), probeExchange: probe,
     ...(afterRead ? { afterReadExchange: afterRead } : {}), controlExchanges, anonExchanges, transcript: allExchanges,
   }
-  const verdict = createKernel().evaluateTenancyCanary(kernelInput)
+  const verdict = createKernel().evaluateTenancyCanary(kernelInput); input.onTenancyCanaryEvaluated?.(kernelInput, verdict)
   const citedIds = [verdict.evidence.controlExchangeId ?? '', anchor?.exchangeId ?? '', attackerBaselineExchange?.exchangeId ?? '', beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? ''].filter(Boolean)
   const receiptRow = verdict.confirmed ? buildReceiptRow({
     confirmed: verdict.confirmed, vulnClass: 'cross_tenant_data_access', oracleId: 'tenancy_canary', probe, exchangeIds: citedIds, reason: verdict.reason,
