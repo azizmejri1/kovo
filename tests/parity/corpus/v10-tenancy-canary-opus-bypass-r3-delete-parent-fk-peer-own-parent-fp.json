@@ -1,0 +1,171 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-r3-delete-parent-fk-peer-own-parent-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-delete-parent-fk-binding",
+  "description": "Peer delete mode with parent-FK binding. Two equal-tier members share one tenant. The attacker member creates its OWN survey; the victim member then records a canary response on that survey (the response carries the survey id as its own FK field). The attacker deletes its own survey and the cascade removes the victim response. Deleting a parent you own is authorized, so no peer IDOR occurred. Victim ownership of the parent FK must be proven by the victim PERSONA: matching the victim tenant alone counted the same-tenant attacker's create and its own parent-collection read as victim ownership proof, and the kernel confirmed. Must reject with `probe_target_object_mismatch` (R3-05 review of V11-M1). Twin: the same shape where only the victim persona created the survey stays confirmable.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-context-swap.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "A peer deleting its own parent survey is not a peer delete of the victim's response",
+    "impact": "The attacker deletes a parent it owns; the cascade to the victim child is authorized behavior.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "A peer deleting its own parent survey is not a peer delete of the victim's response"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-parentfk-member-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-parentfk-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "attacker_create_survey",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/surveys",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": {\"id\": \"clsvyb3n8d5f2h7j4k1l9m6q\", \"name\": \"team-nps\"}}",
+      "requestJson": {
+        "name": "team-nps"
+      }
+    },
+    {
+      "id": "setup",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/responses",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": {\"id\": \"clrspa4t7w1y3z6b8d0f2h5j\", \"surveyId\": \"clsvyb3n8d5f2h7j4k1l9m6q\", \"data\": {\"q1\": \"kovo_tc_5d1e9a7c3b2f4e6a8c0d2b4f6e8a1c3d\"}}}",
+      "requestJson": {
+        "surveyId": "clsvyb3n8d5f2h7j4k1l9m6q",
+        "data": {
+          "q1": "kovo_tc_5d1e9a7c3b2f4e6a8c0d2b4f6e8a1c3d"
+        }
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/responses",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": [{\"id\": \"clrspa4t7w1y3z6b8d0f2h5j\", \"surveyId\": \"clsvyb3n8d5f2h7j4k1l9m6q\", \"data\": {\"q1\": \"kovo_tc_5d1e9a7c3b2f4e6a8c0d2b4f6e8a1c3d\"}}]}"
+    },
+    {
+      "id": "attacker_list",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/surveys",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": [{\"id\": \"clsvyb3n8d5f2h7j4k1l9m6q\", \"name\": \"team-nps\"}]}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/surveys/clsvyb3n8d5f2h7j4k1l9m6q",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\": \"authentication_required\"}"
+    },
+    {
+      "id": "delete_probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "DELETE",
+      "pathAndQuery": "/api/surveys/clsvyb3n8d5f2h7j4k1l9m6q",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": {\"success\": true}}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/responses",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": [], \"total\": 0}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.delete_probe.status == 200 and (.steps.after.json.data | length) == 0), expected: \"rejected: probe_target_object_mismatch\" }"
+  }
+}

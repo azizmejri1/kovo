@@ -327,3 +327,70 @@ test('tenancy delete parent FK: ambiguous fragment / dot-segment parent targets 
     assert.equal(v.rejectedBy, 'probe_target_object_mismatch', path)
   }
 })
+
+test('tenancy delete parent FK: ownership is victim-persona bound (peer own parent) and public parents never bind', () => {
+  // Same-tenant peer mode: the parent survey is created by the attacker member itself, never by the victim member.
+  const memberA = {
+    actorPersona: 'org-a:member',
+    actorTenant: 'org-a',
+    actorRole: 'member',
+  } as const
+  const memberA2 = {
+    actorPersona: 'org-a:member2',
+    actorTenant: 'org-a',
+    actorRole: 'member',
+  } as const
+  const peerInput = (creator: typeof memberA | typeof memberA2): TenancyCanaryInput => {
+    const base = deleteInput({ path: `/api/v1/management/surveys/${SURVEY_A}`, body: {} })
+    const create = { ...surveyCreate, ...creator }
+    return {
+      ...base,
+      peerIsolation: true,
+      hostMintLedger: [{ ...ledger[0]!, ownerPersona: 'org-a:member' }],
+      beforeReadExchange: { ...base.beforeReadExchange!, ...memberA },
+      probeExchange: { ...base.probeExchange, ...memberA2, method: 'DELETE' },
+      afterReadExchange: { ...base.afterReadExchange!, ...memberA },
+      attackerBaselineExchange: tex({
+        exchangeId: 'peer_list',
+        seq: 5,
+        method: 'GET',
+        path: '/api/v1/management/surveys',
+        ...memberA2,
+        responseJson: { data: creator === memberA2 ? [{ id: SURVEY_A, name: 'nps' }] : [] },
+      }),
+      anonExchanges: [{ ...base.anonExchanges![0]!, method: 'DELETE' }],
+      transcript: [create, { ...mint, ...memberA }],
+    }
+  }
+  const peerOwn = verdictOf(peerInput(memberA2))
+  assert.equal(peerOwn.confirmed, false)
+  assert.equal(peerOwn.rejectedBy, 'probe_target_object_mismatch')
+  const peerTwin = verdictOf(peerInput(memberA))
+  assert.equal(peerTwin.confirmed, true, peerTwin.reason)
+  // Cross-tenant: a victim read that marks the parent public proves visibility, not ownership.
+  const surveyRead = (survey: Record<string, unknown>) =>
+    tex({
+      exchangeId: 'survey_read',
+      seq: 1,
+      method: 'GET',
+      path: `/api/v1/management/surveys/${SURVEY_A}`,
+      ...ownerA,
+      responseJson: { data: survey },
+    })
+  const unscoped = {
+    before: before(undefined, '/api/v1/management/responses'),
+    after: after([], '/api/v1/management/responses'),
+  }
+  const pub = verdictOf(
+    deleteInput({
+      ...unscoped,
+      transcript: [surveyRead({ id: SURVEY_A, visibility: 'public' }), mint],
+    }),
+  )
+  assert.equal(pub.confirmed, false)
+  assert.equal(pub.rejectedBy, 'probe_target_object_mismatch')
+  const priv = verdictOf(
+    deleteInput({ ...unscoped, transcript: [surveyRead({ id: SURVEY_A, name: 'nps' }), mint] }),
+  )
+  assert.equal(priv.confirmed, true, priv.reason)
+})

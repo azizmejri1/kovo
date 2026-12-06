@@ -11,7 +11,8 @@ import {
   stripErrorSubtrees, targetsExactObject,
 } from './tenancy-secondary-fk.ts'
 import {
-  PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, normStr, oracleFactId, requestContainsLiteral, type OracleExchangeLike,
+  PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral,
+  type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 
 /** Response data leaf: parsed JSON, else the clean first Flight data row of a `text/x-component` body (error/redirect frames: none). */
@@ -141,7 +142,7 @@ const SCOPE_FK_STEM_RE = /^(?:team|project|environment|env|company|group|org)(?:
 const snakeFkKey = (k: string): string => k.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/-/g, '_').toLowerCase()
 
 /**
- * Victim ownership of parent id `v`: a victim-tenant 2xx exchange before the probe returned the parent entity itself (own id), or the
+ * Victim ownership of parent id `v`: a victim-persona 2xx exchange before the probe returned the parent entity itself (own id), or the
  * victim before-read targeted it exactly; no attacker / anonymous / third-tenant 2xx exchange ever returned it, and no non-victim
  * request carried it at or before the first victim proof (attacker-minted / shared / public ids fail closed).
  */
@@ -149,7 +150,10 @@ function victimOwnsParent(
   graph: EvidenceFactGraph, pool: readonly OracleExchangeLike[], anchor: OracleExchangeLike, af: FactExchange, pf: FactExchange,
   probeSeq: number, v: string, victimT: string,
 ): boolean {
-  const isVictim = (x: OracleExchangeLike): boolean => !isAnonExchange(x) && normStr(x.actorTenant) === victimT
+  // R3-05: victim = anchor persona (tenant alone admits a same-tenant peer attacker's own parent as victim-owned).
+  const vp = normStr(anchor.actorPersona)
+  const isVictim = (x: OracleExchangeLike): boolean =>
+    !isAnonExchange(x) && normStr(x.actorTenant) === victimT && normStr(x.actorPersona) === vp
   let proofSeq = typeof anchor.seq === 'number' && targetsExactObject(anchor, v, af, true) ? anchor.seq : Number.POSITIVE_INFINITY
   for (const x of pool) {
     const xf = graph.exchangesById.get(oracleFactId(x))
@@ -157,7 +161,11 @@ function victimOwnsParent(
     const ok2xx = isHttp2xx(xf.status) && xf.semanticOutcome === 'ok' && !xf.hasTypedDenialError
     if (!isVictim(x)) {
       if (isHttp2xx(xf.status) && (dataPayloadContainsCanary(x, xf, v) || rawResponseContainsCanary(x, v))) return false
-    } else if (ok2xx && x.seq < probeSeq && findObjectById(stripErrorSubtrees(responseLeaf(xf)), v)) proofSeq = Math.min(proofSeq, x.seq)
+    } else if (ok2xx && x.seq < probeSeq && findObjectById(stripErrorSubtrees(responseLeaf(xf)), v)) {
+      // R3-05: a public / shared parent read proves visibility, never ownership.
+      if (isShareOrGrantFact(xf, x.isShareOrGrantMutation, true, v)) return false
+      proofSeq = Math.min(proofSeq, x.seq)
+    }
   }
   if (!(proofSeq < probeSeq)) return false
   return !pool.some(x => {

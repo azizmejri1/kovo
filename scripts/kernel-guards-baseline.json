@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 86,
-    "totalBytes": 2651254,
+    "totalBytes": 2651651,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -302,7 +302,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-context-swap.ts": {
-      "bytes": 12942,
+      "bytes": 13339,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,
