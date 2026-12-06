@@ -11,6 +11,13 @@ const scratch: string[] = []
 after(() => { for (const d of scratch) rmSync(d, { recursive: true, force: true }) })
 
 const ENGINE = 'src/server/engine'
+const AUDITOR_WORKER_SRC = [
+  "export const EMIT_BLUEPRINT_TOOL = { name: 'emit_blueprint', description: 'd', parameters: {} }",
+  'export function codeAuditorToolNames(gates) {',
+  "  return Object.freeze([...(gates.code_graph ? ['code_graph'] : []), EMIT_BLUEPRINT_TOOL.name, 'complete'])",
+  '}',
+].join('\n')
+const AUDITOR_LAUNCH_SRC = 'export const launch = () => assertCodeAuditorToolSurface(codeAuditorToolNames({ code_graph: true }))'
 const BASE_FILES: Readonly<Record<string, string>> = {
   [`${ENGINE}/tools/verify-finding.ts`]: [
     "export const VERIFY_FINDING_PI_TOOL = { name: 'verify_finding', description: 'd', parameters: {} }",
@@ -19,9 +26,12 @@ const BASE_FILES: Readonly<Record<string, string>> = {
   ].join('\n'),
   [`${ENGINE}/live-turn-driver.ts`]: [
     "import { VERIFY_FINDING_PI_TOOL } from './tools/verify-finding.ts'",
+    "import { EMIT_BLUEPRINT_TOOL } from './code-auditor-worker.ts'",
     'export const OPTION7_PI_TOOLS = [',
     "  { name: 'http_send', description: 'send', parameters: {} },",
     '  VERIFY_FINDING_PI_TOOL,',
+    "  { name: 'code_graph', description: 'graph', parameters: {} },",
+    '  EMIT_BLUEPRINT_TOOL,',
     "  { name: 'complete', description: 'done', parameters: {} },",
     ']',
   ].join('\n'),
@@ -40,6 +50,8 @@ const BASE_FILES: Readonly<Record<string, string>> = {
     "import { VERIFY_FINDING_PROMPT_RULE } from './tools/verify-finding.ts'",
     'export const rules = (): string[] => [VERIFY_FINDING_PROMPT_RULE]',
   ].join('\n'),
+  [`${ENGINE}/code-auditor-worker.ts`]: AUDITOR_WORKER_SRC,
+  [`${ENGINE}/option7-coordinator.ts`]: AUDITOR_LAUNCH_SRC,
   [`${ENGINE}/skill-loader.ts`]: "export const SKILL = 'chains.md'",
   'src/skills/chains.md': 'Use `http_send(...)` then `complete(...)`; script SDK: `ctx.seal_capability(...)`.',
   'scripts/pipeline-flags-baseline.json': JSON.stringify({ pipelineFlags: ['KOVO_V10_OLD_STAGE'], orphanSkills: [], phantomSkillToolRefs: [] }),
@@ -157,5 +169,40 @@ describe('check-seam-reachability', () => {
     assert.ok(refused.stderr.includes('REFUSED') && refused.stderr.includes('KOVO_V99_NEW_FLAG'), refused.stderr)
     assert.equal(readFileSync(join(raised, 'scripts/pipeline-flags-baseline.json'), 'utf8'), before)
   })
-})
 
+  describe('C4 code_auditor_surface (Code Auditor manifest always exposes emit_blueprint)', () => {
+    const auditorFile = `${ENGINE}/code-auditor-worker.ts`
+    const surfaceViolations = (overrides: Readonly<Record<string, string>>): string[] =>
+      run(fixture(overrides)).violations.filter(v => v.rule === 'code_auditor_surface').map(v => v.detail)
+
+    test('dropping emit_blueprint from the manifest fails closed', () => {
+      const src = AUDITOR_WORKER_SRC.replace(' EMIT_BLUEPRINT_TOOL.name,', '')
+      const details = surfaceViolations({ [auditorFile]: src })
+      assert.equal(details.length, 1)
+      assert.ok(details[0]!.includes("must list 'emit_blueprint' as a direct, unconditional element"), details[0])
+    })
+
+    test('gating emit_blueprint behind a capability (conditional spread) fails closed', () => {
+      const src = AUDITOR_WORKER_SRC.replace(
+        ' EMIT_BLUEPRINT_TOOL.name,',
+        ' ...(gates.graphql ? [EMIT_BLUEPRINT_TOOL.name] : []),',
+      )
+      assert.equal(surfaceViolations({ [auditorFile]: src }).length, 1)
+    })
+
+    test('a manifest tool with no OPTION7_PI_TOOLS schema (silently dropped by the live driver) fails closed', () => {
+      const src = AUDITOR_WORKER_SRC.replace("'complete'])", "'complete', 'ghost_reader'])")
+      const details = surfaceViolations({ [auditorFile]: src })
+      assert.equal(details.length, 1)
+      assert.ok(details[0]!.includes("'ghost_reader' has no schema in OPTION7_PI_TOOLS"), details[0])
+    })
+
+    test('a hand-built auditor launch surface (bypassing the resolver + assertion) fails closed', () => {
+      const details = surfaceViolations({
+        [`${ENGINE}/option7-coordinator.ts`]: "export const launch = () => ['read_source', 'complete']",
+      })
+      assert.equal(details.length, 1)
+      assert.ok(details[0]!.includes('assertCodeAuditorToolSurface(codeAuditorToolNames(...))'), details[0])
+    })
+  })
+})

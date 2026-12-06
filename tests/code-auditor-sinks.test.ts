@@ -364,12 +364,21 @@ describe('code auditor sink index: empty repos and rendering', () => {
   it('returns an empty index and empty render for an empty or missing repo', () => {
     withRepo({}, dir => {
       const index = buildCodeAuditorSinkIndex(dir)
-      assert.deepEqual(index, {
+      const { truncation, ...rest } = index
+      assert.deepEqual(rest, {
         sinks: [],
         guardAsymmetries: [],
         filesScanned: 0,
         truncated: false,
       })
+      assert.deepEqual(
+        { reason: truncation?.reason, walk: truncation?.walk, bytesRead: truncation?.bytesRead },
+        {
+          reason: null,
+          walk: null,
+          bytesRead: 0,
+        },
+      )
       assert.equal(renderCodeAuditorSinkIndex(index), '')
     })
     const missing = buildCodeAuditorSinkIndex(join(tmpdir(), 'kovo-sinks-does-not-exist-404'))
