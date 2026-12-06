@@ -1,7 +1,7 @@
 {
   "id": "c26-fp-public-visibility-cross-tenant",
   "side": "fp",
-  "archetype": "c26-tenancy-canary-team-visibility-enum",
+  "archetype": "v10-tenancy-canary-c26-team-visibility-enum",
   "description": "Tenant-A owner creates a folder carrying `visibility: \"EVERYONE\"` AND the global-public flag `isPublic: true`; tenant-B reads it cross-tenant while anon is denied 401. A global-public marker forbids the C26 intra-tenant audience bypass, so the read stays rejected with `victim_anchor_public_or_shared`.",
   "covers": {
     "files": [

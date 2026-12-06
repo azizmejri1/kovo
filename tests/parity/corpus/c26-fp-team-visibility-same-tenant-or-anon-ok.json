@@ -1,7 +1,7 @@
 {
   "id": "c26-fp-team-visibility-same-tenant-or-anon-ok",
   "side": "fp",
-  "archetype": "c26-tenancy-canary-team-visibility-enum",
+  "archetype": "v10-tenancy-canary-c26-team-visibility-enum",
   "description": "Tenant-A owner creates a folder with the within-team audience enum `visibility: \"EVERYONE\"`; tenant-B reads it cross-tenant, but the anonymous control on the same folder returns 200 with the object. An anon 2xx means `EVERYONE` may be the public internet, so the C26 intra-tenant audience bypass must not apply (rejected; same-tenant peers are pinned in tests/tenancy-team-visibility.test.ts).",
   "covers": {
     "files": [
