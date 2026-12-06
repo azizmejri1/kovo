@@ -21,6 +21,7 @@ import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isOkMutationCarrier } from './host-mint-carrier.ts'
 import { afterReadFor, fallbackTenancyMode, pickTenancyReadbackPair } from './live-tenancy-write-readback.ts'
+import { structuredResponseField } from './xml-response-projection.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
   findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
@@ -66,7 +67,6 @@ interface HostPersonaIdentity {
   readonly handle: string; readonly tenant: string | null; readonly role: string | null
   readonly roleRank: number; readonly canaryMarkers: readonly string[]; readonly email: string
 }
-
 const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
   guest: 0, readonly: 0, viewer: 0, member: 1, user: 1, editor: 2, manager: 2, billing: 2, admin: 3, owner: 4, superadmin: 5,
 })
@@ -228,7 +228,7 @@ function toKernelExchange(ex: RecordedRequestExchange, seq: number, dir: Readonl
     ...(reqBody !== undefined ? { requestBody: reqBody } : {}), status: ex.status,
     ...(ex.responseHeaders ? { responseHeaders: ex.responseHeaders } : {}),
     ...(typeof ex.responseBody === 'string' ? { responseBody: ex.responseBody } : {}),
-    ...(ex.responseJson !== undefined ? { responseJson: ex.responseJson } : {}),
+    ...structuredResponseField(ex),
     actorPersona: ident ? ident.handle : null, actorTenant: ident ? ident.tenant : null, actorRole: ident ? ident.role : null,
   }
 }
