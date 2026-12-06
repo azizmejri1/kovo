@@ -195,6 +195,8 @@ export class SwarmCoordinator {
   private readonly poolMin: number
   private readonly poolMax: number
   private readonly maxTotalTurns: number
+  /** `--seed-surface-only` ablation: the swarm is scoped to the seeded lead (no whole-repo Code Auditor). */
+  private readonly seedOnly: boolean
   private running = 0
   /** Every live worker (scout included); `running` counts only hunter-pool slots. */
   private active = 0
@@ -231,6 +233,7 @@ export class SwarmCoordinator {
     // from the protocol surface (never on a `--seed-surface-only` ablation run, which scopes the swarm to the seeded
     // lead); observed all-404 modules rank last.
     const seedOnly = armedRunSeedSurface(opts.runId)?.only === true
+    this.seedOnly = seedOnly
     this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge), {
       observations: this.blackboard.observationsFor(),
       ...(seedOnly
@@ -483,11 +486,13 @@ export class SwarmCoordinator {
     queueMicrotask(() => this.pump())
   }
 
-  /** T=0 white-box Code Auditor beside the scout (no hunter slot); black-box scans skip it cleanly. */
+  /** T=0 white-box Code Auditor beside the scout (no hunter slot); black-box scans and `--seed-surface-only` ablations skip it cleanly. */
   private launchCodeAuditor(): void {
     const launch = this.opts.codeAuditor
-    if (!launch) {
-      this.event('swarm.code_auditor.skipped', { reason: 'no_whitebox_repo' })
+    if (!launch || this.seedOnly) {
+      this.event('swarm.code_auditor.skipped', {
+        reason: launch ? 'seed_surface_only' : 'no_whitebox_repo',
+      })
       return
     }
     const workerId = `code_auditor-${++this.seq}`

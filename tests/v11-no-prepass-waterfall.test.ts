@@ -30,6 +30,7 @@ import { tsPrismaTypeormAdapter } from '../src/server/discovery/audit/orm-adapte
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import { maybeRunV9Option7Engine, type V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
+import { CODE_AUDITOR_ROLE } from '../src/server/engine/code-auditor-worker.ts'
 import { enrichMatrixSweepRoutes, runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
 import type { InvestigatorAction, Option7RunResult, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -53,6 +54,9 @@ const isSwarmTurn = (req: Option7TurnRequest): boolean =>
   req.asset.assetId === 'asset_swarm' && String(req.messages[0]?.content ?? '').includes(SWARM_SYSTEM_MARKER)
 /** Worker kickoff (`--- Worker <id> (<role>) ---`) is the first user message; the LAST message is the live blackboard. */
 const kickoffOf = (req: Option7TurnRequest): string => String(req.messages.find(m => m.role === 'user')?.content ?? '')
+/** The read-only white-box Code Auditor is a swarm worker (own system prompt, kickoff `(code_auditor) ---`), never a planner. */
+const isCodeAuditorTurn = (req: Option7TurnRequest): boolean =>
+  req.asset.assetId === 'asset_swarm' && kickoffOf(req).includes(`(${CODE_AUDITOR_ROLE}) ---`)
 const isHunterWorker = (req: Option7TurnRequest): boolean => isSwarmTurn(req) && kickoffOf(req).includes('(hunter) ---')
 
 const put = (root: string, rel: string, content: string): void => {
@@ -203,6 +207,7 @@ test('2: the $0 pre-swarm sweep completes BEFORE the swarm, which launches with 
       sdlOperations: SDL_OPERATIONS,
       dataAccessObligations: noLlmObligations,
       v9TurnDriver: async req => {
+        if (isCodeAuditorTurn(req)) return [act({ tool: 'complete', summary: 'audit exhausted' })]
         if (!isSwarmTurn(req)) { nonSwarmTurns += 1; return [act({ tool: 'complete', summary: 'n/a' })] }
         firstSwarmTurnMs ??= Date.now() - startedAt
         h.timeline.push(`swarm_turn ${req.branchId} t${req.turn}`)
@@ -289,6 +294,7 @@ test('3: aborted mid-hunt — turnsUsed > 0 => durableTranscriptTurns > 0 (no tu
       onTurn: rec => { maxTurnsUsed = Math.max(maxTurnsUsed, rec.turnsExecuted) },
       v9TurnDriver: async req => {
         if (ac.signal.aborted) turnsAfterAbort += 1
+        if (isCodeAuditorTurn(req)) return [act({ tool: 'complete', summary: 'audit exhausted' })]
         if (!isSwarmTurn(req)) return [act({ tool: 'complete', summary: 'n/a' })]
         // The first swarm hunter's provider stream dies with the run abort (keyed by branchId, never by the shared asset).
         if (isHunterWorker(req) && !thrownBy) {
