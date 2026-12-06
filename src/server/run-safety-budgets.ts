@@ -563,8 +563,10 @@ export const NEXT_ACTIONS_PER_ORIGIN_MAX = 2_000
 export const NEXT_POST_HARVEST_PAGE_LANE = {
   baseRequests: 16, requestsPerPageTemplate: 6, hardCeilingRequests: 640, paramCandidatesPerOrigin: 1_024, paramScanBodyBytes: 1_048_576,
 } as const
-export const resolveNextPostHarvestPageLaneRequests = (pageTemplates: number): number => Math.min(NEXT_POST_HARVEST_PAGE_LANE.hardCeilingRequests,
-  NEXT_POST_HARVEST_PAGE_LANE.baseRequests + NEXT_POST_HARVEST_PAGE_LANE.requestsPerPageTemplate * Math.max(0, Math.floor(pageTemplates) || 0))
+export const resolveNextPostHarvestPageLaneRequests = (pageTemplates: number): number => {
+  const lane = NEXT_POST_HARVEST_PAGE_LANE
+  return Math.min(lane.hardCeilingRequests, lane.baseRequests + lane.requestsPerPageTemplate * Math.max(0, Math.floor(pageTemplates) || 0))
+}
 export const MAX_SINK_CALL_DEPTH = 3
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
