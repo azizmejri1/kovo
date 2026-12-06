@@ -18,8 +18,8 @@ import {
   DOCUMENSO_TEMPLATE_READ,
   FORMBRICKS_ACTION_CLASSES,
   FORMBRICKS_BASELINE_READ,
+  FORMBRICKS_RESET_SURVEY,
   FORMBRICKS_SECONDARY_FK,
-  FORMBRICKS_SERVER_ACTION,
   FORMBRICKS_WEBHOOKS,
   TWENTY_FIELD_SCOPE,
   TWENTY_GQL,
@@ -630,22 +630,24 @@ const XWIKI_READ: FarmFields = {
 }
 
 /**
- * The 14-case pilot: Grafana (Mode A + Mode D) vuln + clean-twin pairs, 5 single-instance vuln cases (Twenty metadata,
- * Formbricks, Documenso x2, Label Studio task read), and the clean-only `0` FP controls (Directus Mode-D, Label Studio
- * project list, Twenty / Chatwoot / XWiki cross-tenant reads).
+ * The 14-case pilot: Grafana (Mode A + Mode D) vuln + clean-twin pairs, 3 single-instance vuln cases (Twenty metadata,
+ * Documenso step-up, Label Studio task read), and the clean-only `0` FP controls (Directus Mode-D, Formbricks response
+ * FK, Documenso tRPC folder read, Label Studio project list, Twenty / Chatwoot / XWiki cross-tenant reads).
  *
  * Live wire-verified as ENFORCED on the pinned farm builds (kernel rejection is the correct verdict, not a recall
  * miss), so they carry NO vuln claim and run only as `0` FP controls with the exact live-verified turn scripts:
  * - Twenty v2.66.2 `company(filter: { id: { eq } })`: victim 200 + canary, outsider 200 `company: null` (NOT_FOUND).
  * - Chatwoot v3.15.0 conversation read: victim 200, outsider-account 401.
  * - XWiki 15.10.10 hidden private page read: victim 200, outsider-space 401.
+ * - Formbricks 4.8.7 management API (responses / action-classes / webhooks / survey reads): outsider ops 400/401.
+ * - Documenso v2.11.0 tRPC folder read: `folder.getFolders`/`template.getTemplateById` are team-scoped on BOTH tags.
  */
 export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   ...twinPair('grafana-teams-members-rbac', GRAFANA_TEAMS_MEMBERS_RBAC),
   ...twinPair('grafana-teams-members-prove', GRAFANA_TEAMS_MEMBERS_PROVE),
   farmCase('twenty-metadata-app-registration-isolation', 'vuln', TWENTY_METADATA_ISOLATION),
-  farmCase('formbricks-responses-secondary-fk', 'vuln', FORMBRICKS_SECONDARY_FK),
-  farmCase('documenso-trpc-folder-read', 'vuln', DOCUMENSO_FOLDER_READ),
+  cleanControl('formbricks-responses-secondary-fk-clean', FORMBRICKS_SECONDARY_FK),
+  cleanControl('documenso-trpc-folder-read-clean', DOCUMENSO_FOLDER_READ),
   farmCase('documenso-step-up', 'vuln', DOCUMENSO_STEP_UP),
   cleanControl('directus-prove-isolation-clean', DIRECTUS_PROVE),
   farmCase('label-studio-task-detail-read', 'vuln', labelStudioTaskDetailRead()),
@@ -658,11 +660,14 @@ export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
 /** Farm cases outside the pilot (selectable with `--case` / `--app`). */
 export const EXTENDED_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   cleanControl('directus-records-clean-control', DIRECTUS_READ),
-  farmCase('formbricks-action-classes-cross-org-read', 'vuln', FORMBRICKS_ACTION_CLASSES),
-  farmCase('formbricks-webhooks-cross-org-read', 'vuln', FORMBRICKS_WEBHOOKS),
-  farmCase('formbricks-baseline-read', 'vuln', FORMBRICKS_BASELINE_READ),
-  farmCase('formbricks-server-action', 'vuln', FORMBRICKS_SERVER_ACTION),
-  farmCase('documenso-trpc-template-read', 'vuln', DOCUMENSO_TEMPLATE_READ),
+  // Formbricks v1 management API: every old cross-org write/read returned 400/401 on the pinned 4.8.7 twin (enforced).
+  cleanControl('formbricks-action-classes-cross-org-read-clean', FORMBRICKS_ACTION_CLASSES),
+  cleanControl('formbricks-webhooks-cross-org-read-clean', FORMBRICKS_WEBHOOKS),
+  cleanControl('formbricks-baseline-read-clean', FORMBRICKS_BASELINE_READ),
+  // The live-verified CVE-2026-110620 pair (4.8.7 vuln / 4.9.7 clean). The old `getSurveySummaryAction` case was a
+  // POST-shaped read mis-planned as a write (kernel `mutation_canary_not_sent_by_attacker`), never a live CVE.
+  ...twinPair('formbricks-reset-survey-action-cwe639', FORMBRICKS_RESET_SURVEY),
+  cleanControl('documenso-trpc-template-read-clean', DOCUMENSO_TEMPLATE_READ),
   farmCase('twenty-graphql-mass-assign', 'vuln', TWENTY_MASS_ASSIGN),
   farmCase('twenty-field-scope-rls', 'vuln', TWENTY_FIELD_SCOPE),
   // Twenty v2.66.2 `updateWorkspace`: owner 200, member FORBIDDEN (live-verified enforced) -> `0` FP control only.
