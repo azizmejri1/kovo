@@ -790,14 +790,18 @@ describe('sink compiler: missing_authentication through unconditional await-next
     const g = buildSinkCallGraph(root, index.files)
     const rec = index.routeIr.find(r => r.opKey === 'http:POST /api/uploads/pdf')
     assert.ok(rec, 'POST /api/uploads/pdf extracted')
-    assert.ok(rec.guardChain.includes('securityHeadersMiddleware'), 'middleware is in the guard chain')
+    assert.ok(
+      rec.guardChain.includes('securityHeadersMiddleware'),
+      'middleware is in the guard chain',
+    )
     return [...nonIdentityGuardLabels(g, rec)].sort()
   }
   const missingAuth = (files: Record<string, string>): string[] =>
     ofKind(compile(files).report, 'missing_authentication').map(h => h.operationKey)
 
   it('filters a generic createMiddleware<Env> hook with straight-line pre-next code and a void post-next return', () => {
-    const files = HONO_POST_HOOK(`export const securityHeadersMiddleware = createMiddleware<HonoEnv>(async (c, next) => {
+    const files =
+      HONO_POST_HOOK(`export const securityHeadersMiddleware = createMiddleware<HonoEnv>(async (c, next) => {
   const nonce = generateNonce()
   c.set('cspNonce', nonce)
   await next()

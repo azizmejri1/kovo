@@ -420,7 +420,9 @@ function plumbingLabel(g: cg.SinkCallGraph, file: string, label: string): boolea
 function callsNext(e: ts.Expression | undefined, next: string): boolean {
   let x = e
   while (x && (ts.isAwaitExpression(x) || ts.isParenthesizedExpression(x))) x = x.expression
-  return !!x && ts.isCallExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === next
+  return (
+    !!x && ts.isCallExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === next
+  )
 }
 
 /** Own (non-nested-function) `return` statements under `n`. */
