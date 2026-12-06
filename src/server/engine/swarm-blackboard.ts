@@ -16,6 +16,8 @@
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
 import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
+import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
+import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
 import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
@@ -199,8 +201,11 @@ function blueprintBrief(b: SwarmExploitBlueprint): string {
     b.requestShape ? `Request shape: ${clip(b.requestShape)}` : '',
     b.oracleId ? `Suggested oracle: ${b.oracleId}` : '',
     b.rationale ? `Rationale: ${clip(b.rationale)}` : '',
-    'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
-      'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
+    isMissingAuthClass(b.vulnClass) || isMissingAuthClass(b.oracleId?.split(' ')[0])
+      ? `Confirm the handler with read_source, then submit ONE Mode D verify_finding({ script }); ${MISSING_AUTH_PROVE_RECIPE} ` +
+        'On reject follow its nextHint. complete() only after a verify_finding verdict.'
+      : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
+        'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
   ]
     .filter(Boolean)
     .join('\n')

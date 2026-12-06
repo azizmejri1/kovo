@@ -614,3 +614,124 @@ describe('missing_authentication end to end through prove_access_boundary', () =
     assert.equal(v.evidence?.rejectedBy, 'probe_denied')
   })
 })
+
+// ---------------------------------------------------------------------------------------------------------------
+// Live MISSING_AUTH_PROVE_RECIPE: anonymous ctx.http.get sibling guard + ctx.prove.isolation({ probePersona: null })
+// with a multipart string body in ONE script, through a live VerifyRpcServer (vuln, clean twin, FP twins).
+// ---------------------------------------------------------------------------------------------------------------
+
+const BOUNDARY = 'kovoBoundary7f3a'
+const MULTIPART =
+  `--${BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="contract.pdf"\r\n` +
+  `Content-Type: application/pdf\r\n\r\nJVBERi0xLjcKJcfs\r\n--${BOUNDARY}--\r\n`
+
+async function multipartTarget(
+  vulnerable: boolean,
+): Promise<{ origin: string; close: () => Promise<void> }> {
+  let n = 0
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.resume()
+    req.on('end', () => {
+      const authed = req.headers.authorization === 'Bearer tok-alice-0123456789'
+      const path = (req.url ?? '/').split('?', 1)[0]
+      res.setHeader('content-type', 'application/json')
+      const multipart = String(req.headers['content-type'] ?? '').startsWith('multipart/form-data')
+      if (req.method === 'POST' && path === UPLOAD && multipart && (authed || vulnerable)) {
+        res.statusCode = 200
+        res.end(JSON.stringify({ id: `cm${randomUUID().replace(/-/g, '').slice(0, 20)}${++n}` }))
+        return
+      }
+      if (req.method === 'GET' && path.startsWith('/api/files/envelope')) {
+        res.statusCode = authed ? 404 : 401
+        res.end(JSON.stringify({ error: authed ? 'not found' : 'Unauthorized' }))
+        return
+      }
+      res.statusCode = path === UPLOAD ? 401 : 404
+      res.end(JSON.stringify({ error: res.statusCode === 401 ? 'Unauthorized' : 'not found' }))
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  return {
+    origin,
+    close: () =>
+      new Promise<void>(resolve => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  }
+}
+
+async function proveRecipe(opts: {
+  vulnerable: boolean
+  guardPath?: string
+  probeQuery?: string
+}): Promise<{ ok: boolean; rejectedBy?: unknown; guardStatus: number }> {
+  const target = await multipartTarget(opts.vulnerable)
+  const rpc = new VerifyRpcServer({
+    broker: new RequestBroker({ rejectUnauthorized: false }),
+    grant: personaGrant(target.origin),
+    runId: `run-cwe306-recipe-${randomUUID().slice(0, 8)}`,
+    assignmentId: 'assign-cwe306-recipe',
+    nonce: randomUUID(),
+    targetOrigins: [target.origin],
+  })
+  await rpc.start()
+  const tmp = mkdtempSync(join(tmpdir(), 'kovo-cwe306-recipe-'))
+  const env = withEnv({
+    KOVO_RPC_SOCKET: rpc.socketPath,
+    KOVO_RPC_TOKEN_FILE: join(rpc.hostDir, VERIFY_RPC_TOKEN_NAME),
+    KOVO_RPC_CONTEXT_FILE: join(rpc.hostDir, VERIFY_RPC_CONTEXT_NAME),
+    KOVO_VERIFY_NONCE: rpc.nonce,
+    KOVO_PROOF_RESULT_FILE: join(tmp, 'result.json'),
+  })
+  try {
+    const ctx = new VerifyContext()
+    const guard = await ctx.http.get(opts.guardPath ?? '/api/files/envelope/env_1')
+    const headers = { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` }
+    const proof = (await ctx.prove.isolation({
+      vulnClass: 'missing_authentication',
+      route: UPLOAD,
+      ...(opts.probeQuery ? { probeRoute: `${UPLOAD}${opts.probeQuery}` } : {}),
+      method: 'POST',
+      controlPersona: 'alice',
+      probePersona: null,
+      controlOptions: { body: MULTIPART, headers },
+      probeOptions: { body: MULTIPART, headers },
+    })) as { ok: boolean; rejectedBy?: unknown }
+    return { ok: proof.ok, rejectedBy: proof.rejectedBy, guardStatus: guard.status }
+  } finally {
+    env[Symbol.dispose]()
+    rmSync(tmp, { recursive: true, force: true })
+    await rpc.close()
+    await target.close()
+  }
+}
+
+describe('missing_authentication live MISSING_AUTH_PROVE_RECIPE (multipart, one script)', () => {
+  test('vulnerable twin: anonymous sibling 401 + ctx.prove.isolation probePersona null -> CONFIRMED', async () => {
+    const v = await proveRecipe({ vulnerable: true })
+    assert.equal(v.guardStatus, 401)
+    assert.equal(v.ok, true, String(v.rejectedBy))
+  })
+
+  test('clean twin: anonymous upload denied -> probe_denied (0 FP)', async () => {
+    const v = await proveRecipe({ vulnerable: false })
+    assert.equal(v.ok, false)
+    assert.equal(v.rejectedBy, 'probe_denied')
+  })
+
+  test('FP twin: a query string on the probe arm -> probe_not_anonymous', async () => {
+    const v = await proveRecipe({ vulnerable: true, probeQuery: '?teamId=1' })
+    assert.equal(v.ok, false)
+    assert.equal(v.rejectedBy, 'probe_not_anonymous')
+  })
+
+  test('FP twin: guard on the shallow GET /api/files/envelope -> missing_non_public_premise', async () => {
+    const v = await proveRecipe({ vulnerable: true, guardPath: '/api/files/envelope' })
+    assert.equal(v.guardStatus, 401)
+    assert.equal(v.ok, false)
+    assert.equal(v.rejectedBy, 'missing_non_public_premise')
+  })
+})

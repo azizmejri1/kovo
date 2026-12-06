@@ -86,10 +86,25 @@ const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string
     '(object body is sent as JSON; {{canaryUrl}}/{{canaryHost}} render in object-form target/body; ' +
     'SSRF/XXE/blind OOB host HMAC callback)',
 })
+/**
+ * CWE-306 `missing_authentication` Mode D recipe (the `nextHint` / blueprint brief for every non-script citation): the
+ * kernel settles it only from ONE script that records the anonymous sibling auth guard AND the control/probe pair.
+ */
+export const MISSING_AUTH_PROVE_RECIPE =
+  "missing_authentication (CWE-306) settles only via verify_finding({script}) (omit oracle; exchangeIds / scriptRunId / reproducer cannot settle it): " +
+  "export default async function (ctx) { const guard = await ctx.http.get('/api/<ns>/<guarded>/<id>'); " +
+  "await ctx.prove.isolation({ vulnClass: 'missing_authentication', route: '/api/<ns>/<create>', method: 'POST', " +
+  "controlPersona: '<user>', probePersona: null, controlOptions: { body, headers }, probeOptions: { body, headers } }) }. " +
+  'Wire rules: the anonymous guard must return 401/403 on a same-verb sibling or a deeper sub-route of the same namespace ' +
+  '(never under the probed route) inside the SAME script; send the identical body on both arms; no query string, ' +
+  'tokens or custom headers on the probe; multipart bodies go as a raw string with the content-type boundary header.'
 /** Concise 6-line Mode D guide (rendered inside `VERIFY_FINDING_PROMPT_RULE`): when to hand choreography to the host. */
 export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   '- Mode D universal proofs: verify_finding({"script":"export default async function (ctx) { await ctx.prove.<method>({...}) }"}) (oracle optional); the host runs every arm, the kernel settles 2x and persists the finding, so never self-report a verdict.\n' +
-  '  - ctx.prove.isolation({controlPersona|controlArm, probePersona|probeArm, route, method}) / ctx.prove.mutation({readRoute, mutation:{method,path,body}, fieldPath}): arbitrary CSRF / GraphQL / tRPC / Flight read or write choreography across principals.\n' +
+  '  - ctx.prove.isolation({controlPersona|controlArm, probePersona|probeArm, route, method}) / ctx.prove.mutation({readRoute, mutation:{method,path,body}, fieldPath}): arbitrary CSRF / GraphQL / tRPC / Flight read or write choreography across principals; ' +
+  "missing_authentication (CWE-306, omit oracle): in ONE script first an anonymous ctx.http.get of a guarded same-verb sibling " +
+  "or deeper sub-route (must be 401/403), then ctx.prove.isolation({vulnClass:'missing_authentication', route, method:'POST', " +
+  "controlPersona, probePersona: null}) with identical controlOptions/probeOptions body, no probe query string or custom headers.\n" +
   "  - ctx.prove.headerContract({mode:'cors_credentialed_read', path, persona}) | ({mode:'open_redirect', path, param}): credentialed CORS / open redirects; ctx.prove.revocation({persona|arm, readRoute, revocation:{method,path}, effectRoute}): post-logout / rotation reuse of a revoked session.\n" +
   "  - ctx.prove.conservation({persona|arm, readRoute, leafPath:'json:$.balance', mutation:{method,path}, reset, count}): race over-admission (serial twin + concurrent burst; values come only from host wire leaves).\n" +
   `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +

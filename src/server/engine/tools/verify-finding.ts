@@ -70,10 +70,16 @@ import {
 } from './verify-finding-premises.ts'
 import { scriptProveVulnClass } from './verify-finding-script-hint.ts'
 import {
+  isMissingAuthClass,
+  MISSING_AUTHENTICATION_ORACLE,
+  missingAuthHintFromReason,
+} from '../../verify/compiler/missing-auth-hints.ts'
+import {
   SCRIPT_MODE_D_PROVE_IDIOM,
   type ScriptWitnessFallback,
 } from '../../verify/adjudicator/script-proof-adjudication.ts'
 import {
+  MISSING_AUTH_PROVE_RECIPE,
   UNIVERSAL_PROVE_SDK_METHODS,
   VERIFY_FINDING_MODE_D_PROVE_GUIDE,
 } from '../../verify/script/plain-reproducer-shim.ts'
@@ -102,6 +108,7 @@ export const VERIFY_FINDING_PROMPT_RULE =
   'signed_url_upload_policy (exchangeIds [mint] + handlerRef file#symbol), ' +
   'anti_abuse_parity (exchangeIds [...invalidBurst, validControl]). ' +
   'Non-AuthZ: ssti, cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi). ' +
+  'missing_authentication (CWE-306): script only, omit oracle (Mode D recipe below). ' +
   'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.\n' +
   SCRIPT_MODE_D_PROVE_IDIOM +
   VERIFY_FINDING_MODE_D_PROVE_GUIDE
@@ -120,6 +127,7 @@ export const VERIFY_FINDING_PI_TOOL = {
     'step_up_bypass (factorField + statePath), field_scope_rls (fieldPath), signed_url_upload_policy (handlerRef), anti_abuse_parity, ssti, ' +
     'cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, ' +
     'jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi. ' +
+    'missing_authentication (CWE-306): script only, omit oracle (anonymous sibling 401/403 guard + ctx.prove.isolation with probePersona: null). ' +
     'Rejections are non-fatal: read failureCode + nextHint.',
   parameters: obj({
     exchangeIds: opt(arr(str())),
@@ -372,10 +380,18 @@ async function dispatchVerifyFinding(
   deps: VerifyFindingDeps,
 ): Promise<VerifyFindingOutcome> {
   const oracle = args.oracle?.trim()
+  if (oracle && isMissingAuthClass(oracle)) {
+    // CWE-306 settles only from a script recording the anonymous sibling guard + control/probe pair.
+    const trace = await resolveTrace(args, deps)
+    if ('verified' in trace) return trace
+    if (trace.mode !== 'D')
+      return reject('missing_auth_needs_script', MISSING_AUTH_PROVE_RECIPE, trace.mode)
+    return verifyScriptTrace(args, deps, trace.script!, MISSING_AUTHENTICATION_ORACLE)
+  }
   if (oracle && !ALL_ORACLE_SET.has(oracle))
     return reject(
       'unknown_oracle',
-      `oracle must be one of ${ALL_VERIFY_FINDING_ORACLES.join(', ')} (or omitted).`,
+      `oracle must be one of ${ALL_VERIFY_FINDING_ORACLES.join(', ')}, ${MISSING_AUTHENTICATION_ORACLE} (script only) (or omitted).`,
     )
   const trace = await resolveTrace(args, deps)
   if ('verified' in trace) return trace
@@ -531,7 +547,9 @@ async function verifyScriptTrace(
         offendingKey: null,
         reason: rejectionReason(res.failedStage ?? 'kernel_rejected', res.reason),
         responsePreview: res.stderrPreview ?? '',
-        nextHint: res.usageHint?.trim() || nextHintFor(res.failedStage ?? 'kernel_rejected'),
+        nextHint:
+          missingAuthHintFromReason(res.reason) ??
+          (res.usageHint?.trim() || nextHintFor(res.failedStage ?? 'kernel_rejected')),
         round: null,
         mode: 'D',
       }

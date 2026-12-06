@@ -6,6 +6,7 @@ import type { BoundaryClass, ImpactClass } from '../../oracle-invariants.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isMissingAuthenticationLabel } from '../../kernel/support/missing-authentication.ts'
 import { isAuthBypassLabel } from '../../oracle-spec.ts'
+import { canonicalMissingAuthLabel } from '../compiler/missing-auth-hints.ts'
 import {
   asRecord,
   describeMissingEvidence,
@@ -87,7 +88,11 @@ export async function handleProveAccessBoundary(
 
   const expectControlDenied = (args.expectControlDenied ?? args.expect_control_denied) !== false
   const rawVuln = args.vulnClass ?? args.vuln_class
-  const vulnClass = typeof rawVuln === 'string' && rawVuln.trim() ? rawVuln.trim() : undefined
+  // Explicit CWE-306 aliases (`missing_auth`, `cwe-306`, ...) take the kernel label; `unauthenticated_*` stays as is.
+  const vulnClass =
+    typeof rawVuln === 'string' && rawVuln.trim()
+      ? canonicalMissingAuthLabel(rawVuln.trim())
+      : undefined
   // Authoritative label resolvers (`OracleSpec` registry + the CWE-306 kernel label), never a local regex table.
   const isAuthVuln = Boolean(
     vulnClass && (isAuthBypassLabel(vulnClass) || isMissingAuthenticationLabel(vulnClass)),
