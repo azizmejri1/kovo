@@ -63,6 +63,9 @@ export const ANTI_FORGERY_BODY_KEYS: ReadonlySet<string> = new Set([
 ])
 export const TENANCY_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 export const HOST_MARKER_GLOBAL_RE = /\b(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}\b/g
+/** Whole-token host-written marker (`kovo_rb_*` readback marker / `kovo_tc_*` canary): free text, never an entity ref. */
+export const isHostMarkerToken = (v: string): boolean =>
+  TENANCY_CANARY_RE.test(v) || v.match(HOST_MARKER_GLOBAL_RE)?.[0] === v
 
 export const norm = (s: string | null | undefined): string =>
   typeof s === 'string' ? s.trim().toLowerCase() : ''

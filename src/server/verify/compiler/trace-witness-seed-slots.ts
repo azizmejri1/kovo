@@ -25,7 +25,7 @@ import {
   VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
   WITNESS_RESPONSE_MAX_JSON_LEAVES,
 } from '../../run-safety-budgets.ts'
-import { TENANCY_CANARY_RE } from '../inline/choreograph-primitives.ts'
+import { isHostMarkerToken } from '../inline/choreograph-primitives.ts'
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractFlightAwareJsonLeaves, parseJsonOrFlight } from './trace-witness-modes.ts'
 import { slotPropertyKey as slotKey } from './trace-witness-slot-key.ts'
@@ -83,7 +83,7 @@ export const stringBodyLeaves = (tpl: CompiledRequestTemplate): SlotNode[] =>
 function isEntityRefLeaf(leaf: SlotNode): boolean {
   if (baselineIdKeyKind(slotKey(leaf.path)) !== null) return true
   const text = String(leaf.value).trim()
-  return isEnumShaped(text) || (isValidBaselineId(text) && /\d/.test(text))
+  return isEnumShaped(text) || isIdShapedValue(text)
 }
 
 /** True when `tpl` carries at least one writable non-entity-ref string body slot. */
@@ -142,10 +142,11 @@ export function carriedRequestText(steps: readonly TraceStep[]): string {
 
 /**
  * Entity-ref value under a non-id key (`project: "prj_a_4410"`, a UUID / cuid): a digit-bearing baseline-id token. A
- * host canary (`kovo_tc_*`) the agent wrote into a text field is free text: that field is exactly where it was seeded.
+ * host marker (`kovo_tc_*` canary / `kovo_rb_*` readback marker) the agent wrote into a text field is free text: that
+ * field is exactly where it was seeded, and where the replay's fresh mutation canary must ride.
  */
 const isIdShapedValue = (v: string): boolean =>
-  isValidBaselineId(v) && /\d/.test(v) && !TENANCY_CANARY_RE.test(v)
+  isValidBaselineId(v) && /\d/.test(v) && !isHostMarkerToken(v)
 
 type SeedRejection = 'id_ref' | 'url_or_path' | 'email' | 'scalar_literal' | 'timestamp'
 

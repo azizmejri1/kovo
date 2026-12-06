@@ -21,6 +21,7 @@ import {
   settleKernelVerdict,
   type VerifyTelemetryCounterEvent,
 } from '../src/server/verify/compiler/trace-to-kernel.ts'
+import { isEntityRefSlotValue } from '../src/server/verify/compiler/trace-witness-modes.ts'
 import {
   isFailure,
   planTrace,
@@ -373,6 +374,25 @@ test('mutation canary never overwrites an id ref, URL or enum array element even
   const [b] = selectMutationCanaryBinding({ terminal, seedSlots: new Map() }, [], 'kovo_tc_canary')
   assert.ok(b, 'a canary slot is selected')
   assert.equal(slotPropertyKey(b!.slotPath ?? ''), 'name', String(b!.slotPath))
+})
+
+test('a host marker in a text slot (readback kovo_rb_* / canary kovo_tc_*) is the canary slot, never an id ref', () => {
+  const markers = [`kovo_rb_${'5e1d0c2b3a49'.repeat(2)}`, `kovo_tc_${'7f3a9c1e2b4d'.repeat(2)}`]
+  for (const marker of markers) {
+    const tpl = decodeTemplate({
+      origin: 'http://h.test',
+      method: 'POST',
+      path: '/api/orgs/1001/api-keys',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ projectId: 'prj_a_4410c9d2', label: marker }),
+    })
+    const markerLeaf = tpl.tree.leaves.find(l => l.value === marker)!
+    assert.equal(isEntityRefSlotValue(markerLeaf), false, marker)
+    const terminal = { tpl } as TraceStep
+    const [b] = selectMutationCanaryBinding({ terminal, seedSlots: new Map() }, [], 'kovo_tc_fresh')
+    assert.ok(b, `a canary slot is selected (${marker.slice(0, 8)})`)
+    assert.equal(slotPropertyKey(b!.slotPath ?? ''), 'label', String(b!.slotPath))
+  }
 })
 
 // ---- Host-side secondaryFkField canonicalization (selection only) ----

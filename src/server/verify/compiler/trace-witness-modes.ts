@@ -17,6 +17,7 @@ import {
   isCleanEmptyQueryGet,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
+import { isHostMarkerToken } from '../inline/choreograph-primitives.ts'
 import {
   extractChildFkRefValues,
   type ScanTruncatedSink,
@@ -123,6 +124,8 @@ export function isEntityRefSlotValue(slot: Pick<SlotNode, 'location' | 'path' | 
   if (typeof slot.value !== 'string' && typeof slot.value !== 'number') return false
   const v = String(slot.value)
   if (!v || v.trim() !== v || v.length > 128 || !/^[A-Za-z0-9_.:~-]+$/.test(v)) return false
+  // A host-written marker (`kovo_rb_*` / `kovo_tc_*`) is free text the agent seeded, never an entity ref.
+  if (isHostMarkerToken(v)) return false
   // Path segments need a digit: procedure / route words (`doc.byId`, `conversations`) and API versions (`v1`) are never entity refs.
   if (slot.location === 'path') return /\d/.test(v) && !PATH_VERSION_SEG_RE.test(v)
   return isValidBaselineId(v) || baselineIdKeyKind(slotPropertyKey(slot.path)) !== null
