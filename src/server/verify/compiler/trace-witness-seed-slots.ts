@@ -43,6 +43,21 @@ const LITERAL_RE = /^(?:true|false|null|undefined|nan)$/i
 const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}\S*)?$/
 const GRAPHQL_NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/
 const GRAPHQL_FORMATS: ReadonlySet<string> = new Set(['graphql-json', 'graphql-raw'])
+/** Structured envelopes whose raw body text carries key syntax (`"surveyId"`) the attacker never authored as a value. */
+const STRUCTURED_FORMATS: ReadonlySet<string> = new Set([
+  'json',
+  'jsonrpc',
+  'next-flight-array',
+  'trpc-json',
+  'trpc-superjson',
+  'trpc-batch',
+])
+/**
+ * Closed-set field keys (`status`, `type`, `kind`, ...): a lower-case token under one of them is an enum literal the
+ * additive echoed tier never seeds (overwriting it turns the replayed create into a 4xx).
+ */
+const CLOSED_SET_KEY_RE =
+  /^(?:type|status|kind|mode|role|state|format|lang|language|currency|visibility|scope|provider|plan|tier|method|action|event|category|level|priority|frequency|interval|unit|direction|order|sort|theme|color|icon|channel|trigger|region)$/i
 
 export const isPatchableLeaf = (leaf: SlotNode): boolean =>
   leaf.mutable &&
@@ -85,16 +100,26 @@ function isClosedSetLeaf(leaf: SlotNode): boolean {
 }
 
 /**
- * Attacker-carried text the victim seed must not reuse: path + body for plain wires; for a GraphQL wire the path plus
- * every slot value (variables and inline literals), never the document's identifiers / selection set / comments.
+ * Attacker-carried text the victim seed must not reuse: path + body for plain wires (form / multipart / text); for a
+ * GraphQL wire the path plus every slot value (variables and inline literals), never the document's identifiers /
+ * selection set / comments; for a structured JSON / Flight / tRPC / JSON-RPC wire the path plus every patchable scalar
+ * leaf value, never the envelope's key syntax (`"surveyId"` / `"organizationId"` would shadow victim text).
  */
 export function carriedRequestText(steps: readonly TraceStep[]): string {
   return steps
     .map(s => {
-      if (!GRAPHQL_FORMATS.has(s.tpl.format))
-        return `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
-      const vals = s.tpl.tree.leaves.filter(l => l.value !== null).map(l => String(l.value))
-      return [s.fact.pathAndQuery, ...vals].join('\n')
+      const fmt = s.tpl.format
+      if (GRAPHQL_FORMATS.has(fmt)) {
+        const vals = s.tpl.tree.leaves.filter(l => l.value !== null).map(l => String(l.value))
+        return [s.fact.pathAndQuery, ...vals].join('\n')
+      }
+      if (STRUCTURED_FORMATS.has(fmt)) {
+        const vals = s.tpl.tree.leaves
+          .filter(l => isPatchableLeaf(l) && l.value !== null && l.value !== undefined)
+          .map(l => String(l.value))
+        return [s.fact.pathAndQuery, ...vals].join('\n')
+      }
+      return `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
     })
     .join('\n')
 }
@@ -172,7 +197,8 @@ function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
 
 /**
  * Seed slot per victim setup step (exactly one path each): a free-text field the terminal response leaks, else one the
- * setup response echoes, else (last resort) a leaked lower-case enum-shaped field. With no leaked / echoed slot in any
+ * setup response echoes, else a leaked lower-case enum-shaped field, else (additive) a short lower-case token the setup
+ * response echoes under a non-closed-set key (`data.q1: "hello"`, `name: "my-survey"`; never `status` / `type`). With no leaked / echoed slot in any
  * step, the latest step's best unleaked free-text field. `carried` is the attacker request text (reused values never seed).
  * Last resort (no free-text slot anywhere): the latest step's client-authored slug (`log` attests it was never minted).
  */
@@ -186,13 +212,19 @@ export function seedSlotsOf(
   const free = (ls: readonly SlotNode[]) => ls.filter(l => !isClosedSetLeaf(l))
   const lowerEnum = (ls: readonly SlotNode[]) =>
     ls.filter(l => isClosedSetLeaf(l) && !UPPER_TOKEN_RE.test(String(l.value)))
+  // An echo alone never seeds a closed-set key (`status: "inProgress"`, `type: "link"`): only a terminal leak binds it.
+  const openKeys = (ls: readonly SlotNode[]) => ls.filter(l => !CLOSED_SET_KEY_RE.test(slotKey(l.path)))
   const seedable = (s: TraceStep) =>
     stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)) && isSeedableLeaf(l))
   for (const s of setup) {
     const leaves = seedable(s)
     const leaked = leaves.filter(l => terminalResp.includes(String(l.value)))
     const echoed = leaves.filter(l => (s.fact.rawResponseBody ?? '').includes(String(l.value)))
-    const pick = bestSlot(free(leaked)) ?? bestSlot(free(echoed)) ?? bestSlot(lowerEnum(leaked))
+    const pick =
+      bestSlot(free(leaked)) ??
+      bestSlot(openKeys(free(echoed))) ??
+      bestSlot(lowerEnum(leaked)) ??
+      bestSlot(openKeys(lowerEnum(echoed)))
     if (pick) out.set(s, [pick.path])
   }
   if (out.size > 0) return out
