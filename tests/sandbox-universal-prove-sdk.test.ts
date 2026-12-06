@@ -978,6 +978,7 @@ test('Mode-D oracle hint: explicit oracle maps faithfully; an omitted oracle fol
           return {
             confirmed,
             reason: confirmed ? 'host_settled' : 'missing_role_restriction_premise',
+            ...(confirmed ? { vulnClass: req.vulnClass } : {}),
           }
         },
       },

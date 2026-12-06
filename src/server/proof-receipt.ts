@@ -27,13 +27,7 @@ import {
   type HostEvidence,
   type HostSanitizedReceipt,
 } from './evidence-provenance.ts'
-import {
-  NonceLedger,
-  hashNoncePayload,
-  stampMatchesChallengeId,
-  type NonceBinding,
-  type NonceStamp,
-} from './nonce-ledger.ts'
+import { NonceLedger, hashNoncePayload, stampMatchesChallengeId, type NonceBinding, type NonceStamp } from './nonce-ledger.ts'
 import {
   HostFactLog,
   deriveCredentialPlacement,
@@ -59,7 +53,7 @@ import type { ImpactClass, ImpactInput, ImpactStep, RoleName } from './oracle-in
 import {
   assessBooleanDifferential,
   hasEqualLengthAndCharMultiset,
-  stepToBooleanArm,
+  stepToBooleanArm, uncitedBooleanPairRound,
   verifyBooleanTriangleBinding,
   verifyStampedBooleanPairRound as verifyStampedBooleanPairRoundKernel,
   type BooleanDifferentialArm,
@@ -76,10 +70,7 @@ import {
   type NormalizedRequestCarrier,
   type RequestCarrierInput,
 } from './proof-kernel/reflection.ts'
-import {
-  assertLegitimateControl,
-  transcriptEntryToControlExchange,
-} from './proof-kernel/control-legitimacy.ts'
+import { assertLegitimateControl, transcriptEntryToControlExchange } from './proof-kernel/control-legitimacy.ts'
 import { evaluateMustBeNonPublicStage } from './proof-kernel/publicness.ts'
 export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
@@ -423,10 +414,7 @@ export function signOobCallback(
   return createHmac('sha256', signingKey).update(canonical, 'utf8').digest('hex')
 }
 
-export function verifyOobCallbackSignature(
-  event: ReceiptOobEvent,
-  signingKey: string,
-): boolean {
+export function verifyOobCallbackSignature(event: ReceiptOobEvent, signingKey: string): boolean {
   const sig = event.callbackSignature
   if (!sig || !/^[0-9a-f]{64}$/i.test(sig)) return false
   const expected = signOobCallback(event, signingKey)
@@ -598,12 +586,7 @@ function inlineWebhookSignature(step: ImpactStep): InlineWebhookSignature | null
   const asText = (value: unknown): string => typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value))
   const comparable = eventField ? event : Object.fromEntries(Object.entries(withoutSignature).filter(([name]) =>
     name !== keyField && name !== timestampField))
-  const result: InlineWebhookSignature = {
-    valid: false,
-    delivery: JSON.stringify(comparable),
-    keyField,
-    signatureField,
-  }
+  const result: InlineWebhookSignature = { valid: false, delivery: JSON.stringify(comparable), keyField, signatureField }
   const candidates: string[] = []
   if (timestampField && withoutSignature[timestampField] !== undefined) {
     candidates.push(`${String(withoutSignature[timestampField])}.${asText(event)}`)
@@ -712,10 +695,10 @@ export function verifyReceipt(
   if (missingOob) return reject(receipt, rule, `Receipt cites OOB event ${missingOob}, which is absent from the transcript.`)
   const missingTrace = receipt.browserTraceIds.find(id => !tracesById.has(id))
   if (missingTrace) return reject(receipt, rule, `Receipt cites browser trace ${missingTrace}, which is absent from the transcript.`)
+  const skippedRound = uncitedBooleanPairRound(entries, receipt.exchangeIds) // C-7: every round of a cited host pair challenge must reproduce
+  if (skippedRound) return reject(receipt, rule, `Receipt omits host round ${skippedRound} of a cited host-minted boolean pair challenge.`)
 
-  if (isSignedUrlMintLabel(receipt.vulnClass)) {
-    return verifySignedUrlMintReceipt(receipt, entriesById, rule)
-  }
+  if (isSignedUrlMintLabel(receipt.vulnClass)) { return verifySignedUrlMintReceipt(receipt, entriesById, rule) }
 
   if (rule === 'oob') {
     if (receipt.oobEventIds.length === 0) return reject(receipt, rule, 'An out-of-band class needs at least one durable OOB event.')
@@ -3479,6 +3462,24 @@ function stringArray(value: unknown): string[] {
  * target, and exchange IDs; all request bodies, actor roles/tenants, ambient auth, SameSite,
  * and exchange ordering are derived strictly from the immutable `HostFactLog`.
  */
+/** C-7: host-authoritative boolean arms: every host-recorded exchange stamped with a cited pair challenge (no cherry-picked rounds). */
+function hostBooleanPairArms(factLog: HostFactLog, wControls: readonly string[], wVariants: readonly string[]): BooleanPairArms | null {
+  const stamp = (id: string) => factLog.getExchange(id)?.hostBooleanPair
+  const sized = (a: BooleanPairArms) => (a.controls.length >= 2 && a.controls.length === a.variants.length ? a : null)
+  if (![...wControls, ...wVariants].some(id => stamp(id))) return sized({ controls: [...wControls], variants: [...wVariants], baselines: [] })
+  const truth = new Map<string, string>() // challengeId -> truth of the control side; any unstamped/inconsistent cited arm fails closed
+  for (const [ids, flip] of [[wControls, false], [wVariants, true]] as const) for (const id of ids) {
+    const s = stamp(id), t = s?.arm === 'baseline' ? null : flip ? (s?.arm === 'true' ? 'false' : 'true') : s?.arm
+    if (!s || !t || (truth.get(s.challengeId) ?? t) !== t) return null
+    truth.set(s.challengeId, t)
+  }
+  const rounds = factLog.orderedExchanges().filter(ex => ex.hostBooleanPair && truth.has(ex.hostBooleanPair.challengeId))
+  const pick = (keep: (arm: string, t: string) => boolean) =>
+    rounds.filter(ex => keep(ex.hostBooleanPair!.arm, truth.get(ex.hostBooleanPair!.challengeId)!)).map(ex => ex.exchangeId)
+  return sized({ controls: pick((a, t) => a === t), variants: pick((a, t) => a !== t && a !== 'baseline'), baselines: pick(a => a === 'baseline') })
+}
+type BooleanPairArms = { controls: string[]; variants: string[]; baselines: string[] }
+
 export function buildAgentScriptReceipt(input: {
   claims: readonly Record<string, unknown>[]
   exchanges: readonly ScriptProofExchange[]
@@ -3765,16 +3766,12 @@ export function buildAgentScriptReceipt(input: {
   for (const claim of input.claims) {
     const kind = recordField(claim, 'kind')
     if (kind === 'structural_diff') {
-      const controls = cited(stringArray(recordField(claim, 'controlIds')))
-      const variants = cited(stringArray(recordField(claim, 'variantIds')))
-      if (controls.length < 2 || controls.length !== variants.length) continue
-      // Host baseline arms (`prove.booleanDiff({ baseline })`) carry the benign side: `true ≈ baseline != false` per round.
-      const armSet = new Set([...controls, ...variants])
-      const pairIds = new Set([...armSet].map(id => factLog.getExchange(id)?.hostBooleanPair?.challengeId).filter((id): id is string => Boolean(id)))
+      // C-7: worker ids only NAME host pair challenges; the host supplies every recorded baseline/true/false round of each.
+      const arms = hostBooleanPairArms(factLog, cited(stringArray(recordField(claim, 'controlIds'))), cited(stringArray(recordField(claim, 'variantIds'))))
+      if (!arms) continue
+      const { controls, variants } = arms, armSet = new Set([...controls, ...variants])
       const explicitBases = cited(stringArray(recordField(claim, 'baselineIds'))).filter(id => !armSet.has(id))
-      const baselines = explicitBases.length > 0 ? explicitBases : pairIds.size > 0 ? factLog.orderedExchanges()
-        .filter(ex => !armSet.has(ex.exchangeId) && ex.hostBooleanPair?.arm === 'baseline' && pairIds.has(ex.hostBooleanPair.challengeId))
-        .map(ex => ex.exchangeId) : []
+      const baselines = [...new Set([...arms.baselines, ...explicitBases])]
       const armOverrides = new Map<string, ImpactStep['arm']>(), evidenceRoleOverrides = new Map<string, string>()
       for (const id of baselines) {
         if (!factLog.getExchange(id)?.hostBooleanPair) { armOverrides.set(id, 'control'); evidenceRoleOverrides.set(id, 'benign_baseline') }

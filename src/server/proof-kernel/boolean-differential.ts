@@ -526,6 +526,12 @@ export function verifyStampedBooleanPairRound(
   return { ok: true, challenge: vA }
 }
 
+/** C-7: a cited host pair challenge must cite EVERY host-recorded round (no cherry-picked subset); returns the first omitted id. */
+export function uncitedBooleanPairRound(entries: readonly ReceiptTranscriptEntry[], cited: readonly string[]): string | null {
+  const ids = new Set(cited), pairs = new Set(entries.filter(e => ids.has(e.exchangeId)).map(e => e.hostBooleanPair?.challengeId))
+  return entries.find(e => e.hostBooleanPair && pairs.has(e.hostBooleanPair.challengeId) && !ids.has(e.exchangeId))?.exchangeId ?? null
+}
+
 const sigKey = (s: Map<string, string>) => [...s.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join('|')
 
 export function assessBooleanDifferential(input: {

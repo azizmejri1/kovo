@@ -572,20 +572,32 @@ function hostCustodyMissing(err: NonAuthzHostCustodyMissingError): KernelVerdict
   }
 }
 
-const GENERIC_SCRIPT_NON_AUTHZ_CLASSES: ReadonlySet<string> = new Set([
-  'oob',
-  'injection',
-  'timing',
-])
+/**
+ * Label integrity: a confirmed script proof reports the vulnClass the HOST receipt / persisted finding carries,
+ * verbatim (trimmed, lower-cased). The worker-chosen oracle id / vulnClass hint is never a label source, so a
+ * generic receipt class (e.g. `oob`) stays generic. `null` (host returned no class) must settle fail-closed.
+ */
+export function hostScriptProofVulnClass(
+  res: Pick<NonAuthzScriptProofResult, 'vulnClass'>,
+): string | null {
+  const clean = typeof res.vulnClass === 'string' ? res.vulnClass.trim().toLowerCase() : ''
+  return clean || null
+}
 
-function normalizeNonAuthzScriptVulnClass(
-  oracle: NonAuthzOracleId,
-  reported: string | undefined,
-): string {
-  const clean = typeof reported === 'string' ? reported.trim().toLowerCase() : ''
-  if (!clean || GENERIC_SCRIPT_NON_AUTHZ_CLASSES.has(clean)) return oracle
-  if (oracle === 'nosqli' && clean === 'sqli') return 'nosqli'
-  return clean
+/** Settlement for a script proof the host confirmed without a receipt vulnClass (fail closed, never relabelled). */
+export function unlabelledScriptProofRejection(rejectedBy: string): KernelVerdictSettlement {
+  return {
+    verified: false,
+    failureCode: 'receipt_vuln_class_missing',
+    rejectedBy,
+    offendingKey: null,
+    reason:
+      'The host confirmed the script proof without a receipt vulnClass; the worker-chosen oracle is never a label source.',
+    responsePreview: '',
+    nextHint:
+      'The host receipt carried no vulnerability class; re-run the script proof so the host receipt labels it.',
+    round: null,
+  }
 }
 
 /** Verify one non-AuthZ finding via `runScriptProof` (when `script` given) or `dispatchNonAuthzCustody`. */
@@ -618,11 +630,14 @@ export async function verifyNonAuthzFinding(
       confirmed: res.confirmed,
       rounds: 1,
     })
-    if (res.confirmed) {
+    const hostVulnClass = res.confirmed ? hostScriptProofVulnClass(res) : null
+    if (res.confirmed && !hostVulnClass)
+      return unlabelledScriptProofRejection(`kernel:${input.oracle}`)
+    if (res.confirmed && hostVulnClass) {
       return {
         verified: true,
         oracleId: input.oracle,
-        vulnClass: normalizeNonAuthzScriptVulnClass(input.oracle, res.vulnClass),
+        vulnClass: hostVulnClass,
         reason: redact(res.reason, secrets),
         roundsConfirmed: 1,
         exchangeIds: res.exchangeIds ?? [],

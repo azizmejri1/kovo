@@ -29,8 +29,10 @@ import type { HostFactLog } from '../../host-fact-log.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
 import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import {
+  hostScriptProofVulnClass,
   isNonAuthzOracle,
   NON_AUTHZ_ORACLE_IDS,
+  unlabelledScriptProofRejection,
   verifyNonAuthzFinding,
   type NonAuthzScriptProofResult,
 } from '../../verify/compiler/non-authz-trace-verify.ts'
@@ -500,11 +502,14 @@ async function verifyScriptTrace(
     const authzOracle = oracle && isAuthzVerifyFindingOracle(oracle) ? oracle : undefined
     return settleWitnessReplay(args, deps, fallback.factLog, fallback.ids, 'D', authzOracle)
   }
-  return res.confirmed
+  const hostVulnClass = res.confirmed ? hostScriptProofVulnClass(res) : null
+  if (res.confirmed && !hostVulnClass)
+    return { ...unlabelledScriptProofRejection('kernel:script'), mode: 'D' }
+  return res.confirmed && hostVulnClass
     ? {
         verified: true,
         oracleId: hint,
-        vulnClass: res.vulnClass ?? hint,
+        vulnClass: hostVulnClass,
         reason: res.reason,
         roundsConfirmed: 1,
         exchangeIds: res.exchangeIds ?? [],

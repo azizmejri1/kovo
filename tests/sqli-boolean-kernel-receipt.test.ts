@@ -59,6 +59,14 @@ interface TwinOptions {
   tokenStubFalseArm?: boolean
   /** Host fact-log runId (default RUN_ID; `null` = log without a runId). */
   logRunId?: string | null
+  /** Recorded rounds (default ROUNDS). */
+  rounds?: number
+  /** Production shape: ONE host pair challenge minted per `booleanDiff` call and shared by all its rounds. */
+  sharedPair?: boolean
+  /** Rounds (1-based) whose false arm reproduces the true arm (no delta in that round). */
+  hardenedRounds?: readonly number[]
+  /** Rounds (1-based) the worker claim cites (default: all). */
+  citedRounds?: readonly number[]
 }
 
 /** Realistic false-predicate login response: no user, plus a human-facing error message. */
@@ -77,11 +85,14 @@ function booleanTwin(opts: TwinOptions = {}): Twin {
   const controlIds: string[] = []
   const variantIds: string[] = []
   let seq = 1
-  for (let round = 1; round <= ROUNDS; round += 1) {
-    const pair = defaultHostMintedOracle.mintBooleanPair('kovo', {
+  const mintPair = () =>
+    defaultHostMintedOracle.mintBooleanPair('kovo', {
       style: 'numeric',
       binding: { runId: RUN_ID, origin: ORIGIN, method: 'POST', route: ROUTE, param: BODY_PARAM },
     })
+  const shared = opts.sharedPair ? mintPair() : null
+  for (let round = 1; round <= (opts.rounds ?? ROUNDS); round += 1) {
+    const pair = shared ?? mintPair()
     const record = (
       id: string,
       arm: 'setup' | 'control' | 'probe',
@@ -123,12 +134,13 @@ function booleanTwin(opts: TwinOptions = {}): Twin {
       variantId,
       'probe',
       'false',
-      opts.hardened
+      opts.hardened || opts.hardenedRounds?.includes(round)
         ? { user: { id: 7, name: 'alice' } }
         : opts.tokenStubFalseArm
           ? { user: null }
           : FALSE_ARM_BODY,
     )
+    if (opts.citedRounds && !opts.citedRounds.includes(round)) continue
     baselineIds.push(baselineId)
     controlIds.push(controlId)
     variantIds.push(variantId)
@@ -269,8 +281,22 @@ describe('Mode-D booleanDiff body-parameter receipts', () => {
             })
           : minted,
     })
-    const built = buildReceipt(forged)
-    const verification = verifyReceipt(built.receipt, built.transcript, { runId: RUN_ID })
+    assert.equal(
+      buildAgentScriptReceipt({
+        origin: ORIGIN,
+        runId: RUN_ID,
+        title: 'Boolean SQLi login differential',
+        factLog: forged.log,
+        exchanges: [],
+        claims: [forged.claim],
+      }),
+      null,
+      'inconsistent host pair stamps never assemble host-derived boolean arms',
+    )
+    // Kernel: an honest receipt replayed against the forged-stamp transcript still rejects.
+    const honest = buildReceipt(booleanTwin())
+    const forgedTranscript = forged.log.toReceiptTranscript({ armOverrides: honest.armOverrides })
+    const verification = verifyReceipt(honest.receipt, forgedTranscript, { runId: RUN_ID })
     assert.equal(verification.confirmed, false)
     assert.equal(verification.rule, 'boolean')
   })
@@ -496,5 +522,124 @@ describe('Mode-D single-hop outcome: one authoritative envelope, every stage fai
     )
     assert.equal(ownerRes.verdict.confirmed, false)
     assert.equal(ownerRes.receipt, null)
+  })
+})
+
+describe('C-7: a boolean differential reproduces across ALL host-recorded rounds of its pair challenge', () => {
+  const verify = (built: ReturnType<typeof buildReceipt>) =>
+    verifyReceipt(built.receipt, built.transcript, { runId: RUN_ID })
+
+  test('vulnerable shape: citing 2 of 3 rounds of one host challenge assembles all 3 and confirms', () => {
+    const built = buildReceipt(booleanTwin({ sharedPair: true, rounds: 3, citedRounds: [1, 2] }))
+    assert.equal(
+      built.receipt.exchangeIds.length,
+      9,
+      'the host supplies every round of the cited challenge',
+    )
+    const verification = verify(built)
+    assert.equal(verification.confirmed, true, verification.reason)
+    assert.equal(verification.rule, 'boolean')
+  })
+
+  test('bypass shape: cherry-picking the 2 differing rounds and omitting a non-differing round rejects', () => {
+    const twin = booleanTwin({
+      sharedPair: true,
+      rounds: 3,
+      hardenedRounds: [3],
+      citedRounds: [1, 2],
+    })
+    const built = buildReceipt(twin)
+    assert.ok(
+      built.receipt.exchangeIds.includes('false-3'),
+      'the omitted round is host-cited, not worker-dropped',
+    )
+    const verification = verify(built)
+    assert.equal(verification.confirmed, false)
+    assert.equal(verification.rule, 'boolean')
+    const outcome = outcomeForTwin(twin, receipt =>
+      evaluateSingleHopProductionEnvelope(twin.log, receipt, {}),
+    )
+    assert.equal(
+      outcome.verdict.confirmed,
+      false,
+      'the production single-hop outcome never confirms a cherry-picked subset',
+    )
+    // Control: the same worker citation on a fully differing challenge confirms through the production outcome.
+    const vuln = booleanTwin({ sharedPair: true, rounds: 3, citedRounds: [1, 2] })
+    const vulnOutcome = outcomeForTwin(vuln, receipt =>
+      evaluateSingleHopProductionEnvelope(vuln.log, receipt, {}),
+    )
+    assert.equal(
+      vulnOutcome.verdict.confirmed,
+      true,
+      vulnOutcome.verdict.detail ?? vulnOutcome.verdict.reason,
+    )
+  })
+
+  test('kernel primitive: a receipt citing a subset of a cited challenge rounds rejects at verifyReceipt', () => {
+    const twin = booleanTwin({ sharedPair: true, rounds: 3, hardenedRounds: [3] })
+    const built = buildReceipt(twin)
+    const subset = built.receipt.exchangeIds.filter(id => !id.endsWith('-3'))
+    const verification = verifyReceipt(
+      { ...built.receipt, exchangeIds: subset },
+      built.transcript,
+      { runId: RUN_ID },
+    )
+    assert.equal(verification.confirmed, false)
+    assert.match(verification.reason, /omits host round .*-3/)
+    // The same subset on a fully differing challenge also rejects: completeness is structural, not outcome-based.
+    const vulnerable = buildReceipt(booleanTwin({ sharedPair: true, rounds: 3 }))
+    const partial = vulnerable.receipt.exchangeIds.filter(id => !id.endsWith('-3'))
+    const partialVerdict = verifyReceipt(
+      { ...vulnerable.receipt, exchangeIds: partial },
+      vulnerable.transcript,
+      { runId: RUN_ID },
+    )
+    assert.equal(partialVerdict.confirmed, false)
+    assert.match(partialVerdict.reason, /omits host round/)
+  })
+
+  test('a status-only receipt citing a subset of a cited challenge rounds rejects at the shared guard', () => {
+    const twin = booleanTwin({ sharedPair: true, rounds: 3 })
+    const built = buildReceipt(twin)
+    const subset = built.receipt.exchangeIds.filter(id => !id.endsWith('-3'))
+    const verification = verifyReceipt(
+      { ...built.receipt, vulnClass: 'sqli_status', exchangeIds: subset },
+      built.transcript,
+      { runId: RUN_ID },
+    )
+    assert.equal(verification.confirmed, false)
+    assert.equal(verification.rule, 'status_differential')
+    assert.match(verification.reason, /omits host round/)
+  })
+
+  test('a worker claim mixing an unstamped arm into a host challenge never assembles', () => {
+    const twin = booleanTwin({ sharedPair: true, rounds: 3 })
+    twin.log.recordExchange({
+      seq: 100,
+      exchangeId: 'unstamped-true',
+      method: 'POST',
+      origin: ORIGIN,
+      pathAndQuery: ROUTE,
+      status: 200,
+      actor: 'attacker',
+      requestHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ email: 'kovo' }),
+      rawResponseBody: JSON.stringify({ user: { id: 7, name: 'alice' } }),
+      arm: 'control',
+    })
+    const claim = {
+      ...twin.claim,
+      controlIds: [...(twin.claim.controlIds as string[]), 'unstamped-true'],
+    }
+    const built = buildAgentScriptReceipt({
+      origin: ORIGIN,
+      runId: RUN_ID,
+      title: 'Boolean SQLi login differential',
+      factLog: twin.log,
+      exchanges: [],
+      claims: [claim],
+    })
+    assert.equal(built, null)
   })
 })
