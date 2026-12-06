@@ -16,11 +16,11 @@ import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/creden
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
+import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { NamedSecret } from '../../redact.ts'
 import {
   createHostFactLog,
   extractPrimaryId,
-  injectFieldCanary,
   mutateJsonPath,
   rejectionReason,
   settleHostClaimVerdict,
@@ -29,6 +29,7 @@ import {
   type KernelVerdictRejected,
   type KernelVerdictSettlement,
 } from '../../verify/compiler/trace-to-kernel.ts'
+import { injectFieldCanary } from '../../verify/compiler/field-canary-inject.ts'
 import type { WitnessEntityFactoryPort } from '../../verify/compiler/trace-witness-factory-seed.ts'
 import { ANON_PRINCIPAL } from '../../verify/compiler/trace-witness-replayer.ts'
 import type { FindingSink } from '../../verify/finding-sink.ts'
@@ -271,9 +272,10 @@ async function verifyStepUpClaim(
     ...(v.factorlessBody !== undefined ? { body: v.factorlessBody } : {}),
   }
   const wrong = await sendArm(log, deps, probeFact, actor, wOpt)
+  // The unauth control keeps the probe's schema-valid shape so auth middleware (not input validation) answers it.
   const unauth = await sendArm(log, deps, probeFact, null, {
-    ...fOpt,
     headers: stripHdrs(v.factorlessHeaders, true),
+    ...(v.unauthBody !== undefined ? { body: v.unauthBody } : {}),
   })
   const before = await sendArm(log, deps, rbFact, actor)
   const probe = await sendArm(log, deps, probeFact, actor, fOpt)
@@ -349,7 +351,16 @@ async function factorySeedFieldScopeObject(
 ): Promise<FieldScopeObject | null> {
   const factory = deps.entityFactory
   if (!factory) return null
-  const kind = inferEntityKindFromPath(writeFact.pathAndQuery.split(/[?#]/)[0] ?? '/')
+  // A multiplexed write (`POST /graphql`) names its entity in the protocol opId (`gql:mutation:createInvoice`).
+  const path = writeFact.pathAndQuery.split(/[?#]/)[0] ?? '/'
+  const { opId } = decodeProtocolRequest({
+    origin: writeFact.origin,
+    method: writeFact.method,
+    path,
+    headers: writeFact.requestHeaders,
+    ...(writeFact.rawRequestBody !== null ? { body: writeFact.rawRequestBody } : {}),
+  })
+  const kind = inferEntityKindFromPath(path, opId)
   const out = await factory.mintAndBind(
     privActor,
     kind,

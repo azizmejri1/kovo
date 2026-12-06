@@ -2,6 +2,7 @@
  * `step_up_bypass` request shaping (host-side, pure): wrong-factor and factor-less variants of the recorded probe.
  * JSON bodies resolve the protocol envelope (tRPC `json` / batch `<i>.json`, GraphQL `variables[.input]`) before
  * mutating, and every variant must be a real, distinct edit of the probe (`null` = `step_up_factor_unshapeable`).
+ * The unauth control body keeps the probe's input shape so auth middleware, not schema validation, answers it.
  */
 import { randomBytes } from 'node:crypto'
 import { BROKER_OWNED_HEADERS } from '../../core/http/credential-headers.ts'
@@ -28,6 +29,32 @@ function hasPath(root: JsonObj, segs: readonly string[]): boolean {
     cur = o[s]
   }
   return true
+}
+
+function valueAt(root: JsonObj, segs: readonly string[]): unknown {
+  let cur: unknown = root
+  for (const s of segs) cur = asObj(cur)?.[s]
+  return cur
+}
+
+const randomOf = (alphabet: string): string => alphabet[randomBytes(1)[0]! % alphabet.length]!
+const DIGITS = '0123456789'
+const LOWER = 'abcdefghijklmnopqrstuvwxyz'
+
+/**
+ * Same-shape stand-in for a recorded factor value (digits stay digits, letters stay letters, length kept): the
+ * unauthenticated control stays schema-valid without replaying the recorded factor itself.
+ */
+function mimicFactorValue(v: unknown): unknown {
+  const digits = (x: string) => x.replace(/[0-9]/g, () => randomOf(DIGITS))
+  if (typeof v === 'number') {
+    const n = Number(digits(String(v)))
+    return Number.isFinite(n) ? n : v
+  }
+  if (typeof v !== 'string') return v
+  return digits(v)
+    .replace(/[a-z]/g, () => randomOf(LOWER))
+    .replace(/[A-Z]/g, () => randomOf(LOWER).toUpperCase())
 }
 
 /** Envelope prefixes a protocol body may nest its procedure input under (bare body first). */
@@ -89,7 +116,7 @@ export function shapeStepUpProbeVariants(
     return {
       wrongHeaders: { ...base, [name]: wrongTok },
       factorlessHeaders,
-      ...(b !== undefined ? { wrongBody: b, factorlessBody: b } : {}),
+      ...(b !== undefined ? { wrongBody: b, factorlessBody: b, unauthBody: b } : {}),
     }
   }
   const ct = Object.entries(base).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? ''
@@ -99,6 +126,8 @@ export function shapeStepUpProbeVariants(
       new URLSearchParams(probe.rawRequestBody ?? ''),
     ]
     if (!c.has(raw)) return null
+    const u = new URLSearchParams(probe.rawRequestBody ?? '')
+    u.set(raw, String(mimicFactorValue(u.get(raw) ?? '')))
     w.set(raw, wrongTok)
     c.delete(raw)
     return {
@@ -106,6 +135,7 @@ export function shapeStepUpProbeVariants(
       wrongBody: w.toString(),
       factorlessHeaders: base,
       factorlessBody: c.toString(),
+      unauthBody: u.toString(),
     }
   }
   const parsed = probe.rawRequestBody?.trim() ? asObj(parseJsonSafe(probe.rawRequestBody)) : {}
@@ -115,7 +145,11 @@ export function shapeStepUpProbeVariants(
   // A probe recorded WITHOUT the factor is itself the factor-less arm; a present factor must really be removed.
   const w = mutate(parsed, at.path, 'set', wrongTok)
   const c = at.present ? mutate(parsed, at.path, 'delete') : parsed
-  if (!w || !c) return null
+  // Unauth control: the probe's own input shape (factor slot kept, value replaced by a same-shape stand-in).
+  const u = at.present
+    ? mutate(parsed, at.path, 'set', mimicFactorValue(valueAt(parsed, at.path)))
+    : parsed
+  if (!w || !c || !u) return null
   const [orig, wrongBody, factorlessBody] = [parsed, w, c].map(o => JSON.stringify(o))
   if (at.present && factorlessBody === orig) return null
   if (wrongBody === orig || wrongBody === factorlessBody) return null
@@ -125,5 +159,6 @@ export function shapeStepUpProbeVariants(
     wrongBody: wrongBody!,
     factorlessHeaders: h,
     factorlessBody: factorlessBody!,
+    unauthBody: JSON.stringify(u),
   }
 }

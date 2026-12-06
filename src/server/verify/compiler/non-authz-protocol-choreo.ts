@@ -396,6 +396,13 @@ export async function choreographMassAssignment(
       `mass_assignment: the benign control call (restricted argument stripped) returned a JSON-RPC error (HTTP ${benignFact.status ?? 0})`,
       'Cite a JSON-RPC call whose arguments stay valid without the restricted field (include an ordinary writable argument).',
     )
+  const bs = benignFact.status ?? 0
+  const schemaHint = bs === 400 || bs === 422 ? ', input schema validation' : ''
+  if (bs < 200 || bs >= 300)
+    return unavailable(
+      `mass_assignment: the benign control write (restricted field stripped) was rejected (HTTP ${bs}${schemaHint})`,
+      'Cite a write whose input stays schema-valid without the restricted field (keep every required field in the body).',
+    )
   const cleanFact = await runGet(substituteQueryValues(readback.pathAndQuery, ctrl.emailMap))
   const probeFact = cleanFact ? await runWrite(variantBodyFresh) : null
   const afterFact = probeFact
