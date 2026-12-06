@@ -178,6 +178,8 @@ export interface CodeAuditorHost {
   readonly signal: AbortSignal
   turnBudgetExhausted(): boolean
   isRunStop(err: unknown): boolean
+  /** Run wind-down notice (flush pending blueprints, then hand off) once the run's budget share crosses the threshold. */
+  windDownNotice?(): string | null
   onEvent(kind: string, detail: Readonly<Record<string, unknown>>): void
 }
 
@@ -187,6 +189,8 @@ export interface CodeAuditorSummary {
   readonly blueprintsEmitted: number
   readonly stopReason: SwarmWorkerStopReason
   readonly terminationReason?: TurnTerminationReason
+  /** The audit ended on the run wind-down flush (a wind-down turn emitted no new blueprint). */
+  readonly woundDown?: true
 }
 
 export interface RunCodeAuditorOptions {
@@ -600,7 +604,8 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
   let turnsUsed = 0,
     idle = 0,
     callSeq = 0,
-    nudge: string | null = null
+    nudge: string | null = null,
+    flushFrom: number | null = null
   const summary = (
     stopReason: SwarmWorkerStopReason,
     terminationReason?: TurnTerminationReason,
@@ -610,6 +615,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     blueprintsEmitted: state.emitted,
     stopReason,
     ...(terminationReason !== undefined ? { terminationReason } : {}),
+    ...(flushFrom !== null && stopReason === 'complete' ? { woundDown: true as const } : {}),
   })
   const record = (turn: number, entries: Option7TurnEntry[], res?: SwarmWorkerTurnResult): void => {
     try {
@@ -629,10 +635,18 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
   for (let turn = 1; ; turn += 1) {
     if (host.signal.aborted) return summary('aborted')
     if (host.turnBudgetExhausted()) return summary('turn_budget')
+    // Wind-down flush: each wind-down turn must stream a new blueprint; the first one that does not ends the audit.
+    const windDown = host.windDownNotice?.() ?? null
+    if (windDown !== null && flushFrom !== null && state.emitted === flushFrom) {
+      host.onEvent('swarm.code_auditor.wound_down', { workerId, turn, emitted: state.emitted })
+      return summary('complete')
+    }
+    if (windDown !== null) flushFrom = state.emitted
     const live: ContextMessage = {
       role: 'user',
       content: [
         `Audit turn ${turn}: ${state.emitted} blueprint(s) streamed.`,
+        windDown,
         nudge,
         host.blackboard.renderDigest(),
       ]

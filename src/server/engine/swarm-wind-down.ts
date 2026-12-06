@@ -1,0 +1,198 @@
+/**
+ * Swarm wind-down + Exploit Blueprint signal-density queue (white-box wall-clock / budget recovery).
+ *
+ * Two host primitives the `SwarmCoordinator` drives so a wall-clock / USD cutoff never silently loses the run's
+ * highest-value queued work:
+ *
+ *   - `BlueprintUnitQueue` replaces the FIFO `bp/*` queue: the next unit served is the one with the highest expected
+ *     signal density (a never-verified endpoint first, then a never-verified vulnerability class), while blueprints on
+ *     an endpoint a hunter already verified WITHOUT a kernel confirmation (refuted) or that already confirmed rank last.
+ *     Ties keep emission order (the auditor streams highest-risk first).
+ *   - `swarmWindDownTrigger` latches a soft wind-down once the run's elapsed wall-clock or spent USD crosses
+ *     `SWARM_WIND_DOWN_BUDGET_FRACTION`: the Code Auditor stops exploring, flushes its pending high-confidence blueprints
+ *     and hands off to live verification, so blueprints are verified before the cutoff instead of dropped with the queue.
+ */
+import type { SwarmExploitBlueprint, SwarmWorkUnit } from './swarm-blackboard.ts'
+import type { SwarmWorkerSummary } from './swarm-worker.ts'
+
+/** Share of the run's wall-clock / USD budget after which the swarm winds down (flush + verify, no new exploration). */
+export const SWARM_WIND_DOWN_BUDGET_FRACTION = 0.8
+
+/** Run-level budget consumption the coordinator polls (each share is `null` when the run has no such budget). */
+export interface SwarmRunProgress {
+  /** Elapsed share of the run wall-clock window (`(now - start) / (deadline - start)`). */
+  readonly wallClock: number | null
+  /** Spent share of the run USD budget. */
+  readonly spend: number | null
+}
+
+export type SwarmWindDownTrigger = 'wall_clock' | 'spend'
+
+export interface SwarmWindDownState {
+  readonly trigger: SwarmWindDownTrigger
+  /** The triggering budget share at entry (rounded to 3 decimals for telemetry). */
+  readonly fraction: number
+  readonly threshold: number
+}
+
+const finiteShare = (value: number | null | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : null
+
+/** Pure: the run's budget consumption from its clock / USD seams (absent or degenerate budgets => `null`). */
+export function resolveSwarmRunProgress(input: {
+  readonly nowMs: number
+  readonly runStartedAtMs?: number | undefined
+  readonly deadlineMs?: number | undefined
+  readonly budgetUsd?: number | undefined
+  readonly spentUsd?: number | undefined
+}): SwarmRunProgress {
+  const { nowMs, runStartedAtMs: start, deadlineMs: deadline, budgetUsd, spentUsd } = input
+  const window = start !== undefined && deadline !== undefined ? deadline - start : 0
+  const wallClock = window > 0 && start !== undefined ? finiteShare((nowMs - start) / window) : null
+  const spend =
+    budgetUsd !== undefined && budgetUsd > 0 && spentUsd !== undefined
+      ? finiteShare(spentUsd / budgetUsd)
+      : null
+  return { wallClock, spend }
+}
+
+/** Pure: the most-consumed budget at or past `threshold`, or `null` while every budget is below it. */
+export function swarmWindDownTrigger(
+  progress: SwarmRunProgress,
+  threshold: number = SWARM_WIND_DOWN_BUDGET_FRACTION,
+): SwarmWindDownState | null {
+  const candidates: Array<[SwarmWindDownTrigger, number | null]> = [
+    ['wall_clock', finiteShare(progress.wallClock)],
+    ['spend', finiteShare(progress.spend)],
+  ]
+  let best: SwarmWindDownState | null = null
+  for (const [trigger, share] of candidates) {
+    if (share === null || share < threshold || (best && share <= best.fraction)) continue
+    best = { trigger, fraction: Math.round(share * 1000) / 1000, threshold }
+  }
+  return best
+}
+
+/** Concise wind-down notice injected into the Code Auditor's next live turn. */
+export function renderAuditorWindDownNotice(state: SwarmWindDownState): string {
+  const pct = Math.round(state.fraction * 100)
+  const budget = state.trigger === 'wall_clock' ? 'wall clock' : 'USD budget'
+  return (
+    `RUN WIND-DOWN (${pct}% of the ${budget} used): stop exploring. In this turn, emit_blueprint every pending ` +
+    'high-confidence lead you have already traced (highest-risk first) so live hunters verify it before the cutoff, ' +
+    'then call complete(). A wind-down turn that emits no new blueprint ends the audit.'
+  )
+}
+
+interface QueuedBlueprint {
+  readonly unit: SwarmWorkUnit
+  readonly endpoint: string
+  readonly vulnClass: string
+  readonly seq: number
+}
+
+/** Verification outcome of one launched blueprint unit. */
+export type BlueprintVerificationOutcome = 'confirmed' | 'refuted' | 'inconclusive'
+
+/** A blueprint hunter that ended on its own without a kernel confirmation refuted the endpoint; run stops are inconclusive. */
+export function blueprintVerificationOutcome(
+  summary: Pick<SwarmWorkerSummary, 'stopReason' | 'confirmedFindings'>,
+): BlueprintVerificationOutcome {
+  if (summary.confirmedFindings > 0) return 'confirmed'
+  const settled =
+    summary.stopReason === 'complete' ||
+    summary.stopReason === 'stalled' ||
+    summary.stopReason === 'max_turns'
+  return settled ? 'refuted' : 'inconclusive'
+}
+
+/** Snapshot of the queue's verification accounting (telemetry, never raw blueprint text). */
+export interface BlueprintQueueStats {
+  readonly queued: number
+  readonly launched: number
+  readonly confirmed: number
+  readonly refuted: number
+  readonly inconclusive: number
+}
+
+/**
+ * Signal-density priority queue of streamed `bp/*` units. `take()` serves (in order): a never-verified endpoint with a
+ * never-verified vulnerability class, a never-verified endpoint, a never-verified class, any other unverified
+ * endpoint, an endpoint that already confirmed, and finally an endpoint a hunter already refuted. Ties keep FIFO.
+ */
+export class BlueprintUnitQueue {
+  private readonly queue: QueuedBlueprint[] = []
+  private readonly byModule = new Map<string, { endpoint: string; vulnClass: string }>()
+  private readonly launchedEndpoints = new Set<string>()
+  private readonly launchedClasses = new Set<string>()
+  private readonly confirmedEndpoints = new Set<string>()
+  private readonly refutedEndpoints = new Set<string>()
+  private readonly counts = { launched: 0, confirmed: 0, refuted: 0, inconclusive: 0 }
+  private seq = 0
+
+  get length(): number {
+    return this.queue.length
+  }
+
+  push(
+    unit: SwarmWorkUnit,
+    blueprint?: Pick<SwarmExploitBlueprint, 'method' | 'endpoint' | 'vulnClass'>,
+  ): void {
+    const endpoint = blueprint
+      ? `${unit.origin} ${blueprint.method.toUpperCase()} ${blueprint.endpoint}`
+      : unit.claimKey
+    const vulnClass = blueprint?.vulnClass ?? (unit.module.split('/')[2] || unit.module)
+    this.byModule.set(unit.claimKey, { endpoint, vulnClass })
+    this.queue.push({ unit, endpoint, vulnClass, seq: this.seq++ })
+  }
+
+  private rank(b: QueuedBlueprint): number {
+    if (this.refutedEndpoints.has(b.endpoint)) return 5
+    if (this.confirmedEndpoints.has(b.endpoint)) return 4
+    const freshEndpoint = !this.launchedEndpoints.has(b.endpoint)
+    const freshClass = !this.launchedClasses.has(b.vulnClass)
+    if (freshEndpoint && freshClass) return 0
+    if (freshEndpoint) return 1
+    return freshClass ? 2 : 3
+  }
+
+  /** Serve (and mark launched) the highest signal-density unit. */
+  take(): SwarmWorkUnit | undefined {
+    let bestIdx = -1
+    let bestRank = Number.POSITIVE_INFINITY
+    for (let i = 0; i < this.queue.length; i += 1) {
+      const r = this.rank(this.queue[i]!)
+      if (r < bestRank) {
+        bestRank = r
+        bestIdx = i
+      }
+    }
+    if (bestIdx < 0) return undefined
+    const [picked] = this.queue.splice(bestIdx, 1)
+    this.launchedEndpoints.add(picked!.endpoint)
+    this.launchedClasses.add(picked!.vulnClass)
+    this.counts.launched += 1
+    return picked!.unit
+  }
+
+  /** Feed a finished blueprint hunter's outcome back into the ranking (no-op for non-blueprint claim keys). */
+  recordOutcome(claimKey: string, outcome: BlueprintVerificationOutcome): void {
+    const meta = this.byModule.get(claimKey)
+    if (!meta) return
+    this.counts[outcome] += 1
+    if (outcome === 'confirmed') this.confirmedEndpoints.add(meta.endpoint)
+    else if (outcome === 'refuted' && !this.confirmedEndpoints.has(meta.endpoint))
+      this.refutedEndpoints.add(meta.endpoint)
+  }
+
+  /** Drop every queued unit; returns how many were dropped (the caller accounts for them in telemetry). */
+  clear(): number {
+    const dropped = this.queue.length
+    this.queue.length = 0
+    return dropped
+  }
+
+  stats(): BlueprintQueueStats {
+    return { queued: this.queue.length, ...this.counts }
+  }
+}
