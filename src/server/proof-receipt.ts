@@ -1,19 +1,19 @@
 /**
  * ProofReceipt — the single confirmation primitive.
  *
- * A finding is `runtime_confirmed` only when a receipt names the vulnerability class, the exact
- * target, the host-recorded exchanges/Signed OOB events that carry the proof, and the behavioural
- * delta it claims. `verifyReceipt()` re-derives that claim from the transcript with the shared
- * `oracle-invariants` model in-process (~1 ms): it never trusts a model-authored summary, a
- * declarative spec, nor a receipt field by itself.
+ * A finding is `runtime_confirmed` only when a receipt names the class, exact
+ * target, host-recorded exchanges / signed OOB events carrying the proof, and the
+ * claimed delta. `verifyReceipt()` re-derives it from the transcript via the shared
+ * `oracle-invariants` model (~1 ms); it never trusts a model summary, a
+ * declarative spec, or a lone receipt field.
  *
- * The receipt is deliberately transport-agnostic. The floor replays (HTTP), the async path
- * promotes a durable `pending_oob` callback, and the browser path records traces — all three
- * produce the same artifact, so promotion, patch retest, and reporting share one confirmation
- * path instead of three.
+ * The receipt is transport-agnostic: floor replays (HTTP), async
+ * `pending_oob` callbacks and browser traces
+ * all produce it, so promotion, retest and reporting share one
+ * confirmation path.
  */
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
-import { z } from 'zod'
+import { z } from 'zod'; import { rawExpressionEchoExplainsOutput } from './kernel/oracles/compute-expr.ts'
 import { isHttp2xx as is2xxStatus, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
 import { foldStatus, outcomeIsClientRejection, outcomeIsOk } from './kernel/support/typed-outcome.ts'
 import {
@@ -201,7 +201,7 @@ const booleanPairPayloadDigest = (c: Omit<HostMintedBooleanPairChallenge, 'nonce
   hashNoncePayload({ challengeId: c.challengeId, baseValue: c.baseValue, style: c.style, ...(c.param !== undefined ? { param: c.param } : {}), trueSuffix: c.trueSuffix, falseSuffix: c.falseSuffix, trueValue: c.trueValue, falseValue: c.falseValue, mintedAtMs: c.mintedAtMs })
 
 /**
- * HostMintedOracle — host-owned randomized oracle state backed by per-run HMAC `NonceLedger`
+ * HostMintedOracle: host-owned randomized oracle state on a per-run HMAC `NonceLedger`
  * (`R3-16`, Move A Part 3a: R2-C-6, H-15, R2-H-13; R4-C-1 host-minted boolean pairs).
  */
 export class HostMintedOracle {
@@ -397,7 +397,7 @@ export class HostMintedOracle {
 
 export const defaultHostMintedOracle = new HostMintedOracle()
 
-/** R2-H-11: Canonical HMAC signature over host-recorded OOB callback timestamp and identifiers. */
+/** R2-H-11: canonical HMAC over the host-recorded OOB callback timestamp and ids. */
 export function signOobCallback(
   event: Pick<ReceiptOobEvent, 'id' | 'callbackId' | 'canaryId' | 'token' | 'targetOrigin' | 'delivered' | 'receivedAtMs'>,
   signingKey: string,
@@ -452,8 +452,8 @@ export interface ReceiptTranscriptEntry {
   carrierText?: string
   /**
    * Evidence role the recipe asked the exchange to fill (`benign_baseline`, `tautology`,
-   * `contradiction`, `denied_control`, ...). The status-differential rule uses it to pair arms;
-   * without it the rule falls back to inferring the triangle from status and request shape.
+   * `contradiction`, `denied_control`, ...); the status-differential rule pairs arms by it,
+   * else infers the triangle from status and request shape.
    */
   evidenceRole?: string
   /** C-5: Host-generated concurrent burst batch identifier. */
@@ -632,9 +632,9 @@ function webhookReadbackBound(steps: readonly ImpactStep[], probeIndex: number, 
 }
 
 /**
- * Validate one receipt against the transcript. A receipt with a missing exchange, a missing OOB
- * event, a mismatched target, or an impact claim the oracle model cannot substantiate is rejected —
- * there is no "trust me" branch.
+ * Validate one receipt against the transcript: a missing exchange / OOB
+ * event, mismatched target, or unsubstantiated impact claim rejects —
+ * no "trust me" branch.
  */
 /** R3-16: Verify a sealed `HostEvidence` view constructed exclusively by host custody (`constructHostEvidence`). */
 export function verifyHostEvidence(evidence: HostEvidence, options: VerifyReceiptOptions = {}): ReceiptVerification {
@@ -728,8 +728,8 @@ export function verifyReceipt(
       if (!event.token) return reject(receipt, rule, `OOB event ${event.id} does not name the canary token that was delivered.`)
     }
     const token = events.find(event => event.token)!.token!
-    // R2-H-11/H-6: The injection MUST appear strictly in a request-side carrier (NEVER response-only
-    // echo), MUST resolve to a unique carrier exchange, and MUST satisfy startedAt <= receivedAtMs.
+    // R2-H-11/H-6: the injection MUST sit in a request-side carrier (NEVER a response-only
+    // echo), resolve to a unique carrier exchange, and satisfy startedAt <= receivedAtMs.
     if (receipt.exchangeIds.length === 0) {
       return reject(receipt, rule, 'An OOB receipt must cite the exchange that carried the injected canary.')
     }
@@ -1074,8 +1074,8 @@ export function verifyReceipt(
       }
     }
 
-    // R3-16 / H-15: Require per-exchange host-minted timing challenge on every control and probe arm
-    // (transcript-level and any-arm fallbacks deleted) verified against per-run HMAC NonceLedger.
+    // R3-16 / H-15: per-exchange host-minted timing challenge on every control and probe arm
+    // (no transcript-level / any-arm fallback), verified against the per-run HMAC NonceLedger.
     const allTimingEntries = [...controls, ...probes]
     const firstChallenge = probes[0]?.hostTimingChallenge
     if (!firstChallenge || allTimingEntries.some(e => !e.hostTimingChallenge || e.hostTimingChallenge.challengeId !== firstChallenge.challengeId)) {
@@ -1469,9 +1469,9 @@ export function verifyReceipt(
       Boolean(headerValue(s.requestHeaders, 'authorization') || headerValue(s.requestHeaders, 'cookie'))
     const deniedCtrls = steps.filter(s => s.arm === 'control' && isDeniedControlStatus(s.status))
     const okAuthProbes = steps.filter(s => s.arm === 'probe' && is2xxStatus(s.status) && stepHasAuth(s))
-    // Require an authenticated DENIED peer control on a compatible route (same tenant or
-    // untenant-scoped) — never an unauthenticated 401 login wall paired with an authenticated 200
-    // control, never a cross-tenant 403 isolation control, and never an unrelated route denial.
+    // Need an authenticated DENIED peer control on a compatible route (same tenant or
+    // untenant-scoped): never a 401 login wall vs an authenticated 200,
+    // a cross-tenant 403, or an unrelated route denial.
     const hasAuthDeniedCtrl = deniedCtrls.some(c =>
       controlHasIdentityAuth(c) &&
       okAuthProbes.some(p => {
@@ -1678,8 +1678,8 @@ function verifyConservedBalanceReceipt(
       'A conserved_balance receipt requires baseline readback, >=2 burst mutations, post-burst readback, and a serial control.',
     )
   }
-  // C-5: Never trust worker-supplied `receipt.exchangeIds` array order. Deduplicate and sort
-  // deterministically by host transcript sequence/order (with host `startedAt` as tie-breaker).
+  // C-5: never trust worker `receipt.exchangeIds` order; dedupe and sort
+  // by host transcript order (host `startedAt` breaks ties).
   const uniqueIds = [...new Set(receipt.exchangeIds)]
   if (uniqueIds.length !== receipt.exchangeIds.length) {
     return reject(receipt, rule, 'A conserved_balance receipt must not reuse the same exchange ID across roles.')
@@ -1709,9 +1709,9 @@ function verifyConservedBalanceReceipt(
   const lastBurstIdx = burstIndices[burstIndices.length - 1]!
   const burstEntries = burstIndices.map(i => cited[i]!)
 
-  // C-5: Every burst exchange MUST be a state-mutating request, executed inside ONE host-stamped
-  // concurrent `raceBatchId` (never ordinary `op: 'http'` requests or cross-batch exchanges), and
-  // targeting the exact same method, route, origin, and actor.
+  // C-5: every burst exchange is a state-mutating request inside ONE host-stamped
+  // concurrent `raceBatchId` (no plain `op: 'http'` or cross-batch exchanges),
+  // on the same method, route, origin, and actor.
   const nonMutatingBurst = burstEntries.find(entry => !stepMutatesState(entry.step))
   if (nonMutatingBurst) {
     return reject(receipt, rule, `Burst exchange ${nonMutatingBurst.exchangeId} (${nonMutatingBurst.step.method}) is not a state-mutating request; read-only GET bursts cannot prove a race.`)
@@ -1996,8 +1996,8 @@ function verifyConservedBalanceReceipt(
     serialDebitObserved = serialDelta
   }
 
-  // C-5: Derive/bound expectedBurstDebit strictly from host-recorded exchanges — NEVER trust an
-  // uncorroborated worker-supplied `unitDebit` to fabricate an `under_debit` violation!
+  // C-5: bound expectedBurstDebit from host-recorded exchanges; an uncorroborated
+  // worker `unitDebit` never fabricates an `under_debit` violation.
   const burstHostDebits = ackedBurst.map(entry => hostRequestDebitOf(entry.step))
   const allBurstHostDebits = burstHostDebits.every((d): d is number => d !== null)
   const serialHostDebits = serial2xx.map(entry => hostRequestDebitOf(entry.step))
@@ -2419,18 +2419,18 @@ const ALLOWED_SIMPLE_CSRF_HEADERS: ReadonlySet<string> = new Set([
 const CSRF_TOKEN_FIELD_RE = /^(?:_?csrf(?:_?token)?|xsrf(?:_?token)?|authenticity_token|__requestverificationtoken|anti_?forgery_?token)$/i
 
 /**
- * H-13: Verify whether a host-recorded mutating request is genuinely cross-site sendable from a
- * browser for CSRF confirmation: pure cookie credential placement (not mixed with bearer/header),
- * SameSite=None on the authenticating cookie (defaulting unknown to Lax), simple Content-Type,
- * no custom auth/CSRF headers, no CSRF anti-forgery token in query/body, and foreign Origin/Referer.
+ * H-13: is a host-recorded mutating request cross-site sendable from a browser (CSRF)?
+ * Pure cookie placement (no bearer/header mix), SameSite=None (unknown = Lax),
+ * simple Content-Type, no custom auth/CSRF headers or anti-forgery token,
+ * and a foreign Origin/Referer.
  */
 export function isCrossSiteSendableCsrfRequest(
   step: ImpactStep,
   targetOrigin: string,
   entry?: ReceiptTranscriptEntry,
 ): { sendable: boolean; reason?: string } {
-  // R3-H-5: Re-derive authoritative placement from host-stamped placement + signed wire provenance
-  // whenever present so mixed bearer+cookie or worker-named capability cookies NEVER pass as CSRF.
+  // R3-H-5: re-derive placement from host stamps + signed wire provenance so
+  // bearer+cookie mixes or worker-named capability cookies NEVER pass as CSRF.
   if (entry?.credentialPlacement || entry?.wireCredentialProvenance) {
     const placement = deriveCredentialPlacement(
       step.requestHeaders,
@@ -2608,8 +2608,8 @@ export interface TimingArmIdentity {
 }
 
 /**
- * H-15: Strict timing arm identity tuple covering method, origin, case-sensitive path,
- * remaining query shape, remaining body shape, persona/session, capability set, and HTTP status.
+ * H-15: strict timing arm identity: method, origin, case-sensitive path,
+ * remaining query/body shape, persona/session, capability set, and HTTP status.
  */
 export function timingArmIdentityOf(
   entry: ReceiptTranscriptEntry,
@@ -2754,7 +2754,7 @@ export function verifyHostExpressionProbe(i: {
     return fail('Probe response body does not contain the host-computed expected output.')
   if (i.controlBodies.some(cb => cb.includes(m)))
     return fail('Control response body already contains the expected output (control leakage).')
-  if (i.probeBody.includes(v.expressionSyntax))
+  if (rawExpressionEchoExplainsOutput(i.probeBody, v.expressionSyntax, m))
     return fail('Probe response echoes the raw host-minted expression.')
   if (carrierReflectsExpressionOutput(c, v))
     return fail('Expected output digits appear in the normalized probe request carrier (anti-reflection fail closed).')
@@ -2987,7 +2987,7 @@ function verifyEvaluatedExpression(
     verifiedProbes.push({ probe, control: matchingControl, challenge: check.challenge, param: differingParam })
   }
 
-  // BH2-01: kernel compute_expr parity (prior control above) — always >=2 challenges, distinct ids and outputs.
+  // BH2-01: compute_expr parity (prior control above): >=2 challenges, distinct ids and outputs.
   const n = verifiedProbes.length, outs = new Set(verifiedProbes.map(v => v.challenge.expectedOutput))
   if (n < 2 || outs.size !== n || new Set(verifiedProbes.map(v => v.challenge.challengeId)).size !== n) return null
 
@@ -3014,9 +3014,9 @@ function verifyEvaluatedExpression(
 }
 
 /**
- * Reconstruct the benign / tautology / contradiction triangle from the cited arms, routing every
- * candidate round through the shared kernel `verifyBooleanTriangleBinding` (R3-C-4) so identical
- * stripped base values, named-parameter predicate parsing, and request shape are enforced.
+ * Rebuild the benign / tautology / contradiction triangle from cited arms; every round goes
+ * through the shared kernel `verifyBooleanTriangleBinding` (R3-C-4): identical
+ * stripped base values, named-parameter predicates, and request shape.
  */
 function statusDifferentialRounds(
   arms: readonly ImpactStep[],
@@ -3055,8 +3055,8 @@ function statusDifferentialRounds(
     return { rounds }
   }
 
-  // Fallback when explicit evidenceRole tags are omitted: pair 2xx baseline, 2xx tautology, and
-  // <500 contradiction strictly via `verifyBooleanTriangleBinding` (never raw regex scanning).
+  // No evidenceRole tags: pair 2xx baseline, 2xx tautology, and
+  // <500 contradiction via `verifyBooleanTriangleBinding` (no raw regex).
   const okArms = entries.filter(step => success(step.status))
   const failArms = entries.filter(step => finishing(step.status))
   if (okArms.length < 2 || failArms.length === 0) return null
@@ -3150,13 +3150,13 @@ function entryToSignedUrlMintExchange(entry: ReceiptTranscriptEntry, fallbackOri
 }
 
 /**
- * R4-C-6: Hardened kernel verification primitive for `signed_url_mint` differential proofs.
- * Shared by `verifySignedUrlMintReceipt()` (`proof-receipt.ts`) and `evaluateClaim('composite_receipt')`
- * (`verify-claims.ts`) so both paths enforce:
- *  - fail-closed per-component carrier normalization on BOTH arms (rejecting malformed percent & JSON unicode escapes),
- *  - fail-closed BOTH-arm echo check against decoded/unescaped carriers,
- *  - Variant A (`key_traversal`): same persona/session on both arms, non-host/bucket-only escape, and traversal/separator construct in probe input,
- *  - Variant B (`unauth_write_mint`): strictly 401/403 authentication-denied control (never 400/422 validation error).
+ * R4-C-6: kernel `signed_url_mint` differential primitive, shared by
+ * `verifySignedUrlMintReceipt()` and `evaluateClaim('composite_receipt')`
+ * (`verify-claims.ts`); both enforce:
+ *  - fail-closed carrier normalization on BOTH arms (malformed % / JSON unicode escapes reject),
+ *  - fail-closed BOTH-arm echo check on decoded carriers,
+ *  - A (`key_traversal`): same persona both arms, non-host/bucket-only escape, traversal construct in probe input,
+ *  - B (`unauth_write_mint`): strictly 401/403 denied control (never 400/422).
  */
 export function verifySignedUrlMintPair(input: {
   control: SignedUrlMintExchange
@@ -3458,9 +3458,9 @@ function stringArray(value: unknown): string[] {
 }
 
 /**
- * Derive a receipt from a confirmed script run. `claims` are used only to select the class,
- * target, and exchange IDs; all request bodies, actor roles/tenants, ambient auth, SameSite,
- * and exchange ordering are derived strictly from the immutable `HostFactLog`.
+ * Derive a receipt from a confirmed script run. `claims` only select class,
+ * target, and exchange IDs; bodies, actor roles/tenants, ambient auth, SameSite,
+ * and ordering come from the immutable `HostFactLog`.
  */
 /** C-7: host-authoritative boolean arms: every host-recorded exchange stamped with a cited pair challenge (no cherry-picked rounds). */
 function hostBooleanPairArms(factLog: HostFactLog, wControls: readonly string[], wVariants: readonly string[]): BooleanPairArms | null {
@@ -3583,8 +3583,8 @@ export function buildAgentScriptReceipt(input: {
     const beforeId = typeof rawBeforeId === 'string' && hasExchange(rawBeforeId) ? rawBeforeId : null
     const rawAfterId = recordField(claim, 'afterExchangeId')
     const afterId = typeof rawAfterId === 'string' && hasExchange(rawAfterId) ? rawAfterId : null
-    // Deduplicate and preserve host-transcript chronological order so pre/post mutation readbacks
-    // stay strictly before/after the mutating probe in `findPersistence()`.
+    // Dedupe in host order so pre/post mutation readbacks
+    // stay strictly around the mutating probe in `findPersistence()`.
     const exchangeIds = sortByHostOrder([
       ...(beforeId ? [beforeId] : []),
       ...controlIds,
@@ -3597,9 +3597,9 @@ export function buildAgentScriptReceipt(input: {
     if (beforeId) armOverrides.set(beforeId, 'control')
     if (afterId) armOverrides.set(afterId, 'control')
     armOverrides.set(probeId, 'probe')
-    // H-13: Never trust script-declared `requestBody`, `ambient`, `sameSite`, or `oracleEvents`.
-    // Request bodies, ambient auth kind, SameSite, and host-observed oracle events are derived
-    // strictly from HostFactLog exchanges and headers.
+    // H-13: never trust script `requestBody`, `ambient`, `sameSite`, or `oracleEvents`;
+    // bodies, ambient auth, SameSite, and oracle events come
+    // from HostFactLog exchanges and headers.
     const transcript = buildTranscript(armOverrides)
     const hostOracleEvents: string[] = []
     if (impactClass === 'csrf' && beforeId && afterId) {
@@ -3920,8 +3920,8 @@ export function buildAgentScriptReceipt(input: {
         armOverrides.set(serialPostId, 'control')
         evidenceRoleOverrides.set(serialPostId, 'serial_post_read')
       }
-      // C-5: Always sort exchangeIds deterministically by host transcript order — NEVER trust
-      // worker-supplied array order, claim `requestBody`, or uncorroborated `unitDebit`.
+      // C-5: sort exchangeIds by host transcript order; never trust worker
+      // array order, claim `requestBody`, or uncorroborated `unitDebit`.
       const exchangeIds = sortByHostOrder(roleIdList)
       const transcript = buildTranscript(armOverrides, {
         evidenceRoleOverrides,
@@ -3961,8 +3961,8 @@ export function buildAgentScriptReceipt(input: {
     }
   }
 
-  // H-20: Out-of-band (`prove.oob`) receipt branch — converts a host-verified OOB callback into a
-  // standard `ProofReceipt` via `buildOobReceipt` using host OOB events + mint/injection/wait IDs.
+  // H-20: `prove.oob` branch: a host-verified OOB callback becomes a
+  // `ProofReceipt` via `buildOobReceipt` (host OOB events + mint/injection/wait IDs).
   const allFacts = factLog.orderedExchanges()
   for (const claim of input.claims) {
     if (recordField(claim, 'kind') !== 'oob') continue
@@ -4111,14 +4111,14 @@ export function buildOobReceipt(input: {
 }
 
 /**
- * True when every 2xx probe step is a job/handle/ack stub (`isJobOrHandleStub`) and no subsequent
- * non-stub readback step (GET/HEAD/OPTIONS) exposes substantive terminal state.
+ * True when every 2xx probe step is a job/handle/ack stub (`isJobOrHandleStub`) and no later
+ * non-stub GET/HEAD/OPTIONS readback exposes substantive terminal state.
  */
 const CROSS_TENANT_LABEL_RE = /cross[_-]?tenant|tenant[_-]?(?:isolation|bleed|leak|export)|dual[_-]?tenant|(?:^|[_-])(?:idor|bola)(?:[_-]|$)/i
 
 /**
- * C1: the receipt's TARGET probe (its mutating 2xx probe, else the 2xx probe on the receipt target path, else the first
- * 2xx probe) is an intermediate stub cleared only by a verified post-mutation readback on its own resource tree or bracketed by a pre-probe baseline delta — never an unbracketed sibling read.
+ * C1: the receipt's TARGET probe (mutating 2xx probe, else the 2xx probe on the target path, else the first
+ * 2xx probe) is a stub cleared only by a verified post-mutation readback on its own tree or a pre-probe baseline delta.
  */
 export function isUnverifiedTargetProbeStub(receipt: Pick<ProofReceipt, 'vulnClass' | 'target'>, cited: readonly ReceiptTranscriptEntry[]): boolean {
   const ok = cited.filter(e => e.step.arm === 'probe' && is2xxStatus(e.step.status)), targetPath = normalizePath(receipt.target.pathAndQuery)

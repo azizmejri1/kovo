@@ -1294,9 +1294,9 @@ export function evaluateClaim(store: TranscriptStore, claim: VerifyClaim, ctx: V
               },
             })
           }) : []
-      const chs = checks.map(c => c.challenge).filter((c): c is HostMintedExpressionChallenge => Boolean(c))
-      if (chs.length === 0 || chs.length !== claim.hostMintedChallengeIds.length) return failCheck(claim, missingDetail, rej)
-      const outputs = chs.map(c => c.expectedOutput), n = chs.length // BH2-01: compute_expr parity, ctl prior
+      const chs = checks.flatMap(c => (c.challenge ? [c.challenge] : [])), why = checks.find(c => !c.ok)?.reason
+      if (chs.length === 0 || chs.length !== claim.hostMintedChallengeIds.length) return failCheck(claim, why ?? missingDetail, rej)
+      const outputs = chs.map(c => c.expectedOutput), n = chs.length // BH2-01 compute_expr parity
       const varying = n >= 2 && new Set(outputs).size === n && new Set(chs.map(c => c.challengeId)).size === n
         && (ctl.records[0]?.seq ?? NaN) < Math.min(...prb.records.map(r => r.seq))
       const matched = checks.every((c, i) => c.ok && outputs.every((o, j) => j === i || !prbBodies[i]!.includes(o)))

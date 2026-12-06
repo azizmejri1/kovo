@@ -205,6 +205,34 @@ function containsBoundedNumber(hay: string, needle: string): boolean {
   return false
 }
 
+const ECHO_GAP_RE = /[<>\n\r"{}[\]]/
+
+function echoExplainsOutputIn(v: string, expr: string, out: string): boolean {
+  const ech: number[] = []
+  for (let i = v.indexOf(expr); i >= 0; i = v.indexOf(expr, i + 1))
+    if (ech.push(i) > 4096) return true
+  const far = (lo: number, hi: number): boolean => hi - lo > 64 && ECHO_GAP_RE.test(v.slice(lo, hi))
+  for (
+    let o = v.indexOf(out), k = 0, n = 0;
+    ech.length && o >= 0 && n < 32;
+    o = v.indexOf(out, o + 1)
+  ) {
+    const end = o + out.length
+    if (isDigitCode(v.charCodeAt(o - 1)) || isDigitCode(v.charCodeAt(end))) continue
+    n += 1
+    while (k < ech.length && ech[k]! < end) k += 1
+    if ((!k || far(ech[k - 1]! + expr.length, o)) && (k === ech.length || far(end, ech[k]!)))
+      return false
+  }
+  return ech.length > 0
+}
+
+/** Shared echo veto (compute_expr, R4-C-2): true if a raw/decoded `body` view echoes `expr` and no digit-bounded
+ * `out` is > 64 chars and a markup/JSON boundary away from every echo. Echo-free => false. */
+export function rawExpressionEchoExplainsOutput(body: string, expr: string, out: string): boolean {
+  return !expr || !out || echoViews(body).some(v => echoExplainsOutputIn(v, expr, out))
+}
+
 const routeKey = (ex: ComputeExprExchange): string => {
   const q = ex.pathAndQuery.indexOf('?')
   return `${ex.method.trim().toUpperCase()} ${q >= 0 ? ex.pathAndQuery.slice(0, q) : ex.pathAndQuery}`
@@ -289,7 +317,9 @@ export function evaluateComputeExprOracle(input: ComputeExprInput): ComputeExprV
     return no('answer_in_benign_control', C.exchange)
   const failed = [A, B].find(c => !outcomeIsOk(foldOutcome(c.exchange)))
   if (failed) return no('probe_not_ok', failed.exchange)
-  const echoed = [A, B].find(c => echoViews(responseText(c.exchange)).some(v => v.includes(c.expr)))
+  const echoed = [A, B].find(c =>
+    rawExpressionEchoExplainsOutput(responseText(c.exchange), c.expr, c.expected),
+  )
   if (echoed) return no('raw_expression_echoed', echoed.exchange)
   const [first, later] = A.exchange.seq < B.exchange.seq ? [A, B] : [B, A]
   if (responseText(first.exchange).includes(later.expected))

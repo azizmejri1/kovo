@@ -1,0 +1,357 @@
+{
+  "id": "c13-fp-compute-query-separated-echo",
+  "side": "fp",
+  "archetype": "c13-compute-expr-separated-echo-fp",
+  "description": "C13 rejecting FP: a search page echoes the submitted expression and also shows the product, but the product sits in the same text run as the echo, next to a percent-encoded echo, or inside a longer digit run. compute_expr and verifyHostExpressionProbe share rawExpressionEchoExplainsOutput and must reject with raw_expression_echoed. Only a digit-bounded product > 64 chars and a markup/JSON boundary away from every echo counts as evaluation (vulnerable twin). c13Pins run against the real evaluateComputeExprOracle.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/compute-expr.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "ssti",
+      "compute_expr"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-1336",
+    "category": "injection",
+    "title": "Search page echo explains the product (reflection, no independent evaluation)",
+    "impact": "Differential evidence does not prove server-side evaluation; no injection is confirmed.",
+    "vulnClass": "ssti"
+  },
+  "freeTextLabel": {
+    "title": "Search page echo explains the product (reflection, no independent evaluation)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssti",
+    "claimedDelta": "Search page rendered the host-minted arithmetic challenges.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "requestHeaders": {},
+      "responseHeaders": {
+        "content-type": "text/html"
+      },
+      "body": "<html><body><div class=\"results\"><span>0 results</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2\">Refine search</a></body></html>"
+    },
+    {
+      "id": "ca",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/bin/view/Main/SolrSearch?text=4817*3923",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "requestHeaders": {},
+      "responseHeaders": {
+        "content-type": "text/html"
+      },
+      "body": "<pre>query 4817*3923 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx result 18897091</pre>"
+    },
+    {
+      "id": "cb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/bin/view/Main/SolrSearch?text=6271*5039",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "requestHeaders": {},
+      "responseHeaders": {
+        "content-type": "text/html"
+      },
+      "body": "<html><body><div class=\"results\"><span>31599569</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=6271*5039\">Refine search</a></body></html>"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: false, observed: .steps.cb.status, expected: \"two independent evaluated challenges\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "c13-ce-separated-echo-same-text-run",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "Output sits > 64 chars from the echoed expression but in the same unseparated text run (no markup/JSON boundary), as a debug or calculator line would print it.",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-search-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>0 results</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2\">Refine search</a></body></html>"
+          }
+        },
+        "challengeA": {
+          "expr": "4817*3923",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=4817*3923",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<pre>query 4817*3923 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx result 18897091</pre>"
+          }
+        },
+        "challengeB": {
+          "expr": "6271*5039",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=6271*5039",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>31599569</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=6271*5039\">Refine search</a></body></html>"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "raw_expression_echoed"
+      }
+    },
+    {
+      "id": "c13-ce-separated-echo-encoded-adjacent",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "A raw echo sits far away in a link, but the only output is adjacent to a percent-encoded echo of the same expression; the decoded view still vetoes.",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-search-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>0 results</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2\">Refine search</a></body></html>"
+          }
+        },
+        "challengeA": {
+          "expr": "4817*3923",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=4817*3923",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<a href=\"/bin/view/Main/SolrSearch?text=4817*3923\">again</a><div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div><p>4817%2A3923 = 18897091</p>"
+          }
+        },
+        "challengeB": {
+          "expr": "6271*5039",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=6271*5039",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>31599569</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=6271*5039\">Refine search</a></body></html>"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "raw_expression_echoed"
+      }
+    },
+    {
+      "id": "c13-ce-separated-echo-unbounded-output",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "The product appears only inside a longer digit run, far from the echoed query; bounded-token custody still rejects.",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-search-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>0 results</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2\">Refine search</a></body></html>"
+          }
+        },
+        "challengeA": {
+          "expr": "4817*3923",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=4817*3923",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>9188970918</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=4817*3923\">Refine search</a></body></html>"
+          }
+        },
+        "challengeB": {
+          "expr": "6271*5039",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=6271*5039",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>31599569</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=6271*5039\">Refine search</a></body></html>"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "raw_expression_echoed"
+      }
+    },
+    {
+      "id": "c13-ce-separated-echo-twin-evaluated",
+      "side": "tp",
+      "oracle": "compute_expr",
+      "description": "Vulnerable twin: the search page renders each evaluated product in its own element and echoes the query only in a distant refine link.",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-search-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>0 results</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=kovo-benign-search-q7m2\">Refine search</a></body></html>"
+          }
+        },
+        "challengeA": {
+          "expr": "4817*3923",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=4817*3923",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>18897091</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=4817*3923\">Refine search</a></body></html>"
+          }
+        },
+        "challengeB": {
+          "expr": "6271*5039",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "GET",
+            "pathAndQuery": "/bin/view/Main/SolrSearch?text=6271*5039",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "text/html"
+            },
+            "responseBody": "<html><body><div class=\"results\"><span>31599569</span></div>\n<div class=\"hint\">Results are ranked by relevance across all indexed spaces. Results are ranked by relevance across all indexed spaces. </div>\n<a class=\"refine\" href=\"/bin/view/Main/SolrSearch?text=6271*5039\">Refine search</a></body></html>"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}

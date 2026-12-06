@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import test, { describe, it } from 'node:test'
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
@@ -19,6 +19,12 @@ import {
 } from '../src/server/engine/finding-narrative.ts'
 import { HostFactLog, type HostExchangeFactInput } from '../src/server/host-fact-log.ts'
 import { createKernel, type HostCanaryMintRecord } from '../src/server/kernel/index.ts'
+import {
+  evaluateComputeExprOracle,
+  rawExpressionEchoExplainsOutput,
+  type ComputeExprChallenge,
+  type ComputeExprInput,
+} from '../src/server/kernel/oracles/compute-expr.ts'
 import {
   buildAgentScriptReceipt,
   defaultHostMintedOracle,
@@ -820,3 +826,271 @@ for (const caseId of [
     }
   })
 }
+
+// ------------------------------------------------------------------------------------------------
+// Search/query-echoing pages: an echo of the expression only vetoes when it can explain the output
+// ------------------------------------------------------------------------------------------------
+
+const FILLER = `<div class="hint">${'Results are ranked by relevance across all indexed spaces. '.repeat(2)}</div>`
+/** Search-page shape: evaluated output in its own element, query echoed later in an unrelated link. */
+const searchPage = (out: string, echo: string): string =>
+  `<html><body><div class="results"><span>${out}</span></div>\n${FILLER}\n` +
+  `<a class="refine" href="/search?text=${echo}">Refine search</a></body></html>`
+
+test('echo veto predicate: only an output > 64 chars and a markup boundary away from every echo survives', () => {
+  const expr = '4817*3923',
+    out = String(4817n * 3923n)
+  const pad = (n: number) => 'x'.repeat(n)
+  assert.equal(rawExpressionEchoExplainsOutput(`<p>${out}</p>`, expr, out), false, 'no echo')
+  assert.equal(rawExpressionEchoExplainsOutput(searchPage(out, expr), expr, out), false)
+  assert.equal(rawExpressionEchoExplainsOutput(`<p>${expr}</p>`, expr, out), true, 'echo only')
+  assert.equal(rawExpressionEchoExplainsOutput(`<p>${expr} = ${out}</p>`, expr, out), true)
+  assert.equal(
+    rawExpressionEchoExplainsOutput(`${expr}${pad(63)}<${out}`, expr, out),
+    true,
+    'gap 64',
+  )
+  assert.equal(
+    rawExpressionEchoExplainsOutput(`${expr}${pad(64)}<${out}`, expr, out),
+    false,
+    'gap 65',
+  )
+  assert.equal(
+    rawExpressionEchoExplainsOutput(`${expr} ${pad(200)} ${out}`, expr, out),
+    true,
+    'same unseparated text segment',
+  )
+  assert.equal(
+    rawExpressionEchoExplainsOutput(searchPage(`9${out}8`, expr), expr, out),
+    true,
+    'unbounded output',
+  )
+  assert.equal(
+    rawExpressionEchoExplainsOutput(
+      `<a href="/search?text=${expr}">again</a>${FILLER}<p>${expr.replace('*', '%2A')} = ${out}</p>`,
+      expr,
+      out,
+    ),
+    true,
+    'a percent-encoded echo adjacent to every output still vetoes',
+  )
+  assert.equal(
+    rawExpressionEchoExplainsOutput(`<p>${out}</p>${FILLER}<p>${expr} ${out}</p>`, expr, out),
+    false,
+    'one independent output suffices',
+  )
+  assert.equal(
+    rawExpressionEchoExplainsOutput(`<p>${out}</p>`, '', out),
+    true,
+    'empty expr fails closed',
+  )
+})
+
+describe('compute_expr oracle: search page echoing the query apart from the evaluated output', () => {
+  const ex = (exchangeId: string, seq: number, text: string, body: string) => ({
+    exchangeId,
+    seq,
+    method: 'GET',
+    pathAndQuery: `/bin/view/Main/SolrSearch?text=${text}`,
+    status: 200,
+    responseHeaders: { 'content-type': 'text/html' },
+    responseBody: body,
+  })
+  const LITERAL = 'kovo-benign-search-q7m2'
+  const challenge = (
+    id: string,
+    seq: number,
+    a: string,
+    b: string,
+    body: (expr: string, out: string) => string = (e, o) => searchPage(o, e),
+    text?: (expr: string, out: string) => string,
+  ): ComputeExprChallenge => {
+    const expr = `${a}*${b}`,
+      expected = String(BigInt(a) * BigInt(b))
+    return {
+      expr,
+      factors: [a, b],
+      expected,
+      exchange: ex(id, seq, text ? text(expr, expected) : expr, body(expr, expected)),
+    }
+  }
+  const input = (o: Partial<ComputeExprInput> = {}): ComputeExprInput => ({
+    vulnClass: 'ssti',
+    benignControl: {
+      literal: LITERAL,
+      exchange: ex('ctl', 1, LITERAL, searchPage('0 results', LITERAL)),
+    },
+    challengeA: challenge('ca', 2, '4817', '3923'),
+    challengeB: challenge('cb', 3, '6271', '5039'),
+    ...o,
+  })
+  const code = (o: Partial<ComputeExprInput> = {}) => evaluateComputeExprOracle(input(o)).reasonCode
+
+  it('confirms two distinct challenges whose outputs sit apart from the echoed query', () => {
+    const v = evaluateComputeExprOracle(input())
+    assert.equal(v.confirmed, true, v.reason)
+  })
+
+  it('rejects echo-only and adjacent `expr = output` bodies as raw_expression_echoed', () => {
+    assert.equal(
+      code({ challengeA: challenge('ca', 2, '4817', '3923', e => `<p>${e}</p>`) }),
+      'raw_expression_echoed',
+    )
+    assert.equal(
+      code({ challengeB: challenge('cb', 3, '6271', '5039', (e, o) => `<p>${e} = ${o}</p>`) }),
+      'raw_expression_echoed',
+    )
+  })
+
+  it('rejects an output embedded in a longer digit run even when far from the echo', () => {
+    assert.equal(
+      code({ challengeA: challenge('ca', 2, '4817', '3923', (e, o) => searchPage(`9${o}8`, e)) }),
+      'raw_expression_echoed',
+    )
+  })
+
+  it('rejects an answer carried in the request even with a separated echo', () => {
+    assert.equal(
+      code({ challengeA: challenge('ca', 2, '4817', '3923', undefined, (e, o) => `${e}&n=${o}`) }),
+      'answer_in_request',
+    )
+  })
+
+  it('rejects benign-control leakage of an answer', () => {
+    const leaky = ex('ctl', 1, LITERAL, searchPage(String(4817n * 3923n), LITERAL))
+    assert.equal(
+      code({ benignControl: { literal: LITERAL, exchange: leaky } }),
+      'answer_in_benign_control',
+    )
+  })
+})
+
+test('host_evaluated_expression receipts: separated query echo confirms; echo-explained outputs never do', () => {
+  const a = mint('p1'),
+    b = mint('p2')
+  const echoPage = (ch: Expr) => searchPage(ch.expectedOutput, `{{${ch.expressionSyntax}}}`)
+  const ok = exprVerdict(
+    [control, probe('p1', a, echoPage(a)), probe('p2', b, echoPage(b))],
+    ['p1', 'p2'],
+    [a, b],
+  )
+  assert.equal(ok.confirmed, true, ok.reason)
+  const bodies: Record<string, (ch: Expr) => string> = {
+    echo_only: ch => `<p>${ch.expressionSyntax}</p>`,
+    adjacent: ch => `<p>${ch.expressionSyntax} = ${ch.expectedOutput}</p>`,
+    unbounded: ch => searchPage(`9${ch.expectedOutput}8`, ch.expressionSyntax),
+  }
+  for (const [name, body] of Object.entries(bodies)) {
+    const v = exprVerdict(
+      [control, probe('p1', a, body(a)), probe('p2', b, echoPage(b))],
+      ['p1', 'p2'],
+      [a, b],
+    )
+    assert.equal(v.confirmed, false, name)
+  }
+  const carried = {
+    ...probe('p1', a, echoPage(a)),
+    pathAndQuery: `/render?tpl=${encodeURIComponent(`{{${a.expressionSyntax}}}`)}&n=${a.expectedOutput}`,
+  }
+  const inRequest = exprVerdict(
+    [control, carried, probe('p2', b, echoPage(b))],
+    ['p1', 'p2'],
+    [a, b],
+  )
+  assert.equal(inRequest.confirmed, false, 'answer_in_request')
+  const leaky = { ...control, body: `<p>hello ${a.expectedOutput}</p>` }
+  const leaked = exprVerdict(
+    [leaky, probe('p1', a, echoPage(a)), probe('p2', b, echoPage(b))],
+    ['p1', 'p2'],
+    [a, b],
+  )
+  assert.equal(leaked.confirmed, false, 'answer_in_benign_control')
+})
+
+test('host_evaluated_expression claims surface the concrete probe rejection reason', () => {
+  const runId = 'run-echo-claim-reason'
+  const store = new TranscriptStore()
+  const hex = (t: string) => createHash('sha256').update(t).digest('hex')
+  const rec = (role: 'control' | 'probe', pathAndQuery: string, body: string) =>
+    store.record({
+      op: 'http' as const,
+      startedAt: 1000,
+      durationMs: 5,
+      request: {
+        origin: ORIGIN,
+        method: 'GET',
+        pathAndQuery,
+        headers: {},
+        bodyBytes: 0,
+        bodySha256: hex(''),
+        sessionRole: role,
+        nonce: `n-${role}-${store.list().length}`,
+      },
+      response: {
+        status: 200,
+        headers: {},
+        bodyBytes: Buffer.byteLength(body),
+        bodySha256: hex(body),
+        mediaType: 'text/html',
+      },
+      body,
+    })
+  const ctl = rec('control', '/search?text=hello', '<p>hello</p>')
+  const prb = (ch: Expr, body: string) => {
+    const r = rec('probe', `/search?text=${encodeURIComponent(ch.expressionSyntax)}`, body)
+    const bound = defaultHostMintedOracle.bindExpressionChallenge(
+      ch,
+      {
+        origin: ORIGIN,
+        method: 'GET',
+        route: '/search',
+        param: 'text',
+        armRole: 'probe',
+        exchangeId: r.exchangeId,
+      },
+      r.exchangeId,
+    )
+    store.updateHostStamps(r.exchangeId, { hostExpressionChallenge: bound })
+    return r.exchangeId
+  }
+  const a = defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', { runId })
+  const b = defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', { runId })
+  const claim = (bodyA: string, bodyB: string) =>
+    evaluateClaim(
+      store,
+      {
+        kind: 'host_evaluated_expression',
+        controlIds: [ctl.exchangeId],
+        probeIds: [prb(a, bodyA), prb(b, bodyB)],
+        hostMintedChallengeIds: [a.challengeId, b.challengeId],
+      },
+      { runId },
+    )
+  const page = (ch: Expr) => searchPage(ch.expectedOutput, ch.expressionSyntax)
+  const ok = claim(page(a), page(b))
+  assert.equal(ok.passed, true, ok.detail)
+  const rejected = claim(
+    `<p>${a.expressionSyntax} = ${a.expectedOutput}</p>`,
+    `<p>${b.expressionSyntax} = ${b.expectedOutput}</p>`,
+  )
+  assert.equal(rejected.passed, false)
+  assert.ok(rejected.detail.includes('echoes the raw host-minted expression'), rejected.detail)
+})
+
+test('host_evaluated_expression receipts: an encoded echo adjacent to the only output still vetoes', () => {
+  const a = mint('p1'),
+    b = mint('p2')
+  const far = (ch: Expr) => `<a href="/render?tpl=${ch.expressionSyntax}">again</a>${FILLER}`
+  const encodedAdjacent = (ch: Expr) =>
+    `${far(ch)}<p>${ch.expressionSyntax.replace('*', '%2A')} = ${ch.expectedOutput}</p>`
+  const entityAdjacent = (ch: Expr) =>
+    `${far(ch)}<p>${ch.expressionSyntax.replace('*', '&#42;')} = ${ch.expectedOutput}</p>`
+  for (const body of [encodedAdjacent, entityAdjacent]) {
+    const v = exprVerdict(
+      [control, probe('p1', a, body(a)), probe('p2', b, body(b))],
+      ['p1', 'p2'],
+      [a, b],
+    )
+    assert.equal(v.confirmed, false, body(a).slice(-40))
+  }
+})
