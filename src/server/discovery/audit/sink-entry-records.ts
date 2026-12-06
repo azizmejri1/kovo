@@ -145,15 +145,16 @@ function declArgs(text: string, line: number, open: (l: string) => number): stri
 /** Strip wrapper calls down to the handler reference (`login_required(v.f)` -> `v.f`, `Wrap(hs.F)` -> `hs.F`). */
 function handlerRef(expr: string, go: boolean): string | undefined {
   let e = expr.trim()
-  for (let hops = 0; hops < 8; hops += 1) {
+  // Each unwrap peels one call strictly shorter (an argument is a proper substring), so the walk terminates naturally.
+  while (e.length > 0) {
     if (/^[A-Za-z_][\w.]*$/.test(e)) return e
     const call = /^([A-Za-z_][\w.]*)\s*\(/.exec(e)
     if (!call || !e.endsWith(')')) return undefined
     if (call[1]!.endsWith('.as_view')) return call[1]!.slice(0, -'.as_view'.length)
     const args = topArgs(e.slice(call[0].length, -1))
     // net/http wrappers take the handler last (`auth(admin(h))`), Python decorators-as-calls take it first.
-    const next = go ? args[args.length - 1] : args[0]
-    if (!next) return undefined
+    const next = (go ? args[args.length - 1] : args[0])?.trim()
+    if (!next || next.length >= e.length) return undefined
     e = next
   }
   return undefined

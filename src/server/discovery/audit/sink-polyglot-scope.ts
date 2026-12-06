@@ -23,7 +23,7 @@ export type ScopeEmit = (
   why: string,
 ) => void
 
-/** Caller-controlled request accessors (Django / DRF, Gin / Echo / Chi / net/http / macaron-style `web.Params`). */
+/** Caller-controlled request accessors (Django / DRF, Gin / Echo / Chi / gorilla/mux / net/http). */
 const PY_SOURCES =
   'request.data request.POST request.GET request.query_params request.FILES request.body'
     .split(' ')
@@ -35,11 +35,7 @@ const PY_SOURCES =
 const GO_SOURCES =
   'c.Param( c.Params( c.ParamsInt64( c.ParamsInt( c.Query( c.QueryParam( c.PostForm( c.FormValue('
     .split(' ')
-    .concat(
-      'web.Params( chi.URLParam( mux.Vars( r.URL.Query r.PathValue( r.FormValue( ctx.Param('.split(
-        ' ',
-      ),
-    )
+    .concat('chi.URLParam( mux.Vars( r.URL.Query r.PathValue( r.FormValue( ctx.Param('.split(' '))
 /** Go query / ORM calls whose arguments carry the lookup predicate or key. */
 const GO_LOOKUP =
   '.QueryRow( .QueryRowContext( .Query( .QueryContext( .Exec( .ExecContext( .Get( .Select('

@@ -349,12 +349,10 @@ package api
 import (
 	"net/http"
 	"strconv"
-
-	"github.com/acme/app/pkg/web"
 )
 
 func (hs *HTTPServer) GetTeam(c *ReqContext) Response {
-	id, err := strconv.ParseInt(web.Params(c.Req)[":id"], 10, 64)
+	id, err := strconv.ParseInt(c.Param(":id"), 10, 64)
 	if err != nil {
 		return Error(400)
 	}
@@ -382,7 +380,7 @@ func (hs *HTTPServer) RemoveTeamMember(c *ReqContext) Response {
 }
 
 func (hs *HTTPServer) UpdateTeam(c *ReqContext) Response {
-	id, _ := strconv.ParseInt(web.Params(c.Req)[":id"], 10, 64)
+	id, _ := strconv.ParseInt(c.Param(":id"), 10, 64)
 	_, err := hs.db.Exec("UPDATE team SET name = ? WHERE id = ? AND org_id = ?", c.Query("name"), id, c.SignedInUser.OrgID)
 	if err != nil {
 		return Error(500)
