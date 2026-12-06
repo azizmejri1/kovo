@@ -775,3 +775,206 @@ describe('Autorize replay static-asset frame exclusion', () => {
     assert.equal(replay.framesSkippedNonApplication, STATIC_FRAMES.length)
   })
 })
+
+describe('Autorize confirm — RBAC mutation readbackField and scoped cross-tenant read transcript', () => {
+  type Project = { id: string; tenant: string; title: string; relatedId?: string }
+  async function startProjectTwin(t: test.TestContext, mode: TwinMode): Promise<string> {
+    const projects = new Map<string, Project>([
+      [
+        'prj_a_5001',
+        { id: 'prj_a_5001', tenant: 'org-a', title: 'Alpha', relatedId: 'prj_a_5002' },
+      ],
+      ['prj_a_5002', { id: 'prj_a_5002', tenant: 'org-a', title: 'Alpha Two' }],
+      ['prj_b_6001', { id: 'prj_b_6001', tenant: 'org-b', title: 'Beta' }],
+    ])
+    const settings = new Map<string, { tenant: string; displayName: string }>([
+      ['org-a', { tenant: 'org-a', displayName: 'Alpha Settings' }],
+      ['org-b', { tenant: 'org-b', displayName: 'Beta Settings' }],
+    ])
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(Buffer.from(c)))
+      req.on('end', () => {
+        const send = (status: number, payload: unknown): void => {
+          const body = JSON.stringify(payload)
+          res.writeHead(status, { 'content-type': 'application/json' })
+          res.end(body)
+        }
+        const method = (req.method ?? 'GET').toUpperCase()
+        const path = (req.url ?? '/').split('?')[0] ?? '/'
+        const auth = String(req.headers.authorization ?? '')
+          .replace(/^Bearer\s+/i, '')
+          .trim()
+        const actor = ACTOR_BY_TOKEN[auth]
+        if (!actor) return send(401, { error: 'unauthenticated' })
+        if (method === 'GET' && path === '/api/projects') {
+          return send(200, { items: [...projects.values()].filter(p => p.tenant === actor.tenant) })
+        }
+        const prj = /^\/api\/projects\/([^/]+)$/.exec(path)
+        if (method === 'GET' && prj) {
+          const row = projects.get(prj[1]!)
+          if (!row) return send(404, { error: 'not_found' })
+          if (mode === 'clean' && row.tenant !== actor.tenant)
+            return send(403, { error: 'forbidden' })
+          return send(200, row)
+        }
+        const row = path === '/api/org/settings' ? settings.get(actor.tenant) : undefined
+        if (row && method === 'GET') return send(200, row)
+        if (row && method === 'PATCH') {
+          if (mode === 'clean' && actor.role !== 'owner')
+            return send(403, { error: 'owner_required' })
+          const raw = Buffer.concat(chunks).toString('utf8')
+          const parsed = raw ? (JSON.parse(raw) as { displayName?: string }) : {}
+          if (typeof parsed.displayName === 'string') row.displayName = parsed.displayName
+          return send(200, row)
+        }
+        return send(404, { error: 'not_found' })
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    assert.ok(addr && typeof addr === 'object')
+    t.after(() => server.close())
+    return `http://127.0.0.1:${addr.port}`
+  }
+
+  async function seedProjects(origin: string, transport: AutorizeReplayTransport) {
+    const vault = new CapturedWireVault()
+    const ledger = new PersonaObjectLedger()
+    ledger.registerPrincipals(PRINCIPALS)
+    const capture = async (method: string, path: string, body?: string) => {
+      const headers: Record<string, string> = {
+        accept: 'application/json',
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      }
+      const res = await transport({
+        origin,
+        method,
+        pathAndQuery: path,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        persona: 'org_a_owner',
+      })
+      assert.ok(res)
+      const frame = vault.record({
+        origin,
+        method,
+        path,
+        requestHeaders: headers,
+        ...(body !== undefined ? { requestBody: body } : {}),
+        responseStatus: res.status,
+        responseHeaders: res.responseHeaders,
+        responseBody: res.responseBody,
+        personaLabel: 'org_a_owner',
+        hostExchangeId: res.hostExchangeId,
+      })
+      if (frame) ledger.ingestCapturedFrame(frame)
+    }
+    await capture('GET', '/api/projects')
+    await capture('GET', '/api/projects/prj_a_5001')
+    await capture('GET', '/api/projects/prj_a_5002')
+    await capture('PATCH', '/api/org/settings', JSON.stringify({ displayName: 'Baseline' }))
+    await capture('GET', '/api/org/settings')
+    const replay = await executeAutorizeReplay({
+      vault,
+      personaLedger: ledger,
+      principals: PRINCIPALS,
+      transport,
+    })
+    return { vault, replay }
+  }
+
+  const SETTINGS_PREMISE: IntraTenantRolePremise = {
+    kind: 'whitebox_guard',
+    hostVerified: true,
+    operationKey: 'PATCH /api/org/settings',
+    requiredRole: 'owner',
+    file: 'src/routes/org.ts',
+    line: 17,
+    symbol: 'updateOrgSettings',
+    guardPattern: 'requireRole("owner")',
+    scope: 'target',
+    routeTemplate: '/api/org/settings',
+  }
+
+  test('intra-tenant RBAC mutation passes readbackField and confirms on vulnerable twin, 0 FP on clean twin', async t => {
+    for (const mode of ['vulnerable', 'clean'] as const) {
+      const transport = makeLoopbackTransport()
+      const { vault, replay } = await seedProjects(await startProjectTwin(t, mode), transport)
+      const rbac = replay.anomalies.filter(
+        a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC' && a.method === 'PATCH',
+      )
+      if (mode === 'clean') assert.equal(rbac.length, 0, 'clean twin denies member mutation')
+      else
+        assert.equal(
+          rbac.length,
+          1,
+          `expected PATCH RBAC anomaly, got ${replay.anomalies.map(a => a.kind)}`,
+        )
+      const confirm = await confirmAutorizeAnomalies({
+        anomalies: mode === 'clean' ? replay.anomalies : rbac,
+        vault,
+        principals: PRINCIPALS,
+        transport,
+        hostRolePremises: [SETTINGS_PREMISE],
+        canaryRunId: `run-az-rbac-mut-${mode}`,
+      })
+      if (mode === 'clean') {
+        assert.equal(confirm.confirmed.length, 0, 'clean twin must have 0 FP')
+        continue
+      }
+      assert.equal(
+        confirm.rejectedReasons.some(r => r.includes('missing_readback_field')),
+        false,
+      )
+      assert.equal(
+        confirm.confirmed.length,
+        1,
+        `rejected: ${confirm.rejectedReasons.join(',')} ${JSON.stringify(confirm.dossiers.map(d => [d.status, d.rejectedBy, d.reason]))}`,
+      )
+      assert.equal(confirm.confirmed[0]!.oracleId, 'intra_tenant_rbac_bfla')
+    }
+  })
+
+  test('earlier cross-tenant probe echoing the next victim id does not veto the next read confirmation', async t => {
+    const transport = makeLoopbackTransport()
+    const { vault, replay } = await seedProjects(await startProjectTwin(t, 'vulnerable'), transport)
+    const reads = replay.anomalies.filter(
+      a =>
+        a.kind === 'ANOMALY_CROSS_TENANT_READ' &&
+        /\/api\/projects\/prj_a_500[12]$/.test(a.pathAndQuery),
+    )
+    // Order: prj_a_5001 (its probe response carries `relatedId: prj_a_5002`) before prj_a_5002.
+    const ordered = [...reads].sort((a, b) => a.pathAndQuery.localeCompare(b.pathAndQuery))
+    assert.equal(
+      ordered.length,
+      2,
+      `expected 2 cross-tenant read anomalies, got ${replay.anomalies.map(a => a.kind)}`,
+    )
+    const confirm = await confirmAutorizeAnomalies({
+      anomalies: ordered,
+      vault,
+      principals: PRINCIPALS,
+      transport,
+      canaryRunId: 'run-az-read-scoped',
+    })
+    assert.equal(
+      confirm.rejectedReasons.some(r => r.includes('baseline_object_in_attacker_collection')),
+      false,
+      `rejected: ${confirm.rejectedReasons.join(',')}`,
+    )
+    assert.ok(confirm.confirmed.some(c => c.path.endsWith('/api/projects/prj_a_5001')))
+    assert.ok(confirm.confirmed.some(c => c.path.endsWith('/api/projects/prj_a_5002')))
+
+    const cleanTransport = makeLoopbackTransport()
+    const clean = await seedProjects(await startProjectTwin(t, 'clean'), cleanTransport)
+    const cleanConfirm = await confirmAutorizeAnomalies({
+      anomalies: clean.replay.anomalies,
+      vault: clean.vault,
+      principals: PRINCIPALS,
+      transport: cleanTransport,
+      canaryRunId: 'run-az-read-scoped-clean',
+    })
+    assert.equal(cleanConfirm.confirmed.length, 0, 'clean twin must have 0 FP')
+  })
+})
