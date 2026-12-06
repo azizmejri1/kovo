@@ -1,57 +1,73 @@
 /**
  * Mode A (`exchangeIds`) / Mode B (`scriptRunId`) host assembly of the `oob_custody` kernel input for `ssrf` /
- * `xxe` / `blind_oob`. Never fabricates custody: the signed `kovo-oob1` tokens, their carrier slot and the
- * live-vs-inert carrier role are read from the cited exchanges' recorded request plane, and collector receipts /
- * HMAC key / run binding come only from host collector custody. Anything the host did not record is a structured
- * preflight rejection (the kernel never runs) instead of a structurally malformed kernel input.
+ * `xxe` / `blind_oob`, from the run's live host OOB collector (the canary broker). Never fabricates custody: the
+ * carrier is a broker-minted, run-bound token read from the cited exchanges' recorded request plane (its slot and
+ * live-vs-inert role included), and callback receipts come only from the broker's own run-scoped records. The host
+ * binds each carrying exchange to a kernel-format `kovo-oob1` token under a host-only HMAC key, so the untouched
+ * kernel re-verifies the (run, exchange, origin, issued-at) binding itself. A missing carrier or collector still
+ * settles through the kernel (fail-closed), with real exchange timing instead of NaN / empty-key placeholders.
  */
+import { createHmac, randomBytes } from 'node:crypto'
+import { tokenPattern } from '../../boundary/transport/canary-broker-callback.ts'
 import type { HostExchangeFact } from '../../host-fact-log.ts'
-import type { OobCarrierArm, OobCollectorHit } from '../../kernel/oracles/oob-custody.ts'
+import type { OobCarrierArm } from '../../kernel/oracles/oob-custody.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import { scalarLeaves } from './non-authz-choreo-primitives.ts'
 import { tryParseJson } from './trace-proof-compiler-constants.ts'
-import type { KernelVerdictSettlement } from './trace-to-kernel.ts'
 
-/** Host collector custody over host-minted signed OOB tokens (never worker prose). */
-export interface HostOobCollectorCustody {
-  readonly runId: string
-  readonly hmacKey: string | Uint8Array
-  readonly graceMs?: number
-  readonly consumedTokens?: ReadonlySet<string>
-  /** Collector watch over one token: every receipt up to `observedUntilMs`, or null when never watched. */
-  readonly watch: (token: string) => {
-    readonly observedUntilMs: number
-    readonly hits: readonly OobCollectorHit[]
-  } | null
+/** Collector custody over one host-minted carrier token (never worker prose). */
+export interface HostOobCarrierCustody {
+  /** Earliest host-recorded send of the carrier (it provably existed by then): the kernel token's issued-at. */
+  readonly issuedAtMs: number
+  /** Host-recorded exchanges that carried the carrier; a live callback is attributable only when exactly one did. */
+  readonly sends: number
+  /** Collector watch over the carrier closed at this time (every receipt up to it is in `hits`). */
+  readonly observedUntilMs: number
+  readonly hits: readonly { readonly protocol: string; readonly receivedAtMs: number }[]
 }
 
-export type OobTraceAssemblyCode =
-  | 'oob_collector_custody_unavailable'
-  | 'oob_signed_token_not_carried'
-  | 'oob_live_carrier_missing'
-  | 'oob_arm_timing_unrecorded'
+/** Host OOB collector custody: host-only HMAC key, run binding, carrier recognition and run-scoped receipts. */
+export interface HostOobCollectorCustody {
+  readonly runId: string
+  readonly hmacKey: Uint8Array
+  readonly graceMs?: number
+  readonly consumedTokens?: ReadonlySet<string>
+  /** Host-minted carrier tokens appearing in one request-plane value (with their offsets). */
+  readonly carriersIn: (
+    value: string,
+  ) => readonly { readonly token: string; readonly index: number }[]
+  /** Custody over one carrier, or null when the collector never minted it for this run. */
+  readonly custodyOf: (token: string) => HostOobCarrierCustody | null
+}
 
-export type OobTraceAssembly =
-  | {
-      readonly ok: true
-      readonly request: NonAuthzCustodyRequest
-      /** Arm exchanges, probe last (persisted finding target). */
-      readonly facts: readonly Readonly<HostExchangeFact>[]
-    }
-  | { readonly ok: false; readonly code: OobTraceAssemblyCode; readonly reason: string }
+/** Run-scoped view of the host canary broker (`CanaryBroker.checkCanary`). */
+export interface HostOobBrokerView {
+  checkCanary(
+    token: string,
+    options?: { runId?: string },
+  ): {
+    readonly found: boolean
+    readonly hits: readonly { readonly protocol: string; readonly timestamp?: number }[]
+  }
+}
 
 interface Carrier {
   readonly fact: Readonly<HostExchangeFact>
   readonly token: string
   readonly slot: string
   readonly role: 'live' | 'inert'
+  readonly custody: HostOobCarrierCustody
 }
 
-/** Kernel token grammar (`kovo-oob1.<issuedAtMs>.<b64url sig>`); the kernel re-verifies the HMAC binding itself. */
-const SIGNED_OOB_TOKEN_RE = /kovo-oob1\.\d{13}\.[\w-]{43}(?![\w-])/g
+const KERNEL_TOKEN_SCHEME = 'kovo-oob1'
+const HMAC_KEY_BYTES = 32
 const RUN_BREAK = ' \t\r\n"\'<>`'
+/** One host-only signing key per collector (stable across verify_finding calls, never sent to a worker). */
+const collectorKeys = new WeakMap<object, Uint8Array>()
 
-/** Live = the token sits inside a fetchable URL in its own value run; inert = a bare (non-fetching) token. */
+const pathOnly = (pathAndQuery: string): string => pathAndQuery.split('?')[0] ?? pathAndQuery
+
+/** Live = the carrier sits inside a fetchable URL in its own value run; inert = a bare (non-fetching) token. */
 function carrierRole(value: string, at: number): 'live' | 'inert' {
   let start = at
   while (start > 0 && !RUN_BREAK.includes(value[start - 1]!)) start--
@@ -59,34 +75,38 @@ function carrierRole(value: string, at: number): 'live' | 'inert' {
   return prefix.includes('://') || prefix.startsWith('//') ? 'live' : 'inert'
 }
 
-function scanValue(fact: Readonly<HostExchangeFact>, slot: string, value: string, out: Carrier[]) {
-  for (const m of value.matchAll(SIGNED_OOB_TOKEN_RE))
-    out.push({ fact, token: m[0], slot, role: carrierRole(value, m.index) })
-}
-
-/** Every signed OOB token the exchange carried, keyed by its request-plane slot. */
-function carriersOf(fact: Readonly<HostExchangeFact>): Carrier[] {
-  const out: Carrier[] = []
+/** Every request-plane value of an exchange, keyed by its structural slot. */
+function requestSlots(fact: Readonly<HostExchangeFact>): [string, string][] {
+  const out: [string, string][] = []
   const q = fact.pathAndQuery.indexOf('?')
   if (q >= 0)
     for (const [k, v] of new URLSearchParams(fact.pathAndQuery.slice(q + 1)))
-      scanValue(fact, `query:${k}`, v, out)
+      out.push([`query:${k}`, v])
+  out.push(['path', pathOnly(fact.pathAndQuery)])
   for (const [k, v] of Object.entries(fact.requestHeaders))
-    scanValue(fact, `header:${k.toLowerCase()}`, v, out)
+    out.push([`header:${k.toLowerCase()}`, v])
   const body = fact.rawRequestBody ?? ''
-  if (body.search(SIGNED_OOB_TOKEN_RE) < 0) return out
+  if (!body) return out
   const json = tryParseJson(body)
   const form = (fact.requestHeaders['content-type'] ?? '').includes('x-www-form-urlencoded')
   if (json !== null && typeof json === 'object')
-    for (const [path, v] of scalarLeaves(json))
-      scanValue(fact, `json:${path.join('.')}`, String(v), out)
-  else if (form)
-    for (const [k, v] of new URLSearchParams(body)) scanValue(fact, `form:${k}`, v, out)
-  else scanValue(fact, 'body', body, out)
+    for (const [path, v] of scalarLeaves(json)) out.push([`json:${path.join('.')}`, String(v)])
+  else if (form) for (const [k, v] of new URLSearchParams(body)) out.push([`form:${k}`, v])
+  else out.push(['body', body])
   return out
 }
 
-const pathOnly = (pathAndQuery: string): string => pathAndQuery.split('?')[0] ?? pathAndQuery
+function carriersOf(
+  fact: Readonly<HostExchangeFact>,
+  collector: HostOobCollectorCustody,
+): Carrier[] {
+  return requestSlots(fact).flatMap(([slot, value]) =>
+    collector.carriersIn(value).flatMap(({ token, index }) => {
+      const custody = collector.custodyOf(token)
+      return custody ? [{ fact, token, slot, role: carrierRole(value, index), custody }] : []
+    }),
+  )
+}
 
 const sameShape = (a: Carrier, b: Carrier): boolean =>
   a.fact.origin === b.fact.origin &&
@@ -94,11 +114,30 @@ const sameShape = (a: Carrier, b: Carrier): boolean =>
   pathOnly(a.fact.pathAndQuery) === pathOnly(b.fact.pathAndQuery) &&
   a.slot === b.slot
 
-function armOf(c: Carrier, collector: HostOobCollectorCustody): OobCarrierArm | null {
-  const startedAtMs = c.fact.startedAt ?? c.fact.timestampMs
-  if (startedAtMs === undefined || !Number.isSafeInteger(startedAtMs)) return null
+/** Kernel-format token bound to (run, carrying exchange, origin, issued-at); the kernel re-derives this HMAC. */
+function kernelToken(collector: HostOobCollectorCustody, c: Carrier): string {
+  const issuedAt = String(c.custody.issuedAtMs)
+  let origin = c.fact.origin
+  try {
+    origin = new URL(c.fact.origin).origin
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err
+  }
+  const sig = createHmac('sha256', collector.hmacKey)
+    .update([KERNEL_TOKEN_SCHEME, collector.runId, c.fact.exchangeId, origin, issuedAt].join('\0'))
+    .digest('base64url')
+  return `${KERNEL_TOKEN_SCHEME}.${issuedAt}.${sig}`
+}
+
+const factStartMs = (f: Readonly<HostExchangeFact>): number =>
+  f.startedAt ?? f.timestampMs ?? Number.NaN
+
+function armOf(c: Carrier, collector: HostOobCollectorCustody): OobCarrierArm {
+  const startedAtMs = factStartMs(c.fact)
   const endedAtMs = c.fact.endedAt ?? startedAtMs + c.fact.durationMs
-  const watch = collector.watch(c.token)
+  const token = kernelToken(collector, c)
+  // A live carrier sent in several exchanges cannot attribute a callback to this one (fail closed: no receipts).
+  const hits = c.role === 'inert' || c.custody.sends === 1 ? c.custody.hits : []
   return {
     exchangeId: c.fact.exchangeId,
     carrierRole: c.role,
@@ -106,58 +145,68 @@ function armOf(c: Carrier, collector: HostOobCollectorCustody): OobCarrierArm | 
     method: c.fact.method,
     pathTemplate: pathOnly(c.fact.pathAndQuery),
     carrierSlot: c.slot,
-    token: c.token,
+    token,
     startedAtMs,
     endedAtMs,
-    // Never watched => the watch closed when the request ended, with no receipts (kernel: oob_no_hit).
-    observedUntilMs: watch?.observedUntilMs ?? endedAtMs,
-    oobHits: watch ? [...watch.hits] : [],
+    observedUntilMs: Math.max(c.custody.observedUntilMs, endedAtMs),
+    oobHits: hits.map(h => ({
+      token,
+      tokenRunId: collector.runId,
+      protocol: h.protocol,
+      hmacVerified: true,
+      receivedAtMs: h.receivedAtMs,
+    })),
   }
 }
 
-const fail = (code: OobTraceAssemblyCode, reason: string): OobTraceAssembly => ({
-  ok: false,
-  code,
-  reason,
-})
+/** No host-minted live carrier / collector: the kernel still settles the cited probe, with no carrier token. */
+function uncarriedProbe(fact: Readonly<HostExchangeFact> | undefined): OobCarrierArm {
+  const startedAtMs = fact ? factStartMs(fact) : Number.NaN
+  const endedAtMs = fact?.endedAt ?? startedAtMs + (fact?.durationMs ?? 0)
+  return {
+    exchangeId: fact?.exchangeId ?? '',
+    carrierRole: 'live',
+    origin: fact?.origin ?? '',
+    method: fact?.method ?? 'GET',
+    pathTemplate: pathOnly(fact?.pathAndQuery ?? '/'),
+    carrierSlot: 'uncarried',
+    token: '',
+    startedAtMs,
+    endedAtMs,
+    observedUntilMs: endedAtMs,
+    oobHits: [],
+  }
+}
 
-/** Assemble the oob_custody request from cited exchanges + host collector custody, or fail closed (preflight). */
+/**
+ * Assemble the oob_custody request from cited exchanges + host collector custody. Probe = the newest cited live
+ * carrier; control = a cited inert carrier of another token (the structural twin first, else any, so the kernel
+ * names the mismatch). `facts` are the arm exchanges, probe last (the persisted finding target).
+ */
 export function assembleOobCustodyFromTrace(
   vulnClass: string,
   facts: readonly Readonly<HostExchangeFact>[],
   collector: HostOobCollectorCustody | undefined,
-): OobTraceAssembly {
-  if (!collector)
-    return fail(
-      'oob_collector_custody_unavailable',
-      'no host OOB collector custody (HMAC key + callback receipts) is attached to this session',
-    )
-  const carriers = facts.flatMap(carriersOf)
-  if (carriers.length === 0)
-    return fail(
-      'oob_signed_token_not_carried',
-      'no cited exchange carried a host-minted signed OOB token in its request',
-    )
+  runId = 'verify_finding',
+): {
+  readonly request: NonAuthzCustodyRequest
+  readonly facts: readonly Readonly<HostExchangeFact>[]
+} {
+  const carriers = collector ? facts.flatMap(f => carriersOf(f, collector)) : []
   const live = carriers.filter(c => c.role === 'live').at(-1)
-  if (!live)
-    return fail(
-      'oob_live_carrier_missing',
-      'no cited exchange carried the signed OOB token inside a fetchable URL (live carrier)',
-    )
+  if (!collector || !live) {
+    const input = { vulnClass, runId: collector?.runId ?? runId, hmacKey: collector?.hmacKey ?? '' }
+    const request = {
+      family: 'oob_custody' as const,
+      input: { ...input, probe: uncarriedProbe(facts.at(-1)) },
+    }
+    return { request, facts }
+  }
   const inert = carriers.filter(
     c => c.role === 'inert' && c.token !== live.token && c.fact.exchangeId !== live.fact.exchangeId,
   )
-  // Prefer the structural twin; any other inert carrier is relayed so the kernel names the mismatch.
   const control = inert.find(c => sameShape(c, live)) ?? inert[0]
-  const probe = armOf(live, collector)
-  const inertControl = control ? armOf(control, collector) : null
-  if (!probe || (control && !inertControl))
-    return fail(
-      'oob_arm_timing_unrecorded',
-      'host did not record a send time for a cited OOB carrier exchange',
-    )
   return {
-    ok: true,
     request: {
       family: 'oob_custody',
       input: {
@@ -166,29 +215,70 @@ export function assembleOobCustodyFromTrace(
         hmacKey: collector.hmacKey,
         ...(collector.graceMs !== undefined ? { graceMs: collector.graceMs } : {}),
         ...(collector.consumedTokens ? { consumedTokens: collector.consumedTokens } : {}),
-        probe,
-        inertControl,
+        probe: armOf(live, collector),
+        inertControl: control ? armOf(control, collector) : null,
       },
     },
     facts: control ? [control.fact, live.fact] : [live.fact],
   }
 }
 
-/** Mode A/B OOB custody could not be assembled from host records: a preflight rejection (the kernel never ran). */
-export function oobCustodyUnassembled(
-  oracle: string,
-  { code, reason }: Extract<OobTraceAssembly, { ok: false }>,
-): KernelVerdictSettlement {
+function collectorKey(broker: object): Uint8Array {
+  let key = collectorKeys.get(broker)
+  if (!key) collectorKeys.set(broker, (key = randomBytes(HMAC_KEY_BYTES)))
+  return key
+}
+
+/** Every broker-minted carrier in one value (the broker's own non-global token grammar, scanned left to right). */
+function brokerCarriers(value: string): { token: string; index: number }[] {
+  const out: { token: string; index: number }[] = []
+  for (let at = 0; at < value.length;) {
+    const m = tokenPattern.exec(value.slice(at))
+    if (!m) break
+    out.push({ token: m[0].toLowerCase(), index: at + m.index })
+    at += m.index + m[0].length
+  }
+  return out
+}
+
+const carries = (f: Readonly<HostExchangeFact>, token: string): boolean =>
+  [f.pathAndQuery, ...Object.values(f.requestHeaders), f.rawRequestBody ?? ''].some(v =>
+    v.toLowerCase().includes(token),
+  )
+
+/**
+ * Live host OOB collector custody over the run's canary broker: carriers are broker-minted tokens the broker
+ * attributes to `runId`; receipts are its run-scoped callbacks; issued-at / attribution come from the session's
+ * host-recorded exchange log.
+ */
+export function hostOobCollectorFromBroker(
+  broker: HostOobBrokerView,
+  runId: string,
+  sessionExchanges: () => readonly Readonly<HostExchangeFact>[],
+  nowMs: () => number = Date.now,
+): HostOobCollectorCustody {
   return {
-    verified: false,
-    failureCode: code,
-    rejectedBy: 'verify_finding_custody',
-    offendingKey: null,
-    reason,
-    responsePreview: '',
-    nextHint:
-      `${oracle} needs a host-minted signed OOB token in a live carrier, a silent inert-carrier twin and host ` +
-      `collector receipts (${reason}); run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.oob.`,
-    round: null,
+    runId,
+    hmacKey: collectorKey(broker),
+    carriersIn: brokerCarriers,
+    custodyOf: token => {
+      const check = broker.checkCanary(token, { runId })
+      if (!check.found) return null
+      const sent = sessionExchanges()
+        .filter(f => carries(f, token))
+        .map(factStartMs)
+        .filter(Number.isSafeInteger)
+      if (sent.length === 0) return null
+      return {
+        issuedAtMs: Math.min(...sent),
+        sends: sent.length,
+        observedUntilMs: nowMs(),
+        hits: check.hits.flatMap(h =>
+          typeof h.timestamp === 'number' && Number.isSafeInteger(h.timestamp)
+            ? [{ protocol: h.protocol, receivedAtMs: h.timestamp }]
+            : [],
+        ),
+      }
+    },
   }
 }

@@ -1,27 +1,43 @@
 /**
- * `oob_custody` Mode A (`exchangeIds`) / Mode B (`scriptRunId`) trace adapter: cited exchanges + host collector
- * custody assemble a well-formed kernel input (never `oob_malformed_input`), and every missing custody fact fails
- * closed — no callback, a DNS-only callback, an unminted token, a fetched inert control, or no collector.
+ * `oob_custody` Mode A (`exchangeIds`) / Mode B (`scriptRunId`) over the live host OOB collector: the run's canary
+ * broker (`hostOobCollectorFromBroker`) supplies run-bound carriers + callback receipts, the host binds each cited
+ * carrier exchange to a kernel-format token, and the untouched kernel settles every case. Positive: a fetched live
+ * carrier with a silent inert twin. Fail-closed: no callback, DNS-only, unminted / foreign-run carrier, fetched
+ * control, missing twin, ambiguous re-sent carrier, pre-send callback, no collector. Also pins `verify_finding` seam
+ * plumbing (`deps.oobCollector` -> `verifyNonAuthzFinding`).
  */
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
 import { describe, test } from 'node:test'
+import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.ts'
 import { HostFactLog, type HostExchangeFactInput } from '../src/server/host-fact-log.ts'
-import type { OobCollectorHit } from '../src/server/kernel/oracles/oob-custody.ts'
 import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
-import type { HostOobCollectorCustody } from '../src/server/verify/compiler/oob-custody-trace-assembly.ts'
+import {
+  hostOobCollectorFromBroker,
+  type HostOobBrokerView,
+} from '../src/server/verify/compiler/oob-custody-trace-assembly.ts'
 
 const ORIGIN = 'http://127.0.0.1:4611'
 const RUN = 'run-oob-adapter-0001'
-const KEY = 'oob-adapter-loopback-hmac-key-0123456789abcdef'
 const COLLECTOR = 'http://collector.kovo.test/c/'
 const T0 = 1_760_000_000_000
+const PROBE = 'kovo-canary-0123456789abcdef01234567'
+const CONTROL = 'kovo-canary-89abcdef0123456789abcdef'
 
-const mint = (exchangeId: string, issuedAtMs: number, key = KEY) => {
-  const sig = createHmac('sha256', key)
-    .update(['kovo-oob1', RUN, exchangeId, ORIGIN, String(issuedAtMs)].join('\0'))
-    .digest('base64url')
-  return `kovo-oob1.${issuedAtMs}.${sig}`
+type Hit = { protocol: string; timestamp?: number }
+
+/** Run-scoped fake of `CanaryBroker.checkCanary` (only tokens it minted for `RUN` are found). */
+function broker(
+  hits: Record<string, Hit[]>,
+  minted: Record<string, string> = {},
+): HostOobBrokerView {
+  const runOf: Record<string, string> = { [PROBE]: RUN, [CONTROL]: RUN, ...minted }
+  return {
+    checkCanary(token, options) {
+      const owned =
+        runOf[token] !== undefined && (!options?.runId || runOf[token] === options.runId)
+      return { found: owned, hits: owned ? (hits[token] ?? []) : [] }
+    },
+  }
 }
 
 function carrier(id: string, seq: number, url: string): HostExchangeFactInput {
@@ -41,107 +57,138 @@ function carrier(id: string, seq: number, url: string): HostExchangeFactInput {
   }
 }
 
-const hit = (token: string, at: number, extra: Partial<OobCollectorHit> = {}): OobCollectorHit => ({
-  token,
-  tokenRunId: RUN,
-  protocol: 'http',
-  hmacVerified: true,
-  receivedAtMs: at,
-  ...extra,
-})
-
 interface Scenario {
-  readonly probeUrl?: (token: string) => string
-  readonly controlUrl?: ((token: string) => string) | null
-  readonly probeHits?: (token: string) => OobCollectorHit[]
-  readonly controlHits?: (token: string) => OobCollectorHit[]
-  readonly probeToken?: string
+  readonly probeValue?: string
+  readonly controlValue?: string | null
+  readonly probeHits?: Hit[]
+  readonly controlHits?: Hit[]
+  readonly minted?: Record<string, string>
+  readonly earlierProbeSend?: boolean
   readonly collector?: boolean
 }
 
-async function settle(s: Scenario = {}) {
-  const probeToken = s.probeToken ?? mint('ex-probe', T0)
-  const controlToken = mint('ex-control', T0 + 500)
-  const arms = [carrier('ex-probe', 1, (s.probeUrl ?? (t => `${COLLECTOR}${t}`))(probeToken))]
-  if (s.controlUrl !== null)
-    arms.push(carrier('ex-control', 2, (s.controlUrl ?? (t => t))(controlToken)))
+function fixture(s: Scenario = {}) {
+  const arms = [carrier('ex-probe', 2, s.probeValue ?? `${COLLECTOR}${PROBE}`)]
+  if (s.controlValue !== null) arms.push(carrier('ex-control', 3, s.controlValue ?? CONTROL))
   const log = new HostFactLog()
+  if (s.earlierProbeSend) log.recordExchange(carrier('ex-probe-early', 1, `${COLLECTOR}${PROBE}`))
   for (const a of arms) log.recordExchange(a)
-  const watches = new Map([
-    [
-      probeToken,
-      { observedUntilMs: T0 + 9000, hits: (s.probeHits ?? (t => [hit(t, T0 + 1400)]))(probeToken) },
-    ],
-    [controlToken, { observedUntilMs: T0 + 9000, hits: s.controlHits?.(controlToken) ?? [] }],
-  ])
-  const oobCollector: HostOobCollectorCustody = {
-    runId: RUN,
-    hmacKey: KEY,
-    watch: token => watches.get(token) ?? null,
+  const hits = {
+    [PROBE]: s.probeHits ?? [{ protocol: 'http', timestamp: T0 + 2100 }],
+    [CONTROL]: s.controlHits ?? [],
   }
+  const oobCollector = hostOobCollectorFromBroker(
+    broker(hits, s.minted),
+    RUN,
+    () => log.orderedExchanges(),
+    () => T0 + 60_000,
+  )
+  return { log, exchangeIds: arms.map(a => a.exchangeId), oobCollector }
+}
+
+async function settle(s: Scenario = {}) {
+  const { log, exchangeIds, oobCollector } = fixture(s)
   return verifyNonAuthzFinding({
     oracle: 'ssrf',
     factLog: log,
-    exchangeIds: arms.map(a => a.exchangeId),
+    exchangeIds,
+    runId: RUN,
     ...(s.collector === false ? {} : { oobCollector }),
   })
 }
 
 const code = (v: Awaited<ReturnType<typeof settle>>) => (v.verified ? 'confirmed' : v.failureCode)
 
-describe('oob_custody Mode A/B trace adapter assembles host custody fail-closed', () => {
-  test('signed live probe + HTTP callback + silent inert twin confirms (never oob_malformed_input)', async () => {
+describe('oob_custody Mode A/B settles over the live host OOB collector (canary broker)', () => {
+  test('fetched live carrier + HTTP callback + silent inert twin confirms through the kernel', async () => {
     const v = await settle()
     assert.equal(v.verified, true, JSON.stringify(v))
-    if (v.verified) assert.deepEqual(v.exchangeIds, ['ex-control', 'ex-probe'])
+    if (v.verified) {
+      assert.equal(v.oracleId, 'oob_custody')
+      assert.deepEqual(v.exchangeIds, ['ex-control', 'ex-probe'])
+    }
   })
 
-  test('no collector callback for the probe token rejects (oob_no_hit)', async () => {
-    assert.equal(code(await settle({ probeHits: () => [] })), 'oob_no_hit')
+  test('no collector callback for the probe carrier rejects (oob_no_hit)', async () => {
+    assert.equal(code(await settle({ probeHits: [] })), 'oob_no_hit')
   })
 
   test('DNS-only prefetch callback rejects (oob_dns_only)', async () => {
     assert.equal(
-      code(await settle({ probeHits: t => [hit(t, T0 + 1400, { protocol: 'dns' })] })),
+      code(await settle({ probeHits: [{ protocol: 'dns', timestamp: T0 + 2100 }] })),
       'oob_dns_only',
     )
   })
 
-  test('token not minted under the host key rejects (kernel HMAC re-verification)', async () => {
-    const forged = mint('ex-probe', T0, 'attacker-chosen-key-zyxwvutsrqponmlkjihgfedcba')
-    const v = await settle({ probeToken: forged })
-    assert.equal(v.verified, false)
-    assert.equal(code(v), 'oob_bad_signature')
+  test('callback received before the probe was sent rejects (oob_out_of_window)', async () => {
+    const v = await settle({ probeHits: [{ protocol: 'http', timestamp: T0 + 1500 }] })
+    assert.equal(code(v), 'oob_out_of_window')
   })
 
   test('clean twin: inert control also fetched rejects (oob_inert_control_fetched)', async () => {
-    const v = await settle({ controlHits: t => [hit(t, T0 + 2400)] })
+    const v = await settle({ controlHits: [{ protocol: 'http', timestamp: T0 + 3100 }] })
     assert.equal(code(v), 'oob_inert_control_fetched')
   })
 
   test('no inert-carrier control twin cited rejects (oob_missing_inert_control)', async () => {
-    assert.equal(code(await settle({ controlUrl: null })), 'oob_missing_inert_control')
+    assert.equal(code(await settle({ controlValue: null })), 'oob_missing_inert_control')
   })
 
-  test('no host collector custody is a preflight rejection, not a malformed kernel input', async () => {
+  test('live carrier re-sent in another host exchange cannot attribute the callback (oob_no_hit)', async () => {
+    assert.equal(code(await settle({ earlierProbeSend: true })), 'oob_no_hit')
+  })
+
+  test('carrier the broker never minted for this run is not custody (kernel fail-closed)', async () => {
+    const foreign = 'kovo-canary-fedcba9876543210fedcba98'
+    for (const s of [
+      { probeValue: `${COLLECTOR}kovo-canary-ffffffffffffffffffffffff` },
+      { probeValue: `${COLLECTOR}${foreign}`, minted: { [foreign]: 'run-someone-else-0002' } },
+    ]) {
+      const v = await settle(s)
+      assert.equal(v.verified, false)
+      if (!v.verified) assert.equal(v.rejectedBy, 'kernel:oob_custody')
+    }
+  })
+
+  test('no host collector custody still settles fail-closed in the kernel (never a preflight bypass)', async () => {
     const v = await settle({ collector: false })
     assert.equal(v.verified, false)
     if (!v.verified) {
-      assert.equal(v.failureCode, 'oob_collector_custody_unavailable')
-      assert.equal(v.rejectedBy, 'verify_finding_custody')
+      assert.equal(v.rejectedBy, 'kernel:oob_custody')
       assert.match(v.nextHint, /ctx\.prove\.oob/)
     }
   })
 
-  test('cited exchanges carrying no signed token never reach the kernel', async () => {
-    const v = await settle({
-      probeUrl: () => `${COLLECTOR}plain-canary`,
-      controlUrl: () => 'plain',
-    })
-    assert.equal(code(v), 'oob_signed_token_not_carried')
+  test('host signing key is stable per broker and never reaches the kernel input as worker prose', () => {
+    const b = broker({})
+    const log = new HostFactLog()
+    const a = hostOobCollectorFromBroker(b, RUN, () => log.orderedExchanges())
+    const c = hostOobCollectorFromBroker(b, RUN, () => log.orderedExchanges())
+    assert.equal(a.hmacKey, c.hmacKey)
+    assert.ok(a.hmacKey.length >= 32)
+    assert.notEqual(hostOobCollectorFromBroker(broker({}), RUN, () => []).hmacKey, a.hmacKey)
+  })
+})
+
+describe('verify_finding plumbs live host OOB collector custody into Mode A/B', () => {
+  const noopTransport = async () => ({
+    exchangeId: 'noop',
+    status: 200,
+    headers: {},
+    bodyText: '{}',
   })
 
-  test('only bare (inert) carriers cited => no live carrier preflight rejection', async () => {
-    assert.equal(code(await settle({ probeUrl: t => t })), 'oob_live_carrier_missing')
+  test('deps.oobCollector reaches the kernel: confirmed with custody, kernel rejection without', async () => {
+    const { log, exchangeIds, oobCollector } = fixture()
+    const base = { factLog: log, personas: new Map(), transport: noopTransport, runId: RUN }
+    const withCustody = await executeVerifyFinding(
+      { oracle: 'ssrf', exchangeIds },
+      { ...base, oobCollector },
+    )
+    assert.equal(withCustody.verified, true, JSON.stringify(withCustody))
+    assert.equal(withCustody.mode, 'A')
+    const without = await executeVerifyFinding({ oracle: 'ssrf', exchangeIds }, base)
+    assert.equal(without.verified, false)
+    if (!without.verified) assert.equal(without.rejectedBy, 'kernel:oob_custody')
   })
 })
