@@ -19,6 +19,11 @@ import {
 } from '../../../nextjs-server-actions.ts'
 import { classifyPersonaPrivilege } from '../../../../persona-privilege.ts'
 import { phase0PostHarvestNextPages } from './origin-next-pages.ts'
+import {
+  noteBrowserExchangeRouteParams,
+  noteBrowserNextActionFrame,
+  noteBrowserNextChunk,
+} from './origin-browser-next-signals.ts'
 import { stratifiedCrawlPersonasFor, stratifiedPrimaryOwnerFor } from './origin-setup.ts'
 
 /** Share of the per-origin request cap reserved for the browser crawl on HTML origins with a browser. */
@@ -492,6 +497,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
                 if (ex.status < 400 && /html/i.test(ex.mediaType))
                   harvestedDocuments.add(ex.pathAndQuery)
                 phase0IngestCrawlExchange(run, oc, ex, reqPath)
+                noteBrowserExchangeRouteParams(oc, ex)
                 browserExchanges += 1
                 oc.originUsed += 1
                 run.requestsUsed += 1
@@ -547,6 +553,9 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
               visitPages,
               ledgerRows: () => operationLedgerForRun(runId).snapshot().rows,
               onCapturedFrame: (frame, ctx) => {
+                // A live `Next-Action` invocation names the action id even when no chunk carried it.
+                const observed = noteBrowserNextActionFrame(run, oc, frame)
+                if (observed) recordNextActionHints(run, oc, [observed])
                 if (!params.capturedWireVault) return
                 let path = '/'
                 try {
@@ -568,6 +577,7 @@ export async function phase0OriginCrawl(run: Phase0RunCtx, oc: Phase0OriginCtx):
                 })
               },
               onJsChunk: chunk => {
+                noteBrowserNextChunk(oc, chunk.url)
                 const hints = run.nextActionLedger.ingestChunkBody(
                   chunk.url,
                   chunk.body,

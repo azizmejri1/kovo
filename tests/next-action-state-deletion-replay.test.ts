@@ -27,6 +27,8 @@ import {
   type CompiledRequestTemplate,
 } from '../src/server/protocol/request-compiler.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
+import { resolveFactorySeed } from '../src/server/verify/compiler/trace-witness-factory-seed.ts'
+import type { TraceStep } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import {
   idRebindings,
   replayTraceWithHostCanaries,
@@ -415,4 +417,46 @@ test('clean 4.9.7 twins (200 serverError / silent no-delete) stay at 0 FP throug
     !silent.verdict.verified && silent.verdict.failureCode === 'victim_canary_not_deleted',
     'a successful no-op action is not a deletion proof (0 FP)',
   )
+})
+
+test('factory seed on a Next-Action terminal targets the body entity-ref argument, not a scope path segment', () => {
+  const origin = 'http://wire.local'
+  const log = new HostFactLog()
+  const step = (path: string, body: unknown, headers: Record<string, string>): TraceStep => {
+    const raw = json(body)
+    const fact = log.recordExchange({
+      exchangeId: `seed_${path}_${Object.keys(headers).length}`,
+      origin,
+      method: 'POST',
+      pathAndQuery: path,
+      status: 200,
+      requestHeaders: headers,
+      rawRequestBody: raw,
+      responseHeaders: { 'content-type': 'text/x-component' },
+      rawResponseBody: '0:{"a":"$@1"}\n1:{"success":true}\n',
+      actor: 'org_b_owner',
+    })
+    return {
+      fact,
+      persona: 'org_b_owner',
+      tpl: decodeTemplate({ origin, method: 'POST', path, headers, body: raw }),
+    }
+  }
+  const personas = makePersonas(origin)
+  const action = step('/environments/env_1/surveys', [{ surveyId: 'surv_1' }], {
+    ...SAME_ORIGIN_ACTION_HEADERS,
+  })
+  assert.equal(action.tpl.decoded.transport, 'next-action')
+  const seed = resolveFactorySeed(personas, action, [])
+  assert.equal(seed?.targetSlot, 'body.0.surveyId', JSON.stringify(seed))
+  assert.equal(seed?.targetValue, 'surv_1')
+  assert.equal(seed?.victimPersona, 'org_a_owner')
+  assert.equal(seed?.kindHints[0], 'survey', JSON.stringify(seed))
+
+  // REST keeps addressing the entity by its last path id (the body FK is a secondary slot).
+  const rest = step('/api/environments/env_1/surveys/surv_9', [{ surveyId: 'surv_9' }], {
+    'content-type': 'application/json',
+  })
+  assert.equal(rest.tpl.decoded.transport, 'rest')
+  assert.equal(resolveFactorySeed(personas, rest, [])?.targetSlot, 'path.4')
 })

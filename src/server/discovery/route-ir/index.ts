@@ -12,6 +12,7 @@
  *   5. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
  */
 import ts from 'typescript'
+import { stripNextAppRouterUrlLessSegments } from '../../core/url/next-app-route.ts'
 import { MAX_MOUNT_DEPTH, buildImportGraph, joinRoutePath, linkHttpMounts } from './import-graph.ts'
 import type { ImportGraph, ParsedSource } from './import-graph.ts'
 import { createPolyglotBackend, normalizePolyPath, polyglotLanguageOf } from './polyglot/backend.ts'
@@ -36,8 +37,8 @@ export type { RouteGuardIRRecord, RouteIRBudget, RouteIRResult, RouteIRSourceFil
 
 const PROVEN_CONFIDENCE = 0.9
 const INFERRED_CONFIDENCE = 0.6
-/** Page -> client component -> action module hops followed when binding server actions. */
-const MAX_ACTION_BIND_DEPTH = 3
+/** Page -> layout / client component wrappers -> action module hops followed when binding server actions. */
+const MAX_ACTION_BIND_DEPTH = 6
 const MAX_TRPC_NEST_DEPTH = 32
 const ABORT_CHECK_EVERY = 256
 /** Controller / view inheritance hops followed when collecting handler guards. */
@@ -183,19 +184,53 @@ function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink
     }
   }
   // Actions no page imports (client-component / aliased imports) are still reachable operations: emit them `inferred` on
-  // the root route instead of silently dropping them; the count stays as structured binding telemetry.
+  // their colocated `app/` route (nearest page directory at or above the action module, else the module's own
+  // directory template), else on the root route; root-route bindings stay counted as binding telemetry.
+  const pageRouteByDir = new Map<string, string>()
+  for (const f of facts) if (f.pageRoute !== null) pageRouteByDir.set(f.file.slice(0, f.file.lastIndexOf('/')), f.pageRoute)
   let unbound = 0
   for (const f of facts) {
+    const colocated = colocatedAppRoute(f.file, pageRouteByDir)
     for (const a of f.exportedActions) {
       if (bound.has(`${f.file}#${a.name}`)) continue
-      unbound++
+      if (colocated === null || colocated === '/') unbound++
       sink.add({
-        protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: '/', file: f.file, line: a.line,
+        protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: colocated ?? '/', file: f.file, line: a.line,
         guardChain: a.guardChain ?? [], slots: a.slots, proven: false, action: a.name,
       })
     }
   }
   return unbound
+}
+
+/** Next.js App Router folder segment -> route segment (`[id]` -> `:id`, `[...p]` -> `:p*`); `null` for an unroutable folder. */
+function appFolderSegment(seg: string): string | null {
+  if (seg.startsWith('_') || seg.startsWith('(.') || seg.startsWith('[[')) return null
+  if (seg.startsWith('[...') && seg.endsWith(']')) return `:${seg.slice(4, -1)}*`
+  if (seg.startsWith('[') && seg.endsWith(']')) return `:${seg.slice(1, -1)}`
+  return seg
+}
+
+/**
+ * Route of an unbound `'use server'` module under `app/`: the nearest directory at or above it that hosts a page (its
+ * page route), else the module's own directory template (route groups / parallel slots stripped); `null` outside `app/`
+ * or when a folder on the way is private / intercepting / optional catch-all.
+ */
+function colocatedAppRoute(file: string, pageRouteByDir: ReadonlyMap<string, string>): string | null {
+  const segs = file.split('/')
+  const appAt = segs.lastIndexOf('app', segs.length - 2)
+  if (appAt < 0 || segs.includes('pages')) return null
+  for (let end = segs.length - 1; end > appAt; end--) {
+    const page = pageRouteByDir.get(segs.slice(0, end).join('/'))
+    if (page !== undefined) return page
+  }
+  const route: string[] = []
+  for (const seg of stripNextAppRouterUrlLessSegments(segs.slice(appAt + 1, -1))) {
+    const mapped = appFolderSegment(seg)
+    if (mapped === null) return null
+    route.push(mapped)
+  }
+  return joinRoutePath('', route.join('/'))
 }
 
 interface PolyFile { readonly file: string; readonly language: PolyglotLanguage; readonly facts: PolyFileFacts }

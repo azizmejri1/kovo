@@ -140,7 +140,13 @@ function resolveSeed(
       l.location !== 'header' &&
       isEntityRefSlotValue(l),
   )
-  const target = targets.filter(l => l.location === 'path').at(-1) ?? targets[0]
+  // REST addresses the entity by its last path id; non-REST envelopes (Next-Action positional args, JSON-RPC, GraphQL)
+  // POST to a page / endpoint route whose path ids are scope, so the body entity-ref arg is the target (entity-slot rank).
+  const bodyFirst = terminal.tpl.decoded.transport !== 'rest'
+  const target =
+    (bodyFirst ? targets.find(l => l.location === 'body') : undefined) ??
+    targets.filter(l => l.location === 'path').at(-1) ??
+    targets[0]
   const targetValue = target ? scalar(target) : null
   if (!target || targetValue === null) return 'no_target_slot'
   const stem =
