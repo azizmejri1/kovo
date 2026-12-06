@@ -477,10 +477,10 @@ function responseScopeHasShare(scope: readonly unknown[], res: Nouns): boolean {
 
 /**
  * C26 (R3-05): within-team audience enum values (Documenso `visibility: "EVERYONE"` = everyone in the OWNER's team, plus
- * strictly narrower role tiers). Never the public internet, never another tenant.
+ * narrower role tiers). Never public, never `org`/`workspace` (may span tenants) or `members` (may be all users).
  */
 const TEAM_AUDIENCE_VALUES: Readonly<Record<string, 1>> = Object.freeze({
-  everyone: 1, team: 1, teammembers: 1, org: 1, organization: 1, workspace: 1, members: 1, allmembers: 1, managerandabove: 1, admin: 1,
+  everyone: 1, team: 1, teammembers: 1, managerandabove: 1, admin: 1,
 })
 const TEAM_AUDIENCE_KEYS: Readonly<Record<string, 1>> = Object.freeze({ visibility: 1, visibilitylevel: 1, audience: 1 })
 const GLOBAL_PUBLIC_TOKENS: ReadonlySet<string> = new Set([

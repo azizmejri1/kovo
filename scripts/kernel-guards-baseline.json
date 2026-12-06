@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 85,
-    "totalBytes": 2635495,
+    "totalBytes": 2635461,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -323,7 +323,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-visibility.ts": {
-      "bytes": 33465,
+      "bytes": 33431,
       "longLines": 0,
       "maxLineLength": 148,
       "is2xxCopies": 0,

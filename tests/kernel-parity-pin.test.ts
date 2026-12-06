@@ -372,6 +372,7 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'fp-visibility-ui-hidden-routed-noun-bypass': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'c26-fp-team-visibility-same-tenant-or-anon-ok': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'c26-fp-public-visibility-cross-tenant': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'c26-fp-org-audience-broader-than-tenant': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
@@ -999,7 +1000,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-tenancy-canary-public-route-fp v10-tenancy-canary-opus-bypass-bh4-05-double-slash-anon-alias-fp`,
   'tenancy_canary/victim_anchor_public_or_shared': `
     fp-visibility-hidden-resource-public fp-visibility-ui-hidden-bypass fp-visibility-ui-hidden-routed-noun-bypass
-    c26-fp-team-visibility-same-tenant-or-anon-ok c26-fp-public-visibility-cross-tenant
+    c26-fp-team-visibility-same-tenant-or-anon-ok c26-fp-public-visibility-cross-tenant c26-fp-org-audience-broader-than-tenant
     v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp v10-tenancy-canary-opus-bypass-r3-negated-private-visible-to-authenticated-fp
     v10-tenancy-canary-opus-bypass-r4-create-discoverable-fp v10-tenancy-canary-opus-bypass-r4-create-hidden-false-fp
     v10-tenancy-canary-opus-bypass-r4-create-published-fp v10-tenancy-canary-opus-bypass-r4-create-visible-fp

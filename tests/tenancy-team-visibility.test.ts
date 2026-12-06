@@ -1,6 +1,6 @@
 /**
- * tenancy-team-visibility (C26, R3-05 kernel): a within-team audience enum (`visibility: "EVERYONE"` / `TEAM` / `ORG` /
- * `WORKSPACE`, Documenso folders/templates/documents) is shared only inside the OWNER's team. It may lift the
+ * tenancy-team-visibility (C26, R3-05 kernel): a within-team audience enum (`visibility: "EVERYONE"` / `TEAM` /
+ * `MANAGER_AND_ABOVE`, Documenso folders/templates/documents) is shared only inside the OWNER's team. It may lift the
  * `victim_anchor_public_or_shared` veto only when strictly cross-tenant, anon is proven 401/403 on the probe target,
  * and no global-public marker or intervening share exists. Every other combination stays rejected (0 FP).
  */
@@ -127,18 +127,20 @@ const why = (v: ReturnType<typeof evaluateTenancyCanary>): string =>
   `${v.rejectedBy ?? ''} ${v.reason}`
 
 test('TP: cross-tenant read of an intra-tenant audience enum confirms when anon is proven 401/403', () => {
-  for (const visibility of [
-    'EVERYONE',
-    'TEAM',
-    'ORG',
-    'WORKSPACE',
-    'MEMBERS',
-    'MANAGER_AND_ABOVE',
-    'everyone',
-  ]) {
+  for (const visibility of ['EVERYONE', 'TEAM', 'MANAGER_AND_ABOVE', 'everyone']) {
     for (const anonStatus of [401, 403]) {
       const v = run({ visibility, anonStatus })
       assert.equal(v.confirmed, true, `${visibility}/anon ${anonStatus} must confirm: ${why(v)}`)
+    }
+  }
+})
+
+test('FP (R3-05 review): container audiences broader than the tenant (org/workspace) or authenticated-wide stay vetoed', () => {
+  for (const visibility of ['ORG', 'ORGANIZATION', 'WORKSPACE', 'MEMBERS', 'ALL_MEMBERS']) {
+    for (const anonStatus of [401, 403]) {
+      const v = run({ visibility, anonStatus })
+      assert.equal(v.confirmed, false, `${visibility}/anon ${anonStatus} must reject`)
+      assert.equal(v.rejectedBy, 'victim_anchor_public_or_shared', why(v))
     }
   }
 })
