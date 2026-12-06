@@ -7,14 +7,20 @@
  * e.g. Next-Action positional `[{ surveyId }]` args) is rebound to the minted entity. The untouched kernel decides.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
-import type { HostFactLog } from '../../host-fact-log.ts'
+import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
+import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
-import { isEntityRefSlotValue } from './trace-witness-modes.ts'
+import {
+  extractFlightAwareJsonLeaves,
+  isEntityRefSlotValue,
+  type TenantEntityRef,
+} from './trace-witness-modes.ts'
 import type { TraceStep, WitnessReplayFailure } from './trace-witness-plan.ts'
 import { recordRoundExchange } from './trace-witness-round-recorder.ts'
+import { isOkSetupWrite, isSelfProfilePath } from './trace-witness-seed-slots.ts'
 
 /** Setup-arm request/response as the factory sends it (structural `WorldSetupRequest` / `WorldSetupResponse`). */
 export interface FactorySetupRequest {
@@ -89,6 +95,21 @@ const idStem = (key: string): string => {
   const stem = key.replace(ID_SUFFIX_RE, '')
   return stem !== key ? stem : ''
 }
+/** Scope-container FK stems (`organizationId`, `projectId`, ...): deprioritized beneath leaf entity ids in body args. */
+const CONTAINER_ID_STEMS: ReadonlySet<string> = new Set([
+  'org',
+  'organization',
+  'organisation',
+  'workspace',
+  'account',
+  'project',
+  'environment',
+  'team',
+])
+const isContainerIdKey = (key: string): boolean => {
+  const stem = idStem(key).toLowerCase()
+  return stem !== '' && CONTAINER_ID_STEMS.has(stem)
+}
 
 /**
  * Entity-kind stem of a path-parameter id target: the template param name (`{surveyId}`), else any other slot in the
@@ -119,11 +140,43 @@ export const carriesSecondaryFkSlot = (terminal: TraceStep): boolean =>
       isEntityRefSlotValue(l),
   )
 
+/**
+ * Rank non-REST body entity-ref leaves (`[{ organizationId, projectId, surveyId }]`):
+ *   1. non-attacker-owned values ahead of values in `attackerOwnedValues`,
+ *   2. values echoed in a URL path segment of `terminal` (deeper segment first),
+ *   3. non-container entity keys ahead of scope-container keys (`organizationId`, `projectId`, `environmentId`, ...),
+ *   4. original argument order.
+ */
+function pickBodyTarget(
+  bodyTargets: readonly SlotNode[],
+  pathSegs: readonly string[],
+  attackerOwnedValues?: ReadonlySet<string>,
+): SlotNode | undefined {
+  if (bodyTargets.length <= 1) return bodyTargets[0]
+  return bodyTargets
+    .map((leaf, idx) => {
+      const val = scalar(leaf) ?? ''
+      const attackerOwned = attackerOwnedValues?.has(val) ? 1 : 0
+      const pathIdx = val ? pathSegs.lastIndexOf(val) : -1
+      const container = isContainerIdKey(leafKey(leaf.path)) ? 1 : 0
+      return { leaf, idx, attackerOwned, pathIdx, container }
+    })
+    .sort(
+      (a, b) =>
+        a.attackerOwned - b.attackerOwned ||
+        (b.pathIdx >= 0 ? 1 : 0) - (a.pathIdx >= 0 ? 1 : 0) ||
+        b.pathIdx - a.pathIdx ||
+        a.container - b.container ||
+        a.idx - b.idx,
+    )[0]?.leaf
+}
+
 type SeedMiss = 'no_victim_persona' | 'no_target_slot'
 function resolveSeed(
   personas: ReadonlyMap<string, ResolvedPersona>,
   terminal: TraceStep,
   hops: readonly TraceStep[],
+  attackerOwnedValues?: ReadonlySet<string>,
 ): FactorySeedPlan | SeedMiss {
   const attT = norm(personas.get(terminal.persona)?.tenantRef)
   const busy = new Set([terminal.persona, ...hops.map(h => h.persona)])
@@ -140,13 +193,18 @@ function resolveSeed(
       l.location !== 'header' &&
       isEntityRefSlotValue(l),
   )
+  const segs = (terminal.fact.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
   // REST addresses the entity by its last path id; non-REST envelopes (Next-Action positional args, JSON-RPC, GraphQL)
   // POST to a page / endpoint route whose path ids are scope, so the body entity-ref arg is the target (entity-slot rank).
   const bodyFirst = terminal.tpl.decoded.transport !== 'rest'
-  const target =
-    (bodyFirst ? targets.find(l => l.location === 'body') : undefined) ??
-    targets.filter(l => l.location === 'path').at(-1) ??
-    targets[0]
+  const bodyTarget = bodyFirst
+    ? pickBodyTarget(
+        targets.filter(l => l.location === 'body'),
+        segs,
+        attackerOwnedValues,
+      )
+    : undefined
+  const target = bodyTarget ?? targets.filter(l => l.location === 'path').at(-1) ?? targets[0]
   const targetValue = target ? scalar(target) : null
   if (!target || targetValue === null) return 'no_target_slot'
   const stem =
@@ -154,10 +212,60 @@ function resolveSeed(
       ? pathTargetStem(terminal, target, targetValue)
       : leafKey(target.path).replace(ID_SUFFIX_RE, '')
   const opName = terminal.tpl.decoded.opId.split(':').at(-1) ?? ''
-  const segs = (terminal.fact.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
   const hints = [stem, ...opName.split(/[.,/:]/), ...segs.filter(s => s !== targetValue).reverse()]
   const kindHints = [...new Set(hints.map(h => h.trim()).filter(h => h.length >= 2))]
   return { victimPersona, kindHints, targetValue, targetSlot: target.path }
+}
+
+/** Values structurally owned by the attacker tenant (tenantRef, ledger, tenant headers, self reads, own creates). */
+export function attackerOwnedValuesOf(args: {
+  readonly sourceLog: HostFactLog
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly terminal: TraceStep
+  readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+  readonly tenantEntities?: readonly TenantEntityRef[]
+  readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
+}): Set<string> {
+  const owned = new Set<string>()
+  const attT = norm(args.personas.get(args.terminal.persona)?.tenantRef)
+  if (!attT) return owned
+  const pinned = new Set<string>()
+  const rawTenant = args.personas.get(args.terminal.persona)?.tenantRef?.trim()
+  if (rawTenant) {
+    owned.add(rawTenant)
+    pinned.add(rawTenant)
+  }
+  for (const e of args.tenantEntities ?? []) {
+    if (norm(e.tenant) === attT && e.resourceId.trim()) {
+      owned.add(e.resourceId.trim())
+      pinned.add(e.resourceId.trim())
+    }
+  }
+  for (const v of args.tenantHeadersByTenant.get(attT)?.values() ?? []) {
+    owned.add(v)
+    pinned.add(v)
+  }
+  const victimVals = new Set<string>()
+  for (const f of args.sourceLog.orderedExchanges()) {
+    if (f.seq >= args.terminal.fact.seq || !f.actor || !args.personas.has(f.actor)) continue
+    if (f.status === null || f.status < 200 || f.status >= 300) continue
+    const t = norm(args.personas.get(f.actor)?.tenantRef)
+    if (!t) continue
+    const leaves = extractFlightAwareJsonLeaves(f.rawResponseBody, f.responseHeaders).leaves
+    if (t !== attT) {
+      for (const v of leaves.values()) victimVals.add(v)
+      continue
+    }
+    const step: TraceStep = { fact: f, persona: f.actor, tpl: args.templateOf(f) }
+    if (isSelfProfilePath(step.tpl.decoded.key.pathTemplate)) {
+      for (const v of leaves.values()) owned.add(v)
+    } else if (!step.tpl.decoded.isReadOperation && isOkSetupWrite(step)) {
+      const sent = `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
+      for (const v of leaves.values()) if (!sent.includes(v)) owned.add(v)
+    }
+  }
+  for (const v of victimVals) if (!pinned.has(v)) owned.delete(v)
+  return owned
 }
 
 /** Resolve the victim persona, target id slot, and recipe kind hints for factory auto-seeding (pure). */
@@ -165,8 +273,9 @@ export function resolveFactorySeed(
   personas: ReadonlyMap<string, ResolvedPersona>,
   terminal: TraceStep,
   hops: readonly TraceStep[],
+  attackerOwnedValues?: ReadonlySet<string>,
 ): FactorySeedPlan | null {
-  const out = resolveSeed(personas, terminal, hops)
+  const out = resolveSeed(personas, terminal, hops, attackerOwnedValues)
   return typeof out === 'string' ? null : out
 }
 

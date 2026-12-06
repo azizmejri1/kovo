@@ -18,10 +18,12 @@
  * shows the client authored it: its first sighting is a request, never a server response (a minted ref stays `id_ref`).
  */
 import type { HostFactLog } from '../../host-fact-log.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { TENANCY_CANARY_RE } from '../inline/choreograph-primitives.ts'
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
+import { extractFlightAwareJsonLeaves } from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
 
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
@@ -53,11 +55,48 @@ const STRUCTURED_FORMATS: ReadonlySet<string> = new Set([
   'trpc-batch',
 ])
 /**
- * Closed-set field keys (`status`, `type`, `kind`, ...): a lower-case token under one of them is an enum literal the
- * additive echoed tier never seeds (overwriting it turns the replayed create into a 4xx).
+ * Closed-set field keys (`status`, `type`, `kind`, ...): a single-token value under one of them (including camelCase
+ * enum literals such as `inProgress` or `openText`) is an enum literal that never seeds (overwriting it turns the
+ * replayed create into a 4xx).
  */
-const CLOSED_SET_KEY_RE =
-  /^(?:type|status|kind|mode|role|state|format|lang|language|currency|visibility|scope|provider|plan|tier|method|action|event|category|level|priority|frequency|interval|unit|direction|order|sort|theme|color|icon|channel|trigger|region)$/i
+const CLOSED_SET_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'status',
+  'kind',
+  'mode',
+  'role',
+  'state',
+  'format',
+  'locale',
+  'lang',
+  'language',
+  'currency',
+  'visibility',
+  'scope',
+  'provider',
+  'plan',
+  'tier',
+  'method',
+  'action',
+  'event',
+  'category',
+  'level',
+  'priority',
+  'frequency',
+  'interval',
+  'unit',
+  'direction',
+  'order',
+  'sort',
+  'theme',
+  'color',
+  'icon',
+  'channel',
+  'trigger',
+  'region',
+])
+
+const isClosedSetKey = (key: string): boolean => CLOSED_SET_KEYS.has(key.toLowerCase())
 
 export const isPatchableLeaf = (leaf: SlotNode): boolean =>
   leaf.mutable &&
@@ -80,6 +119,17 @@ export const slotKey = (slotPath: string): string =>
     .split(/[./[\]]+/)
     .filter(Boolean)
     .at(-1) ?? slotPath
+
+/** Entity-ref leaf: an id-keyed field (`surveyId`, `organizationId`, ...), an id-shaped value, or a closed-set enum. */
+function isEntityRefLeaf(leaf: SlotNode): boolean {
+  if (baselineIdKeyKind(slotKey(leaf.path)) !== null) return true
+  const text = String(leaf.value).trim()
+  return isEnumShaped(text) || (isValidBaselineId(text) && /\d/.test(text))
+}
+
+/** True when `tpl` carries at least one writable non-entity-ref string body slot. */
+export const hasFreeTextBodySlot = (tpl: CompiledRequestTemplate): boolean =>
+  stringBodyLeaves(tpl).some(leaf => !isEntityRefLeaf(leaf))
 
 /**
  * Closed-set literal: an ALL-CAPS token (`OIDC`, `READ_WRITE`) or a short lower-case token of fewer than
@@ -212,8 +262,9 @@ export function seedSlotsOf(
   const free = (ls: readonly SlotNode[]) => ls.filter(l => !isClosedSetLeaf(l))
   const lowerEnum = (ls: readonly SlotNode[]) =>
     ls.filter(l => isClosedSetLeaf(l) && !UPPER_TOKEN_RE.test(String(l.value)))
-  // An echo alone never seeds a closed-set key (`status: "inProgress"`, `type: "link"`): only a terminal leak binds it.
-  const openKeys = (ls: readonly SlotNode[]) => ls.filter(l => !CLOSED_SET_KEY_RE.test(slotKey(l.path)))
+  // Single-token values under closed-set keys (`status: "inProgress"`, `type: "link"`) are enum literals and never seed.
+  const openKeys = (ls: readonly SlotNode[]) =>
+    ls.filter(l => !isClosedSetKey(slotKey(l.path)) || /\s/.test(String(l.value).trim()))
   const seedable = (s: TraceStep) =>
     stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)) && isSeedableLeaf(l))
   for (const s of setup) {
@@ -221,15 +272,15 @@ export function seedSlotsOf(
     const leaked = leaves.filter(l => terminalResp.includes(String(l.value)))
     const echoed = leaves.filter(l => (s.fact.rawResponseBody ?? '').includes(String(l.value)))
     const pick =
-      bestSlot(free(leaked)) ??
+      bestSlot(openKeys(free(leaked))) ??
       bestSlot(openKeys(free(echoed))) ??
-      bestSlot(lowerEnum(leaked)) ??
+      bestSlot(openKeys(lowerEnum(leaked))) ??
       bestSlot(openKeys(lowerEnum(echoed)))
     if (pick) out.set(s, [pick.path])
   }
   if (out.size > 0) return out
   for (const s of [...setup].reverse()) {
-    const pick = bestSlot(free(seedable(s)))
+    const pick = bestSlot(openKeys(free(seedable(s))))
     if (pick) return new Map([[s, [pick.path]]])
   }
   if (!log) return out
@@ -269,4 +320,277 @@ export function seedSlotMissingDetail(
     `no seedable victim setup slot: ${parts.join('; ')}` +
     '; fix: the victim create needs a free-text String field (name/title/description) the attacker request does not reuse'
   )
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Step response / readback family classifiers shared by witness planning, factory seeding, and replay mode selection
+// ---------------------------------------------------------------------------------------------------------------
+
+const SELF_PROFILE_SEGMENTS: ReadonlySet<string> = new Set([
+  'me',
+  'session',
+  'sessions',
+  'auth',
+  'profile',
+  'account',
+])
+export const isSelfProfilePath = (pathTemplate: string): boolean =>
+  pathTemplate
+    .toLowerCase()
+    .split('/')
+    .some(seg => SELF_PROFILE_SEGMENTS.has(seg))
+
+function headerContentType(headers: Readonly<Record<string, string>>): string {
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.trim().toLowerCase() === 'content-type') return v.toLowerCase()
+  }
+  return ''
+}
+
+const isOkStatus = (s: TraceStep): boolean =>
+  s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
+
+/** True when a victim setup write returned a semantically `ok` 2xx response (drops 4xx/5xx and Flight errors). */
+export function isOkSetupWrite(s: TraceStep): boolean {
+  if (!isOkStatus(s)) return false
+  const { status, responseHeaders: headers, rawResponseBody: body } = s.fact
+  if (
+    decodeProtocolResponse(s.tpl.decoded, {
+      status: status!,
+      headers,
+      ...(body !== null ? { body } : {}),
+    }).outcome === 'ok'
+  )
+    return true
+  return (
+    s.tpl.decoded.transport === 'next-action' &&
+    headerContentType(headers).includes('application/json') &&
+    decodeProtocolResponse(
+      { ...s.tpl.decoded, transport: 'rest' },
+      { status: status!, headers, ...(body !== null ? { body } : {}) },
+    ).outcome === 'ok'
+  )
+}
+
+/** 2xx JSON or Flight (`text/x-component`) read response (never `text/html`). */
+export function isStructuredOkRead(s: TraceStep): boolean {
+  if (!isOkStatus(s)) return false
+  const ct = headerContentType(s.fact.responseHeaders)
+  if (ct.includes('text/html') || ct.includes('application/xhtml')) return false
+  if (ct.includes('application/json') || ct.includes('+json') || ct.includes('text/x-component'))
+    return true
+  const raw = (s.fact.rawResponseBody ?? '').trim()
+  if (!raw || (raw[0] !== '{' && raw[0] !== '[')) return false
+  try {
+    JSON.parse(raw)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Victim 2xx Server Action returning Flight data with no free-text body slots (read-shaped Flight readback). */
+function isVictimFlightReadback(
+  s: TraceStep,
+  victimPersona: string,
+  terminal: TraceStep,
+  setup: readonly TraceStep[],
+): boolean {
+  if (s.persona !== victimPersona || s === terminal || setup.includes(s)) return false
+  if (s.tpl.decoded.transport !== 'next-action' || hasFreeTextBodySlot(s.tpl)) return false
+  if (!isOkStatus(s) || !headerContentType(s.fact.responseHeaders).includes('text/x-component'))
+    return false
+  const { status, responseHeaders: headers, rawResponseBody: body } = s.fact
+  if (
+    decodeProtocolResponse(s.tpl.decoded, {
+      status: status!,
+      headers,
+      ...(body !== null ? { body } : {}),
+    }).outcome !== 'ok'
+  )
+    return false
+  return extractFlightAwareJsonLeaves(body, headers).leaves.size > 0
+}
+
+/** Drop ID-only victim Server Action steps (e.g. Flight reads) when another seedable victim write exists. */
+export function pruneIdOnlyActionSetup(
+  setup: readonly TraceStep[],
+  carried: string,
+  terminalResp: string,
+  log?: HostFactLog,
+): TraceStep[] {
+  if (setup.length <= 1) return [...setup]
+  const hasSeed = (s: TraceStep) => seedSlotsOf([s], carried, terminalResp, log).size > 0
+  const pruned = setup.filter(s => s.tpl.decoded.transport !== 'next-action' || hasSeed(s))
+  return pruned.length > 0 && pruned.some(hasSeed) ? pruned : [...setup]
+}
+
+/** Seed entries whose recorded value is leaked in a read-shaped Server Action terminal's own Flight response. */
+export function nextActionReadEchoedSeeds(
+  terminal: TraceStep,
+  allSeeds: ReadonlyMap<TraceStep, readonly string[]>,
+): Map<TraceStep, readonly string[]> {
+  if (terminal.tpl.decoded.transport !== 'next-action' || hasFreeTextBodySlot(terminal.tpl))
+    return new Map()
+  const carried = carriedRequestText([terminal])
+  const respVals = [
+    ...extractFlightAwareJsonLeaves(
+      terminal.fact.rawResponseBody,
+      terminal.fact.responseHeaders,
+    ).leaves.values(),
+  ]
+  if (respVals.length === 0) return new Map()
+  return new Map(
+    [...allSeeds].filter(([s, paths]) =>
+      paths.some(p => {
+        const v = s.tpl.tree.leaves.find(l => l.path === p)?.value
+        return (
+          typeof v === 'string' &&
+          v.length > 0 &&
+          !carried.includes(v) &&
+          respVals.some(rv => rv.includes(v))
+        )
+      }),
+    ),
+  )
+}
+
+const identWords = (ident: string): string[] =>
+  ident
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+
+const gqlStem = (field: string): string => {
+  const w = identWords(field)
+  return (w.length > 1 ? w.slice(1) : w).join('')
+}
+const opParts = (tpl: CompiledRequestTemplate) => {
+  const [, kind = '', names = ''] = tpl.decoded.opId.split(':')
+  return { kind, names: names.split(',').filter(Boolean) }
+}
+const mountOf = (p: string): string => p.slice(0, p.lastIndexOf('/'))
+
+/** Same-resource read family of a multiplexed write (tRPC router, GraphQL stem, Next-Action page/API/Flight). */
+function sameFamilyRead(
+  terminal: TraceStep,
+  s: TraceStep,
+  allowSelf?: (step: TraceStep) => boolean,
+): boolean {
+  const t = terminal.tpl.decoded
+  const r = s.tpl.decoded
+  if (t.key.origin !== r.key.origin) return false
+  if (t.transport === 'trpc') {
+    if (r.transport !== 'trpc' || r.isBatch || t.isBatch) return false
+    if (mountOf(r.key.pathTemplate) !== mountOf(t.key.pathTemplate)) return false
+    const router = (opParts(terminal.tpl).kind || '').split('.')[0]
+    return Boolean(router) && (opParts(s.tpl).kind || '').split('.')[0] === router
+  }
+  if (t.transport === 'graphql') {
+    if (r.transport !== 'graphql' || r.key.pathTemplate !== t.key.pathTemplate) return false
+    const stems = opParts(terminal.tpl).names.map(gqlStem).filter(Boolean)
+    const read = opParts(s.tpl)
+    return (
+      read.kind === 'query' && read.names.some(n => stems.some(st => n.toLowerCase().includes(st)))
+    )
+  }
+  if (t.transport === 'next-action') {
+    if (r.transport !== 'rest' || !r.isReadOperation || !isStructuredOkRead(s)) return false
+    if (isSelfProfilePath(r.key.pathTemplate) && !allowSelf?.(s)) return false
+    if (r.key.pathTemplate === t.key.pathTemplate || r.key.pathTemplate.startsWith('/api/'))
+      return true
+    return headerContentType(s.fact.responseHeaders).includes('text/x-component')
+  }
+  return false
+}
+
+function fieldOverlap(terminal: TraceStep, s: TraceStep): number {
+  const sent = new Set(stringBodyLeaves(terminal.tpl).map(l => slotKey(l.path)))
+  const seen = new Set(
+    [
+      ...extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.keys(),
+    ].map(slotKey),
+  )
+  return [...sent].filter(k => seen.has(k)).length
+}
+
+/** Highest-overlap same-family readback candidate in `pool`. */
+export function bestFamilyRead(
+  terminal: TraceStep,
+  pool: readonly TraceStep[],
+  allowSelf?: (step: TraceStep) => boolean,
+): TraceStep | null {
+  let best: TraceStep | null = null
+  let bestScore = -1
+  for (const s of pool) {
+    if (!isOkStatus(s) || !sameFamilyRead(terminal, s, allowSelf)) continue
+    const score = fieldOverlap(terminal, s)
+    if (score >= bestScore) [best, bestScore] = [s, score]
+  }
+  return best
+}
+
+/** Pick the best structured (JSON/Flight, non-HTML) or victim Flight Server Action readback echoing a victim seed. */
+export function pickEchoingReadback(args: {
+  readonly citedReads: readonly TraceStep[]
+  readonly loggedReads: readonly TraceStep[]
+  readonly allSteps: readonly TraceStep[]
+  readonly victimPersona: string
+  readonly terminal: TraceStep
+  readonly setup: readonly TraceStep[]
+  readonly binds: (s: TraceStep) => boolean
+  readonly echoes: (s: TraceStep) => boolean
+}): TraceStep | null {
+  const citedStructured = args.citedReads.filter(isStructuredOkRead)
+  const loggedStructured = args.loggedReads.filter(isStructuredOkRead)
+  const structured = [...citedStructured, ...loggedStructured]
+  const restHit =
+    structured.find(s => args.binds(s) && args.echoes(s)) ??
+    [...citedStructured]
+      .reverse()
+      .find(s => !isSelfProfilePath(s.tpl.decoded.key.pathTemplate) && args.echoes(s)) ??
+    [...loggedStructured]
+      .reverse()
+      .find(s => !isSelfProfilePath(s.tpl.decoded.key.pathTemplate) && args.echoes(s))
+  if (restHit) return restHit
+  const flightPool = args.allSteps.filter(
+    s => isVictimFlightReadback(s, args.victimPersona, args.terminal, args.setup) && args.echoes(s),
+  )
+  return flightPool.find(args.binds) ?? flightPool.at(-1) ?? null
+}
+
+/**
+ * Narrow `allSeeds` to the setup step(s) echoed by `readback` (or a read-shaped Server Action terminal's Flight
+ * response), and re-anchor `anchor` onto the echoed setup step so `arms.victim_setup` always carries `victimCanary`.
+ */
+export function selectEchoedSeedsAndAnchor(
+  terminal: TraceStep,
+  readback: TraceStep | null,
+  allSeeds: ReadonlyMap<TraceStep, readonly string[]>,
+  bound: TraceStep | undefined,
+  initialAnchor: TraceStep,
+): { readonly seedSlots: Map<TraceStep, readonly string[]>; readonly anchor: TraceStep } {
+  const echo = (s: TraceStep, path: string): boolean => {
+    const v = s.tpl.tree.leaves.find(l => l.path === path)?.value
+    return (
+      typeof v === 'string' && v.length > 0 && (readback?.fact.rawResponseBody ?? '').includes(v)
+    )
+  }
+  const actionReadSeeds = nextActionReadEchoedSeeds(terminal, allSeeds)
+  const echoedSeeds =
+    actionReadSeeds.size > 0
+      ? actionReadSeeds
+      : new Map([...allSeeds].filter(([s, paths]) => paths.some(p => echo(s, p))))
+  const anchor =
+    echoedSeeds.size > 0 && !echoedSeeds.has(initialAnchor)
+      ? [...echoedSeeds.keys()].at(-1)!
+      : initialAnchor
+  const seedSlots =
+    echoedSeeds.size > 0
+      ? echoedSeeds
+      : anchor === bound
+        ? new Map([[anchor, allSeeds.get(anchor)!]])
+        : new Map(allSeeds)
+  return { seedSlots, anchor }
 }
