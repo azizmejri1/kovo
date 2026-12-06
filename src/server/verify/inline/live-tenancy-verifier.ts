@@ -14,10 +14,7 @@ import {
   type IntraTenantRbacVerdict, type RoleDefiningEffectKind, type TenancyCanaryExchange, type TenancyCanaryInput, type TenancyCanaryMode,
 } from '../../kernel/index.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
-import {
-  decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta, extractSelectorValues, type DecodedRequest,
-  type ProtocolRequestInput,
-} from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta, extractSelectorValues, type DecodedRequest, type ProtocolRequestInput } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
@@ -104,8 +101,9 @@ export const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, strin
   role_change: 'role', billing_change: 'plan', sso_config_change: 'sso_config',
 })
 export interface PolicyRolePremiseInput {
-  readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise'; readonly resource: string; readonly operationHint: string
-  readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number; readonly evidenceSummary: string
+  readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise' | 'schema_role_annotation'; readonly resource: string
+  readonly operationHint: string; readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number
+  readonly evidenceSummary: string
 }
 const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 const isNamedTenant = (t: string | null | undefined): t is string => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
@@ -159,26 +157,29 @@ function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
 }
 /** Convert policy-model premises into kernel-valid `IntraTenantRolePremise` entries. C4-P1: only an explicit privileged role literally in the
  * target handler's own guard evidence binds a `scope: 'target'` guard; sibling evidence yields the target's own role-defining mutation and (C21)
- * a `scope: 'sibling'` lattice guard whose host-attested subjects are bound per probe (`bindSiblingSubjects`). Roles never default. */
+ * a `scope: 'sibling'` lattice guard whose host-attested subjects are bound per probe (`bindSiblingSubjects`). Roles never default. Target guards
+ * and schema annotations (SDL / OpenAPI) name the operation itself, so they bind reads too; sibling inference (speculative on a read) never. */
 export function buildHostRolePremisesFromPolicy(rolePremises: readonly PolicyRolePremiseInput[]): IntraTenantRolePremise[] {
   const out: IntraTenantRolePremise[] = []
   for (const rp of rolePremises) {
     const requiredRole = norm(rp.requiredRoles[0])
     if (!PRIVILEGED_GUARD_ROLES.has(requiredRole)) continue
-    const operationKey = canonicalizePremiseOpKey(rp.operationHint)
-    if (rp.kind === 'whitebox_guard_premise') {
-      const guardPattern = rp.evidenceSummary
-      if (guardPattern.toLowerCase().split(TOKEN_BOUNDARY_RE).includes(requiredRole)) out.push({ kind: 'whitebox_guard', hostVerified: true, operationKey, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern, requiredRole, scope: 'target' })
-      continue
+    const operationKey = canonicalizePremiseOpKey(rp.operationHint), guardPattern = rp.evidenceSummary
+    const base = { hostVerified: true, operationKey, requiredRole }
+    const namesRole = guardPattern.toLowerCase().split(TOKEN_BOUNDARY_RE).includes(requiredRole)
+    if (rp.kind === 'whitebox_guard_premise' && namesRole) {
+      out.push({ kind: 'whitebox_guard', ...base, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern, scope: 'target' })
+    } else if (rp.kind === 'schema_role_annotation' && namesRole && rp.file.trim() && rp.line > 0) {
+      out.push({ kind: 'schema_role_annotation', ...base, schemaRef: `${rp.file}:${rp.line}`, operationRef: operationKey,
+        annotation: guardPattern })
     }
-    if (/^(?:GET|HEAD|OPTIONS)\s+/i.test(operationKey) || operationKey.includes('#gql:query:')) continue
+    if (rp.kind !== 'sibling_handler_premise' || /^(?:GET|HEAD|OPTIONS)\s|#gql:query:/i.test(operationKey)) continue
     const text = `${rp.operationHint} ${rp.resource} ${/;\s*([\w$]+) enforces no role guard/.exec(rp.evidenceSummary)?.[1] ?? ''}`
     const effectKind = inferEffectKindFromText(text), sib = effectKind ? SIBLING_LATTICE_EFFECT[effectKind] : null
-    if (effectKind) out.push({ kind: 'role_defining_mutation', hostVerified: true, operationKey, effectKind, requiredRole, changedField: DEFAULT_EFFECT_FIELD[effectKind] })
-    const guardNamesRole = rp.evidenceSummary.toLowerCase().split(TOKEN_BOUNDARY_RE).includes(requiredRole)
-    if (sib && rp.line > 0 && rp.file.trim() && rp.resource.trim() && guardNamesRole) {
-      out.push({ kind: 'whitebox_guard', hostVerified: true, operationKey, file: rp.file, line: rp.line, symbol: rp.resource,
-        guardPattern: rp.evidenceSummary, requiredRole, scope: 'sibling', effectKind: sib })
+    if (effectKind) out.push({ kind: 'role_defining_mutation', ...base, effectKind, changedField: DEFAULT_EFFECT_FIELD[effectKind] })
+    if (sib && rp.line > 0 && rp.file.trim() && rp.resource.trim() && namesRole) {
+      out.push({ kind: 'whitebox_guard', ...base, file: rp.file, line: rp.line, symbol: rp.resource, guardPattern, scope: 'sibling',
+        effectKind: sib })
     }
   }
   return out
@@ -607,7 +608,10 @@ function matchHostRolePremise(
   // C21: a subject-bound sibling lattice guard first; an unbound one only when nothing else matches.
   const best = hits.find(p => above(p) && sibling(p) === true) ?? hits.find(p => above(p) && sibling(p) === null)
     ?? hits.find(above) ?? hits[0]!
-  return best.operationKey === probeReq.operationKey ? best : { ...best, operationKey: probeReq.operationKey, ...(best.kind === 'whitebox_guard' && best.routeTemplate !== undefined ? { routeTemplate: probeReq.key.pathTemplate } : {}) }
+  if (best.operationKey === probeReq.operationKey) return best
+  const rebind = best.kind === 'whitebox_guard' && best.routeTemplate !== undefined ? { routeTemplate: probeReq.key.pathTemplate }
+    : best.kind === 'schema_role_annotation' ? { operationRef: probeReq.operationKey } : {} // the matched op is the annotated op
+  return { ...best, operationKey: probeReq.operationKey, ...rebind }
 }
 
 function inferHostRoleDefiningPremise(params: {

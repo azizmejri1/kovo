@@ -491,8 +491,8 @@ test('TS NestJS/GraphQL (Twenty): @Mutation/@Query route hints (/graphql & /meta
       `}`,
     ].join('\n'),
   })
-  assert.ok(meta.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /metadata#gql:query:getRoles'))
-  assert.ok(meta.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /metadata#gql:mutation:updateOneRole'))
+  assert.ok(meta.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:query:getRoles'))
+  assert.ok(meta.rolePremises.some(p => p.kind === 'whitebox_guard_premise' && p.operationHint === 'POST /graphql#gql:mutation:updateOneRole'))
 })
 
 test('TS tRPC (Documenso): object-property procedures, POST /api/trpc/<router>.<proc> hints, and role-comparison / role-call / role-list guards', () => {
