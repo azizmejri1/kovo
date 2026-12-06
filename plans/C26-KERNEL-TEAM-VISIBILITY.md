@@ -31,3 +31,11 @@ grantee maps, attacker-identity values, booleans / boolean text / tokens / links
   "authenticated"`), so the authenticated-outsider denial is a required conjunct.
 - Residual: an object whose server-defaulted audience is authenticated-wide but where some authenticated outsider is still
   denied on the same target (e.g. a per-user block list) would confirm.
+- Round 3 (independent fresh-session R3-05 review, claude-opus-5-5) defect: the outsider conjunct accepted ANY denial, so a
+  credential-degraded decoy (the probe persona with a stripped/expired credential, or another persona with a stale one,
+  refused 401) re-opened the B10a authenticated-wide class; a credentialed "anon" refusal likewise stood in for anon.
+  Fix: the anon refusal must be credential-free; the outsider must carry a non-empty credential and be refused 403 or
+  not-found (never 401), and a probe-persona outsider must carry the probe's exact credential headers. Pinned by
+  `c26-fp-degraded-credential-outsider-decoy` plus unit cases. Residuals (live credential values are `[redacted]`, so
+  indistinguishable): another persona's invalid-but-masked credential refused 403, and a probe-persona request that
+  differs only in a non-credential header the app refuses 403/404 (the tenant-context-variant design).

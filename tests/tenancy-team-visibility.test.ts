@@ -226,6 +226,41 @@ test('FP (B10a): no authenticated outsider denial means the enum may be authenti
   }
 })
 
+test('FP (R3-05): a credential-degraded outsider or a credentialed anon control never lifts the veto', () => {
+  const cases: ReadonlyArray<Scenario> = [
+    { outsider: { status: 401 } },
+    { outsider: { status: 401, headers: { authorization: 'Bearer expired' } } },
+    { outsider: { status: 403, headers: { authorization: '' } } },
+    { outsider: { persona: 'member_b', status: 401, headers: { authorization: '' } } },
+    {
+      outsider: { persona: 'member_b', status: 403, headers: { authorization: 'Bearer expired' } },
+    },
+    {
+      anonStatus: null,
+      moreControls: [
+        ex(
+          'anon_cred',
+          5,
+          'GET',
+          '/api/v1/folders/fld_c26a41',
+          null,
+          401,
+          { error: 'invalid_token' },
+          undefined,
+          {
+            authorization: 'Bearer expired',
+          },
+        ),
+      ],
+    },
+  ]
+  for (const s of cases) {
+    const v = run({ visibility: 'authenticated', ...s })
+    assert.equal(v.confirmed, false, `${JSON.stringify(s)} must reject`)
+    assert.equal(v.rejectedBy, 'victim_anchor_public_or_shared', why(v))
+  }
+})
+
 test('FP: private-stem keys, grantee maps, and an audience naming the attacker are never stripped', () => {
   const cases: ReadonlyArray<Scenario> = [
     { resExtra: { privacy: 'authenticated' } },

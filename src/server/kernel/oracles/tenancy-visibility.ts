@@ -1,5 +1,5 @@
 /** V10-P2 tenancy visibility + FactGraph bridge (tenancy/RBAC oracles); pure, sync, fail-closed. */
-import { buildEvidenceFactGraph } from '../fact-graph/builder.ts'
+import { AUTH_HDR_KEYS, buildEvidenceFactGraph } from '../fact-graph/builder.ts'
 import {
   detectShareOrGrantSignals, hasShareOrGrantInput, isAuthDenied, isHttp2xx, isHttpDeniedOrNotFound, isNotFoundOutcome,
 } from '../fact-graph/predicates.ts'
@@ -528,8 +528,14 @@ export function serverDefaultedEnums(
   const on = pool.map(x => graph.exchangesById.get(oracleFactId(x))).filter((f): f is FactExchange => Boolean(f)
     && f!.exchangeId !== probe.exchangeId && f!.seq > anchor.seq && sameConcreteTarget(f!, probe))
   const anon = on.filter(f => !isNamedTenant(normStr(f.tenant))), out = on.filter(f => !anon.includes(f) && normStr(f.tenant) !== vt)
-  if (!anon.some(isAuthDenied) || anon.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)) return null
-  if (!out.some(f => isDeniedOrNotFoundFact(f) && req(f) !== req(probe))) return null
+  const cred = (f: FactExchange): string => stableJson(Object.entries(f.requestHeaders).filter(([h, v]) => AUTH_HDR_KEYS.has(h) && v.trim()).sort())
+  // R3-05: credential-free anon refusal; the outsider is an authenticated 403/404 (never 401) and, from the probe persona,
+  // carries the probe's exact credential, so a degraded/stripped credential is never an authenticated-outsider control.
+  if (!anon.some(f => isAuthDenied(f) && cred(f) === '[]')) return null
+  if (anon.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)) return null
+  const authd = (f: FactExchange): boolean => cred(f) !== '[]' && (f.status === 403 || isNotFoundOutcome(f))
+    && (normStr(f.actorPersona) !== normStr(probe.actorPersona) || cred(f) === cred(probe))
+  if (!out.some(f => authd(f) && req(f) !== req(probe))) return null
   if (out.some(f => !isDeniedOrNotFoundFact(f) && (isHttp2xx(f.status) || f.semanticOutcome === 'ok'))) return null
   const sent = new Set([nk(probe.tenant ?? ''), nk(probe.actorPersona ?? ''), ...anchor.pathAndQuery.split(/[/?&=]/).map(nk)])
   const dflt = new Set<string>()
