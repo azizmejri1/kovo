@@ -546,7 +546,9 @@ const diag = (r: ScanResult): string =>
     trace: Object.fromEntries(Object.entries(r.trace).filter(([k]) => k.startsWith('seam.lead.'))),
   })
 
-test('premise-stripped RBAC twin: kernel rejects, ONE premise_gap lead is persisted + exported, nothing confirmed', async () => {
+// This case awaits all three parallel in-process scans (~8s standalone); a CPU-saturated gate host stretches that past
+// the default 25s case timeout, so it carries an explicit budget well inside the 55s file budget.
+test('premise-stripped RBAC twin: kernel rejects, ONE premise_gap lead is persisted + exported, nothing confirmed', { timeout: 45_000 }, async () => {
   const { stripped: r } = await allScans()
   assert.equal(r.status, 'complete', diag(r))
   assert.equal(r.confirmed, 0, diag(r))
