@@ -48,6 +48,7 @@ import {
   noteBrowserNextChunk,
 } from '../src/server/discovery/providers/phase0/stages/origin-browser-next-signals.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
+import { MAX_SERVER_ACTION_BIND_DEPTH } from '../src/server/run-safety-budgets.ts'
 import { resolveJsChunkFetchCeilings } from '../src/server/discovery/providers/phase0/stages/origin-js.ts'
 import type { LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { buildSessionStaticSurface } from '../src/server/orchestration/session-static-surface.ts'
@@ -683,15 +684,15 @@ describe('browser-only Next.js signals feed the action ledger and the post-harve
 })
 
 describe('route-IR server action binding: deep component chains and colocated app/ modules', () => {
-  const chainFiles = (): Map<string, string> => {
+  const chainFiles = (components = 4): Map<string, string> => {
     const files = new Map<string, string>()
     files.set(
       `${SUMMARY_DIR}/page.tsx`,
       `import { C1 } from '@/components/c1'\nexport default function Page() { return <C1 /> }`,
     )
-    for (let i = 1; i <= 4; i += 1) {
+    for (let i = 1; i <= components; i += 1) {
       const next =
-        i < 4
+        i < components
           ? `import { C${i + 1} } from './c${i + 1}'`
           : `import { resetSurveyAction } from '@/lib/survey/actions'`
       files.set(
@@ -722,6 +723,29 @@ describe('route-IR server action binding: deep component chains and colocated ap
     )
     assert.equal(recs[0]!.provenance, 'inferred')
     assert.equal(res.diagnostics.unboundServerActions, 0)
+    assert.deepEqual(res.truncated, [])
+  })
+
+  it('a chain past MAX_SERVER_ACTION_BIND_DEPTH records importDepth truncation and falls back to the root route', () => {
+    // page -> C1..C(depth) -> actions: the action module sits one hop beyond the BFS ceiling.
+    const res = extractRouteGuardIR({ files: chainFiles(MAX_SERVER_ACTION_BIND_DEPTH) })
+    assert.deepEqual(
+      actionRecord(res, 'resetSurveyAction').map(r => r.pathTemplate),
+      ['/'],
+    )
+    assert.deepEqual(
+      res.truncated.filter(t => t.budget === 'importDepth'),
+      [
+        {
+          budget: 'importDepth',
+          limit: MAX_SERVER_ACTION_BIND_DEPTH,
+          dropped: 1,
+          reason: 'server action binding',
+        },
+      ],
+    )
+    assert.equal(res.diagnostics.unboundServerActions, 1)
+    assert.equal(res.diagnostics.colocatedServerActions, 0)
   })
 
   it('an unimported colocated app/ action binds to its page directory route (route group stripped), not /', () => {
@@ -755,6 +779,11 @@ describe('route-IR server action binding: deep component chains and colocated ap
       res.diagnostics.unboundServerActions,
       1,
       'only the root-route fallback counts as unbound',
+    )
+    assert.equal(
+      res.diagnostics.colocatedServerActions,
+      2,
+      'colocated app/ bindings are counted apart from unbound',
     )
   })
 })

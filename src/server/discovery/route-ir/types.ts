@@ -90,7 +90,10 @@ export interface RouteIRTruncation {
 /** Bounded, value-free diagnostics (counts only; never file contents). */
 export interface RouteIRDiagnostics {
   readonly unresolvedMounts: number
+  /** Unimported `'use server'` actions that fell back to the root route. */
   readonly unboundServerActions: number
+  /** Unimported `'use server'` actions bound `inferred` to their colocated (non-root) `app/` route. */
+  readonly colocatedServerActions: number
   readonly unresolvedTrpcRefs: number
   readonly parseFailures: number
 }

@@ -579,6 +579,8 @@ export const resolveNextPostHarvestPageLaneRequests = (pageTemplates: number): n
   return Math.min(lane.hardCeilingRequests, lane.baseRequests + lane.requestsPerPageTemplate * Math.max(0, Math.floor(pageTemplates) || 0))
 }
 export const MAX_SINK_CALL_DEPTH = 3
+/** Route-IR `'use server'` binding: page -> layout / client wrappers -> action module hops (`importDepth` truncation). */
+export const MAX_SERVER_ACTION_BIND_DEPTH = 6
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
 export const OPENAPI_DECLARED_OPERATIONS_MAX = 2_000
