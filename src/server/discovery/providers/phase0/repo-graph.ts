@@ -32,6 +32,11 @@ import {
 import { repoRelativeCodeLocation } from '../code-routes.ts'
 import { runBoundedPool } from '../phase0-concurrency.ts'
 import { phase0Host } from './host.ts'
+import {
+  PROGRAM_GRAPH_WORKER_PAYLOAD_BUDGET_BYTES,
+  estimateSourceFilesPayloadBytes,
+  extractProgramGraphInPayloadChunks,
+} from './program-graph-payload-chunks.ts'
 import { normalizeDiscoveryTemplate } from './js-harvest.ts'
 import {
   MULTI_REPO_GRAPH_WORKER_TIMEOUT_MS,
@@ -533,6 +538,19 @@ export async function extractRepoProgramGraphInWorker(input: {
   let graph: ProgramGraph
   if (usePrecomputed) {
     graph = prepared.precomputedGraph!
+  } else if (
+    estimateSourceFilesPayloadBytes(prepared.inputs.sourceFiles) >
+    PROGRAM_GRAPH_WORKER_PAYLOAD_BUDGET_BYTES
+  ) {
+    // Over the inline worker IPC budget: byte-budgeted chunked handoff instead of a hard failure.
+    const chunked = await extractProgramGraphInPayloadChunks({
+      files: prepared.inputs.sourceFiles,
+      mountedRepos: prepared.inputs.mountedRepos,
+      repoLabel: prepared.inputs.mountedRepos.join(',') || undefined,
+      timeoutMs: MULTI_REPO_GRAPH_WORKER_TIMEOUT_MS,
+      signal: input.signal,
+    })
+    graph = chunked.graph
   } else {
     const repoLabel = prepared.inputs.mountedRepos.join(',') || undefined
     let combined: ProgramGraph | null = null
