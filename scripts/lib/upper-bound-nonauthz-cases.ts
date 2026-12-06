@@ -111,6 +111,11 @@ function nonauthzTwinPair(id: string, fields: FarmFields): UpperBoundCaseSpec[] 
   return [variant('vuln'), variant('clean')]
 }
 
+/** Clean-only `0` FP control: the pinned upstream build enforces the boundary, so there is no vuln twin to confirm. */
+function nonauthzCleanControl(id: string, fields: FarmFields): UpperBoundCaseSpec {
+  return { ...fields, id, variant: 'clean', target: 'farm', expectedConfirmed: false }
+}
+
 const JSON_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 
 // ---------------------------------------------------------------------------------------------
@@ -468,13 +473,14 @@ const DOCUMENSO_UNAUTH_UPLOAD_PDF: FarmFields = {
 }
 
 /**
- * Non-AuthZ / unauthenticated-access warm-farm cases: five paired vuln + clean-twin specs (`expectedConfirmed: false`
- * on every clean twin, `0` FP). Selected by `--suite non-authz|all`.
+ * Non-AuthZ / unauthenticated-access warm-farm cases: four paired vuln + clean-twin specs plus one clean-only control
+ * (`expectedConfirmed: false` on every clean case, `0` FP). Selected by `--suite non-authz|all`.
  */
 export const NONAUTHZ_UPPER_BOUND_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   ...nonauthzTwinPair('xwiki-solr-ssti', XWIKI_SOLR_SSTI),
   ...nonauthzTwinPair('chatwoot-contacts-filter-sqli', CHATWOOT_CONTACTS_FILTER_SQLI),
   ...nonauthzTwinPair('label-studio-ssrf-oob', LABEL_STUDIO_SSRF_OOB),
-  ...nonauthzTwinPair('unauth-admin-mutation-cwe306', UNAUTH_ADMIN_MUTATION),
+  // Directus v10.4.0 enforces PATCH /settings (live CWE-306 is the documenso pair), so this stays a clean-only control.
+  nonauthzCleanControl('unauth-admin-mutation-cwe306-clean', UNAUTH_ADMIN_MUTATION),
   ...nonauthzTwinPair('documenso-unauth-upload-pdf-cwe306', DOCUMENSO_UNAUTH_UPLOAD_PDF),
 ])

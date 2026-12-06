@@ -57,6 +57,7 @@ import {
   replayTraceWithHostCanaries,
   type WitnessReplaysExecutedEvent,
 } from '../../verify/compiler/trace-witness-replayer.ts'
+import { bugClassFromVulnClassHint } from '../../verify/adjudicator/transcript-adjudicator.ts'
 import type { V11KisSink } from '../../verify/adjudicator/v11-claim-adjudicator.ts'
 import type { NonAuthzCustodyRequest } from '../../verify/inline/non-authz-dispatch.ts'
 import { personaMetaOf } from './verify-finding-arms.ts'
@@ -201,7 +202,8 @@ export type VerifyFindingScriptProofResult = NonAuthzScriptProofResult & {
 }
 export type VerifyFindingScriptProofRunner = (args: {
   readonly script: string
-  readonly vulnClass: string
+  /** Explicit routing hint only (`oracle` arg or the script's own `ctx.prove.*({ vulnClass })`); omitted = transcript inference. */
+  readonly vulnClass?: string
   readonly title?: string
   readonly timeoutMs?: number
 }) => Promise<VerifyFindingScriptProofResult>
@@ -654,10 +656,13 @@ async function verifyScriptTrace(
       'Cite exchangeIds, scriptRunId, or reproducer for AuthZ verification (or pass a non-AuthZ oracle with script).',
       'D',
     )
-  const hint = oracle ?? scriptProveVulnClass(script) ?? 'tenancy_canary'
+  // Never fabricate a class: an unlabelled script reaches the adjudicator hint-less so transcript inference (anon / OOB /
+  // race / tenancy) picks the oracle; `'script'` is the telemetry label only.
+  const explicitHint = oracle ?? scriptProveVulnClass(script)
+  const hint = explicitHint ?? 'script'
   const res = await deps.runScriptProof({
     script,
-    vulnClass: hint,
+    ...(explicitHint ? { vulnClass: explicitHint } : {}),
     ...(args.title ? { title: args.title } : {}),
     ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
   })
@@ -680,7 +685,7 @@ async function verifyScriptTrace(
   return res.confirmed && hostVulnClass
     ? {
         verified: true,
-        oracleId: hint,
+        oracleId: explicitHint ?? hostScriptOracleLabel(hostVulnClass),
         vulnClass: hostVulnClass,
         reason: res.reason,
         roundsConfirmed: 1,
@@ -699,11 +704,21 @@ async function verifyScriptTrace(
         nextHint:
           missingAuthHintFromReason(res.reason) ??
           (res.usageHint?.trim() ||
-            nonAuthzScriptUsageHint(hint) ||
+            nonAuthzScriptUsageHint(explicitHint) ||
             nextHintFor(res.failedStage ?? 'kernel_rejected')),
         round: null,
         mode: 'D',
       }
+}
+
+/** Unlabelled Mode D confirmation: oracle label from the HOST-stamped vulnClass (tenancy / RBAC keep their kernel ids). */
+function hostScriptOracleLabel(hostVulnClass: string): string {
+  const bugClass = bugClassFromVulnClassHint(hostVulnClass)
+  return bugClass === 'authz_tenancy'
+    ? 'tenancy_canary'
+    : bugClass === 'authz_rbac'
+      ? 'intra_tenant_rbac_bfla'
+      : hostVulnClass
 }
 
 /** Signed transcript exchanges eligible for the Mode D witness fallback (allowed origins only when the seam scopes them). */

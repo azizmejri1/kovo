@@ -963,7 +963,7 @@ test('callable ctx.canary / ctx.oast: staged SDK fallback, host-bridge wrapping 
 })
 
 test('Mode-D oracle hint: explicit oracle maps faithfully; an omitted oracle follows the script ctx.prove.*({ vulnClass })', async () => {
-  const seen: string[] = []
+  const seen: Array<string | undefined> = []
   const run = (script: string, oracle?: string, confirmed = true) =>
     executeVerifyFinding(
       { script, title: 'routing', ...(oracle ? { oracle } : {}) },
@@ -978,7 +978,7 @@ test('Mode-D oracle hint: explicit oracle maps faithfully; an omitted oracle fol
           return {
             confirmed,
             reason: confirmed ? 'host_settled' : 'missing_role_restriction_premise',
-            ...(confirmed ? { vulnClass: req.vulnClass } : {}),
+            ...(confirmed ? { vulnClass: req.vulnClass ?? 'missing_authentication' } : {}),
           }
         },
       },
@@ -1004,8 +1004,9 @@ test('Mode-D oracle hint: explicit oracle maps faithfully; an omitted oracle fol
     'csrf',
     'csrf',
     'tenancy_canary',
-    'tenancy_canary',
-    'tenancy_canary',
+    // Unlabelled scripts reach the host hint-less (transcript inference picks the class), never a fabricated tenancy.
+    undefined,
+    undefined,
   ])
   const clean = await run(prove('isolation', 'bfla'), undefined, false)
   assert.equal(

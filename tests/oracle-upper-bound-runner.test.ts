@@ -102,6 +102,9 @@ const CLEAN_ONLY_CONTROLS = new Set([
   'formbricks-baseline-read-clean',
   'documenso-trpc-folder-read-clean',
   'documenso-trpc-template-read-clean',
+  // Unmodified Twenty v2.66.2: `canReadFieldValue: false` masks person/people; `userEmail` is allowlisted.
+  'twenty-graphql-mass-assign-clean',
+  'twenty-field-scope-rls-clean',
 ])
 
 /** Vuln claims retired after live verification (kernel rejection is right, or the surface was mis-modelled). */
@@ -118,6 +121,8 @@ const RETIRED_VULN_IDS = [
   'documenso-trpc-template-read-vuln',
   // The old summary-action read was transported as POST and could only reject as a write; the live CVE is the reset.
   'formbricks-server-action-vuln',
+  'twenty-graphql-mass-assign-vuln',
+  'twenty-field-scope-rls-vuln',
 ]
 
 test('pilot catalog: 14 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
@@ -640,7 +645,7 @@ test('Twenty specs use real schema operations with GraphQL variables; the server
   assert.deepEqual(gql(read[1]!).variables, { id: '<capture:0:data.createCompany.id>' })
   assert.deepEqual(read.at(-1)!.args.exchangeIds, ['<exchange:1>'])
 
-  const ma = farmSpec('twenty-graphql-mass-assign-vuln').turns(RT).at(-1)!.args
+  const ma = farmSpec('twenty-graphql-mass-assign-clean').turns(RT).at(-1)!.args
     .reproducer as Array<{
     principalId: string
     path: string
@@ -667,9 +672,9 @@ test('Twenty specs use real schema operations with GraphQL variables; the server
   assert.deepEqual(Object.keys(write.variables.u as object).sort(), ['jobTitle', 'userEmail'])
   assert.ok(!JSON.stringify(ma).includes('userWorkspaceRole'), 'no fictional schema field')
 
-  const fs = farmSpec('twenty-field-scope-rls-vuln').turns(RT)
+  const fs = farmSpec('twenty-field-scope-rls-clean').turns(RT)
   assert.ok(
-    !flat(farmSpec('twenty-field-scope-rls-vuln')).includes('id: \\"\\"'),
+    !flat(farmSpec('twenty-field-scope-rls-clean')).includes('id: \\"\\"'),
     'no inline empty id',
   )
   assert.deepEqual(gql(fs[1]!).variables, { id: '<capture:0:data.createPerson.id>' })

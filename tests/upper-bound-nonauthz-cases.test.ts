@@ -1,9 +1,10 @@
 /**
  * Non-AuthZ / unauthenticated-access upper-bound catalog contract.
  *
- *   1. Catalog shape: five paired warm-farm specs (`vuln` + `clean` twin) with unique ids, valid kernel oracle
- *      families, source-verified routes, and deterministic host-settled Mode-D traces.
- *   2. Clean twins: `expectedConfirmed: false`, identical turn scripts, and `0` FP semantics.
+ *   1. Catalog shape: four paired warm-farm specs (`vuln` + `clean` twin) plus the clean-only Directus CWE-306 control
+ *      (v10.4.0 enforces `PATCH /settings`), unique ids, valid kernel oracle families, source-verified routes, and
+ *      deterministic host-settled Mode-D traces.
+ *   2. Clean twins / controls: `expectedConfirmed: false`, identical turn scripts, and `0` FP semantics.
  *   3. `--suite authz|non-authz|all` wiring: default remains the historical AuthZ catalog; `non-authz` selects only
  *      the new file; `all` is the disjoint union; `--case` / `--app` narrow every suite.
  *   4. Authenticated Mode-D arms: the Chatwoot filter and Label Studio import routes are authenticated, so every
@@ -45,7 +46,6 @@ const REQUIRED_IDS = [
   'chatwoot-contacts-filter-sqli-clean',
   'label-studio-ssrf-oob-vuln',
   'label-studio-ssrf-oob-clean',
-  'unauth-admin-mutation-cwe306-vuln',
   'unauth-admin-mutation-cwe306-clean',
   'documenso-unauth-upload-pdf-cwe306-vuln',
   'documenso-unauth-upload-pdf-cwe306-clean',
@@ -63,7 +63,10 @@ const familyOracle: Readonly<Record<string, readonly string[]>> = Object.freeze(
   missing_authentication: [],
 })
 
-test('non-authz catalog: five paired vuln + clean-twin warm-farm specs', () => {
+/** Clean-only `0` FP controls: the pinned upstream build enforces the boundary, so no `-vuln` twin exists. */
+const CLEAN_ONLY_IDS: ReadonlySet<string> = new Set(['unauth-admin-mutation-cwe306-clean'])
+
+test('non-authz catalog: four paired vuln + clean-twin specs and one clean-only control', () => {
   assert.equal(NONAUTHZ_UPPER_BOUND_CASES.length, REQUIRED_IDS.length)
   const ids = NONAUTHZ_UPPER_BOUND_CASES.map(c => c.id)
   assert.equal(new Set(ids).size, ids.length, 'case ids are unique')
@@ -91,8 +94,23 @@ test('non-authz catalog: five paired vuln + clean-twin warm-farm specs', () => {
   }
 })
 
+test('Directus PATCH /settings is a clean-only 0 FP control (v10.4.0 enforces the route)', () => {
+  const control = byId.get('unauth-admin-mutation-cwe306-clean')
+  assert.ok(control, 'clean-only control is catalogued')
+  assert.equal(control.variant, 'clean')
+  assert.equal(control.expectedConfirmed, false)
+  assert.equal(
+    byId.has('unauth-admin-mutation-cwe306-vuln'),
+    false,
+    'no vuln twin for an enforced route',
+  )
+  for (const id of CLEAN_ONLY_IDS)
+    assert.equal(byId.get(id)?.expectedConfirmed, false, `${id}: 0 FP control`)
+})
+
 test('clean twins mirror the vulnerable spec exactly and never claim confirmation', () => {
   for (const c of NONAUTHZ_UPPER_BOUND_CASES) {
+    if (CLEAN_ONLY_IDS.has(c.id)) continue
     const twinId = `${baseId(c)}-${c.variant === 'vuln' ? 'clean' : 'vuln'}`
     const twin = byId.get(twinId)
     assert.ok(twin, `${c.id}: paired twin ${twinId}`)
@@ -222,7 +240,7 @@ test('source-verified routes land on the expected app surfaces', () => {
   // the guarded `tasks_from_url` validation keeps it a `0` FP control.
   assert.equal(String(byId.get('label-studio-ssrf-oob-clean')!.turns(RT)[0]!.args.script), ssrf)
 
-  const unauth = byId.get('unauth-admin-mutation-cwe306-vuln')!
+  const unauth = byId.get('unauth-admin-mutation-cwe306-clean')!
   assert.equal(unauth.app, 'directus', 'CWE-306 model runs on a real warm-farm app twin')
   const mutation = String(unauth.turns(RT)[0]!.args.script)
   assert.match(mutation, /"readRoute":"\/settings"/)

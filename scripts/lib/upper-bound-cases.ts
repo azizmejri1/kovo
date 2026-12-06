@@ -668,8 +668,10 @@ export const EXTENDED_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
   // POST-shaped read mis-planned as a write (kernel `mutation_canary_not_sent_by_attacker`), never a live CVE.
   ...twinPair('formbricks-reset-survey-action-cwe639', FORMBRICKS_RESET_SURVEY),
   cleanControl('documenso-trpc-template-read-clean', DOCUMENSO_TEMPLATE_READ),
-  farmCase('twenty-graphql-mass-assign', 'vuln', TWENTY_MASS_ASSIGN),
-  farmCase('twenty-field-scope-rls', 'vuln', TWENTY_FIELD_SCOPE),
+  // Unmodified Twenty v2.66.2 enforces both: `canReadFieldValue: false` masks the field on `person` AND `people`, and
+  // `updateWorkspaceMemberSettings` allowlists `userEmail` -> `0` FP controls only.
+  cleanControl('twenty-graphql-mass-assign-clean', TWENTY_MASS_ASSIGN),
+  cleanControl('twenty-field-scope-rls-clean', TWENTY_FIELD_SCOPE),
   // Twenty v2.66.2 `updateWorkspace`: owner 200, member FORBIDDEN (live-verified enforced) -> `0` FP control only.
   cleanControl('twenty-rbac-clean', TWENTY_RBAC),
   farmCase('label-studio-dm-project-read', 'vuln', labelStudioDmProjectRead()),
