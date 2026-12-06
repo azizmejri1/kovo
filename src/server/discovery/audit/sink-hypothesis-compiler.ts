@@ -26,6 +26,7 @@ import * as cg from './sink-callgraph-binder.ts'
 import { buildSinkEntryIndex, dataBindingLabels, resolveEntryHandler } from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
+import * as py from './sink-python-helper-hops.ts'
 import * as er from './sink-entry-records.ts'
 
 export type SinkFamily =
@@ -705,6 +706,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
         e.tier = entryTier(e, g) // route / mount / class guard chain only (no TS reach)
         entries.push(e)
         ps.polyglotScopeFamily(rec, e.name, g.files, mk(e))
+        py.pythonHelperSsrf(rec, e.name, g.files, mk(e))
       }
       continue
     }

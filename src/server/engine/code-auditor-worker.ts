@@ -35,6 +35,7 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
+import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
 import { createContextCompactor } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
 import {
@@ -463,6 +464,11 @@ function serveEmitBlueprint(
       'INVALID_ARGS',
       'emit_blueprint needs vulnClass, an HTTP method, an endpoint path starting with /, and sinkFile',
     )
+  const pseudo = pseudoModuleEndpointHint(endpoint, host.knowledge)
+  if (pseudo) {
+    host.onEvent('swarm.code_auditor.pseudo_endpoint_refused', { workerId, vulnClass, method })
+    return fail('PSEUDO_MODULE_ENDPOINT', pseudo)
+  }
   const origin = text(action.origin)?.toLowerCase() ?? host.origins[0]
   if (!origin || !host.origins.includes(origin))
     return fail('OUT_OF_SCOPE', `origin must be one of: ${host.origins.join(', ') || '(none)'}`)
