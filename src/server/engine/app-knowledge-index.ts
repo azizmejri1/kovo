@@ -45,7 +45,7 @@ import {
   resolveStaticTenantHeaderSurface,
   type StaticTenantHeaderHint,
 } from './matrix-sweep-tenant-headers.ts'
-import { getDiscoveredServerActions, mergeServerActions } from './next-action-hydrate.ts'
+import { mergeServerActions } from './next-action-hydrate.ts'
 import { allocatePromptBudget, architectureMapLanes, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent } from './prompt-budget.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -585,7 +585,7 @@ function surfaceRolePremises(
  * drop a capability the deterministic floor sees. Output order is stable (no input-order or locale dependence).
  */
 export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurface {
-  const actions = mergeServerActions(input.serverActions, getDiscoveredServerActions(input.routes))
+  const actions = mergeServerActions(input.serverActions)
   const leads = input.policyLeads ? bindServerActionsToPolicyLeads(input.policyLeads, actions) : []
   const boundIds = new Set(
     leads.map(l => l.nextActionId?.trim().toLowerCase()).filter((id): id is string => !!id),

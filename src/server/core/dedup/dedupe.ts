@@ -76,7 +76,7 @@ function firstQueryParam(pathAndQuery: string | undefined | null): string {
   return ''
 }
 
-function decodeURIComponentSafe(value: string): string {
+export function decodeURIComponentSafe(value: string): string {
   try {
     return decodeURIComponent(value)
   } catch {

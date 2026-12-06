@@ -19,7 +19,7 @@ import { createRunScope, RunTombstonedError } from '../src/server/orchestration/
 import { deferRunCleanup, disposeRunScope, getOrCreateRunScope, liveRunScope } from '../src/server/run-disposers.ts'
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { Store } from '../src/server/store.ts'
-import { buildV9LiveRepoBashAndBrowserSeam } from '../src/server/engine/repo-bash.ts'
+import { buildV9LiveRepoBashSeam } from '../src/server/engine/repo-bash.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
 let seq = 0
@@ -143,8 +143,8 @@ function liveRunPools(runId: string, order: string[], signal?: AbortSignal) {
   // ... and the v9 live seam adopts the repo_bash pool later (closer to the top).
   const scope = liveRunScope(runId, signal)
   assert.ok(scope)
-  const seam = buildV9LiveRepoBashAndBrowserSeam({
-    backend: fakeRepoBashBackend(order), repoDir: '/tmp/fx4-repos', runId, scope, allowedOrigins: [], browserDiscovery: false, env: {},
+  const seam = buildV9LiveRepoBashSeam({
+    backend: fakeRepoBashBackend(order), repoDir: '/tmp/fx4-repos', runId, scope, env: {},
   })
   assert.ok(seam.repoBash && seam.closeRepoBash, 'repo_bash is built for a supported backend')
   return { scope, seam }

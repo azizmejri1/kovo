@@ -119,6 +119,7 @@ export function createAgentScriptAttemptOpener(
       ...(params.hostMintLedger ? { hostMintLedger: params.hostMintLedger } : {}),
       ...(params.findingSink ? { findingSink: params.findingSink } : {}),
       ...(params.exchangeRecorder ? { exchangeRecorder: params.exchangeRecorder } : {}),
+      ...(params.capturedWireStore ? { capturedWireStore: params.capturedWireStore } : {}),
       ...(effectiveCompositeVerifyOptions
         ? { compositeVerifyOptions: effectiveCompositeVerifyOptions }
         : {}),

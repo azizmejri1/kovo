@@ -8,7 +8,7 @@ import { resolveEntitySlots } from '../protocol/entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../protocol/operation-ir.ts'
 import { compileVariant, decodeTemplate, type CompileVariantResult } from '../protocol/request-compiler.ts'
 import type { MatrixSweepHttpResponse, MatrixSweepIdSlot, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
-import { getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, type ServerActionParamShape } from './next-action-hydrate.ts'
+import { getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
@@ -214,7 +214,7 @@ function pickVictimEntry(entity: string, entries: readonly PersonaObjectEntry[],
 export interface PlanProtocolMatrixSlotsInput {
   readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly routes: readonly GridRoute[]; readonly victimEntries: readonly PersonaObjectEntry[]; readonly victimTenant: string
   readonly crossAttacker: MatrixSweepPersona | undefined; readonly intraActor: MatrixSweepPersona | undefined; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly obligations?: readonly DataAccessObligation[]
-  readonly exemplars?: readonly WireExemplar[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]; readonly discoveredServerActions?: readonly RuntimeServerAction[]
+  readonly exemplars?: readonly WireExemplar[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly serverActionShapes?: readonly ServerActionParamShape[]; readonly attackerEntries?: readonly PersonaObjectEntry[]
   readonly slots: MatrixSweepSlot[]; readonly slotScores?: Map<string, number> // out: structural score per pushed slotId (plan-level stratified order)
 }
@@ -300,7 +300,7 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
     }
   }
   // Next.js Server Actions (`POST <pageRoute>` with `Next-Action: <id>` and `Accept: text/x-component`).
-  const mergedServerActions = mergeServerActions(input.runtimeServerActions, input.discoveredServerActions, getDiscoveredServerActions(routes))
+  const mergedServerActions = mergeServerActions(input.runtimeServerActions)
   const shapeByName = new Map<string, ServerActionParamShape>((input.serverActionShapes ?? getServerActionShapes(routes)).map(s => [s.actionName.toLowerCase(), s]))
   const attackerEntries = input.attackerEntries ?? []
   const actionNameById = new Map<string, string>(mergedServerActions.filter(a => a.exportName?.trim()).map(a => [a.actionId.trim().toLowerCase(), a.exportName!.trim()]))

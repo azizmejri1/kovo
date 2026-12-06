@@ -8,31 +8,19 @@
  */
 import { defaultWorkerConcurrency, maxWorkerConcurrency } from '../../domain.ts'
 import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
-import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
 import {
   assertV9ModelConfigured,
   buildV9LiveSeam,
   maybeRunV9Option7Engine,
   type MatrixSweepConfirmResult,
   type MatrixSweepResult,
-  type MatrixSweepTransport,
 } from '../engine/index.ts'
 import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
-import {
-  confirmAutorizeAnomalies,
-  type ConfirmAutorizeAnomaliesResult,
-} from '../engine/autorize-confirm.ts'
-import { executeAutorizeReplay, type AutorizeReplayTransport } from '../engine/autorize-replay.ts'
-import { toBrokerRequest } from '../engine/live-adapters.ts'
-import {
-  enrichMatrixSweepRoutes,
-  runOption7MatrixSweepPipeline,
-} from '../engine/matrix-sweep-confirm.ts'
-import { runStaticObligationSweep } from '../engine/static-obligation-sweep.ts'
+import { armedRunSeedSurface } from '../engine/seed-surface.ts'
 import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
-import { persistMatrixTenancyFinding } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
+import { runSessionPreSwarmStage, sessionEventSink } from './run-session-pre-swarm.ts'
 import type { RunSession, TurnSource } from './run-session.ts'
 import {
   scaleRunWorkerConcurrency,
@@ -45,8 +33,6 @@ interface MatrixNoLlmRunSummary {
   readonly probesSent: number
   readonly confirmedPersisted: number
 }
-
-const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /**
  * Crown-Jewel Asset Owner pool width: explicit `workerConcurrencyOverride` > `KOVO_PHASE_B_CONCURRENCY` /
@@ -84,13 +70,22 @@ export function createLlmTurnSource(
     },
     async drive(session) {
       recordSessionProtocolSurface(session)
-      await runPreSwarmAutorizeStage(session)
+      // The shared `$0` Autorize + matrix-sweep stage completes BEFORE the swarm launches (a `--seed-surface-only`
+      // ablation scopes the run to its seeded lead, so it skips the floor). Its exchanges close coverage with the swarm's.
+      const executed: RecordedRequestExchange[] = []
+      const preSwarm =
+        armedRunSeedSurface(session.run.id)?.only === true
+          ? null
+          : await runSessionPreSwarmStage(session, executed, { reserveForInvestigator: true })
       const assetConcurrency = resolveV9AssetConcurrency(
         session.run,
         concurrency?.explicitOverride,
         concurrency?.env,
       )
-      const seam = buildV9LiveSeam(session)
+      const seam = buildV9LiveSeam(session, {
+        ...(preSwarm ? { preSwarm: preSwarm.handoff } : {}),
+        executed,
+      })
       const started = maybeRunV9Option7Engine(
         assetConcurrency !== undefined ? { ...seam, assetConcurrency } : seam,
         session.run,
@@ -158,254 +153,10 @@ function recordSessionProtocolSurface(session: RunSession): void {
   }
 }
 
-function autorizeSessionTransport(
-  session: RunSession,
-  executed?: RecordedRequestExchange[],
-): AutorizeReplayTransport {
-  const { graph, run, assignment, grant, secrets, metrics } = session
-  const breaker = graph.originBudgetBreaker
-  const hooks = {
-    aborted: () => graph.signal.aborted,
-    emitQuarantined: (msg: string, detail: Record<string, string | number>) => {
-      try {
-        graph.storage.event(run.id, 'host.quarantined', msg, {
-          assignmentId: assignment.id,
-          ...detail,
-        })
-      } catch {
-        /* ignore if closed */
-      }
-    },
-  }
-  return async req => {
-    try {
-      const res = await sendThroughHostBreaker(breaker, req.origin, hooks, () =>
-        graph.broker.executeHttp(
-          {
-            origin: req.origin,
-            method: req.method.toUpperCase() as
-              | 'GET'
-              | 'HEAD'
-              | 'OPTIONS'
-              | 'POST'
-              | 'PUT'
-              | 'PATCH'
-              | 'DELETE',
-            pathAndQuery: req.pathAndQuery,
-            headers: req.headers,
-            ...(req.body !== undefined ? { body: req.body } : {}),
-            ...(req.persona ? { persona: req.persona } : {}),
-            ...(req.csrfBind ? { csrfBind: true } : {}),
-            assignmentId: assignment.id,
-            timeoutMs: breaker.requestTimeoutMs,
-            secrets,
-          },
-          grant,
-          graph.signal,
-        ),
-      )
-      metrics.probesSent += 1
-      const saved = graph.exchangeRecorder.record({
-        assignmentId: assignment.id,
-        exchange: res,
-        secrets,
-        requestedPersona: req.persona,
-      })
-      executed?.push({
-        exchangeId: saved.id,
-        origin: res.origin,
-        method: res.method,
-        pathAndQuery: res.pathAndQuery,
-        status: res.status,
-        timestampMs: Date.now(),
-        ...(req.persona ? { persona: req.persona } : {}),
-      })
-      return {
-        status: res.status,
-        responseHeaders: res.respHeaders ?? {},
-        responseBody: stripNamedSecrets(res.body ?? '', secrets),
-        hostExchangeId: saved.id,
-      }
-    } catch {
-      return null
-    }
-  }
-}
-
-/**
- * C24 Pass 1: shared `$0` Autorize pre-swarm stage executed identically by BOTH `--no-llm` and `agentic` sessions.
- * Populates `session.autorizeDossiers` and confirms cross-tenant / premise-backed RBAC anomalies via the untouched kernel.
- */
-async function runPreSwarmAutorizeStage(
-  session: RunSession,
-  executed?: RecordedRequestExchange[],
-): Promise<ConfirmAutorizeAnomaliesResult | null> {
-  const { graph, run, assignment, secrets, findingSink } = session
-  const { storage, signal } = graph
-  if (session.approvedOrigins.length === 0 || signal.aborted) return null
-  const shouldStop = (): string | null =>
-    signal.aborted ? 'aborted' : Date.now() >= session.deadlineMs ? 'timed_out' : null
-  const onEvent = (kind: string, message: string, detail: Record<string, unknown>): void => {
-    try {
-      storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail })
-    } catch {
-      /* ignore if closed */
-    }
-  }
-  const transport = autorizeSessionTransport(session, executed)
-  const fallbackRoutes =
-    graph.capturedWireVault.listReplayable().length === 0
-      ? enrichMatrixSweepRoutes({
-          baseRoutes: session.routes,
-          primaryOrigin: session.primaryOrigin,
-          ...(session.repoDir !== undefined ? { repoDir: session.repoDir } : {}),
-          obligations: session.obligations,
-          policyLeads: session.policyLeads,
-          sdlOperations: session.sdlOperations,
-        })
-      : session.routes
-  const fallback = await runStaticObligationSweep({
-    vault: graph.capturedWireVault,
-    personaLedger: session.personaLedger,
-    principals: session.principals,
-    routes: fallbackRoutes,
-    policyLeads: session.policyLeads,
-    allowedOrigins: session.approvedOrigins,
-    transport,
-    secrets,
-    signal,
-    shouldStop,
-  })
-  if (graph.capturedWireVault.listReplayable().length === 0) return null
-  const replay = await executeAutorizeReplay({
-    vault: graph.capturedWireVault,
-    personaLedger: session.personaLedger,
-    principals: session.principals,
-    transport,
-    signal,
-    shouldStop,
-  })
-  const confirm = await confirmAutorizeAnomalies({
-    anomalies: replay.anomalies,
-    vault: graph.capturedWireVault,
-    principals: session.principals,
-    transport,
-    hostRolePremises: session.hostRolePremises,
-    canaryRunId: graph.canaryRegistry.runId,
-    signal,
-    shouldStop,
-    onEvent,
-    onConfirmed: outcome =>
-      persistMatrixTenancyFinding({
-        storage,
-        run,
-        assignment,
-        outcome,
-        secrets,
-        sink: findingSink,
-      }),
-  })
-  session.autorizeDossiers.push(...confirm.dossiers)
-  onEvent(
-    'autorize.pre_swarm.completed',
-    `Autorize pre-swarm stage completed (${confirm.confirmed.length} confirmed, ${confirm.dossiers.length} dossiers).`,
-    {
-      turnSource: session.turnSource,
-      fallbackActivated: fallback.activated,
-      fallbackFramesCaptured: fallback.framesCaptured,
-      framesConsidered: replay.framesConsidered,
-      armsSent: replay.armsSent,
-      anomaliesFound: replay.anomalies.length,
-      confirmed: confirm.confirmed.length,
-      dossiers: confirm.dossiers.length,
-      rejected: confirm.rejected,
-    },
-  )
-  return confirm
-}
-
-/**
- * `--no-llm` sweep transport over the run's breaker + broker. Every executed exchange is appended to `executed` as a
- * secret-free coverage tuple (id / origin / method / path / status / persona — never bodies or headers) so the
- * session close can run the SAME per-origin `coverage.closeSweep` the agentic engine runs.
- */
-function sweepTransport(
-  session: RunSession,
-  executed: RecordedRequestExchange[],
-): MatrixSweepTransport {
-  const { graph, run, assignment, grant, secrets, metrics } = session
-  const breaker = graph.originBudgetBreaker
-  const hooks = {
-    aborted: () => graph.signal.aborted,
-    emitQuarantined: (msg: string, detail: Record<string, string | number>) => {
-      try {
-        graph.storage.event(run.id, 'host.quarantined', msg, {
-          assignmentId: assignment.id,
-          ...detail,
-        })
-      } catch {
-        /* ignore if closed */
-      }
-    },
-  }
-  return async req => {
-    const ctx = { run, assignmentId: assignment.id, grant, secrets }
-    const { brokerReq } = toBrokerRequest(ctx, req, () => undefined, breaker.requestTimeoutMs)
-    const res = await sendThroughHostBreaker(breaker, req.origin, hooks, () =>
-      graph.broker.executeHttp(brokerReq, grant, graph.signal),
-    )
-    metrics.probesSent += 1
-    const saved = graph.exchangeRecorder.record({
-      assignmentId: assignment.id,
-      exchange: res,
-      secrets,
-      requestedPersona: req.principalId,
-    })
-    graph.storage.noteEndpointProbe({
-      runId: run.id,
-      scopeRevision: run.scopeRevision,
-      origin: res.origin,
-      method: res.method,
-      pathAndQuery: res.pathAndQuery,
-      testedClass: 'v10_matrix_sweep',
-      source: 'surface_probe',
-      status: res.status,
-    })
-    executed.push({
-      exchangeId: saved.id,
-      origin: res.origin,
-      method: res.method,
-      pathAndQuery: res.pathAndQuery,
-      status: res.status,
-      timestampMs: Date.now(),
-      ...(req.principalId ? { persona: req.principalId } : {}),
-    })
-    const finalPath = res.finalPathAndQuery ?? res.pathAndQuery
-    const finalUrl = res.finalOrigin && finalPath ? `${res.finalOrigin}${finalPath}` : undefined
-    return {
-      status: res.status,
-      exchangeId: saved.id,
-      headers: res.respHeaders,
-      bodyText: stripNamedSecrets(res.body, secrets),
-      durationMs: res.durationMs,
-      ...(finalUrl ? { finalUrl } : {}),
-      ...(res.redirectPaths?.length ? { redirectPaths: res.redirectPaths } : {}),
-      stateMutated:
-        MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300,
-    }
-  }
-}
-
 async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSummary> {
   const { graph, run, assignment, secrets, findingSink, metrics } = session
   const { storage, signal } = graph
-  const onEvent = (kind: string, message: string, detail: Record<string, unknown>): void => {
-    try {
-      storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail })
-    } catch {
-      /* ignore if closed */
-    }
-  }
+  const onEvent = sessionEventSink(session)
   const shouldStop = (): string | null =>
     signal.aborted ? 'aborted' : Date.now() >= session.deadlineMs ? 'timed_out' : null
   let sweep: MatrixSweepResult = {
@@ -432,53 +183,12 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
   const executed: RecordedRequestExchange[] = []
   try {
     recordSessionProtocolSurface(session)
-    if (session.approvedOrigins.length > 0 && !signal.aborted) {
-      const autorizeConfirm = await runPreSwarmAutorizeStage(session, executed)
-      // ONE authoritative pipeline for BOTH modes (enrich -> seed -> pre-sweep FK confirm -> sweep -> kernel confirm) over the run's registry + breaker.
-      const out = await runOption7MatrixSweepPipeline({
-        allowedOrigins: [...session.approvedOrigins],
-        routes: session.routes,
-        principals: session.principals,
-        transport: sweepTransport(session, executed),
-        wireCatalog: session.wireCatalog,
-        personaLedger: session.personaLedger,
-        obligations: session.obligations,
-        policyLeads: session.policyLeads,
-        sdlOperations: session.sdlOperations,
-        // Mode parity with the agentic lane: host-verified role premises gate privileged-read confirmation.
-        hostRolePremises: session.hostRolePremises,
-        ...(session.runtimeServerActions.length > 0
-          ? { runtimeServerActions: session.runtimeServerActions }
-          : {}),
-        repoDir: session.repoDir,
-        hostBreaker: graph.originBudgetBreaker,
-        canaryRunId: graph.canaryRegistry.runId,
-        signal,
-        shouldStop,
-        onEvent,
-        onConfirmed: outcome =>
-          persistMatrixTenancyFinding({
-            storage,
-            run,
-            assignment,
-            outcome,
-            secrets,
-            sink: findingSink,
-          }),
-      })
-      sweep = out.result
-      confirm = autorizeConfirm
-        ? {
-            confirmed: [...autorizeConfirm.confirmed, ...out.confirm.confirmed],
-            findingIds: [...autorizeConfirm.findingIds, ...out.confirm.findingIds],
-            remainingLeads: out.confirm.remainingLeads,
-            attempted: autorizeConfirm.attempted + out.confirm.attempted,
-            rejected: autorizeConfirm.rejected + out.confirm.rejected,
-            rejectedReasons: [...autorizeConfirm.rejectedReasons, ...out.confirm.rejectedReasons],
-            elapsedMs: autorizeConfirm.elapsedMs + out.confirm.elapsedMs,
-            ...(out.confirm.helperFaults ? { helperFaults: out.confirm.helperFaults } : {}),
-          }
-        : out.confirm
+    // ONE authoritative pre-swarm stage for BOTH modes (Autorize replay/confirm, then enrich -> seed -> pre-sweep FK
+    // confirm -> sweep -> kernel confirm) over the run's registry + breaker.
+    const out = await runSessionPreSwarmStage(session, executed, { reserveForInvestigator: false })
+    if (out.sweep && out.confirm && out.telemetry) {
+      sweep = out.sweep
+      confirm = out.confirm
       const tel = out.telemetry
       try {
         storage.addFact(run, assignment, {

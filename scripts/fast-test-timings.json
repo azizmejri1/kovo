@@ -620,7 +620,6 @@
   "tests/v8-seam3-receipt-fuzz.test.ts": 700,
   "tests/v8-wire-graph.test.ts": 400,
   "tests/v9-2persona-full-wiring-e2e.test.ts": 1800,
-  "tests/v9-browser-proxy-bridge.test.ts": 900,
   "tests/v9-causal-autocompiler.test.ts": 500,
   "tests/v9-durable-transcript.test.ts": 800,
   "tests/v9-formal-microkernel.test.ts": 200,

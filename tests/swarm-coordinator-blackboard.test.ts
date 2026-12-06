@@ -332,9 +332,9 @@ describe('AppKnowledgeIndex', () => {
 })
 
 describe('SwarmCoordinator', () => {
-  it('launches matrix sweep, World Scout, and the hunter floor concurrently at T=0, then ramps to the ceiling', async () => {
+  it('launches the World Scout and the hunter floor concurrently at T=0, then ramps to the ceiling', async () => {
     const routes = Array.from({ length: 10 }, (_, i) => route(A, 'GET', `/m${i}/{id}`))
-    const expected = 1 + 1 + 4 // matrix sweep + scout + hunterPoolMin
+    const expected = 1 + 4 // scout + hunterPoolMin (the $0 stage already finished inside RunSession)
     let entered = 0
     let release!: () => void
     const barrier = new Promise<void>(r => {
@@ -359,16 +359,12 @@ describe('SwarmCoordinator', () => {
         transcript: memorySink(),
         hunterPoolMin: 4,
         hunterPoolMax: 6,
-        matrixSweep: async () => {
-          await arrive()
-          return { anomalies: 0, confirmed: 0 }
-        },
       }),
       1_500,
       'T=0 parking deadlock',
     )
     assert.equal(entered, expected)
-    assert.deepEqual(result.matrixSweep, { anomalies: 0, confirmed: 0 })
+    assert.equal(result.autorizeUnits, 0)
     assert.equal(result.workers.filter(w => w.role === 'scout').length, 1)
     assert.equal(result.workers.filter(w => w.role === 'hunter').length, 10)
     assert.equal(result.peakConcurrency, 6)
@@ -451,18 +447,18 @@ describe('SwarmCoordinator', () => {
       transcript: memorySink(),
       hunterPoolMin: 2,
       hunterPoolMax: 2,
-      matrixSweep: async ({ blackboard }) => {
-        blackboard.recordConfirmedFinding({
+      // A kernel-confirmed pre-swarm (`RunSession` `$0` stage) finding fans out its Sibling-Sweep at launch.
+      preConfirmed: [
+        {
           findingId: 'mx-1',
           origin: A,
           method: 'GET',
           pathTemplate: '/files/{id}',
           oracle: 'tenancy_canary',
           summary: 'matrix',
-          workerId: 'matrix_sweep',
-        })
-        return { anomalies: 1, confirmed: 1 }
-      },
+          workerId: 'pre_swarm',
+        },
+      ],
     })
     assert.equal(result.confirmedFindings.length, 3)
     assert.equal(result.siblingSweepsSpawned, 2)

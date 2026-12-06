@@ -158,7 +158,6 @@ test('composeRun builds one frozen graph per run and fails fast instead of detac
   )
   assert.equal(graph.frontierStore.runId, run.id)
   assert.equal(graph.frontierStore.db, storage.client, 'frontier persists on the run DB handle')
-  assert.equal(graph.config.browserDiscovery, true)
   assert.equal(graph.backend, null, 'absent backend is an explicit null, not an optional field')
   assert.equal(graph.trace.get('seam.compose.run'), 1)
   assert.equal(graph.trace.get('seam.credprov.instances'), 1)

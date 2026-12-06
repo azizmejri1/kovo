@@ -7,13 +7,13 @@
  *      explicit tenant-context header reads (TS/JS/RB/PY) and adjacent route hints.
  *   2. `planTenantHeaderSwapSlots(input)` pairs distinct victim vs. attacker tenant header values
  *      (observed on wire or derived from matching ledger entities) with candidate read/tRPC/REST
- *      routes to produce bounded `MatrixSweepSlot`s (`<= 12`, capped by remaining `maxSlots`)
+ *      routes to produce bounded `MatrixSweepSlot`s (route-scaled `TENANT_HEADER_SWAP_SLOT_BUDGET`, capped by remaining `maxSlots`)
  *      adjudicated by the untouched `tenancy_canary` confirmation oracle.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative } from 'node:path'
 import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
-import { resolveTenantHeaderSwapSlotBudget, TENANT_HEADER_SWAP_SLOT_BUDGET } from '../run-safety-budgets.ts'
+import { resolveTenantHeaderSwapSlotBudget } from '../run-safety-budgets.ts'
 import type { MatrixSweepPersona, MatrixSweepSlot } from './matrix-sweep.ts'
 import { isTrpcPath, materializeMultiParamPath } from './matrix-sweep-protocol-slots.ts'
 import {
@@ -32,8 +32,6 @@ export interface PlanTenantHeaderSwapInput {
   readonly repoDir?: string | null; readonly staticHeaders?: readonly string[]; readonly staticHints?: readonly StaticTenantHeaderHint[]
   readonly victimEntries?: readonly PersonaObjectEntry[]; readonly maxSlots?: number
 }
-
-export const MAX_TENANT_HEADER_SLOTS = TENANT_HEADER_SWAP_SLOT_BUDGET.floor
 
 const SCAN_ROOTS: readonly string[] = ['src', 'packages', 'apps']
 const SKIP_DIRS: ReadonlySet<string> = new Set([

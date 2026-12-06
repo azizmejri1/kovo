@@ -370,7 +370,6 @@ describe('swarm hypothesis cutover', () => {
           principals,
           allowedOrigins: [ORIGIN],
           runtimeServerActions: [LIVE_ACTION],
-          matrixSweepEnabled: false,
           maxTurnsPerBranch: 2,
           swarmRuntime: { factLog, sandboxReplPool: pool },
           onEvent: (kind, _m, detail) => swarmEvents.push({ kind, ...(detail ? { detail } : {}) }),

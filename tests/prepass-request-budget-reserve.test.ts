@@ -16,10 +16,12 @@ import {
   buildMatrixSweepPlan,
   personasFromGridPrincipals,
 } from '../src/server/engine/matrix-sweep.ts'
+import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
 import {
   runOption7V9Engine,
   type Option7EngineDeps,
 } from '../src/server/engine/option7-coordinator.ts'
+import { resolveMatrixSweepSlotStop } from '../src/server/orchestration/run-session-pre-swarm.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
@@ -178,6 +180,10 @@ test('matrix plan: speculative /:id fallbacks over a 250-route static surface ar
   assert.ok(capSkips.length >= 1, 'cap emits structured skip telemetry')
 })
 
+/**
+ * The agentic RunSession order: the shared pre-swarm stage sweeps under the pre-investigator slot stop (as
+ * `runSessionPreSwarmStage` wires it over the run row), THEN the engine launches with the frozen `preSwarm` handoff.
+ */
 async function runEngine(phase0Spent: number) {
   let spent = phase0Spent,
     monoSends = 0,
@@ -185,6 +191,40 @@ async function runEngine(phase0Spent: number) {
     sweepEndSpent = phase0Spent
   const turns: number[] = [],
     events: string[] = []
+  const runStop = () => (spent >= RUN_BUDGET ? 'budget_exhausted' : null)
+  const onEvent = (kind: string) => {
+    events.push(kind)
+  }
+  const transport: Option7EngineDeps['transport'] = async req => {
+    spent += 1
+    if (req.path.startsWith('/api/mono/')) {
+      monoSends += 1
+      if (/\/module\d+\/[^/]+$/.test(req.path)) blindIdProbes += 1 // un-observed template hydrated with a fallback id
+      return { status: 404, exchangeId: `ex_${spent}`, bodyText: '{}' }
+    }
+    return { status: 200, exchangeId: `ex_${spent}`, bodyText: '{"ok":true}' }
+  }
+  const personaLedger = seededLedger(),
+    wireCatalog = new WireTemplateCatalog()
+  const slot = resolveMatrixSweepSlotStop({
+    runStop,
+    deadlineMs: Number.POSITIVE_INFINITY,
+    now: Date.now,
+    budgetRequests: RUN_BUDGET,
+    spentRequests: () => spent,
+    onEvent,
+  })
+  const pipeline = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [ORIGIN],
+    routes: ROUTES,
+    principals: PRINCIPALS,
+    transport,
+    wireCatalog,
+    personaLedger,
+    shouldStop: slot.shouldStop,
+    confirmShouldStop: runStop,
+    onEvent,
+  })
   const deps: Option7EngineDeps = {
     hostRolePremises: [],
     runId: `run_prepass_reserve_${phase0Spent}`,
@@ -193,23 +233,12 @@ async function runEngine(phase0Spent: number) {
     allowedOrigins: [ORIGIN],
     assetConcurrency: 1,
     maxTurnsPerBranch: 2,
-    personaLedger: seededLedger(),
-    wireCatalog: new WireTemplateCatalog(),
-    requestBudget: RUN_BUDGET,
-    spentRequests: () => spent,
-    shouldStop: () => (spent >= RUN_BUDGET ? 'budget_exhausted' : null),
-    onEvent: kind => {
-      events.push(kind)
-    },
-    transport: async req => {
-      spent += 1
-      if (req.path.startsWith('/api/mono/')) {
-        monoSends += 1
-        if (/\/module\d+\/[^/]+$/.test(req.path)) blindIdProbes += 1 // un-observed template hydrated with a fallback id
-        return { status: 404, exchangeId: `ex_${spent}`, bodyText: '{}' }
-      }
-      return { status: 200, exchangeId: `ex_${spent}`, bodyText: '{"ok":true}' }
-    },
+    personaLedger,
+    wireCatalog,
+    preSwarm: { matrixSweep: pipeline.result, confirmed: [], autorizeDossiers: [] },
+    shouldStop: runStop,
+    onEvent,
+    transport,
     verifier: async () => ({ verified: false, reason: 'control and variant identical' }),
     turnDriver: async req => {
       if (turns.length === 0) sweepEndSpent = spent // first LLM turn: every deterministic pre-investigator stage is done

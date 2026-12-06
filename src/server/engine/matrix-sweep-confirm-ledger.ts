@@ -97,7 +97,8 @@ export function recordUnattemptedAnomalies(
   }
 }
 
-function premiseIdentity(operationKey: string): string {
+/** Premise operation identity (`gql:<op>` / `trpc:<proc>` / the raw operation key), shared with Autorize. */
+export function premiseIdentity(operationKey: string): string {
   const raw = operationKey.trim()
   const gql = raw.indexOf('#gql:')
   if (gql >= 0) return raw.slice(gql + 1)

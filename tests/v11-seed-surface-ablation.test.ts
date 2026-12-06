@@ -221,6 +221,16 @@ const knowledgeByKind = (run: RunCapture): Record<string, number> =>
  * confirms only when the owner-only canary leaks (clean twin: properly scoped 2xx, no canary => rejected).
  * `kernel: 'real'` leaves the untouched confirmation kernel in charge.
  */
+/** A finished pre-swarm `$0` stage (synthetic: zero wire traffic, so `wire` stays the swarm's own probes). */
+const PRE_SWARM_HANDOFF: NonNullable<V9Option7ExecutionSeam['preSwarm']> = {
+  matrixSweep: {
+    sweepId: 'v10-matrix-sweep:pre-swarm', slotsPlanned: 3, slotsExecuted: 3, anomaliesFound: 0, leadsProduced: [], anomalies: [],
+    confirmedCount: 0, elapsedMs: 1, aborted: false,
+  },
+  confirmed: [],
+  autorizeDossiers: [],
+}
+
 async function runSeededEngine(
   t: TestContext, runId: string, opts: { only: boolean; vulnerable: boolean; kernel?: 'stand_in' | 'real' },
 ): Promise<RunCapture> {
@@ -263,7 +273,8 @@ async function runSeededEngine(
     routes: BASE_ROUTES,
     principals: PRINCIPALS,
     allowedOrigins: [ORIGIN],
-    matrixSweepEnabled: true,
+    // The `RunSession` pre-swarm `$0` stage's handoff (a seed-only ablation strips it; `TurnSource.drive()` skips the stage).
+    preSwarm: PRE_SWARM_HANDOFF,
     maxTurnsPerBranch: 4,
     policyLeads: SEAM_POLICY_LEADS,
     sdlOperations: SEAM_SDL_OPERATIONS,
@@ -324,8 +335,7 @@ test('engine: --seed-surface-only scopes the swarm to ONLY the seeded lead (no m
   assert.equal(byKind.guard_asymmetry ?? 0, 0, 'AuthXRay asymmetries are scoped to the seeded paths')
   const completed = vuln.events.find(e => e.kind === 'v9.option7.completed')?.detail
   assert.ok(completed, 'engine completed')
-  assert.equal(completed.matrixSweep, undefined, 'no matrix sweep')
-  assert.equal(vuln.swarmEvents.some(e => e.kind === 'swarm.matrix_parallel.completed'), false, 'no matrix-sweep fiber in the swarm')
+  assert.equal(completed.matrixSweep, undefined, 'no matrix sweep (the seed-only seam strips the pre-swarm handoff)')
   assert.deepEqual(vuln.firstInvestigatorRoutes(), [`GET ${SEED_PATH}`], 'the first swarm turn is on the seeded lead (T=0)')
   assert.ok(vuln.wire.length > 0 && vuln.wire.every(w => w.startsWith(`GET ${SEED_PATH}`)), `only the seeded surface is probed: ${vuln.wire.join(' | ')}`)
   assert.ok(vuln.verifierCalls() >= 1, 'the claim went through verify_finding to the verdict seam')
@@ -367,8 +377,7 @@ test('engine: --seed-surface without -only keeps full swarm discovery (hunter po
   }
   assert.ok(!full.events.some(e => e.kind === 'v9.option7.wb_static_matrix'), 'no engine-side white-box re-walk (the session owns it)')
   const sweep = full.events.find(e => e.kind === 'v9.option7.completed')?.detail?.matrixSweep as Record<string, unknown> | undefined
-  assert.ok(sweep && Number(sweep.slotsExecuted) > 0, `matrix sweep still runs: ${JSON.stringify(sweep)}`)
-  assert.ok(full.swarmEvents.some(e => e.kind === 'swarm.matrix_parallel.completed'), 'matrix-sweep fiber ran beside the swarm')
+  assert.ok(sweep && Number(sweep.slotsExecuted) > 0, `the pre-swarm matrix sweep handoff is kept: ${JSON.stringify(sweep)}`)
   const byKind = knowledgeByKind(full)
   assert.ok((byKind.role_premise ?? 0) >= 1 && (byKind.sdl_operation ?? 0) >= 1, `seam leads reach the swarm: ${JSON.stringify(byKind)}`)
   assert.ok((byKind.static_route ?? 0) >= 3, `static repo routes indexed: ${JSON.stringify(byKind)}`)
@@ -382,7 +391,7 @@ test('engine: --seed-surface without -only keeps full swarm discovery (hunter po
   await maybeRunV9Option7Engine({
     hostRolePremises: [],
     storage: { event: (_r, kind) => { events.push({ kind }) }, listEndpoints: () => [], run: id => ({ id, approvedPersonaIds: [] }) },
-    routes: BASE_ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], matrixSweepEnabled: false,
+    routes: BASE_ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN],
     v9Transport: async () => ({ status: 200, exchangeId: 'ex', bodyText: '{}' }), v9Verifier: async () => ({ verified: false, reason: 'n/a' }),
     v9TurnDriver: async () => [act({ tool: 'complete', summary: 'n/a' })],
   }, { id: 'run_unseeded' })

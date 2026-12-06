@@ -33,10 +33,10 @@ import {
   normTenantId,
   safeWireHeaders,
   sendCapturedFrame,
-  withHeaderOverride,
   type AutorizeAnomalyDossier,
 } from './autorize-confirm-helpers.ts'
 import type { AutorizeAnomaly } from './autorize-diff.ts'
+import { withReplayHeaderOverride } from './autorize-replay-helpers.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import { openFloorProofPlan } from './matrix-sweep-confirm-helpers.ts'
@@ -179,13 +179,13 @@ export async function confirmAutorizeAnomalies(
       const listBase = safeWireHeaders(listAnchor.requestHeaders)
       const swap = anomaly.tenantHeaderSwap
       const victimListHdrs = swap
-        ? withHeaderOverride(listBase, swap.headerName, swap.victimValue)
+        ? withReplayHeaderOverride(listBase, swap.headerName, swap.victimValue)
         : listBase
       const attackerListHdrs = swap
-        ? withHeaderOverride(listBase, swap.headerName, swap.attackerValue)
+        ? withReplayHeaderOverride(listBase, swap.headerName, swap.attackerValue)
         : listBase
       const probeHdrs = swap
-        ? withHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
+        ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
         : baseHeaders
       const victimList = await sendCapturedFrame(rec, listAnchor, victimActor.id, victimListHdrs)
       const victimIds =
@@ -258,7 +258,7 @@ export async function confirmAutorizeAnomalies(
       const rbHdrs = safeWireHeaders(readback.requestHeaders)
       const swap = anomaly.tenantHeaderSwap
       const mutHdrs = swap
-        ? withHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
+        ? withReplayHeaderOverride(baseHeaders, swap.headerName, swap.victimValue)
         : baseHeaders
       const victimCanary = mintHostTenancyCanary(victimActor.id)
       const mutCanary = mintHostTenancyCanary(attackerActor.id, 'attacker_mutation')

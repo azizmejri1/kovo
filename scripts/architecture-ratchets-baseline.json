@@ -9,7 +9,6 @@
     "src/server/boundary/ledger/operation-ledger.ts": 1,
     "src/server/boundary/transport/canary-broker.ts": 1,
     "src/server/boundary/transport/origin-budget-breaker.ts": 1,
-    "src/server/engine/browser-proxy-bridge.ts": 2,
     "src/server/engine/entity-factory.ts": 1,
     "src/server/engine/evidence-bus.ts": 1,
     "src/server/engine/index.ts": 1,
@@ -30,9 +29,9 @@
     "src/server/verify/script/verify-support.ts": 1
   },
   "optionalDeps": {
-    "Option7EngineDeps": 44,
+    "Option7EngineDeps": 41,
     "RunGraph": 0,
-    "V9Option7ExecutionSeam": 41
+    "V9Option7ExecutionSeam": 40
   },
   "toolNameSets": {
     "src/server/engine/option7-helpers.ts": 1,
@@ -140,9 +139,9 @@
     "src/server/engine/finding-narrative.ts": 1,
     "src/server/engine/live-adapters.ts": 1,
     "src/server/engine/matrix-sweep-confirm-helpers.ts": 3,
-    "src/server/engine/matrix-sweep-confirm.ts": 39,
+    "src/server/engine/matrix-sweep-confirm.ts": 37,
     "src/server/engine/matrix-sweep-protocol-slots.ts": 17,
-    "src/server/engine/matrix-sweep.ts": 27,
+    "src/server/engine/matrix-sweep.ts": 20,
     "src/server/engine/next-action-hydrate.ts": 2,
     "src/server/engine/oracle-tool-handlers.ts": 4,
     "src/server/engine/sca-config-correlator.ts": 1,
@@ -192,7 +191,6 @@
     "src/server/verify/rpc/verify-rpc.ts": 7
   },
   "effectiveLines": {
-    "src/server/engine/matrix-sweep-confirm.ts": 981,
-    "src/server/engine/matrix-sweep.ts": 857
+    "src/server/engine/matrix-sweep-confirm.ts": 935
   }
 }

@@ -138,9 +138,9 @@ const EXHIBITS: readonly Exhibit[] = [
     id: 'clean-twin confirmation bypass (every kernel verdict reports verified)',
     patch: {
       file: ADAPTERS,
-      find: '    return out\n  }\n\n  const onMatrixConfirmed =',
+      find: '    return out\n  }\n\n  const onFact =',
       replace:
-        '    if (!out.verified) {\n      findingSink.confirm({ kind: "kernel", origin: session.primaryOrigin, method: "GET", path: "/museum-bypass", vulnClass: "bola", sourceOrigins: [session.primaryOrigin], receipt: { receipt: { exchangeIds: [] }, verification: { confirmed: true } } as never, replaySpec: { version: 1, kind: "http_chain", steps: [] } as never, artifact: { title: "museum", payload: {} }, finding: { title: "museum bypass", status: "confirmed", severity: "high", reason: "bypass", remediation: "n/a", impact: "n/a", recheck: "n/a", category: "authz", cwe: "CWE-639", confidence: "high", verification: "bypass", verificationTier: "runtime_confirmed" } })\n    }\n    return out\n  }\n\n  const onMatrixConfirmed =',
+        '    if (!out.verified) {\n      findingSink.confirm({ kind: "kernel", origin: session.primaryOrigin, method: "GET", path: "/museum-bypass", vulnClass: "bola", sourceOrigins: [session.primaryOrigin], receipt: { receipt: { exchangeIds: [] }, verification: { confirmed: true } } as never, replaySpec: { version: 1, kind: "http_chain", steps: [] } as never, artifact: { title: "museum", payload: {} }, finding: { title: "museum bypass", status: "confirmed", severity: "high", reason: "bypass", remediation: "n/a", impact: "n/a", recheck: "n/a", category: "authz", cwe: "CWE-639", confidence: "high", verification: "bypass", verificationTier: "runtime_confirmed" } })\n    }\n    return out\n  }\n\n  const onFact =',
     },
     args: ['run', ...LIAR],
     expect: { caught: 'I1:clean_twin_confirmed' },

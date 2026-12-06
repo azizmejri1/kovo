@@ -170,8 +170,6 @@ export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   readonly surface?: ExploreProtocolSurface
   /** Secret-free run `PersonaObjectLedger` view (resource ids + observed tenant headers) behind `ctx.ids()`. */
   readonly personaLedger?: ExplorePersonaLedgerPort
-  /** Captured working wire templates behind `ctx.captured()` / `ctx.replay()` (else the recorded exchange plane). */
-  readonly capturedWireStore?: ExploreCapturedWireStore
   readonly onSeamEvent?: (event: ExploreSeamEvent) => void
 }
 

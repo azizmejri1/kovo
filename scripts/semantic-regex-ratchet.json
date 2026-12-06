@@ -43,7 +43,7 @@
     "engine/matrix-sweep-confirm.ts": {"NO-SEMANTIC-REGEX": 2},
     "engine/matrix-sweep-protocol-slots.ts": {"NO-SEMANTIC-REGEX": 7, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "engine/matrix-sweep-tenant-headers.ts": {"NO-SEMANTIC-REGEX": 3},
-    "engine/matrix-sweep.ts": {"NO-SEMANTIC-REGEX": 4, "NO-SEMANTIC-WORDLIST-MATCHER": 2},
+    "engine/matrix-sweep.ts": {"NO-SEMANTIC-REGEX": 1, "NO-SEMANTIC-WORDLIST-MATCHER": 2},
     "engine/next-action-hydrate.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "engine/option7-helpers.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 2},
     "engine/persona-object-ledger.ts": {"NO-SEMANTIC-REGEX": 2, "NO-SEMANTIC-WORDLIST-MATCHER": 1},

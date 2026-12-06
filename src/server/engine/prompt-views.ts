@@ -13,6 +13,7 @@ import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import { allocatePromptBudget, promptLineChars, type PromptLane } from './prompt-budget.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import type { ExploreProtocolFrame } from '../verify/rpc/explore-rpc-protocol.ts'
 import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 
 export interface PersonaWorldStateInput {
@@ -22,6 +23,8 @@ export interface PersonaWorldStateInput {
   readonly wireCatalog?: Pick<WireTemplateCatalog, 'topTemplates' | 'size'> | null
   /** High-signal captured anomalies (captured-wire store rows) rendered with their `captureId` + host exchange ids. */
   readonly capturedAnomalies?: readonly LiveWireAnomaly[]
+  /** Plane-1 captured tRPC frames (`RunGraph.capturedWireVault`): Live Wire Contract transformer fallback. */
+  readonly capturedTrpcFrames?: readonly ExploreProtocolFrame[]
   readonly allowedOrigins?: readonly string[]
   readonly maxChars?: number
 }
@@ -235,7 +238,9 @@ export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
     : []
   const tenantHeaders = input.personaLedger?.listTenantHeaders?.() ?? []
   const anomalies = input.capturedAnomalies ?? []
-  if (entries.length === 0 && templates.length === 0 && tenantHeaders.length === 0 && anomalies.length === 0) return ''
+  const capturedTrpcFrames = input.capturedTrpcFrames ?? []
+  const noWire = templates.length === 0 && tenantHeaders.length === 0 && anomalies.length === 0 && capturedTrpcFrames.length === 0
+  if (entries.length === 0 && noWire) return ''
   const grouped = new Map<string, { ownerPersona: string; tenant: string; role: string; items: PersonaObjectEntry[] }>()
   for (const entry of entries) {
     const key = `${entry.ownerPersona.toLowerCase()}|${entry.tenant}|${entry.role}`
@@ -252,7 +257,9 @@ export function renderPersonaWorldState(input: PersonaWorldStateInput): string {
       header: 'Known non-secret object IDs by persona (use for cross-org and intra-tenant role/secondary-FK differential checks):',
       items: groups.map(g => `- ${g.ownerPersona} [tenant=${g.tenant} role=${g.role}]: ${g.items.map(objectRef).join(', ')}`),
     },
-    ...liveWireContractLanes({ wireTemplates: templates, tenantHeaders, anomalies, formatTemplate: formatWireExemplarSummary }),
+    ...liveWireContractLanes({
+      wireTemplates: templates, tenantHeaders, anomalies, capturedTrpcFrames, formatTemplate: formatWireExemplarSummary,
+    }),
   ]
   const budget = clampBudget(input.maxChars, DEFAULT_WORLD_STATE_BUDGET)
   return allocatePromptBudget(budget, lanes, { surface: 'persona_world_state', cost: promptLineChars }).text

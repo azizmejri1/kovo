@@ -227,7 +227,6 @@ test('B3: a run stop unwinding a branch turn mid-execution still flushes the dur
       allowedOrigins: [ORIGIN],
       assetConcurrency: 1,
       maxTurnsPerBranch: 3,
-      matrixSweepEnabled: false,
       turnDriver: driver,
       transport: async () => {
         wireSends += 1

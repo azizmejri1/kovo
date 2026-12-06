@@ -95,18 +95,6 @@ const SHARE_OR_GRANT_RE = /(?:share|unshare|grant|revoke|invite|publish|unpublis
 const SHARE_ONLY_RE = /(?:share|unshare|grant|invite|publish|unpublish|makepublic|visibility|collaborator)/i
 const LEADING_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/.*)$/i
 const TEMPLATE_PARAM_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[\[?(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*\]?\])/
-const AUTH_OP_SKIP_RE = /(?:^|[._/-])(?:login|logout|signin|signout|signup|register|resetpassword|forgotpassword|verifyemail|refresh|oauth|callback|health|ping|version|csrf|public)(?:$|[._/-])/i
-const PRIVILEGED_READ_OP_RE = /(?:api[-_]?keys?|billing|invoices?|subscription|admin|owner|sso|saml|oidc|scim|webhooks?|tokens?|secrets?|audit|roles?|permissions?|settings?)/i
-const TRPC_ROUTE_RE = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*(?:\.[A-Za-z_$][\w$-]*)*)$/i
-const TRPC_MUT_ACTION_RE = /^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove|destroy|archive|restore|invite|revoke|rotate|promote|demote|transfer|enable|disable|toggle|send|sign|publish|unpublish|share|unshare|grant|cancel|submit)/i
-const TRPC_LIST_ACTION_RE = /^(?:list|listAll|getAll|findAll|findMany|all|index|search|query|count|stats|find)$/i
-const TRPC_UPDATE_ACTION_RE = /^(?:update|edit|patch|rename|archive)[A-Z0-9_]*$/i
-const GQL_VIEWER_RE = /^(?:me|viewer|self|whoami|currentUser|currentWorkspace|currentWorkspaceMember|myProfile|profile|session|account)$/i
-const GQL_PATH_RE = /^\/(?:api\/)?(?:graphql|gql|graphiql|graphql-api)$/i, GQL_META_PATH_RE = /^\/(?:api\/)?metadata$/i
-const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/, GQL_GENERIC_RE = /^(?:node|record|entity|object|item)$/i
-const GQL_LIST_PREFIX_RE = /^(?:list|findMany|getAll|getMany|all)[A-Z]/, GQL_NON_PLURAL_S_RE = /(?:status|address|settings|access|auth|metrics|health|progress|alias|basis|exists|success|anonymous)$/i
-const API_REST_PREFIX_RE = /^\/(?:api|v\d+|rest)\//i
-const REST_READ_SKIP_RE = /(?:^|\/)(?:auth|login|logout|signin|signout|signup|session|me|self|profile|health|ping|metrics|version|csrf|public|_next|assets|static|graphql|gql|metadata|trpc)(?:\/|$)/i
 const ENTITY_ID_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|email|[a-z0-9]+(?:Id|_id))$/
 /** V11-M4: the planner's only role order (no numeric ROLE_RANK); anon/opaque roles rank -1, never 1. Kernel orders opaque roles by lattice. */
 const ROLE_TIERS: readonly (readonly string[])[] = [['superadmin'], ['owner'], ['admin'], ['manager', 'editor', 'billing'], ['member', 'user'], ['viewer', 'readonly', 'guest']]
@@ -179,16 +167,6 @@ function findHydratedRoute(routes: readonly GridRoute[], entityKind: string | nu
 const makeReadSlot = (slotId: string, crossAttacker: MatrixSweepPersona, victimPersona: string | null, victimTenant: string, request: MatrixSweepRequest, reason: string): MatrixSweepSlot => ({ slotId, kind: 'cross_tenant_primary_id', oracleId: 'tenancy_canary', mode: 'read', attackerPersona: crossAttacker.persona, victimPersona, attackerTenant: crossAttacker.tenant, victimTenant, request, canaryRole: 'victim_seed', requiresExplicitPremise: false, requiredRole: null, reason })
 const makeFkSlot = (slotId: string, attacker: MatrixSweepPersona, victimPersona: string | null, victimTenant: string, request: MatrixSweepRequest, reason: string): MatrixSweepSlot => ({ slotId, kind: 'cross_tenant_secondary_fk', oracleId: 'tenancy_canary', mode: 'write', attackerPersona: attacker.persona, victimPersona, attackerTenant: attacker.tenant, victimTenant, request, canaryRole: 'attacker_mutation', requiresExplicitPremise: false, requiredRole: null, reason })
 const makeIntraSlot = (slotId: string, intraActor: MatrixSweepPersona, victimTenant: string, request: MatrixSweepRequest, requiredRole: string, reason: string, opts?: { readonly victimPersona?: string | null; readonly massAssignmentFields?: readonly string[] }): MatrixSweepSlot => ({ slotId, kind: opts?.massAssignmentFields?.length ? 'permissive_mass_assignment' : 'intra_tenant_role_premise', oracleId: 'intra_tenant_rbac_bfla', mode: 'bfla', attackerPersona: intraActor.persona, victimPersona: opts?.victimPersona ?? null, attackerTenant: victimTenant, victimTenant, request, canaryRole: 'none', requiresExplicitPremise: true, requiredRole, ...(opts?.massAssignmentFields?.length ? { massAssignmentFields: opts.massAssignmentFields } : {}), reason })
-function pickEntityVictimEntry(entity: string, entries: readonly PersonaObjectEntry[], allowFallback: boolean): PersonaObjectEntry | undefined {
-  if (entries.length === 0) return undefined
-  const norm = entity.trim().toLowerCase().replace(/[^a-z0-9]/g, '').replace(/s$/, '')
-  if (norm.length >= 2) {
-    const exact = entries.find(e => e.entityKind.trim().toLowerCase().replace(/s$/, '') === norm && isPrimaryIdField(e.fieldName))
-      ?? entries.find(e => e.entityKind.trim().toLowerCase().replace(/s$/, '') === norm || normKey(e.fieldName).replace(/id$/, '').replace(/s$/, '') === norm)
-    if (exact) return exact
-  }
-  return allowFallback ? (entries.find(e => isPrimaryIdField(e.fieldName)) ?? entries[0]) : undefined
-}
 function planHydratedFallbacks(
   routes: readonly GridRoute[], policyLeads: readonly MissingRoleGuardLead[], victimEntries: readonly PersonaObjectEntry[],
   victimExemplarCount: number, victimTenant: string, victimOwner: MatrixSweepPersona | undefined,

@@ -395,6 +395,8 @@ export function swarmModuleIsDead(
 }
 
 export interface SwarmPlanOptions {
+  /** Pre-planned Tier-0 units (the pre-swarm `$0` Autorize dossiers' `autorize/*` units), ahead of every module. */
+  readonly leadUnits?: readonly SwarmWorkUnit[]
   /** White-box route-bound sink hypotheses (`SessionStaticSurface.sinkHypotheses`): Tier-0 `hyp/*` units. */
   readonly hypotheses?: readonly SwarmSinkHypothesisRef[]
   /** Host-known protocol clusters (Server Actions, tRPC, GraphQL, mutating REST): Tier-1 `proto/*` units. */
@@ -450,7 +452,8 @@ function signalTarget(
  * per-origin rank, then origin order — so policy-lead / protocol-mutation modules run before plain GET surface.
  * Route-less origins get `/`. Signals only re-rank modules that exist; they never mint work for unknown modules.
  * Observed all-404 modules rank after every live module. After the first origin-coverage wave come the Tier-0 `hyp/*`
- * sink-hypothesis units (white-box runs) and the Tier-1 `proto/*` protocol cluster units, then the remaining modules.
+ * sink-hypothesis units (white-box runs) and the Tier-1 `proto/*` protocol cluster units, then the remaining modules;
+ * pre-planned `plan.leadUnits` (Tier-0 `autorize/*` anomaly units) precede everything.
  */
 export function planSwarmWorkUnits(
   origins: readonly string[],
@@ -526,6 +529,7 @@ export function planSwarmWorkUnits(
     claimKey: swarmClaimKey(c.origin, c.module),
   })
   return [
+    ...(plan.leadUnits ?? []),
     ...firstRound.map(routeUnit),
     ...hypothesisUnits,
     ...planProtocolUnits(origins, plan.protocols ?? []),

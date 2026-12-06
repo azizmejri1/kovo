@@ -22,6 +22,7 @@ import {
   routeFamilyOf,
 } from './captured-wire-vault.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
+import { premiseIdentity } from './matrix-sweep-confirm-ledger.ts'
 import { rankOfRole } from './matrix-sweep.ts'
 import type {
   SweepActorProfile,
@@ -45,6 +46,13 @@ export interface AutorizeAnomalyDossier {
   readonly victimTenant: string
   readonly attackerTenant: string
   readonly hostExchangeIds: readonly string[]
+  /** Structured replay arms (owner baseline, attacker probe, anonymous control, attacker own-context baseline). */
+  readonly armExchangeIds: {
+    readonly owner: string | null
+    readonly probe: string
+    readonly anon: string
+    readonly attackerBaseline: string | null
+  }
   readonly findingId?: string
   readonly rejectedBy?: string | null
   readonly reason: string
@@ -57,18 +65,6 @@ export const normTenantId = (v: string | null | undefined): string =>
 export const safeWireHeaders = (h: Readonly<Record<string, string>>): Record<string, string> => ({
   ...captureRequestHeaders(h).headers,
 })
-
-export function withHeaderOverride(
-  base: Readonly<Record<string, string>>,
-  name: string,
-  value: string,
-): Record<string, string> {
-  const out: Record<string, string> = {}
-  const lc = name.toLowerCase()
-  for (const [k, v] of Object.entries(base)) if (k.toLowerCase() !== lc) out[k] = v
-  out[lc] = value
-  return out
-}
 
 export function makeAutorizeDossier(
   a: AutorizeAnomaly,
@@ -93,16 +89,14 @@ export function makeAutorizeDossier(
     attackerPersona: a.attackerPersona,
     victimTenant: a.victimTenant,
     attackerTenant: a.attackerTenant,
+    armExchangeIds: {
+      owner: a.hostExchangeIds.owner,
+      probe: a.hostExchangeIds.variant,
+      anon: a.hostExchangeIds.anon,
+      attackerBaseline: a.hostExchangeIds.ownCtx ?? null,
+    },
     ...extra,
   }
-}
-
-function premiseIdentity(operationKey: string): string {
-  const raw = operationKey.trim()
-  const gql = raw.indexOf('#gql:')
-  if (gql >= 0) return raw.slice(gql + 1)
-  const trpc = /^(?:(?:GET|POST|ANY)\s+)?(?:\/(?:[^?\s#]*\/)?)?trpc[/:]([^\s?#]+)$/i.exec(raw)
-  return trpc ? `trpc:${trpc[1]}` : raw
 }
 
 export function matchHostRolePremise(

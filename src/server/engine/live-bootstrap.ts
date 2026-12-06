@@ -60,7 +60,6 @@ export interface V9LiveMetrics {
 export interface LiveRunConfig {
   readonly maxDurationMs: number
   readonly turnTimeouts: V9TurnTimeoutOverrides
-  readonly browserDiscovery: boolean
 }
 export interface RunFindingSinkSlot {
   bind(deps: Omit<Parameters<typeof createFindingSink>[0], 'storage' | 'run'>): FindingSink

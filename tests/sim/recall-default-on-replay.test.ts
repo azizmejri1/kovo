@@ -1,10 +1,11 @@
 /**
- * C17 Default-ON Swarm + Parallel Lane 0 Matrix Sweep `$0`-LLM replay gate (auto-run by `scripts/sim-gate.sh`).
+ * C17 Default-ON Swarm + pre-swarm `$0` matrix-sweep handoff replay gate (auto-run by `scripts/sim-gate.sh`).
  *
  * Guards the REAL production default (zero pipeline feature flags):
- *   1. Seam defaults: zero Recall/pipeline env flags remain (retired opt-outs are inert) and browser discovery is built.
- *   2. Engine flow (deterministic stub turn driver, in-process): parallel Lane 0 `$0`-LLM matrix sweep + SwarmCoordinator
- *      workers + unified `verify_finding` + byte-stable KV prefix + durable transcript invariant.
+ *   1. Seam defaults: zero Recall/pipeline env flags remain (retired opt-outs are inert).
+ *   2. Engine flow (deterministic stub turn driver, in-process): the shared `$0`-LLM matrix-sweep pipeline finishes
+ *      BEFORE the swarm (C24 `RunSession` pre-swarm stage) and hands off to SwarmCoordinator workers + unified
+ *      `verify_finding` + byte-stable KV prefix + durable transcript invariant.
  *   3. Execution end-to-end: every `recallProfile: 'v10-default-on'` cassette replays through the real
  *      `Execution` + live loopback app at $0.00 / 0 tokens and kernel-confirms via `verify_finding`.
  */
@@ -17,8 +18,10 @@ import {
   type InvestigatorAction,
   type Option7TurnRequest,
 } from '../../src/server/engine/option7-coordinator.ts'
+import type { MissingRoleGuardLead } from '../../src/server/discovery/audit/policy-model-extractor.ts'
+import { runOption7MatrixSweepPipeline } from '../../src/server/engine/matrix-sweep-confirm.ts'
 import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
-import { buildV9LiveRepoBashAndBrowserSeam } from '../../src/server/engine/repo-bash.ts'
+import { buildV9LiveRepoBashSeam } from '../../src/server/engine/repo-bash.ts'
 import {
   applyEnv,
   DEFAULT_ON_RECALL_PROFILE,
@@ -58,22 +61,9 @@ test('default profile: zero Recall env flags remain, and the retired opt-outs ar
     )
     for (const optOut of ['0', 'false', 'off', 'no']) {
       const env = Object.fromEntries(RETIRED_RECALL_FLAGS.map(f => [f, optOut]))
-      const seam = buildV9LiveRepoBashAndBrowserSeam({
-        repoDir: null,
-        runId: 'run_sim_retired_opt_out',
-        allowedOrigins: ['http://127.0.0.1:4701'],
-        env,
-      })
-      assert.ok(seam.browser, `'${optOut}' on a retired Recall flag must not skip browser discovery`)
+      // Retired flags are inert: the live seam extras depend only on the repo + backend, never on a Recall env flag.
+      assert.deepEqual(buildV9LiveRepoBashSeam({ repoDir: null, runId: 'run_sim_retired_opt_out', env }), {})
     }
-
-    const seam = buildV9LiveRepoBashAndBrowserSeam({
-      repoDir: null,
-      runId: 'run_sim_default_on_seam',
-      allowedOrigins: ['http://127.0.0.1:4701'],
-    })
-    assert.ok(seam.browser, 'unconditional browser discovery launch must be built')
-    assert.deepEqual(seam.browser.entryUrls, ['http://127.0.0.1:4701/'])
   }))
 
 const ORIGIN = 'http://127.0.0.1:4702'
@@ -134,13 +124,14 @@ const PRINCIPALS: readonly GridPrincipal[] = [
   },
 ]
 
-test('C17 default-ON engine flow: parallel Lane 0 matrix sweep + SwarmCoordinator + verify_finding + byte-stable KV prefix', () =>
+test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoordinator + verify_finding + byte-stable KV prefix', () =>
   withDefaultOnEnv(async () => {
     const roleByPersona = new Map<string, string>([
       ['org_a_owner', 'owner'],
       ['org_a_member', 'member'],
     ])
     let exSeq = 0
+    const matrixConfirmed: string[] = []
     const transport = async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
       const exchangeId = `host_ex_${++exSeq}`
       const p = req.principalId ?? 'anon'
@@ -173,9 +164,48 @@ test('C17 default-ON engine flow: parallel Lane 0 matrix sweep + SwarmCoordinato
       return { status: 404, exchangeId, bodyText: '{"error":"not_found"}' }
     }
 
+    const policyLeads: MissingRoleGuardLead[] = [
+      {
+        id: 'pl_1',
+        language: 'typescript',
+        resource: 'membership',
+        file: 'routes/membership.ts',
+        line: 10,
+        enclosingSymbol: 'patchMembership',
+        operationHint: 'PATCH /membership',
+        routeHint: 'PATCH /membership',
+        requiredRoles: ['owner'],
+        guardedSiblings: [],
+        confidence: 'high',
+        reason: 'role_defining_mutation',
+        rolePremise: {
+          kind: 'whitebox_guard_premise',
+          resource: 'membership',
+          operationHint: 'PATCH /membership',
+          requiredRoles: ['owner'],
+          file: 'routes/membership.ts',
+          line: 10,
+          evidenceSummary: 'role write without owner check',
+        },
+      },
+    ]
+    // The shared pre-swarm stage (`RunSession`) runs the ONE matrix-sweep pipeline before the swarm launches.
+    const sweep = await runOption7MatrixSweepPipeline({
+      allowedOrigins: [ORIGIN],
+      routes: ROUTES,
+      principals: PRINCIPALS,
+      transport,
+      policyLeads,
+      hostRolePremises: [],
+      canaryRunId: 'run_sim_c17_default_on_engine',
+      onConfirmed: outcome => {
+        const findingId = `mxs_persisted_${matrixConfirmed.length + 1}`
+        matrixConfirmed.push(`${findingId}:${outcome.method} ${outcome.path}`)
+        return { findingId, created: true }
+      },
+    })
     const reqsByBranch = new Map<string, Option7TurnRequest[]>()
     const verifyOuts: Array<Record<string, unknown>> = []
-    const matrixConfirmed: string[] = []
     const result = await runOption7V9Engine({
       hostRolePremises: [],
       runId: 'run_sim_c17_default_on_engine',
@@ -184,35 +214,11 @@ test('C17 default-ON engine flow: parallel Lane 0 matrix sweep + SwarmCoordinato
       allowedOrigins: [ORIGIN],
       assetConcurrency: 2,
       maxTurnsPerBranch: 6,
-      policyLeads: [
-        {
-          id: 'pl_1',
-          language: 'typescript',
-          resource: 'membership',
-          file: 'routes/membership.ts',
-          line: 10,
-          enclosingSymbol: 'patchMembership',
-          operationHint: 'PATCH /membership',
-          routeHint: 'PATCH /membership',
-          requiredRoles: ['owner'],
-          guardedSiblings: [],
-          confidence: 'high',
-          reason: 'role_defining_mutation',
-          rolePremise: {
-            kind: 'whitebox_guard_premise',
-            resource: 'membership',
-            operationHint: 'PATCH /membership',
-            requiredRoles: ['owner'],
-            file: 'routes/membership.ts',
-            line: 10,
-            evidenceSummary: 'role write without owner check',
-          },
-        },
-      ],
-      onMatrixConfirmed: outcome => {
-        const findingId = `mxs_persisted_${matrixConfirmed.length + 1}`
-        matrixConfirmed.push(`${findingId}:${outcome.method} ${outcome.path}`)
-        return { findingId, created: true }
+      policyLeads,
+      preSwarm: {
+        matrixSweep: sweep.result,
+        confirmed: sweep.confirm.confirmed.map((outcome, i) => ({ outcome, findingId: `mxs_persisted_${i + 1}` })),
+        autorizeDossiers: [],
       },
       transport,
       onTurn: rec => {
@@ -251,13 +257,15 @@ test('C17 default-ON engine flow: parallel Lane 0 matrix sweep + SwarmCoordinato
       },
     })
 
-    // Parallel Lane 0 matrix sweep ran default-ON and confirmed PATCH /membership.
-    assert.ok(result.matrixSweep, 'default-ON C17 engine must run parallel Lane 0 matrix sweep')
+    // The pre-swarm matrix sweep ran default-ON, confirmed PATCH /membership, and rode into the engine result + ledgers.
+    assert.ok(result.matrixSweep, 'default-ON C17 engine must carry the pre-swarm matrix sweep')
     assert.ok(
       result.matrixSweep.slotsExecuted > 0,
       `matrix sweep must execute slots, got ${JSON.stringify(result.matrixSweep)}`,
     )
     assert.deepEqual(matrixConfirmed, ['mxs_persisted_1:PATCH /membership'])
+    assert.ok(result.confirmedFindings.some(f => f.findingId === 'mxs_persisted_1'), 'pre-swarm confirmation on the engine ledger')
+    assert.ok(result.swarm.siblingSweepsSpawned >= 1, 'a pre-swarm confirmation fans out its Sibling-Sweep worker')
 
     // SwarmCoordinator ran workers, preserved durable transcripts, and rejected clean verify_finding calls cleanly.
     assert.ok(result.swarm.workers.length >= 1, 'SwarmCoordinator must run workers')

@@ -5,7 +5,8 @@
  * context-window ceiling `APP_KNOWLEDGE_BRIEFING_MAX_CHARS`); every dropped row is counted in `truncated`.
  *
  * Live Wire Contract & Captured Anomalies (`liveWireContractLanes`): budget lanes for the Persona World State page —
- * the detected tRPC transformer (`superjson` | `plain`, from captured wire through the shared slot codec) with its
+ * the detected tRPC transformer (`superjson` | `plain`, from the Plane-2 templates, else the run's Plane-1 captured tRPC
+ * frames, through the shared slot codec) with its
  * exact GET / POST wire template, each persona's observed non-secret tenant headers, high-signal captured anomalies
  * pointing at `ctx.captured()` / `ctx.replay()` with their pre-recorded `hostExchangeId`s, and every working wire
  * template ranked by richness (the page allocator trims and counts the remainder).
@@ -208,6 +209,8 @@ export interface LiveWireContractInput {
   readonly wireTemplates?: readonly WireExemplar[]
   readonly tenantHeaders?: readonly LiveWireTenantHeader[]
   readonly anomalies?: readonly LiveWireAnomaly[]
+  /** Plane-1 captured tRPC frames (`RunGraph.capturedWireVault`): transformer fallback when no template carries one. */
+  readonly capturedTrpcFrames?: readonly ExploreProtocolFrame[]
   /** One-line renderer for a working template (the Persona World State exemplar format). */
   readonly formatTemplate?: (ex: WireExemplar) => string
 }
@@ -242,8 +245,14 @@ export function detectWireTrpcTransformer(
   return verdict === undefined ? undefined : verdict ? 'superjson' : 'plain'
 }
 
-function wireContractRows(templates: readonly WireExemplar[]): string[] {
-  const transformer = detectWireTrpcTransformer(templates)
+function wireContractRows(
+  templates: readonly WireExemplar[],
+  capturedTrpcFrames: readonly ExploreProtocolFrame[],
+): string[] {
+  const captured = detectTrpcSuperjson(capturedTrpcFrames)
+  const transformer =
+    detectWireTrpcTransformer(templates) ??
+    (captured === undefined ? undefined : captured ? 'superjson' : 'plain')
   if (!transformer) return []
   const input = transformer === 'superjson' ? '{"json":<input>}' : '<input>'
   const rows = [
@@ -291,7 +300,7 @@ export function liveWireContractLanes(input: LiveWireContractInput): PromptLane[
       id: 'live_wire_contract',
       priority: 1,
       header: 'Live Wire Contract (captured protocol framing; reuse it verbatim):',
-      items: wireContractRows(templates),
+      items: wireContractRows(templates, input.capturedTrpcFrames ?? []),
     },
     {
       id: 'persona_tenant_headers',

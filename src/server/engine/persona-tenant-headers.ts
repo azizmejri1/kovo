@@ -137,10 +137,22 @@ export class PersonaTenantHeaderTracker {
         continue
       }
       if (bucket.size >= this.cfg.maxPerPersona) break
+      // A tenant-context header value belongs to ONE tenant: a cross-tenant swap probe the attacker sent (recorded
+      // into the run vault by the sweep) never makes the victim's value an attacker-observed header.
+      if (this.ownedByOtherTenant(dedupKey, resolved.tenant)) continue
       bucket.set(dedupKey, entry)
       added += 1
     }
     return added
+  }
+
+  private ownedByOtherTenant(dedupKey: string, tenant: string): boolean {
+    if (!tenant || tenant === 'unresolved') return false
+    for (const bucket of this.buckets.values()) {
+      const owner = bucket.get(dedupKey)?.tenant
+      if (owner && owner !== tenant && owner !== 'unresolved') return true
+    }
+    return false
   }
 
   list(

@@ -3,27 +3,28 @@
  *
  * Replaces the retired v9–v11 waterfall (`LeadMarket`, `specialist-auditors`, `multi-lens-hunters`,
  * `flash-world-seeder`, `world-escrow`, `startup-lanes`, `option7-c12-runtime`, `asset-triage`) with
- * ONE zero-waterfall `SwarmCoordinator` + `SwarmBlackboard` + read-only `AppKnowledgeIndex` +
- * parallel Lane 0 `$0`-LLM `matrix_sweep` + pooled `run_sandbox_script` + single `verify_finding`.
+ * ONE zero-waterfall `SwarmCoordinator` + `SwarmBlackboard` + read-only `AppKnowledgeIndex` + pooled
+ * `run_sandbox_script` + single `verify_finding`. The `$0`-LLM Autorize + matrix-sweep stage runs ONCE inside
+ * `RunSession` before the swarm (C24); its frozen handoff (`deps.preSwarm`) seeds the board and Tier-0 units.
  */
 import { createHash } from 'node:crypto'
 import type { HostFactLog } from '../host-fact-log.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
+import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import {
   APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
   resolveV9GlobalTurnBudget,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
 } from '../run-safety-budgets.ts'
 import { buildAppKnowledgeIndex, type AppKnowledgeStaticSurface } from './app-knowledge-index.ts'
+import { autorizeLiveWireAnomalies, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import type { ContextMessage } from './context-fork.ts'
-import type { CapabilityNodeRecord, CrownJewelAsset } from './engine-types.ts'
+import type { CapabilityNodeRecord, CrownJewelAsset, SecurityInvariantKind } from './engine-types.ts'
 import { EvidenceBus } from './evidence-bus.ts'
 import { assistantOutputOf } from './live-transcript-writer.ts'
-import type { MatrixSweepResult } from './matrix-sweep.ts'
 import { NegativeKnowledgeCache } from './negative-knowledge.ts'
-import { runCoordinatorMatrixSweep } from './option7-matrix-sweep-stage.ts'
 import {
   bindingForTransport,
   extractMintedCandidates,
@@ -42,19 +43,14 @@ import {
   renderSwarmEnvironmentContext,
   replObservations,
   resolveAuthXRayState,
-  runBrowserDiscovery,
   summarizeAuthXRay,
 } from './option7-session-context.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import { ProxyGrid, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
-import { routeModuleOf, SwarmBlackboard } from './swarm-blackboard.ts'
-import {
-  runSwarm,
-  type SwarmMatrixSweepFiber,
-  type SwarmTranscriptSink,
-} from './swarm-coordinator.ts'
+import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
+import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
 import {
   defaultSwarmContextBudget,
   turnUsageOf,
@@ -82,7 +78,6 @@ import {
   type EngineHttpResponse,
   type EngineRaceBurstRequest,
   type NonProbeArm,
-  type Option7BrowserLaunch,
   type Option7ConfirmedFinding,
   type Option7EngineDeps,
   type Option7FactRecord,
@@ -106,7 +101,6 @@ export type {
   EngineRaceBurstRequest,
   InvestigatorAction,
   NonProbeArm,
-  Option7BrowserLaunch,
   Option7ConfirmedFinding,
   Option7EngineDeps,
   Option7FactRecord,
@@ -164,7 +158,7 @@ export function attachSessionContextBudget(factLog: HostFactLog, budget: SwarmCo
   sessionContextBudgets.set(factLog, budget)
 }
 
-/** Run the C17 Swarm + Parallel Lane 0 Matrix Sweep + Unified `verify_finding` engine. */
+/** Run the C17 Swarm + Unified `verify_finding` engine over the pre-swarm `$0` Autorize / matrix-sweep handoff. */
 export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunResult> =>
   new SwarmEngineSession(deps).run()
 
@@ -203,8 +197,6 @@ class SwarmEngineSession implements Option7ToolContext {
   private readonly exchangeIds = new Set<string>()
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private liveRoutes: readonly GridRoute[] = []
-  private browserEndpointCount = 0
-  private matrixSweepResult?: MatrixSweepResult
   private exchangeSeq = 0
   private capabilitySeq = 0
 
@@ -244,20 +236,11 @@ class SwarmEngineSession implements Option7ToolContext {
     try {
       this.seedGrid()
       this.authXRayState = resolveAuthXRayState(this.deps)
-      const browserSnapshot = await runBrowserDiscovery(this.deps, this.notes)
-      this.browserEndpointCount = browserSnapshot?.endpoints.length ?? 0
-      const browserRoutes: GridRoute[] = (browserSnapshot?.endpoints ?? []).map(ep => ({
-        routeKey: `${ep.origin.toLowerCase()} ${ep.method.toUpperCase()} ${ep.pathTemplate}`,
-        origin: ep.origin.toLowerCase(),
-        method: ep.method.toUpperCase(),
-        pathTemplate: ep.pathTemplate,
-        authSchemes: [],
-        isMutation: ['POST', 'PUT', 'PATCH', 'DELETE'].includes(ep.method.toUpperCase()),
-        isAuthInfra: false,
-        authoritative: true,
-      }))
-      this.liveRoutes = [...this.deps.routes, ...browserRoutes]
+      this.liveRoutes = this.deps.routes
+      const preSwarm = this.deps.preSwarm ?? null
+      const dossiers = preSwarm?.autorizeDossiers ?? []
       this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
+      const preConfirmed = (preSwarm?.confirmed ?? []).map(c => this.ingestPreSwarmConfirmed(c.outcome, c.findingId))
 
       // C17-E9: build read-only AppKnowledgeIndex (never pushes unverified static tickets onto a queue) over the run
       // session's static surface (route IR, sink hypotheses, every static `'use server'` export): no repo re-walk.
@@ -293,37 +276,16 @@ class SwarmEngineSession implements Option7ToolContext {
       })
 
       const blackboard = new SwarmBlackboard()
-      const matrixSweep: SwarmMatrixSweepFiber | null =
-        this.deps.matrixSweepEnabled === false
-          ? null
-          : async ({ blackboard: bb }) => {
-              const out = await runCoordinatorMatrixSweep(this, this.liveRoutes, this.authXRayState.report)
-              this.matrixSweepResult = out.result
-              for (const anomaly of out.result.anomalies ?? []) {
-                bb.ingestObservation({
-                  source: 'matrix_sweep',
-                  origin: anomaly.origin,
-                  method: anomaly.method,
-                  pathTemplate: anomaly.slot.request.pathTemplate,
-                  note: anomaly.lead.summary,
-                })
-              }
-              for (const finding of this.confirmed) {
-                bb.recordConfirmedFinding({
-                  findingId: finding.findingId,
-                  origin: finding.terminal.origin,
-                  method: finding.terminal.method,
-                  pathTemplate: finding.terminal.path,
-                  oracle: finding.draftId.replace(/^matrix_/, ''),
-                  summary: finding.summary,
-                  workerId: 'matrix_sweep',
-                })
-              }
-              return {
-                anomalies: out.result.anomaliesFound,
-                confirmed: out.confirm.confirmed.length,
-              }
-            }
+      // The pre-swarm sweep's anomalies are status-free host observations (unconfirmed Autorize dossiers ride as Tier-0
+      // `autorize/*` units with their structured replay arms, never as a prose note).
+      for (const anomaly of preSwarm?.matrixSweep?.anomalies ?? []) {
+        blackboard.ingestObservation({
+          source: 'matrix_sweep',
+          origin: anomaly.origin,
+          method: anomaly.method,
+          pathTemplate: anomaly.slot.request.pathTemplate,
+        })
+      }
 
       let durableTurns = 0
       const transcript: SwarmTranscriptSink = {
@@ -340,6 +302,8 @@ class SwarmEngineSession implements Option7ToolContext {
         allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report,
         principals: this.deps.principals, allowedPrincipalIds: this.allowedPrincipalIds(),
         personaLedger: this.deps.personaLedger, wireCatalog: this.deps.wireCatalog,
+        capturedAnomalies: autorizeLiveWireAnomalies(dossiers),
+        ...(this.deps.capturedWireVault ? { capturedTrpcFrames: capturedTrpcProtocolFrames(this.deps.capturedWireVault) } : {}),
       })
       const swarmAsset: CrownJewelAsset = {
         assetId: 'asset_swarm',
@@ -459,7 +423,8 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
-        matrixSweep,
+        autorizeDossiers: dossiers,
+        preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
         isRunStop: err => isRunStopError(this, err),
         hunterPoolMin: poolMin,
@@ -498,16 +463,49 @@ class SwarmEngineSession implements Option7ToolContext {
         policyDenials: this.counts.policyDenials,
         toolCounts: { ...this.toolCounts },
         authXRaySummary: summarizeAuthXRay(this.authXRayState),
-        browserEndpointsDiscovered: this.browserEndpointCount,
         circuitBreakerSnapshot: this.circuit.getSnapshot(),
         busStats: this.bus.getStats(),
         turnsExecuted: swarm.turnsUsed,
         notes: [...this.notes],
-        ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
+        ...(preSwarm?.matrixSweep ? { matrixSweep: preSwarm.matrixSweep } : {}),
         swarm,
       }
     } finally {
       this.deps.oracleHandlers?.codeGraph?.dispose()
+    }
+  }
+
+  /**
+   * One kernel-confirmed pre-swarm outcome (already persisted by `RunSession`) onto the engine ledgers + evidence bus;
+   * returns the blackboard finding whose Sibling-Sweep fan-out the swarm launches.
+   */
+  private ingestPreSwarmConfirmed(
+    outcome: MatrixTenancyCorroborationOutcome,
+    persistedId: string | null,
+  ): SwarmConfirmedFinding {
+    const findingId = persistedId ?? `mxs_${this.confirmed.length + 1}`
+    const invariantKind: SecurityInvariantKind =
+      outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'
+    this.confirmedEndpoints.record({
+      findingId, origin: outcome.origin, method: outcome.method, path: outcome.path,
+      ...(outcome.verdict?.operationKey ? { operationKey: outcome.verdict.operationKey } : {}),
+      oracleId: outcome.oracleId, vulnClass: outcome.vulnClass, invariantKind, source: 'matrix_sweep',
+    })
+    if (!this.confirmed.some(f => f.findingId === findingId)) {
+      this.confirmed.push({
+        findingId, assetId: 'asset_matrix_sweep', invariantKind, principalId: 'host_verified',
+        draftId: `matrix_${outcome.oracleId}`, summary: outcome.title,
+        terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' },
+        verifierReason: outcome.reason,
+      })
+      this.bus.publish({
+        kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind, principalId: 'host_verified',
+        findingId, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason,
+      })
+    }
+    return {
+      findingId, origin: outcome.origin, method: outcome.method, pathTemplate: outcome.path,
+      oracle: outcome.oracleId, summary: outcome.title, workerId: 'pre_swarm',
     }
   }
 

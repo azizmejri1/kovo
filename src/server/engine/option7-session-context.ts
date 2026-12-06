@@ -1,15 +1,13 @@
 /**
  * Swarm engine session context (split out of `option7-coordinator.ts`): approved-origin normalization, the repo
- * Auth X-Ray state, browser discovery, the shared KV-prefix environment header, and host-attested REPL observations.
+ * Auth X-Ray state, the shared KV-prefix environment header (frozen AFTER the pre-swarm `$0` Autorize stage, so it
+ * carries the observed tenant headers and `autorize_anomalies`), and host-attested REPL observations.
  * Pure functions over the engine deps; the coordinator owns every mutable run-session field.
  */
 import type { HostFactLog } from '../host-fact-log.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
-import {
-  buildBrowserDiscoverySessionOptions,
-  createProxyWiredBrowserSession,
-  type BrowserCaptureSnapshot,
-} from './browser-proxy-bridge.ts'
+import type { ExploreProtocolFrame } from '../verify/rpc/explore-rpc-protocol.ts'
+import type { LiveWireAnomaly } from './app-knowledge-briefing.ts'
 import type { AuthXRayState } from './option7-tools.ts'
 import type { Option7EngineDeps, Option7RunResult } from './option7-types.ts'
 import { correlateServiceOrigins, renderPersonaWorldState } from './prompt-views.ts'
@@ -18,15 +16,13 @@ import type { SwarmObservation } from './swarm-blackboard.ts'
 
 // kovo-cap: render:environment-context service-map rows (the full map stays in the architecture map / repo_search)
 const ENVIRONMENT_SERVICE_ROWS = 8
-// kovo-cap: render:browser-discovery degradation note
-const BROWSER_NOTE_CHARS = 200
 
-/** Approved `http(s)` origins (explicit allow-list, else route + browser origins), lower-cased and de-duplicated. */
+/** Approved `http(s)` origins (explicit allow-list, else route origins), lower-cased and de-duplicated. */
 export function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
   const raw =
     deps.allowedOrigins && deps.allowedOrigins.length > 0
       ? deps.allowedOrigins
-      : [...deps.routes.map(r => r.origin), ...(deps.browser?.allowedOrigins ?? [])]
+      : deps.routes.map(r => r.origin)
   const out = new Set<string>()
   for (const item of raw) {
     const t = typeof item === 'string' ? item.trim() : ''
@@ -76,43 +72,6 @@ export function summarizeAuthXRay(state: AuthXRayState): Option7RunResult['authX
   }
 }
 
-/** Proxy-wired browser discovery over the seam's entry URLs; a failure degrades to a run note, never a crash. */
-export async function runBrowserDiscovery(
-  deps: Option7EngineDeps,
-  notes: string[],
-): Promise<BrowserCaptureSnapshot | null> {
-  if (!deps.browser || deps.signal?.aborted) return null
-  try {
-    const session = await createProxyWiredBrowserSession(
-      buildBrowserDiscoverySessionOptions({
-        runId: deps.runId,
-        allowedOrigins: deps.browser.allowedOrigins,
-        ...(deps.browser.extraHTTPHeaders
-          ? { extraHTTPHeaders: deps.browser.extraHTTPHeaders }
-          : {}),
-        ...(deps.browser.cookies ? { cookies: deps.browser.cookies } : {}),
-        ...(deps.browser.initScript ? { initScript: deps.browser.initScript } : {}),
-        ...(deps.browser.personaLabel ? { personaLabel: deps.browser.personaLabel } : {}),
-        ...(deps.browser.secrets ? { secrets: deps.browser.secrets } : {}),
-        ...(deps.wireCatalog ? { wireCatalog: deps.wireCatalog } : {}),
-      }),
-    )
-    try {
-      for (const url of deps.browser.entryUrls) {
-        if (deps.signal?.aborted) break
-        await session.navigate(url)
-      }
-      return session.snapshot()
-    } finally {
-      await session.close()
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    notes.push(`browser discovery degraded: ${message}`.slice(0, BROWSER_NOTE_CHARS))
-    return null
-  }
-}
-
 export interface SwarmEnvironmentContextInput {
   readonly allowedOrigins: readonly string[]
   readonly liveRoutes: readonly GridRoute[]
@@ -121,6 +80,10 @@ export interface SwarmEnvironmentContextInput {
   readonly allowedPrincipalIds: readonly string[]
   readonly personaLedger: Option7EngineDeps['personaLedger']
   readonly wireCatalog: Option7EngineDeps['wireCatalog']
+  /** Unconfirmed pre-swarm Autorize dossiers as `autorize_anomalies` rows (`ctx.replay(captureId, { persona })`). */
+  readonly capturedAnomalies?: readonly LiveWireAnomaly[]
+  /** Plane-1 captured tRPC frames: the Live Wire Contract's transformer when no Plane-2 template carries one. */
+  readonly capturedTrpcFrames?: readonly ExploreProtocolFrame[]
 }
 
 /** Shared (run-wide, byte-identical) environment header in every worker's KV prefix. */
@@ -151,6 +114,8 @@ export function renderSwarmEnvironmentContext(input: SwarmEnvironmentContextInpu
     personaLedger: input.personaLedger,
     wireCatalog: input.wireCatalog,
     allowedOrigins: input.allowedOrigins,
+    ...(input.capturedAnomalies?.length ? { capturedAnomalies: input.capturedAnomalies } : {}),
+    ...(input.capturedTrpcFrames?.length ? { capturedTrpcFrames: input.capturedTrpcFrames } : {}),
   })
   if (world) lines.push(world)
   return lines.join('\n')

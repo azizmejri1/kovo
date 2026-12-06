@@ -5,6 +5,8 @@
  *   captured request frames. Without one, `capturedStoreFromExchanges` derives frames from the host-recorded exchange
  *   plane (run `HostFactLog`, else the server's own transcript): one frame per persona + origin + operation, newest
  *   working (2xx) exchange first.
+ * - `capturedStoreFromVault`: the live store over the run's Plane-1 `RunGraph.capturedWireVault` (one template per
+ *   persona + origin + operation, plus every frame a `$0` Autorize dossier flagged, tagged `anomaly` + `diffClass`).
  * - `scrubCapturedFrame`: the caller view. Credential-bearing headers (cookies, `Authorization`, API keys, CSRF
  *   tokens, persona credential header names) and hop-by-hop headers are dropped; bodies keep their concrete JSON
  *   (numbers / booleans intact) and pass the worker-plane secret scrub.
@@ -15,6 +17,7 @@
  * Pure structural logic: zero app-specific vocabulary.
  */
 import { isSensitiveHttpHeaderName } from '../../../secret-redaction.ts'
+import type { CapturedWireFrame, CapturedWireVaultPort } from '../../core/ports/run-graph.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import {
   decodeWireEnvelope,
@@ -226,6 +229,97 @@ export function capturedStoreFromExchanges(
       const ex = source().find(e => e.id === id)
       return ex ? frameOf(ex, [ex.id]) : undefined
     },
+  }
+}
+
+/** Differential class a `$0` Autorize dossier assigned to a captured frame (`ctx.captured({ anomalyOnly })`). */
+export interface CapturedAnomalyTag {
+  readonly captureId: string
+  readonly diffClass: string
+}
+
+function vaultFrameOf(
+  f: CapturedWireFrame,
+  tag: CapturedAnomalyTag | undefined,
+): ExploreCapturedFrame {
+  const body = parseBody(f.rawRequestBody)
+  return {
+    captureId: f.captureId,
+    operationKey: f.operationKey,
+    transport: f.transport,
+    origin: f.origin,
+    method: f.method.toUpperCase(),
+    pathAndQuery: f.pathAndQuery,
+    replayHeaders: f.requestHeaders,
+    ...(body !== undefined ? { concreteBody: body } : {}),
+    persona: f.persona || null,
+    status: f.status,
+    ...(tag ? { diffClass: tag.diffClass, anomaly: true } : {}),
+    exchangeIds: f.hostExchangeId ? [f.hostExchangeId] : [],
+    responseBody: f.rawResponseBody,
+  }
+}
+
+/**
+ * Live `ctx.captured()` / `ctx.replay()` store over the run's Plane-1 vault: anomaly-tagged frames first, then one
+ * replayable template per persona + origin + operation. `get` resolves a vault capture id or a host exchange id.
+ */
+export function capturedStoreFromVault(
+  vault: Pick<CapturedWireVaultPort, 'getById' | 'listReplayable' | 'listTemplates'>,
+  anomalies: () => readonly CapturedAnomalyTag[] = () => [],
+): ExploreCapturedWireStore {
+  const tags = (): Map<string, CapturedAnomalyTag> =>
+    new Map(anomalies().map(a => [a.captureId, a]))
+  return {
+    list: filter => {
+      const tagged = tags()
+      const flagged = [...tagged.keys()].flatMap(id => {
+        const f = vault.getById(id)
+        return f ? [vaultFrameOf(f, tagged.get(id))] : []
+      })
+      const seen = new Set(flagged.map(f => f.captureId))
+      const templates = vault
+        .listTemplates()
+        .filter(f => !seen.has(f.captureId))
+        .map(f => vaultFrameOf(f, undefined))
+      return matchCapturedFrames([...flagged, ...templates], filter)
+    },
+    get: captureId => {
+      const id = captureId.trim()
+      const f = vault.getById(id) ?? vault.listReplayable().find(r => r.hostExchangeId === id)
+      return f ? vaultFrameOf(f, tags().get(f.captureId)) : undefined
+    },
+  }
+}
+
+/** Concrete prove-arm request seed (`UniversalProveHost.capturedTemplate`): replay-safe headers, verbatim body. */
+export function capturedRequestTemplate(
+  store: ExploreCapturedWireStore,
+  captureId: string,
+  credentialHeaders: ReadonlySet<string>,
+):
+  | {
+      readonly origin: string
+      readonly method: string
+      readonly pathAndQuery: string
+      readonly headers: Readonly<Record<string, string>>
+      readonly body?: string
+    }
+  | undefined {
+  const frame = store.get(captureId)
+  if (!frame) return undefined
+  const body =
+    frame.concreteBody === undefined
+      ? undefined
+      : typeof frame.concreteBody === 'string'
+        ? frame.concreteBody
+        : JSON.stringify(frame.concreteBody)
+  return {
+    origin: frame.origin,
+    method: frame.method,
+    pathAndQuery: frame.pathAndQuery,
+    headers: safeReplayHeaders(frame.replayHeaders, credentialHeaders),
+    ...(body !== undefined ? { body } : {}),
   }
 }
 

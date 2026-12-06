@@ -28,19 +28,12 @@ import { routeKey } from '../src/server/discovery/providers/phase0/route-ranking
 import { sdlRootOperationTemplates } from '../src/server/discovery/providers/phase0/static-routes.ts'
 import type { StaticExtractedRoute } from '../src/server/discovery/providers/phase0/types.ts'
 import {
-  extractNextChunkUrlsFromHtml,
   extractServerActionParamShapesFromRepo,
   hydrateServerActionBody,
-  inferPagePathFromChunkUrl,
-  MAX_NEXT_CHUNK_FETCHES,
-  planNextChunkFetches,
   resolveNextActionPagePath,
 } from '../src/server/engine/next-action-hydrate.ts'
 import type { PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
-import {
-  DISCOVERY_PARSE_CEILINGS,
-  resolveNextChunkFetchBudget,
-} from '../src/server/run-safety-budgets.ts'
+import { DISCOVERY_PARSE_CEILINGS } from '../src/server/run-safety-budgets.ts'
 
 type Files = Record<string, string>
 function withRepo<T>(files: Files, fn: (root: string) => T): T {
@@ -165,36 +158,7 @@ test('dynamic [param] actions.ts: chained .metadata().schema() wrapper parses, p
   })
 })
 
-test('Next.js chunk discovery: > 12 app chunks, webpack runtime + build-manifest + flight chunk maps, dynamic chunk page', () => {
-  const origin = 'http://app.test'
-  const html = Array.from(
-    { length: 30 },
-    (_, i) => `<script src="/_next/static/chunks/app/r${i}/page-${i}.js"></script>`,
-  ).join('')
-  const urls = extractNextChunkUrlsFromHtml(html, origin)
-  assert.equal(urls.length, 30)
-  assert.ok(MAX_NEXT_CHUNK_FETCHES > 12)
-  assert.equal(resolveNextChunkFetchBudget(300), 300, 'budget scales to the discovered chunk map')
-  assert.ok(resolveNextChunkFetchBudget(1_000_000) < 1_000_000, 'finite DoS ceiling')
-  const notes: Array<[string, number, number]> = []
-  const scanCap = DISCOVERY_PARSE_CEILINGS.nextHtmlChunkScanChars
-  extractNextChunkUrlsFromHtml(`${html}${' '.repeat(scanCap)}`, origin, (c, cap, n) =>
-    notes.push([c, cap, n]),
-  )
-  assert.deepEqual(
-    notes.map(n => n[0]),
-    ['next_html_chunk_scan'],
-    'HTML scan ceiling hits emit structured truncation telemetry',
-  )
-  const pages = Array.from({ length: Math.ceil(MAX_NEXT_CHUNK_FETCHES / 30) + 1 }, (_, i) => ({
-    origin: `http://p${i}.test`,
-    html: html.replaceAll('/_next/', `http://p${i}.test/_next/`),
-  }))
-  const runNotes: string[] = []
-  const plan = planNextChunkFetches([...pages, pages[0]!], c => runNotes.push(c))
-  assert.equal(plan.length, MAX_NEXT_CHUNK_FETCHES, 'run-level chunk ceiling bounds the fetch plan')
-  assert.deepEqual(runNotes, ['next_chunk_fetches_per_run'])
-
+test('Next.js chunk-map discovery: webpack runtime + build-manifest + flight chunk maps', () => {
   const ids = Array.from({ length: 20 }, (_, i) => 100 + i)
   const hashes = ids.map(id => `${id}:"${(id * 7919).toString(16).padStart(8, 'a')}"`).join(',')
   const runtime = `r.u=function(e){return"static/chunks/"+(({105:"app/[scopeAlphaId]/settings/page"})[e]||e)+"-"+{${hashes}}[e]+".js"}`
@@ -255,15 +219,6 @@ test('Next.js chunk discovery: > 12 app chunks, webpack runtime + build-manifest
         cap === nextChunkMapLiteralEntries &&
         observed === nextChunkMapLiteralEntries + 3,
     ),
-  )
-
-  assert.equal(
-    inferPagePathFromChunkUrl('/_next/static/chunks/app/[scopeAlphaId]/settings/page-1.js'),
-    null,
-  )
-  assert.equal(
-    inferPagePathFromChunkUrl('/_next/static/chunks/app/(g)/billing/page-1.js'),
-    '/billing',
   )
 })
 

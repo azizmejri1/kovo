@@ -11,6 +11,7 @@ import {
   buildGraphqlBaselineSeedSpecs, generateProtocolMatrixSlots, planProtocolMatrixSlots, slotStratum, structuralSlotScore, type ProtocolSlotSurfaceInput,
 } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import { executeMatrixSweep, formatMatrixSweepSummary, type MatrixSweepHttpRequest, type MatrixSweepSlot } from '../src/server/engine/matrix-sweep.ts'
+import { attachServerActionShapes, type ServerActionParamShape } from '../src/server/engine/next-action-hydrate.ts'
 import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
 import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -53,16 +54,24 @@ function largeSurface(): { input: ProtocolSlotSurfaceInput; expected: Record<str
   const routes: GridRoute[] = [route('POST', '/graphql')]
   for (let i = 0; i < 60; i += 1) routes.push(route('GET', `/api/trpc/zr${i}.get`), route('POST', `/api/trpc/zr${i}.delete`))
   assert.equal(routes.length - 1, 120)
-  const discoveredServerActions: RuntimeServerAction[] = Array.from({ length: 40 }, (_, i) => ({
+  const runtimeServerActions: RuntimeServerAction[] = Array.from({ length: 40 }, (_, i) => ({
     origin: ORIGIN, actionId: `${i.toString(16).padStart(2, '0')}${'b'.repeat(38)}`, exportName: `deleteZa${i}Action`, pagePath: '/dash',
   }))
   const input: ProtocolSlotSurfaceInput = {
     sdlOperations: sdl, routes, victimEntries: [entry('zq_org_a_1001', 'zq0', 'id'), entry('env_org_a_1001', 'environment', 'environmentId')], victimTenant: 'org-a',
     crossAttacker: { persona: 'org-b:owner', tenant: 'org-b', role: 'owner', anonymous: false },
-    intraActor: { persona: 'org-a:member', tenant: 'org-a', role: 'member', anonymous: false }, discoveredServerActions,
+    intraActor: { persona: 'org-a:member', tenant: 'org-a', role: 'member', anonymous: false },
+    runtimeServerActions, serverActionShapes: actionShapes(runtimeServerActions),
   }
   // Expected eligible slots by construction (the old caps kept 12 + 8 + 12 + 8 + 16 + 16 = 72 of these 664).
   return { input, expected: { 'graphql|param_read': 256, 'graphql|mutate': 128, 'trpc|param_read': 60, 'trpc|mutate': 60, 'next-action|mutate': 80 } }
+}
+/** Repo-derived `"use server"` shapes (C24: secondary-FK Server Action slots need a repo shape; black-box shape synthesis is retired). */
+function actionShapes(actions: readonly RuntimeServerAction[]): ServerActionParamShape[] {
+  return actions.map(a => ({
+    actionName: a.exportName!, file: 'app/dash/actions.ts', paramKind: 'object', paramNames: ['environmentId', 'label'],
+    fkFields: ['environmentId'], stringFields: ['label'], isMutating: true, inferredPagePath: '/dash',
+  }))
 }
 const countBy = (slots: readonly MatrixSweepSlot[]): Record<string, number> => slots.reduce<Record<string, number>>((acc, s) => { acc[slotStratum(s)] = (acc[slotStratum(s)] ?? 0) + 1; return acc }, {})
 
@@ -70,6 +79,8 @@ test('767-op GraphQL + 120-proc tRPC + 40 Next.js Action surface: 100% of eligib
   const { input, expected } = largeSurface(), streamed = [...generateProtocolMatrixSlots(input)].map(c => c.slot)
   assert.deepEqual(countBy(streamed), expected)
   assert.equal(streamed.length, Object.values(expected).reduce((a, b) => a + b, 0))
+  const shapeless = countBy([...generateProtocolMatrixSlots({ ...input, serverActionShapes: [] })].map(c => c.slot))
+  assert.equal(shapeless['next-action|mutate'], 40, 'no repo shape => RBAC slots only; secondary-FK Server Action slots are never synthesized from the action name')
   const planned: MatrixSweepSlot[] = [], scores = new Map<string, number>()
   planProtocolMatrixSlots({ ...input, slots: planned, slotScores: scores })
   assert.deepEqual(planned.map(s => s.slotId), streamed.map(s => s.slotId), 'planProtocolMatrixSlots == generator (no silent drop)')
@@ -84,7 +95,10 @@ test('generator is lazy and permutation-invariant: shuffled input order yields a
   const gen = generateProtocolMatrixSlots(input), first = gen.next()
   assert.equal(first.done, false); assert.equal(first.value?.slot.slotId, base[0])
   for (const seed of [7, 42, 1337]) {
-    const permuted: ProtocolSlotSurfaceInput = { ...input, sdlOperations: shuffled(input.sdlOperations, seed), routes: shuffled(input.routes, seed + 1), discoveredServerActions: shuffled(input.discoveredServerActions ?? [], seed + 2) }
+    const permuted: ProtocolSlotSurfaceInput = {
+      ...input, sdlOperations: shuffled(input.sdlOperations, seed), routes: shuffled(input.routes, seed + 1),
+      runtimeServerActions: shuffled(input.runtimeServerActions ?? [], seed + 2),
+    }
     const got = [...generateProtocolMatrixSlots(permuted)].map(c => c.slot.slotId)
     assert.deepEqual(got.slice(0, 50), base.slice(0, 50), `top-50 must be identical under permutation seed ${seed}`)
     assert.deepEqual(got, base, `full order must be identical under permutation seed ${seed}`)
@@ -131,7 +145,7 @@ test('executeMatrixSweep: no 15s wall cliff or 2048-slot default; exact coverage
   const transport = async (_req: MatrixSweepHttpRequest) => { calls += 1; clock += 1_000; return { status: 404, exchangeId: `x${calls}`, bodyText: '{}' } }
   const full = await executeMatrixSweep({
     allowedOrigins: [ORIGIN], routes: input.routes, principals: PRINCIPALS, transport, personaLedger: sweepLedger(),
-    sdlOperations: input.sdlOperations, runtimeServerActions: input.discoveredServerActions, now: () => clock, maxRequests: 100_000,
+    sdlOperations: input.sdlOperations, runtimeServerActions: input.runtimeServerActions, now: () => clock, maxRequests: 100_000,
   })
   assert.equal(full.stopReason, 'completed'); assert.equal(full.aborted, false); assert.equal(full.slotsUnreached, 0)
   assert.equal(full.slotsTotal, full.slotsPlanned, 'no default slot cap truncates the plan')
@@ -145,7 +159,7 @@ test('executeMatrixSweep: no 15s wall cliff or 2048-slot default; exact coverage
   const counting = async (_req: MatrixSweepHttpRequest) => { sent += 1; return { status: 404, exchangeId: `y${sent}`, bodyText: '{}' } }
   const cut = await executeMatrixSweep({
     allowedOrigins: [ORIGIN], routes: input.routes, principals: PRINCIPALS, transport: counting, personaLedger: sweepLedger(),
-    sdlOperations: input.sdlOperations, runtimeServerActions: input.discoveredServerActions,
+    sdlOperations: input.sdlOperations, runtimeServerActions: input.runtimeServerActions,
     shouldStop: () => (sent >= stopAt ? 'timed_out' : null),
   })
   assert.equal(sent, stopAt, 'no request is sent after shouldStop flips')
@@ -155,7 +169,9 @@ test('executeMatrixSweep: no 15s wall cliff or 2048-slot default; exact coverage
 })
 
 test('Next.js pre-sweep confirm processes >16 actions when budget allows and stops cleanly when shouldStop() flips', async () => {
-  const { input } = largeSurface(), actions = input.discoveredServerActions!, routes = [route('POST', '/dash'), route('GET', '/api/environments')]
+  const { input } = largeSurface(), actions = input.runtimeServerActions!
+  const routes = [route('POST', '/dash'), route('GET', '/api/environments')]
+  attachServerActionShapes(routes, actionShapes(actions)) // what `enrichMatrixSweepRoutes` attaches from the repo's `"use server"` files
   const run = async (stopAfter: number) => {
     const actionIds = new Set<string>(); let sent = 0
     const transport = async (req: MatrixSweepHttpRequest) => {

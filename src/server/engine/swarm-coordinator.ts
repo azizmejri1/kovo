@@ -3,8 +3,8 @@
  *
  * Replaces the staged park-and-wait choreography with one T=0 launch, all concurrent and none blocking:
  *
- *   (a) the background `$0`-LLM matrix-sweep fiber (C17-E10), injected; it writes observations and
- *       kernel-confirmed findings straight onto the shared blackboard;
+ *   (a) the `$0`-LLM Autorize + matrix-sweep stage already finished inside `RunSession` (C24): its kernel-confirmed
+ *       findings are on the blackboard and every unconfirmed `AutorizeAnomalyDossier` is a Tier-0 `autorize/*` unit;
  *   (b) one World & Auth Scout worker (no turn choke and no escrow park: hunters never wait on it);
  *   (c) an elastic Hunter-Verifier pool (C17-E11) over origin/module work units, interleaved
  *       round-robin across origins so the first wave reaches every in-scope origin. T=0 seeds the
@@ -18,6 +18,12 @@
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
+import {
+  AUTORIZE_HANDOFF_TIER0_UNITS,
+  isAutorizeUnitModule,
+  planAutorizeWorkUnits,
+} from './autorize-handoff.ts'
+import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { armedRunSeedSurface } from './seed-surface.ts'
 import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
@@ -67,17 +73,6 @@ export interface SwarmTranscriptSink {
   turnsWritten(): number
 }
 
-export interface SwarmMatrixSweepOutcome {
-  readonly anomalies: number
-  readonly confirmed: number
-  readonly skippedReason?: string
-}
-
-export type SwarmMatrixSweepFiber = (ctx: {
-  readonly blackboard: SwarmBlackboard
-  readonly signal: AbortSignal
-}) => Promise<SwarmMatrixSweepOutcome>
-
 export interface SwarmCoordinatorOptions {
   readonly runId: string
   readonly origins: readonly string[]
@@ -87,7 +82,10 @@ export interface SwarmCoordinatorOptions {
   readonly executeTool: SwarmToolExecutor
   readonly transcript: SwarmTranscriptSink
   readonly blackboard?: SwarmBlackboard
-  readonly matrixSweep?: SwarmMatrixSweepFiber | null
+  /** Pre-swarm `$0` Autorize dossiers (`RunSession.autorizeDossiers`): unconfirmed ones become Tier-0 `autorize/*` units. */
+  readonly autorizeDossiers?: readonly AutorizeAnomalyDossier[]
+  /** Kernel-confirmed pre-swarm findings: recorded on the board at launch, so each fans out its Sibling-Sweep worker. */
+  readonly preConfirmed?: readonly SwarmConfirmedFinding[]
   readonly breaker?: SwarmQuarantineView | null
   readonly hunterPoolMin?: number
   readonly hunterPoolMax?: number
@@ -113,7 +111,8 @@ export interface SwarmCoordinatorOptions {
 export interface SwarmRunResult {
   readonly runId: string
   readonly workers: readonly SwarmWorkerSummary[]
-  readonly matrixSweep: SwarmMatrixSweepOutcome | { readonly error: string } | null
+  /** Tier-0 `autorize/*` units scheduled from the pre-swarm dossiers. */
+  readonly autorizeUnits: number
   readonly confirmedFindings: readonly SwarmConfirmedFinding[]
   readonly turnsUsed: number
   readonly durableTranscriptTurns: number
@@ -178,9 +177,8 @@ export class SwarmCoordinator {
   private seq = 0
   private turnsUsed = 0
   private siblingSweeps = 0
+  private autorizeUnits = 0
   private spawnRejected = 0
-  private sweepSettled = true
-  private sweepResult: SwarmRunResult['matrixSweep'] = null
   private idleWaiters: Array<() => void> = []
   private started = false
   private rampOpen = false
@@ -213,6 +211,7 @@ export class SwarmCoordinator {
       ...(seedOnly
         ? {}
         : {
+            leadUnits: planAutorizeWorkUnits(opts.origins, opts.autorizeDossiers ?? []),
             hypotheses: opts.knowledge.surface.sinkHypotheses,
             protocols: swarmProtocolClusters(opts.knowledge, opts.routes),
           }),
@@ -251,7 +250,7 @@ export class SwarmCoordinator {
     if ((n & (n - 1)) === 0) this.event('llm.tool_result.bytes_recorded', { ...this.toolResults })
   }
 
-  /** T=0 concurrent launch: matrix-sweep fiber, World & Auth Scout, and the hunter pool, no awaits. */
+  /** T=0 concurrent launch: World & Auth Scout and the hunter pool (Tier-0 `autorize/*` units first), no awaits. */
   start(): void {
     if (this.started) return
     this.started = true
@@ -276,13 +275,23 @@ export class SwarmCoordinator {
       units: protocolUnits.length,
       byTransport: countBy(protocolUnits, u => u.module.split('/')[1] ?? ''),
     })
+    const autorizeUnits = this.units.filter(u => isAutorizeUnitModule(u.module))
+    this.autorizeUnits = autorizeUnits.length
+    // Seam counter: emitted only when the handoff actually scheduled Tier-0 work (a zero count never reads as wired).
+    if (autorizeUnits.length > 0)
+      this.event(AUTORIZE_HANDOFF_TIER0_UNITS, {
+        units: autorizeUnits.length,
+        dossiers: this.opts.autorizeDossiers?.length ?? 0,
+        byTransport: countBy(autorizeUnits, u => u.module.split('/')[1] ?? ''),
+      })
     if (this.abort.signal.aborted) return this.checkIdle()
-    this.startMatrixSweep()
     const brief =
       this.opts.scoutBrief ??
       'Map the world: attest tenants, record entity-creation recipes, share auth facts.'
     this.launch({ spec: this.spec('scout', brief), claimOnLaunch: false }, true)
     this.pump()
+    for (const finding of this.opts.preConfirmed ?? [])
+      this.blackboard.recordConfirmedFinding(finding)
   }
 
   /** Non-blocking `spawn_worker`: enqueue, return an ID now; the child runs when a slot frees. */
@@ -307,7 +316,7 @@ export class SwarmCoordinator {
     return { accepted: true, workerId: spec.workerId }
   }
 
-  /** Resolves once no worker runs, nothing is queued, every unit is drained, and the sweep settled. */
+  /** Resolves once no worker runs, nothing is queued, and every unit is drained. */
   whenIdle(): Promise<void> {
     if (this.isIdle()) return Promise.resolve()
     return new Promise(resolve => this.idleWaiters.push(resolve))
@@ -347,7 +356,7 @@ export class SwarmCoordinator {
     return {
       runId: this.opts.runId,
       workers: [...this.summaries],
-      matrixSweep: this.sweepResult,
+      autorizeUnits: this.autorizeUnits,
       confirmedFindings: this.blackboard.confirmedFindings(),
       turnsUsed: this.turnsUsed,
       durableTranscriptTurns: durable,
@@ -388,23 +397,6 @@ export class SwarmCoordinator {
       this.event('origin_quarantined', { origin })
     }
     return hit
-  }
-
-  private startMatrixSweep(): void {
-    const fiber = this.opts.matrixSweep
-    if (!fiber) return
-    this.sweepSettled = false
-    void Promise.resolve()
-      .then(() => fiber({ blackboard: this.blackboard, signal: this.abort.signal }))
-      .then(
-        outcome => (this.sweepResult = outcome),
-        err => (this.sweepResult = { error: swarmErrorText(err) }),
-      )
-      .finally(() => {
-        this.sweepSettled = true
-        this.event('swarm.matrix_parallel.completed', { ...this.sweepResult })
-        this.checkIdle()
-      })
   }
 
   /** Elastic cap: T=0 seeds the floor; the first served turn (target responsive) opens the ceiling. */
@@ -599,13 +591,7 @@ export class SwarmCoordinator {
   }
 
   private isIdle(): boolean {
-    return (
-      this.started &&
-      this.active === 0 &&
-      this.pending.length === 0 &&
-      this.units.length === 0 &&
-      this.sweepSettled
-    )
+    return this.started && this.active === 0 && this.pending.length === 0 && this.units.length === 0
   }
 
   private checkIdle(): void {

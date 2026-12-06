@@ -28,11 +28,8 @@ import {
   mintTenancyCanaryIntoLedger,
   seedHostMintLedgerFromGrant,
 } from '../verify/inline/live-tenancy-verifier.ts'
-import {
-  persistMatrixTenancyFinding,
-  type MatrixTenancyCorroborationOutcome,
-} from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { ExploreRpcServer } from '../verify/rpc/explore-rpc.ts'
+import { capturedStoreFromVault } from '../verify/rpc/explore-rpc-captured.ts'
 import { liveKisSink } from '../verify/replay/live-kis-sink.ts'
 import {
   VERIFY_RPC_CONTEXT_NAME,
@@ -42,6 +39,7 @@ import {
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { AppKnowledgeStaticSurface } from './app-knowledge-index.ts'
 import { buildExploreProtocolSurface } from './app-knowledge-unit-dossier.ts'
+import { autorizeAnomalyTags, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
 import type { HostExchangeCustodyMeta } from './exchange-custody-helpers.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 import {
@@ -72,7 +70,6 @@ import {
   createV9BrokerTransport,
   createV9BrokerWebSocketTransport,
   executeV9BrokerWebSocket,
-  hostBreakerHooks,
   toBrokerRequest,
   type V9CsrfMode,
   type V9EgressCtx,
@@ -95,10 +92,11 @@ import {
   type Option7RunResult,
   type Option7TurnDriver,
 } from './option7-coordinator.ts'
+import type { Option7PreSwarmHandoff } from './option7-types.ts'
 import { createScriptProofEndpointTracker, type ConfirmedEndpointHint } from './option7-tool-executors.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
-import { buildV9LiveRepoBashAndBrowserSeam, resolveV9RepoDir } from './repo-bash.ts'
+import { buildV9LiveRepoBashSeam, resolveV9RepoDir } from './repo-bash.ts'
 import {
   createLocalLoopbackReplBackend,
   createSandboxReplPool,
@@ -247,9 +245,14 @@ export function assertV9ModelConfigured(
   throw new Error(message)
 }
 
-/** Build the live C17 Swarm execution seam over the shared `RunSession` (and its ONE `SessionStaticSurface`). */
+/**
+ * Build the live C17 Swarm execution seam over the shared `RunSession` (and its ONE `SessionStaticSurface`). `handoff`
+ * is the session's finished pre-swarm `$0` stage: its frozen result and the exchanges it sent (they close coverage with
+ * the swarm's own).
+ */
 export function buildV9LiveSeam(
   session: LiveRunSession & { readonly staticSurface?: AppKnowledgeStaticSurface },
+  handoff: { readonly preSwarm?: Option7PreSwarmHandoff; readonly executed?: readonly RecordedRequestExchange[] } = {},
 ): V9Option7ExecutionSeam {
   const { graph: host, run, assignment, metrics, deadlineMs, maxDurationMs, grant, secrets, principals, scopePolicy } = session
   const { personaLedger, wireCatalog, findingSink, approvedOrigins, routes, hostRolePremises, policyLeads } = session
@@ -258,7 +261,7 @@ export function buildV9LiveSeam(
   const pool = resolveProfilePoolForRole('tactical', host.profiles)
   const rounds = createV9RoundTracker(host.storage, run.id)
   rounds.observe(0)
-  const recordedExchanges: RecordedRequestExchange[] = []
+  const recordedExchanges: RecordedRequestExchange[] = [...(handoff.executed ?? [])]
   const exchangeMeta = new Map<string, HostExchangeCustodyMeta>()
   const nonProbeArms = new Map<string, NonProbeArm>()
   const hostMintLedger = seedHostMintLedgerFromGrant(grant.personas)
@@ -297,10 +300,13 @@ export function buildV9LiveSeam(
   const allowLocal = project.environment === 'local-lab'
   const verifyBackend = makeLocalVerifyBackend(host.backend ?? undefined, allowLocal)
   const leadTap = createSessionLeadTap(session, recordedExchanges, onEvent) // C19 W1 silent rejection tap
+  // C24: ONE live captured-wire store over the run's Plane-1 vault (anomaly-tagged by the frozen Autorize dossiers) behind
+  // REPL `ctx.captured()` / `ctx.replay()` AND verify-script `ctx.prove.*({ captureId })`.
+  const capturedWireStore = capturedStoreFromVault(host.capturedWireVault, () => autorizeAnomalyTags(session.autorizeDossiers))
   const baseOracleHandlers = createV9LiveOracleHandlers({
     host, run, assignment, grant, secrets, metrics, approvedOrigins: [...approvedOrigins], repoRoot: v9RepoDir,
     findingSink, verifyBackend, hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance, leadTap,
-    toolResultBytes: contextBudget.toolResultBytes,
+    toolResultBytes: contextBudget.toolResultBytes, capturedWireStore,
   })
   const v9OracleHandlers = baseOracleHandlers.mintCanary
     ? {
@@ -318,6 +324,8 @@ export function buildV9LiveSeam(
   let exploreSurface: ReturnType<typeof buildExploreProtocolSurface> | undefined
   const exploreCatalog = () => (exploreSurface ??= buildExploreProtocolSurface({
     routes, serverActions: runtimeServerActions, sdlOperations, policyLeads, staticSurface: session.staticSurface ?? null,
+    wireTemplates: wireCatalog.topTemplates(wireCatalog.size, approvedOrigins), // SuperJSON from Plane-2 templates, then
+    capturedFrames: capturedTrpcProtocolFrames(host.capturedWireVault), // the Plane-1 captured tRPC frames
   }))
   const ownerPersonas = scopePolicy.armOnlyPrincipalIds ?? []
   const victimOwner = resolveMatrixSweepActors(principals).victimOwner
@@ -332,6 +340,7 @@ export function buildV9LiveSeam(
             targetOrigins: [...approvedOrigins], canary: host.canaryBroker, capabilityVault: custody.vault,
             factLog, homeTenant, ownerPersonas, ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
             surface: exploreCatalog(), personaLedger, // `ctx.actions()` / `ctx.ids()` over host-known state
+            capturedWireStore, // `ctx.captured()` / `ctx.replay()` over the run's Plane-1 vault
             hostMintLedger, // exploration canary mints share the run's authoritative ledger (as `submit_verify_script` does)
             onSeamEvent: ev => onEvent(ev.name, `ExploreRpcServer recorded ${ev.count} exchange(s) via ${ev.op}`, { ...ev }),
           })
@@ -411,8 +420,6 @@ export function buildV9LiveSeam(
     return out
   }
 
-  const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) =>
-    persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, sink: findingSink })
   const onFact = (fact: Option7FactRecord): void => {
     try { host.storage.addFact(run, assignment, { kind: fact.kind, origin: fact.origin.startsWith('http://') || fact.origin.startsWith('https://') ? fact.origin : session.primaryOrigin, summary: fact.summary.slice(0, 320), ...(fact.data ? { data: fact.data } : {}), secrets }) } catch { /* ignore */ }
   }
@@ -446,7 +453,8 @@ export function buildV9LiveSeam(
     storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport,
     ...(v9WebSocketTransport ? { v9WebSocketTransport } : {}),
     v9OracleHandlers, v9RepoDir, routes, allowedOrigins: [...approvedOrigins],
-    personaLedger, wireCatalog, onMatrixConfirmed, credentialProvenance, frontierStore: host.frontierStore,
+    personaLedger, wireCatalog, credentialProvenance, frontierStore: host.frontierStore,
+    capturedWireVault: host.capturedWireVault, ...(handoff.preSwarm ? { preSwarm: handoff.preSwarm } : {}),
     swarmRuntime: {
       factLog,
       sandboxReplPool,
@@ -462,10 +470,8 @@ export function buildV9LiveSeam(
     ...(sdlOperations.length > 0 ? { sdlOperations } : {}),
     ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     principals, principalScopePolicy: scopePolicy, signal: host.signal,
-    ...buildV9LiveRepoBashAndBrowserSeam({
+    ...buildV9LiveRepoBashSeam({
       backend: host.backend ?? undefined, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: host.scope.native,
-      allowedOrigins: [...approvedOrigins], browserDiscovery: host.config.browserDiscovery,
-      edgeProtectedOrigins: [...session.edgeProtectedOrigins], hostBreaker: { breaker, hooks: hostBreakerHooks(egress) },
       onError: message => onEvent('v9.repo_bash.error', message, {}), toolResultBytes: contextBudget.toolResultBytes,
     }),
     deadlineMs, ...(session.edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins: [...session.edgeProtectedOrigins] } : {}),

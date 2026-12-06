@@ -31,7 +31,6 @@ import {
   type EngineHttpResponse,
   type EngineRaceBurstRequest,
   type InvestigatorAction,
-  type Option7BrowserLaunch,
   type Option7ConfirmedFinding,
   type Option7EngineDeps,
   type Option7FactRecord,
@@ -107,7 +106,6 @@ export type {
   EngineHttpResponse,
   EngineRaceBurstRequest,
   InvestigatorAction,
-  Option7BrowserLaunch,
   Option7ConfirmedFinding,
   Option7EngineDeps,
   Option7FactRecord,
@@ -294,8 +292,9 @@ export interface V9Option7ExecutionSeam {
   readonly credentialProvenance?: Option7EngineDeps['credentialProvenance']
   readonly frontierStore?: Option7EngineDeps['frontierStore']
   readonly v9OracleHandlers?: Option7OracleHandlers | null
-  readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
-  readonly onMatrixConfirmed?: Option7EngineDeps['onMatrixConfirmed']
+  /** C24 pre-swarm `$0` Autorize / matrix-sweep handoff + the run's Plane-1 captured wire (`RunSession` / `RunGraph`). */
+  readonly preSwarm?: Option7EngineDeps['preSwarm']
+  readonly capturedWireVault?: Option7EngineDeps['capturedWireVault']
   readonly policyLeads?: Option7EngineDeps['policyLeads']
   readonly hostRolePremises: Option7EngineDeps['hostRolePremises']
   readonly sdlOperations?: Option7EngineDeps['sdlOperations']
@@ -311,7 +310,6 @@ export interface V9Option7ExecutionSeam {
   readonly principals?: Option7EngineDeps['principals']
   readonly principalScopePolicy?: Option7EngineDeps['principalScopePolicy']
   readonly edgeProtectedOrigins?: Option7EngineDeps['edgeProtectedOrigins']
-  readonly browser?: Option7EngineDeps['browser']
   readonly repoBash?: RepoBashExecutor
   readonly closeRepoBash?: () => Promise<void>
   readonly swarmRuntime?: {
@@ -350,7 +348,7 @@ function resolveV9RunBudget(
   seam: V9Option7ExecutionSeam,
   runId: string,
   fallbackStartedAt: number,
-): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget' | 'spentRequests'> {
+): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd'> {
   const elapsed = seam.getMetrics?.().elapsedMs
   const runStartedAtMs =
     typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? Date.now() - elapsed : fallbackStartedAt
@@ -361,13 +359,9 @@ function resolveV9RunBudget(
   }
   const budgetUsd = positiveNum(seam.budgetUsd) ?? positiveNum(readRun()?.budgetUsd)
   const spentUsd = (): number => Math.max(positiveNum(seam.getMetrics?.().costUsd) ?? 0, positiveNum(readRun()?.spentUsd) ?? 0)
-  const requestBudget = positiveNum(readRun()?.budgetRequests)
   return {
     ...(deadlineMs !== undefined ? { deadlineMs, runStartedAtMs } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd, spentUsd } : {}),
-    ...(requestBudget !== undefined
-      ? { requestBudget: Math.floor(requestBudget), spentRequests: () => readRun()?.spentRequests ?? 0 }
-      : {}),
   }
 }
 
@@ -608,7 +602,6 @@ async function runV9EngineWithTranscript(
       turnDriver: seam.v9TurnDriver!,
       repoDir,
       ...(seam.repoBash ? { repoBash: seam.repoBash } : {}),
-      ...(seam.browser ? { browser: seam.browser } : {}),
       ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
       ...(obligations.length > 0 ? { dataAccessObligations: obligations } : {}),
       ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
@@ -622,8 +615,8 @@ async function runV9EngineWithTranscript(
       ...(seam.edgeProtectedOrigins ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),
       ...(seam.personaLedger ? { personaLedger: seam.personaLedger } : {}),
       wireCatalog,
-      ...(seam.matrixSweepEnabled !== undefined ? { matrixSweepEnabled: seam.matrixSweepEnabled } : {}),
-      ...(seam.onMatrixConfirmed ? { onMatrixConfirmed: seam.onMatrixConfirmed } : {}),
+      ...(seam.preSwarm ? { preSwarm: seam.preSwarm } : {}),
+      ...(seam.capturedWireVault ? { capturedWireVault: seam.capturedWireVault } : {}),
       ...(seam.credentialProvenance ? { credentialProvenance: seam.credentialProvenance } : {}),
       ...(seam.frontierStore ? { frontierStore: seam.frontierStore } : {}),
       ...(seam.swarmRuntime?.factLog ? { factLog: seam.swarmRuntime.factLog } : {}),

@@ -271,7 +271,7 @@ export async function executeV9BrokerWebSocket(
   )
 }
 
-export const hostBreakerHooks = (e: V9EgressCtx): Parameters<typeof sendThroughHostBreaker>[2] => ({
+const hostBreakerHooks = (e: V9EgressCtx): Parameters<typeof sendThroughHostBreaker>[2] => ({
   aborted: () => e.host.signal.aborted,
   emitQuarantined: (msg, detail) => {
     try {

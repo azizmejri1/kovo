@@ -55,6 +55,8 @@ export interface AgentScriptProofParams {
   findingSink?: VerifyRpcSessionOptions['findingSink']
   /** Run exchange recorder: exchanges cited by a sink-persisted universal `ctx.prove.*` receipt persist through it. */
   exchangeRecorder?: VerifyRpcSessionOptions['exchangeRecorder']
+  /** Run Plane-1 captured wire templates: `ctx.prove.*({ captureId })` request specs seed from them. */
+  capturedWireStore?: VerifyRpcSessionOptions['capturedWireStore']
 }
 
 export type AgentScriptVerifyReason = VerifyReason | RetestFailureReason

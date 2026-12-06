@@ -4,13 +4,11 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative, sep } from 'node:path'
-import { materializeAppRouterRoute, type ChunkMapTruncationSink } from '../discovery/nextjs-server-actions.ts'
-import { DISCOVERY_PARSE_CEILINGS, resolveNextChunkFetchBudget } from '../run-safety-budgets.ts'
+import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
 import type { PersonaObjectEntry } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 
-export interface ExtractedServerActionRef { readonly actionId: string; readonly actionName: string }
 export type ServerActionParamKind = 'object' | 'positional' | 'none'
 export interface ServerActionPositionalParam { readonly name: string; readonly isObject: boolean; readonly objectFields?: readonly string[] }
 export interface ServerActionParamShape {
@@ -28,38 +26,8 @@ export interface HydratedServerActionBody {
   readonly body: string; readonly secondaryFkField?: string; readonly victimEntityKind?: string; readonly victimFkId?: string
 }
 
-/** Run-level chunk fetch ceiling across every Next.js page of a sweep. */
-export const MAX_NEXT_CHUNK_FETCHES = resolveNextChunkFetchBudget()
-/** Structured `v10.matrix_sweep.truncation` sink for the Next.js chunk ceilings (HTML scan, per-page and per-run budgets). */
-export type NextChunkTruncationSink = ChunkMapTruncationSink
-type MatrixEventSink = (kind: string, message: string, detail: Record<string, unknown>) => void
-export const nextChunkTruncationSink = (onEvent?: MatrixEventSink): NextChunkTruncationSink =>
-  (category, cap, observed) => onEvent?.('v10.matrix_sweep.truncation', `Matrix sweep ${category} capped at ${cap}`, { category, cap, observed })
-/**
- * Deduplicated `(page, chunk)` fetch plan across every Next.js page of a sweep, bounded by the run-level
- * {@link MAX_NEXT_CHUNK_FETCHES} ceiling; every ceiling hit (HTML scan, per-page, per-run) is reported to `onTruncate`.
- */
-export function planNextChunkFetches<P extends { readonly html: string; readonly origin: string }>(
-  pages: readonly P[], onTruncate?: NextChunkTruncationSink,
-): Array<{ readonly page: P; readonly chunkPath: string }> {
-  const plan: Array<{ readonly page: P; readonly chunkPath: string }> = [], seen = new Set<string>()
-  for (const page of pages) for (const chunkPath of extractNextChunkUrlsFromHtml(page.html, page.origin, onTruncate)) {
-    const key = `${page.origin} ${chunkPath}`; if (seen.has(key)) continue
-    if (plan.length >= MAX_NEXT_CHUNK_FETCHES) {
-      onTruncate?.('next_chunk_fetches_per_run', MAX_NEXT_CHUNK_FETCHES, plan.length + 1); return plan
-    }
-    seen.add(key); plan.push({ page, chunkPath })
-  }
-  return plan
-}
-const MAX_JS_SCAN_CHARS = 2_000_000, MAX_EXTRACTED_REFS = 128, MAX_REPO_FILES_SCAN = 2_500, MAX_SERVER_FILE_BYTES = 131_072, MAX_CALL_ARG_WINDOW = 420
-const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i, JS_IDENT_RE = /^[A-Za-z_$][\w$]{0,127}$/
-const SERVER_REF_TOKEN_RE = /\b(createServerReference|registerServerReference)\b/g
-// NAH-1: chunk URLs are found by a linear token scan (split on delimiters, then indexOf) — never an unbounded
-// backtracking regex, which went quadratic on adversarial `/_next/static/chunks/` repetitions.
-const CHUNK_TOKEN_SPLIT_RE = /["'`<>\\\s]+/, CHUNK_MARKER = '/_next/static/chunks/'
-const VENDOR_CHUNK_RE = /\/_next\/static\/chunks\/(?:webpack|framework|main(?:-app)?|polyfills|turbopack|vendors?|react|next(?:-devtools)?)[-.]/i
-const CHUNK_APP_ROUTE_RE = /\/_next\/static\/chunks\/app\/(.+?)\/(?:page|layout)-[A-Za-z0-9_-]+\.js$/i
+const MAX_REPO_FILES_SCAN = 2_500, MAX_SERVER_FILE_BYTES = 131_072
+const JS_IDENT_RE = /^[A-Za-z_$][\w$]{0,127}$/
 const USE_SERVER_DIRECTIVE_RE = /^\s*(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n|\s)*["']use server["']/
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs'])
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'coverage', 'out', '.turbo', 'tests', '__tests__', 'benchmarks'])
@@ -135,93 +103,6 @@ function splitTopLevelCommas(text: string): string[] {
   }
   const tail = text.slice(start).trim(); if (tail) out.push(tail)
   return out
-}
-function unquoteStringLiteral(raw: string): string | null {
-  const t = raw.trim(); if (t.length < 2) return null
-  const q = t[0]!; if ((q !== '"' && q !== "'") || t[t.length - 1] !== q) return null
-  const inner = t.slice(1, -1); return inner.includes(q) && !inner.includes(`\\${q}`) ? null : inner.replace(/\\(["'])/g, '$1')
-}
-
-/** Extract Next.js Server Action `{ actionId, actionName }` pairs from client JS chunks (webpack/turbopack). */
-export function extractServerActionRefsFromJs(jsSource: string): ExtractedServerActionRef[] {
-  if (!jsSource || (!jsSource.includes('createServerReference') && !jsSource.includes('registerServerReference'))) return []
-  const src = jsSource.length > MAX_JS_SCAN_CHARS ? jsSource.slice(0, MAX_JS_SCAN_CHARS) : jsSource
-  const out: ExtractedServerActionRef[] = [], seen = new Set<string>()
-  SERVER_REF_TOKEN_RE.lastIndex = 0
-  for (let m = SERVER_REF_TOKEN_RE.exec(src); m && out.length < MAX_EXTRACTED_REFS; m = SERVER_REF_TOKEN_RE.exec(src)) {
-    let idx = m.index + m[1]!.length
-    while (idx < src.length && /\s/.test(src[idx]!)) idx += 1
-    if (src[idx] === ')') { idx += 1; while (idx < src.length && /\s/.test(src[idx]!)) idx += 1 }
-    const inner = src[idx] === '(' ? readBalancedGroup(src, idx, '(', ')', MAX_CALL_ARG_WINDOW) : null
-    if (!inner) continue
-    const args = splitTopLevelCommas(inner); if (args.length < 2) continue
-    let actionId: string | null = null, actionName: string | null = null
-    if (m[1] === 'createServerReference') {
-      const first = unquoteStringLiteral(args[0]!); if (first && HEX_ACTION_ID_RE.test(first)) actionId = first.toLowerCase()
-      for (let i = args.length - 1; i >= 1; i -= 1) { const s = unquoteStringLiteral(args[i]!); if (s && JS_IDENT_RE.test(s)) { actionName = s; break } }
-    } else {
-      for (const arg of args) { const s = unquoteStringLiteral(arg); if (!s) continue; if (!actionId && HEX_ACTION_ID_RE.test(s)) actionId = s.toLowerCase(); else if (actionId && !actionName && JS_IDENT_RE.test(s)) { actionName = s; break } }
-    }
-    if (actionId && actionName && !seen.has(actionId)) { seen.add(actionId); out.push({ actionId, actionName }) }
-  }
-  return out
-}
-
-/**
- * O(n) equivalent of `(?:https?://[^delims]+)?/_next/static/chunks/[^delims]+\.js(?:\?[^delims]*)?` (case-insensitive):
- * within one delimiter-free token the greedy match runs from the earliest scheme (or marker) to the token's last
- * `.js`, plus the whole remainder when a `?` query follows it.
- */
-export function scanChunkUrlTokens(scan: string): string[] {
-  const out: string[] = []
-  for (const token of scan.split(CHUNK_TOKEN_SPLIT_RE)) {
-    if (token.length <= CHUNK_MARKER.length) continue
-    const lower = token.toLowerCase(), marker = lower.indexOf(CHUNK_MARKER)
-    if (marker < 0) continue
-    const jsAt = lower.lastIndexOf('.js')
-    if (jsAt < marker + CHUNK_MARKER.length + 1) continue
-    let start = marker
-    for (const scheme of ['http://', 'https://']) {
-      const at = lower.indexOf(scheme)
-      if (at >= 0 && at + scheme.length < marker && at < start) start = at
-    }
-    const end = token.charAt(jsAt + 3) === '?' ? token.length : jsAt + 3
-    out.push(token.slice(start, end))
-  }
-  return out
-}
-
-/** Extract same-origin app-relevant `/_next/static/chunks/*.js` paths from Next.js HTML (bounded & prioritized). */
-export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string, onTruncate?: NextChunkTruncationSink): string[] {
-  if (!html || !html.includes('/_next/static/chunks/')) return []
-  const scanCap = DISCOVERY_PARSE_CEILINGS.nextHtmlChunkScanChars
-  if (html.length > scanCap) onTruncate?.('next_html_chunk_scan', scanCap, html.length)
-  const normBase = baseOrigin.trim().toLowerCase().replace(/\/+$/, ''), scan = html.slice(0, scanCap)
-  const appChunks: string[] = [], otherChunks: string[] = [], seen = new Set<string>()
-  for (const raw of scanChunkUrlTokens(scan)) {
-    let pathOnly = raw
-    if (/^https?:\/\//i.test(pathOnly)) { try { const u = new URL(pathOnly); if (u.origin.toLowerCase() !== normBase) continue; pathOnly = `${u.pathname}${u.search}` } catch { continue } }
-    const cleanPath = pathOnly.split('?')[0] ?? pathOnly
-    if (!cleanPath.startsWith('/_next/static/chunks/') || seen.has(cleanPath)) continue
-    if (VENDOR_CHUNK_RE.test(cleanPath) && !cleanPath.includes('/chunks/app/')) continue
-    seen.add(cleanPath); (cleanPath.includes('/chunks/app/') ? appChunks : otherChunks).push(cleanPath)
-  }
-  const ordered = [...appChunks, ...otherChunks], budget = resolveNextChunkFetchBudget(ordered.length)
-  if (ordered.length > budget) onTruncate?.('next_chunk_fetch_budget', budget, ordered.length)
-  return ordered.slice(0, budget)
-}
-
-/**
- * Infer a static Next.js App Router page path from a chunk URL (`/chunks/app/dashboard/page-x.js` -> `/dashboard`).
- * A chunk under a dynamic `[param]` segment has no static path: `null`, so callers keep the concrete page URL that
- * loaded it (dropping the segment would POST the action to a different page).
- */
-export function inferPagePathFromChunkUrl(chunkPath: string): string | null {
-  const m = CHUNK_APP_ROUTE_RE.exec(chunkPath.split('?')[0] ?? chunkPath); if (!m) return null
-  const raw = m[1]!.split('/').map(s => { try { return decodeURIComponent(s) } catch { return s } })
-  if (raw.some(s => s.startsWith('['))) return null
-  const segs = raw.filter(s => s && !s.startsWith('(') && !s.startsWith('@'))
-  return segs.length > 0 ? `/${segs.join('/')}` : null
 }
 
 /** Resolve the POST page route for a Server Action using action metadata, repo shape, or non-API POST page routes. */
@@ -440,9 +321,6 @@ export function mergeServerActions(...lists: readonly (readonly RuntimeServerAct
   return [...byId.values()]
 }
 
-const routeBundleActions = new WeakMap<readonly GridRoute[], readonly RuntimeServerAction[]>()
 const routeActionShapes = new WeakMap<readonly GridRoute[], readonly ServerActionParamShape[]>()
-export const attachDiscoveredServerActions = (routes: readonly GridRoute[], actions: readonly RuntimeServerAction[]): void => { if (actions.length > 0) routeBundleActions.set(routes, mergeServerActions(routeBundleActions.get(routes), actions)) }
-export const getDiscoveredServerActions = (routes: readonly GridRoute[]): readonly RuntimeServerAction[] => routeBundleActions.get(routes) ?? []
 export const attachServerActionShapes = (routes: readonly GridRoute[], shapes: readonly ServerActionParamShape[]): void => { if (shapes.length > 0) routeActionShapes.set(routes, shapes) }
 export const getServerActionShapes = (routes: readonly GridRoute[]): readonly ServerActionParamShape[] => routeActionShapes.get(routes) ?? []

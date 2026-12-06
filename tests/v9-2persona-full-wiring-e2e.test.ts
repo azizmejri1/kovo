@@ -392,7 +392,6 @@ async function runTwoPersonaScan(): Promise<ScanHarness> {
     ran = await maybeRunV9Option7Engine({
       ...seam, v9Transport: observingTransport, v9TurnDriver: model.driver,
       // The step-scripted model drives the classic investigator flow; pin the certified default-ON v10 stages off explicitly.
-      matrixSweepEnabled: false,
     }, { id: setup.runId })
   } catch (err) {
     engineError = err instanceof Error ? err.message : String(err)

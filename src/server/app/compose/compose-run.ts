@@ -52,7 +52,6 @@ export interface RunComposeDeps {
   readonly permitted: (run: Run, origin: string) => boolean
   readonly hostTimeouts?: HostTimeoutBreakerOptions
   readonly turnTimeouts?: V9TurnTimeoutOverrides
-  readonly browserDiscovery?: boolean
   readonly claimLiveAssignment?: (assignment: Assignment) => (() => void) | null
   readonly priorQuarantine?: (run: Run) => readonly V9PriorQuarantine[]
   readonly recordCoverage?: V9CoverageRecorder
@@ -132,7 +131,6 @@ export function composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
     config: Object.freeze({
       maxDurationMs: effectiveV9DurationMs(run, deps.maxDurationMs),
       turnTimeouts: deps.turnTimeouts ?? {},
-      browserDiscovery: deps.browserDiscovery ?? true,
     }),
     storage,
     broker: deps.broker,

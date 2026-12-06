@@ -9,7 +9,8 @@
  * `SessionStaticSurface`; the engine consumes its obligations and never re-walks the workspace.
  *
  * C17: the hunters are replaced by ONE zero-waterfall `SwarmCoordinator` (scout + elastic hunter pool sharing asset
- * `asset_swarm`, branchId = workerId) that launches beside the `$0`-LLM matrix-sweep fiber at T=0. Static knowledge
+ * `asset_swarm`, branchId = workerId). C24: the `$0`-LLM matrix sweep runs ONCE in the `RunSession` pre-swarm stage
+ * (seconds, zero LLM turns) and hands its result to the engine (`seam.preSwarm`); the swarm launches at engine T=0. Static knowledge
  * (AuthXRay routes + guard asymmetries, obligations, policyLeads, sdlOperations) is never auto-promoted into work: it
  * reaches every worker through the read-only `AppKnowledgeIndex` (T=0 Architecture Map + `repo_search`).
  *
@@ -29,10 +30,11 @@ import { tsPrismaTypeormAdapter } from '../src/server/discovery/audit/orm-adapte
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import { maybeRunV9Option7Engine, type V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
-import { enrichMatrixSweepRoutes } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { enrichMatrixSweepRoutes, runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
 import type { InvestigatorAction, Option7RunResult, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { diffOrmQueryScoping } from '../src/server/engine/sibling-guard-diff.ts'
+import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 
 const ORIGIN = 'http://127.0.0.1:4732'
 const PRINCIPALS: readonly GridPrincipal[] = [
@@ -123,7 +125,7 @@ const BASE_ROUTES = [route('GET', '/api/projects/{id}')]
 
 interface EngineHarness {
   readonly events: Array<{ kind: string; detail?: Record<string, unknown> }>
-  /** Swarm / matrix-sweep seam events (`seam.onEvent`: `swarm.knowledge_index.built`, `swarm.matrix_parallel.completed`, ...). */
+  /** Swarm seam events (`seam.onEvent`: `swarm.knowledge_index.built`, `swarm_started`, ...). */
   readonly swarmEvents: Array<{ kind: string; detail?: Record<string, unknown> }>
   readonly timeline: string[]
   readonly firstTransportMs: () => number | null
@@ -149,7 +151,6 @@ function harness(repoDir: string, transportGate?: () => Promise<void>): EngineHa
       routes: BASE_ROUTES,
       principals: PRINCIPALS,
       allowedOrigins: [ORIGIN],
-      matrixSweepEnabled: true,
       maxTurnsPerBranch: 2,
       onEvent: (kind, _message, detail) => { swarmEvents.push({ kind, ...(detail ? { detail } : {}) }) },
       onComplete: r => { result = r },
@@ -169,23 +170,35 @@ const knowledgeByKind = (h: EngineHarness): Record<string, number> =>
   (h.swarmEvents.find(e => e.kind === 'swarm.knowledge_index.built')?.detail?.byKind ?? {}) as Record<string, number>
 const enrichedRoutesOf = (h: EngineHarness): number => h.result()?.matrixSweep?.enrichedRoutesCount ?? -1
 
-test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 with zero planner turns; seam parity '
+/** The `RunSession` pre-swarm stage's matrix-sweep half over the seam's inputs (ONE pipeline for both modes). */
+async function preSwarmHandoff(seam: V9Option7ExecutionSeam): Promise<NonNullable<V9Option7ExecutionSeam['preSwarm']>> {
+  const out = await runOption7MatrixSweepPipeline({
+    allowedOrigins: seam.allowedOrigins ?? [], routes: seam.routes ?? [], principals: seam.principals ?? [],
+    transport: seam.v9Transport!, repoDir: seam.v9RepoDir ?? null, hostRolePremises: seam.hostRolePremises,
+    wireCatalog: seam.wireCatalog ?? new WireTemplateCatalog(), personaLedger: seam.personaLedger ?? null,
+    ...(seam.dataAccessObligations ? { obligations: seam.dataAccessObligations } : {}),
+    ...(seam.policyLeads ? { policyLeads: seam.policyLeads } : {}),
+    ...(seam.sdlOperations ? { sdlOperations: seam.sdlOperations } : {}),
+  })
+  return { matrixSweep: out.result, confirmed: out.confirm.confirmed.map(outcome => ({ outcome, findingId: null })), autorizeDossiers: [] }
+}
+
+/** Run the pre-swarm stage, then the engine over its handoff (the agentic `TurnSource.drive()` order). */
+async function runAgentic(seam: V9Option7ExecutionSeam, runId: string): Promise<boolean | null> {
+  return maybeRunV9Option7Engine({ ...seam, preSwarm: await preSwarmHandoff(seam) }, { id: runId })
+}
+
+test('2: the $0 pre-swarm sweep completes BEFORE the swarm, which launches with zero planner turns; seam parity '
   + '(policyLeads, sdlOperations, static routes, obligations) reaches both the sweep and the swarm', async () => {
   const root = buildWorkspace()
-  // Mutual gate: sweep traffic is held until a swarm turn starts, and every worker's first turn is held until sweep traffic
-  // hits the wire. Any waterfall (swarm after sweep, or sweep after an LLM turn) deadlocks until the fallback fires.
-  let markSwarmTurn!: () => void, markSweepTraffic!: () => void, starved = false
-  const swarmTurnSeen = new Promise<void>(resolve => { markSwarmTurn = resolve })
-  const sweepTrafficSeen = new Promise<void>(resolve => { markSweepTraffic = resolve })
-  const fallback = setTimeout(() => { starved = true; markSwarmTurn(); markSweepTraffic() }, 4_000)
-  const h = harness(root, async () => { markSweepTraffic(); await swarmTurnSeen })
+  const h = harness(root)
   let nonSwarmTurns = 0, firstSwarmTurnMs: number | null = null, repoSearchResult = ''
   const startedAt = Date.now()
   const systemPrompts = new Map<string, string>()
   // The run session's static surface hands the engine its obligations (the engine never re-walks the workspace).
   const noLlmObligations = sessionObligations(root)
   try {
-    const ok = await maybeRunV9Option7Engine(h.seam({
+    const ok = await runAgentic(h.seam({
       policyLeads: POLICY_LEADS,
       sdlOperations: SDL_OPERATIONS,
       dataAccessObligations: noLlmObligations,
@@ -194,8 +207,6 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
         firstSwarmTurnMs ??= Date.now() - startedAt
         h.timeline.push(`swarm_turn ${req.branchId} t${req.turn}`)
         systemPrompts.set(req.branchId, String(req.messages[0]?.content ?? ''))
-        markSwarmTurn()
-        if (req.turn === 1) await sweepTrafficSeen
         const scout = kickoffOf(req).includes('(scout) ---')
         if (scout && req.turn === 1) {
           return [act({ tool: 'repo_search', kinds: ['role_premise', 'sdl_operation', 'orm_obligation', 'guard_asymmetry'], limit: 50 })]
@@ -203,17 +214,18 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
         if (scout && req.turn === 2) repoSearchResult = String(req.messages.findLast(m => m.role === 'tool')?.content ?? '')
         return [act({ tool: 'complete', summary: 'lens exhausted' })]
       },
-    }), { id: 'run_v11_no_prepass' })
+    }), 'run_v11_no_prepass')
     assert.equal(ok, true)
-    assert.equal(starved, false, `matrix_sweep and the swarm must launch concurrently (timeline: ${h.timeline.slice(0, 8).join(' | ')})`)
     assert.equal(nonSwarmTurns, 0, 'zero white-box planner (or any non-swarm) LLM turns ahead of matrix_sweep')
+    const firstSwarm = h.timeline.findIndex(e => e.startsWith('swarm_turn'))
+    assert.ok(firstSwarm > 0 && h.timeline.slice(0, firstSwarm).some(e => e.startsWith('transport')),
+      `the $0 sweep's traffic precedes the first swarm turn (timeline: ${h.timeline.slice(0, 8).join(' | ')})`)
     const firstTransport = h.firstTransportMs()
     assert.ok(firstTransport !== null && firstTransport < 5_000,
       `live traffic starts at T≈0 (first transport at ${String(firstTransport)}ms)`)
     assert.ok(firstSwarmTurnMs !== null && firstSwarmTurnMs < 5_000, `the swarm starts at T≈0 (${String(firstSwarmTurnMs)}ms)`)
     assert.ok(systemPrompts.has('scout-1') && [...systemPrompts.keys()].some(id => id.startsWith('hunter-')), 'scout + hunter pool at T=0')
-    const kinds = h.swarmEvents.map(e => e.kind)
-    assert.ok(kinds.indexOf('swarm_started') >= 0 && kinds.indexOf('swarm_started') < kinds.indexOf('swarm.matrix_parallel.completed'))
+    assert.ok(h.swarmEvents.some(e => e.kind === 'swarm_started'))
 
     // Seam parity (agentic >= --no-llm): the agentic matrix sweep is enriched by at least the --no-llm inputs
     // (repo static routes + obligation route hints + policyLeads + sdlOperations), computed with the --no-llm primitive.
@@ -225,7 +237,7 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
     assert.ok(noLlmRoutes.some(r => r.pathTemplate === '/graphql'))
     assert.ok(enrichedRoutesOf(h) >= noLlmRoutes.length, `agentic matrix routes ${enrichedRoutesOf(h)} >= --no-llm ${noLlmRoutes.length}`)
     assert.ok(h.timeline.some(e => /^transport GET \/(?:api\/)?invoices/.test(e)),
-      'static repo routes reached the matrix sweep on the wire')
+      `static repo routes reached the matrix sweep on the wire: ${h.timeline.filter(e => e.startsWith('transport')).join(' | ')} enriched=${enrichedRoutesOf(h)}`)
     const sweep = h.events.find(e => e.kind === 'v9.option7.completed')?.detail?.matrixSweep as Record<string, unknown> | undefined
     assert.ok(sweep && sweep.aborted === false && Number(sweep.slotsExecuted) > 0, `matrix sweep executed slots: ${JSON.stringify(sweep)}`)
     assert.ok(!h.events.some(e => e.kind === 'v9.option7.wb_static_matrix'), 'no engine-side white-box re-walk')
@@ -255,13 +267,13 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
     assert.ok(swarm && swarm.turnsUsed > 0 && swarm.transcriptInvariantOk, JSON.stringify(swarm && { turns: swarm.turnsUsed }))
     // Dropping the seam's policyLeads + sdlOperations shrinks the agentic matrix AND the swarm index (wired, not incidental).
     const bare = harness(root)
-    assert.equal(await maybeRunV9Option7Engine(bare.seam({ v9TurnDriver: async () => [act({ tool: 'complete', summary: 'n/a' })] }),
-      { id: 'run_v11_no_prepass_bare' }), true)
+    assert.equal(await runAgentic(bare.seam({ v9TurnDriver: async () => [act({ tool: 'complete', summary: 'n/a' })] }),
+      'run_v11_no_prepass_bare'), true)
     assert.ok(enrichedRoutesOf(h) - enrichedRoutesOf(bare) >= 2,
       `policy + SDL routes (${enrichedRoutesOf(h)} vs ${enrichedRoutesOf(bare)})`)
     assert.equal(knowledgeByKind(bare).role_premise ?? 0, 0)
     assert.equal(knowledgeByKind(bare).sdl_operation ?? 0, 0)
-  } finally { clearTimeout(fallback); markSwarmTurn(); markSweepTraffic(); rmSync(root, { recursive: true, force: true }) }
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 test('3: aborted mid-hunt — turnsUsed > 0 => durableTranscriptTurns > 0 (no turns_without_durable_transcript)', async () => {
@@ -273,7 +285,6 @@ test('3: aborted mid-hunt — turnsUsed > 0 => durableTranscriptTurns > 0 (no tu
   try {
     const ok = await maybeRunV9Option7Engine(h.seam({
       signal: ac.signal,
-      matrixSweepEnabled: false,
       transcript: { directory: dataDir, sessionId: 'sess_v11_noprepass' },
       onTurn: rec => { maxTurnsUsed = Math.max(maxTurnsUsed, rec.turnsExecuted) },
       v9TurnDriver: async req => {

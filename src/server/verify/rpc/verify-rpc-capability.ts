@@ -34,6 +34,7 @@ import type { VerifyTranscriptRecord, VerifyTranscriptRequest } from '../../veri
 import { extractWireLeaves } from '../../kernel/wire-leaves.ts'
 import type { AuthCapabilityActor, PromotedArm } from './verify-rpc-types.ts'
 import type { UniversalProveHost } from './universal-prove-handlers.ts'
+import { capturedRequestTemplate, personaCredentialHeaders } from './explore-rpc-captured.ts'
 import { VerifyRpcAsyncPollBase } from './verify-rpc-async-poll.ts'
 import type { VerifyRpcServer } from './verify-rpc.ts'
 
@@ -84,6 +85,7 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
   /** Host seam of the universal `ctx.prove.*` executors (Plane-1 wire records, canary vault, promoted arms, sink). */
   protected universalProveHost(): UniversalProveHost {
     const browser = this.options.browser
+    const captured = this.options.capturedWireStore
     return {
       canaryVault: this.canaryVault,
       legacyHost: this.proveHost(),
@@ -111,6 +113,16 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
         : {}),
       ...(this.options.exchangeRecorder
         ? { persistWireExchange: (id: string) => this.persistUniversalWireExchange(id) }
+        : {}),
+      ...(captured
+        ? {
+            capturedTemplate: (id: string) =>
+              capturedRequestTemplate(
+                captured,
+                id,
+                personaCredentialHeaders(this.options.grant.personas?.values() ?? []),
+              ),
+          }
         : {}),
       bump: counter => this.bumpSeamCounter(counter),
       scrubRecord: value => this.scrubPlane2View(this.scrubRecord(value)),

@@ -16,19 +16,23 @@ import type { ExecutableLeadInput } from './engine-types.ts'
 import { buildMatrixSweepTopology, executeMatrixSweep, formatMatrixSweepSummary, personasFromGridPrincipals, rankOfRole, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepPersona, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
 import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
 import {
-  buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmIntraReadAnomalies,
+  buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget,
   confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, buildRbacRolePremise, extractInputSchemaMetaFromFile,
-  extractRouteHintsFromObligationFile, hasFieldKey, isIntraReadAnomaly, isOrgDeleteLead, isOrgDeleteName,
-  isOrgDeleteSlot, isSafeWrapKey, NOOP_CONFIRM_LEDGER, rbacRoleEvidence, recordUnattemptedAnomalies,
+  extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName,
+  isOrgDeleteSlot, isSafeWrapKey, rbacRoleEvidence,
   openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm,
-  type FloorProofPlan, unwrapRbacAnomalyBody, withoutBodyOnBodyless, writeCanaryBody, writeReadbackCandidates,
+  type FloorProofPlan, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates,
   type RbacConfirmTarget,
 } from './matrix-sweep-confirm-helpers.ts'
+import {
+  confirmIntraReadAnomalies, hasFieldKey, isIntraReadAnomaly, NOOP_CONFIRM_LEDGER, recordUnattemptedAnomalies,
+  withoutBodyOnBodyless,
+} from './matrix-sweep-confirm-ledger.ts'
 export { extractRouteHintsFromObligationFile }
 export { enrichMatrixSweepRoutes, type EnrichMatrixSweepRoutesInput } from './matrix-sweep-route-enrichment.ts'
 import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
 import { resolveTrpcMountPrefix, trpcWirePath } from './trpc-mount-prefix.ts'
-import { extractServerActionParamShapesFromRepo, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, isMutatingActionName, mergeServerActions, nextChunkTruncationSink, resolveNextActionPagePath, type NextChunkTruncationSink, type ServerActionParamShape } from './next-action-hydrate.ts'
+import { extractServerActionParamShapesFromRepo, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, type ServerActionParamShape } from './next-action-hydrate.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import { parsePersonaIdentity, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -76,13 +80,12 @@ export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
 export interface SeedAuthenticatedBaselinesInput {
   readonly transport: MatrixSweepTransport; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
   readonly allowedOrigins: readonly string[]; readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null
-  readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly onTruncate?: NextChunkTruncationSink
+  readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly maxRoutes?: number; readonly maxDurationMs?: number; readonly hostBreaker?: HostTimeoutBreaker | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
 }
 export interface SeedAuthenticatedBaselinesResult {
   readonly victimOwnerId: string | null; readonly attempted: number; readonly succeeded: number
-  readonly discoveredServerActions?: readonly RuntimeServerAction[]
 }
 /** Shared bounded authenticated baseline seeder (used by BOTH `--no-llm` and live agentic `Option7Engine.runMatrixSweep()`). */
 export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBaselinesInput): Promise<SeedAuthenticatedBaselinesResult> {
@@ -723,7 +726,8 @@ export interface Option7MatrixSweepPipelineDeps {
 export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSweepConfirmDeps, 'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'runtimeServerActions' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent' | 'canaryRunId'>): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
   deps = withSuffixGraphqlOperations(deps); const actors = resolveMatrixSweepActors(deps.principals), defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
   const confirmed: MatrixTenancyCorroborationOutcome[] = []; let attempted = 0, rejected = 0
-  const hasSecFkObl = (deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding'), mergedActions = mergeServerActions(deps.runtimeServerActions, getDiscoveredServerActions(deps.routes))
+  const hasSecFkObl = (deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding')
+  const mergedActions = mergeServerActions(deps.runtimeServerActions)
   if (!defaultOrigin || !actors.victimOwner || !actors.crossAttacker || (!hasSecFkObl && mergedActions.length === 0)) return { confirmed, confirmedOpKeys: new Set<string>(), attempted, rejected }
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null) // run deadline / shouldStop only (no sub-stage wall cliff)
   const rec = new SweepRecorder(deps, actors.byId)
@@ -756,8 +760,9 @@ export async function runOption7MatrixSweepPipeline(rawDeps: Option7MatrixSweepP
   const routes = enrichMatrixSweepRoutes({ baseRoutes: deps.routes, primaryOrigin: deps.allowedOrigins[0] ?? deps.routes[0]?.origin, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(initialBoundLeads ? { policyLeads: initialBoundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}) })
   const shared = { transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}), ...(deps.hostBreaker ? { hostBreaker: deps.hostBreaker } : {}), ...(deps.canaryRunId ? { canaryRunId: deps.canaryRunId } : {}) }
   const seedSdl = deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}
-  const seedRes = await seedAuthenticatedBaselines({ ...shared, ...seedSdl, onTruncate: nextChunkTruncationSink(deps.onEvent) })
-  const mergedServerActions = mergeServerActions(deps.runtimeServerActions, seedRes.discoveredServerActions), boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
+  const seedRes = await seedAuthenticatedBaselines({ ...shared, ...seedSdl })
+  const mergedServerActions = mergeServerActions(deps.runtimeServerActions)
+  const boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
   const commonOpt = { ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}), ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}) }
   const preConf = await confirmPreSweepSecondaryFkObligations({ ...shared, ...commonOpt })
   const res = await executeMatrixSweep({ ...shared, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}),

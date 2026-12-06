@@ -12,9 +12,9 @@
  *      `storage.assertConfirmationEvidence(...)`, and records `0` findings on the clean twin.
  *   4. Sole `--no-llm` path: the legacy deterministic floor lane is retired and the matrix sweep is an unconditional
  *      stage, so the null turn source always sweeps and confirms.
- *   5. Agentic `runOption7V9Engine` confirms deterministic matrix anomalies directly, removes them
- *      from `remainingLeads`, exposes the extended `toolCounts` keys, and emits aggregate
- *      `matrixSweep` / `leadMarket` / `spendController` counts on `v9.option7.completed`.
+ *   5. Agentic `runOption7V9Engine` receives the shared pre-swarm stage's confirmations as its `preSwarm` handoff (no
+ *      concurrent sweep fiber): they land on `confirmedFindings`, the extended `toolCounts` keys stay at 0, and
+ *      `v9.option7.completed` carries the aggregate `matrixSweep` / `swarm` counts.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -48,7 +48,7 @@ import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
 import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
-import { runCoordinatorMatrixSweep, type MatrixSweepStageHost } from '../src/server/engine/option7-matrix-sweep-stage.ts'
+import { resolveMatrixSweepSlotStop } from '../src/server/orchestration/run-session-pre-swarm.ts'
 import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 
@@ -381,10 +381,23 @@ test('--no-llm run session: persists kernel-confirmed findings into SQLite Store
   }
 })
 
-test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, updates toolCounts, and emits completed telemetry', async t => {
+test('agentic runOption7V9Engine lands the pre-swarm handoff confirmations, keeps toolCounts at 0, and emits completed telemetry', async t => {
   const srv = await startMultiMechanismTwin(t, 'vulnerable')
   const fx = makeFixtures(srv.origin)
   const events: Array<{ kind: string; detail?: Record<string, unknown> }> = []
+  // The shared pre-swarm stage (RunSession) completes BEFORE the swarm launches; its confirmations ride on `preSwarm`.
+  const confirmed: Array<{ outcome: MatrixTenancyCorroborationOutcome; findingId: string | null }> = []
+  const pipeline = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [srv.origin], routes: fx.routes, principals: PRINCIPALS, transport: makeLoopbackTransport(),
+    wireCatalog: fx.catalog, personaLedger: fx.ledger, obligations: fx.obligations, sdlOperations: fx.sdlOperations,
+    onConfirmed: outcome => {
+      const findingId = `mxs_pre_${confirmed.length + 1}`
+      confirmed.push({ outcome, findingId })
+      return { findingId, created: true }
+    },
+  })
+  const preSwarm = { matrixSweep: pipeline.result, confirmed, autorizeDossiers: [] }
+  assert.ok(confirmed.length >= 2, `pre-swarm stage should confirm matrix findings, got ${confirmed.length}`)
   {
     const res = await runOption7V9Engine({
       hostRolePremises: [],
@@ -399,9 +412,11 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
       dataAccessObligations: fx.obligations,
       budgetUsd: 2,
       maxTurnsPerBranch: 1,
+      preSwarm,
       turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
     })
-    assert.ok(res.confirmedFindings.length >= 2, `agentic engine should directly confirm matrix findings, got ${res.confirmedFindings.length}`)
+    assert.ok(res.confirmedFindings.length >= 2, `pre-swarm confirmations must land on the engine result, got ${res.confirmedFindings.length}`)
+    for (const c of confirmed) assert.ok(res.confirmedFindings.some(f => f.findingId === c.findingId), `missing ${c.findingId}`)
     assert.ok((res.matrixSweep?.confirmedCount ?? 0) >= 2)
     assert.equal(res.toolCounts.code_graph, 0)
     assert.equal(res.toolCounts.mint_canary, 0)
@@ -425,6 +440,7 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
       wireCatalog: fx.catalog,
       personaLedger: fx.ledger,
       maxTurnsPerBranch: 1,
+      preSwarm,
     }, { id: 'run_v10_completed_tel' })
     assert.equal(ran, true)
     const completed = events.find(e => e.kind === 'v9.option7.completed')
@@ -514,7 +530,7 @@ test('runOption7MatrixSweepPipeline forwards sdlOperations to GraphQL seeder + s
   assert.ok(result.anomaliesFound >= 3, `expected >= 3 anomalies across GraphQL, tRPC, and nested REST, got ${result.anomaliesFound}`)
 })
 
-test('confirmIntraTenantRbac: materializes :id routes from caller personaLedger, confirms via kernel, and supports enum-role fallback + benign PATCH readback (0 clean-twin FP)', async t => {
+test('confirmIntraTenantRbac: materializes :id routes from caller personaLedger, confirms via kernel, and supports enum-role fallback + stale-readback role restore (0 clean-twin FP)', async t => {
   // 1. Parameterized :id / multi-param routes materialized from caller ledger & confirmed fail-closed by untouched kernel.
   for (const mode of ['vulnerable', 'clean'] as const) {
     const roles: Record<string, string> = { mem_a_owner: 'owner', mem_a_member: 'member' }
@@ -590,7 +606,9 @@ test('confirmIntraTenantRbac: materializes :id routes from caller personaLedger,
     }
   }
 
-  // 2. Enum-role fallback (422 on kovo_rb_* -> retry "owner") + benign non-role PATCH readback when GET returns stale session.
+  // 2. Enum-role fallback (422 on kovo_rb_* -> retry "owner") + initial-role restore when the self GET readback is stale.
+  //    C24 retired the guessed cross-endpoint benign-PATCH readback: readbacks are the self GET (here) or a captured causal
+  //    readback (Autorize `CapturedWireVault`), never a mutating request to an endpoint the lead does not name.
   for (const mode of ['vulnerable', 'clean'] as const) {
     let persistedMemberRole = 'member'
     const wireLog: Array<{ method: string; path: string; body: Record<string, unknown>; status: number; actor: string }> = []
@@ -617,7 +635,7 @@ test('confirmIntraTenantRbac: materializes :id routes from caller personaLedger,
           return reply(200, { userId: actor.id, membershipId: 'mem_a_enum_1', role: actor.role })
         }
         if (pathOnly === '/membership' && method === 'PATCH') {
-          // Benign non-role PATCH reflects real persisted DB role!
+          // Unrelated profile PATCH (reflects the persisted role): a decoy the matrix lane must never write to.
           return reply(200, { id: 'mem_a_enum_1', role: persistedMemberRole, displayName: String(body.displayName ?? 'member') })
         }
         if (pathOnly === '/memberships/mem_a_enum_1/role' && method === 'PATCH') {
@@ -656,9 +674,7 @@ test('confirmIntraTenantRbac: materializes :id routes from caller personaLedger,
       assert.ok(wireLog.some(w => w.path === '/memberships/mem_a_enum_1/role' && w.actor === 'org_a_owner' && w.status === 200 && w.body.role === 'member'), 'privileged control must retry with valid initial enum role after 422')
       assert.ok(wireLog.some(w => w.path === '/memberships/mem_a_enum_1/role' && w.actor === 'org_a_member' && w.status === 422), 'must attempt host-minted kovo_rb_ marker first')
       assert.ok(wireLog.some(w => w.path === '/memberships/mem_a_enum_1/role' && w.actor === 'org_a_member' && w.status === 200 && w.body.role === 'owner'), 'must fall back to higher enum role "owner" on 422')
-      const patchReadbacks = wireLog.filter(w => w.path === '/membership' && w.method === 'PATCH' && w.actor === 'org_a_member')
-      assert.ok(patchReadbacks.length >= 2, 'must fall back to benign non-role PATCH readback when GET /api/me is stale')
-      assert.ok(patchReadbacks.every(w => !('role' in w.body)), 'benign readback PATCH must NEVER include a role field')
+      assert.equal(wireLog.filter(w => w.path === '/membership' && w.method === 'PATCH').length, 0, 'never a guessed benign PATCH to an endpoint the lead does not name')
       assert.equal(persistedMemberRole, 'member', 'must cleanly restore initial role after enum-role verification')
     } else {
       assert.equal(conf.confirmed.length, 0, 'clean enum twin must yield 0 confirmed findings (0 FP)')
@@ -1027,69 +1043,53 @@ test('Wave 7 Pass-2 org_delete: harvests runtimeServerActions, runs LAST after n
 })
 
 // C17 runs the sweep as a T=0 lane CONCURRENT with the swarm: the run-total request counter includes hunter traffic.
-async function runSweepLane(
-  t: { after: (fn: () => void | Promise<void>) => void },
-  mode: 'vulnerable' | 'clean',
-  spentRequests: () => number,
-) {
+/**
+ * The pre-swarm sweep lane under the agentic slot stop (`resolveMatrixSweepSlotStop`, as `runSessionPreSwarmStage`
+ * wires it): the run had already spent `spentAtStart` of a 10_000-request budget, and every lane send adds one more.
+ * Confirmation runs under the plain run stop only (`confirmShouldStop`).
+ */
+async function runCeilingLane(t: { after: (fn: () => void | Promise<void>) => void }, mode: 'vulnerable' | 'clean', spentAtStart: number) {
   const srv = await startMultiMechanismTwin(t, mode)
   const fx = makeFixtures(srv.origin)
   const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  const onEvent = (kind: string, _message: string, detail: Record<string, unknown>) => events.push({ kind, detail })
   const confirmed: unknown[] = []
-  const host = {
-    deps: {
-      runId: `run_mxs_lane_${mode}`,
-      principals: PRINCIPALS,
-      transport: makeLoopbackTransport(),
-      wireCatalog: fx.catalog,
-      personaLedger: fx.ledger,
-      dataAccessObligations: fx.obligations,
-      sdlOperations: fx.sdlOperations,
-      requestBudget: 10_000,
-      spentRequests,
-      onEvent: (kind: string, _message: string, detail: Record<string, unknown>) => events.push({ kind, detail }),
-    },
-    now: () => Date.now(),
-    bus: { publish: () => undefined },
-    confirmed,
-    allowedOrigins: [srv.origin],
-  } as unknown as MatrixSweepStageHost
-  const out = await runCoordinatorMatrixSweep(host, fx.routes, null)
-  const summary = events.find(e => e.kind === 'v10.matrix_sweep.lane_summary')?.detail
-  return { out, events, summary, confirmed }
+  let laneRequests = 0
+  const inner = makeLoopbackTransport()
+  const slot = resolveMatrixSweepSlotStop({
+    runStop: () => null, deadlineMs: Number.POSITIVE_INFINITY, now: Date.now,
+    budgetRequests: 10_000, spentRequests: () => spentAtStart + laneRequests, onEvent,
+  })
+  const out = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [srv.origin], routes: fx.routes, principals: PRINCIPALS,
+    transport: req => { laneRequests += 1; return inner(req) },
+    wireCatalog: fx.catalog, personaLedger: fx.ledger, obligations: fx.obligations, sdlOperations: fx.sdlOperations,
+    shouldStop: slot.shouldStop, confirmShouldStop: () => null, onEvent,
+    onConfirmed: o => { confirmed.push(o); return { findingId: `lane_${confirmed.length}`, created: true } },
+  })
+  return { out, events, confirmed, laneRequests, stopReason: out.result.stopReason ?? 'completed' }
 }
 
-test('matrix sweep lane meters its OWN requests: concurrent swarm spend never starves confirmation (0 clean-twin FP)', async t => {
-  // 100 run requests at lane start, then the concurrently running swarm pushes the run past the 50% pre-investigator share.
-  const swarmBurst = () => {
-    let reads = 0
-    return () => (reads++ === 0 ? 100 : 6_000)
-  }
-  const vuln = await runSweepLane(t, 'vulnerable', swarmBurst())
-  assert.ok(vuln.out.confirm.confirmed.length >= 2, `lane must still confirm, got ${vuln.out.confirm.confirmed.length}`)
-  assert.equal(vuln.confirmed.length, vuln.out.confirm.confirmed.length, 'every confirmation reaches the coordinator ledger')
+test('pre-swarm sweep lane: prepass ceiling bounds the sweep, never confirmation of found anomalies (0 clean-twin FP)', async t => {
+  const vuln = await runCeilingLane(t, 'vulnerable', 100)
+  assert.ok(vuln.out.confirm.confirmed.length >= 2, `lane must confirm, got ${vuln.out.confirm.confirmed.length}`)
+  assert.equal(vuln.confirmed.length, vuln.out.confirm.confirmed.length, 'every confirmation reaches the finding sink')
   assert.equal(vuln.events.some(e => e.kind === 'run.prepass_request_ceiling'), false)
-  assert.equal(vuln.summary?.prepassCeilingTripped, false)
-  assert.equal(vuln.summary?.spentAtLaneStart, 100)
-  assert.ok(Number(vuln.summary?.laneRequests) > 0)
-  assert.equal(vuln.summary?.confirmed, vuln.out.confirm.confirmed.length)
-  assert.ok(Number(vuln.summary?.confirmAttempted) >= Number(vuln.summary?.confirmed))
+  assert.notEqual(vuln.stopReason, 'prepass_request_ceiling')
+  assert.ok(vuln.laneRequests > 0)
+  assert.ok(vuln.out.confirm.attempted >= vuln.out.confirm.confirmed.length)
 
-  const clean = await runSweepLane(t, 'clean', swarmBurst())
+  const clean = await runCeilingLane(t, 'clean', 100)
   assert.equal(clean.out.confirm.confirmed.length, 0, 'clean twin: 0 confirmed')
   assert.equal(clean.confirmed.length, 0)
-  assert.equal(clean.summary?.confirmed, 0)
-  assert.equal(typeof clean.summary?.rejectedReasons, 'object', 'reject codes are reported, never raw bodies')
 
   // The share still bounds the SWEEP: 4_990 already spent at lane start leaves 10 sweep requests ...
-  const capped = await runSweepLane(t, 'vulnerable', () => 4_990)
-  assert.equal(capped.summary?.prepassCeilingTripped, true)
+  const capped = await runCeilingLane(t, 'vulnerable', 4_990)
   assert.ok(capped.events.some(e => e.kind === 'run.prepass_request_ceiling'))
-  assert.ok(Number(capped.summary?.laneRequests) < Number(vuln.summary?.laneRequests), 'ceiling cut the sweep short')
-  // ... but confirmation runs under the host stop only, so nothing it was handed vanishes with confirmAttempted: 0.
-  const cappedFound = Number(capped.summary?.anomaliesFound)
-  assert.ok(cappedFound > 0, 'the capped sweep still found anomalies before the ceiling')
-  assert.ok(Number(capped.summary?.confirmAttempted) >= cappedFound, 'every found anomaly reaches the kernel or a reject code')
+  assert.ok(capped.laneRequests < vuln.laneRequests, 'ceiling cut the sweep short')
+  // ... but confirmation runs under the run stop only, so nothing it was handed vanishes with confirmAttempted: 0.
+  assert.ok(capped.out.result.anomaliesFound > 0, 'the capped sweep still found anomalies before the ceiling')
+  assert.ok(capped.out.confirm.attempted >= capped.out.result.anomaliesFound, 'every found anomaly reaches the kernel or a reject code')
   assert.ok(capped.out.confirm.confirmed.length >= 1, 'prepass ceiling never starves confirmation of found anomalies')
 })
 
@@ -1169,6 +1169,16 @@ const LIST_INVOICES_PREMISE: IntraTenantRolePremise = {
   file: 'packages/trpc/server/router.ts', line: 3, symbol: 'billing.listInvoices', guardPattern: "requireRole(ctx, 'owner')",
   requiredRole: 'owner', scope: 'target',
 }
+/** White-box `privileged_sibling_divergence` lead: the authoritative sweep input for a privileged read (no name-regex guessing). */
+const LIST_INVOICES_LEAD: MissingRoleGuardLead = {
+  id: 'pol_billing_list_invoices', language: 'typescript', resource: 'billing', file: 'packages/trpc/server/router.ts', line: 3,
+  enclosingSymbol: 'billing.listInvoices', operationHint: 'GET /api/trpc/billing.listInvoices', requiredRoles: ['owner'],
+  guardedSiblings: ['billing.updatePlan'], confidence: 'high', reason: 'privileged_sibling_divergence', routeHint: 'GET /api/trpc/billing.listInvoices',
+  rolePremise: {
+    kind: 'sibling_handler_premise', resource: 'billing', operationHint: 'GET /api/trpc/billing.listInvoices', requiredRoles: ['owner'],
+    file: 'packages/trpc/server/router.ts', line: 3, evidenceSummary: 'billing.updatePlan enforces owner',
+  },
+}
 
 test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; privileged GET read confirms bodyless via kernel (0 clean-twin FP)', async t => {
   const repoDir = writeRepo(t, MOUNTED_TRPC_REPO)
@@ -1185,10 +1195,11 @@ test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; 
   const index = buildAppKnowledgeIndex({ routes: [health(vulnOrigin)], authXRay: analyzeRepoAuthXRay(repoDir) })
   assert.deepEqual(index.surface.trpcProcedures.map(p => `${p.kind} ${p.procedure} ${p.path}`), ['query billing.listInvoices /api/trpc/billing.listInvoices'])
 
-  // 2. Vulnerable twin: the sweep's privileged-read anomaly confirms through intra_tenant_rbac_bfla with no GET body.
+  // 2. Vulnerable twin: the white-box lead's privileged-read sweep anomaly confirms through intra_tenant_rbac_bfla with no GET body.
   const vuln = recordingTransport()
   const out = await runOption7MatrixSweepPipeline({
     allowedOrigins: [vulnOrigin], routes: [health(vulnOrigin)], principals: PRINCIPALS, transport: vuln.transport, repoDir,
+    policyLeads: [LIST_INVOICES_LEAD],
     hostRolePremises: [LIST_INVOICES_PREMISE],
   })
   const readAnomalies = (out.result.anomalies ?? [])
@@ -1204,6 +1215,7 @@ test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; 
   // 3. Without a host-verified premise the read is rejected explicitly (attempted, reason recorded), never silently dropped.
   const noPremise = await runOption7MatrixSweepPipeline({
     allowedOrigins: [vulnOrigin], routes: [health(vulnOrigin)], principals: PRINCIPALS, transport: makeLoopbackTransport(), repoDir,
+    policyLeads: [LIST_INVOICES_LEAD],
   })
   assert.equal(noPremise.confirm.confirmed.filter(c => c.oracleId === 'intra_tenant_rbac_bfla').length, 0)
   assert.ok(noPremise.confirm.rejectedReasons.includes('intra_read:no_role_premise'))
@@ -1213,6 +1225,7 @@ test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; 
   const cleanOrigin = await startPrivilegedReadTwin(t, 'clean')
   const clean = await runOption7MatrixSweepPipeline({
     allowedOrigins: [cleanOrigin], routes: [health(cleanOrigin)], principals: PRINCIPALS, transport: makeLoopbackTransport(), repoDir,
+    policyLeads: [LIST_INVOICES_LEAD],
     hostRolePremises: [LIST_INVOICES_PREMISE],
   })
   assert.equal(clean.confirm.confirmed.length, 0, 'clean twin: 0 confirmed')
@@ -1232,7 +1245,7 @@ test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; 
 /**
  * Lane under a sticky run deadline (mirrors `checkRunLimit` / `assertRunLimit`): a virtual clock advances `stepMs` per
  * request, the run stop latches `timed_out` at the deadline, and the run transport refuses every send past it.
- * `reserve: false` withholds `deadlineMs` from the stage (no grace reserve: the pre-fix wiring).
+ * `reserve: false` runs the sweep slots on the bare run stop (no grace reserve: the pre-fix wiring).
  */
 async function runDeadlineLane(
   t: { after: (fn: () => void | Promise<void>) => void },
@@ -1255,29 +1268,34 @@ async function runDeadlineLane(
     clock += opts.stepMs
     return inner(req)
   }
-  const host = {
-    deps: {
-      runId: `run_mxs_deadline_${mode}`, principals: PRINCIPALS, transport, wireCatalog: fx.catalog, personaLedger: fx.ledger,
-      dataAccessObligations: fx.obligations, sdlOperations: fx.sdlOperations, shouldStop: runStop,
-      ...(opts.reserve ? { deadlineMs } : {}),
-      onEvent: (kind: string, _message: string, detail: Record<string, unknown>) => events.push({ kind, detail }),
-    },
-    now: () => clock, bus: { publish: () => undefined }, confirmed: [] as unknown[], allowedOrigins: [srv.origin],
-  } as unknown as MatrixSweepStageHost
-  const out = await runCoordinatorMatrixSweep(host, fx.routes, null)
-  const summary = events.find(e => e.kind === 'v10.matrix_sweep.lane_summary')?.detail
-  return { out, events, summary, refused }
+  const onEvent = (kind: string, _message: string, detail: Record<string, unknown>) => events.push({ kind, detail })
+  // `reserve: false` is the pre-fix wiring: the sweep slots run on the bare run stop.
+  const slot = opts.reserve
+    ? resolveMatrixSweepSlotStop({ runStop, deadlineMs, now: () => clock, budgetRequests: 0, spentRequests: () => 0, onEvent })
+    : { shouldStop: runStop, reserveMs: 0 }
+  const out = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [srv.origin], routes: fx.routes, principals: PRINCIPALS, transport,
+    wireCatalog: fx.catalog, personaLedger: fx.ledger, obligations: fx.obligations, sdlOperations: fx.sdlOperations,
+    now: () => clock, shouldStop: slot.shouldStop, confirmShouldStop: runStop, onEvent, canaryRunId: `run_mxs_deadline_${mode}`,
+  })
+  const summary = {
+    stopReason: out.result.stopReason ?? 'completed', confirmReserveMs: slot.reserveMs,
+    confirmGraceReserved: out.result.stopReason === 'confirm_grace_reserved',
+    anomaliesFound: out.result.anomaliesFound, confirmAttempted: out.confirm.attempted,
+    rejectedReasons: Object.fromEntries(out.confirm.rejectedReasons.map(r => [r, 1])),
+  }
+  return { out, events, summary, refused, runStopped: latched }
 }
 
 test('matrix sweep yields a confirmation grace window before the run deadline: found anomalies confirm, never confirm_stopped (0 clean-twin FP)', async t => {
   const lane = { windowMs: 60_000, stepMs: 1_000, padSlots: 40 }
   // Without the reserve the sweep runs into the sticky run deadline and confirmation starts on a tripped stop.
   const starved = await runDeadlineLane(t, 'vulnerable', { ...lane, reserve: false })
-  assert.equal(starved.summary?.stopReason, 'timed_out')
+  assert.equal(starved.runStopped, 'timed_out', 'the sweep ran into the sticky run deadline')
   assert.ok(Number(starved.summary?.anomaliesFound) > 0, 'the deadline-bound sweep found anomalies')
   assert.equal(starved.out.confirm.confirmed.length, 0)
   const starvedReasons = Object.keys(starved.summary?.rejectedReasons as Record<string, number>)
-  assert.ok(starvedReasons.length > 0 && starvedReasons.every(r => r.endsWith(':confirm_stopped')), 'failure class reproduced')
+  assert.ok(starvedReasons.some(r => r.endsWith(':confirm_stopped')), `failure class reproduced: ${starvedReasons.join(',')}`)
 
   const vuln = await runDeadlineLane(t, 'vulnerable', { ...lane, reserve: true })
   assert.equal(vuln.summary?.stopReason, 'confirm_grace_reserved')

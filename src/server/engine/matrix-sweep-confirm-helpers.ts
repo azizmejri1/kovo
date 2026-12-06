@@ -2,10 +2,6 @@
  * Focused confirmation helpers for `src/server/engine/matrix-sweep-confirm.ts` (layer `v9`).
  * Keeps `matrix-sweep-confirm.ts <= 800` LOC (cross-tenant baseline read, `org_delete`, capability-unlock, C11 floor proof plan).
  */
-export {
-  confirmIntraReadAnomalies, hasFieldKey, isBodylessMethod, isIntraReadAnomaly, NOOP_CONFIRM_LEDGER,
-  recordUnattemptedAnomalies, withoutBodyOnBodyless, type ConfirmAttemptLedger,
-} from './matrix-sweep-confirm-ledger.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'

@@ -22,6 +22,7 @@ import {
   type CapturedWireVaultPort,
   type CausalReadbackLink,
 } from '../core/ports/run-graph.ts'
+import { decodeURIComponentSafe } from '../core/dedup/dedupe.ts'
 import { defaultRuntimeEnv, type RuntimeEnv } from '../core/fx/index.ts'
 import { extractNextActionFlightData } from '../core/http/next-flight.ts'
 import { compileSecretMatcher, type SecretMatcher } from '../core/redact/redact-matcher.ts'
@@ -276,14 +277,6 @@ function pathEntityIds(pathname: string, template: string): string[] {
     if (tpl[i]!.startsWith(':') && seg) out.push(decodeURIComponentSafe(seg))
   }
   return out
-}
-
-function decodeURIComponentSafe(seg: string): string {
-  try {
-    return decodeURIComponent(seg)
-  } catch {
-    return seg
-  }
 }
 
 function transportOf(decoded: string, mediaType: string): CapturedWireTransport {

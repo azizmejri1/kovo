@@ -119,7 +119,6 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveLlmTurnTimeoutBudgets',
   'resolveMatrixSweepConfirmReserveMs',
   'resolveMatrixSweepUnboundFallbackCap',
-  'resolveNextChunkFetchBudget',
   // C21 sink-compiler / knowledge physical ceilings
   'NEXT_ACTIONS_PER_CHUNK_MAX',
   'NEXT_ACTIONS_PER_ORIGIN_MAX',
@@ -127,6 +126,11 @@ const FACADE_RUNTIME_EXPORTS = [
   'SINK_REACH_FANOUT_MAX',
   'APP_KNOWLEDGE_BRIEFING_MAX_CHARS',
   'OPENAPI_DECLARED_OPERATIONS_MAX',
+  // C24 Autorize: Plane-1 vault, harvest navigation & tenant-header swap ceilings
+  'CAPTURED_WIRE_VAULT_MAX_BYTES',
+  'AUTORIZE_HARVEST_NAV_BUDGET',
+  'TENANT_HEADER_SWAP_SLOT_BUDGET',
+  'resolveTenantHeaderSwapSlotBudget',
   // C21 W1-A session SCA x config pass ceilings
   'SESSION_SCA_APPS_MAX',
   'SESSION_SCA_CONCURRENCY',

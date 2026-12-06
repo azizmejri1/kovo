@@ -7,7 +7,7 @@
  *   2. `extractStaticTenantHeaders` bounded scan across `src/` / `packages/` / `apps/` (TS/JS/RB/PY)
  *      with adjacent route hints and skip-dir enforcement.
  *   3. `planTenantHeaderSwapSlots` + `buildMatrixSweepPlan` wiring: skips equal values
- *      (`victimVal === attackerVal`), honors `<= 12` and remaining `maxSlots` bounds.
+ *      (`victimVal === attackerVal`), honors the scaled slot budget and remaining `maxSlots` bounds.
  *   4. Loopback E2E (`executeMatrixSweep` + untouched `confirmMatrixSweepAnomalies` -> `tenancy_canary`):
  *      - Vulnerable twin (trusts `x-team-id` without membership check) confirms `>= 1` finding.
  *      - Clean twin (`403` on mismatched `x-team-id`) produces `0` anomalies & `0` confirmed (`0` FP).
@@ -29,7 +29,6 @@ import {
 import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
 import {
   extractStaticTenantHeaders,
-  MAX_TENANT_HEADER_SLOTS,
   planTenantHeaderSwapSlots,
 } from '../src/server/engine/matrix-sweep-tenant-headers.ts'
 import {
@@ -37,6 +36,7 @@ import {
   PersonaObjectLedger,
 } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { resolveTenantHeaderSwapSlotBudget, TENANT_HEADER_SWAP_SLOT_BUDGET } from '../src/server/run-safety-budgets.ts'
 import { WireTemplateCatalog, type WireExemplar } from '../src/server/engine/wire-template-catalog.ts'
 
 const PRINCIPALS: readonly GridPrincipal[] = [
@@ -192,7 +192,7 @@ test('2: extractStaticTenantHeaders scans src/packages/apps across TS/JS/RB/PY a
   assert.ok(teamHint.routeHints.includes('/api/trpc/recipient.suggestions.find'))
 })
 
-test('3: planTenantHeaderSwapSlots skips identical values, produces distinct swap slots, and honors <= 12 & maxSlots bounds', () => {
+test('3: planTenantHeaderSwapSlots skips identical values, produces distinct swap slots, and honors the scaled slot budget & maxSlots bounds', () => {
   const origin = 'http://127.0.0.1:4400'
   const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
   const victimOwner: MatrixSweepPersona = { persona: 'org_a_owner', tenant: 'org-a', role: 'owner', anonymous: false }
@@ -210,12 +210,13 @@ test('3: planTenantHeaderSwapSlots skips identical values, produces distinct swa
   const emptySlots = planTenantHeaderSwapSlots({ ledger, routes, victimOwner, attackerOwner })
   assert.equal(emptySlots.length, 0, 'identical or single-sided tenant headers must never generate swap slots')
 
-  // Distinct team IDs -> produces valid slots, capped at MAX_TENANT_HEADER_SLOTS (12).
+  // Distinct team IDs -> produces valid slots, bounded by the route-scaled swap slot budget (above its floor).
   ledger.recordObservedTenantHeaders('org_a_owner', { 'x-team-id': 'team_org_a_01' })
   ledger.recordObservedTenantHeaders('org_b_owner', { 'x-team-id': 'team_org_b_02' })
 
   const swapSlots = planTenantHeaderSwapSlots({ ledger, routes, victimOwner, attackerOwner })
-  assert.equal(swapSlots.length, MAX_TENANT_HEADER_SLOTS)
+  assert.equal(swapSlots.length, resolveTenantHeaderSwapSlotBudget(routes.length))
+  assert.ok(swapSlots.length > TENANT_HEADER_SWAP_SLOT_BUDGET.floor, 'slot budget scales with candidate routes')
   for (const slot of swapSlots) {
     assert.equal(slot.oracleId, 'tenancy_canary')
     assert.equal(slot.kind, 'cross_tenant_primary_id')

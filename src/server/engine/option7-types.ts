@@ -4,6 +4,7 @@
  */
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
+import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import type {
   DataAccessObligation,
   GraphqlSdlOperation,
@@ -11,8 +12,9 @@ import type {
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { HostFactLog } from '../host-fact-log.ts'
 import type { NamedSecret } from '../redact.ts'
+import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import type { BrowserAuthCookie } from './browser-proxy-bridge.ts'
+import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type {
   AssetFrontierStoreOptions,
@@ -136,14 +138,18 @@ export interface Option7VerifyVerdict {
 
 export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>
 
-export interface Option7BrowserLaunch {
-  readonly allowedOrigins: readonly string[]
-  readonly entryUrls: readonly string[]
-  readonly extraHTTPHeaders?: Readonly<Record<string, string>>
-  readonly cookies?: readonly BrowserAuthCookie[]
-  readonly initScript?: string
-  readonly personaLabel?: string
-  readonly secrets?: readonly NamedSecret[]
+/**
+ * C24: the shared `$0` stage `RunSession` ran BEFORE the swarm (Autorize replay/confirm + the matrix-sweep pipeline):
+ * its sweep aggregate, its kernel-confirmed outcomes (already persisted; `findingId` from the run `FindingSink`), and
+ * the frozen Autorize dossiers (unconfirmed ones become Tier-0 `autorize/*` units and `autorize_anomalies` rows).
+ */
+export interface Option7PreSwarmHandoff {
+  readonly matrixSweep: MatrixSweepResult | null
+  readonly confirmed: readonly {
+    readonly outcome: MatrixTenancyCorroborationOutcome
+    readonly findingId: string | null
+  }[]
+  readonly autorizeDossiers: readonly AutorizeAnomalyDossier[]
 }
 
 export interface Option7EngineDeps {
@@ -157,7 +163,6 @@ export interface Option7EngineDeps {
   readonly turnDriver: Option7TurnDriver
   readonly repoDir?: string | null
   readonly repoBash?: RepoBashExecutor | null
-  readonly browser?: Option7BrowserLaunch | null
   readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly runtimeServerActions?: readonly RuntimeServerAction[]
@@ -179,8 +184,6 @@ export interface Option7EngineDeps {
   readonly budgetUsd?: number
   readonly spentUsd?: () => number
   readonly maxTotalTurns?: number
-  readonly requestBudget?: number
-  readonly spentRequests?: () => number
   readonly edgeProtectedOrigins?: readonly string[]
   readonly oracleHandlers?: Option7OracleHandlers | null
   readonly dataAccessObligations?: readonly DataAccessObligation[]
@@ -190,10 +193,10 @@ export interface Option7EngineDeps {
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly wireCatalog?: WireTemplateCatalog | null
   readonly personaLedger?: PersonaObjectLedger | null
-  readonly matrixSweepEnabled?: boolean
-  readonly onMatrixConfirmed?: (
-    outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome,
-  ) => { readonly findingId: string; readonly created: boolean } | void
+  /** The run's Plane-1 captured wire (`RunGraph.capturedWireVault`): Turn-1 `trpcSuperjson` + REPL templates. */
+  readonly capturedWireVault?: Pick<CapturedWireVaultPort, 'listTemplates'> | null
+  /** The pre-swarm `$0` stage result (`RunSession`); absent = no shared stage ran (unit harnesses). */
+  readonly preSwarm?: Option7PreSwarmHandoff | null
   readonly credentialProvenance?: CredentialProvenanceStore | null
   /** C17 live seams: shared broker HostFactLog, pooled SandboxReplPool, unified `verify_finding`, host breaker, personas. */
   readonly factLog?: HostFactLog | null
@@ -250,7 +253,6 @@ export interface Option7RunResult {
     readonly briefChars: number
     readonly error?: string
   } | null
-  readonly browserEndpointsDiscovered: number
   readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
   readonly busStats: EvidenceBusStats
   readonly turnsExecuted: number

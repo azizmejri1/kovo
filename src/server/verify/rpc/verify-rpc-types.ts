@@ -17,6 +17,7 @@ import type { VerifyTranscriptRequest, VerifyCanaryBroker } from '../../verify-c
 import type { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import type { WireExchange } from '../exchange-recorder.ts'
+import type { ExploreCapturedWireStore } from './explore-rpc-captured.ts'
 
 declare module '../../verify-claims.ts' {
   interface VerifyTranscriptRequest {
@@ -144,6 +145,11 @@ export interface VerifyRpcSessionOptions {
    * cites real `broker_exchanges` ids instead of ephemeral transcript ids.
    */
   exchangeRecorder?: { record(exchange: WireExchange): { readonly id: string } }
+  /**
+   * Captured working wire templates (live: the run's Plane-1 `capturedWireVault`): `ctx.prove.*({ captureId })` request
+   * specs seed from them, and the explore server's `ctx.captured()` / `ctx.replay()` list and re-send them.
+   */
+  capturedWireStore?: ExploreCapturedWireStore
 }
 
 export interface RpcPayload {

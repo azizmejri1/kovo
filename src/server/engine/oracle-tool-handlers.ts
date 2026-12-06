@@ -39,6 +39,7 @@ import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coor
 import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
 import { tapAdjudicationOutcome, tapScriptProofRejection } from './verify-reject-leads.ts'
 import type { LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
+import type { ExploreCapturedWireStore } from '../verify/rpc/explore-rpc-captured.ts'
 import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant } from './verify-persona-scope.ts'
 
@@ -278,6 +279,8 @@ export function createV9LiveOracleHandlers(deps: {
   readonly leadTap?: LeadRejectionTap
   /** C22 `SwarmContextBudget.toolResultBytes`: the `code_graph` result byte budget. */
   readonly toolResultBytes?: number
+  /** Run Plane-1 captured wire templates (`RunGraph.capturedWireVault`): script `ctx.prove.*({ captureId })` seeds. */
+  readonly capturedWireStore?: ExploreCapturedWireStore
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const sink = deps.findingSink ?? createFindingSink({ storage: host.storage, run, assignment, secrets, metrics })
@@ -366,6 +369,7 @@ export function createV9LiveOracleHandlers(deps: {
           capabilityVault: custody.vault, ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), // script tenancy mints must reach the adjudicator's ledger
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
+          ...(deps.capturedWireStore ? { capturedWireStore: deps.capturedWireStore } : {}),
         })
         const persistBase = { host, run, assignment, proof, script: executedScript, approvedOrigins, secrets, sink,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}) }

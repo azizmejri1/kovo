@@ -532,8 +532,6 @@ export const DISCOVERY_PARSE_CEILINGS = {
   nextChunkTemplateWindowChars: 262_144,
   /** Leading body chars sniffed for a GraphQL error/data envelope on a transport probe (detection window only). */
   graphqlEnvelopeSniffChars: 4_096,
-  /** Leading Next.js HTML chars scanned for `/_next/static/chunks/*.js` script URLs (`next_html_chunk_scan` truncation). */
-  nextHtmlChunkScanChars: 512_000,
   /** Entries parsed from one webpack chunk id->hash/name object literal (`next_chunk_map_literal_entries` truncation). */
   nextChunkMapLiteralEntries: 4_000,
   /** Chars before a chunk-map literal searched for its `"."`/`"-"` filename separator (template grammar window). */
@@ -543,10 +541,6 @@ export const DISCOVERY_PARSE_CEILINGS = {
   /** Lines of one `const <builder> = <base>.use(...)` tRPC / safe-action builder definition (`policy_builder_definition`). */
   policyBuilderDefinitionLines: 64,
 } as const
-/** Next.js chunk fetch budget: the full chunk map, floored at the default, finite DoS ceiling (`next_chunk_fetch_budget`). */
-const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_CHUNK_FETCH_MAX' } as const
-export const resolveNextChunkFetchBudget = (chunkMapSize = 0, explicit?: number): number => resolveBoundedBudgetCap(
-  explicit, NEXT_CHUNK_FETCH_BUDGET.envKey, Math.max(NEXT_CHUNK_FETCH_BUDGET.default, chunkMapSize), NEXT_CHUNK_FETCH_BUDGET.hardMax)
 // C21 physical OOM ceilings: Next action refs per chunk / origin, entrypoint->sink call levels (entry + 2 hops), reached
 // functions per entrypoint (bounds the per-entry AST walk), KV-cached briefing chars, declared OpenAPI operations.
 export const NEXT_ACTIONS_PER_CHUNK_MAX = 500
