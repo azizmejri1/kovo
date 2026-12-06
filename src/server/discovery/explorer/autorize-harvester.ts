@@ -22,10 +22,7 @@ import type {
   BrowserVisitRequest,
   BrowserVisitResult,
 } from '../../boundary/browser/scoped-browser-types.ts'
-import {
-  hasStaticAssetExtension,
-  isAuthFlowPath,
-} from '../../core/discovery/harvest-route-class.ts'
+import { hasStaticAssetExtension } from '../../core/discovery/harvest-route-class.ts'
 import type { OperationLedgerRow } from '../../core/discovery/operation-ledger-types.ts'
 import { AUTORIZE_HARVEST_NAV_BUDGET } from '../../run-safety-budgets.ts'
 import { SpaStateExplorer } from './spa-state-explorer.ts'
@@ -77,7 +74,7 @@ export interface AutorizeHarvestOptions {
   readonly assignmentId?: string
   readonly grant: Grant
   readonly personas: readonly AutorizeHarvestPersona[]
-  /** Static App Router pages / JS router paths seeded at depth 0 (beyond `/`). */
+  /** Static unparameterized routes: a fallback queued only after `/` and its depth-1 links (never ahead of them). */
   readonly seedPaths?: readonly string[]
   readonly maxDepth?: number
   /** Navigation budgets (physical request guards) per primary persona / per bootstrap persona. */
@@ -150,6 +147,12 @@ function sanitizeHarvestFailureReason(err: unknown): string {
 /** Navigation-only extras on top of the shared static-asset extensions (downloads, never crawlable pages). */
 const nonNavigableExtensions = new Set(['pdf', 'zip'])
 
+/**
+ * Depth at which static unparameterized seed paths join the frontier: behind `/` (depth 0) and the links it
+ * yields after redirect (depth 1), while still leaving one expansion level under the default max depth.
+ */
+const FALLBACK_SEED_DEPTH = 2
+
 /** Strict same-origin path sanitizer: http(s) only, no static assets; returns `path?query#hash`. */
 export function sameOriginHarvestPath(raw: string, origin: string): string | null {
   let url: URL
@@ -181,8 +184,6 @@ class HarvestRun {
   readonly opts: AutorizeHarvestOptions
   readonly ports: AutorizeHarvestPorts
   private readonly clean: (raw: string) => string | null
-  /** Set per pass: authenticated personas never crawl auth-flow pages (public, zero authorization signal). */
-  private dropAuthFlow = false
 
   constructor(opts: AutorizeHarvestOptions, ports: AutorizeHarvestPorts) {
     this.opts = opts
@@ -190,15 +191,10 @@ class HarvestRun {
     this.origin = new URL(opts.origin).origin
     const clean = opts.clean ?? ((raw: string) => sameOriginHarvestPath(raw, this.origin))
     this.clean = clean
-    // One persona-aware sanitizer for every frontier entry (seeds, expanded links, interactive traversal URLs).
-    const frontierClean = (raw: string): string | null => {
-      const path = clean(raw)
-      return path !== null && this.dropAuthFlow && isAuthFlowPath(path) ? null : path
-    }
     this.explorer = new SpaStateExplorer({
       origin: this.origin,
       maxDepth: opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth,
-      clean: frontierClean,
+      clean,
       ...(ports.ledgerRows ? { ledgerRows: ports.ledgerRows } : {}),
     })
   }
@@ -260,22 +256,20 @@ class HarvestRun {
   /**
    * Expand a novel primary state: links, GET form actions, and traversal URLs (the explorer adds the latter).
    * Relative links resolve against the post-redirect page (`visit.finalUrl`), so `/` redirecting into the
-   * authenticated app expands the app's own links; application links queue ahead of auth-flow links.
+   * authenticated app expands the app's own links.
    */
   private expand(item: ExplorerItem, visit: BrowserVisitResult): void {
-    if (item.depth >= (this.opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth)) return
+    if (item.depth >= this.maxDepth()) return
     const base = this.pageBase(item, visit)
     const targets = [
       ...visit.links,
       ...visit.forms.filter(f => f.method.toUpperCase() === 'GET' && f.action).map(f => f.action),
     ]
-    const resolved = targets.map(raw => this.resolveAgainst(raw, base))
-    const deferred: string[] = []
-    for (const target of resolved) {
-      if (isAuthFlowPath(this.clean(target) ?? '')) deferred.push(target)
-      else this.explorer.enqueue(target, item.depth + 1)
-    }
-    for (const target of deferred) this.explorer.enqueue(target, item.depth + 1)
+    for (const raw of targets) this.explorer.enqueue(this.resolveAgainst(raw, base), item.depth + 1)
+  }
+
+  private maxDepth(): number {
+    return this.opts.maxDepth ?? AUTORIZE_HARVEST_NAV_BUDGET.maxDepth
   }
 
   /** Same-origin URL of the page whose links were collected (the final post-redirect URL when available). */
@@ -298,22 +292,37 @@ class HarvestRun {
     }
   }
 
+  /**
+   * One persona pass. Structural frontier order (no path wordlists): `/` first, then `leads` (states another
+   * persona already reached), then — only once `/` has been visited and its post-redirect links queued at depth 1 —
+   * the `fallback` seeds (static unparameterized routes) at depth {@link FALLBACK_SEED_DEPTH}. The FIFO frontier
+   * therefore drains every link discovered from `/` before any fallback seed, so public pages can never starve an
+   * authenticated persona that `/` redirects into its dashboard.
+   */
   async pass(
     who: AutorizeHarvestPersona,
-    seeds: readonly string[],
+    frontier: { readonly leads: readonly string[]; readonly fallback: readonly string[] },
     primary: boolean,
   ): Promise<PassOutcome> {
     const { opts } = this
     const harvestMode: BrowserHarvestMode =
       primary && (opts.grant.tier ?? 1) >= 2 ? 'safe_interactive' : 'read_only'
-    this.dropAuthFlow = who.stratum !== 'anonymous'
     const budget = Math.max(
       0,
       primary
         ? (opts.pageBudget?.primary ?? AUTORIZE_HARVEST_NAV_BUDGET.primaryPages)
         : (opts.pageBudget?.bootstrap ?? AUTORIZE_HARVEST_NAV_BUDGET.bootstrapPages),
     )
-    this.explorer.beginPersona(who.persona, seeds)
+    this.explorer.beginPersona(who.persona, frontier.leads)
+    let fallback: readonly string[] | null = frontier.fallback.length > 0 ? frontier.fallback : null
+    let rootConsumed = false
+    const flushFallback = (): boolean => {
+      if (!fallback) return false
+      const depth = Math.min(FALLBACK_SEED_DEPTH, this.maxDepth())
+      for (const seed of fallback) this.explorer.enqueue(seed, depth)
+      fallback = null
+      return true
+    }
     const visitedPaths: string[] = []
     const tally = { frames: 0 }
     let formsSubmitted = 0
@@ -334,8 +343,14 @@ class HarvestRun {
         stoppedReason = 'budget'
         break
       }
+      // The root item has been fully processed (visited + expanded, or failed): release the fallback seeds.
+      if (rootConsumed) flushFallback()
       const item = this.explorer.next()
-      if (!item) break
+      if (!item) {
+        if (flushFallback()) continue
+        break
+      }
+      rootConsumed = true
       let visit: BrowserVisitResult | undefined
       try {
         const visits = await this.ports.visitPages(
@@ -411,14 +426,14 @@ class HarvestRun {
 
 /**
  * Run the stratified harvest: every `primary` persona first (full interactive harvest), then every other persona
- * as a read-only bootstrap over the seed paths plus the primary-reached states.
+ * as a read-only bootstrap over the primary-reached states, then the fallback seed paths.
  */
 export async function runAutorizeHarvest(
   opts: AutorizeHarvestOptions,
   ports: AutorizeHarvestPorts,
 ): Promise<AutorizeHarvestResult> {
   const run = new HarvestRun(opts, ports)
-  const seeds = run.cleanSeeds(opts.seedPaths ?? [])
+  const fallback = run.cleanSeeds(opts.seedPaths ?? [])
   const primaries = opts.personas.filter(p => p.stratum === 'primary' && p.persona)
   const bootstraps = opts.personas.filter(p => p.stratum !== 'primary')
   const summaries: AutorizePersonaSummary[] = []
@@ -427,7 +442,7 @@ export async function runAutorizeHarvest(
   let halted = false
 
   for (const who of primaries) {
-    const outcome = await run.pass(who, seeds, true)
+    const outcome = await run.pass(who, { leads: [], fallback }, true)
     summaries.push(outcome.summary)
     reached.push(...outcome.summary.visitedPaths)
     if (outcome.haltAll) {
@@ -437,9 +452,12 @@ export async function runAutorizeHarvest(
     }
   }
   if (!halted) {
-    const bootstrapSeeds = run.cleanSeeds([...seeds, ...reached])
+    // Primary-reached states (authenticated dashboards) lead; static seeds stay a fallback behind them.
+    const leads = run.cleanSeeds(reached)
+    const seen = new Set(leads)
+    const bootstrapFallback = fallback.filter(seed => !seen.has(seed))
     for (const who of bootstraps) {
-      const outcome = await run.pass(who, bootstrapSeeds, false)
+      const outcome = await run.pass(who, { leads, fallback: bootstrapFallback }, false)
       summaries.push(outcome.summary)
       if (outcome.haltAll) {
         stoppedReason = outcome.summary.stoppedReason

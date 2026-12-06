@@ -640,7 +640,7 @@ describe('Council 24 Pass 1 — Autorize replay, 4-gate classifier, untouched ke
   })
 })
 
-describe('Autorize replay non-application frame exclusion', () => {
+describe('Autorize replay static-asset frame exclusion', () => {
   const ORIGIN = 'https://app.example.test'
   type Sent = { path: string; persona: string | undefined }
   const jsonTransport =
@@ -685,11 +685,9 @@ describe('Autorize replay non-application frame exclusion', () => {
     ['/static/chunks/vendor', 'text/plain'],
     ['/blob/brand', 'image/png'],
     ['/font-face', 'font/woff2'],
-    ['/signin', 'text/html'],
-    ['/auth/forgot-password', 'text/html'],
   ]
 
-  test('static-asset and auth-flow frames send 0 arms', async () => {
+  test('static-asset frames (extension, build dir, or media type) send 0 arms', async () => {
     const vault = new CapturedWireVault()
     for (const [path, ct] of STATIC_FRAMES) recordFrame(vault, 'GET', path, ct, 'x')
     const sent: Sent[] = []
@@ -730,6 +728,8 @@ describe('Autorize replay non-application frame exclusion', () => {
       { 'next-action': 'ab'.repeat(20), 'content-type': 'text/plain;charset=UTF-8' },
       '[]',
     )
+    // Exclusion is structural only: an HTML page is never skipped because of words in its path.
+    recordFrame(vault, 'GET', '/auth/settings', 'text/html', '<html>settings</html>')
     const sent: Sent[] = []
     const replay = await executeAutorizeReplay({
       vault,
@@ -740,7 +740,7 @@ describe('Autorize replay non-application frame exclusion', () => {
     assert.deepEqual(
       sent.filter(s => staticPaths.has(s.path.split('?')[0]!)),
       [],
-      'no static or auth-flow frame is ever replayed',
+      'no static-asset frame is ever replayed',
     )
     const armsFor = (path: string) =>
       new Set(sent.filter(s => s.path.startsWith(path)).map(s => s.persona ?? 'anon'))
@@ -752,7 +752,7 @@ describe('Autorize replay non-application frame exclusion', () => {
       )
       assert.equal(sent.filter(s => s.path.startsWith(path)).length, 4, `${path} sends all 4 arms`)
     }
-    for (const path of ['/graphql', '/dashboard']) {
+    for (const path of ['/graphql', '/dashboard', '/auth/settings']) {
       assert.ok(armsFor(path).has('anon'), `${path} still replays`)
       assert.ok(armsFor(path).has('org_b_owner'), `${path} reaches the cross-tenant arm`)
     }

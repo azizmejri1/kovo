@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { BrowserVisitResult } from '../../../../boundary/browser/scoped-browser-types.ts'
 import type { BrokerExchangeResult } from '../../../../boundary/transport/broker.ts'
-import { isAuthFlowPath } from '../../../../core/discovery/harvest-route-class.ts'
 import { bodyStructuralSignature } from '../param-provenance.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { resolveSpaCrawlMaxPages } from '../origin-runtime.ts'
@@ -102,7 +101,6 @@ export function phase0CrawlSeedPaths(
 ): string[] {
   const { STATIC_ASSET_RE } = run.host
   const out = new Set<string>()
-  const authFlow = new Set<string>() // public auth pages queue after app pages (never starve the app crawl)
   const add = (raw: string): void => {
     const path = raw.split(/[?#]/, 1)[0] ?? ''
     if (out.size >= max || !path.startsWith('/') || path.startsWith('//') || path === '/') return
@@ -113,13 +111,13 @@ export function phase0CrawlSeedPaths(
       STATIC_ASSET_RE.test(path)
     )
       return
-    ;(isAuthFlowPath(path) ? authFlow : out).add(path)
+    out.add(path)
   }
   for (const route of run.nextActionLedger.crawlSeedRoutes(oc.origin)) add(route)
   for (const route of run.runtimeSpaMap.values()) {
     if (!route.serviceOrigin || route.serviceOrigin === oc.origin) add(route.path)
   }
-  return [...out, ...authFlow].slice(0, max)
+  return [...out]
 }
 
 /**

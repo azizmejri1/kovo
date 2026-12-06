@@ -15,7 +15,7 @@ import {
   CrossTenantSelfGrantBlocked,
   selfGrantGuardIndexFor,
 } from '../boundary/cross-tenant-self-grant-guard.ts'
-import { nonApplicationRouteClass } from '../core/discovery/harvest-route-class.ts'
+import { isStaticAssetFrame } from '../core/discovery/harvest-route-class.ts'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -88,7 +88,7 @@ export interface ExecuteAutorizeReplayDeps {
 
 export interface AutorizeReplayResult {
   readonly framesConsidered: number
-  /** Static assets (path or media type) and auth-flow pages: persona-invariant, never replayed. */
+  /** Static assets (path extension, build-output dir, or media type): persona-invariant, never replayed. */
   readonly framesSkippedNonApplication: number
   readonly framesSkippedDestructive: number
   readonly framesSkippedSelfGrant: number
@@ -242,7 +242,7 @@ export async function executeAutorizeReplay(
       ? ownerActor.anonymous
       : fallbackId!.role === 'anon' || fallbackId!.tenant === 'public'
     if (ownerAnon) continue
-    if (nonApplicationRouteClass(frame) !== null) {
+    if (isStaticAssetFrame(frame)) {
       framesSkippedNonApplication += 1
       bump(AUTORIZE_REPLAY_COUNTERS.framesSkippedNonApplication)
       continue

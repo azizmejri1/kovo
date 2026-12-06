@@ -27,7 +27,6 @@ import { fetchPageSeedAsPrimaryOwner } from '../src/server/discovery/providers/p
 import { selectStratifiedCrawlPersonas } from '../src/server/discovery/providers/phase0/stages/origin-setup.ts'
 import {
   browserHarvestSlice,
-  phase0CrawlSeedPaths,
   phase0ReserveBrowserSlice,
   releaseBrowserSlice,
 } from '../src/server/discovery/providers/phase0/stages/origin-surface.ts'
@@ -385,28 +384,36 @@ describe('Phase-0 multi-persona browser harvest end to end', () => {
   })
 })
 
-describe('authenticated harvest seed priority', () => {
-  const AUTH_SEEDS = [
+describe('authenticated harvest structural frontier priority', () => {
+  /** Static unparameterized seed routes (public pages on a real SPA): a fallback, never ahead of `/`'s links. */
+  const STATIC_SEEDS = [
     '/auth/login',
     '/auth/signup',
-    '/auth/forgot-password',
-    '/auth/verify',
-    '/auth/verify-email',
+    '/billing-confirmation',
     '/signin',
     '/logout',
   ]
   const APP_ROOT = '/environments/env1/surveys'
+  const DASHBOARD_LINKS = [
+    '/environments/env1/settings/general',
+    '/environments/env1/responses',
+    '/environments/env1/actions',
+  ]
 
   /** `/` redirects into the authenticated app; relative links resolve against the post-redirect page. */
-  function harvestBrowser(visits: Array<{ path: string; persona: string | undefined }>) {
-    const visitPages: AutorizeHarvestPorts['visitPages'] = async requests =>
-      requests.map(req => {
+  function harvestBrowser(
+    visits: Array<{ path: string; persona: string | undefined }>,
+    failRoot = false,
+  ) {
+    const visitPages: AutorizeHarvestPorts['visitPages'] = async requests => {
+      if (failRoot && requests.some(r => r.pathAndQuery === '/')) throw new Error('root nav failed')
+      return requests.map(req => {
         visits.push({ path: req.pathAndQuery, persona: req.persona })
         const redirected = req.pathAndQuery === '/' && req.persona !== undefined
         const finalPath = redirected ? APP_ROOT : req.pathAndQuery
         const links =
           finalPath === APP_ROOT
-            ? ['settings/general', 'responses', '/auth/login', `${ORIGIN}/auth/signup`]
+            ? ['settings/general', 'responses', `${ORIGIN}/environments/env1/actions`]
             : [`${finalPath}/detail`]
         return {
           origin: req.origin,
@@ -425,60 +432,88 @@ describe('authenticated harvest seed priority', () => {
           domSnippet: '<html></html>',
         } as unknown as BrowserVisitResult
       })
+    }
     return { visitPages }
   }
 
-  test('authenticated personas skip auth-flow seeds and explore / plus post-redirect app routes first', async () => {
+  const personas = [
+    { persona: 'org_a_owner', stratum: 'primary' as const },
+    { persona: 'org_b_owner', stratum: 'peer_tenant' as const },
+  ]
+
+  test('/ and its post-redirect depth-1 dashboard links run strictly before static seed paths', async () => {
     const visits: Array<{ path: string; persona: string | undefined }> = []
     const result = await runAutorizeHarvest(
       {
         origin: ORIGIN,
         runId: 'run-seed-priority',
         grant: makeGrant(),
-        personas: [
-          { persona: 'org_a_owner', stratum: 'primary' },
-          { persona: 'org_b_owner', stratum: 'peer_tenant' },
-          { persona: undefined, stratum: 'anonymous' },
-        ],
-        seedPaths: [...AUTH_SEEDS, '/dashboard'],
-        pageBudget: { primary: 6, bootstrap: 20 },
+        personas,
+        seedPaths: STATIC_SEEDS,
+        pageBudget: { primary: 24, bootstrap: 20 },
         signal: AbortSignal.timeout(10_000),
       },
       harvestBrowser(visits),
     )
     const owner = visits.filter(v => v.persona === 'org_a_owner').map(v => v.path)
-    assert.equal(owner[0], '/', 'the authenticated frontier always starts at /')
-    assert.deepEqual(owner.slice(1, 4), [
-      '/dashboard',
-      '/environments/env1/settings/general',
-      '/environments/env1/responses',
-    ])
-    for (const persona of ['org_a_owner', 'org_b_owner']) {
-      const authVisits = visits.filter(
-        v => v.persona === persona && /^\/(?:auth|signin|logout)/.test(v.path),
-      )
-      assert.deepEqual(authVisits, [], `${persona} must never crawl auth-flow pages`)
-    }
-    const anon = visits.filter(v => v.persona === undefined).map(v => v.path)
-    assert.ok(anon.includes('/auth/login'), 'the anonymous stratum may still visit auth-flow pages')
+    assert.deepEqual(
+      owner.slice(0, 4),
+      ['/', ...DASHBOARD_LINKS],
+      '`/` first, then the links it yields after redirect (resolved against finalUrl)',
+    )
+    const firstSeed = Math.min(...STATIC_SEEDS.map(p => owner.indexOf(p)).filter(i => i >= 0))
+    assert.equal(firstSeed, 4, 'static seeds are drained only after every depth-1 dashboard link')
+    for (const seed of STATIC_SEEDS)
+      assert.ok(owner.includes(seed), `${seed} still crawled as fallback`)
+
+    const peer = visits.filter(v => v.persona === 'org_b_owner').map(v => v.path)
+    const lastReached = Math.max(...DASHBOARD_LINKS.map(p => peer.indexOf(p)))
+    const firstPeerSeed = Math.min(...STATIC_SEEDS.map(p => peer.indexOf(p)).filter(i => i >= 0))
+    assert.equal(peer[0], '/')
+    assert.ok(
+      lastReached < firstPeerSeed,
+      'bootstrap replays primary-reached states before static seeds',
+    )
     assert.equal(result.starvedPersonas, 0)
     assert.equal(result.counters['autorize.harvest.forms_submitted'], 0)
   })
 
-  test('phase0CrawlSeedPaths queues auth-flow pages after app pages so they never consume the cap', () => {
-    const routes = [...AUTH_SEEDS, '/surveys', '/settings', '/billing']
-    const run = {
-      host: { STATIC_ASSET_RE: /\.(?:js|css)$/i },
-      nextActionLedger: { crawlSeedRoutes: () => routes },
-      runtimeSpaMap: new Map(),
-    } as unknown as Phase0RunCtx
-    const oc = { origin: ORIGIN } as unknown as Phase0OriginCtx
-    assert.deepEqual(phase0CrawlSeedPaths(run, oc, 4), [
-      '/surveys',
-      '/settings',
-      '/billing',
-      '/auth/login',
-    ])
-    assert.deepEqual(phase0CrawlSeedPaths(run, oc, 2), ['/surveys', '/settings'])
+  test('a tight owner budget is spent on the dashboard, not on static seeds', async () => {
+    const visits: Array<{ path: string; persona: string | undefined }> = []
+    await runAutorizeHarvest(
+      {
+        origin: ORIGIN,
+        runId: 'run-seed-priority-budget',
+        grant: makeGrant(),
+        personas: [personas[0]!],
+        seedPaths: STATIC_SEEDS,
+        pageBudget: { primary: 4, bootstrap: 0 },
+        signal: AbortSignal.timeout(10_000),
+      },
+      harvestBrowser(visits),
+    )
+    assert.deepEqual(
+      visits.map(v => v.path),
+      ['/', ...DASHBOARD_LINKS],
+    )
+  })
+
+  test('a failed root navigation still releases the fallback seeds', async () => {
+    const visits: Array<{ path: string; persona: string | undefined }> = []
+    const result = await runAutorizeHarvest(
+      {
+        origin: ORIGIN,
+        runId: 'run-seed-priority-root-fail',
+        grant: makeGrant(),
+        personas: [personas[0]!],
+        seedPaths: STATIC_SEEDS,
+        pageBudget: { primary: 24, bootstrap: 0 },
+        signal: AbortSignal.timeout(10_000),
+      },
+      harvestBrowser(visits, true),
+    )
+    const owner = visits.map(v => v.path)
+    assert.deepEqual(owner.slice(0, STATIC_SEEDS.length), STATIC_SEEDS)
+    assert.equal(result.counters['autorize.harvest.visit_failures'], 1)
   })
 })

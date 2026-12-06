@@ -1,17 +1,11 @@
 /**
- * Structural route classes shared by the browser harvest (discovery) and the Autorize replay (engine):
- *
- *   - auth-flow pages (login / signup / password reset / logout): public by construction, so an authenticated
- *     persona gains no authorization signal from crawling or replaying them;
- *   - static assets (bundles, styles, fonts, media): identical across personas, so replaying them only burns
- *     arms. Classified by BOTH path shape and response media type.
+ * Structural static-asset classifier shared by the browser harvest (discovery) and the Autorize replay (engine).
+ * Static assets (bundles, styles, fonts, media) are identical across personas, so crawling or replaying them only
+ * burns budget. Classified purely structurally — by file extension, framework build-output directory, and
+ * response media type — never by semantic path wordlists.
  *
  * Pure helpers (no I/O); every caller routes through these so the harvest and the replay can never drift.
  */
-
-/** Root-anchored auth-flow page prefixes (`/auth/*`, `/login`, `/signup`, `/forgot-password`, `/logout`, ...). */
-const AUTH_FLOW_ROUTE_RE =
-  /^\/(?:auth|login|signin|sign-in|signup|sign-up|register|forgot-password|reset-password|verify-email|verify|logout|signout)(?:\/|$)/i
 
 /** File extensions that identify a static (persona-invariant) asset. */
 export const STATIC_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -81,11 +75,6 @@ function normalizedMediaType(raw: string | null | undefined): string {
   return (raw ?? '').split(';', 1)[0]!.trim().toLowerCase()
 }
 
-/** True for a root-anchored auth-flow page (`/auth/login`, `/signup`, `/forgot-password`, `/logout`, ...). */
-export function isAuthFlowPath(pathAndQuery: string): boolean {
-  return AUTH_FLOW_ROUTE_RE.test(pathOnly(pathAndQuery))
-}
-
 /** True when the path's last segment carries a static-asset extension. */
 export function hasStaticAssetExtension(pathAndQuery: string): boolean {
   const last = pathOnly(pathAndQuery).split('/').pop() ?? ''
@@ -100,24 +89,17 @@ export function isStaticAssetMediaType(mediaType: string | null | undefined): bo
   return STATIC_MEDIA_TYPES.has(mt) || STATIC_MEDIA_PREFIXES.some(p => mt.startsWith(p))
 }
 
-export type NonApplicationRouteClass = 'static_asset' | 'auth_flow'
-
 /**
- * Classify a captured request as non-application traffic (never worth cross-persona replay), or `null` when it
- * is a real application operation. A framework asset directory alone does not exclude a JSON / GraphQL response.
+ * True when a captured request is a static asset (never worth cross-persona replay); `false` for a real
+ * application operation. A framework asset directory alone does not exclude a JSON / GraphQL response.
  */
-export function nonApplicationRouteClass(frame: {
+export function isStaticAssetFrame(frame: {
   readonly pathAndQuery: string
   readonly responseMediaType?: string | null
-}): NonApplicationRouteClass | null {
+}): boolean {
   const mediaType = normalizedMediaType(frame.responseMediaType)
-  if (hasStaticAssetExtension(frame.pathAndQuery) || isStaticAssetMediaType(mediaType)) {
-    return 'static_asset'
-  }
+  if (hasStaticAssetExtension(frame.pathAndQuery) || isStaticAssetMediaType(mediaType)) return true
+  if (isStructuredMediaType(mediaType)) return false
   const path = pathOnly(frame.pathAndQuery)
-  if (!isStructuredMediaType(mediaType) && STATIC_ASSET_DIR_MARKERS.some(m => path.includes(m))) {
-    return 'static_asset'
-  }
-  if (isAuthFlowPath(path)) return 'auth_flow'
-  return null
+  return STATIC_ASSET_DIR_MARKERS.some(m => path.includes(m))
 }
