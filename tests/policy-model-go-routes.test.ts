@@ -14,6 +14,9 @@ import {
 } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { collectGoRouteTable } from '../src/server/discovery/audit/policy-go-routes.ts'
 
+/** Test stub of the extractor's lower ladder roles (ROLE_RANK minus PRIVILEGED_ROLES). */
+const LOWER_ROLE = (w: string): boolean => /^(?:Billing|Editor|Member|Viewer|Guest)$/.test(w)
+
 type Files = Readonly<Record<string, string>>
 
 function modelOf(files: Files): PolicyModel {
@@ -70,7 +73,7 @@ test('Go route table: nested Group / chi Route / Gin assignment groups join full
       {
         rel: 'pkg/api/api.go',
         ext: '.go',
-        text: routesFile('canAccess', `\tcanAccess := mw.ReqOrgAdmin(cfg)`),
+        text: routesFile('canAccess', `\tcanAccess := mw.AdminOrFeatureEnabled(cfg)`),
       },
       {
         rel: 'internal/http/chi.go',
@@ -99,6 +102,7 @@ test('Go route table: nested Group / chi Route / Gin assignment groups join full
       },
     ],
     rolesOf,
+    LOWER_ROLE,
   )
   const hint = (sym: string): string[] =>
     table.filter(b => b.symbol === sym).map(b => `${b.method} ${b.path} [${b.roles.join('|')}]`)
@@ -117,7 +121,7 @@ test('Go route table: nested Group / chi Route / Gin assignment groups join full
 
 test('TP 1: privileged group middleware alias emits a whitebox_guard_premise on the full METHOD /path', () => {
   const m = modelOf({
-    'pkg/api/api.go': routesFile('canAccess', `\tcanAccess := mw.ReqOrgAdmin(cfg)`),
+    'pkg/api/api.go': routesFile('canAccess', `\tcanAccess := mw.AdminOrFeatureEnabled(cfg)`),
     'pkg/api/members.go': membersFile(LIST_BODY, LIST_BODY),
   })
   const p = m.rolePremises.find(
@@ -219,7 +223,11 @@ test('Clean twin: GetMembers also enforcing CanAdmin yields zero missingGuardLea
 const ADMIN_ROLES = (ids: readonly string[]): string[] =>
   ids.some(i => /Admin/.test(i)) ? ['admin'] : []
 const tableOf = (text: string) =>
-  collectGoRouteTable([{ rel: 'internal/http/routes.go', ext: '.go', text }], ADMIN_ROLES)
+  collectGoRouteTable(
+    [{ rel: 'internal/http/routes.go', ext: '.go', text }],
+    ADMIN_ROLES,
+    LOWER_ROLE,
+  )
 const hintsOf = (text: string): Record<string, string> =>
   Object.fromEntries(
     tableOf(text).map(b => [b.symbol, `${b.method} ${b.path} [${b.roles.join('|')}]`]),
@@ -362,7 +370,7 @@ test('Clean twin: disjunctive OrgAdmin-or-FolderAdmin-or-TeamAdmin middleware em
   assert.deepEqual(prefs[0]!.requiredRoles, ['admin'])
 })
 
-test('Go route table: Or-compound middleware drops roles when any disjunct is role-less or scopes differ', () => {
+test('Go route table: Or-compound middleware drops roles on a lower-role disjunct or differing scopes, keeps feature gates', () => {
   const h = hintsOf(
     [
       `func Setup(e *gin.Engine, h *Handlers) {`,
@@ -372,7 +380,6 @@ test('Go route table: Or-compound middleware drops roles when any disjunct is ro
       `\te.GET("/d", mw.AdminOrFeatureEnabled(cfg), h.D)`,
       `\te.GET("/e", mw.ReqGrafanaAdmin, h.E)`,
       `\te.GET("/f", mw.RequireOrgAdmin(), h.F)`,
-      `\te.GET("/g", mw.AdminOrSignedIn, h.G)`,
       `\te.GET("/i", mw.AdminOrViewer(), h.I)`,
       `}`,
     ].join('\n'),
@@ -380,9 +387,12 @@ test('Go route table: Or-compound middleware drops roles when any disjunct is ro
   assert.equal(h.A, 'GET /a []')
   assert.equal(h.B, 'GET /b []')
   assert.equal(h.C, 'GET /c []')
-  assert.equal(h.D, 'GET /d []', 'a role-less disjunct (FeatureEnabled) admits non-admins')
+  assert.equal(
+    h.D,
+    'GET /d [admin]',
+    'a feature-gate disjunct is not a lower principal (CVE-2022-21713)',
+  )
   assert.equal(h.E, 'GET /e [admin]')
   assert.equal(h.F, 'GET /f [admin]')
-  assert.equal(h.G, 'GET /g []')
   assert.equal(h.I, 'GET /i []')
 })

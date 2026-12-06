@@ -29,6 +29,8 @@ export interface GoRouteBinding {
 }
 /** Privileged roles implied by a middleware expression: callee identifiers + the raw argument text. */
 export type GoRolesOf = (calleeIdents: readonly string[], argText: string) => readonly string[]
+/** True when one camelCase word names a non-privileged (lower) principal role of the caller's role ladder. */
+export type GoLowerRole = (word: string) => boolean
 
 type Span = readonly [number, number]
 interface GroupNode {
@@ -175,11 +177,12 @@ const camelWords = (id: string): string[] => id.match(/[A-Z]+(?![a-z])|[A-Z]?[a-
 /**
  * Disjunctive compound middleware (`OrgAdminFolderAdminOrTeamAdmin`, `AdminOrEditorAndFeatureEnabled`) that admits a
  * lower or resource-scoped principal: never an unconditional org-wide role premise (0-FP direction). Structural split
- * on the `Or` word; roles come only from the caller's `rolesOf` (no local vocabulary). Any disjunct with no role
- * (`SignedIn`, `Editor`, `FeatureEnabled`) or two or more distinctly scoped role segments across the disjuncts
- * (`OrgAdmin` / `FolderAdmin` / `TeamAdmin`) disqualifies the name.
+ * on the `Or` word; roles come only from the caller's vocabulary (`rolesOf` / `lowerRole`, no local word list). Any
+ * word naming a lower ladder role (`Editor`, `Viewer`, `Member`) or two or more distinctly scoped privileged role
+ * segments across the disjuncts (`OrgAdmin` / `FolderAdmin` / `TeamAdmin`) disqualifies the name. A non-principal
+ * feature gate disjunct (`AdminOrFeatureEnabled`, CVE-2022-21713) keeps the single privileged role premise.
  */
-function admitsLowerDisjunct(id: string, rolesOf: GoRolesOf): boolean {
+function admitsLowerDisjunct(id: string, rolesOf: GoRolesOf, lowerRole: GoLowerRole): boolean {
   const words = camelWords(id)
   const disjuncts: string[][] = [[]]
   words.forEach((w, i) => {
@@ -187,8 +190,8 @@ function admitsLowerDisjunct(id: string, rolesOf: GoRolesOf): boolean {
     else disjuncts[disjuncts.length - 1]!.push(w)
   })
   if (disjuncts.length < 2) return false
+  if (words.some(lowerRole)) return true
   const privileged = (name: string): boolean => rolesOf([name], '').length > 0
-  if (disjuncts.some(d => !privileged(d.join('')))) return true
   const segments = new Set<string>()
   for (const d of disjuncts) {
     let acc = ''
@@ -207,10 +210,11 @@ function exprRoles(
   rawExpr: string,
   aliases: ReadonlyMap<string, string>,
   rolesOf: GoRolesOf,
+  lowerRole: GoLowerRole,
   seen: Set<string>,
 ): string[] {
   const expr = rawExpr.replace(IDENT_RE, id =>
-    admitsLowerDisjunct(id, rolesOf) ? ' '.repeat(id.length) : id,
+    admitsLowerDisjunct(id, rolesOf, lowerRole) ? ' '.repeat(id.length) : id,
   )
   const callee = calleeIdents(expr)
   const open = expr.indexOf('(')
@@ -219,7 +223,7 @@ function exprRoles(
     const def = aliases.get(id)
     if (def === undefined || seen.has(id)) continue
     seen.add(id)
-    own.push(...exprRoles(def, aliases, rolesOf, seen))
+    own.push(...exprRoles(def, aliases, rolesOf, lowerRole, seen))
   }
   return uniq(own)
 }
@@ -266,7 +270,11 @@ function topFuncSpans(masked: string): Span[] {
 }
 
 /** Walk one Go file into route bindings. */
-function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
+function fileRoutes(
+  f: RepoSourceFile,
+  rolesOf: GoRolesOf,
+  lowerRole: GoLowerRole,
+): GoRouteBinding[] {
   const { text } = f
   const masked = maskGoSource(text)
   const funcs = topFuncSpans(masked)
@@ -291,7 +299,7 @@ function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
     ])
   }
   const roles = (s: Span): string[] =>
-    exprRoles(text.slice(s[0], s[1]), aliasesAt(s[0]), rolesOf, new Set())
+    exprRoles(text.slice(s[0], s[1]), aliasesAt(s[0]), rolesOf, lowerRole, new Set())
   const topFuncAt = (idx: number): number => masked.lastIndexOf('\nfunc ', idx)
   const uses: UseCall[] = []
   for (const m of masked.matchAll(USE_RE)) {
@@ -400,6 +408,7 @@ function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
 export function collectGoRouteTable(
   files: readonly RepoSourceFile[],
   rolesOf: GoRolesOf,
+  lowerRole: GoLowerRole,
 ): GoRouteBinding[] {
   return files
     .filter(
@@ -409,7 +418,7 @@ export function collectGoRouteTable(
           f.text,
         ),
     )
-    .flatMap(f => fileRoutes(f, rolesOf))
+    .flatMap(f => fileRoutes(f, rolesOf, lowerRole))
 }
 
 // ---- binding onto extractor handler units ---------------------------------------------------------------------
@@ -444,9 +453,10 @@ export function applyGoRouteTable<U extends GoUnitShape>(
   units: readonly U[],
   files: readonly RepoSourceFile[],
   rolesOf: GoRolesOf,
+  lowerRole: GoLowerRole,
 ): Set<U> {
   const bound = new Set<U>()
-  const table = collectGoRouteTable(files, rolesOf)
+  const table = collectGoRouteTable(files, rolesOf, lowerRole)
   if (!table.length) return bound
   const textOf = new Map(files.map(f => [f.rel, f.text.split('\n')]))
   const byName = new Map<string, U[]>()

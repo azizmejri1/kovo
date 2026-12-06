@@ -596,7 +596,8 @@ export function extractPolicyModel(input: {
         .filter((g, k, all) => all.findIndex(o => o.line === g.line && o.roles.join() === g.roles.join() && (o.action ?? '') === (g.action ?? '')) === k)
     }
   }
-  const goBound = applyGoRouteTable(units, index.files, (ids, a) => privRoles(rankRoles([...ids.flatMap(rolesInName), ...rolesInArgs(a)])))
+  const goBound = applyGoRouteTable(units, index.files, (ids, a) => privRoles(rankRoles([...ids.flatMap(rolesInName), ...rolesInArgs(a)])),
+    w => { const r = roleOf(w); return r !== undefined && !PRIVILEGED_ROLES.has(r) })
   for (const u of applyRailsRouteTable(units, index.files, n => privRoles(rolesInName(n)))) goBound.add(u) // Rails route-bound units
   // Rules.
   const rules: PolicyRule[] = []
