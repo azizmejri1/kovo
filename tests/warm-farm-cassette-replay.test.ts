@@ -146,6 +146,28 @@ describe('warm-farm cassette pack promote', () => {
     assert.deepEqual(deathMapDirs.sort(), [join(runs, 'appa'), join(runs, 'appa-twin')])
   })
 
+  it('reads cassettes/ directly and never walks a deep sibling data/ tree', async () => {
+    const dir = scratch()
+    const runs = join(dir, 'runs')
+    const pack = join(dir, 'pack')
+    put(join(runs, 'app', 'cassettes', 'app.jsonl'), CASSETTE)
+    put(join(runs, 'app', 'data', 'a', 'b', 'c', 'd', 'e', 'f', 'blob.json'), '{}\n')
+    put(join(runs, 'app', 'data', 'a', 'b', 'c', 'd', 'e', 'f', 'stray.jsonl'), CASSETTE)
+    put(join(runs, 'app-twin', 'data', 'a', 'b', 'c', 'd', 'e', 'f', 'blob.json'), '{}\n')
+    put(join(runs, 'app-twin', 'twin.jsonl'), CASSETTE)
+    const io = capture()
+    const code = await harness.main(['promote', '--runs-dir', runs, '--pack-dir', pack], {
+      ...io.deps,
+      readSha: () => SHA,
+      now: NOW,
+      deathMap: async () => metrics(0),
+    })
+    assert.equal(code, 0, io.err.join(''))
+    assert.deepEqual(readdirSync(join(pack, 'app')), ['cassettes__app.jsonl'])
+    assert.deepEqual(readdirSync(join(pack, 'app-twin')), ['twin.jsonl'])
+    assert.equal(io.err.join('').includes('cassette_walk_depth_exceeded'), false)
+  })
+
   it('aborts fail-closed when a cassette carries a secret', async () => {
     const dir = scratch()
     const runs = join(dir, 'runs')
