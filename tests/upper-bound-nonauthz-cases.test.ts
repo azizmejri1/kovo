@@ -1,0 +1,234 @@
+/**
+ * Non-AuthZ / unauthenticated-access upper-bound catalog contract.
+ *
+ *   1. Catalog shape: four paired warm-farm specs (`vuln` + `clean` twin) with unique ids, valid kernel oracle
+ *      families, source-verified routes, and deterministic host-settled Mode-D traces.
+ *   2. Clean twins: `expectedConfirmed: false`, identical turn scripts, and `0` FP semantics.
+ *   3. `--suite authz|non-authz|all` wiring: default remains the historical AuthZ catalog; `non-authz` selects only
+ *      the new file; `all` is the disjoint union; `--case` / `--app` narrow every suite.
+ */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  ALL_UPPER_BOUND_CASES,
+  selectUpperBoundCases,
+  type UpperBoundCaseSpec,
+  type UpperBoundRuntime,
+} from '../scripts/lib/upper-bound-cases.ts'
+import {
+  NONAUTHZ_ORACLE_FAMILIES,
+  NONAUTHZ_ORACLE_IDS,
+  NONAUTHZ_UPPER_BOUND_CASES,
+} from '../scripts/lib/upper-bound-nonauthz-cases.ts'
+import {
+  main,
+  selectUpperBoundSuiteCases,
+  UPPER_BOUND_SUITES,
+} from '../scripts/oracle-upper-bound.ts'
+
+const RT: UpperBoundRuntime = {
+  origins: ['http://127.0.0.1:1'],
+  roles: { victim: 'org_a_owner', peer: 'org_a_member', outsider: 'org_b_owner' },
+  seed: {},
+}
+
+const REQUIRED_IDS = [
+  'xwiki-solr-ssti-vuln',
+  'xwiki-solr-ssti-clean',
+  'chatwoot-contacts-filter-sqli-vuln',
+  'chatwoot-contacts-filter-sqli-clean',
+  'label-studio-ssrf-oob-vuln',
+  'label-studio-ssrf-oob-clean',
+  'unauth-admin-mutation-cwe306-vuln',
+  'unauth-admin-mutation-cwe306-clean',
+] as const
+
+const baseId = (c: UpperBoundCaseSpec): string => c.id.replace(/-(?:vuln|clean)$/, '')
+
+const byId = new Map(NONAUTHZ_UPPER_BOUND_CASES.map(c => [c.id, c] as const))
+
+const familyOracle: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  compute_expr: ['ssti'],
+  query_differential: ['sqli_boolean'],
+  oob_custody: ['ssrf'],
+  // The CWE-306 model settles through the universal `ctx.prove.mutation` executor (no non-AuthZ oracle pin).
+  missing_authentication: [],
+})
+
+test('non-authz catalog: four paired vuln + clean-twin warm-farm specs', () => {
+  assert.equal(NONAUTHZ_UPPER_BOUND_CASES.length, REQUIRED_IDS.length)
+  const ids = NONAUTHZ_UPPER_BOUND_CASES.map(c => c.id)
+  assert.equal(new Set(ids).size, ids.length, 'case ids are unique')
+  assert.deepEqual([...ids].sort(), [...REQUIRED_IDS].sort())
+  assert.deepEqual([...new Set(NONAUTHZ_UPPER_BOUND_CASES.map(c => c.app))].sort(), [
+    'chatwoot',
+    'label-studio',
+    'unauth-admin',
+    'xwiki',
+  ])
+
+  for (const c of NONAUTHZ_UPPER_BOUND_CASES) {
+    assert.equal(c.target, 'farm', `${c.id}: warm-farm target`)
+    assert.equal(c.variant === 'vuln', c.expectedConfirmed, `${c.id}: expectation mirrors variant`)
+    assert.ok(NONAUTHZ_ORACLE_FAMILIES.has(c.oracleFamily), `${c.id}: valid oracle family`)
+    assert.ok(c.summary.trim().length > 0, `${c.id}: summary`)
+    assert.ok(c.endpoints.length > 0, `${c.id}: endpoint inventory`)
+    assert.equal(c.mode, 'D', `${c.id}: host-settled Mode-D trace`)
+    assert.equal(c.protocol, 'rest', `${c.id}: rest protocol`)
+    assert.ok(
+      familyOracle[c.oracleFamily] !== undefined,
+      `${c.id}: oracle family has a routing contract`,
+    )
+  }
+})
+
+test('clean twins mirror the vulnerable spec exactly and never claim confirmation', () => {
+  for (const c of NONAUTHZ_UPPER_BOUND_CASES) {
+    const twinId = `${baseId(c)}-${c.variant === 'vuln' ? 'clean' : 'vuln'}`
+    const twin = byId.get(twinId)
+    assert.ok(twin, `${c.id}: paired twin ${twinId}`)
+    assert.equal(twin.app, c.app, `${c.id}: same app surface`)
+    assert.deepEqual(twin.endpoints, c.endpoints, `${c.id}: same endpoint inventory`)
+    assert.deepEqual(twin.turns(RT), c.turns(RT), `${c.id}: identical deterministic turn script`)
+    if (c.variant === 'clean') {
+      assert.equal(c.expectedConfirmed, false, `${c.id}: clean twin is a 0 FP control`)
+      assert.equal(twin.expectedConfirmed, true, `${twinId}: vulnerable twin claims confirmation`)
+    } else {
+      assert.equal(c.expectedConfirmed, true, `${c.id}: vulnerable twin claims confirmation`)
+      assert.equal(twin.expectedConfirmed, false, `${twinId}: clean twin is a 0 FP control`)
+    }
+  }
+})
+
+test('non-authz ids never collide with the existing AuthZ catalog', () => {
+  const existing = new Set(ALL_UPPER_BOUND_CASES.map(c => c.id))
+  for (const c of NONAUTHZ_UPPER_BOUND_CASES)
+    assert.equal(existing.has(c.id), false, `${c.id}: unique across suites`)
+})
+
+test('turn scripts are deterministic, host-settled, and credential/probe free', () => {
+  const secret = 'ubtok_never_in_non_authz_turns'
+  for (const c of NONAUTHZ_UPPER_BOUND_CASES) {
+    const a = c.turns(RT)
+    assert.deepEqual(a, c.turns(RT), `${c.id}: deterministic`)
+    assert.equal(a.length, 1, `${c.id}: one host-settled verdict turn`)
+    assert.equal(a[0]!.tool, 'verify_finding', `${c.id}: ends in the kernel verdict tool`)
+    const args = a[0]!.args
+    const script = args.script
+    assert.equal(typeof script, 'string', `${c.id}: Mode-D script`)
+    assert.ok(String(script).includes('ctx.prove.'), `${c.id}: host-settled prove call`)
+    const pinned = args.oracle
+    const allowed = familyOracle[c.oracleFamily] ?? []
+    if (allowed.length > 0) {
+      assert.equal(typeof pinned, 'string', `${c.id}: pins a non-AuthZ oracle`)
+      assert.ok(
+        allowed.includes(String(pinned)),
+        `${c.id}: oracle ${String(pinned)} matches family`,
+      )
+      assert.ok(NONAUTHZ_ORACLE_IDS.has(String(pinned)), `${c.id}: oracle is a non-AuthZ id`)
+    } else {
+      assert.equal(pinned, undefined, `${c.id}: universal impact proof omits a non-AuthZ pin`)
+    }
+    assert.ok(!JSON.stringify(a).includes(secret), `${c.id}: no persona secrets`)
+    assert.ok(!JSON.stringify(a).includes('Bearer '), `${c.id}: no bearer literals`)
+  }
+})
+
+test('source-verified routes land on the expected app surfaces', () => {
+  const xwiki = byId.get('xwiki-solr-ssti-vuln')!
+  const solr = String(xwiki.turns(RT)[0]!.args.script)
+  assert.match(solr, /\/xwiki\/bin\/get\/Main\/SolrSearch/)
+  assert.match(solr, /ctx\.prove\.injection/)
+  assert.match(solr, /expressionFamily/)
+
+  const chatwoot = byId.get('chatwoot-contacts-filter-sqli-vuln')!
+  const sqli = String(chatwoot.turns(RT)[0]!.args.script)
+  assert.match(sqli, /\/api\/v1\/accounts\/1\/contacts\/filter/)
+  assert.match(sqli, /ctx\.prove\.boolean_or_timing_diff/)
+  assert.match(sqli, /attribute_key/)
+
+  const labelStudio = byId.get('label-studio-ssrf-oob-vuln')!
+  const ssrf = String(labelStudio.turns(RT)[0]!.args.script)
+  assert.match(ssrf, /\/api\/projects\/1\/import/)
+  assert.match(ssrf, /ctx\.prove\.oob/)
+  assert.match(ssrf, /\{\{canaryUrl\}\}/)
+
+  const unauth = byId.get('unauth-admin-mutation-cwe306-vuln')!
+  const mutation = String(unauth.turns(RT)[0]!.args.script)
+  assert.match(mutation, /\/api\/admin\/settings/)
+  assert.match(mutation, /ctx\.prove\.mutation/)
+  assert.match(mutation, /maintenanceMode/)
+})
+
+test('--suite filtering: authz is the default, non-authz is disjoint, all is the union', () => {
+  for (const target of ['farm', 'loopback'] as const) {
+    assert.deepEqual(
+      selectUpperBoundSuiteCases({ target }),
+      selectUpperBoundCases({ target }),
+      `${target}: default suite preserves historical AuthZ behavior`,
+    )
+    assert.deepEqual(
+      selectUpperBoundSuiteCases({ target, suite: 'authz' }),
+      selectUpperBoundCases({ target }),
+      `${target}: explicit authz`,
+    )
+  }
+
+  const nonAuthzFarm = selectUpperBoundSuiteCases({ target: 'farm', suite: 'non-authz' })
+  assert.deepEqual(nonAuthzFarm, [...NONAUTHZ_UPPER_BOUND_CASES])
+  assert.ok(nonAuthzFarm.every(c => !ALL_UPPER_BOUND_CASES.some(a => a.id === c.id)))
+
+  const allFarm = selectUpperBoundSuiteCases({ target: 'farm', suite: 'all' })
+  const authzFarm = selectUpperBoundCases({ target: 'farm' })
+  assert.equal(allFarm.length, authzFarm.length + NONAUTHZ_UPPER_BOUND_CASES.length)
+  assert.deepEqual(
+    allFarm.map(c => c.id),
+    [...authzFarm.map(c => c.id), ...NONAUTHZ_UPPER_BOUND_CASES.map(c => c.id)],
+  )
+  assert.equal(new Set(allFarm.map(c => c.id)).size, allFarm.length, 'union ids stay unique')
+
+  assert.deepEqual(selectUpperBoundSuiteCases({ target: 'loopback', suite: 'non-authz' }), [])
+  assert.deepEqual(selectUpperBoundSuiteCases({ target: 'loopback', suite: 'all' }), [
+    ...selectUpperBoundCases({ target: 'loopback' }),
+  ])
+})
+
+test('--case and --app narrow every suite, including non-authz', () => {
+  const byCase = selectUpperBoundSuiteCases({
+    target: 'farm',
+    suite: 'non-authz',
+    caseId: 'chatwoot-contacts-filter-sqli-clean',
+  })
+  assert.deepEqual(
+    byCase.map(c => c.id),
+    ['chatwoot-contacts-filter-sqli-clean'],
+  )
+
+  const byApp = selectUpperBoundSuiteCases({
+    target: 'farm',
+    suite: 'all',
+    app: 'label-studio',
+  })
+  assert.ok(byApp.length > 0)
+  assert.ok(byApp.every(c => c.app === 'label-studio'))
+  assert.ok(byApp.some(c => c.id === 'label-studio-ssrf-oob-vuln'))
+  assert.ok(byApp.some(c => c.id === 'label-studio-task-detail-read-vuln'))
+
+  // The 16-case pilot contract applies only to the AuthZ suite; non-authz cases are a separate catalog.
+  const pilotNonAuthz = selectUpperBoundSuiteCases({
+    target: 'farm',
+    suite: 'non-authz',
+    pilotOnly: true,
+  })
+  assert.deepEqual(pilotNonAuthz, [...NONAUTHZ_UPPER_BOUND_CASES])
+})
+
+test('CLI rejects an unknown --suite value without running a case', async () => {
+  assert.deepEqual([...UPPER_BOUND_SUITES], ['authz', 'non-authz', 'all'])
+  const lines: string[] = []
+  const code = await main(['--mode', 'loopback', '--suite', 'nope'], line => {
+    lines.push(line)
+  })
+  assert.equal(code, 2)
+  assert.deepEqual(lines, [])
+})
