@@ -141,21 +141,36 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
     const fallbackOracleCode = builtFallbackReceipt
       ? (latestCapture!.evaluateSingleHop(builtFallbackReceipt).singleHop?.failureCode ?? null)
       : null
-    typedVerdict = {
-      ...verdict,
-      reason: classifyAgentScriptOracleFailure({
-        hasCompositeFailure,
-        drifted,
-        hasCaptureWithClaims,
-        receiptBuilt: Boolean(builtFallbackReceipt),
-        verdictReason: verdict.reason,
-        oracleFailureCode: fallbackOracleCode,
-        verdictDetail: verdict.detail,
-        attempts: verdict.attempts,
-        exchanges,
-        vulnClass: builtFallbackReceipt?.receipt.vulnClass ?? null,
-      }),
-    }
+    const classified = classifyAgentScriptOracleFailure({
+      hasCompositeFailure,
+      drifted,
+      hasCaptureWithClaims,
+      receiptBuilt: Boolean(builtFallbackReceipt),
+      verdictReason: verdict.reason,
+      oracleFailureCode: fallbackOracleCode,
+      verdictDetail: verdict.detail,
+      attempts: verdict.attempts,
+      exchanges,
+      vulnClass: builtFallbackReceipt?.receipt.vulnClass ?? null,
+    })
+    // A failed non-AuthZ `ctx.prove.*` claim never maps onto a single-hop receipt rule, so the fallback build is
+    // null by construction: relabeling it `receipt_unbuildable` would erase the host proof handler's concrete
+    // missing evidence. Keep the host oracle verdict (`oracle_failed`, still unconfirmed) and its real tokens.
+    const proofMissing =
+      classified === 'receipt_unbuildable' &&
+      !builtFallbackReceipt &&
+      !hasCompositeFailure &&
+      !drifted
+        ? concreteProofMissingEvidence(latestCapture?.claims ?? [], verdict)
+        : []
+    typedVerdict =
+      proofMissing.length > 0
+        ? {
+            ...verdict,
+            missingEvidence: proofMissing,
+            detail: `Host proof oracle rejected the ctx.prove claim (missing-evidence: ${proofMissing.join(', ')}): ${verdict.detail}`,
+          }
+        : { ...verdict, reason: classified }
   }
   return {
     verdict: typedVerdict,
@@ -171,6 +186,57 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
     severity: latestCapture?.severity ?? null,
     description: latestCapture?.description ?? null,
   }
+}
+
+/** Claim kinds recorded by the non-AuthZ `ctx.prove.*` handlers (booleanDiff / timingDiff / injection / oob / race). */
+const NON_AUTHZ_PROOF_CLAIM_KINDS: ReadonlySet<string> = new Set([
+  'structural_diff',
+  'timing',
+  'oob',
+  'race',
+])
+/** Placeholder tokens that name no concrete proof evidence (receipt assembly / script plumbing only). */
+const GENERIC_MISSING_EVIDENCE: ReadonlySet<string> = new Set([
+  'claim_evidence',
+  'verified_proof_receipt',
+  'valid_proof_document',
+  'script_completion',
+  'composite_receipt',
+  'fresh_nonce',
+  'attempt_start',
+])
+const EVIDENCE_TOKEN_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/
+
+const isNonAuthzProofClaim = (claim: Record<string, unknown>): boolean =>
+  NON_AUTHZ_PROOF_CLAIM_KINDS.has(String(claim.kind)) ||
+  (claim.kind === 'impact' && claim.impactClass === 'injection')
+
+/**
+ * Concrete host-proof `missingEvidence` tokens (e.g. `stable_variant_delta`, `oob_callback_hit`) when EVERY captured
+ * claim is a non-AuthZ proof claim; empty otherwise (AuthZ / unknown claims keep the fail-closed receipt path).
+ */
+function concreteProofMissingEvidence(
+  claims: readonly Record<string, unknown>[],
+  verdict: VerifyVerdict,
+): string[] {
+  if (claims.length === 0 || !claims.every(isNonAuthzProofClaim)) return []
+  const raw = [
+    ...(verdict.missingEvidence ?? []),
+    ...verdict.attempts.flatMap(a => a.missingEvidence ?? []),
+  ]
+  return [
+    ...new Set(
+      raw
+        .map(token => (typeof token === 'string' ? token.trim() : ''))
+        .filter(
+          token =>
+            EVIDENCE_TOKEN_RE.test(token) &&
+            token.length <= 48 &&
+            !token.endsWith('_claim') &&
+            !GENERIC_MISSING_EVIDENCE.has(token),
+        ),
+    ),
+  ]
 }
 
 function singleHopOutcome(
