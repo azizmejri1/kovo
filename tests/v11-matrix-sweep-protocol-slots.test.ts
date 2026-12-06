@@ -164,7 +164,8 @@ test('1: removes slot micro-caps across large tRPC + GraphQL + REST + Next-Actio
   assert.ok(transports.has('next-action'), 'plan must include Next-Action slots')
 
   // Verify sub-caps are removed across all transports: every by-ID / parameterized / privileged operation gets a slot.
-  const count = (transport: string, kind?: string) => plan.slots.filter(s => s.request.transport === transport && (!kind || s.kind === kind)).length
+  const count = (transport: string, kind?: string) =>
+    plan.slots.filter(s => s.request.transport === transport && (!kind || s.kind === kind)).length
   assert.ok(count('trpc') >= 28, 'tRPC slots (18 by-ID reads + 10 privileged mutations) must not be capped at 12+8')
   assert.ok(count('graphql') >= 27, 'GraphQL slots (17 by-ID reads + 10 privileged mutations) must not be capped at 12+8')
   assert.ok(count('rest', 'cross_tenant_primary_id') >= 27, 'every parameterized REST read (27) must get a slot (old cap: 24)')
@@ -272,7 +273,8 @@ test('2: loopback tRPC (batch ?batch=1 negotiation + SuperJSON) across 4 persona
       assert.ok(actorsSeen.has(p), `${mode}: expected persona ${p} to execute against tRPC server, saw ${[...actorsSeen].join(',')}`)
     }
     if (mode === 'vulnerable') {
-      assert.ok(res.anomaliesFound >= 2, `vulnerable tRPC app must flag by-id read + intra-tenant read-BFLA, got ${res.anomaliesFound}: ${JSON.stringify(res.leadsProduced.map(l => l.operationKey))}`)
+      const keys = JSON.stringify(res.leadsProduced.map(l => l.operationKey))
+      assert.ok(res.anomaliesFound >= 2, `vulnerable tRPC app must flag by-id read + intra-tenant read-BFLA, got ${res.anomaliesFound}: ${keys}`)
       assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('document.getById')), 'must flag vulnerable tRPC by-ID read')
       assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('apiToken.getTokens') && l.vulnClass === 'bfla'), 'must flag vulnerable tRPC intra-tenant read-BFLA')
     } else {
@@ -371,7 +373,8 @@ test('3: loopback GraphQL SDL by-ID read across personas — vulnerable detected
       assert.ok(actorsSeen.has(p), `${mode}: expected persona ${p} to execute against GraphQL server`)
     }
     if (mode === 'vulnerable') {
-      assert.ok(res.anomaliesFound >= 1, `vulnerable GraphQL app must detect the by-ID read, got ${res.anomaliesFound}: ${JSON.stringify(res.leadsProduced.map(l => `${l.vulnClass}:${l.operationKey}`))}`)
+      const keys = JSON.stringify(res.leadsProduced.map(l => `${l.vulnClass}:${l.operationKey}`))
+      assert.ok(res.anomaliesFound >= 1, `vulnerable GraphQL app must detect the by-ID read, got ${res.anomaliesFound}: ${keys}`)
       assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('query:company')), 'must flag vulnerable GraphQL by-ID read')
       assert.equal(res.leadsProduced.some(l => l.operationKey?.includes('query:companies')), false, 'Relay collection is never name-guessed')
     } else {

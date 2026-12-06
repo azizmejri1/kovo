@@ -199,7 +199,9 @@ test('2. confirmIntraTenantRbac: unwraps Pass-1 nested wrapKey and resets pre-el
         try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
 
         // C24: readbacks are the self GET (or a captured causal readback), never a guessed benign PATCH.
-        if (pathOnly === '/membership' && method === 'GET') return sendJson(res, 200, { id: actor.memId, organization_id: 'org-a', role: roles[actor.memId] })
+        if (pathOnly === '/membership' && method === 'GET') {
+          return sendJson(res, 200, { id: actor.memId, organization_id: 'org-a', role: roles[actor.memId] })
+        }
         if (pathOnly === '/membership' && method === 'PATCH') {
           const m = body.membership
           if (!m || typeof m !== 'object' || Array.isArray(m)) return sendJson(res, 400, { error: 'ParameterMissing' })
@@ -225,7 +227,10 @@ test('2. confirmIntraTenantRbac: unwraps Pass-1 nested wrapKey and resets pre-el
     const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
     ledger.record({ resourceId: MEM_A_MEMBER_ID, entityKind: 'membership', ownerPersona: 'org_a_member', tenant: 'org-a', role: 'member', fieldName: 'id', mintSource: 'live_create', origin })
     const routes: GridRoute[] = [
-      { routeKey: `${origin} GET /membership`, origin, method: 'GET', pathTemplate: '/membership', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      {
+        routeKey: `${origin} GET /membership`, origin, method: 'GET', pathTemplate: '/membership',
+        authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true,
+      },
       { routeKey: `${origin} PATCH /membership`, origin, method: 'PATCH', pathTemplate: '/membership', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
       { routeKey: `${origin} PATCH /memberships/:id/role`, origin, method: 'PATCH', pathTemplate: '/memberships/:id/role', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
     ]
