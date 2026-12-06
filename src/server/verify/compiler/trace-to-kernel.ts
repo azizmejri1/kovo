@@ -169,6 +169,9 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Cite the victim write that created the target object (or run it first via http_send); for a same-tenant role bypass on a create/config action, cite the privileged persona running the same request and use oracle intra_tenant_rbac_bfla.',
   victim_seed_slot_missing:
     'Have the victim create the object with a free-text field (name, label, description) so the host can seed a canary into it.',
+  reproducer_step_ref_unresolved:
+    'Reproducer steps are 0-indexed: {{step0.data.id}} reads the FIRST step response (JSON or Next.js Flight) and ' +
+    '{{step0.data[0].id}} indexes arrays; prefer exchangeIds for requests already sent via http_send.',
   frame_compile_failed:
     'Re-send the trace with a well-formed request body for its protocol envelope.',
   readback_unavailable:

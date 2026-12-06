@@ -16,7 +16,8 @@
  *     signed-URL handler witness; anti-abuse burst completeness) the custody, then `settleHostClaimVerdict`.
  * Four trace modes (a multi-handle citation settles deterministically: B > A > C > D): Mode A `exchangeIds` (verbatim broker-recorded `hostExchangeId`s from this
  * session's `http_send` calls); Mode B `scriptRunId` (the exchanges of a `run_sandbox_script` run in this session);
- * Mode C `reproducer` (a self-contained step list; `{{stepN.field}}` reads step N's JSON response); Mode D `script`
+ * Mode C `reproducer` (a self-contained step list; 0-indexed `{{step0.data[0].id}}` reads the first step's JSON / Flight
+ * response); Mode D `script`
  * (a self-contained TS reproducer for `ctx.prove.*` verification; an omitted `oracle` follows the script's own
  * `ctx.prove.*({ vulnClass })` before defaulting to `tenancy_canary`). Rejections are structured and non-fatal
  * (`failureCode`, `rejectedBy`, `offendingKey`, `responsePreview`, `nextHint`).
@@ -25,6 +26,7 @@ import type { Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, type Static } from '@earendil-works/pi-schema'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
+import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostFactLog } from '../../host-fact-log.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
 import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
@@ -88,7 +90,15 @@ import {
 
 // kovo-cap: physical:VERIFY_FINDING_REPRODUCER_EGRESS_GUARD — reproducer requests executed per call.
 const MAX_REPRODUCER_STEPS = 12
-const STEP_REF_RE = /\{\{step(\d+)\.([A-Za-z0-9_.]+)\}\}/g
+// 0-indexed step refs: `{{step0.id}}`, `{{step_0.data.id}}`, `{{step0.data[0].id}}`, `{{step0[0].id}}`.
+const STEP_REF_RE = /\{\{step_?(\d+)((?:\.[A-Za-z0-9_$-]+|\[\d+\])+)\}\}/g
+const STEP_REF_SEG_RE = /\.([A-Za-z0-9_$-]+)|\[(\d+)\]/g
+/** Any `{{step...}}`-shaped placeholder left after interpolation is malformed (never sent literally). */
+const LEFTOVER_STEP_REF_RE = /\{\{\s*steps?[^{}]{0,80}\}\}/i
+const FORBIDDEN_REF_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+// kovo-cap: physical:VERIFY_FINDING_REPRODUCER_DIAGNOSTIC — key paths named in one unresolved-ref diagnostic.
+const MAX_REF_KEY_PATHS = 12
+const SAFE_REF_KEY_RE = /^[A-Za-z0-9_$-]{1,64}$/
 const AUTHZ_ORACLE_IDS: ReadonlySet<string> = new Set<string>(WITNESS_KERNEL_ORACLES)
 export const ALL_VERIFY_FINDING_ORACLES: readonly string[] = Object.freeze([
   ...AUTHZ_ORACLE_IDS,
@@ -102,6 +112,7 @@ export const isAuthzVerifyFindingOracle = (oracle: string): boolean => AUTHZ_ORA
 /** Byte-stable operating rule rendered in system prompts (`check-seam-reachability.ts` C3a contract). */
 export const VERIFY_FINDING_PROMPT_RULE =
   '- Single verdict tool: verify_finding({"exchangeIds":[...]} | {"scriptRunId":"..."} | {"reproducer":[...]} | {"oracle":"...","script":"..."}). ' +
+  'Reproducer steps are 0-indexed ({{step0.id}} / {{step0.data[0].id}} read the FIRST step\'s JSON or Next.js Flight response); prefer exchangeIds for requests already sent via http_send. ' +
   'Cite ONE trace mode (several handles settle by precedence scriptRunId > exchangeIds > reproducer > script; AuthZ: tenancy_canary, intra_tenant_rbac_bfla — omit oracle to auto-select; the host auto-resolves verified role premises, ' +
   'handlerRef + siblingRef add AST sibling attestation; also tenancy_secondary_fk, flow_canary, identity_binding. ' +
   'Multi-step chains: attackerSteps (ordered attacker exchange ids, <=4, last = terminal) + optional seals [{exchangeId,jsonPath}] from ctx.seal; allowHeaderNames forwards recorded tenant-context headers; entitySlot pins the victim id slot when ambiguous. ' +
@@ -120,7 +131,8 @@ export const VERIFY_FINDING_PI_TOOL = {
   description:
     'Submit an observed AuthZ or non-AuthZ finding for host kernel verification. Cite ONE trace (precedence scriptRunId > exchangeIds > reproducer > script): ' +
     'exchangeIds (verbatim hostExchangeIds from http_send, victim setup first and attacker probe last), scriptRunId ' +
-    '(from run_sandbox_script), reproducer (self-contained steps; {{stepN.field}} reads step N JSON), or script ' +
+    '(from run_sandbox_script), reproducer (self-contained steps, 0-indexed: {{step0.id}} / {{step0.data[0].id}} reads the FIRST ' +
+    "step's JSON or Next.js Flight response; prefer exchangeIds for requests already sent via http_send), or script " +
     `(TS reproducer: host-settled ctx.prove.{${UNIVERSAL_PROVE_SDK_METHODS.join(',')}} + ctx.promoteCapability, ` +
     'or ctx.browser / ctx.oast / ctx.race). Oracles: tenancy_canary, ' +
     'intra_tenant_rbac_bfla (auto-selected if omitted; verified role premises auto-resolved; handlerRef + siblingRef add AST sibling attestation), ' +
@@ -234,44 +246,150 @@ export type VerifyFindingOutcome = KernelVerdictSettlement & {
   readonly mode: 'A' | 'B' | 'C' | 'D' | null
 }
 
-function jsonField(raw: string | null | undefined, dotted: string): string | undefined {
-  let cur: unknown
-  try {
-    cur = JSON.parse(raw ?? '')
-  } catch {
-    return undefined
+type RefSegment = string | number
+type StepMedia = 'json' | 'flight' | 'non-json' | 'empty'
+interface ExecutedStep {
+  readonly status: number
+  readonly headers: Readonly<Record<string, string>>
+  readonly bodyText: string | null
+}
+export interface ReproducerFailure {
+  readonly ok: false
+  readonly failureCode: 'reproducer_step_ref_unresolved' | 'transport_error'
+  /** Secret-free metadata only: step index, the caller's own placeholder, status, media kind, KEY paths (never values). */
+  readonly detail: string
+  readonly nextHint: string
+}
+
+/** `.data[0].id` -> `['data', 0, 'id']`; prototype keys fail closed (`null`). */
+function refSegments(path: string): RefSegment[] | null {
+  const segs: RefSegment[] = []
+  for (const m of path.matchAll(STEP_REF_SEG_RE)) {
+    if (m[2] !== undefined) segs.push(Number(m[2]))
+    else if (FORBIDDEN_REF_KEYS.has(m[1]!)) return null
+    else segs.push(m[1]!)
   }
-  for (const key of dotted.split('.')) {
+  return segs
+}
+
+/** Decode a step response as JSON, else a Next.js Flight (`text/x-component`) Server Action payload. */
+function decodeStepBody(step: ExecutedStep | undefined): { media: StepMedia; value: unknown } {
+  const raw = step?.bodyText ?? ''
+  if (!raw.trim()) return { media: 'empty', value: undefined }
+  try {
+    return { media: 'json', value: JSON.parse(raw) as unknown }
+  } catch {
+    const flight = extractNextActionFlightData(step?.headers, raw)
+    return flight === undefined ? { media: 'non-json', value: undefined } : { media: 'flight', value: flight }
+  }
+}
+
+function walkRef(value: unknown, segs: readonly RefSegment[]): string | undefined {
+  let cur = value
+  for (const seg of segs) {
     if (cur === null || typeof cur !== 'object') return undefined
-    cur = (cur as Record<string, unknown>)[key]
+    if (typeof seg === 'number' && !Array.isArray(cur)) return undefined
+    if (!Object.hasOwn(cur, seg)) return undefined
+    cur = (cur as Record<string | number, unknown>)[seg]
   }
   return typeof cur === 'string' || typeof cur === 'number' ? String(cur) : undefined
+}
+
+/** Resolve one ref against a step's JSON or Next.js Flight response. */
+function jsonField(
+  raw: string | null | undefined,
+  headers: Readonly<Record<string, string>> | null | undefined,
+  segs: readonly RefSegment[],
+): string | undefined {
+  return walkRef(decodeStepBody({ status: 0, headers: headers ?? {}, bodyText: raw ?? null }).value, segs)
+}
+
+/** Up to {@link MAX_REF_KEY_PATHS} key paths (`data.items[0].id`) — keys only, never response values. */
+function keyPathsOf(value: unknown): string[] {
+  const out: string[] = []
+  const queue: Array<[unknown, string, number]> = [[value, '', 0]]
+  while (queue.length > 0 && out.length < MAX_REF_KEY_PATHS) {
+    const [node, prefix, depth] = queue.shift()!
+    if (node === null || typeof node !== 'object' || depth > 4) continue
+    if (Array.isArray(node)) {
+      if (node.length > 0) {
+        out.push(`${prefix}[0]`)
+        queue.push([node[0], `${prefix}[0]`, depth + 1])
+      }
+      continue
+    }
+    for (const key of Object.keys(node)) {
+      if (!SAFE_REF_KEY_RE.test(key) || FORBIDDEN_REF_KEYS.has(key)) continue
+      const p = prefix ? `${prefix}.${key}` : key
+      out.push(p)
+      queue.push([(node as Record<string, unknown>)[key], p, depth + 1])
+      if (out.length >= MAX_REF_KEY_PATHS) break
+    }
+  }
+  return out.slice(0, MAX_REF_KEY_PATHS)
+}
+
+const STEP_REF_SYNTAX_HINT =
+  'Steps are 0-indexed: {{step0.id}} reads the FIRST step response (JSON or Next.js Flight); index arrays with ' +
+  '{{step0.data[0].id}}. Prefer exchangeIds when the requests were already sent via http_send.'
+
+function unresolvedRef(stepIndex: number, token: string, why: string): ReproducerFailure {
+  return {
+    ok: false,
+    failureCode: 'reproducer_step_ref_unresolved',
+    detail: `step ${stepIndex}: ${token} unresolved: ${why}`,
+    nextHint: `${why} ${STEP_REF_SYNTAX_HINT}`,
+  }
+}
+
+/** Why a well-formed `{{stepN...}}` ref failed at step `stepIndex` (secret-free: keys, status, media only). */
+function explainRef(stepIndex: number, idx: number, segs: RefSegment[] | null, executed: readonly ExecutedStep[]): string {
+  if (segs === null) return 'prototype keys (__proto__, constructor, prototype) are refused.'
+  if (idx >= stepIndex)
+    return stepIndex === 0
+      ? 'step 0 cannot reference a step response (no earlier step has run).'
+      : `steps are 0-indexed: valid refs here are step0..step${stepIndex - 1}.`
+  const { media, value } = decodeStepBody(executed[idx])
+  const keys = keyPathsOf(value)
+  return (
+    `step${idx} (HTTP ${executed[idx]!.status}, ${media}) has no string/number value at that path` +
+    (keys.length > 0 ? `; available key paths: ${keys.join(', ')}.` : '.')
+  )
 }
 
 /** Mode C: execute the reproducer once through the broker transport, recording each step as a working exchange. */
 async function recordReproducer(
   steps: readonly ReproducerStep[],
   deps: VerifyFindingDeps,
-): Promise<string[] | string> {
+): Promise<string[] | ReproducerFailure> {
   const ids: string[] = [],
-    bodies: Array<string | null> = []
-  const fill = (text: string): string | null => {
-    let missing = false
-    const out = text.replace(STEP_REF_RE, (_m, idx: string, path: string) => {
-      const v = jsonField(bodies[Number(idx)], path)
-      if (v === undefined) missing = true
-      return v ?? ''
-    })
-    return missing ? null : out
-  }
-  for (const step of steps.slice(0, MAX_REPRODUCER_STEPS)) {
+    executed: ExecutedStep[] = []
+  for (const [stepIndex, step] of steps.slice(0, MAX_REPRODUCER_STEPS).entries()) {
+    const state: { failure: ReproducerFailure | null } = { failure: null }
+    const fill = (text: string): string => {
+      const out = text.replace(STEP_REF_RE, (token: string, rawIdx: string, path: string) => {
+        if (state.failure) return ''
+        const idx = Number(rawIdx),
+          segs = refSegments(path)
+        const prior = executed[idx]
+        const v = segs && prior && idx < stepIndex ? jsonField(prior.bodyText, prior.headers, segs) : undefined
+        if (v === undefined) state.failure = unresolvedRef(stepIndex, token, explainRef(stepIndex, idx, segs, executed))
+        return v ?? ''
+      })
+      const leftover = state.failure ? null : LEFTOVER_STEP_REF_RE.exec(out)
+      if (leftover) state.failure = unresolvedRef(stepIndex, leftover[0], 'malformed step reference.')
+      return out
+    }
     const path = fill(step.path),
       body = step.body === undefined ? undefined : fill(step.body)
-    if (path === null || body === null) return 'reproducer_step_ref_unresolved'
+    // Credential headers are forwarded verbatim (never interpolated from response data).
+    const headers: Record<string, string> = {}
+    for (const [k, v] of Object.entries(step.headers ?? {}))
+      headers[k] = CREDENTIAL_HEADERS.has(k.toLowerCase()) ? v : fill(v)
+    if (state.failure) return state.failure
     const principal = step.principalId.trim()
     const persona =
       principal && principal !== ANON_PRINCIPAL && deps.personas.has(principal) ? principal : null
-    const headers = { ...(step.headers ?? {}) }
     try {
       const res = await deps.transport({
         origin: step.origin,
@@ -296,9 +414,14 @@ async function recordReproducer(
         ...(!persona && !hasCredHdr ? { wireCredentialProvenance: ANON_WIRE_PROVENANCE } : {}),
       })
       ids.push(res.exchangeId)
-      bodies.push(res.bodyText ?? null)
+      executed.push({ status: res.status, headers: res.headers ?? {}, bodyText: res.bodyText ?? null })
     } catch {
-      return 'transport_error'
+      return {
+        ok: false,
+        failureCode: 'transport_error',
+        detail: `step ${stepIndex}: transport failed before a response was recorded`,
+        nextHint: nextHintFor('transport_error'),
+      }
     }
   }
   return ids
@@ -345,13 +468,12 @@ async function resolveTrace(
   if (mode === 'A') return { mode: 'A', ids: args.exchangeIds! }
   if (mode === 'D') return { mode: 'D', ids: [], script: args.script!.trim() }
   const recorded = await recordReproducer(args.reproducer ?? [], deps)
-  return typeof recorded === 'string'
-    ? reject(
-        recorded,
-        'Fix the reproducer: every {{stepN.field}} must name a JSON field of an earlier step response.',
-        'C',
-      )
-    : { mode: 'C', ids: recorded }
+  return Array.isArray(recorded)
+    ? { mode: 'C', ids: recorded }
+    : {
+        ...reject(recorded.failureCode, recorded.nextHint, 'C'),
+        reason: rejectionReason(recorded.failureCode, recorded.detail),
+      }
 }
 
 /** Low-privilege authenticated personas (lowest first) an anonymous authority-twin write may be re-issued under. */
