@@ -408,15 +408,17 @@ function evaluateLiveTenancyCanary(
   const scoped = input.scopedMintLedger ? new Set(input.scopedMintLedger.map(m => m.canary)) : null
   const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.scopedMintLedger ?? input.hostMintLedger ?? [], input.ownerExchangeId)
   const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
-  const victimSeeds = hostMintLedger.filter(m => m.purpose === 'victim_seed' && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant)), hasVictimSeed = victimSeeds.length > 0
-  const probeIsRead = isSemanticReadProbe({ decoded: probeDec.req, method: probe.method, victimSeedCanaries: victimSeeds.map(m => m.canary), // POST-transported reads (Server Action / tRPC / GraphQL query) are never verb-forced into write
-    attackerMutationCanaries: hostMintLedger.filter(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant)).map(m => m.canary), has: (t, sc) => exchangeTextHas(probe, t, sc) })
-  const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeIsRead && probe.method !== 'DELETE')) ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) }) : null
-  const useSecFk = Boolean(secFkPlan && (input.mode === 'secondary_fk_write' || secFkPlan.complete || !hasVictimSeed))
+  const actor = norm(probe.actorTenant), isVictim = (t: string | null | undefined) => isNamedTenant(t) && norm(t) !== actor
+  const victimSeeds = hostMintLedger.filter(m => m.purpose === 'victim_seed' && isVictim(m.ownerTenant))
+  const attackerMuts = hostMintLedger.filter(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === actor)
+  const probeIsRead = isSemanticReadProbe({ decoded: probeDec.req, method: probe.method, victimSeedCanaries: victimSeeds.map(m => m.canary),
+    attackerMutationCanaries: attackerMuts.map(m => m.canary), has: (t, sc) => exchangeTextHas(probe, t, sc) }) // POST read: no verb-force
+  const secFkPlan = (input.mode === 'secondary_fk_write' || (!input.mode && !probeIsRead && probe.method !== 'DELETE'))
+    ? resolveSecondaryFkWritePlan({ allExchanges, probe, hostMintLedger, ...(explicitOwner ? { explicitOwner } : {}) }) : null
+  const useSecFk = Boolean(secFkPlan && (input.mode === 'secondary_fk_write' || secFkPlan.complete || victimSeeds.length === 0))
   const mode = useSecFk ? 'secondary_fk_write' : fallbackTenancyMode(input.mode, probeIsRead, probe.method)
-  const victimMints = hostMintLedger.filter(m =>
-    (m.purpose === 'victim_seed' || ((mode === 'read' || mode === 'secondary_fk_write') && m.purpose === 'victim_baseline_id'))
-    && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== norm(probe.actorTenant))
+  const victimMints = hostMintLedger.filter(m => isVictim(m.ownerTenant)
+    && (m.purpose === 'victim_seed' || ((mode === 'read' || mode === 'secondary_fk_write') && m.purpose === 'victim_baseline_id')))
   if (victimMints.length === 0) {
     return { confirmed: false, oracleId: 'tenancy_canary', rejectedBy: 'missing_victim_seed_canary',
       reason: `no host-minted victim_seed canary exists for a tenant other than probe actor tenant "${probe.actorTenant ?? 'unknown'}"`,
@@ -464,9 +466,7 @@ function evaluateLiveTenancyCanary(
   const { beforeRead, afterRead } = pickTenancyReadbackPair({ mode, allExchanges, probe, anchor, secFk: useSecFk ? secFkPlan : null,
     canary: selectedMint?.canary ?? '', isRead: ex => decodeEx(ex).req.isReadOperation, echoes: (ex, c) => exchangeTextHas(ex, c, 'res') })
   const mutationMint = useSecFk && secFkPlan ? { canary: secFkPlan.mutationCanary } : mode === 'write'
-    ? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant) && exchangeTextHas(probe, m.canary, 'req'))
-      ?? hostMintLedger.find(m => m.purpose === 'attacker_mutation' && norm(m.ownerTenant) === norm(probe.actorTenant))
-    : undefined
+    ? attackerMuts.find(m => exchangeTextHas(probe, m.canary, 'req')) ?? attackerMuts[0] : undefined
   const shouldRebindMint = Boolean(selectedMint && anchor && (!selectedMint.mintedInExchangeId || (selectedMint.purpose === 'victim_baseline_id' && selectedMint.mintedInExchangeId !== anchor.exchangeId)))
   const boundSelected = shouldRebindMint && selectedMint && anchor
     ? { ...selectedMint, mintedInExchangeId: anchor.exchangeId, mintedSeq: anchor.seq } : selectedMint
