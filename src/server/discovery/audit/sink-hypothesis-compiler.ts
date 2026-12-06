@@ -107,7 +107,7 @@ const KIND_META: Readonly<Record<SinkHypothesisKind, readonly [SinkFamily, strin
   secondary_fk_binding: ['orm_tenant_scope', 'tenancy-secondary-fk'],
   weak_or_missing_role_guard: ['role_guard_tier', 'intra-tenant-rbac'],
   unchecked_tenant_header: ['tenant_header', 'tenancy-canary'],
-  outbound_ssrf_sink: ['outbound_ssrf', 'oob-custody'],
+  outbound_ssrf_sink: ['outbound_ssrf', 'ssrf'],
   step_up_factor_omission: ['step_up_factor', 'protocol-state'],
   unverified_identity_merge: ['identity_merge', 'identity-binding'],
   missing_authentication: ['authentication', 'missing_authentication'],
