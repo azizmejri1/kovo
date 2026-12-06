@@ -397,7 +397,9 @@
       "matchedExports": [
         "evaluateComputeExprOracle"
       ],
-      "reachableFrom": []
+      "reachableFrom": [
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
+      ]
     },
     {
       "file": "src/server/kernel/oracles/conservation.ts",
