@@ -244,6 +244,47 @@ export function resolveV9GlobalTurnBudgetWith(
   }
 }
 
+/** Swarm-start turn window input: the configured run budget plus the hard deadline and the swarm start instant. */
+export type SwarmTurnWindowInput = {
+  /** Configured run wall-clock budget (`effectiveV9DurationMs`); absent on harness-built drivers. */
+  readonly maxDurationMs?: number
+  /** Hard run deadline (epoch ms): still stops every turn; it only stops governing the turn COUNT ceiling. */
+  readonly deadlineMs: number
+  /** Swarm start (epoch ms): the instant the turn driver is built, after every pre-swarm stage. */
+  readonly nowMs: number
+}
+
+export interface ResolvedSwarmTurnWindow {
+  /** Window the global turn ceiling scales with (`resolveV9GlobalTurnBudgetWith` `maxDurationMs`). */
+  readonly windowMs: number
+  readonly source: 'run_duration' | 'remaining' | 'default_window'
+  /** Wall clock left on the hard deadline at swarm start. */
+  readonly remainingMs: number
+  /** Pre-swarm stages consumed enough wall clock that the remaining time alone would have shrunk the window. */
+  readonly preSwarmShrinkAbsorbed: boolean
+}
+
+/**
+ * Explicit swarm-start turn window: the configured run duration when known, else the larger of the remaining wall
+ * clock and the default v9 window. Pre-swarm overruns therefore never crush the LLM turn ceiling to its floor, while
+ * the hard deadline keeps bounding the run (every turn still checks it before it is served).
+ */
+export function resolveSwarmTurnWindowWith(
+  tables: WorkloadBudgetTables,
+  input: SwarmTurnWindowInput,
+): ResolvedSwarmTurnWindow {
+  const defaultMs = tables.V9_GLOBAL_TURN_BUDGET_DEFAULTS.defaultDurationMs
+  const remainingMs = finiteNonNegative(input.deadlineMs - input.nowMs)
+  const configuredMs = finiteNonNegative(input.maxDurationMs)
+  const [windowMs, source]: [number, ResolvedSwarmTurnWindow['source']] =
+    configuredMs > 0
+      ? [configuredMs, 'run_duration']
+      : remainingMs >= defaultMs
+        ? [remainingMs, 'remaining']
+        : [defaultMs, 'default_window']
+  return { windowMs, source, remainingMs, preSwarmShrinkAbsorbed: remainingMs < windowMs }
+}
+
 export type VerifyScriptCapSource = 'explicit' | 'env' | 'budget_scaled' | 'default'
 
 export interface ResolvedVerifyScriptSubmissionCap {

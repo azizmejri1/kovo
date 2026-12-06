@@ -60,6 +60,7 @@ import {
   type SwarmWorkerSummary,
   type SwarmWorkerTurnDriver,
 } from './swarm-worker.ts'
+import type { GuardPersona } from './swarm-unverified-guard.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -102,6 +103,8 @@ export interface SwarmCoordinatorOptions {
   readonly contextBudget?: SwarmContextBudget
   /** Optional shared environment header (allowed origins, personas, world state) in the KV prefix. */
   readonly environmentContext?: string
+  /** Structured persona roles (run principals) for every worker's verify-before-complete guard. */
+  readonly personas?: readonly GuardPersona[]
   readonly signal?: AbortSignal
   /** B3: a worker unwinding on a run stop (budget / abort / deadline) halts the whole pool. */
   readonly isRunStop?: (err: unknown) => boolean
@@ -224,6 +227,7 @@ export class SwarmCoordinator {
       knowledge: opts.knowledge,
       routeCatalog: renderRouteCatalog(opts.routes),
       ...(opts.environmentContext ? { environmentContext: opts.environmentContext } : {}),
+      ...(opts.personas ? { personas: opts.personas } : {}),
       onSeamEvent: (kind, detail) => this.event(kind, { ...detail }),
       onToolResult: (tool, result) => this.recordToolResult(tool, result),
       spawnWorker: req => this.spawnWorker(req),

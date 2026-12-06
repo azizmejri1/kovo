@@ -51,6 +51,7 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
+import { guardPersonasFromPrincipals } from './swarm-unverified-guard.ts'
 import {
   defaultSwarmContextBudget,
   turnUsageOf,
@@ -433,6 +434,7 @@ class SwarmEngineSession implements Option7ToolContext {
         // No per-worker turn cliff: complete() / stall / the global budget govern (explicit overrides only).
         ...(this.deps.maxTurnsPerBranch !== undefined ? { maxTurnsPerWorker: this.deps.maxTurnsPerBranch } : {}),
         environmentContext: envContext,
+        personas: guardPersonasFromPrincipals(this.deps.principals),
         contextBudget: this.contextBudget,
         ...(this.deps.signal ? { signal: this.deps.signal } : {}),
         onEvent: (kind, detail) =>

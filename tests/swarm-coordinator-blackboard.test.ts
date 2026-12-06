@@ -14,6 +14,7 @@ import {
   type Option7TurnRecord,
 } from '../src/server/engine/live-transcript-writer.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { SWARM_MAX_OPS_PER_PROTOCOL_UNIT } from '../src/server/run-safety-budgets.ts'
 import {
   buildAppKnowledgeIndex,
   queryAppKnowledgeIndex,
@@ -143,7 +144,7 @@ describe('SwarmBlackboard', () => {
   })
 
   it('derives modules structurally and interleaves work units across origins', () => {
-    assert.equal(routeModuleOf('/api/v1/orders/{id}/items'), 'api/v1/orders')
+    assert.equal(routeModuleOf('/api/v1/orders/{id}/items'), 'api/v1/orders/items')
     assert.equal(routeModuleOf('/orders/:id'), 'orders')
     assert.equal(routeModuleOf('/'), '/')
     const units = planSwarmWorkUnits(
@@ -160,12 +161,12 @@ describe('SwarmBlackboard', () => {
     assert.equal(routeModuleOf('/graphql#gql:mutation:createOnePerson'), 'graphql/mutations')
     assert.equal(routeModuleOf('/metadata#gql:query:objects'), 'metadata/queries')
     assert.equal(routeModuleOf('/api/graphql?x=1#gql:subscription:s'), 'api/graphql/subscriptions')
-    assert.equal(routeModuleOf('/dashboard/settings#next-action:abc'), 'dashboard/actions')
+    assert.equal(routeModuleOf('/dashboard/settings#next-action:abc'), 'dashboard/settings/actions')
     assert.equal(routeModuleOf('/api/trpc/document.delete'), 'api/trpc/document')
     assert.equal(routeModuleOf('/api/trpc#trpc:document.get'), 'api/trpc/document')
     assert.equal(routeModuleOf('trpc:team.invite'), 'trpc/team')
     assert.equal(routeModuleOf('graphql:Mutation.updateUser'), 'mutations')
-    assert.equal(routeModuleOf('POST /api/members/{id}/promote'), 'api/members')
+    assert.equal(routeModuleOf('POST /api/members/{id}/promote'), 'api/members/promote')
     assert.equal(routeModuleOf('https://a.test/orders/{id}'), 'orders')
     const routes: GridRoute[] = []
     for (let i = 0; i < 300; i += 1) {
@@ -177,13 +178,13 @@ describe('SwarmBlackboard', () => {
       routes.push(route(A, 'POST', `/metadata#gql:query:mq${i}`))
     }
     const units = planSwarmWorkUnits([A], routes)
-    assert.ok(units.length <= 8, `expected <= 8 units, got ${units.length}`)
-    assert.deepEqual(units.map(u => u.module).sort(), [
-      'graphql/mutations',
-      'graphql/queries',
-      'metadata/mutations',
-      'metadata/queries',
-    ])
+    // Oversized families split into bounded op chunks (never one unit per op, never one monolith per family).
+    const chunks = (n: number) => Math.ceil(n / SWARM_MAX_OPS_PER_PROTOCOL_UNIT)
+    assert.equal(units.length, 2 * chunks(300) + 2 * chunks(150))
+    assert.deepEqual(
+      [...new Set(units.map(u => u.module.split('/').slice(0, 2).join('/')))].sort(),
+      ['graphql/mutations', 'graphql/queries', 'metadata/mutations', 'metadata/queries'],
+    )
   })
 
   it('ranks policy-lead and mutation modules ahead of plain GET surface, keeping first-wave origin coverage', () => {
@@ -206,7 +207,7 @@ describe('SwarmBlackboard', () => {
         `${B}|b-static`,
         `${A}|graphql/mutations`,
         `${A}|orders`,
-        `${A}|static`,
+        `${A}|static/a`,
         `${A}|reports`,
         `${A}|graphql/queries`,
       ],
@@ -231,7 +232,7 @@ describe('SwarmBlackboard', () => {
         .map(e => route(A, e.method!, e.pathTemplate!)),
       swarmModuleSignals(index),
     )
-    assert.equal(units.at(-1)?.module, 'static')
+    assert.equal(units.at(-1)?.module, 'static/a')
     const focus = renderModuleFocusLeads(index, { origin: A, module: 'graphql/mutations' })
     assert.match(focus, /GraphQL mutation deleteOrg/)
     assert.doesNotMatch(focus, /tRPC/)
@@ -239,7 +240,7 @@ describe('SwarmBlackboard', () => {
       renderModuleFocusLeads(index, { origin: A, module: 'api/trpc/team' }),
       /tRPC mutation team\.delete/,
     )
-    assert.equal(renderModuleFocusLeads(index, { origin: A, module: 'static' }), '')
+    assert.equal(renderModuleFocusLeads(index, { origin: A, module: 'static/a' }), '')
   })
 
   it('never schedules repo-wide wb-audit units; hyp/* units follow the first origin-coverage wave', () => {
@@ -464,7 +465,8 @@ describe('SwarmCoordinator', () => {
     assert.equal(result.siblingSweepsSpawned, 2)
     assert.equal(result.workers.filter(w => w.role === 'sibling_sweep').length, 2)
     const orders = siblingPrompts.find(p => p.includes('confirmed on GET /orders/{id}')) ?? ''
-    assert.match(orders, /PATCH \/orders\/\{id\}; GET \/orders\/\{id\}\/items/)
+    // Post-param sharding: `/orders/{id}/items` is its own child-resource unit, not an `orders` sibling.
+    assert.match(orders, /Siblings: PATCH \/orders\/\{id\}/)
     assert.ok(siblingPrompts.some(p => p.includes('DELETE /files/{id}')))
   })
 
