@@ -15,6 +15,7 @@ import {
   type LeadRejectionTap,
 } from '../verify/leads/rejection-tap.ts'
 import { isNonAuthzOracle } from '../verify/compiler/non-authz-trace-verify.ts'
+import { splitOperationSuffix } from '../protocol/operation-key.ts'
 import type { LiveRunSession } from './live-bootstrap.ts'
 import { V9_SWEEP_COVERAGE_CATEGORY, type V9CoverageLedger } from './live-seam-helpers.ts'
 import { isAuthzVerifyFindingOracle } from './tools/verify-finding.ts'
@@ -102,7 +103,10 @@ export function tapAdjudicatedRejection(
     family: r.family,
     oracle: r.oracle,
     reasonCode: codes.find(isClassifiedRejectCode) ?? codes[0] ?? null,
-    ...(op ? { method: op[1]!, path: op[2]! } : {}),
+    // BH16-04: the multiplexed `#<opId>` suffix stays part of the lead identity (wire path matching drops it).
+    ...(op
+      ? { method: op[1]!, path: op[2]!, opId: splitOperationSuffix(r.operationKey).opId }
+      : {}),
     exchangeIds: r.exchangeIds,
   })
 }

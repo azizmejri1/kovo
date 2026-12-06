@@ -92,15 +92,17 @@ const coveredByConfirmed = (escrow: object, lead: VerificationLead): boolean =>
         leadOperationCovers(lead.operationKey, c.op)),
   )
 
-/** FindingSink confirm hook: an operation confirmed in the run suppresses every lead on it (`C19-E7`). */
+/** FindingSink confirm hook: an operation confirmed in the run suppresses every lead on it (`C19-E7`, opId-aware). */
 export function observeLeadConfirmed(
   escrow: Pick<ReviewLeadEscrow, 'observeConfirmed'>,
   trace: Pick<LiveRunGraph['trace'], 'count'>,
   origin: string,
   method: string,
   path: string,
+  opId?: string,
 ): void {
-  const confirmed = { origin: leadOrigin(origin), op: leadOperationKey(method, path) }
+  // BH16-04: a multiplexed opId is part of the identity, so `POST /graphql#gql:A` never suppresses `#gql:B`.
+  const confirmed = { origin: leadOrigin(origin), op: leadOperationKey(method, path, opId) }
   escrow.observeConfirmed(confirmed.origin, confirmed.op)
   const list = confirmedOps.get(escrow) ?? []
   list.push(confirmed)

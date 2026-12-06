@@ -235,8 +235,8 @@ export function openRunSession(
     secrets,
     coverage,
     metrics,
-    onConfirmedOperation: (origin, method, path) =>
-      observeLeadConfirmed(reviewLeadEscrow, trace, origin, method, path),
+    onConfirmedOperation: (origin, method, path, opId) =>
+      observeLeadConfirmed(reviewLeadEscrow, trace, origin, method, path, opId),
   })
   const repoDir = resolveV9RepoDir(storage, run.projectId)
   const runtimeServerActions = loadRuntimeServerActionsFromStorage(storage, run.id)

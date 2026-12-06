@@ -9,9 +9,10 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { and, asc, eq, isNull, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { FindingCodec } from '../../core/dedup/finding-codec.ts'
 import { normalizeOrigin } from '../../core/dedup/finding-fingerprint.ts'
+import { canonicalizeLeadOperationKey } from '../../core/url/lead-operation-key.ts'
 import { verificationLeads } from '../schema.ts'
 import { InvariantError } from '../store-session.ts'
 import type { StoreDb } from '../store-session-types.ts'
@@ -213,7 +214,12 @@ export class VerificationLeadsRepository {
     return FindingCodec.countLiveLeadsByRunIds(this.source.client, [runId]).get(runId) ?? 0
   }
 
-  /** Mark every not-yet-superseded lead on `(runId, origin, operationKey)` superseded by `findingId`; returns the count. */
+  /**
+   * Mark every not-yet-superseded lead on `(runId, origin, operationKey)` superseded by `findingId`; returns the count.
+   * BH16-04: matches the key as given AND its canonical lead form (`{orgId}` / `:orgId` -> `:id`, protocol `#<opId>`
+   * kept), so a minted finding key supersedes leads saved by the rejection tap. A multiplexed key never matches an
+   * opId-less or different-opId row on the same transport.
+   */
   supersedeVerificationLeadByOperation(
     runId: string,
     origin: string,
@@ -234,7 +240,9 @@ export class VerificationLeadsRepository {
         and(
           eq(t.runId, runId),
           eq(t.origin, normalizeOrigin(origin)),
-          eq(t.operationKey, operationKey),
+          inArray(t.operationKey, [
+            ...new Set([operationKey, canonicalizeLeadOperationKey(operationKey)]),
+          ]),
           isNull(t.supersededByFindingId),
         ),
       )

@@ -10,7 +10,11 @@
  */
 import { createHash } from 'node:crypto'
 import type { LeadHostExchange, LeadStaticGuardAsymmetry } from '../../../lead.ts'
-import { normalizePathTemplate } from '../../core/url/path-shape.ts'
+import {
+  canonicalLeadOperationKey,
+  leadOperationKeyCovers,
+} from '../../core/url/lead-operation-key.ts'
+import { splitOperationSuffix } from '../../protocol/operation-key.ts'
 import type { IntraTenantRolePremise } from '../../kernel/oracles/intra-tenant-rbac.ts'
 import { resolveReviewLeadRunBudget } from '../../run-safety-budgets.ts'
 import type { RecordedRequestExchange } from '../compiler/trace-proof-compiler-types.ts'
@@ -31,6 +35,8 @@ export interface LeadRejectionObservation {
   readonly origin?: string | null
   readonly method?: string | null
   readonly path?: string | null
+  /** Multiplexed protocol opId (`gql:…`, `trpc:…`, ...) of the rejected operation; else a `#<opId>` suffix on `path`. */
+  readonly opId?: string | null
   readonly probeExchangeId?: string | null
   readonly exchangeIds?: readonly string[]
 }
@@ -77,20 +83,16 @@ export interface LeadRejectionTapDeps {
 
 const OP_HINT_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*)$/i
 const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
-const TEMPLATE_SEGMENT_RE = /^(?::[^/]+|\{[^/}]+\})$/
 const is2xx = (s: number): boolean => s >= 200 && s <= 299
 const lower = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase()
 
 /**
- * Lead operation identity `METHOD /template` shared by the tap, the finding sink's confirm observation, and flush:
- * concrete ids and `{x}` / `:x` route params all fold into `:id`, so every producer of the same operation agrees.
+ * Lead operation identity shared by the tap, the finding sink's confirm observation / supersede, and flush (BH16-04:
+ * one canonical key, `canonicalLeadOperationKey`): concrete ids and `{x}` / `:x` route params fold into `:id`, and a
+ * multiplexed protocol opId (explicit, or a `#<opId>` path suffix) stays part of the identity.
  */
-export function leadOperationKey(method: string, rawPath: string): string {
-  const shaped = normalizePathTemplate(rawPath)
-    .split('/')
-    .map(seg => (TEMPLATE_SEGMENT_RE.test(seg) ? ':id' : seg))
-    .join('/')
-  return `${method.trim().toUpperCase()} ${shaped || '/'}`
+export function leadOperationKey(method: string, rawPath: string, opId?: string | null): string {
+  return canonicalLeadOperationKey(method, rawPath, opId)
 }
 const pathOf = (pathAndQuery: string): string => pathAndQuery.split(/[?#]/, 1)[0] || '/'
 /** Lead origin identity (trailing slashes dropped, lower-cased). */
@@ -201,14 +203,7 @@ const hintOpKey = (hint: string | undefined): string | null => {
  * (`POST /orgs/org-a/keys`): same method, same segment count, every non-`:id` segment equal.
  */
 export function leadOperationCovers(templateOp: string | null, concreteOp: string): boolean {
-  if (!templateOp) return false
-  if (templateOp === concreteOp) return true
-  const [tm, tp = ''] = templateOp.split(' ', 2)
-  const [cm, cp = ''] = concreteOp.split(' ', 2)
-  if (tm !== cm) return false
-  const ts = tp.split('/'),
-    cs = cp.split('/')
-  return ts.length === cs.length && ts.every((seg, i) => seg === ':id' || seg === cs[i])
+  return leadOperationKeyCovers(templateOp, concreteOp)
 }
 
 /** Run-scoped tap; `escrow: null` yields an inert tap (no work at all). */
@@ -240,14 +235,14 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
     return null
   }
 
-  const staticGuardsFor = (op: string): LeadStaticGuardAsymmetry[] =>
+  const staticGuardsFor = (op: string, labelOp: string = op): LeadStaticGuardAsymmetry[] =>
     (deps.policyLeads ?? []).flatMap(l =>
       leadOperationCovers(hintOpKey(l.routeHint ?? l.operationHint), op) &&
       l.requiredRoles.length > 0
         ? [
             {
               source: 'missing_role_guard' as const,
-              operationKey: op,
+              operationKey: labelOp,
               requiredRoles: [...l.requiredRoles],
             },
           ]
@@ -278,21 +273,28 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
     const method = probeRec?.method ?? probeFact?.method ?? o.method
     const path = probeRec?.pathAndQuery ?? probeFact?.path ?? o.path
     if (!origin || !method || !path) return null
-    const operationKey = leadOperationKey(method, path)
+    // The host-recorded wire path never carries the multiplexed opId: the lead identity binds it from the observation
+    // (BH16-04); exchange kinds and static guard / role-effect matching stay on the wire operation.
+    const wireOp = leadOperationKey(method, path)
+    const operationKey = leadOperationKey(method, path, o.opId || splitOperationSuffix(o.path).opId)
     const base = leadOrigin(origin)
     const relevant = recorded
       .map((e, i) => [e, i] as const)
       .filter(([e]) => leadOrigin(e.origin) === base)
       .slice(-maxObserved)
+    // Wire exchanges of the probe's operation carry its opId-bound identity too, so admission's same-operation
+    // matching is unchanged (a bijection on keys) while the persisted identity keeps the opId.
+    const bindOp = (e: LeadHostExchange): LeadHostExchange =>
+      e.operationKey === wireOp && wireOp !== operationKey ? { ...e, operationKey } : e
     const exchanges = relevant.map(([e, i]) =>
-      toHostExchange(e, i, probeId ?? '', operationKey, personas),
+      bindOp(toHostExchange(e, i, probeId ?? '', wireOp, personas)),
     )
     if (snapshot && probeId) {
       const seen = new Set(exchanges.map(e => e.exchangeId))
       for (const e of kisExchanges(snapshot, probeId))
-        if (!seen.has(e.exchangeId)) exchanges.push(e)
+        if (!seen.has(e.exchangeId)) exchanges.push(bindOp(e))
     }
-    const hostEffect = hostEffectFor(operationKey) ?? readbackRoleEffect(snapshot)
+    const hostEffect = hostEffectFor(wireOp) ?? readbackRoleEffect(snapshot)
     return {
       origin: base,
       operationKey,
@@ -302,7 +304,7 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
       probeExchangeId: probeId,
       exchanges,
       kernelSnapshot: snapshot,
-      staticGuards: staticGuardsFor(operationKey),
+      staticGuards: staticGuardsFor(wireOp, operationKey),
       ...(hostEffect ? { hostEffect } : {}),
     }
   }
