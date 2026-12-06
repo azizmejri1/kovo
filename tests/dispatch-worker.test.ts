@@ -671,7 +671,7 @@ describe('dispatch-worker: quiet output (log file + compact summary)', () => {
     const { res, worktree, stdout, stderr } = await dispatch({}, { frames, exitCode: 0 }, 0, { KOVO_DISPATCH_LOG_DIR: dir })
     assert.equal(res.exitCode, 0)
     const lines = stdout.trimEnd().split('\n')
-    assert.match(lines[0], /^\[dispatch-worker\] DONE status=clean exit=0 mode=implement model=claude-opus-5-5 branch=\S+ head=\S+ dur=\d+s mem_peak=(?:\d+|-) mem_cap=\S+ log=\S+$/)
+    assert.match(lines[0], /^\[dispatch-worker\] DONE status=clean exit=0 mode=implement model=claude-opus-5-5 branch=\S+ head=\S+ dur=\d+s subagents=0 mem_peak=(?:\d+|-) mem_cap=\S+ log=\S+$/)
     assert.ok(lines.length <= mod.SUMMARY_MAX_LINES)
     assert.ok(stdout.includes('Implemented X; tests green.'), 'final result text is echoed')
     assert.ok(!stdout.includes('"type":'), 'no raw frames on stdout')
