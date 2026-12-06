@@ -3,8 +3,10 @@
  *
  * Some non-AuthZ script classes have no single-hop receipt rule: `sqli_boolean`, `blind_time_sqli` and
  * `blind_time_cmdi` resolve to rule `none` in the R3-05 oracle registry; `compute_expr` classes (`ssti` / `cmdi` /
- * `code_eval`) confirm only from host-minted `hostExpressionChallenge` stamps. For these classes the generic transcript
- * adjudicator used to build a single-hop receipt that the kernel always rejected with "No confirmation rule ...".
+ * `code_eval`) confirm only from host-minted `hostExpressionChallenge` stamps, and `sqli_error` / `nosqli` (whose
+ * single-hop error-signature rule is not differential proof) only from `hostBooleanPair` custody. For these classes
+ * the generic transcript adjudicator used to build a single-hop receipt that the kernel rejected ("No confirmation
+ * rule ...") or, for `sqli_error`, confirmed from one benign error token.
  * They do have a pure kernel custody family (`query_differential`, `timing_dose`), and that family is fed only by
  * host-minted stamps (`hostBooleanPair`, `hostTimingChallenge`). This module routes such transcripts through the
  * same host custody builders the direct `verify_finding({ oracle, exchangeIds })` path uses (BH14-02):
@@ -16,7 +18,9 @@
  */
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
-import { resolveReceiptRule } from '../../oracle-spec.ts'
+import { canonicalVulnClassForImpact, resolveReceiptRule } from '../../oracle-spec.ts'
+import type { ReceiptVerification } from '../../proof-receipt.ts'
+import { lookupVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { NonAuthzLeafDepthExceededError } from '../compiler/non-authz-choreo-primitives.ts'
 import { NonAuthzHostCustodyMissingError } from '../compiler/non-authz-host-custody.ts'
@@ -25,6 +29,7 @@ import {
   buildNonAuthzCustodyFromFactLog,
   isNonAuthzOracle,
   NON_AUTHZ_ORACLE_FAMILY,
+  NON_AUTHZ_ORACLE_IDS,
   nonAuthzScriptUsageHint,
   type NonAuthzOracleId,
 } from '../compiler/non-authz-trace-verify.ts'
@@ -39,28 +44,81 @@ const HOST_STAMPED_FAMILIES: ReadonlySet<string> = new Set([
   'compute_expr',
 ])
 
+const normalizeClassLabel = (vulnClass: unknown): string =>
+  typeof vulnClass === 'string'
+    ? vulnClass.trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
+    : ''
+
 /**
- * Exact (normalized) script `vulnClass` that is a non-AuthZ oracle id with a host-stamped custody family and no
- * single-hop receipt rule. `null` keeps the generic receipt / transcript path, which still applies to classes that
- * have a rule (`sqli_error`, `nosqli`) and to every AuthZ class.
+ * Exact (normalized) script `vulnClass` that is a non-AuthZ oracle id with a host-stamped custody family. `null` keeps
+ * the generic receipt / transcript path (every AuthZ class and the remaining non-AuthZ families).
  *
- * `compute_expr` classes (`ssti` / `cmdi` / `code_eval` and aliases such as `template_injection`) always take the
- * custody route: their only confirming kernel input is the pair of host-minted `hostExpressionChallenge` stamps,
- * so a claim-less transcript is judged by that kernel (or fails closed with its typed gap), whatever single-hop
- * label rule the class also resolves to.
+ * `compute_expr` (`ssti` / `cmdi` / `code_eval` and aliases such as `template_injection`) and `query_differential`
+ * (`sqli_boolean` / `sqli_error` / `nosqli`) classes always take the custody route: their only confirming kernel input
+ * is host-minted stamps (`hostExpressionChallenge` / `hostBooleanPair`), so a claim-less transcript is judged by that
+ * kernel (or fails closed with its typed gap), whatever single-hop label rule the class also resolves to. A benign
+ * driver/package token in a single JSON error response is therefore never a `sqli_error` confirmation.
  */
 export function scriptNonAuthzCustodyOracleFor(
   vulnClass: string | null | undefined,
 ): NonAuthzOracleId | null {
-  const raw =
-    typeof vulnClass === 'string'
-      ? vulnClass.trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
-      : ''
+  const raw = normalizeClassLabel(vulnClass)
   const key = normalizeComputeExprAlias(raw) ?? raw
   if (!key || !isNonAuthzOracle(key) || !HOST_STAMPED_FAMILIES.has(NON_AUTHZ_ORACLE_FAMILY[key]!))
     return null
-  if (NON_AUTHZ_ORACLE_FAMILY[key] === 'compute_expr') return key
+  const family = NON_AUTHZ_ORACLE_FAMILY[key]
+  if (family === 'compute_expr' || family === 'query_differential') return key
   return resolveReceiptRule(key).rule === 'none' ? key : null
+}
+
+/** `query_differential` oracles sharing one vulnerability taxonomy entry (`sqli` -> sqli_boolean + sqli_error). */
+const queryDifferentialOraclesForTaxonomy = (taxonomyId: string | undefined): NonAuthzOracleId[] =>
+  taxonomyId
+    ? NON_AUTHZ_ORACLE_IDS.filter(
+        id =>
+          NON_AUTHZ_ORACLE_FAMILY[id] === 'query_differential' &&
+          lookupVulnTaxonomy(id)?.id === taxonomyId,
+      )
+    : []
+
+/**
+ * `query_differential` custody oracles a CONFIRMED single-hop script receipt must also clear, most specific first.
+ * Empty = the receipt is outside the family and keeps its single-hop verdict. The family is derived from host data:
+ * the receipt class taxonomy (`sqli_error`, `sqli`, `nosqli`) and the host-matched error fingerprint family of an
+ * `impact` verification. The worker hint (`sqli_error`, ...) only adds its oracle (tried first) when the receipt is
+ * the generic class of an impact rule whose canonical class is in the family (`injection`); a specific non-family
+ * receipt class (`ssti`, `xss_reflected`) is never re-routed.
+ */
+export function receiptQueryDifferentialOracles(
+  verification: Pick<ReceiptVerification, 'vulnClass' | 'evidence'>,
+  vulnClassHint?: string | null,
+): readonly NonAuthzOracleId[] {
+  const label = normalizeClassLabel(verification.vulnClass)
+  const fingerprint = verification.evidence?.fingerprint
+  const fingerprintFamily =
+    fingerprint && typeof fingerprint === 'object'
+      ? normalizeClassLabel((fingerprint as { readonly family?: unknown }).family)
+      : ''
+  const fromReceipt = [label, fingerprintFamily].flatMap(l =>
+    l ? queryDifferentialOraclesForTaxonomy(lookupVulnTaxonomy(l)?.id) : [],
+  )
+  const hint = normalizeClassLabel(vulnClassHint)
+  // Generic receipt: the label IS its impact rule's own class, and that rule's canonical class is in the family.
+  const rule = label ? resolveReceiptRule(label) : null
+  const genericLabel = rule?.impactClass ? canonicalVulnClassForImpact(rule.impactClass) : undefined
+  const canonical = rule?.spec?.canonicalVulnClass ?? ''
+  const genericReceipt =
+    genericLabel !== undefined &&
+    lookupVulnTaxonomy(label)?.id === lookupVulnTaxonomy(genericLabel)?.id &&
+    isNonAuthzOracle(canonical) &&
+    NON_AUTHZ_ORACLE_FAMILY[canonical] === 'query_differential'
+  const hinted =
+    isNonAuthzOracle(hint) &&
+    NON_AUTHZ_ORACLE_FAMILY[hint] === 'query_differential' &&
+    (fromReceipt.length > 0 || genericReceipt)
+      ? [hint]
+      : []
+  return [...new Set([...hinted, ...fromReceipt])]
 }
 
 /**
@@ -266,4 +324,44 @@ export function adjudicateScriptNonAuthzCustody(
       reasonCode: out.reasonCode,
     },
   }
+}
+
+/** Structural view of a script proof whose single-hop receipt the host may re-judge (`AgentScriptProofResult`). */
+export interface ReceiptCustodyProofView {
+  readonly receipt: {
+    readonly verification: Pick<ReceiptVerification, 'confirmed' | 'vulnClass' | 'evidence'>
+  } | null
+  readonly hostTranscript: HostSignedTranscript | null
+  readonly transcriptRecords?: readonly {
+    readonly exchangeId: string
+    readonly request?: { readonly origin?: string }
+  }[]
+}
+
+/**
+ * Re-judge a single-hop-CONFIRMED `query_differential` script receipt through the family's host custody kernel (the
+ * same `adjudicateScriptNonAuthzCustody` a claim-less transcript takes), so error-signature / receipt-only matching
+ * never confirms the family on its own. Each candidate oracle is an authoritative kernel: the first confirmation
+ * wins, otherwise the first (most specific) typed rejection is returned. `null` = the receipt is unconfirmed or
+ * outside the family. A missing host transcript is judged as an empty one (custody missing: fails closed).
+ */
+export function adjudicateReceiptQueryDifferentialCustody(
+  proof: ReceiptCustodyProofView,
+  runId: string,
+  vulnClassHint?: string | null,
+): TranscriptAdjudicationOutcome | null {
+  const verification = proof.receipt?.verification
+  if (verification?.confirmed !== true) return null
+  const origins = new Map<string, string>()
+  for (const r of proof.transcriptRecords ?? []) {
+    const origin = r.request?.origin?.trim()
+    if (origin) origins.set(r.exchangeId, origin)
+  }
+  let rejected: TranscriptAdjudicationOutcome | null = null
+  for (const oracle of receiptQueryDifferentialOracles(verification, vulnClassHint)) {
+    const out = adjudicateScriptNonAuthzCustody(oracle, proof.hostTranscript ?? {}, runId, origins)
+    if (out.confirmed) return out
+    rejected ??= out
+  }
+  return rejected
 }

@@ -435,6 +435,7 @@ export function buildV9LiveSeam(
                 ...(res.stderrPreview ? { stderrPreview: res.stderrPreview } : {}),
                 ...(res.usageHint ? { usageHint: res.usageHint } : {}),
                 ...(res.witnessFallback ? { witnessFallback: res.witnessFallback } : {}),
+                ...(res.adjudicatorPath ? { adjudicatorPath: res.adjudicatorPath } : {}),
               }
             },
           }

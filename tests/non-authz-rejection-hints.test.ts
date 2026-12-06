@@ -147,7 +147,8 @@ describe('generic transcript adjudication of claim-less scripts', () => {
       vulnClassHint: 'sqli_error',
     })
     assert.ok(adj)
-    assert.equal(adj.trigger, 'claims_missing')
+    // sqli_error is a query_differential class: judged by its host custody kernel, never single-hop error matching.
+    assert.equal(adj.trigger, 'non_authz_custody_class')
     assert.equal(adj.confirmed, false, 'error-only evidence never confirms (0 FP)')
     assert.notEqual(adj.receiptRow?.verification.confirmed, true)
     assertSqliErrorSteer(adj.recoveryHint ?? '', `adjudicated ${adj.rejectedBy}`)

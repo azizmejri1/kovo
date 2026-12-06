@@ -20,6 +20,8 @@ import {
 import { createHostFactLog } from '../src/server/verify/compiler/trace-to-kernel.ts'
 
 const SCRIPT = 'export default async function (ctx) { return true }'
+/** `query_differential` oracles confirm only from their host custody kernel (`query-differential-script-gate.ts`). */
+const CUSTODY = { adjudicatorPath: 'v8_family_kernel' } as const
 
 function nonAuthz(oracle: NonAuthzOracleId, res: NonAuthzScriptProofResult) {
   return verifyNonAuthzFinding({
@@ -58,6 +60,7 @@ describe('script proof label integrity: vulnClass comes from the host receipt', 
       confirmed: true,
       reason: 'host settled',
       vulnClass: 'oob',
+      ...CUSTODY,
     })
     assert.equal(out.verified, true)
     assert.equal(
@@ -73,6 +76,7 @@ describe('script proof label integrity: vulnClass comes from the host receipt', 
       confirmed: true,
       reason: 'host settled',
       vulnClass: 'sqli',
+      ...CUSTODY,
     })
     assert.equal(out.verified && out.vulnClass, 'sqli')
     const generic = await nonAuthz('blind_time_sqli', {
@@ -93,7 +97,11 @@ describe('script proof label integrity: vulnClass comes from the host receipt', 
   })
 
   test('non-AuthZ: a confirmed proof without a host class fails closed (never falls back to the oracle)', async () => {
-    const out = await nonAuthz('sqli_boolean', { confirmed: true, reason: 'host settled' })
+    const out = await nonAuthz('sqli_boolean', {
+      confirmed: true,
+      reason: 'host settled',
+      ...CUSTODY,
+    })
     assert.equal(out.verified, false)
     assert.equal(!out.verified && out.failureCode, 'receipt_vuln_class_missing')
     assert.equal(!out.verified && out.rejectedBy, 'kernel:sqli_boolean')

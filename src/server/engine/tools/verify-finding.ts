@@ -33,12 +33,14 @@ import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../pers
 import {
   hostScriptProofVulnClass,
   isNonAuthzOracle,
+  NON_AUTHZ_ORACLE_FAMILY,
   NON_AUTHZ_ORACLE_IDS,
   nonAuthzScriptUsageHint,
   unlabelledScriptProofRejection,
   verifyNonAuthzFinding,
   type NonAuthzScriptProofResult,
 } from '../../verify/compiler/non-authz-trace-verify.ts'
+import { requireQueryDifferentialCustody } from '../../verify/compiler/query-differential-script-gate.ts'
 import {
   HOST_CLAIM_ORACLES,
   isHostClaimOracle,
@@ -664,12 +666,21 @@ async function verifyScriptTrace(
   // race / tenancy) picks the oracle; `'script'` is the telemetry label only.
   const explicitHint = oracle ?? scriptProveVulnClass(script)
   const hint = explicitHint ?? 'script'
-  const res = await deps.runScriptProof({
+  const raw = await deps.runScriptProof({
     script,
     ...(explicitHint ? { vulnClass: explicitHint } : {}),
     ...(args.title ? { title: args.title } : {}),
     ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
   })
+  // A query_differential class (routing hint or host-confirmed class) confirms only from its host custody kernel.
+  const familyOf = (c: string | undefined): string | undefined => {
+    const key = c?.trim().toLowerCase() ?? ''
+    return isNonAuthzOracle(key) ? NON_AUTHZ_ORACLE_FAMILY[key] : undefined
+  }
+  const res = requireQueryDifferentialCustody(raw, [
+    familyOf(explicitHint),
+    familyOf(raw.vulnClass),
+  ])
   deps.emit?.({
     type: 'swarm.verify_finding.kernel_evaluations',
     oracleId: hint,

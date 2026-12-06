@@ -413,8 +413,9 @@ describe('compute_expr hints and class aliases never teach an AuthZ helper', () 
       ['Expression-Eval', 'code_eval'],
     ] as const)
       assert.equal(scriptNonAuthzCustodyOracleFor(cls), oracle, cls)
-    assert.equal(scriptNonAuthzCustodyOracleFor('sqli_boolean'), 'sqli_boolean')
-    for (const cls of ['sqli_error', 'nosqli', 'tenancy_canary', 'xss_reflected', '', null])
+    for (const cls of ['sqli_boolean', 'sqli_error', 'nosqli'] as const)
+      assert.equal(scriptNonAuthzCustodyOracleFor(cls), cls)
+    for (const cls of ['tenancy_canary', 'xss_reflected', '', null])
       assert.equal(scriptNonAuthzCustodyOracleFor(cls), null, String(cls))
     for (const cls of [
       'code_eval',

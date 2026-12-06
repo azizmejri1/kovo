@@ -590,15 +590,12 @@ describe('sqli_boolean transcript adjudication rule resolution (pure)', () => {
     }
   }
 
-  test('only rule-less host-stamped classes take the custody route; sqli_error / AuthZ keep their paths', () => {
+  test('host-stamped custody classes take the custody route; AuthZ keeps its path', () => {
     const { proof } = stampedProof()
-    assert.equal(scriptProofAdjudicationTrigger(proof, 'sqli_boolean'), 'non_authz_custody_class')
-    assert.equal(
-      scriptProofAdjudicationTrigger(proof, 'blind_time_sqli'),
-      'non_authz_custody_class',
-    )
-    for (const cls of ['sqli_error', 'nosqli', 'tenancy_canary'])
-      assert.equal(scriptProofAdjudicationTrigger(proof, cls), 'claims_missing', cls)
+    // query_differential classes (incl. sqli_error / nosqli) confirm only from host boolean pair custody.
+    for (const cls of ['sqli_boolean', 'sqli_error', 'nosqli', 'blind_time_sqli'])
+      assert.equal(scriptProofAdjudicationTrigger(proof, cls), 'non_authz_custody_class', cls)
+    assert.equal(scriptProofAdjudicationTrigger(proof, 'tenancy_canary'), 'claims_missing')
     // compute_expr classes confirm only from host expression stamps, so they always take the custody route.
     assert.equal(scriptProofAdjudicationTrigger(proof, 'ssti'), 'non_authz_custody_class')
     const receiptRejected = {

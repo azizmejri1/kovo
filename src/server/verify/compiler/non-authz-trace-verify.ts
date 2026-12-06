@@ -69,6 +69,7 @@ import {
   queryDifferentialCustodyHint,
   type QueryDifferentialOracle,
 } from './query-differential-host-custody.ts'
+import { requireQueryDifferentialCustody } from './query-differential-script-gate.ts'
 import {
   decodeResponseJson,
   extractProtocolInputScope,
@@ -141,6 +142,8 @@ export interface NonAuthzScriptProofResult {
   readonly stderrPreview?: string
   readonly usageHint?: string
   readonly exchangeIds?: readonly string[]
+  /** Host adjudicator path that settled a confirmation (`query_differential` requires its custody kernel). */
+  readonly adjudicatorPath?: string
 }
 
 export type NonAuthzScriptProofRunner = (args: {
@@ -640,12 +643,15 @@ export async function verifyNonAuthzFinding(
         round: null,
       }
     }
-    const res = await input.runScriptProof({
-      script: input.script,
-      vulnClass: input.oracle,
-      ...(input.title ? { title: input.title } : {}),
-      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-    })
+    const res = requireQueryDifferentialCustody(
+      await input.runScriptProof({
+        script: input.script,
+        vulnClass: input.oracle,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      }),
+      [NON_AUTHZ_ORACLE_FAMILY[input.oracle]],
+    )
     input.emitKernelEval?.({
       type: 'swarm.verify_finding.kernel_evaluations',
       oracleId: input.oracle,
