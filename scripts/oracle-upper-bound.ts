@@ -10,7 +10,7 @@
  *
  *   npx tsx scripts/oracle-upper-bound.ts --mode loopback [--pilot] [--case <id>] [--out <json>]
  *   npx tsx scripts/oracle-upper-bound.ts --farm-dir ~/warm-farm [--pilot] [--app <app>] [--case <id>] [--out <json>]
- *     [--verifier stub|docker]
+ *     [--verifier stub|docker] [--suite authz|non-authz|all]
  *     [--no-whitebox]  (default: attach `<farmDir>/repos/<app>[-clean]` white-box when present)
  *   npx tsx scripts/oracle-upper-bound.ts --target-url <origin> --personas <personas.json> --case <id>
  *
@@ -31,6 +31,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { NONAUTHZ_UPPER_BOUND_CASES } from './lib/upper-bound-nonauthz-cases.ts'
 import type {
   SynthExecutionResult,
   SynthPersonaSnapshot,
@@ -46,9 +47,55 @@ import {
   type UpperBoundCaseSpec,
   type UpperBoundRoles,
   type UpperBoundRuntime,
+  type UpperBoundTargetKind,
 } from './lib/upper-bound-cases.ts'
 
 export const UPPER_BOUND_SCORECARD_FORMAT = 'kovo-upper-bound-scorecard-v1'
+
+/**
+ * Upper-bound catalog suite. `authz` is the historical default (unchanged for every existing caller); `non-authz`
+ * selects only `scripts/lib/upper-bound-nonauthz-cases.ts`; `all` runs both.
+ */
+export type UpperBoundSuite = 'authz' | 'non-authz' | 'all'
+export const UPPER_BOUND_SUITES: readonly UpperBoundSuite[] = Object.freeze([
+  'authz',
+  'non-authz',
+  'all',
+])
+
+export interface UpperBoundSuiteFilter {
+  readonly suite?: UpperBoundSuite
+  readonly caseId?: string
+  readonly app?: string
+  readonly target: UpperBoundTargetKind
+  /** Restrict the AuthZ farm catalog to the 16-case pilot (non-AuthZ cases are a separate suite). */
+  readonly pilotOnly?: boolean
+}
+
+/**
+ * Cases for one runner invocation across the selected suite. Backwards compatible: omitting `suite` (or passing
+ * `authz`) returns exactly `selectUpperBoundCases(...)`.
+ */
+export function selectUpperBoundSuiteCases(filter: UpperBoundSuiteFilter): UpperBoundCaseSpec[] {
+  const suite = filter.suite ?? 'authz'
+  const authz =
+    suite === 'non-authz'
+      ? []
+      : selectUpperBoundCases({
+          target: filter.target,
+          ...(filter.caseId ? { caseId: filter.caseId } : {}),
+          ...(filter.app ? { app: filter.app } : {}),
+          ...(filter.pilotOnly ? { pilotOnly: true } : {}),
+        })
+  if (suite === 'authz') return authz
+  const nonauthz = NONAUTHZ_UPPER_BOUND_CASES.filter(
+    c =>
+      c.target === filter.target &&
+      (!filter.caseId || c.id === filter.caseId) &&
+      (!filter.app || c.app === filter.app),
+  )
+  return [...authz, ...nonauthz]
+}
 
 class UsageError extends Error {}
 
@@ -564,6 +611,8 @@ export function aggregateUpperBound(
 
 export interface UpperBoundRunOptions extends FarmTargetOptions {
   readonly targetMode: 'loopback' | 'farm'
+  /** Catalog suite (default `authz`: the historical behavior). */
+  readonly suite?: UpperBoundSuite
   readonly caseId?: string
   readonly app?: string
   readonly pilotOnly?: boolean
@@ -575,8 +624,9 @@ export interface UpperBoundRunOptions extends FarmTargetOptions {
 
 /** Run the selected cases (bounded concurrency; each case owns its data dir and, on loopback, its twin). */
 export async function runUpperBound(opts: UpperBoundRunOptions): Promise<UpperBoundScorecard> {
-  const specs = selectUpperBoundCases({
+  const specs = selectUpperBoundSuiteCases({
     target: opts.targetMode,
+    ...(opts.suite ? { suite: opts.suite } : {}),
     ...(opts.caseId ? { caseId: opts.caseId } : {}),
     ...(opts.app ? { app: opts.app } : {}),
     pilotOnly: opts.pilotOnly ?? false,
@@ -656,6 +706,7 @@ export async function main(
       options: {
         case: { type: 'string' },
         app: { type: 'string' },
+        suite: { type: 'string' },
         pilot: { type: 'boolean' },
         mode: { type: 'string' },
         'target-url': { type: 'string' },
@@ -671,6 +722,11 @@ export async function main(
     const mode = values.mode ?? 'farm'
     if (mode !== 'loopback' && mode !== 'farm')
       throw new UsageError(`--mode must be loopback|farm (got '${mode}')`)
+    const suite = (values.suite ?? 'authz') as UpperBoundSuite
+    if (!UPPER_BOUND_SUITES.includes(suite))
+      throw new UsageError(
+        `--suite must be ${UPPER_BOUND_SUITES.join('|')} (got '${values.suite}')`,
+      )
     const verifier = values.verifier ?? 'stub'
     if (verifier !== 'stub' && verifier !== 'docker')
       throw new UsageError(`--verifier must be stub|docker (got '${verifier}')`)
@@ -690,6 +746,7 @@ export async function main(
     const concurrency = positiveInt(values.concurrency, '--concurrency')
     const scorecard = await runUpperBound({
       targetMode: mode,
+      suite,
       ...(values.case ? { caseId: values.case } : {}),
       ...(values.app ? { app: values.app } : {}),
       pilotOnly: values.pilot === true,
