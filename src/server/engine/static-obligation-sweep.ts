@@ -9,7 +9,11 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { harvestDestructiveReason } from '../boundary/browser/scoped-browser-request-policy.ts'
+import {
+  harvestDestructiveReason,
+  isSessionDestructiveText,
+} from '../boundary/browser/scoped-browser-request-policy.ts'
+import { decodeURIComponentSafe } from '../core/dedup/dedupe.ts'
 import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import type {
@@ -17,6 +21,7 @@ import type {
   GraphqlSdlOperation,
 } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import type { NamedSecret } from '../redact.ts'
 import { resolveMatrixSweepUnboundFallbackCap } from '../run-safety-budgets.ts'
@@ -30,11 +35,15 @@ import {
 } from './matrix-sweep-protocol-slots.ts'
 import {
   attachServerActionShapes,
+  entityForFkName,
   getServerActionShapes,
   hydrateServerActionBody,
+  isMutatingActionName,
+  isSecondaryFkName,
   resolveNextActionPagePath,
+  type ServerActionParamShape,
 } from './next-action-hydrate.ts'
-import type { PersonaObjectLedger } from './persona-object-ledger.ts'
+import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import { resolveMatrixSweepActors } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -80,6 +89,8 @@ export interface StaticObligationSweepResult {
 
 const PARAM_SEG_RE =
   /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
+const ROUTE_PARAM_NAME_RE =
+  /^(?::([A-Za-z_][A-Za-z0-9_]*)|\[([A-Za-z_][A-Za-z0-9_]*)\]|\{([A-Za-z_][A-Za-z0-9_]*)\})$/
 const ROUTE_HINT_PREFIX_RE = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)/i
 const ROUTE_HINT_RE = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_/:.{}-]+)/g
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -314,19 +325,109 @@ function collectGraphqlTargets(
   return out
 }
 
-function collectPairedNextActionTargets(
-  actions: readonly RuntimeServerAction[],
-  routes: readonly GridRoute[],
-  allowed: ReadonlySet<string>,
-  defaultOrigin: string,
-  coveredOps: ReadonlySet<string>,
-  ledger: PersonaObjectLedger | null | undefined,
-  victimTenant: string,
-): SeedTarget[] {
+interface NextActionOwner {
+  readonly id: string
+  readonly tenant: string
+  readonly role: string
+}
+
+interface PairedNextActionInput {
+  readonly actions: readonly RuntimeServerAction[]
+  readonly routes: readonly GridRoute[]
+  readonly allowed: ReadonlySet<string>
+  readonly defaultOrigin: string
+  readonly coveredOps: ReadonlySet<string>
+  readonly ledger: PersonaObjectLedger | null | undefined
+  readonly owner: NextActionOwner
+  /** Concrete victim-owner URLs already captured (harvested page ids for `:param` page templates). */
+  readonly concreteUrls: readonly string[]
+}
+
+const routeSegs = (raw: string): string[] =>
+  (raw.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
+
+/**
+ * Page-route param bindings: aligns a `:param` / `[param]` page template with the concrete page the action is
+ * POSTed to (`/:environmentId/x` vs `/clx1/x`) and returns each bound segment as a victim-owned id entry, so a
+ * Server Action arg naming that param (`{ environmentId }`) hydrates with the id the victim's own page carries.
+ */
+function bindPageRouteParams(
+  template: string,
+  concretePath: string,
+  owner: NextActionOwner,
+  origin: string,
+): PersonaObjectEntry[] {
+  const t = routeSegs(template)
+  const c = routeSegs(concretePath)
+  if (t.length !== c.length) return []
+  const out: PersonaObjectEntry[] = []
+  for (let i = 0; i < t.length; i += 1) {
+    const m = ROUTE_PARAM_NAME_RE.exec(t[i]!)
+    if (!m) {
+      if (t[i] !== c[i]) return []
+      continue
+    }
+    if (PARAM_SEG_RE.test(c[i]!)) return []
+    const name = m[1] ?? m[2] ?? m[3]!
+    const value = decodeURIComponentSafe(c[i]!).trim()
+    if (!value) return []
+    const prev = i > 0 && !ROUTE_PARAM_NAME_RE.test(t[i - 1]!) ? t[i - 1]! : name
+    out.push({
+      resourceId: value,
+      entityKind: isSecondaryFkName(name) ? entityForFkName(name) : prev,
+      fieldName: name,
+      ownerPersona: owner.id,
+      tenant: owner.tenant,
+      role: owner.role,
+      mintSource: 'browser',
+      origin,
+    })
+  }
+  return out
+}
+
+/** Page templates an action is reachable under: runtime page route/path templates, then the repo-colocated template. */
+function pageTemplatesFor(
+  action: RuntimeServerAction,
+  shape: ServerActionParamShape | undefined,
+): string[] {
+  const raw = [action.pageRoute, action.pagePath, shape?.inferredPageTemplate]
+  return raw
+    .map(v => (v ?? '').trim())
+    .filter(v => v && PARAM_SEG_RE.test(v))
+    .map(v => (v.startsWith('/') ? v : `/${v}`))
+}
+
+/**
+ * Seed bodies for one paired action. A parsed signature hydrates through `hydrateServerActionBody` over page-bound
+ * ids first, then ledger ids. Without a parsed signature, page-bound params seed an object arg
+ * `[{ <param>: <id> }]`, with a scalar positional `["<id>"]` retry for single-id signatures.
+ */
+function nextActionSeedBodies(
+  shape: ServerActionParamShape | undefined,
+  pageBound: readonly PersonaObjectEntry[],
+  victimEntries: readonly PersonaObjectEntry[],
+): { readonly body: string; readonly retryBody?: string; readonly boundFk: boolean } {
+  if (shape) {
+    const hydrated = hydrateServerActionBody(shape, [...pageBound, ...victimEntries])
+    return { body: hydrated.body, boundFk: Boolean(hydrated.victimFkId) }
+  }
+  const last = pageBound[pageBound.length - 1]
+  if (!last) return { body: '[]', boundFk: false }
+  const obj = Object.fromEntries(pageBound.map(e => [e.fieldName, e.resourceId]))
+  return {
+    body: JSON.stringify([obj]),
+    retryBody: JSON.stringify([last.resourceId]),
+    boundFk: true,
+  }
+}
+
+function collectPairedNextActionTargets(input: PairedNextActionInput): SeedTarget[] {
+  const { actions, routes, allowed, defaultOrigin, coveredOps, ledger, owner } = input
   if (actions.length === 0) return []
   const shapes = getServerActionShapes(routes)
   const victimEntries = (ledger?.list() ?? []).filter(
-    e => normTenant(e.tenant) === normTenant(victimTenant),
+    e => normTenant(e.tenant) === normTenant(owner.tenant),
   )
   const out: SeedTarget[] = []
   const seen = new Set<string>()
@@ -340,7 +441,28 @@ function collectPairedNextActionTargets(
       : undefined
     // Pair read or non-destructive hydrated actions; destructive actions are blocked below by `harvestDestructiveReason`.
     if (shape?.isMutating && !action.exportName) continue
-    const pagePath = resolveNextActionPagePath(action, shape, routes, victimEntries)
+    const templates = pageTemplatesFor(action, shape)
+    const rawPage = (action.pagePath ?? action.pageRoute ?? '').trim()
+    // An unbound page template binds to a victim page URL already captured before falling back to ledger ids.
+    const unboundTemplate = PARAM_SEG_RE.test(rawPage)
+      ? templates[0]
+      : !rawPage || rawPage === '/'
+        ? shape?.inferredPagePath
+          ? undefined
+          : templates[0]
+        : undefined
+    const harvested = unboundTemplate
+      ? materializeAppRouterRoute(unboundTemplate, {
+          concreteUrls: input.concreteUrls,
+          ids: victimEntries,
+        })
+      : undefined
+    const pagePath = resolveNextActionPagePath(
+      harvested ? { pagePath: harvested } : action,
+      shape,
+      routes,
+      victimEntries,
+    )
     const operationKey = `POST ${pagePath}#next-action:${actionId}`
     if (coveredOps.has(operationKey) || seen.has(`${origin}|${operationKey}`)) continue
     let parsedUrl: URL
@@ -349,25 +471,32 @@ function collectPairedNextActionTargets(
     } catch {
       continue
     }
-    const hydrated = shape ? hydrateServerActionBody(shape, victimEntries) : null
-    if (shape?.isMutating && !hydrated?.victimFkId && victimEntries.length === 0) continue
-    const body = hydrated?.body ?? '[]'
-    if (
-      harvestDestructiveReason({
-        method: 'POST',
-        url: parsedUrl,
-        body: `${action.exportName ?? ''} ${body}`,
-      }) !== null
-    ) {
-      continue
+    let pageBound: PersonaObjectEntry[] = []
+    for (const tpl of templates) {
+      pageBound = bindPageRouteParams(tpl, parsedUrl.pathname, owner, origin)
+      if (pageBound.length > 0) break
     }
+    // Page-bound ids only feed actions whose export name is known AND classified read-safe (non-mutating): an
+    // unnamed or mutating action keeps the ledger-only hydration, so Pass 1 never arms a valid write with page ids.
+    const exportName = action.exportName?.trim() ?? ''
+    const readSafe = Boolean(exportName) && !shape?.isMutating && !isMutatingActionName(exportName)
+    const seed = nextActionSeedBodies(shape, readSafe ? pageBound : [], victimEntries)
+    if (shape?.isMutating && !seed.boundFk && victimEntries.length === 0) continue
+    if (isSessionDestructiveText(exportName)) continue
+    const blocked = [seed.body, seed.retryBody].some(
+      b =>
+        b !== undefined &&
+        harvestDestructiveReason({ method: 'POST', url: parsedUrl, body: b }) !== null,
+    )
+    if (blocked) continue
     seen.add(`${origin}|${operationKey}`)
     out.push({
       origin,
       method: 'POST',
       path: pagePath,
       headers: buildNextActionHeaders(actionId),
-      body,
+      body: seed.body,
+      ...(seed.retryBody ? { retryBody: seed.retryBody } : {}),
       operationKey,
       prio: 2,
     })
@@ -523,18 +652,31 @@ export async function runStaticObligationSweep(
   }
 
   // Pass 1.5: paired Next.js Server Actions hydrated with victim entity IDs harvested in Pass 1.
-  const nextActions = collectPairedNextActionTargets(
-    deps.runtimeServerActions ?? [],
-    enrichedRoutes,
+  const nextActions = collectPairedNextActionTargets({
+    actions: deps.runtimeServerActions ?? [],
+    routes: enrichedRoutes,
     allowed,
     defaultOrigin,
     coveredOps,
-    deps.personaLedger,
-    victimOwner.tenant,
-  )
+    ledger: deps.personaLedger,
+    owner: { id: victimOwner.id, tenant: victimOwner.tenant, role: victimOwner.role },
+    concreteUrls: deps.vault
+      .listTemplates({ persona: victimOwner.id })
+      .filter(f => f.method.toUpperCase() === 'GET' && is2xx(f.status))
+      .map(f => f.pathAndQuery),
+  })
   for (const target of nextActions) {
     if (stopped() || requestsSent >= MAX_FALLBACK_REQUESTS) break
-    await probeOwner(target.origin, target.method, target.path, target.headers, target.body)
+    const first = await probeOwner(
+      target.origin,
+      target.method,
+      target.path,
+      target.headers,
+      target.body,
+    )
+    if (!first.ok && target.retryBody) {
+      await probeOwner(target.origin, target.method, target.path, target.headers, target.retryBody)
+    }
   }
 
   // Pass 2: materialize uncovered parameterized GET detail routes using harvested victim entity IDs.
