@@ -28,6 +28,8 @@
  * drained by `registerRunDisposer`; Stage 0.5 seeds are registered with `scope: 'world_seed'` and are visible to a proof
  * plan only when the plan explicitly references them (they never shadow a plan's own `victim_baseline_id` reads).
  */
+import { extractNextActionFlightData } from '../core/http/next-flight.ts'
+import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/index.ts'
 import { BidirectionalSlotCodec, type SlotNode, type SlotTree, type WireEnvelopeOutput } from '../protocol/slot-codec.ts'
 import { isOpaqueResourceId } from '../resource-harvest.ts'
@@ -55,6 +57,11 @@ const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
 const FORM_PLACEHOLDER = 'kovo'
 const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
 const QUERY_CANARY_TARGETS: ReadonlySet<string> = new Set(['query_json', 'query_graphql_inline_arg'])
+const FLIGHT_MEDIA = Object.freeze({ 'content-type': 'text/x-component' })
+// @syntactic-regex: wire-grammar — React Flight row prefix (`<hex id>:`) on every non-empty line of an RSC payload.
+const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
+/** Protocol framing headers a replayed create must carry verbatim (never credentials). */
+const PROTOCOL_HEADER_NAMES: readonly string[] = ['content-type', 'next-action', 'x-trpc-source', 'apollo-require-preflight']
 const codec = new BidirectionalSlotCodec()
 
 export type EntityMintFailureCode =
@@ -84,6 +91,25 @@ export interface RunEntityFactoryDeps {
   /** Host canary mint (defaults to the run mint-ledger `kovo_tc_` minter). */
   readonly mintCanary?: (persona: string, purpose: EntityPurpose) => string
 }
+/**
+ * Static create-operation spec derived host-side from a schema / source route (REST POST, SDL Mutation, tRPC mutation,
+ * Next.js Server Action): the encoded wire body + protocol framing headers. Unattested until a live create echoes a canary.
+ */
+export interface StaticCreateRecipe {
+  readonly origin: string; readonly method: string; readonly path: string; readonly body: string
+  readonly contentType?: string; readonly protocolHeaders?: Readonly<Record<string, string>>
+  readonly entityKind?: string; readonly readbackPath?: string
+}
+/** Per-call I/O override: a witness round routes setup sends + canary mints through its own isolated recorder / ledger. */
+export interface EntityMintIo {
+  readonly transport?: WorldSetupTransport
+  readonly mintCanary?: (persona: string, purpose: EntityPurpose) => string
+}
+export interface EntityFactoryCounters {
+  readonly 'fixture.recipes_learned': number
+  readonly 'fixture.mints_ok': number
+  readonly 'fixture.mints_failed': number
+}
 
 /**
  * Factory-private recipe extension (structurally still an `EntityRecipe`, so spreads / registry round-trips keep it).
@@ -108,7 +134,10 @@ interface SentRequest { readonly tree: SlotTree; readonly wire: WireEnvelopeOutp
 interface JsonLeaf { readonly pointer: string; readonly parent: string; readonly value: string | number; readonly inArray: boolean }
 interface BoundRequest { readonly tree: SlotTree; readonly readbackPath?: string; readonly fkValues: ReadonlySet<string> }
 interface Binding { readonly canary: string; readonly slot: string; readonly entityId: string; readonly readbackExchangeId?: string; readonly createHasEchoJson: boolean }
-interface MintCtx { readonly persona: string; readonly purpose: EntityPurpose; readonly planId: string; readonly chain: readonly string[]; requests: number }
+interface MintCtx {
+  readonly persona: string; readonly purpose: EntityPurpose; readonly planId: string; readonly chain: readonly string[]; requests: number
+  readonly io?: EntityMintIo
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 const ok2xx = (s: number): boolean => s >= 200 && s < 300
@@ -124,7 +153,67 @@ const fail = (reasonCode: EntityMintFailureCode, requests: number, status?: numb
 
 function parseJson(text: string | undefined): unknown {
   if (!text || text.length > MAX_PARSE_BYTES) return undefined
-  try { return JSON.parse(text) as unknown } catch { return undefined } // non-JSON bodies are expected (HTML / empty); not an error
+  try { return JSON.parse(text) as unknown } catch { return parseFlight(text) } // non-JSON bodies are expected (HTML / empty)
+}
+
+/** Next.js Server Action responses are React Flight rows (`0:{...}`): decode them so action creates bind like JSON ones. */
+function parseFlight(text: string): unknown {
+  const rows = text.split(/\r?\n/).filter(Boolean)
+  return rows.length > 0 && rows.every(l => FLIGHT_ROW_RE.test(l)) ? extractNextActionFlightData(FLIGHT_MEDIA, text) : undefined
+}
+
+/** Lossless Plane-1 create frame -> wire recipe: verbatim body + protocol framing headers (credentials never captured). */
+function recipeFromFrame(f: CapturedWireFrame, all: readonly CapturedWireFrame[]): WireRecipe | null {
+  const method = f.method.toUpperCase(), body = f.rawRequestBody
+  if (!CREATE_METHODS.has(method) || !body || f.requestBodyTruncated || f.pathTruncated) return null
+  if (!(ok2xx(f.status) || REDIRECT_STATUSES.has(f.status))) return null
+  // Create shape: the response (or Location) names an entity id the request did not carry (updates echo their own id).
+  const sent = `${f.pathAndQuery}\n${body}`
+  if (!f.entityIds.some(id => !sent.includes(id))) return null
+  const hash = f.operationKey.indexOf('#')
+  const entityKind = inferEntityKindFromPath(f.pathTemplate, hash >= 0 ? f.operationKey.slice(hash + 1) : undefined)
+  const headers: Record<string, string> = {}
+  for (const name of PROTOCOL_HEADER_NAMES) { const v = headerOf(f.requestHeaders, name); if (v) headers[name] = v }
+  const { 'content-type': contentType, ...wireHeaders } = headers
+  const createSegs = pathSegs(f.pathTemplate)
+  const child = all.find(r => r.method === 'GET' && r.origin === f.origin && ok2xx(r.status) && (() => {
+    const segs = pathSegs(r.pathTemplate)
+    return segs.length === createSegs.length + 1 && PARAM_SEG_RE.test(segs.at(-1)!) && createSegs.every((s, i) => s === segs[i])
+  })())
+  return {
+    entityKind, origin: lower(f.origin), method, path: f.pathAndQuery, source: 'observed_create', wireBody: body,
+    ...(contentType ? { contentType } : {}), ...(Object.keys(wireHeaders).length > 0 ? { wireHeaders } : {}),
+    ...(child ? { readbackPath: `${pathOnly(f.pathAndQuery).replace(/\/+$/, '')}/${ID_PLACEHOLDER}` } : {}),
+    ...passiveCanarySlot(f.rawRequestBody, f.rawResponseBody, headers, method, f.pathAndQuery),
+  }
+}
+
+function recipeFromStatic(spec: StaticCreateRecipe): WireRecipe | null {
+  const method = spec.method.trim().toUpperCase()
+  if (!CREATE_METHODS.has(method) || !spec.body) return null
+  const wireHeaders = Object.fromEntries(Object.entries(spec.protocolHeaders ?? {}).filter(([k]) => lower(k) !== 'content-type'
+    && PROTOCOL_HEADER_NAMES.includes(lower(k))).map(([k, v]) => [lower(k), v]))
+  const opId = decodeProtocolRequest({
+    origin: spec.origin, method, path: spec.path, body: spec.body,
+    headers: { ...wireHeaders, ...(spec.contentType ? { 'content-type': spec.contentType } : {}) },
+  }).opId
+  return {
+    entityKind: spec.entityKind ? kindOf(spec.entityKind) : inferEntityKindFromPath(pathOnly(spec.path), opId),
+    origin: lower(spec.origin), method, path: spec.path, source: 'explicit', wireBody: spec.body,
+    contentType: spec.contentType ?? 'application/json', ...(Object.keys(wireHeaders).length > 0 ? { wireHeaders } : {}),
+    ...(spec.readbackPath ? { readbackPath: spec.readbackPath } : {}),
+  }
+}
+
+/** Passive reflection: the codec slot whose recorded request value echoes verbatim in the recorded create response. */
+function passiveCanarySlot(
+  reqBody: string | null, resBody: string | null, headers: Readonly<Record<string, string>>, method: string, path: string,
+): { canarySlot?: string } {
+  if (!reqBody || !resBody) return {}
+  const tree = codec.decode({ method, path, headers, body: reqBody })
+  const echoed = new Set(jsonLeaves(parseJson(resBody)).map(l => String(l.value)))
+  const leaf = tree.leaves.find(l => isCanaryLeaf(tree, l) && String(l.value).length >= 3 && echoed.has(String(l.value)))
+  return leaf ? { canarySlot: leaf.path } : {}
 }
 
 /** Every string / finite-number leaf with its JSON pointer (bounded depth). */
@@ -286,6 +375,9 @@ export class RunEntityFactory {
   private readonly allowed: ReadonlySet<string>
   private readonly learned = new Map<string, WireRecipe>()
   private readonly attested = new Map<string, WireRecipe>()
+  private recipesLearned = 0
+  private mintsOk = 0
+  private mintsFailed = 0
 
   constructor(deps: RunEntityFactoryDeps, registry: RunCanaryRegistry) {
     this.deps = deps
@@ -303,7 +395,36 @@ export class RunEntityFactory {
       if (!recipe || this.learned.has(recipe.entityKind)) continue
       this.learned.set(recipe.entityKind, recipe); added += 1
     }
+    this.recipesLearned += added
     return added
+  }
+
+  /**
+   * Learn create recipes from the run's lossless Plane-1 vault (REST POST / GraphQL mutation / tRPC mutation / Next.js
+   * Server Action frames, verbatim bodies + protocol headers) and host-derived static create specs. A vault frame
+   * replaces a redacted catalog / static recipe of the same kind (never an attested one); static specs fill gaps only.
+   */
+  learnFromVault(
+    vault: Pick<CapturedWireVaultPort, 'listTemplates'> | null | undefined, staticCreateRecipes: readonly StaticCreateRecipe[] = [],
+  ): number {
+    let added = 0
+    const put = (recipe: WireRecipe | null, replace: boolean): void => {
+      if (!recipe || !this.allowed.has(recipe.origin) || this.attested.has(recipe.entityKind)) return
+      const prior = this.learned.get(recipe.entityKind)
+      if (prior && (!replace || prior.source === 'observed_create')) return
+      this.learned.set(recipe.entityKind, recipe); added += 1
+    }
+    for (const spec of staticCreateRecipes) put(recipeFromStatic(spec), false)
+    const frames = vault?.listTemplates() ?? []
+    for (const f of frames) put(recipeFromFrame(f, frames), true)
+    this.recipesLearned += added
+    return added
+  }
+
+  snapshotCounters(): EntityFactoryCounters {
+    return Object.freeze({
+      'fixture.recipes_learned': this.recipesLearned, 'fixture.mints_ok': this.mintsOk, 'fixture.mints_failed': this.mintsFailed,
+    })
   }
 
   /** Passive slot discovery: the request string leaf whose value round-trips verbatim into the create response / readback. */
@@ -322,6 +443,7 @@ export class RunEntityFactory {
       ...(obs.contentType ? { contentType: obs.contentType } : {}), ...(obs.readbackPath ? { readbackPath: obs.readbackPath } : {}),
     }
     this.learned.set(recipe.entityKind, recipe)
+    this.recipesLearned += 1
     return recipe
   }
 
@@ -335,16 +457,25 @@ export class RunEntityFactory {
     return this.attested.has(kindOf(kind))
   }
 
-  /** Mint a canary entity for `persona` and bind it to `planId` (`scope: 'proof_plan'`). */
-  mintAndBind(
+  /**
+   * Mint a canary entity for `persona` and bind it to `planId` (`scope: 'proof_plan'`). `opts.transport` / `opts.mintCanary`
+   * route this call's setup sends and canary mints through a caller-owned recorder (witness rounds); `no_recipe` sends nothing.
+   */
+  async mintAndBind(
     persona: string, kindOrRecipe: string | EntityRecipe, purpose: EntityPurpose, planId: string,
-    opts: { readonly mintSpec?: FlashMintSpec } = {},
+    opts: { readonly mintSpec?: FlashMintSpec } & EntityMintIo = {},
   ): Promise<EntityMintOutcome> {
     let recipe = typeof kindOrRecipe === 'string' ? this.recipeFor(kindOrRecipe) : kindOrRecipe
     if (!recipe && opts.mintSpec && typeof kindOrRecipe === 'string' && kindOf(opts.mintSpec.entityKind) === kindOf(kindOrRecipe)) {
       recipe = recipeFromMintSpec(opts.mintSpec) ?? undefined
     }
-    return this.mintRecipe({ persona: persona.trim(), purpose, planId, chain: [], requests: 0 }, recipe)
+    const io: EntityMintIo = {
+      ...(opts.transport ? { transport: opts.transport } : {}), ...(opts.mintCanary ? { mintCanary: opts.mintCanary } : {}),
+    }
+    const out = await this.mintRecipe({ persona: persona.trim(), purpose, planId, chain: [], requests: 0, io }, recipe)
+    if (out.ok) this.mintsOk += 1
+    else if (out.reasonCode !== 'no_recipe') this.mintsFailed += 1
+    return out
   }
 
   /**
@@ -412,11 +543,11 @@ export class RunEntityFactory {
     let last: EntityMintFailure = fail('canary_unattested', ctx.requests)
     for (const group of groups) {
       if (ctx.requests - start >= MAX_ECHO_LEAVES) break
-      const canaries = group.map(() => this.mint(ctx.persona, ctx.purpose))
+      const canaries = group.map(() => this.mint(ctx.persona, ctx.purpose, ctx.io))
       let tree = bound.tree
       group.forEach((id, i) => { tree = codec.patchSlot(tree, slotPaths.get(id)!, canaries[i]!) })
       const sent: SentRequest = { tree, wire: codec.encode(tree) }
-      const res = await this.send(ctx.persona, recipe.origin, sent.wire)
+      const res = await this.send(ctx.persona, recipe.origin, sent.wire, ctx.io)
       ctx.requests += 1
       const bind = await this.bindResponse(ctx, recipe, bound, sent, res, canaries, group)
       if (!('ok' in bind)) return this.commit(ctx, recipe, kind, res, bind)
@@ -499,7 +630,7 @@ export class RunEntityFactory {
       if (!readTemplate || readbacks >= MAX_ECHO_LEAVES) break
       readbacks += 1
       const readPath = readTemplate.split(ID_PLACEHOLDER).join(encodeURIComponent(id))
-      const read = await this.send(ctx.persona, recipe.origin, { method: 'GET', path: readPath })
+      const read = await this.send(ctx.persona, recipe.origin, { method: 'GET', path: readPath }, ctx.io)
       ctx.requests += 1
       const canary = ok2xx(read.status) ? (echoLeaf ? echoIn(String(echoLeaf.value)) : echoIn(read.bodyText)) : undefined
       if (canary && (read.bodyText ?? '').includes(canary)) {
@@ -522,7 +653,7 @@ export class RunEntityFactory {
     if (lower(target.origin) !== lower(recipe.origin)) return fail('origin_out_of_scope', ctx.requests, res.status)
     const known = this.knownIds() // snapshot BEFORE ingesting Location ids (the new entity id may be a mapped parent segment)
     this.deps.ledger.ingestRedirectOrPathIds({ origin: recipe.origin, urlOrPath: loc, ownerPersona: ctx.persona, status: res.status })
-    const read = await this.send(ctx.persona, recipe.origin, { method: 'GET', path: `${target.pathname}${target.search}` })
+    const read = await this.send(ctx.persona, recipe.origin, { method: 'GET', path: `${target.pathname}${target.search}` }, ctx.io)
     ctx.requests += 1
     const canary = ok2xx(read.status) ? echoIn(read.bodyText) : undefined
     if (!canary) return fail('canary_unattested', ctx.requests, read.status)
@@ -553,13 +684,15 @@ export class RunEntityFactory {
     return new Set(this.deps.ledger.list().map(e => e.resourceId))
   }
 
-  private mint(persona: string, purpose: EntityPurpose): string {
-    return this.deps.mintCanary ? this.deps.mintCanary(persona, purpose) : mintHostTenancyCanary(persona, purpose === 'attacker_mutation' ? 'attacker_mutation' : 'victim_seed')
+  private mint(persona: string, purpose: EntityPurpose, io?: EntityMintIo): string {
+    const minter = io?.mintCanary ?? this.deps.mintCanary
+    if (minter) return minter(persona, purpose)
+    return mintHostTenancyCanary(persona, purpose === 'attacker_mutation' ? 'attacker_mutation' : 'victim_seed')
   }
 
   /** Setup-arm send of an encoded wire request (headers / body verbatim; `accept` defaults to JSON). */
-  private send(persona: string, origin: string, req: WireRequest): Promise<WorldSetupResponse> {
-    return this.deps.transport({
+  private send(persona: string, origin: string, req: WireRequest, io?: EntityMintIo): Promise<WorldSetupResponse> {
+    return (io?.transport ?? this.deps.transport)({
       origin: lower(origin), method: req.method, path: req.path, headers: { accept: 'application/json', ...req.headers },
       principalId: persona, arm: 'setup', ...(req.body !== undefined ? { body: req.body } : {}),
     })
