@@ -134,6 +134,8 @@ const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
 /** `*PermissionGuard` / `*PermissionsGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
 const PERMISSION_GUARD_SUFFIX_RE = /Permissions?Guard$/
 const isPermissionNamedGuard = (name: string): boolean => PERMISSION_GUARD_SUFFIX_RE.test(name)
+/** Declarative policy / access guard names (`AccessPolicyGuard`, `TeamAccessGuard`): a name never certifies, the body must. */
+const isPolicyNamedGuard = (name: string): boolean => name.endsWith('PolicyGuard') || name.endsWith('AccessGuard')
 /** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
 export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
 
@@ -169,7 +171,9 @@ export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestG
     const ev = vacuous?.verdicts?.get(name), proven = ev?.verdict === 'proven_enforced' && ev.admin
     if (isOptOutGuard(name) || (vacuous?.verdicts && !proven)) continue // C6-P1: with body evidence, an unproven body never restricts
     const permNamed = isPermissionNamedGuard(name)
-    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !permNamed)) { restricts = adminDefault = true; continue }
+    // A proven body certifies a bare guard class; a generic policy FACTORY (`AccessPolicyGuard(policy)`) restricts only as its
+    // policy argument does (`extractNestPermissionFlagHits`), never by its proven body or a CONST_CASE argument alone.
+    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !permNamed && m[2] === undefined)) { restricts = adminDefault = true; continue }
     if (!permNamed) continue
     restricts = true
     if (m[2] === undefined) refs.push(name)
@@ -299,7 +303,8 @@ export function unanchoredRouteHint(hint: string | undefined): boolean {
 
 /** Guard-class identifiers whose NAME alone made a NestJS guard list restrictive (`*AdminGuard`, `*RoleGuard`, `*PermissionGuard`). */
 const nameTrustedGuardIds = (label: string): string[] =>
-  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0]).filter(id => (ROLE_NAMED_GUARD_RE.test(id) || isPermissionNamedGuard(id)) && !isOptOutGuard(id))
+  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0])
+    .filter(id => (ROLE_NAMED_GUARD_RE.test(id) || isPermissionNamedGuard(id) || isPolicyNamedGuard(id)) && !isOptOutGuard(id))
 
 /**
  * Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted).
@@ -339,15 +344,16 @@ function closeBraceAt(text: string, open: number): number {
  * as block-bodied factories (`collectGuardBodyVerdicts`), so a factory is never "unresolved" merely for its arrow shape.
  */
 export function collectMixinFactoryVerdicts(files: Iterable<{ readonly text: string }>): Map<string, GuardBodyEvidence> {
-  const shims: Array<{ readonly text: string }> = [], names = new Set<string>()
-  for (const f of files) {
+  const shims: Array<{ readonly text: string }> = [], names = new Set<string>(), all = [...files]
+  for (const f of all) {
     if (!f.text.includes('mixin') || !f.text.includes('canActivate')) continue
     for (const m of f.text.matchAll(CONCISE_MIXIN_FACTORY_RE)) {
       const open = m.index + m[0].length - 1, close = closeBraceAt(f.text, open)
       if (close > open) { shims.push({ text: `const ${m[1]} = () => {\n${m[2]}${f.text.slice(open, close + 1)}\n}` }); names.add(m[1]!) }
     }
   }
-  return new Map(shims.length ? [...collectGuardBodyVerdicts(shims)].filter(([n]) => names.has(n)) : []) // factory names only
+  // Factory names only; a delegating `canActivate` resolves its 1-hop callee across the whole source index.
+  return new Map(shims.length ? [...collectGuardBodyVerdicts(shims, all)].filter(([n]) => names.has(n)) : [])
 }
 /** `index` plus mixin-factory verdicts; a name resolved both ways keeps a verdict only when both agree (ambiguity never certifies). */
 export function withMixinFactoryVerdicts(index: GuardVerdictIndex, mixins: ReadonlyMap<string, GuardBodyEvidence>): GuardVerdictIndex {

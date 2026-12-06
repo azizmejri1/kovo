@@ -225,6 +225,14 @@ const STATIC_SET_RECEIVER_RE = /(\[[^[\]]*\]|(?<![\w$.])[A-Z][A-Z0-9_]+)\s*\.\s*
 const IN_OPERAND_RE = /([^\s&|(!]+)\s+(?:not\s+)?in\s/g
 /** Predicate-named call (`is*`, `has*`, `can*`, or `*Is*` / `*Has*` / `*Can*` camel segments) up to its `(`. */
 const PREDICATE_CALL_RE = /(?<![\w$])(?:(?:is|has|can)(?:[A-Z_][\w$]*)?|[\w$]*[a-z0-9](?:Is|Has|Can)[A-Z_][\w$]*)\s*\(/g
+/** Asserting delegate call (`assert*` / `enforce*` / `require*` / `authorize*` / `check*` / `verify*`, or camel segments) up to `(`. */
+const ASSERT_CALL_RE = /(?<![\w$])(?:(?:assert|enforce|require|authorize|check|verify)(?:[A-Z_][\w$]*)?|[\w$]*[a-z0-9](?:Assert|Enforce|Require|Authorize)[A-Z_][\w$]*)\s*\(/g
+/**
+ * Privilege-policy token in an asserting call name or argument (a policy / permission / role / grant object), never a bare
+ * credential (`token`, `session`, `jwt`): authentication helpers (`assertAuthenticated(req)`) stay authentication only.
+ * @syntactic-regex: lexer
+ */
+const PRIVILEGE_POLICY_SIGNAL_RE = /\b(?:polic(?:y|ies)|perms?|permissions?|roles?|abilit(?:y|ies)|grants?|acl|rbac|privileges?|scopes?|settings?)\b|[a-z0-9](?:Polic(?:y|ies)|Perms?|Permissions?|Roles?|Abilit(?:y|ies)|Grants?|Privileges?|Scopes?|Settings?)/i
 /** Predicate flag property (`base.isX`, `base?.has_x`) that is read, not called; group 1 is the base chain. */
 const PREDICATE_FLAG_RE = /([\w$]+(?:\s*\??\.\s*[\w$]+)*)\s*\??\.\s*(?:is|has|can)[A-Z_][\w$]*(?![\w$]|\s*\??\.?\s*\()/g
 /** Caller-supplied resource selector chain (`req.params.id`, `request.query["x"]`, `body.x`, Rails `params[:id]`). */
@@ -376,6 +384,12 @@ function isPrivilegeCheck(seg: string): boolean {
     // credential (`isValid(token)`) or a no-arg probe (`req.isAuthenticated()`) is authentication only.
     if (args.length >= 2 || args.some(a => isStaticOperand(a) || (MEMBER_CHAIN_RE.test(a) && hasIdentitySignal(a)))) return true
   }
+  // An asserting delegate over a privilege policy (`policies.assertPolicy({ policy, userId })`): the policy is the bound argument.
+  for (const m of seg.matchAll(ASSERT_CALL_RE)) {
+    const args = objectArgValues(callArgs(seg, m.index + m[0].length - 1))
+    if (!args || !(PRIVILEGE_POLICY_SIGNAL_RE.test(m[0]) || args.some(a => PRIVILEGE_POLICY_SIGNAL_RE.test(a)))) continue
+    if (args.length >= 2 || args.some(a => isStaticOperand(a) || (MEMBER_CHAIN_RE.test(a) && hasIdentitySignal(a)))) return true
+  }
   return [...seg.matchAll(PREDICATE_FLAG_RE)].some(m => hasIdentitySignal(m[1]!))
 }
 
@@ -415,9 +429,26 @@ const UNKNOWN_EVIDENCE: GuardBodyEvidence = { verdict: 'unknown', admin: false, 
  * ignored (`maskDeadCode`); string literals never count as identity signals (a deny message is not a check).
  */
 export function classifyGuardBody(body: string): GuardBodyEvidence {
+  return classifyGuardBodyDetailed(body).ev
+}
+
+/** Discarded statement call (`await this.svc.assertX(..)`, `assertX(..)`): group 1 = the called method / function name. */
+const DISCARDED_CALL_RE = /^(?:await\s+)?(?:this\s*\.\s*(?:[\w$]+\s*\.\s*)?)?([A-Za-z_$][\w$]*)\s*\(/
+/** Distinctive callee names only (`assertAccessPolicy`, `require_team_role`): bare verbs (`check`, `validate`) never resolve. */
+const COMPOUND_CALLEE_RE = /[a-z0-9][A-Z]|[A-Za-z0-9]_[A-Za-z]/
+const isResolvableCallee = (name: string): boolean => name.length >= 6 && COMPOUND_CALLEE_RE.test(name)
+interface DetailedEvidence {
+  readonly ev: GuardBodyEvidence
+  readonly checks: readonly string[]
+  readonly reads: readonly string[]
+  /** Names of live calls whose result the body discards (1-hop delegate candidates). */
+  readonly calls: readonly string[]
+}
+
+function classifyGuardBodyDetailed(body: string): DetailedEvidence {
   const live = maskDeadCode(body)
   let grant = false, deny = false, unknown = false
-  const checks: string[] = [], reads: string[] = []
+  const checks: string[] = [], reads: string[] = [], calls: string[] = []
   for (const s of liveStatements(live)) {
     if ('cond' in s) { checks.push(s.cond); if (CALL_RE.test(s.cond)) unknown = true; continue }
     const st = s.stmt
@@ -434,10 +465,71 @@ export function classifyGuardBody(body: string): GuardBodyEvidence {
     if (PLUMBING_DECL_RE.test(st) || LOG_STMT_RE.test(st)) continue
     checks.push(st)
     unknown = true // any other live statement (call, assignment, loop) may decide: never vacuous, never proven by itself
+    const call = DISCARDED_CALL_RE.exec(st)
+    if (call && matchParen(st, call[0].length - 1) === st.length - 1 && isResolvableCallee(call[1]!)) calls.push(call[1]!)
   }
-  if (deny && hasIdentitySignal(stripStrings(checks.join('\n')))) return { verdict: 'proven_enforced', ...checkSubjects(checks, reads) }
-  return grant && !deny && !unknown ? { verdict: 'vacuous', admin: false, tenant: false } : UNKNOWN_EVIDENCE
+  const ev: GuardBodyEvidence = deny && hasIdentitySignal(stripStrings(checks.join('\n')))
+    ? { verdict: 'proven_enforced', ...checkSubjects(checks, reads) }
+    : grant && !deny && !unknown ? { verdict: 'vacuous', admin: false, tenant: false } : UNKNOWN_EVIDENCE
+  return { ev, checks, reads, calls }
 }
+
+/** Definition head of `name` at `at` (`name(`, `name<T>(`, `name = async (`, `function name(`); offset of its `(` or -1. */
+function definitionParenAt(text: string, at: number, name: string): number {
+  if (/[\w$.]/.test(text[at - 1] ?? '')) return -1 // a member call (`this.x(`, `svc.x(`) or a longer identifier
+  const m = /^\s*(?:<[^>()]*>\s*)?\(|^\s*=\s*(?:async\s+)?(?:function\s*)?(?:<[^>()]*>\s*)?\(/.exec(text.slice(at + name.length, at + name.length + 160))
+  return m ? at + name.length + m[0].length - 1 : -1
+}
+
+/**
+ * Bounded 1-hop callee bodies: every in-repo definition of each name in `names` (a method `name(..) {`, an arrow / function
+ * `name = (..) => {`), classified like a guard body. Calls and declarations without a `{ .. }` body after the parameter list
+ * (`: Ret` annotations allowed) are not definitions.
+ */
+function collectCalleeEvidence(
+  files: readonly string[], names: ReadonlySet<string>,
+): Map<string, GuardBodyEvidence[]> {
+  const out = new Map<string, GuardBodyEvidence[]>()
+  for (const text of files) {
+    for (const name of names) {
+      for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+        if (/[\w$]/.test(text[at + name.length] ?? '')) continue
+        const open = definitionParenAt(text, at, name), close = open < 0 ? -1 : matchParen(text, open)
+        if (close < 0) continue
+        const head = /^\s*(?::\s*[^{;=()]+?)?\s*(?:=>\s*)?\{/.exec(text.slice(close + 1, close + 161))
+        if (!head) continue
+        const bodyOpen = close + head[0].length, bodyClose = matchBrace(text, bodyOpen)
+        if (bodyClose < 0) continue
+        const body = text.slice(bodyOpen + 1, bodyClose)
+        const ev = body.length > MAX_GUARD_BODY_CHARS ? UNKNOWN_EVIDENCE : classifyGuardBody(body)
+        out.set(name, [...(out.get(name) ?? []), ev])
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * A guard body that is `unknown` (pure delegation, no inline deny) or `proven_enforced` without a privilege subject, upgraded
+ * by ONE hop into a discarded delegate call (`await this.policies.assertPolicy(..)`): only when every in-repo definition of the
+ * callee is `proven_enforced`. The caller's own checks (a policy-bearing assert argument) and the callee's subjects merge.
+ * Missing, ambiguous, vacuous, or unknown callees leave the caller as it was (C6-P1 fail closed).
+ */
+function withCalleeEvidence(d: DetailedEvidence, callees: ReadonlyMap<string, readonly GuardBodyEvidence[]>): GuardBodyEvidence {
+  for (const name of d.calls) {
+    const evs = callees.get(name) ?? []
+    if (evs.length === 0 || !evs.every(e => e.verdict === 'proven_enforced')) continue
+    const own = d.checks.length ? checkSubjects(d.checks, d.reads) : { admin: false, tenant: false }
+    return {
+      verdict: 'proven_enforced',
+      admin: d.ev.admin || own.admin || evs.every(e => e.admin),
+      tenant: d.ev.tenant || own.tenant || evs.every(e => e.tenant),
+    }
+  }
+  return d.ev
+}
+const needsCallee = (d: DetailedEvidence): boolean =>
+  d.calls.length > 0 && (d.ev.verdict === 'unknown' || (d.ev.verdict === 'proven_enforced' && !d.ev.admin))
 
 /** `{ … }` body following the header match ending at `from` (first `{` before any `;`), or null. */
 function bodyAfter(text: string, from: number): string | null {
@@ -454,7 +546,7 @@ const CAN_ACTIVATE_DEF_RE = /(?:^|[\s;{}])(?:public\s+|async\s+|override\s+)*can
 /** Named middleware / guard functions: `function requireAdmin(req, res, next) {`, `const adminGuard = async (req, res, next) => {`. */
 const MIDDLEWARE_FN_RE = /\b(?:function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\s*)?\(([^)]*)\)\s*(?:=>\s*)?\{)/g
 /** Guard factories wrapping a `canActivate` class (`export const XGuard = (flag): Type<CanActivate> => { class M … return mixin(M) }`). */
-const GUARD_FACTORY_RE = /\b(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\s*)?\([^)]*\)\s*(?::\s*[^={;]+)?(?:=>\s*)?\{|function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{;]+)?\{)/g
+const GUARD_FACTORY_RE = /\b(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\s*)?(?:<[^>()]*>\s*)?\([^)]*\)\s*(?::\s*[^={;]+)?(?:=>\s*)?\{|function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>()]*>\s*)?\([^)]*\)\s*(?::\s*[^{;]+)?\{)/g
 const GUARD_NAME_RE = /(?:Guard|Middleware|Interceptor)$|^(?:require|ensure|check|authorize|verify|must|only)[A-Z_]|^(?:is|has)[A-Z]\w*(?:Admin|Owner|Role|Staff)/
 const NEXT_PARAM_RE = /\bnext\b/
 /** Bound on files/bodies inspected so a hostile tree cannot make the scan unbounded. */
@@ -473,17 +565,23 @@ export type GuardVerdictIndex = ReadonlySet<string> & { readonly verdicts?: Read
  * factory name too) and next-style middleware. A name defined more than once resolves to `proven_enforced` / `vacuous`
  * only when every definition agrees; otherwise it is `unknown` (ambiguous names never certify).
  */
-export function collectGuardBodyVerdicts(files: Iterable<{ readonly content?: string; readonly text?: string }>): Map<string, GuardBodyEvidence> {
-  const defs = new Map<string, GuardBodyEvidence[]>()
+export function collectGuardBodyVerdicts(
+  files: Iterable<{ readonly content?: string; readonly text?: string }>,
+  calleeFiles?: Iterable<{ readonly content?: string; readonly text?: string }>,
+): Map<string, GuardBodyEvidence> {
+  const defs = new Map<string, DetailedEvidence[]>()
+  const unresolved: DetailedEvidence = { ev: UNKNOWN_EVIDENCE, checks: [], reads: [], calls: [] }
   let seen = 0
   const note = (name: string, body: string | null): void => {
     if (!name) return
-    const ev = body === null || body.length > MAX_GUARD_BODY_CHARS ? UNKNOWN_EVIDENCE : classifyGuardBody(body)
-    defs.set(name, [...(defs.get(name) ?? []), ev])
+    const d = body === null || body.length > MAX_GUARD_BODY_CHARS ? unresolved : classifyGuardBodyDetailed(body)
+    defs.set(name, [...(defs.get(name) ?? []), d])
   }
+  const texts: string[] = []
   for (const file of files) {
     if ((seen += 1) > MAX_VACUOUS_GUARD_FILES) break
     const text = file.content ?? file.text ?? ''
+    texts.push(text)
     if (text.includes('canActivate')) {
       const factories = [...text.matchAll(GUARD_FACTORY_RE)].map(f => {
         const open = f.index + f[0].length - 1
@@ -506,8 +604,18 @@ export function collectGuardBodyVerdicts(files: Iterable<{ readonly content?: st
       if (GUARD_NAME_RE.test(name) && NEXT_PARAM_RE.test(params)) note(name, bodyAfter(text, m.index + m[0].length - 1))
     }
   }
+  // 1-hop delegate resolution, only for the callee names some unresolved / subject-less guard body actually discards.
+  const calleeNames = new Set([...defs.values()].flat().filter(needsCallee).flatMap(d => d.calls))
+  const calleeTexts = (): string[] => {
+    if (!calleeFiles) return texts
+    const acc: string[] = []
+    for (const f of calleeFiles) { if (acc.length >= MAX_VACUOUS_GUARD_FILES) break; acc.push(f.content ?? f.text ?? '') }
+    return acc
+  }
+  const callees = calleeNames.size ? collectCalleeEvidence(calleeTexts(), calleeNames) : new Map<string, GuardBodyEvidence[]>()
   const out = new Map<string, GuardBodyEvidence>()
-  for (const [name, evs] of defs) {
+  for (const [name, ds] of defs) {
+    const evs = ds.map(d => (needsCallee(d) ? withCalleeEvidence(d, callees) : d.ev))
     const v = evs[0]!.verdict
     out.set(name, evs.every(e => e.verdict === v)
       ? { verdict: v, admin: evs.every(e => e.admin), tenant: evs.every(e => e.tenant) } : UNKNOWN_EVIDENCE)

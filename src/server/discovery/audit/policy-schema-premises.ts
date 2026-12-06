@@ -20,7 +20,12 @@ import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.t
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
 import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
-import { extractNestPermissionFlagHits } from './policy-nest-permission-flags.ts'
+import type { GuardVerdictIndex } from './guard-body-liveness.ts'
+import {
+  extractNestPermissionFlagHits,
+  type NestPermissionFlagHit,
+  type NestPolicyRoleSignal,
+} from './policy-nest-permission-flags.ts'
 
 // ---- operation keys (one formatter per multiplexed transport) ------------------------------------------------------
 
@@ -503,6 +508,7 @@ const SPEC_TEXT_RE = /^\s*\{?\s*["']?(?:openapi|swagger)["']?\s*:/m
 export function extractSchemaRolePremises(
   files: readonly SchemaFile[],
   tools: SchemaRoleTools,
+  guardIndex?: GuardVerdictIndex,
 ): SchemaRolePremise[] {
   const out: SchemaRolePremise[] = []
   for (const f of files) {
@@ -523,7 +529,7 @@ export function extractSchemaRolePremises(
         out.push(...openApiPremises(doc, f.rel, f.text, tools))
     }
   }
-  out.push(...nestPermissionFlagPremises(files, tools))
+  out.push(...nestPermissionFlagPremises(files, tools, guardIndex))
   const seen = new Set<string>()
   return out.filter(
     p =>
@@ -570,38 +576,74 @@ function isGovernanceFlag(flag: string): boolean {
   return tokens.length > 0 && !tokens.some(x => CAPABILITY_FLAG_TOKENS.has(x))
 }
 
+/** Admin-restriction boolean key prefixes (`isAdminOnly`, `requireOwner`, `onlyFullAdmin`); `Super` stays in the head. */
+const ADMIN_KEY_PREFIX_RE = /^(?:is|can|require|only)?(?:full)?/i
+/** Roles at or above the `admin` rung (a privileged-but-lesser role such as `manager` is not an admin restriction). */
+function adminOrHigher(roles: readonly string[], t: SchemaRoleTools): string[] {
+  const admin = t.privRoles(t.rolesInArgs('ADMIN'))[0]
+  return admin ? t.privRoles(roles).filter(r => t.rankRoles([r, admin])[0] === r) : []
+}
 /**
- * NestJS resolver / controller methods behind a static `requiredPermissionFlags` access policy (role injected via tools). The policy
- * requires ALL its flags, so it binds admin when at least one flag is a governance flag; a list of capability flags only
- * (`[PermissionFlagType.AI]`) binds nothing (0-FP: user-tier feature flags never imply admin).
+ * Least privileged role a role-bearing policy signal requires, or undefined (0-FP: any non-privileged list item, a key that
+ * is not an admin restriction, a capability-only flag list, or a policy name that names no admin-or-higher role binds nothing).
+ */
+function roleSignalFloor(s: NestPolicyRoleSignal, t: SchemaRoleTools): string | undefined {
+  if (s.reason === 'role_list') {
+    const per = s.tokens.map(tok => t.privRoles(t.rolesInArgs(tok)))
+    return per.length && per.every(r => r.length > 0) ? t.rankRoles(per.flat()).at(-1) : undefined
+  }
+  if (s.reason === 'admin_flag') {
+    // Only the FIRST camel segment after the prefix names the restriction (`isAdminOnly`, `isSuperAdmin`; never `isWorkspaceAdmin`).
+    const head =
+      /^(?:[Ss]uper)?[A-Za-z][a-z0-9]*/.exec(s.tokens[0]!.replace(ADMIN_KEY_PREFIX_RE, ''))?.[0] ??
+      ''
+    return t.rankRoles(adminOrHigher(t.rolesInName(head), t)).at(-1)
+  }
+  if (s.flags?.length && !s.flags.some(isGovernanceFlag)) return undefined // capability-only policy
+  return t.rankRoles(adminOrHigher(t.rolesInName(s.tokens[0]!), t)).at(-1)
+}
+
+/**
+ * NestJS resolver / controller methods behind a declarative access policy (role injected via tools). A static
+ * `requiredPermissionFlags` policy requires ALL its flags, so it binds admin when at least one flag is a governance flag; a list
+ * of capability flags only (`[PermissionFlagType.AI]`) binds nothing (0-FP: user-tier feature flags never imply admin).
+ * Role-bearing signals (`roleSignals`) bind their own least privileged admin-or-higher role ({@link roleSignalFloor}).
  */
 function nestPermissionFlagPremises(
   files: readonly SchemaFile[],
   t: SchemaRoleTools,
+  guardIndex?: GuardVerdictIndex,
 ): SchemaRolePremise[] {
-  const role = t.privRoles(t.rolesInArgs('ADMIN'))[0]
-  if (!role) return []
-  return extractNestPermissionFlagHits(files).flatMap(({ rel, hits }) =>
+  const admin = t.privRoles(t.rolesInArgs('ADMIN'))[0]
+  if (!admin) return []
+  const premise = (
+    rel: string,
+    h: NestPermissionFlagHit,
+    role: string,
+    why: string,
+  ): SchemaRolePremise => ({
+    kind: 'schema_role_annotation' as const,
+    resource: h.method.toLowerCase(),
+    operationHint: h.gql ? nestGqlOperationHint(h.gql.kind, h.gql.decoArgs, h.method) : h.route!,
+    requiredRoles: [role],
+    file: rel,
+    line: h.line,
+    evidenceSummary: `nest ${h.gql?.kind ?? 'route'} ${h.method} ${why} requires ${role}`.slice(
+      0,
+      200,
+    ),
+  })
+  return extractNestPermissionFlagHits(files, guardIndex).flatMap(({ rel, hits }) =>
     hits.flatMap(h => {
+      const out: SchemaRolePremise[] = []
       const governance = h.flags.filter(isGovernanceFlag)
-      if (!governance.length) return []
-      return [
-        {
-          kind: 'schema_role_annotation' as const,
-          resource: h.method.toLowerCase(),
-          operationHint: h.gql
-            ? nestGqlOperationHint(h.gql.kind, h.gql.decoArgs, h.method)
-            : h.route!,
-          requiredRoles: [role],
-          file: rel,
-          line: h.line,
-          evidenceSummary:
-            `nest ${h.gql?.kind ?? 'route'} ${h.method} requiredPermissionFlags ${governance.join('|')} requires ${role}`.slice(
-              0,
-              200,
-            ),
-        },
-      ]
+      if (governance.length)
+        out.push(premise(rel, h, admin, `requiredPermissionFlags ${governance.join('|')}`))
+      for (const s of h.roleSignals ?? []) {
+        const role = roleSignalFloor(s, t)
+        if (role) out.push(premise(rel, h, role, `access policy ${s.reason} ${s.tokens.join('|')}`))
+      }
+      return out
     }),
   )
 }

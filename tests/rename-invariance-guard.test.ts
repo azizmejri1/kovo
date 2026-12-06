@@ -102,6 +102,8 @@ const INVARIANT_RENAMES: Renames = [
   ['exportAudit', 'h_e5'],
   ['kovo_session', 'c_5e'],
   ['ensureOwner', 'm_f6'],
+  // A NestJS guard class restricts by its proven `canActivate` body (verdicts reach `nestGuardShape` at parse time), never its name.
+  ['OwnerSessionGuard', 'G_19c2'],
 ]
 
 interface DetectorResult {
@@ -190,7 +192,6 @@ interface KnownShortcut {
 /** Downward-only ledger: delete an entry once its rename stops changing detector results. */
 const KNOWN_NAME_SHORTCUTS: readonly KnownShortcut[] = [
   { id: 'express-middleware-name-gate', renames: [['requireAdmin', 'm_e5']], site: 'guard-body-liveness.ts GUARD_NAME_RE gates next-style middleware inspection' },
-  { id: 'nest-role-named-guard-trust', renames: [['OwnerSessionGuard', 'G_19c2']], site: 'policy-callee-guards.ts ROLE_NAMED_GUARD_RE trusts *Admin|Owner|Role*Guard names as restrictions' },
   { id: 'handler-privileged-verb', renames: [['removeMember', 'h_c3']], site: 'policy-model-extractor.ts PRIV_VERB_RE gates missing-guard leads on handler verbs' },
   {
     id: 'privileged-sibling-name-evidence',

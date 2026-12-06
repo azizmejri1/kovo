@@ -22,7 +22,8 @@ import { enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceI
 import { buildPolicySourceIndex } from './policy-source-walk.ts' // server-first walk: backend guards read before UI/tests
 import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
-import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
+import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
+import { decoratorArgSpanLines, decoratorGroupStart, multiLineUseGuardsSpans, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, buildServerActionMap, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameKey, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
@@ -117,6 +118,7 @@ export const privRoles = (roles: readonly string[]): string[] => roles.filter(r 
 const flagRoles = (flag: string): string[] =>
   privRoles(rolesInArgs(flag.replace(/^(?:is|has)_?(?=[A-Za-z])/i, ''))).filter(r => r !== 'owner')
 const SCHEMA_TOOLS: SchemaRoleTools = { rolesInArgs, rolesInName, privRoles, rankRoles }
+let parseVerdicts: GuardVerdictIndex | undefined // body verdicts of the extraction in progress (set before `parseFile`)
 
 // ---- guard grammar ---------------------------------------------------------------------------------------------
 
@@ -146,7 +148,8 @@ const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permi
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
   [/@UseGuards\s*\(((?:[^()]|\([^()]*\))*)\)/g, 'permission_decorator', L('typescript'), m => {
-    const inner = stripOptOutGuards(m[1] ?? ''), shape = nestGuardShape(inner), explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
+    const inner = stripOptOutGuards(m[1] ?? ''), shape = nestGuardShape(inner, parseVerdicts)
+    const explicit = rankRoles([...rolesInArgs(inner), ...rolesInName(inner)])
     if (!shape.restricts) return undefined // dynamic `*PermissionGuard` never defaults to admin; bare guard classes resolve `canActivate`
     return { roles: explicit.length ? explicit : shape.adminDefault ? ['admin'] : [], action: inner.trim().slice(0, 80) || 'guard', ...(shape.refs.length ? { refs: [...shape.refs] } : {}) }
   }],
@@ -196,7 +199,7 @@ const GUARD_RULES: readonly GuardRule[] = [
     m => ({ roles: rankRoles([...rolesInArgs(m[2] ?? ''), ...rolesInName(m[1] ?? '')]), refs: [m[1] ?? ''] })],
   ...javaRailsGuardRules({ rolesInArgs, rolesInName, privRoles, rankRoles }), // Spring SpEL / JSR-250 / XWiki rights / Rails predicates
 ]
-const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|superuser|procedure|secured|gate::|middleware|depends/i
+const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|superuser|procedure|secured|gate::|middleware|depends|useguards/i
 const GUARD_PREFILTER_B = /security\(|passes_test|only|manager|maintainer|moderator|\bcan\b|->can/i
 const hasGuardWords = (text: string): boolean =>
   GUARD_PREFILTER_A.test(text) || GUARD_PREFILTER_B.test(text) || JAVA_RAILS_PREFILTER_RE.test(text)
@@ -376,8 +379,9 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     trpcRouters.filter(r => r.start < i && i <= r.end).sort((a, b) => b.start - a.start)[0]?.name
   const routerDir = lang === 'typescript' ? trpcRouterDirInfo(f.rel) : undefined
   const units: Unit[] = [], covered = new Uint8Array(lines.length)
+  const inDecoArgs = lang === 'typescript' ? decoratorArgSpanLines(lines) : undefined
   for (let i = 0, lastEnd = -1; i < lines.length; i += 1) {
-    if (i <= lastEnd) continue
+    if (i <= lastEnd || inDecoArgs?.[i]) continue // nested decorator properties (`authPrincipals: {`) are never handlers
     const raw = lines[i] ?? '', c = classAt(i)
     let name = enclosingSymbolAt([raw], 1, style).name
     if (name === '(module)' && lang === 'typescript' && c) name = multiLineTsMethodName(lines, i) ?? '(module)'
@@ -386,15 +390,11 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     if (chainHead) name = chainHead.name
     const isTrpcProc = lang === 'typescript' && /\b\w*procedure\b/i.test(raw)
     const end = isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace)
-    let deco = chainHead?.line ?? i
-    while (deco > 0 && i - deco < 24) {
-      const t = (lines[deco - 1] ?? '').trim()
-      const decoAbove = lines.slice(Math.max(0, deco - 12), deco - 1).some(x => /^\s*@/.test(x))
+    const deco = decoratorGroupStart(lines, chainHead?.line ?? i, c ? c.start : -1, 24, brace, (t, k) => {
+      const decoAbove = lines.slice(Math.max(0, k - 11), k).some(x => /^\s*@/.test(x))
       const continuation = decoAbove && !/[;{}]$/.test(t) && enclosingSymbolAt([t], 1, style).name === '(module)'
-      const ok = /^(?:@|#)/.test(t) || t === '' || (brace && (/^(?:\*|\/)/.test(t) || continuation))
-      if (!ok || (c && deco - 1 <= c.start)) break
-      deco -= 1
-    }
+      return /^(?:@|#)/.test(t) || t === '' || (brace && (/^(?:\*|\/)/.test(t) || continuation))
+    }) // bracket-balanced: `{` / `}` inside a multi-line `@UseGuards(Policy({ .. }))` never truncates the group
     const cls = c?.name ?? (lang === 'go' ? GO_RECV_RE.exec(raw.trim())?.[1] : undefined)
     const isCtor = CTOR_NAMES.has(name)
     lastEnd = end
@@ -432,7 +432,9 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
       isPrivate, policyClass, isServerAction: useServer && !cls, mutatesRole,
       denySignal: opaqueDeny(lines.slice(i + 1, end + 1).join('\n'), lang),
       tokens: new Set(identifiersIn(text)),
-      guards: lineGuards.slice(deco, end + 1).flat(), ...(routeHint ? { routeHint } : {}),
+      guards: [...lineGuards.slice(deco, end + 1).flat(), // + balanced multi-line `@UseGuards(\n ..\n)` spans, joined
+        ...(inDecoArgs ? multiLineUseGuardsSpans(lines, deco, i).flatMap(g => detectGuards(g.text, lang, g.line + 1)) : [])],
+      ...(routeHint ? { routeHint } : {}),
       handlerLike: !policyClass && (!!routeHint || useServer || /procedure/i.test(t0) || (cls ? HANDLER_CLASS_RE.test(cls) : isHandlerPath(f.rel))),
     })
   }
@@ -580,6 +582,8 @@ export function extractPolicyModel(input: {
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated
   const trpcKeys = collectTrpcRouterKeys(index.files)
+  const guardIndex = withMixinFactoryVerdicts(collectVacuousGuardNames(index.files), collectMixinFactoryVerdicts(index.files))
+  parseVerdicts = guardIndex // body verdicts BEFORE parsing: `@UseGuards(Opaque)` restricts only by a proven body (C6-P1)
   for (const f of index.files) {
     const lang = LANG_BY_EXT[f.ext]
     if (!lang) continue
@@ -636,8 +640,6 @@ export function extractPolicyModel(input: {
     return { ...g, roles: rankRoles(roles) }
   }
   const callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles) // OWN guards, pre-resolution
-  const vacuousGuards = collectVacuousGuardNames(index.files) // body-inspected vacuous guard classes
-  const guardIndex = withMixinFactoryVerdicts(vacuousGuards, collectMixinFactoryVerdicts(index.files)) // + arrow `mixin(class ..)`
   const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
     .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
   if (callee.capped || builders.truncatedDefinitions > 0) truncated = true
@@ -751,16 +753,17 @@ export function extractPolicyModel(input: {
   // Schema annotations (SDL directives, OpenAPI role extensions / privileged scopes) bind their own operation keys.
   const specs = input.repoRoot ? readOpenApiSpecFiles(input.repoRoot, lim.walk) : { files: [], truncated: false }
   if (specs.truncated) truncated = true
-  for (const p of extractSchemaRolePremises([...index.files, ...specs.files], SCHEMA_TOOLS)) pushPremise(p)
+  for (const p of extractSchemaRolePremises([...index.files, ...specs.files], SCHEMA_TOOLS, guardIndex)) pushPremise(p)
   // v11 recall leads: tier every handler; weakly guarded sensitive handlers (incl. privileged reads) become upstream leads.
   // Ranked BEFORE the finite cap: weak handlers in files that already carry a verified guard premise (sibling-bearing
   // resolvers / controllers, the highest-signal BFLA candidates) first, so walk order never truncates them away.
   const guardTierCounts = emptyTierCounts(), leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
   const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
+  const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles)
   const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []]
   for (const hs of groups.values()) {
     for (const u of hs) {
-      const guardTier = guardStrengthTierOf(u.guards)
+      const guardTier = schemaGuarded(u) ? 'role_perm' : guardStrengthTierOf(u.guards) // own declarative policy premise
       const tier: GuardStrengthTier = guardTier === 'none' && hasAuthnMarker(linesOf(u.file), u) ? 'authn_only' : guardTier
       guardTierCounts[tier] += 1
       if (tier === 'role_perm' || tier === 'owner_only' || u.ambiguous || u.denySignal || leadIds.has(`${u.file}:${u.start}`)) continue
