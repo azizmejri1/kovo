@@ -52,6 +52,7 @@ import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
 import { CODE_AUDITOR_TOOL_NAMES, type CodeAuditorTurnDriver } from './code-auditor-worker.ts'
+import { buildCodeAuditorSinkIndex, renderCodeAuditorSinkIndex } from './code-auditor-sinks.ts'
 import { guardPersonasFromPrincipals } from './swarm-unverified-guard.ts'
 import {
   defaultSwarmContextBudget,
@@ -431,7 +432,7 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
-        codeAuditor: this.whiteBox ? { driver: turnDriverFor('reasoning', CODE_AUDITOR_TOOL_NAMES) } : null,
+        codeAuditor: this.whiteBox ? { driver: this.withSinkIndex(turnDriverFor('reasoning', CODE_AUDITOR_TOOL_NAMES)) } : null,
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
@@ -520,6 +521,25 @@ class SwarmEngineSession implements Option7ToolContext {
   }
 
   /** Run-level stop (abort / deadline / budget) behind an empty turn; `request_aborted` for a stage-scoped abort. */
+  /**
+   * White-box only: one `$0` deterministic pre-scan of the repo (dangerous sink call-sites + sibling auth-guard
+   * asymmetry, `file:line class` only) appended to the Code Auditor's byte-stable system prefix (hunters never see it).
+   */
+  private withSinkIndex(driver: CodeAuditorTurnDriver): CodeAuditorTurnDriver {
+    const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
+    const index = buildCodeAuditorSinkIndex(repoDir)
+    const rendered = renderCodeAuditorSinkIndex(index)
+    this.deps.onEvent?.('swarm.code_auditor.sink_index', `Code Auditor sink index (${index.sinks.length} sink(s))`, {
+      sinks: index.sinks.length,
+      guardAsymmetries: index.guardAsymmetries.length,
+      filesScanned: index.filesScanned,
+      truncated: index.truncated,
+      renderedChars: rendered.length,
+    })
+    if (rendered.length === 0) return driver
+    return req => driver({ ...req, system: `${req.system}\n${rendered}` })
+  }
+
   private runStopReason(requestSignal?: AbortSignal): Option7TurnTermination | null {
     const stop = this.deps.shouldStop?.() ?? null
     if (stop === 'budget_exhausted' || stop === 'timed_out') return stop

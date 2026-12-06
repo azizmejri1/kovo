@@ -1,0 +1,498 @@
+/**
+ * `$0` deterministic sink pre-index for the streaming Code Auditor (white-box runs).
+ *
+ * One bounded, symlink-free, secret-free repo walk (the shared `buildRepoSourceIndex`, under the resolved
+ * data-access obligation scan budgets) yields a compact structured starting map the auditor reads on turn one:
+ *   - dangerous non-AuthZ sink call-sites (raw / interpolated SQL, template / expression evaluation, outbound fetchers
+ *     taking a non-literal request-derived URL) as `file:line sinkClass` only — no source text is ever copied;
+ *   - sibling auth-guard asymmetry (structural): a file where >= 2 route handlers share a wrapper (middleware,
+ *     decorator, `Depends(..)`, `.use(..)`-derived builder) and >= 1 sibling handler omits it (auth-infra / public
+ *     handlers like login or health are never counted as unguarded).
+ * The index is a lead map, never a finding: every trace still closes through emit_blueprint -> live verification.
+ */
+import {
+  buildRepoSourceIndex,
+  type RepoSourceFile,
+  type RepoSourceIndex,
+} from '../discovery/audit/data-access-obligations.ts'
+import {
+  resolveDataAccessObligationScanBudgets,
+  SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
+} from '../run-safety-budgets.ts'
+
+export type CodeAuditorSinkClass = 'sql_interpolation' | 'template_eval' | 'outbound_fetch'
+
+export interface CodeAuditorSinkSite {
+  readonly file: string
+  readonly line: number
+  readonly sinkClass: CodeAuditorSinkClass
+}
+
+export interface CodeAuditorGuardAsymmetry {
+  readonly file: string
+  /** The sibling wrapper (middleware / decorator / derived builder identifier) the unguarded handlers omit. */
+  readonly wrapper: string
+  readonly guardedHandlers: number
+  /** 1-based lines of the handlers that omit the guard their siblings enforce. */
+  readonly unguardedLines: readonly number[]
+}
+
+export interface CodeAuditorSinkIndex {
+  readonly sinks: readonly CodeAuditorSinkSite[]
+  readonly guardAsymmetries: readonly CodeAuditorGuardAsymmetry[]
+  readonly filesScanned: number
+  /** The repo walk hit a file / byte ceiling (structured truncation telemetry, never silent). */
+  readonly truncated: boolean
+}
+
+// ---- sink detection --------------------------------------------------------------------------------------------
+
+const isCommentLine = (line: string): boolean => /^\s*(\/\/|#(?!\{)|\*|\/\*|--)/.test(line)
+
+/** The call's argument text carries string interpolation / concatenation (not a constant literal). */
+function hasInterpolation(args: string): boolean {
+  return (
+    /`[^`]*\$\{/.test(args) ||
+    /#\{/.test(args) ||
+    /\bf["']/.test(args) ||
+    /["']\s*%\s*[\w(]/.test(args) ||
+    /\.format\s*\(/.test(args) ||
+    /["']\s*\+\s*\w/.test(args) ||
+    /\w\s*\+\s*["']/.test(args) ||
+    /\bString\.format\s*\(|\bsprintf\s*\(|\bfmt\.Sprintf\s*\(/.test(args)
+  )
+}
+
+const SQL_KEYWORD = /\b(select|insert|update|delete|where|order\s+by|group\s+by)\b/i
+
+/** Always-unsafe raw SQL entrypoints (dynamic string by contract). */
+const SQL_UNSAFE_ALWAYS: readonly RegExp[] = [
+  /\$(queryRawUnsafe|executeRawUnsafe)\s*\(/,
+  /\bfind_by_sql\s*\(\s*["'][^"']*#\{/,
+]
+/** ORM fragments / raw helpers: unsafe only when the argument is interpolated. */
+const ORM_FRAGMENT_METHODS: ReadonlySet<string> = new Set([
+  'where',
+  'order',
+  'group',
+  'having',
+  'joins',
+  'reorder',
+  'pluck',
+  'select',
+])
+const SQL_EXECUTOR_METHODS: ReadonlySet<string> = new Set([
+  'execute',
+  'executeQuery',
+  'executeUpdate',
+  'query',
+  'exec',
+  'rawQuery',
+  'createNativeQuery',
+  'createQuery',
+])
+/** `.name(` / bare `name(` calls on the line, with the index of the call. */
+function methodCalls(
+  line: string,
+): Array<{ readonly name: string; readonly index: number; readonly argStart: number }> {
+  const out: Array<{ readonly name: string; readonly index: number; readonly argStart: number }> =
+    []
+  for (const m of line.matchAll(/(?:^|[\s.(=!,])([A-Za-z_]\w*)\s*\(/g)) {
+    out.push({ name: m[1]!, index: m.index, argStart: m.index + m[0].length })
+  }
+  return out
+}
+const SQL_UNSAFE_WHEN_INTERPOLATED: readonly RegExp[] = [
+  /\bArel\.sql\s*\(/,
+  /(^|[^\w])raw\s*\(/,
+  /\b(extra|RawSQL)\s*\(/,
+]
+/** Generic executors: unsafe only with an interpolated argument that is visibly SQL. */
+const SQL_EXECUTORS: readonly RegExp[] = [/\bexecute_sql\s*\(/]
+
+function isSqlSink(line: string): boolean {
+  if (SQL_UNSAFE_ALWAYS.some(re => re.test(line))) return true
+  for (const re of SQL_UNSAFE_WHEN_INTERPOLATED) {
+    const m = re.exec(line)
+    if (m && hasInterpolation(line.slice(m.index))) return true
+  }
+  for (const call of methodCalls(line)) {
+    const args = line.slice(call.argStart)
+    if (ORM_FRAGMENT_METHODS.has(call.name) && /^\s*["'`]/.test(args) && hasInterpolation(args))
+      return true
+    if (SQL_EXECUTOR_METHODS.has(call.name) && hasInterpolation(args) && SQL_KEYWORD.test(line))
+      return true
+  }
+  for (const re of SQL_EXECUTORS) {
+    const m = re.exec(line)
+    if (m && hasInterpolation(line.slice(m.index)) && SQL_KEYWORD.test(line)) return true
+  }
+  return false
+}
+
+const TEMPLATE_EVAL: readonly RegExp[] = [
+  /\brender_template_string\s*\(/,
+  /\bjinja2\.Template\s*\(/,
+  /\.from_string\s*\(/,
+  /\bnew\s+Function\s*\(/,
+  /(^|[^\w.$])eval\s*\(/,
+  /\bvm\.runIn(New|This)?Context\s*\(/,
+  /\bVelocity\.evaluate\s*\(|\bVelocityEngine\b/,
+  /\bGroovyShell\b|\bGroovyClassLoader\b/,
+  /\bSpelExpressionParser\b/,
+  /\bERB\.new\s*\(/,
+  /\binstance_eval\s*\(|\bclass_eval\s*\(/,
+]
+
+const OUTBOUND_FETCH: readonly RegExp[] = [
+  /\brequests\.(get|post|put|patch|delete|head|request)\s*\(/,
+  /\burllib\.request\.urlopen\s*\(|(^|[^\w.])urlopen\s*\(/,
+  /\bhttpx\.(get|post|put|request|stream)\s*\(/,
+  /(^|[^\w.])fetch\s*\(/,
+  /\baxios(\.(get|post|put|patch|delete|head|request))?\s*\(/,
+  /\bgot(\.(get|post))?\s*\(/,
+  /\bNet::HTTP\.(get|get_response|start|post_form)\b|\bURI\.open\s*\(|\bHTTParty\.(get|post)\s*\(/,
+  /\.(getForObject|getForEntity|postForObject|exchange)\s*\(/,
+  /\bnew\s+URL\s*\([^)]*\)\s*\.openConnection\s*\(/,
+  /\bhttp\.(Get|Post|Head)\s*\(/,
+]
+/** Request-derived identifiers an outbound URL argument must mention (literal-only URLs are never sinks). */
+const REQUEST_TOKENS: ReadonlySet<string> = new Set([
+  'req',
+  'request',
+  'params',
+  'query',
+  'body',
+  'args',
+  'form',
+  'input',
+  'url',
+  'uri',
+  'target',
+  'link',
+  'callback',
+  'webhook',
+  'endpoint',
+  'host',
+  'src',
+  'href',
+  'redirect',
+  'dest',
+  'destination',
+  'feed',
+  'image',
+  'avatar',
+])
+/** Client-rendered component files: an outbound fetch there runs in the browser, never a server-side fetcher. */
+const CLIENT_COMPONENT_EXTS: ReadonlySet<string> = new Set(['.tsx', '.jsx', '.vue', '.svelte'])
+
+function isOutboundFetchSink(line: string): boolean {
+  for (const re of OUTBOUND_FETCH) {
+    const m = re.exec(line)
+    if (!m) continue
+    const args = line.slice(m.index + m[0].length).trimStart()
+    // A pure constant URL literal (no interpolation) is not request-derived.
+    if (/^(["'])[^"'`]*\1\s*[,)]/.test(args) || /^`[^`$]*`\s*[,)]/.test(args)) continue
+    const words = args.split(/[^A-Za-z_]+/).map(w => w.toLowerCase())
+    if (
+      words.some(w => REQUEST_TOKENS.has(w) || [...REQUEST_TOKENS].some(t => w.endsWith(`_${t}`)))
+    )
+      return true
+    if (/[a-z](Url|Uri|Host|Endpoint|Target|Link)\b/.test(args)) return true
+  }
+  return false
+}
+
+function sinkClassOf(line: string, ext: string): CodeAuditorSinkClass | null {
+  if (isSqlSink(line)) return 'sql_interpolation'
+  if (TEMPLATE_EVAL.some(re => re.test(line))) return 'template_eval'
+  if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line)) return 'outbound_fetch'
+  return null
+}
+
+// ---- sibling auth-guard asymmetry (structural) -----------------------------------------------------------------
+//
+// Guards are recognized by STRUCTURE, never by name: each route handler's wrappers are the middleware arguments
+// between its path and its handler (Express-style), its non-route decorators and `Depends(..)` parameters
+// (Flask / Django / FastAPI / Spring / Nest), or a `.use(..)`-derived procedure builder (tRPC). A wrapper applied to
+// >= 2 sibling handlers in the same file but missing on >= 1 sibling is the asymmetry lead.
+
+/** Handlers that are legitimately public (auth bootstrap, health, inbound webhooks) never count as unguarded. */
+const PUBLIC_HANDLER_TOKENS: ReadonlySet<string> = new Set([
+  'login',
+  'logout',
+  'signin',
+  'signup',
+  'register',
+  'health',
+  'healthz',
+  'ping',
+  'status',
+  'forgot',
+  'reset',
+  'callback',
+  'webhook',
+  'webhooks',
+  'oauth',
+  'csrf',
+  'metrics',
+  'version',
+])
+/** Whole-word (camelCase / path segment aware) match, so language keywords like `public` never count. */
+const isPublicHandler = (text: string): boolean =>
+  text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some(t => PUBLIC_HANDLER_TOKENS.has(t))
+
+const JS_ROUTE_CALL =
+  /\b(app|router|api|routes?|server|[a-z]\w*Router)\.(get|post|put|patch|delete|all)\s*\(/
+const PROCEDURE_ENTRY = /^\s*['"]?\w+['"]?\s*:\s*([A-Za-z_]\w*)\s*\./
+/** `name = base.use(..)` — a middleware-derived builder (tRPC `protectedProcedure = t.procedure.use(..)`). */
+const DERIVED_BUILDER = /\b([A-Za-z_]\w*)\s*=\s*[\w.]+\.use\s*\(/g
+/** Route decorator names, matched case-insensitively (`@app.get`, `@GetMapping`, `@Post()`, `@api_view`, `@Query`). */
+const ROUTE_DECORATOR_NAMES: ReadonlySet<string> = new Set([
+  'route',
+  'get',
+  'post',
+  'put',
+  'patch',
+  'delete',
+  'api_view',
+  'action',
+  'getmapping',
+  'postmapping',
+  'putmapping',
+  'patchmapping',
+  'deletemapping',
+  'requestmapping',
+  'query',
+  'mutation',
+])
+const decoratorName = (line: string): string | null =>
+  /^\s*@((?:\w+\.)*\w+)/.exec(line)?.[1] ?? null
+const isRouteDecorator = (line: string): boolean => {
+  const name = decoratorName(line)
+  return name !== null && ROUTE_DECORATOR_NAMES.has((name.split('.').pop() ?? name).toLowerCase())
+}
+/** Signature-only annotations that never gate access. */
+const NON_GATING_DECORATORS: ReadonlySet<string> = new Set([
+  'Override',
+  'staticmethod',
+  'classmethod',
+  'property',
+])
+const DEF_LINE =
+  /^\s*(export\s+)?(public\s+|private\s+|protected\s+)?(async\s+)?(def|function|fun|\w[\w<>,\s]*\s+\w+\s*\(|\w+\s*\()/
+
+interface HandlerSite {
+  readonly line: number
+  readonly wrappers: ReadonlySet<string>
+  readonly publicHandler: boolean
+}
+
+const parenDepth = (text: string): number =>
+  (text.match(/\(/g) ?? []).length - (text.match(/\)/g) ?? []).length
+
+/** Split a call's argument text at top-level commas (string literals and nested brackets are respected). */
+function topLevelArgs(text: string): string[] {
+  const args: string[] = []
+  let depth = 0,
+    quote: string | null = null,
+    cur = ''
+  for (const ch of text) {
+    if (quote) {
+      cur += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch
+    else if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) break
+      depth -= 1
+    } else if (ch === ',' && depth === 0) {
+      args.push(cur.trim())
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim()) args.push(cur.trim())
+  return args
+}
+
+/** Leading identifier chain of a middleware argument (`passport.authenticate('jwt')` -> `passport.authenticate`). */
+const calleeOf = (arg: string): string | null =>
+  /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)/.exec(arg)?.[1] ?? null
+
+function jsRouteSite(lines: readonly string[], i: number, m: RegExpExecArray): HandlerSite {
+  // Middleware may wrap onto the next lines: read until the call's argument list closes (bounded lookahead).
+  let span = lines[i]!.slice(m.index + m[0].length)
+  for (let k = i + 1; k < lines.length && k - i <= 2 && parenDepth(`(${span}`) > 0; k += 1)
+    span += ` ${lines[k]!}`
+  const args = topLevelArgs(span)
+  const wrappers = new Set<string>()
+  for (const arg of args.slice(1, -1)) {
+    const callee = calleeOf(arg)
+    if (callee && callee !== 'async' && callee !== 'function') wrappers.add(callee)
+  }
+  return { line: i + 1, wrappers, publicHandler: isPublicHandler(args[0] ?? '') }
+}
+
+function decoratedSite(decorators: readonly string[], start: number, defLine: string): HandlerSite {
+  const wrappers = new Set<string>()
+  for (const d of decorators) {
+    const name = decoratorName(d)
+    if (name && !isRouteDecorator(d) && !NON_GATING_DECORATORS.has(name)) wrappers.add(name)
+  }
+  for (const dep of defLine.matchAll(/\bDepends\(\s*([A-Za-z_][\w.]*)/g))
+    wrappers.add(`Depends(${dep[1]!})`)
+  return {
+    line: start,
+    wrappers,
+    publicHandler: isPublicHandler(`${decorators.join(' ')} ${defLine}`),
+  }
+}
+
+function handlerSites(file: RepoSourceFile, derivedBuilders: ReadonlySet<string>): HandlerSite[] {
+  const lines = file.text.split('\n')
+  const out: HandlerSite[] = []
+  let decorators: string[] = []
+  let decoratorStart = 0
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!
+    if (isCommentLine(line) && !/^\s*@/.test(line)) continue
+    const js = /^\s*@/.test(line) ? null : JS_ROUTE_CALL.exec(line)
+    if (js && /^\s*["'`]/.test(line.slice(js.index + js[0].length))) {
+      out.push(jsRouteSite(lines, i, js))
+      continue
+    }
+    const proc = PROCEDURE_ENTRY.exec(line)
+    if (proc && /\.(query|mutation|subscription|use|input)\s*\(/.test(line)) {
+      const wrappers = new Set<string>()
+      if (derivedBuilders.has(proc[1]!)) wrappers.add(proc[1]!)
+      for (const use of line.matchAll(/\.use\s*\(\s*([A-Za-z_]\w*)/g)) wrappers.add(use[1]!)
+      out.push({ line: i + 1, wrappers, publicHandler: isPublicHandler(line.split(':')[0] ?? '') })
+      continue
+    }
+    if (decorators.length > 0 && parenDepth(decorators[decorators.length - 1]!) > 0) {
+      // Decorator arguments wrapped onto the next line(s): fold them into the open decorator.
+      decorators[decorators.length - 1] += ` ${line.trim()}`
+      continue
+    }
+    if (/^\s*@/.test(line)) {
+      if (decorators.length === 0) decoratorStart = i + 1
+      decorators.push(line)
+      continue
+    }
+    if (decorators.length > 0 && line.trim() !== '') {
+      if (decorators.some(isRouteDecorator) && DEF_LINE.test(line) && !/\bclass\b/.test(line)) {
+        out.push(decoratedSite(decorators, decoratorStart, line))
+      }
+      decorators = []
+    }
+  }
+  return out
+}
+
+function guardAsymmetryOf(
+  file: RepoSourceFile,
+  derivedBuilders: ReadonlySet<string>,
+): CodeAuditorGuardAsymmetry | null {
+  const sites = handlerSites(file, derivedBuilders)
+  const counts = new Map<string, number>()
+  for (const s of sites) for (const w of s.wrappers) counts.set(w, (counts.get(w) ?? 0) + 1)
+  let best: CodeAuditorGuardAsymmetry | null = null
+  for (const [wrapper, guarded] of counts) {
+    if (guarded < 2 || guarded >= sites.length) continue
+    const unguardedLines = sites
+      .filter(s => !s.wrappers.has(wrapper) && !s.publicHandler)
+      .map(s => s.line)
+    if (unguardedLines.length === 0) continue
+    if (!best || guarded > best.guardedHandlers)
+      best = { file: file.rel, wrapper, guardedHandlers: guarded, unguardedLines }
+  }
+  return best
+}
+
+function derivedBuildersOf(index: RepoSourceIndex): Set<string> {
+  const out = new Set<string>()
+  for (const f of index.files) for (const m of f.text.matchAll(DERIVED_BUILDER)) out.add(m[1]!)
+  return out
+}
+
+// ---- index + render --------------------------------------------------------------------------------------------
+
+/** Scan an already-walked repo source index (pure; no I/O). */
+export function scanCodeAuditorSinks(index: RepoSourceIndex): CodeAuditorSinkIndex {
+  const sinks: CodeAuditorSinkSite[] = []
+  const guardAsymmetries: CodeAuditorGuardAsymmetry[] = []
+  const derivedBuilders = derivedBuildersOf(index)
+  for (const file of index.files) {
+    const lines = file.text.split('\n')
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!
+      if (isCommentLine(line)) continue
+      const sinkClass = sinkClassOf(line, file.ext)
+      if (sinkClass !== null) sinks.push({ file: file.rel, line: i + 1, sinkClass })
+    }
+    const asym = guardAsymmetryOf(file, derivedBuilders)
+    if (asym) guardAsymmetries.push(asym)
+  }
+  return { sinks, guardAsymmetries, filesScanned: index.files.length, truncated: index.truncated }
+}
+
+/** Walk `repoDir` once under the resolved DAO scan budgets and build the sink index (missing repo => empty index). */
+export function buildCodeAuditorSinkIndex(repoDir: string): CodeAuditorSinkIndex {
+  return scanCodeAuditorSinks(
+    buildRepoSourceIndex(repoDir, resolveDataAccessObligationScanBudgets()),
+  )
+}
+
+const SINK_CLASS_ORDER: readonly CodeAuditorSinkClass[] = [
+  'sql_interpolation',
+  'template_eval',
+  'outbound_fetch',
+]
+
+/** Round-robin across sink classes so one noisy class never crowds the others out of the rendered lane. */
+function interleaveByClass(sinks: readonly CodeAuditorSinkSite[]): CodeAuditorSinkSite[] {
+  const byClass = SINK_CLASS_ORDER.map(c => sinks.filter(s => s.sinkClass === c))
+  const out: CodeAuditorSinkSite[] = []
+  for (let k = 0; out.length < sinks.length; k += 1) {
+    for (const lane of byClass) if (k < lane.length) out.push(lane[k]!)
+  }
+  return out
+}
+
+/** Compact `file:line class` render for the auditor's system prefix; empty string when nothing was found. */
+export function renderCodeAuditorSinkIndex(index: CodeAuditorSinkIndex): string {
+  if (index.sinks.length === 0 && index.guardAsymmetries.length === 0) return ''
+  const max = SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX
+  const out: string[] = [
+    `## Pre-indexed sink map ($0 static scan of ${index.filesScanned} files${index.truncated ? ', walk truncated' : ''}; ` +
+      'leads only: trace input -> sink before emitting)',
+  ]
+  if (index.sinks.length > 0) {
+    out.push(`### Dangerous sink call-sites (${index.sinks.length})`)
+    const ordered = interleaveByClass(index.sinks)
+    out.push(...ordered.slice(0, max).map(s => `- ${s.file}:${s.line} ${s.sinkClass}`))
+    if (ordered.length > max) out.push(`- …+${ordered.length - max} more (grep_source)`)
+  }
+  if (index.guardAsymmetries.length > 0) {
+    out.push(`### Sibling auth-guard asymmetry (${index.guardAsymmetries.length} file(s))`)
+    const ranked = [...index.guardAsymmetries].sort((a, b) => b.guardedHandlers - a.guardedHandlers)
+    out.push(
+      ...ranked
+        .slice(0, max)
+        .map(
+          a =>
+            `- ${a.file}: ${a.guardedHandlers} sibling(s) wrapped by ${a.wrapper}; missing at line ${a.unguardedLines.join(', ')}`,
+        ),
+    )
+    if (ranked.length > max) out.push(`- …+${ranked.length - max} more (read_source)`)
+  }
+  return out.join('\n')
+}
