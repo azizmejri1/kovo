@@ -135,6 +135,8 @@ export interface VerifyScriptOptions {
   fastFailOnAttempt1?: boolean
   /** Explicit opt-in to execute Attempt 2 and compare cross-attempt causal fingerprints (default: false — 1x clean host-signed replay). */
   doubleReplay?: boolean
+  /** Class-aware repair hint for `claims_missing` / execution failures (default: the AuthZ `KOVO_VERIFY_USAGE_HINT`). */
+  usageHint?: string
 }
 
 function summarizeNonSecretHttpShape(transcript: TranscriptStore, record: ReturnType<TranscriptStore['list']>[number]): string | null {
@@ -440,7 +442,7 @@ export async function verifyScript(options: VerifyScriptOptions): Promise<Verify
     && (first.report.rejectedBy === 'execution' || first.report.rejectedBy === 'checkpoint')
   const second = (runDoubleReplay && !fastFailFirst) ? await runAttemptSafe(options, 2, nonces[1]) : null
   return evaluateScriptReplayVerdict(
-    { first, second, doubleReplay: runDoubleReplay, aliasHits, usageHint: KOVO_VERIFY_USAGE_HINT },
+    { first, second, doubleReplay: runDoubleReplay, aliasHits, usageHint: options.usageHint?.trim() || KOVO_VERIFY_USAGE_HINT },
     { redact, stderrPreview: raw => redactStderrPreview(raw) },
   )
 }

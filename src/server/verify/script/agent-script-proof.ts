@@ -401,6 +401,7 @@ export async function runAgentScriptProof(params: AgentScriptProofParams): Promi
     signal: params.signal,
     fastFailOnAttempt1: true,
     ...(useDoubleReplay ? { doubleReplay: true } : {}),
+    ...(params.usageHint ? { usageHint: params.usageHint } : {}),
   })
   const transcriptDigests = verdict.attempts.map(attempt => attempt.transcriptDigest).filter(Boolean)
 

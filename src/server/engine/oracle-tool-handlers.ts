@@ -25,6 +25,7 @@ import { adjudicateTranscriptWithChoreography, mergePathAndQuery, type Experimen
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, scriptWitnessFallback, type ScriptProofAdjudication, type ScriptWitnessFallback } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
+import { nonAuthzScriptUsageHint } from '../verify/compiler/non-authz-trace-verify.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
@@ -122,12 +123,13 @@ const SCRIPT_DIAG_HINT_REASONS: ReadonlySet<string> = new Set(['claims_missing',
 function extractRedactedScriptDiagnostics(
   proof: AgentScriptProofResult,
   secrets: readonly NamedSecret[],
+  fallbackHint: string = SUBMIT_SCRIPT_USAGE_HINT,
 ): { readonly stderrPreview?: string; readonly usageHint?: string } {
   const rawStderr = proof.verdict.stderrPreview?.trim()
     || proof.verdict.attempts.map(a => (typeof a.stderr === 'string' ? a.stderr.trim() : '')).filter(Boolean).join('\n')
   const stderrPreview = rawStderr ? redact(rawStderr, secrets).trim().slice(0, 400) : ''
   const rawHint = proof.verdict.usageHint?.trim()
-    || (SCRIPT_DIAG_HINT_REASONS.has(proof.verdict.reason) ? SUBMIT_SCRIPT_USAGE_HINT : '')
+    || (SCRIPT_DIAG_HINT_REASONS.has(proof.verdict.reason) ? fallbackHint : '')
   const usageHint = rawHint ? redact(rawHint, secrets).trim().slice(0, 320) : ''
   return { ...(stderrPreview ? { stderrPreview } : {}), ...(usageHint ? { usageHint } : {}) }
 }
@@ -303,6 +305,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
 
   const submitVerifyScript: SubmitVerifyScriptHandler = Object.assign(
     async (args: SubmitVerifyScriptArgs): Promise<SubmitVerifyScriptOutcome> => {
+      // Class-aware repair hint: a non-AuthZ class (sqli_boolean -> ctx.prove.booleanDiff) never gets the AuthZ idiom.
+      const classHint = nonAuthzScriptUsageHint(args.vulnClass), scriptHint = classHint ?? SUBMIT_SCRIPT_USAGE_HINT
       // Every rejection carries enum-only `failedStage` / `rejectedBy` codes; reason text stays redacted and is never a code source.
       const emit = (confirmed: boolean, reason: string, composite: boolean, codes: V9VerifyRejectCodes | null, errorCode: string | null = null, findingId: string | null = null, extraDetail?: Record<string, unknown>): void => {
         try {
@@ -315,7 +319,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
       const reject = (errorCode: string | null, rawReason: string, codes: V9VerifyRejectCodes, diag?: { readonly stderrPreview?: string; readonly usageHint?: string }, extraDetail?: Record<string, unknown>, adj?: ScriptProofAdjudication | null): SubmitVerifyScriptOutcome => {
         const reason = redact(rawReason, secrets).slice(0, 240)
         // Event detail gets enum values only (never hint prose); adjudicated transcripts never surface the legacy claim-DSL hint.
-        const missingFacts: MissingFactSlot[] = adj?.missingFact ? [adj.missingFact] : [], usageHint = adj ? (adj.recoveryHint ?? SUBMIT_SCRIPT_USAGE_HINT) : diag?.usageHint
+        const missingFacts: MissingFactSlot[] = adj?.missingFact ? [adj.missingFact] : []
+        const usageHint = adj ? (adj.recoveryHint ?? scriptHint) : diag?.usageHint
         emit(false, reason, false, codes, errorCode, null, { ...(extraDetail ?? {}), ...(adj ? { adjudicationTrigger: adj.trigger, adjudicatorPath: adj.adjudicatorPath, missingFacts } : {}) })
         return {
           confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes,
@@ -326,7 +331,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
       }
       const check = validateVerifyScript(args.script)
       if (!check.ok) {
-        return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT, { usageHint: SUBMIT_SCRIPT_USAGE_HINT })
+        const codes = SUBMIT_PREFLIGHT_REJECT_CODES.INVALID_VERIFY_SCRIPT
+        return reject('INVALID_VERIFY_SCRIPT', check.reason ?? 'invalid script', codes, { usageHint: scriptHint })
       }
       if (isOperatorBudgetExhausted()) {
         throw new BudgetExceededError('Operator run spend or request budget exceeded.')
@@ -360,7 +366,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           assignmentId: assignment.id,
           targetOrigins: approvedOrigins,
           signal: host.signal,
-          canaryBroker: host.canaryBroker,
+          canaryBroker: host.canaryBroker, ...(classHint ? { usageHint: classHint } : {}),
           capabilityVault: custody.vault, ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), // script tenancy mints must reach the adjudicator's ledger
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
@@ -394,7 +400,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           rejectedScriptDigests.add(scriptLoopKey)
           const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
           tapScriptProofRejection(deps.leadTap, adj, proof, args.vulnClass) // C19 W1 silent tap (response unchanged)
-          const rejected = reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets), undefined, adj)
+          const rejected = reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets, scriptHint), undefined, adj)
           const witnessFallback = scriptWitnessFallback(proof, adj, run.id) // C25 Mode-D: host witness replay, not claims_missing
           return witnessFallback ? { ...rejected, witnessFallback } : rejected
         }
@@ -408,7 +414,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         const rawMsg = err instanceof Error ? err.message : String(err)
         return reject('VERIFY_SCRIPT_ERROR', rawMsg, classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }), {
           stderrPreview: redact(rawMsg, secrets).slice(0, 400),
-          usageHint: SUBMIT_SCRIPT_USAGE_HINT,
+          usageHint: scriptHint,
         })
       }
     },

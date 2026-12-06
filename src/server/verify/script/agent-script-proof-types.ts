@@ -49,6 +49,8 @@ export interface AgentScriptProofParams {
   compositeVerifyOptions?: Omit<CompositeVerifyOptions, 'signingKey'>
   /** Explicit opt-in to run Attempt 2 and compare cross-attempt fingerprints (default: false — 1x clean host-signed replay). */
   doubleReplay?: boolean
+  /** Class-aware repair hint surfaced on `claims_missing` / execution failures (default: the AuthZ usage hint). */
+  usageHint?: string
   /** Run-scoped tenancy mint ledger: script `ctx.canary.mint({ purpose })` mints land where the transcript adjudicator reads them (session-local when omitted). */
   hostMintLedger?: VerifyRpcSessionOptions['hostMintLedger']
   /** Run FindingSink for host-settled universal `ctx.prove.*` confirmations (absent => verdict returned to the script only). */

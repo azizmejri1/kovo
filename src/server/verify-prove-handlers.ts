@@ -50,16 +50,17 @@ import {
   renderedExpressionCarrier,
   timingDoseCustodyRequest,
 } from './verify/inline/non-authz-dispatch.ts'
+import { shapeDifferentialArgs } from './verify/inline/differential-arg-shaping.ts'
 
 export type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from './verify/inline/verify-prove-handlers-shared.ts'
 export { handleProveAccessBoundary, handleProvePersistedMutation } from './verify/inline/verify-prove-handlers-boundary.ts'
 export { handleProveOob, handleProveRace } from './verify/inline/verify-prove-handlers-oob-race.ts'
 export { handleProveSignedUrlMint } from './verify/inline/verify-prove-handlers-signed-url.ts'
 
-export async function handleProveDifferential(host: ProveHandlerHost, args: Record<string, unknown>, nonce: string): Promise<unknown> {
-  if (args.control === undefined || args.control === null || args.variant === undefined || args.variant === null) {
-    throw new Error('prove_boolean_or_timing_diff requires `control` and `variant`.')
-  }
+export async function handleProveDifferential(host: ProveHandlerHost, rawArgs: Record<string, unknown>, nonce: string): Promise<unknown> {
+  const shaped = shapeDifferentialArgs(rawArgs) // arm aliases + shared request fields + JSON-body arms (one shape table)
+  if (!shaped.ok) throw new Error(shaped.error)
+  const args = shaped.args
   const mode: 'boolean' | 'timing' = args.mode === 'timing' ? 'timing' : 'boolean'
   const session = typeof args.session === 'string' && args.session ? args.session : `diff-${mode}`
   const message = typeof args.message === 'string' && args.message ? args.message : undefined

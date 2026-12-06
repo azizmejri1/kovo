@@ -20,10 +20,11 @@ import {
   type AdjudicatorBugClass, type MissingFactSlot, type TranscriptAdjudicationOutcome,
 } from './transcript-adjudicator.ts'
 import type { V11IdentityBindingClaim, V11KisSink } from './v11-claim-adjudicator.ts'
+import { adjudicateScriptNonAuthzCustody, scriptNonAuthzCustodyOracleFor } from './script-nonauthz-custody.ts'
 
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
 export type ScriptProofAdjudicationTrigger =
-  | 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class' | 'rbac_role_premise'
+  | 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class' | 'rbac_role_premise' | 'non_authz_custody_class'
 
 /** Confirmation-kernel evaluator behind a Mode-D script class that has no single-hop receipt rule. */
 export type ScriptKernelOracle = 'identity_binding' | 'jwt_oauth_bypass'
@@ -105,6 +106,8 @@ function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): bool
  *     (zero agent-declared causal edges, or a tenancy/RBAC/anon class) — never a multi-hop chain verdict.
  *   - `kernel_oracle_class`: a `claims_missing` / `receipt_unbuildable` script whose class (`identity_binding`,
  *     `jwt_oauth`) has no single-hop receipt rule but does have a confirmation-kernel evaluator.
+ *   - `non_authz_custody_class`: a claim-less script whose non-AuthZ class (`sqli_boolean`, `blind_time_*`) has no
+ *     single-hop receipt rule but a host-stamped custody kernel family (`script-nonauthz-custody.ts`).
  *   - `rbac_role_premise`: a same-tenant RBAC / BFLA script (e.g. `ctx.prove.isolation({ vulnClass: 'bfla' })`) whose
  *     single-hop receipt rejected it. That 1-node envelope never sees the host role premises, so its verdict is
  *     uninformed; the transcript adjudicator re-runs the untouched `intra_tenant_rbac_bfla` kernel WITH them (a denied
@@ -118,6 +121,7 @@ export function scriptProofAdjudicationTrigger(
   if (proof.receipt?.verification.confirmed === true || proof.compositeReceipt?.verification.confirmed === true) return null
   if (!hasTranscriptEvidence(proof.hostTranscript)) return null
   if (KERNEL_ORACLE_CLASS_REASONS.has(proof.verdict.reason) && scriptKernelOracleFor(vulnClassHint)) return 'kernel_oracle_class'
+  if (proof.verdict.reason === 'claims_missing' && scriptNonAuthzCustodyOracleFor(vulnClassHint)) return 'non_authz_custody_class'
   if (proof.verdict.reason === 'claims_missing') return 'claims_missing'
   if (proof.verdict.rejectedBy === 'receipt' && bugClassFromVulnClassHint(vulnClassHint) === 'authz_rbac') return 'rbac_role_premise'
   const comp = proof.compositeReceipt
@@ -157,6 +161,11 @@ export function adjudicateScriptProofTranscript(input: {
     const slotHint = out.missingFact ? describeMissingFactRecovery(out.missingFact) : ''
     const recoveryHint = [slotHint, SCRIPT_KERNEL_ORACLE_REPLAY_HINT[kernelOracle]].filter(Boolean).join(' ')
     return { ...out, recoveryHint, trigger }
+  }
+  const custodyOracle = trigger === 'non_authz_custody_class' ? scriptNonAuthzCustodyOracleFor(input.vulnClassHint) : null
+  if (custodyOracle) {
+    const origins = hostExchangeOrigins(input.proof.transcriptRecords)
+    return { ...adjudicateScriptNonAuthzCustody(custodyOracle, input.proof.hostTranscript, input.runId, origins), trigger }
   }
   const hint = input.vulnClassHint?.trim()
     || (trigger === 'single_boundary_composite' ? input.proof.compositeReceipt?.receipt.terminalVulnClass : undefined)
