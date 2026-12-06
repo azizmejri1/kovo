@@ -11,7 +11,13 @@
  * unquoted, never spans), and a `variables` value that is not a legal GraphQL Name (`audit-key`, `v1.2`) can never be an
  * enum value, so neither is a closed-set literal. The attacker's reuse check compares carried slot VALUES, never the
  * GraphQL document text (operation names / selection sets would otherwise shadow every victim label).
+ *
+ * Client-authored slugs: a digit-bearing value under a non-id key (`name: "kovo-team-org-a-20261205"`) is id-shaped, so
+ * it never outranks free text. It seeds only as an additive last resort (no free-text slot in any setup step) when it is
+ * slug-shaped (>= `SLUG_MIN_SEGMENTS` segments, >= `SLUG_MIN_WORDS` alphabetic words, never a UUID) and the host fact log
+ * shows the client authored it: its first sighting is a request, never a server response (a minted ref stays `id_ref`).
  */
+import type { HostFactLog } from '../../host-fact-log.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { TENANCY_CANARY_RE } from '../inline/choreograph-primitives.ts'
@@ -23,6 +29,11 @@ const ENUM_TOKEN_CHARS = 32
 // kovo-cap: render:fewest separator-joined segments of a free-text slug (`kovo-ub-org-a-task`); shorter lower-case
 // tokens (`in_progress`, `high`) stay closed-set enum literals
 const SLUG_MIN_SEGMENTS = 3
+// kovo-cap: render:fewest alphabetic words (>= 3 letters) of a client-authored slug; `prj_a_4410` / `us-east-1` stay refs
+const SLUG_MIN_WORDS = 2
+const SLUG_WORD_RE = /^[a-z]{3,}$/i
+const SLUG_SEPARATOR_RE = /[_.:-]/
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const UPPER_TOKEN_RE = /^[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*$/
 const LOWER_TOKEN_RE = /^[a-z0-9]+(?:[_.:-][a-z0-9]+)*$/
 const URL_OR_PATH_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|\/|www\.)/i
@@ -49,7 +60,7 @@ export const stringBodyLeaves = (tpl: CompiledRequestTemplate): SlotNode[] =>
       l.value.length > 0,
   )
 
-const slotKey = (slotPath: string): string =>
+export const slotKey = (slotPath: string): string =>
   slotPath
     .split(/[./[\]]+/)
     .filter(Boolean)
@@ -114,6 +125,42 @@ function seedRejection(leaf: SlotNode): SeedRejection | null {
 
 const isSeedableLeaf = (leaf: SlotNode): boolean => seedRejection(leaf) === null
 
+const isSlugShaped = (v: string): boolean => {
+  const segs = v.split(SLUG_SEPARATOR_RE)
+  return (
+    !UUID_RE.test(v) &&
+    segs.length >= SLUG_MIN_SEGMENTS &&
+    segs.filter(w => SLUG_WORD_RE.test(w)).length >= SLUG_MIN_WORDS
+  )
+}
+
+/** First sighting of `v` before `step` in the run log: `request` (client-authored), `response` (minted), or `null`. */
+function firstSighting(
+  log: HostFactLog | undefined,
+  step: TraceStep,
+  v: string,
+): 'request' | 'response' | null {
+  for (const f of log?.orderedExchanges() ?? []) {
+    if (f.seq >= step.fact.seq) break
+    if (`${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`.includes(v)) return 'request'
+    if ((f.rawResponseBody ?? '').includes(v)) return 'response'
+  }
+  return null
+}
+
+/** Id-shaped slug (under a non-id key) the target minted: an entity ref the detail names `minted_ref`. */
+function mintedSlug(leaf: SlotNode, step: TraceStep, log: HostFactLog | undefined): boolean {
+  const v = String(leaf.value).trim()
+  return isSlugShaped(v) && firstSighting(log, step, v) === 'response'
+}
+
+/** Client-authored slug the additive last-resort tier may seed (id-shaped by value only, never minted). */
+function isClientSlugLeaf(leaf: SlotNode, step: TraceStep, log: HostFactLog | undefined): boolean {
+  const v = String(leaf.value).trim()
+  const valueOnlyRef = baselineIdKeyKind(slotKey(leaf.path)) === null && isIdShapedValue(v)
+  return valueOnlyRef && isSlugShaped(v) && !mintedSlug(leaf, step, log)
+}
+
 /** Best single slot: whitespace-bearing prose over a slug / token, then the longest value; `null` when none qualify. */
 function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
   const score = (l: SlotNode) => (/\s/.test(String(l.value).trim()) ? 1 : 0)
@@ -127,11 +174,13 @@ function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
  * Seed slot per victim setup step (exactly one path each): a free-text field the terminal response leaks, else one the
  * setup response echoes, else (last resort) a leaked lower-case enum-shaped field. With no leaked / echoed slot in any
  * step, the latest step's best unleaked free-text field. `carried` is the attacker request text (reused values never seed).
+ * Last resort (no free-text slot anywhere): the latest step's client-authored slug (`log` attests it was never minted).
  */
 export function seedSlotsOf(
   setup: readonly TraceStep[],
   carried: string,
   terminalResp: string,
+  log?: HostFactLog,
 ): Map<TraceStep, string[]> {
   const out = new Map<TraceStep, string[]>()
   const free = (ls: readonly SlotNode[]) => ls.filter(l => !isClosedSetLeaf(l))
@@ -151,25 +200,41 @@ export function seedSlotsOf(
     const pick = bestSlot(free(seedable(s)))
     if (pick) return new Map([[s, [pick.path]]])
   }
+  if (!log) return out
+  for (const s of [...setup].reverse()) {
+    const slugs = stringBodyLeaves(s.tpl).filter(
+      l => !carried.includes(String(l.value)) && isClientSlugLeaf(l, s, log),
+    )
+    const pick = bestSlot(slugs)
+    if (pick) return new Map([[s, [pick.path]]])
+  }
   return out
 }
 
 /**
  * Actionable `victim_seed_slot_missing` detail: every string body slot of each setup step by its exact slot path
- * (`body.variables.input.type`) with the reason it cannot carry a canary. Paths only, never recorded values.
+ * (`body.variables.input.type`) with the reason it cannot carry a canary (`minted_ref`: a slug the target returned
+ * before the setup sent it). Paths only, never recorded values; the slot list leads so the replay detail cap keeps it.
  */
-export function seedSlotMissingDetail(setup: readonly TraceStep[], carried: string): string {
+export function seedSlotMissingDetail(
+  setup: readonly TraceStep[],
+  carried: string,
+  log?: HostFactLog,
+): string {
   const parts = setup.map(s => {
     const why = stringBodyLeaves(s.tpl).map(l => {
+      const rejection = seedRejection(l)
       const reason = carried.includes(String(l.value))
         ? 'reused_by_attacker'
-        : (seedRejection(l) ?? 'closed_set_literal')
+        : rejection === 'id_ref' && mintedSlug(l, s, log)
+          ? 'minted_ref'
+          : (rejection ?? 'closed_set_literal')
       return `${l.path}=${reason}`
     })
     return `${s.tpl.operationKey} [${why.length > 0 ? why.join(', ') : 'no string body slot'}]`
   })
   return (
-    `victim setup has no free-text body slot to seed (string data not reused by the attacker request): ${parts.join('; ')}` +
-    '; record a victim create carrying a free-text String field the attacker request does not reuse'
+    `no seedable victim setup slot: ${parts.join('; ')}` +
+    '; fix: the victim create needs a free-text String field (name/title/description) the attacker request does not reuse'
   )
 }
