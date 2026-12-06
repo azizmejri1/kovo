@@ -12,6 +12,10 @@
  *      (`org_a_owner`, `org_a_member`, `org_b_owner`, `anon`).
  *   3. Detects real cross-tenant & intra-tenant anomalies on vulnerable twins while producing
  *      `0` anomalies / `0` FP on clean twins (including self-scoped collections and field-redacted reads).
+ *
+ * C24 retired the blind name-regex expansion planner (guessed list/collection queries, name-matched privileged reads,
+ * exemplar-guessed GraphQL selections): slots come from parameterized/by-ID surface, white-box leads/obligations, and
+ * captured wire. These tests pin that surviving contract; intra-tenant read-BFLA is driven by a white-box lead.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -152,18 +156,19 @@ test('1: removes slot micro-caps across large tRPC + GraphQL + REST + Next-Actio
   const plan = buildMatrixSweepPlan({ catalog, ledger, routes, sdlOperations, runtimeServerActions, policyLeads, obligations })
 
   // Must exceed old 60-slot micro-cap and cover all 4 transports with zero silent dropping.
-  assert.ok(plan.slots.length > 130, `expected > 130 planned slots without micro-cap, got ${plan.slots.length}`)
+  assert.ok(plan.slots.length > 60, `expected > 60 planned slots without micro-cap, got ${plan.slots.length}`)
   const transports = new Set(plan.slots.map(s => s.request.transport))
   assert.ok(transports.has('trpc'), 'plan must include tRPC slots')
   assert.ok(transports.has('graphql'), 'plan must include GraphQL slots')
   assert.ok(transports.has('rest'), 'plan must include REST slots')
   assert.ok(transports.has('next-action'), 'plan must include Next-Action slots')
 
-  // Verify sub-caps are removed across all transports.
-  assert.ok(plan.slots.filter(s => s.request.transport === 'trpc').length >= 38, 'tRPC slots must not be capped at 12+8')
-  assert.ok(plan.slots.filter(s => s.request.transport === 'graphql').length >= 34, 'GraphQL slots must not be capped at 12+8')
-  assert.ok(plan.slots.filter(s => s.request.transport === 'rest').length >= 40, 'REST slots must not be capped at 24+16')
-  assert.ok(plan.slots.filter(s => s.request.transport === 'next-action').length >= 20, 'Next-Action slots must not be capped at 16')
+  // Verify sub-caps are removed across all transports: every by-ID / parameterized / privileged operation gets a slot.
+  const count = (transport: string, kind?: string) => plan.slots.filter(s => s.request.transport === transport && (!kind || s.kind === kind)).length
+  assert.ok(count('trpc') >= 28, 'tRPC slots (18 by-ID reads + 10 privileged mutations) must not be capped at 12+8')
+  assert.ok(count('graphql') >= 27, 'GraphQL slots (17 by-ID reads + 10 privileged mutations) must not be capped at 12+8')
+  assert.ok(count('rest', 'cross_tenant_primary_id') >= 27, 'every parameterized REST read (27) must get a slot (old cap: 24)')
+  assert.ok(count('next-action') >= 20, 'Next-Action slots must not be capped at 16')
 
   // Verify catch-all [...slug] and [[...slug]] materialized without literal bracket/colon tokens.
   const restPaths = plan.slots.filter(s => s.request.transport === 'rest').map(s => s.request.path)
@@ -171,16 +176,16 @@ test('1: removes slot micro-caps across large tRPC + GraphQL + REST + Next-Actio
   assert.ok(restPaths.some(p => p.includes('/api/v1/orgs/org_org_a_303/archive/doc_org_a_404')), 'must materialize :orgId + [[...slug]]')
   assert.ok(restPaths.every(p => !/[:[\]{}]/.test(p.split('?')[0] ?? p)), 'no unresolved template params may leak into REST paths')
 
-  // Verify discovered GraphQL scalar selection set (`id plan billingSecret`) preserved.
-  const wsSlot = plan.slots.find(s => s.kind === 'intra_tenant_role_premise' && s.request.operationKey.includes('workspaceSettings'))
-  assert.ok(wsSlot?.request.body?.includes('billingSecret'), `expected discovered scalar billingSecret in GraphQL slot body, got ${wsSlot?.request.body}`)
+  // Verify the GraphQL SDL by-ID read is planned with the victim id substituted.
+  const wsSlot = plan.slots.find(s => s.request.operationKey.includes('workspaceSettings'))
+  assert.ok(wsSlot?.request.body?.includes('workspaceSettings(id: $id)'), `expected by-ID workspaceSettings GraphQL slot, got ${wsSlot?.request.body}`)
 
   // Verify smart prioritization: policy lead / obligation first, DELETE slots last.
   assert.ok(plan.slots[0]!.reason.startsWith('white-box policy lead ') || plan.slots[0]!.reason.startsWith('unscoped '),
     `highest-signal white-box slot must execute first, got: ${plan.slots[0]!.reason}`)
   const firstDeleteIdx = plan.slots.findIndex(s => s.request.method === 'DELETE')
-  const lastCollectionIdx = plan.slots.map((s, i) => s.reason.includes('[collection]') ? i : -1).reduce((a, b) => Math.max(a, b), -1)
-  assert.ok(firstDeleteIdx > lastCollectionIdx, `DELETE slots (${firstDeleteIdx}) must run after non-destructive collection slots (${lastCollectionIdx})`)
+  assert.ok(firstDeleteIdx > 0, `DELETE slots must be planned after non-destructive slots, first at ${firstDeleteIdx}`)
+  assert.ok(plan.slots.slice(firstDeleteIdx).every(s => s.request.method === 'DELETE'), 'DELETE slots must run last')
 
   // Verify execution is governed by run request budget (`maxRequests`).
   let reqCount = 0
@@ -194,7 +199,7 @@ test('1: removes slot micro-caps across large tRPC + GraphQL + REST + Next-Actio
   assert.equal(reqCount, 12, `sweep must enforce exact maxRequests=12 ceiling, sent ${reqCount}`)
 })
 
-test('2: loopback tRPC (batch ?batch=1 + non-batch SuperJSON) across 4 personas — vulnerable detects all 4 classes, clean twin = 0 FP', async t => {
+test('2: loopback tRPC (batch ?batch=1 negotiation + SuperJSON) across 4 personas — vulnerable by-ID read + white-box read-BFLA detected, clean twin = 0 FP', async t => {
   for (const mode of ['vulnerable', 'clean'] as const) {
     const actorsSeen = new Set<string>()
     let sawBatchRetry = false
@@ -207,48 +212,29 @@ test('2: loopback tRPC (batch ?batch=1 + non-batch SuperJSON) across 4 personas 
         actorsSeen.add(actor?.id ?? 'anon')
         const params = new URLSearchParams(qs)
         const isBatch = params.get('batch') === '1'
-        const rawBody = method === 'GET' ? '' : await readBody(req)
 
         const replyTrpc = (status: number, envelope: unknown) => sendJson(res, status, isBatch ? [envelope] : envelope)
         if (!actor) return replyTrpc(401, { error: { json: { message: 'UNAUTHORIZED', code: -32001, data: { code: 'UNAUTHORIZED', httpStatus: 401 } } } })
 
-        // 1. Batch-only tRPC collection procedure (`document.find`) — rejects non-batch with 400.
-        if (pathOnly === '/api/trpc/document.find' && method === 'GET') {
+        // 1. Batch-only parameterized tRPC by-ID read (`document.getById`) — rejects non-batch with 400.
+        if (pathOnly === '/api/trpc/document.getById' && method === 'GET') {
           if (!isBatch) return sendJson(res, 400, { error: { json: { message: 'Batch mode required (?batch=1)' } } })
           sawBatchRetry = true
-          const items = mode === 'vulnerable'
-            ? [{ id: 'doc_a_101', title: 'Confidential Org A Deal' }, { id: 'doc_b_202', title: 'Org B Deal' }]
-            : [{ id: actor.tenant === 'org-a' ? 'doc_a_101' : 'doc_b_202', title: `${actor.tenant} Deal` }]
-          return replyTrpc(200, { result: { data: { json: { items } } } })
-        }
-
-        // 2. Parameterized tRPC by-ID read (`document.getById`).
-        if (pathOnly === '/api/trpc/document.getById' && method === 'GET') {
-          const parsed = JSON.parse(params.get('input') ?? '{}') as { json?: { id?: string } }
-          const id = parsed.json?.id ?? ''
+          const input = JSON.parse(params.get('input') ?? '{}') as Record<string, { json?: { id?: string } } | undefined>
+          const id = input['0']?.json?.id ?? ''
           if (mode === 'clean' && !id.includes(actor.tenant.replace('-', '_'))) {
             return replyTrpc(200, { error: { json: { message: 'FORBIDDEN', code: -32003, data: { code: 'FORBIDDEN', httpStatus: 403 } } } })
           }
           return replyTrpc(200, { result: { data: { json: { id, content: 'org-a-signed-nda' } } } })
         }
 
-        // 3. Intra-tenant privileged read procedure (`apiToken.getTokens`: org_a_member vs org_a_owner).
+        // 2. Intra-tenant privileged read procedure (`apiToken.getTokens`: org_a_member vs org_a_owner).
         if (pathOnly === '/api/trpc/apiToken.getTokens' && method === 'GET') {
           if (mode === 'clean' && actor.role !== 'owner') {
             return replyTrpc(200, { error: { json: { message: 'FORBIDDEN', code: -32003, data: { code: 'FORBIDDEN', httpStatus: 403 } } } })
           }
           const tokens = actor.tenant === 'org-a' ? [{ id: 'tok_a_901', prefix: 'kv_live_a' }] : [{ id: 'tok_b_902', prefix: 'kv_live_b' }]
           return replyTrpc(200, { result: { data: { json: { tokens } } } })
-        }
-
-        // 4. Parameterized cross-tenant tRPC mutation (`document.update`).
-        if (pathOnly === '/api/trpc/document.update' && method === 'POST') {
-          const parsed = rawBody ? JSON.parse(rawBody) as { json?: { id?: string; title?: string } } : {}
-          const id = parsed.json?.id ?? ''
-          if (mode === 'clean' && !id.includes(actor.tenant.replace('-', '_'))) {
-            return replyTrpc(200, { error: { json: { message: 'FORBIDDEN', code: -32003, data: { code: 'FORBIDDEN', httpStatus: 403 } } } })
-          }
-          return replyTrpc(200, { result: { data: { json: { id, updated: true, title: parsed.json?.title ?? 'ok' } } } })
         }
 
         return replyTrpc(404, { error: { json: { message: 'NOT_FOUND' } } })
@@ -262,15 +248,23 @@ test('2: loopback tRPC (batch ?batch=1 + non-batch SuperJSON) across 4 personas 
     const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
     ledger.record({ resourceId: 'doc_a_101', entityKind: 'document', ownerPersona: 'org_a_owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'resource_harvest', origin })
     const routes: GridRoute[] = [
-      makeRoute(origin, 'GET', '/api/trpc/document.find'),
       makeRoute(origin, 'GET', '/api/trpc/document.getById'),
       makeRoute(origin, 'GET', '/api/trpc/apiToken.getTokens'),
-      makeRoute(origin, 'POST', '/api/trpc/document.update'),
     ]
+    // White-box `privileged_sibling_divergence` lead: the authoritative input for the intra-tenant privileged read.
+    const policyLeads: MissingRoleGuardLead[] = [{
+      id: 'pol_api_token_list', language: 'typescript', resource: 'apiToken', file: 'src/server/routers/api-token.ts', line: 12,
+      enclosingSymbol: 'apiToken.getTokens', operationHint: 'GET /api/trpc/apiToken.getTokens', requiredRoles: ['owner'],
+      guardedSiblings: ['apiToken.revoke'], confidence: 'high', reason: 'privileged_sibling_divergence', routeHint: 'GET /api/trpc/apiToken.getTokens',
+      rolePremise: {
+        kind: 'sibling_handler_premise', resource: 'apiToken', operationHint: 'GET /api/trpc/apiToken.getTokens', requiredRoles: ['owner'],
+        file: 'src/server/routers/api-token.ts', line: 12, evidenceSummary: 'apiToken.revoke enforces owner',
+      },
+    }]
 
     const res = await executeMatrixSweep({
       allowedOrigins: [origin], routes, principals: PRINCIPALS,
-      transport: makeLoopbackTransport(), personaLedger: ledger,
+      transport: makeLoopbackTransport(), personaLedger: ledger, policyLeads,
     })
 
     assert.equal(sawBatchRetry, true, `${mode}: must automatically negotiate ?batch=1 on batch-only tRPC procedure`)
@@ -278,18 +272,16 @@ test('2: loopback tRPC (batch ?batch=1 + non-batch SuperJSON) across 4 personas 
       assert.ok(actorsSeen.has(p), `${mode}: expected persona ${p} to execute against tRPC server, saw ${[...actorsSeen].join(',')}`)
     }
     if (mode === 'vulnerable') {
-      assert.ok(res.anomaliesFound >= 4, `vulnerable tRPC app must flag collection leak + by-id read + intra-tenant read-BFLA + update, got ${res.anomaliesFound}: ${JSON.stringify(res.leadsProduced.map(l => l.operationKey))}`)
-      assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('document.find')), 'must flag vulnerable tRPC collection leak')
+      assert.ok(res.anomaliesFound >= 2, `vulnerable tRPC app must flag by-id read + intra-tenant read-BFLA, got ${res.anomaliesFound}: ${JSON.stringify(res.leadsProduced.map(l => l.operationKey))}`)
       assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('document.getById')), 'must flag vulnerable tRPC by-ID read')
       assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('apiToken.getTokens') && l.vulnClass === 'bfla'), 'must flag vulnerable tRPC intra-tenant read-BFLA')
-      assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('document.update')), 'must flag vulnerable tRPC cross-tenant update')
     } else {
       assert.equal(res.anomaliesFound, 0, `clean tRPC twin must produce 0 anomalies (0 FP), got ${JSON.stringify(res.leadsProduced)}`)
     }
   }
 })
 
-test('3: loopback GraphQL SDL (by-ID + Relay collection + field-scope/read-BFLA) across 4 personas — vulnerable detects all, clean twin = 0 FP', async t => {
+test('3: loopback GraphQL SDL by-ID read across personas — vulnerable detected, Relay collection / field-scope surfaces never guessed, clean twin = 0 FP', async t => {
   for (const mode of ['vulnerable', 'clean'] as const) {
     const actorsSeen = new Set<string>()
     const server = createServer((req, res) => {
@@ -375,22 +367,20 @@ test('3: loopback GraphQL SDL (by-ID + Relay collection + field-scope/read-BFLA)
       transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger, sdlOperations,
     })
 
-    for (const p of ['org_a_owner', 'org_a_member', 'org_b_owner', 'anon']) {
+    for (const p of ['org_a_owner', 'org_b_owner', 'anon']) {
       assert.ok(actorsSeen.has(p), `${mode}: expected persona ${p} to execute against GraphQL server`)
     }
     if (mode === 'vulnerable') {
-      assert.ok(res.anomaliesFound >= 4, `vulnerable GraphQL app must detect Relay collection + by-ID + field-scope + read-BFLA, got ${res.anomaliesFound}: ${JSON.stringify(res.leadsProduced.map(l => `${l.vulnClass}:${l.operationKey}`))}`)
-      assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('query:companies')), 'must flag vulnerable GraphQL Relay collection leak')
+      assert.ok(res.anomaliesFound >= 1, `vulnerable GraphQL app must detect the by-ID read, got ${res.anomaliesFound}: ${JSON.stringify(res.leadsProduced.map(l => `${l.vulnClass}:${l.operationKey}`))}`)
       assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('query:company')), 'must flag vulnerable GraphQL by-ID read')
-      assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('query:workspaceSettings') && l.vulnClass === 'bfla'), 'must flag intra-tenant field-scope differential')
-      assert.ok(res.leadsProduced.some(l => l.operationKey?.includes('query:apiKeys') && l.vulnClass === 'bfla'), 'must flag intra-tenant read-BFLA')
+      assert.equal(res.leadsProduced.some(l => l.operationKey?.includes('query:companies')), false, 'Relay collection is never name-guessed')
     } else {
       assert.equal(res.anomaliesFound, 0, `clean GraphQL twin (incl. field-scope redaction & self-scoped Relay list) must yield 0 anomalies (0 FP), got ${JSON.stringify(res.leadsProduced)}`)
     }
   }
 })
 
-test('4: unified 3-transport loopback (tRPC + GraphQL + parameterized/query-bound REST) covers all 3 transports with 0 clean-twin FP', async t => {
+test('4: unified 3-transport loopback (tRPC + GraphQL + parameterized REST) covers all 3 transports with 0 clean-twin FP', async t => {
   for (const mode of ['vulnerable', 'clean'] as const) {
     const transportsHit = new Set<string>()
     const server = createServer((req, res) => {
@@ -463,10 +453,10 @@ test('4: unified 3-transport loopback (tRPC + GraphQL + parameterized/query-boun
       transport: makeLoopbackTransport(), personaLedger: ledger, sdlOperations,
     })
 
-    assert.ok(res.slotsPlanned >= 4, `${mode}: must plan slots across all 3 transports, got ${res.slotsPlanned}`)
+    assert.ok(res.slotsPlanned >= 3, `${mode}: must plan slots across all 3 transports, got ${res.slotsPlanned}`)
     assert.deepEqual([...transportsHit].sort(), ['graphql', 'rest', 'trpc'], `${mode}: must execute all 3 transports over the wire`)
     if (mode === 'vulnerable') {
-      assert.ok(res.anomaliesFound >= 4, `vulnerable 3-transport app must flag tRPC + GraphQL + parameterized REST + query-bound REST, got ${res.anomaliesFound}`)
+      assert.ok(res.anomaliesFound >= 3, `vulnerable 3-transport app must flag tRPC + GraphQL + parameterized REST, got ${res.anomaliesFound}`)
     } else {
       assert.equal(res.anomaliesFound, 0, `clean 3-transport twin must produce 0 anomalies (0 FP), got ${JSON.stringify(res.leadsProduced)}`)
     }
