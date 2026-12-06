@@ -463,18 +463,18 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         // A single-hop-confirmed query_differential receipt (sqli_error / nosqli error signature, ...) must also clear the
         // family's host custody kernel; a rejection strips the receipt so it is neither persisted nor co-persisted.
         const custodyGate = adjudicateReceiptQueryDifferentialCustody(proofRaw, run.id, args.vulnClass)
-        const custodyReject = custodyGate && !custodyGate.confirmed
-          ? { ...custodyGate, trigger: 'non_authz_custody_class' as const } : null
+        const custodyTrigger = 'non_authz_custody_class' as const
+        const custodyReject = custodyGate && !custodyGate.confirmed ? { ...custodyGate, trigger: custodyTrigger } : null
         let proof: AgentScriptProofResult = custodyReject ? { ...proofRaw, receipt: null } : proofRaw
-        // Pre-persist query_differential custody (every path, BEFORE any row is written): a family receipt / composite
-        // the custody kernel did not settle is stripped here, so neither persistence nor universal co-persistence sees it.
+        // Pre-persist query_differential custody (every path, BEFORE any row is written): unsettled family receipts are stripped.
         const qdGate = (adjudicatorPath: string | undefined, confirmedClasses: readonly (string | null | undefined)[]) =>
-          gateQueryDifferentialCustodyPrePersist({ proof, runId: run.id, vulnClassHint: args.vulnClass ?? null, ...(adjudicatorPath ? { adjudicatorPath } : {}), confirmedClasses })
+          gateQueryDifferentialCustodyPrePersist({ proof, runId: run.id, vulnClassHint: args.vulnClass ?? null,
+            ...(adjudicatorPath ? { adjudicatorPath } : {}), confirmedClasses })
         const comp0 = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
         const single0 = proof.receipt?.verification.confirmed === true ? proof.receipt : null
         const receiptPath = comp0 ? 'composite_kernel' : single0 ? (custodyGate?.adjudicatorPath ?? 'single_hop_kernel') : undefined
-        const receiptGate = proof.verdict.confirmed && receiptPath
-          ? qdGate(receiptPath, [comp0?.verification.terminalVulnClass, comp0?.receipt.terminalVulnClass, single0?.verification.vulnClass]) : null
+        const receiptGate = proof.verdict.confirmed && receiptPath ? qdGate(receiptPath, [comp0?.verification.terminalVulnClass,
+          comp0?.receipt.terminalVulnClass, single0?.verification.vulnClass]) : null
         if (receiptGate) proof = { ...proof, receipt: null, compositeReceipt: null }
         const persistBase = { host, run, assignment, proof, script: executedScript, approvedOrigins, secrets, sink,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}) }
@@ -491,8 +491,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         if (proof.hostTranscript) bindHostMintsFromSignedTranscript(deps.hostMintLedger, proof.hostTranscript, run.id, grant.personas ?? new Map())
         // One authoritative seam: claim-less (plain 5-primitive) transcripts and single-boundary composite
         // `edge_binding` rejections are judged by the HostTranscriptAdjudicator over the HMAC-signed host transcript.
-        const custodyTrigger = 'non_authz_custody_class' as const
-        let adj: ScriptProofAdjudication | null = confirmed ? null : receiptGate ? { ...receiptGate, trigger: custodyTrigger } : custodyReject ?? adjudicateScriptProofTranscript({
+        let adj: ScriptProofAdjudication | null = confirmed ? null : receiptGate ? { ...receiptGate, trigger: custodyTrigger }
+          : custodyReject ?? adjudicateScriptProofTranscript({
           proof, runId: run.id, personas: grant.personas ?? new Map(),
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
           ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
