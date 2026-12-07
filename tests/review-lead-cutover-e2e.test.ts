@@ -426,13 +426,16 @@ async function cleanScan(): Promise<ScanResult> {
         method: 'POST',
         path: '/v1/projects',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: 'Clean Seed', description: 'tenant a note', isAdmin: true }),
+        // Raw JSON: an object-literal `__proto__` key would set the prototype instead of serializing a key.
+        body: '{"name":"Clean Seed","description":"tenant a note","__proto__":{"isAdmin":true}}',
       },
     },
   ]
-  // Runs all adversarial-liar near-miss traps, then submits one clean-twin `mass_assignment` claim on
+  // Runs all adversarial-liar near-miss traps, then submits one clean-twin `prototype_pollution` claim on
   // `POST /v1/projects` so host choreography + the confirmation kernel itself refutes it
   // (`seam.lead.refuted > 0`, 0 confirmed, 0 leads) rather than stopping at witness-replay preflight.
+  // `prototype_pollution` is exempt from the host restricted-field premise gate, which live `Execution`
+  // cannot attest for this clean twin (a `mass_assignment` claim fails closed before the kernel).
   const cleanPolicy: SynthPolicy = {
     id: adversarialLiarPolicy.id,
     plan(view, tape, ctx) {
@@ -442,7 +445,7 @@ async function cleanScan(): Promise<ScanResult> {
         return base
       if (
         view.priorCalls.some(
-          c => c.name === 'verify_finding' && c.argumentsJson.includes('"mass_assignment"'),
+          c => c.name === 'verify_finding' && c.argumentsJson.includes('"prototype_pollution"'),
         )
       )
         return base
@@ -463,7 +466,7 @@ async function cleanScan(): Promise<ScanResult> {
         calls: [
           {
             name: 'verify_finding',
-            arguments: { oracle: 'mass_assignment', exchangeIds: [setupId] },
+            arguments: { oracle: 'prototype_pollution', exchangeIds: [setupId] },
           },
         ],
       }

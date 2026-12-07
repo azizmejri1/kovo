@@ -41,11 +41,7 @@ import {
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
   CREDENTIAL_HEADERS,
-  isProtoSeg,
   NonAuthzLeafDepthExceededError,
-  readJsonPath,
-  samePath,
-  scalarLeaves,
   toProtocolArm,
 } from './non-authz-choreo-primitives.ts'
 import {
@@ -70,11 +66,17 @@ import {
   type QueryDifferentialOracle,
 } from './query-differential-host-custody.ts'
 import { requireQueryDifferentialCustody } from './query-differential-script-gate.ts'
+import { buildMassAssignTraceCustody } from './non-authz-mass-assign-trace.ts'
 import {
-  decodeResponseJson,
-  extractProtocolInputScope,
-  protocolArmOf,
-} from './protocol-input-scope.ts'
+  rederiveMassPremise,
+  writerAuthorityFromPersonas,
+  type MassPremiseSources,
+} from './non-authz-mass-assign-premise.ts'
+import type {
+  RestrictedFieldPremise,
+  WriterAuthority,
+} from '../../kernel/oracles/protocol-state-mass-premise.ts'
+import type { HostCanaryMintRecord } from '../../kernel/oracles/tenancy-canary.ts'
 import {
   nonAuthzFamilyScriptHint,
   nonAuthzOracleOverrideHint,
@@ -167,6 +169,12 @@ export interface VerifyNonAuthzInput {
   readonly transport?: LiveChoreographTransport
   /** Low-privilege authenticated personas (lowest first) an anonymous cited authority-twin write is re-issued under. */
   readonly writerPersonas?: readonly WriterPersona[]
+  /** Host-verified restricted-field premises (static extractor facts) for the `mass_assignment` premise gate. */
+  readonly restrictedFieldPremises?: readonly RestrictedFieldPremise[]
+  /** Run tenancy-canary mint ledger (foreign-tenant reference premises). */
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  /** Vault-backed writer authority (defaults to the `writerPersonas` low-privilege classification). */
+  readonly writerAuthorityOf?: (principalId: string) => WriterAuthority | null
   /** Live host OOB collector custody (`hostOobCollectorFromBroker`) for Mode A/B `oob_custody` settlement. */
   readonly oobCollector?: HostOobCollectorCustody
   readonly runScriptProof?: NonAuthzScriptProofRunner
@@ -281,6 +289,7 @@ export function buildNonAuthzCustodyFromFactLog(
   facts: readonly Readonly<HostExchangeFact>[],
   runId = 'verify_finding',
   factLog?: HostFactLog,
+  massSources?: MassPremiseSources,
 ): NonAuthzCustodyRequest {
   const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
   switch (family) {
@@ -350,53 +359,7 @@ export function buildNonAuthzCustodyFromFactLog(
           },
         }
       }
-      const [before, benign, clean, restricted, after] = facts
-      // DTO-relative leaves of any envelope (object, GraphQL, tRPC `{ json }`, root JSON array frames).
-      const probeInput = extractProtocolInputScope(restricted?.rawRequestBody)
-      const rpc = probeInput?.kind === 'trpc'
-      const arm = (f?: Readonly<HostExchangeFact>) =>
-        f ? protocolArmOf(f, rpc) : ({} as ReturnType<typeof protocolArmOf>)
-      const dtoLeaves = (f?: Readonly<HostExchangeFact>) => {
-        const input = extractProtocolInputScope(f?.rawRequestBody)
-        const framed = input && input.frame.length > 0
-        return scalarLeaves(framed ? readJsonPath(input.root, input.frame).value : input?.root)
-      }
-      const benignLeaves = dtoLeaves(benign)
-      const probeLeaves = dtoLeaves(restricted)
-      // Restricted = a probe leaf the benign twin never writes; benign = a distinct benign-control leaf.
-      const [writePath, attackerValue] = probeLeaves.find(
-        ([p]) => !benignLeaves.some(([bp]) => samePath(bp, p)),
-      ) ??
-        probeLeaves[0] ?? [['restricted'], '']
-      const [benignPath, benignValue] = benignLeaves.find(
-        ([p, v]) => !samePath(p, writePath) && v !== attackerValue,
-      ) ??
-        benignLeaves[0] ?? [['benign'], '']
-      // Restricted READ path: where the after-readback holds the attacker value under the written leaf key.
-      const leafName = writePath.at(-1)
-      const readPath =
-        scalarLeaves(after ? decodeResponseJson(after, rpc) : undefined).find(
-          ([p, v]) => v === attackerValue && p.at(-1) === leafName && !p.some(isProtoSeg),
-        )?.[0] ?? writePath.filter(seg => !isProtoSeg(seg))
-      return {
-        family: 'protocol_state',
-        input: {
-          oracle: 'authority_twin_mass_assign',
-          input: {
-            vulnClass: 'mass_assignment' as const,
-            restrictedWritePath: [...writePath],
-            restrictedReadPath: [...readPath],
-            attackerValue,
-            benignFieldPath: [...benignPath],
-            benignValue,
-            beforeReadback: arm(before),
-            benignControlWrite: arm(benign),
-            cleanTwinReadback: arm(clean),
-            probeWrite: arm(restricted),
-            afterReadback: arm(after),
-          },
-        },
-      }
+      return buildMassAssignTraceCustody(facts, massSources ?? {})
     }
   }
 }
@@ -416,8 +379,10 @@ function persistNonAuthzConfirmed(
   const method = normMethod(target?.method ?? 'GET')
   const pathAndQuery = target?.pathAndQuery ?? '/'
   const attribution = agentProofAttribution(input.oracle)
+  // Mass assignment copy is host-derived (kernel premise kind + writer privilege), never the investigator title.
+  const llmTitle = input.oracle === 'mass_assignment' ? '' : input.title?.trim()
   const title = redact(
-    input.title?.trim() || `${attribution.label} on ${method} ${pathOnly(pathAndQuery)}`,
+    llmTitle || `${attribution.label} on ${method} ${pathOnly(pathAndQuery)}`,
     secrets,
   ).slice(0, 200)
   const receipt: ReplayProofReceiptRow = {
@@ -625,6 +590,23 @@ export function unlabelledScriptProofRejection(rejectedBy: string): KernelVerdic
   }
 }
 
+const massPremiseSourcesOf = (input: VerifyNonAuthzInput): MassPremiseSources => ({
+  ...(input.restrictedFieldPremises ? { premises: input.restrictedFieldPremises } : {}),
+  ...(input.hostMintLedger ? { mintLedger: input.hostMintLedger } : {}),
+  writerAuthorityOf:
+    input.writerAuthorityOf ?? writerAuthorityFromPersonas(input.writerPersonas ?? []),
+})
+
+/** Caller-supplied mass-assignment premise / authority are stripped and re-derived on the host (R3-05). */
+function withHostMassPremise(
+  req: NonAuthzCustodyRequest,
+  sources: MassPremiseSources,
+): NonAuthzCustodyRequest {
+  if (req.family !== 'protocol_state' || req.input.oracle !== 'authority_twin_mass_assign')
+    return req
+  return { ...req, input: { ...req.input, input: rederiveMassPremise(req.input.input, sources) } }
+}
+
 /** Verify one non-AuthZ finding via `runScriptProof` (when `script` given) or `dispatchNonAuthzCustody`. */
 export async function verifyNonAuthzFinding(
   input: VerifyNonAuthzInput,
@@ -691,9 +673,10 @@ export async function verifyNonAuthzFinding(
   )
   let req: NonAuthzCustodyRequest
   let target: Readonly<HostExchangeFact> | undefined
+  const massSources = massPremiseSourcesOf(input)
   try {
     if (input.custodyRequest) {
-      req = input.custodyRequest
+      req = withHostMassPremise(input.custodyRequest, massSources)
     } else if (
       input.transport &&
       input.oracle === 'mass_assignment' &&
@@ -706,6 +689,7 @@ export async function verifyNonAuthzFinding(
         input.factLog,
         input.transport,
         input.writerPersonas,
+        massSources,
       )
       // An unbuildable twin is a structured preflight rejection, never arbitrary positional cited exchanges.
       if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
@@ -743,7 +727,7 @@ export async function verifyNonAuthzFinding(
         if (!tamper.ok) return jwtTamperNotObserved(tamper.code)
       }
       const runId = input.runId ?? input.factLog.runId
-      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, runId, input.factLog)
+      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, runId, input.factLog, massSources)
     }
   } catch (err) {
     if (err instanceof NonAuthzHostCustodyMissingError) return hostCustodyMissing(input.oracle, err)

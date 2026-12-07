@@ -26,6 +26,7 @@ import {
   type NonAuthzCustodyOutcome,
 } from '../src/server/verify/inline/non-authz-dispatch.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
 
 const RUN_ID = 'run-c13-10class-twins'
 const OOB_KEY = 'c13-loopback-twin-oob-custody-hmac-key-0001'
@@ -668,6 +669,14 @@ describe('non-authz protocol-state twins: jwt / csrf / race / mass assignment (@
             attackerValue: 'admin',
             benignFieldPath: ['name'],
             benignValue: 'Mallory B',
+            // R3-05: host-attested writer authority + restricted-field premise (premise gate).
+            writerAuthority: {
+              hostVerified: true,
+              principalId: 'mallory',
+              privilege: 'low_priv',
+              tenant: null,
+            },
+            restrictedFieldPremise: readOnlyPremises('PATCH', '/{fam}/users/me', ['role'])[0],
             beforeReadback,
             benignControlWrite,
             cleanTwinReadback,

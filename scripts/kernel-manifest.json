@@ -37,6 +37,7 @@
     "src/server/kernel/oracles/intra-tenant-rbac.ts",
     "src/server/kernel/oracles/oob-custody.ts",
     "src/server/kernel/oracles/protocol-state-helpers.ts",
+    "src/server/kernel/oracles/protocol-state-mass-premise.ts",
     "src/server/kernel/oracles/protocol-state.ts",
     "src/server/kernel/oracles/query-differential.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
@@ -523,6 +524,19 @@
       ]
     },
     {
+      "file": "src/server/kernel/oracles/protocol-state-mass-premise.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "export_signature"
+      ],
+      "matchedExports": [
+        "assessMassPremise"
+      ],
+      "reachableFrom": [
+        "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle"
+      ]
+    },
+    {
       "file": "src/server/kernel/oracles/protocol-state.ts",
       "reasons": [
         "call_graph_reachable",
@@ -633,6 +647,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
+        "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },
@@ -645,6 +660,7 @@
       "reachableFrom": [
         "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },

@@ -17,6 +17,10 @@ import {
 } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
 import type { ConfirmedOutcome, FindingSink } from '../src/server/verify/finding-sink.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
+
+// R3-05: host-verified readOnly premises on the restricted field (premise gate).
+const MA_PREMISES = readOnlyPremises('PATCH', '/users/me', ['role'])
 
 const COOKIE = 'sid=victim-session-01'
 
@@ -149,6 +153,7 @@ describe('choreographed non-AuthZ findings bind to the mutating arm, not the rea
       })
       const { sink, confirmed } = capturingSink()
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: c.oracle,
         factLog: log,
         exchangeIds: [`ex-${c.oracle}`],
@@ -218,6 +223,7 @@ describe('JWTs issued in login/signup responses are genuine, never forgeries', (
     return {
       log,
       settled: await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'jwt_oauth',
         factLog: log,
         exchangeIds: cited,

@@ -228,6 +228,10 @@ export interface VerifyFindingDeps extends VerifyFindingHostClaimDeps {
   /** Approved target origins (Mode D witness fallback replays only these). */
   readonly allowedOrigins?: readonly string[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  /** Host-verified restricted-field premises for the `mass_assignment` premise gate (static extractor facts). */
+  readonly restrictedFieldPremises?: Parameters<
+    typeof verifyNonAuthzFinding
+  >[0]['restrictedFieldPremises']
   /** Phase-0 live Server Actions threaded into the on-demand policy model (`autoResolvedRolePremises`). */
   readonly runtimeServerActions?: VerifyFindingPremiseDeps['runtimeServerActions']
   readonly privilegedPersona?: string
@@ -515,10 +519,30 @@ async function resolveTrace(
 /** Low-privilege authenticated personas (lowest first) an anonymous authority-twin write may be re-issued under. */
 function lowPrivWriterPersonas(
   personas: ReadonlyMap<string, ResolvedPersona>,
-): { id: string; originAllowlist: readonly string[] }[] {
+): { id: string; originAllowlist: readonly string[]; tenant: string | null }[] {
   return rankPersonasLowestPrivFirst([...personas.entries()], personaMetaOf)
     .filter(r => isDefaultLowPrivPersona(r.cls) && r.item[0] !== ANON_PRINCIPAL)
-    .map(({ item: [id, p] }) => ({ id, originAllowlist: p.originAllowlist }))
+    .map(({ item: [id, p], cls }) => ({
+      id,
+      originAllowlist: p.originAllowlist,
+      tenant: soleTenant(cls.tenants),
+    }))
+}
+
+const soleTenant = (tenants: readonly string[]): string | null =>
+  tenants.length === 1 ? tenants[0]! : null
+
+/** Vault-classified writer authority for the `mass_assignment` premise gate (never LLM-supplied privilege). */
+function vaultWriterAuthority(personas: ReadonlyMap<string, ResolvedPersona>) {
+  const ranked = rankPersonasLowestPrivFirst([...personas.entries()], personaMetaOf)
+  return (principalId: string) => {
+    const hit = ranked.find(r => r.item[0] === principalId && principalId !== ANON_PRINCIPAL)
+    if (!hit) return null
+    const privilege = isDefaultLowPrivPersona(hit.cls)
+      ? ('low_priv' as const)
+      : ('elevated' as const)
+    return { hostVerified: true, principalId, privilege, tenant: soleTenant(hit.cls.tenants) }
+  }
 }
 
 /** Every rejection leaves the tool with a non-empty `reason` (exact detail) and an actionable `nextHint`. */
@@ -587,6 +611,10 @@ async function dispatchVerifyFinding(
       ...(deps.oobCollector ? { oobCollector: deps.oobCollector } : {}),
       transport: deps.transport,
       writerPersonas: lowPrivWriterPersonas(deps.personas),
+      writerAuthorityOf: vaultWriterAuthority(deps.personas),
+      ...(deps.restrictedFieldPremises
+        ? { restrictedFieldPremises: deps.restrictedFieldPremises }
+        : {}),
       ...(deps.runScriptProof ? { runScriptProof: deps.runScriptProof } : {}),
       ...(deps.sink ? { sink: deps.sink } : {}),
       ...(deps.secrets ? { secrets: deps.secrets } : {}),

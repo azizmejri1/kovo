@@ -368,6 +368,27 @@
               }
             }
           }
+        },
+        "writerAuthority": {
+          "hostVerified": true,
+          "principalId": "alice",
+          "privilege": "low_priv",
+          "tenant": "tenant-a"
+        },
+        "restrictedFieldPremise": {
+          "kind": "schema_read_only",
+          "hostVerified": true,
+          "target": {
+            "method": "PATCH",
+            "pathTemplate": "/api/v1/profile"
+          },
+          "fieldPath": [
+            "isAdmin"
+          ],
+          "declaration": "read_only",
+          "schemaRef": "#/components/schemas/Input",
+          "file": "openapi.yaml",
+          "line": 7
         }
       }
     }

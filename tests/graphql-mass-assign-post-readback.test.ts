@@ -6,6 +6,7 @@
  *     inside the input scope (`variables.u`), never envelope leaves (`query`, `operationName`) or a POST query.
  *   - CSRF and prototype-pollution choreographies also select the mutation over a trailing POST query.
  */
+import { onOps, readOnlyPremises } from './helpers/mass-assign-premise.ts'
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -106,6 +107,12 @@ const writeBodyOf = (u: Record<string, unknown>) => ({
   variables: { u },
 })
 
+// R3-05: host-verified readOnly premise on the restricted input field (DTO-relative under variables).
+const PREMISES = onOps(
+  readOnlyPremises('POST', '/{fam}/graphql', ['variables', 'u', 'userEmail']),
+  'gql:mutation:updateMe',
+)
+
 function record(
   log: HostFactLog,
   fam: string,
@@ -164,6 +171,8 @@ describe('POST-transported GraphQL reads never become the mutating arm', () => {
       cited(log, fam, ['read', 'mutation', 'readback']),
       log,
       transport,
+      [],
+      { premises: PREMISES },
     )
     assert.equal(choreo.ok, true, JSON.stringify(choreo))
     if (!choreo.ok) return
@@ -184,6 +193,7 @@ describe('POST-transported GraphQL reads never become the mutating arm', () => {
       factLog: log,
       exchangeIds: ['read', 'mutation', 'readback'].map(id => `${fam}-${id}`),
       transport,
+      restrictedFieldPremises: PREMISES,
     })
     assert.equal(verdict.verified, true, JSON.stringify(verdict))
     assert.equal(verdict.verified && verdict.oracleId, 'authority_twin_mass_assign')
@@ -197,6 +207,8 @@ describe('POST-transported GraphQL reads never become the mutating arm', () => {
       cited(log, fam, ['read', 'mutation', 'readback']),
       log,
       transport,
+      [],
+      { premises: PREMISES },
     )
     assert.equal(choreo.ok, true, JSON.stringify(choreo))
     reset(fam)
@@ -205,6 +217,7 @@ describe('POST-transported GraphQL reads never become the mutating arm', () => {
       factLog: log,
       exchangeIds: ['read', 'mutation', 'readback'].map(id => `${fam}-${id}`),
       transport,
+      restrictedFieldPremises: PREMISES,
     })
     assert.equal(verdict.verified, false)
     assert.notEqual(
@@ -231,6 +244,8 @@ describe('POST-transported GraphQL reads never become the mutating arm', () => {
       cited(log, fam, ['mutation', 'readback']),
       log,
       transport,
+      [],
+      { premises: PREMISES },
     )
     assert.equal(choreo.ok, true, JSON.stringify(choreo))
     assert.equal(writes.length, 2, 'control + variant writes')

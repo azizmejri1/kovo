@@ -15,6 +15,22 @@ import { after, before, describe, test } from 'node:test'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+import { onOps, readOnlyPremises } from './helpers/mass-assign-premise.ts'
+
+// R3-05: host-verified readOnly premises on the restricted field (premise gate).
+const MA_PREMISES = onOps(
+  readOnlyPremises(
+    'POST',
+    '/{fam}/{endpoint}',
+    ['variables', 'data', 'role'],
+    ['params', 'arguments', 'role'],
+    ['data', 'role'],
+    ['arguments', 'role'],
+    ['role'],
+  ),
+  'gql:mutation:updateWorkspaceMember',
+  'jsonrpc:tools/call',
+)
 
 const COOKIE = 'sid=member-session-01'
 const READ_DOC =
@@ -184,6 +200,7 @@ const rpcWrite = (args: Record<string, unknown>) => ({
 
 const verify = (fam: string, log: HostFactLog) =>
   verifyNonAuthzFinding({
+    restrictedFieldPremises: MA_PREMISES,
     oracle: 'mass_assignment',
     factLog: log,
     exchangeIds: [`${fam}-cited`],
