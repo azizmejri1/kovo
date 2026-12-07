@@ -28,6 +28,7 @@ import {
   normalizeArmTarget,
   paramMapFromArmArgs,
   parseJsonSafe,
+  resolveParamLeaf,
 } from './verify-prove-handlers-shared.ts'
 
 export type BooleanParityDefect =
@@ -245,16 +246,7 @@ function extractObjectBooleanBase(
       return { ok: false, reason: `Object booleanBase is not a request target: ${detail}` }
     }
   }
-  let v: string | undefined = map[param]
-  if (v === undefined && param.startsWith('body:') && !param.endsWith(']')) {
-    const leaf = param.slice(5).split('.').pop() ?? ''
-    const matches = leaf
-      ? Object.entries(map).filter(
-          ([k]) => k === `body:${leaf}` || (k.startsWith('body:') && k.endsWith(`.${leaf}`)),
-        )
-      : []
-    if (matches.length === 1) v = matches[0]![1]
-  }
+  const v = resolveParamLeaf(map, param)
   const okVal =
     typeof v === 'string' &&
     v.trim() &&

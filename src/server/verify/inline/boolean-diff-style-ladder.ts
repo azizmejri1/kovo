@@ -22,8 +22,11 @@ import {
 } from './boolean-diff-arm-normalizer.ts'
 import { checkBaselineArmIdentityParity } from './boolean-diff-placeholder-shaping.ts'
 import {
+  booleanDifferentialStyleDiagnostics,
   booleanDifferentialStyleLadderForContext,
   booleanDifferentialStyleVariants,
+  booleanStyleSinkAlias,
+  type BooleanStyleSinkAlias,
 } from './boolean-diff-sql-variants.ts'
 import {
   armPersonaOf,
@@ -37,7 +40,6 @@ import {
   type BooleanPairCandidateOutcome,
   type BooleanPairResolution,
   type DifferentialRoundStop,
-  type ExplicitBooleanStyleParse,
 } from './differential-arg-shaping.ts'
 import {
   custodyExchangeOf,
@@ -73,21 +75,34 @@ const BOOLEAN_STYLE_SYNONYMS: Readonly<Record<string, BooleanPairStyle>> = {
 
 export const BOOLEAN_STYLE_INVALID_HINT =
   'Omit booleanStyle to let the host try single_quote -> double_quote -> numeric automatically, ' +
-  "or pass one of: 'numeric' | 'single_quote' | 'double_quote'."
+  "or pass one of: 'numeric' | 'single_quote' | 'double_quote' (a sink kind such as order_by only orders the ladder)."
+
+/** `style: null` + `sinkAlias` = run the bounded 3-style ladder in the alias's preferred order. */
+export type BooleanStyleArgParse =
+  | {
+      readonly ok: true
+      readonly style: BooleanPairStyle | null
+      readonly sinkAlias?: BooleanStyleSinkAlias
+    }
+  | { readonly ok: false; readonly reason: string }
 
 /**
  * Single caller-facing `booleanStyle` / `boolean_style` normalizer: trims, lowercases, folds `-` / spaces
  * to `_`, maps obvious synonyms (`string` -> `single_quote`, `number` -> `numeric`, ...) and then defers to
- * the strict {@link parseExplicitBooleanStyle}. Unrecognized values and non-strings still fail closed, with
- * the actionable {@link BOOLEAN_STYLE_INVALID_HINT} appended.
+ * the strict {@link parseExplicitBooleanStyle}. Sink kinds (`order_by`, `jsonb_key_path`, ...) and quoted leaf
+ * embeddings (`json_string`, `quoted`, ...) are not styles: they coerce to `style: null` + a `sinkAlias` that only
+ * orders the bounded ladder. Unrecognized values and non-strings still fail closed, with the actionable
+ * {@link BOOLEAN_STYLE_INVALID_HINT} appended.
  */
-export function normalizeBooleanStyleArg(raw: unknown): ExplicitBooleanStyleParse {
+export function normalizeBooleanStyleArg(raw: unknown): BooleanStyleArgParse {
   let candidate = raw
   if (typeof raw === 'string') {
     const folded = raw
       .trim()
       .toLowerCase()
       .replace(/[\s-]+/g, '_')
+    const sinkAlias = booleanStyleSinkAlias(folded)
+    if (sinkAlias) return { ok: true, style: null, sinkAlias }
     candidate = Object.hasOwn(BOOLEAN_STYLE_SYNONYMS, folded)
       ? BOOLEAN_STYLE_SYNONYMS[folded]
       : folded
@@ -747,7 +762,7 @@ export async function probeBooleanStyleLadder(
       ...(typeof baseUnresolved.stats === 'object' && baseUnresolved.stats
         ? baseUnresolved.stats
         : {}),
-      ladderContextVariants: contextVariants,
+      ladderContextVariants: booleanDifferentialStyleDiagnostics(contextVariants),
     },
   })
   recordBooleanRejection(host, unresolved)
