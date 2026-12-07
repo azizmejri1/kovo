@@ -15,7 +15,7 @@
     "src/server/probes/workflow.ts::diffWorkflowInvariant": 577,
     "src/server/proof-receipt.ts::buildAgentScriptReceipt": 601,
     "src/server/proof-receipt.ts::verifyConservedBalanceReceipt": 430,
-    "src/server/proof-receipt.ts::verifyReceipt": 883,
+    "src/server/proof-receipt.ts::verifyReceipt": 880,
     "src/server/runtime/llm/provider.ts::makeFetch": 565,
     "src/server/runtime/llm/provider.ts::makeFetch.send": 526
   }

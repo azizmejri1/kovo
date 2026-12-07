@@ -128,7 +128,7 @@ test('Cut 3e: bare browser_chain is retired while browser_sink recipe envelope c
   assert.equal(browserCalls, 2)
 })
 
-test('Cut 3e: rce_proof runs zero-jq with Tier-3/HITL gates, dynamic_math anti-reflection, split_echo guard, and OOB ProofReceipt', async () => {
+test('Cut 3e: rce_proof runs zero-jq with Tier-3/HITL gates, dynamic_math anti-reflection, split_echo, blind OOB fail-closed', async () => {
   let evalMode: 'exec' | 'reflect' = 'exec'
   const broker = new RequestBroker({
     transport: async (_url, _addr, _sig, opts) => {
@@ -197,9 +197,12 @@ test('Cut 3e: rce_proof runs zero-jq with Tier-3/HITL gates, dynamic_math anti-r
       grant: approvedGrant,
       signal: AbortSignal.timeout(10_000),
     })
-    assert.equal(oobRes.verdict, 'confirmed')
+    // R3-05: a bare callback differential is a by-design-webhook shape (no K4 secret readback / IMDS boundary
+    // tier), so the single-hop `oob` receipt fails closed and the OOB mode never confirms on its own.
+    assert.equal(oobRes.verdict, 'dismissed')
     assert.equal(oobRes.receipt?.verification.rule, 'oob')
-    assert.equal(oobRes.receipt?.verification.confirmed, true)
+    assert.equal(oobRes.receipt?.verification.confirmed, false)
+    assert.match(oobRes.receipt?.verification.reason ?? '', /oob_external_blind_webhook_only/)
   } finally {
     await canaryBroker.stop()
   }
@@ -298,7 +301,7 @@ test('Cut 3e: cache_differential and static_ast_proof run zero-jq with exact ver
   assert.equal(astMiss.verdict, 'dismissed')
 })
 
-test('Cut 3e: auth_protocol_proof OOB jku_x5u_canary verifies via ProofReceipt with zero jq', async () => {
+test('Cut 3e: auth_protocol_proof OOB jku_x5u_canary fails closed as a blind callback with zero jq', async () => {
   const jwt = makeHs256Jwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'u1' })
   const canaryBroker = new CanaryBroker()
   await canaryBroker.startListener({ host: '127.0.0.1', port: 0 })
@@ -346,9 +349,11 @@ test('Cut 3e: auth_protocol_proof OOB jku_x5u_canary verifies via ProofReceipt w
       grant: makeLabGrant(origin, { tier: 2, personas: personas as never }),
       signal: AbortSignal.timeout(10_000),
     })
-    assert.equal(res.verdict, 'confirmed')
+    // R3-05: a blind jku canary fetch carries no K4 boundary tier, so the `oob` receipt fails closed.
+    assert.equal(res.verdict, 'dismissed')
     assert.equal(res.receipt?.verification.rule, 'oob')
-    assert.equal(res.receipt?.verification.confirmed, true)
+    assert.equal(res.receipt?.verification.confirmed, false)
+    assert.match(res.receipt?.verification.reason ?? '', /oob_external_blind_webhook_only/)
   } finally {
     await canaryBroker.stopListener()
     await canaryBroker.stop()

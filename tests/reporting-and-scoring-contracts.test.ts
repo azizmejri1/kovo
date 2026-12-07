@@ -701,7 +701,8 @@ describe('status-diff confirmation guard', () => {
       claimedDelta: 'server fetched the canary',
     }, {
       entries: [entry('oob-probe', step({ id: 'oob-probe', arm: 'probe', method: 'GET', status: 200, route: '/api/fetch', pathAndQuery: `/api/fetch?url=${token}` }), { carrierText: `GET /api/fetch?url=${token}` })],
-      oobEvents: [{ id: 'oob-1', token, targetOrigin: origin, delivered: true, receivedAtMs: Date.now() }],
+      oobEvents: [{ id: 'oob-1', token, targetOrigin: origin, delivered: true, receivedAtMs: Date.now(),
+        custodyBoundary: { tier: 'response_secret_readback', probeExchangeId: 'oob-probe' } }],
     })
     assert.equal(oobVerdict.confirmed, true, oobVerdict.reason)
     assert.equal(oobVerdict.rule, 'oob')

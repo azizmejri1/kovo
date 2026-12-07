@@ -1108,6 +1108,9 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     c20-fp-rbac-sibling-self-service-own-id-mfa`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
+  'proof_receipt/oob': `
+    r3-05-oob-receipt-mixed-attestation-fp
+    r3-05-proof-receipt-oob-blind-webhook-fp`,
   'field_scope_rls/anon_public_veto': `
     k2a-field-scope-rls-anon-veto-fp`,
   'field_scope_rls/canary_echo': `

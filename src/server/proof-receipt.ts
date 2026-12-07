@@ -80,6 +80,7 @@ import { isKernelRecipeAllowedForSpecKind, kernelOriginSchema } from './kernel/s
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
 export { kernelOriginSchema }
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './kernel/support/signed-url-mint.ts'
+import { oobReceiptBoundaryCode, type OobReceiptCustodyBoundary } from './kernel/oracles/oob-custody.ts'
 import {
   DEFAULT_ORACLE_SPEC_REGISTRY,
   canonicalVulnClassForImpact,
@@ -494,6 +495,8 @@ export interface ReceiptOobEvent {
   latencyMs?: number
   hostSignature?: string
   callbackSignature?: string
+  /** R3-05: host-forwarded K4 boundary tier (confirmed `evaluateOobCustody` only). */
+  custodyBoundary?: OobReceiptCustodyBoundary
 }
 
 export interface ReceiptBrowserTrace {
@@ -763,19 +766,16 @@ export function verifyReceipt(
         return reject(receipt, rule, 'The cited exchange route does not match the receipt target.')
       }
     }
+    // R3-05: blind external callback = by-design webhook shape; require the K4 boundary tier.
+    if (oobReceiptBoundaryCode(events, uniqueCarrier.exchangeId) !== 'ok') {
+      return reject(receipt, rule, 'oob_external_blind_webhook_only: no K4 boundary tier (readback / IMDS) on the carrier.')
+    }
     return {
-      confirmed: true,
-      vulnClass: receipt.vulnClass,
-      rule,
+      confirmed: true, vulnClass: receipt.vulnClass, rule,
       reason: `A durable out-of-band callback for canary ${events[0]!.canaryId ?? events[0]!.id} was delivered ${events[0]!.stage ? `(${events[0]!.stage}) ` : ''}after the unique request-side injection exchange (${uniqueCarrier.exchangeId}) carried it to the target.`,
-      observed: receipt.claimedDelta,
-      expected: 'no out-of-band fetch of the injected canary',
-      evidence: {
-        exchangeIds: receipt.exchangeIds,
-        carrierExchangeId: uniqueCarrier.exchangeId,
-        oobEventIds: receipt.oobEventIds,
-        latencyMs: events[0]!.latencyMs ?? null,
-      },
+      observed: receipt.claimedDelta, expected: 'no out-of-band fetch of the injected canary',
+      evidence: { exchangeIds: receipt.exchangeIds, carrierExchangeId: uniqueCarrier.exchangeId, oobEventIds: receipt.oobEventIds,
+        latencyMs: events[0]!.latencyMs ?? null, boundaryTier: events[0]!.custodyBoundary!.tier },
     }
   }
 

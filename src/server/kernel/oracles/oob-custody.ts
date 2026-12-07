@@ -366,3 +366,25 @@ function boundaryTier(input: OobCustodyInput, ctrl: OobCarrierArm): TierResult {
   if (i?.code === 'ok') return i
   return a ?? i ?? blind
 }
+
+/** Host-forwarded K4 tier, stamped on a host OOB event ONLY from a confirmed `evaluateOobCustody` verdict. */
+export interface OobReceiptCustodyBoundary {
+  readonly tier: OobBoundaryTier
+  readonly probeExchangeId: string
+}
+
+const BOUNDARY_TIERS: ReadonlySet<string> = new Set<OobBoundaryTier>(['response_secret_readback', 'internal_imds_boundary'])
+
+/**
+ * Receipt-plane parity with K4 (`proof-receipt.ts` `rule === 'oob'`): a delivered callback alone is a by-design
+ * webhook shape, so every cited event must carry a K4 boundary tier bound to the receipt's unique carrier exchange.
+ */
+export function oobReceiptBoundaryCode(
+  events: readonly { readonly custodyBoundary?: OobReceiptCustodyBoundary | null }[],
+  carrierExchangeId: string,
+): 'ok' | 'oob_external_blind_webhook_only' {
+  const bound = (b: OobReceiptCustodyBoundary | null | undefined): boolean =>
+    Boolean(b) && typeof b === 'object' && BOUNDARY_TIERS.has(b!.tier) && okText(b!.probeExchangeId) &&
+    b!.probeExchangeId === carrierExchangeId
+  return events.length > 0 && events.every(e => bound(e?.custodyBoundary)) ? 'ok' : 'oob_external_blind_webhook_only'
+}

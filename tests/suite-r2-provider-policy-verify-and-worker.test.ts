@@ -1087,7 +1087,7 @@ describe('R2-WS15 verify UX and script integrity', () => {
   // 3. H-20: Run-scoped late OOB carrier map (request-side only, rejects echo-only)
   // ============================================================================
 
-  test('H-20: ExecVerifier run-scoped OOB carrier map promotes late prove.oob callbacks and rejects echo-only carriers', async (t) => {
+  test('H-20: ExecVerifier OOB carrier map fails closed on late blind prove.oob callbacks, rejects echo-only carriers', async (t) => {
     const origin = 'http://127.0.0.1:4514'
     const { storage } = makeStore(t)
     const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 3 })
@@ -1173,11 +1173,11 @@ describe('R2-WS15 verify UX and script integrity', () => {
       },
     } as unknown as ReturnType<CanaryBroker['promoteLate']>[number]])
 
-    assert.equal(converted, 1)
+    // R3-05: a late blind external callback has no K4 boundary tier (secret readback / internal IMDS), so the
+    // single-hop `oob` receipt fails closed (`oob_external_blind_webhook_only`) and never becomes a finding.
+    assert.equal(converted, 0)
     const promoted = storage.db.select().from(findings).all().find(f => f.runId === run.id && f.finding.cwe === 'CWE-918')
-    assert.ok(promoted, 'late OOB callback should promote into a confirmed CWE-918 finding')
-    assert.equal(promoted.finding.status, 'confirmed')
-    assert.equal(promoted.verificationTier, 'runtime_confirmed')
+    assert.equal(promoted, undefined, 'a blind late OOB callback must not promote into a confirmed CWE-918 finding')
   })
 
   // ============================================================================

@@ -2,7 +2,7 @@
   "id": "oob-callback-tp",
   "side": "tp",
   "archetype": "oob-durable-callback",
-  "description": "Unique request-side canary carrier exchange followed chronologically by a host-signed out-of-band callback delivery.",
+  "description": "Unique request-side canary carrier exchange followed chronologically by a host-signed out-of-band callback delivery. The host forwards a K4 Tier A (response_secret_readback) boundary attestation bound to the carrier exchange.",
   "covers": {
     "files": [
       "src/server/host-fact-log.ts",
@@ -89,7 +89,11 @@
         "stage": "immediate",
         "latencyMs": 35,
         "receivedAtOffsetMs": 600,
-        "injectedAtOffsetMs": 150
+        "injectedAtOffsetMs": 150,
+        "custodyBoundary": {
+          "tier": "response_secret_readback",
+          "probeExchangeId": "oob_carry"
+        }
       }
     ]
   },

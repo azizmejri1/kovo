@@ -1,0 +1,134 @@
+{
+  "id": "r3-05-oob-receipt-mixed-attestation-fp",
+  "side": "fp",
+  "archetype": "r3-05-oob-receipt-blind-external-webhook-fp",
+  "description": "R3-05 independent-review rejecting FP: a single-hop oob ProofReceipt that cites one host OOB event carrying a genuine K4 boundary tier bound to the carrier PLUS a second blind external callback (either order), or whose attestation differs from the K4 contract only by case (carrier exchange id / tier label). The receipt rule must require the K4 tier on EVERY cited event with exact carrier binding and exact tier labels, so a by-design outbound webhook callback cannot ride on a sibling attestation. Fully attested twin confirms.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/kernel/oracles/oob-custody.ts"
+    ],
+    "classes": [
+      "ssrf",
+      "oob_custody"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-918",
+    "category": "ssrf",
+    "title": "Blind external callback laundered through a sibling K4 attestation",
+    "vulnClass": "ssrf",
+    "impact": "A blind outbound callback cited next to an attested event, or a near-miss attestation, proves only a by-design outbound fetch."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssrf",
+    "claimedDelta": "The target fetched the injected callback URL twice after the validation request carried it.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/outbound/validate",
+    "oobEvents": [
+      {
+        "id": "oob-evt-r305-1",
+        "canaryId": "can-r305-1",
+        "token": "kovo-canary-00112233445566778899aabb",
+        "delivered": true,
+        "stage": "immediate",
+        "latencyMs": 40,
+        "receivedAtOffsetMs": 650,
+        "injectedAtOffsetMs": 150,
+        "custodyBoundary": {
+          "tier": "response_secret_readback",
+          "probeExchangeId": "prb"
+        }
+      },
+      {
+        "id": "oob-evt-r305-2",
+        "canaryId": "can-r305-2",
+        "token": "kovo-canary-00112233445566778899aabb",
+        "delivered": true,
+        "stage": "immediate",
+        "latencyMs": 40,
+        "receivedAtOffsetMs": 700,
+        "injectedAtOffsetMs": 150
+      }
+    ]
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/outbound/validate",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"valid\":true}",
+      "requestJson": {
+        "url": "http://collector.kovo.invalid/c/kovo-canary-00112233445566778899aabb"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps.prb.status, expected: \"host-attested K4 boundary tier on every cited OOB callback\" }"
+  },
+  "r305OobReceiptPins": [
+    {
+      "id": "attested-then-blind-callback",
+      "side": "fp",
+      "events": [
+        { "custodyBoundary": { "tier": "response_secret_readback", "probeExchangeId": "prb" } },
+        { "custodyBoundary": null }
+      ],
+      "expected": { "confirmed": false, "reasonCode": "oob_external_blind_webhook_only" }
+    },
+    {
+      "id": "blind-then-attested-callback",
+      "side": "fp",
+      "events": [
+        { "custodyBoundary": null },
+        { "custodyBoundary": { "tier": "internal_imds_boundary", "probeExchangeId": "prb" } }
+      ],
+      "expected": { "confirmed": false, "reasonCode": "oob_external_blind_webhook_only" }
+    },
+    {
+      "id": "carrier-id-case-variant",
+      "side": "fp",
+      "events": [
+        { "custodyBoundary": { "tier": "response_secret_readback", "probeExchangeId": "PRB" } }
+      ],
+      "expected": { "confirmed": false, "reasonCode": "oob_external_blind_webhook_only" }
+    },
+    {
+      "id": "tier-label-case-variant",
+      "side": "fp",
+      "events": [
+        { "custodyBoundary": { "tier": "Internal_IMDS_Boundary", "probeExchangeId": "prb" } }
+      ],
+      "expected": { "confirmed": false, "reasonCode": "oob_external_blind_webhook_only" }
+    },
+    {
+      "id": "fully-attested-twin",
+      "side": "tp",
+      "events": [
+        { "custodyBoundary": { "tier": "response_secret_readback", "probeExchangeId": "prb" } },
+        { "custodyBoundary": { "tier": "internal_imds_boundary", "probeExchangeId": "prb" } }
+      ],
+      "expected": { "confirmed": true, "reasonCode": "confirmed" }
+    }
+  ]
+}

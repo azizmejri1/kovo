@@ -3460,7 +3460,7 @@ writeFileSync(process.env.KOVO_PROOF_RESULT_FILE!, JSON.stringify({
     }
   })
 
-  test('rce_proof oob_canary confirms through the subscription path (real relay)', async () => {
+  test('rce_proof oob_canary: subscription-path callback is delivered but fails closed as a blind webhook (real relay)', async () => {
     const fx = await fixture(async (req, body, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (url.pathname === '/job' && req.method === 'POST') {
@@ -3512,7 +3512,12 @@ writeFileSync(process.env.KOVO_PROOF_RESULT_FILE!, JSON.stringify({
         grant: grantFor(origin),
         signal: AbortSignal.timeout(30_000),
       })
-      assert.equal(result.verdict, 'confirmed', result.outcome.reason ?? '')
+      // R3-05 (K4): the relay delivers the probe callback, but a bare callback differential carries no
+      // host-attested boundary tier (secret readback / IMDS), so the single-hop `oob` receipt fails closed.
+      assert.equal(result.verdict, 'dismissed', result.outcome.reason ?? '')
+      assert.equal(result.receipt?.verification.rule, 'oob')
+      assert.equal(result.receipt?.verification.confirmed, false)
+      assert.match(result.receipt?.verification.reason ?? '', /oob_external_blind_webhook_only/)
       const proof = result.evidencePayload.proof as { canaryProbeTriggered?: boolean; canaryProbeStage?: string }
       assert.equal(proof.canaryProbeTriggered, true)
       assert.match(proof.canaryProbeStage ?? '', /immediate|late/)
@@ -3522,7 +3527,7 @@ writeFileSync(process.env.KOVO_PROOF_RESULT_FILE!, JSON.stringify({
     }
   })
 
-  test('no-relay path is unchanged: standalone canary listener still confirms', async () => {
+  test('no-relay path matches the relay path: standalone canary callback is delivered but fails closed as a blind webhook', async () => {
     const fx = await fixture(async (req, body, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (url.pathname === '/job' && req.method === 'POST') {
@@ -3572,7 +3577,9 @@ writeFileSync(process.env.KOVO_PROOF_RESULT_FILE!, JSON.stringify({
         grant: grantFor(origin),
         signal: AbortSignal.timeout(30_000),
       })
-      assert.equal(result.verdict, 'confirmed', result.outcome.reason ?? '')
+      // R3-05 (K4): same blind-webhook fail-closed verdict as the relay path; the callback itself still lands.
+      assert.equal(result.verdict, 'dismissed', result.outcome.reason ?? '')
+      assert.match(result.receipt?.verification.reason ?? '', /oob_external_blind_webhook_only/)
       assert.equal((result.evidencePayload.proof as { canaryProbeTriggered?: boolean }).canaryProbeTriggered, true)
     } finally {
       await fx.close()

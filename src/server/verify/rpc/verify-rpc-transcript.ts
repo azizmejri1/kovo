@@ -35,6 +35,7 @@ import type { TranscriptStore, VerifyCanaryBroker, VerifyClaim } from '../../ver
 import type { ProveHandlerHost, ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
 import { VerifyRpcCryptoBase } from './verify-rpc-crypto.ts'
 import { eligibleOobPersonaHandles } from '../inline/oob-persona-eligibility.ts'
+import type { OobReceiptCustodyBoundary } from '../../kernel/oracles/oob-custody.ts'
 
 export function hostPersonaRoleLabels(
   grant: Pick<Grant, 'personas'> | undefined,
@@ -50,6 +51,8 @@ export function hostPersonaRoleLabels(
 
 export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
   protected abstract exchangeViewFromTranscript(exchangeId: string): ProveHttpExchangeResult | null
+  /** R3-05: K4-confirmed boundary tiers keyed by broker OOB token (host memory only; never worker-writable). */
+  private readonly oobCustodyBoundaries = new Map<string, OobReceiptCustodyBoundary>()
 
   /** Construct a host-signed HostSignedTranscript over all recorded exchanges, OOB events, browser traces, and async polls. */
   buildHostSignedTranscript(): HostSignedTranscript {
@@ -72,6 +75,10 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       const ts = prov?.timestampMs ?? record.startedAt
 
       if (record.op === 'oob') {
+        const token = record.artifact?.token
+        const boundary = token
+          ? this.oobCustodyBoundaries.get(token.trim().toLowerCase())
+          : undefined
         const oobRec: HostOobEvent = {
           id: record.exchangeId,
           ...(record.artifact?.token ? { token: record.artifact.token } : {}),
@@ -87,6 +94,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
           ...(prov && prov.correlationIds.size > 0
             ? { correlationIds: [...prov.correlationIds] }
             : {}),
+          ...(boundary ? { custodyBoundary: { ...boundary } } : {}),
         }
         oobEvents.push(sign(oobRec))
         continue
@@ -436,6 +444,10 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       exchangeViewFromTranscript: id => this.exchangeViewFromTranscript(id),
       exchangeCleanSession: id => this.exchangeProvenance.get(id)?.cleanSession,
       runOob: args => this.handleOob(args),
+      attestOobCustodyBoundary: (token, boundary) => {
+        if (token.trim())
+          this.oobCustodyBoundaries.set(token.trim().toLowerCase(), Object.freeze({ ...boundary }))
+      },
       oobEligiblePersonas: () => eligibleOobPersonaHandles(this.options.grant?.personas),
       runRace: (args, nonce) => this.handleRace(args, nonce),
       scrubRecord: value => this.scrubRecord(value),
