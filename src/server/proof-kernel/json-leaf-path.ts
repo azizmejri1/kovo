@@ -46,20 +46,57 @@ export function maskJsonLeaf(root: unknown, segs: readonly JsonPathSegment[], ma
   return Object.fromEntries(Object.entries(root).map(([k, c]) => [k, k === s ? maskJsonLeaf(c, rest, mask) : c]))
 }
 
+/** Legacy fallback key: bracket-bearing params (indexed or malformed) never fall back to their last dotted segment. */
+export const legacyLeafKey = (param: string): string => (param.includes('[') ? param : (param.split('.').pop() ?? param))
+
+/** Raw JSON text minus insignificant whitespace (string contents verbatim); input is already JSON.parse-valid. */
+function compactRawJson(t: string): string {
+  let out = '', str = false
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i]!
+    if (str) {
+      out += ch
+      if (ch === '\\') out += t[++i] ?? ''
+      else if (ch === '"') str = false
+    } else if (ch === '"') {
+      str = true
+      out += ch
+    } else if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') out += ch
+  }
+  return out
+}
+
+/**
+ * R3-05 W10 review: masks ONLY the exact leaf of a RAW JSON body, and only when the raw text is lossless-canonical
+ * (compact text === JSON.stringify(parse)). Duplicate keys, >2^53 / overflowing / non-canonical numbers, escapes or key
+ * reorders would otherwise be erased by the parse and hide request bytes the server still sees. `null` = fail closed.
+ */
+export function maskRawJsonLeaf(raw: string, segs: readonly JsonPathSegment[], mask: string): string | null {
+  let v: unknown
+  try {
+    v = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  return compactRawJson(raw) === JSON.stringify(v) ? JSON.stringify(maskJsonLeaf(v, segs, mask)) : null
+}
+
 /** JSON hits for `param`: exact leaf when `segs`, else legacy key-name walk; `null` = fail closed. */
 export function jsonParamHits(root: unknown, param: string, segs: readonly JsonPathSegment[] | null): string[] | null {
   if (segs) {
     const v = resolveJsonLeaf(root, segs)
     return v === null ? null : v === undefined ? [] : [v]
   }
-  const leaf = param.split('.').pop() ?? param, out: string[] = []
+  // A bracket-bearing param that is not a valid indexed path (`[01]`, unsafe index, over-deep) claims an array location
+  // the key-name walk cannot honor: a literal decoy key match fails closed instead of binding.
+  const br = param.includes('['), leaf = legacyLeafKey(param), out: string[] = []
   const walk = (n: unknown, d: number): boolean => {
     if (d > MAX_JSON_LEAF_DEPTH) return false
     if (out.length > 1 || !n || typeof n !== 'object') return true
     if (Array.isArray(n)) return n.every(x => walk(x, d + 1))
     for (const [k, c] of Object.entries(n as Record<string, unknown>)) {
       if (k === param || k === leaf) {
-        if (!isPrim(c)) return false
+        if (br || !isPrim(c)) return false
         out.push(String(c))
       } else if (!walk(c, d + 1)) return false
     }

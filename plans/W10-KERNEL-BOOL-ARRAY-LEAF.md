@@ -21,4 +21,21 @@ disagreement.
 
 ## R3-05 independent review
 
-Pending: fresh-session `claude-opus-5-5` review of the raw diff + bypass-variant case authoring.
+Reviewer: independent fresh-session `claude-opus-5-5` (did not author `9a4dfd5d`), raw diff + `boolean` oracle spec.
+Two fail-open residuals found and fixed in the same oracle family (`W10-BOOL-ARRAY-LEAF`):
+
+1. **Raw-JSON canonicalization collapse (introduced by `9a4dfd5d`).** `maskBody` leaf-masked a raw JSON body via
+   parse -> mask -> stringify, which erased request differences the server still sees: duplicate keys (including a
+   duplicated stamped leaf), integers above 2^53, overflowing / non-canonical number literals. Arms whose raw bodies
+   differed outside the leaf passed `shape`. Fix: `maskRawJsonLeaf` masks only lossless-canonical raw JSON (whitespace-
+   compacted text === `JSON.stringify(parse)`); anything else stays verbatim and fails `shape` (fail closed).
+   Pin: `r3-05-bool-array-raw-body-bigint-collapse-fp` (confirms on `9a4dfd5d`).
+2. **Malformed-index legacy fallback.** A bracket-bearing param the strict parser rejects (`[01]`, unsafe index,
+   > 7 segments) fell back to the last-segment key-name walk and bound a literal decoy key (`values[01]`), the same
+   class as the primary decoy pin. Fix: `legacyLeafKey` never strips bracket-bearing params to a last segment, and a
+   literal JSON key match on such a param fails closed. Pin: `r3-05-bool-array-malformed-index-decoy-fp` (confirms on
+   `9a4dfd5d`).
+
+Recall check: a raw-string-body twin of `r3-05-bool-array-leaf-tp` (pretty-printed and escaped strings included) still
+confirms on the `proofReceipt` path. Kernel byte ratchet: reviewed loosening +1652 B total (json-leaf-path.ts
+3344 -> 5012 B, boolean-differential.ts 35590 -> 35574 B).

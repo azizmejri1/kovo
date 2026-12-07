@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 88,
-    "totalBytes": 2689053,
+    "totalBytes": 2690705,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -498,7 +498,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/boolean-differential.ts": {
-      "bytes": 35590,
+      "bytes": 35574,
       "longLines": 1,
       "maxLineLength": 265,
       "is2xxCopies": 0,
@@ -519,7 +519,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/json-leaf-path.ts": {
-      "bytes": 3344,
+      "bytes": 5012,
       "longLines": 0,
       "maxLineLength": 128,
       "is2xxCopies": 0,

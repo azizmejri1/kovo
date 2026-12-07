@@ -1751,7 +1751,10 @@ test('path parity [verifyReceipt]: verifies all manifest receipt classes offline
           const minted = hostBooleanPair.mintedValue
           const fill = (n: unknown): unknown => n === '{{hostBoolMinted}}' ? minted : Array.isArray(n) ? n.map(fill)
             : n && typeof n === 'object' ? Object.fromEntries(Object.entries(n).map(([k, v]) => [k, fill(v)])) : n
-          requestJson = fill(ex.requestJson)
+          // A raw-string requestJson (verbatim JSON body text) embeds the minted value JSON-escaped inside its string literal.
+          requestJson = typeof ex.requestJson === 'string'
+            ? ex.requestJson.split('{{hostBoolMinted}}').join(JSON.stringify(minted).slice(1, -1))
+            : fill(ex.requestJson)
         } else {
           const parsed = new URL(pathAndQuery, 'http://kovo.invalid')
           parsed.searchParams.set(pr.mintBooleanPair.param, hostBooleanPair.mintedValue)

@@ -1,7 +1,7 @@
 /** Proof Kernel — Boolean-Pair Binding & Differential Verification (`R3-17`). */
 import { createHash } from 'node:crypto'
 import { flattenJson, isBooleanDifferentialEchoOnly } from './reflection.ts'
-import { jsonParamHits, maskJsonLeaf, parseIndexedJsonPath, type JsonPathSegment } from './json-leaf-path.ts'
+import { jsonParamHits, legacyLeafKey, maskJsonLeaf, maskRawJsonLeaf, parseIndexedJsonPath, type JsonPathSegment } from './json-leaf-path.ts'
 import type { ImpactAssessment, ImpactStep } from '../oracle-invariants.ts'
 import type {
   BooleanPairArm, BooleanPairStyle, HostMintedBooleanPairChallenge,
@@ -324,7 +324,7 @@ function extractXmlTagValue(body: string, param: string): string | null | undefi
 
 function extractBooleanParamValue(arm: BooleanDifferentialArm, param: string): string | null {
   // R3-05 W10: an indexed JSON path binds ONLY its exact leaf (no last-segment key-name or form-key fallback).
-  const hits: string[] = [], segs = parseIndexedJsonPath(param), w = segs ? param : leafOf(param)
+  const hits: string[] = [], segs = parseIndexedJsonPath(param), w = legacyLeafKey(param)
   const add = (vs: readonly string[]) => (vs.length > 1 ? false : (vs.length === 1 && hits.push(vs[0]!), true))
   const walkJson = (root: unknown) => jsonParamHits(root, param, segs)
   const u = parseUrl(arm.pathAndQuery)
@@ -361,11 +361,11 @@ function extractBooleanParamValue(arm: BooleanDifferentialArm, param: string): s
 }
 
 function maskBody(rawBody: string, param: string, segs: readonly JsonPathSegment[] | null): string | null {
-  const t = rawBody.trim().slice(0, BODY_CAP), w = segs ? param : leafOf(param)
+  const t = rawBody.trim().slice(0, BODY_CAP), w = legacyLeafKey(param)
   if (!t) return null
   if (segs && (t[0] === '{' || t[0] === '[')) {
-    // Unparsable JSON stays verbatim so any cross-arm difference still fails the shape check (fail closed).
-    try { return JSON.stringify(maskJsonLeaf(JSON.parse(t), segs, INJ)) } catch { return t }
+    // Unparsable or non-canonical raw JSON stays verbatim so any cross-arm difference fails the shape check (fail closed).
+    return maskRawJsonLeaf(t, segs, INJ) ?? t
   }
   if (t.startsWith('<')) {
     const lo = asciiLower(t); let out = '', cur = 0
