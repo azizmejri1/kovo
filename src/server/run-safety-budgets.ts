@@ -524,6 +524,8 @@ export const MAX_FK_DEPTH = 4
 export const VERIFY_PAYLOAD_MAX_LEAF_DEPTH = 16
 /** Witness replay: JSON/Flight leaves walked per recorded response; past it the planner fails closed + emits telemetry. */
 export const WITNESS_RESPONSE_MAX_JSON_LEAVES = 4096
+/** Witness replay Flight walk: React element scaffolding nodes visited per response (fails closed, structured cause). */
+export const WITNESS_FLIGHT_MAX_STRUCTURAL_NODES = 131_072
 /**
  * Secondary-FK body walk (depth / array elements / pairs) + child-listing FK-ref walk (`maxListingDepth` depth,
  * `maxListingRefs` unique refs); a clipped walk emits `verify.secondary_fk.body_scan_truncated`.

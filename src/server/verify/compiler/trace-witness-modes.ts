@@ -8,10 +8,7 @@ import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
-import {
-  VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
-  WITNESS_RESPONSE_MAX_JSON_LEAVES,
-} from '../../run-safety-budgets.ts'
+import { WITNESS_RESPONSE_MAX_JSON_LEAVES } from '../../run-safety-budgets.ts'
 import {
   baselineIdKeyKind,
   extractBaselineObjectIds,
@@ -24,7 +21,8 @@ import {
   type ScanTruncatedSink,
 } from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
-import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
+import { type FlightAwareLeafWalk, FlightAwareLeafWalker } from './trace-witness-flight-leaves.ts'
+import type { TraceStep } from './trace-witness-plan.ts'
 import {
   fkBodySlotField,
   fkRelationFields,
@@ -164,46 +162,35 @@ export function parseJsonOrFlight(
   }
 }
 
-/** Flight-aware bounded JSON leaf walker (`text/x-component` + plain JSON), failing closed past caps. */
+/**
+ * Flight-aware bounded JSON leaf walker (`text/x-component` + plain JSON), failing closed past caps. Flight React
+ * element scaffolding is walked structurally and only data-bearing leaves count (`trace-witness-flight-leaves.ts`).
+ */
 export function extractFlightAwareJsonLeaves(
   raw: string | null | undefined,
   hdrs?: Readonly<Record<string, string>> | null,
   maxLeaves = WITNESS_RESPONSE_MAX_JSON_LEAVES,
-): JsonLeafWalk {
-  const leaves = new Map<string, string>()
-  let truncated = false
+): FlightAwareLeafWalk {
   const primary = parseJsonOrFlight(raw, hdrs)
-  if (primary === undefined) return { leaves, truncated }
-  const walk = (node: unknown, path: string, depth: number, ow: boolean): void => {
-    if (truncated) return
-    if (node && typeof node === 'object') {
-      const entries = Object.entries(node as Record<string, unknown>)
-      if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return void (truncated = entries.length > 0)
-      for (const [k, v] of entries) walk(v, `${path}/${k}`, depth + 1, ow)
-    } else if (
-      (typeof node === 'string' || typeof node === 'number') &&
-      (ow || !leaves.has(path))
-    ) {
-      if (leaves.size >= maxLeaves) truncated = true
-      else leaves.set(path, String(node))
-    }
-  }
-  walk(primary, '', 0, true)
-  if (raw && isFlight(raw.trim(), hdrs)) {
-    for (const line of raw.split(/\r?\n/)) {
+  const flight = primary !== undefined && !!raw && isFlight(raw.trim(), hdrs)
+  const walker = new FlightAwareLeafWalker(maxLeaves, flight)
+  if (primary === undefined) return walker.result()
+  walker.walk(primary, '', 0, true)
+  if (flight) {
+    for (const line of raw!.split(/\r?\n/)) {
       const m = FLIGHT_ROW_RE.exec(line)
       const body = m ? line.slice(m[0].length).trim() : ''
       if (body[0] !== '{' && body[0] !== '[') continue
       try {
         const v = JSON.parse(body) as Record<string, unknown>
         if (m![0] !== '0:' || Array.isArray(v) || !String(v?.a ?? '').startsWith('$@'))
-          walk(v, '', 0, false)
+          walker.walk(v, '', 0, false)
       } catch {
         continue
       }
     }
   }
-  return { leaves, truncated }
+  return walker.result()
 }
 
 /** Planner stage whose bounded response walk hit `WITNESS_RESPONSE_MAX_JSON_LEAVES` / `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. */
