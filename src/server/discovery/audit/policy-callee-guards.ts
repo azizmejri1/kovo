@@ -5,7 +5,8 @@
  * checking `role !== ADMIN` in `lib/team-access.ts`) when the call binds structurally to exactly one definition file:
  *   - same file, or the same Go package (dir) / an imported Go package path;
  *   - TS / JS: the RouteIR `ImportGraph` binding (`tsconfig` / `jsconfig` `paths` aliases such as `@/` / `~/`, `index.ts`
- *     barrel re-exports, `export *`), searched over the caller's import closure up to {@link MAX_CALLEE_HOPS} levels;
+ *     barrel re-exports, `export *`, monorepo workspace packages `@scope/pkg` via their in-repo `package.json`), searched
+ *     over the caller's import closure up to {@link MAX_CALLEE_HOPS} levels;
  *   - Python / Ruby / PHP / Java: the module path an import line names (`from app.authz import x`, `require_relative`,
  *     `use App\Authz`), matched on whole path segments;
  *   - NestJS constructor injection: `this.<field>.<method>(..)` with `private readonly <field>: <Class>` binds
@@ -14,13 +15,16 @@
  * {@link MAX_CALLEE_HOPS} call edges from the handler. Only distinctive compound helper names resolve by bare name;
  * ambiguous names (several reachable definition files), unresolvable imports, and conditional calls never resolve
  * (0-FP direction). Language grammar only, no target-app identifiers. Hitting the per-handler ceiling is reported
- * (`capped`), never silent.
+ * (`capped`), never silent. Handlers that unconditionally call a helper imported from a module the graph cannot resolve
+ * are reported as `unresolvedCallers` (`policy-unresolved-callers.ts`): never cleanly unguarded.
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import ts from 'typescript'
 import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
 import type { RouteIRSourceFile } from '../route-ir/types.ts'
+import { ancestorDirs, readWorkspaceManifests } from '../route-ir/workspace-package-resolver.ts'
+import { unresolvedCallCandidates, unresolvedCallersOf } from './policy-unresolved-callers.ts'
 import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
@@ -59,7 +63,12 @@ export interface CalleeGuardOptions {
 }
 export interface CalleeGuardResult<U> {
   readonly byUnit: Map<U, CalleeGuardHit[]>
+  /** A per-handler ceiling or a workspace-manifest byte budget was hit (the policy model is `truncated`). */
   readonly capped: boolean
+  /** Workspace `package.json` manifests skipped by a byte budget (truncation telemetry; counted into `capped`). */
+  readonly manifestsTruncated: number
+  /** Handler-like units with an unconditional call imported from an unresolvable module: never cleanly unguarded. */
+  readonly unresolvedCallers: ReadonlySet<U>
   /** Privileged roles a bare call `ref(..)` from `file` (TS / JS) inherits through the same resolution (`[]` if unbound). */
   readonly rolesOfCall: (file: string, ref: string) => readonly string[]
 }
@@ -93,16 +102,21 @@ function importedModulePaths(text: string, rel: string): ReadonlySet<string> {
 const sameModulePath = (mod: string, imp: string): boolean =>
   mod.length > 0 && (mod === imp || imp.endsWith(`/${mod}`) || mod.endsWith(`/${imp}`))
 
-/** Lazily built TS / JS import graph over the files the callee search touches (+ barrels), with alias configs from disk. */
+/**
+ * Lazily built TS / JS import graph over the files the callee search touches (+ barrels), with alias configs and workspace
+ * package manifests from disk. Every walked TS / JS file is a module-existence target (a specifier resolving to a walked
+ * file is never "unresolved"), only `rels` are parsed.
+ */
 function tsImportGraph(
   rels: ReadonlySet<string>, fileText: ReadonlyMap<string, string>, repoRoot: string | undefined,
-): ImportGraph {
+): { readonly graph: ImportGraph; readonly manifestsTruncated: number } {
   const sources = [...rels].sort().flatMap(rel => {
     const text = fileText.get(rel)
     return text === undefined ? [] : [{ path: rel, sf: ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, false) }]
   })
-  const configs: RouteIRSourceFile[] = [], dirs = new Set<string>([''])
-  for (const rel of rels) for (let d = dirOf(rel); d && !dirs.has(d); d = dirOf(d)) dirs.add(d)
+  const configs: RouteIRSourceFile[] = [], dirs = ancestorDirs(rels)
+  const moduleFiles = [...fileText.keys()].filter(rel => TS_LIKE_RE.test(rel))
+  const ws = repoRoot ? readWorkspaceManifests(repoRoot, ancestorDirs(moduleFiles)) : { manifests: [], truncated: 0 }
   for (const d of repoRoot ? dirs : []) {
     for (const name of ['tsconfig.json', 'jsconfig.json']) {
       const abs = join(repoRoot!, d, name)
@@ -112,7 +126,8 @@ function tsImportGraph(
       configs.push({ path: d ? `${d}/${name}` : name, content: readFileSync(abs, 'utf8') })
     }
   }
-  return buildImportGraph(sources, configs)
+  const graph = buildImportGraph(sources, configs, { packageManifests: ws.manifests, moduleFiles })
+  return { graph, manifestsTruncated: ws.truncated }
 }
 
 /** Last statement-level line index set of `body` (lines at the body's base indentation: never inside a branch / callback). */
@@ -161,8 +176,6 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
     if (own.length) addDef(u, privRoles(own.flatMap(g => g.roles)), own[0]!.text, 1)
   }
   const byUnit = new Map<U, CalleeGuardHit[]>()
-  if (byName.size === 0 && byMethod.size === 0)
-    return { byUnit, capped: false, rolesOfCall: () => [] }
   const linesCache = new Map<string, readonly string[]>(), importCache = new Map<string, ReadonlySet<string>>()
   const linesOf = (rel: string): readonly string[] => {
     let ls = linesCache.get(rel)
@@ -186,6 +199,23 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
       fieldTypes.set(rel, (m = acc))
     }
     return m.get(field) ?? undefined
+  }
+  // Statement-level calls through a local identifier (bare / namespace member / injected field): their files join the
+  // graph so an import that resolves to no walked file marks the handler unresolved (never cleanly unguarded).
+  const unresolvedCands = unresolvedCallCandidates(units, {
+    topLines: u => topLevelLines(bodyOf(u)), fieldTypeOf, distinctive: n => n.length >= 6 && COMPOUND_NAME_RE.test(n),
+  })
+  let manifestsTruncated = 0
+  const buildGraph = (rels: Set<string>): ImportGraph => {
+    for (const u of unresolvedCands.keys()) rels.add(u.file)
+    for (const [rel, text] of fileText) if (TS_LIKE_RE.test(rel) && BARREL_RE.test(text)) rels.add(rel)
+    const built = tsImportGraph(rels, fileText, opts.repoRoot)
+    manifestsTruncated = built.manifestsTruncated
+    return built.graph
+  }
+  if (byName.size === 0 && byMethod.size === 0) {
+    const unresolvedCallers = unresolvedCands.size ? unresolvedCallersOf(unresolvedCands, buildGraph(new Set())) : new Set<U>()
+    return { byUnit, capped: manifestsTruncated > 0, manifestsTruncated, rolesOfCall: () => [], unresolvedCallers }
   }
   const diRefs = (u: U): Array<{ readonly ref: string; readonly cls: string; readonly method: string }> => {
     if (!u.cls || !TS_LIKE_RE.test(u.file)) return []
@@ -218,9 +248,7 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
   let graphState: ImportGraph | undefined
   const graph = (): ImportGraph => {
     if (graphState) return graphState
-    const tsRels = new Set(units.filter(u => TS_LIKE_RE.test(u.file) && touches(u)).map(u => u.file))
-    for (const [rel, text] of fileText) if (TS_LIKE_RE.test(rel) && BARREL_RE.test(text)) tsRels.add(rel)
-    return (graphState = tsImportGraph(tsRels, fileText, opts.repoRoot))
+    return (graphState = buildGraph(new Set(units.filter(u => TS_LIKE_RE.test(u.file) && touches(u)).map(u => u.file))))
   }
   const closures = new Map<string, ReadonlySet<string>>()
   const closureOf = (rel: string): ReadonlySet<string> => {
@@ -305,7 +333,11 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
     const pick = reachByName(caller, ref, byName.get(ref) ?? [])
     return pick.length && new Set(pick.map(d => d.unit.file)).size === 1 ? rankRoles(pick.flatMap(d => d.roles)) : []
   }
-  return { byUnit, capped, rolesOfCall }
+  const unresolvedCallers = unresolvedCands.size ? unresolvedCallersOf(unresolvedCands, graph()) : new Set<U>()
+  return { // getters: `rolesOfCall` may build the graph (and read manifests) after this returns
+    byUnit, rolesOfCall, unresolvedCallers,
+    get capped() { return capped || manifestsTruncated > 0 }, get manifestsTruncated() { return manifestsTruncated },
+  }
 }
 
 /**

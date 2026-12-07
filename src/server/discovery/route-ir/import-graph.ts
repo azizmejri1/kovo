@@ -7,12 +7,14 @@
  *   - `tsconfig.json` / `jsconfig.json` `baseUrl` + `paths` aliases (nearest config wins, relative `extends`),
  *   - barrel re-exports (`export { x } from './y'`, `export { x as y }`, `export * from './y'`),
  *   - CommonJS (`const x = require('./y')`, `module.exports = x`),
+ *   - monorepo workspace packages (`@scope/pkg` -> the in-repo `package.json` entry; `workspace-package-resolver.ts`),
  * and binds a local identifier to its declaring `(file, name)`. `linkHttpMounts` uses those bindings to walk
  * Express / Fastify / Hono mount edges (`app.use('/api', mw, router)`, `app.route(...)`, `app.register(...)`)
  * across files and emit fully mounted routes with their outermost-first middleware chain.
  */
 import ts from 'typescript'
 import type { RouteIRFramework, RouteIRGuardOrigin, RouteIRParamSlot, RouteIRSourceFile } from './types.ts'
+import { buildWorkspacePackageIndex, resolveWorkspacePackageSpec } from './workspace-package-resolver.ts'
 
 const MAX_IMPORT_RESOLVE_DEPTH = 16
 /** Nested mount levels followed per HTTP mount chain (cycle-safe; deeper chains are reported, not walked). */
@@ -21,8 +23,15 @@ const RESOLVE_EXTS: readonly string[] = ['.ts', '.tsx', '.mts', '.cts', '.js', '
 
 export interface ParsedSource { readonly path: string; readonly sf: ts.SourceFile }
 export interface BindingTarget { readonly file: string; readonly name: string }
+/** A local import binding: the module specifier and the imported name (`default`, `*`, or the exported name). */
+export interface ImportRef { readonly spec: string; readonly imported: string }
+export interface ImportGraphOptions {
+  /** In-repo `package.json` manifests: bare specifiers naming a workspace package resolve to its entry file. */
+  readonly packageManifests?: readonly RouteIRSourceFile[]
+  /** Further walked files a specifier may resolve to (module existence only; never parsed, so exports do not bind). */
+  readonly moduleFiles?: Iterable<string>
+}
 
-interface ImportRef { readonly spec: string; readonly imported: string }
 interface ModuleShape {
   readonly imports: Map<string, ImportRef>
   readonly exports: Map<string, { readonly local?: string; readonly from?: ImportRef }>
@@ -135,10 +144,16 @@ export interface ImportGraph {
   resolveBinding(fromFile: string, local: string): BindingTarget | null
   /** Resolved in-repo files `file` imports or re-exports (deterministic order). */
   importsOf(file: string): readonly string[]
+  /** The import binding of local identifier `local` in `fromFile` (`null` when it is not imported there). */
+  importOf(fromFile: string, local: string): ImportRef | null
 }
 
-export function buildImportGraph(sources: readonly ParsedSource[], configs: readonly RouteIRSourceFile[]): ImportGraph {
+export function buildImportGraph(
+  sources: readonly ParsedSource[], configs: readonly RouteIRSourceFile[], opts: ImportGraphOptions = {},
+): ImportGraph {
   const files = new Set(sources.map(s => s.path))
+  for (const f of opts.moduleFiles ?? []) files.add(f)
+  const workspace = buildWorkspacePackageIndex(opts.packageManifests ?? [])
   const shapes = new Map(sources.map(s => [s.path, moduleShape(s.sf)] as const))
   const configByPath = new Map(configs.map(c => [c.path, c] as const))
   const aliasConfigs: AliasConfig[] = configs.map(c => ({ dir: dirOf(c.path), ...parseAliasConfig(c, configByPath) }))
@@ -153,6 +168,9 @@ export function buildImportGraph(sources: readonly ParsedSource[], configs: read
   }
   const resolveModule = (fromFile: string, spec: string): string | null => {
     if (spec.startsWith('.')) return probe(normalizePosix(`${dirOf(fromFile)}/${spec}`))
+    return resolveAlias(fromFile, spec) ?? resolveWorkspacePackageSpec(workspace, spec, probe)
+  }
+  const resolveAlias = (fromFile: string, spec: string): string | null => {
     const cfg = aliasConfigs.find(c => c.dir === '' || fromFile.startsWith(`${c.dir}/`))
     if (!cfg) return null
     const root = cfg.baseUrl ?? cfg.dir
@@ -209,7 +227,8 @@ export function buildImportGraph(sources: readonly ParsedSource[], configs: read
     }
     return out
   }
-  return { resolveModule, resolveExport: (f, n) => resolveExport(f, n), resolveBinding, importsOf }
+  const importOf = (fromFile: string, local: string): ImportRef | null => shapes.get(fromFile)?.imports.get(local) ?? null
+  return { resolveModule, resolveExport: (f, n) => resolveExport(f, n), resolveBinding, importsOf, importOf }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -15,6 +15,7 @@ import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, Missi
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
 import { isCleanEmptyQueryGet, mintHostTenancyCanary, orderByEntityFitness, walkJsonBfs } from './live-tenancy-baseline-helpers.ts'
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
+import { matchHostRolePremise } from './role-premise-matcher.ts'
 import {
   basePathOf, buildPersonaRoleContext, ChoreographStepUnsent, decodeFact, findCrossTenantVictim, findSameTenantPeers,
   isAnonHandle, isNamedTenant, lookupPersona, mergePathAndQuery, norm, parentPathOf, rankOf,
@@ -645,10 +646,11 @@ export function buildOpaqueRoleRbacClaim(params: {
   if (!termFact || isAnonHandle(termFact.actor)) return null
   const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole)
   const probeRank = intraTenantRoleRank(probeRole)
-  const premise = operationKey ? hostRolePremises?.find(p => p.hostVerified === true && p.operationKey === operationKey) : undefined
+  const termDecoded = decodeFact(termFact), probeOp = termDecoded.operationKey === operationKey ? termDecoded : operationKey
+  const premise = probeOp ? matchHostRolePremise(hostRolePremises, probeOp, { verifiedOnly: true }) : null
   const reqRole = norm(premise?.requiredRole), reqRank = intraTenantRoleRank(reqRole)
   if (!((probeRole !== '' && probeRank < 0) || (reqRole !== '' && reqRank < 0))) return null
-  const probeTenant = norm(termFact.actorTenant) || tenantOf(pRec), termDecoded = decodeFact(termFact)
+  const probeTenant = norm(termFact.actorTenant) || tenantOf(pRec)
   const termBodyCanon = termDecoded.transport === 'rest' ? '' : canonicalizeFactBody(termFact.rawRequestBody)
   const tenantOfFact = (f: HostExchangeFact): string => norm(f.actorTenant) || tenantOf(f.actor ? lookupPersona(personas, f.actor) : undefined)
   const roleOfFact = (f: HostExchangeFact): string => norm(roleOf(f.actor ? lookupPersona(personas, f.actor) : undefined) ?? f.actorRole)

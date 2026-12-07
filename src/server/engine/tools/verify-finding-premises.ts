@@ -27,6 +27,7 @@ import {
   type SiblingProbeShape,
 } from '../../discovery/audit/sibling-premise-eligibility.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
+import type { DecodedRequest } from '../../protocol/operation-ir.ts'
 import { decodeFact } from '../../verify/inline/choreograph-primitives.ts'
 import {
   attackerProbeOf,
@@ -35,6 +36,7 @@ import {
 import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
 import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
 import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
+import { matchHostRolePremise } from '../../verify/inline/role-premise-matcher.ts'
 
 export interface HostPremisesAttestedEvent {
   readonly type: 'swarm.verify_finding.host_premises_attested'
@@ -145,6 +147,19 @@ export function autoResolvedRolePremises(
 type PremiseReplay = Pick<WitnessReplaySuccess, 'operationKey' | 'rounds'> &
   Partial<Pick<WitnessReplaySuccess, 'attackerPersona'>>
 
+/** The first replayed attacker probe decoding to `operationKey` (protocol-aware premise binding), else the bare key. */
+function replayedProbeRequest(
+  replay: PremiseReplay,
+  operationKey: string,
+): DecodedRequest | string {
+  for (const round of replay.rounds) {
+    const probe = attackerProbeOf(round)
+    const decoded = probe ? decodeFact(probe) : null
+    if (decoded?.operationKey === operationKey) return decoded
+  }
+  return operationKey
+}
+
 /** Decoded template + concrete wire path of every round's replayed attacker probe (rounds without one are skipped). */
 function replayedProbeShapes(replay: PremiseReplay): SiblingProbeShape[] {
   return replay.rounds.flatMap(round => {
@@ -173,7 +188,8 @@ export function resolveHostRolePremises(
   const repoRoot = deps.repoRoot
   /** C25 lookup of the replayed operation's verified role premise (skipped when a premise already binds it). */
   const autoResolve = (): { premises: readonly IntraTenantRolePremise[] } => {
-    if (base.some(p => p.operationKey === operationKey)) return { premises: base }
+    if (matchHostRolePremise(base, replayedProbeRequest(replay, operationKey)))
+      return { premises: base }
     const auto = autoResolvedRolePremises(repoRoot, operationKey, deps.runtimeServerActions)
     deps.emit?.({
       type: 'swarm.verify_finding.host_premises_resolved',
