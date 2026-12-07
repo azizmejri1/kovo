@@ -127,8 +127,8 @@ export function parentScopedChildVictimWrite(args: {
   readonly earlierLatestFirst: readonly TraceStep[]
   readonly attackerOwnedValues: ReadonlySet<string>
   readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
-  readonly victimReadSteps?: readonly TraceStep[]
-  readonly onTruncated?: LeafTruncationSink
+  readonly victimReadSteps?: readonly TraceStep[] | undefined
+  readonly onTruncated?: LeafTruncationSink | undefined
 }): TraceStep | null {
   const { personas, terminal, earlierLatestFirst, attackerOwnedValues, tenantHeadersByTenant } =
     args
@@ -253,7 +253,7 @@ export function findVictimParentOwnershipRead(args: {
   readonly readback: TraceStep | null
   readonly prelude: readonly TraceStep[]
   readonly candidateReads: readonly TraceStep[]
-  readonly onTruncated?: LeafTruncationSink
+  readonly onTruncated?: LeafTruncationSink | undefined
 }): TraceStep | null {
   const { parentIds, victimPersona, origin, readback, prelude, candidateReads, onTruncated } = args
   if (parentIds.length === 0) return null
@@ -369,7 +369,7 @@ export function resolveParentOwnershipPrelude(args: {
   readonly uncitedVictimOk: readonly TraceStep[]
   readonly readback: TraceStep | null
   readonly basePrelude: readonly TraceStep[]
-  readonly onTruncated?: LeafTruncationSink
+  readonly onTruncated?: LeafTruncationSink | undefined
 }): TraceStep | null {
   const { parentIds, victimPersona, terminal, steps, uncitedVictimOk, readback, basePrelude } = args
   if (parentIds.length === 0) return null
@@ -609,7 +609,7 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
       [...carriedValues([s])].some(v => setupMintedIds.has(v) || bound.includes(v))
     // Synthesis serves only the destructive (`delete`) lane: a terminal whose recorded response echoes a victim seed /
     // bound id is a read-semantics action (replayed in `read` mode against its own response), never given a page readback.
-    const lane = { mode: 'write', secondaryFk: null, witnessMode: 'victim_seed' } as const
+    const lane = { mode: 'write', witnessMode: 'victim_seed' } as const
     const destructive =
       resolveWitnessReplayMode(lane, terminal, { sameTenant: sameTenantAsTerminal }) === 'delete'
     const readEcho = [...responseValues(terminal)].some(
@@ -646,7 +646,12 @@ export interface SeededPlanCtx {
   ) => TraceStep | null
   /** Shared cascade parent ids of the setup the terminal carries (`sharedCascadeParentIds`). */
   readonly cascadeParents: () => string[]
-  readonly mkPlan: (extra: Partial<TracePlan>) => TracePlan | WitnessReplayFailure
+  readonly mkPlan: (seeded: {
+    readonly prelude: readonly TraceStep[]
+    readonly readback: TraceStep | null
+    readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
+    readonly anchor: TraceStep
+  }) => TracePlan | WitnessReplayFailure
 }
 
 /**

@@ -28,6 +28,7 @@ import {
 import { sendPrivilegedControl } from '../src/server/verify/compiler/trace-witness-priv-control.ts'
 import { findSiblingTarget } from '../src/server/verify/compiler/trace-witness-priv-twin.ts'
 import { compileWith, type RoundCtx } from '../src/server/verify/compiler/trace-witness-round-io.ts'
+import type { RbacSetupFreeTracePlan } from '../src/server/verify/compiler/trace-witness-plan-types.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 const ORIGIN = 'https://app.example.test'
@@ -93,7 +94,10 @@ function rpcStep(method: string, params: Record<string, unknown>, path = '/rpc')
   return { log, step: { fact, persona: 't_lo', tpl } satisfies TraceStep }
 }
 
-function planOf(step: TraceStep, extra: Partial<TracePlan> = {}): TracePlan {
+function planOf(
+  step: TraceStep,
+  extra: Partial<Omit<RbacSetupFreeTracePlan, 'witnessMode'>> = {},
+): RbacSetupFreeTracePlan {
   return {
     terminal: step,
     hops: [],
@@ -104,12 +108,8 @@ function planOf(step: TraceStep, extra: Partial<TracePlan> = {}): TracePlan {
     anonKeepsMutation: false,
     mode: 'write',
     witnessMode: 'rbac_setup_free',
-    baselineRead: null,
-    secondaryFk: null,
     hopCredentialBindings: [],
     seedSlots: new Map(),
-    anchor: null,
-    factorySeed: null,
     auxCredMints: [],
     stepCredBindings: new Map(),
     ...extra,
@@ -173,8 +173,11 @@ function factoryOf(ok: ReadonlySet<string>, failing: ReadonlySet<string>, kinds:
 
 /** Non-RBAC control (cross-tenant victim): the upfront sibling twin path applies to sibling-safe non-delete ops. */
 const CROSS_TENANT = 'tenancy_canary'
-const crossTenantPlan = (step: TraceStep) =>
-  planOf(step, { victimPersona: 'v_b', witnessMode: 'victim_seed' })
+const crossTenantPlan = (step: TraceStep): TracePlan => ({
+  ...planOf(step, { victimPersona: 'v_b' }),
+  witnessMode: 'victim_seed',
+  anchor: step,
+})
 
 const counterHit = (cs: VerifyTelemetryCounterEvent[], suffix: string) =>
   cs.some(c => c.counter.endsWith(suffix))

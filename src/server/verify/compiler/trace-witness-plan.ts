@@ -6,6 +6,17 @@ import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
+import {
+  baselineAnchorOf,
+  type TracePlan,
+  type TracePlanArm,
+  type TracePlanDraft,
+  type TraceReplayMode,
+  type TraceStep,
+  type ReplayTraceInput,
+  type WitnessReplayFailure,
+  type WitnessReplayFailureCode,
+} from './trace-witness-plan-types.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
   VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
@@ -18,9 +29,7 @@ import {
   findUncitedMintHop,
   planAuthzWitnessMode,
   type AuthzWitnessMode,
-  type BaselineReadPlan,
   type HopCredentialBinding,
-  type SecondaryFkWriteModePlan,
   type TenantEntityRef,
   witnessLeafTruncationSink,
 } from './trace-witness-modes.ts'
@@ -51,7 +60,6 @@ import {
   AUX_CRED_MINT_LIMIT_COUNTER,
   findStaticCredHeader,
   planAuxCredMints,
-  type AuxCredMintStep,
 } from './trace-witness-cred-mints.ts'
 import { discoverTenantHeaders, templateOf } from './trace-witness-tenant-headers.ts'
 import {
@@ -67,8 +75,8 @@ import {
   anonKeepsMutation,
   factorySeedFallbackApplies,
   isSetupFreeAdminMutation,
+  composeTracePlan,
   rbacSetupFreeTargetIds,
-  withResolvedReplayMode,
 } from './trace-witness-plan-mode.ts'
 import {
   gatherVictimReadbackEcho,
@@ -85,9 +93,19 @@ import {
 } from './trace-witness-step-diagnostics.ts'
 
 export { carriedValues, CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
-
-/** Tenancy-kernel replay mode: a delete-shaped terminal settles on the kernel's `delete` branch (no mutation canary). */
-export type TraceReplayMode = 'read' | 'write' | 'delete'
+export type {
+  ReplayTraceInput,
+  TracePlan,
+  TraceReplayMode,
+  TraceStep,
+  WitnessArm,
+  WitnessReplayFailure,
+  WitnessReplayFailureCode,
+  WitnessReplayResult,
+  WitnessReplayRound,
+  WitnessReplaySuccess,
+  WitnessReplaysExecutedEvent,
+} from './trace-witness-plan-types.ts'
 
 // Closed CRUD delete-effect grammar for the verb position of an RPC op name (no authz vocabulary).
 const DELETE_EFFECT_VERBS: ReadonlySet<string> = new Set(['delete', 'remove', 'destroy'])
@@ -136,142 +154,6 @@ export const MAX_JSON_LEAVES = WITNESS_RESPONSE_MAX_JSON_LEAVES
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
 export const ANON_PRINCIPAL = 'anon'
-
-export type WitnessArm =
-  | 'victim_setup'
-  | 'victim_baseline_read'
-  | 'attacker_baseline_read'
-  | 'attacker_own_fk_control'
-  | 'privileged_control'
-  | 'readback_before'
-  | 'attacker_probe'
-  | 'readback_after'
-  | 'anon_control'
-export type WitnessReplayFailureCode =
-  | 'trace_not_found'
-  | 'terminal_not_cited'
-  | 'terminal_actor_unapproved'
-  | 'no_victim_setup'
-  | 'victim_setup_failed'
-  | 'victim_seed_slot_missing'
-  | 'frame_compile_failed'
-  | 'readback_unavailable'
-  | 'transport_error'
-  | 'admission_denied'
-  | 'attacker_step_invalid'
-  | 'capability_unbound'
-  | 'entity_slot_ambiguous'
-  | 'attacker_steps_limit_exceeded'
-  | 'trace_exchange_limit_exceeded'
-  | 'response_leaf_limit_exceeded'
-  | 'tenant_isolation_poisoned_by_prior_invite'
-  | 'secondary_fk_unplannable'
-  | 'privileged_control_rejected'
-
-export interface WitnessReplaysExecutedEvent {
-  readonly type: 'swarm.verify_finding.witness_replays_executed'
-  readonly rounds: number
-  readonly exchangesExecuted: number
-  readonly mode: TraceReplayMode
-  readonly witnessMode: AuthzWitnessMode
-  readonly transport: string
-  readonly arms: readonly WitnessArm[]
-  readonly victimSeedSlots: number
-  readonly reboundEntityIds: number
-  readonly attackerHops: number
-  readonly capabilities: number
-}
-
-export interface WitnessReplayRound {
-  readonly round: number
-  readonly factLog: HostFactLog
-  readonly mintLedger: readonly HostCanaryMintRecord[]
-  readonly victimCanary: string
-  readonly mutationCanary: string | null
-  readonly arms: Readonly<Partial<Record<WitnessArm, string>>>
-  readonly hops: readonly string[]
-  readonly capabilities: readonly string[]
-  readonly reboundEntityIds: number
-}
-
-export interface WitnessReplaySuccess {
-  readonly ok: true
-  readonly mode: TraceReplayMode
-  readonly witnessMode: AuthzWitnessMode
-  readonly operationKey: string
-  readonly transport: string
-  readonly terminal: {
-    readonly origin: string
-    readonly method: string
-    readonly pathAndQuery: string
-  }
-  readonly attackerPersona: string
-  readonly victimPersona: string
-  readonly privilegedPersona: string | null
-  readonly rounds: readonly WitnessReplayRound[]
-}
-export interface WitnessReplayFailure {
-  readonly ok: false
-  readonly failureCode: WitnessReplayFailureCode
-  readonly detail: string
-  readonly offendingKey: string | null
-}
-export type WitnessReplayResult = WitnessReplaySuccess | WitnessReplayFailure
-
-export interface ReplayTraceInput {
-  readonly sourceLog: HostFactLog
-  /** Extra session logs scanned only for prior cross-tenant invites (Mode D fallback: the run's `deps.factLog`). */
-  readonly taintLogs?: readonly HostFactLog[]
-  readonly exchangeIds: readonly string[]
-  readonly terminalExchangeId?: string
-  readonly attackerSteps?: readonly string[]
-  readonly seals?: readonly { readonly exchangeId: string; readonly jsonPath: string }[]
-  readonly allowHeaderNames?: readonly string[]
-  readonly observedTenantHeaders?: readonly string[]
-  readonly personaLedger?: {
-    listTenantHeaders(): readonly { headerName: string; value: string; tenant: string }[]
-    list?(): readonly TenantEntityRef[]
-  } | null
-  /** Run entity factory: auto-seeds a fresh victim entity per round when no victim write is recorded. */
-  readonly entityFactory?: WitnessEntityFactoryPort | null
-  readonly entitySlot?: string
-  readonly personas: ReadonlyMap<string, ResolvedPersona>
-  readonly transport: LiveChoreographTransport
-  readonly privilegedPersona?: string
-  readonly oracle?: string
-  readonly rounds?: number
-  readonly emit?: (event: WitnessReplaysExecutedEvent) => void
-  /** Secret-free planner counters (`verify.witness_replay.response_leaf_truncated.<stage>`). */
-  readonly emitTelemetryCounter?: (event: VerifyTelemetryCounterEvent) => void
-  /** Plane-1 captured working reads: readback templates when no cited / logged read qualifies (replayed live). */
-  readonly capturedReadTemplates?: () => readonly CapturedReadTemplate[]
-}
-
-export interface TraceStep {
-  readonly fact: Readonly<HostExchangeFact>
-  readonly persona: string
-  readonly tpl: CompiledRequestTemplate
-}
-export interface TracePlan {
-  readonly terminal: TraceStep
-  readonly hops: readonly TraceStep[]
-  readonly prelude: readonly TraceStep[]
-  readonly readback: TraceStep | null
-  readonly victimPersona: string
-  readonly privilegedPersona: string | null
-  readonly anonKeepsMutation: boolean
-  readonly mode: TraceReplayMode
-  readonly witnessMode: AuthzWitnessMode
-  readonly baselineRead: BaselineReadPlan | null
-  readonly secondaryFk: SecondaryFkWriteModePlan | null
-  readonly hopCredentialBindings: readonly HopCredentialBinding[]
-  readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
-  readonly anchor: TraceStep | null
-  readonly factorySeed: FactorySeedPlan | null
-  /** Same-persona `x-*` credential mints replayed first each round, bound per consumer step (`cap:aux_<k>:<path>`). */
-  readonly auxCredMints: readonly AuxCredMintStep[]
-  readonly stepCredBindings: ReadonlyMap<string, readonly HopCredentialBinding[]>
-}
 
 const SECONDARY_FK_UNPLANNABLE =
   'tenancy_secondary_fk requested but no FK slot of the write binds to a recorded victim baseline listing (Mode 3)'
@@ -456,31 +338,31 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
 }
 
 /**
- * Finalize a plan (no anchor / factory seed unless set) and attach auxiliary `x-*` credential mints for its non-hop
- * replay steps; fails closed over the round cap.
+ * Build the frozen plan arm: plan the auxiliary `x-*` credential mints of its non-hop replay steps (fails closed over
+ * the round cap), then compose the arm with its replay mode resolved once (`composeTracePlan`).
  */
-function withAuxCredMints(
+function buildPlan(
   input: ReplayTraceInput,
   cited: ReadonlySet<string>,
   allow: ReadonlySet<string> | undefined,
-  partial: Omit<TracePlan, 'auxCredMints' | 'stepCredBindings' | 'anchor' | 'factorySeed'> &
-    Partial<TracePlan>,
+  draft: TracePlanDraft,
+  arm: TracePlanArm,
+  baseMode: TraceReplayMode,
 ): TracePlan | WitnessReplayFailure {
-  // Delete / read-semantics mode is resolved at plan time (one authoritative decision; the replayer never flips it).
-  const plan = withResolvedReplayMode({ anchor: null, factorySeed: null, ...partial }, input)
-  const base = plan.secondaryFk ?? plan.baselineRead
+  const base = baselineAnchorOf(arm)
   const consumers = [
-    ...plan.prelude.filter(s => !plan.hops.includes(s)),
-    ...[plan.readback, base?.victimBaseline, base?.attackerBaseline].filter(s => s != null),
+    ...draft.prelude.filter(s => !draft.hops.includes(s)),
+    ...[draft.readback, base?.victimBaseline, base?.attackerBaseline].filter(s => s != null),
   ]
   const aux = planAuxCredMints({
     sourceLog: input.sourceLog,
     personas: input.personas,
     consumers,
-    excluded: new Set([...cited, ...plan.hops.map(h => h.fact.exchangeId)]),
+    excluded: new Set([...cited, ...draft.hops.map(h => h.fact.exchangeId)]),
     templateOf: f => templateOf(f, allow),
   })
-  if (aux !== 'over_limit') return { ...plan, ...withHopCredReuse(plan, consumers, aux) }
+  if (aux !== 'over_limit')
+    return composeTracePlan(draft, arm, withHopCredReuse(draft, consumers, aux), baseMode, input)
   const oracleId = input.oracle ?? 'witness_replay'
   input.emitTelemetryCounter?.({
     type: 'swarm.verify_finding.telemetry_counter',
@@ -489,8 +371,21 @@ function withAuxCredMints(
   })
   const msg =
     'session-minted x-* credentials of replayed victim/baseline steps need more mint steps than the round cap'
-  return fail('capability_unbound', msg, plan.terminal.tpl.operationKey)
+  return fail('capability_unbound', msg, draft.terminal.tpl.operationKey)
 }
+
+/** Per-arm draft fields; every other draft field is fixed by the planner (`mkPlan`). */
+interface PlanBody {
+  readonly readback: TraceStep | null
+  readonly anonKeepsMutation?: boolean
+  readonly prelude?: readonly TraceStep[]
+  readonly seedSlots?: ReadonlyMap<TraceStep, readonly string[]>
+}
+type MkPlan = (
+  victimPersona: string,
+  arm: TracePlanArm,
+  body: PlanBody,
+) => TracePlan | WitnessReplayFailure
 
 export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFailure {
   const resolved = resolveSteps(input)
@@ -660,60 +555,65 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const fkSeed = fkUnplannable ? factoryFallback() : null
   if (fkUnplannable && !fkSeed)
     return fail('secondary_fk_unplannable', SECONDARY_FK_UNPLANNABLE, key)
-  // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
+  // Recorded base mode, resolved per arm ONCE in `composeTracePlan`. A Mode 3 secondary-FK plan keeps `write` (its
+  // mutation canary rides the FK write; the kernel mode is overridden).
   const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation
     ? 'read'
     : isDeleteOperation(terminal.tpl, terminal.fact.method) && !decision.secondaryFk
       ? 'delete'
       : 'write'
-  const mkPlan = (v: string, extra: Partial<TracePlan>) =>
-    withAuxCredMints(input, cited, allow, {
+  const mkPlan: MkPlan = (victimPersona, arm, body) => {
+    const draft: TracePlanDraft = {
       terminal,
       hops,
-      prelude: hops,
-      readback: null,
-      victimPersona: v,
+      prelude: body.prelude ?? hops,
+      readback: body.readback,
+      victimPersona,
       privilegedPersona: priv,
-      anonKeepsMutation: false,
-      mode,
-      witnessMode: decision.witnessMode,
-      baselineRead: null,
-      secondaryFk: null,
+      anonKeepsMutation: body.anonKeepsMutation ?? false,
       hopCredentialBindings: hopCreds,
-      seedSlots: new Map(),
-      ...extra,
-    })
-  const anchorBase = decision.secondaryFk?.victimBaseline ?? decision.baselineRead?.victimBaseline
-  if (anchorBase) {
+      seedSlots: body.seedSlots ?? new Map(),
+    }
+    return buildPlan(input, cited, allow, draft, arm, mode)
+  }
+  const { secondaryFk: fk, baselineRead: br } = decision
+  const baseArm: TracePlanArm | null = fk
+    ? { witnessMode: 'secondary_fk_write', secondaryFk: fk }
+    : br
+      ? { witnessMode: 'baseline_read', baselineRead: br }
+      : null
+  const anchorBase = (fk ?? br)?.victimBaseline
+  if (baseArm && anchorBase) {
     const baseErr = overLimit([anchorBase])
     if (baseErr) return baseErr
     const victimHop = victimPersonaStepDetail(hops, anchorBase.persona, terminal)
     if (victimHop) return fail('attacker_step_invalid', victimHop, key)
-    return mkPlan(anchorBase.persona, {
-      baselineRead: decision.baselineRead,
-      secondaryFk: decision.secondaryFk,
-      readback: decision.secondaryFk?.readback ?? null,
-    })
+    return mkPlan(anchorBase.persona, baseArm, { readback: fk?.readback ?? null })
   }
   if (decision.witnessMode === 'rbac_setup_free' && priv)
-    return mkPlan(priv, {
-      readback: pickReadback(
-        input,
-        steps,
-        terminal,
-        [],
-        priv,
-        allow,
-        [],
-        rbacSetupFreeTargetIds(terminal),
-      ),
-    })
+    return mkPlan(
+      priv,
+      { witnessMode: 'rbac_setup_free' },
+      {
+        readback: pickReadback(
+          input,
+          steps,
+          terminal,
+          [],
+          priv,
+          allow,
+          [],
+          rbacSetupFreeTargetIds(terminal),
+        ),
+      },
+    )
   const makeFactoryPlan = (factorySeed: FactorySeedPlan) => {
     const victimPersona = factorySeed.victimPersona
     const bound = [factorySeed.targetValue]
     const readback = pickReadback(input, steps, terminal, [], victimPersona, allow, [], bound)
     const anonKeeps = anonKeepsMutation(input, terminal, victimPersona)
-    return mkPlan(victimPersona, { factorySeed, readback, anonKeepsMutation: anonKeeps })
+    const arm = { witnessMode: 'factory_seed', factorySeed } as const
+    return mkPlan(victimPersona, arm, { readback, anonKeepsMutation: anonKeeps })
   }
   const seed = fkSeed ?? (!victim ? factoryFallback() : null)
   if (seed) return makeFactoryPlan(seed)
@@ -761,7 +661,7 @@ type SeededPorts = 'pickReadback' | 'cascadeParents' | 'mkPlan'
 function finishSeededPlan(
   input: ReplayTraceInput,
   allow: ReadonlySet<string> | undefined,
-  mkPlan: (v: string, extra: Partial<TracePlan>) => TracePlan | WitnessReplayFailure,
+  mkPlan: MkPlan,
   c: Omit<SeededPlanCtx, SeededPorts> & {
     readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
     readonly attackerOwned: () => Set<string>
@@ -781,6 +681,11 @@ function finishSeededPlan(
         attackerOwnedValues: c.attackerOwned(),
         tenantHeadersByTenant: c.tenantHeadersByTenant,
       }),
-    mkPlan: extra => mkPlan(victim, { anonKeepsMutation: anonKeeps, ...extra }),
+    mkPlan: ({ anchor, ...body }) =>
+      mkPlan(
+        victim,
+        { witnessMode: 'victim_seed', anchor },
+        { ...body, anonKeepsMutation: anonKeeps },
+      ),
   })
 }

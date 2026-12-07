@@ -82,6 +82,7 @@ import {
   jsonPointer,
   planTrace,
   WITNESS_REPLAY_ROUNDS,
+  type AuthzWitnessMode,
   type HopCredentialBinding,
   type ReplayTraceInput,
   type TracePlan,
@@ -91,6 +92,8 @@ import {
   type WitnessReplayResult,
   type WitnessReplayRound,
 } from './trace-witness-plan.ts'
+import type { BaselineAnchoredTracePlan } from './trace-witness-plan-types.ts'
+import { assertNever } from '../../run-status.ts'
 
 export {
   ANON_PRINCIPAL,
@@ -371,7 +374,7 @@ function canonicalBaseline(
 
 async function runBaselinePrelude(
   ctx: RoundCtx,
-  plan: TracePlan,
+  plan: BaselineAnchoredTracePlan,
   ledger: HostCanaryMintRecord[],
   arms: Partial<Record<WitnessArm, string>>,
   termCreds: readonly HopCredentialBinding[],
@@ -379,8 +382,12 @@ async function runBaselinePrelude(
   round: number,
   secFkState: SecondaryFkLifecycleState,
 ): Promise<{ victimCanary: string; hopIds: string[] } | WitnessReplayFailure> {
-  const secFk = plan.secondaryFk
-  const base = secFk ?? plan.baselineRead!
+  const secFk = plan.witnessMode === 'secondary_fk_write' ? plan.secondaryFk : null
+  const base = plan.witnessMode === 'secondary_fk_write' ? plan.secondaryFk : plan.baselineRead
+  const [recId, idPath] =
+    plan.witnessMode === 'secondary_fk_write'
+      ? [plan.secondaryFk.victimFkId, plan.secondaryFk.victimFkPath]
+      : [plan.baselineRead.baselineId, plan.baselineRead.baselineIdPath]
   const prep = await prepareSecondaryFkRound(ctx, plan, usedBaselineIds, round, secFkState)
   if (isFailure(prep)) return prep
   const { mintedFkId } = prep
@@ -393,8 +400,6 @@ async function runBaselinePrelude(
     stepCreds(plan, base.victimBaseline, plan.victimPersona),
   )
   if (isFailure(vFact)) return vFact
-  const recId = secFk ? secFk.victimFkId : plan.baselineRead!.baselineId
-  const idPath = secFk ? secFk.victimFkPath : plan.baselineRead!.baselineIdPath
   const vLim = learnIds(ctx, base.victimBaseline.fact, vFact, vTpl, plan.terminal.tpl.operationKey)
   if (vLim) return vLim
   const leafId = idPath
@@ -513,7 +518,6 @@ async function runRound(
   if (auxFailed) return auxFailed
   const mint = (purpose: string, principalId: string): string =>
     mintTenancyCanaryIntoLedger({ purpose, principalId }, input.personas, ledger)!.token
-  const isBaselineMode = Boolean(plan.baselineRead || plan.secondaryFk)
   const mutationCanary =
     plan.mode === 'write' ? mint('attacker_mutation', plan.terminal.persona) : null
   const termCreds = plan.hopCredentialBindings.filter(
@@ -522,30 +526,34 @@ async function runRound(
   const arms: Partial<Record<WitnessArm, string>> = {}
   let victimCanary: string
   let hopIds: string[]
-  if (isBaselineMode) {
-    const pre = await runBaselinePrelude(
-      ctx,
-      plan,
-      ledger,
-      arms,
-      termCreds,
-      usedBaselineIds,
-      round,
-      secFkState,
-    )
-    if (isFailure(pre)) return pre
-    ;[victimCanary, hopIds] = [pre.victimCanary, pre.hopIds]
-  } else {
-    // No recorded victim write: the run entity factory mints a fresh victim entity (its create is the setup arm).
-    const seeded = await seedVictimViaFactory(ctx, plan, ledger, round)
-    if (isFailure(seeded)) return seeded
-    seedRequestCarriedIds(ctx, plan, input.sourceLog)
-    victimCanary = seeded?.canary ?? mint('victim_seed', plan.victimPersona)
-    const pre = await replayPrelude(ctx, plan, victimCanary)
-    if (isFailure(pre)) return pre
-    const setupId = seeded?.createExchangeId ?? pre.setupId
-    if (setupId) arms.victim_setup = setupId
-    hopIds = pre.hopIds
+  let isBaselineMode = false
+  switch (plan.witnessMode) {
+    case 'baseline_read':
+    case 'secondary_fk_write': {
+      isBaselineMode = true
+      const baseArgs = [ledger, arms, termCreds, usedBaselineIds, round, secFkState] as const
+      const pre = await runBaselinePrelude(ctx, plan, ...baseArgs)
+      if (isFailure(pre)) return pre
+      ;[victimCanary, hopIds] = [pre.victimCanary, pre.hopIds]
+      break
+    }
+    case 'victim_seed':
+    case 'factory_seed':
+    case 'rbac_setup_free': {
+      // No recorded victim write: the run entity factory mints a fresh victim entity (its create is the setup arm).
+      const seeded = await seedVictimViaFactory(ctx, plan, ledger, round)
+      if (isFailure(seeded)) return seeded
+      seedRequestCarriedIds(ctx, plan, input.sourceLog)
+      victimCanary = seeded?.canary ?? mint('victim_seed', plan.victimPersona)
+      const pre = await replayPrelude(ctx, plan, victimCanary)
+      if (isFailure(pre)) return pre
+      const setupId = seeded?.createExchangeId ?? pre.setupId
+      if (setupId) arms.victim_setup = setupId
+      hopIds = pre.hopIds
+      break
+    }
+    default:
+      return assertNever(plan, 'Unhandled trace plan witness mode')
   }
   const ambiguous =
     slotAmbiguity(plan.terminal.tpl, ctx) ??
@@ -670,6 +678,26 @@ async function runRound(
   }
 }
 
+/**
+ * Reported AuthZ witness mode of a plan arm: hop-minted terminal credentials report `hop_cap_auth` on the seeded and
+ * Mode 2 arms (the `planAuthzWitnessMode` precedence); Mode 3 and setup-free RBAC always report their own mode.
+ */
+function authzWitnessModeOf(plan: TracePlan): AuthzWitnessMode {
+  const hopCap = plan.hopCredentialBindings.length > 0
+  switch (plan.witnessMode) {
+    case 'victim_seed':
+    case 'factory_seed':
+      return hopCap ? 'hop_cap_auth' : 'victim_seed'
+    case 'baseline_read':
+      return hopCap ? 'hop_cap_auth' : 'baseline_read'
+    case 'secondary_fk_write':
+    case 'rbac_setup_free':
+      return plan.witnessMode
+    default:
+      return assertNever(plan, 'Unhandled trace plan witness mode')
+  }
+}
+
 export async function replayTraceWithHostCanaries(
   input: ReplayTraceInput,
 ): Promise<WitnessReplayResult> {
@@ -701,12 +729,13 @@ export async function replayTraceWithHostCanaries(
   }
   const last = rounds.at(-1)!
   const t = plan.terminal.fact
+  const witnessMode = authzWitnessModeOf(plan)
   input.emit?.({
     type: 'swarm.verify_finding.witness_replays_executed',
     rounds: rounds.length,
     exchangesExecuted: rounds.reduce((n, r) => n + r.factLog.size, 0),
     mode: plan.mode,
-    witnessMode: plan.witnessMode,
+    witnessMode,
     transport: plan.terminal.tpl.decoded.transport,
     arms: Object.keys(last.arms) as WitnessArm[],
     victimSeedSlots: [...plan.seedSlots.values()].reduce((n, s) => n + s.length, 0),
@@ -717,7 +746,7 @@ export async function replayTraceWithHostCanaries(
   return {
     ok: true,
     mode: plan.mode,
-    witnessMode: plan.witnessMode,
+    witnessMode,
     operationKey: plan.terminal.tpl.operationKey,
     transport: plan.terminal.tpl.decoded.transport,
     terminal: { origin: t.origin, method: t.method, pathAndQuery: t.pathAndQuery },

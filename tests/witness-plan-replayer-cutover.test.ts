@@ -1,6 +1,6 @@
 /**
  * Witness planner / replayer / verifier parity cutover (defensive control-vs-variant QA):
- *   1. one authoritative plan-time replay mode (`resolvePlannedReplayMode`, applied by `planTrace` to every plan);
+ *   1. one authoritative plan-time replay mode (`resolvePlannedReplayMode`, applied once by `composeTracePlan`);
  *   2. factory-seed fallback gated on `!seedBound` (not only a missing victim persona);
  *   3. `rbac_setup_free` target-id alignment from the terminal's lookup values (never generic / numeric scalars);
  *   4. verifier `victim_baseline_id` harvest admits a read scoped by the reader's attested own scope (tenant header
@@ -12,12 +12,13 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import type { HostExchangeFact } from '../src/server/host-fact-log.ts'
 import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import type { TracePlan, TraceStep } from '../src/server/verify/compiler/trace-witness-plan.ts'
+import type { TraceStep } from '../src/server/verify/compiler/trace-witness-plan.ts'
+import type { TracePlanWitnessMode } from '../src/server/verify/compiler/trace-witness-plan-types.ts'
 import {
+  composeTracePlan,
   factorySeedFallbackApplies,
   rbacSetupFreeTargetIds,
   resolvePlannedReplayMode,
-  withResolvedReplayMode,
 } from '../src/server/verify/compiler/trace-witness-plan-mode.ts'
 import { selectSecondaryTenancyOracle } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 
@@ -70,24 +71,39 @@ function step(
 }
 
 const JSON_HDR = { 'content-type': 'application/json' }
-const planOf = (terminal: TraceStep, victimPersona: string, extra: Partial<TracePlan> = {}) =>
-  ({
-    mode: 'write',
-    secondaryFk: null,
-    witnessMode: 'tenancy_canary',
-    terminal,
-    seedSlots: new Map(),
-    factorySeed: null,
-    victimPersona,
-    ...extra,
-  }) as unknown as TracePlan
+const NO_AUX = { auxCredMints: [], stepCredBindings: new Map() }
+const SEEDED = (anchor: TraceStep) => ({ witnessMode: 'victim_seed', anchor }) as const
+const draftOf = (terminal: TraceStep, victimPersona: string) => ({
+  terminal,
+  hops: [],
+  prelude: [],
+  readback: null,
+  victimPersona,
+  privilegedPersona: null,
+  anonKeepsMutation: false,
+  hopCredentialBindings: [],
+  seedSlots: new Map(),
+})
+/** Pre-composition mode view: a recorded `write` terminal on a typed arm discriminant (no flat plan cast). */
+const planOf = (
+  terminal: TraceStep,
+  victimPersona: string,
+  witnessMode: TracePlanWitnessMode = 'victim_seed',
+) => ({ ...draftOf(terminal, victimPersona), mode: 'write' as const, witnessMode })
 
 test('plan-time mode: cross-tenant id-only write resolves delete; free-text / same-tenant / RBAC keep write', () => {
   const ps = { personas: personas() }
   const idOnly = step('org_a_owner', 'POST', '/api/docs/doc_b7f31c9e42/archive')
   assert.equal(resolvePlannedReplayMode(planOf(idOnly, 'org_b_owner'), ps), 'delete')
-  const resolved = withResolvedReplayMode(planOf(idOnly, 'org_b_owner'), ps)
+  const resolved = composeTracePlan(
+    draftOf(idOnly, 'org_b_owner'),
+    SEEDED(idOnly),
+    NO_AUX,
+    'write',
+    ps,
+  )
   assert.equal(resolved.mode, 'delete', 'the planner (not the replayer) settles delete mode')
+  assert.ok(Object.isFrozen(resolved), 'the composed plan arm is immutable')
 
   const freeText = step('org_a_owner', 'PATCH', '/api/docs/doc_b7f31c9e42', {
     headers: JSON_HDR,
@@ -101,10 +117,10 @@ test('plan-time mode: cross-tenant id-only write resolves delete; free-text / sa
   )
   const rbac = { ...ps, oracle: 'intra_tenant_rbac_bfla' }
   assert.equal(resolvePlannedReplayMode(planOf(idOnly, 'org_b_owner'), rbac), 'write')
-  const setupFree = planOf(idOnly, 'org_b_owner', { witnessMode: 'rbac_setup_free' })
+  const setupFree = planOf(idOnly, 'org_b_owner', 'rbac_setup_free')
   assert.equal(resolvePlannedReplayMode(setupFree, ps), 'write')
-  const read = planOf(idOnly, 'org_b_owner', { mode: 'read' })
-  assert.equal(withResolvedReplayMode(read, ps), read, 'an authoritative mode is kept by identity')
+  const read = composeTracePlan(draftOf(idOnly, 'org_b_owner'), SEEDED(idOnly), NO_AUX, 'read', ps)
+  assert.equal(read.mode, 'read', 'an authoritative recorded mode is kept')
 })
 
 test('factory-seed fallback fires on !seedBound, never without a wired factory', () => {

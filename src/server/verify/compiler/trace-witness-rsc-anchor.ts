@@ -8,7 +8,11 @@ import type { HostExchangeFact } from '../../host-fact-log.ts'
 import { decodeTemplate } from '../../protocol/request-compiler.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import { projectRscFlightProps } from '../inline/rsc-flight-projection.ts'
-import type { TracePlan, TraceReplayMode, TraceStep } from './trace-witness-plan.ts'
+import type {
+  TracePlanWitnessMode,
+  TraceReplayMode,
+  TraceStep,
+} from './trace-witness-plan-types.ts'
 import type { WitnessReplayRound, WitnessReplaySuccess } from './trace-witness-replayer.ts'
 import { hasFreeTextBodySlot } from './trace-witness-seed-slots.ts'
 
@@ -167,12 +171,13 @@ export function ownerArmOf(
  * Action detection (echoed victim seeds) stays with the replayer.
  */
 export function resolveWitnessReplayMode(
-  plan: Pick<TracePlan, 'mode' | 'secondaryFk' | 'witnessMode'>,
+  plan: { readonly mode: TraceReplayMode; readonly witnessMode: TracePlanWitnessMode },
   terminal: TraceStep,
   opts: { readonly oracle?: string; readonly sameTenant?: boolean } = {},
 ): TraceReplayMode {
-  if (plan.mode !== 'write' || plan.secondaryFk || plan.witnessMode === 'rbac_setup_free')
-    return plan.mode
+  const { mode, witnessMode } = plan
+  if (mode !== 'write' || witnessMode === 'secondary_fk_write' || witnessMode === 'rbac_setup_free')
+    return mode
   if (opts.oracle === 'intra_tenant_rbac_bfla' || opts.sameTenant) return plan.mode
   if (terminal.tpl.decoded.isReadOperation || hasFreeTextBodySlot(terminal.tpl)) return plan.mode
   return 'delete'

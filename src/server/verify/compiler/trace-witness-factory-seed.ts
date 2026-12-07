@@ -423,7 +423,7 @@ export async function seedVictimViaFactory(
     readonly idMap: Map<string, string>
     readonly pinned: Set<string>
   },
-  plan: { readonly factorySeed: FactorySeedPlan | null; readonly terminal: TraceStep },
+  plan: { readonly factorySeed?: FactorySeedPlan | null | undefined; readonly terminal: TraceStep },
   ledger: HostCanaryMintRecord[],
   round: number,
 ): Promise<
