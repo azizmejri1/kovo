@@ -32,7 +32,12 @@ import type { ParsedCapabilityArg } from '../script/verify-support.ts'
 import { evaluateJsonPath } from '../../verify-claims.ts'
 import type { VerifyTranscriptRecord, VerifyTranscriptRequest } from '../../verify-claims.ts'
 import { extractWireLeaves } from '../../kernel/wire-leaves.ts'
-import type { AuthCapabilityActor, PromotedArm } from './verify-rpc-types.ts'
+import type {
+  AuthCapabilityActor,
+  HostFsSentinelView,
+  PromotedArm,
+  VerifyRpcSessionOptions,
+} from './verify-rpc-types.ts'
 import type { UniversalProveHost } from './universal-prove-handlers.ts'
 import { capturedRequestTemplate, personaCredentialHeaders } from './explore-rpc-captured.ts'
 import { VerifyRpcAsyncPollBase } from './verify-rpc-async-poll.ts'
@@ -78,6 +83,22 @@ const PROMOTE_TARGETS: ReadonlySet<string> = new Set(['bearer', 'header', 'cooki
 const RAW_PROMOTE_KEYS = ['value', 'rawValue', 'token', 'secret', 'credential'] as const
 const HEADER_TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/
 
+/** Bind the run's FS sentinel to the lab origin whose filesystem holds it (the first target origin). */
+function sentinelView(
+  view: VerifyRpcSessionOptions['fsSentinel'],
+  origin: string | undefined,
+): HostFsSentinelView | undefined {
+  if (!view || !origin) return undefined
+  return {
+    readSecret: view.readSecret,
+    readPath: view.readPath,
+    writeDir: view.writeDir,
+    webRoot: view.webRoot,
+    snapshotWriteDir: () => view.snapshotWriteDir(),
+    origin,
+  }
+}
+
 export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
   protected abstract parseSealFrames(body: string, mediaType: string): unknown[]
   protected readonly promotedArms = new Map<string, PromotedArm>()
@@ -122,6 +143,13 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
                 id,
                 personaCredentialHeaders(this.options.grant.personas?.values() ?? []),
               ),
+          }
+        : {}),
+      reserveSeq: () => ++this.hostWireSeq,
+      ...(this.options.fsSentinel && this.options.targetOrigins?.[0]
+        ? {
+            fsSentinel: () =>
+              sentinelView(this.options.fsSentinel, this.options.targetOrigins?.[0]),
           }
         : {}),
       bump: counter => this.bumpSeamCounter(counter),

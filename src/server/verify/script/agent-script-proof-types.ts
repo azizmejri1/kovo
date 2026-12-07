@@ -59,6 +59,8 @@ export interface AgentScriptProofParams {
   exchangeRecorder?: VerifyRpcSessionOptions['exchangeRecorder']
   /** Run Plane-1 captured wire templates: `ctx.prove.*({ captureId })` request specs seed from them. */
   capturedWireStore?: VerifyRpcSessionOptions['capturedWireStore']
+  /** The run's out-of-root FS sentinel view (default: the shared LabRunner's launch profile for this run). */
+  fsSentinel?: VerifyRpcSessionOptions['fsSentinel']
   /** Submission oracle / vulnClass: `ctx.prove.*` calls that omit a class resolve their claim class from it. */
   defaultVulnClass?: VerifyRpcSessionOptions['defaultVulnClass']
 }

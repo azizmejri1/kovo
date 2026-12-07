@@ -381,11 +381,13 @@ test('H-20: real CanaryBroker + OobRelay callbacks match and promote without art
     })
     assert.equal(finishRes.ok, true, finishRes.error ?? 'prove.oob finish failed')
     const proof = finishRes.result as { ok: boolean; confirmed: boolean; hit: boolean; promoted: boolean; missingEvidence: string[]; claim: VerifyClaim }
-    assert.equal(proof.ok, true, `prove.oob failed: ${proof.missingEvidence.join(',')}`)
-    assert.equal(proof.confirmed, true)
+    // The relay matches and promotes the real callback, but no host-sent injection carried the token: a callback alone
+    // never confirms (C27 W2: the oob-custody kernel is the sole authority, so this bare-callback path fails closed).
     assert.equal(proof.hit, true)
     assert.equal(proof.promoted, true)
-    assert.deepEqual(proof.missingEvidence, [])
+    assert.equal(proof.ok, false)
+    assert.equal(proof.confirmed, false)
+    assert.deepEqual(proof.missingEvidence, ['kernel_custody:oob_custody:no_injection'])
     assert.equal(canary.oob.rejections().length, 0, 'OobRelay must have zero artifact rejections')
 
     const oracle = evaluateClaims(rpcServer.transcript, [proof.claim], { canary })

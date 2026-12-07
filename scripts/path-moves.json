@@ -503,7 +503,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "ccdf53d3b9e78f962bdd4dceb6feda93c58036a5d80618846dcdc401793db1a8"
+      "astFingerprint": "b2c937a380062caebba10b90202a56605b784d7f6cb2d8e975ec7cc4d3d38300"
     },
     {
       "from": "src/server/verify-support.ts",
@@ -527,7 +527,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "ecd113a007ed3a1d4afcd2f71c06e91ff33c8a61703960b3b8cf09365c8fff81"
+      "astFingerprint": "dce7f5339f14c0640ed8a8eed455254438fc43b6862a25bb0caaeb486623931a"
     }
   ]
 }

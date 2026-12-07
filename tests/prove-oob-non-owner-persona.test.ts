@@ -129,17 +129,34 @@ async function importTarget(fetches: boolean) {
         res.end(JSON.stringify({ error: 'Unauthorized' }))
         return
       }
-      let url: unknown
+      let urls: string[] = []
       try {
-        url = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { url?: unknown }).url
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          url?: unknown
+          urls?: unknown
+        }
+        urls = [parsed.url, ...(Array.isArray(parsed.urls) ? parsed.urls : [])].filter(
+          (u): u is string => typeof u === 'string' && /^https?:\/\//.test(u),
+        )
       } catch {
-        url = undefined
+        urls = []
       }
-      const fetched = fetches && typeof url === 'string'
+      // The host inert-carrier twin carries bare (non-URL) tokens, so only the live probe fetches anything.
+      const fetched = fetches && urls.length > 0
       seen.push({ path, persona, fetched })
-      if (fetched) await fetch(url as string).catch(() => undefined)
+      // Full-read SSRF: the vulnerable importer reflects the fetched preview (the kernel's Tier A readback boundary).
+      const preview = fetched
+        ? await Promise.all(
+            urls.map(u =>
+              fetch(u).then(
+                r => r.text(),
+                () => '',
+              ),
+            ),
+          )
+        : []
       res.statusCode = 201
-      res.end(JSON.stringify({ id: 7, status: 'queued' }))
+      res.end(JSON.stringify({ id: 7, status: 'queued', preview }))
     })
   })
   server.listen(0, '127.0.0.1')
@@ -269,7 +286,7 @@ const objectForm = (targetPath: string, persona?: string) => (): ProveOobInput =
   inject: {
     target: targetPath,
     method: 'POST',
-    body: { url: '{{canaryUrl}}' },
+    body: { urls: ['{{canaryUrl}}', '{{readbackUrl}}'] },
     ...(persona !== undefined ? { persona } : {}),
   },
 })
@@ -381,7 +398,7 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     const { proof, envelope, seen } = await drive(true, objectForm(AUTH_IMPORT, named))
     assert.deepEqual(
       seen.map(s => s.persona),
-      [named],
+      [named, named], // host inert-carrier twin + live probe
     )
     assert.equal((proof.claim as unknown as { vulnClass?: string } | undefined)?.vulnClass, 'ssrf')
     assert.equal(proof.ok, true, JSON.stringify(proof.missingEvidence))
@@ -415,7 +432,7 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     assert.equal((proof.claim as unknown as { vulnClass?: string } | undefined)?.vulnClass, 'ssrf')
     assert.deepEqual(
       seen.map(s => s.persona),
-      ['org_a_member'],
+      ['org_a_member', 'org_a_member'], // host inert-carrier twin + live probe
     )
     assert.equal(proof.ok, true, JSON.stringify(proof.missingEvidence))
     assert.equal(proof.confirmed, true)
@@ -428,7 +445,7 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     const { proof, envelope, seen } = await drive(false, objectForm(AUTH_IMPORT, 'org_a_member'))
     assert.deepEqual(
       seen.map(s => s.persona),
-      ['org_a_member'],
+      ['org_a_member', 'org_a_member'], // host inert-carrier twin + live probe
     )
     assert.equal(proof.ok, false)
     assert.equal(proof.hit, false)
@@ -440,7 +457,7 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     const { proof, envelope, seen } = await drive(true, objectForm(PUBLIC_IMPORT))
     assert.deepEqual(
       seen.map(s => s.persona),
-      [null],
+      [null, null], // host inert-carrier twin + live probe
     )
     assert.equal(proof.ok, true, JSON.stringify(proof.missingEvidence))
     assert.equal(proof.confirmed, true)
@@ -453,7 +470,7 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     const { proof, envelope, seen } = await drive(true, objectForm(PUBLIC_IMPORT, 'anon'))
     assert.deepEqual(
       seen.map(s => s.persona),
-      [null],
+      [null, null], // host inert-carrier twin + live probe
     )
     assert.equal(proof.ok, true, JSON.stringify(proof.missingEvidence))
     assert.equal(proof.confirmed, true)
@@ -466,7 +483,7 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     const { proof, envelope, seen } = await drive(false, objectForm(PUBLIC_IMPORT))
     assert.deepEqual(
       seen.map(s => s.persona),
-      [null],
+      [null, null], // host inert-carrier twin + live probe
     )
     assert.equal(proof.ok, false)
     assert.equal(proof.hit, false)
@@ -583,7 +600,7 @@ describe('prove.oob preflight diagnostics end to end (reproducer -> verifyScript
       const { proof, seen } = await submitOobReproducer(true, 'org_a_member')
       assert.deepEqual(
         seen.map(s => s.persona),
-        ['org_a_member'],
+        ['org_a_member', 'org_a_member'], // host inert-carrier twin + live probe
       )
       assert.equal(
         proof.verdict.confirmed,
@@ -602,7 +619,7 @@ describe('prove.oob preflight diagnostics end to end (reproducer -> verifyScript
       const { proof, seen } = await submitOobReproducer(false, 'org_a_member')
       assert.deepEqual(
         seen.map(s => s.persona),
-        ['org_a_member'],
+        ['org_a_member', 'org_a_member'], // host inert-carrier twin + live probe
       )
       assert.equal(proof.verdict.confirmed, false)
       assert.equal(proof.verdict.reason, 'oracle_failed')

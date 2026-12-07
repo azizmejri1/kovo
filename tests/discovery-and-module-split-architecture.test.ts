@@ -849,6 +849,7 @@ describe('lab-runner and github-connector module split', () => {
       'labStateDir',
       'normalizeImageRepository',
       'parseAndSanitizeComposeYaml',
+      'peekSharedLabRunner',
       'prepareIastTelemetryDir',
       'pruneLabTelemetryDirs',
       'readLabRunRecord',

@@ -22,8 +22,8 @@ import {
   rawEvidenceRoleOf,
 } from './verify-prove-handlers-shared.ts'
 import {
+  custodyMissingEvidence,
   dispatchNonAuthzCustody,
-  oobCustodyRequest,
   serialTwinRaceCustodyRequest,
   type CustodyRaceArm,
 } from './non-authz-dispatch.ts'
@@ -33,26 +33,11 @@ import {
   summarizeOobSsrfCanaries,
   type OobSsrfCanaries,
 } from './oob-ssrf-canaries.ts'
-
-/** Plain JSON object or array (the shapes an RPC caller can send as a structured OOB injection body). */
-function isStructuredBody(value: unknown): value is Record<string, unknown> | unknown[] {
-  if (Array.isArray(value)) return true
-  if (value === null || typeof value !== 'object') return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-
-/** Deep-copies a structured body, rendering canary placeholders in string values only (keys/primitives untouched). */
-function renderStringLeaves(value: unknown, render: (tpl: string) => string): unknown {
-  if (typeof value === 'string') return render(value)
-  if (Array.isArray(value)) return value.map(item => renderStringLeaves(item, render))
-  // Object.fromEntries defines own properties, so a JSON `__proto__` key stays data (never a prototype swap).
-  if (isStructuredBody(value))
-    return Object.fromEntries(
-      Object.entries(value).map(([k, item]) => [k, renderStringLeaves(item, render)]),
-    )
-  return value
-}
+import {
+  oobInjectArgs,
+  sendOobInertTwin,
+  settleOobKernelCustody,
+} from './prove-oob-kernel-custody.ts'
 
 /** Extract an explicitly supplied persona field using the same key precedence as `normalizeArmTarget`. */
 function rawExplicitPersonaOf(spec: Record<string, unknown> | null): unknown {
@@ -208,6 +193,7 @@ export async function handleProveOob(
   let handle: { exchangeId: string; token: string; url: string; dnsHost: string }
   let subscription: { subscriptionId?: string; createdAt?: number; status?: string }
   let injection: ProveHttpExchangeResult | null = null
+  let inertTwin: ProveHttpExchangeResult | null = null
   let injectionError: string | null = null
   const oobVulnClass =
     typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
@@ -252,32 +238,9 @@ export async function handleProveOob(
     try {
       const injectSpec = args.inject
       if (injectSpec !== undefined && injectSpec !== null) {
-        const specRec = asRecord(injectSpec)
-        const rawBody = specRec?.body !== undefined ? specRec.body : specRec?.json
-        // Object/array bodies stay structured (placeholders rendered in string leaves) so the shared normalizer
-        // serializes them and stamps `content-type: application/json` (caller header wins) on the host-recorded
-        // request instead of relying on an untyped transport default. String/scalar bodies keep the raw-text path.
-        const renderedBody =
-          rawBody !== undefined
-            ? isStructuredBody(rawBody)
-              ? renderStringLeaves(rawBody, render)
-              : render(typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody))
-            : undefined
-        const targetSource =
-          typeof injectSpec === 'string'
-            ? render(injectSpec)
-            : {
-                ...specRec,
-                ...(typeof specRec?.target === 'string' ? { target: render(specRec.target) } : {}),
-                ...(typeof specRec?.url === 'string' ? { url: render(specRec.url) } : {}),
-                ...(typeof specRec?.path === 'string' ? { path: render(specRec.path) } : {}),
-              }
-        const injectArgs = normalizeArmTarget(host.defaultOrigin, targetSource, {
-          method: typeof specRec?.method === 'string' ? specRec.method.toUpperCase() : 'POST',
-          ...(renderedBody !== undefined ? { body: renderedBody } : {}),
-          sessionGroupRole: 'probe',
-          session: 'oob-injection',
-        })
+        // Inert-carrier control twin FIRST (same slots, bare second-mint token), then the live probe.
+        inertTwin = await sendOobInertTwin(host, injectSpec, nonce, hostAssignedStamp('control'))
+        const injectArgs = oobInjectArgs(host, injectSpec, render, 'probe')
         injection = await host.runHttpExchange(injectArgs, nonce, hostAssignedStamp('probe'))
       }
     } catch (error) {
@@ -340,28 +303,25 @@ export async function handleProveOob(
     ...(canary ? { canary } : {}),
   })
   const hit = wait.hit === true && check.passed
+  // Sole confirmation authority: the oob-custody kernel over host custody (inert twin + boundary tier; blind
+  // external callbacks fail closed as `oob_external_blind_webhook_only`).
+  const kernelCustody = injection
+    ? settleOobKernelCustody(host, oobVulnClass, canary, [inertTwin, injection])
+    : null
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!subscription.subscriptionId) missing.add('pending_oob_subscription')
   if (injectionError) missing.add('injection')
   if (!hit) missing.add('oob_callback_hit')
+  if (!kernelCustody?.confirmed) {
+    missing.add(
+      kernelCustody
+        ? custodyMissingEvidence(kernelCustody)
+        : 'kernel_custody:oob_custody:no_injection',
+    )
+  }
   const missingEvidence = [...missing]
-  const ok = check.passed && missingEvidence.length === 0
-  // C13 S5 shadow: relay the oob-custody kernel verdict over the host-observed collector hits (non-gating until
-  // the seam mints kernel-signed custody tokens and sends an inert-carrier twin).
-  const kernelCustody = injection
-    ? dispatchNonAuthzCustody(
-        oobCustodyRequest({
-          transcript: host.transcript,
-          runId: host.runId,
-          vulnClass: oobVulnClass,
-          injection,
-          token: handle.token,
-          hits: canary?.checkCanary(handle.token, { runId: host.runId }).hits ?? [],
-          observedUntilMs: Date.now(),
-        }),
-      )
-    : null
-  // Non-gating SSRF shadow: readback secret served/echoed + air-gapped IMDS fetched/echoed (booleans only).
+  const ok = check.passed && missingEvidence.length === 0 && kernelCustody?.confirmed === true
+  // Secret-free SSRF canary diagnostics (booleans only); the kernel verdict above is what decides.
   const ssrfCanaryEvidence = summarizeOobSsrfCanaries(
     canary,
     host.runId,
@@ -394,10 +354,17 @@ export async function handleProveOob(
     subscriptionId: wait.subscriptionId ?? subscription.subscriptionId ?? null,
     exchanges: {
       mint: handle.exchangeId,
+      inertControl: inertTwin?.exchangeId ?? null,
       injection: injection?.exchangeId ?? null,
       wait: wait.exchangeId ?? wait.checkExchangeId ?? null,
     },
-    rejectedBy: ok ? null : injectionError ? 'injection' : 'oob',
+    rejectedBy: ok
+      ? null
+      : injectionError
+        ? 'injection'
+        : kernelCustody && hit
+          ? kernelCustody.reasonCode
+          : 'oob',
     missingEvidence,
     transcriptSummary: [
       mintEntry,
@@ -412,6 +379,7 @@ export async function handleProveOob(
             },
           ]
         : []),
+      ...(inertTwin ? [proofEntry('oob_inert_control', inertTwin)] : []),
       ...(injection ? [proofEntry('oob_injection', injection)] : []),
       ...(wait.exchangeId
         ? [

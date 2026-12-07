@@ -156,6 +156,47 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   // BH6-C23: cross-persona conservation reads / a revocation event not bound to the replayed principal are mis-bound evidence.
   read_binding_mismatch: I,
   revocation_event_not_bound_to_principal: I,
+  // C27-W1-K3 auth state machine: a malformed / unattested custody claim is integrity; a mis-ordered, unpaired or
+  // window-tainted choreography is host-resuppliable (the host re-runs B < N < T < R under one attacker arm).
+  principal_missing: I,
+  flawed_parameter_missing: I,
+  custody_step_missing: I,
+  custody_step_aliased: I,
+  readback_not_read: I,
+  transition_missing_flawed_parameter: I,
+  credential_swap_unattested: I,
+  credential_cross_actor: I,
+  custody_out_of_order: F,
+  control_after_readback: F,
+  readback_shape_mismatch: F,
+  control_not_paired: F,
+  control_carries_flawed_parameter: F,
+  foreign_activity_in_window: F,
+  confounding_transition_in_window: F,
+  // C27-W1-K2 file boundary: an unattested / weak / mislocated sentinel, unsealed snapshot or exchange, or an unrecorded
+  // plane is integrity; arm-shape, chronology and dirty-sentinel-dir defects are host-resuppliable controls.
+  unknown_mode: I,
+  sentinel_unattested: I,
+  sentinel_kind_mismatch: I,
+  sentinel_short_or_malformed: I,
+  sentinel_predictable: I,
+  sentinel_location_invalid: I,
+  sentinel_inside_web_root: I,
+  snapshot_unattested: I,
+  snapshot_run_mismatch: I,
+  snapshot_dir_mismatch: I,
+  exchange_unattested: I,
+  sentinel_echoed_in_request: I,
+  response_unrecorded: I,
+  request_unrecorded: I,
+  arm_method_mismatch: F,
+  control_surface_mismatch: F,
+  arm_principal_mismatch: F,
+  chronology_mismatch: F,
+  baseline_not_2xx: F,
+  variant_identical_to_control: F,
+  sentinel_dir_not_empty: F,
+  nonce_in_control_request: F,
 })
 
 /**

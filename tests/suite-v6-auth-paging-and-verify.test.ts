@@ -1704,7 +1704,7 @@ describe('v6-sdk-helpers', () => {
   // 4. OOB callback + durable pending_oob promotion
   // ---------------------------------------------------------------------------
 
-  test('proveOobCallback registers pending_oob before injecting and promotes a late callback', async () => {
+  test('proveOobCallback registers pending_oob before injecting, promotes a late callback, and fails closed without host custody', async () => {
     resetFixture()
     const canary = new FakeCanary()
     const server = await startRpc({ canary })
@@ -1722,13 +1722,18 @@ describe('v6-sdk-helpers', () => {
         },
       })
       assert.equal(pendingAtInjection, 1, 'a durable pending_oob subscription must exist before injection')
-      assert.equal(proof.ok, true, proof.missingEvidence.join(','))
       assert.equal(proof.hit, true)
       assert.equal(proof.promoted, true)
       assert.equal(proof.stage, 'late')
+      // The worker-side inject callback sent no host-recorded injection: a promoted callback alone never confirms
+      // (C27 W2: the oob-custody kernel is the sole authority, so this bare-callback path fails closed).
+      assert.equal(proof.ok, false)
+      assert.deepEqual(proof.missingEvidence, ['kernel_custody:oob_custody:no_injection'])
       assert.match(proof.subscriptionId ?? '', /^sub-/)
       assert.deepEqual([...new Set(proof.transcriptSummary.map(entry => entry.role))].sort(), ['oob_mint', 'oob_wait', 'pending_oob'].sort())
-      const oracle = evaluateClaims(server.transcript, ctx.claims, { canary })
+      assert.equal(ctx.claims.length, 0, 'a kernel-refused OOB proof records no confirmed claim')
+      // The promoted callback evidence itself is intact; only the kernel custody verdict refuses it.
+      const oracle = evaluateClaims(server.transcript, [proof.claim], { canary })
       assert.equal(oracle.passed, true, oracle.failures.join('; '))
 
       // No callback: the subscription stays pending and the helper names the missing hit.
@@ -1745,7 +1750,7 @@ describe('v6-sdk-helpers', () => {
         })
         assert.equal(pending.ok, false)
         assert.equal(pending.stage, 'pending')
-        assert.deepEqual(pending.missingEvidence, ['oob_callback_hit'])
+        assert.deepEqual(pending.missingEvidence, ['oob_callback_hit', 'kernel_custody:oob_custody:no_injection'])
         assert.equal(pending.subscriptionId !== null, true)
         const emptyOracle = evaluateClaims(emptyServer.transcript, [pending.claim], { canary: emptyCanary })
         assert.equal(emptyOracle.passed, false)

@@ -24,12 +24,14 @@
     "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/anti-abuse-parity.ts",
+    "src/server/kernel/oracles/auth-state-machine.ts",
     "src/server/kernel/oracles/boundary-witness.ts",
     "src/server/kernel/oracles/browser-exec.ts",
     "src/server/kernel/oracles/compute-expr.ts",
     "src/server/kernel/oracles/conservation.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/field-scope-rls.ts",
+    "src/server/kernel/oracles/file-boundary.ts",
     "src/server/kernel/oracles/flow-canary.ts",
     "src/server/kernel/oracles/header-contract.ts",
     "src/server/kernel/oracles/identity-binding.ts",
@@ -374,6 +376,16 @@
       ]
     },
     {
+      "file": "src/server/kernel/oracles/auth-state-machine.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "evaluateAuthStateMachineOracle"
+      ],
+      "reachableFrom": []
+    },
+    {
       "file": "src/server/kernel/oracles/boundary-witness.ts",
       "reasons": [
         "call_graph_reachable"
@@ -438,6 +450,16 @@
       ],
       "matchedExports": [
         "evaluateFieldScopeRls"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/file-boundary.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "evaluateFileBoundaryOracle"
       ],
       "reachableFrom": []
     },

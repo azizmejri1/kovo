@@ -58,6 +58,7 @@ import {
   type CanaryVault,
 } from './canary-vault.ts'
 import type {
+  HostFsSentinelView,
   HostWireRecord,
   PromotedArm,
   VerifyCrossOriginReadRequest,
@@ -86,6 +87,10 @@ export interface UniversalProveHost {
    * `ctx.prove.*` arm spec naming one is forked through `resolveProveArmRequest` before its executor runs.
    */
   capturedTemplate?(id: string): CapturedRequestTemplate | undefined
+  /** Reserve one host Plane-1 sequence number for a host attestation event (sentinel mint / directory snapshot). */
+  reserveSeq?(): number
+  /** The run's attested out-of-root FS sentinel (local lab targets only; absent => `prove.fileBoundary` fails closed). */
+  fsSentinel?(): HostFsSentinelView | undefined
   bump(counter: string): void
   /** Secret + canary scrub of a value leaving for Plane-2. */
   scrubRecord<T>(value: T): T
@@ -103,20 +108,29 @@ const DEFAULT_BURST = 3
 const PROMOTED_PREFIX = 'cap:'
 
 type Arm = Record<string, unknown>
-interface RoundOutcome {
-  readonly verdict: UniversalImpactVerdict
+/** Structural kernel verdict every universal round settles on (universal impact, file boundary, auth state machine). */
+export interface KernelRoundVerdict {
+  readonly confirmed: boolean
+  readonly oracleId: string
+  readonly subRule: string | null
+  readonly rejectedBy: string | null
+  readonly reason: string
+  readonly evidence: Readonly<Record<string, unknown>>
+}
+export interface RoundOutcome {
+  readonly verdict: KernelRoundVerdict | UniversalImpactVerdict
   readonly exchangeIds: readonly string[]
   readonly target: { readonly origin: string; readonly method: string; readonly path: string }
   readonly canaryRef?: string
 }
 
-const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
-const rec = (v: unknown): Record<string, unknown> =>
+export const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+export const rec = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
 const pathOnly = (p: string): string => p.split('?', 1)[0] || '/'
 
 /** Arm transport args for a persona handle or a host-promoted capability arm (never a raw credential). */
-function armArgs(host: UniversalProveHost, spec: unknown): { args: Arm; principal: string } {
+export function armArgs(host: UniversalProveHost, spec: unknown): { args: Arm; principal: string } {
   const r = typeof spec === 'string' ? { persona: spec } : rec(spec)
   const armId = str(r.arm ?? r.promotedArm)
   if (armId) {
@@ -158,12 +172,12 @@ function witnessOf(host: UniversalProveHost, exchangeId: string): WitnessedWireE
     responseBody: res.body,
   })
 }
-const mustWitness = (host: UniversalProveHost, id: string): WitnessedWireExchange => {
+export const mustWitness = (host: UniversalProveHost, id: string): WitnessedWireExchange => {
   const w = witnessOf(host, id)
   if (!w) throw new Error(`Exchange ${id} has no Plane-1 host wire record.`)
   return w
 }
-function targetOf(host: UniversalProveHost, id: string): RoundOutcome['target'] {
+export function targetOf(host: UniversalProveHost, id: string): RoundOutcome['target'] {
   const w = host.wire(id)!
   return { origin: w.origin, method: w.method, path: pathOnly(w.pathAndQuery) }
 }
@@ -178,7 +192,7 @@ const readSpecOf = (args: Arm): unknown =>
   }
 
 /** Request spec -> transport args (`{ captureId }` specs were already forked by `resolveProveCaptures`). */
-const requestArgs = (spec: unknown, dflt: string): Arm => {
+export const requestArgs = (spec: unknown, dflt: string): Arm => {
   const r = rec(spec)
   const path = str(r.path ?? r.route ?? (typeof spec === 'string' ? spec : ''))
   if (!path) throw new Error('universal prove request spec requires a path or a captureId.')
@@ -475,6 +489,8 @@ const VULN_CLASS: Readonly<Record<string, string>> = {
   open_redirect: 'open_redirect',
   temporal_revocation: 'session_revocation',
   economic_conservation: 'race_condition',
+  file_boundary: 'path_traversal',
+  auth_state_machine: 'auth_bypass',
 }
 
 /** Host-minted universal receipt; `receiptSha256` is computed over exactly this object (stored verbatim). */
@@ -547,7 +563,7 @@ function persistConfirmed(
     category: attribution.category,
     cwe: attribution.cwe,
     severity: calibratedConfirmedSeverity({ vulnClass, method, receipt, hostCustody: true }),
-    severityRationale: `Confirmed twice by the universal impact kernel (${last.verdict.oracleId}:${sub}).`,
+    severityRationale: `Confirmed ${rounds.length}x by the host confirmation kernel (${last.verdict.oracleId}:${sub}).`,
     impact: attribution.impact || reason,
     remediation: attribution.remediation,
     recheckInstructions: `Re-run ctx.prove on ${method} ${path} (two isolated host rounds).`,
@@ -593,12 +609,14 @@ function persistConfirmed(
   return ref
 }
 
-async function settleRounds(
+/** Settle `count` isolated kernel rounds (irreversible choreographies pass 1); confirmations persist via the sink. */
+export async function settleRounds(
   host: UniversalProveHost,
   runRound: (round: number) => Promise<RoundOutcome>,
+  count: number = ROUNDS,
 ): Promise<unknown> {
   const rounds: RoundOutcome[] = []
-  for (let i = 0; i < ROUNDS; i++) {
+  for (let i = 0; i < count; i++) {
     const round = beginCanaryRound(host.canaryVault)
     try {
       rounds.push(await runRound(round))
@@ -607,7 +625,7 @@ async function settleRounds(
     }
     if (!rounds.at(-1)!.verdict.confirmed) break
   }
-  const confirmed = rounds.length === ROUNDS && rounds.every(r => r.verdict.confirmed)
+  const confirmed = rounds.length === count && rounds.every(r => r.verdict.confirmed)
   const last = rounds.at(-1)!.verdict
   const sink = confirmed ? host.findingSink : undefined
   // A sink-bound confirmation cites persisted `broker_exchanges` ids; script-only verdicts keep transcript ids.

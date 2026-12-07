@@ -71,6 +71,7 @@ import {
   buildLabFsSentinelMountArgs,
   buildLabImageBuildArgs,
   discoverLabHttpEndpoint,
+  labFsSentinelHostView,
   readImageExposedTcpPorts,
   verifyLabAirgap,
 } from './runtime/lab/oss-onboarder.ts'
@@ -78,6 +79,7 @@ import type { LabHttpEndpoint } from './runtime/lab/oss-onboarder.ts'
 import type {
   LabAirgapVerification,
   LabBuildNetworkMode,
+  LabFsSentinelHostView,
   LabFsSentinelMount,
   LabTargetHandle,
   LaunchedLabService,
@@ -323,6 +325,12 @@ async function proveLabRuntime(
 export class LabRunner extends LabRunnerBase {
   /** Per-run 2-phase launch profile (Phase-A build network + primary FS sentinels); reused by patch rebuilds. */
   private readonly launchProfiles = new Map<string, { buildNetworkMode: LabBuildNetworkMode; fsSentinelMount?: LabFsSentinelMount }>()
+
+  /** Host view of the run's out-of-root FS sentinels (`ctx.prove.fileBoundary`); undefined when none was minted. */
+  fsSentinelFor(runId: string): LabFsSentinelHostView | undefined {
+    const mount = this.launchProfiles.get(runId)?.fsSentinelMount
+    return mount ? labFsSentinelHostView(mount) : undefined
+  }
 
   override async stopLabTarget(runId: string): Promise<void> {
     try {
@@ -775,6 +783,11 @@ export class LabRunner extends LabRunnerBase {
 }
 
 let sharedLabRunner: LabRunner | undefined
+
+/** The shared LabRunner when one exists (never constructs one: non-lab runs stay side-effect free). */
+export function peekSharedLabRunner(): LabRunner | undefined {
+  return sharedLabRunner
+}
 
 /** Process-wide shared LabRunner backed by `getSharedContainerSupervisor()` (M-20). */
 export function getSharedLabRunner(): LabRunner {

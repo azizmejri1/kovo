@@ -1,0 +1,521 @@
+/**
+ * High-impact `ctx.prove.*` host executors (Council 27 W2; defensive control-vs-variant verification) that settle ONLY
+ * through the R3-05-reviewed confirmation kernel:
+ *   - `prove.fileBoundary` -> `evaluateFileBoundaryOracle`: out-of-root read / write / archive slip proven by the run's
+ *     host-planted lab FS sentinel (256-bit read secret, or a host-minted write nonce + attested directory snapshots).
+ *     File-content fingerprints never confirm; without a lab sentinel the proof fails closed before any request.
+ *   - `prove.authTakeover` -> `evaluateAuthStateMachineOracle`: denied baseline -> paired negative control -> flawed
+ *     transition -> readback, all under one attacker arm, judged over the whole session's Plane-1 wire records.
+ *   - `prove.injection` with `storeRequest` + `triggerRequest` -> `evaluateComputeExprOracle` (`mode: 'stored'`): baseline
+ *     render, host inert-literal store + render, then two independent host-minted challenges each stored then rendered
+ *     (stored / workflow SSTI / CMDi / code eval: the expression is persisted by one request and evaluated by another).
+ * The host sends every arm; the worker only names request shapes and personas / promoted arms. Every `{ captureId }`
+ * arm spec is forked through the same `resolveProveCaptures` primitive as the universal dispatcher.
+ */
+import { randomBytes } from 'node:crypto'
+import { buildEvidenceFactGraph } from '../../kernel/fact-graph/builder.ts'
+import type { RawFactExchangeInput } from '../../kernel/fact-graph/types.ts'
+import { evaluateAuthStateMachineOracle } from '../../kernel/oracles/auth-state-machine.ts'
+import type {
+  ComputeExprExchange,
+  ComputeExprStoredChallenge,
+} from '../../kernel/oracles/compute-expr.ts'
+import {
+  attestFileBoundaryDirSnapshot,
+  attestFileBoundarySentinel,
+  evaluateFileBoundaryOracle,
+  type FileBoundaryDirSnapshotSpec,
+  type FileBoundaryMode,
+  type FileBoundarySentinelSpec,
+} from '../../kernel/oracles/file-boundary.ts'
+import { defaultHostMintedOracle, type HostMintedExpressionChallenge } from '../../proof-receipt.ts'
+import { injectionExpressionIntent } from '../inline/differential-arg-shaping.ts'
+import {
+  computeExprVulnClassOf,
+  dispatchStoredComputeExprCustody,
+  renderedExpressionCarrier,
+} from '../inline/non-authz-dispatch.ts'
+import { resolveProveCaptures } from './prove-capture-fork.ts'
+import {
+  armArgs,
+  mustWitness,
+  rec,
+  requestArgs,
+  settleRounds,
+  str,
+  targetOf,
+  type KernelRoundVerdict,
+  type RoundOutcome,
+  type UniversalProveHost,
+} from './universal-prove-handlers.ts'
+import type { HostFsSentinelView } from './verify-rpc-types.ts'
+
+type Arm = Record<string, unknown>
+
+// kovo-cap: physical:FILE_BOUNDARY_WRITE_NONCE_BYTES — 256-bit host-minted write nonce (kernel sentinel floor).
+const WRITE_NONCE_BYTES = 32
+// kovo-cap: physical:FILE_BOUNDARY_READ_ROUNDS — read proofs replay twice (the planted secret is static per run).
+const READ_ROUNDS = 2
+// kovo-cap: physical:IRREVERSIBLE_PROVE_ROUNDS — writes / auth transitions mutate state, so they settle in one round.
+const IRREVERSIBLE_ROUNDS = 1
+const SENTINEL_PATH = '{{sentinelPath}}'
+const SENTINEL_DIR = '{{sentinelDir}}'
+const WRITE_NONCE = '{{fileNonce}}'
+const FILE_MODES: ReadonlySet<string> = new Set([
+  'out_of_root_read',
+  'out_of_root_write',
+  'archive_slip',
+])
+
+// kovo-cap: physical:STORED_EXPR_INERT_LITERAL_CHARS — letters-only inert literal (never digits: no operand / answer overlap).
+const INERT_LITERAL_CHARS = 12
+// kovo-cap: physical:STORED_EXPR_MINT_ATTEMPTS — re-mints until challenge B shares no operand with challenge A.
+const MINT_ATTEMPTS = 8
+const ALPHABET = 'abcdefghijklmnopqrstuvwxyz'
+
+/** High-impact ops served here (dispatched by `VerifyRpcServer` next to `handleUniversalProve`). */
+const HIGH_IMPACT_PROVE_OPS: ReadonlySet<string> = new Set([
+  'prove.fileBoundary',
+  'prove.authTakeover',
+])
+/** Two-step stored / workflow `prove.injection` (`storeRequest` + `triggerRequest`) settles here too. */
+const isStoredInjection = (op: string, args: Arm): boolean =>
+  op === 'prove.injection' && (args.storeRequest !== undefined || args.triggerRequest !== undefined)
+/** True when `VerifyRpcServer` must dispatch `op` through `handleProveHighImpact` (before the universal dispatcher). */
+export const routesToHighImpactProve = (op: string, args: Arm): boolean =>
+  HIGH_IMPACT_PROVE_OPS.has(op) || isStoredInjection(op, args)
+
+/** Render host placeholders inside every string leaf of a request spec (objects keep their shape). */
+function renderLeaves(spec: unknown, vars: Readonly<Record<string, string>>): unknown {
+  if (typeof spec === 'string')
+    return Object.entries(vars).reduce((s, [k, v]) => s.split(k).join(v), spec)
+  if (Array.isArray(spec)) return spec.map(x => renderLeaves(x, vars))
+  if (spec && typeof spec === 'object')
+    return Object.fromEntries(Object.entries(spec).map(([k, v]) => [k, renderLeaves(v, vars)]))
+  return spec
+}
+
+const asVerdict = (v: {
+  readonly confirmed: boolean
+  readonly oracleId: string
+  readonly rejectedBy: string | null
+  readonly reason: string
+  readonly evidence: Readonly<Record<string, unknown>>
+  readonly mode?: string | null
+  readonly mechanism?: string
+}): KernelRoundVerdict => ({
+  confirmed: v.confirmed,
+  oracleId: v.oracleId,
+  subRule: v.mode ?? v.mechanism ?? null,
+  rejectedBy: v.rejectedBy,
+  reason: v.reason,
+  evidence: v.evidence,
+})
+
+/** Fail-closed preflight result (no request was sent). */
+const refused = (
+  host: UniversalProveHost,
+  oracle: string,
+  rejectedBy: string,
+  reason: string,
+): unknown =>
+  host.scrubRecord({
+    ok: false,
+    confirmed: false,
+    oracle,
+    rejectedBy,
+    reason,
+    missingEvidence: [rejectedBy],
+    rounds: [],
+  })
+
+const sendArm = async (
+  host: UniversalProveHost,
+  spec: unknown,
+  dflt: string,
+  actor: Arm,
+  role: 'control' | 'probe',
+  nonce: string,
+): Promise<string> =>
+  (await host.send({ ...requestArgs(spec, dflt), ...actor, sessionGroupRole: role }, nonce))
+    .exchangeId
+
+// --- prove.fileBoundary -----------------------------------------------------------------------------------------
+
+function attestSentinel(
+  host: UniversalProveHost,
+  view: HostFsSentinelView,
+  write: { readonly nonce: string; readonly mintedSeq: number } | null,
+): FileBoundarySentinelSpec {
+  return attestFileBoundarySentinel({
+    kind: write ? 'write_nonce' : 'read_secret',
+    value: write ? write.nonce : view.readSecret,
+    runId: host.legacyHost.runId,
+    origin: view.origin,
+    path: write ? view.writeDir : view.readPath,
+    webRoot: view.webRoot,
+    // The read secret was planted at lab launch, before any Plane-1 exchange of this session.
+    mintedSeq: write ? write.mintedSeq : 0,
+  })
+}
+
+const snapshot = (
+  host: UniversalProveHost,
+  view: HostFsSentinelView,
+  seq: number,
+): FileBoundaryDirSnapshotSpec =>
+  attestFileBoundaryDirSnapshot({
+    runId: host.legacyHost.runId,
+    dir: view.writeDir,
+    seq,
+    entries: view.snapshotWriteDir(),
+  })
+
+/** Out-of-root read: baseline + benign in-root control, then the `{{sentinelPath}}` variant, all under one arm. */
+async function fileReadRound(
+  host: UniversalProveHost,
+  view: HostFsSentinelView,
+  args: Arm,
+  nonce: string,
+): Promise<RoundOutcome> {
+  const actor = armArgs(host, args.arm ?? args.persona).args
+  const vars = { [SENTINEL_PATH]: view.readPath, [SENTINEL_DIR]: view.writeDir }
+  const base = await sendArm(
+    host,
+    renderLeaves(args.baseline, vars),
+    'GET',
+    actor,
+    'control',
+    nonce,
+  )
+  const ctl = await sendArm(host, renderLeaves(args.control, vars), 'GET', actor, 'control', nonce)
+  const variant = await sendArm(
+    host,
+    renderLeaves(args.variant, vars),
+    'GET',
+    actor,
+    'probe',
+    nonce,
+  )
+  const verdict = evaluateFileBoundaryOracle({
+    mode: 'out_of_root_read',
+    sentinel: attestSentinel(host, view, null),
+    baseline: mustWitness(host, base),
+    benignControl: mustWitness(host, ctl),
+    variant: mustWitness(host, variant),
+  })
+  return {
+    verdict: asVerdict(verdict),
+    exchangeIds: [base, ctl, variant],
+    target: targetOf(host, variant),
+  }
+}
+
+/**
+ * Out-of-root write / archive slip: host-minted nonce, attested empty sentinel directory, benign control (decoy nonce),
+ * attested snapshot, `{{sentinelDir}}` + `{{fileNonce}}` variant, attested snapshot. Host seqs order every step.
+ */
+async function fileWriteRound(
+  host: UniversalProveHost,
+  view: HostFsSentinelView,
+  mode: FileBoundaryMode,
+  args: Arm,
+  nonce: string,
+): Promise<RoundOutcome> {
+  const reserve = host.reserveSeq!
+  const actor = armArgs(host, args.arm ?? args.persona).args
+  const fileNonce = randomBytes(WRITE_NONCE_BYTES).toString('hex')
+  const decoy = randomBytes(WRITE_NONCE_BYTES).toString('hex')
+  const sentinel = attestSentinel(host, view, { nonce: fileNonce, mintedSeq: reserve() })
+  const snapshotBefore = snapshot(host, view, reserve())
+  const ctlSpec = renderLeaves(args.control, {
+    [SENTINEL_DIR]: view.writeDir,
+    [WRITE_NONCE]: decoy,
+  })
+  const ctl = await sendArm(host, ctlSpec, 'POST', actor, 'control', nonce)
+  const snapshotAfterControl = snapshot(host, view, reserve())
+  const varSpec = renderLeaves(args.variant, {
+    [SENTINEL_DIR]: view.writeDir,
+    [WRITE_NONCE]: fileNonce,
+  })
+  const variant = await sendArm(host, varSpec, 'POST', actor, 'probe', nonce)
+  const verdict = evaluateFileBoundaryOracle({
+    mode: mode as 'out_of_root_write' | 'archive_slip',
+    sentinel,
+    snapshotBefore,
+    benignControl: mustWitness(host, ctl),
+    snapshotAfterControl,
+    variant: mustWitness(host, variant),
+    snapshotAfterProbe: snapshot(host, view, reserve()),
+  })
+  return {
+    verdict: asVerdict(verdict),
+    exchangeIds: [ctl, variant],
+    target: targetOf(host, variant),
+  }
+}
+
+async function handleProveFileBoundary(
+  host: UniversalProveHost,
+  args: Arm,
+  nonce: string,
+): Promise<unknown> {
+  const mode = str(args.mode) || 'out_of_root_read'
+  if (!FILE_MODES.has(mode))
+    throw new Error(
+      'prove.fileBoundary mode must be out_of_root_read, out_of_root_write or archive_slip.',
+    )
+  const view = host.fsSentinel?.()
+  if (!view || !host.reserveSeq) {
+    host.bump('rpc.prove_file_boundary.sentinel_unavailable')
+    return refused(
+      host,
+      'file_boundary',
+      'file_boundary_sentinel_unavailable',
+      'No host-planted out-of-root FS sentinel exists for this run (local lab targets only); no request was sent.',
+    )
+  }
+  if (mode === 'out_of_root_read')
+    return settleRounds(host, () => fileReadRound(host, view, args, nonce), READ_ROUNDS)
+  return settleRounds(
+    host,
+    () => fileWriteRound(host, view, mode as FileBoundaryMode, args, nonce),
+    IRREVERSIBLE_ROUNDS,
+  )
+}
+
+// --- prove.authTakeover -----------------------------------------------------------------------------------------
+
+/** Every Plane-1 wire record of the session as a kernel fact exchange (host seq order, raw recorded planes). */
+function sessionFactExchanges(host: UniversalProveHost): RawFactExchangeInput[] {
+  return [...host.wireRecords()]
+    .sort(([, a], [, b]) => a.seq - b.seq)
+    .map(([exchangeId, w]) => {
+      const res = host.response(exchangeId)
+      return {
+        exchangeId,
+        seq: w.seq,
+        origin: w.origin,
+        method: w.method,
+        pathAndQuery: w.pathAndQuery,
+        actorPersona: w.principal,
+        status: w.status,
+        requestHeaders: w.requestHeaders,
+        requestBody: w.requestBody,
+        responseHeaders: res.headers,
+        responseBody: res.body,
+      }
+    })
+}
+
+async function authTakeoverRound(
+  host: UniversalProveHost,
+  args: Arm,
+  nonce: string,
+): Promise<RoundOutcome> {
+  const attacker = armArgs(host, args.arm ?? args.persona)
+  const send = (spec: unknown, dflt: string, role: 'control' | 'probe') =>
+    sendArm(host, spec, dflt, attacker.args, role, nonce)
+  // Chronology: denied baseline B < paired control N (no flawed parameter) < transition T < readback R (B's shape).
+  const b = await send(args.baseline, 'GET', 'control')
+  const n = await send(args.control, 'POST', 'control')
+  const t = await send(args.transition, 'POST', 'probe')
+  const r = await send(args.baseline, 'GET', 'probe')
+  const verdict = evaluateAuthStateMachineOracle({
+    graph: buildEvidenceFactGraph({ exchanges: sessionFactExchanges(host) }),
+    claim: {
+      attackerPrincipal: attacker.principal,
+      baselineExchangeId: b,
+      transitionExchangeId: t,
+      controlExchangeId: n,
+      readbackExchangeId: r,
+      flawedParameter: str(args.flawedParameter),
+    },
+  })
+  return {
+    verdict: asVerdict({ ...verdict, evidence: { ...verdict.evidence } }),
+    exchangeIds: [b, n, t, r],
+    target: targetOf(host, t),
+  }
+}
+
+async function handleProveAuthTakeover(
+  host: UniversalProveHost,
+  args: Arm,
+  nonce: string,
+): Promise<unknown> {
+  const missing = ['baseline', 'control', 'transition'].filter(
+    k => !str(rec(args[k]).path ?? rec(args[k]).route),
+  )
+  if (missing.length || !str(args.flawedParameter)) {
+    return refused(
+      host,
+      'auth_state_machine',
+      'auth_takeover_spec_incomplete',
+      `prove.authTakeover needs baseline, control, transition request specs and flawedParameter (missing: ${[
+        ...missing,
+        ...(str(args.flawedParameter) ? [] : ['flawedParameter']),
+      ].join(', ')}); no request was sent.`,
+    )
+  }
+  return settleRounds(host, () => authTakeoverRound(host, args, nonce), IRREVERSIBLE_ROUNDS)
+}
+
+// --- prove.injection (2-step stored / workflow compute_expr) ---------------------------------------------------
+
+const inertLiteral = (): string =>
+  [...randomBytes(INERT_LITERAL_CHARS)].map(b => ALPHABET[b % ALPHABET.length]).join('')
+
+/** Kernel view of one host-recorded exchange (Plane-1 request + raw response, host seq). */
+function computeExchange(host: UniversalProveHost, id: string): ComputeExprExchange {
+  const w = host.wire(id)
+  if (!w) throw new Error(`Exchange ${id} has no Plane-1 host wire record.`)
+  const r = host.response(id)
+  return {
+    exchangeId: id,
+    seq: w.seq,
+    origin: w.origin,
+    method: w.method,
+    pathAndQuery: w.pathAndQuery,
+    status: w.status,
+    requestHeaders: w.requestHeaders,
+    requestBody: w.requestBody,
+    responseHeaders: r.headers,
+    responseBody: r.body,
+  }
+}
+
+/** Two independent host-minted challenges sharing no operand (the stored kernel requires 4 distinct factors). */
+function mintChallengePair(
+  family: ReturnType<typeof injectionExpressionIntent>['family'],
+  runId: string,
+): readonly [HostMintedExpressionChallenge, HostMintedExpressionChallenge] {
+  const a = defaultHostMintedOracle.mintExpressionChallenge(family, '*', { runId })
+  for (let i = 0; i < MINT_ATTEMPTS; i++) {
+    const b = defaultHostMintedOracle.mintExpressionChallenge(family, '*', { runId })
+    if (new Set([a.operandA, a.operandB, b.operandA, b.operandB]).size === 4) return [a, b]
+  }
+  throw new Error('Could not mint two independent expression challenges.')
+}
+
+const exprVars = (ch: HostMintedExpressionChallenge): Record<string, string> => ({
+  '{{expr}}': ch.expressionSyntax,
+  '{{operandA}}': String(ch.operandA),
+  '{{operandB}}': String(ch.operandB),
+})
+
+async function storedInjectionRound(
+  host: UniversalProveHost,
+  args: Arm,
+  nonce: string,
+): Promise<RoundOutcome> {
+  const actor = armArgs(host, args.arm ?? args.persona).args
+  const family = str(args.expressionFamily ?? args.expression_family).toLowerCase()
+  const intent = injectionExpressionIntent(
+    family,
+    str(args.vulnClass ?? args.vuln_class) || undefined,
+  )
+  const vulnClass = computeExprVulnClassOf(intent.family)
+  const store = (vars: Record<string, string>, role: 'control' | 'probe') =>
+    sendArm(host, renderLeaves(args.storeRequest, vars), 'POST', actor, role, nonce)
+  const render = (role: 'control' | 'probe') =>
+    sendArm(host, args.triggerRequest, 'GET', actor, role, nonce)
+  // Chronology: baseline render < inert store < inert render < (store A < render A) < (store B < render B).
+  const base = await render('control')
+  const literal = inertLiteral()
+  const lit = { '{{expr}}': literal, '{{operandA}}': literal, '{{operandB}}': literal }
+  const ctlStore = await store(lit, 'control')
+  const ctlEval = await render('control')
+  const pair = mintChallengePair(intent.family, host.legacyHost.runId)
+  const arms: { ch: HostMintedExpressionChallenge; storeId: string; evalId: string }[] = []
+  for (const ch of pair) {
+    const storeId = await store(exprVars(ch), 'probe')
+    arms.push({ ch, storeId, evalId: await render('probe') })
+  }
+  const challenge = (a: (typeof arms)[number]): ComputeExprStoredChallenge => ({
+    expr: renderedExpressionCarrier(args.storeRequest, a.ch),
+    factors: [String(a.ch.operandA), String(a.ch.operandB)],
+    expected: a.ch.expectedOutput,
+    storeExchange: computeExchange(host, a.storeId),
+    evalExchange: computeExchange(host, a.evalId),
+  })
+  const custody = dispatchStoredComputeExprCustody({
+    mode: 'stored',
+    vulnClass,
+    challengeA: challenge(arms[0]!),
+    challengeB: challenge(arms[1]!),
+    inertControl: {
+      literal,
+      storeExchange: computeExchange(host, ctlStore),
+      evalExchange: computeExchange(host, ctlEval),
+    },
+    baselineRender: computeExchange(host, base),
+  })
+  return {
+    verdict: {
+      confirmed: custody.confirmed,
+      oracleId: 'compute_expr',
+      subRule: `stored_${vulnClass}`,
+      rejectedBy: custody.confirmed ? null : custody.reasonCode,
+      reason: custody.reason,
+      evidence: {
+        mode: 'stored',
+        vulnClass,
+        reasonCode: custody.reasonCode,
+        witnessExchangeId: custody.witnessId,
+      },
+    },
+    exchangeIds: [base, ctlStore, ctlEval, ...arms.flatMap(a => [a.storeId, a.evalId])],
+    target: targetOf(host, arms[1]!.storeId),
+  }
+}
+
+async function handleStoredInjection(
+  host: UniversalProveHost,
+  args: Arm,
+  nonce: string,
+): Promise<unknown> {
+  const missing = ['storeRequest', 'triggerRequest'].filter(
+    k => !str(rec(args[k]).path ?? rec(args[k]).route),
+  )
+  const placeholder =
+    JSON.stringify(args.storeRequest ?? null).includes('{{expr}}') ||
+    JSON.stringify(args.storeRequest ?? null).includes('{{operandA}}')
+  if (missing.length || !placeholder) {
+    return refused(
+      host,
+      'compute_expr',
+      'stored_injection_spec_incomplete',
+      'prove.injection 2-step needs storeRequest (carrying the host {{expr}} placeholder) and triggerRequest ' +
+        `request specs${missing.length ? ` (missing: ${missing.join(', ')})` : ''}; no request was sent.`,
+    )
+  }
+  if (JSON.stringify(args.triggerRequest).includes('{{')) {
+    return refused(
+      host,
+      'compute_expr',
+      'stored_injection_trigger_templated',
+      'triggerRequest must render the stored value without carrying any placeholder; no request was sent.',
+    )
+  }
+  return settleRounds(host, () => storedInjectionRound(host, args, nonce), IRREVERSIBLE_ROUNDS)
+}
+
+/** Dispatch one high-impact `ctx.prove.*` op (fail-closed); `{ captureId }` arm specs fork exactly like the universal path. */
+export async function handleProveHighImpact(
+  host: UniversalProveHost,
+  op: string,
+  rawArgs: Arm,
+  nonce: string,
+): Promise<unknown> {
+  host.bump('rpc.universal_prove.calls')
+  const args = resolveProveCaptures(
+    rawArgs,
+    id => host.capturedTemplate?.(id),
+    () => host.bump('rpc.universal_prove.capture_forked'),
+  )
+  if (op === 'prove.fileBoundary') return handleProveFileBoundary(host, args, nonce)
+  if (op === 'prove.authTakeover') return handleProveAuthTakeover(host, args, nonce)
+  if (isStoredInjection(op, args)) return handleStoredInjection(host, args, nonce)
+  throw new Error('Unsupported high-impact prove operation.')
+}

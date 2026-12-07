@@ -12,7 +12,8 @@
  * existing brokered methods (`oob`, `race_burst`, `seal_capability`, `http`) — it sends nothing itself and never
  * records claims, so every exchange stays host-recorded and host-adjudicated.
  *
- * Universal host-settled proofs: `ctx.prove.{isolation,mutation,headerContract,revocation,conservation}` and
+ * Universal host-settled proofs: `ctx.prove.{isolation,mutation,headerContract,revocation,conservation}`, the high-impact
+ * `ctx.prove.{fileBoundary,authTakeover}`, and
  * `ctx.promoteCapability` are native `VerifyContext` members of the staged SDK (`createVerifyProveApi` in
  * `kovo_verify.ts`, shared verbatim with the plain reproducer runtime), as are the non-AuthZ
  * `ctx.prove.{booleanDiff,timingDiff,injection,oob}` (the same host-based implementation behind the native `prove_*`
@@ -64,6 +65,8 @@ export const UNIVERSAL_PROVE_SDK_METHODS = Object.freeze([
   'headerContract',
   'revocation',
   'conservation',
+  'fileBoundary',
+  'authTakeover',
 ] as const)
 /**
  * Non-AuthZ `ctx.prove.*` SDK methods (native `VerifyContext` members of the staged SDK, each routed through the
@@ -82,7 +85,9 @@ const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string
     "{method, path, persona: '<non-owner>', booleanBase: '<valid>', json: {..: '{{bool}}'}} 1-template or 3-arm " +
     '{{boolBase}}/{{boolTrue}}/{{boolFalse}} (SQLi/NoSQLi boolean pairs; Mode D script only)',
   timingDiff: '{control, variant} with {{delayToken}} (blind time SQLi/CMDi doses)',
-  injection: '{control, probe} with {{expr}} (SSTI/CMDi/code eval: 2 host-minted math challenges)',
+  injection:
+    '{control, probe} with {{expr}} (SSTI/CMDi/code eval: 2 host-minted math challenges); stored / workflow 2-step: ' +
+    "{storeRequest: {method, path, json: {..: '{{expr}}'}}, triggerRequest: {path}} (host stores then renders each)",
   oob:
     "{inject: c => ... c.url / c.dnsHost} or {inject: {target, method, body: {url: '{{canaryUrl}}'}, persona}} " +
     '(object body is sent as JSON; {{canaryUrl}}/{{canaryHost}} render in object-form target/body; ' +
@@ -113,7 +118,14 @@ export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   "or deeper sub-route (must be 401/403), then ctx.prove.isolation({vulnClass:'missing_authentication', route, method:'POST', " +
   "controlPersona, probePersona: null}) with identical controlOptions/probeOptions body, no probe query string or custom headers.\n" +
   "  - ctx.prove.headerContract({mode:'cors_credentialed_read', path, persona}) | ({mode:'open_redirect', path, param}): credentialed CORS / open redirects; ctx.prove.revocation({persona|arm, readRoute, revocation:{method,path}, effectRoute}): post-logout / rotation reuse of a revoked session.\n" +
-  "  - ctx.prove.conservation({persona|arm, readRoute, leafPath:'json:$.balance', mutation:{method,path}, reset, count}): race over-admission (serial twin + concurrent burst; values come only from host wire leaves).\n" +
+  "  - ctx.prove.conservation({persona|arm, readRoute, leafPath:'json:$.balance', mutation:{method,path}, reset, count}): " +
+  'race over-admission (serial twin + concurrent burst; values come only from host wire leaves); ' +
+  "ctx.prove.fileBoundary({mode:'out_of_root_read', persona, baseline, control, variant:{path:'..{{sentinelPath}}'}}) | " +
+  "({mode:'out_of_root_write'|'archive_slip', control, variant} with {{sentinelDir}}/{{fileNonce}}): path traversal / " +
+  'zip slip, proven only by the host-planted lab FS sentinel; ' +
+  "ctx.prove.authTakeover({persona|arm, baseline:{path}, control:{method,path,json}, transition:{method,path,json}, " +
+  'flawedParameter}): reset / OAuth / session-fixation / impersonation chains ' +
+  '(denied baseline -> paired control -> transition -> readback).\n' +
   `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +
   "  - ctx.promoteCapability({exchangeId, leafPath:'json:$.token', target:'bearer'}): bind a leaked credential from a host-recorded response as a promoted arm, then pass it as arm for multi-hop token promotion (raw strings are refused)."
 /** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */

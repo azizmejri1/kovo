@@ -55,6 +55,7 @@ import { VERIFY_RPC_SDK_VERSION } from './verify-rpc-session.ts'
 import { CAP_BODY_KEY_RE, CAP_BODY_FORBIDDEN_KEYS, isJsonObject } from './verify-rpc-exchange.ts'
 import { VerifyRpcCapabilityBase } from './verify-rpc-capability.ts'
 import { handlePromoteCapability, handleUniversalProve } from './universal-prove-handlers.ts'
+import { handleProveHighImpact, routesToHighImpactProve } from './prove-high-impact-handlers.ts'
 
 export { VERIFY_RPC_SDK_VERSION, VERIFY_SDK_HEADER } from './verify-rpc-session.ts'
 export {
@@ -195,6 +196,8 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     if (op === 'crypto.jwtSign') return this.handleCryptoJwtSign(args, nonce)
     if (op === 'async.awaitResult') return this.handleAsyncAwaitResult(args, nonce)
     if (op === 'composite.verify') return this.handleCompositeVerify(args)
+    // High-impact proofs (file boundary, auth takeover, 2-step stored injection) settle through their own kernel oracles.
+    if (op && routesToHighImpactProve(op, args)) return handleProveHighImpact(this.universalProveHost(), op, args, nonce)
     // ALL 10 `ctx.prove.*` methods (+ `isolation` / `mutation` aliases): ONE dispatch through `handleUniversalProve`, which
     // forks every `{ captureId }` arm spec from the run's captured wire store before any executor runs.
     if (op === 'prove.accessBoundary' || op === 'prove.isolation' || op === 'prove.persistedMutation' || op === 'prove.mutation'

@@ -15,6 +15,7 @@ import type { V8CompositeProofBundle } from '../../kernel/receipts/composite-scr
 import type { EgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { VerifyRpcServer, type VerifyAttemptSession } from '../rpc/verify-rpc.ts'
+import type { VerifyRpcSessionOptions } from '../rpc/verify-rpc-types.ts'
 import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 import type {
   AgentScriptAttemptCapture,
@@ -65,6 +66,8 @@ export interface AgentScriptAttemptOpenerDeps {
   /** Per-attempt RPC host directory (resolved by the facade from the process environment). */
   readonly resolveRpcHostDir: (attempt: 1 | 2) => string | undefined
   /** Effective composite verify options (explicit params, else derived from the grant). */
+  /** The run's out-of-root FS sentinel view (`ctx.prove.fileBoundary`), when the target is a local lab. */
+  readonly resolveFsSentinel?: () => VerifyRpcSessionOptions['fsSentinel']
   readonly resolveCompositeVerifyOptions: () =>
     | Omit<CompositeVerifyOptions, 'signingKey'>
     | undefined
@@ -106,6 +109,7 @@ export function createAgentScriptAttemptOpener(
     })
     const rpcHostDir = deps.resolveRpcHostDir(input.attempt)
     const effectiveCompositeVerifyOptions = deps.resolveCompositeVerifyOptions()
+    const fsSentinel = deps.resolveFsSentinel?.()
     const server = new CapturingVerifyRpcServer({
       broker: observingBroker,
       grant: params.grant,
@@ -121,6 +125,7 @@ export function createAgentScriptAttemptOpener(
       ...(params.exchangeRecorder ? { exchangeRecorder: params.exchangeRecorder } : {}),
       ...(params.capturedWireStore ? { capturedWireStore: params.capturedWireStore } : {}),
       ...(params.defaultVulnClass ? { defaultVulnClass: params.defaultVulnClass } : {}),
+      ...(fsSentinel ? { fsSentinel } : {}),
       ...(effectiveCompositeVerifyOptions
         ? { compositeVerifyOptions: effectiveCompositeVerifyOptions }
         : {}),
