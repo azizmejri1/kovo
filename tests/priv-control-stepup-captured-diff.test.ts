@@ -503,20 +503,20 @@ test('sendPrivilegedControl isolates non-delete one-shot REST mutations via RunE
     upfrontControlBindings: [],
     salt: { step: step2, idBindings: [], mutationBindings: [], canary: null, nonce: 'a1b2c3d4' },
   })
-  assert.equal('ok' in sibRes, false, JSON.stringify(sibRes))
-  assert.ok(!('ok' in sibRes) && sibRes.fact.status === 200, JSON.stringify(sibRes))
-  assert.equal(
-    sibRes.fact.pathAndQuery,
-    '/api/tickets/tkt_2/claim',
-    'control targets the minted sibling',
+  // RBAC non-delete collision never mints a twin (the kernel reads back the terminal's own target): fail closed.
+  assert.ok(
+    'ok' in sibRes && sibRes.failureCode === 'privileged_control_rejected',
+    JSON.stringify(sibRes),
   )
   assert.ok(
-    ctx2.log.orderedExchanges().some(f => f.method === 'POST' && f.pathAndQuery === '/api/tickets'),
-    'sibling create exchange recorded in the round log',
+    !ctx2.log
+      .orderedExchanges()
+      .some(f => f.method === 'POST' && f.pathAndQuery === '/api/tickets'),
+    'no sibling create exchange on an RBAC collision',
   )
-  assert.ok(counters2.some(c => c.counter === PRIV_CONTROL_SIBLING_MINTED_COUNTER))
+  assert.ok(!counters2.some(c => c.counter === PRIV_CONTROL_SIBLING_MINTED_COUNTER))
 
-  // A real (non-`no_recipe`) factory failure is surfaced with its reasonCode, never rewritten to `no_recipe`.
+  // A failing factory is never consulted on an RBAC non-delete collision: still fail closed.
   const failCounters: VerifyTelemetryCounterEvent[] = []
   const failingFactory: WitnessEntityFactoryPort = {
     async mintAndBind() {
@@ -544,12 +544,9 @@ test('sendPrivilegedControl isolates non-delete one-shot REST mutations via RunE
     'ok' in failRes && failRes.failureCode === 'privileged_control_rejected',
     JSON.stringify(failRes),
   )
+  // RBAC collision never reaches the factory (reasonCode surfacing: `rpc-priv-control-twin-choreo.test.ts`).
   assert.ok(
-    failCounters.some(
-      c =>
-        c.counter ===
-        `verify.witness_replay.${PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER}.create_failed`,
-    ),
+    !failCounters.some(c => c.counter.includes(PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER)),
     JSON.stringify(failCounters),
   )
   assert.ok(!failCounters.some(c => c.counter === PRIV_CONTROL_SIBLING_MINTED_COUNTER))
