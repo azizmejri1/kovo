@@ -131,7 +131,10 @@ export interface LosslessAnchorLedger {
   /** The pinned handle for a cited id (continuation / rejection op-key resolution). */
   resolveHandle(id: string): LosslessHandleAnchor | undefined
   /** `opKey` of a verify / prove call's cited trace (`*` when the trace names no host-known operation). */
-  opKeyOf(args: Readonly<Record<string, unknown>>, result?: Readonly<Record<string, unknown>>): string
+  opKeyOf(
+    args: Readonly<Record<string, unknown>>,
+    result?: Readonly<Record<string, unknown>>,
+  ): string
   snapshot(): LosslessAnchors
 }
 
@@ -238,7 +241,12 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
             const end = typeof args.endLine === 'number' ? args.endLine : undefined
             const range = end !== undefined ? `${start}-${end}` : `${start}-`
             const prev = readFiles.get(path) ?? []
-            evicted += lruSet(readFiles, path, mergeRange(prev, range, L.rangesPerFile), L.readFiles)
+            evicted += lruSet(
+              readFiles,
+              path,
+              mergeRange(prev, range, L.rangesPerFile),
+              L.readFiles,
+            )
           }
         }
         if (!result) continue
@@ -252,7 +260,10 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
         // Verdict-shaped results only (verify / prove tools carry `verified` / `confirmed`); tool-name agnostic.
         if (result.verified === false || result.confirmed === false) {
           const failedStage =
-            strOf(result.failureCode) ?? strOf(result.failedStage) ?? strOf(result.error) ?? 'rejected'
+            strOf(result.failureCode) ??
+            strOf(result.failedStage) ??
+            strOf(result.error) ??
+            'rejected'
           const reasonCode = strOf(result.rejectedBy) ?? strOf(result.errorCode) ?? failedStage
           const tuple = { opKey: ledger.opKeyOf(args, result), failedStage, reasonCode }
           const key = `${tuple.opKey}|${tuple.failedStage}|${tuple.reasonCode}`
@@ -262,7 +273,8 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
     },
     resolveHandle: id => handles.get(id),
     opKeyOf(args, result) {
-      const np = result && isRecord(result.nonProgress) ? strOf(result.nonProgress.endpoint) : undefined
+      const np =
+        result && isRecord(result.nonProgress) ? strOf(result.nonProgress.endpoint) : undefined
       if (np && np !== '*') return np
       const cited = [
         strOf(args.scriptRunId),
@@ -301,7 +313,12 @@ export function renderLosslessAnchors(a: LosslessAnchors): string[] {
   }
   if (a.victims.length > 0) {
     const rows = a.victims.map(v =>
-      [v.kind, v.entityId, v.createExchangeId && `created by ${v.createExchangeId}`, v.persona && `as ${v.persona}`]
+      [
+        v.kind,
+        v.entityId,
+        v.createExchangeId && `created by ${v.createExchangeId}`,
+        v.persona && `as ${v.persona}`,
+      ]
         .filter(Boolean)
         .join(' '),
     )
@@ -356,7 +373,8 @@ export function workerCompactorSeams(
     sourceBudget: createWorkerSourceBudget(),
     onFold: ev => {
       emit(`${prefix}.folded`, { ...ev })
-      const pinned = ev.anchors.handles + ev.anchors.victims + ev.anchors.rejections + ev.anchors.readFiles
+      const pinned =
+        ev.anchors.handles + ev.anchors.victims + ev.anchors.rejections + ev.anchors.readFiles
       if (pinned > 0)
         emit(LOSSLESS_ANCHOR_FOLD_EVENT, { compactions: ev.compactions, pinned, ...ev.anchors })
     },

@@ -49,18 +49,34 @@ describe('bounded wind-down tail', () => {
   it('never freezes exploration for more than the final 3 minutes on 30m / 60m runs', () => {
     for (const minutes of [30, 60]) {
       const window = minutes * MIN
-      const progress = resolveSwarmRunProgress({ nowMs: window - 200_000, runStartedAtMs: 0, deadlineMs: window })
+      const progress = resolveSwarmRunProgress({
+        nowMs: window - 200_000,
+        runStartedAtMs: 0,
+        deadlineMs: window,
+      })
       assert.ok(progress.wallClockThreshold !== undefined)
-      assert.equal(swarmWindDownTrigger(progress), null, `${minutes}m run still explores 200s before the deadline`)
+      assert.equal(
+        swarmWindDownTrigger(progress),
+        null,
+        `${minutes}m run still explores 200s before the deadline`,
+      )
       const freezeAt = window * boundedWindDownFraction(window)
       assert.ok(window - freezeAt <= SWARM_WIND_DOWN_MAX_TAIL_MS)
-      const late = resolveSwarmRunProgress({ nowMs: window - 170_000, runStartedAtMs: 0, deadlineMs: window })
+      const late = resolveSwarmRunProgress({
+        nowMs: window - 170_000,
+        runStartedAtMs: 0,
+        deadlineMs: window,
+      })
       assert.equal(swarmWindDownTrigger(late)?.trigger, 'wall_clock')
     }
   })
 
   it('keeps the 0.8 fraction on short runs and for spend', () => {
-    const progress = resolveSwarmRunProgress({ nowMs: 12 * MIN, runStartedAtMs: 0, deadlineMs: 15 * MIN })
+    const progress = resolveSwarmRunProgress({
+      nowMs: 12 * MIN,
+      runStartedAtMs: 0,
+      deadlineMs: 15 * MIN,
+    })
     assert.equal(progress.wallClockThreshold, undefined)
     assert.equal(swarmWindDownTrigger(progress)?.threshold, SWARM_WIND_DOWN_BUDGET_FRACTION)
     const spend = swarmWindDownTrigger({ wallClock: 0.5, spend: 0.81, wallClockThreshold: 0.95 })
@@ -81,14 +97,23 @@ describe('duration-scaled run budgets', () => {
     }
     assert.ok(top.truncations.length > 0)
     assert.ok(top.truncations.every(t => t.applied < t.requested))
-    const scaled = resolveRunSafetyBudgetsWith(Policy, { durationMin: 60, workerConcurrency: 32, env: {} })
+    const scaled = resolveRunSafetyBudgetsWith(Policy, {
+      durationMin: 60,
+      workerConcurrency: 32,
+      env: {},
+    })
     const plain = resolveRunSafetyBudgetsWith(Policy, { env: {} })
     assert.ok(scaled.maxSealsPerRun > plain.maxSealsPerRun)
     assert.ok(scaled.maxCompositeVerifiesPerRun > plain.maxCompositeVerifiesPerRun)
   })
 })
 
-const entry = (callId: string, tool: string, args: Record<string, unknown>, result: unknown): Option7TurnEntry => ({
+const entry = (
+  callId: string,
+  tool: string,
+  args: Record<string, unknown>,
+  result: unknown,
+): Option7TurnEntry => ({
   callId,
   tool,
   arguments: args,
@@ -105,38 +130,69 @@ describe('lossless compaction anchors', () => {
     })
     const origin = 'http://app.test'
     compactor.push(1, 'baseline', [
-      entry('c1', 'http_send', { origin, method: 'GET', path: '/api/items/41', persona: 'member' }, {
-        ok: true,
-        exchangeId: 'hx-41',
-        status: 200,
-        captureId: 'cw-7',
-      }),
-      entry('c2', 'read_source', { path: 'src/items/service.ts', startLine: 10, endLine: 90 }, 'export const x = 1'),
+      entry(
+        'c1',
+        'http_send',
+        { origin, method: 'GET', path: '/api/items/41', persona: 'member' },
+        {
+          ok: true,
+          exchangeId: 'hx-41',
+          status: 200,
+          captureId: 'cw-7',
+        },
+      ),
+      entry(
+        'c2',
+        'read_source',
+        { path: 'src/items/service.ts', startLine: 10, endLine: 90 },
+        'export const x = 1',
+      ),
     ])
     compactor.push(2, 'seed victim', [
-      entry('c3', 'run_sandbox_script', {}, {
-        ok: true,
-        scriptRunId: 'sr-2',
-        result: { ok: true, entityId: 'item-9', createExchangeId: 'hx-50', kind: 'item' },
-        exchanges: [{ hostExchangeId: 'hx-50', origin, method: 'POST', path: '/api/items', status: 201 }],
-      }),
+      entry(
+        'c3',
+        'run_sandbox_script',
+        {},
+        {
+          ok: true,
+          scriptRunId: 'sr-2',
+          result: { ok: true, entityId: 'item-9', createExchangeId: 'hx-50', kind: 'item' },
+          exchanges: [
+            { hostExchangeId: 'hx-50', origin, method: 'POST', path: '/api/items', status: 201 },
+          ],
+        },
+      ),
     ])
     compactor.push(3, 'verify', [
-      entry('c4', 'verify_finding', { oracle: 'tenancy_canary', exchangeIds: ['hx-50', 'hx-41'] }, {
-        verified: false,
-        failureCode: 'probe_target_object_mismatch',
-        rejectedBy: 'kernel:tenancy',
-      }),
+      entry(
+        'c4',
+        'verify_finding',
+        { oracle: 'tenancy_canary', exchangeIds: ['hx-50', 'hx-41'] },
+        {
+          verified: false,
+          failureCode: 'probe_target_object_mismatch',
+          rejectedBy: 'kernel:tenancy',
+        },
+      ),
     ])
     let folds = 0
     for (let round = 0, turn = 4; round < 5; round += 1) {
       for (let k = 0; k < 3; k += 1, turn += 1)
-        compactor.push(turn, `turn ${turn}`, [entry(`c${turn + 10}`, 'grep_source', { pattern: `p${turn}` }, 'x'.repeat(400))])
+        compactor.push(turn, `turn ${turn}`, [
+          entry(`c${turn + 10}`, 'grep_source', { pattern: `p${turn}` }, 'x'.repeat(400)),
+        ])
       if (compactor.compactEmergency()) folds += 1
     }
     assert.equal(folds, 5)
     const summary = compactor.messages()[0]!.content
-    for (const needle of ['cw-7', 'hx-41', 'sr-2', 'item-9', 'src/items/service.ts:10-90', 'probe_target_object_mismatch'])
+    for (const needle of [
+      'cw-7',
+      'hx-41',
+      'sr-2',
+      'item-9',
+      'src/items/service.ts:10-90',
+      'probe_target_object_mismatch',
+    ])
       assert.ok(summary.includes(needle), `anchor ${needle} lost across folds`)
     const anchors = compactor.anchors().snapshot()
     assert.equal(anchors.rejections[0]?.opKey, `${origin} GET /api/items/:id`)
@@ -181,7 +237,9 @@ describe('batched WAL transcript commits', () => {
       assert.equal(telemetry[0]?.[0], TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT)
       const db = new DatabaseSync(writer.sessionPath, { readOnly: true })
       try {
-        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
+        const tables = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>
         const entries = tables.find(t => /entries$/.test(t.name))!.name
         const row = db.prepare(`SELECT COUNT(*) AS n FROM ${entries}`).get() as { n: number }
         assert.equal(Number(row.n), 200)
@@ -197,18 +255,47 @@ describe('batched WAL transcript commits', () => {
 describe('soft-200 RPC session expiry', () => {
   it('detects GraphQL / tRPC envelopes and a Next.js action redirect to the login page', () => {
     const json = { 'content-type': 'application/json' }
-    const gql = JSON.stringify({ data: null, errors: [{ message: 'x', extensions: { code: 'UNAUTHENTICATED' } }] })
-    const trpc = JSON.stringify([{ error: { json: { message: 'x', data: { code: 'UNAUTHORIZED', httpStatus: 401 } } } }])
-    assert.equal(detectSessionExpiry({ status: 200, headers: json, body: gql }).reason, 'protocol_unauthenticated')
-    assert.equal(detectSessionExpiry({ status: 200, headers: json, body: trpc }).reason, 'protocol_unauthenticated')
+    const gql = JSON.stringify({
+      data: null,
+      errors: [{ message: 'x', extensions: { code: 'UNAUTHENTICATED' } }],
+    })
+    const trpc = JSON.stringify([
+      { error: { json: { message: 'x', data: { code: 'UNAUTHORIZED', httpStatus: 401 } } } },
+    ])
+    assert.equal(
+      detectSessionExpiry({ status: 200, headers: json, body: gql }).reason,
+      'protocol_unauthenticated',
+    )
+    assert.equal(
+      detectSessionExpiry({ status: 200, headers: json, body: trpc }).reason,
+      'protocol_unauthenticated',
+    )
     const action = { method: 'POST', pathAndQuery: '/dashboard', headers: { 'next-action': 'a1' } }
     const actionRedirect = { 'x-action-redirect': '/login;push' }
-    assert.equal(detectSessionExpiry({ status: 200, headers: actionRedirect, body: '', request: action }).expired, true)
+    assert.equal(
+      detectSessionExpiry({ status: 200, headers: actionRedirect, body: '', request: action })
+        .expired,
+      true,
+    )
     const rsc = { method: 'GET', pathAndQuery: '/dashboard', headers: { rsc: '1' } }
-    const next = detectSessionExpiry({ status: 200, headers: { 'x-nextjs-redirect': '/login' }, body: '', request: rsc })
+    const next = detectSessionExpiry({
+      status: 200,
+      headers: { 'x-nextjs-redirect': '/login' },
+      body: '',
+      request: rsc,
+    })
     assert.equal(next.reason, 'rpc_login_redirect')
-    assert.equal(detectSessionExpiry({ status: 200, headers: { 'x-nextjs-redirect': '/login' }, body: '' }).expired, false)
-    const elsewhere = detectSessionExpiry({ status: 200, headers: { 'x-nextjs-redirect': '/items/3' }, body: '', request: rsc })
+    assert.equal(
+      detectSessionExpiry({ status: 200, headers: { 'x-nextjs-redirect': '/login' }, body: '' })
+        .expired,
+      false,
+    )
+    const elsewhere = detectSessionExpiry({
+      status: 200,
+      headers: { 'x-nextjs-redirect': '/items/3' },
+      body: '',
+      request: rsc,
+    })
     assert.equal(elsewhere.expired, false)
   })
 
@@ -227,7 +314,11 @@ describe('soft-200 RPC session expiry', () => {
       await new Promise(r => setTimeout(r, 5))
       return { ok: true }
     }
-    const joined = await Promise.all([keeper.refresh('run\0p', run), keeper.refresh('run\0p', run), keeper.refresh('run\0p', run)])
+    const joined = await Promise.all([
+      keeper.refresh('run\0p', run),
+      keeper.refresh('run\0p', run),
+      keeper.refresh('run\0p', run),
+    ])
     assert.equal(runs, 1)
     assert.equal(joined.filter(j => j.joined).length, 2)
   })
@@ -252,13 +343,23 @@ describe('soft-200 RPC session expiry', () => {
       resolve: async () => [{ address: '93.184.216.34', family: 4 }],
       reauth: async () => {
         reauthCalls += 1
-        persona.session = { headerType: 'bearer', value: validToken, adapterUsed: 'json', updatedAt: Date.now() }
+        persona.session = {
+          headerType: 'bearer',
+          value: validToken,
+          adapterUsed: 'json',
+          updatedAt: Date.now(),
+        }
         return true
       },
       transport: async (_url, _addr, _sig, opts) => {
         const auth = opts?.headers?.Authorization ?? opts?.headers?.authorization ?? ''
-        if (auth === `Bearer ${validToken}`) return { status: 200, headers: { 'content-type': 'text/x-component' }, body: '0:{}' }
-        return { status: 200, headers: { 'x-nextjs-redirect': '/login', 'content-type': 'text/x-component' }, body: '' }
+        if (auth === `Bearer ${validToken}`)
+          return { status: 200, headers: { 'content-type': 'text/x-component' }, body: '0:{}' }
+        return {
+          status: 200,
+          headers: { 'x-nextjs-redirect': '/login', 'content-type': 'text/x-component' },
+          body: '',
+        }
       },
     })
     t.after(() => broker.closeTransport())
@@ -270,7 +371,9 @@ describe('soft-200 RPC session expiry', () => {
       canRead: o => o === origin,
       audit: () => {},
       personas: new Map([['member', persona]]),
-      storage: { event: (_run: unknown, kind: string) => events.push(kind) } as unknown as Grant['storage'],
+      storage: {
+        event: (_run: unknown, kind: string) => events.push(kind),
+      } as unknown as Grant['storage'],
     }
     const send = (path: string) =>
       broker.executeHttp(
@@ -297,12 +400,28 @@ describe('ScanContinuationLedger', () => {
     const path = join(dir, 'continuation.sqlite')
     try {
       const pass1 = openScanContinuationLedger({ path, scope: 'target-a' })
-      const capped = JSON.stringify({ ok: false, verified: false, error: 'verify_non_progress_budget_exhausted' })
+      const capped = JSON.stringify({
+        ok: false,
+        verified: false,
+        error: 'verify_non_progress_budget_exhausted',
+      })
       const exhausted = classifyContinuationOutcome(capped)!
       assert.equal(exhausted.outcome, 'exhausted_structural')
-      pass1.record({ operationKey: 'http://app.test POST /api/items', oracle: 'tenancy_canary', ...exhausted })
-      pass1.record({ operationKey: 'http://app.test POST /api/items', oracle: 'tenancy_canary', outcome: 'transient_retryable' })
-      pass1.record({ operationKey: 'http://app.test GET /api/items/{id}', oracle: 'auto', outcome: 'transient_retryable' })
+      pass1.record({
+        operationKey: 'http://app.test POST /api/items',
+        oracle: 'tenancy_canary',
+        ...exhausted,
+      })
+      pass1.record({
+        operationKey: 'http://app.test POST /api/items',
+        oracle: 'tenancy_canary',
+        outcome: 'transient_retryable',
+      })
+      pass1.record({
+        operationKey: 'http://app.test GET /api/items/{id}',
+        oracle: 'auto',
+        outcome: 'transient_retryable',
+      })
       pass1.close()
       const pass2 = openScanContinuationLedger({ path, scope: 'target-a' })
       const row = pass2.lookup('HTTP://app.test POST /api/items', 'TENANCY_CANARY')
@@ -311,8 +430,15 @@ describe('ScanContinuationLedger', () => {
       assert.equal(pass2.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), true)
       assert.equal(pass2.shouldSkip('http://app.test GET /api/items/{id}', 'auto'), false)
       assert.equal(pass2.stats().rows, 2)
-      assert.equal(classifyContinuationOutcome(JSON.stringify({ verified: true }))?.outcome, 'confirmed')
-      pass2.record({ operationKey: 'http://app.test POST /api/items', oracle: 'tenancy_canary', outcome: 'confirmed' })
+      assert.equal(
+        classifyContinuationOutcome(JSON.stringify({ verified: true }))?.outcome,
+        'confirmed',
+      )
+      pass2.record({
+        operationKey: 'http://app.test POST /api/items',
+        oracle: 'tenancy_canary',
+        outcome: 'confirmed',
+      })
       assert.equal(pass2.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), false)
       pass2.close()
       const otherScope = openScanContinuationLedger({ path, scope: 'target-b' })

@@ -168,7 +168,8 @@ export class ScanContinuationLedger {
 
   stats(): ContinuationLedgerStats {
     const byOutcome = { confirmed: 0, exhausted_structural: 0, transient_retryable: 0 }
-    for (const r of this.repo.outcomeCounts(this.scope)) if (isOutcome(r.outcome)) byOutcome[r.outcome] = r.n
+    for (const r of this.repo.outcomeCounts(this.scope))
+      if (isOutcome(r.outcome)) byOutcome[r.outcome] = r.n
     return {
       rows: byOutcome.confirmed + byOutcome.exhausted_structural + byOutcome.transient_retryable,
       recorded: this.recorded,
@@ -212,7 +213,8 @@ export function classifyContinuationOutcome(
 ): { readonly outcome: ContinuationOutcome; readonly reasonCode: string } | null {
   const out = parseToolSummary(result)
   if (!out) return null
-  if (out.verified === true || out.confirmed === true) return { outcome: 'confirmed', reasonCode: 'confirmed' }
+  if (out.verified === true || out.confirmed === true)
+    return { outcome: 'confirmed', reasonCode: 'confirmed' }
   const code =
     (typeof out.failureCode === 'string' && out.failureCode) ||
     (typeof out.error === 'string' && out.error) ||
@@ -227,7 +229,8 @@ export function classifyContinuationOutcome(
     typeof stop.consecutiveRejections === 'number' &&
     typeof stop.stopThreshold === 'number' &&
     stop.consecutiveRejections >= stop.stopThreshold
-  if (code === NON_PROGRESS_EXHAUSTED || atStop) return { outcome: 'exhausted_structural', reasonCode: code }
+  if (code === NON_PROGRESS_EXHAUSTED || atStop)
+    return { outcome: 'exhausted_structural', reasonCode: code }
   if (out.verified === false || out.confirmed === false || out.ok === false)
     return { outcome: 'transient_retryable', reasonCode: code }
   return null

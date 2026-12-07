@@ -26,7 +26,10 @@ export const SWARM_WIND_DOWN_MAX_TAIL_MS = 180_000
  * (<= 15m) runs keep the `0.8` fraction; on 30m / 60m runs the tail is bounded to the final 3 minutes instead of
  * freezing exploration for 6m / 12m.
  */
-export function boundedWindDownFraction(windowMs: number, base = SWARM_WIND_DOWN_BUDGET_FRACTION): number {
+export function boundedWindDownFraction(
+  windowMs: number,
+  base = SWARM_WIND_DOWN_BUDGET_FRACTION,
+): number {
   if (!Number.isFinite(windowMs) || windowMs <= 0) return base
   return Math.max(windowMs * base, windowMs - SWARM_WIND_DOWN_MAX_TAIL_MS) / windowMs
 }
@@ -69,7 +72,11 @@ export function resolveSwarmRunProgress(input: {
       ? finiteShare(spentUsd / budgetUsd)
       : null
   const tail = boundedWindDownFraction(window)
-  return { wallClock, spend, ...(tail > SWARM_WIND_DOWN_BUDGET_FRACTION ? { wallClockThreshold: tail } : {}) }
+  return {
+    wallClock,
+    spend,
+    ...(tail > SWARM_WIND_DOWN_BUDGET_FRACTION ? { wallClockThreshold: tail } : {}),
+  }
 }
 
 /** Pure: the most-consumed budget at or past `threshold`, or `null` while every budget is below it. */

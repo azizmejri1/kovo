@@ -538,7 +538,12 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
    * Request-context soft-200 RPC expiry (Next.js action / RSC redirect to login, structural SPA login shell on a data
    * request): only `2xx` answers that carry an RPC redirect header or an HTML body are decoded (cheap pre-filter).
    */
-  private soft200RpcExpired(s: ExchangeHopState, req: BrokerHttpRequest, grant: Grant, personaHandle: string): boolean {
+  private soft200RpcExpired(
+    s: ExchangeHopState,
+    req: BrokerHttpRequest,
+    grant: Grant,
+    personaHandle: string,
+  ): boolean {
     const { status, headers, body } = s.response
     if (status < 200 || status >= 300) return false
     const lower = new Set(Object.keys(headers ?? {}).map(k => k.toLowerCase()))
@@ -572,8 +577,17 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
     reauthAttempted: boolean | undefined,
   ): Promise<Awaited<ReturnType<RequestBroker['refreshPersonaHeadersForRetry']>> | null> {
     const { personaHandle } = s
-    const handler = s.effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler
-    if (!s.includePersona || !personaHandle || req.authMutation || reauthAttempted || !handler || s.deadline.aborted)
+    const handler = s.effectivePersona.isolatedKey
+      ? this.mintIsolatedSessionHandler
+      : this.reauthHandler
+    if (
+      !s.includePersona ||
+      !personaHandle ||
+      req.authMutation ||
+      reauthAttempted ||
+      !handler ||
+      s.deadline.aborted
+    )
       return null
     const keeper = this.personaSessionKeeper()
     const runKey = this.resolveScopeRunKey(req, grant)
@@ -585,7 +599,8 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
         ? 'soft200'
         : null
     if (trigger === null) {
-      if (s.response.status >= 200 && s.response.status < 300) keeper.noteSuccess(personaKey, template)
+      if (s.response.status >= 200 && s.response.status < 300)
+        keeper.noteSuccess(personaKey, template)
       return null
     }
     const decision = keeper.gate(personaKey, template, trigger)

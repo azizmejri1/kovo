@@ -619,7 +619,10 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
   const compactor = createContextCompactor({
     triggerTokens: budget.compactTriggerTokens,
     targetTokens: budget.compactTargetTokens,
-    ...workerCompactorSeams((k, d) => host.onEvent(k, { workerId, ...d }), 'swarm.code_auditor.compactor'),
+    ...workerCompactorSeams(
+      (k, d) => host.onEvent(k, { workerId, ...d }),
+      'swarm.code_auditor.compactor',
+    ),
   })
   const toolNames = opts.toolNames ?? CODE_AUDITOR_TOOL_NAMES
   const idleNudge = idleTurnNudge(toolNames)
