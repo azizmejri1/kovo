@@ -325,6 +325,16 @@ const clipRequestShape = (value: string): string =>
     ? `${value.slice(0, SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS)}…[truncated]`
     : value
 
+/** `bp/*` Exploit Blueprint work unit, stamped on the high-impact `blueprint` track (never the `rest` fallback). */
+export const blueprintWorkUnit = (b: SwarmExploitBlueprint, module: string): SwarmWorkUnit => ({
+  origin: b.origin,
+  module,
+  claimKey: swarmClaimKey(b.origin, module),
+  brief: blueprintBrief(b),
+  routeModule: routeModuleOf(b.endpoint),
+  track: 'blueprint',
+})
+
 /** Host-authored hunter brief of a `bp/*` Exploit Blueprint unit (proof path chosen by the blueprint's oracle class). */
 export function blueprintBrief(b: SwarmExploitBlueprint): string {
   const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
@@ -441,17 +451,17 @@ export function swarmModuleIsDead(
 export type SwarmUnitTrack = ImpactTrack
 
 /**
- * Fair-share weights `high_impact_sink : blueprint : autorize : policy-lead : proto : rest` = 15:9:3:2:2:1: the two
- * high-impact tracks hold 24/32 = `SWARM_HIGH_IMPACT_MIN_SHARE` of the slots (declaration order breaks ties).
- * `interleaveImpactFirst` additionally enforces that share on every prefix.
+ * Fair-share weights `high_impact_sink : blueprint : autorize : policy-lead : proto : rest` = 5:4:4:3:2:2: the two
+ * high-impact tracks hold 9/20 = `SWARM_HIGH_IMPACT_MIN_SHARE` of the slots, the CRUD sweep tracks 11/20 (declaration
+ * order breaks ties). `interleaveImpactFirst` additionally enforces that share on every prefix.
  */
 export const SWARM_TRACK_WEIGHTS: Readonly<Record<SwarmUnitTrack, number>> = Object.freeze({
-  high_impact_sink: 15,
-  blueprint: 9,
-  autorize: 3,
-  'policy-lead': 2,
+  high_impact_sink: 5,
+  blueprint: 4,
+  autorize: 4,
+  'policy-lead': 3,
   proto: 2,
-  rest: 1,
+  rest: 2,
 })
 
 /** Track of a planned route-module unit from its structural tier. */
@@ -545,7 +555,8 @@ export interface Pass2FrontierResult {
 /**
  * `$0`-LLM Pass-2 frontier refresh: newly observed live (non-404, status-bearing) operation modules no unit covers mint
  * targeted `rest` / `proto` units, and worked-but-unconfirmed lead units whose seed mark the board has since outgrown
- * (new entity recipes / attested tenants) re-mint once on their original track. Pure; the caller dedupes by claim key.
+ * (new entity recipes / attested tenants) re-mint once on their original track as `pass: 2` units (the lane scheduler
+ * never admits one while a Pass-1 unit is queued). Pure; the caller dedupes by claim key.
  */
 export function mintPass2FrontierUnits(input: Pass2FrontierInput): Pass2FrontierResult {
   const inScope = new Set(input.origins)
@@ -582,6 +593,7 @@ export function mintPass2FrontierUnits(input: Pass2FrontierInput): Pass2Frontier
   )
   const retries = retried.map(r => ({
     ...r.unit,
+    pass: 2 as const,
     brief:
       `Pass-2 retry: the board gained ${input.seedMark - r.seedMark} entity recipe(s) / attested tenant(s) since this ` +
       `unit's first unconfirmed attempt; reuse them to seed the missing evidence.\n${r.unit.brief ?? ''}`.trim(),

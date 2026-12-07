@@ -177,7 +177,7 @@ describe('CRUD sweep turn cap', () => {
   it('resolves 12 turns on a standard 15m run and scales smoothly with discovered surface up to the finite max', () => {
     assert.deepEqual(
       { ...SWARM_CRUD_UNIT_TURN_BUDGET },
-      { min: 8, defaultTurns: 12, max: 36, runTurnFraction: 0.04 },
+      { min: 8, defaultTurns: 12, max: 20, runTurnFraction: 0.04 },
     )
     assert.ok(Object.isFrozen(SWARM_CRUD_UNIT_TURN_BUDGET))
     const standard = { runMaxTurns: STANDARD_RUN_TURNS, discoveredOps: 120 }
@@ -191,15 +191,19 @@ describe('CRUD sweep turn cap', () => {
     const caps = [720, 1080, 1440, 2160].map(
       discoveredOps => resolveSwarmCrudUnitTurnCap({ ...standard, discoveredOps }).cap,
     )
-    assert.deepEqual(caps, [12, 18, 24, 36], 'linear past the hunter-pool saturation surface')
+    assert.deepEqual(
+      caps,
+      [12, 18, 20, 20],
+      'linear past the saturation surface, clamped at the finite max',
+    )
     const huge = resolveSwarmCrudUnitTurnCap({ runMaxTurns: 6000, discoveredOps: 100_000 })
-    assert.deepEqual(huge, { cap: 36, scaled: 1667, clampedBy: 'max' }, 'finite runaway ceiling')
+    assert.deepEqual(huge, { cap: 20, scaled: 1667, clampedBy: 'max' }, 'finite runaway ceiling')
   })
 
   it('never lets one CRUD unit take more than 4% of a small run budget (floored at min)', () => {
     const big = { discoveredOps: 2160 }
-    assert.deepEqual(resolveSwarmCrudUnitTurnCap({ ...big, runMaxTurns: 500 }), {
-      cap: 20,
+    assert.deepEqual(resolveSwarmCrudUnitTurnCap({ ...big, runMaxTurns: 400 }), {
+      cap: 16,
       scaled: 36,
       clampedBy: 'run_fraction',
     })
@@ -229,8 +233,8 @@ describe('CRUD sweep turn cap', () => {
     })
     const rest = unit('m', 'rest')
     const scaled = crudScaledLease(lease(rest), rest, large)
-    assert.equal(scaled.baseTurns, 24, 'larger surface => larger CRUD lease base')
-    assert.equal(scaled.maxTurns, 24 + SWARM_WORK_CLASS_LEASES.progressRenewalTurns)
+    assert.equal(scaled.baseTurns, 20, 'larger surface => larger CRUD lease base (finite max)')
+    assert.equal(scaled.maxTurns, 20 + SWARM_WORK_CLASS_LEASES.progressRenewalTurns)
     for (const u of [
       unit('hyp/x/y', 'high_impact_sink'),
       unit('hyp/x/y', 'blueprint'),

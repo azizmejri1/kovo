@@ -17,6 +17,7 @@ import {
   mapAutorizePool,
   resolveAutorizePoolConcurrency,
 } from '../src/server/engine/autorize-replay.ts'
+import { SWARM_HIGH_IMPACT_MIN_SHARE } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import type { CodeAuditorTurnDriver } from '../src/server/engine/code-auditor-worker.ts'
 import { attachCodeAuditorRuntime } from '../src/server/engine/code-auditor-cam.ts'
@@ -300,12 +301,12 @@ describe('weighted fair-share track scheduling', () => {
     })
     const highImpact = (u: { track?: string }) =>
       u.track === 'high_impact_sink' || u.track === 'blueprint'
-    assert.ok(units.slice(0, 3).every(highImpact), 'Tier-0 hyp/* units lead (no CRUD preemption)')
-    assert.equal(units[3]?.module, 'home', 'the origin-coverage wave heads the CRUD share')
+    assert.ok(highImpact(units[0]!), 'a Tier-0 hyp/* unit leads the planned queue')
+    assert.equal(units[1]?.module, 'home', 'the origin-coverage wave heads the CRUD share')
     assert.equal(
-      units.slice(0, 5).filter(highImpact).length,
+      units.slice(0, 7).filter(highImpact).length,
       4,
-      'every hyp/* unit runs in the first wave',
+      'every hyp/* unit runs in the first wave (alternating with the 55% CRUD share)',
     )
     assert.ok(
       units.slice(0, 15).some(u => u.track === 'proto'),
@@ -324,10 +325,10 @@ describe('weighted fair-share track scheduling', () => {
       blueprint: ['b1', 'b2'],
       rest: ['r1'],
     })
-    assert.deepEqual(order, ['b1', 'a1', 'b2', 'p1', 'x1', 'x2', 'r1', 'a2', 'a3', 'a4'])
+    assert.deepEqual(order, ['b1', 'a1', 'p1', 'x1', 'r1', 'b2', 'a2', 'a3', 'a4', 'x2'])
   })
 
-  it('high-impact tracks hold >= 75% of the steady-state weighted share', () => {
+  it('high-impact tracks hold >= SWARM_HIGH_IMPACT_MIN_SHARE of the steady-state weighted share', () => {
     const order = interleaveFairShare({
       high_impact_sink: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8'],
       blueprint: ['b1', 'b2', 'b3', 'b4', 'b5'],
@@ -337,7 +338,8 @@ describe('weighted fair-share track scheduling', () => {
       rest: ['r1'],
     })
     const high = order.slice(0, 16).filter(m => m.startsWith('h') || m.startsWith('b')).length
-    assert.ok(high / 16 >= 0.75, `high-impact share ${high}/16`)
+    assert.ok(high / 16 >= SWARM_HIGH_IMPACT_MIN_SHARE, `high-impact share ${high}/16`)
+    assert.ok(16 - high >= 4, `CRUD sweep tracks keep their share (${16 - high}/16)`)
   })
 })
 

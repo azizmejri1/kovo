@@ -113,12 +113,17 @@ export const blueprintWatermarks = (poolCap: number): { high: number; low: numbe
 export const missionUsdCap = (runBudgetUsd: number): number =>
   resolveCodeAuditorUsdCeiling(runBudgetUsd).ceilingUsd
 
-/** Mission workers the governor share allows (never more than 30% of the live limit; 2..8 when absent). */
+/**
+ * Mission workers the governor share allows: `missionGovernorShare` (30%) of the live limit clamped to
+ * `minWorkers..maxWorkers` (2..8), so a small positive limit never collapses CAM to one serial mission; `1` only for a
+ * non-positive (stalled) limit, `minWorkers` when no governor is wired.
+ */
 export function missionWorkerCap(governorLimit: number | undefined): number {
   const b = CODE_AUDITOR_SCHEDULER_BOUNDS
   if (governorLimit === undefined) return b.minWorkers
-  const share = Math.floor(Math.max(0, governorLimit) * b.missionGovernorShare)
-  return Math.max(1, Math.min(b.maxWorkers, share))
+  if (!(governorLimit > 0)) return 1
+  const share = Math.floor(governorLimit * b.missionGovernorShare)
+  return Math.max(b.minWorkers, Math.min(b.maxWorkers, share))
 }
 
 export function missionCoverageMet(o: MissionCoverageOutcome): boolean {

@@ -415,7 +415,7 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     actions: [{ tool: 'complete', callId: `k_${req.workerId}_${req.turn}`, reason: 'done' }],
   })
 
-  it('a free hunter slot claims a queued Code Auditor blueprint before a queued sibling sweep', async () => {
+  it('a freed hunter slot serves the queued sibling sweep (pinned sweep-lane head) and then the blueprint', async () => {
     const bb = new SwarmBlackboard()
     const log = launchLog(bb)
     let release!: () => void
@@ -462,8 +462,9 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     await withTimeout(done, 3_000, 'blueprint preemption')
     const bpModule = queued.enqueued ? queued.unit.module : ''
     assert.match(bpModule, /^bp\/\d+\/missing_authentication$/)
-    assert.equal(log.launched[1], bpModule, 'the blueprint claims the freed slot first')
-    assert.equal(log.launched[2], 'sibling_sweep', 'the sibling sweep runs after the blueprint')
+    // sweep (0.3) out-credits bp (0.25) on the first contested pick; the pending spawn heads the sweep lane.
+    assert.equal(log.launched[1], 'sibling_sweep', 'the sibling sweep claims the freed slot first')
+    assert.equal(log.launched[2], bpModule, 'the blueprint takes the next slot (never starved)')
   })
 
   it('once wound down, blueprints and Tier-0 hyp/* units run and low-tier planned units never launch', async () => {
@@ -491,7 +492,7 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
       routes,
       staticSurface: {
         routeIr: [],
-        // Impact-first: the first hyp/* holds the first planned slot; the second is the Tier-0 unit admitted post-wind-down.
+        // Both Tier-0 hyp/* units are admitted post-wind-down (the sweep lane's larger share takes the first slot).
         sinkHypotheses: [
           hypothesis,
           { ...hypothesis, id: 'sink_orm_items', operationKey: 'http:POST /api/items' },
@@ -537,16 +538,24 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     assert.equal(result.windDown?.trigger, 'wall_clock')
     const [first, ...afterWindDown] = log.launched
     assert.ok(
-      first?.startsWith('hyp/'),
-      'impact-first: a Tier-0 hyp/* unit ran first (no CRUD preemption)',
+      first !== undefined && !/^(hyp|bp|autorize)\//.test(first),
+      `pre-wind-down: the sweep lane (largest share) ran first: ${first}`,
     )
     assert.equal(
       afterWindDown.length,
-      2,
+      3,
       `only Tier-0 / blueprint work launched: ${afterWindDown.join(', ')}`,
     )
-    assert.match(afterWindDown[0]!, /^bp\/\d+\/missing_authentication$/)
-    assert.match(afterWindDown[1]!, /^hyp\//)
+    assert.equal(
+      afterWindDown.filter(m => m.startsWith('hyp/')).length,
+      2,
+      'both Tier-0 hyp/* units ran',
+    )
+    assert.equal(
+      afterWindDown.filter(m => /^bp\/\d+\/missing_authentication$/.test(m)).length,
+      1,
+      'the blueprint ran',
+    )
     const skipped = events.filter(([k]) => k === 'swarm.wind_down.planned_units_skipped')
     assert.equal(
       skipped.length,
