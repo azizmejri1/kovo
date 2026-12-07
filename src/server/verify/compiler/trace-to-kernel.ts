@@ -37,6 +37,7 @@ import {
   type LiveTenancyOracleId,
   type LiveTenancyVerificationOutcome,
 } from '../inline/live-tenancy-verifier.ts'
+import { PRIVILEGED_CONTROL_REJECTED_HINT } from './trace-witness-priv-control.ts'
 import type {
   WitnessReplayFailure,
   WitnessReplayResult,
@@ -217,6 +218,7 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
   missing_secondary_fk_field:
     'Mode 3 found no valid secondary FK body field on the probe: send the victim FK id under a relation-named field, ' +
     'or retry with oracle: "tenancy_canary" when the operation targets the victim object directly.',
+  privileged_control_rejected: PRIVILEGED_CONTROL_REJECTED_HINT,
 })
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
