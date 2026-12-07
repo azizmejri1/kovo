@@ -9,7 +9,6 @@
       "src/server/composite-receipt.ts",
       "src/server/kernel/invariants/victim-setup-idor.ts",
       "src/server/protocol/operation-ir.ts",
-      "src/server/protocol/operation-key.ts",
       "src/server/protocol/codecs/jsonrpc-ws.ts"
     ],
     "classes": [
