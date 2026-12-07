@@ -12,8 +12,8 @@
  *   6. `deleteOneGroup` (already-consumed id) settles as `preflight_privileged_control_rejected` / `glue` / `needs_follow_up`;
  *   7. `assignRoleToMember` (already assigned) fails closed as `privileged_control_rejected` in 1 send;
  *   8. repeatable `editProviderConfig` preserves leaky confirmation and clean twin rejection;
- *   9. rejection details name the replaying persona + decoded outcome, and a camelCase unique-name conflict reports
- *      the closed-grammar identifier slot (no marker-compatible salt).
+ *   9. rejection details name the replaying persona + decoded outcome, and a camelCase unique-name conflict whose
+ *      error names the key salts the identifier hyphen-free (`fooBarK<nonce>`) and confirms (clean twin 0 FP).
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -812,7 +812,7 @@ test('rejection detail names a denied lower-ranked privileged persona (unranked 
   assert.match(String(run.out.reason), /rejected as org_a_member \(HTTP 200, denied/)
 })
 
-test('camelCase unique-name conflict reports the closed-grammar identifier slot (no marker-compatible salt)', async t => {
+test('camelCase unique-name conflict naming its key salts hyphen-free and confirms; clean twin 0 FP', async t => {
   const steps = [
     gqlStep('org_a_admin', CREATE_ITEM_Q, () => ({
       input: { name: 'customField', note: 'Quarterly planning notes for review' },
@@ -828,8 +828,12 @@ test('camelCase unique-name conflict reports the closed-grammar identifier slot 
     steps,
     'createItem',
   )
-  assert.equal(run.out.verified, false, JSON.stringify(run.out))
-  assert.equal(run.out.failureCode, 'privileged_control_rejected')
-  assert.match(String(run.out.reason), /unique closed-grammar identifier slot/)
-  assert.equal(run.privSends, 1, 'no salted retry is attempted')
+  assert.equal(run.out.verified, true, JSON.stringify(run.out))
+  const twin = await runWsVerify(
+    t,
+    { enforce: true, opMatch: 'createItem(', uniqueSlug: false },
+    steps,
+    'createItem',
+  )
+  assert.equal(twin.out.verified, false, JSON.stringify(twin.out))
 })

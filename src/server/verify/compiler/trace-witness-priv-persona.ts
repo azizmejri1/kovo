@@ -11,11 +11,13 @@
  * terminal persona. Unknown ranks keep the previous selection unchanged. When no candidate qualifies and a known-rank
  * witness does not outrank the terminal, planning fails closed BEFORE any network call with an actionable detail.
  * With no cited witness and no same-tenant run persona, an uncited higher-rank witness is back-resolved
- * (`trace-witness-priv-backresolve.ts`).
+ * (`trace-witness-priv-backresolve.ts`). A candidate whose known tenant differs from the terminal's known tenant is
+ * never selected (`trace-witness-priv-tenant-guard.ts`): it falls through to the run persona / back-resolution.
  */
 import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import type { ReplayTraceInput, TraceStep } from './trace-witness-plan.ts'
 import { backresolvePrivilegedPersona } from './trace-witness-priv-backresolve.ts'
+import { isSameTenantPrivilegedCandidate } from './trace-witness-priv-tenant-guard.ts'
 
 export const tenantOf = (input: ReplayTraceInput, persona: string): string =>
   input.personas.get(persona)?.tenantRef?.trim().toLowerCase() ?? ''
@@ -60,11 +62,13 @@ export function selectPrivilegedPersona(
   witnesses: readonly TraceStep[],
   uncitedSameOp: () => readonly TraceStep[] = () => [],
 ): PrivilegedPersonaPick {
-  const witness = witnesses.at(-1)?.persona ?? null
+  // A provably cross-tenant owner can never run the terminal's tenant-scoped operation: it is never the RBAC control
+  // (a cross-tenant cited witness counts as uncited, so setup-free planning back-resolves a same-tenant witness).
+  const sameTenantOrNull = (p: string | null | undefined): string | null =>
+    p && isSameTenantPrivilegedCandidate(input, p, terminal.persona) ? p : null
+  const witness = sameTenantOrNull(witnesses.at(-1)?.persona)
   const fallback =
-    input.privilegedPersona && input.privilegedPersona !== terminal.persona
-      ? input.privilegedPersona
-      : null
+    input.privilegedPersona !== terminal.persona ? sameTenantOrNull(input.privilegedPersona) : null
   // Explicit non-RBAC oracles (cross-tenant canary / secondary FK, flow, identity) never read `privileged_control`;
   // replaying an unrelated persona against the seeded victim object would only fail closed spuriously.
   if (!rankGuarded(input.oracle)) return { persona: null, inverted: null, setupFree: () => null }

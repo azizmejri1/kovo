@@ -55,6 +55,12 @@ import {
 import { hasToken, isIdentifierLiteral } from './trace-witness-seed-slots.ts'
 import { slotPropertyKey } from './trace-witness-slot-key.ts'
 import { isRecordNotFoundOutcome } from './trace-witness-outcome-classify.ts'
+import {
+  isCamelCaseIdentifier,
+  isPrivControlCollision412,
+  saltCamelCaseIdentifier,
+  selectCitedCamelSlots,
+} from './trace-witness-priv-tenant-guard.ts'
 import { templateOf } from './trace-witness-tenant-headers.ts'
 import {
   isRetryableSetupConflict,
@@ -278,6 +284,7 @@ function isPrivControlCollision(
   fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>,
 ): boolean {
   if (fact.status !== null && COLLISION_STATUSES.has(fact.status)) return true
+  if (isPrivControlCollision412(fact)) return true
   return isRetryableSetupConflict(step, fact) || isRecordNotFoundOutcome(step, fact)
 }
 
@@ -287,7 +294,9 @@ function isSameTenantPair(ctx: RoundCtx, a: string, b: string): boolean {
   return ta !== '' && ta === tb
 }
 
-function applyTokenSalt(raw: string, token: string): string {
+/** `camelTail`: separator-free tail of a camelCase identifier (`<nonce>` on the control, the canary on the probe). */
+function applyTokenSalt(raw: string, token: string, camelTail: string): string {
+  if (isCamelCaseIdentifier(raw)) return saltCamelCaseIdentifier(raw, camelTail, SALT_PREFIX_CHARS)
   const email = EMAIL_RE.exec(raw)
   if (email) return `${email[1]!.slice(0, SALT_PREFIX_CHARS)}_${token}@${email[2]!}`
   if (SNAKE_RE.test(raw)) return `${raw.slice(0, SALT_PREFIX_CHARS)}_${token}`
@@ -407,36 +416,32 @@ export function planPrivControlSalt(input: PlanPrivControlSaltInput): PrivContro
     const badValue =
       HTTP_URL_RE.test(raw) ||
       (canary ? raw.includes(canary) : false) ||
-      !SWAP_SCALAR_RE.test(applyTokenSalt(raw, ctrlTok))
+      !SWAP_SCALAR_RE.test(applyTokenSalt(raw, ctrlTok, nonce))
     if (badInline || badValue) excludePaths.add(leaf.path)
   }
-  const pick = selectSiblingSaltSlots({
-    step,
-    excludePaths,
-    carried: conflict.carried,
-    log: conflict.log,
-    personaEmails: conflict.personaEmails,
-    errorBody: conflict.errorBody,
-    maxSlots: MAX_PRIV_CONTROL_SIBLING_SLOTS,
-  })
+  const slotArgs = { step, excludePaths, ...conflict }
+  const pick = selectSiblingSaltSlots({ ...slotArgs, maxSlots: MAX_PRIV_CONTROL_SIBLING_SLOTS })
+  // Error-cited camelCase identifiers rank first (the closed-grammar filter above never yields them).
+  const ranked = [...new Set([...selectCitedCamelSlots(slotArgs), ...pick.slotPaths])]
+  const capped = pick.capped || ranked.length > MAX_PRIV_CONTROL_SIBLING_SLOTS
   const controlBindings: VariantBinding[] = []
   const probeBindings: VariantBinding[] = []
   let usedInlineArg = mutationInlineArg
-  for (const slotPath of pick.slotPaths) {
+  for (const slotPath of ranked.slice(0, MAX_PRIV_CONTROL_SIBLING_SLOTS)) {
     const leaf = leafByPath.get(slotPath)
     if (!leaf || typeof leaf.value !== 'string') continue
     if (!isRest && leaf.meta?.graphqlInlineArg === true) {
       if (usedInlineArg) continue
       usedInlineArg = true
     }
-    const ctrlVal = applyTokenSalt(leaf.value, ctrlTok)
+    const ctrlVal = applyTokenSalt(leaf.value, ctrlTok, nonce)
     if (canary && ctrlVal.includes(canary)) continue
     controlBindings.push({ slotPath, value: ctrlVal })
     if (!isRest && canary) {
-      probeBindings.push({ slotPath, value: applyTokenSalt(leaf.value, canary) })
+      probeBindings.push({ slotPath, value: applyTokenSalt(leaf.value, canary, canary) })
     }
   }
-  return { controlBindings, probeBindings, siblingSlotsCapped: pick.capped }
+  return { controlBindings, probeBindings, siblingSlotsCapped: capped }
 }
 
 /**
