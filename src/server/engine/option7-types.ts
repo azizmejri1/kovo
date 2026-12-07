@@ -238,8 +238,8 @@ export interface Option7EngineDeps {
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly wireCatalog?: WireTemplateCatalog | null
   readonly personaLedger?: PersonaObjectLedger | null
-  /** The run's Plane-1 captured wire (`RunGraph.capturedWireVault`): Turn-1 `trpcSuperjson` + REPL templates. */
-  readonly capturedWireVault?: Pick<CapturedWireVaultPort, 'listTemplates'> | null
+  /** The run's Plane-1 captured wire: Turn-1 `trpcSuperjson`, REPL templates, `http_send` / reproducer forks. */
+  readonly capturedWireVault?: Pick<CapturedWireVaultPort, 'listTemplates' | 'getById'> | null
   /** The pre-swarm `$0` stage result (`RunSession`); absent = no shared stage ran (unit harnesses). */
   readonly preSwarm?: Option7PreSwarmHandoff | null
   readonly credentialProvenance?: CredentialProvenanceStore | null

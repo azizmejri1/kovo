@@ -29,6 +29,8 @@ const SLOT_SEP_RE = /[./[\]]+/
 const INDEX_RE = /^\d+$/
 
 const isSelfIdKey = (k: string): boolean => baselineIdKeyKind(k) === 'self'
+/** Shared stem of bare own-id keys (never a real key: contains a NUL). */
+const SELF_ID_STEM = '\u0000self'
 const scalarId = (v: unknown): string | null =>
   typeof v === 'string' || typeof v === 'number' ? String(v).trim() || null : null
 
@@ -148,19 +150,24 @@ function staleEntityId(tpl: CompiledRequestTemplate, primaryId: string, a: Readb
     const seg = leaves.find(l => l.location === 'path' && l.meta?.pathSegmentIndex === idx)
     if (seg && free(String(seg.value))) return String(seg.value)
   }
+  // Bare own-id keys (`id`, `uuid`) canonicalize to one self stem on the same transport: a tRPC
+  // `?input={"json":{"id":11}}` read aligns with the terminal's `{"json":{"id":42}}`.
+  const sameTransport = tpl.decoded.transport === a.terminal.tpl.decoded.transport
+  const stemOf = (l: SlotNode): string => {
+    const key = slotPropertyKey(l.path)
+    return idStem(key) || (sameTransport && isSelfIdKey(key) ? SELF_ID_STEM : '')
+  }
   const stems = new Set(
     termLeaves
       .filter(l => l.location !== 'path' && String(l.value) === primaryId)
-      .map(l => idStem(slotPropertyKey(l.path)))
+      .map(stemOf)
       .filter(Boolean),
   )
   const refs = leaves.filter(
     l => l.location !== 'path' && baselineIdKeyKind(slotPropertyKey(l.path)) !== null,
   )
   const only = refs.length === 1 ? refs[0]! : null
-  return only && stems.has(idStem(slotPropertyKey(only.path))) && free(String(only.value))
-    ? String(only.value)
-    : null
+  return only && stems.has(stemOf(only)) && free(String(only.value)) ? String(only.value) : null
 }
 
 /**

@@ -110,6 +110,7 @@ import { SECURITY_GUARD_ENTRY_REGISTRY } from '../scripts/check-security-optiona
 import { expandOption7ToolNames, OPTION7_PI_TOOLS, option7ActiveTools } from '../src/server/engine/live-turn-driver.ts'
 import { armOnlyPrincipalIdsOf } from '../src/server/engine/prompt-views.ts'
 import { buildReplScript, RUN_SANDBOX_SCRIPT_PI_TOOL } from '../src/server/engine/sandbox-repl.ts'
+import { HTTP_SEND_TOOL } from '../src/server/engine/tools/registry.ts'
 import { EXPLORE_RPC_OPS } from '../src/server/verify/rpc/explore-rpc.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
@@ -1842,4 +1843,33 @@ test('Check 16: non-AuthZ script hints <-> staged-SDK ctx.prove.* <-> host diffe
   assert.equal(checkArmIdentityParity('http://127.0.0.1:9', control, probe).ok, true, 'example arms differ in one query slot')
   assert.equal(probe.persona, INJECTION_EXAMPLE_ARGS.persona)
   assert.ok(decodeURIComponent(String(probe.path)).includes('{{expr}}'), 'probe carries the host {{expr}} placeholder')
+})
+
+test('Check 17: C26 W1 — every ctx.prove.* RPC op forks { captureId }; http_send / reproducer fork captures', async () => {
+  const PROVE_RPC_OPS = ['prove.accessBoundary', 'prove.isolation', 'prove.persistedMutation', 'prove.mutation', 'prove.headerContract',
+    'prove.revocation', 'prove.conservation', 'prove.differential', 'prove.oob', 'prove.race', 'prove.injection', 'prove.signedUrlMint']
+  for (const m of UNIVERSAL_PROVE_SDK_METHODS) assert.ok(PROVE_RPC_OPS.includes(UNIVERSAL_PROVE_OPS[m]), `ctx.prove.${m} op is covered`)
+  const rpc = new VerifyRpcServer({
+    broker: new RequestBroker({ transportConfig: { http2: false } }),
+    grant: makeGrant('http://127.0.0.1:9'),
+    runId: 'run-capture-fork-contract',
+    assignmentId: 'capture-fork-contract',
+    targetOrigins: ['http://127.0.0.1:9'],
+  })
+  await rpc.start()
+  try {
+    // An unknown captureId fails loudly on EVERY op: no op silently ignores the captured template and sends a bare arm.
+    for (const op of PROVE_RPC_OPS) {
+      const out = await rpcCall(rpc, op, { captureId: 'cw-contract-unknown', persona: 'alice' })
+      assert.match(out.error ?? '', /Unknown captured template "cw-contract-unknown"/, `${op} resolves { captureId }`)
+    }
+  } finally {
+    await rpc.close()
+  }
+  const send = HTTP_SEND_TOOL.parameters.properties as Record<string, unknown>
+  for (const k of ['forkFrom', 'patch', 'swapEntityId']) assert.ok(k in send, `http_send schema declares ${k}`)
+  assert.ok(HTTP_SEND_TOOL.description.includes('forkFrom'), 'http_send description teaches forkFrom')
+  const step = JSON.stringify((VERIFY_FINDING_PI_TOOL.parameters.properties as Record<string, unknown>).reproducer)
+  for (const k of ['captureId', 'patch', 'swapEntityId']) assert.ok(step.includes(`"${k}"`), `reproducer step schema declares ${k}`)
+  assert.ok(VERIFY_FINDING_PI_TOOL.description.includes('arm spec also accepts {captureId'), 'verify_finding teaches prove captureId arms')
 })

@@ -23,6 +23,7 @@ import {
 import type { ReplayTraceInput, TraceStep } from './trace-witness-plan.ts'
 import {
   headerContentType,
+  isOkReadbackStep,
   isOkStatus,
   isPatchableLeaf,
   isStructuredOkRead,
@@ -119,6 +120,8 @@ function sameFamilyRead(terminal: TraceStep, s: TraceStep): boolean {
   if (t.transport === 'graphql')
     return isGqlQueryOnPath(terminal, s) && gqlNameScore(terminal, s) > 0
   if (t.transport === 'next-action') {
+    // A read-shaped Next-Action Flight read (no free-text slot, semantically ok Flight payload) reads the entity too.
+    if (r.transport === 'next-action') return isOkReadbackStep(s)
     if (r.transport !== 'rest' || !r.isReadOperation || !isStructuredOkRead(s)) return false
     if (r.key.pathTemplate === t.key.pathTemplate || r.key.pathTemplate.startsWith('/api/'))
       return true
@@ -258,9 +261,11 @@ export function pickCapturedReadback(
       ...{ rawResponseBody: f.rawResponseBody, exchangeId: f.captureId, seq: -1, actor: persona },
     })
     const tpl = templateOf(fact, allow)
-    if (tpl.decoded.transport !== terminal.tpl.decoded.transport || !tpl.decoded.isReadOperation)
-      continue
-    pool.push({ fact, persona, tpl })
+    const step = { fact, persona, tpl }
+    // Read operations, plus read-shaped Next-Action Flight frames (no free-text slot, ok Flight payload).
+    const readShaped = tpl.decoded.isReadOperation || isOkReadbackStep(step)
+    if (tpl.decoded.transport !== terminal.tpl.decoded.transport || !readShaped) continue
+    pool.push(step)
   }
   if (pool.length > WITNESS_CAPTURED_READBACK_MAX_CANDIDATES)
     input.emitTelemetryCounter?.({

@@ -8,8 +8,17 @@ import { OPTION7_REJECT_PREVIEW_CHARS } from '../run-safety-budgets.ts'
 import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import { assertPersonaOriginScope } from './broker-policy.ts'
 import { normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
+import {
+  capturedForkSources,
+  FORK_HINT,
+  resolveReproducerCaptureSteps,
+} from './captured-fork-source.ts'
 import { buildDuplicateKeyJsonBody } from './duplicate-key-json.ts'
-import type { CrownJewelAsset, SecurityInvariantKind } from './engine-types.ts'
+import type {
+  BrokerExchangeRecord,
+  CrownJewelAsset,
+  SecurityInvariantKind,
+} from './engine-types.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
   coerceStringRecord,
@@ -318,8 +327,14 @@ export async function executeVerifyFindingAction(
   asset: CrownJewelAsset,
   action: Extract<InvestigatorAction, { tool: 'verify_finding' }>,
 ): Promise<string> {
-  const { tool: _tool, callId: _callId, ...args } = action
-  const vfArgs = args as VerifyFindingArgs
+  const { tool: _tool, callId: _callId, reproducer, ...rest } = action
+  // Mode C `{ captureId }` steps fork to concrete requests BEFORE custody / kernel see the reproducer.
+  const steps = reproducer
+    ? resolveReproducerCaptureSteps(reproducer, capturedForkSources(ctx))
+    : null
+  if (steps && !steps.ok)
+    return toolErrorSummary('verify_finding', steps.errorCode, steps.message, FORK_HINT)
+  const vfArgs: VerifyFindingArgs = { ...rest, ...(steps ? { reproducer: steps.steps } : {}) }
   const verdict = ctx.deps.verifyFinding
     ? await ctx.deps.verifyFinding(vfArgs)
     : await executeVerifyFinding(vfArgs, {
@@ -582,6 +597,15 @@ const pageText = (
   }
 }
 
+/** A durably recorded exchange whose body the in-memory inspect ring no longer holds (already redacted). */
+export type SpilledInspectExchange = Pick<BrokerExchangeRecord, 'method' | 'path' | 'origin'> & {
+  readonly status: number | null
+  readonly principalId: string
+  readonly responseHeaders: Record<string, string>
+  readonly body: string
+}
+
+/** `inspect_exchange`: the body ring, else (evicted / REPL / reproducer ids) the run's durable exchange record. */
 export function executeInspectExchange(
   ctx: Option7ToolContext,
   action: Readonly<Record<string, unknown>>,
@@ -590,12 +614,15 @@ export function executeInspectExchange(
     headers: Readonly<Record<string, string>> | undefined,
     origin: string,
   ) => unknown,
+  spill: (exchangeId: string) => SpilledInspectExchange | undefined = () => undefined,
 ): string {
   const raw = typeof action.exchangeId === 'string' ? action.exchangeId.trim() : ''
   const ex = raw
     ? ctx.exchanges.find(e => e.exchangeId === raw || e.hostExchangeId === raw)
     : undefined
-  if (!ex) {
+  const ringBody = ex ? INSPECT_BODIES.get(ctx.exchanges)?.get(ex.exchangeId) : undefined
+  const spilled = raw && ringBody === undefined ? spill(ex?.hostExchangeId ?? raw) : undefined
+  if (!ex && !spilled) {
     return toolErrorSummary(
       'inspect_exchange',
       'UNKNOWN_EXCHANGE_ID',
@@ -606,34 +633,37 @@ export function executeInspectExchange(
         .join(', ')}).`,
     )
   }
-  const body = INSPECT_BODIES.get(ctx.exchanges)?.get(ex.exchangeId)
+  const body = ringBody ?? spilled?.body
+  const exchangeId = ex?.exchangeId ?? raw
   if (body === undefined) {
     return toolErrorSummary(
       'inspect_exchange',
       'BODY_NOT_CAPTURED',
-      `inspect_exchange: no response body captured for ${ex.exchangeId}`,
+      `inspect_exchange: no response body captured for ${exchangeId}`,
       'Re-send via http_send to capture and inspect the response body.',
-      { exchangeId: ex.exchangeId },
+      { exchangeId },
     )
   }
+  const view = ex ? { ...ex, principalId: ex.personaId ?? 'anon' } : spilled!
   const meta = {
     ok: true,
     tool: 'inspect_exchange',
-    exchangeId: ex.exchangeId,
-    method: ex.method,
-    path: ex.path,
-    status: ex.status,
-    principalId: ex.personaId ?? 'anon',
+    exchangeId,
+    method: view.method,
+    path: view.path,
+    status: view.status,
+    principalId: view.principalId,
     wireSent: false,
+    ...(spilled ? { source: 'run_exchange_record' } : {}),
   }
   const jsonPath = typeof action.jsonPath === 'string' ? action.jsonPath.trim() : ''
   if (jsonPath.length === 0) return outcomeSummary({ ...meta, ...pageText(body, action) })
-  const json = parseJson(body, ex.responseHeaders, ex.origin)
+  const json = parseJson(body, view.responseHeaders, view.origin)
   if (json === undefined)
     return toolErrorSummary(
       'inspect_exchange',
       'BODY_NOT_JSON',
-      `${ex.exchangeId} body is not JSON`,
+      `${exchangeId} body is not JSON`,
       'Omit jsonPath and page with offset/limit.',
     )
   const hit = evalJsonPath(json, jsonPath)

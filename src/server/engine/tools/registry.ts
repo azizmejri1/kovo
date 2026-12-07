@@ -13,6 +13,7 @@
 import type { Tool } from '@earendil-works/pi-ai'
 import { arr, bool, map, num, obj, opt, str, unknown, type Static } from '@earendil-works/pi-schema'
 import type { NonProbeArm } from '../option7-coordinator.ts'
+import { FORK_FROM_SCHEMA, SWAP_ENTITY_ID_SCHEMA } from '../captured-fork-source.ts'
 import { RUN_SANDBOX_SCRIPT_PI_TOOL } from '../sandbox-repl.ts'
 import { VERIFY_FINDING_PI_TOOL } from './verify-finding.ts'
 
@@ -23,18 +24,23 @@ export const HTTP_SEND_TOOL = {
   description:
     'Send one scoped HTTP probe as an approved principal or minted capability. Supports opaque cap:cap<N> handle substitution in path/query/headers/body and duplicateKeyEntries for JSON duplicate-key serialization. NEVER pass Cookie or Authorization in headers — the broker ' +
     'enforces header ownership; authenticate via principalId (persona, e.g. user-a / user-b / anon). A persona is valid ONLY on its listed origins; use principalId="anon" elsewhere. arm: "setup" | "control" marks a non-probe victim-setup / privileged-control request — ' +
-    'REQUIRED for [SETUP_CONTROL_ONLY] personas (never a verify terminal); omit it on attacker probes.',
+    'REQUIRED for [SETUP_CONTROL_ONLY] personas (never a verify terminal); omit it on attacker probes. ' +
+    'forkFrom: {captureId} (ctx.captured()) | {hostExchangeId} re-sends that captured request as principalId (method/path/' +
+    'headers/body default to it; credentials re-bound) with patch: {slot: value} and swapEntityId: {from?, to} edits.',
   parameters: obj({
     principalId: str(),
-    origin: str(),
-    method: str(),
-    path: str(),
+    origin: opt(str()),
+    method: opt(str()),
+    path: opt(str()),
     headers: opt(map(str())),
     query: opt(map(str())),
     body: opt(str()),
     duplicateKeyEntries: opt(arr(arr(unknown()))),
     capabilityId: opt(str()),
     arm: opt(str()),
+    forkFrom: opt(FORK_FROM_SCHEMA),
+    patch: opt(map(unknown())),
+    swapEntityId: opt(SWAP_ENTITY_ID_SCHEMA),
   }),
 } satisfies Tool
 

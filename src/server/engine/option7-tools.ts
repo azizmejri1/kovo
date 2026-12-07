@@ -65,6 +65,8 @@ import {
   type GridCapabilityTransport,
 } from './option7-helpers.ts'
 import { isAnonPrincipal } from './option7-reject-feedback.ts'
+import { buildPersonaSecretNeedles } from '../boundary/custody/vault.ts'
+import { capturedForkSources, resolveCapturedFork, swapEntityIdOf } from './captured-fork-source.ts'
 import {
   buildDiscoveredCapabilities,
   checkAllowedOrigin,
@@ -74,6 +76,7 @@ import {
   executeVerifyFindingAction,
   storeInspectBody,
   toolErrorSummary,
+  type SpilledInspectExchange,
   withCapabilityHeaders,
   type DiscoveredCapabilityKind,
   type DiscoveredCapabilityPassIn,
@@ -313,6 +316,44 @@ function redactResponseBody(response: EngineHttpResponse, ctx: Option7ToolContex
   return redact(sealed, namedSecrets)
 }
 
+/** Durable `inspect_exchange` source past the body ring: the session fact log record, redacted like a live body. */
+function spilledInspectBody(ctx: Option7ToolContext, exchangeId: string): SpilledInspectExchange | undefined {
+  const fact = ctx.factLog.getExchange(exchangeId)
+  if (!fact || fact.rawResponseBody === null) return undefined
+  const response = {
+    ...{ status: fact.status ?? 0, exchangeId },
+    ...{ headers: fact.responseHeaders, bodyText: fact.rawResponseBody },
+  }
+  const personaNeedles = ctx.deps.personas ? buildPersonaSecretNeedles(ctx.deps.personas) : []
+  return {
+    ...{ origin: fact.origin, method: fact.method, path: fact.pathAndQuery, status: fact.status },
+    principalId: fact.actor ?? 'anon',
+    responseHeaders: { ...fact.responseHeaders },
+    body: redact(redactResponseBody(response, ctx), personaNeedles),
+  }
+}
+
+const FORK_FROM_HINT = 'Fork a ctx.captured() captureId or a recorded hostExchangeId.'
+/** `http_send({ forkFrom, patch?, swapEntityId? })`: the action with method / path / headers / body forked from a capture. */
+function forkedHttpSend(ctx: Option7ToolContext, action: HttpSendAction): HttpSendAction | string {
+  const ref = action.forkFrom
+  if (!ref) return action
+  const id = (ref.captureId ?? ref.hostExchangeId ?? '').trim()
+  const swap = swapEntityIdOf(action.swapEntityId)
+  const res = resolveCapturedFork(capturedForkSources(ctx), id, {
+    ...(action.patch ? { patch: action.patch } : {}),
+    ...(swap ? { swapEntityId: swap } : {}),
+    ...(action.method ? { method: action.method } : {}),
+    ...(action.path ? { pathOverride: action.path } : {}),
+    ...(action.body !== undefined ? { body: action.body } : {}),
+    ...(action.headers ? { headers: action.headers } : {}),
+  })
+  if (!res.ok)
+    return toolErrorSummary('http_send', res.errorCode, res.message, FORK_FROM_HINT)
+  const { origin, method, path, headers, body } = res.request
+  return { ...action, origin: action.origin ?? origin, method, path, headers, ...(body !== undefined ? { body } : {}) }
+}
+
 export function parseResponseJson(
   body: string,
   headers: Readonly<Record<string, string>> | undefined,
@@ -343,7 +384,7 @@ export async function executeInvestigatorAction(
       case 'http_send':
         return await executeHttpSend(ctx, asset, action)
       case 'inspect_exchange':
-        return executeInspectExchange(ctx, action, parseResponseJson)
+        return executeInspectExchange(ctx, action, parseResponseJson, id => spilledInspectBody(ctx, id))
       case 'run_sandbox_script':
         return await executeRunSandboxScript(ctx, action)
       case 'verify_finding':
@@ -418,11 +459,11 @@ export async function executeInvestigatorAction(
   }
 }
 
-async function executeHttpSend(
-  ctx: Option7ToolContext,
-  asset: CrownJewelAsset,
-  action: Extract<InvestigatorAction, { tool: 'http_send' }>,
-): Promise<string> {
+type HttpSendAction = Extract<InvestigatorAction, { tool: 'http_send' }>
+
+async function executeHttpSend(ctx: Option7ToolContext, asset: CrownJewelAsset, sent: HttpSendAction): Promise<string> {
+  const action = forkedHttpSend(ctx, sent)
+  if (typeof action === 'string') return action
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
   if (principalId.length === 0)
     return toolErrorSummary('http_send', 'MISSING_PRINCIPAL', 'http_send requires principalId', 'Specify an allowed principalId.')

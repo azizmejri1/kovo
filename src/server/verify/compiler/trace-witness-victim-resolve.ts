@@ -28,6 +28,7 @@ import {
 import {
   carriedValues,
   hasFreeTextBodySlot,
+  hasToken,
   isOkReadbackStep,
   isOkSetupWrite,
   isPatchableLeaf,
@@ -259,7 +260,21 @@ export function findVictimParentOwnershipRead(args: {
   return null
 }
 
-/** Back-resolve an uncited victim setup write: direct minted-id match -> same-path upsert -> parent-scoped child create. */
+/** Request text an entity id is matched against: path + query (the tRPC `batch` transport flag dropped) + body. */
+function entityRequestText(s: TraceStep): string {
+  const [path = '', query] = s.fact.pathAndQuery.split('?', 2)
+  const kept = (query ?? '').split('&').filter(e => e && e !== 'batch=1' && e !== 'batch=true')
+  return `${kept.length > 0 ? `${path}?${kept.join('&')}` : path}\n${s.fact.rawRequestBody ?? ''}`
+}
+
+/** Whole-token presence of `id` in `s`'s request: an integer PK `1` never matches `?batch=1`, `12` or `id_1x`. */
+export const requestCarriesId = (s: TraceStep, id: string): boolean =>
+  id.length > 0 && hasToken(entityRequestText(s), id)
+
+/**
+ * Back-resolve an uncited victim setup write: direct minted-id match -> same-path upsert -> parent-scoped child create.
+ * Free-text creates rank ahead of read-shaped (list / lookup) Flight Server Actions, whose responses echo existing ids.
+ */
 export function resolveVictimBackSetup(args: {
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly steps: readonly TraceStep[]
@@ -272,14 +287,14 @@ export function resolveVictimBackSetup(args: {
 }): TraceStep | null {
   const { personas, steps, terminal, earlierWrites, attackerOwned, tenantHeadersByTenant } = args
   const carried = carriedValues([terminal])
-  const earlier = earlierWrites
+  const latest = earlierWrites
     .filter(s => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s))
     .reverse()
+  const earlier = [...latest.filter(s => !isOkReadbackStep(s)), ...latest.filter(isOkReadbackStep)]
   const mintedOf = (s: TraceStep): string[] => {
-    const sent = `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
     const walk = extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders)
     if (walk.truncated) args.onTruncated?.('back_resolve_minted', s.fact.exchangeId)
-    return [...walk.leaves.values()].filter(v => !sent.includes(v))
+    return [...walk.leaves.values()].filter(v => !requestCarriesId(s, v))
   }
   const direct =
     earlier.find(s => mintedOf(s).some(v => carried.has(v))) ??

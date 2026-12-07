@@ -37,6 +37,7 @@ import {
 import {
   carriedRequestText,
   carriedValues,
+  isOkReadbackStep,
   isOkSetupWrite,
   pruneIdOnlyActionSetup,
   seedSlotsOf,
@@ -59,6 +60,7 @@ import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   gatherVictimReadbackEcho,
   finalizeSeededPlan,
+  requestCarriesId,
   resolveVictimBackSetup,
   type SeededPlanCtx,
   selectWitnessReadback,
@@ -237,9 +239,6 @@ export const isFailure = (v: unknown): v is WitnessReplayFailure =>
   typeof v === 'object' && v !== null && (v as { ok?: unknown }).ok === false
 
 const segments = (p: string): string[] => p.split(/[./[\]]+/).filter(Boolean)
-const requestText = (s: TraceStep): string =>
-  `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
-
 export interface JsonLeafWalk {
   readonly leaves: Map<string, string>
   readonly truncated: boolean
@@ -269,9 +268,8 @@ export function jsonPointer(raw: string): string {
 }
 
 function mintedValues(s: TraceStep): string[] {
-  const sent = requestText(s)
   const leaves = jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves
-  return [...leaves.values()].filter(v => !sent.includes(v))
+  return [...leaves.values()].filter(v => !requestCarriesId(s, v))
 }
 
 function uncitedSteps(
@@ -547,7 +545,10 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     )
   let victim = candidates.find(okWrite)?.persona
   let setup = candidates.filter(s => s.persona === victim && okWrite(s))
-  if (!victim) {
+  // A cited victim step that is only a read-shaped Flight action (`[victim_flight_read, attacker_probe]`) seeds no slot:
+  // still back-resolve the victim's earlier uncited create (the cited read stays a readback candidate).
+  const readOnlySetup = setup.length > 0 && setup.every(isOkReadbackStep)
+  if (!victim || readOnlySetup) {
     const found = resolveVictimBackSetup({
       personas: input.personas,
       steps,
@@ -558,7 +559,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       tenantHeadersByTenant,
       onTruncated,
     })
-    if (found) [victim, setup] = [found.persona, [found]]
+    if (found && (!victim || found.persona === victim)) [victim, setup] = [found.persona, [found]]
   }
   const setupErr = overLimit(setup)
   if (setupErr) return setupErr

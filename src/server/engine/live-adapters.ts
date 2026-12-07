@@ -444,7 +444,9 @@ export function buildV9LiveSeam(
       entityFactory: entityFactory.port, personaLedger, observedTenantHeaders: observedTenantHeaders(),
       allowedOrigins: [...approvedOrigins],
       // Plane-1 Phase-0 / pre-swarm working reads: witness readback templates when the session log offers none.
-      capturedReadTemplates: () => host.capturedWireVault.listReplayable().filter(f => !f.isMutation && f.status >= 200 && f.status < 300),
+      // Next-Action frames stay in: the witness admits read-shaped Flight actions (codec marks every action a mutation).
+      capturedReadTemplates: () => host.capturedWireVault.listReplayable()
+        .filter(f => (!f.isMutation || f.transport === 'next-action') && f.status >= 200 && f.status < 300),
       resolveScriptRun: id => scriptRunExchanges.get(id),
       ...(v9OracleHandlers.submitVerifyScript
         ? {

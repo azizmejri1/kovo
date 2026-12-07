@@ -238,7 +238,7 @@ export function armHasBody(arm: Record<string, unknown>): boolean {
 }
 
 /** Arm body with the same precedence as `ctx.http` (`body`, then `jsonBody`, `json`, `textBody`): never silently dropped. */
-function armBodyOf(arm: Record<string, unknown>): unknown {
+export function armBodyOf(arm: Record<string, unknown>): unknown {
   if (arm.body !== undefined) return arm.body
   if (arm.jsonBody !== undefined) return arm.jsonBody
   return arm.json !== undefined ? arm.json : arm.textBody

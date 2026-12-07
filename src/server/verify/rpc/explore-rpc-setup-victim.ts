@@ -2,10 +2,18 @@
  * C25 `ctx.setupVictim` for `ExploreRpcServer`: one REPL call seeds a benign victim entity (or harvests a victim-only
  * list baseline id) through the run `RunEntityFactory`. Setup sends ride the REPL broker as `arm: 'setup'` (recorded in
  * the script's exchange log, citable by `scriptRunId`), canaries are minted into the run's authoritative mint ledger.
+ * A mutating `captureId` forks THAT captured create frame (`forkCapturedRequest`: body, protocol / tenant headers and
+ * Flight framing intact; credentials / CSRF re-bound by the broker) into a factory wire recipe: the factory ranks the
+ * free-text canary leaves (`rankCanaryLeaves`), sends as the victim, extracts the minted id and binds it in the run's
+ * `RunCanaryRegistry`.
  * Pure structural logic: zero app-specific vocabulary; the factory owns recipe learning, slot reflection and FK rebinding.
  */
 import { asRecord } from '../../verify-claims.ts'
-import type { ExploreCapturedWireStore } from './explore-rpc-captured.ts'
+import {
+  buildCapturedReplay,
+  type ExploreCapturedFrame,
+  type ExploreCapturedWireStore,
+} from './explore-rpc-captured.ts'
 
 const nonEmpty = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
@@ -26,11 +34,24 @@ export interface ExploreSetupResponse {
 }
 type SetupFailure = { readonly ok: false; readonly reasonCode: string; readonly status?: number }
 
+/** Forked captured create (structural factory `WireRecipe`): verbatim wire body + replayed protocol headers. */
+export interface ExploreCapturedCreateRecipe {
+  readonly entityKind: string
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly source: 'observed_create'
+  readonly recipeKey: string
+  readonly wireBody?: string
+  readonly contentType?: string
+  readonly wireHeaders?: Readonly<Record<string, string>>
+}
+
 /** Structural port of the run `RunEntityFactory` behind `ctx.setupVictim` (the explore layer names no engine type). */
 export interface ExploreEntityFactoryPort {
   mintAndBind(
     persona: string,
-    kind: string,
+    kind: string | ExploreCapturedCreateRecipe,
     purpose: 'victim_seed',
     planId: string,
     opts: {
@@ -143,9 +164,7 @@ export async function setupVictimViaFactory(
   if (captureId && !frame) return { ok: false, reasonCode: 'unknown_capture', persona }
   const origin = (o: unknown): string =>
     (nonEmpty(o) || frame?.origin || host.targetOrigins[0] || '').toLowerCase()
-  const kind =
-    nonEmpty(args.kind) ||
-    (frame ? (frame.pathAndQuery.split(/[?#]/)[0] ?? '').replace(/^\/+/, '') : '')
+  const kind = nonEmpty(args.kind)
   const planId = `repl_setup:${(setupPlanSeq += 1)}`
   const listOp =
     asRecord(args.listOp) ?? (frame && frame.method.toUpperCase() === 'GET' ? {} : null)
@@ -175,6 +194,17 @@ export async function setupVictimViaFactory(
     )
     return out.ok ? { ok: true, persona, attacker, ...out.baseline } : { ...out, persona }
   }
+  const io = {
+    transport: (req: ExploreSetupRequest) => host.send({ ...req, principalId: persona }),
+    mintCanary: (p: string) => host.mintCanary(p),
+  }
+  if (frame) {
+    const recipe = capturedCreateRecipe(frame, persona, kind, asRecord(args.patch) ?? undefined)
+    return handleOf(
+      await host.factory.mintAndBind(persona, recipe, 'victim_seed', planId, io),
+      persona,
+    )
+  }
   if (!kind) return { ok: false, reasonCode: 'kind_required', persona }
   const createOp = asRecord(args.createOp)
   const createBody = createOp
@@ -187,8 +217,7 @@ export async function setupVictimViaFactory(
   if (createOp && !createBody.includes(CANARY_PLACEHOLDER))
     return { ok: false, reasonCode: 'create_op_needs_canary_placeholder', persona }
   const out = await host.factory.mintAndBind(persona, kind, 'victim_seed', planId, {
-    transport: req => host.send({ ...req, principalId: persona }),
-    mintCanary: p => host.mintCanary(p),
+    ...io,
     ...(createOp
       ? {
           mintSpec: {
@@ -207,6 +236,12 @@ export async function setupVictimViaFactory(
         }
       : {}),
   })
+  return handleOf(out, persona)
+}
+
+type MintOutcome = Awaited<ReturnType<ExploreEntityFactoryPort['mintAndBind']>>
+
+function handleOf(out: MintOutcome, persona: string): ExploreSetupVictimResult {
   if (!out.ok) return { ...out, persona }
   const h = out.handle
   return {
@@ -217,6 +252,42 @@ export async function setupVictimViaFactory(
     canary: h.canary,
     createExchangeId: h.createExchangeId,
     ...(h.readbackExchangeId ? { readbackExchangeId: h.readbackExchangeId } : {}),
+  }
+}
+
+/**
+ * Fork a captured create frame under the victim persona (`forkCapturedRequest` via `buildCapturedReplay`: caller
+ * `patch` applied, credential / CSRF headers dropped) into a factory wire recipe. The entity kind is the caller's
+ * `kind`, else the frame's operation identity (the factory normalizes it structurally).
+ */
+function capturedCreateRecipe(
+  frame: ExploreCapturedFrame,
+  persona: string,
+  kind: string,
+  patch: Record<string, unknown> | undefined,
+): ExploreCapturedCreateRecipe {
+  const { request } = buildCapturedReplay(frame, patch ? { patch } : {}, {
+    persona,
+    tenantHeaders: {},
+    credentialHeaders: new Set(),
+  })
+  const { 'content-type': contentType, ...wireHeaders } = stringRecord(
+    asRecord(request.headers) ?? {},
+  )
+  const path = String(request.path)
+  return {
+    entityKind:
+      kind ||
+      (frame.operationKey.includes('#') ? frame.operationKey.split('#').at(-1)! : '') ||
+      (path.split('?', 1)[0] ?? path),
+    origin: frame.origin.toLowerCase(),
+    method: String(request.method),
+    path,
+    source: 'observed_create',
+    recipeKey: `repl_setup ${frame.captureId}`,
+    ...(typeof request.body === 'string' ? { wireBody: request.body } : {}),
+    ...(contentType ? { contentType } : {}),
+    ...(Object.keys(wireHeaders).length > 0 ? { wireHeaders } : {}),
   }
 }
 

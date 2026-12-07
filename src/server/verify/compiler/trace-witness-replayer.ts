@@ -35,7 +35,7 @@ import {
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractChildFkRefValues } from '../inline/live-tenancy-secondary-fk-plan.ts'
-import { parseJsonOrFlight } from './trace-witness-modes.ts'
+import { extractFlightAwareJsonLeaves, parseJsonOrFlight } from './trace-witness-modes.ts'
 import {
   compileWith,
   extractFreshHopCred,
@@ -66,6 +66,7 @@ import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-
 import {
   hasFreeTextBodySlot,
   isPatchableLeaf,
+  isOkReadbackStep,
   nextActionReadEchoedSeeds,
 } from './trace-witness-seed-slots.ts'
 import {
@@ -130,11 +131,23 @@ export const isGrantorPrivilege = (p: string | null | undefined): boolean =>
  * victim canary without demanding a before/after deletion pair.
  */
 function plansNextActionRead(plan: TracePlan): boolean {
+  if (plan.mode !== 'write' || plan.secondaryFk || plan.witnessMode === 'rbac_setup_free')
+    return false
+  if (nextActionReadEchoedSeeds(plan.terminal, plan.seedSlots).size > 0) return true
+  // A factory-seeded plan carries no recorded seed slots: a read-shaped Flight terminal echoing its own recorded target
+  // id (`getX(id)` returning the entity) is the same read-semantics Server Action.
+  const seed = plan.factorySeed
+  const { terminal: t } = plan
   return (
-    plan.mode === 'write' &&
-    !plan.secondaryFk &&
-    plan.witnessMode !== 'rbac_setup_free' &&
-    nextActionReadEchoedSeeds(plan.terminal, plan.seedSlots).size > 0
+    seed !== null &&
+    t.tpl.decoded.transport === 'next-action' &&
+    isOkReadbackStep(t) &&
+    [
+      ...extractFlightAwareJsonLeaves(
+        t.fact.rawResponseBody,
+        t.fact.responseHeaders,
+      ).leaves.values(),
+    ].includes(seed.targetValue)
   )
 }
 

@@ -36,11 +36,17 @@ import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import {
   handleProveAccessBoundary,
+  handleProveDifferential,
+  handleProveInjection,
+  handleProveOob,
   handleProvePersistedMutation,
+  handleProveRace,
+  handleProveSignedUrlMint,
   type ProveHandlerHost,
 } from '../../verify-prove-handlers.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify-finding-identity.ts'
+import { resolveProveCaptures, type ProveCaptureTemplate } from './prove-capture-fork.ts'
 import {
   beginCanaryRound,
   canarySecretForRef,
@@ -73,8 +79,8 @@ export interface UniversalProveHost {
    */
   persistWireExchange?(exchangeId: string): string | null
   /**
-   * Captured working wire template by `captureId` / `templateId` (credential / CSRF headers already dropped). Lets a
-   * request spec settle a captured template directly; explicit spec fields override the template's.
+   * Captured working wire template by `captureId` / `templateId` (credential / CSRF headers already dropped). Every
+   * `ctx.prove.*` arm spec naming one is forked through `resolveProveArmRequest` before its executor runs.
    */
   capturedTemplate?(id: string): CapturedRequestTemplate | undefined
   bump(counter: string): void
@@ -83,13 +89,7 @@ export interface UniversalProveHost {
 }
 
 /** Concrete captured request a prove arm may start from (`UniversalProveHost.capturedTemplate`). */
-export interface CapturedRequestTemplate {
-  readonly origin: string
-  readonly method: string
-  readonly pathAndQuery: string
-  readonly headers: Readonly<Record<string, string>>
-  readonly body?: string
-}
+export type CapturedRequestTemplate = ProveCaptureTemplate
 
 // kovo-cap: physical:UNIVERSAL_PROVE_ROUNDS — two isolated rounds with fresh canaries (replay-stability floor).
 const ROUNDS = 2
@@ -165,43 +165,30 @@ function targetOf(host: UniversalProveHost, id: string): RoundOutcome['target'] 
   return { origin: w.origin, method: w.method, path: pathOnly(w.pathAndQuery) }
 }
 
-const templateIdOf = (spec: unknown): string => str(rec(spec).captureId ?? rec(spec).templateId)
-/** A spec names a request when it carries a path / route or a captured template id. */
-const namesRequest = (spec: unknown): boolean =>
-  Boolean(str(rec(spec).path ?? rec(spec).route) || templateIdOf(spec))
+/** A spec names a request when it carries a path / route (`{ captureId }` specs are forked to one up front). */
+const namesRequest = (spec: unknown): boolean => Boolean(str(rec(spec).path ?? rec(spec).route))
 
-function capturedTemplateOf(
-  host: UniversalProveHost | undefined,
-  id: string,
-): CapturedRequestTemplate | null {
-  if (!id) return null
-  const tpl = host?.capturedTemplate?.(id)
-  if (!tpl)
-    throw new Error(
-      `Unknown captured template "${id.slice(0, 80)}"; list working templates with ctx.captured().`,
-    )
-  return tpl
-}
+/** The read arm: a request-shaped `read` / `readRoute` / `route` spec, else a bare route string. */
+const readSpecOf = (args: Arm): unknown =>
+  [args.read, args.readRoute, args.route].find(namesRequest) ?? {
+    path: args.readRoute ?? args.route,
+  }
 
-/** Request spec -> transport args; `captureId` / `templateId` seed every field the spec leaves unset. */
-const requestArgs = (spec: unknown, dflt: string, host?: UniversalProveHost): Arm => {
+/** Request spec -> transport args (`{ captureId }` specs were already forked by `resolveProveCaptures`). */
+const requestArgs = (spec: unknown, dflt: string): Arm => {
   const r = rec(spec)
-  const tpl = capturedTemplateOf(host, templateIdOf(spec))
-  const path = str(r.path ?? r.route ?? (typeof spec === 'string' ? spec : '')) || tpl?.pathAndQuery
-  if (!path) throw new Error('universal prove request spec requires a path.')
-  const headers = tpl ? { ...tpl.headers, ...rec(r.headers) } : r.headers
+  const path = str(r.path ?? r.route ?? (typeof spec === 'string' ? spec : ''))
+  if (!path) throw new Error('universal prove request spec requires a path or a captureId.')
   return {
     path,
-    method: str(r.method).toUpperCase() || tpl?.method.toUpperCase() || dflt,
-    ...(headers !== undefined ? { headers } : {}),
+    method: str(r.method).toUpperCase() || dflt,
+    ...(r.headers !== undefined ? { headers: r.headers } : {}),
     ...(typeof r.body === 'string'
       ? { body: r.body }
       : r.json !== undefined
         ? { json: r.json }
-        : tpl?.body !== undefined
-          ? { body: tpl.body }
-          : {}),
-    ...(typeof r.origin === 'string' ? { origin: r.origin } : tpl ? { origin: tpl.origin } : {}),
+        : {}),
+    ...(typeof r.origin === 'string' ? { origin: r.origin } : {}),
   }
 }
 
@@ -214,7 +201,7 @@ async function corsRound(
   nonce: string,
 ): Promise<RoundOutcome> {
   const victim = armArgs(host, args.victim ?? args.arm ?? args.persona)
-  const req = requestArgs(args, 'GET', host)
+  const req = requestArgs(args, 'GET')
   const canaryRef = mintCanaryRef(
     host.canaryVault,
     { persona: victim.principal, arm: 'probe', round },
@@ -294,7 +281,7 @@ async function redirectRound(
   nonce: string,
 ): Promise<RoundOutcome> {
   const actor = armArgs(host, args.arm ?? args.persona)
-  const req = requestArgs(args, 'GET', host)
+  const req = requestArgs(args, 'GET')
   const param = str(args.param) || 'next'
   const canaryRef = mintCanaryRef(
     host.canaryVault,
@@ -360,18 +347,14 @@ async function revocationRound(
   event: { current: RevocationEvent | null },
 ): Promise<RoundOutcome> {
   const subject = armArgs(host, args.arm ?? args.persona)
-  const read = requestArgs(
-    namesRequest(args.read) ? args.read : { path: args.readRoute ?? args.route },
-    'GET',
-    host,
-  )
+  const read = requestArgs(readSpecOf(args), 'GET')
   // Optional witnessed effect: the same binding reads another authenticated surface before and after the revocation.
   const effectSpec = args.effect ?? args.effectRoute
-  const effectRead = effectSpec ? requestArgs(effectSpec, 'GET', host) : null
+  const effectRead = effectSpec ? requestArgs(effectSpec, 'GET') : null
   const probe = async (req: Arm): Promise<string> =>
     (await host.send({ ...req, ...subject.args, sessionGroupRole: 'probe' }, nonce)).exchangeId
   if (!event.current) {
-    const revocation = requestArgs(args.revocation, 'POST', host)
+    const revocation = requestArgs(args.revocation, 'POST')
     const base = await probe(read)
     const effectBefore = effectRead ? await probe(effectRead) : null
     event.current = { base, effectBefore, rev: await probe(revocation) }
@@ -423,13 +406,9 @@ async function conservationRound(
   nonce: string,
 ): Promise<RoundOutcome> {
   const actor = armArgs(host, args.arm ?? args.persona)
-  const read = requestArgs(
-    namesRequest(args.read) ? args.read : { path: args.readRoute ?? args.route },
-    'GET',
-    host,
-  )
+  const read = requestArgs(readSpecOf(args), 'GET')
   const mutation = {
-    ...requestArgs(args.mutation, 'POST', host),
+    ...requestArgs(args.mutation, 'POST'),
     ...actor.args,
     sessionGroupRole: 'probe',
   }
@@ -437,7 +416,7 @@ async function conservationRound(
     MAX_BURST,
     Math.max(2, Number.isSafeInteger(args.count) ? Number(args.count) : DEFAULT_BURST),
   )
-  const reset = args.reset !== undefined ? requestArgs(args.reset, 'POST', host) : null
+  const reset = args.reset !== undefined ? requestArgs(args.reset, 'POST') : null
   const readArm = { ...read, ...actor.args, sessionGroupRole: 'control' }
   const twin = async (
     concurrent: boolean,
@@ -705,20 +684,30 @@ function legacyArgs(
   return out
 }
 
-/** Dispatch one universal `ctx.prove.*` op (fail-closed; every confirmation is kernel-settled twice). */
+/**
+ * Dispatch one `ctx.prove.*` op (fail-closed). Every arm spec carrying `{ captureId }` is forked ONCE here through
+ * `resolveProveCaptures` (universal `forkCapturedRequest`) before any executor runs, so all 10 methods share one
+ * captured-request resolution path.
+ */
 export async function handleUniversalProve(
   host: UniversalProveHost,
   op: string,
-  args: Arm,
+  rawArgs: Arm,
   nonce: string,
 ): Promise<unknown> {
   host.bump('rpc.universal_prove.calls')
+  const args = resolveProveCaptures(
+    rawArgs,
+    id => host.capturedTemplate?.(id),
+    () => host.bump('rpc.universal_prove.capture_forked'),
+  )
+  const legacy = host.legacyHost
   if (op === 'prove.isolation' || op === 'prove.accessBoundary') {
     const a = legacyArgs(host, args, [
       ['controlArm', 'controlOptions'],
       ['probeArm', 'probeOptions'],
     ])
-    return handleProveAccessBoundary(host.legacyHost, a, nonce)
+    return handleProveAccessBoundary(legacy, a, nonce)
   }
   if (op === 'prove.mutation' || op === 'prove.persistedMutation') {
     // Same promoted-arm / persona arm vocabulary as `prove.isolation` (control/read vs. probe/mutate).
@@ -728,7 +717,7 @@ export async function handleUniversalProve(
       ['probeArm', 'mutateOptions'],
       ['mutateArm', 'mutateOptions'],
     ])
-    return handleProvePersistedMutation(host.legacyHost, a, nonce)
+    return handleProvePersistedMutation(legacy, a, nonce)
   }
   if (op === 'prove.headerContract') {
     const mode = str(args.mode) || 'cors_credentialed_read'
@@ -744,6 +733,11 @@ export async function handleUniversalProve(
   }
   if (op === 'prove.conservation')
     return settleRounds(host, () => conservationRound(host, args, nonce))
+  if (op === 'prove.differential') return handleProveDifferential(legacy, args, nonce)
+  if (op === 'prove.oob') return handleProveOob(legacy, args, nonce)
+  if (op === 'prove.race') return handleProveRace(legacy, args, nonce)
+  if (op === 'prove.injection') return handleProveInjection(legacy, args, nonce)
+  if (op === 'prove.signedUrlMint') return handleProveSignedUrlMint(legacy, args, nonce)
   throw new Error('Unsupported universal prove operation.')
 }
 

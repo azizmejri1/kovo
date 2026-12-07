@@ -46,9 +46,6 @@ import {
 import type { ParsedCapabilityArg } from '../script/verify-support.ts'
 import { asRecord } from '../../verify-claims.ts'
 import type { VerifyTranscriptRequest, VerifyTranscriptRecord } from '../../verify-claims.ts'
-import {
-  handleProveDifferential, handleProveOob, handleProveRace, handleProveInjection, handleProveSignedUrlMint,
-} from '../../verify-prove-handlers.ts'
 import type { ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
 import { buildLocalAttemptFactory } from '../script/verify-runner.ts'
 import type { LocalAttemptFactoryBaseOptions } from '../script/verify-runner.ts'
@@ -198,18 +195,14 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     if (op === 'crypto.jwtSign') return this.handleCryptoJwtSign(args, nonce)
     if (op === 'async.awaitResult') return this.handleAsyncAwaitResult(args, nonce)
     if (op === 'composite.verify') return this.handleCompositeVerify(args)
-    // Universal host-choreographed proofs (isolation / mutation / headerContract / revocation / conservation).
-    if (op === 'prove.accessBoundary' || op === 'prove.isolation') return handleUniversalProve(this.universalProveHost(), op, args, nonce)
-    if (op === 'prove.persistedMutation' || op === 'prove.mutation') return handleUniversalProve(this.universalProveHost(), op, args, nonce)
-    if (op === 'prove.headerContract' || op === 'prove.revocation' || op === 'prove.conservation') {
+    // ALL 10 `ctx.prove.*` methods (+ `isolation` / `mutation` aliases): ONE dispatch through `handleUniversalProve`, which
+    // forks every `{ captureId }` arm spec from the run's captured wire store before any executor runs.
+    if (op === 'prove.accessBoundary' || op === 'prove.isolation' || op === 'prove.persistedMutation' || op === 'prove.mutation'
+      || op === 'prove.headerContract' || op === 'prove.revocation' || op === 'prove.conservation' || op === 'prove.differential'
+      || op === 'prove.oob' || op === 'prove.race' || op === 'prove.injection' || op === 'prove.signedUrlMint') {
       return handleUniversalProve(this.universalProveHost(), op, args, nonce)
     }
     if (op === 'promoteCapability' || op === 'capability.promote') return handlePromoteCapability(this.universalProveHost(), args)
-    if (op === 'prove.differential') return handleProveDifferential(this.proveHost(), args, nonce)
-    if (op === 'prove.oob') return handleProveOob(this.proveHost(), args, nonce)
-    if (op === 'prove.race') return handleProveRace(this.proveHost(), args, nonce)
-    if (op === 'prove.injection') return handleProveInjection(this.proveHost(), args, nonce)
-    if (op === 'prove.signedUrlMint') return handleProveSignedUrlMint(this.proveHost(), args, nonce)
     const safeOp = typeof op === 'string' && SAFE_RPC_OP_RE.test(op) ? op : '<invalid>'
     throw new Error(`Unsupported verification RPC operation: ${safeOp}`)
   }

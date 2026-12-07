@@ -24,6 +24,7 @@
  */
 import type { Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, type Static } from '@earendil-works/pi-schema'
+import { REPRODUCER_SCHEMA, type ReproducerStep } from '../captured-fork-source.ts'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
@@ -140,8 +141,10 @@ export const VERIFY_FINDING_PI_TOOL = {
     'Submit an observed AuthZ or non-AuthZ finding for host kernel verification. Cite ONE trace (precedence scriptRunId > exchangeIds > reproducer > script): ' +
     'exchangeIds (verbatim hostExchangeIds from http_send, victim setup first and attacker probe last), scriptRunId ' +
     '(from run_sandbox_script), reproducer (self-contained steps, 0-indexed: {{step0.id}} / {{step0.data[0].id}} reads the FIRST ' +
-    "step's JSON or Next.js Flight response; prefer exchangeIds for requests already sent via http_send), or script " +
+    "step's JSON or Next.js Flight response; a step {principalId, origin, captureId, patch?, swapEntityId?} forks a " +
+    'ctx.captured() frame; prefer exchangeIds for requests already sent via http_send), or script ' +
     `(TS reproducer: host-settled ctx.prove.{${UNIVERSAL_PROVE_SDK_METHODS.join(',')}} + ctx.promoteCapability, ` +
+    'every ctx.prove.* arm spec also accepts {captureId, patch?, swapEntityId?}, ' +
     'or ctx.browser / ctx.oast / ctx.race). Oracles: tenancy_canary, ' +
     'intra_tenant_rbac_bfla (auto-selected if omitted; verified role premises auto-resolved; handlerRef + siblingRef add AST sibling attestation), ' +
     'tenancy_secondary_fk, flow_canary, identity_binding (multi-step: attackerSteps ordered ids <=4 + optional seals ' +
@@ -155,18 +158,7 @@ export const VERIFY_FINDING_PI_TOOL = {
   parameters: obj({
     exchangeIds: opt(arr(str())),
     scriptRunId: opt(str()),
-    reproducer: opt(
-      arr(
-        obj({
-          principalId: str(),
-          origin: str(),
-          method: str(),
-          path: str(),
-          headers: opt(map(str())),
-          body: opt(str()),
-        }),
-      ),
-    ),
+    reproducer: opt(REPRODUCER_SCHEMA),
     script: opt(str()),
     terminalExchangeId: opt(str()),
     attackerSteps: opt(arr(str())),
@@ -184,8 +176,11 @@ export const VERIFY_FINDING_PI_TOOL = {
   }),
 } satisfies Tool
 
-export type VerifyFindingArgs = Static<typeof VERIFY_FINDING_PI_TOOL.parameters>
-type ReproducerStep = NonNullable<VerifyFindingArgs['reproducer']>[number]
+/** Tool-call args (reproducer steps may name a `captureId`); `verify_finding` executes capture-resolved args. */
+export type VerifyFindingToolArgs = Static<typeof VERIFY_FINDING_PI_TOOL.parameters>
+export type VerifyFindingArgs = Omit<VerifyFindingToolArgs, 'reproducer'> & {
+  readonly reproducer?: ReproducerStep[]
+}
 
 export type { HostPremisesAttestedEvent, HostPremisesResolvedEvent }
 
