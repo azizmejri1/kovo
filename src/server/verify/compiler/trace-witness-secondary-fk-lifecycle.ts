@@ -665,7 +665,9 @@ export async function cleanupAttackerCreatedRecords(
             ...(res.bodyText !== undefined ? { body: res.bodyText } : {}),
           }).outcome === 'ok')
     } catch {
-      deleteOk = false
+      // Best-effort cleanup: a transport error is recorded via telemetry (distinct from an app-rejected
+      // delete) and the fkId stays polluted fail-closed because `ok` is not incremented.
+      emitCounter(input, 'secondary_fk_cleanup_transport_error')
     }
     if (deleteOk) stats.get(fkId)!.ok += 1
   }

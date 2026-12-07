@@ -781,15 +781,18 @@ test('Cleanup cap clips cleanly at maxSecondaryFkCleanupDeletesPerReplay with se
   const state = createSecondaryFkLifecycleState(input, plan)
   const cleaned = await cleanupAttackerCreatedRecords(input, plan, state, used)
   assert.equal(deleteCalls.length, cap)
-  assert.equal(
-    counters.filter(c => c.counter === 'verify.witness_replay.secondary_fk_cleanup_executed')
-      .length,
-    cap,
-  )
-  assert.equal(
-    counters.filter(c => c.counter === 'verify.witness_replay.secondary_fk_cleanup_cap_hit').length,
-    1,
-  )
+  const n = (k: string) =>
+    counters.filter(c => c.counter === `verify.witness_replay.secondary_fk_${k}`).length
+  assert.equal(n('cleanup_executed'), cap)
+  assert.equal(n('cleanup_cap_hit'), 1)
   assert.deepEqual(cleaned, [])
+  const [st2, boom] = [createSecondaryFkLifecycleState(input, plan), new Error('ECONNRESET')]
+  for (let i = 2; i <= cap + 2; i += 1) st2.attemptedIds.add(`lnk_be_000${i}x`)
+  const throwIn = {
+    ...input,
+    transport: (async () => Promise.reject(boom)) as LiveChoreographTransport,
+  }
+  assert.deepEqual(await cleanupAttackerCreatedRecords(throwIn, plan, st2, used), [])
+  assert.equal(n('cleanup_transport_error'), 1)
   assert.ok(used.has('scp_al_cap1111'))
 })
