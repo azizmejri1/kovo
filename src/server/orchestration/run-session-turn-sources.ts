@@ -141,14 +141,14 @@ export function createLlmTurnSource(
           'Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.',
         )
       const preSwarm = withFloor && factLog ? startAsyncPreSwarmStream(session, executed) : null
-      if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm.channel)
+      if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm)
       const started = maybeRunV9Option7Engine(
         { ...seam, assetConcurrency: asset.concurrency },
         session.run,
       )
       if (started === null) {
         // Never orphan the concurrent stage's requests past the failing drive: let it settle first.
-        await preSwarm?.channel.settled()
+        await preSwarm?.settled()
         throw new Error(
           'Option 7 v9 engine did not start for a live run (no v9 turn driver/transport/verifier).',
         )

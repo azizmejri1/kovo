@@ -284,8 +284,9 @@ describe('session: startAsyncPreSwarmStream vs the --no-llm stage', () => {
     assert.ok(kinds().includes('pre_swarm.async_stream_started'))
     assert.equal(executed.length, 0, 'no probe settled before the stream returned')
     assert.equal(completedBy('llm'), undefined, 'stage not yet completed when the stream returns')
-    const out = await stream.done
-    assert.notEqual(out.sweep?.stopReason, PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON)
+    const out = await stream.settled()
+    assert.ok(out?.ok, 'the concurrent stage settles ok')
+    assert.notEqual(out.handoff.matrixSweep?.stopReason, PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON)
     const agenticDone = completedBy('llm')
     assert.ok(agenticDone)
     assert.equal(
@@ -297,14 +298,14 @@ describe('session: startAsyncPreSwarmStream vs the --no-llm stage', () => {
       executed.length > 0,
       'stage exchanges close coverage through the shared executed list',
     )
-    assert.equal((await stream.channel.settled())?.ok, true)
 
     // A jumped clock trips the registered wall-clock ceiling with truncation telemetry.
     let calls = 0
     const start = Date.now()
     const jumped = () => (calls++ === 0 ? start : start + 10 * 60_000)
-    const truncated = await startAsyncPreSwarmStream(agentic, [], jumped).done
-    assert.equal(truncated.sweep?.stopReason, PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON)
+    const truncated = await startAsyncPreSwarmStream(agentic, [], jumped).settled()
+    assert.ok(truncated?.ok, 'the truncated stage still settles ok')
+    assert.equal(truncated.handoff.matrixSweep?.stopReason, PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON)
     assert.ok(kinds().includes('pre_swarm.wallclock_ceiling_reached'))
     await agentic.dispose()
 

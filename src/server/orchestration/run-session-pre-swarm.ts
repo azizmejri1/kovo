@@ -517,25 +517,20 @@ function investigatorReserve(
   })
 }
 
-/** A concurrent pre-swarm stage: the live channel (attach to the run's fact log) and the settled stage result. */
-export interface AsyncPreSwarmStream {
-  readonly channel: AsyncPreSwarmChannel
-  readonly done: Promise<RunSessionPreSwarmResult>
-  readonly ceilingMs: number
-}
-
 /**
  * C27 W1: launch the ONE shared pre-swarm stage WITHOUT blocking the agentic swarm's `T=0` launch. The stage runs with
  * `reserveForInvestigator` (Tier-0 dossiers stream onto the run's swarm unit stream as they settle) and its sweep/replay
  * slots stop at `PRE_SWARM_MAX_WALLCLOCK_FRACTION` of the remaining run window (truncation telemetry:
- * `pre_swarm.wallclock_ceiling_reached`). Kernel-confirmed outcomes reach the engine live through the returned channel.
+ * `pre_swarm.wallclock_ceiling_reached`). The returned channel is the stage's ONLY output: kernel-confirmed outcomes
+ * reach the engine live through it, and its settled handoff carries the matrix-sweep summary (`stopReason`) the engine
+ * merges (`settleAsyncPreSwarm`); the stage itself emits `autorize.pre_swarm.completed` + `v10.matrix_sweep.lane_summary`.
  * `--no-llm` keeps the synchronous `runSessionPreSwarmStage` (it is the sole driver there).
  */
 export function startAsyncPreSwarmStream(
   session: RunSession,
   executed: RecordedRequestExchange[],
   now: () => number = Date.now,
-): AsyncPreSwarmStream {
+): AsyncPreSwarmChannel {
   const startedAt = now()
   const { ceilingMs, windowMs } = resolvePreSwarmWallclockCeiling(session.deadlineMs - startedAt)
   const onEvent = sessionEventSink(session)
@@ -562,11 +557,11 @@ export function startAsyncPreSwarmStream(
       windowMs: Number.isFinite(windowMs) ? windowMs : null,
     },
   )
-  const done = runSessionPreSwarmStage(session, executed, {
+  const stage = runSessionPreSwarmStage(session, executed, {
     reserveForInvestigator: true,
     slotStop: wallclockStop,
     onConfirmed: c => channel.confirm(c),
   })
-  channel.track(done.then(r => r.handoff))
-  return { channel, done, ceilingMs }
+  channel.track(stage.then(r => r.handoff))
+  return channel
 }
