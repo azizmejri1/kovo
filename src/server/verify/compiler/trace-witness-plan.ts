@@ -79,21 +79,30 @@ export type TraceReplayMode = 'read' | 'write' | 'delete'
 // Closed CRUD delete-effect grammar for the verb position of an RPC op name (no authz vocabulary).
 const DELETE_EFFECT_VERBS: ReadonlySet<string> = new Set(['delete', 'remove', 'destroy'])
 const opWords = (s: string): string[] =>
-  s.replace(/([a-z\d])([A-Z])/g, '$1_$2').toLowerCase().split(/[_-]+/).filter(Boolean)
+  s
+    .replace(/([a-z\d])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[_-]+/)
+    .filter(Boolean)
 
 /**
  * Verb position + entity words (nearest first) of a single RPC op name, transport prefix (`trpc:`, `gql:mutation:`)
  * dropped: `deleteProject` / `delete_project` (leading word), `project.delete` (trailing dotted segment).
  * `null` for REST (`METHOD /path`) and batch op ids.
  */
-export function rpcOpNameParts(opId: string): { readonly verb: string; readonly entity: string[] } | null {
+export function rpcOpNameParts(
+  opId: string,
+): { readonly verb: string; readonly entity: string[] } | null {
   const leaf = opId.split(':').at(-1) ?? ''
   if (!leaf || /[\s,#]/.test(leaf)) return null
   const segs = leaf.split(/[./]/).filter(Boolean).map(opWords)
   const last = segs.pop() ?? []
   if (last.length === 0) return null
   const head = last.length > 1 ? [last.slice(1)] : []
-  const entity = [...head, ...segs.reverse()].flatMap(w => [w.join('_'), ...(w.length > 1 ? [w.at(-1)!] : [])])
+  const entity = [...head, ...segs.reverse()].flatMap(w => [
+    w.join('_'),
+    ...(w.length > 1 ? [w.at(-1)!] : []),
+  ])
   return { verb: last[0]!, entity }
 }
 

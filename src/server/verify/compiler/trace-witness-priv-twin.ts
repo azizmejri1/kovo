@@ -243,7 +243,9 @@ export async function mintAndSendSiblingControl(
     emitPrivCounter(ctx, `${PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER}.${lastFailure}`)
   }
   if (!siblingId) {
-    return lastFailure ? { status: 'mint_failed', reasonCode: lastFailure } : { status: 'no_recipe' }
+    return lastFailure
+      ? { status: 'mint_failed', reasonCode: lastFailure }
+      : { status: 'no_recipe' }
   }
   ctx.input.emitTelemetryCounter?.({
     type: 'swarm.verify_finding.telemetry_counter',

@@ -215,7 +215,9 @@ async function ensurePlannedCredsSealed(
   persona: string,
   planned: readonly HopCredentialBinding[],
 ): Promise<readonly HopCredentialBinding[] | WitnessReplayFailure> {
-  const unsealed = new Set(planned.filter(b => !ctx.sealedHopCreds.has(b.handle)).map(b => b.handle))
+  const unsealed = new Set(
+    planned.filter(b => !ctx.sealedHopCreds.has(b.handle)).map(b => b.handle),
+  )
   if (unsealed.size === 0) return planned
   const mints = plan.auxCredMints.filter(m => m.bindings.some(b => unsealed.has(b.handle)))
   const failed = await mintCredSteps(ctx, mints)
@@ -346,7 +348,8 @@ function rejectionDetail(
 ): string {
   const head = `privileged control ${r.opKey} rejected ${rejectedAs(r)}: `
   const tail = sibling ? `; sibling twin ${sibling}` : ''
-  if (isTargetConsumed(r)) return `${head}target_consumed (zero-mutation control hit a gone target)${tail}`
+  if (isTargetConsumed(r))
+    return `${head}target_consumed (zero-mutation control hit a gone target)${tail}`
   if (r.mutationCount === 0) {
     return `${head}target already consumed or operation is non-idempotent (empty mutation)${tail}`
   }

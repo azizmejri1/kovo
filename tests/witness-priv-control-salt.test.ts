@@ -708,7 +708,11 @@ test('loopback: deleteOneGroup on consumed id settles as preflight_privileged_co
   assert.equal(run.out.nextHint, nextHintFor('privileged_control_rejected'))
   assert.notEqual(run.out.nextHint, nextHintFor('no_such_failure_code'))
   // A structural GraphQL delete never replays against the probe target: no twin fixture -> fail closed unsent.
-  assert.equal(run.privSends, 0, 'delete-shaped privileged control is never sent against the target')
+  assert.equal(
+    run.privSends,
+    0,
+    'delete-shaped privileged control is never sent against the target',
+  )
   assert.match(String(run.out.reason), /as org_a_admin would consume the probe target/)
 
   const reports: Array<{ status?: string; proofGapReason?: string }> = []
