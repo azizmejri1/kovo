@@ -241,12 +241,6 @@ function resolveCall(files: Files, scope: GoFn, chain: string): GoFn | undefined
   return goFieldMethod(files, parts[1]!, parts[2]!, owner)
 }
 
-/** A path-containment check over `id` on an earlier scope line (`strings.HasPrefix` / `filepath.Rel` / `IsLocal`). */
-const CONTAINED =
-  /\b(?:strings\.HasPrefix|filepath\.(?:Rel|IsLocal))\s*\(|\bstrings\.Contains\s*\([^)]*"\.\."/
-const containedBefore = (lines: readonly string[], k: number, id: string): boolean =>
-  lines.slice(0, k).some(l => CONTAINED.test(l) && dao.identifiersIn(l).includes(id))
-
 /**
  * Route-bound Go helper hops: from the handler declared at 0-based `entry.line` (body through `entry.end` when the
  * index has no declaration there), follow calls whose arguments carry `caller` taint or a request read into callees
@@ -268,23 +262,26 @@ export function goHelperHops(
   const rawOf = (f: GoFn): readonly string[] =>
     (files.get(f.file) ?? '').split('\n').slice(f.line, f.end + 1)
   const walk = (scope: GoFn, tainted: ReadonlySet<string>, depth: number, guards: string): void => {
-    const [body, raw] = [bodyOf(scope), rawOf(scope)]
+    const body = bodyOf(scope)
     const reads = readsOf(new Set(scope.params.filter(injected).map(p => p.name)), poly)
     const taint = goTaintedLocals(body, tainted, reads)
+    const lines = (files.get(scope.file) ?? '').split('\n')
+    const range = { from: scope.line + 1, to: scope.end + 1 }
     if (depth > 0) {
-      const range = { from: scope.line + 1, to: scope.end + 1 }
-      const lines = (files.get(scope.file) ?? '').split('\n')
       const at = { file: scope.file, depth, name: `${entry.name} -> ${scope.name}` }
       hi.scopeHighImpact(at, lines, range, { caller: taint, guardText: guards }, emit)
     }
     const text = body.join('\n')
+    // One authoritative guard classifier (`hi.pathGuardedAt`): only a sound containment check suppresses a hop.
+    const guardedAt = hi.pathGuardedAt(lines, range, taint)
     for (const m of text.matchAll(/(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){0,2})\s*\(/g)) {
       const callee = m[1] === 'func' ? undefined : resolveCall(files, scope, m[1]!)
       if (!callee || visited.has(`${callee.file}#${callee.line}`)) continue
       const k = dao.lineAt(text, m.index) - 1
       const args = splitTop(dao.balancedSlice(text, m.index + m[0].length - 1))
+      const open = (id: string): boolean => !((guardedAt.get(id) ?? Infinity) <= scope.line + 1 + k)
       const flows = (a: string): boolean =>
-        reads(a) || dao.identifiersIn(a).some(id => taint.has(id) && !containedBefore(raw, k, id))
+        reads(a) || dao.identifiersIn(a).some(id => taint.has(id) && open(id))
       const next = new Set(
         callee.params
           .filter((p, i) => p.name && p.name !== '_' && flows(args[i] ?? ''))

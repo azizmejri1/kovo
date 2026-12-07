@@ -692,7 +692,12 @@ function scopePathLocals(
     const fromPath = dao.identifiersIn(rhs).filter(id => since.has(id))
     const join = PATH_JOIN_CALLS.some(re => re.test(rhs))
     const joined = join && (requestRead(rhs) || ids.some(id => caller.has(id) || readers.has(id)))
-    if (!joined && !fromPath.length) continue
+    if (!joined && !fromPath.length) {
+      // A plain normalized local (`clean := filepath.Clean(name)`) makes a later lexical prefix check over it real.
+      if (PATH_NORMALIZER.test(rhs)) normalized.add(v)
+      else normalized.delete(v)
+      continue
+    }
     since.set(v, since.get(v) ?? n)
     lineage.set(v, new Set([v, ...fromPath.flatMap(lineageOf)]))
     const aliasOfNormalized = !join && fromPath.some(id => normalized.has(id))
@@ -706,6 +711,17 @@ function scopePathLocals(
   }
   return { since, guardedAt, readers }
 }
+
+/**
+ * The authoritative containment-guard classifier, shared by depth-0 scopes and multi-hop Go helper traversal: the
+ * 1-based line from which each caller-tainted / path local of scope lines `[from, to]` is soundly contained.
+ */
+export const pathGuardedAt = (
+  lines: readonly string[],
+  range: { readonly from: number; readonly to: number },
+  caller: ReadonlySet<string>,
+): ReadonlyMap<string, number> =>
+  scopePathLocals(lines, range.from, Math.min(range.to, lines.length), caller).guardedAt
 
 /**
  * Classify the lines `[from, to]` (1-based, inclusive) of one scope and emit route-bound `high_impact` hypotheses;

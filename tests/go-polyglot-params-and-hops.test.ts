@@ -242,4 +242,49 @@ describe('clean twins emit nothing', () => {
     ]
     assert.deepEqual(leads({ [SRV]: inCaller }, [rec(SRV, 9, 9)]), [])
   })
+
+  it('normalized prefix check or escape-checked filepath.Rel before the delegating call', () => {
+    const normalized = [
+      ...SRV_SRC.slice(0, 13),
+      '\tclean := filepath.Clean(rel)',
+      '\tif !strings.HasPrefix(clean, "public/") {',
+      '\t\treturn',
+      '\t}',
+      '\ts.loadAsset(c, clean)',
+      ...SRV_SRC.slice(14),
+    ]
+    assert.deepEqual(leads({ [SRV]: normalized }, [rec(SRV, 9, 9)]), [])
+    const escapeChecked = [
+      ...SRV_SRC.slice(0, 13),
+      '\tr, err := filepath.Rel(s.dir, rel)',
+      '\tif err != nil || strings.HasPrefix(r, "..") {',
+      '\t\treturn',
+      '\t}',
+      ...SRV_SRC.slice(13),
+    ]
+    assert.deepEqual(leads({ [SRV]: escapeChecked }, [rec(SRV, 9, 9)]), [])
+  })
+})
+
+describe('unsound pre-call checks never suppress a Go helper hop', () => {
+  it('a raw (unnormalized) strings.HasPrefix still flows into the helper', () => {
+    const src = [
+      ...SRV_SRC.slice(0, 13),
+      '\tif !strings.HasPrefix(rel, "public/") {',
+      '\t\treturn',
+      '\t}',
+      ...SRV_SRC.slice(13),
+    ]
+    assert.deepEqual(leads({ [SRV]: src }, [rec(SRV, 9, 9)]), [`${SRV}:20:path_archive_write@1`])
+  })
+
+  it('an unchecked filepath.Rel result still flows into the helper', () => {
+    const src = [
+      ...SRV_SRC.slice(0, 13),
+      '\tr, _ := filepath.Rel(s.dir, rel)',
+      '\tlog.Println(r)',
+      ...SRV_SRC.slice(13),
+    ]
+    assert.deepEqual(leads({ [SRV]: src }, [rec(SRV, 9, 9)]), [`${SRV}:19:path_archive_write@1`])
+  })
 })
