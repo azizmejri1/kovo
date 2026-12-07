@@ -9,11 +9,14 @@ import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import type { VerifyCanaryBroker } from '../../verify-claims.ts'
 
 type SsrfCanaryBroker = VerifyCanaryBroker &
-  Partial<Pick<CanaryBroker, 'issueReadbackToken' | 'getImdsMetadataTarget'>>
+  Partial<
+    Pick<CanaryBroker, 'issueReadbackToken' | 'bindReadbackToToken' | 'getImdsMetadataTarget'>
+  >
 
 interface ReadbackCanary {
   token: string
   url: string
+  jsonUrl: string
   responseSecret: string
 }
 
@@ -31,7 +34,15 @@ export interface OobSsrfCanaries {
 
 /** Keys of the synthetic IMDS credential document the canary listener serves. */
 const IMDS_DOCUMENT_KEYS = ['AccessKeyId', 'SecretAccessKey', 'Token', 'Expiration'] as const
-const SSRF_PLACEHOLDER_RE = /\{\{(?:readbackUrl|imdsUrl|imdsBaseUrl)\}\}/
+const SSRF_CLASS_RE = /ssrf|outbound[-_\s]?fetch/i
+const SSRF_PLACEHOLDER_RE = /\{\{(?:readbackUrl|readbackJsonUrl|imdsUrl|imdsBaseUrl)\}\}/
+
+export function toReadbackJsonUrl(url: string): string {
+  const qIdx = url.indexOf('?')
+  const base = qIdx >= 0 ? url.slice(0, qIdx) : url
+  const query = qIdx >= 0 ? url.slice(qIdx) : ''
+  return base.toLowerCase().endsWith('.json') ? url : `${base}.json${query}`
+}
 
 /** SSRF-class OOB probes (or any inject template naming an SSRF placeholder) get readback + IMDS canaries. */
 export function mintOobSsrfCanaries(
@@ -39,18 +50,37 @@ export function mintOobSsrfCanaries(
   runId: string,
   vulnClass: string,
   inject: unknown,
+  opts?: {
+    readonly handle?: { readonly token: string; readonly url: string }
+    readonly force?: boolean
+  },
 ): OobSsrfCanaries {
   const none: OobSsrfCanaries = { readback: null, imds: null }
   const templ = typeof inject === 'string' ? inject : (JSON.stringify(inject ?? null) ?? '')
-  if (!broker || (!/ssrf/i.test(vulnClass) && !SSRF_PLACEHOLDER_RE.test(templ))) return none
+  if (
+    !broker ||
+    (!opts?.force && !SSRF_CLASS_RE.test(vulnClass) && !SSRF_PLACEHOLDER_RE.test(templ))
+  )
+    return none
   const ssrf = broker as SsrfCanaryBroker
-  const minted = ssrf.issueReadbackToken?.(runId, 'oob-ssrf-readback', undefined, {
-    assignmentId: 'prove-oob-ssrf',
-  })
+  const ownedHandle =
+    opts?.handle?.token && broker.checkCanary(opts.handle.token, { runId }).found
+      ? opts.handle
+      : null
+  const minted =
+    (ownedHandle ? ssrf.bindReadbackToToken?.(ownedHandle.token, runId, ownedHandle.url) : null) ??
+    ssrf.issueReadbackToken?.(runId, 'oob-ssrf-readback', undefined, {
+      assignmentId: 'prove-oob-ssrf',
+    })
   const imds = ssrf.getImdsMetadataTarget?.(runId, { assignmentId: 'prove-oob-ssrf' })
   return {
     readback: minted
-      ? { token: minted.token, url: minted.httpUrl, responseSecret: minted.responseSecret }
+      ? {
+          token: minted.token,
+          url: minted.httpUrl,
+          jsonUrl: toReadbackJsonUrl(minted.httpUrl),
+          responseSecret: minted.responseSecret,
+        }
       : null,
     imds: imds
       ? {
@@ -63,10 +93,16 @@ export function mintOobSsrfCanaries(
   }
 }
 
-/** Renders `{{readbackUrl}}`, `{{imdsUrl}}` (credentials URL), `{{imdsBaseUrl}}`; unminted placeholders stay literal. */
+/** Renders `{{readbackUrl}}`, `{{readbackJsonUrl}}`, `{{imdsUrl}}`, `{{imdsBaseUrl}}`; unminted stay literal. */
 export function renderOobSsrfPlaceholders(tpl: string, canaries: OobSsrfCanaries): string {
   let out = tpl
-  if (canaries.readback) out = out.split('{{readbackUrl}}').join(canaries.readback.url)
+  if (canaries.readback) {
+    out = out
+      .split('{{readbackUrl}}')
+      .join(canaries.readback.url)
+      .split('{{readbackJsonUrl}}')
+      .join(canaries.readback.jsonUrl)
+  }
   if (canaries.imds) {
     out = out
       .split('{{imdsUrl}}')
@@ -87,6 +123,30 @@ function servedReceipt(
   return hits.some(hit => hit.receiptKind === kind)
 }
 
+/** Enrich a `prove.oob` handle with readback / IMDS URLs when minted (upgrades `url` to `readback.url`). */
+export function enrichOobHandleWithCanaries<
+  T extends { readonly token: string; readonly url: string },
+>(
+  handle: T,
+  canaries: OobSsrfCanaries,
+): T & {
+  readbackUrl?: string
+  readbackJsonUrl?: string
+  imdsUrl?: string
+  imdsBaseUrl?: string
+} {
+  return {
+    ...handle,
+    url: canaries.readback?.url ?? handle.url,
+    ...(canaries.readback
+      ? { readbackUrl: canaries.readback.url, readbackJsonUrl: canaries.readback.jsonUrl }
+      : {}),
+    ...(canaries.imds
+      ? { imdsUrl: canaries.imds.credentialsUrl, imdsBaseUrl: canaries.imds.metadataBaseUrl }
+      : {}),
+  }
+}
+
 /** Secret-free readback / IMDS evidence; `null` when no SSRF canary was minted. */
 export function summarizeOobSsrfCanaries(
   broker: VerifyCanaryBroker | undefined,
@@ -102,6 +162,7 @@ export function summarizeOobSsrfCanaries(
       ? {
           token: readback.token,
           url: readback.url,
+          jsonUrl: readback.jsonUrl,
           served: servedReceipt(broker, readback.token, runId, 'readback_served'),
           echoed: body.includes(readback.responseSecret),
         }

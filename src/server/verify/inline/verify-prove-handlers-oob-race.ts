@@ -28,16 +28,20 @@ import {
   type CustodyRaceArm,
 } from './non-authz-dispatch.ts'
 import {
+  enrichOobHandleWithCanaries,
   mintOobSsrfCanaries,
   renderOobSsrfPlaceholders,
   summarizeOobSsrfCanaries,
   type OobSsrfCanaries,
 } from './oob-ssrf-canaries.ts'
 import {
-  oobInjectArgs,
-  sendOobInertTwin,
+  completeOobFinishArms,
+  executeOobObjectArms,
+  oobReadbackBodiesOf,
+  resolveOobVulnClass,
   settleOobKernelCustody,
 } from './prove-oob-kernel-custody.ts'
+import { resolveOobReadbackSpec, unpackOobFinishArgs } from './oob-ssrf-readback-step.ts'
 
 /** Extract an explicitly supplied persona field using the same key precedence as `normalizeArmTarget`. */
 function rawExplicitPersonaOf(spec: Record<string, unknown> | null): unknown {
@@ -137,11 +141,14 @@ export async function handleProveOob(
 ): Promise<unknown> {
   const phase = typeof args.phase === 'string' ? args.phase : 'full'
   const injectRec = asRecord(args.inject)
-  const rawInjectPersona = rawExplicitPersonaOf(injectRec)
-  const rawExplicitPersona =
-    rawInjectPersona !== undefined ? rawInjectPersona : rawExplicitPersonaOf(args)
+  const readbackSpec = resolveOobReadbackSpec(args, injectRec)
+  const rawExplicitPersona = rawExplicitPersonaOf(injectRec) ?? rawExplicitPersonaOf(args)
   const explicitPersona = cleanPersona(rawExplicitPersona)
-  if (explicitPersona && isPrivilegedOobPersona(explicitPersona)) {
+  const readbackPersona = cleanPersona(rawExplicitPersonaOf(asRecord(readbackSpec)))
+  const forbiddenPersona = [explicitPersona, readbackPersona].find((p): p is string =>
+    Boolean(p && isPrivilegedOobPersona(p)),
+  )
+  if (forbiddenPersona) {
     const rawTarget =
       typeof args.inject === 'string'
         ? args.inject
@@ -153,7 +160,7 @@ export async function handleProveOob(
               ? injectRec.target
               : null
     return host.scrubRecord(
-      oobPrivilegedPersonaRejected(explicitPersona, {
+      oobPrivilegedPersonaRejected(forbiddenPersona, {
         endpoint: rawTarget,
         eligible: host.oobEligiblePersonas?.(),
       }),
@@ -165,6 +172,7 @@ export async function handleProveOob(
     windowMsRaw !== undefined && windowMsRaw !== null ? Number(windowMsRaw) : undefined
   const timeoutMs = Number(args.timeoutMs ?? args.timeout_ms ?? Math.max(immediateMs, 6_000))
   const message = typeof args.message === 'string' && args.message ? args.message : undefined
+  const oobVulnClass = resolveOobVulnClass(args, host.defaultVulnClass)
 
   const startOob = async () => {
     const handle = (await host.runOob({
@@ -187,16 +195,24 @@ export async function handleProveOob(
   }
 
   if (phase === 'start') {
-    return await startOob()
+    const started = await startOob()
+    const canaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, null, {
+      handle: started.handle,
+      force: true,
+    })
+    return {
+      handle: enrichOobHandleWithCanaries(started.handle, canaries),
+      subscription: started.subscription,
+    }
   }
 
   let handle: { exchangeId: string; token: string; url: string; dnsHost: string }
   let subscription: { subscriptionId?: string; createdAt?: number; status?: string }
   let injection: ProveHttpExchangeResult | null = null
   let inertTwin: ProveHttpExchangeResult | null = null
+  let probeReadback: ProveHttpExchangeResult | null = null
+  let controlReadback: ProveHttpExchangeResult | null = null
   let injectionError: string | null = null
-  const oobVulnClass =
-    typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
   let ssrfCanaries: OobSsrfCanaries = { readback: null, imds: null }
 
   if (phase === 'finish') {
@@ -215,9 +231,17 @@ export async function handleProveOob(
       createdAt?: number
       status?: string
     }
-    const injRec = asRecord(args.injection)
-    if (injRec && typeof injRec.exchangeId === 'string') {
-      injection = injRec as ProveHttpExchangeResult
+    ;({
+      injection,
+      inertControl: inertTwin,
+      probeReadback,
+      controlReadback,
+    } = unpackOobFinishArgs(args))
+    if (host.transcript.get(handle.exchangeId)) {
+      ssrfCanaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, args.handle, {
+        handle,
+        force: Boolean(h.readbackUrl || h.readbackJsonUrl || h.imdsUrl),
+      })
     }
     if (typeof args.injectionError === 'string' && args.injectionError) {
       injectionError = args.injectionError
@@ -226,26 +250,28 @@ export async function handleProveOob(
     const started = await startOob()
     handle = started.handle
     subscription = started.subscription
-    ssrfCanaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, args.inject)
+    ssrfCanaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, args.inject, {
+      handle,
+    })
+    const defaultCanaryUrl = ssrfCanaries.readback?.url ?? handle.url
     const render = (tpl: string) =>
       renderOobSsrfPlaceholders(tpl, ssrfCanaries)
         .split('{{canaryUrl}}')
-        .join(handle.url)
+        .join(defaultCanaryUrl)
         .split('{{canaryToken}}')
         .join(handle.token)
         .split('{{canaryHost}}')
         .join(handle.dnsHost)
-    try {
-      const injectSpec = args.inject
-      if (injectSpec !== undefined && injectSpec !== null) {
-        // Inert-carrier control twin FIRST (same slots, bare second-mint token), then the live probe.
-        inertTwin = await sendOobInertTwin(host, injectSpec, nonce, hostAssignedStamp('control'))
-        const injectArgs = oobInjectArgs(host, injectSpec, render, 'probe')
-        injection = await host.runHttpExchange(injectArgs, nonce, hostAssignedStamp('probe'))
-      }
-    } catch (error) {
-      injectionError = error instanceof Error ? error.message : 'OOB injection failed.'
-    }
+    ;({ inertTwin, controlReadback, injection, probeReadback, injectionError } =
+      await executeOobObjectArms(host, {
+        injectSpec: args.inject,
+        readbackSpec,
+        render,
+        ssrfCanaries,
+        ...(explicitPersona ? { defaultPersona: explicitPersona } : {}),
+        immediateMs,
+        nonce,
+      }))
   }
 
   // Catch privileged personas supplied via function-form `inject(handle)` (phase === 'finish') or opaque handles
@@ -269,6 +295,18 @@ export async function handleProveOob(
           eligible: host.oobEligiblePersonas?.(),
         }),
       )
+    }
+    if (phase === 'finish' && !injectionError) {
+      const finishPersona = injPersona ?? explicitPersona
+      ;({ inertTwin, probeReadback, controlReadback } = await completeOobFinishArms(host, {
+        injection,
+        inertTwin,
+        probeReadback,
+        controlReadback,
+        readbackSpec,
+        ...(finishPersona ? { defaultPersona: finishPersona } : {}),
+        nonce,
+      }))
     }
   }
 
@@ -305,8 +343,13 @@ export async function handleProveOob(
   const hit = wait.hit === true && check.passed
   // Sole confirmation authority: the oob-custody kernel over host custody (inert twin + boundary tier; blind
   // external callbacks fail closed as `oob_external_blind_webhook_only`).
+  const { readbackBodies, probeReadbackBody } = oobReadbackBodiesOf(
+    host,
+    probeReadback,
+    controlReadback,
+  )
   const kernelCustody = injection
-    ? settleOobKernelCustody(host, oobVulnClass, canary, [inertTwin, injection])
+    ? settleOobKernelCustody(host, oobVulnClass, canary, [inertTwin, injection], readbackBodies)
     : null
   // R3-05: forward K4's boundary tier to the host OOB events of this token so the single-hop `oob` receipt rule
   // (which rejects blind external callbacks) sees the same host-attested boundary the kernel proved.
@@ -334,12 +377,14 @@ export async function handleProveOob(
   const missingEvidence = [...missing]
   const ok = check.passed && missingEvidence.length === 0 && kernelCustody?.confirmed === true
   // Secret-free SSRF canary diagnostics (booleans only); the kernel verdict above is what decides.
+  const rawProbeBody = injection
+    ? (host.transcript.body(injection.exchangeId) ?? injection.body)
+    : null
   const ssrfCanaryEvidence = summarizeOobSsrfCanaries(
     canary,
     host.runId,
     ssrfCanaries,
-    // Host-side raw body: the worker-visible view scrubs long hex, which would hide an echoed secret.
-    injection ? (host.transcript.body(injection.exchangeId) ?? injection.body) : null,
+    probeReadbackBody ? `${rawProbeBody ?? ''}\n${probeReadbackBody}` : rawProbeBody,
   )
   const mintEntry = {
     exchangeId: handle.exchangeId,
@@ -350,14 +395,18 @@ export async function handleProveOob(
     status: null,
     durationMs: 0,
   }
+  const handleUrls = enrichOobHandleWithCanaries(handle, ssrfCanaries)
   return host.scrubRecord({
     ok,
     confirmed: ok,
     claim,
     endpoint: injection?.pathAndQuery ?? null,
-    token: handle.token,
-    url: handle.url,
-    dnsHost: handle.dnsHost,
+    token: handleUrls.token,
+    url: handleUrls.url,
+    ...(handleUrls.readbackUrl ? { readbackUrl: handleUrls.readbackUrl } : {}),
+    ...(handleUrls.readbackJsonUrl ? { readbackJsonUrl: handleUrls.readbackJsonUrl } : {}),
+    ...(handleUrls.imdsUrl ? { imdsUrl: handleUrls.imdsUrl } : {}),
+    dnsHost: handleUrls.dnsHost,
     hit,
     ...(kernelCustody ? { kernelCustody } : {}),
     ...(ssrfCanaryEvidence ? { ssrfCanaries: ssrfCanaryEvidence } : {}),
@@ -367,7 +416,9 @@ export async function handleProveOob(
     exchanges: {
       mint: handle.exchangeId,
       inertControl: inertTwin?.exchangeId ?? null,
+      ...(controlReadback ? { controlReadback: controlReadback.exchangeId } : {}),
       injection: injection?.exchangeId ?? null,
+      ...(probeReadback ? { probeReadback: probeReadback.exchangeId } : {}),
       wait: wait.exchangeId ?? wait.checkExchangeId ?? null,
     },
     rejectedBy: ok
@@ -392,7 +443,9 @@ export async function handleProveOob(
           ]
         : []),
       ...(inertTwin ? [proofEntry('oob_inert_control', inertTwin)] : []),
+      ...(controlReadback ? [proofEntry('oob_control_readback', controlReadback)] : []),
       ...(injection ? [proofEntry('oob_injection', injection)] : []),
+      ...(probeReadback ? [proofEntry('oob_probe_readback', probeReadback)] : []),
       ...(wait.exchangeId
         ? [
             {

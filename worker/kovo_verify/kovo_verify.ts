@@ -100,7 +100,12 @@ const HTTP_OPTION_KEYS = new Set(['as', 'persona', 'session', 'role', 'arm', 'is
 /** 2nd arg of a body verb is options only when it is a non-empty plain object of known option keys (and any `role`/`arm` is a real arm label) — so a JSON body like `{ role: 'admin' }` stays a body. */ function isHttpOptionsShape(v: unknown): v is HttpOptions { if (!v || typeof v !== 'object' || Array.isArray(v)) return false; const r = v as Record<string, unknown>, keys = Object.keys(r); return keys.length > 0 && keys.every(k => HTTP_OPTION_KEYS.has(k)) && ['role', 'arm'].every(k => r[k] === undefined || r[k] === 'readback' || normalizeSessionGroupRole(r[k]) !== null) }
 export function makeHttpApi(call: HttpCall): HttpApi { const verb = (method: string): HttpCall => (input, options) => call(input, { ...(options ?? {}), method }), bodyVerb = (method: string): HttpBodyCall => (input, b, o) => o !== undefined || (b !== undefined && !isHttpOptionsShape(b)) ? call(input, { ...(o ?? {}), ...(b !== undefined ? { body: b as HttpOptions['body'] } : {}), method }) : call(input, { ...((b as HttpOptions | undefined) ?? {}), method }), api = ((input: HttpTarget, options?: HttpOptions) => call(input, options)) as HttpApi; return Object.assign(api, { request: (input: HttpTarget, options?: HttpOptions) => call(input, options), send: (input: HttpTarget, options?: HttpOptions) => call(input, options), get: verb('GET'), head: verb('HEAD'), options: verb('OPTIONS'), delete: verb('DELETE'), post: bodyVerb('POST'), put: bodyVerb('PUT'), patch: bodyVerb('PATCH') }) }
 /** HTTP option preflight: `role`/`arm: 'readback'` → clean control arm (as `ch.readback`); blank request header keys rejected; capability + capabilityHeaderName normalized. */ export function preflightHttpShape(o: HttpOptions, op = 'http', sealedWithoutDefaultHeader: (handle: string) => boolean = () => false): { arm?: string; sessionGroupRole?: string; capability?: string | CapabilityInjectionSpec; capabilityHeaderName?: string; capabilityBodyField?: string } { if (o.headers && Object.keys(o.headers).some(k => !k.trim())) throw new KovoSdkPreflightError('empty_header_name', op, 'headers', 'request headers contain an empty header name; remove the blank key or pass a non-empty HTTP header name.'); const rb = o.role === 'readback' || o.arm === 'readback', nArm = o.arm === undefined ? undefined : normalizeSessionGroupRole(o.arm) ?? o.arm, nRole = o.role === undefined ? undefined : normalizeSessionGroupRole(o.role) ?? o.role, arm = rb ? 'control' : nArm ?? (nRole === 'control' || o.isControl === true || o.control === true ? 'control' : undefined), role = rb ? 'control' : nRole ?? arm, capability = preflightCapabilityInjection(o.capability, op, o.capabilityTarget), spec = capability && typeof capability === 'object' ? capability : undefined; const tgt = spec?.target ?? o.capabilityTarget, capabilityHeaderName = capability !== undefined ? normalizeHeaderName(o.capabilityHeaderName, op, 'capabilityHeaderName', tgt === 'header' && !spec?.headerName) : undefined; if (capability !== undefined && tgt === 'header' && !spec?.headerName && !capabilityHeaderName && sealedWithoutDefaultHeader(spec?.handle ?? String(capability))) throw new KovoSdkPreflightError('empty_header_name', op, 'capability.headerName', 'target "header" needs a header name and this sealed capability has no defaultHeaderName — pass { handle, target: "header", headerName: "X-Api-Key" } or capabilityHeaderName, or omit target to use the sealed default placement.'); const capabilityBodyField = capability !== undefined && isBodyTarget(tgt) && !spec?.bodyField ? normalizeBodyField(o.capabilityBodyField ?? o.capabilityJsonPath, op, o.capabilityBodyField === undefined && o.capabilityJsonPath !== undefined ? 'capabilityJsonPath' : 'capabilityBodyField') : undefined; return { ...(arm ? { arm } : {}), ...(role ? { sessionGroupRole: role } : {}), ...(capability !== undefined ? { capability } : {}), ...(capabilityHeaderName ? { capabilityHeaderName } : {}), ...(capabilityBodyField ? { capabilityBodyField } : {}) } }
-const PROOF_NEST_KEYS = new Set(['control', 'probe', 'variant', 'baseline', 'ablation', 'before', 'after', 'attacker', 'victim', 'requests', 'steps', 'arms', 'options', 'controlOptions', 'control_options', 'probeOptions', 'probe_options', 'mutation', 'write', 'readRoute', 'read_route', 'route', 'probeRoute', 'probe_route', 'target', 'inject', 'serialRequest', 'serial_request'])
+const PROOF_NEST_KEYS = new Set([
+  'control', 'probe', 'variant', 'baseline', 'ablation', 'before', 'after', 'attacker', 'victim',
+  'requests', 'steps', 'arms', 'options', 'controlOptions', 'control_options', 'probeOptions',
+  'probe_options', 'mutation', 'write', 'readRoute', 'read_route', 'route', 'probeRoute',
+  'probe_route', 'target', 'inject', 'readback', 'serialRequest', 'serial_request',
+])
 export function normalizeProofCapabilities(val: unknown, depth = 0): unknown { if (depth > 6 || !val || typeof val !== 'object') return val; if (Array.isArray(val)) return val.map(v => normalizeProofCapabilities(v, depth + 1)); const out: Record<string, unknown> = { ...(val as Record<string, unknown>) }; if (out.capability !== undefined) out.capability = normalizeCapabilityInjection(out.capability); for (const k of Object.keys(out)) if (PROOF_NEST_KEYS.has(k) && out[k] && typeof out[k] === 'object') out[k] = normalizeProofCapabilities(out[k], depth + 1); return out }
 /** Crypto arg aliases — runtime mirror of `../rpc-contract.ts` normalizeHmacSignArgs / normalizeHashArgs precedence (parity-tested); alg/encoding are forwarded only when given so host defaults apply. */ const HMAC_HANDLE_KEYS = ['secretHandle', 'handle', 'capability', 'keyHandle', 'secret', 'key', 'secret_handle'] as const, HASH_HANDLE_KEYS = ['inputHandle', 'handle', 'capability', 'secretHandle', 'keyHandle', 'sourceHandle'] as const, PAYLOAD_KEYS = ['payload', 'data', 'body', 'message', 'input'] as const, firstPresent = (r: Record<string, unknown>, keys: readonly string[]): unknown => { for (const k of keys) if (r[k] !== undefined && r[k] !== null) return r[k]; return undefined }
 const resolveCapHandle = (value: unknown): string => { const u = unwrapCapabilityHandle(value); return typeof u === 'string' ? u : '' }, normalizePayloadStr = (value: unknown): string => typeof value === 'string' ? value : value === undefined || value === null ? '' : JSON.stringify(value)
@@ -388,18 +393,111 @@ export async function proveDifferentialVia(host: ProofHost, input: unknown): Pro
   if (ex) res.exchanges = { control: ex.control.map(hydrateExchange), variant: ex.variant.map(hydrateExchange) }; return res }
 export const proveInjectionVia = (host: ProofHost, i: unknown) => callProofVia<InjectionDifferentialProof>(host, 'prove.injection', i,
   'prove_injection_differential requires { control, probe, expectedOutput?, vulnClass? }.', 70_000, ['control', 'probe'])
+/**
+ * Optional 2-step readback request executed identically for both the inert control and live probe arms of
+ * `ctx.prove.oob`; supports `{{probe.<jsonPath>}}` interpolation from each arm's recorded JSON response.
+ */
+export interface OobReadbackStepInput {
+  target?: HttpTarget
+  url?: string
+  path?: string
+  method?: string
+  headers?: Record<string, string>
+  query?: Record<string, unknown>
+  body?: string | Record<string, unknown> | unknown[]
+  json?: unknown
+  persona?: string
+  as?: string
+}
+
+/** Function-form `prove.oob` start handle: `url` defaults to readback (`/r/<token>`) alongside JSON & IMDS URLs. */
+export interface OobStartHandle extends OobHandle {
+  readbackUrl?: string
+  readbackJsonUrl?: string
+  imdsUrl?: string
+  imdsBaseUrl?: string
+}
+
+/**
+ * Extended `ctx.prove.oob` input supporting `{{canaryUrl}}` (defaults to readback `/r/<token>` for SSRF),
+ * `{{readbackUrl}}`, `{{readbackJsonUrl}}` (`/r/<token>.json`), `{{imdsUrl}}`, and optional 2-step `readback`.
+ */
+export interface OobProveInput {
+  vulnClass?: string
+  inject:
+    | ((canary: OobStartHandle) => Promise<unknown> | unknown)
+    | (Omit<OobInjectionInput, 'body'> & {
+        body?: string | Record<string, unknown> | unknown[]
+        json?: unknown
+        persona?: string
+        readback?: string | OobReadbackStepInput
+      })
+  readback?: string | OobReadbackStepInput
+  persona?: string
+  token?: string
+  timeoutMs?: number
+  immediateMs?: number
+  windowMs?: number
+  message?: string
+}
+
 export async function proveOobCallbackVia(host: ProofHost, input: unknown): Promise<OobCallbackProof> {
-  const raw = input as ProveIn, timeoutMs = Number(raw.timeoutMs ?? 6_000), inject = raw.inject; let res: OobCallbackProof
-  const num = (k: string) => (raw[k] !== undefined ? { [k]: Number(raw[k]) } : {}), str = (k: string, v = raw[k]) => (v ? { [k]: v } : {})
+  const raw = input as ProveIn
+  const timeoutMs = Number(raw.timeoutMs ?? 6_000)
+  const inject = raw.inject
+  let res: OobCallbackProof
+  const num = (k: string) => (raw[k] !== undefined ? { [k]: Number(raw[k]) } : {})
+  const str = (k: string, v = raw[k]) => (v ? { [k]: v } : {})
   if (typeof inject === 'function') {
-    const started = await host.callRpc('prove.oob', { phase: 'start', ...str('token'), ...num('immediateMs'), ...num('windowMs') },
-      30_000) as { handle: OobHandle; subscription: object }
-    const injected = await Promise.resolve().then(() => inject(started.handle)).then(v => str('injection', v),
-      (e: unknown) => str('injectionError', e instanceof Error ? e.message : 'OOB injection failed.'))
-    res = await host.callRpc('prove.oob', { phase: 'finish', handle: started.handle, subscription: started.subscription, ...injected,
-      ...num('immediateMs'), timeoutMs, ...str('message') }, timeoutMs + 15_000) as OobCallbackProof
-  } else res = await host.callRpc('prove.oob', normalizeProofCapabilities(raw) as ProveIn, timeoutMs + 20_000) as OobCallbackProof
-  settleProof(host, res, res.claim ? [res.claim] : [], false); return res }
+    const startArgs = {
+      phase: 'start',
+      ...str('token'),
+      ...str('vulnClass'),
+      ...str('vuln_class'),
+      ...str('persona'),
+      ...str('as'),
+      ...str('as_persona'),
+      ...num('immediateMs'),
+      ...num('windowMs'),
+    }
+    const started = (await host.callRpc('prove.oob', startArgs, 30_000)) as {
+      handle?: OobStartHandle
+      subscription?: object
+    }
+    if (!started?.handle) {
+      res = started as unknown as OobCallbackProof
+      settleProof(host, res, res.claim ? [res.claim] : [], false)
+      return res
+    }
+    const injected = await Promise.resolve()
+      .then(() => inject(started.handle!))
+      .then(
+        v => str('injection', v),
+        (e: unknown) => str('injectionError', e instanceof Error ? e.message : 'OOB injection failed.'),
+      )
+    const finishArgs = {
+      phase: 'finish',
+      handle: started.handle,
+      subscription: started.subscription ?? {},
+      ...injected,
+      ...str('vulnClass'),
+      ...str('vuln_class'),
+      ...str('readback'),
+      ...str('inertControl'),
+      ...str('control'),
+      ...str('controlReadback'),
+      ...num('immediateMs'),
+      timeoutMs,
+      ...str('message'),
+    }
+    res = (await host.callRpc('prove.oob', finishArgs, timeoutMs + 15_000)) as OobCallbackProof
+  } else {
+    const payload = normalizeProofCapabilities(raw) as ProveIn
+    res = (await host.callRpc('prove.oob', payload, timeoutMs + 20_000)) as OobCallbackProof
+  }
+  settleProof(host, res, res.claim ? [res.claim] : [], false)
+  return res
+}
 type ProveIn = Record<string, unknown>; const proveArg = (m: string, i: unknown): ProveIn => {
   if (i && typeof i === 'object' && !Array.isArray(i)) return i as ProveIn; throw new Error(`ctx.prove.${m} requires an argument object.`) }
 /** `ctx.prove` = universal + non-AuthZ (`prove.differential` boolean|timing, `prove.injection`, `prove.oob`); SDK + reproducer parity. */
@@ -619,7 +717,9 @@ export class VerifyContext {
   get prove(): VerifyProveApi { return this._prove ??= createVerifyProveApi(this.proofHost) }
   promoteCapability(input: PromoteCapabilityInput): Promise<PromotedArm> { return promoteCapabilityVia(this.proofHost, input) }
   prove_boolean_or_timing_diff(i: BooleanOrTimingDiffInput | Record<string, unknown>) { return proveDifferentialVia(this.proofHost, i) }
-  prove_oob_callback(i: OobCallbackInput | Record<string, unknown>) { return proveOobCallbackVia(this.proofHost, i) }
+  prove_oob_callback(i: OobProveInput | Record<string, unknown>) {
+    return proveOobCallbackVia(this.proofHost, i)
+  }
   async prove_race_burst(input: RaceBurstInput | Record<string, unknown>): Promise<RaceBurstProof> {
     const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>, reqCount = Array.isArray(raw.requests) ? raw.requests.length : 0
     const res = hydrateFields(await this.callRpc('prove.race', normalizeProofCapabilities(raw) as Record<string, unknown>, Math.max(40_000, Math.min(80_000, 25_000 + reqCount * 2_000))) as Record<string, unknown>, ['baseline', 'post', 'serial', 'serialPost']) as unknown as RaceBurstProof
@@ -633,7 +733,18 @@ export class VerifyContext {
   prove_injection_differential(i: InjectionDifferentialInput | Record<string, unknown>) { return proveInjectionVia(this.proofHost, i) }
   prove_signed_url_mint(input: SignedUrlMintInput | Record<string, unknown>): Promise<SignedUrlMintProof> { return this.callProof<SignedUrlMintProof>('prove.signedUrlMint', input, 'prove_signed_url_mint requires { control, probe } (or route + controlBody/probeBody, or controlExchangeId/probeExchangeId).', 70_000, ['control', 'probe']) }
   proveAccessBoundary(i: AccessBoundaryInput | Record<string, unknown>) { return this.prove_access_boundary(i) }; provePersistedMutation(i: PersistedMutationInput | Record<string, unknown>) { return this.prove_persisted_mutation(i) }; proveBooleanOrTimingDiff(i: BooleanOrTimingDiffInput | Record<string, unknown>) { return this.prove_boolean_or_timing_diff(i) }
-  proveInjectionDifferential(i: InjectionDifferentialInput | Record<string, unknown>) { return this.prove_injection_differential(i) }; proveSignedUrlMint(i: SignedUrlMintInput | Record<string, unknown>) { return this.prove_signed_url_mint(i) }; proveOobCallback(i: OobCallbackInput | Record<string, unknown>) { return this.prove_oob_callback(i) }; proveRaceBurst(i: RaceBurstInput | Record<string, unknown>) { return this.prove_race_burst(i) }
+  proveInjectionDifferential(i: InjectionDifferentialInput | Record<string, unknown>) {
+    return this.prove_injection_differential(i)
+  }
+  proveSignedUrlMint(i: SignedUrlMintInput | Record<string, unknown>) {
+    return this.prove_signed_url_mint(i)
+  }
+  proveOobCallback(i: OobProveInput | Record<string, unknown>) {
+    return this.prove_oob_callback(i)
+  }
+  proveRaceBurst(i: RaceBurstInput | Record<string, unknown>) {
+    return this.prove_race_burst(i)
+  }
   result(input: { title: string; severity?: string; description?: string }): ProofResult { if (!input.title || !input.title.trim()) throw new Error('Proof result requires a title.'); return { sdk: 'kovo_verify.ts', nonce: this.nonce, title: input.title.slice(0, 300), severity: (input.severity ?? 'high').slice(0, 32), ...(input.description ? { description: input.description.slice(0, 4000) } : {}), claims: this.effectiveClaims() } }
 }
 export interface VerificationScript { setup?(ctx: VerifyContext): Promise<void> | void; verify(ctx: VerifyContext): Promise<ProofResult | unknown> | ProofResult | unknown; cleanup?(ctx: VerifyContext): Promise<void> | void }

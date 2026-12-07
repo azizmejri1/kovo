@@ -284,16 +284,27 @@ function echoedSecret(body: string, sha256: string): string | null {
   return null
 }
 
+/** Optional host-recorded 2-step readback response bodies paired with the probe and inert control arms. */
+export interface OobReadbackBodies {
+  readonly probeReadbackBody?: string | null
+  readonly controlReadbackBody?: string | null
+}
+
+const combineResponseBodies = (primary: string, readback?: string | null): string =>
+  readback ? (primary ? `${primary}\n${readback}` : readback) : primary
+
 /**
  * Tier A / Tier B boundary evidence for the kernel from broker receipts on the carriers the probe sent: a
- * `readback_served` receipt (single-send token) whose attested secret the probe response echoes, and every
- * `imds_hit` receipt on a carried IMDS sentinel token. Receipts on an arm's own carrier keep that arm's kernel
- * token so the kernel's own-token vetoes still fire. `undefined` (blind external callback) when none exist.
+ * `readback_served` receipt (single-send token) whose attested secret the probe (or host-recorded probe readback)
+ * response echoes, and every `imds_hit` receipt on a carried IMDS sentinel token. Receipts on an arm's own carrier
+ * keep that arm's kernel token so the kernel's own-token vetoes still fire. `undefined` (blind external callback)
+ * when none exist.
  */
 function boundaryOf(
   collector: HostOobCollectorCustody,
   live: Carrier,
   control: Carrier | undefined,
+  readbackBodies?: OobReadbackBodies,
 ): OobBoundaryEvidence | undefined {
   const tokenOf = (c: Carrier): string =>
     c.token === live.token
@@ -309,7 +320,14 @@ function boundaryOf(
     receivedAtMs: r.receivedAtMs,
     servedSecretSha256: r.servedSecretSha256,
   })
-  const probeBody = live.fact.rawResponseBody ?? ''
+  const probeBody = combineResponseBodies(
+    live.fact.rawResponseBody ?? '',
+    readbackBodies?.probeReadbackBody,
+  )
+  const controlBody = combineResponseBodies(
+    control?.fact.rawResponseBody ?? '',
+    readbackBodies?.controlReadbackBody,
+  )
   const carried = [...new Map(carriersOf(live.fact, collector).map(c => [c.token, c])).values()]
   let readback: OobBoundaryEvidence['readback'] = null
   for (const c of carried) {
@@ -333,7 +351,7 @@ function boundaryOf(
     probeRequestText: requestText(live.fact),
     probeResponseBody: probeBody,
     controlRequestText: control ? requestText(control.fact) : '',
-    controlResponseBody: control?.fact.rawResponseBody ?? '',
+    controlResponseBody: controlBody,
   }
 }
 
@@ -366,6 +384,7 @@ export function assembleOobCustodyFromTrace(
   facts: readonly Readonly<HostExchangeFact>[],
   collector: HostOobCollectorCustody | undefined,
   runId = 'verify_finding',
+  readbackBodies?: OobReadbackBodies,
 ): {
   readonly request: NonAuthzCustodyRequest
   readonly facts: readonly Readonly<HostExchangeFact>[]
@@ -388,7 +407,7 @@ export function assembleOobCustodyFromTrace(
     c => c.role === 'inert' && c.token !== live.token && c.fact.exchangeId !== live.fact.exchangeId,
   )
   const control = inert.find(c => sameShape(c, live)) ?? inert[0]
-  const boundary = boundaryOf(collector, live, control)
+  const boundary = boundaryOf(collector, live, control, readbackBodies)
   const probe = armOf(live, collector)
   return {
     request: {

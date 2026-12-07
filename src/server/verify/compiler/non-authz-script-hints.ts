@@ -12,9 +12,10 @@
  *   - `sqli_error`: database error text alone never confirms (the kernel needs a host-stamped boolean pair or a timing
  *     dose), so the hint relabels the proof as `sqli_boolean` with the exact booleanDiff example, or names
  *     `blind_time_sqli` + `ctx.prove.timingDiff` for blind queries.
- *   - `ssrf` / `xxe` / `blind_oob`: the object-form `ctx.prove.oob` call with the `{{canaryUrl}}` placeholder, the
- *     `vulnClass`, and a non-owner member `persona` (authenticated URL-import endpoints reject anonymous injections;
- *     owner/admin personas fail the host `oob_privileged_persona_forbidden` gate).
+ *   - `ssrf` / `xxe` / `blind_oob`: the object-form `ctx.prove.oob` call with `{{canaryUrl}}` (which renders as
+ *     readback-capable `/r/<token>` for SSRF), companion `{{readbackUrl}}` / `{{readbackJsonUrl}}` / `{{imdsUrl}}`
+ *     placeholders, optional 2-step `readback` choreography (`{{probe.<jsonPath>}}`), `vulnClass`, and a non-owner
+ *     member `persona` (owner/admin personas fail the host `oob_privileged_persona_forbidden` gate).
  *
  * `compute_expr` (`ssti` / `cmdi` / `code_eval`, plus free-form aliases such as `template_injection`) teaches the exact
  * `ctx.prove.injection` example from `differential-arg-shaping.ts`: a benign literal control and a probe whose same
@@ -57,10 +58,16 @@ const oobObjectFormHint = (oracle: string): string =>
   `{ target: '/<route>', method: 'POST', body: ${OOB_INJECT_BODY[oracle]}, persona: '<non-owner>' } }). Use a ` +
   'non-owner member persona (owner/admin fail oob_privileged_persona_forbidden); anon only if public.'
 
+const oobSsrfHint = (): string =>
+  `verify_finding({ oracle: "ssrf", script }): await ctx.prove.oob({ vulnClass: 'ssrf', inject: ` +
+  `{ target: '/<r>', method: 'POST', body: { url: '{{canaryUrl}}' }, persona: '<non-owner>', ` +
+  `readback: { target } } }); {{readbackUrl}}/{{readbackJsonUrl}}/{{imdsUrl}}; ` +
+  'non-owner member persona (oob_privileged_persona_forbidden)'
+
 const ORACLE_HINT: Readonly<Record<string, () => string>> = Object.freeze({
   sqli_error: () =>
     `No error-only proof. "sqli_boolean": ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}; blind: blind_time_sqli+ctx.prove.timingDiff`,
-  ssrf: () => oobObjectFormHint('ssrf'),
+  ssrf: () => oobSsrfHint(),
   xxe: () => oobObjectFormHint('xxe'),
   blind_oob: () => oobObjectFormHint('blind_oob'),
 })

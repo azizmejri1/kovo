@@ -89,9 +89,11 @@ const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string
     '{control, probe} with {{expr}} (SSTI/CMDi/code eval: 2 host-minted math challenges); stored / workflow 2-step: ' +
     "{storeRequest: {method, path, json: {..: '{{expr}}'}}, triggerRequest: {path}} (host stores then renders each)",
   oob:
-    "{inject: c => ... c.url / c.dnsHost} or {inject: {target, method, body: {url: '{{canaryUrl}}'}, persona}} " +
-    '(object body is sent as JSON; {{canaryUrl}}/{{canaryHost}} render in object-form target/body; ' +
-    'SSRF/XXE/blind OOB host HMAC callback)',
+    "{inject: c => ... c.url / c.readbackUrl / c.readbackJsonUrl / c.imdsUrl / c.dnsHost} or " +
+    "{inject: {target, method, body: {url: '{{canaryUrl}}'}, persona, readback?: {target, method}}} " +
+    '(object body is sent as JSON; {{canaryUrl}} defaults to readback for SSRF; ' +
+    '{{readbackUrl}}/{{readbackJsonUrl}}/{{imdsUrl}}/{{canaryHost}} render in target/body; ' +
+    'optional readback step interpolates {{probe.<jsonPath>}} for 2-step stored fetch)',
 })
 /**
  * CWE-306 `missing_authentication` Mode D recipe (the `nextHint` / blueprint brief for every non-script citation): the
