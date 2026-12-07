@@ -31,12 +31,20 @@ import {
   computeExprProveRecipe,
   queryDiffProveRecipe,
   mintStaticOpModules,
+  interleaveFairShare,
   noteModule,
   plannedModuleBrief,
+  planProtocolUnits,
+  routeTierTrack,
+  SWARM_PROTOCOL_UNIT_PREFIX,
   SWARM_UNIT_TIER,
+  swarmClaimKey,
+  swarmModuleIsDead,
+  withTrack,
   type PlannedModules,
   type SwarmModuleSignal,
   type SwarmUnitTier,
+  type SwarmUnitTrack,
 } from './swarm-unit-planning.ts'
 
 export interface SwarmWireRecipe {
@@ -91,6 +99,7 @@ export type SwarmTruncationKind =
   | 'observations'
   | 'tenants'
   | 'blueprints'
+  | 'auditedFiles'
 
 export type SwarmBlackboardEvent =
   | { readonly kind: 'tenant_attested'; readonly tenantId: string }
@@ -115,11 +124,13 @@ export const DEFAULT_SWARM_BLACKBOARD_LIMITS = Object.freeze({
   maxAntipatterns: 512,
   maxObservations: 4_000,
   maxBlueprints: SWARM_MAX_BLUEPRINT_UNITS,
+  maxAuditedFiles: 20_000,
 })
 export type SwarmBlackboardLimits = {
   readonly [K in keyof typeof DEFAULT_SWARM_BLACKBOARD_LIMITS]: number
 }
-export const DEFAULT_SWARM_CLAIM_LEASE_MS = 10 * 60_000
+/** Abandoned-worker recovery lease: live workers renew it every turn (`touchLease`), so only a stalled holder lapses. */
+export const DEFAULT_SWARM_CLAIM_LEASE_MS = 5 * 60_000
 
 export interface SwarmBlackboardOptions {
   readonly limits?: Partial<SwarmBlackboardLimits>
@@ -141,16 +152,20 @@ export interface SwarmBlackboardSnapshot {
   readonly truncated: Readonly<Partial<Record<SwarmTruncationKind, number>>>
 }
 
-export { routeModuleOf, SWARM_UNIT_TIER }
-export type { SwarmModuleSignal, SwarmUnitTier }
+export {
+  routeModuleOf,
+  SWARM_PROTOCOL_UNIT_PREFIX,
+  SWARM_UNIT_TIER,
+  swarmClaimKey,
+  swarmModuleIsDead,
+}
+export type { SwarmModuleSignal, SwarmUnitTier, SwarmUnitTrack }
 
 /** Bounded, string-only error excerpt for structured tool errors and telemetry. */
 export function swarmErrorText(err: unknown, maxChars = 200): string {
   const text: string = err instanceof Error ? err.message : String(err)
   return text.slice(0, maxChars)
 }
-
-export const swarmClaimKey = (origin: string, module: string): string => `${origin}::${module}`
 
 export interface SwarmWorkUnit {
   readonly origin: string
@@ -162,6 +177,8 @@ export interface SwarmWorkUnit {
   readonly routeModule?: string
   /** Max `structuralPriorityTier` (0..17) of the hypotheses a `hyp/*` unit binds (fair `bp/*` admission). */
   readonly structuralPriorityTier?: number
+  /** Weighted fair-share scheduling track (`interleaveFairShare`); untracked units ride `rest`. */
+  readonly track?: SwarmUnitTrack
 }
 
 /** Prefix of the streaming Code Auditor's Exploit Blueprint units (claimed ahead of every planned unit). */
@@ -201,8 +218,6 @@ export const blueprintCanonicalKey = (
 
 /** Prefix of the Tier-0 white-box sink-hypothesis units (one per sink family x route cluster). */
 export const SWARM_HYPOTHESIS_UNIT_PREFIX = 'hyp/'
-/** Prefix of the Tier-1 protocol cluster units (one per origin x transport). */
-export const SWARM_PROTOCOL_UNIT_PREFIX = 'proto/'
 
 /** Structural view of a compiled sink hypothesis (`CompiledSinkHypothesis`; kernel lead, never a finding). */
 export interface SwarmSinkHypothesisRef {
@@ -314,49 +329,6 @@ function planHypothesisUnits(
   }))
 }
 
-/** Tier-1 units: one per (origin, transport) cluster with at least one operation, mutation-dense clusters first. */
-function planProtocolUnits(
-  origins: readonly string[],
-  clusters: readonly SwarmProtocolCluster[],
-): SwarmWorkUnit[] {
-  const inScope = new Set(origins)
-  return clusters
-    .filter(c => c.operations > 0 && inScope.has(c.origin))
-    .sort((a, b) => b.mutations - a.mutations || b.operations - a.operations)
-    .map(c => {
-      const module = `${SWARM_PROTOCOL_UNIT_PREFIX}${c.transport}`
-      return {
-        origin: c.origin,
-        module,
-        claimKey: swarmClaimKey(c.origin, module),
-        brief:
-          `Tier-1 protocol cluster ${c.transport} on ${c.origin}: ${c.operations} operation(s), ${c.mutations} ` +
-          'mutating. Enumerate them with ctx.actions() in run_sandbox_script and exercise each mutation across personas.',
-      }
-    })
-}
-
-const NOT_FOUND_STATUS = 404
-
-/**
- * A module is dead on an origin when its observed traffic carries at least one status and every observed status is
- * 404 (unmounted / marketing-only surface). Unobserved modules are never dead.
- */
-export function swarmModuleIsDead(
-  observations: ReadonlyArray<Pick<SwarmObservation, 'origin' | 'pathTemplate' | 'status'>>,
-  origin: string,
-  module: string,
-): boolean {
-  let seen = false
-  for (const o of observations) {
-    if (o.origin !== origin || o.status === undefined) continue
-    if (routeModuleOf(o.pathTemplate) !== module) continue
-    if (o.status !== NOT_FOUND_STATUS) return false
-    seen = true
-  }
-  return seen
-}
-
 /** A source-derived (white-box) signal: planned only alongside white-box sink planning (`SwarmPlanOptions.hypotheses`). */
 export interface SwarmWhiteBoxSignal extends SwarmModuleSignal {
   readonly whiteBox: true
@@ -402,9 +374,9 @@ function routeTier(r: SwarmPlanRoute, family: string | undefined): SwarmUnitTier
  * per-origin rank, then origin order — so policy-lead / protocol-mutation modules run before plain GET surface.
  * Route-less origins get `/`. Signals re-rank existing modules; only `staticOp` signals with no live module mint
  * work (`mintStaticOpModules`). Protocol families past `SWARM_MAX_OPS_PER_PROTOCOL_UNIT` ops split into bounded
- * op-domain chunks. Observed all-404 modules rank after every live module. After the first origin-coverage wave come
- * the Tier-0 `hyp/*` sink-hypothesis units (white-box runs) and the Tier-1 `proto/*` protocol cluster units, then the
- * remaining modules; pre-planned `plan.leadUnits` (Tier-0 `autorize/*` anomaly units) precede everything.
+ * op-domain chunks. Observed all-404 modules rank after every live module. After the first origin-coverage wave, the
+ * tracks (`autorize` lead units, `policy-lead` / `proto` / `rest` route modules by tier, Tier-1 `proto/*` clusters,
+ * Tier-0 `hyp/*` `blueprint` units) merge by weighted fair share (`interleaveFairShare`, 3:2:2:2:1).
  */
 export function planSwarmWorkUnits(
   origins: readonly string[],
@@ -476,12 +448,23 @@ export function planSwarmWorkUnits(
     claimKey: swarmClaimKey(c.origin, c.module),
     ...(c.brief !== undefined ? { brief: c.brief } : {}),
   })
+  const routeTracks: Partial<Record<SwarmUnitTrack, SwarmWorkUnit[]>> = {}
+  const tracked = (c: (typeof cells)[number]) => ({
+    ...routeUnit(c),
+    track: routeTierTrack(c.rank),
+  })
+  for (const c of rest) (routeTracks[routeTierTrack(c.rank)] ??= []).push(tracked(c))
   return [
-    ...(plan.leadUnits ?? []),
-    ...firstRound.map(routeUnit),
-    ...hypothesisUnits,
-    ...planProtocolUnits(origins, plan.protocols ?? []),
-    ...rest.map(routeUnit),
+    ...firstRound.map(tracked),
+    ...interleaveFairShare({
+      ...routeTracks,
+      autorize: withTrack(plan.leadUnits ?? [], 'autorize'),
+      blueprint: withTrack(hypothesisUnits, 'blueprint'),
+      proto: [
+        ...withTrack(planProtocolUnits(origins, plan.protocols ?? []), 'proto'),
+        ...(routeTracks.proto ?? []),
+      ],
+    }),
   ]
 }
 
@@ -497,6 +480,8 @@ export class SwarmBlackboard {
   private readonly visited = new Set<string>()
   private readonly truncated: Partial<Record<SwarmTruncationKind, number>> = {}
   private readonly blueprints = new Set<string>()
+  /** Shared deduplicated audited-file ledger of the sharded Code Auditors (file -> first auditing worker). */
+  private readonly auditedFiles = new Map<string, string>()
   private readonly blueprintListeners = new Set<SwarmBlueprintListener>()
   private readonly listeners = new Set<(event: SwarmBlackboardEvent) => void>()
   private readonly findingListeners = new Set<(finding: SwarmConfirmedFinding) => void>()
@@ -611,6 +596,38 @@ export class SwarmBlackboard {
     this.visited.add(input.origin)
     this.emit({ kind: 'work_claimed', claim })
     return claim
+  }
+
+  /** Heartbeat: extend `workerId`'s live claim to `expiresAtMs` (false for a foreign, missing or lapsed claim). */
+  touchLease(key: string, expiresAtMs: number, workerId: string): boolean {
+    const held = this.claims.get(key)
+    if (!held || held.workerId !== workerId || this.now() - held.claimedAtMs >= held.leaseMs)
+      return false
+    this.claims.set(key, {
+      ...held,
+      leaseMs: Math.max(held.leaseMs, expiresAtMs - held.claimedAtMs),
+    })
+    return true
+  }
+
+  /** Board-clock lease deadline `ttlMs` from now (heartbeat renewals use the board clock). */
+  leaseExpiryFromNow(ttlMs: number = DEFAULT_SWARM_CLAIM_LEASE_MS): number {
+    return this.now() + ttlMs
+  }
+
+  /** Claims whose lease lapsed without a heartbeat (abandoned-worker recovery candidates). */
+  expiredClaims(): readonly SwarmWorkClaim[] {
+    const nowMs = this.now()
+    return [...this.claims.values()].filter(c => nowMs - c.claimedAtMs >= c.leaseMs)
+  }
+
+  /** First auditor of `file` wins; returns the earlier auditing worker when a different one already audited it. */
+  claimAuditedFile(file: string, workerId: string): string | null {
+    const prior = this.auditedFiles.get(file)
+    if (prior !== undefined) return prior === workerId ? null : prior
+    if (this.admit('auditedFiles', this.auditedFiles.size, 'maxAuditedFiles'))
+      this.auditedFiles.set(file, workerId)
+    return null
   }
 
   /** Release a claim held by `workerId` (no-op for a foreign or missing claim). */

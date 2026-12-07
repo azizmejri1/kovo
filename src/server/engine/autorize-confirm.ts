@@ -46,7 +46,11 @@ import {
 import type { AutorizeAnomaly } from './autorize-diff.ts'
 import { withReplayHeaderOverride } from './autorize-replay-helpers.ts'
 import { bindBaselineProbe, seedKindHints, victimReadbackReject } from './autorize-seed-binding.ts'
-import type { AutorizeReplayTransport } from './autorize-replay.ts'
+import {
+  mapAutorizePool,
+  resolveAutorizePoolConcurrency,
+  type AutorizeReplayTransport,
+} from './autorize-replay.ts'
 import type { WorldSetupTransport } from './engine-types.ts'
 import type { RunEntityFactory } from './entity-factory.ts'
 import { resolveMatrixSweepActors, type SweepActorProfile } from './principal-topology.ts'
@@ -77,6 +81,8 @@ export interface ConfirmAutorizeAnomaliesDeps {
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
   readonly onHelperFault?: (event: HelperFaultEvent) => void
   readonly onTakeoverLead?: (ticket: LlmTakeoverTicket) => void
+  /** Streams every unconfirmed dossier as it settles (pre-swarm -> `SwarmBlackboard` Tier-0 units). */
+  readonly onDossier?: (dossier: AutorizeAnomalyDossier) => void
   readonly now?: () => number
 }
 
@@ -125,7 +131,6 @@ export async function confirmAutorizeAnomalies(
   const now = deps.now ?? (() => Date.now())
   const startedAt = now()
   const actors = resolveMatrixSweepActors(deps.principals)
-  const rec = new AutorizeConfirmRecorder(deps.canaryRunId, deps.transport, actors.byId)
   const confirmed: MatrixTenancyCorroborationOutcome[] = []
   const findingIds: string[] = []
   const dossiers: AutorizeAnomalyDossier[] = []
@@ -134,9 +139,13 @@ export async function confirmAutorizeAnomalies(
   let attempted = 0
   let rejected = 0
   let setupWriteExchanges = 0
+  const pushDossier = (d: AutorizeAnomalyDossier): void => {
+    dossiers.push(d)
+    if (d.status !== 'confirmed') deps.onDossier?.(d)
+  }
+  const lanes = resolveAutorizePoolConcurrency(deps.anomalies.map(a => a.origin))
   const stopped = (): boolean =>
     Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
-
   const sandbox = createProposerSandbox({
     proposer: 'matrix-sweep-confirm',
     isEmpty: () => false,
@@ -157,7 +166,6 @@ export async function confirmAutorizeAnomalies(
       )
     },
   })
-
   const settleOutcome = (
     anomaly: AutorizeAnomaly,
     outcome: MatrixTenancyCorroborationOutcome,
@@ -180,7 +188,7 @@ export async function confirmAutorizeAnomalies(
           ...(persisted?.findingId ? { findingId: persisted.findingId } : {}),
         },
       )
-      dossiers.push(
+      pushDossier(
         makeAutorizeDossier(anomaly, {
           status: 'confirmed',
           hostExchangeIds: [...outcome.exchangeIds],
@@ -192,7 +200,7 @@ export async function confirmAutorizeAnomalies(
     }
     rejected += 1
     if (outcome.rejectedBy) rejectedReasons.push(`${outcome.oracleId}:${outcome.rejectedBy}`)
-    dossiers.push(
+    pushDossier(
       makeAutorizeDossier(anomaly, {
         status: 'rejected',
         hostExchangeIds: [...outcome.exchangeIds],
@@ -202,13 +210,12 @@ export async function confirmAutorizeAnomalies(
       }),
     )
   }
-
   let learnedRecipes = false
   const learnRecipes = (): void => {
     if (learnedRecipes) return
     learnedRecipes = true
     deps.entityFactory.learnFromVault({
-      listTemplates: () => deps.vault.listTemplates().filter(f => f.isMutation),
+      listTemplates: () => deps.vault.listTemplates(),
     })
   }
   const runStage = async (
@@ -219,90 +226,88 @@ export async function confirmAutorizeAnomalies(
     runner: (ctx: AutorizeAttemptCtx) => Promise<AutorizeAttemptStep>,
   ): Promise<void> => {
     if (!eligible || stopped()) return
+    // One attempt per anomaly (own recorder: the kernel transcript never mixes a concurrent attempt's exchanges).
+    const attempt = async (anomaly: AutorizeAnomaly): Promise<AutorizeAttemptStep> => {
+      const frame = deps.vault.getById(anomaly.captureId)
+      const { victimActor, attackerActor } = resolveAutorizeAnomalyActors(anomaly, actors)
+      const replayExIds = [anomaly.hostExchangeIds.variant, anomaly.hostExchangeIds.anon]
+      if (!frame || !victimActor || !attackerActor) {
+        return {
+          dossier: makeAutorizeDossier(anomaly, {
+            status: 'rejected',
+            hostExchangeIds: replayExIds,
+            rejectedBy: 'missing_capture_or_actor',
+            reason: 'Captured frame or actor profile unavailable for confirmation.',
+          }),
+        }
+      }
+      const ctx: AutorizeAttemptCtx = {
+        anomaly,
+        frame,
+        rec: new AutorizeConfirmRecorder(deps.canaryRunId, deps.transport, actors.byId),
+        vault: deps.vault,
+        entityFactory: deps.entityFactory,
+        victimActor,
+        attackerActor,
+        anonId: actors.anon.id,
+        baseHeaders: safeWireHeaders(frame.requestHeaders),
+        replayExIds,
+        noteSetupWrite: () => {
+          setupWriteExchanges += 1
+        },
+        noteReadFallback: () => {
+          learnRecipes()
+          deps.onEvent?.(...readFallbackEvent(anomaly))
+        },
+      }
+      return sandbox(
+        anomaly.operationKey,
+        attemptStage,
+        () => runner(ctx),
+        res => (res && 'dialectMismatch' in res ? res.dialectMismatch : null),
+      )
+    }
     await sandbox('*', stage, async () => {
       if (items.length > 0 && stage !== 'cross_tenant_writes') learnRecipes()
-      for (const anomaly of items) {
-        if (stopped()) break
-        const frame = deps.vault.getById(anomaly.captureId)
-        const { victimActor, attackerActor } = resolveAutorizeAnomalyActors(anomaly, actors)
-        const replayExIds = [anomaly.hostExchangeIds.variant, anomaly.hostExchangeIds.anon]
-        if (!frame || !victimActor || !attackerActor) {
-          dossiers.push(
-            makeAutorizeDossier(anomaly, {
-              status: 'rejected',
-              hostExchangeIds: replayExIds,
-              rejectedBy: 'missing_capture_or_actor',
-              reason: 'Captured frame or actor profile unavailable for confirmation.',
-            }),
-          )
-          continue
-        }
-        const ctx: AutorizeAttemptCtx = {
-          anomaly,
-          frame,
-          rec,
-          vault: deps.vault,
-          entityFactory: deps.entityFactory,
-          victimActor,
-          attackerActor,
-          anonId: actors.anon.id,
-          baseHeaders: safeWireHeaders(frame.requestHeaders),
-          replayExIds,
-          noteSetupWrite: () => {
-            setupWriteExchanges += 1
-          },
-          noteReadFallback: () => {
-            learnRecipes()
-            deps.onEvent?.(...readFallbackEvent(anomaly))
-          },
-        }
-        const step = await sandbox(
-          anomaly.operationKey,
-          attemptStage,
-          () => runner(ctx),
-          res => (res && 'dialectMismatch' in res ? res.dialectMismatch : null),
-        )
-        if (!step || 'dialectMismatch' in step) continue
-        if ('outcome' in step) settleOutcome(anomaly, step.outcome)
-        else if ('dossier' in step) dossiers.push(step.dossier)
+      // Bounded-parallel attempts; settled in anomaly order so findings / dossiers stay deterministic.
+      const steps = await mapAutorizePool(items, lanes, attempt, stopped)
+      steps.forEach((step, i) => {
+        if (!step || 'dialectMismatch' in step) return
+        if ('outcome' in step) settleOutcome(items[i]!, step.outcome)
+        else if ('dossier' in step) pushDossier(step.dossier)
         else {
           attempted += 1
           rejected += 1
           rejectedReasons.push(step.rejectedReason)
         }
-      }
+      })
       return true
     })
   }
-
   const readAnomalies = deps.anomalies.filter(
     a => a.kind === 'ANOMALY_CROSS_TENANT_READ' || a.kind === 'ANOMALY_TENANT_HEADER_SWAP',
   )
   const writeAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_CROSS_TENANT_WRITE')
   const rbacAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_INTRA_TENANT_RBAC')
   const unauthAnomalies = deps.anomalies.filter(a => a.kind === 'ANOMALY_UNAUTHENTICATED_EXPOSURE')
-
-  const hasCrossTenant = actors.pairs.length > 0
-  const hasIntraTenant = actors.intraActor !== null
-
   await runStage(
     'cross_tenant_reads',
     'cross_tenant_read',
-    hasCrossTenant || readAnomalies.length > 0,
+    actors.pairs.length > 0 || readAnomalies.length > 0,
     readAnomalies,
     attemptCrossTenantRead,
   )
   await runStage(
     'cross_tenant_writes',
     'cross_tenant_write',
-    hasCrossTenant || writeAnomalies.length > 0,
+    actors.pairs.length > 0 || writeAnomalies.length > 0,
     writeAnomalies,
     attemptCrossTenantWrite,
   )
   await runStage(
     'intra_tenant_rbac',
     'intra_tenant_rbac',
-    hasIntraTenant || rbacAnomalies.length > 0,
+    actors.intraActor !== null || rbacAnomalies.length > 0,
     rbacAnomalies,
     ctx => attemptIntraTenantRbac(ctx, deps.hostRolePremises ?? []),
   )
@@ -313,7 +318,6 @@ export async function confirmAutorizeAnomalies(
     unauthAnomalies,
     attemptUnauthenticatedExposure,
   )
-
   return Object.freeze({
     confirmed: Object.freeze(confirmed),
     findingIds: Object.freeze(findingIds),
