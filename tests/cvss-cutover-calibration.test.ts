@@ -26,6 +26,7 @@ import {
   withTenantProvenance,
 } from '../src/server/verify/confirmed-finding-copy.ts'
 import { createFindingSink } from '../src/server/verify/finding-sink.ts'
+import { buildReplayFindingPatch } from '../src/server/verify/inline/exec-verify.ts'
 import { bindConfirmedFindingIdentity } from '../src/server/verify/inline/exec-verify-finding-identity.ts'
 import {
   evaluateMatrixTenancyCorroboration,
@@ -231,6 +232,34 @@ test('pre-auth command injection calibrates to 9.8 Critical through the sink and
   } as unknown as Parameters<typeof bindConfirmedFindingIdentity>[2])
   assert.equal(bound.severity, 'critical', 'replay confirmation ignores the stale producer band')
   assert.equal(bound.cvssScore, 9.8)
+
+  const { patch } = buildReplayFindingPatch(
+    spec,
+    {
+      receipt: { mode: 'strict', ...kernelReceipt('command_injection', 'POST', path) },
+      exchanges: [],
+      exchangeIds: [],
+      evidencePayload: {},
+      outcome: { controlPassed: true, reason: 'confirmed', observed: 'confirmed' },
+    } as unknown as Parameters<typeof buildReplayFindingPatch>[1],
+    {
+      ...row!,
+      severity: 'low',
+      cvssScore: undefined,
+      cvssVector: undefined,
+      cvssComponents: undefined,
+    },
+    'confirmed',
+    'runtime_confirmed',
+    'replay',
+    [],
+  )
+  assert.equal(patch.severity, 'critical', 'the persisted replay patch keeps the calibrated band')
+  assert.equal(patch.cvssScore, 9.8)
+  assert.equal(patch.cvssVector, bound.cvssVector)
+  assert.ok(patch.cvssVector?.startsWith('CVSS:3.1/'))
+  assert.deepEqual(patch.cvssComponents, bound.cvssComponents)
+  assert.ok(patch.cvssComponents, 'CVSS components persisted on the confirmation patch')
 })
 
 test('unmapped confirmed classes carry the visible uncalibrated band, never a hardcoded high', () => {
