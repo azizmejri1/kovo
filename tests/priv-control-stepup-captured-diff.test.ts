@@ -55,7 +55,7 @@ import {
   shapeStepUpProbeVariants,
 } from '../src/server/verify/inline/step-up-shaping.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
-import { CAPTURED_SLOT_HOST_PAIR_COUNTER } from '../src/server/verify/inline/verify-prove-handlers-differential.ts'
+import { CAPTURED_SLOT_HOST_PAIR_COUNTER } from '../src/server/verify/inline/verify-prove-handlers-captured.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

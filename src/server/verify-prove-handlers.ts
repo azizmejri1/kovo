@@ -38,21 +38,19 @@ import {
   paramMapFromArmArgs,
   checkArmIdentityParity,
 } from './verify/inline/verify-prove-handlers-shared.ts'
-import { replaceParam } from './verify/inline/boolean-diff-arm-normalizer.ts'
-import {
-  checkTranscriptPrivilegedPersona,
-  rejectDifferential,
-} from './verify/inline/boolean-diff-style-ladder.ts'
+import { checkTranscriptPrivilegedPersona } from './verify/inline/boolean-diff-style-ladder.ts'
 import {
   CAPTURED_SLOT_HOST_PAIR_COUNTER,
   emitCapturedSlotProved,
+  expandCapturedDifferential,
+  expandCapturedInjection,
+} from './verify/inline/verify-prove-handlers-captured.ts'
+import {
   finishBooleanDifferential,
   finishTimingDifferential,
-  lookupCapturedExchange,
   prepareBooleanPlan,
   prepareTimingPlan,
   withDifferentialDiagnostics,
-  type CapturedSlotOrigin,
   type DifferentialArms,
 } from './verify/inline/verify-prove-handlers-differential.ts'
 import {
@@ -84,179 +82,6 @@ export {
 } from './verify/inline/verify-prove-handlers-boundary.ts'
 export { handleProveOob, handleProveRace } from './verify/inline/verify-prove-handlers-oob-race.ts'
 export { handleProveSignedUrlMint } from './verify/inline/verify-prove-handlers-signed-url.ts'
-
-const cleanArgStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
-
-function resolveCapturedSlot(host: ProveHandlerHost, rawArgs: Record<string, unknown>) {
-  const hit = lookupCapturedExchange(host, rawArgs)
-  if (!hit || !hit.ok) return hit
-  const { captureId, rawSlot: raw, arm } = hit.seed
-  const params = paramMapFromArmArgs(arm)
-  const lc = raw.toLowerCase()
-  const alt =
-    lc.startsWith('query:') || lc.startsWith('query.')
-      ? raw.slice(6)
-      : lc.startsWith('body.')
-        ? `body:${raw.slice(5)}`
-        : !lc.startsWith('body:')
-          ? `body:${raw}`
-          : ''
-  let paramKey: string | null = null
-  for (const c of alt ? [raw, alt] : [raw]) {
-    if (Object.hasOwn(params, c)) {
-      paramKey = c
-      break
-    }
-    if (!c.startsWith('body:')) continue
-    const rest = c.slice(5)
-    for (const v of [
-      `body:${rest.replace(/(?:^|\.)(\d+)(?=\.|$)/g, '[$1]')}`,
-      `body:${rest.replace(/\[(\d+)\]/g, '.$1').replace(/^\./, '')}`,
-    ]) {
-      if (Object.hasOwn(params, v)) {
-        paramKey = v
-        break
-      }
-    }
-    if (paramKey) break
-  }
-  if (!paramKey && !/[.:[]/.test(raw)) {
-    const m = Object.keys(params).filter(
-      k => k === `body:${raw}` || (k.startsWith('body:') && k.endsWith(`.${raw}`)),
-    )
-    if (m.length === 1) paramKey = m[0]!
-  }
-  if (!paramKey) {
-    return {
-      ok: false as const,
-      rejectedBy: 'captured_slot_not_found',
-      missing: 'captured_slot',
-      reason: `Slot "${String(raw).slice(0, 64)}" not found (${Object.keys(params).join(', ') || 'none'}).`,
-    }
-  }
-  const baseValue = params[paramKey] ?? ''
-  if (!baseValue.trim()) {
-    return {
-      ok: false as const,
-      rejectedBy: 'boolean_base_mismatch',
-      missing: 'boolean_base_value_parity',
-      reason: `Captured slot "${paramKey}" is empty.`,
-    }
-  }
-  return {
-    ok: true as const,
-    arm,
-    captured: { captureId, slot: paramKey, baseValue },
-  }
-}
-
-function expandCapturedDifferential(
-  host: ProveHandlerHost,
-  rawArgs: Record<string, unknown>,
-  mode: 'boolean' | 'timing',
-):
-  | {
-      readonly ok: true
-      readonly args: Record<string, unknown>
-      readonly captured?: CapturedSlotOrigin
-    }
-  | { readonly ok: false; readonly response: Record<string, unknown> } {
-  const hasArms =
-    rawArgs.control != null ||
-    rawArgs.variant != null ||
-    rawArgs.trueArm != null ||
-    rawArgs.falseArm != null ||
-    rawArgs.probe != null
-  if (hasArms) return { ok: true, args: rawArgs }
-  const res = resolveCapturedSlot(host, rawArgs)
-  if (!res) return { ok: true, args: rawArgs }
-  if (!res.ok) {
-    return {
-      ok: false,
-      response: rejectDifferential(host, mode, res.rejectedBy, res.missing, res.reason, null),
-    }
-  }
-  const { headers: _h, persona: _p, as: _a, as_persona: _ap, ...rest } = rawArgs
-  if (mode === 'timing') {
-    const ctlTpl = cleanArgStr(rawArgs.controlTemplate) || '{{delayToken}}'
-    const varTpl = cleanArgStr(rawArgs.variantTemplate ?? rawArgs.probeTemplate) || '{{delayToken}}'
-    return {
-      ok: true,
-      captured: res.captured,
-      args: {
-        ...rest,
-        timingFamily: rawArgs.timingFamily ?? rawArgs.timing_family ?? 'sqli',
-        control: replaceParam(res.arm, res.captured.slot, ctlTpl),
-        variant: replaceParam(res.arm, res.captured.slot, varTpl),
-      },
-    }
-  }
-  return {
-    ok: true,
-    captured: res.captured,
-    args: {
-      ...rest,
-      booleanBase: res.captured.baseValue,
-      baseline: replaceParam(res.arm, res.captured.slot, '{{boolBase}}'),
-      control: replaceParam(res.arm, res.captured.slot, '{{boolTrue}}'),
-      variant: replaceParam(res.arm, res.captured.slot, '{{boolFalse}}'),
-    },
-  }
-}
-
-function expandCapturedInjection(
-  host: ProveHandlerHost,
-  rawArgs: Record<string, unknown>,
-):
-  | {
-      readonly ok: true
-      readonly args: Record<string, unknown>
-      readonly captured?: CapturedSlotOrigin
-    }
-  | { readonly ok: false; readonly response: Record<string, unknown> } {
-  const hasArms =
-    rawArgs.control != null ||
-    rawArgs.probe != null ||
-    rawArgs.variant != null ||
-    rawArgs.controlArm != null ||
-    rawArgs.probeArm != null ||
-    rawArgs.controlBody != null ||
-    rawArgs.probeBody != null
-  if (hasArms) return { ok: true, args: rawArgs }
-  const res = resolveCapturedSlot(host, rawArgs)
-  if (!res) return { ok: true, args: rawArgs }
-  if (!res.ok) {
-    return {
-      ok: false,
-      response: host.scrubRecord({
-        ok: false,
-        confirmed: false,
-        endpoint: '',
-        evaluated: false,
-        claims: [],
-        rejectedBy: res.rejectedBy,
-        missingEvidence: [res.missing],
-        reason: res.reason,
-        transcriptSummary: [],
-      }),
-    }
-  }
-  const { headers: _h, persona: _p, as: _a, as_persona: _ap, ...rest } = rawArgs
-  const controlVal =
-    cleanArgStr(rawArgs.controlValue ?? rawArgs.benignLiteral) || res.captured.baseValue
-  const probeTpl =
-    cleanArgStr(rawArgs.probeTemplate ?? rawArgs.probeValue ?? rawArgs.expressionTemplate) ||
-    '{{expr}}'
-  return {
-    ok: true,
-    captured: res.captured,
-    args: {
-      ...rest,
-      control: replaceParam(res.arm, res.captured.slot, controlVal),
-      probe: replaceParam(res.arm, res.captured.slot, probeTpl),
-    },
-  }
-}
 
 export async function handleProveDifferential(
   host: ProveHandlerHost,
