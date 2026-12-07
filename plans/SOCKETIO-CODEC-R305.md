@@ -16,6 +16,7 @@
 | SIO-03 | Codec | Engine.IO v3 `<len>:` and v4 `\x1e` multi-packet payloads were opaque text. | Framing split by protocol revision (a declared `EIO` contradicting the framing fails closed); multi-packet payloads are position-preserving batches with a `+overflow` marker past the packet bound. |
 | SIO-04 | Operation IR | Public-veto overlap compared whole REST keys. | Overlap requires the same mount path and a shared `ns:<ns>#<kind>[:<event>]` sub-operation; an undecodable anon payload overlaps (veto). |
 | SIO-05 | Codec | ACK replies were not correlated with the request. | ACK packets credit a request only under an ack id it asked for (`rpcIds`). |
+| SIO-06 | Codec (independent R3-05 review) | An `EIO` query routes any REST route into the codec; its JSON denial envelope (or a JSON-only record) decoded as framing `error` / empty `ok`, and `stepServesRecord` reads `error` + a `data` object as partial data, so a 2xx denial envelope echoing victim fields confirmed a cross-tenant read. | A JSON body that is no Engine.IO payload keeps REST response semantics (`decodeRestResponse`): the envelope denial survives the diversion. |
 
 ## Known kernel follow-ups (outside this lease)
 
@@ -27,4 +28,5 @@
 
 ## Rejecting parity pins
 
-`r305-socketio-connect-error-200-poll-fp` (SIO-02), `r305-socketio-cross-namespace-public-veto-fp` (SIO-01 / SIO-04).
+`r305-socketio-connect-error-200-poll-fp` (SIO-02), `r305-socketio-cross-namespace-public-veto-fp` (SIO-01 / SIO-04),
+`r305-socketio-eio-query-rest-envelope-diversion-fp` (SIO-06, independent review).

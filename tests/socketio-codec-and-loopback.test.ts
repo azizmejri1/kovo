@@ -297,6 +297,53 @@ describe('socket.io codec: fail-closed response classification', () => {
     assert.equal(ws.outcome, 'ok')
   })
 
+  test('R3-05 review: a JSON body that is no Engine.IO payload keeps REST envelope semantics (EIO query on any route)', () => {
+    const envelope = {
+      error: 'FORBIDDEN',
+      message: 'Forbidden',
+      data: { id: 'inv_1', owner_id: 'owner_a' },
+    }
+    for (const path of ['/api/invoices/inv_1?EIO=4&transport=polling', POLL4]) {
+      const req: ProtocolRequestInput = { method: 'GET', path }
+      assert.equal(decodeProtocolRequest(req).transport, 'socketio', path)
+      for (const res of [
+        { status: 200, body: JSON.stringify(envelope) },
+        { status: 200, json: envelope },
+      ]) {
+        const d = decodeProtocolResponse(req, res)
+        assert.deepEqual(
+          [d.outcome, d.denialReason, d.hasSubstantiveData],
+          ['denied', 'FORBIDDEN', false],
+          `${path} ${Object.keys(res)}`,
+        )
+      }
+      const typed = foldOutcome({
+        status: 200,
+        method: 'GET',
+        pathAndQuery: path,
+        responseJson: envelope,
+      })
+      assert.equal(typed.kind, 'forbidden', 'a JSON-only record is never an empty ok poll')
+    }
+    const pin = JSON.parse(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          'parity',
+          'corpus',
+          'r305-socketio-eio-query-rest-envelope-diversion-fp.json',
+        ),
+        'utf8',
+      ),
+    ) as { side: string; expected: { confirmed: boolean } }
+    assert.deepEqual([pin.side, pin.expected.confirmed], ['fp', false])
+    assert.equal(
+      reply('42["x"]', '42["a"').outcome,
+      'error',
+      'non-JSON malformed framing still fails closed as error',
+    )
+  })
+
   test('ACK replies correlate by the request ack id: an unrequested ACK never credits the request', () => {
     assert.equal(reply('421["x"]', '432[{"ok":true,"leaked":"y"}]').hasSubstantiveData, false)
     assert.equal(

@@ -18,8 +18,8 @@ import type {
   ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView, SemanticOutcome,
 } from '../operation-ir.ts'
 import {
-  classifyErrorEnvelope, classifyErrorObject, headerCI, isAuthRedirect, isRecord, isSubstantive, outcomeFromHttpStatus, parseJsonLoose,
-  setArg, slotsFromRecord, valueTypeOf, worstOutcome,
+  classifyErrorEnvelope, classifyErrorObject, decodeRestResponse, headerCI, isAuthRedirect, isRecord, isSubstantive, outcomeFromHttpStatus,
+  parseJsonLoose, setArg, slotsFromRecord, valueTypeOf, worstOutcome,
 } from './rest.ts'
 
 /** Engine.IO protocol revisions this codec frames (`EIO=3` length-prefixed polling, `EIO=4` record-separated polling). */
@@ -297,8 +297,12 @@ export function decodeSocketIoResponse(res: ProtocolResponseView, req: SocketIoR
     const denial = base === 'denied' ? { denialReason: `http_${res.status}` } : {}
     return { outcome: base === 'ok' ? 'error' : base, ...denial, hasSubstantiveData: false }
   }
+  // R3-05 review: a JSON body (or JSON-only record) that is no Engine.IO payload keeps REST semantics (envelope denials
+  // survive an `EIO` query on any route), never an empty `ok` poll or a framing `error` read as partial data.
+  if (res.bodyText === undefined && res.json !== undefined) return decodeRestResponse(res)
   if (text.trim().length === 0 || text === 'ok') return { outcome: 'ok', hasSubstantiveData: false }
   const frame = decodeFrame(text, undefined, false)
+  if (!frame.ok && res.json !== undefined) return decodeRestResponse(res)
   if (!frame.ok || frame.overflow) return { outcome: 'error', hasSubstantiveData: false }
   const askedAcks = req.rpcIds ? new Set(req.rpcIds.filter(id => id !== '')) : null
   const decoded: PacketOutcome[] = []
