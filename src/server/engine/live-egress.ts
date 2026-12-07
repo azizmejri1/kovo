@@ -26,6 +26,7 @@ import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import {
+  ownScopeOfRecorded,
   registerBaselineIdsFromExchange,
   type HostCanaryMintRecord,
 } from '../verify/inline/live-tenancy-verifier.ts'
@@ -438,6 +439,10 @@ function recordV9Exchange(
       actorPersona: ownerPersona,
       actorTenant:
         ownerRec?.tenantRef ?? (ownerRec ? classifyPersonaMetadata(ownerRec).tenants[0] : null),
+      ownScope: () =>
+        e.grant.personas
+          ? ownScopeOfRecorded(e.grant.personas, e.recordedExchanges)(ownerPersona)
+          : undefined,
     })
   }
   return attachRawCapture(

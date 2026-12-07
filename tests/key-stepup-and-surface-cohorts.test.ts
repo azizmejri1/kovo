@@ -266,11 +266,14 @@ export const deleteMyAccount = authActionClient
 const PW_GATE = 'await verifyPassword(parsedInput.password, ctx.user.hash)'
 const TOTP_GATE = 'await verifyTotpCode(ctx.user.totpSecret, parsedInput.code)'
 
-const usersController = (gate: string): Files => ({
+/** `storedHash`: the re-auth compares against the stored record's hash; else against a caller-supplied one. */
+const usersController = (gate: string, storedHash = true): Files => ({
   'src/users/auth.service.ts': `import * as bcrypt from 'bcrypt'
 export class AuthService {
-  async reauthenticate(hash: string, password: string) {
-    const ok = await bcrypt.compare(password, hash)
+  constructor(private readonly users: any) {}
+  async reauthenticate(userId: string, password: string) {
+    const user = await this.users.findOne(userId)
+    const ok = await bcrypt.compare(password, ${storedHash ? 'user.passwordHash' : 'userId'})
     if (!ok) throw new Error('denied')
   }
 }
@@ -337,8 +340,14 @@ describe('step-up omission: crypto-library modules, unique-key writes, all-path 
   })
 
   it('clean twin: an unconditional injected re-authentication (`bcrypt.compare` gate) before the teardown', () => {
-    const hs = compile(usersController('await this.auth.reauthenticate(body.hash, body.password)'))
+    const hs = compile(usersController('await this.auth.reauthenticate(id, body.password)'))
     assert.deepEqual(ofKind(hs, 'step_up_factor_omission', '/users/'), [])
+    // Comparing caller input against a caller-supplied hash verifies nothing: it never dominates the teardown.
+    const forged = usersController(
+      'await this.auth.reauthenticate(body.hash, body.password)',
+      false,
+    )
+    assert.equal(ofKind(compile(forged), 'step_up_factor_omission', '/users/').length, 1)
   })
 
   it('clean twin: a plain row write outside any credential module / unique column is no step-up sink', () => {

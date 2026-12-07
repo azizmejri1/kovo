@@ -462,6 +462,7 @@ function fieldFor(body: unknown, after: Rec, onTruncated?: (c: string) => void):
     allExchanges: [listing, beforeRead, probe, afterRead],
     probe,
     hostMintLedger: ledger,
+    ownScopeOf: () => undefined,
     ...(onTruncated ? { onScanTruncated: onTruncated } : {}),
   })
   return plan?.secondaryFkField ?? null

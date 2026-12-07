@@ -152,6 +152,8 @@ const isStructuralScalarArg = (key: string, v: unknown): boolean =>
 /** Argument value structurally equal to an attested caller-own tenant / actor scope value (never matched by key name). */
 const isAttestedOwnScopeArg = (v: unknown, ownScope: ReadonlySet<string> | undefined): boolean =>
   !!ownScope && (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' && ownScope.has(String(v).trim())
+/** Attested caller-own scope values of a reading persona (one builder: `ownScopeOfRecorded` in live-tenancy-verifier). */
+export type BaselineOwnScopeOf = (persona: string | null | undefined) => ReadonlySet<string> | undefined
 /**
  * Clean unscoped collection read the verifier harvests `victim_baseline_id` anchors from (and the witness planner's
  * baseline pool admits, in parity): a REST GET with no query / body, or a tRPC / GraphQL / RPC read whose decoded
@@ -282,6 +284,8 @@ export function registerBaselineIdsFromExchange(
     readonly actorPersona: string | null | undefined; readonly actorTenant: string | null | undefined
     /** Run scope sealed into `mintHostTenancyCanary(…, runId)` tokens: a token minted for another run never binds here. */
     readonly runId?: string
+    /** The actor's attested own scope (same builder as the verifier harvest), resolved only for a non-empty-argument read. */
+    readonly ownScope?: () => ReadonlySet<string> | undefined
   },
 ): void {
   if (!ledger || !isBindableCreateResponse(params.status, params.responseHeaders)) return
@@ -289,11 +293,13 @@ export function registerBaselineIdsFromExchange(
   if (!persona || /^(?:anon|anonymous)$/i.test(persona) || !isNamedTenant(params.actorTenant)) return
   bindHostMintedCanariesFromExchange(ledger, params, persona, norm(params.actorTenant))
   if (params.responseJson === undefined || params.status >= 300) return
-  if (!isCleanEmptyQueryGet({
+  const read = {
     method: params.method, path: params.pathAndQuery,
     ...(params.requestHeaders ? { requestHeaders: params.requestHeaders } : {}),
     ...(params.requestBody !== undefined ? { requestBody: params.requestBody } : {}),
-  })) return
+  }
+  // Scope-free admission is a subset of scoped admission, so the attested scope is built only when it can matter.
+  if (!isCleanEmptyQueryGet(read) && !isCleanEmptyQueryGet(read, params.ownScope?.())) return
   const tenant = norm(params.actorTenant)
   const existing = new Set(ledger.map(m => `${m.purpose}|${m.canary}|${norm(m.ownerTenant)}`))
   for (const id of extractBaselineObjectIds(params.responseJson)) {
@@ -319,6 +325,7 @@ export function findAttackerBaselineExchange(
   probe: TenancyCanaryExchange,
   attackerTenant: string,
   victimId: string,
+  ownScopeOf: BaselineOwnScopeOf,
 ): TenancyCanaryExchange | undefined {
   if (typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') return undefined
   const anchorDec = decodeProtocolRequest({
@@ -338,7 +345,8 @@ export function findAttackerBaselineExchange(
     if (ex.exchangeId === probe.exchangeId || ex.exchangeId === anchor.exchangeId) continue
     if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant || norm(ex.origin) !== probeOrigin) continue
     if (typeof ex.seq !== 'number' || !(anchor.seq < ex.seq && ex.seq < probe.seq)) continue
-    if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex) || exchangeTargetsId(ex, victimId)) continue
+    if (ex.status < 200 || ex.status >= 300 || exchangeTargetsId(ex, victimId)) continue
+    if (!isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona))) continue
     const req = decodeProtocolRequest({
       origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}),
       ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}),

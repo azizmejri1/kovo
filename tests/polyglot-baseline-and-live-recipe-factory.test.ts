@@ -47,7 +47,11 @@ import {
 } from '../src/server/verify/compiler/trace-witness-seed-fallback.ts'
 import { failsUnplannedSecondaryFk } from '../src/server/verify/compiler/trace-witness-slot-helpers.ts'
 import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
-import { isCleanEmptyQueryGet } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
+import {
+  findAttackerBaselineExchange,
+  isCleanEmptyQueryGet,
+  registerBaselineIdsFromExchange,
+} from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
 
 const ORIGIN = 'http://polyglot.fixture.test'
 const ACTION = 'ab'.repeat(20)
@@ -599,4 +603,65 @@ test('direct victim-entity mutation falls back to the factory seed; cross-bound 
   })
   assert.equal(planned, false)
   assert.ok(counters.some(c => c.counter === 'verify.witness_replay.polyglot_baseline_planned'))
+})
+
+test('attacker-baseline lookup and the exchange-time harvest admit attested own-scope reads (verifier parity)', () => {
+  const O = 'https://app.test'
+  const ex = (
+    id: string,
+    seq: number,
+    persona: string,
+    tenant: string,
+    path: string,
+    json?: unknown,
+  ) => ({
+    exchangeId: id,
+    seq,
+    origin: O,
+    method: 'GET',
+    path,
+    status: 200,
+    ...(json !== undefined ? { responseJson: json } : {}),
+    actorPersona: persona,
+    actorTenant: tenant,
+  })
+  const trpc = (proc: string, input: Record<string, string>) =>
+    `/api/trpc/${proc}?input=${encodeURIComponent(JSON.stringify(input))}`
+  const anchor = ex('a', 1, 'victim', 'org-a', trpc('note.list', { teamId: 'team_org_a_17' }))
+  const baseline = ex('b', 2, 'attacker', 'org-b', trpc('note.list', { teamId: 'team_org_b_91' }), {
+    result: { data: [] },
+  })
+  const probe = ex('p', 3, 'attacker', 'org-b', trpc('note.byId', { id: 'note_victim_42' }))
+  const scopes = new Map([['attacker', new Set(['team_org_b_91'])]])
+  const ownScopeOf = (p: string | null | undefined) => scopes.get(p ?? '')
+  const all = [anchor, baseline, probe]
+  assert.equal(
+    findAttackerBaselineExchange(all, anchor, probe, 'org-b', 'note_victim_42', ownScopeOf)
+      ?.exchangeId,
+    'b',
+  )
+  assert.equal(
+    findAttackerBaselineExchange(all, anchor, probe, 'org-b', 'note_victim_42', () => undefined),
+    undefined,
+    'an unattested string argument never qualifies',
+  )
+  const harvest = (ownScope?: () => ReadonlySet<string> | undefined) => {
+    const ledger: HostCanaryMintRecord[] = []
+    registerBaselineIdsFromExchange(ledger, {
+      exchangeId: 'v1',
+      method: 'GET',
+      status: 200,
+      pathAndQuery: trpc('note.list', { teamId: 'team_org_a_17' }),
+      responseJson: { result: { data: [{ id: 'note_victim_42' }] } },
+      actorPersona: 'victim',
+      actorTenant: 'org-a',
+      ...(ownScope ? { ownScope } : {}),
+    })
+    return ledger.filter(m => m.purpose === 'victim_baseline_id').map(m => m.canary)
+  }
+  assert.deepEqual(
+    harvest(() => new Set(['team_org_a_17'])),
+    ['note_victim_42'],
+  )
+  assert.deepEqual(harvest(), [], 'without the attested scope the scoped read is not a baseline')
 })

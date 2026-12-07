@@ -89,20 +89,41 @@ describe('validator false-dominance: resource binding needs principal x caller t
   })
   it('two caller references with no principal root never bind (unverified 2-arg inference deleted)', () => {
     const tainted = new Set(['input', 'environmentId', 'webhookId'])
-    const g = shapeOf('await touch(environmentId, webhookId)', 'touch', tainted)
-    assert.equal(g?.bindsResource, false)
-    assert.equal(shapeOf('await touch(input.a, input.b)', 'touch')?.bindsResource, false)
+    // Caller input alone carries no identity fact: never a gate, so never a binding one.
+    assert.equal(shapeOf('await touch(environmentId, webhookId)', 'touch', tainted), undefined)
+    assert.equal(shapeOf('await touch(input.a, input.b)', 'touch'), undefined)
+    const local = 'const a = await load(input.a)\nawait touch(a, input.b)'
+    assert.equal(shapeOf(local, 'touch')?.bindsResource, false)
+  })
+  it('validators are input-only by provenance, never by callee name (R2)', () => {
+    // A module-level / imported schema constant is never a principal, even with caller taint known.
+    const tainted = new Set(['environmentId'])
+    const tuple = 'await validateInputs([environmentId, ZId])'
+    assert.equal(shapeOf(tuple, 'validateInputs', tainted), undefined)
+    // An ownership check over locally bound values stays a gate whatever its callee is named.
+    const own =
+      'const user = session.user\nconst doc = await load(input.id)\nif (!validateOwnership(user, doc)) throw new Error()'
+    assert.deepEqual(shapeOf(own, 'validateOwnership'), { shape: 'decision', bindsResource: false })
+    const ownTainted = shapeOf(own, 'validateOwnership', new Set(['input', 'doc']))
+    assert.deepEqual(ownTainted, { shape: 'decision', bindsResource: true })
+    // A literal capability token is an authorization input, never schema validation.
+    const role = "if (!(await canAccess(input.id, 'admin'))) throw new Error()"
+    assert.equal(shapeOf(role, 'canAccess')?.shape, 'decision')
   })
   it('with caller taint known, a non-tainted scope root counts as the context side', () => {
     const tainted = new Set(['dto'])
     assert.equal(
-      shapeOf('await assertFolder(dto.folderId, orgId)', 'assertFolder', tainted)?.bindsResource,
+      shapeOf(
+        'const orgId = await currentOrg()\nawait assertFolder(dto.folderId, orgId)',
+        'assertFolder',
+        tainted,
+      )?.bindsResource,
       true,
     )
-    assert.equal(
+    assert.notEqual(
       shapeOf('await assertFolder(dto.folderId, dto.orgId)', 'assertFolder', tainted)
         ?.bindsResource,
-      false,
+      true,
     )
   })
   it('principal provenance: a request-envelope member beside a caller container is context (`req.user.id`)', () => {
@@ -110,9 +131,9 @@ describe('validator false-dominance: resource binding needs principal x caller t
     const body = 'const { id } = req.body\nawait assertMember(req.user.id, req.params.id)'
     assert.equal(shapeOf(body, 'assertMember', tainted)?.bindsResource, true)
     // No envelope evidence and no taint: unknown provenance never counts as a principal (conservative).
-    assert.equal(
+    assert.notEqual(
       shapeOf('await assertMember(me.id, target.id)', 'assertMember')?.bindsResource,
-      false,
+      true,
     )
   })
   it('parameter lineage: membership on input.organizationId never joins input.environmentId', () => {
