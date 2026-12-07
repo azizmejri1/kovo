@@ -30,6 +30,18 @@ const rankGuarded = (oracle: string | undefined): boolean =>
 const rankOf = (input: ReplayTraceInput, persona: string): number =>
   intraTenantRoleRank(input.personas.get(persona)?.privilege ?? null)
 
+/**
+ * `privileged_control` is replayed only where the intra-tenant RBAC kernel can read it: an RBAC plan, or an unset
+ * oracle whose victim shares the terminal's tenant (mirrors `defaultOracle` in `trace-to-kernel.ts`).
+ */
+export const privilegedControlApplies = (
+  input: ReplayTraceInput,
+  rbac: boolean,
+  plan: { readonly victimPersona: string; readonly terminal: { readonly persona: string } },
+): boolean =>
+  rbac ||
+  (input.oracle === undefined && sameTenant(input, plan.victimPersona, plan.terminal.persona))
+
 export interface PrivilegedPersonaPick {
   /** Persona replaying the round's `privileged_control` (null: no eligible persona). */
   readonly persona: string | null
@@ -53,10 +65,9 @@ export function selectPrivilegedPersona(
     input.privilegedPersona && input.privilegedPersona !== terminal.persona
       ? input.privilegedPersona
       : null
-  if (!rankGuarded(input.oracle)) {
-    const legacy = witness ?? fallback
-    return { persona: legacy, inverted: null, setupFree: () => legacy }
-  }
+  // Explicit non-RBAC oracles (cross-tenant canary / secondary FK, flow, identity) never read `privileged_control`;
+  // replaying an unrelated persona against the seeded victim object would only fail closed spuriously.
+  if (!rankGuarded(input.oracle)) return { persona: null, inverted: null, setupFree: () => null }
   const termRank = rankOf(input, terminal.persona)
   // Only a same-tenant known-rank candidate can be proven not to outrank the terminal; anything else keeps legacy order.
   const outranks = (p: string): boolean => {

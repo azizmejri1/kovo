@@ -60,6 +60,7 @@ import {
 } from './trace-witness-secondary-fk-lifecycle.ts'
 import { replaySetupWithRecovery, victimSetupFailure } from './trace-witness-setup-retry.ts'
 import { planPrivControlSalt, sendPrivilegedControl } from './trace-witness-priv-control.ts'
+import { privilegedControlApplies } from './trace-witness-priv-persona.ts'
 import { saltNonce } from './trace-witness-unique-slots.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
 import { normalizeEntityId, seedRequestCarriedIds } from './trace-witness-request-id-backsetup.ts'
@@ -657,7 +658,8 @@ async function runRound(
     !(plan.readback
       ? plan.readback.tpl.decoded.isReadOperation
       : plan.terminal.tpl.decoded.isReadOperation)
-  if (plan.privilegedPersona && !isBaselineMode && (!isDelete || rbac))
+  const privApplies = privilegedControlApplies(input, rbac, plan)
+  if (plan.privilegedPersona && privApplies && !isBaselineMode && (!isDelete || rbac))
     steps.push(['privileged_control', control, plan.privilegedPersona])
   if (!plan.baselineRead && !skipActionReadback)
     steps.push(['readback_before', readback, rbPersona])
