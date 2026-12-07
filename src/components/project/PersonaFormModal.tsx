@@ -21,6 +21,7 @@ import {
 } from '../ui/dialog.tsx'
 import { Disclosure, DisclosureContent, DisclosureTrigger } from '../ui/disclosure.tsx'
 import { Input, NativeSelect, Textarea } from '../ui/input.tsx'
+import type { PersonaCaptureSlotPreset } from './persona-capture-slots.ts'
 import type { ProjectLoaderData } from './types.ts'
 import { LOGIN_URL_PLACEHOLDERS, safeHost } from './types.ts'
 
@@ -176,6 +177,8 @@ interface Props {
   editingPersona?: PublicPersona | null
   onCreated: (created: { id: string; handle: string }) => void
   submitLabel?: string
+  /** Guided slot capture: seeds the account label, privilege, and an editable tenant for a new account. */
+  preset?: PersonaCaptureSlotPreset | null
 }
 
 export function deriveUniqueHandle(
@@ -284,6 +287,7 @@ export function PersonaFormModal({
   editingPersona = null,
   onCreated,
   submitLabel = 'Save test account',
+  preset = null,
 }: Props) {
   const defaultProjectOrigins = useMemo(
     () => buildProjectDefaultOrigins(project, assets),
@@ -465,7 +469,7 @@ export function PersonaFormModal({
   // a different project, or a different target persona). Background loader
   // refreshes re-create `defaultProjectOrigins` / `existingPersonas` /
   // `editingPersona` references while open and must not reset in-progress input.
-  const openKey = open ? `${project.id}:${editingPersona?.id ?? 'new'}` : null
+  const openKey = open ? `${project.id}:${editingPersona?.id ?? preset?.slot ?? 'new'}` : null
   const openKeyRef = useRef<string | null>(null)
   useEffect(() => {
     if (openKeyRef.current === openKey) return
@@ -520,11 +524,11 @@ export function PersonaFormModal({
       setAdvancedOpen(false)
       return
     }
-    const nextRoleLabel = suggestNextAccountLabel(existingPersonas)
+    const nextRoleLabel = preset?.roleLabel ?? suggestNextAccountLabel(existingPersonas)
     setRoleLabel(nextRoleLabel)
-    setFormBaseline(blankFormBaseline(nextRoleLabel, defaultProjectOrigins))
-    setTenantRef('')
-    setPrivilege('')
+    setFormBaseline({ ...blankFormBaseline(nextRoleLabel, defaultProjectOrigins), tenantRef: preset?.tenantRef ?? '' })
+    setTenantRef(preset?.tenantRef ?? '')
+    setPrivilege(preset?.privilege ?? '')
     setHeaderName('')
     setLoginEmail('')
     setLoginUrl('')
@@ -537,7 +541,7 @@ export function PersonaFormModal({
     setCurlPaste('')
     setCurlNote('')
     setAdvancedOpen(false)
-  }, [openKey, defaultProjectOrigins, existingPersonas, editingPersona])
+  }, [openKey, defaultProjectOrigins, existingPersonas, editingPersona, preset])
 
   // Stream live CDP JPEG frames onto the embedded <canvas> whenever a capture session is active.
   useEffect(() => {

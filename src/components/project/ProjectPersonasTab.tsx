@@ -16,6 +16,7 @@ import {
 } from '../ui/dialog.tsx'
 import { EmptyState } from '../ui/empty-state.tsx'
 import { PersonaFormModal } from './PersonaFormModal.tsx'
+import type { PersonaCaptureSlotPreset } from './persona-capture-slots.ts'
 import { PersonaSlotsReadiness } from './PersonaSlotsReadiness.tsx'
 import type { PersonaTestState, ProjectLoaderData } from './types.ts'
 import { formatPersonaAuthBadge, safeHost } from './types.ts'
@@ -214,6 +215,7 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
   const resolvedAssets = assets ?? data.assets
   const [modalOpen, setModalOpen] = useState(false)
   const [editingPersona, setEditingPersona] = useState<PublicPersona | null>(null)
+  const [capturePreset, setCapturePreset] = useState<PersonaCaptureSlotPreset | null>(null)
   const [personaToDelete, setPersonaToDelete] = useState<PublicPersona | null>(null)
   const [notice, setNotice] = useState('')
   const [dismissedErrorKeys, setDismissedErrorKeys] = useState<Record<string, string>>({})
@@ -226,14 +228,16 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
   }, [])
 
-  function openCreateModal() {
+  function openCreateModal(preset: PersonaCaptureSlotPreset | null = null) {
     setEditingPersona(null)
+    setCapturePreset(preset)
     setModalOpen(true)
     setNotice('')
   }
 
   function openEditModal(persona: PublicPersona) {
     setEditingPersona(persona)
+    setCapturePreset(null)
     setModalOpen(true)
     setNotice('')
   }
@@ -282,7 +286,7 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
             <Button
               type="button"
               variant="outline"
-              onClick={openCreateModal}
+              onClick={() => openCreateModal()}
             >
               Add test account
             </Button>
@@ -299,7 +303,15 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
         </p>
       )}
 
-      {personas.length > 0 && <PersonaSlotsReadiness slots={data.personaSlots} />}
+      <PersonaSlotsReadiness
+        slots={data.personaSlots}
+        disabled={personaAction.pending}
+        onCapture={preset => openCreateModal(preset)}
+        onSetTenant={handle => {
+          const persona = personas.find(p => p.handle === handle)
+          if (persona) openEditModal(persona)
+        }}
+      />
 
       {personas.length > 0 ? (
         <div className="border-t border-line">
@@ -459,7 +471,7 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
               <Button
                 type="button"
                 variant="default"
-                onClick={openCreateModal}
+                onClick={() => openCreateModal()}
               >
                 Add test account
               </Button>
@@ -473,11 +485,13 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
         onClose={() => {
           setModalOpen(false)
           setEditingPersona(null)
+          setCapturePreset(null)
         }}
         project={project}
         assets={resolvedAssets}
         existingPersonas={personas}
         editingPersona={editingPersona}
+        preset={capturePreset}
         onCreated={result => {
           const wasEditing = Boolean(editingPersona)
           setNotice(
