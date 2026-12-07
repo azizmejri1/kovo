@@ -532,6 +532,7 @@ export const SECONDARY_FK_SCAN_BUDGETS = {
   maxDepth: 6, maxArrayElements: 64, maxPairs: 512, maxListingDepth: 8, maxListingRefs: 4096,
 } as const
 export { RSC_FLIGHT_PROJECTION_BUDGETS, WITNESS_REPLAY_RECOVERY_BUDGETS } from './core/budgets/run-safety-budgets-witness.ts'
+export { OOB_PERSONA_HINT_BUDGETS } from './core/budgets/run-safety-budgets-nonauthz.ts'
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 

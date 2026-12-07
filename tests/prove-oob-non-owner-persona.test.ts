@@ -76,12 +76,14 @@ const PERSONAS: ReadonlyArray<readonly [handle: string, roleLabel: string]> = [
   ['org_a_member', 'member (org_a)'],
   ['org_b_owner', 'owner (org_b)'],
   ['opaque_boss', 'owner (org_b)'],
+  ['second_member', 'member'],
 ]
+const OWNERS_ONLY = PERSONAS.filter(([, roleLabel]) => roleLabel.startsWith('owner'))
 const cookieOf = (handle: string) => `session=${handle}-cookie-0123456789abcdef`
 
-function twoOrgGrant(origin: string, canary: CanaryBroker): Grant {
+function twoOrgGrant(origin: string, canary: CanaryBroker, seeded = PERSONAS): Grant {
   const personas = new Map<string, ResolvedPersona>(
-    PERSONAS.map(([handle, roleLabel]) => [
+    seeded.map(([handle, roleLabel]) => [
       handle,
       {
         id: `persona-${handle}`,
@@ -203,11 +205,15 @@ function rawRpc(
 }
 
 /** Drive `ctx.prove.oob` through the worker SDK, then settle through the production single-hop envelope. */
-async function drive(fetches: boolean, input: (ctx: VerifyContext) => ProveOobInput) {
+async function drive(
+  fetches: boolean,
+  input: (ctx: VerifyContext) => ProveOobInput,
+  seeded = PERSONAS,
+) {
   const canary = new CanaryBroker()
   await canary.startLocalListener()
   const target = await importTarget(fetches)
-  const grant = twoOrgGrant(target.origin, canary)
+  const grant = twoOrgGrant(target.origin, canary, seeded)
   const rpc = new VerifyRpcServer({
     broker: new RequestBroker({ rejectUnauthorized: false }),
     grant,
@@ -278,8 +284,17 @@ function assertPrivilegedPersonaRejection(proof: ProveOobResult, expectedPersona
   assert.deepEqual(proof.missingEvidence, ['non_privileged_persona'])
   const reason = proof.reason ?? ''
   assert.match(reason, new RegExp(expectedPersona))
-  assert.match(reason, /org_a_member|non-owner member/i)
+  // The retry names this run's seeded non-privileged handles (config order), never hardcoded example handles.
+  assert.ok(reason.includes('one of: "org_a_member", "second_member",'), reason)
+  assert.equal(reason.includes('"user"'), false, reason)
   assert.match(reason, /anon/i)
+}
+
+/** First persona handle the rejection reason names as an eligible retry actor. */
+const firstNamedHandle = (reason: string): string => {
+  const named = /one of: "([^"]+)"/.exec(reason)?.[1]
+  assert.ok(named, reason)
+  return named
 }
 
 describe('prove.oob injection persona vs. the production ProofReceipt attacker-origin policy', () => {
@@ -357,6 +372,41 @@ describe('prove.oob injection persona vs. the production ProofReceipt attacker-o
     assert.equal(recordedClaims, 0)
     assert.equal(envelope, null)
     assertPrivilegedPersonaRejection(proof, 'opaque_boss')
+  })
+
+  test('owner rejection -> retry with the first named eligible handle confirms as ssrf', async () => {
+    const rejected = await drive(true, objectForm(AUTH_IMPORT, 'org_b_owner'))
+    assertPrivilegedPersonaRejection(rejected.proof, 'org_b_owner')
+    const named = firstNamedHandle(rejected.proof.reason ?? '')
+    const { proof, envelope, seen } = await drive(true, objectForm(AUTH_IMPORT, named))
+    assert.deepEqual(
+      seen.map(s => s.persona),
+      [named],
+    )
+    assert.equal((proof.claim as unknown as { vulnClass?: string } | undefined)?.vulnClass, 'ssrf')
+    assert.equal(proof.ok, true, JSON.stringify(proof.missingEvidence))
+    assert.equal(proof.hit, true)
+    assert.equal(envelope?.confirmed, true, envelope?.reason ?? '')
+  })
+
+  test('owner rejection -> retry with the named handle on the clean twin rejects fail-closed (0 FP)', async () => {
+    const rejected = await drive(false, objectForm(AUTH_IMPORT, 'org_a_owner'))
+    const named = firstNamedHandle(rejected.proof.reason ?? '')
+    const { proof, envelope } = await drive(false, objectForm(AUTH_IMPORT, named))
+    assert.equal(proof.ok, false)
+    assert.equal(proof.hit, false)
+    assert.ok(proof.missingEvidence.includes('oob_callback_hit'), proof.missingEvidence.join(','))
+    assert.notEqual(envelope?.confirmed, true, envelope?.reason ?? '')
+  })
+
+  test('owner-only grant: rejection reports that no non-privileged persona is seeded', async () => {
+    const { proof, seen } = await drive(true, objectForm(AUTH_IMPORT, 'org_b_owner'), OWNERS_ONLY)
+    assert.equal(seen.length, 0)
+    assert.equal(proof.rejectedBy, 'oob_privileged_persona_forbidden')
+    assert.deepEqual(proof.missingEvidence, ['non_privileged_persona'])
+    const reason = proof.reason ?? ''
+    assert.ok(reason.includes('No non-privileged persona is seeded in this run'), reason)
+    assert.equal(reason.includes('one of:'), false, reason)
   })
 
   test('persona org_a_member: triggers callback and confirms through ProofReceipt', async () => {

@@ -13,7 +13,8 @@
  *     dose), so the hint relabels the proof as `sqli_boolean` with the exact booleanDiff example, or names
  *     `blind_time_sqli` + `ctx.prove.timingDiff` for blind queries.
  *   - `ssrf` / `xxe` / `blind_oob`: the object-form `ctx.prove.oob` call with the `{{canaryUrl}}` placeholder, the
- *     `vulnClass`, and the owning `persona` (authenticated URL-import endpoints reject anonymous injections).
+ *     `vulnClass`, and a non-owner member `persona` (authenticated URL-import endpoints reject anonymous injections;
+ *     owner/admin personas fail the host `oob_privileged_persona_forbidden` gate).
  *
  * `compute_expr` (`ssti` / `cmdi` / `code_eval`, plus free-form aliases such as `template_injection`) teaches the exact
  * `ctx.prove.injection` example from `differential-arg-shaping.ts`: a benign literal control and a probe whose same
@@ -53,8 +54,8 @@ const OOB_INJECT_BODY: Readonly<Record<string, string>> = Object.freeze({
 
 const oobObjectFormHint = (oracle: string): string =>
   `Run verify_finding({ oracle: "${oracle}", script }) with await ctx.prove.oob({ vulnClass: '${oracle}', inject: ` +
-  `{ target: '/<route>', method: 'POST', body: ${OOB_INJECT_BODY[oracle]}, persona: '<owner>' } }). Pass the owning ` +
-  'persona for authenticated URL-import routes; host mints HMAC canary + inert control twin.'
+  `{ target: '/<route>', method: 'POST', body: ${OOB_INJECT_BODY[oracle]}, persona: '<non-owner>' } }). Use a ` +
+  'non-owner member persona (owner/admin fail oob_privileged_persona_forbidden); anon only if public.'
 
 const ORACLE_HINT: Readonly<Record<string, () => string>> = Object.freeze({
   sqli_error: () =>

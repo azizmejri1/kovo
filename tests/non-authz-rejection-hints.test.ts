@@ -65,7 +65,7 @@ describe('non-AuthZ class hints (pure)', () => {
     )
   })
 
-  test('ssrf / xxe / blind_oob teach the object-form ctx.prove.oob with {{canaryUrl}}, vulnClass and persona', () => {
+  test('ssrf / xxe / blind_oob teach the object-form ctx.prove.oob with {{canaryUrl}}, vulnClass and a non-owner persona', () => {
     for (const oracle of ['ssrf', 'xxe', 'blind_oob']) {
       const hint = nonAuthzScriptUsageHint(oracle)
       assert.ok(hint, oracle)
@@ -76,10 +76,13 @@ describe('non-AuthZ class hints (pure)', () => {
         'inject:',
         'target:',
         '{{canaryUrl}}',
-        "persona: '<owner>'",
-        'owning persona',
+        "persona: '<non-owner>'",
+        'non-owner member persona',
+        'oob_privileged_persona_forbidden',
       ])
         assert.ok(hint.includes(h), `${oracle}: names ${h}`)
+      for (const h of ["'<owner>'", 'owning persona'])
+        assert.equal(hint.includes(h), false, `${oracle}: never teaches ${h}`)
       assert.ok(hint.length <= 320, `${oracle}: ${hint.length} chars`)
     }
     assert.ok(nonAuthzScriptUsageHint('ssrf')!.includes("body: { url: '{{canaryUrl}}' }"))

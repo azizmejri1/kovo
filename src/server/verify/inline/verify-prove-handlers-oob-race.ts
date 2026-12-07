@@ -88,13 +88,19 @@ function oobPrivilegedPersonaRejected(
     handle?: { exchangeId: string; token: string; url: string; dnsHost: string }
     subscription?: { subscriptionId?: string; status?: string }
     injection?: ProveHttpExchangeResult | null
+    eligible?: { handles: readonly string[]; omitted: number }
   } = {},
 ): Record<string, unknown> {
+  const named = opts.eligible?.handles ?? []
+  const more = opts.eligible?.omitted ? ` (+${opts.eligible.omitted} more)` : ''
+  const retry = named.length
+    ? `Retry prove.oob with persona set to one of: ${named.map(h => JSON.stringify(h)).join(', ')}${more}, ` +
+      `or "anon" only if the route is reachable anonymously.`
+    : `No non-privileged persona is seeded in this run; use "anon" only for anonymously reachable routes, ` +
+      `else keep the lead unconfirmed.`
   const reason =
     `ProofReceipt forbids privileged persona "${persona}" on non-AuthZ OOB entry hops ` +
-    `(owner/admin personas always fail attacker-origin verification). ` +
-    `Retry prove.oob using a non-owner member persona (e.g. "org_a_member" or "user") ` +
-    `or unauthenticated ("anon" / omit persona).`
+    `(owner/admin personas always fail attacker-origin verification). ${retry}`
   const mintEntry = opts.handle
     ? {
         exchangeId: opts.handle.exchangeId,
@@ -155,7 +161,12 @@ export async function handleProveOob(
             : typeof injectRec?.target === 'string'
               ? injectRec.target
               : null
-    return host.scrubRecord(oobPrivilegedPersonaRejected(explicitPersona, { endpoint: rawTarget }))
+    return host.scrubRecord(
+      oobPrivilegedPersonaRejected(explicitPersona, {
+        endpoint: rawTarget,
+        eligible: host.oobEligiblePersonas?.(),
+      }),
+    )
   }
   const immediateMs = Number(args.immediateMs ?? args.immediate_ms ?? 3_000)
   const windowMsRaw = args.windowMs ?? args.window_ms
@@ -278,7 +289,12 @@ export async function handleProveOob(
       )
     ) {
       return host.scrubRecord(
-        oobPrivilegedPersonaRejected(injPersona, { handle, subscription, injection }),
+        oobPrivilegedPersonaRejected(injPersona, {
+          handle,
+          subscription,
+          injection,
+          eligible: host.oobEligiblePersonas?.(),
+        }),
       )
     }
   }

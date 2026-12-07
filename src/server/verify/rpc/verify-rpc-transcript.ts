@@ -34,6 +34,7 @@ import { sameSiteFromRecord } from '../../verify-claims.ts'
 import type { TranscriptStore, VerifyCanaryBroker, VerifyClaim } from '../../verify-claims.ts'
 import type { ProveHandlerHost, ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
 import { VerifyRpcCryptoBase } from './verify-rpc-crypto.ts'
+import { eligibleOobPersonaHandles } from '../inline/oob-persona-eligibility.ts'
 
 export function hostPersonaRoleLabels(
   grant: Pick<Grant, 'personas'> | undefined,
@@ -435,6 +436,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       exchangeViewFromTranscript: id => this.exchangeViewFromTranscript(id),
       exchangeCleanSession: id => this.exchangeProvenance.get(id)?.cleanSession,
       runOob: args => this.handleOob(args),
+      oobEligiblePersonas: () => eligibleOobPersonaHandles(this.options.grant?.personas),
       runRace: (args, nonce) => this.handleRace(args, nonce),
       scrubRecord: value => this.scrubRecord(value),
     }

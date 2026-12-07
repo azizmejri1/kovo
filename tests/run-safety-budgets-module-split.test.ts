@@ -17,12 +17,14 @@ import { resolveBranchEconomyBudgetsWith } from '../src/server/core/budgets/run-
 import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
 import { resolvePolicyModelScanBudgetWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
 import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
+import * as nonAuthzBudgets from '../src/server/core/budgets/run-safety-budgets-nonauthz.ts'
 import * as swarmBudgets from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import * as witnessBudgets from '../src/server/core/budgets/run-safety-budgets-witness.ts'
 import * as budgets from '../src/server/run-safety-budgets.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const FACADE_RUNTIME_EXPORTS = [
+  'OOB_PERSONA_HINT_BUDGETS',
   'ASSISTANT_TURN_TEXT_MAX_CHARS',
   'AUDITOR_DRY_STREAK_NUDGE_TURNS',
   'AUDITOR_NUDGE_SEED_LIMIT',
@@ -386,4 +388,11 @@ test('witness replay recovery + RSC Flight projection ceilings live in the witne
     budgets.RSC_FLIGHT_PROJECTION_BUDGETS,
   ])
     for (const v of Object.values(table)) assert.ok(Number.isSafeInteger(v) && v > 0)
+})
+
+test('OOB persona hint ceiling lives in the non-AuthZ budgets module and rides the facade', () => {
+  assert.equal(budgets.OOB_PERSONA_HINT_BUDGETS, nonAuthzBudgets.OOB_PERSONA_HINT_BUDGETS)
+  assert.ok(Object.isFrozen(budgets.OOB_PERSONA_HINT_BUDGETS))
+  const { maxNamedHandles } = budgets.OOB_PERSONA_HINT_BUDGETS
+  assert.ok(Number.isSafeInteger(maxNamedHandles) && maxNamedHandles > 0)
 })

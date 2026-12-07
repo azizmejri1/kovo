@@ -68,6 +68,8 @@ export interface ProveHandlerHost {
   /** Host-attested clean-session flag for a recorded exchange (`undefined` when the host cannot attest). */
   exchangeCleanSession?(exchangeId: string): boolean | undefined
   runOob(args: Record<string, unknown>): Promise<unknown>
+  /** Seeded non-privileged persona handles named by `oob_privileged_persona_forbidden` rejections (capped + overflow). */
+  oobEligiblePersonas?(): { handles: readonly string[]; omitted: number }
   runRace(args: Record<string, unknown>, nonce: string): Promise<unknown>
   scrubRecord<T>(value: T): T
 }
