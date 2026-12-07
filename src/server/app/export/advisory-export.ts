@@ -24,21 +24,39 @@ import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { isSensitiveHttpHeaderName } from '../../../secret-redaction.ts'
 import { cvssV31Severity } from '../../../shared/cvss-v31.ts'
 import { personaSecrets, resolveRunPersonas } from '../../boundary/custody/vault.ts'
-import { isGate6AdvisoryEligible, isGate6CertifiedPatch, type Gate6AdvisoryExportResult } from '../../execution.ts'
+import {
+  isGate6AdvisoryEligible,
+  isGate6CertifiedPatch,
+  type Gate6AdvisoryExportResult,
+} from '../../execution.ts'
 import { redactForExport, type NamedSecret } from '../../redact.ts'
 import type { PatchProposal, Store } from '../../store.ts'
 
 export const ADVISORY_BUNDLE_EXPORTED_EVENT = 'advisory.bundle.exported'
 export const ADVISORY_REVIEW_STATUS = 'PENDING_HUMAN_SIGNOFF'
 export const ADVISORY_BUNDLE_FILES = [
-  'ghsa-advisory.json', 'advisory.md', 'remediation.patch', 'reproducer.mjs', 'disclosure-target.json',
+  'ghsa-advisory.json',
+  'advisory.md',
+  'remediation.patch',
+  'reproducer.mjs',
+  'disclosure-target.json',
 ] as const
 /** Physical ceiling on an operator-supplied OSV/GHSA records file (offline dedupe input). */
 export const MAX_KNOWN_ADVISORIES_FILE_BYTES = 16 * 1024 * 1024
 
 /** One operator-supplied OSV or GHSA record, normalized for the offline duplicate check. */
-export interface KnownAdvisoryRecord { id: string; aliases: string[]; packages: string[]; cweIds: string[] }
-export interface AdvisoryDuplicateMatch { id: string; aliases: string[]; matchedPackages: string[]; matchedCweIds: string[] }
+export interface KnownAdvisoryRecord {
+  id: string
+  aliases: string[]
+  packages: string[]
+  cweIds: string[]
+}
+export interface AdvisoryDuplicateMatch {
+  id: string
+  aliases: string[]
+  matchedPackages: string[]
+  matchedCweIds: string[]
+}
 export type AdvisoryDedupeStatus = 'not_checked' | 'no_known_duplicate' | 'possible_duplicate'
 
 export interface AdvisoryBundleSummary {
@@ -72,17 +90,24 @@ export interface ExportAdvisoryBundleInput {
 export type AdvisoryExportResult = Gate6AdvisoryExportResult & { summary?: AdvisoryBundleSummary }
 
 const normalizeCwe = (raw: unknown): string | null => {
-  const digits = String(raw ?? '').trim().toUpperCase().replace('CWE-', '')
+  const digits = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace('CWE-', '')
   return digits && Number.isInteger(Number(digits)) ? `CWE-${Number(digits)}` : null
 }
 const normalizePackage = (raw: unknown): string | null => {
-  const name = String(raw ?? '').trim().toLowerCase()
+  const name = String(raw ?? '')
+    .trim()
+    .toLowerCase()
   return name ? name : null
 }
 const strings = (raw: unknown): unknown[] => (Array.isArray(raw) ? raw : [])
 const record = (raw: unknown): Record<string, unknown> =>
-  raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
-const uniq = (values: Iterable<string | null>): string[] => [...new Set([...values].filter((v): v is string => Boolean(v)))]
+  raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+const uniq = (values: Iterable<string | null>): string[] => [
+  ...new Set([...values].filter((v): v is string => Boolean(v))),
+]
 
 /** Normalize OSV (`id`/`aliases`/`affected[].package`/`database_specific.cwe_ids`) and GHSA REST records. */
 export function normalizeKnownAdvisories(raw: unknown): KnownAdvisoryRecord[] {
@@ -93,8 +118,11 @@ export function normalizeKnownAdvisories(raw: unknown): KnownAdvisoryRecord[] {
     const r = record(item)
     const id = String(r.id ?? r.ghsa_id ?? '').trim()
     if (!id) continue
-    const aliases = uniq([...strings(r.aliases), r.cve_id, ...strings(r.identifiers).map(i => record(i).value)].map(a =>
-      typeof a === 'string' && a.trim() ? a.trim() : null))
+    const aliases = uniq(
+      [...strings(r.aliases), r.cve_id, ...strings(r.identifiers).map(i => record(i).value)].map(
+        a => (typeof a === 'string' && a.trim() ? a.trim() : null),
+      ),
+    )
     const packages = uniq([
       ...strings(r.affected).map(a => normalizePackage(record(record(a).package).name)),
       ...strings(r.vulnerabilities).map(v => normalizePackage(record(record(v).package).name)),
@@ -131,7 +159,8 @@ export function findDuplicateAdvisories(
   for (const rec of known) {
     const matchedPackages = rec.packages.filter(p => pkgs.has(p))
     const matchedCweIds = rec.cweIds.filter(c => cwes.has(c))
-    if (matchedPackages.length && matchedCweIds.length) matches.push({ id: rec.id, aliases: rec.aliases, matchedPackages, matchedCweIds })
+    if (matchedPackages.length && matchedCweIds.length)
+      matches.push({ id: rec.id, aliases: rec.aliases, matchedPackages, matchedCweIds })
   }
   return matches
 }
@@ -141,8 +170,16 @@ export interface ReproducerPlan {
   specKind: string
   origin: string | null
   steps: Array<{
-    id: string; role: string; description: string; method: string; pathAndQuery: string; persona?: string
-    expectedStatus?: unknown; headers: Record<string, string>; jsonBody?: unknown; textBody?: string
+    id: string
+    role: string
+    description: string
+    method: string
+    pathAndQuery: string
+    persona?: string
+    expectedStatus?: unknown
+    headers: Record<string, string>
+    jsonBody?: unknown
+    textBody?: string
   }>
 }
 
@@ -184,11 +221,17 @@ export function buildReproducerScript(bundleId: string, plan: ReproducerPlan): s
 
 function bundleIdFor(runId: string, finding: Pick<Finding, 'id' | 'fingerprintHash'>): string {
   // The fingerprint (when present) collapses re-confirmations of the same defect onto one bundle directory.
-  const key = finding.fingerprintHash ? `fp:${finding.fingerprintHash}` : `run:${runId}:${finding.id}`
+  const key = finding.fingerprintHash
+    ? `fp:${finding.fingerprintHash}`
+    : `run:${runId}:${finding.id}`
   return `KOVO-ADV-${createHash('sha256').update(key).digest('hex').substring(0, 16)}`
 }
 
-function reproducerPlan(storage: Store, runId: string, replaySpecId: string | null | undefined): ReproducerPlan {
+function reproducerPlan(
+  storage: Store,
+  runId: string,
+  replaySpecId: string | null | undefined,
+): ReproducerPlan {
   if (!replaySpecId) return { specKind: 'none', origin: null, steps: [] }
   const spec: DeclarativeReplaySpec = storage.getReplaySpec(runId, replaySpecId).spec
   if (spec.kind !== 'http_chain') return { specKind: spec.kind, origin: null, steps: [] }
@@ -203,7 +246,11 @@ function reproducerPlan(storage: Store, runId: string, replaySpecId: string | nu
       pathAndQuery: step.request.pathAndQuery,
       ...(step.request.persona ? { persona: step.request.persona } : {}),
       ...(step.expectedStatus !== undefined ? { expectedStatus: step.expectedStatus } : {}),
-      headers: Object.fromEntries(Object.entries(step.request.headers ?? {}).filter(([name]) => !isSensitiveHttpHeaderName(name))),
+      headers: Object.fromEntries(
+        Object.entries(step.request.headers ?? {}).filter(
+          ([name]) => !isSensitiveHttpHeaderName(name),
+        ),
+      ),
       ...(step.request.jsonBody !== undefined ? { jsonBody: step.request.jsonBody } : {}),
       ...(step.request.textBody !== undefined ? { textBody: step.request.textBody } : {}),
     })),
@@ -211,11 +258,20 @@ function reproducerPlan(storage: Store, runId: string, replaySpecId: string | nu
 }
 
 function advisoryMarkdown(
-  bundleId: string, finding: Finding, score: number, band: string, repo: string, gate6: Record<string, unknown>,
+  bundleId: string,
+  finding: Finding,
+  score: number,
+  band: string,
+  repo: string,
+  gate6: Record<string, unknown>,
   dedupe: { status: AdvisoryDedupeStatus; matches: AdvisoryDuplicateMatch[] },
 ): string {
-  const locations = (finding.codeLocations ?? []).map(l => `- \`${l.repo}/${l.file}:${l.startLine}-${l.endLine}\``)
-  const dupes = dedupe.matches.map(m => `- ${m.id} (${[...m.matchedPackages, ...m.matchedCweIds].join(', ')})`)
+  const locations = (finding.codeLocations ?? []).map(
+    l => `- \`${l.repo}/${l.file}:${l.startLine}-${l.endLine}\``,
+  )
+  const dupes = dedupe.matches.map(
+    m => `- ${m.id} (${[...m.matchedPackages, ...m.matchedCweIds].join(', ')})`,
+  )
   return [
     `# ${finding.title}`,
     '',
@@ -225,7 +281,10 @@ function advisoryMarkdown(
     `- Bundle: \`${bundleId}\``,
     `- Repository: \`${repo}\``,
     `- CVSS v3.1: **${score.toFixed(1)} (${band})**${finding.cvssVector ? ` \`${finding.cvssVector}\`` : ''}`,
-    ...[finding.cwe ? `- Weakness: ${finding.cwe}` : '', finding.category ? `- Category: ${finding.category}` : ''].filter(Boolean),
+    ...[
+      finding.cwe ? `- Weakness: ${finding.cwe}` : '',
+      finding.category ? `- Category: ${finding.category}` : '',
+    ].filter(Boolean),
     `- Gate-6 patch certification: ${gate6.certified ? 'certified (dynamic retest: fixed)' : 'not certified'}`,
     '',
     '## Description',
@@ -247,7 +306,9 @@ function advisoryMarkdown(
     '',
     '## Duplicate check (offline OSV/GHSA)',
     '',
-    dedupe.status === 'not_checked' ? 'Not checked (no known-advisory records supplied).' : dedupe.status,
+    dedupe.status === 'not_checked'
+      ? 'Not checked (no known-advisory records supplied).'
+      : dedupe.status,
     ...dupes,
     '',
     '## Reviewer sign-off checklist',
@@ -256,7 +317,7 @@ function advisoryMarkdown(
     '- [ ] Severity / CVSS vector reviewed',
     '- [ ] Bundle re-checked for secrets and customer data',
     '- [ ] Duplicate check reviewed against the upstream advisory database',
-    '- [ ] Reported manually through the repository\'s private vulnerability reporting form',
+    "- [ ] Reported manually through the repository's private vulnerability reporting form",
     '',
   ].join('\n')
 }
@@ -272,14 +333,20 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
   const score = finding.cvssScore
   const band = cvssV31Severity(score) === 'critical' ? 'critical' : 'high'
   const run = storage.run(runId)
-  const secrets: NamedSecret[] = personaSecrets(resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds))
+  const secrets: NamedSecret[] = personaSecrets(
+    resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds),
+  )
   const repo = patch?.repo || finding.codeLocations?.[0]?.repo || 'unknown'
   const cweIds = uniq([normalizeCwe(finding.cwe)])
-  const dedupeMatches = input.knownAdvisories ? findDuplicateAdvisories({ packages: [repo], cweIds }, input.knownAdvisories) : []
+  const dedupeMatches = input.knownAdvisories
+    ? findDuplicateAdvisories({ packages: [repo], cweIds }, input.knownAdvisories)
+    : []
   const dedupe = {
     status: (!input.knownAdvisories
       ? 'not_checked'
-      : dedupeMatches.length ? 'possible_duplicate' : 'no_known_duplicate') as AdvisoryDedupeStatus,
+      : dedupeMatches.length
+        ? 'possible_duplicate'
+        : 'no_known_duplicate') as AdvisoryDedupeStatus,
     matches: dedupeMatches,
   }
   const gate6Certified = isGate6CertifiedPatch(patch)
@@ -297,7 +364,13 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
     description: advisoryMarkdown(bundleId, finding, score, band, repo, gate6, dedupe),
     ...(finding.cvssVector ? { cvss_vector_string: finding.cvssVector } : { severity: band }),
     cwe_ids: cweIds,
-    vulnerabilities: [{ package: { ecosystem: 'other', name: repo }, vulnerable_version_range: null, patched_versions: null }],
+    vulnerabilities: [
+      {
+        package: { ecosystem: 'other', name: repo },
+        vulnerable_version_range: null,
+        patched_versions: null,
+      },
+    ],
   }
   const disclosure = {
     schema: 'kovo.advisory.disclosure-target/v1',
@@ -306,7 +379,13 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
     repository: repo,
     autoSubmitted: false,
     reviewStatus: ADVISORY_REVIEW_STATUS,
-    finding: { runId, findingId: finding.id, fingerprint: finding.fingerprintHash ?? null, cvssScore: score, severity: band },
+    finding: {
+      runId,
+      findingId: finding.id,
+      fingerprint: finding.fingerprintHash ?? null,
+      cvssScore: score,
+      severity: band,
+    },
     gate6,
     dedupe,
     files: [...ADVISORY_BUNDLE_FILES],
@@ -316,26 +395,50 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
     'ghsa-advisory.json': JSON.stringify(ghsa, null, 2) + '\n',
     'advisory.md': ghsa.description,
     'remediation.patch': patch?.diff ?? '',
-    'reproducer.mjs': buildReproducerScript(bundleId, reproducerPlan(storage, runId, finding.replaySpecId)),
+    'reproducer.mjs': buildReproducerScript(
+      bundleId,
+      reproducerPlan(storage, runId, finding.replaySpecId),
+    ),
     'disclosure-target.json': JSON.stringify(disclosure, null, 2) + '\n',
   }
   mkdirSync(bundleDir, { recursive: true, mode: 0o700 })
   for (const name of ADVISORY_BUNDLE_FILES) {
-    writeFileSync(join(bundleDir, name), redactForExport(contents[name], secrets), { mode: name === 'reproducer.mjs' ? 0o700 : 0o600 })
+    writeFileSync(join(bundleDir, name), redactForExport(contents[name], secrets), {
+      mode: name === 'reproducer.mjs' ? 0o700 : 0o600,
+    })
   }
   const summary: AdvisoryBundleSummary = {
-    bundleId, runId, findingId: finding.id, cvssScore: score, severity: band, bundleDir, files: [...ADVISORY_BUNDLE_FILES],
-    gate6Certified, dynamicRetestVerdict: gate6.dynamicRetestVerdict, patchStatus: gate6.patchStatus,
-    dedupeStatus: dedupe.status, duplicateIds: dedupe.matches.map(m => m.id), autoSubmitted: false, reviewStatus: ADVISORY_REVIEW_STATUS,
+    bundleId,
+    runId,
+    findingId: finding.id,
+    cvssScore: score,
+    severity: band,
+    bundleDir,
+    files: [...ADVISORY_BUNDLE_FILES],
+    gate6Certified,
+    dynamicRetestVerdict: gate6.dynamicRetestVerdict,
+    patchStatus: gate6.patchStatus,
+    dedupeStatus: dedupe.status,
+    duplicateIds: dedupe.matches.map(m => m.id),
+    autoSubmitted: false,
+    reviewStatus: ADVISORY_REVIEW_STATUS,
   }
-  storage.event(runId, ADVISORY_BUNDLE_EXPORTED_EVENT, `Advisory bundle ${bundleId} exported locally for human review (not submitted).`, {
-    ...summary,
-  })
+  storage.event(
+    runId,
+    ADVISORY_BUNDLE_EXPORTED_EVENT,
+    `Advisory bundle ${bundleId} exported locally for human review (not submitted).`,
+    {
+      ...summary,
+    },
+  )
   return { status: 'exported', bundleId, bundleDir, summary }
 }
 
 /** Project every `advisory.bundle.exported` event of a run (latest export per bundle wins), paging the event log. */
-export function listExportedAdvisoryBundles(storage: Store, runId: string): AdvisoryBundleSummary[] {
+export function listExportedAdvisoryBundles(
+  storage: Store,
+  runId: string,
+): AdvisoryBundleSummary[] {
   const byId = new Map<string, AdvisoryBundleSummary>()
   let after = 0
   for (;;) {
@@ -344,7 +447,12 @@ export function listExportedAdvisoryBundles(storage: Store, runId: string): Advi
     for (const ev of page) {
       if (ev.kind !== ADVISORY_BUNDLE_EXPORTED_EVENT) continue
       const d = record(ev.detail)
-      if (typeof d.bundleId !== 'string' || typeof d.findingId !== 'string' || typeof d.cvssScore !== 'number') continue
+      if (
+        typeof d.bundleId !== 'string' ||
+        typeof d.findingId !== 'string' ||
+        typeof d.cvssScore !== 'number'
+      )
+        continue
       byId.set(d.bundleId, d as unknown as AdvisoryBundleSummary)
     }
     after = page[page.length - 1]!.id

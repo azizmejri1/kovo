@@ -7,7 +7,11 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { Finding, InlineVerifyFeedback } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { autoCertifyAdvisoriesForRun, parseAdvisoryCliArgs, runAdvisoryCli } from '../src/server/app/cli/advisory-cli.ts'
+import {
+  autoCertifyAdvisoriesForRun,
+  parseAdvisoryCliArgs,
+  runAdvisoryCli,
+} from '../src/server/app/cli/advisory-cli.ts'
 import {
   ADVISORY_BUNDLE_FILES,
   ADVISORY_REVIEW_STATUS,
@@ -29,34 +33,78 @@ const PERSONA_SECRET = 'persona-credential-QX7-unique-needle-value'
 const TOKEN_SHAPED = `ghp_${'A1b2C3d4E5'.repeat(4)}`
 
 const CONFIRMED_FEEDBACK: InlineVerifyFeedback = {
-  verdict: 'confirmed', controlPassed: true, assertionSummary: { observed: 'cross-actor 200', expected: 'confirmation' },
-  stepStatuses: [{ id: 'p1', role: 'probe', status: 200, bodyLen: 12 }], retriesRemaining: 0,
+  verdict: 'confirmed',
+  controlPassed: true,
+  assertionSummary: { observed: 'cross-actor 200', expected: 'confirmation' },
+  stepStatuses: [{ id: 'p1', role: 'probe', status: 200, bodyLen: 12 }],
+  retriesRemaining: 0,
 }
 
 function spec(title: string): DeclarativeReplaySpec {
   return {
-    version: 1, kind: 'http_chain', origin: ORIGIN, title, category: 'broken-access-control', cwe: 'CWE-639', severity: 'high',
-    severityRationale: 'Ownership check missing.', impact: 'Cross-actor read.', remediation: 'Enforce ownership.',
-    recheckInstructions: 'Replay as the second actor.', assertionsJq: '{ controlPassed: true, confirmed: true }',
+    version: 1,
+    kind: 'http_chain',
+    origin: ORIGIN,
+    title,
+    category: 'broken-access-control',
+    cwe: 'CWE-639',
+    severity: 'high',
+    severityRationale: 'Ownership check missing.',
+    impact: 'Cross-actor read.',
+    remediation: 'Enforce ownership.',
+    recheckInstructions: 'Replay as the second actor.',
+    assertionsJq: '{ controlPassed: true, confirmed: true }',
     expectedImpactEvents: ['invariant_violation'],
     steps: [
-      { id: 'c1', role: 'control', description: 'Owner read', expectedStatus: 200,
-        request: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/items/1', persona: 'alice', followRedirects: false } },
-      { id: 'p1', role: 'probe', description: 'Peer read', expectedStatus: 200,
+      {
+        id: 'c1',
+        role: 'control',
+        description: 'Owner read',
+        expectedStatus: 200,
         request: {
-          origin: ORIGIN, method: 'GET', pathAndQuery: `/api/items/1?access_token=${TOKEN_SHAPED}`, persona: 'bob', followRedirects: false,
-        } },
+          origin: ORIGIN,
+          method: 'GET',
+          pathAndQuery: '/api/items/1',
+          persona: 'alice',
+          followRedirects: false,
+        },
+      },
+      {
+        id: 'p1',
+        role: 'probe',
+        description: 'Peer read',
+        expectedStatus: 200,
+        request: {
+          origin: ORIGIN,
+          method: 'GET',
+          pathAndQuery: `/api/items/1?access_token=${TOKEN_SHAPED}`,
+          persona: 'bob',
+          followRedirects: false,
+        },
+      },
     ],
   } as unknown as DeclarativeReplaySpec
 }
 
 function finding(id: string, title: string, cvssScore: number, cvssVector: string): Finding {
   return {
-    id, origin: ORIGIN, title, status: 'confirmed', severity: cvssScore >= 7 ? 'high' : 'medium',
+    id,
+    origin: ORIGIN,
+    title,
+    status: 'confirmed',
+    severity: cvssScore >= 7 ? 'high' : 'medium',
     reason: `Peer actor read another tenant's record (leaked header carried ${PERSONA_SECRET} and ${TOKEN_SHAPED}).`,
-    remediation: 'Verify tenant ownership on read.', evidenceIds: [], scopeRevision: 1, category: 'broken-access-control',
-    cwe: 'CWE-639', confidence: 'high', verificationTier: 'runtime_confirmed', findingKind: 'multi_step_chain',
-    cvssScore, cvssVector, codeLocations: [{ repo: 'app-repo', file: 'src/routes/items.ts', startLine: 10, endLine: 14 }],
+    remediation: 'Verify tenant ownership on read.',
+    evidenceIds: [],
+    scopeRevision: 1,
+    category: 'broken-access-control',
+    cwe: 'CWE-639',
+    confidence: 'high',
+    verificationTier: 'runtime_confirmed',
+    findingKind: 'multi_step_chain',
+    cvssScore,
+    cvssVector,
+    codeLocations: [{ repo: 'app-repo', file: 'src/routes/items.ts', startLine: 10, endLine: 14 }],
   }
 }
 
@@ -64,10 +112,18 @@ async function fixture(t: { after: (fn: () => void) => void }) {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-advisory-'))
   const storage = new Store(join(dir, 'data'))
   let open = true
-  const close = () => { if (open) storage.close(); open = false }
-  t.after(() => { close(); rmSync(dir, { recursive: true, force: true }) })
+  const close = () => {
+    if (open) storage.close()
+    open = false
+  }
+  t.after(() => {
+    close()
+    rmSync(dir, { recursive: true, force: true })
+  })
   const { runId } = await setupApprovedRun(storage, {
-    seeds: [ORIGIN], environment: 'local-lab', tier: 2,
+    seeds: [ORIGIN],
+    environment: 'local-lab',
+    tier: 2,
     personas: [
       { handle: 'alice', roleLabel: 'member', authKind: 'bearer', secret: PERSONA_SECRET },
       { handle: 'bob', roleLabel: 'member', authKind: 'bearer', secret: `${PERSONA_SECRET}-bob` },
@@ -79,25 +135,46 @@ async function fixture(t: { after: (fn: () => void) => void }) {
   const seed = (title: string, score: number, vector: string) => {
     const id = randomUUID()
     const s = storage.createReplaySpec(storage.run(runId), worker, id, spec(title), [ORIGIN], {
-      verifiedInline: true, lastVerificationDiff: CONFIRMED_FEEDBACK,
+      verifiedInline: true,
+      lastVerificationDiff: CONFIRMED_FEEDBACK,
     })
-    storage.upsertChainFinding(storage.run(runId), asset.id, finding(id, title, score, vector), s.id, [ORIGIN])
+    storage.upsertChainFinding(
+      storage.run(runId),
+      asset.id,
+      finding(id, title, score, vector),
+      s.id,
+      [ORIGIN],
+    )
     return id
   }
   const highId = seed('Cross-tenant item read', 8.1, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N')
   // Grafana-UpdateTeam-shaped 5.0 Medium metadata bug: confirmed, but must never enter the advisory queue.
-  const mediumId = seed('Team metadata update by peer', 5.0, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N')
-  const savePatch = (findingId: string): PatchProposal => storage.savePatchProposal({
-    runId, findingId, repo: 'app-repo', status: 'draft', callerCompatibility: 'attacker_only',
-    diff: `--- a/src/routes/items.ts\n+++ b/src/routes/items.ts\n@@ -10 +10 @@\n-// ${PERSONA_SECRET}\n+assertOwner(req)\n`,
-    codeLocations: [{ repo: 'app-repo', file: 'src/routes/items.ts', startLine: 10, endLine: 14 }],
-    reviewNotes: 'auto', dynamicRetestVerdict: 'fixed',
-  })
+  const mediumId = seed(
+    'Team metadata update by peer',
+    5.0,
+    'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N',
+  )
+  const savePatch = (findingId: string): PatchProposal =>
+    storage.savePatchProposal({
+      runId,
+      findingId,
+      repo: 'app-repo',
+      status: 'draft',
+      callerCompatibility: 'attacker_only',
+      diff: `--- a/src/routes/items.ts\n+++ b/src/routes/items.ts\n@@ -10 +10 @@\n-// ${PERSONA_SECRET}\n+assertOwner(req)\n`,
+      codeLocations: [
+        { repo: 'app-repo', file: 'src/routes/items.ts', startLine: 10, endLine: 14 },
+      ],
+      reviewNotes: 'auto',
+      dynamicRetestVerdict: 'fixed',
+    })
   return { dir, storage, runId, highId, mediumId, savePatch, close }
 }
 
 function readBundle(bundleDir: string): Record<string, string> {
-  return Object.fromEntries(readdirSync(bundleDir).map(name => [name, readFileSync(join(bundleDir, name), 'utf8')]))
+  return Object.fromEntries(
+    readdirSync(bundleDir).map(name => [name, readFileSync(join(bundleDir, name), 'utf8')]),
+  )
 }
 
 test('CVSS band gate: >= 7.0 confirmed only; 5.0 Medium, unconfirmed, superseded, and non-runtime rows excluded', () => {
@@ -107,8 +184,18 @@ test('CVSS band gate: >= 7.0 confirmed only; 5.0 Medium, unconfirmed, superseded
   assert.equal(isGate6AdvisoryEligible({ status: 'confirmed', cvssScore: 5.0 }), false)
   assert.equal(isGate6AdvisoryEligible({ status: 'confirmed' }), false)
   assert.equal(isGate6AdvisoryEligible({ status: 'pending', cvssScore: 9.1 }), false)
-  assert.equal(isGate6AdvisoryEligible({ status: 'confirmed', cvssScore: 9.1, supersededByFindingId: 'x' }), false)
-  assert.equal(isGate6AdvisoryEligible({ status: 'confirmed', cvssScore: 9.1, verificationStatus: 'static_advisory' }), false)
+  assert.equal(
+    isGate6AdvisoryEligible({ status: 'confirmed', cvssScore: 9.1, supersededByFindingId: 'x' }),
+    false,
+  )
+  assert.equal(
+    isGate6AdvisoryEligible({
+      status: 'confirmed',
+      cvssScore: 9.1,
+      verificationStatus: 'static_advisory',
+    }),
+    false,
+  )
   assert.equal(isGate6AdvisoryEligible({ status: 'confirmed', cvssScore: Number.NaN }), false)
 })
 
@@ -118,14 +205,27 @@ test('Gate-6 auto-certification wiring: High finding patched + bundled, Medium n
   // Execution.autoCertifyHighSeverityPatch over a real Store; only the LLM/lab patch workflow is stubbed.
   const host = {
     storage,
-    runPatchWorkflow: async (_runId: string, findingId: string) => { patched.push(findingId); return savePatch(findingId) },
-    safeEvent: (id: string, kind: string, msg: string, detail?: Record<string, unknown>) => storage.event(id, kind, msg, detail),
+    runPatchWorkflow: async (_runId: string, findingId: string) => {
+      patched.push(findingId)
+      return savePatch(findingId)
+    },
+    safeEvent: (id: string, kind: string, msg: string, detail?: Record<string, unknown>) =>
+      storage.event(id, kind, msg, detail),
   }
-  const engine = { autoCertifyHighSeverityPatch: Execution.prototype.autoCertifyHighSeverityPatch.bind(host as unknown as Execution) }
+  const engine = {
+    autoCertifyHighSeverityPatch: Execution.prototype.autoCertifyHighSeverityPatch.bind(
+      host as unknown as Execution,
+    ),
+  }
   const realFetch = globalThis.fetch
   let outbound = 0
-  globalThis.fetch = (async () => { outbound++; throw new Error('no outbound') }) as typeof fetch
-  t.after(() => { globalThis.fetch = realFetch })
+  globalThis.fetch = (async () => {
+    outbound++
+    throw new Error('no outbound')
+  }) as typeof fetch
+  t.after(() => {
+    globalThis.fetch = realFetch
+  })
 
   const outDir = join(dir, 'advisories')
   const summary = await autoCertifyAdvisoriesForRun({ engine, storage, runId, outDir })
@@ -135,7 +235,12 @@ test('Gate-6 auto-certification wiring: High finding patched + bundled, Medium n
   assert.equal(summary.exported, 1)
   assert.equal(summary.gate6Certified, 1)
   assert.equal(summary.autoSubmitted, false)
-  assert.equal(await engine.autoCertifyHighSeverityPatch(runId, mediumId, () => assert.fail('medium must not export')), null)
+  assert.equal(
+    await engine.autoCertifyHighSeverityPatch(runId, mediumId, () =>
+      assert.fail('medium must not export'),
+    ),
+    null,
+  )
 
   const bundles = readdirSync(outDir)
   assert.equal(bundles.length, 1, 'medium finding never bundled')
@@ -155,11 +260,21 @@ test('Gate-6 auto-certification wiring: High finding patched + bundled, Medium n
     assert.ok(!body.includes(TOKEN_SHAPED), `${name} leaks a token-shaped credential`)
   }
   for (const name of ['disclosure-target.json', 'ghsa-advisory.json']) {
-    assert.equal(statSync(join(outDir, bundles[0]!, name)).mode & 0o077, 0, `${name} must be owner-only`)
+    assert.equal(
+      statSync(join(outDir, bundles[0]!, name)).mode & 0o077,
+      0,
+      `${name} must be owner-only`,
+    )
   }
-  const check = spawnSync(process.execPath, ['--check', join(outDir, bundles[0]!, 'reproducer.mjs')], { encoding: 'utf8' })
+  const check = spawnSync(
+    process.execPath,
+    ['--check', join(outDir, bundles[0]!, 'reproducer.mjs')],
+    { encoding: 'utf8' },
+  )
   assert.equal(check.status, 0, check.stderr)
-  const dry = spawnSync(process.execPath, [join(outDir, bundles[0]!, 'reproducer.mjs')], { encoding: 'utf8' })
+  const dry = spawnSync(process.execPath, [join(outDir, bundles[0]!, 'reproducer.mjs')], {
+    encoding: 'utf8',
+  })
   assert.equal(dry.status, 0, dry.stderr)
   assert.match(dry.stdout, /Dry run only/)
 
@@ -178,10 +293,16 @@ test('Gate-6 unavailable still yields an uncertified High bundle; direct Medium 
   const { dir, storage, runId, highId, mediumId } = await fixture(t)
   const host = {
     storage,
-    runPatchWorkflow: async () => { throw new Error('No mounted source repository found for this project.') },
+    runPatchWorkflow: async () => {
+      throw new Error('No mounted source repository found for this project.')
+    },
     safeEvent: () => undefined,
   }
-  const engine = { autoCertifyHighSeverityPatch: Execution.prototype.autoCertifyHighSeverityPatch.bind(host as unknown as Execution) }
+  const engine = {
+    autoCertifyHighSeverityPatch: Execution.prototype.autoCertifyHighSeverityPatch.bind(
+      host as unknown as Execution,
+    ),
+  }
   const outDir = join(dir, 'advisories')
   const summary = await autoCertifyAdvisoriesForRun({ engine, storage, runId, outDir })
   assert.equal(summary.exported, 1)
@@ -196,30 +317,63 @@ test('Gate-6 unavailable still yields an uncertified High bundle; direct Medium 
 test('offline OSV/GHSA dedupe flags package + CWE overlap and the CLI re-exports from a finished scan', async t => {
   const known = normalizeKnownAdvisories({
     vulns: [
-      { id: 'GHSA-aaaa-bbbb-cccc', aliases: ['CVE-2026-0001'], affected: [{ package: { ecosystem: 'npm', name: 'App-Repo' } }],
-        database_specific: { cwe_ids: ['CWE-639'] } },
-      { ghsa_id: 'GHSA-dddd-eeee-ffff', cve_id: null, vulnerabilities: [{ package: { name: 'app-repo' } }], cwes: [{ cwe_id: 'CWE-79' }] },
+      {
+        id: 'GHSA-aaaa-bbbb-cccc',
+        aliases: ['CVE-2026-0001'],
+        affected: [{ package: { ecosystem: 'npm', name: 'App-Repo' } }],
+        database_specific: { cwe_ids: ['CWE-639'] },
+      },
+      {
+        ghsa_id: 'GHSA-dddd-eeee-ffff',
+        cve_id: null,
+        vulnerabilities: [{ package: { name: 'app-repo' } }],
+        cwes: [{ cwe_id: 'CWE-79' }],
+      },
     ],
   })
   assert.equal(known.length, 2)
   const dupes = findDuplicateAdvisories({ packages: ['app-repo'], cweIds: ['cwe-639'] }, known)
-  assert.deepEqual(dupes.map(d => d.id), ['GHSA-aaaa-bbbb-cccc'])
+  assert.deepEqual(
+    dupes.map(d => d.id),
+    ['GHSA-aaaa-bbbb-cccc'],
+  )
 
   const { dir, storage, runId, highId, savePatch, close } = await fixture(t)
   const outDir = join(dir, 'offline')
-  const direct = exportAdvisoryBundle({ storage, runId, findingId: highId, patch: savePatch(highId), outDir, knownAdvisories: known })
+  const direct = exportAdvisoryBundle({
+    storage,
+    runId,
+    findingId: highId,
+    patch: savePatch(highId),
+    outDir,
+    knownAdvisories: known,
+  })
   assert.equal(direct.status, 'exported')
   assert.equal(direct.summary?.dedupeStatus, 'possible_duplicate')
   assert.deepEqual(direct.summary?.duplicateIds, ['GHSA-aaaa-bbbb-cccc'])
 
   assert.throws(() => parseAdvisoryCliArgs(['export', '--scan-dir', dir]), /--advisory-out/)
   assert.equal(parseCliArgs(['--origin', ORIGIN, '--advisory-out', outDir]).advisoryOut, outDir)
-  assert.throws(() => parseCliArgs(['--origin', ORIGIN, '--known-advisories', join(dir, 'k.json')]), /requires --advisory-out/)
+  assert.throws(
+    () => parseCliArgs(['--origin', ORIGIN, '--known-advisories', join(dir, 'k.json')]),
+    /requires --advisory-out/,
+  )
   close()
   const log = console.log
   console.log = () => undefined
   try {
-    assert.equal(runAdvisoryCli(['export', '--scan-dir', dir, '--run', runId, '--advisory-out', join(dir, 'cli-out')]), 0)
+    assert.equal(
+      runAdvisoryCli([
+        'export',
+        '--scan-dir',
+        dir,
+        '--run',
+        runId,
+        '--advisory-out',
+        join(dir, 'cli-out'),
+      ]),
+      0,
+    )
   } finally {
     console.log = log
   }

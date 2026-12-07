@@ -42,15 +42,28 @@ export interface AdvisoryRunSummary {
 
 /** Confirmed CVSS >= 7.0 finding ids of a run (`isGate6AdvisoryEligible`, the one authoritative band gate). */
 export function selectAdvisoryEligibleFindingIds(storage: Store, runId: string): string[] {
-  return storage.runDetail(runId).findings.filter(f => isGate6AdvisoryEligible(f)).map(f => f.id)
+  return storage
+    .runDetail(runId)
+    .findings.filter(f => isGate6AdvisoryEligible(f))
+    .map(f => f.id)
 }
 
-const latestPatch = (storage: Store, runId: string, findingId: string) => storage.listPatchProposals(runId, findingId)[0] ?? null
+const latestPatch = (storage: Store, runId: string, findingId: string) =>
+  storage.listPatchProposals(runId, findingId)[0] ?? null
 
-function outcomeOf(findingId: string, res: AdvisoryExportResult, reason?: string, certified?: boolean): AdvisoryFindingOutcome {
-  if (res.status !== 'exported') return { findingId, status: 'skipped', gate6Certified: false, reason: res.reason }
+function outcomeOf(
+  findingId: string,
+  res: AdvisoryExportResult,
+  reason?: string,
+  certified?: boolean,
+): AdvisoryFindingOutcome {
+  if (res.status !== 'exported')
+    return { findingId, status: 'skipped', gate6Certified: false, reason: res.reason }
   return {
-    findingId, status: 'exported', bundleId: res.bundleId, gate6Certified: certified ?? res.summary?.gate6Certified === true,
+    findingId,
+    status: 'exported',
+    bundleId: res.bundleId,
+    gate6Certified: certified ?? res.summary?.gate6Certified === true,
     ...(reason ? { reason } : {}),
   }
 }
@@ -76,20 +89,41 @@ export async function autoCertifyAdvisoriesForRun(opts: {
 }): Promise<AdvisoryRunSummary> {
   const { engine, storage, runId } = opts
   const outDir = resolve(opts.outDir)
-  const exportFor = (findingId: string, patch: Parameters<typeof exportAdvisoryBundle>[0]['patch']) =>
+  const exportFor = (
+    findingId: string,
+    patch: Parameters<typeof exportAdvisoryBundle>[0]['patch'],
+  ) =>
     exportAdvisoryBundle({
-      storage, runId, findingId, patch, outDir, ...(opts.knownAdvisories ? { knownAdvisories: opts.knownAdvisories } : {}),
+      storage,
+      runId,
+      findingId,
+      patch,
+      outDir,
+      ...(opts.knownAdvisories ? { knownAdvisories: opts.knownAdvisories } : {}),
     })
   const findings: AdvisoryFindingOutcome[] = []
   for (const findingId of selectAdvisoryEligibleFindingIds(storage, runId)) {
     try {
-      const certified = await engine.autoCertifyHighSeverityPatch(runId, findingId, c => exportFor(c.findingId, c.patch))
-      if (!certified) findings.push({ findingId, status: 'skipped', gate6Certified: false, reason: 'not_eligible' })
-      else findings.push(outcomeOf(findingId, certified.bundle, undefined, isGate6CertifiedPatch(certified.patch)))
+      const certified = await engine.autoCertifyHighSeverityPatch(runId, findingId, c =>
+        exportFor(c.findingId, c.patch),
+      )
+      if (!certified)
+        findings.push({
+          findingId,
+          status: 'skipped',
+          gate6Certified: false,
+          reason: 'not_eligible',
+        })
+      else
+        findings.push(
+          outcomeOf(findingId, certified.bundle, undefined, isGate6CertifiedPatch(certified.patch)),
+        )
     } catch (err) {
       // Gate-6 could not run (no model profile / mounted repo / lab): keep the finding as an uncertified bundle.
       const reason = `gate6_unavailable: ${redactForExport(err instanceof Error ? err.message : String(err))}`
-      findings.push(outcomeOf(findingId, exportFor(findingId, latestPatch(storage, runId, findingId)), reason))
+      findings.push(
+        outcomeOf(findingId, exportFor(findingId, latestPatch(storage, runId, findingId)), reason),
+      )
     }
   }
   return summarize(outDir, findings)
@@ -103,14 +137,28 @@ export function exportAdvisoriesFromStore(opts: {
   knownAdvisories?: readonly KnownAdvisoryRecord[]
 }): AdvisoryRunSummary {
   const outDir = resolve(opts.outDir)
-  const findings = selectAdvisoryEligibleFindingIds(opts.storage, opts.runId).map(findingId => outcomeOf(findingId, exportAdvisoryBundle({
-    storage: opts.storage, runId: opts.runId, findingId, patch: latestPatch(opts.storage, opts.runId, findingId), outDir,
-    ...(opts.knownAdvisories ? { knownAdvisories: opts.knownAdvisories } : {}),
-  })))
+  const findings = selectAdvisoryEligibleFindingIds(opts.storage, opts.runId).map(findingId =>
+    outcomeOf(
+      findingId,
+      exportAdvisoryBundle({
+        storage: opts.storage,
+        runId: opts.runId,
+        findingId,
+        patch: latestPatch(opts.storage, opts.runId, findingId),
+        outDir,
+        ...(opts.knownAdvisories ? { knownAdvisories: opts.knownAdvisories } : {}),
+      }),
+    ),
+  )
   return summarize(outDir, findings)
 }
 
-export interface AdvisoryCliOptions { scanDir: string; runId?: string; advisoryOut: string; knownAdvisoriesPath?: string }
+export interface AdvisoryCliOptions {
+  scanDir: string
+  runId?: string
+  advisoryOut: string
+  knownAdvisoriesPath?: string
+}
 
 export function formatAdvisoryCliHelp(): string {
   return [
@@ -127,7 +175,8 @@ export function formatAdvisoryCliHelp(): string {
 }
 
 export function parseAdvisoryCliArgs(argv: readonly string[]): AdvisoryCliOptions {
-  if (argv[0] !== 'export') throw new Error('Expected "kovo advisory export". Run "kovo advisory --help".')
+  if (argv[0] !== 'export')
+    throw new Error('Expected "kovo advisory export". Run "kovo advisory --help".')
   const opts: Partial<AdvisoryCliOptions> = {}
   for (let i = 1; i < argv.length; i += 2) {
     const flag = argv[i]!
@@ -139,7 +188,8 @@ export function parseAdvisoryCliArgs(argv: readonly string[]): AdvisoryCliOption
     else if (flag === '--known-advisories') opts.knownAdvisoriesPath = resolve(val)
     else throw new Error(`Unknown advisory flag: "${flag}".`)
   }
-  if (!opts.scanDir || !opts.advisoryOut) throw new Error('kovo advisory export requires --scan-dir <dir> and --advisory-out <dir>.')
+  if (!opts.scanDir || !opts.advisoryOut)
+    throw new Error('kovo advisory export requires --scan-dir <dir> and --advisory-out <dir>.')
   return opts as AdvisoryCliOptions
 }
 
@@ -153,11 +203,22 @@ export function runAdvisoryCli(argv: readonly string[]): 0 | 1 {
   try {
     const opts = parseAdvisoryCliArgs(argv)
     const summaryPath = join(opts.scanDir, 'summary.json')
-    const runId = opts.runId || (existsSync(summaryPath) ? String(JSON.parse(readFileSync(summaryPath, 'utf8')).runId ?? '') : '')
+    const runId =
+      opts.runId ||
+      (existsSync(summaryPath)
+        ? String(JSON.parse(readFileSync(summaryPath, 'utf8')).runId ?? '')
+        : '')
     if (!runId) throw new Error('No --run given and no runId in <scan-dir>/summary.json.')
-    const knownAdvisories = opts.knownAdvisoriesPath ? loadKnownAdvisoriesFile(opts.knownAdvisoriesPath) : undefined
+    const knownAdvisories = opts.knownAdvisoriesPath
+      ? loadKnownAdvisoriesFile(opts.knownAdvisoriesPath)
+      : undefined
     storage = new Store(join(opts.scanDir, 'data'), { autoRecover: false })
-    const summary = exportAdvisoriesFromStore({ storage, runId, outDir: opts.advisoryOut, ...(knownAdvisories ? { knownAdvisories } : {}) })
+    const summary = exportAdvisoriesFromStore({
+      storage,
+      runId,
+      outDir: opts.advisoryOut,
+      ...(knownAdvisories ? { knownAdvisories } : {}),
+    })
     console.log(JSON.stringify(summary))
     return 0
   } catch (err) {
