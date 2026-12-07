@@ -391,6 +391,43 @@ describe('template sinks: include budgets and truncation telemetry', () => {
     )
   })
 
+  it('an exact hit keeps tier 3 and appends same-mount sibling actions as alternates (clean twin adds none)', () => {
+    const files = {
+      ...VULN,
+      'pkg-ui/src/main/resources/SpaceB/Other.xml': page('SpaceB', 'Other', 'Hi'),
+    }
+    const livePaths = [
+      '/app/view/SpaceA/DocEntry',
+      '/app/view/SpaceA/Home',
+      '/app/get/SpaceB/UnindexedWidget',
+      '/app/static/SpaceB/app.js',
+      '/foreign/get/SpaceB/UnindexedWidget',
+    ]
+    const [h] = evalsOf(compileRepo(files, livePaths))
+    assert.equal(h?.operationKey, 'http:GET /app/view/SpaceA/DocEntry')
+    assert.equal(h?.routeMatchTier, 3)
+    const hint = h?.requestShapeHint ?? ''
+    assert.ok(hint.includes('alternate routes: /app/get/SpaceA/DocEntry'), hint)
+    assert.ok(!hint.includes('/app/static/') && !hint.includes('/foreign/'), hint)
+    const twin = evalsOf(
+      compileRepo(files, ['/app/view/SpaceA/DocEntry', '/app/get/Unknown/Page']),
+    )[0]
+    assert.equal(twin?.routeMatchTier, 3)
+    assert.ok(!(twin?.requestShapeHint ?? '').includes('alternate routes'), 'no sibling admitted')
+  })
+
+  it('exact hits rank by live prefix support, not lexical order', () => {
+    const livePaths = [
+      '/app/get/SpaceA/DocEntry',
+      '/app/view/SpaceA/DocEntry',
+      '/app/view/SpaceA/Home',
+      '/app/view/SpaceA/OtherPage',
+    ]
+    const [h] = evalsOf(compileRepo(VULN, livePaths))
+    assert.equal(h?.operationKey, 'http:GET /app/view/SpaceA/DocEntry')
+    assert.ok((h?.requestShapeHint ?? '').includes('alternate routes: /app/get/SpaceA/DocEntry'))
+  })
+
   it('ranks alternate sibling actions by live support, not lexical order, under the route budget', () => {
     const files = {
       ...VULN,

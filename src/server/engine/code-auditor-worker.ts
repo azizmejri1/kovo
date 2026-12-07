@@ -49,6 +49,7 @@ import {
   foldEndpointQuery,
   isDryStreakCheckpoint,
   recordAuditorReadFile,
+  recordEmittedTargets,
   unauditedFamilyRefusal,
   unauditedHypothesisTargets,
 } from './code-auditor-nudges.ts'
@@ -250,7 +251,9 @@ const templateEvalLane =
   'route, requestShape naming the parameter and where it travels (query / path / body field), sinkFile + sinkLine ' +
   `at the template or handler line that evaluates it, and proofPath ${proofRef('injection')}. The live hunter ` +
   'verifies it with the host compute_expr bounded arithmetic canary evaluation (2 host-minted challenges + a benign ' +
-  'literal control); reading the template or reasoning about reflection is not a verification, so never stop there.\n'
+  'literal control); reading the template or reasoning about reflection is not a verification, so never stop there. ' +
+  'Carry every k=v dispatch guard, every listed alternate route and the declared template syntax / dialect of the ' +
+  'document header into requestShape / rationale.\n'
 
 /** Byte-stable auditor operating rules (one prose block in the shared system prefix, rendered per tool surface). */
 const codeAuditorRules = (toolNames: readonly string[]): string =>
@@ -409,7 +412,7 @@ function serveEmitBlueprint(
   workerId: string,
   host: CodeAuditorHost,
   action: SwarmWorkerAction,
-  counter: { emitted: number; readonly emittedFamilies: Set<string> },
+  counter: Pick<AuditorLoopState, 'emitted' | 'emittedFamilies' | 'emittedFiles' | 'emittedRoutes'>,
 ): string {
   const vulnClass = text(action.vulnClass)
     ?.toLowerCase()
@@ -464,6 +467,7 @@ function serveEmitBlueprint(
   const covered = { vulnClass, oracleId: text(action.oracleId), endpoint, sinkFile, method }
   for (const f of emittedSinkFamiliesForBlueprint(host.knowledge, covered))
     counter.emittedFamilies.add(f)
+  recordEmittedTargets(counter, { sinkFile, method, endpoint })
   host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {
     workerId,
     emitted: counter.emitted,
@@ -484,6 +488,9 @@ interface AuditorLoopState {
   /** Sink families covered by accepted blueprints / already reported as untouched (per-family coverage steering). */
   readonly emittedFamilies: Set<string>
   readonly surfacedFamilies: Set<string>
+  /** Accepted blueprints' sink files / `METHOD /path` routes (residual dispatch-guarded sink coverage). */
+  readonly emittedFiles: Set<string>
+  readonly emittedRoutes: Set<string>
   readonly toolResultBytes: number
 }
 
@@ -616,6 +623,8 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     readFiles: new Set<string>(),
     emittedFamilies: new Set<string>(),
     surfacedFamilies: new Set<string>(),
+    emittedFiles: new Set<string>(),
+    emittedRoutes: new Set<string>(),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
@@ -747,6 +756,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
         turnsSinceEmit,
         state.emitted,
         state.emittedFamilies,
+        { files: state.emittedFiles, routes: state.emittedRoutes },
       )
       nudge = checkpoint.text
       host.onEvent('swarm.code_auditor.emission_nudge', {

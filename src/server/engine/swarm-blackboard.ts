@@ -15,10 +15,7 @@
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
-import {
-  requestShapeHintRank,
-  routeMatchTierOf,
-} from '../discovery/audit/sink-hypothesis-slices.ts'
+import { structuralPriorityTier } from '../discovery/audit/sink-hypothesis-slices.ts'
 import type { RouteMatchTier } from '../discovery/audit/sink-template-compile.ts'
 import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
@@ -239,11 +236,10 @@ export const sinkHypothesisTransport = (h: Pick<SwarmSinkHypothesisRef, 'entrypo
   ENTRYPOINT_TRANSPORT[h.entrypointKind] ?? 'rest'
 
 /**
- * Structural risk score of a sink hypothesis (higher first), lexicographic by construction: route evidence tier (exact
- * Phase-0 live route > same-space > cross-space projection > offline `template:<file>`), then the request-shape hint
- * (a concrete `k=v` dispatch guard > free params / framing only > none), then the base score (unchecked
- * caller-controlled names weigh double, fewer call hops rank higher). The base is squashed into `[0, 1)` so no unbound
- * count can cross a tier. No vocabulary.
+ * Structural risk score of a sink hypothesis (higher first): the shared 18-band `structuralPriorityTier` (route
+ * evidence tier x concrete `k=v` dispatch guard x multi-action alternates; the same primitive ranks code slices), then
+ * the base score (unchecked caller-controlled names weigh double, fewer call hops rank higher) squashed into `[0, 1)`
+ * so no unbound count can cross a band. No vocabulary.
  */
 export function sinkHypothesisRisk(
   h: Pick<
@@ -252,8 +248,7 @@ export function sinkHypothesisRisk(
   >,
 ): number {
   const base = h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops)
-  const hint = requestShapeHintRank(h.requestShapeHint)
-  return routeMatchTierOf(h) * 3 + hint + Math.floor((base / (base + 1)) * 1000) / 1000
+  return structuralPriorityTier(h) + Math.floor((base / (base + 1)) * 1000) / 1000
 }
 
 /** `hyp/<family>/<route cluster>` unit module of a hypothesis. */

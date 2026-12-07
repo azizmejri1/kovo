@@ -4,15 +4,16 @@
  * The compiler emits families in a fixed order (route families first, template documents last, each in file-lex order),
  * so spending the briefing char budget at emit time starves whatever emits late. Instead every hypothesis is collected
  * first, ranked structurally, and the budget is allocated round-robin across hypothesis kinds in rank order:
- *   1. route evidence tier: exact Phase-0 live route > same-space projection > cross-space projection > unrouted
- *      (`template:<file>`); a non-template operation key is a Phase-0 operation (exact) unless unrouted;
- *   2. a concrete `k=v` dispatch guard before a free request-shape hint (framing / `p=<expr>`) before none;
+ *   1-2. `structuralPriorityTier` (route evidence tier x request-shape hint x multi-action alternates, 18 bands): a
+ *      concrete `k=v` dispatch guard on a crawled-space route (exact or same-space) outranks every unguarded crawled
+ *      page, while cross-space projections and unrouted (`template:<file>`) leads never cross into crawled space;
  *   3. more caller-controlled unbound names first;
  *   4. fewer call / include hops first;
  *   5. deterministic `file:line` (then id).
  * No vocabulary: only operation-key shape, hint presence and counts.
  */
 import {
+  ALTERNATE_ROUTES_HINT_MARKER,
   ROUTE_MATCH_TIER,
   type RouteMatchTier,
   UNROUTED_TEMPLATE_OPERATION_PREFIX,
@@ -57,11 +58,35 @@ export function requestShapeHintRank(hint: string | undefined): 0 | 1 | 2 {
   return DISPATCH_GUARD_RE.test(hint) ? 2 : 1
 }
 
+/** The request-shape hint lists extra live routes (a multi-action mount serving the same document). */
+export const hasAlternateRoutesHint = (hint: string | undefined): boolean =>
+  Boolean(hint?.includes(ALTERNATE_ROUTES_HINT_MARKER))
+
+/**
+ * Single authoritative 18-band structural rank (0..17, higher first), shared by slice allocation and
+ * `sinkHypothesisRisk` (zero drift):
+ *   - offline `unrouted` (tier 0)            -> bands  0..3  (guard+alt > guard > free > none)
+ *   - speculative cross-space `projected`(1) -> bands  4..7  (never crosses into crawled space)
+ *   - crawled-space unguarded (`same_space` 2 -> 8..10; `exact` 3 -> 11..13; alt > free > none)
+ *   - crawled-space concrete `k=v` guarded   (`same_space` 2 -> 14..15; `exact` 3 -> 16..17; alt > single)
+ * Within crawled space a static-source dispatch guard is stronger target-branch evidence than a crawled link.
+ */
+export function structuralPriorityTier(
+  h: Pick<SliceCandidate, 'operationKey' | 'routeMatchTier' | 'requestShapeHint'>,
+): number {
+  const tier = routeMatchTierOf(h)
+  const hint = requestShapeHintRank(h.requestShapeHint)
+  const alt = hasAlternateRoutesHint(h.requestShapeHint) ? 1 : 0
+  if (tier <= ROUTE_MATCH_TIER.projected) return tier * 4 + (hint === 2 ? 2 + alt : hint)
+  const exact = tier === ROUTE_MATCH_TIER.exact ? 1 : 0
+  if (hint === 2) return 14 + exact * 2 + alt
+  return 8 + exact * 3 + (hint === 1 ? 1 + alt : 0)
+}
+
 /** Structural slice priority (negative = `a` first). */
 export function compareSliceCandidates(a: SliceCandidate, b: SliceCandidate): number {
   return (
-    routeMatchTierOf(b) - routeMatchTierOf(a) ||
-    requestShapeHintRank(b.requestShapeHint) - requestShapeHintRank(a.requestShapeHint) ||
+    structuralPriorityTier(b) - structuralPriorityTier(a) ||
     b.unboundParams.length - a.unboundParams.length ||
     a.hops - b.hops ||
     (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) ||
@@ -87,9 +112,9 @@ export function sliceAllocationOrder<T extends SliceCandidate>(candidates: reado
 }
 
 /** Spend `maxChars` over the ranked, kind-interleaved candidates; a slice that does not fit is dropped and counted. */
-export function allocateCodeSlices(
-  candidates: readonly SliceCandidate[],
-  sliceOf: (c: SliceCandidate) => string,
+export function allocateCodeSlices<T extends SliceCandidate>(
+  candidates: readonly T[],
+  sliceOf: (c: T) => string,
   maxChars: number,
 ): SliceAllocation {
   const slices = new Map<string, string>()
@@ -106,4 +131,85 @@ export function allocateCodeSlices(
     slices.set(c.id, text)
   }
   return { slices, slicesDropped }
+}
+
+// ---- header-preserving code slice -------------------------------------------------------------------------------
+
+export interface CodeSliceRender {
+  /** Lines kept above the sink line. */
+  readonly before: number
+  /** Total rendered line ceiling (header + sink window). */
+  readonly lines: number
+  readonly lineChars: number
+}
+/** Header ceilings of a template slice: own prolog, enclosing block opener, multi-hop entry prolog. */
+const HEADER = { prolog: 6, prologLead: 2, plainProlog: 4, opener: 1, entry: 3 } as const
+/** XML template document body opener (wiki page documents keep their declared prolog above it). */
+const XML_BODY_OPEN = '<content>'
+/** Script / macro block opener (template-language grammar: a non-closing wiki macro or a macro definition). */
+const BLOCK_OPENER_RE = /^\s*(?:\{\{(?!\/)|<?#macro\b)/
+
+const nonEmptyIdx = (lines: readonly string[], from: number, to: number): number[] => {
+  const out: number[] = []
+  for (let i = Math.max(0, from); i < Math.min(lines.length, to); i += 1)
+    if (lines[i]!.trim()) out.push(i)
+  return out
+}
+
+/** Declared-prolog line indexes (< `limit`): XML lead + trailing pre-body lines, else the first non-empty lines. */
+function prologIdx(rel: string, lines: readonly string[], limit: number, max: number): number[] {
+  const body = rel.toLowerCase().endsWith('.xml')
+    ? lines.findIndex(l => l.includes(XML_BODY_OPEN))
+    : -1
+  if (body < 0 || body >= limit)
+    return nonEmptyIdx(lines, 0, limit).slice(0, Math.min(max, HEADER.plainProlog))
+  const pre = nonEmptyIdx(lines, 0, body + 1).filter(i => !lines[i]!.trimStart().startsWith('<?'))
+  const lead = pre.slice(0, Math.min(HEADER.prologLead, max))
+  const tail = max > lead.length ? pre.slice(lead.length).slice(lead.length - max) : []
+  return [...lead, ...tail]
+}
+
+/**
+ * `<= render.lines` source lines around a sink. Non-template hypotheses: the plain `[line - before, +lines)` window.
+ * Template hypotheses past the top keep their declared prolog, the nearest enclosing block opener and (multi-hop) the
+ * entry document's prolog, so the hunter sees the document's actual dialect. Structural only (zero vocabulary).
+ */
+export function renderHypothesisCodeSlice(
+  h: {
+    readonly file: string
+    readonly line: number
+    readonly entrypointFile: string
+    readonly entrypointKind: string
+  },
+  text: string,
+  entryText: string | undefined,
+  render: CodeSliceRender,
+): string {
+  const clip = (l: string): string =>
+    l.length > render.lineChars ? `${l.slice(0, render.lineChars)}…` : l
+  const lines = text.split('\n')
+  const from = Math.max(0, h.line - render.before)
+  const plain = (n: number): string =>
+    lines
+      .slice(from, from + n)
+      .map(clip)
+      .join('\n')
+  if (h.entrypointKind !== 'template') return plain(render.lines)
+  const entry = entryText !== undefined && h.entrypointFile !== h.file ? entryText.split('\n') : []
+  const entryLines = prologIdx(h.entrypointFile, entry, entry.length, HEADER.entry).map(
+    i => entry[i]!,
+  )
+  const own = from > 0 ? prologIdx(h.file, lines, from, HEADER.prolog) : []
+  let opener = -1
+  for (let i = from - 1; i > (own.at(-1) ?? -1) && opener < 0; i -= 1)
+    if (BLOCK_OPENER_RE.test(lines[i]!)) opener = i
+  const kept = [...own, ...(opener >= 0 ? [opener] : [])].slice(0, HEADER.prolog + HEADER.opener)
+  if (kept.length === 0 && entryLines.length === 0) return plain(render.lines)
+  const header = [
+    ...(entryLines.length > 0 ? [`// entry header (${h.entrypointFile})`, ...entryLines] : []),
+    ...kept.map(i => lines[i]!),
+    ...(kept.length > 0 && kept.at(-1)! < from - 1 ? [`... (line ${from + 1})`] : []),
+  ].map(clip)
+  const remaining = Math.max(0, render.lines - header.length)
+  return [...header, ...lines.slice(from, from + remaining).map(clip)].join('\n')
 }

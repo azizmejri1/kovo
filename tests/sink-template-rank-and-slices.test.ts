@@ -7,16 +7,27 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { compileSinkHypotheses } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import {
+  compileSinkHypotheses,
+  type CompiledSinkHypothesis,
+} from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import {
   allocateCodeSlices,
+  hasAlternateRoutesHint,
+  renderHypothesisCodeSlice,
   requestShapeHintRank,
   sliceAllocationOrder,
+  structuralPriorityTier,
   type SliceCandidate,
 } from '../src/server/discovery/audit/sink-hypothesis-slices.ts'
 import { compileTemplateSites } from '../src/server/discovery/audit/sink-template-compile.ts'
 import { templateSites } from '../src/server/discovery/audit/sink-template-family.ts'
-import { sinkHypothesisRisk } from '../src/server/engine/swarm-blackboard.ts'
+import { orderSinkHypothesesByFamilyDiversity } from '../src/server/engine/app-knowledge-index.ts'
+import {
+  isHypothesisUnitModule,
+  planSwarmWorkUnits,
+  sinkHypothesisRisk,
+} from '../src/server/engine/swarm-blackboard.ts'
 import {
   APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
   MAX_SINK_CALL_DEPTH,
@@ -198,18 +209,197 @@ describe('live-bound sink hypothesis risk', () => {
     })
     assert.ok(guarded > unguarded)
   })
-  it('a dispatch guard never crosses a route evidence tier', () => {
+  it('a crawled-space dispatch guard outranks every unguarded crawled page, never a crawled-space boundary', () => {
     const op = 'http:GET /a'
     const guarded = { hops: MAX_SINK_CALL_DEPTH, unboundParams: ['q'], operationKey: op }
     const wide = { hops: 0, unboundParams: Array.from({ length: 40 }, (_, i) => `p${i}`) }
+    const guardedAt = (routeMatchTier: 0 | 1 | 2 | 3) =>
+      sinkHypothesisRisk({ ...guarded, routeMatchTier, requestShapeHint: 'GET query params: k=v' })
+    const exactUnguarded = sinkHypothesisRisk({ ...wide, operationKey: op, routeMatchTier: 3 })
+    const sameUnguarded = sinkHypothesisRisk({ ...wide, operationKey: op, routeMatchTier: 2 })
+    assert.ok(guardedAt(2) > exactUnguarded, 'same-space guarded > exact unguarded')
     assert.ok(
-      sinkHypothesisRisk({ ...wide, operationKey: op, routeMatchTier: 3 }) >
-        sinkHypothesisRisk({
-          ...guarded,
-          routeMatchTier: 2,
-          requestShapeHint: 'GET query params: k=v',
-        }),
+      guardedAt(1) < sameUnguarded,
+      'a cross-space projection never crosses into crawled space',
     )
+    assert.ok(guardedAt(0) < guardedAt(1), 'offline stays last')
+  })
+})
+
+describe('18-band structuralPriorityTier (single authoritative slice + risk primitive)', () => {
+  const op = 'http:GET /a'
+  const GUARD = 'GET query params: k=v, q=<expr>'
+  const GUARD_ALT = `${GUARD}; alternate routes: /b/SpaceA/Doc`
+  const FREE = 'GET query params: q=<expr>'
+  const FREE_ALT = `${FREE}; alternate routes: /b/SpaceA/Doc`
+  const band = (routeMatchTier: 0 | 1 | 2 | 3, requestShapeHint?: string): number =>
+    structuralPriorityTier({
+      operationKey: routeMatchTier === 0 ? 'template:a.vm' : op,
+      routeMatchTier,
+      ...(requestShapeHint ? { requestShapeHint } : {}),
+    })
+
+  it('assigns every class its band', () => {
+    const table: [0 | 1 | 2 | 3, string | undefined, number][] = [
+      [3, GUARD_ALT, 17],
+      [3, GUARD, 16],
+      [2, GUARD_ALT, 15],
+      [2, GUARD, 14],
+      [3, FREE_ALT, 13],
+      [3, FREE, 12],
+      [3, undefined, 11],
+      [2, FREE_ALT, 10],
+      [2, FREE, 9],
+      [2, undefined, 8],
+      [1, GUARD_ALT, 7],
+      [1, GUARD, 6],
+      [1, FREE, 5],
+      [1, undefined, 4],
+      [0, GUARD_ALT, 3],
+      [0, GUARD, 2],
+      [0, FREE, 1],
+      [0, undefined, 0],
+    ]
+    for (const [tier, hint, want] of table) assert.equal(band(tier, hint), want, `${tier} ${hint}`)
+    assert.ok(hasAlternateRoutesHint(GUARD_ALT) && !hasAlternateRoutesHint(GUARD))
+  })
+
+  it('slice allocation and risk agree on the same order (zero drift)', () => {
+    const mk = (id: string, routeMatchTier: 0 | 1 | 2 | 3, requestShapeHint?: string) => ({
+      id,
+      kind: 'template_expression_eval',
+      file: `${id}.xml`,
+      line: 1,
+      operationKey: routeMatchTier === 0 ? `template:${id}.xml` : `http:GET /${id}`,
+      hops: 0,
+      unboundParams: Array.from({ length: routeMatchTier === 3 ? 40 : 1 }, (_, i) => `p${i}`),
+      routeMatchTier,
+      ...(requestShapeHint ? { requestShapeHint } : {}),
+    })
+    const cands: SliceCandidate[] = [
+      mk('exactFree', 3, FREE),
+      mk('projGuard', 1, GUARD_ALT),
+      mk('sameGuard', 2, GUARD),
+      mk('sameGuardAlt', 2, GUARD_ALT),
+      mk('offline', 0, GUARD_ALT),
+      mk('exactNone', 3),
+    ]
+    const want = ['sameGuardAlt', 'sameGuard', 'exactFree', 'exactNone', 'projGuard', 'offline']
+    assert.deepEqual(
+      sliceAllocationOrder(cands).map(c => c.id),
+      want,
+    )
+    const risky = [...cands].sort((a, b) => sinkHypothesisRisk(b) - sinkHypothesisRisk(a))
+    assert.deepEqual(
+      risky.map(c => c.id),
+      want,
+    )
+  })
+
+  it('schedules a same-space dispatch-guarded multi-action unit first among 10 unguarded exact pages', () => {
+    const tpl = (
+      id: string,
+      path: string,
+      routeMatchTier: 2 | 3,
+      requestShapeHint?: string,
+    ): CompiledSinkHypothesis => ({
+      id,
+      family: 'expression_eval',
+      kind: 'template_expression_eval',
+      file: `SpaceA/${id}.xml`,
+      line: 9,
+      entrypointFile: `SpaceA/${id}.xml`,
+      entrypointLine: 9,
+      entrypointKind: 'template' as const,
+      operationKey: `http:GET ${path}`,
+      hops: 0,
+      unboundParams: Array.from({ length: 6 }, (_, i) => `p${i}`),
+      codeSlice: '',
+      suggestedOracle: 'compute_expr',
+      summary: 'caller-controlled input reaches the evaluator',
+      routeMatchTier,
+      ...(requestShapeHint ? { requestShapeHint } : {}),
+    })
+    const pages = Array.from({ length: 10 }, (_, i) =>
+      tpl(`Page${i}`, `/app/view/SpaceA/Page${i}`, 3, i % 2 ? FREE : undefined),
+    )
+    const guarded = tpl('DocEntry', '/app/view/SpaceA/DocEntry', 2, GUARD_ALT)
+    const all = [...pages, guarded]
+    assert.equal(orderSinkHypothesesByFamilyDiversity(all)[0]!.id, 'DocEntry')
+    const units = planSwarmWorkUnits(['http://app.test'], [], [], { hypotheses: all })
+    const first = units.find(u => isHypothesisUnitModule(u.module))
+    assert.ok(first?.module.toLowerCase().endsWith('/docentry'), first?.module ?? '')
+  })
+})
+
+describe('header-preserving template code slice', () => {
+  const RENDER = { before: 6, lines: 30, lineChars: 200 }
+  const doc = (): string => {
+    const lines = Array.from({ length: 100 }, (_, i) => `filler ${i + 1}`)
+    lines[0] = '<?xml version="1.1" encoding="UTF-8"?>'
+    lines[1] = '<document>'
+    lines[2] = '<web>SpaceA</web>'
+    for (let i = 3; i < 17; i += 1) lines[i] = `<meta${i}>x</meta${i}>`
+    lines[17] = '<title>Entry</title>'
+    lines[18] = '<hidden>false</hidden>'
+    lines[19] = '<dialect>calc-v2</dialect>'
+    lines[20] = '<parent>SpaceA.WebHome</parent>'
+    lines[21] = '<content>'
+    lines[39] = '{{velocity}}'
+    lines[84] = 'SINK-LINE $t'
+    return lines.join('\n')
+  }
+  const h = { file: 'SpaceA/DocEntry.xml', line: 85, entrypointFile: 'SpaceA/DocEntry.xml' }
+
+  it('keeps the declared prolog, the enclosing block opener and the sink within 30 lines', () => {
+    const out = renderHypothesisCodeSlice(
+      { ...h, entrypointKind: 'template' },
+      doc(),
+      undefined,
+      RENDER,
+    )
+    const lines = out.split('\n')
+    assert.ok(lines.length <= RENDER.lines, String(lines.length))
+    for (const want of [
+      '<dialect>calc-v2</dialect>',
+      '<content>',
+      '{{velocity}}',
+      'SINK-LINE',
+      '<web>',
+    ])
+      assert.ok(out.includes(want), want)
+    assert.ok(out.includes('... (line 80)'))
+  })
+
+  it('prepends the multi-hop entry prolog and leaves non-template slices byte-identical', () => {
+    const entry =
+      '<?xml version="1.1"?>\n<document>\n<web>SpaceA</web>\n<dialect>calc-v2</dialect>\n<content>\nbody'
+    const multi = renderHypothesisCodeSlice(
+      { ...h, file: 'SpaceA/Macros.xml', entrypointKind: 'template' },
+      doc(),
+      entry,
+      RENDER,
+    )
+    assert.ok(multi.startsWith('// entry header (SpaceA/DocEntry.xml)'), multi.slice(0, 80))
+    assert.ok(multi.split('\n').length <= RENDER.lines)
+    const plain = renderHypothesisCodeSlice({ ...h, entrypointKind: 'http' }, doc(), entry, RENDER)
+    assert.equal(plain, doc().split('\n').slice(79, 109).join('\n'))
+  })
+
+  it('a deep compiled template sink carries its prolog in codeSlice', () => {
+    const filler = Array.from({ length: 60 }, (_, i) => `line ${i}`)
+    const text =
+      '<?xml version="1.1" encoding="UTF-8"?>\n<document>\n<web>SpaceA</web>\n<name>Deep</name>\n' +
+      '<dialect>calc-v2</dialect>\n<content>' +
+      velocity(...filler, '#set ($t = $request.text)', '$t') +
+      '</content>\n</document>\n'
+    const out = compileSinkHypotheses({ repoDir: repo({ 'SpaceA/Deep.xml': text }), routeIr: [] })
+    const slice = out.hypotheses[0]?.codeSlice ?? ''
+    assert.ok(
+      slice.includes('<dialect>calc-v2</dialect>') && slice.includes('$request.text'),
+      slice,
+    )
+    assert.ok(slice.split('\n').length <= 30)
   })
 })
 

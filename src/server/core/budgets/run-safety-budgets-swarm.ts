@@ -50,6 +50,14 @@ export const AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX = 3
 export const AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS = 2
 
 /**
+ * Streaming Code Auditor residual guarded-sink steering: at most this many unread, un-emitted crawled-space concrete
+ * `k=v` dispatch-guarded sink hypotheses are named per already-touched family (one unguarded blueprint never satisfies
+ * a family's guarded branches). Display-only — never silent: the hidden remainder adds to the reminder's `overflow`
+ * (`…+N more via repo_search`) and sets `truncated` on `swarm.code_auditor.family_coverage_nudge`.
+ */
+export const AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY = 2
+
+/**
  * Exploit Blueprint unit brief: char ceiling of the rendered `Request shape:` line (dispatch guards + alternate routes).
  * Never silent: a longer shape renders an explicit `…[truncated]` suffix.
  */

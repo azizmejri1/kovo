@@ -28,7 +28,11 @@ import * as sei from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
-import { allocateCodeSlices, isLiveBoundOperation } from './sink-hypothesis-slices.ts'
+import {
+  allocateCodeSlices,
+  isLiveBoundOperation,
+  renderHypothesisCodeSlice,
+} from './sink-hypothesis-slices.ts'
 import { compileTemplateSites, type RouteMatchTier } from './sink-template-compile.ts'
 import * as er from './sink-entry-records.ts'
 
@@ -733,17 +737,13 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     const extra = { ...shape, routeMatchTier: t.routeMatchTier }
     mk(ref)(t.kind, { file: t.file, depth: t.hops }, t.line, t.unbound, t.why, extra)
   }
-  const sliceOf = (h: { readonly file: string; readonly line: number }): string => {
-    const from = Math.max(0, h.line - RENDER.before)
-    const text = g.files.get(h.file) ?? templateFiles.get(h.file) ?? ''
-    const clip = (l: string): string =>
-      l.length > RENDER.lineChars ? `${l.slice(0, RENDER.lineChars)}…` : l
-    return text
-      .split('\n')
-      .slice(from, from + RENDER.lines)
-      .map(clip)
-      .join('\n')
-  }
+  const sliceOf = (h: CompiledSinkHypothesis): string =>
+    renderHypothesisCodeSlice(
+      h,
+      g.files.get(h.file) ?? templateFiles.get(h.file) ?? '',
+      templateFiles.get(h.entrypointFile),
+      RENDER,
+    )
   const alloc = allocateCodeSlices([...out.values()], sliceOf, APP_KNOWLEDGE_BRIEFING_MAX_CHARS)
   const slicesDropped = alloc.slicesDropped
   const order = (a: CompiledSinkHypothesis, b: CompiledSinkHypothesis): number =>
