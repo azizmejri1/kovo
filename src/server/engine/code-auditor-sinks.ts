@@ -1,33 +1,33 @@
 /**
  * `$0` deterministic sink pre-index for the streaming Code Auditor (white-box runs).
  *
- * One bounded, symlink-free, secret-free repo walk (the shared `buildRepoSourceIndex`, under the resolved
- * data-access obligation scan budgets) yields a compact structured starting map the auditor reads on turn one:
- *   - dangerous non-AuthZ sink call-sites (raw / interpolated SQL, template / expression evaluation, outbound fetchers
- *     taking a non-literal request-derived URL) as `file:line sinkClass` only — no source text is ever copied;
- *   - sibling auth-guard asymmetry (structural): a file where >= 2 route handlers share a wrapper (middleware,
- *     decorator, `Depends(..)`, `.use(..)`-derived builder) and >= 1 sibling handler omits it (auth-infra / public
- *     handlers like login or health are never counted as unguarded).
+ * A thin projection over the `SinkHypothesisCompiler`'s repo-wide sink-site pass (`compileSinkSites`: one bounded,
+ * symlink-free, secret-free source walk plus one template / Groovy walk under the resolved Code Auditor scan budgets),
+ * so ONE authoritative sink grammar (`sink-high-impact-families.ts` + `sink-family-sql-polyglot.ts`, 6 stacks) serves
+ * both `SessionStaticSurface` and the Code Auditor. It yields a compact structured starting map read on turn one:
+ *   - high-impact sink call-sites (interpolated SQL, template / expression evaluation, command execution, path /
+ *     archive extraction, request-derived outbound fetchers, auth / token state transitions) as `file:line sinkClass`
+ *     only — no source text is ever copied;
+ *   - sibling auth-guard asymmetry (structural, over the SAME walked source files): a file where >= 2 route handlers
+ *     share a wrapper (middleware, decorator, `Depends(..)`, `.use(..)`-derived builder) and >= 1 sibling handler omits
+ *     it (auth-infra / public handlers like login or health are never counted as unguarded).
  * The index is a lead map, never a finding: every trace still closes through emit_blueprint -> live verification.
  */
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import type { RepoSourceFile, RepoSourceIndex } from '../discovery/audit/data-access-obligations.ts'
 import {
-  buildRepoSourceIndex,
-  type RepoSourceFile,
-  type RepoSourceIndex,
-} from '../discovery/audit/data-access-obligations.ts'
-import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
+  compileSinkSites,
+  type CompiledSinkHypothesis,
+} from '../discovery/audit/sink-hypothesis-compiler.ts'
 import {
-  TEMPLATE_LANGUAGE_EXTS,
-  TEMPLATE_SKIP_FILENAMES,
-  templateSites,
-} from '../discovery/audit/sink-template-family.ts'
+  isCommentLine,
+  sinkClassOfKind,
+  type SinkSiteClass,
+} from '../discovery/audit/sink-high-impact-families.ts'
+import { TEMPLATE_LANGUAGE_EXTS } from '../discovery/audit/sink-template-family.ts'
 import {
   resolveCodeAuditorSinkScanBudgets,
   SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
 } from '../run-safety-budgets.ts'
-import { isSecretWorkspacePath } from '../static-workspace-snapshot.ts'
 import {
   calleeOf,
   chainsRouteCalls,
@@ -36,7 +36,8 @@ import {
   topLevelArgs,
 } from './code-auditor-route-calls.ts'
 
-export type CodeAuditorSinkClass = 'sql_interpolation' | 'template_eval' | 'outbound_fetch'
+/** The compiler's sink-site classes (one authoritative grammar). */
+export type CodeAuditorSinkClass = SinkSiteClass
 
 export interface CodeAuditorSinkSite {
   readonly file: string
@@ -72,218 +73,6 @@ export interface CodeAuditorSinkScanTruncation {
   readonly maxFiles: number
   readonly maxTotalBytes: number
   readonly bytesRead: number
-}
-
-// ---- sink detection --------------------------------------------------------------------------------------------
-
-const isCommentLine = (line: string): boolean => /^\s*(\/\/|#(?!\{)|\*|\/\*|--)/.test(line)
-
-/**
- * Template-language files (`TEMPLATE_LANGUAGE_EXTS`, shared with the sink compiler) use their own comment syntax; the
- * supplemental template walk reads them plus Groovy scripts (code-shaped).
- */
-const TEMPLATE_WALK_EXTS: ReadonlySet<string> = new Set([...TEMPLATE_LANGUAGE_EXTS, '.groovy'])
-const isTemplateCommentLine = (line: string): boolean =>
-  /^\s*(##|#\*|<#--|\{#|<%#|<%--|<!--)/.test(line)
-/** JVM-style `import a.b.C;` / `package a.b;` declarations name a type, never call it. */
-const isJvmDeclarationLine = (line: string): boolean =>
-  /^\s*(import(\s+static)?|package)\s+[\w.]+(\.\*)?\s*;?\s*$/.test(line)
-
-/** The call's argument text carries string interpolation / concatenation (not a constant literal). */
-function hasInterpolation(args: string): boolean {
-  return (
-    /`[^`]*\$\{/.test(args) ||
-    /#\{/.test(args) ||
-    /\bf["']/.test(args) ||
-    /["']\s*%\s*[\w(]/.test(args) ||
-    /\.format\s*\(/.test(args) ||
-    /["']\s*\+\s*\w/.test(args) ||
-    /\w\s*\+\s*["']/.test(args) ||
-    /\bString\.format\s*\(|\bsprintf\s*\(|\bfmt\.Sprintf\s*\(/.test(args)
-  )
-}
-
-const SQL_KEYWORD = /\b(select|insert|update|delete|where|order\s+by|group\s+by)\b/i
-
-/** Always-unsafe raw SQL entrypoints (dynamic string by contract). */
-const SQL_UNSAFE_ALWAYS: readonly RegExp[] = [
-  /\$(queryRawUnsafe|executeRawUnsafe)\s*\(/,
-  /\bfind_by_sql\s*\(\s*["'][^"']*#\{/,
-]
-/** ORM fragments / raw helpers: unsafe only when the argument is interpolated. */
-const ORM_FRAGMENT_METHODS: ReadonlySet<string> = new Set([
-  'where',
-  'order',
-  'group',
-  'having',
-  'joins',
-  'reorder',
-  'pluck',
-  'select',
-])
-const SQL_EXECUTOR_METHODS: ReadonlySet<string> = new Set([
-  'execute',
-  'executeQuery',
-  'executeUpdate',
-  'query',
-  'exec',
-  'rawQuery',
-  'createNativeQuery',
-  'createQuery',
-])
-/** `.name(` / bare `name(` calls on the line, with the index of the call. */
-function methodCalls(
-  line: string,
-): Array<{ readonly name: string; readonly index: number; readonly argStart: number }> {
-  const out: Array<{ readonly name: string; readonly index: number; readonly argStart: number }> =
-    []
-  for (const m of line.matchAll(/(?:^|[\s.(=!,])([A-Za-z_]\w*)\s*\(/g)) {
-    out.push({ name: m[1]!, index: m.index, argStart: m.index + m[0].length })
-  }
-  return out
-}
-const SQL_UNSAFE_WHEN_INTERPOLATED: readonly RegExp[] = [
-  /\bArel\.sql\s*\(/,
-  /(^|[^\w])raw\s*\(/,
-  /\b(extra|RawSQL)\s*\(/,
-]
-/** Generic executors: unsafe only with an interpolated argument that is visibly SQL. */
-const SQL_EXECUTORS: readonly RegExp[] = [/\bexecute_sql\s*\(/]
-
-function isSqlSink(line: string): boolean {
-  if (SQL_UNSAFE_ALWAYS.some(re => re.test(line))) return true
-  for (const re of SQL_UNSAFE_WHEN_INTERPOLATED) {
-    const m = re.exec(line)
-    if (m && hasInterpolation(line.slice(m.index))) return true
-  }
-  for (const call of methodCalls(line)) {
-    const args = line.slice(call.argStart)
-    if (ORM_FRAGMENT_METHODS.has(call.name) && /^\s*["'`]/.test(args) && hasInterpolation(args))
-      return true
-    if (SQL_EXECUTOR_METHODS.has(call.name) && hasInterpolation(args) && SQL_KEYWORD.test(line))
-      return true
-  }
-  for (const re of SQL_EXECUTORS) {
-    const m = re.exec(line)
-    if (m && hasInterpolation(line.slice(m.index)) && SQL_KEYWORD.test(line)) return true
-  }
-  return false
-}
-
-/**
- * JVM / server template + expression engines evaluating a runtime string (Java, Groovy, Kotlin, or embedded macros).
- * Evaluation CALL shapes only: a bare engine type name (field / parameter / return type) is never a sink.
- */
-const ENGINE_TEMPLATE_EVAL: readonly RegExp[] = [
-  /\bVelocity\.evaluate\s*\(/,
-  /[Vv]elocity\w*(\(\s*\))?\.evaluate\s*\(/,
-  /\bnew\s+GroovyShell\s*\([^)]*\)\s*\.(evaluate|parse|run)\s*\(/,
-  /\bnew\s+GroovyClassLoader\s*\([^)]*\)\s*\.parseClass\s*\(|\.parseClass\s*\(\s*[A-Za-z_$]/,
-  /\b\w*([Ss]hell|[Ee]ngine)\.(evaluate|eval|parse)\s*\(\s*[A-Za-z_$]/,
-  /\bEval\.(me|x|xy|xyz)\s*\(/,
-  /\bnew\s+ScriptEngineManager\s*\(|\.getEngineBy(Name|Extension|MimeType)\s*\(/,
-  /\bnew\s+Template\s*\([^)]*\bnew\s+StringReader\s*\(|\bnew\s+StringTemplateLoader\s*\(/,
-  /\bnew\s+JexlBuilder\s*\(|\b\w*[Jj]exl\w*\.create(Expression|Script)\s*\(/,
-  /\.parseExpression\s*\(\s*[A-Za-z_$]/,
-  /\b(Ognl|MVEL)\.(getValue|setValue|parseExpression|eval|executeExpression|compileExpression)\s*\(/,
-]
-/** Template-language directives that evaluate a runtime value as a template (never a static include / render). */
-const TEMPLATE_DIRECTIVE_EVAL: readonly RegExp[] = [
-  /#evaluate\s*\(\s*["']?\$/,
-  /\$!?[\w.{}]*\.evaluate\s*\(\s*["']?\$/,
-  /[\w)\]]\?(eval|interpret)(?![\w=])/,
-  /[\w")\]]\?new\s*\(/,
-  /\btemplate_from_string\s*\(/,
-  /\.(parseContent|renderText|getRenderedContent|parseGroovyFromString)\s*\(\s*["']?\$/,
-]
-
-const TEMPLATE_EVAL: readonly RegExp[] = [
-  ...ENGINE_TEMPLATE_EVAL,
-  /->createTemplate\s*\(/,
-  /\bLiquid::Template\.parse\s*\(/,
-  /\brender_template_string\s*\(/,
-  /\bjinja2\.Template\s*\(/,
-  /\.from_string\s*\(/,
-  /\bnew\s+Function\s*\(/,
-  /(^|[^\w.$])eval\s*\(/,
-  /\bvm\.runIn(New|This)?Context\s*\(/,
-  /\bERB\.new\s*\(/,
-  /\binstance_eval\s*\(|\bclass_eval\s*\(/,
-]
-
-const OUTBOUND_FETCH: readonly RegExp[] = [
-  /\brequests\.(get|post|put|patch|delete|head|request)\s*\(/,
-  /\burllib\.request\.urlopen\s*\(|(^|[^\w.])urlopen\s*\(/,
-  /\bhttpx\.(get|post|put|request|stream)\s*\(/,
-  /(^|[^\w.])fetch\s*\(/,
-  /\baxios(\.(get|post|put|patch|delete|head|request))?\s*\(/,
-  /\bgot(\.(get|post))?\s*\(/,
-  /\bNet::HTTP\.(get|get_response|start|post_form)\b|\bURI\.open\s*\(|\bHTTParty\.(get|post)\s*\(/,
-  /\.(getForObject|getForEntity|postForObject|exchange)\s*\(/,
-  /\bnew\s+URL\s*\([^)]*\)\s*\.openConnection\s*\(/,
-  /\bhttp\.(Get|Post|Head)\s*\(/,
-]
-/** Request-derived identifiers an outbound URL argument must mention (literal-only URLs are never sinks). */
-const REQUEST_TOKENS: ReadonlySet<string> = new Set([
-  'req',
-  'request',
-  'params',
-  'query',
-  'body',
-  'args',
-  'form',
-  'input',
-  'url',
-  'uri',
-  'target',
-  'link',
-  'callback',
-  'webhook',
-  'endpoint',
-  'host',
-  'src',
-  'href',
-  'redirect',
-  'dest',
-  'destination',
-  'feed',
-  'image',
-  'avatar',
-])
-/** Client-rendered component files: an outbound fetch there runs in the browser, never a server-side fetcher. */
-const CLIENT_COMPONENT_EXTS: ReadonlySet<string> = new Set(['.tsx', '.jsx', '.vue', '.svelte'])
-
-function isOutboundFetchSink(line: string): boolean {
-  for (const re of OUTBOUND_FETCH) {
-    const m = re.exec(line)
-    if (!m) continue
-    const args = line.slice(m.index + m[0].length).trimStart()
-    // A pure constant URL literal (no interpolation) is not request-derived.
-    if (/^(["'])[^"'`]*\1\s*[,)]/.test(args) || /^`[^`$]*`\s*[,)]/.test(args)) continue
-    const words = args.split(/[^A-Za-z_]+/).map(w => w.toLowerCase())
-    if (
-      words.some(w => REQUEST_TOKENS.has(w) || [...REQUEST_TOKENS].some(t => w.endsWith(`_${t}`)))
-    )
-      return true
-    if (/[a-z](Url|Uri|Host|Endpoint|Target|Link)\b/.test(args)) return true
-  }
-  return false
-}
-
-function sinkClassOf(line: string, ext: string): CodeAuditorSinkClass | null {
-  if (TEMPLATE_LANGUAGE_EXTS.has(ext)) {
-    // View / XML documents: only template-evaluation directives and embedded engine calls (no SQL / fetch shapes).
-    const hit =
-      TEMPLATE_DIRECTIVE_EVAL.some(re => re.test(line)) ||
-      ENGINE_TEMPLATE_EVAL.some(re => re.test(line)) ||
-      (ext === '.erb' && TEMPLATE_EVAL.some(re => re.test(line)))
-    return hit ? 'template_eval' : null
-  }
-  if (isJvmDeclarationLine(line)) return null
-  if (isSqlSink(line)) return 'sql_interpolation'
-  if (TEMPLATE_EVAL.some(re => re.test(line))) return 'template_eval'
-  if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line)) return 'outbound_fetch'
-  return null
 }
 
 // ---- sibling auth-guard asymmetry (structural) -----------------------------------------------------------------
@@ -492,41 +281,12 @@ function derivedBuildersOf(index: RepoSourceIndex): Set<string> {
   return out
 }
 
-// ---- index + render --------------------------------------------------------------------------------------------
+// ---- index (projection over the sink compiler) + render --------------------------------------------------------
 
-/** Template documents: taint-proven sink-compiler sites first, then directive-level matches (deduped by line). */
-function sinksOfFile(file: RepoSourceFile): CodeAuditorSinkSite[] {
-  const template = TEMPLATE_LANGUAGE_EXTS.has(file.ext)
-  const out: CodeAuditorSinkSite[] = template
-    ? templateSites(file.rel, file.text).map(t => ({
-        file: file.rel,
-        line: t.line,
-        sinkClass: t.kind === 'dynamic_sql_query' ? 'sql_interpolation' : 'template_eval',
-      }))
-    : []
-  const proven = new Set(out.map(s => s.line))
-  const comment = template ? isTemplateCommentLine : isCommentLine
-  const lines = file.text.split('\n')
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!
-    if (proven.has(i + 1) || comment(line)) continue
-    const sinkClass = sinkClassOf(line, file.ext)
-    if (sinkClass !== null) out.push({ file: file.rel, line: i + 1, sinkClass })
-  }
-  return out.sort((a, b) => a.line - b.line)
-}
-
-/** Scan an already-walked repo source index (pure; no I/O). */
-export function scanCodeAuditorSinks(index: RepoSourceIndex): CodeAuditorSinkIndex {
-  const sinks: CodeAuditorSinkSite[] = []
-  const guardAsymmetries: CodeAuditorGuardAsymmetry[] = []
+/** Sibling guard asymmetries over an already-walked source index (pure; no I/O). */
+function guardAsymmetriesOf(index: RepoSourceIndex): CodeAuditorGuardAsymmetry[] {
   const derivedBuilders = derivedBuildersOf(index)
-  for (const file of index.files) {
-    sinks.push(...sinksOfFile(file))
-    const asym = guardAsymmetryOf(file, derivedBuilders)
-    if (asym) guardAsymmetries.push(asym)
-  }
-  return { sinks, guardAsymmetries, filesScanned: index.files.length, truncated: index.truncated }
+  return index.files.flatMap(file => guardAsymmetryOf(file, derivedBuilders) ?? [])
 }
 
 type ScanBudgets = ReturnType<typeof resolveCodeAuditorSinkScanBudgets>
@@ -544,107 +304,6 @@ export const CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS: ReadonlySet<string> = new S
   'stories',
 ])
 
-/** Build / test / vendored trees the template walk never descends into (views live under `src/main/resources` etc.). */
-const TEMPLATE_WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
-  ...CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
-  'node_modules',
-  'dist',
-  'build',
-  'out',
-  'target',
-  'vendor',
-  'coverage',
-  'tmp',
-  'log',
-  'logs',
-  'bin',
-  'obj',
-  'test',
-  'tests',
-  '__tests__',
-  'spec',
-  'specs',
-  'e2e',
-  'fixtures',
-  '__fixtures__',
-  '__mocks__',
-  'docs',
-  'examples',
-  '__pycache__',
-  'venv',
-  'cypress',
-  'storybook',
-  'locales',
-  'translations',
-])
-
-/**
- * Supplemental bounded, symlink-free, secret-free walk over template-language / Groovy files (the shared source walk
- * reads code extensions only). Each file is scanned and dropped immediately; files above `maxFileBytes` (large XML
- * exports) are skipped, and the file / byte ceilings surface as `truncated`.
- */
-function scanTemplateFiles(repoDir: string, budgets: ScanBudgets): TemplateWalk {
-  const sinks: CodeAuditorSinkSite[] = []
-  let filesScanned = 0,
-    bytesRead = 0,
-    truncated = false
-  let root: string
-  try {
-    root = realpathSync(repoDir)
-  } catch {
-    return { sinks, filesScanned, truncated, bytesRead }
-  }
-  const visit = (abs: string, rel: string, depth: number): void => {
-    let names: string[]
-    try {
-      // Lexical order: template / view modules (`*-ui`, `*-web`, `webapp`) are never demoted behind code modules.
-      names = [...readdirSync(abs)].sort()
-    } catch {
-      return
-    }
-    for (const name of names) {
-      if (truncated) return
-      if (filesScanned >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) {
-        truncated = true
-        return
-      }
-      if (name.startsWith('.') || TEMPLATE_SKIP_FILENAMES.has(name)) continue
-      const childAbs = join(abs, name)
-      const childRel = rel ? `${rel}/${name}` : name
-      const st = lstatSync(childAbs, { throwIfNoEntry: false })
-      if (!st || st.isSymbolicLink()) continue
-      if (st.isDirectory()) {
-        if (depth < budgets.maxDepth && !TEMPLATE_WALK_SKIP_DIRS.has(name))
-          visit(childAbs, childRel, depth + 1)
-        continue
-      }
-      const dot = name.lastIndexOf('.')
-      const ext = dot > 0 ? name.slice(dot).toLowerCase() : ''
-      if (!st.isFile() || !TEMPLATE_WALK_EXTS.has(ext) || /[._-](test|spec)\./i.test(name)) continue
-      if (st.size > budgets.maxFileBytes || isSecretWorkspacePath(childRel)) continue
-      let text: string
-      try {
-        text = readFileSync(childAbs, 'utf8')
-      } catch {
-        continue
-      }
-      if (text.includes('\u0000')) continue
-      filesScanned += 1
-      bytesRead += text.length
-      sinks.push(...sinksOfFile({ rel: childRel, ext, text }))
-    }
-  }
-  visit(root, '', 0)
-  return { sinks, filesScanned, truncated, bytesRead }
-}
-
-interface TemplateWalk {
-  sinks: CodeAuditorSinkSite[]
-  filesScanned: number
-  truncated: boolean
-  bytesRead: number
-}
-
 const truncationReasonOf = (
   files: number,
   budgets: ScanBudgets,
@@ -652,32 +311,24 @@ const truncationReasonOf = (
   files >= budgets.maxFiles ? 'max_files' : 'max_total_bytes'
 
 /**
- * Walk `repoDir` under the resolved DAO scan budgets (shared source walk + supplemental template walk) and build the
- * sink index (missing repo => empty index).
+ * Project the sink compiler's repo-wide site pass (`compileSinkSites`, under the resolved Code Auditor scan budgets)
+ * into the auditor's sink index; guard asymmetry reuses the same walked source files (missing repo => empty index).
  */
 export function buildCodeAuditorSinkIndex(
   repoDir: string,
   budgets: ScanBudgets = resolveCodeAuditorSinkScanBudgets(),
 ): CodeAuditorSinkIndex {
-  const source = buildRepoSourceIndex(repoDir, budgets, {
-    extraSkipDirs: CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
-  })
-  const code = scanCodeAuditorSinks(source)
-  const templates = scanTemplateFiles(repoDir, budgets)
-  const walk = code.truncated ? 'source' : templates.truncated ? 'template' : null
-  const reason =
-    walk === 'source'
-      ? truncationReasonOf(source.files.length, budgets)
-      : walk === 'template'
-        ? truncationReasonOf(templates.filesScanned, budgets)
-        : null
+  const extraSkipDirs = CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS
+  const { sites, source, templates } = compileSinkSites({ repoDir, budgets, extraSkipDirs })
+  const walk = source.truncated ? 'source' : templates.truncated ? 'template' : null
+  const walked = walk === 'source' ? source : templates
   return {
-    sinks: [...code.sinks, ...templates.sinks],
-    guardAsymmetries: code.guardAsymmetries,
-    filesScanned: code.filesScanned + templates.filesScanned,
+    sinks: sites.map(s => ({ file: s.sinkFile, line: s.sinkLine, sinkClass: s.sinkClass })),
+    guardAsymmetries: guardAsymmetriesOf(source),
+    filesScanned: source.files.length + templates.files.length,
     truncated: walk !== null,
     truncation: {
-      reason,
+      reason: walk === null ? null : truncationReasonOf(walked.files.length, budgets),
       walk,
       maxFiles: budgets.maxFiles,
       maxTotalBytes: budgets.maxTotalBytes,
@@ -686,10 +337,14 @@ export function buildCodeAuditorSinkIndex(
   }
 }
 
+/** Critical classes (query / code / command execution) lead the round-robin, then the high-tier classes. */
 const SINK_CLASS_ORDER: readonly CodeAuditorSinkClass[] = [
   'sql_interpolation',
   'template_eval',
+  'command_exec',
   'outbound_fetch',
+  'path_archive',
+  'auth_state',
 ]
 
 const isTemplateSink = (s: CodeAuditorSinkSite): boolean =>
@@ -717,7 +372,8 @@ function interleaveByClass(sinks: readonly CodeAuditorSinkSite[]): CodeAuditorSi
   )
 }
 
-/** Compiled non-AuthZ sink hypothesis kind -> lexical sink class (keyed by compiler kind ids). */
+/** Compiled non-AuthZ sink hypothesis kind -> lexical sink class (keyed by compiler kind ids; `high_impact` kinds map
+ * through the compiler's own {@link sinkClassOfKind}). */
 const HYPOTHESIS_SINK_CLASS: Readonly<Record<string, CodeAuditorSinkClass>> = {
   template_expression_eval: 'template_eval',
   dynamic_sql_query: 'sql_interpolation',
@@ -738,7 +394,7 @@ function rankedSites(
   const seen = new Set<string>()
   const lead: CodeAuditorSinkSite[] = []
   for (const h of prioritized) {
-    const sinkClass = HYPOTHESIS_SINK_CLASS[h.kind]
+    const sinkClass = HYPOTHESIS_SINK_CLASS[h.kind] ?? sinkClassOfKind(h.kind)
     if (!sinkClass || seenFileClass.has(`${h.file}|${sinkClass}`)) continue
     seenFileClass.add(`${h.file}|${sinkClass}`)
     seen.add(`${h.file}:${h.line}`)

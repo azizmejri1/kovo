@@ -7,11 +7,15 @@
  *   - `dynamic_sql_query`: string-interpolated / concatenated SQL or HQL reaching a query API;
  *   - `template_expression_eval`: caller data reaching an expression / template evaluator;
  *   - outbound SSRF, tenant-context header and step-up omission (the original single-hop pass).
+ * Go / PHP bodies use the `sink-family-sql-polyglot.ts` query tables, and every handler line also runs the
+ * `sink-high-impact-families.ts` classifier (route-bound `high_impact` leads, deduped against the sites above).
  * Template documents (Velocity `.vm`, FreeMarker `.ftl`, JSP, wiki `.xml` pages) live in `sink-template-family.ts`.
  * Every table is framework / language grammar (API names), never an application noun. Hypotheses are leads.
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
+import * as sql from './sink-family-sql-polyglot.ts'
+import * as hi from './sink-high-impact-families.ts'
 import { argOf, firstSink } from './sink-template-family.ts'
 
 export type PolyglotSinkKind =
@@ -20,6 +24,7 @@ export type PolyglotSinkKind =
   | 'step_up_factor_omission'
   | 'dynamic_sql_query'
   | 'template_expression_eval'
+  | hi.HighImpactSinkKind
 export interface PolyAt {
   readonly file: string
   readonly depth: number
@@ -32,13 +37,9 @@ export type PolyEmit = (
   why: string,
 ) => void
 
-export const norm = (s: string): string => s.toLowerCase().replace(/[_.-]/g, '')
-export const has = (text: string, toks: readonly string[]): boolean =>
-  toks.some(t => text.includes(t))
-export const URL_GUARD =
-  'allowlist allowedhost allowedorigin isallowed validateurl safeurl isprivate ssrf'
-    .split(' ')
-    .concat('assertpublic hostallow whitelist pinned'.split(' '))
+/** Token matching + the outbound host-guard grammar are shared with the high-impact classifier (one definition). */
+export { has, hostGuardIn, norm } from './sink-high-impact-families.ts'
+const { has, hostGuardIn, norm } = hi
 /** Matched against CALLEE names only (a `totpSecret: null` data key is the sink, never the check). */
 export const STEP_UP_CALL =
   'totp otp authenticator verifytwofactor verify2fa verifycode reauthenticat'
@@ -81,6 +82,7 @@ export const POLY_REQUEST =
   'request.args request.GET request.json request.data request.form request.body params['
     .split(' ')
     .concat('request.POST request.FILES request.query_params'.split(' '))
+    .concat('$_GET[ $_POST[ $_REQUEST[ $request->input( $request->get( $request->query('.split(' '))
     .concat(
       'r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'.split(' '),
     )
@@ -111,6 +113,22 @@ const RB_EVAL = 'eval( instance_eval( class_eval( ERB.new( Template.parse( .cons
   .split(' ')
   .concat(['render inline:'])
 const PY_EVAL = 'eval( exec( render_template_string( Template( .from_string('.split(' ')
+/** Per-stack query / evaluator tables (Rust and other stacks have none: their bodies yield no SQL / eval sites). */
+const QUERY_APIS: Readonly<Record<Lang, readonly string[]>> = {
+  ruby: RB_QUERY,
+  java: JAVA_QUERY,
+  python: PY_QUERY,
+  ...sql.POLYGLOT_QUERY_APIS,
+  other: [],
+}
+const EVAL_APIS: Readonly<Record<Lang, readonly string[]>> = {
+  ruby: RB_EVAL,
+  java: JAVA_EVAL,
+  python: PY_EVAL,
+  go: ['.Parse('],
+  php: ['eval(', '->createTemplate(', 'create_function('],
+  other: [],
+}
 /** Sanitizing conversions inside an interpolation (`#{id.to_i}`, `quote(x)`): the value is no longer SQL text. */
 const SQL_SANITIZE = '.to_i .to_f .to_d .to_r Integer( Float( quote sanitize'.split(' ')
 
@@ -167,15 +185,11 @@ export const outboundAt = (line: string, sink: string): number => {
   return -1
 }
 
-type Lang = 'ruby' | 'java' | 'python' | 'other'
-const langOf = (rel: string): Lang =>
-  rel.endsWith('.rb')
-    ? 'ruby'
-    : rel.endsWith('.java') || rel.endsWith('.kt')
-      ? 'java'
-      : rel.endsWith('.py')
-        ? 'python'
-        : 'other'
+type Lang = 'ruby' | 'java' | 'python' | 'go' | 'php' | 'other'
+const langOf = (rel: string): Lang => {
+  const l = sql.sinkLangOf(rel)
+  return l === 'ts' ? 'other' : l
+}
 
 /** Unsafe identifiers interpolated into a Ruby string (`#{x}`); sanitized / constant interpolations excluded. */
 function rubyInterpolated(text: string): string[] {
@@ -190,6 +204,7 @@ function rubyInterpolated(text: string): string[] {
 }
 /** Identifiers concatenated onto a string literal (`"..." + x`, `x + "..."`) or formatted into one. */
 function concatenated(text: string, lang: Lang): string[] {
+  if (lang === 'go' || lang === 'php') return sql.splicedIdents(text, lang)
   if (lang === 'python') {
     const f = /\bf["']/.test(text) ? [...text.matchAll(/\{([^}]*)\}/g)].map(m => m[1]!) : []
     const fmt = /["']\s*%|\.format\(/.test(text)
@@ -232,12 +247,12 @@ function scopeSites(
   lang: Lang,
   callerNames: ReadonlySet<string>,
 ): ScopeScan {
-  if (lang === 'other') return { sites: [], fragments: [], dynamicSink: false }
-  const query = lang === 'ruby' ? RB_QUERY : lang === 'java' ? JAVA_QUERY : PY_QUERY
-  const evals = lang === 'ruby' ? RB_EVAL : lang === 'java' ? JAVA_EVAL : PY_EVAL
+  const query = QUERY_APIS[lang]
+  const evals = EVAL_APIS[lang]
   const built = new Map<string, string[]>()
   const caller = new Set(callerNames)
-  const assigned = /^\s*(?:[\w<>[\],]+\s+)?(@?[A-Za-z_]\w*)\s*(?:\+=|<<|=)(?!=)/
+  // Ruby `@ivar`, PHP `$var` (`.=` appends), Go `:=` declarations.
+  const assigned = /^\s*(?:[\w<>[\],]+\s+)?([@$]?[A-Za-z_]\w*)\s*(?:\+=|<<|:=|\.=|=)(?!=)/
   const builds = (text: string): string[] =>
     lang === 'ruby' ? rubyInterpolated(text) : concatenated(text, lang)
   const out: ScopeSite[] = []
@@ -384,11 +399,13 @@ export function polyglotEntry(
   const text = files.get(file)
   if (text === undefined) return false
   const start = (rec.handler?.line ?? rec.line) - 1
-  const body = handlerBody(text.split('\n'), start)
+  const lines = text.split('\n')
+  const body = handlerBody(lines, start)
   const at = { file, depth: 0 }
   const lang = langOf(file)
-  const lower = norm(body.join('\n'))
-  const assigned = /^\s*(?:var\s+|let\s+|final\s+)?([A-Za-z_]\w*)\s*:?=/
+  const bodyText = body.join('\n')
+  const lower = norm(bodyText)
+  const assigned = /^\s*(?:var\s+|let\s+|final\s+)?(\$?[A-Za-z_]\w*)\s*:?=/
   const reqVars = new Set(
     body.filter(l => has(l, POLY_REQUEST)).map(l => assigned.exec(l)?.[1] ?? ''),
   )
@@ -396,7 +413,7 @@ export function polyglotEntry(
     const sink = POLY_OUTBOUND.find(s => outboundAt(l, s) >= 0)
     const arg = sink ? outboundArgs(statementAt(body, k), outboundAt(l, sink), sink) : ''
     const bound = dao.identifiersIn(arg).filter(id => reqVars.has(id))
-    if (sink && !has(lower, URL_GUARD) && (bound.length || has(arg, POLY_REQUEST))) {
+    if (sink && !hostGuardIn(bodyText, bound) && (bound.length || has(arg, POLY_REQUEST))) {
       const why = `${sink.slice(0, -1)} in ${name} fetches a caller-supplied URL without a host allowlist`
       emit('outbound_ssrf_sink', at, start + k + 1, bound.length ? bound : ['request'], why)
     }
@@ -435,6 +452,10 @@ export function polyglotEntry(
         : `passes caller-supplied ${s.unbound.join(', ')} to ${s.sink.replace(/[(.]/g, '')}`
     emit(s.kind, s.at, s.line, s.unbound, `${name} ${what}`)
   }
+  // Route-bound high-impact leads over the handler body (lines bound by a family above are deduped by the compiler).
+  const scope = { file, depth: 0, name }
+  const range = { from: start + 1, to: start + body.length }
+  hi.scopeHighImpact(scope, lines, range, { caller, guardText: body.join('\n') }, emit)
   const checks = body.filter(l => l.includes('(') && !has(norm(l), FACTOR_KEYS)).map(norm)
   if (!has(lower, FACTOR_KEYS) || !/false|nil|none|null/i.test(lower)) return true
   if (checks.some(l => has(l, STEP_UP_CALL))) return true
