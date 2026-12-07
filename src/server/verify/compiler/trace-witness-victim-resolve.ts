@@ -18,7 +18,8 @@ import {
   type LeafTruncationSink,
   parseJsonOrFlight,
 } from './trace-witness-modes.ts'
-import type { TraceStep } from './trace-witness-plan.ts'
+import type { TracePlan, TraceStep, WitnessReplayFailure } from './trace-witness-plan.ts'
+import { canonicalizeReadbackTemplate, samePathShape } from './trace-witness-target-alignment.ts'
 import {
   bestFamilyRead,
   latestPreferring,
@@ -26,6 +27,7 @@ import {
 } from './trace-witness-readback-family.ts'
 import {
   carriedValues,
+  hasFreeTextBodySlot,
   isOkReadbackStep,
   isOkSetupWrite,
   isPatchableLeaf,
@@ -33,6 +35,7 @@ import {
   isVictimFlightReadback,
   mintedEntityIdsOf,
   pickEchoingReadback,
+  selectEchoedSeedsAndAnchor,
   stringBodyLeaves,
 } from './trace-witness-seed-slots.ts'
 import { collectSetupReadbackEcho, type SetupReadbackEcho } from './trace-witness-readback-echo.ts'
@@ -244,11 +247,7 @@ export function findVictimParentOwnershipRead(args: {
   if (parentIds.length === 0) return null
   const rbCarried = readback ? carriedValues([readback]) : new Set<string>()
   const eligible = candidateReads.filter(
-    r =>
-      r.persona === victimPersona &&
-      r.fact.origin === origin &&
-      r.tpl.decoded.isReadOperation &&
-      isStructuredOkRead(r),
+    r => r.persona === victimPersona && r.fact.origin === origin && isOkReadbackStep(r),
   )
   for (const pid of parentIds) {
     if (rbCarried.has(pid)) return null
@@ -339,7 +338,10 @@ export function resolveParentOwnershipPrelude(args: {
 }): TraceStep | null {
   const { parentIds, victimPersona, terminal, steps, uncitedVictimOk, readback, basePrelude } = args
   if (parentIds.length === 0) return null
-  const isRead = (s: TraceStep) => s.tpl.decoded.isReadOperation && isStructuredOkRead(s)
+  // A victim Flight Server Action read (opaque on the wire) can prove parent ownership like a structured REST read.
+  const isRead = (s: TraceStep) =>
+    (s.tpl.decoded.isReadOperation && isStructuredOkRead(s)) ||
+    isVictimFlightReadback(s, victimPersona, terminal, basePrelude)
   const citedReads = steps
     .filter(s => s.persona === victimPersona && s !== terminal && isRead(s))
     .reverse()
@@ -447,7 +449,7 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     cascadeParents.size > 0 && [...cascadeParents].some(pid => carriedValues([s]).has(pid))
   const loggedReads = () => loggedAll().filter(isVR)
   let sameOpIdsCache: Set<string> | null = null
-  const sameOpReadback = (s: TraceStep): boolean => {
+  const sameOpIds = (): Set<string> => {
     if (!sameOpIdsCache) {
       sameOpIdsCache = new Set()
       const lastSetup = setup.at(-1)
@@ -468,17 +470,29 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
         }
       }
     }
-    return (
-      sameOpIdsCache.size > 0 &&
-      isStructuredOkRead(s) &&
-      [...sameOpIdsCache].some(id => responseValues(s).has(id))
-    )
+    return sameOpIdsCache
+  }
+  const sameOpReadback = (s: TraceStep): boolean => {
+    const ids = sameOpIds()
+    return ids.size > 0 && isStructuredOkRead(s) && [...ids].some(id => responseValues(s).has(id))
   }
   const anchored = (s: TraceStep) => binds(s) || echoes(s) || returnsSetupId(s) || sameOpReadback(s)
   const ctx: FamilyReadContext = { victimPersona, responseValues, created, onTruncated }
-  const picked = pickLoggedReadback()
-  if (picked || rest || !args.capturedReadback) return picked
-  return args.capturedReadback({ isReadPersona, anchored, ctx })
+  const picked =
+    pickLoggedReadback() ??
+    (rest || !args.capturedReadback
+      ? null
+      : args.capturedReadback({ isReadPersona, anchored, ctx }))
+  if (!picked) return picked
+  // An inherited readback (same-op / family / captured / page) addressing an older victim object of the target's kind
+  // is rebound onto the target setup id; the replayer's `idRebindings` then maps it to the fresh per-round id.
+  return canonicalizeReadbackTemplate(picked, {
+    terminal,
+    targetIds: bound,
+    anchoredIds: new Set([...setupMintedIds, ...boundValues, ...sharedParentIds]),
+    sameOpIds: sameOpIds(),
+    scopeIds: carriedValues(setup),
+  })
 
   function pickLoggedReadback(): TraceStep | null {
     const needsEcho =
@@ -551,9 +565,80 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     if (family || !isNextAction) return family
     // Server Action on an App Router page: only the same-path 2xx victim `text/html` page GET remains; the replayer
     // re-reads it as `RSC: 1` Flight (`needsRscReadbackUpgrade`) and fails closed when no Flight props come back.
-    const termPath = terminal.fact.pathAndQuery.split('?', 1)[0]
+    // Matched by route SHAPE: the victim's page carries the victim scope (`/<vicScope>/...`), the attacker's
+    // action page the attacker scope; a page carrying a bound / setup-minted id ranks first.
     const isPage = (s: TraceStep) =>
-      isOkStatus(s) && isHtmlStep(s) && s.fact.pathAndQuery.split('?', 1)[0] === termPath
-    return [...reads, ...logged].reverse().find(isPage) ?? null
+      isOkStatus(s) && isHtmlStep(s) && samePathShape(s.tpl, terminal.tpl)
+    const pages = [...reads, ...logged].reverse().filter(isPage)
+    const carriesSetupId = (s: TraceStep) =>
+      [...carriedValues([s])].some(v => setupMintedIds.has(v) || bound.includes(v))
+    return pages.find(carriesSetupId) ?? pages[0] ?? null
   }
+}
+
+export interface SeededPlanCtx {
+  readonly steps: readonly TraceStep[]
+  readonly terminal: TraceStep
+  readonly hops: readonly TraceStep[]
+  readonly setup: readonly TraceStep[]
+  readonly victim: string
+  readonly allSeeds: ReadonlyMap<TraceStep, readonly string[]>
+  readonly binds: (s: TraceStep) => boolean
+  readonly seedBound: boolean
+  readonly uncitedVictimOk: readonly TraceStep[]
+  readonly overLimit: (frames: readonly TraceStep[]) => WitnessReplayFailure | null
+  readonly onTruncated: LeafTruncationSink | undefined
+  readonly pickReadback: (
+    seedValues: readonly string[],
+    cascade: readonly string[],
+  ) => TraceStep | null
+  /** Shared cascade parent ids of the setup the terminal carries (`sharedCascadeParentIds`). */
+  readonly cascadeParents: () => string[]
+  readonly mkPlan: (extra: Partial<TracePlan>) => TracePlan | WitnessReplayFailure
+}
+
+/**
+ * Seeded victim plan tail: readback, echoed seed re-anchoring, and the cascade parent-ownership prelude. Shared cascade
+ * parents are computed for an ID-only write terminal when no setup binds the terminal OR when re-anchoring moved the
+ * anchor off the binding setup (a parent create re-anchored onto a child create whose minted id the terminal never
+ * carries), so the kernel's parent-ownership proof still gets its victim read.
+ */
+export function finalizeSeededPlan(c: SeededPlanCtx): TracePlan | WitnessReplayFailure {
+  const { terminal, hops, setup, victim, allSeeds, binds } = c
+  const bound = [...setup].reverse().find(binds)
+  const initialAnchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
+  const recordedSeedValues = [...allSeeds].flatMap(([s, paths]) =>
+    s.tpl.tree.leaves.filter(l => paths.includes(l.path)).map(l => String(l.value)),
+  )
+  const idOnlyWrite = !terminal.tpl.decoded.isReadOperation && !hasFreeTextBodySlot(terminal.tpl)
+  const preCascade = idOnlyWrite && !c.seedBound ? c.cascadeParents() : []
+  const readback = c.pickReadback(recordedSeedValues, preCascade)
+  const { seedSlots, anchor } = selectEchoedSeedsAndAnchor(
+    terminal,
+    readback,
+    allSeeds,
+    bound,
+    initialAnchor,
+  )
+  const cascade = idOnlyWrite && c.seedBound && !binds(anchor) ? c.cascadeParents() : preCascade
+  const basePrelude = [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq)
+  const parentRead = resolveParentOwnershipPrelude({
+    parentIds: cascade,
+    victimPersona: victim,
+    terminal,
+    steps: c.steps,
+    uncitedVictimOk: c.uncitedVictimOk,
+    readback,
+    basePrelude,
+    onTruncated: c.onTruncated,
+  })
+  if (parentRead) {
+    const parentErr = c.overLimit([parentRead])
+    if (parentErr) return parentErr
+  }
+  const prelude =
+    parentRead && !basePrelude.some(s => s.fact.exchangeId === parentRead.fact.exchangeId)
+      ? [parentRead, ...basePrelude]
+      : basePrelude
+  return c.mkPlan({ prelude, readback, seedSlots, anchor })
 }

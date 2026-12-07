@@ -12,6 +12,7 @@ import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
+import { projectRscFlightProps } from '../inline/rsc-flight-projection.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
   extractFlightAwareJsonLeaves,
@@ -112,25 +113,30 @@ function pathTargetStem(terminal: TraceStep, target: SlotNode, targetValue: stri
  * Rank non-REST body entity-ref leaves (`[{ organizationId, projectId, surveyId }]`) purely structurally, never by key
  * name:
  *   1. non-attacker-owned values ahead of values in `attackerOwnedValues` (the attacker's own scope ids),
- *   2. values echoed in a URL path segment of `terminal` (deeper segment first),
- *   3. original argument order.
+ *   2. values a victim-tenant response returned (`victimObservedValues`) ahead of unobserved ones, so a static-path
+ *      action (`/<scope>/<attScope>/<collection>/<static>`) targets the victim entity arg, never the scope arg,
+ *   3. values echoed in a URL path segment of `terminal` (deeper segment first),
+ *   4. original argument order.
  */
 function pickBodyTarget(
   bodyTargets: readonly SlotNode[],
   pathSegs: readonly string[],
   attackerOwnedValues?: ReadonlySet<string>,
+  victimObservedValues?: ReadonlySet<string>,
 ): SlotNode | undefined {
   if (bodyTargets.length <= 1) return bodyTargets[0]
   return bodyTargets
     .map((leaf, idx) => {
       const val = scalar(leaf) ?? ''
       const attackerOwned = attackerOwnedValues?.has(val) ? 1 : 0
+      const observed = victimObservedValues?.has(val) ? 1 : 0
       const pathIdx = val ? pathSegs.lastIndexOf(val) : -1
-      return { leaf, idx, attackerOwned, pathIdx }
+      return { leaf, idx, attackerOwned, observed, pathIdx }
     })
     .sort(
       (a, b) =>
         a.attackerOwned - b.attackerOwned ||
+        b.observed - a.observed ||
         (b.pathIdx >= 0 ? 1 : 0) - (a.pathIdx >= 0 ? 1 : 0) ||
         b.pathIdx - a.pathIdx ||
         a.idx - b.idx,
@@ -143,6 +149,7 @@ function resolveSeed(
   terminal: TraceStep,
   hops: readonly TraceStep[],
   attackerOwnedValues?: ReadonlySet<string>,
+  victimObservedValues?: ReadonlySet<string>,
 ): FactorySeedPlan | SeedMiss {
   const attT = norm(personas.get(terminal.persona)?.tenantRef)
   const busy = new Set([terminal.persona, ...hops.map(h => h.persona)])
@@ -168,6 +175,7 @@ function resolveSeed(
         targets.filter(l => l.location === 'body'),
         segs,
         attackerOwnedValues,
+        victimObservedValues,
       )
     : undefined
   const target = bodyTarget ?? targets.filter(l => l.location === 'path').at(-1) ?? targets[0]
@@ -214,26 +222,78 @@ export function attackerOwnedValuesOf(args: {
     owned.add(v)
     pinned.add(v)
   }
+  const { victimVals, victimSent, attackerPathRefs } = scanTenantValues(args, attT, owned)
+  // Attacker-exclusive path entity refs: scope segments of the attacker's own pre-terminal requests that no victim
+  // request or response ever carried (App Router pages expose them only as RSC props / URL segments).
+  for (const v of attackerPathRefs) if (!victimVals.has(v) && !victimSent.has(v)) owned.add(v)
+  for (const v of victimVals) if (!pinned.has(v)) owned.delete(v)
+  return owned
+}
+
+/** Path entity refs followed by a non-ref segment (`/<scope>/<scopeId>/<collection>`): container scope shape only. */
+function containerPathRefs(leaves: readonly SlotNode[]): SlotNode[] {
+  const segs = leaves.filter(l => l.location === 'path')
+  const at = (i: number) => segs.find(l => l.meta?.pathSegmentIndex === i)
+  return segs.filter(l => {
+    const i = l.meta?.pathSegmentIndex
+    const next = typeof i === 'number' ? at(i + 1) : undefined
+    return isEntityRefSlotValue(l) && next !== undefined && !isEntityRefSlotValue(next)
+  })
+}
+
+/** JSON / Flight leaves plus RSC page props (`projectRscFlightProps`) of a recorded response. */
+function responseValuesOf(f: Readonly<HostExchangeFact>): Set<string> {
+  const out = new Set(
+    extractFlightAwareJsonLeaves(f.rawResponseBody, f.responseHeaders).leaves.values(),
+  )
+  const rsc = projectRscFlightProps(f.responseHeaders, f.rawResponseBody)
+  if (rsc)
+    for (const v of extractFlightAwareJsonLeaves(JSON.stringify(rsc.rscProps)).leaves.values())
+      out.add(v)
+  return out
+}
+
+type ValueScanArgs = Parameters<typeof attackerOwnedValuesOf>[0]
+/** One pass over pre-terminal 2xx persona exchanges: victim-tenant values / request values and attacker refs. */
+function scanTenantValues(args: ValueScanArgs, attT: string, owned: Set<string>) {
   const victimVals = new Set<string>()
+  const victimSent = new Set<string>()
+  const attackerPathRefs = new Set<string>()
   for (const f of args.sourceLog.orderedExchanges()) {
     if (f.seq >= args.terminal.fact.seq || !f.actor || !args.personas.has(f.actor)) continue
     if (f.status === null || f.status < 200 || f.status >= 300) continue
     const t = norm(args.personas.get(f.actor)?.tenantRef)
     if (!t) continue
-    const leaves = extractFlightAwareJsonLeaves(f.rawResponseBody, f.responseHeaders).leaves
+    const step: TraceStep = { fact: f, persona: f.actor, tpl: args.templateOf(f) }
+    const refs = containerPathRefs(step.tpl.tree.leaves)
+    const values = responseValuesOf(f)
     if (t !== attT) {
-      for (const v of leaves.values()) victimVals.add(v)
+      for (const v of values) victimVals.add(v)
+      for (const l of step.tpl.tree.leaves) if (scalar(l) !== null) victimSent.add(scalar(l)!)
       continue
     }
+    for (const l of refs) attackerPathRefs.add(scalar(l)!)
     // Unprompted values: a semantically ok attacker response (self read or own create) returning a value the attacker's
     // request never carried (an IDOR read addressing a victim id carries it, so that id is never attacker-owned).
-    const step: TraceStep = { fact: f, persona: f.actor, tpl: args.templateOf(f) }
     if (!isOkSetupWrite(step)) continue
     const sent = `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
-    for (const v of leaves.values()) if (!sent.includes(v)) owned.add(v)
+    for (const v of values) if (!sent.includes(v)) owned.add(v)
   }
-  for (const v of victimVals) if (!pinned.has(v)) owned.delete(v)
-  return owned
+  return { victimVals, victimSent, attackerPathRefs }
+}
+
+/**
+ * Values a victim-tenant 2xx JSON / Flight / RSC response returned before the terminal, minus attacker-owned values:
+ * the victim entity ids the factory target ranking prefers over the attacker's own scope args.
+ */
+export function victimObservedValuesOf(
+  args: ValueScanArgs,
+  attackerOwned: ReadonlySet<string>,
+): Set<string> {
+  const attT = norm(args.personas.get(args.terminal.persona)?.tenantRef)
+  if (!attT) return new Set()
+  const { victimVals } = scanTenantValues(args, attT, new Set())
+  return new Set([...victimVals].filter(v => !attackerOwned.has(v)))
 }
 
 /** Resolve the victim persona, target id slot, and recipe kind hints for factory auto-seeding (pure). */
@@ -242,8 +302,9 @@ export function resolveFactorySeed(
   terminal: TraceStep,
   hops: readonly TraceStep[],
   attackerOwnedValues?: ReadonlySet<string>,
+  victimObservedValues?: ReadonlySet<string>,
 ): FactorySeedPlan | null {
-  const out = resolveSeed(personas, terminal, hops, attackerOwnedValues)
+  const out = resolveSeed(personas, terminal, hops, attackerOwnedValues, victimObservedValues)
   return typeof out === 'string' ? null : out
 }
 

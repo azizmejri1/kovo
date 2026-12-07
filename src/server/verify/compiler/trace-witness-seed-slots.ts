@@ -27,6 +27,7 @@ import { extractFlightAwareJsonLeaves } from './trace-witness-modes.ts'
 import { slotPropertyKey as slotKey } from './trace-witness-slot-key.ts'
 import type { LeafTruncationSink } from './trace-witness-modes.ts'
 import type { TraceStep } from './trace-witness-plan.ts'
+import { seedLeafAlignmentRank } from './trace-witness-target-alignment.ts'
 import type { SetupReadbackEcho } from './trace-witness-readback-echo.ts'
 
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
@@ -76,11 +77,15 @@ export const stringBodyLeaves = (tpl: CompiledRequestTemplate): SlotNode[] =>
       l.value.length > 0,
   )
 
-/** Entity-ref leaf: an id-keyed field (`surveyId`, `organizationId`, ...), an id-shaped value, or a closed-set enum. */
+/**
+ * Non-free-text leaf: an id-keyed field / id-shaped value / structured scalar (URL, email, numeral, boolean, timestamp;
+ * `seedRejection`) or a closed-set code literal (`in_progress`, `inProgress`, `createdAt`). A read / destructive Server
+ * Action carrying only filter / status / sort arguments therefore never counts as a free-text write.
+ */
 function isEntityRefLeaf(leaf: SlotNode): boolean {
-  if (baselineIdKeyKind(slotKey(leaf.path)) !== null) return true
+  if (seedRejection(leaf) !== null) return true
   const text = String(leaf.value).trim()
-  return isEnumShaped(text) || isIdShapedValue(text)
+  return isEnumShaped(text) || isIdentifierLiteral(text)
 }
 
 /** True when `tpl` carries at least one writable non-entity-ref string body slot. */
@@ -200,11 +205,18 @@ function isClientSlugLeaf(leaf: SlotNode, step: TraceStep, log: HostFactLog | un
   return valueOnlyRef && isSlugShaped(v) && !mintedSlug(leaf, step, log)
 }
 
-/** Best single slot: whitespace-bearing prose over a slug / token, then the longest value; `null` when none qualify. */
-function bestSlot(leaves: readonly SlotNode[]): SlotNode | null {
+type AlignRank = (l: SlotNode) => number
+/**
+ * Best single slot: the target-aligned root-entity slot first (`align`, `seedLeafAlignmentRank`), then
+ * whitespace-bearing prose over a slug / token, then the longest value; `null` when none qualify.
+ */
+function bestSlot(leaves: readonly SlotNode[], align?: AlignRank): SlotNode | null {
   const score = (l: SlotNode) => (/\s/.test(String(l.value).trim()) ? 1 : 0)
   const ranked = [...leaves].sort(
-    (a, b) => score(b) - score(a) || String(b.value).length - String(a.value).length,
+    (a, b) =>
+      (align ? align(b) - align(a) : 0) ||
+      score(b) - score(a) ||
+      String(b.value).length - String(a.value).length,
   )
   return ranked[0] ?? null
 }
@@ -304,7 +316,9 @@ function seedTiersOf(
  * `seedTiersOf` (`data.q1: "hello"` short echoed tokens settle in the last enum tiers). Code-identifier literals
  * (`OIDC`, `inProgress`) never seed. With no leaked / echoed slot in any step, the latest step's best unleaked
  * free-text field. `carried` is the attacker request text (reused values never seed). Last resort (no free-text slot
- * anywhere): the latest step's client-authored slug (`log` attests it was never minted).
+ * anywhere): the latest step's client-authored slug (`log` attests it was never minted). Within a tier, `targetIds`
+ * (the terminal's carried values) ranks root-entity / target-aligned slots over nested child-object slots, so the
+ * kernel's innermost-canary walk binds the entity the probe addresses.
  */
 export function seedSlotsOf(
   setup: readonly TraceStep[],
@@ -312,16 +326,19 @@ export function seedSlotsOf(
   terminalResp: string,
   log?: HostFactLog,
   readbackEcho?: ReadbackEchoMap,
+  targetIds?: ReadonlySet<string>,
 ): Map<TraceStep, string[]> {
   const out = new Map<TraceStep, string[]>()
+  const alignOf = (s: TraceStep): AlignRank | undefined =>
+    targetIds ? l => seedLeafAlignmentRank(l, s, targetIds) : undefined
   for (const s of setup) {
     const tiers = seedTiersOf(s, carried, terminalResp, log, readbackEcho?.get(s))
-    const pick = tiers.map(t => bestSlot(t.leaves)).find(l => l !== null)
+    const pick = tiers.map(t => bestSlot(t.leaves, alignOf(s))).find(l => l !== null)
     if (pick) out.set(s, [pick.path])
   }
   if (out.size > 0) return out
   for (const s of [...setup].reverse()) {
-    const pick = bestSlot(freeLeaves(seedableLeaves(s, carried)))
+    const pick = bestSlot(freeLeaves(seedableLeaves(s, carried)), alignOf(s))
     if (pick) return new Map([[s, [pick.path]]])
   }
   if (!log) return out

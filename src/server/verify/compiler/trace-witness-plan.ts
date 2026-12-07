@@ -30,17 +30,16 @@ import {
   attackerOwnedValuesOf,
   noVictimSetupDetail,
   resolveFactorySeed,
+  victimObservedValuesOf,
   type FactorySeedPlan,
   type WitnessEntityFactoryPort,
 } from './trace-witness-factory-seed.ts'
 import {
   carriedRequestText,
   carriedValues,
-  hasFreeTextBodySlot,
   isOkSetupWrite,
   pruneIdOnlyActionSetup,
   seedSlotsOf,
-  selectEchoedSeedsAndAnchor,
 } from './trace-witness-seed-slots.ts'
 import {
   failsUnplannedSecondaryFk,
@@ -58,8 +57,9 @@ import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   gatherVictimReadbackEcho,
-  resolveParentOwnershipPrelude,
+  finalizeSeededPlan,
   resolveVictimBackSetup,
+  type SeededPlanCtx,
   selectWitnessReadback,
   sharedCascadeParentIds,
 } from './trace-witness-victim-resolve.ts'
@@ -537,15 +537,20 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const candidates = before.filter(s => !witnesses.includes(s))
   const okWrite = (s: TraceStep) => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s)
   let attackerOwnedCache: Set<string> | null = null
-  const attackerOwned = (): Set<string> =>
-    (attackerOwnedCache ??= attackerOwnedValuesOf({
-      sourceLog: input.sourceLog,
-      personas: input.personas,
+  const ownArgs = {
+    ...{ sourceLog: input.sourceLog, personas: input.personas, terminal, tenantHeadersByTenant },
+    tenantEntities: input.personaLedger?.list?.() ?? [],
+    templateOf: (f: Readonly<HostExchangeFact>) => templateOf(f, allow),
+  }
+  const attackerOwned = (): Set<string> => (attackerOwnedCache ??= attackerOwnedValuesOf(ownArgs))
+  const factorySeedOf = () =>
+    resolveFactorySeed(
+      input.personas,
       terminal,
-      tenantHeadersByTenant,
-      tenantEntities: input.personaLedger?.list?.() ?? [],
-      templateOf: f => templateOf(f, allow),
-    }))
+      hops,
+      attackerOwned(),
+      victimObservedValuesOf(ownArgs, attackerOwned()),
+    )
   let victim = candidates.find(okWrite)?.persona
   let setup = candidates.filter(s => s.persona === victim && okWrite(s))
   if (!victim) {
@@ -578,6 +583,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     input.sourceLog,
     readbackEcho,
   )
+  const termVals = carriedValues([terminal])
   const allSeeds = victim
     ? seedSlotsOf(
         setup,
@@ -585,9 +591,9 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
         terminal.fact.rawResponseBody ?? '',
         input.sourceLog,
         readbackEcho,
+        termVals,
       )
     : new Map<TraceStep, string[]>()
-  const termVals = carriedValues([terminal])
   const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
   const binds = (s: TraceStep) =>
     pin
@@ -669,10 +675,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     const anonKeeps = anonKeepsMutation(input, terminal, victimPersona)
     return mkPlan(victimPersona, { factorySeed, readback, anonKeepsMutation: anonKeeps })
   }
-  const seed =
-    !victim && input.entityFactory
-      ? resolveFactorySeed(input.personas, terminal, hops, attackerOwned())
-      : null
+  const seed = !victim && input.entityFactory ? factorySeedOf() : null
   if (seed) return makeFactoryPlan(seed)
   if (!victim) {
     const before = (f: Readonly<HostExchangeFact>) => f.seq < terminal.fact.seq
@@ -706,68 +709,41 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       settled.failureCode === 'victim_seed_slot_missing' &&
       input.entityFactory
     ) {
-      const fallback = resolveFactorySeed(input.personas, terminal, hops, attackerOwned())
+      const fallback = factorySeedOf()
       if (fallback) return makeFactoryPlan(fallback)
     }
     return settled
   }
-  const bound = [...setup].reverse().find(binds)
-  const initialAnchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
-  const recordedSeedValues = [...allSeeds].flatMap(([s, paths]) =>
-    s.tpl.tree.leaves.filter(l => paths.includes(l.path)).map(l => String(l.value)),
-  )
-  const cascadeParents =
-    !terminal.tpl.decoded.isReadOperation && !hasFreeTextBodySlot(terminal.tpl) && !seedBound
-      ? sharedCascadeParentIds({
-          setup,
-          terminal,
-          victimTenant: tenantOf(input, victim),
-          attackerOwnedValues: attackerOwned(),
-          tenantHeadersByTenant,
-        })
-      : []
-  const readback = pickReadback(
-    input,
-    steps,
-    terminal,
-    setup,
-    victim,
-    allow,
-    recordedSeedValues,
-    [],
-    cascadeParents,
-  )
-  const { seedSlots, anchor } = selectEchoedSeedsAndAnchor(
-    terminal,
-    readback,
-    allSeeds,
-    bound,
-    initialAnchor,
-  )
-  const basePrelude = [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq)
-  const parentRead = resolveParentOwnershipPrelude({
-    parentIds: cascadeParents,
-    victimPersona: victim,
-    terminal,
-    steps,
-    uncitedVictimOk,
-    readback,
-    basePrelude,
-    onTruncated,
-  })
-  if (parentRead) {
-    const parentErr = overLimit([parentRead])
-    if (parentErr) return parentErr
-  }
-  const prelude =
-    parentRead && !basePrelude.some(s => s.fact.exchangeId === parentRead.fact.exchangeId)
-      ? [parentRead, ...basePrelude]
-      : basePrelude
-  return mkPlan(victim, {
-    prelude,
-    readback,
-    anonKeepsMutation: anonKeepsMutation(input, terminal, victim),
-    seedSlots,
-    anchor,
+  const seeded = { steps, terminal, setup, victim, allSeeds, binds, seedBound, hops }
+  const ctx = { uncitedVictimOk, overLimit, onTruncated, tenantHeadersByTenant, attackerOwned }
+  return finishSeededPlan(input, allow, mkPlan, { ...seeded, ...ctx })
+}
+
+type SeededPorts = 'pickReadback' | 'cascadeParents' | 'mkPlan'
+/** Bind the planner-owned ports (readback pick, cascade parents, plan factory) of `finalizeSeededPlan`. */
+function finishSeededPlan(
+  input: ReplayTraceInput,
+  allow: ReadonlySet<string> | undefined,
+  mkPlan: (v: string, extra: Partial<TracePlan>) => TracePlan | WitnessReplayFailure,
+  c: Omit<SeededPlanCtx, SeededPorts> & {
+    readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+    readonly attackerOwned: () => Set<string>
+  },
+): TracePlan | WitnessReplayFailure {
+  const { steps, terminal, setup, victim } = c
+  const anonKeeps = anonKeepsMutation(input, terminal, victim)
+  return finalizeSeededPlan({
+    ...c,
+    pickReadback: (seedValues, cascade) =>
+      pickReadback(input, steps, terminal, setup, victim, allow, seedValues, [], cascade),
+    cascadeParents: () =>
+      sharedCascadeParentIds({
+        setup,
+        terminal,
+        victimTenant: tenantOf(input, victim),
+        attackerOwnedValues: c.attackerOwned(),
+        tenantHeadersByTenant: c.tenantHeadersByTenant,
+      }),
+    mkPlan: extra => mkPlan(victim, { anonKeepsMutation: anonKeeps, ...extra }),
   })
 }

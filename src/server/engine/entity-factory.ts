@@ -34,6 +34,7 @@ import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/index
 import { BidirectionalSlotCodec, type SlotNode, type SlotTree, type WireEnvelopeOutput } from '../protocol/slot-codec.ts'
 import { isOpaqueResourceId } from '../resource-harvest.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
+import { isNestedUnderOwnIdObject } from '../verify/compiler/trace-witness-target-alignment.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type {
   BaselineHandle, BoundEntityHandle, CanaryDagNode, EntityPurpose, EntityRecipe, ProofOperationRef, ScopedProofLedger,
@@ -216,10 +217,14 @@ function passiveCanarySlot(
   if (!reqBody || !resBody) return {}
   const tree = codec.decode({ method, path, headers, body: reqBody })
   const echoed = new Set(jsonLeaves(parseJson(resBody)).map(l => String(l.value)))
-  const leaf = tree.leaves.find(l => isCanaryLeaf(tree, l) && String(l.value).length >= 3 && echoed.has(String(l.value))
-    && !idLiterals.has(String(l.value)))
+  const leaf = rootEntityFirst(tree.leaves).find(l => isCanaryLeaf(tree, l) && String(l.value).length >= 3
+    && echoed.has(String(l.value)) && !idLiterals.has(String(l.value)))
   return leaf ? { canarySlot: leaf.path } : {}
 }
+
+/** Root-entity leaves ahead of leaves nested under a child object carrying its own id (stable otherwise). */
+const rootEntityFirst = (leaves: readonly SlotNode[]): SlotNode[] =>
+  [...leaves].sort((a, b) => Number(isNestedUnderOwnIdObject(a, leaves)) - Number(isNestedUnderOwnIdObject(b, leaves)))
 
 /** Every string / finite-number leaf with its JSON pointer (bounded depth). */
 function jsonLeaves(root: unknown): JsonLeaf[] {
@@ -552,8 +557,8 @@ export class RunEntityFactory {
   /** Candidate canary slots (id -> slot path): hinted / attested slot first, then remaining string leaves (never FK / known ids). */
   private slotOrder(recipe: WireRecipe, bound: BoundRequest): Map<string, string> {
     const known = this.knownIds(), t = bound.tree, ids = new Set(recipe.idLiterals)
-    const leaves = t.leaves.filter(l => isCanaryLeaf(t, l) && !bound.fkValues.has(String(l.value)) && !known.has(String(l.value))
-      && !ids.has(String(l.value)))
+    const leaves = rootEntityFirst(t.leaves).filter(l => isCanaryLeaf(t, l) && !bound.fkValues.has(String(l.value))
+      && !known.has(String(l.value)) && !ids.has(String(l.value)))
     const ordered = leaves.map(l => [slotId(t, l, recipe.wireBody === undefined), l.path] as const)
       .sort(([a], [b]) => Number(b === recipe.canarySlot) - Number(a === recipe.canarySlot))
     return new Map(ordered.filter((p, i) => i < MAX_ECHO_LEAVES))
@@ -573,7 +578,9 @@ export class RunEntityFactory {
       const val = String(l.value)
       return !canaries.some(c => val.includes(c)) && !reqValues.has(val) && !known.has(val) && isOpaqueResourceId(val)
     }
-    const echoLeaf = leaves.find(l => typeof l.value === 'string' && echoIn(l.value))
+    // Shallowest echo first: a canary echoed in both the root entity and a nested child binds the root entity id.
+    const echoLeaf = leaves.filter(l => typeof l.value === 'string' && echoIn(l.value))
+      .sort((a, b) => a.pointer.split('/').length - b.pointer.split('/').length)[0]
     let ids: string[]
     if (echoLeaf) {
       const chain: string[] = []

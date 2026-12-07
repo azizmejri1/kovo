@@ -429,7 +429,10 @@ function evaluateLiveTenancyCanary(
     }
     return victimReadsBefore[victimReadsBefore.length - 1] ?? allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId)
   }
-  const findAfterForAnchor = (anc: TenancyCanaryExchange) => afterReadFor(allExchanges, probe, anc)
+  const opMetaCache = new Map<TenancyCanaryExchange, { transport: string; operationKey: string }>()
+  const opMetaOf = (ex: TenancyCanaryExchange) => opMetaCache.get(ex)
+    ?? opMetaCache.set(ex, (({ transport, operationKey }) => ({ transport, operationKey }))(decodeEx(ex).req)).get(ex)!
+  const findAfterForAnchor = (anc: TenancyCanaryExchange) => afterReadFor(allExchanges, probe, anc, opMetaOf)
   const seedMints = victimMints.filter(m => m.purpose === 'victim_seed'), baselineMints = victimMints.filter(m => m.purpose === 'victim_baseline_id')
   const probeSelectorIds = new Set([...pathOnly(probe.path).split('/'), ...Object.values(probe.query ?? {}), ...(extractSelectorValues(decodeRequestArgsMeta({ origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}), ...(probe.requestHeaders ? { headers: probe.requestHeaders } : {}), ...(probe.requestBody !== undefined ? { body: probe.requestBody } : {}) }, probeDec.req).args, true) ?? [])]) // C5-P1: exact id values in path segments, query, JSON body, GraphQL variables/inline args and tRPC input
   const probeTargetsBaseline = (m: HostCanaryMintRecord): boolean => probeSelectorIds.has(m.canary) || exchangeTextHas(probe, m.canary, 'res'), boundFirst = (ms: readonly HostCanaryMintRecord[]): HostCanaryMintRecord | undefined => ms.find(m => Boolean(m.mintedInExchangeId))
@@ -460,7 +463,9 @@ function evaluateLiveTenancyCanary(
   const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
     : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)
   const { beforeRead, afterRead } = pickTenancyReadbackPair({ mode, allExchanges, probe, anchor, secFk: useSecFk ? secFkPlan : null,
-    canary: selectedMint?.canary ?? '', isRead: ex => decodeEx(ex).req.isReadOperation, echoes: (ex, c) => exchangeTextHas(ex, c, 'res') })
+    canary: selectedMint?.canary ?? '', isRead: ex => decodeEx(ex).req.isReadOperation, echoes: (ex, c) => exchangeTextHas(ex, c, 'res'),
+    requestHas: (ex, c) => exchangeTextHas(ex, c, 'req'), metaOf: opMetaOf, probeOpKey: probeDec.req.operationKey,
+    mintedInExchangeId: selectedMint?.mintedInExchangeId })
   const mutationMint = useSecFk && secFkPlan ? { canary: secFkPlan.mutationCanary } : mode === 'write'
     ? attackerMuts.find(m => exchangeTextHas(probe, m.canary, 'req')) ?? attackerMuts[0] : undefined
   const shouldRebindMint = Boolean(selectedMint && anchor && (!selectedMint.mintedInExchangeId || (selectedMint.purpose === 'victim_baseline_id' && selectedMint.mintedInExchangeId !== anchor.exchangeId)))
