@@ -48,6 +48,8 @@ import {
 import {
   finishBooleanDifferential,
   finishTimingDifferential,
+  kernelCustodyMissingEvidence,
+  kernelCustodyRejectionToken,
   prepareBooleanPlan,
   prepareTimingPlan,
   withDifferentialDiagnostics,
@@ -57,7 +59,6 @@ import {
   computeExprCustodyRequest,
   computeExprVulnClassOf,
   custodyExchangeOf,
-  custodyMissingEvidence,
   dispatchNonAuthzCustody,
   renderedExpressionCarrier,
 } from './verify/inline/non-authz-dispatch.ts'
@@ -550,7 +551,7 @@ export async function handleProveInjection(
     const missing = new Set<string>()
     if (!all2xx) missing.add('control_and_probe_2xx')
     if (!varying) missing.add('varying_host_operands')
-    if (!kernelCustody.confirmed) missing.add(custodyMissingEvidence(kernelCustody))
+    for (const m of kernelCustodyMissingEvidence(kernelCustody)) missing.add(m)
     if (!check1.ok || !check2.ok || !crossIsolated) {
       const reasons = `${check1.reason} ${check2.reason}`
       if (/malformed escape/i.test(reasons)) missing.add('clean_request_carrier')
@@ -597,7 +598,8 @@ export async function handleProveInjection(
         : {}),
       kernelCustody,
       claim: hostClaim,
-      claims: [hostClaim],
+      // A kernel custody rejection over healthy arms is final (Mode D keeps its exact code); 5xx stays probe_unhealthy.
+      claims: all2xx && kernelCustodyRejectionToken(kernelCustody) ? [] : [hostClaim],
       evaluated: ok,
       rejectedBy: ok ? null : 'injection_differential',
       missingEvidence,
