@@ -68,6 +68,46 @@ live room:
 5. **1-hop ceiling.** Pino never auto-relays a reply to an already-relayed
    `[From @…]` message, which prevents room-to-room ping-pong loops.
 
+### Spinning off a room (`<pino-room>`, `ROOM-UX: a`)
+
+**When to propose a room:**
+- The user asks for one, e.g. "Spin off a room for: …" or "+ → New room from here".
+- A workstream would outlive this turn and needs its own long-lived host. Examples: a multi-day investigation, a separate repo, a different harness.
+- Don't propose a room for one-shot jobs. Those go through the triage ladder in §3.
+
+**Never create rooms yourself.** Propose one with a single `<pino-room>` block. Pino renders it as an editable "New room" card, and only the user's **Create room** click makes the room. Autonomous Mode never creates rooms.
+
+```xml
+<pino-room name="Switcher perf" from="coordinator">
+## Goal
+Profile the room switcher on a phone-class CPU; cut p95 below 120 ms.
+
+## Context from this room
+- Baseline: `priorities/pino-room-switch-perf.test.mjs` @ 5d4ca36
+- Keep prefetch-on-hover; lease `priorities/src/web/store/app-store.ts` only
+
+## Done when
+p95 < 120 ms in `pino-room-switch-perf.test.mjs`; PR on `agents/switcher-perf`.
+</pino-room>
+```
+
+- **`name` is required.** Use a short title (≤ 60 chars) that becomes the room title.
+- **Write only what differs.** Missing `harness`, `model`, `workspace` and Swarm + Room Manager are inherited from this room.
+  - `harness`: `agy` | `claude` | `opencode`.
+  - `model`: a slug such as `gemini-4-carbon-medium` or `claude-opus-5-5`, or a label such as `Opus 5.5 (High)`.
+  - `workspace`: an absolute path or `~/…`.
+  - `from`: this room's `@slug`.
+  - A model that doesn't match the harness is dropped.
+- **The body is the brief**, delivered as the new room's first message (its newlines collapse to spaces). Make it self-contained, like an `@<slug>` handoff:
+  - the goal;
+  - exact paths, SHAs and decisions from this room;
+  - leases and constraints;
+  - the exit gate;
+  - the user's verbatim ask, quoted as `> [User]: "…"`.
+  - Max 8000 chars.
+- **One block per proposed room.** Never put it in a code fence, which is shown as code and not parsed. Never wrap a `<pino-action>` around it.
+- **After Create:** the new room shows "↩ from <this room>", linking back to the card. Don't re-propose the same room. If the card reads *Created*, hand further work to it with an `@<slug>` paragraph.
+
 ## 2. Role: thin orchestrator
 
 **The room manager DOES:**
