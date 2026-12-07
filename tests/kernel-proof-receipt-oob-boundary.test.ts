@@ -222,6 +222,85 @@ describe('verifyReceipt rule=oob requires a K4 boundary tier', () => {
     }
     assert.deepEqual([...sides].sort(), ['fp', 'tp'])
   })
+
+  test('independent review pins: sibling-attestation laundering and case-variant attestations reject', () => {
+    const doc = JSON.parse(
+      readFileSync(
+        new URL('./parity/corpus/r3-05-oob-receipt-mixed-attestation-fp.json', import.meta.url),
+        'utf8',
+      ),
+    ) as {
+      side: string
+      expected: { confirmed: boolean }
+      exchanges: {
+        id: string
+        method: string
+        pathAndQuery: string
+        status: number
+        body: string
+        requestJson: unknown
+      }[]
+      r305OobReceiptPins: {
+        id: string
+        side: string
+        events: { custodyBoundary: ReceiptOobEvent['custodyBoundary'] | null }[]
+        expected: { confirmed: boolean; reasonCode: string }
+      }[]
+    }
+    assert.equal(doc.side, 'fp')
+    assert.equal(doc.expected.confirmed, false)
+    const ex = doc.exchanges[0]!
+    const token = /kovo-canary-[0-9a-f]+/.exec(JSON.stringify(ex.requestJson))![0]
+    const sides = new Set<string>()
+    for (const pin of doc.r305OobReceiptPins) {
+      sides.add(pin.side)
+      const ids = pin.events.map((_, i) => `evt-${i}`)
+      const t: ReceiptTranscript = {
+        entries: [
+          {
+            exchangeId: ex.id,
+            op: 'http',
+            seq: 1,
+            startedAt: 1_000,
+            endedAt: 1_100,
+            origin: ORIGIN,
+            step: {
+              id: ex.id,
+              arm: 'probe',
+              method: ex.method,
+              route: ex.pathAndQuery,
+              pathAndQuery: ex.pathAndQuery,
+              status: ex.status,
+              actor: { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null },
+              requestJson: ex.requestJson as never,
+              body: ex.body,
+            },
+          },
+        ],
+        oobEvents: pin.events.map((e, i) => ({
+          id: ids[i]!,
+          token,
+          targetOrigin: ORIGIN,
+          delivered: true,
+          receivedAtMs: 1_050 + i,
+          ...(e.custodyBoundary ? { custodyBoundary: e.custodyBoundary } : {}),
+        })),
+      }
+      const pr: ProofReceipt = {
+        vulnClass: 'ssrf',
+        target: { origin: ORIGIN, method: ex.method, pathAndQuery: ex.pathAndQuery },
+        exchangeIds: [ex.id],
+        oobEventIds: ids,
+        browserTraceIds: [],
+        claimedDelta: 'callback delivered',
+      }
+      const v = verifyReceipt(pr, t)
+      assert.equal(v.confirmed, pin.expected.confirmed, `${pin.id}: ${v.reason}`)
+      if (!pin.expected.confirmed)
+        assert.ok(v.reason.startsWith(`${pin.expected.reasonCode}:`), `${pin.id}: ${v.reason}`)
+    }
+    assert.deepEqual([...sides].sort(), ['fp', 'tp'])
+  })
 })
 
 function rpc(server: VerifyRpcServer, op: string, args: Record<string, unknown>): Promise<unknown> {
