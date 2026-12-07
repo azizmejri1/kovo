@@ -28,7 +28,7 @@ import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLi
 import { decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
 import { namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
-import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, buildServerActionMap, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameKey, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
+import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameBinder, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
@@ -289,7 +289,8 @@ const opaqueDeny = (body: string, lang: PolicyLanguage): boolean =>
   DENY_SIGNAL_RE.test(body) && (lang !== 'typescript' || DENY_SIGNAL_RE.test(residualDenyText(body, ROLE_LADDER)))
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
 const GQL_DECO_RE = /@(Mutation|Query)\s*\(((?:[^()]|\([^()]*\))*)\)/
-const TRPC_ROUTER_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:createTRPCRouter|createRouter|t\.router|router)\s*\(\s*\{/
+const TRPC_ROUTER_DECL_RE = // `const xRouter = router({` or an inline nested sub-router property `settings: router({` (BH21-02)
+  /(?:\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=|^\s*([A-Za-z_$]\w*)\s*:)\s*(?:createTRPCRouter|createRouter|t\.router|router)\s*\(\s*\{/
 const TS_MULTILINE_METHOD_RE = /^\s*(?:(?:public|private|protected|static|readonly|override|async)\s+)*([A-Za-z_$]\w*)\s*(?:<[^>{};]*>)?\s*\([^)]*$/
 const CONTROL_KW_RE = /^(?:if|for|while|switch|catch|return|super|constructor)$/
 const NEXT_DYNAMIC_SEG_RE = /^\[\[?(?:\.\.\.)?[^\]]+\]\]?$/
@@ -374,11 +375,11 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   if (lang === 'typescript') {
     lines.forEach((l, i) => {
       const m = TRPC_ROUTER_DECL_RE.exec(l)
-      if (m) trpcRouters.push({ name: trpcRouterName(m[1]!), start: i, end: blockEnd(lines, i, true) })
+      if (m) trpcRouters.push({ name: m[1] ? trpcRouterName(m[1]) : m[2]!, start: i, end: blockEnd(lines, i, true) })
     })
   }
-  const trpcRouterAt = (i: number): string | undefined =>
-    trpcRouters.filter(r => r.start < i && i <= r.end).sort((a, b) => b.start - a.start)[0]?.name
+  const trpcRouterAt = (i: number): string | undefined => trpcRouters.filter(r => r.start < i && i <= r.end) // outermost first:
+    .sort((a, b) => a.start - b.start).map(r => r.name).join('.') || undefined // `project.settings` (BH21-02)
   const routerDir = lang === 'typescript' ? trpcRouterDirInfo(f.rel) : undefined
   const units: Unit[] = [], covered = new Uint8Array(lines.length), astDecls = lang === 'typescript' ? jsDeclarations(lines) : []
   const inDecoArgs = lang === 'typescript' ? decoratorArgSpanLines(lines) : undefined
@@ -638,7 +639,7 @@ export function extractPolicyModel(input: {
   const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
     .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
   if (callee.capped || builders.truncatedDefinitions > 0) truncated = true
-  const serverActions = buildServerActionMap(input.runtimeServerActions)
+  const actionFor = serverActionNameBinder(input.runtimeServerActions, units.filter(u => u.isServerAction)) // BH21-01: shared name -> null
   const nameOwners = new Map<string, Set<string>>()
   for (const u of units) if (u.handlerLike) nameOwners.set(u.name.toLowerCase(), (nameOwners.get(u.name.toLowerCase()) ?? new Set()).add(u.resource))
   for (const p of parsed) {
@@ -650,9 +651,9 @@ export function extractPolicyModel(input: {
       const exact = routes.get(`${u.resource}#${lname}`) ?? [], byName = u.handlerLike ? routes.get(`#${lname}`) ?? [] : []
       if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
       u.routeHint ??= (exact[0] ?? byName[0])?.hint; if (unanchoredRouteHint(u.routeHint)) delete u.routeHint // `GET /:a/:b` binds every route
-      if (u.isServerAction && !u.routeHint && serverActions.size > 0) {
-        const hit = serverActions.get(serverActionNameKey(u.name))
-        if (hit) { u.routeHint = serverActionOperationHint(hit); u.nextActionId = hit.actionId }
+      if (u.isServerAction && !u.routeHint) { // a name declared by >1 `'use server'` unit never binds by name alone (fail closed)
+        const hit = actionFor(u.name)
+        if (hit) { u.routeHint = serverActionOperationHint(hit); u.nextActionId = hit.actionId } else if (hit === null) u.ambiguous = true
       }
       u.guards = dropVacuousGuards([
         ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
