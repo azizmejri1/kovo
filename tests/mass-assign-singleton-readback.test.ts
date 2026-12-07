@@ -24,6 +24,14 @@ import {
 import { resolveReadbackSpec } from '../src/server/verify/compiler/non-authz-readback-select.ts'
 import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
+
+// R3-05: host-verified readOnly premises on the restricted field (premise gate).
+const MA_PREMISES = [
+  ...readOnlyPremises('PATCH', '/api/cards/{id}', ['locked']),
+  ...readOnlyPremises('PATCH', '/api/boards/{b}/cards', ['locked']),
+  ...readOnlyPremises('POST', '/api/boards/{b}/cards', ['locked']),
+]
 
 const COOKIE = 'sid=writer-session-01'
 const ACTOR = 'writer-a'
@@ -161,6 +169,7 @@ const cite = (log: HostFactLog, ids: readonly string[]) => log.orderedExchanges(
 async function assertTwins(build: () => HostFactLog, ids: readonly string[]): Promise<void> {
   reset(false)
   const vuln = await verifyNonAuthzFinding({
+    restrictedFieldPremises: MA_PREMISES,
     oracle: 'mass_assignment',
     factLog: build(),
     exchangeIds: ids,
@@ -170,6 +179,7 @@ async function assertTwins(build: () => HostFactLog, ids: readonly string[]): Pr
   assert.equal(vuln.verified && vuln.oracleId, 'authority_twin_mass_assign')
   reset(true)
   const clean = await verifyNonAuthzFinding({
+    restrictedFieldPremises: MA_PREMISES,
     oracle: 'mass_assignment',
     factLog: build(),
     exchangeIds: ids,
@@ -199,7 +209,13 @@ describe('authority-twin readbacks prefer singleton JSON objects over collection
       return log
     }
     const log = build()
-    const choreo = await choreographMassAssignment(cite(log, ['list', 'write']), log, transport)
+    const choreo = await choreographMassAssignment(
+      cite(log, ['list', 'write']),
+      log,
+      transport,
+      [],
+      { premises: MA_PREMISES },
+    )
     assert.equal(choreo.ok, true, JSON.stringify(choreo))
     if (choreo.ok)
       assert.deepEqual(
@@ -238,7 +254,9 @@ describe('authority-twin readbacks prefer singleton JSON objects over collection
     })
     assert.equal(spec.method, 'GET')
     assert.equal(spec.pathAndQuery, '/api/cards/5')
-    const choreo = await choreographMassAssignment([list!, writeFact!], log, transport)
+    const choreo = await choreographMassAssignment([list!, writeFact!], log, transport, [], {
+      premises: MA_PREMISES,
+    })
     assert.equal(choreo.ok, true, JSON.stringify(choreo))
     if (choreo.ok) assert.equal(choreo.facts[0]!.pathAndQuery, '/api/cards/5')
     await assertTwins(build, ['list', 'write'])
@@ -253,7 +271,13 @@ describe('authority-twin readbacks prefer singleton JSON objects over collection
       return log
     }
     const log = build()
-    const choreo = await choreographMassAssignment(cite(log, ['list', 'write']), log, transport)
+    const choreo = await choreographMassAssignment(
+      cite(log, ['list', 'write']),
+      log,
+      transport,
+      [],
+      { premises: MA_PREMISES },
+    )
     assert.equal(choreo.ok, true, JSON.stringify(choreo))
     if (choreo.ok) {
       assert.deepEqual(
@@ -319,6 +343,7 @@ describe('authority-twin readbacks prefer singleton JSON objects over collection
       201,
     )
     const verdict = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog: log,
       exchangeIds: ['list', 'write'],

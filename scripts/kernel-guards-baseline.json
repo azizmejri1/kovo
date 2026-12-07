@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 89,
-    "totalBytes": 2694798,
+    "manifestFiles": 90,
+    "totalBytes": 2704033,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -57,7 +57,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/host-fact-log.ts": {
-      "bytes": 68248,
+      "bytes": 68102,
       "longLines": 0,
       "maxLineLength": 151,
       "is2xxCopies": 0,
@@ -259,10 +259,17 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
-    "src/server/kernel/oracles/protocol-state.ts": {
-      "bytes": 35810,
+    "src/server/kernel/oracles/protocol-state-mass-premise.ts": {
+      "bytes": 9206,
       "longLines": 0,
       "maxLineLength": 116,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/protocol-state.ts": {
+      "bytes": 35839,
+      "longLines": 0,
+      "maxLineLength": 127,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -302,7 +309,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-context-swap.ts": {
-      "bytes": 18156,
+      "bytes": 18153,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,
@@ -568,7 +575,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/next-action.ts": {
-      "bytes": 4142,
+      "bytes": 4112,
       "longLines": 0,
       "maxLineLength": 156,
       "is2xxCopies": 0,

@@ -532,7 +532,7 @@ const KERNEL_REPLAY_ORACLE_PROFILES: Readonly<Record<string, KernelReplayOracleP
   },
   authority_twin_mass_assign: {
     label: 'Authority-field mass assignment', cwe: 'CWE-915',
-    impact: 'A caller set a server-owned authority field on {op} that its twin request without the field could not.',
+    impact: 'A caller persisted a host-attested restricted field on {op} (kernel premise kind + writer privilege).',
     remediation: 'Allowlist writable fields server-side and derive authority/ownership fields only from the verified session.',
   },
   jwt_oauth_bypass: {

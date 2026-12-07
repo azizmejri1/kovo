@@ -25,7 +25,11 @@ import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+
+// R3-05: host-verified readOnly premises on the restricted field (premise gate).
+const MA_PREMISES = readOnlyPremises('POST', '/{fam}/graphql', ['variables', 'data', 'role'])
 
 // ---- 1. NestJS / TypeORM / GraphQL sink compiler -------------------------------------------------------------------
 
@@ -350,6 +354,7 @@ describe('GraphQL mass-assignment twin: POST /graphql readback, DTO-only benign 
 
   const verify = (fam: string, log: HostFactLog) =>
     verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog: log,
       exchangeIds: [`${fam}-cited`],

@@ -231,6 +231,22 @@ function massAssignGraphqlTp(): AuthorityTwinMassAssignInput {
     benignFieldPath: ['displayName'],
     benignValue: 'Alice B',
     benignReadPath: ['me', 'displayName'],
+    writerAuthority: {
+      hostVerified: true,
+      principalId: 'alice',
+      privilege: 'low_priv',
+      tenant: 'tenant-a',
+    },
+    restrictedFieldPremise: {
+      kind: 'schema_read_only',
+      hostVerified: true,
+      target: { method: 'PATCH', pathTemplate: '/api/v1/profile' },
+      fieldPath: ['isAdmin'],
+      declaration: 'read_only',
+      schemaRef: '#/components/schemas/ProfileInput',
+      file: 'openapi.yaml',
+      line: 7,
+    },
     beforeReadback: gqlRead('before', 1, {
       id: 'u1',
       displayName: 'Alice',

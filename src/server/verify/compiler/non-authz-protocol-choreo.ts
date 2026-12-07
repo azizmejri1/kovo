@@ -39,7 +39,6 @@ import {
   makeSender,
   observeCsrfTokenTags,
   parseJsonObj,
-  pathOnly,
   pickRestrictedLeaves,
   PREEXISTING_HINT,
   protocolReadPayload,
@@ -58,14 +57,8 @@ import {
   toProtocolArm,
   type ScalarLeaf,
 } from './non-authz-choreo-primitives.ts'
-import { decodedOperationKey, isDecodedRead, isDecodedWrite } from './non-authz-decoded-op.ts'
-import {
-  choreoInputScope,
-  hasGraphqlErrors,
-  hasJsonRpcError,
-  isPlainObject,
-  pickReadbackBenignLeaf,
-} from './non-authz-choreo-envelope.ts'
+import { isDecodedRead, isDecodedWrite } from './non-authz-decoded-op.ts'
+import { choreoInputScope, hasGraphqlErrors, hasJsonRpcError } from './non-authz-choreo-envelope.ts'
 import {
   extractProtocolInputScope,
   framedReadback,
@@ -80,6 +73,28 @@ import {
   resolveReadbackSpec,
   TRANSPORT_HINT,
 } from './non-authz-readback-select.ts'
+import {
+  AUTH_ACTOR_HINT,
+  AUTH_ACTOR_REASON,
+  dtoPathsOf,
+  inputRoot,
+  inScope,
+  resolveWriteSession,
+  sameWriteOp,
+  synthesizeControlBody,
+  writerAuthorityFor,
+  type WriteSession,
+  type WriterPersona,
+} from './non-authz-mass-assign-session.ts'
+import {
+  bindRestrictedPremise,
+  NO_PREMISE_HINT,
+  NO_PREMISE_REASON,
+  restrictPoolToPremised,
+  type MassPremiseSources,
+} from './non-authz-mass-assign-premise.ts'
+
+export type { WriterPersona } from './non-authz-mass-assign-session.ts'
 
 export interface NonAuthzChoreoResult {
   readonly request: NonAuthzCustodyRequest
@@ -97,65 +112,6 @@ const CSRF_CANARY_MIN_CHARS = 12
 const CSRF_CANARY_MIN_UNIQUE = 8
 const CANARY_HEX_BYTES = 10
 const UNIQUE_SUFFIX_HEX_BYTES = 4
-
-/** Low-privilege authenticated host persona a cited write may be re-issued under (lowest privilege first). */
-export interface WriterPersona {
-  readonly id: string
-  readonly originAllowlist: readonly string[]
-}
-
-const sameWriteOp = (a: Readonly<HostExchangeFact>, b: Readonly<HostExchangeFact>): boolean =>
-  a.origin === b.origin &&
-  a.method.toUpperCase() === b.method.toUpperCase() &&
-  pathOnly(a.pathAndQuery) === pathOnly(b.pathAndQuery) &&
-  decodedOperationKey(a) === decodedOperationKey(b)
-
-interface WriteSession {
-  readonly fact: Readonly<HostExchangeFact>
-  readonly actor: string
-}
-
-const AUTH_ACTOR_REASON = 'requires_authenticated_actor'
-const AUTH_ACTOR_HINT =
-  'The authority-twin kernel needs both writes by ONE authenticated session: cite the write as a logged-in ' +
-  'low-privilege persona (or configure one) instead of an anonymous request.'
-
-/**
- * Session custody for authority-twin writes: the latest authenticated cited write on the same operation as the
- * last candidate (a low-privilege writer first), else that last write re-issued under the lowest-privilege host
- * persona in scope for its origin. `null` when no authenticated session exists (never an anonymous writer).
- */
-function resolveWriteSession(
-  candidates: readonly Readonly<HostExchangeFact>[],
-  writers: readonly WriterPersona[],
-): WriteSession | null {
-  const last = candidates.at(-1)
-  if (!last) return null
-  const lowPriv = new Set(writers.map(w => w.id))
-  const authed = candidates.filter(f => sameWriteOp(f, last) && isAuthenticatedActor(f.actor))
-  const cited = authed.findLast(f => lowPriv.has(f.actor!)) ?? authed.at(-1)
-  if (cited) return { fact: cited, actor: cited.actor! }
-  const persona = writers.find(
-    w =>
-      isAuthenticatedActor(w.id) &&
-      (w.originAllowlist.length === 0 || w.originAllowlist.includes(last.origin)),
-  )
-  return persona ? { fact: last, actor: persona.id } : null
-}
-
-/** Request-body root of any supported envelope (`extractProtocolInputScope`: object, GraphQL, tRPC, JSON array). */
-const inputRoot = (raw: string | null | undefined) => extractProtocolInputScope(raw)?.root ?? null
-/** `deleteJsonPath` that descends through an array root's element (Server Action args / batch frames). */
-function deleteAt(root: Record<string, unknown>, path: readonly string[]): void {
-  const el = Array.isArray(root) && path.length > 1 ? (root as unknown[])[Number(path[0])] : null
-  if (isPlainObject(el)) deleteJsonPath(el, path.slice(1))
-  else deleteJsonPath(root, path)
-}
-
-const inScope =
-  (scope: readonly string[] | null) =>
-  ([p]: ScalarLeaf): boolean =>
-    !scope || (p.length > scope.length && scope.every((seg, i) => p[i] === seg))
 
 /** True when cited facts lack a complete 5-arm differential trace (1 write, identical writes, or a non-object readback arm). */
 export function needsMassAssignChoreography(facts: readonly Readonly<HostExchangeFact>[]): boolean {
@@ -214,67 +170,6 @@ const MISSING_BENIGN = unavailable(
 )
 
 /**
- * DTO write path per leaf key, from the variant and every same-operation session write in the same input scope: the
- * only places a readback value may be written back (never response-only keys copied into the write body).
- */
-function dtoPathsOf(
-  variantFact: Readonly<HostExchangeFact>,
-  sourceLog: HostFactLog,
-  scope: readonly string[] | null,
-): Map<string, readonly string[]> {
-  const out = new Map<string, readonly string[]>()
-  const writes = [
-    variantFact,
-    ...sourceLog.orderedExchanges().filter(f => sameWriteOp(f, variantFact) && !isDecodedRead(f)),
-  ]
-  for (const f of writes) {
-    const input = choreoInputScope(f.rawRequestBody)
-    const sameScope = (input?.scope ?? null)?.join('.') === scope?.join('.')
-    if (!input || !sameScope) continue
-    for (const [p] of scalarLeaves(input.root).filter(inScope(scope)))
-      if (!out.has(p.at(-1)!)) out.set(p.at(-1)!, p)
-  }
-  return out
-}
-
-function synthesizeControlBody(
-  variantBody: Record<string, unknown>,
-  restrictedLeaves: readonly ScalarLeaf[],
-  beforeJson: unknown,
-  ctrlSuffix: string,
-  scope: readonly string[] | null,
-  dto: { readonly paths: ReadonlyMap<string, readonly string[]>; readonly strict: boolean },
-): { readonly body: Record<string, unknown>; readonly emailMap: Map<string, string> } {
-  const restrictedPaths = restrictedLeaves.map(([p]) => p)
-  const restrictedValues = new Set(restrictedLeaves.map(([, v]) => v))
-  const body = cloneJson(variantBody) as Record<string, unknown>
-  for (const p of restrictedPaths) deleteAt(body, p)
-  const emailMap = rotateUniqueEmails(body, ctrlSuffix)
-  // Nested copies of a restricted key anywhere in the input object (e.g. `data.role` + `data.settings.role`).
-  const restrictedKeys = new Set(restrictedPaths.map(p => p.at(-1)!))
-  for (const [p] of scalarLeaves(body).filter(inScope(scope)))
-    if (restrictedKeys.has(p.at(-1)!)) deleteAt(body, p)
-  // The kernel scans the WHOLE control body for the restricted value, so scrub outside the input scope too.
-  for (const [p, v] of scalarLeaves(body)) {
-    if (!restrictedValues.has(v)) continue
-    if (typeof v === 'string') setJsonPath(body, p, `${v}_ctrl_${ctrlSuffix}`)
-    else deleteAt(body, p)
-  }
-  if (!scalarLeaves(body).filter(inScope(scope)).some(benignShape)) {
-    const chosen = pickReadbackBenignLeaf(beforeJson, restrictedLeaves, dto)
-    if (chosen) {
-      const [rp, bv] = chosen
-      const bp = dto.paths.get(rp.at(-1)!) ?? (scope ? [...scope, rp.at(-1)!] : rp)
-      const m = EMAIL_SHAPE_RE.exec(String(bv))
-      const next = m ? `${m[1]}+kovo_${ctrlSuffix}@${m[2]}` : `${String(bv)}_${ctrlSuffix}`
-      setJsonPath(body, bp, next)
-      if (m) emailMap.set(String(bv), next)
-    }
-  }
-  return { body, emailMap }
-}
-
-/**
  * Host differential control-twin choreography for `mass_assignment` (`evaluateAuthorityTwinMassAssign`).
  * Replays before-readback, stripped control write (rotating unique emails), clean-twin readback,
  * restricted variant write (rotating unique emails), and after-readback through `transport`, with both writes
@@ -288,6 +183,7 @@ export async function choreographMassAssignment(
   sourceLog: HostFactLog,
   transport: LiveChoreographTransport,
   writers: readonly WriterPersona[] = [],
+  sources: MassPremiseSources = {},
 ): Promise<ChoreoOutcome> {
   const mutating = citedFacts.filter(f => isDecodedWrite(f) && inputRoot(f.rawRequestBody) !== null)
   if (mutating.length === 0)
@@ -295,10 +191,31 @@ export async function choreographMassAssignment(
       'mass_assignment: no cited state-changing exchange carries a decodable JSON input body',
       'Cite the write (JSON, GraphQL, tRPC, or Server Action body) that sets the restricted field, recorded by http_send.',
     )
-  const session = resolveWriteSession(mutating, writers)
+  const session = resolveWriteSession(mutating, writers, { preferPersona: true })
   if (!session)
     return unavailable(`mass_assignment: mass_assign_${AUTH_ACTOR_REASON}`, AUTH_ACTOR_HINT)
+  const twin = (s: WriteSession) =>
+    choreographMassTwin(citedFacts, mutating, sourceLog, transport, writers, sources, s)
+  const first = await twin(session)
+  // A low-privilege re-issue denied on the benign control retries ONCE under the cited elevated actor.
+  return !first.ok && first.reason === LOW_PRIV_DENIED && session.fallback
+    ? twin(session.fallback)
+    : first
+}
+
+const LOW_PRIV_DENIED = 'mass_assignment: mass_assign_low_priv_write_denied'
+
+async function choreographMassTwin(
+  citedFacts: readonly Readonly<HostExchangeFact>[],
+  mutating: readonly Readonly<HostExchangeFact>[],
+  sourceLog: HostFactLog,
+  transport: LiveChoreographTransport,
+  writers: readonly WriterPersona[],
+  sources: MassPremiseSources,
+  session: WriteSession,
+): Promise<ChoreoOutcome> {
   const { fact: variantFact, actor: writer } = session
+  const authority = writerAuthorityFor(session, writers, sources.writerAuthorityOf)
   const input = choreoInputScope(variantFact.rawRequestBody)!
   const { root: variantBody, scope, frame } = input
   // A non-GET read (GraphQL / tRPC query) is compared in the kernel's coordinates: its decoded data payload.
@@ -311,14 +228,16 @@ export async function choreographMassAssignment(
       'mass_assignment: the cited write carries no scalar field inside its input object',
       'Cite a write whose input object sets the restricted field alongside an ordinary writable field.',
     )
+  // R3-05: premise binding is the first restricted-leaf filter; no premise => no write I/O at all.
+  const bindLeaf = ([p, v]: ScalarLeaf) =>
+    bindRestrictedPremise(variantFact, unframePath(p, input.frame), v, sources, authority)
+  const premisedLeaves = restrictPoolToPremised(variantLeaves, bindLeaf)
+  if (premisedLeaves.length === 0) return unavailable(NO_PREMISE_REASON, NO_PREMISE_HINT)
 
   const priorAndVariant = mutating.slice(0, mutating.indexOf(variantFact) + 1)
-  const explicitDiff = findExplicitMassDiff(
-    variantFact,
-    variantLeaves,
-    priorAndVariant,
-    sourceLog,
-    scope,
+  const explicitDiff = restrictPoolToPremised(
+    findExplicitMassDiff(variantFact, variantLeaves, priorAndVariant, sourceLog, scope),
+    bindLeaf,
   )
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
   const transportFailed = unavailable(`mass_assignment: ${TRANSPORT_HINT}`, TRANSPORT_HINT)
@@ -338,11 +257,13 @@ export async function choreographMassAssignment(
 
   let beforeFact: Readonly<HostExchangeFact> | null = live.beforeFact
   const beforeJson = readJson(beforeFact)
-  const restrictedLeaves = pickRestrictedLeaves(variantLeaves, explicitDiff, beforeJson, key =>
+  const restrictedLeaves = pickRestrictedLeaves(premisedLeaves, explicitDiff, beforeJson, key =>
     sessionValuesOf(sourceLog, key),
   )
   if (typeof restrictedLeaves === 'string') return unavailable(restrictedLeaves, PREEXISTING_HINT)
   const [writePath, attackerValue] = restrictedLeaves[0]!
+  const premise = bindLeaf(restrictedLeaves[0]!)
+  if (!premise) return unavailable(NO_PREMISE_REASON, NO_PREMISE_HINT)
 
   const ctrlSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
   const varSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
@@ -399,6 +320,8 @@ export async function choreographMassAssignment(
       'Cite a JSON-RPC call whose arguments stay valid without the restricted field (include an ordinary writable argument).',
     )
   const bs = benignFact.status ?? 0
+  if ((bs === 401 || bs === 403) && session.fallback)
+    return unavailable(LOW_PRIV_DENIED, 'The low-privilege persona was denied the benign write.')
   const schemaHint = bs === 400 || bs === 422 ? ', input schema validation' : ''
   if (bs < 200 || bs >= 300)
     return unavailable(
@@ -447,6 +370,8 @@ export async function choreographMassAssignment(
         oracle: 'authority_twin_mass_assign',
         input: {
           vulnClass: 'mass_assignment',
+          writerAuthority: authority,
+          restrictedFieldPremise: premise,
           restrictedWritePath: unframePath(writePath, frame),
           restrictedReadPath: unframePath(restrictedReadPath, frame),
           attackerValue,

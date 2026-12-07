@@ -25,6 +25,10 @@ import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-t
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
 import type { ExploreRpcServerOptions } from '../src/server/verify/rpc/explore-rpc.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
+
+// R3-05: host-verified readOnly premises on the restricted field (premise gate).
+const MA_PREMISES = readOnlyPremises('POST', '/settings', ['role'])
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -361,6 +365,7 @@ for (const [label, m, expected] of [
     resetProfiles()
     const { factLog, ids } = citedServerActionTrace()
     const verdict = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog,
       exchangeIds: ids,

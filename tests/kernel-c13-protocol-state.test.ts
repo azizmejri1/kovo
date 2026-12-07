@@ -24,6 +24,7 @@ import {
   type ProtocolStateVerdict,
   type SerialTwinRaceInput,
 } from '../src/server/kernel/oracles/protocol-state.ts'
+import type { RestrictedFieldPremise } from '../src/server/kernel/oracles/protocol-state-mass-premise.ts'
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] extends object ? Mutable<T[K]> : T[K] }
 type Ex = Mutable<ProtocolExchange> & { responseJson?: any; requestJson?: any }
@@ -151,6 +152,22 @@ function massBase() {
     attackerValue: 'admin' as string | number | boolean,
     benignFieldPath: ['name'],
     benignValue: 'Mallory B' as string | number | boolean,
+    writerAuthority: {
+      hostVerified: true,
+      principalId: 'mallory',
+      privilege: 'low_priv' as const,
+      tenant: 'tenant-a',
+    },
+    restrictedFieldPremise: {
+      kind: 'schema_read_only',
+      hostVerified: true,
+      target: { method: 'PATCH', pathTemplate: '/api/v1/users/{userId}' },
+      fieldPath: ['role'],
+      declaration: 'read_only',
+      schemaRef: '#/components/schemas/Input',
+      file: 'openapi.yaml',
+      line: 7,
+    } as RestrictedFieldPremise | null,
     beforeReadback: ex('ma-before', 1, 'GET', p, 200, {
       ...who,
       responseJson: { id: 'u-7', name: 'Mallory', role: 'user' },

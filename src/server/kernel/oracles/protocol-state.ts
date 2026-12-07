@@ -1,25 +1,26 @@
 /**
- * Pure R3-05 kernel oracle family `protocol-state` (sync, zero-I/O, fail-closed) for the defensive QA kernel:
- *  - `evaluateJwtOauthBypass`: valid baseline + auth-denied invalid control + accepted forged probe (parity).
- *  - `evaluateCsrfBypass`: cross-origin token-less cookie-credential write + unauth / valid-token controls,
- *    bound to a host-minted canary persisted in the victim readback.
- *  - `evaluateSerialTwinRace`: overlapped parallel batch vs. sequential fresh-state twin with semantic refusals.
- *  - `evaluateAuthorityTwinMassAssign`: before / benign write / clean twin / restricted write / after readback;
- *    readbacks may be protocol-decoded reads (REST GET, Flight GET, tRPC query, GraphQL query).
- *  - `evaluateStepUpFactorBypass`: factor-active readback / wrong-factor denial / unauth denial / factor-less
- *    accepted probe / persisted factor-removal or deletion readback, with zero intervening mutations.
- * No clock, randomness or regexes; wire statuses are classified only via the `TypedOutcome` fold.
+ * Pure R3-05 kernel oracle family `protocol-state` (sync, zero-I/O, fail-closed):
+ *  - `evaluateJwtOauthBypass`: valid baseline + denied invalid control + accepted forged probe.
+ *  - `evaluateCsrfBypass`: cross-origin token-less cookie write + controls,
+ *    bound to a host-minted canary in the victim readback.
+ *  - `evaluateSerialTwinRace`: parallel batch vs. sequential fresh-state twin.
+ *  - `evaluateAuthorityTwinMassAssign`: before / benign / twin / restricted write / after readback,
+ *    then (mass_assignment) the host-attested restricted-field premise gate.
+ *  - `evaluateStepUpFactorBypass`: factor-active readback / wrong-factor + unauth denials / factor-less
+ *    accepted probe / persisted removal or deletion readback, no intervening mutation.
+ * No clock, randomness or regexes; statuses fold via `TypedOutcome`.
  */
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { foldStatus } from '../support/typed-outcome.ts'
 import * as H from './protocol-state-helpers.ts'
+import { assessMassPremise, MASS_PREMISE_REJECTS, type MassPremiseFields } from './protocol-state-mass-premise.ts'
 
 export type * from './protocol-state-helpers.ts'
 
-/** Host-minted canaries / pollution markers must carry enough entropy to be unforgeable by coincidence. */
+/** Host-minted canaries / pollution markers need enough entropy to be unforgeable. */
 const MIN_CANARY_CHARS = 12
-/** A race needs at least two concurrent requests to violate a uniqueness invariant. */
+/** A race needs at least two concurrent requests. */
 const MIN_RACE_ARMS = 2
 
 // ===== 1. JWT / OAuth credential-verification bypass (3-arm) =====
@@ -30,11 +31,11 @@ const isTamperKind = (k: unknown): boolean =>
 
 export interface JwtOauthBypassInput {
   readonly tamperKind: JwtTamperKind
-  /** Authenticated request with the genuine credential (must succeed with substantive data). */
+  /** Genuine credential (must succeed with substantive data). */
   readonly validBaseline: H.Arm
-  /** Same request with a garbage/expired credential (must be auth-denied: proves auth IS enforced). */
+  /** Garbage/expired credential (must be auth-denied). */
   readonly invalidControl: H.Arm
-  /** Same request with the forged credential (must be accepted with substantive baseline parity). */
+  /** Forged credential (must be accepted with baseline parity). */
   readonly tamperedProbe: H.Arm
 }
 
@@ -299,9 +300,9 @@ interface ReadView {
 }
 
 /**
- * Read operation view. REST keeps the legacy GET target identity (query dropped) and reads the JSON body, else the
- * clean Flight data row. tRPC / GraphQL must decode as a non-batch read (`query`) and expose codec `dataPayload`;
- * every other shape (mutation, batch, JSON-RPC / WS, next-action) is not a readback.
+ * Read operation view. REST keeps the GET target identity (query dropped) and reads the JSON body or Flight
+ * data row. tRPC / GraphQL must decode as a non-batch `query` with codec `dataPayload`;
+ * every other shape is not a readback.
  */
 const decodeArm = (ex: ProtocolReadArm) => decodeProtocolRequest({
   origin: ex.origin,
@@ -330,7 +331,7 @@ function readView(ex: ProtocolReadArm, t: H.Target): ReadView | null {
   return { key, payload: res.outcome === 'ok' ? res.dataPayload : undefined }
 }
 
-/** Views for a same-operation, same-origin readback group (or `null` when any arm is not that read). */
+/** Views for a same-operation, same-origin readback group (`null` if any arm is not that read). */
 function readGroup(
   arms: readonly ProtocolReadArm[],
   targets: readonly H.Target[],
@@ -343,20 +344,20 @@ function readGroup(
 
 // ===== 4. Authority-twin mass assignment / prototype pollution =====
 
-export interface AuthorityTwinMassAssignInput {
+export interface AuthorityTwinMassAssignInput extends MassPremiseFields {
   readonly vulnClass: 'mass_assignment' | 'prototype_pollution'
-  /** Path of the restricted field inside the probe write body (PP: includes a prototype segment). */
+  /** Restricted field path in the probe write body (PP: has a prototype segment). */
   readonly restrictedWritePath: H.JsonPath
-  /** Own-property path where the restricted value is observed in the readbacks. */
+  /** Own-property path of the restricted value in the readbacks. */
   readonly restrictedReadPath: H.JsonPath
   readonly attackerValue: H.Scalar
   readonly benignFieldPath: H.JsonPath
   readonly benignValue: H.Scalar
-  /** Own-property path of the benign field in the readback data (defaults to `benignFieldPath`). */
+  /** Benign field read path (defaults to `benignFieldPath`). */
   readonly benignReadPath?: H.JsonPath
   readonly beforeReadback: ReadArm
   readonly benignControlWrite: H.Arm
-  /** Readback after the benign-only write and before the restricted write (server-default guard). */
+  /** Readback between the benign and restricted writes (server-default guard). */
   readonly cleanTwinReadback: ReadArm
   readonly probeWrite: H.Arm
   readonly afterReadback: ReadArm
@@ -389,6 +390,7 @@ const MASS_REJECTS = {
   benign_not_persisted: ['benign_write_observed', 'Benign write not reflected in readback.'],
   server_defaulted: ['restricted_value_absent_in_clean_twin', 'Benign write alone set the value.'],
   restricted_not_persisted: ['restricted_value_in_after_readback', 'Server ignored the field.'],
+  ...MASS_PREMISE_REJECTS,
 } as const
 type MassCode = keyof typeof MASS_REJECTS
 
@@ -424,7 +426,7 @@ function massPaths(input: AuthorityTwinMassAssignInput): MassCode | MassPaths {
   return { wp, rp, bp, brp }
 }
 
-/** PP markers are unique canaries: any leaf hit counts. Mass-assignment compares the declared read path. */
+/** PP markers are unique canaries (any leaf hit); mass assignment reads the declared path. */
 const holdsValue = (input: AuthorityTwinMassAssignInput, json: unknown, rp: H.JsonPath): boolean =>
   input.vulnClass === 'prototype_pollution'
     ? H.leafPathsEqual(json, input.attackerValue).length > 0
@@ -480,10 +482,15 @@ export function evaluateAuthorityTwinMassAssign(
   if (!readEquals(twinData, brp, input.benignValue)) return fail('benign_not_persisted', ev)
   if (holdsValue(input, twinData, rp)) return fail('server_defaulted', ev)
   if (!readEquals(afterData, rp, value)) return fail('restricted_not_persisted', ev)
+  const ma = input.vulnClass === 'mass_assignment'
+  const gate = ma ? assessMassPremise(input, { wp, rp, value, arms: [before, benign, twin, probe, after] }) : null
+  if (gate) return fail(gate, ev)
+  const pk = ma ? { premiseKind: input.restrictedFieldPremise!.kind, writerPrivilege: input.writerAuthority!.privilege } : null
+  const why = pk ? `; premise=${pk.premiseKind}; writer=${pk.writerPrivilege}` : ''
   return H.confirmVerdict(
     'authority_twin_mass_assign',
-    'Restricted field persisted only after the restricted write; benign twin proves normal writes, no default.',
-    { ...ev, restrictedReadPath: rp.join('.'), benignFieldPath: bp.join('.'), benignReadPath: brp.join('.') },
+    `Restricted field persisted only after the restricted write; benign twin proves normal writes, no default${why}.`,
+    { ...ev, ...pk, restrictedReadPath: rp.join('.'), benignFieldPath: bp.join('.'), benignReadPath: brp.join('.') },
   )
 }
 
@@ -506,7 +513,7 @@ export interface StepUpFactorBypassInput {
   readonly unauthControl: StepArm
   readonly factorlessProbe: StepArm
   readonly afterStateReadback: StepArm
-  /** Host-complete transcript: any accepted-or-unknown mutation inside the readback window vetoes. */
+  /** Host-complete transcript: an accepted-or-unknown mutation in the readback window vetoes. */
   readonly transcript: readonly StepArm[]
 }
 
@@ -532,7 +539,7 @@ const STEP_REJECTS = {
 } as const
 
 const DENIAL_KINDS: ReadonlySet<string> = new Set(['unauthenticated', 'forbidden', 'refused'])
-/** Explicit enforcement signal: 401/403/4xx refusal or a 2xx structured failure (never 404, 5xx, throttle). */
+/** Enforcement signal: 401/403/4xx refusal or 2xx structured failure (never 404, 5xx, throttle). */
 const isExplicitDenial = (ex: H.ProtocolExchange): boolean => {
   const kind = foldStatus(ex.status).kind
   return !H.isAccepted(ex) && (DENIAL_KINDS.has(kind) || kind === 'ok')

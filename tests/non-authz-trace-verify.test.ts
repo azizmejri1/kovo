@@ -14,6 +14,15 @@ import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-t
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { createReviewLeadEscrow } from '../src/server/verify/leads/lead-escrow.ts'
 import { createLeadRejectionTap } from '../src/server/verify/leads/rejection-tap.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
+
+// R3-05: host-verified readOnly premises on the restricted field (premise gate).
+const MA_PREMISES = [
+  ...readOnlyPremises('PATCH', '/{fam}/users/me', ['role']),
+  ...readOnlyPremises('PATCH', '/{fam}/wusers/me', ['role']),
+  ...readOnlyPremises('POST', '/{fam}/signup', ['isAdmin']),
+  ...readOnlyPremises('POST', '/{fam}/gql', ['variables', 'data', 'role']),
+]
 
 test('verify_finding settlement: witness-replay preflight never poisons the escrow; non-AuthZ keeps its class family', () => {
   const ORIGIN = 'http://127.0.0.1:4499'
@@ -366,6 +375,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         actor: 'user-a',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: log,
         exchangeIds: [`ex-ma-single-${fam}`],
@@ -445,6 +455,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         actor: 'user-a',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: log,
         exchangeIds: [`ex-signup-1-${fam}`, `ex-signup-2-${fam}`, `ex-signup-rb-${fam}`],
@@ -481,6 +492,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         actor: 'user-a',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: log,
         exchangeIds: [`ex-ma-onefield-${fam}`],
@@ -513,6 +525,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       actor: 'user-a',
     })
     return verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog: log,
       exchangeIds: [`ex-ma-wrap-${fam}`],
@@ -546,6 +559,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         actor: 'user-a',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: log,
         exchangeIds: [`ex-ma-dupval-${fam}`],
@@ -598,6 +612,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       write(`ex-ma-member-${fam}`, 'org_a_member')
       write(`ex-ma-anon-${fam}`, null)
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: log,
         exchangeIds: [`ex-ma-member-${fam}`, `ex-ma-anon-${fam}`],
@@ -634,6 +649,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
       const seen: string[] = []
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: anonOnly(fam),
         exchangeIds: [`ex-ma-anononly-${fam}`],
@@ -650,6 +666,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
     }
     const seen: string[] = []
     const none = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog: anonOnly('v'),
       exchangeIds: ['ex-ma-anononly-v'],
@@ -691,6 +708,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
       observedGqlWrites.length = 0
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'mass_assignment',
         factLog: gqlLog(fam),
         exchangeIds: [`ex-gql-${fam}`],
@@ -717,6 +735,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
     }
     accounts.set('gql-strict', { name: 'Victim', role: 'user', bio: 'initial' })
     const strict = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog: gqlLog('gql-strict'),
       exchangeIds: ['ex-gql-gql-strict'],
@@ -751,6 +770,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         ambientAuth: 'cookie',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'csrf',
         factLog: log,
         exchangeIds: [`ex-csrf-${fam}`],
@@ -789,6 +809,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       ambientAuth: 'bearer',
     })
     const bearerVerdict = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'csrf',
       factLog: bearerLog,
       exchangeIds: ['ex-csrf-bearer'],
@@ -821,6 +842,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       ambientAuth: 'cookie',
     })
     const ma = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'mass_assignment',
       factLog: log,
       exchangeIds: ['ex-deep'],
@@ -829,6 +851,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
     assert.equal(ma.verified, false)
     assert.equal(ma.failureCode, 'payload_leaf_depth_exceeded')
     const csrf = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'csrf',
       factLog: log,
       exchangeIds: ['ex-deep'],
@@ -870,7 +893,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
     })
     const maRes = await executeVerifyFinding(
       { oracle: 'mass_assignment', exchangeIds: ['ex-vf-ma'] },
-      { factLog: log, personas: new Map(), transport },
+      { factLog: log, personas: new Map(), transport, restrictedFieldPremises: MA_PREMISES },
     )
     assert.equal(maRes.verified, true)
     assert.equal(maRes.oracleId, 'authority_twin_mass_assign')
@@ -905,6 +928,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         ambientAuth: 'cookie',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'csrf',
         factLog: log,
         exchangeIds: [`ex-fcsrf-${fam}`],
@@ -953,6 +977,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       ambientAuth: 'cookie',
     })
     return verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'csrf',
       factLog: log,
       exchangeIds: [`ex-bh3-${fam}-${route}`],
@@ -1040,6 +1065,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
     ]
     for (const c of cases) {
       const v = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'csrf',
         factLog: log,
         exchangeIds: c.ids,
@@ -1074,6 +1100,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         actor: 'victim',
       })
       const verdict = await verifyNonAuthzFinding({
+        restrictedFieldPremises: MA_PREMISES,
         oracle: 'prototype_pollution',
         factLog: log,
         exchangeIds: [`ex-pp-${fam}`],
@@ -1109,6 +1136,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       actor: 'victim',
     })
     const none = await verifyNonAuthzFinding({
+      restrictedFieldPremises: MA_PREMISES,
       oracle: 'prototype_pollution',
       factLog: noProto,
       exchangeIds: ['ex-pp-none'],

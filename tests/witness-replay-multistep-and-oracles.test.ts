@@ -33,6 +33,7 @@ import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../src/server/run-safety-budgets.
 import type { ConfirmedOutcome, FindingSink } from '../src/server/verify/finding-sink.ts'
 import { buildMinimalTenancyReplaySpec } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -362,6 +363,8 @@ function depsFor(
     factLog: log,
     personas: makePersonas(origin),
     transport: makeTransport(retarget),
+    // R3-05: host-verified readOnly premise on the restricted profile field (mass_assignment premise gate).
+    restrictedFieldPremises: readOnlyPremises('PATCH', '/api/profile', ['role']),
     ...(persisted ? { sink: recordingSink(persisted) } : {}),
   }
 }
