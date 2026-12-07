@@ -1,14 +1,6 @@
 /**
- * Pure R3-05 kernel oracle family `protocol-state` (sync, zero-I/O, fail-closed):
- *  - `evaluateJwtOauthBypass`: valid baseline + denied invalid control + accepted forged probe.
- *  - `evaluateCsrfBypass`: cross-origin token-less cookie write + controls,
- *    bound to a host-minted canary in the victim readback.
- *  - `evaluateSerialTwinRace`: parallel batch vs. sequential fresh-state twin.
- *  - `evaluateAuthorityTwinMassAssign`: before / benign / twin / restricted write / after readback,
- *    then (mass_assignment) the host-attested restricted-field premise gate.
- *  - `evaluateStepUpFactorBypass`: factor-active readback / wrong-factor + unauth denials / factor-less
- *    accepted probe / persisted removal or deletion readback, no intervening mutation.
- * No clock, randomness or regexes; statuses fold via `TypedOutcome`.
+ * Pure R3-05 kernel oracle family `protocol-state` (sync, zero-I/O, fail-closed): JWT/OAuth, CSRF, serial-twin race,
+ * authority-twin mass assignment and step-up bypass (one `=====` section each). No clock, randomness or regexes.
  */
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
@@ -23,9 +15,9 @@ import {
 
 export type * from './protocol-state-helpers.ts'
 
-/** Host-minted canaries / pollution markers need enough entropy to be unforgeable. */
+/** Host-minted canary / marker entropy floor. */
 const MIN_CANARY_CHARS = 12
-/** A race needs at least two concurrent requests. */
+/** Min concurrent race requests. */
 const MIN_RACE_ARMS = 2
 
 // ===== 1. JWT / OAuth credential-verification bypass (3-arm) =====
@@ -36,11 +28,11 @@ const isTamperKind = (k: unknown): boolean =>
 
 export interface JwtOauthBypassInput {
   readonly tamperKind: JwtTamperKind
-  /** Genuine credential (must succeed with substantive data). */
+  /** Genuine credential: substantive success. */
   readonly validBaseline: H.Arm
-  /** Garbage/expired credential (must be auth-denied). */
+  /** Garbage/expired credential: auth-denied. */
   readonly invalidControl: H.Arm
-  /** Forged credential (must be accepted with baseline parity). */
+  /** Forged credential: accepted with baseline parity. */
   readonly tamperedProbe: H.Arm
 }
 
@@ -61,33 +53,25 @@ export function evaluateJwtOauthBypass(input: JwtOauthBypassInput): H.ProtocolSt
   const fail = H.makeFail('jwt_oauth_bypass', JWT_REJECTS)
   if (!input || !isTamperKind(input.tamperKind)) return fail('unknown_tamper_kind')
   const arms = H.assessArmCustody({
-    validBaseline: input.validBaseline,
-    invalidControl: input.invalidControl,
-    tamperedProbe: input.tamperedProbe,
+    validBaseline: input.validBaseline, invalidControl: input.invalidControl, tamperedProbe: input.tamperedProbe
   })
   if (H.isReject(arms)) return fail(arms)
   const [base, ctrl, probe] = [input.validBaseline!, input.invalidControl!, input.tamperedProbe!]
   const t = arms.tamperedProbe
-  if (!H.sameTarget(arms.validBaseline, t) || !H.sameTarget(arms.invalidControl, t)) {
-    return fail('target_mismatch')
-  }
+  if (!H.sameTarget(arms.validBaseline, t) || !H.sameTarget(arms.invalidControl, t)) return fail('target_mismatch')
   const fps = [H.fingerprint(base), H.fingerprint(ctrl), H.fingerprint(probe)]
   if (fps.some(f => !f) || new Set(fps).size !== fps.length) return fail('credential_custody')
   if (!H.principal(base)) return fail('baseline_anonymous')
   const ev = { baseline: base.exchangeId, control: ctrl.exchangeId, probe: probe.exchangeId }
   if (H.isAccepted(ctrl)) return fail('open_endpoint', ev)
   if (!H.isAuthDenied(ctrl.status)) return fail('invalid_control_not_auth_denied', ev)
-  if (!H.isAccepted(base) || !H.isSubstantiveObject(base.responseJson)) {
-    return fail('baseline_not_substantive', ev)
-  }
+  if (!H.isAccepted(base) || !H.isSubstantiveObject(base.responseJson)) return fail('baseline_not_substantive', ev)
   if (H.isAuthDenied(probe.status) || !H.isAccepted(probe)) return fail('tampered_rejected', ev)
   if (!H.isSubstantiveObject(probe.responseJson)) return fail('tampered_not_substantive', ev)
   const baseKeys = H.leafKeyPaths(base.responseJson)
   const probeKeys = H.leafKeyPaths(probe.responseJson)
   const missingKeyPaths = [...baseKeys].filter(k => !probeKeys.has(k))
-  if (baseKeys.size === 0 || missingKeyPaths.length > 0) {
-    return fail('tampered_shape_mismatch', { ...ev, missingKeyPaths })
-  }
+  if (baseKeys.size === 0 || missingKeyPaths.length > 0) return fail('tampered_shape_mismatch', { ...ev, missingKeyPaths })
   return H.confirmVerdict(
     'jwt_oauth_bypass',
     `Forged credential (${input.tamperKind}) accepted with baseline parity; invalid credential denied.`,
@@ -98,7 +82,7 @@ export function evaluateJwtOauthBypass(input: JwtOauthBypassInput): H.ProtocolSt
 // ===== 2. CSRF bypass with victim-state readback custody =====
 
 export interface CsrfBypassInput {
-  /** Host-minted canary written by the cross-origin probe and expected in the after-readback. */
+  /** Host-minted canary the cross-origin probe writes, expected in the after-readback. */
   readonly canary: string
   readonly validCsrfControl: H.Arm
   readonly unauthControl: H.Arm
@@ -113,10 +97,7 @@ const CSRF_REJECTS = {
   target_mismatch: ['same_target_controls', 'Controls hit a different target.'],
   readback_mismatch: ['same_resource_get_readbacks', 'Readbacks are not a same-origin GET twin.'],
   session_custody: ['victim_session_on_probe_and_readbacks', 'Victim session binding broken.'],
-  unauth_control_has_session: [
-    'anonymous_unauth_control',
-    'Unauth control presented a credential.',
-  ],
+  unauth_control_has_session: ['anonymous_unauth_control', 'Unauth control presented a credential.'],
   probe_token_not_bypassed: ['missing_or_mismatched_token', 'Probe carried a valid token.'],
   control_token_not_valid: ['valid_token_control', 'Valid control lacks a valid token.'],
   probe_not_cross_origin: ['cross_origin_request_origin', 'Probe is not cross-origin.'],
@@ -140,36 +121,23 @@ export function evaluateCsrfBypass(input: CsrfBypassInput): H.ProtocolStateVerdi
   const canary = H.cleanStr(input?.canary)
   if (canary.length < MIN_CANARY_CHARS) return fail('weak_canary')
   const arms = H.assessArmCustody({
-    validCsrfControl: input.validCsrfControl,
-    unauthControl: input.unauthControl,
-    crossOriginProbe: input.crossOriginProbe,
-    beforeReadback: input.beforeReadback,
-    afterReadback: input.afterReadback,
+    validCsrfControl: input.validCsrfControl, unauthControl: input.unauthControl,
+    crossOriginProbe: input.crossOriginProbe, beforeReadback: input.beforeReadback,
+    afterReadback: input.afterReadback
   })
   if (H.isReject(arms)) return fail(arms)
   const [valid, unauth] = [input.validCsrfControl!, input.unauthControl!]
-  const [probe, before, after] = [
-    input.crossOriginProbe!,
-    input.beforeReadback!,
-    input.afterReadback!,
-  ]
+  const [probe, before, after] = [input.crossOriginProbe!, input.beforeReadback!, input.afterReadback!]
   const t = arms.crossOriginProbe
   if (!H.isMutating(t)) return fail('probe_not_mutating')
-  if (!H.sameTarget(arms.validCsrfControl, t) || !H.sameTarget(arms.unauthControl, t)) {
-    return fail('target_mismatch')
-  }
+  if (!H.sameTarget(arms.validCsrfControl, t) || !H.sameTarget(arms.unauthControl, t)) return fail('target_mismatch')
   const rb = arms.beforeReadback
-  if (!H.isGet(rb) || !H.sameTarget(rb, arms.afterReadback) || rb.origin !== t.origin) {
-    return fail('readback_mismatch')
-  }
+  if (!H.isGet(rb) || !H.sameTarget(rb, arms.afterReadback) || rb.origin !== t.origin) return fail('readback_mismatch')
   const victim = H.principal(probe)
   const readers = [H.principal(before), H.principal(after)]
-  if (!victim || !H.principal(valid) || readers.some(r => r !== victim))
-    return fail('session_custody')
+  if (!victim || !H.principal(valid) || readers.some(r => r !== victim)) return fail('session_custody')
   if (H.principal(unauth) || H.fingerprint(unauth)) return fail('unauth_control_has_session')
-  if (probe.csrfToken !== 'missing' && probe.csrfToken !== 'mismatched') {
-    return fail('probe_token_not_bypassed')
-  }
+  if (probe.csrfToken !== 'missing' && probe.csrfToken !== 'mismatched') return fail('probe_token_not_bypassed')
   if (valid.csrfToken !== 'valid') return fail('control_token_not_valid')
   const probeOrigin = H.normalizeProtocolOrigin(probe.requestOrigin)
   if (!probeOrigin || probeOrigin === t.origin) return fail('probe_not_cross_origin')
@@ -177,9 +145,7 @@ export function evaluateCsrfBypass(input: CsrfBypassInput): H.ProtocolStateVerdi
     return fail('control_not_same_origin')
   }
   if (before.seq >= probe.seq || probe.seq >= after.seq) return fail('ordering')
-  if ([valid, unauth].some(c => c.seq > before.seq && c.seq < after.seq)) {
-    return fail('control_inside_window')
-  }
+  if ([valid, unauth].some(c => c.seq > before.seq && c.seq < after.seq)) return fail('control_inside_window')
   const ev = { probe: probe.exchangeId, before: before.exchangeId, after: after.exchangeId }
   if (H.isAccepted(unauth)) return fail('unauth_route', ev)
   if (!H.isAuthDenied(unauth.status)) return fail('unauth_control_not_denied', ev)
@@ -187,9 +153,7 @@ export function evaluateCsrfBypass(input: CsrfBypassInput): H.ProtocolStateVerdi
   if (!H.isAccepted(probe)) return fail('probe_rejected', ev)
   const probeCanaryPaths = H.leafPathsEqual(probe.requestJson, canary)
   if (probeCanaryPaths.length === 0) return fail('probe_missing_canary', ev)
-  if ([valid, unauth].some(c => H.canonicalJson(c.requestJson).includes(canary))) {
-    return fail('control_carries_canary', ev)
-  }
+  if ([valid, unauth].some(c => H.canonicalJson(c.requestJson).includes(canary))) return fail('control_carries_canary', ev)
   if (!H.isAccepted(before) || !H.isAccepted(after) || !H.isSubstantiveObject(after.responseJson)) {
     return fail('readback_failed', ev)
   }
@@ -210,7 +174,7 @@ export function evaluateCsrfBypass(input: CsrfBypassInput): H.ProtocolStateVerdi
 // ===== 3. Serial-twin race (conservation / uniqueness invariant) =====
 
 export interface SerialTwinRaceInput {
-  /** Maximum number of successful operations the invariant permits per fresh state (e.g. one redemption). */
+  /** Max successful operations the invariant permits per fresh state. */
   readonly allowedLimit: number
   readonly parallelBatch: H.RaceBatch | null | undefined
   readonly serialControlTwin: H.RaceBatch | null | undefined
@@ -232,10 +196,7 @@ const RACE_REJECTS = {
   twins_interleaved: ['disjoint_twin_windows', 'Twin batches interleave in time.'],
   serial_never_succeeded: ['serial_twin_functional', 'Serial twin never succeeded.'],
   serial_refusal_not_semantic: ['semantic_serial_refusals', 'Serial twin was throttled/errored.'],
-  serial_also_exceeds_limit: [
-    'serial_twin_enforces_invariant',
-    'Serial twin also exceeds the limit.',
-  ],
+  serial_also_exceeds_limit: ['serial_twin_enforces_invariant', 'Serial twin also exceeds the limit.'],
   parallel_within_limit: ['parallel_exceeds_limit', 'Parallel batch held the limit.'],
   missing_state_readback: ['conserved_state_readbacks', 'Conserved-state readbacks missing.'],
   twin_baseline_mismatch: ['equal_fresh_state', 'Twins started from unequal state.'],
@@ -257,11 +218,8 @@ export function evaluateSerialTwinRace(input: SerialTwinRaceInput): H.ProtocolSt
   if (pxs.length < MIN_RACE_ARMS || pxs.length <= limit) return fail('batch_too_small')
   if (sxs.length !== pxs.length) return fail('twin_size_mismatch')
   if (!H.sameTarget(pt, st) || !H.isMutating(pt)) return fail('target_mismatch')
-  if (!H.armsDistinct([...pxs, ...sxs]) || H.cleanStr(par.batchId) === H.cleanStr(ser.batchId)) {
-    return fail('arm_reuse')
-  }
-  if (H.cleanStr(par.freshStateId) === H.cleanStr(ser.freshStateId))
-    return fail('serial_not_fresh_state')
+  if (!H.armsDistinct([...pxs, ...sxs]) || H.cleanStr(par.batchId) === H.cleanStr(ser.batchId)) return fail('arm_reuse')
+  if (H.cleanStr(par.freshStateId) === H.cleanStr(ser.freshStateId)) return fail('serial_not_fresh_state')
   if (H.twinSignature(pxs) !== H.twinSignature(sxs)) return fail('twin_request_mismatch')
   const timing = H.timingViolation(pxs, sxs)
   if (timing) return fail(timing)
@@ -288,9 +246,9 @@ export function evaluateSerialTwinRace(input: SerialTwinRaceInput): H.ProtocolSt
   )
 }
 
-// ===== Protocol-decoded readback views (shared by mass-assign and step-up custody) =====
+// ===== Protocol-decoded readback views (mass-assign + step-up) =====
 
-/** Readback arm with the optional wire headers / raw body the pure host codec needs (tRPC, GraphQL, Flight). */
+/** Readback arm + wire headers / raw body for the host codec (tRPC, GraphQL, Flight). */
 export interface ProtocolReadArm extends H.ProtocolExchange {
   readonly requestHeaders?: Readonly<Record<string, string>>
   readonly responseHeaders?: Readonly<Record<string, string>>
@@ -298,17 +256,10 @@ export interface ProtocolReadArm extends H.ProtocolExchange {
 }
 type ReadArm = ProtocolReadArm | null | undefined
 
-/** Same-operation identity + decoded data payload (`undefined` when the read did not decode to data). */
-interface ReadView {
-  readonly key: string
-  readonly payload: unknown
-}
+/** Same-operation identity + decoded data payload. */
+interface ReadView { readonly key: string; readonly payload: unknown }
 
-/**
- * Read operation view. REST keeps the GET target identity (query dropped) and reads the JSON body or Flight
- * data row. tRPC / GraphQL must decode as a non-batch `query` with codec `dataPayload`;
- * every other shape is not a readback.
- */
+/** Read view: REST GET (query dropped; JSON or Flight row) or non-batch tRPC / GraphQL `query` `dataPayload`. */
 function readView(ex: ProtocolReadArm, t: H.Target): ReadView | null {
   const d = decodeArm(ex)
   if (!d.isReadOperation || d.isBatch) return null
@@ -320,8 +271,7 @@ function readView(ex: ProtocolReadArm, t: H.Target): ReadView | null {
   }
   if (d.transport !== 'graphql' && d.transport !== 'trpc') return null
   const res = decodeProtocolResponse(d, {
-    status: ex.status ?? 0,
-    headers: ex.responseHeaders ?? {},
+    status: ex.status ?? 0, headers: ex.responseHeaders ?? {},
     ...(ex.responseBody !== undefined ? { body: ex.responseBody } : {}),
     ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}),
   })
@@ -329,12 +279,8 @@ function readView(ex: ProtocolReadArm, t: H.Target): ReadView | null {
   return { key, payload: res.outcome === 'ok' ? res.dataPayload : undefined }
 }
 
-/** Views for a same-operation, same-origin readback group (`null` if any arm is not that read). */
-function readGroup(
-  arms: readonly ProtocolReadArm[],
-  targets: readonly H.Target[],
-  origin: string,
-): ReadView[] | null {
+/** Same-operation, same-origin readback group views (`null` otherwise). */
+function readGroup(arms: readonly ProtocolReadArm[], targets: readonly H.Target[], origin: string): ReadView[] | null {
   const views = arms.map((a, i) => (targets[i]!.origin === origin ? readView(a, targets[i]!) : null))
   if (views.some(v => !v || v.key !== views[0]!.key)) return null
   return views as ReadView[]
@@ -344,7 +290,7 @@ function readGroup(
 
 export interface AuthorityTwinMassAssignInput extends MassPremiseFields {
   readonly vulnClass: 'mass_assignment' | 'prototype_pollution'
-  /** Restricted field path in the probe write body (PP: has a prototype segment). */
+  /** Restricted probe-body field path (PP: prototype segment). */
   readonly restrictedWritePath: H.JsonPath
   /** Own-property path of the restricted value in the readbacks. */
   readonly restrictedReadPath: H.JsonPath
@@ -355,7 +301,7 @@ export interface AuthorityTwinMassAssignInput extends MassPremiseFields {
   readonly benignReadPath?: H.JsonPath
   readonly beforeReadback: ReadArm
   readonly benignControlWrite: H.Arm
-  /** Readback between the benign and restricted writes (server-default guard). */
+  /** Readback between benign and restricted writes (server-default guard). */
   readonly cleanTwinReadback: ReadArm
   readonly probeWrite: H.Arm
   readonly afterReadback: ReadArm
@@ -372,15 +318,9 @@ const MASS_REJECTS = {
   write_session_custody: ['same_principal_writes', 'Writes not by one authenticated actor.'],
   readback_session_custody: ['same_principal_readbacks', 'Readbacks use mixed sessions.'],
   ordering: ['before_benign_twin_probe_after', 'Arms are not in custody-chain order.'],
-  probe_missing_restricted_field: [
-    'restricted_field_in_probe',
-    'Probe lacks the restricted value.',
-  ],
+  probe_missing_restricted_field: ['restricted_field_in_probe', 'Probe lacks the restricted value.'],
   benign_missing_field: ['benign_field_in_control', 'Benign control lacks the benign field.'],
-  benign_carries_restricted: [
-    'benign_only_control_write',
-    'Benign control sets the restricted field.',
-  ],
+  benign_carries_restricted: ['benign_only_control_write', 'Benign control sets the restricted field.'],
   benign_control_failed: ['benign_control_accepted', 'Benign write failed.'],
   probe_rejected: ['probe_write_accepted', 'Restricted write rejected.'],
   readback_failed: ['substantive_readbacks', 'Readbacks not substantive.'],
@@ -392,12 +332,7 @@ const MASS_REJECTS = {
 } as const
 type MassCode = keyof typeof MASS_REJECTS
 
-interface MassPaths {
-  readonly wp: H.JsonPath
-  readonly rp: H.JsonPath
-  readonly bp: H.JsonPath
-  readonly brp: H.JsonPath
-}
+interface MassPaths { readonly wp: H.JsonPath; readonly rp: H.JsonPath; readonly bp: H.JsonPath; readonly brp: H.JsonPath }
 
 const pathKey = (p: H.JsonPath): string => p.join('\u0001')
 const hasProto = (p: H.JsonPath): boolean => p.some(H.isPrototypeSegment)
@@ -412,8 +347,7 @@ function massPaths(input: AuthorityTwinMassAssignInput): MassCode | MassPaths {
   const { restrictedWritePath, restrictedReadPath, benignFieldPath, attackerValue: v } = input
   const [wp, rp, bp] = [restrictedWritePath, restrictedReadPath, benignFieldPath].map(H.cleanPath)
   const brp = H.cleanPath(input.benignReadPath ?? benignFieldPath)
-  if (!wp || !rp || !bp || !brp || !H.isScalar(v) || !H.isScalar(input.benignValue))
-    return 'malformed_paths'
+  if (!wp || !rp || !bp || !brp || !H.isScalar(v) || !H.isScalar(input.benignValue)) return 'malformed_paths'
   if (hasProto(rp) || hasProto(bp) || hasProto(brp)) return 'malformed_paths'
   const bk = pathKey(bp)
   if (v === input.benignValue || bk === pathKey(wp) || bk === pathKey(rp) || pathKey(brp) === pathKey(rp))
@@ -430,19 +364,14 @@ const holdsValue = (input: AuthorityTwinMassAssignInput, json: unknown, rp: H.Js
     ? H.leafPathsEqual(json, input.attackerValue).length > 0
     : readEquals(json, rp, input.attackerValue)
 
-export function evaluateAuthorityTwinMassAssign(
-  input: AuthorityTwinMassAssignInput,
-): H.ProtocolStateVerdict {
+export function evaluateAuthorityTwinMassAssign(input: AuthorityTwinMassAssignInput): H.ProtocolStateVerdict {
   const fail = H.makeFail('authority_twin_mass_assign', MASS_REJECTS)
   const paths = massPaths(input)
   if (typeof paths === 'string') return fail(paths)
   const { wp, rp, bp, brp } = paths
   const arms = H.assessArmCustody({
-    beforeReadback: input.beforeReadback,
-    benignControlWrite: input.benignControlWrite,
-    cleanTwinReadback: input.cleanTwinReadback,
-    probeWrite: input.probeWrite,
-    afterReadback: input.afterReadback,
+    beforeReadback: input.beforeReadback, benignControlWrite: input.benignControlWrite,
+    cleanTwinReadback: input.cleanTwinReadback, probeWrite: input.probeWrite, afterReadback: input.afterReadback
   })
   if (H.isReject(arms)) return fail(arms)
   const [before, benign] = [input.beforeReadback!, input.benignControlWrite!]
@@ -473,9 +402,7 @@ export function evaluateAuthorityTwinMassAssign(
   if (!H.isAccepted(benign)) return fail('benign_control_failed', ev)
   if (!H.isAccepted(probe)) return fail('probe_rejected', ev)
   const readOk = (r: H.ProtocolExchange, data: unknown) => H.isAccepted(r) && H.isSubstantiveObject(data)
-  if (!readOk(before, beforeData) || !readOk(twin, twinData) || !readOk(after, afterData)) {
-    return fail('readback_failed', ev)
-  }
+  if (!readOk(before, beforeData) || !readOk(twin, twinData) || !readOk(after, afterData)) return fail('readback_failed', ev)
   if (holdsValue(input, beforeData, rp)) return fail('value_preexisting', ev)
   if (!readEquals(twinData, brp, input.benignValue)) return fail('benign_not_persisted', ev)
   if (holdsValue(input, twinData, rp)) return fail('server_defaulted', ev)
@@ -494,24 +421,22 @@ export function evaluateAuthorityTwinMassAssign(
 
 // ===== 5. Step-up / re-auth factor bypass (5-arm) =====
 
-/** Host-recorded step-up factor presented on a factor-checked call (never parsed from the body here). */
+/** Host-recorded step-up factor on a factor-checked call. */
 export type StepUpFactorState = 'valid' | 'invalid' | 'omitted'
-export interface StepUpArm extends ProtocolReadArm {
-  readonly stepUpFactor?: StepUpFactorState | null
-}
+export interface StepUpArm extends ProtocolReadArm { readonly stepUpFactor?: StepUpFactorState | null }
 type StepArm = StepUpArm | null | undefined
 
 export interface StepUpFactorBypassInput {
-  /** `factor_removal`: readback leaf flips `true -> false`; `resource_deletion`: account/resource disappears. */
-  readonly effect: 'factor_removal' | 'resource_deletion'
-  /** Own-property path of the factor-active flag (removal) or the resource object (deletion) in the readback. */
+  /** Durable effect at `statePath` (`stepUpPersisted`). */
+  readonly effect: 'factor_removal' | 'resource_deletion' | 'secret_rotation' | 'identity_rebind'
+  /** Own-property readback path of the effect leaf. */
   readonly statePath: H.JsonPath
   readonly beforeStateReadback: StepArm
   readonly wrongFactorControl: StepArm
   readonly unauthControl: StepArm
   readonly factorlessProbe: StepArm
   readonly afterStateReadback: StepArm
-  /** Host-complete transcript: an accepted-or-unknown mutation in the readback window vetoes. */
+  /** Host-complete transcript: any mutation in the readback window vetoes. */
   readonly transcript: readonly StepArm[]
 }
 
@@ -534,25 +459,46 @@ const STEP_REJECTS = {
   wrong_factor_not_denied: ['wrong_factor_denied', 'Wrong-factor control not an explicit denial.'],
   probe_rejected: ['factorless_probe_accepted', 'Factor-less probe rejected.'],
   state_not_persisted: ['persisted_factor_removal_or_deletion', 'After readback shows no durable effect.'],
+  rotation_not_fresh: ['fresh_probe_minted_rotation', 'Rotated value not freshly minted by the probe.'],
 } as const
+const STEP_EFFECTS: ReadonlySet<unknown> = new Set(['factor_removal', 'resource_deletion', 'secret_rotation', 'identity_rebind'])
 
 const DENIAL_KINDS: ReadonlySet<string> = new Set(['unauthenticated', 'forbidden', 'refused'])
-/** Enforcement signal: 401/403/4xx refusal or 2xx structured failure (never 404, 5xx, throttle). */
+/** Enforcement: 401/403/4xx refusal or 2xx structured failure (never 404, 5xx, throttle). */
 const isExplicitDenial = (ex: H.ProtocolExchange): boolean => {
   const kind = foldStatus(ex.status).kind
   return !H.isAccepted(ex) && (DENIAL_KINDS.has(kind) || kind === 'ok')
 }
 
-/** Durable effect: factor flag `true -> false`, or the resource gone (404/410, same-credential 401, or `null`). */
+const filled = (v: unknown): v is string | number => (typeof v === 'string' && v.trim() !== '') || Number.isFinite(v)
+/** Leaf of `root` or raw-body substring. */
+const carries = (v: string | number, root: unknown, raw?: string): boolean =>
+  H.leafPathsEqual(root, v).length > 0 || (typeof v === 'string' && !!raw?.includes(v))
+
+/**
+ * Effect: flag `true -> false`; gone (404/410, same-cred 401, `null`); rotation: new leaf the probe returned, unseen
+ * pre-probe and not client-sent; rebind: new leaf the probe sent, absent before.
+ */
 function stepUpPersisted(
   input: StepUpFactorBypassInput,
   sp: H.JsonPath,
   arms: readonly [StepUpArm, StepUpArm, StepUpArm],
   data: readonly [unknown, unknown],
-): 'before_not_active' | 'state_not_persisted' | null {
+  prior: readonly StepUpArm[],
+) {
   const [before, probe, after] = arms
   const b = H.readPath(data[0], sp), a = H.readPath(data[1], sp)
   if (!H.isAccepted(before)) return 'before_not_active'
+  const rot = input.effect === 'secret_rotation'
+  if (rot || input.effect === 'identity_rebind') {
+    if (!b.found || (rot && !filled(b.value))) return 'before_not_active'
+    const v = a.value
+    if (!H.isAccepted(after) || !a.found || !filled(v) || v === b.value) return 'state_not_persisted'
+    const sent = carries(v, probe.requestJson) || (typeof v === 'string' && probe.pathAndQuery.includes(encodeURIComponent(v)))
+    if (!rot) return typeof v === 'string' && sent && !carries(v, data[0], before.responseBody) ? null : 'state_not_persisted'
+    const seen = prior.some(x => carries(v, x.responseJson, x.responseBody))
+    return sent || seen || !carries(v, probe.responseJson, probe.responseBody) ? 'rotation_not_fresh' : null
+  }
   if (input.effect === 'factor_removal') {
     if (!b.found || b.value !== true) return 'before_not_active'
     return H.isAccepted(after) && a.found && a.value === false ? null : 'state_not_persisted'
@@ -567,26 +513,20 @@ function stepUpPersisted(
 
 export function evaluateStepUpFactorBypass(input: StepUpFactorBypassInput): H.ProtocolStateVerdict {
   const fail = H.makeFail('step_up_bypass', STEP_REJECTS)
-  if (input?.effect !== 'factor_removal' && input?.effect !== 'resource_deletion') return fail('unknown_effect')
+  if (!STEP_EFFECTS.has(input?.effect)) return fail('unknown_effect')
   const sp = H.cleanPath(input.statePath)
   if (!sp || sp.some(H.isPrototypeSegment)) return fail('malformed_paths')
   const arms = H.assessArmCustody({
-    beforeStateReadback: input.beforeStateReadback,
-    wrongFactorControl: input.wrongFactorControl,
-    unauthControl: input.unauthControl,
-    factorlessProbe: input.factorlessProbe,
-    afterStateReadback: input.afterStateReadback,
+    beforeStateReadback: input.beforeStateReadback, wrongFactorControl: input.wrongFactorControl,
+    unauthControl: input.unauthControl, factorlessProbe: input.factorlessProbe,
+    afterStateReadback: input.afterStateReadback
   })
   if (H.isReject(arms)) return fail(arms)
-  const [before, wrong, unauth] = [
-    input.beforeStateReadback!,
-    input.wrongFactorControl!,
-    input.unauthControl!,
-  ]
+  const [before, wrong, unauth] = [input.beforeStateReadback!, input.wrongFactorControl!, input.unauthControl!]
   const [probe, after] = [input.factorlessProbe!, input.afterStateReadback!]
   const t = arms.factorlessProbe
   if (!H.isMutating(t)) return fail('probe_not_mutating')
-  // R3-05: controls bind the probe's decoded operation (a shared `/graphql` route is not one operation).
+  // R3-05: controls bind the probe's decoded operation (not just a shared route).
   const op = (x: StepUpArm) => (decodeArm(x).isBatch ? '' : decodeArm(x).operationKey)
   if (!H.sameTarget(arms.wrongFactorControl, t) || !H.sameTarget(arms.unauthControl, t)
     || !op(probe) || op(wrong) !== op(probe) || op(unauth) !== op(probe)) {
@@ -616,7 +556,8 @@ export function evaluateStepUpFactorBypass(input: StepUpFactorBypassInput): H.Pr
   if (H.isAccepted(wrong)) return fail('wrong_factor_accepted', ev)
   if (!isExplicitDenial(wrong)) return fail('wrong_factor_not_denied', ev)
   if (!H.isAccepted(probe)) return fail('probe_rejected', ev)
-  const state = stepUpPersisted(input, sp, [before, probe, after], [views[0]!.payload, views[1]!.payload])
+  const prior = [before, wrong, unauth, ...input.transcript.filter((x): x is StepUpArm => !!x && x.seq < probe.seq)]
+  const state = stepUpPersisted(input, sp, [before, probe, after], [views[0]!.payload, views[1]!.payload], prior)
   if (state) return fail(state, ev)
   return H.confirmVerdict(
     'step_up_bypass',
@@ -625,7 +566,7 @@ export function evaluateStepUpFactorBypass(input: StepUpFactorBypassInput): H.Pr
   )
 }
 
-// ===== Single dispatch entry point (kernel root for terminal-oracle wiring) =====
+// ===== Single dispatch entry point (terminal-oracle kernel root) =====
 
 export type ProtocolStateOracleRequest =
   | { readonly oracle: 'jwt_oauth_bypass'; readonly input: JwtOauthBypassInput }
@@ -634,13 +575,9 @@ export type ProtocolStateOracleRequest =
   | { readonly oracle: 'authority_twin_mass_assign'; readonly input: AuthorityTwinMassAssignInput }
   | { readonly oracle: 'step_up_bypass'; readonly input: StepUpFactorBypassInput }
 
-const UNKNOWN_ORACLE = {
-  unknown_oracle: ['declared_protocol_state_oracle', 'Unknown sub-oracle.'],
-} as const
+const UNKNOWN_ORACLE = { unknown_oracle: ['declared_protocol_state_oracle', 'Unknown sub-oracle.'] } as const
 
-export function evaluateProtocolStateOracle(
-  req: ProtocolStateOracleRequest,
-): H.ProtocolStateVerdict {
+export function evaluateProtocolStateOracle(req: ProtocolStateOracleRequest): H.ProtocolStateVerdict {
   switch (req?.oracle) {
     case 'jwt_oauth_bypass':
       return evaluateJwtOauthBypass(req.input)
