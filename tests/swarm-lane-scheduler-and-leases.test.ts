@@ -12,7 +12,6 @@ import { maxWorkerConcurrency } from '../src/domain.ts'
 import { LLM_CONCURRENCY_GOVERNOR_BOUNDS } from '../src/server/core/budgets/run-safety-budgets-llm.ts'
 import {
   CODE_AUDITOR_POOL_BOUNDS,
-  resolveAuditorPoolConcurrency,
   SWARM_AUTORIZE_COALESCE,
   SWARM_BURN_RATE_PACER,
   SWARM_LANE_SHARES,
@@ -20,6 +19,11 @@ import {
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { resolveCodeAuditorUsdCeiling } from '../src/server/core/budgets/run-safety-budgets-llm.ts'
 import { createSeamTrace } from '../src/server/core/ports/run-graph.ts'
+import {
+  CODE_AUDITOR_SCHEDULER_BOUNDS,
+  missionUsdCap,
+  missionWorkerCap,
+} from '../src/server/engine/code-auditor-scheduler.ts'
 import {
   AUTORIZE_UNIT_COALESCE_GROUPS,
   autorizeResourcePrefix,
@@ -253,34 +257,17 @@ describe('burn-rate pool pacer', () => {
 })
 
 describe('C29/C30 central budgets', () => {
-  it('code auditor pool: governor share in [min, max] with queue hysteresis', () => {
+  it('code auditor pool: the CAM scheduler reads the registered bounds (one registry)', () => {
     const b = CODE_AUDITOR_POOL_BOUNDS
+    const s = CODE_AUDITOR_SCHEDULER_BOUNDS
     assert.deepEqual(
-      resolveAuditorPoolConcurrency({ governorLimit: 40, queuedMissions: 50, activeSlots: 4 }),
-      {
-        slots: 5,
-        cap: 8,
-        reason: 'grow',
-      },
+      [s.minWorkers, s.maxWorkers, s.missionGovernorShare, s.missionMaxTurns, s.coverageRatio],
+      [b.minSlots, b.maxSlots, b.governorShare, b.missionMaxTurns, b.missionMinReadFraction],
     )
-    assert.equal(
-      resolveAuditorPoolConcurrency({ governorLimit: 40, queuedMissions: 50, activeSlots: 8 })
-        .reason,
-      'capped',
-    )
-    assert.equal(
-      resolveAuditorPoolConcurrency({ governorLimit: 4, queuedMissions: 99 }).cap,
-      b.minSlots,
-    )
-    assert.equal(
-      resolveAuditorPoolConcurrency({ governorLimit: 40, queuedMissions: 1, activeSlots: 4 }).slots,
-      3,
-    )
-    assert.equal(
-      resolveAuditorPoolConcurrency({ governorLimit: 40, queuedMissions: 6, activeSlots: 4 })
-        .reason,
-      'hold',
-    )
+    assert.equal(missionWorkerCap(undefined), b.minSlots)
+    assert.equal(missionWorkerCap(1_000), b.maxSlots)
+    assert.equal(missionUsdCap(8), resolveCodeAuditorUsdCeiling(8).ceilingUsd)
+    assert.equal(missionUsdCap(Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY)
   })
 
   it('code auditor Flash USD ceiling scales with the run budget; unbudgeted is unbounded', () => {

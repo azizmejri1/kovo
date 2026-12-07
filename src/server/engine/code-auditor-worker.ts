@@ -159,6 +159,8 @@ export interface CodeAuditorHost {
   isRunStop(err: unknown): boolean
   /** Run wind-down notice once the run's budget share crosses the threshold (the CAM stops leasing missions). */
   windDownNotice?(): string | null
+  /** Blueprint units queued for a hunter slot (the CAM stays open for their verdicts' Tier-D sweeps). */
+  blueprintsQueued?(): number
   onEvent(kind: string, detail: Readonly<Record<string, unknown>>): void
 }
 
@@ -631,6 +633,7 @@ async function runCam(opts: RunCodeAuditorOptions): Promise<CodeAuditorSummary> 
     signal: host.signal,
     runtime: codeAuditorRuntimeOf(host.knowledge),
     shouldStop,
+    blueprintsQueued: () => host.blueprintsQueued?.() ?? 0,
     runMission: (run, mission, attempt) =>
       runCodeAuditorMission(opts, run, mission, attempt, tally),
     onEvent: (kind, detail) => host.onEvent(kind, { workerId, ...detail }),

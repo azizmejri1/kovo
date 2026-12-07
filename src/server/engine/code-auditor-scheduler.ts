@@ -11,18 +11,21 @@
  *   - wall clock: no lease after `deadlineAt`.
  * A mission passes the Coverage Gate when `checkedTargets / assignedTargets >= 0.75` or it spent `missionMaxTurns`
  * turns; otherwise it is re-queued once. `stop()` is a clean wind-down: no new leases, active missions finish their
- * trace. Missions left unaudited by a USD / wall-clock cutoff are reported for the `auditor_missions_incomplete`
- * coverage gap (`auditorMissionsIncompleteEvent`).
+ * trace. `holdOpen` keeps an idle (empty queue, nothing active) scheduler from resolving while late Tier-D
+ * enqueues can still arrive; it re-checks on every `poke()` and each `pollMs`. Missions left unaudited by a USD /
+ * wall-clock cutoff are reported for the `auditor_missions_incomplete` coverage gap (`auditorMissionsIncompleteEvent`).
  */
+import { resolveCodeAuditorUsdCeiling } from '../core/budgets/run-safety-budgets-llm.ts'
+import { CODE_AUDITOR_POOL_BOUNDS as POOL } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeAuditorMission, CodeAuditorMissionTier } from './code-auditor-missions.ts'
 
+/** Pool / turn / coverage bounds come from the registered `CODE_AUDITOR_POOL_BOUNDS` (one registry, no copies). */
 export const CODE_AUDITOR_SCHEDULER_BOUNDS = Object.freeze({
-  minWorkers: 2,
-  maxWorkers: 8, // kovo-cap: physical:CAM_MISSION_POOL_CONCURRENCY
-  missionGovernorShare: 0.3,
-  missionUsdShare: 0.4,
-  missionMaxTurns: 24, // kovo-cap: physical:CAM_MISSION_TURN_BUDGET
-  coverageRatio: 0.75,
+  minWorkers: POOL.minSlots,
+  maxWorkers: POOL.maxSlots,
+  missionGovernorShare: POOL.governorShare,
+  missionMaxTurns: POOL.missionMaxTurns,
+  coverageRatio: POOL.missionMinReadFraction,
   attemptsPerMission: 2, // kovo-cap: physical:CAM_MISSION_COVERAGE_RETRY
   pollMs: 250,
 })
@@ -59,6 +62,8 @@ export interface MissionSchedulerOptions {
   /** Live hunter pool cap (sizes the blueprint-queue watermarks). */
   readonly poolCap: number
   readonly blueprintQueueDepth: () => number
+  /** While true (and not stopped), an idle scheduler stays open for late `enqueue`s instead of resolving. */
+  readonly holdOpen?: () => boolean
   readonly deadlineAt?: number
   readonly now?: () => number
   readonly onEvent?: (event: MissionSchedulerEvent) => void
@@ -83,8 +88,9 @@ export const blueprintWatermarks = (poolCap: number): { high: number; low: numbe
   return { high: Math.max(16, 2 * cap), low: Math.max(8, cap) }
 }
 
+/** Mission USD cap: the registered Code Auditor share of the run budget (`Infinity` when unbudgeted). */
 export const missionUsdCap = (runBudgetUsd: number): number =>
-  Math.max(0, runBudgetUsd) * CODE_AUDITOR_SCHEDULER_BOUNDS.missionUsdShare
+  resolveCodeAuditorUsdCeiling(runBudgetUsd).ceilingUsd
 
 /** Mission workers the governor share allows (never more than 30% of the live limit; 2..8 when absent). */
 export function missionWorkerCap(governorLimit: number | undefined): number {
@@ -201,7 +207,13 @@ export class ElasticMissionScheduler {
       }, CODE_AUDITOR_SCHEDULER_BOUNDS.pollMs)
       this.timer.unref?.()
     }
-    if (this.active.size === 0 && (this.queue.length === 0 || this.stopReason)) this.finish()
+    if (this.active.size > 0 || (this.queue.length > 0 && !this.stopReason)) return
+    if (this.stopReason || !this.opts.holdOpen?.()) return this.finish()
+    // Held open: re-check on a ref'd poll (the hold always ends: stop, or the awaited verdicts settle).
+    this.timer ??= setTimeout(() => {
+      this.timer = undefined
+      this.pump()
+    }, CODE_AUDITOR_SCHEDULER_BOUNDS.pollMs)
   }
 
   private launch(q: Queued): void {

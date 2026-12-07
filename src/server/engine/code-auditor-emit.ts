@@ -107,6 +107,7 @@ export const EMIT_BLUEPRINT_TOOL = {
 /** Run-scoped admission ports shared by every mission worker (`code-auditor-cam.ts` builds them once per run). */
 export interface BlueprintAdmission {
   readonly repoDir: string
+  /** The board's run-scoped ledger (`SwarmBlackboard.blueprintGate`): one Gate-A memory per run. */
   readonly ledger: BlueprintGateLedger
   /** Repo-relative files read by any mission worker this run (Gate A read anchor). */
   readonly readFiles: ReadonlySet<string>
@@ -121,7 +122,6 @@ export interface AdmittedBlueprint {
   readonly sinkFile: string
   readonly sinkLine?: number
   readonly helperSymbol?: string
-  readonly rootCauseKey: string
 }
 
 /** The emitting mission worker (tier picks Gate B; `emitted` counts accepted blueprints). */
@@ -372,13 +372,19 @@ export async function serveEmitBlueprint(
       `the run's Exploit Blueprint ceiling (${outcome.limit}) is reached; stop emitting and call complete()`,
     )
   }
+  // The hunter's verdict on this unit (swarm coordinator -> `ledger.noteOutcome`) settles the root-cause slot.
+  admission.ledger.bindUnit(outcome.unit.claimKey, rootCauseKey, {
+    sinkFile: gateA.blueprint.sinkFile,
+    vulnClass,
+    ...(guardFile ? { guardFile } : {}),
+    ...(evidenceKind ? { evidenceKind } : {}),
+  })
   const helperSymbol = text(action.helperSymbol)
   admission.admitted.set(`${method} ${endpoint}`, {
     vulnClass,
     sinkFile: gateA.blueprint.sinkFile,
     ...(sinkLine !== undefined ? { sinkLine } : {}),
     ...(helperSymbol ? { helperSymbol } : {}),
-    rootCauseKey,
   })
   scope.emitted += 1
   host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {

@@ -15,6 +15,8 @@
  * Gate A never decides a finding; it only bounds which leads the live hunters spend permits on.
  */
 import { isAbsolute, relative, resolve } from 'node:path'
+import { CODE_AUDITOR_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
+import type { BlueprintVerificationOutcome } from './swarm-wind-down.ts'
 
 /** Structural Exploit Blueprint candidate (`SwarmExploitBlueprint` plus the auditor's evidence citations). */
 export interface BlueprintCandidate {
@@ -79,9 +81,9 @@ export interface BlueprintGateAState {
   readonly ledger: BlueprintGateLedger
 }
 
-/** Physical per-root-cause slot bound (noise immunity: one root cause cannot flood the hunter queue). */
+/** Per-root-cause slot bound (noise immunity: one root cause cannot flood the hunter queue); registered budget. */
 const BLUEPRINT_GATE_BOUNDS = Object.freeze({
-  maxUnconfirmedPerRootCause: 3, // kovo-cap: physical:BLUEPRINT_ROOT_CAUSE_SATURATION
+  maxUnconfirmedPerRootCause: CODE_AUDITOR_POOL_BOUNDS.maxBlueprintsPerRootCause,
 })
 
 /** Normalize a repo-relative sink path; `undefined` when it escapes `repoDir`. */
@@ -98,10 +100,18 @@ function normalizeSinkPath(repoDir: string, raw: string): string | undefined {
 const blueprintRootCauseKey = (sinkFile: string, vulnClass: string): string =>
   `${sinkFile}|${vulnClass.trim().toLowerCase()}`
 
-/** Run-scoped saturation + refutation memory shared by every mission worker. */
+/**
+ * Run-scoped saturation + refutation memory: lives on the run's `SwarmBlackboard` (`blueprintGate`), shared by every
+ * mission worker (admission) and the swarm coordinator (each blueprint hunter's verdict via `noteOutcome`).
+ */
 export class BlueprintGateLedger {
   private readonly unconfirmed = new Map<string, number>()
   private readonly refuted = new Map<string, RefutedBlueprintPattern[]>()
+  /** Enqueued `bp/*` claim key -> its admitted root cause + pattern, until a hunter verdict settles it. */
+  private readonly units = new Map<
+    string,
+    { readonly rootCauseKey: string; readonly pattern: RefutedBlueprintPattern }
+  >()
 
   constructor(refuted: readonly RefutedBlueprintPattern[] = []) {
     for (const p of refuted) this.noteRefuted(p)
@@ -127,6 +137,20 @@ export class BlueprintGateLedger {
     const list = this.refuted.get(key) ?? []
     list.push(pattern)
     this.refuted.set(key, list)
+  }
+
+  /** Bind an enqueued blueprint unit to the root cause Gate A admitted it under (settled by `noteOutcome`). */
+  bindUnit(claimKey: string, rootCauseKey: string, pattern: RefutedBlueprintPattern): void {
+    this.units.set(claimKey, { rootCauseKey, pattern })
+  }
+
+  /** A blueprint hunter settled: a confirmation or a live refutation releases the slot; a refutation damps it. */
+  noteOutcome(claimKey: string, outcome: BlueprintVerificationOutcome): void {
+    const unit = this.units.get(claimKey)
+    if (!unit || outcome === 'inconclusive') return
+    this.units.delete(claimKey)
+    this.noteResolved(unit.rootCauseKey)
+    if (outcome === 'refuted') this.noteRefuted({ ...unit.pattern, reason: 'live_refuted' })
   }
 
   refutedPatterns(): RefutedBlueprintPattern[] {

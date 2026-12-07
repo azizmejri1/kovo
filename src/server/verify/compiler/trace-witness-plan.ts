@@ -5,7 +5,6 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
-import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
@@ -64,7 +63,10 @@ import { sameTenant, selectPrivilegedPersona, tenantOf } from './trace-witness-p
 import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
+  allowsSetupFree,
+  anonKeepsMutation,
   factorySeedFallbackApplies,
+  isSetupFreeAdminMutation,
   rbacSetupFreeTargetIds,
   withResolvedReplayMode,
 } from './trace-witness-plan-mode.ts'
@@ -451,36 +453,6 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
   }
   hops.sort((a, b) => a.fact.seq - b.fact.seq)
   return { allow, tenantHeadersByTenant, cited: new Set(cited), steps, terminal, hops }
-}
-
-const allowsSetupFree = (oracle: string | undefined): boolean =>
-  oracle === undefined || oracle === 'intra_tenant_rbac_bfla'
-
-function anonKeepsMutation(input: ReplayTraceInput, terminal: TraceStep, victim: string): boolean {
-  if (terminal.tpl.decoded.transport === 'rest') return false
-  const rbac = input.oracle
-    ? input.oracle === 'intra_tenant_rbac_bfla'
-    : sameTenant(input, victim, terminal.persona)
-  return !rbac
-}
-
-function isSetupFreeAdminMutation(
-  input: ReplayTraceInput,
-  terminal: TraceStep,
-  privilegedPersona: string,
-): boolean {
-  if (input.oracle !== 'intra_tenant_rbac_bfla' || terminal.tpl.decoded.isReadOperation)
-    return false
-  if (!sameTenant(input, privilegedPersona, terminal.persona)) return false
-  const { status, responseHeaders: headers, rawResponseBody: body } = terminal.fact
-  if (status === null || status < 200 || status >= 300) return false
-  return (
-    decodeProtocolResponse(terminal.tpl.decoded, {
-      status,
-      headers,
-      ...(body !== null ? { body } : {}),
-    }).outcome === 'ok'
-  )
 }
 
 /**

@@ -97,11 +97,6 @@ export interface SwarmCoordinatorOptions {
   /** Run wall-clock / USD consumption: past `SWARM_WIND_DOWN_BUDGET_FRACTION` the swarm winds down (flush + verify). */
   readonly runProgress?: () => SwarmRunProgress
   readonly onEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
-  /**
-   * C30 variant-sweep hook: fires synchronously once per newly recorded kernel-confirmed finding on the swarm board
-   * (pre-confirmed findings included), beside the built-in Sibling-Sweep fan-out. Listener errors are isolated.
-   */
-  readonly onConfirmedFinding?: (finding: SwarmConfirmedFinding) => void
 }
 
 export interface SwarmRunResult {

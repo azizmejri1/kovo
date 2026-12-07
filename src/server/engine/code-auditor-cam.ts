@@ -4,9 +4,11 @@
  * `planCodeAuditorMissions` splits the run's static surface (route IR guard origins, sink hypotheses, authorization
  * entries + advisory policy leads) into bounded Tier A/B/C missions; an `ElasticMissionScheduler` leases them to
  * ephemeral mission workers (`runCodeAuditorMission`, `code-auditor-worker.ts`) under the governor share, the
- * mission USD share, blueprint-queue backpressure and the wall clock. Every worker shares one admission ledger
- * (`code-auditor-emit.ts`: Gate A + Gate B). A kernel-confirmed finding that a CAM blueprint led to mints a Tier-D
- * variant sweep over the vulnerable helper's / flawed guard's other call sites (`mintVariantSweepMission`).
+ * mission USD share, blueprint-queue backpressure and the wall clock. Every worker shares the board's admission ledger
+ * (`SwarmBlackboard.blueprintGate`; `code-auditor-emit.ts`: Gate A + Gate B, the single blueprint admission path). A
+ * kernel-confirmed finding mints a Tier-D variant sweep over the vulnerable helper's / flawed guard's other call sites
+ * (`mintVariantSweepMission`); the run stays open while its blueprints await a hunter verdict so late confirmations
+ * still mint their sweeps (`blueprintsQueued` + claimed-but-unreleased `bp/*` units).
  *
  * Run ports (raw reasoning driver, skeptic LLM, on-demand page fetch, code graph, USD / wall-clock budgets) ride a
  * run-scoped `WeakMap` keyed by the run's `AppKnowledgeIndex` (`attachCodeAuditorRuntime`); one CAM run per
@@ -39,12 +41,8 @@ import { CODE_AUDITOR_SKEPTIC_BOUNDS, type SkepticLlmPort } from './code-auditor
 import { mintVariantSweepMission, type VariantSeed } from './code-auditor-variant-mission.ts'
 import type { CodeAuditorTurnDriver } from './code-auditor-worker.ts'
 import type { OnDemandFetchText } from './next-action-on-demand.ts'
-import {
-  SWARM_BLUEPRINT_UNIT_PREFIX,
-  type SwarmBlackboard,
-  type SwarmExploitBlueprint,
-} from './swarm-blackboard.ts'
-import { BlueprintGateLedger, type GuardContract } from './swarm-blueprint-gate.ts'
+import { SWARM_BLUEPRINT_UNIT_PREFIX, type SwarmBlackboard } from './swarm-blackboard.ts'
+import type { GuardContract } from './swarm-blueprint-gate.ts'
 
 /** Run ports the engine attaches for the CAM (every field optional: tests run the same path without them). */
 export interface CodeAuditorRuntime {
@@ -196,6 +194,8 @@ export interface CamSchedulerInput {
     attempt: number,
   ) => Promise<MissionRunOutcome>
   readonly onEvent: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+  /** Blueprint units the swarm queued but no hunter has taken yet (hold-open for their Tier-D sweeps). */
+  readonly blueprintsQueued: () => number
 }
 
 /** Tier-D seeds of a live confirmation: the admitted blueprint's helper + every guard on the confirmed route. */
@@ -243,7 +243,7 @@ export async function runCamScheduler(
   const state: CamRunState = {
     admission: {
       repoDir: runtime.repoDir,
-      ledger: new BlueprintGateLedger(),
+      ledger: blackboard.blueprintGate,
       readFiles: new Set<string>(),
       admitted: new Map(),
       ...(runtime.skeptic ? { skeptic: runtime.skeptic } : {}),
@@ -269,8 +269,8 @@ export async function runCamScheduler(
   })
   // Blueprint-queue depth (backpressure): enqueued `bp/*` units not yet claimed by a hunter.
   const pending = new Set<string>()
-  const enqueued = new Map<string, SwarmExploitBlueprint>()
-  const confirmed = new Set<string>()
+  // Claimed `bp/*` units whose hunter has not released them yet (a verdict, and maybe a Tier-D seed, is coming).
+  const verifying = new Set<string>()
   let active = 0
   const scheduler = new ElasticMissionScheduler({
     missions: plan.missions,
@@ -278,6 +278,8 @@ export async function runCamScheduler(
     runBudgetUsd,
     poolCap,
     blueprintQueueDepth: () => pending.size,
+    // Late confirmations still mint Tier-D sweeps: hold the run open while a blueprint awaits its hunter verdict.
+    holdOpen: () => (verifying.size > 0 || input.blueprintsQueued() > 0) && !input.shouldStop(),
     ...(runtime.deadlineAt !== undefined ? { deadlineAt: runtime.deadlineAt } : {}),
     runMission: async (mission, attempt) => {
       if (input.shouldStop()) {
@@ -305,35 +307,21 @@ export async function runCamScheduler(
   })
   const minted = new Set<string>()
   const unsubscribe = [
+    // Hunter verdicts settle the board ledger in the swarm coordinator (`blueprintGate.noteOutcome`); the CAM only
+    // tracks queue depth (backpressure) and in-flight verification (hold-open).
     blackboard.onEvent(ev => {
-      if (ev.kind === 'blueprint_enqueued') {
-        pending.add(ev.unit.module)
-        enqueued.set(ev.unit.module, ev.blueprint)
-      }
-      if (ev.kind === 'work_claimed' && ev.claim.module.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX)) {
-        pending.delete(ev.claim.module)
-        scheduler.poke()
-      }
-      // A hunter that completed a blueprint unit without a kernel confirmation refuted it live (clean-twin damper).
-      const bp =
-        ev.kind === 'work_released' && ev.outcome === 'complete'
-          ? enqueued.get(ev.claim.module)
-          : undefined
-      if (bp && !confirmed.has(`${bp.method} ${bp.endpoint}`)) {
-        const admitted = state.admission.admitted.get(`${bp.method} ${bp.endpoint}`)
-        if (admitted) state.admission.ledger.noteResolved(admitted.rootCauseKey)
-        state.admission.ledger.noteRefuted({
-          sinkFile: bp.sinkFile,
-          vulnClass: bp.vulnClass,
-          reason: 'refuted live',
-        })
-      }
+      if (ev.kind === 'blueprint_enqueued') pending.add(ev.unit.module)
+      const module =
+        ev.kind === 'work_claimed' || ev.kind === 'work_released' ? ev.claim.module : ''
+      if (!module.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX)) return
+      pending.delete(module)
+      if (ev.kind === 'work_claimed') verifying.add(module)
+      else verifying.delete(module)
+      scheduler.poke()
     }),
     blackboard.onConfirmedFinding(finding => {
       const key = `${finding.method.toUpperCase()} ${finding.pathTemplate}`
-      confirmed.add(key)
       const admitted = state.admission.admitted.get(key)
-      if (admitted) state.admission.ledger.noteResolved(admitted.rootCauseKey)
       const graph = runtime.codeGraph?.()
       for (const seed of variantSeedsFor(finding, admitted, routeIr)) {
         if (!graph) {

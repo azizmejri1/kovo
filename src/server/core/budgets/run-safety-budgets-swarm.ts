@@ -260,11 +260,11 @@ export const SWARM_BURN_RATE_PACER = Object.freeze({
 } as const)
 
 /**
- * C30 W0 Code Auditor mission pool: `governorShare` of the LLM governor limit, clamped to `[minSlots, maxSlots]`, with
- * queue hysteresis (grow one slot while queued missions exceed `queueHighWaterFactor` x active slots, shrink one while
- * they fall below `queueLowWaterFactor` x active slots). Each mission runs at most `missionMaxTurns` turns and must
- * read `missionMinReadFraction` of its call-chain pack before emitting; one root cause mints at most
- * `maxBlueprintsPerRootCause` blueprints.
+ * C30 Code Auditor mission pool (THE registry the CAM scheduler `code-auditor-scheduler.ts` and Gate A
+ * `swarm-blueprint-gate.ts` read): `governorShare` of the LLM governor limit, clamped to `maxSlots` (`minSlots` when no
+ * governor is wired). Each mission runs at most `missionMaxTurns` turns and passes the Coverage Gate once it checked
+ * `missionMinReadFraction` of its targets; one root cause holds at most `maxBlueprintsPerRootCause` unconfirmed
+ * blueprints.
  */
 export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   minSlots: 2,
@@ -272,45 +272,8 @@ export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   governorShare: 0.3,
   missionMaxTurns: 24,
   missionMinReadFraction: 0.75,
-  queueHighWaterFactor: 2,
-  queueLowWaterFactor: 1,
   maxBlueprintsPerRootCause: 3,
 } as const)
-
-export interface AuditorPoolConcurrencyInput {
-  /** Current `LlmConcurrencyGovernor` in-flight limit. */
-  readonly governorLimit: number
-  /** Missions waiting for an auditor slot. */
-  readonly queuedMissions: number
-  /** Auditor slots currently active (defaults to `minSlots`). */
-  readonly activeSlots?: number
-}
-
-export interface AuditorPoolConcurrency {
-  readonly slots: number
-  /** Governor-share cap in `[minSlots, maxSlots]`. */
-  readonly cap: number
-  readonly reason: 'grow' | 'shrink' | 'hold' | 'capped'
-}
-
-/** Code Auditor mission pool width with queue hysteresis (see `CODE_AUDITOR_POOL_BOUNDS`). Pure. */
-export function resolveAuditorPoolConcurrency(
-  input: AuditorPoolConcurrencyInput,
-): AuditorPoolConcurrency {
-  const b = CODE_AUDITOR_POOL_BOUNDS
-  const share = Math.floor(nonNegInt(input.governorLimit) * b.governorShare)
-  const cap = Math.max(b.minSlots, Math.min(b.maxSlots, share))
-  const active = Math.max(b.minSlots, Math.min(cap, nonNegInt(input.activeSlots ?? b.minSlots)))
-  const queued = nonNegInt(input.queuedMissions)
-  if (queued > active * b.queueHighWaterFactor) {
-    return active < cap
-      ? { slots: active + 1, cap, reason: 'grow' }
-      : { slots: cap, cap, reason: 'capped' }
-  }
-  if (queued < active * b.queueLowWaterFactor && active > b.minSlots)
-    return { slots: active - 1, cap, reason: 'shrink' }
-  return { slots: active, cap, reason: 'hold' }
-}
 
 /**
  * C29 W0A resource-grouped Autorize unit coalescing (`planAutorizeWorkUnits`): single-op Tier-0 dossiers group by

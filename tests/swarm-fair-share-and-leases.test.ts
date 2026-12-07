@@ -4,10 +4,12 @@
  *   (b) finite work-class turn leases: the unit-wide non-confirming verify breaker, the single progress renewal, and
  *       the active-hunter wind-down wrap-up turn (preemptible workers only);
  *   (c) the burn-rate pool pacer widens while spend lags and never passes the LLM concurrency governor limit;
- *   (d) Gate-A blueprint admission: read-anchor, dead module, root-cause saturation, live-refutation damping (re-opened
- *       by a new guard file), untracked emitters reported; and end to end through a launched Code Auditor;
+ *   (d) Gate-A blueprint admission on the board's run ledger: read-anchor, dead module, root-cause saturation, and
+ *       hunter verdicts (`noteOutcome`) releasing slots / damping refuted root causes (re-opened by a new guard file);
+ *       end to end, a launched Code Auditor's unread-sink blueprint never consumes a hunter slot and the hunter's
+ *       verdict lands on `SwarmBlackboard.blueprintGate`;
  *   (e) single-endpoint micro-unit coalescing (method-class + liveness aware) and Pass-2 never re-mints a packed module;
- *   (f) the optional `onConfirmedFinding` variant-sweep hook fires once per confirmed finding.
+ *   (f) the board's `onConfirmedFinding` hook (CAM Tier-D variant sweeps) fires once per confirmed finding.
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,16 +23,16 @@ import type { CodeAuditorTurnDriver } from '../src/server/engine/code-auditor-wo
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
   planSwarmWorkUnits,
+  routeModuleOf,
   SwarmBlackboard,
   swarmClaimKey,
-  type SwarmExploitBlueprint,
+  swarmModuleIsDead,
   type SwarmWorkUnit,
 } from '../src/server/engine/swarm-blackboard.ts'
 import {
-  SWARM_BLUEPRINT_GATE_REJECTED_EVENT,
-  SWARM_BLUEPRINT_GATE_UNTRACKED_EVENT,
-  SwarmBlueprintGateA,
-} from '../src/server/engine/swarm-blueprint-admission.ts'
+  admitBlueprintGateA,
+  type BlueprintCandidate,
+} from '../src/server/engine/swarm-blueprint-gate.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
 import { SwarmBurnRatePacer } from '../src/server/engine/swarm-hunter-pacing.ts'
 import { swarmLaneOf, type SwarmLane } from '../src/server/engine/swarm-lane-scheduler.ts'
@@ -277,31 +279,49 @@ describe('burn-rate pool pacer', () => {
 })
 
 describe('Gate-A blueprint admission', () => {
-  const bp = (n: number, extra: Partial<SwarmExploitBlueprint> = {}): SwarmExploitBlueprint => ({
+  const bp = (n: number, extra: Partial<BlueprintCandidate> = {}): BlueprintCandidate => ({
     vulnClass: 'sqli',
     origin: A,
     method: 'GET',
     endpoint: `/api/reports/${n}`,
     sinkFile: 'src/a.ts',
-    emittedBy: 'aud-1',
+    emittedBy: 'aud-1:m1',
     ...extra,
   })
 
-  it('read-anchor, dead module, saturation, refutation damping (re-opened by a new guard file), untracked emitters', async () => {
+  it('read-anchor, dead module, saturation; hunter verdicts release slots and damp refuted root causes', () => {
     const board = new SwarmBlackboard()
-    const events: Array<[string, Record<string, unknown>]> = []
-    const gate = new SwarmBlueprintGateA(board, (k, d) => void events.push([k, d]))
-    const exec = gate.trackAuditor('aud-1', async () => '{"ok":true}')
-    await exec('aud-1', { tool: 'read_source', path: './src/a.ts' })
-    await exec('aud-1', { tool: 'read_source', path: 'src/b.ts' })
-    const reasons = () =>
-      events.filter(([k]) => k === SWARM_BLUEPRINT_GATE_REJECTED_EVENT).map(([, d]) => d.reason)
+    const ledger = board.blueprintGate
+    const state = {
+      repoDir: '/work/repo',
+      readFiles: new Set(['./src/a.ts', 'src/b.ts']),
+      isDeadEndpoint: (o: string, e: string) =>
+        swarmModuleIsDead(board.observationsFor(o), o, routeModuleOf(e)),
+      ledger,
+    }
+    const reasons: string[] = []
+    /** Admit + bind the enqueued unit (what `serveEmitBlueprint` does); `null` = rejected. */
+    const admit = (n: number, extra: Partial<BlueprintCandidate> = {}): string | null => {
+      const res = admitBlueprintGateA(bp(n, extra), state)
+      if (!res.admitted) {
+        reasons.push(res.reason)
+        return null
+      }
+      const claimKey = unitOf(`bp/${n}/sqli`).claimKey
+      ledger.bindUnit(claimKey, res.rootCauseKey, {
+        sinkFile: res.blueprint.sinkFile,
+        vulnClass: res.blueprint.vulnClass,
+        ...(extra.guardFile ? { guardFile: extra.guardFile } : {}),
+      })
+      return claimKey
+    }
 
-    assert.equal(gate.admit(unitOf('bp/1/sqli'), bp(1, { sinkFile: 'src/unread.ts' })), false)
-    assert.equal(gate.admit(unitOf('bp/2/sqli'), bp(2)), true)
-    assert.equal(gate.admit(unitOf('bp/3/sqli'), bp(3, { sinkFile: '/work/repo/src/a.ts' })), true)
-    assert.equal(gate.admit(unitOf('bp/4/sqli'), bp(4)), true)
-    assert.equal(gate.admit(unitOf('bp/5/sqli'), bp(5)), false, 'root cause saturated')
+    assert.equal(admit(1, { sinkFile: 'src/unread.ts' }), null)
+    const k2 = admit(2)
+    const k3 = admit(3, { sinkFile: '/work/repo/src/a.ts' })
+    const k4 = admit(4)
+    assert.ok(k2 && k3 && k4)
+    assert.equal(admit(5), null, 'root cause saturated')
     board.ingestObservation({
       source: 'request_broker',
       origin: A,
@@ -309,26 +329,21 @@ describe('Gate-A blueprint admission', () => {
       pathTemplate: '/api/dead',
       status: 404,
     })
-    assert.equal(
-      gate.admit(
-        unitOf('bp/6/ssrf'),
-        bp(6, { vulnClass: 'ssrf', endpoint: '/api/dead', sinkFile: 'src/b.ts' }),
-      ),
-      false,
-    )
-    assert.deepEqual(reasons(), ['UNREAD_SINK_FILE', 'ROOT_CAUSE_SATURATED', 'DEAD_MODULE'])
+    assert.equal(admit(6, { vulnClass: 'ssrf', endpoint: '/api/dead', sinkFile: 'src/b.ts' }), null)
+    assert.deepEqual(reasons, ['UNREAD_SINK_FILE', 'ROOT_CAUSE_SATURATED', 'DEAD_MODULE'])
 
-    // A live refutation releases the slot and damps the root cause; a confirmation only releases its slot.
-    gate.noteOutcome(swarmClaimKey(A, 'bp/2/sqli'), 'refuted')
-    gate.noteOutcome(swarmClaimKey(A, 'bp/3/sqli'), 'confirmed')
-    gate.noteOutcome(swarmClaimKey(A, 'bp/4/sqli'), 'inconclusive')
-    assert.equal(board.blueprintGate.refutedPatterns().length, 1)
-    assert.equal(gate.admit(unitOf('bp/7/sqli'), bp(7)), false)
-    assert.equal(reasons().at(-1), 'ROOT_CAUSE_REFUTED')
-    assert.equal(gate.admit(unitOf('bp/8/sqli'), bp(8, { guardFile: 'src/guard.ts' })), true)
-
-    assert.equal(gate.admit(unitOf('bp/9/sqli'), bp(9, { emittedBy: 'external' })), true)
-    assert.ok(events.some(([k]) => k === SWARM_BLUEPRINT_GATE_UNTRACKED_EVENT))
+    // A live refutation releases the slot and damps the root cause; a confirmation only releases its slot;
+    // an inconclusive hunter keeps it; a settled (or unknown) unit is never released twice.
+    ledger.noteOutcome(k2, 'refuted')
+    ledger.noteOutcome(k3, 'confirmed')
+    ledger.noteOutcome(k4, 'inconclusive')
+    ledger.noteOutcome(k2, 'refuted')
+    ledger.noteOutcome(unitOf('bp/99/sqli').claimKey, 'confirmed')
+    assert.equal(ledger.refutedPatterns().length, 1)
+    assert.equal(ledger.unconfirmedCount('src/a.ts|sqli'), 1)
+    assert.equal(admit(7), null)
+    assert.equal(reasons.at(-1), 'ROOT_CAUSE_REFUTED')
+    assert.ok(admit(8, { guardFile: 'src/guard.ts' }), 'a new guard file re-opens the root cause')
   })
 
   it('end to end: a launched Code Auditor blueprint on an unread sink never consumes a hunter slot', async () => {
@@ -354,11 +369,13 @@ describe('Gate-A blueprint admission', () => {
         : { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'audit exhausted' }] }
     const hunts: string[] = []
     const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const blackboard = new SwarmBlackboard()
     const result = await runSwarm({
       runId: 'run_gate_a_e2e',
       origins: [A],
       routes,
       knowledge: buildAppKnowledgeIndex({ routes }),
+      blackboard,
       driver: async req => {
         const kickoff = String(req.messages[0]?.content ?? '')
         if (req.turn === 1 && kickoff.includes('Exploit Blueprint')) hunts.push(req.workerId)
@@ -372,14 +389,20 @@ describe('Gate-A blueprint admission', () => {
       maxTotalTurns: 200,
       onEvent: (kind, detail) => void events.push([kind, detail]),
     })
-    const rejected = events.filter(([k]) => k === SWARM_BLUEPRINT_GATE_REJECTED_EVENT)
+    const rejected = events.filter(([k]) => k === 'swarm.code_auditor.blueprint_gate_a_rejected')
     assert.deepEqual(
-      rejected.map(([, d]) => [d.vulnClass, d.reason]),
-      [['ssrf', 'UNREAD_SINK_FILE']],
+      rejected.map(([, d]) => d.reason),
+      ['UNREAD_SINK_FILE'],
     )
     assert.equal(hunts.length, 1, 'only the read-anchored blueprint reached a hunter')
     assert.equal(result.blueprintVerification.launched, 1)
     assert.equal(result.blueprintVerification.queued, 0)
+    // The hunter completed without a kernel confirmation: its verdict damps the root cause on the board ledger.
+    assert.deepEqual(
+      blackboard.blueprintGate.refutedPatterns().map(p => [p.sinkFile, p.vulnClass, p.reason]),
+      [['src/reports.ts', 'sqli', 'live_refuted']],
+    )
+    assert.equal(blackboard.blueprintGate.unconfirmedCount('src/reports.ts|sqli'), 0)
   })
 })
 
@@ -450,9 +473,11 @@ describe('single-endpoint micro-unit coalescing', () => {
 })
 
 describe('onConfirmedFinding variant-sweep hook', () => {
-  it('fires once per newly confirmed finding beside the sibling-sweep fan-out', async () => {
+  it('the board hook fires once per newly confirmed finding beside the sibling-sweep fan-out', async () => {
     const routes = [route('GET', '/orders/:id'), route('PATCH', '/orders/:id')]
     const seen: string[] = []
+    const blackboard = new SwarmBlackboard()
+    blackboard.onConfirmedFinding(f => void seen.push(f.findingId))
     const finding = {
       findingId: 'f-1',
       origin: A,
@@ -472,8 +497,8 @@ describe('onConfirmedFinding variant-sweep hook', () => {
       }),
       executeTool: async () => '{"ok":true}',
       transcript: memorySink(),
+      blackboard,
       preConfirmed: [finding, finding],
-      onConfirmedFinding: f => void seen.push(f.findingId),
     })
     assert.deepEqual(seen, ['f-1'])
     assert.equal(result.siblingSweepsSpawned, 1)

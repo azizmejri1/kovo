@@ -142,6 +142,7 @@ async function runCam(
   knowledge: AppKnowledgeIndex,
   script: (req: CodeAuditorTurnRequest, board: SwarmBlackboard) => readonly SwarmWorkerAction[],
   runtime: Omit<CodeAuditorRuntime, 'repoDir'> = {},
+  onBoard: (board: SwarmBlackboard) => void = () => undefined,
 ): Promise<CamRun> {
   const requests: CodeAuditorTurnRequest[] = []
   const results = new Map<string, string[]>()
@@ -149,6 +150,7 @@ async function runCam(
   const units: SwarmWorkUnit[] = []
   const blackboard = new SwarmBlackboard()
   blackboard.onBlueprintUnit(unit => units.push(unit))
+  onBoard(blackboard)
   attachCodeAuditorRuntime(knowledge, { repoDir: REPO, ...runtime })
   const sourceRead = async (_w: string, action: SwarmWorkerAction) =>
     JSON.stringify({ ok: true, path: action.path, lines: ['1: export {}'] })
@@ -334,62 +336,52 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
 })
 
 describe('CAM Tier-D variant sweeps', () => {
+  const emitOrderBlueprint: SwarmWorkerAction = {
+    tool: 'emit_blueprint',
+    callId: 'bp',
+    vulnClass: 'idor',
+    method: 'GET',
+    endpoint: '/api/orders/:id',
+    sinkFile: 'src/routes/orders.ts',
+    sinkLine: 5,
+    helperSymbol: 'loadOrder',
+  }
+  const orderFinding = {
+    findingId: 'f1',
+    origin: ORIGIN,
+    method: 'GET',
+    pathTemplate: '/api/orders/:id',
+    oracle: 'tenancy_canary',
+    summary: 'confirmed',
+    workerId: 'hunter-1',
+  }
+  const callSite = (file: string, line: number, caller: string, callee: string) => ({
+    ...{ file, line, caller, callee },
+    language: 'typescript',
+  })
+  const loadOrderCallers = () =>
+    ({
+      findCallers: (symbol: string) =>
+        symbol === 'loadOrder'
+          ? [
+              callSite('src/routes/admin.ts', 2, 'deleteUser', symbol),
+              callSite('src/routes/orders.ts', 5, 'route', symbol),
+            ]
+          : [],
+    }) as never
+
   it('a live confirmation of a CAM blueprint mints a variant mission over the helper call sites', async () => {
     const run = await runCam(
       knowledgeOf(false),
       (req, board) => {
         const mission = missionOf(req)
         if (mission.startsWith('D/')) return req.turn === 1 ? kickoffFiles(req).map(read) : [done]
-        if (req.turn === 1)
-          return [
-            read('src/routes/orders.ts'),
-            {
-              tool: 'emit_blueprint',
-              callId: 'bp',
-              vulnClass: 'idor',
-              method: 'GET',
-              endpoint: '/api/orders/:id',
-              sinkFile: 'src/routes/orders.ts',
-              sinkLine: 5,
-              helperSymbol: 'loadOrder',
-            },
-          ]
+        if (req.turn === 1) return [read('src/routes/orders.ts'), emitOrderBlueprint]
         // The live hunter confirmed the blueprint while the sweep mission is still auditing.
-        board.recordConfirmedFinding({
-          findingId: 'f1',
-          origin: ORIGIN,
-          method: 'GET',
-          pathTemplate: '/api/orders/:id',
-          oracle: 'tenancy_canary',
-          summary: 'confirmed',
-          workerId: 'hunter-1',
-        })
+        board.recordConfirmedFinding(orderFinding)
         return [done]
       },
-      {
-        codeGraph: () =>
-          ({
-            findCallers: (symbol: string) =>
-              symbol === 'loadOrder'
-                ? [
-                    {
-                      file: 'src/routes/admin.ts',
-                      line: 2,
-                      caller: 'deleteUser',
-                      callee: symbol,
-                      language: 'typescript',
-                    },
-                    {
-                      file: 'src/routes/orders.ts',
-                      line: 5,
-                      caller: 'route',
-                      callee: symbol,
-                      language: 'typescript',
-                    },
-                  ]
-                : [],
-          }) as never,
-      },
+      { codeGraph: loadOrderCallers },
     )
     const minted = run.events.find(
       e => e.kind === 'swarm.code_auditor.variant_minted' && e.detail.minted === true,
@@ -398,6 +390,43 @@ describe('CAM Tier-D variant sweeps', () => {
     const variant = run.requests.find(r => missionOf(r).startsWith('D/variant/'))
     assert.ok(variant, 'the variant mission was leased')
     assert.match(String(variant.messages[0]?.content), /calls loadOrder from deleteUser/)
+    assert.equal(run.summary.stopReason, 'complete')
+  })
+
+  it('stays open while a hunter verifies its blueprint: a confirmation after the last mission still mints', async () => {
+    const run = await runCam(
+      knowledgeOf(false),
+      req => {
+        if (missionOf(req).startsWith('D/'))
+          return req.turn === 1 ? kickoffFiles(req).map(read) : [done]
+        return req.turn === 1 ? [read('src/routes/orders.ts'), emitOrderBlueprint] : [done]
+      },
+      { codeGraph: loadOrderCallers },
+      board =>
+        void board.onBlueprintUnit(unit => {
+          assert.ok(
+            board.tryClaim({ origin: unit.origin, module: unit.module, workerId: 'hunter-1' }),
+          )
+          // The live hunter settles only after the auditor's last planned mission has finished.
+          setTimeout(() => {
+            board.recordConfirmedFinding(orderFinding)
+            board.releaseClaim(unit.claimKey, 'hunter-1', 'complete')
+          }, 40)
+        }),
+    )
+    const kinds = run.events.map(e => e.kind)
+    const sweepDone = kinds.indexOf('swarm.code_auditor.mission_finished')
+    const minted = run.events.findIndex(
+      e => e.kind === 'swarm.code_auditor.variant_minted' && e.detail.minted === true,
+    )
+    assert.ok(
+      sweepDone >= 0 && minted > sweepDone,
+      'the confirmation landed after the sweep mission',
+    )
+    assert.ok(
+      run.requests.some(r => missionOf(r).startsWith('D/variant/')),
+      'the late sweep leased',
+    )
     assert.equal(run.summary.stopReason, 'complete')
   })
 })

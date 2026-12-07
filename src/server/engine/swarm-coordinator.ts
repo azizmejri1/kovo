@@ -18,9 +18,9 @@
  * durable transcript sink; `transcriptInvariantOk` reports `turnsUsed > 0 => durableTranscriptTurns > 0`.
  *
  * White-box runs (`codeAuditor` set) launch read-only streaming Code Auditors at T=0 beside the scout (2..4 domain
- * shards on a large repo, one otherwise): every streamed Exploit Blueprint that clears Gate A (`SwarmBlueprintGateA`)
- * becomes a `bp/*` unit on the `bp` lane. Claim leases renew on every worker turn; Pass-2 frontier units mint every 90s
- * or when the queue runs low.
+ * shards on a large repo, one otherwise): every streamed Exploit Blueprint that clears the CAM's Gate A / Gate B
+ * (`code-auditor-emit.ts`) becomes a `bp/*` unit on the `bp` lane; each hunter verdict settles the board ledger.
+ * Claim leases renew on every worker turn; Pass-2 frontier units mint every 90s or when the queue runs low.
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import { planAutorizeWorkUnits } from './autorize-handoff.ts'
@@ -70,7 +70,6 @@ import {
   SWARM_POOL_WIDTH_PACED_EVENT,
   SwarmBurnRatePacer,
 } from './swarm-hunter-pacing.ts'
-import { SwarmBlueprintGateA } from './swarm-blueprint-admission.ts'
 import { SwarmUnitTelemetry, swarmDropAccounting } from './swarm-unit-telemetry.ts'
 import {
   requeueFairShare,
@@ -124,7 +123,6 @@ export class SwarmCoordinator {
   private readonly blueprintUnits = new BlueprintUnitQueue()
   private readonly admissionState = createSwarmAdmissionState()
   private readonly pacer: SwarmBurnRatePacer
-  private readonly gateA: SwarmBlueprintGateA
   /** Latched soft wind-down (run wall-clock / USD share crossed the threshold). */
   private windDown: SwarmWindDownState | null = null
   private auditorsActive = 0
@@ -178,9 +176,6 @@ export class SwarmCoordinator {
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
     this.pacer = new SwarmBurnRatePacer(this.poolMax)
-    this.gateA = new SwarmBlueprintGateA(this.blackboard, (kind, detail) =>
-      this.event(kind, detail),
-    )
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
     // Tier-0 `hyp/*` units come straight from the session's route-bound sink hypotheses and Tier-1 `proto/*` units
     // from the protocol surface (never on a `--seed-surface-only` ablation run, which scopes the swarm to the seeded
@@ -220,7 +215,6 @@ export class SwarmCoordinator {
       signal: this.abort.signal,
     }
     this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
-    if (opts.onConfirmedFinding) this.blackboard.onConfirmedFinding(opts.onConfirmedFinding)
     this.blackboard.onBlueprintUnit((unit, bp) => this.queueBlueprintUnit(unit, bp))
     const discoveredOps = opts.knowledge.entries.length
     this.frontier = new SwarmFrontierLedger(this.blackboard, this.maxTotalTurns, discoveredOps)
@@ -514,9 +508,9 @@ export class SwarmCoordinator {
     }
   }
 
-  /** A streamed blueprint that clears Gate A joins the `bp` lane and is pumped now. */
+  /** A streamed blueprint (already admitted by the CAM's Gate A / Gate B) joins the `bp` lane and is pumped now. */
   private queueBlueprintUnit(unit: SwarmWorkUnit, blueprint: SwarmExploitBlueprint): void {
-    if (this.abort.signal.aborted || !this.gateA.admit(unit, blueprint)) return
+    if (this.abort.signal.aborted) return
     this.blueprintUnits.push(this.unitLedger.planned(unit), blueprint)
     this.event('swarm.blueprint_unit.queued', {
       origin: unit.origin,
@@ -553,7 +547,7 @@ export class SwarmCoordinator {
         workerId,
         driver: launch.driver,
         ...(launch.toolNames ? { toolNames: launch.toolNames } : {}),
-        executeSource: this.gateA.trackAuditor(workerId, this.opts.executeTool),
+        executeSource: this.opts.executeTool,
         host: {
           blackboard: this.blackboard,
           knowledge: this.opts.knowledge,
@@ -561,6 +555,7 @@ export class SwarmCoordinator {
           signal: this.abort.signal,
           turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
           isRunStop: err => this.isRunStop(err),
+          blueprintsQueued: () => this.blueprintUnits.length,
           windDownNotice: () => {
             const state = this.checkWindDown()
             return state ? renderAuditorWindDownNotice(state) : null
@@ -673,7 +668,7 @@ export class SwarmCoordinator {
       this.blackboard.releaseClaim(key, item.spec.workerId, summary.stopReason)
       const outcome = blueprintVerificationOutcome(summary)
       this.blueprintUnits.recordOutcome(key, outcome)
-      this.gateA.noteOutcome(key, outcome)
+      this.blackboard.blueprintGate.noteOutcome(key, outcome)
       if (item.unit) this.unitLedger.completed(item.unit, summary)
     }
     this.event('worker_finished', {

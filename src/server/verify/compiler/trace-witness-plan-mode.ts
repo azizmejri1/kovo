@@ -10,6 +10,7 @@
  * Also the `!seedBound` factory-seed fallback gate and `rbac_setup_free` target-id alignment.
  */
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { extractFlightAwareJsonLeaves } from './trace-witness-modes.ts'
 import type {
   ReplayTraceInput,
@@ -19,6 +20,7 @@ import type {
 } from './trace-witness-plan.ts'
 import { resolveWitnessReplayMode } from './trace-witness-rsc-anchor.ts'
 import { isOkReadbackStep, nextActionReadEchoedSeeds } from './trace-witness-seed-slots.ts'
+import { sameTenant } from './trace-witness-priv-persona.ts'
 import { slotPropertyKey } from './trace-witness-slot-key.ts'
 
 type ModeInput = Pick<ReplayTraceInput, 'personas' | 'oracle'>
@@ -94,4 +96,41 @@ export function rbacSetupFreeTargetIds(terminal: Pick<TraceStep, 'tpl'>): string
     )
     .map(l => l.value)
   return [...new Set(values)].filter(isValidBaselineId)
+}
+
+/** Setup-free witness replay applies to the RBAC oracle (or an oracle-less trace). */
+export const allowsSetupFree = (oracle: string | undefined): boolean =>
+  oracle === undefined || oracle === 'intra_tenant_rbac_bfla'
+
+/** A non-REST, non-RBAC terminal keeps its mutation canary on the anonymous control arm. */
+export function anonKeepsMutation(
+  input: ReplayTraceInput,
+  terminal: TraceStep,
+  victim: string,
+): boolean {
+  if (terminal.tpl.decoded.transport === 'rest') return false
+  const rbac = input.oracle
+    ? input.oracle === 'intra_tenant_rbac_bfla'
+    : sameTenant(input, victim, terminal.persona)
+  return !rbac
+}
+
+/** A same-tenant privileged RBAC mutation that succeeded on the wire needs no recorded victim setup. */
+export function isSetupFreeAdminMutation(
+  input: ReplayTraceInput,
+  terminal: TraceStep,
+  privilegedPersona: string,
+): boolean {
+  if (input.oracle !== 'intra_tenant_rbac_bfla' || terminal.tpl.decoded.isReadOperation)
+    return false
+  if (!sameTenant(input, privilegedPersona, terminal.persona)) return false
+  const { status, responseHeaders: headers, rawResponseBody: body } = terminal.fact
+  if (status === null || status < 200 || status >= 300) return false
+  return (
+    decodeProtocolResponse(terminal.tpl.decoded, {
+      status,
+      headers,
+      ...(body !== null ? { body } : {}),
+    }).outcome === 'ok'
+  )
 }
