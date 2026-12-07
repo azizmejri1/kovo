@@ -1,8 +1,8 @@
 /**
  * Structural primitives shared by the protocol-state non-AuthZ choreographies (`non-authz-protocol-choreo.ts`):
  * JSON / form-encoded request-body codec, own-property JSON-path edits (a `__proto__` key stays a plain data key),
- * kernel arm projection, the host-recorded sender, and readback resolution. Zero app-specific vocabulary; depth
- * bounded by `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`.
+ * kernel arm projection, and the host-recorded sender (readback selection lives in `non-authz-readback-select.ts`).
+ * Zero app-specific vocabulary; depth bounded by `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`.
  */
 import { createHash } from 'node:crypto'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
@@ -587,76 +587,6 @@ export function protocolReadPayload(f: Readonly<HostExchangeFact>): unknown {
     body: f.rawResponseBody ?? '',
   })
   return res.outcome === 'ok' ? res.dataPayload : undefined
-}
-
-/** Scalar leaves of a JSON value (depth-ceiling overflow reads as none: such a read is never preferred). */
-function safeLeaves(v: unknown): ScalarLeaf[] {
-  try {
-    return scalarLeaves(v)
-  } catch (err) {
-    if (err instanceof NonAuthzLeafDepthExceededError) return []
-    throw err
-  }
-}
-
-/**
- * Readback replayed around a write: any decoded read (REST GET, `POST /graphql` query, tRPC query) on the target origin,
- * replayed with its ORIGINAL method and body. Cited reads first, then the session log (same path or argument-bound
- * only). Ranked: a body read binding one of the write's argument values (same resource id) > a read echoing one of
- * `preferKeys` (the write's DTO leaf keys) > a same-path read; ties go to the latest. `getOnly` keeps the CSRF contract.
- */
-export function resolveReadbackSpec(
-  target: Readonly<HostExchangeFact>,
-  citedFacts: readonly Readonly<HostExchangeFact>[],
-  sourceLog: HostFactLog,
-  opts: { readonly preferKeys?: readonly string[]; readonly getOnly?: boolean } = {},
-) {
-  const targetPath = pathOnly(target.pathAndQuery)
-  const isRead = (f: Readonly<HostExchangeFact>) =>
-    f.origin === target.origin &&
-    f.exchangeId !== target.exchangeId &&
-    (opts.getOnly ? f.method.toUpperCase() === 'GET' : isDecodedRead(f))
-  const atTarget = (f: Readonly<HostExchangeFact>) => pathOnly(f.pathAndQuery) === targetPath
-  const prefer = new Set(opts.preferKeys ?? [])
-  const echoes = (f: Readonly<HostExchangeFact>) => {
-    const payload = protocolReadPayload(f) ?? parseJsonSafe(f.rawResponseBody ?? '')
-    return safeLeaves(payload).some(([p]) => prefer.has(p.at(-1)!))
-  }
-  // Argument values (ids, slugs) of the write; free text with whitespace (documents, prose) never binds.
-  const args = (raw: string | null | undefined) =>
-    safeLeaves(parseJsonSafe(raw ?? ''))
-      .map(([, v]) => v)
-      .filter(v => typeof v !== 'boolean' && !/\s/.test(String(v)))
-  const targetArgs = new Set(args(target.rawRequestBody))
-  const binds = (f: Readonly<HostExchangeFact>) =>
-    f.method.toUpperCase() !== 'GET' && args(f.rawRequestBody).some(v => targetArgs.has(v))
-  const rank = (f: Readonly<HostExchangeFact>) =>
-    (binds(f) ? 4 : 0) + (echoes(f) ? 2 : 0) + (atTarget(f) ? 1 : 0)
-  const best = (fs: readonly Readonly<HostExchangeFact>[]) =>
-    fs.reduce<Readonly<HostExchangeFact> | undefined>(
-      (b, f) => (!b || rank(f) >= rank(b) ? f : b),
-      undefined,
-    )
-  const logged = sourceLog
-    .orderedExchanges()
-    .filter(f => isRead(f) && (f.status ?? 0) >= 200 && (f.status ?? 0) < 300)
-  const pick = best(citedFacts.filter(isRead)) ?? best(logged.filter(f => atTarget(f) || binds(f)))
-  const method = pick?.method.toUpperCase() ?? 'GET'
-  return pick
-    ? {
-        method,
-        pathAndQuery: pick.pathAndQuery,
-        body: method === 'GET' ? undefined : (pick.rawRequestBody ?? undefined),
-        actor: pick.actor ?? target.actor,
-        requestHeaders: pick.requestHeaders,
-      }
-    : {
-        method,
-        pathAndQuery: target.pathAndQuery,
-        body: undefined,
-        actor: target.actor,
-        requestHeaders: {},
-      }
 }
 
 // ---- mass-assignment leaf selection (pure, structural) ------------------------------------------------------
