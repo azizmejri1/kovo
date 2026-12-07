@@ -416,7 +416,6 @@ export function buildCapturedReplay(
 ): {
   readonly request: Record<string, unknown>
   readonly patched: readonly string[]
-  readonly rebound: readonly string[]
 } {
   const tenant = opts.tenantHeaders === false ? {} : ctx.tenantHeaders
   const swap = swapOf(opts.swapEntityId)
@@ -456,7 +455,7 @@ export function buildCapturedReplay(
     persona: ctx.persona,
   }
   for (const k of REPLAY_PASSTHROUGH_KEYS) if (opts[k] !== undefined) request[k] = opts[k]
-  return { request, patched: forked.patched, rebound: forked.rebound }
+  return { request, patched: forked.patched }
 }
 
 /** Lower-cased credential header names the grant's personas carry (primary header credential + extra headers). */
@@ -507,7 +506,6 @@ export function prepareCapturedReplay(
   readonly persona: string | null
   readonly request: Record<string, unknown>
   readonly patched: readonly string[]
-  readonly rebound: readonly string[]
   readonly authArgs: Record<string, unknown>
 } {
   const captureId = nonEmpty(args.captureId)
@@ -518,11 +516,11 @@ export function prepareCapturedReplay(
       `ctx.replay: unknown captureId "${captureId.slice(0, 80)}" (see ctx.captured()).`,
     )
   const persona = replayPersonaOf(frame, opts)
-  const { request, patched, rebound } = buildCapturedReplay(frame, opts, {
+  const { request, patched } = buildCapturedReplay(frame, opts, {
     persona,
     tenantHeaders: persona ? ctx.tenantHeadersOf(persona) : {},
     credentialHeaders: ctx.credentialHeaders,
   })
   const authArgs = opts.authChannel === undefined ? {} : { authChannel: opts.authChannel }
-  return { frame, persona, request, patched, rebound, authArgs }
+  return { frame, persona, request, patched, authArgs }
 }

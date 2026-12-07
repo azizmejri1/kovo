@@ -290,7 +290,7 @@ test('REPL ctx.fork aliases the capture fork RPC and buildCapturedReplay forks p
     tenantHeaders: { 'x-team': 'b' },
     credentialHeaders: new Set<string>(),
   }
-  const { request, patched, rebound } = buildCapturedReplay(
+  const { request, patched } = buildCapturedReplay(
     frame,
     {
       swapEntityId: { from: '41', to: '42' },
@@ -302,7 +302,6 @@ test('REPL ctx.fork aliases the capture fork RPC and buildCapturedReplay forks p
   assert.equal(request.path, '/docs/42?team=6')
   assert.deepEqual(request.headers, { accept: 'application/json', 'x-team': 'b', 'x-trace': 't' })
   assert.deepEqual(patched, ['query.team'])
-  assert.deepEqual(rebound, ['path.1'])
   assert.throws(
     () => buildCapturedReplay(frame, { swapEntityId: { from: '999', to: '1' } }, ctx),
     /no matching entity id/,
