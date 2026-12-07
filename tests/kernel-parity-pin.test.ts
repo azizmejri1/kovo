@@ -930,7 +930,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/boundary+header+impact+jsonpath': `
     mk-c5k-verify-claims-dup-header-proto-jsonpath-fp`,
   'claims/boundary+impact': `
-    r305-codec-rest-2xx-denial-message-echo-fp
+    r305-codec-rest-2xx-denial-message-echo-fp r305-socketio-connect-error-200-poll-fp
     anon-control-authz-fp arch-w4a1-floor-replay-demotion-fp bfla-in-policy-fp cross-tenant-bola-public-fp
     d1-disclosure-owner-as-probe-lower-role-denied-opus-fp derived-capability-entitled-collection-read-fp derived-capability-same-path-404-peer-fp
     r3-11-claude-bypass-review-fp r3-12-accumulator-anon401-fp r3-16-claude-bypass-review-fp r3-16-custody-cross-binding-fp r3-16-regex-literal-fp
@@ -957,7 +957,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/terminal_impact_unproven': `
     s1-impact-only-pending-draft-stub-neon-fp`,
   'dag_topology/-': `
-    dual-pivot-privesc-no-causal-prime-fp v8-m2-r4-kernel-claude-bypass-fp
+    dual-pivot-privesc-no-causal-prime-fp v8-m2-r4-kernel-claude-bypass-fp r305-socketio-cross-namespace-public-veto-fp
     v10-trpc-envelope-batch-slot-swap-fp`,
   'dag_topology/multi_hop_chain_incomplete': `
     wbcp-single-hop-cross-tenant-export-fp wbcp-single-hop-tenant-scoped-cross-route-export-fp wbcp-single-hop-undeclared-export-hop-fp`,

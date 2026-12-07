@@ -9,6 +9,7 @@
  *   next-action  `POST /settings#next-action:<actionId>`
  *   jsonrpc      `POST /rpc#jsonrpc:<method>`
  *   ws           `WS /ws#msg:<type>`
+ *   socketio     `socketio:EVENT /socket.io#ns:<namespace>#event:<eventName>`   (Engine.IO v3/v4 polling + WebSocket)
  *
  * Multiplexed endpoints (`/graphql`, `/api/trpc/*`, a page receiving several Server Actions, a JSON-RPC
  * dispatcher) therefore never share negative-cache / dedup / route state across distinct operations, and
@@ -24,6 +25,7 @@ import {
 } from './codecs/graphql.ts'
 import { decodeJsonRpcRequest, decodeJsonRpcResponse, decodeWsRequest, decodeWsResponse, isWebSocketRequest, rpcIdKey } from './codecs/jsonrpc-ws.ts'
 import { decodeNextActionRequest, decodeNextActionResponse } from './codecs/next-action.ts'
+import { decodeSocketIoRequest, decodeSocketIoResponse, isSocketIoDecodeFailure } from './codecs/socketio.ts'
 import {
   decodeFormFields, decodeRestRequest, decodeRestResponse, hasMediaType, headerCI, isOversizedJsonText, isRecord, isSubstantive, parseJsonLoose,
   parseMultipartFields, setArg,
@@ -31,7 +33,7 @@ import {
 import { decodeTrpcRequest, decodeTrpcResponse } from './codecs/trpc.ts'
 export type { GraphqlSlotInfo, GraphqlSlotSelection }
 
-export type ProtocolTransport = 'rest' | 'graphql' | 'trpc' | 'next-action' | 'jsonrpc' | 'ws'
+export type ProtocolTransport = 'rest' | 'graphql' | 'trpc' | 'next-action' | 'jsonrpc' | 'ws' | 'socketio'
 export type SemanticOutcome = 'ok' | 'denied' | 'not_found' | 'invalid' | 'error'
 
 /** Canonical logical operation identity. `origin` is carried for routing but excluded from {@link formatOperationKey}. */
@@ -168,15 +170,21 @@ function toResponseView(res: ProtocolResponseInput): ProtocolResponseView {
   return { status: res.status, headers: lowerHeaders(res.headers), ...(typeof res.body === 'string' ? { bodyText: res.body } : {}), ...(json !== undefined ? { json } : {}) }
 }
 
-/** Canonical string form (origin excluded): REST/tRPC `METHOD /path`, every multiplexed transport `METHOD /path#<opId>`. */
+/**
+ * Canonical string form (origin excluded): REST/tRPC `METHOD /path`, every multiplexed transport `METHOD /path#<opId>`,
+ * Socket.IO `socketio:<PACKET KIND> /path#<opId>` (its method is a Socket.IO packet kind, never an HTTP verb).
+ */
 export function formatOperationKey(key: OperationKey): string {
   if (key.opId === OVERSIZED_OP_ID) return `${key.method} ${key.pathTemplate}#${key.opId}`
+  if (key.transport === 'socketio') return `socketio:${key.method} ${key.pathTemplate}#${key.opId}`
   return key.transport === 'rest' || key.transport === 'trpc' ? `${key.method} ${key.pathTemplate}` : `${key.method} ${key.pathTemplate}#${key.opId}`
 }
 
 function matchTransport(view: ProtocolRequestView): { transport: ProtocolTransport; match: CodecRequestMatch } {
   const nextAction = decodeNextActionRequest(view)
   if (nextAction) return { transport: 'next-action', match: nextAction }
+  const socketio = decodeSocketIoRequest(view)
+  if (socketio) return { transport: 'socketio', match: socketio }
   if (isWebSocketRequest(view)) return { transport: 'ws', match: decodeWsRequest(view) }
   if (view.oversizedBody) return { transport: 'rest', match: { opId: OVERSIZED_OP_ID, isReadOperation: false, args: {}, argSlots: [] } }
   const trpc = decodeTrpcRequest(view)
@@ -217,6 +225,7 @@ export function decodeProtocolResponse(req: ProtocolRequestInput | DecodedReques
     case 'trpc': body = decodeTrpcResponse(view, decoded.isBatch === true); break
     case 'jsonrpc': body = decodeJsonRpcResponse(view, decoded); break
     case 'ws': body = decodeWsResponse(view); break
+    case 'socketio': body = decodeSocketIoResponse(view, decoded); break
     case 'next-action': {
       // The decoded action id is authoritative (header or no-JS `$ACTION_ID_` form field) for the Flight classifier.
       const headers = { ...(isDecodedRequest(req) ? {} : lowerHeaders(req.headers)), 'next-action': decoded.opId.slice('next-action:'.length) }
@@ -288,6 +297,7 @@ export function protocolOperationsOverlapForPublicVeto(
   if (anonReq.transport !== probeReq.transport) return false
   if (probeReq.transport === 'rest') return true
   if (probeReq.transport === 'next-action' || probeReq.transport === 'ws') return anonReq.operationKey === probeReq.operationKey
+  if (probeReq.transport === 'socketio') return socketIoOperationsOverlap(anonReq, probeReq)
   const anonResView = toResponseView(anonResInput), probeResView = toResponseView(probeResInput)
   if (probeReq.transport === 'graphql') {
     if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) return false
@@ -312,6 +322,17 @@ export function protocolOperationsOverlapForPublicVeto(
   const pOps = pDataOps.size > 0 ? pDataOps : new Set(probeReq.subOperations ?? [probeReq.opId])
   for (const op of pOps) if (aOps.has(op)) return true
   return false
+}
+
+/**
+ * Socket.IO public-veto overlap: same mount path and at least one shared `ns:<namespace>#<kind>[:<event>]` sub-operation.
+ * Distinct namespaces / events never alias; an undecodable (malformed / oversized) anon payload overlaps fail-closed.
+ */
+function socketIoOperationsOverlap(anonReq: DecodedRequest, probeReq: DecodedRequest): boolean {
+  if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) return false
+  if (isSocketIoDecodeFailure(anonReq.opId)) return true
+  const anonOps = new Set(anonReq.subOperations ?? [anonReq.opId])
+  return (probeReq.subOperations ?? [probeReq.opId]).some(op => anonOps.has(op))
 }
 
 /**
@@ -464,6 +485,7 @@ export function decodeRequestArgsMeta(
     return ret(!hasB || (v.bodyJson !== undefined && (!decoded.isBatch || okBatch(v.bodyJson))))
   }
   if (decoded.transport === 'next-action') return ret(!hasB || v.bodyJson !== undefined || parseMultipartFields(v) !== null)
+  if (decoded.transport === 'socketio') return ret(!isSocketIoDecodeFailure(decoded.opId))
   if (decoded.transport === 'jsonrpc') {
     if (Object.keys(v.query).length || (hasB && v.bodyJson === undefined)) return ret(false)
     const calls = Array.isArray(v.bodyJson) ? v.bodyJson : [v.bodyJson]
