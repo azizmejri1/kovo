@@ -1,6 +1,7 @@
 /**
  * Script-only `verify_finding` oracle routes: classes whose kernel custody the host choreographs inside a Mode D script
- * (CWE-306 `missing_authentication` via `ctx.prove.isolation`, account takeover via `ctx.prove.authTakeover`). A cited
+ * (CWE-306 `missing_authentication` via `ctx.prove.isolation`, account takeover via `ctx.prove.authTakeover`, path
+ * traversal / archive slip via `ctx.prove.fileBoundary`). A cited
  * exchange / sandbox run / reproducer cannot settle them, so the caller rejects with the route's recipe as `nextHint`.
  */
 import {
@@ -11,11 +12,16 @@ import {
   isMissingAuthClass,
   MISSING_AUTHENTICATION_ORACLE,
 } from '../../verify/compiler/missing-auth-hints.ts'
+import { fileBoundaryAliasHint } from '../../verify/compiler/non-authz-script-hints.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../../verify/script/plain-reproducer-shim.ts'
+import { fileBoundaryProveRecipe } from '../swarm-unit-planning.ts'
 
 export interface ScriptOnlyOracleRoute {
   /** Rejection code when the call cites a non-script trace. */
-  readonly failureCode: 'missing_auth_needs_script' | 'auth_takeover_needs_script'
+  readonly failureCode:
+    | 'missing_auth_needs_script'
+    | 'auth_takeover_needs_script'
+    | 'file_boundary_needs_script'
   /** Mode D recipe rendered as the rejection `nextHint`. */
   readonly recipe: string
   /** Routing hint handed to the script proof (undefined: hint-less, the host receipt labels the class). */
@@ -23,8 +29,8 @@ export interface ScriptOnlyOracleRoute {
 }
 
 /**
- * Script-only route of an explicit `oracle` arg, or null. Account-takeover aliases route only when they are not a
- * registered `verify_finding` oracle (`known`), so no existing oracle is ever re-routed.
+ * Script-only route of an explicit `oracle` arg, or null. Account-takeover and file-boundary aliases route only when
+ * they are not a registered `verify_finding` oracle (`known`), so no existing oracle is ever re-routed.
  */
 export function scriptOnlyOracleRoute(
   oracle: string,
@@ -40,6 +46,12 @@ export function scriptOnlyOracleRoute(
     return {
       failureCode: 'auth_takeover_needs_script',
       recipe: AUTH_TAKEOVER_PROVE_RECIPE,
+      scriptOracle: undefined,
+    }
+  if (!known.has(oracle) && fileBoundaryAliasHint(oracle) !== null)
+    return {
+      failureCode: 'file_boundary_needs_script',
+      recipe: fileBoundaryProveRecipe(),
       scriptOracle: undefined,
     }
   return null

@@ -214,6 +214,12 @@ const snapshot = (
     entries: view.snapshotWriteDir(),
   })
 
+/** Render a read spec; an absolute `readPath` absorbs the template's own `/` before `{{sentinelPath}}` (no `//`). */
+export function renderFileReadSpec(spec: unknown, p: string, dir: string): unknown {
+  const slash = p.startsWith('/') ? `/${SENTINEL_PATH}` : SENTINEL_PATH
+  return renderLeaves(spec, { [slash]: p, [SENTINEL_PATH]: p, [SENTINEL_DIR]: dir })
+}
+
 /** Out-of-root read: baseline + benign in-root control, then the `{{sentinelPath}}` variant, all under one arm. */
 async function fileReadRound(
   host: UniversalProveHost,
@@ -222,9 +228,9 @@ async function fileReadRound(
   nonce: string,
 ): Promise<RoundOutcome> {
   const actor = armArgs(host, args.arm ?? args.persona).args
-  const vars = { [SENTINEL_PATH]: view.readPath, [SENTINEL_DIR]: view.writeDir }
+  const read = (spec: unknown) => renderFileReadSpec(spec, view.readPath, view.writeDir)
   const send = (spec: unknown, role: 'control' | 'probe') =>
-    sendArm(host, renderLeaves(spec, vars), 'GET', actor, role, nonce, false, true)
+    sendArm(host, read(spec), 'GET', actor, role, nonce, false, true)
   const base = await send(args.baseline, 'control')
   const ctl = await send(args.control, 'control')
   const variant = await send(args.variant, 'probe')
