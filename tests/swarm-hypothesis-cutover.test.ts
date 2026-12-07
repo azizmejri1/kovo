@@ -46,6 +46,7 @@ import {
   swarmModuleSignals,
   type SwarmWorkerTurnDriver,
 } from '../src/server/engine/swarm-worker.ts'
+import { SWARM_WORK_CLASS_LEASES } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { SessionStaticSurface } from '../src/server/orchestration/session-static-surface.ts'
 import type { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
@@ -358,14 +359,15 @@ describe('swarm hypothesis cutover', () => {
     assert.ok(dossier.text.length > 4_000 && dossier.listed + dossier.truncated === 300)
   })
 
-  it('workers have no per-worker turn cliff: only complete(), stall, the global budget, and the 480-turn backstop', async () => {
+  it('workers run under a finite work-class lease (the 480-turn backstop stays behind it), never an open-ended loop', async () => {
     assert.equal(SWARM_WORKER_RUNAWAY_TURN_BACKSTOP, 480)
     const driver: SwarmWorkerTurnDriver = async req =>
       req.turn < 60
         ? { actions: [{ tool: 'http_send', path: `/t${req.turn}` }] }
         : { actions: [{ tool: 'complete' }] }
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
     const result = await runSwarm({
-      runId: 'r-no-turn-cliff',
+      runId: 'r-finite-lease',
       origins: [],
       routes: [],
       knowledge: buildAppKnowledgeIndex({ routes: [] }),
@@ -373,10 +375,15 @@ describe('swarm hypothesis cutover', () => {
       executeTool: async () => 'ok',
       transcript: memorySink(),
       maxTotalTurns: 1_000,
+      onEvent: (kind, detail) => void events.push([kind, detail]),
     })
     const scout = result.workers.find(w => w.role === 'scout')!
-    assert.equal(scout.stopReason, 'complete')
-    assert.equal(scout.turnsUsed, 60)
+    assert.equal(scout.stopReason, 'max_turns')
+    assert.equal(scout.leaseYield, 'lease_exhausted')
+    assert.equal(scout.turnsUsed, SWARM_WORK_CLASS_LEASES.scout)
+    const yielded = events.find(([k]) => k === 'swarm.worker.lease_yielded')?.[1]
+    assert.equal(yielded?.workClass, 'scout')
+    assert.equal(yielded?.reason, 'lease_exhausted')
   })
 
   it('live run_sandbox_script exchanges enrich the shared blackboard through the engine seam', async () => {

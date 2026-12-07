@@ -454,7 +454,7 @@ export function planSwarmWorkUnits(
   })
   for (const c of rest) (routeTracks[routeTierTrack(c.rank)] ??= []).push(tracked(c))
   for (const [t, us] of Object.entries(routeTracks) as Array<[SwarmUnitTrack, SwarmWorkUnit[]]>)
-    routeTracks[t] = coalesceMicroUnits(us, routes, t)
+    routeTracks[t] = coalesceMicroUnits(us, routes, t, observations)
   return interleaveImpactFirst(
     {
       ...routeTracks,

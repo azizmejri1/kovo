@@ -25,7 +25,6 @@
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import { planAutorizeWorkUnits } from './autorize-handoff.ts'
 import { armedRunSeedSurface } from './seed-surface.ts'
-import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
 import {
   BRANCH_ECONOMY_HARD_CEILINGS,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
@@ -81,6 +80,7 @@ import {
 } from './swarm-unit-planning.ts'
 import {
   aggregateAuditorSummaries,
+  createToolResultMeter,
   emitSwarmLaunchTelemetry,
   planAuditorShards,
   renderRouteCatalog,
@@ -163,7 +163,7 @@ export class SwarmCoordinator {
   /** Consecutive finished workers that stalled with 0 actions executed (reset by any worker that acted). */
   private zeroActionStalls = 0
   private stallCircuitOpen = false
-  private readonly toolResults = { calls: 0, bytes: 0, budgetApplied: 0 }
+  private readonly toolResults = createToolResultMeter()
   private readonly unitLedger = new SwarmUnitTelemetry((kind, detail) => this.event(kind, detail))
 
   private readonly opts: SwarmCoordinatorOptions
@@ -178,7 +178,9 @@ export class SwarmCoordinator {
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
     this.pacer = new SwarmBurnRatePacer(this.poolMax)
-    this.gateA = new SwarmBlueprintGateA(this.blackboard, (kind, detail) => this.event(kind, detail))
+    this.gateA = new SwarmBlueprintGateA(this.blackboard, (kind, detail) =>
+      this.event(kind, detail),
+    )
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
     // Tier-0 `hyp/*` units come straight from the session's route-bound sink hypotheses and Tier-1 `proto/*` units
     // from the protocol surface (never on a `--seed-surface-only` ablation run, which scopes the swarm to the seeded
@@ -205,7 +207,8 @@ export class SwarmCoordinator {
       ...(opts.environmentContext ? { environmentContext: opts.environmentContext } : {}),
       ...(opts.personas ? { personas: opts.personas } : {}),
       onSeamEvent: (kind, detail) => this.event(kind, { ...detail }),
-      onToolResult: (tool, result) => this.recordToolResult(tool, result),
+      onToolResult: (tool, result) =>
+        this.toolResults.record(opts.runId, tool, result, (k, d) => this.event(k, d)),
       spawnWorker: req => this.spawnWorker(req),
       isOriginQuarantined: origin => this.isQuarantined(origin),
       turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
@@ -257,21 +260,6 @@ export class SwarmCoordinator {
       retried: res.retried.length,
       total: this.frontier.minted,
     })
-  }
-
-  /**
-   * Per-tool result bytes into the run token telemetry (`topToolResultDrivers`; a byte-fitted page counts as a spill).
-   * The `llm.tool_result.bytes_recorded` seam event fires on power-of-two call counts (log-bounded volume).
-   */
-  private recordToolResult(tool: string, result: string): void {
-    const bytes = Buffer.byteLength(result, 'utf8')
-    const spilled = result.includes('"truncated":true')
-    recordToolResultSizeTelemetry({ runId: this.opts.runId, toolName: tool, bytes, spilled })
-    this.toolResults.calls += 1
-    this.toolResults.bytes += bytes
-    if (spilled) this.toolResults.budgetApplied += 1
-    const n = this.toolResults.calls
-    if ((n & (n - 1)) === 0) this.event('llm.tool_result.bytes_recorded', { ...this.toolResults })
   }
 
   /** T=0 concurrent launch: World & Auth Scout and the hunter pool (Tier-0 `autorize/*` units first), no awaits. */
@@ -428,7 +416,12 @@ export class SwarmCoordinator {
   ): SwarmWorkerSpec {
     const workerId = `${role}-${++this.seq}`
     const crud = this.frontier.crudTurnCap
-    const lease = resolveSwarmWorkerLease({ role, ...(focus ? { module: focus.module } : {}), unit, crud })
+    const lease = resolveSwarmWorkerLease({
+      role,
+      ...(focus ? { module: focus.module } : {}),
+      unit,
+      crud,
+    })
     const maxTurns = Math.min(
       this.opts.maxTurnsPerWorker ?? lease.maxTurns,
       SWARM_WORKER_RUNAWAY_TURN_BACKSTOP,
@@ -512,8 +505,13 @@ export class SwarmCoordinator {
       return null
     }
     const brief =
-      unit.brief ?? `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
-    return { spec: this.spec('hunter', brief, swarmUnitFocus(unit, key), unit), claimOnLaunch: true, unit }
+      unit.brief ??
+      `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
+    return {
+      spec: this.spec('hunter', brief, swarmUnitFocus(unit, key), unit),
+      claimOnLaunch: true,
+      unit,
+    }
   }
 
   /** A streamed blueprint that clears Gate A joins the `bp` lane and is pumped now. */
@@ -620,7 +618,9 @@ export class SwarmCoordinator {
       if (!claim) return
       if (item.unit) this.unitLedger.claimed(item.unit, spec.workerId)
       const admitted =
-        item.unit && spec.lease ? this.frontier.noteClaimed(spec.workerId, item.unit, spec.lease) : null
+        item.unit && spec.lease
+          ? this.frontier.noteClaimed(spec.workerId, item.unit, spec.lease)
+          : null
       if (admitted) this.event(admitted.kind, admitted.detail)
     } else if (focus) {
       this.blackboard.markOriginVisited(focus.origin)

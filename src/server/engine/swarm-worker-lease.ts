@@ -66,7 +66,10 @@ export function createWorkerLeaseGate(input: {
   return {
     beforeTurn() {
       const fraction = input.windDownFraction()
-      const verdict = evaluateTurnLease(state, fraction === null ? {} : { runElapsedFraction: fraction })
+      const verdict = evaluateTurnLease(
+        state,
+        fraction === null ? {} : { runElapsedFraction: fraction },
+      )
       if (verdict.action === 'continue') return { stop: false }
       const leaseYield = verdict.reason!
       if (leaseYield === 'wind_down' && !wrapUpGranted) {
@@ -75,7 +78,11 @@ export function createWorkerLeaseGate(input: {
         return { stop: false, notice: HUNTER_WIND_DOWN_NOTICE }
       }
       input.seam(SWARM_WORKER_LEASE_YIELDED_EVENT, { reason: leaseYield, ...detail() })
-      return { stop: true, stopReason: leaseYield === 'wind_down' ? 'wind_down' : 'max_turns', leaseYield }
+      return {
+        stop: true,
+        stopReason: leaseYield === 'wind_down' ? 'wind_down' : 'max_turns',
+        leaseYield,
+      }
     },
     noteTurn() {
       state = advanceTurnLease(state, { kind: 'turn' })

@@ -114,8 +114,11 @@ export function resolveSwarmRunProgress(input: {
  */
 export function hunterWindDownFraction(progress: SwarmRunProgress): number | null {
   const wall = finiteShare(progress.wallClock)
-  const bar = Math.max(SWARM_WIND_DOWN_BUDGET_FRACTION, finiteShare(progress.wallClockThreshold) ?? 0)
-  const scaledWall = wall === null ? null : (wall * SWARM_HUNTER_WIND_DOWN_RUN_FRACTION) / bar
+  const bar = Math.max(
+    SWARM_WIND_DOWN_BUDGET_FRACTION,
+    finiteShare(progress.wallClockThreshold) ?? 0,
+  )
+  const scaledWall = wall === null ? null : (wall / bar) * SWARM_HUNTER_WIND_DOWN_RUN_FRACTION
   const spend = finiteShare(progress.spend)
   if (scaledWall === null) return spend
   return spend === null ? scaledWall : Math.max(scaledWall, spend)

@@ -685,7 +685,9 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     const nudge = [idle > 0 ? SWARM_IDLE_TURN_NUDGE : '', gate.notice ?? ''].filter(Boolean)
     const live: ContextMessage = {
       role: 'user',
-      content: [`Live blackboard (turn ${turn}):`, host.blackboard.renderDigest(), ...nudge].join('\n'),
+      content: [`Live blackboard (turn ${turn}):`, host.blackboard.renderDigest(), ...nudge].join(
+        '\n',
+      ),
     }
     let res: SwarmWorkerTurnResult | undefined
     while (res === undefined) {

@@ -97,7 +97,9 @@ function laneCandidates<T>(ctx: SwarmAdmissionContext<T>): LaneCandidate[] {
 
 const laneUnitView = (u: SwarmWorkUnit): LaneQueueUnit => ({
   module: u.module,
-  ...(u.structuralPriorityTier !== undefined ? { structuralPriorityTier: u.structuralPriorityTier } : {}),
+  ...(u.structuralPriorityTier !== undefined
+    ? { structuralPriorityTier: u.structuralPriorityTier }
+    : {}),
 })
 
 /** Wound down with only low-tier planned units left: drain them (counted) so the swarm can go idle. */

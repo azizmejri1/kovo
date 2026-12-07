@@ -9,9 +9,7 @@
  *   - `resolveSwarmWorkerLease` resolves one worker's finite lease (`resolveWorkClassLease`): planned CRUD sweep units
  *     lift their base to the workload-scaled CRUD cap (`crudScaledLease`).
  */
-import {
-  LLM_CONCURRENCY_GOVERNOR_BOUNDS,
-} from '../core/budgets/run-safety-budgets-llm.ts'
+import { LLM_CONCURRENCY_GOVERNOR_BOUNDS } from '../core/budgets/run-safety-budgets-llm.ts'
 import type { SwarmCrudUnitTurnCap } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { llmConcurrencyGovernorTotals } from '../runtime/llm/llm-concurrency-governor.ts'
 import type { SwarmWorkUnit } from './swarm-blackboard.ts'
@@ -28,7 +26,8 @@ export const SWARM_POOL_WIDTH_PACED_EVENT = 'swarm.scheduler.pool_width_paced'
 function governorView(): { readonly limit: number; readonly decreases: number } {
   const totals = llmConcurrencyGovernorTotals()
   const limits = Object.values(totals.profiles).map(p => p.limit)
-  const limit = limits.length > 0 ? Math.min(...limits) : LLM_CONCURRENCY_GOVERNOR_BOUNDS.initialLimit
+  const limit =
+    limits.length > 0 ? Math.min(...limits) : LLM_CONCURRENCY_GOVERNOR_BOUNDS.initialLimit
   return { limit, decreases: totals.decreases }
 }
 
@@ -79,6 +78,7 @@ export function resolveSwarmWorkerLease(input: {
   readonly crud: SwarmCrudUnitTurnCap
 }): WorkClassLease {
   const { role, unit, crud } = input
-  if (!unit) return resolveWorkClassLease({ role, ...(input.module ? { module: input.module } : {}) })
+  if (!unit)
+    return resolveWorkClassLease({ role, ...(input.module ? { module: input.module } : {}) })
   return crudScaledLease(resolveWorkClassLease({ ...unit, role }), unit, crud)
 }

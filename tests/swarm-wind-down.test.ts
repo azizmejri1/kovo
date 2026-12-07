@@ -69,6 +69,8 @@ const emit = (vulnClass: string, method: string, endpoint: string, sinkFile: str
   sinkFile,
   oracleId: 'tenancy_canary',
 })
+/** Gate A read-anchor: an auditor reads a sink file before emitting a blueprint on it. */
+const read = (path: string) => ({ tool: 'read_source', callId: `r_${path}`, path })
 
 let unitSeq = 0
 function bpUnit(vulnClass: string): SwarmWorkUnit {
@@ -170,7 +172,11 @@ describe('swarm wind-down trigger', () => {
         budgetUsd: 3,
         spentUsd: 1.5,
       }),
-      { wallClock: 0.85, spend: 0.5 },
+      {
+        wallClock: 0.85,
+        spend: 0.5,
+        burn: { spentUsd: 1.5, elapsedMs: 850, windowMs: 1_000, budgetUsd: 3 },
+      },
     )
     assert.deepEqual(resolveSwarmRunProgress({ nowMs: 5 }), { wallClock: null, spend: null })
     assert.deepEqual(
@@ -211,10 +217,18 @@ describe('SwarmCoordinator graceful wind-down', () => {
       if (req.turn === 1) {
         assert.doesNotMatch(live, /RUN WIND-DOWN/)
         wallClock = 0.86 // the run clock crosses the threshold while the auditor is mid-audit
-        return { actions: [emit('sqli', 'GET', '/api/reports/:id', 'src/reports.ts')] }
+        return {
+          actions: [
+            read('src/reports.ts'),
+            emit('sqli', 'GET', '/api/reports/:id', 'src/reports.ts'),
+          ],
+        }
       }
       assert.match(live, /RUN WIND-DOWN \(86% of the wall clock used\)/)
-      if (req.turn === 2) return { actions: [emit('ssrf', 'POST', '/api/export', 'src/export.ts')] }
+      if (req.turn === 2)
+        return {
+          actions: [read('src/export.ts'), emit('ssrf', 'POST', '/api/export', 'src/export.ts')],
+        }
       if (req.turn === 3)
         return { actions: [{ tool: 'read_source', callId: 'r3', path: 'src/x.ts' }] }
       throw new Error('a wind-down turn without a new blueprint must end the audit')
@@ -326,6 +340,7 @@ describe('SwarmCoordinator graceful wind-down', () => {
       if (req.turn === 1)
         return {
           actions: [
+            ...['src/reports.ts', 'src/export.ts', 'src/acl.ts'].map(read),
             emit('sqli', 'GET', '/api/reports/:id', 'src/reports.ts'),
             emit('ssrf', 'POST', '/api/export', 'src/export.ts'),
             emit('idor', 'GET', '/api/reports/:id', 'src/acl.ts'),

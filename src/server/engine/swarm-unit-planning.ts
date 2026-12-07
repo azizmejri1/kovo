@@ -669,7 +669,8 @@ export class SwarmFrontierLedger {
   /** Mark units (and every module a coalesced unit covers) known; returns the ones not seen before. */
   admit(units: readonly SwarmWorkUnit[]): SwarmWorkUnit[] {
     const fresh = units.filter(u => !this.known.has(u.claimKey))
-    for (const u of fresh) for (const k of [u.claimKey, ...(u.coalescedClaimKeys ?? [])]) this.known.add(k)
+    for (const u of fresh)
+      for (const k of [u.claimKey, ...(u.coalescedClaimKeys ?? [])]) this.known.add(k)
     return fresh
   }
 

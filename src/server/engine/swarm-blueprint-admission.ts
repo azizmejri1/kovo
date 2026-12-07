@@ -28,7 +28,10 @@ export const SWARM_BLUEPRINT_GATE_UNTRACKED_EVENT = 'swarm.blueprint_gate.untrac
 const GATE_ROOT = resolve(sep)
 
 const normRead = (raw: string): string =>
-  raw.trim().replaceAll('\\', '/').replace(/^\.?\/+/, '')
+  raw
+    .trim()
+    .replaceAll('\\', '/')
+    .replace(/^\.?\/+/, '')
 
 interface AdmittedBlueprint {
   readonly rootCauseKey: string

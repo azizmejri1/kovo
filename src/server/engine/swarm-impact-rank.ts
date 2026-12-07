@@ -418,7 +418,17 @@ export function impactAdmissionEvent(
   const { workClass, baseTurns: maxTurns, renewalTurns } = lease
   return {
     kind: SWARM_CRUD_UNIT_TURN_CAPPED_EVENT,
-    detail: { origin, module, ...admission, workClass, maxTurns, renewalTurns, cap, scaled, clampedBy },
+    detail: {
+      origin,
+      module,
+      ...admission,
+      workClass,
+      maxTurns,
+      renewalTurns,
+      cap,
+      scaled,
+      clampedBy,
+    },
   }
 }
 

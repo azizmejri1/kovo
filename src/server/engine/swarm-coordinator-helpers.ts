@@ -37,6 +37,7 @@ import type {
   SwarmWorkerTurnDriver,
 } from './swarm-worker.ts'
 import { READ_SOURCE_TOOL } from './tools/registry.ts'
+import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -303,6 +304,27 @@ export function runCodeAuditorShard(
 }
 
 type SwarmEventSink = (kind: string, detail: Record<string, unknown>) => void
+
+/**
+ * Per-coordinator tool-result meter: per-tool result bytes into the run token telemetry (`topToolResultDrivers`; a
+ * byte-fitted page counts as a spill). The `llm.tool_result.bytes_recorded` seam event fires on power-of-two call
+ * counts (log-bounded volume).
+ */
+export function createToolResultMeter() {
+  const totals = { calls: 0, bytes: 0, budgetApplied: 0 }
+  return {
+    record(runId: string, tool: string, result: string, emit: SwarmEventSink): void {
+      const bytes = Buffer.byteLength(result, 'utf8')
+      const spilled = result.includes('"truncated":true')
+      recordToolResultSizeTelemetry({ runId, toolName: tool, bytes, spilled })
+      totals.calls += 1
+      totals.bytes += bytes
+      if (spilled) totals.budgetApplied += 1
+      const n = totals.calls
+      if ((n & (n - 1)) === 0) emit('llm.tool_result.bytes_recorded', { ...totals })
+    },
+  }
+}
 const unitKind = (u: SwarmWorkUnit): string => u.module.split('/')[1] ?? ''
 
 /**

@@ -158,11 +158,13 @@ describe('streaming Code Auditor inside SwarmCoordinator', () => {
       if (req.turn === 1)
         return {
           actions: [
+            // Gate A read-anchor: every blueprint's sink file is read before it is emitted.
+            { tool: 'read_source', path: 'src/reports.ts' },
+            { tool: 'read_source', path: 'src/export.ts' },
             blueprint('sqli', 'GET', '/api/reports/:id', 'src/reports.ts'),
             blueprint('ssrf', 'POST', '/api/export', 'src/export.ts'),
             blueprint('sqli', 'GET', '/api/reports/:id', 'src/reports.ts'), // duplicate
             { tool: 'http_send', origin: A, method: 'GET', path: '/' }, // refused: read-only
-            { tool: 'read_source', path: 'src/reports.ts' },
           ],
         }
       // No barrier: the auditor only continues once a hunter is already verifying a streamed blueprint.
@@ -230,7 +232,7 @@ describe('streaming Code Auditor inside SwarmCoordinator', () => {
     )
     assert.deepEqual(
       executed.filter(e => e.workerId === auditorId).map(e => e.tool),
-      ['read_source'],
+      ['read_source', 'read_source'],
     )
     for (const kind of ['swarm.code_auditor.started', 'swarm.code_auditor.finished']) {
       const toolNames = events.find(e => e.kind === kind)?.detail.toolNames
@@ -314,6 +316,7 @@ describe('runOption7V9Engine Code Auditor wiring', () => {
                 reasoningSurfaces.push([...req.toolNames])
                 return req.turn === 1
                   ? [
+                      { tool: 'read_source', path: 'reports.ts' } as never,
                       {
                         tool: 'emit_blueprint',
                         vulnClass: 'idor',
