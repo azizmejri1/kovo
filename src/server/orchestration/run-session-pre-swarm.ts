@@ -557,7 +557,10 @@ export function startAsyncPreSwarmStream(
   onEvent(
     'pre_swarm.async_stream_started',
     'Pre-swarm stage streams concurrently with the T=0 swarm launch.',
-    { ceilingMs: Number.isFinite(ceilingMs) ? ceilingMs : null, windowMs: Number.isFinite(windowMs) ? windowMs : null },
+    {
+      ceilingMs: Number.isFinite(ceilingMs) ? ceilingMs : null,
+      windowMs: Number.isFinite(windowMs) ? windowMs : null,
+    },
   )
   const done = runSessionPreSwarmStage(session, executed, {
     reserveForInvestigator: true,

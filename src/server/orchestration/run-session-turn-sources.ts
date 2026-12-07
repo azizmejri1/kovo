@@ -137,7 +137,9 @@ export function createLlmTurnSource(
       const factLog = seam.swarmRuntime?.factLog
       const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
       if (withFloor && !factLog)
-        throw new Error('Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.')
+        throw new Error(
+          'Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.',
+        )
       const preSwarm = withFloor && factLog ? startAsyncPreSwarmStream(session, executed) : null
       if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm.channel)
       const started = maybeRunV9Option7Engine(
