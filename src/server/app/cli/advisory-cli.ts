@@ -7,6 +7,8 @@
  *     marked uncertified, so the operator never loses a High/Critical finding.
  *   - `kovo advisory export --scan-dir <dir> [--run <id>] --advisory-out <dir> [--known-advisories <file>]` — offline
  *     re-export from a finished scan's SQLite using the latest saved patch proposal (zero LLM, zero network).
+ *   - `kovo advisory list --scan-dir <dir> [--run <id>]` — prints the run's exported bundle summaries
+ *     (`advisory.bundle.exported` projection via `listExportedAdvisoryBundles`).
  *
  * Nothing here submits anywhere: output is a local directory only (`autoSubmitted: false`).
  */
@@ -17,6 +19,7 @@ import { redactForExport } from '../../redact.ts'
 import { Store } from '../../store.ts'
 import {
   exportAdvisoryBundle,
+  listExportedAdvisoryBundles,
   loadKnownAdvisoriesFile,
   type AdvisoryExportResult,
   type KnownAdvisoryRecord,
@@ -154,9 +157,11 @@ export function exportAdvisoriesFromStore(opts: {
 }
 
 export interface AdvisoryCliOptions {
+  command: 'export' | 'list'
   scanDir: string
   runId?: string
-  advisoryOut: string
+  /** Required for `export`; unused by `list`. */
+  advisoryOut?: string
   knownAdvisoriesPath?: string
 }
 
@@ -164,6 +169,7 @@ export function formatAdvisoryCliHelp(): string {
   return [
     'Usage:',
     '  kovo advisory export --scan-dir <dir> --advisory-out <dir> [--run <id>] [--known-advisories <file>]',
+    '  kovo advisory list --scan-dir <dir> [--run <id>]',
     '',
     'Writes local, secret-redacted GitHub PVR advisory bundles for confirmed CVSS >= 7.0 findings of a finished scan',
     '(reviewStatus PENDING_HUMAN_SIGNOFF, autoSubmitted false). Nothing is submitted anywhere.',
@@ -171,24 +177,30 @@ export function formatAdvisoryCliHelp(): string {
     '  --run <id>                Run id (default: runId from <dir>/summary.json)',
     '  --advisory-out <dir>      Output directory for advisory bundles',
     '  --known-advisories <file> Offline OSV/GHSA JSON records for the duplicate check',
+    '`list` prints the JSON summaries of bundles already exported for the run.',
   ].join('\n')
 }
 
 export function parseAdvisoryCliArgs(argv: readonly string[]): AdvisoryCliOptions {
-  if (argv[0] !== 'export')
-    throw new Error('Expected "kovo advisory export". Run "kovo advisory --help".')
-  const opts: Partial<AdvisoryCliOptions> = {}
+  const command = argv[0]
+  if (command !== 'export' && command !== 'list')
+    throw new Error(
+      'Expected "kovo advisory export" or "kovo advisory list". Run "kovo advisory --help".',
+    )
+  const opts: Partial<AdvisoryCliOptions> = { command }
   for (let i = 1; i < argv.length; i += 2) {
     const flag = argv[i]!
     const val = argv[i + 1]
     if (val === undefined || val.startsWith('--')) throw new Error(`Missing value for ${flag}.`)
     if (flag === '--scan-dir') opts.scanDir = resolve(val)
     else if (flag === '--run') opts.runId = val.trim()
-    else if (flag === '--advisory-out') opts.advisoryOut = resolve(val)
-    else if (flag === '--known-advisories') opts.knownAdvisoriesPath = resolve(val)
+    else if (flag === '--advisory-out' && command === 'export') opts.advisoryOut = resolve(val)
+    else if (flag === '--known-advisories' && command === 'export')
+      opts.knownAdvisoriesPath = resolve(val)
     else throw new Error(`Unknown advisory flag: "${flag}".`)
   }
-  if (!opts.scanDir || !opts.advisoryOut)
+  if (!opts.scanDir) throw new Error(`kovo advisory ${command} requires --scan-dir <dir>.`)
+  if (command === 'export' && !opts.advisoryOut)
     throw new Error('kovo advisory export requires --scan-dir <dir> and --advisory-out <dir>.')
   return opts as AdvisoryCliOptions
 }
@@ -209,6 +221,12 @@ export function runAdvisoryCli(argv: readonly string[]): 0 | 1 {
         ? String(JSON.parse(readFileSync(summaryPath, 'utf8')).runId ?? '')
         : '')
     if (!runId) throw new Error('No --run given and no runId in <scan-dir>/summary.json.')
+    if (opts.command === 'list') {
+      storage = new Store(join(opts.scanDir, 'data'), { autoRecover: false })
+      console.log(JSON.stringify({ runId, bundles: listExportedAdvisoryBundles(storage, runId) }))
+      return 0
+    }
+    if (!opts.advisoryOut) throw new Error('kovo advisory export requires --advisory-out <dir>.')
     const knownAdvisories = opts.knownAdvisoriesPath
       ? loadKnownAdvisoriesFile(opts.knownAdvisoriesPath)
       : undefined

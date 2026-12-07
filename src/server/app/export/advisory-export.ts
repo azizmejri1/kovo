@@ -14,7 +14,7 @@
  * secret needles plus value-shape credential redaction (`redactForExport`, incl. encoded variants) before it is
  * written (owner-only modes). The optional OSV/GHSA duplicate check is offline: it compares against records the
  * operator supplies (`loadKnownAdvisoriesFile`). Each export emits `advisory.bundle.exported`, which
- * `listExportedAdvisoryBundles` (reports RPC) projects back.
+ * `listExportedAdvisoryBundles` (`kovo advisory list`) projects back.
  */
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'

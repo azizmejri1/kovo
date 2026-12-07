@@ -17,10 +17,9 @@ import {
   ADVISORY_REVIEW_STATUS,
   exportAdvisoryBundle,
   findDuplicateAdvisories,
+  listExportedAdvisoryBundles,
   normalizeKnownAdvisories,
 } from '../src/server/app/export/advisory-export.ts'
-import { reportsRpc } from '../src/server/app/rpc/reports.ts'
-import type { ActionContext } from '../src/server/app/action-context.ts'
 import { Execution, isGate6AdvisoryEligible } from '../src/server/execution.ts'
 import { Store, type PatchProposal } from '../src/server/store.ts'
 import { parseCliArgs } from '../scripts/cli.ts'
@@ -281,8 +280,7 @@ test('Gate-6 auto-certification wiring: High finding patched + bundled, Medium n
   const kinds = storage.eventsAfter(runId, 0).map(e => e.kind)
   assert.ok(kinds.includes('remediation.gate6.auto_certified'))
   assert.ok(kinds.includes('advisory.bundle.exported'))
-  const ctx = { store: () => storage } as unknown as ActionContext
-  const listed = reportsRpc.listAdvisoryBundles(ctx, { runId })
+  const listed = listExportedAdvisoryBundles(storage, runId)
   assert.equal(listed.length, 1)
   assert.equal(listed[0]!.findingId, highId)
   assert.equal(listed[0]!.autoSubmitted, false)
@@ -353,6 +351,12 @@ test('offline OSV/GHSA dedupe flags package + CWE overlap and the CLI re-exports
   assert.deepEqual(direct.summary?.duplicateIds, ['GHSA-aaaa-bbbb-cccc'])
 
   assert.throws(() => parseAdvisoryCliArgs(['export', '--scan-dir', dir]), /--advisory-out/)
+  assert.throws(() => parseAdvisoryCliArgs(['list', '--run', runId]), /--scan-dir/)
+  assert.throws(
+    () => parseAdvisoryCliArgs(['list', '--scan-dir', dir, '--advisory-out', outDir]),
+    /Unknown advisory flag/,
+  )
+  assert.equal(parseAdvisoryCliArgs(['list', '--scan-dir', dir]).command, 'list')
   assert.equal(parseCliArgs(['--origin', ORIGIN, '--advisory-out', outDir]).advisoryOut, outDir)
   assert.throws(
     () => parseCliArgs(['--origin', ORIGIN, '--known-advisories', join(dir, 'k.json')]),
@@ -360,7 +364,8 @@ test('offline OSV/GHSA dedupe flags package + CWE overlap and the CLI re-exports
   )
   close()
   const log = console.log
-  console.log = () => undefined
+  const printed: string[] = []
+  console.log = (line: unknown) => void printed.push(String(line))
   try {
     assert.equal(
       runAdvisoryCli([
@@ -374,8 +379,16 @@ test('offline OSV/GHSA dedupe flags package + CWE overlap and the CLI re-exports
       ]),
       0,
     )
+    assert.equal(runAdvisoryCli(['list', '--scan-dir', dir, '--run', runId]), 0)
   } finally {
     console.log = log
   }
   assert.equal(readdirSync(join(dir, 'cli-out')).length, 1)
+  const listedOut = JSON.parse(printed.at(-1)!) as {
+    runId: string
+    bundles: { findingId: string; autoSubmitted: boolean }[]
+  }
+  assert.equal(listedOut.runId, runId)
+  assert.ok(listedOut.bundles.length >= 1)
+  assert.ok(listedOut.bundles.every(b => b.findingId === highId && b.autoSubmitted === false))
 })
