@@ -56,6 +56,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClaudeInvocation, HANDOFF_EXIT_CODE, HANDOFF_FILENAME, RESEARCH_HANDOFF_DIRNAME } from './dispatch-worker.mjs'
 import { registerWorkerExit, registerWorkerStart, runDispatch } from './dispatch-worker.mjs'
 import { DEFAULT_AUTO_REPAIR, MAX_AUTO_REPAIR, parseDagManifest, repairMergeFailedRow, runDagDispatch } from './lib/kovo-dispatch-dag.mjs'
+import { PREFLIGHT_REVIEW_USAGE, PREMERGE_FLAGS, premergeJobCtx, premergePlan } from './lib/kovo-dispatch-preflight-review.mjs'
+import { runPreMergeChain, validatePremergeOpts } from './lib/kovo-dispatch-preflight-review.mjs'
 import { DEFAULT_RED_LOCK_WAIT_SEC, MAX_RED_LOCK_WAIT_SEC } from './lib/kovo-dispatch-dag.mjs'
 import { MERGE_BATCH_SCRIPT, MERGE_LOCK_NAME, MERGE_LOCK_TIMEOUT_MS, MERGE_REMOTE_GATE } from './lib/kovo-dispatch-results.mjs'
 import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './lib/kovo-dispatch-results.mjs'
@@ -109,11 +111,12 @@ const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kerne
 
 export const USAGE = `Usage:
   node scripts/kovo-dispatch.mjs --stream <name> --prompt-file <path> [--model opus|fable]
-      [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge]
-      [--kernel-review] [--timeout-sec <n>] [--dry-run] [--target-mirror <dir>] [--job-kind <kind>] [--lane <lane>]
+      [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge | --enqueue-merge]
+      [--kernel-review] [--preflight-review] [--timeout-sec <n>] [--dry-run] [--target-mirror <dir>] [--job-kind <kind>]
+      [--lane <lane>]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
       [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
-      [--target-branch <ref> [--promote-main]]
+      [--target-branch <ref> [--promote-main]] [--preflight-review] [--enqueue-merge]
 
 One declarative Claude Code dispatcher for the compute pool (local + kovo-worker-1). Every job (a
 single job too) is placed by scripts/pool-scheduler.mjs on the node with the most headroom and runs
@@ -156,6 +159,7 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
                          independent claude-opus-5-5 session runs the R3-05 review on agents/<stream>, then
                          check-kernel-review.ts (--base main and --fail-on-pending) must pass, else the job
                          fails closed and never merges. Per job: "kernelReview": true|false.
+${PREFLIGHT_REVIEW_USAGE.trimEnd()}
   --timeout-sec <n>      Kill a job (or --dag cmd job) still running after n seconds (exit ${TIMEOUT_EXIT_CODE}).
   --red-lock-wait-sec <n> --dag: a job whose merge is blocked by main-red.lock waits up to n seconds
                          (default ${DEFAULT_RED_LOCK_WAIT_SEC}; DAG_WAIT_RED_MAIN) for the lock to clear, then
@@ -249,6 +253,8 @@ function normalizeTargetMirror(dir, mode, { baseDir, where, stream }) {
 
 const SINGLE_FLAGS = { '--stream': 'stream', '--prompt-file': 'promptFile', '--model': 'model', '--mode': 'mode', '--out': 'out' }
 Object.assign(SINGLE_FLAGS, { '--target-mirror': 'targetMirror', '--job-kind': 'jobKind', '--lane': 'lane' })
+const BOOL_FLAGS = { '--dry-run': 'dryRun', '--auto-merge': 'autoMerge', '--kernel-review': 'kernelReview' }
+Object.assign(BOOL_FLAGS, { '--promote-main': 'promoteMain' }, PREMERGE_FLAGS)
 
 function intFlag(flag, v, min, max) {
   if (!/^\d{1,7}$/.test(v) || Number(v) < min || Number(v) > max) {
@@ -288,10 +294,7 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
       return argv[++i]
     }
     if (flag === '-h' || flag === '--help') opts.help = true
-    else if (flag === '--dry-run') opts.dryRun = true
-    else if (flag === '--auto-merge') opts.autoMerge = true
-    else if (flag === '--kernel-review') opts.kernelReview = true
-    else if (flag === '--promote-main') opts.promoteMain = true
+    else if (BOOL_FLAGS[flag]) opts[BOOL_FLAGS[flag]] = true
     else if (flag === '--target-branch') opts.targetBranch = take()
     else if (SINGLE_FLAGS[flag]) single[SINGLE_FLAGS[flag]] = take()
     else if (flag === '--batch') batch = take()
@@ -329,6 +332,7 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
   }
   opts.pool ??= poolOffByEnv(env) ? 'local' : 'auto'
   validateTargetOpts(opts)
+  validatePremergeOpts(opts, KovoDispatchUsageError)
   return opts
 }
 
@@ -643,6 +647,7 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
     autoMerge: mainMerge,
     autoRepair: repairBudget(opts, mainMerge),
     batchMerge,
+    premerge: premergePlan(opts),
     targetBranch: target
       ? {
           ref: target, from: ctx.targetFrom ?? target, baseSha: ctx.headSha, intMerge: Boolean(opts.autoMerge),
@@ -946,7 +951,7 @@ export async function runJobDoneWithResume(argv, deps = {}) {
     }
     if (job?.resume) syncResumeWorktree(job.stream, job.resume, { git: deps.git, say: (l) => stderr.write(`${l}\n`) })
   }
-  return runJobDone(argv, { preGateOxfmt: preGateOxfmtWithScratch, ...deps })
+  return runJobDone(argv, { preGateOxfmt: preGateOxfmtWithScratch, runKernelReview: runPreMergeChain, ...deps })
 }
 
 /** run-batch + job-done hooks + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
@@ -963,7 +968,7 @@ async function executePlan(plan, opts, deps) {
     plan.jobs.map((j) => [
       j.stream,
       { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null,
-        autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred), kernelReview: Boolean(j.kernelReview),
+        autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred), ...premergeJobCtx(j, plan.premerge),
         ...(j.resume?.detachDuringRemote ? { resume: { branch: j.branch, worktree: j.resume.worktree } } : {}) },
     ]),
   )
@@ -995,10 +1000,10 @@ async function executePlan(plan, opts, deps) {
       let exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(readOr(bj.logPath, '')))
       let detail = hook?.detail ?? null
       // BH7-07: a clean job whose job-done hook crashed (no result file) never merged / wrote --out: fail closed.
-      if (!hook && exit === 0 && (p.autoMerge || p.targetMerge || p.out)) {
+      if (!hook && exit === 0 && (p.autoMerge || p.targetMerge || p.out || (plan.premerge && p.branch))) {
         exit = 1
         detail = 'job-done-hook-failed'
-        const what = p.autoMerge || p.targetMerge ? 'merge' : '--out'
+        const what = p.autoMerge || p.targetMerge ? 'merge' : p.out ? '--out' : 'preflight review'
         stderr.write(`[kovo-dispatch] JOB_DONE_HOOK_FAILED job=${bj.name} (no result; ${what} did not run)\n`)
       }
       return {
