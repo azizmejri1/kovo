@@ -41,7 +41,11 @@ import {
   sinkHypothesisTransport,
   SWARM_BLUEPRINT_UNIT_PREFIX,
 } from './swarm-blackboard.ts'
-import { computeExprProveRecipe, queryDiffProveRecipe } from './swarm-unit-planning.ts'
+import {
+  boundaryProveRecipeOf,
+  computeExprProveRecipe,
+  queryDiffProveRecipe,
+} from './swarm-unit-planning.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 
@@ -106,6 +110,13 @@ function familyModeDProveRecipe(family: string): string | null {
   if (family === 'authentication') return `CWE-306: ${MISSING_AUTH_PROVE_RECIPE}`
   return null
 }
+
+/**
+ * Outbound-fetch (`ctx.prove.oob` + readback / IMDS) or file-boundary (`ctx.prove.fileBoundary`) recipe of one
+ * hypothesis, keyed by its family, kind, or suggested oracle (a `high_impact` family carries both shapes by kind).
+ */
+const boundaryRecipeOf = (h: CompiledSinkHypothesis): string | null =>
+  boundaryProveRecipeOf(h.family) ?? boundaryProveRecipeOf(h.kind) ?? boundaryProveRecipeOf(h.suggestedOracle)
 
 function renderHypothesisBlock(
   h: CompiledSinkHypothesis,
@@ -172,12 +183,14 @@ export function buildUnitSinkDossier(
   const multiFamily = new Set(primary.map(h => h.family)).size >= 2
   const recipeFamilies = new Set<string>()
   // A family's recipe is rendered once, on its first rendered block (only where the unit's own rule may not teach it);
-  // an auth-state transition always carries the ctx.prove.authTakeover recipe (no unit rule teaches it).
+  // an auth-state transition / outbound-fetch / file-boundary sink always carries its recipe (no unit rule teaches it).
   const recipeKey = (h: CompiledSinkHypothesis): string =>
-    isAuthTakeoverClass(h.kind) ? h.kind : h.family
+    isAuthTakeoverClass(h.kind) ? h.kind : (boundaryRecipeOf(h) ?? h.family)
   const recipeFor = (h: CompiledSinkHypothesis, enabled: boolean): string | null => {
     if (recipeFamilies.has(recipeKey(h))) return null
     if (isAuthTakeoverClass(h.kind)) return AUTH_TAKEOVER_PROVE_RECIPE
+    const boundary = boundaryRecipeOf(h)
+    if (boundary) return boundary
     return enabled ? familyModeDProveRecipe(h.family) : null
   }
   for (const h of primary) {

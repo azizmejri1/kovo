@@ -11,7 +11,9 @@ import {
   isAuthTakeoverClass,
 } from '../verify/compiler/auth-takeover-hints.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
+import { sinkClassOfKind } from '../discovery/audit/sink-high-impact-families.ts'
 import {
+  fileBoundaryAliasHint,
   normalizeComputeExprAlias,
   normalizeQueryDiffAlias,
 } from '../verify/compiler/non-authz-script-hints.ts'
@@ -277,6 +279,42 @@ export const queryDiffProveRecipe = (oracle: QueryDiffOracle = 'sqli_boolean'): 
   'base + delimiter + predicate + comment, so never wrap placeholders in extra combinators or comments. ' +
   'Never settle it with a run_sandbox_script scriptRunId.'
 
+/**
+ * Mode D outbound-fetch (SSRF) proof recipe: only `ctx.prove.oob` inside ONE `verify_finding({ oracle: "ssrf", script })`
+ * mints the HMAC canary with its inert control twin and the K4 boundary tier (readback / IMDS). A blind sandbox
+ * `ctx.oob.mint()` callback has neither and fails closed as `oob_external_blind_webhook_only`.
+ */
+export const ssrfProveRecipe = (): string =>
+  'Mode D recipe (outbound fetch / ssrf): verify_finding({ oracle: "ssrf", script }) ONLY - omit scriptRunId and ' +
+  'exchangeIds, and never ctx.oob.mint() (a blind sandbox callback has no inert control twin or readback and fails ' +
+  "oob_external_blind_webhook_only). await ctx.prove.oob({ vulnClass: 'ssrf', inject: { target: '/<route>', method, " +
+  "body: { url: '{{readbackJsonUrl}}' }, persona: '<non-owner>', readback: { target: '/<route>/{{probe.id}}' } } }) " +
+  "so the fetched canary body is read back (2-step readback), or set url to '{{imdsUrl}}' for an internal-boundary " +
+  'hit. Never settle it with a run_sandbox_script scriptRunId.'
+
+/** Mode D path-traversal / archive-slip proof recipe: only `ctx.prove.fileBoundary` stamps the lab FS sentinel. */
+export const fileBoundaryProveRecipe = (): string =>
+  'Mode D recipe (file_boundary / path_traversal): verify_finding({ script }) ONLY - omit scriptRunId and exchangeIds. ' +
+  "await ctx.prove.fileBoundary({ mode: 'out_of_root_read', persona: '<non-owner>', baseline, control, variant: " +
+  "{ path } }) with enough '../' segments before {{sentinelPath}} (or the absolute {{sentinelPath}}); writes / archive " +
+  "extraction use mode 'out_of_root_write' | 'archive_slip' with {{sentinelDir}}/{{fileNonce}}. Never settle it " +
+  'with a run_sandbox_script scriptRunId.'
+
+/**
+ * Structural boundary-oracle recipe of one class label (oracle id, vulnClass, sink family, hypothesis kind or sink
+ * class): the `ssrf` oracle or an `outbound_*` family / kind / sink class -> `ssrfProveRecipe`; a file-boundary alias
+ * or the `path_archive` sink class -> `fileBoundaryProveRecipe`; else null.
+ */
+export function boundaryProveRecipeOf(label: string | null | undefined): string | null {
+  const t = label?.trim().toLowerCase().split(' ')[0] ?? ''
+  if (!t) return null
+  const sinkClass = sinkClassOfKind(t)
+  if (t === 'ssrf' || t.startsWith('outbound_') || sinkClass === 'outbound_fetch') return ssrfProveRecipe()
+  if (fileBoundaryAliasHint(t) !== null || t === 'path_archive' || sinkClass === 'path_archive')
+    return fileBoundaryProveRecipe()
+  return null
+}
+
 const MAX_SUMMARY_CHARS = 240 // kovo-cap: render:blackboard-summary-excerpt
 /** Bounded blackboard / brief excerpt (explicit `…` suffix when clipped). */
 export const clipSummary = (value: string): string =>
@@ -295,6 +333,7 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
     isAuthTakeoverClass(b.vulnClass) ||
     isAuthTakeoverClass(b.oracleId?.split(' ')[0]) ||
     b.oracleId?.includes('prove.authTakeover') === true
+  const boundary = boundaryProveRecipeOf(b.vulnClass) ?? boundaryProveRecipeOf(b.oracleId)
   return [
     `Exploit Blueprint (white-box Code Auditor, ${b.vulnClass}): ${b.method} ${b.endpoint} on ${b.origin} reaches ` +
       `sink ${sink}.`,
@@ -314,7 +353,10 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
           : qdOracle
             ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${qdOracle}", script }); ` +
               `${queryDiffProveRecipe(qdOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
-            : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
+            : boundary
+              ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ script }); ${boundary} ` +
+                'On reject follow its nextHint. complete() only after a verify_finding verdict.'
+              : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
               'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
   ]
     .filter(Boolean)
@@ -323,7 +365,8 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
 
 /**
  * Mode D recipe suffix of a Tier-0 `hyp/*` unit brief, chosen by its sink family / hypothesis kinds: CWE-306, an
- * auth-state transition (`ctx.prove.authTakeover`), compute_expr, or query_differential ('' for the rest).
+ * auth-state transition (`ctx.prove.authTakeover`), compute_expr, query_differential, or an outbound-fetch / file-boundary
+ * sink (`ctx.prove.oob` / `ctx.prove.fileBoundary`; '' for the rest).
  */
 export function hypothesisUnitRecipe(family: string, kinds: ReadonlySet<string>): string {
   if (family === 'authentication' || kinds.has('missing_authentication'))
@@ -335,7 +378,8 @@ export function hypothesisUnitRecipe(family: string, kinds: ReadonlySet<string>)
     return ` Auth-state transition: confirm the transition handler with read_source, then ${AUTH_TAKEOVER_PROVE_RECIPE}`
   if (family === 'expression_eval') return ` ${computeExprProveRecipe('ssti')}`
   if (family === 'query_injection') return ` ${queryDiffProveRecipe('sqli_boolean')}`
-  return ''
+  const boundary = [family, ...kinds].map(boundaryProveRecipeOf).find(Boolean)
+  return boundary ? ` ${boundary}` : ''
 }
 
 /** Run-unique claim key of one origin/module work unit (re-exported by `swarm-blackboard.ts`). */

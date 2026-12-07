@@ -43,7 +43,7 @@ import { claimProbeExchangeId, roleTaggedClaimSteps, type ReplayTranscriptExchan
 import { createUniversalProveSinkTap, persistConfirmedScriptProofFinding, settleUniversalWithScriptReceipt } from './script-proof-finding.ts'
 import type { V9LiveMetrics, LiveRunGraph } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
-import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
+import { classifyV9VerifyRejection, type V9VerifyRejectCodes, withOobBoundaryPivot } from './verify-reject-telemetry.ts'
 import { tapAdjudicationOutcome, tapScriptProofRejection } from './verify-reject-leads.ts'
 import type { LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
 import type { ExploreCapturedWireStore } from '../verify/rpc/explore-rpc-captured.ts'
@@ -156,9 +156,12 @@ function adjudicateScriptProofWithPreflight(input: Parameters<typeof adjudicateS
   return adjudicateScriptProofTranscript({ ...input, onPreflightDrained: d => { drainedPreflights.set(input.proof, d) } })
 }
 
+type ScriptRejectDiag = { readonly stderrPreview?: string; readonly usageHint?: string }
+type ScriptRejectAdj = ScriptProofAdjudication | null
 /**
  * A rejected claim-less script whose host `ctx.prove.*` preflight already named the defect: its exact reason and
  * actionable hint (verbatim, never clipped) replace the `claims_missing` boilerplate and the generic class hint.
+ * A blind-webhook OOB boundary rejection keeps its exact `failedStage` and the Mode D `ctx.prove.oob` pivot hint.
  */
 function preflightRejectDiagnostics(
   adj: ScriptProofAdjudication | null,
@@ -166,12 +169,13 @@ function preflightRejectDiagnostics(
   secrets: readonly NamedSecret[],
   scriptHint: string,
   classAware: boolean,
-): { readonly reason: string | null; readonly diag: { readonly stderrPreview?: string; readonly usageHint?: string } } {
-  const diag = extractRedactedScriptDiagnostics(proof, secrets, scriptHint, classAware)
-  if (adj) return { reason: null, diag }
-  const drained = drainedPreflights.get(proof)
+  codes: V9VerifyRejectCodes,
+): { readonly reason: string | null; readonly diag: ScriptRejectDiag; readonly codes: V9VerifyRejectCodes; readonly adj: ScriptRejectAdj } {
+  const base = extractRedactedScriptDiagnostics(proof, secrets, scriptHint, classAware)
+  const drained = adj ? undefined : drainedPreflights.get(proof)
   const hint = drained?.hint ? redact(drained.hint, secrets).trim() : ''
-  return { reason: drained?.reason || scriptPreflightReason(proof.verdict), diag: hint ? { ...diag, usageHint: hint } : diag }
+  const reason = adj ? null : drained?.reason || scriptPreflightReason(proof.verdict)
+  return { reason, ...withOobBoundaryPivot({ codes, diag: hint ? { ...base, usageHint: hint } : base, adj }, [proof.verdict, adj]) }
 }
 
 export interface VerifyScriptSubmissionBudget { readonly cap: number; readonly used: number; readonly remaining: number; readonly source: 'operator_run_budget' }
@@ -538,8 +542,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           rejectedScriptDigests.add(scriptLoopKey)
           const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
           tapScriptProofRejection(deps.leadTap, adj, proof, args.vulnClass) // C19 W1 silent tap (response unchanged)
-          const pf = preflightRejectDiagnostics(adj, proof, secrets, scriptHint, classHint !== null)
-          const rejected = reject(null, pf.reason ?? rawReason, codes, pf.diag, undefined, adj)
+          const pf = preflightRejectDiagnostics(adj, proof, secrets, scriptHint, classHint !== null, codes)
+          const rejected = reject(null, pf.reason ?? rawReason, pf.codes, pf.diag, undefined, pf.adj)
           const witnessFallback = scriptWitnessFallback(proof, adj, run.id) // C25 Mode-D: host witness replay, not claims_missing
           return witnessFallback ? { ...rejected, witnessFallback } : rejected
         }

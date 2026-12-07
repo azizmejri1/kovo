@@ -87,3 +87,50 @@ export function classifyV9VerifyRejection(input: {
   }
   return { failedStage, rejectedBy }
 }
+
+/**
+ * Kernel OOB custody boundary codes that ARE the failed stage (fixed table). The single-hop receipt rule and the
+ * `oob_custody` kernel prefix their rejection with the code, but script-proof classification relabels the verdict
+ * (`receipt_unbuildable`, `baseline_unhealthy`, ...); the code is matched as a whole token, never derived from text.
+ */
+const OOB_BOUNDARY_STAGE_RE = /(?:^|[^a-z0-9_])(oob_external_blind_webhook_only)(?![a-z0-9_])/
+
+/** Mode D pivot for a blind external callback: the host-brokered `ctx.prove.oob` readback / IMDS boundary tier. */
+export const OOB_BLIND_WEBHOOK_PIVOT_HINT =
+  'Blind callback, no K4 boundary tier. Pivot: Mode D verify_finding({ oracle: "ssrf", script }) with ' +
+  "await ctx.prove.oob({ vulnClass: 'ssrf', inject: { target, method, body: { url: '{{readbackJsonUrl}}' }, " +
+  "persona: '<non-owner>', readback: { target: '/<route>/{{probe.id}}' } } }) or url '{{imdsUrl}}'; no ctx.oob.mint()."
+
+/** Verdict fields scanned for the boundary code: bare strings, or an object's enum `reason` / `rejectedBy` / `detail`. */
+const boundaryFieldTexts = (f: unknown): readonly unknown[] =>
+  f && typeof f === 'object'
+    ? [(f as { reason?: unknown }).reason, (f as { rejectedBy?: unknown }).rejectedBy, (f as { detail?: unknown }).detail]
+    : [f]
+
+/** The boundary stage code carried by any verdict field, else null. */
+export function oobBoundaryStageOf(fields: readonly unknown[]): string | null {
+  for (const t of fields.flatMap(boundaryFieldTexts)) {
+    const m = typeof t === 'string' ? OOB_BOUNDARY_STAGE_RE.exec(t.toLowerCase()) : null
+    if (m) return m[1]!
+  }
+  return null
+}
+
+/**
+ * Preserve an OOB custody boundary rejection as its exact `failedStage` and replace the usage / recovery hint with the
+ * Mode D `ctx.prove.oob` pivot when any verdict field (verdict, adjudication, reason) carries the boundary code; the
+ * classified rejection is returned unchanged otherwise.
+ */
+export function withOobBoundaryPivot<D extends { readonly usageHint?: string }, A extends { readonly recoveryHint?: string }>(
+  rejection: { readonly codes: V9VerifyRejectCodes; readonly diag: D; readonly adj: A | null },
+  fields: readonly unknown[],
+): { readonly codes: V9VerifyRejectCodes; readonly diag: D; readonly adj: A | null } {
+  const stage = oobBoundaryStageOf(fields)
+  if (!stage) return rejection
+  const { codes, diag, adj } = rejection, usageHint = OOB_BLIND_WEBHOOK_PIVOT_HINT
+  return {
+    codes: { failedStage: stage, rejectedBy: codes.rejectedBy },
+    diag: { ...diag, usageHint },
+    adj: adj ? { ...adj, recoveryHint: usageHint } : null,
+  }
+}
