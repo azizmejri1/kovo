@@ -54,7 +54,11 @@ import type { VerifyRpcSessionOptions, RpcPayload, AuthCapabilityActor } from '.
 import { VERIFY_RPC_SDK_VERSION } from './verify-rpc-session.ts'
 import { CAP_BODY_KEY_RE, CAP_BODY_FORBIDDEN_KEYS, isJsonObject } from './verify-rpc-exchange.ts'
 import { VerifyRpcCapabilityBase } from './verify-rpc-capability.ts'
-import { handlePromoteCapability, handleUniversalProve } from './universal-prove-handlers.ts'
+import {
+  HOST_RAW_WIRE_PATH,
+  handlePromoteCapability,
+  handleUniversalProve,
+} from './universal-prove-handlers.ts'
 import { handleProveHighImpact, routesToHighImpactProve } from './prove-high-impact-handlers.ts'
 
 export { VERIFY_RPC_SDK_VERSION, VERIFY_SDK_HEADER } from './verify-rpc-session.ts'
@@ -179,7 +183,11 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
 
   protected async dispatch(payload: RpcPayload, nonce: string): Promise<unknown> {
     const op = payload.op
-    const args = asRecord(payload.args) ?? {}
+    const rawArgs = asRecord(payload.args) ?? {}
+    // Strip any worker-supplied `rawWirePath` key; raw wire paths are host-only (symbol-stamped).
+    const args = Object.hasOwn(rawArgs, 'rawWirePath')
+      ? Object.fromEntries(Object.entries(rawArgs).filter(([k]) => k !== 'rawWirePath'))
+      : rawArgs
     if (op === 'hello') {
       const clientSdk = typeof args.sdkVersion === 'string' ? args.sdkVersion.trim() : ''
       if (clientSdk !== VERIFY_RPC_SDK_VERSION) throw new Error(`Verification SDK version mismatch: expected ${VERIFY_RPC_SDK_VERSION}, got ${clientSdk || '<missing>'}.`)
@@ -263,6 +271,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     const role = rawRole === undefined ? undefined : normalizeSessionGroupRole(rawRole) // descriptive arm labels → canonical group
     if (rawRole !== undefined && !role) throw new Error(`Invalid session group role "${rawRole.slice(0, 64)}"; expected one of: ${SESSION_GROUP_ROLE_HINT}.`)
     const authMutation = parseVerifyAuthMutation(args.authMutation, persona)
+    const hostRawWirePath = (args as Record<PropertyKey, unknown>)[HOST_RAW_WIRE_PATH] === true
     const brokerRequest: BrokerHttpRequest = {
       origin, method: method as BrokerHttpRequest['method'], pathAndQuery: rawPath,
       ...(Object.keys(headers).length ? { headers } : {}),
@@ -272,6 +281,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
       ...(role ? { sessionGroupRole: role as BrokerHttpRequest['sessionGroupRole'] } : {}),
       ...(authMutation ? { authMutation: authMutation as BrokerHttpRequest['authMutation'] } : {}),
       ...(typeof args.followRedirects === 'boolean' ? { followRedirects: args.followRedirects } : {}),
+      ...(hostRawWirePath ? { rawWirePath: true, followRedirects: false } : {}),
       ...(typeof args.probeClass === 'string' ? { probeClass: args.probeClass } : {}),
       runId: this.options.runId,
       assignmentId: this.options.assignmentId,

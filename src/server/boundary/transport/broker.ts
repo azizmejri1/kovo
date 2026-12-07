@@ -9,6 +9,7 @@ import {
   type ApprovalPolicy, type ApprovedEndpointPattern, type CapabilityTier,
 } from '../../../domain.ts'
 import { EgressGateway } from '../egress/gateway.ts'
+import { bindRawWirePath, rawWirePathOf } from '../egress/gateway-http1.ts'
 import { type StateChangeApprovalContext } from './approval-judge.ts'
 import { type CanaryBroker, type SecondOrderStore } from './canary-broker.ts'
 import { personaSecrets, type ResolvedPersona } from '../custody/vault.ts'
@@ -83,6 +84,8 @@ export type Transport = (
     tenantId?: string | null
     /** H-2: Optional kill-switch instance. */
     killSwitch?: GlobalKillSwitch
+    /** Host-only local-lab raw wire request-target set strictly by admission (`prove.fileBoundary`). */
+    rawPath?: string
   },
 ) => Promise<RawHttpResponse>
 
@@ -278,8 +281,13 @@ function defaultTransport(
     rejectUnauthorized?: boolean
     tenantId?: string | null
     killSwitch?: GlobalKillSwitch
+    rawPath?: string
   },
 ): Promise<RawHttpResponse> {
+  const wireUrl =
+    options?.rawPath && !rawWirePathOf(url)
+      ? bindRawWirePath(new URL(url.href), options.rawPath)
+      : url
   const headers: Record<string, string> = {
     Host: url.host,
     Accept: 'text/html, application/json;q=0.9, */*;q=0.1',
@@ -293,7 +301,7 @@ function defaultTransport(
   if (options?.body !== undefined) {
     headers['Content-Length'] = String(Buffer.byteLength(options.body))
   }
-  return EgressGateway.egressRawHttp1(url, address, {
+  return EgressGateway.egressRawHttp1(wireUrl, address, {
     method: options?.method ?? 'GET',
     headers,
     body: options?.body,

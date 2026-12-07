@@ -10,6 +10,7 @@ import { pipeline } from 'node:stream'
 import type { Duplex } from 'node:stream'
 import type { PublicAddress, RawHttpResponse, TlsMetadata } from './broker.ts'
 import { cloneNullProtoHeaders, parseRawHeadersNullProto } from '../egress/gateway.ts'
+import { rawWirePathOf } from '../egress/gateway-http1.ts'
 import { applyHeaderProfile, defaultUserAgent, TransportConfigError } from './transport-config.ts'
 import type { EgressProxy, MtlsMaterial, TransportConfig } from './transport-config.ts'
 import { decompressStream } from './transport-h2.ts'
@@ -59,10 +60,11 @@ export async function openProxyHttp1Route(
 ): Promise<ProxyHttp1Route> {
   const isHttps = url.protocol === 'https:'
   const port = url.port ? Number(url.port) : isHttps ? 443 : 80
+  const rawPath = rawWirePathOf(url)
   let socket: NetSocket | undefined
   let requestHost = proxy.host
   let requestPort = proxy.port
-  let requestPath = `${url.pathname}${url.search}`
+  let requestPath = rawPath ?? `${url.pathname}${url.search}`
   let extraHeaders: Record<string, string> = {}
 
   if (isHttps) {
@@ -85,7 +87,7 @@ export async function openProxyHttp1Route(
     headers.host = url.host
   } else if (proxy.protocol === 'http:') {
     // Plain HTTP through an HTTP proxy: absolute-form request line.
-    requestPath = url.href
+    requestPath = rawPath ? `${url.origin}${rawPath}` : url.href
     headers.host = url.host
     if (proxy.authorization) extraHeaders['proxy-authorization'] = proxy.authorization
   } else if (proxy.protocol === 'https:') {

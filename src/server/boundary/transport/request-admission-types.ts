@@ -109,6 +109,8 @@ export interface AdmissionRequest {
   origin: string
   method?: string
   pathAndQuery?: string
+  /** Host-only local-lab opt-in to preserve raw relative/encoded path segments on `kind: 'http'`. */
+  rawWirePath?: boolean
   headers?: Record<string, string>
   body?: string
   multipartParts?: readonly MultipartBodyPart[]
@@ -155,6 +157,8 @@ export interface AdmissionDecision {
   normalizedMethod: string
   normalizedOrigin: string | null
   normalizedPath: string
+  /** Verbatim wire request-target preserved ONLY for admitted host-only local-lab `rawWirePath` HTTP requests. */
+  rawPath?: string
   localLab?: boolean
   parsedUrl?: URL
   classification?: RequestMutationClassification

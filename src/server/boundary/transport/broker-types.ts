@@ -98,6 +98,8 @@ export interface BrokerHttpRequest {
   assignmentId?: string
   scopeRevision?: number
   followRedirects?: boolean
+  /** Host-only local-lab opt-in to preserve un-normalized path segments on the HTTP wire (`prove.fileBoundary`). */
+  rawWirePath?: boolean
   /** v6: explicit staging setup/cleanup hook context (scope-policy). */
   scopeHook?: ScopeHook
   secrets?: readonly NamedSecret[]

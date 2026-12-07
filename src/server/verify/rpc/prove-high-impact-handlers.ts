@@ -40,6 +40,7 @@ import {
 import { fileBoundarySentinelGate } from './file-boundary-sentinel-gate.ts'
 import { resolveProveCaptures } from './prove-capture-fork.ts'
 import {
+  HOST_RAW_WIRE_PATH,
   armArgs,
   mustWitness,
   rec,
@@ -163,9 +164,17 @@ const sendArm = async (
   role: 'control' | 'probe',
   nonce: string,
   dfltFollow?: boolean,
+  rawWirePath?: boolean,
 ): Promise<string> => {
-  const f = typeof rec(spec).followRedirects === 'boolean' ? rec(spec).followRedirects : dfltFollow
-  const opts = f !== undefined ? { followRedirects: f } : {}
+  const f = rawWirePath
+    ? false
+    : typeof rec(spec).followRedirects === 'boolean'
+      ? rec(spec).followRedirects
+      : dfltFollow
+  const opts: Arm = {
+    ...(f !== undefined ? { followRedirects: f } : {}),
+    ...(rawWirePath ? { [HOST_RAW_WIRE_PATH]: true } : {}),
+  }
   return (
     await host.send(
       { ...requestArgs(spec, dflt), ...actor, ...opts, sessionGroupRole: role },
@@ -214,23 +223,11 @@ async function fileReadRound(
 ): Promise<RoundOutcome> {
   const actor = armArgs(host, args.arm ?? args.persona).args
   const vars = { [SENTINEL_PATH]: view.readPath, [SENTINEL_DIR]: view.writeDir }
-  const base = await sendArm(
-    host,
-    renderLeaves(args.baseline, vars),
-    'GET',
-    actor,
-    'control',
-    nonce,
-  )
-  const ctl = await sendArm(host, renderLeaves(args.control, vars), 'GET', actor, 'control', nonce)
-  const variant = await sendArm(
-    host,
-    renderLeaves(args.variant, vars),
-    'GET',
-    actor,
-    'probe',
-    nonce,
-  )
+  const send = (spec: unknown, role: 'control' | 'probe') =>
+    sendArm(host, renderLeaves(spec, vars), 'GET', actor, role, nonce, false, true)
+  const base = await send(args.baseline, 'control')
+  const ctl = await send(args.control, 'control')
+  const variant = await send(args.variant, 'probe')
   const verdict = evaluateFileBoundaryOracle({
     mode: 'out_of_root_read',
     sentinel: attestSentinel(host, view, null),

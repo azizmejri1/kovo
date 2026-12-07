@@ -5,6 +5,7 @@
  * Split out of `broker.ts` (behavior-preserving). `RequestBroker` in `./broker.ts` is the only concrete subclass.
  */
 import { isLocalLabAutoApprovalOrigin } from './approval-judge.ts'
+import { bindRawWirePath } from '../egress/gateway-http1.ts'
 import { injectPersonaHeadersOntoOutbound } from '../../broker-session-isolation.ts'
 import { boundSignal, httpResponse } from './pipeline.ts'
 import type { ExchangeCtx, ExchangeHooks } from './spi.ts'
@@ -101,6 +102,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
     const hop = this.admissionEngine.admitScopeHop(s.url, grant, {
       allowQuery: true,
       redirectHop: s.redirect > 0,
+      ...(s.redirect === 0 && s.prepared.rawPath !== undefined ? { rawWirePath: true } : {}),
     })
     if (!hop.allowed) {
       this.purgeSessionJars(req.runId ?? grant.scopePolicy?.runId ?? undefined, s.url.origin)
@@ -515,10 +517,12 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
           signal: s.signal,
           slot: options,
         })
+        const hopRawPath = s.redirect === 0 ? s.prepared.rawPath : undefined
+        const wireUrl = hopRawPath ? bindRawWirePath(new URL(s.url.href), hopRawPath) : s.url
         ctx.hop.method = s.activeMethod
         ctx.hop.wire = {
           protocol: 'h1',
-          url: s.url,
+          url: wireUrl,
           address: chosenAddress,
           deadline: s.deadline,
           auditOrigin: s.url.origin,
@@ -533,6 +537,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
             rejectUnauthorized: this.options.rejectUnauthorized ?? true,
             tenantId: grant.tenantId ?? null,
             killSwitch: s.ks,
+            ...(hopRawPath ? { rawPath: hopRawPath } : {}),
             ...(options.raceBarrier ? { raceBarrier: options.raceBarrier } : {}),
           },
         }

@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream'
 import type { Duplex } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { cloneNullProtoHeaders, isReservedProtoHeaderKey } from '../egress/gateway.ts'
+import { rawWirePathOf } from '../egress/gateway-http1.ts'
 import { canonicalizeUniqueHeaders, defaultUserAgent } from './transport-config.ts'
 import type { TransportConfig } from './transport-config.ts'
 
@@ -65,7 +66,7 @@ export function h2Headers(
     ':method': method,
     ':scheme': url.protocol.replace(':', ''),
     ':authority': url.host,
-    ':path': `${url.pathname}${url.search}`,
+    ':path': rawWirePathOf(url) ?? `${url.pathname}${url.search}`,
   }
   const normalized = canonicalizeUniqueHeaders(headers, 'HTTP/2 headers')
   for (const [k, v] of Object.entries(normalized)) {
