@@ -414,16 +414,23 @@ function continuationPrecheck(action: SwarmWorkerAction, state: LoopState): stri
   return continuationSkipResult(operationKey, oracle)
 }
 
-/** Post-dispatch: persist the verify outcome fingerprint of `(operationKey, oracle)`. */
-function recordContinuationOutcome(action: SwarmWorkerAction, raw: string, state: LoopState): void {
+/**
+ * Post-dispatch: persist the verify outcome class of `(operationKey, oracle)`. Takes the non-progress-annotated result
+ * (its `nonProgress` stop block is what marks the pair `exhausted_structural`), never the raw kernel verdict.
+ */
+function recordContinuationOutcome(
+  action: SwarmWorkerAction,
+  result: string,
+  state: LoopState,
+): void {
   if (action.tool !== VERIFY_FINDING_TOOL) return
-  const classified = classifyContinuationOutcome(raw)
+  const classified = classifyContinuationOutcome(result)
   if (!classified) return
   const { tool: _t, callId: _c, ...args } = action
-  const parsed = JSON.parse(raw) as Record<string, unknown>
+  const parsed = JSON.parse(result) as Record<string, unknown>
   const operationKey = state.anchors.opKeyOf(args, parsed)
   const oracle = str(action.oracle)?.toLowerCase() ?? 'auto'
-  const res = state.continuation.record({ operationKey, oracle, ...classified })
+  const res = state.continuation.record({ operationKey, oracle, outcome: classified.outcome })
   state.seam(CONTINUATION_OUTCOME_RECORDED_EVENT, {
     operationKey,
     oracle,
@@ -532,9 +539,9 @@ async function executeAction(
     return fail('TOOL_FAILED', swarmErrorText(err))
   }
   const raw = typeof outcome === 'string' ? outcome : outcome.result
-  recordContinuationOutcome(action, raw, state)
   state.guard.observe(action, raw)
   const result = state.nonProgress.observe(action, raw)
+  recordContinuationOutcome(action, result, state)
   if (typeof outcome === 'string') return result
   for (const id of outcome.attestedTenantIds ?? []) host.blackboard.attestTenant(id)
   for (const o of outcome.observations ?? []) host.blackboard.ingestObservation(o)

@@ -1,5 +1,5 @@
 /**
- * C26 durable `ScanContinuationLedger`: per-`(operationKey, oracle)` verification outcome fingerprints held in a
+ * C26 durable `ScanContinuationLedger`: per-`(operationKey, oracle)` verification outcome classes held in a
  * run-scoped in-memory map, so a Pass-2 / continuation scan skips pairs a previous pass already proved exhausted instead of re-burning
  * its window on them.
  *
@@ -15,7 +15,6 @@
  * skips exhausted pairs; the rows are released with the blackboard. Rows are bounded by
  * `CONTINUATION_LEDGER_MAX_ROWS`; a refused row is counted (`truncated`) and reported (`stored: false`), never silent.
  */
-import { createHash } from 'node:crypto'
 import { CONTINUATION_LEDGER_MAX_ROWS } from '../core/budgets/run-safety-budgets-run-scale.ts'
 import { parseToolSummary } from './tools/registry.ts'
 
@@ -40,23 +39,11 @@ export interface ContinuationRecordInput {
   readonly operationKey: string
   readonly oracle: string
   readonly outcome: ContinuationOutcome
-  /** Short secret-free stage / reason code (never raw bodies or probe strings). */
-  readonly reasonCode?: string
-}
-
-interface ContinuationRow {
-  readonly operationKey: string
-  readonly oracle: string
-  readonly outcome: ContinuationOutcome
-  readonly fingerprint: string
-  readonly attempts: number
-  readonly reasonCode: string | null
 }
 
 export interface ContinuationRecordResult {
   /** The stored outcome after precedence (may differ from the input when an earlier outcome outranks it). */
   readonly outcome: ContinuationOutcome
-  readonly fingerprint: string
   /** `false` when the row cap refused a new pair (surfaced as `stored: false` on the recorded seam event). */
   readonly stored: boolean
   readonly upgraded: boolean
@@ -64,33 +51,19 @@ export interface ContinuationRecordResult {
 
 const norm = (v: string): string => v.trim().toLowerCase()
 
-/** Stable short fingerprint of one `(scope, operationKey, oracle, outcome)` tuple. */
-export function continuationFingerprint(
-  scope: string,
-  operationKey: string,
-  oracle: string,
-  outcome: ContinuationOutcome,
-): string {
-  return createHash('sha256')
-    .update(`${scope}\0${norm(operationKey)}\0${norm(oracle)}\0${outcome}`)
-    .digest('hex')
-    .slice(0, 24)
-}
-
 const isOutcome = (v: unknown): v is ContinuationOutcome =>
   v === 'confirmed' || v === 'exhausted_structural' || v === 'transient_retryable'
 
 export class ScanContinuationLedger {
-  private readonly scope = 'run'
   private readonly maxRows = CONTINUATION_LEDGER_MAX_ROWS
-  /** Pure in-memory rows keyed by normalized `(operationKey, oracle)`; released with the ledger (no native handle). */
-  private readonly rows = new Map<string, ContinuationRow>()
+  /** Pure in-memory outcome per normalized `(operationKey, oracle)`; released with the ledger (no native handle). */
+  private readonly rows = new Map<string, ContinuationOutcome>()
 
   private static key(operationKey: string, oracle: string): string {
     return `${norm(operationKey)}\0${norm(oracle)}`
   }
 
-  private row(operationKey: string, oracle: string): ContinuationRow | undefined {
+  private row(operationKey: string, oracle: string): ContinuationOutcome | undefined {
     return this.rows.get(ScanContinuationLedger.key(operationKey, oracle))
   }
 
@@ -98,30 +71,18 @@ export class ScanContinuationLedger {
   record(input: ContinuationRecordInput): ContinuationRecordResult {
     const opKey = norm(input.operationKey) || '*'
     const oracle = norm(input.oracle) || 'auto'
-    const reason = input.reasonCode ?? null
     const prev = this.row(opKey, oracle)
-    if (!prev && this.rows.size >= this.maxRows) {
-      const fingerprint = continuationFingerprint(this.scope, opKey, oracle, input.outcome)
-      return { outcome: input.outcome, fingerprint, stored: false, upgraded: false }
-    }
-    const keep = !!prev && OUTCOME_RANK[prev.outcome] > OUTCOME_RANK[input.outcome]
-    const outcome = keep && prev ? prev.outcome : input.outcome
-    const fingerprint = continuationFingerprint(this.scope, opKey, oracle, outcome)
-    this.rows.set(ScanContinuationLedger.key(opKey, oracle), {
-      operationKey: opKey,
-      oracle,
-      outcome,
-      fingerprint,
-      attempts: (prev?.attempts ?? 0) + 1,
-      reasonCode: (keep ? null : reason) ?? prev?.reasonCode ?? null,
-    })
-    return { outcome, fingerprint, stored: true, upgraded: !!prev && prev.outcome !== outcome }
+    if (!prev && this.rows.size >= this.maxRows)
+      return { outcome: input.outcome, stored: false, upgraded: false }
+    const outcome = prev && OUTCOME_RANK[prev] > OUTCOME_RANK[input.outcome] ? prev : input.outcome
+    this.rows.set(ScanContinuationLedger.key(opKey, oracle), outcome)
+    return { outcome, stored: true, upgraded: !!prev && prev !== outcome }
   }
 
   /** True when a previous pass proved the pair structurally exhausted (the only skipped class). */
   shouldSkip(operationKey: string, oracle: string): boolean {
     if (!operationKey.trim() || operationKey.trim() === '*') return false
-    return this.row(operationKey, oracle)?.outcome === 'exhausted_structural'
+    return this.row(operationKey, oracle) === 'exhausted_structural'
   }
 }
 
