@@ -26,10 +26,15 @@
  * write / benign paths and a restricted READ path located in the after-readback (nested / prototype writes).
  */
 import type { HttpMethod } from '../../../domain.ts'
-import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
-import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
+import {
+  buildConfirmedProbeReplaySpec,
+  calibratedConfirmedSeverity,
+  kernelCustodyReceiptRow,
+  restrictedFieldSinkSites,
+  staticSiteCodeLocations,
+} from '../confirmed-finding-copy.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify.ts'
 import {
@@ -373,6 +378,7 @@ export function buildNonAuthzCustodyFromFactLog(
 
 function persistNonAuthzConfirmed(
   input: VerifyNonAuthzInput,
+  req: NonAuthzCustodyRequest,
   outcome: NonAuthzCustodyOutcome,
   facts: readonly Readonly<HostExchangeFact>[],
   exchangeIds: readonly string[],
@@ -392,45 +398,30 @@ function persistNonAuthzConfirmed(
     llmTitle || `${attribution.label} on ${method} ${pathOnly(pathAndQuery)}`,
     secrets,
   ).slice(0, 200)
-  const receipt: ReplayProofReceiptRow = {
-    receipt: {
-      vulnClass: input.oracle,
-      target: { origin, method, pathAndQuery },
-      exchangeIds: [...exchangeIds].slice(0, MAX_FINDING_EXCHANGE_IDS),
-      oobEventIds: [],
-      browserTraceIds: [],
-      claimedDelta: redact(outcome.reason, secrets).slice(0, 400),
-    },
-    verification: {
-      confirmed: outcome.confirmed,
-      vulnClass: input.oracle,
-      rule: `${outcome.family}:${outcome.oracle}`,
-      reason: redact(outcome.reason, secrets).slice(0, 400),
-      observed: outcome.reasonCode,
-      expected: 'confirmed',
-    },
-  }
-  const step = {
-    id: 'proof_1',
-    role: 'probe' as const,
-    description: `${method} ${pathOnly(pathAndQuery)} (${outcome.oracle})`.slice(0, 300),
-    request: { origin, method, pathAndQuery, followRedirects: false },
-  }
-  const replaySpec: DeclarativeReplaySpec = {
-    version: 1,
-    kind: 'http_chain',
-    spaCatchallControl: false,
+  const receipt = kernelCustodyReceiptRow({
+    vulnClass: input.oracle,
+    target: { origin, method, pathAndQuery },
+    exchangeIds: exchangeIds.slice(0, MAX_FINDING_EXCHANGE_IDS),
+    confirmed: outcome.confirmed,
+    rule: `${outcome.family}:${outcome.oracle}`,
+    reason: redact(outcome.reason, secrets).slice(0, 400),
+    observed: outcome.reasonCode,
+  })
+  const replaySpec = buildConfirmedProbeReplaySpec({
     origin,
+    method,
+    pathAndQuery,
+    stepDescription: `${method} ${pathOnly(pathAndQuery)} (${outcome.oracle})`.slice(0, 300),
     title,
     category: attribution.category,
     cwe: attribution.cwe,
-    severity: 'high',
+    severity: calibratedConfirmedSeverity({ vulnClass: input.oracle, receipt, hostCustody: true }),
     severityRationale: `Confirmed by host non-authz custody oracle (${outcome.family}:${outcome.oracle}).`,
     impact: redact(outcome.reason, secrets).slice(0, 1000),
     remediation: `Validate and sanitize untrusted input / enforce strict server-side invariants for ${attribution.label}.`,
     recheckInstructions: `Re-run differential verification on ${method} ${pathOnly(pathAndQuery)}.`,
-    steps: [step, { ...step, id: 'proof_2', role: 'control' as const }],
-  }
+  })
+  const codeLocations = staticSiteCodeLocations(restrictedFieldSinkSites(req))
   const ref = input.sink.confirm({
     kind: 'kernel',
     origin,
@@ -456,7 +447,7 @@ function persistNonAuthzConfirmed(
     finding: {
       title,
       status: 'confirmed',
-      severity: 'high',
+      severity: replaySpec.severity,
       reason: redact(outcome.reason, secrets),
       remediation: replaySpec.remediation,
       impact: replaySpec.impact,
@@ -470,6 +461,7 @@ function persistNonAuthzConfirmed(
         secrets,
       ),
       exchangeIds: [...exchangeIds].slice(0, MAX_FINDING_EXCHANGE_IDS),
+      ...(codeLocations.length > 0 ? { codeLocations } : {}),
     },
   })
   return { findingId: ref.findingId, created: ref.created }
@@ -766,7 +758,7 @@ export async function verifyNonAuthzFinding(
   })
   if (outcome.confirmed) {
     const ids = [...new Set(facts.map(f => f.exchangeId))]
-    const persisted = persistNonAuthzConfirmed(input, outcome, facts, ids, target)
+    const persisted = persistNonAuthzConfirmed(input, req, outcome, facts, ids, target)
     return {
       verified: true,
       oracleId: outcome.oracle,

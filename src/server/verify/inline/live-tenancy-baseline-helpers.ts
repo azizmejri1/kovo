@@ -7,9 +7,10 @@
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { z } from 'zod'
-import { personaHandle, type HttpMethod } from '../../../domain.ts'
+import { personaHandle, type Finding, type HttpMethod } from '../../../domain.ts'
 import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
 import type { HostCanaryMintRecord, IntraTenantRbacExchange, TenancyCanaryExchange } from '../../kernel/index.ts'
+import { calibratedConfirmedSeverity } from '../confirmed-finding-copy.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta } from '../../protocol/operation-ir.ts'
 
 export const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
@@ -552,6 +553,8 @@ export function buildMinimalTenancyReplaySpec(params: {
   readonly origin: string; readonly method: string; readonly pathAndQuery: string; readonly persona?: string | null
   readonly headers?: Readonly<Record<string, string>>; readonly body?: unknown
   readonly oracle: string; readonly reason: string
+  /** Confirmed severity (`calibratedConfirmedSeverity` over the receipt); defaults to the oracle class calibration. */
+  readonly severity?: Finding['severity']
 }): z.output<typeof httpChainReplaySpecSchema> {
   const method = (SPEC_HTTP_METHODS.has(params.method.trim().toUpperCase()) ? params.method.trim().toUpperCase() : 'GET') as HttpMethod
   const rawPq = params.pathAndQuery.startsWith('/') && !params.pathAndQuery.startsWith('//') ? params.pathAndQuery : `/${params.pathAndQuery.replace(/^\/+/, '')}`
@@ -572,7 +575,8 @@ export function buildMinimalTenancyReplaySpec(params: {
   const spec = {
     version: 1 as const, kind: 'http_chain' as const, origin: params.origin,
     title: `${profile.label} on ${method} ${cleanPath}`.slice(0, 200),
-    category: 'broken-access-control', cwe: profile.cwe, severity: 'high' as const,
+    category: 'broken-access-control', cwe: profile.cwe,
+    severity: params.severity ?? calibratedConfirmedSeverity({ vulnClass: params.oracle, method, hostCustody: true }),
     severityRationale: `Confirmed by confirmation-kernel oracle ${params.oracle}: ${params.reason}`.slice(0, 800),
     impact: profile.impact.replace('{op}', `${method} ${cleanPath}`).slice(0, 1200),
     remediation: profile.remediation.slice(0, 1500),

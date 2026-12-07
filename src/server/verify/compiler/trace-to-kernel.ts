@@ -22,6 +22,11 @@ import {
   type V11OracleClaim,
 } from '../adjudicator/v11-claim-adjudicator.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
+import {
+  calibratedConfirmedSeverity,
+  kernelCustodyReceiptRow,
+  witnessConfirmedCopy,
+} from '../confirmed-finding-copy.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { protocolOpIdOf, splitOperationSuffix } from '../../protocol/operation-key.ts'
 import { decodeFact } from '../inline/choreograph-primitives.ts'
@@ -426,12 +431,25 @@ function persistConfirmed(
   // Multiplexed protocol opId (`#gql:` / `#next-action:` / `#jsonrpc:` / `#msg:`) of the witness-replayed terminal, so
   // distinct confirmed operations on one transport route never collapse into one finding row.
   const opId = protocolOpIdOf(splitOperationSuffix(replay.operationKey).opId)
+  const tenantOf = (p: string) => input.personas.get(p)?.tenantRef
+  const { receipt, severity, codeLocations } = witnessConfirmedCopy({
+    receipt: confirmed.receiptRow,
+    vulnClass: outcome.vulnClass,
+    tenants: {
+      victimTenant: tenantOf(replay.victimPersona),
+      attackerTenant: tenantOf(replay.attackerPersona),
+    },
+    rolePremises: input.hostRolePremises ?? [],
+    operationKey: confirmed.operationKey,
+    ...(input.routerSiblingGuard ? { siblingGuard: input.routerSiblingGuard } : {}),
+  })
+  // The persisted spec names the ACTUAL confirming oracle (never relabeled to tenancy_canary).
   const spec = buildMinimalTenancyReplaySpec({
     origin,
     method,
     pathAndQuery,
     persona: replay.attackerPersona,
-    // The persisted spec names the ACTUAL confirming oracle (never relabeled to tenancy_canary).
+    severity,
     oracle: outcome.oracleId,
     reason: outcome.reason,
   })
@@ -443,19 +461,14 @@ function persistConfirmed(
     ...(opId ? { opId } : {}),
     vulnClass: outcome.vulnClass,
     sourceOrigins: [origin],
-    receipt: confirmed.receiptRow,
+    receipt,
     artifact: {
       title:
         `c17 witness-replayed kernel · ${outcome.oracleId} · ${method.toUpperCase()} ${pathAndQuery}`.slice(
           0,
           200,
         ),
-      payload: {
-        oracleId: outcome.oracleId,
-        rounds: replay.rounds.length,
-        receipt: confirmed.receiptRow,
-        exchangeIds,
-      },
+      payload: { oracleId: outcome.oracleId, rounds: replay.rounds.length, receipt, exchangeIds },
     },
     replaySpec: spec,
     finding: {
@@ -475,6 +488,7 @@ function persistConfirmed(
         secrets,
       ),
       exchangeIds: [...exchangeIds].slice(0, MAX_FINDING_EXCHANGE_IDS),
+      ...(codeLocations.length > 0 ? { codeLocations } : {}),
     },
   })
   return { findingId: ref.findingId, created: ref.created }
@@ -622,29 +636,25 @@ function persistHostClaim(
   const ids = [...new Set(input.exchangeIds)].slice(0, MAX_FINDING_EXCHANGE_IDS)
   const attribution = agentProofAttribution(input.custody.oracle)
   const reason = redact(outcome.reason, secrets)
-  const receipt: ReplayProofReceiptRow = outcome.receiptRow ?? {
-    receipt: {
-      vulnClass: input.custody.oracle,
+  const vulnClass = input.custody.oracle
+  const receipt =
+    outcome.receiptRow ??
+    kernelCustodyReceiptRow({
+      vulnClass,
       target: { origin, method, pathAndQuery },
       exchangeIds: ids,
-      oobEventIds: [],
-      browserTraceIds: [],
-      claimedDelta: reason.slice(0, 400),
-    },
-    verification: {
       confirmed: outcome.confirmed,
-      vulnClass: input.custody.oracle,
       rule: `kernel:${outcome.oracleId}`,
       reason: reason.slice(0, 400),
       observed: 'confirmed',
-      expected: 'confirmed',
-    },
-  }
+    })
+  const severity = calibratedConfirmedSeverity({ vulnClass, receipt, hostCustody: true })
   const spec = buildMinimalTenancyReplaySpec({
     origin,
     method,
     pathAndQuery,
     persona: target.actor,
+    severity,
     oracle: outcome.oracleId,
     reason: outcome.reason,
   })
@@ -659,7 +669,7 @@ function persistHostClaim(
     method,
     path: pathAndQuery,
     ...(opId ? { opId } : {}),
-    vulnClass: input.custody.oracle,
+    vulnClass,
     sourceOrigins: [origin],
     receipt,
     artifact: {

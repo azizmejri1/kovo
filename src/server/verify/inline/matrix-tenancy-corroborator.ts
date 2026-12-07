@@ -23,6 +23,7 @@ import {
 import { redact, type NamedSecret } from '../../redact.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { Assignment, Run, Store } from '../../store.ts'
+import { calibratedConfirmedSeverity, withTenantProvenance } from '../confirmed-finding-copy.ts'
 import { createFindingSink, type ConfirmedFindingRef, type FindingSink } from '../finding-sink.ts'
 
 export type MatrixTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
@@ -52,7 +53,6 @@ export interface MatrixTenancyCorroborationOutcome {
   readonly vulnClass: string
   readonly category: string
   readonly cwe: string
-  readonly severity: 'high' | 'medium'
   readonly title: string
   readonly exchangeIds: readonly string[]
   readonly receiptRow?: ReplayProofReceiptRow
@@ -170,7 +170,7 @@ export function evaluateMatrixTenancyCorroboration(
     ])
     const exchangeIds = replayExchanges.map(e => e.exchangeId)
     const receiptRow: ReplayProofReceiptRow | undefined = verdict.confirmed
-      ? {
+      ? withTenantProvenance({
           receipt: {
             vulnClass,
             target: { origin: probe.origin, method: probe.method.toUpperCase(), pathAndQuery: cleanPath },
@@ -187,7 +187,7 @@ export function evaluateMatrixTenancyCorroboration(
             observed: `Host-minted 128-bit canary crossed tenant boundary (${verdict.evidence.attackerTenant} -> ${verdict.evidence.victimTenant}${req.input.mode === 'secondary_fk_write' && req.input.secondaryFkField ? `, fk=${req.input.secondaryFkField}` : ''}) on ${verdict.operationKey ?? cleanPath}.`,
             expected: `Cross-tenant ${req.input.mode} must be denied with zero canary leakage or mutation.`,
           },
-        }
+        }, verdict.evidence)
       : undefined
     return {
       confirmed: verdict.confirmed,
@@ -200,7 +200,6 @@ export function evaluateMatrixTenancyCorroboration(
       vulnClass,
       category,
       cwe,
-      severity: 'high',
       title,
       exchangeIds,
       ...(receiptRow ? { receiptRow } : {}),
@@ -232,7 +231,7 @@ export function evaluateMatrixTenancyCorroboration(
   ])
   const exchangeIds = replayExchanges.map(e => e.exchangeId)
   const receiptRow: ReplayProofReceiptRow | undefined = verdict.confirmed
-    ? {
+    ? withTenantProvenance({
         receipt: {
           vulnClass,
           target: { origin: probe.origin, method: probe.method.toUpperCase(), pathAndQuery: cleanPath },
@@ -249,7 +248,7 @@ export function evaluateMatrixTenancyCorroboration(
           observed: `${verdict.evidence.actorRole ?? 'member'} performed ${verdict.evidence.requiredRole ?? 'owner'}-restricted operation on ${verdict.operationKey ?? cleanPath} (readbackVerified=${verdict.evidence.readbackVerified}).`,
           expected: `Non-${verdict.evidence.requiredRole ?? 'owner'} tenant member must be denied.`,
         },
-      }
+      }, { requiredRole: verdict.evidence.requiredRole })
     : undefined
   return {
     confirmed: verdict.confirmed,
@@ -262,7 +261,6 @@ export function evaluateMatrixTenancyCorroboration(
     vulnClass,
     category,
     cwe,
-    severity: 'high',
     title,
     exchangeIds,
     ...(receiptRow ? { receiptRow } : {}),
@@ -283,6 +281,7 @@ export function matrixTenancyFindingId(
 
 function buildMatrixTenancyReplaySpec(
   outcome: MatrixTenancyCorroborationOutcome,
+  receipt: ReplayProofReceiptRow,
   secrets: readonly NamedSecret[],
 ): DeclarativeReplaySpec {
   const exList = outcome.replayExchanges ?? []
@@ -304,7 +303,7 @@ function buildMatrixTenancyReplaySpec(
     title: outcome.title.slice(0, 200),
     category: outcome.category,
     cwe: outcome.cwe,
-    severity: outcome.severity,
+    severity: calibratedConfirmedSeverity({ vulnClass: outcome.vulnClass, method: outcome.method, receipt, hostCustody: true }),
     severityRationale: `Confirmed by confirmation-kernel oracle ${outcome.oracleId}: ${outcome.reason}`.slice(0, 800),
     impact: (outcome.oracleId === 'tenancy_canary'
       ? `Cross-tenant isolation boundary violated on ${outcome.method} ${outcome.path}; a foreign tenant accessed or modified victim-tenant data proven via host-minted 128-bit canary.`
@@ -343,7 +342,7 @@ export function persistMatrixTenancyFinding(opts: {
     throw new Error('persistMatrixTenancyFinding: cannot persist unconfirmed kernel outcome.')
   }
   const endpoint = `${outcome.method.toUpperCase()} ${outcome.path}`
-  const spec = buildMatrixTenancyReplaySpec(outcome, secrets)
+  const spec = buildMatrixTenancyReplaySpec(outcome, receiptRow, secrets)
   return (opts.sink ?? createFindingSink(opts)).confirm({
     kind: 'matrix_tenancy', findingId: matrixTenancyFindingId(run.id, outcome),
     origin: outcome.origin, method: outcome.method, path: outcome.path, vulnClass: outcome.vulnClass, sourceOrigins: [outcome.origin],
@@ -354,7 +353,7 @@ export function persistMatrixTenancyFinding(opts: {
     receipt: receiptRow, replaySpec: spec,
     // `endpoint` is the canonical template (sink attribution); the concrete probed path stays in the artifact title + verification.
     finding: {
-      title: outcome.title.slice(0, 200), status: 'confirmed', severity: outcome.severity, reason: redact(outcome.reason, secrets),
+      title: outcome.title.slice(0, 200), status: 'confirmed', severity: spec.severity, reason: redact(outcome.reason, secrets),
       remediation: redact(spec.remediation, secrets), impact: redact(spec.impact, secrets),
       recheck: redact(spec.recheckInstructions, secrets),
       category: outcome.category, cwe: outcome.cwe, confidence: 'high',

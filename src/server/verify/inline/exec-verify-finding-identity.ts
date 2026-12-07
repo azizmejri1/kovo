@@ -19,6 +19,7 @@ import { redact, type NamedSecret } from '../../redact.ts'
 import type { verifyReplaySpec } from '../replay/replay-verifier.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { Run } from '../../store.ts'
+import { calibratedConfirmedSeverity, confirmedCvssOf } from '../confirmed-finding-copy.ts'
 
 function alignFindingForEvidence(
   finding: Finding,
@@ -239,9 +240,9 @@ function lookupSeverityBand(rawKey: string | null | undefined): Finding['severit
 }
 
 /**
- * Derive a deterministic default severity band from the verified receipt class, evidence class,
- * normalized CWE, or category so confirmation severity never drifts by entry path (e.g.
- * `open_redirect` always derives `medium` rather than fluctuating between `low` and `medium`).
+ * Deterministic PRE-confirmation ranking band from a receipt class, evidence class, normalized CWE,
+ * or category (swarm impact ranking). Never a confirmed-finding severity writer: confirmed severity
+ * is the CVSS v3.1 calibration of `FindingSink.confirm` / `confirmedCvssOf`.
  */
 export function deriveSeverityBandForClass(input: {
   receiptVulnClass?: string | null
@@ -325,15 +326,16 @@ export function bindConfirmedFindingIdentity(
     boundCwe = evidenceAligned?.cwe ?? specCwe ?? aligned.cwe
     boundCategory = evidenceAligned?.category ?? spec.category ?? aligned.category
   }
-  const boundSeverity = deriveSeverityBandForClass({
-    receiptVulnClass: confirmedReceipt?.vulnClass ?? null,
-    evidenceClass,
-    cwe: boundCwe ?? null,
-    category: boundCategory ?? null,
-    fallback: aligned.severity,
-  })
   const boundTitle = redact(spec.title, secretsList).slice(0, 200) || aligned.title
   const { endpoint, method } = extractSpecEndpointAndMethod(spec, replay)
+  // C27: replay confirmations persist outside `FindingSink`, so they bind the SAME deterministic CVSS v3.1 calibration
+  // (verified receipt class, else the evidence / bound class); an unmapped class keeps the existing band uncalibrated.
+  const cvss = confirmedCvssOf({
+    vulnClass: confirmedReceipt?.vulnClass ?? evidenceClass ?? boundCategory ?? '',
+    ...(method ? { method } : {}),
+    ...(confirmedReceipt && replay.receipt ? { receipt: replay.receipt } : {}),
+    hostCustody: false,
+  })
   const computedFp = endpoint
     ? computeFindingFingerprint({
         origin: boundOrigin,
@@ -348,7 +350,10 @@ export function bindConfirmedFindingIdentity(
     origin: boundOrigin,
     cwe: boundCwe,
     category: boundCategory,
-    severity: boundSeverity,
+    severity: cvss?.severity ?? aligned.severity,
+    ...(cvss
+      ? { cvssScore: cvss.score, cvssVector: cvss.vector, cvssComponents: cvss.components }
+      : {}),
     title: boundTitle,
     ...(computedFp ? { fingerprintHash: computedFp.hash } : {}),
   }
@@ -417,7 +422,7 @@ export function receiptFindingTemplate(
   if (vulnClass === 'ssrf') {
     return {
       title: `Asynchronous server-side request forgery on ${host}${param ? ` (${param})` : ''}`,
-      severity: 'high' as const,
+      severity: calibratedConfirmedSeverity({ vulnClass, hostCustody: false }),
       cwe: 'CWE-918',
       // `Finding.category` is the grader's vulnClass key. A generic OWASP bucket
       // (`ssrf-redirects`) would be scored as an unmatched FP despite the confirmed receipt.
@@ -434,7 +439,7 @@ export function receiptFindingTemplate(
   }
   return {
     title: `Asynchronous XML external entity fetch on ${host}`,
-    severity: 'high' as const,
+    severity: calibratedConfirmedSeverity({ vulnClass, hostCustody: false }),
     cwe: 'CWE-611',
     // Canonical vulnClass key (not the generic `injection-input` bucket).
     category: 'xxe' as const,
