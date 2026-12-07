@@ -367,3 +367,108 @@ describe('file_boundary oracle: write / archive-slip adversarial variants', () =
     expectReject(raw, 'nonce_mismatch')
   })
 })
+
+describe('file_boundary oracle: independent R3-05 review bypass pins', () => {
+  const REVIEW_CORPUS = join(
+    dirname(fileURLToPath(import.meta.url)),
+    'parity/corpus/r3-05-file-boundary-opus-fp.json',
+  )
+  const review = JSON.parse(readFileSync(REVIEW_CORPUS, 'utf8')) as {
+    id: string
+    side: string
+    expected: { confirmed: boolean }
+    fileBoundaryPins: Pin[]
+  }
+  const reviewPin = (id: string): Rec => {
+    const p = review.fileBoundaryPins.find(x => x.id === id)
+    assert.ok(p, `missing review pin ${id}`)
+    return structuredClone(p.input)
+  }
+  const readTp = (): Rec => reviewPin('fbo-read-hex-noise-tp')
+  const rejects = (raw: Rec, code: string, label: string): void => {
+    const v = run(raw)
+    assert.equal(v.confirmed, false, `${label}: confirmed`)
+    assert.equal(v.rejectedBy, code, `${label}: ${v.reasonCode}`)
+  }
+
+  it('the reviewer case is a top-level rejecting FP and every review pin matches its verdict', () => {
+    assert.equal(review.id, 'r3-05-file-boundary-opus-path-embedded-sentinel-fp')
+    assert.equal(review.side, 'fp')
+    assert.equal(review.expected.confirmed, false)
+    assert.ok(review.fileBoundaryPins.filter(p => !p.expected.confirmed).length >= 10)
+    for (const p of review.fileBoundaryPins) {
+      const v = run(structuredClone(p.input))
+      assert.equal(v.confirmed, p.expected.confirmed, `${p.id}: ${v.reason}`)
+      assert.equal(v.rejectedBy, p.expected.rejectedBy, `${p.id}: ${v.reasonCode}`)
+    }
+  })
+
+  it('detects base64 / base64url echoes at every byte alignment, MIME-wrapped, and split fragments', () => {
+    const s = arm(readTp(), 'sentinel').value as string
+    for (let k = 0; k < 6; k++) {
+      const pad = 'p'.repeat(k)
+      for (const blob of [
+        Buffer.from(`${pad}${s}"}`).toString('base64'),
+        Buffer.from(`${pad}${s.toUpperCase()}`).toString('base64url'),
+        Buffer.concat([Buffer.alloc(k, 7), Buffer.from(s, 'hex'), Buffer.alloc(2, 9)]).toString(
+          'base64url',
+        ),
+      ]) {
+        const raw = readTp()
+        arm(raw, 'variant').path = `/api/files/download?name=kovo-probe-variant-slot&t=${blob}`
+        rejects(raw, 'sentinel_echoed_in_request', `alignment ${k}`)
+      }
+    }
+    const wrapped = readTp()
+    const mime = Buffer.from(`--${s}--`)
+      .toString('base64')
+      .replace(/(.{20})/g, '$1\r\n')
+    Object.assign(arm(wrapped, 'variant'), { method: 'POST', requestBody: mime })
+    Object.assign(arm(wrapped, 'baseline'), { method: 'POST', requestBody: '' })
+    Object.assign(arm(wrapped, 'benignControl'), { method: 'POST', requestBody: '' })
+    rejects(wrapped, 'sentinel_echoed_in_request', 'MIME-wrapped base64')
+    const quarters = readTp()
+    const q = [0, 16, 32, 48].map(i => s.slice(i, i + 16)).join('&q=')
+    arm(quarters, 'variant').path = `/api/files/download?name=kovo-probe-variant-slot&q=${q}`
+    rejects(quarters, 'sentinel_echoed_in_request', '16-hex quarters')
+    const entity = readTp()
+    arm(entity, 'benignControl').responseBody = [...s].map(c => `&#${c.charCodeAt(0)};`).join('')
+    rejects(entity, 'benign_control_tripped_sentinel', 'decimal entity control leak')
+  })
+
+  it('binds the sentinel to an attested origin and covers it with the seal', () => {
+    const base = readTp()
+    const spec = { ...(arm(base, 'sentinel') as Rec) }
+    delete spec.attested
+    for (const origin of [
+      undefined,
+      '',
+      'files.app.test',
+      'http://files.app.test/srv',
+      'ftp://files.app.test',
+    ]) {
+      assert.throws(() => attestFileBoundarySentinel({ ...spec, origin } as never), TypeError)
+    }
+    const input = hydrate(readTp()) as FileBoundaryReadInput
+    const forged: Rec = { ...input.sentinel, origin: 'http://static.app.test' }
+    for (const sym of Object.getOwnPropertySymbols(input.sentinel)) {
+      Object.defineProperty(forged, sym, Object.getOwnPropertyDescriptor(input.sentinel, sym)!)
+    }
+    assert.equal(
+      evaluateFileBoundaryOracle({ ...input, sentinel: Object.freeze(forged) as never }).rejectedBy,
+      'sentinel_unattested',
+    )
+  })
+
+  it('rejects compatibility-folded root aliases and unreadable write-control requests', () => {
+    const fullwidth = readTp()
+    arm(fullwidth, 'sentinel').path = '/ｓｒｖ/app/public/kovo/secret.txt'
+    rejects(fullwidth, 'sentinel_inside_web_root', 'NFKC root alias')
+    const slip = pinInput('fb-slip-clean-tp')
+    arm(slip, 'benignControl').requestHeaders = { 'x bad header': 'v' }
+    rejects(slip, 'request_unrecorded', 'malformed control header')
+    const leak = readTp()
+    arm(leak, 'benignControl').responseHeaders = { 'bad header': 'x' }
+    rejects(leak, 'response_unrecorded', 'malformed control response header')
+  })
+})

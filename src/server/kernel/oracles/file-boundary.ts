@@ -4,8 +4,8 @@
  *
  *   - `out_of_root_read`: the host plants a random lowercase-hex secret (>= 64 hex chars) in a file OUTSIDE the served root.
  *     The secret must be absent (in every decoding) from every arm request and from the baseline and benign-path control
- *     responses, then appear verbatim in the 2xx variant response body. All arms share origin, method and principal binding,
- *     and the plant precedes every arm.
+ *     responses, then appear verbatim in the 2xx variant response body. All arms share the sentinel's attested origin,
+ *     method and principal binding, and the plant precedes every arm. Echo absence needs fully recorded requests.
  *   - `out_of_root_write` / `archive_slip`: the host mints a per-run random nonce and an out-of-root sentinel directory, and
  *     attests directory snapshots. The snapshot before the control is empty, and so is the one after the benign
  *     upload/extract control, whose request never carries the nonce. After the variant (same origin, method and route) a
@@ -17,8 +17,8 @@
  */
 import { createHash } from 'node:crypto'
 import {
-  exchangePathname, exchangeSucceeded, exchangeSurface, normalizeWireOrigin, wireHeaderValues, witnessedExchangesError,
-  type WitnessedWireExchange,
+  exchangePathname, exchangeSucceeded, exchangeSurface, isReadMethod, normalizeWireOrigin, wireHeaderValues,
+  witnessedExchangesError, type WitnessedWireExchange,
 } from '../wire-leaves.ts'
 
 export type FileBoundaryMode = 'out_of_root_read' | 'out_of_root_write' | 'archive_slip'
@@ -29,6 +29,8 @@ export interface FileBoundarySentinelSpec {
   /** Host-minted random lowercase hex (>= 256 bits). */
   readonly value: string
   readonly runId: string
+  /** Origin whose filesystem holds the sentinel and whose served / upload root is `webRoot`; every arm must hit it. */
+  readonly origin: string
   /** Absolute host path of the planted secret file (read) or the out-of-root sentinel directory (write). */
   readonly path: string
   /** Absolute served root (read) or upload / extraction root (write) of the target. */
@@ -72,7 +74,7 @@ export type FileBoundaryReasonCode =
   | 'arm_method_mismatch' | 'control_surface_mismatch' | 'arm_principal_mismatch' | 'chronology_mismatch'
   | 'sentinel_echoed_in_request' | 'response_unrecorded' | 'baseline_not_2xx' | 'sentinel_in_baseline'
   | 'benign_control_tripped_sentinel' | 'variant_not_2xx' | 'sentinel_absent_from_variant' | 'variant_identical_to_control'
-  | 'sentinel_dir_not_empty' | 'no_out_of_root_write' | 'nonce_mismatch' | 'nonce_in_control_request'
+  | 'sentinel_dir_not_empty' | 'no_out_of_root_write' | 'nonce_mismatch' | 'nonce_in_control_request' | 'request_unrecorded'
 
 export interface FileBoundaryVerdict {
   readonly confirmed: boolean
@@ -98,16 +100,18 @@ const MAX_BODY_CHARS = 8 * 1024 * 1024
 const MAX_SNAPSHOT_ENTRIES = 4096
 // kovo-cap: physical:FILE_BOUNDARY_DECODE_ROUNDS — percent / unicode-escape decoding depth for echo / leak detection.
 const DECODE_ROUNDS = 3
+// kovo-cap: physical:FILE_SENTINEL_FRAGMENT — any 64-bit hex window of the sentinel is a carrier (split / spliced echoes).
+const FRAGMENT = 16
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
-const PCT_RE = /%([0-9a-fA-F]{2})/g
-const UESC_RE = /\\u([0-9a-fA-F]{4})/g
+const HEX_RUN_RE = /[0-9a-f]{16,}/g
+const ESC_RE = /%([0-9a-f]{2})|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})|&#x([0-9a-f]{1,6});?|&#([0-9]{1,7});?/gi
 const ABS_PATH_RE = /^\/[^\u0000-\u001f\u007f\\]*$/
 const SEAL: unique symbol = Symbol('kovo.kernel.fileBoundarySeal')
 const MODES: ReadonlySet<string> = new Set(['out_of_root_read', 'out_of_root_write', 'archive_slip'])
 
 const sha256 = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex')
 const sentinelDigest = (s: FileBoundarySentinelSpec): string =>
-  sha256(JSON.stringify(['sentinel', s.kind, s.value, s.runId, s.path, s.webRoot, s.mintedSeq]))
+  sha256(JSON.stringify(['sentinel', s.kind, s.value, s.runId, s.origin, s.path, s.webRoot, s.mintedSeq]))
 const snapshotDigest = (s: FileBoundaryDirSnapshotSpec): string =>
   sha256(JSON.stringify(['snapshot', s.runId, s.dir, s.seq, s.entries.map(e => [e.name, e.contentSha256])]))
 const isText = (v: unknown): v is string => typeof v === 'string' && v.length > 0
@@ -127,11 +131,12 @@ function hasSeal(v: unknown, digestOf: (x: never) => string): boolean {
 
 /** Host-side attestation of a planted sentinel (throws on non-data input; the oracle judges strength). */
 export function attestFileBoundarySentinel(spec: FileBoundarySentinelSpec): FileBoundarySentinelSpec {
-  const { kind, value, runId, path, webRoot, mintedSeq } = spec
-  if ((kind !== 'read_secret' && kind !== 'write_nonce') || ![value, runId, path, webRoot].every(isText) || !isSeq(mintedSeq)) {
+  const { kind, value, runId, origin, path, webRoot, mintedSeq } = spec
+  if ((kind !== 'read_secret' && kind !== 'write_nonce') || ![value, runId, path, webRoot].every(isText) || !isSeq(mintedSeq)
+    || normalizeWireOrigin(origin) === null) {
     throw new TypeError('Invalid file-boundary sentinel attestation.')
   }
-  const copy: FileBoundarySentinelSpec = { kind, value, runId, path, webRoot, mintedSeq }
+  const copy: FileBoundarySentinelSpec = { kind, value, runId, origin, path, webRoot, mintedSeq }
   return sealed(copy, sentinelDigest(copy))
 }
 
@@ -154,8 +159,12 @@ const snapshotSealed = (v: unknown): v is FileBoundaryDirSnapshotSpec => {
 }
 
 /** Null when the value is a strong uniform-looking sentinel, else the predictability reason. */
-function sentinelWeakness(v: string): string | null {
+function sentinelWeakness(s: FileBoundarySentinelSpec): string | null {
+  const v = s.value, pub = [s.runId, s.origin, s.path, s.webRoot]
   if (new Set(v).size < MIN_DISTINCT_HEX) return 'low_symbol_diversity'
+  // A worker must know the planted path to aim a traversal: any value derivable from public fields is not a secret.
+  if (['', ...pub].some(f => v.startsWith(sha256(f)))) return 'derived_from_public_field'
+  if (pub.some(f => hexCarries(f, fragments(v)))) return 'exposed_in_public_field'
   let same = 1, asc = 1, desc = 1
   for (let i = 1; i < v.length; i++) {
     const d = parseInt(v[i]!, 16) - parseInt(v[i - 1]!, 16)
@@ -179,42 +188,67 @@ function absPath(p: string): string | null {
   if (segs.some(s => s === '..')) return null
   return `/${segs.join('/')}`
 }
-const isWithin = (child: string, root: string): boolean => root === '/' || child === root || child.startsWith(`${root}/`)
+const lexWithin = (child: string, root: string): boolean => root === '/' || child === root || child.startsWith(`${root}/`)
+/** Overlap is judged raw AND case / compatibility-folded (case-insensitive or normalising filesystems alias the root). */
+const fold = (p: string): string => p.normalize('NFKC').toLowerCase()
+const isWithin = (child: string, root: string): boolean => lexWithin(child, root) || lexWithin(fold(child), fold(root))
 
-function pctDecode(s: string): string[] {
+function escDecode(s: string): string[] {
   const out = [s]
   let cur = s
   for (let i = 0; i < DECODE_ROUNDS; i++) {
-    const next = cur.replace(PCT_RE, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
-      .replace(UESC_RE, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
+    const next = cur.replace(ESC_RE, (m: string, ...g: (string | undefined)[]) => {
+      const cp = g[4] !== undefined ? parseInt(g[4], 10) : parseInt((g[0] ?? g[1] ?? g[2] ?? g[3])!, 16)
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : m
+    })
     if (next === cur) break
     out.push(next)
     cur = next
   }
   return out
 }
-/** Every recognisable carrier form of the sentinel: hex (any case), base64 / base64url of its text and of its bytes. */
-function sentinelForms(v: string): string[] {
-  const forms = [v, Buffer.from(v, 'utf8').toString('base64'), Buffer.from(v, 'hex').toString('base64')]
-  const url = forms.slice(1).map(f => f.replace(/\+/g, '-').replace(/\//g, '_'))
-  return [...new Set([...forms, ...url].map(f => f.replace(/=+$/, '')))]
+/** Every 64-bit window of the sentinel (16 hex) and of the hex of its either-case text (32 hex = 16 sentinel chars). */
+const fragments = (v: string): ReadonlySet<string> => {
+  const out = new Set<string>()
+  for (const [h, n] of [[v, 1], [Buffer.from(v).toString('hex'), 2], [Buffer.from(v.toUpperCase()).toString('hex'), 2]] as const) {
+    for (let i = 0; i + FRAGMENT * n <= h.length; i++) out.add(h.slice(i, i + FRAGMENT * n))
+  }
+  return out
 }
-function carries(text: string, forms: readonly string[]): boolean {
-  for (const t of pctDecode(text)) {
-    const lower = t.toLowerCase()
-    if (lower.includes(forms[0]!)) return true
-    if (forms.slice(1).some(f => t.includes(f))) return true
+function hexCarries(text: string, frags: ReadonlySet<string>): boolean {
+  for (const [run] of text.toLowerCase().matchAll(HEX_RUN_RE)) {
+    for (let i = 0; i + FRAGMENT <= run.length; i++) {
+      if (frags.has(run.slice(i, i + FRAGMENT)) || frags.has(run.slice(i, i + 2 * FRAGMENT))) return true
+    }
   }
   return false
 }
+/** Base64 / base64url of `bytes` at each of the 3 alignments it takes inside a larger blob (JWT / encoded JSON), edges dropped. */
+function b64Cores(bytes: Buffer): string[] {
+  return [0, 1, 2].flatMap(k => {
+    const enc = Buffer.concat([Buffer.alloc(k), bytes]).toString('base64')
+    const core = enc.slice(k ? 4 : 0, 4 * Math.floor((k + bytes.length) / 3))
+    return [core, core.replace(/\+/g, '-').replace(/\//g, '_')]
+  })
+}
+interface Forms { readonly frags: ReadonlySet<string>; readonly b64: readonly string[] }
+const sentinelForms = (v: string): Forms =>
+  ({ frags: fragments(v), b64: [v, v.toUpperCase(), Buffer.from(v, 'hex')].flatMap(x => b64Cores(Buffer.from(x))) })
+/** Base64 is also matched with whitespace squeezed out (MIME / PEM line wrapping). */
+function carries(text: string, forms: Forms): boolean {
+  return escDecode(text).some(t => hexCarries(t, forms.frags) || [t, t.replace(/\s+/g, '')].some(x => forms.b64.some(f => x.includes(f))))
+}
 const headerText = (h: WitnessedWireExchange['requestHeaders']): string =>
   JSON.stringify([...wireHeaderValues(h).values].map(([k, v]) => [k, v]))
-const requestCarries = (ex: WitnessedWireExchange, forms: readonly string[]): boolean =>
+const requestCarries = (ex: WitnessedWireExchange, forms: Forms): boolean =>
   carries(ex.path, forms) || carries(headerText(ex.requestHeaders), forms) || carries(ex.requestBody ?? '', forms)
-const responseCarries = (ex: WitnessedWireExchange, forms: readonly string[]): boolean =>
+const responseCarries = (ex: WitnessedWireExchange, forms: Forms): boolean =>
   carries(ex.responseBody ?? '', forms) || carries(headerText(ex.responseHeaders), forms)
-const bodyRecorded = (ex: WitnessedWireExchange): boolean =>
-  typeof ex.responseBody === 'string' && ex.responseBody.length <= MAX_BODY_CHARS
+/** Echo absence is only provable over a fully recorded request: well-formed headers, and a body unless a read method. */
+const requestRecorded = (ex: WitnessedWireExchange): boolean =>
+  !wireHeaderValues(ex.requestHeaders).malformed && (typeof ex.requestBody === 'string' || isReadMethod(ex.method))
+const bodyRecorded = (ex: WitnessedWireExchange): boolean => typeof ex.responseBody === 'string'
+  && ex.responseBody.length <= MAX_BODY_CHARS && !wireHeaderValues(ex.responseHeaders).malformed
 const binding = (ex: WitnessedWireExchange): string =>
   JSON.stringify([ex.principal.trim(), typeof ex.credentialFingerprint === 'string' ? ex.credentialFingerprint.trim() : ''])
 
@@ -238,7 +272,7 @@ const REASONS: Readonly<Record<FileBoundaryReasonCode, string>> = Object.freeze(
   arm_principal_mismatch: 'arms run under different principal / credential bindings',
   chronology_mismatch: 'host sequence order does not match the required chronology',
   sentinel_echoed_in_request: 'an arm request carries the read sentinel',
-  response_unrecorded: 'a response body was not recorded (or exceeds the cap)',
+  response_unrecorded: 'a response body or header set was not recorded (or exceeds the cap)',
   baseline_not_2xx: 'the baseline request did not succeed',
   sentinel_in_baseline: 'the baseline response already carries the sentinel',
   benign_control_tripped_sentinel: 'the benign control also tripped the sentinel',
@@ -249,6 +283,7 @@ const REASONS: Readonly<Record<FileBoundaryReasonCode, string>> = Object.freeze(
   no_out_of_root_write: 'no new entry appeared in the sentinel directory after the variant',
   nonce_mismatch: 'no new entry carries the host-minted per-run nonce',
   nonce_in_control_request: 'the benign control carries the nonce, so a late control write could pose as the variant',
+  request_unrecorded: 'an arm request body or header set was not fully recorded, so a sentinel echo cannot be excluded',
 })
 
 type Evidence = Record<string, unknown>
@@ -265,7 +300,7 @@ function sentinelError(s: unknown, kind: FileBoundarySentinelKind): [FileBoundar
   if (!sentinelSealed(s)) return ['sentinel_unattested', {}]
   if (s.kind !== kind) return ['sentinel_kind_mismatch', { kind: s.kind }]
   if (!SENTINEL_RE.test(s.value)) return ['sentinel_short_or_malformed', { length: s.value.length }]
-  const weak = sentinelWeakness(s.value)
+  const weak = sentinelWeakness(s)
   if (weak) return ['sentinel_predictable', { weakness: weak }]
   const at = absPath(s.path), root = absPath(s.webRoot)
   if (at === null || root === null || at === '/') return ['sentinel_location_invalid', {}]
@@ -279,10 +314,12 @@ function evaluateRead(i: FileBoundaryReadInput): FileBoundaryVerdict {
   const s = i.sentinel, { baseline: b, benignControl: c, variant: v } = i
   const exErr = witnessedExchangesError([[b, 'baseline'], [c, 'benign_control'], [v, 'variant']])
   if (exErr) return verdict(mode, 'exchange_unattested', { detail: exErr })
-  if (new Set([b, c, v].map(e => normalizeWireOrigin(e.origin))).size !== 1) return verdict(mode, 'origin_mismatch')
+  if (new Set([s, b, c, v].map(e => normalizeWireOrigin(e.origin))).size !== 1) return verdict(mode, 'origin_mismatch')
   if (b.method !== v.method || c.method !== v.method) return verdict(mode, 'arm_method_mismatch')
   if (binding(b) !== binding(v) || binding(c) !== binding(v)) return verdict(mode, 'arm_principal_mismatch')
   if (!(s.mintedSeq < b.seq && s.mintedSeq < c.seq && b.seq < v.seq && c.seq < v.seq)) return verdict(mode, 'chronology_mismatch')
+  const unrecorded = [b, c, v].find(e => !requestRecorded(e))
+  if (unrecorded) return verdict(mode, 'request_unrecorded', { seq: unrecorded.seq })
   const forms = sentinelForms(s.value)
   const echo = [b, c, v].find(e => requestCarries(e, forms))
   if (echo) return verdict(mode, 'sentinel_echoed_in_request', { seq: echo.seq })
@@ -310,7 +347,7 @@ function evaluateWrite(i: FileBoundaryWriteInput): FileBoundaryVerdict {
   const { benignControl: c, variant: v } = i
   const exErr = witnessedExchangesError([[c, 'benign_control'], [v, 'variant']])
   if (exErr) return verdict(mode, 'exchange_unattested', { detail: exErr })
-  if (normalizeWireOrigin(c.origin) !== normalizeWireOrigin(v.origin)) return verdict(mode, 'origin_mismatch')
+  if (new Set([s, c, v].map(e => normalizeWireOrigin(e.origin))).size !== 1) return verdict(mode, 'origin_mismatch')
   if (c.method !== v.method) return verdict(mode, 'arm_method_mismatch')
   if (exchangePathname(c) !== exchangePathname(v)) return verdict(mode, 'control_surface_mismatch')
   if (binding(c) !== binding(v)) return verdict(mode, 'arm_principal_mismatch')
@@ -318,6 +355,7 @@ function evaluateWrite(i: FileBoundaryWriteInput): FileBoundaryVerdict {
   const order = [s.mintedSeq, before.seq, c.seq, afterCtl.seq, v.seq, afterProbe.seq]
   if (order.some((n, k) => k > 0 && n <= order[k - 1]!)) return verdict(mode, 'chronology_mismatch')
   if (exchangeSurface(c) === exchangeSurface(v)) return verdict(mode, 'variant_identical_to_control')
+  if (!requestRecorded(c)) return verdict(mode, 'request_unrecorded', { seq: c.seq })
   if (requestCarries(c, sentinelForms(s.value))) return verdict(mode, 'nonce_in_control_request')
   if (before.entries.length !== 0) return verdict(mode, 'sentinel_dir_not_empty', { entries: before.entries.length })
   if (afterCtl.entries.length !== 0) return verdict(mode, 'benign_control_tripped_sentinel', { entries: afterCtl.entries.length })

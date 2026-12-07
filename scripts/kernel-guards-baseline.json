@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 92,
-    "totalBytes": 2735040,
+    "totalBytes": 2738095,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -211,7 +211,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/file-boundary.ts": {
-      "bytes": 20764,
+      "bytes": 23819,
       "longLines": 0,
       "maxLineLength": 139,
       "is2xxCopies": 0,
