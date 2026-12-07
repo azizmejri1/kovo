@@ -8,13 +8,14 @@
  *     `findBy...And...` queries, `@RequestBody <Entity>` binding.
  * Lexical / balanced-bracket analysis only; no execution.
  */
-import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
+import { FIELD_AUTHORITY_SCAN_BUDGETS, type DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
   balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, identifierAt, isFkLikeField,
   isSecondaryFkStem, lineIndexer, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames, type AdapterObligationResult,
   type DataAccessObligation, type ObligationLanguage, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile,
   type RepoSourceIndex, type SchemaTenantKeys, type SymbolStyle, type TenantModelInfo
 } from '../data-access-obligations.ts'
+import { declarationBody, type FieldAuthorityFact, type FieldAuthorityTruncationSink } from '../restricted-field-premises.ts'
 import { phpLaravelEloquentAdapter } from './php-laravel-eloquent.ts'
 
 type Op = OrmAccessSite['op']
@@ -257,3 +258,90 @@ export const javaJpaAdapter: OrmObligationAdapter = {
 
 /** Every non-TS / non-Python polyglot adapter (Ruby, Go, Java, plus PHP / Laravel Eloquent from its own module), in registration order. */
 export const POLYGLOT_ORM_ADAPTERS: readonly OrmObligationAdapter[] = [rubyActiveRecordAdapter, goGormAdapter, javaJpaAdapter, phpLaravelEloquentAdapter]
+
+// ---- field-authority facts (restricted-field premises; framework grammar only) --------------------------------------
+
+type Fact = FieldAuthorityFact
+const fact = (model: string, field: string, marker: Fact['marker'], file: string, line: number, grammar: string): Fact =>
+  ({ model, field, marker, file, line, grammar })
+
+/** Rails `attr_readonly :a, :b`, and strong-params `permit(...)` allowlists against `db/schema.rb` columns. */
+export function collectRubyFieldAuthorityFacts(files: readonly RepoSourceFile[]): Fact[] {
+  const out: Fact[] = [], columns = new Map<string, string[]>()
+  const permits: Array<{ model: string; names: string[]; f: string; line: number }> = []
+  for (const f of files) {
+    if (f.ext !== '.rb') continue
+    const at = lineIndexer(f.text)
+    for (const m of f.text.matchAll(/^\s*create_table\s+["':](\w+)["']?[^\n]*\n/gm)) {
+      const end = f.text.indexOf('\n  end', m.index ?? 0)
+      const body = f.text.slice((m.index ?? 0) + m[0].length, end < 0 ? undefined : end)
+      columns.set(camelModel(singular(m[1]!)), [...body.matchAll(/^\s*t\.\w+\s+["':](\w+)/gm)].map(c => c[1]!))
+    }
+    for (const m of f.text.matchAll(/^\s*attr_readonly\s+([^\n]+)/gm)) {
+      const cls = [...f.text.slice(0, m.index ?? 0).matchAll(/^\s*class\s+([A-Z]\w*)\s*</gm)].at(-1)?.[1]
+      if (!cls) continue
+      const line = at(m.index ?? 0)
+      for (const s of m[1]!.matchAll(/:(\w+)/g)) out.push(fact(cls, s[1]!, 'declarative_non_editable', f.rel, line, 'attr_readonly'))
+    }
+    for (const m of f.text.matchAll(/params\.require\(\s*:(\w+)\s*\)\s*\.permit\(/g)) {
+      const args = balancedSlice(f.text, (m.index ?? 0) + m[0].length - 1)
+      const names = [...args.matchAll(/:(\w+)|(\w+):(?!:)/g)].map(x => x[1] ?? x[2]!)
+      permits.push({ model: camelModel(m[1]!), names, f: f.rel, line: at(m.index ?? 0) })
+    }
+  }
+  for (const p of permits) {
+    for (const col of columns.get(p.model) ?? []) {
+      if (!p.names.includes(col)) out.push(fact(p.model, col, 'declared_allowlist_exclusion', p.f, p.line, 'permit'))
+    }
+  }
+  return out
+}
+
+/** GORM field permission / auto-time tags: `<-:create`, `<-:false`, read-only `->`, `autoCreateTime`, `autoUpdateTime`. */
+export function collectGoFieldAuthorityFacts(files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink): Fact[] {
+  const out: Fact[] = []
+  for (const f of files) {
+    if (f.ext !== '.go' || !f.text.includes('gorm:')) continue
+    const at = lineIndexer(f.text)
+    for (const m of f.text.matchAll(/type\s+([A-Z]\w*)\s+struct\s*\{/g)) {
+      const open = (m.index ?? 0) + m[0].length - 1, body = declarationBody(f.text, open, onTruncated)
+      for (const fm of body.matchAll(/^\s*([A-Z]\w*)\s+[^\n`]*`[^`\n]*gorm:"([^"]*)"/gm)) {
+        const parts = fm[2]!.split(';').map(x => x.trim())
+        const readOnly = parts.includes('->') && !parts.some(x => x === '<-' || x.startsWith('<-:'))
+        const tag = parts.find(x => x === '<-:create' || x === '<-:false' || x.startsWith('autoCreateTime')
+          || x.startsWith('autoUpdateTime'))
+        const grammar = tag ?? (readOnly ? '->' : undefined)
+        if (grammar) out.push(fact(m[1]!, fm[1]!, 'declarative_non_editable', f.rel, at(open + 1 + (fm.index ?? 0)), grammar))
+      }
+    }
+  }
+  return out
+}
+
+/** JPA / Hibernate non-updatable columns: `@Column(updatable = false)`, `@Generated`, `@CreationTimestamp`, `@Version`. */
+const JPA_MANAGED_RE = /@(?:Column\([^)]*\bupdatable\s*=\s*false|Generated\b|CreationTimestamp\b|UpdateTimestamp\b|Version\b)/
+export function collectJavaFieldAuthorityFacts(files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink): Fact[] {
+  const out: Fact[] = []
+  for (const f of files) {
+    if ((f.ext !== '.java' && f.ext !== '.kt') || !f.text.includes('@Entity')) continue
+    const lines = f.text.split('\n')
+    let model: string | undefined, pending: string | undefined
+    for (let i = 0; i < lines.length; i += 1) {
+      const l = lines[i]!.trim()
+      if (l.length > FIELD_AUTHORITY_SCAN_BUDGETS.maxEntityLineChars) {
+        onTruncated?.('entity_line_chars') // the line's field / marker are unread (fail closed)
+        continue
+      }
+      const cls = /\bclass\s+([A-Z]\w*)/.exec(l)
+      if (cls) { model = cls[1]; pending = undefined; continue }
+      const marker = JPA_MANAGED_RE.exec(l)?.[0]
+      if (marker) pending = marker.startsWith('@Column') ? 'updatable = false' : marker
+      const decl = /(?:(?:private|protected|public)\s+)?(?:final\s+)?([\w<>, ?]+?)\s+(\w+)\s*(?:=[^;]*)?;\s*$/.exec(l)
+        ?? /^(?:val|var)\s+(\w+)\s*:/.exec(l)
+      if (!decl || !pending || !model) continue
+      out.push(fact(model, decl[2] ?? decl[1]!, 'declarative_non_editable', f.rel, i + 1, pending))
+      pending = undefined
+    }
+  }
+  return out
+}

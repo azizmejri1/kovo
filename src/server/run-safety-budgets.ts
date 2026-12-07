@@ -533,7 +533,7 @@ export const SECONDARY_FK_SCAN_BUDGETS = {
 } as const
 export { RSC_FLIGHT_PROJECTION_BUDGETS, WITNESS_REPLAY_RECOVERY_BUDGETS } from './core/budgets/run-safety-budgets-witness.ts'
 export { OOB_PERSONA_HINT_BUDGETS } from './core/budgets/run-safety-budgets-nonauthz.ts'
-export { POLICY_ROLE_KEY_SCAN_BUDGETS } from './core/budgets/run-safety-budgets-policy-grammar.ts'
+export { FIELD_AUTHORITY_SCAN_BUDGETS, POLICY_ROLE_KEY_SCAN_BUDGETS } from './core/budgets/run-safety-budgets-policy-grammar.ts'
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 

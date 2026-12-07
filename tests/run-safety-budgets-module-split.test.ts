@@ -42,6 +42,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS',
   'DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS',
   'DISCOVERY_PARSE_CEILINGS',
+  'FIELD_AUTHORITY_SCAN_BUDGETS',
   'DEFAULT_MAX_ASYNC_POLL_ATTEMPTS_PER_RUN',
   'DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN',
   'DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN',
@@ -423,4 +424,15 @@ test('policy role-key call-opener lookback lives in the policy-grammar budgets m
     'finite bound beyond the 2-line default lead-in',
   )
   assert.ok(Object.isFrozen(budgets.POLICY_ROLE_KEY_SCAN_BUDGETS))
+})
+
+test('restricted-field scan ceilings live in the policy-grammar budgets module and ride the facade', () => {
+  assert.equal(
+    budgets.FIELD_AUTHORITY_SCAN_BUDGETS,
+    policyGrammarBudgets.FIELD_AUTHORITY_SCAN_BUDGETS,
+  )
+  assert.ok(Object.isFrozen(budgets.FIELD_AUTHORITY_SCAN_BUDGETS))
+  for (const [cap, n] of Object.entries(budgets.FIELD_AUTHORITY_SCAN_BUDGETS)) {
+    assert.ok(Number.isSafeInteger(n) && n > 0, `${cap} is a finite positive ceiling`)
+  }
 })

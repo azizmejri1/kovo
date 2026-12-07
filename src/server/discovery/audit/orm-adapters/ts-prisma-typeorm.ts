@@ -13,6 +13,7 @@ import {
   verifiedSecondaryReference, type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite,
   type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo
 } from '../data-access-obligations.ts'
+import { declarationBody, type FieldAuthorityFact, type FieldAuthorityTruncationSink } from '../restricted-field-premises.ts'
 
 const JS_EXTS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 const PRISMA_SCALARS: ReadonlySet<string> = new Set(['String', 'Int', 'BigInt', 'Float', 'Decimal', 'Boolean', 'DateTime', 'Json', 'Bytes', 'Unsupported'])
@@ -407,4 +408,58 @@ export const tsPrismaTypeormAdapter: OrmObligationAdapter = {
     }
     return { obligations, sites }
   },
+}
+
+// ---- field-authority facts (restricted-field premises; framework grammar only) --------------------------------------
+
+/** Prisma server-managed attributes. */
+const PRISMA_MANAGED_RE = /@updatedAt\b|@default\(\s*autoincrement\(\s*\)\s*\)/
+/** TypeORM server-managed column decorators. */
+const TYPEORM_MANAGED_DECORATORS: ReadonlySet<string> = new Set(['CreateDateColumn', 'UpdateDateColumn', 'VersionColumn', 'Generated'])
+
+/** Prisma `@updatedAt` / `@default(autoincrement())` and TypeORM managed / `{ update: false }` columns. */
+export function collectTsFieldAuthorityFacts(
+  files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink,
+): FieldAuthorityFact[] {
+  const out: FieldAuthorityFact[] = []
+  for (const f of files) {
+    if (f.ext === '.prisma') {
+      const lines = f.text.split('\n')
+      let model: string | undefined
+      for (let i = 0; i < lines.length; i += 1) {
+        const t = lines[i]!.trim()
+        if (t.startsWith('model ') && t.endsWith('{')) { model = t.slice(6, -1).trim(); continue }
+        if (t.startsWith('}')) { model = undefined; continue }
+        const marker = model && !t.startsWith('//') ? PRISMA_MANAGED_RE.exec(t)?.[0] : undefined
+        const field = t.split(/\s+/)[0]
+        if (!model || !marker || !field) continue
+        out.push({ model, field, marker: 'declarative_non_editable', file: f.rel, line: i + 1, grammar: marker })
+      }
+      continue
+    }
+    if (!JS_EXTS.has(f.ext) || !f.text.includes('@Entity(')) continue
+    const at = lineIndexer(f.text)
+    for (const m of f.text.matchAll(/@Entity\(/g)) {
+      const cls = f.text.indexOf('class ', m.index ?? 0), open = cls >= 0 ? f.text.indexOf('{', cls) : -1
+      const model = cls >= 0 ? f.text.slice(cls + 6).trim().split(/[\s{<]/)[0] : undefined
+      if (!model || open < 0) continue
+      const body = declarationBody(f.text, open, onTruncated)
+      let pending: string | undefined, skipUntil = 0
+      for (const dm of body.matchAll(/@([A-Za-z_]\w*)\(|([A-Za-z_$][\w$]*)[!?]?\s*:/g)) {
+        if ((dm.index ?? 0) < skipUntil) continue // keys inside a decorator's own arguments
+        if (dm[1]) {
+          const args = balancedSlice(body, (dm.index ?? 0) + dm[0].length - 1)
+          skipUntil = (dm.index ?? 0) + dm[0].length + args.length
+          const closed = dm[1] === 'Column' && /\bupdate\s*:\s*false\b/.test(args)
+          if (TYPEORM_MANAGED_DECORATORS.has(dm[1]) || closed) pending = closed ? 'update: false' : `@${dm[1]}`
+          continue
+        }
+        if (!pending) continue
+        const line = at(open + 1 + (dm.index ?? 0))
+        out.push({ model, field: dm[2]!, marker: 'declarative_non_editable', file: f.rel, line, grammar: pending })
+        pending = undefined
+      }
+    }
+  }
+  return out
 }
