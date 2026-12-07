@@ -10,8 +10,10 @@ import { CanaryBrokerListenerBase } from './canary-broker-listeners.ts'
 import { canaryDegradation, reportCanaryStageFailure } from './canary-broker-second-order.ts'
 import type {
   CanaryHit,
+  CanaryImdsTarget,
   CanaryOutboxPort,
   CanaryStore,
+  MintedCanary,
   MintedSecondOrderCanary,
   SecondOrderStore,
 } from './canary-broker-types.ts'
@@ -55,6 +57,52 @@ export abstract class CanaryBrokerLedgerBase extends CanaryBrokerListenerBase {
     payload: Record<string, unknown>,
     fallbackStorage: CanaryStore | SecondOrderStore | undefined,
   ): StageResult<'promoted'>
+
+  /** DB-backed minting stays in the `canary-broker.ts` facade. */
+  abstract mintCanary(
+    runId: string,
+    label: string,
+    origin?: string,
+    options?: { storage?: CanaryStore | SecondOrderStore; assignmentId?: string },
+  ): MintedCanary
+
+  /** FIFO-evict the oldest minted canary (and its listener response plan) once the in-memory cap is reached. */
+  protected evictOldestMintedAtCapacity(): void {
+    if (this.minted.size < maxTrackedTokens) return
+    const oldestKey = this.minted.keys().next().value
+    if (!oldestKey) return
+    this.minted.delete(oldestKey)
+    this.dropResponsePlan(oldestKey)
+  }
+
+  /**
+   * SSRF readback canary: a normal OOB token whose listener body (`/r/<token>`) is a fresh per-token 128-bit
+   * hex `responseSecret`, so a target echoing it back proves it fetched this exact URL. Hits carry a
+   * `readback_served` receipt attesting sha256(responseSecret).
+   */
+  issueReadbackToken(
+    runId: string,
+    label: string,
+    origin?: string,
+    options?: { storage?: CanaryStore | SecondOrderStore; assignmentId?: string },
+  ): MintedCanary & { responseSecret: string; responseBodyMode: 'secret_readback' } {
+    return this.attachReadbackPlan(this.mintCanary(runId, label, origin, options))
+  }
+
+  /**
+   * Per-run air-gapped simulated IMDS (v1 GET + v2 `PUT /latest/api/token`) served by the local listener with
+   * synthetic credentials whose `Token` is the run's `imdsCanaryToken` (zero real credentials or cloud calls).
+   * Fetching `credentialsUrl` records an `imds_hit` receipt attesting sha256(imdsCanaryToken).
+   */
+  getImdsMetadataTarget(
+    runId: string,
+    options?: { storage?: CanaryStore | SecondOrderStore; assignmentId?: string },
+  ): CanaryImdsTarget {
+    const validRunId = assertValidRunId(runId, 'CanaryBroker.getImdsMetadataTarget')
+    const existing = this.imdsTargets.get(validRunId)
+    if (existing && this.responsePlans.has(existing.token)) return existing
+    return this.attachImdsPlan(this.mintCanary(validRunId, 'imds-metadata', undefined, options))
+  }
 
   protected appendHit(hit: CanaryHit, options?: { ipRateLimitChecked?: boolean }) {
     if (!options?.ipRateLimitChecked) {

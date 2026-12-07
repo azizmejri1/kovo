@@ -40,7 +40,7 @@ import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
 import { assertValidRunId } from '../../run-context.ts'
 import type { BoundaryStore } from '../../core/ports/boundary-storage.ts'
 import { detailToCanaryHit, formatHostForUrl } from './canary-broker-callback.ts'
-import { CanaryBrokerLedgerBase, maxTrackedTokens } from './canary-broker-ledger.ts'
+import { CanaryBrokerLedgerBase } from './canary-broker-ledger.ts'
 import {
   CANARY_BUSY_RETRY,
   canaryDegradation,
@@ -54,7 +54,6 @@ import type {
   CanaryCheckResult,
   CanaryDnsListenerOptions,
   CanaryHit,
-  CanaryImdsTarget,
   CanaryListenerInfo,
   CanaryListenerOptions,
   CanaryOutboxPort,
@@ -70,7 +69,6 @@ export type {
   CanaryCheckResult,
   CanaryDnsListenerOptions,
   CanaryHit,
-  CanaryImdsTarget,
   CanaryListenerInfo,
   CanaryListenerOptions,
   CanaryOutboxEntryLike,
@@ -621,13 +619,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     const createdAt = Date.now()
     const storage = options?.storage ?? this.defaultStorage
 
-    if (this.minted.size >= maxTrackedTokens) {
-      const oldestKey = this.minted.keys().next().value
-      if (oldestKey) {
-        this.minted.delete(oldestKey)
-        this.dropResponsePlan(oldestKey)
-      }
-    }
+    this.evictOldestMintedAtCapacity()
     this.minted.set(token, {
       id,
       runId: validRunId,
@@ -672,35 +664,6 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       dnsListenerActive: Boolean(this.dnsSocket),
       synthetic: !effective,
     }
-  }
-
-  /**
-   * SSRF readback canary: a normal OOB token whose listener body (`/r/<token>`) is a fresh per-token 128-bit
-   * hex `responseSecret`, so a target echoing it back proves it fetched this exact URL. Hits carry a
-   * `readback_served` receipt attesting sha256(responseSecret).
-   */
-  issueReadbackToken(
-    runId: string,
-    label: string,
-    origin?: string,
-    options?: { storage?: Store | SecondOrderStore; assignmentId?: string },
-  ): MintedCanary & { responseSecret: string; responseBodyMode: 'secret_readback' } {
-    return this.attachReadbackPlan(this.mintCanary(runId, label, origin, options))
-  }
-
-  /**
-   * Per-run air-gapped simulated IMDS (v1 GET + v2 `PUT /latest/api/token`) served by the local listener with
-   * synthetic credentials whose `Token` is the run's `imdsCanaryToken` (zero real credentials or cloud calls).
-   * Fetching `credentialsUrl` records an `imds_hit` receipt attesting sha256(imdsCanaryToken).
-   */
-  getImdsMetadataTarget(
-    runId: string,
-    options?: { storage?: Store | SecondOrderStore; assignmentId?: string },
-  ): CanaryImdsTarget {
-    const validRunId = assertValidRunId(runId, 'CanaryBroker.getImdsMetadataTarget')
-    const existing = this.imdsTargets.get(validRunId)
-    if (existing && this.responsePlans.has(existing.token)) return existing
-    return this.attachImdsPlan(this.mintCanary(validRunId, 'imds-metadata', undefined, options))
   }
 
   checkCanary(token: string, options?: { storage?: Store | SecondOrderStore; runId?: string }): CanaryCheckResult {
