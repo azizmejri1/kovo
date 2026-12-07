@@ -19,14 +19,12 @@
  */
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
-import { buildPolicySourceIndex } from './policy-source-walk.ts' // server-first walk: backend guards read before UI/tests
-import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath } from './policy-callee-guards.ts'
-import { dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
+import { buildPolicySourceIndex, withUnifiedPolicyWalk } from './policy-source-walk.ts' // server-first 50k walk: backend guards first
+import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
-import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape } from './policy-decorator-spans.ts'
-import { decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
-import { namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
+import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape, decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
+import { acceptsTargetInput, namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameBinder, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
@@ -78,6 +76,7 @@ export interface GuardLevelLead {
   readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
   readonly enclosingSymbol: string; readonly operationHint: string; readonly verb: string; readonly guardStrengthTier: GuardStrengthTier
   readonly sensitivity: 'privileged_action' | 'privileged_read' | 'mutation'; readonly routeHint?: string; readonly nextActionId?: string
+  readonly targetInput?: boolean // params / input schema let the client select the target (structural)
 }
 export interface PolicyModel {
   readonly rules: readonly PolicyRule[]; readonly roleHierarchy: readonly string[]; readonly resourcePolicies: readonly ResourcePolicySummary[]
@@ -124,7 +123,6 @@ const flagRoles = (flag: string): string[] =>
   privRoles(rolesInArgs(flag.replace(/^(?:is|has)_?(?=[A-Za-z])/i, ''))).filter(r => r !== 'owner')
 const SCHEMA_TOOLS: SchemaRoleTools = { rolesInArgs, rolesInName, privRoles, rankRoles }
 let parseVerdicts: GuardVerdictIndex | undefined // body verdicts of the extraction in progress (set before `parseFile`)
-
 // ---- guard grammar ---------------------------------------------------------------------------------------------
 
 interface Guard {
@@ -207,7 +205,6 @@ const GUARD_RULES: readonly GuardRule[] = [
 const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|superuser|procedure|secured|gate::|middleware|depends|useguards/i
 const GUARD_PREFILTER_B = /security\(|passes_test|only|manager|maintainer|moderator|\bcan\b|->can/i
 const hasGuardWords = (t: string): boolean => GUARD_PREFILTER_A.test(t) || GUARD_PREFILTER_B.test(t) || JAVA_RAILS_PREFILTER_RE.test(t)
-
 function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = '', post: () => string = () => ''): Guard[] {
   if (!hasGuardWords(text)) return []
   const out: Guard[] = []
@@ -295,7 +292,6 @@ const TS_MULTILINE_METHOD_RE = /^\s*(?:(?:public|private|protected|static|readon
 const CONTROL_KW_RE = /^(?:if|for|while|switch|catch|return|super|constructor)$/
 const NEXT_DYNAMIC_SEG_RE = /^\[\[?(?:\.\.\.)?[^\]]+\]\]?$/
 const NEXT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
-
 const normNextSeg = (s: string): string => (NEXT_DYNAMIC_SEG_RE.test(s) ? ':id' : s)
 const trpcRouterName = (raw: string): string => raw.replace(/Router$/, '').replace(/[-_](?:router|routes?)$/i, '')
 const NON_GROUP_DIRS: ReadonlySet<string> = new Set([
@@ -512,7 +508,6 @@ function applyJaxRsRoutes(parsed: ParsedFile[], files: readonly RepoSourceFile[]
     u.routeHint = `${b.method} ${b.path}`; u.handlerLike = true
   }
 }
-
 // ---- assembly ---------------------------------------------------------------------------------------------------
 
 const emptyTierCounts = (): Record<GuardStrengthTier, number> => ({ none: 0, authn_only: 0, weak_perm: 0, role_perm: 0, owner_only: 0 })
@@ -572,7 +567,8 @@ export function extractPolicyModel(input: {
   /** Optional Phase-0 Next.js Server Actions (`pageRoute` + `Next-Action` ID) to bind onto matching `'use server'` leads & premises. */
   readonly runtimeServerActions?: readonly NextServerActionBinding[]
 }): PolicyModel {
-  const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
+  const env = input.env ?? process.env, overrides = input.limits ? { overrides: input.limits } : {}
+  const lim = withUnifiedPolicyWalk(resolvePolicyModelScanBudget({ env, ...overrides }), env, input.limits?.maxFiles)
   const index = input.index ?? (input.repoRoot ? buildPolicySourceIndex(input.repoRoot, lim.walk) : undefined)
   if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], guardLevelLeads: [], guardTierCounts: emptyTierCounts(), truncated: false, filesScanned: 0 }
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
@@ -586,6 +582,7 @@ export function extractPolicyModel(input: {
     if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, lang, routes)
     if (hasGuardWords(f.text) || isHandlerPath(f.rel) || declaresPolicyClass(f.text)) parsed.push(parseFile(f, lang, trpcKeys))
   }
+  expandCalleeHelperFiles(index.files, parsed, privRoles, f => LANG_BY_EXT[f.ext] && parseFile(f, LANG_BY_EXT[f.ext]!, trpcKeys))
   applyJaxRsRoutes(parsed, index.files)
   const units = parsed.flatMap(p => p.units)
   const callArgTools = { rolesInArgs, privRoles, deniesAuthz: (t: string) => DENY_SIGNAL_RE.test(t) }
@@ -635,9 +632,10 @@ export function extractPolicyModel(input: {
     }
     return { ...g, roles: rankRoles(roles) }
   }
-  const callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles) // OWN guards, pre-resolution
+  const callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles, { repoRoot: input.repoRoot }) // OWN guards, pre-resolution
   const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
-    .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
+    .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles, callee.rolesOfCall)
+  const bld = builderGuardHits(units, fileByRel, builders.roles, builders.factories, callArgs)
   if (callee.capped || builders.truncatedDefinitions > 0) truncated = true
   const actionFor = serverActionNameBinder(input.runtimeServerActions, units.filter(u => u.isServerAction)) // BH21-01: shared name -> null
   const nameOwners = new Map<string, Set<string>>()
@@ -652,7 +650,7 @@ export function extractPolicyModel(input: {
       if (byName.some(r => r.guards.length) && (nameOwners.get(lname)?.size ?? 0) > 1) u.ambiguous = true
       u.routeHint ??= (exact[0] ?? byName[0])?.hint; if (unanchoredRouteHint(u.routeHint)) delete u.routeHint // `GET /:a/:b` binds every route
       if (u.isServerAction && !u.routeHint) { // a name declared by >1 `'use server'` unit never binds by name alone (fail closed)
-        const hit = actionFor(u.name)
+        const hit = actionFor(u.name, u.file)
         if (hit) { u.routeHint = serverActionOperationHint(hit); u.nextActionId = hit.actionId } else if (hit === null) u.ambiguous = true
       }
       u.guards = dropVacuousGuards([
@@ -756,7 +754,7 @@ export function extractPolicyModel(input: {
   // resolvers / controllers, the highest-signal BFLA candidates) first, so walk order never truncates them away.
   const guardTierCounts = emptyTierCounts(), leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
   const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
-  const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles)
+  const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles), cutScan = () => { truncated = true }
   const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []], unguardedOps = new Set<string>()
   for (const hs of groups.values()) {
     for (const u of hs) {
@@ -773,7 +771,8 @@ export function extractPolicyModel(input: {
       rankedLeads[premiseFiles.has(u.file) ? 0 : 1].push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang,
         resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
         operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
-        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}) })
+        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
+        ...(acceptsTargetInput(linesOf(u.file) ?? [], u.start, u.end, cutScan) ? { targetInput: true } : {}) })
     }
   }
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)

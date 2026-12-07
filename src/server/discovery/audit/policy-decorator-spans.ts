@@ -6,10 +6,16 @@
  * `@Mutation` / `@Get` route decorator is lost) and its nested properties for handlers. These helpers scan by bracket balance
  * instead (strings and `//` comments stripped), bounded by `MAX_DECORATOR_SPAN_LINES`.
  */
-import { enclosingSymbolAt, type SymbolStyle } from './data-access-obligations.ts'
+import {
+  balancedSlice,
+  enclosingSymbolAt,
+  identifiersIn,
+  type SymbolStyle,
+} from './data-access-obligations.ts'
 import { classRoutePrefix, namesNonVacuousGuard, stripStrings } from './policy-callee-guards.ts'
 import type { GuardVerdictIndex } from './guard-body-liveness.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
+import { POLICY_ENTITY_KEY_SCAN_LINES } from '../../core/budgets/run-safety-budgets-workload.ts'
 
 // kovo-cap: physical:decorator-span-scan (one decorator argument list; a longer span is not a decorator, fail closed)
 const MAX_DECORATOR_SPAN_LINES = 64
@@ -228,4 +234,53 @@ export function ownSchemaPremiseMatcher(
   return u =>
     at.has(`${u.file}:${u.start}`) ||
     (u.routeHint !== undefined && ops.has(canonicalRoleOperationKey(u.routeHint)))
+}
+
+/** Entity-key identifier by naming shape (`id`, `userId`, `team_id`, `orgID`, plurals): a convention, not a vocabulary. */
+function isEntityKey(name: string): boolean {
+  const n = name.endsWith('s') ? name.slice(0, -1) : name
+  return n === 'id' || n.endsWith('_id') || n.endsWith('ID') || (n.length > 2 && n.endsWith('Id'))
+}
+
+/**
+ * A parameter (optionally decorated WITH arguments, so never an argument-less injected `@X()` value) annotated with a
+ * declared PascalCase type: an opaque client input object whose fields (possibly an entity key) are not visible here.
+ */
+const OPAQUE_INPUT_PARAM_RE = /(?:^|,)\s*(?:@[\w$]+\(\s*[^)\s][^)]*\)\s*)?[\w$]+\??\s*:\s*[A-Z]/
+
+/**
+ * Can the 1-based `[start, end]` handler's client select WHICH record it writes? Structural: the first parenthesised
+ * group that is not a decorator argument list (its parameter list, or a tRPC `.input(..)` schema; an inline callback
+ * group descends to the callback's own parameters) names an entity-key identifier or takes an opaque typed input object.
+ * A handler whose visible input proves no entity key writes an implicit record (caller-bound or global) and is never the
+ * over-permissive target of a privileged sibling group (fail closed).
+ */
+export function acceptsTargetInput(
+  lines: readonly string[],
+  start: number,
+  end: number,
+  onScanCut?: () => void,
+): boolean {
+  const from = Math.max(0, start - 1),
+    stop = Math.min(lines.length, end)
+  // A header longer than the cap whose parameter group never closes inside the window is a truncated scan: fail
+  // closed (no target input) and report it via `onScanCut` (policy-model truncation), never silently.
+  const cut = stop - from > POLICY_ENTITY_KEY_SCAN_LINES
+  const text = lines.slice(from, Math.min(stop, from + POLICY_ENTITY_KEY_SCAN_LINES)).join('\n')
+  const unclosed = (i: number): boolean => balancedSlice(text, i) === '' && text[i + 1] !== ')'
+  for (let i = text.indexOf('('); i >= 0; i = text.indexOf('(', i + 1)) {
+    if (cut && unclosed(i)) break
+    let j = i
+    while (j > 0 && /[\w$]/.test(text[j - 1]!)) j -= 1
+    if (text[j - 1] === '@') {
+      i += balancedSlice(text, i).length + 1 // skip the whole decorator argument list
+      continue
+    }
+    const group = balancedSlice(text, i),
+      inner = group.trimStart().replace(/^async\s*/, '')
+    const params = inner.startsWith('(') ? balancedSlice(inner, 0) : group
+    return identifiersIn(params).some(isEntityKey) || OPAQUE_INPUT_PARAM_RE.test(params)
+  }
+  if (cut) onScanCut?.()
+  return false
 }

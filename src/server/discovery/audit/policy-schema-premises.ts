@@ -22,6 +22,7 @@ import { orderRepoWalkEntries } from './data-access-obligations.ts'
 import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
 import type { GuardVerdictIndex } from './guard-body-liveness.ts'
 import { extractNestPermissionFlagHits } from './policy-nest-permission-flags.ts'
+import { pairServerActionHolders } from './policy-source-walk.ts'
 
 // ---- operation keys (one formatter per multiplexed transport) ------------------------------------------------------
 
@@ -119,13 +120,37 @@ function collidingServerActionNames(holders: readonly ServerActionHolder[]): Rea
 export function serverActionNameBinder(
   actions: readonly NextServerActionBinding[] | undefined,
   holders: readonly ServerActionHolder[],
-): (name: string) => ResolvedServerAction | null | undefined {
+): (name: string, file?: string) => ResolvedServerAction | null | undefined {
   const byName = buildServerActionMap(actions)
   const shared = collidingServerActionNames(holders)
-  return name => {
+  const paired = new Map<string, ReadonlyMap<string, ResolvedServerAction>>()
+  return (name, file) => {
     const key = serverActionNameKey(name)
-    return shared.has(key) ? null : byName.get(key)
+    if (!shared.has(key)) return byName.get(key)
+    // C26: a colliding name binds only through a unique (pageRoute, action dir) bijection (`pairServerActionHolders`).
+    let pairs = paired.get(key)
+    if (!pairs) paired.set(key, (pairs = pairCollidingServerActions(key, actions, holders)))
+    return (file === undefined ? undefined : pairs.get(file)) ?? null
   }
+}
+/** Holder file -> Phase-0 action of one colliding export name, when the route pairing is a unique bijection. */
+function pairCollidingServerActions(
+  key: string,
+  actions: readonly NextServerActionBinding[] | undefined,
+  holders: readonly ServerActionHolder[],
+): Map<string, ResolvedServerAction> {
+  const pages = new Map<string, string[]>()
+  for (const a of actions ?? []) {
+    const id = typeof a.actionId === 'string' ? a.actionId.trim() : ''
+    if (!id || SERVER_ACTION_ID_BAD_RE.test(id)) continue
+    if (serverActionNameKey(a.exportName ?? a.actionName ?? '') !== key) continue
+    pages.set(id.toLowerCase(), [...(pages.get(id.toLowerCase()) ?? []), normServerActionPage(a)])
+  }
+  const files = holders.filter(h => serverActionNameKey(h.name) === key).map(h => h.file)
+  const ids = [...pages].map(([id, ps]) => ({ id, pages: ps }))
+  const pick = (id: string): string => pages.get(id)!.find(p => p !== '/') ?? '/'
+  const pairs = pairServerActionHolders(files, ids)
+  return new Map([...pairs].map(([f, id]) => [f, { actionId: id, pageRoute: pick(id) }]))
 }
 interface ServerActionLeadLike {
   readonly file?: string
@@ -148,7 +173,7 @@ export function bindServerActionsToPolicyLeads<L extends ServerActionLeadLike>(
   )
   return leads.map(lead => {
     if (lead.nextActionId || lead.routeHint?.includes('#next-action:')) return lead
-    const hit = actionFor(lead.enclosingSymbol)
+    const hit = actionFor(lead.enclosingSymbol, lead.file)
     if (!hit || (lead.routeHint && lead.routeHint.trim().startsWith('/'))) return lead
     const routeHint = serverActionOperationHint(hit)
     return {
