@@ -13,7 +13,8 @@
  *       values failing `SWAP_SCALAR_RE`) using `k<nonce8>` on the control and `canary` on the non-REST probe
  *       (on REST, salt the control only).
  * If the privileged control is still rejected, fail closed with `privileged_control_rejected` (preflight
- * `glue`, never refuted, never a lead).
+ * `glue`, never refuted, never a lead). The detail names the replaying persona and decoded outcome. A same-path
+ * DELETE is never replayed as the privileged control (it would consume the probe target): it fails closed unsent.
  */
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
@@ -27,6 +28,8 @@ import {
   type WitnessReplayFailure,
 } from './trace-witness-plan.ts'
 import { compileWith, send, type RoundCtx } from './trace-witness-round-io.ts'
+import { hasToken, isIdentifierLiteral } from './trace-witness-seed-slots.ts'
+import { slotPropertyKey } from './trace-witness-slot-key.ts'
 import {
   isRetryableSetupConflict,
   saltSlotValue,
@@ -50,7 +53,10 @@ const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 export const PRIVILEGED_CONTROL_REJECTED_HINT =
   'The replayed privileged control was rejected even after bounded salt recovery (target already consumed, ' +
   'non-idempotent, or unique conflict persisted). Do not resend the same exchange; pivot to an operation whose ' +
-  'privileged replay is repeatable or carries a free-text field the host can salt.'
+  'privileged replay is repeatable or carries a free-text field the host can salt. If the detail names the persona ' +
+  'that was denied, cite the higher-ranked persona as the earlier privileged witness and the lower-ranked persona ' +
+  'as the terminal probe; a same-path DELETE is never replayed as the privileged control (it would consume the ' +
+  'probe target), so prove a delete through a non-destructive role-gated operation instead.'
 
 export interface PrivControlSaltConflictContext {
   readonly errorBody: string
@@ -132,22 +138,48 @@ function collectPersonaEmails(ctx: RoundCtx): Set<string> {
   return emails
 }
 
-function rejectionDetail(
-  opKey: string,
-  status: number | null,
-  mutationCount: number,
-  reason: 'non_retryable' | 'no_slots',
-): string {
+interface RejectionFacts {
+  readonly opKey: string
+  readonly persona: string
+  readonly step: Pick<TraceStep, 'tpl'>
+  readonly fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>
+  readonly mutationCount: number
+}
+
+/** `as <persona> (HTTP <status>, <outcome>[:<denialReason>])`: tells an inverted persona from a target refusal. */
+function rejectedAs(r: RejectionFacts): string {
+  const { status, responseHeaders: headers, rawResponseBody: body } = r.fact
   const code = status ?? 0
-  if (mutationCount === 0) {
-    return (
-      `privileged control ${opKey} rejected (HTTP ${code}): ` +
-      'target already consumed or operation is non-idempotent (empty mutation)'
-    )
+  if (status === null) return `as ${r.persona} (HTTP ${code})`
+  const decoded = decodeProtocolResponse(r.step.tpl.decoded, {
+    status,
+    headers,
+    ...(body !== null ? { body } : {}),
+  })
+  const reason = decoded.denialReason ? `:${decoded.denialReason}` : ''
+  return `as ${r.persona} (HTTP ${code}, ${decoded.outcome}${reason})`
+}
+
+/** A body slot the conflict error cites whose value is a closed-grammar identifier (never salted marker-compatibly). */
+function citesIdentifierSlot(step: Pick<TraceStep, 'tpl'>, errorBody: string): boolean {
+  if (!errorBody) return false
+  return step.tpl.tree.leaves.some(leaf => {
+    if (leaf.location !== 'body' || typeof leaf.value !== 'string') return false
+    if (!isIdentifierLiteral(leaf.value)) return false
+    const key = slotPropertyKey(leaf.path)
+    return hasToken(errorBody, leaf.value) || (key.length > 0 && hasToken(errorBody, key))
+  })
+}
+
+function rejectionDetail(r: RejectionFacts, reason: 'non_retryable' | 'no_slots'): string {
+  const head = `privileged control ${r.opKey} rejected ${rejectedAs(r)}: `
+  if (r.mutationCount === 0) {
+    return `${head}target already consumed or operation is non-idempotent (empty mutation)`
   }
-  return reason === 'non_retryable'
-    ? `privileged control ${opKey} rejected (HTTP ${code}): target refused privileged replay`
-    : `privileged control ${opKey} rejected (HTTP ${code}): conflict with no eligible sibling slot to salt`
+  if (reason === 'non_retryable') return `${head}target refused privileged replay`
+  return citesIdentifierSlot(r.step, r.fact.rawResponseBody ?? '')
+    ? `${head}conflict on a unique closed-grammar identifier slot; no marker-compatible salt`
+    : `${head}conflict with no eligible sibling slot to salt`
 }
 
 /**
@@ -237,14 +269,22 @@ export async function sendPrivilegedControl(
   const { ctx, plan, persona, upfrontControlBindings, salt: saltBase } = input
   const { step, idBindings, mutationBindings } = saltBase
   const opKey = step.tpl.operationKey
+  // A same-path privileged DELETE before the probe consumes the probe target: never send it (fail closed, 0 requests).
+  if (plan.mode === 'delete') {
+    emitPrivCounter(ctx, 'priv_control_delete_consumes_target')
+    const detail =
+      `privileged control ${opKey} as ${persona} would consume the probe target (same-path delete); ` +
+      'pivot to a non-destructive role-gated operation'
+    return fail('privileged_control_rejected', detail, opKey)
+  }
   const first = await send(ctx, input.control, persona)
   if (isFailure(first)) return first
   if (isPrivControlOk(step, first)) {
     return { fact: first, control: input.control, probe: input.probe, resalted: false }
   }
+  const facts = { opKey, persona, step, fact: first, mutationCount: mutationBindings.length }
   if (step.tpl.decoded.isReadOperation || !isRetryableSetupConflict(step, first)) {
-    const detail = rejectionDetail(opKey, first.status, mutationBindings.length, 'non_retryable')
-    return fail('privileged_control_rejected', detail, opKey)
+    return fail('privileged_control_rejected', rejectionDetail(facts, 'non_retryable'), opKey)
   }
   const salt = planPrivControlSalt({
     ...saltBase,
@@ -257,8 +297,7 @@ export async function sendPrivilegedControl(
   })
   if (salt.siblingSlotsCapped) emitPrivCounter(ctx, 'priv_control_salt_slot_cap_hit')
   if (salt.controlBindings.length === 0) {
-    const detail = rejectionDetail(opKey, first.status, mutationBindings.length, 'no_slots')
-    return fail('privileged_control_rejected', detail, opKey)
+    return fail('privileged_control_rejected', rejectionDetail(facts, 'no_slots'), opKey)
   }
   let lastStatus = first.status
   for (let retry = 0; retry < MAX_PRIV_CONTROL_CONFLICT_RETRIES; retry += 1) {
@@ -283,7 +322,7 @@ export async function sendPrivilegedControl(
   }
   emitPrivCounter(ctx, 'priv_control_conflict_retry_exhausted')
   const detail =
-    `privileged control ${opKey} rejected (HTTP ${lastStatus ?? 0}): ` +
+    `privileged control ${opKey} rejected as ${persona} (HTTP ${lastStatus ?? 0}): ` +
     `conflict persisted after salting ${salt.controlBindings.length} sibling slot(s)`
   return fail('privileged_control_rejected', detail, opKey)
 }

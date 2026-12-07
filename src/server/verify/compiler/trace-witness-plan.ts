@@ -53,6 +53,7 @@ import {
   type AuxCredMintStep,
 } from './trace-witness-cred-mints.ts'
 import { discoverTenantHeaders, templateOf } from './trace-witness-tenant-headers.ts'
+import { sameTenant, selectPrivilegedPersona, tenantOf } from './trace-witness-priv-persona.ts'
 import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
@@ -272,11 +273,6 @@ function mintedValues(s: TraceStep): string[] {
   const leaves = jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves
   return [...leaves.values()].filter(v => !sent.includes(v))
 }
-
-const tenantOf = (input: ReplayTraceInput, persona: string): string =>
-  input.personas.get(persona)?.tenantRef?.trim().toLowerCase() ?? ''
-const sameTenant = (input: ReplayTraceInput, a: string, b: string): boolean =>
-  tenantOf(input, a) !== '' && tenantOf(input, a) === tenantOf(input, b)
 
 function uncitedSteps(
   input: ReplayTraceInput,
@@ -529,11 +525,9 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       Boolean(terminal.tpl.decoded.opId) &&
       s.tpl.decoded.opId === terminal.tpl.decoded.opId)
   const witnesses = before.filter(s => sameOp(s) && sameTenant(input, s.persona, terminal.persona))
-  const priv =
-    witnesses.at(-1)?.persona ??
-    (input.privilegedPersona && input.privilegedPersona !== terminal.persona
-      ? input.privilegedPersona
-      : null)
+  const privPick = selectPrivilegedPersona(input, terminal, witnesses)
+  if (privPick.inverted) return fail('privileged_control_rejected', privPick.inverted, key)
+  const priv = privPick.persona
   const candidates = before.filter(s => !witnesses.includes(s))
   const okWrite = (s: TraceStep) => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s)
   let attackerOwnedCache: Set<string> | null = null

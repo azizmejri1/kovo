@@ -11,7 +11,9 @@
  *   5. leaky `createItem` (unique `name` + `slug`) confirms in <= 2 privileged sends/round; clean twin 0 FP;
  *   6. `deleteOneGroup` (already-consumed id) settles as `preflight_privileged_control_rejected` / `glue` / `needs_follow_up`;
  *   7. `assignRoleToMember` (already assigned) fails closed as `privileged_control_rejected` in 1 send;
- *   8. repeatable `editProviderConfig` preserves leaky confirmation and clean twin rejection.
+ *   8. repeatable `editProviderConfig` preserves leaky confirmation and clean twin rejection;
+ *   9. rejection details name the replaying persona + decoded outcome, and a camelCase unique-name conflict reports
+ *      the closed-grammar identifier slot (no marker-compatible salt).
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -492,14 +494,14 @@ async function startGqlWorkspaceApp(t: Ctx, opts: AppOpts) {
   }
 }
 
-function wsPersonas(origin: string): Map<string, ResolvedPersona> {
+function wsPersonas(origin: string, ranked = true): Map<string, ResolvedPersona> {
   const mk = (handle: string, privilege: string, email: string): ResolvedPersona =>
     ({
       id: `p_${handle}`,
       handle,
       roleLabel: `${handle} (org-a ${privilege})`,
       tenantRef: 'org-a',
-      privilege,
+      ...(ranked ? { privilege } : {}),
       originAllowlist: [origin],
       authKind: 'bearer',
       headerName: 'Authorization',
@@ -552,6 +554,7 @@ async function runWsVerify(
     readonly opMatch?: string
     readonly flipAfterRecord?: boolean
     readonly citeIdx?: readonly number[]
+    readonly unranked?: boolean
   },
   steps: readonly Step[],
   opName: string,
@@ -596,7 +599,7 @@ async function runWsVerify(
     { exchangeIds: cited, terminalExchangeId, oracle: RBAC },
     {
       factLog: log,
-      personas: wsPersonas(app.origin),
+      personas: wsPersonas(app.origin, !opts.unranked),
       transport: wsTransport((principal, body) => {
         if (principal === 'org_a_admin' && (!opts.opMatch || body.includes(opts.opMatch)))
           privSends += 1
@@ -705,6 +708,7 @@ test('loopback: deleteOneGroup on consumed id settles as preflight_privileged_co
   assert.equal(run.out.nextHint, nextHintFor('privileged_control_rejected'))
   assert.notEqual(run.out.nextHint, nextHintFor('no_such_failure_code'))
   assert.equal(run.privSends, 1, 'id-only consumed target fails in 1 send with no retry')
+  assert.match(String(run.out.reason), /rejected as org_a_admin \(HTTP 200, not_found/)
 
   const reports: Array<{ status?: string; proofGapReason?: string }> = []
   const settled = settleVerifyFindingRejection(
@@ -788,4 +792,39 @@ test('loopback: repeatable GraphQL editProviderConfig preserves leaky confirmati
     'editProviderConfig',
   )
   assert.equal(twin.out.verified, false, JSON.stringify(twin.out))
+})
+
+test('rejection detail names a denied lower-ranked privileged persona (unranked vault, inverted citation)', async t => {
+  const assignQ =
+    'mutation AssignRoleToMember($roleId: ID!, $memberId: ID!) { assignRoleToMember(roleId: $roleId, memberId: $memberId) { assigned } }'
+  const steps = [
+    gqlStep('org_a_member', assignQ, () => ({ roleId: 'rol_admin_1', memberId: 'mem_user_3' })),
+    gqlStep('org_a_admin', assignQ, () => ({ roleId: 'rol_admin_1', memberId: 'mem_user_4' })),
+  ]
+  const run = await runWsVerify(t, { enforce: true, unranked: true }, steps, 'assignRoleToMember')
+  assert.equal(run.out.verified, false, JSON.stringify(run.out))
+  assert.equal(run.out.failureCode, 'privileged_control_rejected')
+  assert.match(String(run.out.reason), /rejected as org_a_member \(HTTP 200, denied/)
+})
+
+test('camelCase unique-name conflict reports the closed-grammar identifier slot (no marker-compatible salt)', async t => {
+  const steps = [
+    gqlStep('org_a_admin', CREATE_ITEM_Q, () => ({
+      input: { name: 'customField', note: 'Quarterly planning notes for review' },
+    })),
+    gqlStep('org_a_admin', 'query ListItems { listItems { id name slug } }'),
+    gqlStep('org_a_member', CREATE_ITEM_Q, () => ({
+      input: { name: 'customFieldTwo', note: 'Member planning notes for review' },
+    })),
+  ]
+  const run = await runWsVerify(
+    t,
+    { enforce: false, opMatch: 'createItem(', uniqueSlug: false },
+    steps,
+    'createItem',
+  )
+  assert.equal(run.out.verified, false, JSON.stringify(run.out))
+  assert.equal(run.out.failureCode, 'privileged_control_rejected')
+  assert.match(String(run.out.reason), /unique closed-grammar identifier slot/)
+  assert.equal(run.privSends, 1, 'no salted retry is attempted')
 })
