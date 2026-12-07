@@ -72,23 +72,64 @@ function normServerActionPage(a: Pick<NextServerActionBinding, 'pagePath' | 'pag
 }
 /** Export-name key: case-insensitive, surrounding whitespace ignored (one rule for source exports and Phase-0 names). */
 export const serverActionNameKey = (name: string): string => name.trim().toLowerCase()
-/** Phase-0 Server Actions keyed by export name; a concrete page route wins over the `/` fallback. */
+/**
+ * Phase-0 Server Actions keyed by export name; a concrete page route wins over the `/` fallback for the SAME action id.
+ * Fail closed (BH21-01): an export name shared by two distinct action ids is ambiguous and never binds by name alone.
+ */
 export function buildServerActionMap(
   actions: readonly NextServerActionBinding[] | undefined,
 ): Map<string, ResolvedServerAction> {
   const byName = new Map<string, ResolvedServerAction>()
+  const ambiguous = new Set<string>()
   for (const a of actions ?? []) {
     const actionId = typeof a.actionId === 'string' ? a.actionId.trim() : ''
     const rawName = serverActionNameKey(a.exportName ?? a.actionName ?? '')
     if (!actionId || SERVER_ACTION_ID_BAD_RE.test(actionId) || !rawName) continue
     const pageRoute = normServerActionPage(a)
     const prev = byName.get(rawName)
-    if (!prev || (prev.pageRoute === '/' && pageRoute !== '/'))
+    if (prev && prev.actionId.toLowerCase() !== actionId.toLowerCase()) ambiguous.add(rawName)
+    else if (!prev || (prev.pageRoute === '/' && pageRoute !== '/'))
       byName.set(rawName, { actionId, pageRoute })
   }
+  for (const name of ambiguous) byName.delete(name)
   return byName
 }
+/** A `'use server'` declaration (or a lead on one): export name plus its declaration site. */
+interface ServerActionHolder {
+  readonly name: string
+  readonly file: string
+  readonly start: number
+}
+/**
+ * Export-name keys declared by more than one `'use server'` unit (or lead file): a name-only Phase-0 binding cannot tell
+ * which declaration an action id belongs to, so every holder of such a name stays unbound (BH21-01, fail closed).
+ */
+function collidingServerActionNames(holders: readonly ServerActionHolder[]): ReadonlySet<string> {
+  const sites = new Map<string, Set<string>>()
+  for (const h of holders) {
+    const key = serverActionNameKey(h.name)
+    sites.set(key, (sites.get(key) ?? new Set()).add(`${h.file}:${h.start}`))
+  }
+  return new Set([...sites].filter(([, s]) => s.size > 1).map(([k]) => k))
+}
+/**
+ * Name-only Server Action binder over the declarations in scope: the unique Phase-0 action for an export name, `null` when
+ * the name is ambiguous (declared at more than one site, or shared by distinct action ids), `undefined` when unknown.
+ */
+export function serverActionNameBinder(
+  actions: readonly NextServerActionBinding[] | undefined,
+  holders: readonly ServerActionHolder[],
+): (name: string) => ResolvedServerAction | null | undefined {
+  const byName = buildServerActionMap(actions)
+  const shared = collidingServerActionNames(holders)
+  return name => {
+    const key = serverActionNameKey(name)
+    return shared.has(key) ? null : byName.get(key)
+  }
+}
 interface ServerActionLeadLike {
+  readonly file?: string
+  readonly line?: number
   readonly enclosingSymbol: string
   readonly routeHint?: string
   readonly nextActionId?: string
@@ -100,11 +141,14 @@ export function bindServerActionsToPolicyLeads<L extends ServerActionLeadLike>(
   leads: readonly L[],
   actions: readonly NextServerActionBinding[] | undefined,
 ): readonly L[] {
-  const byName = buildServerActionMap(actions)
-  if (byName.size === 0 || leads.length === 0) return leads
+  if (!actions?.length || leads.length === 0) return leads
+  const actionFor = serverActionNameBinder(
+    actions,
+    leads.map(l => ({ name: l.enclosingSymbol, file: l.file ?? '', start: l.line ?? 0 })),
+  )
   return leads.map(lead => {
     if (lead.nextActionId || lead.routeHint?.includes('#next-action:')) return lead
-    const hit = byName.get(serverActionNameKey(lead.enclosingSymbol))
+    const hit = actionFor(lead.enclosingSymbol)
     if (!hit || (lead.routeHint && lead.routeHint.trim().startsWith('/'))) return lead
     const routeHint = serverActionOperationHint(hit)
     return {
@@ -345,6 +389,20 @@ const yamlScalar = (s: string): Yaml =>
     ? s.trim().slice(1, -1).split(',').map(unquote).filter(Boolean)
     : unquote(s)
 const YAML_KEY_RE = /^("[^"]*"|'[^']*'|[^\s"'#][^:#]*?)\s*:(?:\s+(.*))?$/
+const YAML_BLOCK_SCALAR_RE = /^[|>][+-]?\d*[+-]?$/
+/**
+ * An inline value at line `i` plus its deeper-indented continuation lines (a `|` / `>` block scalar body or a multi-line
+ * plain scalar). Consuming them keeps the parent block's indentation walk intact (BH21-03): leaving them behind would
+ * end every enclosing block early and silently drop later sibling keys (`security: []`) and paths.
+ */
+function yamlInlineValue(ls: YLine[], i: number, ind: number, raw: string): [Yaml, number] {
+  let n = i + 1
+  while (n < ls.length && ls[n]!.ind > ind) n += 1
+  const more = ls.slice(i + 1, n).map(l => l.t)
+  if (YAML_BLOCK_SCALAR_RE.test(raw.trim()))
+    return [more.join(raw.trim().startsWith('|') ? '\n' : ' '), n]
+  return [more.length ? [unquote(raw), ...more].join(' ') : yamlScalar(raw), n]
+}
 function yamlBlock(ls: YLine[], i: number, ind: number): [Yaml, number] {
   if (ls[i]!.t === '-' || ls[i]!.t.startsWith('- ')) {
     const list: Yaml[] = []
@@ -365,8 +423,9 @@ function yamlBlock(ls: YLine[], i: number, ind: number): [Yaml, number] {
         i = n
         continue
       }
-      list.push(yamlScalar(rest))
-      i += 1
+      const [v, n] = yamlInlineValue(ls, i, ind, rest)
+      list.push(v)
+      i = n
     }
     return [list, i]
   }
@@ -380,8 +439,9 @@ function yamlBlock(ls: YLine[], i: number, ind: number): [Yaml, number] {
     const key = unquote(m[1]!),
       next = ls[i + 1]
     if (m[2]) {
-      obj[key] = yamlScalar(m[2])
-      i += 1
+      const [v, n] = yamlInlineValue(ls, i, ind, m[2])
+      obj[key] = v
+      i = n
     } else if (next && (next.ind > ind || (next.ind === ind && next.t.startsWith('-')))) {
       const [v, n] = yamlBlock(ls, i + 1, next.ind)
       obj[key] = v
