@@ -83,3 +83,19 @@ export const TEMPLATE_SLICE_HEADER_BUDGETS = {
   opener: 1,
   entry: 3,
 } as const
+
+/**
+ * Fair hunter-slot scheduling between streamed `bp/*` blueprints and compiled Tier-0 `hyp/*` units
+ * (`swarm-unit-admission.ts` `admitNextSwarmWorker`). Never silent: every slot handed to a `hyp/*` unit ahead of a
+ * queued blueprint emits `swarm.scheduler.fair_hyp_interleaved` (reason, unit tier, queued blueprints, best rank).
+ *   - `maxConsecutiveBlueprintPreempts`: consecutive `bp/*` launches allowed while a live-bound `hyp/*` unit waits.
+ *   - `highPriorityHypMinSpt`: `structuralPriorityTier` floor of crawled-space concrete `k=v` guarded `hyp/*` units
+ *     (`same_space` 14..15, `exact` 16..17), which outrank repeat-class / repeat-endpoint blueprints (rank >= 1).
+ *   - `liveBoundHypMinSpt`: `structuralPriorityTier` floor of crawled-space `hyp/*` units (8..17); speculative
+ *     cross-space projections (4..7) and offline unrouted leads (0..3) never throttle blueprints.
+ */
+export const SWARM_FAIR_SCHEDULING_BUDGETS = Object.freeze({
+  maxConsecutiveBlueprintPreempts: 1,
+  highPriorityHypMinSpt: 14,
+  liveBoundHypMinSpt: 8,
+})

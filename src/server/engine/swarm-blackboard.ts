@@ -160,6 +160,8 @@ export interface SwarmWorkUnit {
   readonly brief?: string
   /** Route module of a `bp/*` unit's endpoint (binds the compiled sink dossier to the blueprint hunter). */
   readonly routeModule?: string
+  /** Max `structuralPriorityTier` (0..17) of the hypotheses a `hyp/*` unit binds (fair `bp/*` admission). */
+  readonly structuralPriorityTier?: number
 }
 
 /** Prefix of the streaming Code Auditor's Exploit Blueprint units (claimed ahead of every planned unit). */
@@ -296,6 +298,7 @@ function planHypothesisUnits(
     origin,
     module,
     claimKey: swarmClaimKey(origin, module),
+    structuralPriorityTier: Math.floor(g.risk),
     brief:
       `Tier-0 sink hypotheses (${g.family}): ${g.ids} route-bound hypothesis(es) of kind ` +
       `${[...g.kinds].sort().join(', ')} compiled from the mounted source. Read each entrypoint and sink, then ` +

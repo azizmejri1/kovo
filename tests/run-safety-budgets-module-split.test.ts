@@ -95,6 +95,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'STARTUP_CONCURRENCY_ENV_KEYS',
   'STARTUP_CONCURRENCY_HARD_CEILINGS',
   'SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS',
+  'SWARM_FAIR_SCHEDULING_BUDGETS',
   'SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX',
   'SWARM_MAX_BLUEPRINT_UNITS',
   'SWARM_MAX_OPS_PER_PROTOCOL_UNIT',
@@ -375,6 +376,18 @@ test('swarm family-steering, blueprint shape, and captured-readback ceilings rid
     opener: 1,
     entry: 3,
   })
+})
+
+test('swarm fair blueprint/hypothesis scheduling thresholds live in the swarm budgets module and ride the facade', () => {
+  assert.equal(budgets.SWARM_FAIR_SCHEDULING_BUDGETS, swarmBudgets.SWARM_FAIR_SCHEDULING_BUDGETS)
+  assert.ok(Object.isFrozen(budgets.SWARM_FAIR_SCHEDULING_BUDGETS))
+  assert.deepEqual(budgets.SWARM_FAIR_SCHEDULING_BUDGETS, {
+    maxConsecutiveBlueprintPreempts: 1,
+    highPriorityHypMinSpt: 14,
+    liveBoundHypMinSpt: 8,
+  })
+  for (const v of Object.values(budgets.SWARM_FAIR_SCHEDULING_BUDGETS))
+    assert.ok(Number.isSafeInteger(v) && v > 0)
 })
 
 test('witness replay recovery + RSC Flight projection ceilings live in the witness budgets module and ride the facade', () => {

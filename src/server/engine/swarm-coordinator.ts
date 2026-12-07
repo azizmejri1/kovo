@@ -83,7 +83,7 @@ import {
   type SwarmRunProgress,
   type SwarmWindDownState,
 } from './swarm-wind-down.ts'
-import { countBy, takePlannedUnit, windDownSkipDetail } from './swarm-unit-admission.ts'
+import { admitNextSwarmWorker, countBy } from './swarm-unit-admission.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -200,6 +200,7 @@ export class SwarmCoordinator {
   private readonly units: SwarmWorkUnit[]
   /** Streamed Code Auditor `bp/*` units (signal-density ranked), claimed ahead of every planned unit. */
   private readonly blueprintUnits = new BlueprintUnitQueue()
+  private readonly admissionState = { consecutiveBlueprints: 0 }
   /** Latched soft wind-down (run wall-clock / USD share crossed the threshold). */
   private windDown: SwarmWindDownState | null = null
   private codeAuditorActive = false
@@ -499,27 +500,22 @@ export class SwarmCoordinator {
     return this.rampOpen ? this.poolMax : this.poolMin
   }
 
-  /** Per free slot: streamed blueprints, then auto-spawned sweeps, then planned units (Tier-0 once wound down). */
+  /** Per free slot: blueprints fairly interleaved with live-bound `hyp/*`, then sweeps, then planned units. */
   private pump(): void {
     while (!this.abort.signal.aborted && this.running < this.poolCap()) {
-      const next = this.nextBlueprintUnit() ?? this.pending.shift() ?? this.nextPlannedUnit()
+      const next = admitNextSwarmWorker({
+        state: this.admissionState,
+        blueprints: this.blueprintUnits,
+        units: this.units,
+        windingDown: this.windDown !== null,
+        takePending: () => this.pending.shift(),
+        claimUnit: take => this.claimUnit(take),
+        onEvent: (kind, detail) => this.event(kind, detail),
+      })
       if (!next) break
       this.launch(next, false)
     }
     this.checkIdle()
-  }
-
-  private nextBlueprintUnit(): PendingWorker | null {
-    return this.claimUnit(() => this.blueprintUnits.take())
-  }
-
-  private nextPlannedUnit(): PendingWorker | null {
-    return this.claimUnit(() => {
-      const { unit, skipped } = takePlannedUnit(this.units, this.windDown !== null)
-      if (skipped.length > 0)
-        this.event('swarm.wind_down.planned_units_skipped', windDownSkipDetail(skipped))
-      return unit
-    })
   }
 
   private claimUnit(take: () => SwarmWorkUnit | undefined): PendingWorker | null {
