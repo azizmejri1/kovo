@@ -1,6 +1,6 @@
 /**
- * C26 durable `ScanContinuationLedger`: per-`(operationKey, oracle)` verification outcome fingerprints persisted in a
- * SQLite DB, so a Pass-2 / continuation scan skips pairs a previous pass already proved exhausted instead of re-burning
+ * C26 durable `ScanContinuationLedger`: per-`(operationKey, oracle)` verification outcome fingerprints held in a
+ * run-scoped in-memory map, so a Pass-2 / continuation scan skips pairs a previous pass already proved exhausted instead of re-burning
  * its window on them.
  *
  * Three outcome classes, with a monotone precedence (a pair never downgrades):
@@ -10,14 +10,13 @@
  * Only `exhausted_structural` pairs are skipped: the worker answers a re-submission with a typed host refusal WITHOUT
  * executing it. Purely budgetary: the confirmation kernel is never consulted or bypassed here.
  *
- * Storage: `ScanContinuationRepo` (`storage/repos`, literal SQL, `BEGIN IMMEDIATE` upserts). A run gets one in-memory
- * ledger per swarm blackboard (`scanContinuationLedgerFor`), shared by every worker so a later pass / sibling worker of
- * the run skips exhausted pairs; its SQLite handle is closed when the blackboard is collected. Rows are bounded by
+ * Storage: a pure in-memory `Map` (no native handle, nothing to close). A run gets one ledger per swarm blackboard
+ * (`scanContinuationLedgerFor`, `WeakMap`-keyed), shared by every worker so a later pass / sibling worker of the run
+ * skips exhausted pairs; the rows are released with the blackboard. Rows are bounded by
  * `CONTINUATION_LEDGER_MAX_ROWS`; a refused row is counted (`truncated`) and reported (`stored: false`), never silent.
  */
 import { createHash } from 'node:crypto'
 import { CONTINUATION_LEDGER_MAX_ROWS } from '../core/budgets/run-safety-budgets-run-scale.ts'
-import { ScanContinuationRepo } from '../storage/repos/scan-continuation-repo.ts'
 import { parseToolSummary } from './tools/registry.ts'
 
 export type ContinuationOutcome = 'confirmed' | 'exhausted_structural' | 'transient_retryable'
@@ -84,40 +83,39 @@ const isOutcome = (v: unknown): v is ContinuationOutcome =>
 export class ScanContinuationLedger {
   private readonly scope = 'run'
   private readonly maxRows = CONTINUATION_LEDGER_MAX_ROWS
+  /** Pure in-memory rows keyed by normalized `(operationKey, oracle)`; released with the ledger (no native handle). */
+  private readonly rows = new Map<string, ContinuationRow>()
 
-  private readonly repo = new ScanContinuationRepo()
-
-  private row(operationKey: string, oracle: string): ContinuationRow | undefined {
-    const raw = this.repo.get(this.scope, norm(operationKey), norm(oracle))
-    return raw && isOutcome(raw.outcome) ? { ...raw, outcome: raw.outcome } : undefined
+  private static key(operationKey: string, oracle: string): string {
+    return `${norm(operationKey)}\0${norm(oracle)}`
   }
 
-  /** Upsert one outcome inside a `BEGIN IMMEDIATE` transaction (monotone precedence; bounded row count). */
+  private row(operationKey: string, oracle: string): ContinuationRow | undefined {
+    return this.rows.get(ScanContinuationLedger.key(operationKey, oracle))
+  }
+
+  /** Upsert one outcome (monotone precedence; bounded row count). */
   record(input: ContinuationRecordInput): ContinuationRecordResult {
     const opKey = norm(input.operationKey) || '*'
     const oracle = norm(input.oracle) || 'auto'
-    const reason = input.reasonCode?.slice(0, 96) ?? null
-    const res = this.repo.transaction((): ContinuationRecordResult => {
-      const prev = this.row(opKey, oracle)
-      if (!prev && this.repo.count(this.scope) >= this.maxRows) {
-        const fingerprint = continuationFingerprint(this.scope, opKey, oracle, input.outcome)
-        return { outcome: input.outcome, fingerprint, stored: false, upgraded: false }
-      }
-      const keep = prev && OUTCOME_RANK[prev.outcome] > OUTCOME_RANK[input.outcome]
-      const outcome = keep ? prev.outcome : input.outcome
-      const fingerprint = continuationFingerprint(this.scope, opKey, oracle, outcome)
-      this.repo.upsert({
-        scope: this.scope,
-        operationKey: opKey,
-        oracle,
-        outcome,
-        fingerprint,
-        reasonCode: keep ? prev.reasonCode : reason,
-        updatedAt: Date.now(),
-      })
-      return { outcome, fingerprint, stored: true, upgraded: !!prev && prev.outcome !== outcome }
+    const reason = input.reasonCode ?? null
+    const prev = this.row(opKey, oracle)
+    if (!prev && this.rows.size >= this.maxRows) {
+      const fingerprint = continuationFingerprint(this.scope, opKey, oracle, input.outcome)
+      return { outcome: input.outcome, fingerprint, stored: false, upgraded: false }
+    }
+    const keep = !!prev && OUTCOME_RANK[prev.outcome] > OUTCOME_RANK[input.outcome]
+    const outcome = keep && prev ? prev.outcome : input.outcome
+    const fingerprint = continuationFingerprint(this.scope, opKey, oracle, outcome)
+    this.rows.set(ScanContinuationLedger.key(opKey, oracle), {
+      operationKey: opKey,
+      oracle,
+      outcome,
+      fingerprint,
+      attempts: (prev?.attempts ?? 0) + 1,
+      reasonCode: (keep ? null : reason) ?? prev?.reasonCode ?? null,
     })
-    return res
+    return { outcome, fingerprint, stored: true, upgraded: !!prev && prev.outcome !== outcome }
   }
 
   /** True when a previous pass proved the pair structurally exhausted (the only skipped class). */
@@ -125,15 +123,9 @@ export class ScanContinuationLedger {
     if (!operationKey.trim() || operationKey.trim() === '*') return false
     return this.row(operationKey, oracle)?.outcome === 'exhausted_structural'
   }
-
-  close(): void {
-    this.repo.close()
-  }
 }
 
 const RUN_LEDGERS = new WeakMap<object, ScanContinuationLedger>()
-/** Releases the native SQLite handle of a run's ledger once its blackboard (the run key) is garbage-collected. */
-const LEDGER_RELEASE = new FinalizationRegistry<ScanContinuationLedger>(ledger => ledger.close())
 
 /** The run's continuation ledger, keyed by the run-shared swarm blackboard (one ledger per run, every worker). */
 export function scanContinuationLedgerFor(runKey: object): ScanContinuationLedger {
@@ -141,7 +133,6 @@ export function scanContinuationLedgerFor(runKey: object): ScanContinuationLedge
   if (!ledger) {
     ledger = new ScanContinuationLedger()
     RUN_LEDGERS.set(runKey, ledger)
-    LEDGER_RELEASE.register(runKey, ledger)
   }
   return ledger
 }
