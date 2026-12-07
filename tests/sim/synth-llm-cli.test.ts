@@ -82,41 +82,59 @@ const replayRun = early(
   soakRun.catch(() => undefined).then(() => cli(['replay', '--repro', reproPath])),
 )
 const failoverRun = early(replayRun.catch(() => undefined).then(() => cli(['run', ...FAILOVER])))
+// The chain (~22s standalone, soak ~13s of it) starts at load, so a case awaiting it under 16-way gate load can
+// outlive the default 25s case timeout; its cases get a budget just inside the 55s file budget (2x on CI, like
+// run-fast-tests.sh CI_TIMEOUT_SCALE).
+// @slow-budget-ok
+const CHAIN_BUDGET_MS =
+  50_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
 
-test('soak --seeds 3: coverage-guided retention, every iteration green, secret-free log', async () => {
-  const { code, card, lines } = await soakRun
-  const log = card.iterationsLog as Array<{ retained: boolean; newBits: number }>
-  assert.equal(code, 0, JSON.stringify(card.invariantViolations))
-  assert.equal(card.iterations, 3)
-  assert.equal(log.length, 3)
-  assert.ok(
-    log[0]!.retained && log[0]!.newBits > 0,
-    'the first iteration always flips new coverage bits',
-  )
-  assert.equal(card.retainedSeeds, log.filter(l => l.retained).length)
-  assert.ok((card.coverageBits as number) >= log[0]!.newBits)
-  assert.deepEqual(card.invariantViolations, [])
-  assert.ok(!lines.join('').toLowerCase().includes('bearer '), 'scorecards carry no credentials')
-})
+test(
+  'soak --seeds 3: coverage-guided retention, every iteration green, secret-free log',
+  { timeout: CHAIN_BUDGET_MS },
+  async () => {
+    const { code, card, lines } = await soakRun
+    const log = card.iterationsLog as Array<{ retained: boolean; newBits: number }>
+    assert.equal(code, 0, JSON.stringify(card.invariantViolations))
+    assert.equal(card.iterations, 3)
+    assert.equal(log.length, 3)
+    assert.ok(
+      log[0]!.retained && log[0]!.newBits > 0,
+      'the first iteration always flips new coverage bits',
+    )
+    assert.equal(card.retainedSeeds, log.filter(l => l.retained).length)
+    assert.ok((card.coverageBits as number) >= log[0]!.newBits)
+    assert.deepEqual(card.invariantViolations, [])
+    assert.ok(!lines.join('').toLowerCase().includes('bearer '), 'scorecards carry no credentials')
+  },
+)
 
-test('replay: a fixed repro no longer reproduces (exit 0); malformed repro is a usage error (exit 2)', async () => {
-  const { code, card } = await replayRun
-  assert.equal(code, 0)
-  assert.deepEqual(
-    [card.reproduced, card.ok, card.expectedSignature],
-    [false, true, 'I5:no_durable_transcript'],
-  )
-  const bad = join(work, 'bad.json')
-  writeFileSync(bad, '{"format":"other"}')
-  assert.equal((await cli(['replay', '--repro', bad])).code, 2)
-  assert.equal((await cli(['run', '--policy', 'nope'])).code, 2)
-})
+test(
+  'replay: a fixed repro no longer reproduces (exit 0); malformed repro is a usage error (exit 2)',
+  { timeout: CHAIN_BUDGET_MS },
+  async () => {
+    const { code, card } = await replayRun
+    assert.equal(code, 0)
+    assert.deepEqual(
+      [card.reproduced, card.ok, card.expectedSignature],
+      [false, true, 'I5:no_durable_transcript'],
+    )
+    const bad = join(work, 'bad.json')
+    writeFileSync(bad, '{"format":"other"}')
+    assert.equal((await cli(['replay', '--repro', bad])).code, 2)
+    assert.equal((await cli(['run', '--policy', 'nope'])).code, 2)
+  },
+)
 
-test('failover control: the fault-free failover hop keeps a 100%-fault primary green', async () => {
-  const { code, card } = await failoverRun
-  assert.equal(code, 0, card.signature)
-  assert.ok((card.sseStreamsCompleted as number) > 0)
-})
+test(
+  'failover control: the fault-free failover hop keeps a 100%-fault primary green',
+  { timeout: CHAIN_BUDGET_MS },
+  async () => {
+    const { code, card } = await failoverRun
+    assert.equal(code, 0, card.signature)
+    assert.ok((card.sseStreamsCompleted as number) > 0)
+  },
+)
 
 /** `serve` child, spawned at load so its cold module graph overlaps the in-process suites. */
 const serveDataDir = join(work, 'serve-data')
