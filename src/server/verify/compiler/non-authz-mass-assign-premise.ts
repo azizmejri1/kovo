@@ -11,6 +11,7 @@ import {
   type WriterAuthority,
 } from '../../kernel/oracles/protocol-state-mass-premise.ts'
 import type { AuthorityTwinMassAssignInput } from '../../kernel/oracles/protocol-state.ts'
+import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { isAuthenticatedActor } from './non-authz-readback-select.ts'
 import { pathOnly, samePath, type ScalarLeaf } from './non-authz-choreo-primitives.ts'
 import type { WriterPersona } from './non-authz-mass-assign-session.ts'
@@ -31,9 +32,34 @@ export const NO_PREMISE_HINT =
 
 const FOREIGN_PURPOSES: ReadonlySet<string> = new Set(['victim_seed', 'victim_baseline_id'])
 
+/** Write arm shape the binder decodes (host fact or kernel protocol arm). */
+export interface PremiseWrite {
+  readonly origin?: string
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly requestHeaders?: Readonly<Record<string, string>>
+  readonly rawRequestBody?: string | null
+  readonly requestJson?: unknown
+}
+
+const PATH_BOUND: ReadonlySet<string> = new Set(['rest', 'trpc'])
+const lc = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+
+/** Decoded `opId` the kernel binds on multiplexed transports (GraphQL / JSON-RPC / Server Action); `null` = path-bound. */
+function multiplexedOpId(write: PremiseWrite): string | null {
+  const d = decodeProtocolRequest({
+    origin: write.origin ?? 'http://host.invalid',
+    method: write.method,
+    path: write.pathAndQuery,
+    headers: write.requestHeaders ?? {},
+    body: write.requestJson ?? write.rawRequestBody ?? undefined,
+  })
+  return PATH_BOUND.has(d.transport) ? null : d.opId
+}
+
 /** Premise for one DTO-relative write leaf on the write's operation, or `null` (never a guess). */
 export function bindRestrictedPremise(
-  write: { readonly method: string; readonly pathAndQuery: string },
+  write: PremiseWrite,
   fieldPath: readonly string[],
   value: unknown,
   sources: MassPremiseSources,
@@ -41,26 +67,28 @@ export function bindRestrictedPremise(
 ): RestrictedFieldPremise | null {
   const method = write.method.trim().toUpperCase()
   const path = pathOnly(write.pathAndQuery)
+  const opId = multiplexedOpId(write)
   const declared = (sources.premises ?? []).find(
     p =>
       p.hostVerified === true &&
       p.target.method.trim().toUpperCase() === method &&
       templateMatches(p.target.pathTemplate, path) &&
+      (opId === null || p.target.opId === opId) &&
       samePath(p.fieldPath, fieldPath),
   )
   if (declared) return declared
-  const tenant = authority?.tenant
-  if (!tenant || value === null || value === undefined) return null
+  const tenant = lc(authority?.tenant)
+  if (!authority || !tenant || typeof value !== 'string') return null
   const mint = (sources.mintLedger ?? []).find(
     m =>
       FOREIGN_PURPOSES.has(m.purpose) &&
-      m.canary === String(value) &&
-      Boolean(m.ownerTenant) &&
-      m.ownerTenant !== tenant &&
-      m.ownerPersona !== authority.principalId,
+      m.canary === value &&
+      Boolean(lc(m.ownerTenant)) &&
+      lc(m.ownerTenant) !== tenant &&
+      lc(m.ownerPersona) !== lc(authority.principalId),
   )
   if (!mint) return null
-  const target = { method, pathTemplate: path }
+  const target = { method, pathTemplate: path, ...(opId !== null ? { opId } : {}) }
   return {
     kind: 'cross_tenant_reference',
     hostVerified: true,

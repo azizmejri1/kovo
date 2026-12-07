@@ -647,6 +647,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
+        "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },
@@ -659,6 +660,7 @@
       "reachableFrom": [
         "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
+        "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
     },

@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 90,
-    "totalBytes": 2704033,
+    "totalBytes": 2706454,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -260,14 +260,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/protocol-state-mass-premise.ts": {
-      "bytes": 9206,
+      "bytes": 11815,
       "longLines": 0,
       "maxLineLength": 116,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/protocol-state.ts": {
-      "bytes": 35839,
+      "bytes": 35651,
       "longLines": 0,
       "maxLineLength": 127,
       "is2xxCopies": 0,

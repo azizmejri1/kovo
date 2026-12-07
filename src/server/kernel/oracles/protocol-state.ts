@@ -11,10 +11,15 @@
  * No clock, randomness or regexes; statuses fold via `TypedOutcome`.
  */
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
-import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { foldStatus } from '../support/typed-outcome.ts'
 import * as H from './protocol-state-helpers.ts'
-import { assessMassPremise, MASS_PREMISE_REJECTS, type MassPremiseFields } from './protocol-state-mass-premise.ts'
+import {
+  assessMassPremise,
+  decodeOp as decodeArm,
+  MASS_PREMISE_REJECTS,
+  type MassPremiseFields,
+} from './protocol-state-mass-premise.ts'
 
 export type * from './protocol-state-helpers.ts'
 
@@ -304,13 +309,6 @@ interface ReadView {
  * data row. tRPC / GraphQL must decode as a non-batch `query` with codec `dataPayload`;
  * every other shape is not a readback.
  */
-const decodeArm = (ex: ProtocolReadArm) => decodeProtocolRequest({
-  origin: ex.origin,
-  method: ex.method,
-  path: ex.pathAndQuery,
-  headers: ex.requestHeaders ?? {},
-  body: ex.requestJson,
-})
 function readView(ex: ProtocolReadArm, t: H.Target): ReadView | null {
   const d = decodeArm(ex)
   if (!d.isReadOperation || d.isBatch) return null

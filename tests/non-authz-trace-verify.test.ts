@@ -14,14 +14,17 @@ import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-t
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { createReviewLeadEscrow } from '../src/server/verify/leads/lead-escrow.ts'
 import { createLeadRejectionTap } from '../src/server/verify/leads/rejection-tap.ts'
-import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
+import { onOps, readOnlyPremises } from './helpers/mass-assign-premise.ts'
 
 // R3-05: host-verified readOnly premises on the restricted field (premise gate).
 const MA_PREMISES = [
   ...readOnlyPremises('PATCH', '/{fam}/users/me', ['role']),
   ...readOnlyPremises('PATCH', '/{fam}/wusers/me', ['role']),
   ...readOnlyPremises('POST', '/{fam}/signup', ['isAdmin']),
-  ...readOnlyPremises('POST', '/{fam}/gql', ['variables', 'data', 'role']),
+  ...onOps(
+    readOnlyPremises('POST', '/{fam}/gql', ['variables', 'data', 'role']),
+    'gql:mutation:ok',
+  ),
 ]
 
 test('verify_finding settlement: witness-replay preflight never poisons the escrow; non-AuthZ keeps its class family', () => {

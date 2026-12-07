@@ -6,7 +6,7 @@
  *     inside the input scope (`variables.u`), never envelope leaves (`query`, `operationName`) or a POST query.
  *   - CSRF and prototype-pollution choreographies also select the mutation over a trailing POST query.
  */
-import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
+import { onOps, readOnlyPremises } from './helpers/mass-assign-premise.ts'
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -108,7 +108,10 @@ const writeBodyOf = (u: Record<string, unknown>) => ({
 })
 
 // R3-05: host-verified readOnly premise on the restricted input field (DTO-relative under variables).
-const PREMISES = readOnlyPremises('POST', '/{fam}/graphql', ['variables', 'u', 'userEmail'])
+const PREMISES = onOps(
+  readOnlyPremises('POST', '/{fam}/graphql', ['variables', 'u', 'userEmail']),
+  'gql:mutation:updateMe',
+)
 
 function record(
   log: HostFactLog,

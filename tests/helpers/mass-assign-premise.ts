@@ -20,3 +20,11 @@ export function readOnlyPremises(
     line: 1,
   }))
 }
+
+/** Binds premises to decoded multiplexed operations (GraphQL / JSON-RPC / Server Action share one path). */
+export function onOps(
+  premises: readonly RestrictedFieldPremise[],
+  ...opIds: readonly string[]
+): RestrictedFieldPremise[] {
+  return premises.flatMap(p => opIds.map(opId => ({ ...p, target: { ...p.target, opId } })))
+}

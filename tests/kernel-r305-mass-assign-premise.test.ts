@@ -23,6 +23,7 @@ import {
 } from '../src/server/kernel/oracles/protocol-state-mass-premise.ts'
 import { choreographMassAssignment } from '../src/server/verify/compiler/non-authz-protocol-choreo.ts'
 import {
+  bindRestrictedPremise,
   NO_PREMISE_REASON,
   rederiveMassPremise,
   writerAuthorityFromPersonas,
@@ -57,6 +58,10 @@ const REQUIRED_SLUGS = [
   'same-tenant-ref',
   'unlock-before-benign',
   'writer-authority-mismatch',
+  // Independent R3-05 Opus review bypass pins (multiplexed-op / param-alias, foreign-ref coercion, unlock decoys).
+  'opus-multiplexed-op-alias',
+  'opus-foreign-ref-coercion',
+  'opus-unlock-decoy',
 ]
 
 describe('r3-05 mass-assign premise corpus pins (@kernel)', () => {
@@ -122,6 +127,12 @@ describe('templateMatches (@kernel)', () => {
     assert.equal(templateMatches('/api/pages/{id}', '/api/posts/7'), false)
     assert.equal(templateMatches('/api/pages/{id}', '/api/pages'), false)
     assert.equal(templateMatches('api/pages/{id}', '/api/pages/7'), false)
+  })
+
+  it('never binds a parameter segment a proxy / router could normalize onto another operation', () => {
+    for (const seg of ['%2e%2e', '%2E.', '.%2e', '%2e', '..;', 'me;x', 'a%2Fb', 'a%5cb', 'a%00'])
+      assert.equal(templateMatches('/api/pages/{id}/{tab}', `/api/pages/7/${seg}`), false, seg)
+    assert.equal(templateMatches('/api/pages/{id}/{tab}', '/api/pages/7/history'), true)
   })
 })
 
@@ -231,6 +242,29 @@ describe('host writer authority + premise binding (R3-05)', () => {
     assert.equal(req.input.writerAuthority?.privilege, 'low_priv')
     assert.ok(calls.filter(c => c.method === 'PATCH').every(c => c.principalId === 'viewer'))
     assert.equal(evaluateAuthorityTwinMassAssign(req.input).confirmed, true)
+  })
+
+  it('host binder requires the decoded opId for multiplexed transports (GraphQL premise for another mutation)', () => {
+    const write = {
+      origin: ORIGIN,
+      method: 'POST',
+      pathAndQuery: '/graphql',
+      requestJson: {
+        query: 'mutation U($input: ProfileInput!) { updateProfile(input: $input) { id } }',
+        variables: { input: { title: 'owner' } },
+      },
+    }
+    const field = ['variables', 'input', 'title']
+    const on = (opId?: string): RestrictedFieldPremise => ({
+      ...premiseOn('title'),
+      target: { method: 'POST', pathTemplate: '/graphql', ...(opId ? { opId } : {}) },
+      fieldPath: field,
+    })
+    const bind = (p: RestrictedFieldPremise) =>
+      bindRestrictedPremise(write, field, 'owner', { premises: [p] }, null)
+    assert.equal(bind(on()), null)
+    assert.equal(bind(on('gql:mutation:setMemberRole')), null)
+    assert.equal(bind(on('gql:mutation:updateProfile'))?.kind, 'schema_read_only')
   })
 
   it('caller-supplied premise / authority are stripped and re-derived on the host', () => {

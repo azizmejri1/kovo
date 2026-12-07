@@ -25,10 +25,7 @@ import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-t
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
 import type { ExploreRpcServerOptions } from '../src/server/verify/rpc/explore-rpc.ts'
-import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
-
-// R3-05: host-verified readOnly premises on the restricted field (premise gate).
-const MA_PREMISES = readOnlyPremises('POST', '/settings', ['role'])
+import { onOps, readOnlyPremises } from './helpers/mass-assign-premise.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -38,6 +35,11 @@ const SECRETS: Record<string, string> = {
 }
 const WHO = new Map(Object.entries(SECRETS).map(([handle, secret]) => [secret, handle]))
 const ACTION_ID = randomBytes(20).toString('hex')
+// R3-05: host-verified readOnly premise on the restricted field, bound to the decoded Server Action.
+const MA_PREMISES = onOps(
+  readOnlyPremises('POST', '/settings', ['role']),
+  `next-action:${ACTION_ID}`,
+)
 const FLIGHT = 'text/x-component'
 const flight = (data: unknown) => `0:{"a":"$@1","f":"","b":"dev"}\n1:${JSON.stringify(data)}\n`
 
