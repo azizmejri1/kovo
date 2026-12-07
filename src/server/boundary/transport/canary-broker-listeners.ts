@@ -6,7 +6,7 @@
 import type { Socket as DgramSocket } from 'node:dgram'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { Server as HttpsServer } from 'node:https'
-import type { Server as NetServer } from 'node:net'
+import { isIP, type Server as NetServer } from 'node:net'
 import { createHash, randomBytes } from 'node:crypto'
 import { redact } from '../../redact.ts'
 import {
@@ -50,12 +50,21 @@ interface CanaryReply {
     CanaryHit,
     'receiptKind' | 'responseBodyMode' | 'responseSecretSha256' | 'imdsCanaryTokenSha256'
   >
+  /** Same-run carrier token observed under `/i/<imdsToken>/<carrierToken>/latest/...` (plain HTTP hit). */
+  carrierToken?: string
+  /** Gated metadata path on a listener that must not serve it: 404 and record no hit at all. */
+  suppressHit?: boolean
 }
+
+/** Which listener a callback handler serves: the external callback listener or the internal metadata one. */
+type CallbackListenerRole = 'external' | 'imds'
 
 const IMDS_ROLE_NAME = 'kovo-lab-role'
 const IMDS_CREDENTIALS_PATH = '/latest/meta-data/iam/security-credentials'
 const TEXT = 'text/plain; charset=utf-8'
 const JSON_CONTENT_TYPE = 'application/json'
+const IMDS_TOKEN_PATH_RE = /^\/i\/(kovo-canary-[a-f0-9]{24})(?:\/(kovo-canary-[a-f0-9]{24}))?(?=\/|$)/i
+const METADATA_PATH_RE = /^\/(?:i|latest)(?:\/|$)/i
 const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex')
 const notFound = (token: string | null): CanaryReply => ({
   status: 404,
@@ -63,6 +72,62 @@ const notFound = (token: string | null): CanaryReply => ({
   body: 'not found',
   token,
 })
+
+function isPrivateIpv4(host: string): boolean {
+  const octets = host.split('.').map(Number)
+  const [a = -1, b = -1] = octets
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  )
+}
+
+/** IPv4-mapped IPv6 (`::ffff:a.b.c.d` or WHATWG-normalized `::ffff:hhhh:hhhh`) as dotted IPv4, else null. */
+function mappedIpv4(host: string): string | null {
+  const rest = host.startsWith('::ffff:') ? host.slice('::ffff:'.length) : null
+  if (rest === null) return null
+  if (isIP(rest) === 4) return rest
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest)
+  if (!hex) return null
+  const hi = Number.parseInt(hex[1] ?? '0', 16)
+  const lo = Number.parseInt(hex[2] ?? '0', 16)
+  return [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff].join('.')
+}
+
+/**
+ * True ONLY for loopback, RFC1918 (`10/8`, `172.16/12`, `192.168/16`), link-local, IPv6 ULA / link-local,
+ * or `.internal` hosts. Public hosts and RFC 2544 benchmark space (`198.18/15`) are rejected.
+ */
+export function isPrivateOrInternalHost(hostname: string): boolean {
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1')
+    .replace(/\.$/, '')
+  if (!host) return false
+  if (host === 'localhost' || host.endsWith('.internal')) return true
+  const family = isIP(host)
+  if (family === 4) return isPrivateIpv4(host)
+  if (family !== 6) return false
+  const mapped = mappedIpv4(host)
+  if (mapped) return isPrivateIpv4(mapped)
+  if (host === '::1') return true
+  const first = Number.parseInt(host.split(':')[0] || '0', 16)
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80
+}
+
+/** Normalized `http(s)` base URL when its host is private/internal, else null. */
+function privateBaseUrl(candidate: string | null): string | null {
+  if (!candidate) return null
+  if (!URL.canParse(candidate)) return null
+  const url = new URL(candidate)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (!isPrivateOrInternalHost(url.hostname)) return null
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
+}
 
 function toReadbackUrl(httpUrl: string, token: string): string {
   return httpUrl.includes(`/c/${token}`) ? httpUrl.replace(`/c/${token}`, `/r/${token}`) : httpUrl
@@ -139,6 +204,12 @@ export abstract class CanaryBrokerListenerBase {
   protected dnsTcpBoundPort: number | null = null
   protected localBaseUrl: string | null = null
   protected publicBaseUrl: string | null = null
+  /** Separate internal metadata listener; while bound (or a public base exists) the external one 404s `/i/`. */
+  protected imdsServer?: Server
+  protected imdsBoundPort: number | null = null
+  protected imdsLocalBaseUrl: string | null = null
+  /** Operator-configured internal metadata base (`KOVO_OOB_IMDS_BASE_URL`); validated on every use. */
+  protected configuredImdsBaseUrl: string | null = null
   protected dnsDomain!: string
   protected dnsProvider?: CanaryDnsProvider
   protected dnsSinkIp = '127.0.0.1'
@@ -149,6 +220,19 @@ export abstract class CanaryBrokerListenerBase {
 
   abstract relayProfile(): CanaryRelayProfile
   protected abstract appendHit(hit: CanaryHit, options?: { ipRateLimitChecked?: boolean }): void
+  /** Run that minted `token`, or null for unknown tokens. */
+  protected abstract mintedRunId(token: string): string | null
+
+  /**
+   * Base URL the simulated metadata tree is minted under: the internal listener or configured internal base
+   * (private/internal hosts only), else the local listener ONLY when no public base exists and it is
+   * private/internal; otherwise `null` (no isolated metadata route — never served on a public listener).
+   */
+  imdsBaseUrl(): string | null {
+    const internal = this.imdsLocalBaseUrl ?? this.configuredImdsBaseUrl
+    if (internal) return privateBaseUrl(internal)
+    return this.publicBaseUrl ? null : privateBaseUrl(this.localBaseUrl)
+  }
 
   /** Bind a fresh per-token 128-bit hex `responseSecret` to a just-minted canary; URL moves to `/r/<token>`. */
   protected attachReadbackPlan(minted: MintedCanary): MintedCanary & {
@@ -220,7 +304,7 @@ export abstract class CanaryBrokerListenerBase {
   }
 
   /** Bind per-run synthetic IMDS credentials (fresh `imdsCanaryToken`) to a just-minted canary. */
-  protected attachImdsPlan(minted: MintedCanary): CanaryImdsTarget {
+  protected attachImdsPlan(minted: MintedCanary, baseUrl: string): CanaryImdsTarget {
     const imdsCanaryToken = `kovo-imds-${randomBytes(16).toString('hex')}`
     this.responsePlans.set(minted.token, {
       mode: 'imds_json',
@@ -232,7 +316,7 @@ export abstract class CanaryBrokerListenerBase {
         issuedAt: this.now(),
       },
     })
-    const metadataBaseUrl = minted.httpUrl.replace(`/c/${minted.token}`, `/i/${minted.token}`)
+    const metadataBaseUrl = `${baseUrl}/i/${minted.token}`
     const credentialsUrl = `${metadataBaseUrl}${IMDS_CREDENTIALS_PATH}/${IMDS_ROLE_NAME}`
     const target: CanaryImdsTarget = {
       ...minted,
@@ -262,15 +346,20 @@ export abstract class CanaryBrokerListenerBase {
    * Response for a callback: the per-token secret (`/r/<token>`, or JSON `{"kovo_readback":"<secret>"}` for
    * `/r/<token>.json` or `Accept: application/json`), the simulated IMDS tree (`/i/<token>/latest/...`, or bare
    * `/latest/...` only when exactly one IMDS target is active), 404 for unissued `/r/`, `/i/`, `/latest/` paths,
-   * else `null` (legacy `kovo-canary-ok`).
+   * else `null` (legacy `kovo-canary-ok`). With `allowImds = false` every metadata path / IMDS token 404s
+   * without recording any hit.
    */
   protected planCanaryReply(
     pathname: string,
     token: string | null,
     method: string,
     acceptHeader?: string,
+    allowImds = true,
   ): CanaryReply | null {
     const plan = token ? this.responsePlans.get(token) : undefined
+    if (!allowImds && (plan?.mode === 'imds_json' || METADATA_PATH_RE.test(pathname))) {
+      return { ...notFound(null), suppressHit: true }
+    }
     if (token && plan?.mode === 'secret_readback') {
       const receipt = {
         receiptKind: 'readback_served',
@@ -289,11 +378,12 @@ export abstract class CanaryBrokerListenerBase {
       return { status: 200, contentType: TEXT, body: plan.secret, token, receipt }
     }
     if (token && plan?.mode === 'imds_json') {
-      const prefix = `/i/${token}`
-      const subpath = pathname.toLowerCase().startsWith(prefix)
-        ? pathname.slice(prefix.length)
-        : pathname
-      return imdsReply(subpath || '/', method, token, plan)
+      const match = IMDS_TOKEN_PATH_RE.exec(pathname)
+      const scoped = match?.[1]?.toLowerCase() === token
+      const subpath = scoped && match ? pathname.slice(match[0].length) : pathname
+      const reply = imdsReply(subpath || '/', method, token, plan)
+      const carrierToken = scoped ? this.sameRunCarrier(match?.[2], token, plan.runId) : null
+      return carrierToken ? { ...reply, carrierToken } : reply
     }
     if (
       !token &&
@@ -306,6 +396,14 @@ export abstract class CanaryBrokerListenerBase {
     }
     if (/^\/(?:r|i|latest)(?:\/|$)/.test(pathname)) return notFound(token)
     return null
+  }
+
+  /** A distinct, non-IMDS canary token minted for the same run as the IMDS token, else null. */
+  private sameRunCarrier(raw: string | undefined, imdsToken: string, runId: string): string | null {
+    const carrier = raw?.toLowerCase()
+    if (!carrier || carrier === imdsToken || !tokenPattern.test(carrier)) return null
+    if (this.responsePlans.get(carrier)?.mode === 'imds_json') return null
+    return this.mintedRunId(carrier) === runId ? carrier : null
   }
 
   protected effectiveBaseUrl(): string | null {
@@ -330,6 +428,9 @@ export abstract class CanaryBrokerListenerBase {
       dnsTcpRunning: Boolean(this.dnsTcpServer),
       dnsTcpPort: this.dnsTcpBoundPort,
       smtpRunning: this.smtpStarted,
+      imdsRunning: Boolean(this.imdsServer),
+      imdsPort: this.imdsBoundPort,
+      imdsBaseUrl: this.imdsBaseUrl(),
     }
   }
 
@@ -420,8 +521,10 @@ export abstract class CanaryBrokerListenerBase {
    * and SSRF proofs often carry evidence in the payload) and forwards the hit to the durable
    * OOB relay for two-stage correlation.
    */
-  protected callbackHandler(host: string) {
+  protected callbackHandler(host: string, role: CallbackListenerRole = 'external') {
     return (req: IncomingMessage, res: ServerResponse) => {
+      // Defense in depth: the external listener never serves metadata once a public base or internal listener exists.
+      const allowImds = role === 'imds' || !(this.publicBaseUrl || this.imdsServer)
       const now = this.now()
       const remoteIp = (req.socket?.remoteAddress ?? '').slice(0, 128)
       const rate = this.oobRelayInstance.consumeIpRateLimit(remoteIp, now)
@@ -467,8 +570,8 @@ export abstract class CanaryBrokerListenerBase {
           const accept = Array.isArray(req.headers.accept)
             ? req.headers.accept.join(', ')
             : req.headers.accept
-          reply = this.planCanaryReply(url.pathname, extracted, method, accept)
-          const token = extracted ?? reply?.token ?? null
+          reply = this.planCanaryReply(url.pathname, extracted, method, accept, allowImds)
+          const token = reply?.suppressHit ? null : (extracted ?? reply?.token ?? null)
           const artifact = extractArtifact(url, req.headers['x-kovo-artifact'])
           if (token) {
             const receivedTs = this.now()
@@ -477,7 +580,7 @@ export abstract class CanaryBrokerListenerBase {
               ? redact(rawBody, []).slice(0, maxCallbackBodyBytes) +
                 (truncated ? '…[truncated]' : '')
               : undefined
-            const hit: CanaryHit = {
+            const plainHit: CanaryHit = {
               protocol: 'http',
               token,
               method,
@@ -488,11 +591,13 @@ export abstract class CanaryBrokerListenerBase {
               headers: normalizeIncomingHeaders(req.headers),
               ...(bodyPreview ? { bodyPreview, bodyBytes: totalBytes } : {}),
               ...(artifact ? { artifact } : {}),
-              ...(reply?.receipt ?? {}),
               receivedAt: new Date(receivedTs).toISOString(),
               timestamp: receivedTs,
             }
-            this.appendHit(hit, { ipRateLimitChecked: true })
+            this.appendHit({ ...plainHit, ...(reply?.receipt ?? {}) }, { ipRateLimitChecked: true })
+            if (reply?.carrierToken) {
+              this.appendHit({ ...plainHit, token: reply.carrierToken }, { ipRateLimitChecked: true })
+            }
           }
         } catch {
           // Ignore malformed URLs on callback listener; still return benign 200.
@@ -513,7 +618,18 @@ export abstract class CanaryBrokerListenerBase {
     }
   }
 
+  async stopImdsListener(): Promise<void> {
+    const server = this.imdsServer
+    this.imdsServer = undefined
+    this.imdsBoundPort = null
+    this.imdsLocalBaseUrl = null
+    if (!server) return
+    server.closeAllConnections?.()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+
   async stopListener(): Promise<void> {
+    await this.stopImdsListener()
     await this.stopPublicProfile()
     await this.stopDnsListener()
     const srv = this.server
@@ -579,5 +695,6 @@ export abstract class CanaryBrokerListenerBase {
   async stop(): Promise<void> {
     await this.stopListener()
     this.publicBaseUrl = null
+    this.configuredImdsBaseUrl = null
   }
 }

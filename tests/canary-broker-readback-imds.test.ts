@@ -75,7 +75,8 @@ test('unknown or unissued readback/IMDS paths return 404 and no secret', async t
 test('air-gapped IMDS responder serves per-run synthetic credentials and records an imds_hit', async t => {
   const { broker, base } = await startBroker(t)
   const target = broker.getImdsMetadataTarget('run-imds-a')
-  assert.equal(broker.getImdsMetadataTarget('run-imds-a').token, target.token, 'one target per run')
+  assert.ok(target, 'loopback listener without a public base serves the metadata tree')
+  assert.equal(broker.getImdsMetadataTarget('run-imds-a')?.token, target.token, 'one target per run')
   assert.match(target.imdsCanaryToken, /^kovo-imds-[a-f0-9]{32}$/)
   assert.ok(target.credentialsUrl.startsWith(`${base}/i/${target.token}/latest/`))
 
@@ -102,6 +103,7 @@ test('air-gapped IMDS responder serves per-run synthetic credentials and records
   const bare = await get(`${base}/latest/meta-data/iam/security-credentials/${target.roleName}`)
   assert.equal(JSON.parse(bare.text).Token, target.imdsCanaryToken)
   const other = broker.getImdsMetadataTarget('run-imds-b')
+  assert.ok(other)
   assert.notEqual(other.imdsCanaryToken, target.imdsCanaryToken)
   assert.equal(
     (await get(`${base}/latest/meta-data/iam/security-credentials/${target.roleName}`)).status,

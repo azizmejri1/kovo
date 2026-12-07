@@ -33,7 +33,7 @@ import type {
 } from './canary-broker-relay.ts'
 import { createSecondOrderSurfaceIndex } from './canary-broker-surfaces.ts'
 import { oobRelayModulePort, type CanaryRow } from '../../core/ports/storage-boundary-ports.ts'
-import { canaryListenerHosts, canaryUrlHost } from '../../core/config/canary-host.ts'
+import { canaryImdsBaseUrl, canaryListenerHosts, canaryUrlHost } from '../../core/config/canary-host.ts'
 import { attempt, stageFault, stageOk } from '../../core/result/stage-result.ts'
 import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
 import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
@@ -41,6 +41,7 @@ import { assertValidRunId } from '../../run-context.ts'
 import type { BoundaryStore } from '../../core/ports/boundary-storage.ts'
 import { detailToCanaryHit, formatHostForUrl } from './canary-broker-callback.ts'
 import { CanaryBrokerLedgerBase } from './canary-broker-ledger.ts'
+import { isPrivateOrInternalHost } from './canary-broker-listeners.ts'
 import {
   CANARY_BUSY_RETRY,
   canaryDegradation,
@@ -54,6 +55,7 @@ import type {
   CanaryCheckResult,
   CanaryDnsListenerOptions,
   CanaryHit,
+  CanaryImdsListenerOptions,
   CanaryListenerInfo,
   CanaryListenerOptions,
   CanaryOutboxPort,
@@ -69,6 +71,7 @@ export type {
   CanaryCheckResult,
   CanaryDnsListenerOptions,
   CanaryHit,
+  CanaryImdsListenerOptions,
   CanaryListenerInfo,
   CanaryListenerOptions,
   CanaryOutboxEntryLike,
@@ -124,6 +127,26 @@ function parsePort(explicit: number | undefined, envKey = 'KOVO_CANARY_PORT'): n
   return 0
 }
 
+/** Bind one HTTP callback server; resolves its bound address and the URL base minted into callbacks. */
+async function bindCanaryHttpServer(
+  handler: Parameters<typeof createServer>[1] & {},
+  host: string,
+  port: number,
+  advertiseHost: string,
+): Promise<{ server: ReturnType<typeof createServer>; address: string; port: number; baseUrl: string }> {
+  const server = createServer(handler)
+  server.listen(port, host)
+  await once(server, 'listening')
+  server.unref()
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') {
+    server.close()
+    throw new Error('Could not bind local canary listener.')
+  }
+  const baseUrl = `http://${formatHostForUrl(canaryUrlHost(addr.address, advertiseHost))}:${addr.port}`
+  return { server, address: addr.address, port: addr.port, baseUrl }
+}
+
 function isFullStore(s: Store | SecondOrderStore | undefined): s is Store {
   return Boolean(s && 'boundaryRows' in s && (s as Store).boundaryRows)
 }
@@ -157,6 +180,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       process.env.KOVO_CANARY_PUBLIC_URL ?? process.env.KOVO_CANARY_BASE_URL,
     )
     this.dnsDomain = inferDnsDomain(options.dnsDomain, this.publicBaseUrl)
+    this.configuredImdsBaseUrl = canaryImdsBaseUrl()
     const directory = options.oobDirectory ?? (isFullStore(options.storage) ? options.storage.directory : undefined)
     if (options.oobRelay) this.oobRelayInstance = options.oobRelay
     else {
@@ -434,6 +458,8 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       options.publicBaseUrl ?? process.env.KOVO_CANARY_PUBLIC_URL ?? process.env.KOVO_CANARY_BASE_URL,
     )
     if (resolvedPublic) this.publicBaseUrl = resolvedPublic
+    const imdsBase = canaryImdsBaseUrl(options.imdsBaseUrl)
+    if (imdsBase) this.configuredImdsBaseUrl = imdsBase
     this.dnsDomain = inferDnsDomain(options.dnsDomain, this.publicBaseUrl)
 
     const shouldStartDns = Boolean(
@@ -447,22 +473,12 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     if (!this.server) {
       const { host, advertiseHost: advertise } = canaryListenerHosts(options)
       const port = parsePort(options.port, 'KOVO_CANARY_PORT')
-
-      const server = createServer(options.httpHandler ?? this.callbackHandler(host))
-
-      server.listen(port, host)
-      await once(server, 'listening')
-      server.unref()
-
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close()
-        throw new Error('Could not bind local canary listener.')
-      }
-      this.server = server
-      this.boundHost = addr.address
-      this.boundPort = addr.port
-      this.localBaseUrl = `http://${formatHostForUrl(canaryUrlHost(addr.address, advertise))}:${addr.port}`
+      const handler = options.httpHandler ?? this.callbackHandler(host)
+      const bound = await bindCanaryHttpServer(handler, host, port, advertise)
+      this.server = bound.server
+      this.boundHost = bound.address
+      this.boundPort = bound.port
+      this.localBaseUrl = bound.baseUrl
     }
 
     if (shouldStartDns && !this.dnsSocket) {
@@ -475,6 +491,26 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       })
     }
 
+    return this.listenerInfo()
+  }
+
+  /**
+   * Open the separate internal metadata listener (private/internal hosts only). While it is bound the external
+   * callback listener 404s every `/i/` and `/latest/` path and never records an `imds_hit`.
+   */
+  async startImdsListener(options: CanaryImdsListenerOptions = {}): Promise<CanaryListenerInfo> {
+    if (this.imdsServer) return this.listenerInfo()
+    const { host, advertiseHost } = canaryListenerHosts(options)
+    const bound = await bindCanaryHttpServer(
+      this.callbackHandler(host, 'imds'), host, options.port ?? 0, advertiseHost,
+    )
+    if (!isPrivateOrInternalHost(new URL(bound.baseUrl).hostname)) {
+      await new Promise<void>(resolve => bound.server.close(() => resolve()))
+      throw new Error('Internal metadata listener must advertise a private or internal host.')
+    }
+    this.imdsServer = bound.server
+    this.imdsBoundPort = bound.port
+    this.imdsLocalBaseUrl = bound.baseUrl
     return this.listenerInfo()
   }
 

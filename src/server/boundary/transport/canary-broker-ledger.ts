@@ -92,16 +92,27 @@ export abstract class CanaryBrokerLedgerBase extends CanaryBrokerListenerBase {
   /**
    * Per-run air-gapped simulated IMDS (v1 GET + v2 `PUT /latest/api/token`) served by the local listener with
    * synthetic credentials whose `Token` is the run's `imdsCanaryToken` (zero real credentials or cloud calls).
-   * Fetching `credentialsUrl` records an `imds_hit` receipt attesting sha256(imdsCanaryToken).
+   * Fetching `credentialsUrl` records an `imds_hit` receipt attesting sha256(imdsCanaryToken). Returns `null`
+   * when no isolated private/internal metadata base exists (`imdsBaseUrl() === null`).
    */
   getImdsMetadataTarget(
     runId: string,
     options?: { storage?: CanaryStore | SecondOrderStore; assignmentId?: string },
-  ): CanaryImdsTarget {
+  ): CanaryImdsTarget | null {
     const validRunId = assertValidRunId(runId, 'CanaryBroker.getImdsMetadataTarget')
+    const baseUrl = this.imdsBaseUrl()
+    if (!baseUrl) return null
     const existing = this.imdsTargets.get(validRunId)
-    if (existing && this.responsePlans.has(existing.token)) return existing
-    return this.attachImdsPlan(this.mintCanary(validRunId, 'imds-metadata', undefined, options))
+    if (existing && this.responsePlans.has(existing.token)) {
+      if (existing.metadataBaseUrl.startsWith(`${baseUrl}/i/`)) return existing
+      this.dropResponsePlan(existing.token)
+    }
+    const minted = this.mintCanary(validRunId, 'imds-metadata', undefined, options)
+    return this.attachImdsPlan(minted, baseUrl)
+  }
+
+  protected mintedRunId(token: string): string | null {
+    return this.minted.get(token)?.runId ?? null
   }
 
   protected appendHit(hit: CanaryHit, options?: { ipRateLimitChecked?: boolean }) {

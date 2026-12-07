@@ -157,6 +157,11 @@ export interface CanaryListenerInfo {
   dnsTcpRunning: boolean
   dnsTcpPort: number | null
   smtpRunning: boolean
+  /** Separate internal metadata listener (never the public/external callback listener). */
+  imdsRunning?: boolean
+  imdsPort?: number | null
+  /** Validated private/internal metadata base URL, or `null` when no isolated route exists. */
+  imdsBaseUrl?: string | null
 }
 
 export interface CanaryHit {
@@ -276,6 +281,15 @@ export interface CanaryListenerOptions {
   dnsProvider?: OobDnsProvider
   /** Override the HTTP callback handler (used by the public profile for ACME HTTP-01). */
   httpHandler?: (req: IncomingMessage, res: ServerResponse) => void
+  /** Internal metadata base URL (`KOVO_OOB_IMDS_BASE_URL`); honored only for private/internal hosts. */
+  imdsBaseUrl?: string
+}
+
+/** Bind options for the separate internal metadata listener. */
+export interface CanaryImdsListenerOptions {
+  host?: string
+  port?: number
+  advertiseHost?: string
 }
 
 export interface CanaryDnsListenerOptions {

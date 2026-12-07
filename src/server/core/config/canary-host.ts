@@ -99,3 +99,8 @@ export function canaryUrlHost(boundAddress: string, advertiseHost: string): stri
   const wildcard = boundAddress === '0.0.0.0' || boundAddress === '::'
   return wildcard && advertiseHost ? advertiseHost : boundAddress
 }
+
+/** Operator-configured internal metadata base (`KOVO_OOB_IMDS_BASE_URL`); the broker validates it is private/internal. */
+export function canaryImdsBaseUrl(override?: string): string | null {
+  return (override ?? process.env.KOVO_OOB_IMDS_BASE_URL)?.trim() || null
+}
