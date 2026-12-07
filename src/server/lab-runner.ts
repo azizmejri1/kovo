@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { COMPOSE_PARSER_LIMITS, synthesizeComposeEnv } from './compose-parse.ts'
 import type { ParsedComposeDocument } from './compose-parse.ts'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import type { Server as TcpServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   ContainerSupervisor,
   LAB_OWNER_PID_LABEL,
@@ -55,12 +56,30 @@ import {
   waitForLabProxySocket,
   writeLabProxyTarget,
 } from './lab-proxy.ts'
-import type { LabConfig, LabServiceSpec, LabWritableOverlay } from './lab-proxy.ts'
+import type { DockerRunner, LabConfig, LabServiceSpec, LabWritableOverlay } from './lab-proxy.ts'
 import { buildIastContainerWiring, provisionRunTelemetryDir } from './lab-telemetry.ts'
 import { parseComposeInWorker } from './runtime/sandbox/untrusted-compute-pool.ts'
 import { LabRunnerBase, assertLocalLabAllowed } from './runtime/lab/lab-runner-base.ts'
 import { applyUnifiedDiffToDirectory, copySanitizedRepo, safeResolveUnderRoot } from './runtime/lab/lab-runner-repo-sandbox.ts'
+import {
+  forgetLabProvisioning,
+  provisionLabPersonasAndCustody,
+  seedCommandWithPersonaPlan,
+} from './runtime/lab/lab-persona-provisioner.ts'
+import {
+  LAB_HEALTH_PATH_CANDIDATES,
+  LAB_PORT_ENV_DEFAULT,
+  buildLabFsSentinelMountArgs,
+  buildLabImageBuildArgs,
+  discoverLabHttpEndpoint,
+  readImageExposedTcpPorts,
+  verifyLabAirgap,
+} from './runtime/lab/oss-onboarder.ts'
+import type { LabHttpEndpoint } from './runtime/lab/oss-onboarder.ts'
 import type {
+  LabAirgapVerification,
+  LabBuildNetworkMode,
+  LabFsSentinelMount,
   LabTargetHandle,
   LaunchedLabService,
   LaunchLabServiceParams,
@@ -197,13 +216,136 @@ export function resolveLabServiceResourceLimits(
   return { memoryLimit, cpus, pidsLimit }
 }
 
+/** Run event on the lab store; lab callers may hand a container-registry-only store (`LabContainerStore`). */
+function labRunEvent(
+  storage: StartLabTargetParams['storage'],
+  runId: string,
+  kind: string,
+  message: string,
+  detail: Record<string, unknown>,
+): void {
+  if (typeof storage?.event === 'function') storage.event(runId, kind, message, detail)
+}
+
+/** Read + parse the Compose file; required `${VAR}`s with no value get `.env.example` values or synthesized secrets. */
+async function parseLabCompose(
+  params: StartLabTargetParams,
+  labConfig: LabConfig,
+  safeComposeEnv: Record<string, string | undefined>,
+): Promise<ParsedComposeDocument | undefined> {
+  const composeFile = labConfig.dockerComposeFile?.trim()
+  if (!composeFile) return undefined
+  const composePath = safeResolveUnderRoot(params.repoDir, composeFile)
+  if (!existsSync(composePath)) {
+    throw new Error(`Docker Compose file not found: ${labConfig.dockerComposeFile}`)
+  }
+  const composeYaml = readFileSync(composePath, 'utf8')
+  const examplePath = safeResolveUnderRoot(params.repoDir, join(dirname(composeFile), '.env.example'))
+  const envExample = existsSync(examplePath) && statSync(examplePath).size <= COMPOSE_PARSER_LIMITS.maxBytes
+    ? readFileSync(examplePath, 'utf8')
+    : undefined
+  // Per-run 256-bit seed: synthesized secrets are fresh per run and deterministic within it.
+  const synthesis = synthesizeComposeEnv({
+    composeYaml,
+    env: safeComposeEnv,
+    ...(envExample !== undefined ? { envExample } : {}),
+    seed: randomBytes(32).toString('hex'),
+  })
+  if (synthesis.fromExample.length + synthesis.synthesized.length > 0) {
+    labRunEvent(params.storage, params.runId, 'lab.compose_env.synthesized', 'Synthesized missing compose env vars', {
+      fromExample: synthesis.fromExample.length,
+      synthesized: synthesis.synthesized.length,
+    })
+  }
+  // Isolate untrusted compose YAML parsing inside bounded worker_threads pool (H-38).
+  return parseComposeInWorker(composeYaml, { env: synthesis.env, signal: params.signal })
+}
+
+/**
+ * Phase-B proof before seeding: (1) when asked, the live zero-egress check (fails closed); (2) image-agnostic endpoint
+ * discovery — configured port/path win, otherwise the `PORT` env default + image `EXPOSE` ports x the path set.
+ */
+async function proveLabRuntime(
+  docker: DockerRunner,
+  params: StartLabTargetParams,
+  input: {
+    networkName: string
+    containerNames: string[]
+    proxyDir: string
+    primary: LaunchedLabService
+    origin: string
+    portCandidate: number
+    explicitPort: number | undefined
+    explicitHealthPath: string | undefined
+    healthTimeoutMs: number
+  },
+): Promise<{ airgap: LabAirgapVerification | undefined; endpoint: LabHttpEndpoint }> {
+  const airgap = params.runtimeInternalOnly
+    ? await verifyLabAirgap(docker, {
+      networkName: input.networkName,
+      containerNames: input.containerNames,
+      signal: params.signal,
+    })
+    : undefined
+  if (airgap && !airgap.ok) {
+    throw new Error(
+      `Lab scan runtime is not air-gapped (internal=${airgap.internal}, strayNetworks=${airgap.strayNetworks}).`,
+    )
+  }
+  const exposed = input.explicitPort === undefined
+    ? await readImageExposedTcpPorts(docker, input.primary.imageName, params.signal)
+    : { ports: [], inspectFailed: false }
+  const endpoint = await discoverLabHttpEndpoint({
+    ports: [...new Set([input.portCandidate, ...exposed.ports])],
+    paths: input.explicitHealthPath ? [input.explicitHealthPath] : LAB_HEALTH_PATH_CANDIDATES,
+    retarget: port => writeLabProxyTarget(input.proxyDir, input.primary.containerName, port),
+    probe: (path, timeoutMs) => waitForHealthCheck(input.origin, path, timeoutMs, params.signal),
+    timeoutMs: input.healthTimeoutMs,
+    signal: params.signal,
+  })
+  labRunEvent(params.storage, params.runId, 'lab.http_endpoint.discovered', 'Lab HTTP endpoint discovered', {
+    attempts: endpoint.attempts,
+    exposedPorts: exposed.ports.length,
+    imageInspectFailed: exposed.inspectFailed,
+    portFromConfig: input.explicitPort !== undefined,
+    healthPathFromConfig: input.explicitHealthPath !== undefined,
+    port: endpoint.port,
+  })
+  return { airgap, endpoint }
+}
+
 // ===========================================================================
 // LabRunner lifecycle orchestrator (service launch + target start; shared state lives in LabRunnerBase)
 // ===========================================================================
 
 export class LabRunner extends LabRunnerBase {
+  /** Per-run 2-phase launch profile (Phase-A build network + primary FS sentinels); reused by patch rebuilds. */
+  private readonly launchProfiles = new Map<string, { buildNetworkMode: LabBuildNetworkMode; fsSentinelMount?: LabFsSentinelMount }>()
+
+  override async stopLabTarget(runId: string): Promise<void> {
+    try {
+      await super.stopLabTarget(runId)
+    } finally {
+      this.launchProfiles.delete(runId)
+      forgetLabProvisioning(runId)
+    }
+  }
+
+  override async stopAll(): Promise<void> {
+    const runIds = [...this.launchProfiles.keys()]
+    try {
+      await super.stopAll()
+    } finally {
+      for (const runId of runIds) {
+        this.launchProfiles.delete(runId)
+        forgetLabProvisioning(runId)
+      }
+    }
+  }
+
   protected async launchServiceContainer(params: LaunchLabServiceParams): Promise<LaunchedLabService> {
     const { runId, networkName, sanitizedRepoDir, service, labConfig, isPrimary, telemetryDir, storage, signal } = params
+    const profile = this.launchProfiles.get(runId)
     const needsHostWritableMount = Boolean(isPrimary && telemetryDir && labConfig.iastEnabled)
     const containerUser = resolveLabServiceContainerUser(this.env, { needsHostWritableMount })
     const shortId = createHash('sha256').update(`${runId}:${service.name}:${randomUUID()}`).digest('hex').slice(0, 10)
@@ -243,8 +385,10 @@ export class LabRunner extends LabRunnerBase {
         AbortSignal.timeout(labConfig.buildTimeoutMs ?? 120_000),
         ...(signal ? [signal] : []),
       ])
+      // Phase A (build): package / base-layer pulls only when the run opted in; Phase B (run) is always `--internal`.
+      const buildNetwork = profile?.buildNetworkMode ?? 'none'
       await this.docker(
-        ['build', '--pull=false', '--network', 'none', '-f', dockerfileFull, '-t', imageName, '--', sanitizedRepoDir],
+        buildLabImageBuildArgs({ buildNetworkMode: buildNetwork, dockerfile: dockerfileFull, imageName, contextDir: sanitizedRepoDir }),
         buildSignal,
       )
       builtImage = true
@@ -305,6 +449,10 @@ export class LabRunner extends LabRunnerBase {
         ], signal)
         volumes.push(overlay.volumeName)
       }
+    }
+
+    if (isPrimary && profile?.fsSentinelMount) {
+      mountArgs.push(...buildLabFsSentinelMountArgs(profile.fsSentinelMount))
     }
 
     if (isPrimary && telemetryDir) {
@@ -369,6 +517,9 @@ export class LabRunner extends LabRunnerBase {
     assertLocalLabAllowed(params.environment)
     validateLabRunId(params.runId)
     params.signal?.throwIfAborted()
+    if (params.runtimeInternalOnly === false) {
+      throw new Error('Lab scan runtime is always zero-egress (--internal); runtimeInternalOnly=false is refused.')
+    }
 
     if (!existsSync(params.repoDir) || !statSync(params.repoDir).isDirectory()) {
       throw new Error(`Lab repository directory does not exist: ${params.repoDir}`)
@@ -379,16 +530,7 @@ export class LabRunner extends LabRunnerBase {
 
     // Strict pre-launch validation BEFORE touching Docker or creating any networks/containers!
     const safeComposeEnv = this.env !== process.env ? this.env : {}
-    let composeDocument: ParsedComposeDocument | undefined
-    if (labConfig.dockerComposeFile?.trim()) {
-      const composePath = safeResolveUnderRoot(params.repoDir, labConfig.dockerComposeFile.trim())
-      if (!existsSync(composePath)) {
-        throw new Error(`Docker Compose file not found: ${labConfig.dockerComposeFile}`)
-      }
-      const composeYaml = readFileSync(composePath, 'utf8')
-      // Isolate untrusted compose YAML parsing inside bounded worker_threads pool (H-38).
-      composeDocument = await parseComposeInWorker(composeYaml, { env: safeComposeEnv, signal: params.signal })
-    }
+    const composeDocument = await parseLabCompose(params, labConfig, safeComposeEnv)
     const { primaryService, sidecarServices } = resolveLabStackServices({
       labConfig,
       composeDocument,
@@ -402,11 +544,14 @@ export class LabRunner extends LabRunnerBase {
     // Guard against concurrent recoverAll() reaping containers while this run is mid-boot (H4).
     this.supervisor.markBooting(params.runId)
 
-    const internalPort = primaryService.internalPort ?? labConfig.internalPort ?? 8080
-    const healthPath = primaryService.healthPath
-      ?? deriveHealthPathFromHealthcheck(primaryService.healthcheck)
-      ?? labConfig.healthPath
-      ?? '/health'
+    // The implicit single-service stack pre-fills `:8080` + `/health`; only real configuration counts as explicit.
+    const implicitStack = !composeDocument && !labConfig.services?.length
+    const explicitPort = implicitStack ? labConfig.internalPort : primaryService.internalPort ?? labConfig.internalPort
+    const explicitHealthPath = implicitStack
+      ? labConfig.healthPath
+      : primaryService.healthPath ?? deriveHealthPathFromHealthcheck(primaryService.healthcheck) ?? labConfig.healthPath
+    let internalPort = explicitPort ?? LAB_PORT_ENV_DEFAULT
+    let healthPath = explicitHealthPath ?? LAB_HEALTH_PATH_CANDIDATES[0]
     const runSlug = params.runId.replace(/[^a-z0-9]/gi, '').slice(0, 8).toLowerCase() || 'run'
     const shortRand = createHash('sha256').update(`${params.runId}:${randomUUID()}`).digest('hex').slice(0, 8)
     const networkName = `kovo-lab-${runSlug}-${shortRand}`
@@ -435,6 +580,10 @@ export class LabRunner extends LabRunnerBase {
     let forwarder: TcpServer | undefined
 
     try {
+      this.launchProfiles.set(params.runId, {
+        buildNetworkMode: params.buildNetworkMode ?? 'none',
+        ...(params.fsSentinelMount ? { fsSentinelMount: params.fsSentinelMount } : {}),
+      })
       await this.docker(buildLabNetworkCreateArgs(params.runId, networkName), params.signal)
       networkCreated = true
 
@@ -519,15 +668,37 @@ export class LabRunner extends LabRunnerBase {
       baseUrls[primaryService.name] = origin
       baseUrls.primary = origin
 
-      await waitForHealthCheck(origin, healthPath, labConfig.healthTimeoutMs ?? 30_000, params.signal)
+      const { airgap, endpoint } = await proveLabRuntime(this.docker, params, {
+        networkName,
+        containerNames: [...containerNames, proxyContainerName],
+        proxyDir,
+        primary: primaryLaunched,
+        origin,
+        portCandidate: internalPort,
+        explicitPort,
+        explicitHealthPath,
+        healthTimeoutMs: labConfig.healthTimeoutMs ?? 30_000,
+      })
+      internalPort = endpoint.port
+      healthPath = endpoint.healthPath
 
+      const seedCommand = labConfig.seedCommand?.trim() && params.personaPlan
+        ? seedCommandWithPersonaPlan(labConfig.seedCommand, params.personaPlan)
+        : labConfig.seedCommand
       const seededPersonas = await this.runSeedCommand({
-        seedCommand: labConfig.seedCommand,
+        seedCommand,
         containerName: primaryLaunched.containerName,
         origin,
         storage: params.storage,
         projectId: params.projectId,
         signal: params.signal,
+      })
+      provisionLabPersonasAndCustody({
+        runId: params.runId,
+        seeded: seededPersonas,
+        ...(params.personaPlan ? { plan: params.personaPlan } : {}),
+        ...(params.fsSentinelMount ? { fsSentinel: params.fsSentinelMount } : {}),
+        emit: (kind, message, detail) => labRunEvent(params.storage, params.runId, kind, message, detail),
       })
 
       const handle: LabTargetHandle = {
@@ -545,6 +716,7 @@ export class LabRunner extends LabRunnerBase {
         healthPath,
         sanitizedRepoDir,
         seededPersonas,
+        ...(airgap ? { airgap } : {}),
         ...(telemetryDir ? { telemetryDir } : {}),
         startedAt: Date.now(),
         stop: () => this.stopLabTarget(params.runId),
@@ -588,6 +760,8 @@ export class LabRunner extends LabRunnerBase {
       safeRemoveLabTempDir(proxyDir, [LAB_PATHS.proxyPrefix])
       if (ephemeralTelemetryDir && telemetryDir) safeRemoveLabTempDir(telemetryDir)
       removeLabRunRecord(this.stateDir, params.runId)
+      this.launchProfiles.delete(params.runId)
+      forgetLabProvisioning(params.runId)
       throw err
     } finally {
       this.supervisor.clearBooting(params.runId)

@@ -21,6 +21,7 @@
  * mis-modelled stack.
  */
 
+import { createHash } from 'node:crypto'
 import type { ComposeParseOptions, ParsedComposeDocument } from './core/compose/compose-parse-types.ts'
 import { ComposeParseError } from './core/compose/compose-parse-types.ts'
 import { isPlainMapping, prepareLines } from './core/compose/compose-parse-lines.ts'
@@ -30,6 +31,7 @@ import {
   MAX_EXPANDED_NODES,
   MAX_FLOW_ITEMS,
   MAX_SCALAR_LENGTH,
+  MAX_SERVICE_COUNT,
   MAX_YAML_DEPTH,
 } from './core/compose/compose-parse-limits.ts'
 import { YamlSubsetParser } from './core/compose/compose-parse-yaml.ts'
@@ -56,7 +58,6 @@ export type {
 } from './core/compose/compose-parse-types.ts'
 
 const MAX_COMPOSE_BYTES = 262_144
-const MAX_SERVICE_COUNT = 6
 const MAX_INTERPOLATION_DEPTH = 16
 
 export function isValidOciImageReference(image: unknown): boolean {
@@ -159,6 +160,72 @@ export function parseComposeEnvFile(content: string): Record<string, string> {
     out[key] = val
   }
   return out
+}
+
+/**
+ * Variables a Compose document REQUIRES (`${VAR}`, `${VAR:?err}`, `${VAR?err}`, bare `$VAR`): references with a
+ * `:-` / `-` default never fail interpolation, so they are not required. Mirrors `interpolateComposeString` lexing.
+ */
+function collectRequiredComposeEnvKeys(yamlText: string): string[] {
+  const keys = new Set<string>()
+  const text = yamlText.length > MAX_COMPOSE_BYTES ? '' : yamlText
+  let i = 0
+  while (i < text.length) {
+    const at = text.indexOf('$', i)
+    if (at < 0) break
+    const next = text[at + 1]
+    if (next === '$') { i = at + 2; continue }
+    if (next === '{') {
+      const close = text.indexOf('}', at + 2)
+      if (close < 0) break
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)(:-|-|:\?|\?)?/.exec(text.slice(at + 2, close))
+      if (match && (match[2] === undefined || match[2].endsWith('?'))) keys.add(match[1])
+      i = close + 1
+      continue
+    }
+    const bare = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(at + 1, at + 1 + MAX_SCALAR_LENGTH))
+    if (bare) keys.add(bare[0])
+    i = at + 1 + (bare ? bare[0].length : 0)
+  }
+  return [...keys].sort()
+}
+
+export interface ComposeEnvSynthesis {
+  /** Explicit interpolation env: caller env + `.env.example` values + synthesized secrets for still-missing keys. */
+  readonly env: Record<string, string>
+  /** Required keys filled from a non-empty `.env.example` value. */
+  readonly fromExample: readonly string[]
+  /** Required keys with no usable value anywhere, filled with a seed-derived 256-bit hex secret. */
+  readonly synthesized: readonly string[]
+}
+
+/**
+ * Deterministic `.env.example` secret/env synthesis so a fresh upstream Compose stack boots without manual secret
+ * editing. Only REQUIRED references that would otherwise fail interpolation are filled (defaults are never
+ * overridden); a non-empty example value wins, else `sha256(seed, key)` hex. The same seed yields the same env.
+ */
+export function synthesizeComposeEnv(input: {
+  composeYaml: string
+  env?: Record<string, string | undefined>
+  envExample?: string
+  seed: string
+}): ComposeEnvSynthesis {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(input.env ?? {})) if (value !== undefined) env[key] = value
+  const example = input.envExample ? parseComposeEnvFile(input.envExample) : {}
+  const fromExample: string[] = []
+  const synthesized: string[] = []
+  for (const key of collectRequiredComposeEnvKeys(input.composeYaml)) {
+    if (env[key] !== undefined && env[key] !== '') continue
+    if (example[key]) {
+      env[key] = example[key]
+      fromExample.push(key)
+      continue
+    }
+    env[key] = createHash('sha256').update(`${input.seed}\0${key}`).digest('hex')
+    synthesized.push(key)
+  }
+  return { env, fromExample, synthesized }
 }
 
 function interpolateTree(value: unknown, env: Record<string, string | undefined>): unknown {

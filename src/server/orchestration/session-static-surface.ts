@@ -9,7 +9,8 @@
  *   4. policy model + ORM data-access obligations (+ disk GraphQL SDL operations);
  *   5. route-bound sink hypotheses (`compileSinkHypotheses`, kernel leads, never findings) over that same IR + scope;
  *   6. the repo static route projection the matrix sweep / knowledge index enrich routes from (held for the session);
- *   7. a background catalog-only SCA x config pass over the deployed units (`session-sca.ts`, aborted on release).
+ *   7. a background catalog-only SCA x config pass over the deployed units (`session-sca.ts`, aborted on release);
+ *   8. on local-lab runs, the lab persona / custody-sentinel provisioning provenance (`lab-persona-provisioner.ts`).
  *
  * Every stage is advisory: a degraded stage is one structured `session.advisory_stage.degraded` event and contributes
  * an empty slice. Telemetry is counts only (no routes, files, sink text, or source).
@@ -61,6 +62,7 @@ import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
 import type { ScaCorrelationResult } from '../engine/sca-config-correlator.ts'
 import { acquireStaticRouteProjection } from '../engine/static-route-projection.ts'
 import { resolveDataAccessObligationScanBudgets } from '../run-safety-budgets.ts'
+import { readLabProvisioning } from '../runtime/lab/lab-persona-provisioner.ts'
 import type { Run } from '../store.ts'
 import {
   buildHostRolePremisesFromPolicy,
@@ -351,8 +353,23 @@ export function buildSessionStaticSurface(
     sinkHypotheses: surface.sinkHypotheses.length,
     staticRoutes: projectionStage.value?.projection.httpRoutes.length ?? 0,
     trpcProcedures: projectionStage.value?.projection.trpcProcedures.length ?? 0,
+    ...labProvisioningCounts(run.id),
   })
   return surface
+}
+
+/** C27-E14 counts-only lab provisioning provenance (persona topology + FS custody sentinels); `{}` off-lab. */
+function labProvisioningCounts(runId: string): Record<string, number> {
+  const lab = readLabProvisioning(runId)
+  if (!lab) return {}
+  return {
+    labPersonas: lab.personas,
+    labPlanCoverage: lab.planCoverage,
+    labTenants: lab.tenants,
+    labCrossTenantPairs: lab.crossTenantPairs,
+    labIntraTenantRolePairs: lab.intraTenantRolePairs,
+    labCustodySentinels: lab.fsCustodySentinels,
+  }
 }
 
 /**

@@ -302,7 +302,11 @@ services:
       { label: 'undefined alias', yaml: 'services:\n  app:\n    <<: *nope\n    image: node:24\n', pattern: /alias "\*nope" was never defined/ },
       { label: 'unterminated quote', yaml: 'services:\n  app:\n    image: "node:24\n', pattern: /unterminated quoted scalar/ },
       { label: 'bad duration', yaml: 'services:\n  app:\n    image: node:24\n    healthcheck:\n      test: "true"\n      interval: soon\n', pattern: /must be a duration/ },
-      { label: 'too many services', yaml: Array.from({ length: 7 }, (_, i) => `  s${i}:\n    image: node:24`).join('\n').replace(/^/, 'services:\n'), pattern: /limit is 6/ },
+      {
+        label: 'too many services',
+        yaml: Array.from({ length: 13 }, (_, i) => `  s${i}:\n    image: node:24`).join('\n').replace(/^/, 'services:\n'),
+        pattern: /limit is 12/,
+      },
       { label: 'empty document', yaml: '   \n', pattern: /document is empty/ },
       { label: 'oversized document', yaml: 'services:\n' + 'x'.repeat(COMPOSE_PARSER_LIMITS.maxBytes), pattern: /exceeds/ },
     ]

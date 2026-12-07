@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseComposeDocument } from './compose-parse.ts'
+import { MAX_SERVICE_COUNT } from './core/compose/compose-parse-limits.ts'
 import type { ComposeHealthcheckSpec, ParsedComposeDocument } from './compose-parse.ts'
 import { choosePrimaryService, validateComposeServiceSource } from './runtime/lab/lab-proxy-compose.ts'
 import type { LabProxyRunArgsInput } from './runtime/lab/lab-proxy-relay.ts'
@@ -67,7 +68,8 @@ export {
 } from './runtime/lab/lab-proxy-relay.ts'
 export type { LabProxyRunArgsInput } from './runtime/lab/lab-proxy-relay.ts'
 
-export const MAX_LAB_CONTAINERS = 6
+/** Lab containers per run share the Compose service cap (one registered limit, `compose-parse-limits.ts`). */
+export const MAX_LAB_CONTAINERS = MAX_SERVICE_COUNT
 
 /** Proxy container image: a known-good Node runtime that runs only the trusted relay script. */
 export const LAB_PROXY_IMAGE_DEFAULT = 'node:24-bookworm-slim'

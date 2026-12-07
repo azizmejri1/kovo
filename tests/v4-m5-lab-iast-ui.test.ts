@@ -61,7 +61,7 @@ test('M5-1 compose & service sanitizer rejects unsafe directives, >6 services, a
   t.after(() => runner.stopAll())
 
   await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
-    const tooMany = Array.from({ length: 7 }, (_, i) => ({ name: `svc_${i}`, image: 'node:24-bookworm-slim' }))
+    const tooMany = Array.from({ length: 13 }, (_, i) => ({ name: `svc_${i}`, image: 'node:24-bookworm-slim' }))
     await assert.rejects(
       runner.startLabTarget({ runId: randomUUID(), environment: 'local-lab', repoDir: dir, labConfig: { enabled: true, services: tooMany } }),
       /6|limit|max|container/i,
