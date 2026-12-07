@@ -27,6 +27,12 @@ import {
   serialTwinRaceCustodyRequest,
   type CustodyRaceArm,
 } from './non-authz-dispatch.ts'
+import {
+  mintOobSsrfCanaries,
+  renderOobSsrfPlaceholders,
+  summarizeOobSsrfCanaries,
+  type OobSsrfCanaries,
+} from './oob-ssrf-canaries.ts'
 
 /** Plain JSON object or array (the shapes an RPC caller can send as a structured OOB injection body). */
 function isStructuredBody(value: unknown): value is Record<string, unknown> | unknown[] {
@@ -203,6 +209,9 @@ export async function handleProveOob(
   let subscription: { subscriptionId?: string; createdAt?: number; status?: string }
   let injection: ProveHttpExchangeResult | null = null
   let injectionError: string | null = null
+  const oobVulnClass =
+    typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
+  let ssrfCanaries: OobSsrfCanaries = { readback: null, imds: null }
 
   if (phase === 'finish') {
     const h = asRecord(args.handle)
@@ -231,8 +240,9 @@ export async function handleProveOob(
     const started = await startOob()
     handle = started.handle
     subscription = started.subscription
+    ssrfCanaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, args.inject)
     const render = (tpl: string) =>
-      tpl
+      renderOobSsrfPlaceholders(tpl, ssrfCanaries)
         .split('{{canaryUrl}}')
         .join(handle.url)
         .split('{{canaryToken}}')
@@ -316,8 +326,6 @@ export async function handleProveOob(
     promoted?: boolean
     subscriptionId?: string | null
   }
-  const oobVulnClass =
-    typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
   // The concrete class (e.g. `ssrf`) rides the claim so confirmed receipts report it instead of the generic `oob`.
   const claim: Extract<VerifyClaim, { kind: 'oob' }> & { vulnClass?: string } = {
     kind: 'oob',
@@ -353,6 +361,14 @@ export async function handleProveOob(
         }),
       )
     : null
+  // Non-gating SSRF shadow: readback secret served/echoed + air-gapped IMDS fetched/echoed (booleans only).
+  const ssrfCanaryEvidence = summarizeOobSsrfCanaries(
+    canary,
+    host.runId,
+    ssrfCanaries,
+    // Host-side raw body: the worker-visible view scrubs long hex, which would hide an echoed secret.
+    injection ? (host.transcript.body(injection.exchangeId) ?? injection.body) : null,
+  )
   const mintEntry = {
     exchangeId: handle.exchangeId,
     role: 'oob_mint',
@@ -372,6 +388,7 @@ export async function handleProveOob(
     dnsHost: handle.dnsHost,
     hit,
     ...(kernelCustody ? { kernelCustody } : {}),
+    ...(ssrfCanaryEvidence ? { ssrfCanaries: ssrfCanaryEvidence } : {}),
     stage: wait.stage ?? (hit ? 'immediate' : subscription.subscriptionId ? 'pending' : 'none'),
     promoted: wait.promoted === true,
     subscriptionId: wait.subscriptionId ?? subscription.subscriptionId ?? null,

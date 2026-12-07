@@ -40,7 +40,7 @@ import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
 import { assertValidRunId } from '../../run-context.ts'
 import type { BoundaryStore } from '../../core/ports/boundary-storage.ts'
 import { detailToCanaryHit, formatHostForUrl } from './canary-broker-callback.ts'
-import { CanaryBrokerLedgerBase, maxTrackedTokens } from './canary-broker-ledger.ts'
+import { CanaryBrokerLedgerBase } from './canary-broker-ledger.ts'
 import {
   CANARY_BUSY_RETRY,
   canaryDegradation,
@@ -260,6 +260,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       receivedAt: hit.timestamp,
       detail: {
         userAgent: hit.userAgent,
+        ...(hit.receiptKind ? { receiptKind: hit.receiptKind } : {}),
         ...(hit.bodyBytes !== undefined ? { bodyBytes: hit.bodyBytes } : {}),
       },
     }, { ipRateLimitAlreadyConsumed: true }), CANARY_BUSY_RETRY)
@@ -585,6 +586,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       if (meta.runId === validRunId) {
         this.minted.delete(token)
         this.hitsByToken.delete(token)
+        this.dropResponsePlan(token)
         evictedCanaries += 1
       }
     }
@@ -617,10 +619,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     const createdAt = Date.now()
     const storage = options?.storage ?? this.defaultStorage
 
-    if (this.minted.size >= maxTrackedTokens) {
-      const oldestKey = this.minted.keys().next().value
-      if (oldestKey) this.minted.delete(oldestKey)
-    }
+    this.evictOldestMintedAtCapacity()
     this.minted.set(token, {
       id,
       runId: validRunId,

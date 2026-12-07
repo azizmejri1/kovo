@@ -175,6 +175,13 @@ export interface CanaryHit {
   bodyBytes?: number
   /** Causal artifact supplied by the verifier when it minted the callback URL. */
   artifact?: string
+  /** Secret-bearing body served for this hit (`readback_served` / `imds_hit`); absent on legacy OOB hits. */
+  receiptKind?: CanaryReceiptKind
+  responseBodyMode?: CanaryResponseBodyMode
+  /** sha256(responseSecret) attesting the exact per-token secret served (never the raw secret). */
+  responseSecretSha256?: string
+  /** sha256(imdsCanaryToken) attesting the synthetic IMDS credential token served. */
+  imdsCanaryTokenSha256?: string
   receivedAt: string
   timestamp: number
 }
@@ -191,6 +198,25 @@ export interface MintedCanary {
   listenerActive: boolean
   dnsListenerActive: boolean
   synthetic: boolean
+  /** Per-token 128-bit hex secret the listener returns ONLY when the target fetches `httpUrl`. */
+  responseSecret?: string
+  responseBodyMode?: CanaryResponseBodyMode
+  /** Per-run synthetic IMDS credential `Token` canary (air-gapped responder; never a real credential). */
+  imdsCanaryToken?: string
+}
+
+/** Listener body served for a token: legacy `kovo-canary-ok`, a per-token secret, or simulated IMDS JSON. */
+export type CanaryResponseBodyMode = 'secret_readback' | 'imds_json' | 'default'
+export type CanaryReceiptKind = 'readback_served' | 'imds_hit'
+
+/** Air-gapped simulated IMDS target: fetch `credentialsUrl` and read back `imdsCanaryToken` as `Token`. */
+export interface CanaryImdsTarget extends MintedCanary {
+  responseBodyMode: 'imds_json'
+  imdsCanaryToken: string
+  roleName: string
+  /** IMDS root (`<listener>/i/<token>`) — v1 GET and v2 `PUT /latest/api/token` both work below it. */
+  metadataBaseUrl: string
+  credentialsUrl: string
 }
 
 export interface CanaryCheckResult {
