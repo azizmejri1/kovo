@@ -12,13 +12,19 @@
  * - `maxMutatedSiblingSlotsPerRetry`: sibling body slots salted per retry (`setup_conflict_slot_cap_hit`);
  * - `maxAuxCredMintStepsPerRound`: per-persona auxiliary `x-*` credential mint replays
  *   (`aux_cred_mint_limit_exceeded`, fails closed `capability_unbound`);
- * - `maxRscUpgradeProbesPerRound`: `RSC: 1` readback upgrade probes (`rsc_readback_upgrade_rejected`).
+ * - `maxRscUpgradeProbesPerRound`: `RSC: 1` readback upgrade probes (`rsc_readback_upgrade_rejected`);
+ * - `maxSecondaryFkVictimMintsPerRound`: pre-anchor fresh victim FK entity mints per round
+ *   (`secondary_fk_victim_minted`);
+ * - `maxSecondaryFkCleanupDeletesPerReplay`: attacker-owned created-record cleanup deletes per replay
+ *   (`secondary_fk_cleanup_executed`, `secondary_fk_cleanup_cap_hit`).
  */
 export const WITNESS_REPLAY_RECOVERY_BUDGETS = Object.freeze({
   maxSetupConflictRetriesPerRound: 2,
   maxMutatedSiblingSlotsPerRetry: 4,
   maxAuxCredMintStepsPerRound: 4,
   maxRscUpgradeProbesPerRound: 1,
+  maxSecondaryFkVictimMintsPerRound: 1,
+  maxSecondaryFkCleanupDeletesPerReplay: 4,
 } as const)
 
 /**

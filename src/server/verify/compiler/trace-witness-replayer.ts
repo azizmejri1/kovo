@@ -45,6 +45,12 @@ import {
   sendRscReadback,
   type RscReadbackLatch,
 } from './trace-witness-rsc-readback.ts'
+import {
+  finishSecondaryFkRound,
+  prepareSecondaryFkReplay,
+  prepareSecondaryFkRound,
+  type SecondaryFkLifecycleState,
+} from './trace-witness-secondary-fk-lifecycle.ts'
 import { replaySetupWithRecovery, victimSetupFailure } from './trace-witness-setup-retry.ts'
 import { planPrivControlSalt, sendPrivilegedControl } from './trace-witness-priv-control.ts'
 import { saltNonce } from './trace-witness-unique-slots.ts'
@@ -428,9 +434,14 @@ async function runBaselinePrelude(
   arms: Partial<Record<WitnessArm, string>>,
   termCreds: readonly HopCredentialBinding[],
   usedBaselineIds: Set<string>,
+  round: number,
+  secFkState: SecondaryFkLifecycleState,
 ): Promise<{ victimCanary: string; hopIds: string[] } | WitnessReplayFailure> {
   const secFk = plan.secondaryFk
   const base = secFk ?? plan.baselineRead!
+  const prep = await prepareSecondaryFkRound(ctx, plan, usedBaselineIds, round, secFkState)
+  if (isFailure(prep)) return prep
+  const { mintedFkId } = prep
   const vTpl = base.victimBaseline.tpl
   const vFact = await send(
     ctx,
@@ -448,7 +459,7 @@ async function runBaselinePrelude(
     ? jsonLeaves(vFact.rawResponseBody, vFact.responseHeaders).leaves.get(idPath)
     : undefined
   // A fresh rebinding replaces the recorded baseline id only when valid: never an invalid / empty scoped-ledger mint.
-  const rebound = [ctx.idMap.get(recId), leafId]
+  const rebound = [mintedFkId ?? undefined, ctx.idMap.get(recId), leafId]
   const mint = resolveBaselineMintId({
     recordedId: recId,
     freshBody: vFact.rawResponseBody,
@@ -457,7 +468,7 @@ async function runBaselinePrelude(
   })
   if (isFailure(mint)) return mint
   let freshId = mint.id
-  if (secFk && usedBaselineIds.has(freshId)) {
+  if (secFk && (mintedFkId !== null || usedBaselineIds.has(freshId))) {
     // Entity-kind-preserving rotation: an FK-ref anchor rotates to a sibling FK value, never a child row's own id.
     const vJson = parseJsonOrFlight(vFact.rawResponseBody, vFact.responseHeaders)
     const alts =
@@ -466,15 +477,19 @@ async function runBaselinePrelude(
             onScanTruncated: witnessSecondaryFkScanSink(ctx.input),
           })
         : extractBaselineObjectIds(vJson)
-    const alt = alts.find(id => !usedBaselineIds.has(id) && isValidBaselineId(id))
-    if (alt) freshId = alt
+    if (mintedFkId && isValidBaselineId(mintedFkId) && alts.includes(mintedFkId))
+      freshId = mintedFkId
+    else if (usedBaselineIds.has(freshId)) {
+      const alt = alts.find(id => !usedBaselineIds.has(id) && isValidBaselineId(id))
+      if (alt) freshId = alt
+    }
   }
   if (secFk) usedBaselineIds.add(freshId)
   // Pin the resolved baseline id even when unchanged: a positional `learnIds` guess (`[A, C]` -> `[N, A, C]` maps A->N)
   // must never retarget the probe away from the object the kernel binds as the victim canary.
   ctx.idMap.set(recId, freshId)
   ctx.pinned.add(recId)
-  if (freshId === recId) ctx.ambiguous.delete(recId)
+  ctx.ambiguous.delete(recId)
   ledger.push({
     canary: freshId,
     ownerPersona: plan.victimPersona,
@@ -512,11 +527,16 @@ async function runBaselinePrelude(
     })
     const ownFk = (
       secFk.anchorKind === 'fk_ref' ? [...ownRefs, ...ownIds] : [...ownIds, ...ownRefs]
-    ).find(id => id !== freshId && isValidBaselineId(id))
+    ).find(id => id !== freshId && id !== recId && isValidBaselineId(id))
     if (ownFk) {
-      const ownFrame = compileVariant(plan.terminal.tpl, [
-        { slotPath: secFk.ownFkSlotPath, value: ownFk },
+      const ownMap = new Map([
+        [recId, ownFk],
+        [freshId, ownFk],
       ])
+      const ownFrame = compileVariant(
+        plan.terminal.tpl,
+        idRebindings(plan.terminal.tpl, ownMap, [{ slotPath: secFk.ownFkSlotPath, value: ownFk }]),
+      )
       const ownFact = await send(ctx, ownFrame, plan.terminal.persona, undefined, termCreds)
       if (isFailure(ownFact)) return ownFact
       arms.attacker_own_fk_control = ownFact.exchangeId
@@ -531,6 +551,7 @@ async function runRound(
   round: number,
   usedBaselineIds: Set<string>,
   recovery: SetupRecoveryMemo,
+  secFkState: SecondaryFkLifecycleState,
 ): Promise<WitnessReplayRound | WitnessReplayFailure> {
   const ledger: HostCanaryMintRecord[] = []
   const ctx: RoundCtx = {
@@ -559,7 +580,16 @@ async function runRound(
   let victimCanary: string
   let hopIds: string[]
   if (isBaselineMode) {
-    const pre = await runBaselinePrelude(ctx, plan, ledger, arms, termCreds, usedBaselineIds)
+    const pre = await runBaselinePrelude(
+      ctx,
+      plan,
+      ledger,
+      arms,
+      termCreds,
+      usedBaselineIds,
+      round,
+      secFkState,
+    )
     if (isFailure(pre)) return pre
     ;[victimCanary, hopIds] = [pre.victimCanary, pre.hopIds]
   } else {
@@ -678,6 +708,7 @@ async function runRound(
     if (isFailure(fact)) return fact
     if (arm) arms[arm] = fact.exchangeId
   }
+  secFkState.lastSealedHopCreds = ctx.sealedHopCreds
   const capabilities = [...new Set([...ctx.caps.values(), ...ctx.sealedHopCreds.keys()])]
   return {
     round,
@@ -716,19 +747,14 @@ export async function replayTraceWithHostCanaries(
   }
   const reqRounds = Math.floor(input.rounds ?? WITNESS_REPLAY_ROUNDS)
   const total = Math.max(1, Math.min(WITNESS_REPLAY_ROUNDS, reqRounds))
-  const usedBaselineIds = new Set<string>()
-  const secRb = plan.secondaryFk?.readback
-  if (
-    secRb?.persona === plan.terminal.persona &&
-    secRb.fact.rawResponseBody?.includes(plan.secondaryFk!.victimFkId)
-  )
-    usedBaselineIds.add(plan.secondaryFk!.victimFkId)
+  const { usedBaselineIds, secFkState } = await prepareSecondaryFkReplay(input, plan)
   const rounds: WitnessReplayRound[] = []
   const recovery: SetupRecoveryMemo = { seedOverrides: new Map(), uniqueSlots: new Map() }
   for (let r = 0; r < total; r += 1) {
-    const res = await runRound(input, plan, r, usedBaselineIds, recovery)
+    const res = await runRound(input, plan, r, usedBaselineIds, recovery, secFkState)
     if (isFailure(res)) return res
     rounds.push(res)
+    await finishSecondaryFkRound(input, plan, res, r + 1 < total, usedBaselineIds, secFkState)
   }
   const last = rounds.at(-1)!
   const t = plan.terminal.fact

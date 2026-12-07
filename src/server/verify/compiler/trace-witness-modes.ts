@@ -5,6 +5,7 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import {
@@ -24,7 +25,12 @@ import {
 } from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
 import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
-import { fkBodySlotField, fkRelationFields, slotPropertyKey } from './trace-witness-slot-key.ts'
+import {
+  fkBodySlotField,
+  fkRelationFields,
+  isArrayElementSlot,
+  slotPropertyKey,
+} from './trace-witness-slot-key.ts'
 
 export type AuthzWitnessMode =
   | 'victim_seed'
@@ -526,14 +532,91 @@ export const isHtmlStep = (s: TraceStep): boolean => {
   return HTML_MEDIA_RE.test((ct?.[1] ?? '').trim())
 }
 const pathOnly = (f: Readonly<HostExchangeFact>): string => f.pathAndQuery.split('?', 1)[0] ?? ''
+const barePath = (f: Readonly<HostExchangeFact>): string =>
+  (f.pathAndQuery.split(/[?#]/)[0] ?? '/').replace(/\/+$/, '') || '/'
+
+/** True when a route template ends with a dynamic parameter segment (`:id`, `{id}`, `[id]`). */
+export function endsWithDynamicSegment(pathTemplate: string): boolean {
+  const last = (pathTemplate.split(/[?#]/)[0] ?? '').split('/').filter(Boolean).at(-1) ?? ''
+  return last.startsWith(':') || last.startsWith('{') || last.startsWith('[')
+}
+
+function isOkWriteStep(s: TraceStep): boolean {
+  if (!isOk(s.fact) || s.tpl.decoded.isReadOperation) return false
+  const { status, responseHeaders: headers, rawResponseBody: body } = s.fact
+  const res = { status: status!, headers, ...(body !== null ? { body } : {}) }
+  if (decodeProtocolResponse(s.tpl.decoded, res).outcome === 'ok') return true
+  const ct = Object.entries(headers).find(([k]) => norm(k) === 'content-type')?.[1] ?? ''
+  return (
+    s.tpl.decoded.transport === 'next-action' &&
+    ct.toLowerCase().includes('application/json') &&
+    decodeProtocolResponse({ ...s.tpl.decoded, transport: 'rest' }, res).outcome === 'ok'
+  )
+}
+
+function hasWholeToken(text: string, v: string): boolean {
+  for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + 1)) {
+    if (!/[A-Za-z0-9]/.test(text[i - 1] ?? '') && !/[A-Za-z0-9]/.test(text[i + v.length] ?? ''))
+      return true
+  }
+  return false
+}
+
+/** Latest 2xx semantically-ok victim create in `steps` minting `fkId` / `vBase` own_id (or REST collection POST). */
+export function findVictimFkCreateInSteps(
+  steps: readonly TraceStep[],
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  vicPersona: string,
+  vBase: TraceStep,
+  fkId: string,
+): TraceStep | null {
+  const vicT = tOf(personas, vicPersona)
+  const vf = vBase.fact
+  const baseIds = new Set(
+    extractBaselineObjectIds(parseJsonOrFlight(vf.rawResponseBody, vf.responseHeaders)),
+  )
+  const isOwn = baseIds.has(fkId)
+  const targets = isOwn ? new Set([fkId, ...baseIds]) : new Set([fkId])
+  const restBase =
+    isOwn &&
+    vBase.tpl.decoded.transport === 'rest' &&
+    !endsWithDynamicSegment(vBase.tpl.decoded.key.pathTemplate)
+      ? barePath(vf)
+      : null
+  let sibling: TraceStep | null = null
+  let restPost: TraceStep | null = null
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const s = steps[i]!
+    const sameVic = s.persona === vicPersona || (vicT !== '' && tOf(personas, s.persona) === vicT)
+    if (!sameVic || s.fact.method.toUpperCase() === 'DELETE' || !isOkWriteStep(s)) continue
+    const walk = extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders)
+    if (!walk.truncated) {
+      const sent = reqBlob(s.fact)
+      for (const [p, raw] of walk.leaves) {
+        const v = raw.trim()
+        if (!v || !targets.has(v) || baselineIdKeyKind(slotPropertyKey(p)) === null) continue
+        if (hasWholeToken(sent, v)) continue
+        if (v === fkId) return s
+        sibling ??= s
+      }
+    }
+    const sf = s.fact
+    if (
+      !restPost &&
+      restBase !== null &&
+      sf.origin === vf.origin &&
+      s.tpl.decoded.transport === 'rest'
+    ) {
+      if (sf.method.toUpperCase() === 'POST' && barePath(sf) === restBase) restPost = s
+    }
+  }
+  return sibling ?? restPost
+}
 
 /**
- * Mode 3 readback selection (structural, zero word lists). Structured JSON / Flight reads rank strictly first, preferring
- * an own post-terminal read that echoes the terminal's recorded mutation-slot value (the slot the replay overwrites
- * with the mutation canary) AND the victim FK, so an unrelated read merely naming the FK never wins. Only when no
- * structured read qualifies on a Server Action terminal: the latest same-path `text/html` page GET, flagged
- * `requiresRscUpgrade` (the replay re-reads it as `RSC: 1` Flight and fails closed otherwise). Any other unstructured
- * read is a last resort, as before.
+ * Mode 3 readback selection (structural, zero word lists): structured JSON/Flight reads first (own post-terminal echo,
+ * then victim post-terminal echo, then own/attacker/victim fallbacks); else same-path `text/html` Server Action page
+ * flagged `requiresRscUpgrade`; else unstructured fallback.
  */
 function selectSecondaryFkReadback(
   ctx: ModePlanContext,
@@ -546,7 +629,7 @@ function selectSecondaryFkReadback(
     readonly isAtt: (s: TraceStep) => boolean
     readonly isVic: (s: TraceStep) => boolean
   },
-): { readonly readback: TraceStep | null; readonly requiresRscUpgrade: boolean } {
+) {
   const { aid, isOwn, isHit, isAtt, isVic } = preds
   const mutVal = ctx.mutationSlotValue ?? ''
   const body = (s: TraceStep) => s.fact.rawResponseBody ?? ''
@@ -558,10 +641,10 @@ function selectSecondaryFkReadback(
     s => exclAid(s) && ownAfterEcho(s) && body(s).includes(victimFkId),
     s => ownAfterEcho(s) && body(s).includes(victimFkId),
     s => exclAid(s) && ownAfterEcho(s),
+    s => isVic(s) && echoesMut(s),
     s => exclAid(s) && isHit(s),
     s => exclAid(s) && isAtt(s),
     isAtt,
-    s => isVic(s) && echoesMut(s),
     isVic,
   ]
   const structured = (s: TraceStep) =>
@@ -570,76 +653,108 @@ function selectSecondaryFkReadback(
   const pickFrom = (pool: readonly TraceStep[]) =>
     tiers.reduce<TraceStep | undefined>((hit, t) => hit ?? pool.find(t), undefined)
   const structuredHit = pickFrom(okReads.filter(structured))
-  if (structuredHit) return { readback: structuredHit, requiresRscUpgrade: false }
+  if (structuredHit) return { readback: structuredHit, requiresRscUpgrade: false, structured: true }
   if (ctx.terminal.tpl.decoded.transport === 'next-action') {
     const termPath = pathOnly(ctx.terminal.fact)
     const pages = okReads.filter(s => isHtmlStep(s) && pathOnly(s.fact) === termPath)
     const page = pages.find(s => isOwn(s) && echoesMut(s)) ?? pages.find(isOwn) ?? pages.find(isVic)
-    if (page) return { readback: page, requiresRscUpgrade: true }
+    if (page) return { readback: page, requiresRscUpgrade: true, structured: false }
   }
   return {
     readback: pickFrom(okReads.filter(s => !structured(s))) ?? null,
     requiresRscUpgrade: false,
+    structured: false,
   }
+}
+
+const beatsTuple = (a: readonly number[], b: readonly number[]): boolean => {
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return a[i]! > b[i]!
+  return false
 }
 
 /** Mode 3 planner: 5-arm `secondary_fk_write` round for `tenancy_secondary_fk`. */
 export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWriteModePlan | null {
-  if (ctx.terminal.tpl.decoded.isReadOperation) return null
-  const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(ctx.terminal.tpl)
+  const term = ctx.terminal
+  if (term.tpl.decoded.isReadOperation) return null
+  const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(term.tpl)
   if (fkLeaves.length === 0 || !hasCanarySlot) return null
   const { pool, candidates, carried } = collectPool(ctx)
+  const ordered = [...pool].sort((a, b) => a.fact.seq - b.fact.seq)
   const okReads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
-  const termPath = ctx.terminal.tpl.decoded.key.pathTemplate
-  const termSeq = ctx.terminal.fact.seq
+  const attT = tOf(ctx.personas, term.persona)
+  const isAttT = (p: string) => p === term.persona || (attT !== '' && tOf(ctx.personas, p) === attT)
+  const attBodies = okReads.filter(s => isAttT(s.persona)).map(s => s.fact.rawResponseBody ?? '')
+  const sameOp = ordered.filter(
+    s => isAttT(s.persona) && s.tpl.operationKey === term.tpl.operationKey && isOkWriteStep(s),
+  )
+  const termOk = isOkWriteStep(term)
+  const termPath = term.tpl.decoded.key.pathTemplate
+  const termSeq = term.fact.seq
+  let best: { plan: SecondaryFkWriteModePlan; score: readonly number[] } | null = null
   for (const cand of candidates) {
-    // Single-object anchors (`/me`, `{id}` reads) are PLANNED like listings; the kernel still requires a collection /
-    // FK-ref anchor (`anchorIsCollection`) and fails closed on a single-object one.
+    // Single-object anchors (`/me`, `{id}` reads) are PLANNED like listings; the kernel enforces collection anchors.
     const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
     const baseIds = new Set(extractBaselineObjectIds(json))
     for (const leaf of fkLeaves) {
-      const victimFkId = String(leaf.value).trim()
-      // A nested ORM `id` tests every relation ancestor against child-listing rows (`parent.connect.id` -> `parent`).
+      const fkId = String(leaf.value).trim()
       const fields = fkRelationFields(leaf)
-      const onScanTruncated = ctx.onSecondaryFkScanTruncated
-      const childField = fields.find(f =>
-        extractChildFkRefValues(json, f, { onScanTruncated }).includes(victimFkId),
-      )
-      if (!baseIds.has(victimFkId) && !childField) continue
+      const scanOpts = { onScanTruncated: ctx.onSecondaryFkScanTruncated }
+      let fkRefs: string[] = []
+      const childField = fields.find(f => {
+        const vals = extractChildFkRefValues(json, f, scanOpts)
+        if (!vals.includes(fkId)) return false
+        fkRefs = vals
+        return true
+      })
+      if (!baseIds.has(fkId) && !childField) continue
       const fkField = childField ?? fields[0]!
-      const att = attBaseSetup(ctx, pool, cand, victimFkId, carried)
+      const anchorKind: 'own_id' | 'fk_ref' = baseIds.has(fkId) ? 'own_id' : 'fk_ref'
+      const rawIds = anchorKind === 'fk_ref' ? fkRefs : [...baseIds]
+      const candIds = [...new Set(rawIds.filter(isValidBaselineId))]
+      const arrKey = isArrayElementSlot(leaf.path) ? slotPropertyKey(leaf.path) : null
+      const sameSlot = (p: string) =>
+        p === leaf.path || (arrKey !== null && slotPropertyKey(p) === arrKey)
+      const prevVals = sameOp.flatMap(w =>
+        w.tpl.tree.leaves.filter(l => sameSlot(l.path)).map(l => String(l.value ?? '').trim()),
+      )
+      const polluted = new Set<string>([...(termOk ? [fkId] : []), ...prevVals])
+      const unpolluted = candIds.filter(
+        id => !polluted.has(id) && !attBodies.some(b => b.includes(id)),
+      ).length
+      const att = attBaseSetup(ctx, pool, cand, fkId, carried)
       const cid = cand.fact.exchangeId
       const aid = att.attackerBaseline?.fact.exchangeId
-      const isOwn = (s: TraceStep) =>
-        s.fact.exchangeId !== cid && s.persona === ctx.terminal.persona
+      const isOwn = (s: TraceStep) => s.fact.exchangeId !== cid && s.persona === term.persona
       const isHit = (s: TraceStep) =>
-        isOwn(s) && s.fact.seq > termSeq && (s.fact.rawResponseBody ?? '').includes(victimFkId)
+        isOwn(s) && s.fact.seq > termSeq && (s.fact.rawResponseBody ?? '').includes(fkId)
       const isAtt = (s: TraceStep) =>
         isHit(s) || (isOwn(s) && s.tpl.decoded.key.pathTemplate === termPath)
       const isVic = (s: TraceStep) =>
         s.fact.exchangeId !== cid && s.persona === cand.persona && s.fact.seq > termSeq
       const preds = { aid, isOwn, isHit, isAtt, isVic }
-      const { readback, requiresRscUpgrade } = selectSecondaryFkReadback(
-        ctx,
-        okReads,
-        victimFkId,
-        preds,
-      )
-      const victimFkPath = findLeafPath(cand.fact, victimFkId)
-      return {
-        victimBaseline: cand,
-        ...att,
-        victimFkId,
-        victimFkPath,
-        fkField,
-        ownFkSlotPath: leaf.path,
-        readback,
-        anchorKind: baseIds.has(victimFkId) ? 'own_id' : 'fk_ref',
-        requiresRscUpgrade,
+      const rb = selectSecondaryFkReadback(ctx, okReads, fkId, preds)
+      const create = findVictimFkCreateInSteps(ordered, ctx.personas, cand.persona, cand, fkId)
+      const rbTier = rb.structured ? 2 : rb.readback ? 1 : 0
+      const uTier = unpolluted >= 2 ? 2 : unpolluted
+      const score = [create ? 1 : 0, uTier, anchorKind === 'own_id' ? 1 : 0, candIds.length, rbTier]
+      if (best && !beatsTuple(score, best.score)) continue
+      best = {
+        score,
+        plan: {
+          victimBaseline: cand,
+          ...att,
+          victimFkId: fkId,
+          victimFkPath: findLeafPath(cand.fact, fkId),
+          fkField,
+          ownFkSlotPath: leaf.path,
+          readback: rb.readback,
+          anchorKind,
+          requiresRscUpgrade: rb.requiresRscUpgrade,
+        },
       }
     }
   }
-  return null
+  return best?.plan ?? null
 }
 
 /** Unified pure AuthZ witness mode selector across all 4 modes. */
