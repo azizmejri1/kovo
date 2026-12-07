@@ -1086,7 +1086,12 @@ test('enforces rce_proof cryptographic nonces (dynamic_math, split_echo, oob_can
     const oobConfirmed = await verifyReplaySpec({
       spec: oobSpec, broker: oobBroker, canaryBroker, backend, grant: tier3ApprovedGrant, signal: AbortSignal.timeout(20_000),
     })
-    assert.equal(oobConfirmed.verdict, 'confirmed')
+    // R3-05: a bare blind OOB callback carries no K4 boundary tier (secret readback / IMDS), so the single-hop
+    // `oob` receipt fails closed even when the probe triggers the canary.
+    assert.equal(oobConfirmed.verdict, 'dismissed')
+    assert.equal(oobConfirmed.receipt?.verification.rule, 'oob')
+    assert.equal(oobConfirmed.receipt?.verification.confirmed, false)
+    assert.match(oobConfirmed.receipt?.verification.reason ?? '', /oob_external_blind_webhook_only/)
 
     triggerProbe = false
     const oobSilent = await verifyReplaySpec({
