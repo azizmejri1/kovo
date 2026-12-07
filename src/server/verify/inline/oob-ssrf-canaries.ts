@@ -37,6 +37,34 @@ export interface OobSsrfCanaries {
 const IMDS_DOCUMENT_KEYS = ['AccessKeyId', 'SecretAccessKey', 'Token', 'Expiration'] as const
 const SSRF_CLASS_RE = /ssrf|outbound[-_\s]?fetch/i
 const SSRF_PLACEHOLDER_RE = /\{\{(?:readbackUrl|readbackJsonUrl|imdsUrl|imdsBaseUrl)\}\}/
+const IMDS_PLACEHOLDER_RE = /\{\{imds(?:Base)?Url\}\}/
+
+function injectTemplateText(inject: unknown): string {
+  return typeof inject === 'string' ? inject : (JSON.stringify(inject ?? null) ?? '')
+}
+
+/**
+ * Fail-closed boundary check: an inject template naming `{{imdsUrl}}` / `{{imdsBaseUrl}}` while the broker
+ * minted no IMDS target would otherwise ship the literal placeholder to the target.
+ */
+export function oobImdsBoundaryUnavailable(inject: unknown, canaries: OobSsrfCanaries): boolean {
+  return canaries.imds === null && IMDS_PLACEHOLDER_RE.test(injectTemplateText(inject))
+}
+
+/**
+ * Single-URL carrier: with an owned `prove.oob` handle, the handle token rides the credentials path before
+ * `/latest/` so one fetched URL attributes both the OOB callback and the IMDS read (base URL unchanged).
+ */
+function imdsCredentialsUrl(
+  imds: { readonly metadataBaseUrl: string; readonly credentialsUrl: string },
+  ownedHandle: { readonly token: string } | null,
+): string {
+  if (!ownedHandle || !imds.credentialsUrl.startsWith(imds.metadataBaseUrl)) {
+    return imds.credentialsUrl
+  }
+  const credentialsPath = imds.credentialsUrl.slice(imds.metadataBaseUrl.length)
+  return `${imds.metadataBaseUrl}/${ownedHandle.token}${credentialsPath}`
+}
 
 /** SSRF-class OOB probes (or any inject template naming an SSRF placeholder) get readback + IMDS canaries. */
 export function mintOobSsrfCanaries(
@@ -50,7 +78,7 @@ export function mintOobSsrfCanaries(
   },
 ): OobSsrfCanaries {
   const none: OobSsrfCanaries = { readback: null, imds: null }
-  const templ = typeof inject === 'string' ? inject : (JSON.stringify(inject ?? null) ?? '')
+  const templ = injectTemplateText(inject)
   if (
     !broker ||
     (!opts?.force && !SSRF_CLASS_RE.test(vulnClass) && !SSRF_PLACEHOLDER_RE.test(templ))
@@ -66,7 +94,7 @@ export function mintOobSsrfCanaries(
     ssrf.issueReadbackToken?.(runId, 'oob-ssrf-readback', undefined, {
       assignmentId: 'prove-oob-ssrf',
     })
-  const imds = ssrf.getImdsMetadataTarget?.(runId, { assignmentId: 'prove-oob-ssrf' })
+  const imds = ssrf.getImdsMetadataTarget?.(runId, { assignmentId: 'prove-oob-ssrf' }) ?? null
   return {
     readback: minted
       ? {
@@ -80,7 +108,7 @@ export function mintOobSsrfCanaries(
       ? {
           token: imds.token,
           metadataBaseUrl: imds.metadataBaseUrl,
-          credentialsUrl: imds.credentialsUrl,
+          credentialsUrl: imdsCredentialsUrl(imds, ownedHandle),
           imdsCanaryToken: imds.imdsCanaryToken,
         }
       : null,

@@ -10,6 +10,7 @@ import {
 } from './verify-prove-handlers-shared.ts'
 import {
   mintOobSsrfCanaries,
+  oobImdsBoundaryUnavailable,
   renderOobSsrfPlaceholders,
   type OobSsrfCanaries,
 } from './oob-ssrf-canaries.ts'
@@ -28,6 +29,8 @@ interface OobArms {
   controlReadback: OobArm
   injectionError: string | null
   ssrfCanaries: OobSsrfCanaries
+  /** Set when the arms were refused before any target exchange was sent. */
+  refusedBy?: 'oob_imds_boundary_unavailable'
 }
 
 /** `phase: 'finish'`: rebuild the start-phase handle and the arms the function-form `inject(handle)` already sent. */
@@ -87,6 +90,18 @@ export async function runOobObjectArms(
     args.inject,
     { handle },
   )
+  if (oobImdsBoundaryUnavailable(args.inject, ssrfCanaries)) {
+    return {
+      ...started,
+      injection: null,
+      inertTwin: null,
+      probeReadback: null,
+      controlReadback: null,
+      injectionError: null,
+      ssrfCanaries,
+      refusedBy: 'oob_imds_boundary_unavailable',
+    }
+  }
   const defaultCanaryUrl = ssrfCanaries.readback?.url ?? handle.url
   const render = (tpl: string) =>
     renderOobSsrfPlaceholders(tpl, ssrfCanaries)
@@ -106,6 +121,34 @@ export async function runOobObjectArms(
     nonce: opts.nonce,
   })
   return { ...started, ...executed, ssrfCanaries }
+}
+
+/** Fail-closed `prove.oob` result for arms refused before any target exchange (no literal placeholders sent). */
+export function oobArmsRefused(
+  arms: OobArms,
+  refusedBy: NonNullable<OobArms['refusedBy']>,
+): Record<string, unknown> {
+  const { handle, subscription } = arms
+  return {
+    ok: false,
+    confirmed: false,
+    claims: [],
+    endpoint: null,
+    token: handle.token,
+    url: handle.url,
+    dnsHost: handle.dnsHost,
+    hit: false,
+    stage: 'none',
+    promoted: false,
+    subscriptionId: subscription.subscriptionId ?? null,
+    exchanges: { mint: handle.exchangeId, injection: null, wait: null },
+    rejectedBy: refusedBy,
+    missingEvidence: ['imds_metadata_target'],
+    reason:
+      'The inject template references {{imdsUrl}}/{{imdsBaseUrl}}, but this run has no simulated IMDS target; ' +
+      'no probe was sent. Use {{readbackUrl}} or {{canaryUrl}} instead.',
+    transcriptSummary: oobProofTranscript(arms, undefined, false),
+  }
 }
 
 /** Ordered `transcriptSummary` rows of a settled `prove.oob` (mint, subscribe, control/probe arms, wait). */
