@@ -28,11 +28,26 @@ import {
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractChildFkRefValues } from '../inline/live-tenancy-secondary-fk-plan.ts'
-import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
-import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
+import { parseJsonOrFlight } from './trace-witness-modes.ts'
+import {
+  compileWith,
+  extractFreshHopCred,
+  record,
+  replayAuxCredMints,
+  send,
+  stepCreds,
+  transmit,
+  type RoundCtx,
+  type SetupRecoveryMemo,
+} from './trace-witness-round-io.ts'
+import {
+  needsRscReadbackUpgrade,
+  sendRscReadback,
+  type RscReadbackLatch,
+} from './trace-witness-rsc-readback.ts'
+import { replaySetupWithRecovery, victimSetupFailure } from './trace-witness-setup-retry.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
 import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-mint-guard.ts'
-import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
 import {
   hasFreeTextBodySlot,
   isPatchableLeaf,
@@ -204,95 +219,6 @@ export function idRebindings(
   return out
 }
 
-const compileWith = (tpl: CompiledRequestTemplate, bindings: readonly VariantBinding[]) =>
-  bindings.length > 0 ? compileVariant(tpl, bindings) : compileControlEnvelope(tpl)
-
-interface RoundCtx {
-  readonly input: ReplayTraceInput
-  readonly log: HostFactLog
-  readonly idMap: Map<string, string>
-  readonly idPaths: Map<string, string>
-  readonly ambiguous: Map<string, string[]>
-  readonly pinned: Set<string>
-  readonly caps: Map<string, string>
-  readonly sealedHopCreds: Map<string, string>
-}
-
-type WireRequest = Extract<CompileVariantResult, { ok: true }>['request']
-type TransportResponse = Awaited<ReturnType<LiveChoreographTransport>>
-type CapabilityFacts = RoundCapabilityFacts
-
-function extractFreshHopCred(
-  binding: HopCredentialBinding,
-  resHeaders: Readonly<Record<string, string>> | undefined,
-  resBody: string | null | undefined,
-): string | null {
-  if (!binding.jsonPath.startsWith(SET_COOKIE_CAP_PREFIX))
-    return jsonLeaves(resBody, resHeaders).leaves.get(binding.jsonPath)?.trim() || null
-  const name = binding.jsonPath.slice(SET_COOKIE_CAP_PREFIX.length)
-  for (const [k, raw] of Object.entries(resHeaders ?? {})) {
-    if (k.trim().toLowerCase() !== 'set-cookie') continue
-    for (const part of raw.split(/\r?\n|,(?=\s*[A-Za-z0-9_.-]+=)/)) {
-      const [ck, ...rest] = (part.split(';', 1)[0] ?? '').split('=')
-      if (ck?.trim() === name && rest.length > 0) return rest.join('=').trim() || null
-    }
-  }
-  return null
-}
-
-async function transmit(
-  ctx: RoundCtx,
-  compiled: CompileVariantResult,
-  persona: string | null,
-  hopCreds: readonly HopCredentialBinding[] = [],
-): Promise<
-  { req: WireRequest; res: TransportResponse; consumedCreds: string[] } | WitnessReplayFailure
-> {
-  if (!compiled.ok)
-    return fail('frame_compile_failed', `${compiled.reasonCode}: ${compiled.detail}`)
-  const req = compiled.request
-  const wireHeaders = { ...req.headers }
-  const loggedHeaders = { ...req.headers }
-  const consumedCreds: string[] = []
-  for (const b of hopCreds) {
-    const fresh = ctx.sealedHopCreds.get(b.handle)
-    if (!fresh) return fail('capability_unbound', `unminted ${b.handle}`, req.operationKey)
-    wireHeaders[b.rawHeaderName] = `${b.prefix}${fresh}${b.suffix}`
-    loggedHeaders[b.rawHeaderName] = b.handle
-    consumedCreds.push(b.handle)
-  }
-  try {
-    const res = await ctx.input.transport({
-      ...req,
-      headers: wireHeaders,
-      principalId: persona ?? ANON_PRINCIPAL,
-    })
-    return { req: { ...req, headers: loggedHeaders }, res, consumedCreds }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return fail('transport_error', msg, req.operationKey)
-  }
-}
-
-const record = (
-  ctx: RoundCtx,
-  sent: { req: WireRequest; res: TransportResponse; consumedCreds?: readonly string[] },
-  persona: string | null,
-  caps: CapabilityFacts = {},
-): Readonly<HostExchangeFact> =>
-  recordRoundExchange(ctx.log, ctx.input.personas, sent, persona, caps)
-
-async function send(
-  ctx: RoundCtx,
-  compiled: CompileVariantResult,
-  persona: string | null,
-  caps?: CapabilityFacts,
-  hopCreds: readonly HopCredentialBinding[] = [],
-): Promise<Readonly<HostExchangeFact> | WitnessReplayFailure> {
-  const sent = await transmit(ctx, compiled, persona, hopCreds)
-  return isFailure(sent) ? sent : record(ctx, sent, persona, caps)
-}
-
 function learnIds(
   ctx: RoundCtx,
   rec: Readonly<HostExchangeFact>,
@@ -390,23 +316,6 @@ async function replayHop(
   return record(ctx, sent, hop.persona, { emitted })
 }
 
-/** A replayed victim setup that did not land (non-bindable status or protocol error envelope) cannot anchor a round. */
-function victimSetupFailure(
-  s: TraceStep,
-  fact: Readonly<HostExchangeFact>,
-): WitnessReplayFailure | null {
-  const status = fact.status ?? 0
-  const body = fact.rawResponseBody !== null ? { body: fact.rawResponseBody } : {}
-  const res = { status, headers: fact.responseHeaders, ...body }
-  if (
-    isBindableCreateResponse(status, fact.responseHeaders) &&
-    decodeProtocolResponse(s.tpl.decoded, res).outcome === 'ok'
-  )
-    return null
-  const msg = `replayed victim setup ${s.tpl.operationKey} returned HTTP ${status}: no fresh victim entity to target`
-  return fail('victim_setup_failed', msg, s.tpl.operationKey)
-}
-
 async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: string) {
   let setupId = ''
   const hopIds: string[] = []
@@ -422,11 +331,18 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
       continue
     }
     const seeds = (plan.seedSlots.get(s) ?? []).map(slotPath => ({ slotPath, value: victimCanary }))
-    const fact = await send(
-      ctx,
-      compileWith(s.tpl, idRebindings(s.tpl, ctx.idMap, seeds)),
-      s.persona,
-    )
+    const fact =
+      s === plan.anchor
+        ? await replaySetupWithRecovery(ctx, plan, s, victimCanary, extra =>
+            idRebindings(s.tpl, ctx.idMap, extra),
+          )
+        : await send(
+            ctx,
+            compileWith(s.tpl, idRebindings(s.tpl, ctx.idMap, seeds)),
+            s.persona,
+            undefined,
+            stepCreds(plan, s, s.persona),
+          )
     if (isFailure(fact)) return fact
     if (s === plan.anchor) {
       const setupFailed = victimSetupFailure(s, fact)
@@ -494,15 +410,6 @@ function canonicalBaseline(
   return q < 0 ? c : { ...c, request: { ...c.request, path: c.request.path.slice(0, q) || '/' } }
 }
 
-function parseJson(raw: string | null | undefined): unknown {
-  if (!raw) return undefined
-  try {
-    return JSON.parse(raw)
-  } catch {
-    return undefined
-  }
-}
-
 async function runBaselinePrelude(
   ctx: RoundCtx,
   plan: TracePlan,
@@ -518,6 +425,8 @@ async function runBaselinePrelude(
     ctx,
     canonicalBaseline(compileControlEnvelope(vTpl), vTpl),
     plan.victimPersona,
+    undefined,
+    stepCreds(plan, base.victimBaseline, plan.victimPersona),
   )
   if (isFailure(vFact)) return vFact
   const recId = secFk ? secFk.victimFkId : plan.baselineRead!.baselineId
@@ -538,9 +447,15 @@ async function runBaselinePrelude(
   if (isFailure(mint)) return mint
   let freshId = mint.id
   if (secFk && usedBaselineIds.has(freshId)) {
-    const alt = extractBaselineObjectIds(parseJson(vFact.rawResponseBody)).find(
-      id => !usedBaselineIds.has(id) && isValidBaselineId(id),
-    )
+    // Entity-kind-preserving rotation: an FK-ref anchor rotates to a sibling FK value, never a child row's own id.
+    const vJson = parseJsonOrFlight(vFact.rawResponseBody, vFact.responseHeaders)
+    const alts =
+      secFk.anchorKind === 'fk_ref'
+        ? extractChildFkRefValues(vJson, secFk.fkField, {
+            onScanTruncated: witnessSecondaryFkScanSink(ctx.input),
+          })
+        : extractBaselineObjectIds(vJson)
+    const alt = alts.find(id => !usedBaselineIds.has(id) && isValidBaselineId(id))
     if (alt) freshId = alt
   }
   if (secFk) usedBaselineIds.add(freshId)
@@ -567,19 +482,26 @@ async function runBaselinePrelude(
         compileStrippedBaseline(base.victimBaseline, base.attBindings, base.stripHeaders),
         vTpl,
       )
-  const attBaseFact = await send(ctx, attFrame, plan.terminal.persona)
+  const attBaseFact = await send(
+    ctx,
+    attFrame,
+    plan.terminal.persona,
+    undefined,
+    stepCreds(plan, base.attackerBaseline, plan.terminal.persona),
+  )
   if (isFailure(attBaseFact)) return attBaseFact
   arms.attacker_baseline_read = attBaseFact.exchangeId
   const preHops = await replayPrelude(ctx, plan, '')
   if (isFailure(preHops)) return preHops
   if (secFk?.ownFkSlotPath && attBaseFact.rawResponseBody) {
-    const attJson = parseJson(attBaseFact.rawResponseBody)
-    const ownFk = [
-      ...extractBaselineObjectIds(attJson),
-      ...extractChildFkRefValues(attJson, secFk.fkField, {
-        onScanTruncated: witnessSecondaryFkScanSink(ctx.input),
-      }),
-    ].find(id => id !== freshId && isValidBaselineId(id))
+    const attJson = parseJsonOrFlight(attBaseFact.rawResponseBody, attBaseFact.responseHeaders)
+    const ownIds = extractBaselineObjectIds(attJson)
+    const ownRefs = extractChildFkRefValues(attJson, secFk.fkField, {
+      onScanTruncated: witnessSecondaryFkScanSink(ctx.input),
+    })
+    const ownFk = (
+      secFk.anchorKind === 'fk_ref' ? [...ownRefs, ...ownIds] : [...ownIds, ...ownRefs]
+    ).find(id => id !== freshId && isValidBaselineId(id))
     if (ownFk) {
       const ownFrame = compileVariant(plan.terminal.tpl, [
         { slotPath: secFk.ownFkSlotPath, value: ownFk },
@@ -597,6 +519,7 @@ async function runRound(
   plan: TracePlan,
   round: number,
   usedBaselineIds: Set<string>,
+  recovery: SetupRecoveryMemo,
 ): Promise<WitnessReplayRound | WitnessReplayFailure> {
   const ledger: HostCanaryMintRecord[] = []
   const ctx: RoundCtx = {
@@ -608,7 +531,11 @@ async function runRound(
     pinned: new Set(),
     caps: new Map(),
     sealedHopCreds: new Map(),
+    recovery,
   }
+  // Auxiliary `x-*` credential mints run before every kernel anchor of the round.
+  const auxFailed = await replayAuxCredMints(ctx, plan)
+  if (auxFailed) return auxFailed
   const mint = (purpose: string, principalId: string): string =>
     mintTenancyCanaryIntoLedger({ purpose, principalId }, input.personas, ledger)!.token
   const isBaselineMode = Boolean(plan.baselineRead || plan.secondaryFk)
@@ -662,6 +589,8 @@ async function runRound(
   // Read mode on a non-read transport (Next.js Server Action read): the kernel anchors directly on `victim_setup`,
   // and replaying a POST Server Action between `victim_setup` and `attacker_probe` trips `intervening_victim_mutation`.
   const isDelete = plan.mode === 'delete'
+  const rsc = needsRscReadbackUpgrade(plan)
+  const rscLatch: RscReadbackLatch = { probes: 0 }
   const rbac = plan.witnessMode === 'rbac_setup_free' || input.oracle === 'intra_tenant_rbac_bfla'
   const skipActionReadback =
     plan.mode === 'read' &&
@@ -684,13 +613,18 @@ async function runRound(
       return fail('readback_unavailable', msg, plan.terminal.tpl.operationKey)
     }
     const isProbe = arm === 'attacker_probe'
-    const fact = await send(
-      ctx,
-      frame,
-      persona,
-      isProbe ? { consumed } : undefined,
-      isProbe ? termCreds : [],
-    )
+    const isRb = arm === 'readback_before' || arm === 'readback_after'
+    const creds = isProbe
+      ? termCreds
+      : isRb
+        ? stepCreds(plan, plan.readback, persona)
+        : arm === null
+          ? stepCreds(plan, plan.secondaryFk?.victimBaseline, persona)
+          : []
+    const fact =
+      isRb && rsc
+        ? await sendRscReadback(ctx, rscLatch, frame, persona, creds)
+        : await send(ctx, frame, persona, isProbe ? { consumed } : undefined, creds)
     if (isFailure(fact)) return fact
     if (arm) arms[arm] = fact.exchangeId
   }
@@ -740,8 +674,9 @@ export async function replayTraceWithHostCanaries(
   )
     usedBaselineIds.add(plan.secondaryFk!.victimFkId)
   const rounds: WitnessReplayRound[] = []
+  const recovery: SetupRecoveryMemo = { seedOverrides: new Map(), uniqueSlots: new Map() }
   for (let r = 0; r < total; r += 1) {
-    const res = await runRound(input, plan, r, usedBaselineIds)
+    const res = await runRound(input, plan, r, usedBaselineIds, recovery)
     if (isFailure(res)) return res
     rounds.push(res)
   }

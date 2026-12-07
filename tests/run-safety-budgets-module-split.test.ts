@@ -18,6 +18,7 @@ import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safe
 import { resolvePolicyModelScanBudgetWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
 import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
 import * as swarmBudgets from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import * as witnessBudgets from '../src/server/core/budgets/run-safety-budgets-witness.ts'
 import * as budgets from '../src/server/run-safety-budgets.ts'
 import { withEnv } from './helpers/with-env.ts'
 
@@ -109,6 +110,8 @@ const FACADE_RUNTIME_EXPORTS = [
   'VERIFY_NON_PROGRESS_STOP_THRESHOLD',
   'WITNESS_RESPONSE_MAX_JSON_LEAVES',
   'SECONDARY_FK_SCAN_BUDGETS',
+  'RSC_FLIGHT_PROJECTION_BUDGETS',
+  'WITNESS_REPLAY_RECOVERY_BUDGETS',
   'WORKING_SET_MEMO_BUDGET',
   'classifyTargetClass',
   'classifyTargetLoadStatus',
@@ -341,4 +344,17 @@ test('auditor emission-steering seed display caps live in the swarm budgets modu
   assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, 5)
   assert.equal(budgets.AUDITOR_NUDGE_SEED_LIMIT, swarmBudgets.AUDITOR_NUDGE_SEED_LIMIT)
   assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, swarmBudgets.AUDITOR_REFUSAL_TARGET_LIMIT)
+})
+
+test('witness replay recovery + RSC Flight projection ceilings live in the witness budgets module and ride the facade', () => {
+  assert.equal(
+    budgets.WITNESS_REPLAY_RECOVERY_BUDGETS,
+    witnessBudgets.WITNESS_REPLAY_RECOVERY_BUDGETS,
+  )
+  assert.equal(budgets.RSC_FLIGHT_PROJECTION_BUDGETS, witnessBudgets.RSC_FLIGHT_PROJECTION_BUDGETS)
+  for (const table of [
+    budgets.WITNESS_REPLAY_RECOVERY_BUDGETS,
+    budgets.RSC_FLIGHT_PROJECTION_BUDGETS,
+  ])
+    for (const v of Object.values(table)) assert.ok(Number.isSafeInteger(v) && v > 0)
 })

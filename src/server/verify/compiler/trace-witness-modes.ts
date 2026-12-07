@@ -58,6 +58,10 @@ export interface SecondaryFkWriteModePlan extends AnchorPlan {
   readonly fkField: string
   readonly ownFkSlotPath: string | null
   readonly readback: TraceStep | null
+  /** `own_id`: the victim FK is a baseline row's own id; `fk_ref`: a child-listing FK-ref value (rotation keeps kind). */
+  readonly anchorKind: 'own_id' | 'fk_ref'
+  /** Readback is a same-path `text/html` page GET of a Server Action terminal: replay re-reads it as `RSC: 1` Flight. */
+  readonly requiresRscUpgrade: boolean
 }
 export interface ModePlanContext {
   readonly sourceLog: HostFactLog
@@ -75,6 +79,8 @@ export interface ModePlanContext {
   readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
   /** R3: a child-listing FK-ref walk clipped at `SECONDARY_FK_SCAN_BUDGETS.maxListingDepth`. */
   readonly onSecondaryFkScanTruncated?: ScanTruncatedSink | undefined
+  /** Recorded value of the terminal slot the replay overwrites with the mutation canary (readback echo ranking). */
+  readonly mutationSlotValue?: string | null
 }
 
 export interface TenantEntityRef {
@@ -512,17 +518,78 @@ export function secondaryFkWriteSlots(tpl: CompiledRequestTemplate): {
   return { fkLeaves, hasCanarySlot }
 }
 
+const HTML_MEDIA_RE = /^(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/i
+export const isHtmlStep = (s: TraceStep): boolean => {
+  const ct = Object.entries(s.fact.responseHeaders).find(
+    ([k]) => k.trim().toLowerCase() === 'content-type',
+  )
+  return HTML_MEDIA_RE.test((ct?.[1] ?? '').trim())
+}
+const pathOnly = (f: Readonly<HostExchangeFact>): string => f.pathAndQuery.split('?', 1)[0] ?? ''
+
+/**
+ * Mode 3 readback selection (structural, zero word lists). Structured JSON / Flight reads rank strictly first, preferring
+ * an own post-terminal read that echoes the terminal's recorded mutation-slot value (the slot the replay overwrites
+ * with the mutation canary) AND the victim FK, so an unrelated read merely naming the FK never wins. Only when no
+ * structured read qualifies on a Server Action terminal: the latest same-path `text/html` page GET, flagged
+ * `requiresRscUpgrade` (the replay re-reads it as `RSC: 1` Flight and fails closed otherwise). Any other unstructured
+ * read is a last resort, as before.
+ */
+function selectSecondaryFkReadback(
+  ctx: ModePlanContext,
+  okReads: readonly TraceStep[],
+  victimFkId: string,
+  preds: {
+    readonly aid: string | undefined
+    readonly isOwn: (s: TraceStep) => boolean
+    readonly isHit: (s: TraceStep) => boolean
+    readonly isAtt: (s: TraceStep) => boolean
+    readonly isVic: (s: TraceStep) => boolean
+  },
+): { readonly readback: TraceStep | null; readonly requiresRscUpgrade: boolean } {
+  const { aid, isOwn, isHit, isAtt, isVic } = preds
+  const mutVal = ctx.mutationSlotValue ?? ''
+  const body = (s: TraceStep) => s.fact.rawResponseBody ?? ''
+  const echoesMut = (s: TraceStep) => mutVal.length > 0 && body(s).includes(mutVal)
+  const exclAid = (s: TraceStep) => s.fact.exchangeId !== aid
+  const ownAfterEcho = (s: TraceStep) =>
+    isOwn(s) && s.fact.seq > ctx.terminal.fact.seq && echoesMut(s)
+  const tiers: readonly ((s: TraceStep) => boolean)[] = [
+    s => exclAid(s) && ownAfterEcho(s) && body(s).includes(victimFkId),
+    s => ownAfterEcho(s) && body(s).includes(victimFkId),
+    s => exclAid(s) && ownAfterEcho(s),
+    s => exclAid(s) && isHit(s),
+    s => exclAid(s) && isAtt(s),
+    isAtt,
+    s => isVic(s) && echoesMut(s),
+    isVic,
+  ]
+  const structured = (s: TraceStep) =>
+    !isHtmlStep(s) &&
+    parseJsonOrFlight(s.fact.rawResponseBody, s.fact.responseHeaders) !== undefined
+  const pickFrom = (pool: readonly TraceStep[]) =>
+    tiers.reduce<TraceStep | undefined>((hit, t) => hit ?? pool.find(t), undefined)
+  const structuredHit = pickFrom(okReads.filter(structured))
+  if (structuredHit) return { readback: structuredHit, requiresRscUpgrade: false }
+  if (ctx.terminal.tpl.decoded.transport === 'next-action') {
+    const termPath = pathOnly(ctx.terminal.fact)
+    const pages = okReads.filter(s => isHtmlStep(s) && pathOnly(s.fact) === termPath)
+    const page = pages.find(s => isOwn(s) && echoesMut(s)) ?? pages.find(isOwn) ?? pages.find(isVic)
+    if (page) return { readback: page, requiresRscUpgrade: true }
+  }
+  return {
+    readback: pickFrom(okReads.filter(s => !structured(s))) ?? null,
+    requiresRscUpgrade: false,
+  }
+}
+
 /** Mode 3 planner: 5-arm `secondary_fk_write` round for `tenancy_secondary_fk`. */
 export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWriteModePlan | null {
   if (ctx.terminal.tpl.decoded.isReadOperation) return null
   const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(ctx.terminal.tpl)
   if (fkLeaves.length === 0 || !hasCanarySlot) return null
   const { pool, candidates, carried } = collectPool(ctx)
-  // Structured (JSON / Flight) readbacks outrank an HTML page GET on the same route: only they expose the bound record.
-  const structured = (s: TraceStep) =>
-    parseJsonOrFlight(s.fact.rawResponseBody, s.fact.responseHeaders) !== undefined
   const okReads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
-  const reads = [...okReads.filter(structured), ...okReads.filter(s => !structured(s))]
   const termPath = ctx.terminal.tpl.decoded.key.pathTemplate
   const termSeq = ctx.terminal.fact.seq
   for (const cand of candidates) {
@@ -551,12 +618,13 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
         isHit(s) || (isOwn(s) && s.tpl.decoded.key.pathTemplate === termPath)
       const isVic = (s: TraceStep) =>
         s.fact.exchangeId !== cid && s.persona === cand.persona && s.fact.seq > termSeq
-      const readback =
-        reads.find(s => s.fact.exchangeId !== aid && isHit(s)) ??
-        reads.find(s => s.fact.exchangeId !== aid && isAtt(s)) ??
-        reads.find(isAtt) ??
-        reads.find(isVic) ??
-        null
+      const preds = { aid, isOwn, isHit, isAtt, isVic }
+      const { readback, requiresRscUpgrade } = selectSecondaryFkReadback(
+        ctx,
+        okReads,
+        victimFkId,
+        preds,
+      )
       const victimFkPath = findLeafPath(cand.fact, victimFkId)
       return {
         victimBaseline: cand,
@@ -566,6 +634,8 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
         fkField,
         ownFkSlotPath: leaf.path,
         readback,
+        anchorKind: baseIds.has(victimFkId) ? 'own_id' : 'fk_ref',
+        requiresRscUpgrade,
       }
     }
   }

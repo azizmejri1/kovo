@@ -127,3 +127,10 @@ export function selectMutationCanaryBinding(
     )[0]
   return best ? [{ slotPath: best.l.path, value: canary }] : []
 }
+
+/** Recorded value of the terminal slot the replay overwrites with the mutation canary (`null` when none qualifies). */
+export function mutationSlotValueOf(terminal: TraceStep): string | null {
+  const [binding] = selectMutationCanaryBinding({ terminal, seedSlots: new Map() }, [], '')
+  const leaf = binding ? terminal.tpl.tree.leaves.find(l => l.path === binding.slotPath) : undefined
+  return leaf?.value != null && String(leaf.value) !== '' ? String(leaf.value) : null
+}

@@ -423,7 +423,6 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
  * calls or refused requests count toward the stall.
  */
 export const OPTION7_BRANCH_STALL_TURNS = 3
-
 export {
   AUDITOR_NUDGE_SEED_LIMIT,
   AUDITOR_REFUSAL_TARGET_LIMIT,
@@ -535,6 +534,7 @@ export const WITNESS_RESPONSE_MAX_JSON_LEAVES = 4096
 export const SECONDARY_FK_SCAN_BUDGETS = {
   maxDepth: 6, maxArrayElements: 64, maxPairs: 512, maxListingDepth: 8, maxListingRefs: 4096,
 } as const
+export { RSC_FLIGHT_PROJECTION_BUDGETS, WITNESS_REPLAY_RECOVERY_BUDGETS } from './core/budgets/run-safety-budgets-witness.ts'
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 

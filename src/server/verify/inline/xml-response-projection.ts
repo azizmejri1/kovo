@@ -11,6 +11,7 @@
  * too-deep or too-wide document yields `undefined` (no projection; the kernel sees the raw body only). Values are never
  * invented: the projection carries exactly the document's own element/attribute text.
  */
+import { projectRscFlightProps } from './rsc-flight-projection.ts'
 
 const XML_CONTENT_TYPE_RE = /^(?:application|text)\/(?:[\w.-]+\+)?xml$/
 const MAX_XML_BYTES = 1_048_576
@@ -162,14 +163,22 @@ export function parseXmlDocument(body: string): XmlRecord | null {
 }
 
 /**
- * Structured `responseJson` field for a recorded exchange: the parsed JSON when recorded, else the faithful projection of
- * an XML-typed response body, else none (raw-body-only; `text/plain`, HTML and XHTML never gain structure).
+ * Structured `responseJson` field for a recorded exchange: RSC page Flight props (`rscProps`), else the parsed JSON when
+ * recorded, else the faithful projection of an XML-typed response body, else none (raw-body-only; `text/plain`, HTML and XHTML never gain structure).
  */
-export function structuredResponseField(ex: {
-  readonly responseJson?: unknown
-  readonly responseHeaders?: Readonly<Record<string, string>>
-  readonly responseBody?: unknown
-}): { readonly responseJson?: unknown } {
+export function structuredResponseField(
+  ex: {
+    readonly responseJson?: unknown
+    readonly responseHeaders?: Readonly<Record<string, string>>
+    readonly responseBody?: unknown
+  },
+  onRscFlightTruncated?: (counter: string) => void,
+): { readonly responseJson?: unknown } {
+  // An App Router RSC page stream (`text/x-component` React element tree) projects to flat component props; Server
+  // Action envelopes, Flight `E` error rows, redirect / http-fallback digests and clipped streams project to nothing.
+  const body = typeof ex.responseBody === 'string' ? ex.responseBody : null
+  const rsc = projectRscFlightProps(ex.responseHeaders, body, onRscFlightTruncated)
+  if (rsc) return { responseJson: { rscProps: rsc.rscProps } }
   if (ex.responseJson !== undefined) return { responseJson: ex.responseJson }
   const ctype = headerValue(ex.responseHeaders, 'content-type')
   if (

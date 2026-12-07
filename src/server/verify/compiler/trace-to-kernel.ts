@@ -168,7 +168,8 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
   no_victim_setup:
     'Cite the victim write that created the target object (or run it first via http_send); for a same-tenant role bypass on a create/config action, cite the privileged persona running the same request and use oracle intra_tenant_rbac_bfla.',
   victim_setup_failed:
-    'The replayed victim create was refused or errored: re-run the victim setup so it succeeds, then cite it.',
+    'The replayed victim create was refused or errored even after bounded duplicate/validation recovery (salted unique ' +
+    'siblings, enum-seed rollback, re-minted x-* credentials): cite a victim create that succeeds when re-sent.',
   victim_seed_slot_missing:
     'Have the victim create the object with a free-text field (name, label, description) so the host can seed a canary into it.',
   reproducer_step_ref_unresolved:
@@ -389,6 +390,8 @@ function judgeLiveRound(
     ...(ownerArmOf(replay, round) ? { ownerExchangeId: ownerArmOf(replay, round) } : {}),
     ...(premises.length > 0 ? { hostRolePremises: premises } : {}),
     onSecondaryFkScanTruncated: counter =>
+      input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle }),
+    onRscFlightTruncated: counter =>
       input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle }),
   })
 }
