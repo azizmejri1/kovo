@@ -4,6 +4,7 @@
  * Label scans and orphan recovery live in the `ContainerSupervisor` facade class.
  */
 import { LAB_LABELS, LAB_PATHS, safeRemoveLabTempDir, spawnDockerSync } from '../../lab-proxy.ts'
+import { releaseLabNetworkSubnet } from '../lab/lab-proxy-container-args.ts'
 import type {
   LabContainerStore,
   LabRecoveryResult,
@@ -108,6 +109,8 @@ export abstract class ContainerSupervisorReaper extends ContainerSupervisorRegis
       await this.docker(['network', 'rm', params.networkName], AbortSignal.timeout(5_000)).catch(
         () => undefined,
       )
+      // Removing a run's bridge network also returns its `/28` subnet slot to the allocator pool.
+      releaseLabNetworkSubnet(params.networkName)
     }
   }
 

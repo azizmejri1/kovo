@@ -148,12 +148,6 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
     this.foreignOwnerTtlMs = Math.max(0, options.foreignOwnerTtlMs ?? DEFAULT_LAB_FOREIGN_OWNER_TTL_MS)
   }
 
-  /** Removing a run's bridge network also returns its `/28` subnet slot to the allocator pool. */
-  override async cleanupDockerArtifacts(params: Parameters<ContainerSupervisorReaper['cleanupDockerArtifacts']>[0]): Promise<void> {
-    await super.cleanupDockerArtifacts(params)
-    if (params.networkName) releaseLabNetworkSubnet(params.networkName)
-  }
-
   async listByLabel(kind: 'container' | 'network' | 'volume', runId: string): Promise<string[]> {
     const args = kind === 'container'
       ? ['ps', '-aq', '--filter', `label=${LAB_LABELS.run}=${runId}`]
