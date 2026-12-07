@@ -17,6 +17,11 @@ import {
 } from '../engine/index.ts'
 import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
 import { attachAsyncPreSwarm } from '../engine/async-pre-swarm-handoff.ts'
+import {
+  armedRunCodeAuditorBackend,
+  disarmRunCodeAuditorBackend,
+  splitCodeAuditorProfiles,
+} from '../engine/code-auditor-backend.ts'
 import { armedRunSeedSurface } from '../engine/seed-surface.ts'
 import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
@@ -115,6 +120,21 @@ export function sessionAssetSurface(
   }
 }
 
+/**
+ * The session the live seam builds from: identity unless the run armed a Dual-Role `profile` auditor backend, whose
+ * profile becomes the run's only reasoning profile (`splitCodeAuditorProfiles`; hunters stay on the tactical pool).
+ * Prototype delegation keeps every live session getter / method (`closed`, `close`) bound to the real session.
+ */
+function codeAuditorSeamSession(session: RunSession): RunSession {
+  const config = armedRunCodeAuditorBackend(session.run.id)
+  if (config.kind !== 'profile') return session
+  const profiles = splitCodeAuditorProfiles(session.graph.profiles, config)
+  const graph = Object.create(session.graph, {
+    profiles: { value: profiles },
+  }) as RunSession['graph']
+  return Object.create(session, { graph: { value: graph } }) as RunSession
+}
+
 /** Live Option 7 engine turns; a seam that does not start is a hard failure, never a silent fallback. */
 export function createLlmTurnSource(
   concurrency?: ScaleRunWorkerConcurrencyInput,
@@ -128,57 +148,74 @@ export function createLlmTurnSource(
     },
     prepare(graph, run) {
       assertV9ModelConfigured(graph.storage, run, graph.profiles)
+      // A Dual-Role `profile` auditor backend must resolve to an enabled profile before the run starts (fail fast).
+      splitCodeAuditorProfiles(graph.profiles, armedRunCodeAuditorBackend(run.id))
       return concurrency ? scaleRunWorkerConcurrency(graph.storage, run, concurrency) : run
     },
     async drive(session) {
-      recordSessionProtocolSurface(session)
-      // C27 W1: the shared `$0` Autorize + matrix-sweep stage streams CONCURRENTLY with the T=0 swarm launch (units ride
-      // the run's swarm unit stream; confirmed outcomes + the settled handoff ride the channel the engine settles before
-      // the session closes). A `--seed-surface-only` ablation scopes the run to its seeded lead, so it skips the floor.
-      // Its exchanges close coverage with the swarm's.
-      const executed: RecordedRequestExchange[] = []
-      const asset = resolveV9AssetConcurrency(
-        session.run,
-        sessionAssetSurface(session),
-        concurrency?.explicitOverride,
-        concurrency?.env,
-      )
-      sessionEventSink(session)(
-        'swarm.scaled_concurrency_slots',
-        `Swarm asset pool width ${asset.concurrency} (${asset.source}).`,
-        {
-          slots: asset.concurrency,
-          source: asset.source,
-          surfaceSlots: asset.surface.slots,
-          surfaceScaled: asset.surface.scaled,
-          effectiveOps: asset.surface.effectiveOps,
-          cap: asset.surface.cap,
-          clampedBy: asset.surface.clampedBy,
-        },
-      )
-      const seam = buildV9LiveSeam(session, { executed, assetConcurrency: asset.concurrency })
-      const factLog = seam.swarmRuntime?.factLog
-      const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
-      if (withFloor && !factLog)
-        throw new Error(
-          'Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.',
-        )
-      const preSwarm = withFloor && factLog ? startAsyncPreSwarmStream(session, executed) : null
-      if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm)
-      const started = maybeRunV9Option7Engine(
-        { ...seam, assetConcurrency: asset.concurrency },
-        session.run,
-      )
-      if (started === null) {
-        // Never orphan the concurrent stage's requests past the failing drive: let it settle first.
-        await preSwarm?.settled()
-        throw new Error(
-          'Option 7 v9 engine did not start for a live run (no v9 turn driver/transport/verifier).',
-        )
+      try {
+        await driveLiveEngine(session, concurrency)
+      } finally {
+        // Run-scoped disposal of the run's armed auditor backend once its engine settled.
+        disarmRunCodeAuditorBackend(session.run.id)
       }
-      await started
     },
   }
+}
+
+async function driveLiveEngine(
+  session: RunSession,
+  concurrency: ScaleRunWorkerConcurrencyInput | undefined,
+): Promise<void> {
+  recordSessionProtocolSurface(session)
+  // C27 W1: the shared `$0` Autorize + matrix-sweep stage streams CONCURRENTLY with the T=0 swarm launch (units ride
+  // the run's swarm unit stream; confirmed outcomes + the settled handoff ride the channel the engine settles before
+  // the session closes). A `--seed-surface-only` ablation scopes the run to its seeded lead, so it skips the floor.
+  // Its exchanges close coverage with the swarm's.
+  const executed: RecordedRequestExchange[] = []
+  const asset = resolveV9AssetConcurrency(
+    session.run,
+    sessionAssetSurface(session),
+    concurrency?.explicitOverride,
+    concurrency?.env,
+  )
+  sessionEventSink(session)(
+    'swarm.scaled_concurrency_slots',
+    `Swarm asset pool width ${asset.concurrency} (${asset.source}).`,
+    {
+      slots: asset.concurrency,
+      source: asset.source,
+      surfaceSlots: asset.surface.slots,
+      surfaceScaled: asset.surface.scaled,
+      effectiveOps: asset.surface.effectiveOps,
+      cap: asset.surface.cap,
+      clampedBy: asset.surface.clampedBy,
+    },
+  )
+  const seam = buildV9LiveSeam(codeAuditorSeamSession(session), {
+    executed,
+    assetConcurrency: asset.concurrency,
+  })
+  const factLog = seam.swarmRuntime?.factLog
+  const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
+  if (withFloor && !factLog)
+    throw new Error(
+      'Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.',
+    )
+  const preSwarm = withFloor && factLog ? startAsyncPreSwarmStream(session, executed) : null
+  if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm)
+  const started = maybeRunV9Option7Engine(
+    { ...seam, assetConcurrency: asset.concurrency },
+    session.run,
+  )
+  if (started === null) {
+    // Never orphan the concurrent stage's requests past the failing drive: let it settle first.
+    await preSwarm?.settled()
+    throw new Error(
+      'Option 7 v9 engine did not start for a live run (no v9 turn driver/transport/verifier).',
+    )
+  }
+  await started
 }
 
 /** `$0`-LLM turns for `--no-llm`: the Recall v10 matrix sweep is the sole null-source driver (zero LLM profiles). */

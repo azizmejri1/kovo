@@ -251,6 +251,16 @@ describe('EgressGateway: SSRF address classification & pinned-DNS enforcement', 
     )
   })
 
+  test('egressRawHttp1 socketPath (host-local IPC) fails closed on https: or a relative socket path', async () => {
+    const lo = { address: '127.0.0.1', family: 4 }
+    for (const [url, socketPath] of [['https://localhost/v1', '/tmp/x.sock'], ['http://localhost/v1', 'rel.sock']]) {
+      await assert.rejects(
+        EgressGateway.egressRawHttp1(new URL(url), lo, { socketPath }),
+        (err: unknown) => err instanceof EgressDeniedError && err.code === 'scheme_blocked',
+      )
+    }
+  })
+
   test('egressFetch resolves DNS once, pins IP, and preserves Host header (immune to DNS rebinding)', async t => {
     const seenHosts: string[] = []
     const srv = await startLocalHttpServer(t, (req, res) => {

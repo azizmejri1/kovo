@@ -163,6 +163,8 @@ export interface EgressRawHttp1Options<TTls = unknown> {
   killSwitch?: GlobalKillSwitch
   /** Optional hook to extract TLS metadata from the underlying `TLSSocket` before the stream ends. */
   extractTls?: (socket: TLSSocket, hostname: string) => TTls
+  /** Host-local IPC: dial this absolute Unix socket instead of the pinned IP (plain `http:` only). */
+  socketPath?: string
 }
 
 export interface LoopbackProxyPolicy extends Omit<EgressPolicy, 'allowLocalLab' | 'allowOrigin' | 'allowedOrigins'> {
