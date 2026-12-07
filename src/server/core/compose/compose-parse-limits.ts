@@ -11,3 +11,6 @@ export const MAX_FLOW_ITEMS = 256
 export const MAX_SCALAR_LENGTH = 8_192
 // kovo-cap: physical:COMPOSE_PARSE_DOS_GUARD — max nodes materialized by alias/merge expansion (billion-laughs bound).
 export const MAX_EXPANDED_NODES = 10_000
+// kovo-cap: physical:COMPOSE_PARSE_DOS_GUARD — max services per Compose document and lab containers per run (host
+// RAM/PID bound: 12 x the 512m default lab memory limit). Sized for realistic upstream stacks (app + workers + stores).
+export const MAX_SERVICE_COUNT = 12

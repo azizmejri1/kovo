@@ -51,7 +51,6 @@
     "src/server/boundary/transport/canary-broker.ts::trackedSecondOrderSurfaceCount",
     "src/server/capability-ledger.ts::isDerivedCapabilityHandle",
     "src/server/capability-ledger.ts::parseHopCheckpointBriefJson",
-    "src/server/compose-parse.ts::COMPOSE_PARSER_LIMITS",
     "src/server/compose-parse.ts::isValidOciImageReference",
     "src/server/compose-parse.ts::parseCompose",
     "src/server/core/dedup/composite-chain-dedup.ts::chainFindingCallerDenials",
