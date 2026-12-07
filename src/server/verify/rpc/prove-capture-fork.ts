@@ -34,6 +34,27 @@ const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 /** The captured template id a spec names (`captureId`, legacy alias `templateId`), else `''`. */
 const captureIdOf = (spec: unknown): string =>
   text(asRecord(spec)?.captureId) || text(asRecord(spec)?.templateId)
+/** Slot-naming keys of a top-level `{ captureId, slot }` seed (same aliases `lookupCapturedExchange` reads). */
+const SLOT_SEED_KEYS = ['slot', 'slotPath', 'slot_path', 'param'] as const
+
+/**
+ * `ctx.prove.*` ops whose executors own a top-level `{ captureId, slot }` seed end to end
+ * (`expandCapturedDifferential` / `expandCapturedInjection` resolve `host.capturedTemplate` OR same-script
+ * `host.transcript` ids, keep the 2xx gate and stamp the captured-slot host pair). Their root seed is never forked.
+ */
+const CAPTURED_SLOT_SEED_OPS: ReadonlySet<string> = new Set([
+  'prove.differential',
+  'prove.injection',
+])
+
+/** True when `op` owns its top-level `{ captureId, slot | param }` seed (root spec must reach the executor intact). */
+export function ownsCapturedSlotSeed(op: string, args: Record<string, unknown>): boolean {
+  return (
+    CAPTURED_SLOT_SEED_OPS.has(op) &&
+    Boolean(captureIdOf(args)) &&
+    SLOT_SEED_KEYS.some(k => Boolean(text(args[k])))
+  )
+}
 
 /**
  * Resolve ONE `{ captureId, patch?, pathPatch?, queryPatch?, swapEntityId?, unset?, method?, path?, headers?, body? }`
@@ -87,12 +108,14 @@ export function resolveProveArmRequest(
  * Resolve every `{ captureId }` request spec in a `ctx.prove.*` argument tree (top-level args, nested arms such as
  * `control` / `probe` / `mutation` / `readRoute` / `requests[i]`, and `{ target: { captureId }, options }` arms, whose
  * forked request is hoisted beside the arm's own keys). Payload keys are never searched; walk depth is bounded by
- * `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. `onResolved` fires once per forked spec.
+ * `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. `onResolved` fires once per forked spec. `keepRootSeed` leaves the root spec's
+ * own `{ captureId }` for its executor (see `ownsCapturedSlotSeed`) while nested arm specs still fork.
  */
 export function resolveProveCaptures(
   args: Record<string, unknown>,
   lookup: (captureId: string) => ProveCaptureTemplate | undefined,
   onResolved: () => void = () => {},
+  keepRootSeed = false,
 ): Record<string, unknown> {
   const fork = (spec: Record<string, unknown>) => {
     onResolved()
@@ -102,7 +125,7 @@ export function resolveProveCaptures(
     if (depth > VERIFY_PAYLOAD_MAX_LEAF_DEPTH || !node || typeof node !== 'object') return node
     if (Array.isArray(node)) return node.map(n => visit(n, depth + 1))
     const rec = node as Record<string, unknown>
-    if (captureIdOf(rec)) return fork(rec)
+    if (captureIdOf(rec) && !(keepRootSeed && depth === 0)) return fork(rec)
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(rec))
       out[k] = OPAQUE_SPEC_KEYS.has(k) ? v : visit(v, depth + 1)

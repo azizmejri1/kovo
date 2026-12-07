@@ -49,7 +49,11 @@ import {
 } from '../confirmed-finding-copy.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify-finding-identity.ts'
-import { resolveProveCaptures, type ProveCaptureTemplate } from './prove-capture-fork.ts'
+import {
+  ownsCapturedSlotSeed,
+  resolveProveCaptures,
+  type ProveCaptureTemplate,
+} from './prove-capture-fork.ts'
 import {
   beginCanaryRound,
   canarySecretForRef,
@@ -702,7 +706,7 @@ function legacyArgs(
 /**
  * Dispatch one `ctx.prove.*` op (fail-closed). Every arm spec carrying `{ captureId }` is forked ONCE here through
  * `resolveProveCaptures` (universal `forkCapturedRequest`) before any executor runs, so all 10 methods share one
- * captured-request resolution path.
+ * captured-request resolution path; a top-level `{ captureId, slot }` seed stays with its executor.
  */
 export async function handleUniversalProve(
   host: UniversalProveHost,
@@ -715,6 +719,7 @@ export async function handleUniversalProve(
     rawArgs,
     id => host.capturedTemplate?.(id),
     () => host.bump('rpc.universal_prove.capture_forked'),
+    ownsCapturedSlotSeed(op, rawArgs),
   )
   const legacy = host.legacyHost
   if (op === 'prove.isolation' || op === 'prove.accessBoundary') {
