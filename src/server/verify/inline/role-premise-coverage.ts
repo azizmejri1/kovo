@@ -171,18 +171,23 @@ export function buildPolicyOperationIndex(
   const premised = new Set(model.rolePremises.map(p => p.operationHint.trim()).filter(Boolean)),
     guarded = new Set(premised),
     unguarded = new Set<string>(),
-    weak = new Set<string>()
+    weak = new Set<string>(),
+    stronger = new Set<string>()
   for (const lead of model.guardLevelLeads) {
     const key = lead.routeHint?.trim()
     if (!key) continue
-    ;(UNRESTRICTED_TIERS.has(lead.guardStrengthTier) ? unguarded : guarded).add(key)
-    if (lead.guardStrengthTier === WEAK_PERM_TIER && !premised.has(key)) weak.add(key)
+    const unrestricted = UNRESTRICTED_TIERS.has(lead.guardStrengthTier)
+    ;(unrestricted ? unguarded : guarded).add(key)
+    if (lead.guardStrengthTier === WEAK_PERM_TIER) weak.add(key)
+    else if (!unrestricted) stronger.add(key)
   }
+  // Weak-only = guarded STRICTLY by weak permission guards: no role premise and no stronger restricting lead on the key.
+  const weakOnly = [...weak].filter(k => !premised.has(k) && !stronger.has(k))
   for (const op of model.unguardedOperations ?? []) if (op.trim()) unguarded.add(op.trim())
   return {
     guarded: [...guarded],
     unguarded: [...unguarded].filter(k => !guarded.has(k)),
-    ...(weak.size > 0 ? { weakPermOnly: [...weak] } : {}),
+    ...(weakOnly.length > 0 ? { weakPermOnly: weakOnly } : {}),
   }
 }
 

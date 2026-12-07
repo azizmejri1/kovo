@@ -315,3 +315,47 @@ export class ItemsController {
     'role_premise',
   )
 })
+
+test('pivot key: a multi-cite memo keys on the judged probe, never the trailing readback; ambiguous multi-cites reach the kernel', () => {
+  const probe = rest('hx_p', 'POST', '/api/projects/4021/archive')
+  const readback = rest('hx_rb', 'GET', '/api/items')
+  const premised = rest('hx_d', 'DELETE', '/api/projects/4021')
+  const { pivot } = harness([probe, readback, premised])
+  const weak = { reason: MISSING, premiseBasis: 'weak_perm_only' as const }
+  assert.ok(pivot.observe({ oracle: RBAC }, ['hx_p', 'hx_rb'], weak, 'hx_p'))
+  // The readback was never memoized: a role-premised attempt sharing it reaches the kernel.
+  assert.equal(pivot.preGate({ oracle: RBAC }, ['hx_d', 'hx_rb']), null)
+  assert.equal(pivot.preGate({ oracle: RBAC, terminalExchangeId: 'hx_rb' }, []), null)
+  // Ambiguous multi-cite on the memoized op without a terminal: fail open (the kernel judges it).
+  assert.equal(pivot.preGate({ oracle: RBAC }, ['hx_p', 'hx_rb']), null)
+  // No judged probe + ambiguous multi-cite: nothing is memoized.
+  const bare = harness([probe, readback])
+  assert.equal(bare.pivot.observe({ oracle: RBAC }, ['hx_p', 'hx_rb'], weak), null)
+  assert.equal(bare.pivot.preGate({ oracle: RBAC, terminalExchangeId: 'hx_rb' }, []), null)
+})
+
+test('pivot key: an explicit terminal or a single cite still refuses the repeat on the memoized weak-perm op', () => {
+  const probe = rest('hx_p', 'POST', '/api/projects/4021/archive')
+  const readback = rest('hx_rb', 'GET', '/api/items')
+  const { pivot } = harness([probe, readback])
+  const weak = { reason: MISSING, premiseBasis: 'weak_perm_only' as const }
+  assert.ok(pivot.observe({ oracle: RBAC }, ['hx_p', 'hx_rb'], weak, 'hx_p'))
+  const viaTerminal = pivot.preGate({ oracle: RBAC, terminalExchangeId: 'hx_p' }, ['hx_p', 'hx_rb'])
+  assert.equal(viaTerminal?.failureCode, 'rbac_weak_perm_only_repeat')
+  assert.equal(pivot.preGate({ oracle: RBAC }, ['hx_p'])?.failureCode, 'rbac_weak_perm_only_repeat')
+})
+
+test('policy index: a key carrying both a weak-perm lead and a stronger restricting lead is never weak-only', () => {
+  const index = buildPolicyOperationIndex({
+    rolePremises: [],
+    guardLevelLeads: [
+      { routeHint: 'POST /api/projects/:id/archive', guardStrengthTier: 'weak_perm' },
+      { routeHint: 'POST /api/projects/:id/archive', guardStrengthTier: 'role_perm' },
+      { routeHint: 'POST /api/projects/:id/pin', guardStrengthTier: 'weak_perm' },
+      { routeHint: 'POST /api/projects/:id/pin', guardStrengthTier: 'authn_only' },
+    ],
+  })
+  assert.deepEqual(index.weakPermOnly, ['POST /api/projects/:id/pin'])
+  const both = rest('hx_b', 'POST', '/api/projects/4021/archive')
+  assert.equal(classifyExchangePremiseBasis(both, index), 'role_premise')
+})
