@@ -90,7 +90,9 @@ export function createWeakPermPivot(deps: WeakPermPivotDeps): WeakPermPivot {
   // BH21-04: the target is unambiguous only when explicitly named or singly cited; a multi-cite without a terminal never
   // guesses its trailing id (often a readback), so preGate fails open to the kernel and observe needs the judged probe.
   const terminalOf = (args: WeakPermPivotArgs, citedIds: readonly string[]) =>
-    operationOf(args.terminalExchangeId?.trim() || (citedIds.length === 1 ? citedIds[0] : undefined))
+    operationOf(
+      args.terminalExchangeId?.trim() || (citedIds.length === 1 ? citedIds[0] : undefined),
+    )
   const isRbac = (args: WeakPermPivotArgs): boolean => args.oracle?.trim() === RBAC_ORACLE
   return {
     preGate(args, citedIds) {
