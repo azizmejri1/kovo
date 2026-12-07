@@ -143,28 +143,30 @@ export const isFkLikeField = (name: string): boolean => {
   const n = name.toLowerCase()
   return (n.endsWith('id') || n.endsWith('_id') || n.endsWith('ids')) && n !== 'id' && n !== 'uuid' && n !== 'guid'
 }
-
 /** Trailing name tokens that make a predicate key a row identifier (`universalIdentifier`, `public_uuid`, `pageSlug`). */
 const ROW_IDENTIFIER_TOKENS: ReadonlySet<string> = new Set(['id', 'ids', 'uuid', 'guid', 'slug', 'identifier'])
 /** Row-identifier predicate key: an FK-like `*Id`, or any key whose last camelCase / snake_case token names an identifier. */
 export function isRowIdentifierKey(name: string): boolean {
   return isFkLikeField(name) || ROW_IDENTIFIER_TOKENS.has(walkTokensOf(name).at(-1) ?? '')
 }
-/** Globally unique (tenant-less) lookup keys: a mutating lookup by one needs a dominating tenant predicate. */
-const GLOBAL_IDENTIFIER_TOKENS: ReadonlySet<string> = new Set(['email', 'username', 'handle', 'phone', 'login', 'externalid'])
-export const isGlobalIdentifierKey = (name: string, uniques: ReadonlySet<string> = new Set()): boolean =>
-  GLOBAL_IDENTIFIER_TOKENS.has(name.toLowerCase().replace(/[_-]/g, '')) || uniques.has(name.toLowerCase())
-const UNIQUE_FIELD_RES: readonly RegExp[] = [/^[ \t]*(\w+)[ \t]+\w+[?[\]]*[ \t][^\n]*@unique\b/gm, // Prisma `@unique`
-  /^[ \t]*(\w+)[ \t]*=[^\n]*\bunique[ \t]*=[ \t]*True\b/gm, /@Column\(\s*\{[^}]*\bunique\s*:\s*true[^}]*\}\s*\)\s*(?:readonly\s+)?(\w+)/g]
-/** Field names a schema declares unique: Prisma `@unique`, SQLAlchemy / Django `unique=True`, TypeORM `{ unique: true }`. */
+/** Schema-declared unique natural key ({@link schemaUniqueFields}): a mutating lookup by one needs a tenant predicate. */
+export const isSchemaUniqueKey = (name: string, uniques: ReadonlySet<string>): boolean => uniques.has(name.toLowerCase())
+const UNIQUE_FIELD_RES: readonly RegExp[] = [/^[ \t]*(\w+)[ \t]+\w+[?[\]]*[ \t][^\n]*@unique\b/gm,
+  /@@unique\(\s*(?:fields:\s*)?\[\s*(\w+)\s*\]/g, /^[ \t]*(\w+)[ \t]*=[^\n]*\bunique[ \t]*=[ \t]*True\b/gm,
+  /^[ \t]*(\w+)\s*:\s*\w+\([^)\n]*\)(?:\.\w+\([^)\n]*\))*\.unique\(\)/gm,
+  /@(?:Column|Index)\(\s*\{[^}]*\bunique\s*:\s*true[^}]*\}\s*\)\s*(?:@\w+\([^)]*\)\s*)*(?:readonly\s+)?(\w+)/g]
+const SQL_UNIQUE_RES: readonly RegExp[] = [/^[ \t]*"?(\w+)"?[ \t]+\w+(?:\([^)\n]*\))?[^,\n(]*\bUNIQUE\b(?![ \t]*\()/gim,
+  /\bUNIQUE\s*(?:INDEX\s+\S+\s+ON\s+\S+\s*)?\(\s*"?(\w+)"?\s*\)/gi]
+/** Fields a schema declares unique: Prisma `@unique` / single-field `@@unique`, SQLAlchemy / Django `unique=True`, TypeORM
+ * `@Column` / `@Index({ unique: true })`, Drizzle `.unique()`, SQL `UNIQUE` columns / single-column constraints. */
 export function schemaUniqueFields(files: Iterable<readonly [string, string]>): ReadonlySet<string> {
   const out = new Set<string>()
-  for (const [, text] of files) {
-    if (text.includes('unique')) for (const re of UNIQUE_FIELD_RES) for (const m of text.matchAll(re)) out.add(m[1]!.toLowerCase())
+  for (const [rel, text] of files) {
+    const res = !/unique/i.test(text) ? [] : rel.endsWith('.sql') ? SQL_UNIQUE_RES : UNIQUE_FIELD_RES
+    for (const re of res) for (const m of text.matchAll(re)) out.add(m[1]!.toLowerCase())
   }
   return out
 }
-
 /** Strict tenant stems over predicate NAMES (keys / kwargs / columns), splitting `__` lookups and compound `_` keys. */
 export function tenantStemsOfNames(names: readonly string[]): string[] {
   const out = new Set<string>()
@@ -174,11 +176,9 @@ export function tenantStemsOfNames(names: readonly string[]): string[] {
   }
   return [...out]
 }
-
 /** A filter that pins one row: `id` / `pk` / `uuid` / `slug` or a non-tenant FK-like key. */
 export const hasIdPredicate = (names: readonly string[]): boolean =>
   names.some(n => { const l = n.toLowerCase(); return l === 'id' || l === 'uuid' || l === 'slug' || l === 'pk' || (isFkLikeField(n) && !tenantStemOf(n)) })
-
 /** Concrete tenant field names of a model (`environmentId`, `organization_id`), falling back to bare stems. */
 export function tenantFieldNames(info: TenantModelInfo): string[] {
   const named = info.fkFields.filter(f => tenantStemOf(f) !== undefined)

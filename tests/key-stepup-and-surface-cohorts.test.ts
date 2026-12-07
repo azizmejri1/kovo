@@ -1,8 +1,10 @@
 /**
- * Global unique-key ORM scope, all-path step-up dominance, cross-file Surface Cohorts and role-lattice amplification.
+ * Schema-declared unique-key ORM scope, guard-body lineage dominance, structural (crypto-library) step-up dominance,
+ * unique-key identity merges, cross-file Surface Cohorts and role-set lattice amplification - all structural (schema /
+ * AST provenance / package imports / set inclusion), zero English field-name, verb or role-tier vocabulary.
  *
- * Every positive fixture is paired with a clean twin (tenant-scoped / principal-bound / dominated by a step-up / admin
- * guarded / sibling-equal guard) that must yield zero hypotheses or advisory leads of that kind (0 FP direction).
+ * Every positive fixture is paired with a clean twin (tenant-scoped / principal-bound / lineage-gated / dominated by a
+ * crypto verification / sibling-equal guard) that must yield zero hypotheses or advisory leads of that kind (0 FP).
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -18,7 +20,7 @@ import {
   type CompiledSinkHypothesis,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import {
-  isGlobalIdentifierKey,
+  isSchemaUniqueKey,
   schemaUniqueFields,
 } from '../src/server/discovery/audit/data-access-obligations.ts'
 import {
@@ -26,8 +28,6 @@ import {
   surfaceCohortKey,
 } from '../src/server/discovery/audit/policy-surface-cohorts.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
-import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
-import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 
 type Files = Readonly<Record<string, string>>
 const roots: string[] = []
@@ -70,9 +70,12 @@ const BASE: Files = {
     'export const authActionClient: any = {}\nexport const prisma: any = {}\n',
 }
 
-// ---- global unique-key ORM scope ------------------------------------------------------------------------------------
+// ---- schema-declared unique-key ORM scope + guard-body lineage --------------------------------------------------------
 
-const emailPatch = (where: string): Files => ({
+const userSchema = (emailUnique: boolean): string =>
+  `model User {\n  id    String @id\n  email String${emailUnique ? ' @unique' : ''}\n  teamId String\n}\n`
+const emailPatch = (where: string, emailUnique = true): Files => ({
+  'prisma/schema.prisma': userSchema(emailUnique),
   'src/server.ts': `import express from 'express'
 import { prisma } from './lib/safe-action'
 declare const requireAuth: any
@@ -113,8 +116,29 @@ export const getDoc = authActionClient
 `,
 })
 
-describe('global unique-key ORM scope', () => {
-  it('flags a mutating PATCH located by a global email without a tenant predicate', () => {
+const trpcGuarded = (gateArg: string): Files => ({
+  'src/server/routers/doc.ts': `import { z } from 'zod'
+import { router, protectedProcedure } from '../trpc'
+import { prisma } from '../../lib/safe-action'
+declare function assertDocAccess(userId: string, docId: string): Promise<void>
+export const isDocOwner = async ({ ctx, input, next }: any) => {
+  await assertDocAccess(ctx.user.id, ${gateArg})
+  return next()
+}
+export const docRouter = router({
+  rename: protectedProcedure
+    .use(isDocOwner)
+    .input(z.object({ docId: z.string(), title: z.string() }))
+    .mutation(async ({ ctx, input }) =>
+      prisma.doc.update({ where: { id: input.docId }, data: { title: input.title } })),
+})
+`,
+  'src/server/trpc.ts':
+    'export const router: any = (x: any) => x\nexport const protectedProcedure: any = {}\n',
+})
+
+describe('schema-declared unique-key ORM scope (no field-name vocabulary)', () => {
+  it('flags a mutating PATCH located by a schema-@unique email without a tenant predicate', () => {
     const hs = ofKind(compile(emailPatch('{ email }')), 'unscoped_orm_access', '/users/by-email')
     assert.equal(hs.length, 1)
     assert.deepEqual(hs[0]!.unboundParams, ['email'])
@@ -125,7 +149,12 @@ describe('global unique-key ORM scope', () => {
     assert.deepEqual(ofKind(hs, 'unscoped_orm_access', '/users/by-email'), [])
   })
 
-  it('treats a schema `@unique` field as a global lookup key only when the schema declares it', () => {
+  it('clean twin: an `email` column the schema never declares unique is no natural key', () => {
+    const hs = compile(emailPatch('{ email }', false))
+    assert.deepEqual(ofKind(hs, 'unscoped_orm_access', '/users/by-email'), [])
+  })
+
+  it('treats a schema `@unique` field as a natural lookup key only when the schema declares it', () => {
     assert.equal(
       ofKind(compile(uniqueKeyUpdate(true)), 'unscoped_orm_access', '/customers').length,
       1,
@@ -136,21 +165,46 @@ describe('global unique-key ORM scope', () => {
     )
   })
 
-  it('parses unique fields across Prisma, SQLAlchemy / Django and TypeORM schemas', () => {
+  it('parses unique fields across Prisma, SQLAlchemy / Django, TypeORM, Drizzle and SQL schemas', () => {
     const uniques = schemaUniqueFields([
-      ['schema.prisma', 'model U {\n  slugName String @unique\n  bio String\n}'],
+      [
+        'schema.prisma',
+        'model U {\n  slugName String @unique\n  bio String\n  @@unique([refCode])\n}',
+      ],
       [
         'models.py',
         'class U(Base):\n    nickname = Column(String, unique=True)\n    bio = Column(String)',
       ],
       ['u.entity.ts', '@Entity()\nclass U {\n  @Column({ unique: true })\n  apiHandle: string\n}'],
+      [
+        'i.entity.ts',
+        'class I {\n  @Index({ unique: true })\n  @Column()\n  inviteCode: string\n}',
+      ],
+      [
+        'schema.ts',
+        "export const t = pgTable('t', {\n  extRef: text('ext_ref').notNull().unique(),\n})",
+      ],
+      [
+        'init.sql',
+        'CREATE TABLE a (\n  badge_no TEXT NOT NULL UNIQUE,\n  note TEXT\n);\nALTER TABLE a ADD UNIQUE (serial);',
+      ],
     ])
-    assert.deepEqual([...uniques].sort(), ['apihandle', 'nickname', 'slugname'])
-    assert.ok(isGlobalIdentifierKey('user_name') && isGlobalIdentifierKey('externalId'))
-    assert.ok(!isGlobalIdentifierKey('bio') && isGlobalIdentifierKey('nickname', uniques))
+    const want = [
+      'apihandle',
+      'badge_no',
+      'extref',
+      'invitecode',
+      'nickname',
+      'refcode',
+      'serial',
+      'slugname',
+    ]
+    assert.deepEqual([...uniques].sort(), want)
+    assert.ok(!isSchemaUniqueKey('email', uniques) && !isSchemaUniqueKey('bio', uniques))
+    assert.ok(isSchemaUniqueKey('nickname', uniques) && isSchemaUniqueKey('slugName', uniques))
   })
 
-  it('flags a disjunctive OR branch bound to a caller-chosen owner', () => {
+  it('flags a disjunctive OR branch bound to a caller-chosen owner (taint provenance)', () => {
     const hs = ofKind(
       compile(orBranchLookup('parsedInput.ownerId')),
       'unscoped_orm_access',
@@ -166,16 +220,34 @@ describe('global unique-key ORM scope', () => {
       [],
     )
   })
+
+  it('a route guard-body gate on a DISJOINT lineage never dominates the sink', () => {
+    const hs = ofKind(compile(trpcGuarded('input.folderId')), 'unscoped_orm_access', 'rename')
+    assert.equal(hs.length, 1)
+  })
+
+  it('clean twin: an upward guard-body gate binding the sink lineage (`input.docId`) suppresses it', () => {
+    assert.deepEqual(
+      ofKind(compile(trpcGuarded('input.docId')), 'unscoped_orm_access', 'rename'),
+      [],
+    )
+  })
 })
 
-// ---- all-path step-up dominance ---------------------------------------------------------------------------------------
+// ---- structural step-up dominance (crypto-library verification) -------------------------------------------------------
 
 const securityActions = (rotateGate: string, deleteGate: string): Files => ({
   'src/actions/security-actions.ts': `'use server'
 import { z } from 'zod'
+import { authenticator } from 'otplib'
+import bcrypt from 'bcryptjs'
 import { authActionClient, prisma } from '../lib/safe-action'
-declare function verifyTotpCode(userId: string, code: string): Promise<void>
-declare function verifyPassword(pw: string, hash: string): Promise<boolean>
+async function verifyTotpCode(secret: string, code: string) {
+  if (!authenticator.verify({ token: code, secret })) throw new Error('denied')
+}
+async function verifyPassword(pw: string, hash: string) {
+  return bcrypt.compare(pw, hash)
+}
 declare function loadHotpathConfig(): Promise<void>
 export const rotateTwoFactor = authActionClient
   .schema(z.object({ newSecret: z.string(), code: z.string() }))
@@ -191,75 +263,130 @@ export const deleteMyAccount = authActionClient
   })
 `,
 })
+const PW_GATE = 'await verifyPassword(parsedInput.password, ctx.user.hash)'
+const TOTP_GATE = 'await verifyTotpCode(ctx.user.totpSecret, parsedInput.code)'
 
 const usersController = (gate: string): Files => ({
+  'src/users/auth.service.ts': `import * as bcrypt from 'bcrypt'
+export class AuthService {
+  async reauthenticate(hash: string, password: string) {
+    const ok = await bcrypt.compare(password, hash)
+    if (!ok) throw new Error('denied')
+  }
+}
+`,
   'src/users/users.controller.ts': `import { Body, Controller, Delete, Param } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
+import * as bcrypt from 'bcrypt'
+import { AuthService } from './auth.service'
 @Controller('users')
 export class UsersController {
-  constructor(@InjectRepository(User) private readonly userRepository: any, private readonly auth: any) {}
+  constructor(@InjectRepository(User) private readonly userRepository: any, private readonly auth: AuthService) {}
   @Delete(':id')
   async deleteUser(@Param('id') id: string, @Body() body: any) {
     ${gate}
     return this.userRepository.softDelete(id)
   }
+  hashOf(pw: string) { return bcrypt.hash(pw, 10) }
 }
 `,
 })
 
-describe('step-up factor omission: any factor write, teardown via repositories, all-path dominance', () => {
-  it('flags a 2FA secret overwrite; an `otp` substring inside an unrelated callee never suppresses it', () => {
-    const hs = compile(
-      securityActions(
-        'await loadHotpathConfig()',
-        'await verifyPassword(parsedInput.password, ctx.user.hash)',
-      ),
-    )
+const plainSettings = (): Files => ({
+  'src/actions/settings-actions.ts': `'use server'
+import { z } from 'zod'
+import { authActionClient, prisma } from '../lib/safe-action'
+export const renameWorkspace = authActionClient
+  .schema(z.object({ name: z.string() }))
+  .action(async ({ parsedInput, ctx }) =>
+    prisma.workspace.update({ where: { id: ctx.workspaceId }, data: { name: parsedInput.name } }))
+`,
+})
+
+describe('step-up omission: crypto-library modules, unique-key writes, all-path dominance', () => {
+  it('flags a credential overwrite; an `otp` substring inside an unrelated callee never suppresses it', () => {
+    const hs = compile(securityActions('await loadHotpathConfig()', PW_GATE))
     const rotate = ofKind(hs, 'step_up_factor_omission', 'rotateTwoFactor')
     assert.equal(rotate.length, 1)
-    assert.match(rotate[0]!.summary, /second-factor/)
+    assert.match(rotate[0]!.summary, /credential/)
     assert.deepEqual(ofKind(hs, 'step_up_factor_omission', 'deleteMyAccount'), [])
   })
 
-  it('clean twin: an unconditional TOTP verification dominates the overwrite', () => {
-    const hs = compile(securityActions('await verifyTotpCode(ctx.user.id, parsedInput.code)', ''))
+  it('clean twin: an unconditional TOTP verification (wrapping `authenticator.verify`) dominates the overwrite', () => {
+    const hs = compile(securityActions(TOTP_GATE, ''))
     assert.deepEqual(ofKind(hs, 'step_up_factor_omission', 'rotateTwoFactor'), [])
   })
 
   it('a conditional `if (passwordHash) verifyPassword(..)` does not suppress the fall-through teardown', () => {
-    const gate =
-      'if (ctx.user.passwordHash) await verifyPassword(parsedInput.password, ctx.user.passwordHash)'
-    const hs = compile(securityActions('await verifyTotpCode(ctx.user.id, parsedInput.code)', gate))
+    const gate = `if (ctx.user.passwordHash) ${PW_GATE}`
+    const hs = compile(securityActions(TOTP_GATE, gate))
     assert.equal(ofKind(hs, 'step_up_factor_omission', 'deleteMyAccount').length, 1)
   })
 
   it('clean twin: a step-up in the branch condition (deny on failure) dominates every path', () => {
     const gate =
       "if (!(await verifyPassword(parsedInput.password, ctx.user.passwordHash))) throw new Error('denied')"
-    const hs = compile(securityActions('await verifyTotpCode(ctx.user.id, parsedInput.code)', gate))
+    const hs = compile(securityActions(TOTP_GATE, gate))
     assert.deepEqual(ofKind(hs, 'step_up_factor_omission', 'deleteMyAccount'), [])
   })
 
-  it('flags `deleteUser` tearing the account down through `userRepository.softDelete`', () => {
+  it('flags `deleteUser` tearing the row down in a crypto-library module (`userRepository.softDelete`)', () => {
     const hs = ofKind(compile(usersController('')), 'step_up_factor_omission', '/users/')
     assert.equal(hs.length, 1)
     assert.match(hs[0]!.summary, /deleteUser tears down/)
   })
 
-  it('clean twin: an unconditional re-authentication before the repository teardown', () => {
-    const hs = compile(usersController('await this.auth.reauthenticate(id, body.password)'))
+  it('clean twin: an unconditional injected re-authentication (`bcrypt.compare` gate) before the teardown', () => {
+    const hs = compile(usersController('await this.auth.reauthenticate(body.hash, body.password)'))
     assert.deepEqual(ofKind(hs, 'step_up_factor_omission', '/users/'), [])
+  })
+
+  it('clean twin: a plain row write outside any credential module / unique column is no step-up sink', () => {
+    assert.deepEqual(ofKind(compile(plainSettings()), 'step_up_factor_omission'), [])
+  })
+})
+
+// ---- unique-key identity merge ----------------------------------------------------------------------------------------
+
+const callback = (condition: string, emailUnique = true): Files => ({
+  'prisma/schema.prisma': userSchema(emailUnique),
+  'src/app/api/oauth/route.ts': `import { prisma } from '../../../lib/safe-action'
+export async function POST(req: Request) {
+  const profile = await req.json()
+  const existing = await prisma.user.findUnique({ where: { email: profile.email } })
+  if (${condition}) {
+    await prisma.account.create({ data: { userId: existing.id, provider: profile.provider } })
+  }
+  return new Response('ok')
+}
+`,
+})
+
+describe('identity merge: rows located by schema-unique keys bound to caller identity data', () => {
+  it('flags linking a row located by a caller-supplied unique key under a bare presence check', () => {
+    const hs = ofKind(compile(callback('existing')), 'unverified_identity_merge')
+    assert.equal(hs.length, 1)
+    assert.deepEqual(hs[0]!.unboundParams, ['email'])
+  })
+
+  it('clean twin: a verifying condition (comparison / member read) guards the link', () => {
+    const hs = compile(callback('existing && profile.email_verified === true'))
+    assert.deepEqual(ofKind(hs, 'unverified_identity_merge'), [])
+  })
+
+  it('clean twin: a column the schema never declares unique locates no identity', () => {
+    assert.deepEqual(ofKind(compile(callback('existing', false)), 'unverified_identity_merge'), [])
   })
 })
 
 // ---- cross-file surface cohorts (sink compiler) ---------------------------------------------------------------------
 
-const projectRoutes = (activityGuards: string): Files => ({
+const projectRoutes = (itemGuards: string, activityGuards: string): Files => ({
   'src/server.ts': `import express from 'express'
 declare const requireAuth: any
 declare const requireTeamMember: any
 const app = express()
-app.get('/api/v2/projects/:id', requireAuth, requireTeamMember, async (req, res) => res.json({}))
+app.get('/api/v2/projects/:id', ${itemGuards}, async (req, res) => res.json({}))
 app.patch('/api/v2/projects/:id', requireAuth, requireTeamMember, async (req, res) => res.json({}))
 `,
   'src/activity.ts': `import express from 'express'
@@ -270,11 +397,12 @@ router.get('/api/v2/projects/:id/activity', ${activityGuards}, async (req, res) 
 export default router
 `,
 })
+const MEMBER = 'requireAuth, requireTeamMember'
 
-describe('role-tier family over cross-file REST mount cohorts', () => {
-  it('flags a sensitive activity read in another file whose same-mount siblings enforce a tenant guard', () => {
+describe('role-tier family over cross-file REST mount cohorts x operation class', () => {
+  it('flags a read in another file whose same-mount read siblings enforce a tenant guard', () => {
     const hs = ofKind(
-      compile(projectRoutes('requireAuth')),
+      compile(projectRoutes(MEMBER, 'requireAuth')),
       'weak_or_missing_role_guard',
       '/activity',
     )
@@ -283,8 +411,13 @@ describe('role-tier family over cross-file REST mount cohorts', () => {
   })
 
   it('clean twin: the activity read wears the same tenant guard', () => {
-    const hs = compile(projectRoutes('requireAuth, requireTeamMember'))
+    const hs = compile(projectRoutes(MEMBER, MEMBER))
     assert.deepEqual(ofKind(hs, 'weak_or_missing_role_guard'), [])
+  })
+
+  it('clean twin: only a MUTATION sibling is guarded (reads compare with reads only)', () => {
+    const hs = compile(projectRoutes('requireAuth', 'requireAuth'))
+    assert.deepEqual(ofKind(hs, 'weak_or_missing_role_guard', '/activity'), [])
   })
 
   it('keys REST mounts by their resource prefix and GraphQL resolvers by their root entity across files', () => {
@@ -306,28 +439,30 @@ describe('role-tier family over cross-file REST mount cohorts', () => {
   })
 })
 
-// ---- policy extractor: lattice amplification + cross-file GraphQL read divergence -------------------------------------
+// ---- policy extractor: role-set amplification + cross-file divergence (advisory, live via guard-level leads) ----------
 
-const ssoController = (role: string): Files => ({
-  'src/sso/sso.controller.ts': `import { Body, Controller, Get, Post } from '@nestjs/common'
-@Controller('sso')
-export class SsoController {
-  @Post('providers')
-  @Roles('${role}')
-  createSsoProvider(@Body() dto: any) { return this.sso.create(dto) }
-  @Get('providers')
-  @Roles('${role}')
-  listProviders() { return this.sso.list() }
+const teamController = (renameRoles: string): Files => ({
+  'src/teams/teams.controller.ts': `import { Controller, Param, Post } from '@nestjs/common'
+@Controller('teams')
+export class TeamsController {
+  @Post(':id/archive')
+  @Roles('owner')
+  archiveTeam(@Param('id') id: string) { return this.svc.archive(id) }
+  @Post(':id/transfer')
+  @Roles('owner')
+  transferTeam(@Param('id') id: string) { return this.svc.transfer(id) }
+  @Post(':id/rename')
+  @Roles(${renameRoles})
+  renameTeam(@Param('id') id: string) { return this.svc.rename(id) }
 }
 `,
 })
 
-const projectResolvers = (activityGuard: string): Files => ({
+const projectResolvers = (queryGuard: string, activityGuard: string): Files => ({
   'src/project/project.resolver.ts': `import { Args, Mutation, Query, Resolver } from '@nestjs/graphql'
 @Resolver(() => Project)
 export class ProjectResolver {
-  @Query(() => Project)
-  @Roles('admin')
+  @Query(() => Project)${queryGuard}
   async project(@Args('id') id: string) { return this.svc.get(id) }
   @Mutation(() => Project)
   @Roles('admin')
@@ -342,86 +477,49 @@ export class ProjectActivityResolver {
 }
 `,
 })
+const ADMIN = "\n  @Roles('admin')"
 
 const leadsOf = (m: PolicyModel, kind: string) => (m.cohortLeads ?? []).filter(l => l.kind === kind)
 
-describe('policy extractor: advisory surface cohort leads', () => {
-  it('emits a privilege_lattice_amplification lead when a manager guard reaches an SSO provider mutation', () => {
-    const m = modelOf(ssoController('manager'))
+describe('policy extractor: advisory surface cohort leads (structural geometry, set inclusion)', () => {
+  it('emits privilege_lattice_amplification when a sibling admits a strict superset of the role set', () => {
+    const m = modelOf(teamController("'owner', 'admin'"))
     const leads = leadsOf(m, 'privilege_lattice_amplification')
     assert.deepEqual(
-      leads.map(l => [l.enclosingSymbol, l.routeHint, l.latticeTier, l.advisory]),
-      [['createSsoProvider', 'POST /sso/providers', 2.5, true]],
+      leads.map(l => [l.enclosingSymbol, l.routeHint, l.widerRoles, l.advisory]),
+      [['renameTeam', 'POST /teams/:id/rename', ['admin'], true]],
     )
-    // Advisory only: the lattice lead never becomes (or alters) a role premise.
-    assert.ok(
-      m.rolePremises.every(
-        p => p.kind === 'whitebox_guard_premise' && p.requiredRoles.join() === 'manager',
-      ),
-    )
+    assert.deepEqual([...leads[0]!.guardedSiblings].sort(), ['archiveTeam', 'transferTeam'])
+    // Live consumer: the lead ranks first in the weak-guard leads as `weak_perm`, never as a role premise.
+    assert.equal(m.guardLevelLeads[0]?.enclosingSymbol, 'renameTeam')
+    assert.equal(m.guardLevelLeads[0]?.guardStrengthTier, 'weak_perm')
+    assert.ok(m.rolePremises.every(p => p.kind === 'whitebox_guard_premise'))
   })
 
-  it('clean twin: an admin-guarded SSO provider mutation is no amplification', () => {
+  it('clean twin: sibling-equal role sets are no amplification (and add no weak-guard lead)', () => {
+    const m = modelOf(teamController("'owner'"))
+    assert.deepEqual(leadsOf(m, 'privilege_lattice_amplification'), [])
+    assert.ok(m.guardLevelLeads.every(l => l.enclosingSymbol !== 'renameTeam'))
+  })
+
+  it('flags an unguarded @Query in another resolver file of the same GraphQL entity (read cohort)', () => {
+    const m = modelOf(projectResolvers(ADMIN, ''))
+    const leads = leadsOf(m, 'cohort_guard_divergence')
+    assert.equal(leads.length, 1)
+    assert.equal(leads[0]!.file, 'src/project/project-activity.resolver.ts')
+    assert.equal(leads[0]!.cohort, 'read|graphql|project')
+    assert.deepEqual([...leads[0]!.guardedSiblings], ['project'])
+    assert.equal(m.guardLevelLeads[0]?.enclosingSymbol, 'projectActivityTimeline')
+  })
+
+  it('clean twin: the activity @Query wears the sibling role guard', () => {
     assert.deepEqual(
-      leadsOf(modelOf(ssoController('admin')), 'privilege_lattice_amplification'),
+      leadsOf(modelOf(projectResolvers(ADMIN, ADMIN)), 'cohort_guard_divergence'),
       [],
     )
   })
 
-  it('flags an unguarded activity @Query in another resolver file of the same GraphQL entity', () => {
-    const leads = leadsOf(modelOf(projectResolvers('')), 'cohort_guard_divergence')
-    assert.equal(leads.length, 1)
-    assert.equal(leads[0]!.file, 'src/project/project-activity.resolver.ts')
-    assert.equal(leads[0]!.cohort, 'graphql|project')
-    assert.deepEqual([...leads[0]!.guardedSiblings].sort(), ['project', 'updateProject'])
-  })
-
-  it('clean twin: the activity @Query wears the sibling role guard', () => {
-    const m = modelOf(projectResolvers("\n  @Roles('admin')"))
-    assert.deepEqual(leadsOf(m, 'cohort_guard_divergence'), [])
-  })
-})
-
-// ---- app knowledge index -----------------------------------------------------------------------------------------------
-
-describe('app knowledge index: advisory leads + GraphQL resolver source binding', () => {
-  const resolverRecord: RouteGuardIRRecord = {
-    opKey: 'graphql:QUERY #gql:projectActivityTimeline',
-    protocol: 'graphql',
-    framework: 'nestjs',
-    method: 'QUERY',
-    pathTemplate: '#gql:projectActivityTimeline',
-    sourceFile: 'src/project/project-activity.resolver.ts',
-    line: 5,
-    mountChain: [],
-    guardChain: [],
-    paramSlots: [],
-    provenance: 'proven',
-    confidence: 1,
-  }
-  const sdl = [
-    { type: 'Query' as const, field: 'projectActivityTimeline', file: 'schema.graphql', line: 3 },
-  ]
-
-  it('binds a GraphQL operation to its @Resolver source file and indexes advisory leads as reference rows', () => {
-    const model = modelOf({ ...ssoController('manager'), ...projectResolvers('') })
-    const index = buildAppKnowledgeIndex({
-      routes: [],
-      sdlOperations: sdl,
-      staticRoutes: [resolverRecord],
-      advisoryPolicyLeads: model,
-    })
-    const op = index.entries.find(e => e.id === 'sdl:Query:projectActivityTimeline')
-    assert.equal(op?.file, 'src/project/project-activity.resolver.ts')
-    const advisory = index.entries.filter(e => e.id.startsWith('cohort:'))
-    assert.equal(advisory.length, model.cohortLeads?.length)
-    assert.ok(advisory.length >= 2 && advisory.every(e => e.kind === 'guard_asymmetry'))
-    assert.ok(advisory.some(e => e.summary.includes('privilege_lattice_amplification')))
-    assert.ok(index.entries.every(e => e.kind !== 'role_premise' || !e.id.startsWith('cohort:')))
-  })
-
-  it('falls back to the SDL file when no resolver record binds the operation', () => {
-    const index = buildAppKnowledgeIndex({ routes: [], sdlOperations: sdl })
-    assert.equal(index.entries.find(e => e.kind === 'sdl_operation')?.file, 'schema.graphql')
+  it('clean twin: only the @Mutation sibling is guarded (reads compare with reads only)', () => {
+    assert.deepEqual(leadsOf(modelOf(projectResolvers('', '')), 'cohort_guard_divergence'), [])
   })
 })

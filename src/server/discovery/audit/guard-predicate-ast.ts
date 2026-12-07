@@ -5,8 +5,9 @@
  * middleware, NestJS `@UseGuards(...)` classes via their `canActivate`, inline middleware arrows) into the guard
  * implementation bodies through a caller-supplied resolver (the sink call graph's import resolution).
  * {@link analyzeGuardAndWherePredicates} then inspects those bodies and the reached service functions for DISJUNCTIVE
- * scope predicates where at least one arm is not pinned to the caller's principal / context:
- *  - ORM `OR` / `$or` arrays with an arm that reads a reference but binds no principal key (`OR: [{ userId }, { teamId }]`);
+ * scope predicates where at least one arm is caller-chosen, by AST parameter / taint provenance only (never identifier
+ * vocabulary; unknown provenance stays scoped):
+ *  - ORM `OR` / `$or` / TypeORM `where: [..]` arrays with an arm reading caller input and no context / principal value;
  *  - `??` / `||` fallbacks where a caller-input operand overrides a context / principal scope (`input.teamId ?? ctx.teamId`).
  * Conjunctive scope (`AND: [{ id, organizationId }]`) is never flagged. Bounded by AST size; no eval, no network.
  */
@@ -16,16 +17,16 @@ import {
   denyGateShape,
   isCallerInputRef,
   isFn,
-  isPrincipalKey,
   isPrincipalRef,
 } from './privilege-tier-lattice.ts'
 
 export type DisjunctionKind = 'or_array' | 'logical_or' | 'nullish'
-/** One disjunctive predicate with an arm lacking principal / context binding. */
+/** One disjunctive predicate with a caller-chosen arm (`node`: the `OR` property / binary expression). */
 export interface DisjunctiveBranch {
   readonly kind: DisjunctionKind
   readonly file: string
   readonly line: number
+  readonly node: ts.Node
 }
 export interface GuardPredicateReport {
   /** Disjunctive predicates with an unscoped arm (guard bodies + reached functions). */
@@ -56,61 +57,56 @@ const parseExpr = (text: string): ts.Expression | undefined => {
 }
 const keyText = (n: ts.PropertyName): string =>
   ts.isIdentifier(n) || ts.isStringLiteralLike(n) ? n.text : ''
-const isStatic = (e: ts.Expression): boolean =>
-  ts.isLiteralExpression(e) ||
-  e.kind === ts.SyntaxKind.TrueKeyword ||
-  e.kind === ts.SyntaxKind.FalseKeyword ||
-  e.kind === ts.SyntaxKind.NullKeyword
-
+/** Is `n` a key / member-name slot or a callee position (never a value read)? */
+const nonValueSlot = (n: ts.Node): boolean => {
+  const p = n.parent
+  return (
+    ((ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p)) && p.name === n) ||
+    (ts.isCallExpression(p) && p.expression === n)
+  )
+}
 /**
- * Is one `OR` arm pinned to the caller? Scoped when it binds a principal key on a non-caller value (`{ userId }`,
- * `{ ownerId: ctx.user.id }`), reads a context / principal reference (`{ teamId: ctx.teamId }`), or reads no
- * reference at all (`{ isPublic: true }`). An arm reading only bare / caller references (`{ teamId }`) is unscoped.
+ * Is one disjunctive arm caller-chosen? It reads a caller-input reference (a `tainted` root, else an input container)
+ * and no principal / context reference (`{ teamId: input.teamId }`). Static arms (`{ isPublic: true }`), context-bound
+ * arms (`{ ownerId: ctx.user.id }`) and arms of unknown provenance (`{ teamId }` with no taint) are never caller-chosen.
  */
-function armScoped(arm: ts.Expression, tainted: ReadonlySet<string> | undefined): boolean {
-  if (!ts.isObjectLiteralExpression(arm)) return isPrincipalRef(arm, tainted)
-  let scoped = false,
-    reads = false
-  const value = (v: ts.Expression, key: string): void => {
-    if (isStatic(v)) return
-    if (ts.isObjectLiteralExpression(v)) return visitObj(v)
-    reads = true
-    const callerFree = !tainted || paramLineages(v, tainted).size === 0
-    if (isPrincipalRef(v, tainted) || (isPrincipalKey(key) && callerFree)) scoped = true
+function armCallerChosen(arm: ts.Node, tainted: ReadonlySet<string> | undefined): boolean {
+  let caller = false,
+    context = false
+  const classify = (e: ts.Expression): void => {
+    if (isPrincipalRef(e, tainted)) context = true
+    else if (isCallerInputRef(e, tainted)) caller = true
   }
-  const visitObj = (o: ts.ObjectLiteralExpression): void => {
-    for (const p of o.properties) {
-      if (ts.isShorthandPropertyAssignment(p)) value(p.name, p.name.text)
-      else if (ts.isPropertyAssignment(p)) {
-        const k = keyText(p.name)
-        if (OR_KEYS.has(k)) continue // nested disjunctions are reported on their own
-        if (ts.isArrayLiteralExpression(p.initializer))
-          p.initializer.elements.forEach(el => value(el, k))
-        else value(p.initializer, k)
-      }
-    }
+  const visit = (n: ts.Node): void => {
+    if (ts.isPropertyAssignment(n) && OR_KEYS.has(keyText(n.name))) return // nested: reported on its own
+    if (ts.isShorthandPropertyAssignment(n)) return classify(n.name)
+    const ref = ts.isIdentifier(n) || ts.isPropertyAccessExpression(n)
+    const maximal = !ts.isPropertyAccessExpression(n.parent) || n.parent.name === n
+    if (ref && maximal && !nonValueSlot(n)) return classify(n)
+    ts.forEachChild(n, visit)
   }
-  visitObj(arm)
-  return scoped || !reads
+  visit(arm)
+  return caller && !context
+}
+/** Arms of a disjunctive ORM predicate: `OR` / `$or: [..]`, or a TypeORM `where: [{..}, {..}]` array. */
+function orArms(n: ts.Node): readonly ts.Expression[] {
+  if (!ts.isPropertyAssignment(n) || !ts.isArrayLiteralExpression(n.initializer)) return []
+  const k = keyText(n.name),
+    els = n.initializer.elements
+  const typeOrm = k === 'where' && els.every(ts.isObjectLiteralExpression)
+  return (OR_KEYS.has(k) || typeOrm) && els.length >= 2 ? els : []
 }
 
-/** Disjunctive predicates under `root` with an arm lacking principal / context binding. */
+/** Disjunctive predicates under `root` with a caller-chosen arm. */
 function disjunctionsIn(root: ts.Node, tainted?: ReadonlySet<string>): DisjunctiveBranch[] {
   const out: DisjunctiveBranch[] = []
   const sf = root.getSourceFile()
   const at = (n: ts.Node, kind: DisjunctionKind): void => {
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
-    out.push({ kind, file: sf.fileName, line })
+    out.push({ kind, file: sf.fileName, line, node: n })
   }
   const visit = (n: ts.Node): void => {
-    if (
-      ts.isPropertyAssignment(n) &&
-      OR_KEYS.has(keyText(n.name)) &&
-      ts.isArrayLiteralExpression(n.initializer) &&
-      n.initializer.elements.length >= 2 &&
-      n.initializer.elements.some(arm => !armScoped(arm, tainted))
-    )
-      at(n, 'or_array')
+    if (orArms(n).some(arm => armCallerChosen(arm, tainted))) at(n, 'or_array')
     if (ts.isBinaryExpression(n)) {
       const op = n.operatorToken.kind
       const kind: DisjunctionKind | undefined =
@@ -129,15 +125,6 @@ function disjunctionsIn(root: ts.Node, tainted?: ReadonlySet<string>): Disjuncti
   }
   visit(root)
   return out
-}
-
-/** Does `astTextOrNode` hold a disjunctive scope predicate with at least one arm lacking principal / scope binding? */
-export function hasDisjunctiveUnscopedBranch(
-  astTextOrNode: string | ts.Node,
-  tainted?: ReadonlySet<string>,
-): boolean {
-  const root = typeof astTextOrNode === 'string' ? parseExpr(astTextOrNode) : astTextOrNode
-  return root !== undefined && disjunctionsIn(root, tainted).length > 0
 }
 
 /** Identifiers a guard label names: the callee root and identifier arguments (`UseGuards(AuthGuard)`, `Guard(Flag.X)`). */
@@ -222,20 +209,25 @@ export function analyzeGuardAndWherePredicates(input: {
   readonly guardBodies?: number
   readonly sink?: { readonly node: ts.Node; readonly tainted: ReadonlySet<string> } | undefined
 }): GuardPredicateReport {
-  const disjunctive = input.scopes
-    .filter(s => hasDisjunctiveUnscopedBranch(s.node, s.tainted))
-    .flatMap(s => disjunctionsIn(s.node, s.tainted))
+  const perScope = input.scopes.map(s => disjunctionsIn(s.node, s.tainted))
   let lineageBoundGates = 0,
     unjoinedGates = 0
-  if (input.sink) {
-    const sinkLineage = paramLineages(input.sink.node, input.sink.tainted)
-    for (const s of input.scopes) {
-      const r = gateLineage(s.node, s.tainted ?? input.sink.tainted, sinkLineage)
-      lineageBoundGates += r.bound
+  const sink = input.sink
+  if (sink) {
+    const sinkLineage = paramLineages(sink.node, sink.tainted)
+    input.scopes.forEach((s, i) => {
+      const r = gateLineage(s.node, s.tainted ?? sink.tainted, sinkLineage)
+      // A gate in a scope holding a caller-chosen disjunction (its lookup admits that arm) never binds the sink.
+      if (perScope[i]!.length === 0) lineageBoundGates += r.bound
       unjoinedGates += r.unjoined
-    }
+    })
   }
-  return { disjunctive, guardBodies: input.guardBodies ?? 0, lineageBoundGates, unjoinedGates }
+  return {
+    disjunctive: perScope.flat(),
+    guardBodies: input.guardBodies ?? 0,
+    lineageBoundGates,
+    unjoinedGates,
+  }
 }
 
 /** Is `x` a key / member-name slot (never a value read)? */
@@ -267,7 +259,7 @@ export function consumesTaint(
   return hit
 }
 /** Dotted caller lineages `n` reads, rooted at tainted names (`input.organizationId`, bare `teamId`). */
-export function paramLineages(n: ts.Node, tainted: ReadonlySet<string>): Set<string> {
+function paramLineages(n: ts.Node, tainted: ReadonlySet<string>): Set<string> {
   const out = new Set<string>()
   const visit = (x: ts.Node): void => {
     if (ts.isIdentifier(x) && tainted.has(x.text) && !nameSlot(x)) {
@@ -286,5 +278,5 @@ export function paramLineages(n: ts.Node, tainted: ReadonlySet<string>): Set<str
   return out
 }
 /** Lineage intersection: equal paths, or one a whole-object prefix (`input` vs `input.id`); siblings never join. */
-export const lineagesIntersect = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
+const lineagesIntersect = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
   [...a].some(x => [...b].some(y => x === y || y.startsWith(`${x}.`) || x.startsWith(`${y}.`)))

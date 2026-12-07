@@ -39,8 +39,10 @@ import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.r
 import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
 import { JAVA_RAILS_PREFILTER_RE, javaMethodOverridesClassSecurity, javaRailsGuardRules } from './policy-java-rails-extractors.ts'
 import { createPolicyRoleIndex, declaresPolicyClass, isPolicyClassName, isSelfScopePolicyMethod } from './policy-class-scope.ts' // class-scoped policy keys + self_scope
-import { chainDeclAt, collectRoutes, isRouteLine, joinPath, resKey, ROUTE_FILE_RE, trpcRouterDirInfo, trpcRouterName, type RouteEntry } from './policy-surface-cohorts.ts'
-import { extractSurfaceCohortLeads, type GuardStrengthTier, type SurfaceCohortLead, type SurfaceCohortUnit } from './policy-surface-cohorts.ts'
+import { chainDeclAt, collectRoutes, isRouteLine, joinPath, resKey, ROUTE_FILE_RE } from './policy-surface-cohorts.ts'
+import { trpcRouterDirInfo, trpcRouterName } from './policy-surface-cohorts.ts'
+import { extractSurfaceCohortLeads, type GuardStrengthTier, type RouteEntry, type SurfaceCohortLead } from './policy-surface-cohorts.ts'
+import type { SurfaceCohortUnit } from './policy-surface-cohorts.ts'
 export type { GuardStrengthTier, SurfaceCohortLead } from './policy-surface-cohorts.ts'
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -96,10 +98,7 @@ export const ROLE_RANK: readonly string[] = [
 ]
 /** Canonical tier ladder for the C21 lattice: ranks at or above `admin` are `tenant_admin_or_owner`. */
 export const ROLE_LADDER: RoleLadder = { roles: ROLE_RANK, adminRank: ROLE_RANK.indexOf('admin') }
-/** Strict lattice tiers: owner / superadmin (4) > admin (3) > sub_admin (2.5) > member (2) > viewer (1). */
-const LATTICE_TIER: Readonly<Record<string, number>> = { superadmin: 4, owner: 4, admin: 3, manager: 2.5, maintainer: 2.5, moderator: 2.5,
-  staff: 2.5, billing: 2, editor: 2, member: 2, viewer: 1, guest: 1 }
-const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(ROLE_RANK.filter(r => (LATTICE_TIER[r] ?? 0) >= 2.5)) // sub_admin and above
+const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
 const roleOf = (token: string): string | undefined => {
@@ -698,7 +697,13 @@ export function extractPolicyModel(input: {
   const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
   const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles), cutScan = () => { truncated = true }
   const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []], unguardedOps = new Set<string>()
-  const cohortUnits: SurfaceCohortUnit[] = [] // cross-file cohort projection (advisory leads only)
+  const cohortUnits: SurfaceCohortUnit[] = [], unitAt = new Map<string, Unit>() // cross-file cohort projection (advisory)
+  const levelLead = (u: Unit, guardStrengthTier: GuardStrengthTier, sensitivity: GuardLevelLead['sensitivity']): GuardLevelLead => ({
+    id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang, resource: u.resource, file: u.file, line: u.start,
+    enclosingSymbol: u.name, operationHint: u.routeHint ?? `${verbOf(u.name)} ${u.resource} (${u.name})`, verb: verbOf(u.name),
+    guardStrengthTier, sensitivity, ...(u.routeHint ? { routeHint: u.routeHint } : {}),
+    ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
+    ...(acceptsTargetInput(linesOf(u.file) ?? [], u.start, u.end, cutScan) ? { targetInput: true } : {}) })
   for (const hs of groups.values()) {
     for (const u of hs) {
       const guardTier = schemaGuarded(u) ? 'role_perm' : guardStrengthTierOf(u.guards) // own declarative policy premise
@@ -706,26 +711,32 @@ export function extractPolicyModel(input: {
       guardTierCounts[tier] += 1
       const read = !isMutation(u) && (verbOf(u.name) === 'read' || /^GET |#gql:query:/.test(u.routeHint ?? '')) // cohort projection:
       if (!u.ambiguous) cohortUnits.push({ ...u, line: u.start, read, tier: u.denySignal && tier === 'none' ? 'weak_perm' : tier,
-        guardRoles: u.guards.map(g => privRoles(g.roles)).filter(r => r.length > 0), authoritySurface: u.mutatesRole || isTenantPriv(u) })
+        guardRoles: u.guards.map(g => g.roles).filter(r => r.length > 0) })
+      unitAt.set(`${u.file}:${u.start}`, u)
       const hint = cleanlyUnguardedOperation(u, tier, callee, () => namesUnprovenGuard(linesOf(u.file) ?? [], u, guardIndex))
       if (hint) unguardedOps.add(canonicalRoleOperationKey(hint))
       if (tier === 'role_perm' || tier === 'owner_only' || u.ambiguous || u.denySignal || leadIds.has(`${u.file}:${u.start}`)) continue
       const verb = verbOf(u.name), privileged = isPriv(u)
       const sensitivity = privileged ? 'privileged_action' as const : verb === 'read' && PRIV_OBJECT_RE.test(`${u.name} ${u.resource}`) && !SELF_SERVICE_RE.test(u.name) ? 'privileged_read' as const : isMutation(u) ? 'mutation' as const : undefined
       if (!sensitivity) continue
-      rankedLeads[premiseFiles.has(u.file) ? 0 : 1].push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang,
-        resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
-        operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
-        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
-        ...(acceptsTargetInput(linesOf(u.file) ?? [], u.start, u.end, cutScan) ? { targetInput: true } : {}) })
+      rankedLeads[premiseFiles.has(u.file) ? 0 : 1].push(levelLead(u, tier, sensitivity))
     }
   }
+  const cohort = extractSurfaceCohortLeads(cohortUnits, { leadId: fnv, linesOf, maxLeads: lim.maxGuardLevelLeads })
+  if (cohort.truncated) truncated = true
+  // Advisory cohort leads drive the guard-level ranking (never `rolePremises` / `missingGuardLeads`): cohort-flagged
+  // handlers rank first, and one the sensitivity grammar skipped joins (divergence: own tier; amplification: weak_perm).
+  const atKey = (l: { readonly file: string; readonly line: number }): string => `${l.file}:${l.line}`
+  const cohortAt = new Map(cohort.leads.map(l => [atKey(l), l] as const)), ranked = rankedLeads.flat()
+  const covered = new Set([...ranked.map(atKey), ...leadIds])
+  const joinable = [...cohortAt.values()].filter(l => !covered.has(atKey(l)) && unitAt.has(atKey(l)))
+  const joined = joinable.map(l => levelLead(unitAt.get(atKey(l))!,
+    l.kind === 'cohort_guard_divergence' ? l.guardStrengthTier : 'weak_perm', l.read ? 'privileged_read' : 'mutation'))
+  rankedLeads[0] = [...joined, ...ranked.filter(l => cohortAt.has(atKey(l)))]
+  rankedLeads[1] = ranked.filter(l => !cohortAt.has(atKey(l)))
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
   const unguardedOperations = [...unguardedOps].slice(0, lim.maxGuardLevelLeads) // same finite cap as the tier leads
   if (guardLevelLeads.length < allGuardLevelLeads.length || unguardedOperations.length < unguardedOps.size) truncated = true
-  const cohortTools = { latticeTierOf: (r: string) => LATTICE_TIER[r], leadId: fnv, linesOf, maxLeads: lim.maxGuardLevelLeads }
-  const cohort = extractSurfaceCohortLeads(cohortUnits, cohortTools)
-  if (cohort.truncated) truncated = true // advisory cross-file cohort leads: never pushed into `rolePremises`
   // CanCanCan ability rows (`can :manage, Project if user.admin?`) are rules without a handler unit.
   for (const f of index.files) {
     if (f.ext !== '.rb' || !/^\s*can\s+:/m.test(f.text)) continue

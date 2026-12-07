@@ -21,6 +21,7 @@ import { authFamily, type AuthHypothesisExtra } from './sink-auth-family.ts'
 import * as hi from './sink-high-impact-families.ts'
 import * as sei from './sink-entry-index.ts'
 import { goHelperHopTruncatedEntries } from './sink-go-helper-hops.ts'
+import { guardLabelClipCount } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
@@ -147,6 +148,8 @@ export interface CompiledSinkReport {
   readonly goHelperHopTruncated: number
   /** Kept template code slices whose declared header was clipped by `TEMPLATE_SLICE_HEADER_BUDGETS`. */
   readonly sliceHeadersTruncated: number
+  /** Process-monotonic route-IR guard labels clipped at `ROUTE_IR_GUARD_LABEL_BUDGETS` (diff successive reports). */
+  readonly guardLabelClips: number
 }
 
 /** kind -> [family, suggested kernel oracle]. */
@@ -174,7 +177,7 @@ const OUTBOUND = new Set(
 )
 // kovo-cap: render:per-hypothesis code slice (lines before / total lines / chars per line) and summary chars in the briefing
 const RENDER = { before: 6, lines: 30, lineChars: 200, summaryChars: 240 } as const
-const { hostGuardIn, isTenantHeader } = pf
+const { norm, has, hostGuardIn, STEP_UP_CALL, isTenantHeader } = pf
 const fnv = (s: string): string => {
   let h = 0x811c9dc5
   for (const ch of s) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0
@@ -261,10 +264,10 @@ function entryTier(
   chain: readonly string[] = e.rec.guardChain,
 ): cg.PrivilegeTier {
   const ev = cg.guardChainEvidence(chain)
-  if (chain.some(az.stepUpCallee)) ev.push({ kind: 'step_up' })
+  if (chain.some(n => has(norm(n), STEP_UP_CALL))) ev.push({ kind: 'step_up' })
   for (const s of sitesOf(e, g)) {
     if (s.r.depth > 1 || !gateCall(s.c, s.op)) continue
-    if (az.stepUpCallee(s.callee)) ev.push({ kind: 'step_up' })
+    if (has(norm(s.callee), STEP_UP_CALL)) ev.push({ kind: 'step_up' })
     ev.push(
       { kind: 'role', token: s.callee },
       ...roleLits(s.c.arguments),
@@ -482,5 +485,6 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     reachFanoutTruncated,
     goHelperHopTruncated,
     sliceHeadersTruncated,
+    guardLabelClips: guardLabelClipCount(),
   }
 }

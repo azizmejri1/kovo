@@ -114,9 +114,9 @@ export const NON_CALLER_PARAMS: ReadonlySet<string> = new Set(
   'ctx context res reply response next session info h c'.split(' '),
 )
 /** Caller-input containers on a request / procedure argument (`req.body.x`, `input.x`). */
-const INPUT_SEGMENTS: ReadonlySet<string> = new Set('body query params input args'.split(' '))
-/** Principal-id access segment (`uid`, `userId`, `actor_id`, `currentUser`, `viewer`). */
-const PRINCIPAL_SEG_RE = /^(?:current_?)?(?:u|user|actor|viewer|principal|me)(?:_?id)?$/i
+const INPUT_SEGMENTS: ReadonlySet<string> = new Set(
+  'body query params input args headers cookies'.split(' '),
+)
 /** Input / schema validator callee or schema constant (`validateInputs`, `safeParse`, `z.string()`, `ZId`, `UserSchema`). */
 const VALIDATOR_RE = /^(?:validate|parse|safeParse|assertValid)/
 const SCHEMA_RE = /^Z[A-Z0-9]\w*$|Schema$/
@@ -146,28 +146,46 @@ const schemaRef = (a: ts.Expression): boolean => {
   return hop && schemaRef(e.expression)
 }
 /** Input / schema validation call: validator callee name, `z.*` / `*Schema` receiver, or a schema-constant argument. */
-export function isValidatorCall(c: ts.CallExpression): boolean {
+function isValidatorCall(c: ts.CallExpression): boolean {
   const e = c.expression
   const leaf = ts.isPropertyAccessExpression(e) ? e.name.text : ts.isIdentifier(e) ? e.text : ''
   return VALIDATOR_RE.test(leaf) || schemaRef(e) || c.arguments.some(schemaRef)
 }
-/** A non-caller principal / context reference (never via a caller-input container): a context root (`session.userId`,
- * `ctx.user.id`), a non-leaf principal member (`req.user.id`), or - with caller taint known - any root outside `tainted`
- * (`orgId` the caller never supplied); without taint, a principal-id root (`uid`). */
+/** Roots a function reads caller input THROUGH (`req.body`, `req.params`): request envelopes, cached per function. */
+const ENVELOPES = new WeakMap<ts.Node, ReadonlySet<string>>()
+function envelopeRoots(n: ts.Node): ReadonlySet<string> {
+  const scope = ts.findAncestor(n, isFn) ?? n.getSourceFile()
+  const hit = ENVELOPES.get(scope)
+  if (hit) return hit
+  const out = new Set<string>()
+  const visit = (x: ts.Node): void => {
+    if (ts.isPropertyAccessExpression(x) && INPUT_SEGMENTS.has(x.name.text)) {
+      const root = accessSegments(x.expression)?.[0]
+      if (root) out.add(root)
+    }
+    ts.forEachChild(x, visit)
+  }
+  visit(scope)
+  ENVELOPES.set(scope, out)
+  return out
+}
+/**
+ * A non-caller principal / context reference, purely by provenance (never identifier vocabulary): a framework context
+ * root (`ctx.user.id`, `session.userId`); a server-populated member of a request envelope the scope reads caller input
+ * through (`req.user.id` beside `req.body`); or, with caller taint known, any root outside `tainted` (`orgId` the
+ * caller never supplied). Unknown provenance is never a principal (conservative).
+ */
 export function isPrincipalRef(a: ts.Expression, tainted?: ReadonlySet<string>): boolean {
   const segs = accessSegments(a)
   if (!segs || segs.some(s => INPUT_SEGMENTS.has(s))) return false
   const root = segs[0]!
-  if (NON_CALLER_PARAMS.has(root) || segs.slice(1, -1).some(s => PRINCIPAL_SEG_RE.test(s)))
-    return true
-  return tainted ? !tainted.has(root) : PRINCIPAL_SEG_RE.test(root)
+  if (NON_CALLER_PARAMS.has(root) || (segs.length >= 3 && envelopeRoots(a).has(root))) return true
+  return tainted !== undefined && !tainted.has(root)
 }
-/** A principal-id key / segment (`userId`, `actor_id`, `uid`): binding on it pins the caller's own identity. */
-export const isPrincipalKey = (name: string): boolean => PRINCIPAL_SEG_RE.test(name)
 /** A caller-input reference: rooted at a `tainted` name when known, else read through an input container (`input.x`). */
 export function isCallerInputRef(a: ts.Expression, tainted?: ReadonlySet<string>): boolean {
   const segs = accessSegments(a)
-  if (!segs || NON_CALLER_PARAMS.has(segs[0]!)) return false
+  if (!segs || isPrincipalRef(a, tainted)) return false
   return tainted?.has(segs[0]!) === true || segs.some(s => INPUT_SEGMENTS.has(s))
 }
 type Taint = ReadonlySet<string> | undefined

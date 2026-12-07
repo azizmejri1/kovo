@@ -1,7 +1,8 @@
 /**
  * Call-guard slicer + validator false-dominance: structural resource-binding gates (principal x caller target, never
- * input / schema validators), disjunctive unscoped `OR` / `??` predicates over upward guard bodies, parameter-lineage
- * intersection, 4-hop cross-package sink reach, and un-clipped multi-argument guard decorator labels.
+ * input / schema validators), caller-chosen disjunctive `OR` / `??` predicates by AST taint provenance (never identifier
+ * vocabulary) over upward guard bodies, parameter-lineage intersection, 4-hop cross-package sink reach, and un-clipped
+ * multi-argument guard decorator labels with clip telemetry.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -9,18 +10,16 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import ts from 'typescript'
-import { SINK_CALLGRAPH_REACH_BUDGETS } from '../src/server/core/budgets/run-safety-budgets-sink-scan.ts'
+import {
+  guardLabelClipCount,
+  ROUTE_IR_GUARD_LABEL_BUDGETS,
+  SINK_CALLGRAPH_REACH_BUDGETS,
+} from '../src/server/core/budgets/run-safety-budgets-sink-scan.ts'
 import {
   analyzeGuardAndWherePredicates,
-  hasDisjunctiveUnscopedBranch,
-  lineagesIntersect,
-  paramLineages,
   reachGuardBodies,
 } from '../src/server/discovery/audit/guard-predicate-ast.ts'
-import {
-  denyGateShape,
-  isValidatorCall,
-} from '../src/server/discovery/audit/privilege-tier-lattice.ts'
+import { denyGateShape } from '../src/server/discovery/audit/privilege-tier-lattice.ts'
 import { buildSinkCallGraph } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 
@@ -67,7 +66,13 @@ describe('validator false-dominance: resource binding needs principal x caller t
       undefined,
     )
     assert.equal(shapeOf('await assertValid(input.id, IdSchema)', 'assertValid'), undefined)
-    assert.ok(isValidatorCall(callIn(parse('z.string().parse(input.id)'), 'z.string().parse')))
+    assert.equal(
+      shapeOf(
+        'const v = z.string().parse(input.id)\nif (!v) throw new Error()',
+        'z.string().parse',
+      ),
+      undefined,
+    )
   })
   it('a principal / session root plus a caller target binds the resource', () => {
     assert.deepEqual(
@@ -100,55 +105,82 @@ describe('validator false-dominance: resource binding needs principal x caller t
       false,
     )
   })
-  it('parameter lineage: membership on input.organizationId never joins input.environmentId', () => {
-    const sf = parse(
-      'await checkMembership(ctx.user.id, input.organizationId)\n' +
-        'return db.webhook.findUnique({ where: { id: input.environmentId } })',
+  it('principal provenance: a request-envelope member beside a caller container is context (`req.user.id`)', () => {
+    const tainted = new Set(['req'])
+    const body = 'const { id } = req.body\nawait assertMember(req.user.id, req.params.id)'
+    assert.equal(shapeOf(body, 'assertMember', tainted)?.bindsResource, true)
+    // No envelope evidence and no taint: unknown provenance never counts as a principal (conservative).
+    assert.equal(
+      shapeOf('await assertMember(me.id, target.id)', 'assertMember')?.bindsResource,
+      false,
     )
-    const tainted = new Set(['input'])
-    const gate = paramLineages(callIn(sf, 'checkMembership'), tainted)
-    const sink = paramLineages(callIn(sf, 'db.webhook.findUnique'), tainted)
-    assert.deepEqual([...gate], ['input.organizationId'])
-    assert.equal(lineagesIntersect(gate, sink), false)
-    assert.equal(lineagesIntersect(new Set(['input']), sink), true)
-    const report = analyzeGuardAndWherePredicates({
-      scopes: [{ node: sf, tainted }],
-      sink: { node: callIn(sf, 'db.webhook.findUnique'), tainted },
-    })
-    assert.equal(report.lineageBoundGates, 0)
-    assert.equal(report.unjoinedGates, 1)
+  })
+  it('parameter lineage: membership on input.organizationId never joins input.environmentId', () => {
+    const report = (gateArg: string) => {
+      const sf = parse(
+        `await checkMembership(ctx.user.id, ${gateArg})\n` +
+          'return db.webhook.findUnique({ where: { id: input.environmentId } })',
+      )
+      const tainted = new Set(['input'])
+      return analyzeGuardAndWherePredicates({
+        scopes: [{ node: sf, tainted }],
+        sink: { node: callIn(sf, 'db.webhook.findUnique'), tainted },
+      })
+    }
+    const disjoint = report('input.organizationId')
+    assert.equal(disjoint.lineageBoundGates, 0)
+    assert.equal(disjoint.unjoinedGates, 1)
+    // Positive twin: the gate binds the sink's own lineage (or its whole-object prefix).
+    assert.equal(report('input.environmentId').lineageBoundGates, 1)
+    assert.equal(report('input').lineageBoundGates, 1)
   })
 })
 
-describe('disjunctive OR-branch analyzer', () => {
-  it('flags OR arms / nullish fallbacks lacking principal binding', () => {
+const disjunctive = (text: string, tainted?: ReadonlySet<string>): boolean => {
+  const sf = ts.createSourceFile('p.ts', `(${text})`, ts.ScriptTarget.Latest, true)
+  return analyzeGuardAndWherePredicates({ scopes: [{ node: sf, tainted }] }).disjunctive.length > 0
+}
+
+describe('disjunctive OR-branch analyzer (AST taint provenance, zero name vocabulary)', () => {
+  it('flags OR arms / nullish fallbacks reading caller input with no context binding', () => {
+    const where = 'db.doc.findMany({ where: { OR: [{ userId }, { teamId }] } })'
+    assert.equal(disjunctive(where, new Set(['userId', 'teamId'])), true)
+    assert.equal(disjunctive(where, new Set(['teamId'])), true) // the untainted `userId` arm is context
+    assert.equal(disjunctive('({ teamId: input.teamId ?? ctx.teamId })'), true)
     assert.equal(
-      hasDisjunctiveUnscopedBranch('db.doc.findMany({ where: { OR: [{ userId }, { teamId }] } })'),
+      disjunctive('({ where: { $or: [{ ownerId: ctx.user.id }, { id: input.id }] } })'),
       true,
     )
-    assert.equal(hasDisjunctiveUnscopedBranch('({ teamId: input.teamId ?? ctx.teamId })'), true)
     assert.equal(
-      hasDisjunctiveUnscopedBranch(
-        '({ where: { $or: [{ ownerId: ctx.user.id }, { id: input.id }] } })',
-      ),
+      disjunctive('repo.find({ where: [{ id: input.id }, { ownerId: ctx.user.id }] })'),
       true,
     )
   })
-  it('suppresses conjunctive scope and principal-pinned / static arms', () => {
+  it('clean twins: conjunctive scope, context-pinned / static arms and unknown provenance stay suppressed', () => {
     assert.equal(
-      hasDisjunctiveUnscopedBranch(
-        'db.doc.findFirst({ where: { AND: [{ id, organizationId }] } })',
-      ),
+      disjunctive('db.doc.findFirst({ where: { AND: [{ id, organizationId }] } })'),
       false,
     )
     const pinned =
       '({ where: { OR: [{ ownerId: ctx.user.id }, { members: { some: { userId: ctx.user.id } } }] } })'
-    assert.equal(hasDisjunctiveUnscopedBranch(pinned), false)
+    assert.equal(disjunctive(pinned), false)
     assert.equal(
-      hasDisjunctiveUnscopedBranch('({ where: { OR: [{ userId }, { isPublic: true }] } })'),
+      disjunctive('({ where: { OR: [{ userId }, { isPublic: true }] } })', new Set()),
       false,
     )
-    assert.equal(hasDisjunctiveUnscopedBranch('if (!a || !b) throw new Error()'), false)
+    // Bare names with no taint: provenance unknown, never guessed from the identifier (`userId` / `teamId`).
+    assert.equal(disjunctive('db.doc.findMany({ where: { OR: [{ userId }, { teamId }] } })'), false)
+    assert.equal(disjunctive('if (!a || !b) throw new Error()'), false)
+  })
+  it('a request-envelope member (`req.user.id` beside `req.body`) binds the arm to context', () => {
+    const fn = (arm: string): string =>
+      `function h(req) { const b = req.body; return db.doc.findMany({ where: { OR: [{ ownerId: req.user.id }, ${arm}] } }) }`
+    const tainted = new Set(['req', 'b'])
+    assert.equal(disjunctive(fn('{ teamId: req.body.teamId }'), tainted), true)
+    assert.equal(
+      disjunctive(fn('{ sharedWith: { some: { userId: req.user.id } } }'), tainted),
+      false,
+    )
   })
   it('reaches guard bodies upward: inline middleware, named middleware, guard-class canActivate', () => {
     const sf = ts.createSourceFile(
@@ -235,7 +267,7 @@ describe('4-hop cross-package sink reach', () => {
   })
 })
 
-describe('240-char guard decorator labels', () => {
+describe('registered guard decorator label ceiling', () => {
   it('keeps a long multi-argument permission decorator whole', () => {
     const flags = Array.from({ length: 8 }, (_, i) => `PermissionFlag.SETTING_${i}`).join(', ')
     const res = extractRouteGuardIR({
@@ -251,7 +283,24 @@ describe('240-char guard decorator labels', () => {
     assert.ok(rec)
     const label = rec.guardChain.find(l => l.startsWith('SettingsGuard('))
     assert.ok(label, `chain: ${rec.guardChain.join(' | ')}`)
-    assert.ok(label.length > 96 && label.length <= 240)
+    assert.ok(label.length > 96 && label.length <= ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars)
     assert.ok(label.includes('SETTING_7'))
+  })
+  it('counts a guard label clipped past the registered ceiling (never silent)', () => {
+    const flags = Array.from({ length: 40 }, (_, i) => `PermissionFlag.SETTING_${i}`).join(', ')
+    const before = guardLabelClipCount()
+    const res = extractRouteGuardIR({
+      files: new Map([
+        [
+          'src/big.controller.ts',
+          `@Controller('big')\nexport class BigController {\n` +
+            `  @Get() @UseGuards(SettingsGuard(${flags})) list() {}\n}\n`,
+        ],
+      ]),
+    })
+    const rec = res.records.find(r => r.opKey === 'http:GET /big')
+    assert.ok(rec)
+    assert.ok(rec.guardChain.every(l => l.length <= ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars))
+    assert.ok(guardLabelClipCount() > before)
   })
 })

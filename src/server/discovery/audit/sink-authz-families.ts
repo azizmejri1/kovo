@@ -11,12 +11,11 @@ import type { AuthHypothesisExtra } from './sink-auth-family.ts'
 import * as dao from './data-access-obligations.ts'
 import * as cg from './sink-callgraph-binder.ts'
 import type * as sei from './sink-entry-index.ts'
-import * as pf from './sink-polyglot-families.ts'
 import type { RouteMatchTier } from './sink-template-compile.ts'
 import type { SinkEntrypointKind, SinkHypothesisKind } from './sink-hypothesis-compiler.ts'
-import { isSensitiveReadText, surfaceCohortKey } from './policy-surface-cohorts.ts'
+import { denies } from './privilege-tier-lattice.ts'
+import { surfaceCohortKey } from './policy-surface-cohorts.ts'
 
-const { norm, has, STEP_UP_CALL, FACTOR_KEYS } = pf
 const PK_OPS = new Set(
   'findUnique findUniqueOrThrow findFirst findFirstOrThrow update upsert delete findOne findOneBy'
     .split(' ')
@@ -24,14 +23,6 @@ const PK_OPS = new Set(
 )
 const WRITE_OPS = new Set('create createMany update updateMany upsert save insert'.split(' '))
 
-const FACTOR_CALLS = 'disable2fa disabletwofactor disablemfa removemfa disabletotp removetwofactor'
-  .split(' ')
-  .concat('deleteuser deleteaccount'.split(' '))
-const VERIFIED = 'emailverified verifiedemail isverified emailverifiedat verified'.split(' ')
-const IDENTITY_CTX = 'auth sso oauth callback invite signin login link saml oidc provider'.split(
-  ' ',
-)
-const LINK_MODELS = 'account identity membership member oauthaccount provider'.split(' ')
 export const EQ_OPS = new Set([
   ts.SyntaxKind.EqualsEqualsEqualsToken,
   ts.SyntaxKind.ExclamationEqualsEqualsToken,
@@ -223,22 +214,6 @@ function orBranches(where: ts.Node, sf: ts.SourceFile): ts.Node[] {
   const or = [...OR_KEYS].map(k => propOf(where, k, sf)).find(Boolean)
   return or && ts.isArrayLiteralExpression(or) ? [...or.elements] : []
 }
-/** A property whose value is not caller-controlled: untainted, or a principal path (`req.user.id`, `ctx.session`). */
-const principalBound = (
-  p: ts.ObjectLiteralElementLike,
-  tainted: ReadonlySet<string>,
-  sf: ts.SourceFile,
-): boolean => {
-  const v = ts.isPropertyAssignment(p)
-    ? p.initializer
-    : ts.isShorthandPropertyAssignment(p)
-      ? p.name
-      : p
-  return (
-    !taintedNames(v, tainted).length ||
-    /\.(?:user|session|auth|principal|currentUser)\b/.test(v.getText(sf))
-  )
-}
 const restOf = (where: ts.Node, sf: ts.SourceFile): ts.ObjectLiteralElementLike[] =>
   ts.isObjectLiteralExpression(where)
     ? where.properties.filter(p => !OR_KEYS.has(keyOf(p, sf)))
@@ -256,6 +231,10 @@ export function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
     const { r, sf, c, parts, op } = s
     const line = lineOf(sf, c)
     const dom = (names: string[]): boolean => dominated(new Set(names), e, g, c)
+    const guarded = (node: ts.Node) =>
+      g.guardPredicates(e.rec.sourceFile, e.rec.guardChain, e.reached, {
+        sink: { node, tainted: r.tainted },
+      })
     const stems = (n: ts.Node): number => dao.tenantStemsIn(n.getText(sf)).length
     if (/getRepository\w*$/.test(op) && c.arguments.some(a => stems(a) > 0)) {
       scopedRepos.add(resultVar(c) ?? '')
@@ -284,26 +263,26 @@ export function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
           ? []
           : ['id']
       const lookup = [...keys, ...ors.flatMap(b => keysOf(b, sf))]
-      const globalKey = (k: string): boolean =>
-        MUTATING_LOOKUP.has(op) && dao.isGlobalIdentifierKey(k, uniquesOf(g))
+      const uniqueKey = (k: string): boolean =>
+        MUTATING_LOOKUP.has(op) && dao.isSchemaUniqueKey(k, uniquesOf(g))
       const idKey = lookup.some(
-        k => (dao.isRowIdentifierKey(k) || globalKey(k)) && !dao.tenantStemOf(k),
+        k => (dao.isRowIdentifierKey(k) || uniqueKey(k)) && !dao.tenantStemOf(k),
       )
       const bound = taintedNames(where, r.tainted)
-      // A disjunctive branch scopes only by binding a tenant / owner key to a non-caller (principal) value.
-      const ownBranch = (b: ts.Node): boolean =>
-        ts.isObjectLiteralExpression(b)
-          ? b.properties.some(
-              p => Boolean(dao.tenantStemOf(keyOf(p, sf))) && principalBound(p, r.tainted, sf),
-            )
-          : stems(b) > 0
       const restScoped = keys.some(k => dao.tenantStemOf(k)) || rest.some(p => stems(p) > 0)
-      const unscoped = ors.length
-        ? !restScoped && !ors.every(ownBranch)
-        : !restScoped && !stems(where)
-      if (idKey && bound.length && unscoped && !dom([...bound, resultVar(c) ?? ''])) {
-        const why = `${op} in ${r.name} by caller id (${bound.join(', ')}) without a tenant predicate`
-        emit('unscoped_orm_access', r, line, bound, why)
+      if (idKey && bound.length && !restScoped) {
+        // Upward guard bodies + reach set (AST taint provenance): a caller-chosen `OR` arm of THIS where leaves it unscoped;
+        // a deny gate whose parameter lineage intersects the where's (and sits in no caller-chosen disjunction) binds it.
+        const report = guarded(where)
+        const callerArm = report.disjunctive.some(
+          d => within(d.node, where) || d.node === where.parent,
+        )
+        const unscoped = ors.length ? callerArm : !stems(where)
+        const bindsLineage = report.lineageBoundGates > 0
+        if (unscoped && !bindsLineage && !dom([...bound, resultVar(c) ?? ''])) {
+          const why = `${op} in ${r.name} by caller id (${bound.join(', ')}) without a tenant predicate`
+          emit('unscoped_orm_access', r, line, bound, why)
+        }
       }
     }
     const data = isPrisma ? propOf(arg0, 'data', sf) : c.arguments[op === 'update' ? 1 : 0]
@@ -315,36 +294,67 @@ export function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
       return !dom([leaf, `${leaf}Id`, ...dataNames.filter(n => dao.fieldStem(n) === stem)])
     })
     const why = `${op} in ${r.name} binds caller-supplied ${unbound.join(', ')} without a tenant ownership check`
-    if (unbound.length) emit('secondary_fk_binding', r, line, unbound, why)
+    if (unbound.length && guarded(data).lineageBoundGates === 0)
+      emit('secondary_fk_binding', r, line, unbound, why)
   }
 }
 
-const SHORT_STEP_UP = new Set(['otp', 'totp'])
-const LONG_STEP_UP = STEP_UP_CALL.filter(t => !SHORT_STEP_UP.has(t))
-const camelTokens = (s: string): string[] =>
-  s
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-/** Step-up callee: compound grammar by substring; the short `otp` / `totp` only as whole camel / snake tokens. */
-export const stepUpCallee = (callee: string): boolean =>
-  has(norm(callee), LONG_STEP_UP) || camelTokens(callee).some(t => SHORT_STEP_UP.has(t))
-/** Second-factor state: the shared `FACTOR_KEYS` plus `mfa*` / `passkey*` / `twoFactor*` and backup / recovery codes. */
-const factorKey = (k: string): boolean => {
-  const n = norm(k)
-  const prefixed = ['mfa', 'passkey', 'twofactor'].some(x => n.startsWith(x))
-  return FACTOR_KEYS.includes(n) || prefixed || /(?:backup|recovery)codes?$/.test(n)
+/** Recognized credential / crypto / OTP / WebAuthn / JWT library specifiers (package grammar, never app vocabulary). */
+const CRYPTO_LIBS: ReadonlySet<string> = new Set(
+  'otplib speakeasy bcrypt bcryptjs argon2 jose jsonwebtoken crypto node:crypto'.split(' '),
+)
+const isCryptoLib = (spec: string): boolean =>
+  CRYPTO_LIBS.has(spec) || spec.startsWith('@simplewebauthn/')
+const cryptoCache = new WeakMap<ts.SourceFile, ReadonlySet<string>>()
+/** Local bindings a module imports / requires from a recognized crypto library (`bcrypt`, `{ authenticator }`). */
+function cryptoBindings(sf: ts.SourceFile): ReadonlySet<string> {
+  const hit = cryptoCache.get(sf)
+  if (hit) return hit
+  const out = new Set<string>()
+  const names = (b: ts.BindingName | ts.NamedImportBindings | undefined): void => {
+    if (!b) return
+    if (ts.isIdentifier(b) || ts.isNamespaceImport(b))
+      out.add(ts.isIdentifier(b) ? b.text : b.name.text)
+    else if (ts.isNamedImports(b)) b.elements.forEach(el => out.add(el.name.text))
+    else b.elements.forEach(el => ts.isBindingElement(el) && names(el.name))
+  }
+  for (const st of sf.statements) {
+    const imp = ts.isImportDeclaration(st) ? st : undefined
+    if (imp && ts.isStringLiteral(imp.moduleSpecifier) && isCryptoLib(imp.moduleSpecifier.text)) {
+      if (imp.importClause?.name) out.add(imp.importClause.name.text)
+      names(imp.importClause?.namedBindings)
+    }
+    for (const d of ts.isVariableStatement(st) ? st.declarationList.declarations : []) {
+      const init = d.initializer
+      const arg = init && ts.isCallExpression(init) ? init.arguments[0] : undefined
+      const req = init && ts.isCallExpression(init) && init.expression.getText(sf) === 'require'
+      if (req && arg && ts.isStringLiteral(arg) && isCryptoLib(arg.text)) names(d.name)
+    }
+  }
+  cryptoCache.set(sf, out)
+  return out
+}
+/** A call into a recognized crypto library (`bcrypt.compare(..)`, `authenticator.verify(..)`, `jwtVerify(..)`). */
+const cryptoCall = (s: Site): boolean => cryptoBindings(s.sf).has(s.parts[0] ?? '')
+/** The crypto call's outcome decides the flow: deny-gated (`if (!ok) throw`, `jwt.verify(t, k)`) or returned. */
+const decisive = (s: Site): boolean =>
+  gateCall(s.c, s.op) !== undefined ||
+  ts.isReturnStatement(s.c.parent) ||
+  (ts.isAwaitExpression(s.c.parent) && ts.isReturnStatement(s.c.parent.parent)) ||
+  ts.isArrowFunction(s.c.parent)
+/**
+ * Verification steps (structural, never a verb list): a decisive crypto-library call, or a call into a reached function
+ * that holds one (`verifyTotpCode(..)` wrapping `authenticator.verify`, an injected `auth.reauthenticate(..)`).
+ */
+function verificationSteps(sites: readonly Site[]): Site[] {
+  const direct = sites.filter(s => cryptoCall(s) && decisive(s))
+  const verifiers = new Set(direct.map(s => s.r.name))
+  return sites.filter(s => direct.includes(s) || (s.r.name !== s.op && verifiers.has(s.op)))
 }
 const TEARDOWN_OPS = new Set('delete deleteMany softDelete remove destroy'.split(' '))
-const FACTOR_WRITE_OPS = new Set([
-  ...WRITE_OPS,
-  'updateOne',
-  'findOneAndUpdate',
-  'findByIdAndUpdate',
-])
-/** `user` / `users` / `*user*Repository` receivers: the account aggregate itself. */
-const accountRepo = (recv: string): boolean =>
-  /^users?$/.test(norm(recv)) || /user\w*repo(?:sitory)?$/.test(norm(recv))
+const ROW_WRITE_OPS = new Set(
+  'update updateMany upsert updateOne findOneAndUpdate findByIdAndUpdate'.split(' '),
+)
 const BRANCH_OPS = new Set([
   ts.SyntaxKind.AmpersandAmpersandToken,
   ts.SyntaxKind.BarBarToken,
@@ -367,58 +377,48 @@ function armOf(n: ts.Node, fn: ts.Node): ts.Node {
   return fn
 }
 const within = (n: ts.Node, arm: ts.Node): boolean => n.pos >= arm.pos && n.end <= arm.end
-interface FactorSink {
+interface CredentialSink {
   readonly r: cg.ReachedFn
   readonly sf: ts.SourceFile
   readonly node: ts.Node
   readonly what: string
 }
 /** All-path dominance: the step-up runs before `sink` on every path (never a one-arm `if (hash) verify(..)`). */
-function dominates(step: Site, sink: FactorSink): boolean {
+function dominates(step: Site, sink: CredentialSink): boolean {
   const arm = armOf(step.c, step.r.node)
   if (step.r !== sink.r) return arm === step.r.node && step.r.depth <= sink.r.depth
   return step.c.end <= sink.node.getStart(sink.sf) && within(sink.node, arm)
 }
-/** Second-factor writes (call payloads, factor-model rows, `x.totpSecret = ..`) and account / factor teardown. */
-function factorSinks(e: Entry, sites: readonly Site[], g: cg.SinkCallGraph): FactorSink[] {
-  const named = FACTOR_CALLS.includes(norm(e.name)),
-    out: FactorSink[] = []
-  for (const { r, sf, c, parts, op } of sites) {
-    const recv = parts[parts.length - 2] ?? ''
+/**
+ * Credential-state mutations, structurally: a row write / teardown in a module that imports a recognized crypto library
+ * (the factor / password / key handling module), or a row write binding a schema-declared `@unique` column to caller data.
+ */
+function credentialSinks(sites: readonly Site[], uniques: ReadonlySet<string>): CredentialSink[] {
+  const out: CredentialSink[] = []
+  for (const { r, sf, c, op } of sites) {
+    const writes = ROW_WRITE_OPS.has(op),
+      tears = TEARDOWN_OPS.has(op)
+    if (!writes && !tears) continue
     const payloads = c.arguments.map(a => propOf(a, 'data', sf) ?? propOf(a, '$set', sf) ?? a)
-    const factorObj = (o: ts.Node): boolean =>
-      ts.isObjectLiteralExpression(o) && o.properties.some(p => factorKey(keyOf(p, sf)))
-    const writes = FACTOR_WRITE_OPS.has(op) && (factorKey(recv) || payloads.some(factorObj))
-    const tears = TEARDOWN_OPS.has(op) && (accountRepo(recv) || factorKey(recv) || named)
-    if (writes || tears || FACTOR_CALLS.includes(norm(op)))
-      out.push({
-        r,
-        sf,
-        node: c,
-        what: writes ? 'overwrites second-factor state' : 'tears down the account / a factor',
-      })
-  }
-  for (const r of e.reached) {
-    const sf = g.sourceFile(r.file)!
-    const visit = (n: ts.Node): void => {
-      const lhs =
-        ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
-          ? n.left
-          : undefined
-      if (lhs && ts.isPropertyAccessExpression(lhs) && factorKey(lhs.name.text))
-        out.push({ r, sf, node: n, what: 'overwrites second-factor state' })
-      ts.forEachChild(n, visit)
-    }
-    if (r.node.body) visit(r.node.body)
+    const uniqueWrite = (o: ts.Node): boolean =>
+      ts.isObjectLiteralExpression(o) &&
+      o.properties.some(
+        p => dao.isSchemaUniqueKey(keyOf(p, sf), uniques) && taintedNames(p, r.tainted).length > 0,
+      )
+    const what = writes
+      ? 'mutates credential / natural-key state'
+      : 'tears down a credential-bearing record'
+    if (cryptoBindings(sf).size > 0 || (writes && payloads.some(uniqueWrite)))
+      out.push({ r, sf, node: c, what })
   }
   return out
 }
 export function stepUpFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
   const sites = sitesOf(e, g),
-    steps = sites.filter(s => stepUpCallee(s.callee))
-  for (const sink of factorSinks(e, sites, g)) {
+    steps = verificationSteps(sites)
+  for (const sink of credentialSinks(sites, uniquesOf(g))) {
     if (steps.some(s => dominates(s, sink))) continue
-    const why = `${sink.r.name} ${sink.what} without a step-up (TOTP / re-auth) check on every path`
+    const why = `${sink.r.name} ${sink.what} without a dominating crypto-library verification (step-up) on every path`
     return emit('step_up_factor_omission', sink.r, lineOf(sink.sf, sink.node), [], why)
   }
 }
@@ -426,32 +426,67 @@ export function stepUpFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
 /** Name a reference expression ends in (`profile.email` / `email` -> `email`). */
 const refName = (a: ts.Expression): string =>
   ts.isPropertyAccessExpression(a) ? a.name.text : ts.isIdentifier(a) ? a.text : ''
-
+/** A condition beyond bare presence (`if (existing)`): a comparison or a member read (`row.emailVerified`). */
+const verifyingCondition = (cond: ts.Expression): boolean => {
+  let found = false
+  const visit = (n: ts.Node): void => {
+    if (
+      ts.isPropertyAccessExpression(n) ||
+      (ts.isBinaryExpression(n) && EQ_OPS.has(n.operatorToken.kind))
+    )
+      found = true
+    if (!found) ts.forEachChild(n, visit)
+  }
+  visit(cond)
+  return found
+}
+/** `c` runs only under a verifying condition: an enclosing `if` / `&&` arm, or an earlier deny gate in its function. */
+function verifiedAt(c: ts.Node, fn: ts.Node): boolean {
+  for (let child: ts.Node = c, p = c.parent; p && p !== fn; child = p, p = p.parent) {
+    if (ts.isIfStatement(p) && child !== p.expression && verifyingCondition(p.expression))
+      return true
+    const and =
+      ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        ? p
+        : undefined
+    if (and && child === and.right && verifyingCondition(and.left)) return true
+  }
+  let gated = false
+  const visit = (n: ts.Node): void => {
+    if (n.pos >= c.pos) return
+    if (ts.isIfStatement(n) && denies(n.thenStatement) && verifyingCondition(n.expression))
+      gated = true
+    if (!gated) ts.forEachChild(n, visit)
+  }
+  visit(fn)
+  return gated
+}
+/**
+ * Unverified identity merge, structurally: a row located by a schema-declared `@unique` natural key bound to caller input
+ * (`where: { email: profile.email }`, `getByX(profile.email)`) is then bound together with OTHER caller data in one
+ * payload (`link({ userId: existing.id, provider: profile.provider })`), with no verifying condition / deny gate and no
+ * dominating crypto-library verification in between.
+ */
 export function identityFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
-  if (!has(norm(`${e.rec.sourceFile} ${e.name} ${e.operationKey}`), IDENTITY_CTX)) return
-  if (e.reached.some(r => has(norm(r.node.getText(g.sourceFile(r.file)!)), VERIFIED))) return
-  const located = new Set<string>()
-  for (const { r, sf, c, parts, op } of sitesOf(e, g)) {
-    const model = norm(parts[parts.length - 2] ?? '')
-    const arg0 = objArg(c)
-    const where = propOf(arg0, 'where', sf)
-    // Located by email: a `where: { email }` user lookup, or any lookup call taking an `email` reference argument.
-    const byKey = model === 'user' && where && keysOf(where, sf).includes('email')
-    if (byKey || c.arguments.some(a => refName(a) === 'email')) {
-      located.add(resultVar(c) ?? '')
+  const uniques = uniquesOf(g)
+  if (!uniques.size) return
+  const sites = sitesOf(e, g),
+    steps = verificationSteps(sites)
+  const located = new Map<string, string>() // located local -> the unique key it was looked up by
+  for (const s of sites) {
+    const { r, sf, c } = s
+    const where = propOf(objArg(c), 'where', sf)
+    const keyed = (n: ts.Node, key: string): boolean =>
+      dao.isSchemaUniqueKey(key, uniques) && taintedNames(n, r.tainted).length > 0
+    const props = where && ts.isObjectLiteralExpression(where) ? where.properties : []
+    const key =
+      props.map(p => keyOf(p, sf)).find((k, i) => keyed(props[i]!, k)) ??
+      c.arguments.map(refName).find((k, i) => keyed(c.arguments[i]!, k))
+    if (key !== undefined) {
+      located.set(resultVar(c) ?? '', key)
       continue
     }
     if (!located.size) continue
-    const linkModel = LINK_MODELS.includes(model) && (op === 'create' || op === 'upsert')
-    const data = propOf(arg0, 'data', sf)
-    const relWrite = (p: ts.ObjectLiteralElementLike): boolean => {
-      const v = propOf(data, keyOf(p, sf), sf)
-      return Boolean(propOf(v, 'create', sf) ?? propOf(v, 'connect', sf))
-    }
-    const nested =
-      op === 'update' &&
-      model === 'user' &&
-      Boolean(data && ts.isObjectLiteralExpression(data) && data.properties.some(relWrite))
     // A payload binding the located row to caller-supplied identity data (`link({ userId: existing.id, ...profile })`).
     const binds = c.arguments.some(a => {
       const ids = ts.isObjectLiteralExpression(a) ? dao.identifiersIn(a.getText(sf)) : []
@@ -459,9 +494,11 @@ export function identityFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void 
         ids.some(id => located.has(id)) && ids.some(id => r.tainted.has(id) && !located.has(id))
       )
     })
-    if (!(linkModel || nested || binds)) continue
-    const why = `${r.name} links an existing user located by email without an email-verified check`
-    return emit('unverified_identity_merge', r, lineOf(sf, c), ['email'], why)
+    const sink = { r, sf, node: c, what: '' }
+    if (!binds || verifiedAt(c, r.node) || steps.some(st => dominates(st, sink))) continue
+    const keys = [...new Set(located.values())]
+    const why = `${r.name} binds a row located by caller-supplied unique key(s) to caller identity data without verification`
+    return emit('unverified_identity_merge', r, lineOf(sf, c), keys, why)
   }
 }
 
@@ -480,17 +517,15 @@ function cohortOf(e: Entry, files: ReadonlyMap<string, string>): string {
   }
   return surfaceCohortKey({ ...surface, routeHint: hint }, files.get(r.sourceFile)?.split('\n'))
 }
-/** Guard-tier divergence per cohort: mutations vs admin-tier sibling mutations; sensitive reads vs guarded siblings. */
+/** Guard-tier divergence per cohort x operation class: mutations vs admin-tier siblings, reads vs tenant-guarded siblings. */
 export function roleTierFamily(
   entries: readonly Entry[],
   files: ReadonlyMap<string, string>,
   mk: (e: Entry) => Emit,
 ): void {
   const groups = new Map<string, Map<string, Entry>>()
-  for (const e of entries.filter(
-    x => x.mutation || isSensitiveReadText(`${x.name} ${x.rec.pathTemplate}`),
-  )) {
-    const key = cohortOf(e, files)
+  for (const e of entries) {
+    const key = `${e.mutation ? 'mutation' : 'read'}|${cohortOf(e, files)}` // structural cohort x operation class
     const group = groups.get(key) ?? new Map<string, Entry>()
     const at = e.rec.handler ?? { file: e.rec.sourceFile, line: e.rec.line }
     const loc = `${at.file}:${at.line}`
@@ -499,10 +534,9 @@ export function roleTierFamily(
   const admin = cg.tierRank('tenant_admin_or_owner'),
     member = cg.tierRank('tenant_member')
   for (const group of groups.values()) {
-    const hs = [...group.values()],
-      muts = hs.filter(s => s.mutation)
+    const hs = [...group.values()]
     for (const e of hs) {
-      const sibs = (e.mutation ? muts : hs).filter(s => s !== e),
+      const sibs = hs.filter(s => s !== e),
         bar = e.mutation ? admin : member
       const strong = sibs.filter(s => cg.tierRank(s.tier) >= bar)
       if (!strong.length || strong.length * 2 < sibs.length || cg.tierRank(e.tier) >= bar) continue

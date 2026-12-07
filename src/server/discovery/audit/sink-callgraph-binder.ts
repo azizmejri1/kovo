@@ -24,7 +24,7 @@ import {
 } from './guard-predicate-ast.ts'
 import * as ptl from './privilege-tier-lattice.ts'
 import { isFn, NON_CALLER_PARAMS, recordReachedTaint } from './privilege-tier-lattice.ts'
-export { consumesTaint, lineagesIntersect, paramLineages } from './guard-predicate-ast.ts'
+export { consumesTaint } from './guard-predicate-ast.ts'
 export {
   denyGateShape,
   guardChainEvidence,
@@ -170,11 +170,15 @@ export interface SinkCallGraph {
   fanoutTruncatedEntries(): number
   /** Property names of the decorated DTO classes (`@InputType` / class-validator) bound by `fn`'s input parameters. */
   inputDtoKeys(rel: string, fn: ts.FunctionLikeDeclaration): string[]
-  /** Upward guard bodies of `guardChain` (resolved from `rel`) + `reached` functions: disjunctive-scope analysis. */
+  /**
+   * Upward guard bodies of `guardChain` (resolved from `rel`) + `reached` functions: caller-chosen disjunctions, and -
+   * given a `sink` (node + its caller taint) - deny gates split by whether their parameter lineage binds the sink.
+   */
   guardPredicates(
     rel: string,
     guardChain: readonly string[],
     reached: readonly ReachedFn[],
+    opts?: { readonly sink?: GuardPredicateSink },
   ): GuardPredicateReport
 }
 
@@ -303,15 +307,26 @@ function propagate(fn: ts.FunctionLikeDeclaration, seed: Set<string>): Set<strin
   if (fn.body) visit(fn.body)
   return seed
 }
-/** Upward guard bodies of `chain` (via `resolve`) plus the `reached` functions -> disjunctive-scope report. */
+/** The sink a guard-predicate report splits deny-gate lineage against. */
+export type GuardPredicateSink = { readonly node: ts.Node; readonly tainted: ReadonlySet<string> }
+/** Upward guard bodies of `chain` (via `resolve`) plus the `reached` functions -> disjunctive-scope + lineage report. */
 function guardPredicateReport(
-  resolve: GuardBodyResolver,
-  chain: readonly string[],
+  bodies: readonly ts.FunctionLikeDeclaration[],
   reached: readonly ReachedFn[],
+  sink: GuardPredicateSink | undefined,
 ): GuardPredicateReport {
-  const bodies = reachGuardBodies(chain, resolve)
   const scopes = [...bodies.map(node => ({ node })), ...reached]
-  return analyzeGuardAndWherePredicates({ scopes, guardBodies: bodies.length })
+  return analyzeGuardAndWherePredicates({ scopes, guardBodies: bodies.length, sink })
+}
+/** Guard bodies per `rel` + chain, resolved once per call graph (every sink of an entry shares them). */
+function guardBodiesMemo(resolver: (rel: string) => GuardBodyResolver) {
+  const memo = new Map<string, readonly ts.FunctionLikeDeclaration[]>()
+  return (rel: string, chain: readonly string[]): readonly ts.FunctionLikeDeclaration[] => {
+    const key = `${rel}\u0000${chain.join('\u0000')}`
+    const hit = memo.get(key) ?? reachGuardBodies(chain, resolver(rel))
+    memo.set(key, hit)
+    return hit
+  }
 }
 
 /** `package.json` / `tsconfig.json` via the TS JSONC parser (comments tolerated; malformed -> `{}`). */
@@ -601,10 +616,10 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     }
     return out
   }
-  const guardResolver = (rel: string) => (ident: string, member?: string) => {
+  const guardBodies = guardBodiesMemo(rel => (ident, member) => {
     const t = fileOfIdent(rel, ident)
     return t && t.name !== '*' ? declsNamed(t.file, member ?? t.name) : []
-  }
+  })
   return {
     files: texts,
     sourceFile,
@@ -612,7 +627,7 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     reach,
     fanoutTruncatedEntries: () => fanoutTruncated,
     inputDtoKeys,
-    guardPredicates: (rel, chain, reached) =>
-      guardPredicateReport(guardResolver(rel), chain, reached),
+    guardPredicates: (rel, chain, reached, opts) =>
+      guardPredicateReport(guardBodies(rel, chain), reached, opts?.sink),
   }
 }

@@ -1,10 +1,11 @@
 /**
  * Cross-file Surface Cohorts + role-lattice amplification (defensive white-box QA, `$0` LLM). A cohort groups handlers
  * of one visible surface across files: REST mount prefix (incl. `@Controller`), GraphQL root entity (every `@Resolver`
- * of one entity), tRPC (sub-)router over split procedure files, or a `'use server'` action family. ADVISORY leads only
- * (never kernel premises): `privilege_lattice_amplification` (a sub_admin-admitting guard on a tier >= 3 authority
- * mutation) and `cohort_guard_divergence` (an unguarded sensitive multi-record read while >= 50% of its cohort siblings
- * enforce a guard). Also hosts the route-table grammar and tRPC router-dir keys (grammar only; roles are injected).
+ * of one entity), tRPC (sub-)router over split procedure files, or a `'use server'` action family; leads compare only
+ * siblings of one operation class (read vs mutation). ADVISORY leads only (never kernel premises), structural geometry
+ * only (zero domain vocabulary): `cohort_guard_divergence` (no explicit guard while >= 50% of cohort siblings carry one)
+ * and `privilege_lattice_amplification` (a strictly wider admitted role set than its role-guarded siblings, by set
+ * inclusion). Also hosts the route-table grammar and tRPC router-dir keys (grammar only; roles are injected).
  */
 import { identifiersIn, type RepoSourceFile } from './data-access-obligations.ts'
 import { stripStrings } from './policy-callee-guards.ts'
@@ -129,10 +130,8 @@ export interface SurfaceCohortUnit {
   readonly isServerAction: boolean
   readonly read: boolean
   readonly tier: GuardStrengthTier
-  /** Privileged roles admitted by each resolved guard (one list per guard; guards compose with AND). */
+  /** Roles admitted by each resolved guard (one list per guard; guards compose with AND). */
   readonly guardRoles: readonly (readonly string[])[]
-  /** Extractor verdict: a tier >= 3 authority mutation (tenant teardown, role / permission grant, SSO / key config). */
-  readonly authoritySurface: boolean
 }
 const SUFFIXES =
   'controller controllers resolver resolvers router routes route service handler api index'
@@ -193,6 +192,7 @@ export interface SurfaceCohortLead {
   readonly kind: SurfaceCohortLeadKind
   /** Upstream lead only: never a kernel role premise, never a host role premise. */
   readonly advisory: true
+  /** Structural cohort x operation class (`read|rest|/api/projects`, `mutation|graphql|project`). */
   readonly cohort: string
   readonly file: string
   readonly line: number
@@ -201,48 +201,37 @@ export interface SurfaceCohortLead {
   readonly routeHint?: string
   readonly nextActionId?: string
   readonly guardStrengthTier: GuardStrengthTier
-  /** `privilege_lattice_amplification`: lowest lattice tier the handler's guard admits (sub_admin = 2.5). */
-  readonly latticeTier?: number
+  readonly read: boolean
+  /** `privilege_lattice_amplification`: roles this handler admits beyond its strictly narrower guarded siblings. */
+  readonly widerRoles?: readonly string[]
   readonly guardedSiblings: readonly string[]
   readonly summary: string
 }
 export interface SurfaceCohortTools {
-  /** Strict lattice tier of a canonical role (owner 4 > admin 3 > sub_admin 2.5 > member 2 > viewer 1). */
-  readonly latticeTierOf: (role: string) => number | undefined
   readonly leadId: (seed: string) => string
   readonly linesOf: (rel: string) => readonly string[] | undefined
   readonly maxLeads: number
 }
-const SUB_ADMIN_TIER = 2.5
-const AUTHORITY_TIER = 3
-/** Token / scope / identity-provider objects: authority surfaces beyond the extractor's tenant-privileged grammar. */
-const AUTHORITY_WORDS: ReadonlySet<string> = new Set(['token', 'tokens', 'scope', 'scopes', 'idp'])
-/** Multi-record / activity / timeline / metadata reads (sensitive aggregate reads). */
-const READS =
-  'activity activities timeline metadata history audit log logs events feed export list all search'
-const SENSITIVE_READ_WORDS: ReadonlySet<string> = new Set(READS.split(' '))
 const GUARDED_TIERS = new Set<GuardStrengthTier>(['weak_perm', 'role_perm', 'owner_only'])
 
-/** Lowest tier each guard admits; guards compose with AND, so the handler admits the strictest of them. */
-function admittedTier(
-  u: SurfaceCohortUnit,
-  tierOf: SurfaceCohortTools['latticeTierOf'],
-): number | undefined {
-  let tier: number | undefined
-  for (const roles of u.guardRoles) {
-    const tiers = roles.map(tierOf).filter((t): t is number => t !== undefined)
-    if (tiers.length) tier = Math.max(tier ?? 0, Math.min(...tiers))
-  }
-  return tier
+/** Role set a handler admits: the intersection of its role-naming guards (guards compose with AND); else undefined. */
+function admittedRoles(u: SurfaceCohortUnit): ReadonlySet<string> | undefined {
+  let set: Set<string> | undefined
+  for (const roles of u.guardRoles.filter(r => r.length > 0))
+    set = new Set(set ? [...set].filter(r => roles.includes(r)) : roles)
+  return set
 }
-const isAuthority = (u: SurfaceCohortUnit): boolean =>
-  u.authoritySurface || (!u.read && nameWords(u.name).some(w => AUTHORITY_WORDS.has(w)))
-export const isSensitiveReadText = (text: string): boolean =>
-  nameWords(text).some(w => SENSITIVE_READ_WORDS.has(w))
-const isSensitiveRead = (u: SurfaceCohortUnit): boolean =>
-  u.read && isSensitiveReadText(`${u.name} ${u.routeHint ?? ''}`)
+/** `a` strictly inside `b`: every role `a` admits, `b` admits too, and `b` admits more (pure set inclusion). */
+const strictSubset = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
+  a.size < b.size && [...a].every(x => b.has(x))
 
-/** Advisory cohort leads (lattice amplification + cross-file read-guard divergence), bounded by `maxLeads`. */
+/**
+ * Advisory cohort leads by structural cohort geometry only (cohort = surface key x read / mutation class; zero domain
+ * vocabulary), bounded by `maxLeads`:
+ *  - `cohort_guard_divergence`: a handler with no explicit authz / role guard while >= 50% of its cohort siblings carry one;
+ *  - `privilege_lattice_amplification`: a role-guarded handler admitting a strictly wider role set (`S_sib ⊂ S_u`) than
+ *    >= 50% of its role-guarded cohort siblings.
+ */
 export function extractSurfaceCohortLeads(
   units: readonly SurfaceCohortUnit[],
   tools: SurfaceCohortTools,
@@ -250,7 +239,7 @@ export function extractSurfaceCohortLeads(
   const cohorts = new Map<string, SurfaceCohortUnit[]>()
   const keyOf = new Map<SurfaceCohortUnit, string>()
   for (const u of units) {
-    const key = surfaceCohortKey(u, tools.linesOf(u.file))
+    const key = `${u.read ? 'read' : 'mutation'}|${surfaceCohortKey(u, tools.linesOf(u.file))}`
     keyOf.set(u, key)
     cohorts.set(key, [...(cohorts.get(key) ?? []), u])
   }
@@ -258,8 +247,9 @@ export function extractSurfaceCohortLeads(
   const lead = (
     u: SurfaceCohortUnit,
     kind: SurfaceCohortLeadKind,
-    sibs: readonly string[],
+    sibs: readonly SurfaceCohortUnit[],
     why: string,
+    widerRoles?: readonly string[],
   ) =>
     all.push({
       id: `cohort_${tools.leadId(`${kind}:${u.file}:${u.line}:${u.name}`)}`,
@@ -273,25 +263,38 @@ export function extractSurfaceCohortLeads(
       ...(u.routeHint ? { routeHint: u.routeHint } : {}),
       ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
       guardStrengthTier: u.tier,
-      ...(kind === 'privilege_lattice_amplification' ? { latticeTier: SUB_ADMIN_TIER } : {}),
-      guardedSiblings: sibs,
+      read: u.read,
+      ...(widerRoles ? { widerRoles } : {}),
+      guardedSiblings: sibs.map(s => s.name),
       summary: why,
     })
-  for (const u of units) {
-    if (admittedTier(u, tools.latticeTierOf) !== SUB_ADMIN_TIER || !isAuthority(u)) continue
-    const why = `${u.name} admits a sub_admin role (tier ${SUB_ADMIN_TIER}) yet mutates a tier >= ${AUTHORITY_TIER} authority surface`
-    lead(u, 'privilege_lattice_amplification', [], why)
-  }
   for (const [key, hs] of cohorts) {
     for (const u of hs) {
-      if (!isSensitiveRead(u) || GUARDED_TIERS.has(u.tier)) continue
-      const sibs = hs.filter(s => s !== u),
-        guarded = sibs.filter(s => GUARDED_TIERS.has(s.tier))
-      if (!guarded.length || guarded.length * 2 < sibs.length) continue
-      const files = new Set(guarded.map(s => s.file)).size
-      const why = `${u.name} reads ${key} with ${u.tier} while ${guarded.length}/${sibs.length} cohort sibling(s) in ${files} file(s) enforce a guard`
-      const names = guarded.map(s => s.name)
-      lead(u, 'cohort_guard_divergence', names, why)
+      const sibs = hs.filter(s => s !== u)
+      if (!GUARDED_TIERS.has(u.tier)) {
+        const guarded = sibs.filter(s => GUARDED_TIERS.has(s.tier))
+        if (!guarded.length || guarded.length * 2 < sibs.length) continue
+        const files = new Set(guarded.map(s => s.file)).size
+        const why = `${u.name} (${key}) enforces ${u.tier} while ${guarded.length}/${sibs.length} cohort sibling(s) in ${files} file(s) enforce a guard`
+        lead(u, 'cohort_guard_divergence', guarded, why)
+        continue
+      }
+      const mine = admittedRoles(u)
+      const roleSibs = sibs.flatMap(s => {
+        const r = admittedRoles(s)
+        return r ? [{ s, r }] : []
+      })
+      const narrower = mine ? roleSibs.filter(x => strictSubset(x.r, mine)) : []
+      if (!mine || !narrower.length || narrower.length * 2 < roleSibs.length) continue
+      const wider = [...mine].filter(r => !narrower.some(x => x.r.has(r)))
+      const why = `${u.name} (${key}) admits {${[...mine].join(', ')}} while ${narrower.length}/${roleSibs.length} role-guarded cohort sibling(s) admit a strict subset`
+      lead(
+        u,
+        'privilege_lattice_amplification',
+        narrower.map(x => x.s),
+        why,
+        wider,
+      )
     }
   }
   return { leads: all.slice(0, tools.maxLeads), truncated: all.length > tools.maxLeads }
