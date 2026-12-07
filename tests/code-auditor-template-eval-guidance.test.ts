@@ -129,6 +129,8 @@ describe('code auditor template / expression evaluation guidance', () => {
 
   it('a blueprint emitted as guided is accepted and briefs the hunter with the compute_expr proof path', async () => {
     const run = await runAuditor([
+      // Gate A read anchor: a blueprint cites a sink file the auditor read this run.
+      { tool: 'read_source', callId: 'r1', path: 'src/render/SearchHandler.java' },
       {
         tool: 'emit_blueprint',
         vulnClass: 'ssti',

@@ -35,7 +35,8 @@ import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { RUN_SANDBOX_SCRIPT_PI_TOOL } from './sandbox-repl.ts'
 import { VERIFY_FINDING_PI_TOOL } from './tools/verify-finding.ts'
-import { EMIT_BLUEPRINT_TOOL } from './code-auditor-worker.ts'
+import { READ_CALL_CHAIN_TOOL } from './code-auditor-callchain-pack.ts'
+import { EMIT_BLUEPRINT_TOOL } from './code-auditor-emit.ts'
 import {
   HTTP_SEND_TOOL,
   INSPECT_EXCHANGE_TOOL,
@@ -132,6 +133,7 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
   GREP_SOURCE_TOOL,
   REPO_BASH_TOOL,
   CODE_GRAPH_TOOL,
+  READ_CALL_CHAIN_TOOL,
   EMIT_BLUEPRINT_TOOL,
   COMPLETE_TOOL,
 ]

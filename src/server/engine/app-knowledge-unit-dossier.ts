@@ -28,7 +28,7 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeStaticSurface,
 } from './app-knowledge-index.ts'
-import { hypothesisRouteKeys } from './code-auditor-nudges.ts'
+import { hypothesisRouteKeys } from './sink-hypothesis-route-keys.ts'
 import { getServerActionShapes, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'

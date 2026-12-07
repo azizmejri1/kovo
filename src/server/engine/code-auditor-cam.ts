@@ -1,0 +1,365 @@
+/**
+ * C30 Code-Auditor Mission Queue (CAM) runtime: THE single white-box audit path.
+ *
+ * `planCodeAuditorMissions` splits the run's static surface (route IR guard origins, sink hypotheses, authorization
+ * entries + advisory policy leads) into bounded Tier A/B/C missions; an `ElasticMissionScheduler` leases them to
+ * ephemeral mission workers (`runCodeAuditorMission`, `code-auditor-worker.ts`) under the governor share, the
+ * mission USD share, blueprint-queue backpressure and the wall clock. Every worker shares one admission ledger
+ * (`code-auditor-emit.ts`: Gate A + Gate B). A kernel-confirmed finding that a CAM blueprint led to mints a Tier-D
+ * variant sweep over the vulnerable helper's / flawed guard's other call sites (`mintVariantSweepMission`).
+ *
+ * Run ports (raw reasoning driver, skeptic LLM, on-demand page fetch, code graph, USD / wall-clock budgets) ride a
+ * run-scoped `WeakMap` keyed by the run's `AppKnowledgeIndex` (`attachCodeAuditorRuntime`); one CAM run per
+ * `SwarmBlackboard`, so a second auditor launch on the same board joins it instead of re-auditing the surface.
+ */
+import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
+import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
+import type { AdmittedBlueprint, BlueprintAdmission } from './code-auditor-emit.ts'
+import { RELATION_LENS_IDS } from './code-auditor-lenses.ts'
+import {
+  CODE_AUDITOR_MISSION_BOUNDS,
+  planCodeAuditorMissions,
+  posixRepoPath,
+  renderMissionKickoff,
+  type CamRouteRecord,
+  type CodeAuditorMission,
+  type CodeAuditorMissionPlan,
+} from './code-auditor-missions.ts'
+import {
+  auditorMissionsIncompleteEvent,
+  blueprintWatermarks,
+  CODE_AUDITOR_SCHEDULER_BOUNDS,
+  ElasticMissionScheduler,
+  missionUsdCap,
+  missionWorkerCap,
+  type MissionRunOutcome,
+  type MissionSchedulerResult,
+} from './code-auditor-scheduler.ts'
+import { CODE_AUDITOR_SKEPTIC_BOUNDS, type SkepticLlmPort } from './code-auditor-skeptic.ts'
+import { mintVariantSweepMission, type VariantSeed } from './code-auditor-variant-mission.ts'
+import type { CodeAuditorTurnDriver } from './code-auditor-worker.ts'
+import type { OnDemandFetchText } from './next-action-on-demand.ts'
+import {
+  SWARM_BLUEPRINT_UNIT_PREFIX,
+  type SwarmBlackboard,
+  type SwarmExploitBlueprint,
+} from './swarm-blackboard.ts'
+import { BlueprintGateLedger, type GuardContract } from './swarm-blueprint-gate.ts'
+
+/** Run ports the engine attaches for the CAM (every field optional: tests run the same path without them). */
+export interface CodeAuditorRuntime {
+  readonly repoDir: string
+  /** The raw reasoning-pool driver on the auditor surface (mission workers never inherit shard prompt wrappers). */
+  readonly driver?: CodeAuditorTurnDriver
+  readonly skeptic?: SkepticLlmPort
+  readonly fetchText?: OnDemandFetchText
+  readonly runBudgetUsd?: number
+  readonly spentUsd?: () => number
+  readonly deadlineAt?: number
+  /** Live hunter pool cap (blueprint-queue watermarks + governor-share proxy). */
+  readonly poolCap?: number
+  /** Lazily built polyglot code graph (Tier-D caller resolution). */
+  readonly codeGraph?: () => Pick<CodeGraphPort, 'findCallers'> | undefined
+}
+
+const runtimes = new WeakMap<AppKnowledgeIndex, CodeAuditorRuntime>()
+
+/** Attach the run's CAM ports to its knowledge index (the object every auditor launch of the run carries). */
+export function attachCodeAuditorRuntime(
+  knowledge: AppKnowledgeIndex,
+  runtime: CodeAuditorRuntime,
+): void {
+  runtimes.set(knowledge, runtime)
+}
+
+export const codeAuditorRuntimeOf = (knowledge: AppKnowledgeIndex): CodeAuditorRuntime =>
+  runtimes.get(knowledge) ?? { repoDir: '.' }
+
+/** Shared run state of one CAM run (admission ledger, read anchors, the scheduler for Tier-D enqueues). */
+export interface CamRunState {
+  readonly admission: BlueprintAdmission & { readonly readFiles: Set<string> }
+  readonly runtime: CodeAuditorRuntime
+  readonly plan: CodeAuditorMissionPlan
+  readonly guardContracts: GuardContract[]
+}
+
+/** Advisory `GuardContract`s of every guard declaration site the route IR resolved (one per guard label + file). */
+function guardContractsOf(routeIr: readonly CamRouteRecord[]): GuardContract[] {
+  const byKey = new Map<string, GuardContract & { routes: number }>()
+  for (const r of routeIr)
+    for (const g of r.guardOrigins ?? []) {
+      const file = posixRepoPath(g.file)
+      const key = `${g.label}|${file}`
+      const prior = byKey.get(key)
+      const routes = (prior?.routes ?? 0) + 1
+      byKey.set(key, {
+        guardSymbol: g.label,
+        file,
+        line: g.line,
+        summary: `guards ${routes} operation(s)`,
+        routes,
+      })
+    }
+  return [...byKey.values()].map(({ routes: _r, ...c }) => c)
+}
+
+/**
+ * Plan the run's missions. A surface that yields none (no route IR, sinks or leads) still gets one open sweep
+ * mission so the auditor audits the repository rather than silently idling (reported as `sweepOnly`).
+ */
+export function planCamMissions(
+  knowledge: AppKnowledgeIndex,
+): CodeAuditorMissionPlan & { sweepOnly: boolean } {
+  const plan = planCodeAuditorMissions(
+    { entries: knowledge.entries, advisoryLeads: knowledge.advisoryPolicyLeads ?? [] },
+    { routeIr: knowledge.routeIr ?? [], sinkHypotheses: knowledge.surface.sinkHypotheses },
+  )
+  if (plan.missions.length > 0) return { ...plan, sweepOnly: false }
+  const sweep: CodeAuditorMission = {
+    id: 'C/sweep',
+    tier: 'C',
+    cohort: 'sweep',
+    priority: 0,
+    targets: [],
+    files: [],
+    lenses: RELATION_LENS_IDS,
+  }
+  return {
+    missions: [sweep],
+    byTier: { ...plan.byTier, C: 1 },
+    operations: plan.operations,
+    sweepOnly: true,
+  }
+}
+
+const NO_MISSION_GUARDS: readonly GuardContract[] = []
+
+/**
+ * One mission's kickoff: the bounded target list + guard contracts / refuted patterns touching its files, plus the
+ * paired Next-Action ids (and source-only exports) declared in those files so `actionId` / `exportName` bind exactly.
+ */
+export function renderCamKickoff(
+  state: CamRunState,
+  mission: CodeAuditorMission,
+  knowledge: AppKnowledgeIndex,
+) {
+  const contracts =
+    mission.files.length > 0 || mission.tier === 'A' ? state.guardContracts : NO_MISSION_GUARDS
+  const base = renderMissionKickoff(mission, contracts, state.admission.ledger.refutedPatterns())
+  const files = new Set(mission.files)
+  const actions = knowledge.surface.serverActions.filter(
+    a => a.file && files.has(posixRepoPath(a.file)),
+  )
+  const lines = actions.map(a =>
+    a.actionId
+      ? `- action ${a.exportName ?? '(unnamed)'} page ${a.page ?? '?'} actionId ${a.actionId}`
+      : `- source-only action ${a.exportName ?? '?'} page ${a.page ?? '?'} (pass exportName + page)`,
+  )
+  // The action list shares the mission kickoff byte budget (overflow counted; repo_search pages the rest).
+  const room = Math.max(0, CODE_AUDITOR_MISSION_BOUNDS.kickoffBytes - base.bytes)
+  let used = 0
+  const kept = lines.filter(l => (used += Buffer.byteLength(l, 'utf8') + 1) <= room)
+  const omitted = lines.length - kept.length
+  const tail =
+    omitted > 0 ? [`(${omitted} more action(s): repo_search kinds=["server_action"])`] : []
+  const entry =
+    kept.length > 0 ? ['Server Actions declared in mission files:', ...kept, ...tail] : []
+  return { ...base, kickoff: [base.kickoff, ...entry].join('\n') }
+}
+
+/** Mission coverage: a target is checked once its file was read (or a blueprint was admitted on it). */
+export function missionCoverage(mission: CodeAuditorMission, reads: ReadonlySet<string>): number {
+  return mission.targets.filter(t => t.file !== undefined && reads.has(posixRepoPath(t.file)))
+    .length
+}
+
+const camRuns = new WeakMap<SwarmBlackboard, Promise<unknown>>()
+
+/** The board's in-flight CAM run, or `undefined` (the caller starts it and registers it via `claimCamRun`). */
+export const activeCamRun = (board: SwarmBlackboard): Promise<unknown> | undefined =>
+  camRuns.get(board)
+export const claimCamRun = <T>(board: SwarmBlackboard, run: Promise<T>): Promise<T> => {
+  camRuns.set(board, run)
+  return run
+}
+
+export interface CamSchedulerInput {
+  readonly knowledge: AppKnowledgeIndex
+  readonly blackboard: SwarmBlackboard
+  readonly signal: AbortSignal
+  readonly runtime: CodeAuditorRuntime
+  /** Clean wind-down (no new leases; active missions finish their trace). */
+  readonly shouldStop: () => boolean
+  readonly runMission: (
+    state: CamRunState,
+    mission: CodeAuditorMission,
+    attempt: number,
+  ) => Promise<MissionRunOutcome>
+  readonly onEvent: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+}
+
+/** Tier-D seeds of a live confirmation: the admitted blueprint's helper + every guard on the confirmed route. */
+function variantSeedsFor(
+  finding: { readonly method: string; readonly pathTemplate: string },
+  admitted: AdmittedBlueprint | undefined,
+  routeIr: readonly CamRouteRecord[],
+): VariantSeed[] {
+  const seeds: VariantSeed[] = []
+  if (admitted?.helperSymbol)
+    seeds.push({
+      kind: 'finding',
+      vulnClass: admitted.vulnClass,
+      sinkFile: admitted.sinkFile,
+      ...(admitted.sinkLine !== undefined ? { sinkLine: admitted.sinkLine } : {}),
+      helperSymbol: admitted.helperSymbol,
+    })
+  const method = finding.method.toUpperCase()
+  const route = routeIr.find(
+    r => r.method.toUpperCase() === method && r.pathTemplate === finding.pathTemplate,
+  )
+  const vulnClass = admitted?.vulnClass ?? 'authz'
+  for (const g of route?.guardOrigins ?? [])
+    seeds.push({
+      kind: 'guard_contract',
+      vulnClass,
+      contract: {
+        guardSymbol: g.label,
+        file: g.file,
+        line: g.line,
+        summary: 'flawed: live-confirmed bypass',
+        flawed: true,
+      },
+    })
+  return seeds
+}
+
+/** Run the CAM: plan, lease missions elastically, mint Tier-D variants on live confirmations, report leftovers. */
+export async function runCamScheduler(
+  input: CamSchedulerInput,
+): Promise<MissionSchedulerResult & { missions: number }> {
+  const { knowledge, blackboard, runtime, onEvent } = input
+  const plan = planCamMissions(knowledge)
+  const routeIr = knowledge.routeIr ?? []
+  const state: CamRunState = {
+    admission: {
+      repoDir: runtime.repoDir,
+      ledger: new BlueprintGateLedger(),
+      readFiles: new Set<string>(),
+      admitted: new Map(),
+      ...(runtime.skeptic ? { skeptic: runtime.skeptic } : {}),
+      ...(runtime.fetchText ? { fetchText: runtime.fetchText } : {}),
+    },
+    runtime,
+    plan,
+    guardContracts: guardContractsOf(routeIr),
+  }
+  const poolCap = runtime.poolCap ?? CODE_AUDITOR_SCHEDULER_BOUNDS.minWorkers
+  const governor = { snapshot: () => ({ limit: poolCap }) }
+  const runBudgetUsd = runtime.runBudgetUsd ?? Number.POSITIVE_INFINITY
+  onEvent('swarm.code_auditor.missions_planned', {
+    missions: plan.missions.length,
+    byTier: { ...plan.byTier },
+    operations: plan.operations,
+    sweepOnly: plan.sweepOnly,
+    advisoryLeads: knowledge.advisoryPolicyLeads?.length ?? 0,
+    workerCap: missionWorkerCap(governor.snapshot().limit),
+    watermarks: blueprintWatermarks(poolCap),
+    missionUsdCap: Number.isFinite(runBudgetUsd) ? missionUsdCap(runBudgetUsd) : null,
+    skepticGate: runtime.skeptic ? CODE_AUDITOR_SKEPTIC_BOUNDS.timeoutMs : null,
+  })
+  // Blueprint-queue depth (backpressure): enqueued `bp/*` units not yet claimed by a hunter.
+  const pending = new Set<string>()
+  const enqueued = new Map<string, SwarmExploitBlueprint>()
+  const confirmed = new Set<string>()
+  let active = 0
+  const scheduler = new ElasticMissionScheduler({
+    missions: plan.missions,
+    governor,
+    runBudgetUsd,
+    poolCap,
+    blueprintQueueDepth: () => pending.size,
+    ...(runtime.deadlineAt !== undefined ? { deadlineAt: runtime.deadlineAt } : {}),
+    runMission: async (mission, attempt) => {
+      if (input.shouldStop()) {
+        scheduler.stop('stop')
+        return {
+          assignedTargets: mission.targets.length,
+          checkedTargets: 0,
+          turnsUsed: 0,
+          costUsd: 0,
+        }
+      }
+      active += 1
+      const share = active
+      const before = runtime.spentUsd?.() ?? 0
+      try {
+        const outcome = await input.runMission(state, mission, attempt)
+        // Run spend during the mission split across concurrent missions (an upper bound: hunters spend too).
+        const costUsd = Math.max(0, (runtime.spentUsd?.() ?? 0) - before) / share
+        return { ...outcome, costUsd }
+      } finally {
+        active -= 1
+      }
+    },
+    onEvent: ev => onEvent(`swarm.code_auditor.mission_${ev.kind}`, { ...ev }),
+  })
+  const minted = new Set<string>()
+  const unsubscribe = [
+    blackboard.onEvent(ev => {
+      if (ev.kind === 'blueprint_enqueued') {
+        pending.add(ev.unit.module)
+        enqueued.set(ev.unit.module, ev.blueprint)
+      }
+      if (ev.kind === 'work_claimed' && ev.claim.module.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX)) {
+        pending.delete(ev.claim.module)
+        scheduler.poke()
+      }
+      // A hunter that completed a blueprint unit without a kernel confirmation refuted it live (clean-twin damper).
+      const bp =
+        ev.kind === 'work_released' && ev.outcome === 'complete'
+          ? enqueued.get(ev.claim.module)
+          : undefined
+      if (bp && !confirmed.has(`${bp.method} ${bp.endpoint}`)) {
+        const admitted = state.admission.admitted.get(`${bp.method} ${bp.endpoint}`)
+        if (admitted) state.admission.ledger.noteResolved(admitted.rootCauseKey)
+        state.admission.ledger.noteRefuted({
+          sinkFile: bp.sinkFile,
+          vulnClass: bp.vulnClass,
+          reason: 'refuted live',
+        })
+      }
+    }),
+    blackboard.onConfirmedFinding(finding => {
+      const key = `${finding.method.toUpperCase()} ${finding.pathTemplate}`
+      confirmed.add(key)
+      const admitted = state.admission.admitted.get(key)
+      if (admitted) state.admission.ledger.noteResolved(admitted.rootCauseKey)
+      const graph = runtime.codeGraph?.()
+      for (const seed of variantSeedsFor(finding, admitted, routeIr)) {
+        if (!graph) {
+          onEvent('swarm.code_auditor.variant_skipped', { reason: 'no_code_graph' })
+          break
+        }
+        const res = mintVariantSweepMission(seed, { routeIr }, graph, minted)
+        if (res.mission) scheduler.enqueue(res.mission)
+        onEvent('swarm.code_auditor.variant_minted', {
+          seedKind: seed.kind,
+          minted: res.mission !== undefined,
+          overflowCallSites: res.overflowCallSites,
+          ...(res.reason ? { reason: res.reason } : {}),
+        })
+      }
+    }),
+  ]
+  const onAbort = (): void => scheduler.stop('stop')
+  input.signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    const result = await scheduler.run()
+    const incomplete = auditorMissionsIncompleteEvent(result)
+    if (incomplete) onEvent(incomplete.kind, { ...incomplete.detail, message: incomplete.message })
+    return { ...result, missions: plan.missions.length }
+  } finally {
+    input.signal.removeEventListener('abort', onAbort)
+    for (const off of unsubscribe) off()
+  }
+}

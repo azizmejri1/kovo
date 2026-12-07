@@ -12,7 +12,6 @@ import {
   type ResolvedModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
-import { entrypointIndexLanes } from '../src/server/engine/code-auditor-entrypoint-lanes.ts'
 import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
@@ -599,68 +598,5 @@ describe('Code Auditor reasoning pool', () => {
     assert.equal(h.gov.reasoningSpendUsd(), 3)
     h.metrics.costUsd += 4
     assert.equal(h.gov.reasoningSpendUsd(), 3, 'no window left open')
-  })
-})
-
-describe('Code Auditor entrypoint lanes (impact-first)', () => {
-  const compiled = (
-    id: string,
-    kind: string,
-    operationKey: string,
-    hops: number,
-  ): CompiledSinkHypothesis =>
-    ({
-      id,
-      family: 'query_injection',
-      kind,
-      file: `src/${id}.ts`,
-      line: 5,
-      entrypointFile: `src/${id}.ts`,
-      entrypointLine: 1,
-      entrypointKind: 'http',
-      operationKey,
-      hops,
-      unboundParams: ['q'],
-      codeSlice: '',
-      suggestedOracle: 'sqli_boolean',
-      summary: 'caller-controlled value reaches the sink',
-    }) as CompiledSinkHypothesis
-
-  const irRoute = (pathTemplate: string, line: number): RouteGuardIRRecord => ({
-    opKey: `http:POST ${pathTemplate}`,
-    protocol: 'http',
-    framework: 'express',
-    method: 'POST',
-    pathTemplate,
-    sourceFile: 'src/routes.ts',
-    line,
-    mountChain: [],
-    guardChain: ['requireSession'],
-    paramSlots: [],
-    provenance: 'proven',
-    confidence: 1,
-  })
-
-  it('renders pre-auth sinks first, then sink-bound mutating routes ahead of routine CRUD', () => {
-    const routes = [route(A, 'POST', '/notes'), route(A, 'POST', '/search')]
-    const knowledge = buildAppKnowledgeIndex({
-      routes,
-      staticSurface: {
-        routeIr: [irRoute('/notes', 3), irRoute('/archive', 6), irRoute('/search', 9)],
-        sinkHypotheses: [
-          compiled('deep', 'dynamic_sql_query', 'http:POST /search', 4),
-          compiled('unauth', 'missing_authentication', 'http:POST /export', 2),
-        ],
-        serverActions: { sourceOnly: [] },
-      },
-    })
-    const lanes = entrypointIndexLanes(knowledge)
-    const sinks = lanes.find(l => l.id === 'auditor_sink_hypotheses')!.items
-    assert.match(sinks[0]!, /missing_authentication/)
-    const mutations = lanes.find(l => l.id === 'auditor_http_mutations')!.items
-    const at = (p: string) => mutations.findIndex(r => r.includes(`POST ${p} `))
-    assert.equal(mutations.length, 3, mutations.join(' | '))
-    assert.equal(at('/search'), 0, 'the sink-bound route leads routine CRUD')
-    assert.ok(at('/notes') < at('/archive'), 'index order within the routine CRUD tier')
   })
 })

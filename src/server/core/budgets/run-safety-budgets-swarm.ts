@@ -32,32 +32,6 @@ export const SWARM_MAX_OPS_PER_PROTOCOL_UNIT = 16
 export const SWARM_MAX_RESOURCE_SHARD_DEPTH = 2
 
 /**
- * Streaming Code Auditor emission-steering display caps: unread host seeds cited in one dry-streak checkpoint nudge
- * (`swarm.code_auditor.emission_nudge`) and unread sink-hypothesis targets cited in the one-shot premature `complete()`
- * refusal. Display-only — never silent: both report the full unread count (`totalUnreadSeeds` /
- * `unauditedHypotheses`) plus a `truncated` flag / overflow count, and the full seed set stays in `repo_search`.
- */
-export const AUDITOR_NUDGE_SEED_LIMIT = 3
-export const AUDITOR_REFUSAL_TARGET_LIMIT = 5
-
-/**
- * Streaming Code Auditor per-family coverage steering: at most `AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX` untouched
- * live-bound sink families are named in one live-turn coverage reminder, which activates only once the auditor has
- * streamed `AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS` blueprints. Display-only — never silent: overflow renders `…+N more`
- * and is reported on `swarm.code_auditor.family_coverage_nudge` (`untouchedFamilies`, `overflow`, `truncated`).
- */
-export const AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX = 3
-export const AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS = 2
-
-/**
- * Streaming Code Auditor residual guarded-sink steering: at most this many unread, un-emitted crawled-space concrete
- * `k=v` dispatch-guarded sink hypotheses are named per already-touched family (one unguarded blueprint never satisfies
- * a family's guarded branches). Display-only — never silent: the hidden remainder adds to the reminder's `overflow`
- * (`…+N more via repo_search`) and sets `truncated` on `swarm.code_auditor.family_coverage_nudge`.
- */
-export const AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY = 2
-
-/**
  * Exploit Blueprint unit brief: char ceiling of the rendered `Request shape:` line (dispatch guards + alternate routes).
  * Never silent: a longer shape renders an explicit `…[truncated]` suffix.
  */

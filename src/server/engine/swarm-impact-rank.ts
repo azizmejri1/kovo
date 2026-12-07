@@ -433,20 +433,6 @@ export function impactAdmissionEvent(
 }
 
 /**
- * Impact-first sink-hypothesis order (stable): pre-auth reach (`missing_authentication`) first, then structural sink
- * risk descending (`risk`, e.g. `sinkHypothesisRisk`), so high-impact entrypoints lead routine handlers.
- */
-export function orderSinkHypothesesByImpact<H extends { readonly kind: string }>(
-  hypotheses: readonly H[],
-  risk: (h: H) => number,
-): H[] {
-  return hypotheses
-    .map((h, i) => ({ h, i, preAuth: h.kind === 'missing_authentication' ? 0 : 1, risk: risk(h) }))
-    .sort((a, b) => a.preAuth - b.preAuth || b.risk - a.risk || a.i - b.i)
-    .map(x => x.h)
-}
-
-/**
  * The run's tactical pool plus its Code Auditor reasoning governor (`buildV9LiveSeam`). `resolvePool` is the shared
  * role resolver (`resolveProfilePoolForRole`); the reasoning pool is the distinct reasoning profiles only.
  */

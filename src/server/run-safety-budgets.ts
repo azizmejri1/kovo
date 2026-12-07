@@ -424,17 +424,10 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
  */
 export const OPTION7_BRANCH_STALL_TURNS = 3
 export {
-  AUDITOR_NUDGE_SEED_LIMIT, AUDITOR_REFUSAL_TARGET_LIMIT, AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX, AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
   SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS, SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX, SWARM_MAX_BLUEPRINT_UNITS, SWARM_MAX_OPS_PER_PROTOCOL_UNIT,
   SWARM_MAX_RESOURCE_SHARD_DEPTH, SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS, WITNESS_CAPTURED_READBACK_MAX_CANDIDATES,
-  AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY, TEMPLATE_SLICE_HEADER_BUDGETS, SWARM_FAIR_SCHEDULING_BUDGETS,
+  TEMPLATE_SLICE_HEADER_BUDGETS, SWARM_FAIR_SCHEDULING_BUDGETS,
 } from './core/budgets/run-safety-budgets-swarm.ts'
-
-/**
- * Streaming Code Auditor dry-streak checkpoint: every this many consecutive turns without a new blueprint, the host
- * injects an emission nudge naming unread seeds (`swarm.code_auditor.emission_nudge`). A cadence, never a turn cap.
- */
-export const AUDITOR_DRY_STREAK_NUDGE_TURNS = 10
 
 /**
  * C17 exact kernel rejection feedback: ceiling (chars) on the engine-redacted terminal `responsePreview` returned with

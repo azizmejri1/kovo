@@ -319,9 +319,11 @@ describe('AppKnowledgeIndex', () => {
     assert.ok(Object.isFrozen(index) && Object.isFrozen(index.entries))
     // Read-only views only (no work queue): the Turn-1 briefing and its surface are frozen render inputs.
     assert.deepEqual(Object.keys(index).sort(), [
+      'advisoryPolicyLeads',
       'architectureMap',
       'briefingStats',
       'entries',
+      'routeIr',
       'stats',
       'surface',
       'turnOneBriefing',
