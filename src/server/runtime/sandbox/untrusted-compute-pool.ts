@@ -109,9 +109,13 @@ function getSharedHostComputePool(): UntrustedComputePool {
     const lane = HOST_COMPUTE_POOL_CONCURRENCY
     if (lane.clamped && !hostComputeClampReported) {
       hostComputeClampReported = true
-      console.warn(
-        `[untrusted-compute-pool] host_compute_concurrency_clamped ${JSON.stringify({ cores: lane.cores, cap: lane.cap, maxConcurrency: lane.maxConcurrency, source: lane.source })}`,
-      )
+      const clampDetail = JSON.stringify({
+        cores: lane.cores,
+        cap: lane.cap,
+        maxConcurrency: lane.maxConcurrency,
+        source: lane.source,
+      })
+      console.warn(`[untrusted-compute-pool] host_compute_concurrency_clamped ${clampDetail}`)
     }
     sharedHostComputePool = new UntrustedComputePool({
       ...HOST_COMPUTE_POOL_OPTIONS,
