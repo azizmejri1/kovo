@@ -117,6 +117,7 @@ test('plain JSON over the leaf cap still fails closed with response_leaf_limit_e
   assert.equal(walk.leaves.size, WITNESS_RESPONSE_MAX_JSON_LEAVES)
   const failure = leafLimitFailure(jsonLeaves(body, JSON_CT), 'setup', 'POST /api/docs')
   assert.equal(failure?.failureCode, 'response_leaf_limit_exceeded')
+  assert.match(failure?.detail ?? '', /\(cause: data_leaves\)/)
   // Element-shaped tuples in a JSON transport are plain data: no Flight scaffolding exemption.
   const tuples = JSON.stringify(Array.from({ length: 1400 }, (_, i) => badge(i)))
   const tupleWalk = extractFlightAwareJsonLeaves(tuples, JSON_CT)
@@ -140,7 +141,9 @@ test('Flight structural traversal budget fails closed with a structured cause', 
   const walk = walker.result()
   assert.equal(walk.truncated, true)
   assert.equal(walk.truncationCause, 'flight_structural_nodes')
-  assert.equal(leafLimitFailure(walk, 'page', null)?.failureCode, 'response_leaf_limit_exceeded')
+  const structural = leafLimitFailure(walk, 'page', null)
+  assert.equal(structural?.failureCode, 'response_leaf_limit_exceeded')
+  assert.match(structural?.detail ?? '', /\(cause: flight_structural_nodes\)/)
   const roomy = new FlightAwareLeafWalker(WITNESS_RESPONSE_MAX_JSON_LEAVES, true)
   roomy.walk(tree, '', 0, true)
   assert.equal(roomy.result().leaves.size, 50)

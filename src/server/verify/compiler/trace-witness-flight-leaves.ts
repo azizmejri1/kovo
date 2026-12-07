@@ -26,10 +26,6 @@ export type FlightLeafTruncationCause =
   | 'flight_structural_nodes'
   | 'flight_structural_depth'
 
-export interface FlightAwareLeafWalk extends JsonLeafWalk {
-  readonly truncationCause: FlightLeafTruncationCause | null
-}
-
 /** React DOM presentation props on an element's own props object (React DOM attribute grammar, never record data). */
 const ELEMENT_CHROME_PROPS: ReadonlySet<string> = new Set([
   'className',
@@ -95,7 +91,7 @@ export class FlightAwareLeafWalker {
     }
   }
 
-  result(): FlightAwareLeafWalk {
+  result(): JsonLeafWalk {
     return { leaves: this.leaves, truncated: this.cause !== null, truncationCause: this.cause }
   }
 

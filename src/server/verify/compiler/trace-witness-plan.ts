@@ -26,6 +26,7 @@ import {
   witnessLeafTruncationSink,
 } from './trace-witness-modes.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
+import type { FlightLeafTruncationCause } from './trace-witness-flight-leaves.ts'
 import {
   attackerOwnedValuesOf,
   noVictimSetupDetail,
@@ -279,6 +280,8 @@ const segments = (p: string): string[] => p.split(/[./[\]]+/).filter(Boolean)
 export interface JsonLeafWalk {
   readonly leaves: Map<string, string>
   readonly truncated: boolean
+  /** Structured fail-closed cause, surfaced in the `response_leaf_limit_exceeded` detail; null when not truncated. */
+  readonly truncationCause: FlightLeafTruncationCause | null
 }
 
 export function jsonLeaves(
@@ -293,8 +296,10 @@ export function leafLimitFailure(
   what: string,
   key: string | null,
 ): WitnessReplayFailure | null {
-  const msg = `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH}`
-  return walk.truncated ? fail('response_leaf_limit_exceeded', msg, key) : null
+  if (!walk.truncated) return null
+  const cause = walk.truncationCause ?? 'unknown'
+  const msg = `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH} (cause: ${cause})`
+  return fail('response_leaf_limit_exceeded', msg, key)
 }
 const leafSinkOf = (input: ReplayTraceInput) =>
   witnessLeafTruncationSink(input, input.emitTelemetryCounter, input.oracle ?? 'witness_replay')

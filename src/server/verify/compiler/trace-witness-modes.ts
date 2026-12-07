@@ -21,8 +21,8 @@ import {
   type ScanTruncatedSink,
 } from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
-import { type FlightAwareLeafWalk, FlightAwareLeafWalker } from './trace-witness-flight-leaves.ts'
-import type { TraceStep } from './trace-witness-plan.ts'
+import { FlightAwareLeafWalker } from './trace-witness-flight-leaves.ts'
+import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
 import {
   fkBodySlotField,
   fkRelationFields,
@@ -170,7 +170,7 @@ export function extractFlightAwareJsonLeaves(
   raw: string | null | undefined,
   hdrs?: Readonly<Record<string, string>> | null,
   maxLeaves = WITNESS_RESPONSE_MAX_JSON_LEAVES,
-): FlightAwareLeafWalk {
+): JsonLeafWalk {
   const primary = parseJsonOrFlight(raw, hdrs)
   const flight = primary !== undefined && !!raw && isFlight(raw.trim(), hdrs)
   const walker = new FlightAwareLeafWalker(maxLeaves, flight)
