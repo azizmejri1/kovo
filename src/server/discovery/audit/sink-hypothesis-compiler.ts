@@ -20,6 +20,7 @@ import * as cg from './sink-callgraph-binder.ts'
 import { authFamily, type AuthHypothesisExtra } from './sink-auth-family.ts'
 import * as hi from './sink-high-impact-families.ts'
 import * as sei from './sink-entry-index.ts'
+import { goHelperHopTruncatedEntries } from './sink-go-helper-hops.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
@@ -127,6 +128,8 @@ export interface CompiledSinkReport {
   readonly slicesDropped: number
   /** Entrypoints whose call reach hit `SINK_REACH_FANOUT_MAX` (deeper callees were not inspected). */
   readonly reachFanoutTruncated: number
+  /** Go entrypoints whose helper-hop walk hit `GO_HELPER_HOP_BUDGETS.maxDepth` (deeper tainted calls not followed). */
+  readonly goHelperHopTruncated: number
   /** Kept template code slices whose declared header was clipped by `TEMPLATE_SLICE_HEADER_BUDGETS`. */
   readonly sliceHeadersTruncated: number
 }
@@ -760,6 +763,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   const byKind: Partial<Record<SinkHypothesisKind, number>> = {}
   for (const h of hypotheses) byKind[h.kind] = (byKind[h.kind] ?? 0) + 1
   const reachFanoutTruncated = g.fanoutTruncatedEntries()
+  const goHelperHopTruncated = goHelperHopTruncatedEntries(g.files)
   const routed = templates.sites.filter(t => isLiveBoundOperation(t.operationKey)).length
   const truncated =
     index.truncated ||
@@ -767,6 +771,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     templates.oversizeSkipped > 0 ||
     slicesDropped > 0 ||
     reachFanoutTruncated > 0 ||
+    goHelperHopTruncated > 0 ||
     sliceHeadersTruncated > 0
   return {
     hypotheses,
@@ -784,6 +789,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     templateSitesUnrouted: templates.sites.length - routed,
     slicesDropped,
     reachFanoutTruncated,
+    goHelperHopTruncated,
     sliceHeadersTruncated,
   }
 }

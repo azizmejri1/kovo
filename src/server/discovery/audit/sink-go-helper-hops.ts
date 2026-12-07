@@ -7,16 +7,16 @@
  * service (`s.Store.Open(rel)`), and THAT body reaches the filesystem / process / SQL sink. This module parses Go
  * declarations structurally (receiver skipped, grouped `a, b string` params, unnamed params kept positional), taints
  * multi-return / range / `&dst` bind targets transitively, and maps tainted call-site arguments onto callee parameter
- * names, classifying each reached body with `scopeHighImpact` at `depth` 1..{@link MAX_GO_HELPER_HOP_DEPTH}. Every
- * `file#line` is entered once (finite declaration table), so fan-out is bounded by the index itself.
+ * names, classifying each reached body with `scopeHighImpact` at `depth` 1..`GO_HELPER_HOP_BUDGETS.maxDepth`. Every
+ * `file#line` is entered once (finite declaration table), so fan-out is bounded by the index itself; a tainted call
+ * past the depth ceiling is counted per entrypoint ({@link goHelperHopTruncatedEntries}), never dropped silently.
  * Tables are framework grammar (injected context types, request accessor members), never application nouns.
  */
+import { GO_HELPER_HOP_BUDGETS } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import * as dao from './data-access-obligations.ts'
 import { maskGoSource, matchClose } from './policy-go-routes.ts'
+import { goRequestRead } from './sink-go-request-reads.ts'
 import * as hi from './sink-high-impact-families.ts'
-
-/** Physical bound: call hops followed from a route handler (the handler itself is depth 0). */
-export const MAX_GO_HELPER_HOP_DEPTH = 2
 
 export interface GoParam {
   readonly name: string
@@ -51,7 +51,6 @@ const READ_MEMBERS = new Set(
   DefaultPostForm FormValue PostFormValue FormFile MultipartForm PathValue URL Body Form Req Request Bind BindJSON
   ShouldBind ShouldBindJSON ShouldBindQuery`.split(/\s+/),
 )
-const ROUTER_READS = ['chi.URLParam(', 'mux.Vars(']
 
 const dirOf = (f: string): string => f.slice(0, f.lastIndexOf('/') + 1)
 const leafType = (t: string): string => /([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$/.exec(t)?.[1] ?? ''
@@ -117,14 +116,14 @@ export function goEntryTaint(
   }
 }
 
-/** A Go request read: the polyglot request table, a router accessor, or a read member of an injected carrier. */
+/** A Go request read: the polyglot table, the shared Go reader grammar, or a read member of an injected carrier. */
 function readsOf(
   carriers: ReadonlySet<string>,
   poly: (t: string) => boolean,
 ): (t: string) => boolean {
   return t =>
     poly(t) ||
-    ROUTER_READS.some(r => t.includes(r)) ||
+    goRequestRead(t) ||
     [...t.matchAll(/(?<![\w.])([A-Za-z_]\w*)\.([A-Za-z_]\w*)/g)].some(
       m => carriers.has(m[1]!) && READ_MEMBERS.has(m[2]!),
     )
@@ -154,6 +153,11 @@ function goTaintedLocals(
 }
 
 const indexCache = new WeakMap<Files, GoIndex>()
+/** Entrypoints (`file#line`) whose hop walk hit `GO_HELPER_HOP_BUDGETS.maxDepth` with a tainted call left over. */
+const depthTruncated = new WeakMap<Files, Set<string>>()
+/** Structured truncation telemetry: entrypoints over `files` whose Go helper-hop walk was clipped by the depth ceiling. */
+export const goHelperHopTruncatedEntries = (files: Files): number =>
+  depthTruncated.get(files)?.size ?? 0
 /** Go declarations (receiver, params, body range, factory shape) and struct fields of every indexed `.go` file. */
 export function goIndexOf(files: Files): GoIndex {
   const hit = indexCache.get(files)
@@ -273,7 +277,6 @@ export function goHelperHops(
       const at = { file: scope.file, depth, name: `${entry.name} -> ${scope.name}` }
       hi.scopeHighImpact(at, lines, range, { caller: taint, guardText: guards }, emit)
     }
-    if (depth >= MAX_GO_HELPER_HOP_DEPTH) return
     const text = body.join('\n')
     for (const m of text.matchAll(/(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){0,2})\s*\(/g)) {
       const callee = m[1] === 'func' ? undefined : resolveCall(files, scope, m[1]!)
@@ -288,6 +291,11 @@ export function goHelperHops(
           .map(p => p.name),
       )
       if (!next.size) continue
+      if (depth >= GO_HELPER_HOP_BUDGETS.maxDepth) {
+        const clipped = depthTruncated.get(files) ?? new Set<string>()
+        depthTruncated.set(files, clipped.add(`${root.file}#${root.line}`))
+        return
+      }
       visited.add(`${callee.file}#${callee.line}`)
       walk(callee, next, depth + 1, `${guards}\n${rawOf(callee).join('\n')}`)
     }

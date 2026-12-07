@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
+import { GO_HELPER_HOP_BUDGETS } from '../src/server/core/budgets/run-safety-budgets-sink-scan.ts'
 import { expandPolyglotRecord } from '../src/server/discovery/audit/sink-entry-records.ts'
 import {
   goEntryTaint,
@@ -151,6 +152,37 @@ describe('Go helper hops bind path_archive_write at the helper line', () => {
       '}',
     ]
     assert.deepEqual(leads({ [SRV]: src }, [rec(SRV, 9, 9)]), [`${SRV}:20:path_archive_write@2`])
+    const report = compileSinkHypotheses({
+      repoDir: repo({ [SRV]: src }),
+      routeIr: [rec(SRV, 9, 9)],
+    })
+    assert.equal(report.goHelperHopTruncated, 0)
+  })
+
+  it('a tainted call past GO_HELPER_HOP_BUDGETS.maxDepth is counted as truncation, not silently dropped', () => {
+    assert.equal(GO_HELPER_HOP_BUDGETS.maxDepth, 2)
+    const src = [
+      ...SRV_SRC.slice(0, 16),
+      '	serve(c, filepath.Join(s.dir, rel))',
+      '}',
+      'func serve(c *gin.Context, p string) {',
+      '	send(c, p)',
+      '}',
+      'func send(c *gin.Context, p string) {',
+      '	data, _ := os.ReadFile(p)',
+      '	c.Data(200, "application/octet-stream", data)',
+      '}',
+    ]
+    const report = compileSinkHypotheses({
+      repoDir: repo({ [SRV]: src }),
+      routeIr: [rec(SRV, 9, 9)],
+    })
+    assert.equal(report.goHelperHopTruncated, 1)
+    assert.equal(report.truncated, true)
+    assert.deepEqual(
+      report.hypotheses.filter(h => h.family === 'high_impact'),
+      [],
+    )
   })
 })
 
