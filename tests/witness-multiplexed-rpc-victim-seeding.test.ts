@@ -327,19 +327,16 @@ test('Phase-0 frames stay pinned under probe churn; getById resolves host exchan
   vault.sealPhase0()
   const big = 'x'.repeat(60 * 1024)
   for (let i = 0; i < 400; i += 1)
-    vault.record(
-      {
-        origin: ORIGIN,
-        method: 'GET',
-        path: `/api/probe?page=${i}`,
-        responseStatus: 200,
-        responseHeaders: { 'content-type': 'text/plain' },
-        responseBody: big,
-        personaLabel: OWNER_A,
-        hostExchangeId: `ex_live_${i}`,
-      },
-      { source: 'live' },
-    )
+    vault.record({
+      origin: ORIGIN,
+      method: 'GET',
+      path: `/api/probe?page=${i}`,
+      responseStatus: 200,
+      responseHeaders: { 'content-type': 'text/plain' },
+      responseBody: big,
+      personaLabel: OWNER_A,
+      hostExchangeId: `ex_live_${i}`,
+    })
   const c = vault.snapshotCounters()
   assert.ok(c['autorize.vault.frames_evicted'] > 0, 'Tier-1 churn evicted')
   assert.equal(c['vault.phase0_evictions'], 0)

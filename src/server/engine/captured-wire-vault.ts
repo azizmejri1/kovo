@@ -330,7 +330,7 @@ const applyLimit = <T>(items: T[], limit: number | undefined): T[] =>
 /**
  * Who recorded a frame: `phase0` (browser / recon capture before the session seals Phase 0) or `live` (engine egress).
  */
-export type CapturedWireSource = 'phase0' | 'live'
+type CapturedWireSource = 'phase0' | 'live'
 
 /** Tier telemetry beside the port counters: `vault.phase0_evictions` must stay 0 on a healthy run. */
 export interface CapturedWireVaultTierCounters {
@@ -431,10 +431,7 @@ export class CapturedWireVault implements CapturedWireVaultPort {
     }
   }
 
-  record(
-    input: CapturedWireInput,
-    opts: { readonly source?: CapturedWireSource } = {},
-  ): CapturedWireFrame | null {
+  record(input: CapturedWireInput): CapturedWireFrame | null {
     const origin = input.origin.trim().toLowerCase()
     if (this.closed || (!origin.startsWith('http://') && !origin.startsWith('https://'))) {
       this.rejected += 1
@@ -506,7 +503,7 @@ export class CapturedWireVault implements CapturedWireVaultPort {
     this.frames.set(frame.captureId, frame)
     this.bytes += frameBytes(frame)
     this.captured += 1
-    this.indexTiers(frame, opts.source ?? (this.phase0Sealed ? 'live' : 'phase0'))
+    this.indexTiers(frame, this.phase0Sealed ? 'live' : 'phase0')
     this.linkCausal(frame)
     this.evictOverBudget()
     for (const fn of this.listeners) {
