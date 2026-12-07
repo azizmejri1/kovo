@@ -43,6 +43,11 @@ import {
 import { collectSetupReadbackEcho, type SetupReadbackEcho } from './trace-witness-readback-echo.ts'
 import { opaqueActionVictimWrite } from './trace-witness-action-backsetup.ts'
 import {
+  resolveWitnessReplayMode,
+  rscEchoView,
+  synthesizeVictimRscReadback,
+} from './trace-witness-rsc-anchor.ts'
+import {
   normalizeEntityId,
   requestCarriedIdVictimWrite,
 } from './trace-witness-request-id-backsetup.ts'
@@ -593,8 +598,8 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     if (rest) return [...logged].reverse().find(s => isOkStatus(s) && samePath(s)) ?? null
     const family = bestFamilyRead(terminal, logged, anchored, ctx)
     if (family || !isNextAction) return family
-    // Server Action on an App Router page: only the same-path 2xx victim `text/html` page GET remains; the replayer
-    // re-reads it as `RSC: 1` Flight (`needsRscReadbackUpgrade`) and fails closed when no Flight props come back.
+    // Server Action on an App Router page: the same-path 2xx victim `text/html` page GET (else a host-synthesized
+    // victim-scoped page GET) is re-read as `RSC: 1` Flight (`needsRscReadbackUpgrade`), failing closed without props.
     // Matched by route SHAPE: the victim's page carries the victim scope (`/<vicScope>/...`), the attacker's
     // action page the attacker scope; a page carrying a bound / setup-minted id ranks first.
     const isPage = (s: TraceStep) =>
@@ -602,7 +607,24 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     const pages = [...reads, ...logged].reverse().filter(isPage)
     const carriesSetupId = (s: TraceStep) =>
       [...carriedValues([s])].some(v => setupMintedIds.has(v) || bound.includes(v))
-    return pages.find(carriesSetupId) ?? pages[0] ?? null
+    // Synthesis serves only the destructive (`delete`) lane: a terminal whose recorded response echoes a victim seed /
+    // bound id is a read-semantics action (replayed in `read` mode against its own response), never given a page readback.
+    const lane = { mode: 'write', secondaryFk: null, witnessMode: 'victim_seed' } as const
+    const destructive =
+      resolveWitnessReplayMode(lane, terminal, { sameTenant: sameTenantAsTerminal }) === 'delete'
+    const readEcho = [...responseValues(terminal)].some(
+      v =>
+        bound.includes(v) || seedValues.some(sv => sv.length >= MIN_ECHO_CHARS && v.includes(sv)),
+    )
+    const keepIds = new Set([...setupMintedIds, ...bound])
+    const victimSteps = [...setup, ...steps, ...loggedAll()]
+    return (
+      pages.find(carriesSetupId) ??
+      pages[0] ??
+      (destructive && !readEcho
+        ? synthesizeVictimRscReadback(terminal, victimPersona, victimSteps, keepIds)
+        : null)
+    )
   }
 }
 
@@ -643,9 +665,10 @@ export function finalizeSeededPlan(c: SeededPlanCtx): TracePlan | WitnessReplayF
   const idOnlyWrite = !terminal.tpl.decoded.isReadOperation && !hasFreeTextBodySlot(terminal.tpl)
   const preCascade = idOnlyWrite && !c.seedBound ? c.cascadeParents() : []
   const readback = c.pickReadback(recordedSeedValues, preCascade)
+  // RSC page readbacks echo seeds through their projected props (canary-guided), not only the raw Flight text.
   const { seedSlots, anchor } = selectEchoedSeedsAndAnchor(
     terminal,
-    readback,
+    rscEchoView(readback, recordedSeedValues),
     allSeeds,
     bound,
     initialAnchor,
