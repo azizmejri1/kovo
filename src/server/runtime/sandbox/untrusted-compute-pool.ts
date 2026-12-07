@@ -11,6 +11,10 @@
 import { cpus } from 'node:os'
 import { isMainThread, workerData } from 'node:worker_threads'
 import { resolveAppAsset } from '../app-paths.ts'
+import {
+  resolveHostComputePoolConcurrency,
+  type HostComputePoolConcurrency,
+} from '../../core/budgets/run-safety-budgets-llm.ts'
 import type { ParsedComposeDocument } from '../../compose-parse.ts'
 import {
   registerComputePoolPort,
@@ -68,12 +72,18 @@ const HOST_COMPUTE_WORKER_ROLE = 'kovo-host-compute'
 const DEFAULT_POST_GRAPH_TASK_TIMEOUT_MS = 10_000
 
 /**
- * Host-compute lane limits shared by repo search and post-ProgramGraph scanners (`R4-H-15`, `R4-H-16`). C26 W0: the
- * thread lane scales with host cores (one isolate per core, at most 8 so a wide swarm never oversubscribes the host).
+ * C26 W0: host-compute lane width, resolved once per process from `HOST_COMPUTE_POOL_CONCURRENCY_CAP` (one isolate per
+ * core up to the registered cap / `KOVO_HOST_COMPUTE_CONCURRENCY`). Exported as structured clamp telemetry.
  */
+export const HOST_COMPUTE_POOL_CONCURRENCY: HostComputePoolConcurrency = Object.freeze(
+  resolveHostComputePoolConcurrency(cpus().length),
+)
+let hostComputeClampReported = false
+
+/** Host-compute lane limits shared by repo search and post-ProgramGraph scanners (`R4-H-15`, `R4-H-16`). */
 const HOST_COMPUTE_POOL_OPTIONS: Readonly<UntrustedComputePoolOptions> = Object.freeze({
   isolation: 'thread',
-  maxConcurrency: Math.max(1, Math.min(8, cpus().length)),
+  maxConcurrency: HOST_COMPUTE_POOL_CONCURRENCY.maxConcurrency,
   defaultTimeoutMs: DEFAULT_POST_GRAPH_TASK_TIMEOUT_MS,
   maxPayloadBytes: MAX_UNTRUSTED_PAYLOAD_BYTES_CAP,
   resourceLimits: {
@@ -96,6 +106,13 @@ export function getSharedUntrustedComputePool(): UntrustedComputePool {
  */
 function getSharedHostComputePool(): UntrustedComputePool {
   if (!sharedHostComputePool || sharedHostComputePool.stats().closed) {
+    const lane = HOST_COMPUTE_POOL_CONCURRENCY
+    if (lane.clamped && !hostComputeClampReported) {
+      hostComputeClampReported = true
+      console.warn(
+        `[untrusted-compute-pool] host_compute_concurrency_clamped ${JSON.stringify({ cores: lane.cores, cap: lane.cap, maxConcurrency: lane.maxConcurrency, source: lane.source })}`,
+      )
+    }
     sharedHostComputePool = new UntrustedComputePool({
       ...HOST_COMPUTE_POOL_OPTIONS,
       workerEntry: resolveAppAsset('src/server/runtime/sandbox/untrusted-compute-pool.ts', import.meta.url),

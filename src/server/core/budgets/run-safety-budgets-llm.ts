@@ -3,7 +3,7 @@
  *
  * One authoritative home for the finite physical OOM ceilings and operational tuning resolvers of the LLM loop:
  * working-set compaction thresholds, prompt-prefix char budget, per-tool-result byte cap, and the sandbox REPL /
- * bash pool size. Every env override is parsed as a positive integer (malformed / `0` / negative => default) and
+ * bash pool size, and the host-compute thread lane width. Every env override is parsed as a positive integer (malformed / `0` / negative => default) and
  * clamped strictly into `[min, hardMax]`; token budgets additionally never reach `effectiveWindow - maxOutput`.
  * Env key names are owned by `core/config/schema.ts` (`LLM_RUNTIME_ENV_KEYS`, all `kind: 'operational'`).
  */
@@ -136,6 +136,43 @@ export function resolveSandboxReplPoolSize(
   const workers =
     Number.isFinite(workerConcurrency) && workerConcurrency >= 1 ? workerConcurrency : 1
   return clampInt(workers, 1, defaultMax)
+}
+
+/**
+ * C26 W0: host-compute `worker_threads` lane (repo search + post-ProgramGraph scanners). One isolate per host core,
+ * capped at `defaultCap` so a wide swarm never oversubscribes the host; the env override clamps to `[1, hardMax]`.
+ */
+export const HOST_COMPUTE_POOL_CONCURRENCY_CAP = Object.freeze({
+  defaultCap: 8,
+  hardMax: 32,
+  envKey: LLM_RUNTIME_ENV_KEYS.hostComputeConcurrency,
+} as const)
+
+/** Resolved host-compute lane width plus structured clamp telemetry (`clamped` when cores exceed the cap). */
+export interface HostComputePoolConcurrency {
+  readonly maxConcurrency: number
+  readonly cores: number
+  readonly cap: number
+  readonly source: 'default' | 'env'
+  readonly clamped: boolean
+}
+
+/** Host-compute lane width: `min(cores, cap)` where `cap` is the env override (clamped) or `defaultCap`. Pure. */
+export function resolveHostComputePoolConcurrency(
+  cores: number,
+  env: BudgetEnv = defaultRuntimeEnv().env,
+): HostComputePoolConcurrency {
+  const { defaultCap, hardMax, envKey } = HOST_COMPUTE_POOL_CONCURRENCY_CAP
+  const fromEnv = parseBoundedBudgetEnv(envKey, env)
+  const cap = fromEnv !== undefined ? clampInt(fromEnv, 1, hardMax) : defaultCap
+  const hostCores = Number.isFinite(cores) && cores >= 1 ? Math.floor(cores) : 1
+  return {
+    maxConcurrency: clampInt(hostCores, 1, cap),
+    cores: hostCores,
+    cap,
+    source: fromEnv !== undefined ? 'env' : 'default',
+    clamped: hostCores > cap,
+  }
 }
 
 // C18: live per-turn LLM provider timeout budget (production producer of `ExecutionOptions.turnTimeouts`).

@@ -10,6 +10,8 @@ import {
   resolveSandboxReplPoolSize,
   resolveToolOutputMaxBytes,
   SANDBOX_REPL_POOL_BOUNDS,
+  HOST_COMPUTE_POOL_CONCURRENCY_CAP,
+  resolveHostComputePoolConcurrency,
   TOOL_OUTPUT_BUDGET_BOUNDS,
 } from '../src/server/core/budgets/run-safety-budgets-llm.ts'
 import { KOVO_CONFIG_KEYS, LLM_RUNTIME_ENV_KEYS } from '../src/server/core/config/schema.ts'
@@ -116,6 +118,28 @@ describe('LLM runtime budgets: prompt prefix, tool output, REPL pool', () => {
   })
 })
 
+describe('LLM runtime budgets: host-compute lane concurrency', () => {
+  it('caps cores at the registered default and reports the clamp', () => {
+    const { defaultCap, hardMax, envKey } = HOST_COMPUTE_POOL_CONCURRENCY_CAP
+    assert.deepEqual(resolveHostComputePoolConcurrency(4, {}), {
+      maxConcurrency: 4,
+      cores: 4,
+      cap: defaultCap,
+      source: 'default',
+      clamped: false,
+    })
+    const wide = resolveHostComputePoolConcurrency(64, {})
+    assert.equal(wide.maxConcurrency, defaultCap)
+    assert.equal(wide.clamped, true)
+    assert.equal(resolveHostComputePoolConcurrency(Number.NaN, {}).maxConcurrency, 1)
+    const env = resolveHostComputePoolConcurrency(64, { [envKey]: '12' })
+    assert.equal(env.maxConcurrency, 12)
+    assert.equal(env.source, 'env')
+    assert.equal(resolveHostComputePoolConcurrency(64, { [envKey]: '999' }).maxConcurrency, hardMax)
+    assert.equal(resolveHostComputePoolConcurrency(64, { [envKey]: '0' }).cap, defaultCap)
+  })
+})
+
 describe('LLM runtime budgets: config registration and seam counters', () => {
   it('registers every LLM budget env key as operational and never as a pipeline flag', () => {
     const registered = Object.values(KOVO_CONFIG_KEYS) as Array<{ env: string; kind: string }>
@@ -131,6 +155,7 @@ describe('LLM runtime budgets: config registration and seam counters', () => {
         PROMPT_PREFIX_BUDGET_BOUNDS.envKey,
         TOOL_OUTPUT_BUDGET_BOUNDS.envKey,
         SANDBOX_REPL_POOL_BOUNDS.envKey,
+        HOST_COMPUTE_POOL_CONCURRENCY_CAP.envKey,
       ].sort(),
       Object.values(LLM_RUNTIME_ENV_KEYS).sort(),
     )

@@ -62,6 +62,7 @@ export const LLM_RUNTIME_ENV_KEYS = Object.freeze({
   promptMaxChars: 'KOVO_PROMPT_MAX_CHARS',
   toolOutputMaxBytes: 'KOVO_TOOL_OUTPUT_MAX_BYTES',
   sandboxReplConcurrency: 'KOVO_SANDBOX_REPL_CONCURRENCY',
+  hostComputeConcurrency: 'KOVO_HOST_COMPUTE_CONCURRENCY',
 } as const)
 
 export type LlmRuntimeKnob = keyof typeof LLM_RUNTIME_ENV_KEYS
