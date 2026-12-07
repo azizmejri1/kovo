@@ -210,7 +210,11 @@ describe('oob_custody Mode A/B settles over the live host OOB collector (canary 
       assert.equal(code(await settle(s)), 'oob_imds_control_overlap', String(at - T0))
     }
     // The clamp never hides a late control callback: the inert twin fetched after the probe still vetoes.
-    const late = { ...live, imdsHits: [imdsHit(T0 + 2150)], controlHits: [{ protocol: 'http', timestamp: T0 + 2120 }] }
+    const late = {
+      ...live,
+      imdsHits: [imdsHit(T0 + 2150)],
+      controlHits: [{ protocol: 'http', timestamp: T0 + 2120 }],
+    }
     assert.equal(code(await settle(late)), 'oob_inert_control_fetched')
   })
 
