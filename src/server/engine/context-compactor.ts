@@ -408,6 +408,8 @@ export interface ContextTurnUsage {
   readonly actualInputTokens: number
   readonly actualOutputTokens?: number
   readonly cachedInputTokens?: number
+  /** Provider-reported USD of the turn's served request(s) (per-worker spend metering, e.g. CAM mission USD share). */
+  readonly costUsd?: number
 }
 
 export interface ContextCompactorStats {

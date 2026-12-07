@@ -33,6 +33,7 @@ import {
   missionCoverage,
   renderCamKickoff,
   runCamScheduler,
+  type CamMissionRunOutcome,
   type CamRunState,
 } from './code-auditor-cam.ts'
 import {
@@ -54,11 +55,7 @@ import {
   posixRepoPath,
   type CodeAuditorMission,
 } from './code-auditor-missions.ts'
-import {
-  CODE_AUDITOR_SCHEDULER_BOUNDS,
-  missionCoverageMet,
-  type MissionCoverageOutcome,
-} from './code-auditor-scheduler.ts'
+import { CODE_AUDITOR_SCHEDULER_BOUNDS, missionCoverageMet } from './code-auditor-scheduler.ts'
 import { createContextCompactor, workerCompactorSeams } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
 import {
@@ -285,6 +282,8 @@ interface MissionLoopState {
   completed: boolean
   prematureCompleteRefused: boolean
   turnsUsed: number
+  /** USD this mission's own served turns cost (provider-reported per turn; uncosted / bridge turns add 0). */
+  costUsd: number
   readonly toolResultBytes: number
 }
 
@@ -330,11 +329,12 @@ function recordReads(
   }
 }
 
-/** Coverage + turns of one mission; its USD spend is metered by the CAM scheduler (`runCamScheduler`). */
-const missionOutcome = (state: MissionLoopState): MissionCoverageOutcome => ({
+/** Coverage, turns and the mission's OWN LLM spend (the CAM scheduler meters `costUsd` against its USD share). */
+const missionOutcome = (state: MissionLoopState): CamMissionRunOutcome => ({
   assignedTargets: state.mission.targets.length,
   checkedTargets: missionCoverage(state.mission, state.reads),
   turnsUsed: state.turnsUsed,
+  costUsd: state.costUsd,
 })
 
 async function executeMissionAction(
@@ -524,7 +524,7 @@ async function runCodeAuditorMission(
   mission: CodeAuditorMission,
   attempt: number,
   tally: CamTally,
-): Promise<MissionCoverageOutcome> {
+): Promise<CamMissionRunOutcome> {
   const { host, contextBudget: budget } = opts
   const workerId = `${opts.workerId}:m${++tally.missions}`
   const backend = run.runtime.backend
@@ -569,6 +569,7 @@ async function runCodeAuditorMission(
     completed: false,
     prematureCompleteRefused: false,
     turnsUsed: 0,
+    costUsd: 0,
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let idle = 0,
@@ -653,6 +654,8 @@ async function runCodeAuditorMission(
       }
       if (res.terminated !== undefined) return { kind: 'terminated', reason: res.terminated }
       if (res.usage) compactor.observeTurnUsage(res.usage)
+      const turnCost = res.usage?.costUsd ?? 0
+      if (Number.isFinite(turnCost) && turnCost > 0) state.costUsd += turnCost
       opts.onDriverOutcome({ ok: true })
       tally.driverErrors = 0
       state.turnsUsed += 1

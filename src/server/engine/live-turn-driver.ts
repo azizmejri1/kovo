@@ -402,7 +402,10 @@ async function runCandidateAttempt(
         const tokens = u.inputTokens + u.outputTokens
         deps.metrics.costUsd += u.costUsd; deps.metrics.tokens += tokens
         // The served request's real prompt size calibrates the worker's ContextCompactor (closed loop).
-        usage = { actualInputTokens: u.inputTokens, actualOutputTokens: u.outputTokens, cachedInputTokens: u.cachedInputTokens ?? 0 }
+        // The turn's own cost (summed over its calls) meters per-worker USD shares without the whole-run meter.
+        const costUsd = (usage?.costUsd ?? 0) + u.costUsd
+        const cachedInputTokens = u.cachedInputTokens ?? 0
+        usage = { actualInputTokens: u.inputTokens, actualOutputTokens: u.outputTokens, cachedInputTokens, costUsd }
         try { deps.storage.recordLlmSpend(deps.run.id, { usd: u.costUsd, tokens, turns: 1 }) } catch { /* ignore */ }
       },
       onProfileSuccess: id => { try { recordProfileSuccess(id, deps.storage) } catch { /* ignore */ } },

@@ -14,12 +14,14 @@
  * run-scoped `WeakMap` keyed by the run's `AppKnowledgeIndex` (`attachCodeAuditorRuntime`); one CAM run per
  * `SwarmBlackboard`, so a second auditor launch on the same board joins it instead of re-auditing the surface.
  */
+import { LLM_CONCURRENCY_GOVERNOR_BOUNDS } from '../core/budgets/run-safety-budgets-llm.ts'
 import {
   CODE_AUDITOR_POOL_BOUNDS,
   CODE_AUDITOR_SKEPTIC_BOUNDS,
   resolveCodeAuditorTurnCeiling,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
+import { llmConcurrencyGovernorTotals } from '../runtime/llm/llm-concurrency-governor.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { CodeAuditorBackendRuntime } from './code-auditor-backend.ts'
 import type { AdmittedBlueprint, BlueprintAdmission } from './code-auditor-emit.ts'
@@ -60,15 +62,38 @@ export interface CodeAuditorRuntime {
   readonly backend?: CodeAuditorBackendRuntime
   readonly fetchText?: OnDemandFetchText
   readonly runBudgetUsd?: number
-  readonly spentUsd?: () => number
   readonly deadlineAt?: number
   /** The run's global turn budget; mission turns stop at its registered share (`turn_budget`). */
   readonly maxTotalTurns?: number
-  /** Live hunter pool cap (blueprint-queue watermarks + governor-share proxy). */
+  /** Live hunter pool cap (blueprint-queue watermarks; floor of the governor-limit fallback). */
   readonly poolCap?: number
+  /** Mission concurrency source; absent => the process-wide `LlmConcurrencyGovernor` live limit. */
+  readonly governor?: CamGovernorView
   /** Lazily built polyglot code graph (Tier-D caller resolution). */
   readonly codeGraph?: () => Pick<CodeGraphPort, 'findCallers'> | undefined
 }
+
+/** The live in-flight LLM limit the CAM worker share is cut from (`missionWorkerCap`). */
+export interface CamGovernorView {
+  snapshot(): { readonly limit: number }
+}
+
+/**
+ * Process-wide `LlmConcurrencyGovernor` view: the tightest per-profile live limit. Before any profile has reported, the
+ * governor's initial limit (never below the hunter pool cap) — never the small hunter pool cap alone.
+ */
+function liveCamGovernor(poolCap: number): CamGovernorView {
+  return {
+    snapshot: () => {
+      const limits = Object.values(llmConcurrencyGovernorTotals().profiles).map(p => p.limit)
+      if (limits.length > 0) return { limit: Math.min(...limits) }
+      return { limit: Math.max(poolCap, LLM_CONCURRENCY_GOVERNOR_BOUNDS.initialLimit) }
+    },
+  }
+}
+
+/** One mission worker's report: coverage + turns + the mission's OWN LLM spend (never the run-wide meter). */
+export type CamMissionRunOutcome = MissionCoverageOutcome & { readonly costUsd?: number }
 
 const runtimes = new WeakMap<AppKnowledgeIndex, CodeAuditorRuntime>()
 
@@ -205,7 +230,7 @@ export interface CamSchedulerInput {
     state: CamRunState,
     mission: CodeAuditorMission,
     attempt: number,
-  ) => Promise<MissionCoverageOutcome>
+  ) => Promise<CamMissionRunOutcome>
   readonly onEvent: (kind: string, detail: Readonly<Record<string, unknown>>) => void
   /** Blueprint units the swarm queued but no hunter has taken yet (hold-open for their Tier-D sweeps). */
   readonly blueprintsQueued: () => number
@@ -270,7 +295,7 @@ export async function runCamScheduler(
     guardContracts: guardContractsOf(routeIr),
   }
   const poolCap = runtime.poolCap ?? CODE_AUDITOR_SCHEDULER_BOUNDS.minWorkers
-  const governor = { snapshot: () => ({ limit: poolCap }) }
+  const governor = runtime.governor ?? liveCamGovernor(poolCap)
   const runBudgetUsd = runtime.runBudgetUsd ?? Number.POSITIVE_INFINITY
   const turnCap = resolveCodeAuditorTurnCeiling(runtime.maxTotalTurns)
   onEvent('swarm.code_auditor.missions_planned', {
@@ -290,7 +315,6 @@ export async function runCamScheduler(
   const pending = new Set<string>()
   // Claimed `bp/*` units whose hunter has not released them yet (a verdict, and maybe a Tier-D seed, is coming).
   const verifying = new Set<string>()
-  let active = 0
   const scheduler = new ElasticMissionScheduler({
     missions: plan.missions,
     governor,
@@ -311,17 +335,11 @@ export async function runCamScheduler(
           costUsd: 0, // never leased: no spend
         }
       }
-      active += 1
-      const share = active
-      const before = runtime.spentUsd?.() ?? 0
-      try {
-        const outcome = await input.runMission(state, mission, attempt)
-        // Run spend during the mission split across concurrent missions (an upper bound: hunters spend too).
-        const costUsd = Math.max(0, (runtime.spentUsd?.() ?? 0) - before) / share
-        return { ...outcome, costUsd }
-      } finally {
-        active -= 1
-      }
+      // The mission's own LLM spend (its turns' provider-reported cost; 0 when uncosted). Never the whole-run
+      // meter: concurrent hunters spend too. The run USD budget still bounds total spend (`shouldStop`).
+      const outcome = await input.runMission(state, mission, attempt)
+      const costUsd = Number.isFinite(outcome.costUsd) ? Math.max(0, outcome.costUsd ?? 0) : 0
+      return { ...outcome, costUsd }
     },
     onEvent: ev => onEvent(`swarm.code_auditor.mission_${ev.kind}`, { ...ev }),
   })
