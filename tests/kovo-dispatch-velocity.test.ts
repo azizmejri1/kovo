@@ -321,7 +321,7 @@ describe('--auto-repair on BLOCKED_OPUS_REVIEW', () => {
     }
   })
 
-  it('repairMergeFailedRow re-dispatches one implement worker with the opus brief', async () => {
+  const repairHarness = (tips: string[], { batchExists = true, worker = 0 } = {}) => {
     const dir = tmp()
     const plan = {
       repoRoot: dir,
@@ -332,32 +332,94 @@ describe('--auto-repair on BLOCKED_OPUS_REVIEW', () => {
       jobs: [{ stream: 's', local: { worktree: join(dir, 'wt') } }],
     }
     const dispatched: Mod[] = []
-    const out = await dag.repairMergeFailedRow(blocked(), {
-      plan,
-      attempts: 2,
-      env: { KOVO_TMPDIR: join(dir, 'kt') },
-      say: () => {},
-      git: () => assert.fail('rebase is stubbed'),
-      rebaseStream: () => ({ ok: true, conflict: false, note: 'rebased onto main' }),
-      dispatchRepair: async (o: Mod) => {
-        dispatched.push({ ...o, prompt: readFileSync(o.jobs[0].promptFile, 'utf8') })
-        return {
-          rows: [
-            { stream: 's', exit: 0, detail: null, merge: { exit: 0, line: 'merge-stream: PASS' } },
-          ],
-        }
-      },
-    })
+    const spawned: string[][] = []
+    const say: string[] = []
+    const queue = [...tips]
+    const run = () =>
+      dag.repairMergeFailedRow(blocked(), {
+        plan,
+        attempts: 2,
+        env: { KOVO_TMPDIR: join(dir, 'kt') },
+        say: (l: string) => say.push(l),
+        git: (_cwd: string, args: string[]) => {
+          assert.equal(args[0], 'rev-parse', 'only tip reads hit git (rebase is stubbed)')
+          return { code: 0, stdout: queue.shift() ?? 'f'.repeat(40) }
+        },
+        rebaseStream: () => ({ ok: true, conflict: false, note: 'rebased onto main' }),
+        mergeDeps: {
+          exists: () => batchExists,
+          spawnSync: (cmd: string, args: string[]) => {
+            spawned.push([cmd, ...args])
+            const summary = {
+              results: [{ branch: 'agents/s', status: 'MERGED', sha: 'c'.repeat(40) }],
+            }
+            return { status: 0, stdout: JSON.stringify(summary), stderr: '' }
+          },
+        },
+        dispatchRepair: async (o: Mod) => {
+          dispatched.push({ ...o, prompt: readFileSync(o.jobs[0].promptFile, 'utf8') })
+          return {
+            rows: [
+              { stream: 's', exit: worker, detail: worker ? 'worker-failed' : null, merge: null },
+            ],
+          }
+        },
+      })
+    return { run, dispatched, spawned, say }
+  }
+
+  it('opus-review repair commits without merging, then lands ONLY via merge-batch.mjs (never merge-stream.sh)', async () => {
+    const h = repairHarness(['b'.repeat(40), 'c'.repeat(40)])
+    const out = await h.run()
     assert.equal(out.exit, 0)
-    assert.equal(dispatched.length, 1)
-    assert.equal(dispatched[0].jobs[0].mode, 'implement')
-    assert.equal(dispatched[0].autoRepair, 0)
-    assert.match(dispatched[0].prompt, /Opus seam review blocked `agents\/s`/)
+    assert.equal(h.dispatched.length, 1)
+    assert.equal(h.dispatched[0].jobs[0].mode, 'implement')
+    assert.equal(h.dispatched[0].autoMerge, false, 'worker must not self-merge via merge-stream.sh')
+    assert.equal(h.dispatched[0].autoRepair, 0)
+    assert.match(h.dispatched[0].prompt, /Opus seam review blocked `agents\/s`/)
+    assert.equal(h.spawned.length, 1)
+    assert.ok(
+      h.spawned[0].some(a => a.endsWith('merge-batch.mjs')),
+      'single repaired branch still runs merge-batch',
+    )
+    assert.ok(h.spawned[0].includes('agents/s'))
+    assert.ok(!h.spawned.flat().some(a => a.includes('merge-stream.sh')))
+  })
+
+  it('opus-review repair fails closed when the branch did not advance past the blocked tip', async () => {
+    const h = repairHarness(['b'.repeat(40), 'b'.repeat(40)])
+    const out = await h.run()
+    assert.equal(out.exit, 1)
+    assert.equal(out.detail, 'repair-no-advance')
+    assert.deepEqual(h.spawned, [], 'nothing is merged')
+    assert.ok(h.say.some(l => l.includes('AUTO_REPAIR_NO_ADVANCE job=s')))
+  })
+
+  it('opus-review repair never merges a failed worker, and never falls back to merge-stream.sh', async () => {
+    const failed = repairHarness(['b'.repeat(40), 'c'.repeat(40)], { worker: 1 })
+    const out = await failed.run()
+    assert.equal(out.exit, 1)
+    assert.deepEqual(failed.spawned, [])
+    const noBatch = repairHarness(['b'.repeat(40), 'c'.repeat(40)], { batchExists: false })
+    const out2 = await noBatch.run()
+    assert.equal(out2.exit, 1)
+    assert.deepEqual(
+      noBatch.spawned,
+      [],
+      'missing merge-batch.mjs is a hard stop, not a serial fallback',
+    )
+    assert.ok(noBatch.say.some(l => l.includes('MERGE_BATCH_REQUIRED_UNAVAILABLE')))
   })
 })
 
 /** Temp repo with `main` + `agents/s` (one commit ahead), its worktree, a ctx file and a results dir. */
-function salvageFixture({ subject = 'feat(s): wire the thing', commit = true } = {}) {
+const HANDOFF = { reason: 'is_error:error_during_execution', safetyStops: 0, fallbackCredit: null }
+
+function salvageFixture({
+  subject = 'feat(s): wire the thing',
+  commit = true,
+  handoff = JSON.stringify(HANDOFF) as string | null,
+} = {}) {
   const root = tmp()
   const repo = join(root, 'repo')
   mkdirSync(repo)
@@ -373,6 +435,7 @@ function salvageFixture({ subject = 'feat(s): wire the thing', commit = true } =
     git(wt, 'add', '.')
     git(wt, 'commit', '-q', '-m', subject)
   }
+  if (handoff !== null) writeFileSync(join(wt, '.kovo-handoff.json'), `${handoff}\n`)
   const resultsDir = join(root, 'results')
   mkdirSync(resultsDir)
   const job = {
@@ -432,7 +495,6 @@ async function jobDone(fx: Mod, deps: Mod = {}) {
 describe('summary-time exit-42 salvage', () => {
   it('salvages a clean worker commit that passes tsc + sim-gate, then runs the normal pre-merge gates', async () => {
     const fx = salvageFixture()
-    writeFileSync(join(fx.wt, '.kovo-handoff.json'), '{}\n')
     const { err, checks, merges, result } = await jobDone(fx)
     assert.deepEqual(
       checks.map(c => [c.name, c.cmd, ...c.args]),
@@ -486,6 +548,26 @@ describe('summary-time exit-42 salvage', () => {
   for (const [name, setup, why] of [
     ['an automated rescue WIP tip', { subject: vel.rescueWipSubject('s', 42) }, 'rescue-wip-tip'],
     ['zero commits ahead of base', { commit: false }, 'no-commits-ahead'],
+    ['a wip: checkpoint tip', { subject: 'wip: half-done checkpoint' }, 'wip-checkpoint-tip'],
+    [
+      'a wip(stream) checkpoint tip',
+      { subject: 'wip(s): checkpoint before refactor' },
+      'wip-checkpoint-tip',
+    ],
+    ['a [WIP] checkpoint tip', { subject: '[WIP] partial wiring' }, 'wip-checkpoint-tip'],
+    [
+      'a model-mismatch downgrade handoff',
+      {
+        handoff: JSON.stringify({
+          ...HANDOFF,
+          reason: 'model-mismatch:assistant:claude-sonnet-5-5',
+        }),
+      },
+      'handoff-model-mismatch',
+    ],
+    ['an unparsable handoff record', { handoff: '{not json' }, 'handoff-unreadable'],
+    ['a missing handoff record', { handoff: null }, 'handoff-unreadable'],
+    ['a handoff record without a reason', { handoff: '{}' }, 'handoff-no-reason'],
   ] as const) {
     it(`fails closed to the 42 handoff on ${name}`, async () => {
       const fx = salvageFixture(setup)
@@ -535,7 +617,6 @@ describe('summary-time exit-42 salvage', () => {
       { repoRoot: fx.repo, verify: () => assert.fail('no verify') },
     )
     assert.deepEqual(resumed, { salvaged: false, why: 'no-commits-ahead' })
-    writeFileSync(join(fx.wt, '.kovo-handoff.json'), '{}\n')
     git(fx.wt, 'add', '-f', '.kovo-handoff.json')
     git(fx.wt, 'commit', '-q', '-m', 'oops')
     assert.equal(
@@ -552,6 +633,10 @@ describe('summary-time exit-42 salvage', () => {
     assert.ok(vel.RESCUE_WIP_SUBJECT_RE.test(vel.rescueWipSubject('infra-x', 42)))
     assert.ok(vel.RESCUE_WIP_SUBJECT_RE.test(vel.rescueWipSubject('a.b_c', 137)))
     assert.ok(!vel.RESCUE_WIP_SUBJECT_RE.test('wip(s): checkpoint before refactor'))
+    for (const subj of ['wip: x', 'WIP(s): x', 'wip', '[wip]: x', 'WIP x'])
+      assert.ok(vel.WIP_CHECKPOINT_SUBJECT_RE.test(subj), subj)
+    for (const subj of ['feat(s): wipe stale cache', 'fix: wiper', 'wiping: x'])
+      assert.ok(!vel.WIP_CHECKPOINT_SUBJECT_RE.test(subj), subj)
     assert.ok(
       !vel.RESCUE_WIP_SUBJECT_RE.test(
         'feat(s): preserve remote worktree after worker exit 42 (kovo-dispatch rescue)',

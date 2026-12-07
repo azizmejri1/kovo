@@ -353,7 +353,7 @@ export async function runAutoRepair(
     const next =
       REBASE_ONLY.has(verdict.reason) && rb.ok
         ? await remerge(row)
-        : await redispatch(row, prompt, k)
+        : await redispatch(row, prompt, k, { opus })
     current = { ...current, ...next, opusFindings: opusFindingsOf(next) } // never reuse stale findings
     if (current.exit === 0 || current.detail !== 'merge-failed') break
   }
@@ -374,6 +374,8 @@ export function repairPoolFor({ rebase, pool, env = {} }) {
 /**
  * `--auto-repair` for one merge-failed implement row of an executed plan. `dispatchRepair(opts)` runs a
  * single-job implement plan (auto-merge on, auto-repair off; pool from repairPoolFor) and resolves `{ rows }`.
+ * opus-review repairs dispatch with auto-merge OFF, require the branch tip to advance, then land via
+ * merge-batch.mjs (`requireBatch`) so the repaired tip re-runs the full Opus seam gate + worker-gate + R3-05.
  */
 export async function repairMergeFailedRow(row, deps) {
   const {
@@ -401,30 +403,49 @@ export async function repairMergeFailedRow(row, deps) {
     })
     return lastRebase
   }
-  const remerge = async () => {
+  const remerge = async ({ requireBatch = false } = {}) => {
     const merged = await runDeferredMerges([row.branch], {
       repoRoot,
       lockDir: plan.mergeLock,
       env,
       say,
       ...mergeDeps,
+      requireBatch,
     })
     const m = merged[row.branch] ?? { exit: 1, line: 'merge: no result' }
     return { exit: m.exit, merge: m, detail: m.exit === 0 ? null : 'merge-failed' }
   }
-  const redispatch = async (_row, prompt, k) => {
+  const tipOf = () => {
+    const r = git(repoRoot, ['rev-parse', '--verify', '-q', `refs/heads/${row.branch}^{commit}`])
+    return r?.code === 0 && r.stdout ? String(r.stdout).trim() : null
+  }
+  const redispatch = async (_row, prompt, k, { opus = false } = {}) => {
     const promptFile = join(tmp, `repair-${k}.md`)
     writeFileSync(promptFile, prompt, { mode: 0o600 })
     const jobs = [{ stream: row.stream, promptFile, model: row.model, mode: 'implement' }]
     const timeoutSec = plan.timeoutSec ?? undefined
+    // opus-review: the worker only commits; landing goes through merge-batch.mjs (8-Rule seam gate), never
+    // the single-job merge-stream.sh path, and only when the branch provably advanced past the blocked tip.
+    const blockedSha = opus ? tipOf() : null
+    if (opus && !blockedSha) return { exit: 1, detail: 'repair-tip-unreadable', merge: null }
     const { rows } = await dispatchRepair({
       jobs,
       pool: repairPoolFor({ rebase: lastRebase, pool: deps.pool ?? plan.pool, env }),
-      autoMerge: true,
+      autoMerge: !opus,
       autoRepair: 0,
       timeoutSec,
     })
-    return rows[0]
+    if (!opus) return rows[0]
+    const worker = rows[0] ?? { exit: 1, detail: 'no-result' }
+    if (worker.exit !== 0) return { ...worker, merge: null }
+    const newTip = tipOf()
+    if (!newTip || newTip === blockedSha) {
+      say(
+        `[kovo-dispatch] AUTO_REPAIR_NO_ADVANCE job=${row.stream} tip=${String(blockedSha).slice(0, 8)}`,
+      )
+      return { exit: 1, detail: 'repair-no-advance', merge: null }
+    }
+    return remerge({ requireBatch: true })
   }
   try {
     return await runAutoRepair(row, { attempts, rebase, remerge, redispatch, say })
