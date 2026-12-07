@@ -25,6 +25,8 @@
  *   node scripts/merge-queue-daemon.mjs --once [--push] [--cleanup-worktrees] [--json] [--branches b1,b2]
  *   node scripts/merge-queue-daemon.mjs --daemon [--interval 60] [--push] [--cleanup-worktrees] [--json]
  *   node scripts/merge-queue-daemon.mjs --status [--json]
+ *   node scripts/merge-queue-daemon.mjs --drain|--watch [--interval 60] [--push] [--json]   (rolling train: every
+ *     cycle sweeps ALL ready merge-train-queue.mjs tickets in ONE `merge-batch.mjs --from-queue --remote-gate auto`)
  *
  * Options:
  *   --base <ref>          Base branch (default: main)
@@ -40,23 +42,22 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   readdirSync,
   readlinkSync,
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   watch,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { acquireQueueLock, runRollingTrain } from './lib/merge-train-queue.mjs'
+export { acquireQueueLock }
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const BRIEF_SCHEMA = 'kovo.merge-queue.rework-brief/v1'
@@ -73,6 +74,7 @@ const USAGE = `usage:
   merge-queue-daemon.mjs --once [--push] [--cleanup-worktrees] [--json] [--branches b1,b2]
   merge-queue-daemon.mjs --daemon [--interval 60] [--push] [--cleanup-worktrees] [--json]
   merge-queue-daemon.mjs --status [--json]
+  merge-queue-daemon.mjs --drain|--watch [--interval 60] [--push] [--json]
 options: --base <ref> --repo <dir> --merge-cmd <cmd> --lock-wait <s> --retry-failed --prefix <p>`
 
 export function parseArgs(argv) {
@@ -105,6 +107,8 @@ export function parseArgs(argv) {
       case '--once': setMode('once'); break
       case '--daemon': setMode('daemon'); break
       case '--status': setMode('status'); break
+      case '--drain': setMode('drain'); break
+      case '--watch': setMode('watch'); break
       case '--push': opts.push = true; break
       case '--cleanup-worktrees': opts.cleanupWorktrees = true; break
       case '--json': opts.json = true; break
@@ -124,7 +128,7 @@ export function parseArgs(argv) {
       default: throw new UsageError(`unknown argument: ${a}`)
     }
   }
-  if (!opts.mode && !opts.help) throw new UsageError('one of --once, --daemon, --status is required')
+  if (!opts.mode && !opts.help) throw new UsageError('one of --once, --daemon, --status, --drain, --watch is required')
   if (opts.branches && opts.branches.length === 0) throw new UsageError('--branches requires at least one branch')
   return opts
 }
@@ -196,50 +200,6 @@ function readJson(file) {
   } catch {
     // Missing or torn state is not fatal: the queue state is advisory and rebuilt every pass.
     return null
-  }
-}
-
-// --------------------------------------------------------------------------------------------
-// flock-serialized queue lock
-// --------------------------------------------------------------------------------------------
-
-/**
- * Acquire an exclusive `flock` on `lockPath`. The lock is taken by `flock(1)` on a file descriptor
- * this process owns (flock locks belong to the open file description, so it stays held after the
- * helper exits) and is released when the fd is closed or this process dies. Node opens files with
- * O_CLOEXEC, so merge-stream.sh children never inherit (and never pin) the queue lock.
- * Returns `{ release }` or `null` when the lock is busy.
- */
-export function acquireQueueLock(lockPath, waitSeconds = 0) {
-  mkdirSync(dirname(lockPath), { recursive: true })
-  const fd = openSync(lockPath, 'a')
-  const args = waitSeconds > 0 ? ['-w', String(waitSeconds), '-E', '75', '3'] : ['-n', '-E', '75', '3']
-  const r = spawnSync('flock', args, { stdio: ['ignore', 'ignore', 'pipe', fd], encoding: 'utf8' })
-  if (r.error) {
-    closeSync(fd)
-    throw new Error(`flock(1) is required for the merge queue lock: ${r.error.message}`)
-  }
-  if (r.status === 75 || r.status === 1) {
-    closeSync(fd)
-    return null
-  }
-  if (r.status !== 0) {
-    closeSync(fd)
-    throw new Error(`flock on ${lockPath} failed (rc=${r.status}): ${(r.stderr || '').trim()}`)
-  }
-  try {
-    writeFileSync(`${lockPath}.owner`, `pid=${process.pid}\nsince=${new Date().toISOString()}\n`)
-  } catch (err) {
-    log(`notice — could not write lock owner file: ${err.message}`)
-  }
-  let released = false
-  return {
-    release() {
-      if (released) return
-      released = true
-      try { unlinkSync(`${lockPath}.owner`) } catch { /* owner file is informational only */ }
-      closeSync(fd)
-    },
   }
 }
 
@@ -1033,6 +993,9 @@ export async function main(argv) {
     return 0
   }
   if (opts.mode === 'daemon') return runDaemon(opts)
+  const p = paths()
+  const discover = () => discoverBranches(opts).ready
+  if (opts.mode !== 'once') return runRollingTrain(opts, { discover, lockPath: p.queueLock, redLock: p.redLock })
   const result = await runPass(opts)
   printPass(result, opts.json)
   return result.ok ? 0 : 1
