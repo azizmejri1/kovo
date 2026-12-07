@@ -495,8 +495,8 @@ describe('policy extractor: advisory surface cohort leads (structural geometry, 
     const m = modelOf(teamController("'owner', 'admin'"))
     const leads = leadsOf(m, 'privilege_lattice_amplification')
     assert.deepEqual(
-      leads.map(l => [l.enclosingSymbol, l.routeHint, l.widerRoles, l.advisory]),
-      [['renameTeam', 'POST /teams/:id/rename', ['admin'], true]],
+      leads.map(l => [l.enclosingSymbol, l.routeHint, l.widerRoles]),
+      [['renameTeam', 'POST /teams/:id/rename', ['admin']]],
     )
     assert.deepEqual([...leads[0]!.guardedSiblings].sort(), ['archiveTeam', 'transferTeam'])
     // Live consumer: the lead ranks first in the weak-guard leads as `weak_perm`, never as a role premise.

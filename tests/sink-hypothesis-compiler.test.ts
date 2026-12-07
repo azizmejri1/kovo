@@ -821,3 +821,35 @@ def is_allowed_host(url):
     assert.ok(hs.length > 0 && hs.every(h => h.suggestedOracle === 'ssrf'))
   })
 })
+
+describe('unjoined deny gate rationale (disjoint caller lineage)', () => {
+  const gated = (gateArg: string) =>
+    compile(
+      repo({
+        ...SHARED,
+        'apps/web/src/actions/webhook-actions.ts': `'use server'
+import { z } from 'zod'
+import { authActionClient, prisma } from '../lib/safe-action'
+declare function checkMembership(userId: string, scopeId: string): Promise<void>
+
+export const readWebhook = authActionClient
+  .schema(z.object({ organizationId: z.string(), webhookId: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    await checkMembership(ctx.user.id, ${gateArg})
+    return prisma.webhook.findUnique({ where: { id: parsedInput.webhookId } })
+  })
+`,
+      }),
+    ).filter(h => h.kind === 'unscoped_orm_access')
+  it('notes a membership gate on a disjoint lineage that never dominates the sink', () => {
+    const hits = gated('parsedInput.organizationId')
+    assert.equal(hits.length, 1, JSON.stringify(hits.map(h => h.summary)))
+    assert.match(
+      hits[0]!.summary,
+      /1 deny gate\(s\) on a disjoint caller lineage do not dominate the sink/,
+    )
+  })
+  it('clean twin: a gate on the sink lineage binds it (no hypothesis)', () => {
+    assert.deepEqual(gated('parsedInput.webhookId'), [])
+  })
+})

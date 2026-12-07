@@ -316,7 +316,7 @@ function guardPredicateReport(
   sink: GuardPredicateSink | undefined,
 ): GuardPredicateReport {
   const scopes = [...bodies.map(node => ({ node })), ...reached]
-  return analyzeGuardAndWherePredicates({ scopes, guardBodies: bodies.length, sink })
+  return analyzeGuardAndWherePredicates({ scopes, sink })
 }
 /** Guard bodies per `rel` + chain, resolved once per call graph (every sink of an entry shares them). */
 function guardBodiesMemo(resolver: (rel: string) => GuardBodyResolver) {

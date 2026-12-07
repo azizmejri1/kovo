@@ -420,8 +420,8 @@ export function buildSessionStaticSurface(
 }
 
 /**
- * Advisory Code Auditor leads of the policy model: every weak-guard tier lead plus every cross-file cohort lead (a
- * privilege-lattice amplification keeps its kind; a cohort guard divergence is a guard-level lead).
+ * Advisory Code Auditor leads of the policy model: every weak-guard tier lead plus every cross-file cohort lead (each
+ * keeps its cohort kind and structural evidence: cohort key, wider roles, guarded siblings, route / action binding).
  */
 function advisoryPolicyLeadsOf(model: PolicyModel | null): CamAdvisoryLead[] {
   if (!model) return []
@@ -434,10 +434,18 @@ function advisoryPolicyLeadsOf(model: PolicyModel | null): CamAdvisoryLead[] {
   }))
   const cohort = (model.cohortLeads ?? []).map(l => ({
     id: l.id,
-    kind: l.kind === 'privilege_lattice_amplification' ? l.kind : ('guard_level' as const),
+    kind: l.kind,
     file: l.file,
     line: l.line,
-    operationHint: l.operationHint,
+    operationHint: l.routeHint ?? l.enclosingSymbol,
+    cohort: {
+      cohort: l.cohort,
+      guardedSiblings: l.guardedSiblings,
+      summary: l.summary,
+      ...(l.widerRoles ? { widerRoles: l.widerRoles } : {}),
+      ...(l.routeHint ? { routeHint: l.routeHint } : {}),
+      ...(l.nextActionId ? { nextActionId: l.nextActionId } : {}),
+    },
   }))
   return [...guardLevel, ...cohort]
 }

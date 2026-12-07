@@ -190,14 +190,11 @@ export type SurfaceCohortLeadKind = 'privilege_lattice_amplification' | 'cohort_
 export interface SurfaceCohortLead {
   readonly id: string
   readonly kind: SurfaceCohortLeadKind
-  /** Upstream lead only: never a kernel role premise, never a host role premise. */
-  readonly advisory: true
   /** Structural cohort x operation class (`read|rest|/api/projects`, `mutation|graphql|project`). */
   readonly cohort: string
   readonly file: string
   readonly line: number
   readonly enclosingSymbol: string
-  readonly operationHint: string
   readonly routeHint?: string
   readonly nextActionId?: string
   readonly guardStrengthTier: GuardStrengthTier
@@ -254,12 +251,10 @@ export function extractSurfaceCohortLeads(
     all.push({
       id: `cohort_${tools.leadId(`${kind}:${u.file}:${u.line}:${u.name}`)}`,
       kind,
-      advisory: true,
       cohort: keyOf.get(u)!,
       file: u.file,
       line: u.line,
       enclosingSymbol: u.name,
-      operationHint: u.routeHint ?? u.name,
       ...(u.routeHint ? { routeHint: u.routeHint } : {}),
       ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
       guardStrengthTier: u.tier,

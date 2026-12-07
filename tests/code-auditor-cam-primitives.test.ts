@@ -180,6 +180,40 @@ describe('code-auditor mission planner', () => {
     }
   })
 
+  it('renders cross-file cohort lead evidence into the Tier B kickoff', () => {
+    const plan = planCodeAuditorMissions(
+      {
+        entries: [],
+        advisoryLeads: [
+          {
+            id: 'c1',
+            kind: 'cohort_guard_divergence',
+            file: 'src/p/activity.resolver.ts',
+            line: 5,
+            operationHint: 'timeline',
+            cohort: {
+              cohort: 'read|graphql|project',
+              guardedSiblings: ['project'],
+              summary: 'timeline enforces none while 1/1 cohort sibling(s) enforce a guard',
+              nextActionId: 'act1',
+            },
+          },
+        ],
+      },
+      { routeIr: [], sinkHypotheses: [] },
+    )
+    const authz = plan.missions.find(m => m.tier === 'B')
+    assert.ok(authz)
+    const { kickoff } = renderMissionKickoff(authz, [], [])
+    for (const part of [
+      'cohort_guard_divergence timeline',
+      'read|graphql|project',
+      'guarded siblings: project',
+    ])
+      assert.ok(kickoff.includes(part), part)
+    assert.ok(kickoff.includes('next-action: act1'))
+  })
+
   it('splits a 400-route backend into 15-40 crisp cohorts', () => {
     const routeIr: CamRouteRecord[] = []
     for (let m = 0; m < 25; m += 1) {

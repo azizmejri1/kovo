@@ -31,8 +31,6 @@ export interface DisjunctiveBranch {
 export interface GuardPredicateReport {
   /** Disjunctive predicates with an unscoped arm (guard bodies + reached functions). */
   readonly disjunctive: readonly DisjunctiveBranch[]
-  /** Guard implementation bodies the upward walk reached. */
-  readonly guardBodies: number
   /** Resource-binding deny gates whose caller lineage intersects the sink's (`lineagesIntersect`). */
   readonly lineageBoundGates: number
   /** Deny gates consuming caller data on a lineage DISJOINT from the sink (they never dominate it). */
@@ -206,7 +204,6 @@ function gateLineage(
  */
 export function analyzeGuardAndWherePredicates(input: {
   readonly scopes: readonly PredicateScope[]
-  readonly guardBodies?: number
   readonly sink?: { readonly node: ts.Node; readonly tainted: ReadonlySet<string> } | undefined
 }): GuardPredicateReport {
   const perScope = input.scopes.map(s => disjunctionsIn(s.node, s.tainted))
@@ -224,7 +221,6 @@ export function analyzeGuardAndWherePredicates(input: {
   }
   return {
     disjunctive: perScope.flat(),
-    guardBodies: input.guardBodies ?? 0,
     lineageBoundGates,
     unjoinedGates,
   }

@@ -225,6 +225,12 @@ const uniquesOf = (g: cg.SinkCallGraph): ReadonlySet<string> => {
   return hit
 }
 
+/** Rationale note: caller-data deny gates on a lineage disjoint from the sink exist but never dominate it. */
+const unjoinedNote = (report: { readonly unjoinedGates: number }): string =>
+  report.unjoinedGates > 0
+    ? `; ${report.unjoinedGates} deny gate(s) on a disjoint caller lineage do not dominate the sink`
+    : ''
+
 export function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
   const scopedRepos = new Set<string>()
   for (const s of sitesOf(e, g)) {
@@ -281,7 +287,7 @@ export function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
         const bindsLineage = report.lineageBoundGates > 0
         if (unscoped && !bindsLineage && !dom([...bound, resultVar(c) ?? ''])) {
           const why = `${op} in ${r.name} by caller id (${bound.join(', ')}) without a tenant predicate`
-          emit('unscoped_orm_access', r, line, bound, why)
+          emit('unscoped_orm_access', r, line, bound, why + unjoinedNote(report))
         }
       }
     }
@@ -294,8 +300,9 @@ export function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
       return !dom([leaf, `${leaf}Id`, ...dataNames.filter(n => dao.fieldStem(n) === stem)])
     })
     const why = `${op} in ${r.name} binds caller-supplied ${unbound.join(', ')} without a tenant ownership check`
-    if (unbound.length && guarded(data).lineageBoundGates === 0)
-      emit('secondary_fk_binding', r, line, unbound, why)
+    const fkReport = unbound.length ? guarded(data) : undefined
+    if (fkReport && fkReport.lineageBoundGates === 0)
+      emit('secondary_fk_binding', r, line, unbound, why + unjoinedNote(fkReport))
   }
 }
 

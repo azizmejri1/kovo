@@ -58,13 +58,42 @@ export type CamKnowledgeEntry = Pick<
   'id' | 'kind' | 'file' | 'line' | 'method' | 'pathTemplate' | 'summary'
 >
 
-/** Advisory leads (`PolicyModel.guardLevelLeads`, privilege-lattice amplification); never kernel premises. */
+/** Structural evidence of a cross-file surface cohort lead (`PolicyModel.cohortLeads`). */
+export interface CamCohortEvidence {
+  readonly cohort: string
+  readonly guardedSiblings: readonly string[]
+  readonly summary: string
+  readonly widerRoles?: readonly string[]
+  readonly routeHint?: string
+  readonly nextActionId?: string
+}
+
+/** Advisory leads (`PolicyModel.guardLevelLeads` + surface cohort leads); never kernel premises. */
 export interface CamAdvisoryLead {
   readonly id: string
-  readonly kind: 'guard_level' | 'privilege_lattice_amplification'
+  readonly kind: 'guard_level' | 'privilege_lattice_amplification' | 'cohort_guard_divergence'
   readonly file: string
   readonly line: number
   readonly operationHint?: string
+  readonly cohort?: CamCohortEvidence
+}
+
+/** Kickoff note of an advisory lead: kind + operation, plus the cohort evidence when present. */
+function advisoryNote(l: CamAdvisoryLead): string {
+  const c = l.cohort
+  const head = `${l.kind} ${l.operationHint ?? ''}`.trim()
+  if (!c) return head
+  return [
+    head,
+    `[cohort ${c.cohort}]`,
+    c.summary,
+    c.widerRoles?.length ? `wider roles: ${c.widerRoles.join(', ')}` : '',
+    c.guardedSiblings.length ? `guarded siblings: ${c.guardedSiblings.join(', ')}` : '',
+    c.routeHint && c.routeHint !== l.operationHint ? `route: ${c.routeHint}` : '',
+    c.nextActionId ? `next-action: ${c.nextActionId}` : '',
+  ]
+    .filter(Boolean)
+    .join('; ')
 }
 
 export interface CamKnowledge {
@@ -249,9 +278,7 @@ function planTierB(knowledge: CamKnowledge, surface: CamStaticSurface, size: num
       pathTemplate: e.pathTemplate,
     }))
   for (const l of knowledge.advisoryLeads ?? [])
-    authz.push(
-      leadTarget('lead', l.id, l.file, l.line, `${l.kind} ${l.operationHint ?? ''}`.trim()),
-    )
+    authz.push(leadTarget('lead', l.id, l.file, l.line, advisoryNote(l)))
   const byFile = (xs: CodeAuditorMissionTarget[]) =>
     xs.sort((a, b) => ((a.file ?? '') < (b.file ?? '') ? -1 : 1) || (a.line ?? 0) - (b.line ?? 0))
   const tierB = (xs: CodeAuditorMissionTarget[], label: string, lenses: RelationLensId[]) =>
