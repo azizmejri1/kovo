@@ -184,7 +184,7 @@ test('stored-exchange backfill is approved-origin scoped, JSON-only for entity I
   let limit = 0
   const storage = { searchExchanges: (_runId: string, query: string, opts: { limit?: number } = {}) => { assert.equal(query, ''); limit = opts.limit ?? 0; return rows } } as never
   assert.equal(hydrateWireCatalogFromStoredExchanges(catalog, storage, 'r1', ['http://app.test'], []), 2)
-  assert.equal(limit, 100)
+  assert.equal(limit, 600)
   const list = catalog.list()
   assert.deepEqual(list.map(e => e.origin).sort(), ['http://app.test', 'http://app.test'])
   assert.equal(list.find(e => e.personaLabel === 'anon')?.extractedEntityIds.length ? true : false, true, 'JSON previews yield entity IDs')

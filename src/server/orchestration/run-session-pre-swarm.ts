@@ -325,6 +325,7 @@ async function runPreSwarmStage(
     secrets,
     signal,
     shouldStop: slotStop,
+    onEvent,
   })
   const observedTenantHeaders = session.personaLedger.listTenantHeaders()
   if (observedTenantHeaders.length > 0) {

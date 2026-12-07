@@ -617,9 +617,7 @@ export function executeInspectExchange(
   spill: (exchangeId: string) => SpilledInspectExchange | undefined = () => undefined,
 ): string {
   const raw = typeof action.exchangeId === 'string' ? action.exchangeId.trim() : ''
-  const ex = raw
-    ? ctx.exchanges.find(e => e.exchangeId === raw || e.hostExchangeId === raw)
-    : undefined
+  const ex = raw ? ctx.exchangeIndex.get(raw) : undefined
   const ringBody = ex ? INSPECT_BODIES.get(ctx.exchanges)?.get(ex.exchangeId) : undefined
   const spilled = raw && ringBody === undefined ? spill(ex?.hostExchangeId ?? raw) : undefined
   if (!ex && !spilled) {
