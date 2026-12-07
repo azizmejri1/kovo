@@ -25,6 +25,12 @@ import {
   AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
   AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY,
 } from '../run-safety-budgets.ts'
+import {
+  AUTH_TAKEOVER_ORACLE,
+  AUTH_TAKEOVER_PROOF_PATH,
+  AUTH_TAKEOVER_WIRE_RULES,
+  isAuthTakeoverClass,
+} from '../verify/compiler/auth-takeover-hints.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
@@ -259,11 +265,26 @@ const CUSTODY_SINK_FAMILY: Readonly<Partial<Record<NonAuthzOracleFamily, string>
   oob_custody: 'outbound_ssrf',
 }
 
+/** Compiled sink family of every `high_impact` kind (`HIGH_IMPACT_KIND_META`), incl. `auth_state_transition`. */
+const HIGH_IMPACT_SINK_FAMILY = 'high_impact'
+
+/**
+ * Track 3 auth-state-machine lane of the auditor rules: an account-takeover / session-fixation / invite / reset
+ * transition becomes an `auth_state_machine` blueprint proven by `ctx.prove.authTakeover` (high_impact coverage).
+ */
+export const AUTH_STATE_MACHINE_LANE =
+  'Track 3 (auth state machine / account takeover): when an invite accept, password reset, email change, session ' +
+  'or token exchange, role promotion or impersonation handler trusts a caller-supplied flag, id or token to move the ' +
+  `caller into a privileged state, emit_blueprint with vulnClass and oracleId ${AUTH_TAKEOVER_ORACLE}, the exact ` +
+  'method and transition route, requestShape naming the flawed parameter and a read the caller is denied before the ' +
+  `transition, sinkFile + sinkLine at the state write, and proofPath ${AUTH_TAKEOVER_PROOF_PATH} (${AUTH_TAKEOVER_WIRE_RULES})\n`
+
 const classSinkFamily = (label: string | undefined): string | undefined => {
   if (!label) return undefined
   const key = label.trim().toLowerCase()
   if (normalizeComputeExprAlias(key) !== null) return 'expression_eval'
   if (isMissingAuthClass(key)) return 'authentication'
+  if (isAuthTakeoverClass(key)) return HIGH_IMPACT_SINK_FAMILY
   return Object.hasOwn(NON_AUTHZ_ORACLE_FAMILY, key)
     ? CUSTODY_SINK_FAMILY[NON_AUTHZ_ORACLE_FAMILY[key]!]
     : undefined
@@ -285,10 +306,14 @@ const proofMethodOf = (token: string): string => {
   const at = token.lastIndexOf(PROVE_REF)
   return at >= 0 ? token.slice(at + PROVE_REF.length) : token
 }
+/** High-impact universal `ctx.prove.*` methods -> the compiled `high_impact` sink family they settle. */
+const HIGH_IMPACT_PROOF_PATHS: ReadonlySet<string> = new Set(['authTakeover', 'fileBoundary'])
 const proofPathFamily = (method: string): string | undefined =>
   Object.hasOwn(PROOF_PATH_SINK_FAMILY, method)
     ? PROOF_PATH_SINK_FAMILY[method as NonAuthzProveSdkMethod]
-    : undefined
+    : HIGH_IMPACT_PROOF_PATHS.has(method)
+      ? HIGH_IMPACT_SINK_FAMILY
+      : undefined
 
 /** Families a label names: its leading class token plus any `ctx.prove.<method>` it carries (`x via ctx.prove.y`). */
 function labelSinkFamilies(label: string | undefined): string[] {

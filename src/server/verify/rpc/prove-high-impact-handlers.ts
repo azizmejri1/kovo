@@ -85,6 +85,29 @@ const isStoredInjection = (op: string, args: Arm): boolean =>
 export const routesToHighImpactProve = (op: string, args: Arm): boolean =>
   HIGH_IMPACT_PROVE_OPS.has(op) || isStoredInjection(op, args)
 
+/** Per-op high-impact telemetry prefix: `<prefix>.{calls,refused,confirmed,rejected}` (+ `.<rejection code>`). */
+const PER_OP_COUNTER: Readonly<Record<string, string>> = Object.freeze({
+  'prove.fileBoundary': 'rpc.prove.file_boundary',
+  'prove.authTakeover': 'rpc.prove.auth_takeover',
+})
+const COUNTER_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/
+
+/**
+ * Outcome of one high-impact prove result: `refused` (fail-closed preflight, no round ran), `confirmed`, or `rejected`
+ * (a kernel round rejected), with the closed-enum rejection code when it is counter-safe.
+ */
+export function proveOutcomeOf(out: unknown): {
+  readonly outcome: 'refused' | 'confirmed' | 'rejected'
+  readonly code: string | null
+} {
+  const r = rec(out)
+  if (r.confirmed === true) return { outcome: 'confirmed', code: null }
+  const raw = str(r.rejectedBy)
+  const code = COUNTER_CODE_RE.test(raw) ? raw : null
+  const ranRound = Array.isArray(r.rounds) && r.rounds.length > 0
+  return { outcome: ranRound ? 'rejected' : 'refused', code }
+}
+
 /** Render host placeholders inside every string leaf of a request spec (objects keep their shape). */
 function renderLeaves(spec: unknown, vars: Readonly<Record<string, string>>): unknown {
   if (typeof spec === 'string')
@@ -514,8 +537,18 @@ export async function handleProveHighImpact(
     id => host.capturedTemplate?.(id),
     () => host.bump('rpc.universal_prove.capture_forked'),
   )
-  if (op === 'prove.fileBoundary') return handleProveFileBoundary(host, args, nonce)
-  if (op === 'prove.authTakeover') return handleProveAuthTakeover(host, args, nonce)
+  const counter = PER_OP_COUNTER[op]
+  if (counter) {
+    host.bump(`${counter}.calls`)
+    const out =
+      op === 'prove.fileBoundary'
+        ? await handleProveFileBoundary(host, args, nonce)
+        : await handleProveAuthTakeover(host, args, nonce)
+    const { outcome, code } = proveOutcomeOf(out)
+    host.bump(`${counter}.${outcome}`)
+    if (code) host.bump(`${counter}.${outcome}.${code}`)
+    return out
+  }
   if (isStoredInjection(op, args)) return handleStoredInjection(host, args, nonce)
   throw new Error('Unsupported high-impact prove operation.')
 }

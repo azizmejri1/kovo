@@ -493,6 +493,15 @@ const VULN_CLASS: Readonly<Record<string, string>> = {
   auth_state_machine: 'auth_bypass',
 }
 
+/**
+ * Kernel-attested authenticated attacker of an `auth_state_machine` confirmation (the oracle only confirms a logged-in
+ * attacker), recorded as receipt `requiredRole` so CVSS scores the takeover PR:L instead of pre-auth PR:N.
+ */
+function attestedActor(v: RoundOutcome['verdict']): { readonly requiredRole?: string } {
+  const who = v.oracleId === 'auth_state_machine' ? str(v.evidence.attacker) : ''
+  return who ? { requiredRole: who } : {}
+}
+
 /** Host-minted universal receipt; `receiptSha256` is computed over exactly this object (stored verbatim). */
 interface UniversalReceipt {
   readonly oracleId: string
@@ -545,7 +554,7 @@ function persistConfirmed(
   const reason = host.scrubRecord(last.verdict.reason)
   // kovo-cap: render:finding-title
   const title = host.scrubRecord(`${attribution.label} on ${method} ${path}`).slice(0, 200)
-  const receipt = kernelCustodyReceiptRow({
+  const row = kernelCustodyReceiptRow({
     vulnClass,
     target: { origin, method, pathAndQuery: path },
     exchangeIds,
@@ -554,6 +563,7 @@ function persistConfirmed(
     reason,
     observed: receiptSha256,
   })
+  const receipt = { ...row, receipt: { ...row.receipt, ...attestedActor(last.verdict) } }
   const replaySpec = buildConfirmedProbeReplaySpec({
     origin,
     method,

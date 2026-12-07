@@ -49,7 +49,7 @@ const CLASS_META = {
   command_exec: ['os_command_exec', 'compute_expr', 'critical', 'an OS command execution'],
   path_archive: ['path_archive_write', 'path_traversal', 'high', 'a filesystem path / archive'],
   outbound_fetch: ['outbound_fetch_url', 'ssrf', 'high', 'an outbound fetch'],
-  auth_state: ['auth_state_transition', 'protocol-state', 'high', 'an auth / token state'],
+  auth_state: ['auth_state_transition', 'auth_state_machine', 'high', 'an auth / token state'],
 } as const satisfies Readonly<
   Record<SinkSiteClass, readonly [string, string, CvssPotentialTier, string]>
 >

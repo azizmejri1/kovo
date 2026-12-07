@@ -18,7 +18,6 @@
 import { structuralPriorityTier } from '../discovery/audit/sink-hypothesis-slices.ts'
 import type { RouteMatchTier } from '../discovery/audit/sink-template-compile.ts'
 import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
-import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
 import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
@@ -29,8 +28,7 @@ import {
   blueprintBrief,
   chunkOversizedFamilies,
   clipSummary,
-  computeExprProveRecipe,
-  queryDiffProveRecipe,
+  hypothesisUnitRecipe,
   mintStaticOpModules,
   interleaveImpactFirst,
   noteModule,
@@ -319,14 +317,7 @@ function planHypothesisUnits(
       `Tier-0 sink hypotheses (${g.family}): ${g.ids} route-bound hypothesis(es) of kind ` +
       `${[...g.kinds].sort().join(', ')} compiled from the mounted source. Read each entrypoint and sink, then ` +
       'prove or refute every one live with a verify_finding verdict.' +
-      (g.family === 'authentication' || g.kinds.has('missing_authentication')
-        ? ` CWE-306: confirm the missing identity check with read_source, then submit ONE Mode D verify_finding({ script }) ` +
-          `following the dossier request shape and guarded sibling; ${MISSING_AUTH_PROVE_RECIPE}`
-        : g.family === 'expression_eval'
-          ? ` ${computeExprProveRecipe('ssti')}`
-          : g.family === 'query_injection'
-            ? ` ${queryDiffProveRecipe('sqli_boolean')}`
-            : ''),
+      hypothesisUnitRecipe(g.family, g.kinds),
   }))
 }
 
