@@ -6,8 +6,8 @@
  * live references, or in-flight files within the grace window. The facade binds its data dir, scratch
  * roots, grace window and `safeUnlinkFile` primitive through `OrphanSweepHost`.
  */
-import { lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { lstatSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import type { GcLivenessSnapshot } from './repos/evidence-pins.ts'
 import { emptyOrphanSweepReport } from './storage-maintenance-reports.ts'
 import type { OrphanSweepReport } from './storage-maintenance-reports.ts'
@@ -18,6 +18,8 @@ export interface OrphanSweepHost {
   readonly dataDir: string
   readonly scratchDirs: readonly string[]
   readonly orphanGraceMs: number
+  /** Resolved paths of live staged scratch dirs (`/repos` snapshots, PTC/IPC dirs) never swept while registered. */
+  readonly liveScratchDirs: ReadonlySet<string>
   readonly safeUnlinkFile: (path: string) => {
     deleted: boolean
     bytes: number
@@ -27,6 +29,27 @@ export interface OrphanSweepHost {
 
 // kovo-cap: physical:ORPHAN_SWEEP_WALK_OOM_GUARD — directory entries visited per sweep root (bounds lstat/readdir work).
 const MAX_WALK_ENTRIES = 50_000
+
+type LiveDirMatcher = (name: string, full: string) => boolean
+
+/**
+ * Match scratch entries against live staged dirs by resolved path (basename pre-check keeps realpath
+ * off the hot path). An entry whose basename matches a live dir but cannot be resolved fails closed
+ * (treated as live) so a transient lstat/realpath race never unlinks an in-use snapshot.
+ */
+function liveScratchDirMatcher(liveScratchDirs: ReadonlySet<string>): LiveDirMatcher {
+  const liveDirs = new Set(liveScratchDirs)
+  const liveNames = new Set([...liveDirs].map(dir => basename(dir)))
+  return (name, full) => {
+    if (!liveNames.has(name)) return false
+    if (liveDirs.has(full)) return true
+    try {
+      return liveDirs.has(realpathSync(full))
+    } catch {
+      return true
+    }
+  }
+}
 
 function isProtectedByActiveRunName(name: string, activeRunIds: ReadonlySet<string>): boolean {
   if (activeRunIds.has(name)) return true
@@ -47,6 +70,7 @@ function sweepStaleTree(
     removeRootIfEmpty: boolean
     protectedNames?: ReadonlySet<string>
     activeRunIds?: ReadonlySet<string>
+    isLiveDir?: LiveDirMatcher
   },
 ): {
   filesDeleted: number
@@ -104,6 +128,11 @@ function sweepStaleTree(
       }
       if (info.isSymbolicLink()) {
         symlinksSkipped += 1
+        remaining += 1
+        continue
+      }
+      if (info.isDirectory() && options.isLiveDir?.(entry.name, full)) {
+        skippedActive += 1
         remaining += 1
         continue
       }
@@ -192,11 +221,13 @@ export function sweepOrphansWithSnapshot(
     ...host.scratchDirs.map(dir => resolve(dir)),
   ])
   const scratchProtected = new Set<string>([...protectedRunIds, ...activeSessionIds])
+  const isLiveDir = liveScratchDirMatcher(host.liveScratchDirs)
   for (const root of scratchRoots) {
     const swept = sweepStaleTree(root, cutoffMs, {
       removeRootIfEmpty: false,
       protectedNames: scratchProtected,
       activeRunIds: protectedRunIds,
+      isLiveDir,
     })
     report.scratchFilesDeleted += swept.filesDeleted
     report.scratchDirsRemoved += swept.dirsRemoved
