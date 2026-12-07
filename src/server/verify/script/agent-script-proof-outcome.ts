@@ -55,8 +55,8 @@ export function hasUnrecoveredAuthenticated401(
     if (!handle) continue
     if (ex.status === 401) {
       if (isSharedSessionExchange(ex) && isDriftWitness(ex)) denied.add(handle)
-    }
-    else if (typeof ex.status === 'number' && ex.status >= 200 && ex.status < 300) live.add(handle)
+    } else if (typeof ex.status === 'number' && ex.status >= 200 && ex.status < 300)
+      live.add(handle)
   }
   return [...denied].some(handle => !live.has(handle))
 }
@@ -76,7 +76,8 @@ function nonAuthzProbeArmWitness(
   for (const claim of claims) {
     for (const key of PROBE_ARM_CLAIM_KEYS) {
       const value = claim[key]
-      for (const id of Array.isArray(value) ? value : [value]) if (typeof id === 'string') ids.add(id)
+      for (const id of Array.isArray(value) ? value : [value])
+        if (typeof id === 'string') ids.add(id)
     }
   }
   return ex => ex.sessionRole === 'probe' || ids.has(ex.exchangeId)
@@ -173,8 +174,7 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
       hasUnrecoveredAuthenticated401(
         exchanges,
         nonAuthzProbeArmWitness(latestCapture?.claims ?? []),
-      ) ||
-      verdict.attempts.some(att => att.nonceMismatch || !att.signaturesValid)
+      ) || verdict.attempts.some(att => att.nonceMismatch || !att.signaturesValid)
     const fallbackOrigin =
       exchanges.find(exchange => exchange.sessionRole === 'probe')?.origin ??
       exchanges[0]?.origin ??

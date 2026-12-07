@@ -303,17 +303,38 @@ function driftOutcome(rows: DriftRow[], claims: Record<string, unknown>[], missi
     description: null,
   } as unknown as AgentScriptAttemptCapture
   const attempt = {
-    attempt: 1 as const, nonce: 'n', exitCode: 0, durationMs: 1, oraclePassed: false, failures: [], claimCount: 1,
-    exchangeCount: rows.length, transcriptDigest: 'd', signaturesValid: true, causal: [], title: null,
-    nonceMismatch: false, rejectedBy: 'oob', missingEvidence: missing, transcriptSummary: [],
+    attempt: 1 as const,
+    nonce: 'n',
+    exitCode: 0,
+    durationMs: 1,
+    oraclePassed: false,
+    failures: [],
+    claimCount: 1,
+    exchangeCount: rows.length,
+    transcriptDigest: 'd',
+    signaturesValid: true,
+    causal: [],
+    title: null,
+    nonceMismatch: false,
+    rejectedBy: 'oob',
+    missingEvidence: missing,
+    transcriptSummary: [],
   }
   const verdict: VerifyVerdict = {
-    confirmed: false, reason: 'oracle_failed', detail: 'Verification oracle rejected the claims.',
-    attempts: [attempt], disagreements: [], claimTitle: null, rejectedBy: 'oob', missingEvidence: missing,
+    confirmed: false,
+    reason: 'oracle_failed',
+    detail: 'Verification oracle rejected the claims.',
+    attempts: [attempt],
+    disagreements: [],
+    claimTitle: null,
+    rejectedBy: 'oob',
+    missingEvidence: missing,
     transcriptSummary: [],
   }
   const input: AgentScriptProofOutcomeInput = {
-    params: { targetOrigins: ['http://app.test'] } as unknown as AgentScriptProofOutcomeInput['params'],
+    params: {
+      targetOrigins: ['http://app.test'],
+    } as unknown as AgentScriptProofOutcomeInput['params'],
     verdict,
     attempts: new Map([[1, cap]]),
     a1: cap,
@@ -346,7 +367,10 @@ describe('Mode-D non-AuthZ prove.oob keeps its diagnostics over unrelated 401s',
 
   it('an unrelated (non-probe-arm) 401 preserves oob_callback_hit instead of session_drifted', () => {
     const v = driftOutcome(
-      [{ id: 'side', persona: 'p_high', status: 401, role: 'setup' }, { ...mint, persona: 'p_low' }],
+      [
+        { id: 'side', persona: 'p_high', status: 401, role: 'setup' },
+        { ...mint, persona: 'p_low' },
+      ],
       [oobClaim],
       missing,
     )
