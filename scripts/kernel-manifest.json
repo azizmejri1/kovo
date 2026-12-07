@@ -74,6 +74,7 @@
     "src/server/proof-kernel/boolean-differential.ts",
     "src/server/proof-kernel/control-legitimacy.ts",
     "src/server/proof-kernel/index.ts",
+    "src/server/proof-kernel/json-leaf-path.ts",
     "src/server/proof-kernel/publicness.ts",
     "src/server/proof-kernel/reflection.ts",
     "src/server/proof-receipt.ts",
@@ -978,6 +979,16 @@
         "src/server/proof-kernel/control-legitimacy.ts::re-export",
         "src/server/proof-kernel/publicness.ts::re-export",
         "src/server/proof-kernel/reflection.ts::re-export"
+      ]
+    },
+    {
+      "file": "src/server/proof-kernel/json-leaf-path.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
       ]
     },
     {

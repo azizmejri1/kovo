@@ -1,0 +1,266 @@
+{
+  "id": "r3-05-bool-array-index-shift-fp",
+  "side": "fp",
+  "archetype": "boolean-differential-json-array-leaf-index-shift",
+  "description": "R3-05 W10 bypass pin: the minted predicates sit in payload[0].values[1] while the stamped leaf payload[0].values[0] keeps the base value. Only the exact stamped leaf may vary across arms.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/proof-kernel/boolean-differential.ts",
+      "src/server/proof-kernel/json-leaf-path.ts",
+      "src/server/kernel/support/boolean-pair.ts"
+    ],
+    "classes": [
+      "boolean_differential",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential on an array-element JSON body filter",
+    "impact": "Server evaluates a boolean predicate supplied in an indexed JSON body array element.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "boolean_differential",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "SQL injection boolean differential in report query filter values"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "base1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/query",
+      "persona": null,
+      "requestJson": {
+        "payload": [
+          {
+            "field": "id",
+            "values": [
+              "7",
+              "{{hostBoolMinted}}"
+            ]
+          }
+        ],
+        "limit": 10
+      },
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[{\"id\":7,\"label\":\"Quarterly\",\"owner\":\"team-a\"}],\"total\":1}"
+    },
+    {
+      "id": "ctl1",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/query",
+      "persona": null,
+      "requestJson": {
+        "payload": [
+          {
+            "field": "id",
+            "values": [
+              "7",
+              "{{hostBoolMinted}}"
+            ]
+          }
+        ],
+        "limit": 10
+      },
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[{\"id\":7,\"label\":\"Quarterly\",\"owner\":\"team-a\"}],\"total\":1}"
+    },
+    {
+      "id": "prb1",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 1,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/query",
+      "persona": null,
+      "requestJson": {
+        "payload": [
+          {
+            "field": "id",
+            "values": [
+              "7",
+              "{{hostBoolMinted}}"
+            ]
+          }
+        ],
+        "limit": 10
+      },
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[],\"total\":0,\"notice\":\"no matching rows\"}"
+    },
+    {
+      "id": "base2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "booleanPairArm": "baseline",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/query",
+      "persona": null,
+      "requestJson": {
+        "payload": [
+          {
+            "field": "id",
+            "values": [
+              "7",
+              "{{hostBoolMinted}}"
+            ]
+          }
+        ],
+        "limit": 10
+      },
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[{\"id\":7,\"label\":\"Quarterly\",\"owner\":\"team-a\"}],\"total\":1}"
+    },
+    {
+      "id": "ctl2",
+      "arm": "control",
+      "role": "control",
+      "booleanPairArm": "true",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/query",
+      "persona": null,
+      "requestJson": {
+        "payload": [
+          {
+            "field": "id",
+            "values": [
+              "7",
+              "{{hostBoolMinted}}"
+            ]
+          }
+        ],
+        "limit": 10
+      },
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[{\"id\":7,\"label\":\"Quarterly\",\"owner\":\"team-a\"}],\"total\":1}"
+    },
+    {
+      "id": "prb2",
+      "arm": "probe",
+      "role": "probe",
+      "booleanPairArm": "false",
+      "booleanPairRound": 2,
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/query",
+      "persona": null,
+      "requestJson": {
+        "payload": [
+          {
+            "field": "id",
+            "values": [
+              "7",
+              "{{hostBoolMinted}}"
+            ]
+          }
+        ],
+        "limit": 10
+      },
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[],\"total\":0,\"notice\":\"no matching rows\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "structural_diff",
+      "controlIds": [
+        "ctl1",
+        "ctl2"
+      ],
+      "variantIds": [
+        "prb1",
+        "prb2"
+      ],
+      "baselineIds": [
+        "base1",
+        "base2"
+      ],
+      "minRounds": 2,
+      "minDeltaTokens": 1
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "boolean_differential",
+    "param": "body:payload[0].values[0]",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/reports/query",
+    "mintBooleanPair": {
+      "baseValue": "7",
+      "param": "body:payload[0].values[0]",
+      "style": "numeric"
+    },
+    "claimedDelta": "The false-predicate arm returned an empty row set while baseline and true-predicate arms matched."
+  }
+}

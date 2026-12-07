@@ -503,10 +503,10 @@ describe('sqli_boolean script proofs over the real verify RPC seam', () => {
     assert.ok(vuln.adj, 'claim-less transcript is adjudicated')
     assert.equal(vuln.adj.trigger, 'non_authz_custody_class')
     assert.equal(vuln.adj.reason.includes('No confirmation rule'), false, vuln.adj.reason)
-    // Known gap: signed script transcripts omit request bodies, so body-parameter stamps cannot be re-verified here
-    // (fail-closed); the in-script booleanDiff verdict / direct exchangeIds path remain the confirmation routes.
-    assert.equal(vuln.adj.confirmed, false)
-    assert.ok(vuln.adj.rejectedBy)
+    // R3-05 W10: the receipt `boolean` rule resolves the exact indexed JSON leaf (`body:payload[0].values[0]`) named by
+    // the host stamp, so the custody route now re-verifies the body-parameter stamps and confirms the vulnerable twin.
+    assert.equal(vuln.adj.confirmed, true, vuln.adj.reason)
+    assert.ok(vuln.adj.receiptRow)
     const clean = await runScript('clean', requestShapedBase)
     assert.equal(clean.adj?.confirmed, false, 'clean twin rejects (0 FP)')
     assert.equal(clean.adj?.receiptRow, undefined)

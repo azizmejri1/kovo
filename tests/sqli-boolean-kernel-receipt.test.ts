@@ -40,6 +40,15 @@ import { buildAgentScriptProofOutcome } from '../src/server/verify/script/agent-
 import type { AgentScriptProofOutcomeInput } from '../src/server/verify/script/agent-script-proof-outcome.ts'
 import type { AgentScriptAttemptCapture } from '../src/server/verify/script/agent-script-proof-types.ts'
 import type { VerifyVerdict } from '../src/server/verify/rpc/verify-rpc.ts'
+import {
+  verifyBooleanTriangleBinding,
+  type BooleanDifferentialArm,
+} from '../src/server/proof-kernel/boolean-differential.ts'
+import {
+  jsonParamHits,
+  maskJsonLeaf,
+  parseIndexedJsonPath,
+} from '../src/server/proof-kernel/json-leaf-path.ts'
 
 const ORIGIN = 'http://chatwoot.local'
 const ROUTE = '/api/v1/auth/sign_in'
@@ -906,5 +915,123 @@ describe('fresh_clean_replay: host-stamped single-hop differential POST arms', (
       }
       assert.equal(verifyFreshCleanReplay(scope({}, false)).ok, false)
     })
+  })
+})
+
+describe('R3-05 W10: exact indexed JSON leaf binding for boolean-differential receipts', () => {
+  const LEAF = 'payload[0].values[0]'
+  const BASE = '7',
+    TRUE_ARM = '7 AND 1=1',
+    FALSE_ARM = '7 AND 1=2'
+  const arm = (requestJson: unknown, requestBody?: string): BooleanDifferentialArm => ({
+    status: 200,
+    method: 'POST',
+    origin: 'http://127.0.0.1:4500',
+    persona: null,
+    pathAndQuery: '/api/v1/reports/query',
+    requestJson,
+    ...(requestBody !== undefined ? { requestBody } : {}),
+    requestHeaders: { 'content-type': 'application/json' },
+  })
+  const triangle = (build: (v: string, which: 'base' | 'true' | 'false') => unknown) =>
+    verifyBooleanTriangleBinding({
+      baseline: arm(build(BASE, 'base')),
+      armA: arm(build(TRUE_ARM, 'true')),
+      armB: arm(build(FALSE_ARM, 'false')),
+      param: LEAF,
+      requireNamedParam: true,
+    })
+
+  test('parser accepts root-anchored indexed paths and rejects malformed, unindexed or over-deep ones', () => {
+    assert.deepEqual(parseIndexedJsonPath(LEAF), ['payload', 0, 'values', 0])
+    assert.deepEqual(parseIndexedJsonPath('[0].q'), [0, 'q'])
+    assert.deepEqual(parseIndexedJsonPath('m[0][1]'), ['m', 0, 1])
+    for (const bad of [
+      'values',
+      'a.b',
+      'a[01]',
+      'a[-1]',
+      'a[]',
+      'a[1e3]',
+      '.a[0]',
+      'a.[0]',
+      'a[0]b',
+      'a[0].',
+      'a..b[0]',
+      'a[x]',
+      '',
+      'a[0].b.c.d.e.f.g',
+    ]) {
+      assert.equal(parseIndexedJsonPath(bad), null, bad)
+    }
+    assert.deepEqual(parseIndexedJsonPath('a[0].b.c.d.e.f'), ['a', 0, 'b', 'c', 'd', 'e', 'f'])
+  })
+
+  test('exact lookup ignores decoy keys, object-index confusion and prototype keys; mask preserves array lengths', () => {
+    const segs = parseIndexedJsonPath(LEAF)!
+    assert.deepEqual(
+      jsonParamHits({ payload: [{ values: ['a', 'b'] }], 'values[0]': 'decoy' }, LEAF, segs),
+      ['a'],
+    )
+    assert.deepEqual(jsonParamHits({ payload: [{ values: { 0: 'a' } }] }, LEAF, segs), [])
+    assert.deepEqual(jsonParamHits({ payload: [{ values: [] }] }, LEAF, segs), [])
+    assert.equal(jsonParamHits({ payload: [{ values: [{ nested: 1 }] }] }, LEAF, segs), null)
+    assert.deepEqual(
+      jsonParamHits(
+        JSON.parse('{"__proto__":[{"x":1}]}'),
+        '__proto__[0].x',
+        parseIndexedJsonPath('__proto__[0].x'),
+      ),
+      ['1'],
+    )
+    assert.deepEqual(
+      jsonParamHits({}, 'constructor[0]', parseIndexedJsonPath('constructor[0]')),
+      [],
+    )
+    assert.deepEqual(maskJsonLeaf({ payload: [{ values: ['a', 'b'] }], k: 1 }, segs, '*'), {
+      payload: [{ values: ['*', 'b'] }],
+      k: 1,
+    })
+    // Legacy (unindexed) params keep the key-name walk.
+    assert.deepEqual(jsonParamHits({ user: { email: 'x' } }, 'user.email', null), ['x'])
+  })
+
+  test('a single injected array-element leaf binds all three arms', () => {
+    const res = triangle(v => ({ payload: [{ field: 'id', values: [v] }], limit: 10 }))
+    assert.equal(res.ok, true, res.reason)
+    assert.equal(res.baseValue, BASE)
+  })
+
+  test('bypass variants reject at the binding gate (decoy key, index shift, length smuggle, sibling, object index)', () => {
+    const cases: Array<
+      [string, 'shape' | 'base_binding', (v: string, w: 'base' | 'true' | 'false') => unknown]
+    > = [
+      ['decoy key', 'shape', v => ({ payload: [{ values: [BASE] }], 'values[0]': v })],
+      ['index shift', 'shape', v => ({ payload: [{ values: [BASE, v] }] })],
+      [
+        'length smuggle',
+        'shape',
+        (v, w) => ({ payload: [{ values: w === 'true' ? [v, BASE] : [v] }] }),
+      ],
+      ['sibling element', 'shape', v => ({ payload: [{ values: [v] }, { values: [v] }] })],
+      ['object index', 'shape', v => ({ payload: [{ values: { 0: v } }] })],
+    ]
+    for (const [name, code, build] of cases) {
+      const res = triangle(build)
+      assert.equal(res.ok, false, name)
+      assert.equal(res.code, code, `${name}: ${res.reason}`)
+    }
+  })
+
+  test('raw body and structured requestJson must agree on the exact leaf', () => {
+    const json = (v: string) => ({ payload: [{ values: [v] }] })
+    const res = verifyBooleanTriangleBinding({
+      baseline: arm(json(BASE), JSON.stringify(json(BASE))),
+      armA: arm(json(TRUE_ARM), JSON.stringify(json(BASE))),
+      armB: arm(json(FALSE_ARM), JSON.stringify(json(FALSE_ARM))),
+      param: LEAF,
+      requireNamedParam: true,
+    })
+    assert.equal(res.ok, false)
   })
 })
