@@ -63,7 +63,8 @@ const IMDS_ROLE_NAME = 'kovo-lab-role'
 const IMDS_CREDENTIALS_PATH = '/latest/meta-data/iam/security-credentials'
 const TEXT = 'text/plain; charset=utf-8'
 const JSON_CONTENT_TYPE = 'application/json'
-const IMDS_TOKEN_PATH_RE = /^\/i\/(kovo-canary-[a-f0-9]{24})(?:\/(kovo-canary-[a-f0-9]{24}))?(?=\/|$)/i
+const IMDS_TOKEN_PATH_RE =
+  /^\/i\/(kovo-canary-[a-f0-9]{24})(?:\/(kovo-canary-[a-f0-9]{24}))?(?=\/|$)/i
 const METADATA_PATH_RE = /^\/(?:i|latest)(?:\/|$)/i
 const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex')
 const notFound = (token: string | null): CanaryReply => ({
@@ -596,7 +597,10 @@ export abstract class CanaryBrokerListenerBase {
             }
             this.appendHit({ ...plainHit, ...(reply?.receipt ?? {}) }, { ipRateLimitChecked: true })
             if (reply?.carrierToken) {
-              this.appendHit({ ...plainHit, token: reply.carrierToken }, { ipRateLimitChecked: true })
+              this.appendHit(
+                { ...plainHit, token: reply.carrierToken },
+                { ipRateLimitChecked: true },
+              )
             }
           }
         } catch {

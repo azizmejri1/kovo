@@ -76,7 +76,11 @@ test('air-gapped IMDS responder serves per-run synthetic credentials and records
   const { broker, base } = await startBroker(t)
   const target = broker.getImdsMetadataTarget('run-imds-a')
   assert.ok(target, 'loopback listener without a public base serves the metadata tree')
-  assert.equal(broker.getImdsMetadataTarget('run-imds-a')?.token, target.token, 'one target per run')
+  assert.equal(
+    broker.getImdsMetadataTarget('run-imds-a')?.token,
+    target.token,
+    'one target per run',
+  )
   assert.match(target.imdsCanaryToken, /^kovo-imds-[a-f0-9]{32}$/)
   assert.ok(target.credentialsUrl.startsWith(`${base}/i/${target.token}/latest/`))
 

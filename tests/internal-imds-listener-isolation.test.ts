@@ -44,7 +44,15 @@ test('private/internal host classifier accepts only loopback, RFC1918, link-loca
     '[::ffff:7f00:1]',
     'host.docker.internal',
   ]
-  const rejected = ['198.18.0.5', '198.19.255.1', '8.8.8.8', '172.32.0.1', '2001:db8::1', 'relay.example', '']
+  const rejected = [
+    '198.18.0.5',
+    '198.19.255.1',
+    '8.8.8.8',
+    '172.32.0.1',
+    '2001:db8::1',
+    'relay.example',
+    '',
+  ]
   for (const host of accepted) assert.equal(isPrivateOrInternalHost(host), true, host)
   for (const host of rejected) assert.equal(isPrivateOrInternalHost(host), false, host)
 })
@@ -81,7 +89,11 @@ test('internal listener serves metadata and attributes a same-run carrier; exter
   assert.equal(carrierHits.length, 1)
   assert.equal(carrierHits[0]?.receiptKind, undefined, 'carrier hit is a plain HTTP hit')
 
-  for (const path of [`/i/${target.token}${CREDS_PATH}`, `/i/${target.token}/${carrier.token}${CREDS_PATH}`, CREDS_PATH]) {
+  for (const path of [
+    `/i/${target.token}${CREDS_PATH}`,
+    `/i/${target.token}/${carrier.token}${CREDS_PATH}`,
+    CREDS_PATH,
+  ]) {
     const external = await get(`${base}${path}`)
     assert.equal(external.status, 404, path)
     assert.ok(!external.text.includes(target.imdsCanaryToken), path)
