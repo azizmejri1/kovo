@@ -23,17 +23,38 @@ const SERVER_PACKAGE = 'socket.io'
 const CONNECTION_EVENTS: ReadonlySet<string> = new Set(['connection', 'connect'])
 /** Socket.IO reserved lifecycle events: never standalone app operations. */
 const LIFECYCLE_EVENTS: ReadonlySet<string> = new Set([
-  'connection', 'connect', 'disconnect', 'disconnecting', 'error', 'newListener', 'removeListener',
+  'connection',
+  'connect',
+  'disconnect',
+  'disconnecting',
+  'error',
+  'newListener',
+  'removeListener',
 ])
-const LISTEN_METHODS: ReadonlySet<string> = new Set(['on', 'once', 'addListener', 'prependListener', 'prependOnceListener'])
+const LISTEN_METHODS: ReadonlySet<string> = new Set([
+  'on',
+  'once',
+  'addListener',
+  'prependListener',
+  'prependOnceListener',
+])
 const GUARD_LABEL_MAX = 96
 
-type FnLike = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration
+type FnLike =
+  | ts.FunctionDeclaration
+  | ts.FunctionExpression
+  | ts.ArrowFunction
+  | ts.MethodDeclaration
 type Role =
   | { readonly k: 'factory' }
   | { readonly k: 'server' }
   | { readonly k: 'nsp'; readonly ns: string; readonly proven: boolean }
-  | { readonly k: 'socket'; readonly ns: string; readonly proven: boolean; readonly guards: RouteIRGuardOrigin[] }
+  | {
+      readonly k: 'socket'
+      readonly ns: string
+      readonly proven: boolean
+      readonly guards: RouteIRGuardOrigin[]
+    }
 
 /** One Socket.IO event operation (namespace middleware is resolved at the end of the walk). */
 export interface SocketIoRoute {
@@ -58,12 +79,23 @@ export interface SocketIoExtraction {
 }
 
 const isFnLike = (n: ts.Node | undefined): n is FnLike =>
-  !!n && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n))
+  !!n &&
+  (ts.isFunctionDeclaration(n) ||
+    ts.isFunctionExpression(n) ||
+    ts.isArrowFunction(n) ||
+    ts.isMethodDeclaration(n))
 
 function unwrap(e: ts.Expression): ts.Expression {
   let cur = e
-  while (ts.isParenthesizedExpression(cur) || ts.isAwaitExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)
-    || ts.isTypeAssertionExpression(cur) || ts.isSatisfiesExpression(cur)) cur = cur.expression
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isAwaitExpression(cur) ||
+    ts.isAsExpression(cur) ||
+    ts.isNonNullExpression(cur) ||
+    ts.isTypeAssertionExpression(cur) ||
+    ts.isSatisfiesExpression(cur)
+  )
+    cur = cur.expression
   return cur
 }
 
@@ -72,7 +104,10 @@ function keyOf(e: ts.Expression): string | null {
   const x = unwrap(e)
   if (ts.isIdentifier(x)) return x.text
   if (x.kind === ts.SyntaxKind.ThisKeyword) return 'this'
-  if (ts.isPropertyAccessExpression(x)) { const base = keyOf(x.expression); return base === null ? null : `${base}.${x.name.text}` }
+  if (ts.isPropertyAccessExpression(x)) {
+    const base = keyOf(x.expression)
+    return base === null ? null : `${base}.${x.name.text}`
+  }
   return null
 }
 
@@ -85,12 +120,18 @@ const literal = (e: ts.Expression | undefined): string | null => {
 class Scope {
   readonly vars = new Map<string, Role | null>()
   readonly parent: Scope | null
-  constructor(parent: Scope | null) { this.parent = parent }
+  constructor(parent: Scope | null) {
+    this.parent = parent
+  }
   get(key: string): Role | null | undefined {
     for (let s: Scope | null = this; s; s = s.parent) if (s.vars.has(key)) return s.vars.get(key)
     return undefined
   }
-  root(): Scope { let s: Scope = this; while (s.parent) s = s.parent; return s }
+  root(): Scope {
+    let s: Scope = this
+    while (s.parent) s = s.parent
+    return s
+  }
 }
 
 interface FileIndex {
@@ -115,7 +156,10 @@ function lookupFn(f: FileIndex, key: string): FnLike | undefined {
     seen.add(cur)
     const hit = f.fns.get(cur)
     if (hit !== undefined && typeof hit !== 'string') return hit
-    const viaDefault = hit === undefined && f.defaultAlias !== null && (cur === 'default' || cur.startsWith('default.'))
+    const viaDefault =
+      hit === undefined &&
+      f.defaultAlias !== null &&
+      (cur === 'default' || cur.startsWith('default.'))
     if (viaDefault) cur = `${f.defaultAlias}${cur.slice('default'.length)}`
     else cur = hit
   }
@@ -123,7 +167,14 @@ function lookupFn(f: FileIndex, key: string): FnLike | undefined {
 }
 
 function indexFile(p: ParsedSource): FileIndex {
-  const idx: FileIndex = { path: p.path, sf: p.sf, fns: new Map(), defaultAlias: null, scope: new Scope(null), serverImport: false }
+  const idx: FileIndex = {
+    path: p.path,
+    sf: p.sf,
+    fns: new Map(),
+    defaultAlias: null,
+    scope: new Scope(null),
+    serverImport: false,
+  }
   const setFn = (key: string, v: ts.Node | undefined): void => {
     const x = v && ts.isExpression(v) ? unwrap(v) : v
     if (isFnLike(x)) idx.fns.set(key, x)
@@ -139,10 +190,13 @@ function indexFile(p: ParsedSource): FileIndex {
   const objectMembers = (prefix: string, obj: ts.ObjectLiteralExpression): void => {
     for (const m of obj.properties) {
       if (ts.isShorthandPropertyAssignment(m)) setFn(`${prefix}.${m.name.text}`, m.name)
-      else if (ts.isPropertyAssignment(m) && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name))) {
+      else if (
+        ts.isPropertyAssignment(m) &&
+        (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name))
+      ) {
         setFn(`${prefix}.${m.name.text}`, m.initializer)
-      }
-      else if (ts.isMethodDeclaration(m) && m.name && ts.isIdentifier(m.name)) idx.fns.set(`${prefix}.${m.name.text}`, m)
+      } else if (ts.isMethodDeclaration(m) && m.name && ts.isIdentifier(m.name))
+        idx.fns.set(`${prefix}.${m.name.text}`, m)
     }
   }
   const visit = (n: ts.Node): void => {
@@ -150,7 +204,8 @@ function indexFile(p: ParsedSource): FileIndex {
       idx.fns.set(n.name.text, n)
       const mods = ts.getModifiers(n) ?? []
       if (mods.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) idx.fns.set('default', n)
-    } else if (ts.isMethodDeclaration(n) && ts.isIdentifier(n.name) && ts.isClassLike(n.parent)) idx.fns.set(`this.${n.name.text}`, n)
+    } else if (ts.isMethodDeclaration(n) && ts.isIdentifier(n.name) && ts.isClassLike(n.parent))
+      idx.fns.set(`this.${n.name.text}`, n)
     else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
       setFn(n.name.text, n.initializer)
       const init = unwrap(n.initializer)
@@ -172,17 +227,26 @@ function indexFile(p: ParsedSource): FileIndex {
 }
 
 const isServerRequire = (e: ts.Node | undefined): boolean =>
-  !!e && ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === 'require'
-  && literal(e.arguments[0]) === SERVER_PACKAGE
+  !!e &&
+  ts.isCallExpression(e) &&
+  ts.isIdentifier(e.expression) &&
+  e.expression.text === 'require' &&
+  literal(e.arguments[0]) === SERVER_PACKAGE
 
 /**
  * Bind top-level names imported from the `socket.io` server package (ESM imports, destructured CommonJS requires) as
  * factories and flag the file as a seed; plain `require('socket.io')` expressions are resolved by `role()` itself.
  */
 function seedFactories(idx: FileIndex): void {
-  const bind = (name: string): void => { idx.scope.vars.set(name, { k: 'factory' }) }
+  const bind = (name: string): void => {
+    idx.scope.vars.set(name, { k: 'factory' })
+  }
   for (const st of idx.sf.statements) {
-    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && st.moduleSpecifier.text === SERVER_PACKAGE) {
+    if (
+      ts.isImportDeclaration(st) &&
+      ts.isStringLiteral(st.moduleSpecifier) &&
+      st.moduleSpecifier.text === SERVER_PACKAGE
+    ) {
       idx.serverImport = true
       const c = st.importClause
       if (c?.name) bind(c.name.text)
@@ -191,7 +255,12 @@ function seedFactories(idx: FileIndex): void {
       else if (nb) for (const el of nb.elements) bind(el.name.text)
     } else if (ts.isVariableStatement(st)) {
       for (const d of st.declarationList.declarations) {
-        if (!ts.isObjectBindingPattern(d.name) || !d.initializer || !isServerRequire(unwrap(d.initializer))) continue
+        if (
+          !ts.isObjectBindingPattern(d.name) ||
+          !d.initializer ||
+          !isServerRequire(unwrap(d.initializer))
+        )
+          continue
         for (const el of d.name.elements) if (ts.isIdentifier(el.name)) bind(el.name.text)
       }
     }
@@ -217,9 +286,13 @@ class SocketIoWalker {
   depthDropped = 0
 
   readonly graph: ImportGraph
-  constructor(graph: ImportGraph) { this.graph = graph }
+  constructor(graph: ImportGraph) {
+    this.graph = graph
+  }
 
-  line(idx: FileIndex, n: ts.Node): number { return idx.sf.getLineAndCharacterOfPosition(n.getStart(idx.sf)).line + 1 }
+  line(idx: FileIndex, n: ts.Node): number {
+    return idx.sf.getLineAndCharacterOfPosition(n.getStart(idx.sf)).line + 1
+  }
 
   label(idx: FileIndex, e: ts.Expression): string {
     const x = unwrap(e)
@@ -232,7 +305,12 @@ class SocketIoWalker {
   origin(idx: FileIndex, e: ts.Expression): RouteIRGuardOrigin {
     const x = unwrap(e)
     const passthrough = isFnLike(x) && isPassthroughMiddlewareFn(x)
-    return { label: this.label(idx, x), file: idx.path, line: this.line(idx, x), ...(passthrough ? { inlinePassthrough: true } : {}) }
+    return {
+      label: this.label(idx, x),
+      file: idx.path,
+      line: this.line(idx, x),
+      ...(passthrough ? { inlinePassthrough: true } : {}),
+    }
   }
 
   /** Role of an expression: scope chain, then the exporting file's top-level binding (cross-file). */
@@ -245,8 +323,10 @@ class SocketIoWalker {
       if (ts.isIdentifier(x)) return this.importedRole(idx, x.text)
     }
     if (isServerRequire(x)) return { k: 'factory' }
-    const factoryMember = ts.isPropertyAccessExpression(x) && x.name.text !== 'listen'
-      && this.role(idx, scope, x.expression)?.k === 'factory'
+    const factoryMember =
+      ts.isPropertyAccessExpression(x) &&
+      x.name.text !== 'listen' &&
+      this.role(idx, scope, x.expression)?.k === 'factory'
     if (factoryMember) return { k: 'factory' }
     if (ts.isNewExpression(x) || ts.isCallExpression(x)) {
       const callee = this.role(idx, scope, x.expression)
@@ -261,7 +341,11 @@ class SocketIoWalker {
         }
       }
     }
-    if (ts.isPropertyAccessExpression(x) && x.name.text === 'sockets' && this.role(idx, scope, x.expression)?.k === 'server') {
+    if (
+      ts.isPropertyAccessExpression(x) &&
+      x.name.text === 'sockets' &&
+      this.role(idx, scope, x.expression)?.k === 'server'
+    ) {
       return { k: 'nsp', ns: '/', proven: true }
     }
     return null
@@ -271,8 +355,8 @@ class SocketIoWalker {
     const b = this.graph.resolveBinding(idx.path, name)
     if (!b || b.file === idx.path) return null
     const target = this.files.get(b.file)
-    const key = b.name === 'default' ? target?.defaultAlias ?? null : b.name
-    return target && key !== null ? target.scope.vars.get(key) ?? null : null
+    const key = b.name === 'default' ? (target?.defaultAlias ?? null) : b.name
+    return target && key !== null ? (target.scope.vars.get(key) ?? null) : null
   }
 
   /** Resolve a callee / handler reference to its function body (inline, same-file, or imported). */
@@ -292,25 +376,39 @@ class SocketIoWalker {
     if (imp.imported === '*' && !member) return null
     const seg = member.indexOf('.')
     const name = imp.imported !== '*' ? imp.imported : seg < 0 ? member : member.slice(0, seg)
-    const rest = imp.imported !== '*' ? (member ? `.${member}` : '') : seg < 0 ? '' : member.slice(seg)
+    const rest =
+      imp.imported !== '*' ? (member ? `.${member}` : '') : seg < 0 ? '' : member.slice(seg)
     const b = this.graph.resolveExport(target.path, name)
     const decl = b ? this.files.get(b.file) : undefined
     const viaExport = decl && b ? lookupFn(decl, `${b.name}${rest}`) : undefined
     if (decl && viaExport) return { fn: viaExport, file: decl }
     // CommonJS `exports.x = fn` members are indexed under `default.x` (the import graph only tracks `module.exports = x`).
-    const direct = lookupFn(target, `${name}${rest}`) ?? (name !== 'default' ? lookupFn(target, `default.${name}${rest}`) : undefined)
+    const direct =
+      lookupFn(target, `${name}${rest}`) ??
+      (name !== 'default' ? lookupFn(target, `default.${name}${rest}`) : undefined)
     return direct ? { fn: direct, file: target } : null
   }
 
   /** Analyze a function body with parameter roles; inline callbacks keep the caller's scope, named ones their file's. */
-  enter(target: { fn: FnLike; file: FileIndex }, scope: Scope, inline: boolean, roles: ReadonlyArray<Role | null>, depth: number): void {
-    if (depth >= MAX_MOUNT_DEPTH) { this.depthDropped++; return }
+  enter(
+    target: { fn: FnLike; file: FileIndex },
+    scope: Scope,
+    inline: boolean,
+    roles: ReadonlyArray<Role | null>,
+    depth: number,
+  ): void {
+    if (depth >= MAX_MOUNT_DEPTH) {
+      this.depthDropped++
+      return
+    }
     const sig = roles.map(r => (r ? `${r.k}:${'ns' in r ? r.ns : ''}` : '-')).join(',')
     const key = `${target.file.path}:${target.fn.pos}:${sig}`
     if (this.visited.has(key)) return
     this.visited.add(key)
     const inner = new Scope(inline ? scope : target.file.scope)
-    target.fn.parameters.forEach((p, i) => { if (ts.isIdentifier(p.name)) inner.vars.set(p.name.text, roles[i] ?? null) })
+    target.fn.parameters.forEach((p, i) => {
+      if (ts.isIdentifier(p.name)) inner.vars.set(p.name.text, roles[i] ?? null)
+    })
     if (target.fn.body) this.walk(target.file, inner, target.fn.body, depth)
   }
 
@@ -382,21 +480,42 @@ class SocketIoWalker {
     return true
   }
 
-  emit(idx: FileIndex, call: ts.CallExpression, socket: Extract<Role, { k: 'socket' }>, event: string, handler: ts.Expression): void {
+  emit(
+    idx: FileIndex,
+    call: ts.CallExpression,
+    socket: Extract<Role, { k: 'socket' }>,
+    event: string,
+    handler: ts.Expression,
+  ): void {
     const resolved = this.fnOf(idx, handler)
     const fn = resolved?.fn
-    const external = resolved && !isFnLike(unwrap(handler))
-      ? { handler: { file: resolved.file.path, line: this.line(resolved.file, resolved.fn) } } : {}
+    const external =
+      resolved && !isFnLike(unwrap(handler))
+        ? { handler: { file: resolved.file.path, line: this.line(resolved.file, resolved.fn) } }
+        : {}
     this.pending.push({
-      ns: socket.ns, event, file: idx.path, line: this.line(idx, call), proven: socket.proven, socketGuards: socket.guards,
-      inline: fn && resolved ? earlyExits(resolved.file, fn, (n: ts.Node) => this.line(resolved.file, n)) : [],
-      slots: fn ? payloadSlots(fn) : [], ...external,
+      ns: socket.ns,
+      event,
+      file: idx.path,
+      line: this.line(idx, call),
+      proven: socket.proven,
+      socketGuards: socket.guards,
+      inline:
+        fn && resolved
+          ? earlyExits(resolved.file, fn, (n: ts.Node) => this.line(resolved.file, n))
+          : [],
+      slots: fn ? payloadSlots(fn) : [],
+      ...external,
     })
   }
 }
 
 /** Head-of-body `if (<cond>) { ...; return | throw }` branches (structural early exits; labels are the condition as written). */
-function earlyExits(idx: FileIndex, fn: FnLike, line: (n: ts.Node) => number): RouteIRGuardOrigin[] {
+function earlyExits(
+  idx: FileIndex,
+  fn: FnLike,
+  line: (n: ts.Node) => number,
+): RouteIRGuardOrigin[] {
   if (!fn.body || !ts.isBlock(fn.body)) return []
   const exits = (st: ts.Statement): boolean => {
     if (ts.isReturnStatement(st) || ts.isThrowStatement(st)) return true
@@ -405,10 +524,17 @@ function earlyExits(idx: FileIndex, fn: FnLike, line: (n: ts.Node) => number): R
   }
   const out: RouteIRGuardOrigin[] = []
   for (const st of fn.body.statements) {
-    if (!ts.isIfStatement(st)) { if (ts.isVariableStatement(st)) continue; break }
+    if (!ts.isIfStatement(st)) {
+      if (ts.isVariableStatement(st)) continue
+      break
+    }
     if (!exits(st.thenStatement)) break
     const text = st.expression.getText(idx.sf).replace(/\s+/g, '')
-    out.push({ label: text.length <= GUARD_LABEL_MAX ? `if:${text}` : `if@L${line(st)}`, file: idx.path, line: line(st) })
+    out.push({
+      label: text.length <= GUARD_LABEL_MAX ? `if:${text}` : `if@L${line(st)}`,
+      file: idx.path,
+      line: line(st),
+    })
   }
   return out
 }
@@ -419,8 +545,12 @@ function payloadSlots(fn: FnLike): RouteIRParamSlot[] {
   for (const p of fn.parameters) {
     if (ts.isObjectBindingPattern(p.name)) {
       for (const el of p.name.elements) {
-        const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text
-          : ts.isIdentifier(el.name) ? el.name.text : null
+        const prop =
+          el.propertyName && ts.isIdentifier(el.propertyName)
+            ? el.propertyName.text
+            : ts.isIdentifier(el.name)
+              ? el.name.text
+              : null
         if (prop) names.add(prop)
       }
     }
@@ -429,7 +559,12 @@ function payloadSlots(fn: FnLike): RouteIRParamSlot[] {
   if (first && ts.isIdentifier(first.name) && fn.body) {
     const base = first.name.text
     const visit = (n: ts.Node): void => {
-      if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === base) names.add(n.name.text)
+      if (
+        ts.isPropertyAccessExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === base
+      )
+        names.add(n.name.text)
       ts.forEachChild(n, visit)
     }
     visit(fn.body)
@@ -438,7 +573,10 @@ function payloadSlots(fn: FnLike): RouteIRParamSlot[] {
 }
 
 /** Socket.IO event operations of a parsed TS/JS source set (empty unless some file imports the server package). */
-export function extractSocketIoRoutes(parsed: readonly ParsedSource[], graph: ImportGraph): SocketIoExtraction {
+export function extractSocketIoRoutes(
+  parsed: readonly ParsedSource[],
+  graph: ImportGraph,
+): SocketIoExtraction {
   const w = new SocketIoWalker(graph)
   for (const p of parsed) {
     const idx = indexFile(p)
@@ -448,11 +586,17 @@ export function extractSocketIoRoutes(parsed: readonly ParsedSource[], graph: Im
   const all = [...w.files.values()]
   if (!all.some(f => f.serverImport)) return { routes: [], depthDropped: 0 }
   // Seed files first so their top-level server / namespace bindings are visible to importing files.
-  for (const idx of [...all.filter(f => f.serverImport), ...all.filter(f => !f.serverImport)]) w.walk(idx, idx.scope, idx.sf, 0)
+  for (const idx of [...all.filter(f => f.serverImport), ...all.filter(f => !f.serverImport)])
+    w.walk(idx, idx.scope, idx.sf, 0)
   const routes = w.pending.map(p => {
     const origins = [...(w.nsGuards.get(p.ns) ?? []), ...p.socketGuards, ...p.inline]
     const { socketGuards: _s, inline: _i, ...rest } = p
-    return { ...rest, path: `/socket.io/#ns:${p.ns}#event:${p.event}`, guardChain: origins.map(o => o.label), guardOrigins: origins }
+    return {
+      ...rest,
+      path: `/socket.io/#ns:${p.ns}#event:${p.event}`,
+      guardChain: origins.map(o => o.label),
+      guardOrigins: origins,
+    }
   })
   return { routes, depthDropped: w.depthDropped }
 }

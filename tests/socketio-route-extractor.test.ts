@@ -7,12 +7,19 @@ import test, { describe } from 'node:test'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import type { RouteGuardIRRecord, RouteIRResult } from '../src/server/discovery/route-ir/index.ts'
 
-const run = (files: Record<string, string>): RouteIRResult => extractRouteGuardIR({ files: new Map(Object.entries(files)) })
-const sio = (res: RouteIRResult): RouteGuardIRRecord[] => res.records.filter(r => r.protocol === 'socketio')
+const run = (files: Record<string, string>): RouteIRResult =>
+  extractRouteGuardIR({ files: new Map(Object.entries(files)) })
+const sio = (res: RouteIRResult): RouteGuardIRRecord[] =>
+  res.records.filter(r => r.protocol === 'socketio')
 const find = (res: RouteIRResult, ns: string, event: string): RouteGuardIRRecord => {
   const opKey = `socketio:EVENT /socket.io/#ns:${ns}#event:${event}`
   const hit = res.records.find(r => r.opKey === opKey)
-  assert.ok(hit, `missing ${opKey}; have: ${sio(res).map(r => r.opKey).join(', ')}`)
+  assert.ok(
+    hit,
+    `missing ${opKey}; have: ${sio(res)
+      .map(r => r.opKey)
+      .join(', ')}`,
+  )
   return hit
 }
 
@@ -35,7 +42,10 @@ describe('Socket.IO route IR', () => {
     assert.equal(rec.sourceFile, 'server.js')
     assert.equal(rec.line, 6)
     assert.equal(rec.provenance, 'proven')
-    assert.deepEqual(rec.paramSlots.map(s => `${s.location}:${s.name}`), ['body:level', 'body:noteId'])
+    assert.deepEqual(
+      rec.paramSlots.map(s => `${s.location}:${s.name}`),
+      ['body:level', 'body:noteId'],
+    )
     assert.equal(sio(res).length, 1, 'lifecycle events are never operations')
   })
 
@@ -61,7 +71,10 @@ describe('Socket.IO route IR', () => {
     assert.equal(rec.guardOrigins?.[0]?.line, 5)
     assert.equal(rec.guardOrigins?.[1]?.inlinePassthrough, true)
     assert.equal(rec.guardOrigins?.[2]?.line, 9)
-    assert.deepEqual(rec.paramSlots.map(s => s.name), ['id', 'title'])
+    assert.deepEqual(
+      rec.paramSlots.map(s => s.name),
+      ['id', 'title'],
+    )
   })
 
   test('namespaces: io.of(ns).use guards apply only to that namespace', () => {
@@ -115,7 +128,10 @@ describe('Socket.IO route IR', () => {
     const op = find(res, '/', 'operation')
     assert.equal(op.sourceFile, 'lib/realtime.js')
     assert.deepEqual(op.handler, { file: 'lib/realtime.js', line: 7 })
-    assert.deepEqual(op.paramSlots.map(s => s.name), ['revision'])
+    assert.deepEqual(
+      op.paramSlots.map(s => s.name),
+      ['revision'],
+    )
     const perm = find(res, '/', 'change_permission')
     assert.equal(perm.sourceFile, 'lib/note-handlers.js')
     assert.deepEqual(perm.guardChain, ['if:!payload.owner'])
@@ -143,6 +159,9 @@ describe('Socket.IO route IR', () => {
         const net = require('net')
         net.createServer().on('connection', sock => { sock.on('data', () => {}) })`,
     })
-    assert.deepEqual(sio(mixed).map(r => r.opKey), ['socketio:EVENT /socket.io/#ns:/#event:ping'])
+    assert.deepEqual(
+      sio(mixed).map(r => r.opKey),
+      ['socketio:EVENT /socket.io/#ns:/#event:ping'],
+    )
   })
 })
