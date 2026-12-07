@@ -14,7 +14,12 @@ import { asRecord } from '../../verify-claims.ts'
 import {
   canonicalizeBooleanPlaceholders,
   checkBaselineArmIdentityParity,
+  extractBasePairDelimiterStyle,
+  extractScalarBaseValue,
+  hasTrailingSqlDelimiterOrCombinator,
   inferDelimiterStyle,
+  inferUnanchoredDelimiterPrefix,
+  stripTrailingSqlComment,
 } from './boolean-diff-placeholder-shaping.ts'
 import { BOOLEAN_DIFF_SCRIPT_EXAMPLE, BOOLEAN_PLACEHOLDERS } from './differential-arg-shaping.ts'
 import {
@@ -62,35 +67,70 @@ export type BooleanDiffNormalizationResult =
     }
 
 const QD_CLASSES: ReadonlySet<string> = new Set(['sqli_boolean', 'sqli_error', 'nosqli'])
+const TARGET_OR_METHOD_KEYS: ReadonlySet<string> = new Set([
+  'url',
+  'path',
+  'pathAndQuery',
+  'endpoint',
+  'route',
+  'target',
+  'origin',
+  'method',
+])
+const ONE_TPL = 'or one template with {{bool}} and booleanBase'
+const PH_FULL = '{{boolTrue}}/{{boolFalse}} already include base+delimiter+predicate+comment'
 const DEFECT_HINTS: Readonly<Record<BooleanParityDefect, string>> = {
-  empty_boolean_base: 'Pass a non-empty booleanBase or concrete baseline arm value.',
-  missing_boolean_base: "Pass booleanBase: '<value>' or a concrete baseline arm on {p}.",
+  empty_boolean_base: 'Pass a non-empty booleanBase or concrete baseline arm value on {p}.',
+  missing_boolean_base: `Pass booleanBase: '<value>' or a concrete baseline arm on {p}, ${ONE_TPL}.`,
   invalid_boolean_base_object:
-    "Object booleanBase must be a request target (path/url + query/json) carrying {p}; or pass booleanBase: '<value>'.",
-  baseline_base_value_mismatch:
-    'Match baseline {p} to booleanBase (with affixes), omit baseline, or pass one template with {{bool}} and booleanBase.',
-  arm_base_value_mismatch: 'Share one base on {p}; use {{boolBase}}/{{boolTrue}}/{{boolFalse}}.',
-  baseline_arm_identity_mismatch:
-    'Keep baseline/control/variant identical except {p}, omit baseline, or pass one template with {{bool}} and booleanBase.',
+    "Object booleanBase must be a request target (path/url + query/json) or JSON body carrying {p}; or pass booleanBase: '<value>'.",
+  baseline_base_value_mismatch: `Match baseline {p} to booleanBase, omit baseline, ${ONE_TPL} (${PH_FULL}).`,
+  arm_base_value_mismatch: `Share one base on {p}; use {{boolBase}}/{{boolTrue}}/{{boolFalse}} ${ONE_TPL}.`,
+  baseline_arm_identity_mismatch: `Keep baseline/control/variant identical except {p}, omit baseline, ${ONE_TPL}.`,
   baseline_contains_predicate:
     'Baseline {p} must hold a non-predicate base value (or {{boolBase}}).',
-  standalone_predicate_forbidden:
-    'Anchor {p} to a non-empty booleanBase + {{boolTrue}}/{{boolFalse}}.',
-  same_truth_predicates: 'Use opposite truth values on {p} ({{boolTrue}} vs {{boolFalse}}).',
-  placeholder_affix_mismatch:
-    'Keep prefix/suffix around placeholders identical on {p} across arms.',
-  placeholder_arm_mismatch: 'Use opposing {{boolTrue}} and {{boolFalse}} on control and variant.',
-  missing_host_boolean_pair: `Host pair required: ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}.`,
+  standalone_predicate_forbidden: `Anchor {p} to a non-empty booleanBase + {{boolTrue}}/{{boolFalse}} (${ONE_TPL}).`,
+  same_truth_predicates: `Use opposite truth values on {p} ({{boolTrue}} vs {{boolFalse}}, ${ONE_TPL}).`,
+  placeholder_affix_mismatch: `Keep prefix/suffix identical around placeholders on {p}; ${PH_FULL}.`,
+  placeholder_arm_mismatch: `Use opposing {{boolTrue}} and {{boolFalse}} on {p} (${ONE_TPL}).`,
+  missing_host_boolean_pair: `Host pair required: pass one template with {{bool}} + booleanBase, or 3-arm ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}.`,
   arm_identity_parity:
     'Keep origin, method, path, persona, and other fields identical across arms.',
+}
+const DEFECT_REASONS: Readonly<Record<BooleanParityDefect, string>> = {
+  empty_boolean_base: 'empty booleanBase or baseline leaf',
+  missing_boolean_base: 'placeholder arms lack booleanBase and concrete baseline',
+  invalid_boolean_base_object: 'booleanBase object/array is not a valid target or scalar',
+  baseline_base_value_mismatch: 'baseline, booleanBase, or placeholder prefix disagree on base',
+  arm_base_value_mismatch: 'control and variant do not share one base value',
+  baseline_arm_identity_mismatch: 'baseline differs from control/variant outside injected param',
+  baseline_contains_predicate: 'baseline carries a predicate or non-base placeholder',
+  standalone_predicate_forbidden: 'concrete arm is an unanchored standalone predicate',
+  same_truth_predicates: 'control and variant evaluate to the same truth value',
+  placeholder_affix_mismatch: 'prefix or suffix around placeholders differs across arms',
+  placeholder_arm_mismatch: 'arms do not form a valid opposing boolean placeholder pair',
+  missing_host_boolean_pair: 'concrete arms lack host placeholders or opposite predicates',
+  arm_identity_parity: 'control and variant differ on transport, identity, or >1 param',
 }
 
 export const booleanParityDefectHint = (defect: BooleanParityDefect, param?: string): string =>
   DEFECT_HINTS[defect].replaceAll('{p}', param ? `"${param}"` : 'the injected param')
 
-type Ph = { k: 'v'; v: string } | { k: 'p'; tok: string; pre: string; suf: string } | { k: 'bad' }
+const defaultDefectReason = (defect: BooleanParityDefect, param?: string): string =>
+  `[${defect}] on ${param ? `"${param}"` : 'injected param'}: ${DEFECT_REASONS[defect]}`
+
+type PhValue = { readonly k: 'v'; readonly v: string }
+type PhToken = {
+  readonly k: 'p'
+  readonly tok: string
+  readonly pre: string
+  readonly suf: string
+  readonly delimStyle: BooleanPairStyle | null
+}
+type Ph = PhValue | PhToken | { readonly k: 'bad' }
 
 function parsePh(raw: string): Ph {
+  const delimStyle = extractBasePairDelimiterStyle(raw)
   const s = canonicalizeBooleanPlaceholders(raw)
   let hit: { tok: string; i: number } | null = null
   for (const tok of BOOLEAN_PLACEHOLDERS) {
@@ -100,7 +140,13 @@ function parsePh(raw: string): Ph {
     }
   }
   return hit
-    ? { k: 'p', tok: hit.tok, pre: s.slice(0, hit.i), suf: s.slice(hit.i + hit.tok.length) }
+    ? {
+        k: 'p',
+        tok: hit.tok,
+        pre: s.slice(0, hit.i),
+        suf: s.slice(hit.i + hit.tok.length),
+        delimStyle,
+      }
     : { k: 'v', v: raw }
 }
 
@@ -151,20 +197,397 @@ function replaceParam(norm: Record<string, unknown>, key: string, repl: string) 
 const isPair = (a: string, b: string, x: string, y: string) =>
   (a === x && b === y) || (a === y && b === x)
 
+const preferredStyleOf = (q: '' | "'" | '"' | null): BooleanPairStyle | null =>
+  q === null ? null : q === "'" ? 'single_quote' : q === '"' ? 'double_quote' : 'numeric'
+
+const isConcretePredicate = (raw: string): boolean =>
+  stripBooleanPredicateSuffix(raw).predicateTruth !== null ||
+  parseStandaloneBooleanPredicate(raw) !== null
+
+const PAYLOAD_ARM_KEYS: readonly string[] = ['body', 'json', 'jsonBody', 'textBody', 'query']
+
+function looksLikeBareScalarBaseline(rawBaseline: unknown, ctlN: Record<string, unknown>): boolean {
+  const hasPayload =
+    (typeof ctlN.body === 'string' && ctlN.body.length > 0) || String(ctlN.path ?? '').includes('?')
+  if (!hasPayload) return false
+  const rawB = asRecord(rawBaseline)
+  const rawStr =
+    typeof rawBaseline === 'string'
+      ? rawBaseline
+      : rawB && typeof rawB.path === 'string'
+        ? rawB.path
+        : ''
+  const s = rawStr.trim()
+  if (!s || s.includes('/') || s.includes('?')) return false
+  return !rawB || !PAYLOAD_ARM_KEYS.some(k => rawB[k] !== undefined)
+}
+
+function extractObjectBooleanBase(
+  defaultOrigin: string | undefined,
+  rawBase: Record<string, unknown>,
+  param: string,
+  session: string,
+):
+  | { readonly ok: true; readonly value: string | null }
+  | { readonly ok: false; readonly reason: string } {
+  const keys = Object.keys(rawBase)
+  const hasTarget = keys.some(k => TARGET_OR_METHOD_KEYS.has(k) && rawBase[k] !== undefined)
+  let map: Record<string, string>
+  if (keys.length > 0 && !hasTarget) {
+    map = paramMapFromArmArgs({ path: '/', body: JSON.stringify(rawBase) })
+  } else {
+    try {
+      map = paramMapFromArmArgs(
+        normalizeArmTarget(defaultOrigin, rawBase, { sessionGroupRole: 'setup', session }),
+      )
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      return { ok: false, reason: `Object booleanBase is not a request target: ${detail}` }
+    }
+  }
+  let v: string | undefined = map[param]
+  if (v === undefined && param.startsWith('body:') && !param.endsWith(']')) {
+    const leaf = param.slice(5).split('.').pop() ?? ''
+    const matches = leaf
+      ? Object.entries(map).filter(
+          ([k]) => k === `body:${leaf}` || (k.startsWith('body:') && k.endsWith(`.${leaf}`)),
+        )
+      : []
+    if (matches.length === 1) v = matches[0]![1]
+  }
+  const okVal =
+    typeof v === 'string' &&
+    v.trim() &&
+    !BOOLEAN_PLACEHOLDERS.some(p => canonicalizeBooleanPlaceholders(v).includes(p))
+  return { ok: true, value: okVal ? v : null }
+}
+
+type BadFn = (
+  d: BooleanParityDefect,
+  r?: string,
+  m?: string,
+  rb?: 'boolean_base_mismatch' | 'structural_diff',
+) => BooleanDiffNormalizationResult
+type OkHostFn = (
+  baseValue: string,
+  cTrue: boolean,
+  pref: BooleanPairStyle | null,
+  keep?: boolean,
+) => BooleanDiffNormalizationResult
+interface PlaceholderNormCtx {
+  readonly rawExp: string | null
+  readonly exp: string | null
+  readonly bPh: PhValue | PhToken | null
+  readonly bVal: string | undefined
+  readonly cVal: string
+  readonly vVal: string
+  readonly bad: BadFn
+  readonly okHost: OkHostFn
+}
+
+const baseConflicts = (ctx: PlaceholderNormCtx, eff: string): boolean =>
+  (ctx.rawExp !== null && ctx.rawExp !== eff) || (ctx.bPh?.k === 'v' && ctx.bPh.v !== eff)
+
+const wrapsValue = (val: string, pre: string, suf: string): boolean =>
+  val.startsWith(pre) && val.endsWith(suf) && val.length >= pre.length + suf.length
+
+const baselinePhMismatch = (
+  bPh: PhValue | PhToken | null,
+  pre: string,
+  suf: string,
+  allowBare = false,
+): boolean => {
+  if (bPh?.k !== 'p') return false
+  const bp = bPh.pre.trim()
+  const bs = bPh.suf.trim()
+  if (allowBare && !bp && !bs) return false
+  return bp !== pre || bs !== suf
+}
+
+function resolvePrefixBase(
+  pre: string,
+  anchor: string | null,
+  isSuffix: boolean,
+):
+  | { readonly ok: true; readonly base: string; readonly style: BooleanPairStyle | null }
+  | { readonly ok: false; readonly defect: BooleanParityDefect } {
+  if (anchor !== null) {
+    const hit = inferDelimiterStyle(pre, anchor)
+    return hit ? { ok: true, ...hit } : { ok: false, defect: 'baseline_base_value_mismatch' }
+  }
+  const inf = inferUnanchoredDelimiterPrefix(pre)
+  if (inf) return { ok: true, ...inf }
+  if (isSuffix && !hasTrailingSqlDelimiterOrCombinator(pre)) {
+    const trimmed = pre.trimEnd()
+    if (!isConcretePredicate(trimmed)) return { ok: true, base: trimmed, style: null }
+    return { ok: false, defect: 'baseline_base_value_mismatch' }
+  }
+  return {
+    ok: false,
+    defect: isSuffix ? 'baseline_base_value_mismatch' : 'placeholder_affix_mismatch',
+  }
+}
+
+const isTrueTok = (tok: string): boolean => tok === '{{boolTrue}}' || tok === '{{boolTrueSuffix}}'
+const isFalseTok = (tok: string): boolean =>
+  tok === '{{boolFalse}}' || tok === '{{boolFalseSuffix}}'
+
+function normalizeSinglePlaceholderArm(
+  ctx: PlaceholderNormCtx,
+  ph: PhToken,
+  conc: PhValue,
+  concIsControl: boolean,
+): BooleanDiffNormalizationResult {
+  if (ph.tok === '{{boolBase}}') {
+    const pred = parseBooleanPredicate(conc.v)
+    if (!pred) return ctx.bad('placeholder_arm_mismatch')
+    if (pred.truth) return ctx.bad('same_truth_predicates')
+    if (ph.pre.trim() || ph.suf.trim() || baselinePhMismatch(ctx.bPh, '', '')) {
+      return ctx.bad('placeholder_affix_mismatch')
+    }
+    if (!pred.baseValue.trim()) return ctx.bad('empty_boolean_base')
+    if (baseConflicts(ctx, pred.baseValue)) return ctx.bad('baseline_base_value_mismatch')
+    return ctx.okHost(pred.baseValue, !concIsControl, preferredStyleOf(pred.quoteDelimiter))
+  }
+  if (isTrueTok(ph.tok)) {
+    return ctx.bad(
+      isConcretePredicate(conc.v) ? 'placeholder_arm_mismatch' : 'same_truth_predicates',
+    )
+  }
+  if (!conc.v.trim()) return ctx.bad('empty_boolean_base')
+  if (isConcretePredicate(conc.v)) return ctx.bad('placeholder_arm_mismatch')
+  const pPre = ph.pre
+  const pSuf = stripTrailingSqlComment(ph.suf)
+  const isFull = ph.tok === '{{boolFalse}}'
+  let eff = conc.v
+  let pref: BooleanPairStyle | null = ph.delimStyle
+  let wrapped = false
+  if (!pPre.trim() && !pSuf.trim()) {
+    if (baselinePhMismatch(ctx.bPh, '', '')) return ctx.bad('placeholder_affix_mismatch')
+  } else {
+    const hit = pPre.trim() && !pSuf.trim() ? inferDelimiterStyle(pPre, conc.v) : null
+    if (hit) {
+      eff = hit.base
+      pref = hit.style ?? ph.delimStyle
+      if (baselinePhMismatch(ctx.bPh, pPre.trim(), '', true)) {
+        return ctx.bad('placeholder_affix_mismatch')
+      }
+    } else if (
+      isFull &&
+      wrapsValue(conc.v, pPre, pSuf) &&
+      (pSuf.trim().length > 0 || conc.v.length > pPre.length)
+    ) {
+      wrapped = true
+      if (baselinePhMismatch(ctx.bPh, pPre.trim(), pSuf.trim())) {
+        return ctx.bad('placeholder_affix_mismatch')
+      }
+    } else {
+      return ctx.bad(
+        !isFull && pPre.trim() && !pSuf.trim()
+          ? 'baseline_base_value_mismatch'
+          : 'placeholder_affix_mismatch',
+      )
+    }
+  }
+  const expMismatch =
+    ctx.rawExp !== null && ctx.rawExp !== eff && !(wrapped && `${pPre}${ctx.rawExp}${pSuf}` === eff)
+  if (expMismatch || (ctx.bPh?.k === 'v' && ctx.bPh.v !== eff)) {
+    return ctx.bad('baseline_base_value_mismatch')
+  }
+  return ctx.okHost(eff, concIsControl, pref)
+}
+
+function normalizeBaseAndPlaceholderPair(
+  ctx: PlaceholderNormCtx,
+  baseArm: PhToken,
+  otherArm: PhToken,
+  baseIsControl: boolean,
+): BooleanDiffNormalizationResult {
+  if (otherArm.tok === '{{boolBase}}') return ctx.bad('placeholder_arm_mismatch')
+  if (isTrueTok(otherArm.tok)) return ctx.bad('same_truth_predicates')
+  const oPre = otherArm.pre
+  const oSuf = stripTrailingSqlComment(otherArm.suf)
+  const bPre = baseArm.pre.trim()
+  const bSuf = baseArm.suf.trim()
+  let eff = ''
+  let pref: BooleanPairStyle | null = otherArm.delimStyle
+  if (oPre.trim() === bPre && oSuf.trim() === bSuf) {
+    if (ctx.rawExp !== null) {
+      eff = `${bPre}${ctx.rawExp}${bSuf}`
+      if (ctx.bPh?.k === 'v' && ctx.bPh.v !== eff) return ctx.bad('baseline_base_value_mismatch')
+    } else if (ctx.bPh?.k === 'v') {
+      if (!wrapsValue(ctx.bPh.v, bPre, bSuf)) return ctx.bad('baseline_base_value_mismatch')
+      eff = ctx.bPh.v
+    } else {
+      return ctx.bad('missing_boolean_base')
+    }
+  } else if (!bPre && !bSuf && oPre.trim() && !oSuf.trim()) {
+    const anchor = ctx.rawExp ?? (ctx.bPh?.k === 'v' ? ctx.bPh.v : null)
+    const res = resolvePrefixBase(oPre, anchor, otherArm.tok === '{{boolFalseSuffix}}')
+    if (!res.ok) return ctx.bad(res.defect)
+    eff = res.base
+    pref = res.style ?? pref
+    if (baseConflicts(ctx, eff)) return ctx.bad('baseline_base_value_mismatch')
+  } else {
+    return ctx.bad('placeholder_affix_mismatch')
+  }
+  if (baselinePhMismatch(ctx.bPh, bPre, bSuf, true)) return ctx.bad('placeholder_affix_mismatch')
+  return !eff.trim() ? ctx.bad('empty_boolean_base') : ctx.okHost(eff, baseIsControl, pref)
+}
+
+function normalizeMixedFullSuffixArms(
+  ctx: PlaceholderNormCtx,
+  cPh: PhToken,
+  vPh: PhToken,
+  cIsTrue: boolean,
+): BooleanDiffNormalizationResult {
+  const anchor = ctx.rawExp ?? (ctx.bPh?.k === 'v' ? ctx.bPh.v : null)
+  const resolveOne = (ph: PhToken) => {
+    if (stripTrailingSqlComment(ph.suf).trim()) {
+      return { ok: false as const, defect: 'placeholder_affix_mismatch' as BooleanParityDefect }
+    }
+    if (!ph.pre.trim()) return { ok: true as const, eff: anchor, style: ph.delimStyle }
+    const isSuf = ph.tok === '{{boolTrueSuffix}}' || ph.tok === '{{boolFalseSuffix}}'
+    const res = resolvePrefixBase(ph.pre, anchor, isSuf)
+    return res.ok ? { ok: true as const, eff: res.base, style: res.style ?? ph.delimStyle } : res
+  }
+  const rC = resolveOne(cPh)
+  if (!rC.ok) return ctx.bad(rC.defect)
+  const rV = resolveOne(vPh)
+  if (!rV.ok) return ctx.bad(rV.defect)
+  if (rC.eff !== null && rV.eff !== null && rC.eff !== rV.eff) {
+    return ctx.bad('arm_base_value_mismatch')
+  }
+  if ((rC.style && rV.style && rC.style !== rV.style) || baselinePhMismatch(ctx.bPh, '', '')) {
+    return ctx.bad('placeholder_affix_mismatch')
+  }
+  const eff = rC.eff ?? rV.eff ?? ''
+  if (!eff) return ctx.bad('missing_boolean_base')
+  if (!eff.trim()) return ctx.bad('empty_boolean_base')
+  if (baseConflicts(ctx, eff)) return ctx.bad('baseline_base_value_mismatch')
+  return ctx.okHost(eff, cIsTrue, rC.style ?? rV.style)
+}
+
+function normalizePairedPlaceholderArms(
+  ctx: PlaceholderNormCtx,
+  cPh: PhToken,
+  vPh: PhToken,
+  full: boolean,
+  suf: boolean,
+): BooleanDiffNormalizationResult {
+  if (cPh.delimStyle && vPh.delimStyle && cPh.delimStyle !== vPh.delimStyle) {
+    return ctx.bad('placeholder_affix_mismatch')
+  }
+  const sameRaw = cPh.pre === vPh.pre && cPh.suf === vPh.suf
+  if (!sameRaw && (cPh.pre.trim() !== vPh.pre.trim() || cPh.suf.trim() !== vPh.suf.trim())) {
+    return ctx.bad('placeholder_affix_mismatch')
+  }
+  let cPre = sameRaw ? (cPh.pre.trim() ? cPh.pre : '') : cPh.pre.trim()
+  const rawSuf = sameRaw ? (cPh.suf.trim() ? cPh.suf : '') : cPh.suf.trim()
+  let cSuf = stripTrailingSqlComment(rawSuf)
+  let affixTrimmed = !sameRaw || cPre !== cPh.pre || cSuf !== cPh.suf
+  const bareBasePh = ctx.bPh?.k === 'p' && !ctx.bPh.pre.trim() && !ctx.bPh.suf.trim()
+  const echoTarget = ctx.rawExp ?? (ctx.bPh?.k === 'v' ? ctx.bPh.v : null)
+  const fullEcho =
+    full && cPre.trim() && !cSuf.trim()
+      ? echoTarget !== null
+        ? inferDelimiterStyle(cPre, echoTarget)
+        : inferUnanchoredDelimiterPrefix(cPre)
+      : null
+  if (ctx.bPh?.k === 'p' && (ctx.bPh.pre !== cPre || ctx.bPh.suf !== cSuf)) {
+    if (ctx.bPh.pre.trim() === cPre.trim() && ctx.bPh.suf.trim() === cSuf.trim()) {
+      cPre = cPre.trim()
+      cSuf = cSuf.trim()
+      affixTrimmed = true
+    } else if (!((suf && bareBasePh) || (fullEcho !== null && bareBasePh))) {
+      return ctx.bad('placeholder_affix_mismatch')
+    }
+  }
+  let eff = ''
+  let pref: BooleanPairStyle | null = cPh.delimStyle ?? vPh.delimStyle
+  if (suf && `${cPre}${cSuf}`.trim()) {
+    if (!cSuf.trim()) {
+      const target = ctx.exp ?? (ctx.bPh?.k === 'v' ? ctx.bPh.v : null) ?? ctx.rawExp
+      const res = resolvePrefixBase(cPre, target, true)
+      if (!res.ok) return ctx.bad(res.defect)
+      eff = res.base
+      pref = res.style ?? pref
+    } else {
+      eff = `${cPre}${cSuf}`
+    }
+    if (baseConflicts(ctx, eff)) return ctx.bad('baseline_base_value_mismatch')
+  } else if (fullEcho !== null) {
+    eff = fullEcho.base
+    pref = fullEcho.style ?? pref
+    if (baseConflicts(ctx, eff)) return ctx.bad('baseline_base_value_mismatch')
+  } else if (full && cPre.trim() && hasTrailingSqlDelimiterOrCombinator(cPre)) {
+    return ctx.bad('baseline_base_value_mismatch')
+  } else if (ctx.rawExp !== null) {
+    eff = suf ? ctx.rawExp : `${cPre}${ctx.rawExp}${cSuf}`
+    if (ctx.bPh?.k === 'v' && ctx.bPh.v !== eff) return ctx.bad('baseline_base_value_mismatch')
+  } else if (ctx.bPh?.k === 'v') {
+    if (!suf && !wrapsValue(ctx.bPh.v, cPre, cSuf)) return ctx.bad('baseline_base_value_mismatch')
+    eff = ctx.bPh.v
+  } else {
+    return ctx.bad('missing_boolean_base')
+  }
+  const canonicalLeaf =
+    full &&
+    !affixTrimmed &&
+    !cPre &&
+    !cSuf &&
+    ctx.cVal === cPh.tok &&
+    ctx.vVal === vPh.tok &&
+    ctx.bPh?.k === 'p' &&
+    ctx.bVal === '{{boolBase}}'
+  return !eff.trim()
+    ? ctx.bad('empty_boolean_base')
+    : ctx.okHost(eff, isTrueTok(cPh.tok), pref, canonicalLeaf)
+}
+
+function normalizePlaceholderArms(
+  ctx: PlaceholderNormCtx,
+  cPh: PhValue | PhToken,
+  vPh: PhValue | PhToken,
+): BooleanDiffNormalizationResult {
+  if (ctx.bPh?.k === 'p' && ctx.bPh.tok !== '{{boolBase}}') {
+    return ctx.bad('baseline_contains_predicate')
+  }
+  if (ctx.bPh?.k === 'v' && (!ctx.bPh.v.trim() || isConcretePredicate(ctx.bPh.v))) {
+    return ctx.bad(!ctx.bPh.v.trim() ? 'empty_boolean_base' : 'baseline_contains_predicate')
+  }
+  if (cPh.k !== vPh.k) {
+    return cPh.k === 'p'
+      ? normalizeSinglePlaceholderArm(ctx, cPh, vPh as PhValue, false)
+      : normalizeSinglePlaceholderArm(ctx, vPh as PhToken, cPh, true)
+  }
+  const cTok = cPh as PhToken
+  const vTok = vPh as PhToken
+  if (cTok.tok === '{{boolBase}}' || vTok.tok === '{{boolBase}}') {
+    return cTok.tok === '{{boolBase}}'
+      ? normalizeBaseAndPlaceholderPair(ctx, cTok, vTok, true)
+      : normalizeBaseAndPlaceholderPair(ctx, vTok, cTok, false)
+  }
+  const full = isPair(cTok.tok, vTok.tok, '{{boolTrue}}', '{{boolFalse}}')
+  const suf = isPair(cTok.tok, vTok.tok, '{{boolTrueSuffix}}', '{{boolFalseSuffix}}')
+  if (full || suf) return normalizePairedPlaceholderArms(ctx, cTok, vTok, full, suf)
+  if (
+    (isTrueTok(cTok.tok) && isFalseTok(vTok.tok)) ||
+    (isFalseTok(cTok.tok) && isTrueTok(vTok.tok))
+  ) {
+    return normalizeMixedFullSuffixArms(ctx, cTok, vTok, isTrueTok(cTok.tok))
+  }
+  return ctx.bad('placeholder_arm_mismatch')
+}
+
 export function normalizeBooleanDiffArgs(
   defaultOrigin: string | undefined,
   args: Record<string, unknown>,
   session: string,
 ): BooleanDiffNormalizationResult {
   const rawBase = args.booleanBase ?? args.boolean_base ?? args.baseValue ?? args.base_value
-  const exp =
-    typeof rawBase === 'string'
-      ? rawBase
-      : typeof rawBase === 'number' && Number.isFinite(rawBase)
-        ? String(rawBase)
-        : null
-  let ep: string | null = null,
-    param: string | undefined
+  let ep: string | null = null
+  let param: string | undefined
   const bad = (
     d: BooleanParityDefect,
     r?: string,
@@ -175,11 +598,16 @@ export function normalizeBooleanDiffArgs(
     rejectedBy: rb,
     missingEvidence: m,
     parityDefect: d,
-    reason: r ?? booleanParityDefectHint(d, param),
+    reason: r ?? defaultDefectReason(d, param),
     hint: booleanParityDefectHint(d, param),
     endpoint: ep,
     ...(param ? { differingParam: param } : {}),
   })
+  const scalarBase = extractScalarBaseValue(rawBase)
+  if (scalarBase.kind === 'array_invalid') {
+    return bad('invalid_boolean_base_object', 'Array booleanBase must hold a single scalar value.')
+  }
+  const exp = scalarBase.kind === 'scalar' ? scalarBase.value : null
   if (exp !== null && !exp.trim()) return bad('empty_boolean_base')
 
   const ctlN = normalizeArmTarget(defaultOrigin, args.control, {
@@ -196,55 +624,45 @@ export function normalizeBooleanDiffArgs(
       : null
   ep = String(varN.path ?? '')
   const par = checkArmIdentityParity(defaultOrigin, ctlN, varN)
-  if (!par.ok)
+  if (!par.ok) {
     return bad(
       'arm_identity_parity',
       `Differential arm identity rejected: ${par.reason}`,
       'arm_identity_parity',
       'structural_diff',
     )
+  }
   param = par.differingParam
   if (baseN) {
     const bp = checkBaselineArmIdentityParity(defaultOrigin, baseN, ctlN, varN, param)
     if (!bp.ok) {
+      const bareNote = looksLikeBareScalarBaseline(args.baseline, ctlN)
+        ? " (baseline looks like a bare value, not a request arm — pass booleanBase: '<value>' and omit baseline)"
+        : ''
       return bad(
         'baseline_arm_identity_mismatch',
-        `Differential baseline arm identity rejected: ${bp.reason}`,
+        `Differential baseline arm identity rejected: ${bp.reason}${bareNote}`,
         'arm_identity_parity',
       )
     }
   }
-  const cVal = paramMapFromArmArgs(ctlN)[param] ?? '',
-    vVal = paramMapFromArmArgs(varN)[param] ?? ''
+  const cVal = paramMapFromArmArgs(ctlN)[param] ?? ''
+  const vVal = paramMapFromArmArgs(varN)[param] ?? ''
   const bVal = baseN ? (paramMapFromArmArgs(baseN)[param] ?? '') : undefined
   let objB: string | null = null
-  if (exp === null && asRecord(rawBase)) {
-    let baseTarget: Record<string, unknown>
-    try {
-      baseTarget = normalizeArmTarget(defaultOrigin, rawBase, {
-        sessionGroupRole: 'setup',
-        session,
-      })
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err)
-      return bad(
-        'invalid_boolean_base_object',
-        `Object booleanBase is not a request target: ${detail}`,
-      )
-    }
-    const v = paramMapFromArmArgs(baseTarget)[param]
-    if (
-      typeof v === 'string' &&
-      v.trim() &&
-      !BOOLEAN_PLACEHOLDERS.some(p => canonicalizeBooleanPlaceholders(v).includes(p))
-    )
-      objB = v
+  const rawBaseRec = exp === null ? asRecord(rawBase) : null
+  if (rawBaseRec) {
+    const extracted = extractObjectBooleanBase(defaultOrigin, rawBaseRec, param, session)
+    if (!extracted.ok) return bad('invalid_boolean_base_object', extracted.reason)
+    objB = extracted.value
   }
-  const rawExp = exp ?? objB,
-    cPh = parsePh(cVal),
-    vPh = parsePh(vVal),
-    bPh = bVal !== undefined ? parsePh(bVal) : null
-  if (cPh.k === 'bad' || vPh.k === 'bad' || bPh?.k === 'bad') return bad('placeholder_arm_mismatch')
+  const rawExp = exp ?? objB
+  const cPh = parsePh(cVal)
+  const vPh = parsePh(vVal)
+  const bPh = bVal !== undefined ? parsePh(bVal) : null
+  if (cPh.k === 'bad' || vPh.k === 'bad' || bPh?.k === 'bad') {
+    return bad('placeholder_arm_mismatch')
+  }
 
   const okHost = (
     baseValue: string,
@@ -269,133 +687,28 @@ export function normalizeBooleanDiffArgs(
   })
 
   if (cPh.k === 'p' || vPh.k === 'p') {
-    if (cPh.k !== 'p' || vPh.k !== 'p') return bad('placeholder_arm_mismatch')
-    const full = isPair(cPh.tok, vPh.tok, '{{boolTrue}}', '{{boolFalse}}'),
-      suf = isPair(cPh.tok, vPh.tok, '{{boolTrueSuffix}}', '{{boolFalseSuffix}}')
-    if (!full && !suf) return bad('placeholder_arm_mismatch')
-    let cPre = cPh.pre,
-      cSuf = cPh.suf,
-      affixTrimmed = false
-    if (cPh.pre !== vPh.pre || cPh.suf !== vPh.suf) {
-      if (cPh.pre.trim() !== vPh.pre.trim() || cPh.suf.trim() !== vPh.suf.trim()) {
-        return bad('placeholder_affix_mismatch')
-      }
-      cPre = cPh.pre.trim()
-      cSuf = cPh.suf.trim()
-      affixTrimmed = true
-    } else {
-      if (cPre && !cPre.trim()) {
-        cPre = ''
-        affixTrimmed = true
-      }
-      if (cSuf && !cSuf.trim()) {
-        cSuf = ''
-        affixTrimmed = true
-      }
-    }
-    if (bPh?.k === 'p' && bPh.tok !== '{{boolBase}}') return bad('baseline_contains_predicate')
-    if (
-      bPh?.k === 'v' &&
-      (stripBooleanPredicateSuffix(bPh.v).predicateTruth !== null ||
-        parseStandaloneBooleanPredicate(bPh.v))
-    ) {
-      return bad('baseline_contains_predicate')
-    }
-    const bareBasePh = bPh?.k === 'p' && !bPh.pre.trim() && !bPh.suf.trim()
-    const echoTarget = rawExp ?? (bPh?.k === 'v' ? bPh.v : null)
-    const fullEcho =
-      full && cPre.trim().length > 0 && !cSuf.trim() && echoTarget !== null
-        ? inferDelimiterStyle(cPre, echoTarget)
-        : null
-    if (bPh?.k === 'p' && (bPh.pre !== cPre || bPh.suf !== cSuf)) {
-      if (bPh.pre.trim() === cPre.trim() && bPh.suf.trim() === cSuf.trim()) {
-        cPre = cPre.trim()
-        cSuf = cSuf.trim()
-        affixTrimmed = true
-      } else if (!((suf && bareBasePh) || (fullEcho !== null && bareBasePh))) {
-        return bad('placeholder_affix_mismatch')
-      }
-    }
-    const cTrue = cPh.tok === '{{boolTrue}}' || cPh.tok === '{{boolTrueSuffix}}'
-    let eff = '',
-      pref: BooleanPairStyle | null = null
-    if (suf && `${cPre}${cSuf}`.trim()) {
-      if (!cSuf.trim()) {
-        const target = exp ?? (bPh?.k === 'v' ? bPh.v : null) ?? rawExp
-        if (target !== null) {
-          const hit = inferDelimiterStyle(cPre, target)
-          if (!hit) return bad('baseline_base_value_mismatch')
-          eff = hit.base
-          pref = hit.style
-        } else {
-          const trimmed = cPre.trimEnd()
-          if (trimmed.length > 1 && (trimmed.endsWith("'") || trimmed.endsWith('"'))) {
-            eff = trimmed.slice(0, -1)
-            pref = trimmed.endsWith("'") ? 'single_quote' : 'double_quote'
-          } else {
-            eff = trimmed
-          }
-        }
-      } else {
-        eff = `${cPre}${cSuf}`
-      }
-      if ((rawExp !== null && rawExp !== eff) || (bPh?.k === 'v' && bPh.v !== eff))
-        return bad('baseline_base_value_mismatch')
-    } else if (fullEcho !== null) {
-      eff = fullEcho.base
-      pref = fullEcho.style
-      if ((rawExp !== null && rawExp !== eff) || (bPh?.k === 'v' && bPh.v !== eff))
-        return bad('baseline_base_value_mismatch')
-    } else if (rawExp !== null) {
-      eff = suf ? rawExp : `${cPre}${rawExp}${cSuf}`
-      if (bPh?.k === 'v' && bPh.v !== eff) return bad('baseline_base_value_mismatch')
-    } else if (bPh?.k === 'v') {
-      if (!bPh.v.trim()) return bad('empty_boolean_base')
-      if (
-        !suf &&
-        (!bPh.v.startsWith(cPre) ||
-          !bPh.v.endsWith(cSuf) ||
-          bPh.v.length < cPre.length + cSuf.length)
-      )
-        return bad('baseline_base_value_mismatch')
-      eff = bPh.v
-    } else return bad('missing_boolean_base')
-    const canonicalLeaf =
-      full &&
-      !affixTrimmed &&
-      !cPre &&
-      !cSuf &&
-      cVal === cPh.tok &&
-      vVal === vPh.tok &&
-      bPh?.k === 'p' &&
-      bVal === '{{boolBase}}'
-    return !eff.trim() ? bad('empty_boolean_base') : okHost(eff, cTrue, pref, canonicalLeaf)
+    return normalizePlaceholderArms({ rawExp, exp, bPh, bVal, cVal, vVal, bad, okHost }, cPh, vPh)
   }
 
   if (bPh?.k === 'p' && bPh.tok !== '{{boolBase}}') return bad('baseline_contains_predicate')
-  if (
-    bPh?.k === 'v' &&
-    (!bPh.v.trim() ||
-      stripBooleanPredicateSuffix(bPh.v).predicateTruth !== null ||
-      parseStandaloneBooleanPredicate(bPh.v))
-  ) {
+  if (bPh?.k === 'v' && (!bPh.v.trim() || isConcretePredicate(bPh.v))) {
     return bad(!bPh.v.trim() ? 'empty_boolean_base' : 'baseline_contains_predicate')
   }
-  const cP = parseBooleanPredicate(cVal),
-    vP = parseBooleanPredicate(vVal)
+  const cP = parseBooleanPredicate(cVal)
+  const vP = parseBooleanPredicate(vVal)
   if (
     (!cP && parseStandaloneBooleanPredicate(cVal)) ||
     (!vP && parseStandaloneBooleanPredicate(vVal))
-  )
+  ) {
     return bad('standalone_predicate_forbidden')
-  const preferredStyleOf = (q: '' | "'" | '"' | null): BooleanPairStyle | null =>
-    q === null ? null : q === "'" ? 'single_quote' : q === '"' ? 'double_quote' : 'numeric'
+  }
+  const conflicts = (v: string) =>
+    (rawExp !== null && rawExp !== v) || (bPh?.k === 'v' && bPh.v !== v)
   if (cP && vP) {
     if (cP.truth === vP.truth) return bad('same_truth_predicates')
     if (cP.baseValue !== vP.baseValue) return bad('arm_base_value_mismatch')
     if (!cP.baseValue.trim()) return bad('empty_boolean_base')
-    if ((rawExp !== null && rawExp !== cP.baseValue) || (bPh?.k === 'v' && bPh.v !== cP.baseValue))
-      return bad('baseline_base_value_mismatch')
+    if (conflicts(cP.baseValue)) return bad('baseline_base_value_mismatch')
     const q = cP.quoteDelimiter === vP.quoteDelimiter ? cP.quoteDelimiter : null
     return okHost(cP.baseValue, cP.truth, preferredStyleOf(q))
   }
@@ -411,28 +724,28 @@ export function normalizeBooleanDiffArgs(
     hasAnyPlaceholder(args.control, BOOLEAN_PLACEHOLDERS) ||
     hasAnyPlaceholder(args.variant, BOOLEAN_PLACEHOLDERS) ||
     (args.baseline != null && hasAnyPlaceholder(args.baseline, BOOLEAN_PLACEHOLDERS))
-  // Host-pair custody is required for an explicit booleanBase, placeholder arms, or a quoted-differential class;
-  // otherwise a concrete pair stays on the legacy structural_diff passthrough.
   const requireHostPair = exp !== null || hasPh || QD_CLASSES.has(vc)
   if ((cP && !vP) || (!cP && vP)) {
-    const pred = cP ?? vP!,
-      other = cP ? vVal : cVal
-    // Benign base + single false predicate lifts to a host pair; a lone true predicate fails closed only when host-pair
-    // custody is required (legacy concrete structural_diff falls through to the passthrough below).
-    if (pred.baseValue.trim() && other === pred.baseValue && pred.truth && requireHostPair)
+    const pred = cP ?? vP!
+    const other = cP ? vVal : cVal
+    if (pred.baseValue.trim() && other === pred.baseValue && pred.truth && requireHostPair) {
       return bad('same_truth_predicates')
+    }
     if (pred.baseValue.trim() && other === pred.baseValue && !pred.truth) {
-      if (
-        (rawExp !== null && rawExp !== pred.baseValue) ||
-        (bPh?.k === 'v' && bPh.v !== pred.baseValue)
-      )
-        return bad('baseline_base_value_mismatch')
+      if (conflicts(pred.baseValue)) return bad('baseline_base_value_mismatch')
       return okHost(pred.baseValue, !Boolean(cP), preferredStyleOf(pred.quoteDelimiter))
     }
   }
-  return requireHostPair
-    ? bad('missing_host_boolean_pair', undefined, 'host_boolean_pair_custody_missing')
-    : { ok: true, kind: 'non_predicate_passthrough' }
+  if (!requireHostPair) return { ok: true, kind: 'non_predicate_passthrough' }
+  if (vc === 'sqli_error') {
+    return bad(
+      'missing_host_boolean_pair',
+      'sqli_error cannot confirm from error-only concrete arms; switch to oracle "sqli_boolean" with ' +
+        'ctx.prove.booleanDiff ({{bool}} + booleanBase) or blind_time_sqli with ctx.prove.timingDiff.',
+      'host_boolean_pair_custody_missing',
+    )
+  }
+  return bad('missing_host_boolean_pair', undefined, 'host_boolean_pair_custody_missing')
 }
 
 type ArmParityInput = Parameters<typeof verifyBooleanArmBaseParity>[0]

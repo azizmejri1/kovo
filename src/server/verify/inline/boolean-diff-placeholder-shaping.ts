@@ -33,12 +33,23 @@ const ALIAS_RULES: readonly (readonly [RegExp, string])[] = Object.freeze([
   ],
 ])
 
+const BASE_PAIR_DELIM_RE =
+  /\{\{boolBase\}\}\s*(['"])\s*(?:(?:AND|OR|&&|\|\|)\s*)?\{\{bool(?:True|False)(?:Suffix)?\}\}/i
+
 const BASE_PAIR_COLLAPSE_RULES: readonly (readonly [RegExp, string])[] = Object.freeze([
-  [/\{\{boolBase\}\}\s*\{\{boolTrueSuffix\}\}/g, '{{boolTrue}}'],
-  [/\{\{boolBase\}\}\s*\{\{boolFalseSuffix\}\}/g, '{{boolFalse}}'],
-  [/\{\{boolBase\}\}\s*\{\{boolTrue\}\}/g, '{{boolTrue}}'],
-  [/\{\{boolBase\}\}\s*\{\{boolFalse\}\}/g, '{{boolFalse}}'],
+  [
+    /\{\{boolBase\}\}\s*(?:['"]\s*)?(?:(?:AND|OR|&&|\|\|)\s*)?\{\{boolTrue(?:Suffix)?\}\}/gi,
+    '{{boolTrue}}',
+  ],
+  [
+    /\{\{boolBase\}\}\s*(?:['"]\s*)?(?:(?:AND|OR|&&|\|\|)\s*)?\{\{boolFalse(?:Suffix)?\}\}/gi,
+    '{{boolFalse}}',
+  ],
 ])
+
+const TRAILING_SQL_COMMENT_RE = /^\s*(?:--[^\r\n]*|#[^\r\n]*|\/\*[^*]{0,128}\*\/)\s*$/
+const TRAILING_WORD_COMB_RE = /\s+(?:AND|OR)$/i
+const TRAILING_SYM_COMB_RE = /\s*(?:&&|\|\|)$/
 
 const SINGLE_SLOT_RE = /\{\{\s*(?:bool|bool[_-]?pair|boolean[_-]?pair)\s*\}\}/gi
 const CANONICAL_TOKENS: readonly string[] = Object.freeze([
@@ -108,6 +119,34 @@ const pickKeys = (rec: Record<string, unknown>, keys: readonly string[]): Record
 const isScalar = (v: unknown): v is string | number | boolean =>
   typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
 
+const isFiniteScalar = (v: unknown): v is string | number | boolean =>
+  typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))
+
+export type ScalarBaseExtraction =
+  | { readonly kind: 'scalar'; readonly value: string }
+  | { readonly kind: 'array_invalid' }
+  | { readonly kind: 'none' }
+
+/**
+ * Extract a scalar `booleanBase` from string, finite number, boolean, or a 1-element scalar array
+ * (mirroring JSON filter `values: ['open']`). Empty arrays yield `scalar: ''` (triggers
+ * `empty_boolean_base`); multi-element or non-scalar arrays yield `array_invalid`.
+ */
+export function extractScalarBaseValue(raw: unknown): ScalarBaseExtraction {
+  if (typeof raw === 'string') return { kind: 'scalar', value: raw }
+  if (typeof raw === 'boolean' || (typeof raw === 'number' && Number.isFinite(raw))) {
+    return { kind: 'scalar', value: String(raw) }
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return { kind: 'scalar', value: '' }
+    if (raw.length === 1 && isFiniteScalar(raw[0])) {
+      return { kind: 'scalar', value: String(raw[0]) }
+    }
+    return { kind: 'array_invalid' }
+  }
+  return { kind: 'none' }
+}
+
 const mergeHeaders = (
   base: Record<string, unknown>,
   rec: Record<string, unknown>,
@@ -117,16 +156,33 @@ const mergeHeaders = (
   return bh && rh ? { headers: { ...bh, ...rh } } : {}
 }
 
-/**
- * Normalize unambiguous LLM boolean-placeholder spellings (case, underscores/hyphens, inner whitespace,
- * and redundant `{{boolBase}}` + suffix/full pairings) into the 5 canonical host placeholder tokens.
- */
-export function canonicalizeBooleanPlaceholders(raw: string): string {
-  if (!raw.includes('{{')) return raw
+function normalizeBooleanAliases(raw: string): string {
   let out = raw
   for (const [pattern, replacement] of ALIAS_RULES) {
     out = out.replace(pattern, replacement)
   }
+  return out
+}
+
+/**
+ * Extract the SQL quote delimiter style (`'` -> `single_quote`, `"` -> `double_quote`) embedded
+ * between `{{boolBase}}` and a following boolean placeholder token before base-pair collapsing.
+ */
+export function extractBasePairDelimiterStyle(raw: string): BooleanPairStyle | null {
+  if (!raw.includes('{{')) return null
+  const match = BASE_PAIR_DELIM_RE.exec(normalizeBooleanAliases(raw))
+  if (!match) return null
+  return match[1] === "'" ? 'single_quote' : 'double_quote'
+}
+
+/**
+ * Normalize unambiguous LLM boolean-placeholder spellings (case, underscores/hyphens, inner whitespace,
+ * and redundant `{{boolBase}}` + delimiter/combinator + suffix/full pairings) into the 5 canonical
+ * host placeholder tokens.
+ */
+export function canonicalizeBooleanPlaceholders(raw: string): string {
+  if (!raw.includes('{{')) return raw
+  let out = normalizeBooleanAliases(raw)
   for (const [pattern, replacement] of BASE_PAIR_COLLAPSE_RULES) {
     out = out.replace(pattern, replacement)
   }
@@ -134,8 +190,55 @@ export function canonicalizeBooleanPlaceholders(raw: string): string {
 }
 
 /**
- * Match a placeholder prefix against an expected base value, tolerating trailing whitespace and an
- * optional trailing SQL quote delimiter (`'` -> `single_quote`, `"` -> `double_quote`).
+ * Strip a pure trailing SQL comment suffix (`--...`, `#...`, or bounded block comment) from a
+ * placeholder suffix after symmetric affix parity has already been verified.
+ */
+export function stripTrailingSqlComment(rawSuf: string): string {
+  return TRAILING_SQL_COMMENT_RE.test(rawSuf) ? '' : rawSuf
+}
+
+function peelTrailingSqlCombinator(trimmedEnd: string): {
+  readonly peeled: string
+  readonly hadCombinator: boolean
+} {
+  if (TRAILING_WORD_COMB_RE.test(trimmedEnd)) {
+    return { peeled: trimmedEnd.replace(TRAILING_WORD_COMB_RE, '').trimEnd(), hadCombinator: true }
+  }
+  if (TRAILING_SYM_COMB_RE.test(trimmedEnd)) {
+    return { peeled: trimmedEnd.replace(TRAILING_SYM_COMB_RE, '').trimEnd(), hadCombinator: true }
+  }
+  return { peeled: trimmedEnd, hadCombinator: false }
+}
+
+/** True when a placeholder prefix ends with a SQL quote delimiter (`'`/`"`) or boolean combinator. */
+export function hasTrailingSqlDelimiterOrCombinator(rawPre: string): boolean {
+  const trimmed = rawPre.trimEnd()
+  if (!trimmed) return false
+  return (
+    trimmed.endsWith("'") ||
+    trimmed.endsWith('"') ||
+    peelTrailingSqlCombinator(trimmed).hadCombinator
+  )
+}
+
+function matchBaseWithQuote(
+  candidate: string,
+  expectedBase: string,
+): { readonly base: string; readonly style: BooleanPairStyle | null } | null {
+  if (candidate === expectedBase) return { base: expectedBase, style: null }
+  if (!expectedBase.endsWith("'") && candidate === `${expectedBase}'`) {
+    return { base: expectedBase, style: 'single_quote' }
+  }
+  if (!expectedBase.endsWith('"') && candidate === `${expectedBase}"`) {
+    return { base: expectedBase, style: 'double_quote' }
+  }
+  return null
+}
+
+/**
+ * Match a placeholder prefix against an expected base value, tolerating trailing whitespace, an
+ * optional SQL quote delimiter (`'` -> `single_quote`, `"` -> `double_quote`), and at most one
+ * trailing SQL boolean combinator (`AND`/`OR`/`&&`/`||`).
  */
 export function inferDelimiterStyle(
   rawPre: string,
@@ -143,14 +246,43 @@ export function inferDelimiterStyle(
 ): { readonly base: string; readonly style: BooleanPairStyle | null } | null {
   if (!expectedBase.trim()) return null
   const trimmed = rawPre.trimEnd()
-  if (trimmed === expectedBase) return { base: expectedBase, style: null }
-  if (!expectedBase.endsWith("'") && trimmed === `${expectedBase}'`) {
-    return { base: expectedBase, style: 'single_quote' }
+  const direct = matchBaseWithQuote(trimmed, expectedBase)
+  if (direct) return direct
+  const { peeled, hadCombinator } = peelTrailingSqlCombinator(trimmed)
+  return hadCombinator ? matchBaseWithQuote(peeled, expectedBase) : null
+}
+
+/**
+ * Infer `{ base, style }` from an unanchored placeholder prefix ONLY when it ends with an explicit
+ * SQL quote delimiter (`'`/`"`) or a single SQL boolean combinator. Never matches semantic prefixes
+ * (e.g. `ns:`) or multi-clause predicate prefixes.
+ */
+export function inferUnanchoredDelimiterPrefix(
+  rawPre: string,
+): { readonly base: string; readonly style: BooleanPairStyle | null } | null {
+  const trimmed = rawPre.trimEnd()
+  if (!trimmed) return null
+  const { peeled, hadCombinator } = peelTrailingSqlCombinator(trimmed)
+  let base = peeled
+  let style: BooleanPairStyle | null = null
+  if (peeled.endsWith("'")) {
+    base = peeled.slice(0, -1)
+    style = 'single_quote'
+  } else if (peeled.endsWith('"')) {
+    base = peeled.slice(0, -1)
+    style = 'double_quote'
+  } else if (!hadCombinator) {
+    return null
   }
-  if (!expectedBase.endsWith('"') && trimmed === `${expectedBase}"`) {
-    return { base: expectedBase, style: 'double_quote' }
+  if (!base.trim()) return null
+  if (peelTrailingSqlCombinator(base.trimEnd()).hadCombinator) return null
+  if (
+    stripBooleanPredicateSuffix(base).predicateTruth !== null ||
+    parseStandaloneBooleanPredicate(base) !== null
+  ) {
+    return null
   }
-  return null
+  return { base, style }
 }
 
 /**
@@ -337,6 +469,12 @@ function extractTemplateArm(
   }
   const hasTopTarget = hasAnyKey(args, TARGET_KEYS)
   const topLevel = hasTopTarget ? pickKeys(args, TEMPLATE_REQUEST_KEYS) : null
+  const topHasPayload =
+    topLevel !== null &&
+    (hasAnyKey(topLevel, ['body', 'json', 'jsonBody', 'textBody', 'query']) ||
+      PATH_STRING_KEYS.some(
+        k => typeof topLevel[k] === 'string' && (topLevel[k] as string).includes('?'),
+      ))
   if (allowBooleanBaseTemplate) {
     const baseRec = asRecord(args.booleanBase)
     if (baseRec) {
@@ -346,12 +484,6 @@ function extractTemplateArm(
         )
         return { ...baseRec, ...withoutTarget, ...mergeHeaders(baseRec, withoutTarget) }
       }
-      const topHasPayload =
-        topLevel !== null &&
-        (hasAnyKey(topLevel, ['body', 'json', 'jsonBody', 'textBody', 'query']) ||
-          PATH_STRING_KEYS.some(
-            k => typeof topLevel[k] === 'string' && (topLevel[k] as string).includes('?'),
-          ))
       if (
         topLevel &&
         !topHasPayload &&
@@ -365,6 +497,11 @@ function extractTemplateArm(
         return { ...topLevel, ...payload }
       }
     }
+  }
+  if (topHasPayload || (topLevel !== null && countSingleSlots(topLevel) > 0)) return topLevel
+  if (args.baseline !== undefined && args.baseline !== null) {
+    const fromBaseline = mergeWithShared(args.baseline, shared)
+    if (fromBaseline) return fromBaseline
   }
   return topLevel
 }
@@ -430,6 +567,48 @@ function readFormSlot(arm: Record<string, unknown>, key: string): string | null 
   return sp.has(key) ? (sp.get(key) ?? '') : null
 }
 
+/**
+ * Walk a size-bounded JSON body with cycle protection to locate a single-segment shorthand leaf
+ * property name; resolves ONLY when exactly one scalar leaf carries that property key.
+ */
+function findUniqueJsonLeaf(
+  root: unknown,
+  leafKey: string,
+): { readonly segs: readonly string[]; readonly value: string } | null {
+  const hits: Array<{ readonly segs: readonly string[]; readonly value: string }> = []
+  const seen = new WeakSet<object>()
+  const walk = (node: unknown, path: readonly string[]): void => {
+    if (node === null || typeof node !== 'object' || seen.has(node)) return
+    seen.add(node)
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        walk(node[i], [...path, String(i)])
+      }
+      return
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const next = [...path, k]
+      if (k === leafKey && isScalar(v)) {
+        hits.push({ segs: next, value: String(v) })
+      } else {
+        walk(v, next)
+      }
+    }
+  }
+  walk(root, [])
+  return hits.length === 1 ? hits[0]! : null
+}
+
+function locateJsonSlot(jsonRoot: unknown, segs: readonly string[]): SlotHit | null {
+  const value = readJsonSegments(jsonRoot, segs)
+  if (value !== null) return { kind: 'json', segs, value }
+  if (segs.length === 1) {
+    const unique = findUniqueJsonLeaf(jsonRoot, segs[0]!)
+    if (unique) return { kind: 'json', segs: unique.segs, value: unique.value }
+  }
+  return null
+}
+
 function locateSlot(arm: Record<string, unknown>, rawSlot: string): SlotHit | null {
   const trimmed = rawSlot.trim()
   if (!trimmed) return null
@@ -457,9 +636,8 @@ function locateSlot(arm: Record<string, unknown>, rawSlot: string): SlotHit | nu
     }
     const jsonRoot = parseJsonBodyOf(arm)
     if (jsonRoot !== undefined) {
-      const segs = toSegs(field)
-      const value = readJsonSegments(jsonRoot, segs)
-      if (value !== null) return { kind: 'json', segs, value }
+      const hit = locateJsonSlot(jsonRoot, toSegs(field))
+      if (hit) return hit
     }
     const formVal = readFormSlot(arm, field)
     return formVal !== null ? { kind: 'form', key: field, value: formVal } : null
@@ -468,9 +646,8 @@ function locateSlot(arm: Record<string, unknown>, rawSlot: string): SlotHit | nu
   if (qVal !== null) return { kind: 'query', key: trimmed, value: qVal }
   const jsonRoot = parseJsonBodyOf(arm)
   if (jsonRoot !== undefined) {
-    const segs = toSegs(trimmed)
-    const jVal = readJsonSegments(jsonRoot, segs)
-    if (jVal !== null) return { kind: 'json', segs, value: jVal }
+    const hit = locateJsonSlot(jsonRoot, toSegs(trimmed))
+    if (hit) return hit
   }
   const fVal = readFormSlot(arm, trimmed)
   return fVal !== null ? { kind: 'form', key: trimmed, value: fVal } : null
@@ -555,10 +732,13 @@ export function expandSingleTemplateBooleanArgs(
         }
         return cloned
       }
-      const hasExplicitBaseline = args.baseline !== undefined && args.baseline !== null
+      const keepExplicitBaseline =
+        args.baseline !== undefined &&
+        args.baseline !== null &&
+        countSingleSlots(args.baseline) === 0
       return {
         ...args,
-        ...(hasExplicitBaseline ? {} : { baseline: renderArm('{{boolBase}}') }),
+        ...(keepExplicitBaseline ? {} : { baseline: renderArm('{{boolBase}}') }),
         control: renderArm('{{boolTrue}}'),
         variant: renderArm('{{boolFalse}}'),
       }
@@ -577,12 +757,8 @@ export function expandSingleTemplateBooleanArgs(
   if (CANONICAL_TOKENS.some(tok => canonicalVal.includes(tok))) return null
 
   const rawScalarBase = args.booleanBase ?? args.boolean_base ?? args.baseValue ?? args.base_value
-  const explicitScalar =
-    typeof rawScalarBase === 'string'
-      ? rawScalarBase
-      : typeof rawScalarBase === 'number' && Number.isFinite(rawScalarBase)
-        ? String(rawScalarBase)
-        : null
+  const parsedBase = extractScalarBaseValue(rawScalarBase)
+  const explicitScalar = parsedBase.kind === 'scalar' ? parsedBase.value : null
   const isPredicate =
     stripBooleanPredicateSuffix(hit.value).predicateTruth !== null ||
     parseStandaloneBooleanPredicate(hit.value) !== null
@@ -590,7 +766,7 @@ export function expandSingleTemplateBooleanArgs(
   const conflictsExplicit = explicitScalar !== null && explicitScalar !== hit.value
   const control = applySlot(form2Template, hit, '{{boolTrue}}')
   const variant = applySlot(form2Template, hit, '{{boolFalse}}')
-  if (conflictsExplicit || !validConcrete) {
+  if (conflictsExplicit || parsedBase.kind === 'array_invalid' || !validConcrete) {
     return {
       ...args,
       ...(explicitScalar === null && asRecord(args.booleanBase) ? { booleanBase: undefined } : {}),

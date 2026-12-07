@@ -29,7 +29,7 @@ import type { NonAuthzOracleFamily } from '../inline/non-authz-dispatch.ts'
 const FAMILY_HINT: Readonly<Record<NonAuthzOracleFamily, (oracle: string) => string>> =
   Object.freeze({
     query_differential: () =>
-      `${BOOLEAN_DIFF_SCRIPT_EXAMPLE}: one persona/route, only <f> differs; host mints+stamps+replays it. Pass title.`,
+      `${BOOLEAN_DIFF_SCRIPT_EXAMPLE} or 1-template {booleanBase,json:{..:'{{bool}}'}}; non-owner persona; pass title.`,
     timing_dose: (oracle: string) =>
       `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.timingDiff({ control, variant }) with ` +
       '{{delayToken}} for interleaved multi-dose trials.',

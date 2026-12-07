@@ -14,6 +14,7 @@ import type { BoundKernel, HostCanaryMintRecord, IntraTenantRolePremise } from '
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { NonAuthzLeafDepthExceededError } from '../compiler/non-authz-choreo-primitives.ts'
 import { buildNonAuthzCustodyFromFactLog } from '../compiler/non-authz-trace-verify.ts'
+import { drainZeroExchangeBooleanDiffPreflight } from '../inline/boolean-diff-style-ladder.ts'
 import { dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import {
   adjudicateTranscript, bugClassFromVulnClassHint, classifyMissingFactSlot, describeMissingFactRecovery,
@@ -92,6 +93,12 @@ export interface ScriptProofAdjudication extends TranscriptAdjudicationOutcome {
 }
 
 const SINGLE_BOUNDARY_AUTHZ_CLASSES: ReadonlySet<AdjudicatorBugClass> = new Set(['authz_tenancy', 'authz_rbac', 'authz_anon'])
+const BOOLEAN_DIFF_PREFLIGHT_REJECTORS: ReadonlySet<string> = new Set([
+  'boolean_base_mismatch',
+  'boolean_privileged_persona_forbidden',
+  'boolean_style_invalid',
+  'boolean_pair_style_unresolved',
+])
 
 /** exchangeId → host-recorded request origin (signed transcript entries carry none, so receipts built from them need this). */
 function hostExchangeOrigins(records: ScriptProofTranscriptView['transcriptRecords']): ReadonlyMap<string, string> {
@@ -203,7 +210,13 @@ export function adjudicateScriptProofTranscript(input: {
   readonly onSecondaryFkScanTruncated?: (counter: string) => void
 }): ScriptProofAdjudication | null {
   const trigger = scriptProofAdjudicationTrigger(input.proof, input.vulnClassHint)
-  if (!trigger || !input.proof.hostTranscript) return null
+  if (!trigger || !input.proof.hostTranscript) {
+    const rb = input.proof.verdict.rejectedBy
+    if (typeof rb === 'string' && BOOLEAN_DIFF_PREFLIGHT_REJECTORS.has(rb)) {
+      drainZeroExchangeBooleanDiffPreflight(input.runId)
+    }
+    return null
+  }
   const kernelOracle = trigger === 'kernel_oracle_class' ? scriptKernelOracleFor(input.vulnClassHint) : null
   if (kernelOracle) {
     const out = adjudicateScriptKernelOracle(kernelOracle, input, input.proof.hostTranscript)

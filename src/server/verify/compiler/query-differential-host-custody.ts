@@ -32,7 +32,9 @@ export function queryDifferentialCustodyHint(
 ): string {
   if (oracle === 'sqli_error') {
     return (
-      `No error-only proof (raw http_send unstamped): "sqli_boolean" ${BOOLEAN_DIFF_SCRIPT_EXAMPLE} ` +
+      'No error-only proof (Modes A/B/C unstamped; OMIT exchangeIds/scriptRunId/reproducer): ' +
+      `Mode D "sqli_boolean" 1-template { method, path, persona: '<non-owner>', booleanBase: '<valid>', ` +
+      `json: { items: [{ '<f>': '{{bool}}' }] } } or ${BOOLEAN_DIFF_SCRIPT_EXAMPLE} ` +
       '| blind_time_sqli ctx.prove.timingDiff | ctx.prove.injection'
     )
   }
@@ -44,12 +46,15 @@ export function queryDifferentialCustodyHint(
   }
   if (failureCode === 'host_boolean_pair_custody_missing') {
     return (
-      `Raw http_send citations carry no hostBooleanPair stamp; switch to verify_finding({ oracle: "${oracle}", script }) ` +
-      `with ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}.`
+      'Modes A/B/C (exchangeIds/scriptRunId/reproducer) carry no hostBooleanPair stamp; ' +
+      `switch to Mode D ONLY verify_finding({ oracle: "${oracle}", script }) (OMIT exchangeIds/scriptRunId/reproducer). ` +
+      `Nested JSON 1-template: await ctx.prove.booleanDiff({ method: 'POST', path: '/<route>', ` +
+      `persona: '<non-owner>', booleanBase: '<valid>', json: { items: [{ '<f>': '{{bool}}' }] } }); ` +
+      `or 3-arm: ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}.`
     )
   }
   return (
-    `Run verify_finding({ oracle: "${oracle}", script }) with ${BOOLEAN_DIFF_SCRIPT_EXAMPLE} ` +
+    `Run verify_finding({ oracle: "${oracle}", script }) (OMIT exchangeIds/scriptRunId/reproducer) with ${BOOLEAN_DIFF_SCRIPT_EXAMPLE} ` +
     'so the host mints and stamps a complete baseline plus >=2 paired true/false rounds.'
   )
 }
