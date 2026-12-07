@@ -169,6 +169,15 @@ test('created id: a parent-collection foreign key never binds', () => {
   assert.equal(bind('/api/groups', { ownerId: 4 }, '/api/users/4'), null)
 })
 
+test('created id: binds only directly after the created collection segment (R3-05 review)', () => {
+  assert.equal(bind('/api/orgs/2/groups', { groupId: 2 }, '/api/orgs/2/groups/99'), null)
+  assert.equal(bind('/api/orgs/2/groups', { id: 2 }, '/api/orgs/2/groups/99'), null)
+  assert.equal(bind('/api/orgs/2/groups', { groupId: 2 }, '/api/orgs/2/groups/2'), '2')
+  assert.equal(bind('/api/groups', { id: 5 }, '/api/projects/5'), null)
+  assert.equal(bind('/api/groups/8/rename', { id: 8 }, '/api/groups/8'), null)
+  assert.equal(bind('/api/policies', { policyId: 7 }, '/api/policy/7/rules'), '7')
+})
+
 test('created id: bearer-style key fields and ambiguous candidates stay unbound', () => {
   assert.equal(
     bind('/api/shares', { key: 'k9Xq2LmZ7', deleteKey: 'd1Rt5', id: 1 }, '/api/shares/k9Xq2LmZ7'),
@@ -294,6 +303,7 @@ test('R3-05 W10 bypass pins: bearer-key and foreign-parent-id setups reject on t
   for (const [id, boundPath] of [
     ['r3-05-tenancy-created-id-bearer-key-fp', '/api/items/1'],
     ['r3-05-tenancy-created-id-foreign-parent-id-fp', '/api/orgs/2/items/8'],
+    ['r3-05-tenancy-created-id-numeric-coincidence-opus-bypass-fp', '/api/orgs/2/groups/2'],
   ] as const) {
     const v = evaluateTenancyCanary(corpusInput(id))
     assert.equal(v.confirmed, false, id)

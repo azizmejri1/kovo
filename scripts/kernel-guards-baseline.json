@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 89,
-    "totalBytes": 2694952,
+    "totalBytes": 2694798,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -309,7 +309,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-created-id.ts": {
-      "bytes": 3933,
+      "bytes": 3779,
       "longLines": 0,
       "maxLineLength": 132,
       "is2xxCopies": 0,

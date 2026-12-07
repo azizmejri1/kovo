@@ -21,3 +21,15 @@
 different child. Both reject with `victim_object_binding_missing`, and their created-id twins confirm, so only the
 binding decides. `tests/tenancy-canary-created-id-loopback.test.ts` runs the 127.0.0.1:0 vulnerable twin and four clean
 twins (tenant-checked, anon-readable, bearer-key share, other object) through `settleKernelVerdict`.
+
+## Independent R3-05 review (claude-opus-5-5, fresh session)
+
+P1 fail-open, now fixed. The check "exact path segment of the probe" was position-blind, so a created id that
+numerically coincided with ANY probe segment would bind. Example: `POST /api/orgs/2/groups` -> `{groupId: 2}`, with the
+probe `GET /api/orgs/2/groups/99`, bound `2` through the parent org segment. The oracle then confirmed a read of a
+group the victim never created. The same hole let a cross-collection probe confirm: `POST /api/groups` -> `{id: 5}`
+with the probe `GET /api/projects/5`. The fix keeps the author's ambiguity rule: every candidate found anywhere in the
+probe still counts, and two distinct ones reject. It then requires the single surviving candidate to appear directly
+after a probe segment whose singular stem equals the created collection segment. Action sub-paths
+(`POST /groups/8/rename` -> `{id: 8}`) no longer bind either. Rejecting pin:
+`r3-05-tenancy-created-id-numeric-coincidence-opus-bypass-fp`. Its positional twin (`/api/orgs/2/groups/2`) confirms.

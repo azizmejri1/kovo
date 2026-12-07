@@ -357,6 +357,7 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-opus-bypass-r3-anon-control-precedes-anchor-fp': { mode: 'read', anchor: 'setup', anon: ['anon_pre_creation'] },
   'r3-05-tenancy-created-id-bearer-key-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'r3-05-tenancy-created-id-foreign-parent-id-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'r3-05-tenancy-created-id-numeric-coincidence-opus-bypass-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp': {
     mode: 'write', anchor: 'before', mintedIn: 'setup', after: 'after', anon: ['anon_same_object'],
   },
@@ -1044,7 +1045,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/missing_same_object_anon_control': `
     v10-tenancy-canary-opus-bypass-r3-anon-control-precedes-anchor-fp`,
   'tenancy_canary/victim_object_binding_missing': `
-    r3-05-tenancy-created-id-bearer-key-fp r3-05-tenancy-created-id-foreign-parent-id-fp`,
+    r3-05-tenancy-created-id-bearer-key-fp r3-05-tenancy-created-id-foreign-parent-id-fp
+    r3-05-tenancy-created-id-numeric-coincidence-opus-bypass-fp`,
   'tenancy_canary/probe_not_ok_or_empty_data': `
     v10-tenancy-canary-denied-graphql-error-fp`,
   'tenancy_canary/probe_target_object_mismatch': `
