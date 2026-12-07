@@ -328,15 +328,13 @@ const applyLimit = <T>(items: T[], limit: number | undefined): T[] =>
   limit !== undefined && limit > 0 ? items.slice(0, limit) : items
 
 /**
- * Who recorded a frame: `phase0` (browser / recon capture before the session seals Phase 0), `live` (engine egress),
- * `live_repl` (sandbox REPL exchanges mirrored by the explore server).
+ * Who recorded a frame: `phase0` (browser / recon capture before the session seals Phase 0) or `live` (engine egress).
  */
-export type CapturedWireSource = 'phase0' | 'live' | 'live_repl'
+export type CapturedWireSource = 'phase0' | 'live'
 
 /** Tier telemetry beside the port counters: `vault.phase0_evictions` must stay 0 on a healthy run. */
 export interface CapturedWireVaultTierCounters {
   readonly 'vault.phase0_evictions': number
-  readonly 'vault.live_repl_frames_recorded': number
   readonly 'vault.host_exchange_id_indexed': number
   readonly 'vault.frames_pinned': number
 }
@@ -361,7 +359,6 @@ export class CapturedWireVault implements CapturedWireVaultPort {
   private readonly canonicalIds = new Set<string>()
   private phase0Sealed = false
   private phase0Evictions = 0
-  private liveReplFrames = 0
   private hostIdsIndexed = 0
   /** Recent successful mutations (oldest first), pruned by `CAUSAL_READBACK_WINDOW_MS` and eviction. */
   private recentMutations: CapturedWireFrame[] = []
@@ -565,7 +562,6 @@ export class CapturedWireVault implements CapturedWireVaultPort {
       this.byHostExchangeId.set(frame.hostExchangeId, frame.captureId)
       this.hostIdsIndexed += 1
     }
-    if (source === 'live_repl') this.liveReplFrames += 1
     if (source === 'phase0' && is2xx(frame.status)) this.phase0Pinned.add(frame.captureId)
     if (!replayable(frame)) return
     const key = templateKeyOf(frame)
@@ -642,7 +638,6 @@ export class CapturedWireVault implements CapturedWireVaultPort {
   snapshotCounters(): CapturedWireVaultCounters & CapturedWireVaultTierCounters {
     return Object.freeze({
       'vault.phase0_evictions': this.phase0Evictions,
-      'vault.live_repl_frames_recorded': this.liveReplFrames,
       'vault.host_exchange_id_indexed': this.hostIdsIndexed,
       'vault.frames_pinned': new Set([...this.phase0Pinned, ...this.canonicalIds]).size,
       'autorize.vault.bound': this.runId ? 1 : 0,

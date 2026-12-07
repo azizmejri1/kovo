@@ -44,8 +44,8 @@ import {
 } from './persona-object-ledger.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import {
-  acceptFor, frameEntityKind, isCanaryLeaf, parseJsonOrFlightBody, rankCanaryLeaves, rankMintedResponseIds, readbackRequest,
-  rootEntityFirst,
+  acceptFor, frameEntityKind, isCanaryLeaf, parseBodyTruncationCount, parseJsonOrFlightBody, rankCanaryLeaves,
+  rankMintedResponseIds, readbackRequest, rootEntityFirst,
 } from './entity-factory-polyglot.ts'
 import {
   escPtr, ID_PLACEHOLDER, jsonLeaves, kindOf, lower, ok2xx, PARAM_SEG_RE, pathOnly, pathSegs, RecipeBook, recipeFromExemplar,
@@ -91,6 +91,7 @@ export interface EntityFactoryCounters {
   readonly 'fixture.mints_failed': number
   readonly 'fixture.recipes_truncated': number
   readonly 'fixture.recipe_fallbacks': number
+  readonly 'fixture.parse_body_truncated': number
 }
 
 /** A list / readback operation as forwarded to the transport (body + headers verbatim; Invariant I3 checked on reply). */
@@ -164,6 +165,7 @@ export class RunEntityFactory {
   private mintsOk = 0
   private mintsFailed = 0
   private recipeFallbacks = 0
+  private readonly parseTruncationBase = parseBodyTruncationCount()
 
   constructor(deps: RunEntityFactoryDeps, registry: RunCanaryRegistry) {
     this.deps = deps
@@ -213,18 +215,16 @@ export class RunEntityFactory {
   }
 
   /**
-   * Learn create recipes from host-recorded exchanges (`HostFactLog` facts: REPL / witness traffic the vault never saw),
-   * optionally restricted to `personaHints` actors. Facts are projected through a scratch Plane-1 vault (same scrub,
+   * Learn create recipes from host-recorded exchanges (`HostFactLog` facts: REPL / witness traffic the vault never saw).
+   * Facts are projected through a scratch Plane-1 vault (same scrub,
    * protocol decode and entity-id extraction) and learned exactly like vault frames.
    */
-  learnFromExchanges(exchanges: readonly ObservedFactExchange[], personaHints?: readonly string[]): number {
-    const allow = personaHints && personaHints.length > 0 ? new Set(personaHints.map(lower)) : null
+  learnFromExchanges(exchanges: readonly ObservedFactExchange[]): number {
     const scratch = new CapturedWireVault()
     scratch.sealPhase0()
     try {
       for (const ex of exchanges) {
         if (ex.status === null || !this.allowed.has(lower(ex.origin))) continue
-        if (allow && !allow.has(lower(ex.actor ?? ''))) continue
         scratch.record({
           origin: ex.origin, method: ex.method, path: ex.pathAndQuery, responseStatus: ex.status, hostExchangeId: ex.exchangeId,
           personaLabel: ex.actor?.trim() || 'anon', ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}),
@@ -243,6 +243,7 @@ export class RunEntityFactory {
     return Object.freeze({
       'fixture.recipes_learned': this.recipesLearned, 'fixture.mints_ok': this.mintsOk, 'fixture.mints_failed': this.mintsFailed,
       'fixture.recipes_truncated': this.learned.truncated, 'fixture.recipe_fallbacks': this.recipeFallbacks,
+      'fixture.parse_body_truncated': parseBodyTruncationCount() - this.parseTruncationBase,
     })
   }
 

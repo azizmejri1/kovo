@@ -18,7 +18,12 @@ import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import type { WorldSetupRequest, WorldSetupResponse } from '../src/server/engine/engine-types.ts'
+import { ENTITY_FACTORY_PARSE_BUDGETS } from '../src/server/core/budgets/run-safety-budgets-entity-factory.ts'
 import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
+import {
+  parseBodyTruncationCount,
+  parseJsonOrFlightBody,
+} from '../src/server/engine/entity-factory-polyglot.ts'
 import {
   entityKindFromActionExport,
   entityKindsFromOpId,
@@ -333,12 +338,11 @@ test('Phase-0 frames stay pinned under probe churn; getById resolves host exchan
         personaLabel: OWNER_A,
         hostExchangeId: `ex_live_${i}`,
       },
-      { source: 'live_repl' },
+      { source: 'live' },
     )
   const c = vault.snapshotCounters()
   assert.ok(c['autorize.vault.frames_evicted'] > 0, 'Tier-1 churn evicted')
   assert.equal(c['vault.phase0_evictions'], 0)
-  assert.equal(c['vault.live_repl_frames_recorded'], 400)
   assert.equal(vault.getById('ex_phase0_1')?.captureId, phase0.captureId)
   assert.equal(vault.getById(phase0.captureId)?.captureId, phase0.captureId)
   assert.equal(vault.getById('ex_live_399')?.hostExchangeId, 'ex_live_399')
@@ -465,4 +469,12 @@ test('static recipes cover observed tRPC + GraphQL mounts and parameterized REST
     1,
     'no guessed multiplexed mounts',
   )
+})
+
+test('oversized factory body decode is counted in fixture.parse_body_truncated, never silent', () => {
+  const max = ENTITY_FACTORY_PARSE_BUDGETS.maxParseBodyBytes
+  const before = parseBodyTruncationCount()
+  assert.equal(parseJsonOrFlightBody(`{"a":"${'x'.repeat(max)}"}`), undefined)
+  assert.deepEqual(parseJsonOrFlightBody('{"a":1}'), { a: 1 })
+  assert.equal(parseBodyTruncationCount() - before, 1)
 })

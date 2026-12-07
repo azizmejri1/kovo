@@ -12,6 +12,7 @@
  *   - Entity-id literals: values the vault already classified as entity ids (FKs, duplicate sources) are never canary
  *     slots, so a `duplicate*` create cannot overwrite its source id with a canary.
  */
+import { ENTITY_FACTORY_PARSE_BUDGETS } from '../core/budgets/run-safety-budgets-entity-factory.ts'
 import { extractNextActionFlightData } from '../core/http/next-flight.ts'
 import type { CapturedWireFrame } from '../core/ports/run-graph.ts'
 import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../protocol/slot-codec.ts'
@@ -50,8 +51,10 @@ const QUERY_CANARY_TARGETS: ReadonlySet<string> = new Set([
 // @syntactic-regex: wire-grammar — React Flight row prefix (`<hex id>:`) on every non-empty line of an RSC payload.
 const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
 const FLIGHT_MEDIA = Object.freeze({ 'content-type': FLIGHT_ACCEPT })
-// kovo-cap: physical:FACTORY_PARSE_BYTES — response bodies decoded for echo / id binding (OOM guard).
-const MAX_PARSE_BYTES = 256 * 1024
+const MAX_PARSE_BYTES = ENTITY_FACTORY_PARSE_BUDGETS.maxParseBodyBytes
+let parseBodyTruncations = 0
+/** Process-monotonic count of bodies over `ENTITY_FACTORY_PARSE_BUDGETS.maxParseBodyBytes` (factory reports deltas). */
+export const parseBodyTruncationCount = (): number => parseBodyTruncations
 const FORM_PLACEHOLDER = 'kovo'
 const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
 const codec = new BidirectionalSlotCodec()
@@ -146,7 +149,11 @@ export function parseJsonOrFlightBody(
   text: string | null | undefined,
   headers?: Readonly<Record<string, string>> | null,
 ): unknown {
-  if (!text || text.length > MAX_PARSE_BYTES) return undefined
+  if (!text) return undefined
+  if (text.length > MAX_PARSE_BYTES) {
+    parseBodyTruncations += 1
+    return undefined
+  }
   const ct = headers ? (headerOf(headers, 'content-type') ?? '') : ''
   if (ct.toLowerCase().startsWith(FLIGHT_ACCEPT)) return extractNextActionFlightData(headers, text)
   try {

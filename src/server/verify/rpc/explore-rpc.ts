@@ -54,9 +54,7 @@ import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { redact } from '../../redact.ts'
 import {
-  liveCaptureInputOf,
   observedScanTelemetry,
-  type ExploreLiveCaptureSink,
   type ObservedRequest,
   type ObservedScan,
 } from './explore-rpc-observed.ts'
@@ -182,8 +180,6 @@ export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   /** Run `RunEntityFactory` behind `ctx.setupVictim` (absent => `entity_factory_unavailable`, never a silent no-op). */
   readonly entityFactory?: ExploreEntityFactoryPort | null
   readonly onSeamEvent?: (event: ExploreSeamEvent) => void
-  /** Run Plane-1 sink for 2xx REPL exchanges (vault + ledger); absent => fact-log mirroring only. */
-  readonly onLiveCapture?: ExploreLiveCaptureSink
 }
 
 /** One broker exchange as returned to the exploring script / model (worker-scrubbed). */
@@ -719,7 +715,6 @@ export class ExploreRpcServer extends VerifyRpcServer {
       this.recordedIds.add(rec.exchangeId)
       this.exchangeLog.push(this.summarize(rec))
       this.mirrorToFactLog(rec)
-      this.mirrorLiveCapture(rec)
       count += 1
     }
     if (count > 0)
@@ -743,18 +738,6 @@ export class ExploreRpcServer extends VerifyRpcServer {
       bodyPreview: redact(this.workerBodyDigest(raw).scrubbedBody.slice(0, BODY_PREVIEW_CHARS)),
       ...(rec.error ? { error: this.scrub(rec.error).slice(0, 300) } : {}),
     })
-  }
-
-  /** Every 2xx REPL exchange enters the run's Plane-1 vault + ledger through the injected `onLiveCapture` sink. */
-  private mirrorLiveCapture(rec: VerifyTranscriptRecord): void {
-    const sink = this.explore.onLiveCapture
-    const response =
-      this.rawBodies.get(rec.exchangeId) ?? this.transcript.body(rec.exchangeId) ?? null
-    const request = this.exchangeProvenance.get(rec.exchangeId)?.rawRequestBody
-    const input = sink
-      ? liveCaptureInputOf(rec, { request, response }, t => this.scrubKernel(t))
-      : null
-    if (input) sink!(input)
   }
 
   private mirrorToFactLog(rec: VerifyTranscriptRecord): void {

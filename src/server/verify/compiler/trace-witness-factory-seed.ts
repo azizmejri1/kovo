@@ -54,10 +54,7 @@ type FactoryMintOutcome =
 /** Structural port of `RunEntityFactory` (verify names no engine type). */
 export interface WitnessEntityFactoryPort {
   /** Learn create recipes from host-recorded facts (REPL / witness traffic the run vault never captured). */
-  learnFromExchanges?(
-    exchanges: readonly Readonly<HostExchangeFact>[],
-    personaHints?: readonly string[],
-  ): number
+  learnFromExchanges?(exchanges: readonly Readonly<HostExchangeFact>[]): number
   mintAndBind(
     persona: string,
     kind: string,
