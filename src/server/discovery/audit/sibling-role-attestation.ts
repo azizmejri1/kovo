@@ -13,10 +13,11 @@
  *
  * Scope: same file, or (C21) the same router / action directory (one-procedure-per-file tRPC routers, Next.js
  * action folders) when the sibling enforces an explicit admin-or-higher guard and the handler is a mutation.
- * GraphQL resolvers key every operation on its own field, so a weakly guarded resolver mutation instead attests against
- * >= 2 admin-or-higher guarded mutations on the same resource stem in the same resolver file (`gqlResolverSiblings`).
- * That group is the resolver's own resource-level policy, so it binds as a kernel `scope: 'target'` white-box guard at
- * the probed mutation's resolver handler (a GraphQL mount carries no path subject a sibling lattice premise could bind).
+ * Multiplexed transports key every operation on its own id (GraphQL field, tRPC procedure, Next.js Server Action), so a
+ * weakly guarded mutation instead attests against >= 2 admin-or-higher guarded mutations of the same resolver (resource
+ * stem or single resolver class), tRPC router, or `'use server'` action module (`multiplexedSiblings`). That group is the
+ * resource-level policy, so it binds as a kernel `scope: 'target'` white-box guard at the probed mutation's handler (a
+ * multiplexed mount carries no path subject a sibling lattice premise could bind).
  */
 import { basename, dirname } from 'node:path'
 import type { RepoSourceIndex } from './data-access-obligations.ts'
@@ -25,6 +26,7 @@ import {
   privRoles,
   rankRoles,
   ROLE_RANK,
+  SELF_SERVICE_RE,
   type ExtractedRolePremise,
   type GuardLevelLead,
   type PolicyModel,
@@ -72,7 +74,7 @@ export type SiblingRoleAttestation =
       readonly requiredRole: string
       /**
        * True only when the kernel accepts the premise as-is: the handler's OWN role-defining mutation, or the target guard
-       * of a GraphQL resolver sibling group (`gqlTargetGuard`).
+       * of a multiplexed sibling group (`multiplexedTargetGuard`).
        */
       readonly kernelBindable: boolean
       readonly premise: AttestedRolePremise
@@ -134,8 +136,10 @@ export interface VerifiedRolePremise {
   readonly file: string
   readonly line: number
   readonly evidenceSummary: string
-  /** Kernel-bindable host guard premise (GraphQL resolver sibling group only; keyed on the canonical operation). */
+  /** Kernel-bindable host guard premise (multiplexed sibling group only; keyed on the canonical operation). */
   readonly kernelPremise?: AttestedRolePremise
+  /** Structured live-trace counter of the binding path (`policy.multiplexed_sibling_premises_bound`). */
+  readonly telemetryCounter?: typeof MULTIPLEXED_SIBLING_COUNTER
 }
 /**
  * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). A GraphQL
@@ -184,76 +188,194 @@ function attestedSibling(
 }
 
 const GQL_MUTATION_RE = /#gql:mutation:([\w$]+)$/
-const GQL_GROUP_MIN = 2
+/** tRPC procedure mutation key (`POST /api/trpc/<router>.<proc>`): group 1 router path, group 2 procedure. */
+const TRPC_PROC_RE = /^POST \/api\/trpc\/([\w$-]+(?:\.[\w$-]+)*)\.([\w$-]+)$/
+/** Admin-or-higher guarded sibling mutations a multiplexed group needs before it attests the weak target. */
+const MULTIPLEXED_GROUP_MIN = 2
+/** `policy.multiplexed_sibling_premises_bound`: structured counter tag carried by every multiplexed group premise. */
+export const MULTIPLEXED_SIBLING_COUNTER = 'policy.multiplexed_sibling_premises_bound'
 /** Resource stem of a resolver file (`workspace-member.resolver.ts` -> `workspacemember`). */
 const fileStem = (file: string): string =>
   (basename(file).split('.')[0] ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
 /**
- * Model view the premise lookup reads: weak-guard leads are optional (absent => the GraphQL resolver sibling fallback
+ * Model view the premise lookup reads: weak-guard leads are optional (absent => the multiplexed sibling fallback
  * fails closed); rule / lead route hints join the premise hints as the extracted route table for slot matching.
  */
 type PremiseModel = Pick<PolicyModel, 'rolePremises'> &
   Partial<Pick<PolicyModel, 'guardLevelLeads' | 'rules' | 'missingGuardLeads'>>
-interface GqlResolverSiblings {
+/** Multiplexed transports: one endpoint, operations keyed by an id (GraphQL field, tRPC procedure, Server Action id). */
+type MultiplexKind = 'gql' | 'trpc' | 'next-action'
+interface MultiplexedSiblings {
+  readonly kind: MultiplexKind
   readonly lead: GuardLevelLead
+  /** Target operation id (GraphQL field, tRPC procedure, Server Action export). */
   readonly opId: string
-  readonly stem: string
+  /** Group label: resolver stem / class resource, tRPC router path, or action module resource. */
+  readonly group: string
   /** Least privileged role every counted sibling requires (admin-or-higher). */
   readonly floor: string
   readonly siblings: readonly { readonly premise: ExtractedRolePremise; readonly opId: string }[]
 }
+const GROUP_NOUN: Readonly<Record<MultiplexKind, string>> = {
+  gql: 'resolver mutation',
+  trpc: 'router procedure',
+  'next-action': 'action module mutation',
+}
+const sameDirOf = (a: string, b: string): boolean => dirname(a) !== '.' && dirname(a) === dirname(b)
 
-/**
- * GraphQL resolver sibling group for the mutation `key`: the probed mutation is a weakly guarded (no / authn-only guard)
- * resolver mutation with NO verified premise of its own, and its resolver file carries >= 2 DISTINCT other mutations with
- * a verified admin-or-higher guard premise. The probed and counted mutations must all name the file's resource stem, so
- * a stray admin mutation in an unrelated resolver never flags user-self-service mutations. Never on a query / read.
- */
-function gqlResolverSiblings(model: PremiseModel, key: string): GqlResolverSiblings | undefined {
-  const opId = GQL_MUTATION_RE.exec(key)?.[1]
-  if (!opId || READ_KEY_RE.test(key) || !model.guardLevelLeads) return undefined
-  // The probed operation's own white-box guard / schema annotation (any role, incl. member) always wins (fail-closed).
-  const own = (p: ExtractedRolePremise): boolean =>
-    p.kind !== 'sibling_handler_premise' && sameOperation(p.operationHint, key)
-  if (model.rolePremises.some(own)) return undefined
-  const weak = model.guardLevelLeads.filter(
+/** The weakly guarded (no / authn-only role guard), non-read lead the multiplexed `key` names. */
+function weakLeadFor(
+  model: PremiseModel,
+  key: string,
+  kind: MultiplexKind,
+  opId: string,
+): GuardLevelLead | undefined {
+  const weak = (model.guardLevelLeads ?? []).filter(
     l =>
       l.sensitivity !== 'privileged_read' &&
       (l.guardStrengthTier === 'none' || l.guardStrengthTier === 'authn_only'),
   )
+  const byHint = weak.find(l => l.routeHint !== undefined && sameOperation(l.routeHint, key))
+  if (byHint || kind !== 'gql') return byHint
   // NestJS resolver leads may carry no route hint: bind those by their exact resolver symbol, only when unambiguous.
   const bySymbol = weak.filter(
     l => l.routeHint === undefined && l.enclosingSymbol.toLowerCase() === opId.toLowerCase(),
   )
-  const lead =
-    weak.find(l => l.routeHint !== undefined && sameOperation(l.routeHint, key)) ??
-    (bySymbol.length === 1 ? bySymbol[0] : undefined)
-  const stem = lead ? fileStem(lead.file) : ''
-  if (!lead || stem.length < 3 || !opId.toLowerCase().includes(stem)) return undefined
-  const byOp = new Map<string, ExtractedRolePremise>()
-  for (const p of model.rolePremises) {
-    const sib = GQL_MUTATION_RE.exec(p.operationHint)?.[1]
-    if (!sib || p.kind === 'sibling_handler_premise' || p.file !== lead.file || sib === opId)
-      continue
-    if (!sib.toLowerCase().includes(stem) || rankOf(floorOf(p.requiredRoles)) > rankOf('admin'))
-      continue
-    const prev = byOp.get(sib)
-    if (!prev || rankOf(floorOf(p.requiredRoles)) > rankOf(floorOf(prev.requiredRoles)))
-      byOp.set(sib, p)
-  }
-  if (byOp.size < GQL_GROUP_MIN) return undefined
-  const siblings = [...byOp].map(([sib, premise]) => ({ premise, opId: sib }))
-  const floor = rankRoles(siblings.map(s => floorOf(s.premise.requiredRoles)!)).at(-1)!
-  return { lead, opId, stem, floor, siblings }
+  return bySymbol.length === 1 ? bySymbol[0] : undefined
 }
 
 /**
- * Kernel `scope: 'target'` white-box guard of a resolver sibling group, bound at the probed mutation's own resolver handler
+ * Is `p` an admin-or-higher guarded sibling MUTATION of the target's multiplexed group? GraphQL: same resolver file and
+ * either the resolver's resource stem on both ops or a single-class resolver file. tRPC: same router path in the same
+ * router file / dir. Server Actions: same `'use server'` module (or its resource dir), a non-read rule-backed handler.
+ */
+function groupSiblingOpId(
+  model: PremiseModel,
+  g: {
+    readonly kind: MultiplexKind
+    readonly lead: GuardLevelLead
+    readonly opId: string
+    readonly router?: string
+  },
+  p: ExtractedRolePremise,
+): string | undefined {
+  if (p.kind === 'sibling_handler_premise' || rankOf(floorOf(p.requiredRoles)) > rankOf('admin'))
+    return undefined
+  if (READ_KEY_RE.test(p.operationHint)) return undefined
+  if (g.kind === 'gql') {
+    const sib = GQL_MUTATION_RE.exec(p.operationHint)?.[1]
+    if (!sib || p.file !== g.lead.file || sib === g.opId) return undefined
+    // A resolver file stem that names its resource couples target AND sibling to it. Only a stem sharing no word with any
+    // op in the file (`core.resolver.ts`) relaxes to the single resolver class the file declares.
+    const stem = fileStem(g.lead.file),
+      on = (op: string): boolean => stem.length >= 3 && op.toLowerCase().includes(stem)
+    if (on(g.opId)) return on(sib) ? sib : undefined
+    const words = (basename(g.lead.file).split('.')[0] ?? '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(w => w.length >= 3)
+    const onWord = (op: string): boolean => words.some(w => op.toLowerCase().includes(w))
+    return !stemNamesFileOps(model, g.lead.file, onWord) && singleClassFile(model, g.lead.file)
+      ? sib
+      : undefined
+  }
+  if (g.kind === 'trpc') {
+    const m = TRPC_PROC_RE.exec(canonicalRoleOperationKey(p.operationHint))
+    const near = p.file === g.lead.file || sameDirOf(p.file, g.lead.file)
+    return m && m[1] === g.router && m[2] !== g.opId && near ? m[2] : undefined
+  }
+  if (p.file !== g.lead.file && !sameDirOf(p.file, g.lead.file)) return undefined
+  const rule = (model.rules ?? []).find(r => r.file === p.file && r.line === p.line)
+  return rule && rule.action !== 'read' && rule.enclosingSymbol !== g.lead.enclosingSymbol
+    ? rule.enclosingSymbol
+    : undefined
+}
+/** Does any operation extracted from `file` carry a word of the resolver file's stem (`on`)? */
+function stemNamesFileOps(model: PremiseModel, file: string, on: (op: string) => boolean): boolean {
+  const hints = [
+    ...model.rolePremises.filter(p => p.file === file).map(p => p.operationHint),
+    ...(model.guardLevelLeads ?? [])
+      .filter(l => l.file === file)
+      .flatMap(l => [l.enclosingSymbol, l.routeHint ?? '']),
+  ]
+  return hints.some(h => on(/#gql:\w+:([\w$]+)$/.exec(h)?.[1] ?? h))
+}
+/** One resolver class per file: every weak lead / white-box guard premise in `file` names the same class resource. */
+function singleClassFile(model: PremiseModel, file: string): boolean {
+  const resources = new Set([
+    ...(model.guardLevelLeads ?? []).filter(l => l.file === file).map(l => l.resource),
+    ...model.rolePremises
+      .filter(p => p.file === file && p.kind === 'whitebox_guard_premise')
+      .map(p => p.resource),
+  ])
+  return resources.size === 1
+}
+
+/**
+ * Multiplexed resource-group siblings for the mutation `key` (GraphQL resolver, tRPC router, Server Action module). 0-FP:
+ * binds ONLY when (a) >= 2 DISTINCT admin-or-higher guarded sibling mutations sit in the same group; (b) the target is
+ * not a self-service subject (`SELF_SERVICE_RE`: own profile / password / invite acceptance ..); (c) the target has no
+ * own verified premise (any role, incl. member) and no role / ownership guard tier (only `none` / `authn_only`); and
+ * (d) the floor is the LEAST privileged role among the counted siblings. Never on a query / read.
+ */
+function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSiblings | undefined {
+  if (READ_KEY_RE.test(key) || !model.guardLevelLeads) return undefined
+  const gql = GQL_MUTATION_RE.exec(key)?.[1],
+    trpc = TRPC_PROC_RE.exec(key),
+    action = nextActionId(key)
+  const kind: MultiplexKind | undefined = gql
+    ? 'gql'
+    : trpc
+      ? 'trpc'
+      : action
+        ? 'next-action'
+        : undefined
+  if (!kind) return undefined
+  // The probed operation's own white-box guard / schema annotation (any role, incl. member) always wins (fail-closed).
+  if (
+    model.rolePremises.some(
+      p => p.kind !== 'sibling_handler_premise' && sameOperation(p.operationHint, key),
+    )
+  )
+    return undefined
+  const lead = weakLeadFor(model, key, kind, gql ?? trpc?.[2] ?? action!)
+  if (!lead || SELF_SERVICE_RE.test(lead.enclosingSymbol)) return undefined
+  const opId = gql ?? trpc?.[2] ?? lead.enclosingSymbol
+  const g = { kind, lead, opId, ...(trpc ? { router: trpc[1]! } : {}) }
+  const byOp = new Map<string, ExtractedRolePremise>()
+  for (const p of model.rolePremises) {
+    const sib = groupSiblingOpId(model, g, p)
+    const prev = sib === undefined ? undefined : byOp.get(sib)
+    if (
+      sib !== undefined &&
+      (!prev || rankOf(floorOf(p.requiredRoles)) > rankOf(floorOf(prev.requiredRoles)))
+    )
+      byOp.set(sib, p)
+  }
+  if (byOp.size < MULTIPLEXED_GROUP_MIN) return undefined
+  const siblings = [...byOp].map(([sib, premise]) => ({ premise, opId: sib }))
+  const floor = rankRoles(siblings.map(s => floorOf(s.premise.requiredRoles)!)).at(-1)!
+  const stem = fileStem(lead.file)
+  const group =
+    kind === 'trpc'
+      ? g.router!
+      : kind === 'gql' && stem.length >= 3 && opId.toLowerCase().includes(stem)
+        ? stem
+        : lead.resource
+  return { kind, lead, opId, group, floor, siblings }
+}
+
+/**
+ * Kernel `scope: 'target'` white-box guard of a multiplexed sibling group, bound at the probed mutation's own handler
  * (`lead`) and naming the floor role every counted sibling mutation enforces. No positive handler line => fail closed.
  */
-function gqlTargetGuard(g: GqlResolverSiblings, key: string): AttestedRolePremise | undefined {
+function multiplexedTargetGuard(
+  g: MultiplexedSiblings,
+  key: string,
+): AttestedRolePremise | undefined {
   if (!Number.isInteger(g.lead.line) || g.lead.line <= 0) return undefined
   const names = g.siblings.map(s => s.opId).join(', ')
+  const label = g.kind === 'gql' ? `resolver ${g.group}` : `${GROUP_NOUN[g.kind]} group ${g.group}`
   return {
     kind: 'whitebox_guard',
     hostVerified: true,
@@ -263,26 +385,30 @@ function gqlTargetGuard(g: GqlResolverSiblings, key: string): AttestedRolePremis
     file: g.lead.file,
     line: g.lead.line,
     symbol: g.opId,
-    guardPattern: `resolver ${g.stem} sibling mutations (${names}) require ${g.floor}; ${g.opId} omits it`,
+    guardPattern: `${label} sibling mutations (${names}) require ${g.floor}; ${g.opId} omits it`,
   }
 }
 
-function gqlSiblingPremise(model: PremiseModel, key: string): VerifiedRolePremise | undefined {
-  const g = gqlResolverSiblings(model, key)
-  const kernelPremise = g && gqlTargetGuard(g, key)
+function multiplexedSiblingPremise(
+  model: PremiseModel,
+  key: string,
+): VerifiedRolePremise | undefined {
+  const g = multiplexedSiblings(model, key)
+  const kernelPremise = g && multiplexedTargetGuard(g, key)
   if (!g || !kernelPremise) return undefined
   const names = g.siblings.map(s => s.opId)
   return {
     operationKey: key,
     requiredRole: g.floor,
     kind: 'sibling_handler_premise',
-    resource: g.stem,
+    resource: g.group,
     file: g.lead.file,
     line: g.lead.line,
     evidenceSummary:
-      `${g.siblings.length} sibling resolver mutation(s) on ${g.stem} (${names.join(', ')}) enforce ${g.floor}; ` +
+      `${g.siblings.length} sibling ${GROUP_NOUN[g.kind]}(s) on ${g.group} (${names.join(', ')}) enforce ${g.floor}; ` +
       `${g.opId} enforces no role guard`,
     kernelPremise,
+    telemetryCounter: MULTIPLEXED_SIBLING_COUNTER,
   }
 }
 
@@ -314,7 +440,7 @@ function resolvePremise(
       (p.kind !== 'sibling_handler_premise' || (withSiblings && attestedSibling(model, p, key))),
   )
   const floors = hits.map(p => floorOf(p.requiredRoles))
-  if (floors.length === 0) return withSiblings ? gqlSiblingPremise(model, key) : undefined
+  if (floors.length === 0) return withSiblings ? multiplexedSiblingPremise(model, key) : undefined
   if (floors.some(r => r === undefined)) return undefined
   const requiredRole = rankRoles(floors as string[]).at(-1)!
   const p = hits[floors.indexOf(requiredRole)]!
@@ -335,7 +461,7 @@ function resolvePremise(
  * `OperationKey` the extractor emits. A sibling-handler premise (an UNGUARDED handler) counts only when attested by a
  * verified sibling guard (`attestedSibling`); a key bound by several premises resolves to the least privileged role any
  * of them requires; no privileged premise => `undefined`. An unpremised weakly guarded GraphQL resolver mutation resolves
- * its same-file resolver sibling group (`gqlResolverSiblings`) when the model carries its weak-guard leads.
+ * its resolver / router / action-module sibling group (`multiplexedSiblings`) when the model carries its weak-guard leads.
  */
 export function resolveVerifiedRolePremise(
   model: PremiseModel,
@@ -406,7 +532,7 @@ export function attestSiblingRolePremise(
       ? ruleSiblings
       : schemaPremiseSiblings(model, siblingRef, is)
   if (siblingRules.length === 0)
-    return gqlSiblingAttestation(model, handlerKey, siblingRef) ?? no('sibling_not_found')
+    return multiplexedSiblingAttestation(model, handlerKey, siblingRef) ?? no('sibling_not_found')
   const siblingRoles = rankRoles(privRoles(siblingRules.map(r => r.role)))
   if (siblingRoles.length === 0) return no('sibling_not_privileged')
   // Least-privileged role the sibling accepts: the actor must sit below it (conservative 0-FP direction).
@@ -467,23 +593,23 @@ export function attestSiblingRolePremise(
 }
 
 /**
- * GraphQL resolver fallback of `attestSiblingRolePremise`: the cited sibling must be one of the >= 2 admin-or-higher
- * guarded mutations of the handler mutation's same-file resolver sibling group (`gqlResolverSiblings`); binds the group's
- * kernel `scope: 'target'` guard (`gqlTargetGuard`), the same premise `resolveVerifiedRolePremise` resolves.
+ * Multiplexed fallback of `attestSiblingRolePremise`: the cited sibling must be one of the >= 2 admin-or-higher guarded
+ * mutations of the handler's resolver / router / action-module group (`multiplexedSiblings`); binds the group's kernel
+ * `scope: 'target'` guard (`multiplexedTargetGuard`), the same premise `resolveVerifiedRolePremise` resolves.
  */
-function gqlSiblingAttestation(
+function multiplexedSiblingAttestation(
   model: PremiseModel,
   key: string,
   siblingRef: string,
 ): SiblingRoleAttestation | undefined {
-  const g = gqlResolverSiblings(model, key)
+  const g = multiplexedSiblings(model, key)
   const ref = siblingRef.trim()
   const sib = g?.siblings.find(
     s =>
       s.opId.toLowerCase() === refSymbol(ref).toLowerCase() ||
       sameOperation(ref, s.premise.operationHint),
   )
-  const premise = g && sib && gqlTargetGuard(g, key)
+  const premise = g && sib && multiplexedTargetGuard(g, key)
   if (!g || !sib || !premise) return undefined
   return {
     attested: true,

@@ -1,81 +1,363 @@
 /**
- * Bounded 1-hop callee guard resolution for the polyglot policy-model extractor (`policy-model-extractor.ts`).
+ * Bounded multi-hop callee guard resolution for the polyglot policy-model extractor (`policy-model-extractor.ts`).
  *
- * A handler that calls a helper / service function defined in the same file, the same Go package, or a module the
- * handler's file imports inherits that helper's OWN role guard (e.g. `loadManageableTeam()` checking `role !== ADMIN` in
- * `lib/team-access.ts`). Only distinctive compound helper names resolve, ambiguous names (several reachable definitions
- * in different files) never resolve, and nothing is followed past one hop (0-FP direction). Language grammar only, no
- * target-app identifiers. Hitting the per-handler ceiling is reported (`capped`), never silent.
+ * A handler that calls a helper / service function inherits that helper's OWN role guard (e.g. `loadManageableTeam()`
+ * checking `role !== ADMIN` in `lib/team-access.ts`) when the call binds structurally to exactly one definition file:
+ *   - same file, or the same Go package (dir) / an imported Go package path;
+ *   - TS / JS: the RouteIR `ImportGraph` binding (`tsconfig` / `jsconfig` `paths` aliases such as `@/` / `~/`, `index.ts`
+ *     barrel re-exports, `export *`), searched over the caller's import closure up to {@link MAX_CALLEE_HOPS} levels;
+ *   - Python / Ruby / PHP / Java: the module path an import line names (`from app.authz import x`, `require_relative`,
+ *     `use App\Authz`), matched on whole path segments;
+ *   - NestJS constructor injection: `this.<field>.<method>(..)` with `private readonly <field>: <Class>` binds
+ *     `<Class>.<method>` through the import graph.
+ * A helper that calls another guarded helper as an unconditional top-level statement inherits it (helper -> helper), up to
+ * {@link MAX_CALLEE_HOPS} call edges from the handler. Only distinctive compound helper names resolve by bare name;
+ * ambiguous names (several reachable definition files), unresolvable imports, and conditional calls never resolve
+ * (0-FP direction). Language grammar only, no target-app identifiers. Hitting the per-handler ceiling is reported
+ * (`capped`), never silent; cross-file / transitive / injected bindings are counted (`transitiveBound`).
  */
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join, posix } from 'node:path'
+import ts from 'typescript'
+import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
+import type { RouteIRSourceFile } from '../route-ir/types.ts'
+import type { PolicySourceWalkTruncation } from './policy-source-walk.ts'
 import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
 export const MAX_CALLEE_GUARDS_PER_UNIT = 8
-/** Import / module-reference lines across TS/JS, Python, Ruby, PHP, Java, and Go (incl. Go import-block string lines). */
-const IMPORT_LINE_RE = /^\s*(?:import\b|from\s+[\w.]+\s+import\b|export\b.*\bfrom\b|\}\s*from\b|use\s+[\w\\]|require(?:_relative)?\b|include\b|extend\b)|\brequire\s*\(|\bimport\s*\(|^\s*(?:[\w.]+\s+)?"[\w./-]+"\s*$/
+/** Call edges followed from a handler (handler -> A -> B -> guarded C = 3) and import-closure levels searched per edge. */
+export const MAX_CALLEE_HOPS = 3 // kovo-cap: physical:callee-hop-depth (call edges + import-closure levels per edge)
+/** `tsconfig.json` / `jsconfig.json` bytes read for alias resolution (larger configs are skipped and counted). */
+const MAX_ALIAS_CONFIG_BYTES = 1024 * 1024 // kovo-cap: physical:alias-config-read-bytes
 const INDEX_STEMS: ReadonlySet<string> = new Set(['index', '__init__', 'mod', 'main', 'init'])
 /** Distinctive helper names only (`assertAdminPermission`, `require_team_role`): bare verbs (`delete`, `update`) never resolve. */
 const COMPOUND_NAME_RE = /[a-z0-9][A-Z]|[A-Za-z0-9]_[A-Za-z]/
+const TS_LIKE_RE = /\.[cm]?[jt]sx?$/
+/** Re-export barrel statement (`export * from`, `export { a } from`, `export * as ns from`). */
+const BARREL_RE = /^\s*export\s+(?:type\s+)?(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['"]/m
+const DI_CALL_RE = /\bthis\.([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*\(/g
+/** Constructor parameter property / typed field: `private readonly teams: TeamsService`. */
+const DI_FIELD_RE = /\b(?:private|protected|public|readonly)\s+(?:readonly\s+)?([A-Za-z_$][\w$]*)\s*:\s*([A-Z][\w$]*)\b/g
+const PY_FROM_RE = /^\s*from\s+(\.*)([\w.]*)\s+import\s+\(?([\w\s,]+)/
+const PY_IMPORT_RE = /^\s*import\s+([\w.]+(?:\s*,\s*[\w.]+)*)\s*$/
+const PATH_IMPORT_RE = /^\s*(?:require(?:_relative)?|require_once|include(?:_once)?)\b\s*\(?\s*['"]([^'"]+)['"]/
+const QUALIFIED_IMPORT_RE = /^\s*(?:import\s+(?:static\s+)?|use\s+)([A-Za-z_][\w.\\]*?)(?:\.\*)?\s*(?:\bas\s+\w+\s*)?;/
+const GO_IMPORT_RE = /^\s*(?:import\s+)?(?:[\w.]+\s+)?"([\w./-]+)"\s*\)?\s*$/
 
-/** Minimal handler-unit shape (structurally satisfied by the extractor's `Unit`). */
+/** Minimal handler-unit shape (structurally satisfied by the extractor's `Unit`; `start` / `end` are 1-based lines). */
 export interface CalleeUnitLike {
   readonly name: string; readonly file: string; readonly lang: string; readonly routeHint?: string | undefined; readonly handlerLike: boolean
   readonly tokens: ReadonlySet<string>; readonly guards: readonly { readonly roles: readonly string[]; readonly text: string }[]
+  readonly cls?: string | undefined; readonly start?: number; readonly end?: number
 }
 /** One inherited guard: the referenced helper name, its privileged roles, and the helper's guard text. */
 export interface CalleeGuardHit { readonly ref: string; readonly roles: readonly string[]; readonly text: string }
-interface CalleeDef<U> { readonly unit: U; readonly roles: readonly string[]; readonly text: string }
+interface CalleeDef<U> { readonly unit: U; readonly roles: readonly string[]; readonly text: string; readonly hops: number }
+export interface CalleeGuardOptions {
+  /** Repo root: `tsconfig.json` / `jsconfig.json` alias configs are read from the walked files' ancestor dirs. */
+  readonly repoRoot?: string | undefined
+}
+export interface CalleeGuardResult<U> {
+  readonly byUnit: Map<U, CalleeGuardHit[]>
+  readonly capped: boolean
+  /** `policy.transitive_import_guards_bound`: handler guards bound across files, through helper hops, or via DI. */
+  readonly transitiveBound: number
+  /** Alias configs skipped (oversize / unreadable): structured truncation telemetry. */
+  readonly aliasConfigsSkipped: number
+  /** Privileged roles a bare call `ref(..)` from `file` (TS / JS) inherits through the same resolution (`[]` if unbound). */
+  readonly rolesOfCall: (file: string, ref: string) => readonly string[]
+}
 
-function importTokens(text: string): ReadonlySet<string> {
-  const out = new Set<string>()
-  for (const l of text.split('\n')) if (IMPORT_LINE_RE.test(l)) for (const t of l.toLowerCase().split(/[^a-z0-9_-]+/)) if (t) out.add(t)
+/** C26 structured policy-model counters: `policy.transitive_import_guards_bound`, skipped alias configs, walk truncation. */
+export interface PolicyModelCounters {
+  readonly transitiveBound: number
+  readonly aliasConfigsSkipped: number
+  readonly walk?: PolicySourceWalkTruncation | undefined
+}
+
+/** Counters of one extraction: callee bindings plus the policy walk's truncation telemetry (when it walked the repo). */
+export const policyModelCounters = (
+  callee: Pick<CalleeGuardResult<unknown>, 'transitiveBound' | 'aliasConfigsSkipped'>, index: object,
+): PolicyModelCounters => ({
+  transitiveBound: callee.transitiveBound,
+  aliasConfigsSkipped: callee.aliasConfigsSkipped,
+  walk: (index as { readonly truncation?: PolicySourceWalkTruncation }).truncation,
+})
+const dirOf = (rel: string): string => rel.slice(0, Math.max(0, rel.lastIndexOf('/')))
+/** Module path a non-TS file is imported by (`app/services/authz`; `__init__` / `index` / `mod` -> its dir), lowercased. */
+function modulePathOf(rel: string, lang: string): string {
+  const p = rel.toLowerCase().replace(/\.\w+$/, ''), base = p.slice(p.lastIndexOf('/') + 1)
+  return lang === 'go' || INDEX_STEMS.has(base) ? dirOf(p) : p
+}
+const normRel = (p: string): string => posix.normalize(p).replace(/^(?:\.\/)+/, '').replace(/^\/+/, '')
+/** Module paths (lowercased, `/`-separated) the import lines of a non-TS caller name; relative paths resolved from `rel`. */
+function importedModulePaths(text: string, rel: string): ReadonlySet<string> {
+  const out = new Set<string>(), here = dirOf(rel)
+  const add = (p: string): void => { const n = normRel(p).toLowerCase(); if (n && !n.startsWith('..')) out.add(n) }
+  for (const l of text.split('\n')) {
+    let m: RegExpExecArray | null
+    if ((m = PY_FROM_RE.exec(l))) {
+      const up = m[1]!.length, mod = m[2]!.replace(/\./g, '/')
+      const base = up ? posix.join(here, ...Array<string>(up - 1).fill('..'), mod) : mod
+      add(base)
+      for (const n of m[3]!.split(',').map(s => s.trim().split(/\s+/)[0] ?? '').filter(Boolean)) add(`${base}/${n}`)
+    } else if ((m = PY_IMPORT_RE.exec(l))) for (const mod of m[1]!.split(',')) add(mod.trim().replace(/\./g, '/'))
+    else if ((m = PATH_IMPORT_RE.exec(l))) add(m[1]!.startsWith('.') ? posix.join(here, m[1]!) : m[1]!)
+    else if ((m = QUALIFIED_IMPORT_RE.exec(l))) { const p = m[1]!.replace(/[.\\]/g, '/'); add(p); add(dirOf(p)) }
+    else if ((m = GO_IMPORT_RE.exec(l))) add(m[1]!)
+  }
   return out
 }
-const dirOf = (rel: string): string => rel.slice(0, Math.max(0, rel.lastIndexOf('/')))
-/** Module name a caller would import a file by: Go = package dir; `index` / `__init__` = parent dir; else basename. */
-function moduleStem(rel: string, lang: string): string {
-  const parts = rel.toLowerCase().split('/'), base = (parts.pop() ?? '').replace(/\.\w+$/, '')
-  return lang === 'go' || INDEX_STEMS.has(base) ? parts[parts.length - 1] ?? '' : base
+/** Whole-segment suffix match of a definition module path against an imported module path. */
+const sameModulePath = (mod: string, imp: string): boolean =>
+  mod.length > 0 && (mod === imp || imp.endsWith(`/${mod}`) || mod.endsWith(`/${imp}`))
+
+/** Lazily built TS / JS import graph over the files the callee search touches (+ barrels), with alias configs from disk. */
+function tsImportGraph(
+  rels: ReadonlySet<string>, fileText: ReadonlyMap<string, string>, repoRoot: string | undefined,
+): { readonly graph: ImportGraph; readonly skipped: number } {
+  const sources = [...rels].sort().flatMap(rel => {
+    const text = fileText.get(rel)
+    return text === undefined ? [] : [{ path: rel, sf: ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, false) }]
+  })
+  const configs: RouteIRSourceFile[] = [], dirs = new Set<string>([''])
+  let skipped = 0
+  for (const rel of rels) for (let d = dirOf(rel); d && !dirs.has(d); d = dirOf(d)) dirs.add(d)
+  for (const d of repoRoot ? dirs : []) {
+    for (const name of ['tsconfig.json', 'jsconfig.json']) {
+      const abs = join(repoRoot!, d, name)
+      if (!existsSync(abs)) continue
+      const st = statSync(abs, { throwIfNoEntry: false })
+      if (!st?.isFile() || st.size > MAX_ALIAS_CONFIG_BYTES) { skipped += 1; continue }
+      configs.push({ path: d ? `${d}/${name}` : name, content: readFileSync(abs, 'utf8') })
+    }
+  }
+  return { graph: buildImportGraph(sources, configs), skipped }
 }
 
+/** Last statement-level line index set of `body` (lines at the body's base indentation: never inside a branch / callback). */
+function topLevelLines(body: readonly string[]): readonly string[] {
+  const live = body.filter(l => l.trim() && !/^\s*[)}\]]/.test(l) && !/^\s*(?:\/\/|#|\*)/.test(l))
+  const base = Math.min(...live.map(indentOf))
+  return live.filter(l => indentOf(l) === base)
+}
+/** Call sites `name(` (identifier not preceded by an identifier char), with the match offset of the name. */
+const CALL_SITE_RE = /(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g
+const STATEMENT_PREFIX_RE = /^\s*(?:return\s+)?(?:(?:const|let|var)\s+[^=]+=\s*)?(?:await\s+)?(?:[\w$]+\.)*$/
+/** Names called at statement level on one line (`await x(..)`, `const r = x(..)`, `return x(..)`). */
+export const statementCallees = (line: string): string[] =>
+  [...line.matchAll(CALL_SITE_RE)].filter(m => STATEMENT_PREFIX_RE.test(line.slice(0, m.index))).map(m => m[1]!)
+/** Unconditional statement-level call of `callee` (`await x(..)`, `const r = await x(..)`, `return x(..)`, `this.f.x(..)`). */
+const statementCalls = (lines: readonly string[], callee: string): boolean =>
+  lines.some(l => [...l.matchAll(CALL_SITE_RE)].some(m => m[1] === callee && STATEMENT_PREFIX_RE.test(l.slice(0, m.index))))
+/** Does `text` call any of `names` (early exit; no per-file allocation of every call site)? */
+function callsAny(text: string, names: ReadonlySet<string>): boolean {
+  for (const m of text.matchAll(CALL_SITE_RE)) if (names.has(m[1]!)) return true
+  return false
+}
+/** Member call `<ns>.callee(..)` anywhere in `text` (a namespace-imported module member). */
+const memberCalls = (text: string, callee: string): boolean =>
+  [...text.matchAll(CALL_SITE_RE)].some(m => m[1] === callee && text[m.index - 1] === '.')
+
 /**
- * Resolve 1-hop callee guards for every handler-like unit. Must run on the units' OWN (unresolved) guards, before the
- * extractor merges class / route / helper guards into them. `privRoles` keeps only privileged roles; `rankRoles` orders.
+ * Resolve callee guards for every handler-like unit. Must run on the units' OWN (unresolved) guards, before the extractor
+ * merges class / route / helper guards into them. `privRoles` keeps only privileged roles; `rankRoles` orders.
  */
 export function collectCalleeGuards<U extends CalleeUnitLike>(
   units: readonly U[], fileText: ReadonlyMap<string, string>,
   privRoles: (roles: readonly string[]) => string[], rankRoles: (roles: readonly string[]) => string[],
-): { readonly byUnit: Map<U, CalleeGuardHit[]>; readonly capped: boolean } {
-  const defs = new Map<string, CalleeDef<U>[]>()
-  for (const u of units) {
-    if (u.routeHint || u.name.length < 6 || !COMPOUND_NAME_RE.test(u.name)) continue
-    const own = u.guards.filter(g => privRoles(g.roles).length > 0)
-    if (own.length) defs.set(u.name, [...(defs.get(u.name) ?? []), { unit: u, roles: privRoles(own.flatMap(g => g.roles)), text: own[0]!.text }])
+  opts: CalleeGuardOptions = {},
+): CalleeGuardResult<U> {
+  const byName = new Map<string, CalleeDef<U>[]>(), byMethod = new Map<string, CalleeDef<U>[]>()
+  const addDef = (u: U, roles: readonly string[], text: string, hops: number): void => {
+    const d: CalleeDef<U> = { unit: u, roles, text: text.slice(0, 160), hops }
+    if (u.name.length >= 6 && COMPOUND_NAME_RE.test(u.name)) byName.set(u.name, [...(byName.get(u.name) ?? []), d])
+    if (u.cls) byMethod.set(`${u.cls}#${u.name}`, [...(byMethod.get(`${u.cls}#${u.name}`) ?? []), d])
   }
-  const byUnit = new Map<U, CalleeGuardHit[]>(), importCache = new Map<string, ReadonlySet<string>>()
-  if (defs.size === 0) return { byUnit, capped: false }
+  const isDefCandidate = (u: U): boolean => !u.routeHint && ((u.name.length >= 6 && COMPOUND_NAME_RE.test(u.name)) || !!u.cls)
+  for (const u of units) {
+    if (!isDefCandidate(u)) continue
+    const own = u.guards.filter(g => privRoles(g.roles).length > 0)
+    if (own.length) addDef(u, privRoles(own.flatMap(g => g.roles)), own[0]!.text, 1)
+  }
+  const byUnit = new Map<U, CalleeGuardHit[]>()
+  if (byName.size === 0 && byMethod.size === 0)
+    return { byUnit, capped: false, transitiveBound: 0, aliasConfigsSkipped: 0, rolesOfCall: () => [] }
+  const linesCache = new Map<string, readonly string[]>(), importCache = new Map<string, ReadonlySet<string>>()
+  const linesOf = (rel: string): readonly string[] => {
+    let ls = linesCache.get(rel)
+    if (!ls) { ls = (fileText.get(rel) ?? '').split('\n'); linesCache.set(rel, ls) }
+    return ls
+  }
+  const bodyOf = (u: U): readonly string[] => (u.start && u.end ? linesOf(u.file).slice(u.start, Math.max(u.start, u.end - 1)) : [])
   const importsOf = (rel: string): ReadonlySet<string> => {
     let s = importCache.get(rel)
-    if (!s) { s = importTokens(fileText.get(rel) ?? ''); importCache.set(rel, s) }
+    if (!s) { s = importedModulePaths(fileText.get(rel) ?? '', rel); importCache.set(rel, s) }
     return s
   }
-  let capped = false
+  // NestJS-style injected field types per file (`private readonly svc: Service`); a field typed twice never resolves.
+  const fieldTypes = new Map<string, ReadonlyMap<string, string | null>>()
+  const fieldTypeOf = (rel: string, field: string): string | undefined => {
+    let m = fieldTypes.get(rel)
+    if (!m) {
+      const acc = new Map<string, string | null>()
+      for (const f of (fileText.get(rel) ?? '').matchAll(DI_FIELD_RE))
+        acc.set(f[1]!, acc.has(f[1]!) && acc.get(f[1]!) !== f[2]! ? null : f[2]!)
+      fieldTypes.set(rel, (m = acc))
+    }
+    return m.get(field) ?? undefined
+  }
+  const diRefs = (u: U): Array<{ readonly ref: string; readonly cls: string; readonly method: string }> => {
+    if (!u.cls || !TS_LIKE_RE.test(u.file)) return []
+    const out: Array<{ ref: string; cls: string; method: string }> = []
+    for (const m of bodyOf(u).join('\n').matchAll(DI_CALL_RE)) {
+      const cls = fieldTypeOf(u.file, m[1]!)
+      if (cls && byMethod.has(`${cls}#${m[2]!}`)) out.push({ ref: `${m[1]}.${m[2]}`, cls, method: m[2]! })
+    }
+    return out
+  }
+  // TS / JS import graph over every file a candidate edge can touch (callers naming a helper candidate, injected-service
+  // callers, definitions) plus re-export barrels; built once, on the first cross-file edge.
+  // Name-level hop closure (no graph): guarded helper names (bare compound names; injected-service method names) plus
+  // the helpers that call them, MAX_CALLEE_HOPS deep. Only files naming one of them join the import graph.
+  const bare = new Set(byName.keys()), di = new Set([...byMethod.keys()].map(k => k.slice(k.indexOf('#') + 1)))
+  const callsInto = (u: U, b: ReadonlySet<string>, m: ReadonlySet<string>): boolean =>
+    [...u.tokens].some(t => t !== u.name && (b.has(t) || (m.has(t) && !!u.cls && u.tokens.has('this'))))
+  for (let hop = 2, fb = new Set(bare), fm = new Set(di); hop <= MAX_CALLEE_HOPS && fb.size + fm.size; hop += 1) {
+    const nb = new Set<string>(), nm = new Set<string>()
+    for (const u of units) {
+      if (!isDefCandidate(u) || !callsInto(u, fb, fm)) continue
+      if (COMPOUND_NAME_RE.test(u.name) && !bare.has(u.name)) nb.add(u.name)
+      if (u.cls && !di.has(u.name)) nm.add(u.name)
+    }
+    for (const n of nb) bare.add(n)
+    for (const n of nm) di.add(n)
+    ;[fb, fm] = [nb, nm]
+  }
+  const touches = (u: U): boolean => isDef.has(u) || callsInto(u, bare, di)
+  let graphState: ReturnType<typeof tsImportGraph> | undefined
+  const graph = (): ImportGraph => {
+    if (graphState) return graphState.graph
+    const tsRels = new Set(units.filter(u => TS_LIKE_RE.test(u.file) && touches(u)).map(u => u.file))
+    for (const [rel, text] of fileText) if (TS_LIKE_RE.test(rel) && BARREL_RE.test(text)) tsRels.add(rel)
+    return (graphState = tsImportGraph(tsRels, fileText, opts.repoRoot)).graph
+  }
+  const closures = new Map<string, ReadonlySet<string>>()
+  const closureOf = (rel: string): ReadonlySet<string> => {
+    let c = closures.get(rel)
+    if (c) return c
+    const seen = new Set<string>()
+    let frontier = [rel]
+    for (let level = 0; level < MAX_CALLEE_HOPS && frontier.length; level += 1) {
+      frontier = frontier.flatMap(f => graph().importsOf(f)).filter(f => !seen.has(f) && f !== rel)
+      for (const f of frontier) seen.add(f)
+    }
+    closures.set(rel, (c = seen))
+    return c
+  }
+  /** Definitions of bare name `ref` the caller `u` structurally reaches (single-file check by the caller). */
+  const reachByName = (u: U, ref: string, cands: readonly CalleeDef<U>[]): CalleeDef<U>[] => {
+    const others = cands.filter(d => d.unit !== u), local = others.filter(d => d.unit.file === u.file)
+    if (local.length) return local
+    if (u.lang === 'go') {
+      return others.filter(d => d.unit.lang === 'go'
+        && (dirOf(d.unit.file) === dirOf(u.file) || [...importsOf(u.file)].some(p => sameModulePath(modulePathOf(d.unit.file, 'go'), p))))
+    }
+    if (!TS_LIKE_RE.test(u.file))
+      return others.filter(d => [...importsOf(u.file)].some(p => sameModulePath(modulePathOf(d.unit.file, d.unit.lang), p)))
+    const b = graph().resolveBinding(u.file, ref)
+    if (b === null) return [] // imported from a module the graph cannot resolve: fail closed
+    const inClosure = others.filter(d => closureOf(u.file).has(d.unit.file))
+    if (b.file !== u.file) return inClosure.some(d => d.unit.file === b.file && d.unit.name === b.name) ? inClosure : []
+    // Not imported by name: only a namespace member call (`ns.ref(..)`) of an imported module can reach it.
+    return memberCalls(bodyOf(u).join('\n'), ref) ? inClosure : []
+  }
+  const reachByMethod = (u: U, cls: string, cands: readonly CalleeDef<U>[]): CalleeDef<U>[] => {
+    const local = cands.filter(d => d.unit !== u && d.unit.file === u.file)
+    if (local.length) return local
+    const b = graph().resolveBinding(u.file, cls)
+    return b && b.file !== u.file ? cands.filter(d => d.unit.file === b.file && d.unit.cls === b.name) : []
+  }
+  /** Resolved guarded callees of `u` (`statementOnly`: unconditional top-level calls only, for helper -> helper hops). */
+  const edgesOf = (u: U, statementOnly: boolean): Array<{ readonly ref: string; readonly defs: CalleeDef<U>[] }> => {
+    const out: Array<{ ref: string; defs: CalleeDef<U>[] }> = [], top = statementOnly ? topLevelLines(bodyOf(u)) : []
+    for (const tok of u.tokens) {
+      const cands = tok === u.name ? undefined : byName.get(tok)
+      if (!cands || (statementOnly && !statementCalls(top, tok))) continue
+      const pick = reachByName(u, tok, cands)
+      if (pick.length && new Set(pick.map(d => d.unit.file)).size === 1) out.push({ ref: tok, defs: pick })
+    }
+    for (const di of diRefs(u)) {
+      if (statementOnly && !statementCalls(top, di.method)) continue
+      const pick = reachByMethod(u, di.cls, byMethod.get(`${di.cls}#${di.method}`) ?? [])
+      if (pick.length && new Set(pick.map(d => d.unit.file)).size === 1) out.push({ ref: di.ref, defs: pick })
+    }
+    return out
+  }
+  // Helper -> helper hops: a helper with no own guard inherits one it calls unconditionally (bounded rounds).
+  const isDef = new Set<U>([...byName.values(), ...byMethod.values()].flat().map(d => d.unit))
+  for (let hop = 2; hop <= MAX_CALLEE_HOPS; hop += 1) {
+    const derived: Array<[U, string, CalleeDef<U>[]]> = []
+    for (const u of units) {
+      if (isDef.has(u) || !isDefCandidate(u)) continue
+      const e = edgesOf(u, true)[0]
+      if (e) derived.push([u, e.ref, e.defs])
+    }
+    for (const [u, ref, defs] of derived) {
+      isDef.add(u)
+      addDef(u, rankRoles(defs.flatMap(d => d.roles)), `${ref} -> ${defs[0]!.text}`, Math.max(...defs.map(d => d.hops)) + 1)
+    }
+    if (!derived.length) break
+  }
+  let capped = false, transitiveBound = 0
   for (const u of units) {
     if (!u.handlerLike) continue
     const hits: CalleeGuardHit[] = []
-    for (const tok of u.tokens) {
-      const cands = tok === u.name ? undefined : defs.get(tok)
-      if (!cands) continue
-      const reach = cands.filter(d => d.unit !== u && (d.unit.file === u.file || (u.lang === 'go' && d.unit.lang === 'go' && dirOf(d.unit.file) === dirOf(u.file))
-        || importsOf(u.file).has(moduleStem(d.unit.file, d.unit.lang))))
-      const local = reach.filter(d => d.unit.file === u.file), pick = local.length ? local : reach
-      if (!pick.length || new Set(pick.map(d => d.unit.file)).size !== 1) continue
+    for (const { ref, defs } of edgesOf(u, false)) {
       if (hits.length >= MAX_CALLEE_GUARDS_PER_UNIT) { capped = true; break }
-      hits.push({ ref: tok, roles: rankRoles(pick.flatMap(d => d.roles)), text: `${tok} -> ${pick[0]!.text}`.slice(0, 160) })
+      if (defs[0]!.unit.file !== u.file || defs.some(d => d.hops > 1) || ref.includes('.')) transitiveBound += 1
+      const text = `${ref} -> ${defs[0]!.text}`.slice(0, 160)
+      hits.push({ ref: ref.split('.').pop()!, roles: rankRoles(defs.flatMap(d => d.roles)), text })
     }
     if (hits.length) byUnit.set(u, hits)
   }
-  return { byUnit, capped }
+  const rolesOfCall = (file: string, ref: string): readonly string[] => {
+    const caller = { name: '', file, lang: 'typescript', tokens: new Set([ref]), guards: [], handlerLike: false } as CalleeUnitLike as U
+    const pick = reachByName(caller, ref, byName.get(ref) ?? [])
+    return pick.length && new Set(pick.map(d => d.unit.file)).size === 1 ? rankRoles(pick.flatMap(d => d.roles)) : []
+  }
+  return { byUnit, capped, transitiveBound, aliasConfigsSkipped: graphState?.skipped ?? 0, rolesOfCall }
+}
+
+/**
+ * Parse-set expansion for helper -> helper hops: files the extractor skipped (no guard vocabulary, not a handler path) that
+ * call a guarded compound helper (`name(`) are parsed so their helpers can inherit it, for {@link MAX_CALLEE_HOPS} - 1 rounds.
+ * `parse` returns the parsed file or `undefined` for unsupported files; its units are demoted to non-handlers here.
+ */
+export function expandCalleeHelperFiles<
+  F extends { readonly rel: string; readonly text: string }, P extends { readonly file: string; readonly units: readonly CalleeUnitLike[] },
+>(files: readonly F[], parsed: P[], privRoles: (roles: readonly string[]) => string[], parse: (f: F) => P | undefined): number {
+  const done = new Set(parsed.map(p => p.file))
+  const named = (u: CalleeUnitLike): boolean => !u.routeHint && u.name.length >= 6 && COMPOUND_NAME_RE.test(u.name)
+  const guarded = (u: CalleeUnitLike): boolean => named(u) && u.guards.some(g => privRoles(g.roles).length > 0)
+  let names = new Set(parsed.flatMap(p => p.units).filter(guarded).map(u => u.name))
+  let added = 0
+  for (let hop = 2; hop <= MAX_CALLEE_HOPS && names.size; hop += 1) {
+    const next = new Set<string>(), live = names
+    for (const f of files) {
+      if (done.has(f.rel) || !callsAny(f.text, live)) continue
+      const p = parse(f)
+      done.add(f.rel)
+      if (!p) continue
+      for (const u of p.units) (u as { handlerLike: boolean }).handlerLike = false // hop helpers, never handlers
+      parsed.push(p)
+      added += 1
+      for (const u of p.units) if (named(u)) next.add(u.name)
+    }
+    names = next
+  }
+  return added
 }
 
 /** Innermost still-open `callee({ ...` object-literal argument in the preceding text (`requireTeamRole({`, `.meta({`). */

@@ -30,8 +30,8 @@ export const REJECTION_CLIFF_COUNT = 10
 export const TOP_N = 3
 export const MAX_MARKDOWN_LINES = 45
 /** Finite directory-walk ceilings (OOM guard); hitting one is reported as `truncated`, never silent. */
-export const MAX_WALK_DEPTH = 6
-export const MAX_DBS = 200
+export const MAX_WALK_DEPTH = 12
+export const MAX_DBS = 1000
 export const REDACTED = 'redacted'
 
 export const USAGE = `Usage:

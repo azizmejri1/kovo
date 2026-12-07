@@ -17,7 +17,13 @@
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
-import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
+import {
+  DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS,
+  POLICY_MODEL_SCAN_ENV_KEYS,
+  POLICY_MODEL_SCAN_HARD_CEILINGS,
+  type DataAccessObligationScanBudgets,
+} from '../../run-safety-budgets.ts'
+import { resolveUnifiedPolicyWalkMaxFiles } from '../../core/budgets/run-safety-budgets-workload.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import {
   orderRepoWalkEntries,
@@ -200,6 +206,25 @@ export function policyFileReadTier(rel: string): 0 | 1 | 2 | 3 {
   return UI_EXTS.has(ext) || dirTiers.includes(2) ? 3 : 2
 }
 
+/**
+ * C26: the policy walk's `maxFiles` at the unified 50k repo-walk ceiling (the Code Auditor sink walk's), unless a caller
+ * override or a `KOVO_POLICY_MAX_FILES` / `KOVO_DAO_MAX_FILES` operator pin decides it.
+ */
+export function withUnifiedPolicyWalk<B extends { readonly walk: DataAccessObligationScanBudgets }>(
+  budget: B,
+  env: Readonly<Record<string, string | undefined>>,
+  explicitMaxFiles?: number,
+): B {
+  const maxFiles = resolveUnifiedPolicyWalkMaxFiles({
+    resolvedMaxFiles: budget.walk.maxFiles,
+    explicitMaxFiles,
+    envKeys: [POLICY_MODEL_SCAN_ENV_KEYS.maxFiles, DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS.maxFiles],
+    hardCeiling: POLICY_MODEL_SCAN_HARD_CEILINGS.maxFiles,
+    env,
+  })
+  return { ...budget, walk: { ...budget.walk, maxFiles } }
+}
+
 interface Candidate {
   readonly abs: string
   readonly rel: string
@@ -208,32 +233,61 @@ interface Candidate {
   readonly tier: number
 }
 
+/** Structured, secret-free truncation telemetry of one policy walk (counts and the ceiling that stopped it; no paths). */
+export interface PolicySourceWalkTruncation {
+  readonly reason:
+    | 'none'
+    | 'max_files'
+    | 'max_total_bytes'
+    | 'enumeration_bytes'
+    | 'unreadable_root'
+  readonly candidates: number
+  readonly maxFiles: number
+  /** Directories / files the walk could not list or read (permission / race): counted, never silently dropped. */
+  readonly unreadable: number
+}
+/** Policy walk index: the shared `RepoSourceIndex` shape plus its truncation telemetry. */
+export interface PolicySourceIndex extends RepoSourceIndex {
+  readonly truncation: PolicySourceWalkTruncation
+}
+
 /** Bounded, symlink-free, secret-free, server-first repo-root source walk for the policy-model extractor. */
 export function buildPolicySourceIndex(
   repoRoot: string,
   budgets: DataAccessObligationScanBudgets,
-): RepoSourceIndex {
+): PolicySourceIndex {
+  const stop = (
+    reason: PolicySourceWalkTruncation['reason'],
+    candidates: number,
+    unreadable: number,
+  ) => ({ reason, candidates, maxFiles: budgets.maxFiles, unreadable }) as const
   let root: string
   try {
     root = realpathSync(repoRoot)
-  } catch {
-    return { files: [], truncated: false, bytesRead: 0 }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === undefined) throw err
+    return { files: [], truncated: false, bytesRead: 0, truncation: stop('unreadable_root', 0, 1) }
   }
   const candidates: Candidate[] = []
   let pathBytes = 0,
-    truncated = false
+    truncated = false,
+    unreadable = 0,
+    reason: PolicySourceWalkTruncation['reason'] = 'none'
   const visit = (abs: string, rel: string, depth: number): void => {
     if (truncated) return
     let entries: Dirent[]
     try {
       entries = readdirSync(abs, { withFileTypes: true })
-    } catch {
+    } catch (err) {
+      unreadable += 1 // counted in `truncation.unreadable`
+      if ((err as NodeJS.ErrnoException).code === undefined) throw err
       return
     }
     const byName = new Map(entries.map(e => [e.name, e]))
     for (const name of orderRepoWalkEntries([...byName.keys()])) {
       if (pathBytes >= budgets.maxTotalBytes) {
         truncated = true
+        reason = 'enumeration_bytes'
         return
       }
       const e = byName.get(name)!
@@ -269,6 +323,7 @@ export function buildPolicySourceIndex(
   for (const c of [...candidates].sort((a, b) => a.tier - b.tier || a.order - b.order)) {
     if (picked.length >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) {
       truncated = true
+      reason = picked.length >= budgets.maxFiles ? 'max_files' : 'max_total_bytes'
       break
     }
     const st = lstatSync(c.abs, { throwIfNoEntry: false })
@@ -276,7 +331,9 @@ export function buildPolicySourceIndex(
     let text: string
     try {
       text = readFileSync(c.abs, 'utf8')
-    } catch {
+    } catch (err) {
+      unreadable += 1 // counted in `truncation.unreadable`
+      if ((err as NodeJS.ErrnoException).code === undefined) throw err
       continue
     }
     if (text.includes('\u0000')) continue
@@ -286,5 +343,47 @@ export function buildPolicySourceIndex(
   const files = picked
     .sort((a, b) => a.order - b.order)
     .map(({ rel, ext, text }) => ({ rel, ext, text }))
-  return { files, truncated, bytesRead }
+  return { files, truncated, bytesRead, truncation: stop(reason, candidates.length, unreadable) }
+}
+
+/** One App Router dynamic dir segment (`[id]`; catch-all `[...x]` never fills one page segment). */
+const APP_PARAM_SEG_RE = /^\[(?!\.\.\.)[^\]/]+\]$/
+/** Next.js App Router route dir of a source file (`app/(g)/settings/[id]/actions.ts` -> `settings/[id]`); else undefined. */
+export function appRouterDirSegments(file: string): readonly string[] | undefined {
+  const m = /(?:^|\/)app\/((?:[^/]+\/)*)[^/]+$/.exec(file)
+  if (!m) return undefined
+  // Route groups `(g)`, parallel slots `@s`, and private `_dirs` never add a URL segment.
+  return m[1]!.split('/').filter(s => s && !/^\(.*\)$/.test(s) && !/^[@_]/.test(s))
+}
+/** Does `pageRoute` sit inside route dir `dir` (segment-wise; a `[param]` dir segment fills any one page segment)? */
+function routeDirContains(dir: readonly string[], pageRoute: string): boolean {
+  const page = (pageRoute.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
+  return dir.length <= page.length && dir.every((d, i) => APP_PARAM_SEG_RE.test(d) || d === page[i])
+}
+
+/**
+ * Unique `(pageRoute, action file route dir)` pairing of ONE colliding Server Action export name: each Phase-0 action id
+ * (with every non-root page it was discovered on) pairs with exactly one holder file whose App Router dir contains all
+ * of those pages, and ids <-> holder files form a bijection. Any miss, tie, leftover holder / id, or root-only page
+ * yields an empty map (fail closed): a name-only binding never guesses which declaration an id belongs to.
+ */
+export function pairServerActionHolders(
+  holderFiles: readonly string[],
+  ids: readonly { readonly id: string; readonly pages: readonly string[] }[],
+): Map<string, string> {
+  const out = new Map<string, string>()
+  if (ids.length !== holderFiles.length || new Set(holderFiles).size !== holderFiles.length)
+    return out
+  for (const { id, pages } of ids) {
+    const concrete = pages.filter(p => /[^/?#]/.test(p.split(/[?#]/, 1)[0] ?? ''))
+    const hits = holderFiles.filter(f => {
+      const dir = appRouterDirSegments(f)
+      return (
+        dir !== undefined && concrete.length > 0 && concrete.every(p => routeDirContains(dir, p))
+      )
+    })
+    if (hits.length !== 1 || out.has(hits[0]!)) return new Map()
+    out.set(hits[0]!, id)
+  }
+  return out
 }

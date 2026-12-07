@@ -436,3 +436,36 @@ export function withPrepassRequestCeilingWith(
     },
   }
 }
+
+// ---- C26 W0: unified repo-walk file ceiling (policy model == Code Auditor sink walk) ----
+
+/**
+ * Default policy-model repo-walk `maxFiles`: the same 50k the Code Auditor `$0` sink walk uses
+ * (`resolveCodeAuditorSinkScanBudgets`), so a >20k-file monorepo is never truncated before its server tree is read.
+ * `maxTotalBytes` stays the OOM bound; truncation is reported by the walk (`PolicySourceIndex.truncation`).
+ */
+export const POLICY_REPO_WALK_MAX_FILES = 50_000
+
+export interface UnifiedPolicyWalkInput {
+  /** File ceiling resolved from explicit > env > the shared obligation-scan default. */
+  readonly resolvedMaxFiles: number
+  /** Explicit caller override (wins: never lifted). */
+  readonly explicitMaxFiles?: number | undefined
+  /** Operator env keys that pin the ceiling (`KOVO_POLICY_MAX_FILES`, `KOVO_DAO_MAX_FILES`): any set value wins. */
+  readonly envKeys: readonly string[]
+  readonly hardCeiling: number
+  readonly env?: Readonly<Record<string, string | undefined>>
+}
+
+/** Policy-model walk file ceiling: an explicit / env-pinned value wins, else the unified 50k default (clamped to the hard ceiling). */
+export function resolveUnifiedPolicyWalkMaxFiles(input: UnifiedPolicyWalkInput): number {
+  const env = input.env ?? defaultRuntimeEnv().env
+  const pinned =
+    (input.explicitMaxFiles !== undefined && Number.isFinite(input.explicitMaxFiles)) ||
+    input.envKeys.some(k => parseBoundedBudgetEnv(k, env) !== undefined)
+  if (pinned) return input.resolvedMaxFiles
+  return clampBoundedInt(
+    Math.max(input.resolvedMaxFiles, POLICY_REPO_WALK_MAX_FILES),
+    input.hardCeiling,
+  )
+}
