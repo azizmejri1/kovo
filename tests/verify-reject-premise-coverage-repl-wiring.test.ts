@@ -15,12 +15,23 @@ import {
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { RecordedRequestExchange } from '../src/server/verify/compiler/trace-proof-compiler-types.ts'
 import { buildPolicyOperationIndex } from '../src/server/verify/inline/role-premise-coverage.ts'
+import type { PolicyRolePremiseInput } from '../src/server/verify/inline/role-premise-projection.ts'
 
 const ORIGIN = 'https://app.example.test'
 const HDRS = { 'content-type': 'application/json' }
 const RBAC = 'intra_tenant_rbac_bfla'
+/** A kernel-bindable target guard premise (privileged role named in the handler's own guard evidence). */
+const adminPremise = (operationHint: string): PolicyRolePremiseInput => ({
+  kind: 'whitebox_guard_premise',
+  resource: 'ProjectsController',
+  operationHint,
+  requiredRoles: ['admin'],
+  file: 'src/projects.controller.ts',
+  line: 12,
+  evidenceSummary: 'requireRole(admin)',
+})
 const INDEX = buildPolicyOperationIndex({
-  rolePremises: [{ operationHint: 'DELETE /api/projects/:id' }],
+  rolePremises: [adminPremise('DELETE /api/projects/:id')],
   guardLevelLeads: [{ routeHint: 'GET /api/projects/:id/report', guardStrengthTier: 'authn_only' }],
 })
 

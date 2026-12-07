@@ -256,7 +256,17 @@ describe('matchHostRolePremise (one authoritative premise lookup)', () => {
       classifyPremiseCoverage(
         probe,
         buildPolicyOperationIndex({
-          rolePremises: [{ operationHint: REMOVE_KEY }],
+          rolePremises: [
+            {
+              kind: 'whitebox_guard_premise',
+              resource: 'projectRouter',
+              operationHint: REMOVE_KEY,
+              requiredRoles: ['admin'],
+              file: 'src/router.ts',
+              line: 6,
+              evidenceSummary: "role !== 'ADMIN'",
+            },
+          ],
           guardLevelLeads: [],
         }),
       ),

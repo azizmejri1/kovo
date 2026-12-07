@@ -1,8 +1,9 @@
 /**
  * W7-P1 weak-permission premise basis + RBAC hunter pivot (control vs. variant).
  *
- * `PolicyOperationIndex.weakPermOnly` marks guarded operations bound ONLY by a weak (role-less) permission guard; the RBAC
- * settlement keeps its `premise_gap` follow-up verdict and only adds `premiseBasis: weak_perm_only`; the run-scoped pivot memo
+ * `PolicyOperationIndex.weakPermOnly` marks restricted operations bound ONLY by a weak (role-less) permission guard, which
+ * carry no kernel-bindable role premise (`op_guarded_unbindable`); the RBAC settlement keeps its `premise_gap` follow-up
+ * verdict and only adds `premiseBasis: weak_perm_only`; the run-scoped pivot memo
  * refuses a REPEAT RBAC attempt on such an operation pre-kernel (`verify_finding_args`, never settled), while the first attempt,
  * other operations, other oracles and other reject codes always pass through.
  */
@@ -14,10 +15,10 @@ import { settleVerifyFindingRejection } from '../src/server/engine/verify-reject
 import type { RecordedRequestExchange } from '../src/server/verify/compiler/trace-proof-compiler-types.ts'
 import {
   buildPolicyOperationIndex,
-  classifyExchangePremiseBasis,
   classifyExchangePremiseCoverage,
   type PolicyOperationIndex,
 } from '../src/server/verify/inline/role-premise-coverage.ts'
+import type { PolicyRolePremiseInput } from '../src/server/verify/inline/role-premise-projection.ts'
 
 const ORIGIN = 'https://app.example.test'
 const HDRS = { 'content-type': 'application/json' }
@@ -42,11 +43,22 @@ const gql = (id: string, op: string): RecordedRequestExchange => ({
   }),
 })
 
+/** A kernel-bindable target guard premise (privileged role named in the handler's own guard evidence). */
+const premise = (operationHint: string): PolicyRolePremiseInput => ({
+  kind: 'whitebox_guard_premise',
+  resource: 'ProjectsController',
+  operationHint,
+  requiredRoles: ['admin'],
+  file: 'src/projects.controller.ts',
+  line: 12,
+  evidenceSummary: 'requireRole(admin)',
+})
+
 const MODEL = {
   rolePremises: [
-    { operationHint: 'DELETE /api/projects/:id' },
-    { operationHint: 'POST /graphql#gql:mutation:deleteOneGroup' },
-    { operationHint: 'POST /api/projects/:id/transfer' },
+    premise('DELETE /api/projects/:id'),
+    premise('POST /graphql#gql:mutation:deleteOneGroup'),
+    premise('POST /api/projects/:id/transfer'),
   ],
   guardLevelLeads: [
     { routeHint: 'GET /api/projects/:id/report', guardStrengthTier: 'authn_only' },
@@ -58,15 +70,16 @@ const MODEL = {
 }
 const INDEX = buildPolicyOperationIndex(MODEL)
 
-test('index: weakPermOnly lists weak-tier keys that carry no role premise; guarded / unguarded are unchanged', () => {
+test('index: weakPermOnly lists weak-tier keys that carry no role premise; they are guarded but unbindable', () => {
   assert.deepEqual(INDEX.weakPermOnly, [
     'POST /api/projects/:id/archive',
     'POST /graphql#gql:mutation:createItem',
   ])
   assert.deepEqual(INDEX.unguarded, ['GET /api/projects/:id/report'])
-  for (const k of [...MODEL.rolePremises.map(p => p.operationHint), ...INDEX.weakPermOnly!])
+  for (const k of MODEL.rolePremises.map(p => p.operationHint))
     assert.ok(INDEX.guarded.includes(k), k)
-  assert.equal(INDEX.guarded.length, 5)
+  assert.equal(INDEX.guarded.length, 3)
+  assert.deepEqual(INDEX.guardedUnbindable, INDEX.weakPermOnly)
   // Control: no model / no weak lead -> no weakPermOnly key at all.
   assert.deepEqual(buildPolicyOperationIndex(null), { guarded: [], unguarded: [] })
   assert.equal(
@@ -75,31 +88,24 @@ test('index: weakPermOnly lists weak-tier keys that carry no role premise; guard
   )
 })
 
-test('basis: weak-only binding is weak_perm_only; any role-premise binding wins; unguarded / unbound are null', () => {
-  const basis = (ex: RecordedRequestExchange, index: PolicyOperationIndex = INDEX) =>
-    classifyExchangePremiseBasis(ex, index)
-  assert.equal(basis(rest('a', 'POST', '/api/projects/4021/archive')), 'weak_perm_only')
-  assert.equal(basis(rest('b', 'DELETE', '/api/projects/4021')), 'role_premise')
-  assert.equal(basis(rest('c', 'POST', '/api/projects/4021/transfer')), 'role_premise')
-  assert.equal(basis(gql('d', 'createItem')), 'weak_perm_only')
-  assert.equal(basis(gql('e', 'deleteOneGroup')), 'role_premise')
-  assert.equal(basis(rest('f', 'GET', '/api/projects/4021/report')), null)
-  assert.equal(basis(rest('g', 'GET', '/api/settings')), null)
-  assert.equal(basis(gql('h', 'assignRoleToMember')), null)
-  assert.equal(
-    classifyExchangePremiseBasis(rest('i', 'POST', '/api/projects/4021/archive'), null),
-    null,
-  )
-  // Variant: an ANY-method premise on the weak key's template binds the probe -> role_premise (fail-closed).
+test('coverage: weak-only binding is op_guarded_unbindable; any bindable role premise wins; unguarded / unbound stay', () => {
+  const cov = (ex: RecordedRequestExchange, index: PolicyOperationIndex | null = INDEX) =>
+    classifyExchangePremiseCoverage(ex, index)
+  assert.equal(cov(rest('a', 'POST', '/api/projects/4021/archive')), 'op_guarded_unbindable')
+  assert.equal(cov(rest('b', 'DELETE', '/api/projects/4021')), 'op_guarded')
+  assert.equal(cov(rest('c', 'POST', '/api/projects/4021/transfer')), 'op_guarded')
+  assert.equal(cov(gql('d', 'createItem')), 'op_guarded_unbindable')
+  assert.equal(cov(gql('e', 'deleteOneGroup')), 'op_guarded')
+  assert.equal(cov(rest('f', 'GET', '/api/projects/4021/report')), 'op_unguarded')
+  assert.equal(cov(rest('g', 'GET', '/api/settings')), 'op_unbound')
+  assert.equal(cov(gql('h', 'assignRoleToMember')), 'op_unbound')
+  assert.equal(cov(rest('i', 'POST', '/api/projects/4021/archive'), null), 'op_unbound')
+  // Variant: an ANY-method premise on the weak key's template binds the probe -> op_guarded (fail-closed).
   const anyPremised = buildPolicyOperationIndex({
     ...MODEL,
-    rolePremises: [...MODEL.rolePremises, { operationHint: 'ANY /api/projects/:id/archive' }],
+    rolePremises: [...MODEL.rolePremises, premise('ANY /api/projects/:id/archive')],
   })
-  assert.equal(basis(rest('j', 'POST', '/api/projects/4021/archive'), anyPremised), 'role_premise')
-  assert.equal(
-    classifyExchangePremiseCoverage(rest('k', 'POST', '/api/projects/9/archive'), INDEX),
-    'op_guarded',
-  )
+  assert.equal(cov(rest('j', 'POST', '/api/projects/4021/archive'), anyPremised), 'op_guarded')
 })
 
 function settle(
@@ -133,7 +139,7 @@ test('settlement: weak-only RBAC premise miss keeps premise_gap / needs_follow_u
       weak.settled?.premiseCoverage,
       weak.settled?.premiseBasis,
     ],
-    [MISSING, 'premise_gap', 'op_guarded', 'weak_perm_only'],
+    [MISSING, 'premise_gap', 'op_guarded_unbindable', 'weak_perm_only'],
   )
   assert.equal((weak.reports[0] as { status: string }).status, 'needs_follow_up')
   assert.equal(weak.taps, 1)
@@ -226,8 +232,8 @@ test('pivot memo: only weak-only missing-premise settlements are recorded; FIFO 
 
 test('pivot hint: at most 5 role-premised keys, never a weak-only key, same transport first, tail counted', () => {
   const premises = [
-    ...['a', 'b', 'c', 'd'].map(n => ({ operationHint: `DELETE /api/${n}/:id` })),
-    ...['x', 'y', 'z'].map(n => ({ operationHint: `POST /graphql#gql:mutation:deleteOne${n}` })),
+    ...['a', 'b', 'c', 'd'].map(n => premise(`DELETE /api/${n}/:id`)),
+    ...['x', 'y', 'z'].map(n => premise(`POST /graphql#gql:mutation:deleteOne${n}`)),
   ]
   const index = buildPolicyOperationIndex({ ...MODEL, rolePremises: premises })
   const gqlEx = gql('hx_g', 'createItem')
@@ -257,7 +263,7 @@ test('pivot hint: at most 5 role-premised keys, never a weak-only key, same tran
   assert.ok(!bareHint.includes('role-premised operation:'))
 })
 
-test('extractor integration: a role-less permission decorator is weak_perm_only; an admin-default guard sibling is role_premise', () => {
+test('extractor integration: a role-less permission decorator is guarded-unbindable; an admin-default guard sibling binds', () => {
   const files: Record<string, string> = {
     'src/guards/settings-permission.guard.ts': `
 import { CanActivate, ExecutionContext, ForbiddenException, mixin, Type } from '@nestjs/common'
@@ -307,12 +313,12 @@ export class ItemsController {
   const index = buildPolicyOperationIndex(model)
   assert.deepEqual(index.weakPermOnly, ['PATCH /api/rest/items/:id'])
   assert.equal(
-    classifyExchangePremiseBasis(rest('p', 'PATCH', '/api/rest/items/4021'), index),
-    'weak_perm_only',
+    classifyExchangePremiseCoverage(rest('p', 'PATCH', '/api/rest/items/4021'), index),
+    'op_guarded_unbindable',
   )
   assert.equal(
-    classifyExchangePremiseBasis(rest('d', 'DELETE', '/api/rest/items/4021'), index),
-    'role_premise',
+    classifyExchangePremiseCoverage(rest('d', 'DELETE', '/api/rest/items/4021'), index),
+    'op_guarded',
   )
 })
 
@@ -357,5 +363,7 @@ test('policy index: a key carrying both a weak-perm lead and a stronger restrict
   })
   assert.deepEqual(index.weakPermOnly, ['POST /api/projects/:id/pin'])
   const both = rest('hx_b', 'POST', '/api/projects/4021/archive')
-  assert.equal(classifyExchangePremiseBasis(both, index), 'role_premise')
+  // Still restricted, but no kernel-bindable premise is attached: unbindable, never op_guarded.
+  assert.equal(classifyExchangePremiseCoverage(both, index), 'op_guarded_unbindable')
+  assert.deepEqual(index.guarded, [])
 })

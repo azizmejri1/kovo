@@ -1,6 +1,6 @@
 /**
  * Structural role-premise coverage (`role-premise-coverage.ts`): the GraphQL placeholder binder, the policy operation index
- * (`op_guarded | op_unguarded | op_unbound`), and the final `premise_not_applicable` settlement of an RBAC premise miss on an
+ * (`op_guarded | op_guarded_unbindable | op_unguarded | op_unbound`), and the final `premise_not_applicable` settlement of an RBAC premise miss on an
  * operation the policy model extracted without a restricting guard (control vs. variant; guarded / unbound stay premise gaps).
  */
 import assert from 'node:assert/strict'
@@ -17,6 +17,7 @@ import {
   graphqlEndpointBinds,
   operationKeyMatchesProbe,
 } from '../src/server/verify/inline/role-premise-coverage.ts'
+import type { PolicyRolePremiseInput } from '../src/server/verify/inline/role-premise-projection.ts'
 import {
   classifyKernelRejectCode,
   finalRbacPremiseRejectCode,
@@ -67,10 +68,21 @@ test('GraphQL binder: the policy placeholder path binds any GraphQL endpoint; an
   )
 })
 
+/** A kernel-bindable target guard premise (privileged role named in the handler's own guard evidence). */
+const adminPremise = (operationHint: string): PolicyRolePremiseInput => ({
+  kind: 'whitebox_guard_premise',
+  resource: 'ProjectsController',
+  operationHint,
+  requiredRoles: ['admin'],
+  file: 'src/projects.controller.ts',
+  line: 12,
+  evidenceSummary: 'requireRole(admin)',
+})
+
 const MODEL = {
   rolePremises: [
-    { operationHint: 'DELETE /api/projects/:id' },
-    { operationHint: 'POST /graphql#gql:mutation:rotateKey' },
+    adminPremise('DELETE /api/projects/:id'),
+    adminPremise('POST /graphql#gql:mutation:rotateKey'),
   ],
   guardLevelLeads: [
     { routeHint: 'GET /api/projects/:id/report', guardStrengthTier: 'authn_only' },
@@ -82,20 +94,21 @@ const MODEL = {
   ],
 }
 
-test('policy operation index: role premises and weak permission guards are guarded; none / authn-only handlers are unguarded', () => {
+test('policy operation index: bindable role premises are guarded, weak permission guards unbindable; none / authn-only unguarded', () => {
   const index = buildPolicyOperationIndex(MODEL)
   assert.deepEqual(index.unguarded, [
     'GET /api/projects/:id/report',
     'POST /graphql#gql:mutation:renameNote',
   ])
-  assert.ok(index.guarded.includes('POST /api/projects/:id/archive'))
+  assert.ok(!index.guarded.includes('POST /api/projects/:id/archive'))
+  assert.deepEqual(index.guardedUnbindable, ['POST /api/projects/:id/archive'])
   assert.deepEqual(buildPolicyOperationIndex(null), { guarded: [], unguarded: [] })
   const rest = (method: string, path: string) =>
     decodeProtocolRequest({ origin: ORIGIN, method, path, headers: HDRS })
   assert.equal(classifyPremiseCoverage(rest('DELETE', '/api/projects/4021'), index), 'op_guarded')
   assert.equal(
     classifyPremiseCoverage(rest('POST', '/api/projects/4021/archive'), index),
-    'op_guarded',
+    'op_guarded_unbindable',
   )
   assert.equal(
     classifyPremiseCoverage(rest('GET', '/api/projects/4021/report'), index),
@@ -108,7 +121,13 @@ test('policy operation index: role premises and weak permission guards are guard
     classifyPremiseCoverage(rest('GET', '/api/projects/4021/report'), null),
     'op_unbound',
   )
-  for (const c of ['op_guarded', 'op_unguarded', 'op_unbound', 'premise_not_applicable'])
+  for (const c of [
+    'op_guarded',
+    'op_guarded_unbindable',
+    'op_unguarded',
+    'op_unbound',
+    'premise_not_applicable',
+  ])
     assert.match(c, VERIFY_REJECT_CODE_RE)
 })
 
@@ -140,7 +159,7 @@ test('lattice: only an op_unguarded missing premise settles final premise_not_ap
     'premise_not_applicable',
   )
   assert.equal(classifyKernelRejectCode('premise_not_applicable'), 'refuted')
-  for (const cov of ['op_guarded', 'op_unbound', undefined]) {
+  for (const cov of ['op_guarded', 'op_guarded_unbindable', 'op_unbound', undefined]) {
     assert.equal(
       finalRbacPremiseRejectCode('missing_role_restriction_premise', cov),
       'missing_role_restriction_premise',
