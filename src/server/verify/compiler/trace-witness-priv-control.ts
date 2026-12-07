@@ -16,8 +16,9 @@
  * `glue`, never refuted, never a lead). The detail names the replaying persona and decoded outcome. A same-path
  * delete (REST `DELETE` or a structural RPC delete op) is never replayed as the privileged control (it would consume
  * the probe target): it uses a host-minted disposable twin sibling instead, else fails closed unsent. A zero-mutation
- * control answered `404`/`410` is `target_consumed`: it retries on a sibling twin, never the salt path. A structured
- * record-not-found (`isRecordNotFoundOutcome`, e.g. an ORM not-found envelope on a `500`) routes the same way.
+ * control answered `404`/`410` is `target_consumed`, and a structured record-not-found (`isRecordNotFoundOutcome`,
+ * e.g. an ORM not-found envelope on a `500`) likewise never salts. A non-delete sibling twin is only ever tried upfront
+ * (non-RBAC, or RBAC REST body-addressed): an RBAC non-delete control never mints one after a collision.
  */
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
@@ -47,6 +48,7 @@ import {
 import {
   emitPrivCounter,
   findSiblingTarget,
+  isPrivControlGqlPartial,
   isPrivControlOk,
   mintAndSendSiblingControl,
   sendDisposableTwinDelete,
@@ -57,10 +59,18 @@ import { slotPropertyKey } from './trace-witness-slot-key.ts'
 import { isRecordNotFoundOutcome } from './trace-witness-outcome-classify.ts'
 import {
   isCamelCaseIdentifier,
-  isPrivControlCollision412,
   saltCamelCaseIdentifier,
   selectCitedCamelSlots,
 } from './trace-witness-priv-tenant-guard.ts'
+import {
+  compileMarkerSwapArms,
+  lookupKeySlotPaths,
+  nonLookupSaltBindings,
+} from './trace-witness-rbac-marker.ts'
+import {
+  PRIV_CONTROL_GQL_PARTIAL,
+  recoverPrivReadControl,
+} from './trace-witness-priv-read-recovery.ts'
 import { templateOf } from './trace-witness-tenant-headers.ts'
 import {
   isRetryableSetupConflict,
@@ -72,7 +82,6 @@ export {
   PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER,
   PRIV_CONTROL_SIBLING_MINTED_COUNTER,
 } from './trace-witness-priv-twin.ts'
-const COLLISION_STATUSES: ReadonlySet<number> = new Set([400, 404, 409, 410, 422])
 
 // kovo-cap: physical:PRIV_CONTROL_SIBLING_SALT_SLOTS_GUARD — sibling body slots salted per privileged-control conflict retry (truncation emits verify.witness_replay.priv_control_salt_slot_cap_hit).
 const MAX_PRIV_CONTROL_SIBLING_SLOTS = 3
@@ -279,15 +288,6 @@ async function resolvePrivControlCreds(
   return aux.stepCredBindings.get(targetConsumer.fact.exchangeId) ?? []
 }
 
-function isPrivControlCollision(
-  step: Pick<TraceStep, 'tpl'>,
-  fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>,
-): boolean {
-  if (fact.status !== null && COLLISION_STATUSES.has(fact.status)) return true
-  if (isPrivControlCollision412(fact)) return true
-  return isRetryableSetupConflict(step, fact) || isRecordNotFoundOutcome(step, fact)
-}
-
 function isSameTenantPair(ctx: RoundCtx, a: string, b: string): boolean {
   const ta = ctx.input.personas.get(a)?.tenantRef?.trim().toLowerCase() ?? ''
   const tb = ctx.input.personas.get(b)?.tenantRef?.trim().toLowerCase() ?? ''
@@ -389,7 +389,7 @@ export function planPrivControlSalt(input: PlanPrivControlSaltInput): PrivContro
   }
   if (!conflict) {
     const controlBindings: VariantBinding[] = []
-    for (const b of mutationBindings) {
+    for (const b of nonLookupSaltBindings(step, idBindings, mutationBindings)) {
       if (!b.slotPath || idPaths.has(b.slotPath)) continue
       const raw = leafByPath.get(b.slotPath)?.value
       if (typeof raw !== 'string' || raw.length === 0 || HTTP_URL_RE.test(raw)) continue
@@ -407,7 +407,7 @@ export function planPrivControlSalt(input: PlanPrivControlSaltInput): PrivContro
   const mutationInlineArg = mutationBindings.some(b =>
     Boolean(b.slotPath && leafByPath.get(b.slotPath)?.meta?.graphqlInlineArg === true),
   )
-  const excludePaths = new Set<string>(idPaths)
+  const excludePaths = new Set<string>([...idPaths, ...lookupKeySlotPaths(step, idBindings)])
   for (const b of mutationBindings) if (b.slotPath) excludePaths.add(b.slotPath)
   for (const leaf of step.tpl.tree.leaves) {
     if (leaf.location !== 'body' || typeof leaf.value !== 'string') continue
@@ -446,8 +446,8 @@ export function planPrivControlSalt(input: PlanPrivControlSaltInput): PrivContro
 
 /**
  * Send the round's `privileged_control` and verify it succeeded semantically (`2xx` + `outcome === 'ok'`).
- * Attaches the privileged persona's sealed `stepCreds` on every dispatch, isolates non-delete controls onto a
- * `RunEntityFactory`-minted sibling fixture when available or on target collision (409/422/already-consumed), and
+ * Attaches the privileged persona's sealed `stepCreds` on every dispatch, isolates sibling-safe non-delete controls
+ * onto a `RunEntityFactory`-minted sibling fixture upfront (never after an RBAC collision: delete-only twin custody), and
  * on a retryable conflict with >= 1 eligible sibling slot recompiles control + probe with paired salts once.
  * `plan.mode === 'delete'` routes to the disposable-twin sibling delete (fail-closed unsent without one).
  */
@@ -474,10 +474,8 @@ export async function sendPrivilegedControl(
   const upfrontSiblingSafe =
     siblingTarget !== null &&
     (!isRbac || (step.tpl.decoded.transport === 'rest' && !siblingTarget.isPathOrQuery))
-  let triedSibling = false
   let sibNote = siblingTarget ? '' : 'none'
   if (upfrontSiblingSafe) {
-    triedSibling = true
     const sib = await mintAndSendSiblingControl(
       ctx,
       step,
@@ -512,58 +510,30 @@ export async function sendPrivilegedControl(
   const first = await send(ctx, input.control, persona, undefined, creds)
   if (isFailure(first)) return first
   if (isPrivControlOk(step, first)) {
+    if (isPrivControlGqlPartial(step, first)) emitPrivCounter(ctx, PRIV_CONTROL_GQL_PARTIAL)
     return { fact: first, control: input.control, probe: input.probe, resalted: false }
   }
-  if (
-    !triedSibling &&
-    siblingTarget !== null &&
-    !step.tpl.decoded.isReadOperation &&
-    isPrivControlCollision(step, first)
-  ) {
-    const sib = await mintAndSendSiblingControl(
-      ctx,
-      step,
-      persona,
-      siblingTarget,
-      idBindings,
-      upfrontControlBindings,
-      creds,
-      saltBase.nonce,
-    )
-    if (isFailure(sib)) return sib
-    if (sib.status === 'sent') {
-      if (isPrivControlOk(step, sib.fact)) {
-        return {
-          fact: sib.fact,
-          control: sib.control,
-          probe: input.probe,
-          resalted: false,
-        }
-      }
-      if (!isRetryableSetupConflict(step, sib.fact)) {
-        const sibFacts = {
-          opKey,
-          persona,
-          step,
-          fact: sib.fact,
-          mutationCount: mutationBindings.length,
-        }
-        return fail(
-          'privileged_control_rejected',
-          rejectionDetail(sibFacts, 'non_retryable'),
-          opKey,
-        )
-      }
-    } else sibNote = siblingOutcomeToken(sib)
-  }
+  // No post-send collision twin: a non-RBAC sibling target already ran upfront, and an RBAC non-delete control never
+  // mints one (the kernel's twin custody is delete-only, so a sibling id is always `readback_operation_mismatch`).
   const facts = { opKey, persona, step, fact: first, mutationCount: mutationBindings.length }
-  // `target_consumed` / record-not-found never salts: the sibling twin path above is the only recovery.
+  // `target_consumed` / record-not-found never salts (fail closed; the upfront sibling twin is the only recovery).
   if (isTargetConsumed(facts)) emitPrivCounter(ctx, 'priv_control_target_consumed')
-  if (
-    step.tpl.decoded.isReadOperation ||
-    isRecordNotFoundOutcome(step, first) ||
-    !isRetryableSetupConflict(step, first)
-  ) {
+  if (step.tpl.decoded.isReadOperation) {
+    const rejected = rejectionDetail(facts, 'non_retryable', sibNote)
+    const ids = { idBindings, mutationBindings, upfrontControlBindings }
+    const rec = await recoverPrivReadControl({
+      ctx,
+      plan,
+      persona,
+      step,
+      first,
+      creds,
+      ...ids,
+      rejected,
+    })
+    return isFailure(rec) ? rec : { ...rec, resalted: false }
+  }
+  if (isRecordNotFoundOutcome(step, first) || !isRetryableSetupConflict(step, first)) {
     const detail = rejectionDetail(facts, 'non_retryable', sibNote)
     return fail('privileged_control_rejected', detail, opKey)
   }
@@ -582,15 +552,15 @@ export async function sendPrivilegedControl(
   }
   let lastStatus = first.status
   for (let retry = 0; retry < MAX_PRIV_CONTROL_CONFLICT_RETRIES; retry += 1) {
-    const retryControl = compileWith(step.tpl, [
-      ...idBindings,
-      ...upfrontControlBindings,
-      ...salt.controlBindings,
-    ])
-    const retryProbe =
-      salt.probeBindings.length > 0
-        ? compileWith(step.tpl, [...idBindings, ...mutationBindings, ...salt.probeBindings])
-        : input.probe
+    const { control: retryControl, probe: retryProbe } = compileMarkerSwapArms({
+      step,
+      idBindings,
+      controlBase: upfrontControlBindings,
+      probeBase: mutationBindings,
+      controlSalt: salt.controlBindings,
+      probeSalt: salt.probeBindings,
+      fallbackProbe: input.probe,
+    })
     if (!retryProbe.ok) {
       return fail('frame_compile_failed', `${retryProbe.reasonCode}: ${retryProbe.detail}`, opKey)
     }

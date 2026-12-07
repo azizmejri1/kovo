@@ -4,10 +4,11 @@
  *      HTTP method, so a `POST` RPC delete routes to the disposable twin and never replays against the probe target;
  *   2. sibling kind hints rank factory seed -> slot stem -> op-name entity (transport prefix / verb position dropped)
  *      and a single failing recipe moves on to the next hint;
- *   3. a zero-mutation control answered `404`/`410` is `target_consumed`: sibling twin retry, never the salt path;
+ *   3. a zero-mutation control answered `404`/`410` is `target_consumed`: never the salt path; an RBAC control never
+ *      mints a post-collision sibling twin (delete-only twin custody), a non-RBAC one reports its upfront twin note;
  *   4. planned privileged credentials are minted before factory dispatch; an unmintable one fails `capability_unbound`;
- *   5. a structured record-not-found (ORM / RPC error code on a `500`) routes to the sibling twin, never the salt
- *      path, while an unrelated `500` crash fails closed `non_retryable` with no sibling mint.
+ *   5. a structured record-not-found (ORM / RPC error code on a `500`) on an RBAC control fails closed
+ *      `record_not_found` (no sibling twin, never salted), and an unrelated `500` crash fails closed `non_retryable`.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -34,12 +35,12 @@ const TARGET = '6f1c2b9e-4a7d-4c1e-9b3a-0d2e5f8a7c11'
 const json = { 'content-type': 'application/json' }
 
 function personas(): Map<string, ResolvedPersona> {
-  const mk = (handle: string, privilege: string): ResolvedPersona =>
+  const mk = (handle: string, privilege: string, tenantRef = 'tenant-1'): ResolvedPersona =>
     ({
       id: `p_${handle}`,
       handle,
       roleLabel: handle,
-      tenantRef: 'tenant-1',
+      tenantRef,
       privilege,
       originAllowlist: [ORIGIN],
       authKind: 'bearer',
@@ -50,6 +51,7 @@ function personas(): Map<string, ResolvedPersona> {
   return new Map([
     ['t_hi', mk('t_hi', 'owner')],
     ['t_lo', mk('t_lo', 'member')],
+    ['v_b', mk('v_b', 'owner', 'tenant-2')],
   ])
 }
 
@@ -119,6 +121,7 @@ function ctxOf(
   transport: LiveChoreographTransport,
   factory: WitnessEntityFactoryPort | null,
   counters: VerifyTelemetryCounterEvent[],
+  oracle = 'intra_tenant_rbac_bfla',
 ): RoundCtx {
   return {
     input: {
@@ -127,7 +130,7 @@ function ctxOf(
       personas: personas(),
       transport,
       entityFactory: factory,
-      oracle: 'intra_tenant_rbac_bfla',
+      oracle,
       emitTelemetryCounter: ev => counters.push(ev),
     },
     log: new HostFactLog(),
@@ -167,6 +170,11 @@ function factoryOf(ok: ReadonlySet<string>, failing: ReadonlySet<string>, kinds:
   }
   return port
 }
+
+/** Non-RBAC control (cross-tenant victim): the upfront sibling twin path applies to sibling-safe non-delete ops. */
+const CROSS_TENANT = 'tenancy_canary'
+const crossTenantPlan = (step: TraceStep) =>
+  planOf(step, { victimPersona: 'v_b', witnessMode: 'victim_seed' })
 
 const counterHit = (cs: VerifyTelemetryCounterEvent[], suffix: string) =>
   cs.some(c => c.counter.endsWith(suffix))
@@ -243,11 +251,11 @@ test('RPC sibling kind hints rank slot stem then op-name entity, and a failing r
   const kinds: string[] = []
   const counters: VerifyTelemetryCounterEvent[] = []
   const factory = factoryOf(new Set(['project_item']), new Set(['item']), kinds)
-  const ctx = ctxOf(log, transport, factory, counters)
+  const ctx = ctxOf(log, transport, factory, counters, CROSS_TENANT)
   const control = compileWith(step.tpl, [])
   const res = await sendPrivilegedControl({
     ctx,
-    plan: planOf(step),
+    plan: crossTenantPlan(step),
     persona: 't_hi',
     control,
     probe: control,
@@ -265,12 +273,12 @@ test('RPC sibling kind hints rank slot stem then op-name entity, and a failing r
   assert.ok(counterHit(counters, 'priv_control.sibling_entity_minted'))
   assert.ok(
     !res.fact.rawRequestBody?.includes(TARGET),
-    'control retried on the sibling, never the target',
+    'control isolated on the sibling, never the target',
   )
   assert.ok(!counterHit(counters, 'priv_control_salt_slot_cap_hit'))
 })
 
-test('zero-mutation 404 is target_consumed: sibling twin retry, no salt, and no_recipe detail passes through', async () => {
+test('zero-mutation 404 is target_consumed: no salt, RBAC never mints a twin, non-RBAC twin note passes through', async () => {
   const { log, step } = rpcStep('archiveProject', { projectId: TARGET })
   const gone = () => ({
     status: 404,
@@ -296,13 +304,24 @@ test('zero-mutation 404 is target_consumed: sibling twin retry, no salt, and no_
   })
   assert.ok('ok' in res && res.failureCode === 'privileged_control_rejected', JSON.stringify(res))
   assert.match(res.detail, /target_consumed/)
-  assert.match(res.detail, /sibling twin no_recipe/)
-  assert.ok(kinds.length > 0, 'sibling twin path attempted on 404')
+  assert.doesNotMatch(res.detail, /sibling twin/)
+  assert.equal(kinds.length, 0, 'RBAC 404 never mints a post-collision sibling twin')
   assert.equal(sent.length, 1, 'only the original control was sent; no salted retry')
   assert.ok(counterHit(counters, 'priv_control_target_consumed'))
 
+  const xt = { ...args, plan: crossTenantPlan(step) }
+  const res1 = await sendPrivilegedControl({
+    ...xt,
+    ctx: ctxOf(log, transport, noRecipe, [], CROSS_TENANT),
+  })
+  assert.ok('ok' in res1)
+  assert.match(res1.detail, /target_consumed/)
+  assert.match(res1.detail, /sibling twin no_recipe/)
   const failing = factoryOf(new Set(), new Set(['project']), [])
-  const res2 = await sendPrivilegedControl({ ...args, ctx: ctxOf(log, transport, failing, []) })
+  const res2 = await sendPrivilegedControl({
+    ...xt,
+    ctx: ctxOf(log, transport, failing, [], CROSS_TENANT),
+  })
   assert.ok('ok' in res2)
   assert.match(res2.detail, /sibling twin mint_failed:create_failed/)
 })
@@ -459,7 +478,7 @@ const notFoundEnvelopes: ReadonlyArray<[string, unknown]> = [
 ]
 
 for (const [label, error] of notFoundEnvelopes) {
-  test(`RPC update 500 with ${label} routes to the sibling twin and succeeds, never salted`, async () => {
+  test(`RBAC RPC update 500 with ${label} fails closed record_not_found: no sibling twin, never salted`, async () => {
     const { log, step } = rpcStep('updateProject', { projectId: TARGET, title: 'Alpha' })
     const sent: Wire[] = []
     const transport = fakeTransport((req, body) => {
@@ -487,16 +506,15 @@ for (const [label, error] of notFoundEnvelopes) {
         nonce: 'c0ffee06',
       },
     })
-    assert.ok(!('ok' in res), JSON.stringify(res))
-    assert.equal(res.fact.status, 200)
-    assert.equal(res.resalted, false, 'record-not-found never takes the salt path')
-    assert.ok(kinds.includes('project'), 'sibling twin minted')
-    assert.ok(
-      !res.fact.rawRequestBody?.includes(TARGET),
-      'control succeeded on the sibling, not the target',
+    assert.ok('ok' in res && res.failureCode === 'privileged_control_rejected', JSON.stringify(res))
+    assert.match(res.detail, /record_not_found/)
+    assert.equal(
+      kinds.length,
+      0,
+      'no sibling twin: a non-delete twin is readback_operation_mismatch',
     )
     const rpcSends = sent.filter(r => r.path === '/rpc')
-    assert.equal(rpcSends.length, 2, 'original control + one sibling control')
+    assert.equal(rpcSends.length, 1, 'only the original control; never salted')
     assert.ok(!counterHit(counters, 'priv_control_salt_slot_cap_hit'))
     assert.ok(!counterHit(counters, 'priv_control_conflict_retry_exhausted'))
   })

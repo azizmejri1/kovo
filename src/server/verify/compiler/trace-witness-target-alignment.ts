@@ -171,23 +171,47 @@ function staleEntityId(tpl: CompiledRequestTemplate, primaryId: string, a: Readb
 }
 
 /**
+ * Entity ids the terminal itself carries (first-seen order): path entity-ref segments and `id` / `<entity>Id` keyed
+ * scalars (`teamId`, `organisationId`, `webhookId`). Scope / tenant ids are excluded by the caller.
+ */
+function carriedEntityIds(terminal: TraceStep, scopeIds: ReadonlySet<string>): string[] {
+  const ids = terminal.tpl.tree.leaves
+    .filter(patchable)
+    .filter(l =>
+      l.location === 'path'
+        ? isEntityRefSlotValue(l)
+        : baselineIdKeyKind(slotPropertyKey(l.path)) !== null,
+    )
+    .map(l => String(l.value))
+    .filter(v => !scopeIds.has(v))
+  return [...new Set(ids)]
+}
+
+/**
  * Plan-time rebinding of a readback template's stale same-kind entity id onto the plan's target setup id (the
- * recorded `fact` stays untouched). Returns `readback` unchanged when it already carries an anchored id, no target id
- * exists, no stale id is structurally proven, or the recompile fails operation identity.
+ * recorded `fact` stays untouched). With no setup target id (setup-free RBAC), the terminal's own carried entity ids
+ * are the targets: the first one with a structurally proven stale same-kind id in the readback wins. Returns
+ * `readback` unchanged when it already carries an anchored / target id, no target id exists, no stale id is
+ * structurally proven, or the recompile fails operation identity.
  */
 export function canonicalizeReadbackTemplate(
   readback: TraceStep,
   args: ReadbackCanonicalArgs,
 ): TraceStep {
-  const primaryId = args.targetIds[0]
-  if (!primaryId) return readback
+  const first = args.targetIds[0]
+  const fromTerminal = (): string[] => carriedEntityIds(args.terminal, args.scopeIds)
+  const targets = args.targetIds.length > 0 ? (first ? [first] : []) : fromTerminal()
+  if (targets.length === 0) return readback
   const carried = readback.tpl.tree.leaves.filter(patchable).map(l => String(l.value))
-  if (carried.some(v => v === primaryId || args.anchoredIds.has(v))) return readback
-  const stale = staleEntityId(readback.tpl, primaryId, args)
-  if (!stale) return readback
-  const bindings = readback.tpl.tree.leaves
-    .filter(l => patchable(l) && String(l.value) === stale)
-    .map(l => ({ slotPath: l.path, value: primaryId }))
-  const out = compileVariant(readback.tpl, bindings)
-  return out.ok ? { ...readback, tpl: { ...readback.tpl, tree: out.tree } } : readback
+  if (carried.some(v => targets.includes(v) || args.anchoredIds.has(v))) return readback
+  for (const primaryId of targets) {
+    const stale = staleEntityId(readback.tpl, primaryId, args)
+    if (!stale) continue
+    const bindings = readback.tpl.tree.leaves
+      .filter(l => patchable(l) && String(l.value) === stale)
+      .map(l => ({ slotPath: l.path, value: primaryId }))
+    const out = compileVariant(readback.tpl, bindings)
+    return out.ok ? { ...readback, tpl: { ...readback.tpl, tree: out.tree } } : readback
+  }
+  return readback
 }

@@ -2,7 +2,7 @@
  * Privileged-control persona tenant guard, HTTP 412 collision routing, and camelCase identifier salting (hermetic, <5s):
  *   1. a cross-tenant owner (cited witness or run persona) is NEVER the RBAC privileged control: a same-tenant
  *      higher-rank persona wins, else setup-free planning back-resolves a same-tenant persona (never the owner);
- *   2. HTTP 412 on the privileged control routes to the sibling-twin path (the setup salt retry statuses stay narrow);
+ *   2. HTTP 412 on an RBAC privileged control never mints a sibling twin (the setup salt retry statuses stay narrow);
  *   3. a camelCase identifier slot named by the conflict error salts hyphen-free (`fooBarK<nonce>` on the control,
  *      `fooBarK<canary>` on the probe) and keeps kernel `markerSwapControl` parity; an uncited one is never salted.
  */
@@ -30,7 +30,6 @@ import {
 } from '../src/server/verify/compiler/trace-witness-priv-control.ts'
 import { selectPrivilegedPersona } from '../src/server/verify/compiler/trace-witness-priv-persona.ts'
 import {
-  isPrivControlCollision412,
   isSameTenantPrivilegedCandidate,
   saltCamelCaseIdentifier,
 } from '../src/server/verify/compiler/trace-witness-priv-tenant-guard.ts'
@@ -189,10 +188,7 @@ function controlPlan(step: TraceStep): TracePlan {
   }
 }
 
-test('HTTP 412 on the privileged control routes to the sibling twin (salt retry statuses stay narrow)', async () => {
-  assert.equal(isPrivControlCollision412({ status: 412 }), true)
-  assert.equal(isPrivControlCollision412({ status: 403 }), false)
-
+test('HTTP 412 on an RBAC privileged control never mints a sibling twin (salt retry statuses stay narrow)', async () => {
   const { log, step } = stepOf(
     'member_a',
     rpcBody('updateProject', { projectId: TARGET, title: 'Alpha' }),
@@ -257,10 +253,12 @@ test('HTTP 412 on the privileged control routes to the sibling twin (salt retry 
       nonce: NONCE,
     },
   })
-  assert.ok(!('failureCode' in res), JSON.stringify(res))
-  assert.equal(res.fact.status, 200)
-  assert.equal(kinds.length, 1, 'sibling twin minted after the 412 collision')
-  assert.equal(res.resalted, false, 'never the salt path')
+  // RBAC non-delete 412 collision never mints a sibling twin (no `readback_operation_mismatch`): fail closed.
+  assert.ok(
+    'failureCode' in res && res.failureCode === 'privileged_control_rejected',
+    JSON.stringify(res),
+  )
+  assert.equal(kinds.length, 0, 'no sibling twin minted after an RBAC 412 collision')
 })
 
 // -------------------------------------------------------------------------------------------------
