@@ -157,17 +157,29 @@ export class BlueprintUnitQueue {
     return freshClass ? 2 : 3
   }
 
-  /** Serve (and mark launched) the highest signal-density unit. */
-  take(): SwarmWorkUnit | undefined {
-    let bestIdx = -1
-    let bestRank = Number.POSITIVE_INFINITY
+  /** Index + rank of the unit `take()` would serve next (`idx: -1` when empty); ties keep FIFO. */
+  private bestIndex(): { readonly idx: number; readonly rank: number } {
+    let idx = -1
+    let rank = Number.POSITIVE_INFINITY
     for (let i = 0; i < this.queue.length; i += 1) {
       const r = this.rank(this.queue[i]!)
-      if (r < bestRank) {
-        bestRank = r
-        bestIdx = i
+      if (r < rank) {
+        rank = r
+        idx = i
       }
     }
+    return { idx, rank }
+  }
+
+  /** Signal-density rank of the next unit `take()` would serve (0 = fresh endpoint + class), `null` when empty. */
+  peekBestRank(): number | null {
+    const { idx, rank } = this.bestIndex()
+    return idx < 0 ? null : rank
+  }
+
+  /** Serve (and mark launched) the highest signal-density unit. */
+  take(): SwarmWorkUnit | undefined {
+    const { idx: bestIdx } = this.bestIndex()
     if (bestIdx < 0) return undefined
     const [picked] = this.queue.splice(bestIdx, 1)
     this.launchedEndpoints.add(picked!.endpoint)
