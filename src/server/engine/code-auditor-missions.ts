@@ -21,7 +21,7 @@ import type { GuardContract, RefutedBlueprintPattern } from './swarm-blueprint-g
 import { isMutatingOperationVerb } from './swarm-route-shape.ts'
 
 export type CodeAuditorMissionTier = 'A' | 'B' | 'C' | 'D'
-export type CamTransport = 'rest' | 'next-action' | 'trpc' | 'graphql'
+export type CamTransport = 'rest' | 'next-action' | 'trpc' | 'graphql' | 'socketio'
 
 export interface CodeAuditorMissionTarget {
   readonly kind: 'trust_file' | 'operation' | 'sink' | 'lead'
