@@ -334,7 +334,7 @@ export function buildSessionStaticSurface(
         reachFanoutTruncated: sinkReport.reachFanoutTruncated,
         goHelperHopTruncated: sinkReport.goHelperHopTruncated,
         sliceHeadersTruncated: sinkReport.sliceHeadersTruncated,
-        guardLabelClips: sinkReport.guardLabelClips,
+        guardLabelClips: routeIrStage.value?.diagnostics.guardLabelClips ?? 0,
         scoped: allowedRelRoots !== null,
       },
     )

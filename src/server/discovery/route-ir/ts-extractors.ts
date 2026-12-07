@@ -14,7 +14,7 @@
  */
 import ts from 'typescript'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
-import { recordGuardLabelClip, ROUTE_IR_GUARD_LABEL_BUDGETS } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
+import { ROUTE_IR_GUARD_LABEL_BUDGETS } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import type { GuardSite, HttpFileFacts, HttpFramework, HttpRouteFact, HttpUnitFact, HttpUseFact, MountArg, PathPiece } from './import-graph.ts'
 import { joinRoutePath } from './import-graph.ts'
 import type { RouteIRFramework, RouteIRParamLocation, RouteIRParamSlot, RouteIRProtocol } from './types.ts'
@@ -47,6 +47,8 @@ export interface FileFacts {
   readonly inlineActions: ActionFact[]
   pageRoute: string | null
   nestGlobalPrefix: string | null
+  /** Guard labels clipped at `ROUTE_IR_GUARD_LABEL_BUDGETS` in this file (per-extraction, never process-global). */
+  guardLabelClips: number
 }
 
 const HTTP_VERBS: ReadonlyMap<string, string> = new Map([['get', 'GET'], ['post', 'POST'], ['put', 'PUT'], ['patch', 'PATCH'], ['delete', 'DELETE'], ['head', 'HEAD'], ['options', 'OPTIONS'], ['all', 'ALL']])
@@ -67,7 +69,7 @@ const INPUT_CONTAINERS: ReadonlyMap<string, RouteIRParamLocation> = new Map([['b
 const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
   ['Param', 'path'], ['Query', 'query'], ['Body', 'body'], ['Args', 'body'],
 ])
-const LABEL_MAX_CHARS = ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars // clips are counted (`recordGuardLabelClip`)
+const LABEL_MAX_CHARS = ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars // clips are counted per file (`FileFacts.guardLabelClips`)
 /** Hono request validator / body targets (`c.req.valid('form')`) -> slot location. */
 const VALID_TARGETS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
   ['form', 'body'], ['json', 'body'], ['query', 'query'], ['param', 'path'],
@@ -144,7 +146,7 @@ class FileWalker {
     this.sf = sf
     this.facts = {
       file, local: [], http: { file, units: this.units, routes: this.routes, uses: this.uses }, trpcRouters: [], trpcProcedures: new Map(),
-      exportedActions: [], inlineActions: [], pageRoute: null, nestGlobalPrefix: null,
+      exportedActions: [], inlineActions: [], pageRoute: null, nestGlobalPrefix: null, guardLabelClips: 0,
     }
   }
 
@@ -156,14 +158,14 @@ class FileWalker {
     if (ts.isCallExpression(e) && keepArgs && e.arguments.length > 0) {
       const text = e.getText(this.sf).replace(/\s+/g, '')
       if (text.length <= LABEL_MAX_CHARS) return text
-      recordGuardLabelClip()
+      this.facts.guardLabelClips += 1
     }
     if (ts.isCallExpression(e)) return this.label(e.expression)
     if (isFnLike(e)) return `inline@L${this.line(e)}`
     if (ts.isAwaitExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) return this.label(e.expression)
     const text = e.getText(this.sf).replace(/\s+/g, '')
     if (text.length <= LABEL_MAX_CHARS) return text
-    recordGuardLabelClip()
+    this.facts.guardLabelClips += 1
     return `expr@L${this.line(e)}`
   }
 
@@ -661,13 +663,13 @@ class FileWalker {
 }
 
 /** Root client + `.use(mw)` args of a builder chain (`authActionClient.use(m).schema(s)` -> `authActionClient`, `m`). */
-function builderChainGuards(e: ts.Expression | undefined, sf: ts.SourceFile): string[] {
+function builderChainGuards(e: ts.Expression | undefined, sf: ts.SourceFile, facts: FileFacts): string[] {
   const out: string[] = []
   let cur: ts.Expression | undefined = e
   while (cur && ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
     for (const a of cur.expression.name.text === 'use' ? cur.arguments : []) {
       const text = a.getText(sf)
-      if (text.length > LABEL_MAX_CHARS) recordGuardLabelClip()
+      if (text.length > LABEL_MAX_CHARS) facts.guardLabelClips += 1
       out.unshift(text.slice(0, LABEL_MAX_CHARS))
     }
     cur = cur.expression.expression
@@ -724,7 +726,7 @@ function nextFileRoutes(w: FileWalker, sf: ts.SourceFile, file: string): void {
     while (cur && ts.isCallExpression(cur) && cur.arguments.length > 0) {
       // Multiline builder chains (`client.use(mw).schema(s).action(async () => ...)`) keep their root client + `.use()` guards.
       const chain = ts.isPropertyAccessExpression(cur.expression) && ts.isCallExpression(cur.expression.expression)
-        ? builderChainGuards(cur.expression.expression, sf) : []
+        ? builderChainGuards(cur.expression.expression, sf, w.facts) : []
       guards.push(...(chain.length > 0 ? chain : [w.label(cur.expression)]))
       cur = cur.arguments[cur.arguments.length - 1]
     }

@@ -109,13 +109,9 @@ export const denies = (st: ts.Statement): boolean =>
   ts.isThrowStatement(st) ||
   ts.isReturnStatement(st) ||
   (ts.isBlock(st) && st.statements.some(x => ts.isThrowStatement(x) || ts.isReturnStatement(x)))
-/** Parameter names that carry framework context / principal state, never caller data. */
-export const NON_CALLER_PARAMS: ReadonlySet<string> = new Set(
-  'ctx context res reply response next session info h c'.split(' '),
-)
-/** Caller-input containers on a request / procedure argument (`req.body.x`, `input.x`). */
+/** Caller-input containers on a request / procedure / action argument (`req.body.x`, `input.x`, `parsedInput.x`). */
 const INPUT_SEGMENTS: ReadonlySet<string> = new Set(
-  'body query params input args headers cookies'.split(' '),
+  'body query params input parsedInput args headers cookies'.split(' '),
 )
 /** Access-chain segments of a reference (`ctx.user.id` -> `ctx user id`); undefined for non-references. */
 export function accessSegments(e: ts.Expression): string[] | undefined {
@@ -192,11 +188,34 @@ function isNonLocalConstant(a: ts.Expression): boolean {
   const root = accessSegments(a)?.[0]
   return root !== undefined && root !== 'this' && rootBinding(a) === undefined
 }
-/** Caller input as received (an input-container read or a tainted parameter), never a value derived from it locally. */
+/** Roots the scope invokes member methods on (`c.json(..)`, `c.req.valid(..)`): framework objects, cached per function. */
+const INVOKED = new WeakMap<ts.Node, ReadonlySet<string>>()
+function invokedRoots(n: ts.Node): ReadonlySet<string> {
+  const scope = ts.findAncestor(n, isFn) ?? n.getSourceFile()
+  const hit = INVOKED.get(scope)
+  if (hit) return hit
+  const out = new Set<string>()
+  const visit = (x: ts.Node): void => {
+    if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression)) {
+      const root = accessSegments(x.expression)?.[0]
+      if (root) out.add(root)
+    }
+    ts.forEachChild(x, visit)
+  }
+  visit(scope)
+  INVOKED.set(scope, out)
+  return out
+}
+/**
+ * Caller input as received (an input-container read or a tainted parameter), never a value derived from it locally. A
+ * whole tainted parameter the scope invokes methods on (`resolveUserId(c)` beside `c.json(..)`) is the framework request
+ * object itself (session / headers), handed over whole: never decoded caller data, so never a shape check over input.
+ */
 function isDirectCallerInput(a: ts.Expression, tainted: Taint): boolean {
   const segs = accessSegments(a)
   if (!segs || isPrincipalRef(a, tainted)) return false
   if (segs.some(seg => INPUT_SEGMENTS.has(seg))) return true
+  if (segs.length === 1 && invokedRoots(a).has(segs[0]!)) return false
   return rootBinding(a) === 'param' && tainted?.has(segs[0]!) === true
 }
 /**
@@ -234,17 +253,35 @@ function envelopeRoots(n: ts.Node): ReadonlySet<string> {
   return out
 }
 /**
- * A non-caller principal / context reference, purely by provenance (never identifier vocabulary): a framework context
- * root (`ctx.user.id`, `session.userId`); a server-populated member of a request envelope the scope reads caller input
- * through (`req.user.id` beside `req.body`); or, with caller taint known, any function-local root outside `tainted`
- * (`orgId` the caller never supplied). Module-level / imported constants and unknown provenance are never a principal.
+ * A non-caller principal / context reference, purely by caller-taint provenance (never identifier vocabulary). Only with
+ * caller taint known: a server-populated member of a request envelope the scope reads caller input through (`req.user.id`
+ * beside `req.body`), or any function-local root outside `tainted` (`ctx.user.id`, `orgId` the caller never supplied).
+ * Without taint the provenance is unknown and nothing is a principal (fail-closed); module-level constants never are.
  */
 export function isPrincipalRef(a: ts.Expression, tainted?: ReadonlySet<string>): boolean {
-  const segs = accessSegments(a)
+  const segs = tainted && accessSegments(a)
   if (!segs || segs.some(s => INPUT_SEGMENTS.has(s))) return false
   const root = segs[0]!
-  if (NON_CALLER_PARAMS.has(root) || (segs.length >= 3 && envelopeRoots(a).has(root))) return true
-  return tainted !== undefined && !tainted.has(root) && !isNonLocalConstant(a)
+  if (segs.length >= 3 && envelopeRoots(a).has(root)) return true
+  return !tainted.has(root) && !isNonLocalConstant(a)
+}
+const keyOf = (el: ts.BindingElement): string | undefined => {
+  const k = el.propertyName ?? el.name
+  return ts.isIdentifier(k) || ts.isStringLiteral(k) ? k.text : undefined
+}
+const namesOf = (n: ts.BindingName): string[] =>
+  ts.isIdentifier(n)
+    ? [n.text]
+    : n.elements.flatMap(e => (ts.isOmittedExpression(e) ? [] : namesOf(e.name)))
+/**
+ * Caller-tainted names an entry parameter binds. A destructured parameter that unpacks an input container
+ * (`{ ctx, input }`) carries caller data only through those containers; its sibling bindings are framework context.
+ * Any other parameter is caller data as a whole. Structural (the shared input-container slots), never parameter names.
+ */
+export function callerParamNames(p: ts.ParameterDeclaration): string[] {
+  if (!ts.isObjectBindingPattern(p.name)) return namesOf(p.name)
+  const inputs = p.name.elements.filter(el => INPUT_SEGMENTS.has(keyOf(el) ?? ''))
+  return inputs.length > 0 ? inputs.flatMap(el => namesOf(el.name)) : namesOf(p.name)
 }
 /** A caller-input reference: rooted at a `tainted` name when known, else read through an input container (`input.x`). */
 export function isCallerInputRef(a: ts.Expression, tainted?: ReadonlySet<string>): boolean {

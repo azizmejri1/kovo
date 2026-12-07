@@ -109,6 +109,8 @@ export interface RouteIRDiagnostics {
   readonly colocatedServerActions: number
   readonly unresolvedTrpcRefs: number
   readonly parseFailures: number
+  /** Guard labels clipped at `ROUTE_IR_GUARD_LABEL_BUDGETS` in this extraction (per-call, never process-global). */
+  readonly guardLabelClips: number
 }
 
 export interface RouteIRResult {
