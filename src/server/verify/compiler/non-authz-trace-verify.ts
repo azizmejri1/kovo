@@ -85,9 +85,11 @@ import type {
 } from '../../kernel/oracles/protocol-state-mass-premise.ts'
 import type { HostCanaryMintRecord } from '../../kernel/oracles/tenancy-canary.ts'
 import {
+  fileBoundaryAliasHint,
   nonAuthzFamilyScriptHint,
   nonAuthzOracleOverrideHint,
   normalizeComputeExprAlias,
+  normalizeQueryDiffAlias,
 } from './non-authz-script-hints.ts'
 import { resolveReceiptRule } from '../../oracle-spec.ts'
 import { isDecodedWrite } from './non-authz-decoded-op.ts'
@@ -493,8 +495,10 @@ const RULE_FAMILY: Readonly<Record<string, readonly [NonAuthzOracleFamily, NonAu
  */
 export function nonAuthzScriptUsageHint(vulnClass: string | null | undefined): string | null {
   const raw = (vulnClass ?? '').trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_')
-  const key = normalizeComputeExprAlias(raw) ?? raw
+  const key = normalizeComputeExprAlias(raw) ?? normalizeQueryDiffAlias(raw) ?? raw
   if (!key) return null
+  const fileHint = fileBoundaryAliasHint(key)
+  if (fileHint) return fileHint
   if (isNonAuthzOracle(key)) return nonAuthzFamilyScriptHint(NON_AUTHZ_ORACLE_FAMILY[key]!, key)
   const { rule } = resolveReceiptRule(key)
   const byRule = Object.hasOwn(RULE_FAMILY, rule) ? RULE_FAMILY[rule] : undefined

@@ -122,12 +122,14 @@ export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   "  - ctx.prove.headerContract({mode:'cors_credentialed_read', path, persona}) | ({mode:'open_redirect', path, param}): credentialed CORS / open redirects; ctx.prove.revocation({persona|arm, readRoute, revocation:{method,path}, effectRoute}): post-logout / rotation reuse of a revoked session.\n" +
   "  - ctx.prove.conservation({persona|arm, readRoute, leafPath:'json:$.balance', mutation:{method,path}, reset, count}): " +
   'race over-admission (serial twin + concurrent burst; values come only from host wire leaves); ' +
-  "ctx.prove.fileBoundary({mode:'out_of_root_read', persona, baseline, control, variant:{path:'..{{sentinelPath}}'}}) | " +
+  "ctx.prove.fileBoundary({mode:'out_of_root_read', persona, baseline, control, variant:{path:'<p>'}}) where <p> prefixes " +
+  "enough '../' segments to {{sentinelPath}} (e.g. '../../../..{{sentinelPath}}') or passes absolute {{sentinelPath}} | " +
   "({mode:'out_of_root_write'|'archive_slip', control, variant} with {{sentinelDir}}/{{fileNonce}}): path traversal / " +
   'zip slip, proven only by the host-planted lab FS sentinel; ' +
   "ctx.prove.authTakeover({persona|arm, baseline:{path}, control:{method,path,json}, transition:{method,path,json}, " +
-  'flawedParameter}): reset / OAuth / session-fixation / impersonation chains ' +
-  '(denied baseline -> paired control -> transition -> readback).\n' +
+  'flawedParameter}): reset / OAuth / session-fixation / impersonation chains (denied baseline B -> paired control N -> ' +
+  'transition T -> readback R). One logged-in low-priv persona; B is a read it is denied; N byte-identical to T minus ' +
+  'flawedParameter (>= 3 chars) and N must fail; no other persona traffic; R is automatic; 1 round.\n' +
   `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +
   "  - ctx.promoteCapability({exchangeId, leafPath:'json:$.token', target:'bearer'}): bind a leaked credential from a host-recorded response as a promoted arm, then pass it as arm for multi-hop token promotion (raw strings are refused)."
 /** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */
