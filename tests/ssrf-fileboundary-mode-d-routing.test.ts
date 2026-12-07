@@ -43,7 +43,13 @@ const blueprint = (vulnClass: string, oracleId?: string): string =>
 describe('ssrf / file-boundary Mode D recipes', () => {
   it('the ssrf recipe is ctx.prove.oob with readback / IMDS and never the blind sandbox mint', () => {
     const r = ssrfProveRecipe()
-    for (const token of ['ctx.prove.oob', '{{readbackJsonUrl}}', 'readback:', '{{imdsUrl}}', 'oracle: "ssrf"'])
+    for (const token of [
+      'ctx.prove.oob',
+      '{{readbackJsonUrl}}',
+      'readback:',
+      '{{imdsUrl}}',
+      'oracle: "ssrf"',
+    ])
       assert.ok(r.includes(token), token)
     assert.match(r, /omit scriptRunId and exchangeIds/)
     assert.match(r, /never ctx\.oob\.mint\(\)/)
@@ -51,25 +57,57 @@ describe('ssrf / file-boundary Mode D recipes', () => {
 
   it('the file-boundary recipe is ctx.prove.fileBoundary with the lab FS sentinel', () => {
     const r = fileBoundaryProveRecipe()
-    for (const token of ['ctx.prove.fileBoundary', '{{sentinelPath}}', 'out_of_root_read', 'archive_slip'])
+    for (const token of [
+      'ctx.prove.fileBoundary',
+      '{{sentinelPath}}',
+      'out_of_root_read',
+      'archive_slip',
+    ])
       assert.ok(r.includes(token), token)
   })
 
   it('resolves labels structurally (oracle, family, kind, sink class) and leaves other classes alone', () => {
-    for (const label of ['ssrf', 'SSRF via ctx.prove.oob', 'outbound_fetch', 'outbound_ssrf', 'outbound_ssrf_sink'])
+    for (const label of [
+      'ssrf',
+      'SSRF via ctx.prove.oob',
+      'outbound_fetch',
+      'outbound_ssrf',
+      'outbound_ssrf_sink',
+    ])
       assert.equal(boundaryProveRecipeOf(label), ssrfProveRecipe(), label)
-    assert.equal(boundaryProveRecipeOf(HIGH_IMPACT_KIND_META.outbound_fetch_url[1]), ssrfProveRecipe())
+    assert.equal(
+      boundaryProveRecipeOf(HIGH_IMPACT_KIND_META.outbound_fetch_url[1]),
+      ssrfProveRecipe(),
+    )
     assert.equal(boundaryProveRecipeOf('outbound_fetch_url'), ssrfProveRecipe())
-    for (const label of ['file_boundary', 'path_traversal', 'Zip-Slip', 'path_archive_write', 'path_archive'])
+    for (const label of [
+      'file_boundary',
+      'path_traversal',
+      'Zip-Slip',
+      'path_archive_write',
+      'path_archive',
+    ])
       assert.equal(boundaryProveRecipeOf(label), fileBoundaryProveRecipe(), label)
-    for (const label of ['sqli_boolean', 'idor', 'xxe', 'auth_state_machine', 'ssti', '', undefined])
+    for (const label of [
+      'sqli_boolean',
+      'idor',
+      'xxe',
+      'auth_state_machine',
+      'ssti',
+      '',
+      undefined,
+    ])
       assert.equal(boundaryProveRecipeOf(label), null, String(label))
   })
 })
 
 describe('blueprint briefs and Tier-0 hunter recipes', () => {
   it('ssrf / outbound_fetch blueprints route to Mode D ctx.prove.oob, not Mode B', () => {
-    for (const brief of [blueprint('ssrf'), blueprint('outbound_fetch'), blueprint('injection', 'ssrf')]) {
+    for (const brief of [
+      blueprint('ssrf'),
+      blueprint('outbound_fetch'),
+      blueprint('injection', 'ssrf'),
+    ]) {
       assert.ok(brief.includes(ssrfProveRecipe()))
       assert.doesNotMatch(brief, LEGACY_MODE_B)
       assert.doesNotMatch(brief, /submit the scriptRunId/)
@@ -77,7 +115,11 @@ describe('blueprint briefs and Tier-0 hunter recipes', () => {
   })
 
   it('file_boundary / path_traversal blueprints route to Mode D ctx.prove.fileBoundary', () => {
-    for (const brief of [blueprint('path_traversal'), blueprint('file_boundary'), blueprint('lfi')]) {
+    for (const brief of [
+      blueprint('path_traversal'),
+      blueprint('file_boundary'),
+      blueprint('lfi'),
+    ]) {
       assert.ok(brief.includes(fileBoundaryProveRecipe()))
       assert.doesNotMatch(brief, LEGACY_MODE_B)
     }
@@ -88,8 +130,14 @@ describe('blueprint briefs and Tier-0 hunter recipes', () => {
   })
 
   it('hyp/* units of outbound / path sinks carry the matching recipe', () => {
-    assert.equal(hypothesisUnitRecipe('outbound_ssrf', new Set(['outbound_ssrf_sink'])), ` ${ssrfProveRecipe()}`)
-    assert.equal(hypothesisUnitRecipe('high_impact', new Set(['outbound_fetch_url'])), ` ${ssrfProveRecipe()}`)
+    assert.equal(
+      hypothesisUnitRecipe('outbound_ssrf', new Set(['outbound_ssrf_sink'])),
+      ` ${ssrfProveRecipe()}`,
+    )
+    assert.equal(
+      hypothesisUnitRecipe('high_impact', new Set(['outbound_fetch_url'])),
+      ` ${ssrfProveRecipe()}`,
+    )
     assert.equal(
       hypothesisUnitRecipe('high_impact', new Set(['path_archive_write'])),
       ` ${fileBoundaryProveRecipe()}`,
@@ -99,7 +147,13 @@ describe('blueprint briefs and Tier-0 hunter recipes', () => {
 })
 
 describe('unit sink dossiers', () => {
-  const hyp = (id: string, kind: string, family: string, oracle: string, line: number): CompiledSinkHypothesis => ({
+  const hyp = (
+    id: string,
+    kind: string,
+    family: string,
+    oracle: string,
+    line: number,
+  ): CompiledSinkHypothesis => ({
     id,
     family: family as CompiledSinkHypothesis['family'],
     kind: kind as CompiledSinkHypothesis['kind'],
@@ -142,16 +196,28 @@ describe('unit sink dossiers', () => {
 })
 
 describe('oob_external_blind_webhook_only stage preservation', () => {
-  const receiptReason = 'oob_external_blind_webhook_only: no K4 boundary tier (readback / IMDS) on the carrier.'
+  const receiptReason =
+    'oob_external_blind_webhook_only: no K4 boundary tier (readback / IMDS) on the carrier.'
 
   for (const failedStage of ['receipt_unbuildable', 'baseline_unhealthy', 'claims_missing']) {
     it(`a ${failedStage} relabel keeps the exact boundary stage + Mode D pivot`, () => {
-      const verdict = { reason: failedStage, rejectedBy: 'receipt', detail: `Host proof rejected: ${receiptReason}` }
+      const verdict = {
+        reason: failedStage,
+        rejectedBy: 'receipt',
+        detail: `Host proof rejected: ${receiptReason}`,
+      }
       const out = withOobBoundaryPivot(
-        { codes: { failedStage, rejectedBy: 'receipt' }, diag: { usageHint: 'generic' }, adj: null },
+        {
+          codes: { failedStage, rejectedBy: 'receipt' },
+          diag: { usageHint: 'generic' },
+          adj: null,
+        },
         [verdict, null, 'kernel rejected script'],
       )
-      assert.deepEqual(out.codes, { failedStage: 'oob_external_blind_webhook_only', rejectedBy: 'receipt' })
+      assert.deepEqual(out.codes, {
+        failedStage: 'oob_external_blind_webhook_only',
+        rejectedBy: 'receipt',
+      })
       assert.equal(out.diag.usageHint, OOB_BLIND_WEBHOOK_PIVOT_HINT)
       assert.equal(out.adj, null)
     })
@@ -160,7 +226,11 @@ describe('oob_external_blind_webhook_only stage preservation', () => {
   it('an adjudicated rejection carrying the code gets the pivot as its recovery hint', () => {
     const adj = { reason: receiptReason, rejectedBy: 'oob_custody', recoveryHint: 'generic' }
     const out = withOobBoundaryPivot(
-      { codes: { failedStage: 'transcript_adjudication_rejected', rejectedBy: 'oob_custody' }, diag: {}, adj },
+      {
+        codes: { failedStage: 'transcript_adjudication_rejected', rejectedBy: 'oob_custody' },
+        diag: {},
+        adj,
+      },
       [{ reason: 'receipt_unbuildable' }, adj, receiptReason],
     )
     assert.equal(out.codes.failedStage, 'oob_external_blind_webhook_only')
@@ -174,7 +244,11 @@ describe('oob_external_blind_webhook_only stage preservation', () => {
   })
 
   it('never fires on other rejections or embedded sub-tokens (0 FP)', () => {
-    const rejection = { codes: { failedStage: 'receipt_unbuildable', rejectedBy: 'receipt' }, diag: {}, adj: null }
+    const rejection = {
+      codes: { failedStage: 'receipt_unbuildable', rejectedBy: 'receipt' },
+      diag: {},
+      adj: null,
+    }
     const fields = [{ reason: 'receipt_unbuildable', detail: 'oob_missing_inert_control' }, null, 7]
     assert.equal(withOobBoundaryPivot(rejection, fields), rejection)
     assert.equal(oobBoundaryStageOf(['xoob_external_blind_webhook_only_y']), null)

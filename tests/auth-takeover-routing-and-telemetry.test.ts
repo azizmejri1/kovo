@@ -152,7 +152,10 @@ describe('auth-takeover recipe in dossiers, hunter briefs and the auditor lane',
       hypothesisUnitRecipe('high_impact', new Set(['auth_state_transition'])),
       /authTakeover/,
     )
-    assert.match(hypothesisUnitRecipe('high_impact', new Set(['outbound_fetch_url'])), /ctx\.prove\.oob/)
+    assert.match(
+      hypothesisUnitRecipe('high_impact', new Set(['outbound_fetch_url'])),
+      /ctx\.prove\.oob/,
+    )
     const brief = blueprintBrief({
       vulnClass: 'account_takeover',
       origin: ORIGIN,

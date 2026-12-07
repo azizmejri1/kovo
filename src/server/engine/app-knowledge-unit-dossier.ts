@@ -116,7 +116,9 @@ function familyModeDProveRecipe(family: string): string | null {
  * hypothesis, keyed by its family, kind, or suggested oracle (a `high_impact` family carries both shapes by kind).
  */
 const boundaryRecipeOf = (h: CompiledSinkHypothesis): string | null =>
-  boundaryProveRecipeOf(h.family) ?? boundaryProveRecipeOf(h.kind) ?? boundaryProveRecipeOf(h.suggestedOracle)
+  boundaryProveRecipeOf(h.family) ??
+  boundaryProveRecipeOf(h.kind) ??
+  boundaryProveRecipeOf(h.suggestedOracle)
 
 function renderHypothesisBlock(
   h: CompiledSinkHypothesis,

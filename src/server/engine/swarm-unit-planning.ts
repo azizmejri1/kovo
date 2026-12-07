@@ -309,7 +309,8 @@ export function boundaryProveRecipeOf(label: string | null | undefined): string 
   const t = label?.trim().toLowerCase().split(' ')[0] ?? ''
   if (!t) return null
   const sinkClass = sinkClassOfKind(t)
-  if (t === 'ssrf' || t.startsWith('outbound_') || sinkClass === 'outbound_fetch') return ssrfProveRecipe()
+  if (t === 'ssrf' || t.startsWith('outbound_') || sinkClass === 'outbound_fetch')
+    return ssrfProveRecipe()
   if (fileBoundaryAliasHint(t) !== null || t === 'path_archive' || sinkClass === 'path_archive')
     return fileBoundaryProveRecipe()
   return null
@@ -357,7 +358,7 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
               ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ script }); ${boundary} ` +
                 'On reject follow its nextHint. complete() only after a verify_finding verdict.'
               : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
-              'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
+                'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
   ]
     .filter(Boolean)
     .join('\n')
