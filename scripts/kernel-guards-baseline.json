@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 94,
-    "totalBytes": 2802475,
+    "totalBytes": 2804168,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -204,7 +204,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/dual-principal-binding.ts": {
-      "bytes": 26194,
+      "bytes": 27888,
       "longLines": 0,
       "maxLineLength": 133,
       "is2xxCopies": 0,

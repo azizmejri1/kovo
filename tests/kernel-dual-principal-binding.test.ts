@@ -1,7 +1,7 @@
 // @kernel @fixes V11-M6A
 /**
  * V11-M6A K4 Dual-Principal Binding Witness (`dual_principal_binding`) + `ctx.prove.bindingHijack` E2E suite.
- * Covers structural invariants for `invite_hijack` & `oauth_state_swap`, all 7 `r305-k4-*.json` FP bypass pins,
+ * Covers structural invariants for `invite_hijack` & `oauth_state_swap`, all 8 `r305-k4-*.json` FP bypass pins,
  * regression pins (`k4-identity-binding-consented-invite-fp` & pre-anchor membership grant), hints, and live RPC.
  */
 import assert from 'node:assert/strict'
@@ -286,6 +286,56 @@ test('FP invite_hijack: recipient binding, bogus control, window consent, persis
       invMints(),
     ],
     [
+      'invite_addressed_to_attacker',
+      [
+        mk('pu', 0, 'mallory', 'PATCH', '/me', 200, {
+          q: { email: RECIP.toUpperCase() },
+          r: { ok: true },
+        }),
+        ...base,
+      ],
+      {},
+      invMints(),
+    ],
+    [
+      'invite_addressed_to_attacker',
+      [
+        mk('ph', 0, 'mallory', 'POST', '/me/verify', 200, {
+          h: { 'x-user-email': RECIP },
+          r: { ok: true },
+        }),
+        ...base,
+      ],
+      {},
+      invMints(),
+    ],
+    [
+      'actor_side_channel_in_window',
+      [
+        ...base.slice(0, 4),
+        mk('sj', 5, 'mallory', 'POST', '/workspaces/ws-a/join', 200, {
+          q: { displayName: CANARY },
+          r: { ok: true },
+        }),
+        { ...base[4]!, seq: 6 },
+      ],
+      {},
+      invMints(),
+    ],
+    [
+      'actor_side_channel_in_window',
+      [
+        ...base.slice(0, 4),
+        mk('aj', 5, null, 'POST', '/workspaces/ws-a/join', 201, {
+          q: { displayName: CANARY },
+          r: { ok: true },
+        }),
+        { ...base[4]!, seq: 6 },
+      ],
+      {},
+      invMints(),
+    ],
+    [
       'binding_not_persisted',
       patch(base, 'after', { r: { members: [{ id: 'mem_alice' }] } }),
       {},
@@ -360,6 +410,19 @@ test('TP & FP oauth_state_swap: actor-only state provenance, anon denial, persis
     ['callback_not_successful', patch(base, 'cb', { rh: { location: '/login' } }), {}],
     ['binding_not_persisted', patch(base, 'after', { r: { id: 'usr_alice', identities: [] } }), {}],
     ['principal_not_distinct', base, { actorPrincipal: 'alice' }],
+    [
+      'actor_side_channel_in_window',
+      [
+        ...base.slice(0, 3),
+        mk('ml', 4, 'mallory', 'POST', '/account/identities', 201, {
+          q: { subject: CANARY },
+          r: { ok: true },
+        }),
+        { ...base[3]!, seq: 5 },
+        { ...base[4]!, seq: 6 },
+      ],
+      {},
+    ],
   ]
   for (const [code, exs, p] of cases) expectRej(run(exs, oauthClaim(p), oauthMints()), code)
   expectRej(evaluateDualPrincipalBindingOracle(null as never), 'input_malformed')
@@ -438,9 +501,10 @@ const REQUIRED_PINS: readonly (readonly [string, string])[] = [
   ['r305-k4-oauth-state-victim-minted-fp', 'state_victim_minted'],
   ['r305-k4-binding-not-persisted-fp', 'binding_not_persisted'],
   ['r305-k4-oauth-unauthenticated-callback-fp', 'unauthenticated_callback_accepted'],
+  ['r305-k4-review-actor-side-channel-join-fp', 'actor_side_channel_in_window'],
 ]
 
-test('parity corpus r305-k4-*.json: all 7 rejecting FP bypass pins reject at their exact kernel stage', () => {
+test('parity corpus r305-k4-*.json: all 8 rejecting FP bypass pins reject at their exact kernel stage', () => {
   for (const [pinId, expectedCode] of REQUIRED_PINS) {
     const doc = loadCorpus(pinId)
     assert.equal(doc.id, pinId)

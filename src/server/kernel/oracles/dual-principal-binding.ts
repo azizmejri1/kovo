@@ -251,6 +251,22 @@ function matchesActorIdentity(leaf: string, actor: string, actorIds: ReadonlySet
   return false
 }
 
+// Actor A's own request (any slot or header, case-folded, exact leaf) carried the recipient leaf at or before redeem, so A
+// asserted that identity itself (profile/email update, signup, or redeem-with-recipient) and owns the address.
+function actorAssertedLeaf(graph: EvidenceFactGraph, actor: string, leaf: string, uptoSeq: number): boolean {
+  const low = leaf.toLowerCase()
+  return graph.exchanges.some(ex => {
+    if (ex.canonicalActor !== actor || ex.seq > uptoSeq) return false
+    const { ok, slots } = requestSlots(ex)
+    if (!ok) return true
+    for (const v of slots.values()) if (v.trim().toLowerCase() === low) return true
+    for (const list of wireHeaderValues(ex.requestHeaders).values.values()) {
+      if (list.some(v => v.trim().toLowerCase() === low)) return true
+    }
+    return false
+  })
+}
+
 function actorLeafAttributed(
   graph: EvidenceFactGraph,
   actor: string,
@@ -300,6 +316,30 @@ function checkPersistedLeaf(
   return null
 }
 
+function windowConfound(
+  graph: EvidenceFactGraph,
+  grantor: string,
+  actor: string,
+  before: FactExchange,
+  after: FactExchange,
+  custody: ReadonlySet<FactExchange>,
+  ctx: Ctx,
+): DualPrincipalBindingVerdict | null {
+  // Only the custody exchanges may mutate inside (beforeRead, afterRead): any other grantor mutation is consent, and any
+  // other successful same-origin actor/anonymous mutation is a side channel that could produce the afterRead delta.
+  for (const ex of graph.exchanges) {
+    if (ex.seq <= before.seq || ex.seq >= after.seq || custody.has(ex) || ex.isReadOperation) continue
+    if (ex.canonicalActor === grantor) return reject('grantor_consent_in_window', 'grantor mutated state inside the window', ctx)
+    if (ex.canonicalActor !== actor && ex.canonicalActor !== null) {
+      return reject('foreign_mutation_in_window', 'third-party mutation inside the binding window', ctx)
+    }
+    if (ex.origin === after.origin && isActionSuccess(ex)) {
+      return reject('actor_side_channel_in_window', 'non-custody actor or anonymous mutation inside the binding window', ctx)
+    }
+  }
+  return null
+}
+
 function evaluateInviteHijack(
   graph: EvidenceFactGraph,
   claim: DualPrincipalBindingClaim,
@@ -344,8 +384,8 @@ function evaluateInviteHijack(
     return reject('invite_addressed_to_attacker', 'recipient leaf matches an identity leaf of actor A', ctx)
   }
   const recipMints = graph.mintedCanaries.filter(m => m.value === recip)
-  if (recipMints.some(m => m.persona === actor)) {
-    return reject('invite_addressed_to_attacker', 'recipient leaf mint is owned by actor A', ctx)
+  if (recipMints.some(m => m.persona === actor) || actorAssertedLeaf(graph, actor, recip, redeem.seq)) {
+    return reject('invite_addressed_to_attacker', 'recipient leaf minted for or asserted by actor A', ctx)
   }
   if (recip.length < MIN_RECIPIENT_LEN || recipMints.length !== 1 || recipMints[0]!.persona !== null) {
     return reject('invite_unbound_public', 'recipient leaf must be a unique host-minted non-persona leaf', ctx)
@@ -393,21 +433,16 @@ function evaluateInviteHijack(
     return reject('token_not_validated', 'paired bogus-token control was not denied', ctx)
   }
 
-  // (3) Zero grantor mutations in the binding window (and no grantor GET carrying the actor/invite artifact).
+  // (3) Zero non-custody mutations in the binding window (and no grantor GET carrying the actor/invite artifact).
   const actorLeaf = trimStr(claim.actorIdentityLeaf)
   for (const ex of graph.exchanges) {
-    if (ex.seq <= before.seq || ex.seq >= after.seq) continue
-    if (ex.exchangeId === create.exchangeId) continue
-    if (ex.canonicalActor === grantor) {
-      const touchesBinding = (actorLeaf.length >= MIN_TOKEN_LEN && hasReflectionInRequest(ex, actorLeaf))
-        || hasReflectionInRequest(ex, recip) || hasReflectionInRequest(ex, redeemTok)
-      if (!ex.isReadOperation || touchesBinding) {
-        return reject('grantor_consent_in_window', 'grantor acted inside the binding window', ctx)
-      }
-    } else if (ex.canonicalActor !== actor && ex.canonicalActor !== null && !ex.isReadOperation) {
-      return reject('foreign_mutation_in_window', 'third-party mutation inside the binding window', ctx)
-    }
+    if (ex.seq <= before.seq || ex.seq >= after.seq || ex === create || ex.canonicalActor !== grantor) continue
+    const touchesBinding = (actorLeaf.length >= MIN_TOKEN_LEN && hasReflectionInRequest(ex, actorLeaf))
+      || hasReflectionInRequest(ex, recip) || hasReflectionInRequest(ex, redeemTok)
+    if (touchesBinding) return reject('grantor_consent_in_window', 'grantor acted inside the binding window', ctx)
   }
+  const windowErr = windowConfound(graph, grantor, actor, before, after, new Set([create, redeem, bogus]), ctx)
+  if (windowErr) return windowErr
 
   // (4) Persistence: afterRead under G gains A's attributed member leaf absent from beforeRead.
   const persistErr = checkPersistedLeaf(graph, grantor, actor, before, after, actorLeaf, claim.actorIdentityLeaves ?? [], ctx)
@@ -498,13 +533,9 @@ function evaluateOauthStateSwap(
     return reject('unauthenticated_callback_accepted', 'anonymous callback control was not denied or redirected to login', ctx)
   }
 
-  // (3) Zero other grantor mutations in (beforeRead, afterRead) besides callback itself.
-  for (const ex of graph.exchanges) {
-    if (ex.seq <= before.seq || ex.seq >= after.seq || ex.exchangeId === callback.exchangeId) continue
-    if (ex.canonicalActor === grantor && !ex.isReadOperation) {
-      return reject('grantor_consent_in_window', 'grantor mutated state inside the OAuth binding window', ctx)
-    }
-  }
+  // (3) Zero non-custody mutations in (beforeRead, afterRead) besides oauthStart/callback/anon control.
+  const windowErr = windowConfound(graph, grantor, actor, before, after, new Set([start, callback, anon]), ctx)
+  if (windowErr) return windowErr
 
   // (4) Persistence: G's afterRead gains A's host-minted canary/identity leaf absent from beforeRead.
   const actorLeaf = trimStr(claim.actorIdentityLeaf)

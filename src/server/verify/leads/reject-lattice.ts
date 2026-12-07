@@ -162,6 +162,8 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   flawed_parameter_missing: I,
   custody_step_missing: I,
   custody_step_aliased: I,
+  mode_invalid: I,
+  readback_truncated: I,
   readback_not_read: I,
   transition_missing_flawed_parameter: I,
   credential_swap_unattested: I,
