@@ -56,7 +56,7 @@ import {
   unauditedHypothesisTargets,
   type EmittedFamilyTargets,
 } from './code-auditor-nudges.ts'
-import { createContextCompactor } from './context-compactor.ts'
+import { createContextCompactor, workerCompactorSeams } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
 import {
   failedTurnEntry,
@@ -619,6 +619,10 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
   const compactor = createContextCompactor({
     triggerTokens: budget.compactTriggerTokens,
     targetTokens: budget.compactTargetTokens,
+    ...workerCompactorSeams(
+      (k, d) => host.onEvent(k, { workerId, ...d }),
+      'swarm.code_auditor.compactor',
+    ),
   })
   const toolNames = opts.toolNames ?? CODE_AUDITOR_TOOL_NAMES
   const idleNudge = idleTurnNudge(toolNames)

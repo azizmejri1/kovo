@@ -420,3 +420,18 @@ export function resolveAssignmentLeaseBudgetWith(
     ...(rawRequested !== undefined ? { requestedMs: rawRequested } : {}),
   }
 }
+
+// kovo-cap: physical:durability ceilings — overflow is counted and emitted (fold `evicted`, continuation `stored:false`)
+/** Lossless compactor anchors pinned across folds (LRU-evicted oldest first; `evicted` rides every fold event). */
+export const LOSSLESS_ANCHOR_CEILINGS = Object.freeze({
+  handles: 64,
+  victims: 32,
+  rejections: 12,
+  readFiles: 64,
+  rangesPerFile: 6,
+})
+// kovo-cap: physical:anchor scan recursion — tool results nest handles shallowly; deeper subtrees are counted
+/** Max nesting depth the lossless anchor scan walks per tool result (`depthTruncated` rides every fold event). */
+export const COMPACTOR_ANCHOR_SCAN_DEPTH = 4
+/** Rows of one run's continuation ledger (a refused pair emits `stored: false` on its seam event). */
+export const CONTINUATION_LEDGER_MAX_ROWS = 4_000

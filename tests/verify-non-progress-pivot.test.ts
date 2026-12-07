@@ -7,6 +7,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import {
+  CONTINUATION_EXHAUSTED_PAIR,
+  CONTINUATION_OUTCOME_RECORDED_EVENT,
+  CONTINUATION_PAIR_SKIPPED_EVENT,
+} from '../src/server/engine/scan-continuation-ledger.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
 import {
   createVerifyNonProgressTracker,
@@ -75,6 +80,7 @@ const scriptCall = (i: number): SwarmWorkerAction => ({
 async function runWorker(
   calls: readonly SwarmWorkerAction[],
   verdictOf: (call: SwarmWorkerAction, n: number) => Verdict,
+  blackboard = new SwarmBlackboard(),
 ) {
   const executed: SwarmWorkerAction[] = []
   const results: string[] = []
@@ -100,7 +106,7 @@ async function runWorker(
         : rejectResult(verifyExecutions % 2 ? 'claims_missing' : 'probe_unhealthy')
     },
     host: {
-      blackboard: new SwarmBlackboard(),
+      blackboard,
       knowledge: buildAppKnowledgeIndex({ routes: [] }),
       routeCatalog: '',
       spawnWorker: () => ({ accepted: false, reason: 'test' }),
@@ -253,4 +259,39 @@ test('Mode A citations resolve to the cited exchange endpoint; ids from differen
     tracker.observe(other, JSON.stringify({ ok: false, error: 'TOOL_FAILED' }))
   assert.equal(tracker.precheck(other), null)
   assert.ok(seams.some(s => s.kind === VERIFY_NON_PROGRESS_CAPPED_EVENT))
+})
+
+test('a pair exhausted by one worker is answered unexecuted for every later worker of the same run', async () => {
+  const blackboard = new SwarmBlackboard()
+  const first = await runWorker(
+    Array.from({ length: STOP }, (_, i) => reproducerCall(i)),
+    () => 'reject',
+    blackboard,
+  )
+  assert.equal(first.verifyExecutions, STOP)
+  const recorded = ofKind(first.seams, CONTINUATION_OUTCOME_RECORDED_EVENT)
+  assert.equal(recorded.length, STOP)
+  assert.equal(recorded[STOP - 1]!.detail.outcome, 'exhausted_structural')
+  assert.equal(recorded[STOP - 1]!.detail.operationKey, `${ORIGIN} POST /api/search`)
+  assert.equal(recorded[STOP - 1]!.detail.stored, true)
+  assert.equal(recorded[STOP - 1]!.detail.upgraded, true)
+  for (const r of recorded.slice(0, STOP - 1)) assert.equal(r.detail.outcome, 'transient_retryable')
+
+  const later = await runWorker(
+    [reproducerCall(200), reproducerCall(201, '/api/orders')],
+    () => 'reject',
+    blackboard,
+  )
+  assert.equal(later.verifyExecutions, 1, 'only the fresh pair reaches the executor')
+  assert.equal(later.results[0]!.failureCode, CONTINUATION_EXHAUSTED_PAIR)
+  assert.equal(later.results[0]!.verified, false)
+  assert.notEqual(later.results[1]!.failureCode, CONTINUATION_EXHAUSTED_PAIR)
+  const skipped = ofKind(later.seams, CONTINUATION_PAIR_SKIPPED_EVENT)
+  assert.deepEqual(
+    skipped.map(s => [s.detail.operationKey, s.detail.oracle]),
+    [[`${ORIGIN} POST /api/search`, 'sqli_boolean']],
+  )
+
+  const otherRun = await runWorker([reproducerCall(300)], () => 'reject')
+  assert.equal(otherRun.verifyExecutions, 1, 'a different run never inherits the exhausted pair')
 })

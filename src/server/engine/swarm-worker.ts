@@ -28,7 +28,20 @@ import {
 } from '../core/budgets/run-safety-budgets-llm.ts'
 import { DEFAULT_PROVIDER } from '../../domain.ts'
 import { resolveProviderRuntimePolicy, type ContextBudget } from '../provider-runtime-policy.ts'
-import { createContextCompactor, type ContextTurnUsage } from './context-compactor.ts'
+import {
+  createContextCompactor,
+  workerCompactorSeams,
+  type ContextTurnUsage,
+  type LosslessAnchorLedger,
+} from './context-compactor.ts'
+import {
+  classifyContinuationOutcome,
+  continuationSkipResult,
+  CONTINUATION_OUTCOME_RECORDED_EVENT,
+  CONTINUATION_PAIR_SKIPPED_EVENT,
+  scanContinuationLedgerFor,
+  type ScanContinuationLedger,
+} from './scan-continuation-ledger.ts'
 import { fitPagedToolResult, resolveToolResultBytes } from './source-tools.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
@@ -381,6 +394,51 @@ interface LoopState {
   readonly nonProgress: ReturnType<typeof createVerifyNonProgressTracker>
   /** `SwarmContextBudget.toolResultBytes`: the host-served `repo_search` result budget. */
   readonly toolResultBytes: number
+  /** Pinned compactor anchors (resolves a verify call's cited handles to its operation key). */
+  readonly anchors: LosslessAnchorLedger
+  /** Run continuation ledger: exhausted `(operationKey, oracle)` pairs are answered without executing. */
+  readonly continuation: ScanContinuationLedger
+  readonly seam: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+}
+
+const VERIFY_FINDING_TOOL = 'verify_finding'
+
+/** Pre-dispatch: a verify pair an earlier pass proved exhausted is refused without executing (`null` = execute). */
+function continuationPrecheck(action: SwarmWorkerAction, state: LoopState): string | null {
+  if (action.tool !== VERIFY_FINDING_TOOL) return null
+  const { tool: _t, callId: _c, ...args } = action
+  const operationKey = state.anchors.opKeyOf(args)
+  const oracle = str(action.oracle)?.toLowerCase() ?? 'auto'
+  if (!state.continuation.shouldSkip(operationKey, oracle)) return null
+  state.seam(CONTINUATION_PAIR_SKIPPED_EVENT, { operationKey, oracle })
+  return continuationSkipResult(operationKey, oracle)
+}
+
+/**
+ * Post-dispatch: persist the verify outcome class of `(operationKey, oracle)`. Takes the non-progress-annotated result
+ * (its `nonProgress` stop block is what marks the pair `exhausted_structural`), never the raw kernel verdict.
+ */
+function recordContinuationOutcome(
+  action: SwarmWorkerAction,
+  result: string,
+  state: LoopState,
+): void {
+  if (action.tool !== VERIFY_FINDING_TOOL) return
+  const classified = classifyContinuationOutcome(result)
+  if (!classified) return
+  const { tool: _t, callId: _c, ...args } = action
+  const parsed = JSON.parse(result) as Record<string, unknown>
+  const operationKey = state.anchors.opKeyOf(args, parsed)
+  const oracle = str(action.oracle)?.toLowerCase() ?? 'auto'
+  const res = state.continuation.record({ operationKey, oracle, outcome: classified.outcome })
+  state.seam(CONTINUATION_OUTCOME_RECORDED_EVENT, {
+    operationKey,
+    oracle,
+    outcome: res.outcome,
+    reasonCode: classified.reasonCode,
+    stored: res.stored,
+    upgraded: res.upgraded,
+  })
 }
 
 function handleHostTool(
@@ -471,7 +529,7 @@ async function executeAction(
   action: SwarmWorkerAction,
   state: LoopState,
 ): Promise<string> {
-  const hosted = handleHostTool(spec, host, action, state)
+  const hosted = handleHostTool(spec, host, action, state) ?? continuationPrecheck(action, state)
   if (hosted !== null) return hosted
   let outcome: string | SwarmToolOutcome
   try {
@@ -483,6 +541,7 @@ async function executeAction(
   const raw = typeof outcome === 'string' ? outcome : outcome.result
   state.guard.observe(action, raw)
   const result = state.nonProgress.observe(action, raw)
+  recordContinuationOutcome(action, result, state)
   if (typeof outcome === 'string') return result
   for (const id of outcome.attestedTenantIds ?? []) host.blackboard.attestTenant(id)
   for (const o of outcome.observations ?? []) host.blackboard.ingestObservation(o)
@@ -521,8 +580,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
   const compactor = createContextCompactor({
     triggerTokens: budget.compactTriggerTokens,
     targetTokens: budget.compactTargetTokens,
-    onFold: ev => seam('swarm.compactor.folded', { ...ev }),
-    onAmnesiaReread: () => seam('swarm.compactor.amnesia_rereads', {}),
+    ...workerCompactorSeams(seam, 'swarm.compactor'),
   })
   let calibratedTurns = 0
   const system = renderSystemPrompt(host)
@@ -548,6 +606,9 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     guard: createUnverifiedAnomalyGuard(host.knowledge.surface.rolePremises, host.personas),
     nonProgress: createVerifyNonProgressTracker(seam),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
+    anchors: compactor.anchors(),
+    continuation: scanContinuationLedgerFor(host.blackboard),
+    seam,
   }
   let turnsUsed = 0,
     actionsExecuted = 0,
