@@ -120,8 +120,6 @@ export interface ExecuteAutorizeReplayDeps {
   readonly shouldStop?: () => string | null
   readonly onCounter?: (name: AutorizeReplayCounter, delta: number) => void
   readonly now?: () => number
-  /** Replay lanes; default `resolveAutorizePoolConcurrency(allowedOrigins)`. */
-  readonly concurrency?: number
 }
 
 export interface AutorizeReplayResult {
@@ -413,7 +411,7 @@ export async function executeAutorizeReplay(
   }
   const perFrame = await mapAutorizePool(
     templates,
-    deps.concurrency ?? resolveAutorizePoolConcurrency(deps.allowedOrigins),
+    resolveAutorizePoolConcurrency(deps.allowedOrigins),
     replayFrame,
     () => {
       if (!stopped()) return false
