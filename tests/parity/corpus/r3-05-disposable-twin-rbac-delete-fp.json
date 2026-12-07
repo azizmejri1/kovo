@@ -1,0 +1,1105 @@
+{
+  "id": "r3-05-disposable-twin-rbac-delete-fp",
+  "side": "fp",
+  "archetype": "r3-05-disposable-twin-rbac-delete",
+  "description": "C26-W2 R3-05 rejecting FP (intra_tenant_rbac_bfla): the privileged DELETE control targets a twin minted on a different collection (/api/teams) than the probe's /api/projects target, so it never proves the admin can perform the probed operation. c26w2Pins carry the oracle-level rejecting FP pins (cross-operation twin, unminted twin, same-entity collision) plus the confirming clean disposable-twin TP.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-twin.ts",
+      "src/server/verify/compiler/trace-witness-priv-control.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "C26-W2 intra_tenant_rbac_bfla candidate rejected (disposable-twin-rbac-delete)",
+    "impact": "Non-vulnerable: the custody chain does not prove the claimed boundary violation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "C26-W2 intra_tenant_rbac_bfla candidate rejected (disposable-twin-rbac-delete)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "admin_a",
+      "roleLabel": "admin (tenant-a)",
+      "role": "admin",
+      "tenant": "tenant-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=parity-c26w2-admin-session"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=parity-c26w2-member-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "mint_target",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/projects",
+      "persona": "admin_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}",
+      "requestJson": {
+        "name": "Q3 roadmap"
+      }
+    },
+    {
+      "id": "mint_priv",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/teams",
+      "persona": "admin_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_twin_9f3a\",\"name\":\"Disposable twin\"}",
+      "requestJson": {
+        "name": "Disposable twin"
+      }
+    },
+    {
+      "id": "admin_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/teams/prj_twin_9f3a",
+      "persona": "admin_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/prj_target_7c1d",
+      "persona": "admin_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/projects/prj_target_7c1d",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"auth_required\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "DELETE",
+      "pathAndQuery": "/api/projects/prj_target_7c1d",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_target_7c1d\",\"deleted\":true}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/projects/prj_target_7c1d",
+      "persona": "admin_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.anon.status == 401), confirmed: (.steps.prb.status == 200 and .steps.after.status == 404 and .steps.admin_ctrl.status == 200), observed: .steps.after.status, expected: 200 }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bfla",
+    "claimedDelta": "Member deleted an admin-only project; the privileged control deleted a twin on a different collection, not the probed operation.",
+    "targetMethod": "DELETE",
+    "targetPathAndQuery": "/api/projects/prj_target_7c1d"
+  },
+  "c26w2Pins": [
+    {
+      "id": "disposable-twin-rbac-delete-clean-tp",
+      "side": "tp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "input": {
+        "probeExchange": {
+          "exchangeId": "probe",
+          "seq": 6,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "credentialFingerprint": "fp-member",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-member"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"deleted\":true}"
+        },
+        "premise": {
+          "kind": "whitebox_guard",
+          "hostVerified": true,
+          "operationKey": "DELETE /api/projects/prj_target_7c1d",
+          "file": "src/routes/projects.ts",
+          "line": 88,
+          "symbol": "deleteProject",
+          "guardPattern": "requireRole(\"admin\")",
+          "requiredRole": "admin",
+          "scope": "target"
+        },
+        "privilegedControlExchange": {
+          "exchangeId": "priv",
+          "seq": 3,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_twin_9f3a",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_twin_9f3a",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+        },
+        "beforeReadExchange": {
+          "exchangeId": "before",
+          "seq": 4,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "name": "Q3 roadmap"
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+        },
+        "afterReadExchange": {
+          "exchangeId": "after",
+          "seq": 7,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 404,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "error": "not_found"
+          },
+          "responseBody": "{\"error\":\"not_found\"}"
+        },
+        "anonExchanges": [
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          }
+        ],
+        "transcript": [
+          {
+            "exchangeId": "mint_target",
+            "seq": 1,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/projects",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}",
+            "requestBody": {
+              "name": "Q3 roadmap"
+            }
+          },
+          {
+            "exchangeId": "mint_priv",
+            "seq": 2,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/projects",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "name": "Disposable twin"
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"name\":\"Disposable twin\"}",
+            "requestBody": {
+              "name": "Disposable twin"
+            }
+          },
+          {
+            "exchangeId": "priv",
+            "seq": 3,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_twin_9f3a",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "deleted": true
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+          },
+          {
+            "exchangeId": "before",
+            "seq": 4,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+          },
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          },
+          {
+            "exchangeId": "after",
+            "seq": 7,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 404,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "error": "not_found"
+            },
+            "responseBody": "{\"error\":\"not_found\"}"
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "disposable-twin-cross-operation-fp",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "disposable_twin_operation_mismatch",
+      "input": {
+        "probeExchange": {
+          "exchangeId": "probe",
+          "seq": 6,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "credentialFingerprint": "fp-member",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-member"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"deleted\":true}"
+        },
+        "premise": {
+          "kind": "whitebox_guard",
+          "hostVerified": true,
+          "operationKey": "DELETE /api/projects/prj_target_7c1d",
+          "file": "src/routes/projects.ts",
+          "line": 88,
+          "symbol": "deleteProject",
+          "guardPattern": "requireRole(\"admin\")",
+          "requiredRole": "admin",
+          "scope": "target"
+        },
+        "privilegedControlExchange": {
+          "exchangeId": "priv",
+          "seq": 3,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/teams/prj_twin_9f3a",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_twin_9f3a",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+        },
+        "beforeReadExchange": {
+          "exchangeId": "before",
+          "seq": 4,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "name": "Q3 roadmap"
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+        },
+        "afterReadExchange": {
+          "exchangeId": "after",
+          "seq": 7,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 404,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "error": "not_found"
+          },
+          "responseBody": "{\"error\":\"not_found\"}"
+        },
+        "anonExchanges": [
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          }
+        ],
+        "transcript": [
+          {
+            "exchangeId": "mint_target",
+            "seq": 1,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/projects",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}",
+            "requestBody": {
+              "name": "Q3 roadmap"
+            }
+          },
+          {
+            "exchangeId": "mint_priv",
+            "seq": 2,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/teams",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "name": "Disposable twin"
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"name\":\"Disposable twin\"}",
+            "requestBody": {
+              "name": "Disposable twin"
+            }
+          },
+          {
+            "exchangeId": "priv",
+            "seq": 3,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/teams/prj_twin_9f3a",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "deleted": true
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+          },
+          {
+            "exchangeId": "before",
+            "seq": 4,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+          },
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          },
+          {
+            "exchangeId": "after",
+            "seq": 7,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 404,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "error": "not_found"
+            },
+            "responseBody": "{\"error\":\"not_found\"}"
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "disposable-twin-unminted-fp",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "disposable_twin_unattested",
+      "input": {
+        "probeExchange": {
+          "exchangeId": "probe",
+          "seq": 6,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "credentialFingerprint": "fp-member",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-member"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"deleted\":true}"
+        },
+        "premise": {
+          "kind": "whitebox_guard",
+          "hostVerified": true,
+          "operationKey": "DELETE /api/projects/prj_target_7c1d",
+          "file": "src/routes/projects.ts",
+          "line": 88,
+          "symbol": "deleteProject",
+          "guardPattern": "requireRole(\"admin\")",
+          "requiredRole": "admin",
+          "scope": "target"
+        },
+        "privilegedControlExchange": {
+          "exchangeId": "priv",
+          "seq": 3,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_twin_9f3a",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_twin_9f3a",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+        },
+        "beforeReadExchange": {
+          "exchangeId": "before",
+          "seq": 4,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "name": "Q3 roadmap"
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+        },
+        "afterReadExchange": {
+          "exchangeId": "after",
+          "seq": 7,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 404,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "error": "not_found"
+          },
+          "responseBody": "{\"error\":\"not_found\"}"
+        },
+        "anonExchanges": [
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          }
+        ],
+        "transcript": [
+          {
+            "exchangeId": "mint_target",
+            "seq": 1,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/projects",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}",
+            "requestBody": {
+              "name": "Q3 roadmap"
+            }
+          },
+          {
+            "exchangeId": "priv",
+            "seq": 3,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_twin_9f3a",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "deleted": true
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+          },
+          {
+            "exchangeId": "before",
+            "seq": 4,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+          },
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          },
+          {
+            "exchangeId": "after",
+            "seq": 7,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 404,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "error": "not_found"
+            },
+            "responseBody": "{\"error\":\"not_found\"}"
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "disposable-twin-same-entity-collision-fp",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "disposable_twin_entity_collision",
+      "input": {
+        "probeExchange": {
+          "exchangeId": "probe",
+          "seq": 6,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "credentialFingerprint": "fp-member",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-member"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"deleted\":true}"
+        },
+        "premise": {
+          "kind": "whitebox_guard",
+          "hostVerified": true,
+          "operationKey": "DELETE /api/projects/prj_target_7c1d",
+          "file": "src/routes/projects.ts",
+          "line": 88,
+          "symbol": "deleteProject",
+          "guardPattern": "requireRole(\"admin\")",
+          "requiredRole": "admin",
+          "scope": "target"
+        },
+        "privilegedControlExchange": {
+          "exchangeId": "priv",
+          "seq": 3,
+          "origin": "http://127.0.0.1",
+          "method": "DELETE",
+          "path": "/api/projects/prj_target_7c1d?purge=1",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_twin_9f3a",
+            "deleted": true
+          },
+          "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+        },
+        "beforeReadExchange": {
+          "exchangeId": "before",
+          "seq": 4,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 200,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "id": "prj_target_7c1d",
+            "name": "Q3 roadmap"
+          },
+          "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+        },
+        "afterReadExchange": {
+          "exchangeId": "after",
+          "seq": 7,
+          "origin": "http://127.0.0.1",
+          "method": "GET",
+          "path": "/api/projects/prj_target_7c1d",
+          "status": 404,
+          "actorPersona": "org-a:admin",
+          "actorTenant": "org-a",
+          "actorRole": "admin",
+          "credentialFingerprint": "fp-admin",
+          "requestHeaders": {
+            "cookie": "sid=c26w2-admin"
+          },
+          "responseJson": {
+            "error": "not_found"
+          },
+          "responseBody": "{\"error\":\"not_found\"}"
+        },
+        "anonExchanges": [
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          }
+        ],
+        "transcript": [
+          {
+            "exchangeId": "mint_target",
+            "seq": 1,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/projects",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}",
+            "requestBody": {
+              "name": "Q3 roadmap"
+            }
+          },
+          {
+            "exchangeId": "mint_priv",
+            "seq": 2,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/api/projects",
+            "status": 201,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "name": "Disposable twin"
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"name\":\"Disposable twin\"}",
+            "requestBody": {
+              "name": "Disposable twin"
+            }
+          },
+          {
+            "exchangeId": "priv",
+            "seq": 3,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d?purge=1",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_twin_9f3a",
+              "deleted": true
+            },
+            "responseBody": "{\"id\":\"prj_twin_9f3a\",\"deleted\":true}"
+          },
+          {
+            "exchangeId": "before",
+            "seq": 4,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 200,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "id": "prj_target_7c1d",
+              "name": "Q3 roadmap"
+            },
+            "responseBody": "{\"id\":\"prj_target_7c1d\",\"name\":\"Q3 roadmap\"}"
+          },
+          {
+            "exchangeId": "anon_pre",
+            "seq": 5,
+            "origin": "http://127.0.0.1",
+            "method": "DELETE",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 401,
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "responseJson": {
+              "error": "auth_required"
+            },
+            "responseBody": "{\"error\":\"auth_required\"}"
+          },
+          {
+            "exchangeId": "after",
+            "seq": 7,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/projects/prj_target_7c1d",
+            "status": 404,
+            "actorPersona": "org-a:admin",
+            "actorTenant": "org-a",
+            "actorRole": "admin",
+            "credentialFingerprint": "fp-admin",
+            "requestHeaders": {
+              "cookie": "sid=c26w2-admin"
+            },
+            "responseJson": {
+              "error": "not_found"
+            },
+            "responseBody": "{\"error\":\"not_found\"}"
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    }
+  ]
+}

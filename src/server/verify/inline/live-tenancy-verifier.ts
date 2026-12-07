@@ -593,7 +593,7 @@ function evaluateLiveIntraTenantRbac(
     return decodeEx(ex).outcome === 'ok'
   }
   const rankOfEx = (ex: IntraTenantRbacExchange): number => ROLE_RANK[norm(ex.actorRole)] ?? -1
-  const parity = selectParityPrivilegedControls(allExchanges.filter(isPrivilegedEligible), probe, readbackMarker)
+  const parity = selectParityPrivilegedControls(allExchanges.filter(isPrivilegedEligible), probe, readbackMarker, allExchanges)
   const privCandidates = parity.controls.sort((a, b) => (rankOfEx(b) - rankOfEx(a)) || ((b.seq ?? 0) - (a.seq ?? 0)))
   const explicitPriv = input.ownerExchangeId ? privCandidates.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const selectReadbackWindow = (priv: IntraTenantRbacExchange | undefined) => {

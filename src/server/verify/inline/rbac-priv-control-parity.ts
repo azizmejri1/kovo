@@ -7,9 +7,13 @@
  * whose body equals the probe's except the probe's host-marker leaves, swapped for a benign marker-free scalar. When the only
  * same-target candidates differ in marker-bearing leaves but fail that strict swap (e.g. a non-benign replacement), the
  * kernel's resulting `missing_privileged_control` is named `priv_control_marker_conflict` (actionable hint).
+ * C26-W2: for a REST DELETE probe, a distinct-entity control is admitted only through the kernel's own
+ * `evaluateDisposableTwin` over the host-complete transcript (same template, transcript-attested twin mints).
  */
+import { evaluateDisposableTwin } from '../../kernel/oracles/intra-tenant-rbac-twin.ts'
 import {
   buildOracleFactGraph,
+  normStr,
   oracleFactId,
   requestContainsLiteral,
   sameConcreteTarget,
@@ -90,9 +94,13 @@ export function selectParityPrivilegedControls<T extends OracleExchangeLike>(
   eligible: readonly T[],
   probe: T,
   readbackMarker?: string,
+  transcript?: readonly T[],
 ): { readonly controls: T[]; readonly markerConflict: boolean } {
+  const twin = disposableTwinParity(probe, transcript)
   const judged = eligible.map(ex => [ex, privControlParity(ex, probe, readbackMarker)] as const)
-  const controls = judged.flatMap(([ex, p]) => (p === 'parity' ? [ex] : []))
+  const controls = judged.flatMap(([ex, p]) =>
+    p === 'parity' || (p === 'mismatch' && twin(ex)) ? [ex] : [],
+  )
   return {
     controls,
     markerConflict: controls.length === 0 && judged.some(([, p]) => p === 'marker_conflict'),
@@ -103,3 +111,27 @@ export function selectParityPrivilegedControls<T extends OracleExchangeLike>(
 export const privControlMarkerConflictReason = (): string =>
   `${PRIV_CONTROL_MARKER_CONFLICT}: every same-operation privileged control differs from the non-REST probe in its host ` +
   'readback-marker body beyond a benign marker-leaf swap; the kernel requires an otherwise identical body and a probe-only marker'
+
+/** Kernel's own disposable-twin predicate for a REST DELETE probe, judged over the host-complete transcript. */
+function disposableTwinParity<T extends OracleExchangeLike>(
+  probe: T,
+  transcript: readonly T[] | undefined,
+): (control: T) => boolean {
+  if (!transcript) return () => false
+  const all = transcript.some(ex => oracleFactId(ex) === oracleFactId(probe))
+    ? transcript
+    : [...transcript, probe]
+  const graph = buildOracleFactGraph(all)
+  const pF = graph.exchangesById.get(oracleFactId(probe))
+  if (!graph.integrity.ok || !pF || pF.method !== 'DELETE' || pF.transport !== 'rest')
+    return () => false
+  const tenant = normStr(probe.actorTenant)
+  return control => {
+    const cF = graph.exchangesById.get(oracleFactId(control))
+    return Boolean(
+      cF &&
+      !sameConcreteTarget(cF, pF) &&
+      evaluateDisposableTwin(graph, control, cF, probe, pF, tenant).ok,
+    )
+  }
+}

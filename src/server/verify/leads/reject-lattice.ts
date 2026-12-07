@@ -63,6 +63,10 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   missing_privileged_control: F,
   invalid_privileged_control: F,
   privileged_control_not_before_readback: F,
+  // C26-W2: a malformed disposable-twin DELETE control is host-resuppliable (re-mint a distinct same-template twin).
+  disposable_twin_operation_mismatch: F,
+  disposable_twin_entity_collision: F,
+  disposable_twin_unattested: F,
   missing_anon_denied_control: F,
   missing_same_object_anon_control: F,
   missing_same_operation_anon_control: F,

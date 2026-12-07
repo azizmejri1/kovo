@@ -13,6 +13,7 @@ import {
   extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
   isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
+import { evaluateDisposableTwin, twinReadbackBound } from './intra-tenant-rbac-twin.ts'
 import {
   buildOracleFactGraph, canonicalBodyText, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
   normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
@@ -164,11 +165,12 @@ export function markerSwapControl(cf: FactExchange, pf: FactExchange, marker: st
   return requestContainsLiteral(pf, marker) && markerSwapLeaves(pf.requestJson, cf.requestJson, marker, 0) > 0
 }
 
+type PrivRes = { readonly err: string | null; readonly usedPeerControl: boolean; readonly twin?: { targetId: string; privId: string } }
 function verifyPrivilegedControl(
   graph: EvidenceFactGraph, priv: Ex | undefined, probe: Ex, before: Ex | undefined,
   pf: FactExchange, tenant: string, atLeast: (role: string | null) => boolean, allowPeerOrgDelete: boolean,
-  twin: (f: FactExchange) => boolean,
-): { readonly err: string | null; readonly usedPeerControl: boolean } {
+  twin: (f: FactExchange) => boolean, allowTwin: boolean,
+): PrivRes {
   const bad = (err: string) => ({ err, usedPeerControl: false })
   if (!priv) return bad('missing_privileged_control')
   const privTenant = normStr(priv.actorTenant), sameTenant = privTenant === tenant
@@ -187,12 +189,16 @@ function verifyPrivilegedControl(
   if ((fa && fa === normStr(probe.credentialFingerprint)) || (k && k === credKey(pf))) {
     return bad('same_principal_credential_fingerprint')
   }
-  const sameTarget = sameTenant ? sameConcreteTarget(privF, pf) || twin(privF)
-    : privF.origin === pf.origin && privF.operationKey === pf.operationKey
+  // C26-W2: a distinct-entity REST DELETE control (plain resource premise) must be an attested disposable twin.
+  const dt = allowTwin && sameTenant && pf.method === 'DELETE' && pf.transport === 'rest' && !sameConcreteTarget(privF, pf)
+    ? evaluateDisposableTwin(graph, priv, privF, probe, pf, tenant) : null
+  if (dt && !dt.ok) return bad(dt.code)
+  const sameTarget = dt !== null || (sameTenant ? sameConcreteTarget(privF, pf) || twin(privF)
+    : privF.origin === pf.origin && privF.operationKey === pf.operationKey)
   if (!sameTarget) {
     return bad('invalid_privileged_control')
   }
-  return isOk2xx(privF) ? { err: null, usedPeerControl: !sameTenant } : bad('invalid_privileged_control')
+  return isOk2xx(privF) ? { err: null, usedPeerControl: !sameTenant, ...(dt?.ok ? { twin: dt } : {}) } : bad('invalid_privileged_control')
 }
 
 /** Intra-tenant RBAC/BFLA proof (member runs owner-only op). */
@@ -249,16 +255,18 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const twin = (f: FactExchange) => !deleteEffectProbe && markerSwapControl(f, probeFact, mark)
     && !graph.exchanges.some(g => g.exchangeId !== probeKey && hasReflectionInRequest(g, mark!))
   const privRes = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant,
-    r => normStr(r) === prem.requiredRole || (rr >= 0 && intraTenantRoleRank(r) >= rr), isOrgDelete, twin)
+    r => normStr(r) === prem.requiredRole || (rr >= 0 && intraTenantRoleRank(r) >= rr), isOrgDelete, twin, !deleteEffectProbe && !eff)
   if (privRes.err) return fail(privRes.err, 'privileged control invalid', evBase)
-  const usedPeerControl = privRes.usedPeerControl
+  const usedPeerControl = privRes.usedPeerControl, dTwin = privRes.twin
+  // C26-W2: a disposable-twin control proves the probe only through delete custody on its own minted target.
+  const delProbe = deleteEffectProbe || dTwin !== undefined
   if (!isOk(probeFact)) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnonExchange), ...input.transcript.filter(isAnonExchange)]
   // R3-05 N7: anon denial must be ordered with the probe.
   const anonControlSeqOk = (cand: Ex): boolean => {
     if (typeof cand.seq !== 'number' || typeof probe.seq !== 'number') return false
-    if (!deleteEffectProbe) return probe.seq < cand.seq
+    if (!delProbe) return probe.seq < cand.seq
     const beforeSeq = windowBefore?.seq
     return typeof beforeSeq === 'number' && beforeSeq < cand.seq && cand.seq < probe.seq
   }
@@ -359,7 +367,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
         if (usedPeerControl) return peerFail()
         const err = checkUnlock(before, after); if (err) return err
       } else {
-        const delEffect = deleteEffectProbe && isOk(bFact)
+        const delEffect = delProbe && (!dTwin || twinReadbackBound(bFact, dTwin)) && isOk(bFact)
           && sameConcreteTarget(bFact, aFact)
           && (isNotFoundOutcome(aFact) || aFact.semanticOutcome === 'not_found' || isGraphqlNullDelete(before, bFact, after, aFact))
         const roleField = (input.readbackField ?? 'role').trim()

@@ -14,7 +14,8 @@
  *       (on REST, salt the control only).
  * If the privileged control is still rejected, fail closed with `privileged_control_rejected` (preflight
  * `glue`, never refuted, never a lead). The detail names the replaying persona and decoded outcome. A same-path
- * DELETE is never replayed as the privileged control (it would consume the probe target): it fails closed unsent.
+ * DELETE is never replayed as the privileged control (it would consume the probe target): REST DELETE uses a
+ * host-minted disposable twin sibling instead, else fails closed unsent.
  */
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
@@ -85,7 +86,8 @@ export const PRIVILEGED_CONTROL_REJECTED_HINT =
   'privileged replay is repeatable or carries a free-text field the host can salt. If the detail names the persona ' +
   'that was denied, cite the higher-ranked persona as the earlier privileged witness and the lower-ranked persona ' +
   'as the terminal probe; a same-path DELETE is never replayed as the privileged control (it would consume the ' +
-  'probe target), so prove a delete through a non-destructive role-gated operation instead.'
+  'probe target): the host deletes a minted disposable twin when it can, else prove the delete through a ' +
+  'non-destructive role-gated operation.'
 
 export interface PrivControlSaltConflictContext {
   readonly errorBody: string
@@ -594,11 +596,47 @@ export function planPrivControlSalt(input: PlanPrivControlSaltInput): PrivContro
 }
 
 /**
+ * C26-W2 disposable twin for a destructive RBAC REST `DELETE`: the privileged persona deletes a fresh
+ * `RunEntityFactory`-minted same-tenant sibling (`fixture_priv`) on the exact probe template, never the probe target
+ * (`fixture_target`). The host-recorded mint exchange is the kernel's twin attestation (its earliest transcript mention).
+ * Without a mintable path/query sibling the control fails closed unsent (`privileged_control_rejected`).
+ */
+async function sendDisposableTwinDelete(
+  input: SendPrivilegedControlInput,
+  isRbac: boolean,
+): Promise<SendPrivilegedControlResult | WitnessReplayFailure> {
+  const { ctx, plan, persona, upfrontControlBindings, salt } = input
+  const { step, idBindings, mutationBindings } = salt
+  const opKey = step.tpl.operationKey
+  const restDelete =
+    step.tpl.decoded.transport === 'rest' && step.fact.method.toUpperCase() === 'DELETE'
+  const target =
+    isRbac && restDelete && ctx.input.entityFactory
+      ? findSiblingTarget(step, plan, idBindings, mutationBindings)
+      : null
+  const reject = (why: string) => {
+    emitPrivCounter(ctx, 'priv_control_delete_consumes_target')
+    const detail = `privileged control ${opKey} as ${persona} would consume the probe target (same-path delete): ${why}`
+    return fail('privileged_control_rejected', detail, opKey)
+  }
+  if (!target?.isPathOrQuery) return reject('no disposable twin fixture slot')
+  const creds = await resolvePrivControlCreds(ctx, plan, step, persona)
+  if (isFailure(creds)) return creds
+  const args = [idBindings, upfrontControlBindings, creds, salt.nonce] as const
+  const sib = await mintAndSendSiblingControl(ctx, step, persona, target, ...args)
+  if (isFailure(sib)) return sib
+  if (sib.status !== 'sent') return reject(`disposable twin fixture ${sib.status}`)
+  if (!isPrivControlOk(step, sib.fact)) return reject(`twin delete HTTP ${sib.fact.status ?? 0}`)
+  emitPrivCounter(ctx, 'priv_control_delete_disposable_twin')
+  return { fact: sib.fact, control: sib.control, probe: input.probe, resalted: false }
+}
+
+/**
  * Send the round's `privileged_control` and verify it succeeded semantically (`2xx` + `outcome === 'ok'`).
  * Attaches the privileged persona's sealed `stepCreds` on every dispatch, isolates non-delete controls onto a
  * `RunEntityFactory`-minted sibling fixture when available or on target collision (409/422/already-consumed), and
  * on a retryable conflict with >= 1 eligible sibling slot recompiles control + probe with paired salts once.
- * `plan.mode === 'delete'` remains fail-closed (0 requests sent).
+ * `plan.mode === 'delete'` routes to the disposable-twin sibling delete (fail-closed unsent without one).
  */
 export async function sendPrivilegedControl(
   input: SendPrivilegedControlInput,
@@ -606,20 +644,13 @@ export async function sendPrivilegedControl(
   const { ctx, plan, persona, upfrontControlBindings, salt: saltBase } = input
   const { step, idBindings, mutationBindings } = saltBase
   const opKey = step.tpl.operationKey
-  // A same-path privileged DELETE before the probe consumes the probe target: never send it (fail closed, 0 requests).
-  if (plan.mode === 'delete') {
-    emitPrivCounter(ctx, 'priv_control_delete_consumes_target')
-    const detail =
-      `privileged control ${opKey} as ${persona} would consume the probe target (same-path delete); ` +
-      'pivot to a non-destructive role-gated operation'
-    return fail('privileged_control_rejected', detail, opKey)
-  }
-  const creds = await resolvePrivControlCreds(ctx, plan, step, persona)
-  if (isFailure(creds)) return creds
   const isRbac =
     plan.witnessMode === 'rbac_setup_free' ||
     ctx.input.oracle === 'intra_tenant_rbac_bfla' ||
     isSameTenantPair(ctx, plan.victimPersona, plan.terminal.persona)
+  if (plan.mode === 'delete') return sendDisposableTwinDelete(input, isRbac)
+  const creds = await resolvePrivControlCreds(ctx, plan, step, persona)
+  if (isFailure(creds)) return creds
   const siblingTarget =
     !step.tpl.decoded.isReadOperation && ctx.input.entityFactory
       ? findSiblingTarget(step, plan, idBindings, mutationBindings)
