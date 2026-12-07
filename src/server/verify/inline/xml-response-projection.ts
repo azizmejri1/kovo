@@ -175,7 +175,7 @@ export function structuredResponseField(
   onRscFlightTruncated?: (counter: string) => void,
 ): { readonly responseJson?: unknown } {
   // An App Router RSC page stream (`text/x-component` React element tree) projects to flat component props; Server
-  // Action envelopes, error / redirect / denial streams and clipped streams project to nothing (fail closed).
+  // Action envelopes, Flight `E` error rows, redirect / http-fallback digests and clipped streams project to nothing.
   const body = typeof ex.responseBody === 'string' ? ex.responseBody : null
   const rsc = projectRscFlightProps(ex.responseHeaders, body, onRscFlightTruncated)
   if (rsc) return { responseJson: { rscProps: rsc.rscProps } }

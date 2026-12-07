@@ -8,10 +8,11 @@
  * of the stream's own props with nested element tuples omitted (after their own props were collected).
  *
  * Fail-closed (returns `undefined`):
- *   - silently (no telemetry) for a non-`text/x-component` media type, malformed / truncated row framing, an error
- *     row (`E`), a `NEXT_REDIRECT;` / `NEXT_HTTP_ERROR_FALLBACK;` digest anywhere in the body, any JSON object
- *     carrying an error / denial envelope key, duplicate value-row ids, a reference cycle, or a Server Action root
- *     envelope in row `0` (action results are flat JSON handled elsewhere);
+ *   - silently (no telemetry) for a non-`text/x-component` media type, malformed / truncated row framing, a Flight
+ *     error row (`E`), a React / Next.js wire digest sentinel (`NEXT_REDIRECT;` / `NEXT_HTTP_ERROR_FALLBACK;`)
+ *     anywhere in the body, duplicate value-row ids, a reference cycle, or a Server Action root envelope (`$@` ref) in
+ *     row `0` (action results belong to the authoritative `classifyNextActionResponse` / `decodeNextFlightPayload`
+ *     codec in `core/http/next-flight.ts`, never to this projection);
  *   - with `verify.witness_replay.rsc_flight_projection_truncated` when any `RSC_FLIGHT_PROJECTION_BUDGETS` cap is
  *     exceeded: body UTF-8 bytes (`Buffer.byteLength`), framed rows, element nesting depth, collected props objects,
  *     or reference-expansion node visits (bounded by `maxBodyBytes`). Container recursion depth (arrays / objects /
@@ -61,36 +62,6 @@ function isPlainObject(v: unknown): v is Record<string, Json> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-function truthyKey(o: Record<string, Json>, key: string): boolean {
-  return Object.hasOwn(o, key) && Boolean(o[key])
-}
-
-/** Error / denial envelope keys, checked one by one (structural envelope shape, not a vocabulary matcher). */
-function isDenialEnvelope(o: Record<string, Json>): boolean {
-  if (truthyKey(o, 'serverError')) return true
-  if (truthyKey(o, 'validationErrors')) return true
-  if (truthyKey(o, 'fieldErrors')) return true
-  if (truthyKey(o, 'formErrors')) return true
-  if (o.ok === false && Object.hasOwn(o, 'ok')) return true
-  if (o.success === false && Object.hasOwn(o, 'success')) return true
-  if (o.unauthorized === true && Object.hasOwn(o, 'unauthorized')) return true
-  return o.forbidden === true && Object.hasOwn(o, 'forbidden')
-}
-
-/** Iterative (stack-safe) scan of one parsed row; node count is bounded by the already-capped body size. */
-function containsDenialEnvelope(root: Json): boolean {
-  const stack: Json[] = [root]
-  while (stack.length > 0) {
-    const v = stack.pop()!
-    if (Array.isArray(v)) stack.push(...v)
-    else if (isPlainObject(v)) {
-      if (isDenialEnvelope(v)) return true
-      for (const child of Object.values(v)) stack.push(child)
-    }
-  }
-  return false
-}
-
 function isRootActionEnvelope(row0: Json | undefined): boolean {
   if (Array.isArray(row0))
     return typeof row0[0] === 'string' && row0[0].startsWith('$@') && REF_RE.test(row0[0])
@@ -132,7 +103,6 @@ function parseRows(buf: Buffer): Map<string, Json> {
       } catch {
         throw new ProjectionRejected()
       }
-      if (containsDenialEnvelope(value)) throw new ProjectionRejected()
       setRow(rows, id, value)
     } else if (
       payload.startsWith('E') ||
@@ -238,8 +208,8 @@ class PropsCollector {
 
 /**
  * Flattens every component props object of a `text/x-component` RSC page Flight stream into `rscProps`.
- * `undefined` when the response is not an RSC page stream, is malformed / an error / a denial / a redirect, is a
- * Server Action result, carries no props, or exceeds a projection budget (the latter also reports `onTruncated`).
+ * `undefined` when the response is not an RSC page stream, is malformed, carries a Flight `E` error row or a
+ * `NEXT_REDIRECT;` / `NEXT_HTTP_ERROR_FALLBACK;` digest, is a Server Action result, carries no props, or exceeds a projection budget (the latter also reports `onTruncated`).
  */
 export function projectRscFlightProps(
   headers: Readonly<Record<string, string>> | null | undefined,

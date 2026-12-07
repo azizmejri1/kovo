@@ -1,10 +1,13 @@
 /**
  * `projectRscFlightProps` pins: `text/x-component` RSC page Flight streams flatten deep React element props into a
- * shallow `rscProps` array; non-Flight media types, error / redirect / denial / truncated streams, and Server Action
- * root envelopes never project; budget overruns fail closed and report the truncation counter exactly once.
+ * shallow `rscProps` array; non-Flight media types, Flight `E` error rows, `NEXT_REDIRECT;` /
+ * `NEXT_HTTP_ERROR_FALLBACK;` digests, truncated streams, and Server Action root envelopes (owned by the authoritative
+ * `classifyNextActionResponse`) never project; prop key names are never interpreted; budget overruns fail closed and
+ * report the truncation counter exactly once.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { classifyNextActionResponse } from '../src/server/core/http/next-flight.ts'
 import { RSC_FLIGHT_PROJECTION_BUDGETS } from '../src/server/run-safety-budgets.ts'
 import { projectRscFlightProps } from '../src/server/verify/inline/rsc-flight-projection.ts'
 
@@ -84,18 +87,47 @@ test('rsc projection: non text/x-component media types never project', () => {
   assert.equal(projectRscFlightProps(FLIGHT, null), undefined)
 })
 
-test('rsc projection: error rows, redirect / http-fallback digests, and denial envelopes fail closed silently', () => {
+test('rsc projection: Flight E error rows and NEXT_REDIRECT / NEXT_HTTP_ERROR_FALLBACK digests fail closed silently', () => {
   const t = spy()
   const bodies = [
     `${PAGE}4:E{"digest":"123","message":"boom"}\n`,
+    `${PAGE}4:E\n`,
+    `4:E{"digest":"123"}\n${PAGE}`,
     `${PAGE}4:{"digest":"NEXT_REDIRECT;replace;/elsewhere;307;"}\n`,
+    `${PAGE}4:E{"digest":"NEXT_REDIRECT;push;/login;303;"}\n`,
     `${PAGE}4:{"digest":"NEXT_HTTP_ERROR_FALLBACK;403"}\n`,
-    `${PAGE}4:{"serverError":"nope"}\n`,
-    `${PAGE}4:["$","div",null,{"result":{"ok":false}}]\n`,
-    `${PAGE}4:{"validationErrors":{"field":["bad"]}}\n`,
+    `${PAGE}4:["$","div",null,{"digest":"NEXT_HTTP_ERROR_FALLBACK;404"}]\n`,
   ]
   for (const body of bodies) assert.equal(projectRscFlightProps(FLIGHT, body, t.fn), undefined)
   assert.deepEqual(t.calls, [])
+})
+
+test('rsc projection: prop key names are record data, never a denial vocabulary (wire framing only)', () => {
+  const props = [
+    { result: { ok: false }, success: false },
+    { serverError: 'nope', validationErrors: { field: ['bad'] } },
+    { unauthorized: true, forbidden: true },
+  ]
+  for (const p of props) {
+    const body = `0:${JSON.stringify(['$', 'section', null, p])}\n`
+    assert.deepEqual(projectRscFlightProps(FLIGHT, body)?.rscProps, [p])
+  }
+})
+
+test('rsc projection: Server Action responses are deferred to classifyNextActionResponse', () => {
+  const action = '0:{"a":"$@1","f":"","b":"build"}\n1:{"serverError":"invalid scope"}\n'
+  const okAction = '0:{"a":"$@1","f":"","b":"build"}\n1:{"data":{"id":"row_1"}}\n'
+  for (const body of [action, okAction])
+    assert.equal(projectRscFlightProps(FLIGHT, body), undefined)
+  const classify = (body: string) =>
+    classifyNextActionResponse({
+      status: 200,
+      headers: FLIGHT,
+      body,
+      requestHeaders: { 'next-action': 'a'.repeat(40) },
+    })
+  assert.notEqual(classify(action), 'success')
+  assert.equal(classify(okAction), 'success')
 })
 
 test('rsc projection: malformed framing fails closed silently', () => {
