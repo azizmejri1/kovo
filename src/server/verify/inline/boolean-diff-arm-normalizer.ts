@@ -399,19 +399,6 @@ export function normalizeBooleanDiffArgs(
     const q = cP.quoteDelimiter === vP.quoteDelimiter ? cP.quoteDelimiter : null
     return okHost(cP.baseValue, cP.truth, preferredStyleOf(q))
   }
-  if ((cP && !vP) || (!cP && vP)) {
-    const pred = cP ?? vP!,
-      other = cP ? vVal : cVal
-    if (pred.baseValue.trim() && other === pred.baseValue) {
-      if (pred.truth) return bad('same_truth_predicates')
-      if (
-        (rawExp !== null && rawExp !== pred.baseValue) ||
-        (bPh?.k === 'v' && bPh.v !== pred.baseValue)
-      )
-        return bad('baseline_base_value_mismatch')
-      return okHost(pred.baseValue, !Boolean(cP), preferredStyleOf(pred.quoteDelimiter))
-    }
-  }
   const vc =
     typeof args.vulnClass === 'string'
       ? args.vulnClass
@@ -424,7 +411,26 @@ export function normalizeBooleanDiffArgs(
     hasAnyPlaceholder(args.control, BOOLEAN_PLACEHOLDERS) ||
     hasAnyPlaceholder(args.variant, BOOLEAN_PLACEHOLDERS) ||
     (args.baseline != null && hasAnyPlaceholder(args.baseline, BOOLEAN_PLACEHOLDERS))
-  return exp !== null || hasPh || QD_CLASSES.has(vc)
+  // Host-pair custody is required for an explicit booleanBase, placeholder arms, or a quoted-differential class;
+  // otherwise a concrete pair stays on the legacy structural_diff passthrough.
+  const requireHostPair = exp !== null || hasPh || QD_CLASSES.has(vc)
+  if ((cP && !vP) || (!cP && vP)) {
+    const pred = cP ?? vP!,
+      other = cP ? vVal : cVal
+    // Benign base + single false predicate lifts to a host pair; a lone true predicate fails closed only when host-pair
+    // custody is required (legacy concrete structural_diff falls through to the passthrough below).
+    if (pred.baseValue.trim() && other === pred.baseValue && pred.truth && requireHostPair)
+      return bad('same_truth_predicates')
+    if (pred.baseValue.trim() && other === pred.baseValue && !pred.truth) {
+      if (
+        (rawExp !== null && rawExp !== pred.baseValue) ||
+        (bPh?.k === 'v' && bPh.v !== pred.baseValue)
+      )
+        return bad('baseline_base_value_mismatch')
+      return okHost(pred.baseValue, !Boolean(cP), preferredStyleOf(pred.quoteDelimiter))
+    }
+  }
+  return requireHostPair
     ? bad('missing_host_boolean_pair', undefined, 'host_boolean_pair_custody_missing')
     : { ok: true, kind: 'non_predicate_passthrough' }
 }

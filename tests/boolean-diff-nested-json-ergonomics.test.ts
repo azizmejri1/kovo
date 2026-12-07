@@ -487,11 +487,22 @@ describe('boolean-diff placeholder alias normalization & affix/base canonicaliza
 
     const sameTruth = shapeAndNorm({
       ...BASE_POST,
+      vulnClass: 'sqli_boolean',
       control: filterBody('status'),
       variant: filterBody(quotedCmp('status', true)),
     })
     assert.equal(sameTruth.ok, false)
     if (!sameTruth.ok) assert.equal(sameTruth.parityDefect, 'same_truth_predicates')
+
+    // Without host-pair custody (no booleanBase / placeholders / quoted-differential class) the concrete
+    // benign-base vs true-predicate pair stays on the legacy structural_diff passthrough.
+    const legacy = shapeAndNorm({
+      ...BASE_POST,
+      control: filterBody('status'),
+      variant: filterBody(quotedCmp('status', true)),
+    })
+    assert.equal(legacy.ok, true)
+    if (legacy.ok) assert.equal(legacy.kind, 'non_predicate_passthrough')
 
     const badBase = shapeAndNorm({
       ...BASE_POST,
