@@ -13,8 +13,12 @@ import { normalizeRouteTemplate } from '../../../../core/url/route-template.ts'
 import {
   isDefaultLowPrivPersona,
   rankPersonasLowestPrivFirst,
+  selectStratifiedCrawlPersonas,
   type RankedPersona,
 } from '../../../../persona-privilege.ts'
+
+/** Re-exported from the single authoritative persona-stratification selector (`persona-privilege.ts`). */
+export { selectStratifiedCrawlPersonas }
 import type { EndpointRow } from '../../../../store.ts'
 import type { EndpointSource } from '../../../../../domain.ts'
 import {
@@ -26,52 +30,6 @@ import type { BrokerExchangeResult } from '../../../../boundary/transport/broker
 
 /** Per-origin ranked persona spine, kept so crawl-time selection re-applies live persona rejection. */
 const rankedPersonasByOrigin = new WeakMap<Phase0OriginCtx, readonly RankedPersona<string>[]>()
-
-const sharesTenant = (a: readonly string[], b: readonly string[]): boolean =>
-  a.some(tenant => b.includes(tenant))
-
-/** Tenants unknown on either side cannot prove a shared tenant, so they never disqualify a candidate. */
-const disjointTenants = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === 0 || b.length === 0 || !sharesTenant(a, b)
-
-/**
- * Stratified representative persona selection for the Phase-0 browser crawl: up to one highest-privilege
- * primary-tenant owner/admin, one same-tenant lower-privilege member, and one peer-tenant owner/admin, in that order.
- * The primary tenant is the lowest-privilege member's tenant (the default discovery actor); revoked/stale and
- * multi-tenant personas never qualify. Without any elevated persona, the low-privilege-first fallback is unchanged
- * (low-privilege personas, else every usable persona; `[]` means anonymous-only).
- */
-export function selectStratifiedCrawlPersonas(
-  ranked: readonly RankedPersona<string>[],
-  usable: (handle: string) => boolean = () => true,
-): string[] {
-  const live = ranked.filter(entry => usable(entry.item) && !entry.cls.revokedStale)
-  const lowPriv = live.filter(entry => isDefaultLowPrivPersona(entry.cls))
-  // Highest privilege first; configured order breaks ties (never alphabetical).
-  const elevated = live
-    .filter(entry => entry.cls.elevated && !entry.cls.multiTenant)
-    .sort((a, b) => b.cls.rank - a.cls.rank || a.configIndex - b.configIndex)
-  if (elevated.length === 0) {
-    const fallback = lowPriv.length > 0 ? lowPriv : live
-    return fallback.map(entry => entry.item)
-  }
-  const anchor = lowPriv[0]
-  const primaryTenants = anchor?.cls.tenants ?? []
-  const owner =
-    elevated.find(entry => sharesTenant(entry.cls.tenants, primaryTenants)) ?? elevated[0]!
-  const ownerTenants = owner.cls.tenants.length > 0 ? owner.cls.tenants : primaryTenants
-  // Same-tenant member first, then a member whose tenant is unknown, then the default discovery actor.
-  const member =
-    lowPriv.find(entry => sharesTenant(entry.cls.tenants, ownerTenants)) ??
-    lowPriv.find(entry => entry.cls.tenants.length === 0) ??
-    anchor
-  const peer = elevated.find(
-    entry => entry !== owner && disjointTenants(entry.cls.tenants, ownerTenants),
-  )
-  return [owner, member, peer]
-    .filter((entry): entry is RankedPersona<string> => Boolean(entry))
-    .map(entry => entry.item)
-}
 
 /** Crawl-time stratified persona set for one origin (live-rejected / out-of-allowlist personas excluded). */
 export function stratifiedCrawlPersonasFor(oc: Phase0OriginCtx): string[] {
