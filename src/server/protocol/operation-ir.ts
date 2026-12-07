@@ -261,10 +261,14 @@ function trpcPrefix(pathTemplate: string): string {
 
 function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubstantive: boolean, creditAmbiguous: boolean): Set<string> {
   const ops = dReq.subOperations ?? [dReq.opId]
-  const items = Array.isArray(resJson) ? resJson : [resJson]
+  // tRPC v10 streaming batch `{"0":..}` indexes like decodeTrpcResponse; non-canonical/mixed keys: anon credits all, probe none.
+  const keys = dReq.transport === 'trpc' && dReq.isBatch && isRecord(resJson) ? Object.keys(resJson) : []
+  const streamed = keys.some(k => /^\d+$/.test(k))
+  if (streamed && !keys.every(k => /^(?:0|[1-9]\d*)$/.test(k))) return new Set(creditAmbiguous ? ops : [])
+  const items = streamed ? ops.map((_, i) => (resJson as Record<string, unknown>)[i]) : Array.isArray(resJson) ? resJson : [resJson]
   const out = new Set<string>()
-  // JSON-RPC batch replies may arrive in any order and omit notifications: correlate by `id`, never by array index. An id
-  // repeated in the request or reply is ambiguous: the anon side credits every candidate (fail-closed veto), the probe none.
+  // JSON-RPC replies may reorder / omit notifications: correlate by `id`, never index. A repeated id is ambiguous: anon
+  // credits every candidate (fail-closed veto), the probe none.
   const ids = dReq.transport === 'jsonrpc' && dReq.isBatch ? dReq.rpcIds ?? [] : undefined
   for (let i = 0; i < ops.length; i += 1) {
     const id = ids?.[i]
@@ -284,9 +288,8 @@ function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubs
 }
 
 /**
- * True when an anonymous successful/data-bearing operation overlaps a probe's data-bearing operation/root-fields
- * for public-route vetoing (B4): splits batches into sub-operations, resolves GraphQL fragment spreads, and checks
- * overlap against probe data-bearing root fields while keeping disjoint operations (e.g. `__typename` vs `getRecord`) separate.
+ * Public-route veto (B4): an anon data-bearing operation overlaps a probe data-bearing operation / root field. Batches
+ * split into sub-operations and GraphQL fragments resolve; disjoint operations (`__typename` vs `getRecord`) never alias.
  */
 export function protocolOperationsOverlapForPublicVeto(
   anonReqInput: ProtocolRequestInput, anonResInput: ProtocolResponseInput,
@@ -305,7 +308,7 @@ export function protocolOperationsOverlapForPublicVeto(
     if (!aSlots || !pSlots) return anonReq.operationKey === probeReq.operationKey
     const a = graphqlOverlapSets(aSlots, anonResView.json, 'anon'), p = graphqlOverlapSets(pSlots, probeResView.json, 'probe')
     const anonHasSubstantiveField = a.typed.size > 0 || a.anyField.size > 0 || a.persisted.size > 0
-    // Fail-closed on parser/fragment-depth truncation: an unparsed/padded or >MAX_FRAG_DEPTH query cannot evade the anon public-route veto.
+    // Fail closed on parser / fragment-depth truncation: a padded or >MAX_FRAG_DEPTH query cannot evade the veto.
     if (anonHasSubstantiveField && (pSlots.some(s => s.truncated) || aSlots.some(s => s.truncated))) return true
     for (const tok of p.typed) if (a.typed.has(tok)) return true
     for (const h of p.persisted) if (a.persisted.has(h)) return true
@@ -358,11 +361,10 @@ export function isUnauthenticatedDenialReason(reason: string | null | undefined)
 }
 
 /**
- * NON-KERNEL investigator status view (engine hints / negative cache only): a `2xx` that decoded as `denied` reads as
- * `403` (`401` when {@link isUnauthenticatedDenialReason}), `not_found` as `404`, `invalid` as `400`, `error` as
- * `500`; every other combination returns the wire status unchanged. Confirmation-kernel code MUST NOT call this
- * (it trusts a caller-supplied decode): kernel predicates re-fold raw exchanges through `kernel/support/typed-outcome.ts`
- * (`foldOutcome` / `outcomeHttpStatus`); `tests/typed-outcome.test.ts` guards that no kernel file imports it.
+ * NON-KERNEL investigator status view (engine hints / negative cache only): a decoded `2xx` reads `denied` -> `403`
+ * (`401` when {@link isUnauthenticatedDenialReason}), `not_found` -> `404`, `invalid` -> `400`, `error` -> `500`; else
+ * the wire status. Kernel code MUST NOT call this: it re-folds raw exchanges via `kernel/support/typed-outcome.ts`
+ * (`tests/typed-outcome.test.ts` guards it).
  */
 export function semanticHttpStatus(status: number, decoded: Pick<DecodedResponse, 'outcome' | 'denialReason'>): number {
   if (status < 200 || status >= 300) return status
@@ -376,9 +378,8 @@ export function semanticHttpStatus(status: number, decoded: Pick<DecodedResponse
 }
 
 /**
- * Investigator-facing summary fields for a tool outcome: the logical `operation` for multiplexed transports, and the
- * decoded `semanticOutcome` + a pivot `semanticHint` whenever the envelope contradicts a `2xx` wire status (so a
- * `200 + errors[]` denial is never mistaken for a succeeding read or mutation). `{}` for plain successful REST.
+ * Investigator tool-outcome summary: the logical `operation` for multiplexed transports, plus `semanticOutcome` and a
+ * pivot `semanticHint` when the envelope contradicts a `2xx` (`200 + errors[]` is never a success). `{}` for plain REST.
  */
 export function describeSemanticOutcome(
   req: Pick<DecodedRequest, 'transport' | 'operationKey'>, res: Pick<DecodedResponse, 'outcome' | 'denialReason'>, status: number,
