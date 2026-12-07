@@ -232,6 +232,10 @@ export async function prepareBooleanPlan(
       ),
     }
   }
+  // A sink-kind / embedding alias (`order_by`, `json_string`, ...) becomes ladder context, never a 4th style.
+  const sinkAlias = styleParse.sinkAlias
+  const aliasContext =
+    sinkAlias?.sinkKind && typeof args.sqlContext !== 'string' ? sinkAlias.sinkKind : null
   const normalized = normalizeBooleanDiffArgs(host.defaultOrigin, args, session)
   if (!normalized.ok) {
     return {
@@ -253,13 +257,13 @@ export async function prepareBooleanPlan(
     if (explicitStyle === null) {
       return probeBooleanStyleLadder(
         host,
-        normalized.args,
+        aliasContext ? { ...normalized.args, sqlContext: aliasContext } : normalized.args,
         nonce,
         session,
         normalized.baseValue,
         rounds,
         nonAuthz,
-        normalized.preferredStyle,
+        normalized.preferredStyle ?? sinkAlias?.ladderPreference ?? null,
       )
     }
     const prep = prepareBooleanCandidate(

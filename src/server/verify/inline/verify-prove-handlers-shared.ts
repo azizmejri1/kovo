@@ -508,6 +508,12 @@ export function hasAnyPlaceholder(value: unknown, placeholders: readonly string[
   return placeholders.some(p => serialized.includes(p))
 }
 
+/**
+ * Physical JSON nesting bound for {@link paramMapFromArmArgs}: deep enough that nested filter arrays
+ * (`body:query.filters[0].values[0]`, leaf depth 5) keep their leaves; deeper leaves are not parameters.
+ */
+const MAX_ARM_PARAM_FLATTEN_DEPTH = 8
+
 export function paramMapFromArmArgs(armArgs: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {}
   const pathStr = String(armArgs.path ?? '/')
@@ -522,7 +528,7 @@ export function paramMapFromArmArgs(armArgs: Record<string, unknown>): Record<st
     // JSON objects and arrays flatten alike (`body:[0].f`), matching the host request-param extractor.
     if (parsed && typeof parsed === 'object') {
       const flatten = (val: unknown, prefix = '', depth = 0): void => {
-        if (depth > 4 || val === null || val === undefined) return
+        if (depth > MAX_ARM_PARAM_FLATTEN_DEPTH || val === null || val === undefined) return
         if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
           out[`body:${prefix || '$'}`] = String(val)
           return
@@ -547,6 +553,27 @@ export function paramMapFromArmArgs(armArgs: Record<string, unknown>): Record<st
     }
   }
   return out
+}
+
+/**
+ * Resolve a `body:` param in a flattened map whose object shape differs from the template's: exact key first,
+ * then a unique key ending in the param's last segment (`values[0]` matches `body:values[0]` /
+ * `body:a.values[0]`), then — for an array-element leaf — a unique scalar under its parent key (`body:values`).
+ * Pure index leaves (`[0]`) have no parent key and never resolve by suffix. Ambiguity resolves to `undefined`.
+ */
+export function resolveParamLeaf(map: Record<string, string>, param: string): string | undefined {
+  if (Object.hasOwn(map, param)) return map[param]
+  if (!param.startsWith('body:')) return undefined
+  const leaf = param.slice(5).split('.').pop() ?? ''
+  const parentKey = leaf.replace(/(?:\[\d+\])+$/, '')
+  if (!parentKey || parentKey.includes('[') || parentKey.includes(']')) return undefined
+  const unique = (suffix: string): string | undefined => {
+    const hits = Object.entries(map).filter(
+      ([k]) => k === `body:${suffix}` || (k.startsWith('body:') && k.endsWith(`.${suffix}`)),
+    )
+    return hits.length === 1 ? hits[0]![1] : undefined
+  }
+  return unique(leaf) ?? (parentKey !== leaf ? unique(parentKey) : undefined)
 }
 
 export function checkArmIdentityParity(
