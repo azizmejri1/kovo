@@ -100,12 +100,18 @@ interface Scenario {
   readonly minted?: Record<string, string>
   readonly earlierProbeSend?: boolean
   readonly collector?: boolean
+  /** Live `ctx.prove.oob` order: the inert control is sent (seq 1) and completes before the probe (seq 2). */
+  readonly controlFirst?: boolean
 }
 
 function fixture(s: Scenario = {}) {
   const probeResponse = s.probeResponse ?? JSON.stringify({ preview: SECRET })
   const arms = [carrier('ex-probe', 2, s.probeValue ?? `${COLLECTOR}${PROBE}`, probeResponse)]
-  if (s.controlValue !== null) arms.push(carrier('ex-control', 3, s.controlValue ?? CONTROL))
+  if (s.controlValue !== null) {
+    const ctrl = carrier('ex-control', s.controlFirst ? 1 : 3, s.controlValue ?? CONTROL)
+    if (s.controlFirst) arms.unshift(ctrl)
+    else arms.push(ctrl)
+  }
   const log = new HostFactLog()
   if (s.earlierProbeSend) log.recordExchange(carrier('ex-probe-early', 1, `${COLLECTOR}${PROBE}`))
   for (const a of arms) log.recordExchange(a)
@@ -186,6 +192,30 @@ describe('oob_custody Mode A/B settles over the live host OOB collector (canary 
       code(await settle({ ...blind, probeValue, imdsHits: [imdsHit(T0 + 3100)] })),
       'oob_imds_control_overlap',
     )
+  })
+
+  test('Tier B live order: control sent before the probe; probe-window IMDS hit confirms, control-window hit vetoes', async () => {
+    const live = {
+      controlFirst: true,
+      probeHits: [{ protocol: 'http', timestamp: T0 + 2100 }],
+      probeResponse: '{"ok":true}',
+      probeValue: `${COLLECTOR}${PROBE} ${IMDS_URL}`,
+    }
+    const v = await settle({ ...live, imdsHits: [imdsHit(T0 + 2150)] })
+    assert.equal(v.verified, true, JSON.stringify(v))
+    if (v.verified) assert.deepEqual(v.exchangeIds, ['ex-control', 'ex-probe'])
+    // A sentinel hit while the control was in flight, or after it ended but before the probe started, overlaps.
+    for (const at of [T0 + 1100, T0 + 1500, T0 + 1999]) {
+      const s = { ...live, imdsHits: [imdsHit(T0 + 2150), imdsHit(at)] }
+      assert.equal(code(await settle(s)), 'oob_imds_control_overlap', String(at - T0))
+    }
+    // The clamp never hides a late control callback: the inert twin fetched after the probe still vetoes.
+    const late = {
+      ...live,
+      imdsHits: [imdsHit(T0 + 2150)],
+      controlHits: [{ protocol: 'http', timestamp: T0 + 2120 }],
+    }
+    assert.equal(code(await settle(late)), 'oob_inert_control_fetched')
   })
 
   test('IMDS sentinel as the only callback carrier never proves Tier B (own-token veto)', async () => {

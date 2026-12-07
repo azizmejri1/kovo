@@ -207,6 +207,29 @@ function armOf(c: Carrier, collector: HostOobCollectorCustody): OobCarrierArm {
   }
 }
 
+/**
+ * Live `ctx.prove.oob` sends the inert control strictly before the probe, and collector custody over it closes at
+ * settle time (after the probe), so its watch spans the probe's callback latency. Tier B alone reads that watch as
+ * the run-shared IMDS sentinel's attribution window, which then always swallows the probe's own IMDS receipt. When
+ * Tier B is the only tier in play (IMDS receipts, no readback echo), a control that ended before the probe started
+ * claims only its pre-probe watch: a sentinel hit before the probe still overlaps (fail closed), the window-length
+ * check runs against the shorter watch, and every control callback stays in `oobHits`. A control that overlapped or
+ * followed the probe, or any readback case, keeps its full settle window.
+ */
+function controlArm(
+  ctrl: OobCarrierArm,
+  probe: OobCarrierArm,
+  boundary: OobBoundaryEvidence | undefined,
+): OobCarrierArm {
+  const imdsOnly = !boundary?.readback && (boundary?.imdsReceipts?.length ?? 0) > 0
+  if (!imdsOnly || !(ctrl.endedAtMs < probe.startedAtMs)) return ctrl
+  const observedUntilMs = Math.max(
+    ctrl.endedAtMs,
+    Math.min(ctrl.observedUntilMs, probe.startedAtMs - 1),
+  )
+  return { ...ctrl, observedUntilMs }
+}
+
 /** No host-minted live carrier / collector: the kernel still settles the cited probe, with no carrier token. */
 function uncarriedProbe(fact: Readonly<HostExchangeFact> | undefined): OobCarrierArm {
   const startedAtMs = fact ? factStartMs(fact) : Number.NaN
@@ -366,6 +389,7 @@ export function assembleOobCustodyFromTrace(
   )
   const control = inert.find(c => sameShape(c, live)) ?? inert[0]
   const boundary = boundaryOf(collector, live, control)
+  const probe = armOf(live, collector)
   return {
     request: {
       family: 'oob_custody',
@@ -375,8 +399,8 @@ export function assembleOobCustodyFromTrace(
         hmacKey: collector.hmacKey,
         ...(collector.graceMs !== undefined ? { graceMs: collector.graceMs } : {}),
         ...(collector.consumedTokens ? { consumedTokens: collector.consumedTokens } : {}),
-        probe: armOf(live, collector),
-        inertControl: control ? armOf(control, collector) : null,
+        probe,
+        inertControl: control ? controlArm(armOf(control, collector), probe, boundary) : null,
         ...(boundary ? { boundary } : {}),
       },
     },
