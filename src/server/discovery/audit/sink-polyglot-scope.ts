@@ -13,6 +13,7 @@
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
+import { goRequestRead } from './sink-go-request-reads.ts'
 import { handlerBody, has, statementAt } from './sink-polyglot-families.ts'
 
 export type ScopeEmit = (
@@ -23,7 +24,7 @@ export type ScopeEmit = (
   why: string,
 ) => void
 
-/** Caller-controlled request accessors (Django / DRF, Gin / Echo / Chi / gorilla/mux / net/http). */
+/** Caller-controlled request accessors (Django / DRF; Go readers are the shared `sink-go-request-reads.ts` grammar). */
 const PY_SOURCES =
   'request.data request.POST request.GET request.query_params request.FILES request.body'
     .split(' ')
@@ -32,10 +33,6 @@ const PY_SOURCES =
         ' ',
       ),
     )
-const GO_SOURCES =
-  'c.Param( c.Params( c.ParamsInt64( c.ParamsInt( c.Query( c.QueryParam( c.PostForm( c.FormValue('
-    .split(' ')
-    .concat('chi.URLParam( mux.Vars( r.URL.Query r.PathValue( r.FormValue( ctx.Param('.split(' '))
 /** Go query / ORM calls whose arguments carry the lookup predicate or key. */
 const GO_LOOKUP =
   '.QueryRow( .QueryRowContext( .Query( .QueryContext( .Exec( .ExecContext( .Get( .Select('
@@ -80,7 +77,8 @@ function callerNames(body: readonly string[], py: boolean): Set<string> {
     if (!names.length) continue
     const rhs = l.slice(l.search(/:?=/))
     const fromCaller =
-      has(rhs, py ? PY_SOURCES : GO_SOURCES) || dao.identifiersIn(rhs).some(id => out.has(id))
+      (py ? has(rhs, PY_SOURCES) : goRequestRead(rhs)) ||
+      dao.identifiersIn(rhs).some(id => out.has(id))
     if (fromCaller) for (const n of names) out.add(n)
   }
   return out

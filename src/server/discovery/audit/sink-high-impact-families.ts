@@ -15,6 +15,7 @@
 import type ts from 'typescript'
 import * as dao from './data-access-obligations.ts'
 import type { ReachedFn } from './sink-callgraph-binder.ts'
+import { GO_REQUEST_READS } from './sink-go-request-reads.ts'
 import * as sql from './sink-family-sql-polyglot.ts'
 import {
   TEMPLATE_LANGUAGE_EXTS,
@@ -150,7 +151,8 @@ const REQUEST_READS: readonly RegExp[] = [
   /\b(?:req|request|ctx)\.(?:body|query|params|args|form|files)\b/,
   /\brequest\.(?:GET|POST|FILES|json|data|values)\b/,
   /\bparams\[|\bparams\.(?:require|permit|fetch)\b|\$_(?:GET|POST|REQUEST|FILES)\b|\$request->/,
-  /\bgetParameter\s*\(|\br\.(?:FormValue|PostFormValue|URL)\b|\bc\.(?:Param|Query|PostForm|FormFile)\s*\(/,
+  /\bgetParameter\s*\(/,
+  ...GO_REQUEST_READS,
 ]
 const requestRead = (text: string): boolean => REQUEST_READS.some(re => re.test(text))
 /** Call argument text after `at` (the index just past the call's `(`): balanced when the call closes on the line. */
@@ -286,24 +288,37 @@ const PATH_JOIN_CALLS: readonly RegExp[] = [
   /(^|[^\w.])(?:pathlib\.)?Path\s*\(/,
 ]
 /**
- * Canonical root-containment checks over a path operand: the receiver (`.startsWith`), the first argument
- * (`strings.HasPrefix`), or every argument (`path.relative` / `filepath.Rel`, which resolve / clean both sides).
- * `lexical` checks compare raw text, so they only guard an operand normalized on the line or in its lineage.
+ * Canonical root-containment checks over a path operand: the receiver (`.startsWith`) or the first argument
+ * (`strings.HasPrefix`, `filepath.IsLocal`). `lexical` checks compare raw text, so they only guard an operand
+ * normalized on the line or in its lineage.
  */
 interface ContainmentApi {
   readonly re: RegExp
-  readonly operand: 'receiver' | 'first' | 'args'
+  readonly operand: 'receiver' | 'first'
   readonly lexical: boolean
 }
 const PATH_CONTAINMENT: readonly ContainmentApi[] = [
   { re: /\bstrings\.HasPrefix\s*\(|\bos\.path\.commonpath\s*\(/g, operand: 'first', lexical: true },
-  { re: /\bfilepath\.Rel\s*\(|\bpath\.relative\s*\(/g, operand: 'args', lexical: false },
+  { re: /\bfilepath\.IsLocal\s*\(/g, operand: 'first', lexical: false },
   {
     re: /\.(?:startswith|startsWith|is_relative_to|relative_to)\s*\(/g,
     operand: 'receiver',
     lexical: true,
   },
 ]
+/**
+ * `filepath.Rel` / `path.relative` only COMPUTE a relative path: they guard nothing until their result is checked for
+ * upward escape (an `ESCAPE_CHECKS` call over it with a `..` literal, or `filepath.IsLocal`) before the sink.
+ */
+const PATH_RELATIVE = /\bfilepath\.Rel\s*\(|\bpath\.relative\s*\(/
+const RELATIVE_RESULT =
+  /([A-Za-z_$][\w$]*)(?:\s*,\s*[A-Za-z_]\w*)?\s*:?=\s*(?:filepath\.Rel|path\.relative)\s*\(/
+const ESCAPE_CHECKS: readonly ContainmentApi[] = [
+  { re: /\bstrings\.(?:HasPrefix|Contains)\s*\(/g, operand: 'first', lexical: false },
+  { re: /\.(?:startsWith|startswith|includes)\s*\(/g, operand: 'receiver', lexical: false },
+]
+/** A parent-directory literal (`".."`, `'../'`). */
+const DOT_DOT = /(["'`])\.\.[\\/]?\1/
 /** Path canonicalizers (`..` / symlink resolution) that make a lexical prefix check a real containment check. */
 const PATH_NORMALIZER =
   /\b(?:realpath|abspath|normpath|toRealPath|getCanonicalPath)\b|\.(?:resolve|normalize)\s*\(|\bfilepath\.(?:Clean|Abs|EvalSymlinks)\s*\(/
@@ -337,21 +352,22 @@ function receiverBefore(line: string, end: number): string {
   }
   return line.slice(i, end)
 }
-/** Checked operands (with their normalizer verdict) of every containment call on one line. */
-function containmentOperands(
-  line: string,
-): { readonly ids: string[]; readonly lexical: boolean; readonly normalized: boolean }[] {
-  return PATH_CONTAINMENT.flatMap(api =>
+/** Checked operands of every `apis` call on one line: normalizer verdict, `..` in the other arguments, inline `Rel`. */
+function containmentOperands(line: string, apis: readonly ContainmentApi[] = PATH_CONTAINMENT) {
+  return apis.flatMap(api =>
     [...line.matchAll(api.re)].map(m => {
-      const end = m.index + m[0].length
-      const args = topArgs(argsFrom(line, end))
-      const text =
-        api.operand === 'receiver'
-          ? receiverBefore(line, m.index)
-          : api.operand === 'first'
-            ? (args[0] ?? '')
-            : args.join(',')
-      return { ids: operandIds(text), lexical: api.lexical, normalized: PATH_NORMALIZER.test(text) }
+      const args = topArgs(argsFrom(line, m.index + m[0].length))
+      const receiver = api.operand === 'receiver'
+      const text = receiver ? receiverBefore(line, m.index) : (args[0] ?? '')
+      const dots = DOT_DOT.test((receiver ? args : args.slice(1)).join(','))
+      const normalized = PATH_NORMALIZER.test(text)
+      return {
+        ids: operandIds(text),
+        lexical: api.lexical,
+        normalized,
+        dots,
+        relative: PATH_RELATIVE.test(text),
+      }
     }),
   )
 }
@@ -410,7 +426,8 @@ function isCommandSink(line: string, lang: sql.SinkLang): boolean {
 
 // ---- 4. outbound fetchers (SSRF) -------------------------------------------------------------------------------
 
-const OUTBOUND_FETCH: readonly RegExp[] = [
+/** Outbound fetch call shapes; `urlArg` = the URL argument index (default 0). */
+const OUTBOUND_FETCH: readonly (RegExp | { readonly re: RegExp; readonly urlArg: number })[] = [
   /\brequests\.(get|post|put|patch|delete|head|request)\s*\(/,
   /\burllib\.request\.urlopen\s*\(|(^|[^\w.])urlopen\s*\(/,
   /\bhttpx\.(get|post|put|request|stream)\s*\(/,
@@ -420,7 +437,9 @@ const OUTBOUND_FETCH: readonly RegExp[] = [
   /\bNet::HTTP\.(get|get_response|start|post_form)\b|\bURI\.open\s*\(|\bHTTParty\.(get|post)\s*\(/,
   /\.(getForObject|getForEntity|postForObject|exchange)\s*\(/,
   /\bnew\s+URL\s*\([^)]*\)\s*\.openConnection\s*\(/,
-  /\bhttp\.(Get|Post|Head|NewRequest|NewRequestWithContext|PostForm)\s*\(/,
+  /\bhttp\.(Get|Post|Head|PostForm)\s*\(|\bhttputil\.NewSingleHostReverseProxy\s*\(/,
+  { re: /\bhttp\.NewRequest\s*\(/, urlArg: 1 },
+  { re: /\bhttp\.NewRequestWithContext\s*\(/, urlArg: 2 },
   // Headless browsers / PDF + image renderers, Node core clients, JVM URI builders, PHP cURL / Guzzle / Laravel.
   /\.goto\s*\(|\bwkhtmltopdf\s*\(/,
   /\bhttps?\.(?:get|request)\s*\(|\b(?:needle|superagent|undici)\.(?:get|post|request)\s*\(/,
@@ -432,23 +451,30 @@ const OUTBOUND_FETCH: readonly RegExp[] = [
 const CLIENT_COMPONENT_EXTS: ReadonlySet<string> = new Set(['.tsx', '.jsx', '.vue', '.svelte'])
 
 /**
- * The fetched URL argument is caller-shaped: a direct request read anywhere in the call, or a first argument that is
- * neither a constant literal nor a constant-origin URL / environment / SCREAMING_CASE constant (structural, no names).
+ * The fetched URL argument (`urlArg`) is caller-shaped: a direct request read in the call (in the URL argument when the
+ * call has a fixed URL slot), or an argument that is neither a constant literal nor a constant-origin URL / environment /
+ * SCREAMING_CASE constant (structural, no names).
  */
-function callerShapedUrl(line: string, m: RegExpExecArray, lang: sql.SinkLang): boolean {
+function callerShapedUrl(
+  line: string,
+  m: RegExpExecArray,
+  lang: sql.SinkLang,
+  urlArg?: number,
+): boolean {
   const end = m.index + m[0].length
   const rest = line.slice(end)
-  if (requestRead(rest)) return true
   const inner = m[0].endsWith('(') ? argsFrom(line, end) : rest
-  const first = (topArgs(inner)[0] ?? '').replace(/[\s);]+$/, '')
-  const arg = first || (/\bnew\s+URL\s*\(([^)]*)\)/.exec(m[0])?.[1] ?? '').trim()
+  const at = (topArgs(inner)[urlArg ?? 0] ?? '').replace(/[\s);]+$/, '')
+  if (requestRead(urlArg === undefined ? rest : at)) return true
+  const arg = at || (/\bnew\s+URL\s*\(([^)]*)\)/.exec(m[0])?.[1] ?? '').trim()
   return arg !== '' && !isConstant(arg, lang) && !CONSTANT_ORIGIN.some(re => re.test(arg))
 }
 
 function isOutboundFetchSink(line: string, lang: sql.SinkLang): boolean {
-  return OUTBOUND_FETCH.some(re => {
+  return OUTBOUND_FETCH.some(api => {
+    const { re, urlArg } = api instanceof RegExp ? { re: api, urlArg: undefined } : api
     const m = re.exec(line)
-    return m !== null && callerShapedUrl(line, m, lang)
+    return m !== null && callerShapedUrl(line, m, lang, urlArg)
   })
 }
 
@@ -481,6 +507,8 @@ const isTemplateCommentLine = (line: string): boolean =>
 /** JVM-style `import a.b.C;` / `package a.b;` declarations name a type, never call it. */
 const isJvmDeclarationLine = (line: string): boolean =>
   /^\s*(import(\s+static)?|package)\s+[\w.]+(\.\*)?\s*;?\s*$/.test(line)
+/** A Go `func` / method declaration names its parameters (`func fetch(url string)`), never calls a sink. */
+const GO_FUNC_DECL = /^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*[([]/
 
 /** Scope data flow of one line: caller-controlled locals and path locals joined from caller data (both unguarded). */
 export interface SinkLineFlow {
@@ -526,7 +554,7 @@ export function classifySinkLine(
       (ext === '.erb' && TEMPLATE_EVAL.some(re => re.test(line)))
     return hit ? 'template_eval' : null
   }
-  if (isJvmDeclarationLine(line)) return null
+  if (isJvmDeclarationLine(line) || (ext === '.go' && GO_FUNC_DECL.test(line))) return null
   const lang = sql.sinkLangOf(ext)
   if (sql.isSqlSinkLine(line, lang)) return 'sql_interpolation'
   if (TEMPLATE_EVAL.some(re => re.test(line)) || (lang === 'python' && PY_EXEC.test(line)))
@@ -619,7 +647,9 @@ const whyOf = (name: string, c: SinkSiteClass, unbound: readonly string[]): stri
  * over a request read / caller id / earlier path local (or derived from an earlier path local) is a path local from
  * its assignment line (`since`). A canonical containment check whose checked operand (receiver / path argument) names
  * a local guards that local's lineage from the check's line on (`guardedAt`: only later sinks are suppressed); a
- * lexical prefix check counts only over an operand normalized on the check or by the local's own assignment.
+ * lexical prefix check counts only over an operand normalized on the check or by the local's own assignment, and a
+ * `filepath.Rel` / `path.relative` result guards its arguments only once it is escape-checked (`ESCAPE_CHECKS`).
+ * `readers`: locals assigned from a direct request read (or derived from one), caller-controlled like `caller`.
  */
 function scopePathLocals(
   lines: readonly string[],
@@ -629,28 +659,39 @@ function scopePathLocals(
 ): {
   readonly since: ReadonlyMap<string, number>
   readonly guardedAt: ReadonlyMap<string, number>
+  readonly readers: ReadonlySet<string>
 } {
   const since = new Map<string, number>()
   const lineage = new Map<string, ReadonlySet<string>>()
   const normalized = new Set<string>()
+  const readers = new Set<string>()
+  const relativeOf = new Map<string, readonly string[]>()
   const guards: { readonly at: number; readonly hit: ReadonlySet<string> }[] = []
   const lineageOf = (id: string): readonly string[] => [...(lineage.get(id) ?? [id])]
+  const guard = (at: number, ids: readonly string[]): void => {
+    const all = ids.flatMap(id => [id, ...(relativeOf.get(id) ?? [])])
+    if (all.length) guards.push({ at, hit: new Set(all.flatMap(lineageOf)) })
+  }
   for (let n = from; n <= to; n += 1) {
     const line = lines[n - 1]!
     if (isCommentLine(line)) continue
-    for (const op of containmentOperands(line)) {
-      const ids = op.lexical && !op.normalized ? op.ids.filter(id => normalized.has(id)) : op.ids
-      if (ids.length) guards.push({ at: n, hit: new Set(ids.flatMap(lineageOf)) })
+    const rel = RELATIVE_RESULT.exec(line)
+    if (rel) relativeOf.set(rel[1]!, operandIds(argsFrom(line, rel.index + rel[0].length)))
+    for (const op of containmentOperands(line))
+      guard(n, op.lexical && !op.normalized ? op.ids.filter(id => normalized.has(id)) : op.ids)
+    for (const op of containmentOperands(line, ESCAPE_CHECKS)) {
+      if (op.dots) guard(n, op.relative ? op.ids : op.ids.filter(id => relativeOf.has(id)))
     }
     const m = LOCAL_ASSIGN.exec(line)
     if (!m) continue
     const v = m[1]!,
       rhs = m[2]!
     const ids = dao.identifiersIn(rhs).filter(id => id !== v)
+    if (requestRead(rhs) || ids.some(id => readers.has(id))) readers.add(v)
     // A path local re-bound over itself (`p = filepath.Clean(p)`) keeps its lineage and takes the new normalization.
     const fromPath = dao.identifiersIn(rhs).filter(id => since.has(id))
     const join = PATH_JOIN_CALLS.some(re => re.test(rhs))
-    const joined = join && (requestRead(rhs) || ids.some(id => caller.has(id)))
+    const joined = join && (requestRead(rhs) || ids.some(id => caller.has(id) || readers.has(id)))
     if (!joined && !fromPath.length) continue
     since.set(v, since.get(v) ?? n)
     lineage.set(v, new Set([v, ...fromPath.flatMap(lineageOf)]))
@@ -659,11 +700,11 @@ function scopePathLocals(
     else normalized.delete(v)
   }
   const guardedAt = new Map<string, number>()
-  for (const id of new Set([...lineage.keys(), ...caller])) {
+  for (const id of new Set([...lineage.keys(), ...caller, ...readers])) {
     const at = guards.filter(g => lineageOf(id).some(x => g.hit.has(x))).map(g => g.at)
     if (at.length) guardedAt.set(id, Math.min(...at))
   }
-  return { since, guardedAt }
+  return { since, guardedAt, readers }
 }
 
 /**
@@ -681,17 +722,18 @@ export function scopeHighImpact(
   const ext = scope.file.slice(scope.file.lastIndexOf('.')).toLowerCase()
   const to = Math.min(range.to, lines.length)
   const paths = scopePathLocals(lines, range.from, to, ctx.caller)
+  const tainted = new Set([...ctx.caller, ...paths.readers])
   for (let n = range.from; n <= to; n += 1) {
     const line = lines[n - 1]!
     const open = (id: string): boolean => !((paths.guardedAt.get(id) ?? n) < n)
-    const caller = new Set([...ctx.caller].filter(open))
+    const caller = new Set([...tainted].filter(open))
     const pathLocals = new Set(
       [...paths.since].filter(([id, at]) => at < n && open(id)).map(([id]) => id),
     )
     const c = isCommentLine(line) ? null : classifySinkLine(line, ext, { caller, pathLocals })
     if (c === null) continue
     const unbound = [
-      ...new Set(dao.identifiersIn(line).filter(id => ctx.caller.has(id) || pathLocals.has(id))),
+      ...new Set(dao.identifiersIn(line).filter(id => tainted.has(id) || pathLocals.has(id))),
     ]
     if (c === 'outbound_fetch' && hostGuardIn(ctx.guardText, unbound)) continue
     emit(CLASS_META[c][0], scope, n, unbound, whyOf(scope.name, c, unbound))
