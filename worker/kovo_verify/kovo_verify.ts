@@ -10,8 +10,7 @@ export interface SealCapabilityInput { exchangeId?: string | { exchangeId: strin
 export type ChainSealSelector = string | (Omit<SealCapabilityInput, 'exchangeId' | 'exchange' | 'slot'> & { slot?: string })
 interface HopRecorder { hopId: string; target?: HopTargetObject; exchangeIds: string[]; oobEventIds: string[]; browserTraceIds: string[]; producedCapabilities: string[]; consumedCapabilities: string[]; entityId?: string; correlationIds: string[]; controlExCount: number; nonControlExCount: number; capConsumeExchange: Map<string, string>; cryptoConsumptions: Array<{ sourceCapabilityId: string; derivedCapabilityId?: string; alg?: string }>; asyncPolls: Array<{ pollRecordId: string; correlationId?: string; triggerExchangeId?: string }>; onProduce(cap: string, exchangeId?: string): void; onExchange(exchangeId: string, isControl?: boolean): void; onCorrelation(correlationId: string): void; readbackMode?: boolean; readbackCount?: number; onReadback?(exchangeId: string, status: number): void }
 interface ExSealDiag { status: number; mediaType: string; isJson: boolean; isSse: boolean; frames: unknown[]; topKeys: string[]; headerNames: string[]; hasLocation: boolean; locationParamNames: string[]; hasSetCookie: boolean; origin: string; method: string; path: string; secrets: string[] }
-interface RpcTransport { socketPath: string; token: string; nonce: string }
-export const KOVO_VERIFY_SDK_VERSION = 'kovo_verify/v8'
+interface RpcTransport { socketPath: string; token: string; nonce: string }; export const KOVO_VERIFY_SDK_VERSION = 'kovo_verify/v8'
 /* ── Universal Tier-1 evidence primitives: explicit role-named slots (NO positional hop guessing). ── */
 export const UNIVERSAL_EVIDENCE_PRIMITIVES = ['causal_dag', 'access_differential', 'state_delta_and_conservation', 'wire_framing_and_cache_differential', 'oob_and_execution_witness'] as const satisfies readonly UniversalEvidencePrimitive[]
 const PRIMITIVE_LABELS: Record<UniversalEvidencePrimitive, RegExp> = {
@@ -217,12 +216,10 @@ export class ChainBuilder {
     const slot = typeof sel.slot === 'string' && sel.slot.trim() ? sel.slot.trim() : `s${++this.sealSeq}`
     const hopId = (typeof sel.hopReceiptId === 'string' && sel.hopReceiptId.trim()) ? sel.hopReceiptId.trim() : (typeof sel.hopId === 'string' && sel.hopId.trim()) ? sel.hopId.trim() : this.exchangeToHop.get(exId)
     const res = await this.ctx.seal_capability({ ...(sel as Omit<SealCapabilityInput, 'slot'>), exchangeId: exId, slot, ...(hopId ? { hopReceiptId: hopId } : {}) })
-    const srcEx = res.exchangeId || exId
-    if (hopId && res.handle) {
+    const srcEx = res.exchangeId || exId; if (hopId && res.handle) {
       if (!this.capProducer.has(res.handle)) this.capProducer.set(res.handle, { hopId, exchangeId: srcEx })
       const recHop = this.hops.find(h => h.receipt.hopId === hopId); if (recHop) { recHop.receipt.producedCapabilities ??= []; pushUnique(recHop.receipt.producedCapabilities, res.handle) }
-    }
-    return res.handle }
+    } return res.handle }
   race(opts: ChainRaceBurstOptions): Promise<RaceBurstHopResult>
   race(hopId: string, opts: ChainRaceBurstOptions): Promise<RaceBurstHopResult>
   race(hopId: string, target: HttpTarget, opts?: ChainRaceBurstOptions): Promise<RaceBurstHopResult>
@@ -325,8 +322,7 @@ export class ChainBuilder {
       for (const poll of hop.asyncPolls) {
         const fromHopId = (poll.triggerExchangeId ? this.exchangeToHop.get(poll.triggerExchangeId) : undefined) ?? (poll.correlationId ? this.correlationToHop.get(poll.correlationId) : undefined)
         if (fromHopId && fromHopId !== toHopId && poll.correlationId) addEdge({ kind: 'async_pivot_binding', fromHopId, toHopId, correlationId: poll.correlationId, channel: 'poll_convergence', ...(poll.pollRecordId ? { pollRecordId: poll.pollRecordId } : {}) })
-      }
-    }
+      } }
     const linkedHops = new Set<string>(edges.flatMap(e => [e.fromHopId, e.toHopId])), resolvedTermHopId = resHop(opts.terminalHopId)
     const controlOnlyHops = this.hops.filter(h => h.isControlOnly && !linkedHops.has(h.receipt.hopId) && h.receipt.hopId !== resolvedTermHopId)
     const keptHops = controlOnlyHops.length < this.hops.length ? this.hops.filter(h => !controlOnlyHops.includes(h)) : this.hops
@@ -359,8 +355,16 @@ export class ChainBuilder {
 }
 /* ── Universal host-settled proofs: ONE claim-recording implementation shared by `VerifyContext` (this staged SDK) and the plain reproducer runtime (`reproducer.ts`), so `ctx.prove.*` / `ctx.promoteCapability` behave identically. ── */ /** `ctx.prove.<method>` -> `VerifyRpcServer` op (host runs every arm, kernel settles 2x, confirmations persist via `FindingSink`). */ export const UNIVERSAL_PROVE_OPS = Object.freeze({ isolation: 'prove.isolation', mutation: 'prove.mutation', headerContract: 'prove.headerContract', revocation: 'prove.revocation', conservation: 'prove.conservation',
   fileBoundary: 'prove.fileBoundary', authTakeover: 'prove.authTakeover' } as const)
-export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS; export type UniversalProveApi = {
-  readonly [M in UniversalProveMethod]: (input: Record<string, unknown>) => Promise<Record<string, unknown>> }
+export interface AuthTakeoverReadbackCredential { readonly setCookie?: string; readonly jsonPath?: string; readonly headerName?: string
+  readonly headerPrefix?: string }; export interface AuthTakeoverRequestSpec { readonly path?: string; readonly route?: string
+  readonly method?: string; readonly body?: string; readonly headers?: Record<string, string>; readonly json?: unknown
+  readonly origin?: string; readonly captureId?: string; readonly followRedirects?: boolean; readonly [key: string]: unknown }
+export interface AuthTakeoverInput { readonly persona?: string; readonly arm?: string; readonly flawedParameter?: string
+  readonly baseline?: AuthTakeoverRequestSpec; readonly control?: AuthTakeoverRequestSpec; readonly transition?: AuthTakeoverRequestSpec
+  readonly readbackCredential?: AuthTakeoverReadbackCredential; readonly [key: string]: unknown }
+export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS; type ProveFn = (input: ProveIn) => Promise<ProveIn>
+export type UniversalProveApi = { readonly [M in Exclude<UniversalProveMethod, 'authTakeover'>]: ProveFn } & {
+  readonly authTakeover: (input: AuthTakeoverInput) => Promise<ProveIn> }
 const UNIVERSAL_PROVE_TIMEOUT_MS: Readonly<Record<UniversalProveMethod, number>> = { isolation: 70_000, mutation: 70_000,
   headerContract: 90_000, revocation: 90_000, conservation: 120_000, fileBoundary: 90_000, authTakeover: 90_000 }
 /** Host RPC op behind `ctx.promoteCapability` (raw caller-supplied credential strings fail closed host-side). */ export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
@@ -371,7 +375,6 @@ export interface PromotedArm { readonly arm: string; readonly target: string; re
 /** Records returned claims against the verdict (`recordEmpty` = also record a claim-free result); a claim-free host `ctx.prove.*` fail-fast rejection (e.g. `oob_privileged_persona_forbidden`) is recorded with its structured code instead of being erased into an opaque `claims_missing`. */ function settleProof(host: ProofHost, res: ProofResultShape, claims: readonly VerifyClaim[], recordEmpty = true): void { if (claims.length || recordEmpty) host.recordProofClaims(res.ok !== false && res.confirmed !== false, claims); if (claims.length > 0 || !res || typeof res !== 'object') return; const r = res as Record<string, unknown>; if (r.ok !== false || typeof r.rejectedBy !== 'string' || !r.rejectedBy) return; const stats = r.stats && typeof r.stats === 'object' ? (r.stats as Record<string, unknown>) : {}; const reason = [r.reason, r.hint, stats.reason].find((v): v is string => typeof v === 'string' && v.length > 0) ?? r.rejectedBy; const missing = Array.isArray(r.missingEvidence) ? r.missingEvidence.filter((m): m is string => typeof m === 'string') : []; host.recordPreflightFailure?.({ rejectedBy: r.rejectedBy, reason, ...(missing.length ? { evidence: { missingEvidence: missing } } : {}) }) }
 /** Claim-recording proof call: capability-normalized args, hydrated exchange arms, returned claims recorded against the verdict. */ export async function callProofVia<T extends ProofResultShape>(host: ProofHost, op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[]): Promise<T> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = await host.callRpc(op, normalizeProofCapabilities(input) as Record<string, unknown>, timeoutMs) as Record<string, unknown>, res = (hydrateKeys ? hydrateFields(raw, hydrateKeys) : raw) as unknown as T; const claims = Array.isArray(res.claims) ? res.claims : res.claim ? [res.claim] : []; settleProof(host, res, claims); return res }
 /** Persisted-mutation proof (`prove_persisted_mutation` / `ctx.prove.mutation`): route aliases, client `expectDelta` fn, claim recording. */ export async function provePersistedMutationVia(host: ProofHost, input: PersistedMutationInput | Record<string, unknown>, op = 'prove.persistedMutation', errMsg = 'prove_persisted_mutation requires { readRoute, mutation, fieldPath, expectDelta }.'): Promise<PersistedMutationProof> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = input as Record<string, unknown>, expectFn = typeof raw.expectDelta === 'function' ? raw.expectDelta : null, payload: Record<string, unknown> = { ...raw }; if (payload.mutation === undefined && payload.write === undefined) { const m = raw.mutate ?? raw.mutationRoute ?? raw.writeRoute ?? raw.mutationTarget; if (m !== undefined) payload.mutation = m }; if (payload.readRoute === undefined && payload.read_route === undefined) { const rr = raw.read ?? raw.beforeRoute ?? raw.readTarget ?? (payload.mutation !== undefined || payload.write !== undefined ? raw.route : undefined); if (rr !== undefined) payload.readRoute = rr }; if (expectFn) { delete payload.expectDelta; payload.hasCustomExpectFn = true }; const res = hydrateFields(await host.callRpc(op, normalizeProofCapabilities(payload) as Record<string, unknown>, 70_000) as Record<string, unknown>, ['before', 'mutation', 'after']) as unknown as PersistedMutationProof; if (expectFn && !Boolean(expectFn(res.delta.before, res.delta.after, res.delta))) { if (res.claim) host.recordProofClaims(false, [res.claim]); return { ...res, ok: false, confirmed: false, expectationMatched: false, rejectedBy: res.rejectedBy ?? 'impact', missingEvidence: [...new Set([...res.missingEvidence, 'expected_delta'])] } }; if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); return res }
-type ProveFn = UniversalProveApi['authTakeover'] // settled: host rejection codes kept (never claims_missing); sink tap persists ok
 const settleFwd = (h: ProofHost, fwd: ProveFn): ProveFn => async i => { const r = await fwd(i); settleProof(h, r, [], false); return r }
 /** `ctx.prove.*`: `isolation` / `mutation` take the claim-recording proof paths; the rest forward capability-normalized args. */ export function createUniversalProveApi(host: ProofHost): UniversalProveApi { const argObject = (m: UniversalProveMethod, i: unknown): Record<string, unknown> => { if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`); return i as Record<string, unknown> }; const forward = (m: UniversalProveMethod) => async (i: Record<string, unknown>): Promise<Record<string, unknown>> => await host.callRpc(UNIVERSAL_PROVE_OPS[m], normalizeProofCapabilities(argObject(m, i)) as Record<string, unknown>, UNIVERSAL_PROVE_TIMEOUT_MS[m]) as Record<string, unknown>; return Object.freeze({ isolation: async i => await callProofVia<Record<string, unknown>>(host, UNIVERSAL_PROVE_OPS.isolation, argObject('isolation', i), 'ctx.prove.isolation requires { route, probePersona|probeArm }.', UNIVERSAL_PROVE_TIMEOUT_MS.isolation, ['control', 'probe']), mutation: async i => await provePersistedMutationVia(host, argObject('mutation', i), UNIVERSAL_PROVE_OPS.mutation, 'ctx.prove.mutation requires { readRoute, mutation, fieldPath }.') as unknown as Record<string, unknown>, headerContract: forward('headerContract'), revocation: forward('revocation'), conservation: forward('conservation'),
     fileBoundary: settleFwd(host, forward('fileBoundary')), authTakeover: settleFwd(host, forward('authTakeover')) }) }
@@ -424,8 +427,7 @@ export class VerifyContext {
   /** `ctx.http(target, opts)` + `.request/.send/.get/.post/.put/.patch/.delete/.head/.options` (see `HttpApi`); every form funnels through `httpCall`. */ readonly http: HttpApi = makeHttpApi((input, options) => this.httpCall(input, options))
   private _lastRpcOp: string | null = null; private _lastFailedClaims: VerifyClaim[] = []; private _lastPreflightError: { rejectedBy: string; reason: string; evidence?: Record<string, unknown> } | null = null
   private readonly _setupLog: SetupMutation[] = []; private _setupSeq = 0; private readonly _sdkPreflight: SdkPreflightRecord[] = []; private readonly _hopStack: HopRecorder[] = []; private readonly _capOrigins = new Map<string, string>(); private readonly _capNoDefaultHeader = new Set<string>(); private readonly _exMeta = new Map<string, ExSealDiag>(); private readonly _exCarryover = new Map<string, string>()
-  constructor() {
-    const context = readContext()
+  constructor() { const context = readContext()
     this.nonce = process.env.KOVO_VERIFY_NONCE ?? context.nonce; this.runId = context.runId; this.sdkVersion = context.sdkVersion
     this.targetOrigins = context.targetOrigins; this.targetOrigin = this.targetOrigins[0] ?? ''; this.defaultOrigin = this.targetOrigins[0]
     this.transport = { socketPath: process.env.KOVO_RPC_SOCKET ?? '/kovo-rpc/verify.sock', token: readFileSync(process.env.KOVO_RPC_TOKEN_FILE ?? '/kovo-rpc/token', 'utf8').trim(), nonce: this.nonce }
@@ -479,12 +481,9 @@ export class VerifyContext {
   }
   private resolveVisibleJsonPath(root: unknown, rawPath: string): { found: boolean; value?: unknown } {
     let s = rawPath.trim(); if (s.startsWith('$')) s = s.slice(1); if (s.startsWith('.')) s = s.slice(1); if (!s) return { found: true, value: root }
-    const segs: string[] = []; for (let i = 0; i < s.length;) {
-      if (s[i] === '.') { i++; continue }
+    let cur: unknown = root; const segs: string[] = []; for (let i = 0; i < s.length;) { if (s[i] === '.') { i++; continue }
       if (s[i] === '[') { const close = s.indexOf(']', i + 1); if (close < 0) return { found: false }; let inner = s.slice(i + 1, close).trim(); if ((inner.startsWith("'") && inner.endsWith("'")) || (inner.startsWith('"') && inner.endsWith('"'))) inner = inner.slice(1, -1); segs.push(inner); i = close + 1 }
-      else { let j = i; while (j < s.length && s[j] !== '.' && s[j] !== '[') j++; segs.push(s.slice(i, j)); i = j }
-    }
-    let cur: unknown = root
+      else { let j = i; while (j < s.length && s[j] !== '.' && s[j] !== '[') j++; segs.push(s.slice(i, j)); i = j } }
     for (const seg of segs) { if (cur === null || cur === undefined || typeof cur !== 'object') return { found: false }; if (Array.isArray(cur)) { if (!/^\d+$/.test(seg)) return { found: false }; const idx = Number(seg); if (idx < 0 || idx >= cur.length) return { found: false }; cur = cur[idx] } else if (Object.prototype.hasOwnProperty.call(cur, seg)) cur = (cur as Record<string, unknown>)[seg]; else return { found: false } }
     return { found: true, value: cur } }
   private diagnoseSealFailure(msg: string, raw: Record<string, unknown>, diag: ExSealDiag | undefined): string {
@@ -513,13 +512,11 @@ export class VerifyContext {
   private async sendHttp(op: 'http' | 'http.send', input: HttpTarget, options: HttpOptions = {}, recordHop = true): Promise<HttpExchange> {
     const hop = recordHop ? this.activeHop() : undefined, inl = extractInlineHttpOptions(input), rb = Boolean(hop?.onReadback) && (hop!.readbackMode || [options.role, options.arm, inl.role, inl.arm].includes('readback')), { args, timeoutMs } = this.buildHttpRpcArgs(input, rb ? { ...options, role: 'readback', arm: 'readback' } : options), carryoverSrc = this.detectCarryover(args), ex = hydrateExchange(await this.callRpc(op, args, timeoutMs) as HttpExchange)
     this.rememberEx(ex, typeof args.origin === 'string' ? args.origin : this.targetOrigin); if (recordHop && !hop && !rb) this.noteSetupMutation(ex, args); if (carryoverSrc) this._exCarryover.set(ex.exchangeId, carryoverSrc); if (rb) { hop!.onReadback!(ex.exchangeId, ex.status); return ex }
-    if (hop) {
-      hop.onExchange(ex.exchangeId, args.sessionGroupRole === 'control' || args.arm === 'control')
+    if (hop) { hop.onExchange(ex.exchangeId, args.sessionGroupRole === 'control' || args.arm === 'control')
       if (!hop.target) hop.target = { origin: typeof args.origin === 'string' ? args.origin : this.targetOrigin, method: typeof args.method === 'string' ? args.method : ex.method, pathAndQuery: ex.pathAndQuery || (typeof args.path === 'string' ? args.path : '/') }
       this.recordExCaps(hop, ex, args.capability); if (!hop.entityId && typeof args.entityId === 'string' && args.entityId.trim()) hop.entityId = args.entityId.trim()
       if (Array.isArray(args.correlationIds)) for (const cid of args.correlationIds) if (typeof cid === 'string') hop.onCorrelation(cid)
-    }
-    return ex }
+    } return ex }
   /** @internal */ _httpSendDetached(input: HttpTarget, options: HttpOptions = {}): Promise<HttpExchange> { return this.sendHttp('http.send', input, options, false) }; /** @internal */ _setupSeqNow(): number { return this._setupSeq }; /** @internal */ _setupMutationsBefore(seq: number): SetupMutation[] { return this._setupLog.filter(m => m.seq < seq) }; /** Bounded log (64) of top-level, non-control, non-cleanup 2xx POST/PUT/PATCH/DELETE exchanges sent outside any ch.hop — candidates for race-setup promotion. */ private noteSetupMutation(ex: HttpExchange, args: Record<string, unknown>): void { const method = String(args.method ?? ex.method ?? '').toUpperCase(), role = String(args.sessionGroupRole ?? ''); if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || !(ex.status >= 200 && ex.status < 300) || args.arm === 'control' || role === 'control' || role === 'cleanup' || role === 'readback' || args.replayAttempt === 'ablation_control' || args.replayAttempt === 'mode_a') return; if (this._setupLog.length >= 64) this._setupLog.shift(); this._setupLog.push({ seq: this._setupSeq++, exchangeId: ex.exchangeId, origin: typeof args.origin === 'string' ? args.origin : this.targetOrigin, method, pathAndQuery: ex.pathAndQuery || (typeof args.path === 'string' ? args.path : '/'), status: ex.status, persona: typeof args.persona === 'string' ? args.persona : '', ...(typeof args.entityId === 'string' && args.entityId.trim() ? { entityId: args.entityId.trim() } : {}), ids: setupIdsOf(ex.json) }) }
   /** Underlying brokered `ctx.http` call behind every `HttpApi` form (the host plain-reproducer shim wraps this). */ httpCall(input: HttpTarget, options: HttpOptions = {}): Promise<HttpExchange> { return this.sendHttp('http', input, options) }
   http_send(input: HttpTarget, options: HttpOptions = {}): Promise<HttpExchange> { return this.sendHttp('http.send', input, options) }
@@ -584,8 +581,7 @@ export class VerifyContext {
       if (!hop.target) hop.target = { origin: typeof pollRequest.origin === 'string' ? pollRequest.origin : this.targetOrigin, method: typeof pollRequest.method === 'string' ? pollRequest.method : 'GET', pathAndQuery: out.exchange?.pathAndQuery || (typeof pollRequest.path === 'string' ? pollRequest.path : '/') }
       const cid = r.correlationId ? String(r.correlationId) : (r.correlationIds?.[0] ? String(r.correlationIds[0]) : undefined); if (cid) hop.onCorrelation(cid); if (!hop.entityId && r.entityId) hop.entityId = String(r.entityId)
       if (out.pollRecordId) hop.asyncPolls.push({ pollRecordId: out.pollRecordId, ...(cid ? { correlationId: cid } : {}), ...(triggerExchangeId ? { triggerExchangeId } : {}) })
-    }
-    return out }
+    } return out }
   awaitAsync(input: AsyncAwaitInput | Record<string, unknown>): Promise<AsyncAwaitResult> { return this.await_async(input) }
   /** @internal */ _preflightFailure(): { rejectedBy: string; reason: string; evidence?: Record<string, unknown> } | null { return this._lastPreflightError }; private recordProofClaims(ok: boolean, claims: readonly VerifyClaim[]): void { if (claims.length) { if (ok) { this._lastFailedClaims = []; this._lastPreflightError = null; this.claims.push(...claims) } else { this._lastFailedClaims = [...claims] } } }
   /** @internal */ _preflightComposite(receipt: CompositeProofReceiptInput): CompositeVerificationResult | null {
@@ -628,8 +624,7 @@ export class VerifyContext {
     const hop = this.activeHop(); if (hop) {
       for (const id of res.claim?.exchangeIds ?? res.exchanges?.map(e => e.exchangeId) ?? []) hop.onExchange(id)
       if (!hop.target && Array.isArray(raw.requests) && raw.requests.length > 0) { const first = raw.requests[0] as RaceRequestInput | HttpTarget; try { const t = splitTarget(first as HttpTarget, this.defaultOrigin); hop.target = { origin: t.origin ?? this.targetOrigin, method: typeof first === 'object' && first && 'method' in first && typeof first.method === 'string' ? first.method.toUpperCase() : (t.method ?? 'POST'), pathAndQuery: t.path } } catch { /* explicit target */ } }
-    }
-    return res }
+    } return res }
   prove_injection_differential(i: InjectionDifferentialInput | Record<string, unknown>) { return proveInjectionVia(this.proofHost, i) }
   prove_signed_url_mint(input: SignedUrlMintInput | Record<string, unknown>): Promise<SignedUrlMintProof> { return this.callProof<SignedUrlMintProof>('prove.signedUrlMint', input, 'prove_signed_url_mint requires { control, probe } (or route + controlBody/probeBody, or controlExchangeId/probeExchangeId).', 70_000, ['control', 'probe']) }
   proveAccessBoundary(i: AccessBoundaryInput | Record<string, unknown>) { return this.prove_access_boundary(i) }; provePersistedMutation(i: PersistedMutationInput | Record<string, unknown>) { return this.prove_persisted_mutation(i) }; proveBooleanOrTimingDiff(i: BooleanOrTimingDiffInput | Record<string, unknown>) { return this.prove_boolean_or_timing_diff(i) }

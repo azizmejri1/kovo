@@ -127,9 +127,11 @@ export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   "({mode:'out_of_root_write'|'archive_slip', control, variant} with {{sentinelDir}}/{{fileNonce}}): path traversal / " +
   'zip slip, proven only by the host-planted lab FS sentinel; ' +
   "ctx.prove.authTakeover({persona|arm, baseline:{path}, control:{method,path,json}, transition:{method,path,json}, " +
-  'flawedParameter}): reset / OAuth / session-fixation / impersonation chains (denied baseline B -> paired control N -> ' +
-  'transition T -> readback R). One logged-in low-priv persona; B is a read it is denied; N byte-identical to T minus ' +
-  'flawedParameter (>= 3 chars) and N must fail; no other persona traffic; R is automatic; 1 round.\n' +
+  'flawedParameter, readbackCredential?:{setCookie}|{jsonPath,headerName?,headerPrefix?}}): reset / OAuth / ' +
+  'session-fixation / impersonation chains (denied baseline B -> paired control N -> transition T -> readback R). ' +
+  'One logged-in low-priv persona; B is a read it is denied; N byte-identical to T minus flawedParameter (>= 3 chars) ' +
+  'and N must fail; no other persona traffic; readbackCredential seals a fresh Set-Cookie/JSON token from T for R; ' +
+  'R is automatic; 1 round.\n' +
   `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +
   "  - ctx.promoteCapability({exchangeId, leafPath:'json:$.token', target:'bearer'}): bind a leaked credential from a host-recorded response as a promoted arm, then pass it as arm for multi-hop token promotion (raw strings are refused)."
 /** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */

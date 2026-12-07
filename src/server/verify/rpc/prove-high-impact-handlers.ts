@@ -12,10 +12,12 @@
  * The host sends every arm; the worker only names request shapes and personas / promoted arms. Every `{ captureId }`
  * arm spec is forked through the same `resolveProveCaptures` primitive as the universal dispatcher.
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { buildEvidenceFactGraph } from '../../kernel/fact-graph/builder.ts'
 import type { RawFactExchangeInput } from '../../kernel/fact-graph/types.ts'
 import { evaluateAuthStateMachineOracle } from '../../kernel/oracles/auth-state-machine.ts'
+import { CRED_HDRS } from '../../kernel/oracles/identity-binding.ts'
+import { extractWireLeafSet } from '../../kernel/wire-leaves.ts'
 import type {
   ComputeExprExchange,
   ComputeExprStoredChallenge,
@@ -159,9 +161,17 @@ const sendArm = async (
   actor: Arm,
   role: 'control' | 'probe',
   nonce: string,
-): Promise<string> =>
-  (await host.send({ ...requestArgs(spec, dflt), ...actor, sessionGroupRole: role }, nonce))
-    .exchangeId
+  dfltFollow?: boolean,
+): Promise<string> => {
+  const f = typeof rec(spec).followRedirects === 'boolean' ? rec(spec).followRedirects : dfltFollow
+  const opts = f !== undefined ? { followRedirects: f } : {}
+  return (
+    await host.send(
+      { ...requestArgs(spec, dflt), ...actor, ...opts, sessionGroupRole: role },
+      nonce,
+    )
+  ).exchangeId
+}
 
 // --- prove.fileBoundary -----------------------------------------------------------------------------------------
 
@@ -309,21 +319,222 @@ async function handleProveFileBoundary(
 
 // --- prove.authTakeover -----------------------------------------------------------------------------------------
 
+interface ReadbackCredPlan {
+  readonly mode: 'cookie' | 'bearer' | 'header' | 'inline'
+  readonly leaf: string
+  readonly name: string
+  readonly key: string
+  readonly prefix: string
+}
+
+interface RotatedBinding {
+  readonly id: string
+  readonly actor: string
+  readonly key: string
+  readonly val: string
+}
+
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/
+const JSON_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+const JSON_SEG_RE = /\.([^.[\]]+)|\[(\d+)\]|\[(?:"([^"\\]+)"|'([^'\\]+)')\]/g
+const CTL_RE = /[\x00-\x1f\x7f]/
+const RAW_CRED_KEYS = ['value', 'rawValue', 'token', 'secret', 'credential'] as const
+const UNSAFE_PATH_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+const JSON_CRED_HDRS: ReadonlySet<string> = new Set(CRED_HDRS.filter(h => h !== 'cookie'))
+const BEARER_PREFIX_RE = /^\s*bearer\s+$/i
+const SET_COOKIE_SPLIT_RE = /,\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/
+// kovo-cap: physical:CRED_DIGEST_HEX_CHARS — matches `verify-rpc-exchange.ts` 128-bit Plane-1 credential digest mask.
+const CRED_DIGEST_HEX_CHARS = 32
+
+const credDigest = (v: string): string =>
+  `h${createHash('sha256').update(v.trim(), 'utf8').digest('hex').slice(0, CRED_DIGEST_HEX_CHARS)}`
+
+function maskCredHeader(k: string, val: string): string {
+  const v = val.trim()
+  const sp = k === 'cookie' ? v.indexOf('=') : k === 'authorization' ? v.indexOf(' ') : -1
+  return sp > 0
+    ? `${v.slice(0, sp)}${k === 'cookie' ? '=' : ' '}${credDigest(v.slice(sp + 1))}`
+    : credDigest(v)
+}
+
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s)
+  } catch (err) {
+    return err instanceof URIError ? s : s
+  }
+}
+
+/** Canonicalize a JSON path (`token`, `$.data.token`, `$.a["b-c"]`, `$.x[0]`) to `wire-leaves.ts` `json:$...`. */
+function toJsonLeafPath(raw: string): string | null {
+  let s = raw.trim()
+  if (s.startsWith('json:')) s = s.slice(5).trim()
+  if (!s || s === '$' || CTL_RE.test(s)) return null
+  s = s.startsWith('$') ? s.slice(1) : s[0] === '[' ? s : `.${s}`
+  if (!s || (s[0] !== '.' && s[0] !== '[')) return null
+  const segs: string[] = []
+  let pos = 0
+  for (const m of s.matchAll(JSON_SEG_RE)) {
+    if (m.index !== pos) return null
+    pos += m[0].length
+    const k = m[1] ?? m[3] ?? m[4]
+    if (m[2] !== undefined) segs.push(`[${m[2]}]`)
+    else if (!k || k === '*' || UNSAFE_PATH_KEYS.has(k)) return null
+    else segs.push(JSON_IDENT_RE.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`)
+  }
+  return pos === s.length && segs.length > 0 ? `json:$${segs.join('')}` : null
+}
+
+/** Parse optional `readbackCredential`; `null` if absent, error string if invalid, else normalized plan. */
+function parseReadbackCred(raw: unknown): ReadbackCredPlan | string | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'readbackCredential must be an object.'
+  const rc = raw as Record<string, unknown>
+  if (RAW_CRED_KEYS.some(k => rc[k] !== undefined)) return 'raw credential values are refused.'
+  const sc = str(rc.setCookie)
+  const jp = str(rc.jsonPath)
+  if (Boolean(sc) === Boolean(jp)) return 'pass exactly one of setCookie or jsonPath.'
+  if (sc) {
+    if (!HTTP_TOKEN_RE.test(sc)) return 'setCookie must be a valid HTTP cookie name token.'
+    if (rc.headerName !== undefined || rc.headerPrefix !== undefined)
+      return 'setCookie uses Cookie and forbids headerName/headerPrefix.'
+    return { mode: 'cookie', leaf: `cookie:${sc}`, name: sc, key: 'cookie', prefix: '' }
+  }
+  const leaf = toJsonLeafPath(jp)
+  if (!leaf) return 'jsonPath must be a concrete JSON path without wildcards.'
+  const name = rc.headerName === undefined ? 'Authorization' : str(rc.headerName)
+  const key = name.toLowerCase()
+  if (!HTTP_TOKEN_RE.test(name) || !JSON_CRED_HDRS.has(key))
+    return `headerName must be one of ${[...JSON_CRED_HDRS].join(', ')}.`
+  if (rc.headerPrefix !== undefined && typeof rc.headerPrefix !== 'string')
+    return 'headerPrefix must be a string.'
+  const isAuthz = key === 'authorization'
+  const prefix = typeof rc.headerPrefix === 'string' ? rc.headerPrefix : isAuthz ? 'Bearer ' : ''
+  if (CTL_RE.test(prefix)) return 'headerPrefix must not contain control characters.'
+  const mode = isAuthz && BEARER_PREFIX_RE.test(prefix) ? 'bearer' : prefix ? 'inline' : 'header'
+  return { mode, leaf, name, key, prefix }
+}
+
+/** True when `raw` (plain or digest-masked) appeared on any request (`seq <= tSeq`) or earlier response (`seq < tSeq`). */
+function credAlreadySeen(
+  host: UniversalProveHost,
+  tSeq: number,
+  raw: string,
+  val: string,
+): boolean {
+  const t = raw.trim()
+  const bare = /^bearer\s+/i.test(t) ? t.replace(/^bearer\s+/i, '').trim() : t
+  const needles = bare && bare !== t ? [t, bare] : [t]
+  const digests = [...new Set([...needles, val].map(credDigest))]
+  for (const [id, w] of host.wireRecords()) {
+    if (w.seq > tSeq) continue
+    const req = `${w.pathAndQuery}\n${safeDecode(w.pathAndQuery)}\n${w.requestBody ?? ''}\n${safeDecode(w.requestBody ?? '')}`
+    const hdr = Object.values(w.requestHeaders).join('\n')
+    if (needles.some(n => req.includes(n) || hdr.includes(n)) || digests.some(d => hdr.includes(d)))
+      return true
+    if (w.seq < tSeq) {
+      const r = host.response(id)
+      const txt = `${r.body ?? ''}\n${Object.values(r.headers ?? {}).join('\n')}`
+      if (needles.some(n => txt.includes(n))) return true
+    }
+  }
+  return false
+}
+
+/** Extract strictly ONE unseen rotated credential from `T`'s host response, seal it into vault, and send `R`. */
+async function runRotatedReadback(
+  host: UniversalProveHost,
+  tId: string,
+  base: unknown,
+  actor: string,
+  spec: ReadbackCredPlan,
+  nonce: string,
+): Promise<RotatedBinding | { readonly rejectedBy: string; readonly reason: string }> {
+  const deny = (rejectedBy: string, reason: string) => ({ rejectedBy, reason })
+  const tWire = host.wire(tId)
+  const tRes = host.response(tId)
+  if (!tWire) return deny('readback_credential_missing', 'Transition exchange lacks a wire record.')
+  if (spec.mode === 'cookie') {
+    const rawSc = Object.entries(tRes.headers ?? {}).find(([k]) => /^set-cookie$/i.test(k))?.[1]
+    const n = (rawSc ?? '')
+      .split(/\r?\n/)
+      .flatMap(l => l.split(SET_COOKIE_SPLIT_RE))
+      .filter(p => p.split(';', 1)[0]?.split('=', 1)[0]?.trim() === spec.name).length
+    if (n > 1) return deny('readback_credential_ambiguous', `Duplicate Set-Cookie "${spec.name}".`)
+  }
+  const src =
+    spec.mode === 'cookie' ? { headers: tRes.headers } : { body: tRes.body, headers: tRes.headers }
+  const set = extractWireLeafSet(src)
+  const hits = set.leaves.filter(l => l.path === spec.leaf)
+  if (set.truncated || hits.length === 0)
+    return deny('readback_credential_missing', `Missing ${spec.leaf}.`)
+  if (hits.length > 1) return deny('readback_credential_ambiguous', `Ambiguous ${spec.leaf}.`)
+  const raw = hits[0]!.kind === 'string' ? hits[0]!.value.trim() : ''
+  if (!raw || CTL_RE.test(raw) || (spec.mode === 'cookie' && raw.includes(';')))
+    return deny('readback_credential_missing', `Invalid leaf at ${spec.leaf}.`)
+  const joined =
+    spec.mode === 'cookie'
+      ? `${spec.name}=${raw}`
+      : `${spec.mode === 'bearer' ? 'Bearer ' : spec.prefix}${raw}`
+  const val =
+    spec.key === 'authorization' ? joined.replace(/^\s*(?:Bearer\s+)+/i, 'Bearer ') : joined
+  if (credAlreadySeen(host, tWire.seq, raw, val))
+    return deny('readback_credential_already_seen', 'Credential was already sent or seen before T.')
+  let handle: string
+  try {
+    const target = spec.mode === 'inline' ? 'header' : spec.mode
+    const opt = target === 'bearer' ? {} : { name: spec.name }
+    handle = host.promote({ exchangeId: tId, leafPath: spec.leaf, target, ...opt }).handle
+  } catch (err) {
+    return deny(
+      'readback_credential_seal_failed',
+      err instanceof Error ? err.message : 'seal failed',
+    )
+  }
+  let rSpec: unknown = base
+  let rActor: Arm = {}
+  if (spec.mode === 'inline') {
+    const kept = Object.entries(rec(rec(base).headers)).filter(
+      ([k, v]) => k.toLowerCase() !== spec.key && typeof v === 'string',
+    )
+    rSpec = {
+      ...rec(base),
+      headers: { ...Object.fromEntries(kept), [spec.name]: `${spec.prefix}${handle}` },
+    }
+  } else {
+    const nk =
+      spec.mode === 'cookie'
+        ? { cookieName: spec.name }
+        : spec.mode === 'header'
+          ? { headerName: spec.name }
+          : {}
+    rActor = { capability: { handle, target: spec.mode, ...nk } }
+  }
+  const id = await sendArm(host, rSpec, 'GET', rActor, 'probe', nonce)
+  return { id, actor, key: spec.key, val }
+}
+
 /** Every Plane-1 wire record of the session as a kernel fact exchange (host seq order, raw recorded planes). */
-function sessionFactExchanges(host: UniversalProveHost): RawFactExchangeInput[] {
+function sessionFactExchanges(
+  host: UniversalProveHost,
+  rot?: RotatedBinding,
+): RawFactExchangeInput[] {
   return [...host.wireRecords()]
     .sort(([, a], [, b]) => a.seq - b.seq)
     .map(([exchangeId, w]) => {
       const res = host.response(exchangeId)
+      const isR = rot?.id === exchangeId
+      const hdr = isR ? w.requestHeaders[rot.key] : undefined
+      const ok = isR && (hdr === maskCredHeader(rot.key, rot.val) || hdr === rot.val)
       return {
         exchangeId,
         seq: w.seq,
         origin: w.origin,
         method: w.method,
         pathAndQuery: w.pathAndQuery,
-        actorPersona: w.principal,
+        actorPersona: isR ? rot.actor : w.principal,
         status: w.status,
-        requestHeaders: w.requestHeaders,
+        requestHeaders: ok ? { ...w.requestHeaders, [rot.key]: rot.val } : w.requestHeaders,
         requestBody: w.requestBody,
         responseHeaders: res.headers,
         responseBody: res.body,
@@ -335,17 +546,46 @@ async function authTakeoverRound(
   host: UniversalProveHost,
   args: Arm,
   nonce: string,
+  cred: ReadbackCredPlan | null,
 ): Promise<RoundOutcome> {
   const attacker = armArgs(host, args.arm ?? args.persona)
-  const send = (spec: unknown, dflt: string, role: 'control' | 'probe') =>
-    sendArm(host, spec, dflt, attacker.args, role, nonce)
+  const send = (spec: unknown, dflt: string, role: 'control' | 'probe', follow?: boolean) =>
+    sendArm(host, spec, dflt, attacker.args, role, nonce, follow)
   // Chronology: denied baseline B < paired control N (no flawed parameter) < transition T < readback R (B's shape).
   const b = await send(args.baseline, 'GET', 'control')
   const n = await send(args.control, 'POST', 'control')
-  const t = await send(args.transition, 'POST', 'probe')
-  const r = await send(args.baseline, 'GET', 'probe')
+  const tFollow = cred?.mode === 'cookie' ? false : undefined
+  const t = await send(args.transition, 'POST', 'probe', tFollow)
+  let r: string
+  let rot: RotatedBinding | undefined
+  if (cred) {
+    const out = await runRotatedReadback(host, t, args.baseline, attacker.principal, cred, nonce)
+    if ('rejectedBy' in out) {
+      const evidence = {
+        attacker: attacker.principal,
+        baselineExchangeId: b,
+        transitionExchangeId: t,
+        controlExchangeId: n,
+        readbackExchangeId: null,
+        credentialRotated: false,
+      }
+      const verdict = asVerdict({
+        confirmed: false,
+        oracleId: 'auth_state_machine',
+        mechanism: 'denied_transition_readback',
+        rejectedBy: out.rejectedBy,
+        reason: out.reason,
+        evidence,
+      })
+      return { verdict, exchangeIds: [b, n, t], target: targetOf(host, t) }
+    }
+    rot = out
+    r = out.id
+  } else {
+    r = await send(args.baseline, 'GET', 'probe')
+  }
   const verdict = evaluateAuthStateMachineOracle({
-    graph: buildEvidenceFactGraph({ exchanges: sessionFactExchanges(host) }),
+    graph: buildEvidenceFactGraph({ exchanges: sessionFactExchanges(host, rot) }),
     claim: {
       attackerPrincipal: attacker.principal,
       baselineExchangeId: b,
@@ -371,17 +611,23 @@ async function handleProveAuthTakeover(
     k => !str(rec(args[k]).path ?? rec(args[k]).route),
   )
   if (missing.length || !str(args.flawedParameter)) {
+    const list = [...missing, ...(str(args.flawedParameter) ? [] : ['flawedParameter'])].join(', ')
     return refused(
       host,
       'auth_state_machine',
       'auth_takeover_spec_incomplete',
-      `prove.authTakeover needs baseline, control, transition request specs and flawedParameter (missing: ${[
-        ...missing,
-        ...(str(args.flawedParameter) ? [] : ['flawedParameter']),
-      ].join(', ')}); no request was sent.`,
+      `prove.authTakeover needs baseline, control, transition request specs and flawedParameter (missing: ${list}); no request was sent.`,
     )
   }
-  return settleRounds(host, () => authTakeoverRound(host, args, nonce), IRREVERSIBLE_ROUNDS)
+  const cred = parseReadbackCred(args.readbackCredential)
+  if (typeof cred === 'string')
+    return refused(
+      host,
+      'auth_state_machine',
+      'auth_takeover_readback_credential_invalid',
+      `${cred} No request was sent.`,
+    )
+  return settleRounds(host, () => authTakeoverRound(host, args, nonce, cred), IRREVERSIBLE_ROUNDS)
 }
 
 // --- prove.injection (2-step stored / workflow compute_expr) ---------------------------------------------------
