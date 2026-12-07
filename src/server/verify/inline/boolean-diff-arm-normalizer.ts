@@ -150,7 +150,7 @@ function parsePh(raw: string): Ph {
     : { k: 'v', v: raw }
 }
 
-function replaceParam(norm: Record<string, unknown>, key: string, repl: string) {
+export function replaceParam(norm: Record<string, unknown>, key: string, repl: string) {
   const { sessionGroupRole: _, ...base } = norm
   if (!key.startsWith('body:')) {
     const p = String(norm.path ?? '/'),

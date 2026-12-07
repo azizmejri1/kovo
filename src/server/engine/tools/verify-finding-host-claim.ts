@@ -32,6 +32,7 @@ import {
 } from '../../verify/compiler/trace-to-kernel.ts'
 import { injectFieldCanary } from '../../verify/compiler/field-canary-inject.ts'
 import type { WitnessEntityFactoryPort } from '../../verify/compiler/trace-witness-factory-seed.ts'
+import { extractFlightAwareJsonLeaves } from '../../verify/compiler/trace-witness-modes.ts'
 import { ANON_PRINCIPAL } from '../../verify/compiler/trace-witness-replayer.ts'
 import type { FindingSink } from '../../verify/finding-sink.ts'
 import { mintTenancyCanaryIntoLedger } from '../../verify/inline/live-tenancy-verifier.ts'
@@ -40,7 +41,10 @@ import {
   signedUrlUploadPolicyCustodyRequest,
   stepUpBypassCustodyRequest,
 } from '../../verify/inline/non-authz-dispatch.ts'
-import { shapeStepUpProbeVariants } from '../../verify/inline/step-up-shaping.ts'
+import {
+  extractStepUpFactorValue,
+  shapeStepUpProbeVariants,
+} from '../../verify/inline/step-up-shaping.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
 import { inferEntityKindFromPath } from '../persona-object-ledger.ts'
 import {
@@ -73,6 +77,8 @@ export interface HostClaimArgs {
   readonly title?: string
   readonly handlerRef?: string
 }
+
+export const STEP_UP_POLYGLOT_MINT_ARMS_COUNTER = 'step_up.polyglot_mint_arms_executed'
 
 export const reject = (
   failureCode: string,
@@ -229,6 +235,162 @@ export function resolveStepUpReadback(
     )
 }
 
+const MIN_STEP_UP_MINT_TOKEN_CHARS = 8
+
+interface StepUpMintBinding {
+  readonly kind: 'leaf' | 'cookie'
+  readonly key: string
+  readonly oldValue: string
+  readonly inPath: boolean
+  readonly inBody: boolean
+  readonly headerNames: readonly string[]
+}
+
+interface StepUpMintPlan {
+  readonly mintFact: Readonly<HostExchangeFact>
+  readonly bindings: readonly StepUpMintBinding[]
+}
+
+function setCookiePairs(
+  headers: Readonly<Record<string, string>>,
+): Array<readonly [string, string]> {
+  const out: Array<readonly [string, string]> = []
+  for (const [k, raw] of Object.entries(headers)) {
+    if (k.trim().toLowerCase() !== 'set-cookie') continue
+    for (const part of raw.split(/\r?\n|,(?=\s*[A-Za-z0-9_.-]+=)/)) {
+      const [name, ...rest] = (part.split(';', 1)[0] ?? '').split('=')
+      const cleanName = name?.trim() ?? ''
+      const cleanVal = rest.join('=').trim()
+      if (cleanName && cleanVal) out.push([cleanName, cleanVal])
+    }
+  }
+  return out
+}
+
+function findStepUpMintBindings(
+  mintFact: Readonly<HostExchangeFact>,
+  probeFact: Readonly<HostExchangeFact>,
+  factorField: string,
+): StepUpMintBinding[] {
+  const factorVal = extractStepUpFactorValue(probeFact, factorField)
+  const rawField = factorField.trim().toLowerCase()
+  const factorHdr = rawField.startsWith('header:') ? rawField.slice(7).trim() : rawField
+  const mintReqText = `${mintFact.pathAndQuery}\n${mintFact.rawRequestBody ?? ''}`
+  const candidates: Array<{
+    readonly kind: 'leaf' | 'cookie'
+    readonly key: string
+    readonly val: string
+  }> = []
+  const leaves = extractFlightAwareJsonLeaves(
+    mintFact.rawResponseBody,
+    mintFact.responseHeaders,
+  ).leaves
+  for (const [key, val] of leaves) candidates.push({ kind: 'leaf', key, val })
+  for (const [name, val] of setCookiePairs(mintFact.responseHeaders)) {
+    candidates.push({ kind: 'cookie', key: name, val })
+  }
+  const byValue = new Map<string, StepUpMintBinding>()
+  for (const c of candidates) {
+    const val = c.val.trim()
+    if (val.length < MIN_STEP_UP_MINT_TOKEN_CHARS) continue
+    if (mintReqText.includes(val) || (factorVal && val === factorVal)) continue
+    if (byValue.has(val)) continue
+    const inPath = probeFact.pathAndQuery.includes(val)
+    const inBody = (probeFact.rawRequestBody ?? '').includes(val)
+    const headerNames = Object.entries(probeFact.requestHeaders)
+      .filter(([k, hv]) => {
+        const lc = k.trim().toLowerCase()
+        return !BROKER_OWNED_HEADERS.has(lc) && lc !== factorHdr && hv.includes(val)
+      })
+      .map(([k]) => k)
+    if (!inPath && !inBody && headerNames.length === 0) continue
+    byValue.set(val, { kind: c.kind, key: c.key, oldValue: val, inPath, inBody, headerNames })
+  }
+  return [...byValue.values()].sort((a, b) => b.oldValue.length - a.oldValue.length)
+}
+
+function resolveStepUpMintPlan(
+  deps: VerifyFindingHostClaimDeps,
+  facts: readonly Readonly<HostExchangeFact>[],
+  probeFact: Readonly<HostExchangeFact>,
+  rbFact: Readonly<HostExchangeFact>,
+  actor: string,
+  factorField: string,
+): StepUpMintPlan | null {
+  const seen = new Set<string>()
+  const candidates = [...[...facts].reverse(), ...[...deps.factLog.orderedExchanges()].reverse()]
+  for (const m of candidates) {
+    if (seen.has(m.exchangeId)) continue
+    seen.add(m.exchangeId)
+    if (
+      m.exchangeId === probeFact.exchangeId ||
+      m.exchangeId === rbFact.exchangeId ||
+      m.seq >= probeFact.seq ||
+      m.actor !== actor ||
+      m.origin !== probeFact.origin ||
+      isSafe(m) ||
+      !ok2xx(m)
+    ) {
+      continue
+    }
+    const bindings = findStepUpMintBindings(m, probeFact, factorField)
+    if (bindings.length > 0) return { mintFact: m, bindings }
+  }
+  return null
+}
+
+async function mintStepUpArm(
+  log: HostFactLog,
+  deps: VerifyFindingHostClaimDeps,
+  plan: StepUpMintPlan,
+  probeFact: Readonly<HostExchangeFact>,
+  actor: string,
+  base: ArmOverrides,
+  isUnauth: boolean,
+): Promise<ArmOverrides | (KernelVerdictRejected & { mode: VerifyFindingMode })> {
+  const minted = await sendArm(log, deps, plan.mintFact, actor)
+  if (!minted) return reject('transport_error', 'Target unreachable during step-up token mint.')
+  if (!ok2xx(minted)) {
+    return reject(
+      'step_up_mint_failed',
+      `Upstream step-up mint returned HTTP ${minted.status ?? 0}; cannot re-mint single-use arm token.`,
+    )
+  }
+  if (plan.bindings.length === 0) return base
+  const freshLeaves = extractFlightAwareJsonLeaves(
+    minted.rawResponseBody,
+    minted.responseHeaders,
+  ).leaves
+  const freshCookies = new Map(setCookiePairs(minted.responseHeaders))
+  let nextPath = base.path ?? probeFact.pathAndQuery
+  let nextBody = base.body
+  const nextHeaders = base.headers ? { ...base.headers } : undefined
+  for (const b of plan.bindings) {
+    const fresh = (b.kind === 'leaf' ? freshLeaves.get(b.key) : freshCookies.get(b.key))?.trim()
+    if (!fresh) {
+      return reject(
+        'step_up_mint_failed',
+        `Upstream step-up mint did not re-issue token at ${b.key}.`,
+      )
+    }
+    if (b.inPath) nextPath = nextPath.split(b.oldValue).join(fresh)
+    if (b.inBody && nextBody !== undefined) nextBody = nextBody.split(b.oldValue).join(fresh)
+    if (nextHeaders && b.headerNames.length > 0) {
+      for (const hName of b.headerNames) {
+        if (isUnauth && CREDENTIAL_HEADERS.has(hName.trim().toLowerCase())) continue
+        const key = Object.keys(nextHeaders).find(k => k.toLowerCase() === hName.toLowerCase())
+        if (key) nextHeaders[key] = nextHeaders[key]!.split(b.oldValue).join(fresh)
+      }
+    }
+  }
+  return {
+    ...base,
+    ...(nextPath !== probeFact.pathAndQuery || base.path !== undefined ? { path: nextPath } : {}),
+    ...(nextHeaders ? { headers: nextHeaders } : {}),
+    ...(nextBody !== undefined ? { body: nextBody } : {}),
+  }
+}
+
 async function verifyStepUpClaim(
   args: HostClaimArgs,
   deps: VerifyFindingHostClaimDeps,
@@ -246,8 +408,8 @@ async function verifyStepUpClaim(
     facts.at(-1)!
   const rbFact =
     facts.find(f => f !== probeFact && isSafe(f)) ??
-    facts.find(f => f !== probeFact) ??
-    resolveStepUpReadback(deps.factLog, probeFact, segs)
+    resolveStepUpReadback(deps.factLog, probeFact, segs) ??
+    facts.find(f => f !== probeFact)
   if (!rbFact)
     return reject(
       'step_up_trace_incomplete',
@@ -263,24 +425,47 @@ async function verifyStepUpClaim(
     return reject('step_up_factor_inactive', 'Cited readback shows the factor flag is not active.')
   const v = shapeStepUpProbeVariants(probeFact, factorField, mutateJsonPath)
   if (!v) return reject('step_up_factor_unshapeable', 'Could not shape factor variants.')
+  const mintPlan = resolveStepUpMintPlan(deps, facts, probeFact, rbFact, actor, factorField)
   const log = createHostFactLog()
-  const wOpt = {
+  const wBase: ArmOverrides = {
     headers: v.wrongHeaders,
     ...(v.wrongBody !== undefined ? { body: v.wrongBody } : {}),
   }
-  const fOpt = {
+  const uBase: ArmOverrides = {
+    headers: stripHdrs(v.factorlessHeaders, true),
+    ...(v.unauthBody !== undefined ? { body: v.unauthBody } : {}),
+  }
+  const fBase: ArmOverrides = {
     headers: v.factorlessHeaders,
     ...(v.factorlessBody !== undefined ? { body: v.factorlessBody } : {}),
   }
+  // Every upstream mint hop executes strictly BEFORE `before` so single-use tokens never self-exhaust
+  // on arm 1 and the kernel's `before < probe < after` window stays 100% free of intervening mutations.
+  const wOpt = mintPlan
+    ? await mintStepUpArm(log, deps, mintPlan, probeFact, actor, wBase, false)
+    : wBase
+  if ('verified' in wOpt) return wOpt
   const wrong = await sendArm(log, deps, probeFact, actor, wOpt)
   // The unauth control keeps the probe's schema-valid shape so auth middleware (not input validation) answers it.
-  const unauth = await sendArm(log, deps, probeFact, null, {
-    headers: stripHdrs(v.factorlessHeaders, true),
-    ...(v.unauthBody !== undefined ? { body: v.unauthBody } : {}),
-  })
+  const uOpt = mintPlan
+    ? await mintStepUpArm(log, deps, mintPlan, probeFact, actor, uBase, true)
+    : uBase
+  if ('verified' in uOpt) return uOpt
+  const unauth = await sendArm(log, deps, probeFact, null, uOpt)
+  const fOpt = mintPlan
+    ? await mintStepUpArm(log, deps, mintPlan, probeFact, actor, fBase, false)
+    : fBase
+  if ('verified' in fOpt) return fOpt
   const before = await sendArm(log, deps, rbFact, actor)
   const probe = await sendArm(log, deps, probeFact, actor, fOpt)
   const after = await sendArm(log, deps, rbFact, actor)
+  if (mintPlan) {
+    deps.emit?.({
+      type: 'swarm.verify_finding.telemetry_counter',
+      counter: STEP_UP_POLYGLOT_MINT_ARMS_COUNTER,
+      oracleId: 'step_up_bypass',
+    })
+  }
   if (!wrong || !unauth || !before || !probe || !after)
     return reject('transport_error', 'Target unreachable.')
   const [bVal, aVal] = [decodedStateValue(before, segs), decodedStateValue(after, segs)]

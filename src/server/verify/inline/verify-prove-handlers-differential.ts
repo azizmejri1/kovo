@@ -63,6 +63,11 @@ import {
   type ProveHandlerHost,
   type ProveHttpExchangeResult,
 } from './verify-prove-handlers-shared.ts'
+import {
+  CAPTURED_SLOT_HOST_PAIR_COUNTER,
+  emitCapturedSlotProved,
+  type CapturedSlotOrigin,
+} from './verify-prove-handlers-captured.ts'
 
 export interface DifferentialArms {
   readonly host: ProveHandlerHost
@@ -76,6 +81,7 @@ export interface DifferentialArms {
   readonly controlIds: string[]
   readonly variantIds: string[]
   readonly booleanPairResolution?: BooleanPairResolution
+  readonly capturedSlot?: CapturedSlotOrigin
 }
 
 export function prepareTimingPlan(
@@ -571,6 +577,9 @@ export function finishBooleanDifferential(
   if (!baselineOk) missing.add('boolean_true_matches_baseline')
   if (missingHostPair) missing.add('host_boolean_pair_custody_missing')
   if (kernelCustody && !kernelCustody.confirmed) missing.add(custodyMissingEvidence(kernelCustody))
+  if (confirmed && booleanPair && a.capturedSlot) {
+    emitCapturedSlotProved(host, vulnNorm || 'sqli_boolean')
+  }
   return host.scrubRecord({
     ok,
     confirmed,
@@ -583,6 +592,16 @@ export function finishBooleanDifferential(
       : {}),
     ...(booleanPair ? { hostBooleanPair: booleanPair } : {}),
     ...(a.booleanPairResolution ? { booleanPairResolution: a.booleanPairResolution } : {}),
+    ...(confirmed && booleanPair && a.capturedSlot
+      ? {
+          capturedSlotCustody: {
+            captureId: a.capturedSlot.captureId,
+            slot: a.capturedSlot.slot,
+            baseValue: a.capturedSlot.baseValue,
+            counter: CAPTURED_SLOT_HOST_PAIR_COUNTER,
+          },
+        }
+      : {}),
     ...(kernelCustody ? { kernelCustody } : {}),
     ...(complete ? { claim, claims: [claim] } : { claims: [] }),
     stats: {
