@@ -102,12 +102,12 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
        FROM broker_exchanges e
        JOIN runs r ON r.id = e.run_id
        LEFT JOIN projects p ON p.id = r.project_id
-       WHERE e.body_artifact_id = ?
+       WHERE (e.body_artifact_id = ? OR e.req_body_artifact_id = ?)
          AND r.workspace_id = ?
          AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') = ?
        LIMIT 16`,
       )
-      .all(blobId, this.workspace.id, resolvedTenant) as Array<{ runId: string }>
+      .all(blobId, blobId, this.workspace.id, resolvedTenant) as Array<{ runId: string }>
     for (const row of sameTenantRuns) {
       if (!isSafePathSegment(row.runId)) continue
       const candidate = artifactShardFile(this.directory, row.runId, blobId, 'blobs')
@@ -127,12 +127,12 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
            FROM broker_exchanges e
            JOIN runs r ON r.id = e.run_id
            LEFT JOIN projects p ON p.id = r.project_id
-           WHERE e.body_artifact_id = ?
+           WHERE (e.body_artifact_id = ? OR e.req_body_artifact_id = ?)
              AND r.workspace_id = ?
              AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') <> 'default'
            LIMIT 1`,
           )
-          .get(blobId, this.workspace.id) as { hit?: number } | undefined
+          .get(blobId, blobId, this.workspace.id) as { hit?: number } | undefined
         if (!otherTenantRef?.hit) {
           return readFileSync(flat, 'utf8')
         }
@@ -167,7 +167,10 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
     )
   }
 
-  /** Return tenant-partitioned blob paths no longer referenced by any surviving run of `tenantId`. */
+  /**
+   * Return tenant-partitioned blob paths no longer referenced by any surviving run of `tenantId`,
+   * counting both response-body (`body_artifact_id`) and request-body (`req_body_artifact_id`) refs.
+   */
   filterUnreferencedTenantBlobs(tenantId: string, artifactIds: ReadonlySet<string>): string[] {
     if (artifactIds.size === 0) return []
     const normalized = normalizeTenantId(tenantId)
@@ -176,7 +179,7 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
        FROM broker_exchanges e
        JOIN runs r ON r.id = e.run_id
        LEFT JOIN projects p ON p.id = r.project_id
-       WHERE e.body_artifact_id = ?
+       WHERE (e.body_artifact_id = ? OR e.req_body_artifact_id = ?)
          AND r.workspace_id = ?
          AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') = ?
        LIMIT 1`,
@@ -184,7 +187,7 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
     const out: string[] = []
     for (const aid of artifactIds) {
       if (!/^blob-[a-f0-9]{64}$/.test(aid)) continue
-      if (!checkTenantRef.get(aid, this.workspace.id, normalized)) {
+      if (!checkTenantRef.get(aid, aid, this.workspace.id, normalized)) {
         out.push(tenantBlobFile(this.directory, normalized, aid))
       }
     }
