@@ -218,13 +218,13 @@ describe('missing_authentication agent surface', () => {
       assert.ok(brief.includes('ctx.prove.isolation('))
       assert.ok(!/submit the scriptRunId/.test(brief), 'never directs CWE-306 to scriptRunId')
     }
-    const sqli = new SwarmBlackboard().enqueueBlueprintUnit({
+    const idor = new SwarmBlackboard().enqueueBlueprintUnit({
       ...base,
       endpoint: '/api/q',
-      vulnClass: 'sqli',
+      vulnClass: 'idor',
     })
     assert.ok(
-      sqli.enqueued && /submit the scriptRunId/.test(sqli.unit.brief ?? ''),
+      idor.enqueued && /submit the scriptRunId/.test(idor.unit.brief ?? ''),
       'other classes unchanged',
     )
   })

@@ -96,7 +96,7 @@ describe('query_differential Mode D recipe', () => {
     assert.doesNotMatch(recipe, SCRIPT_RUN_SUBMIT)
   })
 
-  it('maps blueprint labels to query_differential oracles through the runtime family table only', () => {
+  it('maps blueprint labels to query_differential oracles through the runtime family table and alias map only', () => {
     assert.equal(queryDiffOracleOf('sqli_boolean'), 'sqli_boolean')
     assert.equal(
       queryDiffOracleOf('SQLi_Error'),
@@ -108,7 +108,10 @@ describe('query_differential Mode D recipe', () => {
       queryDiffOracleOf('injection', 'sqli_boolean via ctx.prove.booleanDiff'),
       'sqli_boolean',
     )
-    for (const other of ['ssti', 'blind_time_sqli', 'idor', 'query_differential', ''])
+    for (const alias of ['sqli', 'sql_injection', 'query_differential'])
+      assert.equal(queryDiffOracleOf(alias), 'sqli_boolean', alias)
+    assert.equal(queryDiffOracleOf('nosql_injection'), 'nosqli')
+    for (const other of ['ssti', 'blind_time_sqli', 'idor', ''])
       assert.equal(queryDiffOracleOf(other, other), null, other)
   })
 })

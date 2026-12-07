@@ -171,7 +171,13 @@ test('live SDK: ctx.http verb helpers + descriptive roles are host-recorded, and
   const records = server.transcript.list()
   assert.ok(records.every(r => r.request?.origin === origin), 'host transcript records carry the request origin')
   const view = { verdict: { confirmed: false, reason: 'claims_missing' }, receipt: null, compositeReceipt: null, hostTranscript: signed }
-  const adj = adjudicateScriptProofTranscript({ proof: { ...view, transcriptRecords: records }, runId: 'run-rail2-sdk-receipt', vulnClassHint: 'sqli', credentialProvenance: null })
+  // `sqli` / `sql_injection` now alias to the query_differential custody path; `sqli_time` keeps the sqli-taxonomy single-hop receipt.
+  const adj = adjudicateScriptProofTranscript({
+    proof: { ...view, transcriptRecords: records },
+    runId: 'run-rail2-sdk-receipt',
+    vulnClassHint: 'sqli_time',
+    credentialProvenance: null,
+  })
   assert.ok(adj, 'claims_missing transcript is adjudicated')
   assert.equal(adj.adjudicatorPath, 'single_hop_kernel')
   assert.doesNotMatch(adj.reason ?? '', /Receipt failed schema validation/, 'receipt target.origin is backfilled from the host-recorded probe exchange')
