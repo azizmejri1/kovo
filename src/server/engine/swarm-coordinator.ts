@@ -69,6 +69,7 @@ import {
   type SwarmWindDownState,
 } from './swarm-wind-down.ts'
 import { admitNextSwarmWorker, countBy } from './swarm-unit-admission.ts'
+import { SwarmUnitTelemetry, swarmDropAccounting } from './swarm-unit-telemetry.ts'
 import {
   requeueFairShare,
   subscribePreSwarmUnits,
@@ -157,6 +158,7 @@ export class SwarmCoordinator {
   private zeroActionStalls = 0
   private stallCircuitOpen = false
   private readonly toolResults = { calls: 0, bytes: 0, budgetApplied: 0 }
+  private readonly unitLedger = new SwarmUnitTelemetry((kind, detail) => this.event(kind, detail))
 
   private readonly opts: SwarmCoordinatorOptions
 
@@ -206,7 +208,7 @@ export class SwarmCoordinator {
     this.blackboard.onBlueprintUnit((unit, bp) => this.queueBlueprintUnit(unit, bp))
     const discoveredOps = opts.knowledge.entries.length
     this.frontier = new SwarmFrontierLedger(this.blackboard, this.maxTotalTurns, discoveredOps)
-    this.frontier.admit(this.units)
+    this.unitLedger.launch(opts.runId, this.frontier.admit(this.units))
     if (opts.breaker && !seedOnly)
       this.unsubscribeStream = subscribePreSwarmUnits(opts.breaker, u => this.admitStreamed(u))
   }
@@ -214,7 +216,7 @@ export class SwarmCoordinator {
   /** Pre-swarm streamed Tier-0 units: deduped by claim key against planned work, fair-share merged into the queue. */
   private admitStreamed(units: readonly SwarmWorkUnit[]): void {
     const fresh = this.abort.signal.aborted ? [] : this.frontier.admit(units)
-    if (fresh.length > 0) requeueFairShare(this.units, fresh)
+    if (fresh.length > 0) requeueFairShare(this.units, this.unitLedger.planned(fresh))
     if (this.started) this.autorizeUnits += fresh.length
     this.event('swarm.pre_swarm_units_admitted', {
       streamed: units.length,
@@ -234,7 +236,7 @@ export class SwarmCoordinator {
     }
     const res = this.frontier.refresh(this.opts.origins, o => this.isQuarantined(o))
     if (res.units.length === 0) return
-    requeueFairShare(this.units, res.units)
+    requeueFairShare(this.units, this.unitLedger.planned(res.units))
     this.event('swarm.pass2_dynamic_units_minted', {
       trigger,
       units: res.units.length,
@@ -340,6 +342,7 @@ export class SwarmCoordinator {
   stop(): void {
     if (!this.abort.signal.aborted) {
       const drop = this.dropAccounting()
+      this.unitLedger.dropped()
       // Never a silent drop: every unit / pending worker a stop discards is accounted for (wind-down state included).
       if (drop.unitsDropped + drop.pendingDropped > 0) this.event('swarm.units_dropped', drop)
     }
@@ -357,17 +360,9 @@ export class SwarmCoordinator {
     this.unsubscribeStream = null
   }
 
-  /** Queue state a stop would discard: planned vs. unverified blueprint units, pending spawns, wind-down state. */
+  /** Queue state a stop would discard (`swarmDropAccounting`). */
   private dropAccounting() {
-    return {
-      unitsDropped: this.units.length + this.blueprintUnits.length,
-      plannedUnitsDropped: this.units.length,
-      blueprintUnitsDropped: this.blueprintUnits.length,
-      pendingDropped: this.pending.length,
-      windDown: this.windDown !== null,
-      windDownTrigger: this.windDown?.trigger ?? null,
-      blueprintVerification: this.blueprintUnits.stats(),
-    }
+    return swarmDropAccounting(this.units, this.blueprintUnits, this.pending.length, this.windDown)
   }
 
   private externalAbort(): void {
@@ -378,6 +373,7 @@ export class SwarmCoordinator {
   async run(): Promise<SwarmRunResult> {
     this.start()
     await this.whenIdle()
+    this.unitLedger.flush()
     await this.opts.transcript.flush()
     if (this.firstDriverError && this.driverOk === 0) throw this.firstDriverError.err
     return this.result()
@@ -526,7 +522,7 @@ export class SwarmCoordinator {
   /** A streamed blueprint: ranked ahead of planned units and pumped now (a free slot claims it immediately). */
   private queueBlueprintUnit(unit: SwarmWorkUnit, blueprint: SwarmExploitBlueprint): void {
     if (this.abort.signal.aborted) return
-    this.blueprintUnits.push(unit, blueprint)
+    this.blueprintUnits.push(this.unitLedger.planned(unit), blueprint)
     this.event('swarm.blueprint_unit.queued', {
       origin: unit.origin,
       module: unit.module,
@@ -625,6 +621,7 @@ export class SwarmCoordinator {
         workerId: spec.workerId,
       })
       if (!claim) return
+      if (item.unit) this.unitLedger.claimed(item.unit, spec.workerId)
       const admitted = item.unit
         ? this.frontier.noteClaimed(spec.workerId, item.unit, spec.maxTurns)
         : null
@@ -679,6 +676,7 @@ export class SwarmCoordinator {
     if (key && item.claimOnLaunch) {
       this.blackboard.releaseClaim(key, item.spec.workerId, summary.stopReason)
       this.blueprintUnits.recordOutcome(key, blueprintVerificationOutcome(summary))
+      if (item.unit) this.unitLedger.completed(item.unit, summary)
     }
     this.event('worker_finished', {
       workerId: summary.workerId,
