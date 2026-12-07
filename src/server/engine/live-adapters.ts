@@ -417,6 +417,8 @@ export function buildV9LiveSeam(
       factLog, personas: grant.personas ?? new Map(), runId: run.id, repoRoot: v9RepoDir,
       entityFactory: entityFactory.port, personaLedger, observedTenantHeaders: observedTenantHeaders(),
       allowedOrigins: [...approvedOrigins],
+      // Plane-1 Phase-0 / pre-swarm working reads: witness readback templates when the session log offers none.
+      capturedReadTemplates: () => host.capturedWireVault.listReplayable().filter(f => !f.isMutation && f.status >= 200 && f.status < 300),
       resolveScriptRun: id => scriptRunExchanges.get(id),
       ...(v9OracleHandlers.submitVerifyScript
         ? {

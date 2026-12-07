@@ -388,14 +388,14 @@ export function seedSlotMissingDetail(
 // Step response / readback family classifiers shared by witness planning, factory seeding, and replay mode selection
 // ---------------------------------------------------------------------------------------------------------------
 
-function headerContentType(headers: Readonly<Record<string, string>>): string {
+export function headerContentType(headers: Readonly<Record<string, string>>): string {
   for (const [k, v] of Object.entries(headers)) {
     if (k.trim().toLowerCase() === 'content-type') return v.toLowerCase()
   }
   return ''
 }
 
-const isOkStatus = (s: TraceStep): boolean =>
+export const isOkStatus = (s: TraceStep): boolean =>
   s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
 
 /** True when a victim setup write returned a semantically `ok` 2xx response (drops 4xx/5xx and Flight errors). */
@@ -517,88 +517,6 @@ export function nextActionReadEchoedSeeds(
       }),
     ),
   )
-}
-
-const identWords = (ident: string): string[] =>
-  ident
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-
-const gqlStem = (field: string): string => {
-  const w = identWords(field)
-  return (w.length > 1 ? w.slice(1) : w).join('')
-}
-const opParts = (tpl: CompiledRequestTemplate) => {
-  const [, kind = '', names = ''] = tpl.decoded.opId.split(':')
-  return { kind, names: names.split(',').filter(Boolean) }
-}
-const mountOf = (p: string): string => p.slice(0, p.lastIndexOf('/'))
-
-/** Same-resource read family of a multiplexed write (tRPC router, GraphQL stem, Next-Action page/API/Flight). */
-function sameFamilyRead(terminal: TraceStep, s: TraceStep): boolean {
-  const t = terminal.tpl.decoded
-  const r = s.tpl.decoded
-  if (t.key.origin !== r.key.origin) return false
-  if (t.transport === 'trpc') {
-    if (r.transport !== 'trpc' || r.isBatch || t.isBatch) return false
-    if (mountOf(r.key.pathTemplate) !== mountOf(t.key.pathTemplate)) return false
-    const router = (opParts(terminal.tpl).kind || '').split('.')[0]
-    return Boolean(router) && (opParts(s.tpl).kind || '').split('.')[0] === router
-  }
-  if (t.transport === 'graphql') {
-    if (r.transport !== 'graphql' || r.key.pathTemplate !== t.key.pathTemplate) return false
-    const stems = opParts(terminal.tpl).names.map(gqlStem).filter(Boolean)
-    const read = opParts(s.tpl)
-    return (
-      read.kind === 'query' && read.names.some(n => stems.some(st => n.toLowerCase().includes(st)))
-    )
-  }
-  if (t.transport === 'next-action') {
-    if (r.transport !== 'rest' || !r.isReadOperation || !isStructuredOkRead(s)) return false
-    if (r.key.pathTemplate === t.key.pathTemplate || r.key.pathTemplate.startsWith('/api/'))
-      return true
-    return headerContentType(s.fact.responseHeaders).includes('text/x-component')
-  }
-  return false
-}
-
-function fieldOverlap(terminal: TraceStep, s: TraceStep): number {
-  const sent = new Set(stringBodyLeaves(terminal.tpl).map(l => slotKey(l.path)))
-  const seen = new Set(
-    [
-      ...extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.keys(),
-    ].map(slotKey),
-  )
-  return [...sent].filter(k => seen.has(k)).length
-}
-
-/** Latest step in `pool` satisfying `preferred`, else the latest step (`null` for an empty pool). */
-export const latestPreferring = (
-  pool: readonly TraceStep[],
-  preferred: (s: TraceStep) => boolean,
-): TraceStep | null => [...pool].reverse().find(preferred) ?? pool.at(-1) ?? null
-
-/**
- * Best same-family readback candidate in `pool`: an `anchored` read (binds the victim entity or echoes the victim seed)
- * first, so an unanchored structured read (a caller-profile JSON that never binds the entity) only wins when nothing
- * anchors; then the highest request/response field overlap, latest on ties.
- */
-export function bestFamilyRead(
-  terminal: TraceStep,
-  pool: readonly TraceStep[],
-  anchored: (step: TraceStep) => boolean,
-): TraceStep | null {
-  let best: TraceStep | null = null
-  let bestRank: readonly [number, number] = [-1, -1]
-  for (const s of pool) {
-    if (!isOkStatus(s) || !sameFamilyRead(terminal, s)) continue
-    const rank = [anchored(s) ? 1 : 0, fieldOverlap(terminal, s)] as const
-    if (rank[0] > bestRank[0] || (rank[0] === bestRank[0] && rank[1] >= bestRank[1]))
-      [best, bestRank] = [s, rank]
-  }
-  return best
 }
 
 /**

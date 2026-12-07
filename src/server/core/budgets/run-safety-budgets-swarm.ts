@@ -54,3 +54,10 @@ export const AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS = 2
  * Never silent: a longer shape renders an explicit `…[truncated]` suffix.
  */
 export const SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS = 640
+
+/**
+ * Witness replay Plane-1 captured readback fallback: newest captured read templates scored when the logged trace offers
+ * no same-family readback. Never silent: a clip emits `verify.witness_replay.captured_readback_candidates_truncated`.
+ * Captured frames are only request templates — the replayer re-executes the winner live in each isolated round.
+ */
+export const WITNESS_CAPTURED_READBACK_MAX_CANDIDATES = 128

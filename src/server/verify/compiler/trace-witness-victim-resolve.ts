@@ -21,13 +21,16 @@ import {
 import type { TraceStep } from './trace-witness-plan.ts'
 import {
   bestFamilyRead,
+  latestPreferring,
+  type FamilyReadContext,
+} from './trace-witness-readback-family.ts'
+import {
   carriedValues,
   isOkReadbackStep,
   isOkSetupWrite,
   isPatchableLeaf,
   isStructuredOkRead,
   isVictimFlightReadback,
-  latestPreferring,
   mintedEntityIdsOf,
   pickEchoingReadback,
   stringBodyLeaves,
@@ -358,11 +361,21 @@ export interface SelectReadbackArgs {
   readonly setup: readonly TraceStep[]
   readonly victimPersona: string
   readonly sameTenantAsTerminal: boolean
+  /** Same-tenant personas (terminal persona included) whose reads may serve as the victim's readback template. */
+  readonly sameTenantPersonas?: ReadonlySet<string>
   readonly seedValues: readonly string[]
   readonly boundValues: readonly string[]
   readonly sharedParentIds: readonly string[]
   readonly loggedAll: () => readonly TraceStep[]
   readonly onTruncated?: LeafTruncationSink
+  /** Plane-1 captured readback fallback, consulted only when no cited / logged read qualifies (non-REST terminals). */
+  readonly capturedReadback?: (pick: CapturedReadbackPick) => TraceStep | null
+}
+
+interface CapturedReadbackPick {
+  readonly isReadPersona: (persona: string) => boolean
+  readonly anchored: (s: TraceStep) => boolean
+  readonly ctx: FamilyReadContext
 }
 
 /**
@@ -383,8 +396,11 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     loggedAll,
     onTruncated,
   } = args
+  // RBAC (same tenant): any same-tenant persona's read is a readback template; the replayer re-sends it as the victim.
+  const isReadPersona = (p: string) =>
+    p === victimPersona || (sameTenantAsTerminal && (args.sameTenantPersonas?.has(p) ?? false))
   const isVR = (s: TraceStep) =>
-    s.persona === victimPersona &&
+    isReadPersona(s.persona) &&
     s.fact.exchangeId !== terminal.fact.exchangeId &&
     s.tpl.decoded.isReadOperation
   const reads = steps.filter(isVR)
@@ -459,77 +475,85 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     )
   }
   const anchored = (s: TraceStep) => binds(s) || echoes(s) || returnsSetupId(s) || sameOpReadback(s)
-  const needsEcho =
-    seedValues.length > 0 && !terminal.tpl.decoded.isReadOperation && !sameTenantAsTerminal
-  if (same && (!needsEcho || echoes(same))) return same
-  if (needsEcho) {
-    const picked = pickEchoingReadback({
-      citedReads: reads,
-      loggedReads: loggedReads(),
-      allSteps: [...steps, ...loggedAll()],
-      victimPersona,
-      terminal,
-      setup,
-      binds,
-      echoes,
-      prefers: s => carriesParent(s) && (binds(s) || returnsSetupId(s)),
-      returnsSetupId,
-    })
-    if (picked) return picked
-    if (same) return same
-  }
-  const structuredOk = (s: TraceStep) => !isNextAction || isStructuredOkRead(s)
-  const allowSetupFallback = !rest || !terminal.tpl.decoded.isReadOperation
-  const isAnchoredStep = (s: TraceStep) =>
-    binds(s) || (allowSetupFallback && (returnsSetupId(s) || sameOpReadback(s)))
-  const rankAnchored = (pool: readonly TraceStep[]): TraceStep | undefined => {
-    const eligible = pool.filter(s => isAnchoredStep(s) && (rest || structuredOk(s)))
-    if (eligible.length === 0) return undefined
-    const rev = [...eligible].reverse()
-    return (
-      (rest ? rev.find(s => isOkStatus(s) && samePath(s)) : undefined) ??
-      rev.find(s => carriesParent(s) && isStructuredOkRead(s)) ??
-      rev.find(carriesParent) ??
-      rev.find(s => binds(s) && isStructuredOkRead(s)) ??
-      rev.find(s => returnsSetupId(s) && isStructuredOkRead(s)) ??
-      rev.find(s => sameOpReadback(s) && isStructuredOkRead(s)) ??
-      eligible.find(binds) ??
-      rev[0]
-    )
-  }
-  const citedAnchored =
-    (!rest && !isNextAction ? bestFamilyRead(terminal, reads.filter(anchored), anchored) : null) ??
-    rankAnchored(reads)
-  if (citedAnchored) return citedAnchored
-  const logged = loggedReads()
-  const loggedAnchored = rest
-    ? rankAnchored(logged)
-    : isNextAction
+  const ctx: FamilyReadContext = { victimPersona, responseValues, created, onTruncated }
+  const picked = pickLoggedReadback()
+  if (picked || rest || !args.capturedReadback) return picked
+  return args.capturedReadback({ isReadPersona, anchored, ctx })
+
+  function pickLoggedReadback(): TraceStep | null {
+    const needsEcho =
+      seedValues.length > 0 && !terminal.tpl.decoded.isReadOperation && !sameTenantAsTerminal
+    if (same && (!needsEcho || echoes(same))) return same
+    if (needsEcho) {
+      const picked = pickEchoingReadback({
+        citedReads: reads,
+        loggedReads: loggedReads(),
+        allSteps: [...steps, ...loggedAll()],
+        victimPersona,
+        terminal,
+        setup,
+        binds,
+        echoes,
+        prefers: s => carriesParent(s) && (binds(s) || returnsSetupId(s)),
+        returnsSetupId,
+      })
+      if (picked) return picked
+      if (same) return same
+    }
+    const structuredOk = (s: TraceStep) => !isNextAction || isStructuredOkRead(s)
+    const allowSetupFallback = !rest || !terminal.tpl.decoded.isReadOperation
+    const isAnchoredStep = (s: TraceStep) =>
+      binds(s) || (allowSetupFallback && (returnsSetupId(s) || sameOpReadback(s)))
+    const rankAnchored = (pool: readonly TraceStep[]): TraceStep | undefined => {
+      const eligible = pool.filter(s => isAnchoredStep(s) && (rest || structuredOk(s)))
+      if (eligible.length === 0) return undefined
+      const rev = [...eligible].reverse()
+      return (
+        (rest ? rev.find(s => isOkStatus(s) && samePath(s)) : undefined) ??
+        rev.find(s => carriesParent(s) && isStructuredOkRead(s)) ??
+        rev.find(carriesParent) ??
+        rev.find(s => binds(s) && isStructuredOkRead(s)) ??
+        rev.find(s => returnsSetupId(s) && isStructuredOkRead(s)) ??
+        rev.find(s => sameOpReadback(s) && isStructuredOkRead(s)) ??
+        eligible.find(binds) ??
+        rev[0]
+      )
+    }
+    const citedAnchored =
+      (!rest && !isNextAction
+        ? bestFamilyRead(terminal, reads.filter(anchored), anchored, ctx)
+        : null) ?? rankAnchored(reads)
+    if (citedAnchored) return citedAnchored
+    const logged = loggedReads()
+    const loggedAnchored = rest
       ? rankAnchored(logged)
-      : (bestFamilyRead(terminal, logged.filter(anchored), anchored) ??
-        rankAnchored(logged.filter(s => samePath(s) && structuredOk(s))))
-  if (loggedAnchored) return loggedAnchored
-  if (isNextAction) {
-    const flightAnchored = [...steps, ...loggedAll()].filter(
-      s =>
-        isVictimFlightReadback(s, victimPersona, terminal, setup) &&
-        (binds(s) || returnsSetupId(s)),
-    )
-    if (flightAnchored.length > 0)
-      return flightAnchored.find(carriesParent) ?? flightAnchored.at(-1)!
+      : isNextAction
+        ? rankAnchored(logged)
+        : (bestFamilyRead(terminal, logged.filter(anchored), anchored, ctx) ??
+          rankAnchored(logged.filter(s => samePath(s) && structuredOk(s))))
+    if (loggedAnchored) return loggedAnchored
+    if (isNextAction) {
+      const flightAnchored = [...steps, ...loggedAll()].filter(
+        s =>
+          isVictimFlightReadback(s, victimPersona, terminal, setup) &&
+          (binds(s) || returnsSetupId(s)),
+      )
+      if (flightAnchored.length > 0)
+        return flightAnchored.find(carriesParent) ?? flightAnchored.at(-1)!
+    }
+    const unanchoredCited =
+      bestFamilyRead(terminal, reads, anchored, ctx) ??
+      (!rest ? reads.find(s => samePath(s) && structuredOk(s)) : undefined) ??
+      (isNextAction ? latestPreferring(reads.filter(isStructuredOkRead), anchored) : undefined)
+    if (unanchoredCited) return unanchoredCited
+    if (rest) return [...logged].reverse().find(s => isOkStatus(s) && samePath(s)) ?? null
+    const family = bestFamilyRead(terminal, logged, anchored, ctx)
+    if (family || !isNextAction) return family
+    // Server Action on an App Router page: only the same-path 2xx victim `text/html` page GET remains; the replayer
+    // re-reads it as `RSC: 1` Flight (`needsRscReadbackUpgrade`) and fails closed when no Flight props come back.
+    const termPath = terminal.fact.pathAndQuery.split('?', 1)[0]
+    const isPage = (s: TraceStep) =>
+      isOkStatus(s) && isHtmlStep(s) && s.fact.pathAndQuery.split('?', 1)[0] === termPath
+    return [...reads, ...logged].reverse().find(isPage) ?? null
   }
-  const unanchoredCited =
-    bestFamilyRead(terminal, reads, anchored) ??
-    (!rest ? reads.find(s => samePath(s) && structuredOk(s)) : undefined) ??
-    (isNextAction ? latestPreferring(reads.filter(isStructuredOkRead), anchored) : undefined)
-  if (unanchoredCited) return unanchoredCited
-  if (rest) return [...logged].reverse().find(s => isOkStatus(s) && samePath(s)) ?? null
-  const family = bestFamilyRead(terminal, logged, anchored)
-  if (family || !isNextAction) return family
-  // Server Action on an App Router page: only the same-path 2xx victim `text/html` page GET remains; the replayer
-  // re-reads it as `RSC: 1` Flight (`needsRscReadbackUpgrade`) and fails closed when no Flight props come back.
-  const termPath = terminal.fact.pathAndQuery.split('?', 1)[0]
-  const isPage = (s: TraceStep) =>
-    isOkStatus(s) && isHtmlStep(s) && s.fact.pathAndQuery.split('?', 1)[0] === termPath
-  return [...reads, ...logged].reverse().find(isPage) ?? null
 }

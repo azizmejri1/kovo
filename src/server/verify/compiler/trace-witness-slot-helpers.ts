@@ -5,8 +5,9 @@
  *     unplannable write settles on the untouched `tenancy_canary` kernel via its victim seed / entity factory;
  *   - the mutation-canary slot ranking (never an id / FK ref, prefer free prose over URLs, enums and array elements).
  */
-import type { VariantBinding } from '../../protocol/request-compiler.ts'
+import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
+import { isHostMarkerToken } from '../inline/choreograph-primitives.ts'
 import {
   onceScanTruncatedSink,
   type ScanTruncatedSink,
@@ -133,4 +134,21 @@ export function mutationSlotValueOf(terminal: TraceStep): string | null {
   const [binding] = selectMutationCanaryBinding({ terminal, seedSlots: new Map() }, [], '')
   const leaf = binding ? terminal.tpl.tree.leaves.find(l => l.path === binding.slotPath) : undefined
   return leaf?.value != null && String(leaf.value) !== '' ? String(leaf.value) : null
+}
+
+// @syntactic-regex: wire-grammar — benign swap scalar shape the RBAC kernel's marker-swap control accepts.
+const BENIGN_SWAP_SCALAR_RE = /^[\w .:@-]{1,256}$/
+
+/**
+ * True when every mutation-canary slot's recorded value is a non-empty benign scalar (never a host marker), so the anon
+ * control can reuse the privileged control's schema-valid value instead of a synthetic placeholder.
+ */
+export function canReuseControlScalarForAnon(
+  tpl: CompiledRequestTemplate,
+  mutation: readonly VariantBinding[],
+): boolean {
+  return mutation.every(b => {
+    const v = tpl.tree.leaves.find(l => l.path === b.slotPath)?.value
+    return typeof v === 'string' && !isHostMarkerToken(v) && BENIGN_SWAP_SCALAR_RE.test(v)
+  })
 }
