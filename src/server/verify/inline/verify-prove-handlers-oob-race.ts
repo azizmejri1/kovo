@@ -39,7 +39,12 @@ import {
   settleOobKernelCustody,
 } from './prove-oob-kernel-custody.ts'
 import { resolveOobReadbackSpec } from './oob-ssrf-readback-step.ts'
-import { oobProofTranscript, resumeOobFinishArms, runOobObjectArms } from './prove-oob-arms.ts'
+import {
+  oobArmsRefused,
+  oobProofTranscript,
+  resumeOobFinishArms,
+  runOobObjectArms,
+} from './prove-oob-arms.ts'
 
 /** Extract an explicitly supplied persona field using the same key precedence as `normalizeArmTarget`. */
 function rawExplicitPersonaOf(spec: Record<string, unknown> | null): unknown {
@@ -210,6 +215,7 @@ export async function handleProveOob(
           nonce,
           oobVulnClass,
         })
+  if (arms.refusedBy) return host.scrubRecord(oobArmsRefused(arms, arms.refusedBy))
   const { handle, subscription, injection, injectionError, ssrfCanaries } = arms
   let { inertTwin, probeReadback, controlReadback } = arms
 
