@@ -57,8 +57,30 @@ function assertOperandFree(
   tag: string,
 ): void {
   for (const val of [...seen.products, ...seen.operands]) {
-    assert.equal(text.includes(val), false, `${tag}: leaked host-minted token`)
+    assert.equal(containsToken(text, val), false, `${tag}: leaked host-minted token`)
   }
+}
+
+/** Whole-token match: a 3-digit operand inside a random UUID or epoch-ms run is not a leak. */
+function containsToken(text: string, val: string): boolean {
+  const isWord = (ch: string | undefined) =>
+    ch !== undefined &&
+    ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))
+  for (let at = text.indexOf(val); at !== -1; at = text.indexOf(val, at + 1)) {
+    if (!isWord(text[at - 1]) && !isWord(text[at + val.length])) return true
+  }
+  return false
+}
+
+/** Public challenge descriptors minus their random/clock fields (challengeId is a UUID stamp, mintedAtMs epoch-ms). */
+function challengeShape(challenges: unknown): string {
+  assert.ok(
+    Array.isArray(challenges) && challenges.length === 2,
+    'two public challenge descriptors',
+  )
+  return JSON.stringify(
+    challenges.map(c => ({ ...(c as object), challengeId: '<id>', mintedAtMs: 0 })),
+  )
 }
 
 /** Hermetic loopback twin modeling first-value-wins query parsing (`searchParams.get`). */
@@ -625,7 +647,7 @@ describe('hermetic compute_expr loopback proofs (real verify RPC seam + untouche
       assert.notEqual(vuln.seen.products[0], vuln.seen.products[1])
       if (tc.assertSingleQ) assert.equal(vuln.seen.maxQCount, 1, 'no duplicate q param sent')
       assertOperandFree(
-        JSON.stringify(inj.hostMintedChallenges),
+        challengeShape(inj.hostMintedChallenges),
         vuln.seen,
         `${tc.name} challenges`,
       )
