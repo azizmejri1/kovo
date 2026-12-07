@@ -64,7 +64,8 @@ async function startApp(t: { after: (fn: () => void | Promise<void>) => void }) 
       const m = /^\/api\/notes\/([^/]+)$/.exec(route)
       if (method === 'GET' && m) {
         const note = notes.get(m[1]!)
-        if (!note || (state.clean && note.tenant !== tenant)) return reply(res, 404, { error: 'not_found' })
+        if (!note || (state.clean && note.tenant !== tenant))
+          return reply(res, 404, { error: 'not_found' })
         return reply(res, 200, note)
       }
       return reply(res, 404, { error: 'no_route' })
@@ -125,7 +126,11 @@ interface Step {
 }
 
 /** Records steps as `actor: persona`; `{id}` binds the latest created id, `{key}` the latest minted key. */
-async function recordSteps(log: HostFactLog, origin: string, steps: readonly Step[]): Promise<string[]> {
+async function recordSteps(
+  log: HostFactLog,
+  origin: string,
+  steps: readonly Step[],
+): Promise<string[]> {
   const transport = transportFor()
   const ids: string[] = []
   let [lastId, lastKey] = ['', '']
@@ -201,7 +206,10 @@ test('anon request carrying a key minted by org_b_owner is attributed and confir
       MINT_B,
       anonRead({ 'x-api-key': '{key}' }),
     ])
-    const attributed = attributeCredentialActor({ sourceLog: log, personas }, log.orderedExchanges([ids[2]!]))
+    const attributed = attributeCredentialActor(
+      { sourceLog: log, personas },
+      log.orderedExchanges([ids[2]!]),
+    )
     assert.equal(attributed[0]!.actor, 'org_b_owner')
     app.state.clean = twin === 'clean'
     const exchangeIds = [ids[0]!, ids[2]!]
@@ -217,7 +225,11 @@ test('anon request carrying a key minted by org_b_owner is attributed and confir
       for (const round of replay.rounds) {
         const probe = round.factLog.getExchange(round.arms.attacker_probe!)!
         assert.equal(probe.actor, 'org_b_owner')
-        assert.match(probe.requestHeaders['x-api-key'] ?? '', /^cap:hop_\d+:/, 'minted key rebound as sealed handle')
+        assert.match(
+          probe.requestHeaders['x-api-key'] ?? '',
+          /^cap:hop_\d+:/,
+          'minted key rebound as sealed handle',
+        )
         const anon = round.factLog.getExchange(round.arms.anon_control!)!
         assert.ok(
           !Object.keys(anon.requestHeaders).some(k => k.toLowerCase() === 'x-api-key'),
@@ -239,7 +251,10 @@ const rejects = async (
   const { log, ids, personas } = await recordScenario(t, steps, opts)
   opts.mutate?.(log, ids)
   const terminal = ids.at(-1)!
-  const attributed = attributeCredentialActor({ sourceLog: log, personas }, log.orderedExchanges([terminal]))
+  const attributed = attributeCredentialActor(
+    { sourceLog: log, personas },
+    log.orderedExchanges([terminal]),
+  )
   assert.equal(attributed[0]!.actor, 'anon')
   const planned = planTrace({
     sourceLog: log,
@@ -248,7 +263,10 @@ const rejects = async (
     personas,
     transport: transportFor(),
   })
-  assert.ok(isFailure(planned) && planned.failureCode === 'terminal_actor_unapproved', JSON.stringify(planned))
+  assert.ok(
+    isFailure(planned) && planned.failureCode === 'terminal_actor_unapproved',
+    JSON.stringify(planned),
+  )
 }
 
 test('keyless anon request stays terminal_actor_unapproved', async t => {
@@ -306,7 +324,8 @@ test('ambiguous minter (key also surfaced in another persona response) stays ter
 
 test('two keys minted by different personas on one request stays terminal_actor_unapproved', async t => {
   const { log, ids, personas } = await recordScenario(t, [CREATE_A, MINT_A, MINT_B])
-  const keyOf = (id: string) => (JSON.parse(log.getExchange(id)!.rawResponseBody!) as { key: string }).key
+  const keyOf = (id: string) =>
+    (JSON.parse(log.getExchange(id)!.rawResponseBody!) as { key: string }).key
   const mint = log.getExchange(ids[2]!)!
   log.recordExchange({
     exchangeId: 'src_dual',
@@ -320,13 +339,24 @@ test('two keys minted by different personas on one request stays terminal_actor_
     rawResponseBody: '{}',
     actor: 'anon',
   })
-  const out = attributeCredentialActor({ sourceLog: log, personas }, log.orderedExchanges(['src_dual']))
+  const out = attributeCredentialActor(
+    { sourceLog: log, personas },
+    log.orderedExchanges(['src_dual']),
+  )
   assert.equal(out[0]!.actor, 'anon')
 })
 
 test('unbound Authorization or Cookie alongside a minted key stays terminal_actor_unapproved', async t => {
-  await rejects(t, [CREATE_A, MINT_B, anonRead({ 'x-api-key': '{key}', authorization: 'Bearer stray_tok_771' })])
-  await rejects(t, [CREATE_A, MINT_B, anonRead({ 'x-api-key': '{key}', cookie: 'sid=stray_sid_88412' })])
+  await rejects(t, [
+    CREATE_A,
+    MINT_B,
+    anonRead({ 'x-api-key': '{key}', authorization: 'Bearer stray_tok_771' }),
+  ])
+  await rejects(t, [
+    CREATE_A,
+    MINT_B,
+    anonRead({ 'x-api-key': '{key}', cookie: 'sid=stray_sid_88412' }),
+  ])
 })
 
 test('minter without a known tenantRef stays terminal_actor_unapproved', async t => {

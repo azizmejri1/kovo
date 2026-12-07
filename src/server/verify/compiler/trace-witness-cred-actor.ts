@@ -69,7 +69,13 @@ function mintingPersonaOf(input: AttributionInput, fact: Fact): string | null {
     const minters: { persona: string; mint: TraceStep; consumer: TraceStep }[] = []
     for (const persona of input.personas.keys()) {
       const consumer: TraceStep = { fact, persona, tpl: templateOf(fact) }
-      const mint = findUncitedMintHop(input.sourceLog, f => templateOf(f), consumer, header, NO_EXCLUSIONS)
+      const mint = findUncitedMintHop(
+        input.sourceLog,
+        f => templateOf(f),
+        consumer,
+        header,
+        NO_EXCLUSIONS,
+      )
       if (mint) minters.push({ persona, mint, consumer })
     }
     if (minters.length !== 1) return null
