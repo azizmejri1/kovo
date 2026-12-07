@@ -504,9 +504,10 @@ describe('per-cause template truncation telemetry', () => {
 
   it('merged alternates across one (operationKey, kind) group past the route budget set bindTruncated', () => {
     const files = { 'x/page.vm': '#evaluate($request.q)\n', 'y/page.vm': '#evaluate($request.q)\n' }
-    const own = (dir: string): string[] => ['m', 'n', 'o'].map(p => `/${p}/${dir}/page`)
-    const livePaths = ['/a/page.vm', ...own('x'), ...own('y')]
     const max = TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
+    const own = (dir: string): string[] =>
+      Array.from({ length: max - 1 }, (_, i) => `/p${i}/${dir}/page`)
+    const livePaths = ['/a/page.vm', ...own('x'), ...own('y')]
     assert.equal(1 + own('x').length, max, 'each document alone fits the live-route budget')
     const out = compileTemplateSites({ repoDir: repo(files), livePaths })
     const evals = out.sites.filter(s => s.kind === 'template_expression_eval')

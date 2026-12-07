@@ -263,8 +263,12 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
     transcriptSummary: [],
   })
   if (intent.computeIntent && !hasExprPlaceholder && workerExpected.length === 0) {
-    return preflight('compute_expr_placeholder_missing', 'host_expression_placeholder', `${intent.label} proofs need the host ` +
-      '{{expr}} (or {{operandA}}/{{operandB}}) placeholder in the probe slot; no request was sent.')
+    return preflight(
+      'compute_expr_placeholder_missing',
+      'host_expression_placeholder',
+      `${intent.label} proofs need the host {{expr}} (or {{operandA}}/{{operandB}}) placeholder in the probe slot ` +
+        '(pass structured query: { ... } objects instead of manual URL-string encoding); no request was sent.',
+    )
   }
 
   // R2-C-6: Host-minted evaluated-expression differential oracle.
@@ -288,7 +292,14 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
     const parity1 = checkArmIdentityParity(host.defaultOrigin, controlArgs, probeArgs1)
     const parity2 = checkArmIdentityParity(host.defaultOrigin, controlArgs, probeArgs2)
     if (!parity1.ok || !parity2.ok) {
-      const reason = !parity1.ok ? parity1.reason : (!parity2.ok ? parity2.reason : 'arm identity mismatch')
+      const baseReason = !parity1.ok
+        ? parity1.reason
+        : !parity2.ok
+          ? parity2.reason
+          : 'arm identity mismatch'
+      const reason =
+        `${baseReason}. Keep non-injected params (e.g. dispatch guards) identical on both arms, ` +
+        'put shared params in top-level query: {...}, or omit control to auto-derive it from probe.'
       return host.scrubRecord({
         ok: false,
         confirmed: false,

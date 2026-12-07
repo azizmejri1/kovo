@@ -205,7 +205,9 @@ export const computeExprProveRecipe = (oracle: ComputeExprOracle = 'ssti'): stri
   'read_source to match the declared template or evaluator dialect rather than guessing a single generic syntax. ' +
   'Send every k=v dispatch-guard param from `request shape:` on BOTH the control and probe arms. ' +
   'On probe_unhealthy (host-computed output absent), re-check the declared syntax/macro nesting via read_source ' +
-  'to align the probe dialect around {{expr}}, and retry each listed `alternate routes:` route for raw unescaped output.'
+  'to align the probe dialect around {{expr}}, and retry each listed `alternate routes:` route for raw unescaped output. ' +
+  'Pass query params in structured query: { ... } objects (or top-level shared query) so special characters are encoded; ' +
+  'you may omit control to auto-derive the benign control arm from probe.'
 
 const MAX_SUMMARY_CHARS = 240 // kovo-cap: render:blackboard-summary-excerpt
 /** Bounded blackboard / brief excerpt (explicit `…` suffix when clipped). */

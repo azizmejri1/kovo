@@ -433,7 +433,11 @@ describe('template sinks: include budgets and truncation telemetry', () => {
       ...VULN,
       'pkg-ui/src/main/resources/SpaceB/Other.xml': page('SpaceB', 'Other', 'Hi'),
     }
-    const oneOffs = ['aaa', 'bbb', 'ccc', 'ddd'].map(v => `/app/${v}/SpaceB/Other`)
+    const max = TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
+    const oneOffs = Array.from(
+      { length: max },
+      (_, i) => `/app/a${String(i).padStart(2, '0')}/SpaceB/Other`,
+    )
     const raw = [1, 2, 3, 4].map(i => `/app/raw/SpaceB/Page${i}`)
     const livePaths = ['/app/view/SpaceA/Home', ...oneOffs, ...raw]
     const out = compileTemplateSites({ repoDir: repo(files), livePaths })
@@ -443,15 +447,47 @@ describe('template sinks: include budgets and truncation telemetry', () => {
       site?.requestShapeHint?.includes('alternate routes: /app/raw/SpaceA/DocEntry'),
       site?.requestShapeHint ?? '',
     )
-    assert.ok(TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate < oneOffs.length + 2)
+    assert.ok(max < oneOffs.length + 2)
     assert.equal(out.bindTruncated, true)
     assert.equal(compileRepo(files, livePaths).templateBindTruncated, true)
   })
 
+  it('keeps a 4th lower-support sibling action under maxLiveRoutesPerTemplate and truncates past cap', () => {
+    const files = {
+      ...VULN,
+      'pkg-ui/src/main/resources/SpaceB/Other.xml': page('SpaceB', 'Other', 'Hi'),
+    }
+    const max = TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
+    assert.equal(max, 8)
+    const highSupport = ['act1', 'act2', 'act3'].flatMap(v => [
+      `/app/${v}/SpaceB/Other`,
+      `/app/${v}/SpaceB/Page1`,
+      `/app/${v}/SpaceB/Page2`,
+    ])
+    const basePaths = ['/app/view/SpaceA/DocEntry', ...highSupport, '/app/get/SpaceB/Other']
+    const withinCap = compileTemplateSites({ repoDir: repo(files), livePaths: basePaths })
+    const site = withinCap.sites.find(s => s.kind === 'template_expression_eval')
+    assert.equal(site?.operationKey, 'http:GET /app/view/SpaceA/DocEntry')
+    assert.ok(
+      site?.requestShapeHint?.includes('/app/get/SpaceA/DocEntry'),
+      site?.requestShapeHint ?? '',
+    )
+    assert.equal(withinCap.bindTruncated, false)
+    assert.equal(withinCap.truncated, false)
+
+    const overflow = Array.from({ length: max - 3 }, (_, i) => `/app/extra${i}/SpaceB/Other`)
+    const overCap = compileTemplateSites({
+      repoDir: repo(files),
+      livePaths: [...basePaths, ...overflow],
+    })
+    assert.equal(overCap.bindTruncated, true)
+    assert.equal(overCap.truncated, true)
+  })
+
   it('more matching live routes than maxLiveRoutesPerTemplate reports truncation', () => {
-    const verbs = ['get', 'view', 'edit', 'save', 'preview']
-    const many = verbs.map(v => `/app/${v}/SpaceA/DocEntry`)
-    assert.ok(many.length > TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate)
+    const max = TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
+    const many = Array.from({ length: max + 1 }, (_, i) => `/app/act${i}/SpaceA/DocEntry`)
+    assert.ok(many.length > max)
     const out = compileTemplateSites({ repoDir: repo(VULN), livePaths: many })
     assert.equal(out.truncated, true)
     assert.equal(
@@ -459,7 +495,7 @@ describe('template sinks: include budgets and truncation telemetry', () => {
       true,
       'propagates into CompiledSinkReport.truncated',
     )
-    const atCap = LIVE.slice(0, TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate)
+    const atCap = many.slice(0, max)
     assert.equal(compileTemplateSites({ repoDir: repo(VULN), livePaths: atCap }).truncated, false)
   })
 })

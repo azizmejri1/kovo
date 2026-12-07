@@ -366,7 +366,7 @@ test('swarm family-steering, blueprint shape, and captured-readback ceilings rid
     assert.ok(Number.isSafeInteger(budgets[key]) && budgets[key] > 0, key)
   }
   assert.equal(budgets.WITNESS_CAPTURED_READBACK_MAX_CANDIDATES, 128)
-  assert.equal(budgets.TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate, 4)
+  assert.equal(budgets.TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate, 8)
   assert.equal(budgets.TEMPLATE_SLICE_HEADER_BUDGETS, swarmBudgets.TEMPLATE_SLICE_HEADER_BUDGETS)
   assert.deepEqual(budgets.TEMPLATE_SLICE_HEADER_BUDGETS, {
     prolog: 6,
