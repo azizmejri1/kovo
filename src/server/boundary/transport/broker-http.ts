@@ -108,7 +108,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     syntheticAuthHeader?: { name: string; value: string }
     cleanHeaders: Record<string, string>
     ephemeralObservedAuth: boolean
-    preparedBody: string | undefined
+    preparedBody: string | Buffer | undefined
     secrets: NamedSecret[]
     followRedirects: boolean
     hasCompressedBody: boolean
@@ -192,7 +192,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     }
     const ephemeralObservedAuth = Boolean(decision.ephemeralObservedAuth)
     const hasMultipart = Array.isArray(req.multipartParts) && req.multipartParts.length > 0
-    let preparedBody = req.body
+    let preparedBody: string | Buffer | undefined = req.body
     if (hasMultipart) {
       try {
         const encoded = encodeMultipartParts(req.multipartParts!)
@@ -201,6 +201,14 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
           if (existingKey.toLowerCase() === 'content-type') delete cleanHeaders[existingKey]
         }
         cleanHeaders['content-type'] = encoded.contentType
+        if (Buffer.isBuffer(encoded.body)) {
+          this.emitBinaryMultipartEvent(req, grant, {
+            partCount: req.multipartParts!.length,
+            binaryPartCount: req.multipartParts!.filter(p => p.contentBase64 !== undefined).length,
+            binaryBytes: encoded.body.byteLength,
+            contentType: encoded.contentType,
+          })
+        }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err)
         this.auditDenied(
@@ -238,6 +246,31 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
       hasCompressedBody,
       maxRps,
       timeoutMs,
+    }
+  }
+
+  /** Best-effort structured event for one binary multipart body staged for the wire (never throws). */
+  private emitBinaryMultipartEvent(
+    req: BrokerHttpRequest,
+    grant: Grant,
+    detail: {
+      partCount: number
+      binaryPartCount: number
+      binaryBytes: number
+      contentType: string
+    },
+  ): void {
+    try {
+      const runKey = this.resolveScopeRunKey(req, grant)
+      const store = grant.storage ?? this.options.storage
+      store?.event?.(
+        runKey === 'default' ? null : runKey,
+        'verify.transport.binary_multipart_sent',
+        'Binary multipart body staged for the brokered wire (raw bytes preserved).',
+        { runId: runKey, method: req.method, ...detail },
+      )
+    } catch {
+      /* telemetry is best-effort and must never alter the exchange */
     }
   }
 

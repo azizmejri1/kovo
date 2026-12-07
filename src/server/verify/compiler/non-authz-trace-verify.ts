@@ -34,10 +34,12 @@ import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify.ts'
 import {
   dispatchNonAuthzCustody,
+  uploadBrowserExecCustodyRequest,
   type NonAuthzCustodyOutcome,
   type NonAuthzCustodyRequest,
   type NonAuthzOracleFamily,
 } from '../inline/non-authz-dispatch.ts'
+import type { RunUploadBrowserChoreoArgs } from '../inline/upload-browser-choreo.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
   CREDENTIAL_HEADERS,
@@ -177,6 +179,11 @@ export interface VerifyNonAuthzInput {
   readonly writerAuthorityOf?: (principalId: string) => WriterAuthority | null
   /** Live host OOB collector custody (`hostOobCollectorFromBroker`) for Mode A/B `oob_custody` settlement. */
   readonly oobCollector?: HostOobCollectorCustody
+  /**
+   * Live Playwright upload→render driver (`browser_exec` only): when bound, the host runs the real upload
+   * choreography (per-run sink nonce, isolated binding, clean twin) instead of reporting missing custody.
+   */
+  readonly uploadBrowser?: Omit<RunUploadBrowserChoreoArgs, 'runId' | 'vulnClass'>
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -715,6 +722,14 @@ export async function verifyNonAuthzFinding(
       req = choreo.request
       facts = choreo.facts
       target = choreo.target
+    } else if (input.oracle.startsWith('xss_') && input.uploadBrowser) {
+      // C27 W0D: real upload→render custody replaces the always-missing browser_exec host recorder.
+      const choreo = await uploadBrowserExecCustodyRequest({
+        ...input.uploadBrowser,
+        runId: input.runId ?? input.factLog.runId ?? 'verify_finding',
+        vulnClass: input.oracle,
+      })
+      req = choreo.request
     } else if (NON_AUTHZ_ORACLE_FAMILY[input.oracle] === 'oob_custody') {
       const oob = assembleOobCustodyFromTrace(input.oracle, facts, input.oobCollector, input.runId)
       req = oob.request

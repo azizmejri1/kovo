@@ -65,7 +65,10 @@ export interface MultipartBodyPart {
   name: string
   filename?: string
   contentType?: string
-  content: string
+  /** UTF-8 text payload (absent for a binary part). */
+  content?: string
+  /** Standard base64 of raw binary bytes (hashed verbatim, so distinct binaries never share a fingerprint). */
+  contentBase64?: string
 }
 
 function sha256Hex(value: string): string {
@@ -86,7 +89,8 @@ export function computeStateChangeBodyHash(
       part.name,
       part.filename ?? '',
       part.contentType ?? '',
-      part.content,
+      part.content ?? '',
+      part.contentBase64 ?? '',
     ])
     return `multipart:${sha256Hex(JSON.stringify(canonical))}`
   }

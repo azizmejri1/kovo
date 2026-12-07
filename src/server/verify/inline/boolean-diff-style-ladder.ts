@@ -22,6 +22,10 @@ import {
 } from './boolean-diff-arm-normalizer.ts'
 import { checkBaselineArmIdentityParity } from './boolean-diff-placeholder-shaping.ts'
 import {
+  booleanDifferentialStyleLadderForContext,
+  booleanDifferentialStyleVariants,
+} from './boolean-diff-sql-variants.ts'
+import {
   armPersonaOf,
   booleanStyleLadderForEmbedding,
   isPrivilegedDifferentialPersona,
@@ -518,9 +522,17 @@ export async function probeBooleanStyleLadder(
 > {
   const leaf = locatePlaceholderLeaf(args.control, args.variant, args.baseline)
   const baseLadder = booleanStyleLadderForEmbedding(leaf?.embedding)
+  const contextVariants = booleanDifferentialStyleVariants({
+    arms: [args.control, args.variant, args.baseline],
+    sqlContext: typeof args.sqlContext === 'string' ? args.sqlContext : null,
+  })
+  const contextualLadder = booleanDifferentialStyleLadderForContext(
+    baseLadder,
+    contextVariants.map(v => v.kind),
+  )
   const ladder: readonly BooleanPairStyle[] = preferredStyle
-    ? [preferredStyle, ...baseLadder.filter(s => s !== preferredStyle)]
-    : baseLadder
+    ? [preferredStyle, ...contextualLadder.filter(s => s !== preferredStyle)]
+    : contextualLadder
   const candidateMatrix: BooleanPairCandidateEntry[] = []
   const ladderSummary: Array<Record<string, unknown>> = []
   const twoXx: Array<{
@@ -717,19 +729,27 @@ export async function probeBooleanStyleLadder(
           falseArms: [cx(twoXx[0]!.falseEx), cx(twoXx[1]!.falseEx)],
         })
       : null
-  const unresolved = host.scrubRecord(
-    unresolvedBooleanStyleVerdict({
-      endpoint: lastEndpoint,
-      rounds,
-      differingParam: lastDiffParam,
-      persona: resolvedPersona,
-      leaf,
-      candidateMatrix,
-      stop: ladderStop,
-      kernelCustody: fallbackReq ? dispatchNonAuthzCustody(fallbackReq) : undefined,
-      transcriptSummary: ladderSummary,
-    }),
-  )
+  const baseUnresolved = unresolvedBooleanStyleVerdict({
+    endpoint: lastEndpoint,
+    rounds,
+    differingParam: lastDiffParam,
+    persona: resolvedPersona,
+    leaf,
+    candidateMatrix,
+    stop: ladderStop,
+    kernelCustody: fallbackReq ? dispatchNonAuthzCustody(fallbackReq) : undefined,
+    transcriptSummary: ladderSummary,
+  })
+  // The unresolved rejection names the sink-appropriate differential shapes so the next attempt is not a repeat.
+  const unresolved = host.scrubRecord({
+    ...baseUnresolved,
+    stats: {
+      ...(typeof baseUnresolved.stats === 'object' && baseUnresolved.stats
+        ? baseUnresolved.stats
+        : {}),
+      ladderContextVariants: contextVariants,
+    },
+  })
   recordBooleanRejection(host, unresolved)
   return { ok: false, response: unresolved }
 }

@@ -63,11 +63,18 @@ export interface SetCookieSummary {
   sameSite: string | null
 }
 
+/**
+ * One multipart/form-data part. Exactly one payload field is required:
+ *   - `content`       — UTF-8 text (unchanged legacy shape),
+ *   - `contentBase64` — standard base64 of raw binary bytes (serialized as raw `Buffer` bytes on the wire,
+ *                       never UTF-8 mangled; validated strictly before any byte leaves the process).
+ */
 export interface BrokerMultipartPart {
   name: string
   filename?: string
   contentType: string
-  content: string
+  content?: string
+  contentBase64?: string
 }
 
 export interface BrokerHttpRequest {

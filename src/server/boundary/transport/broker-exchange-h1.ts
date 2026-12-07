@@ -49,7 +49,7 @@ interface H1HopState extends ExchangeHopState {
   isCrossOriginHop: boolean
   vaultHeaderNames: VaultHeaderNames
   cookies: HopCookieBinding
-  hopBody: string | undefined
+  hopBody: string | Buffer | undefined
   injectedCsrfHeaderName: string | undefined
   readonly redirectPaths: string[]
   stripSensitiveHeaders: boolean
@@ -120,7 +120,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
     grant: Grant,
     options: H1Options,
     target: URL,
-    bodyForHop: string | undefined,
+    bodyForHop: string | Buffer | undefined,
   ): void {
     const { activeMethod, activeBody, includePersona, personaHandle } = s
     if (
@@ -140,7 +140,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
         headers: s.activeHeaders,
         normalizedHeaders: s.activeHeaders,
         checkCallerHeaders: false,
-        body: multipart ? undefined : bodyForHop,
+        body: multipart || typeof bodyForHop !== 'string' ? undefined : bodyForHop,
         multipartParts: multipart ? req.multipartParts : undefined,
         personaHandle: includePersona ? (personaHandle ?? null) : null,
         scopeHook: req.scopeHook ?? null,
@@ -380,7 +380,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
               ?.toLowerCase() ?? ''
           if (ct.includes('application/x-www-form-urlencoded')) {
             const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? '_csrf'
-            const params = new URLSearchParams(s.hopBody ?? '')
+            const params = new URLSearchParams(typeof s.hopBody === 'string' ? s.hopBody : '')
             if (!params.has(fieldName)) {
               params.set(fieldName, csrfToken.value)
               s.hopBody = params.toString()
@@ -391,7 +391,8 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
           ) {
             const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? 'csrfToken'
             try {
-              const parsed = s.hopBody ? (JSON.parse(s.hopBody) as unknown) : {}
+              const parsed =
+                typeof s.hopBody === 'string' && s.hopBody ? (JSON.parse(s.hopBody) as unknown) : {}
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                 const rec = parsed as Record<string, unknown>
                 if (!(fieldName in rec)) {
@@ -524,7 +525,9 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
           options: {
             method: s.activeMethod,
             headers: s.outboundHeaders,
-            body: s.hopBody,
+            // Binary multipart bodies are staged as a Buffer; the raw dialer writes a Buffer verbatim, while every
+            // non-broker transport consumer keeps the shared string-typed wire contract (one documented bridge).
+            body: s.hopBody as string | undefined,
             maxBodyBytes: Math.min(req.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes),
             readBody: true,
             rejectUnauthorized: this.options.rejectUnauthorized ?? true,
