@@ -135,6 +135,8 @@ export interface SwarmAuditorShard {
   readonly domains: readonly string[]
   /** Repo-wide common directory prefix the domains sit under. */
   readonly prefix: readonly string[]
+  /** Knowledge-index entries (operations) this shard audits: scales its reasoning turn cap. */
+  readonly ops: number
 }
 
 /** Whether `file` falls in one of the shard's own domains. */
@@ -187,7 +189,8 @@ export function planAuditorShards(entries: readonly ShardableEntry[]): SwarmAudi
   const { minFiles, minOps, maxShards } = AUDITOR_SHARDING
   const large = files.length >= minFiles || ops.size >= minOps
   const count = large ? Math.min(maxShards, weight.size) : 1
-  if (count < 2) return [{ index: 0, count: 1, domains: [...weight.keys()].sort(), prefix }]
+  if (count < 2)
+    return [{ index: 0, count: 1, domains: [...weight.keys()].sort(), prefix, ops: entries.length }]
   const bins = Array.from({ length: count }, () => ({ load: 0, domains: [] as string[] }))
   const ranked = [...weight].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
   for (const [domain, w] of ranked) {
@@ -195,7 +198,7 @@ export function planAuditorShards(entries: readonly ShardableEntry[]): SwarmAudi
     bin.load += w
     bin.domains.push(domain)
   }
-  return bins.map((b, index) => ({ index, count, domains: b.domains.sort(), prefix }))
+  return bins.map((b, index) => ({ index, count, domains: b.domains.sort(), prefix, ops: b.load }))
 }
 
 const SHARD_DIRECTIVE_DOMAINS = 12 // kovo-cap: render:auditor-shard-directive (overflow counted as …+N more)
@@ -272,11 +275,13 @@ export function runCodeAuditorShard(
   shard: SwarmAuditorShard,
   onDeduped: (file: string, auditedBy: string) => void,
 ): Promise<CodeAuditorSummary> {
-  if (shard.count < 2) return runCodeAuditorLoop(opts)
+  // Every shard's turns carry its size: the reasoning-pool governor scales the shard's turn cap with it.
+  const driver: typeof opts.driver = req => opts.driver({ ...req, shardOps: shard.ops })
+  if (shard.count < 2) return runCodeAuditorLoop({ ...opts, driver })
   const directive = auditorShardDirective(shard)
   return runCodeAuditorLoop({
     ...opts,
-    driver: req => opts.driver({ ...req, system: `${req.system}\n\n${directive}` }),
+    driver: req => driver({ ...req, system: `${req.system}\n\n${directive}` }),
     executeSource: dedupedAuditorExecutor({
       base: opts.executeSource,
       ledger: opts.host.blackboard,

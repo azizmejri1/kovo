@@ -118,6 +118,8 @@ export interface Option7TurnRequest {
   readonly role?: 'tactical' | 'reasoning'
   readonly signal?: AbortSignal
   readonly settlesResults?: boolean
+  /** Code Auditor shard size: scales the shard's reasoning-pool turn cap (`ReasoningPoolGovernor`). */
+  readonly shardOps?: number
 }
 
 export type Option7TurnDriver = (

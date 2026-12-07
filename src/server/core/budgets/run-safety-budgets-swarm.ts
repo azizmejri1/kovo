@@ -101,6 +101,44 @@ export const SWARM_FAIR_SCHEDULING_BUDGETS = Object.freeze({
 })
 
 /**
+ * C27 W0B impact-first scheduling (`swarm-impact-rank.ts`): at least `SWARM_HIGH_IMPACT_MIN_SHARE` of every planned /
+ * re-queued unit prefix goes to high-impact work (`high_impact_sink` + `blueprint` `hyp/*` tracks) while any remains,
+ * and a CRUD sweep unit (`autorize` / `policy-lead` / `proto` / `rest`) runs at most `resolveSwarmCrudUnitTurnCap`
+ * turns. Never silent: each capped CRUD launch emits `swarm.scheduler.crud_unit_turn_capped` (with the cap resolution)
+ * and every high-impact launch emits `swarm.scheduler.high_impact_slot_admitted` (track, running share).
+ */
+export const SWARM_HIGH_IMPACT_MIN_SHARE = 0.75
+
+/**
+ * Workload-scaled CRUD sweep unit turn cap (`resolveSwarmCrudUnitTurnCap`). `defaultTurns` holds up to the surface at
+ * which the single-origin hunter pool saturates (`(singleOriginMax - base) * opsPerSlot` discovered ops = 720); past it
+ * each CRUD unit covers proportionally more surface, so the cap grows linearly with `discoveredOps`. A single CRUD unit
+ * never takes more than `runTurnFraction` of the run's global turn budget, floored at `min` (the global budget still
+ * governs) and bounded by the finite `max` runaway ceiling. A standard 15m run (1080 turns, <= 720 ops) resolves 12.
+ */
+export const SWARM_CRUD_UNIT_TURN_BUDGET = Object.freeze({
+  min: 8,
+  defaultTurns: 12,
+  max: 36, // kovo-cap: physical:SWARM_CRUD_UNIT_TURN_CEILING (per CRUD sweep worker; clamps report crud_unit_turn_capped)
+  runTurnFraction: 0.04,
+})
+
+export interface SwarmCrudUnitTurnCapInput {
+  /** The swarm's shared global turn budget (`maxTotalTurns`). */
+  readonly runMaxTurns?: number
+  /** Discovered operations on the app knowledge index. */
+  readonly discoveredOps?: number
+}
+
+export interface SwarmCrudUnitTurnCap {
+  readonly cap: number
+  /** Unclamped surface-scaled turns. */
+  readonly scaled: number
+  /** Which ceiling bound the cap (`null` when the scaled value fit). */
+  readonly clampedBy: 'run_fraction' | 'max' | null
+}
+
+/**
  * C26 W0: surface-density-scaled swarm worker slots. `base + floor(effectiveOps / opsPerSlot)` where
  * `effectiveOps = endpoints + sdlOperations + serverActions`, capped at `singleOriginMax` for single-origin loopback /
  * local-lab runs and `multiOriginMax` for multi-origin or explicitly overridden runs. `hardMax` is the absolute pool
@@ -158,4 +196,20 @@ export function resolveSurfaceScaledConcurrency(
   const slots = Math.max(1, Math.min(scaled, cap))
   const clampedBy = scaled <= cap ? null : engine < surfaceCap ? 'engine_ceiling' : 'surface_cap'
   return { slots, scaled, effectiveOps, cap, clampedBy }
+}
+
+/** Workload-scaled CRUD sweep unit turn cap (see `SWARM_CRUD_UNIT_TURN_BUDGET`). Pure. */
+export function resolveSwarmCrudUnitTurnCap(
+  input: SwarmCrudUnitTurnCapInput = {},
+): SwarmCrudUnitTurnCap {
+  const b = SWARM_CRUD_UNIT_TURN_BUDGET
+  const s = SWARM_SURFACE_SCALED_CONCURRENCY
+  const saturationOps = (s.singleOriginMax - s.base) * s.opsPerSlot
+  const ops = nonNegInt(input.discoveredOps ?? 0)
+  const scaled = Math.round(b.defaultTurns * Math.max(1, ops / saturationOps))
+  const runTurns = nonNegInt(input.runMaxTurns ?? 0)
+  const runShare = runTurns > 0 ? Math.floor(runTurns * b.runTurnFraction) : b.max
+  const ceiling = Math.max(b.min, Math.min(b.max, runShare))
+  if (scaled <= ceiling) return { cap: scaled, scaled, clampedBy: null }
+  return { cap: ceiling, scaled, clampedBy: runShare < b.max ? 'run_fraction' : 'max' }
 }

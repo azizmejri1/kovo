@@ -348,6 +348,7 @@ class SwarmEngineSession implements Option7ToolContext {
           toolNames,
           role,
           ...(req.signal ? { signal: req.signal } : {}),
+          ...(req.shardOps !== undefined ? { shardOps: req.shardOps } : {}),
         })
         // A deadline / abort / budget stop is never an idle model turn: surface it so the swarm stops pumping.
         const termination =

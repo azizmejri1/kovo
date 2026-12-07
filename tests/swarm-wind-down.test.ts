@@ -476,7 +476,11 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
       routes,
       staticSurface: {
         routeIr: [],
-        sinkHypotheses: [hypothesis],
+        // Impact-first: the first hyp/* holds the first planned slot; the second is the Tier-0 unit admitted post-wind-down.
+        sinkHypotheses: [
+          hypothesis,
+          { ...hypothesis, id: 'sink_orm_items', operationKey: 'http:POST /api/items' },
+        ],
         serverActions: { sourceOnly: [] },
       },
     })
@@ -518,8 +522,8 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     assert.equal(result.windDown?.trigger, 'wall_clock')
     const [first, ...afterWindDown] = log.launched
     assert.ok(
-      first && !first.startsWith('bp/') && !first.startsWith('hyp/'),
-      'a planned unit ran first',
+      first?.startsWith('hyp/'),
+      'impact-first: a Tier-0 hyp/* unit ran first (no CRUD preemption)',
     )
     assert.equal(
       afterWindDown.length,
@@ -534,10 +538,7 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
       1,
       'skipped low-tier units are accounted for, never silently dropped',
     )
-    assert.ok(
-      Number(skipped[0]![1].skipped) >= 2,
-      'the origin-B first-wave unit and the A rest unit were skipped',
-    )
+    assert.ok(Number(skipped[0]![1].skipped) >= 2, 'the CRUD first-wave units were skipped')
     assert.equal(result.blueprintVerification.launched, 1)
     assert.ok(!events.some(([k]) => k === 'swarm.units_dropped'))
   })

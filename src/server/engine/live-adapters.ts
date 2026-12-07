@@ -87,6 +87,7 @@ import {
   v9Wave2RoundOf,
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver } from './live-turn-driver.ts'
+import { bindCodeAuditorReasoningPool } from './swarm-impact-rank.ts'
 import { resolveMatrixSweepActors } from './principal-topology.ts'
 import {
   attachSessionContextBudget,
@@ -276,7 +277,7 @@ export function buildV9LiveSeam(
   const { personaLedger, wireCatalog, findingSink, approvedOrigins, routes, hostRolePremises, policyLeads } = session
   const { sdlOperations, runtimeServerActions, repoDir: v9RepoDir } = session
   assertV9ModelConfigured(host.storage, run, host.profiles)
-  const pool = resolveProfilePoolForRole('tactical', host.profiles)
+  const { pool, reasoningGov } = bindCodeAuditorReasoningPool(host.profiles, run, maxDurationMs, metrics, resolveProfilePoolForRole)
   const rounds = createV9RoundTracker(host.storage, run.id)
   rounds.observe(0)
   const recordedExchanges: RecordedRequestExchange[] = [...(handoff.executed ?? [])]
@@ -327,12 +328,12 @@ export function buildV9LiveSeam(
   const observedTenantHeaders = (): string[] => [
     ...new Set(personaLedger.listTenantHeaders().map(h => h.headerName)),
   ]
-  const baseTurnDriver = createV9TurnDriver({
+  const baseTurnDriver = reasoningGov.wrap((k, m, d) => onEvent(k, m, d), createV9TurnDriver({
     storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
-    turnTimeouts: host.config.turnTimeouts,
+    turnTimeouts: host.config.turnTimeouts, ...reasoningGov.driverDeps,
     checkRunLimit: () => checkRunLimit(host, run.id, metrics, deadlineMs),
     assertRunLimit: () => assertRunLimit(host, run.id, metrics, deadlineMs),
-  })
+  }))
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const onEvent = (kind: string, message: string, detail: Record<string, unknown>): void => {
     if (isSeamCounter(kind)) host.trace.count(kind)

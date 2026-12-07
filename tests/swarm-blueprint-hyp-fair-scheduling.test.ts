@@ -365,9 +365,10 @@ describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
       burst: BURST,
     })
     const after = launched.slice(1)
-    assert.ok(
-      !launched[0]!.startsWith('bp/') && !launched[0]!.startsWith('hyp/'),
-      'a planned unit ran first',
+    assert.equal(
+      launched[0],
+      'hyp/expression_eval/viewa/doc',
+      'impact-first: the top-tier hyp/* holds the first planned slot (no CRUD first-round preemption)',
     )
     assert.equal(
       after[0],
@@ -383,7 +384,6 @@ describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
     for (const m of [...freshClass, ...repeatClass])
       assert.ok(at(m) >= 0, `blueprint launched: ${m}`)
     const guarded = [
-      'hyp/expression_eval/viewa/doc',
       'hyp/query_injection/viewb/doc',
       'hyp/query_injection/viewc/doc',
       'hyp/expression_eval/viewd/doc',
@@ -398,10 +398,9 @@ describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
     assert.deepEqual(
       fair.map(d => [d.reason, d.hypothesisSpt]),
       [
-        ['interleave_quota', 17],
         ['interleave_quota', 16],
         ['interleave_quota', 14],
-        ['high_priority_over_repeat_bp', 15],
+        ['interleave_quota', 15],
         ['interleave_quota', 11],
       ],
     )
@@ -422,18 +421,20 @@ describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
   })
 
   it('once wound down, a repeat-class blueprint still yields to a guarded hyp/* unit', async () => {
+    // Impact-first: the top-tier hyp/* holds the first planned slot; the next guarded hyp/* competes with the burst.
     const { launched, fair, bpModules, events } = await runBurst({
-      hyps: [GUARDED_EXACT_ALT],
+      hyps: [GUARDED_EXACT_ALT, GUARDED_EXACT],
       burst: ['sqli', 'sqli'],
       windDown: true,
     })
+    assert.equal(launched[0], 'hyp/expression_eval/viewa/doc')
     assert.ok(
       events.some(([k]) => k === 'swarm.wind_down.entered'),
       'the run wound down',
     )
     assert.deepEqual(launched.slice(1), [
       bpModules[0],
-      'hyp/expression_eval/viewa/doc',
+      'hyp/query_injection/viewb/doc',
       bpModules[1],
     ])
     assert.deepEqual(
@@ -447,11 +448,16 @@ describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
       hyps: [PROJECTED, UNROUTED],
       burst: ['sqli', 'bola', 'ssti'],
     })
+    assert.equal(
+      launched[0],
+      'hyp/expression_eval/viewf/doc',
+      'impact-first: the projected hyp/* holds the first planned slot',
+    )
     assert.deepEqual(launched.slice(1, 4), bpModules)
     assert.equal(fair.length, 0)
     assert.ok(
-      launched.slice(4).some(m => m === 'hyp/expression_eval/viewf/doc'),
-      'the projected hyp/* still runs afterwards',
+      launched.slice(4).some(m => m.startsWith('hyp/expression_eval/') && m.includes('template')),
+      'the unrouted hyp/* still runs afterwards',
     )
   })
 

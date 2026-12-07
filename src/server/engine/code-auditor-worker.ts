@@ -186,6 +186,7 @@ export interface CodeAuditorTurnRequest {
   readonly system: string
   readonly messages: readonly ContextMessage[]
   readonly signal?: AbortSignal
+  readonly shardOps?: number // shard size (`SwarmAuditorShard.ops`): scales the reasoning-pool turn cap
 }
 
 /** Routed by the engine to the `reasoning` pool (the live driver falls back to the tactical pool when it is empty). */
