@@ -81,7 +81,11 @@ test('(c) a real deny exit is proven_enforced from the body alone, even under an
     + '      if (ok === true) return true\n      throw new PermissionsException()\n    }\n  }\n  return mixin(Mixin)\n}\n'
   const fIndex = collectVacuousGuardNames([{ content: factory }])
   assert.equal(fIndex.verdicts.get('ScopedPermissionGuard')?.verdict, 'proven_enforced')
-  assert.equal(nestGuardShape('ScopedPermissionGuard(Flag.WORKSPACE)', fIndex).adminDefault, true)
+  // Static-flag factory: admin needs the proven body AND a flag no member preset grants (structural predicate on the index).
+  const scoped = 'ScopedPermissionGuard(Flag.WORKSPACE)'
+  assert.equal(nestGuardShape(scoped, Object.assign(fIndex, { memberGranted: () => false })).adminDefault, true)
+  assert.equal(nestGuardShape(scoped, Object.assign(fIndex, { memberGranted: () => true })).adminDefault, false)
+  assert.equal(nestGuardShape(scoped, collectVacuousGuardNames([{ content: factory }])).adminDefault, false, 'no grant predicate')
 })
 
 test('(d) an unresolved guard (no body on disk) is unknown and never suppresses a lead', () => {

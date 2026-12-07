@@ -5,6 +5,7 @@
  */
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
+import { AUTORIZE_HANDOFF_TIER0_UNITS, isAutorizeUnitModule } from './autorize-handoff.ts'
 import {
   runCodeAuditorLoop,
   type CodeAuditorSummary,
@@ -13,11 +14,15 @@ import {
 } from './code-auditor-worker.ts'
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import type { GridRoute } from './proxy-grid.ts'
-import type {
-  SwarmBlackboard,
-  SwarmBlackboardSnapshot,
-  SwarmConfirmedFinding,
+import {
+  isHypothesisUnitModule,
+  isProtocolUnitModule,
+  type SwarmBlackboard,
+  type SwarmBlackboardSnapshot,
+  type SwarmConfirmedFinding,
+  type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
+import { countBy } from './swarm-unit-admission.ts'
 import type { GuardPersona } from './swarm-unverified-guard.ts'
 import { routeModuleOf } from './swarm-route-shape.ts'
 import type {
@@ -32,6 +37,7 @@ import type {
   SwarmWorkerTurnDriver,
 } from './swarm-worker.ts'
 import { READ_SOURCE_TOOL } from './tools/registry.ts'
+import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
 export interface SwarmQuarantineView {
@@ -73,9 +79,9 @@ export interface SwarmCoordinatorOptions {
   /** Shared physical LLM-turn budget across every worker (resolve from the run's V9 global turn budget). */
   readonly maxTotalTurns?: number
   /**
-   * Explicit per-worker turn override (tests / operators), clamped to the runaway backstop. Default: none — workers end
-   * on `complete()`, `OPTION7_BRANCH_STALL_TURNS`, or the run's global USD / wall-clock / turn budget, with only the
-   * finite `SWARM_WORKER_RUNAWAY_TURN_BACKSTOP` behind them.
+   * Explicit per-worker turn ceiling override (tests / operators), clamped to the runaway backstop. Default: each
+   * worker's finite work-class lease (`resolveSwarmWorkerLease`: base + one progress renewal); the lease's verify
+   * breaker and wind-down preemption apply either way.
    */
   readonly maxTurnsPerWorker?: number
   readonly scoutBrief?: string
@@ -290,6 +296,75 @@ export function runCodeAuditorShard(
       onDeduped,
     }),
   })
+}
+
+type SwarmEventSink = (kind: string, detail: Record<string, unknown>) => void
+
+/**
+ * Per-coordinator tool-result meter: per-tool result bytes into the run token telemetry (`topToolResultDrivers`; a
+ * byte-fitted page counts as a spill). The `llm.tool_result.bytes_recorded` seam event fires on power-of-two call
+ * counts (log-bounded volume).
+ */
+export function createToolResultMeter() {
+  const totals = { calls: 0, bytes: 0, budgetApplied: 0 }
+  return {
+    record(runId: string, tool: string, result: string, emit: SwarmEventSink): void {
+      const bytes = Buffer.byteLength(result, 'utf8')
+      const spilled = result.includes('"truncated":true')
+      recordToolResultSizeTelemetry({ runId, toolName: tool, bytes, spilled })
+      totals.calls += 1
+      totals.bytes += bytes
+      if (spilled) totals.budgetApplied += 1
+      const n = totals.calls
+      if ((n & (n - 1)) === 0) emit('llm.tool_result.bytes_recorded', { ...totals })
+    },
+  }
+}
+const unitKind = (u: SwarmWorkUnit): string => u.module.split('/')[1] ?? ''
+
+/**
+ * T=0 launch telemetry (structured counts only): the Turn-1 briefing truncation, scheduled `hyp/*` / `proto/*` /
+ * Tier-0 `autorize/*` units and coalesced micro-unit packs. Returns the scheduled `autorize/*` unit count.
+ */
+export function emitSwarmLaunchTelemetry(
+  units: readonly SwarmWorkUnit[],
+  opts: Pick<SwarmCoordinatorOptions, 'knowledge' | 'autorizeDossiers'>,
+  emit: SwarmEventSink,
+): number {
+  const briefing = opts.knowledge.briefingStats
+  emit('swarm.turn_one_briefing', {
+    chars: briefing.chars,
+    listed: { ...briefing.listed },
+    truncated: { ...briefing.truncated },
+    charBudgetHit: briefing.charBudgetHit,
+    graphqlMounts: [...opts.knowledge.surface.graphqlMounts],
+  })
+  const hypothesisUnits = units.filter(u => isHypothesisUnitModule(u.module))
+  emit('swarm.hypothesis_units.scheduled', {
+    units: hypothesisUnits.length,
+    hypotheses: opts.knowledge.surface.sinkHypotheses.length,
+    byFamily: countBy(hypothesisUnits, unitKind),
+  })
+  const protocolUnits = units.filter(u => isProtocolUnitModule(u.module))
+  emit('swarm.protocol_units.scheduled', {
+    units: protocolUnits.length,
+    byTransport: countBy(protocolUnits, unitKind),
+  })
+  const packs = units.filter(u => (u.coalescedClaimKeys?.length ?? 0) > 0)
+  if (packs.length > 0)
+    emit('swarm.unit_coalesce.micro_units_packed', {
+      packs: packs.length,
+      coalesced: packs.reduce((n, u) => n + 1 + u.coalescedClaimKeys!.length, 0),
+    })
+  const autorizeUnits = units.filter(u => isAutorizeUnitModule(u.module))
+  // Seam counter: emitted only when the handoff actually scheduled Tier-0 work (a zero count never reads as wired).
+  if (autorizeUnits.length > 0)
+    emit(AUTORIZE_HANDOFF_TIER0_UNITS, {
+      units: autorizeUnits.length,
+      dossiers: opts.autorizeDossiers?.length ?? 0,
+      byTransport: countBy(autorizeUnits, unitKind),
+    })
+  return autorizeUnits.length
 }
 
 const MAX_CATALOG_LINES = 160 // kovo-cap: render:route-catalog-prompt (tail counted, repo_search pages it)

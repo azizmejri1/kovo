@@ -61,6 +61,9 @@ export function registerComputePoolPort(port: ComputePoolPort): void {
   registeredPool = port
 }
 
+/** Whether the composition root installed the sandboxed pool (callers fail closed when it did not). */
+export const isComputePoolRegistered = (): boolean => registeredPool !== undefined
+
 /**
  * Submit a task to the registered sandboxed pool. With no pool registered the task fails closed as
  * an abort, so every caller's abort-propagation path surfaces the misconfiguration instead of

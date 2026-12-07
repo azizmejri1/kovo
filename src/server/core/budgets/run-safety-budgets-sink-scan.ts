@@ -10,3 +10,23 @@
 export const GO_HELPER_HOP_BUDGETS = Object.freeze({
   maxDepth: 2,
 } as const)
+/**
+ * TS sink call-graph walk (`sink-callgraph-binder.ts`): `maxDepth` levels including the entry handler (5 = four callee
+ * hops: route -> controller -> service -> helper -> ORM, across workspace packages) and `fanoutMax` reached functions
+ * per entrypoint. Never silent: a capped entrypoint is counted in `fanoutTruncatedEntries()` and flips `truncated`.
+ */
+// kovo-cap: physical:SINK_CALLGRAPH_REACH_BUDGETS (call-hop depth + per-entrypoint reach fan-out; truncation telemetry)
+export const SINK_CALLGRAPH_REACH_BUDGETS = Object.freeze({
+  maxDepth: 5,
+  fanoutMax: 128,
+} as const)
+/**
+ * Route-IR guard-chain label ceiling (`route-ir/ts-extractors.ts`): `maxChars` of one guard label as written, so a
+ * multi-argument permission-flag decorator stays whole. Never silent: every clipped label (a guard factory falling back
+ * to its bare callee, or a `.use(..)` argument cut short) is counted per extraction in
+ * `RouteIRResult.diagnostics.guardLabelClips`, which the static surface reports as `guardLabelClips`.
+ */
+// kovo-cap: physical:ROUTE_IR_GUARD_LABEL_BUDGETS (guard label chars; clip telemetry)
+export const ROUTE_IR_GUARD_LABEL_BUDGETS = Object.freeze({
+  maxChars: 240,
+} as const)

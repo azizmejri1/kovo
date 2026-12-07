@@ -71,6 +71,13 @@ const serviceAndRouter = (key: string, pad: number): Files => ({
     `  return prisma.team.delete({ where: { id: teamId } })`,
     `}`,
   ].join('\n'),
+  // Explicit map definition: an undefined map never defaults to a role (fail-closed const role-map resolution).
+  'src/server/constants/teams.ts': [
+    `export const TEAM_MEMBER_ROLE_PERMISSIONS_MAP = {`,
+    `  MANAGE_TEAM: [TeamMemberRole.ADMIN],`,
+    `  DELETE_TEAM: [TeamMemberRole.ADMIN],`,
+    `} satisfies Record<string, TeamMemberRole[]>`,
+  ].join('\n'),
   'src/server/routers/team.router.ts': [
     `import { removeTeamService } from '../services/team'`,
     `export const teamRouter = router({`,
@@ -171,9 +178,14 @@ test('N6: the same builder call as a data: payload value never yields a premise'
   assert.deepEqual(premiseRoles(modelOf(serviceAndRouter('data', 0)), TRPC_OP), [])
 })
 
-test('N7: a call opener beyond the lookback bound fails closed', () => {
+test('P7: a constant role map deep inside a where-builder binds structurally (no lookback cliff, key name irrelevant)', () => {
   const pad = POLICY_ROLE_KEY_SCAN_BUDGETS.maxCallOpenerLookbackLines + 4
-  assert.deepEqual(premiseRoles(modelOf(serviceAndRouter('where', pad)), TRPC_OP), [])
+  assert.deepEqual(premiseRoles(modelOf(serviceAndRouter('where', pad)), TRPC_OP), [['admin']])
+  assert.deepEqual(
+    premiseRoles(modelOf(serviceAndRouter('data', pad)), TRPC_OP),
+    [],
+    'payload stays unbound',
+  )
 })
 
 test('P2 / N2: single-line roles: allow set through a guard-call object argument', () => {

@@ -52,7 +52,6 @@ export type ProviderTimeoutTier = 'fast' | 'medium' | 'reasoning'
 
 export type ProviderCallPurpose =
   | 'worker'
-  | 'semantic-audit'
   | 'dedupe-judge'
   | 'approval-safety-judge'
   | 'patch-author'
@@ -413,14 +412,6 @@ function resolveTierTimeouts(
         totalTimeoutMs: 600_000,
         slowTurnThresholdMs: tierFloor.slowTurn,
       }
-    case 'semantic-audit':
-      // Reasoning affinity must never be capped below the reasoning tier (60s).
-      return {
-        firstEventTimeoutMs: Math.max(REASONING_NO_TOKEN_WATCHDOG_MS, tierFloor.firstEvent),
-        idleTimeoutMs: Math.max(REASONING_NO_TOKEN_WATCHDOG_MS, tierFloor.idle),
-        totalTimeoutMs: Math.max(180_000, tierFloor.total),
-        slowTurnThresholdMs: tierFloor.slowTurn,
-      }
     case 'patch-author':
     case 'patch-reviewer':
       return {
@@ -570,7 +561,7 @@ function extractRunId(run: { id?: string } | string | null | undefined, fallback
 
 /**
  * Single authoritative `ProviderOptions` builder used by all auxiliary and connection call sites
- * (`approval-judge`, `semantic-audit`, `dedupe`, `patch-workflow`, `testProvider`).
+ * (`approval-judge`, `dedupe`, `patch-workflow`, `testProvider`).
  *
  * Derives policy timeouts from `resolveProviderRuntimePolicy`, injects `runId` and telemetry hooks,
  * and marks `runtimePolicyManaged: true` (when timeouts are not explicitly overridden) so

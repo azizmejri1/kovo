@@ -22,8 +22,14 @@ import { join, relative, resolve, sep } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../discovery/workspace-file-budget.ts'
 import { compileLinearRegex, MAX_REGEX_VM_STEPS } from './source-regex.ts'
+import {
+  isComputePoolRegistered, runComputeTask, UntrustedComputeAbortedError, type ComputeTaskRoute,
+} from '../core/ports/runtime-discovery.ts'
+import {
+  isLikelyBinarySource as isLikelyBinary, scanGrepSourceTree, SOURCE_EXCLUDED_DIRS as EXCLUDED_DIRS,
+  type GrepSourceScanRefusal, type GrepSourceScanRequest, type GrepSourceScanResult,
+} from '../discovery/providers/phase0/untrusted-task-worker-entry.ts'
 
 export interface AuthXRayCodeSlice {
   readonly file: string
@@ -118,9 +124,6 @@ const GREP_RESULT_DEFAULT_BYTES = 16 * 1024
 const DIR_RESULT_DEFAULT_BYTES = 24 * 1024
 /** Bytes reserved for the read_source envelope (path, line numbers, appRoot, hint) around the content window. */
 const READ_ENVELOPE_RESERVE_BYTES = 2 * 1024
-const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
-  'node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache', 'vendor', '__pycache__',
-])
 
 /** Per-call tool-result byte budget (C22-W1 threads `contextBudget.toolResultBytes`); omitted -> the tool's own default. */
 export interface ToolResultBudget {
@@ -176,14 +179,6 @@ function hasControlChar(value: string): boolean {
 
 function isInsideRoot(canonicalRoot: string, candidate: string): boolean {
   return candidate === canonicalRoot || candidate.startsWith(`${canonicalRoot}${sep}`)
-}
-
-function isLikelyBinary(buf: Buffer): boolean {
-  const limit = Math.min(buf.length, 4096)
-  for (let i = 0; i < limit; i += 1) {
-    if (buf[i] === 0) return true
-  }
-  return false
 }
 
 function toPosixRelative(canonicalRoot: string, fullPath: string): string {
@@ -273,15 +268,12 @@ function nearestAppRoot(canonicalRoot: string, relPath: string): string {
   return ''
 }
 
-/**
- * Typed jailed read used by `read_source` and the white-box app auditor's follow-up reads. `rootDir` is the jail:
- * pass an App Unit root to confine reads to that app. Window = `maxLines` (default and max 800); a read without
- * `endLine` auto-extends to the end of the enclosing brace block; content is capped at 48 KB (serialized).
- */
-export function readJailedSourceWindow(
-  rootDir: string, rawPath: string,
-  opts: { readonly startLine?: unknown; readonly endLine?: unknown; readonly maxLines?: unknown; readonly maxContentBytes?: number } = {},
-): JailedReadResult {
+export type JailedSourceLines =
+  | { readonly ok: true; readonly relPath: string; readonly lines: readonly string[] }
+  | { readonly ok: false; readonly errorCode: string; readonly message: string; readonly hint: string }
+
+/** Whole `rootDir`-jailed UTF-8 source file (<= 256 KB, never binary) as CRLF-normalized lines. */
+export function loadJailedSourceLines(rootDir: string, rawPath: string): JailedSourceLines {
   const jailed = resolveJailedPath(rootDir, rawPath, false)
   if (!jailed.ok) return jailed
   let st: ReturnType<typeof statSync>
@@ -299,8 +291,21 @@ export function readJailedSourceWindow(
     return { ok: false, errorCode: 'READ_ERROR', message: (err instanceof Error ? err.message : String(err)).slice(0, 260), hint: 'Retry on another readable source file.' }
   }
   if (isLikelyBinary(buf)) return { ok: false, errorCode: 'BINARY_FILE', message: `'${jailed.relPath}' appears to be a binary file.`, hint: 'Read UTF-8 source files only.' }
+  return { ok: true, relPath: jailed.relPath, lines: buf.toString('utf8').split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l)) }
+}
 
-  const rawLines = buf.toString('utf8').split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
+/**
+ * Typed jailed read used by `read_source` and the white-box app auditor's follow-up reads. `rootDir` is the jail:
+ * pass an App Unit root to confine reads to that app. Window = `maxLines` (default and max 800); a read without
+ * `endLine` auto-extends to the end of the enclosing brace block; content is capped at 48 KB (serialized).
+ */
+export function readJailedSourceWindow(
+  rootDir: string, rawPath: string,
+  opts: { readonly startLine?: unknown; readonly endLine?: unknown; readonly maxLines?: unknown; readonly maxContentBytes?: number } = {},
+): JailedReadResult {
+  const loaded = loadJailedSourceLines(rootDir, rawPath)
+  if (!loaded.ok) return loaded
+  const jailed = loaded, rawLines = loaded.lines
   const totalLines = rawLines.length
   const startLine = Math.max(1, Math.min(Math.max(1, totalLines), clampInt(opts.startLine, 1, Number.MAX_SAFE_INTEGER) ?? 1))
   const explicitWindow = clampInt(opts.maxLines, 1, MAX_READ_LINES)
@@ -413,12 +418,13 @@ export function executeReadSource(repoDir: string, args: ReadSourceArgs, budget:
   })
 }
 
-/**
- * Case-insensitive search across `repoDir`-jailed source files, cursor-paged: literal substring by default, or the
- * linear-time Pike VM above with `regex: true`. The full prioritized file set is scanned once per call, `totalMatches`
- * counts every hit, and `{ offset, pageSize }` selects the returned window so every match stays reachable via `nextCursor`.
- */
-export function executeGrepSource(repoDir: string, args: GrepSourceArgs, resultBudget: ToolResultBudget = {}): string {
+type GrepPlan = {
+  readonly query: string; readonly regexMode: boolean; readonly relPath: string
+  readonly scan: GrepSourceScanRequest
+}
+
+/** Validate + jail one grep_source call (cheap, host-side); a string is the serialized tool error. */
+function planGrepSource(repoDir: string, args: GrepSourceArgs): GrepPlan | string {
   const query = typeof args.query === 'string' ? args.query.trim() : ''
   if (query.length === 0 || query.length > MAX_QUERY_CHARS) {
     return sourceError('grep_source', 'INVALID_TOOL_ARGS', `grep_source requires a non-empty query (1..${MAX_QUERY_CHARS} chars).`, 'Pass a case-insensitive substring (route path, header name, function name) or a pattern with regex: true.')
@@ -426,66 +432,55 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs, resultB
   const rawPrefix = typeof args.pathPrefix === 'string' ? args.pathPrefix : ''
   const jailed = resolveJailedPath(repoDir, rawPrefix, true)
   if (!jailed.ok) return sourceError('grep_source', jailed.errorCode, jailed.message, jailed.hint)
-
   const { offset, pageSize } = resolveSourcePage('grep', args, DEFAULT_SOURCE_PAGE_SIZE)
-  const needle = query.toLowerCase(), regexMode = args.regex === true, budget = { steps: 0 }
-  let matchLine = (line: string): boolean => line.toLowerCase().includes(needle)
-  if (regexMode) {
-    try { matchLine = compileLinearRegex(query, budget) } catch (err) {
+  return {
+    query, regexMode: args.regex === true, relPath: jailed.relPath,
+    scan: {
+      canonicalRoot: jailed.canonicalRoot, start: jailed.fullPath, query, offset, pageSize, maxFiles: MAX_GREP_FILES,
+      maxFileBytes: MAX_SOURCE_FILE_BYTES, maxRetained: MAX_GREP_RETAINED_MATCHES, maxSnippetChars: MAX_GREP_SNIPPET_CHARS,
+    },
+  }
+}
+
+const grepTraversalError = (plan: GrepPlan): string =>
+  sourceError('grep_source', 'READ_ERROR', `Unable to traverse '${plan.relPath || '.'}'.`,
+    'Verify pathPrefix points to an existing directory or file inside the repository.')
+
+/** In-process scan (literal or step-budgeted Pike VM); a string is the serialized tool error. */
+function scanGrepSourceInProcess(plan: GrepPlan): { scan: GrepSourceScanResult; regexExhausted: boolean } | string {
+  const budget = { steps: 0 }
+  let matchLine: ((line: string) => boolean) | undefined
+  if (plan.regexMode) {
+    try { matchLine = compileLinearRegex(plan.query, budget) } catch (err) {
       return sourceError('grep_source', 'INVALID_REGEX', `Unsupported regex: ${err instanceof Error ? err.message : String(err)}.`, 'Use literals, ., [classes], \\d\\w\\s, ^ $ \\b, (groups), |, * + ? {m,n} — no backreferences or lookaround; or drop regex for a literal search.')
     }
   }
-  const matches: string[] = []
-  let filesScanned = 0, filesDeferred = 0, totalMatches = 0
-
-  const scanFile = (realFile: string): void => {
-    if (filesScanned >= MAX_GREP_FILES || budget.steps > MAX_REGEX_VM_STEPS) return
-    let st: ReturnType<typeof statSync>
-    try { st = statSync(realFile) } catch { return }
-    if (!st.isFile() || st.size > MAX_SOURCE_FILE_BYTES) return
-    let buf: Buffer
-    try { buf = readFileSync(realFile) } catch { return }
-    if (isLikelyBinary(buf)) return
-    filesScanned += 1
-    const rel = toPosixRelative(jailed.canonicalRoot, realFile)
-    const lines = buf.toString('utf8').split('\n')
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]!.endsWith('\r') ? lines[i]!.slice(0, -1) : lines[i]! // CRLF: `$` must match before the \r
-      if (!matchLine(line)) continue
-      totalMatches += 1
-      if (matches.length < MAX_GREP_RETAINED_MATCHES) matches.push(`${rel}:${i + 1}: ${line.trim().slice(0, MAX_GREP_SNIPPET_CHARS)}`)
-    }
-  }
-
   try {
-    const startStat = statSync(jailed.fullPath)
-    if (startStat.isFile()) scanFile(jailed.fullPath)
-    else if (startStat.isDirectory()) {
-      const walk = enumerateWorkspaceFiles(jailed.fullPath, {
-        maxEntries: workspaceEnumerationCeiling(MAX_GREP_FILES),
-        includeDir: name => !EXCLUDED_DIRS.has(name) && !name.startsWith('.'),
-        includeFile: (_name, _rel, size) => size <= MAX_SOURCE_FILE_BYTES,
-      })
-      const picked = selectWorkspaceFiles(walk.entries, MAX_GREP_FILES)
-      if (walk.enumerationCapped || picked.deferred > 0) filesDeferred = picked.deferred + (walk.enumerationCapped ? 1 : 0)
-      for (const entry of picked.selected) if (isInsideRoot(jailed.canonicalRoot, entry.full)) scanFile(entry.full)
-    }
+    const scan = scanGrepSourceTree(plan.scan, matchLine, () => budget.steps > MAX_REGEX_VM_STEPS)
+    if (scan.refused) return grepOutsideRepoError()
+    return { scan, regexExhausted: budget.steps > MAX_REGEX_VM_STEPS }
   } catch {
-    return sourceError('grep_source', 'READ_ERROR', `Unable to traverse '${jailed.relPath || '.'}'.`, 'Verify pathPrefix points to an existing directory or file inside the repository.')
+    return grepTraversalError(plan)
   }
+}
 
-  const reachable = matches.length
-  const regexExhausted = budget.steps > MAX_REGEX_VM_STEPS
+const grepOutsideRepoError = (): string =>
+  sourceError('grep_source', 'PATH_OUTSIDE_REPO', 'Resolved path escapes the repository root.',
+    'Pass a relative path strictly inside the repository.')
+
+function renderGrepSource(plan: GrepPlan, scan: GrepSourceScanResult, regexExhausted: boolean, resultBudget: ToolResultBudget): string {
+  const { query, regexMode } = plan, { offset, pageSize } = plan.scan
+  const { reachable, totalMatches, filesScanned, filesDeferred, deadlineExceeded } = scan
   const maxBytes = resolveToolResultBytes(resultBudget.toolResultBytes, GREP_RESULT_DEFAULT_BYTES)
   // A byte-capped page advances the cursor by the matches actually shown, so held-back matches stay reachable.
-  const { result } = fitPagedToolResult(matches.slice(offset, offset + pageSize), maxBytes, (shown, meta) => {
+  const { result } = fitPagedToolResult(scan.page, maxBytes, (shown, meta) => {
     const page = sourcePageOf('grep', offset, shown.length, reachable)
     return {
-      ok: true, tool: 'grep_source', query, ...(regexMode ? { regex: true } : {}), pathPrefix: jailed.relPath,
+      ok: true, tool: 'grep_source', query, ...(regexMode ? { regex: true } : {}), pathPrefix: plan.relPath,
       matchCount: shown.length, totalMatches, total: reachable, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
       nextOffset: page.hasMore ? offset + shown.length : null, ...meta,
       truncated: page.hasMore || filesDeferred > 0 || totalMatches > reachable || regexExhausted, filesScanned,
-      ...(regexExhausted ? { regexBudgetExhausted: true } : {}),
+      ...(regexExhausted ? { regexBudgetExhausted: true } : {}), ...(deadlineExceeded ? { deadlineExceeded: true } : {}),
       ...(filesDeferred > 0 ? { filesDeferred } : {}), ...(totalMatches > reachable ? { unretainedMatches: totalMatches - reachable } : {}), matches: shown,
       ...(page.hasMore
         ? { hint: `More matches: call grep_source again with the same query/pathPrefix and cursor "${page.nextCursor}" (or narrow pathPrefix).` }
@@ -493,6 +488,72 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs, resultB
     }
   })
   return JSON.stringify(result)
+}
+
+/**
+ * Case-insensitive search across `repoDir`-jailed source files, cursor-paged: literal substring by default, or the
+ * linear-time Pike VM above with `regex: true`. The full prioritized file set is scanned once per call, `totalMatches`
+ * counts every hit, and `{ offset, pageSize }` selects the returned window so every match stays reachable via `nextCursor`.
+ */
+export function executeGrepSource(repoDir: string, args: GrepSourceArgs, resultBudget: ToolResultBudget = {}): string {
+  const plan = planGrepSource(repoDir, args)
+  if (typeof plan === 'string') return plan
+  const scanned = scanGrepSourceInProcess(plan)
+  return typeof scanned === 'string' ? scanned : renderGrepSource(plan, scanned.scan, scanned.regexExhausted, resultBudget)
+}
+
+/** Discovery worker entry serving the `grep_source` scan on the `host-compute` lane (larger heap, 10s hard deadline). */
+const GREP_SOURCE_ROUTE: ComputeTaskRoute = Object.freeze({
+  lane: 'host-compute', workerEntry: 'src/server/discovery/providers/phase0/untrusted-task-worker-entry.ts',
+})
+/** Hard pool deadline for one off-loop grep scan; the worker stops itself at the soft deadline and reports the rest as deferred. */
+const GREP_SOURCE_TASK_TIMEOUT_MS = 10_000
+const GREP_SOURCE_SOFT_DEADLINE_MS = 8_000
+
+export interface GrepSourceAsyncOptions extends ToolResultBudget {
+  readonly signal?: AbortSignal
+}
+
+/**
+ * `grep_source` with the literal scan (the default mode) off the Node event loop on the `host-compute` worker lane, so
+ * concurrent auditors scanning thousands of files never stall the host. Regex queries compile to the step-budgeted VM
+ * and stay in process (the discovery worker layer cannot load the engine VM). A missing compute pool (composition-root
+ * misconfiguration), a pool timeout or saturation is a structured tool error, never a silent synchronous re-scan on
+ * the event loop.
+ */
+export async function executeGrepSourceAsync(repoDir: string, args: GrepSourceArgs, opts: GrepSourceAsyncOptions = {}): Promise<string> {
+  const plan = planGrepSource(repoDir, args)
+  if (typeof plan === 'string') return plan
+  if (plan.regexMode) return executeGrepSource(repoDir, args, opts)
+  if (!isComputePoolRegistered()) {
+    return sourceError('grep_source', 'COMPUTE_POOL_UNAVAILABLE', 'No off-loop compute pool is registered for literal grep_source scans.',
+      'Use grep_source with regex: true, or read_source on a known file.')
+  }
+  let scan: GrepSourceScanResult | GrepSourceScanRefusal
+  try {
+    scan = await runComputeTask<GrepSourceScanResult | GrepSourceScanRefusal>('grep_source',
+      { ...plan.scan, softDeadlineMs: GREP_SOURCE_SOFT_DEADLINE_MS },
+      { timeoutMs: GREP_SOURCE_TASK_TIMEOUT_MS, ...(opts.signal ? { signal: opts.signal } : {}) }, GREP_SOURCE_ROUTE)
+  } catch (err) {
+    return grepWorkerError(plan, err, opts.signal)
+  }
+  return scan.refused ? grepOutsideRepoError() : renderGrepSource(plan, scan, false, opts)
+}
+
+function grepWorkerError(plan: GrepPlan, err: unknown, signal: AbortSignal | undefined): string {
+  const name = err instanceof Error ? err.name : ''
+  if (signal?.aborted || err instanceof UntrustedComputeAbortedError) {
+    return sourceError('grep_source', 'ABORTED', 'grep_source was aborted before the scan finished.', 'Retry once the run is active again.')
+  }
+  if (name === 'UntrustedComputeTimeoutError') {
+    return sourceError('grep_source', 'GREP_DEADLINE_EXCEEDED', `grep_source exceeded its ${GREP_SOURCE_TASK_TIMEOUT_MS}ms scan deadline.`,
+      'Narrow pathPrefix to the backend package or use a more specific query.')
+  }
+  if (name === 'UntrustedComputeQueueFullError') {
+    return sourceError('grep_source', 'GREP_BUSY', 'The off-loop grep lane is saturated by concurrent scans.',
+      'Retry shortly, or narrow pathPrefix so the scan finishes faster.')
+  }
+  return grepTraversalError(plan)
 }
 
 interface SliceCandidate {

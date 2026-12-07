@@ -13,6 +13,7 @@ import type { CompileVariantResult } from '../../protocol/request-compiler.ts'
 import { WITNESS_REPLAY_RECOVERY_BUDGETS } from '../../run-safety-budgets.ts'
 import { projectRscFlightProps } from '../inline/rsc-flight-projection.ts'
 import { isHtmlStep } from './trace-witness-modes.ts'
+import { isSynthesizedRscReadback } from './trace-witness-rsc-anchor.ts'
 import {
   fail,
   isFailure,
@@ -24,13 +25,16 @@ import { record, send, transmit, type RoundCtx } from './trace-witness-round-io.
 
 const FLIGHT_MEDIA_RE = /^text\/x-component\s*(?:;|$)/i
 
-/** True when this plan's readback must be re-read as RSC Flight (Mode 3 flag, or a Server Action HTML page readback). */
+/**
+ * True when this plan's readback must be re-read as RSC Flight: Mode 3 flag, a Server Action HTML page readback, or a
+ * host-synthesized victim-scoped page readback (`synthesizeVictimRscReadback`, no recorded page `GET`).
+ */
 export function needsRscReadbackUpgrade(plan: TracePlan): boolean {
   if (plan.secondaryFk) return plan.secondaryFk.requiresRscUpgrade
   return Boolean(
     plan.readback &&
     plan.terminal.tpl.decoded.transport === 'next-action' &&
-    isHtmlStep(plan.readback),
+    (isHtmlStep(plan.readback) || isSynthesizedRscReadback(plan.readback)),
   )
 }
 
@@ -72,7 +76,8 @@ export async function sendRscReadback(
     status >= 200 &&
     status < 300 &&
     FLIGHT_MEDIA_RE.test((ct?.[1] ?? '').trim()) &&
-    projectRscFlightProps(headers, bodyText, sink) !== undefined
+    projectRscFlightProps(headers, bodyText, sink, { anchors: [...ctx.idMap.values()] }) !==
+      undefined
   if (ok) return record(ctx, sent, persona)
   sink('verify.witness_replay.rsc_readback_upgrade_rejected')
   const msg = `RSC: 1 readback upgrade of ${sent.req.operationKey} returned HTTP ${status} without projectable Flight props`

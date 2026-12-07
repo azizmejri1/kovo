@@ -12,7 +12,6 @@ import {
   type ResolvedModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
-import { entrypointIndexLanes } from '../src/server/engine/code-auditor-entrypoint-lanes.ts'
 import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
@@ -25,6 +24,7 @@ import {
 } from '../src/server/engine/swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
 import {
+  crudScaledLease,
   cvssPotentialTier,
   mergeImpactFirst,
   bindCodeAuditorReasoningPool,
@@ -33,9 +33,10 @@ import {
   resolveDistinctReasoningPool,
   SWARM_CRUD_UNIT_TURN_CAPPED_EVENT,
   SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT,
-  unitTurnCap,
   type ReasoningTruncation,
 } from '../src/server/engine/swarm-impact-rank.ts'
+import { resolveSwarmWorkerLease } from '../src/server/engine/swarm-hunter-pacing.ts'
+import { resolveWorkClassLease } from '../src/server/engine/swarm-turn-leases.ts'
 import { requeueFairShare, SwarmFrontierLedger } from '../src/server/engine/swarm-unit-planning.ts'
 import { BlueprintUnitQueue } from '../src/server/engine/swarm-wind-down.ts'
 import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
@@ -48,6 +49,7 @@ import {
   resolveSwarmCrudUnitTurnCap,
   SWARM_CRUD_UNIT_TURN_BUDGET,
   SWARM_HIGH_IMPACT_MIN_SHARE,
+  SWARM_WORK_CLASS_LEASES,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { planAuditorShards } from '../src/server/engine/swarm-coordinator-helpers.ts'
 
@@ -210,45 +212,52 @@ describe('CRUD sweep turn cap', () => {
       assert.equal(resolveSwarmCrudUnitTurnCap({ runMaxTurns }).cap, 12, String(runMaxTurns))
   })
 
-  it('unitTurnCap caps CRUD tracks at the resolved cap and leaves high-impact / bp units alone', () => {
+  it('crudScaledLease lifts a CRUD lease to the workload-scaled cap and leaves high-impact / bp leases alone', () => {
     const crud = resolveSwarmCrudUnitTurnCap({ runMaxTurns: STANDARD_RUN_TURNS })
-    for (const track of ['autorize', 'policy-lead', 'proto', 'rest'] as const)
-      assert.equal(unitTurnCap(unit('m', track), 480, crud), 12, track)
-    assert.equal(unitTurnCap(unit('hyp/x/y', 'high_impact_sink'), 480, crud), 480)
-    assert.equal(unitTurnCap(unit('hyp/x/y', 'blueprint'), 480, crud), 480)
-    assert.equal(
-      unitTurnCap(unit('bp/1/sqli'), 480, crud),
-      480,
-      'untracked bp/* units are not CRUD sweeps',
-    )
-    assert.equal(unitTurnCap(unit('m', 'rest'), 5, crud), 5, 'never raises a lower worker cap')
+    const lease = (u: SwarmWorkUnit) => resolveWorkClassLease({ ...u, role: 'hunter' })
+    for (const track of ['autorize', 'policy-lead', 'proto', 'rest'] as const) {
+      const u = unit('m', track)
+      assert.deepEqual(
+        crudScaledLease(lease(u), u, crud),
+        lease(u),
+        `${track}: base lease >= cap 12`,
+      )
+    }
     const large = resolveSwarmCrudUnitTurnCap({
       runMaxTurns: STANDARD_RUN_TURNS,
       discoveredOps: 1440,
     })
-    assert.equal(
-      unitTurnCap(unit('m', 'rest'), 480, large),
-      24,
-      'larger surface => larger CRUD cap',
-    )
+    const rest = unit('m', 'rest')
+    const scaled = crudScaledLease(lease(rest), rest, large)
+    assert.equal(scaled.baseTurns, 24, 'larger surface => larger CRUD lease base')
+    assert.equal(scaled.maxTurns, 24 + SWARM_WORK_CLASS_LEASES.progressRenewalTurns)
+    for (const u of [
+      unit('hyp/x/y', 'high_impact_sink'),
+      unit('hyp/x/y', 'blueprint'),
+      unit('bp/1/sqli'),
+    ])
+      assert.deepEqual(crudScaledLease(lease(u), u, large), lease(u), u.module)
   })
 
-  it('the frontier ledger resolves the cap once from the run workload and reports it on every capped launch', () => {
+  it('the frontier ledger resolves the cap once from the run workload and reports the lease on every CRUD launch', () => {
     const board = new SwarmBlackboard()
     const ledger = new SwarmFrontierLedger(board, 400, 2160)
     assert.deepEqual(ledger.crudTurnCap, { cap: 16, scaled: 36, clampedBy: 'run_fraction' })
     const sweep = unit('orders', 'rest')
     ledger.admit([sweep])
-    const maxTurns = ledger.unitTurnCap(sweep, 480)
-    assert.equal(maxTurns, 16)
-    const ev = ledger.noteClaimed('hunter-1', sweep, maxTurns)
+    const lease = resolveSwarmWorkerLease({ role: 'hunter', unit: sweep, crud: ledger.crudTurnCap })
+    assert.equal(lease.workClass, 'rest')
+    assert.equal(lease.baseTurns, 16)
+    const ev = ledger.noteClaimed('hunter-1', sweep, lease)
     assert.equal(ev?.kind, SWARM_CRUD_UNIT_TURN_CAPPED_EVENT)
+    assert.equal(ev?.detail.maxTurns, 16)
+    assert.equal(ev?.detail.workClass, 'rest')
     assert.equal(ev?.detail.cap, 16)
     assert.equal(ev?.detail.scaled, 36)
     assert.equal(ev?.detail.clampedBy, 'run_fraction')
   })
 
-  it('a live coordinator stops a CRUD sweep hunter at 12 turns and reports the truncation', async () => {
+  it('a live coordinator stops a CRUD sweep hunter at its finite rest lease and reports the truncation', async () => {
     const routes = [route(A, 'POST', '/orders')]
     const knowledge = buildAppKnowledgeIndex({ routes })
     const turnsBy = new Map<string, number>()
@@ -283,11 +292,12 @@ describe('CRUD sweep turn cap', () => {
     })
     const hunter = result.workers.find(w => w.workerId.startsWith('hunter'))
     assert.ok(hunter, 'the CRUD unit launched')
-    assert.equal(hunter.turnsUsed, 12)
+    assert.equal(hunter.turnsUsed, SWARM_WORK_CLASS_LEASES.rest)
     assert.equal(hunter.stopReason, 'max_turns')
+    assert.equal(hunter.leaseYield, 'lease_exhausted')
     const capped = events.filter(([k]) => k === SWARM_CRUD_UNIT_TURN_CAPPED_EVENT)
     assert.equal(capped.length, 1)
-    assert.equal(capped[0]![1].maxTurns, 12)
+    assert.equal(capped[0]![1].maxTurns, SWARM_WORK_CLASS_LEASES.rest)
     assert.equal(capped[0]![1].clampedBy, null)
     assert.equal(capped[0]![1].module, 'orders')
     assert.ok(!events.some(([k]) => k === SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT))
@@ -301,11 +311,11 @@ describe('Pass-2 retries cover high-impact units', () => {
     const hyp = unit('hyp/query_injection/orders', 'high_impact_sink')
     const sweep = unit('home', 'rest')
     ledger.admit([hyp, sweep])
-    const admitted = ledger.noteClaimed('hunter-1', hyp, 480)
+    const admitted = ledger.noteClaimed('hunter-1', hyp, resolveWorkClassLease(hyp))
     assert.equal(admitted?.kind, SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT)
     assert.equal(admitted?.detail.share, 1)
     ledger.noteFinished('hunter-1', false)
-    ledger.noteClaimed('hunter-2', sweep, 12)
+    ledger.noteClaimed('hunter-2', sweep, resolveWorkClassLease(sweep))
     ledger.noteFinished('hunter-2', false)
     assert.equal(ledger.refresh([A], () => false).retried.length, 0, 'no new seed knowledge yet')
     board.attestTenant('tenant-b')
@@ -588,68 +598,5 @@ describe('Code Auditor reasoning pool', () => {
     assert.equal(h.gov.reasoningSpendUsd(), 3)
     h.metrics.costUsd += 4
     assert.equal(h.gov.reasoningSpendUsd(), 3, 'no window left open')
-  })
-})
-
-describe('Code Auditor entrypoint lanes (impact-first)', () => {
-  const compiled = (
-    id: string,
-    kind: string,
-    operationKey: string,
-    hops: number,
-  ): CompiledSinkHypothesis =>
-    ({
-      id,
-      family: 'query_injection',
-      kind,
-      file: `src/${id}.ts`,
-      line: 5,
-      entrypointFile: `src/${id}.ts`,
-      entrypointLine: 1,
-      entrypointKind: 'http',
-      operationKey,
-      hops,
-      unboundParams: ['q'],
-      codeSlice: '',
-      suggestedOracle: 'sqli_boolean',
-      summary: 'caller-controlled value reaches the sink',
-    }) as CompiledSinkHypothesis
-
-  const irRoute = (pathTemplate: string, line: number): RouteGuardIRRecord => ({
-    opKey: `http:POST ${pathTemplate}`,
-    protocol: 'http',
-    framework: 'express',
-    method: 'POST',
-    pathTemplate,
-    sourceFile: 'src/routes.ts',
-    line,
-    mountChain: [],
-    guardChain: ['requireSession'],
-    paramSlots: [],
-    provenance: 'proven',
-    confidence: 1,
-  })
-
-  it('renders pre-auth sinks first, then sink-bound mutating routes ahead of routine CRUD', () => {
-    const routes = [route(A, 'POST', '/notes'), route(A, 'POST', '/search')]
-    const knowledge = buildAppKnowledgeIndex({
-      routes,
-      staticSurface: {
-        routeIr: [irRoute('/notes', 3), irRoute('/archive', 6), irRoute('/search', 9)],
-        sinkHypotheses: [
-          compiled('deep', 'dynamic_sql_query', 'http:POST /search', 4),
-          compiled('unauth', 'missing_authentication', 'http:POST /export', 2),
-        ],
-        serverActions: { sourceOnly: [] },
-      },
-    })
-    const lanes = entrypointIndexLanes(knowledge)
-    const sinks = lanes.find(l => l.id === 'auditor_sink_hypotheses')!.items
-    assert.match(sinks[0]!, /missing_authentication/)
-    const mutations = lanes.find(l => l.id === 'auditor_http_mutations')!.items
-    const at = (p: string) => mutations.findIndex(r => r.includes(`POST ${p} `))
-    assert.equal(mutations.length, 3, mutations.join(' | '))
-    assert.equal(at('/search'), 0, 'the sink-bound route leads routine CRUD')
-    assert.ok(at('/notes') < at('/archive'), 'index order within the routine CRUD tier')
   })
 })

@@ -8,6 +8,7 @@
  * `/api/v1/accounts/:id/conversations` and `/api/v1/accounts/:id/contacts` become separate work units instead of one
  * tenant-prefix monolith. No vocabulary: only segment shape decides.
  */
+import { isReadOnlyHttpMethod } from '../core/scope/policy-method-override.ts'
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
 import {
   SWARM_MAX_OPS_PER_PROTOCOL_UNIT,
@@ -21,6 +22,15 @@ const GQL_OP_FAMILY: Readonly<Record<string, string>> = {
   subscription: 'subscriptions',
 }
 export const TRPC_SEGMENT = 'trpc'
+/** GraphQL read op kinds; the HTTP read verbs come from the scope policy's `isReadOnlyHttpMethod` primitive. */
+const GQL_READ_OP_KINDS: ReadonlySet<string> = new Set(['QUERY', 'SUBSCRIPTION'])
+/**
+ * Operation-verb mutating split for swarm units and Code Auditor missions: HTTP read verbs (shared core primitive) and
+ * GraphQL `QUERY` / `SUBSCRIPTION` op kinds read; every other verb (`POST`, `MUTATION`, `ACTION`, …) mutates. Distinct
+ * from the kernel's HTTP-only `isMutatingMethod` (oracle-invariants), which the engine layer may not value-import.
+ */
+export const isMutatingOperationVerb = (method: string): boolean =>
+  !isReadOnlyHttpMethod(method) && !GQL_READ_OP_KINDS.has(method.toUpperCase())
 
 export interface SwarmRouteShape {
   readonly module: string

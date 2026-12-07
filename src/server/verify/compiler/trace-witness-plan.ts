@@ -5,7 +5,6 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
-import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
@@ -63,6 +62,14 @@ import {
 import { sameTenant, selectPrivilegedPersona, tenantOf } from './trace-witness-priv-persona.ts'
 import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
+import {
+  allowsSetupFree,
+  anonKeepsMutation,
+  factorySeedFallbackApplies,
+  isSetupFreeAdminMutation,
+  rbacSetupFreeTargetIds,
+  withResolvedReplayMode,
+} from './trace-witness-plan-mode.ts'
 import {
   gatherVictimReadbackEcho,
   finalizeSeededPlan,
@@ -448,36 +455,6 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
   return { allow, tenantHeadersByTenant, cited: new Set(cited), steps, terminal, hops }
 }
 
-const allowsSetupFree = (oracle: string | undefined): boolean =>
-  oracle === undefined || oracle === 'intra_tenant_rbac_bfla'
-
-function anonKeepsMutation(input: ReplayTraceInput, terminal: TraceStep, victim: string): boolean {
-  if (terminal.tpl.decoded.transport === 'rest') return false
-  const rbac = input.oracle
-    ? input.oracle === 'intra_tenant_rbac_bfla'
-    : sameTenant(input, victim, terminal.persona)
-  return !rbac
-}
-
-function isSetupFreeAdminMutation(
-  input: ReplayTraceInput,
-  terminal: TraceStep,
-  privilegedPersona: string,
-): boolean {
-  if (input.oracle !== 'intra_tenant_rbac_bfla' || terminal.tpl.decoded.isReadOperation)
-    return false
-  if (!sameTenant(input, privilegedPersona, terminal.persona)) return false
-  const { status, responseHeaders: headers, rawResponseBody: body } = terminal.fact
-  if (status === null || status < 200 || status >= 300) return false
-  return (
-    decodeProtocolResponse(terminal.tpl.decoded, {
-      status,
-      headers,
-      ...(body !== null ? { body } : {}),
-    }).outcome === 'ok'
-  )
-}
-
 /**
  * Finalize a plan (no anchor / factory seed unless set) and attach auxiliary `x-*` credential mints for its non-hop
  * replay steps; fails closed over the round cap.
@@ -489,7 +466,8 @@ function withAuxCredMints(
   partial: Omit<TracePlan, 'auxCredMints' | 'stepCredBindings' | 'anchor' | 'factorySeed'> &
     Partial<TracePlan>,
 ): TracePlan | WitnessReplayFailure {
-  const plan = { anchor: null, factorySeed: null, ...partial }
+  // Delete / read-semantics mode is resolved at plan time (one authoritative decision; the replayer never flips it).
+  const plan = withResolvedReplayMode({ anchor: null, factorySeed: null, ...partial }, input)
   const base = plan.secondaryFk ?? plan.baselineRead
   const consumers = [
     ...plan.prelude.filter(s => !plan.hops.includes(s)),
@@ -675,7 +653,12 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     hopCreds,
   )
   const fkGate = { planned: decision.secondaryFk, terminal, hasVictimSeedSetup, attackerOwned }
-  if (failsUnplannedSecondaryFk(input, fkGate))
+  // Factory-seed fallback whenever no recorded victim setup binds the terminal (not only when no victim exists).
+  const factoryFallback = () =>
+    factorySeedFallbackApplies(input, seedBound) ? factorySeedOf() : null
+  const fkUnplannable = failsUnplannedSecondaryFk(input, fkGate)
+  const fkSeed = fkUnplannable ? factoryFallback() : null
+  if (fkUnplannable && !fkSeed)
     return fail('secondary_fk_unplannable', SECONDARY_FK_UNPLANNABLE, key)
   // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
   const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation
@@ -713,7 +696,18 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     })
   }
   if (decision.witnessMode === 'rbac_setup_free' && priv)
-    return mkPlan(priv, { readback: pickReadback(input, steps, terminal, [], priv, allow) })
+    return mkPlan(priv, {
+      readback: pickReadback(
+        input,
+        steps,
+        terminal,
+        [],
+        priv,
+        allow,
+        [],
+        rbacSetupFreeTargetIds(terminal),
+      ),
+    })
   const makeFactoryPlan = (factorySeed: FactorySeedPlan) => {
     const victimPersona = factorySeed.victimPersona
     const bound = [factorySeed.targetValue]
@@ -721,7 +715,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     const anonKeeps = anonKeepsMutation(input, terminal, victimPersona)
     return mkPlan(victimPersona, { factorySeed, readback, anonKeepsMutation: anonKeeps })
   }
-  const seed = !victim && input.entityFactory ? factorySeedOf() : null
+  const seed = fkSeed ?? (!victim ? factoryFallback() : null)
   if (seed) return makeFactoryPlan(seed)
   if (!victim) {
     const before = (f: Readonly<HostExchangeFact>) => f.seq < terminal.fact.seq
@@ -750,19 +744,16 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
         templateOf: f => templateOf(f, allow),
       },
     )
-    if (
-      isFailure(settled) &&
-      settled.failureCode === 'victim_seed_slot_missing' &&
-      input.entityFactory
-    ) {
-      const fallback = factorySeedOf()
-      if (fallback) return makeFactoryPlan(fallback)
-    }
-    return settled
+    const missed = isFailure(settled) && settled.failureCode === 'victim_seed_slot_missing'
+    const fallback =
+      isFailure(settled) && input.entityFactory && (missed || !seedBound) ? factorySeedOf() : null
+    return fallback ? makeFactoryPlan(fallback) : settled
   }
   const seeded = { steps, terminal, setup, victim, allSeeds, binds, seedBound, hops }
   const ctx = { uncitedVictimOk, overLimit, onTruncated, tenantHeadersByTenant, attackerOwned }
-  return finishSeededPlan(input, allow, mkPlan, { ...seeded, ...ctx })
+  const finished = finishSeededPlan(input, allow, mkPlan, { ...seeded, ...ctx })
+  const unboundSeed = isFailure(finished) ? factoryFallback() : null
+  return unboundSeed ? makeFactoryPlan(unboundSeed) : finished
 }
 
 type SeededPorts = 'pickReadback' | 'cascadeParents' | 'mkPlan'

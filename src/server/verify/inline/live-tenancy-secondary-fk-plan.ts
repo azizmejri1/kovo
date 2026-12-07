@@ -23,6 +23,7 @@ import {
   sameConcretePathAndQuery,
   snakeKey,
   TENANCY_MUT_CANARY_RE,
+  type BaselineOwnScopeOf,
 } from './live-tenancy-baseline-helpers.ts'
 
 const FK_FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
@@ -319,6 +320,7 @@ function childFkRefMint(
   field: string,
   value: string,
   onScanTruncated: ScanTruncatedSink | undefined,
+  ownScopeOf: BaselineOwnScopeOf,
 ): HostCanaryMintRecord | undefined {
   const anchor = [...allExchanges]
     .reverse()
@@ -330,7 +332,7 @@ function childFkRefMint(
         (ex.seq ?? 0) < (probe.seq ?? 0) &&
         ex.status >= 200 &&
         ex.status < 300 &&
-        isCleanEmptyQueryGet(ex) &&
+        isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona)) &&
         extractChildFkRefValues(ex.responseJson, field, { onScanTruncated }).includes(value),
     )
   return anchor
@@ -495,8 +497,10 @@ export function resolveSecondaryFkWritePlan(params: {
   readonly hostMintLedger: readonly HostCanaryMintRecord[]
   readonly explicitOwner?: TenancyCanaryExchange
   readonly onScanTruncated?: ScanTruncatedSink
+  /** Attested own scope per reading persona (same builder as the verifier's baseline harvest). */
+  readonly ownScopeOf: BaselineOwnScopeOf
 }): SecondaryFkWritePlan | null {
-  const { allExchanges, probe, hostMintLedger, explicitOwner } = params
+  const { allExchanges, probe, hostMintLedger, explicitOwner, ownScopeOf } = params
   const onScanTruncated = onceScanTruncatedSink(params.onScanTruncated)
   const attackerTenant = norm(probe.actorTenant),
     probeSeq = probe.seq ?? 0
@@ -529,13 +533,13 @@ export function resolveSecondaryFkWritePlan(params: {
     const field = cand.path.join('.')
     const mint =
       baseMints.find(m => m.canary === value) ??
-      childFkRefMint(allExchanges, probe, attackerTenant, field, value, onScanTruncated)
+      childFkRefMint(allExchanges, probe, attackerTenant, field, value, onScanTruncated, ownScopeOf)
     if (!mint) continue
     const isVictimGet = (ex: TenancyCanaryExchange) =>
       norm(ex.actorPersona) === norm(mint.ownerPersona) &&
       (ex.seq ?? 0) < probeSeq &&
       isOkEx(ex) &&
-      isCleanEmptyQueryGet(ex) &&
+      isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona)) &&
       (extractBaselineObjectIds(ex.responseJson).includes(mint.canary) ||
         extractChildFkRefValues(ex.responseJson, field, { onScanTruncated }).includes(mint.canary))
     const anchor =
@@ -543,7 +547,14 @@ export function resolveSecondaryFkWritePlan(params: {
       allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId && isVictimGet(ex)) ??
       [...allExchanges].reverse().find(isVictimGet)
     const attBase = anchor
-      ? findAttackerBaselineExchange(allExchanges, anchor, probe, attackerTenant, mint.canary)
+      ? findAttackerBaselineExchange(
+          allExchanges,
+          anchor,
+          probe,
+          attackerTenant,
+          mint.canary,
+          ownScopeOf,
+        )
       : undefined
     const isAttRead = (ex: TenancyCanaryExchange) =>
       ex.actorPersona !== null &&

@@ -38,6 +38,7 @@ import {
   type SourceOnlyActionDraft,
 } from './app-knowledge-static-ops.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
+import type { CamAdvisoryLead } from './code-auditor-missions.ts'
 import { rankGraphqlOperations, type RankedGraphqlOperation } from './graphql-op-priority.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
 import { enrichMatrixSweepRoutes } from './static-obligation-sweep.ts'
@@ -79,6 +80,8 @@ export interface AppKnowledgeStaticSurface {
   readonly routeIr: readonly RouteGuardIRRecord[]
   readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
   readonly serverActions: { readonly sourceOnly: readonly SourceOnlyActionDraft[] }
+  /** Advisory guard-level / cohort policy leads (Code Auditor missions only; never `hostRolePremises`). */
+  readonly advisoryPolicyLeads?: readonly CamAdvisoryLead[]
 }
 
 export interface AppKnowledgeEntry {
@@ -138,6 +141,10 @@ export interface AppKnowledgeIndex {
   /** Deterministic, run-wide byte-stable Turn-1 briefing (worker kickoff head; KV-prefix shared by every worker). */
   readonly turnOneBriefing: string
   readonly briefingStats: TurnOneBriefingStats
+  /** Scoped route + guard IR the index was built over (Code Auditor mission planning; empty without a repo). */
+  readonly routeIr?: readonly RouteGuardIRRecord[]
+  /** Advisory policy leads for Code Auditor missions, kept apart from the kernel's host role premises. */
+  readonly advisoryPolicyLeads?: readonly CamAdvisoryLead[]
 }
 
 export interface AppKnowledgeQuery {
@@ -395,6 +402,8 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
     surface,
     turnOneBriefing: briefing.text,
     briefingStats: briefing.stats,
+    routeIr: staticRoutes ?? [],
+    advisoryPolicyLeads: input.staticSurface?.advisoryPolicyLeads ?? [],
   })
 }
 

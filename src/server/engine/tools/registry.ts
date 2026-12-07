@@ -14,6 +14,7 @@ import type { Tool } from '@earendil-works/pi-ai'
 import { arr, bool, map, num, obj, opt, str, unknown, type Static } from '@earendil-works/pi-schema'
 import type { NonProbeArm } from '../option7-coordinator.ts'
 import { FORK_FROM_SCHEMA, SWAP_ENTITY_ID_SCHEMA } from '../captured-fork-source.ts'
+import { READ_CALL_CHAIN_TOOL } from '../code-auditor-callchain-pack.ts'
 import { RUN_SANDBOX_SCRIPT_PI_TOOL } from '../sandbox-repl.ts'
 import { VERIFY_FINDING_PI_TOOL } from './verify-finding.ts'
 
@@ -290,6 +291,8 @@ const TOOL_SPECS = [
   def(GREP_SOURCE_TOOL, 'read', ALL, 'core', { gate: 'source' }),
   def(REPO_BASH_TOOL, 'read', ALL, 'core', { gate: 'repo_bash' }),
   def(CODE_GRAPH_TOOL, 'read', ALL, 'eager', { gate: 'code_graph' }),
+  // Code Auditor context pack: offered on the auditor surface (`codeAuditorToolNames`), not on hunter turns.
+  def(READ_CALL_CHAIN_TOOL, 'read', ['investigator'], 'lazy', { gate: 'source' }),
   def(COMPLETE_TOOL, 'control', ALL, null),
 ] as const
 
@@ -307,6 +310,39 @@ export const investigatorToolNames = (
   gates: Readonly<Record<ToolGate, boolean>>,
 ): readonly string[] =>
   namesWhere(s => s.audiences.includes('swarm') && (s.gate === undefined || gates[s.gate]))
+
+/**
+ * Pure repo-source inspection tools (source / code-graph gated reads, no wire, no shared state): a turn's consecutive
+ * calls of these may run concurrently (`runTurnActionsOrdered`).
+ */
+export const PARALLEL_SAFE_READ_TOOLS: ReadonlySet<string> = new Set(
+  namesWhere(s => s.kind === 'read' && (s.gate === 'source' || s.gate === 'code_graph')),
+)
+
+/**
+ * Execute one turn's tool calls: each maximal run of consecutive `PARALLEL_SAFE_READ_TOOLS` calls executes
+ * concurrently, every other call strictly in order after the batch before it settles. Results come back in call
+ * order (deterministic transcript rows whatever the completion order); the first rejection propagates once its batch
+ * settles, with `settled` holding the in-order results that precede it (unwound-call accounting).
+ */
+export async function runTurnActionsOrdered<A extends { readonly tool: string }>(
+  actions: readonly A[],
+  execute: (action: A) => Promise<string>,
+  settled: string[] = [],
+): Promise<string[]> {
+  for (let i = 0; i < actions.length;) {
+    let end = i + 1
+    if (PARALLEL_SAFE_READ_TOOLS.has(actions[i]!.tool))
+      while (end < actions.length && PARALLEL_SAFE_READ_TOOLS.has(actions[end]!.tool)) end += 1
+    const batch = await Promise.allSettled(actions.slice(i, end).map(a => execute(a)))
+    for (const r of batch) {
+      if (r.status === 'rejected') throw r.reason
+      settled.push(r.value)
+    }
+    i = end
+  }
+  return settled
+}
 
 /** Byte-stable operating rules of every tool that declares one, in registry order. */
 export const toolPromptRules = (): readonly string[] =>

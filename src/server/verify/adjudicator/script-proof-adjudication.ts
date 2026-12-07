@@ -69,7 +69,8 @@ export const SCRIPT_MODE_D_PROVE_IDIOM =
   '- Mode D idiom: EVERY script must call >=1 ctx.prove.* (ctx.http alone is rejected as claims_missing); copy this 3-line shape:\n'
   + '  export default async function (ctx) {\n'
   + "    await ctx.prove.isolation({ controlPersona: '<owner>', probePersona: '<attacker>', route: '/api/<resource>/<id>', method: 'GET' })"
-  + ' // or ctx.prove.mutation / headerContract / revocation / conservation / fileBoundary / authTakeover / bindingHijack\n'
+  + ' // or ctx.prove.mutation / headerContract / revocation / conservation'
+  + ' / fileBoundary / authTakeover / bindingHijack / artifactReplay\n'
   + '  }\n'
 /** Script rejections that carry no kernel verdict yet (the receipt had no rule, or the script recorded no claims). */
 const KERNEL_ORACLE_CLASS_REASONS: ReadonlySet<string> = new Set(['claims_missing', 'receipt_unbuildable'])

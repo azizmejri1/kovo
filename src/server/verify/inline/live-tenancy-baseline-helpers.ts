@@ -145,10 +145,26 @@ export function baselineIdKeyKind(rawKey: string): 'self' | 'ref' | null {
   if (ID_KEY_RE.test(words.join('')) || last === 'identifier' || (words.length === 1 && SELF_ID_WORD_RE.test(last))) return 'self'
   return words.length > 1 && /^(?:id|uid|uuid|guid)$/.test(last) && words.every(w => /^[a-z][a-z0-9]*$/.test(w)) ? 'ref' : null
 }
+/** Non-identifier structural scalar argument (`first: 5`, `includeArchived: false`): a finite number / boolean value under
+ * a key that is not itself an entity id key (`{ id: 42 }` stays a record ref). Never an arbitrary string. */
+const isStructuralScalarArg = (key: string, v: unknown): boolean =>
+  (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) && baselineIdKeyKind(key.split('.').at(-1) ?? key) === null
+/** Argument value structurally equal to an attested caller-own tenant / actor scope value (never matched by key name). */
+const isAttestedOwnScopeArg = (v: unknown, ownScope: ReadonlySet<string> | undefined): boolean =>
+  !!ownScope && (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' && ownScope.has(String(v).trim())
+/** Attested caller-own scope values of a reading persona (one builder: `ownScopeOfRecorded` in live-tenancy-verifier). */
+export type BaselineOwnScopeOf = (persona: string | null | undefined) => ReadonlySet<string> | undefined
+/**
+ * Clean unscoped collection read the verifier harvests `victim_baseline_id` anchors from (and the witness planner's
+ * baseline pool admits, in parity): a REST GET with no query / body, or a tRPC / GraphQL / RPC read whose decoded
+ * arguments are empty, tenant-scope refs, non-identifier structural scalars (numbers / booleans), or values equal to an
+ * attested caller-own tenant / actor scope value (`ownScope`: the caller persona's attested tenant ref / tenant headers /
+ * ledger-owned containers). Unattested string arguments (`{ filter: { status: 'open' } }`, foreign ids) never qualify.
+ */
 export function isCleanEmptyQueryGet(ex: {
   readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
   readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
-}): boolean {
+}, ownScope?: ReadonlySet<string>): boolean {
   if (Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range')) return false
   const reqIn = {
     method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}),
@@ -167,7 +183,8 @@ export function isCleanEmptyQueryGet(ex: {
   }
   return Object.entries(args).every(([k, v]) => v === null || v === undefined
     || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0)
-    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k))
+    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k)
+    || isStructuralScalarArg(k, v) || isAttestedOwnScopeArg(v, ownScope))
 }
 
 // ---- Host-sealed seed canaries (v11 host canary seeding & binding, C11 scoped proof ledger) --------------------------
@@ -267,6 +284,8 @@ export function registerBaselineIdsFromExchange(
     readonly actorPersona: string | null | undefined; readonly actorTenant: string | null | undefined
     /** Run scope sealed into `mintHostTenancyCanary(…, runId)` tokens: a token minted for another run never binds here. */
     readonly runId?: string
+    /** The actor's attested own scope (same builder as the verifier harvest), resolved only for a non-empty-argument read. */
+    readonly ownScope?: () => ReadonlySet<string> | undefined
   },
 ): void {
   if (!ledger || !isBindableCreateResponse(params.status, params.responseHeaders)) return
@@ -274,11 +293,13 @@ export function registerBaselineIdsFromExchange(
   if (!persona || /^(?:anon|anonymous)$/i.test(persona) || !isNamedTenant(params.actorTenant)) return
   bindHostMintedCanariesFromExchange(ledger, params, persona, norm(params.actorTenant))
   if (params.responseJson === undefined || params.status >= 300) return
-  if (!isCleanEmptyQueryGet({
+  const read = {
     method: params.method, path: params.pathAndQuery,
     ...(params.requestHeaders ? { requestHeaders: params.requestHeaders } : {}),
     ...(params.requestBody !== undefined ? { requestBody: params.requestBody } : {}),
-  })) return
+  }
+  // Scope-free admission is a subset of scoped admission, so the attested scope is built only when it can matter.
+  if (!isCleanEmptyQueryGet(read) && !isCleanEmptyQueryGet(read, params.ownScope?.())) return
   const tenant = norm(params.actorTenant)
   const existing = new Set(ledger.map(m => `${m.purpose}|${m.canary}|${norm(m.ownerTenant)}`))
   for (const id of extractBaselineObjectIds(params.responseJson)) {
@@ -304,6 +325,7 @@ export function findAttackerBaselineExchange(
   probe: TenancyCanaryExchange,
   attackerTenant: string,
   victimId: string,
+  ownScopeOf: BaselineOwnScopeOf,
 ): TenancyCanaryExchange | undefined {
   if (typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') return undefined
   const anchorDec = decodeProtocolRequest({
@@ -323,7 +345,8 @@ export function findAttackerBaselineExchange(
     if (ex.exchangeId === probe.exchangeId || ex.exchangeId === anchor.exchangeId) continue
     if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant || norm(ex.origin) !== probeOrigin) continue
     if (typeof ex.seq !== 'number' || !(anchor.seq < ex.seq && ex.seq < probe.seq)) continue
-    if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex) || exchangeTargetsId(ex, victimId)) continue
+    if (ex.status < 200 || ex.status >= 300 || exchangeTargetsId(ex, victimId)) continue
+    if (!isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona))) continue
     const req = decodeProtocolRequest({
       origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}),
       ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}),

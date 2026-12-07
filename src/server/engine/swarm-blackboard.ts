@@ -23,6 +23,8 @@ import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
 import { orderHypothesisUnitsByFamilyDiversity } from './swarm-hypothesis-unit-order.ts'
 import { hypothesisImpactTracks } from './swarm-impact-rank.ts'
+import { BlueprintGateLedger } from './swarm-blueprint-gate.ts'
+import { coalesceMicroUnits } from './swarm-unit-coalesce.ts'
 import {
   applySignals,
   blueprintBrief,
@@ -178,6 +180,8 @@ export interface SwarmWorkUnit {
   readonly structuralPriorityTier?: number
   /** Impact-first fair-share scheduling track (`interleaveImpactFirst`); untracked units ride `rest`. */
   readonly track?: SwarmUnitTrack
+  /** Claim keys of the single-endpoint micro-units a coalesced unit also covers (`coalesceMicroUnits`). */
+  readonly coalescedClaimKeys?: readonly string[]
 }
 
 /** Prefix of the streaming Code Auditor's Exploit Blueprint units (claimed ahead of every planned unit). */
@@ -198,6 +202,9 @@ export interface SwarmExploitBlueprint {
   readonly requestShape?: string
   readonly oracleId?: string
   readonly rationale?: string
+  /** Guard file / evidence kind the auditor cites (re-opens a live-refuted root cause at Gate A). */
+  readonly guardFile?: string
+  readonly evidenceKind?: string
   readonly emittedBy: string
 }
 
@@ -446,6 +453,8 @@ export function planSwarmWorkUnits(
     track: routeTierTrack(c.rank),
   })
   for (const c of rest) (routeTracks[routeTierTrack(c.rank)] ??= []).push(tracked(c))
+  for (const [t, us] of Object.entries(routeTracks) as Array<[SwarmUnitTrack, SwarmWorkUnit[]]>)
+    routeTracks[t] = coalesceMicroUnits(us, routes, t, observations)
   return interleaveImpactFirst(
     {
       ...routeTracks,
@@ -472,6 +481,7 @@ export class SwarmBlackboard {
   private readonly visited = new Set<string>()
   private readonly truncated: Partial<Record<SwarmTruncationKind, number>> = {}
   private readonly blueprints = new Set<string>()
+  readonly blueprintGate = new BlueprintGateLedger() // C30 Gate-A root-cause saturation + refutation memory
   /** Shared deduplicated audited-file ledger of the sharded Code Auditors (file -> first auditing worker). */
   private readonly auditedFiles = new Map<string, string>()
   private readonly blueprintListeners = new Set<SwarmBlueprintListener>()

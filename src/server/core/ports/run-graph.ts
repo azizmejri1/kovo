@@ -26,6 +26,21 @@ const C22_LLM_SEAM_COUNTERS = [
   'llm.tool_result.bytes_recorded',
 ] as const
 
+/** C29 + C30 swarm scheduler, unit coalescing, Code Auditor mission and blueprint-gate seam edges. */
+const C29_C30_SWARM_SEAM_COUNTERS = [
+  'swarm.scheduler.lane_admitted',
+  'swarm.worker.lease_yielded',
+  'swarm.unit_coalesce.autorize_groups_created',
+  'swarm.code_auditor.missions_planned',
+  'swarm.code_auditor.mission_started',
+  'swarm.code_auditor.variant_minted',
+  'swarm.code_auditor.variant_truncated',
+  'swarm.code_auditor.callchain_truncated',
+  'swarm.code_auditor.blueprint_skeptic',
+  'swarm.blueprint_gate.evaluated',
+  'swarm.blueprint_gate.refuted_patterns_recorded',
+] as const
+
 /** Structured seam-edge counters (blueprint §5 E7–E9) recorded on `RunGraph.trace`. */
 const SEAM_COUNTERS = [
   'seam.compose.run',
@@ -63,6 +78,7 @@ const SEAM_COUNTERS = [
   'seam.lead.event_dropped',
   'finding.cvss_v31.calibrated',
   ...C22_LLM_SEAM_COUNTERS,
+  ...C29_C30_SWARM_SEAM_COUNTERS,
 ] as const
 export type SeamCounter = (typeof SEAM_COUNTERS)[number]
 const SEAM_COUNTER_SET: ReadonlySet<string> = new Set(SEAM_COUNTERS)

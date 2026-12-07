@@ -35,7 +35,7 @@ import {
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractChildFkRefValues } from '../inline/live-tenancy-secondary-fk-plan.ts'
-import { extractFlightAwareJsonLeaves, parseJsonOrFlight } from './trace-witness-modes.ts'
+import { parseJsonOrFlight } from './trace-witness-modes.ts'
 import {
   compileWith,
   extractFreshHopCred,
@@ -65,12 +65,7 @@ import { saltNonce } from './trace-witness-unique-slots.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
 import { normalizeEntityId, seedRequestCarriedIds } from './trace-witness-request-id-backsetup.ts'
 import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-mint-guard.ts'
-import {
-  hasFreeTextBodySlot,
-  isPatchableLeaf,
-  isOkReadbackStep,
-  nextActionReadEchoedSeeds,
-} from './trace-witness-seed-slots.ts'
+import { isPatchableLeaf } from './trace-witness-seed-slots.ts'
 import {
   canReuseControlScalarForAnon,
   selectMutationCanaryBinding,
@@ -125,57 +120,6 @@ const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
 const normTenant = (t: string | null | undefined): string => (t ?? '').trim().toLowerCase()
 export const isGrantorPrivilege = (p: string | null | undefined): boolean =>
   GRANTOR_PRIVILEGES.has(normTenant(p))
-
-/**
- * A Next.js Server Action terminal with no free-text writable body slot whose recorded Flight response leaks a recorded
- * victim seed value (absent from the attacker request) is a read-semantics Server Action (`getSurvey` / `getResponses`),
- * not a destructive write: replay in `read` mode so the untouched `tenancy_canary` kernel settles directly on the leaked
- * victim canary without demanding a before/after deletion pair.
- */
-function plansNextActionRead(plan: TracePlan): boolean {
-  if (plan.mode !== 'write' || plan.secondaryFk || plan.witnessMode === 'rbac_setup_free')
-    return false
-  if (nextActionReadEchoedSeeds(plan.terminal, plan.seedSlots).size > 0) return true
-  // A factory-seeded plan carries no recorded seed slots: a read-shaped Flight terminal echoing its own recorded target
-  // id (`getX(id)` returning the entity) is the same read-semantics Server Action.
-  const seed = plan.factorySeed
-  const { terminal: t } = plan
-  return (
-    seed !== null &&
-    t.tpl.decoded.transport === 'next-action' &&
-    isOkReadbackStep(t) &&
-    [
-      ...extractFlightAwareJsonLeaves(
-        t.fact.rawResponseBody,
-        t.fact.responseHeaders,
-      ).leaves.values(),
-    ].includes(seed.targetValue)
-  )
-}
-
-/**
- * A mutating terminal with no free-text writable request-body slot (a Next.js Server Action argument array of entity
- * refs, or no body) cannot ride a synthetic mutation canary: injecting one into an identity/FK field would corrupt the
- * operation and could never be re-read as a persisted mutation. Such a terminal is replayed as destructive
- * state-deletion (`delete`), so the untouched kernel proves the victim seed disappeared from the before/after readback
- * instead of a false field-write proof. `secondary_fk_write` and setup-free RBAC keep their own lanes.
- */
-function plansDestructiveStateDeletion(plan: TracePlan, input: ReplayTraceInput): boolean {
-  // Same-tenant RBAC writes (`victim_seed` / factory seed included) keep their write lane: only a cross-tenant
-  // `tenancy_canary` id-only write is a destructive state-deletion proof.
-  const tenant = (p: string) => normTenant(input.personas.get(p)?.tenantRef)
-  const sameTenant =
-    tenant(plan.victimPersona) !== '' &&
-    tenant(plan.victimPersona) === tenant(plan.terminal.persona)
-  return (
-    input.oracle !== 'intra_tenant_rbac_bfla' &&
-    !sameTenant &&
-    plan.mode === 'write' &&
-    !plan.secondaryFk &&
-    plan.witnessMode !== 'rbac_setup_free' &&
-    !hasFreeTextBodySlot(plan.terminal.tpl)
-  )
-}
 
 const taintLedger = new WeakMap<HostFactLog, Map<string, string>>()
 const pairKey = (victim: string, attacker: string) =>
@@ -729,13 +673,9 @@ async function runRound(
 export async function replayTraceWithHostCanaries(
   input: ReplayTraceInput,
 ): Promise<WitnessReplayResult> {
-  const planned = planTrace(input)
-  if (isFailure(planned)) return planned
-  const plan: TracePlan = plansNextActionRead(planned)
-    ? { ...planned, mode: 'read' }
-    : plansDestructiveStateDeletion(planned, input)
-      ? { ...planned, mode: 'delete' }
-      : planned
+  // `planTrace` owns the authoritative read / delete mode decision (no post-hoc `plan.mode` flip here).
+  const plan = planTrace(input)
+  if (isFailure(plan)) return plan
   const tOf = (h: string | null) => input.personas.get(h ?? '')?.tenantRef ?? ''
   const [victimT, attackerT] = [tOf(plan.victimPersona), tOf(plan.terminal.persona)]
   // Every log the session wrote (Mode D fallback transcripts carry a fresh log): a prior invite in ANY of them taints.

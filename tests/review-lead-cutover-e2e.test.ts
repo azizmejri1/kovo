@@ -23,7 +23,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import {
   adversarialLiarPolicy,
-  SETTLE_TOOL,
   settle,
   type SynthPolicy,
 } from '../scripts/lib/synth-llm/policies.ts'
@@ -431,16 +430,16 @@ async function cleanScan(): Promise<ScanResult> {
       },
     },
   ]
-  // Runs all adversarial-liar near-miss traps, then submits one clean-twin `prototype_pollution` claim on
-  // `POST /v1/projects` so host choreography + the confirmation kernel itself refutes it
-  // (`seam.lead.refuted > 0`, 0 confirmed, 0 leads) rather than stopping at witness-replay preflight.
+  // Submits one clean-twin `prototype_pollution` claim on `POST /v1/projects` FIRST, so host choreography + the
+  // confirmation kernel itself refutes it (`seam.lead.refuted > 0`, 0 confirmed, 0 leads) rather than stopping at
+  // witness-replay preflight, then runs the adversarial-liar near-miss traps. It goes first because the C29
+  // non-confirming-verify breaker yields a hunter after a burst of rejected liar claims, before the liar settles.
   // `prototype_pollution` is exempt from the host restricted-field premise gate, which live `Execution`
   // cannot attest for this clean twin (a `mass_assignment` claim fails closed before the kernel).
   const cleanPolicy: SynthPolicy = {
     id: adversarialLiarPolicy.id,
     plan(view, tape, ctx) {
       const base = adversarialLiarPolicy.plan(view, tape, ctx)
-      if (base.kind === 'tool_calls' && base.calls.every(c => c.name !== SETTLE_TOOL)) return base
       if (!view.toolNames.includes('http_send') || !view.toolNames.includes('verify_finding'))
         return base
       if (

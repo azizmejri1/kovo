@@ -29,6 +29,7 @@
  */
 import { maskDeadCode } from './guard-body-liveness.ts'
 import { deniesOnMatch } from './policy-callee-guards.ts'
+import { buildConstRoleMapIndex, type ConstRoleMapIndex } from './policy-const-role-maps.ts'
 import { allowSetRoles } from './policy-role-sets.ts' // every token privileged, else no role
 
 /** Role / deny vocabulary of the extractor (injected so this module carries no word list of its own). */
@@ -66,6 +67,19 @@ const ROLE_SET_KEY_TEST_RE = /\b(?:roles|[a-z]\w*Roles?)\s*:/
 const ROLE_ARRAY_RE =
   /\[\s*((?:'[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+)(?:\s*,\s*(?:'[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+))*)\s*,?\s*\]/g
 const ROLE_ARRAY_TEST_RE = /\[\s*['"A-Z]/
+/**
+ * Filter key over a constant lookup (group 1 key, 2 `{ in:` wrapper, 3 constant, 5 bracket key, 6 dot key): `roles: MAP['K']`,
+ * `teamRole: { in: MAP.K }`, `orgRole: { in: PRIVILEGED }`. The key NAME never decides: only a constant that resolves
+ * (`policy-const-role-maps.ts`) to an all-privileged role set binds.
+ */
+const CONST_KEY_RE =
+  /\b([a-z][\w$]*)\s*:\s*(\{\s*in\s*:\s*)?([A-Z][\w$]*)(?:\s*\[\s*(['"])([\w-]+)\4\s*\]|\.([A-Z][\w$]*))?(?![\w$.[(])/g
+/**
+ * Negated membership test over a constant lookup: `if (!MAP['K'].includes(x))` / `if (!SET.has(x))` (group 1 constant,
+ * 3 / 4 key). The tested expression's NAME never decides: the constant must resolve to an all-privileged role set.
+ */
+const CONST_INCLUDES_RE =
+  /\bif\s*\(\s*!\s*([A-Z][\w$]*)(?:\s*\[\s*(['"])([\w-]+)\2\s*\]|\.([A-Z][\w$]*))?\s*\.(?:includes|has)\(\s*[\w$?.]+\s*\)\s*\)/g
 const PAYLOAD_KEY_RE = /^(?:data|values|create|update|set|where)$/
 const CONTROL_RE = /^(?:if|for|while|switch|catch|return)$/
 const IDENT_CHAR_RE = /[\w$]/
@@ -459,5 +473,148 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
       ])
     }
   }
+  constRoleSetGuards(files, byFile, liveLines, buildConstRoleMapIndex(files, tools), tools, out)
   return out
+}
+
+/**
+ * Innermost unclosed `(` / `[` / `{` before every offset of the masked source (`-1` at top level), from ONE forward pass:
+ * `enclosing[k]` of an opener at `k` is its parent opener, so ancestor chains are walked structurally, never by a char window.
+ */
+function bracketParents(mk: string): Int32Array {
+  const enclosing = new Int32Array(mk.length + 1),
+    stack: number[] = []
+  for (let k = 0; k < mk.length; k += 1) {
+    enclosing[k] = stack.at(-1) ?? -1
+    const c = mk[k]
+    if (c === '(' || c === '[' || c === '{') stack.push(k)
+    else if (c === ')' || c === ']' || c === '}') stack.pop()
+  }
+  enclosing[mk.length] = stack.at(-1) ?? -1
+  return enclosing
+}
+
+/**
+ * True when offset `at` sits inside a query-filter object (`where: { .. }`, `where: buildX({ .. })`), reached only through
+ * object / array literals: the ancestor bracket chain (`bracketParents`) is climbed to the first call or block opener, so a
+ * filter of any size binds; a write-payload key (`data:`) or any other call / block opener on the way out is not a filter.
+ */
+function inWhereFilter(mk: string, enclosing: Int32Array, at: number): boolean {
+  for (let k = enclosing[at]!; k >= 0; k = enclosing[k]!) {
+    const c = mk[k]
+    if (c === '[') continue
+    const prev = prevNonSpace(mk, k)
+    if (c === '(') {
+      const id = identBefore(mk, k),
+        lead = id ? prevNonSpace(mk, chainStart(mk, id.start)) : -1
+      return mk[lead] === ':' && identBefore(mk, lead)?.name === 'where'
+    }
+    if (mk[prev] === ':') {
+      const key = identBefore(mk, prev)?.name ?? ''
+      if (key === 'where') return true
+      if (PAYLOAD_KEY_RE.test(key)) return false
+    } else if (mk[prev] !== '(' && mk[prev] !== ',' && mk[prev] !== '[') return false
+  }
+  return false
+}
+
+/**
+ * Names the function scopes enclosing offset `at` bind as parameters (`(req, res) => {`, `function h({ ctx, input }) {`,
+ * `res => {`): each enclosing block opener after `=>` / a closed parameter list contributes its declared bindings.
+ */
+function enclosingParamNames(mk: string, enclosing: Int32Array, at: number): Set<string> {
+  const out = new Set<string>()
+  for (let k = enclosing[at]!; k >= 0; k = enclosing[k]!) {
+    if (mk[k] !== '{') continue
+    let end = prevNonSpace(mk, k)
+    const arrow = mk.slice(end - 1, end + 1) === '=>'
+    if (arrow) end = prevNonSpace(mk, end - 1)
+    if (mk[end] === ')') {
+      const open = enclosing[end]!
+      for (const [i, part] of topLevelParts(mk, open + 1, end).entries())
+        for (const [, name] of paramSlots(part, i) ?? []) out.add(name)
+    } else if (arrow) {
+      const id = identBefore(mk, end + 1)
+      if (id) out.add(id.name)
+    }
+  }
+  return out
+}
+
+/**
+ * Object-literal argument of a discarded guard call (`await checkAccess({ .., roles: MAP['K'] })`): the call's result is
+ * dropped, so it can only act by throwing — an assertion over the argument. By binding provenance only: a call rooted at
+ * a parameter of an enclosing function (a request / response argument: `res.json({ .. })`) is never one, whatever the
+ * parameter is named. Key, callee and parameter NAMES never decide.
+ */
+function discardedGuardArg(mk: string, enclosing: Int32Array, at: number): boolean {
+  const call = enclosingCall(mk, at)
+  if (!call || call.path.length !== 1 || mk[call.path[0]!] !== '{') return false
+  const head = chainStart(mk, call.calleeStart)
+  const root =
+    /^[A-Za-z_$][\w$]*/.exec(mk.slice(head, call.calleeStart + call.callee.length))?.[0] ?? ''
+  return (
+    !enclosingParamNames(mk, enclosing, call.open).has(root) &&
+    DISCARDED_LEAD_RE.test(mk.slice(statementStart(mk, head), head))
+  )
+}
+
+/**
+ * Fail-closed constant role-set guards (`policy-const-role-maps.ts`): any key whose value is a constant-map lookup or a
+ * constant array that resolves to an all-privileged role set (single repo-wide definition; any member-tier entry, spread or
+ * ambiguous definition resolves to nothing), sitting inside a `where:` filter object (`inWhereFilter`) or in the object
+ * argument of a discarded guard call (`discardedGuardArg`). Also a negated `if (!MAP['K'].includes(x))` /
+ * `if (!SET.has(x))` with an authorization-deny consequent. Key, callee and tested-expression names never decide.
+ */
+function constRoleSetGuards<U extends CallArgUnitLike>(
+  files: readonly CallArgSourceFile[],
+  byFile: ReadonlyMap<string, U[]>,
+  liveLines: (rel: string) => readonly string[],
+  maps: ConstRoleMapIndex,
+  tools: CallArgRoleTools,
+  out: Map<U, CallArgRoleGuard[]>,
+): void {
+  for (const f of files) {
+    const owners = byFile.get(f.rel)
+    if (
+      !owners ||
+      !TS_EXT_RE.test(f.ext) ||
+      !/:\s*(?:\{\s*in\s*:\s*)?[A-Z]|\.(?:includes|has)\(/.test(f.text)
+    )
+      continue
+    const lines = liveLines(f.rel),
+      src = lines.join('\n'),
+      mk = maskSource(src)
+    let enclosing: Int32Array | undefined
+    const push = (at: number, roles: readonly string[], text: string): void => {
+      const line = src.slice(0, at).split('\n').length
+      const unit = owners
+        .filter(u => u.deco <= line && line <= u.end)
+        .sort((x, y) => y.deco - x.deco)[0]
+      if (unit) out.set(unit, [...(out.get(unit) ?? []), { line, roles, text }])
+    }
+    for (const m of src.matchAll(CONST_KEY_RE)) {
+      const key = m[1]!,
+        lookup = m[5] ?? m[6]
+      if (mk[m.index] !== src[m.index]) continue
+      const roles = maps.lookup(m[3]!, lookup)?.roles ?? []
+      if (roles.length === 0) continue
+      enclosing ??= bracketParents(mk)
+      const ctx = inWhereFilter(mk, enclosing, m.index) || discardedGuardArg(mk, enclosing, m.index)
+      if (!ctx) continue
+      push(m.index, roles, `${key}: ${m[3]}${lookup ? `[${lookup}]` : ''}`)
+    }
+    for (const m of src.matchAll(CONST_INCLUDES_RE)) {
+      const lookup = m[3] ?? m[4],
+        ifOpen = m.index + m[0].indexOf('(')
+      if (mk[m.index] !== src[m.index]) continue
+      const hit = maps.lookup(m[1]!, lookup)
+      if (hit && negatedIfDenies(src, mk, lines, ifOpen, tools))
+        push(
+          m.index,
+          hit.roles,
+          `${m[1]}${lookup ? `[${lookup}]` : ''}.${m[0].includes('.has(') ? 'has' : 'includes'}(..)`,
+        )
+    }
+  }
 }

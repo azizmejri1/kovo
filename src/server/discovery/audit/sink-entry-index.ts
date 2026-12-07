@@ -29,7 +29,8 @@ export function buildSinkEntryIndex(input: {
   readonly allowedRelRoots?: readonly string[] | undefined
   readonly routeIr: readonly RouteGuardIRRecord[]
 }): SinkEntryIndex {
-  const budgets = rsb.resolveDataAccessObligationScanBudgets({})
+  // Server-first 50k-file walk (the Code Auditor sink-index budget): the 20k DAO default truncated 23k-file monorepos.
+  const budgets = rsb.resolveCodeAuditorSinkScanBudgets({})
   const walked = cg.walkRelRoots(input, budgets, dao.buildRepoSourceIndex)
   const routeIr = input.routeIr.map(r => ({
     ...r,

@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import { resolveSuspectEntrypoint } from '../src/server/discovery/audit/semantic-audit.ts'
 import {
   buildCodeDataflowSlice,
   CODE_DATAFLOW_SLICE_MAX_BYTES,
@@ -359,15 +358,14 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
   /**
    * v7 Whitebox (M1/M2): code evidence in agent briefs.
    *
-   * Covers the five brief-evidence deliverables against synthetic monorepo sources only
+   * Covers the four brief-evidence deliverables against synthetic monorepo sources only
    * (no benchmark app, seed, route or challenge identifier is consulted):
    *
    *   1. a 4-hop route -> controller -> service -> repository sink produces a <= 600 B slice;
    *   2. a sibling route carrying `requireAdmin` yields explicit `missing_guard` evidence with the
    *      sibling file:line, both on the hypothesis and inside the slice;
    *   3. module secret-shaped literals become value-free `code_hint`s (the literal is never rendered);
-   *   4. output is deterministic and building slices never edits repository sources;
-   *   5. `resolveSuspectEntrypoint` returns the full chain (depth >= 6) plus guards and sink.
+   *   4. output is deterministic and building slices never edits repository sources.
    */
 
   const ADMIN_USERS_ROUTE = ['PATCH', '/v3/admin/users/:id'] as const
@@ -735,7 +733,7 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
     })
   })
 
-  describe('v7 whitebox: runtime purity and multi-hop binding', () => {
+  describe('v7 whitebox: runtime purity', () => {
     test('building slices never edits repository sources', (t) => {
       const repo = writeTree(t, MONOREPO)
       const relative = Object.keys(MONOREPO)
@@ -755,31 +753,7 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
         buildCodeDataflowSlice(graph, `${method} ${path}`, { files: repo.files })
       }
       deriveCodeToRuntimeHypotheses(graph)
-      resolveSuspectEntrypoint(undefined, { file: 'services/deep/src/levels.ts', line: 7 }, undefined, { programGraph: graph })
       assert.deepEqual(snapshot(), before)
-    })
-
-    test('suspect binding returns the full chain and guards (depth >= 6)', (t) => {
-      const repo = writeTree(t, MONOREPO)
-      const graph = graphFor(repo)
-      const resolved = resolveSuspectEntrypoint(
-        undefined,
-        { file: 'services/deep/src/levels.ts', line: 7 },
-        undefined,
-        { programGraph: graph },
-      )
-      assert.ok(resolved, 'expected a resolved entrypoint for the deep sink')
-      assert.equal(resolved?.routePath, '/deep/:id')
-      assert.equal(resolved?.httpMethod, 'GET')
-      assert.equal(resolved?.matchedBy, 'reverse')
-      assert.ok((resolved?.chain?.length ?? 0) >= 6, `chain=${JSON.stringify(resolved?.chain)}`)
-      assert.ok((resolved?.depth ?? 0) >= 5)
-      assert.equal(resolved?.chain?.[0].kind, 'route')
-      assert.equal(resolved?.chain?.[resolved.chain.length - 1].kind, 'sink')
-      assert.equal(resolved?.sink?.kind, 'db_query')
-      assert.ok(resolved?.guards?.includes('requireAuth'), `guards=${JSON.stringify(resolved?.guards)}`)
-      const symbols = resolved?.chain?.map(hop => hop.symbol) ?? []
-      assert.deepEqual(symbols.slice(0, 5), ['getDeep', 'getDeep', 'levelOne', 'levelTwo', 'levelThree'])
     })
   })
 })

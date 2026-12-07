@@ -59,8 +59,10 @@ export interface V9AssetConcurrency {
 
 /**
  * Crown-Jewel Asset Owner pool width: explicit `workerConcurrencyOverride` > `KOVO_PHASE_B_CONCURRENCY` /
- * `KOVO_WORKER_CONCURRENCY` > a non-default (workload-scaled or operator-chosen, >= 2) `run.workerConcurrency` >
- * C26 W0 surface-density scaling (`base + floor(effectiveOps / 40)`, single-origin cap 24, multi-origin cap 32). Every
+ * `KOVO_WORKER_CONCURRENCY` > C26 W0 surface-density scaling (`base + floor(effectiveOps / 40)`, single-origin cap 24,
+ * multi-origin cap 32). `run.workerConcurrency` is never a ceiling: internal workload scaling
+ * (`scaleRunWorkerConcurrency`, always >= the default) only floors the surface width, and only an operator NARROWING
+ * below the default (`2 <= workerConcurrency < default`, which internal scaling never produces) wins outright. Every
  * source is clamped to `maxWorkerConcurrency`; a clamp of the surface value is reported as `surface.clampedBy`.
  */
 export function resolveV9AssetConcurrency(
@@ -80,11 +82,37 @@ export function resolveV9AssetConcurrency(
   }
   const fromEnv = parseEnvPhaseBConcurrencyOverride(env)
   if (fromEnv !== undefined) return { concurrency: fromEnv, source: 'env', surface: scaled }
-  if (run.workerConcurrency >= 2 && run.workerConcurrency !== defaultWorkerConcurrency) {
-    const concurrency = Math.min(maxWorkerConcurrency, Math.floor(run.workerConcurrency))
-    return { concurrency, source: 'run', surface: scaled }
-  }
+  const fromRun = Number.isFinite(run.workerConcurrency) ? Math.floor(run.workerConcurrency) : 0
+  if (fromRun >= 2 && fromRun < defaultWorkerConcurrency)
+    return { concurrency: fromRun, source: 'run', surface: scaled }
+  const floor = Math.min(maxWorkerConcurrency, fromRun)
+  if (floor > scaled.slots) return { concurrency: floor, source: 'run', surface: scaled }
   return { concurrency: scaled.slots, source: 'surface', surface: scaled }
+}
+
+/**
+ * T=0 asset surface: the live catalogs may still be filling when the swarm launches, so the effective op count is
+ * `max(live routes + SDL operations + Server Actions, static route IR ops)` (the route IR already spans HTTP, tRPC,
+ * GraphQL and `'use server'` records, so the static excess is credited to `endpoints` instead of double counting).
+ */
+export function sessionAssetSurface(
+  session: Pick<
+    RunSession,
+    'routes' | 'sdlOperations' | 'runtimeServerActions' | 'approvedOrigins'
+  > & {
+    readonly staticSurface?: { readonly routeIr: readonly unknown[] } | null
+  },
+): V9AssetSurface {
+  const sdlOperations = session.sdlOperations.length
+  const serverActions = session.runtimeServerActions.length
+  const live = session.routes.length + sdlOperations + serverActions
+  const staticExcess = Math.max(0, (session.staticSurface?.routeIr.length ?? 0) - live)
+  return {
+    endpoints: session.routes.length + staticExcess,
+    sdlOperations,
+    serverActions,
+    origins: session.approvedOrigins.length,
+  }
 }
 
 /** Live Option 7 engine turns; a seam that does not start is a hard failure, never a silent fallback. */
@@ -111,12 +139,7 @@ export function createLlmTurnSource(
       const executed: RecordedRequestExchange[] = []
       const asset = resolveV9AssetConcurrency(
         session.run,
-        {
-          endpoints: session.routes.length,
-          sdlOperations: session.sdlOperations.length,
-          serverActions: session.runtimeServerActions.length,
-          origins: session.approvedOrigins.length,
-        },
+        sessionAssetSurface(session),
         concurrency?.explicitOverride,
         concurrency?.env,
       )
@@ -133,7 +156,7 @@ export function createLlmTurnSource(
           clampedBy: asset.surface.clampedBy,
         },
       )
-      const seam = buildV9LiveSeam(session, { executed })
+      const seam = buildV9LiveSeam(session, { executed, assetConcurrency: asset.concurrency })
       const factLog = seam.swarmRuntime?.factLog
       const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
       if (withFloor && !factLog)

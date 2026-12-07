@@ -1,7 +1,7 @@
 /**
  * Unified `RouteGuardIR` contracts (Council 9, Wave 2A).
  *
- * One record per reachable operation (HTTP route, Next server action, tRPC procedure, GraphQL root field),
+ * One record per reachable operation (HTTP route, Next server action, tRPC procedure, GraphQL root field, Socket.IO event),
  * extracted syntax-only (`ts.createSourceFile`, never `ts.createProgram` / a type checker). Each record carries
  * its fully mounted path, the mount chain that produced it, the ordered structural middleware / guard chain
  * (identifiers as written, never classified by vocabulary), declared parameter slots, and a two-tier
@@ -12,7 +12,7 @@
  *                  server-action binding), so the record is a lead, not a fact.
  */
 
-export type RouteIRProtocol = 'http' | 'server_action' | 'trpc' | 'graphql'
+export type RouteIRProtocol = 'http' | 'server_action' | 'trpc' | 'graphql' | 'socketio'
 
 export type RouteIRFramework =
   | 'next-app'
@@ -24,6 +24,7 @@ export type RouteIRFramework =
   | 'nestjs'
   | 'trpc'
   | 'graphql'
+  | 'socketio'
   // polyglot backends (`polyglot/`): Python, Go, Java, Ruby, PHP, Rust
   | 'fastapi' | 'django' | 'flask' | 'gin' | 'chi' | 'echo' | 'net-http' | 'spring' | 'jaxrs' | 'rails' | 'laravel' | 'axum' | 'actix'
 
@@ -52,9 +53,12 @@ export interface RouteGuardIRRecord {
   readonly opKey: string
   readonly protocol: RouteIRProtocol
   readonly framework: RouteIRFramework
-  /** Upper-case HTTP method, `ALL`, or `QUERY` / `MUTATION` / `SUBSCRIPTION` for tRPC / GraphQL. */
+  /** Upper-case HTTP method, `ALL`, `QUERY` / `MUTATION` / `SUBSCRIPTION` for tRPC / GraphQL, or `EVENT` for Socket.IO. */
   readonly method: string
-  /** `/api/users/:id` for HTTP + server actions, `#trpc:<dotted.path>` for tRPC, `#gql:<field>` for GraphQL. */
+  /**
+   * `/api/users/:id` for HTTP + server actions, `#trpc:<dotted.path>` for tRPC, `#gql:<field>` for GraphQL,
+   * `/socket.io/#ns:<namespace>#event:<event>` for Socket.IO.
+   */
   readonly pathTemplate: string
   /** Repo-relative POSIX path of the declaring file. */
   readonly sourceFile: string
@@ -109,6 +113,8 @@ export interface RouteIRDiagnostics {
   readonly colocatedServerActions: number
   readonly unresolvedTrpcRefs: number
   readonly parseFailures: number
+  /** Guard labels clipped at `ROUTE_IR_GUARD_LABEL_BUDGETS` in this extraction (per-call, never process-global). */
+  readonly guardLabelClips: number
 }
 
 export interface RouteIRResult {

@@ -27,10 +27,19 @@
  * props collected once); a dangling reference stays as its literal string. `"$$..."` unescapes to a literal `$...`
  * string, `"$undefined"` is dropped, and every other `$`-prefixed sentinel (`$L1` lazy, `$S...` symbol, `$D...`
  * date, ...) is left verbatim.
+ *
+ * Canary-guided retention (`opts.anchors`: host-minted canaries / target entity ids): a deep App Router page whose
+ * props count exceeds `maxCollectedProps` is scanned up to `maxAnchorScanProps`, then projected to ONLY the subtrees
+ * carrying an anchor (anchor props + ancestor chain first, then descendants), capped at `maxCollectedProps`, so the
+ * target record is never silently dropped behind unrelated layout props. Every such retention reports
+ * `verify.witness_replay.rsc_flight_projection_anchor_retained` (unanchored props were cut, never silently). Without an
+ * anchor-bearing subtree the projection still fails closed with the truncation counter.
  */
 import { RSC_FLIGHT_PROJECTION_BUDGETS } from '../../run-safety-budgets.ts'
 
-export type RscFlightProjectionCounter = 'verify.witness_replay.rsc_flight_projection_truncated'
+export type RscFlightProjectionCounter =
+  | 'verify.witness_replay.rsc_flight_projection_truncated'
+  | 'verify.witness_replay.rsc_flight_projection_anchor_retained'
 export interface RscFlightProjection {
   readonly rscProps: readonly Record<string, unknown>[]
   /**
@@ -39,9 +48,18 @@ export interface RscFlightProjection {
    */
   readonly rscChildren: ReadonlyMap<Record<string, unknown>, readonly Record<string, unknown>[]>
 }
+export interface RscFlightProjectionOptions {
+  /** Host-minted canaries / target entity ids whose carrying subtrees are always retained (canary-guided). */
+  readonly anchors?: readonly string[]
+}
+type PropsRec = Record<string, unknown>
+/** Shorter anchors (enum-like values) would match by coincidence and never guide retention. */
+const MIN_ANCHOR_CHARS = 4
 
 const TRUNCATED_COUNTER: RscFlightProjectionCounter =
   'verify.witness_replay.rsc_flight_projection_truncated'
+const ANCHOR_RETAINED_COUNTER: RscFlightProjectionCounter =
+  'verify.witness_replay.rsc_flight_projection_anchor_retained'
 const FLIGHT_MEDIA_TYPE = 'text/x-component'
 /** Row id is 1-8 hex digits; an empty id is a React id-less hint / timing row (`:HL[...]`, `:N<ms>`). */
 const ROW_HEAD_RE = /^([0-9a-fA-F]{0,8}):/
@@ -165,9 +183,11 @@ class PropsCollector {
   private readonly inProgress = new Set<string>()
   private visits = 0
   private readonly rows: Map<string, Json>
+  private readonly limit: number
 
-  constructor(rows: Map<string, Json>) {
+  constructor(rows: Map<string, Json>, limit: number) {
     this.rows = rows
+    this.limit = limit
   }
 
   resolveRow(id: string, elemDepth: number, nest: number): unknown {
@@ -253,12 +273,63 @@ class PropsCollector {
     }
     this.link([copied])
     if (this.rscProps.includes(copied)) return OMIT
-    if (this.rscProps.length >= RSC_FLIGHT_PROJECTION_BUDGETS.maxCollectedProps)
-      throw new ProjectionTruncated()
+    if (this.rscProps.length >= this.limit) throw new ProjectionTruncated()
     this.rscProps.push(copied)
     if (kids.length > 0) this.rscChildren.set(copied, kids)
     return OMIT
   }
+}
+
+/** Bounded walk: true when any string / number leaf of `v` contains an anchor token. */
+function carriesAnchor(v: unknown, tokens: readonly string[], budget: { n: number }): boolean {
+  if (--budget.n < 0) throw new ProjectionTruncated()
+  if (typeof v === 'string' || typeof v === 'number') {
+    const text = String(v)
+    return tokens.some(t => text.includes(t))
+  }
+  if (Array.isArray(v)) return v.some(item => carriesAnchor(item, tokens, budget))
+  if (typeof v === 'object' && v !== null)
+    return Object.values(v).some(item => carriesAnchor(item, tokens, budget))
+  return false
+}
+
+/**
+ * Keeps only anchor-bearing subtrees of an over-cap projection: every anchor props object with its ancestor chain
+ * first (so the target record always survives), then their descendants breadth-first, all capped at
+ * `maxCollectedProps`. `undefined` when no props object carries an anchor.
+ */
+function retainAnchoredSubtrees(
+  p: RscFlightProjection,
+  anchors: readonly string[],
+): RscFlightProjection | undefined {
+  const tokens = [...new Set(anchors.map(a => a.trim()).filter(a => a.length >= MIN_ANCHOR_CHARS))]
+  if (tokens.length === 0) return undefined
+  const { maxCollectedProps, maxAnchorScanValues } = RSC_FLIGHT_PROJECTION_BUDGETS
+  const budget = { n: maxAnchorScanValues }
+  const parent = new Map<PropsRec, PropsRec>()
+  for (const [par, kids] of p.rscChildren)
+    for (const k of kids) if (!parent.has(k)) parent.set(k, par)
+  const anchored = p.rscProps.filter(r => carriesAnchor(r, tokens, budget))
+  const keep = new Set<PropsRec>()
+  for (const r of anchored) {
+    for (let a: PropsRec | undefined = r; a && !keep.has(a); a = parent.get(a)) {
+      if (keep.size >= maxCollectedProps) break
+      keep.add(a)
+    }
+  }
+  const queue = anchored.flatMap(r => p.rscChildren.get(r) ?? [])
+  for (let k = queue.shift(); k && keep.size < maxCollectedProps; k = queue.shift()) {
+    if (keep.has(k)) continue
+    keep.add(k)
+    queue.push(...(p.rscChildren.get(k) ?? []))
+  }
+  if (keep.size === 0) return undefined
+  const rscChildren = new Map<PropsRec, PropsRec[]>()
+  for (const [par, kids] of p.rscChildren) {
+    const kept = keep.has(par) ? kids.filter(k => keep.has(k)) : []
+    if (kept.length > 0) rscChildren.set(par, kept)
+  }
+  return { rscProps: p.rscProps.filter(r => keep.has(r)), rscChildren }
 }
 
 /**
@@ -270,6 +341,7 @@ export function projectRscFlightProps(
   headers: Readonly<Record<string, string>> | null | undefined,
   body: string | null | undefined,
   onTruncated?: (counter: RscFlightProjectionCounter) => void,
+  opts: RscFlightProjectionOptions = {},
 ): RscFlightProjection | undefined {
   if (mediaType(headers) !== FLIGHT_MEDIA_TYPE || typeof body !== 'string' || body.length === 0)
     return undefined
@@ -279,11 +351,17 @@ export function projectRscFlightProps(
     if (body.includes(REDIRECT_DIGEST) || body.includes(HTTP_FALLBACK_DIGEST)) return undefined
     const rows = parseRows(Buffer.from(body, 'utf8'))
     if (isRootActionEnvelope(rows.get('0'))) return undefined
-    const collector = new PropsCollector(rows)
+    const { maxCollectedProps, maxAnchorScanProps } = RSC_FLIGHT_PROJECTION_BUDGETS
+    const guided = (opts.anchors ?? []).length > 0
+    const collector = new PropsCollector(rows, guided ? maxAnchorScanProps : maxCollectedProps)
     for (const id of rows.keys()) collector.resolveRow(id, 0, 0)
-    return collector.rscProps.length > 0
-      ? { rscProps: collector.rscProps, rscChildren: collector.rscChildren }
-      : undefined
+    if (collector.rscProps.length === 0) return undefined
+    const all = { rscProps: collector.rscProps, rscChildren: collector.rscChildren }
+    if (all.rscProps.length <= maxCollectedProps) return all
+    const kept = retainAnchoredSubtrees(all, opts.anchors ?? [])
+    if (!kept) throw new ProjectionTruncated()
+    onTruncated?.(ANCHOR_RETAINED_COUNTER) // unanchored props past `maxCollectedProps` were cut
+    return kept
   } catch (err) {
     if (err instanceof ProjectionTruncated) {
       onTruncated?.(TRUNCATED_COUNTER)

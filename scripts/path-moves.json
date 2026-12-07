@@ -253,13 +253,6 @@
       "kind": "move"
     },
     {
-      "from": "src/server/semantic-audit.ts",
-      "to": "src/server/discovery/audit/semantic-audit.ts",
-      "wave": "W2",
-      "shimExpiresWave": "W4-D",
-      "kind": "move"
-    },
-    {
       "from": "src/server/coverage-gaps.ts",
       "to": "src/server/discovery/audit/coverage-gaps.ts",
       "wave": "W2",
@@ -399,7 +392,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "abae9d21a6b4554cf90ebec70284256b5daff64747206df89e6df71a0e0120ce"
+      "astFingerprint": "7d4dbc84ccd6a2c460e5d7119ba81abcf0bdfd8910c64de8bbf524dfd8bb22ad"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
@@ -503,7 +496,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "e1635b4c40fc0bd073163023cbdc95c46f8e24a9cbb5d25e1cc2c4b0d002835d"
+      "astFingerprint": "ecd358a2d3c14d84da4be0245ba927c20ba150e017de4b544545520cd856e435"
     },
     {
       "from": "src/server/verify-support.ts",

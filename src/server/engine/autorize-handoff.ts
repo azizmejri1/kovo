@@ -2,23 +2,27 @@
  * C24 Pass 2: the `$0` Autorize -> swarm handoff. `RunSession` finishes the shared Autorize replay/confirm stage BEFORE
  * the swarm launches, so the engine reads a frozen `AutorizeAnomalyDossier[]` + the run's Plane-1 `CapturedWireVault`:
  *
- *   - `planAutorizeWorkUnits`: every unconfirmed dossier becomes a Tier-0 `autorize/<transport>/<operation>` work unit
- *     (one per origin + operation, scheduled ahead of every generic route-module unit) whose brief carries the
+ *   - `planAutorizeWorkUnits`: unconfirmed dossiers become Tier-0 `autorize/<transport>/...` work units (scheduled ahead
+ *     of every generic route-module unit) coalesced by `(origin, transport, resourcePrefix)` into dense 4-8 operation
+ *     units (a lone operation keeps its `autorize/<transport>/<operation>` unit) whose brief carries every dossier's
  *     structured replay arms (`templateId`, owner / probe / anon / attacker-baseline exchange ids, `missingForKernel`);
  *   - `autorizeLiveWireAnomalies` / `autorizeAnomalyTags`: the same dossiers as the Persona World State
  *     `autorize_anomalies` lane and as `ctx.captured({ anomalyOnly: true })` tags;
  *   - `capturedTrpcProtocolFrames`: captured tRPC frames for the Turn-1 `trpcSuperjson` detection.
  * Pure structural logic over host-recorded state (never a model claim, zero app vocabulary).
  */
+import { SWARM_AUTORIZE_COALESCE } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import type { CapturedAnomalyTag } from '../verify/rpc/explore-rpc-captured.ts'
 import type { ExploreProtocolFrame } from '../verify/rpc/explore-rpc-protocol.ts'
 import type { LiveWireAnomaly } from './app-knowledge-briefing.ts'
 import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
 import { swarmClaimKey, type SwarmWorkUnit } from './swarm-blackboard.ts'
+import { SWARM_LANE_UNIT_PREFIXES } from './swarm-lane-scheduler.ts'
+import { renderWorkClassLeaseLine, resolveWorkClassLease } from './swarm-turn-leases.ts'
 
-/** Prefix of the Tier-0 Autorize anomaly units (one per origin x captured operation). */
-export const SWARM_AUTORIZE_UNIT_PREFIX = 'autorize/'
+/** Prefix of the Tier-0 Autorize anomaly units (owned by the swarm lane registry). */
+export const SWARM_AUTORIZE_UNIT_PREFIX = SWARM_LANE_UNIT_PREFIXES.autorize
 /** Seam counter: Tier-0 `autorize/*` units the swarm scheduled from the pre-swarm dossiers. */
 export const AUTORIZE_HANDOFF_TIER0_UNITS = 'autorize.handoff.tier0_units_scheduled'
 
@@ -95,42 +99,160 @@ function dossierBlock(d: AutorizeAnomalyDossier): string {
   ].join('\n')
 }
 
+/** Seam counter: multi-operation Autorize units created by resource-grouped coalescing. */
+export const AUTORIZE_UNIT_COALESCE_GROUPS = 'swarm.unit_coalesce.autorize_groups_created'
+
+/** One multi-operation Autorize unit created by resource-grouped coalescing. */
+interface AutorizeCoalescedGroup {
+  readonly module: string
+  readonly operations: number
+}
+
+/** One captured operation (origin x transport x operation) with every unconfirmed dossier on it. */
+interface AutorizeOpEntry {
+  readonly origin: string
+  readonly module: string
+  readonly claimKey: string
+  readonly prefix: string
+  readonly items: AutorizeAnomalyDossier[]
+}
+
+const PARAM_SEGMENT = /^(?::|\{|\[|\*|\d+$)/
+const foldToken = (s: string): string => s.trim().split(' ').filter(Boolean).join('_')
+
+/** Leading static path segments (dotted RPC procedures fold to their router) up to `resourcePrefixDepth`. */
+export function autorizeResourcePrefix(d: Pick<AutorizeAnomalyDossier, 'pathTemplate'>): string {
+  const out: string[] = []
+  for (const seg of d.pathTemplate.split('?')[0]!.split('/').filter(Boolean)) {
+    if (PARAM_SEGMENT.test(seg) || out.length >= SWARM_AUTORIZE_COALESCE.resourcePrefixDepth) break
+    out.push(foldToken(seg.split('.')[0]!))
+  }
+  return out.filter(Boolean).join('/') || '_root'
+}
+
+/** Split `items` into `ceil(n / max)` contiguous chunks whose sizes differ by at most one. */
+function balancedChunks<T>(items: readonly T[], max: number): T[][] {
+  const k = Math.ceil(items.length / max)
+  const out: T[][] = []
+  for (let i = 0, at = 0; i < k; i++) {
+    const size = Math.floor(items.length / k) + (i < items.length % k ? 1 : 0)
+    out.push(items.slice(at, (at += size)))
+  }
+  return out
+}
+
 /**
- * Tier-0 units: one per in-scope (origin, operation) with at least one unconfirmed dossier, in dossier order. The brief
- * carries every dossier's structured arms so the hunter replays the captured template instead of re-discovering it.
+ * Pack one origin x transport's operations: each resource group with >= `minOpsPerUnit` ops is its own (balanced, <=
+ * `maxOpsPerUnit`) unit set; sparse groups pool in resource order, and a residual pool below the floor joins the
+ * smallest unit with room (else stays its own unit — a transport with < `minOpsPerUnit` ops cannot be denser).
+ */
+function packAutorizeOps(entries: readonly AutorizeOpEntry[]): AutorizeOpEntry[][] {
+  const { minOpsPerUnit: lo, maxOpsPerUnit: hi } = SWARM_AUTORIZE_COALESCE
+  const buckets = new Map<string, AutorizeOpEntry[]>()
+  for (const e of entries) buckets.set(e.prefix, [...(buckets.get(e.prefix) ?? []), e])
+  const packs: AutorizeOpEntry[][] = []
+  const sparse: AutorizeOpEntry[] = []
+  for (const key of [...buckets.keys()].sort()) {
+    const bucket = buckets.get(key)!
+    if (bucket.length < lo) sparse.push(...bucket)
+    else packs.push(...balancedChunks(bucket, hi))
+  }
+  if (sparse.length >= lo) return [...packs, ...balancedChunks(sparse, hi)]
+  if (sparse.length === 0) return packs
+  const host = packs
+    .filter(p => p.length + sparse.length <= hi)
+    .sort((a, b) => a.length - b.length)[0]
+  if (host) host.push(...sparse)
+  else packs.push(sparse)
+  return packs
+}
+
+const replayLine = (head: AutorizeAnomalyDossier): string =>
+  `Replay the captured template in run_sandbox_script with ctx.replay("${head.captureId}", { persona: "` +
+  `${head.attackerPersona}" }) (ctx.prove.* also accepts { captureId }), supply the missing kernel evidence, ` +
+  'and settle with ONE verify_finding verdict.'
+
+function singleOpUnit(e: AutorizeOpEntry): SwarmWorkUnit {
+  const head = e.items[0]!
+  return {
+    origin: e.origin,
+    module: e.module,
+    claimKey: e.claimKey,
+    brief: [
+      `Tier-0 Autorize anomaly on ${e.origin}: ${head.operationKey} [${head.transport}] — ${e.items.length} host-replayed ` +
+        'differential(s) the $0 stage could NOT kernel-confirm. Settle each one:',
+      ...e.items.map(dossierBlock),
+      replayLine(head),
+      renderWorkClassLeaseLine(resolveWorkClassLease({ module: e.module })),
+    ].join('\n'),
+  }
+}
+
+function coalescedUnit(pack: readonly AutorizeOpEntry[], used: Set<string>): SwarmWorkUnit {
+  const first = pack[0]!
+  const transport = first.items[0]!.transport
+  const prefixes = [...new Set(pack.map(e => e.prefix))]
+  const resource = prefixes.length === 1 ? prefixes[0]! : `${prefixes[0]}+${prefixes.length - 1}`
+  const stem = `${SWARM_AUTORIZE_UNIT_PREFIX}${transport}/${resource}~${pack.length}ops`
+  let module = stem
+  for (let n = 2; used.has(module); n++) module = `${stem}~${n}`
+  used.add(module)
+  const dossiers = pack.reduce((sum, e) => sum + e.items.length, 0)
+  return {
+    origin: first.origin,
+    module,
+    claimKey: swarmClaimKey(first.origin, module),
+    brief: [
+      `Tier-0 Autorize anomaly group on ${first.origin} [${transport}] resource ${prefixes.join(', ')}: ${pack.length} ` +
+        `operations, ${dossiers} host-replayed differential(s) the $0 stage could NOT kernel-confirm. Settle each one:`,
+      ...pack.flatMap(e => [
+        `## ${e.items[0]!.operationKey}`,
+        ...e.items.map(dossierBlock),
+        replayLine(e.items[0]!),
+      ]),
+      renderWorkClassLeaseLine(resolveWorkClassLease({ module })),
+    ].join('\n'),
+  }
+}
+
+/**
+ * Tier-0 units over every in-scope unconfirmed dossier, coalesced per `(origin, transport, resourcePrefix)` into dense
+ * `SWARM_AUTORIZE_COALESCE` operation units (first-seen origin x transport order). Every operation's dossiers land in
+ * exactly one brief; a lone operation keeps its legacy single-op unit. Each multi-op unit is reported through
+ * `onCoalesced` (the swarm coordinator emits it as `swarm.unit_coalesce.autorize_groups_created`).
  */
 export function planAutorizeWorkUnits(
   origins: readonly string[],
   dossiers: readonly AutorizeAnomalyDossier[],
+  opts: { readonly onCoalesced?: (group: AutorizeCoalescedGroup) => void } = {},
 ): SwarmWorkUnit[] {
   const inScope = new Set(origins.map(o => o.toLowerCase()))
-  const groups = new Map<
-    string,
-    { origin: string; module: string; items: AutorizeAnomalyDossier[] }
-  >()
+  const ops = new Map<string, AutorizeOpEntry>()
   for (const d of unconfirmedAutorizeDossiers(dossiers)) {
     const origin = d.origin.toLowerCase()
     if (!inScope.has(origin)) continue
     const module = autorizeUnitModuleOf(d)
-    const key = swarmClaimKey(origin, module)
-    const group = groups.get(key) ?? { origin, module, items: [] }
-    group.items.push(d)
-    groups.set(key, group)
-  }
-  return [...groups.entries()].map(([claimKey, g]) => {
-    const head = g.items[0]!
-    return {
-      origin: g.origin,
-      module: g.module,
+    const claimKey = swarmClaimKey(origin, module)
+    const entry = ops.get(claimKey) ?? {
+      origin,
+      module,
       claimKey,
-      brief: [
-        `Tier-0 Autorize anomaly on ${g.origin}: ${head.operationKey} [${head.transport}] — ${g.items.length} host-replayed ` +
-          'differential(s) the $0 stage could NOT kernel-confirm. Settle each one:',
-        ...g.items.map(dossierBlock),
-        `Replay the captured template in run_sandbox_script with ctx.replay("${head.captureId}", { persona: "` +
-          `${head.attackerPersona}" }) (ctx.prove.* also accepts { captureId }), supply the missing kernel evidence, ` +
-          'and settle with ONE verify_finding verdict.',
-      ].join('\n'),
+      prefix: autorizeResourcePrefix(d),
+      items: [],
     }
+    entry.items.push(d)
+    ops.set(claimKey, entry)
+  }
+  const partitions = new Map<string, AutorizeOpEntry[]>()
+  for (const e of ops.values()) {
+    const key = `${e.origin} ${e.items[0]!.transport}`
+    partitions.set(key, [...(partitions.get(key) ?? []), e])
+  }
+  const used = new Set<string>()
+  return [...partitions.values()].flatMap(packAutorizeOps).map(pack => {
+    if (pack.length === 1) return singleOpUnit(pack[0]!)
+    const unit = coalescedUnit(pack, used)
+    opts.onCoalesced?.({ module: unit.module, operations: pack.length })
+    return unit
   })
 }

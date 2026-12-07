@@ -22,10 +22,6 @@ import {
   runCodeAuditorLoop,
   type CodeAuditorTurnRequest,
 } from '../src/server/engine/code-auditor-worker.ts'
-import {
-  buildCodeAuditorSinkIndex,
-  CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
-} from '../src/server/engine/code-auditor-sinks.ts'
 import { OPTION7_PI_TOOLS, option7ActiveTools } from '../src/server/engine/live-turn-driver.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
 import { defaultSwarmContextBudget } from '../src/server/engine/swarm-worker.ts'
@@ -144,71 +140,3 @@ const filler = (prefix: string, n: number): Record<string, string> =>
   Object.fromEntries(
     Array.from({ length: n }, (_, i) => [`${prefix}/f${i}.ts`, `export const v${i} = ${i}\n`]),
   )
-
-describe('code auditor sink index walk ceilings', () => {
-  it('runs on its own run-safety ceiling: above the 20k DAO default, bytes stay the DAO OOM bound', () => {
-    const budgets = resolveCodeAuditorSinkScanBudgets({ env: {} })
-    const dao = resolveDataAccessObligationScanBudgets({ env: {} })
-    assert.ok(budgets.maxFiles > DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS.maxFiles)
-    assert.ok(budgets.maxFiles <= DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxFiles)
-    assert.equal(budgets.maxTotalBytes, dao.maxTotalBytes)
-    assert.equal(
-      resolveCodeAuditorSinkScanBudgets({ env: {}, overrides: { maxFiles: 10 ** 9 } }).maxFiles,
-      DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS.maxFiles,
-      'overrides stay clamped to the hard ceiling',
-    )
-  })
-
-  it('a monorepo whose generated / story trees exceed maxFiles still indexes the source behind them', () => {
-    const budgets = { ...resolveCodeAuditorSinkScanBudgets({ env: {} }), maxFiles: 8 }
-    withRepo(
-      {
-        // Walked before `src/zz-db.ts` (lexicographic within a tier): 40 codegen + story files, 30 vendored files.
-        ...filler('packages/app-front/src/generated', 20),
-        ...filler('packages/app-front/src/__generated__', 10),
-        ...filler('packages/app-front/src/__stories__', 10),
-        ...filler('packages/app-front/node_modules/dep', 30),
-        'packages/app-front/src/zz-db.ts': SQL_SINK,
-      },
-      dir => {
-        const index = buildCodeAuditorSinkIndex(dir, budgets)
-        assert.deepEqual(
-          index.sinks.map(s => `${s.file}:${s.sinkClass}`),
-          ['packages/app-front/src/zz-db.ts:sql_interpolation'],
-        )
-        assert.equal(index.truncated, false)
-        assert.equal(index.truncation?.reason, null)
-        assert.equal(index.filesScanned, 1)
-      },
-    )
-    for (const d of ['generated', '__generated__', '__stories__'])
-      assert.ok(CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS.has(d))
-  })
-
-  it('a real file-ceiling hit is reported with its structured reason and ceilings (never silent)', () => {
-    const budgets = { ...resolveCodeAuditorSinkScanBudgets({ env: {} }), maxFiles: 5 }
-    withRepo({ ...filler('src/handlers', 12) }, dir => {
-      const index = buildCodeAuditorSinkIndex(dir, budgets)
-      assert.equal(index.truncated, true)
-      assert.equal(index.filesScanned, 5)
-      assert.deepEqual(
-        {
-          reason: index.truncation?.reason,
-          walk: index.truncation?.walk,
-          maxFiles: index.truncation?.maxFiles,
-        },
-        { reason: 'max_files', walk: 'source', maxFiles: 5 },
-      )
-      assert.ok((index.truncation?.bytesRead ?? 0) > 0)
-    })
-  })
-
-  it('a byte-ceiling hit reports max_total_bytes', () => {
-    const budgets = { ...resolveCodeAuditorSinkScanBudgets({ env: {} }), maxTotalBytes: 40 }
-    withRepo({ ...filler('src/handlers', 12) }, dir => {
-      const index = buildCodeAuditorSinkIndex(dir, budgets)
-      assert.equal(index.truncation?.reason, 'max_total_bytes')
-      assert.equal(index.truncation?.walk, 'source')
-    })
-  })
-})

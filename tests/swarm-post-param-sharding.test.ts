@@ -18,12 +18,10 @@ import {
   type SwarmWorkerAction,
   type SwarmWorkerHost,
 } from '../src/server/engine/swarm-worker.ts'
-import {
-  computeV9MaxGlobalTurns,
-  createV9TurnDriver,
-} from '../src/server/engine/live-turn-driver.ts'
+import { createV9TurnDriver } from '../src/server/engine/live-turn-driver.ts'
 import {
   resolveSwarmTurnWindow,
+  resolveV9GlobalTurnBudget,
   SWARM_MAX_OPS_PER_PROTOCOL_UNIT,
   V9_GLOBAL_TURN_BUDGET_DEFAULTS,
 } from '../src/server/run-safety-budgets.ts'
@@ -48,8 +46,12 @@ function route(method: string, pathTemplate: string, origin = A): GridRoute {
   }
 }
 
+/** Every module a planned unit covers (coalesced single-endpoint micro-units included, planned order). */
 const modulesOf = (routes: readonly GridRoute[]): string[] =>
-  planSwarmWorkUnits([A], routes).map(u => u.module)
+  planSwarmWorkUnits([A], routes).flatMap(u => [
+    u.module,
+    ...(u.coalescedClaimKeys ?? []).map(k => k.slice(`${A}::`.length)),
+  ])
 
 describe('post-param resource sharding', () => {
   it('shards XWiki-shaped REST paths past every {param} container into >= 6 units', () => {
@@ -193,12 +195,17 @@ describe('swarm-start turn window', () => {
   it('pre-swarm elapsed wall clock does not crush maxGlobalTurns', () => {
     const now = 1_000_000
     const almostSpent = { deadlineMs: now + 5_000, nowMs: now }
-    const legacy = computeV9MaxGlobalTurns(almostSpent.deadlineMs - almostSpent.nowMs, 1)
+    const legacy = resolveV9GlobalTurnBudget({
+      maxDurationMs: almostSpent.deadlineMs - almostSpent.nowMs,
+      budgetUsd: 1,
+    }).maxTurns
     const window = resolveSwarmTurnWindow(almostSpent)
     assert.equal(window.source, 'default_window')
     assert.equal(window.windowMs, V9_GLOBAL_TURN_BUDGET_DEFAULTS.defaultDurationMs)
     assert.equal(window.preSwarmShrinkAbsorbed, true)
-    assert.ok(computeV9MaxGlobalTurns(window.windowMs, 1) > legacy)
+    assert.ok(
+      resolveV9GlobalTurnBudget({ maxDurationMs: window.windowMs, budgetUsd: 1 }).maxTurns > legacy,
+    )
     const configured = resolveSwarmTurnWindow({ ...almostSpent, maxDurationMs: 3_600_000 })
     assert.deepEqual([configured.source, configured.windowMs], ['run_duration', 3_600_000])
     const roomy = resolveSwarmTurnWindow({ deadlineMs: now + 7_200_000, nowMs: now })
@@ -226,7 +233,10 @@ describe('swarm-start turn window', () => {
     })
     const ev = events.find(e => e.kind === 'v9.turn_budget.swarm_window')
     assert.ok(ev, 'swarm window event emitted')
-    assert.ok(Number(ev.detail.maxTurns) > computeV9MaxGlobalTurns(5_000, 1))
+    assert.ok(
+      Number(ev.detail.maxTurns) >
+        resolveV9GlobalTurnBudget({ maxDurationMs: 5_000, budgetUsd: 1 }).maxTurns,
+    )
     assert.ok(Number(ev.detail.remainingMs) <= 5_000)
   })
 })

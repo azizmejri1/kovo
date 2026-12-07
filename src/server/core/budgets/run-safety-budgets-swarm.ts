@@ -32,32 +32,6 @@ export const SWARM_MAX_OPS_PER_PROTOCOL_UNIT = 16
 export const SWARM_MAX_RESOURCE_SHARD_DEPTH = 2
 
 /**
- * Streaming Code Auditor emission-steering display caps: unread host seeds cited in one dry-streak checkpoint nudge
- * (`swarm.code_auditor.emission_nudge`) and unread sink-hypothesis targets cited in the one-shot premature `complete()`
- * refusal. Display-only — never silent: both report the full unread count (`totalUnreadSeeds` /
- * `unauditedHypotheses`) plus a `truncated` flag / overflow count, and the full seed set stays in `repo_search`.
- */
-export const AUDITOR_NUDGE_SEED_LIMIT = 3
-export const AUDITOR_REFUSAL_TARGET_LIMIT = 5
-
-/**
- * Streaming Code Auditor per-family coverage steering: at most `AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX` untouched
- * live-bound sink families are named in one live-turn coverage reminder, which activates only once the auditor has
- * streamed `AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS` blueprints. Display-only — never silent: overflow renders `…+N more`
- * and is reported on `swarm.code_auditor.family_coverage_nudge` (`untouchedFamilies`, `overflow`, `truncated`).
- */
-export const AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX = 3
-export const AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS = 2
-
-/**
- * Streaming Code Auditor residual guarded-sink steering: at most this many unread, un-emitted crawled-space concrete
- * `k=v` dispatch-guarded sink hypotheses are named per already-touched family (one unguarded blueprint never satisfies
- * a family's guarded branches). Display-only — never silent: the hidden remainder adds to the reminder's `overflow`
- * (`…+N more via repo_search`) and sets `truncated` on `swarm.code_auditor.family_coverage_nudge`.
- */
-export const AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY = 2
-
-/**
  * Exploit Blueprint unit brief: char ceiling of the rendered `Request shape:` line (dispatch guards + alternate routes).
  * Never silent: a longer shape renders an explicit `…[truncated]` suffix.
  */
@@ -237,3 +211,173 @@ export function resolvePreSwarmWallclockCeiling(windowMs: number): PreSwarmWallc
   const window = Math.max(0, Math.floor(windowMs))
   return { ceilingMs: Math.floor(window * PRE_SWARM_MAX_WALLCLOCK_FRACTION), windowMs: window }
 }
+
+/**
+ * C29 W0A 4-lane fair-share hunter scheduler (`engine/swarm-lane-scheduler.ts`): weighted deficit round-robin shares of
+ * the `hyp/*` (every structural priority tier, ordered SPT desc), `bp/*`, `autorize/*` and sweep (everything else)
+ * lanes. An empty lane's share is redistributed to the non-empty lanes (work stealing). Shares sum to 1.
+ */
+export const SWARM_LANE_SHARES = Object.freeze({
+  hyp: 0.4,
+  bp: 0.3,
+  autorize: 0.18,
+  sweep: 0.12,
+} as const)
+
+/**
+ * C29 W0A finite work-class turn leases (`engine/swarm-turn-leases.ts`, replacing the CRUD-only unit turn cap and the
+ * open-ended hunter lease). Every unit gets its work class's base lease plus at most ONE `progressRenewalTurns` renewal
+ * (on the first kernel confirmation); `maxConsecutiveNonConfirmingVerify` non-confirming
+ * `verify_finding` verdicts in a row trip the unit-wide circuit breaker. Never silent: every yield is counted on
+ * `swarm.worker.lease_yielded`.
+ */
+export const SWARM_WORK_CLASS_LEASES = Object.freeze({
+  hypHighSpt: 30,
+  hyp: 24,
+  bp: 20,
+  scout: 18,
+  autorize: 16,
+  proto: 18,
+  rest: 14,
+  siblingSweep: 12,
+  progressRenewalTurns: 10,
+  maxConsecutiveNonConfirmingVerify: 6,
+} as const)
+
+/** Run-window fraction past which active hunters receive the wind-down preemption signal (finish, never start). */
+export const SWARM_HUNTER_WIND_DOWN_RUN_FRACTION = 0.8
+
+/**
+ * C29 W0A burn-rate pacer (`resolveBurnRatePoolWidth`): while observed spend lags the paced target burn (`targetUsd`,
+ * capped by the run budget, spread linearly over the run window) by more than `lagRatio` and the provider 429 rate is
+ * `0`, the active pool widens by `stepSlots` up to `maxWidth`, never past the `LlmConcurrencyGovernor` limit.
+ */
+export const SWARM_BURN_RATE_PACER = Object.freeze({
+  targetUsd: 8,
+  maxWidth: 32,
+  stepSlots: 4,
+  lagRatio: 0.85,
+} as const)
+
+/**
+ * C30 Code Auditor mission pool (THE registry the CAM scheduler `code-auditor-scheduler.ts` and Gate A
+ * `swarm-blueprint-gate.ts` read): `governorShare` of the LLM governor limit, clamped to `maxSlots` (`minSlots` when no
+ * governor is wired). Each mission runs at most `missionMaxTurns` turns and passes the Coverage Gate once it checked
+ * `missionMinReadFraction` of its targets; one root cause holds at most `maxBlueprintsPerRootCause` unconfirmed
+ * blueprints. A Tier-D variant seed packs its call sites into at most `maxVariantMissionsPerSeed` missions (sites past
+ * that ceiling are reported as `overflowCallSites` on `swarm.code_auditor.variant_truncated`). Mission leasing pauses
+ * once the hunter blueprint queue reaches `max(blueprintQueueHighFloor, blueprintQueueHighPerSlot * poolCap)` and
+ * resumes at `max(blueprintQueueLowFloor, poolCap)` (hysteresis; each flip emits `mission_paused` / `mission_resumed`).
+ * Mission turns share the run's global `maxTotalTurns`: the pool may spend at most `runTurnFraction` of it (matching the
+ * 40% USD share, so >= 60% stays reserved for live hunters), floored at one full mission (`missionMaxTurns`) and never
+ * above `maxTotalTurns` (`resolveCodeAuditorTurnCeiling`; the scheduler stops with `turn_budget`). A mission kickoff
+ * (targets + contracts + paired Server Actions) renders within `kickoffBytes`; dropped lines are counted as
+ * `kickoffOmitted` / `actionsOmitted` on `swarm.code_auditor.mission_started`.
+ */
+export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
+  minSlots: 2,
+  maxSlots: 8,
+  governorShare: 0.3,
+  missionMaxTurns: 24,
+  missionMinReadFraction: 0.75,
+  maxBlueprintsPerRootCause: 3,
+  maxVariantMissionsPerSeed: 8,
+  blueprintQueueHighFloor: 16,
+  blueprintQueueHighPerSlot: 2,
+  blueprintQueueLowFloor: 8,
+  runTurnFraction: 0.4,
+  kickoffBytes: 12 * 1024, // kovo-cap: physical:CAM_MISSION_CONTEXT_WINDOW
+} as const)
+
+/** CAM mission turn ceiling for a run's global turn budget (`Infinity` when the run has no finite turn budget). Pure. */
+export function resolveCodeAuditorTurnCeiling(maxTotalTurns: number | undefined): number {
+  const total =
+    typeof maxTotalTurns === 'number' && Number.isFinite(maxTotalTurns)
+      ? Math.floor(maxTotalTurns)
+      : 0
+  if (total <= 0) return Number.POSITIVE_INFINITY
+  const b = CODE_AUDITOR_POOL_BOUNDS
+  return Math.min(total, Math.max(b.missionMaxTurns, Math.floor(total * b.runTurnFraction)))
+}
+
+/**
+ * C30 Gate-B Flash skeptic (`engine/code-auditor-skeptic.ts`): at most `sliceBudgetBytes` of jailed source around the
+ * cited chain (`sliceRadiusLines` either side of each location; cited locations the budget could not show are counted on
+ * the decision as `omittedLocations` and on `swarm.code_auditor.blueprint_skeptic`), one `maxOutputTokens` turn within
+ * `timeoutMs`, a `reasonChars` reason and an `errorChars` failure note.
+ */
+export const CODE_AUDITOR_SKEPTIC_BOUNDS = Object.freeze({
+  sliceBudgetBytes: 8 * 1024,
+  sliceRadiusLines: 12,
+  timeoutMs: 20_000,
+  maxOutputTokens: 300,
+  reasonChars: 240,
+  errorChars: 200,
+} as const)
+
+/**
+ * C30 `read_call_chain` import-closure walk: each call indexes the repo through the bounded, secret-free
+ * `policy-source-walk` (server-first order) to build the anchor file's import closure. A walk these ceilings cut is
+ * reported on the pack as `closureTruncated` (never a silently partial graph); `read_source` / `grep_source` page on.
+ */
+export const CODE_AUDITOR_CALLCHAIN_CLOSURE_WALK = Object.freeze({
+  maxFiles: 4_000,
+  maxFileBytes: 256 * 1024,
+  maxTotalBytes: 24 * 1024 * 1024,
+  maxDepth: 16,
+} as const)
+
+/**
+ * C30 `read_call_chain` pack ceilings (OOM + model-context guards; the tool-result byte fit trims further). Every cut is
+ * counted on the pack as `packTruncated` (dropped items per bound) and on `swarm.code_auditor.callchain_truncated`:
+ * `maxSliceLines` lines per returned slice (`read_source` pages the rest), `maxHopFanout` resolved callees / callers
+ * per frontier function, `maxHopNodes` hop nodes per direction, `maxArgTextChars` display chars per call argument
+ * (taint is judged on the full text), `maxClosureFiles` files parsed into the import-closure graph,
+ * `maxDefinitionsPerSymbol` definitions resolved per called name, and `maxCallSitesPerSymbol` call sites scanned per
+ * callee when walking callers.
+ */
+export const CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS = Object.freeze({
+  maxSliceLines: 160,
+  maxHopFanout: 8,
+  maxHopNodes: 32,
+  maxArgTextChars: 80,
+  maxClosureFiles: 96,
+  maxDefinitionsPerSymbol: 64,
+  maxCallSitesPerSymbol: 256,
+} as const)
+
+/**
+ * C30 on-demand `Next-Action` pairing chunk cache (`engine/next-action-on-demand.ts`): one per CAM run (owned by the
+ * run's blueprint admission, cleared at run end), so later pairings reuse chunk bodies earlier ones fetched. OOM guard:
+ * at most `maxEntries` bodies and `maxBytes` chars in total; a body the bounds refuse is counted as `cacheRefused` on
+ * `swarm.code_auditor.next_action_paired` (it is still searched, just re-fetched by a later pairing).
+ */
+export const CODE_AUDITOR_PAIR_CHUNK_CACHE = Object.freeze({
+  maxEntries: 64,
+  maxBytes: 16 * 1024 * 1024,
+} as const)
+
+/**
+ * C30 on-demand `Next-Action` pairing fetch bounds (`engine/next-action-on-demand.ts`): one page `GET` of at most
+ * `maxPageBytes`, then at most `maxChunkFetches` uncached client chunks of at most `maxChunkBytes` each, every fetch
+ * aborted after `timeoutMs`. Never silent: a body that reaches its byte bound sets `truncatedBytes` and a fetch-budget
+ * cut reports `chunk_budget_exhausted` + `unsearchedChunks`, both on `swarm.code_auditor.next_action_paired`.
+ */
+export const NEXT_ACTION_ON_DEMAND_BOUNDS = Object.freeze({
+  maxPageBytes: 512 * 1024, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_PAGE_BYTES (reports truncatedBytes)
+  maxChunkBytes: 2 * 1024 * 1024, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_CHUNK_BYTES (reports truncatedBytes)
+  maxChunkFetches: 12, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_REQUESTS
+  timeoutMs: 8_000, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_TIMEOUT
+} as const)
+
+/**
+ * C29 W0A resource-grouped Autorize unit coalescing (`planAutorizeWorkUnits`): single-op Tier-0 dossiers group by
+ * `(origin, transport, resourcePrefix)` (the first `resourcePrefixDepth` static path segments) into units of
+ * `[minOpsPerUnit, maxOpsPerUnit]` operations; sparse resource groups of one origin x transport pool together. Never
+ * lossy: every operation keeps its full dossier block in exactly one unit brief.
+ */
+export const SWARM_AUTORIZE_COALESCE = Object.freeze({
+  minOpsPerUnit: 4,
+  maxOpsPerUnit: 8,
+  resourcePrefixDepth: 2,
+} as const)

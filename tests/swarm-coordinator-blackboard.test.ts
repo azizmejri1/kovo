@@ -200,8 +200,15 @@ describe('SwarmBlackboard', () => {
     const units = planSwarmWorkUnits([A, B], routes, [
       { pathTemplate: 'POST /members/{id}/promote', tier: 0, label: 'role-guard lead' },
     ])
+    // Single-endpoint read modules of one origin coalesce into one unit; coverage keeps the planned order.
+    const pack = units.find(u => u.module === 'static/a')!
+    assert.deepEqual(pack.coalescedClaimKeys, [`${A}::reports`, `${A}::graphql/queries`])
+    assert.match(pack.brief!, /3 single-endpoint modules/)
     assert.deepEqual(
-      units.map(u => `${u.origin}|${u.module}`),
+      units.flatMap(u => [
+        `${u.origin}|${u.module}`,
+        ...(u.coalescedClaimKeys ?? []).map(k => k.replace('::', '|')),
+      ]),
       [
         `${A}|members`,
         `${B}|b-static`,
@@ -312,9 +319,11 @@ describe('AppKnowledgeIndex', () => {
     assert.ok(Object.isFrozen(index) && Object.isFrozen(index.entries))
     // Read-only views only (no work queue): the Turn-1 briefing and its surface are frozen render inputs.
     assert.deepEqual(Object.keys(index).sort(), [
+      'advisoryPolicyLeads',
       'architectureMap',
       'briefingStats',
       'entries',
+      'routeIr',
       'stats',
       'surface',
       'turnOneBriefing',
@@ -336,7 +345,10 @@ describe('AppKnowledgeIndex', () => {
 
 describe('SwarmCoordinator', () => {
   it('launches the World Scout and the hunter floor concurrently at T=0, then ramps to the ceiling', async () => {
-    const routes = Array.from({ length: 10 }, (_, i) => route(A, 'GET', `/m${i}/{id}`))
+    const routes = Array.from({ length: 10 }, (_, i) => [
+      route(A, 'GET', `/m${i}/{id}`),
+      route(A, 'PATCH', `/m${i}/{id}`),
+    ]).flat()
     const expected = 1 + 4 // scout + hunterPoolMin (the $0 stage already finished inside RunSession)
     let entered = 0
     let release!: () => void
@@ -780,7 +792,10 @@ describe('SwarmCoordinator', () => {
   })
 
   it('opens the stall circuit after 3 consecutive zero-action stalls and drops the remaining queue', async () => {
-    const routes = Array.from({ length: 50 }, (_, i) => route(A, 'GET', `/m${i}/items`))
+    const routes = Array.from({ length: 50 }, (_, i) => [
+      route(A, 'GET', `/m${i}/items`),
+      route(A, 'POST', `/m${i}/items`),
+    ]).flat()
     let driverCalls = 0
     const driver: SwarmWorkerTurnDriver = async req => {
       driverCalls += 1
@@ -821,7 +836,10 @@ describe('SwarmCoordinator', () => {
   })
 
   it('a worker that executes actions resets the zero-action stall streak', async () => {
-    const routes = Array.from({ length: 6 }, (_, i) => route(A, 'GET', `/m${i}/items`))
+    const routes = Array.from({ length: 6 }, (_, i) => [
+      route(A, 'GET', `/m${i}/items`),
+      route(A, 'POST', `/m${i}/items`),
+    ]).flat()
     let hunterSeq = 0
     const actingHunter = new Set<string>()
     const driver: SwarmWorkerTurnDriver = async req => {
@@ -903,7 +921,9 @@ describe('SwarmCoordinator', () => {
     const routes = [
       route(A, 'POST', '/orders'),
       route(A, 'GET', '/growth'),
+      route(A, 'GET', '/growth/{id}'),
       route(A, 'GET', '/reports/{id}'),
+      route(A, 'GET', '/reports'),
     ]
     const seen: string[] = []
     const driver: SwarmWorkerTurnDriver = async req => {

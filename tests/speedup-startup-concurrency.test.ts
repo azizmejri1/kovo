@@ -64,7 +64,7 @@ test('resolveRunWorkerConcurrency: 21-host / 15-repo / $25 org scan scales to 12
   const mid = resolveRunWorkerConcurrency({ approvedHosts: 9, mountedRepos: 0, budgetUsd: 25, env: {} }).concurrency
   assert.ok(mid > 6 && mid <= r.concurrency)
   const huge = resolveRunWorkerConcurrency({ approvedHosts: 500, mountedRepos: 500, budgetUsd: 1_000, env: {} })
-  assert.equal(huge.concurrency, 14)
+  assert.equal(huge.concurrency, 28) // C29 W0A maxScaled (32-slot unclamp)
   // A tiny USD budget bounds the fan-out back to the default.
   assert.equal(resolveRunWorkerConcurrency({ approvedHosts: 21, mountedRepos: 15, budgetUsd: 2, env: {} }).concurrency, 6)
 })

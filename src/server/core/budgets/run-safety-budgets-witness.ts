@@ -31,10 +31,18 @@ export const WITNESS_REPLAY_RECOVERY_BUDGETS = Object.freeze({
  * `text/x-component` RSC page Flight props projection: body bytes, framed rows, React element nesting walked, and
  * collected props objects. Exceeding any emits `verify.witness_replay.rsc_flight_projection_truncated` and the
  * projection fails closed (no `responseJson`).
+ *
+ * Canary-guided retention: a projection given host anchors (minted canaries / target entity ids) may scan up to
+ * `maxAnchorScanProps` props objects, then keeps only the anchor-bearing subtrees (anchor props, their ancestors and
+ * descendants) capped at `maxCollectedProps` and reported as `rsc_flight_projection_anchor_retained`;
+ * `maxAnchorScanValues` bounds the anchor search walk. No anchor-bearing subtree within those ceilings still fails
+ * closed with the truncation counter.
  */
 export const RSC_FLIGHT_PROJECTION_BUDGETS = Object.freeze({
   maxBodyBytes: 512 * 1024,
   maxRows: 2_048,
-  maxPropsDepth: 24,
-  maxCollectedProps: 256,
+  maxPropsDepth: 40,
+  maxCollectedProps: 1_024,
+  maxAnchorScanProps: 4_096,
+  maxAnchorScanValues: 512 * 1024,
 } as const)

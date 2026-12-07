@@ -20,6 +20,11 @@ import {
   isEntityRefSlotValue,
   type TenantEntityRef,
 } from './trace-witness-modes.ts'
+import { singularizeSegment } from './trace-witness-baseline-pool.ts'
+import {
+  rankFactoryKindHints,
+  shouldInvokeFactorySeedFallback,
+} from './trace-witness-seed-fallback.ts'
 import type { TraceStep, WitnessReplayFailure } from './trace-witness-plan.ts'
 import { recordRoundExchange } from './trace-witness-round-recorder.ts'
 import { isOkSetupWrite } from './trace-witness-seed-slots.ts'
@@ -78,23 +83,14 @@ export interface FactorySeedPlan {
   readonly intraTenant?: boolean
 }
 
+export { singularizeSegment }
+
 // kovo-cap: render:diagnostic detail shown to the investigator (mirrors the planner's failure detail ceiling)
 const DETAIL_CHARS = 240
 const norm = (s: string | null | undefined) => (s ?? '').trim().toLowerCase()
 const scalar = (l: SlotNode): string | null =>
   typeof l.value === 'string' || typeof l.value === 'number' ? String(l.value) : null
 
-// @syntactic-regex: English plural grammar (`-ies` -> `-y`, sibilant `-es`, plain `-s`; never `-ss` / Latin `-us`).
-const PLURAL_RULES: readonly (readonly [RegExp, string])[] = [
-  [/([^aeiou])ies$/i, '$1y'],
-  [/(ss|x|z|ch|sh)es$/i, '$1'],
-  [/([^su])s$/i, '$1'],
-]
-/** Syntactic singular of a collection path segment (`surveys` -> `survey`, `addresses` -> `address`). */
-export function singularizeSegment(seg: string): string {
-  for (const [re, to] of PLURAL_RULES) if (re.test(seg)) return seg.replace(re, to)
-  return seg
-}
 /**
  * Entity-kind stem of a path-parameter id target: the template param name (`{surveyId}`), else any other slot in the
  * same frame carrying the same value (`0.surveyId` -> `survey`), else the singularized preceding path segment.
@@ -203,13 +199,8 @@ function resolveSeed(
   const opName = terminal.tpl.decoded.opId.split(':').at(-1) ?? ''
   // Multiplexed endpoints (tRPC / GraphQL) are mounted on path segments that name no entity: only REST / page paths
   // contribute segment hints.
-  const segHints = transport === 'trpc' || transport === 'graphql' ? [] : segs
-  const hints = [
-    stem,
-    ...opName.split(/[.,/:]/),
-    ...segHints.filter(s => s !== targetValue).reverse(),
-  ]
-  const kindHints = [...new Set(hints.map(h => h.trim()).filter(h => isKindHint(h, transport)))]
+  const pathSegments = transport === 'trpc' || transport === 'graphql' ? [] : segs
+  const kindHints = rankFactoryKindHints({ stem, opName, pathSegments, targetValue, transport })
   return {
     victimPersona,
     kindHints,
@@ -218,13 +209,6 @@ function resolveSeed(
     intraTenant: victim.intraTenant,
   }
 }
-
-/** A usable recipe kind hint: not a numeral / content hash / the transport's own name (`0`, a 40-hex digest, `trpc`). */
-const isKindHint = (h: string, transport: string): boolean =>
-  h.length >= 2 &&
-  !/^\d+$/.test(h) &&
-  !/^[0-9a-f]{16,}$/i.test(h) &&
-  h.toLowerCase() !== transport.toLowerCase()
 
 /**
  * Outermost path entity ref (`idx === 0` among the path's entity refs) when the path nests at least two: the container
@@ -468,15 +452,23 @@ export async function seedVictimViaFactory(
       oracleId: args.input.oracle ?? 'witness_replay',
     })
   let last = 'no_recipe'
-  // Second pass only when every hint lacked a recipe: learn creates from the run's recorded facts, then retry.
+  const sourceLog = args.input.sourceLog
+  // Second pass only when every hint lacked a recipe: learn live creates from the run's recorded facts, then retry.
   for (const pass of [0, 1]) {
     if (pass === 1) {
-      const learned =
-        args.input.sourceLog && factory.learnFromExchanges
-          ? factory.learnFromExchanges(args.input.sourceLog.orderedExchanges())
-          : 0
+      const fallback = {
+        lastReason: last,
+        canLearnLive: Boolean(sourceLog && factory.learnFromExchanges),
+        learnedLive: false,
+      }
+      if (!shouldInvokeFactorySeedFallback(fallback)) break
+      const learned = factory.learnFromExchanges!(sourceLog!.orderedExchanges())
       if (learned === 0) break
-      counter('factory_recipes_learned_from_facts')
+      args.input.emitTelemetryCounter?.({
+        type: 'swarm.verify_finding.telemetry_counter',
+        counter: 'verify.entity_factory.learned_live_recipes',
+        oracleId: args.input.oracle ?? 'witness_replay',
+      })
     }
     for (const kind of seed.kindHints) {
       const out = await factory.mintAndBind(seed.victimPersona, kind, 'victim_seed', planId, {

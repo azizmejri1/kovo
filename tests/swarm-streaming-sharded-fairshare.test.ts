@@ -19,6 +19,7 @@ import {
 } from '../src/server/engine/autorize-replay.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import type { CodeAuditorTurnDriver } from '../src/server/engine/code-auditor-worker.ts'
+import { attachCodeAuditorRuntime } from '../src/server/engine/code-auditor-cam.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
   DEFAULT_SWARM_CLAIM_LEASE_MS,
@@ -38,6 +39,7 @@ import {
   publishPreSwarmUnits,
   SwarmFrontierLedger,
 } from '../src/server/engine/swarm-unit-planning.ts'
+import { resolveWorkClassLease } from '../src/server/engine/swarm-turn-leases.ts'
 import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
 
 const A = 'https://a.test'
@@ -183,7 +185,7 @@ describe('domain-sharded Code Auditors', () => {
     assert.deepEqual(deduped, [ownOf(s0)])
   })
 
-  it('a large surface launches 4 shard auditors with domain directives sharing one audited-file ledger', async () => {
+  it("a large surface's shard launches join ONE CAM mission run (no duplicate audit, no shard directive)", async () => {
     const groups = ['alpha', 'beta', 'gamma', 'delta']
     const routes = Array.from({ length: 320 }, (_, i) => route('GET', `/${groups[i % 4]}/op${i}`))
     const events: { kind: string; detail: Record<string, unknown> }[] = []
@@ -195,12 +197,15 @@ describe('domain-sharded Code Auditors', () => {
         ? { actions: [{ tool: 'read_source', path: 'lib/shared-util.ts' }] }
         : { actions: [{ tool: 'complete', reason: 'done' }] }
     }
+    const knowledge = buildAppKnowledgeIndex({ routes })
+    // The engine attaches the raw reasoning driver: mission workers never inherit a shard prompt wrapper.
+    attachCodeAuditorRuntime(knowledge, { repoDir: '.', driver: auditor })
     const result = await withinMs(
       runSwarm({
         runId: 'run-sharded-auditors',
         origins: [A],
         routes,
-        knowledge: buildAppKnowledgeIndex({ routes }),
+        knowledge,
         driver: async () => ({ actions: [{ tool: 'complete', reason: 'done' }] }),
         executeTool: async (_w, action) => {
           if (action.tool === 'read_source') sourceReads += 1
@@ -215,19 +220,12 @@ describe('domain-sharded Code Auditors', () => {
       }),
       4_000,
     )
-    const started = events.filter(e => e.kind === 'swarm.code_auditor.started')
-    assert.equal(started.length, 4)
-    assert.equal(systems.length, 4)
-    for (let i = 1; i <= 4; i += 1)
-      assert.ok(
-        systems.some(s => s.includes(`Domain shard ${i}/4`)),
-        `shard ${i} directive`,
-      )
-    assert.equal(sourceReads, 1, 'the shared out-of-domain file is read once across all shards')
-    const sharded = events.find(e => e.kind === 'swarm.sharded_auditor_blueprints')
-    assert.ok(sharded)
-    assert.equal(sharded.detail.shards, 4)
-    assert.equal(sharded.detail.dedupedReads, 3)
+    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.started').length, 4)
+    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.cam_joined').length, 3)
+    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.missions_planned').length, 1)
+    assert.equal(systems.length, 1, 'one sweep mission audits the surface once')
+    assert.ok(!systems.some(s => s.includes('Domain shard')))
+    assert.equal(sourceReads, 1)
     assert.equal(
       result.codeAuditor?.turnsUsed,
       events
@@ -247,8 +245,8 @@ describe('heartbeat-renewed claim leases', () => {
     const ledger = new SwarmFrontierLedger(board)
     assert.ok(board.tryClaim({ origin: A, module: 'deep', workerId: 'hunter-1' }))
     assert.ok(board.tryClaim({ origin: A, module: 'stalled', workerId: 'hunter-2' }))
-    ledger.noteClaimed('hunter-1', deep, 24)
-    ledger.noteClaimed('hunter-2', stalled, 24)
+    ledger.noteClaimed('hunter-1', deep, resolveWorkClassLease(deep))
+    ledger.noteClaimed('hunter-2', stalled, resolveWorkClassLease(stalled))
     for (nowMs = 60_000; nowMs <= 9 * 60_000; nowMs += 60_000)
       assert.ok(ledger.heartbeat('hunter-1'))
     assert.equal(
@@ -349,7 +347,7 @@ describe('Pass-2 frontier + pre-swarm streaming', () => {
     const ledger = new SwarmFrontierLedger(board)
     const lead = unit('autorize/rest/orders', 'autorize')
     ledger.admit([lead, unit('home')])
-    ledger.noteClaimed('hunter-1', lead, 24)
+    ledger.noteClaimed('hunter-1', lead, resolveWorkClassLease(lead))
     ledger.noteFinished('hunter-1', false)
     board.ingestObservation({
       source: 'request_broker',

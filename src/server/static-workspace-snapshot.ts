@@ -4,7 +4,7 @@
  * Performs ONE bounded, permission-safe, symlink-safe filesystem walk of `reposDir`,
  * excluding dependency/build directories, binary files, and secret/credential files,
  * then builds `ProgramGraph` once and exposes an immutable snapshot shared across
- * `phase0-recon`, `program-graph`, `invariant-synthesizer`, and `semantic-audit`.
+ * `phase0-recon`, `program-graph`, and `invariant-synthesizer`.
  */
 import {
   closeSync,

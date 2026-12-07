@@ -15,9 +15,18 @@ import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
 import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import {
   APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
+  resolveSwarmTurnWindow,
   resolveV9GlobalTurnBudget,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
 } from '../run-safety-budgets.ts'
+import type { SwarmTurnWindowInput } from '../core/budgets/run-safety-budgets-workload.ts'
+
+/** The swarm's global turn ceiling: ONE derivation for the v9 turn driver and the coordinator's CAM pool share. */
+export function resolveSwarmGlobalTurnCeiling(input: SwarmTurnWindowInput & { readonly budgetUsd?: number }) {
+  const window = resolveSwarmTurnWindow(input)
+  const usd = input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}
+  return { window, maxTurns: resolveV9GlobalTurnBudget({ maxDurationMs: window.windowMs, ...usd }).maxTurns }
+}
 import {
   buildAppKnowledgeIndex,
   type AppKnowledgeIndex,
@@ -65,7 +74,8 @@ import {
   codeAuditorToolNames,
   type CodeAuditorTurnDriver,
 } from './code-auditor-worker.ts'
-import { buildCodeAuditorSinkIndex, renderCodeAuditorSinkIndex } from './code-auditor-sinks.ts'
+import { attachCodeAuditorRuntime } from './code-auditor-cam.ts'
+import { createPolyglotCodeGraph, type CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import { guardPersonasFromPrincipals } from './swarm-unverified-guard.ts'
 import {
   defaultSwarmContextBudget,
@@ -216,6 +226,8 @@ class SwarmEngineSession implements Option7ToolContext {
   readonly exchangeIndex = new ArmedExchangeIndex()
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private liveRoutes: readonly GridRoute[] = []
+  /** Session route + guard IR (`read_call_chain` guard bodies / sibling table). */
+  routeGuards?: Option7ToolContext['routeGuards']
   private exchangeSeq = 0
   private capabilitySeq = 0
 
@@ -266,6 +278,7 @@ class SwarmEngineSession implements Option7ToolContext {
       // C17-E9: build read-only AppKnowledgeIndex (never pushes unverified static tickets onto a queue) over the run
       // session's static surface (route IR, sink hypotheses, every static `'use server'` export): no repo re-walk.
       const staticSurface = sessionStaticSurfaces.get(this.factLog) ?? null
+      if (staticSurface) this.routeGuards = staticSurface.routeIr
       const knowledge = buildAppKnowledgeIndex({
         routes: this.liveRoutes,
         authXRay: this.authXRayState.report,
@@ -429,10 +442,18 @@ class SwarmEngineSession implements Option7ToolContext {
         return { result }
       }
 
+      // Same window as the turn driver: the run duration (deadline - start) when known, so the CAM share never
+      // exceeds the driver's global ceiling on short windows.
+      const { deadlineMs, runStartedAtMs, budgetUsd } = this.deps
       const maxTotalTurns =
         this.deps.maxTotalTurns ??
-        resolveV9GlobalTurnBudget({
-          ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
+        resolveSwarmGlobalTurnCeiling({
+          ...(deadlineMs !== undefined && runStartedAtMs !== undefined
+            ? { maxDurationMs: deadlineMs - runStartedAtMs }
+            : {}),
+          deadlineMs: deadlineMs ?? this.now(),
+          nowMs: runStartedAtMs ?? this.now(),
+          ...(budgetUsd !== undefined ? { budgetUsd } : {}),
         }).maxTurns
       const poolMax = Math.min(
         RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency,
@@ -449,7 +470,7 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
-        codeAuditor: this.codeAuditorLaunch(turnDriverFor, knowledge.surface.sinkHypotheses),
+        codeAuditor: this.codeAuditorLaunch(turnDriverFor, knowledge, poolMax, maxTotalTurns),
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
@@ -560,48 +581,56 @@ class SwarmEngineSession implements Option7ToolContext {
 
   /**
    * White-box only: the Code Auditor launch on THE single resolved surface (`emit_blueprint` unconditional, `code_graph`
-   * when the run has a code graph), asserted complete so no auditor tool is ever dropped silently.
+   * when the run has a code graph), asserted complete so no auditor tool is ever dropped silently. The CAM run ports
+   * (raw reasoning driver, Gate-B skeptic on a tool-less reasoning turn, on-demand Next-Action page fetch, lazy code
+   * graph for Tier-D variants, USD / wall-clock budgets) attach to the run's knowledge index.
    */
   private codeAuditorLaunch(
     turnDriverFor: (role: 'reasoning', toolNames: readonly string[]) => CodeAuditorTurnDriver,
-    sinkHypotheses: AppKnowledgeIndex['surface']['sinkHypotheses'],
+    knowledge: AppKnowledgeIndex,
+    poolCap: number,
+    maxTotalTurns: number,
   ): { driver: CodeAuditorTurnDriver; toolNames: readonly string[] } | null {
     if (!this.whiteBox) return null
     const toolNames = assertCodeAuditorToolSurface(
       codeAuditorToolNames({ code_graph: this.activeToolNames.includes('code_graph') }),
     )
-    return { driver: this.withSinkIndex(turnDriverFor('reasoning', toolNames), sinkHypotheses), toolNames }
+    const driver = turnDriverFor('reasoning', toolNames)
+    const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
+    const oneShot = turnDriverFor('reasoning', [])
+    let skepticSeq = 0
+    let graph: CodeGraphPort | undefined
+    attachCodeAuditorRuntime(knowledge, {
+      repoDir,
+      driver,
+      poolCap,
+      maxTotalTurns,
+      skeptic: {
+        complete: async req => {
+          const user: ContextMessage = { role: 'user', content: req.user }
+          const res = await oneShot({ workerId: `code_auditor-skeptic-${++skepticSeq}`, turn: 1, system: req.system,
+            messages: [user], signal: req.signal })
+          if (res.terminated !== undefined) throw new Error(`skeptic turn terminated (${res.terminated})`)
+          return { text: res.text ?? '' }
+        },
+      },
+      fetchText: async (url, limits) => {
+        const target = new URL(url)
+        const principalId = this.allowedPrincipalIds()[0]
+        if (!this.allowedOrigins.includes(target.origin.toLowerCase()) || !principalId) return undefined
+        const res = await this.deps.transport({ origin: target.origin.toLowerCase(), method: 'GET',
+          path: `${target.pathname}${target.search}`, headers: {}, principalId })
+        return { status: res.status, text: (res.bodyText ?? '').slice(0, limits.maxBytes) }
+      },
+      codeGraph: () => (repoDir ? (graph ??= createPolyglotCodeGraph(repoDir)) : undefined),
+      ...(this.deps.budgetUsd !== undefined ? { runBudgetUsd: this.deps.budgetUsd } : {}),
+      ...(this.deps.spentUsd ? { spentUsd: this.deps.spentUsd } : {}),
+      ...(this.deps.deadlineMs !== undefined ? { deadlineAt: this.deps.deadlineMs } : {}),
+    })
+    return { driver, toolNames }
   }
 
   /** Run-level stop (abort / deadline / budget) behind an empty turn; `request_aborted` for a stage-scoped abort. */
-  /**
-   * White-box only: one `$0` deterministic pre-scan of the repo (dangerous sink call-sites + sibling auth-guard
-   * asymmetry, `file:line class` only) appended to the Code Auditor's byte-stable system prefix (hunters never see it).
-   * Risk-ranked compiled sink hypotheses lead the lexical walk sites so routed template sinks are never buried.
-   */
-  private withSinkIndex(
-    driver: CodeAuditorTurnDriver,
-    sinkHypotheses: AppKnowledgeIndex['surface']['sinkHypotheses'],
-  ): CodeAuditorTurnDriver {
-    const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
-    const index = buildCodeAuditorSinkIndex(repoDir)
-    const rendered = renderCodeAuditorSinkIndex(index, sinkHypotheses)
-    this.deps.onEvent?.('swarm.code_auditor.sink_index', `Code Auditor sink index (${index.sinks.length} sink(s))`, {
-      sinks: index.sinks.length,
-      guardAsymmetries: index.guardAsymmetries.length,
-      filesScanned: index.filesScanned,
-      truncated: index.truncated,
-      truncationReason: index.truncation?.reason ?? null,
-      truncatedWalk: index.truncation?.walk ?? null,
-      maxFiles: index.truncation?.maxFiles ?? null,
-      maxTotalBytes: index.truncation?.maxTotalBytes ?? null,
-      bytesRead: index.truncation?.bytesRead ?? null,
-      renderedChars: rendered.length,
-    })
-    if (rendered.length === 0) return driver
-    return req => driver({ ...req, system: `${req.system}\n${rendered}` })
-  }
-
   private runStopReason(requestSignal?: AbortSignal): Option7TurnTermination | null {
     const stop = this.deps.shouldStop?.() ?? null
     if (stop === 'budget_exhausted' || stop === 'timed_out') return stop

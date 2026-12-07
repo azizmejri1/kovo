@@ -466,6 +466,7 @@ test('Priority-3 executed pair: a poisoned before readback reaches the kernel in
     allExchanges: [listing, beforeRead, probe, afterRead],
     probe,
     hostMintLedger: ledger,
+    ownScopeOf: () => undefined,
   })
   assert.equal(plan?.beforeReadExchange?.exchangeId, beforeRead.exchangeId)
   assert.equal(plan?.afterReadExchange?.exchangeId, afterRead.exchangeId)
