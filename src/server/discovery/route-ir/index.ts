@@ -9,7 +9,8 @@
  *      (`#trpc:<path>`), and `'use server'` actions bound to the page routes that import them;
  *   4. polyglot sources (Python / Go / Java / Ruby / PHP / Rust) from the SAME walk: `polyglot/backend.ts` tokens ->
  *      per-file unit / route / mount / handler facts -> `linkPolyglot` (cross-file mount chains, controller guards);
- *   5. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
+ *   5. Socket.IO event handlers (`socketio-extractor.ts`) over the same parsed TS/JS sources + import graph;
+ *   6. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
  */
 import ts from 'typescript'
 import { MAX_SERVER_ACTION_BIND_DEPTH } from '../../run-safety-budgets.ts'
@@ -20,6 +21,7 @@ import { createPolyglotBackend, normalizePolyPath, polyglotLanguageOf } from './
 import type { PolyExtractor, PolyFileFacts, PolyHandler, PolyMount, PolyRef, PolyRoute, PolyUnit, PolyglotBackendOptions, PolyglotLanguage } from './polyglot/backend.ts'
 import { PY_GO_JAVA_EXTRACTORS } from './polyglot/py-go-java.ts'
 import { RB_PHP_RUST_EXTRACTORS } from './polyglot/rb-php-rust.ts'
+import { extractSocketIoRoutes } from './socketio-extractor.ts'
 import { extractFileFacts } from './ts-extractors.ts'
 import type { FileFacts, TrpcChain, TrpcEntry, TrpcRouterFact } from './ts-extractors.ts'
 import type {
@@ -425,10 +427,15 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
   const trpc = linkTrpc(facts, graph, sink)
   const actions = bindServerActions(facts, graph, sink)
   const poly = linkPolyglot(polyFiles, sink)
+  const socketio = extractSocketIoRoutes(parsed, graph)
+  for (const r of socketio.routes) sink.add({ protocol: 'socketio', framework: 'socketio', method: 'EVENT', ...r })
   const truncated: RouteIRTruncation[] = [...input.truncated]
   if (sink.dropped > 0) truncated.push({ budget: 'maxRecords', limit: budget.maxRecords, dropped: sink.dropped })
   if (http.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: http.depthDropped, reason: 'http mount chain' })
   if (poly.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: poly.depthDropped, reason: 'polyglot mount chain' })
+  if (socketio.depthDropped > 0) {
+    truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: socketio.depthDropped, reason: 'socketio handler delegation' })
+  }
   if (trpc.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_TRPC_NEST_DEPTH, dropped: trpc.depthDropped, reason: 'trpc router nesting' })
   if (actions.depthDropped > 0) {
     const dropped = actions.depthDropped
