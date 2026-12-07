@@ -24,7 +24,7 @@ import type {
   Phase0RunCtx,
 } from '../src/server/discovery/providers/phase0/context.ts'
 import { fetchPageSeedAsPrimaryOwner } from '../src/server/discovery/providers/phase0/stages/origin-seed.ts'
-import { selectStratifiedCrawlPersonas } from '../src/server/discovery/providers/phase0/stages/origin-setup.ts'
+import { selectStratifiedCrawlPersonas } from '../src/server/persona-privilege.ts'
 import {
   browserHarvestSlice,
   phase0ReserveBrowserSlice,

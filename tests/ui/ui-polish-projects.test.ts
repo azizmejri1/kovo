@@ -693,6 +693,12 @@ function defineSuite(): void {
         assert.equal(rowGeo.overflow, false, `${ctx}: persona row overflow`)
         assert.ok(rowGeo.clear, `${ctx}: handle never runs under the actions (A-060)`)
         assert.equal(await filledPrimaryCount(page), 1, `${ctx}: one filled primary on Test Accounts`)
+        const slotCards = page.locator('[data-slot=persona-slots] [data-slot=persona-slot]')
+        assert.equal(await slotCards.count(), 3, `${ctx}: Owner A / Member A / Owner B readiness slots`)
+        assert.deepEqual(await horizontalOverflow(page, '[data-slot=persona-slots]'), [], `${ctx}: readiness slots`)
+        const clipped = await slotCards.evaluateAll(els => els.filter(el => el.scrollHeight > el.clientHeight + 2).length)
+        assert.equal(clipped, 0, `${ctx}: readiness slot text never clipped`)
+        assert.doesNotMatch(await page.locator('[data-slot=persona-slots]').innerText(), /\bnull\b|\bundefined\b/, ctx)
         await shot(page, 'project-personas', vp, theme)
 
         await openProject(page, main!, ids!.workbench, 'guardrails')

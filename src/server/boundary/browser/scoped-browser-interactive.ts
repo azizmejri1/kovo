@@ -10,6 +10,7 @@ import { redact, redactJsonValue } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { waitForBrowserSettle } from './scoped-browser-context-capture.ts'
 import { isSessionDestructiveText } from './scoped-browser-request-policy.ts'
+import { isLogoutPath } from '../transport/session-destructive-path.ts'
 import type {
   BrowserActionOutcome,
   BrowserHarvestMode,
@@ -149,13 +150,23 @@ async function collectInteractiveCandidates(
       }
       return out
     }, readOnly)
-    // Session-destructive screen runs host-side (one authoritative predicate, no pattern shipping into the page).
-    return scanned.filter(
-      c => !isSessionDestructiveText(c.text) && !isSessionDestructiveText(c.href),
-    )
+    // Session-destructive screen runs host-side (authoritative predicates, no pattern shipping into the page).
+    return scanned.filter(c => !isSessionDestructiveCandidate(c))
   } catch (err) {
     return handleInteractiveScanError('collect_candidates', err, onDiagnostic)
   }
+}
+
+/**
+ * Host-side session-destructive screen for one clickable candidate: its label OR its `href` names a session-destructive
+ * operation, or the `href` (absolute or relative; query / fragment ignored, percent-encoding decoded) is a logout /
+ * signout route per the shared {@link isLogoutPath} admission predicate — so a generically labelled sign-out link is
+ * never clicked and the crawl never revokes the persona session it is harvesting with.
+ */
+function isSessionDestructiveCandidate(c: Pick<InteractiveCandidate, 'text' | 'href'>): boolean {
+  return (
+    isSessionDestructiveText(c.text) || isSessionDestructiveText(c.href) || isLogoutPath(c.href)
+  )
 }
 
 /** One visible, benign form eligible for the bounded deterministic submit pass. */

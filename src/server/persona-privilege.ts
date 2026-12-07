@@ -349,3 +349,108 @@ export function rankPersonasLowestPrivFirst<T>(
     .sort((a, b) => (a.cls.rank - b.cls.rank) || (a.configIndex - b.configIndex) || (a.position - b.position))
     .map(({ item, cls, configIndex }) => ({ item, cls, configIndex }))
 }
+const sharesTenant = (a: readonly string[], b: readonly string[]): boolean =>
+  a.some(tenant => b.includes(tenant))
+
+/** Tenants unknown on either side cannot prove a shared tenant, so they never disqualify a candidate. */
+const disjointTenants = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === 0 || b.length === 0 || !sharesTenant(a, b)
+
+/**
+ * Stratified representative persona selection for the Phase-0 browser crawl: up to one highest-privilege
+ * primary-tenant owner/admin, one same-tenant lower-privilege member, and one peer-tenant owner/admin, in that order.
+ * The primary tenant is the lowest-privilege member's tenant (the default discovery actor); revoked/stale and
+ * multi-tenant personas never qualify. Without any elevated persona, the low-privilege-first fallback is unchanged
+ * (low-privilege personas, else every usable persona; `[]` means anonymous-only).
+ */
+export function selectStratifiedCrawlPersonas(
+  ranked: readonly RankedPersona<string>[],
+  usable: (handle: string) => boolean = () => true,
+): string[] {
+  const live = ranked.filter(entry => usable(entry.item) && !entry.cls.revokedStale)
+  const lowPriv = live.filter(entry => isDefaultLowPrivPersona(entry.cls))
+  // Highest privilege first; configured order breaks ties (never alphabetical).
+  const elevated = live
+    .filter(entry => entry.cls.elevated && !entry.cls.multiTenant)
+    .sort((a, b) => b.cls.rank - a.cls.rank || a.configIndex - b.configIndex)
+  if (elevated.length === 0) {
+    const fallback = lowPriv.length > 0 ? lowPriv : live
+    return fallback.map(entry => entry.item)
+  }
+  const anchor = lowPriv[0]
+  const primaryTenants = anchor?.cls.tenants ?? []
+  const owner =
+    elevated.find(entry => sharesTenant(entry.cls.tenants, primaryTenants)) ?? elevated[0]!
+  const ownerTenants = owner.cls.tenants.length > 0 ? owner.cls.tenants : primaryTenants
+  // Same-tenant member first, then a member whose tenant is unknown, then the default discovery actor.
+  const member =
+    lowPriv.find(entry => sharesTenant(entry.cls.tenants, ownerTenants)) ??
+    lowPriv.find(entry => entry.cls.tenants.length === 0) ??
+    anchor
+  const peer = elevated.find(
+    entry => entry !== owner && disjointTenants(entry.cls.tenants, ownerTenants),
+  )
+  return [owner, member, peer]
+    .filter((entry): entry is RankedPersona<string> => Boolean(entry))
+    .map(entry => entry.item)
+}
+
+/** Why a stratified readiness slot is not (fully) satisfied; `null` when the slot is ready. */
+export type PersonaSlotGap = 'missing_persona' | 'privilege' | 'tenant' | 'disjoint_tenant'
+
+/** Non-secret readiness metadata for one stratified crawl slot (never credentials, cookies, or headers). */
+export interface PersonaSlot {
+  handle: string | null
+  roleLabel: string | null
+  tenantRef: string | null
+  missing: PersonaSlotGap | null
+}
+
+export interface StratifiedPersonaSlots {
+  ownerA: PersonaSlot
+  memberA: PersonaSlot
+  ownerB: PersonaSlot
+}
+
+const emptySlot = (missing: PersonaSlotGap): PersonaSlot => ({ handle: null, roleLabel: null, tenantRef: null, missing })
+
+/**
+ * Owner A / Member A / Owner B readiness slots derived directly from `selectStratifiedCrawlPersonas` (the same
+ * selector the Phase-0 crawl uses), so guided persona capture and the crawler can never disagree. Revoked/stale
+ * and multi-tenant personas never fill a slot; a filled slot whose tenant is unknown reports `missing: 'tenant'`.
+ */
+export function stratifiedPersonaSlots(personas: readonly PersonaMetadataInput[]): StratifiedPersonaSlots {
+  const byHandle = new Map(personas.map(p => [p.handle, p]))
+  const ranked = rankPersonasLowestPrivFirst(byHandle.keys(), handle => byHandle.get(handle)!)
+  const clsOf = new Map(ranked.map(entry => [entry.item, entry.cls]))
+  const eligible = ranked.filter(entry => !entry.cls.revokedStale && !entry.cls.multiTenant)
+  const picked = selectStratifiedCrawlPersonas(ranked).filter(handle => {
+    const cls = clsOf.get(handle)!
+    return !cls.revokedStale && !cls.multiTenant
+  })
+  const isElevated = (handle: string): boolean => clsOf.get(handle)!.elevated
+  const ownerA = picked[0] !== undefined && isElevated(picked[0]) ? picked[0] : undefined
+  const memberA = picked.find(handle => !isElevated(handle))
+  const ownerB = ownerA === undefined ? undefined : picked.slice(1).find(isElevated)
+  const filled = (handle: string): PersonaSlot => {
+    const meta = byHandle.get(handle)!
+    const tenants = clsOf.get(handle)!.tenants
+    return {
+      handle,
+      roleLabel: meta.roleLabel ?? meta.role ?? null,
+      tenantRef: meta.tenantRef ?? tenants[0] ?? null,
+      missing: tenants.length === 0 ? 'tenant' : null,
+    }
+  }
+  const noCandidate = (others: number): PersonaSlot => emptySlot(others > 0 ? 'privilege' : 'missing_persona')
+  const elevatedCount = eligible.filter(entry => entry.cls.elevated).length
+  let ownerBSlot: PersonaSlot
+  if (ownerB !== undefined) ownerBSlot = filled(ownerB)
+  else if (ownerA !== undefined && elevatedCount > 1) ownerBSlot = emptySlot('disjoint_tenant')
+  else ownerBSlot = noCandidate(eligible.filter(entry => entry.item !== ownerA).length)
+  return {
+    ownerA: ownerA !== undefined ? filled(ownerA) : noCandidate(eligible.length),
+    memberA: memberA !== undefined ? filled(memberA) : noCandidate(eligible.length),
+    ownerB: ownerBSlot,
+  }
+}
