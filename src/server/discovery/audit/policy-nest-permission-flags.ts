@@ -115,11 +115,23 @@ const skipTrivia = (text: string, at: number): number => {
   }
 }
 const lineOfOffset = (text: string, at: number): number => text.slice(0, at).split('\n').length
-const firstStringArg = (args: string): string | undefined =>
-  /^\s*(?:['"`]([^'"`]*)['"`]|\{[^}]*\bpath\s*:\s*['"`]([^'"`]*)['"`])/
-    .exec(args)
-    ?.slice(1)
-    .find(x => x !== undefined)
+/** One static string (`'x'`, `"x"`, `` `x` `` with no `${..}`), optionally a single-element array `['x']`. */
+const ROUTE_LITERAL_RE = /^(?:\[\s*)?(['"`])([^'"`$\\]*)\1(?:\s*,?\s*\])?$/
+/** `{ path: 'x', .. }` object options carrying exactly one static `path`. */
+const ROUTE_PATH_PROP_RE = /^\{(?:[^{}[\]]*,)?\s*path\s*:\s*(['"`])([^'"`$\\]*)\1\s*(?:,[^{}[\]]*)?\}$/
+/**
+ * Static route argument of `@Controller(..)` / `@Get(..)`: `''` for empty args, the literal for exactly one static string
+ * (`'x'`, `['x']`, `{ path: 'x' }`), else `undefined` (constants, templates with `${..}`, multi-element arrays, expressions).
+ */
+const staticRouteArg = (args: string): string | undefined => {
+  const a = args.trim()
+  if (!a) return ''
+  const lit = ROUTE_LITERAL_RE.exec(a)
+  // A half-bracketed match (`['x'` / `'x']`) is not a single static string: fail closed.
+  if (lit) return a.startsWith('[') === a.endsWith(']') ? lit[2] : undefined
+  if (a.split(/\bpath\s*:/).length !== 2) return undefined
+  return ROUTE_PATH_PROP_RE.exec(a)?.[2]
+}
 
 /** Static items of an array literal value (`[A.X, 'y']`): undefined when not an array or any item is dynamic / spread. */
 function staticListItems(value: string): string[] | undefined {
@@ -332,7 +344,8 @@ export function extractNestPermissionFlagHits(
     const classAt = [...text.matchAll(/\bclass\s+[A-Za-z_$]/g)].map(m => m.index)
     const classInfo = new Map<
       number,
-      { readonly flags: readonly string[]; readonly prefix: string }
+      // `prefix` undefined: a non-literal `@Controller(..)` argument (fail closed: no REST route binds under it).
+      { readonly flags: readonly string[]; readonly prefix: string | undefined }
     >()
     const enclosingClass = (at: number) => {
       const decl = classAt.filter(c => c < at).pop()
@@ -355,17 +368,20 @@ export function extractNestPermissionFlagHits(
         const ctrl = g.decos.find(d => d.name === 'Controller')
         classInfo.set(g.next + cls[0].lastIndexOf('class'), {
           flags: guardFlags,
-          prefix: ctrl ? (firstStringArg(ctrl.args) ?? '') : '',
+          prefix: ctrl ? staticRouteArg(ctrl.args) : '',
         })
       } else {
         const member = MEMBER_RE.exec(decl),
           owner = enclosingClass(g.next),
-          prefix = owner?.prefix ?? ''
+          prefix = owner ? owner.prefix : ''
         const flags = [...new Set([...(owner?.flags ?? []), ...guardFlags])]
         const gql = g.decos.find(d => GQL_DECOS.has(d.name)),
           http = g.decos.find(d => HTTP_DECOS.has(d.name))
-        if (member && flags.length && (gql || http)) {
-          const path = `/${[prefix, http ? (firstStringArg(http.args) ?? '') : '']
+        const sub = http && !gql ? staticRouteArg(http.args) : ''
+        // Unresolved controller prefix or method path: never collapse it to a shorter, unrelated route (clean-twin 0 FP).
+        const restUnresolved = !gql && (prefix === undefined || sub === undefined)
+        if (member && flags.length && (gql || http) && !restUnresolved) {
+          const path = `/${[prefix ?? '', sub ?? '']
             .map(s => s.replace(/^\/+|\/+$/g, ''))
             .filter(Boolean)
             .join('/')}`
