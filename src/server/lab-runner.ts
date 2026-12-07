@@ -1,9 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { COMPOSE_PARSER_LIMITS, synthesizeComposeEnv } from './compose-parse.ts'
 import type { ParsedComposeDocument } from './compose-parse.ts'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import type { Server as TcpServer } from 'node:net'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   ContainerSupervisor,
@@ -35,7 +34,6 @@ import {
   LAB_PROXY_IMAGE_ENV,
   assertSafeLabImageReference,
   buildLabContainerRunArgs,
-  buildLabNetworkCreateArgs,
   buildLabProxyRunArgs,
   buildWritableDataOverlay,
   createLabProxyDir,
@@ -60,7 +58,8 @@ import type { DockerRunner, LabConfig, LabServiceSpec, LabWritableOverlay } from
 import { buildIastContainerWiring, provisionRunTelemetryDir } from './lab-telemetry.ts'
 import { parseComposeInWorker } from './runtime/sandbox/untrusted-compute-pool.ts'
 import { LabRunnerBase, assertLocalLabAllowed } from './runtime/lab/lab-runner-base.ts'
-import { applyUnifiedDiffToDirectory, copySanitizedRepo, safeResolveUnderRoot } from './runtime/lab/lab-runner-repo-sandbox.ts'
+import { applyUnifiedDiffToDirectory, safeResolveUnderRoot, stageSanitizedRepo } from './runtime/lab/lab-runner-repo-sandbox.ts'
+import { createLabNetworkOnSubnetSlot } from './runtime/lab/lab-proxy-container-args.ts'
 import {
   forgetLabProvisioning,
   provisionLabPersonasAndCustody,
@@ -208,9 +207,12 @@ export function resolveLabServiceResourceLimits(
     ? Math.max(0.25, Math.min(MAX_LAB_CPUS, rawCpus)).toFixed(2).replace(/\.00$/, '.0')
     : DEFAULT_LAB_CPUS
 
+  // Operator ceiling for real multi-service OSS stacks (JVM / worker pools), mirroring KOVO_LAB_MAX_MEMORY_LIMIT.
+  const maxPidsRaw = Number(env.KOVO_LAB_MAX_PIDS_LIMIT)
+  const maxPids = Number.isInteger(maxPidsRaw) && maxPidsRaw > 0 ? Math.max(32, Math.min(4096, maxPidsRaw)) : MAX_LAB_PIDS_LIMIT
   const rawPids = service.pidsLimit ?? labConfig.pidsLimit
   const pidsLimit = typeof rawPids === 'number' && Number.isFinite(rawPids) && rawPids > 0
-    ? Math.max(32, Math.min(MAX_LAB_PIDS_LIMIT, Math.floor(rawPids)))
+    ? Math.max(32, Math.min(maxPids, Math.floor(rawPids)))
     : DEFAULT_LAB_PIDS_LIMIT
 
   return { memoryLimit, cpus, pidsLimit }
@@ -556,9 +558,9 @@ export class LabRunner extends LabRunnerBase {
     const shortRand = createHash('sha256').update(`${params.runId}:${randomUUID()}`).digest('hex').slice(0, 8)
     const networkName = `kovo-lab-${runSlug}-${shortRand}`
 
-    const sanitizedRepoDir = mkdtempSync(join(tmpdir(), LAB_PATHS.repoPrefix))
-    const repoReal = realpathSync(params.repoDir)
-    copySanitizedRepo(repoReal, sanitizedRepoDir, repoReal)
+    const staged = stageSanitizedRepo(realpathSync(params.repoDir), LAB_PATHS.repoPrefix)
+    const sanitizedRepoDir = staged.dir
+    labRunEvent(params.storage, params.runId, 'lab.sandbox_staged', 'Repo staged on disk-backed CoW scratch', staged.detail)
 
     const { telemetryDir, ownsTelemetryDir, ephemeralTelemetryDir } = provisionRunTelemetryDir({
       iastEnabled: labConfig.iastEnabled,
@@ -584,8 +586,11 @@ export class LabRunner extends LabRunnerBase {
         buildNetworkMode: params.buildNetworkMode ?? 'none',
         ...(params.fsSentinelMount ? { fsSentinelMount: params.fsSentinelMount } : {}),
       })
-      await this.docker(buildLabNetworkCreateArgs(params.runId, networkName), params.signal)
+      const subnetSlot = await createLabNetworkOnSubnetSlot({
+        docker: this.docker, runId: params.runId, networkName, signal: params.signal,
+      })
       networkCreated = true
+      labRunEvent(params.storage, params.runId, 'lab.network.subnet_allocated', `Lab bridge on ${subnetSlot.subnet}`, { ...subnetSlot })
 
       const baseUrls: Record<string, string> = {}
 

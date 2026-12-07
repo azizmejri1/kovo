@@ -302,10 +302,17 @@ export function buildLabContainerRunArgs(input: LabContainerRunArgsInput): strin
   return args
 }
 
-/** Pure builder for the per-run `--internal` bridge network argv. */
-export function buildLabNetworkCreateArgs(runId: string, networkName: string): string[] {
+/** Pure builder for the per-run `--internal` bridge network argv (`subnet` pins an allocator `/28` slot). */
+export function buildLabNetworkCreateArgs(
+  runId: string,
+  networkName: string,
+  subnet?: string,
+): string[] {
   if (!SAFE_SERVICE_NAME.test(networkName)) {
     throw new Error(`Unsafe lab network name "${networkName}" rejected.`)
+  }
+  if (subnet !== undefined && !/^10\.220\.\d{1,3}\.\d{1,3}\/28$/.test(subnet)) {
+    throw new Error(`Unsafe lab network subnet "${subnet}" rejected.`)
   }
   return [
     'network',
@@ -315,10 +322,136 @@ export function buildLabNetworkCreateArgs(runId: string, networkName: string): s
     '--internal',
     '-o',
     'com.docker.network.bridge.inhibit_ipv4=true',
+    ...(subnet ? ['--subnet', subnet] : []),
     '--label',
     `${LAB_LABELS.lab}=1`,
     '--label',
     `${LAB_LABELS.run}=${runId}`,
     networkName,
   ]
+}
+
+// ===========================================================================
+// Deterministic `/28` bridge subnet slots
+// ===========================================================================
+
+/**
+ * Lab bridge address pool: `10.220.0.0/18` carved into non-overlapping `/28` slots. Docker's default
+ * pools hand every bridge a `/16`-`/20` and run dry after ~31 networks; a `/28` (13 container hosts
+ * after network/broadcast/gateway) fits the compose service ceiling plus the loopback proxy, so 12+
+ * concurrent `--internal` labs never exhaust the daemon's address space.
+ */
+const LAB_SUBNET_POOL = Object.freeze({
+  cidr: '10.220.0.0/18',
+  slotPrefix: 28,
+  slotCount: 1 << (28 - 18),
+})
+
+/** CIDR of one pool slot: slot `n` covers `10.220.0.0 + 16n .. +15`. */
+function labSubnetForSlot(slot: number): string {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= LAB_SUBNET_POOL.slotCount) {
+    throw new Error(`Lab subnet slot ${slot} outside the ${LAB_SUBNET_POOL.cidr} pool.`)
+  }
+  const offset = slot * 16
+  return `10.220.${offset >> 8}.${offset & 255}/${LAB_SUBNET_POOL.slotPrefix}`
+}
+
+/**
+ * In-process slot ledger. The start slot is a deterministic hash of the network name and probing is
+ * linear, so allocation is collision-free within the process; `markForeign` records slots another
+ * daemon network already owns (Docker rejected the create with an overlap) so the probe skips them.
+ */
+class LabSubnetAllocator {
+  private readonly byKey = new Map<string, number>()
+  private readonly held = new Set<number>()
+  private readonly foreign = new Set<number>()
+
+  get slotsInUse(): number {
+    return this.held.size
+  }
+
+  allocate(key: string): { slot: number; subnet: string } | null {
+    const existing = this.byKey.get(key)
+    if (existing !== undefined) return { slot: existing, subnet: labSubnetForSlot(existing) }
+    const capacity = LAB_SUBNET_POOL.slotCount
+    // A full pass that only finds foreign-marked slots forgets them once: those networks may be gone.
+    if (this.held.size + this.foreign.size >= capacity && this.foreign.size > 0)
+      this.foreign.clear()
+    const start = createHash('sha256').update(key).digest().readUInt32BE(0) % capacity
+    for (let i = 0; i < capacity; i += 1) {
+      const slot = (start + i) % capacity
+      if (this.held.has(slot) || this.foreign.has(slot)) continue
+      this.held.add(slot)
+      this.byKey.set(key, slot)
+      return { slot, subnet: labSubnetForSlot(slot) }
+    }
+    return null
+  }
+
+  /** Release `key`'s slot; `foreign` keeps the slot skipped because another network owns it. */
+  release(key: string, foreign = false): boolean {
+    const slot = this.byKey.get(key)
+    if (slot === undefined) return false
+    this.byKey.delete(key)
+    this.held.delete(slot)
+    if (foreign) this.foreign.add(slot)
+    return true
+  }
+}
+
+const sharedLabSubnetAllocator = new LabSubnetAllocator()
+
+/** Docker's IPAM rejection when a requested `--subnet` collides with an existing network. */
+const SUBNET_OVERLAP_RE = /pool overlaps/i
+
+interface LabSubnetAllocation {
+  slot: number
+  subnet: string
+  attempts: number
+  slotsInUse: number
+  slotCapacity: number
+}
+
+/**
+ * Create the per-run `--internal` bridge on an allocator `/28` slot. Overlap rejections mark the slot
+ * foreign and probe onward (each retry consumes a distinct slot, so the loop is bounded by the pool);
+ * any other Docker failure releases the slot and propagates.
+ */
+export async function createLabNetworkOnSubnetSlot(input: {
+  docker: (args: string[], signal?: AbortSignal) => Promise<string>
+  runId: string
+  networkName: string
+  signal?: AbortSignal
+}): Promise<LabSubnetAllocation> {
+  const allocator = sharedLabSubnetAllocator
+  for (let attempts = 1; attempts <= LAB_SUBNET_POOL.slotCount; attempts += 1) {
+    const claim = allocator.allocate(input.networkName)
+    if (!claim) break
+    try {
+      await input.docker(
+        buildLabNetworkCreateArgs(input.runId, input.networkName, claim.subnet),
+        input.signal,
+      )
+    } catch (err) {
+      const overlap = SUBNET_OVERLAP_RE.test(err instanceof Error ? err.message : String(err))
+      allocator.release(input.networkName, overlap)
+      if (overlap) continue
+      throw err
+    }
+    return {
+      ...claim,
+      attempts,
+      slotsInUse: allocator.slotsInUse,
+      slotCapacity: LAB_SUBNET_POOL.slotCount,
+    }
+  }
+  throw new Error(
+    `Lab subnet pool ${LAB_SUBNET_POOL.cidr} exhausted (${allocator.slotsInUse}/${LAB_SUBNET_POOL.slotCount} ` +
+      '/28 slots held); stop idle labs or remove stale kovo-lab networks.',
+  )
+}
+
+/** Return a removed lab network's `/28` slot to the pool. */
+export function releaseLabNetworkSubnet(networkName: string): boolean {
+  return sharedLabSubnetAllocator.release(networkName)
 }
