@@ -25,6 +25,7 @@ import { SqliteCanaryOutbox } from './repos/canary-outbox.ts'
 import { collectGcLivenessSnapshot } from './repos/evidence-pins.ts'
 import type { GcLivenessSnapshot } from './repos/evidence-pins.ts'
 import { purgeExpiredArtifacts } from './artifact-ttl.ts'
+import { liveStagedScratchDirRegistry } from '../core/scratch/live-staged-scratch-dirs.ts'
 import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './artifact-ttl.ts'
 import { sweepOrphansWithSnapshot } from './storage-maintenance-orphans.ts'
 import { emptyOrphanSweepReport } from './storage-maintenance-reports.ts'
@@ -371,7 +372,13 @@ export class StorageMaintenanceController {
       if (liveness.status === 'fault') return stageFault('gc.orphans', liveness.failure)
       snapshot = liveness.value
     }
-    const host = { dataDir: this.dataDir, scratchDirs: this.scratchDirs, orphanGraceMs: this.orphanGraceMs, safeUnlinkFile }
+    const host = {
+      dataDir: this.dataDir,
+      scratchDirs: this.scratchDirs,
+      orphanGraceMs: this.orphanGraceMs,
+      liveScratchDirs: liveStagedScratchDirRegistry(),
+      safeUnlinkFile,
+    }
     return stageOk('gc.orphans', sweepOrphansWithSnapshot(host, snapshot, now, options.graceMs))
   }
 

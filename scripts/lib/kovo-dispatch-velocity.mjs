@@ -11,9 +11,17 @@
  */
 
 import { spawnSync as nodeSpawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { basename, join } from 'node:path'
-import { HANDOFF_FILENAME } from '../dispatch-worker.mjs'
+import { HANDOFF_FILENAME, classifyGenuineStop } from '../dispatch-worker.mjs'
 import { ensureKovoTmpEnv, resolveKovoTmpDir } from './kovo-tmpdir.mjs'
 
 // --- 1. seam-contract preamble ------------------------------------------------------------------
@@ -174,6 +182,9 @@ export const rescueWipSubject = (stream, exitCode) =>
 export const RESCUE_WIP_SUBJECT_RE =
   /^wip\([^)]*\): preserve remote worktree after worker exit -?\d+ \(kovo-dispatch rescue\)/
 
+/** Partial checkpoint commits (`wip: ...`, `wip(s): ...`, `[WIP] ...`, `WIP: ...`) are never salvage tips. */
+export const WIP_CHECKPOINT_SUBJECT_RE = /^(?:wip\b|\[wip\]|\[?wip\]?\s*[:(])/i
+
 export const SALVAGE_TSC_TIMEOUT_MS = 20 * 60 * 1000
 export const SALVAGE_SIM_GATE_TIMEOUT_MS = 15 * 60 * 1000
 
@@ -191,7 +202,7 @@ export function branchStartTip(repoRoot, branch, git = defaultSalvageGit) {
 
 /**
  * -> `{ ok, why, sha? }`: `branch` has >= 1 commit past `baseSha`, its tip is NOT the automated rescue WIP
- * commit, no commit in range adds the handoff record, and (when given and present) `worktree` is clean.
+ * commit nor a partial `wip` checkpoint, no commit in range adds the handoff record, and (when given and present) `worktree` is clean.
  */
 export function isCleanWorkerCommit(
   repoRoot,
@@ -207,6 +218,8 @@ export function isCleanWorkerCommit(
   const [sha, subject = ''] = tip.code === 0 ? tip.stdout.split('\0') : []
   if (!sha) return { ok: false, why: 'tip-unreadable' }
   if (RESCUE_WIP_SUBJECT_RE.test(subject)) return { ok: false, why: 'rescue-wip-tip', sha }
+  if (WIP_CHECKPOINT_SUBJECT_RE.test(subject.trim()))
+    return { ok: false, why: 'wip-checkpoint-tip', sha }
   const names = git(repoRoot, ['diff', '--name-only', baseSha, sha])
   if (names.code !== 0) return { ok: false, why: 'diff-unavailable', sha }
   if (names.stdout.split('\n').some(n => basename(n) === HANDOFF_FILENAME))
@@ -218,6 +231,31 @@ export function isCleanWorkerCommit(
     if (dirty.length) return { ok: false, why: `dirty-worktree:${dirty.length}`, sha }
   }
   return { ok: true, why: 'clean-commit', sha }
+}
+
+/**
+ * Fail-closed read of the exit-42 handoff record -> `{ ok, why, stop? }`. Refuses an unreadable / non-object
+ * record, a missing `reason`, and a model downgrade (`model-mismatch`, via the shared classifyGenuineStop):
+ * a downgraded worker's commits were not authored by the expected model, so they always stay a handoff.
+ */
+export function readSalvageHandoff(path) {
+  if (!path) return { ok: false, why: 'handoff-missing' }
+  let record
+  try {
+    record = JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return { ok: false, why: 'handoff-unreadable' } // fail closed: unknown stop reason is never salvaged
+  }
+  if (!record || typeof record !== 'object' || Array.isArray(record))
+    return { ok: false, why: 'handoff-unreadable' }
+  if (typeof record.reason !== 'string' || !record.reason)
+    return { ok: false, why: 'handoff-no-reason' }
+  const stop = classifyGenuineStop(record.reason, {
+    safetyStops: record.safetyStops,
+    fallbackCredit: record.fallbackCredit,
+  })
+  if (stop === 'model-downgrade') return { ok: false, why: 'handoff-model-mismatch', stop }
+  return { ok: true, why: 'handoff-ok', stop }
 }
 
 /** Salvage checks, in order, inside the detached scratch worktree. */
@@ -278,7 +316,9 @@ export function verifySalvagedCommit({
 
 /**
  * Summary-time exit-42 salvage for one `implement` job (`job.startTip ?? job.baseSha` is the base). ->
- * `{ salvaged, sha?, why }`. Salvaged ONLY when `isCleanWorkerCommit` holds AND tsc + sim-gate pass.
+ * `{ salvaged, sha?, why }`. Salvaged ONLY when the handoff record (`handoffPath`, default
+ * `<localWorktree>/.kovo-handoff.json`) passes `readSalvageHandoff`, `isCleanWorkerCommit` holds, AND
+ * tsc + sim-gate pass.
  */
 export function salvageSummaryHandoff(
   job,
@@ -289,9 +329,17 @@ export function salvageSummaryHandoff(
     git,
     spawnSync,
     verify = verifySalvagedCommit,
+    handoffPath,
   } = {},
 ) {
   if (job?.mode !== 'implement' || !job.branch) return { salvaged: false, why: 'not-implement' }
+  const recordPath =
+    handoffPath ?? (job.localWorktree ? join(job.localWorktree, HANDOFF_FILENAME) : null)
+  const handoff = readSalvageHandoff(recordPath)
+  if (!handoff.ok) {
+    say(`[kovo-dispatch] SALVAGE_SKIPPED job=${job.stream} reason=${handoff.why}`)
+    return { salvaged: false, why: handoff.why }
+  }
   const base = job.startTip ?? job.baseSha
   const clean = isCleanWorkerCommit(repoRoot, base, job.branch, {
     git: git ?? defaultSalvageGit,

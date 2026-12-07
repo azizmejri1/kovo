@@ -140,6 +140,7 @@ describe('orphan sweep through the split modules', () => {
         dataDir,
         scratchDirs: [],
         orphanGraceMs: 60 * 60_000,
+        liveScratchDirs: new Set(),
         safeUnlinkFile: path => {
           unlinked.push(path.slice(dataDir.length + 1))
           return { deleted: false, bytes: 0, skippedSymlink: false }

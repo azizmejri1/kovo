@@ -316,6 +316,7 @@ export function parseMergeBatchResult(
  * repo-wide merge lock (one gate + O(log N) bisect); 1 -> merge-stream.sh WITHOUT the outer lock (it
  * pre-gates speculatively and locks only to land). When the repo has no
  * merge-batch.mjs yet, falls back to serial merge-stream.sh calls with an explicit MERGE_BATCH_UNAVAILABLE.
+ * `requireBatch` (opus-review repairs) forces merge-batch.mjs even for 1 branch and fails closed without it.
  * Returns `{ [branch]: { exit, line, status?, summary? } }`.
  */
 export async function runDeferredMerges(branches, deps = {}) {
@@ -326,7 +327,7 @@ export async function runDeferredMerges(branches, deps = {}) {
     spawnSync = nodeSpawnSync,
     exists = existsSync,
   } = deps
-  const { say = () => {}, lockDeps } = deps
+  const { say = () => {}, lockDeps, requireBatch = false } = deps
   if (branches.length === 0) return {}
   const spawn = (cmd, args, o) => spawnSync(cmd === 'node' ? process.execPath : cmd, args, o)
   const serial = () =>
@@ -334,8 +335,16 @@ export async function runDeferredMerges(branches, deps = {}) {
       branches.map(b => [b, runMergeStream(b, { repoRoot, env, spawnSync: spawn, say })]),
     )
   const onWait = () => say(`[kovo-dispatch] MERGE_WAIT batch=${branches.length} lock=${lockDir}`)
-  if (branches.length < 2) return serial()
+  if (branches.length < 2 && !requireBatch) return serial()
   if (!exists(join(repoRoot, MERGE_BATCH_SCRIPT))) {
+    if (requireBatch) {
+      // The 8-Rule Opus seam gate lives only in merge-batch.mjs: never fall back to merge-stream.sh here.
+      const line = `merge-batch: UNAVAILABLE ${MERGE_BATCH_SCRIPT} missing (seam review required)`
+      say(
+        `[kovo-dispatch] MERGE_BATCH_REQUIRED_UNAVAILABLE ${MERGE_BATCH_SCRIPT} missing in ${repoRoot}`,
+      )
+      return Object.fromEntries(branches.map(b => [b, { exit: 1, line, summary: line }]))
+    }
     say(
       `[kovo-dispatch] MERGE_BATCH_UNAVAILABLE ${MERGE_BATCH_SCRIPT} missing in ${repoRoot}; ` +
         `falling back to ${branches.length} serial merge-stream.sh runs`,
@@ -635,6 +644,7 @@ export async function runJobDone(argv, deps = {}) {
   if (result.exit === HANDOFF_EXIT_CODE && job.mode === 'implement' && job.branch) {
     const salvageDeps = {
       repoRoot: ctx.repoRoot,
+      handoffPath: result.handoffPath,
       env,
       say,
       git: deps.git,

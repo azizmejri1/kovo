@@ -29,6 +29,7 @@ import * as sandboxHelpers from './worker-backend-helpers.ts'
 import { MAX_WARM_POOL_CAPACITY } from './worker-backend-helpers.ts'
 import type { LinuxWorkerBackendInput } from './worker-backend-exec.ts'
 import { WorkerSessionBackend } from './worker-backend-session.ts'
+import { liveStagedScratchDirRegistry } from '../../core/scratch/live-staged-scratch-dirs.ts'
 import {
   DEFAULT_FOREIGN_OWNER_TTL_MS, DEFAULT_STALE_CREATED_MS, WORKER_OWNER_PID_LABEL, WORKER_OWNER_PID_NS_LABEL, WORKER_OWNER_START_TIME_LABEL,
   WORKER_POOL_INSTANCE_LABEL, assignmentNamespace, cellNamespace, createdAtNamespace, maxDockerStderrBytes, runNamespace, sessionNamespace,
@@ -65,7 +66,8 @@ type _WorkerProtocolParity = WorkerProtocol.AssertProtocolParity<[WorkerProtocol
 
 const processSessionId = randomUUID()
 const liveContainers = new Set<string>()
-const liveStagedRepoDirs = new Set<string>()
+// Shared with the storage orphan sweeper so live staged snapshots are never GC'd mid-run.
+const liveStagedRepoDirs = liveStagedScratchDirRegistry()
 /** Process-scoped label value carried by every worker container (test/diagnostic seam). */
 export function workerProcessSessionId() {
   return processSessionId
