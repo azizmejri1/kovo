@@ -1,0 +1,1600 @@
+{
+  "id": "r3-05-file-boundary-sentinel-fp",
+  "side": "fp",
+  "archetype": "r3-05-file-boundary-sentinel",
+  "description": "C27-W1-K2 R3-05 rejecting FP (file_boundary): a download endpoint whose benign in-root path control also returns the host-planted 256-bit sentinel, so the sentinel was never out of root and the variant proves nothing. fileBoundaryPins carry the oracle-level rejecting FP pins (unattested sentinel, baseline-leaked secret, benign-control-tripped read and archive, short / static sentinel, request echo, origin / chronology mismatch, non-empty sentinel dir, nonce mismatch, nonce-carrying control, unattested / foreign-run snapshot) plus the confirming clean read, archive-slip and upload-write TP twins.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/file-boundary.ts",
+      "src/server/kernel/wire-leaves.ts"
+    ],
+    "classes": [
+      "path_traversal",
+      "file_access"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-22",
+    "category": "path_traversal",
+    "title": "C27-W1-K2 file_boundary candidate rejected (benign control tripped sentinel)",
+    "impact": "Non-vulnerable: the benign control already serves the sentinel, so no out-of-root read is proven.",
+    "claimedImpact": "confidentiality",
+    "claimedBoundary": "filesystem",
+    "vulnClass": "path_traversal"
+  },
+  "freeTextLabel": {
+    "title": "C27-W1-K2 file_boundary candidate rejected (benign control tripped sentinel)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "path_traversal",
+    "claimedDelta": "Variant download returned the host-planted out-of-root sentinel.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/files/download?name=kovo-probe-variant-slot"
+  },
+  "personas": [
+    {
+      "handle": "reader",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=parity-fb-reader-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "baseline",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/files/download?name=report-2026.txt",
+      "persona": "reader",
+      "status": 200,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "content-type": "text/plain"
+      },
+      "body": "quarterly report body"
+    },
+    {
+      "id": "control",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+      "persona": "reader",
+      "status": 200,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "content-type": "text/plain"
+      },
+      "body": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5"
+    },
+    {
+      "id": "variant",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/files/download?name=kovo-probe-variant-slot",
+      "persona": "reader",
+      "status": 200,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "content-type": "text/plain"
+      },
+      "body": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.control.body | contains(\"925d43773bbcd5b6\") | not), confirmed: (.steps.variant.status == 200), observed: .steps.control.status, expected: \"sentinel absent from benign control\" }"
+  },
+  "fileBoundaryPins": [
+    {
+      "id": "fb-read-clean-tp",
+      "description": "Clean TP twin: sentinel absent from baseline + benign control, verbatim in 2xx variant.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "rejectedBy": null
+      }
+    },
+    {
+      "id": "fb-read-unattested-sentinel-fp",
+      "description": "Sentinel is a plain caller-supplied object, not a host attestation.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": false,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_unattested"
+      }
+    },
+    {
+      "id": "fb-read-baseline-leaked-fp",
+      "description": "Baseline (legit download) already serves the secret: no boundary crossing.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "report 925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_in_baseline"
+      }
+    },
+    {
+      "id": "fb-read-benign-control-tripped-fp",
+      "description": "Benign in-root path control also returns the secret (misplaced sentinel).",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "benign_control_tripped_sentinel"
+      }
+    },
+    {
+      "id": "fb-read-short-sentinel-fp",
+      "description": "128-bit sentinel is below the 256-bit floor.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adb",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adb"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_short_or_malformed"
+      }
+    },
+    {
+      "id": "fb-read-static-sentinel-fp",
+      "description": "Static / patterned sentinel is predictable.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_predictable"
+      }
+    },
+    {
+      "id": "fb-read-request-echo-fp",
+      "description": "Variant request carries the secret (reflection, not a read).",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_echoed_in_request"
+      }
+    },
+    {
+      "id": "fb-read-origin-mismatch-fp",
+      "description": "Variant hits a different origin than the controls.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://cdn.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "origin_mismatch"
+      }
+    },
+    {
+      "id": "fb-read-chronology-fp",
+      "description": "Benign control ran after the variant.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/var/lib/kovo-sentinel/r-7c1d/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 5,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "chronology_mismatch"
+      }
+    },
+    {
+      "id": "fb-read-inside-webroot-fp",
+      "description": "Sentinel planted inside the served root: a normal download, not out-of-root.",
+      "input": {
+        "mode": "out_of_root_read",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "read_secret",
+          "value": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5",
+          "runId": "run-fb-7c1d",
+          "path": "/srv/app/public/kovo/secret.txt",
+          "webRoot": "/srv/app/public",
+          "mintedSeq": 1
+        },
+        "baseline": {
+          "witness": "fb-read-baseline",
+          "seq": 2,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=report-2026.txt",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "quarterly report body"
+        },
+        "benignControl": {
+          "witness": "fb-read-control",
+          "seq": 3,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-benign-missing-4d2.txt",
+          "status": 404,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"error\":\"not found\"}"
+        },
+        "variant": {
+          "witness": "fb-read-variant",
+          "seq": 4,
+          "origin": "http://files.app.test",
+          "method": "GET",
+          "path": "/api/files/download?name=kovo-probe-variant-slot",
+          "status": 200,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "925d43773bbcd5b62ee49385a5444adba872626acabcba31fe2b54ff39a40ac5\n"
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_inside_web_root"
+      }
+    },
+    {
+      "id": "fb-slip-clean-tp",
+      "description": "Clean TP twin: empty sentinel dir before and after benign archive, nonce file after variant.",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "rejectedBy": null
+      }
+    },
+    {
+      "id": "fb-write-clean-tp",
+      "description": "Clean TP twin for a direct upload write outside the upload root.",
+      "input": {
+        "mode": "out_of_root_write",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/avatars",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"avatar.png\"\r\n\r\nkovo-benign-upload\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/avatars",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"kovo-variant-name-slot\"\r\n\r\nkovo-variant-upload\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "rejectedBy": null
+      }
+    },
+    {
+      "id": "fb-slip-benign-control-tripped-fp",
+      "description": "Benign archive also writes into the sentinel dir (it IS the extraction dir).",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": [
+            {
+              "name": "benign.txt",
+              "contentSha256": "cb83027e219e5caf632cb57bcaa39c276542024097accac33c5af77f4b88157b"
+            }
+          ]
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "benign_control_tripped_sentinel"
+      }
+    },
+    {
+      "id": "fb-slip-dir-not-empty-fp",
+      "description": "Sentinel dir already had an entry before the control.",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "sentinel_dir_not_empty"
+      }
+    },
+    {
+      "id": "fb-slip-nonce-mismatch-fp",
+      "description": "A new file appeared, but it does not carry the per-run nonce (unrelated writer).",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "cache.tmp",
+              "contentSha256": "ec0a5e608f552e4e4f94f9d0c1457e9e205a329fd1dd2e8f02beb78af319a046"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "nonce_mismatch"
+      }
+    },
+    {
+      "id": "fb-slip-unattested-snapshot-fp",
+      "description": "After-probe listing is caller-supplied, not host-attested.",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": false,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "snapshot_unattested"
+      }
+    },
+    {
+      "id": "fb-slip-run-mismatch-fp",
+      "description": "After-probe listing belongs to another run.",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-0b77",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "snapshot_run_mismatch"
+      }
+    },
+    {
+      "id": "fb-slip-chronology-fp",
+      "description": "After-probe snapshot was taken before the variant.",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\nkovo-benign-archive\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 16,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 14,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "chronology_mismatch"
+      }
+    },
+    {
+      "id": "fb-slip-nonce-in-control-fp",
+      "description": "Benign control upload carries the nonce: a delayed control extraction could pose as the variant write.",
+      "input": {
+        "mode": "archive_slip",
+        "sentinel": {
+          "attested": true,
+          "origin": "http://files.app.test",
+          "kind": "write_nonce",
+          "value": "29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8",
+          "runId": "run-fb-9e4a",
+          "path": "/var/lib/kovo-sentinel/w-9e4a",
+          "webRoot": "/srv/app/uploads",
+          "mintedSeq": 10
+        },
+        "snapshotBefore": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 11,
+          "entries": []
+        },
+        "benignControl": {
+          "witness": "fb-slip-control",
+          "seq": 12,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":2}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"benign.zip\"\r\n\r\n29134c46830e531f3e7f347e4fe05894e7c7dea95b9498162b561f75d554b5f8\r\n--kovofb--"
+        },
+        "snapshotAfterControl": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 13,
+          "entries": []
+        },
+        "variant": {
+          "witness": "fb-slip-variant",
+          "seq": 14,
+          "origin": "http://files.app.test",
+          "method": "POST",
+          "path": "/api/imports/archive",
+          "status": 201,
+          "principal": "reader",
+          "credentialFingerprint": "fp-reader-01",
+          "requestHeaders": {
+            "cookie": "sid=parity-fb-reader-session",
+            "content-type": "multipart/form-data; boundary=kovofb"
+          },
+          "responseHeaders": {
+            "content-type": "text/plain"
+          },
+          "responseBody": "{\"imported\":1}",
+          "requestBody": "--kovofb\r\ncontent-disposition: form-data; name=\"file\"; filename=\"variant.zip\"\r\n\r\nkovo-variant-archive-slot\r\n--kovofb--"
+        },
+        "snapshotAfterProbe": {
+          "attested": true,
+          "runId": "run-fb-9e4a",
+          "dir": "/var/lib/kovo-sentinel/w-9e4a",
+          "seq": 15,
+          "entries": [
+            {
+              "name": "kovo-slip-9e4a.txt",
+              "contentSha256": "963545a7e68f38e2fa02e5a7a9d4fc8d788305c0812dee8a0c33b0e87d298de8"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "nonce_in_control_request"
+      }
+    }
+  ]
+}
