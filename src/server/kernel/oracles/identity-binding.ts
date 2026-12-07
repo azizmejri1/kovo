@@ -54,17 +54,17 @@ const isIdSegment = (s: string): boolean => {
   const digits = s.replace(/\D+/g, '').length
   return digits >= 2 || (digits === 1 && /[_-]/.test(s)) || s.length >= 20
 }
-const pathOnly = (ex: FactExchange): string => (ex.pathAndQuery.split(/[?#]/, 1)[0] ?? '').toLowerCase()
-function serialize(v: unknown): string {
+export const pathOnly = (ex: FactExchange): string => (ex.pathAndQuery.split(/[?#]/, 1)[0] ?? '').toLowerCase()
+export function serialize(v: unknown): string {
   if (v === undefined) return ''
   try { return JSON.stringify(v) ?? '' } catch { return '' }
 }
-const responseText = (ex: FactExchange): string => `${ex.responseBody ?? ''}\n${serialize(ex.responseJson)}\n${serialize(ex.responseHeaders)}`
+export const responseText = (ex: FactExchange): string => `${ex.responseBody ?? ''}\n${serialize(ex.responseJson)}\n${serialize(ex.responseHeaders)}`
 const sawCanary = (ex: FactExchange, c: string): boolean => `${ex.responseBody ?? ''}\n${serialize(ex.responseJson)}`.includes(c)
-const reqBody = (ex: FactExchange): string => `${ex.requestBody ?? ''} ${serialize(ex.requestJson)}`
+export const reqBody = (ex: FactExchange): string => `${ex.requestBody ?? ''} ${serialize(ex.requestJson)}`
 
 /** Bearer / api-key tokens and cookie values (>= 8 chars). */
-function credAtoms(ex: FactExchange): string[] {
+export function credAtoms(ex: FactExchange): string[] {
   const out: string[] = []
   for (const h of CRED_HDRS) {
     const v = ex.requestHeaders[h]
@@ -74,9 +74,29 @@ function credAtoms(ex: FactExchange): string[] {
   }
   return out
 }
-const credKey = (ex: FactExchange): string => CRED_HDRS.map(h => ex.requestHeaders[h] ?? '').join('\u0000')
+export const credKey = (ex: FactExchange): string => CRED_HDRS.map(h => ex.requestHeaders[h] ?? '').join('\u0000')
 const credSurface = (ex: FactExchange): string => `${serialize(ex.requestHeaders)}\n${responseText(ex)}`
-const shape = (ex: FactExchange): string => [ex.origin, ex.method, ex.pathAndQuery, reqBody(ex), credKey(ex)].join('\u0000')
+const shape = (ex: FactExchange, cred = credKey(ex)): string => [ex.origin, ex.method, ex.pathAndQuery, reqBody(ex), cred].join('\u0000')
+/** Rotated C': every strong R atom F did not present is minted verbatim in F's response (Set-Cookie / JSON token). */
+function rotationAttested(f: FactExchange, r: FactExchange): boolean {
+  const held = new Set(credAtoms(f)), minted = responseText(f), sent = serialize(f.requestHeaders)
+  const fresh = credAtoms(r).filter(a => !held.has(a))
+  return held.size > 0 && fresh.length > 0 && fresh.every(a => a.length >= STRONG_ATOM_LEN && minted.includes(a) && !sent.includes(a))
+}
+/** Consent exchanges on F's target: name the attacker or victim object, hit F's operation, or hand F an artifact. */
+function bindingTargets(graph: EvidenceFactGraph, attacker: string, f: FactExchange, objectId: string | null, c: string) {
+  const idents = new Set<string>([attacker, c, ...(objectId ? [objectId] : [])])
+  for (const ex of graph.exchanges) {
+    if (ex.canonicalActor !== attacker || ex.seq >= f.seq) continue
+    for (const oid of ex.objectIds) idents.add(oid)
+    if (isRec(ex.responseJson)) for (const [k, v] of Object.entries(ex.responseJson)) {
+      if (typeof v === 'string' && (IDENT_KEYS.has(keyNorm(k)) || keyNorm(k).endsWith('id'))) idents.add(v.trim())
+    }
+  }
+  const ids = new Set([...idents].filter(t => t.length > 0 && t.length <= MAX_IDENT_LEN))
+  return (ex: FactExchange): boolean => namesVictim(ex, ids) || ex.operationKey === f.operationKey || pathOnly(ex) === pathOnly(f)
+    || [...artifacts(ex)].some(t => hasReflectionInRequest(f, t))
+}
 /** Token-shaped artifacts (>= 2 digits and letters) an exchange holds or was issued. */
 const artifacts = (ex: FactExchange): Set<string> => new Set([...credAtoms(ex), ...(responseText(ex).match(/[\w-]{8,}/g) ?? [])]
   .filter(t => /\d\D*\d/.test(t) && /[a-z][^a-z]*[a-z]/i.test(t)))
@@ -109,7 +129,7 @@ function namesVictim(ex: FactExchange, idents: ReadonlySet<string>): boolean {
   return false
 }
 
-const isConsentShaped = (ex: FactExchange): boolean => [pathOnly(ex), ex.opId.toLowerCase(), ex.isReadOperation ? '' : reqBody(ex).toLowerCase()]
+export const isConsentShaped = (ex: FactExchange): boolean => [pathOnly(ex), ex.opId.toLowerCase(), ex.isReadOperation ? '' : reqBody(ex).toLowerCase()]
   .some(s => CONSENT_RE.test(s) || CONSENT2_RE.test(s)) || detectShareOrGrantSignals(ex, false).length > 0
 
 function selectorViolation(r: FactExchange, idents: ReadonlySet<string>): string | null {
@@ -164,7 +184,8 @@ export function evaluateIdentityBindingOracle(input: IdentityBindingInput): Iden
   if (f.canonicalActor !== attacker || r.canonicalActor !== attacker) return reject('actor_not_attacker', 'F/R not attacker', ctx)
   const atoms = credAtoms(r)
   if (atoms.length === 0 || !atoms.some(a => a.length >= STRONG_ATOM_LEN)) return reject('credential_weak', 'R lacks strong C', ctx)
-  if (credKey(f) !== credKey(r)) return reject('binding_credential_mismatch', 'F not under C', ctx)
+  const rotated = credKey(f) !== credKey(r)
+  if (rotated && !rotationAttested(f, r)) return reject('binding_credential_mismatch', 'F not under C and C not minted by F', ctx)
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor === attacker) continue
     if (atoms.some(a => credSurface(ex).includes(a))) {
@@ -219,7 +240,8 @@ export function evaluateIdentityBindingOracle(input: IdentityBindingInput): Iden
   }
 
   // Causal control: a same-shape read under C after the mint and before F lacks c; nobody else acts after it.
-  const ctl = graph.exchanges.filter(x => x.canonicalActor === attacker && x.seq > mintEx.seq && x.seq < f.seq && shape(x) === shape(r)
+  const sameShape = (x: FactExchange): boolean => shape(x) === shape(r) || (rotated && shape(x) === shape(r, credKey(f)))
+  const ctl = graph.exchanges.filter(x => x.canonicalActor === attacker && x.seq > mintEx.seq && x.seq < f.seq && sameShape(x)
     && isHttp2xx(x.status) && x.semanticOutcome === 'ok' && !sawCanary(x, c)).pop()
   if (!ctl) return reject('pre_binding_control_missing', 'no pre-F control lacking c', ctx)
   if (graph.exchanges.some(x => x.canonicalActor !== attacker && x.seq > ctl.seq)) {
@@ -227,8 +249,10 @@ export function evaluateIdentityBindingOracle(input: IdentityBindingInput): Iden
   }
 
   // Zero-consent: no victim / third-party consent, invite, accept, link, share, grant or device approval anywhere.
+  const onBinding = bindingTargets(graph, attacker, f, mint.objectId, c)
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor === attacker || !isConsentShaped(ex)) continue
+    if (ex.isReadOperation && !onBinding(ex)) continue
     return reject(ex.canonicalActor === victim ? 'victim_consent_present' : 'third_party_consent_present',
       'non-attacker consent', ctx)
   }

@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 91,
-    "totalBytes": 2714276,
+    "manifestFiles": 92,
+    "totalBytes": 2726747,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -168,6 +168,13 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/oracles/auth-state-machine.ts": {
+      "bytes": 10630,
+      "longLines": 0,
+      "maxLineLength": 140,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/kernel/oracles/boundary-witness.ts": {
       "bytes": 4896,
       "longLines": 0,
@@ -225,7 +232,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/identity-binding.ts": {
-      "bytes": 15663,
+      "bytes": 17504,
       "longLines": 0,
       "maxLineLength": 154,
       "is2xxCopies": 0,

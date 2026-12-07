@@ -24,6 +24,7 @@
     "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/anti-abuse-parity.ts",
+    "src/server/kernel/oracles/auth-state-machine.ts",
     "src/server/kernel/oracles/boundary-witness.ts",
     "src/server/kernel/oracles/browser-exec.ts",
     "src/server/kernel/oracles/compute-expr.ts",
@@ -372,6 +373,16 @@
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
+    },
+    {
+      "file": "src/server/kernel/oracles/auth-state-machine.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "evaluateAuthStateMachineOracle"
+      ],
+      "reachableFrom": []
     },
     {
       "file": "src/server/kernel/oracles/boundary-witness.ts",
