@@ -62,6 +62,7 @@ import { replaySetupWithRecovery, victimSetupFailure } from './trace-witness-set
 import { planPrivControlSalt, sendPrivilegedControl } from './trace-witness-priv-control.ts'
 import { saltNonce } from './trace-witness-unique-slots.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
+import { normalizeEntityId, seedRequestCarriedIds } from './trace-witness-request-id-backsetup.ts'
 import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-mint-guard.ts'
 import {
   hasFreeTextBodySlot,
@@ -248,8 +249,14 @@ export function idRebindings(
   for (const leaf of tpl.tree.leaves) {
     if (!isPatchableLeaf(leaf) || leaf.value == null || out.some(b => b.slotPath === leaf.path))
       continue
-    const next = scope ? resolveSlotId(tpl, leaf, idMap, scope) : idMap.get(String(leaf.value))
-    if (next === undefined) continue
+    // A padded / encoded id leaf (`%20<id>%20`) rebinds its normalized token; the padding rides verbatim.
+    const raw = String(leaf.value)
+    const trimmed = typeof leaf.value === 'string' && !idMap.has(raw) ? normalizeEntityId(raw) : raw
+    const norm = trimmed && raw.includes(trimmed) ? trimmed : raw
+    const key = norm === raw ? leaf : { ...leaf, value: norm }
+    const hit = scope ? resolveSlotId(tpl, key, idMap, scope) : idMap.get(norm)
+    if (hit === undefined) continue
+    const next = norm === raw ? hit : raw.replace(norm, hit)
     const value: SlotValue =
       typeof leaf.value === 'number' && Number.isFinite(Number(next)) ? Number(next) : next
     out.push({ slotPath: leaf.path, value })
@@ -587,6 +594,7 @@ async function runRound(
     // No recorded victim write: the run entity factory mints a fresh victim entity (its create is the setup arm).
     const seeded = await seedVictimViaFactory(ctx, plan, ledger, round)
     if (isFailure(seeded)) return seeded
+    seedRequestCarriedIds(ctx, plan, input.sourceLog)
     victimCanary = seeded?.canary ?? mint('victim_seed', plan.victimPersona)
     const pre = await replayPrelude(ctx, plan, victimCanary)
     if (isFailure(pre)) return pre

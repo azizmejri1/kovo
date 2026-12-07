@@ -42,6 +42,10 @@ import {
 } from './trace-witness-seed-slots.ts'
 import { collectSetupReadbackEcho, type SetupReadbackEcho } from './trace-witness-readback-echo.ts'
 import { opaqueActionVictimWrite } from './trace-witness-action-backsetup.ts'
+import {
+  normalizeEntityId,
+  requestCarriedIdVictimWrite,
+} from './trace-witness-request-id-backsetup.ts'
 
 const UPSERT_METHODS: ReadonlySet<string> = new Set(['PUT', 'PATCH', 'POST'])
 // Shorter body strings (enums, flags) echo by coincidence.
@@ -274,8 +278,8 @@ export const requestCarriesId = (s: TraceStep, id: string): boolean =>
   id.length > 0 && hasToken(entityRequestText(s), id)
 
 /**
- * Back-resolve an uncited victim setup write: direct minted-id match -> same-path upsert -> opaque-action body-arg match
- * -> parent-scoped child create.
+ * Back-resolve an uncited victim setup write: direct minted-id match (terminal ids normalized: decoded + trimmed) ->
+ * same-path upsert -> opaque-action body-arg match -> request-carried client id -> parent-scoped child create.
  * Free-text creates rank ahead of read-shaped (list / lookup) Flight Server Actions, whose responses echo existing ids.
  */
 export function resolveVictimBackSetup(args: {
@@ -289,7 +293,7 @@ export function resolveVictimBackSetup(args: {
   readonly onTruncated?: LeafTruncationSink
 }): TraceStep | null {
   const { personas, steps, terminal, earlierWrites, attackerOwned, tenantHeadersByTenant } = args
-  const carried = carriedValues([terminal])
+  const carried = new Set([...carriedValues([terminal])].map(normalizeEntityId).filter(Boolean))
   const latest = earlierWrites
     .filter(s => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s))
     .reverse()
@@ -297,12 +301,19 @@ export function resolveVictimBackSetup(args: {
   const mintedOf = (s: TraceStep): string[] => {
     const walk = extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders)
     if (walk.truncated) args.onTruncated?.('back_resolve_minted', s.fact.exchangeId)
-    return [...walk.leaves.values()].filter(v => !requestCarriesId(s, v))
+    return [...walk.leaves.values()]
+      .filter(v => !requestCarriesId(s, v))
+      .map(v => v.trim())
+      .filter(Boolean)
   }
   const direct =
     earlier.find(s => mintedOf(s).some(v => carried.has(v))) ??
     samePathVictimWrite(personas, terminal, earlier) ??
-    opaqueActionVictimWrite({ personas, terminal, earlierLatestFirst: earlier, attackerOwned })
+    opaqueActionVictimWrite({ personas, terminal, earlierLatestFirst: earlier, attackerOwned }) ??
+    requestCarriedIdVictimWrite({
+      ...{ personas, terminal, earlierLatestFirst: earlier, attackerOwned, tenantHeadersByTenant },
+      priorSteps: [...steps, ...earlierWrites],
+    })
   if (direct) return direct
   const victimReadSteps = [
     ...steps.filter(s => s.persona !== terminal.persona && s !== terminal),
