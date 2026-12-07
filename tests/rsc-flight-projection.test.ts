@@ -220,3 +220,48 @@ test('rsc projection: a shared reference DAG is expanded once (no amplification)
   assert.ok(out)
   assert.deepEqual(t.calls, [])
 })
+
+test('rsc projection: id-less :H preload-hint and :N timing rows are skipped (parity with readFlightRows)', () => {
+  const hints = [
+    ':HL["/_next/static/css/app/layout.css","style"]\n',
+    ':HL["/_next/static/media/font.woff2","font",{"crossOrigin":"","type":"font/woff2"}]\n',
+    ':N1733.25\n',
+  ]
+  const [a, b, c] = PAGE.split(/(?<=\n)/)
+  const rest = PAGE.split(/(?<=\n)/)
+    .slice(3)
+    .join('')
+  const bodies = [
+    `${hints.join('')}${PAGE}`,
+    `${a}${hints[0]}${b}${hints[2]}${c}${hints[1]}${rest}`,
+    `${PAGE}${hints.join('')}`.slice(0, -1),
+  ]
+  for (const body of bodies) {
+    const t = spy()
+    const out = projectRscFlightProps(FLIGHT, body, t.fn)
+    assert.ok(out, body)
+    assert.deepEqual(t.calls, [])
+    assert.deepEqual(
+      out.rscProps.find(p => 'items' in p),
+      ITEMS,
+    )
+  }
+})
+
+test('rsc projection: malformed id-less rows and non-Flight bodies still fail closed', () => {
+  const t = spy()
+  const bodies = [
+    `${PAGE}:{"id":"row_9"}\n`,
+    `${PAGE}:"text"\n`,
+    `${PAGE}:E{"digest":"123"}\n`,
+    `${PAGE}:T5,hello\n`,
+    `${PAGE}:\n`,
+    `${PAGE}:hl["/x"]\n`,
+    `:HL["/a.css","style"]\n<!DOCTYPE html><html></html>\n`,
+    `:N12\n{"id":"row_1"}\n`,
+    `${PAGE}123456789:HL["/a.css"]\n`,
+  ]
+  for (const body of bodies)
+    assert.equal(projectRscFlightProps(FLIGHT, body, t.fn), undefined, body)
+  assert.deepEqual(t.calls, [])
+})

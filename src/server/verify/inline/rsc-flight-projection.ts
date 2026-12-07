@@ -20,6 +20,9 @@
  *     or reference-expansion node visits (bounded by `maxBodyBytes`). Container recursion depth (arrays / objects /
  *     row hops) is bounded by `maxRows` so a hostile deeply nested row can never exhaust the stack.
  *
+ * Id-less React hint / timing rows (`:H...` preload hints, `:N...` dev timing) carry no value data and are skipped, in
+ * parity with `readFlightRows` in `core/http/next-flight.ts`; any other id-less row is malformed framing.
+ *
  * References: `"$<hex>"` / `"$@<hex>"` resolve to the named value row (memoized, so a shared row is copied and its
  * props collected once); a dangling reference stays as its literal string. `"$$..."` unescapes to a literal `$...`
  * string, `"$undefined"` is dropped, and every other `$`-prefixed sentinel (`$L1` lazy, `$S...` symbol, `$D...`
@@ -40,7 +43,8 @@ export interface RscFlightProjection {
 const TRUNCATED_COUNTER: RscFlightProjectionCounter =
   'verify.witness_replay.rsc_flight_projection_truncated'
 const FLIGHT_MEDIA_TYPE = 'text/x-component'
-const ROW_HEAD_RE = /^([0-9a-fA-F]{1,8}):/
+/** Row id is 1-8 hex digits; an empty id is a React id-less hint / timing row (`:HL[...]`, `:N<ms>`). */
+const ROW_HEAD_RE = /^([0-9a-fA-F]{0,8}):/
 /** Length-prefixed rows: `T` text plus React's binary typed-array / byte-stream tags (`<id>:<tag><hexlen>,<bytes>`). */
 const LEN_ROW_RE = /^([TAOoUSsLlGgMmVb])([0-9a-fA-F]{1,8}),/
 const JSON_START_RE = /^[[{"\-0-9tfn]/
@@ -90,6 +94,10 @@ function parseRows(buf: Buffer): Map<string, Json> {
     if (!head) throw new ProjectionRejected()
     const id = head[1]!.toLowerCase()
     pos += head[0].length
+    if (id === '') {
+      pos = skipIdlessRow(buf, pos)
+      continue
+    }
     const lenRow = LEN_ROW_RE.exec(buf.toString('latin1', pos, Math.min(pos + 16, buf.length)))
     if (lenRow) {
       const start = pos + lenRow[0].length
@@ -120,6 +128,21 @@ function parseRows(buf: Buffer): Map<string, Json> {
     }
   }
   return rows
+}
+
+/**
+ * Id-less rows (React `emitHint` `:H<code>[...]` preload hints, dev `:N<timestamp>` timing rows) carry no value-row
+ * data, so they are skipped like `readFlightRows` in `core/http/next-flight.ts`. Only a newline-framed uppercase tag
+ * row is tolerated: an id-less JSON / text / length-prefixed / `E` error row stays malformed and fails closed.
+ */
+function skipIdlessRow(buf: Buffer, pos: number): number {
+  const nl = buf.indexOf(NEWLINE, pos)
+  const lineEnd = nl < 0 ? buf.length : nl
+  const payload = buf.toString('utf8', pos, lineEnd)
+  if (!SKIPPED_TAG_RE.test(payload) || payload.startsWith('E') || payload.startsWith('T')) {
+    throw new ProjectionRejected()
+  }
+  return lineEnd + 1
 }
 
 function setRow(rows: Map<string, Json>, id: string, value: Json): void {
