@@ -32,8 +32,6 @@ import {
   type WitnessedWireExchange,
 } from '../../kernel/wire-leaves.ts'
 import type { HttpMethod } from '../../../domain.ts'
-import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
-import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import {
   handleProveAccessBoundary,
   handleProveDifferential,
@@ -44,6 +42,11 @@ import {
   handleProveSignedUrlMint,
   type ProveHandlerHost,
 } from '../../verify-prove-handlers.ts'
+import {
+  buildConfirmedProbeReplaySpec,
+  calibratedConfirmedSeverity,
+  kernelCustodyReceiptRow,
+} from '../confirmed-finding-copy.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify-finding-identity.ts'
 import { resolveProveCaptures, type ProveCaptureTemplate } from './prove-capture-fork.ts'
@@ -526,45 +529,29 @@ function persistConfirmed(
   const reason = host.scrubRecord(last.verdict.reason)
   // kovo-cap: render:finding-title
   const title = host.scrubRecord(`${attribution.label} on ${method} ${path}`).slice(0, 200)
-  const receipt: ReplayProofReceiptRow = {
-    receipt: {
-      vulnClass,
-      target: { origin, method, pathAndQuery: path },
-      exchangeIds,
-      oobEventIds: [],
-      browserTraceIds: [],
-      claimedDelta: reason,
-    },
-    verification: {
-      confirmed: rounds.every(r => r.verdict.confirmed),
-      vulnClass,
-      rule: `${last.verdict.oracleId}:${sub}`,
-      reason,
-      observed: receiptSha256,
-      expected: 'confirmed',
-    },
-  }
-  const step = {
-    id: 'proof_1',
-    role: 'probe' as const,
-    description: `${method} ${path} (${last.verdict.oracleId}:${sub})`,
-    request: { origin, method, pathAndQuery: path, followRedirects: false },
-  }
-  const replaySpec: DeclarativeReplaySpec = {
-    version: 1,
-    kind: 'http_chain',
-    spaCatchallControl: false,
+  const receipt = kernelCustodyReceiptRow({
+    vulnClass,
+    target: { origin, method, pathAndQuery: path },
+    exchangeIds,
+    confirmed: rounds.every(r => r.verdict.confirmed),
+    rule: `${last.verdict.oracleId}:${sub}`,
+    reason,
+    observed: receiptSha256,
+  })
+  const replaySpec = buildConfirmedProbeReplaySpec({
     origin,
+    method,
+    pathAndQuery: path,
+    stepDescription: `${method} ${path} (${last.verdict.oracleId}:${sub})`,
     title,
     category: attribution.category,
     cwe: attribution.cwe,
-    severity: 'high',
+    severity: calibratedConfirmedSeverity({ vulnClass, method, receipt, hostCustody: true }),
     severityRationale: `Confirmed twice by the universal impact kernel (${last.verdict.oracleId}:${sub}).`,
     impact: attribution.impact || reason,
     remediation: attribution.remediation,
     recheckInstructions: `Re-run ctx.prove on ${method} ${path} (two isolated host rounds).`,
-    steps: [step, { ...step, id: 'proof_2', role: 'control' as const }],
-  }
+  })
   const ref = sink.confirm({
     kind: 'kernel',
     origin,
@@ -589,7 +576,7 @@ function persistConfirmed(
     finding: {
       title,
       status: 'confirmed',
-      severity: 'high',
+      severity: replaySpec.severity,
       reason,
       remediation: replaySpec.remediation,
       impact: replaySpec.impact,

@@ -5,12 +5,13 @@
  * Extracted from `oracle-tool-handlers.ts` to keep that dispatcher under the file-size cap.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { findingSeverities, httpMethods, type Finding } from '../../domain.ts'
+import { httpMethods, type Finding } from '../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { Assignment, Run } from '../store.ts'
 import { recordWireExchange } from '../verify/exchange-recorder.ts'
+import { calibratedConfirmedSeverity } from '../verify/confirmed-finding-copy.ts'
 import type { FindingSink } from '../verify/finding-sink.ts'
 import {
   agentProofAttribution,
@@ -292,12 +293,13 @@ export async function persistConfirmedScriptProofFinding(input: {
   const scriptSha256 = createHash('sha256')
     .update(script ?? `// host adjudicator: ${receiptRow.verification.rule}`)
     .digest('hex')
-  const rawSev = (proof?.severity ?? '').trim().toLowerCase()
-  const severity: Finding['severity'] = (findingSeverities as readonly string[]).includes(rawSev)
-    ? (rawSev as Finding['severity'])
-    : comp || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(termMethod.toUpperCase())
-      ? 'high'
-      : 'medium'
+  // Never the worker-declared band: the same CVSS engine `FindingSink.confirm` calibrates with (worker receipt).
+  const severity = calibratedConfirmedSeverity({
+    vulnClass,
+    method: termMethod,
+    receipt: receiptRow,
+    hostCustody: false,
+  })
   const persisted = input.sink.confirm({
     kind: 'script_proof',
     findingId,
