@@ -227,13 +227,14 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
     }
     const rows = this.session.client
       .prepare(
-        `SELECT rowid AS rowid, id, body_artifact_id FROM broker_exchanges
+        `SELECT rowid AS rowid, id, body_artifact_id, req_body_artifact_id FROM broker_exchanges
        WHERE ${conditions.join(' AND ')} ORDER BY rowid ASC LIMIT ?`,
       )
       .all(...params, state.batchSize) as Array<{
       rowid: number
       id: string
       body_artifact_id: string | null
+      req_body_artifact_id: string | null
     }>
     if (!rows.length) return null
     const lastRowid = Number(rows[rows.length - 1]!.rowid)
@@ -261,15 +262,17 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
       rows: deletable.length,
       ftsRows,
       lastRowid,
+      // Response AND request body blobs of pruned rows are both GC candidates.
       blobIds: deletable
-        .map(row => row.body_artifact_id)
+        .flatMap(row => [row.body_artifact_id, row.req_body_artifact_id])
         .filter((id): id is string => typeof id === 'string' && id.length > 0),
     }
   }
 
   /**
    * Remove a content-addressed exchange body blob once no exchange row in the run's tenant
-   * references it. Strictly tenant-scoped: never scans other tenants' directories on disk.
+   * references it as a response body (`body_artifact_id`) or request body (`req_body_artifact_id`).
+   * Strictly tenant-scoped: never scans other tenants' directories on disk.
    */
   private deleteBlobIfUnreferenced(
     runId: string,
@@ -282,12 +285,12 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
        FROM broker_exchanges e
        JOIN runs r ON r.id = e.run_id
        LEFT JOIN projects p ON p.id = r.project_id
-       WHERE e.body_artifact_id = ?
+       WHERE (e.body_artifact_id = ? OR e.req_body_artifact_id = ?)
          AND r.workspace_id = ?
          AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') = ?
        LIMIT 1`,
       )
-      .get(blobId, this.session.workspace.id, tenantId) as { hit?: number } | undefined
+      .get(blobId, blobId, this.session.workspace.id, tenantId) as { hit?: number } | undefined
     if (tenantReferenced?.hit) return { deleted: false, bytes: 0 }
 
     const bucket = artifactBucket(blobId)
@@ -296,8 +299,10 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
     const candidates = new Set<string>([tenantPath, runPath])
 
     const globallyReferenced = this.session.client
-      .prepare('SELECT 1 AS hit FROM broker_exchanges WHERE body_artifact_id = ? LIMIT 1')
-      .get(blobId) as { hit?: number } | undefined
+      .prepare(
+        'SELECT 1 AS hit FROM broker_exchanges WHERE body_artifact_id = ? OR req_body_artifact_id = ? LIMIT 1',
+      )
+      .get(blobId, blobId) as { hit?: number } | undefined
     if (!globallyReferenced?.hit) {
       candidates.add(join(this.session.directory, 'artifacts', blobId + '.txt'))
     }
