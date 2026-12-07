@@ -145,6 +145,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
         body: multipart || typeof bodyForHop !== 'string' ? undefined : bodyForHop,
         multipartParts: multipart ? req.multipartParts : undefined,
         personaHandle: includePersona ? (personaHandle ?? null) : null,
+        ...(req.allowSessionDestructive === true ? { allowSessionDestructive: true } : {}),
         scopeHook: req.scopeHook ?? null,
         redirectHop: true,
         isRaceBurst: options.raceBurst === true,

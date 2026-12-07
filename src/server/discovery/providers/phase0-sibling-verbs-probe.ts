@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
 import type { BrokerExchangeResult, Grant } from '../../boundary/transport/broker.ts'
+import { isLogoutPath } from '../../boundary/transport/session-destructive-path.ts'
 import type { EndpointRow, Store } from '../../store.ts'
 import { ALLOWED_RECORDED_METHODS, stripPathExtras } from './phase0-sibling-verbs-routes.ts'
 import type {
@@ -158,6 +159,8 @@ async function sendReadOnlyProbe(
   exchange: BrokerExchangeResult | null
   fatal: 'none' | 'circuit' | 'denied' | 'aborted'
 }> {
+  // Persona session guard: an authenticated logout probe would revoke the discovery persona for the whole scan.
+  if (persona && isLogoutPath(pathAndQuery)) return { exchange: null, fatal: 'none' }
   const remaining = getOriginRemaining(ctx, origin)
   if (remaining <= 0 || ctx.result.requestsSent >= ctx.maxTotalRequests) {
     return { exchange: null, fatal: 'none' }

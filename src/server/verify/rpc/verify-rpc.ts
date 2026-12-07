@@ -56,6 +56,7 @@ import { CAP_BODY_KEY_RE, CAP_BODY_FORBIDDEN_KEYS, isJsonObject } from './verify
 import { VerifyRpcCapabilityBase } from './verify-rpc-capability.ts'
 import {
   HOST_RAW_WIRE_PATH,
+  HOST_SESSION_DESTRUCTIVE,
   handlePromoteCapability,
   handleUniversalProve,
 } from './universal-prove-handlers.ts'
@@ -272,6 +273,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     if (rawRole !== undefined && !role) throw new Error(`Invalid session group role "${rawRole.slice(0, 64)}"; expected one of: ${SESSION_GROUP_ROLE_HINT}.`)
     const authMutation = parseVerifyAuthMutation(args.authMutation, persona)
     const hostRawWirePath = (args as Record<PropertyKey, unknown>)[HOST_RAW_WIRE_PATH] === true
+    const hostSessionDestructive = (args as Record<PropertyKey, unknown>)[HOST_SESSION_DESTRUCTIVE] === true
     const brokerRequest: BrokerHttpRequest = {
       origin, method: method as BrokerHttpRequest['method'], pathAndQuery: rawPath,
       ...(Object.keys(headers).length ? { headers } : {}),
@@ -282,6 +284,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
       ...(authMutation ? { authMutation: authMutation as BrokerHttpRequest['authMutation'] } : {}),
       ...(typeof args.followRedirects === 'boolean' ? { followRedirects: args.followRedirects } : {}),
       ...(hostRawWirePath ? { rawWirePath: true, followRedirects: false } : {}),
+      ...(hostSessionDestructive ? { allowSessionDestructive: true } : {}),
       ...(typeof args.probeClass === 'string' ? { probeClass: args.probeClass } : {}),
       runId: this.options.runId,
       assignmentId: this.options.assignmentId,

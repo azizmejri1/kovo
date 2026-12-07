@@ -25,6 +25,7 @@ import {
   SYNTHETIC_INVALID_BEARER_PREFIX,
 } from './request-admission.ts'
 import { createExchangeCtx, runExchangePipeline } from './pipeline.ts'
+import { isLogoutPath } from './session-destructive-path.ts'
 import type { ExchangeCtx, ExchangeHooks, ExchangeRequest } from './spi.ts'
 import { unwrapOrThrow } from '../../core/fx/index.ts'
 import { BrokerAdmissionBase } from './broker-admission.ts'
@@ -58,8 +59,6 @@ function encodeJwtJson(obj: Record<string, unknown>): string {
   return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url')
 }
 
-const LOGOUT_PATH_RE = /(?:^|\/)(?:log[-_]?out|sign[-_]?out)(?:\/|$)/i
-
 /** HTTP preparation and auth-mutation layer of `RequestBroker`. */
 export abstract class BrokerHttpBase extends BrokerAdmissionBase {
   // Implemented by a later layer (ultimately `RequestBroker` in ./broker.ts); signatures are derived from it.
@@ -88,7 +87,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     // Do not auto-reauth an intentional logout/signout redirect back to /login.
     if (
       (signal.reason === 'login_redirect' || signal.reason === 'clerk_signed_out') &&
-      LOGOUT_PATH_RE.test(url.pathname)
+      isLogoutPath(url.pathname)
     ) {
       return false
     }

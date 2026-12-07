@@ -45,6 +45,7 @@ import {
   mustWitness,
   rec,
   requestArgs,
+  sessionDestructive,
   settleRounds,
   str,
   targetOf,
@@ -549,7 +550,7 @@ async function authTakeoverRound(
 ): Promise<RoundOutcome> {
   const attacker = armArgs(host, args.arm ?? args.persona)
   const send = (spec: unknown, dflt: string, role: 'control' | 'probe', follow?: boolean) =>
-    sendArm(host, spec, dflt, attacker.args, role, nonce, follow)
+    sendArm(host, spec, dflt, sessionDestructive(attacker.args), role, nonce, follow)
   // Chronology: denied baseline B < paired control N (no flawed parameter) < transition T < readback R (B's shape).
   const b = await send(args.baseline, 'GET', 'control')
   const n = await send(args.control, 'POST', 'control')

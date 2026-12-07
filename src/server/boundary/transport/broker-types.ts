@@ -91,6 +91,8 @@ export interface BrokerHttpRequest {
   sessionGroupRole?: 'setup' | 'control' | 'probe' | 'cleanup'
   csrfBind?: CsrfBind
   authMutation?: BrokerAuthMutation
+  /** Deliberate revocation testing only: lets a persona request reach a logout / signout path (default false). */
+  allowSessionDestructive?: boolean
   probeClass?: string
   cacheVerify?: boolean
   traceId?: string

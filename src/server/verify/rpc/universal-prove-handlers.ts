@@ -113,6 +113,9 @@ const PROMOTED_PREFIX = 'cap:'
 
 /** Host-only marker for local-lab raw wire path preservation (never JSON-serializable or worker-settable). */
 export const HOST_RAW_WIRE_PATH: unique symbol = Symbol('kovo.host.rawWirePath')
+/** Host-only opt-in letting a deliberate revocation arm reach a logout path (`allowSessionDestructive`). */
+export const HOST_SESSION_DESTRUCTIVE: unique symbol = Symbol('kovo.host.sessionDestructive')
+export const sessionDestructive = (arm: Arm): Arm => ({ ...arm, [HOST_SESSION_DESTRUCTIVE]: true })
 
 type Arm = Record<string, unknown>
 /** Structural kernel verdict every universal round settles on (universal impact, file boundary, auth state machine). */
@@ -381,7 +384,7 @@ async function revocationRound(
     const revocation = requestArgs(args.revocation, 'POST')
     const base = await probe(read)
     const effectBefore = effectRead ? await probe(effectRead) : null
-    event.current = { base, effectBefore, rev: await probe(revocation) }
+    event.current = { base, effectBefore, rev: await probe(sessionDestructive(revocation)) }
   }
   const { base, effectBefore, rev } = event.current
   const anon = (await host.send({ ...read, sessionGroupRole: 'control' }, nonce)).exchangeId

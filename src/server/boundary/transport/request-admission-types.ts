@@ -55,6 +55,7 @@ export type AdmissionReasonCode =
   | 'staging_denylist'
   | 'staging_untagged_mutation'
   | 'explicit_denylist'
+  | 'session_destructive_logout'
   | 'destructive_payload'
   | 'webshell_signature'
   | 'forbidden_header'
@@ -116,6 +117,8 @@ export interface AdmissionRequest {
   multipartParts?: readonly MultipartBodyPart[]
   personaHandle?: string | null
   authMutation?: BrokerAuthMutation
+  /** Explicit opt-in for deliberate revocation testing: lets a persona request reach a logout / signout path. */
+  allowSessionDestructive?: boolean
   scopeHook?: ScopeHook | null
   surface?: ScopeSurface
   redirectHop?: boolean

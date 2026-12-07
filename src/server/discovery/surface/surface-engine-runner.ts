@@ -10,6 +10,7 @@ import type {
   RequestBroker,
 } from '../../boundary/transport/broker.ts'
 import { containsDestructivePayload } from '../../../replay-spec.ts'
+import { isLogoutPath } from '../../boundary/transport/session-destructive-path.ts'
 import type { StopReason } from '../../probes/context.ts'
 
 export const surfaceMaxConcurrency = 2
@@ -96,6 +97,11 @@ export class ProbeRunner {
         kind: 'denied',
         message: 'Baseline site root is not re-probed by differential probes.',
       }
+    }
+    const sendPersona = { persona: this.persona, ...req }.persona ?? req.personaHandle
+    if (sendPersona && isLogoutPath(req.pathAndQuery)) {
+      const message = 'Authenticated logout/signout paths are never probed (persona session guard).'
+      return { ok: false, kind: 'denied', message }
     }
     if (this.stopReason) throw new StopProbe(this.stopReason)
     if (this.signal.aborted) this.stop('aborted')

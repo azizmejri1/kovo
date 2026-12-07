@@ -216,7 +216,10 @@ test('Q4.1: broker auto-reauth triggers on 302 /login (pre-redirect), 403 sessio
   // 6. Intentional /logout 302 -> /login MUST NOT trigger reauth!
   resetStale()
   const logoutRes = await broker.executeHttp(
-    { origin: APP_ORIGIN, method: 'GET', pathAndQuery: '/logout', persona: 'member_a', followRedirects: false },
+    {
+      origin: APP_ORIGIN, method: 'GET', pathAndQuery: '/logout', persona: 'member_a', followRedirects: false,
+      allowSessionDestructive: true, // deliberate revocation test: opt in past the persona session guard
+    },
     grant,
     sig,
   )

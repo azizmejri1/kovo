@@ -37,6 +37,7 @@ import type {
   RequestAdmitHost,
 } from './request-admission-admit-stages.ts'
 import { RequestAdmissionEngineBase } from './request-admission-engine-base.ts'
+import { sessionDestructiveLogoutDenial } from './session-destructive-path.ts'
 import { isValidWebsocketSubprotocol, validateCallerHeaders } from './request-admission-headers.ts'
 import {
   admissionTierToCapabilityTier,
@@ -500,6 +501,12 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
         localLab,
         parsedUrl: url,
       })
+    }
+    const logoutDenied = sessionDestructiveLogoutDenial(request, url.pathname)
+    if (logoutDenied) {
+      const { matchedRule, reason } = logoutDenied
+      const dctx = { normalizedOrigin: initialOrigin, normalizedPath, localLab, parsedUrl: url }
+      return build('deny', 'session_destructive_logout', matchedRule, reason, dctx)
     }
     return { ...ctx, canonical: effectiveCanonical }
   }

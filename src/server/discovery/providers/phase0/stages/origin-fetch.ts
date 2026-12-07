@@ -23,6 +23,7 @@ import {
 import type { EdgeProtectedOriginRecord } from '../types.ts'
 import { buildSoft404ProbePaths } from '../../../../boundary/browser/scoped-browser.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
+import { isLogoutPath } from '../../../../boundary/transport/session-destructive-path.ts'
 
 const isStaticAssetExchange = (pathAndQuery: string): boolean =>
   pathAndQuery.startsWith('/_next/static/') || RESOURCE_STATIC_ASSET_RE.test(pathAndQuery)
@@ -82,6 +83,8 @@ export function phase0OriginSafeGet(run: Phase0RunCtx, oc: Phase0OriginCtx): voi
     }
     const method = opts?.method ?? 'GET'
     const persona = opts?.anonymous ? undefined : (opts?.persona ?? oc.discoveryPersona)
+    // Never self-revoke a discovery persona: an authenticated logout kills its session for the whole scan.
+    if (persona && isLogoutPath(pathAndQuery)) return null
     const dedupeKey = `${method} ${persona ?? ''} ${pathAndQuery}`
     if (probedPaths.has(dedupeKey)) return null
     probedPaths.add(dedupeKey)

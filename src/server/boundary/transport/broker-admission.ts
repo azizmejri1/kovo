@@ -279,6 +279,7 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
       multipartParts: req.multipartParts,
       personaHandle: req.persona ?? req.personaHandle ?? null,
       authMutation: req.authMutation,
+      ...(req.allowSessionDestructive === true ? { allowSessionDestructive: true } : {}),
       scopeHook: req.scopeHook ?? null,
       stripPseudoHeaders,
       ...(isAuthorizedEphemeralBearer ? { isAuthorizedEphemeralBearer } : {}),
