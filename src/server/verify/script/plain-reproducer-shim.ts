@@ -132,7 +132,7 @@ export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   'session-fixation / impersonation chains (denied baseline B -> paired control N -> transition T -> readback R). ' +
   'One logged-in low-priv persona; B is a read it is denied; N byte-identical to T minus flawedParameter (>= 3 chars) ' +
   'and N must fail; no other persona traffic; readbackCredential seals a fresh Set-Cookie/JSON token from T for R; ' +
-  'R is automatic; 1 round; ' +
+  'R is automatic; 1 round. ' +
   "ctx.prove.bindingHijack({mode:'invite_hijack'|'oauth_state_swap', grantorPersona, actorPersona, readback, " +
   'inviteCreate?, redeem?, oauthStart?, callback?}): two-person invite or OAuth state-binding hijack.\n' +
   `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +
