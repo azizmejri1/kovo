@@ -171,7 +171,11 @@ test('canaryImdsListenerConfig: override wins, env knobs opt in, unset stays off
   )
 })
 
-const IMDS_ENV_KEYS = ['KOVO_OOB_IMDS_HOST', 'KOVO_OOB_IMDS_PORT', 'KOVO_OOB_IMDS_BASE_URL'] as const
+const IMDS_ENV_KEYS = [
+  'KOVO_OOB_IMDS_HOST',
+  'KOVO_OOB_IMDS_PORT',
+  'KOVO_OOB_IMDS_BASE_URL',
+] as const
 
 async function startEnvBroker(
   t: test.TestContext,
