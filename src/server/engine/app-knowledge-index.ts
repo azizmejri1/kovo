@@ -26,6 +26,7 @@ import type {
 import {
   bindServerActionsToPolicyLeads,
   type MissingRoleGuardLead,
+  type PolicyModel,
 } from '../discovery/audit/policy-model-extractor.ts'
 import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/code-graph-port.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
@@ -79,7 +80,11 @@ export interface AppKnowledgeStaticSurface {
   readonly routeIr: readonly RouteGuardIRRecord[]
   readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
   readonly serverActions: { readonly sourceOnly: readonly SourceOnlyActionDraft[] }
+  readonly advisoryPolicyLeads?: AdvisoryPolicyLeads | null
 }
+
+/** Advisory policy leads (weak-guard tiers, cross-file cohort / lattice leads): `repo_search` reference, never premises. */
+export type AdvisoryPolicyLeads = Partial<Pick<PolicyModel, 'guardLevelLeads' | 'cohortLeads'>>
 
 export interface AppKnowledgeEntry {
   readonly id: string
@@ -102,6 +107,8 @@ export interface AppKnowledgeIndexInput {
   readonly authXRay?: AuthXRayReport | null
   readonly obligations?: readonly DataAccessObligation[]
   readonly policyLeads?: readonly MissingRoleGuardLead[]
+  /** Advisory leads (indexed as `guard_asymmetry` reference rows only); falls back to the static surface's. */
+  readonly advisoryPolicyLeads?: AdvisoryPolicyLeads | null
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly serverActions?: readonly RuntimeServerAction[]
   /** Static route-IR records (App Router `route.ts` / HTTP handlers + page-bound `'use server'` actions, with `file:line`). */
@@ -261,6 +268,9 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       summary,
     })
   }
+  drafts.push(
+    ...advisoryDrafts(input.advisoryPolicyLeads ?? input.staticSurface?.advisoryPolicyLeads),
+  )
   for (const p of surface.rolePremises) {
     if (p.source !== 'session_premise') continue
     drafts.push({
@@ -274,8 +284,12 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
   const sdlByKey = new Map(
     (input.sdlOperations ?? []).map(op => [`${op.type}:${op.field}`, op] as const),
   )
+  const resolvers = graphqlResolverSources(staticRoutesOf(input))
   for (const op of surface.graphqlOperations) {
-    const src = sdlByKey.get(`${op.type}:${op.field}`)
+    // The backend `@Resolver` source (route IR) binds the op to its domain file; then the SDL field; then the mount.
+    const src =
+      resolvers.get(`${op.type}:${op.field}`.toUpperCase()) ??
+      sdlByKey.get(`${op.type}:${op.field}`)
     drafts.push({
       id: `sdl:${op.type}:${op.field}`,
       kind: 'sdl_operation',
@@ -325,6 +339,38 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
     })
   }
   return drafts
+}
+
+/** GraphQL route-IR records (`#gql:<field>` on its resolver file) keyed `TYPE:FIELD` (upper-cased). */
+function graphqlResolverSources(
+  routes: readonly RouteGuardIRRecord[] | undefined,
+): Map<string, { readonly file: string; readonly line: number }> {
+  const out = new Map<string, { readonly file: string; readonly line: number }>()
+  for (const r of routes ?? []) {
+    const key = `${r.method}:${r.pathTemplate.replace('#gql:', '')}`.toUpperCase()
+    if (r.protocol === 'graphql' && !out.has(key))
+      out.set(key, { file: r.sourceFile, line: r.line })
+  }
+  return out
+}
+
+/** Advisory weak-guard / cohort leads as `guard_asymmetry` reference rows (never role premises or queue work). */
+function advisoryDrafts(leads: AdvisoryPolicyLeads | null | undefined): Draft[] {
+  const guard = (leads?.guardLevelLeads ?? []).map(l => ({
+    id: `guard_level:${l.id}`,
+    kind: 'guard_asymmetry' as const,
+    pathTemplate: l.routeHint,
+    ...at(l.file, l.line, l.enclosingSymbol),
+    summary: `advisory guard_level_lead ${l.sensitivity} ${l.operationHint} guard=${l.guardStrengthTier}`,
+  }))
+  const cohort = (leads?.cohortLeads ?? []).map(l => ({
+    id: `cohort:${l.id}`,
+    kind: 'guard_asymmetry' as const,
+    pathTemplate: l.routeHint,
+    ...at(l.file, l.line, l.enclosingSymbol),
+    summary: `advisory ${l.kind} ${l.operationHint} [${l.cohort}]: ${l.summary}`,
+  }))
+  return [...guard, ...cohort]
 }
 
 /** Live action id (lower-cased) -> the static `'use server'` export `file:line` it paired with. */
