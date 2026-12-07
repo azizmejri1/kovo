@@ -1,6 +1,7 @@
 /** Proof Kernel — Boolean-Pair Binding & Differential Verification (`R3-17`). */
 import { createHash } from 'node:crypto'
 import { flattenJson, isBooleanDifferentialEchoOnly } from './reflection.ts'
+import { jsonParamHits, maskJsonLeaf, parseIndexedJsonPath, type JsonPathSegment } from './json-leaf-path.ts'
 import type { ImpactAssessment, ImpactStep } from '../oracle-invariants.ts'
 import type {
   BooleanPairArm, BooleanPairStyle, HostMintedBooleanPairChallenge,
@@ -322,24 +323,10 @@ function extractXmlTagValue(body: string, param: string): string | null | undefi
 }
 
 function extractBooleanParamValue(arm: BooleanDifferentialArm, param: string): string | null {
-  const hits: string[] = [], w = leafOf(param)
+  // R3-05 W10: an indexed JSON path binds ONLY its exact leaf (no last-segment key-name or form-key fallback).
+  const hits: string[] = [], segs = parseIndexedJsonPath(param), w = segs ? param : leafOf(param)
   const add = (vs: readonly string[]) => (vs.length > 1 ? false : (vs.length === 1 && hits.push(vs[0]!), true))
-  const walkJson = (root: unknown): string[] | null => {
-    const jh: string[] = []
-    const walk = (n: unknown, d: number): boolean => {
-      if (d > 6) return false
-      if (jh.length > 1 || !n || typeof n !== 'object') return true
-      if (Array.isArray(n)) return n.every(x => walk(x, d + 1))
-      for (const [k, c] of Object.entries(n as Record<string, unknown>)) {
-        if (k === param || k === w) {
-          if (typeof c !== 'string' && typeof c !== 'number' && typeof c !== 'boolean') return false
-          jh.push(String(c))
-        } else if (!walk(c, d + 1)) return false
-      }
-      return true
-    }
-    return walk(root, 0) ? jh : null
-  }
+  const walkJson = (root: unknown) => jsonParamHits(root, param, segs)
   const u = parseUrl(arm.pathAndQuery)
   if (u && !add(u.searchParams.getAll(param))) return null
   let objHits: string[] | null = null
@@ -373,9 +360,13 @@ function extractBooleanParamValue(arm: BooleanDifferentialArm, param: string): s
   return hits.length === 1 ? hits[0]! : null
 }
 
-function maskBody(rawBody: string, param: string): string | null {
-  const t = rawBody.trim().slice(0, BODY_CAP), w = leafOf(param)
+function maskBody(rawBody: string, param: string, segs: readonly JsonPathSegment[] | null): string | null {
+  const t = rawBody.trim().slice(0, BODY_CAP), w = segs ? param : leafOf(param)
   if (!t) return null
+  if (segs && (t[0] === '{' || t[0] === '[')) {
+    // Unparsable JSON stays verbatim so any cross-arm difference still fails the shape check (fail closed).
+    try { return JSON.stringify(maskJsonLeaf(JSON.parse(t), segs, INJ)) } catch { return t }
+  }
   if (t.startsWith('<')) {
     const lo = asciiLower(t); let out = '', cur = 0
     while (cur < t.length) {
@@ -393,7 +384,7 @@ function maskBody(rawBody: string, param: string): string | null {
 }
 
 function requestShape(arm: BooleanDifferentialArm, param: string, segIdx?: number | null): string {
-  const ex = param ? param.toLowerCase() : null, w = leafOf(param)
+  const ex = param ? param.toLowerCase() : null, segs = parseIndexedJsonPath(param), w = leafOf(param)
   let authDigest = typeof arm.authDigest === 'string' ? arm.authDigest.trim().toLowerCase() : ''
   const headers: Record<string, string> = {}, authPairs: string[] = []
   for (const [k, v] of Object.entries(arm.requestHeaders ?? {})) {
@@ -416,8 +407,9 @@ function requestShape(arm: BooleanDifferentialArm, param: string, segIdx?: numbe
   return JSON.stringify({
     origin: (arm.origin ?? '').trim().toLowerCase(), persona: (arm.persona ?? '').trim().toLowerCase(),
     authDigest, method: (arm.method ?? '').toUpperCase(), path,
-    json: arm.requestJson === undefined || typeof arm.requestJson === 'string' ? null : maskJson(arm.requestJson),
-    body: rb === undefined ? null : maskBody(rb, param), headers,
+    json: arm.requestJson === undefined || typeof arm.requestJson === 'string' ? null
+      : segs ? maskJsonLeaf(arm.requestJson, segs, INJ) : maskJson(arm.requestJson),
+    body: rb === undefined ? null : maskBody(rb, param, segs), headers,
   })
 }
 

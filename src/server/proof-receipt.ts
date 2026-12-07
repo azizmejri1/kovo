@@ -59,6 +59,7 @@ import {
   type BooleanDifferentialArm,
   type BooleanDifferentialRound,
 } from './proof-kernel/boolean-differential.ts'
+import { jsonParamHits, parseIndexedJsonPath } from './proof-kernel/json-leaf-path.ts'
 import {
   AUTH_BYPASS_PARAM_KEY_RE,
   AUTH_OR_BYPASS_HEADER_RE,
@@ -2826,7 +2827,7 @@ function extractXmlParamValue(body: string, param: string): string | null | unde
 
 const stripBodyParamPrefix = (p: string): string => (p.startsWith('body:') ? p.slice(5) : p)
 function extractRequestParamValue(entry: ReceiptTranscriptEntry, rawParam: string): string | null {
-  const p = stripBodyParamPrefix(rawParam)
+  const p = stripBodyParamPrefix(rawParam), segs = parseIndexedJsonPath(p)
   const st = entry.step, pq = st.pathAndQuery ?? '', qi = pq.indexOf('?'), h = st.requestHeaders
   const hits: string[] = []
   const push = (v: string[]): boolean => {
@@ -2851,16 +2852,17 @@ function extractRequestParamValue(entry: ReceiptTranscriptEntry, rawParam: strin
       if (!push(new URLSearchParams(raw).getAll(p))) return null
     }
     if (ct.includes('json') || t[0] === '{' || t[0] === '[') {
+      let jh: string[] | null
       try {
-        const jh: string[] = []
-        if (!jsonLeaves(JSON.parse(raw), p, jh) || !push(jh)) return null
+        jh = jsonParamHits(JSON.parse(raw), p, segs)
       } catch {
-        return null
+        return null // unparsable JSON body: fail closed
       }
+      if (!jh || !push(jh)) return null
     }
   } else if (st.requestJson && typeof st.requestJson === 'object') {
-    const jh: string[] = []
-    if (!jsonLeaves(st.requestJson, p, jh) || !push(jh)) return null
+    const jh = jsonParamHits(st.requestJson, p, segs)
+    if (!jh || !push(jh)) return null
   }
   if (h) {
     const w = p.toLowerCase()
@@ -2871,26 +2873,6 @@ function extractRequestParamValue(entry: ReceiptTranscriptEntry, rawParam: strin
     }
   }
   return hits.length === 1 ? hits[0]! : null
-}
-
-function jsonLeaves(v: unknown, key: string, out: string[], d = 0): boolean {
-  if (d > 6) return false
-  if (out.length > 1 || !v || typeof v !== 'object') return true
-  if (Array.isArray(v)) {
-    for (const x of v) {
-      if (!jsonLeaves(x, key, out, d + 1)) return false
-    }
-    return true
-  }
-  const lf = key.split('.').pop() ?? key
-  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-    if (k === key || k === lf) {
-      const tx = typeof x
-      if (tx !== 'string' && tx !== 'number' && tx !== 'boolean') return false
-      out.push(String(x))
-    } else if (!jsonLeaves(x, key, out, d + 1)) return false
-  }
-  return true
 }
 
 function verifyStampedBooleanPairRound(input: {

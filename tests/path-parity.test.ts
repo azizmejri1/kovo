@@ -1740,14 +1740,23 @@ test('path parity [verifyReceipt]: verifies all manifest receipt classes offline
       const exOrigin = ex.originOverride ?? origin
       const exRoute = pathAndQuery.split('?')[0] ?? '/'
       let hostBooleanPair: ReceiptTranscriptEntry['hostBooleanPair']
+      let requestJson = ex.requestJson
       if (pr.mintBooleanPair && ex.booleanPairArm) {
         const pair = getRoundBooleanPair(ex.booleanPairRound ?? 1, exOrigin, ex.method, exRoute)!
         hostBooleanPair = oracle.stampBooleanPairArm(pair, ex.booleanPairArm, {
           origin: exOrigin, method: ex.method, route: exRoute, param: pr.mintBooleanPair.param, exchangeId: ex.id,
         })
-        const parsed = new URL(pathAndQuery, 'http://kovo.invalid')
-        parsed.searchParams.set(pr.mintBooleanPair.param, hostBooleanPair.mintedValue)
-        pathAndQuery = `${parsed.pathname}${parsed.search}`
+        if (pr.mintBooleanPair.param.startsWith('body:')) {
+          // R3-05 W10: body params carry the minted value wherever the case places `{{hostBoolMinted}}` (incl. decoys).
+          const minted = hostBooleanPair.mintedValue
+          const fill = (n: unknown): unknown => n === '{{hostBoolMinted}}' ? minted : Array.isArray(n) ? n.map(fill)
+            : n && typeof n === 'object' ? Object.fromEntries(Object.entries(n).map(([k, v]) => [k, fill(v)])) : n
+          requestJson = fill(ex.requestJson)
+        } else {
+          const parsed = new URL(pathAndQuery, 'http://kovo.invalid')
+          parsed.searchParams.set(pr.mintBooleanPair.param, hostBooleanPair.mintedValue)
+          pathAndQuery = `${parsed.pathname}${parsed.search}`
+        }
       }
       const entryTimingChallenge = hostTimingChallenge && (ex.arm === 'control' || ex.arm === 'probe')
         ? oracle.stampTimingChallengeArm(hostTimingChallenge, ex.arm, { exchangeId: ex.id })
@@ -1764,7 +1773,7 @@ test('path parity [verifyReceipt]: verifies all manifest receipt classes offline
       const carrierText = [
         `${ex.method} ${pathAndQuery}`,
         ...Object.entries(reqHeaders).map(([k, v]) => `${k}: ${v}`),
-        ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : '',
+        requestJson !== undefined ? JSON.stringify(requestJson) : '',
       ].filter(Boolean).join('\n')
       entries.push({
         exchangeId: ex.id,
@@ -1798,7 +1807,7 @@ test('path parity [verifyReceipt]: verifies all manifest receipt classes offline
           },
           ...(json !== undefined ? { json } : {}),
           body,
-          ...(ex.requestJson !== undefined ? { requestJson: ex.requestJson } : {}),
+          ...(requestJson !== undefined ? { requestJson } : {}),
           requestHeaders: Object.keys(reqHeaders).length > 0 ? reqHeaders : null,
           responseHeaders,
         },

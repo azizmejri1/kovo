@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 87,
-    "totalBytes": 2686116,
+    "manifestFiles": 88,
+    "totalBytes": 2689053,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -498,7 +498,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/boolean-differential.ts": {
-      "bytes": 35505,
+      "bytes": 35590,
       "longLines": 1,
       "maxLineLength": 265,
       "is2xxCopies": 0,
@@ -518,6 +518,13 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/proof-kernel/json-leaf-path.ts": {
+      "bytes": 3344,
+      "longLines": 0,
+      "maxLineLength": 128,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/proof-kernel/publicness.ts": {
       "bytes": 34904,
       "longLines": 5,
@@ -533,7 +540,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 229348,
+      "bytes": 228856,
       "longLines": 91,
       "maxLineLength": 630,
       "is2xxCopies": 0,
