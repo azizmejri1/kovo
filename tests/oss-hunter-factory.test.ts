@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { parseComposeDocument, synthesizeComposeEnv } from '../src/server/compose-parse.ts'
 import { LabRunner, type DockerRunner } from '../src/server/lab-runner.ts'
@@ -30,6 +30,7 @@ import {
   loadOssCohortManifest,
   planOssCohort,
 } from '../src/server/runtime/lab/oss-target-catalog.ts'
+import { runFactory } from '../scripts/lib/oss-hunter-factory.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = join(import.meta.dirname, '..')
@@ -386,7 +387,7 @@ test('oss-hunter-factory.mjs --dry-run: plan, placement, air-gap phase argv, ref
         timeout: 20_000,
       },
     )
-  const res = run('--dry-run', '--json', '--verify-airgap')
+  const res = run('--dry-run', '--json')
   assert.equal(res.status, 0, res.stderr)
   const report = JSON.parse(res.stdout)
   assert.deepEqual(report.policy, { localOnly: true, autoSubmit: false })
@@ -399,5 +400,70 @@ test('oss-hunter-factory.mjs --dry-run: plan, placement, air-gap phase argv, ref
   assert.deepEqual(alpha.airgapPlan.build.slice(2, 4), ['--network', 'default'])
   assert.ok(alpha.airgapPlan.runtimeNetwork.includes('--internal'))
   assert.equal(existsSync(ledger), false, 'dry-run never writes the ledger')
+  const text = run('--dry-run')
+  assert.equal(text.status, 0, text.stderr)
+  assert.match(text.stdout, /phase-a: docker build --pull=false --network default/)
+  assert.match(text.stdout, /phase-b: docker network create .*--internal/)
   assert.equal(run('--dry-run', '--auto-submit').status, 2)
+})
+
+test('runFactory live: onboard -> scan -> post-scan air gap -> FS sentinel check -> stop + ledger', async t => {
+  const dir = scratch(t, 'kovo-ossf-live-')
+  mkdirSync(join(dir, 'a'))
+  writeFileSync(join(dir, 'a', 'SECURITY.md'), 'Report privately.\n')
+  writeFileSync(join(dir, 'a', 'Dockerfile'), 'FROM scratch\n')
+  writeFileSync(
+    join(dir, 'm.json'),
+    JSON.stringify({
+      cohort: 'demo',
+      targets: [{ repo: 'acme/alpha', sha: SHA_A, checkout: 'a', healthPath: '/health' }],
+    }),
+  )
+  const fake = fakeDocker(8080, '')
+  t.after(() => fake.close())
+  using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  const ledger = join(dir, 'ledger.json')
+  const lines: string[] = []
+  const code = await runFactory(
+    {
+      cohort: join(dir, 'm.json'),
+      ledger,
+      dryRun: false,
+      verifyAirgap: false,
+      json: true,
+      place: false,
+      scanCmd: 'test -n "$KOVO_LAB_ORIGIN" && echo scanned {runId}',
+    },
+    line => lines.push(line),
+    {
+      createLabRunner: async () =>
+        new LabRunner({ docker: fake.runner, stateDir: join(dir, 'state') }),
+    },
+  )
+  const report = JSON.parse(lines.join('\n'))
+  const row = report.targets[0]
+  assert.equal(code, 0, JSON.stringify(row.error ?? row.status))
+  assert.equal(row.status, 'scanned')
+  assert.equal(row.scanExitCode, 0)
+  assert.equal(row.airgap.ok, true, 'Phase-B air gap verified at onboarding')
+  assert.equal(row.postScanAirgap.ok, true, 'zero egress re-proven after the scan')
+  assert.deepEqual(row.sentinels, { writeTripped: false, writeEntries: 0, readLeaked: false })
+  assert.ok(
+    row.events.some((e: { kind: string }) => e.kind === 'oss_factory.sentinel.mounted'),
+    'sentinels minted + mounted',
+  )
+  assert.ok(
+    fake.calls.some(a => a[0] === 'container' && a[1] === 'rm'),
+    'lab containers stopped after the scan',
+  )
+  const mount = fake.calls
+    .flat()
+    .find(a => a.startsWith('type=bind,source=') && a.includes('kovo-lab-sentinel-'))
+  assert.ok(mount, 'sentinel bind mount passed to the runtime container')
+  const source = mount.slice('type=bind,source='.length, mount.indexOf(',target='))
+  assert.equal(existsSync(dirname(source)), false, 'sentinel host dir removed after the scan')
+  assert.deepEqual(
+    loadOssFactoryLedger(ledger).entries.map(e => [e.repo, e.status]),
+    [['acme/alpha', 'scanned']],
+  )
 })

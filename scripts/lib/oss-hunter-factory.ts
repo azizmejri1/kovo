@@ -18,9 +18,11 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { DockerRunner } from '../../src/server/lab-runner.ts'
 import type {
   LabAirgapVerification,
   LabTargetHandle,
+  StartLabTargetParams,
 } from '../../src/server/runtime/lab/lab-runner-types.ts'
 import {
   checkLabFsSentinels,
@@ -68,6 +70,22 @@ export interface FactoryOptions {
   only?: string
   node?: string
   scanCmd?: string
+}
+
+/** The slice of `LabRunner` the live onboarding path drives (tests inject a fake-Docker `LabRunner`). */
+export interface FactoryLabRunner {
+  startLabTarget(params: StartLabTargetParams): Promise<LabTargetHandle>
+  stopLabTarget(runId: string): Promise<void>
+  readonly supervisor: { docker: DockerRunner }
+}
+
+export interface FactoryDeps {
+  createLabRunner?: () => Promise<FactoryLabRunner>
+}
+
+async function defaultLabRunner(): Promise<FactoryLabRunner> {
+  const { LabRunner } = await import('../../src/server/lab-runner.ts')
+  return new LabRunner({ env: process.env })
 }
 
 type Placement =
@@ -170,9 +188,13 @@ function runScan(
   return { exitCode: res.status ?? FAIL_EXIT, stdout: res.stdout ?? '' }
 }
 
-async function scanLocal(plan: OssTargetPlan, opts: FactoryOptions, row: TargetRow): Promise<void> {
-  const { LabRunner } = await import('../../src/server/lab-runner.ts')
-  const runner = new LabRunner({ env: process.env })
+/** Live local path: onboard -> optional scan -> post-scan air-gap re-proof -> FS sentinel check -> stop + cleanup. */
+async function scanLocal(
+  plan: OssTargetPlan,
+  opts: FactoryOptions,
+  row: TargetRow,
+  runner: FactoryLabRunner,
+): Promise<void> {
   const runId = `oss-${plan.target.sha.slice(0, 12)}-${randomBytes(4).toString('hex')}`
   const events: NonNullable<TargetRow['events']> = []
   row.events = events
@@ -191,20 +213,23 @@ async function scanLocal(plan: OssTargetPlan, opts: FactoryOptions, row: TargetR
       stdout = scan.stdout
       row.scanExitCode = scan.exitCode
     }
-    if (opts.verifyAirgap) {
-      // Re-prove zero egress AFTER the scan: no container gained a network attachment while it ran.
-      row.postScanAirgap = await verifyLabAirgap(
-        (args, signal) => runner.supervisor.docker(args, signal),
-        {
-          networkName: onboarded.handle.networkName,
-          containerNames: onboarded.handle.containerNames,
-        },
-      )
-    }
+    // Re-prove zero egress AFTER the scan: no container gained a network attachment while it ran.
+    row.postScanAirgap = await verifyLabAirgap(
+      (args, signal) => runner.supervisor.docker(args, signal),
+      {
+        networkName: onboarded.handle.networkName,
+        containerNames: onboarded.handle.containerNames,
+      },
+    )
     row.sentinels = checkLabFsSentinels(onboarded.sentinel, stdout)
     const scanFailed = row.scanExitCode !== undefined && row.scanExitCode !== 0
-    const airgapFailed = row.postScanAirgap !== undefined && !row.postScanAirgap.ok
-    row.status = scanFailed || airgapFailed ? 'failed' : opts.scanCmd ? 'scanned' : 'onboarded'
+    const sentinelTripped = row.sentinels.writeTripped || row.sentinels.readLeaked
+    row.status =
+      scanFailed || !row.postScanAirgap.ok || sentinelTripped
+        ? 'failed'
+        : opts.scanCmd
+          ? 'scanned'
+          : 'onboarded'
   } finally {
     await runner.stopLabTarget(runId)
     removeLabFsSentinel(onboarded.sentinel)
@@ -245,6 +270,7 @@ function scanRemote(plan: OssTargetPlan, node: string, opts: FactoryOptions, row
 export async function runFactory(
   opts: FactoryOptions,
   log: (line: string) => void = line => process.stdout.write(`${line}\n`),
+  deps: FactoryDeps = {},
 ): Promise<number> {
   const manifest = loadOssCohortManifest(opts.cohort)
   const ledgerPath = resolve(opts.ledger ?? defaultOssFactoryLedgerPath(process.env.KOVO_STATE_DIR))
@@ -266,13 +292,13 @@ export async function runFactory(
     const placement = placeTarget(opts)
     row.placement = placement
     if (opts.dryRun) {
-      if (opts.verifyAirgap) {
-        row.airgapPlan = planOssLabPhases({
-          runId: 'oss-dry-run',
-          networkName: 'kovo-lab-dryrun',
-          target: plan.target,
-        })
-      }
+      // Every preflighted target gets its planned networked Phase-A build + `--internal` Phase-B network argv.
+      const dryRunId = `oss-dry-run-${plan.target.sha.slice(0, 12)}`
+      row.airgapPlan = planOssLabPhases({
+        runId: dryRunId,
+        networkName: `kovo-lab-${dryRunId}`,
+        target: plan.target,
+      })
       continue
     }
     if (placement.action !== 'place') {
@@ -280,7 +306,8 @@ export async function runFactory(
       continue
     }
     try {
-      if (placement.node === 'local') await scanLocal(plan, opts, row)
+      if (placement.node === 'local')
+        await scanLocal(plan, opts, row, await (deps.createLabRunner ?? defaultLabRunner)())
       else scanRemote(plan, placement.node, opts, row)
     } catch (err) {
       row.status = 'failed'
@@ -311,7 +338,12 @@ export async function runFactory(
   }
   if (opts.json) log(JSON.stringify(report, null, 2))
   else
-    for (const t of targets)
+    for (const t of targets) {
       log(`${t.repo}@${t.sha.slice(0, 12)} ${t.decision} ${t.status ?? t.placement?.action ?? ''}`)
+      if (t.airgapPlan) {
+        log(`  phase-a: docker ${t.airgapPlan.build.join(' ')}`)
+        log(`  phase-b: docker ${t.airgapPlan.runtimeNetwork.join(' ')}`)
+      }
+    }
   return failed > 0 ? FAIL_EXIT : 0
 }
