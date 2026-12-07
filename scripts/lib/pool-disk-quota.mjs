@@ -232,6 +232,10 @@ export function readUsageQuota({
     }
   const windows = claudeQuotaWindows(doc, now)
   const updatedAt = typeof doc?.updatedAt === 'string' ? doc.updatedAt : null
+  // Antigravity IDE (`agy-usage`) snapshots track the IDE's own quota, not first-party `claude` CLI sessions:
+  // surface the % for status, but never gate CLI dispatch on them unless explicitly opted in.
+  if (doc?.source === 'agy-usage' && env.KOVO_QUOTA_ENFORCE_AGY !== '1')
+    return { tier: 'full', ...windows, source: 'agy-usage-non-cli', updatedAt }
   return {
     tier: classifyQuotaTier(windows),
     ...windows,
