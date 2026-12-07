@@ -12,6 +12,7 @@ import {
   type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys,
   type TenantModelInfo
 } from '../data-access-obligations.ts'
+import type { FieldAuthorityFact } from '../restricted-field-premises.ts'
 
 type Op = OrmAccessSite['op']
 const MODEL_PARENT_TOKENS: readonly string[] = ['models.Model', 'Model', 'Base', 'DeclarativeBase', 'SQLModel', 'db.Model', 'TimeStampedModel', 'AbstractBaseUser']
@@ -238,4 +239,91 @@ export const pythonDjangoSqlaAdapter: OrmObligationAdapter = {
     }
     return { obligations, sites }
   },
+}
+
+// ---- field-authority facts (restricted-field premises; framework grammar only) --------------------------------------
+
+/** Declarative non-editable Django model / DRF serializer field kwargs. */
+const PY_NON_EDITABLE_RE = /\b(?:editable\s*=\s*False|auto_now(?:_add)?\s*=\s*True|read_only\s*=\s*True)\b/
+const PY_FIELD_DEF_RE = /^([ \t]+)([A-Za-z_]\w*)\s*(?::\s*[^=\n]+)?=\s*[\w.]*(?:Field|Column|column|Key)\(/gm
+const PY_META_LIST_RE = /^[ \t]+(read_only_fields|exclude|fields)\s*=\s*[[(]/gm
+/** Django ORM aggregate / expression calls whose `.update(field=...)` value is recomputed from persisted state. */
+const PY_AGGREGATE_CALLS: ReadonlySet<string> = new Set(['F', 'Count', 'Sum', 'Avg', 'Max', 'Min', 'Subquery', 'Coalesce'])
+
+interface PyClass { readonly name: string; readonly parents: string; readonly line: number; readonly indent: number }
+/** Enclosing class header of `line` (through a `Meta` block; through `def` bodies only when `throughDefs`). */
+function pyClassAt(lines: readonly string[], line: number, throughDefs = false): PyClass | undefined {
+  let threshold = pyIndent(lines[line - 1] ?? '')
+  for (let i = line - 2; i >= 0; i -= 1) {
+    const l = lines[i]!, t = l.trim(), ind = pyIndent(l)
+    if (!t || t.startsWith('#') || ind >= threshold) continue
+    const m = /^class\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?\s*:/.exec(t)
+    if (m && m[1] !== 'Meta') return { name: m[1]!, parents: m[2] ?? '', line: i + 1, indent: ind }
+    if (!m && !(throughDefs && /^(?:async\s+)?def\s/.test(t))) return undefined
+    threshold = ind
+  }
+  return undefined
+}
+const isPyModelClass = (c: PyClass): boolean =>
+  MODEL_PARENT_TOKENS.some(p => c.parents.split(',').map(x => x.trim()).includes(p)) && !c.parents.includes('BaseModel')
+const quotedNames = (s: string): string[] => [...s.matchAll(/["']([A-Za-z_]\w*)["']/g)].map(m => m[1]!)
+
+/** `model = X` inside the serializer / form class body opened at `cls`. */
+function serializerModel(lines: readonly string[], cls: PyClass): string | undefined {
+  for (const { text } of blockLines(lines, cls.line - 1, 200)) {
+    const m = /^\s+model\s*=\s*([A-Z]\w*)\s*$/.exec(text)
+    if (m) return m[1]
+  }
+  return undefined
+}
+
+/** Django / DRF field-authority facts: declarative non-editable markers, Meta allow / deny lists, aggregate recomputes. */
+export function collectDjangoFieldAuthorityFacts(files: readonly RepoSourceFile[]): FieldAuthorityFact[] {
+  const out: FieldAuthorityFact[] = [], modelFields = new Map<string, Set<string>>()
+  const metaLists: Array<{ kind: string; model: string; names: string[]; file: string; line: number }> = []
+  for (const f of files) {
+    if (f.ext !== '.py') continue
+    const lines = f.text.split('\n'), at = lineIndexer(f.text)
+    for (const m of f.text.matchAll(PY_FIELD_DEF_RE)) {
+      const line = at(m.index ?? 0), cls = pyClassAt(lines, line)
+      if (!cls) continue
+      const args = balancedSlice(f.text, (m.index ?? 0) + m[0].length - 1)
+      const model = isPyModelClass(cls) ? cls.name : serializerModel(lines, cls)
+      if (isPyModelClass(cls)) modelFields.set(cls.name, (modelFields.get(cls.name) ?? new Set()).add(m[2]!))
+      const marker = PY_NON_EDITABLE_RE.exec(args)?.[0]
+      if (!model || !marker) continue
+      out.push({ model, field: m[2]!, marker: 'declarative_non_editable', file: f.rel, line, grammar: marker })
+    }
+    for (const m of f.text.matchAll(PY_META_LIST_RE)) {
+      const line = at(m.index ?? 0), cls = pyClassAt(lines, line), model = cls ? serializerModel(lines, cls) : undefined
+      if (!model) continue
+      const names = quotedNames(balancedSlice(f.text, (m.index ?? 0) + m[0].length - 1))
+      metaLists.push({ kind: m[1]!, model, names, file: f.rel, line })
+    }
+    for (const m of f.text.matchAll(/(?<![\w.])([A-Z]\w*)\.objects\.[^\n]*?\.update\(/g)) {
+      const args = balancedSlice(f.text, (m.index ?? 0) + m[0].length - 1), line = at(m.index ?? 0)
+      for (const kw of kwargNames(args)) {
+        const call = /^([A-Za-z_]\w*)\(/.exec(kwargValue(args, kw) ?? '')?.[1]
+        if (!call || !PY_AGGREGATE_CALLS.has(call)) continue
+        out.push({ model: m[1]!, field: kw, marker: 'derived_recompute', file: f.rel, line, grammar: `${call}()` })
+      }
+    }
+    for (const m of f.text.matchAll(/^[ \t]+self\.([A-Za-z_]\w*)\s*=\s*([^\n]+)$/gm)) {
+      const line = at(m.index ?? 0), cls = pyClassAt(lines, line, true), rhs = m[2]!
+      const derived = rhs.includes('.aggregate(') || rhs.endsWith('.count()') || /\b(?:Count|Sum)\(/.test(rhs)
+      if (!cls || !isPyModelClass(cls) || !derived) continue
+      out.push({ model: cls.name, field: m[1]!, marker: 'derived_recompute', file: f.rel, line, grammar: 'aggregate' })
+    }
+  }
+  for (const l of metaLists) {
+    const fact = (field: string, marker: FieldAuthorityFact['marker']): FieldAuthorityFact =>
+      ({ model: l.model, field, marker, file: l.file, line: l.line, grammar: l.kind })
+    if (l.kind === 'read_only_fields') out.push(...l.names.map(n => fact(n, 'declarative_non_editable')))
+    else if (l.kind === 'exclude') out.push(...l.names.map(n => fact(n, 'declared_denylist')))
+    else if (l.names.length > 0) {
+      const declared = [...(modelFields.get(l.model) ?? [])]
+      out.push(...declared.filter(n => !l.names.includes(n)).map(n => fact(n, 'declared_allowlist_exclusion')))
+    }
+  }
+  return out
 }

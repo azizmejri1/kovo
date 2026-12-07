@@ -453,7 +453,7 @@ function yamlBlock(ls: YLine[], i: number, ind: number): [Yaml, number] {
   }
   return [obj, i]
 }
-function parseYamlSubset(src: string): Yaml | undefined {
+export function parseYamlSubset(src: string): Yaml | undefined {
   const ls = src
     .split('\n')
     .map(l => l.replace(/\s+#.*$/, '').replace(/\t/g, '  '))

@@ -20,11 +20,29 @@ import {
   collectDataAccessObligations,
   type DataAccessObligation,
   type GraphqlSdlOperation,
+  type RepoSourceIndex,
 } from '../discovery/audit/data-access-obligations.ts'
 import { walkRelRoots } from '../discovery/audit/sink-callgraph-binder.ts'
-import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
-import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
-import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
+import { collectPhpFieldAuthorityFacts } from '../discovery/audit/orm-adapters/php-laravel-eloquent.ts'
+import {
+  collectGoFieldAuthorityFacts,
+  collectJavaFieldAuthorityFacts,
+  collectRubyFieldAuthorityFacts,
+  POLYGLOT_ORM_ADAPTERS,
+} from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
+import {
+  collectDjangoFieldAuthorityFacts,
+  pythonDjangoSqlaAdapter,
+} from '../discovery/audit/orm-adapters/python-django-sqla.ts'
+import {
+  collectTsFieldAuthorityFacts,
+  tsPrismaTypeormAdapter,
+} from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
+import {
+  extractRestrictedFieldPremises,
+  type FieldAuthorityCollector,
+  type StaticRestrictedFieldPremise,
+} from '../discovery/audit/restricted-field-premises.ts'
 import {
   extractPolicyModel,
   type MissingRoleGuardLead,
@@ -59,6 +77,15 @@ const SESSION_ORM_ADAPTERS = [
   pythonDjangoSqlaAdapter,
   ...POLYGLOT_ORM_ADAPTERS,
 ]
+/** Per-adapter field-authority grammar collectors (restricted-field premises for the mass-assignment lane). */
+const SESSION_FIELD_AUTHORITY_COLLECTORS: readonly FieldAuthorityCollector[] = [
+  collectTsFieldAuthorityFacts,
+  collectDjangoFieldAuthorityFacts,
+  collectRubyFieldAuthorityFacts,
+  collectGoFieldAuthorityFacts,
+  collectJavaFieldAuthorityFacts,
+  collectPhpFieldAuthorityFacts,
+]
 
 export interface SessionStaticSurface {
   /** Deployed workspace scope of the mounted repo(s); `null` on black-box runs (no repo). */
@@ -71,6 +98,8 @@ export interface SessionStaticSurface {
   readonly diskSdlOperations: readonly GraphqlSdlOperation[]
   readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
+  /** Static restricted-field premises (OpenAPI read-only / closed input, ORM field authority joined with binds). */
+  readonly restrictedFieldPremises: readonly StaticRestrictedFieldPremise[]
   /** Read-only guarded / unguarded operation keys of the policy model (RBAC premise-miss coverage telemetry). */
   readonly policyOperationIndex: PolicyOperationIndex
   readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
@@ -100,6 +129,7 @@ function emptySurface(): SessionStaticSurface {
     diskSdlOperations: [],
     policyLeads: [],
     hostRolePremises: [],
+    restrictedFieldPremises: [],
     policyOperationIndex: buildPolicyOperationIndex(null),
     sinkHypotheses: [],
     sca: Promise.resolve([]),
@@ -163,14 +193,16 @@ export function buildSessionStaticSurface(
     null,
   )
   // Deployed roots only (the sink index's own walker): quarantined sibling apps never burn the obligation file budget.
+  const budgets = resolveDataAccessObligationScanBudgets({})
+  let sourceIndex: RepoSourceIndex | null = null
   const dataStage = degradeTo(
     attempt('session.data_access_obligations', () => {
-      const budgets = resolveDataAccessObligationScanBudgets({})
       const index = walkRelRoots(
         { repoDir, allowedRelRoots: allowedRelRoots ?? undefined },
         budgets,
         buildRepoSourceIndex,
       )
+      sourceIndex = index
       return collectDataAccessObligations(repoDir, {
         adapters: SESSION_ORM_ADAPTERS,
         scopingDiff: diffOrmQueryScoping,
@@ -182,6 +214,20 @@ export function buildSessionStaticSurface(
     null,
   )
   const diskSdlOperations = dataStage.value?.sdlOperations ?? []
+  // The obligation stage's bounded index (read through a closure: TS keeps the `let` un-narrowed there).
+  const premiseIndex = ((): RepoSourceIndex | null => sourceIndex)()
+  const premiseStage = degradeTo(
+    attempt('session.restricted_field_premises', () =>
+      extractRestrictedFieldPremises({
+        repoRoot: repoDir,
+        files: premiseIndex?.files ?? [],
+        obligations: dataStage.value?.obligations ?? [],
+        collectors: SESSION_FIELD_AUTHORITY_COLLECTORS,
+        budgets,
+      }),
+    ),
+    null,
+  )
   // Route-bound 0-2 hop sink hypotheses over the SAME scoped IR, disk SDL operations and Phase-0 action bindings.
   const sinkStage = degradeTo(
     attempt('session.sink_hypotheses', () =>
@@ -201,10 +247,27 @@ export function buildSessionStaticSurface(
     null,
   )
   reportDegradedStages(
-    [scopeStage, routeIrStage, policyStage, dataStage, sinkStage, projectionStage],
+    [scopeStage, routeIrStage, policyStage, dataStage, premiseStage, sinkStage, projectionStage],
     (message, detail) => event('session.advisory_stage.degraded', message, detail),
   )
 
+  const premiseReport = premiseStage.value
+  if (premiseReport) {
+    // Counts only: premise kinds, fact / spec totals, truncation (no fields, models, routes, or files).
+    event(
+      'discovery.restricted_field_premises_extracted',
+      `${premiseReport.premises.length} restricted-field premises extracted`,
+      {
+        count: premiseReport.premises.length,
+        byKind: { ...premiseReport.byKind },
+        fieldFacts: premiseReport.fieldFacts,
+        specFiles: premiseReport.specFiles,
+        truncated: premiseReport.truncated,
+        premisesDropped: premiseReport.premisesDropped,
+        collectorErrors: premiseReport.collectorErrors.length,
+      },
+    )
+  }
   const sinkReport = sinkStage.value
   if (sinkReport) {
     // Structured, secret-free bind telemetry: counts by hypothesis kind only (no routes, files, or sink text).
@@ -268,6 +331,7 @@ export function buildSessionStaticSurface(
     hostRolePremises: policyStage.value
       ? buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)
       : [],
+    restrictedFieldPremises: premiseReport?.premises ?? [],
     policyOperationIndex: buildPolicyOperationIndex(policyStage.value),
     sinkHypotheses: sinkReport?.hypotheses ?? [],
     sca,
@@ -282,6 +346,7 @@ export function buildSessionStaticSurface(
     ...serverActionPairingFunnel(serverActions.live),
     obligations: surface.obligations.length,
     policyLeads: surface.policyLeads.length,
+    restrictedFieldPremises: surface.restrictedFieldPremises.length,
     sinkHypotheses: surface.sinkHypotheses.length,
     staticRoutes: projectionStage.value?.projection.httpRoutes.length ?? 0,
     trpcProcedures: projectionStage.value?.projection.trpcProcedures.length ?? 0,
