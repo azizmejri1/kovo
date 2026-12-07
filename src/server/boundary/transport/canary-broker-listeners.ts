@@ -68,7 +68,7 @@ function toReadbackUrl(httpUrl: string, token: string): string {
   return httpUrl.includes(`/c/${token}`) ? httpUrl.replace(`/c/${token}`, `/r/${token}`) : httpUrl
 }
 
-function toReadbackJsonUrl(readbackUrl: string): string {
+export function toReadbackJsonUrl(readbackUrl: string): string {
   const qIdx = readbackUrl.indexOf('?')
   const base = qIdx >= 0 ? readbackUrl.slice(0, qIdx) : readbackUrl
   const query = qIdx >= 0 ? readbackUrl.slice(qIdx) : ''

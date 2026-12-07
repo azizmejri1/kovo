@@ -30,18 +30,16 @@ import {
 import {
   enrichOobHandleWithCanaries,
   mintOobSsrfCanaries,
-  renderOobSsrfPlaceholders,
   summarizeOobSsrfCanaries,
-  type OobSsrfCanaries,
 } from './oob-ssrf-canaries.ts'
 import {
   completeOobFinishArms,
-  executeOobObjectArms,
   oobReadbackBodiesOf,
   resolveOobVulnClass,
   settleOobKernelCustody,
 } from './prove-oob-kernel-custody.ts'
-import { resolveOobReadbackSpec, unpackOobFinishArgs } from './oob-ssrf-readback-step.ts'
+import { resolveOobReadbackSpec } from './oob-ssrf-readback-step.ts'
+import { oobProofTranscript, resumeOobFinishArms, runOobObjectArms } from './prove-oob-arms.ts'
 
 /** Extract an explicitly supplied persona field using the same key precedence as `normalizeArmTarget`. */
 function rawExplicitPersonaOf(spec: Record<string, unknown> | null): unknown {
@@ -152,13 +150,9 @@ export async function handleProveOob(
     const rawTarget =
       typeof args.inject === 'string'
         ? args.inject
-        : typeof injectRec?.path === 'string'
-          ? injectRec.path
-          : typeof injectRec?.url === 'string'
-            ? injectRec.url
-            : typeof injectRec?.target === 'string'
-              ? injectRec.target
-              : null
+        : ([injectRec?.path, injectRec?.url, injectRec?.target].find(
+            (v): v is string => typeof v === 'string',
+          ) ?? null)
     return host.scrubRecord(
       oobPrivilegedPersonaRejected(forbiddenPersona, {
         endpoint: rawTarget,
@@ -206,73 +200,18 @@ export async function handleProveOob(
     }
   }
 
-  let handle: { exchangeId: string; token: string; url: string; dnsHost: string }
-  let subscription: { subscriptionId?: string; createdAt?: number; status?: string }
-  let injection: ProveHttpExchangeResult | null = null
-  let inertTwin: ProveHttpExchangeResult | null = null
-  let probeReadback: ProveHttpExchangeResult | null = null
-  let controlReadback: ProveHttpExchangeResult | null = null
-  let injectionError: string | null = null
-  let ssrfCanaries: OobSsrfCanaries = { readback: null, imds: null }
-
-  if (phase === 'finish') {
-    const h = asRecord(args.handle)
-    if (!h || typeof h.exchangeId !== 'string' || typeof h.token !== 'string') {
-      throw new Error('prove.oob finish requires handle from prove.oob start.')
-    }
-    handle = {
-      exchangeId: h.exchangeId,
-      token: h.token,
-      url: String(h.url ?? ''),
-      dnsHost: String(h.dnsHost ?? ''),
-    }
-    subscription = (asRecord(args.subscription) ?? {}) as {
-      subscriptionId?: string
-      createdAt?: number
-      status?: string
-    }
-    ;({
-      injection,
-      inertControl: inertTwin,
-      probeReadback,
-      controlReadback,
-    } = unpackOobFinishArgs(args))
-    if (host.transcript.get(handle.exchangeId)) {
-      ssrfCanaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, args.handle, {
-        handle,
-        force: Boolean(h.readbackUrl || h.readbackJsonUrl || h.imdsUrl),
-      })
-    }
-    if (typeof args.injectionError === 'string' && args.injectionError) {
-      injectionError = args.injectionError
-    }
-  } else {
-    const started = await startOob()
-    handle = started.handle
-    subscription = started.subscription
-    ssrfCanaries = mintOobSsrfCanaries(host.canaryBroker, host.runId, oobVulnClass, args.inject, {
-      handle,
-    })
-    const defaultCanaryUrl = ssrfCanaries.readback?.url ?? handle.url
-    const render = (tpl: string) =>
-      renderOobSsrfPlaceholders(tpl, ssrfCanaries)
-        .split('{{canaryUrl}}')
-        .join(defaultCanaryUrl)
-        .split('{{canaryToken}}')
-        .join(handle.token)
-        .split('{{canaryHost}}')
-        .join(handle.dnsHost)
-    ;({ inertTwin, controlReadback, injection, probeReadback, injectionError } =
-      await executeOobObjectArms(host, {
-        injectSpec: args.inject,
-        readbackSpec,
-        render,
-        ssrfCanaries,
-        ...(explicitPersona ? { defaultPersona: explicitPersona } : {}),
-        immediateMs,
-        nonce,
-      }))
-  }
+  const arms =
+    phase === 'finish'
+      ? resumeOobFinishArms(host, args, oobVulnClass)
+      : await runOobObjectArms(host, args, await startOob(), {
+          readbackSpec,
+          explicitPersona,
+          immediateMs,
+          nonce,
+          oobVulnClass,
+        })
+  const { handle, subscription, injection, injectionError, ssrfCanaries } = arms
+  let { inertTwin, probeReadback, controlReadback } = arms
 
   // Catch privileged personas supplied via function-form `inject(handle)` (phase === 'finish') or opaque handles
   // whose grant roleLabel/privilege is elevated, only after confirming the handle belongs to this session.
@@ -386,15 +325,6 @@ export async function handleProveOob(
     ssrfCanaries,
     probeReadbackBody ? `${rawProbeBody ?? ''}\n${probeReadbackBody}` : rawProbeBody,
   )
-  const mintEntry = {
-    exchangeId: handle.exchangeId,
-    role: 'oob_mint',
-    personaHandle: null,
-    method: 'MINT',
-    pathAndQuery: '/',
-    status: null,
-    durationMs: 0,
-  }
   const handleUrls = enrichOobHandleWithCanaries(handle, ssrfCanaries)
   return host.scrubRecord({
     ok,
@@ -429,38 +359,11 @@ export async function handleProveOob(
           ? kernelCustody.reasonCode
           : 'oob',
     missingEvidence,
-    transcriptSummary: [
-      mintEntry,
-      ...(subscription.subscriptionId
-        ? [
-            {
-              ...mintEntry,
-              exchangeId: subscription.subscriptionId,
-              role: 'pending_oob',
-              method: 'SUBSCRIBE',
-              note: subscription.status ?? 'pending',
-            },
-          ]
-        : []),
-      ...(inertTwin ? [proofEntry('oob_inert_control', inertTwin)] : []),
-      ...(controlReadback ? [proofEntry('oob_control_readback', controlReadback)] : []),
-      ...(injection ? [proofEntry('oob_injection', injection)] : []),
-      ...(probeReadback ? [proofEntry('oob_probe_readback', probeReadback)] : []),
-      ...(wait.exchangeId
-        ? [
-            {
-              exchangeId: wait.exchangeId,
-              role: 'oob_wait',
-              personaHandle: null,
-              method: 'WAIT',
-              pathAndQuery: '/oob/wait',
-              status: null,
-              durationMs: 0,
-              note: hit ? 'hit' : 'no callback',
-            },
-          ]
-        : []),
-    ],
+    transcriptSummary: oobProofTranscript(
+      { ...arms, inertTwin, probeReadback, controlReadback },
+      wait.exchangeId,
+      hit,
+    ),
   })
 }
 

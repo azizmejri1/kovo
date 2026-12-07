@@ -6,6 +6,7 @@
  * secret or the synthetic IMDS credential token.
  */
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
+import { toReadbackJsonUrl } from '../../boundary/transport/canary-broker-listeners.ts'
 import type { VerifyCanaryBroker } from '../../verify-claims.ts'
 
 type SsrfCanaryBroker = VerifyCanaryBroker &
@@ -36,13 +37,6 @@ export interface OobSsrfCanaries {
 const IMDS_DOCUMENT_KEYS = ['AccessKeyId', 'SecretAccessKey', 'Token', 'Expiration'] as const
 const SSRF_CLASS_RE = /ssrf|outbound[-_\s]?fetch/i
 const SSRF_PLACEHOLDER_RE = /\{\{(?:readbackUrl|readbackJsonUrl|imdsUrl|imdsBaseUrl)\}\}/
-
-export function toReadbackJsonUrl(url: string): string {
-  const qIdx = url.indexOf('?')
-  const base = qIdx >= 0 ? url.slice(0, qIdx) : url
-  const query = qIdx >= 0 ? url.slice(qIdx) : ''
-  return base.toLowerCase().endsWith('.json') ? url : `${base}.json${query}`
-}
 
 /** SSRF-class OOB probes (or any inject template naming an SSRF placeholder) get readback + IMDS canaries. */
 export function mintOobSsrfCanaries(
