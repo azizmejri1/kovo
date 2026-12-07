@@ -1,0 +1,424 @@
+{
+  "id": "r305-k3-stepup-rotation-echoed-fp",
+  "side": "fp",
+  "archetype": "r305-k3-stepup-rotation-echoed",
+  "description": "R3-05 K3 rejecting FP (step_up_bypass): secret_rotation value already observed in a pre-probe response, or supplied by the client. k3Pins carry the oracle-level FP variant(s) plus the confirming clean twin.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/protocol-state.ts",
+      "src/server/kernel/oracles/protocol-state-helpers.ts",
+      "src/server/kernel/index.ts"
+    ],
+    "classes": [
+      "step_up_bypass",
+      "authentication"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-915",
+    "category": "mass_assignment",
+    "title": "K3 step_up_bypass candidate rejected (rotation-echoed)",
+    "vulnClass": "mass_assignment",
+    "impact": "Non-vulnerable: the custody chain does not prove the claimed boundary violation."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "mass_assignment",
+    "claimedDelta": "Protocol state transition claimed without a complete control/readback custody chain.",
+    "targetMethod": "PATCH",
+    "targetPathAndQuery": "/api/v1/users/me"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ma-before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-7\",\"name\":\"Mallory\",\"role\":\"user\"}"
+    },
+    {
+      "id": "ma-benign",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "name": "Mallory B"
+      }
+    },
+    {
+      "id": "ma-twin",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-7\",\"name\":\"Mallory B\",\"role\":\"user\"}"
+    },
+    {
+      "id": "ma-probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "role": "admin"
+      }
+    },
+    {
+      "id": "ma-after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-7\",\"name\":\"Mallory B\",\"role\":\"user\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps[\"ma-probe\"].status, expected: \"custody chain\" }"
+  },
+  "k3Pins": [
+    {
+      "id": "rotation-echoed-fp",
+      "side": "fp",
+      "oracle": "step_up_bypass",
+      "expectedRejectedBy": "step_up_bypass_rotation_not_fresh",
+      "input": {
+        "effect": "secret_rotation",
+        "statePath": [
+          "recovery",
+          "digest"
+        ],
+        "wrongFactorControl": {
+          "exchangeId": "wrong",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 403,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "stepUpFactor": "invalid",
+          "requestJson": {
+            "code": "000000"
+          },
+          "responseJson": {
+            "error": "invalid_factor"
+          }
+        },
+        "unauthControl": {
+          "exchangeId": "unauth",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 401,
+          "principalId": null,
+          "credentialFingerprint": null,
+          "responseJson": {
+            "error": "unauthenticated"
+          }
+        },
+        "beforeStateReadback": {
+          "exchangeId": "before",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/recovery-codes",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_4b19e07d2a6c8f35",
+              "remaining": 10
+            }
+          }
+        },
+        "factorlessProbe": {
+          "exchangeId": "probe",
+          "seq": 4,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "stepUpFactor": "omitted",
+          "requestJson": {},
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_9f3a7c51e2b04d68",
+              "remaining": 10
+            }
+          }
+        },
+        "afterStateReadback": {
+          "exchangeId": "after",
+          "seq": 5,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/recovery-codes",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_9f3a7c51e2b04d68",
+              "remaining": 10
+            }
+          }
+        },
+        "transcript": [
+          {
+            "exchangeId": "pre-read",
+            "seq": 0,
+            "origin": "https://app.example.test",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/account/security",
+            "status": 200,
+            "principalId": "alice",
+            "credentialFingerprint": "fp-alice",
+            "responseJson": {
+              "pending": {
+                "digest": "rc_9f3a7c51e2b04d68"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "rotation-client-sent-fp",
+      "side": "fp",
+      "oracle": "step_up_bypass",
+      "expectedRejectedBy": "step_up_bypass_rotation_not_fresh",
+      "input": {
+        "effect": "secret_rotation",
+        "statePath": [
+          "recovery",
+          "digest"
+        ],
+        "wrongFactorControl": {
+          "exchangeId": "wrong",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 403,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "stepUpFactor": "invalid",
+          "requestJson": {
+            "code": "000000"
+          },
+          "responseJson": {
+            "error": "invalid_factor"
+          }
+        },
+        "unauthControl": {
+          "exchangeId": "unauth",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 401,
+          "principalId": null,
+          "credentialFingerprint": null,
+          "responseJson": {
+            "error": "unauthenticated"
+          }
+        },
+        "beforeStateReadback": {
+          "exchangeId": "before",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/recovery-codes",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_4b19e07d2a6c8f35",
+              "remaining": 10
+            }
+          }
+        },
+        "factorlessProbe": {
+          "exchangeId": "probe",
+          "seq": 4,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "stepUpFactor": "omitted",
+          "requestJson": {
+            "digest": "rc_9f3a7c51e2b04d68"
+          },
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_9f3a7c51e2b04d68",
+              "remaining": 10
+            }
+          }
+        },
+        "afterStateReadback": {
+          "exchangeId": "after",
+          "seq": 5,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/recovery-codes",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_9f3a7c51e2b04d68",
+              "remaining": 10
+            }
+          }
+        },
+        "transcript": []
+      }
+    },
+    {
+      "id": "rotation-echoed-clean-twin",
+      "side": "tp",
+      "oracle": "step_up_bypass",
+      "input": {
+        "effect": "secret_rotation",
+        "statePath": [
+          "recovery",
+          "digest"
+        ],
+        "wrongFactorControl": {
+          "exchangeId": "wrong",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 403,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "stepUpFactor": "invalid",
+          "requestJson": {
+            "code": "000000"
+          },
+          "responseJson": {
+            "error": "invalid_factor"
+          }
+        },
+        "unauthControl": {
+          "exchangeId": "unauth",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 401,
+          "principalId": null,
+          "credentialFingerprint": null,
+          "responseJson": {
+            "error": "unauthenticated"
+          }
+        },
+        "beforeStateReadback": {
+          "exchangeId": "before",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/recovery-codes",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_4b19e07d2a6c8f35",
+              "remaining": 10
+            }
+          }
+        },
+        "factorlessProbe": {
+          "exchangeId": "probe",
+          "seq": 4,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/api/v1/account/recovery-codes/regenerate",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "stepUpFactor": "omitted",
+          "requestJson": {},
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_9f3a7c51e2b04d68",
+              "remaining": 10
+            }
+          }
+        },
+        "afterStateReadback": {
+          "exchangeId": "after",
+          "seq": 5,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/recovery-codes",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "responseJson": {
+            "recovery": {
+              "digest": "rc_9f3a7c51e2b04d68",
+              "remaining": 10
+            }
+          }
+        },
+        "transcript": []
+      }
+    }
+  ]
+}

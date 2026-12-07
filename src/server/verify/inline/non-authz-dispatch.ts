@@ -521,7 +521,7 @@ const normalizeCustodyOrigin = (value: string): string => {
 
 /** Host-chosen step-up arm roles; the factor tag is host-known because the host built each request itself. */
 export interface StepUpCustodyArms {
-  readonly effect: 'factor_removal' | 'resource_deletion'
+  readonly effect: 'factor_removal' | 'resource_deletion' | 'secret_rotation' | 'identity_rebind'
   readonly statePath: readonly string[]
   readonly wrongFactorControl: Readonly<HostExchangeFact>
   readonly unauthControl: Readonly<HostExchangeFact>
