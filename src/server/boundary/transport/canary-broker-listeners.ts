@@ -46,6 +46,8 @@ interface CanaryReply {
   contentType: string
   body: string
   token: string | null
+  /** Owned `prove.oob` handle token carried inside an IMDS URL (gets its own plain callback hit). */
+  carriedToken?: string
   receipt?: Pick<
     CanaryHit,
     'receiptKind' | 'responseBodyMode' | 'responseSecretSha256' | 'imdsCanaryTokenSha256'
@@ -63,6 +65,15 @@ const notFound = (token: string | null): CanaryReply => ({
   body: 'not found',
   token,
 })
+
+/** Single-URL carrier: `/i/<imdsToken>/<handleToken>/latest/...` also attributes the owned `prove.oob` handle. */
+const IMDS_CARRIED_HANDLE_RE = /^\/(kovo-canary-[a-f0-9]{24})(?=\/latest(?:\/|$))/i
+
+function splitImdsCarrier(subpath: string): { subpath: string; carriedToken: string | null } {
+  const m = IMDS_CARRIED_HANDLE_RE.exec(subpath)
+  if (!m?.[1]) return { subpath, carriedToken: null }
+  return { subpath: subpath.slice(m[0].length), carriedToken: m[1].toLowerCase() }
+}
 
 function toReadbackUrl(httpUrl: string, token: string): string {
   return httpUrl.includes(`/c/${token}`) ? httpUrl.replace(`/c/${token}`, `/r/${token}`) : httpUrl
@@ -293,7 +304,11 @@ export abstract class CanaryBrokerListenerBase {
       const subpath = pathname.toLowerCase().startsWith(prefix)
         ? pathname.slice(prefix.length)
         : pathname
-      return imdsReply(subpath || '/', method, token, plan)
+      const carrier = splitImdsCarrier(subpath)
+      const reply = imdsReply(carrier.subpath || '/', method, token, plan)
+      return carrier.carriedToken && carrier.carriedToken !== token
+        ? { ...reply, carriedToken: carrier.carriedToken }
+        : reply
     }
     if (
       !token &&
@@ -493,6 +508,16 @@ export abstract class CanaryBrokerListenerBase {
               timestamp: receivedTs,
             }
             this.appendHit(hit, { ipRateLimitChecked: true })
+            if (reply?.carriedToken) {
+              const {
+                receiptKind: _k,
+                responseBodyMode: _m,
+                responseSecretSha256: _r,
+                imdsCanaryTokenSha256: _i,
+                ...plain
+              } = hit
+              this.appendHit({ ...plain, token: reply.carriedToken }, { ipRateLimitChecked: true })
+            }
           }
         } catch {
           // Ignore malformed URLs on callback listener; still return benign 200.

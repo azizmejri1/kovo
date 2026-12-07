@@ -481,7 +481,7 @@ describe('SSRF Tier A & Tier B readback ergonomics through untouched oob_custody
           assert.ok(seenHandle, 'start handle delivered to function-form callback')
           assert.match(seenHandle.readbackUrl ?? '', /\/r\/kovo-canary-[a-f0-9]{24}$/)
           assert.match(seenHandle.readbackJsonUrl ?? '', /\/r\/kovo-canary-[a-f0-9]{24}\.json$/)
-          assert.match(seenHandle.imdsUrl ?? '', /\/i\/kovo-canary-[a-f0-9]{24}\/latest\//)
+          assert.match(seenHandle.imdsUrl ?? '', /\/i\/kovo-canary-[a-f0-9]{24}\/(?:kovo-canary-[a-f0-9]{24}\/)?latest\//)
           assert.equal(proof.confirmed, true, `${mode}: ${JSON.stringify(proof.missingEvidence)}`)
           assert.ok(proof.exchanges?.inertControl, `${mode}: host auto-paired inert control twin`)
           assert.equal(
