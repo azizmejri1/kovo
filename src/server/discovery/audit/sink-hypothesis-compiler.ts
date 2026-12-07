@@ -58,6 +58,7 @@ export type SinkEntrypointKind =
   | 'server_action'
   | 'trpc'
   | 'graphql'
+  | 'socketio'
   | 'polyglot_controller'
   | 'template'
 
