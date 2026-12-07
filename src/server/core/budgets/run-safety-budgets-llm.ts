@@ -39,8 +39,8 @@ export const TOOL_OUTPUT_BUDGET_BOUNDS = Object.freeze({
 } as const)
 
 export const SANDBOX_REPL_POOL_BOUNDS = Object.freeze({
-  defaultMax: 8,
-  hardMax: 16,
+  defaultMax: 16,
+  hardMax: 32,
   envKey: LLM_RUNTIME_ENV_KEYS.sandboxReplConcurrency,
 } as const)
 
@@ -170,3 +170,21 @@ export function resolveLlmTurnTimeoutBudgets(config: {
     totalTimeoutMs: Math.min(maxTotalTimeoutMs, Math.max(minTotalTimeoutMs, Math.floor(raw))),
   }
 }
+
+/**
+ * C26 W0: client-side AIMD in-flight governor per LLM profile (`runtime/llm/llm-concurrency-governor.ts`). The limit
+ * starts at `initialLimit`, shrinks multiplicatively (`floor(limit * decreaseFactor)`, never below `minLimit`) on a
+ * provider `429` / proactive burst cooldown (at most once per `decreaseCooldownMs`, so one burst of concurrent 429s
+ * counts once), and grows by `+1` after `increaseAfterCleanResponses` consecutive clean responses up to `maxLimit`.
+ * `permitMaxHoldMs` (2x the per-turn provider ceiling) reclaims a permit whose stream was abandoned unreleased; every
+ * reclaim is counted on the governor snapshot (`reclaimed`), never silent.
+ */
+export const LLM_CONCURRENCY_GOVERNOR_BOUNDS = Object.freeze({
+  initialLimit: 24,
+  minLimit: 4,
+  maxLimit: 32,
+  decreaseFactor: 0.6,
+  increaseAfterCleanResponses: 20,
+  decreaseCooldownMs: 1_000,
+  permitMaxHoldMs: 2 * LLM_TURN_TIMEOUT_BOUNDS.maxTotalTimeoutMs,
+} as const)

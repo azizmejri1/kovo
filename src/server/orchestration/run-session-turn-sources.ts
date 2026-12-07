@@ -19,6 +19,11 @@ import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
 import { armedRunSeedSurface } from '../engine/seed-surface.ts'
 import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
+import {
+  resolveSurfaceScaledConcurrency,
+  type SurfaceScaledConcurrency,
+  type SurfaceScaledConcurrencyInput,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
 import { runSessionPreSwarmStage, sessionEventSink } from './run-session-pre-swarm.ts'
 import type { RunSession, TurnSource } from './run-session.ts'
@@ -34,23 +39,47 @@ interface MatrixNoLlmRunSummary {
   readonly confirmedPersisted: number
 }
 
+/** Surface counts the asset pool scales with (`resolveSurfaceScaledConcurrency`). */
+export type V9AssetSurface = Omit<
+  SurfaceScaledConcurrencyInput,
+  'explicitOverride' | 'engineCeiling'
+>
+
+export interface V9AssetConcurrency {
+  readonly concurrency: number
+  readonly source: 'explicit' | 'env' | 'run' | 'surface'
+  /** Surface-density scaling (always computed for telemetry, even when an override wins). */
+  readonly surface: SurfaceScaledConcurrency
+}
+
 /**
  * Crown-Jewel Asset Owner pool width: explicit `workerConcurrencyOverride` > `KOVO_PHASE_B_CONCURRENCY` /
- * `KOVO_WORKER_CONCURRENCY` > a non-default (workload-scaled or operator-chosen, >= 2) `run.workerConcurrency`.
- * `undefined` keeps the engine's own default; the engine clamps whatever it receives to its own hard cap.
+ * `KOVO_WORKER_CONCURRENCY` > a non-default (workload-scaled or operator-chosen, >= 2) `run.workerConcurrency` >
+ * C26 W0 surface-density scaling (`base + floor(effectiveOps / 40)`, single-origin cap 24, multi-origin cap 32). Every
+ * source is clamped to `maxWorkerConcurrency`; a clamp of the surface value is reported as `surface.clampedBy`.
  */
 export function resolveV9AssetConcurrency(
   run: Pick<Run, 'workerConcurrency'>,
+  surface: V9AssetSurface,
   explicitOverride?: number,
   env?: NodeJS.ProcessEnv,
-): number | undefined {
-  if (explicitOverride !== undefined)
-    return Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(explicitOverride)))
+): V9AssetConcurrency {
+  const scaled = resolveSurfaceScaledConcurrency({
+    ...surface,
+    explicitOverride: explicitOverride !== undefined,
+    engineCeiling: maxWorkerConcurrency,
+  })
+  if (explicitOverride !== undefined) {
+    const concurrency = Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(explicitOverride)))
+    return { concurrency, source: 'explicit', surface: scaled }
+  }
   const fromEnv = parseEnvPhaseBConcurrencyOverride(env)
-  if (fromEnv !== undefined) return fromEnv
-  return run.workerConcurrency >= 2 && run.workerConcurrency !== defaultWorkerConcurrency
-    ? Math.min(maxWorkerConcurrency, Math.floor(run.workerConcurrency))
-    : undefined
+  if (fromEnv !== undefined) return { concurrency: fromEnv, source: 'env', surface: scaled }
+  if (run.workerConcurrency >= 2 && run.workerConcurrency !== defaultWorkerConcurrency) {
+    const concurrency = Math.min(maxWorkerConcurrency, Math.floor(run.workerConcurrency))
+    return { concurrency, source: 'run', surface: scaled }
+  }
+  return { concurrency: scaled.slots, source: 'surface', surface: scaled }
 }
 
 /** Live Option 7 engine turns; a seam that does not start is a hard failure, never a silent fallback. */
@@ -77,17 +106,36 @@ export function createLlmTurnSource(
         armedRunSeedSurface(session.run.id)?.only === true
           ? null
           : await runSessionPreSwarmStage(session, executed, { reserveForInvestigator: true })
-      const assetConcurrency = resolveV9AssetConcurrency(
+      const asset = resolveV9AssetConcurrency(
         session.run,
+        {
+          endpoints: session.routes.length,
+          sdlOperations: session.sdlOperations.length,
+          serverActions: session.runtimeServerActions.length,
+          origins: session.approvedOrigins.length,
+        },
         concurrency?.explicitOverride,
         concurrency?.env,
+      )
+      sessionEventSink(session)(
+        'swarm.scaled_concurrency_slots',
+        `Swarm asset pool width ${asset.concurrency} (${asset.source}).`,
+        {
+          slots: asset.concurrency,
+          source: asset.source,
+          surfaceSlots: asset.surface.slots,
+          surfaceScaled: asset.surface.scaled,
+          effectiveOps: asset.surface.effectiveOps,
+          cap: asset.surface.cap,
+          clampedBy: asset.surface.clampedBy,
+        },
       )
       const seam = buildV9LiveSeam(session, {
         ...(preSwarm ? { preSwarm: preSwarm.handoff } : {}),
         executed,
       })
       const started = maybeRunV9Option7Engine(
-        assetConcurrency !== undefined ? { ...seam, assetConcurrency } : seam,
+        { ...seam, assetConcurrency: asset.concurrency },
         session.run,
       )
       if (started === null)

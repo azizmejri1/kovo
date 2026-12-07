@@ -8,6 +8,7 @@
  *   - Bounded concurrency and bounded queue depth (fail-closed backpressure)
  *   - Idle workers are `unref()`'d so they never pin process shutdown
  */
+import { cpus } from 'node:os'
 import { isMainThread, workerData } from 'node:worker_threads'
 import { resolveAppAsset } from '../app-paths.ts'
 import type { ParsedComposeDocument } from '../../compose-parse.ts'
@@ -66,10 +67,13 @@ const routedPools = new Map<string, UntrustedComputePool>()
 const HOST_COMPUTE_WORKER_ROLE = 'kovo-host-compute'
 const DEFAULT_POST_GRAPH_TASK_TIMEOUT_MS = 10_000
 
-/** Host-compute lane limits shared by repo search and post-ProgramGraph scanners (`R4-H-15`, `R4-H-16`). */
+/**
+ * Host-compute lane limits shared by repo search and post-ProgramGraph scanners (`R4-H-15`, `R4-H-16`). C26 W0: the
+ * thread lane scales with host cores (one isolate per core, at most 8 so a wide swarm never oversubscribes the host).
+ */
 const HOST_COMPUTE_POOL_OPTIONS: Readonly<UntrustedComputePoolOptions> = Object.freeze({
   isolation: 'thread',
-  maxConcurrency: 4,
+  maxConcurrency: Math.max(1, Math.min(8, cpus().length)),
   defaultTimeoutMs: DEFAULT_POST_GRAPH_TASK_TIMEOUT_MS,
   maxPayloadBytes: MAX_UNTRUSTED_PAYLOAD_BYTES_CAP,
   resourceLimits: {

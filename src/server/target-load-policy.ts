@@ -42,11 +42,11 @@ export const TARGET_LOAD_POLICY_DEFAULTS = {
   /** Per-origin concurrent in-flight HTTP cap for external/public hosts (polite bound). */
   externalOriginMaxInFlight: 4,
   /** Per-origin concurrent in-flight HTTP cap for loopback / authorized local-lab origins. */
-  loopbackOriginMaxInFlight: 12,
+  loopbackOriginMaxInFlight: 24,
   /** Per-origin RPS ceiling for external/public hosts. */
   externalOriginMaxRps: 20,
   /** Per-origin RPS ceiling for loopback / authorized local-lab origins. */
-  loopbackOriginMaxRps: 100,
+  loopbackOriginMaxRps: 200,
   /** Default per-origin RPS when a grant does not specify one. */
   defaultMaxRpsPerOrigin,
   /** Conservative default per-origin RPS for Tier-3 grants when unspecified. */
@@ -82,9 +82,9 @@ export const TARGET_LOAD_POLICY_DEFAULTS = {
 /** Hard finite ceilings that env or caller overrides may never exceed. */
 export const TARGET_LOAD_POLICY_HARD_CEILINGS = {
   externalOriginMaxInFlight: 4,
-  loopbackOriginMaxInFlight: 24,
+  loopbackOriginMaxInFlight: 32,
   externalOriginMaxRps: 20,
-  loopbackOriginMaxRps: 100,
+  loopbackOriginMaxRps: 200,
   externalApexMaxRps: 200,
   externalIpMaxRps: 200,
   externalIpMaxInFlight: 32,
@@ -200,7 +200,7 @@ function clampedKnob(
 
 /**
  * Per-origin concurrent in-flight request ceiling. External origins stay bounded at 4;
- * loopback / authorized local-lab origins scale up to 12 (configurable up to 24).
+ * loopback / authorized local-lab origins scale up to 24 (configurable up to 32).
  */
 export function resolveBrokerPerOriginConcurrencyCap(
   origin: string,
@@ -224,7 +224,7 @@ export function resolveBrokerPerOriginConcurrencyCap(
   )
 }
 
-/** Per-origin RPS ceiling: polite cap (20) on external targets, higher ceiling (100) on loopback/local-lab. */
+/** Per-origin RPS ceiling: polite cap (20) on external targets, higher ceiling (200) on loopback/local-lab. */
 export function resolveBrokerPerOriginRpsCap(
   origin: string,
   requestedRps: number,

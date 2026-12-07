@@ -21,7 +21,7 @@ export const defaultLabBudgetRequests = 0
 // never the binding constraint (the wall clock, USD cap and completion still end the run).
 export const maxBudgetRequests = 250_000
 export const defaultMaxRpsPerOrigin = 10
-export const maxRpsPerOriginCeiling = 100
+export const maxRpsPerOriginCeiling = 200
 export const defaultWorkerConcurrency = 6
 export const maxWorkerConcurrency = 16
 

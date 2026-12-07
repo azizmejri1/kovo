@@ -32,10 +32,10 @@ function makeExternalGrant(origins: readonly string[], opts: Partial<Grant> = {}
 
 test('default RPS and external concurrency constants are raised safely while keeping ceilings and 429 backoff intact', async () => {
   assert.equal(defaultMaxRpsPerOrigin, 10)
-  assert.equal(maxRpsPerOriginCeiling, 100)
+  assert.equal(maxRpsPerOriginCeiling, 200)
   assert.equal(EXTERNAL_ORIGIN_MAX_IN_FLIGHT, 4)
   assert.equal(EXTERNAL_ORIGIN_MAX_RPS_CAP, 20)
-  assert.equal(LOOPBACK_ORIGIN_MAX_RPS_CAP, 100)
+  assert.equal(LOOPBACK_ORIGIN_MAX_RPS_CAP, 200)
   assert.equal(EXTERNAL_APEX_MAX_RPS_CAP, 45)
   assert.equal(resolveBrokerPerOriginConcurrencyCap('https://api.example.test'), 4)
   assert.equal(resolveBrokerPerOriginRpsCap('https://api.example.test', 50), 20)

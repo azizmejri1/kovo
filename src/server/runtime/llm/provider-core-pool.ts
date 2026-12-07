@@ -31,6 +31,7 @@ import {
   type ProviderOptions,
 } from './provider-core-options.ts'
 import { buildSingleStreamImpl, providerWithHost } from './provider-core-stream.ts'
+import { llmConcurrencyGovernorFor } from './llm-concurrency-governor.ts'
 import { noteProfileCooldownHandoff, resolveSecretSource } from './provider-stream.ts'
 import type { ProviderResponseCooldown } from './provider-transport-hooks.ts'
 import { noteLatestProviderFailureForProfile } from './retry-backoff.ts'
@@ -66,6 +67,9 @@ function reportPoolCandidateFailureHelper(
   session: string | null,
 ): void {
   const { recordedAt: nowMs, cooldownUntilMs } = pool.noteFailure(candidate.id, typed)
+  // C26 W0: provider back-pressure shrinks the profile's AIMD in-flight limit.
+  if (typed.status === 429 || typed.kind === 'rate_limited')
+    llmConcurrencyGovernorFor(candidate.id).noteThrottle('http_429')
   circuitRouter.recordFailure(
     candidate.id,
     { kind: typed.kind, status: typed.status, retryAfterMs: typed.retryAfterMs, hard: typed.hard },
@@ -171,154 +175,173 @@ async function* runPoolCallAttempts(
     }
 
     let attempt = 0
+    const governor = llmConcurrencyGovernorFor(candidate.id)
     for (;;) {
-      const attemptTelemetryState = emitTelemetry ? { recorded: false } : undefined
-      const attemptFailureState: { error?: ProviderFailureError } = {}
-      const attemptBurstCooldownState: { cooldown?: ProviderResponseCooldown } = {}
-      const built = buildSingleStreamImpl(
-        host,
-        candidate,
-        scenario,
-        poolOptions,
-        callCounter,
-        candidate.id,
-        {
-          chargeLogicalTurn: false,
-          retryTransientInFetch: false,
-          attemptFailureState,
-          attemptBurstCooldownState,
-          ...(attemptTelemetryState ? { attemptTelemetryState } : {}),
-        },
-      )
-      const candidateOpts = { ...sOpts, apiKey: candidate.key }
-      const stream = built.implementation[method](built.model, transcript, candidateOpts)
-      let emitted = false
-      let retrySame = false
-      let retryWaitMs = 0
-      let failedOver = false
-
-      const resolveTypedFailure = (
-        errOrMsg: unknown,
-        hasEmitted: boolean,
-      ): ProviderFailureError | null =>
-        attemptFailureState.error
-          ? withProviderFailureContext(attemptFailureState.error, {
-              emitted: hasEmitted,
-              profileId: candidate.id,
-            })
-          : host.classifyProviderFailure(errOrMsg, { emitted: hasEmitted, profileId: candidate.id })
-
+      // C26 W0: one AIMD permit per in-flight attempt; released before any retry backoff and on every exit path.
+      const releasePermit = await governor.acquire(options.signal).catch((abortErr: unknown) => {
+        if (callBox) callBox.thrown = abortErr
+        throw abortErr
+      })
       try {
-        for await (const event of stream) {
-          if (event.type === 'error' && !emitted) {
-            const msg = String(
-              (event as { error?: { errorMessage?: string } }).error?.errorMessage ?? 'Model error',
-            )
-            const typed = resolveTypedFailure(msg, false)
+        const attemptTelemetryState = emitTelemetry ? { recorded: false } : undefined
+        const attemptFailureState: { error?: ProviderFailureError } = {}
+        const attemptBurstCooldownState: { cooldown?: ProviderResponseCooldown } = {}
+        const built = buildSingleStreamImpl(
+          host,
+          candidate,
+          scenario,
+          poolOptions,
+          callCounter,
+          candidate.id,
+          {
+            chargeLogicalTurn: false,
+            retryTransientInFetch: false,
+            attemptFailureState,
+            attemptBurstCooldownState,
+            ...(attemptTelemetryState ? { attemptTelemetryState } : {}),
+          },
+        )
+        const candidateOpts = { ...sOpts, apiKey: candidate.key }
+        const stream = built.implementation[method](built.model, transcript, candidateOpts)
+        let emitted = false
+        let retrySame = false
+        let retryWaitMs = 0
+        let failedOver = false
+
+        const resolveTypedFailure = (
+          errOrMsg: unknown,
+          hasEmitted: boolean,
+        ): ProviderFailureError | null =>
+          attemptFailureState.error
+            ? withProviderFailureContext(attemptFailureState.error, {
+                emitted: hasEmitted,
+                profileId: candidate.id,
+              })
+            : host.classifyProviderFailure(errOrMsg, {
+                emitted: hasEmitted,
+                profileId: candidate.id,
+              })
+
+        try {
+          for await (const event of stream) {
+            if (event.type === 'error' && !emitted) {
+              const msg = String(
+                (event as { error?: { errorMessage?: string } }).error?.errorMessage ??
+                  'Model error',
+              )
+              const typed = resolveTypedFailure(msg, false)
+              if (typed && pool.canFailover(typed)) {
+                reportPoolCandidateFailure(candidate, typed, circuitSession)
+                lastError = typed
+                if (callBox) callBox.lastFailure = typed
+                failedOver = true
+                const plannedWaitMs = planRetryMs(typed, idx, attempt)
+                if (plannedWaitMs !== null) {
+                  transientAttempts++
+                  attempt++
+                  retrySame = true
+                  retryWaitMs = plannedWaitMs
+                }
+                recordPoolAttemptFailure(
+                  candidate,
+                  attemptTelemetryState,
+                  retrySame || idx + 1 < ordered.length,
+                )
+                break
+              }
+            }
+            emitted = true
+            yield event
+          }
+
+          if (retrySame) {
+            releasePermit()
+            if (retryWaitMs > 0) await delay(retryWaitMs, undefined, { signal: options.signal })
+            continue
+          }
+          if (failedOver) break
+
+          const res = await stream.result()
+          if (!emitted && res.stopReason === 'error') {
+            const typed = resolveTypedFailure(res.errorMessage ?? 'Model error', false)
             if (typed && pool.canFailover(typed)) {
               reportPoolCandidateFailure(candidate, typed, circuitSession)
               lastError = typed
               if (callBox) callBox.lastFailure = typed
-              failedOver = true
-              const plannedWaitMs = planRetryMs(typed, idx, attempt)
-              if (plannedWaitMs !== null) {
-                transientAttempts++
-                attempt++
-                retrySame = true
-                retryWaitMs = plannedWaitMs
-              }
+              const waitMs = planRetryMs(typed, idx, attempt)
               recordPoolAttemptFailure(
                 candidate,
                 attemptTelemetryState,
-                retrySame || idx + 1 < ordered.length,
+                waitMs !== null || idx + 1 < ordered.length,
               )
-              break
+              if (waitMs === null) break
+              transientAttempts++
+              attempt++
+              releasePermit()
+              if (waitMs > 0) await delay(waitMs, undefined, { signal: options.signal })
+              continue
             }
           }
-          emitted = true
-          yield event
-        }
-
-        if (retrySame) {
-          if (retryWaitMs > 0) await delay(retryWaitMs, undefined, { signal: options.signal })
+          if (res.stopReason === 'error') {
+            const midTyped = resolveTypedFailure(res.errorMessage ?? 'Model error', emitted)
+            if (midTyped && callBox) callBox.lastFailure = midTyped
+            recordPoolAttemptFailure(candidate, attemptTelemetryState, false)
+          } else if (attemptBurstCooldownState.cooldown) {
+            governor.noteThrottle('burst_cooldown')
+            noteCandidateSuccess(
+              candidate.id,
+              circuitSession,
+              notifyProactiveBurstCooldown(
+                candidate.id,
+                200,
+                attemptBurstCooldownState.cooldown,
+                options.onProfileFailure,
+              ),
+            )
+          } else {
+            governor.noteSuccess()
+            noteCandidateSuccess(candidate.id, circuitSession) // E2-A: closes the candidate pool-locally and pins the now-warm profile.
+            options.onProfileSuccess?.(candidate.id)
+          }
+          return res
+        } catch (error) {
+          if (emitted) {
+            const typed = resolveTypedFailure(error, true)
+            const finalErr = typed ?? error
+            if (callBox) {
+              callBox.thrown = finalErr
+              if (typed) callBox.lastFailure = typed
+            }
+            throw finalErr
+          }
+          const typed = resolveTypedFailure(error, false)
+          if (!typed || !pool.canFailover(typed)) {
+            recordPoolAttemptFailure(candidate, attemptTelemetryState, false)
+            const finalErr = typed ?? error
+            if (callBox) {
+              callBox.thrown = finalErr
+              if (typed) callBox.lastFailure = typed
+            }
+            throw finalErr
+          }
+          reportPoolCandidateFailure(candidate, typed, circuitSession)
+          lastError = typed
+          if (callBox) callBox.lastFailure = typed
+          const waitMs = planRetryMs(typed, idx, attempt)
+          recordPoolAttemptFailure(
+            candidate,
+            attemptTelemetryState,
+            waitMs !== null || idx + 1 < ordered.length,
+          )
+          if (waitMs === null) break
+          transientAttempts++
+          attempt++
+          releasePermit()
+          if (waitMs > 0) await delay(waitMs, undefined, { signal: options.signal })
           continue
         }
-        if (failedOver) break
-
-        const res = await stream.result()
-        if (!emitted && res.stopReason === 'error') {
-          const typed = resolveTypedFailure(res.errorMessage ?? 'Model error', false)
-          if (typed && pool.canFailover(typed)) {
-            reportPoolCandidateFailure(candidate, typed, circuitSession)
-            lastError = typed
-            if (callBox) callBox.lastFailure = typed
-            const waitMs = planRetryMs(typed, idx, attempt)
-            recordPoolAttemptFailure(
-              candidate,
-              attemptTelemetryState,
-              waitMs !== null || idx + 1 < ordered.length,
-            )
-            if (waitMs === null) break
-            transientAttempts++
-            attempt++
-            if (waitMs > 0) await delay(waitMs, undefined, { signal: options.signal })
-            continue
-          }
-        }
-        if (res.stopReason === 'error') {
-          const midTyped = resolveTypedFailure(res.errorMessage ?? 'Model error', emitted)
-          if (midTyped && callBox) callBox.lastFailure = midTyped
-          recordPoolAttemptFailure(candidate, attemptTelemetryState, false)
-        } else if (attemptBurstCooldownState.cooldown) {
-          noteCandidateSuccess(
-            candidate.id,
-            circuitSession,
-            notifyProactiveBurstCooldown(
-              candidate.id,
-              200,
-              attemptBurstCooldownState.cooldown,
-              options.onProfileFailure,
-            ),
-          )
-        } else {
-          noteCandidateSuccess(candidate.id, circuitSession) // E2-A: closes the candidate pool-locally and pins the now-warm profile.
-          options.onProfileSuccess?.(candidate.id)
-        }
-        return res
-      } catch (error) {
-        if (emitted) {
-          const typed = resolveTypedFailure(error, true)
-          const finalErr = typed ?? error
-          if (callBox) {
-            callBox.thrown = finalErr
-            if (typed) callBox.lastFailure = typed
-          }
-          throw finalErr
-        }
-        const typed = resolveTypedFailure(error, false)
-        if (!typed || !pool.canFailover(typed)) {
-          recordPoolAttemptFailure(candidate, attemptTelemetryState, false)
-          const finalErr = typed ?? error
-          if (callBox) {
-            callBox.thrown = finalErr
-            if (typed) callBox.lastFailure = typed
-          }
-          throw finalErr
-        }
-        reportPoolCandidateFailure(candidate, typed, circuitSession)
-        lastError = typed
-        if (callBox) callBox.lastFailure = typed
-        const waitMs = planRetryMs(typed, idx, attempt)
-        recordPoolAttemptFailure(
-          candidate,
-          attemptTelemetryState,
-          waitMs !== null || idx + 1 < ordered.length,
-        )
-        if (waitMs === null) break
-        transientAttempts++
-        attempt++
-        if (waitMs > 0) await delay(waitMs, undefined, { signal: options.signal })
-        continue
+      } finally {
+        releasePermit()
       }
     }
   }

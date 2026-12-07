@@ -23,6 +23,9 @@ import type {
 import type { Run, Store } from '../store.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
+import { isNonAuthzOracle, NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
+import type { HostExchangeFact } from '../host-fact-log.ts'
+import { llmConcurrencyGovernorTotals } from '../runtime/llm/llm-concurrency-governor.ts'
 import { hostOobCollectorFromBroker } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import {
   mintTenancyCanaryIntoLedger,
@@ -117,7 +120,11 @@ import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveSwarmContextBudget } from './swarm-worker.ts'
 import { createSessionLeadTap, factLogExchangeResolver, settleVerifyFindingRejection } from './verify-reject-leads.ts'
 import { createWeakPermPivot } from './rbac-weak-perm-pivot.ts'
-import { tenantCustodyKeysForActors, withTenantCustodyLease, type TenantCustodyActor } from '../verify/inline/tenant-custody-lease.ts'
+import {
+  resolveVerifyCustodyLeaseKeys, tenantCustodyKeysForActors, verifyCustodyTerminalOf, withTenantCustodyLease,
+  type TenantCustodyActor, type TenantCustodyLease, type VerifyCustodyLeasePlan, type VerifyCustodyOracleClass,
+  type VerifyCustodyTerminal,
+} from '../verify/inline/tenant-custody-lease.ts'
 import type { PolicyOperationIndex } from '../verify/inline/role-premise-coverage.ts'
 
 export {
@@ -400,13 +407,17 @@ export function buildV9LiveSeam(
 
   // C20 + C25: sorted (origin, tenant) custody over EVERY tenant the witness replay may act as — the cited actors plus
   // the back-resolved / factory-minted victim tenants admitted on the cited origins (Mode D: every approved origin).
-  const verifyFindingCustodyKeys = (args: VerifyFindingArgs): string[] => {
-    const cited = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
-    return participatingTenantCustodyKeys([
-      ...(args.reproducer ?? []).map(step => ({ origin: step.origin, principalId: step.principalId })),
-      ...factLog.orderedExchanges(cited).map(ex => ({ origin: ex.origin, principalId: ex.actor })),
-    ], grant.personas ?? new Map(), args.script?.trim() ? [...approvedOrigins] : [])
-  }
+  // C26 W0: 3-tier custody (none / entity_op / origin_tenant_global) replaces the all-persona origin-wide serializer.
+  const custodyGate = createVerifyCustodyGate(host.tenantCustodyLease, host.signal, onEvent, (args, cited) =>
+    resolveVerifyCustodyLeaseKeys({
+      oracleClass: verifyCustodyOracleClass(args.oracle),
+      terminal: verifyFindingCustodyTerminal(args, cited, id => factLog.getExchange(id)),
+      tenantKeys: participatingTenantCustodyKeys([
+        ...(args.reproducer ?? []).map(step => ({ origin: step.origin, principalId: step.principalId })),
+        ...factLog.orderedExchanges(cited).map(ex => ({ origin: ex.origin, principalId: ex.actor })),
+      ], grant.personas ?? new Map(), args.script?.trim() ? [...approvedOrigins] : []),
+    }))
+  const reportGovernor = createLlmGovernorRunReporter(onEvent)
   // P0 #3: a script proof's persisted terminal endpoint (keyed by findingId) re-attached to the verify_finding verdict,
   // so attribution never falls back to whichever exchange happened to be recorded last.
   const scriptProofEndpoints = createScriptProofEndpointTracker()
@@ -428,8 +439,7 @@ export function buildV9LiveSeam(
       })
       return gated
     }
-    let out = scriptProofEndpoints.attach(await withTenantCustodyLease(
-      host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
+    let out = scriptProofEndpoints.attach(await custodyGate(args, citedIds, () => executeVerifyFinding(args, {
       factLog, personas: grant.personas ?? new Map(), runId: run.id, repoRoot: v9RepoDir,
       entityFactory: entityFactory.port, personaLedger, observedTenantHeaders: observedTenantHeaders(),
       allowedOrigins: [...approvedOrigins],
@@ -466,7 +476,7 @@ export function buildV9LiveSeam(
       oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
-    } satisfies LiveVerifyFindingDeps), host.signal))
+    } satisfies LiveVerifyFindingDeps)))
     const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges,
       session.staticSurface?.policyOperationIndex, lookupFactExchange) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {
@@ -494,6 +504,7 @@ export function buildV9LiveSeam(
     const hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
     const markComplete = !failedError || reason === 'budget_exhausted' || reason === 'timed_out' || hasProgress
     const { confirmedPersisted: confirmed, probesSent: probes } = metrics
+    reportGovernor()
     const outcome = !failedError
       ? `Kovo Swarm completed (${confirmed} confirmed finding(s), ${probes} probe(s), ${reason}).`
       : markComplete ? `Kovo Swarm finished with partial progress (${confirmed} confirmed, ${probes} probe(s)): ${failedError.slice(0, 180)}` : failedError
@@ -581,6 +592,86 @@ export function participatingTenantCustodyKeys(
     [...actors, ...victims],
     personas as Parameters<typeof tenantCustodyKeysForActors>[1],
   )
+}
+
+/** C26 W0: run one `verify_finding` under its tiered custody plan (Tier 0 lock-free), emitting the grant telemetry. */
+function createVerifyCustodyGate(
+  lease: TenantCustodyLease,
+  signal: AbortSignal,
+  onEvent: (kind: string, message: string, detail: Record<string, unknown>) => void,
+  plan: (args: VerifyFindingArgs, cited: readonly string[]) => VerifyCustodyLeasePlan,
+): <T>(args: VerifyFindingArgs, cited: readonly string[], fn: () => Promise<T>) => Promise<T> {
+  const grants = { none: 0, entity_op: 0, origin_tenant_global: 0 }
+  let inFlight = 0
+  return async (args, cited, fn) => {
+    const custody = plan(args, cited)
+    const body = async () => {
+      grants[custody.tier]++
+      inFlight++
+      onEvent('custody.entity_scoped_parallel_grants', `verify_finding custody ${custody.tier}`, {
+        tier: custody.tier, exclusiveKeys: custody.exclusiveKeys.length, sharedKeys: custody.sharedKeys.length,
+        concurrentVerifies: inFlight, grants: { ...grants }, oracleId: args.oracle ?? null,
+      })
+      try { return await fn() } finally { inFlight-- }
+    }
+    return custody.tier === 'none' ? body()
+      : withTenantCustodyLease(lease, custody.exclusiveKeys, body, signal, { shared: custody.sharedKeys })
+  }
+}
+
+/** C26 W0: AIMD LLM governor deltas since seam build, reported as structured run events at run end. */
+function createLlmGovernorRunReporter(
+  onEvent: (kind: string, message: string, detail: Record<string, unknown>) => void,
+): () => void {
+  const base = llmConcurrencyGovernorTotals()
+  return () => {
+    const gov = llmConcurrencyGovernorTotals()
+    onEvent('llm.governor_permits_granted', 'LLM AIMD governor permits granted during the run.', {
+      permitsGranted: gov.permitsGranted - base.permitsGranted, reclaimed: gov.reclaimed - base.reclaimed,
+    })
+    onEvent('llm.governor_adjusted', 'LLM AIMD governor limit adjustments during the run.', {
+      decreases: gov.decreases - base.decreases, increases: gov.increases - base.increases,
+      limits: Object.fromEntries(Object.entries(gov.profiles).map(([id, p]) => [id, p.limit])),
+    })
+  }
+}
+
+/**
+ * C26 W0 structural custody class of a `verify_finding` oracle: non-AuthZ differential / sink families and the
+ * isolated-session `step_up_bypass` claim are `stateless` (host-minted per-call canaries); `flow_canary` judges a
+ * tenant-wide anon window (any victim write taints it) so it stays global; protocol-state, AuthZ (incl. auto-selected)
+ * and the remaining host-claim oracles are scoped to one operation on one entity.
+ */
+export function verifyCustodyOracleClass(oracle: string | undefined): VerifyCustodyOracleClass {
+  const id = oracle?.trim() ?? ''
+  const family = isNonAuthzOracle(id) ? NON_AUTHZ_ORACLE_FAMILY[id] : undefined
+  if (family) return family === 'protocol_state' ? 'entity_scoped' : 'stateless'
+  if (id === 'step_up_bypass') return 'stateless'
+  return id === 'flow_canary' ? 'tenant_window' : 'entity_scoped'
+}
+
+/** The verify's terminal attacker request: `attackerSteps` tail > `terminalExchangeId` > last cited fact > last reproducer step. */
+export function verifyFindingCustodyTerminal(
+  args: Pick<VerifyFindingArgs, 'attackerSteps' | 'terminalExchangeId' | 'reproducer'>,
+  cited: readonly string[],
+  getExchange: (id: string) => Readonly<HostExchangeFact> | undefined,
+): VerifyCustodyTerminal | null {
+  if (cited.length > 0) {
+    const pick = (args.attackerSteps?.at(-1) ?? args.terminalExchangeId)?.trim()
+    const fact = (pick && cited.includes(pick) ? getExchange(pick) : undefined) ?? getExchange(cited.at(-1)!)
+    if (!fact) return null
+    return verifyCustodyTerminalOf({
+      origin: fact.origin, method: fact.method, path: fact.pathAndQuery, headers: fact.requestHeaders,
+      ...(fact.rawRequestBody !== null ? { body: fact.rawRequestBody } : {}),
+    })
+  }
+  const step = args.reproducer?.at(-1)
+  return step
+    ? verifyCustodyTerminalOf({
+        origin: step.origin, method: step.method, path: step.path,
+        ...(step.headers ? { headers: step.headers } : {}), ...(step.body !== undefined ? { body: step.body } : {}),
+      })
+    : null
 }
 
 /** Run entity factory port used by the live seam (verify_finding auto-seeding + REPL `ctx.setupVictim`). */

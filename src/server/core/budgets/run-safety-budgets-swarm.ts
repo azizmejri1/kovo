@@ -99,3 +99,63 @@ export const SWARM_FAIR_SCHEDULING_BUDGETS = Object.freeze({
   highPriorityHypMinSpt: 14,
   liveBoundHypMinSpt: 8,
 })
+
+/**
+ * C26 W0: surface-density-scaled swarm worker slots. `base + floor(effectiveOps / opsPerSlot)` where
+ * `effectiveOps = endpoints + sdlOperations + serverActions`, capped at `singleOriginMax` for single-origin loopback /
+ * local-lab runs and `multiOriginMax` for multi-origin or explicitly overridden runs. `hardMax` is the absolute pool
+ * ceiling; the result is further clamped by the caller's engine ceiling and the clamp is reported (`clampedBy`).
+ */
+export const SWARM_SURFACE_SCALED_CONCURRENCY = Object.freeze({
+  base: 6,
+  opsPerSlot: 40,
+  singleOriginMax: 24,
+  multiOriginMax: 32,
+  hardMax: 32,
+} as const)
+
+export interface SurfaceScaledConcurrencyInput {
+  readonly endpoints: number
+  readonly sdlOperations: number
+  readonly serverActions: number
+  /** Distinct approved origins the run may reach. */
+  readonly origins: number
+  /** Operator explicitly asked for a wider pool (lifts the single-origin cap to `multiOriginMax`). */
+  readonly explicitOverride?: boolean
+  /** Engine-side hard ceiling (e.g. `maxWorkerConcurrency`); defaults to `hardMax`. */
+  readonly engineCeiling?: number
+}
+
+export interface SurfaceScaledConcurrency {
+  readonly slots: number
+  /** Uncapped `base + floor(effectiveOps / opsPerSlot)`. */
+  readonly scaled: number
+  readonly effectiveOps: number
+  readonly cap: number
+  /** Which ceiling bound the result (`null` when the scaled value fit). */
+  readonly clampedBy: 'surface_cap' | 'engine_ceiling' | null
+}
+
+const nonNegInt = (n: number): number => (Number.isFinite(n) && n > 0 ? Math.floor(n) : 0)
+
+/** Surface-density-scaled worker slots (see `SWARM_SURFACE_SCALED_CONCURRENCY`). Pure. */
+export function resolveSurfaceScaledConcurrency(
+  input: SurfaceScaledConcurrencyInput,
+): SurfaceScaledConcurrency {
+  const b = SWARM_SURFACE_SCALED_CONCURRENCY
+  const effectiveOps =
+    nonNegInt(input.endpoints) + nonNegInt(input.sdlOperations) + nonNegInt(input.serverActions)
+  const scaled = b.base + Math.floor(effectiveOps / b.opsPerSlot)
+  const surfaceCap =
+    input.explicitOverride === true || nonNegInt(input.origins) > 1
+      ? b.multiOriginMax
+      : b.singleOriginMax
+  const engine = Math.max(
+    1,
+    Math.min(b.hardMax, nonNegInt(input.engineCeiling ?? b.hardMax) || b.hardMax),
+  )
+  const cap = Math.min(surfaceCap, engine)
+  const slots = Math.max(1, Math.min(scaled, cap))
+  const clampedBy = scaled <= cap ? null : engine < surfaceCap ? 'engine_ceiling' : 'surface_cap'
+  return { slots, scaled, effectiveOps, cap, clampedBy }
+}

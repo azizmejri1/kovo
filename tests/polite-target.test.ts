@@ -104,9 +104,9 @@ test('R2-16.1: TargetLoadPolicy snapshot, unified HTTP status taxonomy, and IP n
     requestedMaxRpsPerOrigin: 50,
   })
   assert.equal(localSnap.broker.externalOriginMaxInFlight, 4)
-  assert.equal(localSnap.broker.loopbackOriginMaxInFlight, 12)
+  assert.equal(localSnap.broker.loopbackOriginMaxInFlight, 24)
   assert.equal(localSnap.broker.externalOriginMaxRps, 20)
-  assert.equal(localSnap.broker.loopbackOriginMaxRps, 100)
+  assert.equal(localSnap.broker.loopbackOriginMaxRps, 200)
   assert.equal(localSnap.broker.externalApexMaxRps, 45)
   assert.equal(localSnap.broker.externalIpMaxRps, 45)
   assert.equal(localSnap.broker.externalIpMaxInFlight, 8)
@@ -117,7 +117,7 @@ test('R2-16.1: TargetLoadPolicy snapshot, unified HTTP status taxonomy, and IP n
 
   const loopbackEntry = localSnap.origins[0]!
   assert.equal(loopbackEntry.targetClass, 'loopback')
-  assert.equal(loopbackEntry.maxInFlight, 12)
+  assert.equal(loopbackEntry.maxInFlight, 24)
   assert.equal(loopbackEntry.maxRps, 50)
   assert.equal(loopbackEntry.apexBucketKey, null)
   assert.equal(loopbackEntry.ipBucketKey, null)
