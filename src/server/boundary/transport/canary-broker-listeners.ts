@@ -228,13 +228,14 @@ export abstract class CanaryBrokerListenerBase {
   protected abstract mintedRunId(token: string): string | null
 
   /**
-   * Base URL the simulated metadata tree is minted under: the internal listener or configured internal base
-   * (private/internal hosts only), else the local listener ONLY when no public base exists and it is
-   * private/internal; otherwise `null` (no isolated metadata route — never served on a public listener).
+   * Base URL the simulated metadata tree is minted under: the configured internal base (it fronts the internal
+   * listener, mirroring `publicBaseUrl ?? localBaseUrl`; a public/benchmark-range one fails closed with no
+   * fallback), else the internal listener, else the local listener ONLY when no public base exists. Each
+   * candidate must be private/internal; otherwise `null` (never served on a public listener).
    */
   imdsBaseUrl(): string | null {
-    const internal = this.imdsLocalBaseUrl ?? this.configuredImdsBaseUrl
-    if (internal) return privateBaseUrl(internal)
+    if (this.configuredImdsBaseUrl) return privateBaseUrl(this.configuredImdsBaseUrl)
+    if (this.imdsLocalBaseUrl) return privateBaseUrl(this.imdsLocalBaseUrl)
     return this.publicBaseUrl ? null : privateBaseUrl(this.localBaseUrl)
   }
 

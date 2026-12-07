@@ -170,3 +170,61 @@ test('canaryImdsListenerConfig: override wins, env knobs opt in, unset stays off
     /KOVO_OOB_IMDS_PORT/,
   )
 })
+
+const IMDS_ENV_KEYS = [
+  'KOVO_OOB_IMDS_HOST',
+  'KOVO_OOB_IMDS_PORT',
+  'KOVO_OOB_IMDS_BASE_URL',
+] as const
+
+async function startEnvBroker(
+  t: test.TestContext,
+  env: Record<(typeof IMDS_ENV_KEYS)[number], string>,
+): Promise<{ broker: CanaryBroker; info: Awaited<ReturnType<CanaryBroker['startListener']>> }> {
+  const saved = IMDS_ENV_KEYS.map(key => [key, process.env[key]] as const)
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  Object.assign(process.env, env)
+  const broker = new CanaryBroker()
+  t.after(async () => {
+    await broker.stop()
+    broker.closeOob()
+  })
+  const imds = canaryImdsListenerConfig()
+  assert.ok(imds)
+  const info = await broker.startListener({ host: '127.0.0.1', port: 0, imds })
+  return { broker, info }
+}
+
+test('configured private IMDS base wins over the loopback-bound internal listener (container relay)', async t => {
+  const { broker, info } = await startEnvBroker(t, {
+    KOVO_OOB_IMDS_HOST: '127.0.0.1',
+    KOVO_OOB_IMDS_PORT: '0',
+    KOVO_OOB_IMDS_BASE_URL: 'http://172.19.0.5:8080',
+  })
+  assert.equal(info.imdsRunning, true)
+  assert.ok(info.imdsPort && info.imdsPort > 0, 'internal listener still bound on loopback')
+  assert.equal(broker.imdsBaseUrl(), 'http://172.19.0.5:8080')
+  assert.equal(broker.listenerInfo().imdsBaseUrl, 'http://172.19.0.5:8080')
+  const target = broker.getImdsMetadataTarget('run-relay')
+  assert.ok(target)
+  assert.ok(target.metadataBaseUrl.startsWith('http://172.19.0.5:8080/i/'))
+  const direct = await get(`http://127.0.0.1:${info.imdsPort}/i/${target.token}${CREDS_PATH}`)
+  assert.equal(direct.status, 200, 'relay forwards to the loopback-bound internal listener')
+})
+
+test('benchmark-range configured IMDS base fails closed instead of falling back to the local listener', async t => {
+  const { broker, info } = await startEnvBroker(t, {
+    KOVO_OOB_IMDS_HOST: '127.0.0.1',
+    KOVO_OOB_IMDS_PORT: '0',
+    KOVO_OOB_IMDS_BASE_URL: 'http://198.18.0.10:8080',
+  })
+  assert.equal(info.imdsRunning, true)
+  assert.equal(broker.imdsBaseUrl(), null)
+  assert.equal(broker.listenerInfo().imdsBaseUrl, null)
+  assert.equal(broker.getImdsMetadataTarget('run-bench'), null)
+})
