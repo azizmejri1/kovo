@@ -7,11 +7,6 @@
  * premature `complete()` refusal. Every rendered seed carries only `kind`, `operationKey` and `file:line` (zero source
  * text), and the nudge cadence is a checkpoint, never a turn cap.
  */
-import {
-  AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
-  AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
-  AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY,
-} from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import {
   isLiveBoundOperation,
@@ -26,6 +21,9 @@ import {
   AUDITOR_DRY_STREAK_NUDGE_TURNS,
   AUDITOR_NUDGE_SEED_LIMIT,
   AUDITOR_REFUSAL_TARGET_LIMIT,
+  AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
+  AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
+  AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY,
 } from '../run-safety-budgets.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
