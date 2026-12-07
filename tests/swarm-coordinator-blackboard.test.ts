@@ -232,7 +232,9 @@ describe('SwarmBlackboard', () => {
         .map(e => route(A, e.method!, e.pathTemplate!)),
       swarmModuleSignals(index),
     )
-    assert.equal(units.at(-1)?.module, 'static/a')
+    // Weighted fair share (3:2:2:2:1): plain GET surface yields to protocol mutations without being starved behind them.
+    const at = (module: string) => units.findIndex(u => u.module === module)
+    assert.ok(at('static/a') > at('graphql/mutations'))
     const focus = renderModuleFocusLeads(index, { origin: A, module: 'graphql/mutations' })
     assert.match(focus, /GraphQL mutation deleteOrg/)
     assert.doesNotMatch(focus, /tRPC/)

@@ -10,6 +10,11 @@
  *   4. `confirmAutorizeAnomalies` backed by `session.entityFactory` (Mode 1 first, Mode 2 fallback ONLY when
  *      no create recipe exists) -> untouched `evaluateMatrixTenancyCorroboration` kernel.
  *
+ * Replay and confirmation run in bounded-parallel lanes (`resolveAutorizePoolConcurrency`). `startStreamingPreSwarm`
+ * streams every unconfirmed dossier, as it settles, as a Tier-0 `autorize/*` unit onto the run's swarm unit stream
+ * (`publishPreSwarmUnits`, keyed by the run host breaker): a live `SwarmCoordinator` admits it at once, otherwise it
+ * buffers and the frozen dossier handoff plans it (claim-key deduped).
+ *
  * Every kernel-confirmed outcome persists through the session `FindingSink`. Agentic sessions
  * (`reserveForInvestigator`) meter sweep/replay under the pre-investigator request ceiling
  * (`withPrepassRequestCeiling`) and yield a confirmation grace window before the run deadline
@@ -17,8 +22,10 @@
  */
 import {
   confirmAutorizeAnomalies,
+  type AutorizeAnomalyDossier,
   type ConfirmAutorizeAnomaliesResult,
 } from '../engine/autorize-confirm.ts'
+import { planAutorizeWorkUnits } from '../engine/autorize-handoff.ts'
 import { executeAutorizeReplay, type AutorizeReplayTransport } from '../engine/autorize-replay.ts'
 import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
 import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
@@ -30,6 +37,7 @@ import type {
   Option7PreSwarmHandoff,
 } from '../engine/option7-types.ts'
 import { runStaticObligationSweep } from '../engine/static-obligation-sweep.ts'
+import { publishPreSwarmUnits, withTrack } from '../engine/swarm-unit-planning.ts'
 import {
   MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON,
   PREPASS_REQUEST_CEILING_STOP_REASON,
@@ -220,14 +228,70 @@ export interface RunSessionPreSwarmResult {
   readonly handoff: Option7PreSwarmHandoff
 }
 
+/** A started streaming pre-swarm stage: `done` settles with the full result; units stream while it runs. */
+export interface StreamingPreSwarmHandle {
+  readonly done: Promise<RunSessionPreSwarmResult>
+  /** Tier-0 `autorize/*` units streamed so far (`pre_swarm.streamed_anomaly_units`). */
+  streamedUnits(): number
+}
+
 /**
- * Run the ONE shared Plane-1 pre-swarm stage (no-op on a session without approved origins or after abort).
- * `executed` collects every exchange's coverage tuple for the session close.
+ * Start the ONE shared Plane-1 pre-swarm stage. Agentic sessions (`reserveForInvestigator`) stream each unconfirmed
+ * dossier's Tier-0 unit onto the run's swarm unit stream as it settles; `--no-llm` sessions have no swarm (no stream).
  */
-export async function runSessionPreSwarmStage(
+export function startStreamingPreSwarm(
   session: RunSession,
   executed: RecordedRequestExchange[],
   opts: { readonly reserveForInvestigator: boolean },
+): StreamingPreSwarmHandle {
+  let streamed = 0
+  let buffered = 0
+  const runKey = session.graph.originBudgetBreaker
+  const onDossier = opts.reserveForInvestigator
+    ? (dossier: AutorizeAnomalyDossier): void => {
+        const units = withTrack(
+          planAutorizeWorkUnits(session.approvedOrigins, [dossier]),
+          'autorize',
+        )
+        if (units.length === 0) return
+        streamed += units.length
+        if (publishPreSwarmUnits(runKey, units) === 'buffered') buffered += units.length
+      }
+    : undefined
+  const done = runPreSwarmStage(session, executed, opts, onDossier).then(result => {
+    if (streamed > 0)
+      sessionEventSink(session)(
+        'pre_swarm.streamed_anomaly_units',
+        `Pre-swarm streamed ${streamed} unconfirmed Autorize unit(s) to the swarm unit stream.`,
+        {
+          units: streamed,
+          buffered,
+          liveAdmitted: streamed - buffered,
+          turnSource: session.turnSource,
+        },
+      )
+    return result
+  })
+  return { done, streamedUnits: () => streamed }
+}
+
+/**
+ * Run the ONE shared Plane-1 pre-swarm stage to completion (no-op on a session without approved origins or after
+ * abort). `executed` collects every exchange's coverage tuple for the session close.
+ */
+export function runSessionPreSwarmStage(
+  session: RunSession,
+  executed: RecordedRequestExchange[],
+  opts: { readonly reserveForInvestigator: boolean },
+): Promise<RunSessionPreSwarmResult> {
+  return startStreamingPreSwarm(session, executed, opts).done
+}
+
+async function runPreSwarmStage(
+  session: RunSession,
+  executed: RecordedRequestExchange[],
+  opts: { readonly reserveForInvestigator: boolean },
+  onDossier: ((dossier: AutorizeAnomalyDossier) => void) | undefined,
 ): Promise<RunSessionPreSwarmResult> {
   const { graph, run, assignment, secrets, findingSink } = session
   const { storage, signal } = graph
@@ -294,7 +358,7 @@ export async function runSessionPreSwarmStage(
     )
   }
   session.entityFactory.learnFromVault({
-    listTemplates: () => vault.listTemplates().filter(f => f.isMutation),
+    listTemplates: () => vault.listTemplates(),
   })
 
   const replay =
@@ -325,6 +389,7 @@ export async function runSessionPreSwarmStage(
           shouldStop: runStop,
           onEvent,
           onConfirmed,
+          ...(onDossier ? { onDossier } : {}),
         })
       : null
 

@@ -14,11 +14,18 @@ import {
   INJECTION_SCRIPT_EXAMPLE,
 } from '../verify/inline/differential-arg-shaping.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
-import type { SwarmExploitBlueprint } from './swarm-blackboard.ts'
+import type {
+  SwarmExploitBlueprint,
+  SwarmObservation,
+  SwarmProtocolCluster,
+  SwarmWorkClaim,
+  SwarmWorkUnit,
+} from './swarm-blackboard.ts'
 import {
   chunkProtocolFamily,
   isRouteTemplate,
   protocolChunkBrief,
+  routeModuleOf,
   routeShapeOf,
   staticModuleBrief,
 } from './swarm-route-shape.ts'
@@ -283,4 +290,328 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+/** Run-unique claim key of one origin/module work unit (re-exported by `swarm-blackboard.ts`). */
+export const swarmClaimKey = (origin: string, module: string): string => `${origin}::${module}`
+
+/** Prefix of the Tier-1 protocol cluster units (one per origin x transport). */
+export const SWARM_PROTOCOL_UNIT_PREFIX = 'proto/'
+
+/** Tier-1 units: one per (origin, transport) cluster with at least one operation, mutation-dense clusters first. */
+export function planProtocolUnits(
+  origins: readonly string[],
+  clusters: readonly SwarmProtocolCluster[],
+): SwarmWorkUnit[] {
+  const inScope = new Set(origins)
+  return clusters
+    .filter(c => c.operations > 0 && inScope.has(c.origin))
+    .sort((a, b) => b.mutations - a.mutations || b.operations - a.operations)
+    .map(c => {
+      const module = `${SWARM_PROTOCOL_UNIT_PREFIX}${c.transport}`
+      return {
+        origin: c.origin,
+        module,
+        claimKey: swarmClaimKey(c.origin, module),
+        brief:
+          `Tier-1 protocol cluster ${c.transport} on ${c.origin}: ${c.operations} operation(s), ${c.mutations} ` +
+          'mutating. Enumerate them with ctx.actions() in run_sandbox_script and exercise each mutation across personas.',
+      }
+    })
+}
+
+const NOT_FOUND_STATUS = 404
+
+/**
+ * A module is dead on an origin when its observed traffic carries at least one status and every observed status is
+ * 404 (unmounted / marketing-only surface). Unobserved modules are never dead.
+ */
+export function swarmModuleIsDead(
+  observations: ReadonlyArray<Pick<SwarmObservation, 'origin' | 'pathTemplate' | 'status'>>,
+  origin: string,
+  module: string,
+): boolean {
+  let seen = false
+  for (const o of observations) {
+    if (o.origin !== origin || o.status === undefined) continue
+    if (routeModuleOf(o.pathTemplate) !== module) continue
+    if (o.status !== NOT_FOUND_STATUS) return false
+    seen = true
+  }
+  return seen
+}
+
+/**
+ * Weighted fair-share scheduling track of a planned unit: `autorize` (pre-swarm Tier-0 dossiers), `policy-lead`
+ * (role-guard lead modules), `proto` (protocol clusters + protocol-mutation modules), `blueprint` (white-box `hyp/*`
+ * sink hypotheses) and `rest` (plain REST / read surface).
+ */
+export type SwarmUnitTrack = 'autorize' | 'policy-lead' | 'proto' | 'blueprint' | 'rest'
+
+/** Fair-share weights `autorize : policy-lead : proto : blueprint : rest` = 3:2:2:2:1 (declaration order breaks ties). */
+export const SWARM_TRACK_WEIGHTS: Readonly<Record<SwarmUnitTrack, number>> = Object.freeze({
+  autorize: 3,
+  'policy-lead': 2,
+  proto: 2,
+  blueprint: 2,
+  rest: 1,
+})
+
+/** Track of a planned route-module unit from its structural tier. */
+export const routeTierTrack = (tier: number): SwarmUnitTrack =>
+  tier === SWARM_UNIT_TIER.policy_lead
+    ? 'policy-lead'
+    : tier === SWARM_UNIT_TIER.protocol_mutation
+      ? 'proto'
+      : 'rest'
+
+export const withTrack = (
+  units: readonly SwarmWorkUnit[],
+  track: SwarmUnitTrack,
+): SwarmWorkUnit[] => units.map(u => ({ ...u, track }))
+
+/**
+ * Smooth weighted round-robin across tracks (deterministic; order kept within each track). A bulk track (e.g. 86
+ * `autorize/*` dossier units) takes at most its weight share of every 10 admissions while any other track has work, and
+ * empty tracks yield their share to the rest, so no non-empty track is starved.
+ */
+export function interleaveFairShare<T>(tracks: Partial<Record<SwarmUnitTrack, readonly T[]>>): T[] {
+  const order = Object.keys(SWARM_TRACK_WEIGHTS) as SwarmUnitTrack[]
+  const queues = order.map(t => ({
+    w: SWARM_TRACK_WEIGHTS[t],
+    items: [...(tracks[t] ?? [])],
+    credit: 0,
+  }))
+  const out: T[] = []
+  for (;;) {
+    const live = queues.filter(q => q.items.length > 0)
+    if (live.length === 0) return out
+    let best = live[0]!
+    for (const q of live) {
+      q.credit += q.w
+      if (q.credit > best.credit) best = q
+    }
+    best.credit -= live.reduce((n, q) => n + q.w, 0)
+    out.push(best.items.shift()!)
+  }
+}
+
+/** Re-interleave a live unit queue (in place) after `added` units join it; untracked units ride the `rest` track. */
+export function requeueFairShare(queue: SwarmWorkUnit[], added: readonly SwarmWorkUnit[]): void {
+  const tracks: Partial<Record<SwarmUnitTrack, SwarmWorkUnit[]>> = {}
+  for (const u of [...queue, ...added]) (tracks[u.track ?? 'rest'] ??= []).push(u)
+  queue.splice(0, queue.length, ...interleaveFairShare(tracks))
+}
+
+/** A worked unit retryable on Pass 2 once new host seed knowledge (recipes + attested tenants) lands on the board. */
+export interface Pass2RetryCandidate {
+  readonly unit: SwarmWorkUnit
+  readonly seedMark: number
+}
+
+export interface Pass2FrontierInput {
+  readonly origins: readonly string[]
+  readonly observations: ReadonlyArray<
+    Pick<SwarmObservation, 'origin' | 'method' | 'pathTemplate' | 'status'>
+  >
+  /** Claim keys of every unit planned / minted so far (never re-minted). */
+  readonly knownClaimKeys: ReadonlySet<string>
+  readonly retryable: readonly Pass2RetryCandidate[]
+  /** Current board seed mark (`recipes + tenants`). */
+  readonly seedMark: number
+  readonly isQuarantined: (origin: string) => boolean
+}
+
+export interface Pass2FrontierResult {
+  readonly units: readonly SwarmWorkUnit[]
+  readonly observedModules: number
+  readonly retried: readonly Pass2RetryCandidate[]
+}
+
+/**
+ * `$0`-LLM Pass-2 frontier refresh: newly observed live (non-404, status-bearing) operation modules no unit covers mint
+ * targeted `rest` / `proto` units, and worked-but-unconfirmed lead units whose seed mark the board has since outgrown
+ * (new entity recipes / attested tenants) re-mint once on their original track. Pure; the caller dedupes by claim key.
+ */
+export function mintPass2FrontierUnits(input: Pass2FrontierInput): Pass2FrontierResult {
+  const inScope = new Set(input.origins)
+  const fresh = new Map<
+    string,
+    { origin: string; module: string; ops: Set<string>; mutating: boolean }
+  >()
+  for (const o of input.observations) {
+    if (o.status === undefined || o.status === NOT_FOUND_STATUS || !inScope.has(o.origin)) continue
+    const module = routeModuleOf(o.pathTemplate)
+    const key = swarmClaimKey(o.origin, module)
+    if (input.knownClaimKeys.has(key) || input.isQuarantined(o.origin)) continue
+    const g = fresh.get(key) ?? {
+      origin: o.origin,
+      module,
+      ops: new Set<string>(),
+      mutating: false,
+    }
+    g.ops.add(`${o.method.toUpperCase()} ${o.pathTemplate}`)
+    g.mutating ||= MUTATING_HTTP.has(o.method.toUpperCase())
+    fresh.set(key, g)
+  }
+  const observed: SwarmWorkUnit[] = [...fresh].map(([claimKey, g]) => ({
+    origin: g.origin,
+    module: g.module,
+    claimKey,
+    track: g.mutating ? 'proto' : 'rest',
+    brief:
+      `Pass-2 frontier: ${g.ops.size} live operation(s) on ${g.module} (${g.origin}) were observed after planning and ` +
+      'no work unit covers them. Hunt and verify each one; settle every lead with a verify_finding verdict.',
+  }))
+  const retried = input.retryable.filter(
+    r => r.seedMark < input.seedMark && !input.isQuarantined(r.unit.origin),
+  )
+  const retries = retried.map(r => ({
+    ...r.unit,
+    brief:
+      `Pass-2 retry: the board gained ${input.seedMark - r.seedMark} entity recipe(s) / attested tenant(s) since this ` +
+      `unit's first unconfirmed attempt; reuse them to seed the missing evidence.\n${r.unit.brief ?? ''}`.trim(),
+  }))
+  return { units: [...retries, ...observed], observedModules: observed.length, retried }
+}
+
+const MUTATING_HTTP: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/**
+ * Pre-swarm -> swarm unit stream, keyed by a run-shared host object (the run's host breaker): the pre-swarm Autorize
+ * stage publishes unconfirmed Tier-0 units as they settle; the run's `SwarmCoordinator` subscribes (buffered units flush
+ * on subscribe). Absent subscriber = clean fallback: units buffer and the frozen dossier handoff plans them as before.
+ */
+type PreSwarmUnitSink = (units: readonly SwarmWorkUnit[]) => void
+const preSwarmUnitStreams = new WeakMap<
+  object,
+  { readonly buffered: SwarmWorkUnit[]; sink: PreSwarmUnitSink | null }
+>()
+
+export function publishPreSwarmUnits(
+  runKey: object,
+  units: readonly SwarmWorkUnit[],
+): 'streamed' | 'buffered' {
+  const stream = preSwarmUnitStreams.get(runKey) ?? { buffered: [], sink: null }
+  preSwarmUnitStreams.set(runKey, stream)
+  if (stream.sink) {
+    stream.sink(units)
+    return 'streamed'
+  }
+  stream.buffered.push(...units)
+  return 'buffered'
+}
+
+export function subscribePreSwarmUnits(runKey: object, sink: PreSwarmUnitSink): () => void {
+  const stream = preSwarmUnitStreams.get(runKey) ?? { buffered: [], sink: null }
+  preSwarmUnitStreams.set(runKey, stream)
+  stream.sink = sink
+  if (stream.buffered.length > 0) sink(stream.buffered.splice(0))
+  return () => {
+    if (stream.sink === sink) stream.sink = null
+  }
+}
+
+/** Pass-2 frontier refresh cadence (the coordinator also refreshes whenever its unit queue drops below the pool cap). */
+export const SWARM_PASS2_REFRESH_MS = 90_000
+
+/** Structural board surface the frontier ledger reads (`SwarmBlackboard`). */
+export interface SwarmFrontierBoard {
+  touchLease(key: string, expiresAtMs: number, workerId: string): boolean
+  leaseExpiryFromNow(ttlMs?: number): number
+  expiredClaims(): readonly SwarmWorkClaim[]
+  observationsFor(): readonly SwarmObservation[]
+  recipesFor(): readonly unknown[]
+  tenantIds(): readonly string[]
+}
+
+/**
+ * Coordinator-owned swarm frontier bookkeeping: every planned / streamed / minted claim key (dedupe), live claim
+ * holders (turn heartbeats renew their lease; a holder silent past the lease is recovered once by re-queueing its
+ * unit), and worked-but-unconfirmed lead units awaiting a Pass-2 retry.
+ */
+export class SwarmFrontierLedger {
+  private readonly known = new Set<string>()
+  private readonly holders = new Map<string, SwarmWorkUnit>()
+  private readonly recovered = new Set<string>()
+  private readonly retryable: Pass2RetryCandidate[] = []
+  private readonly retried = new Set<string>()
+  renewals = 0
+  minted = 0
+  private readonly board: SwarmFrontierBoard
+
+  constructor(board: SwarmFrontierBoard) {
+    this.board = board
+  }
+
+  /** Mark units known; returns the ones not seen before. */
+  admit(units: readonly SwarmWorkUnit[]): SwarmWorkUnit[] {
+    const fresh = units.filter(u => !this.known.has(u.claimKey))
+    for (const u of fresh) this.known.add(u.claimKey)
+    return fresh
+  }
+
+  get holderCount(): number {
+    return this.holders.size
+  }
+
+  noteClaimed(workerId: string, unit: SwarmWorkUnit): void {
+    this.holders.set(workerId, unit)
+  }
+
+  /** A claim holder finished; an unconfirmed `autorize` / `policy-lead` lead unit becomes a Pass-2 retry candidate. */
+  noteFinished(workerId: string, confirmed: boolean): void {
+    const unit = this.holders.get(workerId)
+    this.holders.delete(workerId)
+    const lead = unit?.track === 'autorize' || unit?.track === 'policy-lead'
+    if (unit && lead && !confirmed && !this.retried.has(unit.claimKey))
+      this.retryable.push({ unit, seedMark: this.seedMark() })
+  }
+
+  /** Turn heartbeat: renew the worker's claim lease; true when a live claim was renewed. */
+  heartbeat(workerId: string): boolean {
+    const unit = this.holders.get(workerId)
+    if (!unit || !this.board.touchLease(unit.claimKey, this.board.leaseExpiryFromNow(), workerId))
+      return false
+    this.renewals += 1
+    return true
+  }
+
+  /** Holders whose lease lapsed without a heartbeat (each recovered once; the stalled worker keeps its slot). */
+  recoverExpired(): { readonly claim: SwarmWorkClaim; readonly unit: SwarmWorkUnit }[] {
+    const out: { readonly claim: SwarmWorkClaim; readonly unit: SwarmWorkUnit }[] = []
+    for (const claim of this.board.expiredClaims()) {
+      const unit = this.holders.get(claim.workerId)
+      if (!unit || unit.claimKey !== claim.key || this.recovered.has(claim.key)) continue
+      this.recovered.add(claim.key)
+      out.push({ claim, unit })
+    }
+    return out
+  }
+
+  /** `$0` Pass-2 refresh over the board; minted units are marked known (retried leads never retry twice). */
+  refresh(
+    origins: readonly string[],
+    isQuarantined: (origin: string) => boolean,
+  ): Pass2FrontierResult {
+    const res = mintPass2FrontierUnits({
+      origins,
+      observations: this.board.observationsFor(),
+      knownClaimKeys: this.known,
+      retryable: this.retryable,
+      seedMark: this.seedMark(),
+      isQuarantined,
+    })
+    for (const r of res.retried) {
+      this.retried.add(r.unit.claimKey)
+      this.retryable.splice(this.retryable.indexOf(r), 1)
+    }
+    for (const u of res.units) this.known.add(u.claimKey)
+    this.minted += res.units.length
+    return res
+  }
+
+  private seedMark(): number {
+    return this.board.recipesFor().length + this.board.tenantIds().length
+  }
 }

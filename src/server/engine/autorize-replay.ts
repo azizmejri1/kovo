@@ -17,6 +17,8 @@ import {
 } from '../boundary/cross-tenant-self-grant-guard.ts'
 import { isStaticAssetFrame } from '../core/discovery/harvest-route-class.ts'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
+import { runBoundedPool } from '../discovery/providers/phase0-concurrency.ts'
+import { classifyTargetClass } from '../target-load-policy.ts'
 import { resolveMatrixSweepActors } from './principal-topology.ts'
 import { parsePersonaIdentity, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
@@ -48,6 +50,40 @@ export const AUTORIZE_REPLAY_COUNTERS = {
   anomaliesFound: 'autorize.replay.anomalies_found',
   vetoed: 'autorize.replay.vetoed',
 } as const
+
+/**
+ * Bounded Autorize replay / confirm lanes: polite on any external origin, wider on loopback / authorized local-lab
+ * targets. The broker's per-origin in-flight + RPS caps still bound the wire independently of these lanes.
+ */
+export const AUTORIZE_POOL_CONCURRENCY = Object.freeze({ external: 2, local: 8 })
+
+/** Lane count for an Autorize pool over `origins`: any external origin narrows the whole pool to the polite width. */
+export function resolveAutorizePoolConcurrency(origins: readonly string[]): number {
+  const external = origins.some(o => classifyTargetClass(o, { allowLocalLab: true }) === 'external')
+  return external ? AUTORIZE_POOL_CONCURRENCY.external : AUTORIZE_POOL_CONCURRENCY.local
+}
+
+/**
+ * Run `worker` over `items` in a bounded pool (shared `runBoundedPool` lane runner). Results come back in INPUT order
+ * (never completion order), so callers emit anomalies / dossiers deterministically; unclaimed items (stop) are `undefined`.
+ */
+export async function mapAutorizePool<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+  stopped?: () => boolean,
+): Promise<Array<R | undefined>> {
+  const out = new Array<R | undefined>(items.length).fill(undefined)
+  await runBoundedPool(
+    items,
+    concurrency,
+    async (item, i) => {
+      out[i] = await worker(item, i)
+    },
+    stopped,
+  )
+  return out
+}
 
 export type AutorizeReplayCounter =
   (typeof AUTORIZE_REPLAY_COUNTERS)[keyof typeof AUTORIZE_REPLAY_COUNTERS]
@@ -84,6 +120,8 @@ export interface ExecuteAutorizeReplayDeps {
   readonly shouldStop?: () => string | null
   readonly onCounter?: (name: AutorizeReplayCounter, delta: number) => void
   readonly now?: () => number
+  /** Replay lanes; default `resolveAutorizePoolConcurrency(allowedOrigins)`. */
+  readonly concurrency?: number
 }
 
 export interface AutorizeReplayResult {
@@ -212,7 +250,8 @@ export async function executeAutorizeReplay(
     }
   }
 
-  const recordVerdict = (verdict: ReturnType<typeof classifyAutorizeReplay>): void => {
+  type Verdict = ReturnType<typeof classifyAutorizeReplay>
+  const recordVerdict = (verdict: Verdict): void => {
     if (verdict.outcome === 'anomaly') {
       anomalies.push(verdict.anomaly)
       bump(AUTORIZE_REPLAY_COUNTERS.anomaliesFound)
@@ -225,12 +264,10 @@ export async function executeAutorizeReplay(
   const templates = [...deps.vault.listTemplates()].sort(
     (a, b) => a.origin.localeCompare(b.origin) || a.operationKey.localeCompare(b.operationKey),
   )
-  for (const frame of templates) {
-    if (stopped()) {
-      aborted = true
-      break
-    }
-    if (!allowed.has(frame.origin.toLowerCase())) continue
+  /** One frame's arms -> its verdicts (cross arm first, then intra), recorded later in template order. */
+  const replayFrame = async (frame: CapturedWireFrame): Promise<Verdict[]> => {
+    const verdicts: Verdict[] = []
+    if (!allowed.has(frame.origin.toLowerCase())) return verdicts
     const ownerActor = actors.byId.get(frame.persona)
     const fallbackId = ownerActor
       ? null
@@ -239,11 +276,11 @@ export async function executeAutorizeReplay(
     const ownerAnon = ownerActor
       ? ownerActor.anonymous
       : fallbackId!.role === 'anon' || fallbackId!.tenant === 'public'
-    if (ownerAnon) continue
+    if (ownerAnon) return verdicts
     if (isStaticAssetFrame(frame)) {
       framesSkippedNonApplication += 1
       bump(AUTORIZE_REPLAY_COUNTERS.framesSkippedNonApplication)
-      continue
+      return verdicts
     }
 
     framesConsidered += 1
@@ -252,7 +289,7 @@ export async function executeAutorizeReplay(
     try {
       parsedUrl = new URL(frame.pathAndQuery, frame.origin)
     } catch {
-      continue
+      return verdicts
     }
     if (
       harvestDestructiveReason({
@@ -263,7 +300,7 @@ export async function executeAutorizeReplay(
     ) {
       framesSkippedDestructive += 1
       bump(AUTORIZE_REPLAY_COUNTERS.framesSkippedDestructive)
-      continue
+      return verdicts
     }
 
     const baseHeaders = stripHopByHopAndCreds(frame.requestHeaders)
@@ -275,7 +312,7 @@ export async function executeAutorizeReplay(
       !isSameOwner(actors.intraActor.id)
         ? actors.intraActor
         : null
-    if (!crossPair && !sameTenantIntra) continue
+    if (!crossPair && !sameTenantIntra) return verdicts
 
     const marker = frame.isMutation ? `kovo_az_${randomBytes(6).toString('hex')}` : undefined
     const rawBodyOpt = frame.rawRequestBody !== null ? { body: frame.rawRequestBody } : {}
@@ -311,14 +348,14 @@ export async function executeAutorizeReplay(
     const intraAllowed =
       sameTenantIntra !== null &&
       !isSelfGrantBlocked(frame, sameTenantIntra, patched.pathAndQuery, patched.body)
-    if (!crossAllowed && !intraAllowed) continue
+    if (!crossAllowed && !intraAllowed) return verdicts
 
     const anonObs = await sendArm('anon_ctrl', frame, actors.anon, {
       pathAndQuery: frame.pathAndQuery,
       headers: victimCtxHeaders,
       ...rawBodyOpt,
     })
-    if (!anonObs) continue
+    if (!anonObs) return verdicts
 
     const victimIds = idsForTenant(ownerTenant)
     if (crossPair && crossAllowed) {
@@ -338,7 +375,7 @@ export async function executeAutorizeReplay(
               ...rawBodyOpt,
             })) ?? undefined)
           : undefined
-        recordVerdict(
+        verdicts.push(
           classifyAutorizeReplay({
             frame,
             victimTenant: ownerTenant,
@@ -361,7 +398,7 @@ export async function executeAutorizeReplay(
         patchMeta,
       )
       if (intraObs) {
-        recordVerdict(
+        verdicts.push(
           classifyAutorizeReplay({
             frame,
             victimTenant: ownerTenant,
@@ -372,7 +409,19 @@ export async function executeAutorizeReplay(
         )
       }
     }
+    return verdicts
   }
+  const perFrame = await mapAutorizePool(
+    templates,
+    deps.concurrency ?? resolveAutorizePoolConcurrency(deps.allowedOrigins),
+    replayFrame,
+    () => {
+      if (!stopped()) return false
+      aborted = true
+      return true
+    },
+  )
+  for (const verdicts of perFrame) for (const v of verdicts ?? []) recordVerdict(v)
 
   return Object.freeze({
     framesConsidered,
