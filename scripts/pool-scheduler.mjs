@@ -14,8 +14,9 @@
  * probed with BatchMode SSH only. No credentials, no interactive prompts, no remote writes.
  *
  * Telemetry (`probePool`):
- *  - local: os.loadavg(), os.cpus().length, /proc/meminfo (MemTotal, MemAvailable), and counts of
- *    active heavy processes (tsc, node --test, docker, chromium, claude).
+ *  - local: os.loadavg(), os.cpus().length, /proc/meminfo (MemTotal, MemAvailable), and heavy process groups
+ *    (tsc, node --test, docker CLI, chromium, claude, tooling, gates), classified by executable and
+ *    deduplicated by pgid, with idle daemons excluded (scripts/lib/pool-heavy-procs.mjs).
  *  - remote: ONE `ssh -o ConnectTimeout=3 -o BatchMode=yes -- <host> <probe>` call. It prints
  *    `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs [diskKb containers rssKb]]`.
  *  - both: `diskAvailGb`, `activeContainers`, `containerRssGb` (scripts/lib/pool-disk-quota.mjs).
@@ -72,6 +73,8 @@ import { DEFAULT_JOB_KIND, DEFAULT_POOL, JOB_PROFILES, RESERVES, leaseTtlMs } fr
 import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, dockerAdmission, parseRemoteDiskFields } from './lib/pool-disk-quota.mjs'
 import { probeLocalDiskAndContainers, readUsageQuota } from './lib/pool-disk-quota.mjs'
 import { gcPool } from './lib/docker-node-gc.mjs'
+import { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
+export { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, classifyHeavyArgs, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
 export { DEFAULT_JOB_KIND, DEFAULT_LEASE_TTL_MS, DEFAULT_POOL, JOB_PROFILES, LEASE_TTL_MS, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 
 export const USAGE_EXIT_CODE = 2
@@ -215,34 +218,6 @@ export function loadPoolConfig({ env = process.env, readFile = (p) => readFileSy
 // Telemetry probes
 // ---------------------------------------------------------------------------------------------
 
-const HEAVY_PATTERNS = Object.freeze({
-  tsc: /(?:^|[/\s])tsc(?:\.js)?(?:\s|$)/,
-  nodeTest: /(?:^|\/)node\S*\s(?:.*\s)?--test(?:\s|=|$)/,
-  docker: /(?:^|\/)(?:docker|docker-compose|buildkitd)(?:\s|$)/,
-  chromium: /(?:^|\/)(?:chromium|chrome|headless_shell)(?:\s|$)/,
-  claude: /(?:^|\/)claude(?:\s|$)/,
-  tooling: /(?:^|[/\s])(?:tsx|oxfmt|esbuild)(?:\.(?:sh|mjs|cjs|js|ts))?(?:\s|$)/,
-  gate: /(?:^|[/\s])(?:worker-gate|run-fast-tests|run-static-checks)(?:\.(?:sh|mjs|cjs|js|ts))?(?:\s|$)/,
-})
-
-/** Count active heavy processes from `ps -eo args=` output (chromium helpers with --type= skipped). */
-export function countHeavyProcesses(psText) {
-  const counts = { tsc: 0, nodeTest: 0, docker: 0, chromium: 0, claude: 0, tooling: 0, gate: 0, total: 0 }
-  for (const line of String(psText).split('\n')) {
-    const args = line.trim()
-    if (!args) continue
-    for (const [kind, re] of Object.entries(HEAVY_PATTERNS)) {
-      if (kind === 'chromium' && args.includes('--type=')) continue
-      if (re.test(args)) {
-        counts[kind]++
-        counts.total++
-        break
-      }
-    }
-  }
-  return counts
-}
-
 export function parseMeminfo(text) {
   const kb = (key) => {
     const m = new RegExp(`^${key}:\\s+(\\d+)\\s*kB`, 'm').exec(text)
@@ -266,7 +241,7 @@ function onPath(bin, env) {
 
 function defaultPs() {
   return new Promise((r) => {
-    execFile('ps', ['-eo', 'args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => r(err ? null : stdout))
+    execFile('ps', [...HEAVY_PS_ARGS], { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => r(err ? null : stdout))
   })
 }
 
@@ -303,21 +278,9 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
 }
 
 /**
- * Remote probe script (POSIX sh, read-only). The KOVO_POOL_PROBE marker keeps the probe's own
- * command line out of the heavy-process count.
+ * Remote probe script (POSIX sh, read-only). The KOVO_POOL_PROBE marker keeps the probe's own command line out of
+ * the heavy-process count (REMOTE_HEAVY_PROC_AWK: parity with countHeavyProcesses, scripts/lib/pool-heavy-procs.mjs).
  */
-/**
- * awk program counting heavy processes in remote `ps -eo args=` output (parity with
- * countHeavyProcesses): skips the probe itself and chromium helpers (`--type=renderer|gpu-process|...`),
- * so one headless browser counts once instead of once per helper. Exported for hermetic tests.
- */
-export const REMOTE_HEAVY_PROC_AWK =
-  '/KOVO_POOL_PROBE/{next} ' +
-  '/(^|\\/)(chromium|chrome|headless_shell)( |$)/ && /--type=/{next} ' +
-  '/(^|\\/)(tsc|docker|docker-compose|buildkitd|chromium|chrome|headless_shell|claude)( |$)|--test( |$)|' +
-  '(^|[\\/ ])(tsx|oxfmt|esbuild|worker-gate|run-fast-tests|run-static-checks)(\\.(sh|mjs|cjs|js|ts))?( |$)/{n++} ' +
-  'END{print n+0}'
-
 export const REMOTE_PROBE_SCRIPT = [
   'KOVO_POOL_PROBE=1',
   `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
@@ -328,7 +291,7 @@ export const REMOTE_PROBE_SCRIPT = [
   'c=0; { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=1',
   'd=0; command -v docker >/dev/null 2>&1 && d=1',
   'k=0; [ -e /dev/kvm ] && k=1',
-  `h=$(ps -eo args= 2>/dev/null | awk '${REMOTE_HEAVY_PROC_AWK}')`,
+  `h=$(ps ${HEAVY_PS_ARGS.join(' ')} 2>/dev/null | awk '${REMOTE_HEAVY_PROC_AWK}')`,
   ...REMOTE_DISK_PROBE_SH,
   `echo "$l1 $l5 $n $t $a $c $d $k $h ${REMOTE_DISK_PROBE_FIELDS}"`,
 ].join('; ')

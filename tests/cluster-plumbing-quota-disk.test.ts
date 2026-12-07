@@ -575,3 +575,122 @@ describe('shared OSS mirrors, idle Docker GC, kovo-dispatch target mirror + rese
     )
   })
 })
+
+describe('pool heavy-process census: executable-only, idle daemons excluded, one per pgid', () => {
+  const DOCKER_PROXY = (i: number) =>
+    `${300 + i} Sl /usr/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port ${5000 + i} ` +
+    `-container-ip 172.18.0.${i + 2} -container-port ${5000 + i} -use-listen-fd`
+  /** kovo-worker-1 live snapshot (load1 1.25, 32 cores, 60.3 GiB free); used to read 18 heavy procs = 36 burst cores. */
+  const WORKER1_PS = [
+    '1 Ss /sbin/init',
+    '210 Ssl /usr/bin/containerd',
+    '250 Ssl /usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock --data-root /var/lib/docker',
+    ...Array.from({ length: 14 }, (_, i) => DOCKER_PROXY(i)),
+    '410 Sl /usr/bin/containerd-shim-runc-v2 -namespace moby -id abc -address /run/containerd/containerd.sock',
+    '420 Ssl grafana server --homepath=/usr/share/grafana --config=/etc/grafana/grafana.ini --packaging=docker',
+    '421 Ssl grafana server --homepath=/usr/share/grafana --config=/etc/grafana/grafana.ini --packaging=docker',
+    '430 Sl /home/u/repo/node_modules/@esbuild/linux-x64/bin/esbuild --service=0.25.0 --ping',
+    '500 Ssl /usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state',
+    '600 Ss sshd: u@notty',
+  ].join('\n')
+  /** kovo-worker-2: ONE worker-gate (ssh wrapper + 60 subshells + test/tsc children) used to read 66 heavy procs. */
+  const WORKER2_PS = [
+    '500 Ssl /usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state',
+    '4100 Ss tailscaled be-child ssh --uid=1000 --cmd=bash -c cd ~/guardian-lab/repo && bash scripts/worker-gate.sh claude',
+    '4105 Ss bash -c cd ~/guardian-lab/repo && bash scripts/worker-gate.sh',
+    ...Array.from({ length: 60 }, () => '4105 S bash scripts/worker-gate.sh'),
+    '4105 S node scripts/run-fast-tests.mjs --jobs 4',
+    '4105 R node --test --test-concurrency=4 tests/a.test.ts',
+    '4105 R node /home/u/repo/node_modules/typescript/bin/tsc --noEmit',
+    '4105 Z [node] <defunct>',
+    '4105 S /home/u/repo/node_modules/@esbuild/linux-x64/bin/esbuild --service=0.25.0 --ping',
+  ].join('\n')
+  const awkTotal = (ps: string) => {
+    const r = spawnSync('awk', [pool.REMOTE_HEAVY_PROC_AWK], { input: `${ps}\n`, encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+    return Number(r.stdout.trim())
+  }
+  /** Run the real REMOTE_PROBE_SCRIPT with `ps` shadowed by a snapshot printer ($HOME/.local/bin leads PATH). */
+  const remoteProbe = (ps: string) => {
+    const home = tmp()
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+    writeFileSync(join(home, 'ps.txt'), `${ps}\n`)
+    writeFileSync(join(home, '.local', 'bin', 'ps'), `#!/bin/sh\ncat "${join(home, 'ps.txt')}"\n`, {
+      mode: 0o755,
+    })
+    const r = spawnSync('/bin/sh', ['-c', pool.REMOTE_PROBE_SCRIPT], {
+      encoding: 'utf8',
+      env: { HOME: home, PATH: '/usr/bin:/bin' },
+    })
+    assert.equal(r.status, 0, r.stderr)
+    return pool.parseRemoteProbe(r.stdout)
+  }
+  const w1 = (heavyProcs: AnyNode) =>
+    worker('kovo-worker-1', {
+      load1: 1.25,
+      load5: 1.1,
+      memTotalKb: 62.7 * GB_KB,
+      memAvailKb: 60.3 * GB_KB,
+      heavyProcs,
+    })
+
+  it('kovo-worker-1: idle docker-proxy / dockerd / grafana --packaging=docker / esbuild --service count 0 -> >70% headroom', async () => {
+    assert.equal(pool.countHeavyProcesses(WORKER1_PS).total, 0)
+    assert.equal(awkTotal(WORKER1_PS), 0)
+    assert.equal(remoteProbe(WORKER1_PS)?.heavyProcs?.total, 0)
+    const local = await pool.probeLocal(
+      { name: 'local', local: true, interactive: false },
+      {
+        env: { PATH: '' },
+        loadavg: () => [1.25, 1.1, 1],
+        cpuCount: 32,
+        readFile: () => '',
+        exists: () => true,
+        totalmem: () => 62.7 * GB_KB * 1024,
+        freemem: () => 60.3 * GB_KB * 1024,
+        ps: async () => WORKER1_PS,
+        disk: () => ({}),
+      },
+    )
+    assert.equal(local.heavyProcs.total, 0)
+    const fixed = pool.computeHeadroom(w1(local.heavyProcs))
+    assert.ok(fixed.effectiveFreeRatio > 0.7, `headroom ${fixed.effectiveFreeRatio}`)
+    assert.equal(fixed.freeCores, 25.95)
+    const phantom = pool.computeHeadroom(w1({ total: 18 }))
+    assert.deepEqual(
+      [phantom.freeCores, phantom.effectiveFreeRatio],
+      [-8.8, 0],
+      'the pre-fix phantom 0% reading',
+    )
+  })
+
+  it('kovo-worker-2: an ssh-wrapped worker-gate with 60 subshells + test/tsc children counts as ONE gate group', () => {
+    const c = pool.countHeavyProcesses(WORKER2_PS)
+    assert.deepEqual([c.gate, c.total], [1, 1])
+    assert.equal(awkTotal(WORKER2_PS), 1)
+    assert.equal(remoteProbe(WORKER2_PS)?.heavyProcs?.total, 1)
+    const h = pool.computeHeadroom(worker('kovo-worker-2', { load1: 9, heavyProcs: c }))
+    assert.equal(h.heavyBurstCores, pool.HEAVY_PROC_BURST_CORES)
+    assert.equal(h.freeCores, 32 * 0.85 - 9)
+  })
+
+  it('classifies the executable / launcher operand only; distinct process groups still count separately', () => {
+    const ps = [
+      '700 Sl claude',
+      '701 Sl /home/u/.local/bin/claude -p hi',
+      '702 S env FOO=1 npx tsx scripts/foo.ts',
+      '703 S node --import tsx scripts/bar.ts',
+      '704 S node -e require("x").worker-gate',
+      '705 S vim scripts/worker-gate.sh',
+      '706 T node --test tests/stopped.test.ts',
+      '707 S /usr/bin/docker compose up',
+      '708 S /usr/lib/chromium/chromium --type=renderer',
+      '709 S /usr/bin/buildkitd --debug',
+    ].join('\n')
+    const c = pool.countHeavyProcesses(ps)
+    assert.deepEqual([c.claude, c.tooling, c.docker, c.total], [2, 1, 1, 4])
+    assert.equal(awkTotal(ps), 4)
+    assert.equal(pool.classifyHeavyArgs(['bash', '-lc', 'bash scripts/worker-gate.sh']), null)
+    assert.equal(pool.classifyHeavyArgs(['node', '--test-concurrency', '4', '--test']), 'nodeTest')
+  })
+})
