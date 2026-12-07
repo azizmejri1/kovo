@@ -6,8 +6,7 @@
   "covers": {
     "files": [
       "src/server/kernel/oracles/intra-tenant-rbac.ts",
-      "src/server/kernel/oracles/intra-tenant-rbac-twin.ts",
-      "src/server/verify/compiler/trace-witness-priv-control.ts"
+      "src/server/kernel/oracles/intra-tenant-rbac-twin.ts"
     ],
     "classes": [
       "bfla",
