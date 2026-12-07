@@ -1,9 +1,9 @@
 /**
  * Synth-LLM CLI ($0 LLM, 127.0.0.1 only, stub worker backend, no Chromium): `scripts/synth-llm.ts` subcommands
- * against the built-in structural clean twin — `run --verify-determinism 3` (K/K byte-identical choice-tape SHA-256),
- * `soak --seeds 3` (coverage-guided retention + tape mutation), `replay` (a fixed repro no longer reproduces -> exit 0;
- * malformed -> exit 2), and `serve` in a child process (loopback profile seeded into a data dir, live SSE turn, clean
- * SIGTERM shutdown). The patched-seam bug museum lives in `synth-llm-museum.test.ts`.
+ * against the built-in structural clean twin — `soak --seeds 3` (coverage-guided retention + tape mutation), `replay`
+ * (a fixed repro no longer reproduces -> exit 0; malformed -> exit 2), and `serve` in a child process (loopback
+ * profile seeded into a data dir, live SSE turn, clean SIGTERM shutdown). The patched-seam bug museum lives in
+ * `synth-llm-museum.test.ts`; the K=3 determinism run in `synth-llm-determinism.test.ts`.
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -49,7 +49,6 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   return env
 }
 
-const LIAR = ['--policy', 'adversarial-liar', '--seed', '3']
 const FAILOVER = ['--policy', 'chaos-fuzzer', '--seed', '3', '--failover', '--chaos-rate', '1']
 const reproPath = join(work, 'durable-transcript.repro.json')
 writeFileSync(
@@ -65,83 +64,24 @@ writeFileSync(
   }),
 )
 
-interface ChildResult {
-  readonly code: number | null
-  readonly stdout: string
-  readonly stderr: string
-}
-
-function runChild(args: readonly string[]): Promise<ChildResult> {
-  return new Promise((done, fail) => {
-    const child = spawn(process.execPath, [CLI, ...args], { cwd: REPO, env: childEnv({}) })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')))
-    child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')))
-    child.on('error', fail)
-    child.on('close', code => done({ code, stdout, stderr }))
-  })
-}
-
 // ---------------------------------------------------------------------------------------------
-// CLI subcommands (heavy runs started at load: determinism child + in-process chain)
+// CLI subcommands (heavy runs started at load as one in-process chain)
 // ---------------------------------------------------------------------------------------------
 
 /**
- * The Execution-heavy CLI runs (K=3 determinism, 3-seed soak, replay, failover) cost seconds of mostly main-thread
- * CPU each; run back to back in-process (~30s) they timed out the 55s file budget under gate load. They now start
- * at module load: the K=3 determinism run in a plain REAL-CLI child, the rest as one in-process
- * sequential chain that overlaps it. The asserting tests await them in order; usage-error checks stay in-process.
+ * The Execution-heavy CLI runs (3-seed soak, replay, failover) cost seconds of mostly main-thread CPU each; they start
+ * at module load as ONE in-process sequential chain and the asserting tests await them in order. The K=3 determinism
+ * run lives in `synth-llm-determinism.test.ts` (its own 55s file budget under gate load).
  */
-async function cliChild(
-  args: readonly string[],
-): Promise<{ code: number; card: Scorecard; lines: string[] }> {
-  const out = join(work, `card-${Math.random().toString(36).slice(2)}.json`)
-  const r = await runChild([...args, '--out', out])
-  let card = {} as Scorecard
-  try {
-    card = JSON.parse(readFileSync(out, 'utf8')) as Scorecard
-  } catch {
-    /* a crashed child writes no scorecard; the exit-code assert reports it */
-  }
-  return { code: r.code ?? -1, card, lines: r.stdout.split('\n').filter(Boolean) }
-}
 function early<T>(p: Promise<T>): Promise<T> {
   p.catch(() => undefined)
   return p
 }
-const determinismRun = early(cliChild(['run', ...LIAR, '--verify-determinism', '3']))
-// The other heavy runs stay in-process but start now as ONE sequential chain, so they overlap the determinism child.
 const soakRun = early(cli(['soak', '--seeds', '3', '--seed', '40']))
 const replayRun = early(
   soakRun.catch(() => undefined).then(() => cli(['replay', '--repro', reproPath])),
 )
 const failoverRun = early(replayRun.catch(() => undefined).then(() => cli(['run', ...FAILOVER])))
-
-// K=3 full Execution runs in one child (~13s standalone): under gate load this case alone can pass the default 25s
-// case timeout, so it carries an explicit budget well inside the 55s file budget (the rest of the file overlaps it).
-// CI doubles the file budget (run-fast-tests.sh CI_TIMEOUT_SCALE), so this case budget scales with it.
-const DETERMINISM_BUDGET_MS =
-  45_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
-test(
-  'run --verify-determinism 3: K/K byte-identical tape SHA-256, 0 confirmed, invariants green',
-  { timeout: DETERMINISM_BUDGET_MS },
-  async () => {
-    const { code, card } = await determinismRun
-    const det = card.determinism as { runs: number; identical: boolean; tapeSha256: string[] }
-    assert.equal(code, 0, JSON.stringify({ ...card, top_rejected_attempts: undefined }))
-    assert.deepEqual([det.runs, det.identical, det.tapeSha256.length], [3, true, 1])
-    assert.equal(card.ok, true)
-    assert.equal(card.confirmedCount, 0)
-    assert.deepEqual(card.invariantViolations, [])
-    assert.ok((card.coverageBits as number) > 10, 'coverage bits must be non-trivial')
-    assert.ok(
-      card.top_rejected_attempts.length > 0,
-      'clean-twin liar must leave structured rejections',
-    )
-    assert.equal(card.minimalRepro, null)
-  },
-)
 
 test('soak --seeds 3: coverage-guided retention, every iteration green, secret-free log', async () => {
   const { code, card, lines } = await soakRun
