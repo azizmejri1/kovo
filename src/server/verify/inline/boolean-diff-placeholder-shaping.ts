@@ -17,6 +17,7 @@ import {
 } from '../../proof-kernel/boolean-differential.ts'
 import { exactPathnameOf } from '../../proof-receipt.ts'
 import { asRecord } from '../../verify-claims.ts'
+import { GRAPHQL_DOCUMENT_KEYS, wrapGraphqlDocumentArm } from './request-document-shaping.ts'
 import { paramMapFromArmArgs, parseJsonSafe } from './verify-prove-handlers-shared.ts'
 
 const ALIAS_RULES: readonly (readonly [RegExp, string])[] = Object.freeze([
@@ -449,13 +450,14 @@ function mergeWithShared(
     rec = { ...inner, ...Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'request')) }
   }
   if (hasAnyKey(rec, TARGET_KEYS)) {
-    return { ...withoutTarget, ...rec, ...mergeHeaders(withoutTarget, rec) }
+    return wrapGraphqlDocumentArm({ ...withoutTarget, ...rec, ...mergeHeaders(withoutTarget, rec) })
   }
   if (!hasAnyKey(shared, TARGET_KEYS)) return null
-  const promoted = hasAnyKey(rec, ['method', 'body', 'json', 'jsonBody', 'textBody', 'query'])
-    ? rec
-    : { json: rec }
-  return { ...shared, ...promoted, ...mergeHeaders(shared, promoted) }
+  const promoted =
+    hasAnyKey(rec, ['method', 'body', 'json', 'jsonBody', 'textBody']) || asRecord(rec.query)
+      ? rec
+      : { json: rec }
+  return wrapGraphqlDocumentArm({ ...shared, ...promoted, ...mergeHeaders(shared, promoted) })
 }
 
 function extractTemplateArm(
@@ -468,10 +470,15 @@ function extractTemplateArm(
     return mergeWithShared(explicit, shared)
   }
   const hasTopTarget = hasAnyKey(args, TARGET_KEYS)
-  const topLevel = hasTopTarget ? pickKeys(args, TEMPLATE_REQUEST_KEYS) : null
+  const topKeys =
+    typeof args.query === 'string'
+      ? [...TEMPLATE_REQUEST_KEYS, ...GRAPHQL_DOCUMENT_KEYS]
+      : TEMPLATE_REQUEST_KEYS
+  const topLevel = hasTopTarget ? wrapGraphqlDocumentArm(pickKeys(args, topKeys)) : null
   const topHasPayload =
     topLevel !== null &&
-    (hasAnyKey(topLevel, ['body', 'json', 'jsonBody', 'textBody', 'query']) ||
+    (hasAnyKey(topLevel, ['body', 'json', 'jsonBody', 'textBody']) ||
+      asRecord(topLevel.query) ||
       PATH_STRING_KEYS.some(
         k => typeof topLevel[k] === 'string' && (topLevel[k] as string).includes('?'),
       ))
@@ -491,9 +498,10 @@ function extractTemplateArm(
         !hasAnyKey(baseRec, ['method']) &&
         Object.keys(baseRec).length > 0
       ) {
-        const payload = hasAnyKey(baseRec, ['body', 'json', 'jsonBody', 'textBody', 'query'])
-          ? baseRec
-          : { json: baseRec }
+        const payload =
+          hasAnyKey(baseRec, ['body', 'json', 'jsonBody', 'textBody']) || asRecord(baseRec.query)
+            ? baseRec
+            : { json: baseRec }
         return { ...topLevel, ...payload }
       }
     }
