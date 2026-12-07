@@ -7,10 +7,14 @@
  * kernel re-verifies the (run, exchange, origin, issued-at) binding itself. A missing carrier or collector still
  * settles through the kernel (fail-closed), with real exchange timing instead of NaN / empty-key placeholders.
  */
-import { createHmac, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { tokenPattern } from '../../boundary/transport/canary-broker-callback.ts'
 import type { HostExchangeFact } from '../../host-fact-log.ts'
-import type { OobCarrierArm } from '../../kernel/oracles/oob-custody.ts'
+import type {
+  OobBoundaryEvidence,
+  OobBoundaryReceipt,
+  OobCarrierArm,
+} from '../../kernel/oracles/oob-custody.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import { scalarLeaves } from './non-authz-choreo-primitives.ts'
 import { tryParseJson } from './trace-proof-compiler-constants.ts'
@@ -24,6 +28,16 @@ export interface HostOobCarrierCustody {
   /** Collector watch over the carrier closed at this time (every receipt up to it is in `hits`). */
   readonly observedUntilMs: number
   readonly hits: readonly { readonly protocol: string; readonly receivedAtMs: number }[]
+  /** Broker boundary receipts on this token (`readback_served` / `imds_hit`), each with its attested digest. */
+  readonly receipts?: readonly HostOobBoundaryReceipt[]
+}
+
+/** One broker-attested secret-serving receipt (never the raw secret: only its sha256). */
+export interface HostOobBoundaryReceipt {
+  readonly kind: string
+  readonly protocol: string
+  readonly receivedAtMs: number
+  readonly servedSecretSha256: string
 }
 
 /** Host OOB collector custody: host-only HMAC key, run binding, carrier recognition and run-scoped receipts. */
@@ -47,7 +61,13 @@ export interface HostOobBrokerView {
     options?: { runId?: string },
   ): {
     readonly found: boolean
-    readonly hits: readonly { readonly protocol: string; readonly timestamp?: number }[]
+    readonly hits: readonly {
+      readonly protocol: string
+      readonly timestamp?: number
+      readonly receiptKind?: string
+      readonly responseSecretSha256?: string
+      readonly imdsCanaryTokenSha256?: string
+    }[]
   }
 }
 
@@ -206,6 +226,113 @@ function uncarriedProbe(fact: Readonly<HostExchangeFact> | undefined): OobCarrie
   }
 }
 
+/** Every host-recorded request plane of an exchange (line, headers, body) as one text. */
+const requestText = (f: Readonly<HostExchangeFact>): string =>
+  [
+    `${f.method} ${f.pathAndQuery}`,
+    ...Object.entries(f.requestHeaders).map(([k, v]) => `${k}: ${v}`),
+    f.rawRequestBody ?? '',
+  ].join('\n')
+
+const HEX_SECRET_CHARS = 32
+const isHex = (c: string): boolean => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+
+/**
+ * The 128-bit hex value in `body` whose sha256 the broker attested it served, if the body echoes one: the host
+ * never holds the raw secret, so it recovers it from the exact digest (a non-preimage cannot match).
+ */
+function echoedSecret(body: string, sha256: string): string | null {
+  const text = body.toLowerCase()
+  for (let at = 0; at < text.length;) {
+    if (!isHex(text[at]!)) {
+      at++
+      continue
+    }
+    let end = at
+    while (end < text.length && isHex(text[end]!)) end++
+    const run = text.slice(at, end)
+    if (
+      run.length === HEX_SECRET_CHARS &&
+      createHash('sha256').update(run, 'utf8').digest('hex') === sha256
+    )
+      return run
+    at = end
+  }
+  return null
+}
+
+/**
+ * Tier A / Tier B boundary evidence for the kernel from broker receipts on the carriers the probe sent: a
+ * `readback_served` receipt (single-send token) whose attested secret the probe response echoes, and every
+ * `imds_hit` receipt on a carried IMDS sentinel token. Receipts on an arm's own carrier keep that arm's kernel
+ * token so the kernel's own-token vetoes still fire. `undefined` (blind external callback) when none exist.
+ */
+function boundaryOf(
+  collector: HostOobCollectorCustody,
+  live: Carrier,
+  control: Carrier | undefined,
+): OobBoundaryEvidence | undefined {
+  const tokenOf = (c: Carrier): string =>
+    c.token === live.token
+      ? kernelToken(collector, live)
+      : control && c.token === control.token
+        ? kernelToken(collector, control)
+        : c.token
+  const receipt = (c: Carrier, r: HostOobBoundaryReceipt): OobBoundaryReceipt => ({
+    token: tokenOf(c),
+    tokenRunId: collector.runId,
+    receiptKind: r.kind,
+    protocol: r.protocol,
+    receivedAtMs: r.receivedAtMs,
+    servedSecretSha256: r.servedSecretSha256,
+  })
+  const probeBody = live.fact.rawResponseBody ?? ''
+  const carried = [...new Map(carriersOf(live.fact, collector).map(c => [c.token, c])).values()]
+  let readback: OobBoundaryEvidence['readback'] = null
+  for (const c of carried) {
+    if (readback || c.custody.sends !== 1) continue
+    for (const r of c.custody.receipts ?? []) {
+      const secret =
+        r.kind === 'readback_served' ? echoedSecret(probeBody, r.servedSecretSha256) : null
+      if (secret) {
+        readback = { responseSecret: secret, receipt: receipt(c, r) }
+        break
+      }
+    }
+  }
+  const imdsReceipts = carried.flatMap(c =>
+    (c.custody.receipts ?? []).filter(r => r.kind === 'imds_hit').map(r => receipt(c, r)),
+  )
+  if (!readback && imdsReceipts.length === 0) return undefined
+  return {
+    readback,
+    imdsReceipts,
+    probeRequestText: requestText(live.fact),
+    probeResponseBody: probeBody,
+    controlRequestText: control ? requestText(control.fact) : '',
+    controlResponseBody: control?.fact.rawResponseBody ?? '',
+  }
+}
+
+/** Broker receipts with an attested served-secret digest (legacy OOB hits carry none). */
+function boundaryReceipts(
+  hits: ReturnType<HostOobBrokerView['checkCanary']>['hits'],
+): HostOobBoundaryReceipt[] {
+  return hits.flatMap(h => {
+    const digest = h.receiptKind === 'imds_hit' ? h.imdsCanaryTokenSha256 : h.responseSecretSha256
+    if (!h.receiptKind || typeof digest !== 'string' || typeof h.timestamp !== 'number') return []
+    if (!Number.isSafeInteger(h.timestamp)) return []
+    return [
+      {
+        kind: h.receiptKind,
+        protocol: h.protocol,
+        receivedAtMs: h.timestamp,
+        servedSecretSha256: digest,
+      },
+    ]
+  })
+}
+
 /**
  * Assemble the oob_custody request from cited exchanges + host collector custody. Probe = the newest cited live
  * carrier; control = a cited inert carrier of another token (the structural twin first, else any, so the kernel
@@ -221,7 +348,11 @@ export function assembleOobCustodyFromTrace(
   readonly facts: readonly Readonly<HostExchangeFact>[]
 } {
   const carriers = collector ? facts.flatMap(f => carriersOf(f, collector)) : []
-  const live = carriers.filter(c => c.role === 'live').at(-1)
+  // An IMDS sentinel is a boundary target, not the OOB collector carrier: prefer a live carrier without imds receipts.
+  const lives = carriers.filter(c => c.role === 'live')
+  const live =
+    lives.filter(c => !(c.custody.receipts ?? []).some(r => r.kind === 'imds_hit')).at(-1) ??
+    lives.at(-1)
   if (!collector || !live) {
     const input = { vulnClass, runId: collector?.runId ?? runId, hmacKey: collector?.hmacKey ?? '' }
     const request = {
@@ -234,6 +365,7 @@ export function assembleOobCustodyFromTrace(
     c => c.role === 'inert' && c.token !== live.token && c.fact.exchangeId !== live.fact.exchangeId,
   )
   const control = inert.find(c => sameShape(c, live)) ?? inert[0]
+  const boundary = boundaryOf(collector, live, control)
   return {
     request: {
       family: 'oob_custody',
@@ -245,6 +377,7 @@ export function assembleOobCustodyFromTrace(
         ...(collector.consumedTokens ? { consumedTokens: collector.consumedTokens } : {}),
         probe: armOf(live, collector),
         inertControl: control ? armOf(control, collector) : null,
+        ...(boundary ? { boundary } : {}),
       },
     },
     facts: control ? [control.fact, live.fact] : [live.fact],
@@ -306,6 +439,7 @@ export function hostOobCollectorFromBroker(
             ? [{ protocol: h.protocol, receivedAtMs: h.timestamp }]
             : [],
         ),
+        receipts: boundaryReceipts(check.hits),
       }
     },
   }

@@ -282,6 +282,23 @@
           "endedAtMs": 1796200002400,
           "observedUntilMs": 1796200032000,
           "oobHits": []
+        },
+        "boundary": {
+          "readback": {
+            "responseSecret": "3f1c9a7e5b2d4c6081a9e7f3b5d2c4a6",
+            "receipt": {
+              "token": "kovo-canary-readback-c13-parity-01",
+              "tokenRunId": "run_c13_parity_oob_01",
+              "receiptKind": "readback_served",
+              "protocol": "http",
+              "receivedAtMs": 1796200000200,
+              "servedSecretSha256": "a033a8e675e1c2a12e16febaccdeeeec7fda5a56595daaf575c94f9fc4b51e2e"
+            }
+          },
+          "probeRequestText": "POST /api/v1/link-preview\ncontent-type: application/json\n\n{\"previewUrl\":\"<collector readback url>\"}",
+          "probeResponseBody": "{\"ok\":true,\"preview\":\"3f1c9a7e5b2d4c6081a9e7f3b5d2c4a6\"}",
+          "controlRequestText": "POST /api/v1/link-preview\ncontent-type: application/json\n\n{\"previewUrl\":\"<inert carrier>\"}",
+          "controlResponseBody": "{\"ok\":true,\"preview\":null}"
         }
       },
       "expected": {

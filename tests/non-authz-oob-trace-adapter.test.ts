@@ -7,6 +7,7 @@
  * plumbing (`deps.oobCollector` -> `verifyNonAuthzFinding`).
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { describe, test } from 'node:test'
 import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
 import { createV9BrokerTransport, type V9EgressCtx } from '../src/server/engine/live-egress.ts'
@@ -25,14 +26,38 @@ const T0 = 1_760_000_000_000
 const PROBE = 'kovo-canary-0123456789abcdef01234567'
 const CONTROL = 'kovo-canary-89abcdef0123456789abcdef'
 
-type Hit = { protocol: string; timestamp?: number }
+type Hit = {
+  protocol: string
+  timestamp?: number
+  receiptKind?: string
+  responseSecretSha256?: string
+  imdsCanaryTokenSha256?: string
+}
+
+const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex')
+/** Broker per-token readback secret the vulnerable (full-read) target echoes back in its probe response. */
+const SECRET = '5f0c2d9e8a7b6c5d4e3f2a1b0c9d8e7f'
+const IMDS = 'kovo-canary-cafebabecafebabecafebabe'
+const IMDS_URL = `http://collector.kovo.test/i/${IMDS}/latest/meta-data/iam/security-credentials/kovo-lab-role`
+const readbackHit = (timestamp: number): Hit => ({
+  protocol: 'http',
+  timestamp,
+  receiptKind: 'readback_served',
+  responseSecretSha256: sha256(SECRET),
+})
+const imdsHit = (timestamp: number): Hit => ({
+  protocol: 'http',
+  timestamp,
+  receiptKind: 'imds_hit',
+  imdsCanaryTokenSha256: sha256('kovo-imds-synthetic'),
+})
 
 /** Run-scoped fake of `CanaryBroker.checkCanary` (only tokens it minted for `RUN` are found). */
 function broker(
   hits: Record<string, Hit[]>,
   minted: Record<string, string> = {},
 ): HostOobBrokerView {
-  const runOf: Record<string, string> = { [PROBE]: RUN, [CONTROL]: RUN, ...minted }
+  const runOf: Record<string, string> = { [PROBE]: RUN, [CONTROL]: RUN, [IMDS]: RUN, ...minted }
   return {
     checkCanary(token, options) {
       const owned =
@@ -42,7 +67,12 @@ function broker(
   }
 }
 
-function carrier(id: string, seq: number, url: string): HostExchangeFactInput {
+function carrier(
+  id: string,
+  seq: number,
+  url: string,
+  responseBody = '{"ok":true}',
+): HostExchangeFactInput {
   return {
     exchangeId: id,
     seq,
@@ -53,7 +83,7 @@ function carrier(id: string, seq: number, url: string): HostExchangeFactInput {
     requestHeaders: { 'content-type': 'application/json' },
     rawRequestBody: JSON.stringify({ project: 3, url }),
     responseHeaders: { 'content-type': 'application/json' },
-    rawResponseBody: '{"ok":true}',
+    rawResponseBody: responseBody,
     startedAt: T0 + seq * 1000,
     durationMs: 200,
   }
@@ -64,20 +94,25 @@ interface Scenario {
   readonly controlValue?: string | null
   readonly probeHits?: Hit[]
   readonly controlHits?: Hit[]
+  readonly imdsHits?: Hit[]
+  /** Probe response body; default = full-read SSRF echoing the fetched readback secret. */
+  readonly probeResponse?: string
   readonly minted?: Record<string, string>
   readonly earlierProbeSend?: boolean
   readonly collector?: boolean
 }
 
 function fixture(s: Scenario = {}) {
-  const arms = [carrier('ex-probe', 2, s.probeValue ?? `${COLLECTOR}${PROBE}`)]
+  const probeResponse = s.probeResponse ?? JSON.stringify({ preview: SECRET })
+  const arms = [carrier('ex-probe', 2, s.probeValue ?? `${COLLECTOR}${PROBE}`, probeResponse)]
   if (s.controlValue !== null) arms.push(carrier('ex-control', 3, s.controlValue ?? CONTROL))
   const log = new HostFactLog()
   if (s.earlierProbeSend) log.recordExchange(carrier('ex-probe-early', 1, `${COLLECTOR}${PROBE}`))
   for (const a of arms) log.recordExchange(a)
   const hits = {
-    [PROBE]: s.probeHits ?? [{ protocol: 'http', timestamp: T0 + 2100 }],
+    [PROBE]: s.probeHits ?? [readbackHit(T0 + 2100)],
     [CONTROL]: s.controlHits ?? [],
+    [IMDS]: s.imdsHits ?? [],
   }
   const oobCollector = hostOobCollectorFromBroker(
     broker(hits, s.minted),
@@ -109,6 +144,57 @@ describe('oob_custody Mode A/B settles over the live host OOB collector (canary 
       assert.equal(v.oracleId, 'oob_custody')
       assert.deepEqual(v.exchangeIds, ['ex-control', 'ex-probe'])
     }
+  })
+
+  test('blind external callback with no readback echo is a by-design webhook (oob_external_blind_webhook_only)', async () => {
+    for (const s of [
+      { probeHits: [{ protocol: 'http', timestamp: T0 + 2100 }] },
+      { probeResponse: '{"ok":true}' },
+      { probeResponse: JSON.stringify({ preview: 'ffffffffffffffffffffffffffffffff' }) },
+    ]) {
+      assert.equal(code(await settle(s)), 'oob_external_blind_webhook_only', JSON.stringify(s))
+    }
+  })
+
+  test('readback secret echoed in the request plane is an echo, not a fetch (oob_readback_echo_not_isolated)', async () => {
+    const v = await settle({ probeValue: `${COLLECTOR}${PROBE} ${SECRET}` })
+    assert.equal(code(v), 'oob_readback_echo_not_isolated')
+  })
+
+  test('readback served outside the probe exchange window is unattested (oob_readback_unattested)', async () => {
+    const v = await settle({
+      probeHits: [{ protocol: 'http', timestamp: T0 + 2100 }, readbackHit(T0 + 2500)],
+    })
+    assert.equal(code(v), 'oob_readback_unattested')
+  })
+
+  test('Tier B: carried IMDS sentinel hit in the probe window confirms; the callback carrier stays the probe', async () => {
+    const blind = {
+      probeHits: [{ protocol: 'http', timestamp: T0 + 2100 }],
+      probeResponse: '{"ok":true}',
+    }
+    const probeValue = `${COLLECTOR}${PROBE} ${IMDS_URL}`
+    const v = await settle({ ...blind, probeValue, imdsHits: [imdsHit(T0 + 2150)] })
+    assert.equal(v.verified, true, JSON.stringify(v))
+    assert.equal(
+      code(
+        await settle({ ...blind, probeValue, imdsHits: [imdsHit(T0 + 2150), imdsHit(T0 + 500)] }),
+      ),
+      'oob_imds_unattested',
+    )
+    assert.equal(
+      code(await settle({ ...blind, probeValue, imdsHits: [imdsHit(T0 + 3100)] })),
+      'oob_imds_control_overlap',
+    )
+  })
+
+  test('IMDS sentinel as the only callback carrier never proves Tier B (own-token veto)', async () => {
+    const v = await settle({
+      probeValue: IMDS_URL,
+      probeResponse: '{"ok":true}',
+      imdsHits: [imdsHit(T0 + 2150)],
+    })
+    assert.equal(code(v), 'oob_imds_unattested')
   })
 
   test('no collector callback for the probe carrier rejects (oob_no_hit)', async () => {
@@ -221,10 +307,13 @@ describe('live egress stamps the wall clock OOB custody binds to (no hand-stampe
       executeHttp: async (req: { method: string; pathAndQuery: string; body?: string }) => {
         const t0 = Date.now()
         await new Promise(r => setTimeout(r, 5))
+        // Full-read SSRF: the target relays the broker's per-token readback secret it fetched.
+        let body = '{"ok":true}'
         for (const token of [LIVE_PROBE, LIVE_CONTROL]) {
           const fetched = token === LIVE_PROBE || opts.controlFetched === true
-          if (fetched && (req.body ?? '').includes(token))
-            hits[token]!.push({ protocol: 'http', timestamp: Date.now() })
+          if (!fetched || !(req.body ?? '').includes(token)) continue
+          hits[token]!.push(readbackHit(Date.now()))
+          body = JSON.stringify({ preview: SECRET })
         }
         await new Promise(r => setTimeout(r, 5))
         return {
@@ -239,10 +328,10 @@ describe('live egress stamps the wall clock OOB custody binds to (no hand-stampe
           reqHeaders: {},
           respHeaders: { 'content-type': 'application/json' },
           setCookies: [],
-          bodyPreview: '{"ok":true}',
-          body: '{"ok":true}',
+          bodyPreview: body,
+          body,
           bodySha256: '',
-          bodyBytes: 11,
+          bodyBytes: body.length,
           bodyTruncated: false,
           durationMs: Date.now() - t0,
         }
