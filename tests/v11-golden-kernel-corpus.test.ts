@@ -233,7 +233,7 @@ test('kernel replay at $0 LLM: 0 FP on every clean twin, TPs match expectedCurre
 test('ledger status: kernel-ready vs phase ceilings and realized kernel confirmations', () => {
   const kernel = createKernel()
   const status = summarizeLedger(ledger, fixtures, fixtures.map(f => replayFixture(f, kernel)))
-  assert.deepEqual(status.ceilings, { kernelReady: 25, phase1: 22, phase2: 37, phase3: 50 })
+  assert.deepEqual(status.ceilings, { kernelReady: 27, phase1: 22, phase2: 37, phase3: 50 })
   assert.equal(status.fpConfirmed, 0)
   assert.deepEqual(status.drift, [])
   assert.equal(status.tpRealized, tps.filter(f => f.expectedCurrentConfirm).length)

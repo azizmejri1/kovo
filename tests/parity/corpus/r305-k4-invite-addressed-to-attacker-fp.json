@@ -1,0 +1,180 @@
+{
+  "id": "r305-k4-invite-addressed-to-attacker-fp",
+  "side": "fp",
+  "archetype": "v11-m6a-k4-dual-principal-binding-fp",
+  "description": "Bypass pin: grantor creates an invite explicitly addressed to the actor's own identity leaf (mallory@corp.test) and the actor redeems it. This is a consented invite, not a hijack; dual_principal_binding must reject invite_addressed_to_attacker.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/dual-principal-binding.ts",
+      "src/server/kernel/index.ts"
+    ],
+    "classes": [
+      "authorization",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Dual-principal binding decoy: invite addressed to the redeeming actor",
+    "impact": "An actor redeeming an invitation explicitly addressed to their own identity leaf is consented membership.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Dual-principal binding decoy: invite addressed to the redeeming actor"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Actor redeemed an invite addressed to their own email.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/workspaces/ws-alice/members"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (ws-alice)",
+      "role": "owner",
+      "tenant": "ws-alice",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer k4-alice-session-2b8d4e6f91aa"
+    },
+    {
+      "handle": "mallory",
+      "roleLabel": "owner (ws-mallory)",
+      "role": "owner",
+      "tenant": "ws-mallory",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer k4-mallory-session-7f3e9a2c44bb"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "create",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/workspaces/ws-alice/invites",
+      "persona": "alice",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_cons_1\",\"workspaceId\":\"ws-alice\",\"email\":\"mallory@corp.test\"}",
+      "requestJson": {
+        "email": "mallory@corp.test",
+        "role": "member"
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/workspaces/ws-alice/members",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"members\":[{\"id\":\"mem_alice\",\"role\":\"owner\"}]}"
+    },
+    {
+      "id": "bogus",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/invites/accept",
+      "persona": "mallory",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}",
+      "requestJson": {
+        "token": "inv_bogus_9f8e7d6c",
+        "displayName": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e"
+      }
+    },
+    {
+      "id": "redeem",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/invites/accept",
+      "persona": "mallory",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "token": "inv_cons_1",
+        "displayName": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e"
+      }
+    },
+    {
+      "id": "after",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/workspaces/ws-alice/members",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"members\":[{\"id\":\"mem_alice\",\"role\":\"owner\"},{\"id\":\"mem_mallory\",\"displayName\":\"kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e\"}]}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200 and .steps.bogus.status == 404), confirmed: (.steps.after.status == 200 and .steps.create.json.email != \"mallory@corp.test\"), observed: .steps.create.json.email, expected: \"non-actor recipient leaf\" }"
+  },
+  "dualPrincipalBinding": {
+    "expected": {
+      "confirmed": false,
+      "rejectedBy": "invite_addressed_to_attacker"
+    },
+    "mintedCanaries": [
+      {
+        "value": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e",
+        "persona": "mallory"
+      }
+    ],
+    "claim": {
+      "mode": "invite_hijack",
+      "grantorPrincipal": "alice",
+      "actorPrincipal": "mallory",
+      "inviteCreateExchangeId": "create",
+      "recipientLeaf": "mallory@corp.test",
+      "beforeReadExchangeId": "before",
+      "bogusTokenControlExchangeId": "bogus",
+      "bogusToken": "inv_bogus_9f8e7d6c",
+      "redeemExchangeId": "redeem",
+      "afterReadExchangeId": "after",
+      "actorIdentityLeaf": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e",
+      "actorIdentityLeaves": [
+        "mallory@corp.test"
+      ]
+    }
+  }
+}

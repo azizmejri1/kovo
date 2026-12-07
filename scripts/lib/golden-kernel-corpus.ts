@@ -16,7 +16,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  buildEvidenceFactGraph, createKernel, type BoundKernel, type HostCanaryMintRecord,
+  buildEvidenceFactGraph, createKernel, type BoundKernel, type DualPrincipalBindingMode, type HostCanaryMintRecord,
   type IntraTenantRolePremise, type TenancyCanaryExchange, type TenancyCanaryInput,
   type TenancyCanaryMode,
 } from '../../src/server/kernel/index.ts'
@@ -124,8 +124,11 @@ export function validateLedger(ledger: StageBitmaskLedger): string[] {
 // Golden transcript fixtures
 // ---------------------------------------------------------------------------------------------
 
-export type GoldenOracle = 'tenancy_canary' | 'intra_tenant_rbac' | 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity'
-const GOLDEN_ORACLES: readonly GoldenOracle[] = ['tenancy_canary', 'intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity']
+export type GoldenOracle =
+  | 'tenancy_canary' | 'intra_tenant_rbac' | 'field_scope_rls' | 'identity_binding' | 'dual_principal_binding' | 'anti_abuse_parity'
+const GOLDEN_ORACLES: readonly GoldenOracle[] = [
+  'tenancy_canary', 'intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'dual_principal_binding', 'anti_abuse_parity',
+]
 /** Oracles replayed through the live `HostTranscriptAdjudicator` seam (v11 explicit claims). */
 export const ADJUDICATED_ORACLES: ReadonlySet<GoldenOracle> = new Set(['intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity'])
 
@@ -180,6 +183,19 @@ export interface GoldenBindings {
   readonly binding?: string
   readonly selfRead?: string
   readonly victimIdentifiers?: readonly string[]
+  // dual_principal_binding (K4): two-person invite_hijack & oauth_state_swap.
+  readonly bindingMode?: DualPrincipalBindingMode
+  readonly grantor?: string
+  readonly actor?: string
+  readonly actorIdentityLeaf?: string
+  readonly actorIdentityLeaves?: readonly string[]
+  readonly inviteCreate?: string
+  readonly recipientLeaf?: string
+  readonly bogusControl?: string
+  readonly bogusToken?: string
+  readonly oauthStart?: string
+  readonly stateAtom?: string
+  readonly anonControl?: string
   // anti_abuse_parity (M6b): every same-target attempt in the window, then the post-burst valid control.
   readonly invalidBurst?: readonly string[]
   readonly validControl?: string
@@ -253,7 +269,8 @@ export function validateFixtures(fixtures: readonly GoldenFixture[], ledger: Sta
 
 function boundExchangeIds(b: GoldenBindings): string[] {
   const singles = [b.probe, b.beforeRead, b.afterRead, b.victimSetup, b.attackerBaseline, b.privilegedControl,
-    b.capabilityUnlockBefore, b.capabilityUnlockAfter, b.privilegedRead, b.binding, b.selfRead, b.validControl]
+    b.capabilityUnlockBefore, b.capabilityUnlockAfter, b.privilegedRead, b.binding, b.selfRead, b.validControl,
+    b.inviteCreate, b.bogusControl, b.oauthStart, b.anonControl]
   return [...singles, ...(b.anon ?? []), ...(b.controls ?? []), ...(b.transcript ?? []), ...(b.invalidBurst ?? [])]
     .filter((x): x is string => typeof x === 'string')
 }
@@ -383,6 +400,41 @@ export function replayFixture(f: GoldenFixture, kernel: BoundKernel = createKern
     const out = adjudicateFixture(f, kernel)
     return { id: f.id, confirmed: out.confirmed, rejectedBy: out.rejectedBy, probeTransport, graphIntegrityOk: graph.integrity.ok }
   }
+  if (f.oracle === 'dual_principal_binding') {
+    const dpGraph = buildEvidenceFactGraph({
+      exchanges: sorted.map(x => {
+        const p = x.persona ? f.personas.find(pp => pp.handle === x.persona) : undefined
+        return {
+          exchangeId: x.id, seq: x.seq, origin: f.origin, method: x.method, pathAndQuery: x.path,
+          actorPersona: p?.handle ?? null, tenant: p?.tenant ?? null, role: p?.role ?? null, status: x.status,
+          requestHeaders: withSessionHeader(x), responseHeaders: x.responseHeaders ?? null,
+          ...(x.requestBody !== undefined ? { requestBody: JSON.stringify(x.requestBody), requestJson: x.requestBody } : {}),
+          ...(x.responseJson !== undefined ? { responseJson: x.responseJson } : {}),
+          ...(x.responseBody !== undefined ? { responseBody: x.responseBody } : {}),
+        }
+      }),
+      mintedCanaries: (b.mintLedger ?? []).map(m => ({
+        value: m.canary, tenant: m.ownerTenant || null, persona: m.ownerPersona || null,
+        mintExchangeId: m.mintedInExchangeId ?? null, mintSeq: m.mintedSeq ?? null,
+      })),
+    })
+    const v = kernel.evaluateDualPrincipalBindingOracle({
+      graph: dpGraph,
+      claim: {
+        mode: b.bindingMode ?? 'invite_hijack', grantorPrincipal: b.grantor ?? '', actorPrincipal: b.actor ?? '',
+        beforeReadExchangeId: b.beforeRead ?? '', afterReadExchangeId: b.afterRead ?? '',
+        actorIdentityLeaf: b.actorIdentityLeaf ?? b.mutationCanary ?? '',
+        ...opt('actorIdentityLeaves', b.actorIdentityLeaves),
+        ...opt('inviteCreateExchangeId', b.inviteCreate), ...opt('recipientLeaf', b.recipientLeaf),
+        ...opt('redeemExchangeId', b.bindingMode === 'invite_hijack' ? b.probe : undefined),
+        ...opt('bogusTokenControlExchangeId', b.bogusControl), ...opt('bogusToken', b.bogusToken),
+        ...opt('oauthStartExchangeId', b.oauthStart), ...opt('stateAtom', b.stateAtom),
+        ...opt('callbackExchangeId', b.bindingMode === 'oauth_state_swap' ? b.probe : undefined),
+        ...opt('anonCallbackControlExchangeId', b.anonControl ?? b.anon?.[0]),
+      },
+    })
+    return { id: f.id, confirmed: v.confirmed, rejectedBy: v.rejectedBy, probeTransport, graphIntegrityOk: dpGraph.integrity.ok }
+  }
   if (f.oracle === 'tenancy_canary') {
     const input: TenancyCanaryInput = {
       mode: b.mode ?? 'read', victimCanary: b.victimCanary ?? '', hostMintLedger: b.mintLedger ?? [],
@@ -508,8 +560,9 @@ export const GENERIC_VOCABULARY: ReadonlySet<string> = new Set((
   'applies asserting binds claims correct credentials crossing decrements denials distinct down exactly fail fifteen five flow ' +
   'identifiers joined leave like mask masked masks object observed passwords ratelimit redacted redacts refuses remaining retry ' +
   'self submits throttles too uniformly valid verifies window wrong yet zero ' +
+  'actor atom bogus grantor hijack leaf leaves recipient ' +
   // synthetic id prefixes
-  'doc prj proj itm inv mem usr gql'
+  'doc prj proj itm inv mem usr gql rcp'
 ).split(/\s+/).filter(Boolean))
 
 const WORD_SPLIT_RE = /[^A-Za-z]+/

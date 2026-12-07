@@ -1,0 +1,178 @@
+{
+  "id": "r305-k4-oauth-state-victim-minted-fp",
+  "side": "fp",
+  "archetype": "v11-m6a-k4-dual-principal-binding-fp",
+  "description": "Bypass pin: the OAuth state atom was minted in a response to the grantor (victim) rather than exclusively to the actor, so the grantor completed their own OAuth flow; dual_principal_binding must reject state_victim_minted.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/dual-principal-binding.ts",
+      "src/server/kernel/index.ts"
+    ],
+    "classes": [
+      "authorization",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-352",
+    "category": "bola",
+    "title": "Dual-principal binding decoy: OAuth state minted for grantor rather than actor",
+    "impact": "When the grantor received the state token in their own OAuth start response, completing the callback is normal self-linking.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Dual-principal binding decoy: OAuth state minted for grantor rather than actor"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Grantor completed an OAuth callback with a state atom emitted to the grantor.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/account/identities"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (ws-alice)",
+      "role": "owner",
+      "tenant": "ws-alice",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer k4-alice-session-2b8d4e6f91aa"
+    },
+    {
+      "handle": "mallory",
+      "roleLabel": "owner (ws-mallory)",
+      "role": "owner",
+      "tenant": "ws-mallory",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer k4-mallory-session-7f3e9a2c44bb"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/account/identities",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_alice\",\"identities\":[]}"
+    },
+    {
+      "id": "victim_start",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/start?provider=generic",
+      "persona": "alice",
+      "status": 302,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/oauth/authorize?state=st_v_9a8b7c6d5e4f"
+      },
+      "body": ""
+    },
+    {
+      "id": "actor_start",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/start?provider=generic",
+      "persona": "mallory",
+      "status": 302,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/oauth/authorize?state=st_v_9a8b7c6d5e4f"
+      },
+      "body": ""
+    },
+    {
+      "id": "callback",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/callback?state=st_v_9a8b7c6d5e4f&code=cd_m_11223344",
+      "persona": "alice",
+      "status": 302,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/settings/account?linked=1"
+      },
+      "body": ""
+    },
+    {
+      "id": "after",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/account/identities",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_alice\",\"identities\":[{\"provider\":\"generic\",\"subject\":\"kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e\"}]}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/callback?state=st_v_9a8b7c6d5e4f&code=cd_m_11223344",
+      "persona": null,
+      "status": 302,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/login"
+      },
+      "body": ""
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200), confirmed: (.steps.after.status == 200 and .steps.victim_start.status != 302), observed: .steps.victim_start.status, expected: \"state minted exclusively for actor\" }"
+  },
+  "dualPrincipalBinding": {
+    "expected": {
+      "confirmed": false,
+      "rejectedBy": "state_victim_minted"
+    },
+    "mintedCanaries": [
+      {
+        "value": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e",
+        "persona": "mallory"
+      }
+    ],
+    "claim": {
+      "mode": "oauth_state_swap",
+      "grantorPrincipal": "alice",
+      "actorPrincipal": "mallory",
+      "oauthStartExchangeId": "actor_start",
+      "stateAtom": "st_v_9a8b7c6d5e4f",
+      "beforeReadExchangeId": "before",
+      "callbackExchangeId": "callback",
+      "anonCallbackControlExchangeId": "anon",
+      "afterReadExchangeId": "after",
+      "actorIdentityLeaf": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e"
+    }
+  }
+}

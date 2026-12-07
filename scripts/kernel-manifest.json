@@ -29,6 +29,7 @@
     "src/server/kernel/oracles/browser-exec.ts",
     "src/server/kernel/oracles/compute-expr.ts",
     "src/server/kernel/oracles/conservation.ts",
+    "src/server/kernel/oracles/dual-principal-binding.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/field-scope-rls.ts",
     "src/server/kernel/oracles/file-boundary.ts",
@@ -290,6 +291,7 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/fact-graph/index.ts::re-export",
+        "src/server/kernel/oracles/dual-principal-binding.ts::re-export",
         "src/server/kernel/oracles/effect-typing.ts::re-export",
         "src/server/kernel/oracles/field-scope-rls.ts::re-export",
         "src/server/kernel/oracles/flow-canary.ts::re-export",
@@ -429,6 +431,16 @@
       "reachableFrom": [
         "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
       ]
+    },
+    {
+      "file": "src/server/kernel/oracles/dual-principal-binding.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "evaluateDualPrincipalBindingOracle"
+      ],
+      "reachableFrom": []
     },
     {
       "file": "src/server/kernel/oracles/effect-typing.ts",

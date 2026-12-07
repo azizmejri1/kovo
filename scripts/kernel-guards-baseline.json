@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 93,
-    "totalBytes": 2775821,
+    "manifestFiles": 94,
+    "totalBytes": 2804168,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -113,7 +113,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/index.ts": {
-      "bytes": 12585,
+      "bytes": 13045,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
@@ -200,6 +200,13 @@
       "bytes": 10801,
       "longLines": 0,
       "maxLineLength": 155,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/dual-principal-binding.ts": {
+      "bytes": 27888,
+      "longLines": 0,
+      "maxLineLength": 133,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -323,7 +330,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 35756,
+      "bytes": 35740,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -358,7 +365,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-visibility.ts": {
-      "bytes": 34988,
+      "bytes": 35004,
       "longLines": 0,
       "maxLineLength": 148,
       "is2xxCopies": 0,

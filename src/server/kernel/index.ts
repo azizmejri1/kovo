@@ -21,6 +21,7 @@ import {
 } from '../terminal-oracle-registry.ts'
 import { hasAuthorityInTenant } from '../v8-oracle-hydrate.ts'
 import { evaluateClaims } from '../verify-claims.ts'
+import { evaluateDualPrincipalBindingOracle } from './oracles/dual-principal-binding.ts'
 import { classifyTerminalEffect } from './oracles/effect-typing.ts'
 import { evaluateFieldScopeRls } from './oracles/field-scope-rls.ts'
 import { evaluateFlowCanary } from './oracles/flow-canary.ts'
@@ -44,6 +45,7 @@ import {
 
 export * from './spi.ts'
 export * from './fact-graph/index.ts'
+export * from './oracles/dual-principal-binding.ts'
 export * from './oracles/effect-typing.ts'
 export * from './oracles/field-scope-rls.ts'
 export * from './oracles/flow-canary.ts'
@@ -87,6 +89,7 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateIntraTenantRbac: typeof evaluateIntraTenantRbac
   readonly evaluateFieldScopeRls: typeof evaluateFieldScopeRls
   readonly evaluateFlowCanary: typeof evaluateFlowCanary
+  readonly evaluateDualPrincipalBindingOracle: typeof evaluateDualPrincipalBindingOracle
   readonly evaluateIdentityBindingOracle: typeof evaluateIdentityBindingOracle
   readonly evaluateUniversalImpact: typeof evaluateUniversalImpact
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
@@ -186,6 +189,8 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       assertSynchronousVerdict(evaluateFieldScopeRls(...args), 'kernel.evaluateFieldScopeRls'),
     evaluateFlowCanary: (...args: Parameters<typeof evaluateFlowCanary>) =>
       assertSynchronousVerdict(evaluateFlowCanary(...args), 'kernel.evaluateFlowCanary'),
+    evaluateDualPrincipalBindingOracle: (...args: Parameters<typeof evaluateDualPrincipalBindingOracle>) =>
+      assertSynchronousVerdict(evaluateDualPrincipalBindingOracle(...args), 'kernel.evaluateDualPrincipalBindingOracle'),
     evaluateIdentityBindingOracle: (...args: Parameters<typeof evaluateIdentityBindingOracle>) =>
       assertSynchronousVerdict(evaluateIdentityBindingOracle(...args), 'kernel.evaluateIdentityBindingOracle'),
     evaluateUniversalImpact: (...args: Parameters<typeof evaluateUniversalImpact>) =>
