@@ -14,6 +14,7 @@
  *     yields none (0-FP direction). Roles come from the caller-supplied `rolesOf` (authn-only filters yield none).
  */
 import type { RepoSourceFile } from './data-access-obligations.ts'
+import { leadingCalls, statementDepths, unprovenHaltingDeny } from './policy-ruby-unproven-deny.ts'
 
 /** One Rails route: canonical HTTP method + joined path template bound to `controller#action`. */
 export interface RailsRouteBinding {
@@ -572,20 +573,21 @@ function queryRoles(def: RubyDef, rc: RoleCtx): string[] {
 const HALT_RE = /^(?:return\s+)?(?:raise|fail|head|render|redirect_to|throw)\b/
 const MODIFIER_SEP = /^\s+(if|unless)\s/
 const splitMod = (s: string): string[] => splitTop(s, MODIFIER_SEP) ?? [s, '', '']
+const DENY_GRAMMAR = {
+  halts: (h: string) => HALT_RE.test(h),
+  splitMod,
+  delta: (s: string) => blockDelta(maskStrings(s)),
+}
 /**
  * Roles a (non-Pundit) filter body enforces, walking its top-level statements backwards while `allow` is the condition
  * under which the remainder lets the request through: `<halt> unless <c>` / `<halt> if <c>` / an `unless|if <c>`
  * block holding only a halt conjoin their allow condition; a non-halting `return if <c>` admits `c` past every later
- * deny; a bare `return` or one nested in a block drops them. The guard text carries the real guard statements.
+ * deny; a bare `return` or one nested in a block drops them. The guard text carries the real guard statements. A halting
+ * deny no role reduces (`unprovenHaltingDeny`) is still `checked`: an unproven guard, never cleanly unguarded.
  */
 function denyFilterRoles(def: RubyDef, rolesOf: RubyRolesOf): Check {
   const body = def.body
-  const depth: number[] = []
-  body.reduce((d, s) => {
-    depth.push(d)
-    const { opens, closes } = blockDelta(maskStrings(s))
-    return d + opens - closes
-  }, 0)
+  const depth = statementDepths(body, DENY_GRAMMAR)
   let allow: string | undefined
   const source: string[] = []
   for (let k = body.length - 1; k >= 0; k -= 1) {
@@ -609,7 +611,8 @@ function denyFilterRoles(def: RubyDef, rolesOf: RubyRolesOf): Check {
     }
   }
   const roles = allow ? conditionRoles(allow, { rolesOf, chain: [], visited: new Set() }) : []
-  return { roles, checked: roles.length > 0, text: `${def.name}: ${source.join('; ')}` }
+  const checked = roles.length > 0 || unprovenHaltingDeny(body, DENY_GRAMMAR)
+  return { roles, checked, text: `${def.name}: ${source.join('; ')}` }
 }
 const AUTHORIZE_RE =
   /\bauthorize\b(?![!?])[ \t]*\(?[ \t]*([^,)\n]+?)[ \t]*(?:,[ \t]*:(\w+)\??[ \t]*)?(?:\)|,|$)/m
@@ -648,18 +651,32 @@ function policyCheck(model: string | undefined, query: string, ctx: EvalCtx): Ch
 }
 /**
  * Verdict of one method body run before / as the action (Pundit `authorize`, `super` delegation, role deny). Roles
- * come only from the parsed body; a `super` hop always resolves strictly further up `chain`, so it terminates.
+ * come only from the parsed body; a `super` hop always resolves strictly further up `chain`, so it terminates. A body that
+ * enforces nothing itself but calls an in-chain helper that checks is an unproven guard (marker only, never roles).
  */
-function bodyCheck(chain: Chain, hit: DefHit, ctx: EvalCtx, arg?: string): Check {
+function bodyCheck(
+  chain: Chain,
+  hit: DefHit,
+  ctx: EvalCtx,
+  arg?: string,
+  seen = new Set<string>(),
+): Check {
   const body = hit.def.body.join('\n')
   const auth = AUTHORIZE_RE.exec(body)
   if (auth) return policyCheck(modelOf(auth[1]!, ctx, hit.def, arg), auth[2] ?? ctx.action, ctx)
   const sup = SUPER_RE.exec(body)
   if (sup) {
     const next = findDef(chain, hit.def.name, hit.at + 1)
-    if (next) return bodyCheck(chain, next, ctx, sup[1] || sup[2] || arg)
+    if (next) return bodyCheck(chain, next, ctx, sup[1] || sup[2] || arg, seen)
   }
-  return denyFilterRoles(hit.def, ctx.rolesOf)
+  const deny = denyFilterRoles(hit.def, ctx.rolesOf)
+  seen.add(hit.def.name)
+  for (const name of deny.checked ? [] : leadingCalls(hit.def.body)) {
+    const callee = seen.has(name) ? undefined : findDef(chain, name)
+    const c = callee && bodyCheck(chain, callee, ctx, undefined, seen)
+    if (c?.checked) return { roles: [], checked: true, text: `${hit.def.name} -> ${c.text}` }
+  }
+  return deny
 }
 /** Effective `before_action` filters of `action` (ancestors first, `skip_before_action` applied). */
 function effectiveFilters(chain: Chain, action: string): Array<{ name: string; f: RubyFilter }> {
@@ -711,6 +728,8 @@ export interface RubyUnitShape {
   handlerLike: boolean
   routeHint?: string
   guards: RubyGuardShape[]
+  /** Set when a routed filter / policy check holds but proves no role: never a cleanly unguarded operation. */
+  unprovenGuard?: boolean
 }
 const controllerKey = (cls: string): string =>
   underscore(cls.replace(/::/g, '/')).replace(/_controller$/, '')
@@ -765,7 +784,8 @@ export function applyRailsRouteTable<U extends RubyUnitShape>(
       added = true
     }
     const marker = checks.find(c => c.checked)
-    if (!added && marker && !u.guards.length)
+    if (checks.some(c => c.checked && !c.roles.length)) u.unprovenGuard = true
+    if (!added && marker && !u.guards.some(g => g.roles.length || g.kind === 'policy_authorize'))
       u.guards.push({ kind: 'policy_authorize', roles: [], line: def.line, text: marker.text })
     for (const r of routes.slice(1)) {
       const guards = u.guards.map(g => ({ ...g, roles: [...g.roles] }))
