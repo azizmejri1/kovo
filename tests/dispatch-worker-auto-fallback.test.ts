@@ -21,7 +21,7 @@ interface AutoFallbackModule {
   parseArgs(argv: string[]): { autoFallback?: string }
   resolveAutoFallback(opts: { autoFallback?: string }, env?: Record<string, string | undefined>): string
   autoFallbackApplicability(opts: { autoFallback?: string; tier: string; fallback: string }): { mode: string; applies: boolean; why: string }
-  classifyGenuineStop(reason: unknown, state?: { safetyStops?: number; fallbackCredit?: unknown }): string | null
+  classifyDispatchOutcome(facts: Record<string, unknown>): { stopKind: string; stopClass: string | null }
   resolveExecutable(bin: string, env?: Record<string, string | undefined>): string | null
   buildAutoFallbackPrompt(prompt: string, opts?: { mode?: Mode; stopClass?: string }): string
   verifyAutoFallbackOutcome(input: {
@@ -35,6 +35,9 @@ interface AutoFallbackModule {
 }
 
 const mod = (await import(pathToFileURL(SCRIPT).href)) as AutoFallbackModule
+const outcome = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'dispatch-outcome.mjs')).href)) as {
+  violationSignal(kind: string, detail?: Record<string, unknown>): unknown
+}
 
 // ---------- fixtures ----------
 
@@ -199,21 +202,30 @@ describe('dispatch-worker auto-fallback: option resolution', () => {
     assert.match(mod.autoFallbackApplicability({ autoFallback: 'opencode', tier: 'standard', fallback: 'opencode' }).why, /superseded/)
   })
 
-  it('classifies only genuine exit-42 stops; transient / max-turns / signal / abort are not', () => {
-    const cases: Array<[string, { safetyStops?: number; fallbackCredit?: unknown }, string | null]> = [
-      ['safety_stops:1', { safetyStops: 1 }, 'safety-stop'],
-      ['is_error:error_during_execution, safety_stops:2', { safetyStops: 2 }, 'safety-stop'],
-      ['stop_reason:refusal', {}, 'refusal'],
-      ['is_error:policy_violation', {}, 'refusal'],
-      ['model-mismatch:assistant:claude-opus-4-8', {}, 'model-downgrade'],
-      ['fallback_credit', { fallbackCredit: 12 }, 'fallback-credit'],
-      ['claude-exit:1 (after transient retry: claude-exit:1)', {}, null],
-      ['claude-no-result-frame', {}, null],
-      ['is_error:error_max_turns', {}, null],
-      ['claude-signal:SIGKILL', {}, null],
-      ['dispatcher-aborted', {}, null],
+  it('maps only genuine exit-42 stops to an auto-fallback stop class; transient / max-turns / signal are not', () => {
+    const sig = outcome.violationSignal
+    const cases: Array<[unknown[], { safetyStops?: number; fallbackCredit?: unknown }, string, string | null]> = [
+      [[sig('safety_stops', { count: 1 })], { safetyStops: 1 }, 'safety_stop', 'safety-stop'],
+      [
+        [sig('is_error', { subtype: 'error_during_execution' }), sig('safety_stops', { count: 2 })],
+        { safetyStops: 2 },
+        'safety_stop',
+        'safety-stop',
+      ],
+      [[sig('refusal')], {}, 'safety_stop', 'refusal'],
+      [[sig('is_error', { subtype: 'policy_violation' })], {}, 'safety_stop', 'refusal'],
+      [[sig('model_mismatch', { where: 'assistant', model: 'claude-opus-4-8' })], {}, 'model_downgrade', 'model-downgrade'],
+      [[sig('fallback_credit')], { fallbackCredit: 12 }, 'fallback_credit', 'fallback-credit'],
+      [[sig('exit', { code: 1 })], {}, 'cli_error', null],
+      [[sig('no_result')], {}, 'cli_error', null],
+      [[sig('is_error', { subtype: 'error_max_turns' })], {}, 'cli_error', null],
+      [[sig('signal', { signal: 'SIGKILL' })], {}, 'cli_error', null],
     ]
-    for (const [reason, state, want] of cases) assert.equal(mod.classifyGenuineStop(reason, state), want, reason)
+    for (const [signals, state, kind, stopClass] of cases) {
+      const o = mod.classifyDispatchOutcome({ ...state, signals })
+      assert.equal(o.stopKind, kind, JSON.stringify(signals))
+      assert.equal(o.stopClass, stopClass, JSON.stringify(signals))
+    }
   })
 
   it('resolves executables by explicit path or $PATH and reports missing ones as null', () => {

@@ -124,7 +124,7 @@ interface DispatchModule {
   ): { prompt: string; preamble: string | null }
   parseFrames(text: string, expectedModel?: string): InspectorState
   runDispatch(options: string[] | Partial<DispatchOptions>, deps?: DispatchDeps): Promise<DispatchResult>
-  isTransientViolation(reason: unknown, state?: { safetyStops?: number }): boolean
+  isTransientViolation(violation: unknown, state?: { safetyStops?: number }): boolean
   resolveTransientRetryDelayMs(env?: Record<string, string | undefined>): number
   TRANSIENT_RETRY_DELAY_MS: number
   truncateResultText(text: string, limits?: { maxChars?: number; maxLines?: number }): string
@@ -133,6 +133,10 @@ interface DispatchModule {
 }
 
 const mod = (await import(pathToFileURL(SCRIPT).href)) as DispatchModule
+const outcome = (await import(pathToFileURL(join(dirname(SCRIPT), 'lib', 'dispatch-outcome.mjs')).href)) as {
+  violationSignal(kind: string, detail?: Record<string, unknown>): unknown
+  makeViolation(signals: unknown[]): { reason: string; signals: unknown[] }
+}
 
 // ---------- helpers ----------
 
@@ -767,18 +771,25 @@ describe('dispatch-worker: transient retry before handoff', () => {
     return { res, calls, worktree, stderr: err.text() }
   }
 
-  it('classifies transient vs. safety/policy reasons', () => {
-    for (const ok of ['is_error:error_during_execution', 'is_error:unknown', 'claude-no-result-frame', 'claude-spawn-error:ENOENT', 'claude-exit:1', 'claude-exit:1, is_error:api_error']) {
-      assert.equal(mod.isTransientViolation(ok, { safetyStops: 0 }), true, ok)
+  it('classifies transient vs. safety/policy violations from typed signals', () => {
+    const v = (...signals: Array<[string, Record<string, unknown>?]>) =>
+      outcome.makeViolation(signals.map(([k, d]) => outcome.violationSignal(k, d)))
+    const isErr = (subtype: string): [string, Record<string, unknown>] => ['is_error', { subtype }]
+    const transient = [
+      v(isErr('error_during_execution')), v(isErr('unknown')), v(['no_result']), v(['spawn_error', { code: 'ENOENT' }]),
+      v(['exit', { code: 1 }]), v(['exit', { code: 1 }], isErr('api_error')),
+    ]
+    for (const ok of transient) assert.equal(mod.isTransientViolation(ok, { safetyStops: 0 }), true, ok.reason)
+    const escalate = [
+      v(['safety_stops', { count: 1 }]), v(['refusal']), v(isErr('refusal')), v(isErr('policy_violation')), v(isErr('error_max_turns')),
+      v(isErr('success'), ['refusal']), v(['model_mismatch', { where: 'assistant', model: 'claude-opus-4-8' }]), v(['fallback_credit']),
+      v(['signal', { signal: 'SIGKILL' }]), v(['aborted']), v(),
+    ]
+    for (const bad of escalate) assert.equal(mod.isTransientViolation(bad, { safetyStops: 0 }), false, bad.reason)
+    for (const raw of ['claude-exit:1', '', undefined]) {
+      assert.equal(mod.isTransientViolation(raw, { safetyStops: 0 }), false, 'untyped reason strings are never parsed')
     }
-    for (const bad of [
-      'safety_stops:1', 'stop_reason:refusal', 'is_error:refusal', 'is_error:policy_violation', 'is_error:error_max_turns',
-      'is_error:success, stop_reason:refusal', 'model-mismatch:assistant:claude-opus-4-8', 'fallback_credit', 'claude-signal:SIGKILL',
-      'dispatcher-aborted', '', undefined,
-    ]) {
-      assert.equal(mod.isTransientViolation(bad, { safetyStops: 0 }), false, String(bad))
-    }
-    assert.equal(mod.isTransientViolation('claude-exit:1', { safetyStops: 2 }), false, 'any safety stop escalates immediately')
+    assert.equal(mod.isTransientViolation(v(['exit', { code: 1 }]), { safetyStops: 2 }), false, 'any safety stop escalates immediately')
   })
 
   it('transient failure then clean session -> exit 0, no handoff, one retry', async () => {

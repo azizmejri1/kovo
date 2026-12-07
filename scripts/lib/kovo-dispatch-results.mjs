@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from '../dispatch-worker.mjs'
+import { parseHandoffRecord } from './dispatch-outcome.mjs'
 import { POOL_UNAVAILABLE_EXIT_CODE, TIMEOUT_EXIT_CODE } from '../run-batch.mjs'
 import { runKernelReviewChain } from './kovo-dispatch-kernel-review.mjs'
 import { ensureKovoTmpEnv } from './kovo-tmpdir.mjs'
@@ -628,8 +629,11 @@ export async function runJobDone(argv, deps = {}) {
       result.detail = `local worktree re-create failed: ${(setup.stderr || '').trim().split('\n').pop()}`
     }
     if (result.exit === HANDOFF_EXIT_CODE) {
+      const stop = parseHandoffRecord(markers.rescue.handoff) // fail closed: legacy/corrupt -> stop=<why>
+      const head = `HANDOFF_IMMEDIATE job=${job.stream} exit=${HANDOFF_EXIT_CODE} node=${node}`
+      const where = `worktree=${result.worktree ?? '-'} handoff=${result.handoffPath ?? '-'}`
       say(
-        `[kovo-dispatch] HANDOFF_IMMEDIATE job=${job.stream} exit=${HANDOFF_EXIT_CODE} node=${node} worktree=${result.worktree ?? '-'} handoff=${result.handoffPath ?? '-'} log=${env.JOB_LOG ?? '-'}`,
+        `[kovo-dispatch] ${head} stop=${stop.stopKind ?? stop.why} ${where} log=${env.JOB_LOG ?? '-'}`,
       )
     } else {
       say(

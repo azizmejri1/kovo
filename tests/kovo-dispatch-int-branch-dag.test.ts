@@ -308,52 +308,50 @@ describe('integration-branch landing primitives', () => {
 
 describe('transient <synthetic> retry classifier', () => {
   const rec = (o: Record<string, unknown>) => ({
-    reason: h.TRANSIENT_SYNTHETIC_REASON,
+    schemaVersion: 2,
+    stopKind: 'transient_synthetic',
+    reason: 'model-mismatch:assistant:<synthetic>',
     safetyStops: 0,
+    modelMismatch: 1,
     fallbackCredit: null,
     ...o,
   })
 
-  it('retries ONLY a model-mismatch:assistant:<synthetic> frame with safetyStops === 0', () => {
+  it('retries ONLY a v2 transient_synthetic record', () => {
     assert.deepEqual(h.classifySyntheticHandoff(rec({})), {
       retry: true,
       verdict: 'transient-synthetic',
     })
-    assert.deepEqual(
-      h.classifySyntheticHandoff(
-        rec({ reason: `${h.TRANSIENT_SYNTHETIC_REASON}, ${h.TRANSIENT_SYNTHETIC_REASON}` }),
-      ).retry,
-      true,
-    )
+    assert.equal(h.classifySyntheticHandoff(rec({ modelMismatch: 2 })).retry, true)
   })
 
-  it('never retries a genuine safety stop, a real downgrade, fallback credit, or a missing record', () => {
-    assert.deepEqual(h.classifySyntheticHandoff(rec({ safetyStops: 1 })), {
+  it('never retries a genuine safety stop, a real downgrade, fallback credit, legacy, or a missing record', () => {
+    assert.deepEqual(h.classifySyntheticHandoff(rec({ stopKind: 'safety_stop', safetyStops: 1 })), {
       retry: false,
       verdict: 'genuine-safety-stop',
     })
     assert.equal(
       h.classifySyntheticHandoff(rec({ safetyStops: undefined })).verdict,
-      'genuine-safety-stop',
+      'invalid-handoff',
       'unknown stops fail closed',
     )
     assert.equal(
-      h.classifySyntheticHandoff(rec({ reason: 'model-mismatch:assistant:claude-sonnet-5-5' }))
-        .verdict,
+      h.classifySyntheticHandoff(rec({ stopKind: 'model_downgrade' })).verdict,
       'not-synthetic',
     )
     assert.equal(
-      h.classifySyntheticHandoff(rec({ reason: `${h.TRANSIENT_SYNTHETIC_REASON}, safety_stops:1` }))
-        .retry,
+      h.classifySyntheticHandoff(rec({ safetyStops: 1 })).retry,
       false,
+      'a transient_synthetic record contradicting its own counters is corrupt',
     )
+    assert.equal(h.classifySyntheticHandoff(rec({ fallbackCredit: 3 })).retry, false)
     assert.equal(
-      h.classifySyntheticHandoff(
-        rec({ reason: `${h.TRANSIENT_SYNTHETIC_REASON} (after transient retry: claude-exit:1)` }),
-      ).retry,
-      false,
+      h.classifySyntheticHandoff(rec({ stopKind: 'fallback_credit', modelMismatch: 0, fallbackCredit: 3 }))
+        .verdict,
+      'fallback-credit',
     )
-    assert.equal(h.classifySyntheticHandoff(rec({ fallbackCredit: 3 })).verdict, 'fallback-credit')
+    const legacy = { reason: 'model-mismatch:assistant:<synthetic>', safetyStops: 0, fallbackCredit: null }
+    assert.deepEqual(h.classifySyntheticHandoff(legacy), { retry: false, verdict: 'invalid-handoff' })
     assert.equal(h.classifySyntheticHandoff(null).verdict, 'no-handoff')
   })
 

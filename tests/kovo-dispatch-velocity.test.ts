@@ -413,7 +413,17 @@ describe('--auto-repair on BLOCKED_OPUS_REVIEW', () => {
 })
 
 /** Temp repo with `main` + `agents/s` (one commit ahead), its worktree, a ctx file and a results dir. */
-const HANDOFF = { reason: 'is_error:error_during_execution', safetyStops: 0, fallbackCredit: null }
+const HANDOFF = {
+  schemaVersion: 2,
+  stopKind: 'safety_stop',
+  salvageEligible: true,
+  retryable: false,
+  modelMismatch: 0,
+  reasons: ['safety_stops:1'],
+  reason: 'safety_stops:1',
+  safetyStops: 1,
+  fallbackCredit: null,
+}
 
 function salvageFixture({
   subject = 'feat(s): wire the thing',
@@ -560,14 +570,31 @@ describe('summary-time exit-42 salvage', () => {
       {
         handoff: JSON.stringify({
           ...HANDOFF,
-          reason: 'model-mismatch:assistant:claude-sonnet-5-5',
+          stopKind: 'model_downgrade',
+          modelMismatch: 1,
+          safetyStops: 0,
         }),
       },
-      'handoff-model-mismatch',
+      'handoff-not-salvageable:model_downgrade',
+    ],
+    [
+      'a safety stop mixed with a model mismatch (tampered salvageEligible)',
+      { handoff: JSON.stringify({ ...HANDOFF, modelMismatch: 1, salvageEligible: true }) },
+      'handoff-not-salvageable:safety_stop',
+    ],
+    [
+      'a persistent CLI error handoff',
+      { handoff: JSON.stringify({ ...HANDOFF, stopKind: 'cli_error', safetyStops: 0 }) },
+      'handoff-not-salvageable:cli_error',
     ],
     ['an unparsable handoff record', { handoff: '{not json' }, 'handoff-unreadable'],
     ['a missing handoff record', { handoff: null }, 'handoff-unreadable'],
-    ['a handoff record without a reason', { handoff: '{}' }, 'handoff-no-reason'],
+    ['an empty legacy record', { handoff: '{}' }, 'handoff-legacy-v1'],
+    [
+      'a legacy v1 safety-stop record (reason text is never inspected)',
+      { handoff: JSON.stringify({ reason: 'safety_stops:1', safetyStops: 1, fallbackCredit: null }) },
+      'handoff-legacy-v1',
+    ],
   ] as const) {
     it(`fails closed to the 42 handoff on ${name}`, async () => {
       const fx = salvageFixture(setup)
