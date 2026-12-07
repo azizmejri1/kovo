@@ -17,6 +17,7 @@
 import {
   CODE_AUDITOR_POOL_BOUNDS,
   CODE_AUDITOR_SKEPTIC_BOUNDS,
+  resolveCodeAuditorTurnCeiling,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
@@ -59,6 +60,8 @@ export interface CodeAuditorRuntime {
   readonly runBudgetUsd?: number
   readonly spentUsd?: () => number
   readonly deadlineAt?: number
+  /** The run's global turn budget; mission turns stop at its registered share (`turn_budget`). */
+  readonly maxTotalTurns?: number
   /** Live hunter pool cap (blueprint-queue watermarks + governor-share proxy). */
   readonly poolCap?: number
   /** Lazily built polyglot code graph (Tier-D caller resolution). */
@@ -267,6 +270,7 @@ export async function runCamScheduler(
   const poolCap = runtime.poolCap ?? CODE_AUDITOR_SCHEDULER_BOUNDS.minWorkers
   const governor = { snapshot: () => ({ limit: poolCap }) }
   const runBudgetUsd = runtime.runBudgetUsd ?? Number.POSITIVE_INFINITY
+  const turnCap = resolveCodeAuditorTurnCeiling(runtime.maxTotalTurns)
   onEvent('swarm.code_auditor.missions_planned', {
     missions: plan.missions.length,
     byTier: { ...plan.byTier },
@@ -276,6 +280,7 @@ export async function runCamScheduler(
     workerCap: missionWorkerCap(governor.snapshot().limit),
     watermarks: blueprintWatermarks(poolCap),
     missionUsdCap: Number.isFinite(runBudgetUsd) ? missionUsdCap(runBudgetUsd) : null,
+    missionTurnCap: Number.isFinite(turnCap) ? turnCap : null,
     skepticGate: runtime.skeptic ? CODE_AUDITOR_SKEPTIC_BOUNDS.timeoutMs : null,
   })
   // Blueprint-queue depth (backpressure): enqueued `bp/*` units not yet claimed by a hunter.
@@ -287,6 +292,7 @@ export async function runCamScheduler(
     missions: plan.missions,
     governor,
     runBudgetUsd,
+    ...(runtime.maxTotalTurns !== undefined ? { maxTotalTurns: runtime.maxTotalTurns } : {}),
     poolCap,
     blueprintQueueDepth: () => pending.size,
     // Late confirmations still mint Tier-D sweeps: hold the run open while a blueprint awaits its hunter verdict.

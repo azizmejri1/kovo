@@ -8,16 +8,21 @@
  *     of the run USD budget (`$3.20` of `$8.00`);
  *   - backpressure: leasing pauses once the hunter blueprint queue reaches the registered high watermark
  *     (`CODE_AUDITOR_POOL_BOUNDS`, `blueprintWatermarks`) and resumes only after it drains to the low one (hysteresis);
+ *   - turns: mission turns (plus `missionMaxTurns` reserved per in-flight mission) `<= runTurnFraction` (40%) of the
+ *     run's global `maxTotalTurns` (`resolveCodeAuditorTurnCeiling`), so >= 60% of the turn budget stays with hunters;
  *   - wall clock: no lease after `deadlineAt`.
  * A mission passes the Coverage Gate when `checkedTargets / assignedTargets >= 0.75` or it spent `missionMaxTurns`
  * turns; otherwise (or when its worker failed: the error text rides on the `requeued` / `incomplete` event and the
  * leftover) it is re-queued once. `stop()` is a clean wind-down: no new leases, active missions finish their
  * trace. `holdOpen` keeps an idle (empty queue, nothing active) scheduler from resolving while late Tier-D
  * enqueues can still arrive; it re-checks on every `poke()` and each `pollMs`. Missions left unaudited by a USD /
- * wall-clock cutoff are reported for the `auditor_missions_incomplete` coverage gap (`auditorMissionsIncompleteEvent`).
+ * turn-budget / wall-clock cutoff are reported for the `auditor_missions_incomplete` coverage gap (`auditorMissionsIncompleteEvent`).
  */
 import { resolveCodeAuditorUsdCeiling } from '../core/budgets/run-safety-budgets-llm.ts'
-import { CODE_AUDITOR_POOL_BOUNDS as POOL } from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
+  CODE_AUDITOR_POOL_BOUNDS as POOL,
+  resolveCodeAuditorTurnCeiling,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeAuditorMission, CodeAuditorMissionTier } from './code-auditor-missions.ts'
 import { swarmErrorText } from './swarm-blackboard.ts'
 
@@ -42,7 +47,7 @@ export interface MissionRunOutcome {
 /** What a mission worker reports; the scheduler-side wrapper meters its USD spend (`costUsd`). */
 export type MissionCoverageOutcome = Omit<MissionRunOutcome, 'costUsd'>
 
-export type MissionStopReason = 'usd' | 'wall_clock' | 'stop'
+export type MissionStopReason = 'usd' | 'wall_clock' | 'turn_budget' | 'stop'
 
 export type MissionSchedulerEvent =
   | {
@@ -67,6 +72,8 @@ export interface MissionSchedulerOptions {
   /** `LlmConcurrencyGovernor` (only its live limit is read). */
   readonly governor?: { snapshot(): { readonly limit: number } }
   readonly runBudgetUsd: number
+  /** The run's global turn budget (`maxTotalTurns`); mission turns are capped at the registered share of it. */
+  readonly maxTotalTurns?: number
   /** Live hunter pool cap (sizes the blueprint-queue watermarks). */
   readonly poolCap: number
   readonly blueprintQueueDepth: () => number
@@ -89,6 +96,8 @@ export interface MissionSchedulerResult {
   readonly completed: readonly string[]
   readonly incomplete: readonly MissionLeftover[]
   readonly spentUsd: number
+  /** Mission turns consumed (a failed mission counts its worst case, `missionMaxTurns`). */
+  readonly turnsUsed: number
   readonly maxConcurrent: number
   readonly stoppedBy?: MissionStopReason
 }
@@ -133,6 +142,8 @@ export class ElasticMissionScheduler {
   private readonly seen = new Set<string>()
   private readonly marks: { high: number; low: number }
   private spentUsd = 0
+  private turnsUsed = 0
+  private readonly turnCap: number
   private finishedRuns = 0
   private maxConcurrent = 0
   private paused = false
@@ -145,6 +156,7 @@ export class ElasticMissionScheduler {
   constructor(opts: MissionSchedulerOptions) {
     this.opts = opts
     this.marks = blueprintWatermarks(opts.poolCap)
+    this.turnCap = resolveCodeAuditorTurnCeiling(opts.maxTotalTurns)
     this.done = new Promise(res => (this.resolveDone = res))
     for (const m of opts.missions) this.enqueue(m)
   }
@@ -204,6 +216,12 @@ export class ElasticMissionScheduler {
       this.stop('usd')
       return false
     }
+    // Each in-flight mission may still spend up to `missionMaxTurns`: lease only while the worst case fits the cap.
+    const reserve = (this.active.size + 1) * CODE_AUDITOR_SCHEDULER_BOUNDS.missionMaxTurns
+    if (this.turnsUsed + reserve > this.turnCap) {
+      if (this.active.size === 0) this.stop('turn_budget')
+      return false
+    }
     const avg = this.finishedRuns > 0 ? this.spentUsd / this.finishedRuns : 0
     if (this.spentUsd + (this.active.size + 1) * avg > cap && this.active.size > 0) return false
     return !this.backpressured()
@@ -238,6 +256,10 @@ export class ElasticMissionScheduler {
       this.active.delete(mission.id)
       this.finishedRuns += 1
       this.spentUsd += Math.max(0, outcome?.costUsd ?? 0)
+      // A failed worker's turns are unknown: fail closed on the per-mission worst case.
+      this.turnsUsed += outcome
+        ? Math.max(0, outcome.turnsUsed)
+        : CODE_AUDITOR_SCHEDULER_BOUNDS.missionMaxTurns
       if (outcome && missionCoverageMet(outcome)) {
         this.completed.push(mission.id)
         this.opts.onEvent?.({ kind: 'completed', missionId: mission.id, attempt })
@@ -271,27 +293,36 @@ export class ElasticMissionScheduler {
       completed: [...this.completed],
       incomplete: [...this.leftovers],
       spentUsd: this.spentUsd,
+      turnsUsed: this.turnsUsed,
       maxConcurrent: this.maxConcurrent,
       ...(this.stopReason ? { stoppedBy: this.stopReason } : {}),
     })
   }
 }
 
+/** Budget cutoffs reported as `auditor_missions_incomplete` (a manual `stop` is not a cutoff). */
+const MISSION_CUTOFFS: Readonly<Record<MissionStopReason, string | undefined>> = {
+  usd: 'usd_budget',
+  turn_budget: 'turn_budget',
+  wall_clock: 'wall_clock',
+  stop: undefined,
+}
+
 /**
  * `auditor.missions_incomplete` run event (consumed by `buildCoverageGapReport` as a `capped_out` gap) when a USD /
- * wall-clock cutoff left Tier A/B/C/D missions unaudited; `undefined` when nothing was left behind by a cutoff.
+ * turn-budget / wall-clock cutoff left Tier A/B/C/D missions unaudited; `undefined` when nothing was left behind by a cutoff.
  */
 export function auditorMissionsIncompleteEvent(
   result: MissionSchedulerResult,
 ):
   | { kind: 'auditor.missions_incomplete'; message: string; detail: Record<string, unknown> }
   | undefined {
-  if (result.stoppedBy !== 'usd' && result.stoppedBy !== 'wall_clock') return undefined
+  const cutoff = result.stoppedBy ? MISSION_CUTOFFS[result.stoppedBy] : undefined
+  if (!cutoff) return undefined
   const left = result.incomplete.filter(m => m.reason === 'unleased' || m.reason === 'coverage')
   if (left.length === 0) return undefined
   const byTier: Record<CodeAuditorMissionTier, number> = { A: 0, B: 0, C: 0, D: 0 }
   for (const m of left) byTier[m.tier] += 1
-  const cutoff = result.stoppedBy === 'usd' ? 'usd_budget' : 'wall_clock'
   return {
     kind: 'auditor.missions_incomplete',
     message: `${left.length} code-auditor mission(s) left unaudited at the ${cutoff} cutoff`,

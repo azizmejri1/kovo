@@ -453,7 +453,7 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
-        codeAuditor: this.codeAuditorLaunch(turnDriverFor, knowledge, poolMax),
+        codeAuditor: this.codeAuditorLaunch(turnDriverFor, knowledge, poolMax, maxTotalTurns),
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
@@ -572,6 +572,7 @@ class SwarmEngineSession implements Option7ToolContext {
     turnDriverFor: (role: 'reasoning', toolNames: readonly string[]) => CodeAuditorTurnDriver,
     knowledge: AppKnowledgeIndex,
     poolCap: number,
+    maxTotalTurns: number,
   ): { driver: CodeAuditorTurnDriver; toolNames: readonly string[] } | null {
     if (!this.whiteBox) return null
     const toolNames = assertCodeAuditorToolSurface(
@@ -586,6 +587,7 @@ class SwarmEngineSession implements Option7ToolContext {
       repoDir,
       driver,
       poolCap,
+      maxTotalTurns,
       skeptic: {
         complete: async req => {
           const user: ContextMessage = { role: 'user', content: req.user }

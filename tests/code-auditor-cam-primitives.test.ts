@@ -42,6 +42,7 @@ import {
   pairNextActionOnDemand,
 } from '../src/server/engine/next-action-on-demand.ts'
 import { mintVariantSweepMission } from '../src/server/engine/code-auditor-variant-mission.ts'
+import { resolveCodeAuditorTurnCeiling } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import {
   CODE_AUDITOR_POOL_BOUNDS,
   CODE_AUDITOR_SKEPTIC_BOUNDS,
@@ -302,6 +303,48 @@ describe('elastic mission scheduler', () => {
     assert.equal(ev?.kind, 'auditor.missions_incomplete')
     assert.equal(ev?.detail.reason, 'auditor_missions_incomplete')
     assert.equal(ev?.detail.missions, plan.missions.length - result.completed.length)
+  })
+
+  it('caps mission turns at 40% of the run turn budget at $0/turn, leaving >= 60% for hunters', async () => {
+    assert.equal(resolveCodeAuditorTurnCeiling(480), 192)
+    assert.equal(resolveCodeAuditorTurnCeiling(30), 24, 'floored at one full mission')
+    assert.equal(resolveCodeAuditorTurnCeiling(10), 10, 'never above the run budget')
+    assert.equal(resolveCodeAuditorTurnCeiling(undefined), Number.POSITIVE_INFINITY)
+    const base = planCodeAuditorMissions({ entries: [] }, monorepoSurface()).missions[0]!
+    const missions = Array.from({ length: 120 }, (_, i) => ({ ...base, id: `${base.id}#${i}` }))
+    let running = 0
+    let peak = 0
+    let spent = 0
+    const scheduler = new ElasticMissionScheduler({
+      missions,
+      governor: { snapshot: () => ({ limit: 100 }) },
+      runBudgetUsd: 8,
+      maxTotalTurns: 480,
+      poolCap: 8,
+      blueprintQueueDepth: () => 0,
+      runMission: async m => {
+        running += 1
+        peak = Math.max(peak, running)
+        await new Promise(r => setTimeout(r, 1))
+        running -= 1
+        if (m.id.endsWith('#0')) throw new Error('worker crashed') // unknown turns: counted as the worst case
+        spent += 24
+        return { assignedTargets: 4, checkedTargets: 0, turnsUsed: 24, costUsd: 0 }
+      },
+    })
+    const result = await scheduler.run()
+    assert.equal(result.stoppedBy, 'turn_budget')
+    assert.ok(
+      result.turnsUsed <= 192 && spent + 24 <= result.turnsUsed,
+      `turns=${result.turnsUsed}`,
+    )
+    assert.ok(result.incomplete.some(m => m.id.endsWith('#0')))
+    assert.ok(480 - result.turnsUsed >= 288, '>= 60% of the run turn budget untouched')
+    assert.ok(peak > 1, 'missions still run concurrently under the turn cap')
+    assert.equal(result.spentUsd, 0)
+    const ev = auditorMissionsIncompleteEvent(result)
+    assert.equal(ev?.detail.cutoff, 'turn_budget')
+    assert.equal(ev?.detail.missions, missions.length - result.completed.length)
   })
 
   it('re-queues a mission once below the coverage gate and winds down cleanly on stop()', async () => {

@@ -268,6 +268,9 @@ export const SWARM_BURN_RATE_PACER = Object.freeze({
  * that ceiling are reported as `overflowCallSites` on `swarm.code_auditor.variant_truncated`). Mission leasing pauses
  * once the hunter blueprint queue reaches `max(blueprintQueueHighFloor, blueprintQueueHighPerSlot * poolCap)` and
  * resumes at `max(blueprintQueueLowFloor, poolCap)` (hysteresis; each flip emits `mission_paused` / `mission_resumed`).
+ * Mission turns share the run's global `maxTotalTurns`: the pool may spend at most `runTurnFraction` of it (matching the
+ * 40% USD share, so >= 60% stays reserved for live hunters), floored at one full mission (`missionMaxTurns`) and never
+ * above `maxTotalTurns` (`resolveCodeAuditorTurnCeiling`; the scheduler stops with `turn_budget`).
  */
 export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   minSlots: 2,
@@ -280,7 +283,19 @@ export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   blueprintQueueHighFloor: 16,
   blueprintQueueHighPerSlot: 2,
   blueprintQueueLowFloor: 8,
+  runTurnFraction: 0.4,
 } as const)
+
+/** CAM mission turn ceiling for a run's global turn budget (`Infinity` when the run has no finite turn budget). Pure. */
+export function resolveCodeAuditorTurnCeiling(maxTotalTurns: number | undefined): number {
+  const total =
+    typeof maxTotalTurns === 'number' && Number.isFinite(maxTotalTurns)
+      ? Math.floor(maxTotalTurns)
+      : 0
+  if (total <= 0) return Number.POSITIVE_INFINITY
+  const b = CODE_AUDITOR_POOL_BOUNDS
+  return Math.min(total, Math.max(b.missionMaxTurns, Math.floor(total * b.runTurnFraction)))
+}
 
 /**
  * C30 Gate-B Flash skeptic (`engine/code-auditor-skeptic.ts`): at most `sliceBudgetBytes` of jailed source around the
