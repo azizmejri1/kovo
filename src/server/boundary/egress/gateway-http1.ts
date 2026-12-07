@@ -25,6 +25,29 @@ import { EgressDeniedError, socketEgressIp } from './gateway-types.ts'
 import type { EgressGatewayHost, EgressRawHttp1Response, PinnedAddress } from './gateway-types.ts'
 import type { EgressRawHttp1Options } from './gateway.ts'
 
+const RAW_WIRE_PATH_BY_URL = new WeakMap<URL, string>()
+
+const isValidRawWirePath = (rawPath: string): boolean =>
+  rawPath.startsWith('/') && !rawPath.startsWith('//') && !/[\r\n\0]/.test(rawPath)
+
+/**
+ * Bind an admission-approved raw wire request-target to an ephemeral per-hop `URL` instance.
+ * Consumed strictly by the pinned H1, proxied H1, and H2 wire writers (never leaks across `new URL` redirects).
+ */
+export function bindRawWirePath(url: URL, rawPath: string): URL {
+  if (!isValidRawWirePath(rawPath)) {
+    throw new Error('Raw wire path must be a single-slash origin-form path without CR/LF/NUL.')
+  }
+  RAW_WIRE_PATH_BY_URL.set(url, rawPath)
+  return url
+}
+
+/** Read the admission-bound raw wire request-target for `url`, or `undefined` when absent. */
+export function rawWirePathOf(url: URL): string | undefined {
+  const raw = RAW_WIRE_PATH_BY_URL.get(url)
+  return raw !== undefined && isValidRawWirePath(raw) ? raw : undefined
+}
+
 // ---------------------------------------------------------------------------
 // Buffered Single-Hop Dial (`egressFetch`)
 // ---------------------------------------------------------------------------
@@ -357,6 +380,7 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
       }
 
       const family = address.family === 4 || address.family === 6 ? address.family : undefined
+      const requestPath = rawWirePathOf(url) ?? `${url.pathname}${url.search}`
       const req = isHttps
         ? host.httpsRequest(
             {
@@ -364,7 +388,7 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
               ...(family ? { family } : {}),
               servername: !isIpLiteralHost(hostname) ? hostname : undefined,
               port,
-              path: url.pathname + url.search,
+              path: requestPath,
               method,
               agent: false,
               rejectUnauthorized: options.rejectUnauthorized ?? true,
@@ -378,7 +402,7 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
               hostname: pinnedIp,
               ...(family ? { family } : {}),
               port,
-              path: url.pathname + url.search,
+              path: requestPath,
               method,
               agent: false,
               signal,

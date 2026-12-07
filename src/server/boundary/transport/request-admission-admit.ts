@@ -55,6 +55,21 @@ import type {
   AdmissionRequestKind,
 } from './request-admission-types.ts'
 
+/** True only for single-hop, non-burst local-lab HTTP requests explicitly stamped with `rawWirePath`. */
+function isRawWirePathEligible(
+  request: AdmissionRequest,
+  localLab: boolean,
+  kind: AdmissionRequestKind,
+): boolean {
+  return (
+    request.rawWirePath === true &&
+    localLab &&
+    kind === 'http' &&
+    request.redirectHop !== true &&
+    request.isRaceBurst !== true
+  )
+}
+
 /**
  * Admission-pipeline layer of the engine chain (`RequestAdmissionEngineBase` -> this -> the facade's
  * `RequestAdmissionEngine`). Adds no instance state; every stage reads only its context argument.
@@ -82,11 +97,35 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
     if (isAdmissionDecision(headers)) return headers
     const payload = admitRequestPayload(host, headers)
     if (isAdmissionDecision(payload)) return payload
+    const allowRawWirePath = isRawWirePathEligible(request, prelude.localLab, prelude.kind)
+    if (
+      allowRawWirePath &&
+      prelude.rawPath !== payload.canonical &&
+      host.hasDestructiveContent(prelude.rawPath)
+    ) {
+      return prelude.build(
+        'deny',
+        'destructive_payload',
+        'denylist:destructive_payload',
+        'Request blocked by Kovo destructive-payload denylist.',
+        {
+          normalizedOrigin: prelude.initialOrigin,
+          normalizedPath: prelude.normalizedPath,
+          localLab: prelude.localLab,
+          parsedUrl: prelude.url,
+          normalizedHeaders: headers.normalizedHeaders,
+        },
+      )
+    }
     const classified = this.admitClassification(host, payload)
     if (isAdmissionDecision(classified)) return classified
     const contract = admitScopeContract(classified)
     if (isAdmissionDecision(contract)) return contract
-    return admitStateChange(classified, contract)
+    const decision = admitStateChange(classified, contract)
+    if (decision.allowed && allowRawWirePath && !/[\x00-\x20\x7f]/.test(prelude.rawPath)) {
+      return { ...decision, rawPath: prelude.rawPath }
+    }
+    return decision
   }
 
   /** Grant, kill switch, Tier 0 offline gate, and origin/URL parsing (steps 0-2). */
@@ -339,8 +378,10 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
       effectiveScopePolicy,
     } = ctx
     // 4. Path & URL safety + origin scope + explicit denylist
+    const allowRawWirePath = isRawWirePathEligible(request, localLab, kind)
     const rawIsAbsolute = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)
-    if (hasUnsafeAdmissionPath(rawPath)) {
+    const rawHasUnsafePath = hasUnsafeAdmissionPath(rawPath)
+    if (!allowRawWirePath && rawHasUnsafePath) {
       return build(
         'deny',
         'malformed_path',
@@ -350,10 +391,14 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
       )
     }
     if (
-      (!rawIsAbsolute && !rawPath.startsWith('/')) ||
+      ((allowRawWirePath || !rawIsAbsolute) && !rawPath.startsWith('/')) ||
       rawPath.startsWith('//') ||
+      (allowRawWirePath &&
+        (rawPath.startsWith('/\\') ||
+          rawPath.includes('#') ||
+          (rawHasUnsafePath && / /.test(rawPath)))) ||
       rawPath.length > MAX_ADMISSION_PATH_LENGTH ||
-      /[\r\n\0]/.test(rawPath)
+      (allowRawWirePath ? /[\x00-\x1f\x7f]/ : /[\r\n\0]/).test(rawPath)
     ) {
       return build(
         'deny',
@@ -376,9 +421,10 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
       )
     }
     if (
-      canonical === null ||
-      hasUnsafeAdmissionPath(canonical) ||
-      canonical !== `${url.pathname}${url.search}`
+      !allowRawWirePath &&
+      (canonical === null ||
+        hasUnsafeAdmissionPath(canonical) ||
+        canonical !== `${url.pathname}${url.search}`)
     ) {
       return build(
         'deny',
@@ -388,6 +434,7 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
         { normalizedOrigin: initialOrigin, normalizedPath, localLab, parsedUrl: url },
       )
     }
+    const effectiveCanonical = canonical ?? normalizedPath
 
     const validProtocol = url.protocol === 'https:' || (localLab && url.protocol === 'http:')
     if (!validProtocol || url.username || url.password || url.hash) {
@@ -446,7 +493,7 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
       )
     }
 
-    const explicitDenied = this.checkExplicitDenylist(initialOrigin, canonical)
+    const explicitDenied = this.checkExplicitDenylist(initialOrigin, effectiveCanonical)
     if (explicitDenied) {
       return build('deny', 'explicit_denylist', explicitDenied.matchedRule, explicitDenied.reason, {
         normalizedOrigin: initialOrigin,
@@ -455,7 +502,7 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
         parsedUrl: url,
       })
     }
-    return { ...ctx, canonical }
+    return { ...ctx, canonical: effectiveCanonical }
   }
 
   /** Caller header validation, plus the complete WebSocket admission branch (step 5). */

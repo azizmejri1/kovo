@@ -111,6 +111,9 @@ const MAX_BURST = 10
 const DEFAULT_BURST = 3
 const PROMOTED_PREFIX = 'cap:'
 
+/** Host-only marker for local-lab raw wire path preservation (never JSON-serializable or worker-settable). */
+export const HOST_RAW_WIRE_PATH: unique symbol = Symbol('kovo.host.rawWirePath')
+
 type Arm = Record<string, unknown>
 /** Structural kernel verdict every universal round settles on (universal impact, file boundary, auth state machine). */
 export interface KernelRoundVerdict {

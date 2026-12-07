@@ -102,6 +102,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
   ): {
     initialOrigin: string
     url: URL
+    rawPath?: string
     localLab: boolean
     personaHandle: string | undefined
     resolvedPersonaHeaders: Record<string, string> | undefined
@@ -165,6 +166,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
 
     const initialOrigin = decision.normalizedOrigin
     const url = decision.parsedUrl
+    const rawPath = decision.rawPath
     const localLab = Boolean(decision.localLab)
     const hasCompressedBody = Boolean(decision.classification?.hasCompressedBody)
 
@@ -228,13 +230,14 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
 
     const timeoutMs = Math.max(1_000, Math.min(req.timeoutMs ?? defaultRequestTimeoutMs, 60_000))
     const secrets = this.collectRequestSecrets(req, grant)
-    const followRedirects = req.followRedirects ?? true
+    const followRedirects = rawPath !== undefined ? false : (req.followRedirects ?? true)
     const defaultRps = tier === 3 ? 3 : defaultMaxRpsPerOrigin
     const maxRps = resolveGrantMaxRps(grant, defaultRps)
 
     return {
       initialOrigin,
       url,
+      ...(rawPath !== undefined ? { rawPath } : {}),
       localLab,
       personaHandle,
       resolvedPersonaHeaders,

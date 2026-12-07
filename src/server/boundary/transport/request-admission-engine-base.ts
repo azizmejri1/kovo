@@ -197,7 +197,12 @@ export abstract class RequestAdmissionEngineBase {
   admitScopeHop(
     url: URL,
     grant: AdmissionGrant,
-    options: { allowQuery?: boolean; requireTargetRole?: boolean; redirectHop?: boolean } = {},
+    options: {
+      allowQuery?: boolean
+      requireTargetRole?: boolean
+      redirectHop?: boolean
+      rawWirePath?: boolean
+    } = {},
   ): AdmissionDecision {
     const capabilityTier = admissionTierToCapabilityTier(grant.tier)
     const effectiveTier = capabilityTierToAdmissionTier(capabilityTier)
@@ -223,25 +228,54 @@ export abstract class RequestAdmissionEngineBase {
       normalizedHeaders: {},
     })
 
+    const allowRawWirePath =
+      options.rawWirePath === true &&
+      localLab &&
+      options.redirectHop !== true &&
+      options.requireTargetRole !== true
     const normalizedPath = `${url.pathname}${url.search}`
     const canonical = canonicalPathAndQuery(normalizedPath)
-    if (canonical === null || hasUnsafeAdmissionPath(normalizedPath)) {
+    if (
+      (!allowRawWirePath && (canonical === null || hasUnsafeAdmissionPath(normalizedPath))) ||
+      (allowRawWirePath &&
+        (!normalizedPath.startsWith('/') ||
+          normalizedPath.startsWith('//') ||
+          /[\x00-\x1f\x7f]/.test(normalizedPath)))
+    ) {
       return fail(
         'malformed_path',
         'path_syntax',
         'Redirect path is not canonical or contains ambiguous path syntax.',
       )
     }
-    if (
-      !isSafeAdmissionUrl(url, options.allowQuery ?? true, localLab, grant.allowedPorts, this.env())
-    ) {
+    const effectiveCanonical = canonical ?? normalizedPath
+    const safeUrl = allowRawWirePath
+      ? isSafeAdmissionUrl(
+          new URL('/', url.origin),
+          options.allowQuery ?? true,
+          localLab,
+          grant.allowedPorts,
+          this.env(),
+        ) &&
+        !url.username &&
+        !url.password &&
+        !url.hash &&
+        !url.pathname.startsWith('//')
+      : isSafeAdmissionUrl(
+          url,
+          options.allowQuery ?? true,
+          localLab,
+          grant.allowedPorts,
+          this.env(),
+        )
+    if (!safeUrl) {
       return fail(
         'out_of_scope',
         'grant_scope',
         'Destination is outside the current assignment scope.',
       )
     }
-    if (this.checkExplicitDenylist(normalizedOrigin, canonical)) {
+    if (this.checkExplicitDenylist(normalizedOrigin, effectiveCanonical)) {
       return fail(
         'explicit_denylist',
         'explicit_denylist',
@@ -278,7 +312,7 @@ export abstract class RequestAdmissionEngineBase {
       const scopeDecision = evaluateScopeRequest(effectiveScopePolicy, {
         origin: normalizedOrigin,
         method: 'GET',
-        pathAndQuery: canonical,
+        pathAndQuery: effectiveCanonical,
         redirectHop: options.redirectHop,
         surface: 'broker',
       })
@@ -297,7 +331,10 @@ export abstract class RequestAdmissionEngineBase {
                     : 'out_of_scope'
         return fail(code, `scope_policy:${scopeDecision.code}`, scopeDecision.reason)
       }
-      if (isRouteDenylisted(effectiveScopePolicy, canonical)) {
+      if (
+        (!allowRawWirePath || Boolean(effectiveScopePolicy.routeDenylist?.length)) &&
+        isRouteDenylisted(effectiveScopePolicy, effectiveCanonical)
+      ) {
         return fail(
           'staging_denylist',
           'scope_policy:staging_denylist',
@@ -316,7 +353,7 @@ export abstract class RequestAdmissionEngineBase {
       const validated = this.options.scopeHopValidator(url, options.redirectHop === true)
       if (!validated.allowed) return validated
     }
-    if (this.hasDestructiveContent(canonical)) {
+    if (this.hasDestructiveContent(effectiveCanonical)) {
       return fail(
         'destructive_payload',
         'denylist:destructive_payload',

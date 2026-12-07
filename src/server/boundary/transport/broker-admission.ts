@@ -273,6 +273,7 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
       origin: req.origin,
       method: req.method,
       pathAndQuery: req.pathAndQuery,
+      ...(req.rawWirePath === true ? { rawWirePath: true } : {}),
       headers: req.headers,
       body: req.body,
       multipartParts: req.multipartParts,
