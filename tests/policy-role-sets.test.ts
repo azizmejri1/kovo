@@ -71,6 +71,13 @@ const serviceAndRouter = (key: string, pad: number): Files => ({
     `  return prisma.team.delete({ where: { id: teamId } })`,
     `}`,
   ].join('\n'),
+  // Explicit map definition: an undefined map never defaults to a role (fail-closed const role-map resolution).
+  'src/server/constants/teams.ts': [
+    `export const TEAM_MEMBER_ROLE_PERMISSIONS_MAP = {`,
+    `  MANAGE_TEAM: [TeamMemberRole.ADMIN],`,
+    `  DELETE_TEAM: [TeamMemberRole.ADMIN],`,
+    `} satisfies Record<string, TeamMemberRole[]>`,
+  ].join('\n'),
   'src/server/routers/team.router.ts': [
     `import { removeTeamService } from '../services/team'`,
     `export const teamRouter = router({`,

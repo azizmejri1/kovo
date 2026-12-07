@@ -24,6 +24,7 @@ import ts from 'typescript'
 import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
 import type { RouteIRSourceFile } from '../route-ir/types.ts'
 import { ancestorDirs, readWorkspaceManifests } from '../route-ir/workspace-package-resolver.ts'
+import { isGovernanceFlag, staticFlagOf } from './policy-nest-permission-flags.ts'
 import { unresolvedCallCandidates, unresolvedCallersOf } from './policy-unresolved-callers.ts'
 import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
@@ -386,20 +387,19 @@ function rolesArgCtx(before: string): boolean {
   const m = OPEN_CALL_ARG_RE.exec(before)
   return !!m && !NON_GUARD_CALLEE_RE.test(m[1]!) && !/\b(?:data|values|create|update|set)\s*:/.test(m[0])
 }
+/** Restriction context of a role-set key: plural `roles` also as a guard-call argument, any other key only in a query filter. */
+export const roleKeyContext = (key: string, before: string): boolean => (key === 'roles' ? rolesArgCtx(before) : inWhereCtx(before))
 /**
- * Interpret one `role(s):` key match (groups: 1 key, 2 `{ in: [..] }`, 3 `[..]`, 4 value, 5 permission-map key). Singular
- * `role:` counts only inside a query filter; plural `roles:` also as a guard-call argument. `SOME_PERMISSIONS_MAP['MANAGE_X']`
- * names its roles or defaults to `admin`; read-only map keys are not restrictions.
+ * Interpret one `role(s):` key match (groups: 1 key, 2 `{ in: [..] }`, 3 `[..]`, 4 value, 5 map key). Singular `role:` counts
+ * only inside a query filter; plural `roles:` also as a guard-call argument. A constant-map lookup (`SOME_MAP['MANAGE_X']`) is
+ * never read here: the file-aware pass (`policy-call-arg-guards.ts`, `policy-const-role-maps.ts`) resolves its definition and
+ * binds roles only when EVERY entry is privileged; an unresolved map never defaults to a role (0-FP direction).
  */
 export function roleKeyGuardPart(
   m: RegExpExecArray, before: string, rolesInArgs: (text: string) => string[],
 ): { readonly roles: string[]; readonly action?: string } | undefined {
-  if (!(m[1] === 'roles' ? rolesArgCtx(before) : inWhereCtx(before))) return undefined
-  const key = m[5]
-  if (key === undefined) return { roles: rolesInArgs(m[2] ?? m[3] ?? m[4] ?? '') }
-  if (!/permission|role/i.test(m[4] ?? '') || /^(?:VIEW|READ|GET|LIST)_/i.test(key)) return undefined
-  const explicit = rolesInArgs(key)
-  return { roles: explicit.length ? explicit : ['admin'], action: key }
+  if (m[5] !== undefined || !roleKeyContext(m[1]!, before)) return undefined
+  return { roles: rolesInArgs(m[2] ?? m[3] ?? m[4] ?? '') }
 }
 
 // ---- restriction-shape & route-anchor hygiene (0-FP direction) --------------------------------------------------
@@ -427,6 +427,11 @@ const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
 /** `*PermissionGuard` / `*PermissionsGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
 const PERMISSION_GUARD_SUFFIX_RE = /Permissions?Guard$/
 const isPermissionNamedGuard = (name: string): boolean => PERMISSION_GUARD_SUFFIX_RE.test(name)
+/** Every static factory flag guards governance (`PermissionFlagType.WORKSPACE`), never a member capability (`VIEWS`, `AI`). */
+const governanceFlagArgs = (args: string): boolean => {
+  const flags = args.replace(/^\s*\[|\]\s*$/g, '').split(',').map(a => a.trim()).filter(Boolean).map(staticFlagOf)
+  return flags.length > 0 && flags.every(f => f !== undefined && isGovernanceFlag(f))
+}
 /** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
 export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
 
@@ -468,7 +473,7 @@ export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestG
     if (!permNamed) continue
     restricts = true
     if (m[2] === undefined) refs.push(name)
-    else if (STATIC_PERM_ARGS_RE.test(m[2])) adminDefault = true
+    else if (STATIC_PERM_ARGS_RE.test(m[2]) && governanceFlagArgs(m[2])) adminDefault = true // member capabilities (`VIEWS`) never
   }
   return { restricts, adminDefault, refs }
 }

@@ -9,6 +9,9 @@
  *     `resolveVerifiedRolePremise` lookup over the run repo's extracted policy model, bound to the replayed probe's
  *     operation key and converted through the shared `buildHostRolePremisesFromPolicy` (a guard whose evidence does not
  *     name the role binds nothing; an attested sibling-handler premise binds only the mutation-scoped premises it derives).
+ * The lookup reads the run session's ONE scoped policy model (`attachSessionPolicySurface`, no per-verdict re-walk) and binds
+ * the probe's normalized operation identity (`premiseKeyCandidates`: tRPC method twin, deployed mount prefix stripped) only
+ * when the exact key has no premise; a read binds only its OWN guard that way.
  * The kernel still runs with `attestedPremiseOnly: true` (no role-defining inference) and re-validates every premise.
  */
 import {
@@ -36,6 +39,10 @@ import {
 import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
 import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
 import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
+import {
+  bindsThroughCandidate,
+  premiseKeyCandidates,
+} from '../../verify/inline/role-premise-projection.ts'
 import { matchHostRolePremise } from '../../verify/inline/role-premise-matcher.ts'
 
 export interface HostPremisesAttestedEvent {
@@ -70,43 +77,66 @@ const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
 const RBAC_FALLBACK_ORACLES: ReadonlySet<string> = new Set([RBAC_ORACLE, 'bfla'])
 // Read operations take the cited-ref fallback only when the cited handler is not weaker than its sibling (it carries its
 // own guard) or a cited sibling guard can never bind: `resolveVerifiedRolePremise` binds only the OWN premise on a read.
-// kovo-cap: physical:policy models memoized per repo root (one white-box repo per run; bounded heap)
-const MAX_CACHED_MODELS = 4
-const modelCache = new Map<string, PolicyModel>()
 
-/** Order-independent cache key of the live Server Action bindings (ids, names and pages only). */
-function serverActionsKey(actions: readonly NextServerActionBinding[] | undefined): string {
-  if (!actions || actions.length === 0) return ''
-  return actions
-    .map(a =>
-      [
-        a.actionId.trim().toLowerCase(),
-        a.exportName ?? a.actionName ?? '',
-        a.pageRoute ?? a.pagePath ?? '',
-      ].join('|'),
-    )
-    .sort()
-    .join('\n')
+/** The run session's ONE scoped policy model (`SessionStaticSurface`) plus the deployed app's framework mount prefixes. */
+export interface SessionPolicySurface {
+  readonly policyModel: PolicyModel
+  readonly mountPrefixes: readonly string[]
+}
+/** Live run sessions' policy surfaces per repo root (latest attach wins; detached on session release). */
+const sessionPolicies = new Map<string, SessionPolicySurface[]>()
+
+/** Attach a session's policy surface for `repoRoot`; the returned detach is idempotent (called by the session's release). */
+export function attachSessionPolicySurface(
+  repoRoot: string,
+  surface: SessionPolicySurface,
+): () => void {
+  sessionPolicies.set(repoRoot, [...(sessionPolicies.get(repoRoot) ?? []), surface])
+  return () => {
+    const rest = (sessionPolicies.get(repoRoot) ?? []).filter(s => s !== surface)
+    if (rest.length) sessionPolicies.set(repoRoot, rest)
+    else sessionPolicies.delete(repoRoot)
+  }
 }
 
 /**
- * Static per-repo policy model (the repo tree is immutable during a run): extracted once per (repo, live Server Action
- * set), then memoized. Live actions bind `POST <page>#next-action:<id>` onto matching `'use server'` leads / premises.
+ * The repo's policy surface: the attached run session's scoped model (built ONCE by `buildSessionStaticSurface`, never
+ * re-walked per verdict), else (isolated callers with no session attached) one unscoped extraction for this call only.
  */
-function policyModelFor(
+function policySurfaceFor(
   repoRoot: string,
   runtimeServerActions?: readonly NextServerActionBinding[],
-): PolicyModel {
-  const key = `${repoRoot}\0${serverActionsKey(runtimeServerActions)}`
-  const hit = modelCache.get(key)
-  if (hit) return hit
-  const model = extractPolicyModel({
+): SessionPolicySurface {
+  const attached = sessionPolicies.get(repoRoot)?.at(-1)
+  if (attached) return attached
+  const policyModel = extractPolicyModel({
     repoRoot,
     ...(runtimeServerActions && runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
   })
-  if (modelCache.size >= MAX_CACHED_MODELS) modelCache.delete(modelCache.keys().next().value!)
-  modelCache.set(key, model)
-  return model
+  return { policyModel, mountPrefixes: [] }
+}
+
+/**
+ * The verified role premise of `operationKey`: the exact key first, then its normalized operation identities
+ * (`premiseKeyCandidates`: tRPC method twin, deployed mount prefix stripped). Through a normalized identity a read binds only
+ * its OWN guard, never a sibling inference; `rebound` marks a premise resolved under a normalized key.
+ */
+function verifiedPremiseOf(
+  surface: SessionPolicySurface,
+  operationKey: string,
+): { readonly verified: VerifiedRolePremise; readonly rebound: boolean } | undefined {
+  const isRead = READ_OPERATION_RE.test(operationKey)
+  const [exactKey, ...normalized] = premiseKeyCandidates(operationKey, surface.mountPrefixes)
+  const exact = resolveVerifiedRolePremise(surface.policyModel, exactKey!)
+  if (exact) return { verified: exact, rebound: false }
+  // Normalized identities must agree on ONE guard site (two mount strips resolving to different guards: fail closed).
+  const hits = normalized
+    .map(key => resolveVerifiedRolePremise(surface.policyModel, key))
+    .filter(
+      (v): v is VerifiedRolePremise => v !== undefined && bindsThroughCandidate(v.kind, isRead),
+    )
+  const sites = new Set(hits.map(v => `${v.file}:${v.line}:${v.requiredRole}`))
+  return sites.size === 1 ? { verified: hits[0]!, rebound: true } : undefined
 }
 
 /** Verified role premise of `operationKey` as kernel premises re-keyed to the replayed probe (fail-closed: `[]`). */
@@ -118,11 +148,9 @@ export function autoResolvedRolePremises(
   readonly premises: readonly IntraTenantRolePremise[]
   readonly kind: HostPremisesResolvedEvent['premiseKind']
 } {
-  const verified = resolveVerifiedRolePremise(
-    policyModelFor(repoRoot, runtimeServerActions),
-    operationKey,
-  )
-  if (!verified) return { premises: [], kind: null }
+  const hit = verifiedPremiseOf(policySurfaceFor(repoRoot, runtimeServerActions), operationKey)
+  if (!hit) return { premises: [], kind: null }
+  const { verified, rebound } = hit
   const built = buildHostRolePremisesFromPolicy([
     {
       kind: verified.kind,
@@ -140,7 +168,11 @@ export function autoResolvedRolePremises(
   ])
   // A GraphQL resolver sibling group also carries its host-attested `scope: 'target'` guard (kernel re-validates it).
   const host = verified.kernelPremise ? [verified.kernelPremise as IntraTenantRolePremise] : []
-  return { premises: [...built, ...host].map(p => ({ ...p, operationKey })), kind: verified.kind }
+  const rekey = (p: IntraTenantRolePremise): IntraTenantRolePremise =>
+    rebound && p.kind === 'schema_role_annotation'
+      ? { ...p, operationKey, operationRef: operationKey }
+      : { ...p, operationKey }
+  return { premises: [...built, ...host].map(rekey), kind: verified.kind }
 }
 
 /** Replay view the premise resolver reads (the attacker persona is the router sibling guard's non-self actor subject). */
@@ -203,7 +235,7 @@ export function resolveHostRolePremises(
     return oracle === undefined || oracle === RBAC_ORACLE ? autoResolve() : { premises: base }
   const res = attestSiblingRolePremise(deps.repoRoot, handlerRef, siblingRef, {
     operationKey,
-    model: policyModelFor(repoRoot, deps.runtimeServerActions), // memoized: no per-verdict repo re-walk
+    model: policySurfaceFor(repoRoot, deps.runtimeServerActions).policyModel, // the session's one walk
   })
   // C21: an attested same-file / router-directory admin sibling guard binds per round as a `tenant_resource_admin`
   // lattice premise (the kernel re-validates rank, non-self subject and router prefix on every replayed probe).

@@ -10,11 +10,56 @@
  * list, any dynamic / spread flag item, an opt-out guard (`NoPermissionGuard`), an ambiguous or missing policy constant, a key
  * outside a `@UseGuards(...)` policy, or a guard list without `requiredPermissionFlags` (bare `WorkspaceAuthGuard`) yields
  * nothing, as does a guard factory whose `canActivate` body is vacuous (`guardIndex`). Key and constant NAMES never decide.
- * Permission-guard FACTORIES (`SettingsPermissionGuard(Flag.X)`) are NOT read here: their admin default needs a proven
- * `canActivate` body (C6-P1, `nestGuardShape` in `policy-callee-guards.ts`).
+ * A permission-guard FACTORY over static flags (`SettingsPermissionGuard(Flag.X)`) contributes its flags ONLY when its
+ * `canActivate` body is `proven_enforced` over a privilege subject (`guardIndex`, C6-P1); an unresolved / unproven body never
+ * does, and the caller keeps only governance flags (`isGovernanceFlag`: member capabilities such as `VIEWS` never bind).
+ * `authPrincipals` (the principal kinds a policy admits, e.g. session vs. API-key bearer) is carried as metadata. REST routes
+ * take the framework mount prefix (`policy-framework-prefixes.ts`) when the caller supplies a resolver.
  */
 
 import type { GuardVerdictIndex } from './guard-body-liveness.ts'
+
+/**
+ * Product-capability flag tokens: a flag naming a feature or tool (`PermissionFlagType.AI`, `WORKFLOWS`, `VIEWS`, `UPLOAD_FILE`,
+ * `EXPORT_CSV`, `SEND_EMAIL_TOOL`) gates a capability that default non-admin roles hold by design, never a governance surface.
+ * A `SETTINGS` token flips it back: a flag that configures a capability (`AI_SETTINGS`) is a settings permission.
+ */
+const CAPABILITY_FLAG_TOKENS: ReadonlySet<string> = new Set([
+  'AI',
+  'CHAT',
+  'WORKFLOW',
+  'WORKFLOWS',
+  'VIEW',
+  'VIEWS',
+  'UPLOAD',
+  'DOWNLOAD',
+  'EXPORT',
+  'IMPORT',
+  'SEND',
+  'CONNECT',
+  'CONNECTED',
+  'TOOL',
+  'TOOLS',
+  'FILE',
+  'FILES',
+  'CSV',
+  'EMAIL',
+])
+const SETTINGS_FLAG_TOKENS: ReadonlySet<string> = new Set(['SETTING', 'SETTINGS'])
+/** A flag that guards governance (settings / security / access management), not a product capability every member holds. */
+export function isGovernanceFlag(flag: string): boolean {
+  const tokens = flag
+    .toUpperCase()
+    .split(/[^A-Z0-9]+/)
+    .filter(Boolean)
+  if (tokens.some(x => SETTINGS_FLAG_TOKENS.has(x))) return true
+  return tokens.length > 0 && !tokens.some(x => CAPABILITY_FLAG_TOKENS.has(x))
+}
+/** Bare flag of one static factory argument (`PermissionFlagType.WORKSPACE` -> `WORKSPACE`, `'billing:manage'`), else undefined. */
+export function staticFlagOf(item: string): string | undefined {
+  const fm = FLAG_ITEM_RE.exec(item.trim())
+  return fm ? (fm[1] ?? fm[3]) : undefined
+}
 
 const OPT_OUT_GUARD_RE = /^(?:No|Public|Custom|Optional|Skip|Anonymous)(?=[A-Z])\w*Guard$/
 const FLAG_KEY = 'requiredPermissionFlags'
@@ -41,8 +86,10 @@ export interface NestPermissionFlagHit {
   readonly gql?: { readonly kind: string; readonly decoArgs: string }
   /** REST route (`POST /settings/security`) from `@Controller(prefix)` + the method decorator path. */
   readonly route?: string
-  /** Static `requiredPermissionFlags` (only when some source reads the key back). */
+  /** Static `requiredPermissionFlags` (only when some source reads the key back), or a proven factory's static flags. */
   readonly flags: readonly string[]
+  /** Principal kinds the policy admits (`authPrincipals` keys not set to `false`, e.g. `userSession`, `apiKey`). */
+  readonly authPrincipals?: readonly string[]
 }
 interface FlagSource {
   readonly rel: string
@@ -50,7 +97,7 @@ interface FlagSource {
 }
 
 /** Index of the bracket closing `text[open]`, skipping JS strings / template literals / comments; -1 if unbalanced. */
-function jsClose(text: string, open: number): number {
+export function jsClose(text: string, open: number): number {
   const pairs: Record<string, string> = { '(': ')', '[': ']', '{': '}' }
   const stack: string[] = []
   for (let k = open; k < text.length; k += 1) {
@@ -80,12 +127,12 @@ function jsClose(text: string, open: number): number {
   return -1
 }
 /** Leading / trailing line and block comments (and whitespace) stripped from one item. */
-const stripItemComments = (item: string): string =>
+export const stripItemComments = (item: string): string =>
   item
     .replace(/^(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, '')
     .replace(/(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+$/, '')
 /** Comma-separated items at bracket depth 0 (strings respected via `jsClose`; comments skipped and stripped). */
-function topLevelItems(s: string): string[] {
+export function topLevelItems(s: string): string[] {
   const out: string[] = []
   let start = 0
   const done = (rest: string[]): string[] => rest.map(stripItemComments).filter(Boolean)
@@ -164,7 +211,7 @@ function policyFlags(obj: string): string[] | undefined {
 }
 
 /** Object-literal texts of every `const NAME = { .. }` / `const NAME: T = { .. }` declaration in `text`, keyed by name. */
-function constObjects(text: string): Map<string, string[]> {
+export function constObjects(text: string): Map<string, string[]> {
   const out = new Map<string, string[]>()
   for (const m of text.matchAll(CONST_OBJECT_RE)) {
     const open = m.index + m[0].length - 1,
@@ -174,7 +221,7 @@ function constObjects(text: string): Map<string, string[]> {
   return out
 }
 /** Value of top-level property `prop` of object literal `obj` (`{ ADMIN: { .. } }` -> `{ .. }`). */
-function objectProp(obj: string, prop: string): string | undefined {
+export function objectProp(obj: string, prop: string): string | undefined {
   const o = obj.trim()
   if (!o.startsWith('{')) return undefined
   for (const item of topLevelItems(o.slice(1, -1))) {
@@ -182,6 +229,16 @@ function objectProp(obj: string, prop: string): string | undefined {
     if (m?.[2] === prop) return stripItemComments(m[3]!)
   }
   return undefined
+}
+
+/** Admitted principal kinds of a policy object's `authPrincipals: { kind: true | { .. } }` (`false` entries dropped). */
+function policyPrincipals(obj: string): string[] {
+  const value = objectProp(obj, 'authPrincipals')
+  if (!value?.startsWith('{')) return []
+  return topLevelItems(value.slice(1, -1)).flatMap(item => {
+    const m = PROP_RE.exec(item)
+    return m && stripItemComments(m[3]!) !== 'false' ? [m[2]!] : []
+  })
 }
 
 const isIdentAt = (text: string, at: number, key: string): boolean =>
@@ -261,21 +318,46 @@ function policyArg(arg: string, resolve: (name: string) => string | undefined): 
   const obj = prop && /^[A-Za-z_$][\w$]*$/.test(prop) ? resolve(prop) : prop
   return obj?.startsWith('{') ? obj : undefined
 }
-/** Static flags carried by a `@UseGuards(...)` argument list (opt-out and vacuous guards never contribute). */
-function guardListFlags(inner: string, ctx: ResolveCtx): string[] {
-  const flags: string[] = []
+interface GuardListPolicy {
+  readonly flags: string[]
+  readonly principals: string[]
+  /** Flags of a declarative policy object (a proven factory's flags are in `flags` only). */
+  readonly policyFlags: string[]
+}
+/**
+ * Static flags carried by a `@UseGuards(...)` argument list (opt-out and vacuous guards never contribute): a declarative policy
+ * object, or a static-flag guard factory whose `canActivate` body is proven to deny non-privileged callers.
+ */
+function guardListFlags(inner: string, ctx: ResolveCtx): GuardListPolicy {
+  const flags: string[] = [],
+    principals: string[] = [],
+    declared: string[] = []
   for (const item of topLevelItems(inner)) {
     const m = /^(?:new\s+)?([\w$.]+)\s*\(([\s\S]*)\)$/.exec(item)
     const guard = m?.[1]?.split('.').pop() ?? ''
     if (!m || !/Guard$/.test(guard) || OPT_OUT_GUARD_RE.test(guard)) continue
-    if (ctx.guardIndex?.has(guard) || ctx.guardIndex?.verdicts?.get(guard)?.verdict === 'vacuous')
-      continue // enforces nothing it declares
+    const ev = ctx.guardIndex?.verdicts?.get(guard)
+    if (ctx.guardIndex?.has(guard) || ev?.verdict === 'vacuous') continue // enforces nothing it declares
     const args = topLevelItems(m[2] ?? '')
     const obj = args.length === 1 ? policyArg(args[0]!, ctx.resolve) : undefined
     const found = obj ? policyFlags(obj) : undefined
-    if (found?.length && ctx.consumed(FLAG_KEY)) flags.push(...found)
+    if (found?.length && ctx.consumed(FLAG_KEY)) {
+      flags.push(...found)
+      declared.push(...found)
+      principals.push(...policyPrincipals(obj!))
+      continue
+    }
+    const factoryFlags = obj ? [] : args.map(staticFlagOf)
+    // C6-P1: only a proven privilege-restricting `canActivate` body certifies a factory's static flags.
+    if (
+      factoryFlags.length &&
+      factoryFlags.every(f => f !== undefined) &&
+      ev?.verdict === 'proven_enforced' &&
+      ev.admin
+    )
+      flags.push(...(factoryFlags as string[]))
   }
-  return [...new Set(flags)]
+  return { flags: [...new Set(flags)], principals: [...new Set(principals)], policyFlags: declared }
 }
 
 interface DecoGroup {
@@ -306,11 +388,13 @@ function decoGroupAt(text: string, at: number): DecoGroup | undefined {
  * `requiredPermissionFlags` list, bound only when some source reads the key back (enforcement evidence). `files` is the whole
  * source index: an identifier policy argument resolves to a same-file constant first, else to the single repo-wide definition
  * of that name (an ambiguous or missing definition binds no object). `guardIndex` carries `canActivate` body verdicts: a
- * vacuous guard factory binds nothing.
+ * vacuous guard factory binds nothing. `mountPrefix` (file, controller class, controller route) returns the framework mount
+ * prefix of a REST route (`''` when none); `undefined` there is ambiguous and binds no REST route (fail closed).
  */
 export function extractNestPermissionFlagHits(
   files: readonly FlagSource[],
   guardIndex?: GuardVerdictIndex,
+  mountPrefix?: (rel: string, controller: string, path: string) => string | undefined,
 ): { readonly rel: string; readonly hits: NestPermissionFlagHit[] }[] {
   const consumers = new Map<string, boolean>()
   const consumed = (key: string): boolean => {
@@ -346,7 +430,7 @@ export function extractNestPermissionFlagHits(
     const classInfo = new Map<
       number,
       // `prefix` undefined: a non-literal `@Controller(..)` argument (fail closed: no REST route binds under it).
-      { readonly flags: readonly string[]; readonly prefix: string | undefined }
+      GuardListPolicy & { readonly prefix: string | undefined; readonly name: string }
     >()
     const enclosingClass = (at: number) => {
       const decl = classAt.filter(c => c < at).pop()
@@ -359,37 +443,55 @@ export function extractNestPermissionFlagHits(
         continue
       }
       const decl = text.slice(g.next, g.next + 256)
-      const guardFlags = [
-        ...new Set(
-          g.decos.filter(d => d.name === 'UseGuards').flatMap(d => guardListFlags(d.args, ctx)),
-        ),
-      ]
+      const lists = g.decos
+        .filter(d => d.name === 'UseGuards')
+        .map(d => guardListFlags(d.args, ctx))
+      const guardFlags = [...new Set(lists.flatMap(l => l.flags))],
+        guardPrincipals = lists.flatMap(l => l.principals),
+        guardPolicyFlags = lists.flatMap(l => l.policyFlags)
       const cls = CLASS_RE.exec(decl)
       if (cls) {
         const ctrl = g.decos.find(d => d.name === 'Controller')
         classInfo.set(g.next + cls[0].lastIndexOf('class'), {
           flags: guardFlags,
+          principals: guardPrincipals,
+          policyFlags: guardPolicyFlags,
           prefix: ctrl ? staticRouteArg(ctrl.args) : '',
+          name: cls[1]!,
         })
       } else {
         const member = MEMBER_RE.exec(decl),
           owner = enclosingClass(g.next),
           prefix = owner ? owner.prefix : ''
         const flags = [...new Set([...(owner?.flags ?? []), ...guardFlags])]
+        const principals = [...new Set([...(owner?.principals ?? []), ...guardPrincipals])]
         const gql = g.decos.find(d => GQL_DECOS.has(d.name)),
           http = g.decos.find(d => HTTP_DECOS.has(d.name))
         const sub = http && !gql ? staticRouteArg(http.args) : ''
-        // Unresolved controller prefix or method path: never collapse it to a shorter, unrelated route (clean-twin 0 FP).
-        const restUnresolved = !gql && (prefix === undefined || sub === undefined)
-        if (member && flags.length && (gql || http) && !restUnresolved) {
-          const path = `/${[prefix ?? '', sub ?? '']
-            .map(s => s.replace(/^\/+|\/+$/g, ''))
-            .filter(Boolean)
-            .join('/')}`
+        const route = [prefix ?? '', sub ?? '']
+          .map(s => s.replace(/^\/+|\/+$/g, ''))
+          .filter(Boolean)
+          .join('/')
+        const mount = gql || !mountPrefix ? '' : mountPrefix(f.rel, owner?.name ?? '', route)
+        // Unresolved controller prefix, method path or mount prefix: never collapse it to an unrelated route (clean-twin 0 FP).
+        const restUnresolved =
+          !gql && (prefix === undefined || sub === undefined || mount === undefined)
+        // A proven factory alone binds only a mounted REST key: the extractor's own guard shape already keys GraphQL and
+        // unmounted routes (`nestGuardShape`), so a second premise there would only duplicate it.
+        const declared = (owner?.policyFlags.length ?? 0) + guardPolicyFlags.length > 0
+        if (
+          member &&
+          flags.length &&
+          (gql || http) &&
+          !restUnresolved &&
+          (declared || (!gql && mount))
+        ) {
+          const path = `/${[mount ?? '', route].filter(Boolean).join('/')}`
           hits.push({
             line: lineOfOffset(text, g.next),
             method: member[1]!,
             flags,
+            ...(principals.length ? { authPrincipals: principals } : {}),
             ...(gql
               ? { gql: { kind: gql.name.toLowerCase(), decoArgs: gql.args } }
               : { route: `${http!.name.toUpperCase()} ${path}` }),

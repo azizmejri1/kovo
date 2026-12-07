@@ -189,3 +189,36 @@ export function kernelBindablePremiseKeys(
 ): string[] {
   return [...new Set(buildHostRolePremisesFromPolicy(rolePremises).map(p => p.operationKey))]
 }
+
+/** tRPC procedure key (`GET|POST <mount>/trpc/<proc>`): the procedure path, not the HTTP verb, is the RPC identity. */
+const TRPC_KEY_RE = /^(GET|POST) (\S*\/trpc\/[^\s#?/,]+)$/
+const REST_PROBE_KEY_RE = /^([A-Z]+) (\/[^\s#?]*)$/
+
+/**
+ * Normalized operation-identity candidates for binding a static role premise onto a replayed probe's canonical key (the
+ * exact key first): the same tRPC procedure under its method twin (`GET` <-> `POST`), and a REST probe path with ONE known
+ * framework mount prefix removed (`PATCH /rest/x/:id` -> `PATCH /x/:id`, `mountPrefixes` from the deployed app's own
+ * `setGlobalPrefix` / router-module mounts, never guessed). A non-exact candidate names the SAME operation, so only the
+ * operation's OWN guard may bind through it on a read (`READ_OPERATION_KEY_RE`): see {@link bindsThroughCandidate}.
+ */
+export function premiseKeyCandidates(
+  probeKey: string,
+  mountPrefixes: readonly string[] = [],
+): string[] {
+  const out = [probeKey]
+  const trpc = TRPC_KEY_RE.exec(probeKey)
+  if (trpc) out.push(`${trpc[1] === 'GET' ? 'POST' : 'GET'} ${trpc[2]}`)
+  const rest = trpc ? null : REST_PROBE_KEY_RE.exec(probeKey)
+  for (const raw of rest ? mountPrefixes : []) {
+    const prefix = `/${raw.replace(/^\/+|\/+$/g, '')}`
+    if (prefix.length > 1 && rest![2]!.startsWith(`${prefix}/`))
+      out.push(`${rest![1]} ${rest![2]!.slice(prefix.length)}`)
+  }
+  return [...new Set(out)]
+}
+
+/** A premise kind resolved through a normalized (non-exact) candidate binds a read only when it is the operation's own guard. */
+export const bindsThroughCandidate = (
+  kind: PolicyRolePremiseInput['kind'],
+  isRead: boolean,
+): boolean => !isRead || kind !== 'sibling_handler_premise'
