@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -27,6 +28,7 @@ import { buildLabNetworkCreateArgs } from './lab-proxy-container-args.ts'
 import type {
   LabAirgapVerification,
   LabBuildNetworkMode,
+  LabFsSentinelHostView,
   LabFsSentinelMount,
   LabTargetHandle,
   StartLabTargetParams,
@@ -44,6 +46,8 @@ const OSS_BUILD_TIMEOUT_MS = 15 * 60_000
 const OSS_HEALTH_TIMEOUT_MS = 3 * 60_000
 const SAFE_CONTAINER_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/
 const HEX_256 = /^[0-9a-f]{64}$/
+/** Container app root every lab target is served from (FS sentinels must live outside it). */
+const LAB_APP_ROOT = '/app'
 
 export type LabEvent = (kind: string, message: string, detail: Record<string, unknown>) => void
 
@@ -180,6 +184,28 @@ export function checkLabFsSentinels(
     writeTripped: writeEntries > 0,
     writeEntries,
     readLeaked: evidenceText.includes(spec.readSecret),
+  }
+}
+
+/** Host view of minted sentinels for `ctx.prove.fileBoundary` (write-dir listing as name + content sha256). */
+export function labFsSentinelHostView(spec: LabFsSentinelMount): LabFsSentinelHostView {
+  const writeHost = join(spec.hostDir, 'write')
+  return {
+    readSecret: spec.readSecret,
+    readPath: spec.readPath,
+    writeDir: spec.writeDir,
+    webRoot: LAB_APP_ROOT,
+    snapshotWriteDir: () =>
+      existsSync(writeHost)
+        ? readdirSync(writeHost)
+            .sort()
+            .flatMap(name => {
+              const full = join(writeHost, name)
+              if (!statSync(full).isFile()) return [{ name, contentSha256: '' }]
+              const contentSha256 = createHash('sha256').update(readFileSync(full)).digest('hex')
+              return [{ name, contentSha256 }]
+            })
+        : [],
   }
 }
 

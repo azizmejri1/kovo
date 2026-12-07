@@ -27,6 +27,22 @@ export interface LabFsSentinelMount {
 }
 
 /** Planned persona of the generic multi-tenant persona plan handed to the target seed hook. */
+/** One entry of the out-of-root write sentinel directory (name + sha256 of its content; never the content itself). */
+export interface LabFsSentinelDirEntry {
+  readonly name: string
+  readonly contentSha256: string
+}
+
+/** Host-side view of a run's FS sentinels handed to `ctx.prove.fileBoundary` (read secret + write-dir snapshots). */
+export interface LabFsSentinelHostView {
+  readonly readSecret: string
+  readonly readPath: string
+  readonly writeDir: string
+  /** Served / upload root of the primary container (sentinels always live outside it). */
+  readonly webRoot: string
+  snapshotWriteDir(): readonly LabFsSentinelDirEntry[]
+}
+
 export interface LabPlannedPersona {
   handle: string
   tenant: string

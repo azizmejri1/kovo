@@ -3,7 +3,8 @@
  * its shape so the shared normalizer serializes it and the host-recorded injection request carries
  * `content-type: application/json` (the caller's own content type wins), `{{canary*}}` placeholders render inside
  * nested string leaves, explicit string bodies stay byte-identical, and a target that never fetches the canary still
- * rejects fail-closed (`oob_callback_hit` missing).
+ * rejects fail-closed (`oob_callback_hit` missing). The importer is a blind fetcher (no readback, no internal reach), so
+ * every callback it makes is vetoed by the oob-custody kernel as `oob_external_blind_webhook_only` (C27 W2).
  *
  * Harness: real `VerifyRpcServer` + `CanaryBroker` local listener + a loopback target whose JSON routes answer 415
  * unless the request is JSON and whose form route only parses urlencoded bodies.
@@ -189,6 +190,14 @@ describe('prove.oob object-form injection ergonomics', () => {
     assert.equal(res.ok, true, res.error ?? 'prove.oob rpc failed')
     return res.result as OobProof
   }
+  /** The blind importer calls back, but a callback alone never confirms (kernel blind-webhook veto). */
+  const assertBlindWebhookVeto = (proof: OobProof): void => {
+    assert.equal(proof.hit, true, 'the importer fetched the canary')
+    assert.equal(proof.ok, false)
+    assert.deepEqual(proof.missingEvidence, [
+      'kernel_custody:oob_custody:oob_external_blind_webhook_only',
+    ])
+  }
   const lastReceived = (path: string): Received => {
     const hit = target.received.filter(r => r.path === path).at(-1)
     assert.ok(hit, `target received a request on ${path}`)
@@ -203,16 +212,14 @@ describe('prove.oob object-form injection ergonomics', () => {
     return Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1]
   }
 
-  test('object body {url: "{{canaryUrl}}"} is sent as JSON and confirms the callback', async () => {
+  test('object body {url: "{{canaryUrl}}"} is sent as JSON and calls back (blind webhook vetoed)', async () => {
     const proof = await proveOob({
       target: '/import-json',
       method: 'POST',
       body: { url: '{{canaryUrl}}', retries: 2, dryRun: false, tags: ['a', null] },
     })
-    assert.equal(proof.ok, true, `missing: ${proof.missingEvidence.join(',')}`)
-    assert.equal(proof.confirmed, true)
-    assert.equal(proof.hit, true)
-    assert.deepEqual(proof.missingEvidence, [])
+    assertBlindWebhookVeto(proof)
+    assert.equal(proof.confirmed, false)
     const wire = lastReceived('/import-json')
     assert.match(wire.contentType, /^application\/json/)
     // Non-string primitives are untouched; only string leaves render.
@@ -225,13 +232,12 @@ describe('prove.oob object-form injection ergonomics', () => {
     assert.match(recordedContentType(proof.exchanges.injection) ?? '', /^application\/json/)
   })
 
-  test('nested object body renders placeholders in deep string leaves and confirms', async () => {
+  test('nested object body renders placeholders in deep string leaves and calls back', async () => {
     const proof = await proveOob({
       target: '/import-json',
       body: { config: { endpoint: '{{canaryUrl}}', label: 'host={{canaryHost}}' } },
     })
-    assert.equal(proof.ok, true, `missing: ${proof.missingEvidence.join(',')}`)
-    assert.equal(proof.hit, true)
+    assertBlindWebhookVeto(proof)
     const parsed = JSON.parse(lastReceived('/import-json').body) as {
       config: { endpoint: string; label: string }
     }
@@ -246,7 +252,7 @@ describe('prove.oob object-form injection ergonomics', () => {
       headers: { 'Content-Type': 'application/merge-patch+json' },
       json: { url: '{{canaryUrl}}' },
     })
-    assert.equal(proof.ok, true, `missing: ${proof.missingEvidence.join(',')}`)
+    assertBlindWebhookVeto(proof)
     const wire = lastReceived('/import-json')
     assert.equal(wire.contentType, 'application/merge-patch+json', 'caller content-type wins')
     assert.deepEqual(JSON.parse(wire.body), { url: proof.url })
@@ -260,7 +266,7 @@ describe('prove.oob object-form injection ergonomics', () => {
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: tpl,
     })
-    assert.equal(proof.ok, true, `missing: ${proof.missingEvidence.join(',')}`)
+    assertBlindWebhookVeto(proof)
     const wire = lastReceived('/import-form')
     assert.equal(wire.contentType, 'application/x-www-form-urlencoded')
     assert.equal(wire.body, tpl.split('{{canaryUrl}}').join(proof.url))
@@ -269,7 +275,11 @@ describe('prove.oob object-form injection ergonomics', () => {
   test('object body against a target that never fetches rejects fail-closed (0 FP)', async () => {
     const before = target.received.length
     const proof = await proveOob({ target: '/noop-json', body: { url: '{{canaryUrl}}' } }, 600)
-    assert.equal(target.received.length, before + 1, 'the injection reached the target')
+    assert.equal(
+      target.received.length,
+      before + 2,
+      'the host inert-carrier twin and the injection reached the target',
+    )
     assert.match(lastReceived('/noop-json').contentType, /^application\/json/)
     assert.equal(lastReceived('/noop-json').fetched, null)
     assert.equal(proof.ok, false)

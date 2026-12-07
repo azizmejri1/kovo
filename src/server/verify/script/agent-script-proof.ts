@@ -21,6 +21,7 @@ export { personaForHopActor } from '../../core/dedup/root-violation-edge.ts'
 import { parseRoleMemberships, resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { verifyScript } from '../rpc/verify-rpc.ts'
+import { peekSharedLabRunner } from '../../lab-runner.ts'
 import { prepareSessionScratchDir, resolveDoodScratchConfig } from '../../runtime/sandbox/worker-backend.ts'
 import type { RetestReplayResult, VerifyReplaySpecParams } from '../replay/replay-verifier.ts'
 import { deriveAccountAliases } from './agent-script-proof-aliases.ts'
@@ -392,6 +393,7 @@ export async function runAgentScriptProof(params: AgentScriptProofParams): Promi
     attempts,
     resolveRpcHostDir: attempt => resolveVerifyRpcHostDir(params.assignmentId, attempt),
     resolveCompositeVerifyOptions: () => params.compositeVerifyOptions ?? buildCompositeVerifyOptionsFromGrant(params.grant),
+    resolveFsSentinel: () => params.fsSentinel ?? peekSharedLabRunner()?.fsSentinelFor(params.runId),
   })
 
   const useDoubleReplay = params.doubleReplay === true

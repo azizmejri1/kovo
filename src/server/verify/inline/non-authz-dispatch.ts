@@ -22,6 +22,7 @@ import { evaluateBrowserExec, type BrowserExecInput } from '../../kernel/oracles
 import {
   evaluateComputeExprOracle,
   type ComputeExprInput,
+  type ComputeExprStoredInput,
   type ComputeExprVulnClass,
 } from '../../kernel/oracles/compute-expr.ts'
 import { evaluateOobCustody, type OobCustodyInput } from '../../kernel/oracles/oob-custody.ts'
@@ -138,6 +139,14 @@ export function dispatchNonAuthzCustody(req: NonAuthzCustodyRequest): NonAuthzCu
       return outcome(f, 'unknown', unknown, 'unknown_family', null, ['declared_custody_family'])
     }
   }
+}
+
+/** Two-step stored / workflow `compute_expr` (`prove.injection` storeRequest + triggerRequest): same kernel, same relay. */
+export function dispatchStoredComputeExprCustody(
+  input: ComputeExprStoredInput,
+): NonAuthzCustodyOutcome {
+  const v = evaluateComputeExprOracle(input)
+  return outcome('compute_expr', v.oracleId, v, v.reasonCode, v.witnessExchangeId)
 }
 
 /** Host-claim custody: every non-authz family plus the AST + live signed-URL upload policy oracle. */
@@ -351,61 +360,9 @@ export function timingDoseCustodyRequest(
   return { family: 'timing_dose', input: { mechanism: timingDoseMechanismOf(family), trials } }
 }
 
-/** Host-recorded collector callback (`VerifyCanaryCheck.hits`). */
-export interface CustodyCollectorHit {
-  readonly protocol: string
-  readonly token: string
-  readonly timestamp?: number
-}
-
 const pathOnly = (pathAndQuery: string): string => {
   const q = pathAndQuery.indexOf('?')
   return q >= 0 ? pathAndQuery.slice(0, q) : pathAndQuery
-}
-
-/**
- * Shape the oob-custody request for a broker canary carried by one injection exchange. The broker canary is not a
- * kernel-signed custody token and the seam sends no inert-carrier twin, so neither is claimed here.
- */
-export function oobCustodyRequest(args: {
-  readonly transcript: TranscriptStore
-  readonly runId: string
-  readonly vulnClass: string
-  readonly injection: CustodyExchangeView
-  readonly token: string
-  readonly hits: readonly CustodyCollectorHit[]
-  readonly observedUntilMs: number
-}): NonAuthzCustodyRequest {
-  const rec = args.transcript.get(args.injection.exchangeId)
-  const startedAtMs = rec?.startedAt ?? Number.NaN
-  return {
-    family: 'oob_custody',
-    input: {
-      vulnClass: args.vulnClass,
-      runId: args.runId,
-      hmacKey: '',
-      probe: {
-        exchangeId: args.injection.exchangeId,
-        carrierRole: 'live',
-        origin: rec?.request?.origin ?? '',
-        method: args.injection.method,
-        pathTemplate: pathOnly(args.injection.pathAndQuery),
-        carrierSlot: 'inject',
-        token: args.token,
-        startedAtMs,
-        endedAtMs: startedAtMs + (rec?.durationMs ?? 0),
-        observedUntilMs: args.observedUntilMs,
-        oobHits: args.hits.map(h => ({
-          token: h.token,
-          tokenRunId: args.runId,
-          protocol: h.protocol,
-          hmacVerified: false,
-          receivedAtMs: h.timestamp ?? Number.NaN,
-        })),
-      },
-      inertControl: null,
-    },
-  }
 }
 
 /** Host-observed race arm (`prove.race` burst result / serial exchange): id + status, the rest comes from the host. */

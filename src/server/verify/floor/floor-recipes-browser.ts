@@ -4,7 +4,10 @@
  */
 import { createHash } from 'node:crypto'
 import { buildProofReceipt } from '../../proof-receipt.ts'
-import { matchStrippedInjectionFingerprint } from '../../oracle-invariants.ts'
+import {
+  injectionFamilyFromTyped,
+  matchStrippedInjectionFingerprint,
+} from '../../oracle-invariants.ts'
 import type { InjectionFamily } from '../../oracle-invariants.ts'
 import type {
   BrowserSinkArgs,
@@ -200,10 +203,24 @@ export const injectionFingerprint = defineRecipe<InjectionFingerprintArgs>(
         if (/cmdi|command_injection/.test(vc)) return 'cmdi'
         if (/ssti|template/.test(vc)) return 'ssti'
         if (/xxe/.test(vc)) return 'xxe'
-        if (/traversal|lfi|path_traversal/.test(vc)) return 'traversal'
         return undefined
       })()
-    const fingerprint = matchStrippedInjectionFingerprint(probe.step, boundFamily)
+    // C27 W2: file-content fingerprints never confirm a file-boundary escape. Path traversal / LFI settles ONLY through
+    // `ctx.prove.fileBoundary` (host-planted lab FS sentinel -> kernel `evaluateFileBoundaryOracle`).
+    const traversalClass =
+      boundFamily === 'traversal' ||
+      injectionFamilyFromTyped({ vulnClass: args.vulnClass }) === 'traversal'
+    ctx.require(
+      !traversalClass,
+      'injection_probe',
+      'Path traversal / LFI is proven only by the host-planted lab FS sentinel (ctx.prove.fileBoundary), ' +
+        'never a file-content fingerprint.',
+      'harness',
+    )
+    const matched = traversalClass
+      ? null
+      : matchStrippedInjectionFingerprint(probe.step, boundFamily)
+    const fingerprint = matched?.family === 'traversal' ? null : matched
     ctx.require(
       fingerprint !== null,
       'injection_probe',

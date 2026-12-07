@@ -18,6 +18,7 @@ import type { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifie
 import type { FindingSink } from '../finding-sink.ts'
 import type { WireExchange } from '../exchange-recorder.ts'
 import type { ExploreCapturedWireStore } from './explore-rpc-captured.ts'
+import type { LabFsSentinelHostView } from '../../runtime/lab/lab-runner-types.ts'
 
 declare module '../../verify-claims.ts' {
   interface VerifyTranscriptRequest {
@@ -74,6 +75,11 @@ export interface VerifyBrowserDriver {
 }
 
 /** Plane-1 host wire view of one sent exchange (exact request, monotonic host seq, digest-masked credentials). */
+/** Run FS sentinel view with the origin whose filesystem holds it (`UniversalProveHost.fsSentinel`). */
+export interface HostFsSentinelView extends LabFsSentinelHostView {
+  readonly origin: string
+}
+
 export interface HostWireRecord {
   readonly seq: number
   readonly origin: string
@@ -150,6 +156,8 @@ export interface VerifyRpcSessionOptions {
    * specs seed from them, and the explore server's `ctx.captured()` / `ctx.replay()` list and re-send them.
    */
   capturedWireStore?: ExploreCapturedWireStore
+  /** The run's out-of-root FS sentinel host view (local lab runs; `ctx.prove.fileBoundary`). */
+  fsSentinel?: LabFsSentinelHostView
   /** Submission oracle / vulnClass threaded into `ctx.prove.*` handlers (claim class when the script omits it). */
   defaultVulnClass?: string
 }
