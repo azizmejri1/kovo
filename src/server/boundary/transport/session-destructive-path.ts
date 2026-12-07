@@ -22,6 +22,21 @@ export function isLogoutPath(pathOrPathAndQuery: string | null | undefined): boo
   }
 }
 
+/**
+ * Shared session-destructive logout predicate: true when a persona-authenticated request (or same-origin redirect hop
+ * still carrying persona credentials) would hit a logout / signout route without an explicit revocation opt-in.
+ * Used by admission (`sessionDestructiveLogoutDenial`) and the H1 redirect follower so neither path can bypass it.
+ */
+export function shouldBlockSessionDestructiveLogout(input: {
+  readonly hasPersona: boolean
+  readonly pathname: string
+  readonly allowSessionDestructive: boolean
+  readonly hasAuthMutation: boolean
+}): boolean {
+  if (!input.hasPersona || input.hasAuthMutation || input.allowSessionDestructive) return false
+  return isLogoutPath(input.pathname)
+}
+
 /** Structured admission denial for an unmarked persona-authenticated logout / signout request (null => no denial). */
 export function sessionDestructiveLogoutDenial(
   request: Pick<
@@ -32,8 +47,13 @@ export function sessionDestructiveLogoutDenial(
 ): { readonly matchedRule: string; readonly reason: string } | null {
   const kind = request.kind ?? 'http'
   if (kind !== 'http' && kind !== 'http2') return null
-  if (!request.personaHandle || request.authMutation) return null
-  if (request.allowSessionDestructive === true || !isLogoutPath(pathname)) return null
+  const blocked = shouldBlockSessionDestructiveLogout({
+    hasPersona: Boolean(request.personaHandle),
+    pathname,
+    allowSessionDestructive: request.allowSessionDestructive === true,
+    hasAuthMutation: Boolean(request.authMutation),
+  })
+  if (!blocked) return null
   return {
     matchedRule: 'session_guard:authenticated_logout',
     reason:
