@@ -40,7 +40,7 @@
 #   --base <ref>             Target base branch to merge onto (default: main)
 #   --train                  Batched merge train: all positional args are branches, in order
 #   --dry-run                Merge + run gate on merged tree, do NOT fast-forward base branch
-#   --clear-red-lock         Allow running while red-main lock exists; removes lock ONLY on PASS
+#   --clear-red-lock         Waive the red-main lock observed at preflight (inode+content); removes it ONLY on PASS
 #   --set-red-lock [reason]  Create external red-main lock file and exit 0
 #   --gate-cmd <cmd>         Override gate command (default: bash scripts/worker-gate.sh)
 #   --skip-ci-check          Skip querying GitHub Actions verify.yml status via gh
@@ -567,8 +567,22 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
   fi
 fi
 
-# red_lock_present: main-red.lock blocks this run (never under --clear-red-lock, which heals it).
-red_lock_present() { [[ -f "$LOCK_FILE" && "$CLEAR_RED_LOCK" -eq 0 ]]; }
+# red_lock_identity: "<inode>:<sha256>" of main-red.lock, or empty when absent / unreadable.
+red_lock_identity() {
+  [[ -f "$LOCK_FILE" ]] || return 0
+  local ino sum
+  ino="$(stat -c %i "$LOCK_FILE" 2>/dev/null || stat -f %i "$LOCK_FILE" 2>/dev/null || true)"
+  sum="$( { sha256sum "$LOCK_FILE" 2>/dev/null || shasum -a 256 "$LOCK_FILE" 2>/dev/null || true; } | awk '{print $1}')"
+  if [[ -n "$ino" && -n "$sum" ]]; then printf '%s:%s' "$ino" "$sum"; fi
+}
+# BH20-02 parity with merge-batch.mjs isWaivedRedLock: --clear-red-lock waives ONLY the exact lock
+# (inode + content) observed at preflight. A lock created or rewritten later (CI failure, ci-auto-heal,
+# --set-red-lock while the gate ran) is never waived and never removed.
+WAIVED_RED_LOCK=""
+if (( CLEAR_RED_LOCK == 1 )); then WAIVED_RED_LOCK="$(red_lock_identity)"; fi
+red_lock_waived() { [[ -n "$WAIVED_RED_LOCK" && "$(red_lock_identity)" == "$WAIVED_RED_LOCK" ]]; }
+# red_lock_present: main-red.lock blocks this run unless it is the exact lock waived at preflight.
+red_lock_present() { [[ -f "$LOCK_FILE" ]] && ! red_lock_waived; }
 red_lock_summary() { tr '\n' '; ' <"$LOCK_FILE" 2>/dev/null | sed 's/; $//'; }
 
 # 1. External red-main lock check (blocks ALL merges until resolved and re-verified with --clear-red-lock).
@@ -1582,7 +1596,7 @@ if (( TRAIN == 1 )); then
   fi
 
   LOCK_CLEARED="false"
-  if [[ -z "$TRAIN_ABORT_STATUS" && "${KOVO_DEFER_RED_LOCK_CLEAR:-0}" != "1" ]] && (( CLEAR_RED_LOCK == 1 && DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )) && [[ -f "$LOCK_FILE" ]]; then
+  if [[ -z "$TRAIN_ABORT_STATUS" && "${KOVO_DEFER_RED_LOCK_CLEAR:-0}" != "1" ]] && (( CLEAR_RED_LOCK == 1 && DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )) && red_lock_waived; then
     rm -f "$LOCK_FILE"
     LOCK_CLEARED="true"
   fi
@@ -1793,7 +1807,7 @@ refresh_tsc_seed
 # 7. Clear red-main lock ONLY after verifying green (KOVO_DEFER_RED_LOCK_CLEAR=1: the caller, e.g.
 #    ci-auto-heal, clears it itself only after its `git push` succeeds).
 LOCK_CLEARED="false"
-if (( CLEAR_RED_LOCK == 1 )) && [[ "${KOVO_DEFER_RED_LOCK_CLEAR:-0}" != "1" && -f "$LOCK_FILE" ]]; then
+if (( CLEAR_RED_LOCK == 1 )) && [[ "${KOVO_DEFER_RED_LOCK_CLEAR:-0}" != "1" ]] && red_lock_waived; then
   rm -f "$LOCK_FILE"
   LOCK_CLEARED="true"
 fi
