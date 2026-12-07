@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { endpointSources, type Candidate } from '../../../domain.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../../safety-primitives.ts'; export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
-import { classifyHostTier, routeStepToSpecialist } from '../../runtime/agent/agent-session.ts'
+import { routeStepToSpecialist } from '../../runtime/agent/agent-session.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import {
   collectAllPages,
@@ -9,18 +9,9 @@ import {
   templatesMentionedInText,
   type StructuredStepTarget,
 } from '../assignments/exec-dispatch.ts'
-import {
-  isProfileHealthy,
-  privateModelProfiles,
-  resolveProfilePoolForRole,
-  type ResolvedModelProfile,
-} from '../../runtime/llm/model-settings.ts'
-import { providerOptionsFor } from '../../provider-runtime-policy.ts'
-import { providerPool } from '../../runtime/llm/provider.ts'
-import type { SemanticAuditLlmPort } from '../../core/ports/semantic-audit-runtime.ts'
+import type { ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
 import { resolveRunPersonas } from '../../boundary/custody/vault.ts'
 import type { findings } from '../../storage/schema.ts'
-import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.ts'
 import type { ChainStep, Run, Store } from '../../store.ts'
 import {
   VARIANT_SWEEP_MAX_FILE_BYTES,
@@ -160,7 +151,7 @@ export class ExecReconPlanner extends ExecReconPlannerPhase0 {
     const asset = this.approvedAsset(run, targetOrigin) ?? run.candidates.find(c => run.approved.includes(c.id))
     if (!asset) return
 
-    // 1. Fast deterministic sibling pattern sweep over mounted /repos (matches static_ast_proof ruleOrPattern or primary call signature)
+    // Fast deterministic sibling pattern sweep over mounted /repos (matches static_ast_proof ruleOrPattern or primary call signature)
     const searchTokens: string[] = []
     if (findingRow.replaySpecId) {
       try {
@@ -187,35 +178,6 @@ export class ExecReconPlanner extends ExecReconPlannerPhase0 {
     }
 
     const siblingHits = collectVariantSweepSiblingHits(reposDir, mountedRepos, searchTokens, locs)
-    const seenHit = new Set<string>(siblingHits.map(h => `${h.repo}:${h.file}:${h.line}`))
-
-    // 2. Also invoke runVariantSweepForFinding (semantic-audit.ts) when no direct deterministic sibling hits were found
-    if (siblingHits.length === 0) {
-      try {
-        const currentRun = this.storage.run(run.id)
-        const profiles = privateModelProfiles(this.storage)
-        const sweepRes = await runVariantSweepForFinding({
-          storage: this.storage,
-          run: currentRun,
-          backend: this.backend,
-          reposDir,
-          mountedRepos,
-          approvedOrigins: [...approvedOrigins],
-          reasoningLlm: semanticAuditReasoningPort(profiles),
-          hostTiers: Object.fromEntries([...approvedOrigins, findingRow.finding.origin].map(o => [o, classifyHostTier(o)])),
-          signal: AbortSignal.timeout(15_000),
-        }, {
-          finding: findingRow.finding,
-          mountedRepos,
-        })
-        for (const s of sweepRes.newSuspects) {
-          const key = `${s.repo}:${s.file}:${s.line}`
-          if (seenHit.has(key)) continue
-          seenHit.add(key)
-          siblingHits.push({ repo: s.repo, file: s.file, line: s.line, preview: s.hypothesis.slice(0, 180) })
-        }
-      } catch { /* best-effort */ }
-    }
 
     if (siblingHits.length === 0) return
 
@@ -270,24 +232,5 @@ export class ExecReconPlanner extends ExecReconPlannerPhase0 {
 
   startCoordinator(run: Run, profiles: readonly ResolvedModelProfile[]) {
     startReconCoordinatorChat(this.host, run, profiles)
-  }
-}
-
-/** Reasoning-role `semantic-audit` adapter for the variant sweep; `undefined` when no reasoning profile routes. */
-function semanticAuditReasoningPort(profiles: readonly ResolvedModelProfile[]): SemanticAuditLlmPort | undefined {
-  const routed = resolveProfilePoolForRole('reasoning', profiles)
-  if (routed.length === 0) return undefined
-  return {
-    openReasoningStream: (request, { runId, ...callbacks }) => {
-      const primary = routed.find(p => isProfileHealthy(p, Date.now())) ?? routed[0]
-      const options = providerOptionsFor(runId, 'reasoning', 'semantic-audit', {
-        profile: primary,
-        ...callbacks,
-        maxCalls: 4,
-        thinkingLevel: primary?.thinkingLevel === 'off' ? 'off' : 'high',
-      })
-      const { models, model } = providerPool(routed, 'semantic-audit', options)
-      return models.stream(model, request)
-    },
   }
 }

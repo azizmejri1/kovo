@@ -381,7 +381,7 @@ export function sinkCategoryAndSkills(sinkKind: string): {
 
 /**
  * First-seen dedupe of code-audit suspects by source location `(repo, file, line, sinkKind)`; suspects with no file
- * fall back to their id. Inlined here (pure) so the exec scheduler does not depend on the semantic-audit pipeline.
+ * fall back to their id. Inlined here (pure) so the exec scheduler has no audit-pipeline dependency.
  */
 function dedupeCodeAuditSuspects<T extends { id: string; data: unknown }>(
   suspects: readonly T[],

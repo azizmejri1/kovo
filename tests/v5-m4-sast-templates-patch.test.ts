@@ -10,15 +10,6 @@ import {
   detectUnconditionalCallerBreak,
   generateAndReviewPatch,
 } from '../src/server/remediation/patch-workflow.ts'
-import {
-  extractRemovedGuardsFromDiff,
-  generateVariantSweepQueries,
-  reconcileSuspectWithEndpoints,
-  resolveSuspectEntrypoint,
-  routeTemplateParamNames,
-  type CallGraphIndex,
-  type SemanticAuditContext,
-} from '../src/server/discovery/audit/semantic-audit.ts'
 import { runSafeTemplates } from '../src/server/surface-engine.ts'
 import {
   loadSafeTemplates,
@@ -228,78 +219,6 @@ test('M4-T4: FastAPI/Flask/Django, Spring, Go gin/chi, and Rails routes resolve 
   assert.ok(paths.has('/api/users/{id}') || paths.has('/api/users/:id'), 'Spring @GetMapping route missing')
   assert.ok(paths.has('/api/orders'), `Go gin group route missing: ${[...paths].join(',')}`)
   assert.ok(paths.has('/orders/:id'), 'Rails route missing')
-})
-
-// ============================================================================
-// M4-T5: SAST->DAST bridge: git diffs, entrypoint resolution, route reconcile
-// ============================================================================
-
-test('M4-T5: Git Miner parses removed guards from unified diffs and resolves file:line to a live entrypoint', () => {
-  const diff = [
-    'diff --git a/src/routes/orders.ts b/src/routes/orders.ts',
-    '--- a/src/routes/orders.ts',
-    '+++ b/src/routes/orders.ts',
-    '@@ -10,7 +10,5 @@',
-    ' router.get("/api/orders/:id", async (req, res) => {',
-    '-  if (!req.user || req.user.tenantId !== order.tenantId) {',
-    '-    return res.status(403).json({ error: "forbidden" })',
-    '-  }',
-    '   return res.json(await db.query("SELECT * FROM orders WHERE id=" + req.params.id))',
-    ' })',
-  ].join('\n')
-  const removed = extractRemovedGuardsFromDiff(diff)
-  assert.ok(removed.length >= 1, 'expected removed guard lines')
-  assert.equal(removed[0].file, 'src/routes/orders.ts')
-  assert.ok(removed[0].line >= 10)
-
-  const graph: CallGraphIndex = {
-    repo: 'app',
-    filesScanned: 1,
-    analyzerSource: 'worker_analyzer',
-    nodes: [
-      {
-        id: 'ep', file: 'src/routes/orders.ts', line: 10, endLine: 22, symbol: 'GET /api/orders/:id',
-        kind: 'entrypoint', httpMethod: 'GET', routePath: '/api/orders/:id', guards: [], sanitizers: [], calls: ['q'],
-      },
-    ],
-    edges: [],
-  }
-  const resolved = resolveSuspectEntrypoint(
-    graph,
-    { file: 'src/routes/orders.ts', line: 14 },
-    [{ method: 'GET', path: '/api/orders/:orderId' }],
-  )
-  assert.ok(resolved, 'expected enclosing entrypoint resolution')
-  assert.equal(resolved.routePath, '/api/orders/:id')
-  assert.equal(resolved.httpMethod, 'GET')
-  assert.deepEqual(resolved.paramNames, ['id'])
-  assert.equal(resolved.reconciledEndpoint, 'GET /api/orders/:orderId')
-
-  // Next.js route groups normalize to the same live endpoint as Phase-0.
-  assert.equal(reconcileSuspectWithEndpoints('GET', '/app/(group)/orders/[id]', [{ method: 'GET', path: '/orders/42' }]), undefined)
-  assert.equal(reconcileSuspectWithEndpoints('GET', '/orders/[id]', [{ method: 'GET', path: '/orders/:orderId' }]), 'GET /orders/:orderId')
-  assert.deepEqual(routeTemplateParamNames('/orders/{order_id}/items/:itemId'), ['order_id', 'itemId'])
-})
-
-test('M4-T5b: Variant Sweep wildcard rule is constrained (no bare $ARG catch-all)', async () => {
-  const ctx = {
-    run: {} as never,
-    approvedOrigins: ['https://api.app.invalid'],
-    reposDir: '/tmp',
-    mountedRepos: [],
-    backend: {} as never,
-    signal: AbortSignal.timeout(5_000),
-  } as SemanticAuditContext
-  const { queries } = await generateVariantSweepQueries(
-    ctx,
-    { id: 'f1', origin: 'https://api.app.invalid', title: 'SQLi', cwe: 'CWE-89', category: 'injection-input', severity: 'high', status: 'confirmed', codeLocations: [] },
-    { repo: 'app', file: 'src/db.ts', startLine: 1, endLine: 2 },
-    'db.query("SELECT * FROM t WHERE id=" + id)',
-  )
-  assert.ok(queries.length >= 1)
-  const yaml = queries.map(q => q.rule.yaml).join('\n')
-  assert.ok(!/\$OBJ\.query\(\$ARG\)/.test(yaml), 'wildcard rule must not match any single-argument query call')
-  assert.ok(/\$OBJ\.query\(\$ARG \+ \$OTHER, \.\.\.\)/.test(yaml), 'expected arithmetic-concat pattern')
 })
 
 // ============================================================================

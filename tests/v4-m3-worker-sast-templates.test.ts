@@ -7,8 +7,6 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { extractProjectSecuritySpecAndRules, inferProjectSecuritySpecDeterministic, mineGitSecurityHistory, runValidatedDynamicRulesInWorker, runVariantSweepForFinding, sanitizeGitDiffBase, validateAndSerializeDynamicRule, validateRawRuleYaml, validateSafeRegex, type SemanticAuditContext } from '../src/server/discovery/audit/semantic-audit.ts'
-import { Store } from '../src/server/store.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   compiledTemplateLimitCeiling,
@@ -42,40 +40,6 @@ async function dockerHasImage(image: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-function makeTestStore(t: test.TestContext) {
-  const dir = makeTempDir(t, 'kovo-m3-store-')
-  const storage = new Store(dir)
-  const { id: projectId } = storage.createProject({
-    requestId: randomUUID(),
-    name: 'M3 Semantic Audit Project',
-    environment: 'local-lab',
-    seeds: ['https://api.app.invalid'],
-  })
-  const { id: runId } = storage.createRun({
-    requestId: randomUUID(),
-    projectId,
-    goal: 'Audit API and source code',
-    sourceMode: 'prepared',
-    capabilityTier: 2,
-    budgetUsd: 10,
-    budgetRequests: 500,
-    maxRpsPerOrigin: 10,
-    workerConcurrency: 2,
-    workerMaxTurns: 30,
-  })
-  storage.command({ requestId: randomUUID(), runId, action: 'discover', consent: true })
-  const asset = storage.run(runId).candidates[0]
-  storage.command({ requestId: randomUUID(), runId, action: 'scope', expectedScopeRevision: 0, assetIds: [asset.id], consent: true })
-  const run = storage.run(runId)
-  const aid = randomUUID()
-  storage.client.prepare(
-    `INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at)
-     VALUES (?, ?, 'threat_model', 'running', 1, 0, ?, '[]', ?, 'semantic-audit', 'audit', ?)`,
-  ).run(aid, run.id, randomUUID(), JSON.stringify(['https://api.app.invalid']), Date.now())
-  const assignment = storage.worker(aid)
-  return { dir, storage, run, assignment }
 }
 
 // ============================================================================
@@ -344,159 +308,6 @@ test('M3-T8: buildCallGraphFromFiles & live session.callGraph trace multi-file r
   const remoteCg = await session.callGraph!({ repo: 'app', customGuardPatterns: ['requireOrgMembership'] }, AbortSignal.timeout(30_000))
   assert.ok(remoteCg.filesScanned >= 3)
   assert.ok(remoteCg.taintPaths.some(p => p.routeOrAction === '/api/orders' && p.isUnguardedPath))
-})
-
-// ============================================================================
-// Suite 3: 3-Stage Offline Semantic Audit Pipeline (src/server/semantic-audit.ts)
-// ============================================================================
-
-test('M3-T9: Stage-1 rule sanitization rejects ReDoS/anchors/fix:/wildcards and executes valid dynamic rules offline', async (t) => {
-  assert.equal(validateSafeRegex('(a+)+$').ok, false)
-  assert.equal(validateSafeRegex('^[a-z0-9_-]{1,32}$').ok, true)
-
-  assert.equal(validateAndSerializeDynamicRule({
-    id: 'bad.fix', engine: 'opengrep', languages: ['typescript'], message: 'bad fix', patterns: ['foo($X)\nfix: bar($X)'],
-  }).ok, false)
-  assert.equal(validateAndSerializeDynamicRule({
-    id: 'bad.wildcard', engine: 'opengrep', languages: ['typescript'], message: 'bad wildcard', patterns: ['$X'],
-  }).ok, false)
-  assert.equal(validateAndSerializeDynamicRule({
-    id: 'bad.redos', engine: 'opengrep', languages: ['typescript'], message: 'bad redos',
-    patterns: ['foo($X)'], metavariableRegex: { $X: '(a+)+$' },
-  }).ok, false)
-
-  assert.equal(validateRawRuleYaml('rules:\n  - id: x\n    pattern: &anchor foo\n', 'opengrep').ok, false)
-  assert.throws(() => sanitizeGitDiffBase('-exec=sh'))
-  assert.throws(() => sanitizeGitDiffBase('main..evil'))
-  assert.equal(sanitizeGitDiffBase('origin/main'), 'origin/main')
-
-  // Deterministic ProjectSecuritySpec inference detects custom guard & custom ORM sink
-  const det = inferProjectSecuritySpecDeterministic('app', {
-    repo: 'app',
-    filesScanned: 2,
-    languages: ['typescript'],
-    frameworks: ['express'],
-    ormLibraries: ['prisma'],
-    authLibraries: ['jwt'],
-    snippets: [
-      { file: 'src/auth.ts', excerpt: 'export function requireOrgMembership(req: any) { return req.user.orgId; }' },
-      { file: 'src/db.ts', excerpt: 'export function q(customDb: any, id: string) { return customDb.unsafeExec("SELECT * FROM t WHERE id=" + id); }' },
-    ],
-  })
-  assert.ok(det.spec.authTenantGuards.some(g => g.name === 'requireOrgMembership'))
-  assert.ok(det.candidateRules.some(r => r.id.includes('unsafeexec')))
-
-  if (!(await dockerHasImage('kovo-worker:v4'))) return
-  const { storage, run, assignment } = makeTestStore(t)
-  const reposDir = makeTempDir(t, 'kovo-m3-s1-')
-  const appDir = join(reposDir, 'app')
-  mkdirSync(join(appDir, 'src'), { recursive: true })
-  writeFileSync(join(appDir, 'src', 'auth.ts'), 'export function requireOrgMembership(req: any) { return req.user.orgId; }\n')
-  writeFileSync(join(appDir, 'src', 'db.ts'), 'export function q(customDb: any, x: string) { return customDb.unsafeExec("SELECT * FROM users WHERE q=" + x); }\n')
-
-  const backend = new LinuxWorkerBackend()
-  const session = await backend.openSession(randomUUID(), AbortSignal.timeout(30_000), { reposDir })
-  t.after(() => session.close())
-
-  const ctx: SemanticAuditContext = {
-    run,
-    approvedOrigins: ['https://api.app.invalid'],
-    reposDir,
-    mountedRepos: ['app'],
-    backend,
-    session,
-    storage,
-    assignment,
-    signal: AbortSignal.timeout(45_000),
-  }
-  const stage1 = await extractProjectSecuritySpecAndRules(ctx, 'app', session, { enableLlm: false })
-  assert.ok(stage1.rules.length >= 1, 'Expected deterministic dynamic rule for customDb.unsafeExec')
-  const dynFindings = await runValidatedDynamicRulesInWorker(session, 'app', stage1.rules, ctx.signal)
-  assert.ok(dynFindings.some(f => f.file.includes('db.ts')), 'Dynamic rule must match customDb.unsafeExec inside --network none worker')
-})
-
-test('M3-T11: Stage-3 git-history miner & post-confirmation Variant Sweep preserve Zero-LLM invariant', async (t) => {
-  const { storage, run, assignment } = makeTestStore(t)
-  const reposDir = makeTempDir(t, 'kovo-m3-s3-')
-  const appDir = join(reposDir, 'app')
-  mkdirSync(join(appDir, 'src'), { recursive: true })
-  writeFileSync(join(appDir, 'README.md'), '# hello\n')
-  writeFileSync(join(appDir, 'src', 'orders.ts'), `export function getOrder(db: any, id: string) {\n  return db.query("SELECT * FROM orders WHERE id = '" + id + "'");\n}\n`)
-  writeFileSync(join(appDir, 'src', 'billing.ts'), `export function getBilling(db: any, id: string) {\n  return db.query("SELECT * FROM billing WHERE id = '" + id + "'");\n}\n`)
-
-  if (!(await dockerHasImage('kovo-worker:v4'))) {
-    t.skip('kovo-worker:v4 image not built')
-    return
-  }
-
-  const backend = new LinuxWorkerBackend()
-  const ctx: SemanticAuditContext = {
-    run,
-    approvedOrigins: ['https://api.app.invalid'],
-    reposDir,
-    mountedRepos: ['app'],
-    backend,
-    storage,
-    assignment,
-    signal: AbortSignal.timeout(60_000),
-  }
-
-  // 1. Missing .git handled gracefully
-  const sessionNoGit = await backend.openSession(randomUUID(), AbortSignal.timeout(30_000), { reposDir })
-  t.after(() => sessionNoGit.close())
-  const spec = inferProjectSecuritySpecDeterministic('app', {
-    repo: 'app', filesScanned: 2, languages: ['typescript'], frameworks: [], ormLibraries: [], authLibraries: [], snippets: [],
-  }).spec
-  const noGit = await mineGitSecurityHistory(ctx, 'app', sessionNoGit, spec)
-  assert.equal(noGit.available, false)
-
-  // 2. With .git history: filters security commits and ignores docs commits
-  await execFile('git', ['init'], { cwd: appDir })
-  await execFile('git', ['config', 'user.email', 'test@kovo.local'], { cwd: appDir })
-  await execFile('git', ['config', 'user.name', 'Tester'], { cwd: appDir })
-  await execFile('git', ['add', 'README.md'], { cwd: appDir })
-  await execFile('git', ['commit', '-m', 'docs: update README'], { cwd: appDir })
-  await execFile('git', ['add', 'src'], { cwd: appDir })
-  await execFile('git', ['commit', '-m', 'fix: prevent IDOR / SQLi bypass in orders'], { cwd: appDir })
-
-  const gitRes = await mineGitSecurityHistory(ctx, 'app', sessionNoGit, spec)
-  assert.equal(gitRes.available, true)
-  assert.equal(gitRes.commitsScanned, 2)
-  assert.equal(gitRes.securityCommits.length, 1)
-  assert.match(gitRes.securityCommits[0].subject, /IDOR|SQLi/i)
-
-  // 3. Variant sweep rejects unconfirmed finding
-  await assert.rejects(() => runVariantSweepForFinding(ctx, {
-    finding: {
-      id: randomUUID(),
-      origin: 'https://api.app.invalid',
-      title: 'Pending',
-      cwe: 'CWE-89',
-      category: 'injection-input',
-      severity: 'high',
-      status: 'pending',
-      codeLocations: [{ repo: 'app', file: 'src/orders.ts', startLine: 1, endLine: 3 }],
-    },
-  }))
-
-  // 4. Variant sweep on confirmed finding finds sibling src/billing.ts and excludes src/orders.ts
-  const sweep = await runVariantSweepForFinding({ ...ctx, session: sessionNoGit }, {
-    finding: {
-      id: randomUUID(),
-      origin: 'https://api.app.invalid',
-      title: 'SQL Injection in getOrder',
-      cwe: 'CWE-89',
-      category: 'injection-input',
-      severity: 'high',
-      status: 'confirmed',
-      codeLocations: [{ repo: 'app', file: 'src/orders.ts', startLine: 1, endLine: 3 }],
-    },
-  })
-  assert.ok(sweep.newSuspects.some(s => s.file.includes('billing.ts')), 'Variant sweep must discover sibling src/billing.ts')
-  assert.ok(!sweep.newSuspects.some(s => s.file.includes('orders.ts')), 'Variant sweep must exclude original location')
-  // Zero-LLM invariant: semantic-audit never writes confirmed findings
-  const row = storage.client.prepare('SELECT count(*) AS c FROM findings WHERE run_id = ?').get(run.id) as { c: number }
-  assert.equal(row.c, 0)
 })
 
 // ============================================================================

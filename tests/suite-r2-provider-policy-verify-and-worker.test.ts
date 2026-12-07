@@ -397,17 +397,17 @@ describe('R2-21 provider runtime policy and cost ledger', () => {
       assert.deepEqual(offenders, [], `Found hardcoded firstEventTimeoutMs literals outside policy module:\n${offenders.join('\n')}`)
     })
 
-    test('semantic-audit reasoning affinity never gets capped below 60s reasoning tier and injects runId', () => {
-      const semanticOpts = providerOptionsFor({ id: 'run-sem-1' }, 'reasoning', 'semantic-audit', {
+    test('reasoning affinity never gets capped below 60s reasoning tier and injects runId', () => {
+      const reasoningOpts = providerOptionsFor({ id: 'run-reason-1' }, 'reasoning', 'patch-reviewer', {
         profile: makeProfile({ thinkingLevel: 'off', roleAffinity: 'any' }),
       })
-      assert.equal(semanticOpts.runId, 'run-sem-1')
-      assert.equal(semanticOpts.roleAffinity, 'reasoning')
-      assert.equal(semanticOpts.purpose, 'semantic-audit')
-      assert.equal(semanticOpts.runtimePolicyManaged, true)
+      assert.equal(reasoningOpts.runId, 'run-reason-1')
+      assert.equal(reasoningOpts.roleAffinity, 'reasoning')
+      assert.equal(reasoningOpts.purpose, 'patch-reviewer')
+      assert.equal(reasoningOpts.runtimePolicyManaged, true)
       assert.ok(
-        (semanticOpts.firstEventTimeoutMs ?? 0) >= REASONING_NO_TOKEN_WATCHDOG_MS,
-        `semantic-audit firstEventTimeoutMs must be >= ${REASONING_NO_TOKEN_WATCHDOG_MS}ms (got ${semanticOpts.firstEventTimeoutMs})`,
+        (reasoningOpts.firstEventTimeoutMs ?? 0) >= REASONING_NO_TOKEN_WATCHDOG_MS,
+        `reasoning firstEventTimeoutMs must be >= ${REASONING_NO_TOKEN_WATCHDOG_MS}ms (got ${reasoningOpts.firstEventTimeoutMs})`,
       )
 
       const judgeFastOpts = providerOptionsFor('run-judge-1', 'fast', 'approval-safety-judge', {

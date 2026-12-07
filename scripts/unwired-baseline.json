@@ -70,14 +70,6 @@
     "src/server/core/scope/policy.ts::resolveEffectiveHttpMethod",
     "src/server/cve-broker.ts::parseDependencyManifests",
     "src/server/cve-broker.ts::parsePomDependencies",
-    "src/server/discovery/audit/semantic-audit.ts::DEFAULT_AUDIT_SUSPECTS_BUDGET",
-    "src/server/discovery/audit/semantic-audit.ts::MAX_AUDIT_SUSPECTS_CEILING",
-    "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
-    "src/server/discovery/audit/semantic-audit.ts::buildRepoCallGraph",
-    "src/server/discovery/audit/semantic-audit.ts::extractProjectSecuritySpecAndRules",
-    "src/server/discovery/audit/semantic-audit.ts::mineGitSecurityHistory",
-    "src/server/discovery/audit/semantic-audit.ts::scoreAndBuildSuspects",
-    "src/server/discovery/audit/semantic-audit.ts::validateRawRuleYaml",
     "src/server/discovery/graph/program-graph.ts::CODE_DATAFLOW_SLICE_EXPANDED_BYTES",
     "src/server/discovery/graph/program-graph.ts::attachCodeSlicesToHypotheses",
     "src/server/discovery/graph/program-graph.ts::describeGuardDiffs",
@@ -308,48 +300,6 @@
       "owner": "c23-w0-dead-corroborator-purge",
       "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
       "expires": "2026-12-19"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::buildRepoCallGraph",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::DEFAULT_AUDIT_SUSPECTS_BUDGET",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::extractProjectSecuritySpecAndRules",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::MAX_AUDIT_SUSPECTS_CEILING",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::mineGitSecurityHistory",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/discovery/audit/semantic-audit.ts::scoreAndBuildSuspects",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
     },
     {
       "key": "src/server/discovery/graph/world-graph.ts::buildWorldGraphSnapshot",
