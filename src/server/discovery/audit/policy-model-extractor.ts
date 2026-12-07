@@ -34,6 +34,7 @@ import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-gua
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
 import { collectCallArgRoleGuards } from './policy-call-arg-guards.ts' // multi-line role-set call arguments (Next.js / tRPC)
+import { callArgAllowSet, lineGuardContext } from './policy-role-sets.ts' // role allow sets: every token privileged, else no role
 import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' // Go route-group table -> METHOD /full/path
 import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.rb + filters + Pundit -> METHOD /full/path
 import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
@@ -134,7 +135,7 @@ type GuardPart = Partial<Pick<Guard, 'roles' | 'action' | 'objectType' | 'refs'>
 type GuardRule = readonly [RegExp, PolicyGuardKind, ReadonlySet<PolicyLanguage> | null,
   (m: RegExpExecArray, before: string, post: string) => GuardPart | undefined]
 const L = (...langs: PolicyLanguage[]): ReadonlySet<PolicyLanguage> => new Set(langs)
-const args = (s: string | undefined): GuardPart => ({ roles: rolesInArgs(s ?? '') })
+const callArgs = (s: string): string[] => callArgAllowSet(s, SCHEMA_TOOLS), args = (s?: string): GuardPart => ({ roles: callArgs(s ?? '') })
 const named = (s: string | undefined): GuardPart => ({ roles: rolesInName(s ?? '') })
 /** True when a `role:` key sits inside a query filter (`where: { role: ... }`) rather than a write payload. */
 const inWhereCtx = (before: string): boolean => before.lastIndexOf('where') > Math.max(before.lastIndexOf('data'), before.lastIndexOf('values'))
@@ -182,7 +183,7 @@ const GUARD_RULES: readonly GuardRule[] = [
   [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, cmp],
   [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, cmp],
   [/(?:\.|\[['"])role\w*['"]?\]?\s+(?:not\s+)?in\s+[[({]([^\])}]*)/gi, 'role_comparison', L('python'), cmp],
-  [/\b(roles?)\s*:\s*(?:\{\s*in\s*:\s*\[([^\]]*)\]|\[([^\]]*)\]|([\w.'"]+)(?:\[\s*['"]([\w-]+)['"]\s*\])?)/g, 'role_comparison', L('typescript'), (m, b) => roleKeyGuardPart(m, b, rolesInArgs)],
+  [/\b(roles?)\s*:\s*(?:\{\s*in\s*:\s*\[([^\]]*)\]|\[([^\]]*)\]|([\w.'"]+)(?:\[\s*['"]([\w-]+)['"]\s*\])?)/g, 'role_comparison', L('typescript'), (m, b) => roleKeyGuardPart(m, b, callArgs)],
   [/\b(?:ability|abilities|caslAbility|currentAbility)\.(?:can|cannot)\s*\(\s*['"](\w+)['"]\s*,\s*['"]?(\w+)/g, 'ability_check', L('typescript'),
     m => ({ action: m[1], objectType: m[2] })],
   [/\bauthorize!\s*\(?\s*:(\w+)\s*,\s*@?(\w+)/g, 'ability_check', L('ruby'), m => ({ action: m[1], objectType: m[2] })],
@@ -205,8 +206,7 @@ const GUARD_RULES: readonly GuardRule[] = [
 ]
 const GUARD_PREFILTER_A = /role|admin|owner|permission|authori|abilit|staff|superuser|procedure|secured|gate::|middleware|depends|useguards/i
 const GUARD_PREFILTER_B = /security\(|passes_test|only|manager|maintainer|moderator|\bcan\b|->can/i
-const hasGuardWords = (text: string): boolean =>
-  GUARD_PREFILTER_A.test(text) || GUARD_PREFILTER_B.test(text) || JAVA_RAILS_PREFILTER_RE.test(text)
+const hasGuardWords = (t: string): boolean => GUARD_PREFILTER_A.test(t) || GUARD_PREFILTER_B.test(t) || JAVA_RAILS_PREFILTER_RE.test(t)
 
 function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = '', post: () => string = () => ''): Guard[] {
   if (!hasGuardWords(text)) return []
@@ -360,7 +360,7 @@ interface ParsedFile { readonly file: string; readonly lang: PolicyLanguage; rea
 function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMap<string, string> = new Map()): ParsedFile {
   const lines = maskDeadCode(f.text).split('\n'), brace = lang !== 'python' && lang !== 'ruby', style = STYLE[lang] // live code only: dead / post-exit guards & denies never count
   // Route-registration lines bind their guards to the registered handler (see `collectRoutes`), not to the enclosing function.
-  const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`, () => lines.slice(i + 1, i + 5).join('\n'))))
+  const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, ...lineGuardContext(lines, i))))
   const classes: ClassInfo[] = []
   lines.forEach((l, i) => {
     const m = CLASS_RE.exec(l.replace(/\bclass\s+(?:\w+::)+/, 'class ')) // Ruby `class A::B::C` -> `C`

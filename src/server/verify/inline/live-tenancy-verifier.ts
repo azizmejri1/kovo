@@ -140,7 +140,7 @@ function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
 export function buildHostRolePremisesFromPolicy(rolePremises: readonly PolicyRolePremiseInput[]): IntraTenantRolePremise[] {
   const out: IntraTenantRolePremise[] = []
   for (const rp of rolePremises) {
-    const requiredRole = norm(rp.requiredRoles[0])
+    const requiredRole = rp.requiredRoles.map(norm).filter(r => PRIVILEGED_GUARD_ROLES.has(r)).at(-1) ?? '' // any-of list: LEAST privileged
     if (!PRIVILEGED_GUARD_ROLES.has(requiredRole)) continue
     const operationKey = canonicalizePremiseOpKey(rp.operationHint), guardPattern = rp.evidenceSummary
     const base = { hostVerified: true, operationKey, requiredRole }

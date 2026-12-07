@@ -17,6 +17,7 @@ import { resolveBranchEconomyBudgetsWith } from '../src/server/core/budgets/run-
 import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
 import { resolvePolicyModelScanBudgetWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
 import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
+import * as policyGrammarBudgets from '../src/server/core/budgets/run-safety-budgets-policy-grammar.ts'
 import * as nonAuthzBudgets from '../src/server/core/budgets/run-safety-budgets-nonauthz.ts'
 import * as swarmBudgets from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import * as witnessBudgets from '../src/server/core/budgets/run-safety-budgets-witness.ts'
@@ -72,6 +73,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'POLICY_MODEL_SCAN_DEFAULTS',
   'POLICY_MODEL_SCAN_ENV_KEYS',
   'POLICY_MODEL_SCAN_HARD_CEILINGS',
+  'POLICY_ROLE_KEY_SCAN_BUDGETS',
   'PREPASS_REQUEST_CEILING_STOP_REASON',
   'PREPASS_REQUEST_SHARE_DEFAULTS',
   'PROBE_INDUCED_EXEMPT_HTTP_STATUSES',
@@ -408,4 +410,17 @@ test('OOB persona hint ceiling lives in the non-AuthZ budgets module and rides t
   assert.ok(Object.isFrozen(budgets.OOB_PERSONA_HINT_BUDGETS))
   const { maxNamedHandles } = budgets.OOB_PERSONA_HINT_BUDGETS
   assert.ok(Number.isSafeInteger(maxNamedHandles) && maxNamedHandles > 0)
+})
+
+test('policy role-key call-opener lookback lives in the policy-grammar budgets module and rides the facade', () => {
+  assert.equal(
+    budgets.POLICY_ROLE_KEY_SCAN_BUDGETS,
+    policyGrammarBudgets.POLICY_ROLE_KEY_SCAN_BUDGETS,
+  )
+  const n = budgets.POLICY_ROLE_KEY_SCAN_BUDGETS.maxCallOpenerLookbackLines
+  assert.ok(
+    Number.isInteger(n) && n > 2 && n <= 256,
+    'finite bound beyond the 2-line default lead-in',
+  )
+  assert.ok(Object.isFrozen(budgets.POLICY_ROLE_KEY_SCAN_BUDGETS))
 })

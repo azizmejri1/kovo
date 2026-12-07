@@ -29,6 +29,7 @@
  */
 import { maskDeadCode } from './guard-body-liveness.ts'
 import { deniesOnMatch } from './policy-callee-guards.ts'
+import { allowSetRoles } from './policy-role-sets.ts' // every token privileged, else no role
 
 /** Role / deny vocabulary of the extractor (injected so this module carries no word list of its own). */
 export interface CallArgRoleTools {
@@ -343,17 +344,6 @@ function argIndexAt(mk: string, open: number, at: number): number {
   return n
 }
 
-/** Every token of a role-set literal is a privileged role. */
-function privilegedSet(list: string, tools: CallArgRoleTools): string[] {
-  const tokens = list
-    .split(',')
-    .map(t => t.trim())
-    .filter(Boolean)
-  const roles = tools.rolesInArgs(list)
-  const allRoles = tokens.length > 0 && tokens.every(t => tools.rolesInArgs(t).length > 0)
-  return allRoles && roles.length > 0 && tools.privRoles(roles).length === roles.length ? roles : []
-}
-
 /**
  * Role-set call-argument guards per unit. `units` resolve both the guarded unit (innermost span holding the anchor line)
  * and the callee deny evidence: every same-named unit has a live deny-exit statement with authorization-deny grammar
@@ -424,7 +414,7 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
     }> = []
     for (const m of src.matchAll(ROLE_SET_KEY_RE)) {
       if (mk[m.index] !== src[m.index]) continue
-      const roles = privilegedSet(m[1] ?? m[2] ?? '', tools)
+      const roles = allowSetRoles(m[1] ?? m[2] ?? '', tools)
       anchors.push({
         at: m.index,
         roles,
@@ -436,7 +426,7 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
       const prev = mk[prevNonSpace(mk, m.index)],
         next = mk[nextNonSpace(mk, m.index + m[0].length)]
       if (mk[m.index] === '[' && (prev === '(' || prev === ',') && (next === ',' || next === ')')) {
-        anchors.push({ at: m.index, roles: privilegedSet(m[1] ?? '', tools), keyed: false })
+        anchors.push({ at: m.index, roles: allowSetRoles(m[1] ?? '', tools), keyed: false })
       }
     }
     for (const a of anchors) {

@@ -119,7 +119,8 @@ test('vector 2: no defaulted owner role and no synthesized "(requires <role>)" g
   const explicit = buildHostRolePremisesFromPolicy([guard('GET /rest/companies', ['owner', 'admin'], 'role_comparison on findMany requires owner|admin')])
   assert.equal(explicit.length, 1)
   assert.ok(explicit.every(p => p.kind !== 'whitebox_guard' || !p.guardPattern.includes('(requires')))
-  assert.equal(explicit[0]!.requiredRole, 'owner')
+  // An any-of guard (`owner|admin`) admits its LEAST privileged role: binding `owner` would flag a legitimate admin.
+  assert.equal(explicit[0]!.requiredRole, 'admin')
 })
 
 test('vector 3: `:id` premise segments never bind static resource nouns (twenty GET /rest/companies FP)', () => {
