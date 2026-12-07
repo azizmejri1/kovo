@@ -66,7 +66,8 @@ const INPUT_CONTAINERS: ReadonlyMap<string, RouteIRParamLocation> = new Map([['b
 const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
   ['Param', 'path'], ['Query', 'query'], ['Body', 'body'], ['Args', 'body'],
 ])
-const LABEL_MAX_CHARS = 96
+/** Guard labels keep multi-argument permission-flag decorators whole (never clipped to the bare callee). */
+const LABEL_MAX_CHARS = 240
 /** Hono request validator / body targets (`c.req.valid('form')`) -> slot location. */
 const VALID_TARGETS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
   ['form', 'body'], ['json', 'body'], ['query', 'query'], ['param', 'path'],

@@ -10,3 +10,13 @@
 export const GO_HELPER_HOP_BUDGETS = Object.freeze({
   maxDepth: 2,
 } as const)
+/**
+ * TS sink call-graph walk (`sink-callgraph-binder.ts`): `maxDepth` levels including the entry handler (5 = four callee
+ * hops: route -> controller -> service -> helper -> ORM, across workspace packages) and `fanoutMax` reached functions
+ * per entrypoint. Never silent: a capped entrypoint is counted in `fanoutTruncatedEntries()` and flips `truncated`.
+ */
+// kovo-cap: physical:SINK_CALLGRAPH_REACH_BUDGETS (call-hop depth + per-entrypoint reach fan-out; truncation telemetry)
+export const SINK_CALLGRAPH_REACH_BUDGETS = Object.freeze({
+  maxDepth: 5,
+  fanoutMax: 128,
+} as const)
