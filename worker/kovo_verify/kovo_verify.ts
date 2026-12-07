@@ -359,8 +359,42 @@ export class ChainBuilder {
 }
 /* ── Universal host-settled proofs: ONE claim-recording implementation shared by `VerifyContext` (this staged SDK) and the plain reproducer runtime (`reproducer.ts`), so `ctx.prove.*` / `ctx.promoteCapability` behave identically. ── */ /** `ctx.prove.<method>` -> `VerifyRpcServer` op (host runs every arm, kernel settles 2x, confirmations persist via `FindingSink`). */ export const UNIVERSAL_PROVE_OPS = Object.freeze({ isolation: 'prove.isolation', mutation: 'prove.mutation', headerContract: 'prove.headerContract', revocation: 'prove.revocation', conservation: 'prove.conservation',
   fileBoundary: 'prove.fileBoundary', authTakeover: 'prove.authTakeover' } as const)
-export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS; export type UniversalProveApi = {
-  readonly [M in UniversalProveMethod]: (input: Record<string, unknown>) => Promise<Record<string, unknown>> }
+export interface AuthTakeoverReadbackCredential {
+  readonly setCookie?: string
+  readonly jsonPath?: string
+  readonly headerName?: string
+  readonly headerPrefix?: string
+}
+export interface AuthTakeoverRequestSpec {
+  readonly path?: string
+  readonly route?: string
+  readonly method?: string
+  readonly headers?: Record<string, string>
+  readonly body?: string
+  readonly json?: unknown
+  readonly origin?: string
+  readonly captureId?: string
+  readonly followRedirects?: boolean
+  readonly [key: string]: unknown
+}
+export interface AuthTakeoverInput {
+  readonly persona?: string
+  readonly arm?: string
+  readonly baseline?: AuthTakeoverRequestSpec
+  readonly control?: AuthTakeoverRequestSpec
+  readonly transition?: AuthTakeoverRequestSpec
+  readonly flawedParameter?: string
+  readonly readbackCredential?: AuthTakeoverReadbackCredential
+  readonly [key: string]: unknown
+}
+export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS
+export type UniversalProveApi = {
+  readonly [M in Exclude<UniversalProveMethod, 'authTakeover'>]: (
+    input: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>
+} & {
+  readonly authTakeover: (input: AuthTakeoverInput) => Promise<Record<string, unknown>>
+}
 const UNIVERSAL_PROVE_TIMEOUT_MS: Readonly<Record<UniversalProveMethod, number>> = { isolation: 70_000, mutation: 70_000,
   headerContract: 90_000, revocation: 90_000, conservation: 120_000, fileBoundary: 90_000, authTakeover: 90_000 }
 /** Host RPC op behind `ctx.promoteCapability` (raw caller-supplied credential strings fail closed host-side). */ export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
@@ -371,7 +405,7 @@ export interface PromotedArm { readonly arm: string; readonly target: string; re
 /** Records returned claims against the verdict (`recordEmpty` = also record a claim-free result); a claim-free host `ctx.prove.*` fail-fast rejection (e.g. `oob_privileged_persona_forbidden`) is recorded with its structured code instead of being erased into an opaque `claims_missing`. */ function settleProof(host: ProofHost, res: ProofResultShape, claims: readonly VerifyClaim[], recordEmpty = true): void { if (claims.length || recordEmpty) host.recordProofClaims(res.ok !== false && res.confirmed !== false, claims); if (claims.length > 0 || !res || typeof res !== 'object') return; const r = res as Record<string, unknown>; if (r.ok !== false || typeof r.rejectedBy !== 'string' || !r.rejectedBy) return; const stats = r.stats && typeof r.stats === 'object' ? (r.stats as Record<string, unknown>) : {}; const reason = [r.reason, r.hint, stats.reason].find((v): v is string => typeof v === 'string' && v.length > 0) ?? r.rejectedBy; const missing = Array.isArray(r.missingEvidence) ? r.missingEvidence.filter((m): m is string => typeof m === 'string') : []; host.recordPreflightFailure?.({ rejectedBy: r.rejectedBy, reason, ...(missing.length ? { evidence: { missingEvidence: missing } } : {}) }) }
 /** Claim-recording proof call: capability-normalized args, hydrated exchange arms, returned claims recorded against the verdict. */ export async function callProofVia<T extends ProofResultShape>(host: ProofHost, op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[]): Promise<T> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = await host.callRpc(op, normalizeProofCapabilities(input) as Record<string, unknown>, timeoutMs) as Record<string, unknown>, res = (hydrateKeys ? hydrateFields(raw, hydrateKeys) : raw) as unknown as T; const claims = Array.isArray(res.claims) ? res.claims : res.claim ? [res.claim] : []; settleProof(host, res, claims); return res }
 /** Persisted-mutation proof (`prove_persisted_mutation` / `ctx.prove.mutation`): route aliases, client `expectDelta` fn, claim recording. */ export async function provePersistedMutationVia(host: ProofHost, input: PersistedMutationInput | Record<string, unknown>, op = 'prove.persistedMutation', errMsg = 'prove_persisted_mutation requires { readRoute, mutation, fieldPath, expectDelta }.'): Promise<PersistedMutationProof> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = input as Record<string, unknown>, expectFn = typeof raw.expectDelta === 'function' ? raw.expectDelta : null, payload: Record<string, unknown> = { ...raw }; if (payload.mutation === undefined && payload.write === undefined) { const m = raw.mutate ?? raw.mutationRoute ?? raw.writeRoute ?? raw.mutationTarget; if (m !== undefined) payload.mutation = m }; if (payload.readRoute === undefined && payload.read_route === undefined) { const rr = raw.read ?? raw.beforeRoute ?? raw.readTarget ?? (payload.mutation !== undefined || payload.write !== undefined ? raw.route : undefined); if (rr !== undefined) payload.readRoute = rr }; if (expectFn) { delete payload.expectDelta; payload.hasCustomExpectFn = true }; const res = hydrateFields(await host.callRpc(op, normalizeProofCapabilities(payload) as Record<string, unknown>, 70_000) as Record<string, unknown>, ['before', 'mutation', 'after']) as unknown as PersistedMutationProof; if (expectFn && !Boolean(expectFn(res.delta.before, res.delta.after, res.delta))) { if (res.claim) host.recordProofClaims(false, [res.claim]); return { ...res, ok: false, confirmed: false, expectationMatched: false, rejectedBy: res.rejectedBy ?? 'impact', missingEvidence: [...new Set([...res.missingEvidence, 'expected_delta'])] } }; if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); return res }
-type ProveFn = UniversalProveApi['authTakeover'] // settled: host rejection codes kept (never claims_missing); sink tap persists ok
+type ProveFn = (input: Record<string, unknown>) => Promise<Record<string, unknown>> // settled: host rejection codes kept (never claims_missing)
 const settleFwd = (h: ProofHost, fwd: ProveFn): ProveFn => async i => { const r = await fwd(i); settleProof(h, r, [], false); return r }
 /** `ctx.prove.*`: `isolation` / `mutation` take the claim-recording proof paths; the rest forward capability-normalized args. */ export function createUniversalProveApi(host: ProofHost): UniversalProveApi { const argObject = (m: UniversalProveMethod, i: unknown): Record<string, unknown> => { if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`); return i as Record<string, unknown> }; const forward = (m: UniversalProveMethod) => async (i: Record<string, unknown>): Promise<Record<string, unknown>> => await host.callRpc(UNIVERSAL_PROVE_OPS[m], normalizeProofCapabilities(argObject(m, i)) as Record<string, unknown>, UNIVERSAL_PROVE_TIMEOUT_MS[m]) as Record<string, unknown>; return Object.freeze({ isolation: async i => await callProofVia<Record<string, unknown>>(host, UNIVERSAL_PROVE_OPS.isolation, argObject('isolation', i), 'ctx.prove.isolation requires { route, probePersona|probeArm }.', UNIVERSAL_PROVE_TIMEOUT_MS.isolation, ['control', 'probe']), mutation: async i => await provePersistedMutationVia(host, argObject('mutation', i), UNIVERSAL_PROVE_OPS.mutation, 'ctx.prove.mutation requires { readRoute, mutation, fieldPath }.') as unknown as Record<string, unknown>, headerContract: forward('headerContract'), revocation: forward('revocation'), conservation: forward('conservation'),
     fileBoundary: settleFwd(host, forward('fileBoundary')), authTakeover: settleFwd(host, forward('authTakeover')) }) }
