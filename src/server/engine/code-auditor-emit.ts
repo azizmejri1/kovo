@@ -30,7 +30,11 @@ import {
   type SkepticLlmPort,
   type SkepticLocation,
 } from './code-auditor-skeptic.ts'
-import { pairNextActionOnDemand, type OnDemandFetchText } from './next-action-on-demand.ts'
+import {
+  pairNextActionOnDemand,
+  type OnDemandFetchText,
+  type PairChunkCache,
+} from './next-action-on-demand.ts'
 import { routeModuleOf, type SwarmBlackboard } from './swarm-blackboard.ts'
 import { admitBlueprintGateA, type BlueprintGateLedger } from './swarm-blueprint-gate.ts'
 import { swarmModuleIsDead } from './swarm-unit-planning.ts'
@@ -115,6 +119,8 @@ export interface BlueprintAdmission {
   readonly fileLineCounts: ReadonlyMap<string, number>
   readonly skeptic?: SkepticLlmPort
   readonly fetchText?: OnDemandFetchText
+  /** The run's on-demand pairing chunk cache (created with the admission, cleared when the CAM run ends). */
+  readonly chunkCache?: PairChunkCache
   /** Admitted blueprint `METHOD endpoint` -> its Tier-D seed (helper symbol / sink) for live-confirmation minting. */
   readonly admitted: Map<string, AdmittedBlueprint>
 }
@@ -209,7 +215,10 @@ async function resolveActionId(
   if (known) return { actionId: known.actionId }
   const res = await pairNextActionOnDemand(
     { origin, page, exportName },
-    { fetchText: admission.fetchText },
+    {
+      fetchText: admission.fetchText,
+      ...(admission.chunkCache ? { chunkCache: admission.chunkCache } : {}),
+    },
   )
   host.onEvent('swarm.code_auditor.next_action_paired', {
     paired: res.paired,
@@ -221,6 +230,7 @@ async function resolveActionId(
           failedFetches: res.failedFetches,
           unsearchedChunks: res.unsearchedChunks,
         }),
+    ...(res.cacheRefused ? { cacheRefused: res.cacheRefused } : {}),
   })
   return res.paired ? { actionId: res.actionId } : {}
 }

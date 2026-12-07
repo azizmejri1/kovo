@@ -17,7 +17,7 @@ import {
   type RelationLensId,
 } from './code-auditor-lenses.ts'
 import type { GuardContract, RefutedBlueprintPattern } from './swarm-blueprint-gate.ts'
-import { isMutatingMethod } from './swarm-route-shape.ts'
+import { isMutatingOperationVerb } from './swarm-route-shape.ts'
 
 export type CodeAuditorMissionTier = 'A' | 'B' | 'C' | 'D'
 export type CamTransport = 'rest' | 'next-action' | 'trpc' | 'graphql'
@@ -275,7 +275,7 @@ function planTierC(surface: CamStaticSurface, size: number): CodeAuditorMission[
       method: r.method.toUpperCase(),
       pathTemplate: r.pathTemplate,
       transport: transportOf(r.protocol),
-      mutating: isMutatingMethod(r.method),
+      mutating: isMutatingOperationVerb(r.method),
     }
     byPackage.set(pkg, [...(byPackage.get(pkg) ?? []), { target, segs }])
   }

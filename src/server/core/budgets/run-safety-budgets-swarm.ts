@@ -329,6 +329,17 @@ export const CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS = Object.freeze({
 } as const)
 
 /**
+ * C30 on-demand `Next-Action` pairing chunk cache (`engine/next-action-on-demand.ts`): one per CAM run (owned by the
+ * run's blueprint admission, cleared at run end), so later pairings reuse chunk bodies earlier ones fetched. OOM guard:
+ * at most `maxEntries` bodies and `maxBytes` chars in total; a body the bounds refuse is counted as `cacheRefused` on
+ * `swarm.code_auditor.next_action_paired` (it is still searched, just re-fetched by a later pairing).
+ */
+export const CODE_AUDITOR_PAIR_CHUNK_CACHE = Object.freeze({
+  maxEntries: 64,
+  maxBytes: 16 * 1024 * 1024,
+} as const)
+
+/**
  * C29 W0A resource-grouped Autorize unit coalescing (`planAutorizeWorkUnits`): single-op Tier-0 dossiers group by
  * `(origin, transport, resourcePrefix)` (the first `resourcePrefixDepth` static path segments) into units of
  * `[minOpsPerUnit, maxOpsPerUnit]` operations; sparse resource groups of one origin x transport pool together. Never

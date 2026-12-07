@@ -45,7 +45,7 @@ import {
 import type { SkepticLlmPort } from './code-auditor-skeptic.ts'
 import { mintVariantSweepMission, type VariantSeed } from './code-auditor-variant-mission.ts'
 import type { CodeAuditorTurnDriver } from './code-auditor-worker.ts'
-import type { OnDemandFetchText } from './next-action-on-demand.ts'
+import { newPairChunkCache, type OnDemandFetchText } from './next-action-on-demand.ts'
 import { SWARM_BLUEPRINT_UNIT_PREFIX, type SwarmBlackboard } from './swarm-blackboard.ts'
 import type { GuardContract } from './swarm-blueprint-gate.ts'
 
@@ -256,7 +256,9 @@ export async function runCamScheduler(
       fileLineCounts: new Map<string, number>(),
       admitted: new Map(),
       ...(runtime.skeptic ? { skeptic: runtime.skeptic } : {}),
-      ...(runtime.fetchText ? { fetchText: runtime.fetchText } : {}),
+      ...(runtime.fetchText
+        ? { fetchText: runtime.fetchText, chunkCache: newPairChunkCache() }
+        : {}),
     },
     runtime,
     plan,
@@ -365,5 +367,11 @@ export async function runCamScheduler(
   } finally {
     input.signal.removeEventListener('abort', onAbort)
     for (const off of unsubscribe) off()
+    // Run-scoped pairing chunk cache: dropped deterministically with the run.
+    const cache = state.admission.chunkCache
+    if (cache) {
+      cache.bodies.clear()
+      cache.bytes = 0
+    }
   }
 }

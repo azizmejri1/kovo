@@ -2,10 +2,11 @@
  * On-demand `Next-Action` pairer: a blueprint that targets a source-only `'use server'` export (`exportName` + `page`,
  * no live `actionId`) is paired with its live action hash BEFORE hunter enqueue, so the hunter never spends turns
  * rediscovering it. Cost is bounded: exactly one `GET` of the page document, then the page's referenced client
- * chunks — served from the run's chunk cache when already harvested, otherwise fetched within
- * `maxChunkFetches` / `maxChunkBytes`. Chunk parsing reuses the discovery primitives
+ * chunks — served from the run's chunk cache when an earlier pairing already fetched them, otherwise fetched within
+ * `maxChunkFetches` / `maxChunkBytes` and cached (bounded by `CODE_AUDITOR_PAIR_CHUNK_CACHE`). Chunk parsing reuses the discovery primitives
  * (`extractNextPageChunkRefs`, `extractNextServerActionRefs`); nothing here invents action ids.
  */
+import { CODE_AUDITOR_PAIR_CHUNK_CACHE } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { extractNextPageChunkRefs } from '../discovery/next-page-chunk-harvest.ts'
 import { extractNextServerActionRefs } from '../discovery/nextjs-server-actions.ts'
 
@@ -23,10 +24,31 @@ export type OnDemandFetchText = (
   limits: { readonly maxBytes: number; readonly timeoutMs: number },
 ) => Promise<{ readonly status: number; readonly text: string } | undefined>
 
+/**
+ * Run-scoped chunk-body cache shared by every on-demand pairing of one CAM run (owned by the run's blueprint admission
+ * and cleared when the run ends; never process-global). Bounded by `CODE_AUDITOR_PAIR_CHUNK_CACHE`.
+ */
+export interface PairChunkCache {
+  /** Fetched chunk bodies by absolute URL. */
+  readonly bodies: Map<string, string>
+  /** Sum of cached body lengths (chars). */
+  bytes: number
+}
+export const newPairChunkCache = (): PairChunkCache => ({ bodies: new Map(), bytes: 0 })
+
+/** Cache a fetched chunk body; `false` when the cache bounds refuse it (counted as truncation by the caller). */
+function cacheChunk(cache: PairChunkCache, url: string, body: string): boolean {
+  const cap = CODE_AUDITOR_PAIR_CHUNK_CACHE
+  if (cache.bodies.size >= cap.maxEntries || cache.bytes + body.length > cap.maxBytes) return false
+  cache.bodies.set(url, body)
+  cache.bytes += body.length
+  return true
+}
+
 export interface NextActionPairerDeps {
   readonly fetchText: OnDemandFetchText
-  /** Already-harvested chunk bodies by absolute URL (no re-fetch). */
-  readonly chunkCache?: (url: string) => string | undefined
+  /** The run's chunk cache: read before fetching, populated after every successful chunk fetch. */
+  readonly chunkCache?: PairChunkCache
 }
 
 export type NextActionPairResult =
@@ -35,6 +57,8 @@ export type NextActionPairResult =
       readonly actionId: string
       readonly chunkUrl: string
       readonly fetches: number
+      /** Fetched chunks the run cache bounds refused to keep (truncation; omitted when zero). */
+      readonly cacheRefused?: number
     }
   | {
       readonly paired: false
@@ -50,6 +74,7 @@ export type NextActionPairResult =
       readonly failedFetches: number
       /** Uncached chunks left unsearched by the fetch budget. */
       readonly unsearchedChunks: number
+      readonly cacheRefused?: number
     }
 
 const NEXT_ACTION_ON_DEMAND_BOUNDS = Object.freeze({
@@ -78,11 +103,21 @@ export async function pairNextActionOnDemand(
   deps: NextActionPairerDeps,
 ): Promise<NextActionPairResult> {
   let fetches = 0,
-    failedFetches = 0
+    failedFetches = 0,
+    cacheRefused = 0
+  const refused = () => (cacheRefused > 0 ? { cacheRefused } : {})
   const miss = (
     reason: Extract<NextActionPairResult, { paired: false }>['reason'],
     unsearched = 0,
-  ) => ({ paired: false, reason, fetches, failedFetches, unsearchedChunks: unsearched }) as const
+  ) =>
+    ({
+      paired: false,
+      reason,
+      fetches,
+      failedFetches,
+      unsearchedChunks: unsearched,
+      ...refused(),
+    }) as const
   if (target.actionId) return miss('already_paired')
   const b = NEXT_ACTION_ON_DEMAND_BOUNDS
   let pageUrl: string
@@ -106,13 +141,13 @@ export async function pairNextActionOnDemand(
   ]
   if (urls.length === 0) return miss('no_chunk_refs')
   // Cached chunks first: a pairing that costs zero extra requests wins.
-  const ordered = [...urls].sort(
-    (x, y) => Number(Boolean(deps.chunkCache?.(y))) - Number(Boolean(deps.chunkCache?.(x))),
-  )
+  const cache = deps.chunkCache
+  const isCached = (u: string): number => Number(cache?.bodies.has(u) === true)
+  const ordered = [...urls].sort((x, y) => isCached(y) - isCached(x))
   let chunkFetches = 0,
     unsearched = 0
   for (const url of ordered) {
-    let code = deps.chunkCache?.(url)
+    let code = cache?.bodies.get(url)
     if (code === undefined) {
       if (chunkFetches >= b.maxChunkFetches) {
         unsearched += 1
@@ -128,9 +163,10 @@ export async function pairNextActionOnDemand(
         continue
       }
       code = res!.text
+      if (cache && !cacheChunk(cache, url, code)) cacheRefused += 1
     }
     const hit = extractNextServerActionRefs(code).find(r => r.exportName === target.exportName)
-    if (hit) return { paired: true, actionId: hit.actionId, chunkUrl: url, fetches }
+    if (hit) return { paired: true, actionId: hit.actionId, chunkUrl: url, fetches, ...refused() }
   }
   return unsearched > 0 ? miss('chunk_budget_exhausted', unsearched) : miss('export_not_found')
 }

@@ -37,7 +37,10 @@ import {
   type BlueprintGateAState,
 } from '../src/server/engine/swarm-blueprint-gate.ts'
 import { runFlashSkeptic, type SkepticLlmPort } from '../src/server/engine/code-auditor-skeptic.ts'
-import { pairNextActionOnDemand } from '../src/server/engine/next-action-on-demand.ts'
+import {
+  newPairChunkCache,
+  pairNextActionOnDemand,
+} from '../src/server/engine/next-action-on-demand.ts'
 import { mintVariantSweepMission } from '../src/server/engine/code-auditor-variant-mission.ts'
 import {
   CODE_AUDITOR_POOL_BOUNDS,
@@ -537,14 +540,16 @@ describe('on-demand Next-Action pairing', () => {
   })
 
   it('uses the chunk cache, and reports unpaired outcomes structurally', async () => {
+    const chunkCache = newPairChunkCache()
+    chunkCache.bodies.set('http://app.test/_next/static/chunks/app/settings/page-1.js', chunk)
     const cached = await pairNextActionOnDemand(
       { origin: 'http://app.test', page: '/settings', exportName: 'saveSettings' },
-      { fetchText: async () => ({ status: 200, text: pageHtml }), chunkCache: () => chunk },
+      { fetchText: async () => ({ status: 200, text: pageHtml }), chunkCache },
     )
     assert.ok(cached.paired && cached.fetches === 1)
     const missing = await pairNextActionOnDemand(
       { origin: 'http://app.test', page: '/settings', exportName: 'otherExport' },
-      { fetchText: async () => ({ status: 200, text: pageHtml }), chunkCache: () => chunk },
+      { fetchText: async () => ({ status: 200, text: pageHtml }), chunkCache },
     )
     assert.equal(!missing.paired && missing.reason, 'export_not_found')
     const down = await pairNextActionOnDemand(
@@ -557,6 +562,26 @@ describe('on-demand Next-Action pairing', () => {
       { fetchText: async () => undefined },
     )
     assert.equal(!already.paired && already.reason, 'already_paired')
+  })
+
+  it('repeated pairings in one run reuse fetched chunk bodies (no duplicate chunk fetch)', async () => {
+    const chunkCache = newPairChunkCache()
+    const urls: string[] = []
+    const fetchText = async (url: string) => {
+      urls.push(url)
+      return url.endsWith('/settings')
+        ? { status: 200, text: pageHtml }
+        : { status: 200, text: chunk }
+    }
+    const target = { origin: 'http://app.test', page: '/settings', exportName: 'saveSettings' }
+    const first = await pairNextActionOnDemand(target, { fetchText, chunkCache })
+    const second = await pairNextActionOnDemand(target, { fetchText, chunkCache })
+    assert.ok(first.paired && first.fetches === 2)
+    assert.ok(second.paired && second.fetches === 1 && second.actionId === ID)
+    const chunkUrl = 'http://app.test/_next/static/chunks/app/settings/page-1.js'
+    assert.equal(urls.filter(u => u === chunkUrl).length, 1)
+    assert.equal(chunkCache.bodies.get(chunkUrl), chunk)
+    assert.equal(chunkCache.bytes, chunk.length)
   })
 
   it('a chunk fetch budget cut reports truncation, and failed fetches are counted (never export_not_found)', async () => {

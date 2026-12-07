@@ -17,7 +17,7 @@ import {
   type CodeAuditorMissionTarget,
 } from './code-auditor-missions.ts'
 import type { GuardContract } from './swarm-blueprint-gate.ts'
-import { isMutatingMethod } from './swarm-route-shape.ts'
+import { isMutatingOperationVerb } from './swarm-route-shape.ts'
 
 /** A confirmed finding's vulnerable helper (the symbol the sink sits in or the trace passed through). */
 export interface VariantSeedFinding {
@@ -94,7 +94,7 @@ export function mintVariantSweepMission(
       file,
       line: c.line,
       ...(op ? { method: op.method.toUpperCase(), pathTemplate: op.pathTemplate } : {}),
-      ...(op ? { mutating: isMutatingMethod(op.method) } : {}),
+      ...(op ? { mutating: isMutatingOperationVerb(op.method) } : {}),
       note: `calls ${symbol}${c.caller ? ` from ${c.caller}` : ''} (variant of ${seed.vulnClass})`,
     })
   }
