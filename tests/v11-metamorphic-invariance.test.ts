@@ -483,7 +483,9 @@ function dropExchanges(f: GoldenFixture, ids: readonly (string | undefined)[]): 
 }
 
 /** Golden TPs promoted through the HostTranscriptAdjudicator v11 seam -> their mechanism family. */
-const V11_GOLDEN_FAMILY: Readonly<Record<string, string>> = { field_scope_rls: 'K2a', identity_binding: 'K4', anti_abuse_parity: 'AntiAbuse' }
+const V11_GOLDEN_FAMILY: Readonly<Record<string, string>> = {
+  field_scope_rls: 'K2a', identity_binding: 'K4', dual_principal_binding: 'K4', anti_abuse_parity: 'AntiAbuse',
+}
 
 /** Mechanism premises of an adjudicator-seam golden TP: attribution canary + the oracle's own load-bearing evidence. */
 function v11GoldenAblations(f: GoldenFixture, family: string): Ablation[] {
@@ -493,6 +495,34 @@ function v11GoldenAblations(f: GoldenFixture, family: string): Ablation[] {
     ...f, exchanges: f.exchanges.filter(x => !ids.includes(x.id)),
     bindings: { ...b, invalidBurst: b.invalidBurst?.filter(x => !ids.includes(x)), transcript: b.transcript?.filter(x => !ids.includes(x)) },
   })
+  if (f.oracle === 'dual_principal_binding') {
+    if (b.bindingMode === 'invite_hijack') {
+      const probeSeq = f.exchanges.find(x => x.id === b.probe)?.seq ?? 4
+      const grantorMut: GoldenExchange = {
+        id: 'grantor_mut', seq: probeSeq + 1, method: 'POST', path: '/api/v1/workspaces/org_a/members',
+        persona: b.grantor ?? null, status: 200, requestBody: { member: b.actor }, responseJson: { ok: true },
+      }
+      const shifted = f.exchanges.map(x => (x.seq > probeSeq ? { ...x, seq: x.seq + 1 } : x))
+      const bogusOk = f.exchanges.map(x => (x.id === b.bogusControl ? { ...x, status: 200, responseJson: { ok: true } } : x))
+      return [
+        run('a:recipient_leaf_absent', { ...f, bindings: { ...b, recipientLeaf: '' } }),
+        run('a:bogus_token_accepted', { ...f, exchanges: bogusOk }),
+        run('b:after_readback', { ...f, bindings: { ...b, afterRead: undefined } }),
+        run('c:grantor_consent_in_window', { ...f, exchanges: [...shifted, grantorMut] }),
+      ]
+    }
+    const victimMint: GoldenExchange = {
+      id: 'victim_start', seq: 0, method: 'GET', path: '/api/v1/auth/oauth/start?provider=generic',
+      persona: b.grantor ?? null, status: 302, responseHeaders: { location: `/oauth/authorize?state=${b.stateAtom ?? ''}` },
+    }
+    const anonOk = f.exchanges.map(x =>
+      (x.id === b.anonControl ? { ...x, status: 200, responseHeaders: {}, responseJson: { ok: true } } : x))
+    return [
+      run('a:state_victim_minted', { ...f, exchanges: [victimMint, ...f.exchanges] }),
+      run('a:anon_callback_accepted', { ...f, exchanges: anonOk }),
+      run('b:after_readback', { ...f, bindings: { ...b, afterRead: undefined } }),
+    ]
+  }
   if (f.oracle === 'anti_abuse_parity') {
     const burst = b.invalidBurst ?? []
     assert.ok(burst.length >= 15 && b.validControl, `${f.id}: confirmed anti-abuse TP carries a >= 15 burst and a valid control`)

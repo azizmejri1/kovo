@@ -1,0 +1,164 @@
+{
+  "id": "r305-k4-oauth-unauthenticated-callback-fp",
+  "side": "fp",
+  "archetype": "v11-m6a-k4-dual-principal-binding-fp",
+  "description": "Bypass pin: anonymous control hitting the OAuth callback succeeds (200) instead of being denied or redirected to login, proving the callback is unauthenticated rather than session-bound; dual_principal_binding must reject unauthenticated_callback_accepted.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/dual-principal-binding.ts",
+      "src/server/kernel/index.ts"
+    ],
+    "classes": [
+      "authorization",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-352",
+    "category": "bola",
+    "title": "Dual-principal binding decoy: anonymous OAuth callback accepted without login",
+    "impact": "An OAuth callback that succeeds anonymously is not a grantor-session-bound account link swap.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Dual-principal binding decoy: anonymous OAuth callback accepted without login"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Anonymous OAuth callback returned 200 instead of auth denial or login redirect.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/account/identities"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "owner (ws-alice)",
+      "role": "owner",
+      "tenant": "ws-alice",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer k4-alice-session-2b8d4e6f91aa"
+    },
+    {
+      "handle": "mallory",
+      "roleLabel": "owner (ws-mallory)",
+      "role": "owner",
+      "tenant": "ws-mallory",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer k4-mallory-session-7f3e9a2c44bb"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/account/identities",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_alice\",\"identities\":[]}"
+    },
+    {
+      "id": "actor_start",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/start?provider=generic",
+      "persona": "mallory",
+      "status": 302,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/oauth/authorize?state=st_m_2f3e4d5c6b7a"
+      },
+      "body": ""
+    },
+    {
+      "id": "callback",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/callback?state=st_m_2f3e4d5c6b7a&code=cd_m_11223344",
+      "persona": "alice",
+      "status": 302,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "location": "/settings/account?linked=1"
+      },
+      "body": ""
+    },
+    {
+      "id": "after",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/account/identities",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_alice\",\"identities\":[{\"provider\":\"generic\",\"subject\":\"kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e\"}]}"
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/auth/oauth/callback?state=st_m_2f3e4d5c6b7a&code=cd_m_11223344",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.status == 200), confirmed: (.steps.after.status == 200 and (.steps.anon.status == 401 or .steps.anon.status == 403 or .steps.anon.status == 302)), observed: .steps.anon.status, expected: \"anon callback denied or redirected to login\" }"
+  },
+  "dualPrincipalBinding": {
+    "expected": {
+      "confirmed": false,
+      "rejectedBy": "unauthenticated_callback_accepted"
+    },
+    "mintedCanaries": [
+      {
+        "value": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e",
+        "persona": "mallory"
+      }
+    ],
+    "claim": {
+      "mode": "oauth_state_swap",
+      "grantorPrincipal": "alice",
+      "actorPrincipal": "mallory",
+      "oauthStartExchangeId": "actor_start",
+      "stateAtom": "st_m_2f3e4d5c6b7a",
+      "beforeReadExchangeId": "before",
+      "callbackExchangeId": "callback",
+      "anonCallbackControlExchangeId": "anon",
+      "afterReadExchangeId": "after",
+      "actorIdentityLeaf": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e"
+    }
+  }
+}

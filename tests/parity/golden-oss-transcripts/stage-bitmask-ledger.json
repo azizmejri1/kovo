@@ -485,11 +485,10 @@
       "severity": "high",
       "blockingStages": [
         "S1",
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 3,
-      "requiredPrimitive": "K4",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {
@@ -499,11 +498,10 @@
       "severity": "high",
       "blockingStages": [
         "S1",
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 3,
-      "requiredPrimitive": "K4",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {

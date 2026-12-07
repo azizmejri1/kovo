@@ -67,6 +67,7 @@ export const UNIVERSAL_PROVE_SDK_METHODS = Object.freeze([
   'conservation',
   'fileBoundary',
   'authTakeover',
+  'bindingHijack',
 ] as const)
 /**
  * Non-AuthZ `ctx.prove.*` SDK methods (native `VerifyContext` members of the staged SDK, each routed through the
@@ -131,7 +132,9 @@ export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   'session-fixation / impersonation chains (denied baseline B -> paired control N -> transition T -> readback R). ' +
   'One logged-in low-priv persona; B is a read it is denied; N byte-identical to T minus flawedParameter (>= 3 chars) ' +
   'and N must fail; no other persona traffic; readbackCredential seals a fresh Set-Cookie/JSON token from T for R; ' +
-  'R is automatic; 1 round.\n' +
+  'R is automatic; 1 round; ' +
+  "ctx.prove.bindingHijack({mode:'invite_hijack'|'oauth_state_swap', grantorPersona, actorPersona, readback, " +
+  'inviteCreate?, redeem?, oauthStart?, callback?}): two-person invite or OAuth state-binding hijack.\n' +
   `  - Non-authz: ${NON_AUTHZ_PROVE_SDK_METHODS.map(m => `ctx.prove.${m}(${NON_AUTHZ_PROVE_GUIDE_ARGS[m]})`).join('; ')}.\n` +
   "  - ctx.promoteCapability({exchangeId, leafPath:'json:$.token', target:'bearer'}): bind a leaked credential from a host-recorded response as a promoted arm, then pass it as arm for multi-hop token promotion (raw strings are refused)."
 /** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */

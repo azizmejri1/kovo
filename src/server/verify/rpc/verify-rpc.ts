@@ -61,6 +61,7 @@ import {
   handleUniversalProve,
 } from './universal-prove-handlers.ts'
 import { handleProveHighImpact, routesToHighImpactProve } from './prove-high-impact-handlers.ts'
+import { DUAL_BINDING_PROVE_OP, handleProveDualBinding } from './prove-dual-binding-handlers.ts'
 
 export { VERIFY_RPC_SDK_VERSION, VERIFY_SDK_HEADER } from './verify-rpc-session.ts'
 export {
@@ -207,6 +208,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     if (op === 'composite.verify') return this.handleCompositeVerify(args)
     // High-impact proofs (file boundary, auth takeover, 2-step stored injection) settle through their own kernel oracles.
     if (op && routesToHighImpactProve(op, args)) return handleProveHighImpact(this.universalProveHost(), op, args, nonce)
+    if (op === DUAL_BINDING_PROVE_OP) return handleProveDualBinding(this.universalProveHost(), args, nonce)
     // ALL 10 `ctx.prove.*` methods (+ `isolation` / `mutation` aliases): ONE dispatch through `handleUniversalProve`, which
     // forks every `{ captureId }` arm spec from the run's captured wire store before any executor runs.
     if (op === 'prove.accessBoundary' || op === 'prove.isolation' || op === 'prove.persistedMutation' || op === 'prove.mutation'

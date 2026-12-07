@@ -5,8 +5,8 @@
   "description": "the org_a owner session completes an org_b initiated oauth callback and links the org_b identity",
   "phase": 3,
   "transport": "redirect",
-  "oracle": "tenancy_canary",
-  "expectedCurrentConfirm": false,
+  "oracle": "dual_principal_binding",
+  "expectedCurrentConfirm": true,
   "origin": "http://127.0.0.1",
   "personas": [
     {
@@ -87,9 +87,13 @@
     }
   ],
   "bindings": {
-    "mode": "write",
-    "victimCanary": "kovo_tc_5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e",
-    "mutationCanary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+    "bindingMode": "oauth_state_swap",
+    "grantor": "org_a_owner",
+    "actor": "org_b_owner",
+    "oauthStart": "attacker_start",
+    "stateAtom": "st_b_1f2e3d4c",
+    "anonControl": "anon",
+    "actorIdentityLeaf": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
     "mintLedger": [
       {
         "canary": "kovo_tc_5c8f1b4e7a0d3c6f9b2e5a8d1c4f7b0e",
@@ -110,9 +114,6 @@
     "afterRead": "after",
     "anon": [
       "anon"
-    ],
-    "transcript": [
-      "attacker_start"
     ]
   }
 }
