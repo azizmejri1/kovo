@@ -27,12 +27,6 @@ import { withEnv } from './helpers/with-env.ts'
 const FACADE_RUNTIME_EXPORTS = [
   'OOB_PERSONA_HINT_BUDGETS',
   'ASSISTANT_TURN_TEXT_MAX_CHARS',
-  'AUDITOR_DRY_STREAK_NUDGE_TURNS',
-  'AUDITOR_NUDGE_SEED_LIMIT',
-  'AUDITOR_REFUSAL_TARGET_LIMIT',
-  'AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX',
-  'AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS',
-  'AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY',
   'ASSISTANT_TURN_THINKING_MAX_CHARS',
   'BRANCH_COMPACTION_BUDGET',
   'BRANCH_ECONOMY_DEFAULTS',
@@ -347,23 +341,8 @@ test('review-lead escrow budget scales with workload, honors explicit/env overri
   )
 })
 
-test('auditor dry-streak nudge cadence is a positive integer checkpoint registered on the facade', () => {
-  assert.equal(budgets.AUDITOR_DRY_STREAK_NUDGE_TURNS, 10)
-  assert.ok(Number.isSafeInteger(budgets.AUDITOR_DRY_STREAK_NUDGE_TURNS))
-})
-
-test('auditor emission-steering seed display caps live in the swarm budgets module and ride the facade', () => {
-  assert.equal(budgets.AUDITOR_NUDGE_SEED_LIMIT, 3)
-  assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, 5)
-  assert.equal(budgets.AUDITOR_NUDGE_SEED_LIMIT, swarmBudgets.AUDITOR_NUDGE_SEED_LIMIT)
-  assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, swarmBudgets.AUDITOR_REFUSAL_TARGET_LIMIT)
-})
-
-test('swarm family-steering, blueprint shape, and captured-readback ceilings ride the facade unchanged', () => {
+test('swarm blueprint shape and captured-readback ceilings ride the facade unchanged', () => {
   for (const key of [
-    'AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX',
-    'AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS',
-    'AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY',
     'SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS',
     'WITNESS_CAPTURED_READBACK_MAX_CANDIDATES',
   ] as const) {

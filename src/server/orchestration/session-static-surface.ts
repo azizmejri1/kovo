@@ -51,6 +51,7 @@ import { buildMountPrefixResolver } from '../discovery/audit/policy-framework-pr
 import {
   extractPolicyModel,
   type MissingRoleGuardLead,
+  type PolicyModel,
 } from '../discovery/audit/policy-model-extractor.ts'
 import {
   buildPolicySourceIndex,
@@ -63,6 +64,7 @@ import {
 import { extractRouteGuardIR, type RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
 import { resolveWorkspaceRootScope, type WorkspaceRootScope } from '../discovery/workspace-scope.ts'
 import { pairStaticServerActions } from '../engine/app-knowledge-static-ops.ts'
+import type { CamAdvisoryLead } from '../engine/code-auditor-missions.ts'
 import type { LiveRunGraph } from '../engine/live-adapters.ts'
 import type { RuntimeServerAction } from '../engine/probing-helpers.ts'
 import { detectRepoLayout, repoForRelPath } from '../engine/multirepo-layout.ts'
@@ -117,6 +119,11 @@ export interface SessionStaticSurface {
    */
   readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
+  /**
+   * Advisory weak-guard tier leads + cross-file cohort leads of the same policy model, for Code Auditor missions only
+   * (never kernel / host role premises: `hostRolePremises` is built from `rolePremises` alone).
+   */
+  readonly advisoryPolicyLeads: readonly CamAdvisoryLead[]
   /** Static restricted-field premises (OpenAPI read-only / closed input, ORM field authority joined with binds). */
   readonly restrictedFieldPremises: readonly StaticRestrictedFieldPremise[]
   /** Read-only guarded / unguarded operation keys of the policy model (RBAC premise-miss coverage telemetry). */
@@ -148,6 +155,7 @@ function emptySurface(): SessionStaticSurface {
     diskSdlOperations: [],
     policyLeads: [],
     hostRolePremises: [],
+    advisoryPolicyLeads: [],
     restrictedFieldPremises: [],
     policyOperationIndex: buildPolicyOperationIndex(null),
     sinkHypotheses: [],
@@ -326,6 +334,7 @@ export function buildSessionStaticSurface(
         reachFanoutTruncated: sinkReport.reachFanoutTruncated,
         goHelperHopTruncated: sinkReport.goHelperHopTruncated,
         sliceHeadersTruncated: sinkReport.sliceHeadersTruncated,
+        guardLabelClips: sinkReport.guardLabelClips,
         scoped: allowedRelRoots !== null,
       },
     )
@@ -381,6 +390,7 @@ export function buildSessionStaticSurface(
     diskSdlOperations,
     policyLeads: policyModel?.missingGuardLeads ?? [],
     hostRolePremises: policyModel ? buildHostRolePremisesFromPolicy(policyModel.rolePremises) : [],
+    advisoryPolicyLeads: advisoryPolicyLeadsOf(policyModel),
     restrictedFieldPremises: premiseReport?.premises ?? [],
     policyOperationIndex: buildPolicyOperationIndex(policyModel),
     sinkHypotheses: sinkReport?.hypotheses ?? [],
@@ -398,6 +408,7 @@ export function buildSessionStaticSurface(
     ...serverActionPairingFunnel(serverActions.live),
     obligations: surface.obligations.length,
     policyLeads: surface.policyLeads.length,
+    advisoryPolicyLeads: surface.advisoryPolicyLeads.length,
     policyMountPrefixes: mountPrefixes.length,
     restrictedFieldPremises: surface.restrictedFieldPremises.length,
     sinkHypotheses: surface.sinkHypotheses.length,
@@ -406,6 +417,29 @@ export function buildSessionStaticSurface(
     ...labProvisioningCounts(run.id),
   })
   return surface
+}
+
+/**
+ * Advisory Code Auditor leads of the policy model: every weak-guard tier lead plus every cross-file cohort lead (a
+ * privilege-lattice amplification keeps its kind; a cohort guard divergence is a guard-level lead).
+ */
+function advisoryPolicyLeadsOf(model: PolicyModel | null): CamAdvisoryLead[] {
+  if (!model) return []
+  const guardLevel = model.guardLevelLeads.map(l => ({
+    id: l.id,
+    kind: 'guard_level' as const,
+    file: l.file,
+    line: l.line,
+    operationHint: l.operationHint,
+  }))
+  const cohort = (model.cohortLeads ?? []).map(l => ({
+    id: l.id,
+    kind: l.kind === 'privilege_lattice_amplification' ? l.kind : ('guard_level' as const),
+    file: l.file,
+    line: l.line,
+    operationHint: l.operationHint,
+  }))
+  return [...guardLevel, ...cohort]
 }
 
 /** C27-E14 counts-only lab provisioning provenance (persona topology + FS custody sentinels); `{}` off-lab. */

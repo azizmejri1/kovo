@@ -201,6 +201,9 @@ describe('swarm wind-down trigger', () => {
   })
 })
 
+/** Gate A read anchor: a blueprint cites a sink file the auditor read this run. */
+const read = (path: string) => ({ tool: 'read_source', callId: `read_${path}`, path })
+
 describe('SwarmCoordinator graceful wind-down', () => {
   it('flushes the Code Auditor on wind-down and hands every emitted blueprint to live verification', async () => {
     let wallClock = 0.1
@@ -211,10 +214,11 @@ describe('SwarmCoordinator graceful wind-down', () => {
       if (req.turn === 1) {
         assert.doesNotMatch(live, /RUN WIND-DOWN/)
         wallClock = 0.86 // the run clock crosses the threshold while the auditor is mid-audit
-        return { actions: [emit('sqli', 'GET', '/api/reports/:id', 'src/reports.ts')] }
+        return { actions: [read('src/reports.ts'), emit('sqli', 'GET', '/api/reports/:id', 'src/reports.ts')] }
       }
       assert.match(live, /RUN WIND-DOWN \(86% of the wall clock used\)/)
-      if (req.turn === 2) return { actions: [emit('ssrf', 'POST', '/api/export', 'src/export.ts')] }
+      if (req.turn === 2)
+        return { actions: [read('src/export.ts'), emit('ssrf', 'POST', '/api/export', 'src/export.ts')] }
       if (req.turn === 3)
         return { actions: [{ tool: 'read_source', callId: 'r3', path: 'src/x.ts' }] }
       throw new Error('a wind-down turn without a new blueprint must end the audit')
@@ -326,6 +330,7 @@ describe('SwarmCoordinator graceful wind-down', () => {
       if (req.turn === 1)
         return {
           actions: [
+            ...['src/reports.ts', 'src/export.ts', 'src/acl.ts'].map(read),
             emit('sqli', 'GET', '/api/reports/:id', 'src/reports.ts'),
             emit('ssrf', 'POST', '/api/export', 'src/export.ts'),
             emit('idor', 'GET', '/api/reports/:id', 'src/acl.ts'),

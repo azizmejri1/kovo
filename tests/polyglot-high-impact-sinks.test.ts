@@ -22,11 +22,6 @@ import {
   sinkClassOfKind,
 } from '../src/server/discovery/audit/sink-high-impact-families.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
-import {
-  buildCodeAuditorSinkIndex,
-  CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
-  renderCodeAuditorSinkIndex,
-} from '../src/server/engine/code-auditor-sinks.ts'
 import { resolveCodeAuditorSinkScanBudgets } from '../src/server/run-safety-budgets.ts'
 
 const roots: string[] = []
@@ -46,7 +41,7 @@ const sitesOf = (root: string) =>
   compileSinkSites({
     repoDir: root,
     budgets: resolveCodeAuditorSinkScanBudgets({ env: {} }),
-    extraSkipDirs: CODE_AUDITOR_SINK_WALK_EXTRA_SKIP_DIRS,
+    extraSkipDirs: new Set(['generated', '__generated__', 'generated-metadata', '__stories__', 'stories']),
   }).sites
 /** `line:class` of every site in `file`. */
 const linesIn = (root: string, file: string): string[] =>
@@ -338,33 +333,6 @@ describe('route-bound high_impact hypotheses (polyglot bodies + TS reach)', () =
       clean.hypotheses.filter(h => h.family === 'high_impact'),
       [],
     )
-  })
-})
-
-describe('Code Auditor sink map = projection of the sink compiler (one authoritative pass)', () => {
-  it('buildCodeAuditorSinkIndex sinks equal compileSinkSites, and route-bound leads lead the render', () => {
-    const root = repo({ ...all(VULNERABLE), ...all(CLEAN) })
-    const index = buildCodeAuditorSinkIndex(root, resolveCodeAuditorSinkScanBudgets({ env: {} }))
-    assert.deepEqual(
-      index.sinks,
-      sitesOf(root).map(s => ({ file: s.sinkFile, line: s.sinkLine, sinkClass: s.sinkClass })),
-    )
-    assert.equal(index.sinks.length, Object.keys(VULNERABLE).length * CLASSES.length)
-    const go = 'cmd/api/handlers.go'
-    const bound = compileSinkHypotheses({ repoDir: root, routeIr: [rec(go, 2, 'net-http')] })
-    const hi = bound.hypotheses.filter(h => h.family === 'high_impact')
-    for (const h of hi)
-      assert.ok(
-        index.sinks.some(
-          s => s.file === h.file && s.line === h.line && s.sinkClass === sinkClassOfKind(h.kind),
-        ),
-        `${h.kind} ${h.file}:${h.line} is in the auditor map`,
-      )
-    const auth = hi.find(h => h.kind === 'auth_state_transition')!
-    const first = renderCodeAuditorSinkIndex(index, [auth])
-      .split('\n')
-      .find(l => l.startsWith('- '))
-    assert.equal(first, `- ${go}:${auth.line} auth_state`)
   })
 })
 

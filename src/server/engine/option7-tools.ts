@@ -103,7 +103,8 @@ import {
 } from './proxy-grid.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import type { ResourceIsolationLedger } from './resource-isolation.ts'
-import { executeGrepSource, executeReadSource } from './source-tools.ts'
+import { executeReadCallChain, type ReadCallChainContext } from './code-auditor-callchain-pack.ts'
+import { executeGrepSourceAsync, executeReadSource } from './source-tools.ts'
 
 export { buildDiscoveredCapabilities }
 export type {
@@ -153,6 +154,8 @@ export interface Option7ToolContext {
   readonly confirmedEndpoints?: ConfirmedEndpointLedger
   /** C22 `SwarmContextBudget.toolResultBytes`: per-result byte budget for `read_source` / `grep_source`. */
   readonly toolResultBytes?: number
+  /** Session route + guard IR (`read_call_chain` guard bodies / sibling table); absent on black-box runs. */
+  readonly routeGuards?: ReadCallChainContext['routeGuards']
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   allowedPrincipalIds(): readonly string[]
   checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
@@ -413,6 +416,7 @@ export async function executeInvestigatorAction(
         )
       case 'read_source':
       case 'grep_source':
+      case 'read_call_chain':
       case 'repo_bash': {
         const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
         if (repoDir.length === 0 || (action.tool === 'repo_bash' && !ctx.deps.repoBash)) {
@@ -425,9 +429,14 @@ export async function executeInvestigatorAction(
         }
         if (action.tool === 'repo_bash') return await executeRepoBashTool(ctx.deps.repoBash!, action)
         const budget = { toolResultBytes: ctx.toolResultBytes }
-        return action.tool === 'read_source'
-          ? executeReadSource(repoDir, action, budget)
-          : executeGrepSource(repoDir, action, budget)
+        if (action.tool === 'read_source') return executeReadSource(repoDir, action, budget)
+        if (action.tool === 'read_call_chain') {
+          const guards = ctx.routeGuards ? { routeGuards: ctx.routeGuards } : {}
+          return executeReadCallChain({ repoDir, ...guards, ...budget }, action)
+        }
+        // Literal scans run off the event loop on the host-compute lane (regex stays on the step-budgeted VM).
+        const signal = ctx.deps.signal ? { signal: ctx.deps.signal } : {}
+        return await executeGrepSourceAsync(repoDir, action, { ...budget, ...signal })
       }
       case 'spawn_worker':
       case 'claim_work':

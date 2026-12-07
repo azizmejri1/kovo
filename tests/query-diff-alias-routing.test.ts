@@ -6,7 +6,6 @@
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { emittedSinkFamiliesForBlueprint } from '../src/server/engine/code-auditor-nudges.ts'
 import { queryDiffOracleOf } from '../src/server/engine/swarm-unit-planning.ts'
 import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
@@ -33,17 +32,6 @@ describe('query-diff alias routing', () => {
     }
     assert.equal(queryDiffOracleOf('sqli_error'), 'sqli_boolean')
     for (const raw of NON_FAMILY) assert.equal(queryDiffOracleOf(raw), null, raw)
-  })
-
-  it('auditor credits every alias to the query_injection sink family', () => {
-    for (const [raw] of ALIASES) {
-      const families = emittedSinkFamiliesForBlueprint({} as never, {
-        vulnClass: raw,
-        endpoint: '/api/items',
-        sinkFile: 'src/items.ts',
-      })
-      assert.deepEqual(families, ['query_injection'], raw)
-    }
   })
 
   it('claim-less script custody routes aliases to the query_differential oracle', () => {

@@ -11,20 +11,13 @@
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import {
   buildAppKnowledgeIndex,
   type AppKnowledgeIndex,
 } from '../src/server/engine/app-knowledge-index.ts'
 import { buildUnitSinkDossier } from '../src/server/engine/app-knowledge-unit-dossier.ts'
-import {
-  emittedSinkFamiliesForBlueprint,
-  FAMILY_COVERAGE_NUDGE_EVENT,
-  hypothesisRouteKeys,
-  unauditedFamilyTargets,
-} from '../src/server/engine/code-auditor-nudges.ts'
-import { renderCodeAuditorSinkIndex } from '../src/server/engine/code-auditor-sinks.ts'
+import { hypothesisRouteKeys } from '../src/server/engine/sink-hypothesis-route-keys.ts'
 import {
   runCodeAuditorLoop,
   type CodeAuditorHost,
@@ -223,176 +216,5 @@ describe('co-located sibling-family sink dossier', () => {
       [coLocated, coLocatedTruncated, coLocatedFamilies],
       [1, 0, ['expression_eval']],
     )
-  })
-})
-
-describe('Code Auditor co-located family coverage', () => {
-  it('the sink map keeps one lead per (file, sink class), still deduping a repeated class', () => {
-    const second = { ...EXPR, id: 'h_expr2', line: 30 }
-    const text = renderCodeAuditorSinkIndex(
-      {
-        sinks: [{ file: 'lib/a.ts', line: 1, sinkClass: 'outbound_fetch' }],
-        guardAsymmetries: [],
-        filesScanned: 2,
-        truncated: false,
-      },
-      [SQL, EXPR, second],
-    )
-    assert.ok(text.includes(`- ${SHARED}:4 sql_interpolation`), text)
-    assert.ok(text.includes(`- ${SHARED}:20 template_eval`), text)
-    assert.ok(!text.includes(`${SHARED}:30`), text)
-  })
-
-  it('a blueprint credits only its own family; an AuthZ proof path never credits non-AuthZ families', () => {
-    const k = knowledgeOf([SQL, EXPR])
-    const fam = (b: Parameters<typeof emittedSinkFamiliesForBlueprint>[1]) =>
-      [...emittedSinkFamiliesForBlueprint(k, b)].sort()
-    const base = { endpoint: VIEW, method: 'GET', sinkFile: SHARED }
-    assert.deepEqual(fam({ ...base, vulnClass: 'sqli', proofPath: 'ctx.prove.booleanDiff' }), [
-      'query_injection',
-    ])
-    assert.deepEqual(fam({ ...base, vulnClass: 'x', oracleId: 'x via ctx.prove.injection' }), [
-      'expression_eval',
-    ])
-    assert.deepEqual(fam({ ...base, vulnClass: 'bfla', proofPath: 'ctx.prove.mutation' }), [])
-    assert.deepEqual(fam({ ...base, vulnClass: 'x' }), ['expression_eval', 'query_injection'])
-  })
-
-  it('untouched families surface up to the per-family guarded seed cap with explicit overflow', () => {
-    const guarded = (i: number) => ({
-      ...EXPR,
-      id: `h_g${i}`,
-      file: `templates/G${i}.xml`,
-      entrypointFile: `templates/G${i}.xml`,
-      operationKey: `http:GET /app/view/SpaceA/G${i}`,
-      requestShapeHint: 'GET query params: fmt=feed, q=<expr>',
-    })
-    const many = Array.from({ length: AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY + 1 }, (_, i) =>
-      guarded(i),
-    )
-    const t = unauditedFamilyTargets(knowledgeOf(many), new Set(), new Set(), 3)
-    assert.equal(t.seeds.length, AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY)
-    assert.deepEqual([t.overflow, t.truncated], [1, true])
-    const free = { ...guarded(9), requestShapeHint: 'GET query params: q=<expr>' }
-    const pair = unauditedFamilyTargets(knowledgeOf([guarded(0), free]), new Set(), new Set(), 3)
-    assert.deepEqual([pair.seeds.length, pair.overflow], [1, 0])
-  })
-
-  type Events = Array<{ kind: string; detail: Readonly<Record<string, unknown>> }>
-  async function runAuditor(knowledge: AppKnowledgeIndex, turns: CodeAuditorTurnDriver) {
-    const blackboard = new SwarmBlackboard()
-    const enqueued: string[] = []
-    const enqueue = blackboard.enqueueBlueprintUnit.bind(blackboard)
-    blackboard.enqueueBlueprintUnit = bp => (enqueued.push(bp.vulnClass), enqueue(bp))
-    const events: Events = []
-    const host: CodeAuditorHost = {
-      blackboard,
-      knowledge,
-      origins: [A],
-      signal: new AbortController().signal,
-      turnBudgetExhausted: () => false,
-      isRunStop: () => false,
-      onEvent: (kind, detail) => void events.push({ kind, detail }),
-    }
-    const requests: CodeAuditorTurnRequest[] = []
-    const results: string[] = []
-    const summary = await runCodeAuditorLoop({
-      workerId: 'auditor-1',
-      driver: async req => (requests.push(req), turns(req)),
-      executeSource: async () => '{"ok":true}',
-      host,
-      onTurn: rec => {
-        for (const e of rec.entries) results.push(String((e as { result?: unknown }).result ?? ''))
-      },
-      onDriverOutcome: () => undefined,
-      contextBudget: defaultSwarmContextBudget(),
-    })
-    return { summary, requests, results, events, enqueued }
-  }
-  const live = (req: CodeAuditorTurnRequest): string => String(req.messages.at(-1)?.content)
-  const emit = (
-    vulnClass: string,
-    endpoint: string,
-    sinkFile: string,
-    proofPath: string,
-    n: number,
-  ) => ({
-    tool: 'emit_blueprint',
-    callId: `b${n}`,
-    vulnClass,
-    method: 'GET',
-    endpoint,
-    sinkFile,
-    sinkLine: 12,
-    proofPath,
-  })
-  const read = (path: string, n: number) => ({ tool: 'read_source', callId: `r${n}`, path })
-  const SECOND_SQL = hyp({
-    id: 'h_sql2',
-    family: 'query_injection',
-    kind: 'dynamic_sql_query',
-    file: 'src/db/second.ts',
-    operationKey: 'http:GET /api/other',
-  })
-
-  it('vulnerable loop: a co-located sqli emit keeps the expression_eval sibling surfaced until ssti is emitted', async () => {
-    const k = knowledgeOf([SQL, EXPR, SECOND_SQL])
-    const { requests, results, events, summary } = await runAuditor(k, async req => {
-      switch (req.turn) {
-        case 1:
-          return {
-            actions: [read(SHARED, 1), emit('sqli', VIEW, SHARED, 'ctx.prove.booleanDiff', 1)],
-          }
-        case 2:
-          return {
-            actions: [emit('sqli', '/api/other', 'src/db/second.ts', 'ctx.prove.booleanDiff', 2)],
-          }
-        case 3:
-          return { actions: [emit('ssti', VIEW, SHARED, 'ctx.prove.injection', 3)] }
-        default:
-          return { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'done' }] }
-      }
-    })
-    const reply = JSON.parse(results.find(r => r.includes('coLocatedHypotheses'))!) as {
-      coLocatedHypotheses: Array<{ family: string; requestShape?: string }>
-    }
-    assert.deepEqual(
-      reply.coLocatedHypotheses.map(h => [h.family, h.requestShape]),
-      [['expression_eval', SHAPE]],
-    )
-    const reminder = live(requests[2]!)
-    assert.ok(reminder.includes('Unaudited live-bound sink families: expression_eval ('), reminder)
-    assert.ok(reminder.includes('src/app/ViewAction.java:42'), reminder)
-    assert.ok(!live(requests[3]!).includes('Unaudited live-bound'), 'the ssti emit clears it')
-    assert.equal(summary.stopReason, 'complete')
-    assert.equal(events.filter(e => e.kind === FAMILY_COVERAGE_NUDGE_EVENT).length, 1)
-  })
-
-  it('clean twin: re-reading the shared file clears the pending sibling with zero forced ssti blueprints', async () => {
-    const k = knowledgeOf([SQL, EXPR, SECOND_SQL])
-    const { requests, summary, enqueued } = await runAuditor(k, async req => {
-      switch (req.turn) {
-        case 1:
-          return {
-            actions: [read(SHARED, 1), emit('sqli', VIEW, SHARED, 'ctx.prove.booleanDiff', 1)],
-          }
-        case 2:
-          return {
-            actions: [emit('sqli', '/api/other', 'src/db/second.ts', 'ctx.prove.booleanDiff', 2)],
-          }
-        case 3:
-          return { actions: [read(SHARED, 3)] }
-        default:
-          return { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'done' }] }
-      }
-    })
-    assert.ok(live(requests[2]!).includes('expression_eval ('))
-    assert.ok(
-      !live(requests[3]!).includes('Unaudited live-bound'),
-      'the re-read clears the reminder',
-    )
-    assert.equal(summary.stopReason, 'complete')
-    assert.equal(summary.turnsUsed, 4, 'complete() is accepted without a refusal')
-    assert.deepEqual(enqueued, ['sqli', 'sqli'])
   })
 })

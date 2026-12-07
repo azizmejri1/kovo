@@ -13,10 +13,7 @@ import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-
 import { HIGH_IMPACT_KIND_META } from '../src/server/discovery/audit/sink-high-impact-families.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { buildUnitSinkDossier } from '../src/server/engine/app-knowledge-unit-dossier.ts'
-import {
-  AUTH_STATE_MACHINE_LANE,
-  emittedSinkFamiliesForBlueprint,
-} from '../src/server/engine/code-auditor-nudges.ts'
+import { AUTH_STATE_MACHINE_LANE } from '../src/server/engine/code-auditor-emit.ts'
 import { hypothesisUnitModuleOf } from '../src/server/engine/swarm-blackboard.ts'
 import { blueprintBrief, hypothesisUnitRecipe } from '../src/server/engine/swarm-unit-planning.ts'
 import {
@@ -136,15 +133,6 @@ describe('auth-takeover recipe in dossiers, hunter briefs and the auditor lane',
     assert.equal(dossier.listed, 2)
     assert.match(dossier.text, /suggested oracle: auth_state_machine/)
     assert.equal(dossier.text.split(`prove recipe: ${AUTH_TAKEOVER_PROVE_RECIPE}`).length - 1, 1)
-    assert.deepEqual(
-      emittedSinkFamiliesForBlueprint(index, {
-        vulnClass: 'auth_state_machine',
-        proofPath: 'ctx.prove.authTakeover',
-        endpoint: '/api/invites/accept',
-        sinkFile: hyp.file,
-      }),
-      ['high_impact'],
-    )
   })
 
   it('Tier-0 and blueprint briefs route to ctx.prove.authTakeover; the auditor lane names it', () => {
