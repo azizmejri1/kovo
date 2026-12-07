@@ -127,6 +127,8 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   oob_token_minted_after_send: I,
   oob_malformed: I,
   oob_malformed_input: I,
+  oob_readback_unattested: I,
+  oob_imds_unattested: I,
   xss_malformed_input: I,
   xss_nonce_mismatch: I,
   xss_nonce_run_mismatch: I,

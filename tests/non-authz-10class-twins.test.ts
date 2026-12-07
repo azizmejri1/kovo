@@ -49,6 +49,9 @@ interface Account {
   bio: string
 }
 const hits = new Map<string, number[]>()
+/** Canary-broker readback emulation: per-token 128-bit hex secret served by `/collect/<token>`. */
+const readbackSecret = (token: string) =>
+  createHash('sha256').update(`readback:${token}`).digest('hex').slice(0, 32)
 // `barrier` = how many in-flight redeems the target holds at entry before any proceeds. It
 // emulates last-byte-synchronized delivery so the parallel batch overlaps deterministically
 // even when CI load skews socket arrival past the 25ms TOCTOU window (serial twin: 1).
@@ -99,7 +102,8 @@ async function route(req: IncomingMessage, res: ServerResponse, origin: string):
   const q = (k: string) => url.searchParams.get(k) ?? ''
   if (fam === 'collect') {
     hits.set(name!, [...(hits.get(name!) ?? []), Date.now()])
-    return json(res, 200, { ok: true })
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    return void res.end(readbackSecret(name!))
   }
   switch (name) {
     case 'render': {
@@ -133,8 +137,10 @@ async function route(req: IncomingMessage, res: ServerResponse, origin: string):
     }
     case 'preview': {
       const target = String((await readBody(req)).url ?? '')
-      if (vuln && URL.canParse(target)) await fetch(target)
-      return json(res, 200, { preview: 'generated' })
+      // Full-read SSRF: the vulnerable twin relays the fetched body; the clean twin never fetches.
+      const fetched =
+        vuln && URL.canParse(target) ? await (await fetch(target)).text() : 'generated'
+      return json(res, 200, { preview: fetched })
     }
     case 'search': {
       res.writeHead(200, { 'content-type': 'text/html' })
@@ -419,6 +425,7 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
     for (const fam of FAMILIES) {
       // minWatchMs mirrors the host collector contract: the inert control must be
       // observed at least as long as the probe callback took to arrive (slow CI).
+      const planes = new Map<string, { req: string; res: string }>()
       const arm = async (role: 'live' | 'inert', id: string, minWatchMs = 0) => {
         const issued = Date.now() - 1
         const token = `kovo-oob1.${issued}.${createHmac('sha256', OOB_KEY)
@@ -426,7 +433,11 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
           .digest('base64url')}`
         const value = role === 'live' ? `${ORIGIN}/collect/${token}` : token
         const startedAtMs = Date.now()
-        await send('POST', `/${fam}/preview`, { json: { url: value } })
+        const sent = await send('POST', `/${fam}/preview`, { json: { url: value } })
+        planes.set(id, {
+          req: `POST /${fam}/preview\n${JSON.stringify({ url: value })}`,
+          res: sent.body,
+        })
         const endedAtMs = Date.now()
         await sleep(Math.max(20, startedAtMs + minWatchMs + 1 - Date.now()))
         const oobHits = (hits.get(token) ?? []).map(receivedAtMs => ({
@@ -456,10 +467,34 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
         ...probe.oobHits.map(h => h.receivedAtMs - probe.startedAtMs),
       )
       const inertControl = await arm('inert', `ex-ssrf-inert-${fam}`, probeLatencyMs)
-      const o = dispatchNonAuthzCustody({
+      // Tier A boundary: a broker `readback_served` receipt per probe callback (attested secret digest).
+      const secret = readbackSecret(probe.token)
+      const [p, c] = [planes.get(probe.exchangeId)!, planes.get(inertControl.exchangeId)!]
+      const served = probe.oobHits.at(0)
+      const boundary = {
+        readback: served
+          ? {
+              responseSecret: secret,
+              receipt: {
+                token: probe.token,
+                tokenRunId: RUN_ID,
+                receiptKind: 'readback_served',
+                protocol: 'http',
+                receivedAtMs: served.receivedAtMs,
+                servedSecretSha256: createHash('sha256').update(secret).digest('hex'),
+              },
+            }
+          : null,
+        probeRequestText: p.req,
+        probeResponseBody: p.res,
+        controlRequestText: c.req,
+        controlResponseBody: c.res,
+      }
+      const req = {
         family: 'oob_custody',
         input: { vulnClass: 'ssrf', runId: RUN_ID, hmacKey: OOB_KEY, probe, inertControl },
-      })
+      } as const
+      const o = dispatchNonAuthzCustody({ ...req, input: { ...req.input, boundary } })
       expectTwin(fam, o, 'ssrf')
     }
   })
