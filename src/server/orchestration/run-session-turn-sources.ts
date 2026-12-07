@@ -16,6 +16,7 @@ import {
   type MatrixSweepResult,
 } from '../engine/index.ts'
 import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
+import { attachAsyncPreSwarm } from '../engine/async-pre-swarm-handoff.ts'
 import { armedRunSeedSurface } from '../engine/seed-surface.ts'
 import type { Run } from '../store.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
@@ -25,7 +26,11 @@ import {
   type SurfaceScaledConcurrencyInput,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
-import { runSessionPreSwarmStage, sessionEventSink } from './run-session-pre-swarm.ts'
+import {
+  runSessionPreSwarmStage,
+  sessionEventSink,
+  startAsyncPreSwarmStream,
+} from './run-session-pre-swarm.ts'
 import type { RunSession, TurnSource } from './run-session.ts'
 import {
   scaleRunWorkerConcurrency,
@@ -99,13 +104,11 @@ export function createLlmTurnSource(
     },
     async drive(session) {
       recordSessionProtocolSurface(session)
-      // The shared `$0` Autorize + matrix-sweep stage completes BEFORE the swarm launches (a `--seed-surface-only`
-      // ablation scopes the run to its seeded lead, so it skips the floor). Its exchanges close coverage with the swarm's.
+      // C27 W1: the shared `$0` Autorize + matrix-sweep stage streams CONCURRENTLY with the T=0 swarm launch (units ride
+      // the run's swarm unit stream; confirmed outcomes + the settled handoff ride the channel the engine settles before
+      // the session closes). A `--seed-surface-only` ablation scopes the run to its seeded lead, so it skips the floor.
+      // Its exchanges close coverage with the swarm's.
       const executed: RecordedRequestExchange[] = []
-      const preSwarm =
-        armedRunSeedSurface(session.run.id)?.only === true
-          ? null
-          : await runSessionPreSwarmStage(session, executed, { reserveForInvestigator: true })
       const asset = resolveV9AssetConcurrency(
         session.run,
         {
@@ -130,18 +133,26 @@ export function createLlmTurnSource(
           clampedBy: asset.surface.clampedBy,
         },
       )
-      const seam = buildV9LiveSeam(session, {
-        ...(preSwarm ? { preSwarm: preSwarm.handoff } : {}),
-        executed,
-      })
+      const seam = buildV9LiveSeam(session, { executed })
+      const factLog = seam.swarmRuntime?.factLog
+      const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
+      if (withFloor && !factLog)
+        throw new Error(
+          'Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.',
+        )
+      const preSwarm = withFloor && factLog ? startAsyncPreSwarmStream(session, executed) : null
+      if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm)
       const started = maybeRunV9Option7Engine(
         { ...seam, assetConcurrency: asset.concurrency },
         session.run,
       )
-      if (started === null)
+      if (started === null) {
+        // Never orphan the concurrent stage's requests past the failing drive: let it settle first.
+        await preSwarm?.settled()
         throw new Error(
           'Option 7 v9 engine did not start for a live run (no v9 turn driver/transport/verifier).',
         )
+      }
       await started
     },
   }
