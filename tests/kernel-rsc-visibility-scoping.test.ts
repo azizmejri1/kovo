@@ -124,6 +124,13 @@ function rscPage(project: Record<string, unknown>, sibling?: Record<string, unkn
   return { rscProps: [CHROME_NAV, layout, ...(sibling ? [sibling] : [])] }
 }
 const PRIVATE_PROJECT = { id: 'prj_c29a01', name: CANARY, isPrivate: true }
+const ancestorRun = (grant: Record<string, unknown>) =>
+  run({
+    setupPath: '/projects',
+    probePath: '/projects/prj_c29a01',
+    setupBody: { org: { ...grant, team: { id: 'tm_c29', project: PRIVATE_PROJECT } } },
+    setupReq: { name: CANARY },
+  })
 const rscRun = (
   project: Record<string, unknown>,
   sibling?: Record<string, unknown>,
@@ -180,6 +187,8 @@ describe('C29 canary-guided RSC victim scope (@kernel)', () => {
     )
     // A canary bound to a different victim id than the located object: fall back (fail closed).
     assert.equal(isShareOrGrantFact(fact, false, true, 'prj_other', null, CANARY), true)
+    // R3-05 review: no bound victim id keeps the legacy full-response scan (never an unbound canary scope).
+    assert.equal(isShareOrGrantFact(fact, false, true, null, null, CANARY), true)
   })
 
   const rejects: Record<string, () => ReturnType<typeof evaluateTenancyCanary>> = {
@@ -217,6 +226,27 @@ describe('C29 canary-guided RSC victim scope (@kernel)', () => {
     'sibling component isPublic: true': () => rscRun(PRIVATE_PROJECT, { isPublic: true }),
     'ambiguous canary (rendered in a second component)': () =>
       rscRun(PRIVATE_PROJECT, { crumb: CANARY }),
+    // R3-05 independent review: higher ancestors keep share/grant keys (only member rosters and
+    // non-share caller-relation values are chrome); a nested same-id record never narrows the scope.
+    'ancestor access map open to anyone': () => ancestorRun({ access: { anyone: 'read' } }),
+    'ancestor grants list naming the reader tenant': () =>
+      ancestorRun({ grants: [{ tenant: 'env-b', level: 'read' }] }),
+    'ancestor collaborators list': () => ancestorRun({ collaborators: [{ id: 'usr_b' }] }),
+    'ancestor permissions map keyed by the reader tenant': () =>
+      ancestorRun({ permissions: { 'env-b': 'viewer' } }),
+    'outer same-id record carries collaborators above a nested same-id copy': () =>
+      run({
+        setupPath: '/projects',
+        probePath: '/projects/prj_c29a01',
+        setupBody: {
+          project: {
+            id: 'prj_c29a01',
+            collaborators: [{ id: 'usr_b' }],
+            view: { panel: { body: PRIVATE_PROJECT } },
+          },
+        },
+        setupReq: { name: CANARY },
+      }),
   }
   for (const [name, fn] of Object.entries(rejects)) {
     it(`rejects: ${name}`, () => {
@@ -255,6 +285,12 @@ describe('C29 own-tenant capability-array exemption (@kernel)', () => {
     'email elsewhere in the request': () => keyRun(OWN, { email: 'b@env-b.test' }),
     'public capability value': () => keyRun([{ environmentId: 'env-a', permission: 'public' }]),
     'wildcard capability value': () => keyRun([{ environmentId: 'env-a', permission: '*' }]),
+    // R3-05 review: capability values pass the same outsider/public/visibility screen as keys.
+    'link capability value': () => keyRun([{ environmentId: 'env-a', access: 'link' }]),
+    'shared capability value': () => keyRun([{ environmentId: 'env-a', access: 'shared' }]),
+    'guest role value': () => keyRun([{ environmentId: 'env-a', role: 'guest' }]),
+    'external capability value': () =>
+      keyRun([{ environmentId: 'env-a', permissions: ['read', 'external'] }]),
     'everyone capability value': () =>
       keyRun([{ environmentId: 'env-a', permissions: ['read', 'everyone'] }]),
     'isPublic: true elsewhere in the request': () => keyRun(OWN, { isPublic: true }),
@@ -376,9 +412,9 @@ describe('C29 rejecting FP bypass pins (tests/parity/corpus/c29-*.json) (@kernel
     .sort()
     .map(f => JSON.parse(readFileSync(join(CORPUS_DIR, f), 'utf8')) as CorpusCase)
 
-  it('ships >= 3 rejecting FP pins covering both kernel files', () => {
+  it('ships >= 4 rejecting FP pins covering both kernel files', () => {
     const fps = cases.filter(c => c.side === 'fp' && c.expected.confirmed === false)
-    assert.ok(fps.length >= 3, `expected >= 3 c29 FP pins, found ${fps.length}`)
+    assert.ok(fps.length >= 4, `expected >= 4 c29 FP pins, found ${fps.length}`)
     for (const c of fps) {
       assert.ok(c.covers.files.includes('src/server/kernel/oracles/tenancy-visibility.ts'), c.id)
       assert.ok(c.covers.files.includes('src/server/kernel/oracles/tenancy-canary.ts'), c.id)

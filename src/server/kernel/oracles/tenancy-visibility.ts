@@ -328,7 +328,7 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
   }
   return false
 }
-/** BH4-01/C29: a `victimId`/`canary` scope bounds the response scan, else full; `scopes` = attested victim ids. */
+/** BH4-01/C29: `victimId`/`canary` bound the response scan; `scopes` = attested victim ids. */
 export function isShareOrGrantFact(
   f0: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null, dflt: ReadonlySet<string> | null = null,
   canary: string | null = null, scopes: readonly string[] = [],
@@ -346,17 +346,17 @@ export function isShareOrGrantFact(
   if (hit(fact.requestJson) || (fullResponse && hit(fact.responseJson)) || (cs !== null && pubFlag(fact.responseJson, res))) return true
   return scope !== null && responseScopeHasShare(scope, res)
 }
-/** C29 own-tenant capability arrays: `*id` keys = attested ids, other keys caller-relation enums. */
+/** C29 own-tenant capability arrays: `*id` = attested ids, else caller-relation enums. */
 const OUTSIDER_RE = /guest|extern|shar|invit|grant|collab|link/, ID_TAIL_RE = /ids?$/
 const plainKey = (k: string): boolean => !OUTSIDER_RE.test(nk(k)) && !publicishScalar(k) && visibilityKeyPolarity(k, undefined) === null
 const ownId = (v: unknown, own: ReadonlySet<string>): boolean => isScalar(v) && own.has(normStr(String(v)))
-/** Rest of the request: plain non-sharey keys, attested `*id` values, no email. */
+/** Rest: plain non-sharey keys, attested `*id`s, no email. */
 const restClean = (n: unknown, own: ReadonlySet<string>, d = 0): boolean => d < 9 && (isScalar(n) ? !String(n).includes('@')
   : Object.entries(n as object).every(([k, v]) => (Array.isArray(n) || (plainKey(k) && !SHAREY_KEY_RE.test(nk(k))
     && (!ID_TAIL_RE.test(nk(k)) || ownId(v, own)))) && restClean(v, own, d + 1)))
 const ownCap = (e: unknown, own: ReadonlySet<string>): boolean => isObj(e) && Object.keys(e).some(k => ID_TAIL_RE.test(nk(k)))
   && Object.entries(e).every(([k, v]) => ID_TAIL_RE.test(nk(k)) ? ownId(v, own) : CALLER_RELATION_KEYS.has(nk(k)) && nk(k) !== 'acl'
-    && [v].flat().every(x => typeof x === 'string' && ENUM_RE.test(x) && !publicishScalar(x)))
+    && [v].flat().every(x => typeof x === 'string' && ENUM_RE.test(x) && plainKey(x)))
 function ownScopeCaps(f: FactExchange, scopes: readonly string[]): FactExchange {
   const own = new Set(scopes.map(normStr).filter(t => isNamedTenant(t) && !t.includes('*'))), body = f.requestBody?.trim()
   if (!own.size || !isObj(f.requestJson) || (body && canonicalBodyText(f.requestJson) !== canonicalBodyText(body))) return f
@@ -373,7 +373,7 @@ const gqlSurvivingData = (j: unknown): boolean => (Array.isArray(j) ? j : [j]).s
   const d = r && typeof r === 'object' ? (r as { data?: unknown }).data : null
   return Boolean(d && typeof d === 'object' && Object.values(d as Record<string, unknown>).some(v => v !== null && v !== undefined))
 })
-/** BH4-02: succeeded state-changing grant (safe reads: share/verb route, share query, override). */
+/** BH4-02: succeeded state-changing grant. */
 export function isEffectiveGrant(fact: FactExchange, explicitFlag?: boolean): boolean {
   const gqlData = fact.transport === 'graphql' && isHttp2xx(fact.status) && gqlSurvivingData(fact.responseJson)
   const refused = !(isHttp2xx(fact.status) || fact.semanticOutcome === 'ok') || fact.hasTypedDenialError || isDeniedOrNotFoundFact(fact)
@@ -411,14 +411,16 @@ function victimResponseScope(node: unknown, id: string, d = 0, out: unknown[] = 
   out.push(ownFields(rec, true))
   return out
 }
-/** Scalars + share/visibility keys; `wide` adds sharey keys + metadata. */
+/** Scalars + share keys (narrow: no member roster / non-share caller relation); `wide` adds metadata. */
 const ownFields = (rec: object, wide: boolean): unknown => Object.fromEntries(Object.entries(rec).filter(([k, x]) => isScalar(x)
-  || (Array.isArray(x) && x.every(isScalar)) || VIS_SCOPE_RE.test(k.toLowerCase())
-  || (wide && ((isObj(x) && entityFree(x)) || SHAREY_KEY_RE.test(k.toLowerCase())))))
-/** C29: ONE canary victim object (+ container wide, ancestors narrow); `null` if absent/ambiguous/array-held/deep. */
+  || (Array.isArray(x) && x.every(isScalar)) || VIS_SCOPE_RE.test(k.toLowerCase()) || (wide && isObj(x) && entityFree(x))
+  || (SHAREY_KEY_RE.test(nk(k)) && (wide || narrowKeep(nk(k), x)))))
+const narrowKeep = (n: string, x: unknown): boolean =>
+  !n.includes('member') && (!CALLER_RELATION_KEYS.has(n) || callerRelationIsShare(n, x))
+/** C29: ONE canary victim object (+ container wide, ancestors narrow), else `null`. */
 function canaryScope(root: unknown, canary: string, victimId: string | null): unknown[] | null {
   const hits = new Map<string, unknown[]>()
-  let bad = !root || typeof root !== 'object'
+  let bad = !victimId || !root || typeof root !== 'object'
   const walk = (n: object, path: readonly Record<string, unknown>[], d: number): void => {
     if (d > 8) { bad ||= safeSerialize(n).includes(canary); return }
     const p = isObj(n) ? [...path, n] : path
@@ -426,7 +428,8 @@ function canaryScope(root: unknown, canary: string, victimId: string | null): un
       if (v && typeof v === 'object') walk(v, p, d + 1)
       else if (v != null && String(v).includes(canary)) {
         if (!isObj(n)) { bad = true; continue }
-        const j = p.findLastIndex(ownsAnyId), i = j < 0 ? p.length - 1 : j
+        const i = p.findIndex(r => ownsId(r, victimId!)) // outermost victim-id owner
+        if (i < 0) { bad = true; continue }
         const s = [p[i]!, ...p.slice(0, i).reverse().map((r, k) => ownFields(r, k === 0))]
         hits.set(safeSerialize(s), s)
       }
@@ -434,7 +437,7 @@ function canaryScope(root: unknown, canary: string, victimId: string | null): un
   }
   if (!bad) walk(root as object, [], 0)
   const [s] = hits.values()
-  return bad || hits.size !== 1 || (victimId !== null && !ownsId(s![0] as Record<string, unknown>, victimId)) ? null : s!
+  return bad || hits.size !== 1 ? null : s!
 }
 /** C29: an affirmative public/shared flag anywhere. */
 const pubFlag = (n: unknown, res: Nouns, d = 0): boolean => d < 9 && !isScalar(n) && Object.entries(n as object).some(([k, v]) =>
@@ -535,7 +538,7 @@ export function serverDefaultedEnums(
     && f!.exchangeId !== probe.exchangeId && f!.seq > anchor.seq && sameConcreteTarget(f!, probe))
   const anon = on.filter(f => !isNamedTenant(normStr(f.tenant))), out = on.filter(f => !anon.includes(f) && normStr(f.tenant) !== vt)
   const cred = (f: FactExchange): string => stableJson(Object.entries(f.requestHeaders).filter(([h, v]) => AUTH_HDR_KEYS.has(h) && v.trim()).sort())
-  // R3-05: credential-free anon refusal; authenticated outsider (probe persona: exact credential).
+  // R3-05: credential-free anon refusal; authenticated outsider.
   if (!anon.some(f => isAuthDenied(f) && cred(f) === '[]')) return null
   if (anon.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)) return null
   const authd = (f: FactExchange): boolean => cred(f) !== '[]' && (f.status === 403 || isNotFoundOutcome(f))

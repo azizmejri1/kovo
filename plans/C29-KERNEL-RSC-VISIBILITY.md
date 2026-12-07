@@ -19,3 +19,12 @@ canary subtree `isPublic: true` / `shared: true` under layout chrome), `c29-fp-o
 (own environment + `memberId` grantee). `tests/kernel-rsc-visibility-scoping.test.ts` adds the clean twins (RSC chrome,
 own-environment array) and the fail-closed variants (wildcard / missing / non-scalar scope ids, extra or grantee keys,
 public capability values, public request keys, sibling public badge, ambiguous canary, same-tenant peer, non-canonical body).
+
+## R3-05 independent review (claude-opus-5-5)
+
+| ID | Gap found in review | Fix |
+|----|---------------------|-----|
+| C29-W0F-R305-REVIEW | (1) The narrowed canary scope dropped every non-visibility share key on ancestors above the direct container, so an ancestor `acl` / `access` / `grants` / `collaborators` / `permissions` map naming the reader's tenant (or `anyone`) confirmed: inherited access read as a cross-tenant leak. (2) The scope anchored on the deepest id owner, so a nested same-id copy narrowed away the outer victim record's own audience (BH4-01 rule). (3) With no bound `victimId`, an unbound canary scope replaced the legacy full-response scan. (4) Capability-entry values were only screened for public tokens, so `link` / `shared` / `guest` / `external` access levels were exempted. | Narrow ancestors keep share/grant keys, dropping only member rosters and caller-relation values that `callerRelationIsShare` clears. The scope anchors on the outermost path record owning `victimId` and requires a bound `victimId`. Capability values pass the same `plainKey` screen as keys. Pin: `c29-fp-rsc-ancestor-acl-grant`, plus 10 variants in `tests/kernel-rsc-visibility-scoping.test.ts`. Byte-neutral: comment condensation funds the change. |
+
+Residual (by design, accepted): a member roster on an ancestor two or more levels above the victim object is treated as page
+chrome. A reader listed in that roster still confirms unless another share signal fires.
