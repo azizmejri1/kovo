@@ -37,6 +37,7 @@ import {
   dispatchStoredComputeExprCustody,
   renderedExpressionCarrier,
 } from '../inline/non-authz-dispatch.ts'
+import { fileBoundarySentinelGate } from './file-boundary-sentinel-gate.ts'
 import { resolveProveCaptures } from './prove-capture-fork.ts'
 import {
   armArgs,
@@ -298,15 +299,10 @@ async function handleProveFileBoundary(
     throw new Error(
       'prove.fileBoundary mode must be out_of_root_read, out_of_root_write or archive_slip.',
     )
-  const view = host.fsSentinel?.()
-  if (!view || !host.reserveSeq) {
-    host.bump('rpc.prove_file_boundary.sentinel_unavailable')
-    return refused(
-      host,
-      'file_boundary',
-      'file_boundary_sentinel_unavailable',
-      'No host-planted out-of-root FS sentinel exists for this run (local lab targets only); no request was sent.',
-    )
+  const view = fileBoundarySentinelGate(host.fsSentinel?.(), mode, Boolean(host.reserveSeq))
+  if ('code' in view) {
+    host.bump(`rpc.prove_file_boundary.${view.counter}`)
+    return refused(host, 'file_boundary', view.code, view.reason)
   }
   if (mode === 'out_of_root_read')
     return settleRounds(host, () => fileReadRound(host, view, args, nonce), READ_ROUNDS)

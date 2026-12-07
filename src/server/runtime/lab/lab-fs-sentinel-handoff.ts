@@ -4,15 +4,17 @@
  * run id are adopted into it (`LabRunner.adoptFsSentinel`):
  *   - CLI: boots the lab under its own boot id, then adopts the mount for the run (`acquireScanFsSentinel`);
  *   - OSS factory: scans in a CHILD process via a 0600 descriptor (`KOVO_LAB_FS_SENTINEL_FILE`:
- *     `{ origin, hostDir, readPath, writeDir }`, NEVER the secret) adopted only when the primary origin matches.
+ *     `{ origin, hostDir, readPath, writeDir }`, NEVER the secret) adopted only when the primary origin matches;
+ *   - warm-farm / pre-started lab: a `readOnly: true` descriptor whose secret was planted into the running container
+ *     (`<hostDir>/read` only, no host-visible write dir) enables `out_of_root_read` proofs; write modes fail closed.
  */
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import type { LabFsSentinelHostView, LabFsSentinelMount } from './lab-runner-types.ts'
 import {
-  buildLabFsSentinelMountArgs,
   mintLabFsSentinel,
   removeLabFsSentinel,
+  validateLabFsSentinelSpec,
 } from './oss-onboarder.ts'
 
 export const LAB_FS_SENTINEL_FILE_ENV = 'KOVO_LAB_FS_SENTINEL_FILE'
@@ -23,6 +25,8 @@ export interface LabFsSentinelDescriptor {
   readonly hostDir: string
   readonly readPath: string
   readonly writeDir: string
+  /** Read sentinel only (no `<hostDir>/write/`); `writeDir` may then be empty. */
+  readonly readOnly?: boolean
 }
 
 function normalizeOrigin(raw: string): string | undefined {
@@ -39,7 +43,13 @@ export function writeLabFsSentinelDescriptor(
   const normalized = normalizeOrigin(origin)
   if (!normalized) throw new Error('FS sentinel descriptor needs an http(s) lab origin.')
   const { hostDir, readPath, writeDir } = mount // never `readSecret`
-  const descriptor: LabFsSentinelDescriptor = { origin: normalized, hostDir, readPath, writeDir }
+  const descriptor: LabFsSentinelDescriptor = {
+    origin: normalized,
+    hostDir,
+    readPath,
+    writeDir,
+    ...(mount.readOnly === true ? { readOnly: true } : {}),
+  }
   writeFileSync(path, `${JSON.stringify(descriptor)}\n`, { mode: 0o600, flag: 'wx' })
 }
 
@@ -52,7 +62,10 @@ export function readLabFsSentinelDescriptor(path: string): LabFsSentinelDescript
     throw new Error('FS sentinel descriptor must be owned by the scanning user.')
   }
   const rec: Partial<Record<string, unknown>> = JSON.parse(readFileSync(path, 'utf8')) ?? {}
-  const { origin, hostDir, readPath, writeDir } = rec
+  const { origin, hostDir, readPath, readOnly } = rec
+  if (readOnly !== undefined && typeof readOnly !== 'boolean')
+    throw new Error('FS sentinel descriptor readOnly must be a boolean.')
+  const writeDir = readOnly === true ? (rec.writeDir ?? '') : rec.writeDir
   if (typeof origin !== 'string' || typeof readPath !== 'string' || typeof writeDir !== 'string') {
     throw new Error('FS sentinel descriptor needs string origin, readPath and writeDir.')
   }
@@ -60,7 +73,7 @@ export function readLabFsSentinelDescriptor(path: string): LabFsSentinelDescript
     typeof hostDir === 'string' && isAbsolute(hostDir) && hostDir.includes('kovo-lab-sentinel-')
   if (!minted)
     throw new Error('FS sentinel descriptor hostDir is not a minted lab sentinel directory.')
-  return { origin, hostDir, readPath, writeDir }
+  return { origin, hostDir, readPath, writeDir, ...(readOnly === true ? { readOnly } : {}) }
 }
 
 /**
@@ -79,10 +92,11 @@ export function loadLabFsSentinelFromEnv(
   const primary = origins[0] ? normalizeOrigin(origins[0]) : undefined
   if (!primary || primary !== normalizeOrigin(descriptor.origin))
     return { refused: 'origin_mismatch' }
-  const { hostDir, readPath, writeDir } = descriptor
+  const { hostDir, readPath, writeDir, readOnly } = descriptor
   const readSecret = readFileSync(join(hostDir, 'read'), 'utf8').trim()
   const mount: LabFsSentinelMount = { readPath, readSecret, writeDir, hostDir }
-  buildLabFsSentinelMountArgs(mount) // validates out-of-root paths, 256-bit secret, read file + write dir
+  if (readOnly === true) mount.readOnly = true
+  validateLabFsSentinelSpec(mount) // out-of-root paths, 256-bit secret, read file (+ write dir unless read-only)
   return { mount }
 }
 

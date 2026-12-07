@@ -24,6 +24,8 @@ export interface LabFsSentinelMount {
   readSecret: string
   writeDir: string
   hostDir: string
+  /** Read sentinel only (planted into a pre-started container; no `<hostDir>/write/`, never bind-mounted). */
+  readOnly?: boolean
 }
 
 /** Planned persona of the generic multi-tenant persona plan handed to the target seed hook. */
@@ -38,6 +40,8 @@ export interface LabFsSentinelHostView {
   readonly readSecret: string
   readonly readPath: string
   readonly writeDir: string
+  /** Read sentinel only: write-mode proofs (`out_of_root_write` / `archive_slip`) fail closed before any request. */
+  readonly readOnly?: boolean
   /** Served / upload root of the primary container (sentinels always live outside it). */
   readonly webRoot: string
   snapshotWriteDir(): readonly LabFsSentinelDirEntry[]

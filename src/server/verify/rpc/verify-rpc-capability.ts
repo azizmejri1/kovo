@@ -93,6 +93,7 @@ function sentinelView(
     readSecret: view.readSecret,
     readPath: view.readPath,
     writeDir: view.writeDir,
+    ...(view.readOnly === true ? { readOnly: true } : {}),
     webRoot: view.webRoot,
     snapshotWriteDir: () => view.snapshotWriteDir(),
     origin,

@@ -142,22 +142,36 @@ function assertOutOfRootPath(path: string, label: string): void {
   }
 }
 
-/** Validated bind-mount argv for the sentinels (read file readonly, write dir writable). */
-export function buildLabFsSentinelMountArgs(spec: LabFsSentinelMount): string[] {
+/**
+ * Validate a sentinel spec: out-of-root `readPath`, 256-bit `readSecret`, `<hostDir>/read` file and, unless the spec is
+ * read-only (sentinel planted into a pre-started container, no host-visible write dir), out-of-root `writeDir` plus
+ * `<hostDir>/write/`. Returns the host paths backing the sentinels.
+ */
+export function validateLabFsSentinelSpec(spec: LabFsSentinelMount): {
+  readHost: string
+  writeHost: string
+} {
   assertOutOfRootPath(spec.readPath, 'readPath')
-  assertOutOfRootPath(spec.writeDir, 'writeDir')
   if (!HEX_256.test(spec.readSecret))
     throw new Error('FS sentinel readSecret must be 256-bit lowercase hex.')
   const readHost = join(spec.hostDir, 'read')
   const writeHost = join(spec.hostDir, 'write')
-  if (
-    !existsSync(readHost) ||
-    !statSync(readHost).isFile() ||
-    !existsSync(writeHost) ||
-    !statSync(writeHost).isDirectory()
-  ) {
+  if (!existsSync(readHost) || !statSync(readHost).isFile())
+    throw new Error('FS sentinel host directory is incomplete (expected read file).')
+  if (spec.readOnly === true) return { readHost, writeHost }
+  assertOutOfRootPath(spec.writeDir, 'writeDir')
+  if (!existsSync(writeHost) || !statSync(writeHost).isDirectory())
     throw new Error('FS sentinel host directory is incomplete (expected read file + write dir).')
-  }
+  return { readHost, writeHost }
+}
+
+/** Validated bind-mount argv for the sentinels (read file readonly, write dir writable); read-only specs refused. */
+export function buildLabFsSentinelMountArgs(spec: LabFsSentinelMount): string[] {
+  if (spec.readOnly === true)
+    throw new Error(
+      'Read-only FS sentinels are planted into a running container, never bind-mounted.',
+    )
+  const { readHost, writeHost } = validateLabFsSentinelSpec(spec)
   for (const value of [readHost, writeHost]) {
     if (value.includes(',')) throw new Error('FS sentinel host path must not contain commas.')
   }
@@ -194,6 +208,7 @@ export function labFsSentinelHostView(spec: LabFsSentinelMount): LabFsSentinelHo
     readSecret: spec.readSecret,
     readPath: spec.readPath,
     writeDir: spec.writeDir,
+    ...(spec.readOnly === true ? { readOnly: true } : {}),
     webRoot: LAB_APP_ROOT,
     snapshotWriteDir: () =>
       existsSync(writeHost)
