@@ -20,6 +20,7 @@ import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
+import { NON_TENANT_HEADERS } from '../compiler/trace-witness-modes.ts'
 import { isOkMutationCarrier } from './host-mint-carrier.ts'
 import { isKernelEligibleVictimMint, selectKernelEligibleMint } from './canary-mint-selector.ts'
 import { isConcreteIdValue, premiseMatchesProbe } from './role-premise-coverage.ts'
@@ -128,6 +129,45 @@ function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): 
   }
   return map
 }
+type OwnScopeOf = (persona: string | null | undefined) => ReadonlySet<string> | undefined
+type ScopeExchange = { readonly persona: string | null; readonly requestHeaders?: Readonly<Record<string, string>> | null }
+/**
+ * Attested caller-own scope per reading persona, in parity with the witness baseline pool's `ownScopeValues`: the persona's
+ * vault tenant ref plus each tenant's own value of a tenant-discriminating request header (>= 2 tenants with distinct
+ * values; `NON_TENANT_HEADERS` never; same rule as `discoverTenantHeaders`). The verifier has no persona ledger, so no
+ * ledger-owned container ids. Feeds `isCleanEmptyQueryGet(ex, ownScope)` so planner pool and verifier harvest agree.
+ */
+function buildOwnScopes(personas: ReadonlyMap<string, ResolvedPersona>, dir: ReadonlyMap<string, HostPersonaIdentity>,
+  exchanges: readonly ScopeExchange[]): OwnScopeOf {
+  const perHdr = new Map<string, Map<string, Set<string>>>(), byTenant = new Map<string, Set<string>>()
+  for (const ex of exchanges) {
+    const t = dir.get(norm(ex.persona))?.tenant
+    if (!t) continue
+    for (const [k, raw] of Object.entries(ex.requestHeaders ?? {})) {
+      const lc = norm(k), v = raw.trim()
+      if (!v || NON_TENANT_HEADERS.has(lc)) continue
+      const tm = perHdr.get(lc) ?? perHdr.set(lc, new Map()).get(lc)!
+      ;(tm.get(t) ?? tm.set(t, new Set()).get(t)!).add(v)
+    }
+  }
+  for (const tm of perHdr.values()) {
+    const uniq = [...tm.values()].filter(vs => vs.size === 1).map(vs => [...vs][0]!)
+    if (tm.size < 2 || new Set(uniq).size < 2) continue
+    for (const [t, vs] of tm) {
+      const own = vs.size === 1 ? [...vs] : [...vs].filter(v => !uniq.includes(v))
+      if (own.length === 1) (byTenant.get(t) ?? byTenant.set(t, new Set()).get(t)!).add(own[0]!)
+    }
+  }
+  const refs = new Map<string, string>()
+  for (const [k, p] of personas) refs.set(norm(k), p.tenantRef?.trim() ?? '').set(norm(p.handle), p.tenantRef?.trim() ?? '')
+  return persona => {
+    const t = dir.get(norm(persona))?.tenant, ref = refs.get(norm(persona))
+    if (!t) return undefined
+    return new Set([...(ref ? [ref] : []), ...(byTenant.get(t) ?? [])])
+  }
+}
+const scopeExchangesOf = (all: readonly TenancyCanaryExchange[]): ScopeExchange[] =>
+  all.map(ex => ({ persona: ex.actorPersona, ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}) }))
 function toKernelExchange(
   ex: RecordedRequestExchange, seq: number, dir: ReadonlyMap<string, HostPersonaIdentity>, onRsc?: (counter: string) => void,
 ): TenancyCanaryExchange & IntraTenantRbacExchange {
@@ -197,10 +237,16 @@ export function selectSecondaryTenancyOracle(
   if (!probeIdent || !probeIdent.tenant) return null
   const probeIsRead = decodeProtocolRequest({ origin: probeRaw.origin, method: probeRaw.method, path: probeRaw.pathAndQuery, ...(probeRaw.requestHeaders ? { headers: probeRaw.requestHeaders } : {}), ...(probeRaw.requestJson !== undefined ? { body: probeRaw.requestJson } : probeRaw.requestBody !== undefined ? { body: probeRaw.requestBody } : {}) }).isReadOperation
   const otherTenantBaselineIds = new Set<string>(), otherTenantReads: unknown[] = []
+  const scopeExchanges = recordedExchanges.map(ex => ({ persona: ex.persona ?? null, requestHeaders: ex.requestHeaders ?? null }))
+  const ownScopeOf = buildOwnScopes(personas, dir, scopeExchanges)
   for (const ex of recordedExchanges) {
     const id = dir.get(norm(ex.persona))
     if (id?.tenant && id.tenant !== probeIdent.tenant && ex.status >= 200 && ex.status < 300
-      && isCleanEmptyQueryGet({ method: ex.method, path: ex.pathAndQuery, ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { requestBody: ex.requestBody } : {}) })) {
+      && isCleanEmptyQueryGet({
+        method: ex.method, path: ex.pathAndQuery,
+        ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}),
+        ...(ex.requestBody !== undefined ? { requestBody: ex.requestBody } : {})
+      }, ownScopeOf(ex.persona))) {
       otherTenantReads.push(ex.responseJson); for (const bid of extractBaselineObjectIds(ex.responseJson)) otherTenantBaselineIds.add(bid)
     }
   }
@@ -246,7 +292,7 @@ function findVictimSeedExchange(
 
 function buildHostMintLedger(
   allExchanges: readonly TenancyCanaryExchange[], dir: ReadonlyMap<string, HostPersonaIdentity>, probe: TenancyCanaryExchange,
-  explicit: readonly HostCanaryMintRecord[], ownerExchangeId?: string,
+  explicit: readonly HostCanaryMintRecord[], ownerExchangeId: string | undefined, ownScopeOf: OwnScopeOf,
 ): HostCanaryMintRecord[] {
   const out: HostCanaryMintRecord[] = [], idxByKey = new Map<string, number>(), probeSeq = probe.seq ?? Number.MAX_SAFE_INTEGER
   const bindExplicit = (m: HostCanaryMintRecord): HostCanaryMintRecord => {
@@ -265,7 +311,7 @@ function buildHostMintLedger(
     if ((rec.purpose === 'victim_seed' || rec.purpose === 'victim_baseline_id') && !rec.mintedInExchangeId && isNamedTenant(rec.ownerTenant)) {
       const seedEx = rec.purpose === 'victim_baseline_id'
         ? allExchanges.find(ex => (rec.ownerPersona ? norm(ex.actorPersona) === norm(rec.ownerPersona) : norm(ex.actorTenant) === norm(rec.ownerTenant))
-            && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex)
+            && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona))
             && baselineIdsOf(ex).includes(rec.canary))
         : findVictimSeedExchange(allExchanges, rec.ownerPersona, rec.ownerTenant, rec.canary, probeSeq, ownerExchangeId)
       const owner = seedEx?.actorPersona ? { ownerPersona: seedEx.actorPersona } : {}
@@ -284,7 +330,7 @@ function buildHostMintLedger(
   const probeTenantNorm = norm(probe.actorTenant)
   for (const ex of allExchanges) {
     if ((ex.seq ?? 0) >= probeSeq || ex.actorPersona === null || !isNamedTenant(ex.actorTenant) || norm(ex.actorTenant) === probeTenantNorm) continue
-    if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex)) continue
+    if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona))) continue
     for (const id of baselineIdsOf(ex)) {
       const key = `victim_baseline_id|${id}|${norm(ex.actorTenant)}`
       if (idxByKey.has(key)) continue
@@ -317,7 +363,9 @@ function evaluateLiveTenancyCanary(
 ): LiveTenancyVerificationOutcome {
   const probeDec = decodeEx(probe)
   const scoped = input.scopedMintLedger ? new Set(input.scopedMintLedger.map(m => m.canary)) : null
-  const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, input.scopedMintLedger ?? input.hostMintLedger ?? [], input.ownerExchangeId)
+  const ownScopeOf = buildOwnScopes(input.personas, dir, scopeExchangesOf(allExchanges))
+  const explicitMints = input.scopedMintLedger ?? input.hostMintLedger ?? []
+  const hostMintLedger = buildHostMintLedger(allExchanges, dir, probe, explicitMints, input.ownerExchangeId, ownScopeOf)
   const explicitOwner = input.ownerExchangeId ? allExchanges.find(ex => ex.exchangeId === input.ownerExchangeId) : undefined
   const actor = norm(probe.actorTenant), isVictim = (t: string | null | undefined) => isNamedTenant(t) && norm(t) !== actor
   const victimSeeds = hostMintLedger.filter(m => m.purpose === 'victim_seed' && isVictim(m.ownerTenant))
@@ -345,7 +393,7 @@ function evaluateLiveTenancyCanary(
   const findAnchorForMint = (mint: HostCanaryMintRecord): TenancyCanaryExchange | undefined => {
     if (mint.purpose === 'victim_baseline_id') {
       const isCleanVictimGet = (ex: TenancyCanaryExchange) => norm(ex.actorPersona) === norm(mint.ownerPersona)
-        && (ex.seq ?? 0) < (probe.seq ?? 0) && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex)
+        && (ex.seq ?? 0) < (probe.seq ?? 0) && ex.status >= 200 && ex.status < 300 && isCleanEmptyQueryGet(ex, ownScopeOf(ex.actorPersona))
         && baselineIdsOf(ex).includes(mint.canary)
       if (explicitOwner && isCleanVictimGet(explicitOwner)) return explicitOwner
       const byMintId = allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId && isCleanVictimGet(ex))
