@@ -63,10 +63,11 @@ export interface CalleeGuardOptions {
 }
 export interface CalleeGuardResult<U> {
   readonly byUnit: Map<U, CalleeGuardHit[]>
-  /** A per-handler ceiling or a workspace-manifest byte budget was hit (the policy model is `truncated`). */
+  /**
+   * A per-handler ceiling or a workspace-manifest byte budget was hit: the single truncation signal, surfaced as the
+   * policy model's `truncated` flag.
+   */
   readonly capped: boolean
-  /** Workspace `package.json` manifests skipped by a byte budget (truncation telemetry; counted into `capped`). */
-  readonly manifestsTruncated: number
   /** Handler-like units with an unconditional call imported from an unresolvable module: never cleanly unguarded. */
   readonly unresolvedCallers: ReadonlySet<U>
   /** Privileged roles a bare call `ref(..)` from `file` (TS / JS) inherits through the same resolution (`[]` if unbound). */
@@ -215,7 +216,7 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
   }
   if (byName.size === 0 && byMethod.size === 0) {
     const unresolvedCallers = unresolvedCands.size ? unresolvedCallersOf(unresolvedCands, buildGraph(new Set())) : new Set<U>()
-    return { byUnit, capped: manifestsTruncated > 0, manifestsTruncated, rolesOfCall: () => [], unresolvedCallers }
+    return { byUnit, capped: manifestsTruncated > 0, rolesOfCall: () => [], unresolvedCallers }
   }
   const diRefs = (u: U): Array<{ readonly ref: string; readonly cls: string; readonly method: string }> => {
     if (!u.cls || !TS_LIKE_RE.test(u.file)) return []
@@ -336,7 +337,7 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
   const unresolvedCallers = unresolvedCands.size ? unresolvedCallersOf(unresolvedCands, graph()) : new Set<U>()
   return { // getters: `rolesOfCall` may build the graph (and read manifests) after this returns
     byUnit, rolesOfCall, unresolvedCallers,
-    get capped() { return capped || manifestsTruncated > 0 }, get manifestsTruncated() { return manifestsTruncated },
+    get capped() { return capped || manifestsTruncated > 0 },
   }
 }
 

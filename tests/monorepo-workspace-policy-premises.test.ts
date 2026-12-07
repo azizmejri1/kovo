@@ -208,6 +208,25 @@ describe('monorepo service role check binds the router operation', () => {
       )
     }
   })
+
+  test('a workspace manifest over the byte budget marks the policy model truncated (never silent)', () => {
+    const clean = extractPolicyModel({ repoRoot: monorepo({ withService: true }), env: {} })
+    assert.equal(clean.truncated, false, 'in-budget manifests: not truncated')
+
+    const root = monorepo({ withService: true })
+    mkdirSync(join(root, 'packages/huge/src'), { recursive: true })
+    writeFileSync(
+      join(root, 'packages/huge/package.json'),
+      JSON.stringify({ name: '@acme/huge', description: 'x'.repeat(300 * 1024) }),
+    )
+    writeFileSync(join(root, 'packages/huge/src/index.ts'), `export const huge = 1`)
+    const model = extractPolicyModel({ repoRoot: root, env: {} })
+    assert.equal(model.truncated, true, 'skipped manifest surfaces as `truncated`')
+    assert.ok(
+      model.rolePremises.some(p => p.operationHint === REMOVE_KEY),
+      'in-budget packages still resolve',
+    )
+  })
 })
 
 describe('matchHostRolePremise (one authoritative premise lookup)', () => {
