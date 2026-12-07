@@ -30,6 +30,10 @@
  *   filter `{ transport, method, pathContains, anomalyOnly, limit }`)
  * - `ctx.replay(captureId, { persona, headers, patch, body }?)` -> exchange (+ `captureId`, `patched` slot paths):
  *   re-sends the captured request host-side as `persona` with fresh credentials, CSRF and observed tenant headers
+ * - `ctx.fork(captureId, { asPersona, patch, pathPatch, queryPatch, headerPatch, swapEntityId, unset, method,
+ *   pathOverride }?)` -> the same host op (alias of `ctx.replay`) through the universal `forkCapturedRequest`
+ *   primitive: path `:id` / dynamic segments, query, JSON (parent-qualified new keys), GraphQL variables, tRPC
+ *   SuperJSON and Next.js Flight slots are forked without breaking framing
  * - `ctx.setupVictim({ kind, captureId?, listOp?, createOp?, persona? })` -> `{ ok, entityId, canary, createExchangeId }`
  *   (run `RunEntityFactory` mint as the victim persona; `listOp` / a GET `captureId` -> `{ victimBaselineId, ... }`;
  *   `createOp.body` is an untrusted hint carrying `{{canary}}`; failures return `{ ok: false, reasonCode }`)
@@ -55,6 +59,7 @@ import {
   VERIFY_RPC_TOKEN_NAME,
 } from '../core/ports/runtime-and-boundary.ts'
 import type { ExploreExchangeSummary, ExploreRpcServer } from '../verify/rpc/explore-rpc.ts'
+import { forkTelemetryCounters } from '../protocol/fork-captured-request.ts'
 
 export const SWARM_REPL_SCRIPTS_EXECUTED = 'swarm.repl.scripts_executed'
 const MAX_SCRIPT_BYTES = 256 * 1024
@@ -80,7 +85,10 @@ export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
     'ctx.captured({ transport, method, pathContains, anomalyOnly, limit }?) -> { templates: [{ captureId, ' +
     'operationKey, method, pathAndQuery, replayHeaders, concreteBody, exchangeIds }] }, ' +
     'ctx.replay(captureId, { persona, headers, patch, body }?) (re-send a captured working request as another ' +
-    'persona; patch rewrites body/query leaves), ctx.setupVictim({ kind, captureId?, listOp?, createOp?, persona? }) ' +
+    'persona; patch rewrites path params/query/body leaves), ctx.fork(captureId, { asPersona, patch, pathPatch, ' +
+    'queryPatch, headerPatch, swapEntityId: { from?, to }, unset, method, pathOverride }?) (fork a captured frame: ' +
+    'path :id, query, JSON incl. new parent-qualified keys like "json.flag", GraphQL variables, tRPC SuperJSON, ' +
+    'Next.js Flight; credentials/CSRF always re-bound host-side), ctx.setupVictim({ kind, captureId?, listOp?, createOp?, persona? }) ' +
     '-> { entityId, canary, createExchangeId } (host seeds a benign victim entity; listOp/GET captureId -> victimBaselineId). ' +
     'Observed per-persona tenant headers ride ctx.trpc/ctx.gql/' +
     'ctx.nextAction/ctx.replay automatically (explicit headers win). ' +
@@ -132,6 +140,11 @@ export interface SandboxReplSeamEvent {
   readonly durationMs: number
   /** Model-supplied intent label (trimmed, whitespace-collapsed, redacted, bounded); absent when none was given. */
   readonly purpose?: string
+  /**
+   * `forkCapturedRequest` live-trace counter deltas over the script (`fork.captured_frame_resolved`, ...); absent when
+   * the script forked nothing. Process-level counters: concurrent scripts on other pool slots may share a delta.
+   */
+  readonly forkCounters?: Readonly<Record<string, number>>
 }
 
 export interface SandboxReplPoolOptions {
@@ -386,6 +399,7 @@ const ctx = Object.freeze({
   seal: (exchangeId, jsonPath) => __kovoRpc('ctx.seal', { exchangeId, jsonPath }),
   captured: filter => __kovoRpc('ctx.captured', { filter: filter ?? {} }),
   replay: (captureId, opts) => __kovoRpc('ctx.replay', { captureId, opts: opts ?? {} }).then(__kovoJson),
+  fork: (captureId, opts) => __kovoRpc('ctx.replay', { captureId, opts: opts ?? {} }).then(__kovoJson),
   setupVictim: spec => __kovoRpc('ctx.setupVictim', spec ?? {}),
   log: (...a) => console.log(...a),
 })
@@ -445,6 +459,17 @@ function normalizeReplPurpose(server: ExploreRpcServer, purpose: unknown): strin
   return redacted.slice(0, MAX_PURPOSE_CHARS)
 }
 
+/** Positive counter deltas between two snapshots (`undefined` when nothing moved). */
+function counterDeltas(
+  before: Readonly<Record<string, number>>,
+  after: Readonly<Record<string, number>>,
+): Record<string, number> | undefined {
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(after))
+    if (v > (before[k] ?? 0)) out[k] = v - (before[k] ?? 0)
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function clampTimeout(ms: number | undefined): number {
   const n = typeof ms === 'number' && Number.isFinite(ms) ? Math.floor(ms) : DEFAULT_TIMEOUT_MS
   return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, n))
@@ -465,6 +490,7 @@ export async function runSandboxScript(
   const lease = await pool.acquire(signal)
   const { server, session } = lease
   const cursor = server.exchangeCursor
+  const forkBefore = forkTelemetryCounters()
   let broken = true // a thrown/timed-out run evicts the session instead of returning it warm
   try {
     const code = buildReplScript(input.code)
@@ -496,12 +522,14 @@ export async function runSandboxScript(
       exchanges: server.exchangesSince(cursor),
     }
     const purpose = normalizeReplPurpose(server, input.purpose)
+    const forkCounters = counterDeltas(forkBefore, forkTelemetryCounters())
     pool.options.onSeamEvent?.({
       name: SWARM_REPL_SCRIPTS_EXECUTED,
       ok,
       exchangeCount: out.exchanges.length,
       durationMs: out.durationMs,
       ...(purpose ? { purpose } : {}),
+      ...(forkCounters ? { forkCounters } : {}),
     })
     return out
   } finally {

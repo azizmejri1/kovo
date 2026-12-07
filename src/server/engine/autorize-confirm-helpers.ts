@@ -22,12 +22,9 @@ import {
   compileVariant,
   decodeTemplate,
 } from '../protocol/request-compiler.ts'
-import { BidirectionalSlotCodec } from '../protocol/slot-codec.ts'
-import {
-  restoreQuerySuperJsonMeta,
-  restoreSuperJsonMeta,
-} from '../verify/compiler/protocol-input-scope.ts'
+import { bumpForkCounter, FORK_AUTORIZE_ENTITY_REBOUND } from '../protocol/fork-captured-request.ts'
 import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import { forkCapturedFrame } from '../verify/rpc/explore-rpc-captured.ts'
 import type { AutorizeAnomaly, AutorizeAnomalyKind } from './autorize-diff.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
 import {
@@ -122,7 +119,6 @@ export interface AutorizeAnomalyDossier {
   readonly nextStepHint?: string
 }
 
-const slotCodec = new BidirectionalSlotCodec()
 const detachedRegistries = new WeakMap<SweepRecorderLike, RunCanaryRegistry>()
 let floorPlanSeq = 0
 
@@ -361,16 +357,12 @@ export function resolveEntityKindHints(frame: CapturedWireFrame): string[] {
   return out
 }
 
-/** tRPC batch transport flag (`?batch=1`): framing control, never an entity slot (even when an ID is `1`). */
-const isTrpcBatchFlag = (format: string, l: { location: string; name: string }): boolean =>
-  format.startsWith('trpc') && l.location === 'query' && l.name === 'batch'
-
 /**
  * Rebind a captured read frame's target entity ID slot(s) (REST path segment, query param, GraphQL arg,
- * tRPC input, Next-Action Flight arg) to a freshly minted `newEntityId`. Returns `undefined` when the
- * captured frame carries no concrete entity ID in its request (e.g. a collection / header-swap read).
- * tRPC single / batched SuperJSON frames (query `input=` or body) keep their `batch` flag and, for
- * type-preserving rebinds, their original SuperJSON `meta` (`bigint` / `Date` annotations).
+ * tRPC input, Next-Action Flight arg) to a freshly minted `newEntityId` through the universal
+ * `forkCapturedRequest` `swapEntityId` engine. Returns `undefined` when the captured frame carries no concrete
+ * entity ID in its request (e.g. a collection / header-swap read). tRPC single / batched SuperJSON frames keep
+ * their `batch` flag and, for type-preserving rebinds, their original SuperJSON `meta` annotations.
  */
 export function rebindFrameEntityId(
   frame: CapturedWireFrame,
@@ -378,44 +370,21 @@ export function rebindFrameEntityId(
   newEntityId: string,
 ): { readonly pathAndQuery: string; readonly body?: string } | undefined {
   if (frame.entityIds.length === 0) return undefined
-  const tree = slotCodec.decode({
-    method: frame.method,
-    path: frame.pathAndQuery,
-    headers,
-    ...(frame.rawRequestBody !== null ? { body: frame.rawRequestBody } : {}),
-  })
-  const entitySet = new Set(frame.entityIds)
-  const candidateLeaves = tree.leaves.filter(
-    l =>
-      l.mutable &&
-      l.location !== 'header' &&
-      l.meta?.protocolControl !== true &&
-      l.meta?.flightSentinel !== true &&
-      !isTrpcBatchFlag(tree.format, l) &&
-      (typeof l.value === 'string' || typeof l.value === 'number') &&
-      entitySet.has(String(l.value)),
+  const forked = forkCapturedFrame(
+    {
+      method: frame.method,
+      pathAndQuery: frame.pathAndQuery,
+      headers,
+      body: frame.rawRequestBody,
+      entityIds: frame.entityIds,
+    },
+    { swapEntityId: { to: newEntityId } },
   )
-  const target = candidateLeaves.filter(l => l.location === 'path').at(-1) ?? candidateLeaves[0]
-  if (!target) return undefined
-  const oldVal = String(target.value)
-  let nextTree = tree
-  for (const l of candidateLeaves) {
-    if (String(l.value) !== oldVal) continue
-    const replacement =
-      typeof l.value === 'number' && /^\d+$/.test(newEntityId) ? Number(newEntityId) : newEntityId
-    nextTree = slotCodec.patchSlot(nextTree, l.path, replacement)
-  }
-  const encoded = slotCodec.encode(nextTree)
-  const superjson = tree.format === 'trpc-superjson' || tree.format === 'trpc-batch'
-  const body =
-    superjson && encoded.body !== undefined && frame.rawRequestBody !== null
-      ? restoreSuperJsonMeta(frame.rawRequestBody, encoded.body)
-      : encoded.body
+  if (forked.rebound.length === 0) return undefined
+  bumpForkCounter(FORK_AUTORIZE_ENTITY_REBOUND)
   return {
-    pathAndQuery: superjson
-      ? restoreQuerySuperJsonMeta(frame.pathAndQuery, encoded.path)
-      : encoded.path,
-    ...(body !== undefined ? { body } : {}),
+    pathAndQuery: forked.pathAndQuery,
+    ...(forked.body !== undefined ? { body: forked.body } : {}),
   }
 }
 

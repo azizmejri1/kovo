@@ -10,24 +10,30 @@
  * - `scrubCapturedFrame`: the caller view. Credential-bearing headers (cookies, `Authorization`, API keys, CSRF
  *   tokens, persona credential header names) and hop-by-hop headers are dropped; bodies keep their concrete JSON
  *   (numbers / booleans intact) and pass the worker-plane secret scrub.
- * - `buildCapturedReplay`: the host-side replay request. Captured protocol headers < the acting persona's observed
- *   tenant headers < caller `opts.headers`; `opts.patch` writes leaf slots through the shared slot codec
- *   (`patchWireSlots`), so SuperJSON / batch / `?input=` framing survives the edit. The broker injects the persona's
- *   credentials and a fresh CSRF binding; a captured CSRF value is never replayed.
+ * - `buildCapturedReplay`: the host-side replay / fork request (`ctx.replay` === `ctx.fork`), built ONLY through the
+ *   universal `forkCapturedRequest` primitive (bound here to the SuperJSON meta restorers as `forkCapturedFrame`).
+ *   Captured protocol headers < the acting persona's observed tenant headers < caller `opts.headers` /
+ *   `opts.headerPatch`; `patch` / `pathPatch` / `queryPatch` / `swapEntityId` / `unset` write path segments, query,
+ *   JSON, GraphQL, SuperJSON and Flight slots without breaking framing. The broker injects the persona's credentials
+ *   and a fresh CSRF binding; a captured CSRF value is never replayed.
  * Pure structural logic: zero app-specific vocabulary.
  */
-import { isSensitiveHttpHeaderName } from '../../../secret-redaction.ts'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../../core/ports/run-graph.ts'
-import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import {
-  decodeWireEnvelope,
-  encodeWireEnvelope,
-  patchWireSlots,
-  type SlotPatch,
-  type SlotTree,
-  type SlotValue,
-} from '../../protocol/slot-codec.ts'
+  type ForkCapturedRequestOptions,
+  type ForkedCapturedRequest,
+  type ForkSourceFrame,
+  forkCapturedRequest,
+  forkReplayHeaders,
+  type SuperJsonMetaPort,
+} from '../../protocol/fork-captured-request.ts'
+import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import type { SlotValue } from '../../protocol/slot-codec.ts'
 import { asRecord } from '../../verify-claims.ts'
+import {
+  restoreQuerySuperJsonMeta,
+  restoreSuperJsonMeta,
+} from '../compiler/protocol-input-scope.ts'
 
 export const AUTORIZE_REPL_TEMPLATE_REPLAYS = 'autorize.repl.template_replays'
 const CAPTURE_ID_PREFIX = 'wire:'
@@ -37,21 +43,19 @@ const DEFAULT_CAPTURED_LIMIT = 50
 const MAX_CAPTURED_LIMIT = 200
 // kovo-cap: render:newest host exchange ids listed per captured template
 const MAX_EXCHANGE_IDS_PER_CAPTURE = 8
-// kovo-cap: render:leaf slot paths echoed in an unresolved ctx.replay patch error
-const MAX_HINT_SLOTS = 24
-// kovo-cap: physical:nested ctx.replay patch flatten depth guard
-const MAX_PATCH_DEPTH = 16
-/** Transport-managed headers the broker recomputes (never replayed verbatim). */
-const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
-  'host',
-  'content-length',
-  'connection',
-  'transfer-encoding',
-  'keep-alive',
-  'te',
-  'upgrade',
-  'accept-encoding',
-])
+/** SuperJSON `meta` restorers the universal fork primitive syncs tRPC envelopes through. */
+const SUPERJSON_META: SuperJsonMetaPort = {
+  restoreBody: restoreSuperJsonMeta,
+  restoreQuery: restoreQuerySuperJsonMeta,
+}
+
+/** The universal captured-request fork bound to the SuperJSON meta restorers (REPL, verify, Autorize callers). */
+export function forkCapturedFrame(
+  frame: ForkSourceFrame,
+  opts: ForkCapturedRequestOptions,
+): ForkedCapturedRequest {
+  return forkCapturedRequest(frame, opts, SUPERJSON_META)
+}
 const REPLAY_PASSTHROUGH_KEYS = ['origin', 'arm', 'sessionGroupRole', 'session', 'followRedirects']
 
 /** One concrete captured request frame (store-side; `responseBody` never leaves the host). */
@@ -112,6 +116,12 @@ function parseBody(body: string | null): unknown {
   } catch {
     return body
   }
+}
+
+/** Concrete body back on the wire: verbatim text, else re-serialized JSON. */
+function serializeConcreteBody(body: unknown): string | undefined {
+  if (body === undefined) return undefined
+  return typeof body === 'string' ? body : JSON.stringify(body)
 }
 
 function frameOf(ex: CapturedExchangeSource, exchangeIds: readonly string[]): ExploreCapturedFrame {
@@ -308,12 +318,7 @@ export function capturedRequestTemplate(
   | undefined {
   const frame = store.get(captureId)
   if (!frame) return undefined
-  const body =
-    frame.concreteBody === undefined
-      ? undefined
-      : typeof frame.concreteBody === 'string'
-        ? frame.concreteBody
-        : JSON.stringify(frame.concreteBody)
+  const body = serializeConcreteBody(frame.concreteBody)
   return {
     origin: frame.origin,
     method: frame.method,
@@ -323,34 +328,13 @@ export function capturedRequestTemplate(
   }
 }
 
-/** True when a header must never be shown or replayed verbatim (credential, CSRF, hop-by-hop, persona credential). */
-function droppedHeader(name: string, credentialHeaders: ReadonlySet<string>): boolean {
-  const lc = name.trim().toLowerCase()
-  return (
-    !lc ||
-    lc.startsWith(':') ||
-    HOP_BY_HOP_HEADERS.has(lc) ||
-    isSensitiveHttpHeaderName(lc) ||
-    credentialHeaders.has(lc) ||
-    lc.includes('csrf') ||
-    lc.includes('xsrf')
-  )
-}
-
 /** Replay-safe captured headers (lower-cased names); values pass the worker-plane scrub. */
 export function safeReplayHeaders(
   headers: Readonly<Record<string, string>>,
   credentialHeaders: ReadonlySet<string>,
   scrub: (text: string) => string = t => t,
 ): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const [name, raw] of Object.entries(headers)) {
-    if (typeof raw !== 'string' || droppedHeader(name, credentialHeaders)) continue
-    const value = scrub(raw)
-    if (value.includes('[redacted')) continue
-    out[name.trim().toLowerCase()] = value
-  }
-  return out
+  return forkReplayHeaders(headers, credentialHeaders, scrub)
 }
 
 function scrubBody(body: unknown, scrub: (text: string) => string): unknown {
@@ -393,69 +377,33 @@ export function replayPersonaOf(
   frame: ExploreCapturedFrame,
   opts: Record<string, unknown>,
 ): string | null {
-  if (opts.persona === null || opts.as === null) return null
-  return nonEmpty(opts.persona) || nonEmpty(opts.as) || nonEmpty(frame.persona) || null
+  if (opts.persona === null || opts.as === null || opts.asPersona === null) return null
+  return (
+    nonEmpty(opts.persona) ||
+    nonEmpty(opts.as) ||
+    nonEmpty(opts.asPersona) ||
+    nonEmpty(frame.persona) ||
+    null
+  )
 }
 
-/** Flatten a nested patch object into `dotted.key -> scalar` writes (arrays index as `key.0`). */
-function flattenPatch(value: unknown, prefix: string, out: Map<string, SlotValue>, depth: number) {
-  if (depth > MAX_PATCH_DEPTH) throw new Error('ctx.replay patch nests too deeply.')
-  const container = Array.isArray(value) ? value : asRecord(value)
-  if (container && (Array.isArray(value) ? value.length > 0 : Object.keys(container).length > 0)) {
-    for (const [k, v] of Object.entries(container))
-      flattenPatch(v, prefix ? `${prefix}.${k}` : k, out, depth + 1)
-    return
-  }
-  const t = typeof value
-  if (value === null || t === 'string' || t === 'number' || t === 'boolean')
-    out.set(prefix, value as SlotValue)
-  else throw new Error(`ctx.replay patch "${prefix}" must be a scalar or a nested object.`)
-}
+const scalarRecord = (v: unknown): Record<string, SlotValue> | undefined =>
+  asRecord(v) as Record<string, SlotValue> | undefined
 
-/** Patch key -> leaf slot paths: an exact slot path, else every body/query leaf whose path ends with `.<key>`. */
-function resolvePatchSlots(tree: SlotTree, key: string): string[] {
-  if (tree.nodes.has(key)) return [key]
-  return tree.leaves
-    .filter(l => l.location !== 'path' && (l.path === key || l.path.endsWith(`.${key}`)))
-    .map(l => l.path)
-}
-
-function applyPatch(
-  req: { method: string; path: string; headers: Record<string, string>; body?: string },
-  patch: Record<string, unknown>,
-): { path: string; body?: string; patched: string[] } {
-  const writes = new Map<string, SlotValue>()
-  flattenPatch(patch, '', writes, 0)
-  const tree = decodeWireEnvelope({
-    method: req.method,
-    path: req.path,
-    headers: req.headers,
-    ...(req.body !== undefined ? { body: req.body } : {}),
-  })
-  const patches: SlotPatch[] = []
-  for (const [key, value] of writes) {
-    const slots = resolvePatchSlots(tree, key)
-    if (slots.length === 0) {
-      const known = tree.leaves.filter(l => l.location !== 'path').map(l => l.path)
-      throw new Error(
-        `ctx.replay patch "${key}" matches no captured slot ` +
-          `(slots: ${known.slice(0, MAX_HINT_SLOTS).join(', ') || 'none'}).`,
-      )
-    }
-    for (const slotPath of slots) patches.push({ slotPath, value })
-  }
-  const out = encodeWireEnvelope(patchWireSlots(tree, patches))
-  return {
-    path: out.path,
-    ...(out.body !== undefined ? { body: out.body } : {}),
-    patched: patches.map(p => p.slotPath),
-  }
+/** `{ from?, to }` entity swap from untyped script opts (`to` required). */
+function swapOf(v: unknown): { from?: string; to: string } | undefined {
+  const r = asRecord(v)
+  const to = r && (typeof r.to === 'string' || typeof r.to === 'number') ? String(r.to) : ''
+  if (!r || !to) return undefined
+  const from = typeof r.from === 'string' || typeof r.from === 'number' ? String(r.from) : undefined
+  return from !== undefined ? { from, to } : { to }
 }
 
 /**
- * Host-side replay request for a captured frame: captured protocol headers (credential / CSRF / hop-by-hop dropped) <
- * the acting persona's observed tenant headers (`opts.tenantHeaders: false` opts out) < caller `opts.headers`.
- * `opts.body` replaces the captured body; `opts.patch` then writes leaf slots through the slot codec.
+ * Host-side replay / fork request for a captured frame through `forkCapturedRequest`: captured protocol headers
+ * (credential / CSRF / hop-by-hop dropped) < the acting persona's observed tenant headers (`opts.tenantHeaders: false`
+ * opts out) < caller `opts.headers` / `opts.headerPatch`. `opts.body` replaces the captured body; `opts.patch`,
+ * `pathPatch`, `queryPatch`, `swapEntityId`, `unset`, `method` and `pathOverride` then fork the wire.
  */
 export function buildCapturedReplay(
   frame: ExploreCapturedFrame,
@@ -465,45 +413,50 @@ export function buildCapturedReplay(
     readonly tenantHeaders: Readonly<Record<string, string>>
     readonly credentialHeaders: ReadonlySet<string>
   },
-): { readonly request: Record<string, unknown>; readonly patched: readonly string[] } {
-  const caller = Object.fromEntries(
-    Object.entries(asRecord(opts.headers) ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
-  )
+): {
+  readonly request: Record<string, unknown>
+  readonly patched: readonly string[]
+  readonly rebound: readonly string[]
+} {
   const tenant = opts.tenantHeaders === false ? {} : ctx.tenantHeaders
-  const headers: Record<string, string> = {
-    ...safeReplayHeaders(frame.replayHeaders, ctx.credentialHeaders),
-    ...tenant,
-    ...(caller as Record<string, string>),
-  }
-  const rawBody = opts.body !== undefined ? opts.body : frame.concreteBody
-  let body =
-    rawBody === undefined || rawBody === null
-      ? undefined
-      : typeof rawBody === 'string'
-        ? rawBody
-        : JSON.stringify(rawBody)
-  let path = frame.pathAndQuery
-  let patched: readonly string[] = []
-  const patch = asRecord(opts.patch)
-  if (patch && Object.keys(patch).length > 0) {
-    const out = applyPatch(
-      { method: frame.method, path, headers, ...(body !== undefined ? { body } : {}) },
-      patch,
-    )
-    path = out.path
-    body = out.body
-    patched = out.patched
-  }
+  const swap = swapOf(opts.swapEntityId)
+  const forked = forkCapturedFrame(
+    {
+      method: frame.method,
+      pathAndQuery: frame.pathAndQuery,
+      headers: frame.replayHeaders,
+      body: serializeConcreteBody(frame.concreteBody) ?? null,
+    },
+    {
+      asPersona: ctx.persona,
+      credentialHeaders: ctx.credentialHeaders,
+      headerPatch: {
+        ...tenant,
+        ...(asRecord(opts.headerPatch) as Record<string, string> | undefined),
+        ...(asRecord(opts.headers) as Record<string, string> | undefined),
+      },
+      ...(opts.body !== undefined && opts.body !== null ? { body: opts.body } : {}),
+      ...(asRecord(opts.patch) ? { patch: asRecord(opts.patch)! } : {}),
+      ...(scalarRecord(opts.pathPatch) ? { pathPatch: scalarRecord(opts.pathPatch)! } : {}),
+      ...(scalarRecord(opts.queryPatch) ? { queryPatch: scalarRecord(opts.queryPatch)! } : {}),
+      ...(swap ? { swapEntityId: swap } : {}),
+      ...(Array.isArray(opts.unset) ? { unset: opts.unset.map(String) } : {}),
+      ...(typeof opts.method === 'string' && opts.method.trim() ? { method: opts.method } : {}),
+      ...(typeof opts.pathOverride === 'string' ? { pathOverride: opts.pathOverride } : {}),
+    },
+  )
+  if (swap && forked.rebound.length === 0)
+    throw new Error('ctx.fork swapEntityId: the captured frame carries no matching entity id slot.')
   const request: Record<string, unknown> = {
     origin: frame.origin,
-    method: frame.method,
-    path,
-    headers,
-    ...(body !== undefined ? { body } : {}),
+    method: forked.method,
+    path: forked.pathAndQuery,
+    headers: { ...forked.headers },
+    ...(forked.body !== undefined ? { body: forked.body } : {}),
     persona: ctx.persona,
   }
   for (const k of REPLAY_PASSTHROUGH_KEYS) if (opts[k] !== undefined) request[k] = opts[k]
-  return { request, patched }
+  return { request, patched: forked.patched, rebound: forked.rebound }
 }
 
 /** Lower-cased credential header names the grant's personas carry (primary header credential + extra headers). */
@@ -533,12 +486,7 @@ export function capturedProtocolFrames(frames: Iterable<ExploreCapturedFrame>): 
     method: f.method,
     pathAndQuery: f.pathAndQuery,
     headers: f.replayHeaders,
-    body:
-      f.concreteBody === undefined
-        ? null
-        : typeof f.concreteBody === 'string'
-          ? f.concreteBody
-          : JSON.stringify(f.concreteBody),
+    body: serializeConcreteBody(f.concreteBody) ?? null,
     responseBody: f.responseBody ?? null,
   }))
 }
@@ -559,6 +507,7 @@ export function prepareCapturedReplay(
   readonly persona: string | null
   readonly request: Record<string, unknown>
   readonly patched: readonly string[]
+  readonly rebound: readonly string[]
   readonly authArgs: Record<string, unknown>
 } {
   const captureId = nonEmpty(args.captureId)
@@ -569,11 +518,11 @@ export function prepareCapturedReplay(
       `ctx.replay: unknown captureId "${captureId.slice(0, 80)}" (see ctx.captured()).`,
     )
   const persona = replayPersonaOf(frame, opts)
-  const { request, patched } = buildCapturedReplay(frame, opts, {
+  const { request, patched, rebound } = buildCapturedReplay(frame, opts, {
     persona,
     tenantHeaders: persona ? ctx.tenantHeadersOf(persona) : {},
     credentialHeaders: ctx.credentialHeaders,
   })
   const authArgs = opts.authChannel === undefined ? {} : { authChannel: opts.authChannel }
-  return { frame, persona, request, patched, authArgs }
+  return { frame, persona, request, patched, rebound, authArgs }
 }
