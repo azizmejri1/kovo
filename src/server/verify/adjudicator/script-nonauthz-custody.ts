@@ -207,7 +207,13 @@ export function adjudicateScriptNonAuthzCustody(
           ...(probe.rawRequestBody !== null ? { body: probe.rawRequestBody } : {}),
         })
       : null
-    const recoveryHint = preflight.hint?.trim() || nonAuthzScriptUsageHint(oracle)
+    const recoveryHint =
+      oracle === 'sqli_error' && preflight.parityDefect === 'missing_host_boolean_pair'
+        ? nonAuthzScriptUsageHint('sqli_error')
+        : preflight.hint?.trim() || nonAuthzScriptUsageHint(oracle)
+    const rejectTag = preflight.parityDefect
+      ? `${preflight.rejectedBy}/${preflight.parityDefect}`
+      : preflight.rejectedBy
     return {
       confirmed: false,
       adjudicatorPath: 'v8_family_kernel',
@@ -215,7 +221,7 @@ export function adjudicateScriptNonAuthzCustody(
       vulnClass: oracle,
       transport: decoded?.transport ?? 'unknown',
       operationKey: decoded?.operationKey ?? null,
-      reason: `${oracle}: booleanDiff preflight rejected (${preflight.rejectedBy}): ${preflight.reason}`,
+      reason: `${oracle}: booleanDiff preflight rejected (${rejectTag}): ${preflight.reason}`,
       rejectedBy: preflight.rejectedBy,
       missingFact: null,
       ...(recoveryHint ? { recoveryHint } : {}),

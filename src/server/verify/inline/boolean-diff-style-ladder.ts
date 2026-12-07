@@ -126,7 +126,14 @@ export interface BooleanDiffPreflightRejection {
 }
 
 const PREFLIGHT_TTL_MS = 10 * 60_000
+const ZERO_EXCHANGE_PREFLIGHT_TTL_MS = 60_000
 const scopePreflightRejections = new WeakMap<RunScope, BooleanDiffPreflightRejection[]>()
+
+const isPreflightEntryFresh = (entry: BooleanDiffPreflightRejection, now: number): boolean => {
+  const ttl =
+    entry.transcriptExchangeIds.length === 0 ? ZERO_EXCHANGE_PREFLIGHT_TTL_MS : PREFLIGHT_TTL_MS
+  return now - entry.recordedAtMs <= ttl
+}
 
 /** Record a host `ctx.prove.booleanDiff` preflight rejection on the run's `RunScope` so Mode D preserves it. */
 function recordBooleanDiffPreflightRejection(
@@ -136,14 +143,31 @@ function recordBooleanDiffPreflightRejection(
   const scope = liveRunScope(runId)
   if (!scope) return
   const now = Date.now()
-  const active = (scopePreflightRejections.get(scope) ?? []).filter(
-    r => now - r.recordedAtMs <= PREFLIGHT_TTL_MS,
+  const active = (scopePreflightRejections.get(scope) ?? []).filter(r =>
+    isPreflightEntryFresh(r, now),
   )
   active.push({ ...rejection, recordedAtMs: now })
   scopePreflightRejections.set(scope, active)
   deferRunCleanup(runId, 'boolean-diff-preflight-rejections', () => {
     scopePreflightRejections.delete(scope)
   })
+}
+
+/**
+ * Drain the latest zero-exchange preflight rejection for `runId` after the script verdict already
+ * reported it directly, preventing a later unstamped `ctx.http` script from inheriting a stale error.
+ */
+export function drainZeroExchangeBooleanDiffPreflight(runId: string): void {
+  const scope = liveRunScope(runId)
+  const list = scope ? scopePreflightRejections.get(scope) : undefined
+  if (!scope || !list || list.length === 0) return
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]!.transcriptExchangeIds.length === 0) {
+      list.splice(i, 1)
+      break
+    }
+  }
+  if (list.length === 0) scopePreflightRejections.delete(scope)
 }
 
 /** Match and consume the latest preflight rejection for an unstamped `query_differential` transcript. */
@@ -154,6 +178,14 @@ export function consumeBooleanDiffPreflightRejection(
   const scope = liveRunScope(runId)
   const list = scope ? scopePreflightRejections.get(scope) : undefined
   if (!scope || !list || list.length === 0) return null
+  const now = Date.now()
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (!isPreflightEntryFresh(list[i]!, now)) list.splice(i, 1)
+  }
+  if (list.length === 0) {
+    scopePreflightRejections.delete(scope)
+    return null
+  }
   const idSet = new Set(transcriptExchangeIds)
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const entry = list[i]!
@@ -212,6 +244,12 @@ export function rejectDifferential(
   extraStats?: Record<string, unknown>,
   opts?: { readonly parityDefect?: BooleanParityDefect; readonly hint?: string },
 ): Record<string, unknown> {
+  const defectTag = opts?.parityDefect ? `[${opts.parityDefect}]` : ''
+  const taggedReason =
+    defectTag && !reason.startsWith(defectTag) ? `${defectTag} ${reason}` : reason
+  const topReason = opts?.parityDefect
+    ? `${taggedReason}${opts.hint && opts.hint !== reason ? ` Fix: ${opts.hint}` : ''}`
+    : reason
   const verdict = host.scrubRecord({
     ok: false,
     confirmed: false,
@@ -220,6 +258,7 @@ export function rejectDifferential(
     controlIds: [],
     variantIds: [],
     claims: [],
+    reason: topReason,
     stats: {
       reason,
       ...(opts?.parityDefect ? { parityDefect: opts.parityDefect } : {}),
