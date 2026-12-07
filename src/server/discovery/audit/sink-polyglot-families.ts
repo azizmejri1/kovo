@@ -86,6 +86,7 @@ export const POLY_REQUEST =
     .concat(
       'r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'.split(' '),
     )
+    .concat('r.URL.Path c.Param('.split(' '))
 /** Query APIs whose string argument is SQL / HQL text (ActiveRecord + Arel, JDBC / JPA / Hibernate, DB-API). */
 const RB_QUERY = '.where .order .reorder .having .group .joins .select .pluck .from .find_by_sql'
   .split(' ')
