@@ -85,6 +85,8 @@ const tenancyProfile: Profile = ctx => {
 
 const codeExecution: Profile = ctx => ({ PR: providedPrivilege(ctx), C: 'H', I: 'H', A: 'H' })
 const preAuthTakeover: Profile = () => ({ C: 'H', I: 'H' })
+/** Account takeover: pre-auth (PR:N) unless the receipt attests an authenticated attacker (`auth_state_machine`, PR:L). */
+const accountTakeover: Profile = ctx => ({ PR: providedPrivilege(ctx), C: 'H', I: 'H' })
 const userInteractionCrossOrigin: Profile = () => ({ UI: 'R', S: 'C', C: 'L', I: 'L' })
 const hardeningGap: Profile = () => ({ AC: 'H', UI: 'R', C: 'L' })
 
@@ -127,7 +129,7 @@ const CLASS_PROFILES: Readonly<Record<string, Profile>> = {
     ctx.sensitive || ctx.carrier
       ? { PR: 'L', C: 'H', I: 'H' }
       : { PR: 'L', S: ctx.crossTenant ? 'C' : 'U', I: 'L' },
-  auth_bypass: preAuthTakeover,
+  auth_bypass: accountTakeover,
   jwt_forgery: preAuthTakeover,
   password_recovery: preAuthTakeover,
   missing_authentication: ctx =>

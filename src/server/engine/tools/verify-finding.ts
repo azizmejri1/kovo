@@ -81,8 +81,8 @@ import {
   type VerifyFindingPremiseDeps,
 } from './verify-finding-premises.ts'
 import { scriptProveVulnClass } from './verify-finding-script-hint.ts'
+import { scriptOnlyOracleRoute } from './verify-finding-script-only.ts'
 import {
-  isMissingAuthClass,
   MISSING_AUTHENTICATION_ORACLE,
   missingAuthHintFromReason,
 } from '../../verify/compiler/missing-auth-hints.ts'
@@ -91,7 +91,6 @@ import {
   type ScriptWitnessFallback,
 } from '../../verify/adjudicator/script-proof-adjudication.ts'
 import {
-  MISSING_AUTH_PROVE_RECIPE,
   UNIVERSAL_PROVE_SDK_METHODS,
   VERIFY_FINDING_MODE_D_PROVE_GUIDE,
 } from '../../verify/script/plain-reproducer-shim.ts'
@@ -134,6 +133,8 @@ export const VERIFY_FINDING_PROMPT_RULE =
   'anti_abuse_parity (exchangeIds [...invalidBurst, validControl]). ' +
   'Non-AuthZ: ssti, cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi). ' +
   'missing_authentication (CWE-306): script only, omit oracle (Mode D recipe below). ' +
+  'Auth takeover / session fixation / invite / reset transitions: script only via ctx.prove.authTakeover; path traversal ' +
+  '/ LFI / zip-slip: script only via ctx.prove.fileBoundary. ' +
   `${HOST_MINTED_SCRIPT_ONLY_NOTE} ` +
   'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.\n' +
   SCRIPT_MODE_D_PROVE_IDIOM +
@@ -563,13 +564,13 @@ async function dispatchVerifyFinding(
   deps: VerifyFindingDeps,
 ): Promise<VerifyFindingOutcome> {
   const oracle = args.oracle?.trim()
-  if (oracle && isMissingAuthClass(oracle)) {
-    // CWE-306 settles only from a script recording the anonymous sibling guard + control/probe pair.
+  const scriptOnly = oracle ? scriptOnlyOracleRoute(oracle, ALL_ORACLE_SET) : null
+  if (scriptOnly) {
+    // CWE-306 (anon sibling guard + control/probe pair) and account takeover (host B, N, T, R) settle only via script.
     const trace = await resolveTrace(args, deps)
     if ('verified' in trace) return trace
-    if (trace.mode !== 'D')
-      return reject('missing_auth_needs_script', MISSING_AUTH_PROVE_RECIPE, trace.mode)
-    return verifyScriptTrace(args, deps, trace.script!, MISSING_AUTHENTICATION_ORACLE)
+    if (trace.mode !== 'D') return reject(scriptOnly.failureCode, scriptOnly.recipe, trace.mode)
+    return verifyScriptTrace(args, deps, trace.script!, scriptOnly.scriptOracle)
   }
   if (oracle && !ALL_ORACLE_SET.has(oracle))
     return reject(

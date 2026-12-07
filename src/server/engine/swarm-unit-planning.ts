@@ -6,6 +6,10 @@
  * `hyp/expression_eval/*` / `hyp/query_injection/*` hunters carry.
  */
 import { SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS } from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
+  AUTH_TAKEOVER_PROVE_RECIPE,
+  isAuthTakeoverClass,
+} from '../verify/compiler/auth-takeover-hints.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
@@ -282,6 +286,10 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
   const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
   const ceOracle = computeExprOracleOf(b.vulnClass, b.oracleId)
   const qdOracle = ceOracle ? null : queryDiffOracleOf(b.vulnClass, b.oracleId)
+  const takeover =
+    isAuthTakeoverClass(b.vulnClass) ||
+    isAuthTakeoverClass(b.oracleId?.split(' ')[0]) ||
+    b.oracleId?.includes('prove.authTakeover') === true
   return [
     `Exploit Blueprint (white-box Code Auditor, ${b.vulnClass}): ${b.method} ${b.endpoint} on ${b.origin} reaches ` +
       `sink ${sink}.`,
@@ -292,17 +300,37 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
     isMissingAuthClass(b.vulnClass) || isMissingAuthClass(b.oracleId?.split(' ')[0])
       ? `Confirm the handler with read_source, then submit ONE Mode D verify_finding({ script }); ${MISSING_AUTH_PROVE_RECIPE} ` +
         'On reject follow its nextHint. complete() only after a verify_finding verdict.'
-      : ceOracle
-        ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${ceOracle}", script }); ` +
-          `${computeExprProveRecipe(ceOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
-        : qdOracle
-          ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${qdOracle}", script }); ` +
-            `${queryDiffProveRecipe(qdOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
-          : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
-            'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
+      : takeover
+        ? `Confirm the transition handler with read_source, then submit ONE Mode D verify_finding({ script }); ` +
+          `${AUTH_TAKEOVER_PROVE_RECIPE} On reject follow its nextHint. complete() only after a verify_finding verdict.`
+        : ceOracle
+          ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${ceOracle}", script }); ` +
+            `${computeExprProveRecipe(ceOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
+          : qdOracle
+            ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${qdOracle}", script }); ` +
+              `${queryDiffProveRecipe(qdOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
+            : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
+              'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+/**
+ * Mode D recipe suffix of a Tier-0 `hyp/*` unit brief, chosen by its sink family / hypothesis kinds: CWE-306, an
+ * auth-state transition (`ctx.prove.authTakeover`), compute_expr, or query_differential ('' for the rest).
+ */
+export function hypothesisUnitRecipe(family: string, kinds: ReadonlySet<string>): string {
+  if (family === 'authentication' || kinds.has('missing_authentication'))
+    return (
+      ' CWE-306: confirm the missing identity check with read_source, then submit ONE Mode D verify_finding({ script }) ' +
+      `following the dossier request shape and guarded sibling; ${MISSING_AUTH_PROVE_RECIPE}`
+    )
+  if ([...kinds].some(k => isAuthTakeoverClass(k)))
+    return ` Auth-state transition: confirm the transition handler with read_source, then ${AUTH_TAKEOVER_PROVE_RECIPE}`
+  if (family === 'expression_eval') return ` ${computeExprProveRecipe('ssti')}`
+  if (family === 'query_injection') return ` ${queryDiffProveRecipe('sqli_boolean')}`
+  return ''
 }
 
 /** Run-unique claim key of one origin/module work unit (re-exported by `swarm-blackboard.ts`). */

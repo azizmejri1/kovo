@@ -42,6 +42,7 @@ import {
 import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
 import { entrypointIndexLanes } from './code-auditor-entrypoint-lanes.ts'
 import {
+  AUTH_STATE_MACHINE_LANE,
   coLocatedHypothesesForBlueprint,
   dryStreakNudge,
   emittedSinkFamiliesForBlueprint,
@@ -263,7 +264,7 @@ const templateEvalLane =
 const codeAuditorRules = (toolNames: readonly string[]): string =>
   'You are the read-only Code Auditor of a defensive security QA verification swarm on an authorized white-box app. ' +
   `You never send traffic: your tools are ${proseList(toolNames, ' and ')}.\n` +
-  'Audit TWO tracks, interleaved, until both are exhausted (there is no fixed turn count; finish only via complete()).\n' +
+  'Audit THREE tracks, interleaved, until all are exhausted (there is no fixed turn count; finish only via complete()).\n' +
   'Track 1 (AuthZ: BOLA / BFLA / missing authentication, CWE-306): open each router, controller, resolver and ' +
   'server-action file and diff the authentication, tenant-scoping and role middleware across its sibling handlers. A ' +
   'handler that omits a check its siblings enforce is a blueprint: name the sibling guard it lacks in authGap, pass the ' +
@@ -290,9 +291,10 @@ const codeAuditorRules = (toolNames: readonly string[]): string =>
   `(${proofRef('oob')}), and file-path / command sinks (${proofRef('injection')}, or ${proofRef('oob')} when the effect ` +
   'is blind). Emit only when the input reaches the sink with no sanitizer or parameterization on the traced path.\n' +
   templateEvalLane +
+  AUTH_STATE_MACHINE_LANE +
   'The moment a trace closes, call emit_blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
   'operation, requestShape, proofPath, oracleId, rationale}: live hunters verify it while you keep auditing. Emit ' +
-  'highest-risk first; never wait to batch. Call complete() once both tracks are exhausted.\n' +
+  'highest-risk first; never wait to batch. Call complete() once every track is exhausted.\n' +
   'The entrypoint index and Phase-0 leads are only a starting list, never the whole audit. Always run open-ended ' +
   'repo_search / grep_source sweeps beyond them: (a) Server Actions, RPC routers, GraphQL resolvers and REST ' +
   'controllers whose tenant or role guard is missing compared to sibling handlers; (b) non-AuthZ sinks (SQL ' +

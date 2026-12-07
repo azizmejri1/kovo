@@ -12,6 +12,10 @@ import type { GraphqlSdlOperation } from '../discovery/audit/data-access-obligat
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import { APP_KNOWLEDGE_BRIEFING_MAX_CHARS } from '../run-safety-budgets.ts'
+import {
+  AUTH_TAKEOVER_PROVE_RECIPE,
+  isAuthTakeoverClass,
+} from '../verify/compiler/auth-takeover-hints.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
 import {
   detectTrpcSuperjson,
@@ -167,16 +171,22 @@ export function buildUnitSinkDossier(
   let used = head.length
   const multiFamily = new Set(primary.map(h => h.family)).size >= 2
   const recipeFamilies = new Set<string>()
-  // A family's recipe is rendered once, on its first rendered block (only where the unit's own rule may not teach it).
-  const recipeFor = (h: CompiledSinkHypothesis, enabled: boolean): string | null =>
-    enabled && !recipeFamilies.has(h.family) ? familyModeDProveRecipe(h.family) : null
+  // A family's recipe is rendered once, on its first rendered block (only where the unit's own rule may not teach it);
+  // an auth-state transition always carries the ctx.prove.authTakeover recipe (no unit rule teaches it).
+  const recipeKey = (h: CompiledSinkHypothesis): string =>
+    isAuthTakeoverClass(h.kind) ? h.kind : h.family
+  const recipeFor = (h: CompiledSinkHypothesis, enabled: boolean): string | null => {
+    if (recipeFamilies.has(recipeKey(h))) return null
+    if (isAuthTakeoverClass(h.kind)) return AUTH_TAKEOVER_PROVE_RECIPE
+    return enabled ? familyModeDProveRecipe(h.family) : null
+  }
   for (const h of primary) {
     const recipe = recipeFor(h, multiFamily)
     const block = renderHypothesisBlock(h, focus.origin, { coLocated: false, recipe })
     if (used + block.length + 1 > maxChars) break
     used += block.length + 1
     blocks.push(block)
-    if (recipe) recipeFamilies.add(h.family)
+    if (recipe) recipeFamilies.add(recipeKey(h))
   }
   const families = new Set<string>()
   let coLocatedListed = 0
@@ -191,7 +201,7 @@ export function buildUnitSinkDossier(
       blocks.push(block)
       coLocatedListed += 1
       families.add(h.family)
-      if (recipe) recipeFamilies.add(h.family)
+      if (recipe) recipeFamilies.add(recipeKey(h))
     }
   }
   const primaryListed = Math.min(blocks.length, primary.length)
