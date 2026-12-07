@@ -9,15 +9,14 @@ import type {
 } from '../src/server/discovery/providers/phase0/context.ts'
 import {
   phase0OriginReadHelpers,
-  selectStratifiedCrawlPersonas as reexportedSelector,
   stratifiedCrawlPersonasFor,
 } from '../src/server/discovery/providers/phase0/stages/origin-setup.ts'
 import {
-  selectStratifiedCrawlPersonas,
   stratifiedPersonaSlots,
   type PersonaMetadataInput,
   type StratifiedPersonaSlots,
 } from '../src/server/persona-privilege.ts'
+import { personaSlotRows } from '../src/components/project/persona-slots.ts'
 
 const ORIGIN = 'https://app.example.test'
 
@@ -77,10 +76,6 @@ function assertCrawlParity(personas: readonly PersonaMetadataInput[]): Stratifie
 }
 
 describe('stratified persona readiness slots', () => {
-  test('re-export keeps the origin-setup import path pointing at the single selector', () => {
-    assert.equal(reexportedSelector, selectStratifiedCrawlPersonas)
-  })
-
   test('a complete Owner A / Member A / Owner B triple resolves all three slots', () => {
     const slots = assertCrawlParity(TRIPLE)
     assert.deepEqual(slots, {
@@ -147,6 +142,26 @@ describe('stratified persona readiness slots', () => {
     const slots = stratifiedPersonaSlots(secretBearing)
     for (const slot of [slots.ownerA, slots.memberA, slots.ownerB]) {
       assert.deepEqual(Object.keys(slot).sort(), ['handle', 'missing', 'roleLabel', 'tenantRef'])
+    }
+  })
+})
+
+describe('persona readiness slots UI row model', () => {
+  test('ready slots render handle/role/tenant; gaps render a hint without nullable interpolation', () => {
+    const full = personaSlotRows(stratifiedPersonaSlots(TRIPLE))
+    assert.deepEqual(
+      full.map(r => [r.label, r.ready, r.value]),
+      [
+        ['Owner A', true, 'org_a_owner · Owner · org-a'],
+        ['Member A', true, 'org_a_member · Member · org-a'],
+        ['Owner B', true, 'org_b_owner · Owner · org-b'],
+      ],
+    )
+    const gaps = personaSlotRows(stratifiedPersonaSlots([TRIPLE[1]!]))
+    assert.equal(gaps[0]!.ready, true)
+    for (const row of gaps.slice(1)) {
+      assert.equal(row.ready, false)
+      assert.ok(row.hint.length > 0 && !/null|undefined/.test(row.value + row.hint))
     }
   })
 })

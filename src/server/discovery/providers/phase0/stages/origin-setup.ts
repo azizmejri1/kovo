@@ -16,9 +16,6 @@ import {
   selectStratifiedCrawlPersonas,
   type RankedPersona,
 } from '../../../../persona-privilege.ts'
-
-/** Re-exported from the single authoritative persona-stratification selector (`persona-privilege.ts`). */
-export { selectStratifiedCrawlPersonas }
 import type { EndpointRow } from '../../../../store.ts'
 import type { EndpointSource } from '../../../../../domain.ts'
 import {

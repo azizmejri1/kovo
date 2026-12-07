@@ -16,6 +16,7 @@ import {
 } from '../ui/dialog.tsx'
 import { EmptyState } from '../ui/empty-state.tsx'
 import { PersonaFormModal } from './PersonaFormModal.tsx'
+import { PersonaSlotsReadiness } from './PersonaSlotsReadiness.tsx'
 import type { PersonaTestState, ProjectLoaderData } from './types.ts'
 import { formatPersonaAuthBadge, safeHost } from './types.ts'
 
@@ -297,6 +298,8 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
           {notice}
         </p>
       )}
+
+      {personas.length > 0 && <PersonaSlotsReadiness slots={data.personaSlots} />}
 
       {personas.length > 0 ? (
         <div className="border-t border-line">
