@@ -23,6 +23,13 @@ import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { SlotNode, SlotValue } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import {
+  createKindIdRegistry,
+  learnKindIds,
+  resolveSlotId,
+  slotAmbiguity,
+  type KindIdScope,
+} from './trace-witness-kind-idmap.ts'
+import {
   extractBaselineObjectIds,
   isBindableCreateResponse,
   isValidBaselineId,
@@ -222,12 +229,13 @@ export function idRebindings(
   tpl: CompiledRequestTemplate,
   idMap: ReadonlyMap<string, string>,
   extra: readonly VariantBinding[] = [],
+  scope?: KindIdScope,
 ): VariantBinding[] {
   const out: VariantBinding[] = [...extra]
   for (const leaf of tpl.tree.leaves) {
     if (!isPatchableLeaf(leaf) || leaf.value == null || out.some(b => b.slotPath === leaf.path))
       continue
-    const next = idMap.get(String(leaf.value))
+    const next = scope ? resolveSlotId(tpl, leaf, idMap, scope) : idMap.get(String(leaf.value))
     if (next === undefined) continue
     const value: SlotValue =
       typeof leaf.value === 'number' && Number.isFinite(Number(next)) ? Number(next) : next
@@ -236,48 +244,20 @@ export function idRebindings(
   return out
 }
 
+/** Learn fresh ids from one replayed producer step, kind-scoped by its template (`learnKindIds`). */
 function learnIds(
   ctx: RoundCtx,
   rec: Readonly<HostExchangeFact>,
   fresh: Readonly<HostExchangeFact>,
-  key: string,
+  tpl: CompiledRequestTemplate,
+  key = tpl.operationKey,
 ) {
   const freshWalk = jsonLeaves(fresh.rawResponseBody, fresh.responseHeaders)
   const overLimit = leafLimitFailure(freshWalk, 'replayed victim setup', key)
   if (overLimit) return overLimit
+  const recLeaves = jsonLeaves(rec.rawResponseBody, rec.responseHeaders).leaves
   const pin = ctx.input.entitySlot ? jsonPointer(ctx.input.entitySlot) : ''
-  for (const [path, oldVal] of jsonLeaves(rec.rawResponseBody, rec.responseHeaders).leaves) {
-    const nextVal = freshWalk.leaves.get(path)
-    if (!nextVal || nextVal === oldVal || !oldVal || ctx.pinned.has(oldVal)) continue
-    if (pin && path === pin) {
-      ctx.idMap.set(oldVal, nextVal)
-      ctx.pinned.add(oldVal)
-      ctx.ambiguous.delete(oldVal)
-      continue
-    }
-    const prior = ctx.idMap.get(oldVal)
-    if (prior === undefined) {
-      ctx.idMap.set(oldVal, nextVal)
-      ctx.idPaths.set(oldVal, path)
-    } else if (prior !== nextVal) {
-      ctx.ambiguous.set(oldVal, [
-        ...(ctx.ambiguous.get(oldVal) ?? [ctx.idPaths.get(oldVal) ?? '']),
-        path,
-      ])
-    }
-  }
-  return null
-}
-
-function ambiguityOf(ctx: RoundCtx, tpl: CompiledRequestTemplate): WitnessReplayFailure | null {
-  for (const leaf of tpl.tree.leaves) {
-    if (!isPatchableLeaf(leaf) || leaf.value == null) continue
-    const paths = ctx.ambiguous.get(String(leaf.value))
-    if (paths) {
-      const msg = `${leaf.path} matches competing entity slots [${[...new Set(paths)].join(', ')}]; pass entitySlot`
-      return fail('entity_slot_ambiguous', msg, tpl.operationKey)
-    }
-  }
+  learnKindIds(ctx, recLeaves, freshWalk.leaves, tpl, pin)
   return null
 }
 
@@ -293,7 +273,7 @@ async function replayHop(
   )
   const sent = await transmit(
     ctx,
-    compileWith(hop.tpl, idRebindings(hop.tpl, ctx.idMap)),
+    compileWith(hop.tpl, idRebindings(hop.tpl, ctx.idMap, [], ctx)),
     hop.persona,
     inCreds,
   )
@@ -337,7 +317,7 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
   let setupId = ''
   const hopIds: string[] = []
   for (const s of plan.prelude) {
-    const amb = ambiguityOf(ctx, s.tpl)
+    const amb = slotAmbiguity(s.tpl, ctx)
     if (amb) return amb
     const k = plan.hops.indexOf(s)
     if (k >= 0) {
@@ -351,11 +331,11 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
     const fact =
       s === plan.anchor
         ? await replaySetupWithRecovery(ctx, plan, s, victimCanary, extra =>
-            idRebindings(s.tpl, ctx.idMap, extra),
+            idRebindings(s.tpl, ctx.idMap, extra, ctx),
           )
         : await send(
             ctx,
-            compileWith(s.tpl, idRebindings(s.tpl, ctx.idMap, seeds)),
+            compileWith(s.tpl, idRebindings(s.tpl, ctx.idMap, seeds, ctx)),
             s.persona,
             undefined,
             stepCreds(plan, s, s.persona),
@@ -366,9 +346,7 @@ async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: strin
       if (setupFailed) return setupFailed
       setupId = fact.exchangeId
     }
-    const overLimit = preludeStepLearnsIds(s.tpl)
-      ? learnIds(ctx, s.fact, fact, s.tpl.operationKey)
-      : null
+    const overLimit = preludeStepLearnsIds(s.tpl) ? learnIds(ctx, s.fact, fact, s.tpl) : null
     if (overLimit) return overLimit
   }
   return { setupId, hopIds }
@@ -386,12 +364,11 @@ function anonControl(probe: CompileVariantResult, canary: string | null): Compil
   )
 }
 
-function readbackFrame(
-  plan: TracePlan,
-  idMap: ReadonlyMap<string, string>,
-): CompileVariantResult | null {
-  if (plan.readback) return compileWith(plan.readback.tpl, idRebindings(plan.readback.tpl, idMap))
-  const target = compileWith(plan.terminal.tpl, idRebindings(plan.terminal.tpl, idMap))
+function readbackFrame(plan: TracePlan, ctx: RoundCtx): CompileVariantResult | null {
+  const rebind = (tpl: CompiledRequestTemplate) =>
+    compileWith(tpl, idRebindings(tpl, ctx.idMap, [], ctx))
+  if (plan.readback) return rebind(plan.readback.tpl)
+  const target = rebind(plan.terminal.tpl)
   if (plan.mode === 'read') return target
   if (plan.terminal.tpl.decoded.transport !== 'rest') return null
   return target.ok
@@ -453,7 +430,7 @@ async function runBaselinePrelude(
   if (isFailure(vFact)) return vFact
   const recId = secFk ? secFk.victimFkId : plan.baselineRead!.baselineId
   const idPath = secFk ? secFk.victimFkPath : plan.baselineRead!.baselineIdPath
-  const vLim = learnIds(ctx, base.victimBaseline.fact, vFact, plan.terminal.tpl.operationKey)
+  const vLim = learnIds(ctx, base.victimBaseline.fact, vFact, vTpl, plan.terminal.tpl.operationKey)
   if (vLim) return vLim
   const leafId = idPath
     ? jsonLeaves(vFact.rawResponseBody, vFact.responseHeaders).leaves.get(idPath)
@@ -561,6 +538,7 @@ async function runRound(
     idPaths: new Map(),
     ambiguous: new Map(),
     pinned: new Set(),
+    kindIds: createKindIdRegistry(),
     caps: new Map(),
     sealedHopCreds: new Map(),
     recovery,
@@ -603,12 +581,14 @@ async function runRound(
     if (setupId) arms.victim_setup = setupId
     hopIds = pre.hopIds
   }
-  const ambiguous = ambiguityOf(ctx, plan.terminal.tpl)
+  const ambiguous =
+    slotAmbiguity(plan.terminal.tpl, ctx) ??
+    (!plan.baselineRead && plan.readback ? slotAmbiguity(plan.readback.tpl, ctx) : null)
   if (ambiguous) return ambiguous
-  const ids = idRebindings(plan.terminal.tpl, ctx.idMap)
+  const ids = idRebindings(plan.terminal.tpl, ctx.idMap, [], ctx)
   const mutation = selectMutationCanaryBinding(plan, ids, mutationCanary)
   let probe = compileWith(plan.terminal.tpl, [...ids, ...mutation])
-  const readback = plan.baselineRead ? null : readbackFrame(plan, ctx.idMap)
+  const readback = plan.baselineRead ? null : readbackFrame(plan, ctx)
   const rbPersona = plan.secondaryFk
     ? (plan.secondaryFk.readback?.persona ?? plan.terminal.persona)
     : plan.victimPersona

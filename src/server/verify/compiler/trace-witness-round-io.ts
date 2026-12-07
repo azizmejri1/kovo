@@ -12,6 +12,7 @@ import {
   type VariantBinding,
 } from '../../protocol/request-compiler.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
+import type { KindIdRegistry } from './trace-witness-kind-idmap.ts'
 import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
 import { recordRoundExchange, type RoundCapabilityFacts } from './trace-witness-round-recorder.ts'
 import {
@@ -42,6 +43,8 @@ export interface RoundCtx {
   readonly idPaths: Map<string, string>
   readonly ambiguous: Map<string, string[]>
   readonly pinned: Set<string>
+  /** Kind-scoped id rebindings (`project=1` vs `export=1`) learned alongside the flat `idMap`. */
+  readonly kindIds: KindIdRegistry
   readonly caps: Map<string, string>
   readonly sealedHopCreds: Map<string, string>
   /** Cross-round setup recovery learned by `replaySetupWithRecovery` (scoped to one replay call). */
