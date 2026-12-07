@@ -19,6 +19,7 @@ import {
   serverDefaultedEnums, stableJson, type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 import { evaluateBoundaryWitness } from './boundary-witness.ts'
+import { createdObjectIdForProbe } from './tenancy-created-id.ts'
 import { assessPeerIsolation, assessPeerTier, assessUnauthClaim, assessUnauthPrivateWitness } from './tenancy-peer-unauth.ts'
 import { walkJsonLeaves } from '../wire-leaves.ts'
 import {
@@ -354,7 +355,9 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor unverified', ev)
   const uc = unauth && assessUnauthClaim(anchor, anchorFact, probe, probeFact, input)
   if (uc) return fail(uc, 'unauth', ev)
+  // R3-05 W10: non-echoing cross-tenant read setup creates bind their created id structurally (tenancy-created-id.ts).
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
+    ?? (mode === 'read' && !peer && !unauth ? createdObjectIdForProbe(anchorFact, probe, probeFact, input.victimCanary) : null)
   const team = (mode === 'read' && !isBaseline && !peer && !unauth && serverDefaultedEnums(graph, pending, anchorFact, probeFact, anchor)) || null
   if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId, team)) {
     return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)

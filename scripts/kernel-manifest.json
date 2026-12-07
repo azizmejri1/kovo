@@ -44,6 +44,7 @@
     "src/server/kernel/oracles/temporal-revocation.ts",
     "src/server/kernel/oracles/tenancy-canary.ts",
     "src/server/kernel/oracles/tenancy-context-swap.ts",
+    "src/server/kernel/oracles/tenancy-created-id.ts",
     "src/server/kernel/oracles/tenancy-peer-unauth.ts",
     "src/server/kernel/oracles/tenancy-secondary-fk.ts",
     "src/server/kernel/oracles/tenancy-visibility.ts",
@@ -591,6 +592,16 @@
     },
     {
       "file": "src/server/kernel/oracles/tenancy-context-swap.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/tenancy-created-id.ts",
       "reasons": [
         "call_graph_reachable"
       ],
