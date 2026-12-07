@@ -135,8 +135,6 @@ export interface LosslessAnchorLedger {
   snapshot(): LosslessAnchors
 }
 
-const VERIFY_TOOLS: ReadonlySet<string> = new Set(['verify_finding', 'verify_claim', 'kovo_verify'])
-const isVerifyTool = (tool: string): boolean => VERIFY_TOOLS.has(tool) || tool.startsWith('prove_')
 const strOf = (v: unknown): string | undefined =>
   typeof v === 'string' && v.trim() ? v.trim() : undefined
 const idOf = (v: unknown): string | undefined => {
@@ -251,8 +249,8 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
           const opKey = last ? (nodeOpKey(last, args) ?? '*') : '*'
           addHandle({ id: runId, kind: 'script', opKey })
         }
-        const rejected = result.verified === false || result.confirmed === false
-        if (isVerifyTool(e.tool) && rejected) {
+        // Verdict-shaped results only (verify / prove tools carry `verified` / `confirmed`); tool-name agnostic.
+        if (result.verified === false || result.confirmed === false) {
           const failedStage =
             strOf(result.failureCode) ?? strOf(result.failedStage) ?? strOf(result.error) ?? 'rejected'
           const reasonCode = strOf(result.rejectedBy) ?? strOf(result.errorCode) ?? failedStage

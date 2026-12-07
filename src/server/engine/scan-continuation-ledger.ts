@@ -10,14 +10,14 @@
  * Only `exhausted_structural` pairs are skipped: the worker answers a re-submission with a typed host refusal WITHOUT
  * executing it. Purely budgetary: the confirmation kernel is never consulted or bypassed here.
  *
- * Storage: `node:sqlite` with WAL + `BEGIN IMMEDIATE` upserts. A run gets one ledger per swarm blackboard
+ * Storage: `ScanContinuationRepo` (`storage/repos`, literal SQL, WAL + `BEGIN IMMEDIATE` upserts). A run gets one ledger per swarm blackboard
  * (`scanContinuationLedgerFor`), in-memory by default; a host that supplies a file path (`openScanContinuationLedger`)
  * makes it durable across continuation scans. Rows are bounded by the duration-scaled `maxObservations` budget; a
  * refused row is counted (`truncated`), never silent.
  */
 import { createHash } from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
 import { resolveDurationScaledRunBudgets } from '../core/budgets/run-safety-budgets-run-scale.ts'
+import { ScanContinuationRepo } from '../storage/repos/scan-continuation-repo.ts'
 import { parseToolSummary } from './tools/registry.ts'
 
 export type ContinuationOutcome = 'confirmed' | 'exhausted_structural' | 'transient_retryable'
@@ -102,52 +102,24 @@ const isOutcome = (v: unknown): v is ContinuationOutcome =>
   v === 'confirmed' || v === 'exhausted_structural' || v === 'transient_retryable'
 
 export class ScanContinuationLedger {
-  private readonly db: DatabaseSync
+  private readonly repo: ScanContinuationRepo
   private readonly scope: string
   private readonly maxRows: number
   private readonly now: () => number
   private recorded = 0
   private skipped = 0
   private truncated = 0
-  private closed = false
 
   constructor(options: ScanContinuationLedgerOptions = {}) {
-    this.db = new DatabaseSync(options.path ?? ':memory:')
+    this.repo = new ScanContinuationRepo(options.path)
     this.scope = options.scope ?? 'run'
     this.now = options.now ?? Date.now
     this.maxRows = resolveDurationScaledRunBudgets(options).budgets.maxObservations
-    if (options.path && options.path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL')
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS scan_continuation_outcomes (' +
-        'scope TEXT NOT NULL, operation_key TEXT NOT NULL, oracle TEXT NOT NULL, outcome TEXT NOT NULL, ' +
-        'fingerprint TEXT NOT NULL, attempts INTEGER NOT NULL, reason_code TEXT, updated_at INTEGER NOT NULL, ' +
-        'PRIMARY KEY (scope, operation_key, oracle))',
-    )
   }
 
   private row(operationKey: string, oracle: string): ContinuationRow | undefined {
-    const raw = this.db
-      .prepare(
-        'SELECT operation_key, oracle, outcome, fingerprint, attempts, reason_code FROM scan_continuation_outcomes ' +
-          'WHERE scope = ? AND operation_key = ? AND oracle = ?',
-      )
-      .get(this.scope, norm(operationKey), norm(oracle)) as Record<string, unknown> | undefined
-    if (!raw || !isOutcome(raw.outcome)) return undefined
-    return {
-      operationKey: String(raw.operation_key),
-      oracle: String(raw.oracle),
-      outcome: raw.outcome,
-      fingerprint: String(raw.fingerprint),
-      attempts: Number(raw.attempts),
-      reasonCode: typeof raw.reason_code === 'string' ? raw.reason_code : null,
-    }
-  }
-
-  private count(): number {
-    const raw = this.db
-      .prepare('SELECT COUNT(*) AS n FROM scan_continuation_outcomes WHERE scope = ?')
-      .get(this.scope) as { n?: number } | undefined
-    return Number(raw?.n ?? 0)
+    const raw = this.repo.get(this.scope, norm(operationKey), norm(oracle))
+    return raw && isOutcome(raw.outcome) ? { ...raw, outcome: raw.outcome } : undefined
   }
 
   /** Upsert one outcome inside a `BEGIN IMMEDIATE` transaction (monotone precedence; bounded row count). */
@@ -155,34 +127,29 @@ export class ScanContinuationLedger {
     const opKey = norm(input.operationKey) || '*'
     const oracle = norm(input.oracle) || 'auto'
     const reason = input.reasonCode?.slice(0, 96) ?? null
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    const res = this.repo.transaction((): ContinuationRecordResult => {
       const prev = this.row(opKey, oracle)
-      if (!prev && this.count() >= this.maxRows) {
-        this.db.exec('COMMIT')
-        this.truncated += 1
+      if (!prev && this.repo.count(this.scope) >= this.maxRows) {
         const fingerprint = continuationFingerprint(this.scope, opKey, oracle, input.outcome)
         return { outcome: input.outcome, fingerprint, stored: false, upgraded: false }
       }
       const keep = prev && OUTCOME_RANK[prev.outcome] > OUTCOME_RANK[input.outcome]
       const outcome = keep ? prev.outcome : input.outcome
       const fingerprint = continuationFingerprint(this.scope, opKey, oracle, outcome)
-      this.db
-        .prepare(
-          'INSERT INTO scan_continuation_outcomes (scope, operation_key, oracle, outcome, fingerprint, attempts, ' +
-            'reason_code, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (scope, operation_key, oracle) ' +
-            'DO UPDATE SET outcome = excluded.outcome, fingerprint = excluded.fingerprint, ' +
-            'attempts = attempts + 1, reason_code = COALESCE(excluded.reason_code, reason_code), ' +
-            'updated_at = excluded.updated_at',
-        )
-        .run(this.scope, opKey, oracle, outcome, fingerprint, keep ? prev.reasonCode : reason, this.now())
-      this.db.exec('COMMIT')
-      this.recorded += 1
+      this.repo.upsert({
+        scope: this.scope,
+        operationKey: opKey,
+        oracle,
+        outcome,
+        fingerprint,
+        reasonCode: keep ? prev.reasonCode : reason,
+        updatedAt: this.now(),
+      })
       return { outcome, fingerprint, stored: true, upgraded: !!prev && prev.outcome !== outcome }
-    } catch (err) {
-      this.db.exec('ROLLBACK')
-      throw err
-    }
+    })
+    if (res.stored) this.recorded += 1
+    else this.truncated += 1
+    return res
   }
 
   lookup(operationKey: string, oracle: string): ContinuationRow | undefined {
@@ -200,13 +167,8 @@ export class ScanContinuationLedger {
   }
 
   stats(): ContinuationLedgerStats {
-    const rows = this.db
-      .prepare(
-        'SELECT outcome, COUNT(*) AS n FROM scan_continuation_outcomes WHERE scope = ? GROUP BY outcome',
-      )
-      .all(this.scope) as Array<{ outcome?: unknown; n?: number }>
     const byOutcome = { confirmed: 0, exhausted_structural: 0, transient_retryable: 0 }
-    for (const r of rows) if (isOutcome(r.outcome)) byOutcome[r.outcome] = Number(r.n ?? 0)
+    for (const r of this.repo.outcomeCounts(this.scope)) if (isOutcome(r.outcome)) byOutcome[r.outcome] = r.n
     return {
       rows: byOutcome.confirmed + byOutcome.exhausted_structural + byOutcome.transient_retryable,
       recorded: this.recorded,
@@ -218,9 +180,7 @@ export class ScanContinuationLedger {
   }
 
   close(): void {
-    if (this.closed) return
-    this.closed = true
-    this.db.close()
+    this.repo.close()
   }
 }
 
