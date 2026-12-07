@@ -27,6 +27,8 @@ const FACADE_RUNTIME_EXPORTS = [
   'AUDITOR_DRY_STREAK_NUDGE_TURNS',
   'AUDITOR_NUDGE_SEED_LIMIT',
   'AUDITOR_REFUSAL_TARGET_LIMIT',
+  'AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX',
+  'AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS',
   'ASSISTANT_TURN_THINKING_MAX_CHARS',
   'BRANCH_COMPACTION_BUDGET',
   'BRANCH_ECONOMY_DEFAULTS',
@@ -89,6 +91,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'STARTUP_CONCURRENCY_DEFAULTS',
   'STARTUP_CONCURRENCY_ENV_KEYS',
   'STARTUP_CONCURRENCY_HARD_CEILINGS',
+  'SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS',
   'SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX',
   'SWARM_MAX_BLUEPRINT_UNITS',
   'SWARM_MAX_OPS_PER_PROTOCOL_UNIT',
@@ -112,6 +115,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'SECONDARY_FK_SCAN_BUDGETS',
   'RSC_FLIGHT_PROJECTION_BUDGETS',
   'WITNESS_REPLAY_RECOVERY_BUDGETS',
+  'WITNESS_CAPTURED_READBACK_MAX_CANDIDATES',
   'WORKING_SET_MEMO_BUDGET',
   'classifyTargetClass',
   'classifyTargetLoadStatus',
@@ -344,6 +348,20 @@ test('auditor emission-steering seed display caps live in the swarm budgets modu
   assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, 5)
   assert.equal(budgets.AUDITOR_NUDGE_SEED_LIMIT, swarmBudgets.AUDITOR_NUDGE_SEED_LIMIT)
   assert.equal(budgets.AUDITOR_REFUSAL_TARGET_LIMIT, swarmBudgets.AUDITOR_REFUSAL_TARGET_LIMIT)
+})
+
+test('swarm family-steering, blueprint shape, and captured-readback ceilings ride the facade unchanged', () => {
+  for (const key of [
+    'AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX',
+    'AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS',
+    'SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS',
+    'WITNESS_CAPTURED_READBACK_MAX_CANDIDATES',
+  ] as const) {
+    assert.equal(budgets[key], swarmBudgets[key], key)
+    assert.ok(Number.isSafeInteger(budgets[key]) && budgets[key] > 0, key)
+  }
+  assert.equal(budgets.WITNESS_CAPTURED_READBACK_MAX_CANDIDATES, 128)
+  assert.equal(budgets.TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate, 4)
 })
 
 test('witness replay recovery + RSC Flight projection ceilings live in the witness budgets module and ride the facade', () => {

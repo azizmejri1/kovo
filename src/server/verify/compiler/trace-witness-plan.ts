@@ -54,6 +54,7 @@ import {
   type AuxCredMintStep,
 } from './trace-witness-cred-mints.ts'
 import { discoverTenantHeaders, templateOf } from './trace-witness-tenant-headers.ts'
+import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   gatherVictimReadbackEcho,
@@ -187,6 +188,8 @@ export interface ReplayTraceInput {
   readonly emit?: (event: WitnessReplaysExecutedEvent) => void
   /** Secret-free planner counters (`verify.witness_replay.response_leaf_truncated.<stage>`). */
   readonly emitTelemetryCounter?: (event: VerifyTelemetryCounterEvent) => void
+  /** Plane-1 captured working reads: readback templates when no cited / logged read qualifies (replayed live). */
+  readonly capturedReadTemplates?: () => readonly CapturedReadTemplate[]
 }
 
 export interface TraceStep {
@@ -280,11 +283,11 @@ function uncitedSteps(
   cited: ReadonlySet<string>,
   allow: ReadonlySet<string> | undefined,
   keep: (f: Readonly<HostExchangeFact>) => boolean,
+  actorOk: (actor: string) => boolean = a => a !== terminal.persona,
 ): TraceStep[] {
   const out: TraceStep[] = []
   for (const f of input.sourceLog.orderedExchanges()) {
-    const ok =
-      typeof f.actor === 'string' && f.actor !== terminal.persona && input.personas.has(f.actor)
+    const ok = typeof f.actor === 'string' && actorOk(f.actor) && input.personas.has(f.actor)
     if (ok && !cited.has(f.exchangeId) && keep(f))
       out.push({ fact: f, persona: f.actor as string, tpl: templateOf(f, allow) })
   }
@@ -306,20 +309,33 @@ function pickReadback(
   sharedParentIds: readonly string[] = [],
 ): TraceStep | null {
   const citedIds = new Set(steps.map(s => s.fact.exchangeId))
+  const sameTenantAsTerminal = sameTenant(input, victimPersona, terminal.persona)
+  const peers = sameTenantAsTerminal
+    ? new Set([...input.personas.keys()].filter(p => sameTenant(input, p, victimPersona)))
+    : new Set([victimPersona])
   let loggedCache: TraceStep[] | null = null
   const loggedAll = (): TraceStep[] =>
-    (loggedCache ??= uncitedSteps(input, terminal, citedIds, allow, f => f.actor === victimPersona))
+    (loggedCache ??= uncitedSteps(
+      input,
+      terminal,
+      citedIds,
+      allow,
+      () => true,
+      a => peers.has(a),
+    ))
   return selectWitnessReadback({
     steps,
     terminal,
     setup,
     victimPersona,
-    sameTenantAsTerminal: sameTenant(input, victimPersona, terminal.persona),
+    sameTenantAsTerminal,
+    sameTenantPersonas: peers,
     seedValues,
     boundValues,
     sharedParentIds,
     loggedAll,
     onTruncated: leafSinkOf(input),
+    capturedReadback: pick => pickCapturedReadback(input, { terminal, allow, ...pick }),
   })
 }
 

@@ -25,8 +25,8 @@ import {
   type TraceStep,
 } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import { bestFamilyRead } from '../src/server/verify/compiler/trace-witness-readback-family.ts'
 import {
-  bestFamilyRead,
   carriedRequestText,
   seedSlotsOf,
 } from '../src/server/verify/compiler/trace-witness-seed-slots.ts'

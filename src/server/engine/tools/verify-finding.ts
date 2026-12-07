@@ -229,19 +229,22 @@ export interface VerifyFindingDeps extends VerifyFindingHostClaimDeps {
   readonly personaLedger?: ReplayTraceInput['personaLedger']
   /** Observed tenant-context header names forwarded on every witness arm. */
   readonly observedTenantHeaders?: readonly string[]
+  /** Plane-1 captured working reads forwarded to witness replay as readback templates (re-executed live). */
+  readonly capturedReadTemplates?: ReplayTraceInput['capturedReadTemplates']
   readonly emit?: (event: VerifyFindingSeamEvent) => void
   /** Fresh diagnostic KIS sink per RBAC kernel evaluation (C19 review-lead tap input); never alters a verdict. */
   readonly kisSink?: () => V11KisSink | undefined
 }
 
 /**
- * Production (live seam) deps: the run's entity factory, persona ledger, observed tenant headers, personas and
- * allowed origins are REQUIRED (explicit `null` / `[]` when absent) so no live caller can silently drop them.
+ * Production (live seam) deps: the run's entity factory, persona ledger, observed tenant headers, captured read
+ * templates, personas and allowed origins are REQUIRED (explicit `null` / `[]` when absent) so no live caller can silently drop them.
  */
 export type LiveVerifyFindingDeps = VerifyFindingDeps & {
   readonly entityFactory: NonNullable<VerifyFindingDeps['entityFactory']> | null
   readonly personaLedger: NonNullable<VerifyFindingDeps['personaLedger']> | null
   readonly observedTenantHeaders: readonly string[]
+  readonly capturedReadTemplates: NonNullable<VerifyFindingDeps['capturedReadTemplates']>
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly allowedOrigins: readonly string[]
 }
@@ -620,6 +623,7 @@ async function settleWitnessReplay(
       : {}),
     ...(deps.personaLedger ? { personaLedger: deps.personaLedger } : {}),
     ...(deps.entityFactory ? { entityFactory: deps.entityFactory } : {}),
+    ...(deps.capturedReadTemplates ? { capturedReadTemplates: deps.capturedReadTemplates } : {}),
     ...(args.entitySlot?.trim() ? { entitySlot: args.entitySlot.trim() } : {}),
     ...(deps.privilegedPersona ? { privilegedPersona: deps.privilegedPersona } : {}),
     ...(oracle ? { oracle } : {}),

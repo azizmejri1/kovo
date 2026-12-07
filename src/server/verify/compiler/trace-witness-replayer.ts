@@ -54,6 +54,7 @@ import {
   nextActionReadEchoedSeeds,
 } from './trace-witness-seed-slots.ts'
 import {
+  canReuseControlScalarForAnon,
   selectMutationCanaryBinding,
   witnessSecondaryFkScanSink,
 } from './trace-witness-slot-helpers.ts'
@@ -129,8 +130,16 @@ function plansNextActionRead(plan: TracePlan): boolean {
  * state-deletion (`delete`), so the untouched kernel proves the victim seed disappeared from the before/after readback
  * instead of a false field-write proof. `secondary_fk_write` and setup-free RBAC keep their own lanes.
  */
-function plansDestructiveStateDeletion(plan: TracePlan): boolean {
+function plansDestructiveStateDeletion(plan: TracePlan, input: ReplayTraceInput): boolean {
+  // Same-tenant RBAC writes (`victim_seed` / factory seed included) keep their write lane: only a cross-tenant
+  // `tenancy_canary` id-only write is a destructive state-deletion proof.
+  const tenant = (p: string) => normTenant(input.personas.get(p)?.tenantRef)
+  const sameTenant =
+    tenant(plan.victimPersona) !== '' &&
+    tenant(plan.victimPersona) === tenant(plan.terminal.persona)
   return (
+    input.oracle !== 'intra_tenant_rbac_bfla' &&
+    !sameTenant &&
     plan.mode === 'write' &&
     !plan.secondaryFk &&
     plan.witnessMode !== 'rbac_setup_free' &&
@@ -571,11 +580,20 @@ async function runRound(
   const rbPersona = plan.secondaryFk
     ? (plan.secondaryFk.readback?.persona ?? plan.terminal.persona)
     : plan.victimPersona
-  const anon = anonControl(probe, plan.anonKeepsMutation ? null : mutationCanary)
+  const control = mutation.length > 0 ? compileWith(plan.terminal.tpl, ids) : probe
+  // Anon control on the privileged control's recorded schema-valid scalar (a pre-guard validator would 400 a synthetic
+  // placeholder); the canary is still stripped and credentials dropped either way.
+  const reuseControl =
+    mutation.length > 0 &&
+    !plan.anonKeepsMutation &&
+    canReuseControlScalarForAnon(plan.terminal.tpl, mutation)
+  const anon = anonControl(
+    reuseControl ? control : probe,
+    plan.anonKeepsMutation ? null : mutationCanary,
+  )
   const termVals = carriedValues([plan.terminal])
   const consumed = [...ctx.caps].filter(([v]) => termVals.has(v)).map(([, h]) => h)
   const steps: Array<[WitnessArm | null, CompileVariantResult | null, string | null]> = []
-  const control = mutation.length > 0 ? compileWith(plan.terminal.tpl, ids) : probe
   // Mode 3 victim readback pair: when the primary readback runs as the attacker, the victim also re-reads its anchor
   // collection around the probe, so a child row persisted only under the victim parent still has a before/after pair
   // (the kernel's `isVictimReadback` arm). Unrecorded as an arm: the plan resolver selects pairs from the fact log.
@@ -606,7 +624,9 @@ async function runRound(
   steps.push(['attacker_probe', probe, plan.terminal.persona])
   if (plan.mode !== 'read') steps.push(['readback_after', readback, rbPersona])
   if (victimRb) steps.push([null, victimRb, plan.victimPersona])
-  if (!isDelete) steps.push(['anon_control', anon, null])
+  // RBAC delete brackets the probe: a `whitebox_guard` premise binds a post-probe denial, a delete-effect premise
+  // (`org_delete`) a pre-probe one; denied (non-2xx) anon exchanges never count as intervening mutations.
+  if (!isDelete || rbac) steps.push(['anon_control', anon, null])
   for (const [arm, frame, persona] of steps) {
     if (!frame) {
       const msg = `no protocol-safe ${arm} frame for ${plan.terminal.tpl.decoded.transport} write ${plan.terminal.tpl.operationKey}`
@@ -649,7 +669,7 @@ export async function replayTraceWithHostCanaries(
   if (isFailure(planned)) return planned
   const plan: TracePlan = plansNextActionRead(planned)
     ? { ...planned, mode: 'read' }
-    : plansDestructiveStateDeletion(planned)
+    : plansDestructiveStateDeletion(planned, input)
       ? { ...planned, mode: 'delete' }
       : planned
   const tOf = (h: string | null) => input.personas.get(h ?? '')?.tenantRef ?? ''
