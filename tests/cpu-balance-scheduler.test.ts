@@ -328,17 +328,17 @@ describe('pool-scheduler: heavy-process matchers', () => {
     'sh -c KOVO_POOL_PROBE=1 worker-gate',
   ].join('\n')
 
-  it('remote awk counts tsx, oxfmt, esbuild, worker-gate, run-fast-tests, run-static-checks (not the probe)', () => {
+  it('remote awk counts tsx, oxfmt, worker-gate, run-fast-tests, run-static-checks (not the probe or esbuild --service)', () => {
     const r = spawnSync('awk', [pool.REMOTE_HEAVY_PROC_AWK], { input: PS, encoding: 'utf8' })
     assert.equal(r.status, 0, r.stderr)
-    assert.equal(r.stdout.trim(), '6')
+    assert.equal(r.stdout.trim(), '5')
   })
 
   it('local countHeavyProcesses matches the same tools', () => {
     const c = pool.countHeavyProcesses(PS.split('\n').slice(0, 7).join('\n'))
-    assert.equal(c.tooling, 3)
+    assert.equal(c.tooling, 2)
     assert.equal(c.gate, 3)
-    assert.equal(c.total, 6)
+    assert.equal(c.total, 5)
   })
 })
 

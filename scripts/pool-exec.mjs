@@ -5,13 +5,17 @@
  * Usage:
  *   node scripts/pool-exec.mjs --job <kind> [--repo <dir>] [--node auto|local|<host>]
  *     [--remote-repo <dir>] [--caller <name>] [--ttl-sec <n>] [--wait-sec <n>]
- *     [--no-dirty] [--no-daemon] [--ssh-timeout-ms <ms>] -- <command...>
+ *     [--no-dirty] [--no-daemon] [--ssh-timeout-ms <ms>] [--pull-artifact <remoteRel>:<localPath>]...
+ *     [--oss-mirror <https-url>@<sha>] -- <command...>
  *
  * Acquires a compute lease from pool-daemon (falling back to direct pool-scheduler.mjs if the
  * daemon is unavailable). On `local`, executes directly. On a remote node (e.g. kovo-worker-1),
  * ships HEAD via secret-free git bundle + optional dirty working-tree patch via scp, executes
  * inside an isolated temp worktree under ~/guardian-lab/repo with symlinked node_modules,
  * streams stdout/stderr live, cleans up, releases the lease, and exits with the exact exit code.
+ * `--pull-artifact` copies worktree files back (SQLite WAL checkpointed, SHA-256 verified before the remote temp
+ * dir is removed; scripts/lib/pool-artifact-pull.mjs). `--oss-mirror` pre-hydrates a shared read-only source
+ * mirror on the placed node and exports it as KOVO_OSS_MIRROR_DIR (scripts/lib/oss-mirror-cache.mjs).
  *
  * Also exports deterministic 2-box shard planning & fail-closed aggregation helpers used by
  * `scripts/run-fast-tests.sh --pool`.
@@ -56,6 +60,8 @@ import {
   heartbeatLease,
   releaseLease,
 } from './pool-daemon.mjs'
+import { artifactExit, buildArtifactStageScript, parsePullArtifact, pullLocalArtifacts, pullRemoteArtifacts } from './lib/pool-artifact-pull.mjs'
+import { MIRROR_ENV, buildMirrorHydrateScript, ensureMirror, mirrorDirExpr, parseMirrorSpec } from './lib/oss-mirror-cache.mjs'
 
 const NODE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 const REMOTE_TMP_RE = /^\/[A-Za-z0-9._/@+-]+(?:\/[A-Za-z0-9._/@+-]+)*$/
@@ -66,10 +72,15 @@ const REMOTE_NODE_MODULES_MARKER = '__KOVO_REMOTE_NM__='
 export const USAGE = `Usage:
   node scripts/pool-exec.mjs --job <kind> [--repo <dir>] [--node auto|local|<host>]
       [--remote-repo <dir>] [--caller <name>] [--ttl-sec <n>] [--wait-sec <n>]
-      [--no-dirty] [--no-daemon] [--ssh-timeout-ms <ms>] -- <command...>
+      [--no-dirty] [--no-daemon] [--ssh-timeout-ms <ms>] [--pull-artifact <remoteRel>:<localPath>]...
+      [--oss-mirror <https-url>@<sha>] -- <command...>
 
 Runs <command...> transparently on the highest-headroom compute pool node via pool-daemon
 (or pool-scheduler.mjs fallback), shipping HEAD + optional dirty diff patch over git bundle + scp.
+--pull-artifact (repeatable): worktree-relative file copied back after the command (SQLite WAL checkpointed,
+  SHA-256 verified, then the remote temp dir is removed); a failed pull turns a green command into exit 1.
+--oss-mirror: hydrate $HOME/.cache/kovo/oss-mirrors/<slug>/<sha> on the placed node (read-only, shared) and
+  export it to the command as ${MIRROR_ENV}.
 `
 
 function execFilePromise(cmd, args, { cwd, env, timeoutMs, maxBuffer = 32 * 1024 * 1024 } = {}) {
@@ -104,6 +115,16 @@ function spawnStreaming(cmd, args, { cwd, env, stdout = process.stdout, stderr =
   })
 }
 
+/** Re-throw artifact / mirror spec errors as usage errors (exit 2). */
+function specOrUsage(parse) {
+  try {
+    return parse()
+  } catch (err) {
+    if (err instanceof PoolConfigError) throw err
+    throw new PoolConfigError(err?.message ?? String(err))
+  }
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     job: DEFAULT_JOB_KIND,
@@ -117,6 +138,8 @@ export function parseCliArgs(argv) {
     useDaemon: true,
     sshTimeoutMs: DEFAULT_SSH_TIMEOUT_MS,
     help: false,
+    pullArtifacts: [],
+    ossMirror: null,
     command: [],
   }
   let dashDash = -1
@@ -146,6 +169,8 @@ export function parseCliArgs(argv) {
     else if (flag === '--caller') opts.caller = take()
     else if (flag === '--no-dirty') opts.shipDirty = false
     else if (flag === '--no-daemon') opts.useDaemon = false
+    else if (flag === '--pull-artifact') opts.pullArtifacts.push(specOrUsage(() => parsePullArtifact(take())))
+    else if (flag === '--oss-mirror') opts.ossMirror = specOrUsage(() => parseMirrorSpec(take()))
     else if (flag === '--ttl-sec') {
       const n = Number(take())
       if (!Number.isFinite(n) || n < 1 || n > 3600) throw new PoolConfigError('--ttl-sec must be 1..3600')
@@ -234,6 +259,8 @@ export function buildRemoteExecScript({
   hasBundle = false,
   hasDirtyPatch = false,
   poolEnv = {},
+  artifacts = [],
+  mirror = null,
 } = {}) {
   const repoExpr = remotePathExpr(remoteRepoDir)
   const validSha = validateSha(sha, 'sha')
@@ -257,7 +284,8 @@ export function buildRemoteExecScript({
     '  git -C "$REMOTE_REPO" worktree remove --force "$WT" >/dev/null 2>&1 || rm -rf "$WT" >/dev/null 2>&1 || true',
     '  git -C "$REMOTE_REPO" worktree prune >/dev/null 2>&1 || true',
     `  git -C "$REMOTE_REPO" update-ref -d ${shellQuote(transferRef)} >/dev/null 2>&1 || true`,
-    '  rm -rf "$REMOTE_TMP" >/dev/null 2>&1 || true',
+    // Staged artifacts outlive the worktree; pool-exec removes $REMOTE_TMP after verifying their SHA-256.
+    `  ${artifacts.length ? ':' : 'rm -rf "$REMOTE_TMP" >/dev/null 2>&1 || true'}`,
     '  exit "$rc"',
     '}',
     'trap cleanup EXIT',
@@ -275,6 +303,12 @@ export function buildRemoteExecScript({
   if (hasDirtyPatch) {
     lines.push('git -C "$WT" apply --binary --whitespace=nowarn "$REMOTE_TMP/dirty.patch"')
   }
+  if (mirror) {
+    lines.push(
+      `${buildMirrorHydrateScript(mirror)} >&2 || { rc=$?; echo "[pool-exec] oss mirror hydrate failed (exit $rc)" >&2; exit "$rc"; }`,
+      `export ${MIRROR_ENV}=${mirrorDirExpr(mirror)}`,
+    )
+  }
   lines.push(
     'export KOVO_REMOTE_TMP="$REMOTE_TMP"',
     ...envExports,
@@ -282,6 +316,7 @@ export function buildRemoteExecScript({
     'set +e',
     `bash -c ${shellQuote(commandShell)}`,
     'cmd_rc=$?',
+    ...buildArtifactStageScript(artifacts),
     'exit "$cmd_rc"',
   )
   return lines.join('\n')
@@ -293,6 +328,23 @@ async function runLocalCommand(commandArgs, { repoDir, env, poolEnv, stdout, std
     return streamCmd('bash', ['-c', commandArgs[0]], { cwd: repoDir, env: childEnv, stdout, stderr })
   }
   return streamCmd(commandArgs[0], commandArgs.slice(1), { cwd: repoDir, env: childEnv, stdout, stderr })
+}
+
+/** Local placement: optional mirror hydrate, the command, then verified artifact copies -> { exitCode, ... }. */
+async function runLocalJob(commandArgs, { job, extraEnv, pullArtifacts, ossMirror, deps, ...io }) {
+  const poolEnv = { ...extraEnv, KOVO_POOL_NODE: 'local', KOVO_POOL_REMOTE: '0', KOVO_POOL_JOB_KIND: job }
+  if (ossMirror) {
+    const m = await (deps.ensureMirror ?? ensureMirror)(ossMirror, { env: io.env })
+    if (!m.ok) {
+      io.stderr?.write?.(`[pool-exec] oss mirror hydrate failed: ${m.error}\n`)
+      return { exitCode: 1, reason: 'oss_mirror_failed' }
+    }
+    poolEnv[MIRROR_ENV] = m.dir
+  }
+  const res = await runLocalCommand(commandArgs, { ...io, poolEnv })
+  const pulled = pullArtifacts.length ? await pullLocalArtifacts(io.repoDir, pullArtifacts) : null
+  const folded = artifactExit(typeof res.code === 'number' ? res.code : 1, pulled)
+  return { exitCode: folded.exitCode, ...(pulled ? { artifacts: pulled } : {}), ...(folded.reason ? { reason: folded.reason } : {}) }
 }
 
 async function shipBundleIfNeeded({
@@ -361,6 +413,8 @@ async function runRemoteCommand({
   shipDirty,
   extraFiles = [],
   extraEnv = {},
+  artifacts = [],
+  mirror = null,
   sshTimeoutMs,
   env,
   stdout,
@@ -474,14 +528,23 @@ async function runRemoteCommand({
       hasBundle: shipped.hasBundle,
       hasDirtyPatch,
       poolEnv,
+      artifacts,
+      mirror,
     })
     const runRes = await streamCmd(
       sshBin,
       ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, script],
       { env, stdout, stderr },
     )
-    const exitCode = typeof runRes.code === 'number' ? runRes.code : 1
+    const pullDeps = { sshProbe, execCmd, scpBin, sshTimeoutMs, env }
+    const pulled = artifacts.length
+      ? await pullRemoteArtifacts({ host, remoteTmp: preflight.remoteTmp, artifacts, connectSec }, pullDeps)
+      : null
+    const folded = artifactExit(typeof runRes.code === 'number' ? runRes.code : 1, pulled)
+    const exitCode = folded.exitCode
     return {
+      ...(pulled ? { artifacts: pulled } : {}),
+      ...(folded.reason ? { reason: folded.reason } : {}),
       ok: exitCode === 0,
       exitCode,
       node: nodeName ?? host,
@@ -515,6 +578,8 @@ export async function runPoolExec({
   sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS,
   extraFiles = [],
   extraEnv = {},
+  pullArtifacts = [],
+  ossMirror = null,
   daemonHost,
   daemonPort,
   env = process.env,
@@ -606,20 +671,13 @@ export async function runPoolExec({
     hbTimer.unref?.()
   }
 
+  const localJob = { job, extraEnv, pullArtifacts, ossMirror, deps, repoDir, env, stdout, stderr, streamCmd }
   try {
     if (lease.local || lease.node === 'local') {
-      const res = await runLocalCommand(commandArgs, {
-        repoDir,
-        env,
-        poolEnv: { ...extraEnv, KOVO_POOL_NODE: 'local', KOVO_POOL_REMOTE: '0', KOVO_POOL_JOB_KIND: job },
-        stdout,
-        stderr,
-        streamCmd,
-      })
-      const exitCode = typeof res.code === 'number' ? res.code : 1
+      const res = await runLocalJob(commandArgs, localJob)
       return {
-        ok: exitCode === 0,
-        exitCode,
+        ...res,
+        ok: res.exitCode === 0,
         node: 'local',
         remote: false,
         leaseId: lease.leaseId ?? null,
@@ -637,6 +695,8 @@ export async function runPoolExec({
       shipDirty,
       extraFiles,
       extraEnv,
+      artifacts: pullArtifacts,
+      mirror: ossMirror,
       sshTimeoutMs,
       env,
       stdout,
@@ -646,18 +706,10 @@ export async function runPoolExec({
 
     if (!remoteRes.ok && remoteRes.fallbackLocal && node === 'auto') {
       stderr?.write?.(`[pool-exec] remote ${lease.node} unreachable (${remoteRes.reason}); falling back to local\n`)
-      const res = await runLocalCommand(commandArgs, {
-        repoDir,
-        env,
-        poolEnv: { ...extraEnv, KOVO_POOL_NODE: 'local', KOVO_POOL_REMOTE: '0', KOVO_POOL_JOB_KIND: job },
-        stdout,
-        stderr,
-        streamCmd,
-      })
-      const exitCode = typeof res.code === 'number' ? res.code : 1
+      const res = await runLocalJob(commandArgs, localJob)
       return {
-        ok: exitCode === 0,
-        exitCode,
+        ...res,
+        ok: res.exitCode === 0,
         node: 'local',
         remote: false,
         fallbackLocal: true,
@@ -992,6 +1044,8 @@ async function main() {
       shipDirty: opts.shipDirty,
       useDaemon: opts.useDaemon,
       sshTimeoutMs: opts.sshTimeoutMs,
+      pullArtifacts: opts.pullArtifacts,
+      ossMirror: opts.ossMirror,
     },
     opts.command,
   )
@@ -1000,6 +1054,7 @@ async function main() {
       `[pool-exec] pool saturated (${res.reason}${res.bestNode ? `, best=${res.bestNode}` : ''}); retry later or pass --wait-sec\n`,
     )
   }
+  for (const a of res.artifacts ?? []) process.stderr.write(`[pool-exec] artifact ${a.remoteRel} -> ${a.localPath}: ${a.status}\n`)
   process.exitCode = res.exitCode
 }
 

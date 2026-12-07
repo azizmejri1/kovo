@@ -14,10 +14,12 @@
  * probed with BatchMode SSH only. No credentials, no interactive prompts, no remote writes.
  *
  * Telemetry (`probePool`):
- *  - local: os.loadavg(), os.cpus().length, /proc/meminfo (MemTotal, MemAvailable), and counts of
- *    active heavy processes (tsc, node --test, docker, chromium, claude).
+ *  - local: os.loadavg(), os.cpus().length, /proc/meminfo (MemTotal, MemAvailable), and heavy process groups
+ *    (tsc, node --test, docker CLI, chromium, claude, tooling, gates), classified by executable and
+ *    deduplicated by pgid, with idle daemons excluded (scripts/lib/pool-heavy-procs.mjs).
  *  - remote: ONE `ssh -o ConnectTimeout=3 -o BatchMode=yes -- <host> <probe>` call. It prints
- *    `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs]`.
+ *    `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs [diskKb containers rssKb]]`.
+ *  - both: `diskAvailGb`, `activeContainers`, `containerRssGb` (scripts/lib/pool-disk-quota.mjs).
  *    A timeout or error marks the node `offline` and never throws.
  *
  * Placement (`selectNode`):
@@ -28,7 +30,8 @@
  *    the caller does not track as in-flight jobs (other rooms / batches) each reserve
  *    HEAVY_PROC_BURST_CORES; CPU uses max(load1, that burst reserve), so idle-but-active workers
  *    (e.g. 20 `claude` sessions waiting on the API at load ~0) still count against the node.
- *  - filter: online + capabilities (requiresClaude / requiresDocker / requiresKvm) + the job fits in
+ *  - filter: online + capabilities (requiresClaude / requiresDocker / requiresKvm; Docker kinds also need
+ *    >= 25 GiB free disk and room under the container ceiling: `disk_low` / `containers_saturated`) + the job fits in
  *    the free cores/RAM (clamped to node capacity, so an oversized job still runs on an idle node).
  *  - headless-first: while any eligible headless node keeps >= HEADLESS_FIRST_MIN_RATIO (30%) headroom,
  *    interactive nodes (`local`) are only picked after every such headless node.
@@ -66,6 +69,13 @@ import {
 } from './lib/pool-leases.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { resolveRemoteRepoDir } from './lib/pool-remote-repo-dir.mjs'
+import { DEFAULT_JOB_KIND, DEFAULT_POOL, JOB_PROFILES, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
+import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, dockerAdmission, parseRemoteDiskFields } from './lib/pool-disk-quota.mjs'
+import { probeLocalDiskAndContainers, readUsageQuota } from './lib/pool-disk-quota.mjs'
+import { gcPool } from './lib/docker-node-gc.mjs'
+import { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
+export { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, classifyHeavyArgs, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
+export { DEFAULT_JOB_KIND, DEFAULT_LEASE_TTL_MS, DEFAULT_POOL, JOB_PROFILES, LEASE_TTL_MS, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 
 export const USAGE_EXIT_CODE = 2
 export const WAIT_EXIT_CODE = 3
@@ -89,40 +99,8 @@ export const INFLIGHT_RAMP_MS = 60_000
 export const INFLIGHT_RESIDUAL = 0.5
 const KB_PER_GB = 1024 * 1024
 
-export const RESERVES = Object.freeze({
-  interactive: Object.freeze({ coresRatio: 0.4, ramGb: 16 }),
-  headless: Object.freeze({ coresRatio: 0.15, ramGb: 6 }),
-})
-
-const profile = (cores, burstCores, ramGb, caps = {}) =>
-  Object.freeze({ cores, burstCores, ramGb, requiresClaude: false, requiresDocker: false, requiresKvm: false, ...caps })
-
-/** Predicted per-job cost. `cores` is the sustained reservation; `burstCores` is informational. */
-export const JOB_PROFILES = Object.freeze({
-  'coding-worker': profile(4, 8, 5, { requiresClaude: true }),
-  'merge-gate': profile(14, 20, 10),
-  'worker-gate': profile(14, 20, 10),
-  tsc: profile(2, 4, 8),
-  'docker-build': profile(6, 8, 8, { requiresDocker: true }),
-  'bench-scan': profile(6, 8, 10, { requiresDocker: true }),
-  'warm-farm': profile(4, 8, 12, { requiresDocker: true }),
-  'kvm-cert': profile(12, 16, 16, { requiresKvm: true }),
-  generic: profile(1, 2, 1),
-})
-export const DEFAULT_JOB_KIND = 'generic'
-/** Cross-process placement lease TTL per job kind (pool-leases.json; dead caller PIDs are pruned sooner). */
-export const LEASE_TTL_MS = Object.freeze({ 'coding-worker': 15 * 60_000, 'merge-gate': 5 * 60_000, 'worker-gate': 5 * 60_000 })
-export const DEFAULT_LEASE_TTL_MS = 10 * 60_000
-export function leaseTtlMs(jobKind) {
-  return LEASE_TTL_MS[jobKind] ?? DEFAULT_LEASE_TTL_MS
-}
 /** Burst cores reserved per probed heavy process not tracked in flight (a settled coding worker's residual). */
 export const HEAVY_PROC_BURST_CORES = JOB_PROFILES['coding-worker'].cores * INFLIGHT_RESIDUAL
-
-export const DEFAULT_POOL = Object.freeze([
-  Object.freeze({ name: 'local', local: true, interactive: true }),
-  Object.freeze({ name: 'kovo-worker-1', host: 'kovo-worker-1', local: false, interactive: false }),
-])
 
 export class PoolConfigError extends Error {}
 
@@ -240,34 +218,6 @@ export function loadPoolConfig({ env = process.env, readFile = (p) => readFileSy
 // Telemetry probes
 // ---------------------------------------------------------------------------------------------
 
-const HEAVY_PATTERNS = Object.freeze({
-  tsc: /(?:^|[/\s])tsc(?:\.js)?(?:\s|$)/,
-  nodeTest: /(?:^|\/)node\S*\s(?:.*\s)?--test(?:\s|=|$)/,
-  docker: /(?:^|\/)(?:docker|docker-compose|buildkitd)(?:\s|$)/,
-  chromium: /(?:^|\/)(?:chromium|chrome|headless_shell)(?:\s|$)/,
-  claude: /(?:^|\/)claude(?:\s|$)/,
-  tooling: /(?:^|[/\s])(?:tsx|oxfmt|esbuild)(?:\.(?:sh|mjs|cjs|js|ts))?(?:\s|$)/,
-  gate: /(?:^|[/\s])(?:worker-gate|run-fast-tests|run-static-checks)(?:\.(?:sh|mjs|cjs|js|ts))?(?:\s|$)/,
-})
-
-/** Count active heavy processes from `ps -eo args=` output (chromium helpers with --type= skipped). */
-export function countHeavyProcesses(psText) {
-  const counts = { tsc: 0, nodeTest: 0, docker: 0, chromium: 0, claude: 0, tooling: 0, gate: 0, total: 0 }
-  for (const line of String(psText).split('\n')) {
-    const args = line.trim()
-    if (!args) continue
-    for (const [kind, re] of Object.entries(HEAVY_PATTERNS)) {
-      if (kind === 'chromium' && args.includes('--type=')) continue
-      if (re.test(args)) {
-        counts[kind]++
-        counts.total++
-        break
-      }
-    }
-  }
-  return counts
-}
-
 export function parseMeminfo(text) {
   const kb = (key) => {
     const m = new RegExp(`^${key}:\\s+(\\d+)\\s*kB`, 'm').exec(text)
@@ -291,11 +241,12 @@ function onPath(bin, env) {
 
 function defaultPs() {
   return new Promise((r) => {
-    execFile('ps', ['-eo', 'args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => r(err ? null : stdout))
+    const opts = { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 };
+    execFile('ps', [...HEAVY_PS_ARGS], opts, (err, stdout) => r(err ? null : stdout));
   })
 }
 
-/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem }. */
+/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk }. */
 export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
   const env = deps.env ?? process.env
   const readFile = deps.readFile ?? ((p) => readFileSync(p, 'utf8'))
@@ -322,26 +273,15 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
     hasDocker: onPath('docker', env),
     hasKvm: exists('/dev/kvm'),
     heavyProcs: psText == null ? null : countHeavyProcesses(psText),
+    ...(deps.disk ?? probeLocalDiskAndContainers)({ env }),
     ...(mem.probeNote ? { probeNote: mem.probeNote } : {}),
   }
 }
 
 /**
- * Remote probe script (POSIX sh, read-only). The KOVO_POOL_PROBE marker keeps the probe's own
- * command line out of the heavy-process count.
+ * Remote probe script (POSIX sh, read-only). The KOVO_POOL_PROBE marker keeps the probe's own command line out of
+ * the heavy-process count (REMOTE_HEAVY_PROC_AWK: parity with countHeavyProcesses, scripts/lib/pool-heavy-procs.mjs).
  */
-/**
- * awk program counting heavy processes in remote `ps -eo args=` output (parity with
- * countHeavyProcesses): skips the probe itself and chromium helpers (`--type=renderer|gpu-process|...`),
- * so one headless browser counts once instead of once per helper. Exported for hermetic tests.
- */
-export const REMOTE_HEAVY_PROC_AWK =
-  '/KOVO_POOL_PROBE/{next} ' +
-  '/(^|\\/)(chromium|chrome|headless_shell)( |$)/ && /--type=/{next} ' +
-  '/(^|\\/)(tsc|docker|docker-compose|buildkitd|chromium|chrome|headless_shell|claude)( |$)|--test( |$)|' +
-  '(^|[\\/ ])(tsx|oxfmt|esbuild|worker-gate|run-fast-tests|run-static-checks)(\\.(sh|mjs|cjs|js|ts))?( |$)/{n++} ' +
-  'END{print n+0}'
-
 export const REMOTE_PROBE_SCRIPT = [
   'KOVO_POOL_PROBE=1',
   `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
@@ -352,11 +292,12 @@ export const REMOTE_PROBE_SCRIPT = [
   'c=0; { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=1',
   'd=0; command -v docker >/dev/null 2>&1 && d=1',
   'k=0; [ -e /dev/kvm ] && k=1',
-  `h=$(ps -eo args= 2>/dev/null | awk '${REMOTE_HEAVY_PROC_AWK}')`,
-  'echo "$l1 $l5 $n $t $a $c $d $k $h"',
+  `h=$(ps ${HEAVY_PS_ARGS.join(' ')} 2>/dev/null | awk '${REMOTE_HEAVY_PROC_AWK}')`,
+  ...REMOTE_DISK_PROBE_SH,
+  `echo "$l1 $l5 $n $t $a $c $d $k $h ${REMOTE_DISK_PROBE_FIELDS}"`,
 ].join('; ')
 
-/** Parse `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs]`. */
+/** Parse `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs [diskKb containers rssKb]]`. */
 export function parseRemoteProbe(stdout) {
   const line = String(stdout).trim().split('\n').at(-1) ?? ''
   const f = line.trim().split(/\s+/)
@@ -372,6 +313,7 @@ export function parseRemoteProbe(stdout) {
     hasDocker: nums[6] === 1,
     hasKvm: f.length > 7 ? nums[7] === 1 : false,
     heavyProcs: f.length > 8 && Number.isFinite(nums[8]) ? { total: nums[8] } : null,
+    ...(f.length > 9 ? parseRemoteDiskFields(nums.slice(9, 12)) : {}),
   }
 }
 
@@ -489,6 +431,7 @@ function capable(node, prof) {
   if (!node.online) return 'offline'
   if (prof.requiresClaude && !node.hasClaude) return 'requires_claude'
   if (prof.requiresDocker && !node.hasDocker) return 'requires_docker'
+  if (prof.requiresDocker && dockerAdmission(node)) return dockerAdmission(node) // disk_low | containers_saturated
   if (prof.requiresKvm && !node.hasKvm) return 'requires_kvm'
   return null
 }
@@ -1312,6 +1255,7 @@ export const USAGE = `Usage:
   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
       [--lease-pid <pid>] [--lease-ttl-ms <ms>]
   node scripts/pool-scheduler.mjs release --lease-id <id> [--json]
+  node scripts/pool-scheduler.mjs gc [--node-name <name>] [--dry-run] [--json]
   node scripts/pool-scheduler.mjs remote-gate --host <host> [--repo <dir>] [--remote-repo <dir>]
       [--branch <ref>] [--sha <sha>] [--base-sha <sha>] [--base-ref <ref>] [--gate-cmd <cmd>] [--full] [--json]
   node scripts/pool-scheduler.mjs remote-exec --host <host> --cmd <cmd> [--repo <dir>] [--remote-repo <dir>]
@@ -1322,11 +1266,13 @@ Load-aware placement across the compute pool (KOVO_COMPUTE_POOL, else
 Job kinds: ${Object.keys(JOB_PROFILES).join(', ')}.
 pick records a cross-process placement lease (leaseId) in \${KOVO_STATE_DIR:-~/.config/kovo}/pool-leases.json
 (KOVO_POOL_LEASES_PATH overrides, KOVO_POOL_LEASES_OFF=1 disables); the lease pid defaults to the caller (ppid).
+Docker kinds need >= 25 GiB free disk + room under the container ceiling; status shows the Claude usage-quota tier.
+gc prunes builder cache + orphan dev.kovo.lab=1 networks/volumes on idle nodes below 45 GiB free disk.
 pick exit: 0 placed, ${WAIT_EXIT_CODE} wait (pool saturated / no eligible node), ${USAGE_EXIT_CODE} usage error.
 remote-gate / remote-exec exit: 0 pass, ${REMOTE_UNREACHABLE_EXIT_CODE} ssh/repo unreachable (fallback), non-zero fail-closed.
 `
 
-const CLI_CMDS = new Set(['status', 'pick', 'release', 'remote-gate', 'remote-exec'])
+const CLI_CMDS = new Set(['status', 'pick', 'release', 'gc', 'remote-gate', 'remote-exec'])
 
 export function parseCliArgs(argv) {
   const opts = {
@@ -1395,7 +1341,7 @@ export function parseCliArgs(argv) {
     else throw new PoolConfigError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument "${flag}"`)
   }
   if (opts.help) return opts
-  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | release | remote-gate | remote-exec')
+  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | release | gc | remote-gate | remote-exec')
   if (opts.cmd === 'pick') {
     if (!opts.job) throw new PoolConfigError('pick requires --job <kind>')
     resolveProfile(opts.job)
@@ -1421,9 +1367,9 @@ const pct = (r) => (r == null ? '-' : `${Math.round(r * 100)}%`)
 
 /** Text status table + per-job-kind recommendation. */
 export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, activeLeases } = {}) {
-  const head = ['NODE', 'STATE', 'LOAD1/5', 'CORES', 'FREE_RAM', 'HEADROOM', 'HEAVY', 'CAPS']
+  const head = ['NODE', 'STATE', 'LOAD1/5', 'CORES', 'FREE_RAM', 'HEADROOM', 'HEAVY', 'DISK', 'CTRS', 'CAPS']
   const rows = state.nodes.map((n) => {
-    if (!n.online) return [n.name, `offline(${n.offlineReason ?? '?'})`, '-', '-', '-', '-', '-', '-']
+    if (!n.online) return [n.name, `offline(${n.offlineReason ?? '?'})`, '-', '-', '-', '-', '-', '-', '-', '-']
     const h = computeHeadroom(n, inflightByNode[n.name])
     const caps = [n.hasClaude && 'claude', n.hasDocker && 'docker', n.hasKvm && 'kvm'].filter(Boolean).join(',') || '-'
     return [
@@ -1434,6 +1380,8 @@ export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, ac
       `${(n.memAvailKb / KB_PER_GB).toFixed(1)}/${(n.memTotalKb / KB_PER_GB).toFixed(1)}G`,
       `${pct(h.effectiveFreeRatio)} (cpu ${pct(h.freeCpuRatio)} ram ${pct(h.freeRamRatio)})`,
       n.heavyProcs ? String(n.heavyProcs.total) : '-',
+      Number.isFinite(n.diskAvailGb) ? `${Math.round(n.diskAvailGb)}G` : '-',
+      Number.isFinite(n.activeContainers) ? String(n.activeContainers) : '-',
       caps,
     ]
   })
@@ -1489,7 +1437,7 @@ async function main() {
       process.stdout.write(USAGE)
       return
     }
-    if (opts.cmd === 'status' || opts.cmd === 'pick') {
+    if (opts.cmd === 'status' || opts.cmd === 'pick' || opts.cmd === 'gc') {
       nodes = loadPoolConfig()
     }
   } catch (err) {
@@ -1545,17 +1493,26 @@ async function main() {
     return
   }
   const state = await probePool({ nodes, sshTimeoutMs: opts.sshTimeoutMs })
+  if (opts.cmd === 'gc') {
+    const leases = leasesDisabled() ? [] : readLeaseSnapshot().leases
+    const gc = await gcPool(state, leases, { exec: sshExec, dryRun: opts.dryRun, only: opts.nodeName })
+    const line = (r) => `${r.node} ${r.action} ${r.reason}${r.result ? ` ok=${r.result.ok} after=${r.result.diskAfterGb ?? '-'}G` : ''}`
+    process.stdout.write(opts.json ? `${JSON.stringify({ gc })}\n` : `${gc.map(line).join('\n')}\n`)
+    return
+  }
   if (opts.cmd === 'status') {
     const { inflightByNode, activeLeases, lastPlacedAt } = readLeaseView()
+    const usageQuota = readUsageQuota()
     if (opts.json) {
       const recommend = (k) => [k, selectNode(state, k, inflightByNode, { lastPlacedAt })]
       const recommendations = Object.fromEntries(Object.keys(JOB_PROFILES).map(recommend))
-      const nodesOut = state.nodes.map((n) => (n.online ? { ...n, headroom: computeHeadroom(n, inflightByNode[n.name]) } : n))
-      process.stdout.write(
-        `${JSON.stringify({ probedAt: state.probedAt, minHeadroom: MIN_HEADROOM, activeLeases, nodes: nodesOut, recommendations })}\n`,
-      )
+      const withTier = state.nodes.map((n) => ({ ...n, usageQuotaTier: usageQuota.tier }))
+      const nodesOut = withTier.map((n) => (n.online ? { ...n, headroom: computeHeadroom(n, inflightByNode[n.name]) } : n))
+      const out = { probedAt: state.probedAt, minHeadroom: MIN_HEADROOM, activeLeases, usageQuota, nodes: nodesOut, recommendations }
+      process.stdout.write(`${JSON.stringify(out)}\n`)
     } else {
       process.stdout.write(formatStatus(state, inflightByNode, { lastPlacedAt, activeLeases }))
+      process.stdout.write(`claude usage-quota tier: ${usageQuota.tier} (weekly ${usageQuota.weeklyPct ?? '-'}%, source ${usageQuota.source})\n`)
     }
     return
   }
