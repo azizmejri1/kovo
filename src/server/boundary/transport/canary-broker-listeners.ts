@@ -1,14 +1,16 @@
 /**
  * `CanaryBroker` listener layer: bound HTTP/HTTPS/DNS listener state, the shared DNS and HTTP
- * callback handlers, and listener teardown. Listener start-up (env-driven binding) stays in the
- * `canary-broker.ts` facade.
+ * callback handlers, the internal metadata listener, and listener teardown. Env-driven listener
+ * start-up stays in the `canary-broker.ts` facade.
  */
 import type { Socket as DgramSocket } from 'node:dgram'
-import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import { once } from 'node:events'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Server as HttpsServer } from 'node:https'
 import { isIP, type Server as NetServer } from 'node:net'
 import { createHash, randomBytes } from 'node:crypto'
 import { redact } from '../../redact.ts'
+import { canaryListenerHosts, canaryUrlHost } from '../../core/config/canary-host.ts'
 import {
   extractArtifact,
   extractTokenFromRequest,
@@ -26,6 +28,7 @@ import {
 import type {
   CanaryDnsProvider,
   CanaryHit,
+  CanaryImdsListenerOptions,
   CanaryImdsTarget,
   CanaryListenerInfo,
   CanaryRelay,
@@ -433,6 +436,54 @@ export abstract class CanaryBrokerListenerBase {
       imdsPort: this.imdsBoundPort,
       imdsBaseUrl: this.imdsBaseUrl(),
     }
+  }
+
+  /** Bind one HTTP callback server; resolves its bound address and the URL base minted into callbacks. */
+  protected async bindCanaryHttpServer(
+    handler: Parameters<typeof createServer>[1] & {},
+    host: string,
+    port: number,
+    advertiseHost: string,
+  ): Promise<{
+    server: ReturnType<typeof createServer>
+    address: string
+    port: number
+    baseUrl: string
+  }> {
+    const server = createServer(handler)
+    server.listen(port, host)
+    await once(server, 'listening')
+    server.unref()
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') {
+      server.close()
+      throw new Error('Could not bind local canary listener.')
+    }
+    const baseUrl = `http://${formatHostForUrl(canaryUrlHost(addr.address, advertiseHost))}:${addr.port}`
+    return { server, address: addr.address, port: addr.port, baseUrl }
+  }
+
+  /**
+   * Open the separate internal metadata listener (private/internal hosts only). While it is bound the external
+   * callback listener 404s every `/i/` and `/latest/` path and never records an `imds_hit`.
+   */
+  async startImdsListener(options: CanaryImdsListenerOptions = {}): Promise<CanaryListenerInfo> {
+    if (this.imdsServer) return this.listenerInfo()
+    const { host, advertiseHost } = canaryListenerHosts(options)
+    const bound = await this.bindCanaryHttpServer(
+      this.callbackHandler(host, 'imds'),
+      host,
+      options.port ?? 0,
+      advertiseHost,
+    )
+    if (!isPrivateOrInternalHost(new URL(bound.baseUrl).hostname)) {
+      await new Promise<void>(resolve => bound.server.close(() => resolve()))
+      throw new Error('Internal metadata listener must advertise a private or internal host.')
+    }
+    this.imdsServer = bound.server
+    this.imdsBoundPort = bound.port
+    this.imdsLocalBaseUrl = bound.baseUrl
+    return this.listenerInfo()
   }
 
   /** Shared UDP/TCP DNS query handler: records token hits and consults the provider hook. */
