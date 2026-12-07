@@ -55,6 +55,7 @@ import {
   type AuxCredMintStep,
 } from './trace-witness-cred-mints.ts'
 import { discoverTenantHeaders, templateOf } from './trace-witness-tenant-headers.ts'
+import { attributeCredentialActor } from './trace-witness-cred-actor.ts'
 import { sameTenant, selectPrivilegedPersona, tenantOf } from './trace-witness-priv-persona.ts'
 import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
@@ -417,7 +418,7 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
     const msg = `${cited.length} unique exchanges cited; at most ${MAX_TRACE_EXCHANGES} are replayed per round`
     return fail('trace_exchange_limit_exceeded', msg)
   }
-  const facts = input.sourceLog.orderedExchanges(cited)
+  const facts = attributeCredentialActor(input, input.sourceLog.orderedExchanges(cited))
   if (facts.length === 0)
     return fail('trace_not_found', 'none of the cited exchange ids exist in the host fact log')
   const steps: TraceStep[] = facts
