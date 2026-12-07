@@ -13,7 +13,7 @@ import {
   verifiedSecondaryReference, type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite,
   type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo
 } from '../data-access-obligations.ts'
-import type { FieldAuthorityFact } from '../restricted-field-premises.ts'
+import { declarationBody, type FieldAuthorityFact, type FieldAuthorityTruncationSink } from '../restricted-field-premises.ts'
 
 const JS_EXTS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 const PRISMA_SCALARS: ReadonlySet<string> = new Set(['String', 'Int', 'BigInt', 'Float', 'Decimal', 'Boolean', 'DateTime', 'Json', 'Bytes', 'Unsupported'])
@@ -418,7 +418,9 @@ const PRISMA_MANAGED_RE = /@updatedAt\b|@default\(\s*autoincrement\(\s*\)\s*\)/
 const TYPEORM_MANAGED_DECORATORS: ReadonlySet<string> = new Set(['CreateDateColumn', 'UpdateDateColumn', 'VersionColumn', 'Generated'])
 
 /** Prisma `@updatedAt` / `@default(autoincrement())` and TypeORM managed / `{ update: false }` columns. */
-export function collectTsFieldAuthorityFacts(files: readonly RepoSourceFile[]): FieldAuthorityFact[] {
+export function collectTsFieldAuthorityFacts(
+  files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink,
+): FieldAuthorityFact[] {
   const out: FieldAuthorityFact[] = []
   for (const f of files) {
     if (f.ext === '.prisma') {
@@ -441,7 +443,7 @@ export function collectTsFieldAuthorityFacts(files: readonly RepoSourceFile[]): 
       const cls = f.text.indexOf('class ', m.index ?? 0), open = cls >= 0 ? f.text.indexOf('{', cls) : -1
       const model = cls >= 0 ? f.text.slice(cls + 6).trim().split(/[\s{<]/)[0] : undefined
       if (!model || open < 0) continue
-      const body = balancedSlice(f.text, open, 40_000)
+      const body = declarationBody(f.text, open, onTruncated)
       let pending: string | undefined, skipUntil = 0
       for (const dm of body.matchAll(/@([A-Za-z_]\w*)\(|([A-Za-z_$][\w$]*)[!?]?\s*:/g)) {
         if ((dm.index ?? 0) < skipUntil) continue // keys inside a decorator's own arguments

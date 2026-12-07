@@ -264,6 +264,7 @@ export function buildSessionStaticSurface(
         specFiles: premiseReport.specFiles,
         truncated: premiseReport.truncated,
         premisesDropped: premiseReport.premisesDropped,
+        scanTruncations: { ...premiseReport.scanTruncations },
         collectorErrors: premiseReport.collectorErrors.length,
       },
     )

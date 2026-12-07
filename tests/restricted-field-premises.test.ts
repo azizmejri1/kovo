@@ -17,9 +17,15 @@ import {
 import { collectTsFieldAuthorityFacts } from '../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
 import {
   extractRestrictedFieldPremises,
+  type FieldAuthorityCollector,
+  type FieldAuthorityScanCap,
+  type RestrictedFieldPremiseReport,
   type StaticRestrictedFieldPremise,
 } from '../src/server/discovery/audit/restricted-field-premises.ts'
-import { resolveDataAccessObligationScanBudgets } from '../src/server/run-safety-budgets.ts'
+import {
+  FIELD_AUTHORITY_SCAN_BUDGETS,
+  resolveDataAccessObligationScanBudgets,
+} from '../src/server/run-safety-budgets.ts'
 
 const budgets = resolveDataAccessObligationScanBudgets({})
 const COLLECTORS = [
@@ -299,5 +305,207 @@ export class Doc {
       'slug:declarative_non_editable',
       'state:declared_allowlist_exclusion',
     ])
+  })
+})
+
+// ---- scan-cap truncation telemetry ------------------------------------------------------------------------------
+
+const CAPS = FIELD_AUTHORITY_SCAN_BUDGETS
+
+function reportOf(
+  files: RepoSourceFile[],
+  specFiles: Spec[] = [],
+  collectors: readonly FieldAuthorityCollector[] = COLLECTORS,
+): RestrictedFieldPremiseReport {
+  return extractRestrictedFieldPremises({
+    repoRoot: '/nonexistent',
+    files,
+    obligations: [],
+    collectors,
+    budgets,
+    specFiles,
+  })
+}
+
+/** Facts + per-cap hit counts of one collector run. */
+function collectWithSink(
+  collect: FieldAuthorityCollector,
+  files: RepoSourceFile[],
+): { fields: string[]; hits: Partial<Record<FieldAuthorityScanCap, number>> } {
+  const hits: Partial<Record<FieldAuthorityScanCap, number>> = {}
+  const facts = collect(files, cap => {
+    hits[cap] = (hits[cap] ?? 0) + 1
+  })
+  return { fields: facts.map(f => f.field).sort(), hits }
+}
+
+/** Filler that pushes a declaration body past `maxDeclarationBodyChars`. */
+const bodyPad = (line: string): string =>
+  line.repeat(Math.ceil(CAPS.maxDeclarationBodyChars / line.length) + 1)
+
+/** A request schema whose single `readOnly` leaf sits `levels` inline objects deep (`n1.n2...nK.locked`). */
+function nestedReadOnlySpec(levels: number): string {
+  let schema: Record<string, unknown> = {
+    type: 'object',
+    properties: { locked: { type: 'string', readOnly: true } },
+  }
+  for (let i = levels; i >= 1; i -= 1)
+    schema = { type: 'object', properties: { [`n${i}`]: schema } }
+  const content = { 'application/json': { schema } }
+  return JSON.stringify({
+    openapi: '3.0.0',
+    paths: { '/deep': { post: { requestBody: { content } } } },
+  })
+}
+
+const RECURSIVE_SPEC = JSON.stringify({
+  openapi: '3.0.0',
+  paths: {
+    '/nodes': {
+      post: {
+        requestBody: {
+          content: { 'application/json': { schema: { $ref: '#/components/schemas/Node' } } },
+        },
+      },
+    },
+  },
+  components: {
+    schemas: {
+      Node: {
+        type: 'object',
+        properties: {
+          ownerRef: { type: 'string', readOnly: true },
+          parent: { $ref: '#/components/schemas/Node' },
+        },
+      },
+    },
+  },
+})
+
+describe('restricted-field premises: scan-cap truncation telemetry', () => {
+  it('in-budget sources report no truncation', () => {
+    const report = reportOf(
+      [file('doc.go', 'type Doc struct {\n  Slug string `gorm:"<-:create"`\n}\n')],
+      [{ rel: 'openapi.json', ext: '.json', text: RECURSIVE_SPEC }],
+    )
+    assert.deepEqual(report.scanTruncations, {})
+    assert.equal(report.truncated, false)
+    assert.equal(report.fieldFacts, 1)
+  })
+
+  it('an over-budget declaration body is counted per collector and yields no facts from it', () => {
+    const goTag = '  Slug string `gorm:"<-:create"`\n'
+    const go = `type Doc struct {\n${goTag}${bodyPad('  Pad string `json:"pad"`\n')}}\n`
+    assert.deepEqual(collectWithSink(collectGoFieldAuthorityFacts, [file('doc.go', go)]), {
+      fields: [],
+      hits: { declaration_body_chars: 1 },
+    })
+    const entity = (pad: string): string =>
+      `@Entity()\nexport class Doc {\n  @UpdateDateColumn() touchedAt!: Date\n${pad}}\n`
+    assert.deepEqual(
+      collectWithSink(collectTsFieldAuthorityFacts, [
+        file('doc.entity.ts', entity(bodyPad('  // pad\n'))),
+      ]),
+      { fields: [], hits: { declaration_body_chars: 1 } },
+    )
+    assert.deepEqual(
+      collectWithSink(collectTsFieldAuthorityFacts, [file('doc.entity.ts', entity(''))]),
+      {
+        fields: ['touchedAt'],
+        hits: {},
+      },
+    )
+    const php = `<?php\nclass Doc extends Model {\n  protected $guarded = ['ownerRef'];\n${bodyPad('  // pad\n')}}\n`
+    assert.deepEqual(collectWithSink(collectPhpFieldAuthorityFacts, [file('Doc.php', php)]), {
+      fields: [],
+      hits: { declaration_body_chars: 1 },
+    })
+    const migration = `<?php\nSchema::create('docs', function ($t) {\n${bodyPad("  $table->string('pad');\n")}});\n`
+    assert.deepEqual(
+      collectWithSink(collectPhpFieldAuthorityFacts, [file('m.php', migration)]).hits,
+      {
+        declaration_body_chars: 1,
+      },
+    )
+  })
+
+  it('an over-long JPA entity line is skipped and counted', () => {
+    const java = (pad: string): string =>
+      `@Entity\npublic class Doc {\n  @Version\n  private Long version;${pad}\n}\n`
+    assert.deepEqual(
+      collectWithSink(collectJavaFieldAuthorityFacts, [file('Doc.java', java(''))]),
+      {
+        fields: ['version'],
+        hits: {},
+      },
+    )
+    const long = ' '.repeat(CAPS.maxEntityLineChars) + '// pad'
+    assert.deepEqual(
+      collectWithSink(collectJavaFieldAuthorityFacts, [file('Doc.java', java(long))]),
+      {
+        fields: [],
+        hits: { entity_line_chars: 1 },
+      },
+    )
+  })
+
+  it('a serializer whose model binding sits past the block-line cap is unbound and counted', () => {
+    const serializer = (pad: number): string =>
+      [
+        'from rest_framework import serializers',
+        '',
+        'class DocSerializer(serializers.ModelSerializer):',
+        '    class Meta:',
+        "        read_only_fields = ['slug']",
+        ...Array.from({ length: pad }, () => '        # pad'),
+        '        model = Doc',
+        '',
+      ].join('\n')
+    assert.deepEqual(
+      collectWithSink(collectDjangoFieldAuthorityFacts, [file('s.py', serializer(0))]),
+      {
+        fields: ['slug'],
+        hits: {},
+      },
+    )
+    const capped = collectWithSink(collectDjangoFieldAuthorityFacts, [
+      file('s.py', serializer(CAPS.maxSerializerBlockLines)),
+    ])
+    assert.deepEqual(capped, { fields: [], hits: { serializer_block_lines: 1 } })
+  })
+
+  it('collector cap hits flip report.truncated with a structured per-cap counter', () => {
+    const go = `type Doc struct {\n  Slug string \`gorm:"<-:create"\`\n${bodyPad('  Pad string `json:"pad"`\n')}}\n`
+    const report = reportOf([file('doc.go', go)])
+    assert.equal(report.truncated, true)
+    assert.deepEqual(report.scanTruncations, { declaration_body_chars: 1 })
+    assert.equal(report.fieldFacts, 0)
+    assert.equal(report.premisesDropped, 0)
+  })
+
+  it('OpenAPI readOnly nesting walks to the schema depth budget and counts the overflow', () => {
+    const at = (levels: number): RestrictedFieldPremiseReport =>
+      reportOf([], [{ rel: 'openapi.json', ext: '.json', text: nestedReadOnlySpec(levels) }], [])
+    const inBudget = at(CAPS.maxSchemaDepth)
+    assert.deepEqual(
+      inBudget.premises.map(p => p.fieldPath.length),
+      [CAPS.maxSchemaDepth + 1],
+    )
+    assert.deepEqual(inBudget.scanTruncations, {})
+    assert.equal(inBudget.truncated, false)
+    const over = at(CAPS.maxSchemaDepth + 1)
+    assert.equal(over.premises.length, 0)
+    assert.deepEqual(over.scanTruncations, { schema_depth: 1 })
+    assert.equal(over.truncated, true)
+  })
+
+  it('a recursive $ref schema stops at the ancestor cycle without a cap hit', () => {
+    const report = reportOf([], [{ rel: 'openapi.json', ext: '.json', text: RECURSIVE_SPEC }], [])
+    assert.deepEqual(
+      report.premises.map(p => p.fieldPath.join('.')),
+      ['ownerRef'],
+    )
+    assert.deepEqual(report.scanTruncations, {})
+    assert.equal(report.truncated, false)
   })
 })

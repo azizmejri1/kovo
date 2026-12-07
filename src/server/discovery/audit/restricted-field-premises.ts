@@ -15,8 +15,15 @@
  * Pure structural types only (no kernel import). `derived_recompute` premises stay `hostVerified: false` until the
  * verify side discharges the `sanctioned_write_absence` conjunct against recorded write traffic. Never throws.
  */
-import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
-import type { DataAccessObligation, RepoSourceFile } from './data-access-obligations.ts'
+import {
+  FIELD_AUTHORITY_SCAN_BUDGETS,
+  type DataAccessObligationScanBudgets,
+} from '../../run-safety-budgets.ts'
+import {
+  balancedSlice,
+  type DataAccessObligation,
+  type RepoSourceFile,
+} from './data-access-obligations.ts'
 import { parseYamlSubset, readOpenApiSpecFiles } from './policy-schema-premises.ts'
 
 export type FieldAuthorityMarker =
@@ -35,8 +42,40 @@ export interface FieldAuthorityFact {
   readonly grammar: string
 }
 
+/** A `FIELD_AUTHORITY_SCAN_BUDGETS` ceiling (structured truncation telemetry key). */
+export type FieldAuthorityScanCap =
+  | 'declaration_body_chars'
+  | 'serializer_block_lines'
+  | 'entity_line_chars'
+  | 'schema_depth'
+
+/** Called once per cap hit; the clipped declaration / schema contributes no facts (fail closed). */
+export type FieldAuthorityTruncationSink = (cap: FieldAuthorityScanCap) => void
+
 /** Per-adapter grammar collector over the session's bounded source index. */
-export type FieldAuthorityCollector = (files: readonly RepoSourceFile[]) => FieldAuthorityFact[]
+export type FieldAuthorityCollector = (
+  files: readonly RepoSourceFile[],
+  onTruncated?: FieldAuthorityTruncationSink,
+) => FieldAuthorityFact[]
+
+const CLOSER_OF: Readonly<Record<string, string>> = { '(': ')', '{': '}', '[': ']' }
+
+/**
+ * `balancedSlice` bounded by `maxDeclarationBodyChars`, reporting `declaration_body_chars` when the scan window ran
+ * out before the body closed (`''` is returned for a clipped body, exactly as for an unbalanced one).
+ */
+export function declarationBody(
+  text: string,
+  open: number,
+  onTruncated?: FieldAuthorityTruncationSink,
+): string {
+  const max = FIELD_AUTHORITY_SCAN_BUDGETS.maxDeclarationBodyChars
+  const body = balancedSlice(text, open, max)
+  const empty = open >= 0 && text[open + 1] === CLOSER_OF[text[open] ?? '']
+  if (body === '' && open >= 0 && !empty && text.length - open > max)
+    onTruncated?.('declaration_body_chars')
+  return body
+}
 
 export interface StaticPremiseTarget {
   readonly method: string
@@ -89,9 +128,11 @@ export interface RestrictedFieldPremiseReport {
   readonly byKind: Readonly<Partial<Record<RestrictedPremiseKind, number>>>
   readonly fieldFacts: number
   readonly specFiles: number
-  /** Spec walk or premise cap hit (structured truncation telemetry). */
+  /** Spec walk, premise cap or any field-authority scan cap hit (structured truncation telemetry). */
   readonly truncated: boolean
   readonly premisesDropped: number
+  /** Field-authority / schema scan cap hits, per `FIELD_AUTHORITY_SCAN_BUDGETS` ceiling (counts only). */
+  readonly scanTruncations: Readonly<Partial<Record<FieldAuthorityScanCap, number>>>
   readonly collectorErrors: readonly string[]
 }
 
@@ -102,20 +143,27 @@ const isRec = (v: unknown): v is Record<string, unknown> =>
 const isTrue = (v: unknown): boolean => v === true || v === 'true'
 const isFalse = (v: unknown): boolean => v === false || v === 'false'
 const WRITE_METHODS: readonly string[] = ['post', 'put', 'patch']
-const MAX_SCHEMA_DEPTH = 6
+const MAX_SCHEMA_DEPTH = FIELD_AUTHORITY_SCAN_BUDGETS.maxSchemaDepth
+
+/** One parsed spec document plus its truncation sink. */
+interface SpecWalk {
+  readonly doc: Record<string, unknown>
+  readonly onTruncated?: FieldAuthorityTruncationSink
+}
 
 /** Local JSON pointer `#/a/b` into the document; external refs resolve to nothing. */
-function deref(doc: Record<string, unknown>, node: unknown, seen: Set<string>): unknown {
-  let cur = node
-  for (
-    let hops = 0;
-    isRec(cur) && typeof cur.$ref === 'string' && hops < MAX_SCHEMA_DEPTH;
-    hops += 1
-  ) {
+function deref(w: SpecWalk, node: unknown, seen: Set<string>): unknown {
+  let cur = node,
+    hops = 0
+  for (; isRec(cur) && typeof cur.$ref === 'string'; hops += 1) {
+    if (hops >= MAX_SCHEMA_DEPTH) {
+      w.onTruncated?.('schema_depth')
+      return undefined
+    }
     const ref = cur.$ref
     if (!ref.startsWith('#/') || seen.has(ref)) return undefined
     seen.add(ref)
-    let at: unknown = doc
+    let at: unknown = w.doc
     for (const raw of ref.slice(2).split('/')) {
       const key = raw.replaceAll('~1', '/').replaceAll('~0', '~')
       at = isRec(at) ? at[key] : undefined
@@ -132,19 +180,18 @@ interface FlatSchema {
 }
 
 /** Resolve `$ref` + `allOf` into one property map. Closed iff the top level is closed or every `allOf` part is. */
-function flatten(
-  doc: Record<string, unknown>,
-  node: unknown,
-  depth = 0,
-  seen = new Set<string>(),
-): FlatSchema {
+function flatten(w: SpecWalk, node: unknown, depth = 0, seen = new Set<string>()): FlatSchema {
   const ref = isRec(node) && typeof node.$ref === 'string' ? node.$ref : ''
-  const s = deref(doc, node, seen)
   const props = new Map<string, unknown>()
-  if (!isRec(s) || depth > MAX_SCHEMA_DEPTH) return { props, closed: false, ref }
+  if (depth > MAX_SCHEMA_DEPTH) {
+    if (isRec(node)) w.onTruncated?.('schema_depth')
+    return { props, closed: false, ref }
+  }
+  const s = deref(w, node, seen)
+  if (!isRec(s)) return { props, closed: false, ref }
   if (isRec(s.properties)) for (const [k, v] of Object.entries(s.properties)) props.set(k, v)
   const parts = Array.isArray(s.allOf)
-    ? s.allOf.map(p => flatten(doc, p, depth + 1, new Set(seen)))
+    ? s.allOf.map(p => flatten(w, p, depth + 1, new Set(seen)))
     : []
   for (const p of parts) for (const [k, v] of p.props) if (!props.has(k)) props.set(k, v)
   const selfClosed = isFalse(s.additionalProperties) || isFalse(s.unevaluatedProperties)
@@ -162,28 +209,28 @@ function mediaSchema(content: unknown): unknown {
 }
 
 function requestSchema(
-  doc: Record<string, unknown>,
+  w: SpecWalk,
   op: Record<string, unknown>,
   item: Record<string, unknown>,
 ): unknown {
-  const body = deref(doc, op.requestBody, new Set())
+  const body = deref(w, op.requestBody, new Set())
   if (isRec(body)) return mediaSchema(body.content)
   const params = [
     ...(Array.isArray(item.parameters) ? item.parameters : []),
     ...(Array.isArray(op.parameters) ? op.parameters : []),
   ]
   for (const p of params) {
-    const param = deref(doc, p, new Set())
+    const param = deref(w, p, new Set())
     if (isRec(param) && param.in === 'body') return param.schema
   }
   return undefined
 }
 
-function responseSchema(doc: Record<string, unknown>, op: Record<string, unknown>): unknown {
+function responseSchema(w: SpecWalk, op: Record<string, unknown>): unknown {
   if (!isRec(op.responses)) return undefined
   for (const [code, raw] of Object.entries(op.responses)) {
     if (!code.startsWith('2')) continue
-    const res = deref(doc, raw, new Set())
+    const res = deref(w, raw, new Set())
     if (!isRec(res)) continue
     const schema = res.schema ?? mediaSchema(res.content)
     if (schema !== undefined) return schema
@@ -207,21 +254,32 @@ function keyLine(text: string, key: string): number {
   return hits.length === 0 ? 1 : text.slice(0, Math.min(...hits)).split('\n').length
 }
 
-/** `readOnly` properties (nested objects included) of a flattened request schema. */
+/**
+ * `readOnly` properties (nested objects included) of a flattened request schema, bounded by `MAX_SCHEMA_DEPTH`.
+ * An ancestor `$ref` (recursive schema) stops the walk without a cap hit: its fields were already visited above.
+ */
 function readOnlyPaths(
-  doc: Record<string, unknown>,
+  w: SpecWalk,
   flat: FlatSchema,
   prefix: readonly string[],
   depth: number,
+  ancestors: ReadonlySet<string> = new Set(flat.ref ? [flat.ref] : []),
 ): string[][] {
   const out: string[][] = []
   for (const [name, raw] of flat.props) {
-    const resolved = deref(doc, raw, new Set())
+    const resolved = deref(w, raw, new Set())
     if ((isRec(raw) && isTrue(raw.readOnly)) || (isRec(resolved) && isTrue(resolved.readOnly))) {
       out.push([...prefix, name])
       continue
     }
-    if (depth < 3) out.push(...readOnlyPaths(doc, flatten(doc, raw), [...prefix, name], depth + 1))
+    const nested = flatten(w, raw)
+    if (nested.props.size === 0 || (nested.ref && ancestors.has(nested.ref))) continue
+    if (depth >= MAX_SCHEMA_DEPTH) {
+      w.onTruncated?.('schema_depth')
+      continue
+    }
+    const next = nested.ref ? new Set([...ancestors, nested.ref]) : ancestors
+    out.push(...readOnlyPaths(w, nested, [...prefix, name], depth + 1, next))
   }
   return out
 }
@@ -231,23 +289,24 @@ export function openApiRestrictedFieldPremises(
   docRaw: unknown,
   file: string,
   text: string,
+  onTruncated?: FieldAuthorityTruncationSink,
 ): StaticRestrictedFieldPremise[] {
   if (!isRec(docRaw) || !isRec(docRaw.paths)) return []
-  const doc = docRaw,
-    base = basePathOf(doc),
+  const w: SpecWalk = { doc: docRaw, onTruncated },
+    base = basePathOf(docRaw),
     out: StaticRestrictedFieldPremise[] = []
-  for (const [path, itemRaw] of Object.entries(doc.paths as Record<string, unknown>)) {
-    const item = deref(doc, itemRaw, new Set())
+  for (const [path, itemRaw] of Object.entries(docRaw.paths as Record<string, unknown>)) {
+    const item = deref(w, itemRaw, new Set())
     if (!isRec(item) || !path.startsWith('/')) continue
     for (const method of WRITE_METHODS) {
       const op = item[method]
       if (!isRec(op)) continue
-      const reqNode = requestSchema(doc, op, item)
+      const reqNode = requestSchema(w, op, item)
       if (reqNode === undefined) continue
-      const req = flatten(doc, reqNode),
+      const req = flatten(w, reqNode),
         target = { method: method.toUpperCase(), pathTemplate: `${base}${path}` }
       const schemaRef = req.ref || `${method.toUpperCase()} ${path} requestBody`
-      for (const fieldPath of readOnlyPaths(doc, req, [], 0)) {
+      for (const fieldPath of readOnlyPaths(w, req, [], 0)) {
         out.push({
           hostVerified: true,
           target,
@@ -261,7 +320,7 @@ export function openApiRestrictedFieldPremises(
         })
       }
       if (!req.closed || req.props.size === 0) continue
-      const res = flatten(doc, responseSchema(doc, op))
+      const res = flatten(w, responseSchema(w, op))
       for (const name of res.props.keys()) {
         if (req.props.has(name)) continue
         out.push({
@@ -370,12 +429,16 @@ export function extractRestrictedFieldPremises(
     : readOpenApiSpecFiles(input.repoRoot, input.budgets)
   const raw: StaticRestrictedFieldPremise[] = [],
     collectorErrors: string[] = [],
-    facts: FieldAuthorityFact[] = []
+    facts: FieldAuthorityFact[] = [],
+    scanTruncations: Partial<Record<FieldAuthorityScanCap, number>> = {}
+  const onTruncated: FieldAuthorityTruncationSink = cap => {
+    scanTruncations[cap] = (scanTruncations[cap] ?? 0) + 1
+  }
   for (const f of walk.files)
-    raw.push(...openApiRestrictedFieldPremises(parseSpec(f), f.rel, f.text))
+    raw.push(...openApiRestrictedFieldPremises(parseSpec(f), f.rel, f.text, onTruncated))
   for (const collect of input.collectors) {
     try {
-      facts.push(...collect(input.files))
+      facts.push(...collect(input.files, onTruncated))
     } catch (err) {
       collectorErrors.push(
         `${collect.name || 'collector'}: ${err instanceof Error ? err.name : 'unknown'}`,
@@ -393,8 +456,10 @@ export function extractRestrictedFieldPremises(
     byKind,
     fieldFacts: facts.length,
     specFiles: walk.files.length,
-    truncated: walk.truncated || unique.length > premises.length,
+    truncated:
+      walk.truncated || unique.length > premises.length || Object.keys(scanTruncations).length > 0,
     premisesDropped: unique.length - premises.length,
+    scanTruncations,
     collectorErrors,
   }
 }

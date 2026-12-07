@@ -4,7 +4,7 @@
  * `ForeignKey`, `session.get`, `query(...).filter_by/filter`, `select(...).where`), and Pydantic permissive models
  * (`extra="allow"`) spread into ORM writes. Line / balanced-bracket lexical analysis only (no import, no eval).
  */
-import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
+import { FIELD_AUTHORITY_SCAN_BUDGETS, type DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
   balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, identifierAt, isFkLikeField,
   isRawRequestPayload, isSecondaryFkStem, lineIndexer, memberNamesOf, obligationId, tenantFieldNames, tenantStemOf,
@@ -12,7 +12,7 @@ import {
   type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys,
   type TenantModelInfo
 } from '../data-access-obligations.ts'
-import type { FieldAuthorityFact } from '../restricted-field-premises.ts'
+import type { FieldAuthorityFact, FieldAuthorityTruncationSink } from '../restricted-field-premises.ts'
 
 type Op = OrmAccessSite['op']
 const MODEL_PARENT_TOKENS: readonly string[] = ['models.Model', 'Model', 'Base', 'DeclarativeBase', 'SQLModel', 'db.Model', 'TimeStampedModel', 'AbstractBaseUser']
@@ -64,10 +64,11 @@ function annotatedNames(text: string, typeName: string): string[] {
 
 const pyIndent = (line: string): number => line.length - line.trimStart().length
 
-/** Indented body lines of the block opened at `start` (0-based), stopping at the first dedent. */
-function blockLines(lines: readonly string[], start: number, max = 400): Array<{ text: string; index: number }> {
+/** Indented body lines of the block opened at `start` (0-based), stopping at the first dedent (`onCap`: `max` hit first). */
+function blockLines(lines: readonly string[], start: number, max = 400, onCap?: () => void): Array<{ text: string; index: number }> {
   const base = pyIndent(lines[start] ?? ''), out: Array<{ text: string; index: number }> = []
-  for (let i = start + 1; i < lines.length && i - start <= max; i += 1) {
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (i - start > max) { onCap?.(); break }
     const l = lines[i]!
     if (l.trim() === '' || l.trim().startsWith('#')) continue
     if (pyIndent(l) <= base) break
@@ -268,17 +269,22 @@ const isPyModelClass = (c: PyClass): boolean =>
   MODEL_PARENT_TOKENS.some(p => c.parents.split(',').map(x => x.trim()).includes(p)) && !c.parents.includes('BaseModel')
 const quotedNames = (s: string): string[] => [...s.matchAll(/["']([A-Za-z_]\w*)["']/g)].map(m => m[1]!)
 
-/** `model = X` inside the serializer / form class body opened at `cls`. */
-function serializerModel(lines: readonly string[], cls: PyClass): string | undefined {
-  for (const { text } of blockLines(lines, cls.line - 1, 200)) {
+/** `model = X` inside the serializer / form class body opened at `cls` (unbound past the block-line cap: reported). */
+function serializerModel(lines: readonly string[], cls: PyClass, onTruncated?: FieldAuthorityTruncationSink): string | undefined {
+  let capped = false
+  const block = blockLines(lines, cls.line - 1, FIELD_AUTHORITY_SCAN_BUDGETS.maxSerializerBlockLines, () => { capped = true })
+  for (const { text } of block) {
     const m = /^\s+model\s*=\s*([A-Z]\w*)\s*$/.exec(text)
     if (m) return m[1]
   }
+  if (capped) onTruncated?.('serializer_block_lines')
   return undefined
 }
 
 /** Django / DRF field-authority facts: declarative non-editable markers, Meta allow / deny lists, aggregate recomputes. */
-export function collectDjangoFieldAuthorityFacts(files: readonly RepoSourceFile[]): FieldAuthorityFact[] {
+export function collectDjangoFieldAuthorityFacts(
+  files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink,
+): FieldAuthorityFact[] {
   const out: FieldAuthorityFact[] = [], modelFields = new Map<string, Set<string>>()
   const metaLists: Array<{ kind: string; model: string; names: string[]; file: string; line: number }> = []
   for (const f of files) {
@@ -288,14 +294,14 @@ export function collectDjangoFieldAuthorityFacts(files: readonly RepoSourceFile[
       const line = at(m.index ?? 0), cls = pyClassAt(lines, line)
       if (!cls) continue
       const args = balancedSlice(f.text, (m.index ?? 0) + m[0].length - 1)
-      const model = isPyModelClass(cls) ? cls.name : serializerModel(lines, cls)
+      const model = isPyModelClass(cls) ? cls.name : serializerModel(lines, cls, onTruncated)
       if (isPyModelClass(cls)) modelFields.set(cls.name, (modelFields.get(cls.name) ?? new Set()).add(m[2]!))
       const marker = PY_NON_EDITABLE_RE.exec(args)?.[0]
       if (!model || !marker) continue
       out.push({ model, field: m[2]!, marker: 'declarative_non_editable', file: f.rel, line, grammar: marker })
     }
     for (const m of f.text.matchAll(PY_META_LIST_RE)) {
-      const line = at(m.index ?? 0), cls = pyClassAt(lines, line), model = cls ? serializerModel(lines, cls) : undefined
+      const line = at(m.index ?? 0), cls = pyClassAt(lines, line), model = cls ? serializerModel(lines, cls, onTruncated) : undefined
       if (!model) continue
       const names = quotedNames(balancedSlice(f.text, (m.index ?? 0) + m[0].length - 1))
       metaLists.push({ kind: m[1]!, model, names, file: f.rel, line })

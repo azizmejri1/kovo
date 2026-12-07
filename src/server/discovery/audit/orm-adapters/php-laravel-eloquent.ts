@@ -16,7 +16,7 @@ import {
   obligationId, tenantFieldNames, tenantStemOf, tenantStemsIn, tenantStemsOfNames, verifiedSecondaryReference, type AdapterObligationResult,
   type DataAccessObligation, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile, type SchemaTenantKeys, type TenantModelInfo
 } from '../data-access-obligations.ts'
-import type { FieldAuthorityFact } from '../restricted-field-premises.ts'
+import { declarationBody, type FieldAuthorityFact, type FieldAuthorityTruncationSink } from '../restricted-field-premises.ts'
 
 type Op = OrmAccessSite['op']
 
@@ -256,7 +256,9 @@ export const phpLaravelEloquentAdapter: OrmObligationAdapter = {
  * Eloquent declared mass-assignment lists: `$guarded = ['f']` (denylist; `'*'` / `[]` yield nothing) and `$fillable`
  * (allowlist; restricted = migration / `$casts` columns of the same model absent from it).
  */
-export function collectPhpFieldAuthorityFacts(files: readonly RepoSourceFile[]): FieldAuthorityFact[] {
+export function collectPhpFieldAuthorityFacts(
+  files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink,
+): FieldAuthorityFact[] {
   const out: FieldAuthorityFact[] = [], columns = new Map<string, Set<string>>()
   const lists: Array<{ model: string; kind: 'guarded' | 'fillable'; names: string[]; file: string; line: number }> = []
   const addCols = (model: string, names: readonly string[]): void => {
@@ -268,11 +270,11 @@ export function collectPhpFieldAuthorityFacts(files: readonly RepoSourceFile[]):
     if (f.ext !== '.php') continue
     const text = maskComments(f.text)
     for (const m of text.matchAll(/Schema::create\(\s*['"](\w+)['"]/g)) {
-      const body = balancedSlice(text, text.indexOf('{', m.index ?? 0), 40_000)
+      const body = declarationBody(text, text.indexOf('{', m.index ?? 0), onTruncated)
       addCols(studly(singular(m[1]!)), [...body.matchAll(/\$table->\w+\(\s*['"](\w+)['"]/g)].map(c => c[1]!))
     }
     for (const m of text.matchAll(/class\s+([A-Z]\w*)\s+extends\s+\\?(?:\w+\\)*(?:Model|Authenticatable|Pivot)\b/g)) {
-      const open = text.indexOf('{', m.index ?? 0), body = balancedSlice(text, open, 60_000)
+      const open = text.indexOf('{', m.index ?? 0), body = declarationBody(text, open, onTruncated)
       const casts = /\$casts\s*=\s*\[([^\]]*)\]/.exec(body)
       if (casts) addCols(m[1]!, [...casts[1]!.matchAll(/['"](\w+)['"]\s*=>/g)].map(c => c[1]!))
       for (const l of body.matchAll(/\$(guarded|fillable)\s*=\s*(?:\[([^\]]*)\]|array\(([^)]*)\))/g)) {

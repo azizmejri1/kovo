@@ -8,14 +8,14 @@
  *     `findBy...And...` queries, `@RequestBody <Entity>` binding.
  * Lexical / balanced-bracket analysis only; no execution.
  */
-import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
+import { FIELD_AUTHORITY_SCAN_BUDGETS, type DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
   balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, identifierAt, isFkLikeField,
   isSecondaryFkStem, lineIndexer, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames, type AdapterObligationResult,
   type DataAccessObligation, type ObligationLanguage, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile,
   type RepoSourceIndex, type SchemaTenantKeys, type SymbolStyle, type TenantModelInfo
 } from '../data-access-obligations.ts'
-import type { FieldAuthorityFact } from '../restricted-field-premises.ts'
+import { declarationBody, type FieldAuthorityFact, type FieldAuthorityTruncationSink } from '../restricted-field-premises.ts'
 import { phpLaravelEloquentAdapter } from './php-laravel-eloquent.ts'
 
 type Op = OrmAccessSite['op']
@@ -298,13 +298,13 @@ export function collectRubyFieldAuthorityFacts(files: readonly RepoSourceFile[])
 }
 
 /** GORM field permission / auto-time tags: `<-:create`, `<-:false`, read-only `->`, `autoCreateTime`, `autoUpdateTime`. */
-export function collectGoFieldAuthorityFacts(files: readonly RepoSourceFile[]): Fact[] {
+export function collectGoFieldAuthorityFacts(files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink): Fact[] {
   const out: Fact[] = []
   for (const f of files) {
     if (f.ext !== '.go' || !f.text.includes('gorm:')) continue
     const at = lineIndexer(f.text)
     for (const m of f.text.matchAll(/type\s+([A-Z]\w*)\s+struct\s*\{/g)) {
-      const open = (m.index ?? 0) + m[0].length - 1, body = balancedSlice(f.text, open, 20_000)
+      const open = (m.index ?? 0) + m[0].length - 1, body = declarationBody(f.text, open, onTruncated)
       for (const fm of body.matchAll(/^\s*([A-Z]\w*)\s+[^\n`]*`[^`\n]*gorm:"([^"]*)"/gm)) {
         const parts = fm[2]!.split(';').map(x => x.trim())
         const readOnly = parts.includes('->') && !parts.some(x => x === '<-' || x.startsWith('<-:'))
@@ -320,7 +320,7 @@ export function collectGoFieldAuthorityFacts(files: readonly RepoSourceFile[]): 
 
 /** JPA / Hibernate non-updatable columns: `@Column(updatable = false)`, `@Generated`, `@CreationTimestamp`, `@Version`. */
 const JPA_MANAGED_RE = /@(?:Column\([^)]*\bupdatable\s*=\s*false|Generated\b|CreationTimestamp\b|UpdateTimestamp\b|Version\b)/
-export function collectJavaFieldAuthorityFacts(files: readonly RepoSourceFile[]): Fact[] {
+export function collectJavaFieldAuthorityFacts(files: readonly RepoSourceFile[], onTruncated?: FieldAuthorityTruncationSink): Fact[] {
   const out: Fact[] = []
   for (const f of files) {
     if ((f.ext !== '.java' && f.ext !== '.kt') || !f.text.includes('@Entity')) continue
@@ -328,7 +328,10 @@ export function collectJavaFieldAuthorityFacts(files: readonly RepoSourceFile[])
     let model: string | undefined, pending: string | undefined
     for (let i = 0; i < lines.length; i += 1) {
       const l = lines[i]!.trim()
-      if (l.length > 400) continue
+      if (l.length > FIELD_AUTHORITY_SCAN_BUDGETS.maxEntityLineChars) {
+        onTruncated?.('entity_line_chars') // the line's field / marker are unread (fail closed)
+        continue
+      }
       const cls = /\bclass\s+([A-Z]\w*)/.exec(l)
       if (cls) { model = cls[1]; pending = undefined; continue }
       const marker = JPA_MANAGED_RE.exec(l)?.[0]
