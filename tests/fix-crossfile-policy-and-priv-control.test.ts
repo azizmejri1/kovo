@@ -40,10 +40,20 @@ test('plural `roles:` guard argument yields a white-box role premise; no roles /
   assert.equal(p[0]!.kind, 'whitebox_guard_premise')
   assert.deepEqual([...p[0]!.requiredRoles], ['owner', 'admin'])
 
-  const viaMap = modelOf({ 'src/server/routers/team-router.ts': trpcRouter(`, roles: TEAM_PERMISSIONS_MAP['MANAGE_TEAM']`) })
-  assert.equal(premisesFor(viaMap, 'deleteTeam').length, 1, 'permission-map lookup on a manage key is a role restriction')
-  const readMap = modelOf({ 'src/server/routers/team-router.ts': trpcRouter(`, roles: TEAM_PERMISSIONS_MAP['VIEW_TEAM']`) })
-  assert.equal(readMap.rolePremises.length, 0, 'read-only permission-map key is not a privileged restriction')
+  // The map must resolve to ONE repo definition whose entries are all privileged (an undefined map binds nothing).
+  const teamMap = `export const TEAM_PERMISSIONS_MAP = { MANAGE_TEAM: [Role.ADMIN, Role.OWNER], VIEW_TEAM: [Role.ADMIN, Role.MEMBER] }`
+  const viaMap = modelOf({
+    'src/server/constants/team.ts': teamMap,
+    'src/server/routers/team-router.ts': trpcRouter(`, roles: TEAM_PERMISSIONS_MAP['MANAGE_TEAM']`),
+  })
+  assert.equal(premisesFor(viaMap, 'deleteTeam').length, 1, 'permission-map lookup on a privileged key is a role restriction')
+  const readMap = modelOf({
+    'src/server/constants/team.ts': teamMap,
+    'src/server/routers/team-router.ts': trpcRouter(`, roles: TEAM_PERMISSIONS_MAP['VIEW_TEAM']`),
+  })
+  assert.equal(readMap.rolePremises.length, 0, 'a map key admitting members is not a privileged restriction')
+  const undefinedMap = modelOf({ 'src/server/routers/team-router.ts': trpcRouter(`, roles: TEAM_PERMISSIONS_MAP['MANAGE_TEAM']`) })
+  assert.equal(undefinedMap.rolePremises.length, 0, 'an unresolved map never defaults to admin')
 
   assert.equal(modelOf({ 'src/server/routers/team-router.ts': trpcRouter('') }).rolePremises.length, 0, 'no guard => 0 premises')
 

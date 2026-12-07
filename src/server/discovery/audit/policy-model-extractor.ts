@@ -20,9 +20,9 @@
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { buildPolicySourceIndex, withUnifiedPolicyWalk } from './policy-source-walk.ts' // server-first 50k walk: backend guards first
-import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
-import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
-import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
+import { blockEnd, buildPolicyGuardIndex, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
+import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint } from './policy-callee-guards.ts'
+import { maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
 import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape, decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
 import { acceptsTargetInput, namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
 import { cleanlyUnguardedOperation } from './policy-unresolved-callers.ts' // unresolved imported callee: never cleanly unguarded
@@ -123,7 +123,7 @@ export const privRoles = (roles: readonly string[]): string[] => roles.filter(r 
 const flagRoles = (flag: string): string[] =>
   privRoles(rolesInArgs(flag.replace(/^(?:is|has)_?(?=[A-Za-z])/i, ''))).filter(r => r !== 'owner')
 const SCHEMA_TOOLS: SchemaRoleTools = { rolesInArgs, rolesInName, privRoles, rankRoles }
-let parseVerdicts: GuardVerdictIndex | undefined // body verdicts of the extraction in progress (set before `parseFile`)
+let parseVerdicts: ReturnType<typeof buildPolicyGuardIndex> | undefined // body verdicts of the extraction in progress (set before `parseFile`)
 // ---- guard grammar ---------------------------------------------------------------------------------------------
 
 interface Guard {
@@ -575,7 +575,7 @@ export function extractPolicyModel(input: {
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated
   const trpcKeys = collectTrpcRouterKeys(index.files)
-  const guardIndex = withMixinFactoryVerdicts(collectVacuousGuardNames(index.files), collectMixinFactoryVerdicts(index.files))
+  const guardIndex = buildPolicyGuardIndex(index.files, SCHEMA_TOOLS) // body + mixin verdicts + structural member flag grants
   parseVerdicts = guardIndex // body verdicts BEFORE parsing: `@UseGuards(Opaque)` restricts only by a proven body (C6-P1)
   for (const f of index.files) {
     const lang = LANG_BY_EXT[f.ext]

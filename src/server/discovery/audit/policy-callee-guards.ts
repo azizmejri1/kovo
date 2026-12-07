@@ -24,8 +24,9 @@ import ts from 'typescript'
 import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
 import type { RouteIRSourceFile } from '../route-ir/types.ts'
 import { ancestorDirs, readWorkspaceManifests } from '../route-ir/workspace-package-resolver.ts'
+import { memberFlagGrants, staticFlagOf, topLevelItems, type FlagGrantIndex, type FlagGrantRoleTools } from './policy-nest-permission-flags.ts'
 import { unresolvedCallCandidates, unresolvedCallersOf } from './policy-unresolved-callers.ts'
-import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
+import { collectGuardBodyVerdicts, collectVacuousGuardNames, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
 export const MAX_CALLEE_GUARDS_PER_UNIT = 8
@@ -386,20 +387,19 @@ function rolesArgCtx(before: string): boolean {
   const m = OPEN_CALL_ARG_RE.exec(before)
   return !!m && !NON_GUARD_CALLEE_RE.test(m[1]!) && !/\b(?:data|values|create|update|set)\s*:/.test(m[0])
 }
+/** Restriction context of a role-set key: plural `roles` also as a guard-call argument, any other key only in a query filter. */
+export const roleKeyContext = (key: string, before: string): boolean => (key === 'roles' ? rolesArgCtx(before) : inWhereCtx(before))
 /**
- * Interpret one `role(s):` key match (groups: 1 key, 2 `{ in: [..] }`, 3 `[..]`, 4 value, 5 permission-map key). Singular
- * `role:` counts only inside a query filter; plural `roles:` also as a guard-call argument. `SOME_PERMISSIONS_MAP['MANAGE_X']`
- * names its roles or defaults to `admin`; read-only map keys are not restrictions.
+ * Interpret one `role(s):` key match (groups: 1 key, 2 `{ in: [..] }`, 3 `[..]`, 4 value, 5 map key). Singular `role:` counts
+ * only inside a query filter; plural `roles:` also as a guard-call argument. A constant-map lookup (`SOME_MAP['MANAGE_X']`) is
+ * never read here: the file-aware pass (`policy-call-arg-guards.ts`, `policy-const-role-maps.ts`) resolves its definition and
+ * binds roles only when EVERY entry is privileged; an unresolved map never defaults to a role (0-FP direction).
  */
 export function roleKeyGuardPart(
   m: RegExpExecArray, before: string, rolesInArgs: (text: string) => string[],
 ): { readonly roles: string[]; readonly action?: string } | undefined {
-  if (!(m[1] === 'roles' ? rolesArgCtx(before) : inWhereCtx(before))) return undefined
-  const key = m[5]
-  if (key === undefined) return { roles: rolesInArgs(m[2] ?? m[3] ?? m[4] ?? '') }
-  if (!/permission|role/i.test(m[4] ?? '') || /^(?:VIEW|READ|GET|LIST)_/i.test(key)) return undefined
-  const explicit = rolesInArgs(key)
-  return { roles: explicit.length ? explicit : ['admin'], action: key }
+  if (m[5] !== undefined || !roleKeyContext(m[1]!, before)) return undefined
+  return { roles: rolesInArgs(m[2] ?? m[3] ?? m[4] ?? '') }
 }
 
 // ---- restriction-shape & route-anchor hygiene (0-FP direction) --------------------------------------------------
@@ -421,19 +421,29 @@ export const isOptOutGuard = (name: string): boolean => /^(?:No|Public|Custom|Op
 /** `@UseGuards(...)` argument list with opt-out / delegated guards removed. */
 export const stripOptOutGuards = (inner: string): string => inner.replace(OPT_OUT_GUARD_RE, '')
 
-/** Fixed permission-flag arguments (`PermissionFlagType.WORKSPACE`, `MANAGE_BILLING`, `'billing:manage'`): privileged by design. */
+/** Fixed permission-flag arguments (`Flag.X`, `'scope:verb'`): a factory over them binds a role only by `staticFlagsExclusive`. */
 const STATIC_PERM_ARGS_RE = /^\s*\[?\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+")(?:\s*,\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+"))*\s*,?\s*\]?\s*$/
 const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
 /** `*PermissionGuard` / `*PermissionsGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
 const PERMISSION_GUARD_SUFFIX_RE = /Permissions?Guard$/
 const isPermissionNamedGuard = (name: string): boolean => PERMISSION_GUARD_SUFFIX_RE.test(name)
+/**
+ * Static factory flags certify a role only when every argument is a static flag and at least one of them is granted by NO
+ * non-privileged repo role preset (`memberFlagGrants`, structural AST); no grant predicate on the index fails closed.
+ */
+const staticFlagsExclusive = (args: string, granted: ((flag: string) => boolean) | undefined): boolean => {
+  if (!granted || !STATIC_PERM_ARGS_RE.test(args)) return false
+  const flags = topLevelItems(args.replace(/^\s*\[|\]\s*$/g, '')).map(staticFlagOf)
+  return flags.length > 0 && flags.every(f => f !== undefined) && flags.some(f => !granted(f!))
+}
 /** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
 export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
 
 /**
  * Role-restriction shape of a `@UseGuards(...)` argument list (opt-outs already stripped) or a single `*PermissionGuard(...)`
- * factory. Only role-named guards (`AdminGuard`, `RolesGuard`) and permission factories over STATIC flags
- * (`SettingsPermissionGuard(PermissionFlagType.WORKSPACE)`) may default to `admin`. A dynamic factory
+ * factory. Only role-named guards (`AdminGuard`, `RolesGuard`), proven bare guard classes, and a permission factory over STATIC
+ * flags (`XPermissionGuard(Flag.X)`) whose `canActivate` body is proven AND one of whose flags no non-privileged repo
+ * preset grants (`staticFlagsExclusive`; flag names never decide) may default to `admin`. A dynamic factory
  * (`PermissionGuard(req => req.params.scope)`) never does, and a bare `*PermissionGuard` class is returned in `refs` so the
  * extractor resolves its `canActivate` body instead (a grant-only admin fast-path there is not a restriction). Guard classes in
  * `vacuous` (`collectVacuousGuardNames`: the body grants with no identity / role check) never restrict, whatever their name.
@@ -441,7 +451,7 @@ export interface NestGuardShape { readonly restricts: boolean; readonly adminDef
  * (even under an opaque name); unresolved / unknown / vacuous guards never do. Without verdicts the name shape is provisional:
  * `dropVacuousGuards` body-resolves it before any premise or lead suppression.
  */
-export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestGuardShape {
+export function nestGuardShape(list: string, vacuous?: FlagGrantIndex): NestGuardShape {
   const items: string[] = []
   let depth = 0, cur = ''
   for (const ch of list) {
@@ -462,13 +472,14 @@ export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestG
     const ev = vacuous?.verdicts?.get(name), proven = ev?.verdict === 'proven_enforced' && ev.admin
     if (isOptOutGuard(name) || (vacuous?.verdicts && !proven)) continue // C6-P1: with body evidence, an unproven body never restricts
     const permNamed = isPermissionNamedGuard(name)
-    // A proven body certifies a bare guard class; a generic policy FACTORY (`AccessPolicyGuard(policy)`) restricts only as its
+    // A proven body certifies a bare guard class; a generic policy FACTORY (`XPolicyGuard(policy)`) restricts only as its
     // policy argument does (`extractNestPermissionFlagHits`), never by its proven body or a CONST_CASE argument alone.
     if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !permNamed && m[2] === undefined)) { restricts = adminDefault = true; continue }
     if (!permNamed) continue
     restricts = true
     if (m[2] === undefined) refs.push(name)
-    else if (STATIC_PERM_ARGS_RE.test(m[2])) adminDefault = true
+    // A static-flag factory defaults to `admin` only with a PROVEN `canActivate` body and a flag no member preset grants.
+    else if (proven && staticFlagsExclusive(m[2], vacuous?.memberGranted)) adminDefault = true
   }
   return { restricts, adminDefault, refs }
 }
@@ -606,7 +617,7 @@ export const namesNonVacuousGuard = (text: string, index: GuardVerdictIndex): bo
 /**
  * Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted).
  * C6-P1: when `vacuous` carries body verdicts (`GuardVerdictIndex`), also drop guards restrictive only by a guard-class NAME
- * (`@UseGuards(AdminGuard)`, `SettingsPermissionGuard(FLAG)`) unless one of those classes / factories has a
+ * (`@UseGuards(AdminGuard)`, `XPermissionGuard(FLAG)`) unless one of those classes / factories has a
  * `proven_enforced` role / privilege body: an unresolved or unknown guard never certifies a route nor suppresses a lead.
  */
 export function dropVacuousGuards<G extends { readonly text: string }>(guards: readonly G[], vacuous: GuardVerdictIndex): G[] {
@@ -651,6 +662,17 @@ export function collectMixinFactoryVerdicts(files: Iterable<{ readonly text: str
   }
   // Factory names only; a delegating `canActivate` resolves its 1-hop callee across the whole source index.
   return new Map(shims.length ? [...collectGuardBodyVerdicts(shims, all)].filter(([n]) => names.has(n)) : [])
+}
+/**
+ * The extractor's ONE guard index: `canActivate` / middleware body verdicts, concise mixin-factory verdicts, and the repo's
+ * structural member grants of static permission flags (`memberFlagGrants`, role vocabulary injected via `tools`).
+ */
+export function buildPolicyGuardIndex(
+  files: readonly { readonly rel: string; readonly text: string }[], tools: FlagGrantRoleTools,
+): FlagGrantIndex {
+  const index = withMixinFactoryVerdicts(collectVacuousGuardNames(files), collectMixinFactoryVerdicts(files))
+  const verdicts = index.verdicts ? { verdicts: index.verdicts } : {}
+  return Object.assign(new Set(index), { ...verdicts, memberGranted: memberFlagGrants(files, tools) })
 }
 /** `index` plus mixin-factory verdicts; a name resolved both ways keeps a verdict only when both agree (ambiguity never certifies). */
 export function withMixinFactoryVerdicts(index: GuardVerdictIndex, mixins: ReadonlyMap<string, GuardBodyEvidence>): GuardVerdictIndex {

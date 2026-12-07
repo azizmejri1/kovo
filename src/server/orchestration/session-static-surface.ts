@@ -6,7 +6,8 @@
  *   2. unified route + guard IR, walked once inside the deployed scope;
  *   3. Next.js Server Actions: live Phase-0 action ids paired with their AST `'use server'` exports, plus the
  *      source-only exports no live id paired with;
- *   4. policy model + ORM data-access obligations (+ disk GraphQL SDL operations);
+ *   4. policy model (walked ONCE inside the deployed scope and reused by `verify_finding` premise resolution) + ORM
+ *      data-access obligations (+ disk GraphQL SDL operations);
  *   5. route-bound sink hypotheses (`compileSinkHypotheses`, kernel leads, never findings) over that same IR + scope;
  *   6. the repo static route projection the matrix sweep / knowledge index enrich routes from (held for the session);
  *   7. a background catalog-only SCA x config pass over the deployed units (`session-sca.ts`, aborted on release);
@@ -15,6 +16,7 @@
  * Every stage is advisory: a degraded stage is one structured `session.advisory_stage.degraded` event and contributes
  * an empty slice. Telemetry is counts only (no routes, files, sink text, or source).
  */
+import { defaultRuntimeEnv } from '../core/fx/runtime-env.ts'
 import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
 import {
   buildRepoSourceIndex,
@@ -45,10 +47,15 @@ import {
   type FieldAuthorityCollector,
   type StaticRestrictedFieldPremise,
 } from '../discovery/audit/restricted-field-premises.ts'
+import { buildMountPrefixResolver } from '../discovery/audit/policy-framework-prefixes.ts'
 import {
   extractPolicyModel,
   type MissingRoleGuardLead,
 } from '../discovery/audit/policy-model-extractor.ts'
+import {
+  buildPolicySourceIndex,
+  withUnifiedPolicyWalk,
+} from '../discovery/audit/policy-source-walk.ts'
 import {
   compileSinkHypotheses,
   type CompiledSinkHypothesis,
@@ -62,7 +69,11 @@ import { detectRepoLayout, repoForRelPath } from '../engine/multirepo-layout.ts'
 import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
 import type { ScaCorrelationResult } from '../engine/sca-config-correlator.ts'
 import { acquireStaticRouteProjection } from '../engine/static-route-projection.ts'
-import { resolveDataAccessObligationScanBudgets } from '../run-safety-budgets.ts'
+import { attachSessionPolicySurface } from '../engine/tools/verify-finding-premises.ts'
+import {
+  resolveDataAccessObligationScanBudgets,
+  resolvePolicyModelScanBudget,
+} from '../run-safety-budgets.ts'
 import { readLabProvisioning } from '../runtime/lab/lab-persona-provisioner.ts'
 import { bindRunFunnelLedger } from '../storage/repos/run-funnel-ledger.ts'
 import type { Run } from '../store.ts'
@@ -100,6 +111,10 @@ export interface SessionStaticSurface {
   readonly serverActions: ReturnType<typeof pairStaticServerActions>
   readonly obligations: readonly DataAccessObligation[]
   readonly diskSdlOperations: readonly GraphqlSdlOperation[]
+  /**
+   * From the run's ONE policy model, walked inside the deployed workspace scope; `verify_finding` premise resolution reads
+   * that same model (`attachSessionPolicySurface`, detached on release), never a second repo walk.
+   */
   readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
   /** Static restricted-field premises (OpenAPI read-only / closed input, ORM field authority joined with binds). */
@@ -191,12 +206,26 @@ export function buildSessionStaticSurface(
     null,
   )
   const routeIr = routeIrStage.value?.records ?? []
+  // The policy walk honors the deployed scope too: quarantined sibling apps never mint premises or leads.
+  let mountPrefixes: readonly string[] = []
   const policyStage = degradeTo(
-    attempt('session.policy_model', () =>
-      extractPolicyModel({ repoRoot: repoDir, ...actionInput }),
-    ),
+    attempt('session.policy_model', () => {
+      const { env } = defaultRuntimeEnv() // the extractor's own budget source (operator `KOVO_POLICY_*` pins)
+      const walk = withUnifiedPolicyWalk(resolvePolicyModelScanBudget({ env }), env).walk
+      const index = walkRelRoots(
+        { repoDir, allowedRelRoots: allowedRelRoots ?? undefined },
+        walk,
+        buildPolicySourceIndex,
+      )
+      mountPrefixes = buildMountPrefixResolver(index.files).prefixes
+      return extractPolicyModel({ repoRoot: repoDir, index, ...actionInput })
+    }),
     null,
   )
+  const policyModel = policyStage.value
+  const detachPolicy = policyModel
+    ? attachSessionPolicySurface(repoDir, { policyModel, mountPrefixes })
+    : () => {}
   // Deployed roots only (the sink index's own walker): quarantined sibling apps never burn the obligation file budget.
   const budgets = resolveDataAccessObligationScanBudgets({})
   let sourceIndex: RepoSourceIndex | null = null
@@ -340,6 +369,7 @@ export function buildSessionStaticSurface(
     graph.signal.removeEventListener('abort', onRunAbort)
     scaAbort.abort()
     releaseProjection?.()
+    detachPolicy()
     funnel.release()
   }
   const serverActions = pairStaticServerActions(actions, routeIr)
@@ -349,12 +379,10 @@ export function buildSessionStaticSurface(
     serverActions,
     obligations: dataStage.value?.obligations ?? [],
     diskSdlOperations,
-    policyLeads: policyStage.value?.missingGuardLeads ?? [],
-    hostRolePremises: policyStage.value
-      ? buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)
-      : [],
+    policyLeads: policyModel?.missingGuardLeads ?? [],
+    hostRolePremises: policyModel ? buildHostRolePremisesFromPolicy(policyModel.rolePremises) : [],
     restrictedFieldPremises: premiseReport?.premises ?? [],
-    policyOperationIndex: buildPolicyOperationIndex(policyStage.value),
+    policyOperationIndex: buildPolicyOperationIndex(policyModel),
     sinkHypotheses: sinkReport?.hypotheses ?? [],
     sca,
     release,
@@ -370,6 +398,7 @@ export function buildSessionStaticSurface(
     ...serverActionPairingFunnel(serverActions.live),
     obligations: surface.obligations.length,
     policyLeads: surface.policyLeads.length,
+    policyMountPrefixes: mountPrefixes.length,
     restrictedFieldPremises: surface.restrictedFieldPremises.length,
     sinkHypotheses: surface.sinkHypotheses.length,
     staticRoutes: projectionStage.value?.projection.httpRoutes.length ?? 0,
