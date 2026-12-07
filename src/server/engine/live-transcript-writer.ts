@@ -143,15 +143,6 @@ const MAX_ARG_DEPTH = 8
 // kovo-cap: batched WAL commit window (ms) and rows per transaction; a full batch commits at once, never dropped
 export const TRANSCRIPT_BATCH_FLUSH_MS = 50
 export const TRANSCRIPT_BATCH_MAX_ROWS = 16
-/** Telemetry event of the writer's batched WAL commits (emitted on `close()`). */
-export const TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT = 'transcript.batched_wal_commits'
-
-/** Batched WAL commit accounting (`transcript.batched_wal_commits`). */
-export interface TranscriptBatchStats {
-  readonly commits: number
-  readonly rows: number
-  readonly maxBatchRows: number
-}
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,160}$/
 
 export interface V9DurableTranscriptWriterOptions {
@@ -163,8 +154,6 @@ export interface V9DurableTranscriptWriterOptions {
   readonly secrets?: readonly NamedSecret[]
   /** Called at most once with a concise diagnostic when opening or writing the transcript fails. */
   readonly onError?: (message: string) => void
-  /** Structured telemetry sink (`transcript.batched_wal_commits` on close). */
-  readonly onTelemetry?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
   readonly now?: () => number
 }
 
@@ -176,8 +165,6 @@ export interface V9DurableTranscriptWriter {
   flush(): Promise<void>
   /** Number of turns committed so far. */
   turnsWritten(): number
-  /** Batched WAL commit accounting so far. */
-  batchStats(): TranscriptBatchStats
   /** Flush and close the durable storage (idempotent; never rejects). */
   close(): Promise<void>
 }
@@ -267,7 +254,6 @@ export function createV9DurableTranscriptWriter(options: V9DurableTranscriptWrit
   type PendingTurn = { model: Array<Record<string, unknown>>; data: TurnData; turnsExecuted: number }
   let pending: PendingTurn[] = []
   let timer: ReturnType<typeof setTimeout> | null = null
-  const batch = { commits: 0, rows: 0, maxBatchRows: 0 }
 
   /** Commit every pending turn in ONE transaction (one commit seq per turn, so read order never depends on ties). */
   const drain = (): void => {
@@ -289,9 +275,6 @@ export function createV9DurableTranscriptWriter(options: V9DurableTranscriptWrit
       }
       const res = await handle.storage.commit(batches, () => undefined, BACKGROUND_CONTEXT)
       written += res.stored
-      batch.commits += 1
-      batch.rows += res.stored
-      batch.maxBatchRows = Math.max(batch.maxBatchRows, res.stored)
       if (res.stored < rows.length) throw new Error(`commit refused ${rows.length - res.stored} of ${rows.length} turns`)
     }).catch(err => {
       const span = `${rows[0]!.turnsExecuted}..${rows[rows.length - 1]!.turnsExecuted}`
@@ -321,11 +304,9 @@ export function createV9DurableTranscriptWriter(options: V9DurableTranscriptWrit
     recordTurn,
     flush,
     turnsWritten: () => written,
-    batchStats: () => ({ ...batch }),
     close: () => {
       closed = true
       closing ??= flush().then(async () => {
-        if (batch.commits > 0) options.onTelemetry?.(TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT, { sessionId: options.sessionId, ...batch })
         const handle = await opened
         await handle?.storage.close(BACKGROUND_CONTEXT)
       }).catch(err => fail(`could not close durable transcript: ${errorMessage(err)}`))

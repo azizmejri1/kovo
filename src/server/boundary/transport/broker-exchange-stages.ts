@@ -43,6 +43,7 @@ import {
   collectExchangeSecretMatches,
   computeWireCredentialFingerprint,
   normalizeHeaders,
+  normalizeRunKey,
   type PublicAddress,
   type PublicObservation,
   type RawHttpResponse,
@@ -532,6 +533,12 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
   protected personaSessionKeeper(): PersonaSessionKeeper {
     this.personaKeeper ??= new PersonaSessionKeeper()
     return this.personaKeeper
+  }
+
+  /** Per-run cleanup also releases the run's persona-keeper entries (the broker outlives runs). */
+  override disposeRun(runId: string): void {
+    super.disposeRun(runId)
+    this.personaKeeper?.disposeRun(normalizeRunKey(runId))
   }
 
   /**

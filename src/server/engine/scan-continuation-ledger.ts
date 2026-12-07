@@ -10,13 +10,13 @@
  * Only `exhausted_structural` pairs are skipped: the worker answers a re-submission with a typed host refusal WITHOUT
  * executing it. Purely budgetary: the confirmation kernel is never consulted or bypassed here.
  *
- * Storage: `ScanContinuationRepo` (`storage/repos`, literal SQL, WAL + `BEGIN IMMEDIATE` upserts). A run gets one ledger per swarm blackboard
- * (`scanContinuationLedgerFor`), in-memory by default; a host that supplies a file path (`openScanContinuationLedger`)
- * makes it durable across continuation scans. Rows are bounded by the duration-scaled `maxObservations` budget; a
- * refused row is counted (`truncated`), never silent.
+ * Storage: `ScanContinuationRepo` (`storage/repos`, literal SQL, `BEGIN IMMEDIATE` upserts). A run gets one in-memory
+ * ledger per swarm blackboard (`scanContinuationLedgerFor`), shared by every worker so a later pass / sibling worker of
+ * the run skips exhausted pairs; its SQLite handle is closed when the blackboard is collected. Rows are bounded by
+ * `CONTINUATION_LEDGER_MAX_ROWS`; a refused row is counted (`truncated`) and reported (`stored: false`), never silent.
  */
 import { createHash } from 'node:crypto'
-import { resolveDurationScaledRunBudgets } from '../core/budgets/run-safety-budgets-run-scale.ts'
+import { CONTINUATION_LEDGER_MAX_ROWS } from '../core/budgets/run-safety-budgets-run-scale.ts'
 import { ScanContinuationRepo } from '../storage/repos/scan-continuation-repo.ts'
 import { parseToolSummary } from './tools/registry.ts'
 
@@ -45,7 +45,7 @@ export interface ContinuationRecordInput {
   readonly reasonCode?: string
 }
 
-export interface ContinuationRow {
+interface ContinuationRow {
   readonly operationKey: string
   readonly oracle: string
   readonly outcome: ContinuationOutcome
@@ -72,17 +72,6 @@ export interface ContinuationLedgerStats {
   readonly byOutcome: Readonly<Record<ContinuationOutcome, number>>
 }
 
-export interface ScanContinuationLedgerOptions {
-  /** SQLite file path; `:memory:` (default) keeps the ledger for the run's lifetime only. */
-  readonly path?: string
-  /** Scan scope (target fingerprint); rows of other scopes in a shared file never leak in. */
-  readonly scope?: string
-  /** Planned run window / concurrency: scales the row cap via `resolveDurationScaledRunBudgets`. */
-  readonly durationMin?: number
-  readonly workerConcurrency?: number
-  readonly now?: () => number
-}
-
 const norm = (v: string): string => v.trim().toLowerCase()
 
 /** Stable short fingerprint of one `(scope, operationKey, oracle, outcome)` tuple. */
@@ -102,20 +91,13 @@ const isOutcome = (v: unknown): v is ContinuationOutcome =>
   v === 'confirmed' || v === 'exhausted_structural' || v === 'transient_retryable'
 
 export class ScanContinuationLedger {
-  private readonly repo: ScanContinuationRepo
-  private readonly scope: string
-  private readonly maxRows: number
-  private readonly now: () => number
+  private readonly scope = 'run'
+  private readonly maxRows = CONTINUATION_LEDGER_MAX_ROWS
   private recorded = 0
   private skipped = 0
   private truncated = 0
 
-  constructor(options: ScanContinuationLedgerOptions = {}) {
-    this.repo = new ScanContinuationRepo(options.path)
-    this.scope = options.scope ?? 'run'
-    this.now = options.now ?? Date.now
-    this.maxRows = resolveDurationScaledRunBudgets(options).budgets.maxObservations
-  }
+  private readonly repo = new ScanContinuationRepo()
 
   private row(operationKey: string, oracle: string): ContinuationRow | undefined {
     const raw = this.repo.get(this.scope, norm(operationKey), norm(oracle))
@@ -143,17 +125,13 @@ export class ScanContinuationLedger {
         outcome,
         fingerprint,
         reasonCode: keep ? prev.reasonCode : reason,
-        updatedAt: this.now(),
+        updatedAt: Date.now(),
       })
       return { outcome, fingerprint, stored: true, upgraded: !!prev && prev.outcome !== outcome }
     })
     if (res.stored) this.recorded += 1
     else this.truncated += 1
     return res
-  }
-
-  lookup(operationKey: string, oracle: string): ContinuationRow | undefined {
-    return this.row(operationKey, oracle)
   }
 
   /** True when a previous pass proved the pair structurally exhausted (the only skipped class). */
@@ -185,21 +163,17 @@ export class ScanContinuationLedger {
   }
 }
 
-/** Open a (file-backed when `path` is set) continuation ledger. */
-export function openScanContinuationLedger(
-  options: ScanContinuationLedgerOptions = {},
-): ScanContinuationLedger {
-  return new ScanContinuationLedger(options)
-}
-
 const RUN_LEDGERS = new WeakMap<object, ScanContinuationLedger>()
+/** Releases the native SQLite handle of a run's ledger once its blackboard (the run key) is garbage-collected. */
+const LEDGER_RELEASE = new FinalizationRegistry<ScanContinuationLedger>(ledger => ledger.close())
 
 /** The run's continuation ledger, keyed by the run-shared swarm blackboard (one ledger per run, every worker). */
 export function scanContinuationLedgerFor(runKey: object): ScanContinuationLedger {
   let ledger = RUN_LEDGERS.get(runKey)
   if (!ledger) {
-    ledger = openScanContinuationLedger()
+    ledger = new ScanContinuationLedger()
     RUN_LEDGERS.set(runKey, ledger)
+    LEDGER_RELEASE.register(runKey, ledger)
   }
   return ledger
 }

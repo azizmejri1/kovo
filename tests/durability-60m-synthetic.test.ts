@@ -17,20 +17,12 @@ import {
   swarmWindDownTrigger,
 } from '../src/server/engine/swarm-wind-down.ts'
 import {
-  DURATION_SCALED_RUN_BUDGET_CAPS,
-  resolveDurationScaledRunBudgets,
-  resolveRunSafetyBudgetsWith,
-} from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
-import * as Policy from '../src/server/run-safety-budgets.ts'
-import {
   createContextCompactor,
   LOSSLESS_ANCHOR_FOLD_EVENT,
   workerCompactorSeams,
 } from '../src/server/engine/context-compactor.ts'
 import {
   createV9DurableTranscriptWriter,
-  TRANSCRIPT_BATCH_MAX_ROWS,
-  TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT,
   type Option7TurnEntry,
 } from '../src/server/engine/live-transcript-writer.ts'
 import { detectSessionExpiry } from '../src/server/boundary/auth/persona-auth.ts'
@@ -40,7 +32,7 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { SOFT200_RPC_REAUTH_CHECKED_EVENT } from '../src/server/boundary/transport/broker-exchange-stages.ts'
 import {
   classifyContinuationOutcome,
-  openScanContinuationLedger,
+  scanContinuationLedgerFor,
 } from '../src/server/engine/scan-continuation-ledger.ts'
 
 const MIN = 60_000
@@ -81,30 +73,6 @@ describe('bounded wind-down tail', () => {
     assert.equal(swarmWindDownTrigger(progress)?.threshold, SWARM_WIND_DOWN_BUDGET_FRACTION)
     const spend = swarmWindDownTrigger({ wallClock: 0.5, spend: 0.81, wallClockThreshold: 0.95 })
     assert.equal(spend?.trigger, 'spend')
-  })
-})
-
-describe('duration-scaled run budgets', () => {
-  it('scale monotonically with duration x concurrency and clamp at OOM caps with truncation telemetry', () => {
-    const base = resolveDurationScaledRunBudgets({ durationMin: 15, workerConcurrency: 8 })
-    const mid = resolveDurationScaledRunBudgets({ durationMin: 30, workerConcurrency: 24 })
-    const top = resolveDurationScaledRunBudgets({ durationMin: 60, workerConcurrency: 32 })
-    assert.equal(base.scale, 1)
-    assert.deepEqual(base.truncations, [])
-    for (const key of Object.keys(base.budgets) as Array<keyof typeof base.budgets>) {
-      assert.ok(base.budgets[key] <= mid.budgets[key] && mid.budgets[key] <= top.budgets[key], key)
-      assert.ok(top.budgets[key] <= DURATION_SCALED_RUN_BUDGET_CAPS[key], key)
-    }
-    assert.ok(top.truncations.length > 0)
-    assert.ok(top.truncations.every(t => t.applied < t.requested))
-    const scaled = resolveRunSafetyBudgetsWith(Policy, {
-      durationMin: 60,
-      workerConcurrency: 32,
-      env: {},
-    })
-    const plain = resolveRunSafetyBudgetsWith(Policy, { env: {} })
-    assert.ok(scaled.maxSealsPerRun > plain.maxSealsPerRun)
-    assert.ok(scaled.maxCompositeVerifiesPerRun > plain.maxCompositeVerifiesPerRun)
   })
 })
 
@@ -196,7 +164,7 @@ describe('lossless compaction anchors', () => {
       assert.ok(summary.includes(needle), `anchor ${needle} lost across folds`)
     const anchors = compactor.anchors().snapshot()
     assert.equal(anchors.rejections[0]?.opKey, `${origin} GET /api/items/:id`)
-    assert.equal(compactor.anchors().resolveHandle('sr-2')?.opKey, `${origin} POST /api/items`)
+    assert.equal(compactor.anchors().opKeyOf({ scriptRunId: 'sr-2' }), `${origin} POST /api/items`)
     const anchorFolds = events.filter(([k]) => k === LOSSLESS_ANCHOR_FOLD_EVENT)
     assert.equal(anchorFolds.length, 5)
     assert.equal(events.filter(([k]) => k === 'swarm.compactor.folded').length, 5)
@@ -207,12 +175,10 @@ describe('lossless compaction anchors', () => {
 describe('batched WAL transcript commits', () => {
   it('persists 100% of 200 concurrent worker turns on close in batched transactions', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kovo-wal-batch-'))
-    const telemetry: Array<[string, Readonly<Record<string, unknown>>]> = []
     try {
       const writer = createV9DurableTranscriptWriter({
         directory: dir,
         sessionId: 'session-wal-batch',
-        onTelemetry: (kind, detail) => telemetry.push([kind, detail]),
       })
       await Promise.all(
         Array.from({ length: 25 }, async (_, w) => {
@@ -231,10 +197,6 @@ describe('batched WAL transcript commits', () => {
       )
       await writer.close()
       assert.equal(writer.turnsWritten(), 200)
-      const stats = writer.batchStats()
-      assert.equal(stats.rows, 200)
-      assert.ok(stats.commits < 200 && stats.maxBatchRows <= TRANSCRIPT_BATCH_MAX_ROWS)
-      assert.equal(telemetry[0]?.[0], TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT)
       const db = new DatabaseSync(writer.sessionPath, { readOnly: true })
       try {
         const tables = db
@@ -396,56 +358,56 @@ describe('soft-200 RPC session expiry', () => {
 
 describe('ScanContinuationLedger', () => {
   it('round-trips outcomes through SQLite, deduplicates pairs, and never downgrades', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kovo-continuation-'))
-    const path = join(dir, 'continuation.sqlite')
-    try {
-      const pass1 = openScanContinuationLedger({ path, scope: 'target-a' })
-      const capped = JSON.stringify({
-        ok: false,
-        verified: false,
-        error: 'verify_non_progress_budget_exhausted',
-      })
-      const exhausted = classifyContinuationOutcome(capped)!
-      assert.equal(exhausted.outcome, 'exhausted_structural')
-      pass1.record({
-        operationKey: 'http://app.test POST /api/items',
-        oracle: 'tenancy_canary',
-        ...exhausted,
-      })
-      pass1.record({
-        operationKey: 'http://app.test POST /api/items',
-        oracle: 'tenancy_canary',
-        outcome: 'transient_retryable',
-      })
-      pass1.record({
-        operationKey: 'http://app.test GET /api/items/{id}',
-        oracle: 'auto',
-        outcome: 'transient_retryable',
-      })
-      pass1.close()
-      const pass2 = openScanContinuationLedger({ path, scope: 'target-a' })
-      const row = pass2.lookup('HTTP://app.test POST /api/items', 'TENANCY_CANARY')
-      assert.equal(row?.outcome, 'exhausted_structural')
-      assert.equal(row?.attempts, 2)
-      assert.equal(pass2.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), true)
-      assert.equal(pass2.shouldSkip('http://app.test GET /api/items/{id}', 'auto'), false)
-      assert.equal(pass2.stats().rows, 2)
-      assert.equal(
-        classifyContinuationOutcome(JSON.stringify({ verified: true }))?.outcome,
-        'confirmed',
-      )
-      pass2.record({
-        operationKey: 'http://app.test POST /api/items',
-        oracle: 'tenancy_canary',
-        outcome: 'confirmed',
-      })
-      assert.equal(pass2.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), false)
-      pass2.close()
-      const otherScope = openScanContinuationLedger({ path, scope: 'target-b' })
-      assert.equal(otherScope.stats().rows, 0)
-      otherScope.close()
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+    const runKey = {}
+    const ledger = scanContinuationLedgerFor(runKey)
+    assert.equal(scanContinuationLedgerFor(runKey), ledger, 'one ledger per run blackboard')
+    const capped = JSON.stringify({
+      ok: false,
+      verified: false,
+      error: 'verify_non_progress_budget_exhausted',
+    })
+    const exhausted = classifyContinuationOutcome(capped)!
+    assert.equal(exhausted.outcome, 'exhausted_structural')
+    ledger.record({
+      operationKey: 'http://app.test POST /api/items',
+      oracle: 'tenancy_canary',
+      ...exhausted,
+    })
+    const kept = ledger.record({
+      operationKey: 'HTTP://app.test POST /api/items',
+      oracle: 'TENANCY_CANARY',
+      outcome: 'transient_retryable',
+    })
+    assert.equal(kept.outcome, 'exhausted_structural')
+    ledger.record({
+      operationKey: 'http://app.test GET /api/items/{id}',
+      oracle: 'auto',
+      outcome: 'transient_retryable',
+    })
+    assert.equal(ledger.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), true)
+    assert.equal(ledger.shouldSkip('http://app.test GET /api/items/{id}', 'auto'), false)
+    assert.equal(ledger.stats().rows, 2)
+    assert.equal(
+      classifyContinuationOutcome(JSON.stringify({ verified: true }))?.outcome,
+      'confirmed',
+    )
+    ledger.record({
+      operationKey: 'http://app.test POST /api/items',
+      oracle: 'tenancy_canary',
+      outcome: 'confirmed',
+    })
+    assert.equal(ledger.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), false)
+    assert.equal(scanContinuationLedgerFor({}).stats().rows, 0, 'runs never share a ledger')
+  })
+})
+
+describe('PersonaSessionKeeper.disposeRun', () => {
+  it('releases only the disposed run entries', async () => {
+    const keeper = new PersonaSessionKeeper()
+    keeper.noteSuccess('run-a\0member', 'GET /x')
+    keeper.noteSuccess('run-b\0member', 'GET /x')
+    keeper.disposeRun('run-a')
+    const state = keeper as unknown as { knownGood: Map<string, true> }
+    assert.deepEqual([...state.knownGood.keys()], ['run-b\0member\0GET /x'])
   })
 })

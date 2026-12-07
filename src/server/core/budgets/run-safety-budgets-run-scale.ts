@@ -74,88 +74,7 @@ export interface RunSafetyBudgetOverrides {
   maxPublicnessReplaysPerRoute?: number
 }
 
-/** Run-duration / worker-concurrency inputs of `resolveDurationScaledRunBudgets` (15m x 8 workers = scale 1). */
-export interface DurationScaledRunBudgetInput {
-  /** Planned run wall-clock window in minutes. */
-  readonly durationMin?: number
-  /** Planned peak worker concurrency (hunters + auditor). */
-  readonly workerConcurrency?: number
-}
-
-/** Duration-scaled per-run limits (30m–60m runs at 24–32 workers scale monotonically up to finite OOM caps). */
-export interface DurationScaledRunBudgets {
-  readonly hardMaxTurns: number
-  readonly maxSealsPerRun: number
-  readonly maxCompositeVerifiesPerRun: number
-  readonly swarmMaxBlueprintUnits: number
-  readonly maxObservations: number
-}
-
-/** Structured truncation telemetry for one duration-scaled limit clamped at its OOM cap. */
-export interface DurationScaledTruncation {
-  readonly key: keyof DurationScaledRunBudgets
-  readonly requested: number
-  readonly applied: number
-}
-
-export interface ResolvedDurationScaledRunBudgets {
-  readonly scale: number
-  readonly budgets: DurationScaledRunBudgets
-  /** Every limit the OOM cap clamped (empty when the scaled request fit). */
-  readonly truncations: readonly DurationScaledTruncation[]
-}
-
-/** 15-minute x 8-worker baseline a duration scale of `1` maps to. */
-export const DURATION_SCALE_BASELINE = Object.freeze({ durationMin: 15, workerConcurrency: 8 })
-
-/** Baseline (scale 1) per-run limits; each scales linearly with `(durationMin / 15) * (workerConcurrency / 8)`. */
-export const DURATION_SCALED_RUN_BUDGET_BASES: DurationScaledRunBudgets = Object.freeze({
-  hardMaxTurns: 1_200,
-  maxSealsPerRun: 4_096,
-  maxCompositeVerifiesPerRun: 1_024,
-  swarmMaxBlueprintUnits: 1_000,
-  maxObservations: 4_000,
-})
-
-// kovo-cap: physical OOM caps for duration-scaled limits; clamps are reported as structured truncations
-export const DURATION_SCALED_RUN_BUDGET_CAPS: DurationScaledRunBudgets = Object.freeze({
-  hardMaxTurns: 18_000,
-  maxSealsPerRun: 12_288,
-  maxCompositeVerifiesPerRun: 4_096,
-  swarmMaxBlueprintUnits: 3_000,
-  maxObservations: 12_000,
-})
-
-const positiveOr = (v: number | undefined, fallback: number): number =>
-  v !== undefined && Number.isFinite(v) && v > 0 ? v : fallback
-
-/**
- * Scale turn / seal / verify / observation / blueprint limits with `(durationMin / 15) * (workerConcurrency / 8)` (never
- * below the 15m x 8 baseline) bounded by `DURATION_SCALED_RUN_BUDGET_CAPS`; every clamp is a structured truncation.
- */
-export function resolveDurationScaledRunBudgets(
-  input: DurationScaledRunBudgetInput = {},
-): ResolvedDurationScaledRunBudgets {
-  const minutes = positiveOr(input.durationMin, DURATION_SCALE_BASELINE.durationMin)
-  const workers = positiveOr(input.workerConcurrency, DURATION_SCALE_BASELINE.workerConcurrency)
-  const raw =
-    (minutes / DURATION_SCALE_BASELINE.durationMin) *
-    (workers / DURATION_SCALE_BASELINE.workerConcurrency)
-  const scale = Math.max(1, Number.isFinite(raw) ? raw : 1)
-  const truncations: DurationScaledTruncation[] = []
-  const out = {} as Record<keyof DurationScaledRunBudgets, number>
-  for (const key of Object.keys(DURATION_SCALED_RUN_BUDGET_BASES) as Array<
-    keyof DurationScaledRunBudgets
-  >) {
-    const requested = Math.ceil(DURATION_SCALED_RUN_BUDGET_BASES[key] * scale)
-    const applied = Math.min(requested, DURATION_SCALED_RUN_BUDGET_CAPS[key])
-    if (applied < requested) truncations.push({ key, requested, applied })
-    out[key] = applied
-  }
-  return { scale, budgets: out, truncations }
-}
-
-export interface RunSafetyBudgetOptions extends DurationScaledRunBudgetInput {
+export interface RunSafetyBudgetOptions {
   /** Planned/configured assignment count for the run; scales above defaults for large runs while bounded by hard OOM ceilings. */
   maxAssignments?: number
   /** Whether dual-replay verification is active (default true; accounts for 2x fresh replay attempts per assignment). */
@@ -287,24 +206,14 @@ export function resolveRunSafetyBudgetsWith(
       ? Math.max(1, Math.floor(options.maxAssignments))
       : undefined
 
-  // 30m–60m / 24–32 worker runs lift the per-run verify + seal floors (bounded by the duration OOM caps).
-  const durationScaled =
-    options.durationMin !== undefined || options.workerConcurrency !== undefined
-      ? resolveDurationScaledRunBudgets(options).budgets
-      : null
-  const compositeFloor = Math.max(
-    DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN,
-    durationScaled?.maxCompositeVerifiesPerRun ?? 0,
-  )
-  const sealsFloor = Math.max(DEFAULT_MAX_SEALS_PER_RUN, durationScaled?.maxSealsPerRun ?? 0)
   const baseComposite =
     scaledAssignments !== undefined
-      ? Math.max(compositeFloor, scaledAssignments * replayFactor * 4)
-      : compositeFloor
+      ? Math.max(DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN, scaledAssignments * replayFactor * 4)
+      : DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN
   const baseSealsPerRun =
     scaledAssignments !== undefined
-      ? Math.max(sealsFloor, scaledAssignments * replayFactor * 16)
-      : sealsFloor
+      ? Math.max(DEFAULT_MAX_SEALS_PER_RUN, scaledAssignments * replayFactor * 16)
+      : DEFAULT_MAX_SEALS_PER_RUN
   const baseSealsPerEndpoint =
     scaledAssignments !== undefined
       ? Math.max(DEFAULT_MAX_SEALS_PER_ENDPOINT, scaledAssignments * replayFactor * 2)
@@ -511,3 +420,15 @@ export function resolveAssignmentLeaseBudgetWith(
     ...(rawRequested !== undefined ? { requestedMs: rawRequested } : {}),
   }
 }
+
+// kovo-cap: physical:durability ceilings — overflow is counted and emitted (fold `evicted`, continuation `stored:false`)
+/** Lossless compactor anchors pinned across folds (LRU-evicted oldest first; `evicted` rides every fold event). */
+export const LOSSLESS_ANCHOR_CEILINGS = Object.freeze({
+  handles: 64,
+  victims: 32,
+  rejections: 12,
+  readFiles: 64,
+  rangesPerFile: 6,
+})
+/** Rows of one run's continuation ledger (a refused pair is counted in `stats().truncated` + its seam event). */
+export const CONTINUATION_LEDGER_MAX_ROWS = 4_000

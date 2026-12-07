@@ -28,10 +28,9 @@ export class ScanContinuationRepo {
   private readonly db: DatabaseSync
   private closed = false
 
-  /** `:memory:` keeps the rows for the process lifetime; a file path makes them durable (WAL). */
-  constructor(path = ':memory:') {
-    this.db = new DatabaseSync(path)
-    if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL')
+  /** In-memory rows for the owning run's lifetime (released by `close()`). */
+  constructor() {
+    this.db = new DatabaseSync(':memory:')
     this.db.exec(`CREATE TABLE IF NOT EXISTS scan_continuation_outcomes (
       scope TEXT NOT NULL, operation_key TEXT NOT NULL, oracle TEXT NOT NULL, outcome TEXT NOT NULL,
       fingerprint TEXT NOT NULL, attempts INTEGER NOT NULL, reason_code TEXT, updated_at INTEGER NOT NULL,

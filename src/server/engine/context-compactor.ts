@@ -29,6 +29,7 @@
  */
 import { safeJsonParse } from '../core/ports/store-primitives.ts'
 import { BRANCH_COMPACTION_BUDGET } from '../run-safety-budgets.ts'
+import { LOSSLESS_ANCHOR_CEILINGS } from '../core/budgets/run-safety-budgets-run-scale.ts'
 import {
   decodeAssistantTurn,
   encodeAssistantTurn,
@@ -75,14 +76,6 @@ const SUMMARY_TARGET_SHARE = 0.2
 const LEDGER_ROWS_RENDERED = 32
 const LEDGER_LABEL = 'Older exchanges summarized (not individually indexed; re-run to cite)'
 
-// kovo-cap: render:lossless anchors pinned across folds (LRU-evicted oldest first; evictions counted, never silent)
-export const LOSSLESS_ANCHOR_LIMITS = Object.freeze({
-  handles: 64,
-  victims: 32,
-  rejections: 12,
-  readFiles: 64,
-  rangesPerFile: 6,
-})
 /** Seam event emitted on every fold that pinned at least one lossless anchor. */
 export const LOSSLESS_ANCHOR_FOLD_EVENT = 'compactor.lossless_anchor_folds'
 const ANCHOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
@@ -128,8 +121,6 @@ export interface LosslessAnchors {
 
 export interface LosslessAnchorLedger {
   observe(entries: readonly Option7TurnEntry[]): void
-  /** The pinned handle for a cited id (continuation / rejection op-key resolution). */
-  resolveHandle(id: string): LosslessHandleAnchor | undefined
   /** `opKey` of a verify / prove call's cited trace (`*` when the trace names no host-known operation). */
   opKeyOf(
     args: Readonly<Record<string, unknown>>,
@@ -181,14 +172,20 @@ const lruSet = <K, V>(map: Map<K, V>, key: K, value: V, cap: number): number => 
   return evicted
 }
 
-function mergeRange(ranges: string[], range: string, cap: number): string[] {
+/** Append `range` (deduplicated); the oldest ranges past `cap` are dropped and COUNTED in `dropped`. */
+function mergeRange(
+  ranges: string[],
+  range: string,
+  cap: number,
+): { readonly ranges: string[]; readonly dropped: number } {
   const next = [...ranges.filter(r => r !== range), range]
-  return next.slice(Math.max(0, next.length - cap))
+  const dropped = Math.max(0, next.length - cap)
+  return { ranges: next.slice(dropped), dropped }
 }
 
 /** Bounded, non-evictable structured anchors maintained on EVERY pushed turn (rendered into every fold summary). */
 export function createLosslessAnchorLedger(): LosslessAnchorLedger {
-  const L = LOSSLESS_ANCHOR_LIMITS
+  const L = LOSSLESS_ANCHOR_CEILINGS
   const handles = new Map<string, LosslessHandleAnchor>()
   const victims = new Map<string, LosslessVictimAnchor>()
   const rejections = new Map<string, LosslessRejectionTuple>()
@@ -240,13 +237,9 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
             const start = typeof args.startLine === 'number' ? args.startLine : 1
             const end = typeof args.endLine === 'number' ? args.endLine : undefined
             const range = end !== undefined ? `${start}-${end}` : `${start}-`
-            const prev = readFiles.get(path) ?? []
-            evicted += lruSet(
-              readFiles,
-              path,
-              mergeRange(prev, range, L.rangesPerFile),
-              L.readFiles,
-            )
+            const merged = mergeRange(readFiles.get(path) ?? [], range, L.rangesPerFile)
+            evicted += merged.dropped
+            evicted += lruSet(readFiles, path, merged.ranges, L.readFiles)
           }
         }
         if (!result) continue
@@ -271,7 +264,6 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
         }
       }
     },
-    resolveHandle: id => handles.get(id),
     opKeyOf(args, result) {
       const np =
         result && isRecord(result.nonProgress) ? strOf(result.nonProgress.endpoint) : undefined

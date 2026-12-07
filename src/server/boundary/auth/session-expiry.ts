@@ -308,6 +308,13 @@ export class PersonaSessionKeeper {
     }
   }
 
+  /** Release every entry of one run (`runKey` prefix of the run-scoped persona keys); called from broker `disposeRun`. */
+  disposeRun(runKey: string): void {
+    const prefix = `${runKey}\0`
+    for (const map of [this.knownGood, this.failures, this.lastSoftRefresh, this.inflight])
+      for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key)
+  }
+
   stats(): PersonaSessionKeeperStats {
     return { ...this.counters }
   }

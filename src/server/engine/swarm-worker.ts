@@ -188,8 +188,6 @@ export interface SwarmWorkerHost {
   readonly environmentContext?: string
   /** Structured persona roles (run principals) for the verify-before-complete guard; handles are never parsed. */
   readonly personas?: readonly GuardPersona[]
-  /** Durable continuation ledger (file-backed across passes); default: the run's in-memory ledger per blackboard. */
-  readonly continuation?: ScanContinuationLedger
   /** Optional seam-event observer (e.g. C22 `swarm.compactor.turns_metered`). */
   readonly onSeamEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
   /** Per-tool-result size observer (run token telemetry `topToolResultDrivers`); tool name + serialized result. */
@@ -603,7 +601,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     nonProgress: createVerifyNonProgressTracker(seam),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
     anchors: compactor.anchors(),
-    continuation: host.continuation ?? scanContinuationLedgerFor(host.blackboard),
+    continuation: scanContinuationLedgerFor(host.blackboard),
     seam,
   }
   let turnsUsed = 0,
