@@ -291,6 +291,8 @@ const JS_DECL_PREFIXES = ['function ', 'async function ', 'export function ', 'e
 /** One JS/TS declaration whose value is (or builds) a function: true exported symbol, full body span, Zod input keys. */
 export interface JsDeclaration {
   readonly name: string; readonly line: number; readonly endLine: number; readonly inputKeys: readonly string[]
+  /** Line of the declared name: below `line` for a decorated method (`line` starts at its first decorator). */
+  readonly nameLine?: number
 }
 const jsDeclCache = new WeakMap<readonly string[], readonly JsDeclaration[]>()
 
@@ -325,7 +327,11 @@ export function jsDeclarations(lines: readonly string[]): readonly JsDeclaration
     else if ((ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer && unwrapHandler(n.initializer)) {
       name = n.name.getText(sf); init = n.initializer
     }
-    if (name) out.push({ name, line: lineOf(n.getStart(sf)), endLine: lineOf(n.getEnd()), inputKeys: init ? schemaKeys(init) : [] })
+    if (name) {
+      const nameNode = (n as ts.NamedDeclaration).name, nameLine = nameNode ? lineOf(nameNode.getStart(sf)) : undefined
+      out.push({ name, line: lineOf(n.getStart(sf)), endLine: lineOf(n.getEnd()), inputKeys: init ? schemaKeys(init) : [],
+        ...(nameLine !== undefined ? { nameLine } : {}) })
+    }
     ts.forEachChild(n, visit)
   }
   visit(sf)

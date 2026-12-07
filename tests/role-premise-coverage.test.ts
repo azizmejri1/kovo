@@ -112,6 +112,28 @@ test('policy operation index: role premises and weak permission guards are guard
     assert.match(c, VERIFY_REJECT_CODE_RE)
 })
 
+test('policy operation index: unguardedOperations (plain reads, generic-name REST writes) are unguarded; guarded still wins', () => {
+  const rest = (method: string, path: string) =>
+    decodeProtocolRequest({ origin: ORIGIN, method, path, headers: HDRS })
+  const index = buildPolicyOperationIndex({
+    ...MODEL,
+    unguardedOperations: ['GET /api/views/:id', 'POST /api/views', 'DELETE /api/projects/:id', ' '],
+  })
+  assert.ok(index.unguarded.includes('GET /api/views/:id'))
+  assert.ok(index.unguarded.includes('POST /api/views'))
+  assert.ok(!index.unguarded.includes(''))
+  assert.equal(classifyPremiseCoverage(rest('GET', '/api/views/4021'), index), 'op_unguarded')
+  assert.equal(classifyPremiseCoverage(rest('POST', '/api/views'), index), 'op_unguarded')
+  // Fail-closed: a role-premise operation stays guarded even when also listed as unguarded.
+  assert.ok(!index.unguarded.includes('DELETE /api/projects/:id'))
+  assert.equal(classifyPremiseCoverage(rest('DELETE', '/api/projects/4021'), index), 'op_guarded')
+  // Control: without the field the plain read is unbound (it is never a tier lead).
+  assert.equal(
+    classifyPremiseCoverage(rest('GET', '/api/views/4021'), buildPolicyOperationIndex(MODEL)),
+    'op_unbound',
+  )
+})
+
 test('lattice: only an op_unguarded missing premise settles final premise_not_applicable', () => {
   assert.equal(
     finalRbacPremiseRejectCode('missing_role_restriction_premise', 'op_unguarded'),

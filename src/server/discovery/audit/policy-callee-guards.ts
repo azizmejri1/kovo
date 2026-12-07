@@ -275,11 +275,14 @@ function scopesDataOnMiss(lineBefore: string, matchedAndAfter: string, post: str
 /** Sentinel class prefix for `@Controller(SOME_CONST)` / multi-line / template prefixes the extractor cannot resolve. */
 export const UNRESOLVED_ROUTE_PREFIX = '\u0000unresolved'
 const CLASS_ROUTE_DECO_RE = /@(?:Controller|RequestMapping|RestController)\(([^)]*)(\)?)/
-/** Literal class route prefix (`@Controller('x')`, `@Controller({ path: 'x' })`, `@RequestMapping(value = "x")`), else sentinel. */
+/**
+ * Literal class route prefix (`@Controller('x')`, `@Controller({ path: 'x' })`, `@Controller(['x'])`, `@RequestMapping(value = "x")`),
+ * else sentinel. Only a single-element array literal resolves; a multi-element array mounts several prefixes (fail closed).
+ */
 export function classRoutePrefix(line: string): string | undefined {
   const m = CLASS_ROUTE_DECO_RE.exec(line)
   if (!m) return undefined
-  const arg = m[1]!.trim()
+  const raw = m[1]!.trim(), arg = /^\[\s*((['"])[^'"`$]*\2)\s*,?\s*\]/.exec(raw)?.[1] ?? raw
   if (!arg && m[2]) return undefined
   const lit = /^(?:\{\s*)?(?:(?:value|path)\s*[=:]\s*)?(['"])([^'"`$]*)\1/.exec(arg)
   return lit ? lit[2] : UNRESOLVED_ROUTE_PREFIX
@@ -302,6 +305,10 @@ export function unanchoredRouteHint(hint: string | undefined): boolean {
 /** Guard-class identifiers whose NAME alone made a NestJS guard list restrictive (`*AdminGuard`, `*RoleGuard`, `*PermissionGuard`). */
 const nameTrustedGuardIds = (label: string): string[] =>
   [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0]).filter(id => (ROLE_NAMED_GUARD_RE.test(id) || isPermissionNamedGuard(id)) && !isOptOutGuard(id))
+
+/** Does `text` name a restricting guard class / factory (`*AdminGuard`, `*PermissionGuard(..)`) whose body is not proven vacuous? */
+export const namesNonVacuousGuard = (text: string, index: GuardVerdictIndex): boolean =>
+  nameTrustedGuardIds(text).some(id => !index.has(id))
 
 /**
  * Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted).
