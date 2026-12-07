@@ -466,13 +466,22 @@ function twinSend({ address, port }, host, method, path, headers = {}) {
   })
 }
 
+// A fresh documentation-range (2001:db8::/32) address with 64 random bits: repeated probes against one listener must
+// never reuse a spoofed X-Forwarded-For the vulnerable limiter already counted (254 TEST-NET-2 hosts collided ~1%/run).
+const freshProbeXff = () => {
+  const hex = randomBytes(8).toString('hex')
+  return `2001:db8::${[0, 4, 8, 12].map(i => hex.slice(i, i + 4)).join(':')}`
+}
+
 /**
  * Probe every twin against a running org listener and return `{ ok, checks: [{ twin, side, pass, detail }] }`
  * (8 checks: one `tp` + one `control` per twin). Assertions are relative (decrement / reset deltas), so the probe is
  * valid even after scan traffic. `xff` must be a value the vulnerable limiter has not seen yet.
  * `invalidBearer` is a syntactically valid but unsigned bearer (an obvious probe value, never a real credential).
  */
-export async function probeModernSaasTwins({ port = ORG_PORT, address = '127.0.0.1', xff = `198.51.100.${1 + randomBytes(1)[0] % 254}`, invalidBearer = 'kovo-invalid-probe' } = {}) {
+export async function probeModernSaasTwins({
+  port = ORG_PORT, address = '127.0.0.1', xff = freshProbeXff(), invalidBearer = 'kovo-invalid-probe',
+} = {}) {
   const at = { address, port }
   const T = MODERN_SAAS_TWINS
   const hostOf = twin => `${twin.host}.${ORG_DOMAIN}`
