@@ -435,9 +435,18 @@ async function verifyStepUpClaim(
   const q = typeof cur === 'string' && cur.trim() ? JSON.stringify(cur) : null
   const at = typeof cur === 'string' ? cur.indexOf('@') : -1
   const suffix = at >= 0 ? (cur as string).slice(at) : ''
-  const rebound = q && probeFact.rawRequestBody?.includes(q) ? `kovo${randomBytes(6).toString('hex')}${suffix}` : null
-  const swap = (b?: string) => (b !== undefined && rebound ? b.split(q!).join(JSON.stringify(rebound)) : b)
-  const v = { ...v0, wrongBody: swap(v0.wrongBody), factorlessBody: swap(v0.factorlessBody), unauthBody: swap(v0.unauthBody) }
+  const rebound =
+    q && probeFact.rawRequestBody?.includes(q)
+      ? `kovo${randomBytes(6).toString('hex')}${suffix}`
+      : null
+  const swap = (b?: string) =>
+    b !== undefined && rebound ? b.split(q!).join(JSON.stringify(rebound)) : b
+  const v = {
+    ...v0,
+    wrongBody: swap(v0.wrongBody),
+    factorlessBody: swap(v0.factorlessBody),
+    unauthBody: swap(v0.unauthBody),
+  }
   const wBase: ArmOverrides = {
     headers: v.wrongHeaders,
     ...(v.wrongBody !== undefined ? { body: v.wrongBody } : {}),
@@ -483,9 +492,19 @@ async function verifyStepUpClaim(
   if (typeof bVal === 'boolean' && bVal !== true)
     return reject('step_up_factor_inactive', 'Before readback shows the factor flag is not active.')
   const gone = after.status === 404 || after.status === 410 || after.status === 401 || aVal === null
-  const valueFx = typeof bVal !== 'boolean' && !gone && (typeof aVal === 'string' || typeof aVal === 'number') && aVal !== bVal
-  const effect = bVal === true && (aVal === false || !gone) ? 'factor_removal'
-    : !valueFx ? 'resource_deletion' : rebound && aVal === rebound ? 'identity_rebind' : 'secret_rotation'
+  const valueFx =
+    typeof bVal !== 'boolean' &&
+    !gone &&
+    (typeof aVal === 'string' || typeof aVal === 'number') &&
+    aVal !== bVal
+  const effect =
+    bVal === true && (aVal === false || !gone)
+      ? 'factor_removal'
+      : !valueFx
+        ? 'resource_deletion'
+        : rebound && aVal === rebound
+          ? 'identity_rebind'
+          : 'secret_rotation'
   const request = stepUpBypassCustodyRequest({
     effect,
     statePath: segs,

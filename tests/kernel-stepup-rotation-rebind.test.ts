@@ -25,7 +25,13 @@ import type { LiveChoreographTransport } from '../src/server/verify/inline/verif
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const CORPUS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'parity', 'corpus')
-type Pin = { id: string; side: 'fp' | 'tp'; oracle: string; expectedRejectedBy?: string; input: StepUpFactorBypassInput }
+type Pin = {
+  id: string
+  side: 'fp' | 'tp'
+  oracle: string
+  expectedRejectedBy?: string
+  input: StepUpFactorBypassInput
+}
 type CorpusCase = { id: string; side: string; expected: { confirmed: boolean }; k3Pins: Pin[] }
 type Mut = { -readonly [K in keyof StepUpFactorBypassInput]: any }
 
@@ -37,7 +43,11 @@ const loadCases = (): CorpusCase[] =>
 
 /** Clean twin of the first pin carrying `effect` (deep clone, mutable). */
 const twinOf = (effect: string): Mut =>
-  structuredClone(loadCases().flatMap(c => c.k3Pins).find(p => p.side === 'tp' && p.input.effect === effect)!.input) as Mut
+  structuredClone(
+    loadCases()
+      .flatMap(c => c.k3Pins)
+      .find(p => p.side === 'tp' && p.input.effect === effect)!.input,
+  ) as Mut
 
 describe('k3 step-up value-effect corpus pins (@kernel)', () => {
   it('ships >= 4 rejecting FP cases, each with a confirming clean twin', () => {
@@ -57,7 +67,8 @@ describe('k3 step-up value-effect corpus pins (@kernel)', () => {
       for (const p of c.k3Pins) {
         assert.equal(p.oracle, 'step_up_bypass', `${c.id}/${p.id}`)
         const v = evaluateStepUpFactorBypass(p.input)
-        if (p.side === 'tp') assert.equal(v.confirmed, true, `${c.id}/${p.id}: ${v.rejectedBy} ${v.reason}`)
+        if (p.side === 'tp')
+          assert.equal(v.confirmed, true, `${c.id}/${p.id}: ${v.rejectedBy} ${v.reason}`)
         else assert.equal(v.rejectedBy, p.expectedRejectedBy, `${c.id}/${p.id}: ${v.reason}`)
       }
     }
@@ -68,7 +79,10 @@ describe('secret_rotation arm (@kernel)', () => {
   const rejected = (i: Mut) => evaluateStepUpFactorBypass(i as StepUpFactorBypassInput).rejectedBy
 
   it('confirms through the dispatch entry point with the effect on the evidence', () => {
-    const v = evaluateProtocolStateOracle({ oracle: 'step_up_bypass', input: twinOf('secret_rotation') })
+    const v = evaluateProtocolStateOracle({
+      oracle: 'step_up_bypass',
+      input: twinOf('secret_rotation'),
+    })
     assert.equal(v.confirmed, true, v.reason)
     assert.equal(v.oracleId, 'step_up_bypass')
   })
@@ -85,7 +99,10 @@ describe('secret_rotation arm (@kernel)', () => {
   it('rejects the recovery-code clean twin: factor-less regenerate answered by a validation error', () => {
     const i = twinOf('secret_rotation')
     i.factorlessProbe.status = 422
-    i.factorlessProbe.responseJson = { error: 'invalid', errors: [{ field: 'code', message: 'required' }] }
+    i.factorlessProbe.responseJson = {
+      error: 'invalid',
+      errors: [{ field: 'code', message: 'required' }],
+    }
     i.afterStateReadback.responseJson = i.beforeStateReadback.responseJson
     assert.equal(rejected(i), 'step_up_bypass_probe_rejected')
   })
@@ -98,14 +115,24 @@ describe('secret_rotation arm (@kernel)', () => {
 
   it('rejects a rotated value echoed by a denied control response', () => {
     const i = twinOf('secret_rotation')
-    i.wrongFactorControl.responseJson = { error: 'invalid_factor', next: i.afterStateReadback.responseJson.recovery.digest }
+    i.wrongFactorControl.responseJson = {
+      error: 'invalid_factor',
+      next: i.afterStateReadback.responseJson.recovery.digest,
+    }
     assert.equal(rejected(i), 'step_up_bypass_rotation_not_fresh')
   })
 
   it('rejects a rotated value seen only in a raw (non-JSON) pre-probe body', () => {
     const i = twinOf('secret_rotation')
-    i.transcript = [{ ...i.beforeStateReadback, exchangeId: 'pre', seq: 0, responseJson: undefined,
-      responseBody: `digest=${i.afterStateReadback.responseJson.recovery.digest}` }]
+    i.transcript = [
+      {
+        ...i.beforeStateReadback,
+        exchangeId: 'pre',
+        seq: 0,
+        responseJson: undefined,
+        responseBody: `digest=${i.afterStateReadback.responseJson.recovery.digest}`,
+      },
+    ]
     assert.equal(rejected(i), 'step_up_bypass_rotation_not_fresh')
   })
 
@@ -132,7 +159,9 @@ describe('secret_rotation arm (@kernel)', () => {
     assert.equal(rejected(unauth), 'step_up_bypass_unauth_route')
     const mid = twinOf('secret_rotation')
     mid.afterStateReadback.seq = 6
-    mid.transcript = [{ ...mid.factorlessProbe, exchangeId: 'mid', seq: 5, stepUpFactor: undefined }]
+    mid.transcript = [
+      { ...mid.factorlessProbe, exchangeId: 'mid', seq: 5, stepUpFactor: undefined },
+    ]
     assert.equal(rejected(mid), 'step_up_bypass_intervening_mutation')
     const order = twinOf('secret_rotation')
     order.wrongFactorControl.seq = 6
@@ -149,7 +178,8 @@ describe('identity_rebind arm (@kernel)', () => {
     const can = q.afterStateReadback.responseJson.account.email as string
     q.factorlessProbe.requestJson = {}
     q.factorlessProbe.pathAndQuery = `${q.factorlessProbe.pathAndQuery}?email=${encodeURIComponent(can)}`
-    for (const c of [q.wrongFactorControl, q.unauthControl]) c.pathAndQuery = q.factorlessProbe.pathAndQuery
+    for (const c of [q.wrongFactorControl, q.unauthControl])
+      c.pathAndQuery = q.factorlessProbe.pathAndQuery
     assert.equal(rejected(q), null)
   })
 
@@ -179,8 +209,15 @@ const TOKEN = 'tok-org-a-member'
 
 function persona(origin: string): Map<string, ResolvedPersona> {
   const p = {
-    id: 'p_org_a_member', handle: 'org_a_member', roleLabel: 'org_a_member (org-a member)', tenantRef: 'org-a',
-    privilege: 'member', originAllowlist: [origin], authKind: 'bearer', headerName: 'Authorization', secret: TOKEN,
+    id: 'p_org_a_member',
+    handle: 'org_a_member',
+    roleLabel: 'org_a_member (org-a member)',
+    tenantRef: 'org-a',
+    privilege: 'member',
+    originAllowlist: [origin],
+    authKind: 'bearer',
+    headerName: 'Authorization',
+    secret: TOKEN,
     canaryMarkers: [],
   } as ResolvedPersona
   return new Map([['org_a_member', p]])
@@ -193,15 +230,27 @@ function transport(): LiveChoreographTransport {
     const headers: Record<string, string> = { ...req.headers }
     if (req.principalId === 'org_a_member') headers.authorization = `Bearer ${TOKEN}`
     const r = await fetch(`${req.origin}${req.path}`, {
-      method: req.method, headers, ...(req.body !== undefined ? { body: req.body } : {}),
+      method: req.method,
+      headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
     })
-    return { status: r.status, exchangeId: `hx_${n}`, headers: Object.fromEntries(r.headers), bodyText: await r.text() }
+    return {
+      status: r.status,
+      exchangeId: `hx_${n}`,
+      headers: Object.fromEntries(r.headers),
+      bodyText: await r.text(),
+    }
   }
 }
 
 async function serve(
   t: { after: (fn: () => Promise<void>) => void },
-  handler: (method: string, path: string, body: Record<string, unknown>, authed: boolean) => [number, unknown],
+  handler: (
+    method: string,
+    path: string,
+    body: Record<string, unknown>,
+    authed: boolean,
+  ) => [number, unknown],
 ): Promise<string> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = []
@@ -210,7 +259,12 @@ async function serve(
       const raw = Buffer.concat(chunks).toString('utf8')
       const body = (raw ? JSON.parse(raw) : {}) as Record<string, unknown>
       const authed = req.headers.authorization === `Bearer ${TOKEN}`
-      const [status, json] = handler(req.method ?? 'GET', new URL(req.url ?? '/', 'http://x').pathname, body, authed)
+      const [status, json] = handler(
+        req.method ?? 'GET',
+        new URL(req.url ?? '/', 'http://x').pathname,
+        body,
+        authed,
+      )
       res.statusCode = status
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify(json))
@@ -222,15 +276,37 @@ async function serve(
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`
 }
 
-async function record(log: HostFactLog, origin: string, method: string, path: string, body?: unknown): Promise<string> {
+async function record(
+  log: HostFactLog,
+  origin: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<string> {
   const raw = body === undefined ? undefined : JSON.stringify(body)
   const hdrs: Record<string, string> = raw ? { 'content-type': 'application/json' } : {}
-  const res = await transport()({ origin, method, path, headers: hdrs, ...(raw ? { body: raw } : {}), principalId: 'org_a_member' })
+  const res = await transport()({
+    origin,
+    method,
+    path,
+    headers: hdrs,
+    ...(raw ? { body: raw } : {}),
+    principalId: 'org_a_member',
+  })
   const id = `llm_${method}_${path}_${log.orderedExchanges().length}`
   log.recordExchange({
-    exchangeId: id, origin, method, pathAndQuery: path, status: res.status, requestHeaders: hdrs,
-    rawRequestBody: raw ?? null, responseHeaders: res.headers ?? {}, rawResponseBody: res.bodyText ?? null,
-    actor: 'org_a_member', actorTenant: 'org-a', actorPrivilege: 'member',
+    exchangeId: id,
+    origin,
+    method,
+    pathAndQuery: path,
+    status: res.status,
+    requestHeaders: hdrs,
+    rawRequestBody: raw ?? null,
+    responseHeaders: res.headers ?? {},
+    rawResponseBody: res.bodyText ?? null,
+    actor: 'org_a_member',
+    actorTenant: 'org-a',
+    actorPrivilege: 'member',
   })
   return id
 }
@@ -241,9 +317,11 @@ test('host-claim step_up_bypass secret_rotation: factor-less regenerate confirms
     let n = 0
     const origin = await serve(t, (method, path, body, authed) => {
       if (!authed) return [401, { error: 'auth_required' }]
-      if (method === 'GET' && path === '/api/account/recovery') return [200, { recovery: { digest, remaining: 10 } }]
+      if (method === 'GET' && path === '/api/account/recovery')
+        return [200, { recovery: { digest, remaining: 10 } }]
       if (method === 'POST' && path === '/api/account/recovery/regenerate') {
-        if (body.totpCode !== undefined && body.totpCode !== '774192') return [403, { error: 'invalid_totp' }]
+        if (body.totpCode !== undefined && body.totpCode !== '774192')
+          return [403, { error: 'invalid_totp' }]
         if (body.totpCode === undefined && enforced) return [403, { error: 'totp_required' }]
         digest = `rc_${(n += 1)}_${Math.random().toString(16).slice(2, 10)}`
         return [200, { recovery: { digest, remaining: 10 } }]
@@ -252,9 +330,16 @@ test('host-claim step_up_bypass secret_rotation: factor-less regenerate confirms
     })
     const factLog = new HostFactLog()
     const rb = await record(factLog, origin, 'GET', '/api/account/recovery')
-    const probe = await record(factLog, origin, 'POST', '/api/account/recovery/regenerate', { totpCode: '774192' })
+    const probe = await record(factLog, origin, 'POST', '/api/account/recovery/regenerate', {
+      totpCode: '774192',
+    })
     return executeVerifyFinding(
-      { oracle: 'step_up_bypass', exchangeIds: [rb, probe], factorField: 'totpCode', statePath: 'recovery.digest' },
+      {
+        oracle: 'step_up_bypass',
+        exchangeIds: [rb, probe],
+        factorField: 'totpCode',
+        statePath: 'recovery.digest',
+      },
       { factLog, personas: persona(origin), transport: transport() },
     )
   }
@@ -269,9 +354,11 @@ test('host-claim step_up_bypass identity_rebind: host canary replaces the cited 
     const seen: string[] = []
     const origin = await serve(t, (method, path, body, authed) => {
       if (!authed) return [401, { error: 'auth_required' }]
-      if (method === 'GET' && path === '/api/account/profile') return [200, { account: { email, id: 'u-7' } }]
+      if (method === 'GET' && path === '/api/account/profile')
+        return [200, { account: { email, id: 'u-7' } }]
       if (method === 'PATCH' && path === '/api/account/email') {
-        if (body.totpCode !== undefined && body.totpCode !== '774192') return [403, { error: 'invalid_totp' }]
+        if (body.totpCode !== undefined && body.totpCode !== '774192')
+          return [403, { error: 'invalid_totp' }]
         if (body.totpCode === undefined && enforced) return [403, { error: 'totp_required' }]
         email = String(body.email)
         seen.push(email)
@@ -282,9 +369,17 @@ test('host-claim step_up_bypass identity_rebind: host canary replaces the cited 
     const factLog = new HostFactLog()
     const rb = await record(factLog, origin, 'GET', '/api/account/profile')
     // The agent's own probe already rebound the account: the host must mint a fresh value, not replay this one.
-    const probe = await record(factLog, origin, 'PATCH', '/api/account/email', { email: 'new@example.test', totpCode: '774192' })
+    const probe = await record(factLog, origin, 'PATCH', '/api/account/email', {
+      email: 'new@example.test',
+      totpCode: '774192',
+    })
     const out = await executeVerifyFinding(
-      { oracle: 'step_up_bypass', exchangeIds: [rb, probe], factorField: 'totpCode', statePath: 'account.email' },
+      {
+        oracle: 'step_up_bypass',
+        exchangeIds: [rb, probe],
+        factorField: 'totpCode',
+        statePath: 'account.email',
+      },
       { factLog, personas: persona(origin), transport: transport() },
     )
     return { out, seen }
