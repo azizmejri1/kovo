@@ -20,7 +20,6 @@ import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
-import { ANON_PRINCIPAL } from './trace-witness-plan.ts'
 import {
   browserSimpleContentType,
   buildCrossOriginProbeHeaders,
@@ -46,7 +45,6 @@ import {
   protocolReadPayload,
   readbackValues,
   readJsonPath,
-  resolveReadbackSpec,
   resolveVictimCookieSameSite,
   rotateUniqueEmails,
   samePath,
@@ -74,6 +72,14 @@ import {
   protocolArmOf,
   unframePath,
 } from './protocol-input-scope.ts'
+import {
+  decodedReadbackPayload,
+  isAuthenticatedActor,
+  isSubstantiveObjectPayload,
+  resolveLiveObjectReadback,
+  resolveReadbackSpec,
+  TRANSPORT_HINT,
+} from './non-authz-readback-select.ts'
 
 export interface NonAuthzChoreoResult {
   readonly request: NonAuthzCustodyRequest
@@ -85,7 +91,6 @@ export type ChoreoOutcome =
   | ({ readonly ok: true } & NonAuthzChoreoResult)
   | { readonly ok: false; readonly reason: string; readonly hint: string }
 const unavailable = (reason: string, hint: string): ChoreoOutcome => ({ ok: false, reason, hint })
-const TRANSPORT_HINT = 'A choreography arm got no response: retry once the target origin responds.'
 
 const CROSS_ORIGIN_VALUE = 'https://cross-origin.example.invalid'
 const CSRF_CANARY_MIN_CHARS = 12
@@ -98,10 +103,6 @@ export interface WriterPersona {
   readonly id: string
   readonly originAllowlist: readonly string[]
 }
-
-/** Authenticated session actor (never the canonical anonymous principal). */
-export const isAuthenticatedActor = (actor: string | null | undefined): actor is string =>
-  typeof actor === 'string' && actor.trim() !== '' && actor.trim() !== ANON_PRINCIPAL
 
 const sameWriteOp = (a: Readonly<HostExchangeFact>, b: Readonly<HostExchangeFact>): boolean =>
   a.origin === b.origin &&
@@ -156,12 +157,15 @@ const inScope =
   ([p]: ScalarLeaf): boolean =>
     !scope || (p.length > scope.length && scope.every((seg, i) => p[i] === seg))
 
-/** True when cited facts lack a complete 5-arm differential mass-assignment trace (1 write or identical writes). */
+/** True when cited facts lack a complete 5-arm differential trace (1 write, identical writes, or a non-object readback arm). */
 export function needsMassAssignChoreography(facts: readonly Readonly<HostExchangeFact>[]): boolean {
   if (facts.length < 5) return true
   const [before, benign, clean, variant, after] = facts
   if (!before || !benign || !clean || !variant || !after) return true
   if ([before, clean, after].some(f => !isDecodedRead(f))) return true
+  const rpc = extractProtocolInputScope(variant.rawRequestBody)?.kind === 'trpc'
+  if ([before, clean, after].some(f => !isSubstantiveObjectPayload(decodedReadbackPayload(f, rpc))))
+    return true
   if ([benign, variant].some(f => !isDecodedWrite(f))) return true
   // Both writes must share one authenticated session; otherwise re-choreograph under one writer.
   if (!isAuthenticatedActor(variant.actor) || benign.actor !== variant.actor) return true
@@ -316,24 +320,23 @@ export async function choreographMassAssignment(
     sourceLog,
     scope,
   )
-  const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog, {
-    preferKeys: variantLeaves.map(([p]) => p.at(-1)!),
-  })
-  const reader = isAuthenticatedActor(readback.actor) ? readback.actor : writer
-  const rbHeaders = buildReplayHeaders(
-    readback.requestHeaders,
-    readback.body !== undefined ? { bodyCodec: 'json' } : {},
-  )
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
   const transportFailed = unavailable(`mass_assignment: ${TRANSPORT_HINT}`, TRANSPORT_HINT)
-
   let send = makeSender(transport, new HostFactLog(), variantFact.origin)
+  const live = await resolveLiveObjectReadback(variantFact, citedFacts, sourceLog, {
+    label: 'mass_assignment',
+    writer,
+    send,
+    unwrapRpc: input.kind === 'trpc',
+    preferKeys: variantLeaves.map(([p]) => p.at(-1)!),
+  })
+  if (!live.ok) return live
+  const { readback, reader, rbHeaders } = live
   const runGet = (p: string) => send(readback.method, p, rbHeaders, reader, readback.body)
   const runWrite = (body: Record<string, unknown>) =>
     send(variantFact.method, variantFact.pathAndQuery, writeHeaders, writer, JSON.stringify(body))
 
-  let beforeFact = await runGet(readback.pathAndQuery)
-  if (!beforeFact) return transportFailed
+  let beforeFact: Readonly<HostExchangeFact> | null = live.beforeFact
   const beforeJson = readJson(beforeFact)
   const restrictedLeaves = pickRestrictedLeaves(variantLeaves, explicitDiff, beforeJson, key =>
     sessionValuesOf(sourceLog, key),
@@ -718,14 +721,15 @@ export async function choreographPrototypePollution(
   for (const [p] of scalarLeaves(benignBody).filter(([lp]) => lp.some(isProtoSeg)))
     deleteJsonPath(benignBody, p.slice(0, p.findIndex(isProtoSeg) + 1))
 
-  const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog)
   const send = makeSender(transport, new HostFactLog(), variantFact.origin)
-  const rbHeaders = buildReplayHeaders(
-    readback.requestHeaders,
-    readback.body !== undefined ? { bodyCodec: 'json' } : {},
-  )
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
-  const reader = isAuthenticatedActor(readback.actor) ? readback.actor : writer
+  const live = await resolveLiveObjectReadback(variantFact, citedFacts, sourceLog, {
+    label: 'prototype_pollution',
+    writer,
+    send,
+  })
+  if (!live.ok) return live
+  const { readback, reader, rbHeaders } = live
   const runGet = () =>
     send(readback.method, readback.pathAndQuery, rbHeaders, reader, readback.body)
   const readPayload = (f: Readonly<HostExchangeFact>): unknown =>
@@ -735,8 +739,7 @@ export async function choreographPrototypePollution(
   const runWrite = (body: Record<string, unknown>) =>
     send(variantFact.method, variantFact.pathAndQuery, writeHeaders, writer, JSON.stringify(body))
 
-  const beforeFact = await runGet()
-  if (!beforeFact) return unavailable('prototype_pollution: ' + TRANSPORT_HINT, TRANSPORT_HINT)
+  const beforeFact = live.beforeFact
   const benignLeaf = pickFreeTextLeaf(
     scalarLeaves(benignBody).filter(([p]) => !samePath(p, ownReadPath)),
     readPayload(beforeFact),
