@@ -9,11 +9,17 @@
  * Exit: 0 ok (any action) | 1 bad input | 2 corrupt ledger / git failure.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { CLOSED_STATUSES, OPEN_STATUSES, fail, isObj } from './lib/fingerprint-ledger.mjs'
+import {
+  loadLedger as loadSharedLedger,
+  recordFinding,
+  saveLedger,
+} from './lib/fingerprint-ledger.mjs'
 
 export const LENSES = Object.freeze([
   ...['storage-ui-mcp', 'kernel-replay-narrative', 'c16-protocol-floor'],
@@ -25,8 +31,6 @@ export const PRODUCTION_PATHSPEC = Object.freeze([
   ...['src', 'scripts', 'packages', 'worker', ':(exclude)tests'],
   ...[':(exclude,glob)**/tests/**', ':(exclude,glob)**/*.test.*'],
 ])
-export const OPEN_STATUSES = Object.freeze(['open', 'in_flight'])
-export const CLOSED_STATUSES = Object.freeze(['fixed', 'wont_fix'])
 const MAX_RUNS = 50
 const MAX_LEASE_FILES = 400
 const MAX_FINGERPRINTS = 500
@@ -34,9 +38,6 @@ const CONFIG_DIR = join(homedir(), '.config', 'kovo')
 // Same state dirs as merge-stream.sh / sync-priorities.mjs, so the gate sees the real red lock.
 const STATE_DIR = process.env.KOVO_STATE_DIR || CONFIG_DIR
 const GATE_DIR = process.env.KOVO_GATE_STATE_DIR || CONFIG_DIR
-
-/** Expected failures carry an exit code (1 bad input, 2 corrupt state / git failure). */
-const fail = (message, exitCode = 1) => Object.assign(new Error(message), { exitCode })
 
 /** Runs git; returns stdout, or `null` on failure when `soft` (else throws exit-2 error). */
 function git(repo, args, soft = false) {
@@ -52,41 +53,8 @@ function git(repo, args, soft = false) {
   }
 }
 
-const EMPTY_LEDGER = '{"lastAuditedSha":null,"rotationCursor":0,"runs":[],"findings":{}}'
-export const emptyLedger = () => JSON.parse(EMPTY_LEDGER)
-const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v)
-
-/** Missing ledger -> empty; unparseable ledger fails fast (never silently overwritten). */
-export function loadLedger(path) {
-  if (!existsSync(path)) return emptyLedger()
-  let raw
-  try {
-    raw = JSON.parse(readFileSync(path, 'utf8'))
-  } catch (err) {
-    throw fail(`corrupt ledger ${path}: ${err.message} (fix or delete it)`, 2)
-  }
-  if (!isObj(raw)) throw fail(`corrupt ledger ${path}: top level must be an object`, 2)
-  const cursor = raw.rotationCursor
-  return {
-    lastAuditedSha: typeof raw.lastAuditedSha === 'string' ? raw.lastAuditedSha : null,
-    rotationCursor: Number.isInteger(cursor) && cursor >= 0 ? cursor % LENSES.length : 0,
-    runs: Array.isArray(raw.runs) ? raw.runs : [],
-    findings: isObj(raw.findings) ? raw.findings : {},
-  }
-}
-
-/** Atomic write: temp file in the same dir + `renameSync`. */
-export function saveLedger(path, ledger) {
-  mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`
-  try {
-    writeFileSync(tmp, `${JSON.stringify(ledger, null, 2)}\n`, { mode: 0o600 })
-    renameSync(tmp, path)
-  } catch (err) {
-    rmSync(tmp, { force: true })
-    throw err
-  }
-}
+/** Bug-hunt ledger view: the shared loader with the rotation cursor wrapped to `LENSES.length`. */
+export const loadLedger = path => loadSharedLedger(path, { rotationModulo: LENSES.length })
 
 export function selectLenses(cursor) {
   return LENS_MODELS.map((model, i) => ({ lens: LENSES[(cursor + i) % LENSES.length], model }))
@@ -187,31 +155,6 @@ export function markAudited({ repo, ledgerPath, sha, advance = 2, summary = null
   saveLedger(ledgerPath, ledger)
   const nextLenses = selectLenses(rotationCursor)
   return { action: 'MARKED_AUDITED', lastAuditedSha: resolved, rotationCursor, nextLenses }
-}
-
-/** Deterministic key: explicit `id`, else `file:symbol:class`. */
-export function fingerprintOf(f) {
-  if (typeof f.id === 'string' && f.id.trim()) return f.id.trim()
-  const parts = [f.file, f.symbol, f.class]
-  if (parts.every(v => typeof v === 'string' && v.trim())) return parts.join(':')
-  throw fail('--record-finding: needs a non-empty `id` or `file` + `symbol` + `class`')
-}
-
-export function recordFinding({ ledgerPath, finding }) {
-  const id = fingerprintOf(finding)
-  const status = finding.status ?? 'open'
-  const statuses = [...OPEN_STATUSES, ...CLOSED_STATUSES]
-  if (!statuses.includes(status)) throw fail(`status must be ${statuses.join('|')}`)
-  const ledger = loadLedger(ledgerPath)
-  const prev = ledger.findings[id] ?? {}
-  const pick = k => finding[k] ?? prev[k] ?? null
-  const entry = { id, severity: pick('severity'), status, file: pick('file'), line: pick('line') }
-  entry.summary = pick('summary')
-  if (pick('fixBranch')) entry.fixBranch = pick('fixBranch')
-  entry.updatedAt = new Date().toISOString()
-  ledger.findings[id] = entry
-  saveLedger(ledgerPath, ledger)
-  return { action: 'RECORDED_FINDING', fingerprint: id, created: !prev.id, finding: entry }
 }
 
 function jsonObject(raw, flag) {
