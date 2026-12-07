@@ -55,7 +55,12 @@ function approvedRun(store: Store, projectId: string) {
 
 function newProj(store: Store, tenantId?: string) {
   const proj = store.createProject(
-    newProject.parse({ requestId: randomUUID(), name: 'Blob GC App', environment: 'public', seeds: [ORIGIN] }),
+    newProject.parse({
+      requestId: randomUUID(),
+      name: 'Blob GC App',
+      environment: 'public',
+      seeds: [ORIGIN],
+    }),
   )
   if (tenantId) store.setProjectTenant(proj.id, tenantId)
   return proj
@@ -85,7 +90,11 @@ function exchange(
     durationMs: 3,
   })
   const req = reqBody ? store.recordExchangeRequestBody(ctx.run.id, ex.id, reqBody) : null
-  return { id: ex.id, bodyArtifactId: ex.bodyArtifactId!, reqBodyArtifactId: req?.artifactId ?? null }
+  return {
+    id: ex.id,
+    bodyArtifactId: ex.bodyArtifactId!,
+    reqBodyArtifactId: req?.artifactId ?? null,
+  }
 }
 
 test('retention prune keeps a blob still referenced as a retained exchange request body', t => {
@@ -102,7 +111,11 @@ test('retention prune keeps a blob still referenced as a retained exchange reque
 
   const result = store.pruneExchanges({ runId: ctx.run.id, keepLatest: 1 })
   assert.equal(result.exchanges, 1)
-  assert.equal(existsSync(sharedFile), true, 'blob referenced via req_body_artifact_id must survive')
+  assert.equal(
+    existsSync(sharedFile),
+    true,
+    'blob referenced via req_body_artifact_id must survive',
+  )
   assert.equal(store.readBlob(kept.reqBodyArtifactId!, ctx.run.id), shared)
   assert.equal(existsSync(oldReqFile), false, 'pruned exchange request-body blob is GC candidate')
   assert.equal(result.blobs, 1)
@@ -123,7 +136,11 @@ test('deleteRun keeps a tenant blob still referenced as a sibling run request bo
   assert.ok(existsSync(sharedFile) && existsSync(aReqFile))
 
   assert.equal(store.deleteRun(runA.run.id).deleted, true)
-  assert.equal(existsSync(sharedFile), true, 'tenant blob referenced by surviving req body must survive')
+  assert.equal(
+    existsSync(sharedFile),
+    true,
+    'tenant blob referenced by surviving req body must survive',
+  )
   assert.equal(store.readBlob(b.reqBodyArtifactId!, runB.run.id), shared)
   assert.equal(existsSync(aReqFile), false, 'deleted run request-body-only blob is reclaimed')
 })
