@@ -37,6 +37,11 @@ import {
   resolveInjectionArmCandidates,
 } from './injection-arg-shaping.ts'
 import {
+  hasQueryObject,
+  isGetLikeMethod,
+  wrapGraphqlDocumentArm,
+} from './request-document-shaping.ts'
+import {
   cleanPersona,
   describeArgKeys,
   paramMapFromArmArgs,
@@ -145,9 +150,9 @@ function promoteBareArm(
   shared: Record<string, unknown>,
   queryArms: boolean,
 ): Record<string, unknown> {
+  const getLike = isGetLikeMethod(shared.method)
   if (hasAny(rec, REQUEST_SHAPE_KEYS) || (queryArms && asRecord(rec.query))) return rec
-  const method = typeof shared.method === 'string' ? shared.method.trim().toUpperCase() : 'GET'
-  const getLike = method === 'GET' || method === 'HEAD'
+  if (getLike && hasQueryObject(rec)) return rec
   return queryArms && getLike && Object.values(rec).every(isScalar) ? { query: rec } : { json: rec }
 }
 
@@ -177,8 +182,21 @@ export type ShapedDifferentialArgs =
   | { readonly ok: true; readonly args: Record<string, unknown> }
   | { readonly ok: false; readonly error: string }
 
+/** Shaped boolean arm -> `params` alias as URL query, GraphQL document as JSON body, shared top-level query merged. */
+function finishDifferentialArm(
+  shaped: unknown,
+  sharedQuery: Record<string, unknown> | null,
+): unknown {
+  const rec = asRecord(shaped)
+  if (!rec) return mergeSharedQuery(shaped, sharedQuery)
+  const arm = wrapGraphqlDocumentArm(normalizeParamsAlias(rec))
+  return typeof arm.query === 'string' ? arm : mergeSharedQuery(arm, sharedQuery)
+}
+
 /** Normalize a differential call to `{ control, variant, baseline? }` request arms, or explain the accepted shape. */
-export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDifferentialArgs {
+export function shapeDifferentialArgs(rawArgs: Record<string, unknown>): ShapedDifferentialArgs {
+  const args = normalizeParamsAlias(rawArgs)
+  const sharedQuery = extractSharedQuery(args)
   const present = (v: unknown): boolean => v !== undefined && v !== null
   const armOf = (slot: 'control' | 'variant' | 'baseline'): unknown => {
     if (present(args[slot])) return args[slot]
@@ -204,14 +222,14 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
       ok: false,
       error:
         'prove_boolean_or_timing_diff (ctx.prove.booleanDiff / timingDiff) requires `control` and `variant` arms ' +
-        `(aliases trueArm / falseArm); got keys [${describeArgKeys(args)}]. Example: ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}. ` +
+        `(aliases trueArm / falseArm); got keys [${describeArgKeys(rawArgs)}]. Example: ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}. ` +
         'Top-level method/path/persona/headers are shared by every arm; an arm is a path, a request ' +
         '{ path|url, method, json|body, headers, persona }, or just its JSON body.',
     }
   }
   const workShared = workArgs === args ? shared : sharedRequest(workArgs)
-  const shapedControl = shapeArm(control, workShared)
-  const shapedVariant = shapeArm(variant, workShared)
+  const shapedControl = finishDifferentialArm(shapeArm(control, workShared), sharedQuery)
+  const shapedVariant = finishDifferentialArm(shapeArm(variant, workShared), sharedQuery)
   const baseline = workArgs === args ? armOf('baseline') : (workArgs.baseline ?? armOf('baseline'))
   let shapedBaseline: unknown
   if (present(baseline)) {
@@ -221,7 +239,7 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
       shapedVariant,
       baseline,
     )
-    shapedBaseline = shapeArm(baseline, baseShared)
+    shapedBaseline = finishDifferentialArm(shapeArm(baseline, baseShared), sharedQuery)
     const sbRec = asRecord(shapedBaseline)
     if (agreedOrigin && sbRec && sbRec.origin === undefined) {
       const targetStr = String(
@@ -237,7 +255,7 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
     !hasAny(baseObj, TARGET_KEYS) &&
     !hasAny(baseObj, ['method']) &&
     hasAny(workShared, TARGET_KEYS)
-      ? shapeArm(baseObj, workShared)
+      ? finishDifferentialArm(shapeArm(baseObj, workShared), sharedQuery)
       : undefined
   return {
     ok: true,
