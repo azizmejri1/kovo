@@ -19,6 +19,12 @@ import { HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from '../dispatch-worker.mjs'
 import { POOL_UNAVAILABLE_EXIT_CODE, TIMEOUT_EXIT_CODE } from '../run-batch.mjs'
 import { runKernelReviewChain } from './kovo-dispatch-kernel-review.mjs'
 import { ensureKovoTmpEnv } from './kovo-tmpdir.mjs'
+import {
+  extractOpusFindings,
+  parseOpusFindingsText,
+  salvageSummaryHandoff,
+} from './kovo-dispatch-velocity.mjs'
+import { saveOpusFindings } from './kovo-dispatch-velocity.mjs'
 
 export const OOM_EXIT_CODE = 137
 export const ABORT_EXIT_CODE = 130
@@ -230,7 +236,24 @@ export function runMergeStream(
     encoding: 'utf8',
     maxBuffer: 64 << 20,
   })
-  return mergeOutcome(r, 'merge-stream:')
+  const out = mergeOutcome(r, 'merge-stream:')
+  const findings = out.exit !== 0 ? parseOpusFindingsText(mergeText(r), branch) : []
+  return findings.length
+    ? withSavedFindings({ [branch]: { ...out, opusFindings: findings } }, { env, say })[branch]
+    : out
+}
+
+/** Persist each failed row's structured opus findings (compact JSON under the Kovo tmp dir) + log it. */
+function withSavedFindings(out, { env, say }) {
+  for (const [branch, m] of Object.entries(out)) {
+    if (!m.opusFindings?.length) continue
+    const path = saveOpusFindings(branch, m.opusFindings, { env, say })
+    if (path) m.opusFindingsPath = path
+    say(
+      `[kovo-dispatch] OPUS_FINDINGS branch=${branch} count=${m.opusFindings.length} path=${path ?? '-'}`,
+    )
+  }
+  return out
 }
 
 /**
@@ -273,6 +296,8 @@ export function parseMergeBatchResult(
     )
     out[b] = { exit: ok ? 0 : 1, status: row.status, line }
     if (row.logPath) out[b].logPath = String(row.logPath)
+    const findings = row.status === 'BLOCKED_OPUS_REVIEW' ? extractOpusFindings(summary, b) : []
+    if (findings.length) out[b].opusFindings = findings
     if (!ok) {
       let logText = ''
       try {
@@ -328,7 +353,7 @@ export async function runDeferredMerges(branches, deps = {}) {
         encoding: 'utf8',
         maxBuffer: 64 << 20,
       })
-      const out = parseMergeBatchResult(r, branches)
+      const out = withSavedFindings(parseMergeBatchResult(r, branches), { env, say })
       const landed = Object.values(out).filter(m => m.exit === 0).length
       say(
         `[kovo-dispatch] MERGE_BATCH_DONE exit=${r.status ?? 'signal'} landed=${landed}/${branches.length}`,
@@ -601,6 +626,24 @@ export async function runJobDone(argv, deps = {}) {
       say(
         `[kovo-dispatch] REMOTE_FAILED_PRESERVED job=${job.stream} exit=${result.exit} node=${node} worktree=${result.worktree ?? '-'} log=${env.JOB_LOG ?? '-'}`,
       )
+    }
+  }
+
+  // Summary-time exit 42 on an already-committed, tsc + sim-gate green branch: salvage it into the normal
+  // pre-merge gates below (R3-05, oxfmt, merge). Any doubt keeps the 42 handoff (fail closed). The
+  // SALVAGED_CLEAN_COMMIT line supersedes the HANDOFF_IMMEDIATE already printed for this job.
+  if (result.exit === HANDOFF_EXIT_CODE && job.mode === 'implement' && job.branch) {
+    const salvageDeps = {
+      repoRoot: ctx.repoRoot,
+      env,
+      say,
+      git: deps.git,
+      spawnSync: deps.salvageSpawnSync,
+    }
+    const salvage = (deps.salvageHandoff ?? salvageSummaryHandoff)(job, salvageDeps)
+    if (salvage.salvaged) {
+      if (job.localWorktree) rmSync(join(job.localWorktree, HANDOFF_FILENAME), { force: true })
+      Object.assign(result, { exit: 0, detail: null, handoffPath: null, salvaged: salvage.sha })
     }
   }
 

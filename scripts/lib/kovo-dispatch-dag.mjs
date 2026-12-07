@@ -15,7 +15,8 @@
  * Auto-repair: a mechanical merge bounce (see `classifyMergeFailure`) rebases `agents/<stream>` onto
  * `main`, then either re-merges (clean rebase of a conflict / moved base) or re-dispatches a focused
  * repair worker on the same local worktree, up to N attempts. Red main and R3-05 kernel-review blocks
- * are never repaired.
+ * are never repaired. A BLOCKED_OPUS_REVIEW bounce is re-dispatched at most ONCE per row, and only with
+ * structured P0 `opusFindings` attached (else AUTO_REPAIR_STOP).
  */
 
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process'
@@ -32,6 +33,12 @@ import {
 } from './kovo-dispatch-results.mjs'
 import { finalExitCode, formatSummary, runDeferredMerges } from './kovo-dispatch-results.mjs'
 import { TIMEOUT_EXIT_CODE } from '../run-batch.mjs'
+import {
+  MAX_OPUS_REVIEW_REPAIRS,
+  OPUS_REVIEW_REASON,
+  buildOpusReviewRepairPrompt,
+} from './kovo-dispatch-velocity.mjs'
+import { opusFindingsOf, p0Findings } from './kovo-dispatch-velocity.mjs'
 
 export const DAG_SKIPPED = 'skipped-upstream-failed'
 export const DAG_ABORTED = 'skipped-aborted'
@@ -317,34 +324,37 @@ export async function runAutoRepair(
 ) {
   let current = row
   let repaired = 0
+  let opusRepairs = 0
   for (let k = 1; k <= attempts; k++) {
     const text = current.merge?.summary || current.merge?.line || ''
     const verdict = classifyMergeFailure(text)
-    if (!verdict.repairable) {
-      say(
-        `[kovo-dispatch] AUTO_REPAIR_STOP job=${row.stream} reason=${verdict.reason} (not mechanically repairable)`,
-      )
+    const p0 = verdict.reason === OPUS_REVIEW_REASON ? p0Findings(opusFindingsOf(current)) : []
+    const opus = p0.length > 0 && opusRepairs < Math.min(attempts, MAX_OPUS_REVIEW_REPAIRS)
+    if (!verdict.repairable && !opus) {
+      const why =
+        verdict.reason !== OPUS_REVIEW_REASON
+          ? 'not mechanically repairable'
+          : p0.length
+            ? `opus-review repair budget ${MAX_OPUS_REVIEW_REPAIRS} spent`
+            : 'no structured opusFindings'
+      say(`[kovo-dispatch] AUTO_REPAIR_STOP job=${row.stream} reason=${verdict.reason} (${why})`)
       break
     }
     say(
-      `[kovo-dispatch] AUTO_REPAIR job=${row.stream} attempt=${k}/${attempts} reason=${verdict.reason}`,
+      `[kovo-dispatch] AUTO_REPAIR job=${row.stream} attempt=${k}/${attempts} reason=${verdict.reason}${opus ? ` p0=${p0.length}` : ''}`,
     )
     repaired = k
+    if (opus) opusRepairs += 1
     const rb = await rebase(row)
     const summary = extractMergeErrorSummary(text)
-    const prompt = buildRepairPrompt({
-      ...row,
-      ...verdict,
-      summary,
-      rebase: rb,
-      attempt: k,
-      attempts,
-    })
+    const prompt = opus
+      ? buildOpusReviewRepairPrompt(row.branch, p0, { stream: row.stream, rebaseNote: rb.note })
+      : buildRepairPrompt({ ...row, ...verdict, summary, rebase: rb, attempt: k, attempts })
     const next =
       REBASE_ONLY.has(verdict.reason) && rb.ok
         ? await remerge(row)
         : await redispatch(row, prompt, k)
-    current = { ...current, ...next }
+    current = { ...current, ...next, opusFindings: opusFindingsOf(next) } // never reuse stale findings
     if (current.exit === 0 || current.detail !== 'merge-failed') break
   }
   return { ...current, repaired }
