@@ -754,7 +754,7 @@ export function extractPolicyModel(input: {
   // resolvers / controllers, the highest-signal BFLA candidates) first, so walk order never truncates them away.
   const guardTierCounts = emptyTierCounts(), leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
   const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
-  const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles)
+  const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles), cutScan = () => { truncated = true }
   const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []], unguardedOps = new Set<string>()
   for (const hs of groups.values()) {
     for (const u of hs) {
@@ -772,7 +772,7 @@ export function extractPolicyModel(input: {
         resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
         operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
         ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
-        ...(acceptsTargetInput(linesOf(u.file) ?? [], u.start, u.end) ? { targetInput: true } : {}) })
+        ...(acceptsTargetInput(linesOf(u.file) ?? [], u.start, u.end, cutScan) ? { targetInput: true } : {}) })
     }
   }
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
