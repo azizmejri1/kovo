@@ -534,6 +534,9 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       hypotheses: dossier.listed,
       total: dossier.total,
       truncated: dossier.truncated,
+      coLocated: dossier.coLocatedListed,
+      coLocatedTruncated: dossier.coLocatedTruncated,
+      coLocatedFamilies: dossier.coLocatedFamilies,
       chars: dossier.text.length,
     })
   }

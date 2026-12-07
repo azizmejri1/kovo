@@ -727,20 +727,20 @@ const HYPOTHESIS_SINK_CLASS: Readonly<Record<string, CodeAuditorSinkClass>> = {
 type PrioritizedSinkHypothesis = Pick<CompiledSinkHypothesis, 'kind' | 'file' | 'line'>
 
 /**
- * Route-bound compiled hypotheses (already risk-ranked) lead the lexical walk: one site per file, then the
+ * Route-bound compiled hypotheses (already risk-ranked) lead the lexical walk: one site per (file, sink class), then the
  * class-interleaved walk minus any `file:line` already shown, so a routed template is never buried by unrouted ones.
  */
 function rankedSites(
   sinks: readonly CodeAuditorSinkSite[],
   prioritized: readonly PrioritizedSinkHypothesis[],
 ): CodeAuditorSinkSite[] {
-  const seenFiles = new Set<string>()
+  const seenFileClass = new Set<string>()
   const seen = new Set<string>()
   const lead: CodeAuditorSinkSite[] = []
   for (const h of prioritized) {
     const sinkClass = HYPOTHESIS_SINK_CLASS[h.kind]
-    if (!sinkClass || seenFiles.has(h.file)) continue
-    seenFiles.add(h.file)
+    if (!sinkClass || seenFileClass.has(`${h.file}|${sinkClass}`)) continue
+    seenFileClass.add(`${h.file}|${sinkClass}`)
     seen.add(`${h.file}:${h.line}`)
     lead.push({ file: h.file, line: h.line, sinkClass })
   }
