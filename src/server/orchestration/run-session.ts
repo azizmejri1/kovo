@@ -61,6 +61,8 @@ import { closeRunSession } from './run-session-close.ts'
 import { createRunSessionLeadEscrow, observeLeadConfirmed } from './run-session-leads.ts'
 import { adoptV9RunWorldState } from '../engine/run-world-state.ts'
 import { buildSessionStaticSurface, type SessionStaticSurface } from './session-static-surface.ts'
+import { emitLabFsSentinelAvailability } from '../runtime/lab/lab-fs-sentinel-handoff.ts'
+import { peekSharedLabRunner } from '../lab-runner.ts'
 import {
   serverActionExportNames,
   staticCreateRecipesFromSurface,
@@ -178,6 +180,10 @@ export function openRunSession(
     terminationReason: 'completed',
   }
   markV9InvestigationPhase(graph, run)
+  emitLabFsSentinelAvailability(
+    (kind, message, detail) => storage.event(run.id, kind, message, detail),
+    peekSharedLabRunner()?.fsSentinelFor(run.id), // the same lookup `agent-script-proof` resolves
+  )
   const approvedCandidateOrigins = [
     ...new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)),
   ]

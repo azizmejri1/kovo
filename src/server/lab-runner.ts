@@ -323,13 +323,17 @@ async function proveLabRuntime(
 // ===========================================================================
 
 export class LabRunner extends LabRunnerBase {
-  /** Per-run 2-phase launch profile (Phase-A build network + primary FS sentinels); reused by patch rebuilds. */
+  /** Per-run 2-phase launch profile (Phase-A build network + FS sentinels on every service); reused by patch rebuilds. */
   private readonly launchProfiles = new Map<string, { buildNetworkMode: LabBuildNetworkMode; fsSentinelMount?: LabFsSentinelMount }>()
 
   /** Host view of the run's out-of-root FS sentinels (`ctx.prove.fileBoundary`); undefined when none was minted. */
   fsSentinelFor(runId: string): LabFsSentinelHostView | undefined {
     const mount = this.launchProfiles.get(runId)?.fsSentinelMount
     return mount ? labFsSentinelHostView(mount) : undefined
+  }
+  /** Bind sentinels of a lab launched elsewhere (CLI boot id, scan-child hand-off) to `runId`; cleared on stop/stopAll. */
+  adoptFsSentinel(runId: string, fsSentinelMount: LabFsSentinelMount): void {
+    if (!this.launchProfiles.has(runId)) this.launchProfiles.set(runId, { buildNetworkMode: 'none', fsSentinelMount })
   }
 
   override async stopLabTarget(runId: string): Promise<void> {
@@ -461,9 +465,7 @@ export class LabRunner extends LabRunnerBase {
       }
     }
 
-    if (isPrimary && profile?.fsSentinelMount) {
-      mountArgs.push(...buildLabFsSentinelMountArgs(profile.fsSentinelMount))
-    }
+    if (profile?.fsSentinelMount) mountArgs.push(...buildLabFsSentinelMountArgs(profile.fsSentinelMount)) // on every service
 
     if (isPrimary && telemetryDir) {
       const iastWiring = buildIastContainerWiring(telemetryDir, labConfig)

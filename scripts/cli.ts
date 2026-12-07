@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
@@ -16,6 +17,7 @@ import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type Se
 import { Execution, productionTurnTimeouts } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { assertLocalLabAllowed, getSharedLabRunner, LabRunner } from '../src/server/lab-runner.ts'
+import { acquireScanFsSentinel, type ScanFsSentinel } from '../src/server/runtime/lab/lab-fs-sentinel-handoff.ts'
 import { normalizeRole } from '../src/server/oracle-invariants.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import { normalizePersonaExtraHeaders } from '../src/server/boundary/custody/persona-extra-headers.ts'
@@ -844,6 +846,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     turnTimeouts: productionTurnTimeouts(),
   })
   let seededRunId: string | null = null
+  let scanSentinel: ScanFsSentinel | undefined
 
   try {
     const environment: 'public' | 'local-lab' = opts.localLab ? 'local-lab' : 'public'
@@ -855,6 +858,11 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       validatedOrigins.length === 0 || Boolean(opts.composeFile) || Boolean(opts.labSeedCommand) || opts.iast
     )
     const labBootId = randomUUID()
+    // `ctx.prove.fileBoundary` sentinels: minted for a lab this CLI boots, else a matching 0600 descriptor hand-off.
+    scanSentinel = acquireScanFsSentinel({
+      bootLab: shouldBootLab, origins: validatedOrigins, baseDir: tmpdir(), env: process.env, runner: labRunner,
+    })
+    if (scanSentinel.refused) console.error(`[kovo] FS sentinel hand-off refused (${scanSentinel.refused}).`)
     let labHandle: Awaited<ReturnType<LabRunner['startLabTarget']>> | undefined
     if (shouldBootLab) {
       const telemetryDir = opts.iast ? join(opts.outputDir, 'evidence', 'lab-telemetry') : undefined
@@ -874,6 +882,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
           iastRuntime: 'node',
         },
         signal: AbortSignal.timeout(Math.min(opts.timeoutSec * 1000, 120_000)),
+        ...(scanSentinel.mount ? { fsSentinelMount: scanSentinel.mount } : {}),
       })
     }
 
@@ -956,6 +965,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       workerConcurrency: 4,
       workerMaxTurns: 50,
     })
+    scanSentinel.attach(runId)
 
     if (seedLeads) {
       armRunSeedSurface(runId, { leads: seedLeads, only: opts.seedSurfaceOnly })
@@ -1056,6 +1066,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     if (seededRunId) disarmRunSeedSurface(seededRunId)
     await engine.stop().catch(() => undefined)
     await labRunner.stopAll().catch(() => undefined)
+    scanSentinel?.release()
     // Closes the OOB relay + canary broker (listen socket, oob-relay.sqlite FD) and the owned store.
     await cliRuntime.dispose().catch(() => undefined)
     storage.close()

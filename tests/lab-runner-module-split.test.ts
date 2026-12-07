@@ -100,6 +100,8 @@ const FACADE_VALUE_EXPORTS = [
 /** Every LabRunner method reachable on instances before the split (own + inherited prototype chain). */
 const LAB_RUNNER_METHODS = [
   'constructor',
+  // Externally launched lab sentinels (CLI boot id / scan-child descriptor hand-off) bound to the scan run id.
+  'adoptFsSentinel',
   // C27 W2: host view of the run's out-of-root FS sentinels (`ctx.prove.fileBoundary`).
   'fsSentinelFor',
   'getTarget',

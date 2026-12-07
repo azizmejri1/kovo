@@ -1,10 +1,26 @@
 /** RPC handlers for the per-run local LabRunner stack (`src/actions.ts` lab server functions). */
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { egressFetch, isLoopbackLiteral } from '../../boundary/egress/gateway.ts'
 import { assertLocalLabAllowed } from '../../lab-runner.ts'
+import type { LabFsSentinelMount } from '../../runtime/lab/lab-runner-types.ts'
+import { mintLabFsSentinel, removeLabFsSentinel } from '../../runtime/lab/oss-onboarder.ts'
+import { registerRunDisposer } from '../../run-disposers.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
 import { resolvePrimaryLabRepoDir } from '../../worker-session-reader.ts'
 import type { ActionContext } from '../action-context.ts'
+
+/** Out-of-root FS sentinels minted by product lab launches (`ctx.prove.fileBoundary`), keyed by run id. */
+const ownedSentinelsByRun = new Map<string, LabFsSentinelMount>()
+
+function releaseOwnedLabFsSentinel(runId: string): void {
+  const mount = ownedSentinelsByRun.get(runId)
+  ownedSentinelsByRun.delete(runId)
+  if (mount) removeLabFsSentinel(mount)
+}
+
+// Product-launched lab sentinels never outlive their run (lab stop releases them earlier).
+registerRunDisposer('lab:owned-fs-sentinel', releaseOwnedLabFsSentinel)
 
 export function serializeLabTarget(handle: LabTargetHandle | undefined) {
   if (!handle) return null
@@ -33,23 +49,37 @@ async function startRunLab({ store, execution }: ActionContext, data: { runId: s
     throw new Error('Enable local lab in Project settings before starting LabRunner.')
   }
   const repoDir = resolvePrimaryLabRepoDir(db.directory, project.id, project.labConfig.repo)
-  const handle = await execution().labRunner.startLabTarget({
-    runId: run.id,
-    environment: project.environment,
-    repoDir,
-    labConfig: project.labConfig,
-    storage: db,
-    projectId: project.id,
-    ...(project.labConfig.iastEnabled
-      ? { telemetryDir: join(db.directory, 'evidence', 'lab-telemetry') }
-      : {}),
-    signal: AbortSignal.timeout(120_000),
-  })
-  return { target: serializeLabTarget(handle) }
+  // Per-run out-of-root FS sentinels (`ctx.prove.fileBoundary`), removed on lab stop or run cleanup.
+  releaseOwnedLabFsSentinel(run.id) // a relaunch stops the previous stack first
+  const fsSentinelMount = mintLabFsSentinel({ baseDir: tmpdir() })
+  ownedSentinelsByRun.set(run.id, fsSentinelMount)
+  try {
+    const handle = await execution().labRunner.startLabTarget({
+      runId: run.id,
+      environment: project.environment,
+      repoDir,
+      labConfig: project.labConfig,
+      storage: db,
+      projectId: project.id,
+      fsSentinelMount,
+      ...(project.labConfig.iastEnabled
+        ? { telemetryDir: join(db.directory, 'evidence', 'lab-telemetry') }
+        : {}),
+      signal: AbortSignal.timeout(120_000),
+    })
+    return { target: serializeLabTarget(handle) }
+  } catch (err) {
+    releaseOwnedLabFsSentinel(run.id)
+    throw err
+  }
 }
 
 async function stopRunLab({ execution }: ActionContext, data: { runId: string }) {
-  await execution().labRunner.stopLabTarget(data.runId)
+  try {
+    await execution().labRunner.stopLabTarget(data.runId)
+  } finally {
+    releaseOwnedLabFsSentinel(data.runId)
+  }
   return { stopped: true }
 }
 
