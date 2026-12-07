@@ -12,6 +12,8 @@ import {
   onceScanTruncatedSink,
   type ScanTruncatedSink,
 } from '../inline/live-tenancy-secondary-fk-plan.ts'
+import { baselineIdKeyKind } from '../inline/live-tenancy-baseline-helpers.ts'
+import { isPolyglotBaselineAnchor } from './trace-witness-baseline-pool.ts'
 import { isEntityRefSlotValue, secondaryFkWriteSlots } from './trace-witness-modes.ts'
 import type { ReplayTraceInput, TracePlan, TraceStep } from './trace-witness-plan.ts'
 import {
@@ -50,10 +52,54 @@ function hasAttackerOwnedBodyRef(terminal: TraceStep, attackerOwned: ReadonlySet
 }
 
 /**
+ * Direct victim-entity mutation with no cross-bound host (structural): the write names no attacker-owned entity ref in
+ * its path / query / body, and addresses its target by an entity ref ending a REST route (`PATCH /<things>/<id>`) or by
+ * a body self-id slot (`id` / `uuid`). The factory-seeded Mode 1 victim can stand in for that target.
+ */
+function isDirectVictimEntityMutation(
+  terminal: TraceStep,
+  attackerOwned: ReadonlySet<string>,
+): boolean {
+  const leaves = terminal.tpl.tree.leaves.filter(
+    l => l.mutable && l.kind === 'scalar' && l.location !== 'header',
+  )
+  if (leaves.some(l => isEntityRefSlotValue(l) && attackerOwned.has(String(l.value).trim())))
+    return false
+  const path = leaves.filter(l => l.location === 'path')
+  const last = path.reduce<SlotNode | null>(
+    (a, l) =>
+      Number(l.meta?.pathSegmentIndex ?? -1) > Number(a?.meta?.pathSegmentIndex ?? -1) ? l : a,
+    null,
+  )
+  if (terminal.tpl.decoded.transport === 'rest' && last && isEntityRefSlotValue(last)) return true
+  return leaves.some(
+    l =>
+      l.location === 'body' &&
+      isEntityRefSlotValue(l) &&
+      baselineIdKeyKind(slotPropertyKey(l.path)) === 'self',
+  )
+}
+
+/** `verify.witness_replay.polyglot_baseline_planned`: a Mode 3 plan anchored on a non-REST / RSC Flight collection read. */
+function notePolyglotBaselinePlan(
+  input: Pick<ReplayTraceInput, 'emitTelemetryCounter'>,
+  planned: unknown,
+): void {
+  const anchor = (planned as { readonly victimBaseline?: TraceStep } | null)?.victimBaseline
+  if (!anchor || !isPolyglotBaselineAnchor(anchor)) return
+  input.emitTelemetryCounter?.({
+    type: 'swarm.verify_finding.telemetry_counter',
+    counter: 'verify.witness_replay.polyglot_baseline_planned',
+    oracleId: 'tenancy_secondary_fk',
+  })
+}
+
+/**
  * `secondary_fk_unplannable` gate for an explicit `tenancy_secondary_fk` Mode 3 did NOT plan. Fails closed iff the write
- * could carry Mode 3 and is not a direct victim-object mutation (a bound victim seed with no attacker-owned host ref in
- * the body). Id-only writes (`[{ tagId }]`) and direct victim mutations fall back to the victim-seed `tenancy_canary`
- * kernel instead, counted as `verify.witness_replay.secondary_fk_fallback_to_tenancy_canary`.
+ * could carry Mode 3 and either names an attacker-owned host ref in its body, or has no bound victim seed and is not a
+ * direct victim-entity mutation (`isDirectVictimEntityMutation`: the factory-seeded Mode 1 victim then stands in). Id-only
+ * writes (`[{ tagId }]`) and direct victim mutations fall back to the victim-seed / factory `tenancy_canary` kernel
+ * instead, counted as `verify.witness_replay.secondary_fk_fallback_to_tenancy_canary`.
  */
 export function failsUnplannedSecondaryFk(
   input: Pick<ReplayTraceInput, 'oracle' | 'emitTelemetryCounter'>,
@@ -64,14 +110,18 @@ export function failsUnplannedSecondaryFk(
     readonly attackerOwned: () => ReadonlySet<string>
   },
 ): boolean {
-  if (input.oracle !== 'tenancy_secondary_fk' || args.planned) return false
+  if (args.planned) {
+    notePolyglotBaselinePlan(input, args.planned)
+    return false
+  }
+  if (input.oracle !== 'tenancy_secondary_fk') return false
   const { terminal } = args
   const carries = !terminal.tpl.decoded.isReadOperation && canCarrySecondaryFkWrite(terminal)
-  if (
-    carries &&
-    (!args.hasVictimSeedSetup || hasAttackerOwnedBodyRef(terminal, args.attackerOwned()))
-  )
-    return true
+  if (carries) {
+    const owned = args.attackerOwned()
+    if (hasAttackerOwnedBodyRef(terminal, owned)) return true
+    if (!args.hasVictimSeedSetup && !isDirectVictimEntityMutation(terminal, owned)) return true
+  }
   input.emitTelemetryCounter?.({
     type: 'swarm.verify_finding.telemetry_counter',
     counter: 'verify.witness_replay.secondary_fk_fallback_to_tenancy_canary',

@@ -145,6 +145,29 @@ export function baselineIdKeyKind(rawKey: string): 'self' | 'ref' | null {
   if (ID_KEY_RE.test(words.join('')) || last === 'identifier' || (words.length === 1 && SELF_ID_WORD_RE.test(last))) return 'self'
   return words.length > 1 && /^(?:id|uid|uuid|guid)$/.test(last) && words.every(w => /^[a-z][a-z0-9]*$/.test(w)) ? 'ref' : null
 }
+/**
+ * Shared low-cardinality collection paging / ordering / enum-filter argument key (`page`, `perPage`, `cursor`, `first`,
+ * `after`, `status`, `type`): it pages or narrows a tenant's OWN collection, never names another record.
+ */
+export const isCollectionPagingArgKey = (key: string): boolean =>
+  /^(?:page|per_?page|page_?size|limit|offset|cursor|first|last|after|before|take|skip|sort|order_?by|status|type)$/i.test(
+    key.split('.').at(-1) ?? key,
+  )
+/** A paging / enum-filter value: absent, boolean, finite number, or a short non-id string (never an entity ref). */
+function isPagingArgValue(v: unknown): boolean {
+  if (v === null || v === undefined || typeof v === 'boolean') return true
+  if (typeof v === 'number') return Number.isFinite(v)
+  return typeof v === 'string' && v.length <= 64 && !isValidBaselineId(v.trim())
+}
+/** Collection filter object (`filter: { status: 'open' }`): scalar paging-shaped leaves under non-id keys only. */
+const isFlatCollectionFilter = (key: string, v: unknown): boolean =>
+  (key.split('.').at(-1) ?? key).toLowerCase() === 'filter' && !!v && typeof v === 'object' && !Array.isArray(v)
+  && Object.entries(v as Record<string, unknown>).every(([k, x]) => baselineIdKeyKind(k) === null && isPagingArgValue(x))
+/**
+ * Clean unscoped collection read the verifier harvests `victim_baseline_id` anchors from (and the witness planner's
+ * baseline pool admits, in parity): a REST GET with no query / body, or a tRPC / GraphQL / RPC read whose decoded
+ * arguments are empty, tenant-scope refs, paging / enum-filter args, or a flat non-id filter object.
+ */
 export function isCleanEmptyQueryGet(ex: {
   readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
   readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
@@ -167,7 +190,8 @@ export function isCleanEmptyQueryGet(ex: {
   }
   return Object.entries(args).every(([k, v]) => v === null || v === undefined
     || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0)
-    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k))
+    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id|team_?id)$/i.test(k)
+    || (isCollectionPagingArgKey(k) && isPagingArgValue(v)) || isFlatCollectionFilter(k, v))
 }
 
 // ---- Host-sealed seed canaries (v11 host canary seeding & binding, C11 scoped proof ledger) --------------------------
