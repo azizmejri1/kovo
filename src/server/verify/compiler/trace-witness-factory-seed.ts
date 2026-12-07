@@ -7,6 +7,7 @@
  * e.g. Next-Action positional `[{ surveyId }]` args) is rebound to the minted entity. The untouched kernel decides.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
@@ -52,6 +53,8 @@ type FactoryMintOutcome =
 
 /** Structural port of `RunEntityFactory` (verify names no engine type). */
 export interface WitnessEntityFactoryPort {
+  /** Learn create recipes from host-recorded facts (REPL / witness traffic the run vault never captured). */
+  learnFromExchanges?(exchanges: readonly Readonly<HostExchangeFact>[]): number
   mintAndBind(
     persona: string,
     kind: string,
@@ -71,6 +74,8 @@ export interface FactorySeedPlan {
   /** Recorded terminal value of the target id slot (rebound to the minted entity id every round). */
   readonly targetValue: string
   readonly targetSlot: string
+  /** The victim shares the terminal persona's tenant (intra-tenant peer BOLA / RBAC) or the terminal is tenant-less (anon). */
+  readonly intraTenant?: boolean
 }
 
 // kovo-cap: render:diagnostic detail shown to the investigator (mirrors the planner's failure detail ceiling)
@@ -123,6 +128,7 @@ function pickBodyTarget(
   pathSegs: readonly string[],
   attackerOwnedValues?: ReadonlySet<string>,
   victimObservedValues?: ReadonlySet<string>,
+  containerValues?: ReadonlySet<string>,
 ): SlotNode | undefined {
   if (bodyTargets.length <= 1) return bodyTargets[0]
   return bodyTargets
@@ -130,13 +136,16 @@ function pickBodyTarget(
       const val = scalar(leaf) ?? ''
       const attackerOwned = attackerOwnedValues?.has(val) ? 1 : 0
       const observed = victimObservedValues?.has(val) ? 1 : 0
+      // Inner entity ids ahead of container scope refs (`/<scope>/<scopeId>/<collection>` path ids echoed as args).
+      const container = containerValues?.has(val) ? 1 : 0
       const pathIdx = val ? pathSegs.lastIndexOf(val) : -1
-      return { leaf, idx, attackerOwned, observed, pathIdx }
+      return { leaf, idx, attackerOwned, observed, container, pathIdx }
     })
     .sort(
       (a, b) =>
         a.attackerOwned - b.attackerOwned ||
         b.observed - a.observed ||
+        a.container - b.container ||
         (b.pathIdx >= 0 ? 1 : 0) - (a.pathIdx >= 0 ? 1 : 0) ||
         b.pathIdx - a.pathIdx ||
         a.idx - b.idx,
@@ -152,11 +161,14 @@ function resolveSeed(
   victimObservedValues?: ReadonlySet<string>,
 ): FactorySeedPlan | SeedMiss {
   const attT = norm(personas.get(terminal.persona)?.tenantRef)
-  const busy = new Set([terminal.persona, ...hops.map(h => h.persona)])
-  const victimPersona = [...personas.entries()].find(
-    ([k, p]) => !busy.has(k) && norm(p.tenantRef) !== '' && norm(p.tenantRef) !== attT,
-  )?.[0]
-  if (!attT || !victimPersona) return 'no_victim_persona'
+  const victim = pickVictimPersona(
+    personas,
+    attT,
+    new Set([terminal.persona, ...hops.map(h => h.persona)]),
+  )
+  if (!victim) return 'no_victim_persona'
+  const victimPersona = victim.handle
+  const transport = terminal.tpl.decoded.transport
   const targets = terminal.tpl.tree.leaves.filter(
     l =>
       l.mutable &&
@@ -164,18 +176,21 @@ function resolveSeed(
       l.meta?.protocolControl !== true &&
       l.meta?.flightSentinel !== true &&
       l.location !== 'header' &&
-      isEntityRefSlotValue(l),
+      (isEntityRefSlotValue(l) || isPositionalIntegerArg(l, transport)),
   )
   const segs = (terminal.fact.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
-  // REST addresses the entity by its last path id; non-REST envelopes (Next-Action positional args, JSON-RPC, GraphQL)
-  // POST to a page / endpoint route whose path ids are scope, so the body entity-ref arg is the target (entity-slot rank).
-  const bodyFirst = terminal.tpl.decoded.transport !== 'rest'
+  // REST addresses the entity by its last path id; non-REST envelopes (Next-Action positional args, JSON-RPC, GraphQL,
+  // tRPC GET `?input=`) POST / GET a page / endpoint route whose path ids are scope, so the body or query-input
+  // entity-ref arg is the target (entity-slot rank).
+  const bodyFirst = transport !== 'rest'
+  const containers = outermostScopeRef(terminal.tpl.tree.leaves)
   const bodyTarget = bodyFirst
     ? pickBodyTarget(
-        targets.filter(l => l.location === 'body'),
+        targets.filter(l => l.location === 'body' || l.location === 'query'),
         segs,
         attackerOwnedValues,
         victimObservedValues,
+        containers,
       )
     : undefined
   const target = bodyTarget ?? targets.filter(l => l.location === 'path').at(-1) ?? targets[0]
@@ -186,9 +201,73 @@ function resolveSeed(
       ? pathTargetStem(terminal, target, targetValue)
       : entityKindStem(slotPropertyKey(target.path))
   const opName = terminal.tpl.decoded.opId.split(':').at(-1) ?? ''
-  const hints = [stem, ...opName.split(/[.,/:]/), ...segs.filter(s => s !== targetValue).reverse()]
-  const kindHints = [...new Set(hints.map(h => h.trim()).filter(h => h.length >= 2))]
-  return { victimPersona, kindHints, targetValue, targetSlot: target.path }
+  // Multiplexed endpoints (tRPC / GraphQL) are mounted on path segments that name no entity: only REST / page paths
+  // contribute segment hints.
+  const segHints = transport === 'trpc' || transport === 'graphql' ? [] : segs
+  const hints = [
+    stem,
+    ...opName.split(/[.,/:]/),
+    ...segHints.filter(s => s !== targetValue).reverse(),
+  ]
+  const kindHints = [...new Set(hints.map(h => h.trim()).filter(h => isKindHint(h, transport)))]
+  return {
+    victimPersona,
+    kindHints,
+    targetValue,
+    targetSlot: target.path,
+    intraTenant: victim.intraTenant,
+  }
+}
+
+/** A usable recipe kind hint: not a numeral / content hash / the transport's own name (`0`, a 40-hex digest, `trpc`). */
+const isKindHint = (h: string, transport: string): boolean =>
+  h.length >= 2 &&
+  !/^\d+$/.test(h) &&
+  !/^[0-9a-f]{16,}$/i.test(h) &&
+  h.toLowerCase() !== transport.toLowerCase()
+
+/**
+ * Outermost path entity ref (`idx === 0` among the path's entity refs) when the path nests at least two: the container
+ * scope id (`/<scope>/<scopeId>/<collection>/<entityId>`), which an arg echoing it never targets ahead of inner ids.
+ */
+function outermostScopeRef(leaves: readonly SlotNode[]): Set<string> {
+  const refs = leaves
+    .filter(l => l.location === 'path' && isEntityRefSlotValue(l))
+    .sort((a, b) => Number(a.meta?.pathSegmentIndex ?? 0) - Number(b.meta?.pathSegmentIndex ?? 0))
+  return new Set(refs.length >= 2 ? [scalar(refs[0]!)!] : [])
+}
+
+/** Positional integer Server Action argument (`[42]`, `[{..}, 7]`): an integer PK passed by position, never keyed. */
+function isPositionalIntegerArg(l: SlotNode, transport: string): boolean {
+  if (transport !== 'next-action' || l.location !== 'body' || typeof l.value !== 'number')
+    return false
+  return Number.isSafeInteger(l.value) && l.value >= 0 && /^\d+$/.test(slotPropertyKey(l.path))
+}
+
+/**
+ * Victim persona for factory seeding (never arbitrary map order): a cross-tenant persona first, else an intra-tenant peer
+ * (same tenant as the terminal persona, or any tenant'd persona when the terminal is tenant-less / anon); within a tier
+ * the highest privilege rank wins (revoked / stale personas never qualify), then configuration order.
+ */
+function pickVictimPersona(
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  attT: string,
+  busy: ReadonlySet<string>,
+): { readonly handle: string; readonly intraTenant: boolean } | null {
+  const ranked = [...personas.entries()]
+    .filter(([k, p]) => !busy.has(k) && norm(p.tenantRef) !== '')
+    .map(([handle, p], idx) => {
+      const cls = classifyPersonaPrivilege(handle, p.roleLabel, {
+        privilege: p.privilege ?? null,
+        tenantRef: p.tenantRef ?? null,
+      })
+      const cross = attT !== '' && norm(p.tenantRef) !== attT
+      return { handle, cross, rank: cls.rank, revoked: cls.revokedStale, idx }
+    })
+    .filter(c => !c.revoked)
+    .sort((a, b) => Number(b.cross) - Number(a.cross) || b.rank - a.rank || a.idx - b.idx)
+  const top = ranked[0]
+  return top ? { handle: top.handle, intraTenant: !top.cross } : null
 }
 
 /**
@@ -309,7 +388,7 @@ export function resolveFactorySeed(
 }
 
 const SEED_MISS_TEXT: Readonly<Record<SeedMiss, string>> = {
-  no_victim_persona: 'entity factory found no cross-tenant victim persona',
+  no_victim_persona: 'entity factory found no tenant-scoped victim persona',
   no_target_slot: 'entity factory found no entity-id target slot in the terminal',
 }
 
@@ -348,6 +427,13 @@ export async function seedVictimViaFactory(
       readonly entityFactory?: WitnessEntityFactoryPort | null
       readonly personas: ReadonlyMap<string, ResolvedPersona>
       readonly transport: LiveChoreographTransport
+      readonly sourceLog?: HostFactLog
+      readonly oracle?: string
+      readonly emitTelemetryCounter?: (event: {
+        readonly type: 'swarm.verify_finding.telemetry_counter'
+        readonly counter: string
+        readonly oracleId: string
+      }) => void
     }
     readonly log: HostFactLog
     readonly idMap: Map<string, string>
@@ -375,19 +461,38 @@ export async function seedVictimViaFactory(
       ledger,
     )!.token
   const planId = `witness:${plan.terminal.fact.exchangeId}:${round}`
-  let last = 'no_recipe'
-  for (const kind of seed.kindHints) {
-    const out = await factory.mintAndBind(seed.victimPersona, kind, 'victim_seed', planId, {
-      transport,
-      mintCanary,
+  const counter = (suffix: string): void =>
+    args.input.emitTelemetryCounter?.({
+      type: 'swarm.verify_finding.telemetry_counter',
+      counter: `witness.${suffix}`,
+      oracleId: args.input.oracle ?? 'witness_replay',
     })
-    if (out.ok) {
-      args.idMap.set(seed.targetValue, out.handle.entityId)
-      args.pinned.add(seed.targetValue)
-      return { canary: out.handle.canary, createExchangeId: out.handle.createExchangeId }
+  let last = 'no_recipe'
+  // Second pass only when every hint lacked a recipe: learn creates from the run's recorded facts, then retry.
+  for (const pass of [0, 1]) {
+    if (pass === 1) {
+      const learned =
+        args.input.sourceLog && factory.learnFromExchanges
+          ? factory.learnFromExchanges(args.input.sourceLog.orderedExchanges())
+          : 0
+      if (learned === 0) break
+      counter('factory_recipes_learned_from_facts')
     }
-    last = `${out.reasonCode}${out.status !== undefined ? ` (status ${out.status})` : ''}`
-    if (out.reasonCode !== 'no_recipe') break
+    for (const kind of seed.kindHints) {
+      const out = await factory.mintAndBind(seed.victimPersona, kind, 'victim_seed', planId, {
+        transport,
+        mintCanary,
+      })
+      if (out.ok) {
+        args.idMap.set(seed.targetValue, out.handle.entityId)
+        args.pinned.add(seed.targetValue)
+        if (seed.intraTenant) counter('intra_tenant_factory_seeded')
+        return { canary: out.handle.canary, createExchangeId: out.handle.createExchangeId }
+      }
+      last = `${out.reasonCode}${out.status !== undefined ? ` (status ${out.status})` : ''}`
+      if (out.reasonCode !== 'no_recipe') break
+    }
+    if (last !== 'no_recipe') break
   }
   const detail = `entity factory could not mint a ${seed.kindHints.join('/')} victim for ${seed.targetSlot}: ${last}`
   return {

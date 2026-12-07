@@ -158,12 +158,41 @@ function entityKindFromPath(path?: string): string | null {
 }
 /** Multiplexed opId prefix (`gql:mutation:`, `graphql:`, `trpc:`, `jsonrpc:`, `msg:`) + operation-type words naming no entity. */
 const OP_ID_PREFIX_RE = /^(?:gql|graphql|trpc|jsonrpc|msg|next-action)(?::(?:query|mutation|subscription))?:/i
-/** Entity named by an operation id (`gql:mutation:createInvoice`, `graphql:Mutation.createInvoice`, `trpc:invoice.get` -> `invoice`). */
+/** Entity named by one procedure / operation (`createInvoice`, `Mutation.createInvoice`, `invoice.get` -> `invoice`). */
+const procedureEntityKind = (proc: string): string | null =>
+  firstEntityKind(
+    proc.trim().replace(OP_ID_PREFIX_RE, '').split(/[./:]/).reverse(),
+    part => isOpTypeWord(part) || /^[0-9a-f]{16,}$/i.test(part),
+  )
+
+/**
+ * Entity kind of every procedure an operation id names, position-preserving: `trpc:batch:post.create,user.get` ->
+ * `[post, user]`, `gql:batch:[gql:mutation:createX|gql:query:y]` -> `[x, y]`; persisted / truncated ids name none.
+ */
+export function entityKindsFromOpId(opId?: string): string[] {
+  const bare = opId?.trim().replace(OP_ID_PREFIX_RE, '') ?? ''
+  if (!bare || /^(?:persisted|truncated)\b/i.test(bare)) return []
+  const procs = bare.replace(/^batch:\[?/i, '').replace(/\]?(?::overflow)?$/i, '').split(/[,|]/)
+  return procs.map(procedureEntityKind).filter((k): k is string => k !== null)
+}
+
+/** Entity named by an operation id; a batch names one only when it carries a single procedure (`trpc:batch:post.create`). */
 function entityKindFromOpId(opId?: string): string | null {
   const bare = opId?.trim().replace(OP_ID_PREFIX_RE, '') ?? ''
-  if (!bare || /^(?:batch|persisted|truncated)\b/i.test(bare)) return null
-  const parts = (bare.split(/[,|]/)[0] ?? '').split(/[./:]/).reverse()
-  return firstEntityKind(parts, part => isOpTypeWord(part) || /^[0-9a-f]{16,}$/i.test(part))
+  if (/^batch:/i.test(bare) && /[,|]/.test(bare)) return null
+  return entityKindsFromOpId(opId)[0] ?? null
+}
+
+/**
+ * Entity named by a Next.js Server Action export (`createSurveyAction` -> `survey`, `surveyArchive` -> `survey`): the verb
+ * prefix grammar first, then the first non-operation camelCase part (React's `Action` export suffix is framing).
+ */
+export function entityKindFromActionExport(exportName: string | undefined): string | null {
+  const name = (exportName ?? '').trim().replace(/Action$/, '')
+  if (!/^[A-Za-z][A-Za-z0-9]{1,63}$/.test(name)) return null
+  const verb = MUTATION_VERB_PREFIX_RE.exec(name)?.[1]
+  if (verb) return entityKindFromKey(verb)
+  return firstEntityKind(name.split(/(?=[A-Z])/).map(p => p.toLowerCase()), isOpTypeWord)
 }
 
 /** Singular entity kind (`/api/projects/42/tasks` -> `task`; none => `resource`); a multiplexed endpoint's `opId` wins over its path. */

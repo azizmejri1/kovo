@@ -441,6 +441,9 @@ async function runPreSwarmStage(
     setupWriteExchanges: autorizeConfirm?.setupWriteExchanges ?? 0,
     fixtureMintsOk: factoryCounters['fixture.mints_ok'],
     fixtureRecipesLearned: factoryCounters['fixture.recipes_learned'],
+    fixtureParseBodyTruncated: factoryCounters['fixture.parse_body_truncated'],
+    fixtureRecipesTruncated: factoryCounters['fixture.recipes_truncated'],
+    fixtureRecipeFallbacks: factoryCounters['fixture.recipe_fallbacks'],
   })
   onEvent(
     'v10.matrix_sweep.lane_summary',

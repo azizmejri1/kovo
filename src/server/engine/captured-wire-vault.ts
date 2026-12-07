@@ -46,6 +46,11 @@ const MAX_SCRUB_INPUT_BYTES = 256 * 1024
 const MAX_SCRUB_DEPTH = 128
 /** `M -> R` association window. */
 const CAUSAL_READBACK_WINDOW_MS = 10 * 60_000
+// kovo-cap: physical:CAPTURED_WIRE_VAULT_PINNED — Tier-0 (Phase-0 + canonical template) frames survive probe churn; they
+// are evicted only past this hard ceiling (4x the Tier-1 budget), and every Phase-0 eviction is counted.
+const PINNED_VAULT_MAX_BYTES = 4 * CAPTURED_WIRE_VAULT_MAX_BYTES
+/** Template-richness weight of one extracted entity id (ids dominate body length when picking the canonical frame). */
+const RICHNESS_PER_ENTITY_ID = 4096
 
 const REDACTED = '[redacted]'
 export const CSRF_HEADER_NAMES: ReadonlySet<string> = new Set([
@@ -322,10 +327,39 @@ function matchesFilter(f: CapturedWireFrame, filter: CapturedWireFilter): boolea
 const applyLimit = <T>(items: T[], limit: number | undefined): T[] =>
   limit !== undefined && limit > 0 ? items.slice(0, limit) : items
 
+/**
+ * Who recorded a frame: `phase0` (browser / recon capture before the session seals Phase 0) or `live` (engine egress).
+ */
+type CapturedWireSource = 'phase0' | 'live'
+
+/** Tier telemetry beside the port counters: `vault.phase0_evictions` must stay 0 on a healthy run. */
+export interface CapturedWireVaultTierCounters {
+  readonly 'vault.phase0_evictions': number
+  readonly 'vault.host_exchange_id_indexed': number
+  readonly 'vault.frames_pinned': number
+}
+
+const templateKeyOf = (f: CapturedWireFrame): string =>
+  `${f.persona.toLowerCase()}|${f.origin}|${f.operationKey}`
+const replayable = (f: CapturedWireFrame): boolean =>
+  is2xx(f.status) && !f.pathTruncated && !f.requestBodyTruncated
+const richnessOf = (f: CapturedWireFrame): number =>
+  f.entityIds.length * RICHNESS_PER_ENTITY_ID + (f.rawResponseBody?.length ?? 0)
+
 export class CapturedWireVault implements CapturedWireVaultPort {
   private readonly frames = new Map<string, CapturedWireFrame>()
   private readonly links = new Map<string, CausalReadbackLink[]>()
   private readonly listeners = new Set<(frame: CapturedWireFrame) => void>()
+  /** O(1) host `broker_exchanges.id` -> `captureId` index (`getById` resolves both id spaces). */
+  private readonly byHostExchangeId = new Map<string, string>()
+  /** Tier 0a: successful frames captured before the session sealed Phase 0 (immune to probe churn). */
+  private readonly phase0Pinned = new Set<string>()
+  /** Tier 0b: the one richest replayable 2xx frame per `(persona, origin, OperationKey)`. */
+  private readonly canonical = new Map<string, string>()
+  private readonly canonicalIds = new Set<string>()
+  private phase0Sealed = false
+  private phase0Evictions = 0
+  private hostIdsIndexed = 0
   /** Recent successful mutations (oldest first), pruned by `CAUSAL_READBACK_WINDOW_MS` and eviction. */
   private recentMutations: CapturedWireFrame[] = []
   private readonly runtime: RuntimeEnv
@@ -365,12 +399,25 @@ export class CapturedWireVault implements CapturedWireVaultPort {
     this.runId = id
   }
 
+  /**
+   * Seal Phase 0 (idempotent): every successful frame captured so far stays pinned in Tier 0; later frames are Tier 1
+   * (ephemeral probe churn) unless they become their template's canonical frame. Returns the Phase-0 pinned count.
+   */
+  sealPhase0(): number {
+    this.phase0Sealed = true
+    return this.phase0Pinned.size
+  }
+
   /** Run teardown: drop every frame and refuse further captures (fail-closed). */
   dispose(): void {
     this.closed = true
     this.listeners.clear()
     this.frames.clear()
     this.links.clear()
+    this.byHostExchangeId.clear()
+    this.phase0Pinned.clear()
+    this.canonical.clear()
+    this.canonicalIds.clear()
     this.recentMutations = []
     this.bytes = 0
   }
@@ -456,6 +503,7 @@ export class CapturedWireVault implements CapturedWireVaultPort {
     this.frames.set(frame.captureId, frame)
     this.bytes += frameBytes(frame)
     this.captured += 1
+    this.indexTiers(frame, this.phase0Sealed ? 'live' : 'phase0')
     this.linkCausal(frame)
     this.evictOverBudget()
     for (const fn of this.listeners) {
@@ -505,18 +553,59 @@ export class CapturedWireVault implements CapturedWireVaultPort {
     }
   }
 
+  /** Host-id index + Tier-0 membership (Phase-0 pin, canonical richest frame per template key). */
+  private indexTiers(frame: CapturedWireFrame, source: CapturedWireSource): void {
+    if (frame.hostExchangeId) {
+      this.byHostExchangeId.set(frame.hostExchangeId, frame.captureId)
+      this.hostIdsIndexed += 1
+    }
+    if (source === 'phase0' && is2xx(frame.status)) this.phase0Pinned.add(frame.captureId)
+    if (!replayable(frame)) return
+    const key = templateKeyOf(frame)
+    const prior = this.frames.get(this.canonical.get(key) ?? '')
+    if (prior && richnessOf(prior) >= richnessOf(frame)) return
+    if (prior) this.canonicalIds.delete(prior.captureId)
+    this.canonical.set(key, frame.captureId)
+    this.canonicalIds.add(frame.captureId)
+  }
+
+  private isTier0(id: string): boolean {
+    return this.phase0Pinned.has(id) || this.canonicalIds.has(id)
+  }
+
+  private drop(id: string, frame: CapturedWireFrame): void {
+    this.frames.delete(id)
+    this.links.delete(id)
+    this.bytes -= frameBytes(frame)
+    this.evicted += 1
+    if (frame.hostExchangeId && this.byHostExchangeId.get(frame.hostExchangeId) === id)
+      this.byHostExchangeId.delete(frame.hostExchangeId)
+    if (this.phase0Pinned.delete(id)) this.phase0Evictions += 1
+    if (this.canonicalIds.delete(id)) this.canonical.delete(templateKeyOf(frame))
+  }
+
+  /**
+   * 2-tier template-pinned eviction: Tier-1 duplicates (oldest first) go once the vault exceeds its budget; Tier 0
+   * (Phase-0 pins, then canonical templates) is touched only past the hard pinned ceiling, canonical-only frames
+   * before Phase-0 frames (each Phase-0 loss counted in `vault.phase0_evictions`).
+   */
   private evictOverBudget(): void {
+    if (this.bytes <= CAPTURED_WIRE_VAULT_MAX_BYTES) return
     for (const [id, frame] of this.frames) {
       if (this.bytes <= CAPTURED_WIRE_VAULT_MAX_BYTES || this.frames.size <= 1) break
-      this.frames.delete(id)
-      this.links.delete(id)
-      this.bytes -= frameBytes(frame)
-      this.evicted += 1
+      if (!this.isTier0(id)) this.drop(id, frame)
+    }
+    for (const phase0Pass of [false, true]) {
+      for (const [id, frame] of this.frames) {
+        if (this.bytes <= PINNED_VAULT_MAX_BYTES || this.frames.size <= 1) return
+        if (this.phase0Pinned.has(id) === phase0Pass) this.drop(id, frame)
+      }
     }
   }
 
+  /** Resolve a Plane-1 `captureId` (`cw-…`) OR the host exchange id it was recorded under. */
   getById(captureId: string): CapturedWireFrame | undefined {
-    return this.frames.get(captureId)
+    return this.frames.get(captureId) ?? this.frames.get(this.byHostExchangeId.get(captureId) ?? '')
   }
 
   /** Frames a replay can reproduce exactly: untruncated path + request body, non-5xx, non-auth-failure status. */
@@ -543,8 +632,11 @@ export class CapturedWireVault implements CapturedWireVaultPort {
     return (this.links.get(captureId) ?? []).filter(link => this.frames.has(link.readbackId))
   }
 
-  snapshotCounters(): CapturedWireVaultCounters {
+  snapshotCounters(): CapturedWireVaultCounters & CapturedWireVaultTierCounters {
     return Object.freeze({
+      'vault.phase0_evictions': this.phase0Evictions,
+      'vault.host_exchange_id_indexed': this.hostIdsIndexed,
+      'vault.frames_pinned': new Set([...this.phase0Pinned, ...this.canonicalIds]).size,
       'autorize.vault.bound': this.runId ? 1 : 0,
       'autorize.harvest.wire_frames_captured': this.captured,
       'autorize.vault.frames_retained': this.frames.size,
@@ -554,4 +646,16 @@ export class CapturedWireVault implements CapturedWireVaultPort {
       'autorize.vault.bytes_retained': this.bytes,
     })
   }
+}
+
+/** Seal the run vault's Phase-0 tier (structural port: a non-engine vault has no tiers and pins nothing). */
+export function sealCapturedWirePhase0(vault: CapturedWireVaultPort): number {
+  return vault instanceof CapturedWireVault ? vault.sealPhase0() : 0
+}
+
+/** Tier telemetry of the run vault (`null` for a non-engine port implementation). */
+export function capturedWireTierCounters(
+  vault: CapturedWireVaultPort,
+): CapturedWireVaultTierCounters | null {
+  return vault instanceof CapturedWireVault ? vault.snapshotCounters() : null
 }

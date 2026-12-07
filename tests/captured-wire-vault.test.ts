@@ -275,6 +275,7 @@ test('M -> R causal readback links by shared entity id and by route family', () 
 
 test('listReplayable / listTemplates / counters; byte guard evicts oldest frames and counts them', () => {
   const vault = new CapturedWireVault()
+  vault.sealPhase0() // live probe churn (Tier 1): Phase-0 pins are covered by the multiplexed seeding suite
   const big = 'x'.repeat(60 * 1024)
   for (let i = 0; i < 400; i += 1)
     vault.record({
