@@ -7,6 +7,7 @@ import {
   promotedFindingDriftSql,
 } from '../core/dedup/finding-codec.ts'
 import { validateCitingColumnsAgainstTables } from '../evidence-citations.ts'
+import { FUNNEL_LEDGER_TABLE_COLUMNS } from './repos/run-funnel-ledger.ts'
 import * as tables from './schema.ts'
 import type { MigrationContext } from './store-session.ts'
 
@@ -162,6 +163,16 @@ export function verifyStoreSchema(client: DatabaseSync): void {
         drift.push(`unexpected column "${config.name}.${colName}"`)
       }
     }
+  }
+
+  // Additive lazy funnel-ledger tables (`static_surface_rows`, `swarm_unit_ledger`): exact columns once created.
+  for (const [table, columns] of Object.entries(FUNNEL_LEDGER_TABLE_COLUMNS)) {
+    const live = (
+      client.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+    ).map(r => r.name)
+    if (live.length === 0) continue // created on the run's first funnel write
+    for (const c of columns) if (!live.includes(c)) drift.push(`missing column "${table}.${c}"`)
+    for (const c of live) if (!columns.includes(c)) drift.push(`unexpected column "${table}.${c}"`)
   }
 
   for (const violation of validateCitingColumnsAgainstTables(schemaTables)) {
