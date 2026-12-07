@@ -29,6 +29,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'AUDITOR_REFUSAL_TARGET_LIMIT',
   'AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX',
   'AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS',
+  'AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY',
   'ASSISTANT_TURN_THINKING_MAX_CHARS',
   'BRANCH_COMPACTION_BUDGET',
   'BRANCH_ECONOMY_DEFAULTS',
@@ -146,6 +147,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'MAX_SERVER_ACTION_BIND_DEPTH',
   'SINK_REACH_FANOUT_MAX',
   'TEMPLATE_SINK_SCAN_BUDGETS',
+  'TEMPLATE_SLICE_HEADER_BUDGETS',
   'APP_KNOWLEDGE_BRIEFING_MAX_CHARS',
   'OPENAPI_DECLARED_OPERATIONS_MAX',
   // C24 Autorize: Plane-1 vault & harvest navigation ceilings
@@ -354,6 +356,7 @@ test('swarm family-steering, blueprint shape, and captured-readback ceilings rid
   for (const key of [
     'AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX',
     'AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS',
+    'AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY',
     'SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS',
     'WITNESS_CAPTURED_READBACK_MAX_CANDIDATES',
   ] as const) {
@@ -362,6 +365,14 @@ test('swarm family-steering, blueprint shape, and captured-readback ceilings rid
   }
   assert.equal(budgets.WITNESS_CAPTURED_READBACK_MAX_CANDIDATES, 128)
   assert.equal(budgets.TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate, 4)
+  assert.equal(budgets.TEMPLATE_SLICE_HEADER_BUDGETS, swarmBudgets.TEMPLATE_SLICE_HEADER_BUDGETS)
+  assert.deepEqual(budgets.TEMPLATE_SLICE_HEADER_BUDGETS, {
+    prolog: 6,
+    prologLead: 2,
+    plainProlog: 4,
+    opener: 1,
+    entry: 3,
+  })
 })
 
 test('witness replay recovery + RSC Flight projection ceilings live in the witness budgets module and ride the facade', () => {

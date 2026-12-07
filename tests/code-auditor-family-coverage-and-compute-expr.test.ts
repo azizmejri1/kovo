@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import {
   AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
   AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
+  AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY,
   SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
@@ -453,7 +454,7 @@ describe('sink family coverage primitives', () => {
       requestShapeHint: 'GET query params: q=<expr>',
       unboundParams: ['q', 'r', 's'],
     })
-    // A projected (same-space) route ranks below the exact free-hint route despite its concrete dispatch guard.
+    // A crawled same-space route with a concrete dispatch guard outranks the exact free-hint route.
     const guarded: CompiledSinkHypothesis = { ...TEMPLATE, routeMatchTier: 2 }
     const unrouted = hyp({
       id: 'h_unrouted',
@@ -472,23 +473,144 @@ describe('sink family coverage primitives', () => {
     const tpl = t.seeds.filter(s => s.family === 'expression_eval')
     assert.deepEqual(
       tpl.map(s => s.operationKey),
-      ['http:GET /app/view/SpaceA/Free', 'http:GET /app/view/SpaceA/DocEntry'],
-      'riskiest first, then the concrete dispatch-guarded hypothesis',
+      ['http:GET /app/view/SpaceA/DocEntry'],
+      'the dispatch-guarded hypothesis is the riskiest (one seed, deduped)',
     )
-    assert.equal(tpl[1]?.requestShapeHint, SHAPE)
+    assert.equal(tpl[0]?.requestShapeHint, SHAPE)
     const one = unauditedFamilyTargets(k, new Set(), new Set(), 1)
     assert.deepEqual([one.shown, one.totalFamilies, one.overflow, one.truncated], [1, 2, 1, true])
-    const read = unauditedFamilyTargets(
+    const touched = unauditedFamilyTargets(
       k,
       new Set(['src/api/reports.ts']),
       new Set(['expression_eval']),
       3,
     )
-    assert.equal(
-      read.totalFamilies,
-      0,
-      'a read entrypoint and an emitted family both count as touched',
+    assert.deepEqual(
+      [touched.families, touched.keys],
+      [['expression_eval'], ['expression_eval:guarded']],
+      'an emitted family still surfaces its unread dispatch-guarded sink',
     )
+    const read = unauditedFamilyTargets(
+      k,
+      new Set(['src/api/reports.ts', TEMPLATE_FILE]),
+      new Set(['expression_eval']),
+      3,
+    )
+    assert.equal(read.totalFamilies, 0, 'a read entrypoint / guarded sink and an emitted family')
+  })
+})
+
+describe('residual dispatch-guarded sink coverage (one unguarded blueprint never satisfies the family)', () => {
+  const FREE_FILE = 'templates/SpaceA/Free.xml'
+  const free = hyp({
+    id: 'h_free',
+    family: 'expression_eval',
+    kind: 'template_expression_eval',
+    file: FREE_FILE,
+    operationKey: 'http:GET /app/view/SpaceA/Free',
+    requestShapeHint: 'GET query params: q=<expr>',
+    unboundParams: ['q'],
+    routeMatchTier: 3,
+  })
+  const guarded: CompiledSinkHypothesis = { ...TEMPLATE, routeMatchTier: 2 }
+  const fam = new Set(['expression_eval'])
+  const residual = (
+    hs: readonly CompiledSinkHypothesis[],
+    readFiles: readonly string[],
+    emitted: { files?: readonly string[]; routes?: readonly string[] } = {},
+  ) =>
+    unauditedFamilyTargets(knowledgeOf(hs), new Set(readFiles), fam, 3, {
+      files: new Set(emitted.files ?? []),
+      routes: new Set(emitted.routes ?? []),
+    })
+
+  it('surfaces the unread guarded sink, not the already-audited unguarded one', () => {
+    const t = residual([free, guarded], [FREE_FILE], { files: [FREE_FILE] })
+    assert.deepEqual(t.keys, ['expression_eval:guarded'])
+    assert.deepEqual(
+      t.seeds.map(s => s.operationKey),
+      ['http:GET /app/view/SpaceA/DocEntry'],
+    )
+  })
+
+  it('clears on a read of either file, an emitted sink / entry file, the primary or an alternate route', () => {
+    const cleared: [string, ReturnType<typeof residual>][] = [
+      ['read entry', residual([free, guarded], ['src/app/ViewAction.java'])],
+      ['read sink', residual([free, guarded], [`./${TEMPLATE_FILE}`])],
+      ['emit sink file', residual([free, guarded], [], { files: [TEMPLATE_FILE] })],
+      ['emit entry file', residual([free, guarded], [], { files: ['src/app/ViewAction.java'] })],
+      [
+        'primary route',
+        residual([free, guarded], [], { routes: ['GET /app/view/SpaceA/DocEntry'] }),
+      ],
+      [
+        'alternate route',
+        residual([free, guarded], [], { routes: ['GET /app/get/SpaceA/DocEntry'] }),
+      ],
+    ]
+    for (const [label, t] of cleared) assert.equal(t.totalFamilies, 0, label)
+    assert.equal(
+      residual([free, guarded], [], { routes: ['POST /app/get/SpaceA/DocEntry'] }).totalFamilies,
+      1,
+      'a different method is not the listed alternate route',
+    )
+  })
+
+  it('speculative (projected) and offline guarded sinks never raise a residual reminder', () => {
+    const projected: CompiledSinkHypothesis = { ...TEMPLATE, id: 'h_p', routeMatchTier: 1 }
+    const offline: CompiledSinkHypothesis = {
+      ...TEMPLATE,
+      id: 'h_o',
+      operationKey: `template:${TEMPLATE_FILE}`,
+      routeMatchTier: 0,
+    }
+    assert.equal(residual([free, projected, offline], [FREE_FILE]).totalFamilies, 0)
+  })
+
+  it('caps guarded seeds per family with explicit overflow / truncated (never silent)', () => {
+    const many = Array.from({ length: AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY + 2 }, (_, i) => ({
+      ...guarded,
+      id: `h_g${i}`,
+      file: `templates/SpaceA/G${i}.xml`,
+      entrypointFile: `templates/SpaceA/G${i}.xml`,
+      operationKey: `http:GET /app/view/SpaceA/G${i}`,
+      requestShapeHint: 'GET query params: fmt=feed, q=<expr>',
+    }))
+    const t = residual([free, ...many], [FREE_FILE])
+    assert.equal(t.seeds.length, AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY)
+    assert.deepEqual([t.totalFamilies, t.overflow, t.truncated], [1, 2, true])
+  })
+
+  it('live loop: reminder + one refusal name the guarded sink; a clean-twin read clears both', async () => {
+    const k = knowledgeOf([AUTH, free, guarded])
+    const { requests, results, events, summary, enqueued } = await runAuditor(k, async req => {
+      switch (req.turn) {
+        case 1:
+          return {
+            actions: [bp('missing_authentication', 'POST', '/api/upload', 'src/api/upload.ts', 1)],
+          }
+        case 2:
+          return { actions: [bp('ssti', 'GET', '/app/view/SpaceA/Free', FREE_FILE, 2)] }
+        case 3:
+          return { actions: [{ tool: 'complete', callId: 'c3', reason: 'done' }] }
+        case 4:
+          return { actions: [{ tool: 'read_source', callId: 'r', path: TEMPLATE_FILE }] }
+        default:
+          return { actions: [{ tool: 'complete', callId: `c${req.turn}`, reason: 'done' }] }
+      }
+    })
+    const reminder = live(requests[2]!)
+    assert.ok(reminder.includes('expression_eval [unread dispatch-guarded] ('), reminder)
+    assert.ok(reminder.includes(`[request shape: ${SHAPE}]`))
+    assert.ok(!reminder.includes('SpaceA/Free @'), 'the audited unguarded sink is not cited')
+    const refusal = results.find(r => r.includes('PREMATURE_COMPLETE'))
+    assert.ok(refusal?.includes('http:GET /app/view/SpaceA/DocEntry'), refusal ?? '')
+    assert.ok(!live(requests[4]!).includes('Unaudited live-bound'), 'the read clears the reminder')
+    assert.equal(summary.stopReason, 'complete')
+    assert.equal(summary.turnsUsed, 5)
+    assert.equal(enqueued.length, 2, 'no blueprint is forced for a refuted clean twin')
+    const nudges = events.filter(e => e.kind === FAMILY_COVERAGE_NUDGE_EVENT)
+    assert.equal(nudges.length, 1, 'the guarded surface key is reported once')
   })
 })
 

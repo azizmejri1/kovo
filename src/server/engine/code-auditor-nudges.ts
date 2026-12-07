@@ -7,19 +7,23 @@
  * premature `complete()` refusal. Every rendered seed carries only `kind`, `operationKey` and `file:line` (zero source
  * text), and the nudge cadence is a checkpoint, never a turn cap.
  */
-import {
-  AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
-  AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
-} from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import {
   isLiveBoundOperation,
   requestShapeHintRank,
+  routeMatchTierOf,
 } from '../discovery/audit/sink-hypothesis-slices.ts'
+import {
+  ALTERNATE_ROUTES_HINT_MARKER,
+  ROUTE_MATCH_TIER,
+} from '../discovery/audit/sink-template-compile.ts'
 import {
   AUDITOR_DRY_STREAK_NUDGE_TURNS,
   AUDITOR_NUDGE_SEED_LIMIT,
   AUDITOR_REFUSAL_TARGET_LIMIT,
+  AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
+  AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
+  AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY,
 } from '../run-safety-budgets.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
@@ -171,6 +175,7 @@ export function dryStreakNudge(
   turnsSinceEmit: number,
   emitted: number,
   emittedFamilies: ReadonlySet<string>,
+  emittedTargets?: EmittedTargets,
 ): DryStreakNudge {
   if (emitted > 0) {
     const text =
@@ -182,6 +187,7 @@ export function dryStreakNudge(
       readFiles,
       emittedFamilies,
       AUDITOR_NUDGE_SEED_LIMIT,
+      emittedTargets,
     )
     if (untouched.totalFamilies === 0) return { text, totalUnreadSeeds: 0, truncated: false }
     return {
@@ -264,39 +270,112 @@ export function emittedSinkFamiliesForBlueprint(
   return [...out]
 }
 
+/** Sink files (`sinkFile`) and `METHOD /path` routes accepted blueprints already cover. */
+export interface EmittedTargets {
+  readonly files?: ReadonlySet<string>
+  readonly routes?: ReadonlySet<string>
+}
+const NO_TARGETS: ReadonlySet<string> = new Set()
+
+/** Record an accepted blueprint's normalized sink file and `METHOD /path` route. */
+export function recordEmittedTargets(
+  state: { readonly emittedFiles: Set<string>; readonly emittedRoutes: Set<string> },
+  bp: { readonly sinkFile: string; readonly method: string; readonly endpoint: string },
+): void {
+  state.emittedFiles.add(normPath(bp.sinkFile))
+  state.emittedRoutes.add(`${bp.method.toUpperCase()} ${bp.endpoint}`)
+}
+
+const isHypothesisRead = (h: CompiledSinkHypothesis, readFiles: ReadonlySet<string>): boolean =>
+  wasRead(readFiles, h.file) || wasRead(readFiles, h.entrypointFile)
+
+/** `GET /a`, `GET /b` from the compiled `alternate routes: /a, /b` request-shape segment (structural delimiter). */
+const alternateRoutesOf = (h: CompiledSinkHypothesis): string[] => {
+  const hint = h.requestShapeHint ?? ''
+  const at = hint.indexOf(ALTERNATE_ROUTES_HINT_MARKER)
+  if (at < 0) return []
+  const tail = hint.slice(at + ALTERNATE_ROUTES_HINT_MARKER.length).split(';')[0] ?? ''
+  return tail
+    .split(',')
+    .map(r => r.trim())
+    .filter(r => r.startsWith('/'))
+    .map(r => `GET ${r}`)
+}
+
+/** A blueprint already covers the hypothesis: its sink / entry file, its primary route or a listed alternate route. */
+const isHypothesisEmitted = (h: CompiledSinkHypothesis, t: EmittedTargets | undefined): boolean => {
+  const files = t?.files ?? NO_TARGETS
+  const routes = t?.routes ?? NO_TARGETS
+  return (
+    wasRead(files, h.file) ||
+    wasRead(files, h.entrypointFile) ||
+    routes.has(operationRouteKey(h.operationKey)) ||
+    alternateRoutesOf(h).some(r => routes.has(r))
+  )
+}
+
+/** Crawled-space (exact / same-space) live route carrying a concrete `k=v` dispatch guard. */
+const isCrawledConcreteGuarded = (h: CompiledSinkHypothesis): boolean =>
+  isLiveBoundOperation(h.operationKey) &&
+  routeMatchTierOf(h) >= ROUTE_MATCH_TIER.same_space &&
+  requestShapeHintRank(h.requestShapeHint) === 2
+
+interface FamilyTargetGroup {
+  readonly family: string
+  /** Surface dedupe key: `family` (untouched) or `family:guarded` (residual dispatch-guarded sinks). */
+  readonly key: string
+  readonly hyps: readonly CompiledSinkHypothesis[]
+  /** Unread guarded sinks hidden by `AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY`. */
+  readonly hidden: number
+}
+
 /**
- * Live-bound sink families the auditor has not touched (no blueprint of the family, none of its hypotheses' files
- * read), in surface order. Each shown family carries its riskiest hypothesis plus its best concrete dispatch-guarded
- * one when distinct; at most `limit` families are shown (`overflow` / `truncated` count the rest, never silent).
+ * Live-bound sink families the auditor has not covered, in surface (risk) order: untouched families first (no
+ * blueprint of the family, none of its hypotheses' files read; seeds = riskiest + best dispatch-guarded member), then
+ * touched families that still hold unread, un-emitted crawled-space concrete dispatch-guarded sinks (one unguarded
+ * blueprint never satisfies the guarded branches; at most `AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY` seeds each).
+ * At most `limit` families are shown; `overflow` / `truncated` count hidden families and hidden guarded seeds.
  */
 export function unauditedFamilyTargets(
   knowledge: AppKnowledgeIndex,
   readFiles: ReadonlySet<string>,
   emittedFamilies: ReadonlySet<string>,
   limit: number,
+  emittedTargets?: EmittedTargets,
 ) {
   const byFamily = new Map<string, CompiledSinkHypothesis[]>()
   for (const h of knowledge.surface.sinkHypotheses)
     if (isLiveBoundOperation(h.operationKey))
       byFamily.set(h.family, [...(byFamily.get(h.family) ?? []), h])
-  const untouched = [...byFamily].filter(
-    ([family, hs]) =>
-      !emittedFamilies.has(family) &&
-      !hs.some(h => wasRead(readFiles, h.file) || wasRead(readFiles, h.entrypointFile)),
-  )
-  const shownGroups = untouched.slice(0, Math.max(0, limit))
-  const seeds = shownGroups.flatMap(([, hs]) => {
-    // Surface order is already risk-ranked within a family: the first member is the riskiest.
-    const pair = [hs[0], hs.find(h => requestShapeHintRank(h.requestShapeHint) === 2)]
-    return pair
-      .filter((h, i): h is CompiledSinkHypothesis => !!h && pair.indexOf(h) === i)
-      .map(seedOf)
-  })
-  const overflow = untouched.length - shownGroups.length
+  const untouched: FamilyTargetGroup[] = []
+  const residual: FamilyTargetGroup[] = []
+  for (const [family, hs] of byFamily) {
+    if (!emittedFamilies.has(family) && !hs.some(h => isHypothesisRead(h, readFiles))) {
+      // Surface order is already risk-ranked within a family: the first member is the riskiest.
+      const pair = [hs[0], hs.find(h => requestShapeHintRank(h.requestShapeHint) === 2)]
+      const hyps = pair.filter((h, i): h is CompiledSinkHypothesis => !!h && pair.indexOf(h) === i)
+      untouched.push({ family, key: family, hyps, hidden: 0 })
+      continue
+    }
+    const unread = hs.filter(
+      h =>
+        isCrawledConcreteGuarded(h) &&
+        !isHypothesisRead(h, readFiles) &&
+        !isHypothesisEmitted(h, emittedTargets),
+    )
+    const hyps = unread.slice(0, AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY)
+    if (hyps.length > 0)
+      residual.push({ family, key: `${family}:guarded`, hyps, hidden: unread.length - hyps.length })
+  }
+  const all = [...untouched, ...residual]
+  const shownGroups = all.slice(0, Math.max(0, limit))
+  const hiddenSeeds = shownGroups.reduce((n, g) => n + g.hidden, 0)
+  const overflow = all.length - shownGroups.length + hiddenSeeds
   return {
-    families: shownGroups.map(([family]) => family),
-    totalFamilies: untouched.length,
-    seeds,
+    families: shownGroups.map(g => g.family),
+    keys: shownGroups.map(g => g.key),
+    totalFamilies: all.length,
+    seeds: shownGroups.flatMap(g => g.hyps.map(seedOf)),
     shown: shownGroups.length,
     overflow,
     truncated: overflow > 0,
@@ -308,8 +387,8 @@ type FamilyTargets = ReturnType<typeof unauditedFamilyTargets>
 const renderFamilyTargets = (t: FamilyTargets): string =>
   `Unaudited live-bound sink families: ${t.families
     .map(
-      f =>
-        `${f} (${t.seeds
+      (f, i) =>
+        `${f}${t.keys[i] !== f ? ' [unread dispatch-guarded]' : ''} (${t.seeds
           .filter(s => s.family === f)
           .map(renderSeed)
           .join('; ')})`,
@@ -325,9 +404,17 @@ export interface FamilyCoverageState {
   readonly readFiles: ReadonlySet<string>
   /** Sink families covered by accepted blueprints (`emittedSinkFamiliesForBlueprint`). */
   readonly emittedFamilies: ReadonlySet<string>
-  /** Untouched families already reported on `swarm.code_auditor.family_coverage_nudge`. */
+  /** Sink files / `METHOD /path` routes of accepted blueprints (residual dispatch-guarded coverage). */
+  readonly emittedFiles?: ReadonlySet<string>
+  readonly emittedRoutes?: ReadonlySet<string>
+  /** Surface keys (`family` / `family:guarded`) already reported on `swarm.code_auditor.family_coverage_nudge`. */
   readonly surfacedFamilies: Set<string>
 }
+
+const emittedTargetsOf = (state: FamilyCoverageState): EmittedTargets => ({
+  ...(state.emittedFiles ? { files: state.emittedFiles } : {}),
+  ...(state.emittedRoutes ? { routes: state.emittedRoutes } : {}),
+})
 
 export const FAMILY_COVERAGE_NUDGE_EVENT = 'swarm.code_auditor.family_coverage_nudge'
 
@@ -345,9 +432,10 @@ export function familyCoverageReminder(
     state.readFiles,
     state.emittedFamilies,
     AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
+    emittedTargetsOf(state),
   )
   if (t.totalFamilies === 0) return null
-  const fresh = t.families.filter(f => !state.surfacedFamilies.has(f))
+  const fresh = t.keys.filter(f => !state.surfacedFamilies.has(f))
   for (const f of fresh) state.surfacedFamilies.add(f)
   const event = fresh.length
     ? {
@@ -374,6 +462,7 @@ export function unauditedFamilyRefusal(
     state.readFiles,
     state.emittedFamilies,
     AUDITOR_REFUSAL_TARGET_LIMIT,
+    emittedTargetsOf(state),
   )
   if (t.totalFamilies === 0) return null
   const reason =

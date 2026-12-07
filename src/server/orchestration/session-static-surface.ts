@@ -226,6 +226,7 @@ export function buildSessionStaticSurface(
         templateSitesUnrouted: sinkReport.templateSitesUnrouted,
         slicesDropped: sinkReport.slicesDropped,
         reachFanoutTruncated: sinkReport.reachFanoutTruncated,
+        sliceHeadersTruncated: sinkReport.sliceHeadersTruncated,
         scoped: allowedRelRoots !== null,
       },
     )

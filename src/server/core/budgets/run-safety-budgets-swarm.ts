@@ -50,6 +50,14 @@ export const AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX = 3
 export const AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS = 2
 
 /**
+ * Streaming Code Auditor residual guarded-sink steering: at most this many unread, un-emitted crawled-space concrete
+ * `k=v` dispatch-guarded sink hypotheses are named per already-touched family (one unguarded blueprint never satisfies
+ * a family's guarded branches). Display-only — never silent: the hidden remainder adds to the reminder's `overflow`
+ * (`…+N more via repo_search`) and sets `truncated` on `swarm.code_auditor.family_coverage_nudge`.
+ */
+export const AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY = 2
+
+/**
  * Exploit Blueprint unit brief: char ceiling of the rendered `Request shape:` line (dispatch guards + alternate routes).
  * Never silent: a longer shape renders an explicit `…[truncated]` suffix.
  */
@@ -61,3 +69,17 @@ export const SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS = 640
  * Captured frames are only request templates — the replayer re-executes the winner live in each isolated round.
  */
 export const WITNESS_CAPTURED_READBACK_MAX_CANDIDATES = 128
+
+/**
+ * Template sink hypothesis code-slice header line ceilings (`renderHypothesisCodeSlice`): own declared prolog (XML lead
+ * lines + trailing pre-body lines, or the first non-empty lines of a plain template), the nearest enclosing block opener
+ * and the multi-hop entry document's prolog. Never silent: a clipped header is counted per hypothesis under
+ * `sliceHeadersTruncated` and reported on `session.sink_compiler.hypotheses_bound`.
+ */
+export const TEMPLATE_SLICE_HEADER_BUDGETS = {
+  prolog: 6,
+  prologLead: 2,
+  plainProlog: 4,
+  opener: 1,
+  entry: 3,
+} as const

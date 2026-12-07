@@ -238,7 +238,10 @@ export type RouteMatchTier = (typeof ROUTE_MATCH_TIER)[keyof typeof ROUTE_MATCH_
 type LiveRoutes = { readonly routes: readonly string[]; readonly tier: RouteMatchTier }
 const UNROUTED: LiveRoutes = { routes: [], tier: ROUTE_MATCH_TIER.unrouted }
 
-/** Live routes serving `entry` (best tier first): exact suffix, else sibling-prefix projection, else file match. */
+/**
+ * Live routes serving `entry` (best tier first): exact suffix (support-ranked, plus same-mount sibling-action
+ * projections as trailing alternates), else sibling-prefix projection, else file match.
+ */
 function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath[]): LiveRoutes {
   if (live.length === 0) return UNROUTED
   const suffix = coordSuffix(entry)
@@ -246,8 +249,6 @@ function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath
   const exactly = (routes: string[]): LiveRoutes =>
     routes.length > 0 ? { routes, tier: ROUTE_MATCH_TIER.exact } : UNROUTED
   if (suffix) {
-    const exact = live.filter(p => p.path === suffix || p.path.endsWith(suffix)).map(p => p.path)
-    if (exact.length > 0) return exactly(sorted(exact))
     const space = suffix.slice(0, suffix.lastIndexOf('/'))
     const crawled = (prefix: string): boolean =>
       live.some(p => p.path === `${prefix}${space}` || p.path.startsWith(`${prefix}${space}/`))
@@ -263,6 +264,17 @@ function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath
         support: support(prefix),
       }))
       .sort((a, b) => Number(b.same) - Number(a.same) || b.support - a.support)
+    const exact = sorted(
+      live.filter(p => p.path === suffix || p.path.endsWith(suffix)).map(p => p.path),
+    )
+    if (exact.length > 0) {
+      // Exact hits rank by the live support of their own prefix; same-mount sibling actions trail as alternates.
+      const supportOf = (path: string): number =>
+        support(path.slice(0, path.length - suffix.length))
+      const hits = [...exact].sort((a, b) => supportOf(b) - supportOf(a))
+      const seen = new Set(hits)
+      return exactly([...hits, ...ranked.map(r => r.route).filter(r => !seen.has(r))])
+    }
     if (ranked.length === 0) return UNROUTED
     const tier = ranked[0]!.same ? ROUTE_MATCH_TIER.same_space : ROUTE_MATCH_TIER.projected
     return { routes: ranked.map(r => r.route), tier }
@@ -273,6 +285,9 @@ function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath
   const tails = [`/${file}`, ...(segs.length > 1 ? [`/${segs.at(-2)}/${stem}`] : [])]
   return exactly(sorted(live.filter(p => tails.some(t => p.path.endsWith(t))).map(p => p.path)))
 }
+
+/** Structural delimiter of the extra live routes inside a compiled request-shape hint (`shapeHintOf`). */
+export const ALTERNATE_ROUTES_HINT_MARKER = 'alternate routes:'
 
 /** `GET query params: k=v, p=<expr>; alternate routes: /a` (dispatch guards, root parameters, extra live routes). */
 function shapeHintOf(
@@ -285,7 +300,7 @@ function shapeHintOf(
   const params = [...guards, ...extra]
   const parts = [
     params.length > 0 ? `GET query params: ${params.join(', ')}` : '',
-    alternates.length > 0 ? `alternate routes: ${alternates.join(', ')}` : '',
+    alternates.length > 0 ? `${ALTERNATE_ROUTES_HINT_MARKER} ${alternates.join(', ')}` : '',
   ].filter(Boolean)
   return parts.length > 0 ? parts.join('; ') : undefined
 }
@@ -305,13 +320,13 @@ export interface CompiledTemplateSite extends TemplateSite {
 export const UNROUTED_TEMPLATE_OPERATION_PREFIX = 'template:'
 export interface TemplateCompileResult {
   readonly sites: readonly CompiledTemplateSite[]
-  /** Text of the sink-bearing template documents only (code-slice source). */
+  /** Text of the sink-bearing and entry template documents only (code-slice source). */
   readonly files: ReadonlyMap<string, string>
   /** Any ceiling below was hit (`walkTruncated || bindTruncated`). */
   readonly truncated: boolean
   /** Template walk hit its file / byte ceiling (later documents were never read). */
   readonly walkTruncated: boolean
-  /** Include-hop, include fan-out, macro-closure or live-route fan-out ceiling was hit while binding a site. */
+  /** Include-hop, include fan-out, macro-closure, live-route or merged-alternate fan-out ceiling hit while binding. */
   readonly bindTruncated: boolean
   /** Template documents skipped for exceeding the per-file byte ceiling (never scanned). */
   readonly oversizeSkipped: number
@@ -330,7 +345,10 @@ type TemplateSiteDraft = Pick<
  * One site per `(operationKey, kind)`: a document printing the same caller data N times is ONE lead, never N lane slots.
  * Representative: best route tier, then dispatch-guarded, then earliest `file:line`; unbound names and guards merge.
  */
-function dedupeByOperation(drafts: readonly TemplateSiteDraft[]): CompiledTemplateSite[] {
+function dedupeByOperation(
+  drafts: readonly TemplateSiteDraft[],
+  maxRoutes: number,
+): { readonly sites: CompiledTemplateSite[]; readonly truncated: boolean } {
   const rank = (a: TemplateSiteDraft, b: TemplateSiteDraft): number =>
     b.routeMatchTier - a.routeMatchTier ||
     Number(b.guards.length > 0) - Number(a.guards.length > 0) ||
@@ -341,13 +359,20 @@ function dedupeByOperation(drafts: readonly TemplateSiteDraft[]): CompiledTempla
     const key = `${d.operationKey}|${d.site.kind}`
     groups.set(key, [...(groups.get(key) ?? []), d])
   }
-  return [...groups.values()].map(group => {
+  let truncated = false
+  const sites = [...groups.values()].map(group => {
     const [rep, ...rest] = [...group].sort(rank)
-    const { site, alternates } = rep!
+    const { site } = rep!
     const { entrypointFile, entrypointLine, hops, operationKey, routeMatchTier } = rep!
     const binding = { entrypointFile, entrypointLine, hops, operationKey, routeMatchTier }
     const guards = [...new Set(group.flatMap(d => d.guards))]
     const unbound = [...new Set([site, ...rest.map(d => d.site)].flatMap(x => x.unbound))]
+    // Alternates merge across the group (never only the representative's); the primary route is never an alternate.
+    const primary = operationKey.slice(operationKey.indexOf(' ') + 1)
+    const merged = [...new Set(group.flatMap(d => d.alternates))].filter(r => r !== primary)
+    const alternates = merged.slice(0, Math.max(0, maxRoutes - 1))
+    // A merged-alternate cut is live-route fan-out truncation too (never silent: ORs into `bindTruncated`).
+    truncated ||= merged.length > alternates.length
     const hint = shapeHintOf(guards, unbound, alternates)
     return {
       ...site,
@@ -357,6 +382,7 @@ function dedupeByOperation(drafts: readonly TemplateSiteDraft[]): CompiledTempla
       ...(hint ? { requestShapeHint: hint } : {}),
     }
   })
+  return { sites, truncated }
 }
 
 /** Template documents under the deployed roots, walked with the obligation scan budgets (bounded, total). */
@@ -379,6 +405,7 @@ export function compileTemplateSites(input: {
   const files = [...walked.files].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
   const scans = files.map(f => ({ text: f.text, ...scanTemplateDoc(f.rel, f.text) }))
   const idx = indexDocs(scans.map(s => s.doc))
+  const textOf = new Map<TemplateDoc, string>(scans.map(s => [s.doc, s.text]))
   const live = (input.livePaths ?? []).map(normLive)
   const maxRoutes = rsb.TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
   const routesOf = new Map<TemplateDoc, LiveRoutes>()
@@ -397,6 +424,9 @@ export function compileTemplateSites(input: {
       // Live-route fan-out past the budget is structured truncation telemetry, like include callers/hops.
       bindTruncated ||= b.truncated || routes.length > maxRoutes
       texts.set(site.file, scan.text)
+      // The entry document's header (multi-hop code slices); already read by the walk, zero extra I/O.
+      const entryText = textOf.get(b.doc)
+      if (entryText !== undefined) texts.set(b.doc.rel, entryText)
       const offline = `${UNROUTED_TEMPLATE_OPERATION_PREFIX}${b.doc.rel}`
       raw.push({
         site,
@@ -410,7 +440,9 @@ export function compileTemplateSites(input: {
       })
     }
   }
-  const sites = dedupeByOperation(raw)
+  const deduped = dedupeByOperation(raw, maxRoutes)
+  const sites = deduped.sites
+  bindTruncated ||= deduped.truncated
   const walkTruncated = walked.truncated
   const truncated = walkTruncated || bindTruncated
   return { sites, files: texts, truncated, walkTruncated, bindTruncated, oversizeSkipped }
