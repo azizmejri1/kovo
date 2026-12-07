@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 94,
-    "totalBytes": 2804168,
+    "manifestFiles": 95,
+    "totalBytes": 2827368,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -113,7 +113,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/index.ts": {
-      "bytes": 13045,
+      "bytes": 13514,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
@@ -295,9 +295,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/protocol-state.ts": {
-      "bytes": 35651,
+      "bytes": 35650,
       "longLines": 0,
-      "maxLineLength": 127,
+      "maxLineLength": 142,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -305,6 +305,13 @@
       "bytes": 14830,
       "longLines": 0,
       "maxLineLength": 115,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/rotated-artifact-replay.ts": {
+      "bytes": 22731,
+      "longLines": 0,
+      "maxLineLength": 136,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

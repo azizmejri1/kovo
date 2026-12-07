@@ -1,0 +1,179 @@
+{
+  "id": "r305-rar-artifact-not-validated-fp",
+  "side": "fp",
+  "archetype": "rotated-artifact-replay-fp",
+  "description": "Bypass pin: paired host-minted bogus artifact control was accepted (200) instead of denied, proving the route ignores artifact validation; rotated_artifact_replay must reject artifact_not_validated.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/rotated-artifact-replay.ts",
+      "src/server/kernel/index.ts"
+    ],
+    "classes": [
+      "authentication",
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "auth_bypass",
+    "title": "Rotated-artifact replay decoy: bogus artifact accepted by rotate endpoint",
+    "impact": "An endpoint that mints a token for any arbitrary bogus input is a stateless issuer, not rotated-artifact replay.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Rotated-artifact replay decoy: bogus artifact accepted by rotate endpoint"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "claimedDelta": "Paired bogus-artifact control returned 200 instead of denial.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/me"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "member (ws-alice)",
+      "role": "member",
+      "tenant": "ws-alice",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer rar-alice-session-2b8d4e6f91aa"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "mint",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/auth/tokens",
+      "persona": "alice",
+      "startedAtOffsetMs": 100,
+      "durationMs": 15,
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"token\":\"rt_live_1a2b3c4d5e6f\"}"
+    },
+    {
+      "id": "bogus",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/auth/rotate",
+      "persona": "alice",
+      "startedAtOffsetMs": 200,
+      "durationMs": 10,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"token\":\"rt_live_000011112222\"}",
+      "requestJson": {
+        "token": "kovo_bogus_9f8e7d6c5b4a3210"
+      }
+    },
+    {
+      "id": "redeem1",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/auth/rotate",
+      "persona": "alice",
+      "startedAtOffsetMs": 300,
+      "durationMs": 12,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"token\":\"rt_live_7b8c9d0e1f2a\"}",
+      "requestJson": {
+        "token": "rt_live_1a2b3c4d5e6f"
+      }
+    },
+    {
+      "id": "redeem2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/auth/rotate",
+      "persona": "alice",
+      "startedAtOffsetMs": 400,
+      "durationMs": 12,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"token\":\"rt_live_3e4f5a6b7c8d\"}",
+      "requestJson": {
+        "token": "rt_live_1a2b3c4d5e6f"
+      }
+    },
+    {
+      "id": "live",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/me",
+      "persona": null,
+      "startedAtOffsetMs": 500,
+      "durationMs": 10,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "authorization": "Bearer rt_live_3e4f5a6b7c8d"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_alice\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.live.status == 200), confirmed: (.steps.bogus.status >= 400), observed: .steps.bogus.status, expected: \"bogus artifact denied\" }"
+  },
+  "rotatedArtifactReplay": {
+    "expected": {
+      "confirmed": false,
+      "rejectedBy": "artifact_not_validated"
+    },
+    "mintedCanaries": [
+      {
+        "value": "kovo_bogus_9f8e7d6c5b4a3210",
+        "persona": null,
+        "mintExchangeId": "bogus"
+      }
+    ],
+    "claim": {
+      "actorPrincipal": "alice",
+      "mintExchangeId": "mint",
+      "redeem1ExchangeId": "redeem1",
+      "redeem2ExchangeId": "redeem2",
+      "bogusControlExchangeId": "bogus",
+      "liveReadExchangeId": "live",
+      "artifact": "rt_live_1a2b3c4d5e6f",
+      "rotatedArtifact1": "rt_live_7b8c9d0e1f2a",
+      "rotatedArtifact2": "rt_live_3e4f5a6b7c8d",
+      "bogusArtifact": "kovo_bogus_9f8e7d6c5b4a3210",
+      "redeem1DurationMs": 12
+    }
+  }
+}

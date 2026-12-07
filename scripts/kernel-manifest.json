@@ -44,6 +44,7 @@
     "src/server/kernel/oracles/protocol-state-mass-premise.ts",
     "src/server/kernel/oracles/protocol-state.ts",
     "src/server/kernel/oracles/query-differential.ts",
+    "src/server/kernel/oracles/rotated-artifact-replay.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
     "src/server/kernel/oracles/signed-url-upload-policy.ts",
     "src/server/kernel/oracles/temporal-revocation.ts",
@@ -297,6 +298,7 @@
         "src/server/kernel/oracles/flow-canary.ts::re-export",
         "src/server/kernel/oracles/identity-binding.ts::re-export",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::re-export",
+        "src/server/kernel/oracles/rotated-artifact-replay.ts::re-export",
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
         "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
         "src/server/kernel/oracles/tenancy-canary.ts::re-export",
@@ -604,6 +606,16 @@
       ],
       "matchedExports": [
         "evaluateQueryDifferentialOracle"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/rotated-artifact-replay.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "evaluateRotatedArtifactReplayOracle"
       ],
       "reachableFrom": []
     },
