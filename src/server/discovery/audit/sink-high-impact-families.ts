@@ -1,0 +1,495 @@
+/**
+ * High-impact sink grammar for the `SinkHypothesisCompiler` (defensive white-box QA, `$0` LLM).
+ *
+ * One authoritative line-level classifier for the high-impact sink classes across the six stacks (TS/JS, Python, Go,
+ * Ruby, Java/Kotlin, PHP), plus dynamic SQL from `sink-family-sql-polyglot.ts`:
+ *   1. `template_eval`: template / expression / sandbox evaluation of runtime text (`vm` / `vm2` / `isolated-vm`,
+ *      Handlebars / EJS / Nunjucks / Liquid, Jinja2, Go `text/template`, ERB, SpEL / Velocity / Groovy, Twig);
+ *   2. `path_archive`: archive extraction (zip-slip shapes) and filesystem / upload paths built from request reads;
+ *   3. `command_exec`: shell / process execution of non-constant command text;
+ *   4. `outbound_fetch`: outbound fetchers (HTTP clients, headless browsers, PDF renderers) taking a request-derived URL;
+ *   5. `auth_state`: token / session state transitions bound to caller input or with signature checks disabled.
+ * Every table is framework / stdlib API grammar, never an application noun. Sites are `file:line class` leads only
+ * (no source text is copied); the compiler binds the ones a route reaches into `high_impact` hypotheses.
+ */
+import type ts from 'typescript'
+import * as dao from './data-access-obligations.ts'
+import type { ReachedFn } from './sink-callgraph-binder.ts'
+import * as sql from './sink-family-sql-polyglot.ts'
+import {
+  TEMPLATE_LANGUAGE_EXTS,
+  TEMPLATE_SKIP_FILENAMES,
+  templateSites,
+} from './sink-template-family.ts'
+
+export type SinkSiteClass =
+  | 'sql_interpolation'
+  | 'template_eval'
+  | 'command_exec'
+  | 'path_archive'
+  | 'outbound_fetch'
+  | 'auth_state'
+/** Potential CVSS band of a confirmed sink: code / command / query execution is critical, the rest high. */
+export type CvssPotentialTier = 'critical' | 'high'
+export interface SinkSite {
+  readonly sinkFile: string
+  readonly sinkLine: number
+  readonly sinkClass: SinkSiteClass
+}
+
+/** sink class -> [`high_impact` hypothesis kind, suggested kernel oracle, CVSS potential tier, summary label]. */
+const CLASS_META = {
+  sql_interpolation: ['raw_sql_text', 'sqli_boolean', 'critical', 'an interpolated SQL'],
+  template_eval: [
+    'sandbox_expression_eval',
+    'compute_expr',
+    'critical',
+    'a template / expression eval',
+  ],
+  command_exec: ['os_command_exec', 'compute_expr', 'critical', 'an OS command execution'],
+  path_archive: ['path_archive_write', 'path_traversal', 'high', 'a filesystem path / archive'],
+  outbound_fetch: ['outbound_fetch_url', 'ssrf', 'high', 'an outbound fetch'],
+  auth_state: ['auth_state_transition', 'protocol-state', 'high', 'an auth / token state'],
+} as const satisfies Readonly<
+  Record<SinkSiteClass, readonly [string, string, CvssPotentialTier, string]>
+>
+export type HighImpactSinkKind = (typeof CLASS_META)[SinkSiteClass][0]
+const CLASS_OF_KIND = new Map<string, SinkSiteClass>(
+  Object.entries(CLASS_META).map(([c, m]) => [m[0], c as SinkSiteClass]),
+)
+/** `high_impact` kind -> [family, suggested oracle] rows of the compiler's `KIND_META`. */
+export const HIGH_IMPACT_KIND_META = Object.fromEntries(
+  Object.values(CLASS_META).map(m => [m[0], ['high_impact', m[1]] as const]),
+) as Readonly<Record<HighImpactSinkKind, readonly ['high_impact', string]>>
+/** The lexical sink class of a `high_impact` hypothesis kind (undefined for every other family). */
+export const sinkClassOfKind = (kind: string): SinkSiteClass | undefined => CLASS_OF_KIND.get(kind)
+/**
+ * Per-compile `file:line` claims: every hypothesis claims its sink line, and a `high_impact` kind is refused on a line
+ * already claimed (a more specific family, or an earlier entrypoint reaching the same shared sink, already bound it).
+ */
+export function sinkSiteClaims(): (kind: string, file: string, line: number) => boolean {
+  const taken = new Set<string>()
+  return (kind, file, line) => {
+    const site = `${file}|${line}`
+    if (CLASS_OF_KIND.has(kind) && taken.has(site)) return false
+    taken.add(site)
+    return true
+  }
+}
+/** `{ cvssPotentialTier }` for a `high_impact` kind, `{}` otherwise (spread into the compiled hypothesis). */
+export const tierOfKind = (kind: string): { readonly cvssPotentialTier?: CvssPotentialTier } => {
+  const c = CLASS_OF_KIND.get(kind)
+  return c ? { cvssPotentialTier: CLASS_META[c][2] } : {}
+}
+
+// ---- shared argument predicates ---------------------------------------------------------------------------------
+
+export const norm = (s: string): string => s.toLowerCase().replace(/[_.-]/g, '')
+export const has = (text: string, toks: readonly string[]): boolean =>
+  toks.some(t => text.includes(t))
+/** Outbound host-guard evidence (allowlist / pinning / private-address block): suppresses every outbound lead. */
+export const URL_GUARD =
+  'allowlist allowedhost allowedorigin isallowed validateurl safeurl isprivate ssrf'
+    .split(' ')
+    .concat('assertpublic hostallow whitelist pinned'.split(' '))
+
+/** Request-derived identifiers an outbound URL argument may mention (literal-only URLs are never sinks). */
+const REQUEST_TOKENS: ReadonlySet<string> = new Set(
+  'req request params query body args form input url uri target link callback webhook'
+    .split(' ')
+    .concat('endpoint host src href redirect dest destination feed image avatar'.split(' ')),
+)
+/** Direct request reads across the six stacks (Express / Flask / Django / Rails / Laravel / net/http / Gin / Servlet). */
+const REQUEST_READS: readonly RegExp[] = [
+  /\b(?:req|request|ctx)\.(?:body|query|params|args|form|files)\b/,
+  /\brequest\.(?:GET|POST|FILES|json|data|values)\b/,
+  /\bparams\[|\bparams\.(?:require|permit|fetch)\b|\$_(?:GET|POST|REQUEST|FILES)\b|\$request->/,
+  /\bgetParameter\s*\(|\br\.(?:FormValue|PostFormValue|URL)\b|\bc\.(?:Param|Query|PostForm|FormFile)\s*\(/,
+]
+const requestRead = (text: string): boolean => REQUEST_READS.some(re => re.test(text))
+function requestDerived(args: string): boolean {
+  if (requestRead(args)) return true
+  const words = args.split(/[^A-Za-z_]+/).map(w => w.toLowerCase())
+  if (words.some(w => REQUEST_TOKENS.has(w) || [...REQUEST_TOKENS].some(t => w.endsWith(`_${t}`))))
+    return true
+  return /[a-z](Url|Uri|Host|Endpoint|Target|Link)\b/.test(args)
+}
+
+/** Call argument text after `at` (the index just past the call's `(`): balanced when the call closes on the line. */
+const argsFrom = (line: string, at: number): string =>
+  dao.balancedSlice(line, at - 1) || line.slice(at)
+/** Top-level comma-separated arguments (strings / brackets kept whole). */
+function topArgs(args: string): string[] {
+  const out: string[] = []
+  let depth = 0,
+    quote = '',
+    cur = ''
+  for (const ch of args) {
+    if (quote) quote = ch === quote ? '' : quote
+    else if (ch === '"' || ch === "'" || ch === '`') quote = ch
+    else if ('([{'.includes(ch)) depth += 1
+    else if (')]}'.includes(ch)) depth -= 1
+    if (!quote && depth === 0 && ch === ',') {
+      out.push(cur.trim())
+      cur = ''
+    } else cur += ch
+  }
+  if (cur.trim()) out.push(cur.trim())
+  return out
+}
+/** A single string literal with no interpolation (`'ls'`, `"status"`, a template literal without `${`). */
+function isConstant(arg: string, lang: sql.SinkLang): boolean {
+  const lit = /^(["'`])([\s\S]*)\1$/.exec(arg.trim())
+  if (!lit) return false
+  const body = lit[2]!
+  if (lit[1] === '`') return !body.includes('${')
+  if (body.includes('#{')) return false
+  return !(lang === 'php' && lit[1] === '"' && /\$[A-Za-z_{]/.test(body))
+}
+
+// ---- 1. template / expression / sandbox evaluation ------------------------------------------------------------
+
+/**
+ * JVM / server template + expression engines evaluating a runtime string (Java, Groovy, Kotlin, or embedded macros).
+ * Evaluation CALL shapes only: a bare engine type name (field / parameter / return type) is never a sink.
+ */
+const ENGINE_TEMPLATE_EVAL: readonly RegExp[] = [
+  /\bVelocity\.evaluate\s*\(/,
+  /[Vv]elocity\w*(\(\s*\))?\.evaluate\s*\(/,
+  /\bnew\s+GroovyShell\s*\([^)]*\)\s*\.(evaluate|parse|run)\s*\(/,
+  /\bnew\s+GroovyClassLoader\s*\([^)]*\)\s*\.parseClass\s*\(|\.parseClass\s*\(\s*[A-Za-z_$]/,
+  /\b\w*([Ss]hell|[Ee]ngine)\.(evaluate|eval|parse)\s*\(\s*[A-Za-z_$]/,
+  /\bEval\.(me|x|xy|xyz)\s*\(/,
+  /\bnew\s+ScriptEngineManager\s*\(|\.getEngineBy(Name|Extension|MimeType)\s*\(/,
+  /\bnew\s+Template\s*\([^)]*\bnew\s+StringReader\s*\(|\bnew\s+StringTemplateLoader\s*\(/,
+  /\bnew\s+JexlBuilder\s*\(|\b\w*[Jj]exl\w*\.create(Expression|Script)\s*\(/,
+  /\.parseExpression\s*\(\s*[A-Za-z_$]/,
+  /\b(Ognl|MVEL)\.(getValue|setValue|parseExpression|eval|executeExpression|compileExpression)\s*\(/,
+]
+/** Template-language directives that evaluate a runtime value as a template (never a static include / render). */
+const TEMPLATE_DIRECTIVE_EVAL: readonly RegExp[] = [
+  /#evaluate\s*\(\s*["']?\$/,
+  /\$!?[\w.{}]*\.evaluate\s*\(\s*["']?\$/,
+  /[\w)\]]\?(eval|interpret)(?![\w=])/,
+  /[\w")\]]\?new\s*\(/,
+  /\btemplate_from_string\s*\(/,
+  /\.(parseContent|renderText|getRenderedContent|parseGroovyFromString)\s*\(\s*["']?\$/,
+]
+const TEMPLATE_EVAL: readonly RegExp[] = [
+  ...ENGINE_TEMPLATE_EVAL,
+  /->createTemplate\s*\(/,
+  /\bLiquid::Template\.parse\s*\(/,
+  /\brender_template_string\s*\(/,
+  /\bjinja2\.Template\s*\(/,
+  /\.from_string\s*\(/,
+  /\bnew\s+Function\s*\(/,
+  /(^|[^\w.$])eval\s*\(/,
+  /\bvm\.runIn(New|This)?Context\s*\(/,
+  /\bERB\.new\s*\(/,
+  /\binstance_eval\s*\(|\bclass_eval\s*\(/,
+  // Node sandboxes (`vm.Script`, vm2 `VM` / `NodeVM`, isolated-vm) and JS template engines compiling runtime text.
+  /\bnew\s+vm\.Script\s*\(|\bvm\.compileFunction\s*\(/,
+  /\b\w*(?:vm|VM)\.run\s*\(\s*[A-Za-z_$`]/,
+  /\.(?:compileScript|compileScriptSync|evalSync|evalClosure|evalClosureSync)\s*\(\s*[A-Za-z_$`]/,
+  /\b(?:Handlebars|handlebars|hbs)\.compile\s*\(\s*[A-Za-z_$`]/,
+  /\b(?:ejs|pug)\.(?:render|compile)\s*\(\s*[A-Za-z_$`]/,
+  /\.(?:renderString|parseAndRender|parseAndRenderSync)\s*\(\s*[A-Za-z_$`]/,
+  /\b_\.template\s*\(\s*[A-Za-z_$`]/,
+  // Python Jinja2 / Mako `Template(request...)`, Go `text/template` parsing runtime text, Rails inline render, PHP.
+  /(^|[^\w.])Template\s*\([^)]*\brequest\./,
+  /\btemplate\.(?:New\s*\([^)]*\)\s*\.)?Parse\s*\(\s*[A-Za-z_]/,
+  /\brender\s*\(?\s*inline:/,
+  /\bcreate_function\s*\(/,
+]
+/** Python's `exec(code)` builtin is code evaluation, not a process call. */
+const PY_EXEC = /(^|[^\w.])exec\s*\(\s*[A-Za-z_]/
+
+// ---- 2. filesystem / path / archive extraction & upload -------------------------------------------------------
+
+/** Archive extraction / entry-name path joins (zip-slip shapes): sinks whatever the destination. */
+const ARCHIVE_EXTRACT: readonly RegExp[] = [
+  /\.(?:extractAllTo|extractAllToAsync|extractEntryTo)\s*\(/,
+  /\btar\.(?:x|extract)\s*\(|\bunzipper\.Extract\s*\(|(^|[^\w.])decompress\s*\(/,
+  /\.extractall\s*\((?![^)]*\bfilter\s*=)|\bshutil\.unpack_archive\s*\(/,
+  /->extractTo\s*\(/,
+  /\bfilepath\.Join\s*\([^)]*\.Name\b/,
+  /\bFile\.join\s*\([^)]*\.name\b/,
+  /\b(?:new\s+File|Paths\.get|Path\.of|\.resolve)\s*\([^;]*\.(?:getName|getOriginalFilename)\(\)/,
+  /\bmove_uploaded_file\s*\([^)]*\[\s*['"]name['"]\s*\]/,
+]
+/** Filesystem reads / writes / downloads: sinks when the path argument carries a direct request read. */
+const FS_CALLS: readonly RegExp[] = [
+  /\bfs(?:\.promises)?\.(?:read|write|append)File(?:Sync)?\s*\(/,
+  /\bfs\.create(?:Read|Write)Stream\s*\(|\bfs\.(?:unlink|rm)(?:Sync)?\s*\(/,
+  /\bres\.(?:sendFile|download)\s*\(|\bsend_(?:file|from_directory)\s*\(/,
+  /(^|[^\w.])open\s*\(/,
+  /\b(?:os\.(?:Open|OpenFile|Create|ReadFile|WriteFile|Remove)|ioutil\.ReadFile|http\.ServeFile)\s*\(/,
+  /\bFile\.(?:read|open|write|delete)\b|\bsend_file\b/,
+  /\bnew\s+(?:File|FileInputStream|FileOutputStream)\s*\(|\bFiles\.(?:readAllBytes|write|newInputStream)\s*\(/,
+  /(^|[^\w>:])(?:file_get_contents|readfile|fopen|unlink|file_put_contents)\s*\(/,
+  /^\s*(?:include|require)(?:_once)?\b/,
+]
+
+// ---- 3. command / process execution ---------------------------------------------------------------------------
+
+/** Shell-string APIs: a sink when the command text (first argument) is not a constant literal. */
+const SHELL_CALLS: readonly RegExp[] = [
+  /\b(?:child_process|childProcess|cp)\.(?:exec|execSync)\s*\(/,
+  /(?:^|[^\w.$>:])(?:exec|execSync|system)\s*\(/,
+  /\bos\.(?:system|popen)\s*\(|\bcommands\.getoutput\s*\(/,
+  /\bOpen3\.\w+\s*\(|\bIO\.popen\s*\(|\bKernel\.(?:system|exec|spawn)\s*\(/,
+  /\bRuntime\.getRuntime\(\)\s*\.exec\s*\(/,
+  /(?:^|[^\w>:$])(?:shell_exec|passthru|proc_open|popen|pcntl_exec)\s*\(/,
+]
+/** Argv APIs: a sink with a shell flag, a `-c` script, or a non-constant program. */
+const ARGV_CALLS: readonly RegExp[] = [
+  /\b(?:child_process\.|childProcess\.|cp\.)?(?:spawn|spawnSync|execFile|execFileSync)\s*\(/,
+  /\bsubprocess\.\w+\s*\(/,
+  /\bexec\.Command\s*\(/,
+  /\bnew\s+ProcessBuilder\s*\(/,
+]
+const GO_COMMAND_CONTEXT = /\bexec\.CommandContext\s*\(/
+/** Ruby / PHP backtick and `%x()` command literals splicing runtime values. */
+const SHELL_LITERAL: Partial<Record<sql.SinkLang, RegExp>> = {
+  ruby: /`[^`]*#\{|%x[({][^)}]*#\{/,
+  php: /`[^`]*\$\w/,
+}
+
+function argvSink(args: readonly string[], text: string, lang: sql.SinkLang): boolean {
+  const first = args[0] ?? ''
+  if (/\bshell\s*[:=]\s*[Tt]rue\b/.test(text)) return first !== '' && !isConstant(first, lang)
+  const dashC = args.findIndex(a => /^["']-c["']$/.test(a))
+  if (dashC >= 0) return args.slice(dashC + 1).some(a => !isConstant(a, lang))
+  return first !== '' && !first.startsWith('[') && !isConstant(first, lang)
+}
+
+function isCommandSink(line: string, lang: sql.SinkLang): boolean {
+  if (SHELL_LITERAL[lang]?.test(line)) return true
+  for (const re of SHELL_CALLS) {
+    const m = re.exec(line)
+    const first = m ? topArgs(argsFrom(line, m.index + m[0].length))[0] : undefined
+    if (first && !isConstant(first, lang)) return true
+  }
+  const ctx = GO_COMMAND_CONTEXT.exec(line)
+  if (ctx) return argvSink(topArgs(argsFrom(line, ctx.index + ctx[0].length)).slice(1), line, lang)
+  for (const re of ARGV_CALLS) {
+    const m = re.exec(line)
+    if (m && argvSink(topArgs(argsFrom(line, m.index + m[0].length)), line, lang)) return true
+  }
+  return false
+}
+
+// ---- 4. outbound fetchers (SSRF) -------------------------------------------------------------------------------
+
+const OUTBOUND_FETCH: readonly RegExp[] = [
+  /\brequests\.(get|post|put|patch|delete|head|request)\s*\(/,
+  /\burllib\.request\.urlopen\s*\(|(^|[^\w.])urlopen\s*\(/,
+  /\bhttpx\.(get|post|put|request|stream)\s*\(/,
+  /(^|[^\w.])fetch\s*\(/,
+  /\baxios(\.(get|post|put|patch|delete|head|request))?\s*\(/,
+  /\bgot(\.(get|post))?\s*\(/,
+  /\bNet::HTTP\.(get|get_response|start|post_form)\b|\bURI\.open\s*\(|\bHTTParty\.(get|post)\s*\(/,
+  /\.(getForObject|getForEntity|postForObject|exchange)\s*\(/,
+  /\bnew\s+URL\s*\([^)]*\)\s*\.openConnection\s*\(/,
+  /\bhttp\.(Get|Post|Head|NewRequest|NewRequestWithContext|PostForm)\s*\(/,
+  // Headless browsers / PDF + image renderers, Node core clients, JVM URI builders, PHP cURL / Guzzle / Laravel.
+  /\.goto\s*\(|\bwkhtmltopdf\s*\(/,
+  /\bhttps?\.(?:get|request)\s*\(|\b(?:needle|superagent|undici)\.(?:get|post|request)\s*\(/,
+  /\bURI\.create\s*\(|\bJsoup\.connect\s*\(/,
+  /\bcurl_init\s*\(|\bCURLOPT_URL\s*,|\bHttp::(?:get|post|put|send)\s*\(|->request\s*\(\s*['"]\w+['"]\s*,/,
+  /\b(?:Faraday|RestClient|Typhoeus|Excon)\.(?:get|post|new)\s*\(/,
+]
+/** Client-rendered component files: an outbound fetch there runs in the browser, never a server-side fetcher. */
+const CLIENT_COMPONENT_EXTS: ReadonlySet<string> = new Set(['.tsx', '.jsx', '.vue', '.svelte'])
+
+function isOutboundFetchSink(line: string): boolean {
+  for (const re of OUTBOUND_FETCH) {
+    const m = re.exec(line)
+    if (!m) continue
+    const args = line.slice(m.index + m[0].length).trimStart()
+    // A pure constant URL literal (no interpolation) is not request-derived.
+    if (/^(["'])[^"'`]*\1\s*[,)]/.test(args) || /^`[^`$]*`\s*[,)]/.test(args)) continue
+    if (requestDerived(args.replace(/\bCURLOPT_URL\b/, ''))) return true
+  }
+  return false
+}
+
+// ---- 5. auth / session / token state transitions --------------------------------------------------------------
+
+/** Token verification switched off / unsigned-accepting parsers / tokens minted from raw request input. */
+const TOKEN_STATE: readonly RegExp[] = [
+  /\bignoreExpiration\s*:\s*true\b/,
+  /\balgorithms\s*[:=]\s*\[\s*['"]none['"]/i,
+  /\bverify_signature['"]?\s*:\s*False\b|\bjwt\.decode\s*\([^)]*\bverify\s*=\s*False/,
+  /\bJWT\.decode\s*\([^,]+,\s*nil\s*,\s*false\b/,
+  /\bJwts\.parser\w*\(\)[^;]*\.parse\s*\(|\.ParseUnverified\s*\(/,
+  /\bjwt\.(?:sign|encode)\s*\(\s*(?:\{\s*\.\.\.\s*)?(?:req|request)\.(?:body|json|query)/,
+]
+/** Server-side identity state written straight from a request read (session / `$_SESSION` / `setAttribute`). */
+const STATE_WRITE = /(?:\bsession|\$_SESSION)(?:\.\w+)?(?:\[[^\]]+\])?\s*=(?!=)|\.setAttribute\s*\(/
+
+function isAuthStateSink(line: string): boolean {
+  if (TOKEN_STATE.some(re => re.test(line))) return true
+  const w = STATE_WRITE.exec(line)
+  return w !== null && requestRead(line.slice(w.index + w[0].length))
+}
+
+// ---- line / file classification -------------------------------------------------------------------------------
+
+/** Line comment / block-comment continuation across the six stacks (shared with the Code Auditor guard pass). */
+export const isCommentLine = (line: string): boolean => /^\s*(\/\/|#(?!\{)|\*|\/\*|--)/.test(line)
+const isTemplateCommentLine = (line: string): boolean =>
+  /^\s*(##|#\*|<#--|\{#|<%#|<%--|<!--)/.test(line)
+/** JVM-style `import a.b.C;` / `package a.b;` declarations name a type, never call it. */
+const isJvmDeclarationLine = (line: string): boolean =>
+  /^\s*(import(\s+static)?|package)\s+[\w.]+(\.\*)?\s*;?\s*$/.test(line)
+
+/** The high-impact sink class of one source line (`ext` = the file's lowercased extension), or null. */
+export function classifySinkLine(line: string, ext: string): SinkSiteClass | null {
+  if (TEMPLATE_LANGUAGE_EXTS.has(ext)) {
+    // View / XML documents: only template-evaluation directives and embedded engine calls (no SQL / fetch shapes).
+    const hit =
+      TEMPLATE_DIRECTIVE_EVAL.some(re => re.test(line)) ||
+      ENGINE_TEMPLATE_EVAL.some(re => re.test(line)) ||
+      (ext === '.erb' && TEMPLATE_EVAL.some(re => re.test(line)))
+    return hit ? 'template_eval' : null
+  }
+  if (isJvmDeclarationLine(line)) return null
+  const lang = sql.sinkLangOf(ext)
+  if (sql.isSqlSinkLine(line, lang)) return 'sql_interpolation'
+  if (TEMPLATE_EVAL.some(re => re.test(line)) || (lang === 'python' && PY_EXEC.test(line)))
+    return 'template_eval'
+  if (isCommandSink(line, lang)) return 'command_exec'
+  const path =
+    ARCHIVE_EXTRACT.some(re => re.test(line)) ||
+    FS_CALLS.some(re => {
+      const m = re.exec(line)
+      return m !== null && requestRead(line.slice(m.index))
+    })
+  if (path) return 'path_archive'
+  if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line)) return 'outbound_fetch'
+  return isAuthStateSink(line) ? 'auth_state' : null
+}
+
+const siteOf = (sinkFile: string, sinkLine: number, sinkClass: SinkSiteClass): SinkSite => ({
+  sinkFile,
+  sinkLine,
+  sinkClass,
+})
+
+/** Sink sites of one walked file; template documents: taint-proven template sites first, then directive matches. */
+export function fileSinkSites(file: dao.RepoSourceFile): SinkSite[] {
+  const template = TEMPLATE_LANGUAGE_EXTS.has(file.ext)
+  const out: SinkSite[] = template
+    ? templateSites(file.rel, file.text).map(t =>
+        siteOf(
+          file.rel,
+          t.line,
+          t.kind === 'dynamic_sql_query' ? 'sql_interpolation' : 'template_eval',
+        ),
+      )
+    : []
+  const proven = new Set(out.map(s => s.sinkLine))
+  const comment = template ? isTemplateCommentLine : isCommentLine
+  file.text.split('\n').forEach((line, i) => {
+    if (proven.has(i + 1) || comment(line)) return
+    const c = classifySinkLine(line, file.ext)
+    if (c !== null) out.push(siteOf(file.rel, i + 1, c))
+  })
+  return out.sort((a, b) => a.sinkLine - b.sinkLine)
+}
+
+/** Template-language documents plus Groovy scripts (code-shaped, outside the shared source extensions). */
+const SITE_TEMPLATE_EXTS: ReadonlySet<string> = new Set([...TEMPLATE_LANGUAGE_EXTS, '.groovy'])
+
+export interface SinkSiteWalk {
+  readonly sites: readonly SinkSite[]
+  /** The shared bounded source walk (read once; callers reuse it for structural passes). */
+  readonly source: dao.RepoSourceIndex
+  /** The supplemental template / Groovy walk over the same walker, budgets and skip sets. */
+  readonly templates: dao.RepoSourceIndex
+}
+
+/**
+ * Repo-wide high-impact sink sites over the compiler's bounded, symlink-free, secret-free walker (`buildRepoSourceIndex`):
+ * one source walk plus one template / Groovy walk under the same budgets and extra skip directories.
+ */
+export function compileSinkSites(input: {
+  readonly repoDir: string
+  readonly budgets: Parameters<typeof dao.buildRepoSourceIndex>[1]
+  readonly extraSkipDirs: ReadonlySet<string>
+}): SinkSiteWalk {
+  const { repoDir, budgets, extraSkipDirs } = input
+  const source = dao.buildRepoSourceIndex(repoDir, budgets, { extraSkipDirs })
+  const templates = dao.buildRepoSourceIndex(repoDir, budgets, {
+    extraSkipDirs,
+    exts: SITE_TEMPLATE_EXTS,
+    skipFileNames: TEMPLATE_SKIP_FILENAMES,
+    preserveLexOrder: true,
+  })
+  const sites = [...source.files, ...templates.files].flatMap(fileSinkSites)
+  return { sites, source, templates }
+}
+
+// ---- route binding ---------------------------------------------------------------------------------------------
+
+type HighImpactEmit = (
+  kind: HighImpactSinkKind,
+  at: { readonly file: string; readonly depth: number },
+  line: number,
+  unbound: readonly string[],
+  why: string,
+) => void
+
+const whyOf = (name: string, c: SinkSiteClass, unbound: readonly string[]): string =>
+  `${name} reaches ${CLASS_META[c][3]} sink` +
+  (unbound.length ? ` with caller-supplied ${unbound.join(', ')}` : ' (non-constant argument)')
+
+/**
+ * Classify the lines `[from, to]` (1-based, inclusive) of one scope and emit route-bound `high_impact` hypotheses;
+ * `caller` names the scope's caller-controlled locals (the unbound parameters of each hit), and host-guard evidence
+ * anywhere in `guardText` (the entry's reach) suppresses outbound leads exactly like the SSRF family.
+ */
+export function scopeHighImpact(
+  scope: { readonly file: string; readonly depth: number; readonly name: string },
+  lines: readonly string[],
+  range: { readonly from: number; readonly to: number },
+  ctx: { readonly caller: ReadonlySet<string>; readonly guardText: string },
+  emit: HighImpactEmit,
+): void {
+  const ext = scope.file.slice(scope.file.lastIndexOf('.')).toLowerCase()
+  const hostGuarded = has(norm(ctx.guardText), URL_GUARD)
+  const { caller } = ctx
+  for (let n = range.from; n <= Math.min(range.to, lines.length); n += 1) {
+    const line = lines[n - 1]!
+    const c = isCommentLine(line) ? null : classifySinkLine(line, ext)
+    if (c === null || (c === 'outbound_fetch' && hostGuarded)) continue
+    const unbound = [...new Set(dao.identifiersIn(line).filter(id => caller.has(id)))]
+    emit(CLASS_META[c][0], scope, n, unbound, whyOf(scope.name, c, unbound))
+  }
+}
+
+/** TS / JS reach set (entry + 0-2 call hops): every reached function body is one classified scope. */
+export function reachHighImpact(
+  reached: readonly ReachedFn[],
+  g: {
+    readonly files: ReadonlyMap<string, string>
+    sourceFile(rel: string): ts.SourceFile | undefined
+  },
+  emit: HighImpactEmit,
+): void {
+  const split = new Map<string, readonly string[]>()
+  const guardText = reached
+    .map(r => (g.sourceFile(r.file) ? r.node.getText(g.sourceFile(r.file)) : ''))
+    .join('\n')
+  for (const r of reached) {
+    const sf = g.sourceFile(r.file)
+    const text = g.files.get(r.file)
+    if (!sf || text === undefined) continue
+    const lines = split.get(r.file) ?? text.split('\n')
+    split.set(r.file, lines)
+    const from = sf.getLineAndCharacterOfPosition(r.node.getStart(sf)).line + 1
+    const to = sf.getLineAndCharacterOfPosition(r.node.getEnd()).line + 1
+    scopeHighImpact(r, lines, { from, to }, { caller: r.tainted, guardText }, emit)
+  }
+}

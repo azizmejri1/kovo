@@ -294,6 +294,20 @@ export function buildSessionStaticSurface(
         scoped: allowedRelRoots !== null,
       },
     )
+    // Route-bound 6-stack high-impact leads: counts by kind and CVSS potential tier only (no files, routes, or text).
+    const highImpact = sinkReport.hypotheses.filter(h => h.family === 'high_impact')
+    const byTier: Record<string, number> = {}
+    for (const h of highImpact)
+      byTier[h.cvssPotentialTier ?? 'high'] = (byTier[h.cvssPotentialTier ?? 'high'] ?? 0) + 1
+    event(
+      'session.sink_compiler.high_impact_hypotheses',
+      `${highImpact.length} high-impact sink hypotheses bound`,
+      {
+        count: highImpact.length,
+        byKind: Object.fromEntries(highImpact.map(h => [h.kind, sinkReport.byKind[h.kind] ?? 0])),
+        byTier,
+      },
+    )
   }
   // Off the critical path; aborted with the run or when the session releases its surface.
   const scaAbort = new AbortController()

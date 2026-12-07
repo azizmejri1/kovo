@@ -1,21 +1,15 @@
 /**
- * C21 single-pass 2-hop `SinkHypothesisCompiler` (defensive white-box QA, `$0` LLM).
- *
- * From every `RouteGuardIR` entrypoint (HTTP route, `'use server'` action incl. multiline builder
- * chains, tRPC procedure, GraphQL resolver, polyglot controller) it walks 0-2 import / call hops
- * (`sink-callgraph-binder.ts`) and emits typed, route-bound verification hypotheses across six
- * STRUCTURAL sink families (framework grammar only, no app nouns):
- *   1. `unscoped_orm_access` / `secondary_fk_binding` (direct, nested `connect:`, variable DTO spread)
- *   2. `weak_or_missing_role_guard` (guard-tier lattice divergence against sibling mutations)
- *   3. `unchecked_tenant_header` (tenant-context header read without a membership predicate)
- *   4. `outbound_ssrf_sink` (caller URL reaching an HTTP client without an allowlist / pinning guard)
- *   5. `step_up_factor_omission` (MFA disable / account deletion without a TOTP / re-auth check)
- *   6. `unverified_identity_merge` (auth / invite handler linking a user by email, no verified check)
- *   7. `missing_authentication` (CWE-306: a mutating route with no identity evidence; see {@link authFamily})
- *   8. `dynamic_sql_query` / `template_expression_eval` (polyglot handlers + template documents, see
- *      `sink-polyglot-families.ts` / `sink-template-family.ts`)
- * Every suppression is PARAMETER-BOUND: a check only dominates a sink when it consumes the same
- * caller value (or an object fetched by it). Hypotheses are kernel leads, never findings.
+ * C21 single-pass 2-hop `SinkHypothesisCompiler` (defensive white-box QA, `$0` LLM). From every `RouteGuardIR`
+ * entrypoint (HTTP route, `'use server'` action incl. multiline builder chains, tRPC procedure, GraphQL resolver,
+ * polyglot controller) it walks 0-2 import / call hops (`sink-callgraph-binder.ts`) and emits typed, route-bound
+ * hypotheses across STRUCTURAL sink families (framework grammar only, no app nouns): 1. `unscoped_orm_access` /
+ * `secondary_fk_binding`; 2. `weak_or_missing_role_guard` (guard-tier divergence vs sibling mutations);
+ * 3. `unchecked_tenant_header`; 4. `outbound_ssrf_sink`; 5. `step_up_factor_omission`; 6. `unverified_identity_merge`;
+ * 7. `missing_authentication` ({@link authFamily}); 8. `dynamic_sql_query` / `template_expression_eval` (polyglot +
+ * template documents); 9. `high_impact` (6-stack x 5-class + SQL grammar of `sink-high-impact-families.ts`, whose
+ * repo-wide {@link compileSinkSites} pass is the single sink-site authority the Code Auditor map projects from).
+ * Every suppression is PARAMETER-BOUND: a check only dominates a sink when it consumes the same caller value (or an
+ * object fetched by it). Hypotheses are kernel leads, never findings.
  */
 import ts from 'typescript'
 import { APP_KNOWLEDGE_BRIEFING_MAX_CHARS } from '../../run-safety-budgets.ts'
@@ -24,6 +18,7 @@ import * as dao from './data-access-obligations.ts'
 import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
 import { authFamily, type AuthHypothesisExtra } from './sink-auth-family.ts'
+import * as hi from './sink-high-impact-families.ts'
 import * as sei from './sink-entry-index.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
@@ -46,6 +41,7 @@ export type SinkFamily =
   | 'authentication'
   | 'query_injection'
   | 'expression_eval'
+  | 'high_impact'
 export type SinkHypothesisKind =
   | 'unscoped_orm_access'
   | 'secondary_fk_binding'
@@ -89,7 +85,9 @@ export interface CompiledSinkHypothesis {
   readonly guardedSibling?: string
   /** `template`: live-route evidence tier of `operationKey` (ranks slices and `sinkHypothesisRisk`). */
   readonly routeMatchTier?: RouteMatchTier
+  readonly cvssPotentialTier?: hi.CvssPotentialTier // `high_impact`: critical = code / command / query execution
 }
+export { compileSinkSites } from './sink-high-impact-families.ts'
 /** Phase-0 Server Action binding: the policy extractor's shape (one authoritative binding type for both consumers). */
 export type SinkServerActionBinding = NextServerActionBinding
 export interface CompileSinkHypothesesInput {
@@ -145,6 +143,7 @@ const KIND_META: Readonly<Record<SinkHypothesisKind, readonly [SinkFamily, strin
   missing_authentication: ['authentication', 'missing_authentication'],
   dynamic_sql_query: ['query_injection', 'sqli_boolean'],
   template_expression_eval: ['expression_eval', 'compute_expr'],
+  ...hi.HIGH_IMPACT_KIND_META,
 }
 const PK_OPS = new Set(
   'findUnique findUniqueOrThrow findFirst findFirstOrThrow update upsert delete findOne findOneBy'
@@ -532,10 +531,8 @@ const roleLits = (ns: readonly ts.Node[]): cg.GuardEvidence[] =>
     .filter(x => /^\w+$/.test(x.text))
     .map(x => ({ kind: 'role', token: x.text }))
 
-/**
- * Entry tier evidence (structural): IR guard chain (a route-level gate), guard-call shapes + their role literals, and
- * role literals compared / membership-tested in the handler and 1st hop. Second-factor callees reuse {@link STEP_UP_CALL}.
- */
+/** Entry tier evidence (structural): IR guard chain (a route-level gate), guard-call shapes + their role literals, and
+ * role literals compared / membership-tested in the handler and 1st hop. Second-factor callees reuse {@link STEP_UP_CALL}. */
 function entryTier(
   e: Entry,
   g: cg.SinkCallGraph,
@@ -616,6 +613,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     for (const n of [a.exportName, a.actionName]) if (n) actions.set(n.toLowerCase(), a)
   }
   const out = new Map<string, CompiledSinkHypothesis>()
+  const claim = hi.sinkSiteClaims() // a `high_impact` lead never repeats a `file:line` another hypothesis bound
   let unresolved = 0,
     nonHandler = 0
   let templateFiles: ReadonlyMap<string, string> = new Map()
@@ -627,7 +625,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     ): Emit =>
     (kind, at, line, unbound, summary, extra) => {
       const key = `${kind}|${at.file}|${line}|${entry.rec.sourceFile}|${entry.rec.line}`
-      if (out.has(key)) return
+      if (out.has(key) || !claim(kind, at.file, line)) return
       const [family, suggestedOracle] = KIND_META[kind]
       const entrypoint = {
         entrypointFile: entry.rec.sourceFile,
@@ -650,6 +648,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
         codeSlice: '', // allocated after every family emitted (rank-then-allocate)
         suggestedOracle,
         summary: summary.slice(0, RENDER.summaryChars),
+        ...hi.tierOfKind(kind),
         ...extra,
       })
     }
@@ -718,6 +717,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     ssrfFamily(e, g, emit)
     stepUpFamily(e, g, emit)
     identityFamily(e, g, emit)
+    hi.reachHighImpact(reached, g, emit)
   }
   // Ruby / Java / PHP / Rust tiers are not modeled from their guard chains yet (no evidence either way).
   roleTierFamily(
