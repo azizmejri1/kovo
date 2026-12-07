@@ -330,6 +330,30 @@ test('write mode pairs a victim Flight Server Action readback; creates, other ac
   assert.equal(restOnly.afterRead, undefined)
 })
 
+test('unserializable multiplexed readback bodies fail closed (never compare equal)', () => {
+  const key = `POST /scopes/s/entities/e/summary#next-action:${READ_ACTION}`
+  const metaOf = () => ({ transport: 'next-action', operationKey: key })
+  const circular = (): unknown => {
+    const o: Record<string, unknown> = { entityId: 'e1' }
+    o.self = o
+    return [o]
+  }
+  const [a, b] = [
+    ex({ exchangeId: 'u1', seq: 1, requestBody: circular() }),
+    ex({ exchangeId: 'u2', seq: 2, requestBody: circular() }),
+  ]
+  assert.equal(sameConcreteReadbackTarget(a, b, metaOf), false)
+  const [big1, big2] = [
+    ex({ exchangeId: 'g1', seq: 1, requestBody: [{ entityId: 1n }] }),
+    ex({ exchangeId: 'g2', seq: 2, requestBody: [{ entityId: 2n }] }),
+  ]
+  assert.equal(sameConcreteReadbackTarget(big1, big2, metaOf), false)
+  // A serializable body never pairs with an unserializable one either.
+  const plain = ex({ exchangeId: 'p1', seq: 3, requestBody: [{ entityId: 'e1' }] })
+  assert.equal(sameConcreteReadbackTarget(plain, a, metaOf), false)
+  assert.equal(sameConcreteReadbackTarget(plain, plain, metaOf), true)
+})
+
 test('readback canonicalization rebinds a stale same-kind entity id, keeps the victim scope id', () => {
   const [eOld, ePrev] = ['clq4entold000vic7k2m9x1pa', 'clq4entprv000vic7k2m9x1pb']
   const terminal = step({

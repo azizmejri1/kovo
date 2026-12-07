@@ -90,12 +90,18 @@ export interface ExchangeOpMeta {
 }
 export type ExchangeOpMetaOf = (ex: Ex) => ExchangeOpMeta
 
-const canonicalBody = (body: unknown): string => {
+/**
+ * Canonical request body text, or `null` when the body cannot be serialized (circular / BigInt). `null` is a fail-closed
+ * sentinel: two unserializable bodies must never compare equal, so the caller treats it as "not the same target".
+ */
+const canonicalBody = (body: unknown): string | null => {
   if (body === undefined || body === null) return ''
+  if (typeof body === 'string') return body.trim()
   try {
-    return typeof body === 'string' ? body.trim() : JSON.stringify(body)
+    return JSON.stringify(body) ?? null
   } catch {
-    return ''
+    // Fail closed: an unserializable body has no comparable identity, so it never pairs as a readback target.
+    return null
   }
 }
 
@@ -109,7 +115,11 @@ export function sameConcreteReadbackTarget(a: Ex, b: Ex, metaOf: ExchangeOpMetaO
     return false
   const [ma, mb] = [metaOf(a), metaOf(b)]
   if (ma.operationKey !== mb.operationKey) return false
-  return ma.transport === 'rest' || canonicalBody(a.requestBody) === canonicalBody(b.requestBody)
+  if (ma.transport === 'rest') return true
+  const [ba, bb] = [canonicalBody(a.requestBody), canonicalBody(b.requestBody)]
+  // Fail closed: an unserializable multiplexed body cannot prove it is the same action / object.
+  if (ba === null || bb === null) return false
+  return ba === bb
 }
 
 /** First exchange of `anc`'s persona after the probe on the same concrete readback target (the anchor's readback). */
