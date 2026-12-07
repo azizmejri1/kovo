@@ -277,7 +277,7 @@ export function buildV9LiveSeam(
   const { personaLedger, wireCatalog, findingSink, approvedOrigins, routes, hostRolePremises, policyLeads } = session
   const { sdlOperations, runtimeServerActions, repoDir: v9RepoDir } = session
   assertV9ModelConfigured(host.storage, run, host.profiles)
-  const { pool, reasoningGov } = bindCodeAuditorReasoningPool(host.profiles, run.budgetUsd, metrics, resolveProfilePoolForRole)
+  const { pool, reasoningGov } = bindCodeAuditorReasoningPool(host.profiles, { budgetUsd: run.budgetUsd, durationMs: maxDurationMs }, metrics, resolveProfilePoolForRole)
   const rounds = createV9RoundTracker(host.storage, run.id)
   rounds.observe(0)
   const recordedExchanges: RecordedRequestExchange[] = [...(handoff.executed ?? [])]

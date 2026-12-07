@@ -22,10 +22,15 @@ import type {
   SwarmWorkUnit,
 } from './swarm-blackboard.ts'
 import {
+  resolveSwarmCrudUnitTurnCap,
+  type SwarmCrudUnitTurnCap,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
   impactAdmissionEvent,
   isHighImpactTrack,
   mergeImpactFirst,
   SwarmImpactAdmissionCounter,
+  unitTurnCap,
   type ImpactTrack,
   type SwarmImpactAdmissionEvent,
 } from './swarm-impact-rank.ts'
@@ -571,9 +576,21 @@ export class SwarmFrontierLedger {
   renewals = 0
   minted = 0
   private readonly board: SwarmFrontierBoard
+  /** Workload-scaled CRUD sweep unit turn cap (run turn budget x discovered ops), resolved once per run. */
+  readonly crudTurnCap: SwarmCrudUnitTurnCap
 
-  constructor(board: SwarmFrontierBoard) {
+  /** `runMaxTurns`: the swarm's global turn budget; `discoveredOps`: knowledge-index operations (both size the cap). */
+  constructor(board: SwarmFrontierBoard, runMaxTurns?: number, discoveredOps?: number) {
     this.board = board
+    this.crudTurnCap = resolveSwarmCrudUnitTurnCap({
+      ...(runMaxTurns !== undefined ? { runMaxTurns } : {}),
+      ...(discoveredOps !== undefined ? { discoveredOps } : {}),
+    })
+  }
+
+  /** Worker turn cap of a planned unit: CRUD sweeps at `crudTurnCap`, everything else at `workerCap`. */
+  unitTurnCap(unit: SwarmWorkUnit, workerCap: number): number {
+    return unitTurnCap(unit, workerCap, this.crudTurnCap)
   }
 
   /** Mark units known; returns the ones not seen before. */
@@ -594,7 +611,7 @@ export class SwarmFrontierLedger {
     maxTurns: number,
   ): SwarmImpactAdmissionEvent | null {
     this.holders.set(workerId, unit)
-    return impactAdmissionEvent(unit, this.impact.admit(unit), maxTurns)
+    return impactAdmissionEvent(unit, this.impact.admit(unit), maxTurns, this.crudTurnCap)
   }
 
   /**

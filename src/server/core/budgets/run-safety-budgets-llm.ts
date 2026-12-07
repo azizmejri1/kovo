@@ -228,11 +228,46 @@ export const LLM_CONCURRENCY_GOVERNOR_BOUNDS = Object.freeze({
 
 /**
  * C27 W0B: Code Auditor `reasoning` pool ceilings (`buildV9LiveSeam` -> `ReasoningPoolGovernor`). Only Code Auditor
- * shards ever route to a distinct reasoning profile (hunters stay 100% on the tactical / Flash pool). A shard past
- * `CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD` reasoning turns, or a run whose reasoning-turn spend (an upper bound:
- * all run spend observed while any reasoning turn was in flight) reaches `CODE_AUDITOR_REASONING_USD_FRACTION` of the
- * run USD budget, demotes to the tactical pool. Never silent: each demotion (per shard + reason) emits
- * `swarm.code_auditor.reasoning_pool_truncated`.
+ * shards ever route to a distinct reasoning profile (hunters stay 100% on the tactical / Flash pool). A shard past its
+ * `resolveCodeAuditorReasoningShardTurnCap` reasoning turns, or a run whose reasoning-turn spend (an upper bound: all
+ * run spend observed while any reasoning turn was in flight) reaches `CODE_AUDITOR_REASONING_USD_FRACTION` of the run
+ * USD budget, demotes to the tactical pool. Never silent: each demotion (per shard + reason) emits
+ * `swarm.code_auditor.reasoning_pool_truncated` (with the shard's cap resolution).
  */
 export const CODE_AUDITOR_REASONING_USD_FRACTION = 0.2
-export const CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD = 24
+
+/**
+ * Workload-scaled per-shard reasoning turn cap: `max(defaultTurns, ceil(shardOps / opsPerTurn))` turns for a
+ * `standardRunMs` (15m) run, scaled linearly by the run window and clamped to `[min, max]` (finite runaway ceiling).
+ * An unknown shard size / run window resolves `defaultTurns` (24).
+ */
+export const CODE_AUDITOR_REASONING_SHARD_TURN_BUDGET = Object.freeze({
+  min: 12,
+  defaultTurns: 24,
+  max: 60, // kovo-cap: physical:CODE_AUDITOR_REASONING_SHARD_TURN_CEILING (clamps report reasoning_pool_truncated)
+  opsPerTurn: 10,
+  standardRunMs: 15 * 60_000,
+})
+
+export interface CodeAuditorReasoningShardTurnCap {
+  readonly cap: number
+  /** Unclamped shard-size x run-window scaled turns. */
+  readonly scaled: number
+  readonly clampedBy: 'min' | 'max' | null
+}
+
+const positiveFinite = (n: number | undefined): number =>
+  n !== undefined && Number.isFinite(n) && n > 0 ? n : 0
+
+/** Workload-scaled Code Auditor reasoning turns per shard (see `CODE_AUDITOR_REASONING_SHARD_TURN_BUDGET`). Pure. */
+export function resolveCodeAuditorReasoningShardTurnCap(
+  input: { readonly shardOps?: number; readonly runDurationMs?: number } = {},
+): CodeAuditorReasoningShardTurnCap {
+  const b = CODE_AUDITOR_REASONING_SHARD_TURN_BUDGET
+  const ops = positiveFinite(input.shardOps)
+  const opsTurns = Math.max(b.defaultTurns, Math.ceil(ops / b.opsPerTurn))
+  const durationMs = positiveFinite(input.runDurationMs)
+  const scaled = Math.round(opsTurns * (durationMs > 0 ? durationMs / b.standardRunMs : 1))
+  const cap = Math.min(b.max, Math.max(b.min, scaled))
+  return { cap, scaled, clampedBy: scaled < b.min ? 'min' : scaled > b.max ? 'max' : null }
+}

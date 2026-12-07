@@ -5,21 +5,24 @@
  *     crawled-space live-bound, else `blueprint`); `autorize` / `policy-lead` / `proto` / `rest` units are CRUD sweeps.
  *   - `mergeImpactFirst` keeps >= `SWARM_HIGH_IMPACT_MIN_SHARE` of every scheduled prefix on high-impact work while any
  *     remains, so first-wave CRUD origin coverage never preempts Tier-0 `hyp/*` units (it rides the CRUD share).
- *   - `unitTurnCap` bounds CRUD sweep units at `SWARM_CRUD_UNIT_TURN_CAP` turns; high-impact units keep the worker cap.
+ *   - `unitTurnCap` bounds CRUD sweep units at the workload-scaled `resolveSwarmCrudUnitTurnCap` turns; high-impact
+ *     units keep the worker cap.
  *   - `cvssPotentialTier` / `rankBlueprintByImpact` order streamed `bp/*` blueprints by CVSS potential (severity band of
  *     the vulnerability class via the shared `deriveSeverityBandForClass`, then pre-auth reach) ahead of novelty.
  *   - `ReasoningPoolGovernor` routes Code Auditor shard turns to a distinct `reasoning` profile pool under a per-shard
- *     turn cap and a run-USD fraction, demoting to the tactical (Flash) pool past either ceiling.
+ *     turn cap (`resolveCodeAuditorReasoningShardTurnCap`: shard size x run window) and a run-USD fraction, demoting
+ *     to the tactical (Flash) pool past either ceiling.
  */
 import type { Finding } from '../../domain.ts'
 import {
-  CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD,
   CODE_AUDITOR_REASONING_USD_FRACTION,
+  resolveCodeAuditorReasoningShardTurnCap,
+  type CodeAuditorReasoningShardTurnCap,
 } from '../core/budgets/run-safety-budgets-llm.ts'
 import {
-  SWARM_CRUD_UNIT_TURN_CAP,
   SWARM_FAIR_SCHEDULING_BUDGETS,
   SWARM_HIGH_IMPACT_MIN_SHARE,
+  type SwarmCrudUnitTurnCap,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { deriveSeverityBandForClass } from '../verify/inline/exec-verify-finding-identity.ts'
@@ -87,9 +90,12 @@ export function mergeImpactFirst<T>(
   return out
 }
 
-/** Worker turn cap of one planned unit: CRUD sweeps at `SWARM_CRUD_UNIT_TURN_CAP`, everything else at `workerCap`. */
-export const unitTurnCap = (unit: { readonly track?: string }, workerCap: number): number =>
-  isCrudSweepUnit(unit) ? Math.min(workerCap, SWARM_CRUD_UNIT_TURN_CAP) : workerCap
+/** Worker turn cap of one planned unit: CRUD sweeps at the resolved `crud.cap`, everything else at `workerCap`. */
+export const unitTurnCap = (
+  unit: { readonly track?: string },
+  workerCap: number,
+  crud: SwarmCrudUnitTurnCap,
+): number => (isCrudSweepUnit(unit) ? Math.min(workerCap, crud.cap) : workerCap)
 
 /** Structured `swarm.scheduler.*` admission detail of a claimed planned unit (counts only; no briefs or paths). */
 export interface SwarmImpactAdmission {
@@ -181,6 +187,11 @@ export interface ReasoningTruncation {
   readonly reason: ReasoningTruncationReason
   readonly shardTurns: number
   readonly maxTurnsPerShard: number
+  /** Shard size the cap scaled with (`null` when the request carried none). */
+  readonly shardOps: number | null
+  /** Unclamped workload-scaled shard turns, and which ceiling bound them. */
+  readonly capScaled: number
+  readonly capClampedBy: CodeAuditorReasoningShardTurnCap['clampedBy']
   readonly reasoningSpendUsd: number
   readonly usdCeiling: number | null
 }
@@ -191,6 +202,13 @@ export type ReasoningPoolEmit = (
   message: string,
   detail: Record<string, unknown>,
 ) => void
+
+/** A turn request the governor routes (`shardOps`: the Code Auditor shard's size, scaling its turn cap). */
+export interface GovernedTurnRequest {
+  readonly role?: 'tactical' | 'reasoning'
+  readonly branchId: string
+  readonly shardOps?: number
+}
 
 export const REASONING_POOL_BOUND_EVENT = 'swarm.code_auditor.reasoning_pool_bound'
 export const REASONING_POOL_TRUNCATED_EVENT = 'swarm.code_auditor.reasoning_pool_truncated'
@@ -204,6 +222,9 @@ export interface ReasoningPoolGovernorOptions {
   /** Live run spend (USD) so far. */
   readonly spentUsd: () => number
   readonly usdFraction?: number
+  /** Run wall-clock window: scales every shard's reasoning turn cap (`resolveCodeAuditorReasoningShardTurnCap`). */
+  readonly runDurationMs?: number
+  /** Explicit per-shard turn override (tests / operators); default: workload-scaled per shard. */
   readonly maxTurnsPerShard?: number
 }
 
@@ -213,9 +234,11 @@ export interface ReasoningPoolGovernorOptions {
  */
 export class ReasoningPoolGovernor {
   readonly usdCeiling: number | null
+  /** Cap of a shard whose size is unknown (reported on the binding event). */
   readonly maxTurnsPerShard: number
   private readonly opts: ReasoningPoolGovernorOptions
   private readonly shardTurns = new Map<string, number>()
+  private readonly shardCaps = new Map<string, CodeAuditorReasoningShardTurnCap>()
   private readonly reported = new Set<string>()
   private boundReported = false
   private inFlight = 0
@@ -230,7 +253,24 @@ export class ReasoningPoolGovernor {
     const budget = opts.budgetUsd
     this.usdCeiling =
       budget !== null && Number.isFinite(budget) && budget > 0 ? budget * fraction : null
-    this.maxTurnsPerShard = opts.maxTurnsPerShard ?? CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD
+    this.maxTurnsPerShard = this.resolveCap().cap
+  }
+
+  private resolveCap(shardOps?: number): CodeAuditorReasoningShardTurnCap {
+    const fixed = this.opts.maxTurnsPerShard
+    if (fixed !== undefined) return { cap: fixed, scaled: fixed, clampedBy: null }
+    const { runDurationMs } = this.opts
+    return resolveCodeAuditorReasoningShardTurnCap({
+      ...(shardOps !== undefined ? { shardOps } : {}),
+      ...(runDurationMs !== undefined ? { runDurationMs } : {}),
+    })
+  }
+
+  /** A shard's workload-scaled cap, resolved on its first turn (`shardOps` from the shard's turn requests). */
+  shardCap(shardId: string, shardOps?: number): CodeAuditorReasoningShardTurnCap {
+    let cap = this.shardCaps.get(shardId)
+    if (!cap) this.shardCaps.set(shardId, (cap = this.resolveCap(shardOps)))
+    return cap
   }
 
   get bound(): boolean {
@@ -249,12 +289,13 @@ export class ReasoningPoolGovernor {
   }
 
   /** Route one turn: `reasoning` while under both ceilings, else `tactical` (reporting each shard demotion once). */
-  admit(shardId: string, emit?: ReasoningPoolEmit): 'reasoning' | 'tactical' {
+  admit(shardId: string, emit?: ReasoningPoolEmit, shardOps?: number): 'reasoning' | 'tactical' {
     if (!this.bound) return 'tactical'
     const turns = this.shardTurns.get(shardId) ?? 0
     const spend = this.reasoningSpendUsd()
+    const shardCap = this.shardCap(shardId, shardOps)
     const reason: ReasoningTruncationReason | null =
-      turns >= this.maxTurnsPerShard
+      turns >= shardCap.cap
         ? 'turn_cap'
         : this.usdCeiling !== null && spend >= this.usdCeiling
           ? 'usd_fraction'
@@ -264,14 +305,16 @@ export class ReasoningPoolGovernor {
       const key = `${shardId}\u0000${reason}`
       if (!this.reported.has(key)) {
         this.reported.add(key)
-        const { maxTurnsPerShard, usdCeiling } = this
         const detail: ReasoningTruncation = {
           shardId,
           reason,
           shardTurns: turns,
-          maxTurnsPerShard,
+          maxTurnsPerShard: shardCap.cap,
+          shardOps: shardOps ?? null,
+          capScaled: shardCap.scaled,
+          capClampedBy: shardCap.clampedBy,
           reasoningSpendUsd: spend,
-          usdCeiling,
+          usdCeiling: this.usdCeiling,
         }
         const note = `Code Auditor shard ${shardId} demoted to the tactical pool (${reason}).`
         emit?.(REASONING_POOL_TRUNCATED_EVENT, note, { ...detail })
@@ -314,7 +357,7 @@ export class ReasoningPoolGovernor {
    * Drive one turn request through the governor: only `role: 'reasoning'` (Code Auditor shard) turns are governed; a
    * demoted turn is re-sent as `tactical` so it rides the Flash pool. `emit` receives the binding / truncation events.
    */
-  async drive<R extends { readonly role?: 'tactical' | 'reasoning'; readonly branchId: string }, T>(
+  async drive<R extends GovernedTurnRequest, T>(
     req: R,
     driver: (req: R) => Promise<T>,
     emit?: ReasoningPoolEmit,
@@ -322,7 +365,8 @@ export class ReasoningPoolGovernor {
     if (req.role !== 'reasoning') return driver(req)
     this.reportBinding(emit)
     if (!this.bound) return driver(req)
-    if (this.admit(req.branchId, emit) === 'tactical') return driver({ ...req, role: 'tactical' })
+    if (this.admit(req.branchId, emit, req.shardOps) === 'tactical')
+      return driver({ ...req, role: 'tactical' })
     try {
       return await driver(req)
     } finally {
@@ -331,7 +375,7 @@ export class ReasoningPoolGovernor {
   }
 
   /** `driver` behind the governor (`emit` is resolved per call, so it may close over a sink declared later). */
-  wrap<R extends { readonly role?: 'tactical' | 'reasoning'; readonly branchId: string }, T>(
+  wrap<R extends GovernedTurnRequest, T>(
     emit: ReasoningPoolEmit,
     driver: (req: R) => Promise<T>,
   ): (req: R) => Promise<T> {
@@ -341,7 +385,7 @@ export class ReasoningPoolGovernor {
 
 /** Structured event: a free hunter slot went to a high-impact planned unit (`SwarmImpactAdmission`). */
 export const SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT = 'swarm.scheduler.high_impact_slot_admitted'
-/** Structured truncation event: a CRUD sweep unit launched under `SWARM_CRUD_UNIT_TURN_CAP`. */
+/** Structured truncation event: a CRUD sweep unit launched under its `resolveSwarmCrudUnitTurnCap` cap. */
 export const SWARM_CRUD_UNIT_TURN_CAPPED_EVENT = 'swarm.scheduler.crud_unit_turn_capped'
 
 /** One structured scheduler event of a claimed planned unit (counts / ids only; no briefs). */
@@ -357,14 +401,16 @@ export function impactAdmissionEvent(
   unit: { readonly origin: string; readonly module: string; readonly track?: string },
   admission: SwarmImpactAdmission,
   maxTurns: number,
+  crud: SwarmCrudUnitTurnCap,
 ): SwarmImpactAdmissionEvent | null {
   const { origin, module } = unit
   if (admission.highImpact)
     return { kind: SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT, detail: { origin, module, ...admission } }
-  if (!isCrudSweepUnit(unit) || maxTurns > SWARM_CRUD_UNIT_TURN_CAP) return null
+  if (!isCrudSweepUnit(unit) || maxTurns > crud.cap) return null
+  const { cap, scaled, clampedBy } = crud
   return {
     kind: SWARM_CRUD_UNIT_TURN_CAPPED_EVENT,
-    detail: { origin, module, ...admission, maxTurns, cap: SWARM_CRUD_UNIT_TURN_CAP },
+    detail: { origin, module, ...admission, maxTurns, cap, scaled, clampedBy },
   }
 }
 
@@ -388,7 +434,7 @@ export function orderSinkHypothesesByImpact<H extends { readonly kind: string }>
  */
 export function bindCodeAuditorReasoningPool(
   profiles: readonly ResolvedModelProfile[],
-  runBudgetUsd: unknown,
+  run: { readonly budgetUsd?: unknown; readonly durationMs?: number },
   metrics: { readonly costUsd: number },
   resolvePool: (
     role: 'tactical',
@@ -396,12 +442,13 @@ export function bindCodeAuditorReasoningPool(
   ) => ResolvedModelProfile[],
 ): { readonly pool: ResolvedModelProfile[]; readonly reasoningGov: ReasoningPoolGovernor } {
   const pool = resolvePool('tactical', profiles)
-  const budget = Number(runBudgetUsd)
+  const budget = Number(run.budgetUsd)
   const reasoningGov = new ReasoningPoolGovernor({
     reasoningPool: resolveDistinctReasoningPool(profiles, pool),
     tacticalProfiles: pool.length,
     budgetUsd: Number.isFinite(budget) ? budget : null,
     spentUsd: () => metrics.costUsd,
+    ...(run.durationMs !== undefined ? { runDurationMs: run.durationMs } : {}),
   })
   return { pool, reasoningGov }
 }

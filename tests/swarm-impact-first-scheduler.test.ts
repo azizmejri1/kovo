@@ -1,8 +1,9 @@
 /**
  * Impact-first swarm scheduling + Code Auditor reasoning-pool ceilings: >= 75% of scheduled slots on high-impact
- * `hyp/*` work over mixed workloads (no CRUD first-round preemption), the CRUD sweep 12-turn cap on a live coordinator,
- * Pass-2 retry eligibility of high-impact units, CVSS-tiered `BlueprintUnitQueue` order, and the reasoning-pool
- * governor (distinct-pool binding, <= 24 turns / shard, <= 20% run USD, clean tactical fallback). Hermetic, < 5s.
+ * `hyp/*` work over mixed workloads (no CRUD first-round preemption), the workload-scaled CRUD sweep turn cap (12 on a
+ * standard run; surface-scaled, run-fraction and finite-max bounded) on a live coordinator, Pass-2 retry eligibility of
+ * high-impact units, CVSS-tiered `BlueprintUnitQueue` order, and the reasoning-pool governor (distinct-pool binding,
+ * workload-scaled turns / shard (24 standard), <= 20% run USD, clean tactical fallback). Hermetic, < 5s.
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -39,13 +40,20 @@ import { requeueFairShare, SwarmFrontierLedger } from '../src/server/engine/swar
 import { BlueprintUnitQueue } from '../src/server/engine/swarm-wind-down.ts'
 import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
 import {
-  CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD,
+  CODE_AUDITOR_REASONING_SHARD_TURN_BUDGET,
   CODE_AUDITOR_REASONING_USD_FRACTION,
+  resolveCodeAuditorReasoningShardTurnCap,
 } from '../src/server/core/budgets/run-safety-budgets-llm.ts'
 import {
-  SWARM_CRUD_UNIT_TURN_CAP,
+  resolveSwarmCrudUnitTurnCap,
+  SWARM_CRUD_UNIT_TURN_BUDGET,
   SWARM_HIGH_IMPACT_MIN_SHARE,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import { planAuditorShards } from '../src/server/engine/swarm-coordinator-helpers.ts'
+
+/** A standard 15m run: the duration-scaled global turn budget (900s x 1.2 turns/s). */
+const STANDARD_RUN_TURNS = 1080
+const STANDARD_RUN_MS = 15 * 60_000
 
 const A = 'https://a.test'
 const B = 'https://b.test'
@@ -164,18 +172,80 @@ describe('impact-first planning (>= 75% Crit/High slots)', () => {
 })
 
 describe('CRUD sweep turn cap', () => {
-  it('unitTurnCap caps CRUD tracks at SWARM_CRUD_UNIT_TURN_CAP and leaves high-impact / bp units alone', () => {
-    assert.equal(SWARM_CRUD_UNIT_TURN_CAP, 12)
+  it('resolves 12 turns on a standard 15m run and scales smoothly with discovered surface up to the finite max', () => {
+    assert.deepEqual(
+      { ...SWARM_CRUD_UNIT_TURN_BUDGET },
+      { min: 8, defaultTurns: 12, max: 36, runTurnFraction: 0.04 },
+    )
+    assert.ok(Object.isFrozen(SWARM_CRUD_UNIT_TURN_BUDGET))
+    const standard = { runMaxTurns: STANDARD_RUN_TURNS, discoveredOps: 120 }
+    assert.deepEqual(resolveSwarmCrudUnitTurnCap(standard), {
+      cap: 12,
+      scaled: 12,
+      clampedBy: null,
+    })
+    assert.equal(resolveSwarmCrudUnitTurnCap().cap, 12, 'unknown workload => defaultTurns')
+    assert.equal(resolveSwarmCrudUnitTurnCap({ ...standard, discoveredOps: 720 }).cap, 12)
+    const caps = [720, 1080, 1440, 2160].map(
+      discoveredOps => resolveSwarmCrudUnitTurnCap({ ...standard, discoveredOps }).cap,
+    )
+    assert.deepEqual(caps, [12, 18, 24, 36], 'linear past the hunter-pool saturation surface')
+    const huge = resolveSwarmCrudUnitTurnCap({ runMaxTurns: 6000, discoveredOps: 100_000 })
+    assert.deepEqual(huge, { cap: 36, scaled: 1667, clampedBy: 'max' }, 'finite runaway ceiling')
+  })
+
+  it('never lets one CRUD unit take more than 4% of a small run budget (floored at min)', () => {
+    const big = { discoveredOps: 2160 }
+    assert.deepEqual(resolveSwarmCrudUnitTurnCap({ ...big, runMaxTurns: 500 }), {
+      cap: 20,
+      scaled: 36,
+      clampedBy: 'run_fraction',
+    })
+    assert.deepEqual(resolveSwarmCrudUnitTurnCap({ runMaxTurns: 100 }), {
+      cap: 8,
+      scaled: 12,
+      clampedBy: 'run_fraction',
+    })
+    for (const runMaxTurns of [0, -5, Number.NaN, Number.POSITIVE_INFINITY])
+      assert.equal(resolveSwarmCrudUnitTurnCap({ runMaxTurns }).cap, 12, String(runMaxTurns))
+  })
+
+  it('unitTurnCap caps CRUD tracks at the resolved cap and leaves high-impact / bp units alone', () => {
+    const crud = resolveSwarmCrudUnitTurnCap({ runMaxTurns: STANDARD_RUN_TURNS })
     for (const track of ['autorize', 'policy-lead', 'proto', 'rest'] as const)
-      assert.equal(unitTurnCap(unit('m', track), 480), 12, track)
-    assert.equal(unitTurnCap(unit('hyp/x/y', 'high_impact_sink'), 480), 480)
-    assert.equal(unitTurnCap(unit('hyp/x/y', 'blueprint'), 480), 480)
+      assert.equal(unitTurnCap(unit('m', track), 480, crud), 12, track)
+    assert.equal(unitTurnCap(unit('hyp/x/y', 'high_impact_sink'), 480, crud), 480)
+    assert.equal(unitTurnCap(unit('hyp/x/y', 'blueprint'), 480, crud), 480)
     assert.equal(
-      unitTurnCap(unit('bp/1/sqli'), 480),
+      unitTurnCap(unit('bp/1/sqli'), 480, crud),
       480,
       'untracked bp/* units are not CRUD sweeps',
     )
-    assert.equal(unitTurnCap(unit('m', 'rest'), 5), 5, 'never raises a lower worker cap')
+    assert.equal(unitTurnCap(unit('m', 'rest'), 5, crud), 5, 'never raises a lower worker cap')
+    const large = resolveSwarmCrudUnitTurnCap({
+      runMaxTurns: STANDARD_RUN_TURNS,
+      discoveredOps: 1440,
+    })
+    assert.equal(
+      unitTurnCap(unit('m', 'rest'), 480, large),
+      24,
+      'larger surface => larger CRUD cap',
+    )
+  })
+
+  it('the frontier ledger resolves the cap once from the run workload and reports it on every capped launch', () => {
+    const board = new SwarmBlackboard()
+    const ledger = new SwarmFrontierLedger(board, 400, 2160)
+    assert.deepEqual(ledger.crudTurnCap, { cap: 16, scaled: 36, clampedBy: 'run_fraction' })
+    const sweep = unit('orders', 'rest')
+    ledger.admit([sweep])
+    const maxTurns = ledger.unitTurnCap(sweep, 480)
+    assert.equal(maxTurns, 16)
+    const ev = ledger.noteClaimed('hunter-1', sweep, maxTurns)
+    assert.equal(ev?.kind, SWARM_CRUD_UNIT_TURN_CAPPED_EVENT)
+    assert.equal(ev?.detail.cap, 16)
+    assert.equal(ev?.detail.scaled, 36)
+    assert.equal(ev?.detail.clampedBy, 'run_fraction')
   })
 
   it('a live coordinator stops a CRUD sweep hunter at 12 turns and reports the truncation', async () => {
@@ -208,16 +278,17 @@ describe('CRUD sweep turn cap', () => {
       transcript: memorySink(),
       hunterPoolMin: 1,
       hunterPoolMax: 1,
-      maxTotalTurns: 200,
+      maxTotalTurns: STANDARD_RUN_TURNS,
       onEvent: (kind, detail) => events.push([kind, detail]),
     })
     const hunter = result.workers.find(w => w.workerId.startsWith('hunter'))
     assert.ok(hunter, 'the CRUD unit launched')
-    assert.equal(hunter.turnsUsed, SWARM_CRUD_UNIT_TURN_CAP)
+    assert.equal(hunter.turnsUsed, 12)
     assert.equal(hunter.stopReason, 'max_turns')
     const capped = events.filter(([k]) => k === SWARM_CRUD_UNIT_TURN_CAPPED_EVENT)
     assert.equal(capped.length, 1)
     assert.equal(capped[0]![1].maxTurns, 12)
+    assert.equal(capped[0]![1].clampedBy, null)
     assert.equal(capped[0]![1].module, 'orders')
     assert.ok(!events.some(([k]) => k === SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT))
   })
@@ -311,7 +382,11 @@ describe('Code Auditor reasoning pool', () => {
     )
   })
 
-  const harness = (bound: boolean, budgetUsd: number | null = 10) => {
+  const harness = (
+    bound: boolean,
+    budgetUsd: number | null = 10,
+    runDurationMs = STANDARD_RUN_MS,
+  ) => {
     const metrics = { costUsd: 0 }
     const profiles = [
       profile('flash', 'tactical'),
@@ -319,7 +394,7 @@ describe('Code Auditor reasoning pool', () => {
     ]
     const { pool, reasoningGov: gov } = bindCodeAuditorReasoningPool(
       profiles,
-      budgetUsd ?? undefined,
+      { budgetUsd: budgetUsd ?? undefined, durationMs: runDurationMs },
       metrics,
       resolveProfilePoolForRole,
     )
@@ -337,15 +412,24 @@ describe('Code Auditor reasoning pool', () => {
     let cost = 0
     const driver = gov.wrap(
       (kind, _message, detail) => events.push([kind, detail]),
-      async (req: { readonly branchId: string; readonly role?: 'tactical' | 'reasoning' }) => {
+      async (req: {
+        readonly branchId: string
+        readonly role?: 'tactical' | 'reasoning'
+        readonly shardOps?: number
+      }) => {
         roles.push(req.role ?? 'tactical')
         metrics.costUsd += cost
         return req.role
       },
     )
-    const drive = (branchId: string, role: 'tactical' | 'reasoning', usd = 0) => {
+    const drive = (
+      branchId: string,
+      role: 'tactical' | 'reasoning',
+      usd = 0,
+      shardOps?: number,
+    ) => {
       cost = usd
-      return driver({ branchId, role })
+      return driver({ branchId, role, ...(shardOps !== undefined ? { shardOps } : {}) })
     }
     const truncations = () =>
       events
@@ -354,8 +438,75 @@ describe('Code Auditor reasoning pool', () => {
     return { gov, events, truncations, roles, drive, metrics }
   }
 
-  it('caps each shard at 24 reasoning turns, then demotes to the tactical pool (reported once)', async () => {
-    assert.equal(CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD, 24)
+  it('resolves 24 shard turns on a standard 15m run and scales with shard size x run window to the finite max', () => {
+    assert.deepEqual(
+      { ...CODE_AUDITOR_REASONING_SHARD_TURN_BUDGET },
+      { min: 12, defaultTurns: 24, max: 60, opsPerTurn: 10, standardRunMs: STANDARD_RUN_MS },
+    )
+    assert.ok(Object.isFrozen(CODE_AUDITOR_REASONING_SHARD_TURN_BUDGET))
+    const cap = (shardOps?: number, runDurationMs?: number) =>
+      resolveCodeAuditorReasoningShardTurnCap({
+        ...(shardOps !== undefined ? { shardOps } : {}),
+        ...(runDurationMs !== undefined ? { runDurationMs } : {}),
+      })
+    assert.deepEqual(cap(), { cap: 24, scaled: 24, clampedBy: null })
+    assert.deepEqual(cap(160, STANDARD_RUN_MS), { cap: 24, scaled: 24, clampedBy: null })
+    assert.deepEqual(
+      [240, 360, 480].map(ops => cap(ops, STANDARD_RUN_MS).cap),
+      [24, 36, 48],
+      'larger shards earn more reasoning turns',
+    )
+    assert.equal(cap(240, 2 * STANDARD_RUN_MS).cap, 48, 'a 30m run doubles the shard window')
+    assert.deepEqual(cap(5000, 4 * STANDARD_RUN_MS), { cap: 60, scaled: 2000, clampedBy: 'max' })
+    assert.deepEqual(cap(100, 5 * 60_000), { cap: 12, scaled: 8, clampedBy: 'min' })
+    assert.equal(cap(Number.NaN, Number.POSITIVE_INFINITY).cap, 24, 'non-finite inputs => default')
+  })
+
+  it('planned shards carry their size into the governor; a larger shard keeps the reasoning pool longer', async () => {
+    const dirs = ['billing', 'accounts']
+    const entries = Array.from({ length: 900 }, (_, i) => ({
+      file: `srv/api/${dirs[i % 3 === 0 ? 0 : 1]}/h${i}.ts`,
+    }))
+    const shards = planAuditorShards(entries)
+    assert.deepEqual(
+      shards.map(s => s.ops),
+      [600, 300],
+      'bin-packed domain load',
+    )
+    assert.equal(planAuditorShards(entries.slice(0, 40))[0]!.ops, 40, 'single shard = every entry')
+    const h = harness(true, null)
+    for (let i = 0; i < 70; i += 1) {
+      await h.drive('code-auditor-small', 'reasoning', 0, 300)
+      await h.drive('code-auditor-large', 'reasoning', 0, 600)
+    }
+    const t = h.truncations()
+    assert.deepEqual(
+      t.map(x => [
+        x.shardId,
+        x.reason,
+        x.maxTurnsPerShard,
+        x.shardOps,
+        x.capScaled,
+        x.capClampedBy,
+      ]),
+      [
+        ['code-auditor-small', 'turn_cap', 30, 300, 30, null],
+        ['code-auditor-large', 'turn_cap', 60, 600, 60, null],
+      ],
+    )
+    assert.equal(h.gov.reasoningTurns, 90)
+  })
+
+  it('reports a max-clamped shard cap on its truncation event', async () => {
+    const h = harness(true, null, 2 * STANDARD_RUN_MS)
+    for (let i = 0; i < 61; i += 1) await h.drive('code-auditor-1', 'reasoning', 0, 900)
+    assert.deepEqual(
+      h.truncations().map(x => [x.maxTurnsPerShard, x.capScaled, x.capClampedBy]),
+      [[60, 180, 'max']],
+    )
+  })
+
+  it('caps each shard at 24 reasoning turns on a standard run, then demotes to the tactical pool (reported once)', async () => {
     const h = harness(true, null)
     for (let i = 0; i < 30; i += 1) await h.drive('code-auditor-1', 'reasoning')
     await h.drive('code-auditor-2', 'reasoning')

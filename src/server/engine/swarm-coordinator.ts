@@ -69,7 +69,6 @@ import {
   type SwarmWindDownState,
 } from './swarm-wind-down.ts'
 import { admitNextSwarmWorker, countBy } from './swarm-unit-admission.ts'
-import { unitTurnCap } from './swarm-impact-rank.ts'
 import {
   requeueFairShare,
   subscribePreSwarmUnits,
@@ -205,7 +204,8 @@ export class SwarmCoordinator {
     }
     this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
     this.blackboard.onBlueprintUnit((unit, bp) => this.queueBlueprintUnit(unit, bp))
-    this.frontier = new SwarmFrontierLedger(this.blackboard)
+    const discoveredOps = opts.knowledge.entries.length
+    this.frontier = new SwarmFrontierLedger(this.blackboard, this.maxTotalTurns, discoveredOps)
     this.frontier.admit(this.units)
     if (opts.breaker && !seedOnly)
       this.unsubscribeStream = subscribePreSwarmUnits(opts.breaker, u => this.admitStreamed(u))
@@ -515,7 +515,7 @@ export class SwarmCoordinator {
         `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
       const base = this.spec('hunter', brief, swarmUnitFocus(unit, key))
       return {
-        spec: { ...base, maxTurns: unitTurnCap(unit, base.maxTurns) },
+        spec: { ...base, maxTurns: this.frontier.unitTurnCap(unit, base.maxTurns) },
         claimOnLaunch: true,
         unit,
       }
