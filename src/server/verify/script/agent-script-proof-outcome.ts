@@ -35,8 +35,22 @@ export interface AgentScriptProofOutcomeInput {
   readonly hostTranscript: HostSignedTranscript | null
 }
 
-const hasAuthenticated401 = (list: readonly ScriptProofExchange[]): boolean =>
-  list.some(ex => Boolean(ex.personaHandle && ex.personaHandle.trim()) && ex.status === 401)
+/**
+ * Session drift = an authenticated persona whose session demonstrably died: it got a 401 and no 2xx anywhere in the
+ * attempt. A persona that also got a 2xx is still live, so its 401 is an access decision (RBAC denial), not drift.
+ * Patch retest stays fail-closed independently (`assessRetestHealth` runs over every raw exchange).
+ */
+export function hasUnrecoveredAuthenticated401(list: readonly ScriptProofExchange[]): boolean {
+  const denied = new Set<string>()
+  const live = new Set<string>()
+  for (const ex of list) {
+    const handle = ex.personaHandle?.trim()
+    if (!handle) continue
+    if (ex.status === 401) denied.add(handle)
+    else if (typeof ex.status === 'number' && ex.status >= 200 && ex.status < 300) live.add(handle)
+  }
+  return [...denied].some(handle => !live.has(handle))
+}
 
 export function buildAgentScriptProofOutcome(
   input: AgentScriptProofOutcomeInput,
@@ -119,7 +133,7 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
       att.failures.some(f => f.startsWith('composite_receipt:')),
     )
     const drifted =
-      hasAuthenticated401(exchanges) ||
+      hasUnrecoveredAuthenticated401(exchanges) ||
       verdict.attempts.some(att => att.nonceMismatch || !att.signaturesValid)
     const fallbackOrigin =
       exchanges.find(exchange => exchange.sessionRole === 'probe')?.origin ??
@@ -326,7 +340,7 @@ function singleHopOutcome(
   if (!verification.confirmed) {
     const reason = classifyAgentScriptOracleFailure({
       hasCompositeFailure: false,
-      drifted: hasAuthenticated401(exchanges),
+      drifted: hasUnrecoveredAuthenticated401(exchanges),
       hasCaptureWithClaims: true,
       receiptBuilt: verification.rule !== 'none',
       verdictReason: verdict.reason,

@@ -429,6 +429,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
         this.options.canary ??
         (this.options.grant as Grant & { canaryBroker?: VerifyCanaryBroker }).canaryBroker,
       diffDigestKey: this.compositeSigningKey,
+      ...(this.options.defaultVulnClass ? { defaultVulnClass: this.options.defaultVulnClass } : {}),
       runHttpExchange: async (args, nonce, stamps) =>
         (await this.handleHttp(args, nonce, 'http', stamps)) as ProveHttpExchangeResult,
       exchangeViewFromTranscript: id => this.exchangeViewFromTranscript(id),

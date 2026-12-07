@@ -57,6 +57,8 @@ export interface ProveHandlerHost {
   readonly defaultOrigin: string | undefined
   readonly canaryBroker: VerifyCanaryBroker | undefined
   readonly diffDigestKey?: string
+  /** Submission oracle / vulnClass; `prove.mutation` / `prove.boundary` fall back to it when args omit a class. */
+  readonly defaultVulnClass?: string
   runHttpExchange(
     args: Record<string, unknown>,
     nonce: string,

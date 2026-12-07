@@ -120,6 +120,7 @@ export function createAgentScriptAttemptOpener(
       ...(params.findingSink ? { findingSink: params.findingSink } : {}),
       ...(params.exchangeRecorder ? { exchangeRecorder: params.exchangeRecorder } : {}),
       ...(params.capturedWireStore ? { capturedWireStore: params.capturedWireStore } : {}),
+      ...(params.defaultVulnClass ? { defaultVulnClass: params.defaultVulnClass } : {}),
       ...(effectiveCompositeVerifyOptions
         ? { compositeVerifyOptions: effectiveCompositeVerifyOptions }
         : {}),

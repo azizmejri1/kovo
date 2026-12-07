@@ -6,7 +6,8 @@ import type { BoundaryClass, ImpactClass } from '../../oracle-invariants.ts'
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { isMissingAuthenticationLabel } from '../../kernel/support/missing-authentication.ts'
-import { isAuthBypassLabel } from '../../oracle-spec.ts'
+import { isAuthBypassLabel, resolveImpactClassForLabel } from '../../oracle-spec.ts'
+import { resolveHypothesisClass } from '../../protocol/hypothesis-registry.ts'
 import { canonicalMissingAuthLabel } from '../compiler/missing-auth-hints.ts'
 import {
   asRecord,
@@ -129,7 +130,8 @@ export async function handleProveAccessBoundary(
   const probe = await host.runHttpExchange(probeArgs, nonce, hostAssignedStamp('probe'))
 
   const expectControlDenied = (args.expectControlDenied ?? args.expect_control_denied) !== false
-  const rawVuln = args.vulnClass ?? args.vuln_class
+  // A script that omits `vulnClass` inherits the submission's oracle (expectControlDenied default is unchanged).
+  const rawVuln = args.vulnClass ?? args.vuln_class ?? host.defaultVulnClass
   // Explicit CWE-306 aliases (`missing_auth`, `cwe-306`, ...) take the kernel label; `unauthenticated_*` stays as is.
   const vulnClass =
     typeof rawVuln === 'string' && rawVuln.trim()
@@ -250,6 +252,36 @@ function collectionEmptied(
   return keys.length === 1 ? keys[0]! : null
 }
 
+/**
+ * Claim class for `prove.persisted_mutation`: an explicit `impactClass` wins; otherwise the call's (or submission's)
+ * vulnClass resolves through the OracleSpec registry, then the hypothesis-class registry (`intra_tenant_rbac_bfla` ->
+ * `bfla`). `mass_assignment` stays the default only when no class label resolves.
+ */
+export function resolveMutationImpactClass(
+  args: Record<string, unknown>,
+  defaultVulnClass: string | undefined,
+): { impactClass: ImpactClass; vulnClass: string | null } {
+  const rawImpact = args.impactClass ?? args.impact_class
+  const rawVuln = args.vulnClass ?? args.vuln_class ?? defaultVulnClass
+  const vulnClass = typeof rawVuln === 'string' && rawVuln.trim() ? rawVuln.trim() : null
+  if (typeof rawImpact === 'string' && rawImpact.trim()) {
+    return { impactClass: rawImpact.trim() as ImpactClass, vulnClass }
+  }
+  const hypothesis = vulnClass ? resolveHypothesisClass(vulnClass) : null
+  const resolved =
+    (vulnClass ? resolveImpactClassForLabel(vulnClass) : undefined) ??
+    (hypothesis ? resolveImpactClassForLabel(hypothesis.vulnClass) : undefined)
+  return { impactClass: resolved ?? 'mass_assignment', vulnClass }
+}
+
+/** Promoted-arm / persona fields `handleUniversalProve` resolved from `readArm` / `mutateArm` (and aliases). */
+function resolvedArm(raw: unknown): { persona?: unknown; capability?: Record<string, unknown> } {
+  const arm = asRecord(raw)
+  if (!arm) return {}
+  const capability = asRecord(arm.capability)
+  return { persona: arm.persona, ...(capability ? { capability } : {}) }
+}
+
 export async function handleProvePersistedMutation(
   host: ProveHandlerHost,
   args: Record<string, unknown>,
@@ -271,8 +303,25 @@ export async function handleProvePersistedMutation(
     mutRec?.as ??
     mutRec?.as_persona ??
     mutRec?.persona
-  const readPersona = cleanPersona(args.readPersona ?? args.read_persona ?? mutPersonaRaw)
-  const mutatePersona = cleanPersona(args.mutatePersona ?? args.mutate_persona ?? mutPersonaRaw)
+  const readArm = resolvedArm(args.readOptions)
+  const mutateArm = resolvedArm(args.mutateOptions)
+  // `controlPersona` / `probePersona` are the `prove.isolation` names for the same two arms (explicit names win).
+  const readPersona = cleanPersona(
+    args.readPersona ??
+      args.read_persona ??
+      args.controlPersona ??
+      args.control_persona ??
+      readArm.persona ??
+      mutPersonaRaw,
+  )
+  const mutatePersona = cleanPersona(
+    args.mutatePersona ??
+      args.mutate_persona ??
+      args.probePersona ??
+      args.probe_persona ??
+      mutateArm.persona ??
+      mutPersonaRaw,
+  )
   // A Server Action readback (`Next-Action` header / actionId on the read target) is a POST like `ctx.nextAction`.
   const readMethod =
     typeof (args.readMethod ?? args.read_method) === 'string'
@@ -288,6 +337,7 @@ export async function handleProvePersistedMutation(
     normalizeArmTarget(host.defaultOrigin, readRoute, {
       method: readMethod,
       ...(readPersona ? { persona: readPersona } : {}),
+      ...(readArm.capability ? { capability: readArm.capability } : {}),
       sessionGroupRole: 'control',
       session: readSession,
     }),
@@ -301,6 +351,7 @@ export async function handleProvePersistedMutation(
         ? String(mutNested.method ?? mutRec?.method).toUpperCase()
         : 'POST',
     ...(mutatePersona ? { persona: mutatePersona } : {}),
+    ...(mutateArm.capability ? { capability: mutateArm.capability } : {}),
     sessionGroupRole: 'probe',
     session: String(mutNested.session ?? mutRec?.session ?? readSession),
     // A top-level `actionId` addresses the mutation (the spec's own id / Next-Action header wins).
@@ -317,6 +368,7 @@ export async function handleProvePersistedMutation(
     normalizeArmTarget(host.defaultOrigin, readRoute, {
       method: readMethod,
       ...(readPersona ? { persona: readPersona } : {}),
+      ...(readArm.capability ? { capability: readArm.capability } : {}),
       sessionGroupRole: 'control',
       session: readSession,
     }),
@@ -351,14 +403,12 @@ export async function handleProvePersistedMutation(
     ? JSON.stringify(delta.after) === JSON.stringify(expectedVal)
     : true
 
-  const rawImpact = args.impactClass ?? args.impact_class
-  const impactClass: ImpactClass = (
-    typeof rawImpact === 'string' && rawImpact.trim() ? rawImpact.trim() : 'mass_assignment'
-  ) as ImpactClass
+  const { impactClass, vulnClass } = resolveMutationImpactClass(args, host.defaultVulnClass)
   const reqJson = typeof mutArgs.body === 'string' ? parseJsonSafe(mutArgs.body) : undefined
   const claim: Extract<VerifyClaim, { kind: 'impact' }> = {
     kind: 'impact',
     impactClass,
+    ...(vulnClass ? { vulnClass } : {}),
     probeExchangeId: mutation.exchangeId,
     beforeExchangeId: before.exchangeId,
     afterExchangeId: after.exchangeId,

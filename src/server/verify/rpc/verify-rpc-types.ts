@@ -150,6 +150,8 @@ export interface VerifyRpcSessionOptions {
    * specs seed from them, and the explore server's `ctx.captured()` / `ctx.replay()` list and re-send them.
    */
   capturedWireStore?: ExploreCapturedWireStore
+  /** Submission oracle / vulnClass threaded into `ctx.prove.*` handlers (claim class when the script omits it). */
+  defaultVulnClass?: string
 }
 
 export interface RpcPayload {

@@ -721,7 +721,14 @@ export async function handleUniversalProve(
     return handleProveAccessBoundary(host.legacyHost, a, nonce)
   }
   if (op === 'prove.mutation' || op === 'prove.persistedMutation') {
-    return handleProvePersistedMutation(host.legacyHost, args, nonce)
+    // Same promoted-arm / persona arm vocabulary as `prove.isolation` (control/read vs. probe/mutate).
+    const a = legacyArgs(host, args, [
+      ['controlArm', 'readOptions'],
+      ['readArm', 'readOptions'],
+      ['probeArm', 'mutateOptions'],
+      ['mutateArm', 'mutateOptions'],
+    ])
+    return handleProvePersistedMutation(host.legacyHost, a, nonce)
   }
   if (op === 'prove.headerContract') {
     const mode = str(args.mode) || 'cors_credentialed_read'

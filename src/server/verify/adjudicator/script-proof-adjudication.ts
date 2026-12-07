@@ -131,13 +131,32 @@ function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): bool
  *   - `non_authz_custody_class`: a claim-less script whose non-AuthZ class (`sqli_boolean`, `blind_time_*`) has no
  *     single-hop receipt rule but a host-stamped custody kernel family (`script-nonauthz-custody.ts`).
  *   - `rbac_role_premise`: a same-tenant RBAC / BFLA script (e.g. `ctx.prove.isolation({ vulnClass: 'bfla' })`) whose
- *     single-hop receipt rejected it. That 1-node envelope never sees the host role premises, so its verdict is
+ *     single-hop receipt / `impact` / `boundary` claim rejected it. That 1-node envelope never sees the host role premises, so its verdict is
  *     uninformed; the transcript adjudicator re-runs the untouched `intra_tenant_rbac_bfla` kernel WITH them (a denied
  *     probe or a missing `role_restriction_premise` still rejects).
  *   - `authz_receipt_unbuildable`: a `receipt_unbuildable` script (any rejector, incl. `boundary`) whose class is a
  *     single-boundary AuthZ class (or unlabeled with >= 2 authenticated actors); RBAC-class hits map to `rbac_role_premise`.
  * Every other rejection (bad claims, multi-hop edge failures, preflight) stays final.
  */
+/**
+ * Single-hop claim rejectors that never see host role premises (`receipt`, `ctx.prove.mutation` -> `impact`,
+ * `ctx.prove.isolation` -> `boundary`), whatever health reason the outcome layer stamped. Script-integrity and
+ * execution failures (nonce / transcript / composite / checkpoint) stay final: their transcript is not trustworthy.
+ */
+function rbacSingleHopRejected(verdict: ScriptProofTranscriptView['verdict']): boolean {
+  const rb = verdict.rejectedBy
+  if (rb !== 'receipt' && rb !== 'impact' && rb !== 'boundary') return false
+  const r: string = verdict.reason
+  return (
+    r !== 'nonce_reuse' &&
+    r !== 'nonce_mismatch' &&
+    r !== 'transcript_mismatch' &&
+    r !== 'execution_failed' &&
+    r !== 'composite_stage_rejected' &&
+    r !== 'checkpoint_only'
+  )
+}
+
 export function scriptProofAdjudicationTrigger(
   proof: ScriptProofTranscriptView,
   vulnClassHint?: string | null,
@@ -152,7 +171,7 @@ export function scriptProofAdjudicationTrigger(
     ? receiptUnbuildableAuthzClass(proof.hostTranscript, vulnClassHint)
     : null
   if (unbuildable) return unbuildable === 'authz_rbac' ? 'rbac_role_premise' : 'authz_receipt_unbuildable'
-  if (proof.verdict.rejectedBy === 'receipt' && bugClassFromVulnClassHint(vulnClassHint) === 'authz_rbac') return 'rbac_role_premise'
+  if (bugClassFromVulnClassHint(vulnClassHint) === 'authz_rbac' && rbacSingleHopRejected(proof.verdict)) return 'rbac_role_premise'
   const comp = proof.compositeReceipt
   if (!comp || comp.verification.failedStage !== 'edge_binding') return null
   const authz = (h: string | null | undefined): boolean => {
@@ -343,6 +362,7 @@ const WITNESS_RECOVERABLE_SLOTS: ReadonlySet<MissingFactSlot> = new Set<MissingF
   'anon_denied_control',
   'denied_control',
   'attacker_baseline',
+  'before_after_readback',
 ])
 
 /**
@@ -351,7 +371,10 @@ const WITNESS_RECOVERABLE_SLOTS: ReadonlySet<MissingFactSlot> = new Set<MissingF
  */
 function witnessFallbackTrigger(proof: ScriptProofTranscriptView, trigger: ScriptProofAdjudicationTrigger): boolean {
   if (trigger === 'claims_missing' || trigger === 'authz_receipt_unbuildable') return true
-  return trigger === 'rbac_role_premise' && proof.verdict.reason === 'receipt_unbuildable'
+  if (trigger !== 'rbac_role_premise') return false
+  // `impact` / `boundary`: the single-hop claim (no host role premises) judged it, never the RBAC kernel.
+  const rb = proof.verdict.rejectedBy
+  return proof.verdict.reason === 'receipt_unbuildable' || rb === 'impact' || rb === 'boundary'
 }
 
 /** A claim-less script transcript handed to the AuthZ witness replay: its HMAC-signed host fact log + ordered exchange ids. */
@@ -398,8 +421,10 @@ export function scriptAdjudicationRejectCodes(
   adj: Pick<TranscriptAdjudicationOutcome, 'missingFact' | 'rejectedBy'>,
 ): { readonly failedStage: string; readonly rejectedBy: string } {
   const rb = typeof adj.rejectedBy === 'string' ? adj.rejectedBy.trim().toLowerCase() : ''
+  const kernelCode = rb.length <= 48 && KERNEL_CODE_RE.test(rb) && !/[0-9a-f]{16,}/.test(rb) ? rb : null
+  // The exact kernel rejector (`probe_not_ok`, `public_operation_veto`, ...) is the stage when no typed fact is missing.
   return {
-    failedStage: adj.missingFact ? `missing_${adj.missingFact}` : 'transcript_adjudication_rejected',
-    rejectedBy: rb.length <= 48 && KERNEL_CODE_RE.test(rb) && !/[0-9a-f]{16,}/.test(rb) ? rb : 'host_transcript_adjudicator',
+    failedStage: adj.missingFact ? `missing_${adj.missingFact}` : (kernelCode ?? 'transcript_adjudication_rejected'),
+    rejectedBy: kernelCode ?? 'host_transcript_adjudicator',
   }
 }

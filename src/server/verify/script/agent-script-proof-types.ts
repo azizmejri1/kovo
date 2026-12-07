@@ -59,6 +59,8 @@ export interface AgentScriptProofParams {
   exchangeRecorder?: VerifyRpcSessionOptions['exchangeRecorder']
   /** Run Plane-1 captured wire templates: `ctx.prove.*({ captureId })` request specs seed from them. */
   capturedWireStore?: VerifyRpcSessionOptions['capturedWireStore']
+  /** Submission oracle / vulnClass: `ctx.prove.*` calls that omit a class resolve their claim class from it. */
+  defaultVulnClass?: VerifyRpcSessionOptions['defaultVulnClass']
 }
 
 export type AgentScriptVerifyReason = VerifyReason | RetestFailureReason

@@ -459,6 +459,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
           ...(deps.capturedWireStore ? { capturedWireStore: deps.capturedWireStore } : {}),
+          ...(args.vulnClass ? { defaultVulnClass: args.vulnClass } : {}),
         })
         // A single-hop-confirmed query_differential receipt (sqli_error / nosqli error signature, ...) must also clear the
         // family's host custody kernel; a rejection strips the receipt so it is neither persisted nor co-persisted.
