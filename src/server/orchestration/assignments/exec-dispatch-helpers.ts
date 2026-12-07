@@ -8,7 +8,6 @@ import { normalizeEndpointTemplate } from '../../core/dedup/index.ts'
 import { intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
 import { classifyProviderFailure } from '../../runtime/llm/provider.ts'
 import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
-import { dedupeCodeAuditSuspects } from '../../discovery/audit/semantic-audit.ts'
 import type {
   DetectQuarantinedOriginsInput,
   DetectQuarantinedOriginsResult,
@@ -378,6 +377,27 @@ export function sinkCategoryAndSkills(sinkKind: string): {
         skills: ['source-first-audit', 'false-positive-elimination'],
       }
   }
+}
+
+/**
+ * First-seen dedupe of code-audit suspects by source location `(repo, file, line, sinkKind)`; suspects with no file
+ * fall back to their id. Inlined here (pure) so the exec scheduler does not depend on the semantic-audit pipeline.
+ */
+function dedupeCodeAuditSuspects<T extends { id: string; data: unknown }>(
+  suspects: readonly T[],
+): T[] {
+  const kept = new Map<string, T>()
+  for (const suspect of suspects) {
+    const raw = suspect.data
+    const d = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const text = (v: unknown): string => (typeof v === 'string' ? v : '')
+    const line = typeof d.line === 'number' && Number.isFinite(d.line) ? d.line : 0
+    const key = text(d.file)
+      ? [text(d.repo), text(d.file), String(line), text(d.sinkKind)].join('|')
+      : `id:${suspect.id}`
+    if (!kept.has(key)) kept.set(key, suspect)
+  }
+  return [...kept.values()]
 }
 
 /**
