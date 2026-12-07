@@ -34,7 +34,7 @@ const FAMILY_HINT: Readonly<Record<NonAuthzOracleFamily, (oracle: string) => str
       '{{delayToken}} for interleaved multi-dose trials.',
     compute_expr: (oracle: string) =>
       `verify_finding({ oracle: "${oracle}", script }): ${INJECTION_SCRIPT_EXAMPLE} + vulnClass: '${oracle}'. ` +
-      'Control = benign literal; probe = same slot; host mints 2 a*b challenges.',
+      'benign literal ctrl; 2 a*b; align file header dialect & alt routes.',
     oob_custody: (oracle: string) =>
       `Run verify_finding({ oracle: "${oracle}", script }) using ctx.prove.oob({ inject }) (host HMAC OOB token + inert control twin).`,
     browser_exec: (oracle: string) =>

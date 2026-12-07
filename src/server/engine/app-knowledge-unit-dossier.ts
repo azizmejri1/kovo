@@ -100,6 +100,14 @@ export function buildUnitSinkDossier(
           ]
         : []),
       ...(h.guardedSibling ? [`guarded sibling (401/403 guard): ${h.guardedSibling}`] : []),
+      ...(h.family === 'expression_eval'
+        ? [
+            `template syntax check: inspect the top/header of ${h.entrypointFile}` +
+              (h.file !== h.entrypointFile ? ` and ${h.file}` : '') +
+              ' with read_source (declared syntax/prolog and enclosing macro/directive wrappers) ' +
+              "so the probe wraps {{expr}} in the file's actual template engine dialect.",
+          ]
+        : []),
       h.summary,
       ...(h.codeSlice ? ['```', h.codeSlice, '```'] : []),
     ].join('\n')

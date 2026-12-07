@@ -200,9 +200,12 @@ export function computeExprOracleOf(
 export const computeExprProveRecipe = (oracle: ComputeExprOracle = 'ssti'): string =>
   `Mode D recipe (compute_expr): verify_finding({ oracle: "${oracle}", script }) whose script calls ` +
   `${INJECTION_SCRIPT_EXAMPLE} with vulnClass: '${oracle}' (control = benign literal, probe = expression in the same ` +
-  'slot; the host mints the arithmetic challenges). Never settle it with a run_sandbox_script scriptRunId. Send every ' +
-  'k=v dispatch-guard param from `request shape:` on BOTH the control and probe arms; if the primary route wraps or ' +
-  'escapes the output in a page shell, retry each listed `alternate routes:` route.'
+  'slot; the host mints the arithmetic challenges). Never settle it with a run_sandbox_script scriptRunId. ' +
+  'Before probing, read the entrypoint and sink file header/prolog and enclosing macro/directive wrappers with ' +
+  'read_source to match the declared template or evaluator dialect rather than guessing a single generic syntax. ' +
+  'Send every k=v dispatch-guard param from `request shape:` on BOTH the control and probe arms. ' +
+  'On probe_unhealthy (host-computed output absent), re-check the declared syntax/macro nesting via read_source ' +
+  'to align the probe dialect around {{expr}}, and retry each listed `alternate routes:` route for raw unescaped output.'
 
 const MAX_SUMMARY_CHARS = 240 // kovo-cap: render:blackboard-summary-excerpt
 /** Bounded blackboard / brief excerpt (explicit `…` suffix when clipped). */
