@@ -115,7 +115,7 @@ import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import type { WorldSetupTransport } from './engine-types.ts'
 import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveSwarmContextBudget } from './swarm-worker.ts'
-import { createSessionLeadTap, settleVerifyFindingRejection } from './verify-reject-leads.ts'
+import { createSessionLeadTap, factLogExchangeResolver, settleVerifyFindingRejection } from './verify-reject-leads.ts'
 import { tenantCustodyKeysForActors, withTenantCustodyLease, type TenantCustodyActor } from '../verify/inline/tenant-custody-lease.ts'
 import type { PolicyOperationIndex } from '../verify/inline/role-premise-coverage.ts'
 
@@ -410,6 +410,7 @@ export function buildV9LiveSeam(
   // so attribution never falls back to whichever exchange happened to be recorded last.
   const scriptProofEndpoints = createScriptProofEndpointTracker()
   const verifyFindingTransport = createVerifyFindingTransport(v9Transport)
+  const lookupFactExchange = factLogExchangeResolver(factLog) // REPL-cited ids live only in the fact log
   const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome & ConfirmedEndpointHint> => {
     const out = scriptProofEndpoints.attach(await withTenantCustodyLease(
       host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
@@ -450,7 +451,7 @@ export function buildV9LiveSeam(
     } satisfies LiveVerifyFindingDeps), host.signal))
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
     const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges,
-      session.staticSurface?.policyOperationIndex) // C19 coverage + tap
+      session.staticSurface?.policyOperationIndex, lookupFactExchange) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {
       verified: out.verified, outcome: out.verified ? 'confirmed' : 'rejected', mode: out.mode,
       ...(out.verified

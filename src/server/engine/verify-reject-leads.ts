@@ -18,6 +18,7 @@ import {
   type PremiseCoverage,
 } from '../verify/inline/role-premise-coverage.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
+import type { HostFactLog } from '../host-fact-log.ts'
 import {
   createLeadRejectionTap,
   leadOperationKey,
@@ -141,6 +142,31 @@ export interface VerifyFindingRejectSettlement {
  * `no_issue_found`.
  */
 const WITNESS_REPLAY_REJECTOR = 'witness_replay'
+
+/** The request shape settlement reads from a terminal exchange (recorded, or resolved from the host fact log). */
+type VerifyRejectExchange = Pick<
+  RecordedRequestExchange,
+  'exchangeId' | 'origin' | 'method' | 'pathAndQuery' | 'requestHeaders' | 'requestBody'
+>
+
+/** REPL-cited (`ExploreRpcServer`) exchanges land only in the host fact log, never in the seam's `recordedExchanges`. */
+export function factLogExchangeResolver(
+  factLog: Pick<HostFactLog, 'getExchange'>,
+): (id: string) => VerifyRejectExchange | undefined {
+  return id => {
+    const f = factLog.getExchange(id)
+    if (!f) return undefined
+    const { exchangeId, origin, method, pathAndQuery, requestHeaders } = f
+    return {
+      exchangeId,
+      origin,
+      method,
+      pathAndQuery,
+      requestHeaders,
+      ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}),
+    }
+  }
+}
 const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
 
 /**
@@ -172,6 +198,8 @@ export function settleVerifyFindingRejection(
   exchangeIds: readonly string[],
   recordedExchanges: readonly RecordedRequestExchange[],
   policyIndex?: PolicyOperationIndex | null,
+  /** Host fact-log fallback for cited ids that never entered `recordedExchanges` (REPL / `ExploreRpcServer` sends). */
+  resolveExchange?: (id: string) => VerifyRejectExchange | undefined,
 ): VerifyFindingRejectSettlement | null {
   if (out.verified || out.mode === 'D' || out.rejectedBy === 'verify_finding_args') return null
   const requested = args.oracle?.trim() || null
@@ -184,10 +212,13 @@ export function settleVerifyFindingRejection(
   const family = nonAuthz ? requested : oracle
   const preflight = out.rejectedBy === WITNESS_REPLAY_REJECTOR
   const failureCode = out.failureCode?.trim() || null
-  const probeExchangeId = args.terminalExchangeId ?? exchangeIds.at(-1) ?? null
-  const termEx = probeExchangeId
-    ? recordedExchanges.find(ex => ex.exchangeId === probeExchangeId)
-    : undefined
+  const lookupEx = (id: string | null | undefined): VerifyRejectExchange | undefined =>
+    id ? (recordedExchanges.find(ex => ex.exchangeId === id) ?? resolveExchange?.(id)) : undefined
+  const citedProbeId = args.terminalExchangeId ?? exchangeIds.at(-1) ?? null
+  // Kernel-first: a non-preflight rejection judged the host-replayed `out.probeExchangeId`; the cited ids may live only
+  // in the REPL fact log or end on a non-probe arm (setup / readback), so they are the fallback.
+  const termEx = (!preflight ? lookupEx(out.probeExchangeId) : undefined) ?? lookupEx(citedProbeId)
+  const probeExchangeId = termEx?.exchangeId ?? out.probeExchangeId ?? citedProbeId
   const last = args.reproducer?.at(-1)
   const target = termEx
     ? { origin: termEx.origin, method: termEx.method, path: termEx.pathAndQuery }
