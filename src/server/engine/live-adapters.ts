@@ -8,7 +8,9 @@ import { join } from 'node:path'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { isLocalLabAllowed } from '../core/config/index.ts'
 import { isSeamCounter } from '../core/ports/run-graph.ts'
-import { resolveSandboxReplPoolSize } from '../core/budgets/run-safety-budgets-llm.ts'
+import { resolveSandboxReplPoolSize, SANDBOX_REPL_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-llm.ts'
+import { parseBoundedBudgetEnv } from '../core/budgets/run-safety-budgets-bounds.ts'
+import { resolveSurfaceScaledConcurrency, SWARM_SURFACE_SCALED_CONCURRENCY } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { resolvePoolMinContextWindow, resolveProviderRuntimePolicy } from '../provider-runtime-policy.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
 import {
@@ -115,6 +117,7 @@ import {
 } from './tools/verify-finding.ts'
 import { getRunCanaryRegistry, type RunEntityFactory } from './entity-factory.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
+import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import type { WorldSetupTransport } from './engine-types.ts'
 import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
@@ -262,19 +265,41 @@ export function assertV9ModelConfigured(
   throw new Error(message)
 }
 
+/** Session the live seam reads: the shared `RunSession` plus its static surface (incl. live Server Action pairing). */
+type LiveSeamSession = LiveRunSession & {
+  readonly staticSurface?: AppKnowledgeStaticSurface & Pick<LiveVerifyFindingDeps, 'restrictedFieldPremises'> & {
+    readonly policyOperationIndex?: PolicyOperationIndex
+    /** Live action ids paired with their static `'use server'` export (`SessionStaticSurface.serverActions.live`). */
+    readonly serverActions: { readonly live?: readonly { readonly action: RuntimeServerAction }[] }
+  }
+}
+/** Finished pre-swarm `$0` stage handoff. */
+interface LiveSeamHandoff {
+  readonly preSwarm?: Option7PreSwarmHandoff
+  readonly executed?: readonly RecordedRequestExchange[]
+}
+
+/** Live Server Action id -> export name over the runtime actions and the static surface's live pairings. */
+function liveSeamActionExports(session: LiveSeamSession): Map<string, string> {
+  const paired = (session.staticSurface?.serverActions.live ?? []).map(l => l.action)
+  return liveActionExportNames([...session.runtimeServerActions, ...paired])
+}
+
+/** REPL pool width of a live seam: the session's surface-scaled swarm slots (the asset pool width it resolves to). */
+function liveSeamReplCapacity(session: LiveSeamSession): number {
+  const asset = resolveSurfaceScaledConcurrency({
+    endpoints: session.routes.length, sdlOperations: session.sdlOperations.length,
+    serverActions: session.runtimeServerActions.length, origins: session.approvedOrigins.length,
+  }).slots
+  return resolveLiveSandboxReplCapacity(session.run.workerConcurrency, asset)
+}
+
 /**
  * Build the live C17 Swarm execution seam over the shared `RunSession` (and its ONE `SessionStaticSurface`). `handoff`
  * is the session's finished pre-swarm `$0` stage: its frozen result and the exchanges it sent (they close coverage with
  * the swarm's own).
  */
-export function buildV9LiveSeam(
-  session: LiveRunSession & {
-    readonly staticSurface?: AppKnowledgeStaticSurface & Pick<LiveVerifyFindingDeps, 'restrictedFieldPremises'> & {
-      readonly policyOperationIndex?: PolicyOperationIndex
-    }
-  },
-  handoff: { readonly preSwarm?: Option7PreSwarmHandoff; readonly executed?: readonly RecordedRequestExchange[] } = {},
-): V9Option7ExecutionSeam {
+export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHandoff = {}): V9Option7ExecutionSeam {
   const { graph: host, run, assignment, metrics, deadlineMs, maxDurationMs, grant, secrets, principals, scopePolicy } = session
   const { personaLedger, wireCatalog, findingSink, approvedOrigins, routes, hostRolePremises, policyLeads } = session
   const { sdlOperations, runtimeServerActions, repoDir: v9RepoDir } = session
@@ -300,9 +325,11 @@ export function buildV9LiveSeam(
   const v9WebSocketTransport = createV9BrokerWebSocketTransport(egress)
   // C25 W1-A: ONE run entity factory behind verify_finding victim auto-seeding, field-scope pre-seeding and REPL
   // `ctx.setupVictim`; default setup sends ride the broker as `arm: 'setup'`, canaries land in the run mint ledger.
+  const actionExports = liveSeamActionExports(session)
   const entityFactory = createLiveEntityFactory({
     runId: run.id,
     personaLedger,
+    actionExports, // Server Action entity kinds (`createSurveyAction` -> `survey`) for live-learned action recipes
     wireCatalog,
     vault: host.capturedWireVault,
     // Static create recipes the session factory learned from source (Phase-0 may never have captured a create).
@@ -341,6 +368,8 @@ export function buildV9LiveSeam(
     if (isSeamCounter(kind)) host.trace.count(kind)
     try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore */ }
   }
+  const exportCount = actionExports.size
+  if (exportCount > 0) onEvent('verify.entity_factory.action_export_bound', 'Live factory bound Server Action exports.', { exportCount })
   // C22: ONE pool-minimum runtime policy sizes every worker's ContextCompactor, prefix and tool-result budgets.
   const poolMinContextWindow = resolvePoolMinContextWindow(pool)
   const runtimePolicy = resolveProviderRuntimePolicy(pool[0], { role: 'tactical', purpose: 'worker', poolMinContextWindow })
@@ -402,8 +431,9 @@ export function buildV9LiveSeam(
         assignmentId: assignment.id,
         runId: run.id,
         ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
-        // One warm slot per concurrent hunter (slots open lazily), bounded by the LLM-runtime REPL pool ceiling.
-        capacity: resolveSandboxReplPoolSize(run.workerConcurrency),
+        // One warm slot per concurrent hunter (slots open lazily): sized to the surface-scaled swarm width, so a 16-32
+        // hunter swarm is never serialized behind the run's base worker count (operator env override still wins).
+        capacity: liveSeamReplCapacity(session),
         onSeamEvent: ev => onEvent(ev.name, `Sandbox REPL script completed (ok=${ev.ok}, exchanges=${ev.exchangeCount})`, { ...ev }),
       })
     : null
@@ -680,8 +710,38 @@ export function verifyFindingCustodyTerminal(
     : null
 }
 
-/** Run entity factory port used by the live seam (verify_finding auto-seeding + REPL `ctx.setupVictim`). */
-export type LiveEntityFactoryPort = Pick<RunEntityFactory, 'mintAndBind' | 'harvestBaselinePair'>
+/**
+ * Live sandbox REPL pool width: `KOVO_SANDBOX_REPL_CONCURRENCY` when the operator pins it, else one warm slot per
+ * concurrent hunter of the wider of the run's worker count and the resolved asset pool, capped at the single-origin
+ * surface-scaled swarm ceiling (`SWARM_SURFACE_SCALED_CONCURRENCY.singleOriginMax`) and the REPL hard max.
+ */
+export function resolveLiveSandboxReplCapacity(
+  workerConcurrency: number, assetConcurrency: number, env?: Readonly<Record<string, string | undefined>>,
+): number {
+  const base = resolveSandboxReplPoolSize(workerConcurrency, env)
+  if (parseBoundedBudgetEnv(SANDBOX_REPL_POOL_BOUNDS.envKey, env) !== undefined) return base
+  const asset = Number.isFinite(assetConcurrency) ? Math.floor(assetConcurrency) : 0
+  const ceiling = Math.min(SWARM_SURFACE_SCALED_CONCURRENCY.singleOriginMax, SANDBOX_REPL_POOL_BOUNDS.hardMax)
+  return Math.max(base, Math.min(ceiling, Math.max(workerConcurrency, asset)))
+}
+
+/** Lower-case Server Action id -> export name over live actions (first export wins), for the factory's action kinds. */
+export function liveActionExportNames(
+  actions: readonly Pick<RuntimeServerAction, 'actionId' | 'exportName'>[],
+): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const a of actions) {
+    const id = a.actionId?.trim().toLowerCase(), name = a.exportName?.trim()
+    if (id && name && !out.has(id)) out.set(id, name)
+  }
+  return out
+}
+
+/**
+ * Run entity factory port used by the live seam (verify_finding auto-seeding + REPL `ctx.setupVictim`): mints, list
+ * baselines, and live create-recipe learning from host-recorded facts (REPL / witness traffic the vault never saw).
+ */
+export type LiveEntityFactoryPort = Pick<RunEntityFactory, 'mintAndBind' | 'harvestBaselinePair' | 'learnFromExchanges'>
 
 /** Live run entity factory + its recipe-refreshing port (Plane-1 vault and wire catalog re-learned before each mint). */
 export function createLiveEntityFactory(input: {
@@ -694,6 +754,8 @@ export function createLiveEntityFactory(input: {
   readonly allowedOrigins: readonly string[]
   readonly transport: WorldSetupTransport
   readonly mintCanary: (persona: string, purpose: string) => string
+  /** Static Server Action surface (lower-case action id -> export name): Next-Action create recipes get entity kinds. */
+  readonly actionExports?: ReadonlyMap<string, string>
 }): { readonly factory: RunEntityFactory; readonly port: LiveEntityFactoryPort } {
   const factory = getRunCanaryRegistry(input.runId).createFactory({
     ledger: input.personaLedger,
@@ -701,6 +763,7 @@ export function createLiveEntityFactory(input: {
     allowedOrigins: input.allowedOrigins,
     catalog: input.wireCatalog,
     mintCanary: input.mintCanary,
+    ...(input.actionExports && input.actionExports.size > 0 ? { actionExports: input.actionExports } : {}),
   })
   const port: LiveEntityFactoryPort = {
     mintAndBind: (persona, kind, ...rest) => {
@@ -711,6 +774,7 @@ export function createLiveEntityFactory(input: {
       return factory.mintAndBind(persona, fallback ?? kind, ...rest)
     },
     harvestBaselinePair: (...a) => factory.harvestBaselinePair(...a),
+    learnFromExchanges: exchanges => factory.learnFromExchanges(exchanges),
   }
   return { factory, port }
 }

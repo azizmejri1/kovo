@@ -145,10 +145,24 @@ export function baselineIdKeyKind(rawKey: string): 'self' | 'ref' | null {
   if (ID_KEY_RE.test(words.join('')) || last === 'identifier' || (words.length === 1 && SELF_ID_WORD_RE.test(last))) return 'self'
   return words.length > 1 && /^(?:id|uid|uuid|guid)$/.test(last) && words.every(w => /^[a-z][a-z0-9]*$/.test(w)) ? 'ref' : null
 }
+/** Non-identifier structural scalar argument (`first: 5`, `includeArchived: false`): a finite number / boolean value under
+ * a key that is not itself an entity id key (`{ id: 42 }` stays a record ref). Never an arbitrary string. */
+const isStructuralScalarArg = (key: string, v: unknown): boolean =>
+  (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) && baselineIdKeyKind(key.split('.').at(-1) ?? key) === null
+/** Argument value structurally equal to an attested caller-own tenant / actor scope value (never matched by key name). */
+const isAttestedOwnScopeArg = (v: unknown, ownScope: ReadonlySet<string> | undefined): boolean =>
+  !!ownScope && (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' && ownScope.has(String(v).trim())
+/**
+ * Clean unscoped collection read the verifier harvests `victim_baseline_id` anchors from (and the witness planner's
+ * baseline pool admits, in parity): a REST GET with no query / body, or a tRPC / GraphQL / RPC read whose decoded
+ * arguments are empty, tenant-scope refs, non-identifier structural scalars (numbers / booleans), or values equal to an
+ * attested caller-own tenant / actor scope value (`ownScope`: the caller persona's attested tenant ref / tenant headers /
+ * ledger-owned containers). Unattested string arguments (`{ filter: { status: 'open' } }`, foreign ids) never qualify.
+ */
 export function isCleanEmptyQueryGet(ex: {
   readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
   readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
-}): boolean {
+}, ownScope?: ReadonlySet<string>): boolean {
   if (Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range')) return false
   const reqIn = {
     method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}),
@@ -167,7 +181,8 @@ export function isCleanEmptyQueryGet(ex: {
   }
   return Object.entries(args).every(([k, v]) => v === null || v === undefined
     || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0)
-    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k))
+    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k)
+    || isStructuralScalarArg(k, v) || isAttestedOwnScopeArg(v, ownScope))
 }
 
 // ---- Host-sealed seed canaries (v11 host canary seeding & binding, C11 scoped proof ledger) --------------------------
