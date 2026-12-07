@@ -23,7 +23,7 @@ import { recordWireExchange } from '../verify/exchange-recorder.ts'
 import { createFindingSink, type FindingSink } from '../verify/finding-sink.ts'
 import { adjudicateTranscriptWithChoreography, mergePathAndQuery, type ExperimentBrokerTransport, type MissingFactSlot, type TranscriptAdjudicationOutcome, type V11OracleClaim } from '../verify/adjudicator/transcript-adjudicator.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
-import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, scriptWitnessFallback, type ScriptProofAdjudication, type ScriptWitnessFallback } from '../verify/adjudicator/script-proof-adjudication.ts'
+import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, scriptPreflightReason, scriptWitnessFallback, type ScriptProofAdjudication, type ScriptWitnessFallback } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
 import { NON_AUTHZ_ORACLE_FAMILY, nonAuthzScriptUsageHint, type NonAuthzOracleId } from '../verify/compiler/non-authz-trace-verify.ts'
 import { QUERY_DIFFERENTIAL_CUSTODY_PATH } from '../verify/compiler/query-differential-script-gate.ts'
@@ -34,6 +34,7 @@ import {
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { bindHostMintsFromRecordedExchanges, bindHostMintsFromSignedTranscript, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentScriptProofResult } from '../verify/script/agent-script-proof.ts'
+import type { BooleanDiffPreflightRejection } from '../verify/inline/boolean-diff-style-ladder.ts'
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
 import { liveClaimOpId, liveKisSink, liveTelemetryCounterSink } from '../verify/replay/live-kis-sink.ts'
 import type { CrownJewelAsset } from './engine-types.ts'
@@ -149,6 +150,29 @@ function extractRedactedScriptDiagnostics(
   return { ...(stderrPreview ? { stderrPreview } : {}), ...(usageHint ? { usageHint } : {}) }
 }
 
+/** Zero-exchange booleanDiff preflight drained while adjudicating each script proof (keyed by the proof object). */
+const drainedPreflights = new WeakMap<object, BooleanDiffPreflightRejection>()
+function adjudicateScriptProofWithPreflight(input: Parameters<typeof adjudicateScriptProofTranscript>[0]): ScriptProofAdjudication | null {
+  return adjudicateScriptProofTranscript({ ...input, onPreflightDrained: d => { drainedPreflights.set(input.proof, d) } })
+}
+
+/**
+ * A rejected claim-less script whose host `ctx.prove.*` preflight already named the defect: its exact reason and
+ * actionable hint (verbatim, never clipped) replace the `claims_missing` boilerplate and the generic class hint.
+ */
+function preflightRejectDiagnostics(
+  adj: ScriptProofAdjudication | null,
+  proof: AgentScriptProofResult,
+  secrets: readonly NamedSecret[],
+  scriptHint: string,
+  classAware: boolean,
+): { readonly reason: string | null; readonly diag: { readonly stderrPreview?: string; readonly usageHint?: string } } {
+  const diag = extractRedactedScriptDiagnostics(proof, secrets, scriptHint, classAware)
+  if (adj) return { reason: null, diag }
+  const drained = drainedPreflights.get(proof)
+  const hint = drained?.hint ? redact(drained.hint, secrets).trim() : ''
+  return { reason: drained?.reason || scriptPreflightReason(proof.verdict), diag: hint ? { ...diag, usageHint: hint } : diag }
+}
 
 export interface VerifyScriptSubmissionBudget { readonly cap: number; readonly used: number; readonly remaining: number; readonly source: 'operator_run_budget' }
 
@@ -493,7 +517,7 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
         // One authoritative seam: claim-less (plain 5-primitive) transcripts and single-boundary composite
         // `edge_binding` rejections are judged by the HostTranscriptAdjudicator over the HMAC-signed host transcript.
         let adj: ScriptProofAdjudication | null = confirmed ? null : receiptGate ? { ...receiptGate, trigger: custodyTrigger }
-          : custodyReject ?? adjudicateScriptProofTranscript({
+          : custodyReject ?? adjudicateScriptProofWithPreflight({
           proof, runId: run.id, personas: grant.personas ?? new Map(),
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
           ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
@@ -514,8 +538,8 @@ export function createV9LiveOracleHandlers(deps: V9LiveOracleHandlerDeps): Optio
           rejectedScriptDigests.add(scriptLoopKey)
           const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
           tapScriptProofRejection(deps.leadTap, adj, proof, args.vulnClass) // C19 W1 silent tap (response unchanged)
-          const diag = extractRedactedScriptDiagnostics(proof, secrets, scriptHint, classHint !== null)
-          const rejected = reject(null, rawReason, codes, diag, undefined, adj)
+          const pf = preflightRejectDiagnostics(adj, proof, secrets, scriptHint, classHint !== null)
+          const rejected = reject(null, pf.reason ?? rawReason, codes, pf.diag, undefined, adj)
           const witnessFallback = scriptWitnessFallback(proof, adj, run.id) // C25 Mode-D: host witness replay, not claims_missing
           return witnessFallback ? { ...rejected, witnessFallback } : rejected
         }

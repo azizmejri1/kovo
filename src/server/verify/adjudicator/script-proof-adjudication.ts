@@ -14,8 +14,14 @@ import type { BoundKernel, HostCanaryMintRecord, IntraTenantRolePremise } from '
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { NonAuthzLeafDepthExceededError } from '../compiler/non-authz-choreo-primitives.ts'
 import { buildNonAuthzCustodyFromFactLog } from '../compiler/non-authz-trace-verify.ts'
-import { drainZeroExchangeBooleanDiffPreflight } from '../inline/boolean-diff-style-ladder.ts'
+import { nonAuthzScriptUsageHint } from '../compiler/non-authz-trace-verify.ts'
+import {
+  consumeBooleanDiffPreflightRejection,
+  drainZeroExchangeBooleanDiffPreflight,
+  type BooleanDiffPreflightRejection,
+} from '../inline/boolean-diff-style-ladder.ts'
 import { dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
+import { parseKernelCustodyRejectionToken } from '../inline/verify-prove-handlers-differential.ts'
 import {
   adjudicateTranscript, bugClassFromVulnClassHint, classifyMissingFactSlot, describeMissingFactRecovery,
   type AdjudicatorBugClass, type MissingFactSlot, type TranscriptAdjudicationOutcome,
@@ -30,7 +36,7 @@ import {
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
 export type ScriptProofAdjudicationTrigger =
   | 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class' | 'rbac_role_premise' | 'non_authz_custody_class'
-  | 'authz_receipt_unbuildable'
+  | 'authz_receipt_unbuildable' | 'inline_kernel_custody'
 
 /** Confirmation-kernel evaluator behind a Mode-D script class that has no single-hop receipt rule. */
 export type ScriptKernelOracle = 'identity_binding' | 'jwt_oauth_bypass'
@@ -77,7 +83,11 @@ export function scriptKernelOracleFor(vulnClass: string | null | undefined): Scr
 
 /** Structural view of `AgentScriptProofResult` (structural so `verify/script` stays the demoted I/O shell). */
 export interface ScriptProofTranscriptView {
-  readonly verdict: { readonly confirmed: boolean; readonly reason: string; readonly rejectedBy?: string | null }
+  readonly verdict: {
+    readonly confirmed: boolean; readonly reason: string; readonly rejectedBy?: string | null
+    /** SDK-relayed preflight / kernel evidence tokens (code-shaped) and the redacted script stderr preview. */
+    readonly missingEvidence?: readonly string[]; readonly stderrPreview?: string
+  }
   readonly receipt: { readonly verification: { readonly confirmed: boolean } } | null
   readonly compositeReceipt: {
     readonly receipt: { readonly terminalVulnClass: string; readonly causalEdges: readonly unknown[] }
@@ -93,12 +103,91 @@ export interface ScriptProofAdjudication extends TranscriptAdjudicationOutcome {
 }
 
 const SINGLE_BOUNDARY_AUTHZ_CLASSES: ReadonlySet<AdjudicatorBugClass> = new Set(['authz_tenancy', 'authz_rbac', 'authz_anon'])
+/** Every `ctx.prove.booleanDiff` rejector that can record a zero-exchange preflight (drained once reported). */
 const BOOLEAN_DIFF_PREFLIGHT_REJECTORS: ReadonlySet<string> = new Set([
   'boolean_base_mismatch',
   'boolean_privileged_persona_forbidden',
   'boolean_style_invalid',
   'boolean_pair_style_unresolved',
+  'captured_slot_not_found',
+  'arm_server_error',
+  'arm_client_error',
+  'structural_diff',
+  'differential_round_aborted',
 ])
+
+/** Actionable recovery per exact inline kernel reasonCode (operand-free; unknown codes keep the class hint). */
+const INLINE_KERNEL_RECOVERY: Readonly<Record<string, string>> = {
+  route_mismatch: 'Keep the baseline, control and every probe arm on ONE method + path; vary only the injected slot.',
+  same_request_arms: 'Put {{boolTrue}} / {{boolFalse}} in the injected slot so the true and false arms send different requests.',
+  true_arm_replays_baseline: 'The true arm must carry the host predicate in the slot, not replay the baseline request verbatim.',
+  baseline_error: 'Pick a booleanBase the endpoint accepts: the baseline must be a 2xx, non-error response.',
+  identical_error_envelopes: 'Both arms hit the same error envelope: pass a booleanStyle matching the sink quoting context.',
+  true_not_baseline_equivalent: 'The true arm must return the baseline rows: pick a booleanStyle whose true predicate is inert.',
+  identical_true_false: 'True and false arms matched: the slot never reached a query predicate; try another parameter or style.',
+  volatile_only_divergence: 'Arms differed only in volatile fields (time / ids); target a parameter whose predicate filters rows.',
+  non_repeatable_pair: 'Divergence did not repeat: keep rounds >= 2 and the target state stable between both pairs.',
+  false_arm_unstable: 'False arms disagreed across pairs: keep the target state stable and avoid paginated / random sinks.',
+  false_arm_error: 'The false arm 5xx/throttled instead of filtering rows: slow down or pass a matching booleanStyle.',
+  false_arm_not_error: 'For sqli_error the false arm must surface an error outcome; otherwise prove sqli_boolean instead.',
+  control_not_prior: 'Send the benign control before both host-minted challenges (one ctx.prove.injection call does this).',
+  control_lacks_literal: 'The control must carry a non-empty benign literal in the SAME slot the probe wraps around {{expr}}.',
+  control_not_ok: 'The benign control must be a 2xx, non-error response.',
+  probe_not_ok: 'Each challenge arm must be a 2xx, non-error response: keep {{expr}} inside a slot the endpoint accepts.',
+  raw_expression_echoed: 'The response echoed the raw expression (reflection, not evaluation): target a rendering / eval sink.',
+  challenge_unsolved: 'No host-minted challenge was evaluated: the slot is rendered as data; try another sink or syntax.',
+  single_challenge_only: 'Only one challenge evaluated: keep both randomized challenges on the same stable sink.',
+  answer_in_benign_control: 'The control already carried an answer: use a fresh benign literal and a page without cached output.',
+}
+
+/**
+ * Exact inline `query_differential` / `compute_expr` kernel custody rejection relayed by the SDK (`<family>_kernel_*`
+ * evidence token). Rejection-only: a token can never confirm, it only keeps the kernel's own reasonCode final.
+ */
+function inlineKernelCustodyRejection(
+  verdict: ScriptProofTranscriptView['verdict'],
+): { readonly family: 'query_differential' | 'compute_expr'; readonly reasonCode: string } | null {
+  for (const token of verdict.missingEvidence ?? []) {
+    const hit = typeof token === 'string' ? parseKernelCustodyRejectionToken(token) : null
+    if (hit) return hit
+  }
+  return null
+}
+
+/** The SDK's `preflight[<rejectedBy>]: <reason>` stderr line for this verdict's exact rejector (full line, no boilerplate). */
+export function scriptPreflightReason(verdict: ScriptProofTranscriptView['verdict']): string | null {
+  const rb = verdict.rejectedBy, stderr = verdict.stderrPreview ?? ''
+  const marker = rb ? `preflight[${rb}]: ` : ''
+  const at = marker ? stderr.indexOf(marker) : -1
+  if (at < 0) return null
+  const line = stderr.slice(at + marker.length).split('\n', 1)[0]!.trim()
+  return line || null
+}
+
+function adjudicateInlineKernelCustody(
+  proof: ScriptProofTranscriptView,
+  hit: NonNullable<ReturnType<typeof inlineKernelCustodyRejection>>,
+  vulnClassHint: string | null | undefined,
+): TranscriptAdjudicationOutcome {
+  const oracle = scriptNonAuthzCustodyOracleFor(vulnClassHint)
+  const vulnClass = oracle ?? hit.family
+  const classHint = nonAuthzScriptUsageHint(oracle ?? (hit.family === 'compute_expr' ? 'ssti' : 'sqli_boolean'))
+  const recoveryHint = [INLINE_KERNEL_RECOVERY[hit.reasonCode], classHint].filter(Boolean).join(' ')
+  const reason = scriptPreflightReason(proof.verdict)
+    ?? `${hit.family} kernel custody rejected the host-stamped arms (${hit.reasonCode}).`
+  const facts = proof.hostTranscript ? HostFactLog.fromTranscript(proof.hostTranscript).orderedExchanges() : []
+  const stamped = facts.filter(f => (hit.family === 'compute_expr' ? f.hostExpressionChallenge : f.hostBooleanPair) != null)
+  return {
+    confirmed: false, adjudicatorPath: 'v8_family_kernel', oracleId: hit.family, vulnClass, transport: 'unknown',
+    operationKey: null, reason, rejectedBy: hit.reasonCode,
+    missingFact: classifyMissingFactSlot(hit.family, hit.reasonCode),
+    ...(recoveryHint ? { recoveryHint } : {}),
+    exchangeIds: stamped.map(e => e.exchangeId), oobEventIds: [], browserTraceIds: [],
+    evidence: {
+      adjudicator: 'inline_kernel_custody', kernelOracle: hit.family, kernelConfirmed: false, reasonCode: hit.reasonCode,
+    },
+  }
+}
 
 /** exchangeId → host-recorded request origin (signed transcript entries carry none, so receipts built from them need this). */
 function hostExchangeOrigins(records: ScriptProofTranscriptView['transcriptRecords']): ReadonlyMap<string, string> {
@@ -169,6 +258,7 @@ export function scriptProofAdjudicationTrigger(
   vulnClassHint?: string | null,
 ): ScriptProofAdjudicationTrigger | null {
   if (proof.receipt?.verification.confirmed === true || proof.compositeReceipt?.verification.confirmed === true) return null
+  if (proof.verdict.confirmed !== true && inlineKernelCustodyRejection(proof.verdict)) return 'inline_kernel_custody'
   if (!hasTranscriptEvidence(proof.hostTranscript)) return null
   if (KERNEL_ORACLE_CLASS_REASONS.has(proof.verdict.reason) && scriptKernelOracleFor(vulnClassHint)) return 'kernel_oracle_class'
   if (proof.verdict.reason === 'claims_missing' && scriptNonAuthzCustodyOracleFor(vulnClassHint)) return 'non_authz_custody_class'
@@ -208,12 +298,23 @@ export function adjudicateScriptProofTranscript(input: {
   readonly kisSink?: V11KisSink
   /** Secondary-FK scan-budget truncation telemetry, forwarded to the tenancy adjudicator (never alters a verdict). */
   readonly onSecondaryFkScanTruncated?: (counter: string) => void
+  /** Receives the zero-exchange booleanDiff preflight drained for this verdict (its actionable hint, unclipped). */
+  readonly onPreflightDrained?: (rejection: BooleanDiffPreflightRejection) => void
 }): ScriptProofAdjudication | null {
   const trigger = scriptProofAdjudicationTrigger(input.proof, input.vulnClassHint)
+  const inlineKernel = trigger === 'inline_kernel_custody' ? inlineKernelCustodyRejection(input.proof.verdict) : null
+  if (inlineKernel) {
+    return { ...adjudicateInlineKernelCustody(input.proof, inlineKernel, input.vulnClassHint), trigger: 'inline_kernel_custody' }
+  }
   if (!trigger || !input.proof.hostTranscript) {
     const rb = input.proof.verdict.rejectedBy
     if (typeof rb === 'string' && BOOLEAN_DIFF_PREFLIGHT_REJECTORS.has(rb)) {
-      drainZeroExchangeBooleanDiffPreflight(input.runId)
+      if (!input.onPreflightDrained) drainZeroExchangeBooleanDiffPreflight(input.runId)
+      else {
+        // Zero exchange ids => only the latest zero-exchange entry matches (same entry the drain removes).
+        const drained = consumeBooleanDiffPreflightRejection(input.runId, [])
+        if (drained && drained.rejectedBy === rb) input.onPreflightDrained(drained)
+      }
     }
     return null
   }

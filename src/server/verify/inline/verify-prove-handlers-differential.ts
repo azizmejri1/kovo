@@ -51,6 +51,7 @@ import {
   queryDiffCustodyRequest,
   queryDiffVulnClassOf,
   timingDoseCustodyRequest,
+  type NonAuthzCustodyOutcome,
 } from './non-authz-dispatch.ts'
 import {
   hasAnyPlaceholder,
@@ -68,6 +69,42 @@ import {
   emitCapturedSlotProved,
   type CapturedSlotOrigin,
 } from './verify-prove-handlers-captured.ts'
+
+/** Inline custody families whose rejection is final: the kernel already judged the host-stamped arms. */
+const KERNEL_CUSTODY_TOKEN_PREFIX: Readonly<Record<string, string>> = {
+  query_differential: 'qdiff_kernel_',
+  compute_expr: 'cexpr_kernel_',
+}
+const KERNEL_CUSTODY_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/
+
+/**
+ * Snake-case token (`qdiff_kernel_<reasonCode>`) carrying an inline kernel custody rejection's EXACT reasonCode
+ * through the SDK preflight relay (which drops the `kernel_custody:family:code` colon label). `null` = not a
+ * rejected query_differential / compute_expr custody verdict.
+ */
+export function kernelCustodyRejectionToken(o: NonAuthzCustodyOutcome | null): string | null {
+  const prefix = o && !o.confirmed ? KERNEL_CUSTODY_TOKEN_PREFIX[o.family] : undefined
+  return prefix && KERNEL_CUSTODY_CODE_RE.test(o!.reasonCode) ? `${prefix}${o!.reasonCode}` : null
+}
+
+/** Missing-evidence labels of a rejected custody verdict: the `kernel_custody:` label + its relay-safe exact-code token. */
+export function kernelCustodyMissingEvidence(o: NonAuthzCustodyOutcome | null): string[] {
+  if (!o || o.confirmed) return []
+  const token = kernelCustodyRejectionToken(o)
+  return token ? [custodyMissingEvidence(o), token] : [custodyMissingEvidence(o)]
+}
+
+/** Inverse of `kernelCustodyRejectionToken`: the custody family + exact kernel reasonCode, or `null`. */
+export function parseKernelCustodyRejectionToken(
+  token: string,
+): { readonly family: 'query_differential' | 'compute_expr'; readonly reasonCode: string } | null {
+  for (const family of ['query_differential', 'compute_expr'] as const) {
+    const prefix = KERNEL_CUSTODY_TOKEN_PREFIX[family]!
+    const code = token.startsWith(prefix) ? token.slice(prefix.length) : ''
+    if (code && KERNEL_CUSTODY_CODE_RE.test(code)) return { family, reasonCode: code }
+  }
+  return null
+}
 
 export interface DifferentialArms {
   readonly host: ProveHandlerHost
@@ -580,7 +617,8 @@ export function finishBooleanDifferential(
   }
   if (!baselineOk) missing.add('boolean_true_matches_baseline')
   if (missingHostPair) missing.add('host_boolean_pair_custody_missing')
-  if (kernelCustody && !kernelCustody.confirmed) missing.add(custodyMissingEvidence(kernelCustody))
+  const kernelRejection = kernelCustodyRejectionToken(kernelCustody)
+  for (const m of kernelCustodyMissingEvidence(kernelCustody)) missing.add(m)
   if (confirmed && booleanPair && a.capturedSlot) {
     emitCapturedSlotProved(host, vulnNorm || 'sqli_boolean')
   }
@@ -607,7 +645,13 @@ export function finishBooleanDifferential(
         }
       : {}),
     ...(kernelCustody ? { kernelCustody } : {}),
-    ...(complete ? { claim, claims: [claim] } : { claims: [] }),
+    // A kernel custody rejection is final: no claim is recorded, so Mode D keeps the exact kernel reasonCode.
+    ...(complete ? { claim, claims: kernelRejection ? [] : [claim] } : { claims: [] }),
+    ...(kernelRejection && kernelCustody
+      ? {
+          reason: `${kernelCustody.oracle} kernel custody rejected (${kernelCustody.reasonCode}): ${kernelCustody.reason}`,
+        }
+      : {}),
     stats: {
       stableDeltaCount: workerDiff.stableDeltaCount,
       stableDeltaDigests: workerDiff.stableDeltaDigests,
@@ -628,15 +672,17 @@ export function finishBooleanDifferential(
     },
     rejectedBy: confirmed
       ? null
-      : typeof obs.rejectedBy === 'string'
-        ? obs.rejectedBy
-        : !baselineOk
-          ? 'boolean_baseline_mismatch'
-          : missingHostPair
-            ? 'host_boolean_pair_custody_missing'
-            : kernelCustody && !kernelCustody.confirmed
-              ? custodyMissingEvidence(kernelCustody)
-              : 'structural_diff',
+      : kernelRejection && kernelCustody
+        ? kernelCustody.reasonCode
+        : typeof obs.rejectedBy === 'string'
+          ? obs.rejectedBy
+          : !baselineOk
+            ? 'boolean_baseline_mismatch'
+            : missingHostPair
+              ? 'host_boolean_pair_custody_missing'
+              : kernelCustody && !kernelCustody.confirmed
+                ? custodyMissingEvidence(kernelCustody)
+                : 'structural_diff',
     missingEvidence: confirmed ? [] : [...missing],
     ...(missingHostPair
       ? { hint: booleanParityDefectHint('missing_host_boolean_pair', a.differingParam) }
