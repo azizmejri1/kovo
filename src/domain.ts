@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { AccessPolicySnapshot } from './access-policy.ts'
+import type { CvssV31Components } from './shared/cvss-v31.ts'
 
 export const id = z.uuid()
 export const shortText = z.string().trim().min(1).max(160)
@@ -1122,6 +1123,8 @@ export interface Finding {
   confidenceRationale?: string | null
   severityChangeConditions?: string | null
   codeLocations?: CodeLocation[]
+  /** Deterministic CVSS v3.1 base score / vector / metrics (`deriveVerifiedCvss31`, set by `FindingSink.confirm`). */
+  cvssScore?: number; cvssVector?: string; cvssComponents?: CvssV31Components
   runtimeProofGap?: string | null
   check?: Pick<CheckCoverage, 'id' | 'caseId' | 'expected' | 'observed'>
 }

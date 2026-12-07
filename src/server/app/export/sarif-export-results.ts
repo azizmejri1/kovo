@@ -12,7 +12,11 @@ import { redact, redactForExport } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { buildUnverifiedLeadRecord } from './leads-export.ts'
 import { parseArtifactChangesFromPatch } from './sarif-export-redact.ts'
-import { SEVERITY_TO_SCORE, canonicalRuleId, severityToSarifLevel } from './sarif-export-rules.ts'
+import {
+  canonicalRuleId,
+  sarifSecuritySeverity,
+  severityToSarifLevel,
+} from './sarif-export-rules.ts'
 import type {
   SarifCodeFlow,
   SarifCompositeReceiptInput,
@@ -239,7 +243,7 @@ export function buildFindingSarifResult(
   const disposition = projected.disposition
   const ruleMeta = canonicalRuleId(finding)
   const level = severityToSarifLevel(effectiveSeverity)
-  const secScore = SEVERITY_TO_SCORE[effectiveSeverity] ?? '5.5'
+  const secScore = sarifSecuritySeverity(finding, effectiveSeverity)
 
   const ruleIndex = ensureFindingRule(ctx, finding, ruleMeta, level, secScore, isStaticVerified)
 
@@ -347,6 +351,9 @@ export function buildFindingSarifResult(
           ? { severityChangeConditions: finding.severityChangeConditions }
           : {}),
         remediation: finding.remediation,
+        ...(typeof finding.cvssScore === 'number' && finding.cvssVector
+          ? { cvssScore: finding.cvssScore, cvssVector: finding.cvssVector }
+          : {}),
       },
     },
   }

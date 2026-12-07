@@ -531,7 +531,7 @@ test('A5 SARIF 2.1.0: valid structure, tier separation, approved-only fixes, non
   assert.deepEqual(coverage.map(r => r.kind).sort(), ['notApplicable', 'open', 'pass', 'pass'])
   assert.ok(coverage.every(r => r.level === 'none'), 'non-failing rows must have level "none"')
   const rule = log.runs[0].tool.driver.rules.find(r => r.id === 'CWE-639')!
-  assert.equal(rule.properties['security-severity'], '9.5')
+  assert.equal(rule.properties['security-severity'], '9.0', 'uncalibrated legacy critical -> CVSS band floor')
   assert.ok(rule.properties.tags.includes('external/cwe/cwe-639'))
 })
 

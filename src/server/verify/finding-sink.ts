@@ -36,6 +36,8 @@ import {
   type Run,
   type Store,
 } from '../store.ts'
+import type { SeamTrace } from '../core/ports/run-graph.ts'
+import { deriveVerifiedCvss31 } from './cvss-v31.ts'
 
 export type ConfirmedOutcomeKind = 'kernel' | 'script_proof' | 'matrix_tenancy' | 'corroborated'
 
@@ -138,6 +140,8 @@ interface FindingSinkDeps {
   readonly coverage?: FindingCoverageLedger
   /** Live run metrics the counter writes through to (`getMetrics()` / worker outcome text). */
   readonly metrics?: { confirmedPersisted: number }
+  /** Run seam trace: counts `finding.cvss_v31.calibrated` (snapshotted on `seam.session.closed`). */
+  readonly trace?: Pick<SeamTrace, 'count'>
   /** C19 W1: every confirmed operation suppresses the run's review leads on it (`RunSession` escrow). */
   readonly onConfirmedOperation?: (
     origin: string,
@@ -330,6 +334,36 @@ function resolveFindingAttribution(
   return { attribution, operationKey, opId }
 }
 
+/**
+ * C27-E01: attach the deterministic CVSS v3.1 vector/score of a confirmed outcome and calibrate its severity to the
+ * CVSS band. Inputs are host-verified only (kernel class, terminal method, receipt role/tenant provenance); an
+ * unmapped class keeps the producer severity uncalibrated.
+ */
+function calibrateFindingCvss(
+  outcome: ConfirmedOutcome,
+  trace: Pick<SeamTrace, 'count'> | undefined,
+): ConfirmedFindingCopy {
+  // Untyped producers may hand a partial receipt: absent provenance falls back to the outcome's own route/class.
+  const receipt: Partial<ReplayProofReceiptRow['receipt']> = outcome.receipt.receipt ?? {}
+  const verification: Partial<ReplayProofReceiptRow['verification']> =
+    outcome.receipt.verification ?? {}
+  const cvss = deriveVerifiedCvss31({
+    vulnClass: verification.vulnClass || outcome.vulnClass,
+    method: receipt.target?.method || outcome.method,
+    authenticatedActor: Boolean(receipt.requiredRole || receipt.resourceTenant),
+    crossTenant: Boolean(receipt.resourceTenant),
+  })
+  if (!cvss) return outcome.finding
+  trace?.count('finding.cvss_v31.calibrated')
+  return {
+    ...outcome.finding,
+    severity: cvss.severity,
+    cvssScore: cvss.score,
+    cvssVector: cvss.vector,
+    cvssComponents: cvss.components,
+  }
+}
+
 /** Build the run-bound sink every confirmer persists through (one per live seam / `--no-llm` sweep). */
 export function createFindingSink(deps: FindingSinkDeps): FindingSink {
   const { storage, run, assignment, secrets } = deps
@@ -390,7 +424,7 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
       proof,
     })
     const finding: Finding & FindingAttribution = {
-      ...outcome.finding,
+      ...calibrateFindingCvss(outcome, deps.trace),
       id: findingId,
       origin: outcome.origin,
       ...attribution,
