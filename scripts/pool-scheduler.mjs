@@ -241,7 +241,8 @@ function onPath(bin, env) {
 
 function defaultPs() {
   return new Promise((r) => {
-    execFile('ps', [...HEAVY_PS_ARGS], { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => r(err ? null : stdout))
+    const opts = { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 };
+    execFile('ps', [...HEAVY_PS_ARGS], opts, (err, stdout) => r(err ? null : stdout));
   })
 }
 
