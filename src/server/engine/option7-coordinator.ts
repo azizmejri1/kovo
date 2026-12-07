@@ -5,7 +5,9 @@
  * `flash-world-seeder`, `world-escrow`, `startup-lanes`, `option7-c12-runtime`, `asset-triage`) with
  * ONE zero-waterfall `SwarmCoordinator` + `SwarmBlackboard` + read-only `AppKnowledgeIndex` + pooled
  * `run_sandbox_script` + single `verify_finding`. The `$0`-LLM Autorize + matrix-sweep stage runs ONCE inside
- * `RunSession` before the swarm (C24); its frozen handoff (`deps.preSwarm`) seeds the board and Tier-0 units.
+ * `RunSession`; agentic runs stream it CONCURRENTLY with the T=0 swarm (C27 W1, `async-pre-swarm-handoff.ts`): Tier-0
+ * units ride the swarm unit stream, confirmed outcomes fan out Sibling-Sweeps live, and the engine settles the stage
+ * before returning. A frozen handoff (`deps.preSwarm`) still seeds the board and Tier-0 units when supplied.
  */
 import { createHash } from 'node:crypto'
 import type { HostFactLog } from '../host-fact-log.ts'
@@ -22,6 +24,7 @@ import {
   type AppKnowledgeStaticSurface,
 } from './app-knowledge-index.ts'
 import { ArmedExchangeIndex } from './armed-exchange-index.ts'
+import { asyncPreSwarmOf, settleAsyncPreSwarm } from './async-pre-swarm-handoff.ts'
 import { autorizeLiveWireAnomalies, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
@@ -250,6 +253,7 @@ class SwarmEngineSession implements Option7ToolContext {
   }
 
   async run(): Promise<Option7RunResult> {
+    const asyncPreSwarm = asyncPreSwarmOf(this.factLog)
     try {
       this.seedGrid()
       this.authXRayState = resolveAuthXRayState(this.deps)
@@ -436,7 +440,7 @@ class SwarmEngineSession implements Option7ToolContext {
       )
       const poolMin = Math.min(poolMax, Math.max(1, Math.min(8, poolMax)))
 
-      const swarm = await runSwarm({
+      const swarmRun = runSwarm({
         runId: this.deps.runId,
         origins: this.allowedOrigins,
         routes: this.liveRoutes,
@@ -466,6 +470,21 @@ class SwarmEngineSession implements Option7ToolContext {
         onEvent: (kind, detail) =>
           this.deps.onEvent?.(kind, `Swarm event ${kind}`, { ...detail }),
       })
+      // The swarm launched synchronously at T=0: concurrent pre-swarm confirmations fan out Sibling-Sweeps live.
+      const liveIngested = new Set<MatrixTenancyCorroborationOutcome>()
+      const stopConfirmed = asyncPreSwarm?.subscribeConfirmed(c => {
+        liveIngested.add(c.outcome)
+        blackboard.recordConfirmedFinding(this.ingestPreSwarmConfirmed(c.outcome, c.findingId))
+      })
+      const swarm = await swarmRun.finally(() => stopConfirmed?.())
+      const settled = asyncPreSwarm
+        ? await settleAsyncPreSwarm(asyncPreSwarm, this.deps.hostBreaker ?? null, (kind, message, detail) =>
+            this.deps.onEvent?.(kind, message, detail),
+          )
+        : null
+      for (const c of settled?.handoff?.confirmed ?? [])
+        if (!liveIngested.has(c.outcome)) this.ingestPreSwarmConfirmed(c.outcome, c.findingId)
+      const matrixSweep = preSwarm?.matrixSweep ?? settled?.handoff?.matrixSweep ?? null
 
       const assets: CrownJewelAsset[] =
         this.allowedOrigins.length > 0
@@ -495,10 +514,12 @@ class SwarmEngineSession implements Option7ToolContext {
         busStats: this.bus.getStats(),
         turnsExecuted: swarm.turnsUsed,
         notes: [...this.notes],
-        ...(preSwarm?.matrixSweep ? { matrixSweep: preSwarm.matrixSweep } : {}),
+        ...(matrixSweep ? { matrixSweep } : {}),
         swarm,
       }
     } finally {
+      // A failed swarm still never returns ahead of the concurrent stage (the session closes right after).
+      await asyncPreSwarm?.settled()
       this.deps.oracleHandlers?.codeGraph?.dispose()
     }
   }

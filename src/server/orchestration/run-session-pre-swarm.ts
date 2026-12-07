@@ -36,6 +36,7 @@ import type {
   MatrixSweepTelemetry,
   Option7PreSwarmHandoff,
 } from '../engine/option7-types.ts'
+import { AsyncPreSwarmChannel } from '../engine/async-pre-swarm-handoff.ts'
 import { runStaticObligationSweep } from '../engine/static-obligation-sweep.ts'
 import { publishPreSwarmUnits, withTrack } from '../engine/swarm-unit-planning.ts'
 import {
@@ -44,6 +45,10 @@ import {
   resolveMatrixSweepConfirmReserveMs,
   withPrepassRequestCeiling,
 } from '../run-safety-budgets.ts'
+import {
+  PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON,
+  resolvePreSwarmWallclockCeiling,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import {
   persistMatrixTenancyFinding,
@@ -221,6 +226,18 @@ function toPreSwarmConfirm(res: ConfirmAutorizeAnomaliesResult | null): MatrixSw
   }
 }
 
+/** Stage options: agentic sessions reserve for the investigator; the async stream adds its wall-clock stop + hook. */
+export interface RunSessionPreSwarmOptions {
+  readonly reserveForInvestigator: boolean
+  /** Extra sweep/replay slot stop (the concurrent stream's wall-clock ceiling); confirmation never honours it. */
+  readonly slotStop?: () => string | null
+  /** Each kernel-confirmed outcome as it persists (the concurrent stream's live engine channel). */
+  readonly onConfirmed?: (confirmed: {
+    readonly outcome: MatrixTenancyCorroborationOutcome
+    readonly findingId: string | null
+  }) => void
+}
+
 export interface RunSessionPreSwarmResult {
   readonly sweep: MatrixSweepResult | null
   readonly confirm: MatrixSweepConfirmResult | null
@@ -237,7 +254,7 @@ export interface RunSessionPreSwarmResult {
 export async function runSessionPreSwarmStage(
   session: RunSession,
   executed: RecordedRequestExchange[],
-  opts: { readonly reserveForInvestigator: boolean },
+  opts: RunSessionPreSwarmOptions,
 ): Promise<RunSessionPreSwarmResult> {
   let streamed = 0
   let buffered = 0
@@ -271,7 +288,7 @@ export async function runSessionPreSwarmStage(
 async function runPreSwarmStage(
   session: RunSession,
   executed: RecordedRequestExchange[],
-  opts: { readonly reserveForInvestigator: boolean },
+  opts: RunSessionPreSwarmOptions,
   onDossier: ((dossier: AutorizeAnomalyDossier) => void) | undefined,
 ): Promise<RunSessionPreSwarmResult> {
   const { graph, run, assignment, secrets, findingSink } = session
@@ -298,12 +315,16 @@ async function runPreSwarmStage(
       secrets,
       sink: findingSink,
     })
-    confirmed.push({ outcome, findingId: persisted?.findingId ?? null })
+    const entry = { outcome, findingId: persisted?.findingId ?? null }
+    confirmed.push(entry)
+    opts.onConfirmed?.(entry)
     return persisted
   }
 
   const budget = opts.reserveForInvestigator ? investigatorReserve(session, runStop, onEvent) : null
-  const slotStop = budget?.shouldStop ?? runStop
+  const budgetStop = budget?.shouldStop ?? runStop
+  const extraStop = opts.slotStop
+  const slotStop = extraStop ? (): string | null => budgetStop() ?? extraStop() : budgetStop
   let laneRequests = 0
   const transport = autorizeSessionTransport(session, executed, () => {
     laneRequests += 1
@@ -494,4 +515,55 @@ function investigatorReserve(
     spentRequests: () => readRun()?.spentRequests ?? 0,
     onEvent,
   })
+}
+
+/** A concurrent pre-swarm stage: the live channel (attach to the run's fact log) and the settled stage result. */
+export interface AsyncPreSwarmStream {
+  readonly channel: AsyncPreSwarmChannel
+  readonly done: Promise<RunSessionPreSwarmResult>
+  readonly ceilingMs: number
+}
+
+/**
+ * C27 W1: launch the ONE shared pre-swarm stage WITHOUT blocking the agentic swarm's `T=0` launch. The stage runs with
+ * `reserveForInvestigator` (Tier-0 dossiers stream onto the run's swarm unit stream as they settle) and its sweep/replay
+ * slots stop at `PRE_SWARM_MAX_WALLCLOCK_FRACTION` of the remaining run window (truncation telemetry:
+ * `pre_swarm.wallclock_ceiling_reached`). Kernel-confirmed outcomes reach the engine live through the returned channel.
+ * `--no-llm` keeps the synchronous `runSessionPreSwarmStage` (it is the sole driver there).
+ */
+export function startAsyncPreSwarmStream(
+  session: RunSession,
+  executed: RecordedRequestExchange[],
+  now: () => number = Date.now,
+): AsyncPreSwarmStream {
+  const startedAt = now()
+  const { ceilingMs, windowMs } = resolvePreSwarmWallclockCeiling(session.deadlineMs - startedAt)
+  const onEvent = sessionEventSink(session)
+  let reported = false
+  const wallclockStop = (): string | null => {
+    const elapsedMs = now() - startedAt
+    if (elapsedMs < ceilingMs) return null
+    if (!reported) {
+      reported = true
+      onEvent(
+        'pre_swarm.wallclock_ceiling_reached',
+        `Concurrent pre-swarm stage reached its ${ceilingMs}ms wall-clock ceiling; remaining slots yield to the swarm.`,
+        { ceilingMs, windowMs, elapsedMs, stopReason: PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON },
+      )
+    }
+    return PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON
+  }
+  const channel = new AsyncPreSwarmChannel(startedAt)
+  onEvent(
+    'pre_swarm.async_stream_started',
+    'Pre-swarm stage streams concurrently with the T=0 swarm launch.',
+    { ceilingMs: Number.isFinite(ceilingMs) ? ceilingMs : null, windowMs: Number.isFinite(windowMs) ? windowMs : null },
+  )
+  const done = runSessionPreSwarmStage(session, executed, {
+    reserveForInvestigator: true,
+    slotStop: wallclockStop,
+    onConfirmed: c => channel.confirm(c),
+  })
+  channel.track(done.then(r => r.handoff))
+  return { channel, done, ceilingMs }
 }
