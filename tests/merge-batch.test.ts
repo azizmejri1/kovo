@@ -5,7 +5,7 @@
 import { describe, test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -193,6 +193,63 @@ describe('merge-batch landing guards (red main, build reuse, pool leases)', () =
     }
     assert.equal(env.git('rev-parse', 'main'), before)
     assert.ok(existsSync(lock))
+  })
+
+  test('--clear-red-lock waives only the unchanged preflight lock, and clears exactly that lock', async (t) => {
+    const env = setup(t, { b1: { 'b1.txt': '1' }, b2: { 'b2.txt': '2' } })
+    const lock = join(env.stateDir, 'main-red.lock')
+    writeFileSync(lock, 'verify.yml red\n')
+    const s = await run(env, ['b1', 'b2'], { gate: async () => ({ ok: true }) }, { clearRedLock: true })
+    assert.deepEqual(s.merged, ['b1', 'b2'])
+    assert.ok(!existsSync(lock))
+  })
+
+  const replacedLockCases: Array<[string, (lock: string) => void]> = [
+    ['rewritten in place (same inode, new content)', (lock) => writeFileSync(lock, 'ci-auto-heal red again\n')],
+    ['replaced by rename (new inode, same content)', (lock) => {
+      writeFileSync(`${lock}.tmp`, 'verify.yml red\n')
+      renameSync(`${lock}.tmp`, lock)
+    }],
+  ]
+  for (const [label, replace] of replacedLockCases) {
+    test(`--clear-red-lock blocks when the lock is ${label} mid-gate and preserves it`, async (t) => {
+      const env = setup(t, { b1: { 'b1.txt': '1' }, b2: { 'b2.txt': '2' } })
+      const before = env.git('rev-parse', 'main')
+      const lock = join(env.stateDir, 'main-red.lock')
+      writeFileSync(lock, 'verify.yml red\n')
+      const gate = async () => { replace(lock); return { ok: true } }
+      const s = await run(env, ['b1', 'b2'], { gate }, { clearRedLock: true })
+      assert.equal(s.landings, 0)
+      for (const r of s.results) assert.equal(r.status, 'BLOCKED_RED_MAIN')
+      assert.equal(env.git('rev-parse', 'main'), before)
+      assert.ok(existsSync(lock))
+      assert.ok(!mb.isWaivedRedLock(lock, null))
+    })
+  }
+
+  test('--clear-red-lock with no preflight lock still blocks on a lock written mid-gate', async (t) => {
+    const env = setup(t, { b1: { 'b1.txt': '1' } })
+    const before = env.git('rev-parse', 'main')
+    const lock = join(env.stateDir, 'main-red.lock')
+    const gate = async () => { writeFileSync(lock, 'verify.yml red mid-gate\n'); return { ok: true } }
+    const s = await run(env, ['b1'], { gate }, { clearRedLock: true })
+    assert.equal(s.results[0].status, 'BLOCKED_RED_MAIN')
+    assert.equal(env.git('rev-parse', 'main'), before)
+    assert.equal(readFileSync(lock, 'utf8'), 'verify.yml red mid-gate\n')
+  })
+
+  test('fastForward under the flock honors only the exact waived lock snapshot', (t) => {
+    const env = setup(t, { b1: { 'b1.txt': '1' } })
+    const before = env.git('rev-parse', 'main')
+    const tip = env.git('rev-parse', 'b1')
+    const lock = join(env.stateDir, 'main-red.lock')
+    writeFileSync(lock, 'red\n')
+    const waived = mb.snapshotRedLock(lock)
+    writeFileSync(lock, 'red again\n')
+    assert.equal(mb.fastForward(env.repo, 'main', before, tip, 'b1', lock, waived).status, 'BLOCKED_RED_MAIN')
+    writeFileSync(lock, 'red\n')
+    assert.equal(mb.fastForward(env.repo, 'main', before, tip, 'b1', lock, waived).ok, true)
+    assert.equal(env.git('rev-parse', 'main'), tip)
   })
 
   test('fastForward re-checks the red lock under the ref-update flock', (t) => {

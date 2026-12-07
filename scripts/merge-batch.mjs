@@ -32,7 +32,9 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
+import {
+  existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { ensureKovoTmpEnv, resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { dirname, join, resolve } from 'node:path'
@@ -328,8 +330,13 @@ export function blameBranches(repo, baseSha, group, blocking) {
 }
 
 const REF_UPDATE_SH = `set -u
-base_ref="$1"; old="$2"; new="$3"; label="$4"; red_lock="\${5:-}"
-if [ -n "$red_lock" ] && [ -e "$red_lock" ]; then echo "BLOCKED_RED_MAIN $red_lock"; exit 5; fi
+base_ref="$1"; old="$2"; new="$3"; label="$4"; red_lock="\${5:-}"; waived_ino="\${6:-}"; waived_body="\${7:-}"
+if [ -n "$red_lock" ] && [ -e "$red_lock" ]; then
+  ino="$(ls -di -- "$red_lock" 2>/dev/null | awk '{print $1}')"
+  if [ -z "$waived_ino" ] || [ "$ino" != "$waived_ino" ] || ! printf '%s' "$waived_body" | cmp -s - "$red_lock"; then
+    echo "BLOCKED_RED_MAIN $red_lock"; exit 5
+  fi
+fi
 cur="$(git rev-parse --verify --quiet "refs/heads/$base_ref^{commit}")" || { echo "FF_FAILED base ref missing"; exit 4; }
 [ "$cur" = "$old" ] || { echo "BASE_MOVED $cur"; exit 3; }
 wt=""; path=""
@@ -344,12 +351,14 @@ echo OK`
 
 /**
  * CAS fast-forward of refs/heads/<base> under a short repo-wide flock (.git/kovo-ref-update.lock).
- * `redLockFile` (optional): refuse with BLOCKED_RED_MAIN when it exists, checked under that same flock.
+ * `redLockFile` (optional): refuse with BLOCKED_RED_MAIN when it exists, checked under that same flock —
+ * unless it still is exactly the `waived` snapshot (same inode + content) that --clear-red-lock observed at preflight.
  */
-export function fastForward(repo, base, oldSha, newSha, label, redLockFile = '') {
+export function fastForward(repo, base, oldSha, newSha, label, redLockFile = '', waived = null) {
   const common = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).out
   const lock = join(common, 'kovo-ref-update.lock')
-  const shArgs = ['-c', REF_UPDATE_SH, 'merge-batch-ff', base, oldSha, newSha, label, redLockFile]
+  const shArgs = ['-c', REF_UPDATE_SH, 'merge-batch-ff', base, oldSha, newSha, label, redLockFile,
+    waived?.ino || '', waived?.content ?? '']
   const hasFlock = spawnSync('flock', ['--version'], { encoding: 'utf8' }).status === 0
   const r = hasFlock
     ? spawnSync('flock', ['-w', '10', lock, 'bash', ...shArgs], { cwd: repo, encoding: 'utf8' })
@@ -359,6 +368,21 @@ export function fastForward(repo, base, oldSha, newSha, label, redLockFile = '')
   if (r.status === 3) return { ok: false, status: 'BASE_MOVED', current: line.split(' ')[1] || '' }
   if (r.status === 5) return { ok: false, status: 'BLOCKED_RED_MAIN', reason: 'main-red.lock appeared before the fast-forward' }
   return { ok: false, status: 'FF_FAILED', reason: line || `ref update exited ${r.status}` }
+}
+
+/** Snapshot of an existing red lock (inode + exact content), or null when absent / unreadable. */
+export function snapshotRedLock(lockFile) {
+  try {
+    const st = statSync(lockFile, { bigint: true })
+    return { ino: st.ino.toString(), content: readFileSync(lockFile, 'utf8') }
+  } catch { return null }
+}
+
+/** BH20-02: a --clear-red-lock waiver covers ONLY the exact lock observed at preflight; a new/rewritten lock is not waived. */
+export function isWaivedRedLock(lockFile, waived) {
+  if (!waived) return false
+  const cur = snapshotRedLock(lockFile)
+  return !!cur && cur.ino === waived.ino && cur.content === waived.content
 }
 
 function stampNote(repo, baseSha, tipSha, gateCmd, idEnv) {
@@ -430,6 +454,8 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     const note = `${ctx} (${redWhy()}); ${opts.base} not moved — fix base and re-run with --clear-red-lock`
     for (const b of group) set(b.name, 'BLOCKED_RED_MAIN', b.sha, note)
   }
+  // BH20-02: --clear-red-lock waives only this exact snapshot (null when no lock existed: any later lock blocks).
+  const waivedRedLock = opts.clearRedLock ? snapshotRedLock(lockFile) : null
   if (existsSync(lockFile) && !opts.clearRedLock) {
     const why = redWhy()
     for (const n of branchNames) set(n, 'BLOCKED_RED_MAIN', '', `main is locked red (${why}); fix base and re-run with --clear-red-lock`)
@@ -527,10 +553,12 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     }
     // BH16-02: main may have been locked red (CI failure, ci-auto-heal, --set-red-lock) while this tip
     // gated. Never land onto red main: re-check right before stamp + fast-forward (and again under the flock).
-    const redLock = opts.clearRedLock ? '' : lockFile
-    if (redLock && existsSync(redLock)) { blockRed(res.group, 'main became locked red while the gate ran'); return }
+    // --clear-red-lock waives only the preflight snapshot (BH20-02); a new or rewritten lock still blocks.
+    if (existsSync(lockFile) && !isWaivedRedLock(lockFile, waivedRedLock)) {
+      blockRed(res.group, 'main became locked red while the gate ran'); return
+    }
     stampNote(repo, res.baseSha, res.tip, gateCmd, idEnv)
-    const ff = fastForward(repo, opts.base, res.baseSha, res.tip, `batch [${names}]`, redLock)
+    const ff = fastForward(repo, opts.base, res.baseSha, res.tip, `batch [${names}]`, lockFile, waivedRedLock)
     if (ff.status === 'BLOCKED_RED_MAIN') { blockRed(res.group, 'main became locked red during the fast-forward'); return }
     if (ff.ok) {
       state.base = res.tip
@@ -582,7 +610,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
 
   // --- Post-landing housekeeping ------------------------------------------------------------------
   if (landings > 0 && !opts.dryRun) {
-    if (opts.clearRedLock && existsSync(lockFile)) { try { unlinkSync(lockFile) } catch { /* already cleared */ } }
+    if (isWaivedRedLock(lockFile, waivedRedLock)) { try { unlinkSync(lockFile) } catch { /* already cleared */ } }
     const sync = join(repo, 'scripts', 'sync-remote-main.mjs')
     if (existsSync(sync) && !deps.skipSync) {
       try { spawn(process.execPath, [sync, '--async'], { cwd: repo, detached: true, stdio: 'ignore' }).unref() } catch { /* best-effort */ }
