@@ -118,7 +118,8 @@ const lineOfOffset = (text: string, at: number): number => text.slice(0, at).spl
 /** One static string (`'x'`, `"x"`, `` `x` `` with no `${..}`), optionally a single-element array `['x']`. */
 const ROUTE_LITERAL_RE = /^(?:\[\s*)?(['"`])([^'"`$\\]*)\1(?:\s*,?\s*\])?$/
 /** `{ path: 'x', .. }` object options carrying exactly one static `path`. */
-const ROUTE_PATH_PROP_RE = /^\{(?:[^{}[\]]*,)?\s*path\s*:\s*(['"`])([^'"`$\\]*)\1\s*(?:,[^{}[\]]*)?\}$/
+const ROUTE_PATH_PROP_RE =
+  /^\{(?:[^{}[\]]*,)?\s*path\s*:\s*(['"`])([^'"`$\\]*)\1\s*(?:,[^{}[\]]*)?\}$/
 /**
  * Static route argument of `@Controller(..)` / `@Get(..)`: `''` for empty args, the literal for exactly one static string
  * (`'x'`, `['x']`, `{ path: 'x' }`), else `undefined` (constants, templates with `${..}`, multi-element arrays, expressions).
