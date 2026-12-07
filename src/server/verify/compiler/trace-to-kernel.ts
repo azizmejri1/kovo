@@ -43,6 +43,7 @@ import {
   type LiveTenancyVerificationOutcome,
 } from '../inline/live-tenancy-verifier.ts'
 import { PRIVILEGED_CONTROL_REJECTED_HINT } from './trace-witness-priv-control.ts'
+import { ownerArmOf, withRoundRscJson } from './trace-witness-rsc-anchor.ts'
 import type {
   WitnessReplayFailure,
   WitnessReplayResult,
@@ -309,12 +310,6 @@ function bindRouterSiblingPremise(
   }
 }
 
-// A Mode 3 `secondary_fk_write` witness anchors on its victim baseline read (the readback pair is its own arm).
-const ownerArmOf = (replay: WitnessReplaySuccess, round: WitnessReplayRound): string | undefined =>
-  replay.mode !== 'read' && replay.witnessMode !== 'secondary_fk_write'
-    ? (round.arms.readback_before ?? round.arms.victim_setup)
-    : round.arms.victim_setup
-
 /** Round-scoped host claim for the v11 claim oracles (pointers only; every fact is re-derived host-side). */
 function v11ClaimOf(
   oracle: 'flow_canary' | 'identity_binding',
@@ -383,7 +378,7 @@ function judgeLiveRound(
     oracle,
     mode: secondaryFk ? 'secondary_fk_write' : replay.mode,
     personas: input.personas,
-    recordedExchanges: buildRecordedExchangesFromFactLog(round.factLog),
+    recordedExchanges: withRoundRscJson(round, buildRecordedExchangesFromFactLog(round.factLog)),
     scopedMintLedger: round.mintLedger,
     // The RBAC path attributes its mutation readback marker from the host mint ledger: the round's own mints only.
     hostMintLedger: round.mintLedger,

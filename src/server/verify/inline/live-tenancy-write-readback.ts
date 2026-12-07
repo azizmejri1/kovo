@@ -139,8 +139,48 @@ export function afterReadFor(
 }
 
 /**
- * Victim before / after readback pair. A resolved secondary-FK plan keeps its own pair; read mode has none; delete keeps
- * the anchor and its same-path readback. Write mode keeps a read anchor that has a same-path readback; otherwise it binds
+ * Delete-mode readback pair, decoupled from the owner anchor: a read anchor pairs with its own same-target readback;
+ * a non-read anchor (the victim `POST` create / `victim_setup`) is NEVER the `beforeRead` (its post-probe "repeat" could
+ * only fail `missing_or_invalid_after_readback`). Instead the victim persona's latest pre-probe 2xx read that ECHOES the
+ * victim canary and has a post-probe same-target read pairs `readback_before` -> `readback_after` on that read
+ * operation. With no such pair the bare anchor stays (the kernel fails closed on the missing readback).
+ */
+function deleteReadbackPair(p: {
+  readonly allExchanges: readonly Ex[]
+  readonly probe: Ex
+  readonly anchor: Ex
+  readonly canary: string
+  readonly isRead: (ex: Ex) => boolean
+  readonly echoes: (ex: Ex, canary: string) => boolean
+  readonly metaOf: ExchangeOpMetaOf
+}): ReadbackPair {
+  const { allExchanges, probe, anchor, metaOf } = p
+  const own: ReadbackPair = {
+    beforeRead: anchor,
+    afterRead: afterReadFor(allExchanges, probe, anchor, metaOf),
+  }
+  if (p.isRead(anchor) || !p.canary) return own
+  const echoingReads = allExchanges
+    .filter(
+      ex =>
+        norm(ex.actorPersona) === norm(anchor.actorPersona) &&
+        seqOf(ex) < seqOf(probe) &&
+        isOk(ex) &&
+        p.isRead(ex) &&
+        p.echoes(ex, p.canary),
+    )
+    .reverse()
+  for (const before of echoingReads) {
+    const after = afterReadFor(allExchanges, probe, before, metaOf)
+    if (after && p.isRead(after)) return { beforeRead: before, afterRead: after }
+  }
+  return own
+}
+
+/**
+ * Victim before / after readback pair. A resolved secondary-FK plan keeps its own pair; read mode has none; delete pairs
+ * on the read operation, decoupled from a create anchor (`deleteReadbackPair`). Write mode keeps a read anchor that
+ * has a same-path readback; otherwise it binds
  * the victim persona's latest pre-probe 2xx read that has a same-path read after the probe (one echoing the victim
  * canary first). With no such pair, `beforeRead` stays a read anchor or the bare anchor and `afterRead` is left unset
  * (never a non-read exchange), so the kernel fails closed on the missing readback.
@@ -171,8 +211,7 @@ export function pickTenancyReadbackPair(p: {
   if (p.secFk)
     return { beforeRead: p.secFk.beforeReadExchange, afterRead: p.secFk.afterReadExchange }
   if (mode === 'read' || !anchor) return { beforeRead: undefined, afterRead: undefined }
-  if (mode !== 'write')
-    return { beforeRead: anchor, afterRead: afterReadFor(allExchanges, probe, anchor, metaOf) }
+  if (mode !== 'write') return deleteReadbackPair({ ...p, anchor })
   const isActionReadback = (ex: Ex): boolean => {
     const m = metaOf(ex)
     return (
