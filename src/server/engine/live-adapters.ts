@@ -481,7 +481,7 @@ export function buildV9LiveSeam(
             ...(settled?.premiseBasis ? { premiseBasis: settled.premiseBasis } : {}),
           }),
     })
-    const pivotHint = out.verified ? null : weakPermPivot.observe(args, citedIds, settled)
+    const pivotHint = out.verified ? null : weakPermPivot.observe(args, citedIds, settled, out.probeExchangeId)
     if (pivotHint && !out.verified) out = { ...out, nextHint: pivotHint } // W7-P1: replace the generic premise hint
     return out
   }

@@ -41,11 +41,14 @@ type PivotRejection = ReturnType<typeof reject>
 export interface WeakPermPivot {
   /** Repeat RBAC attempt on a memoized weak-perm-only operation -> pre-kernel rejection carrying the pivot hint; else null. */
   preGate(args: WeakPermPivotArgs, citedIds: readonly string[]): PivotRejection | null
-  /** Record a settled weak-perm-only missing-premise rejection; returns the pivot hint to hand the hunter (else null). */
+  /** Record a settled weak-perm-only missing-premise rejection; returns the pivot hint to hand the hunter (else null).
+   * `judgedExchangeId` is the kernel's host-replayed probe (`out.probeExchangeId`): the memo keys on the operation the
+   * settlement actually judged, never on a trailing readback / setup cite. */
   observe(
     args: WeakPermPivotArgs,
     citedIds: readonly string[],
     settled: { readonly reason: string; readonly premiseBasis?: 'weak_perm_only' } | null,
+    judgedExchangeId?: string,
   ): string | null
 }
 
@@ -78,13 +81,18 @@ function pivotHint(transport: string, index: PolicyOperationIndex | null | undef
 
 export function createWeakPermPivot(deps: WeakPermPivotDeps): WeakPermPivot {
   const memo = new Set<string>()
-  const terminalOf = (args: WeakPermPivotArgs, citedIds: readonly string[]) => {
-    const id = args.terminalExchangeId?.trim() || citedIds.at(-1)
+  const operationOf = (id: string | undefined) => {
     const ex = id ? deps.resolveExchange(id) : undefined
     if (!ex) return null
     const req = decodeRecordedRequest(ex)
     return { key: `${leadOrigin(ex.origin)} ${req.operationKey}`, transport: req.transport }
   }
+  // BH21-04: the target is unambiguous only when explicitly named or singly cited; a multi-cite without a terminal never
+  // guesses its trailing id (often a readback), so preGate fails open to the kernel and observe needs the judged probe.
+  const terminalOf = (args: WeakPermPivotArgs, citedIds: readonly string[]) =>
+    operationOf(
+      args.terminalExchangeId?.trim() || (citedIds.length === 1 ? citedIds[0] : undefined),
+    )
   const isRbac = (args: WeakPermPivotArgs): boolean => args.oracle?.trim() === RBAC_ORACLE
   return {
     preGate(args, citedIds) {
@@ -93,10 +101,10 @@ export function createWeakPermPivot(deps: WeakPermPivotDeps): WeakPermPivot {
       if (!term || !memo.has(term.key)) return null
       return reject(WEAK_PERM_REPEAT_CODE, pivotHint(term.transport, deps.policyIndex()))
     },
-    observe(args, citedIds, settled) {
+    observe(args, citedIds, settled, judgedExchangeId) {
       if (settled?.premiseBasis !== 'weak_perm_only' || !isMissingPremiseCode(settled.reason))
         return null
-      const term = terminalOf(args, citedIds)
+      const term = operationOf(judgedExchangeId?.trim()) ?? terminalOf(args, citedIds)
       if (!term) return null
       if (!memo.has(term.key)) {
         memo.add(term.key)
