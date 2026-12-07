@@ -1195,7 +1195,11 @@ test('M2.9 & M2.10 new probe classes and auth_protocol_proof OOB jku_x5u_canary'
       } as unknown,
       broker, canaryBroker: canary, backend: createJqBackend(), grant, signal: sig, runId,
     })
-    assert.equal(authProof.verdict, 'confirmed')
+    // R3-05: a blind jku canary fetch carries no K4 boundary tier, so the `oob` receipt fails closed.
+    assert.equal(authProof.verdict, 'dismissed')
+    assert.equal(authProof.receipt?.verification.rule, 'oob')
+    assert.equal(authProof.receipt?.verification.confirmed, false)
+    assert.match(authProof.receipt?.verification.reason ?? '', /oob_external_blind_webhook_only/)
   })
 })
 
