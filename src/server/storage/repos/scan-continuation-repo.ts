@@ -93,16 +93,6 @@ export class ScanContinuationRepo {
       )
   }
 
-  /** Row counts per outcome for one scope. */
-  outcomeCounts(scope: string): ReadonlyArray<{ readonly outcome: string; readonly n: number }> {
-    const rows = this.db
-      .prepare(
-        `SELECT outcome, COUNT(*) AS n FROM scan_continuation_outcomes WHERE scope = ? GROUP BY outcome`,
-      )
-      .all(scope) as Array<{ outcome?: unknown; n?: unknown }>
-    return rows.map(r => ({ outcome: String(r.outcome), n: Number(r.n ?? 0) }))
-  }
-
   close(): void {
     if (this.closed) return
     this.closed = true

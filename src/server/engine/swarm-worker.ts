@@ -410,7 +410,6 @@ function continuationPrecheck(action: SwarmWorkerAction, state: LoopState): stri
   const operationKey = state.anchors.opKeyOf(args)
   const oracle = str(action.oracle)?.toLowerCase() ?? 'auto'
   if (!state.continuation.shouldSkip(operationKey, oracle)) return null
-  state.continuation.noteSkipped()
   state.seam(CONTINUATION_PAIR_SKIPPED_EVENT, { operationKey, oracle })
   return continuationSkipResult(operationKey, oracle)
 }

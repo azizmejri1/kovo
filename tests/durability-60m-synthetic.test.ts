@@ -16,6 +16,7 @@ import {
   SWARM_WIND_DOWN_MAX_TAIL_MS,
   swarmWindDownTrigger,
 } from '../src/server/engine/swarm-wind-down.ts'
+import { COMPACTOR_ANCHOR_SCAN_DEPTH } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
 import {
   createContextCompactor,
   LOSSLESS_ANCHOR_FOLD_EVENT,
@@ -169,6 +170,30 @@ describe('lossless compaction anchors', () => {
     assert.equal(anchorFolds.length, 5)
     assert.equal(events.filter(([k]) => k === 'swarm.compactor.folded').length, 5)
     assert.ok(compactor.stats().sourceCalls >= 10)
+  })
+
+  it('counts anchor-scan subtrees past COMPACTOR_ANCHOR_SCAN_DEPTH and surfaces them on the fold event', () => {
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const compactor = createContextCompactor({
+      triggerTokens: 100_000,
+      keepRecentFloorTurns: 1,
+      ...workerCompactorSeams((kind, detail) => events.push([kind, detail]), 'swarm.compactor'),
+    })
+    let nested: Record<string, unknown> = { captureId: 'cw-deep' }
+    for (let d = 0; d < COMPACTOR_ANCHOR_SCAN_DEPTH + 2; d += 1) nested = { inner: nested }
+    compactor.push(1, 'deep', [
+      entry('d1', 'http_send', {}, { ok: true, exchangeId: 'hx-top', nested }),
+    ])
+    compactor.push(2, 'tail', [entry('d2', 'grep_source', { pattern: 'p' }, 'x'.repeat(400))])
+    assert.equal(compactor.compactEmergency(), true)
+    const snap = compactor.anchors().snapshot()
+    assert.ok(snap.depthTruncated > 0, 'depth truncation must be counted')
+    assert.ok(snap.handles.some(h => h.id === 'hx-top'))
+    assert.ok(!snap.handles.some(h => h.id === 'cw-deep'))
+    const folded = events.find(([k]) => k === 'swarm.compactor.folded')?.[1] as
+      | { anchors: { depthTruncated: number } }
+      | undefined
+    assert.ok((folded?.anchors.depthTruncated ?? 0) > 0)
   })
 })
 
@@ -386,7 +411,6 @@ describe('ScanContinuationLedger', () => {
     })
     assert.equal(ledger.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), true)
     assert.equal(ledger.shouldSkip('http://app.test GET /api/items/{id}', 'auto'), false)
-    assert.equal(ledger.stats().rows, 2)
     assert.equal(
       classifyContinuationOutcome(JSON.stringify({ verified: true }))?.outcome,
       'confirmed',
@@ -397,7 +421,11 @@ describe('ScanContinuationLedger', () => {
       outcome: 'confirmed',
     })
     assert.equal(ledger.shouldSkip('http://app.test POST /api/items', 'tenancy_canary'), false)
-    assert.equal(scanContinuationLedgerFor({}).stats().rows, 0, 'runs never share a ledger')
+    assert.equal(
+      scanContinuationLedgerFor({}).shouldSkip('http://app.test POST /api/items', 'tenancy_canary'),
+      false,
+      'runs never share a ledger',
+    )
   })
 })
 

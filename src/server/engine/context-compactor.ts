@@ -29,7 +29,10 @@
  */
 import { safeJsonParse } from '../core/ports/store-primitives.ts'
 import { BRANCH_COMPACTION_BUDGET } from '../run-safety-budgets.ts'
-import { LOSSLESS_ANCHOR_CEILINGS } from '../core/budgets/run-safety-budgets-run-scale.ts'
+import {
+  COMPACTOR_ANCHOR_SCAN_DEPTH,
+  LOSSLESS_ANCHOR_CEILINGS,
+} from '../core/budgets/run-safety-budgets-run-scale.ts'
 import {
   decodeAssistantTurn,
   encodeAssistantTurn,
@@ -79,7 +82,6 @@ const LEDGER_LABEL = 'Older exchanges summarized (not individually indexed; re-r
 /** Seam event emitted on every fold that pinned at least one lossless anchor. */
 export const LOSSLESS_ANCHOR_FOLD_EVENT = 'compactor.lossless_anchor_folds'
 const ANCHOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
-const ANCHOR_SCAN_DEPTH = 4
 
 /** An active citable wire handle (`captureId`, `hostExchangeId` / `exchangeId`, or `scriptRunId`). */
 export interface LosslessHandleAnchor {
@@ -117,6 +119,8 @@ export interface LosslessAnchors {
   readonly readFiles: readonly LosslessReadFileAnchor[]
   /** Anchors pushed out by the bounded LRU (counted, never silently dropped). */
   readonly evicted: number
+  /** Object subtrees the anchor scan skipped past `COMPACTOR_ANCHOR_SCAN_DEPTH` (counted, never silent). */
+  readonly depthTruncated: number
 }
 
 export interface LosslessAnchorLedger {
@@ -191,12 +195,17 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
   const rejections = new Map<string, LosslessRejectionTuple>()
   const readFiles = new Map<string, string[]>()
   let evicted = 0
+  let depthTruncated = 0
 
   const addHandle = (h: LosslessHandleAnchor): void => {
     evicted += lruSet(handles, h.id, h, L.handles)
   }
   const visit = (node: unknown, args: Readonly<Record<string, unknown>>, depth: number): void => {
-    if (depth > ANCHOR_SCAN_DEPTH || node === null || typeof node !== 'object') return
+    if (node === null || typeof node !== 'object') return
+    if (depth > COMPACTOR_ANCHOR_SCAN_DEPTH) {
+      depthTruncated += 1
+      return
+    }
     if (Array.isArray(node)) {
       for (const item of node) visit(item, args, depth + 1)
       return
@@ -289,6 +298,7 @@ export function createLosslessAnchorLedger(): LosslessAnchorLedger {
       rejections: [...rejections.values()],
       readFiles: [...readFiles.entries()].map(([path, ranges]) => ({ path, ranges })),
       evicted,
+      depthTruncated,
     }),
   }
   return ledger
@@ -334,6 +344,7 @@ export interface LosslessAnchorFoldCounts {
   readonly rejections: number
   readonly readFiles: number
   readonly evicted: number
+  readonly depthTruncated: number
 }
 
 const anchorCounts = (a: LosslessAnchors): LosslessAnchorFoldCounts => ({
@@ -342,6 +353,7 @@ const anchorCounts = (a: LosslessAnchors): LosslessAnchorFoldCounts => ({
   rejections: a.rejections.length,
   readFiles: a.readFiles.length,
   evicted: a.evicted,
+  depthTruncated: a.depthTruncated,
 })
 
 /** A fresh source-call budget a worker hands its compactor (folded signatures are re-allowed in it). */

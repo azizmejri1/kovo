@@ -58,18 +58,9 @@ export interface ContinuationRecordResult {
   /** The stored outcome after precedence (may differ from the input when an earlier outcome outranks it). */
   readonly outcome: ContinuationOutcome
   readonly fingerprint: string
-  /** `false` when the row cap refused a new pair (counted in `stats().truncated`). */
+  /** `false` when the row cap refused a new pair (surfaced as `stored: false` on the recorded seam event). */
   readonly stored: boolean
   readonly upgraded: boolean
-}
-
-export interface ContinuationLedgerStats {
-  readonly rows: number
-  readonly recorded: number
-  readonly skipped: number
-  readonly truncated: number
-  readonly maxRows: number
-  readonly byOutcome: Readonly<Record<ContinuationOutcome, number>>
 }
 
 const norm = (v: string): string => v.trim().toLowerCase()
@@ -93,9 +84,6 @@ const isOutcome = (v: unknown): v is ContinuationOutcome =>
 export class ScanContinuationLedger {
   private readonly scope = 'run'
   private readonly maxRows = CONTINUATION_LEDGER_MAX_ROWS
-  private recorded = 0
-  private skipped = 0
-  private truncated = 0
 
   private readonly repo = new ScanContinuationRepo()
 
@@ -129,8 +117,6 @@ export class ScanContinuationLedger {
       })
       return { outcome, fingerprint, stored: true, upgraded: !!prev && prev.outcome !== outcome }
     })
-    if (res.stored) this.recorded += 1
-    else this.truncated += 1
     return res
   }
 
@@ -138,24 +124,6 @@ export class ScanContinuationLedger {
   shouldSkip(operationKey: string, oracle: string): boolean {
     if (!operationKey.trim() || operationKey.trim() === '*') return false
     return this.row(operationKey, oracle)?.outcome === 'exhausted_structural'
-  }
-
-  noteSkipped(): void {
-    this.skipped += 1
-  }
-
-  stats(): ContinuationLedgerStats {
-    const byOutcome = { confirmed: 0, exhausted_structural: 0, transient_retryable: 0 }
-    for (const r of this.repo.outcomeCounts(this.scope))
-      if (isOutcome(r.outcome)) byOutcome[r.outcome] = r.n
-    return {
-      rows: byOutcome.confirmed + byOutcome.exhausted_structural + byOutcome.transient_retryable,
-      recorded: this.recorded,
-      skipped: this.skipped,
-      truncated: this.truncated,
-      maxRows: this.maxRows,
-      byOutcome,
-    }
   }
 
   close(): void {
