@@ -13,7 +13,6 @@
  * `-records` (crash-recovery record files), `-signals` (signal/exit reaping hooks), and the class
  * chain `-registry` -> `-reaper` -> `ContainerSupervisor` (option resolution, label scans, recovery).
  */
-import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import {
   LAB_LABELS,
@@ -37,6 +36,8 @@ import type {
   PersistedLabContainerRef,
 } from './container-supervisor-contract.ts'
 import { ContainerSupervisorReaper, isMissingContainerError } from './container-supervisor-reaper.ts'
+import { releaseLabNetworkSubnet } from '../lab/lab-proxy-container-args.ts'
+import { resolveKovoTmpDir } from '../lab/lab-runner-repo-sandbox.ts'
 import { currentPidNamespace, normalizeDockerLabel, readProcStartTicks } from './worker-backend-owner.ts'
 import {
   labRunRecordPath,
@@ -74,10 +75,10 @@ const MAX_RECOVERED_RUNS = 32
 // Durable crash-recovery state records
 // ===========================================================================
 
-/** Directory holding crash-recovery records; owner-only, never inside the repo. */
+/** Directory holding crash-recovery records; owner-only, disk-backed (never tmpfs), never inside the repo. */
 export function labStateDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env[LAB_STATE_DIR_ENV]?.trim()
-  return configured && isAbsolute(configured) ? configured : join(tmpdir(), 'kovo-lab-state')
+  return configured && isAbsolute(configured) ? configured : join(resolveKovoTmpDir(), 'kovo-lab-state')
 }
 
 export function readLabRunRecord(stateDir: string, runId: string): LabRunRecord | null {
@@ -145,6 +146,12 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
     this.isPidAliveFn = options.isPidAlive ?? defaultIsPidAlive
     this.readPidStartTimeFn = options.readPidStartTime ?? readProcStartTicks
     this.foreignOwnerTtlMs = Math.max(0, options.foreignOwnerTtlMs ?? DEFAULT_LAB_FOREIGN_OWNER_TTL_MS)
+  }
+
+  /** Removing a run's bridge network also returns its `/28` subnet slot to the allocator pool. */
+  override async cleanupDockerArtifacts(params: Parameters<ContainerSupervisorReaper['cleanupDockerArtifacts']>[0]): Promise<void> {
+    await super.cleanupDockerArtifacts(params)
+    if (params.networkName) releaseLabNetworkSubnet(params.networkName)
   }
 
   async listByLabel(kind: 'container' | 'network' | 'volume', runId: string): Promise<string[]> {
@@ -302,6 +309,7 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
     for (const network of networkTargets) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(network)) continue
       if (await this.tryDocker(['network', 'rm', network])) result.networksRemoved += 1
+      releaseLabNetworkSubnet(network)
     }
 
     const volumeTargets = new Set<string>([

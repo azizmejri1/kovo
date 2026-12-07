@@ -6,10 +6,14 @@
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Finding } from '../../domain.ts'
 import { applyUnifiedDiffToDirectory } from '../lab-runner.ts'
+import {
+  copyTreeCow,
+  repoStageDetail,
+  resolveKovoTmpDir,
+} from '../runtime/lab/lab-runner-repo-sandbox.ts'
 import { redact } from '../redact.ts'
 import { invertUnifiedDiff, parseUnifiedDiff } from '../unified-diff.ts'
 import { retestReplaySpec } from '../verify/replay/replay-verifier.ts'
@@ -17,7 +21,6 @@ import { retestCompositeChainPatch } from './patch-workflow-composite.ts'
 import {
   buildIdentityDiffForDir,
   computeCompositeRetestProofDigest,
-  copyRepoTreeWithoutSymlinks,
   hasValidCompositeProofDigest,
   restoreWorkspaceSnapshot,
   workspaceMatchesBackupForPaths,
@@ -227,15 +230,28 @@ async function runGate6LabTrial(
   }
 }
 
-/** Stage host-side scratch + backup copies of the sanitized repo, then rebuild the lab with the patch. */
+/**
+ * Stage host-side scratch + backup CoW copies of the sanitized repo on the disk-backed Kovo scratch root
+ * (never `/tmp` tmpfs), then rebuild the lab with the patch.
+ */
 async function applyPatchToLab(trial: Gate6Trial): Promise<void> {
   const { params, lr, authorOutput, ws } = trial
   if (ws.sanitizedRepoDir && existsSync(ws.sanitizedRepoDir)) {
-    ws.scratchDir = mkdtempSync(join(tmpdir(), 'kovo-patch-gate6-work-'))
-    copyRepoTreeWithoutSymlinks(ws.sanitizedRepoDir, ws.scratchDir)
+    const scratchRoot = resolveKovoTmpDir()
+    ws.scratchDir = mkdtempSync(join(scratchRoot, 'kovo-patch-gate6-work-'))
+    const work = copyTreeCow(ws.sanitizedRepoDir, ws.scratchDir, { sanitize: false })
     applyUnifiedDiffToDirectory(ws.scratchDir, authorOutput.diff)
-    ws.backupDir = mkdtempSync(join(tmpdir(), 'kovo-patch-gate6-backup-'))
-    copyRepoTreeWithoutSymlinks(ws.sanitizedRepoDir, ws.backupDir)
+    ws.backupDir = mkdtempSync(join(scratchRoot, 'kovo-patch-gate6-backup-'))
+    const backup = copyTreeCow(ws.sanitizedRepoDir, ws.backupDir, { sanitize: false })
+    lr.storage?.event(
+      lr.runId,
+      'lab.patch_trial_staged',
+      'Gate-6 work + backup trees staged on CoW scratch',
+      {
+        work: repoStageDetail(ws.scratchDir, work),
+        backup: repoStageDetail(ws.backupDir, backup),
+      },
+    )
   }
 
   await lr.labRunner.rebuildWithPatch(lr.runId, authorOutput.diff, params.signal)
