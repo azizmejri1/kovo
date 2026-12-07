@@ -20,6 +20,7 @@ import {
   type BooleanArmParityResult,
   type BooleanParityDefect,
 } from './boolean-diff-arm-normalizer.ts'
+import { checkBaselineArmIdentityParity } from './boolean-diff-placeholder-shaping.ts'
 import {
   armPersonaOf,
   booleanStyleLadderForEmbedding,
@@ -265,11 +266,14 @@ export function checkDifferentialArmParity(
     }
   }
   if (baseline) {
-    const bp = checkArmIdentityParity(host.defaultOrigin, baseline, variant)
-    if (!bp.ok || bp.differingParam !== parity.differingParam) {
-      const why = !bp.ok
-        ? bp.reason
-        : `baseline differing parameter "${bp.differingParam}" != "${parity.differingParam}"`
+    const bp = checkBaselineArmIdentityParity(
+      host.defaultOrigin,
+      baseline,
+      ctl,
+      variant,
+      parity.differingParam,
+    )
+    if (!bp.ok) {
       return {
         ok: false,
         response: rejectDifferential(
@@ -277,7 +281,7 @@ export function checkDifferentialArmParity(
           mode,
           mode === 'timing' ? 'timing' : 'boolean_base_mismatch',
           'arm_identity_parity',
-          `Differential baseline arm identity rejected: ${why}`,
+          `Differential baseline arm identity rejected: ${bp.reason}`,
           endpoint,
           { differingParam: parity.differingParam },
           mode === 'boolean'
