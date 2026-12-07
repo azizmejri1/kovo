@@ -48,8 +48,12 @@ function route(method: string, pathTemplate: string, origin = A): GridRoute {
   }
 }
 
+/** Every module a planned unit covers (coalesced single-endpoint micro-units included, planned order). */
 const modulesOf = (routes: readonly GridRoute[]): string[] =>
-  planSwarmWorkUnits([A], routes).map(u => u.module)
+  planSwarmWorkUnits([A], routes).flatMap(u => [
+    u.module,
+    ...(u.coalescedClaimKeys ?? []).map(k => k.slice(`${A}::`.length)),
+  ])
 
 describe('post-param resource sharding', () => {
   it('shards XWiki-shaped REST paths past every {param} container into >= 6 units', () => {

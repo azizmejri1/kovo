@@ -38,6 +38,7 @@ import {
   publishPreSwarmUnits,
   SwarmFrontierLedger,
 } from '../src/server/engine/swarm-unit-planning.ts'
+import { resolveWorkClassLease } from '../src/server/engine/swarm-turn-leases.ts'
 import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
 
 const A = 'https://a.test'
@@ -247,8 +248,8 @@ describe('heartbeat-renewed claim leases', () => {
     const ledger = new SwarmFrontierLedger(board)
     assert.ok(board.tryClaim({ origin: A, module: 'deep', workerId: 'hunter-1' }))
     assert.ok(board.tryClaim({ origin: A, module: 'stalled', workerId: 'hunter-2' }))
-    ledger.noteClaimed('hunter-1', deep, 24)
-    ledger.noteClaimed('hunter-2', stalled, 24)
+    ledger.noteClaimed('hunter-1', deep, resolveWorkClassLease(deep))
+    ledger.noteClaimed('hunter-2', stalled, resolveWorkClassLease(stalled))
     for (nowMs = 60_000; nowMs <= 9 * 60_000; nowMs += 60_000)
       assert.ok(ledger.heartbeat('hunter-1'))
     assert.equal(
@@ -349,7 +350,7 @@ describe('Pass-2 frontier + pre-swarm streaming', () => {
     const ledger = new SwarmFrontierLedger(board)
     const lead = unit('autorize/rest/orders', 'autorize')
     ledger.admit([lead, unit('home')])
-    ledger.noteClaimed('hunter-1', lead, 24)
+    ledger.noteClaimed('hunter-1', lead, resolveWorkClassLease(lead))
     ledger.noteFinished('hunter-1', false)
     board.ingestObservation({
       source: 'request_broker',

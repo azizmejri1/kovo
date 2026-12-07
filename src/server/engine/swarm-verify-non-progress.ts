@@ -11,6 +11,9 @@
  * A confirmation resets its pair; a different `(oracle, endpoint)` pair keeps its own fresh count. The endpoint is the
  * cited trace's terminal operation shape (Mode B script run > Mode A exchange ids > Mode C reproducer, matching the
  * tool's own precedence); a Mode D script (no host-recorded endpoint) is scoped to the worker's unit (`*`).
+ * Every host-observed verdict (and every budget-exhausted refusal) is also relayed to the optional `onVerdict` sink: the
+ * worker's finite turn lease (`swarm-turn-leases.ts`) counts consecutive non-confirming verdicts across ALL pairs of
+ * the unit and trips the unit-wide circuit breaker.
  * Purely advisory/budgetary: the confirmation kernel is never consulted or bypassed here.
  */
 import {
@@ -68,9 +71,13 @@ function resolveThresholds(
   return { pivot, stop }
 }
 
+/** Unit-wide verdict sink (`true` = kernel confirmation, `false` = non-confirming verdict or refused retry). */
+export type VerifyVerdictSink = (confirmed: boolean) => void
+
 export function createVerifyNonProgressTracker(
   emit: SeamEmitter,
   thresholdOverrides?: Partial<VerifyNonProgressThresholds>,
+  onVerdict?: VerifyVerdictSink,
 ): VerifyNonProgressTracker {
   const { pivot, stop } = resolveThresholds(thresholdOverrides)
   /** Host-recorded exchange id -> endpoint label (from this worker's `http_send` / `run_sandbox_script` results). */
@@ -138,6 +145,7 @@ export function createVerifyNonProgressTracker(
         stopThreshold: stop,
         shortCircuits: capped,
       })
+      onVerdict?.(false)
       return JSON.stringify({
         ok: false,
         tool: 'verify_finding',
@@ -170,9 +178,11 @@ export function createVerifyNonProgressTracker(
       const { oracle, endpoint, key } = pairOf(call)
       if (out.verified === true || out.confirmed === true) {
         rejections.delete(key)
+        onVerdict?.(true)
         return result
       }
       if (out.verified !== false && out.confirmed !== false) return result
+      onVerdict?.(false)
       const count = (rejections.get(key) ?? 0) + 1
       rejections.set(key, count)
       if (count < pivot) return result

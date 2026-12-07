@@ -5,8 +5,8 @@
  *     crawled-space live-bound, else `blueprint`); `autorize` / `policy-lead` / `proto` / `rest` units are CRUD sweeps.
  *   - `mergeImpactFirst` keeps >= `SWARM_HIGH_IMPACT_MIN_SHARE` of every scheduled prefix on high-impact work while any
  *     remains, so first-wave CRUD origin coverage never preempts Tier-0 `hyp/*` units (it rides the CRUD share).
- *   - `unitTurnCap` bounds CRUD sweep units at the workload-scaled `resolveSwarmCrudUnitTurnCap` turns; high-impact
- *     units keep the worker cap.
+ *   - `crudScaledLease` lifts a CRUD sweep unit's finite work-class lease base to the workload-scaled
+ *     `resolveSwarmCrudUnitTurnCap` turns on large surfaces (never below the work-class base).
  *   - `cvssPotentialTier` / `rankBlueprintByImpact` order streamed `bp/*` blueprints by CVSS potential (severity band of
  *     the vulnerability class via the shared `deriveSeverityBandForClass`, then pre-auth reach) ahead of novelty.
  *   - `ReasoningPoolGovernor` routes Code Auditor shard turns to a distinct `reasoning` profile pool under a per-shard
@@ -25,6 +25,7 @@ import {
   type SwarmCrudUnitTurnCap,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
+import type { WorkClassLease } from './swarm-turn-leases.ts'
 import { deriveSeverityBandForClass } from '../verify/inline/exec-verify-finding-identity.ts'
 
 /** High-impact scheduling tracks (Crit/High sink work); every other track is a CRUD sweep. */
@@ -90,12 +91,18 @@ export function mergeImpactFirst<T>(
   return out
 }
 
-/** Worker turn cap of one planned unit: CRUD sweeps at the resolved `crud.cap`, everything else at `workerCap`. */
-export const unitTurnCap = (
+/**
+ * Finite work-class lease of one planned unit: a CRUD sweep's base lifts to the workload-scaled `crud.cap` when the
+ * discovered surface outgrows the work-class base (the single renewal rides on top); every other unit keeps its lease.
+ */
+export function crudScaledLease(
+  lease: WorkClassLease,
   unit: { readonly track?: string },
-  workerCap: number,
   crud: SwarmCrudUnitTurnCap,
-): number => (isCrudSweepUnit(unit) ? Math.min(workerCap, crud.cap) : workerCap)
+): WorkClassLease {
+  if (!isCrudSweepUnit(unit) || crud.cap <= lease.baseTurns) return lease
+  return { ...lease, baseTurns: crud.cap, maxTurns: crud.cap + lease.renewalTurns }
+}
 
 /** Structured `swarm.scheduler.*` admission detail of a claimed planned unit (counts only; no briefs or paths). */
 export interface SwarmImpactAdmission {
@@ -385,7 +392,7 @@ export class ReasoningPoolGovernor {
 
 /** Structured event: a free hunter slot went to a high-impact planned unit (`SwarmImpactAdmission`). */
 export const SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT = 'swarm.scheduler.high_impact_slot_admitted'
-/** Structured truncation event: a CRUD sweep unit launched under its `resolveSwarmCrudUnitTurnCap` cap. */
+/** Structured truncation event: a CRUD sweep unit launched under its finite (workload-scaled) work-class lease. */
 export const SWARM_CRUD_UNIT_TURN_CAPPED_EVENT = 'swarm.scheduler.crud_unit_turn_capped'
 
 /** One structured scheduler event of a claimed planned unit (counts / ids only; no briefs). */
@@ -396,21 +403,32 @@ export interface SwarmImpactAdmissionEvent {
   readonly detail: Record<string, unknown>
 }
 
-/** High-impact admission event, or the CRUD truncation event when the unit launched under the CRUD turn cap. */
+/** High-impact admission event, or the CRUD truncation event (with its finite lease) for a CRUD sweep unit. */
 export function impactAdmissionEvent(
   unit: { readonly origin: string; readonly module: string; readonly track?: string },
   admission: SwarmImpactAdmission,
-  maxTurns: number,
+  lease: WorkClassLease,
   crud: SwarmCrudUnitTurnCap,
 ): SwarmImpactAdmissionEvent | null {
   const { origin, module } = unit
   if (admission.highImpact)
     return { kind: SWARM_HIGH_IMPACT_SLOT_ADMITTED_EVENT, detail: { origin, module, ...admission } }
-  if (!isCrudSweepUnit(unit) || maxTurns > crud.cap) return null
+  if (!isCrudSweepUnit(unit)) return null
   const { cap, scaled, clampedBy } = crud
+  const { workClass, baseTurns: maxTurns, renewalTurns } = lease
   return {
     kind: SWARM_CRUD_UNIT_TURN_CAPPED_EVENT,
-    detail: { origin, module, ...admission, maxTurns, cap, scaled, clampedBy },
+    detail: {
+      origin,
+      module,
+      ...admission,
+      workClass,
+      maxTurns,
+      renewalTurns,
+      cap,
+      scaled,
+      clampedBy,
+    },
   }
 }
 

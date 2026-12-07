@@ -1,8 +1,9 @@
 /**
- * Fair hunter-slot scheduling between streamed Code Auditor `bp/*` blueprints and compiled Tier-0 `hyp/*` units: a
- * blueprint burst never starves a crawled-space concrete-guarded sink hypothesis, live-bound hypotheses alternate with
- * fresh-class blueprints, speculative / offline hypotheses never throttle blueprints, and quarantined competitors fall
- * through to the blueprint in the same pump cycle. Hermetic (fake drivers), < 2s.
+ * C29 4-lane fair-share hunter-slot scheduling between streamed Code Auditor `bp/*` blueprints and compiled Tier-0
+ * `hyp/*` units: a blueprint burst never starves ANY hypothesis tier (no SPT floor lockout: projected / unrouted
+ * hypotheses get the `hyp` lane share too, highest SPT first), blueprints keep their own `bp` lane share, pending
+ * spawns head the `sweep` lane, and quarantined units fall through to the next pick in the same pump cycle. Hermetic
+ * (fake drivers), < 2s.
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -23,10 +24,10 @@ import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts
 import { BlueprintUnitQueue } from '../src/server/engine/swarm-wind-down.ts'
 import {
   admitNextSwarmWorker,
-  SWARM_FAIR_HYP_INTERLEAVED_EVENT,
-  takeCompetingHypothesisUnit,
+  createSwarmAdmissionState,
+  SWARM_LANE_ADMITTED_EVENT,
 } from '../src/server/engine/swarm-unit-admission.ts'
-import { SWARM_FAIR_SCHEDULING_BUDGETS } from '../src/server/run-safety-budgets.ts'
+import { swarmLaneOf } from '../src/server/engine/swarm-lane-scheduler.ts'
 
 const A = 'https://a.test'
 const B = 'https://b.test'
@@ -218,8 +219,8 @@ async function runBurst(input: {
   assert.equal(launched.length, 1, 'the single slot is still held by the first planned hunter')
   release()
   await withTimeout(done, 3_000, 'fair scheduling burst')
-  const fair = events.filter(([k]) => k === SWARM_FAIR_HYP_INTERLEAVED_EVENT).map(([, d]) => d)
-  return { launched, events, fair, bpModules }
+  const lanes = events.filter(([k]) => k === SWARM_LANE_ADMITTED_EVENT).map(([, d]) => d)
+  return { launched, events, lanes, bpModules }
 }
 
 describe('hyp/* units carry their structural priority tier', () => {
@@ -261,11 +262,13 @@ describe('BlueprintUnitQueue.peekBestRank', () => {
   })
   const bp = (vulnClass: string, endpoint: string) => ({ method: 'GET', endpoint, vulnClass })
 
-  it('reports the rank take() would serve without mutating the queue', () => {
+  it('reports the rank (and unit) take() would serve without mutating the queue', () => {
     const q = new BlueprintUnitQueue()
     assert.equal(q.peekBestRank(), null)
+    assert.equal(q.peek(), undefined)
     q.push(unit('bp/1/sqli'), bp('sqli', '/a'))
     q.push(unit('bp/2/sqli'), bp('sqli', '/b'))
+    assert.equal(q.peek()?.module, 'bp/1/sqli')
     assert.equal(q.peekBestRank(), 0)
     assert.equal(q.peekBestRank(), 0)
     assert.equal(q.length, 2)
@@ -288,189 +291,190 @@ describe('BlueprintUnitQueue.peekBestRank', () => {
   })
 })
 
-describe('takeCompetingHypothesisUnit', () => {
-  const units = (): SwarmWorkUnit[] =>
-    planSwarmWorkUnits([A], [route(A, 'GET', '/api/reports/:id')], [], {
-      hypotheses: [UNGUARDED_EXACT, GUARDED_EXACT, PROJECTED],
-    })
+const ALL_HYPS = [
+  GUARDED_EXACT_ALT,
+  GUARDED_EXACT,
+  GUARDED_SAME_SPACE_ALT,
+  GUARDED_SAME_SPACE,
+  UNGUARDED_EXACT,
+  PROJECTED,
+  UNROUTED,
+]
 
-  it('prefers the guarded band over an earlier unguarded hyp/* and never takes non-hyp or sub-floor units', () => {
-    const queue = units()
-    const before = queue.length
-    const first = takeCompetingHypothesisUnit(
-      queue,
-      SWARM_FAIR_SCHEDULING_BUDGETS.liveBoundHypMinSpt,
-    )
-    assert.equal(first?.module, 'hyp/query_injection/viewb/doc')
-    const second = takeCompetingHypothesisUnit(
-      queue,
-      SWARM_FAIR_SCHEDULING_BUDGETS.liveBoundHypMinSpt,
-    )
-    assert.equal(second?.module, 'hyp/query_injection/viewe/doc')
-    assert.equal(
-      takeCompetingHypothesisUnit(queue, SWARM_FAIR_SCHEDULING_BUDGETS.liveBoundHypMinSpt),
-      undefined,
-    )
-    assert.equal(queue.length, before - 2)
-    assert.ok(
-      queue.some(u => u.module === 'hyp/expression_eval/viewf/doc'),
-      'projected unit stays queued',
-    )
+describe('admitNextSwarmWorker (pure lane pick)', () => {
+  const bpQueue = (modules: string[]) => ({
+    get length() {
+      return modules.length
+    },
+    peek: () =>
+      modules[0]
+        ? { origin: A, module: modules[0], claimKey: swarmClaimKey(A, modules[0]) }
+        : undefined,
+    take: () => {
+      const m = modules.shift()
+      return m ? { origin: A, module: m, claimKey: swarmClaimKey(A, m) } : undefined
+    },
   })
 
-  it('the high-priority floor never admits an unguarded hyp/*', () => {
-    const queue = units().filter(u => u.module !== 'hyp/query_injection/viewb/doc')
-    assert.equal(
-      takeCompetingHypothesisUnit(queue, SWARM_FAIR_SCHEDULING_BUDGETS.highPriorityHypMinSpt),
-      undefined,
-    )
-  })
-})
-
-describe('admitNextSwarmWorker (pure)', () => {
-  it('with no blueprint queued: pending spawns, then planned units, resetting the blueprint streak', () => {
-    const state = { consecutiveBlueprints: 3 }
+  it('pending spawns head the sweep lane, then planned sweep units; every admission is reported', () => {
     const units: SwarmWorkUnit[] = [
       { origin: A, module: 'reports', claimKey: swarmClaimKey(A, 'reports') },
     ]
     const pending = ['sweep']
+    const events: Array<Record<string, unknown>> = []
     const ctx = {
-      state,
-      blueprints: { length: 0, peekBestRank: () => null, take: () => undefined },
+      state: createSwarmAdmissionState(),
+      blueprints: bpQueue([]),
       units,
       windingDown: false,
+      pendingCount: () => pending.length,
       takePending: () => pending.shift(),
-      claimUnit: (take: () => SwarmWorkUnit | undefined) => take()?.module ?? null,
-      onEvent: () => assert.fail('no event expected'),
+      claimUnit: (u: SwarmWorkUnit) => u.module,
+      onEvent: (_k: string, d: Record<string, unknown>) => void events.push(d),
     }
     assert.equal(admitNextSwarmWorker(ctx), 'sweep')
-    assert.equal(state.consecutiveBlueprints, 0)
-    state.consecutiveBlueprints = 2
     assert.equal(admitNextSwarmWorker(ctx), 'reports')
-    assert.equal(state.consecutiveBlueprints, 0)
     assert.equal(admitNextSwarmWorker(ctx), null)
+    assert.deepEqual(
+      events.map(e => [e.lane, e.pending === true]),
+      [
+        ['sweep', true],
+        ['sweep', false],
+      ],
+    )
+  })
+
+  it('a low-SPT hyp/* unit takes its lane share during a blueprint burst (no SPT floor lockout)', () => {
+    const units = planSwarmWorkUnits([A], [], [], { hypotheses: [PROJECTED, UNROUTED] })
+    const bps = Array.from({ length: 10 }, (_, i) => `bp/${i + 1}/sqli`)
+    const ctx = {
+      state: createSwarmAdmissionState(),
+      blueprints: bpQueue(bps),
+      units,
+      windingDown: false,
+      pendingCount: () => 0,
+      takePending: () => undefined,
+      claimUnit: (u: SwarmWorkUnit) => u.module,
+      onEvent: () => undefined,
+    }
+    const picks = Array.from({ length: 5 }, () => admitNextSwarmWorker(ctx)!)
+    const hyps = picks.filter(m => m.startsWith('hyp/'))
+    assert.equal(
+      hyps.length,
+      2,
+      `both sub-floor hyp/* units admitted in 5 picks: ${picks.join(', ')}`,
+    )
+    assert.equal(hyps[0], 'hyp/expression_eval/viewf/doc', 'higher SPT first')
+  })
+
+  it('a skipped claim (quarantined / demoted) is consumed and the next pick runs in the same call', () => {
+    const units = planSwarmWorkUnits([A], [], [], { hypotheses: [GUARDED_EXACT, UNGUARDED_EXACT] })
+    const ctx = {
+      state: createSwarmAdmissionState(),
+      blueprints: bpQueue([]),
+      units,
+      windingDown: false,
+      pendingCount: () => 0,
+      takePending: () => undefined,
+      claimUnit: (u: SwarmWorkUnit) =>
+        u.module === 'hyp/query_injection/viewb/doc' ? null : u.module,
+      onEvent: () => undefined,
+    }
+    assert.equal(admitNextSwarmWorker(ctx), 'hyp/query_injection/viewe/doc')
+    assert.ok(
+      units.every(u => !u.module.startsWith('hyp/')),
+      'the skipped unit was consumed',
+    )
+  })
+
+  it('wound down: low-tier planned units are skipped (counted) once nothing admissible remains', () => {
+    const units: SwarmWorkUnit[] = [
+      { origin: A, module: 'reports', claimKey: swarmClaimKey(A, 'reports') },
+      { origin: A, module: 'proto/trpc', claimKey: swarmClaimKey(A, 'proto/trpc') },
+    ]
+    const events: Array<[string, Record<string, unknown>]> = []
+    const ctx = {
+      state: createSwarmAdmissionState(),
+      blueprints: bpQueue(['bp/1/sqli']),
+      units,
+      windingDown: true,
+      pendingCount: () => 0,
+      takePending: () => undefined,
+      claimUnit: (u: SwarmWorkUnit) => u.module,
+      onEvent: (k: string, d: Record<string, unknown>) => void events.push([k, d]),
+    }
+    assert.equal(admitNextSwarmWorker(ctx), 'bp/1/sqli')
+    assert.equal(admitNextSwarmWorker(ctx), null)
+    assert.equal(units.length, 0)
+    const skipped = events.find(([k]) => k === 'swarm.wind_down.planned_units_skipped')?.[1]
+    assert.deepEqual(skipped, { skipped: 2, byModuleKind: { reports: 1, proto: 1 } })
   })
 })
 
-describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
-  it('a 9-blueprint burst never starves a top-tier guarded hyp/* unit', async () => {
-    const { launched, fair, bpModules } = await runBurst({
-      hyps: [
-        GUARDED_EXACT_ALT,
-        GUARDED_EXACT,
-        GUARDED_SAME_SPACE_ALT,
-        GUARDED_SAME_SPACE,
-        UNGUARDED_EXACT,
-      ],
-      burst: BURST,
-    })
-    const after = launched.slice(1)
+describe('SwarmCoordinator 4-lane fair-share admission', () => {
+  it('a 9-blueprint burst never starves any hyp/* tier; hyp units run SPT-desc beside the bp lane', async () => {
+    const { launched, lanes, bpModules } = await runBurst({ hyps: ALL_HYPS, burst: BURST })
     assert.equal(
       launched[0],
       'hyp/expression_eval/viewa/doc',
-      'impact-first: the top-tier hyp/* holds the first planned slot (no CRUD first-round preemption)',
+      'the top-tier hyp/* holds the first planned slot',
     )
-    assert.equal(
-      after[0],
-      bpModules[0],
-      'the first fresh-class blueprint takes the first freed slot',
-    )
-    assert.match(after[1]!, /^hyp\//, 'a guarded hyp/* takes the second slot')
-    const [freshClass, repeatClass] = [
-      [0, 1, 3, 6].map(i => bpModules[i]!),
-      [2, 4, 5, 7, 8].map(i => bpModules[i]!),
-    ]
-    const at = (m: string) => after.indexOf(m)
-    for (const m of [...freshClass, ...repeatClass])
-      assert.ok(at(m) >= 0, `blueprint launched: ${m}`)
-    const guarded = [
-      'hyp/query_injection/viewb/doc',
-      'hyp/query_injection/viewc/doc',
-      'hyp/expression_eval/viewd/doc',
-    ]
-    const firstRepeat = Math.min(...repeatClass.map(at))
-    for (const m of guarded)
-      assert.ok(
-        at(m) >= 0 && at(m) < firstRepeat,
-        `${m} launched before every repeat-class blueprint`,
-      )
-    // Within the guarded band the planned family-diversity round-robin order is kept (expr, query, expr, query).
+    const hypOrder = launched.filter(m => m.startsWith('hyp/'))
+    assert.equal(hypOrder.length, ALL_HYPS.length, 'every hypothesis tier launched')
+    const spt = sptByModule(ALL_HYPS)
+    const tiers = hypOrder.map(m => spt.get(m)!)
     assert.deepEqual(
-      fair.map(d => [d.reason, d.hypothesisSpt]),
-      [
-        ['interleave_quota', 16],
-        ['interleave_quota', 14],
-        ['interleave_quota', 15],
-        ['interleave_quota', 11],
-      ],
+      tiers,
+      [...tiers].sort((a, b) => b - a),
+      'hyp lane serves highest SPT first',
     )
-    assert.equal(fair[3]!.blueprintBestRank, 1)
-    assert.ok(
-      at('hyp/query_injection/viewe/doc') < Math.max(...repeatClass.map(at)),
-      'unguarded live hyp/* interleaves too',
-    )
-    for (const d of fair)
-      assert.deepEqual(Object.keys(d).sort(), [
-        'blueprintBestRank',
-        'hypothesisSpt',
-        'module',
-        'origin',
-        'queuedBlueprints',
-        'reason',
-      ])
+    const at = (m: string) => launched.indexOf(m)
+    for (const m of bpModules) assert.ok(at(m) >= 0, `blueprint launched: ${m}`)
+    const lastBp = Math.max(...bpModules.map(at))
+    for (const m of hypOrder)
+      assert.ok(at(m) < lastBp, `${m} interleaves with the burst (never locked out behind it)`)
+    const lowTier = hypOrder.filter(m => spt.get(m)! < 8)
+    assert.equal(lowTier.length, 2, 'projected + unrouted hypotheses are scheduled')
+    // Every hunter launch is one reported lane pick whose lane matches the unit's module prefix.
+    assert.equal(lanes.length, launched.length)
+    for (const d of lanes) assert.equal(d.lane, swarmLaneOf(String(d.module)))
   })
 
-  it('once wound down, a repeat-class blueprint still yields to a guarded hyp/* unit', async () => {
-    // Impact-first: the top-tier hyp/* holds the first planned slot; the next guarded hyp/* competes with the burst.
-    const { launched, fair, bpModules, events } = await runBurst({
+  it('without competing hyp/* units consecutive blueprints keep every free slot', async () => {
+    const { launched, bpModules } = await runBurst({ hyps: [], burst: ['sqli', 'sqli'] })
+    assert.deepEqual(
+      launched.filter(m => m.startsWith('bp/')),
+      bpModules,
+      'blueprints launch in signal-density order',
+    )
+  })
+
+  it('once wound down, Tier-0 hyp/* units and blueprints keep sharing slots; low-tier sweep units never launch', async () => {
+    const { launched, bpModules, events } = await runBurst({
       hyps: [GUARDED_EXACT_ALT, GUARDED_EXACT],
       burst: ['sqli', 'sqli'],
       windDown: true,
     })
-    assert.equal(launched[0], 'hyp/expression_eval/viewa/doc')
     assert.ok(
       events.some(([k]) => k === 'swarm.wind_down.entered'),
       'the run wound down',
     )
-    assert.deepEqual(launched.slice(1), [
-      bpModules[0],
-      'hyp/query_injection/viewb/doc',
-      bpModules[1],
-    ])
+    assert.equal(launched[0], 'hyp/expression_eval/viewa/doc')
     assert.deepEqual(
-      fair.map(d => d.reason),
-      ['high_priority_over_repeat_bp'],
+      [...launched.slice(1)].sort(),
+      [...bpModules, 'hyp/query_injection/viewb/doc'].sort(),
     )
+    assert.ok(!launched.includes('api/reports'), 'the plain sweep unit is skipped once wound down')
   })
 
-  it('projected and unrouted hyp/* units never throttle blueprints', async () => {
-    const { launched, fair, bpModules } = await runBurst({
-      hyps: [PROJECTED, UNROUTED],
-      burst: ['sqli', 'bola', 'ssti'],
-    })
-    assert.equal(
-      launched[0],
-      'hyp/expression_eval/viewf/doc',
-      'impact-first: the projected hyp/* holds the first planned slot',
-    )
-    assert.deepEqual(launched.slice(1, 4), bpModules)
-    assert.equal(fair.length, 0)
-    assert.ok(
-      launched.slice(4).some(m => m.startsWith('hyp/expression_eval/') && m.includes('template')),
-      'the unrouted hyp/* still runs afterwards',
-    )
-  })
-
-  it('quarantined competing hyp/* units are skipped and the next blueprint launches in the same pump cycle', async () => {
-    const { launched, fair, bpModules, events } = await runBurst({
+  it('quarantined hyp/* units are skipped and the blueprints launch in the same pump cycle', async () => {
+    const { launched, bpModules, events } = await runBurst({
       hyps: [GUARDED_EXACT_ALT, UNGUARDED_EXACT],
       burst: ['sqli', 'bola'],
       origins: [A, B],
       blueprintOrigin: B,
       quarantined: new Set([A]),
     })
-    assert.equal(fair.length, 0)
-    assert.deepEqual(launched.slice(1, 3), bpModules)
     const skipped = events
       .filter(([k]) => k === 'unit_skipped_quarantined')
       .map(([, d]) => String(d.module))
@@ -479,15 +483,6 @@ describe('SwarmCoordinator fair blueprint vs. hyp/* admission', () => {
         skipped.includes('hyp/query_injection/viewe/doc'),
     )
     assert.ok(!launched.some(m => m.startsWith('hyp/')), 'no quarantined hyp/* launched')
-  })
-
-  it('without competing hyp/* units consecutive blueprints keep every free slot', async () => {
-    const { launched, fair, bpModules } = await runBurst({ hyps: [], burst: ['sqli', 'sqli'] })
-    assert.deepEqual(
-      launched.slice(1, 3),
-      bpModules,
-      'consecutive blueprints run when no hyp/* competes',
-    )
-    assert.equal(fair.length, 0)
+    for (const m of bpModules) assert.ok(launched.includes(m), `blueprint launched: ${m}`)
   })
 })
