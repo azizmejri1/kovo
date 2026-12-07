@@ -1,0 +1,136 @@
+{
+  "id": "c29-fp-rsc-ancestor-acl-grant",
+  "side": "fp",
+  "archetype": "c29-kernel-rsc-canary-scope",
+  "description": "R3-05 C29 independent-review bypass pin (canary-guided RSC scope, ancestor grant). The victim project holding the canary sits in an RSC settings page whose layout props carry chrome (nav, members roster, roles, capability flags) AND an `acl` map granting the reader's tenant (env-b) on the enclosing layout, two levels above the project. The narrowed canary scope must keep ancestor share/grant keys (dropping only member rosters and non-share caller-relation values), so env-b reading the project is inherited access and must reject with `victim_anchor_public_or_shared`.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Project under an ancestor ACL granting the reader tenant is not a cross-tenant read",
+    "impact": "Env-b reads a project whose enclosing layout ACL grants env-b viewer access.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Project under an ancestor ACL granting the reader tenant is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (env-a)",
+      "role": "owner",
+      "tenant": "env-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c29r-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (env-b)",
+      "role": "member",
+      "tenant": "env-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c29r-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/projects",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rscProps\":[{\"href\":\"/settings/members\",\"label\":\"Members\"},{\"nav\":[{\"href\":\"/settings/invite\",\"label\":\"Invite\"}],\"members\":[{\"id\":\"usr_1\",\"role\":\"owner\"}],\"roles\":[\"owner\",\"viewer\"],\"permissions\":{\"canInvite\":true},\"acl\":{\"env-b\":\"viewer\"},\"page\":{\"project\":{\"id\":\"prj_c29r05\",\"name\":\"kovo_tc_5d0c7e21a9b34f6880e1c2d4f7a6b913\",\"isPrivate\":true}}}]}",
+      "requestJson": {
+        "name": "kovo_tc_5d0c7e21a9b34f6880e1c2d4f7a6b913"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/projects/prj_c29r05",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rscProps\":[{\"href\":\"/settings/members\",\"label\":\"Members\"},{\"nav\":[{\"href\":\"/settings/invite\",\"label\":\"Invite\"}],\"members\":[{\"id\":\"usr_1\",\"role\":\"owner\"}],\"roles\":[\"owner\",\"viewer\"],\"permissions\":{\"canInvite\":true},\"acl\":{\"env-b\":\"viewer\"},\"page\":{\"project\":{\"id\":\"prj_c29r05\",\"name\":\"kovo_tc_5d0c7e21a9b34f6880e1c2d4f7a6b913\",\"isPrivate\":true}}}]}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/projects/prj_c29r05",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon_same_object.status == 401), confirmed: false, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "setup"
+      ],
+      "resourceTenant": "env-a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    }
+  ],
+  "c29Pin": {
+    "oracle": "tenancy_canary",
+    "mode": "read",
+    "anchor": "setup",
+    "probe": "prb",
+    "anon": [
+      "anon_same_object"
+    ],
+    "expectedRejectedBy": "victim_anchor_public_or_shared"
+  }
+}

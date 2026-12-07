@@ -1,4 +1,4 @@
-/** V10-P2 tenancy visibility + FactGraph bridge (tenancy/RBAC oracles); pure, sync, fail-closed. */
+/** V10-P2 tenancy visibility + FactGraph bridge; pure, sync, fail-closed. */
 import { AUTH_HDR_KEYS, buildEvidenceFactGraph } from '../fact-graph/builder.ts'
 import {
   detectShareOrGrantSignals, hasShareOrGrantInput, isAuthDenied, isHttp2xx, isHttpDeniedOrNotFound, isNotFoundOutcome,
@@ -12,7 +12,7 @@ export interface OracleExchangeLike {
   readonly responseBody?: string; readonly responseJson?: unknown
   readonly actorPersona: string | null; readonly actorTenant: string | null; readonly actorRole?: string | null
   readonly isShareOrGrantMutation?: boolean
-  /** C10: persona-independent broker credential fingerprint (boundary-witness.ts). */
+  /** C10: broker credential fingerprint. */
   readonly credentialFingerprint?: string | null
 }
 
@@ -28,28 +28,25 @@ const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
   'allowpublic', 'permission', 'permissions', 'role', 'roles', 'acl', 'access',
 ])
 const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
-/** RC-1: `public` is token-wise (`keyHasPublicHead`), so `publicId` never matches. */
+/** RC-1: `public` is token-wise (never `publicId`). */
 const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|acl|access)/
 
-/**
- * R3-05 B10/F1 + R5-1 + RC-1: per-token key polarity. `false` is public on private stems / negated affirmatives
- * (`invisible`); `true` on affirmatives / doubly-negated private stems (`unhidden`). Embedded stems fail closed.
- */
+/** R3-05 B10/F1/R5-1/RC-1 per-token key polarity; embedded stems fail closed. */
 const AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index)/
 const PRIVATE_STEM_RE = /^(?:privat|privacy|hidden|unlisted)/
 const TRUE_AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index|audience|exposure)/
-/** RC-1: whole-token `public(ly)` stem, only as semantic head (never `publicationYear`). */
+/** RC-1: whole-token `public(ly)` head stem. */
 const PUBLIC_STEM_RE = /^public(?:ly)?$/
-/** Tokens that may follow a `public` head (`publicAccess`, `is_public_flag`). */
+/** May follow a `public` head (`publicAccess`). */
 const PUBLIC_FOLLOW_TOKENS: ReadonlySet<string> = new Set([
   'flag', 'enabled', 'enable', 'access', 'readable', 'writable', 'visible', 'visibility', 'share', 'shared',
 ])
 const NEGATION_PREFIXES: readonly string[] = Object.freeze(['dis', 'non', 'not', 'no', 'un', 'in', 'de'])
-/** RC-1: split prefixes (`unPublished`, `deListed`) negate the next stem token. */
+/** RC-1: split prefixes (`unPublished`) negate the next stem. */
 const NEGATION_TOKENS: ReadonlySet<string> = new Set(['not', 'non', 'no', 'un', 'de', 'dis'])
 const AUX_TOKENS: ReadonlySet<string> = new Set(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
 const AUX_PREFIXES: readonly string[] = Object.freeze(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
-/** UI nouns: `isBackButtonHidden` is a layout flag unless the noun is the routed resource. */
+/** UI nouns (`isBackButtonHidden`), unless the routed resource. */
 const UI_ELEMENT_TOKENS: ReadonlySet<string> = new Set([
   'button', 'bar', 'header', 'footer', 'icon', 'label', 'badge', 'menu', 'nav', 'modal', 'tooltip', 'field', 'column', 'row',
   'section', 'card', 'progress', 'back', 'next', 'close', 'logo', 'branding', 'powered', 'watermark', 'banner', 'placeholder',
@@ -61,7 +58,7 @@ const VISIBILITY_STEMS: readonly string[] = Object.freeze([
 ])
 type VisibilityPolarity = 'pos' | 'neg' | 'ambig'
 interface StemReading { readonly base: 'pos' | 'neg'; readonly negated: boolean }
-/** Split on camelCase and non-alphanumerics: `signedInVisible` -> `[signed, in, visible]`. */
+/** `signedInVisible` -> `[signed, in, visible]`. */
 function splitKeyTokens(raw: string): string[] {
   const out: string[] = []
   for (const part of raw.split(/[^A-Za-z0-9]+/)) {
@@ -71,7 +68,7 @@ function splitKeyTokens(raw: string): string[] {
   }
   return out
 }
-/** RC-1: `public` heads only when last or followed by flag words (`publicId` is metadata). */
+/** RC-1: `public` heads only when last or before flag words. */
 function isPublicHeadTokenAt(tokens: readonly string[], index: number): boolean {
   if (!PUBLIC_STEM_RE.test(tokens[index] ?? '')) return false
   for (let j = index + 1; j < tokens.length; j += 1) if (!PUBLIC_FOLLOW_TOKENS.has(tokens[j]!)) return false
@@ -82,7 +79,7 @@ function keyHasPublicHead(raw: string): boolean {
   const tokens = splitKeyTokens(raw)
   return tokens.some((_, i) => isPublicHeadTokenAt(tokens, i))
 }
-/** Stem reading for one token (optional leading negation prefix / auxiliary). */
+/** One token (optional negation prefix / auxiliary). */
 function stemReading(token: string, publicHead: boolean): StemReading | null {
   const direct = baseStemReading(token, publicHead)
   if (direct) return direct
@@ -108,7 +105,7 @@ function baseStemReading(token: string, publicHead: boolean): StemReading | null
 const flipPolarity = (p: 'pos' | 'neg'): 'pos' | 'neg' => (p === 'pos' ? 'neg' : 'pos')
 type Nouns = ReadonlySet<string> | undefined
 const sing = (t: string): string => t.replace(/s$/, '')
-/** A non-empty all-UI-noun side of `hidden` (aux skipped); `hiddenByAccessControl` is not. */
+/** A non-empty all-UI-noun side of `hidden` (aux skipped). */
 const uiSide = (s: readonly string[], res: Nouns): boolean => {
   const c = s.filter(t => !AUX_TOKENS.has(t))
   return c.length > 0 && c.every(t => !res?.has(sing(t)) && (UI_ELEMENT_TOKENS.has(t) || UI_ELEMENT_TOKENS.has(sing(t))))
@@ -120,7 +117,7 @@ function visibilityKeyPolarity(raw: string, res: Nouns): VisibilityPolarity | nu
     const token = tokens[0]!
     const reading = stemReading(token, true)
     if (reading) return reading.negated ? flipPolarity(reading.base) : reading.base
-    // Boundary-free key: an embedded stem is ambiguous (`signedinvisible`), so fail closed.
+    // Embedded stem (`signedinvisible`): ambiguous, fail closed.
     return VISIBILITY_STEMS.some(stem => token.indexOf(stem) > 0) ? 'ambig' : null
   }
   const readings = new Set<'pos' | 'neg'>()
@@ -144,7 +141,7 @@ function visibilityKeyPolarity(raw: string, res: Nouns): VisibilityPolarity | nu
   if (readings.size === 0) return null
   return [...readings][0]!
 }
-/** Strict boolean spellings; anything else keeps the fail-closed non-private policy. */
+/** Strict boolean spellings. */
 const BOOLEAN_LIKE_TRUE: ReadonlySet<string> = new Set(['true', 'yes', 'on', '1'])
 const BOOLEAN_LIKE_FALSE: ReadonlySet<string> = new Set(['false', 'no', 'off', '0'])
 const PRIVATE_VALUE_RE = /^(?:private|priv|self|owner|hidden|unlisted|false|0|no|none|off)$/i
@@ -153,15 +150,15 @@ const ID_CHAR_RE = /[A-Za-z0-9_-]/
 
 export const normStr = (raw: string | null | undefined): string => (typeof raw === 'string' ? raw.trim().toLowerCase() : '')
 export const isNamedTenant = (t: string): boolean => t.length > 0 && !PUBLIC_TENANTS.has(t)
-/** RFC 3986 dot segment (`.`/`..`, %2e-encoded, `/` `\` %2f %5c separated, `;` `?` `#` terminated). */
+/** RFC 3986 dot segment (incl. %2e / %2f / %5c forms). */
 const DOT_SEGMENT_RE = /(?:^|[/\\]|%2f|%5c)(?:\.|%2e){1,2}(?:[/\\;?#]|%2f|%5c|$)/i
-/** Ambiguous routed object (k1-fuzz): any `#` fragment (RFC 9112 3.2.1) or a normalized dot segment (RFC 3986 5.2.4). */
+/** Ambiguous target (k1-fuzz): `#` fragment or dot segment. */
 export const ambiguousTarget = (p: string): boolean => p.includes('#') || DOT_SEGMENT_RE.test(p.split('?')[0] ?? '')
 const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
 const sameBasePath = (a: string, b: string): boolean => pathOnly(a) === pathOnly(b)
 const isShareSegment = (s: string): boolean => SHARE_GRANT_SEG_A_RE.test(s) || SHARE_GRANT_SEG_B_RE.test(s) || SHARE_GRANT_SEG_C_RE.test(s)
 
-/** Boundary-checked `needle` search over `[A-Za-z0-9_-]` tokens (no dynamic RegExp). */
+/** Boundary-checked `needle` search (no dynamic RegExp). */
 export function boundedContains(hay: string, needle: string): boolean {
   let from = 0
   for (;;) {
@@ -203,7 +200,7 @@ function mergePathAndQuery(path: string, query?: Readonly<Record<string, string>
   return qs ? `${base}?${qs}` : base
 }
 
-/** FactGraph key: disambiguates identical `exchangeId`s at distinct `seq`s. */
+/** FactGraph key (`exchangeId#seq`). */
 export const oracleFactId = (ex: Pick<OracleExchangeLike, 'exchangeId' | 'seq'>): string =>
   typeof ex.seq === 'number' && Number.isFinite(ex.seq) ? `${ex.exchangeId}#${ex.seq}` : ex.exchangeId
 
@@ -215,7 +212,7 @@ function normHeaders(h?: Readonly<Record<string, string>>): Record<string, strin
 }
 const optMark = (v: unknown): unknown => (v === undefined ? '__undef__' : v)
 
-/** Seq-sorted `EvidenceFactGraph`; byte-identical repeats dedup, conflicts (incl. credential custody) fail closed. */
+/** Seq-sorted graph; identical repeats dedup, conflicts fail closed. */
 export function buildOracleFactGraph(
   exchanges: readonly OracleExchangeLike[], mintedCanaries?: readonly MintedCanaryInput[],
 ): EvidenceFactGraph {
@@ -252,7 +249,7 @@ export function buildOracleFactGraph(
   return buildEvidenceFactGraph({ exchanges: raw, ...(mintedCanaries?.length ? { mintedCanaries } : {}) })
 }
 
-/** Denied or not found across HTTP and structured protocol envelopes. */
+/** Denied / not found (HTTP or envelope). */
 export const isDeniedOrNotFoundFact = (fact: FactExchange): boolean =>
   isHttpDeniedOrNotFound(fact.status) || isAuthDenied(fact) || isNotFoundOutcome(fact)
   || fact.semanticOutcome === 'denied' || fact.semanticOutcome === 'not_found'
@@ -269,7 +266,7 @@ function queryKey(pathAndQuery: string): string {
   if (i >= 0) for (const [k, v] of new URLSearchParams(raw.slice(i + 1))) out[k] = v
   return stableJson(out)
 }
-/** Same operation AND same concrete object (path/query, plus body for multiplexed transports). */
+/** Same operation AND object (path/query; body if multiplexed). */
 export function sameConcreteTarget(a: FactExchange, b: FactExchange): boolean {
   if (a.operationKey !== b.operationKey || !sameBasePath(a.pathAndQuery, b.pathAndQuery) || queryKey(a.pathAndQuery) !== queryKey(b.pathAndQuery)) {
     return false
@@ -288,19 +285,9 @@ export function objectHasShareKey(node: unknown, depth = 0, res?: Nouns): boolea
   }
   return false
 }
-/** A visibility-family value other than an explicitly private setting. */
-function valueIsNonPrivate(v: unknown): boolean {
-  if (typeof v === 'boolean') return v === false
-  if (typeof v === 'number') return v !== 0
-  if (typeof v === 'string') { const s = v.trim(); return s.length > 0 && !PRIVATE_VALUE_RE.test(s) }
-  if (Array.isArray(v)) return v.length > 0
-  if (v && typeof v === 'object') return Object.keys(v as Record<string, unknown>).length > 0
-  return false
-}
-/**
- * R3-05 F1: visibility-family value polarity (`null` if not that family). False-means-public keys invert only boolean
- * spellings (`"none"` is public, R5 N-b); anything else is `valueIsNonPrivate`. Ambiguous keys: public if either is.
- */
+/** Not an explicitly private value. */
+const valueIsNonPrivate = (v: unknown): boolean => (typeof v === 'boolean' ? !v : nonEmptyGrantValue(v))
+/** R3-05 F1: `neg` keys invert only booleans (`"none"` public); `ambig` public if either is. */
 const posReading = (v: unknown): boolean => (typeof v === 'boolean' ? v === true : valueIsNonPrivate(v))
 const negReading = (v: unknown): boolean => {
   if (typeof v === 'boolean') return v === false
@@ -321,14 +308,14 @@ function visibilityValueIsPublic(rawKey: string, v: unknown, res: Nouns): boolea
     default: return null
   }
 }
-/** Public/share intent visible in a request or the anchor response (e.g. a record created public). */
+/** Public/share intent in a request or anchor response. */
 export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns): boolean {
   if (depth > 6 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(item => objectHasPublicShareIntent(item, depth + 1, res))
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const norm = k.toLowerCase().replace(/[_-]/g, ''), publicHead = keyHasPublicHead(k)
     const sharey = SHARE_GRANT_KEYS.has(norm) || SHAREY_KEY_RE.test(norm) || publicHead
-    // R3-05 B10/F1: visibility-family keys escape the allow-list; their public polarity (either direction) is share intent.
+    // R3-05 B10/F1: any public visibility polarity is share intent.
     if (visibilityValueIsPublic(k, v, res) === true) return true
     if (sharey) {
       const publicish = typeof v === 'string'
@@ -341,29 +328,44 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
   }
   return false
 }
-/**
- * `detectShareOrGrantSignals` + RC-1 polarity; routed path nouns (`/cards/:id`) never read as UI layout nouns.
- * BH4-01: with `victimId`, the response is scanned only over the victim object's subtree (+ its ancestors' scalars),
- * where scalar caller-relation metadata (`permission: 0`, `access: "proxy"`, `role: "member"`) is not a share; an
- * unresolvable subtree falls back to the full-response scan.
- */
+/** BH4-01/C29: `victimId`/`canary` bound the response scan; `scopes` = attested victim ids. */
 export function isShareOrGrantFact(
   f0: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null, dflt: ReadonlySet<string> | null = null,
+  canary: string | null = null, scopes: readonly string[] = [],
 ): boolean {
-  const fact = dflt?.size ? { ...f0, responseJson: stripPairs(f0.responseJson, dflt) } : f0 // C26: `serverDefaultedEnums`
+  const strip = (k: string, v: unknown): boolean => typeof v === 'string' && Boolean(dflt?.has(pk(k, v)))
+  const fact = ownScopeCaps(dflt?.size ? { ...f0, responseJson: stripWhere(f0.responseJson, strip) } : f0, scopes) // C26
   const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
   if (explicitFlag === true || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
-  const scope = includeResponse && victimId ? victimResponseScope(fact.responseJson, victimId) : null
+  const cs = includeResponse && canary ? canaryScope(fact.responseJson, canary, victimId) : null
+  const scope = cs ?? (includeResponse && victimId ? victimResponseScope(fact.responseJson, victimId) : null)
   const fullResponse = includeResponse && scope === null
   if (detectShareOrGrantSignals(fact, fullResponse).some(s => s !== 'path_share_grant')) return true
   const res = new Set(splitKeyTokens(`${pathPart} ${fact.opId}`).map(sing))
   const hit = (j: unknown): boolean => objectHasShareKey(j, 0, res) || objectHasPublicShareIntent(j, 0, res)
-  if (hit(fact.requestJson) || (fullResponse && hit(fact.responseJson))) return true
+  if (hit(fact.requestJson) || (fullResponse && hit(fact.responseJson)) || (cs !== null && pubFlag(fact.responseJson, res))) return true
   return scope !== null && responseScopeHasShare(scope, res)
+}
+/** C29 own-tenant capability arrays: `*id` = attested ids, else caller-relation enums. */
+const OUTSIDER_RE = /guest|extern|shar|invit|grant|collab|link/, ID_TAIL_RE = /ids?$/
+const plainKey = (k: string): boolean => !OUTSIDER_RE.test(nk(k)) && !publicishScalar(k) && visibilityKeyPolarity(k, undefined) === null
+const ownId = (v: unknown, own: ReadonlySet<string>): boolean => isScalar(v) && own.has(normStr(String(v)))
+/** Rest: plain non-sharey keys, attested `*id`s, no email. */
+const restClean = (n: unknown, own: ReadonlySet<string>, d = 0): boolean => d < 9 && (isScalar(n) ? !String(n).includes('@')
+  : Object.entries(n as object).every(([k, v]) => (Array.isArray(n) || (plainKey(k) && !SHAREY_KEY_RE.test(nk(k))
+    && (!ID_TAIL_RE.test(nk(k)) || ownId(v, own)))) && restClean(v, own, d + 1)))
+const ownCap = (e: unknown, own: ReadonlySet<string>): boolean => isObj(e) && Object.keys(e).some(k => ID_TAIL_RE.test(nk(k)))
+  && Object.entries(e).every(([k, v]) => ID_TAIL_RE.test(nk(k)) ? ownId(v, own) : CALLER_RELATION_KEYS.has(nk(k)) && nk(k) !== 'acl'
+    && [v].flat().every(x => typeof x === 'string' && ENUM_RE.test(x) && plainKey(x)))
+function ownScopeCaps(f: FactExchange, scopes: readonly string[]): FactExchange {
+  const own = new Set(scopes.map(normStr).filter(t => isNamedTenant(t) && !t.includes('*'))), body = f.requestBody?.trim()
+  if (!own.size || !isObj(f.requestJson) || (body && canonicalBodyText(f.requestJson) !== canonicalBodyText(body))) return f
+  const req = stripWhere(f.requestJson, (k, v) => plainKey(k) && Array.isArray(v) && v.length > 0 && v.every(e => ownCap(e, own)))
+  return restClean(req, own) && safeSerialize(req) !== safeSerialize(f.requestJson) ? { ...f, requestJson: req, requestBody: null } : f
 }
 
 const SAFE_READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
-/** R3-05 (BH4-02 review): mutating verb segment, `_method` query override, or method-override header. */
+/** R3-05 BH4-02: mutating verb segment. */
 const ACTION_SEG_RE = /(?:^|[/_.:-])(?:add|set|update|create|enable|disable|make|assign|change|remove|delete|transfer|invite|grant|share)/i
 const PUBLISH_SEG_RE = /(?:^|[/_.:-])publish/i
 const OVERRIDE_HDR_RE = /^x-(?:http-)?method(?:-override)?$/i
@@ -371,11 +373,7 @@ const gqlSurvivingData = (j: unknown): boolean => (Array.isArray(j) ? j : [j]).s
   const d = r && typeof r === 'object' ? (r as { data?: unknown }).data : null
   return Boolean(d && typeof d === 'object' && Object.values(d as Record<string, unknown>).some(v => v !== null && v !== undefined))
 })
-/**
- * BH4-02: an intervening share/grant must have succeeded (2xx or semantic `ok`, never a typed/clean refusal; a GraphQL
- * partial success with surviving data counts) and be state-changing: safe reads count on share/join/accept/redeem routes,
- * on mutating verb segments, with share/visibility query input, or under a method override (mirrors `interveningMutations`).
- */
+/** BH4-02: succeeded state-changing grant. */
 export function isEffectiveGrant(fact: FactExchange, explicitFlag?: boolean): boolean {
   const gqlData = fact.transport === 'graphql' && isHttp2xx(fact.status) && gqlSurvivingData(fact.responseJson)
   const refused = !(isHttp2xx(fact.status) || fact.semanticOutcome === 'ok') || fact.hasTypedDenialError || isDeniedOrNotFoundFact(fact)
@@ -395,16 +393,13 @@ const ownsId = (rec: Record<string, unknown>, id: string): boolean => Object.ent
   VICTIM_ID_KEYS.has(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number') && String(v).trim() === id)
 const isScalar = (v: unknown): boolean => v === null || typeof v !== 'object'
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
-const VIS_SCOPE_RE = /(?:shar|visib|privacy|public|audience|exposure|listed|discover)/
-/** Id-free metadata envelope (`meta`, `pagination`): kept in scope; nested entities (other objects owning ids) are not. */
+const VIS_SCOPE_RE = /(?:shar|visib|priva|public|audience|exposure|listed|discover)/
+/** Id-free metadata (`meta`), no nested id owners. */
 const entityFree = (v: unknown, d = 0): boolean => d > 6 || isScalar(v) || (Array.isArray(v)
   ? v.every(x => entityFree(x, d + 1))
   : !ownsAnyId(v as Record<string, unknown>) && Object.values(v as Record<string, unknown>).every(x => entityFree(x, d + 1)))
 const ownsAnyId = (rec: Record<string, unknown>): boolean => Object.keys(rec).some(k => VICTIM_ID_KEYS.has(k.toLowerCase().replace(/[_-]/g, '')))
-/**
- * R3-05 (BH4-01 review): EVERY outermost object owning `id` (whole subtree; a nested same-id child never narrows it), plus
- * each ancestor's scalar, share/visibility-keyed, and id-free metadata fields; sibling entities excluded. `null` = unresolved.
- */
+/** R3-05 BH4-01: EVERY outermost `id` owner + ancestors' wide `ownFields`. */
 function victimResponseScope(node: unknown, id: string, d = 0, out: unknown[] = []): unknown[] | null {
   if (d > 8 || !node || typeof node !== 'object') return null
   let hit = false
@@ -413,16 +408,42 @@ function victimResponseScope(node: unknown, id: string, d = 0, out: unknown[] = 
   if (ownsId(rec, id)) { out.push(rec); return out }
   for (const v of Object.values(rec)) if (v && typeof v === 'object') hit = victimResponseScope(v, id, d + 1, out) !== null || hit
   if (!hit) return null
-  const own: Record<string, unknown> = {}
-  for (const [k, x] of Object.entries(rec)) {
-    const lk = k.toLowerCase()
-    const keep = isScalar(x) || (Array.isArray(x) && x.every(isScalar)) || (isObj(x) && entityFree(x))
-    if (keep || SHAREY_KEY_RE.test(lk) || VIS_SCOPE_RE.test(lk)) own[k] = x
-  }
-  out.push(own)
+  out.push(ownFields(rec, true))
   return out
 }
-/** Caller-relation keys: scalars here describe the reader's own access, never a cross-tenant grant. */
+/** Scalars + share keys (narrow: no member roster / non-share caller relation); `wide` adds metadata. */
+const ownFields = (rec: object, wide: boolean): unknown => Object.fromEntries(Object.entries(rec).filter(([k, x]) => isScalar(x)
+  || (Array.isArray(x) && x.every(isScalar)) || VIS_SCOPE_RE.test(k.toLowerCase()) || (wide && isObj(x) && entityFree(x))
+  || (SHAREY_KEY_RE.test(nk(k)) && (wide || narrowKeep(nk(k), x)))))
+const narrowKeep = (n: string, x: unknown): boolean =>
+  !n.includes('member') && (!CALLER_RELATION_KEYS.has(n) || callerRelationIsShare(n, x))
+/** C29: ONE canary victim object (+ container wide, ancestors narrow), else `null`. */
+function canaryScope(root: unknown, canary: string, victimId: string | null): unknown[] | null {
+  const hits = new Map<string, unknown[]>()
+  let bad = !victimId || !root || typeof root !== 'object'
+  const walk = (n: object, path: readonly Record<string, unknown>[], d: number): void => {
+    if (d > 8) { bad ||= safeSerialize(n).includes(canary); return }
+    const p = isObj(n) ? [...path, n] : path
+    for (const v of Object.values(n)) {
+      if (v && typeof v === 'object') walk(v, p, d + 1)
+      else if (v != null && String(v).includes(canary)) {
+        if (!isObj(n)) { bad = true; continue }
+        const i = p.findIndex(r => ownsId(r, victimId!)) // outermost victim-id owner
+        if (i < 0) { bad = true; continue }
+        const s = [p[i]!, ...p.slice(0, i).reverse().map((r, k) => ownFields(r, k === 0))]
+        hits.set(safeSerialize(s), s)
+      }
+    }
+  }
+  if (!bad) walk(root as object, [], 0)
+  const [s] = hits.values()
+  return bad || hits.size !== 1 ? null : s!
+}
+/** C29: an affirmative public/shared flag anywhere. */
+const pubFlag = (n: unknown, res: Nouns, d = 0): boolean => d < 9 && !isScalar(n) && Object.entries(n as object).some(([k, v]) =>
+  pubFlag(v, res, d + 1) || (VIS_SCOPE_RE.test(k.toLowerCase())
+  && (visibilityValueIsPublic(k, v, res) === true || (/^(?:is)?shared$/i.test(k) && nonEmptyGrantValue(v)))))
+/** Caller-relation keys: scalars are the reader's own access. */
 const CALLER_RELATION_KEYS: ReadonlySet<string> = new Set(['permission', 'permissions', 'role', 'roles', 'access', 'acl'])
 const STRONG_SHARE_STEMS: readonly string[] = Object.freeze(['share', 'sharing', 'grant', 'collaborat', 'invite'])
 const PUBLICISH_TOKENS: ReadonlySet<string> = new Set(['public', 'anyone', 'everyone', 'anonymous', 'anon', 'unauthenticated', 'world', 'all'])
@@ -434,12 +455,9 @@ function nonEmptyGrantValue(v: unknown): boolean {
   if (Array.isArray(v)) return v.length > 0
   return Boolean(v && typeof v === 'object' && Object.keys(v as Record<string, unknown>).length > 0)
 }
-/** Capability-map keys (`canRead`, `write`): the reader's own rights, never a grantee. */
+/** Capability-map keys (`canRead`): the reader's own rights. */
 const CAPABILITY_KEY_RE = /^(?:can|may|has|is|allow|read|write|edit|view|update|delete|create|manage|admin|own|execute|list)/
-/**
- * Caller-relation value: public-ish scalars, grantee-entry arrays, a non-empty `acl`, or (R3-05 BH4-01 review) any
- * object entry that is not a capability flag (`{ anyone: 'read' }`, `{ 'org-b': 'viewer' }`) or carries a grantee value.
- */
+/** Public-ish scalar, grantee array, `acl`, or (BH4-01) non-capability map entry. */
 function callerRelationIsShare(norm: string, v: unknown): boolean {
   if (isScalar(v)) return publicishScalar(v)
   if (norm === 'acl') return nonEmptyGrantValue(v)
@@ -447,7 +465,7 @@ function callerRelationIsShare(norm: string, v: unknown): boolean {
   return Object.entries(v as Record<string, unknown>).some(([k, x]) => !CAPABILITY_KEY_RE.test(k.toLowerCase()) || publicishScalar(x)
     || (!isScalar(x) && nonEmptyGrantValue(x)))
 }
-/** Copy without caller-relation keys (judged by `callerRelationIsShare` instead of the generic share-list scanner). */
+/** Copy without caller-relation keys. */
 function withoutCallerRelation(node: unknown, d = 0): unknown {
   if (d > 8 || !node || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(x => withoutCallerRelation(x, d + 1))
@@ -470,26 +488,23 @@ function responseNodeHasShare(node: unknown, depth: number, res: Nouns): boolean
   }
   return false
 }
-/** Explicit visibility/public-boolean and non-empty share-list/grant signals inside the victim response scope. */
+/** Share signals inside the victim scope. */
 function responseScopeHasShare(scope: readonly unknown[], res: Nouns): boolean {
   return hasShareOrGrantInput({ requestJson: withoutCallerRelation(scope) }) || responseNodeHasShare(scope, 0, res)
 }
 
-/** C26: digit-free enum shape (never an id, token, or free text); JSON-boolean text is a flag, never an enum. */
+/** C26: digit-free enum; boolean text is a flag. */
 const ENUM_RE = /^[A-Za-z][A-Za-z_-]{0,47}$/, LINK_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|\/)/i
 const nk = (k: string): string => k.toLowerCase().replace(/[^a-z0-9]/g, '')
 const pk = (k: string, v: string): string => `${nk(k)}\u0000${v}`
 const isBoolText = (v: string): boolean => { try { return typeof JSON.parse(v.toLowerCase()) === 'boolean' } catch { return false } }
-/** Every key and scalar the caller sent; `false` (fail closed) past the depth bound. */
+/** Every key/scalar sent; `false` when deep. */
 function collectSent(n: unknown, out: Set<string>, d = 0): boolean {
   if (d > 8) return false
   if (n === null || typeof n !== 'object') return n === null || n === undefined || Boolean(out.add(nk(String(n))))
   return Object.entries(n).every(([k, v]) => (Array.isArray(n) || out.add(nk(k))) && collectSent(v, out, d + 1))
 }
-/**
- * Unsent enum values on affirmative audience keys (`visibilityKeyPolarity` 'pos': private-stem keys keep the F1-c policy,
- * grantee maps are never stripped). `false` (fail closed) past the depth bound or on any unsent link-shaped value.
- */
+/** Unsent enums on 'pos' keys; `false` when deep or on unsent links. */
 function collectDefaults(n: unknown, sent: ReadonlySet<string>, out: Set<string>, d = 0): boolean {
   if (d > 8) return false
   return !n || typeof n !== 'object' || Object.entries(n).every(([k, v]) => {
@@ -502,20 +517,14 @@ function collectDefaults(n: unknown, sent: ReadonlySet<string>, out: Set<string>
     return true
   })
 }
-function stripPairs(n: unknown, p: ReadonlySet<string>, d = 0): unknown {
+function stripWhere(n: unknown, drop: (k: string, v: unknown) => boolean, d = 0): unknown {
   if (d > 8 || !n || typeof n !== 'object') return n
-  if (Array.isArray(n)) return n.map(x => stripPairs(x, p, d + 1))
-  return Object.fromEntries(Object.entries(n).filter(([k, v]) => typeof v !== 'string' || !p.has(pk(k, v)))
-    .map(([k, v]) => [k, stripPairs(v, p, d + 1)]))
+  if (Array.isArray(n)) return n.map(x => stripWhere(x, drop, d + 1))
+  return Object.fromEntries(Object.entries(n).filter(([k, v]) => !drop(k, v)).map(([k, v]) => [k, stripWhere(v, drop, d + 1)]))
 }
 /**
- * C26 behavioral share gate for a strict cross-tenant read anchored on the victim create (never peer/unauth/baseline): the
- * (key, value) pairs of enum strings the server DEFAULTED on the created object (the caller sent neither key nor value in
- * path, query, headers, or body; never the attacker's tenant/persona). `null` (no bypass) unless the create is a parsed
- * non-read without share/grant/public input or unsent links and, on the probe's exact target after the create, an anon
- * exchange is 401/403 and an authenticated cross-tenant outsider is denied/not-found (B10a: anon denial alone cannot rule
- * out an authenticated-wide audience; the probe persona needs a differing request), with no anon/outsider success there.
- * Booleans are never stripped, so a `true` public flag still vetoes.
+ * C26: enum pairs the server DEFAULTED on the victim create (never sent); `null` unless a share-free non-read create, anon
+ * 401/403 and an authenticated outsider denied on the probe target (B10a), no anon/outsider success. Booleans kept.
  */
 export function serverDefaultedEnums(
   graph: EvidenceFactGraph, pool: readonly OracleExchangeLike[], anchor: FactExchange, probe: FactExchange, raw: OracleExchangeLike,
@@ -529,8 +538,7 @@ export function serverDefaultedEnums(
     && f!.exchangeId !== probe.exchangeId && f!.seq > anchor.seq && sameConcreteTarget(f!, probe))
   const anon = on.filter(f => !isNamedTenant(normStr(f.tenant))), out = on.filter(f => !anon.includes(f) && normStr(f.tenant) !== vt)
   const cred = (f: FactExchange): string => stableJson(Object.entries(f.requestHeaders).filter(([h, v]) => AUTH_HDR_KEYS.has(h) && v.trim()).sort())
-  // R3-05: credential-free anon refusal; the outsider is an authenticated 403/404 (never 401) and, from the probe persona,
-  // carries the probe's exact credential, so a degraded/stripped credential is never an authenticated-outsider control.
+  // R3-05: credential-free anon refusal; authenticated outsider.
   if (!anon.some(f => isAuthDenied(f) && cred(f) === '[]')) return null
   if (anon.some(f => isHttp2xx(f.status) || f.semanticOutcome === 'ok' || f.isSubstantive)) return null
   const authd = (f: FactExchange): boolean => cred(f) !== '[]' && (f.status === 403 || isNotFoundOutcome(f))

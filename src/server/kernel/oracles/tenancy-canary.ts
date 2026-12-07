@@ -104,7 +104,7 @@ function stripVoidArgs(args: Readonly<Record<string, unknown>>): Record<string, 
   }
   return out
 }
-/** Canonical arg leaves (`walkJsonLeaves`, fail-closed past depth 6 / 256 leaves / 64-item arrays; env keys skipped). */
+/** Canonical arg leaves (`walkJsonLeaves`, fail-closed past its bounds; env keys skipped). */
 function collectArgLeaves(node: unknown, out: Map<string, { k: string; v: string }>): boolean {
   const walk = walkJsonLeaves(node, { maxDepth: 6, maxLeaves: 256, maxArrayItems: 64, onOverflow: 'fail', sortKeys: true, skipKey: isEnvKey })
   if (!walk.ok) return false
@@ -355,11 +355,11 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor unverified', ev)
   const uc = unauth && assessUnauthClaim(anchor, anchorFact, probe, probeFact, input)
   if (uc) return fail(uc, 'unauth', ev)
-  // R3-05 W10: non-echoing cross-tenant read setup creates bind their created id structurally (tenancy-created-id.ts).
+  // R3-05 W10: non-echoing creates bind their created id (tenancy-created-id.ts).
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
     ?? (mode === 'read' && !peer && !unauth ? createdObjectIdForProbe(anchorFact, probe, probeFact, input.victimCanary) : null)
   const team = (mode === 'read' && !isBaseline && !peer && !unauth && serverDefaultedEnums(graph, pending, anchorFact, probeFact, anchor)) || null
-  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId, team)) {
+  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId, team, input.victimCanary, peer ? [] : [victimTenant])) {
     return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
   }
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes victim anchor', ev)
