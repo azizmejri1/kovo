@@ -224,6 +224,13 @@ const INLINE_POLICY = (flags: string) => `{
       /* governance */ requiredPermissionFlags: [${flags}],
     }`
 const UPDATE_KEY = 'POST /graphql#gql:mutation:updateWorkspace'
+/** Repo role preset granting the AI capability to the member role: the structural evidence (flag names never decide). */
+const MEMBER_PRESET = {
+  'packages/server/src/engine/roles/standard-roles.ts': `export const STANDARD_ROLES = [
+  { label: 'Member', permissionFlags: [PermissionFlagType.AI] },
+  { label: 'Admin', permissionFlags: [PermissionFlagType.AI, PermissionFlagType.WORKSPACE] },
+]`,
+}
 
 test('multi-line @UseGuards(AccessPolicyGuard({ .. })) keeps its @Mutation route, binds admin, and leaves the lead list', () => {
   const m = modelOf({
@@ -237,6 +244,7 @@ test('multi-line @UseGuards(AccessPolicyGuard({ .. })) keeps its @Mutation route
   // and nested policy properties are never mistaken for handlers.
   const cap = modelOf({
     ...PROVEN_GUARD,
+    ...MEMBER_PRESET,
     [RESOLVER_FILE]: multiLineResolver(INLINE_POLICY('PermissionFlagType.AI')),
   })
   assert.deepEqual(adminHints(cap), [])
@@ -317,7 +325,10 @@ test('0 FP: empty / capability flags, key- and constant-name shapes, opt-out, un
   assert.deepEqual(shapeHints('ADMIN_PANEL_ACCESS_POLICY', empty, PROVEN_GUARD), [])
   const capability =
     'export const ADMIN_AI_POLICY = { requiredPermissionFlags: [PermissionFlagType.AI] }'
-  assert.deepEqual(shapeHints('ADMIN_AI_POLICY', capability, PROVEN_GUARD), [])
+  assert.deepEqual(
+    shapeHints('ADMIN_AI_POLICY', capability, { ...PROVEN_GUARD, ...MEMBER_PRESET }),
+    [],
+  )
   const standard = 'export const STANDARD_ACCESS_POLICY = { authPrincipals: { userSession: true } }'
   assert.deepEqual(shapeHints('STANDARD_ACCESS_POLICY', standard, PROVEN_GUARD), [])
   const off =
@@ -512,6 +523,7 @@ test('attestSiblingRolePremise: qualified refs, #gql: refs, exact multi-word res
   const capOnly = extractPolicyModel({
     index: indexOf({
       ...sibFiles,
+      ...MEMBER_PRESET,
       [RESOLVER_FILE]: resolverClass('WorkspaceResolver', [
         mutation('updateWorkspace'),
         mutation(

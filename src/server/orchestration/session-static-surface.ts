@@ -50,9 +50,7 @@ import {
 import { buildMountPrefixResolver } from '../discovery/audit/policy-framework-prefixes.ts'
 import {
   extractPolicyModel,
-  type GuardLevelLead,
   type MissingRoleGuardLead,
-  type PolicyModel,
 } from '../discovery/audit/policy-model-extractor.ts'
 import {
   buildPolicySourceIndex,
@@ -63,7 +61,6 @@ import {
   type CompiledSinkHypothesis,
 } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import { extractRouteGuardIR, type RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
-import type { RouteIRGuardOrigin } from '../discovery/route-ir/types.ts'
 import { resolveWorkspaceRootScope, type WorkspaceRootScope } from '../discovery/workspace-scope.ts'
 import { pairStaticServerActions } from '../engine/app-knowledge-static-ops.ts'
 import type { LiveRunGraph } from '../engine/live-adapters.ts'
@@ -114,16 +111,11 @@ export interface SessionStaticSurface {
   readonly serverActions: ReturnType<typeof pairStaticServerActions>
   readonly obligations: readonly DataAccessObligation[]
   readonly diskSdlOperations: readonly GraphqlSdlOperation[]
-  readonly policyLeads: readonly MissingRoleGuardLead[]
   /**
-   * The run's ONE policy model, walked inside the deployed workspace scope (`null` on black-box runs or a degraded stage);
-   * `verify_finding` premise resolution reads this same model (`attachSessionPolicySurface`), never a second repo walk.
+   * From the run's ONE policy model, walked inside the deployed workspace scope; `verify_finding` premise resolution reads
+   * that same model (`attachSessionPolicySurface`, detached on release), never a second repo walk.
    */
-  readonly policyModel: PolicyModel | null
-  /** Advisory v11 guard-strength recall leads (never kernel premises: kept apart from `hostRolePremises`, 0-FP unchanged). */
-  readonly guardLevelLeads: readonly GuardLevelLead[]
-  /** Route IR guard-origin inventory (where each route's guard chain was declared), advisory. */
-  readonly guardOrigins: readonly RouteIRGuardOrigin[]
+  readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
   /** Static restricted-field premises (OpenAPI read-only / closed input, ORM field authority joined with binds). */
   readonly restrictedFieldPremises: readonly StaticRestrictedFieldPremise[]
@@ -155,9 +147,6 @@ function emptySurface(): SessionStaticSurface {
     obligations: [],
     diskSdlOperations: [],
     policyLeads: [],
-    policyModel: null,
-    guardLevelLeads: [],
-    guardOrigins: [],
     hostRolePremises: [],
     restrictedFieldPremises: [],
     policyOperationIndex: buildPolicyOperationIndex(null),
@@ -391,9 +380,6 @@ export function buildSessionStaticSurface(
     obligations: dataStage.value?.obligations ?? [],
     diskSdlOperations,
     policyLeads: policyModel?.missingGuardLeads ?? [],
-    policyModel,
-    guardLevelLeads: policyModel?.guardLevelLeads ?? [],
-    guardOrigins: routeIr.flatMap(r => r.guardOrigins ?? []),
     hostRolePremises: policyModel ? buildHostRolePremisesFromPolicy(policyModel.rolePremises) : [],
     restrictedFieldPremises: premiseReport?.premises ?? [],
     policyOperationIndex: buildPolicyOperationIndex(policyModel),
@@ -412,8 +398,6 @@ export function buildSessionStaticSurface(
     ...serverActionPairingFunnel(serverActions.live),
     obligations: surface.obligations.length,
     policyLeads: surface.policyLeads.length,
-    guardLevelLeads: surface.guardLevelLeads.length,
-    guardOrigins: surface.guardOrigins.length,
     policyMountPrefixes: mountPrefixes.length,
     restrictedFieldPremises: surface.restrictedFieldPremises.length,
     sinkHypotheses: surface.sinkHypotheses.length,

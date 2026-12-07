@@ -1,61 +1,26 @@
 /**
- * NestJS declarative permission-flag access policies (`@UseGuards(AccessPolicyGuard({ requiredPermissionFlags: [Flag.X] }))`,
+ * NestJS declarative permission-flag access policies (`@UseGuards(XPolicyGuard({ requiredPermissionFlags: [Flag.X] }))`,
  * or the same guard over a `const POLICY = { requiredPermissionFlags: [..] }` object) bound to the decorated GraphQL resolver
  * (`@Query` / `@Mutation`) or REST controller (`@Get` / `@Post` ..) method, class-level `@UseGuards` included.
  *
- * Grammar only: the caller maps a hit to its operation key and role. Like a fixed permission-guard factory argument
- * (`STATIC_PERM_ARGS_RE` in `policy-callee-guards.ts`), a non-empty list of STATIC flags is privileged by design, and binds only
+ * Grammar only: the caller maps a hit to its operation key and role. A non-empty list of STATIC flags is a hit only
  * when the repo carries enforcement evidence: some source reads the key back (`policy.requiredPermissionFlags`,
  * `{ requiredPermissionFlags } = policy`), so a policy object no guard consumes never restricts. 0-FP direction: an empty flag
  * list, any dynamic / spread flag item, an opt-out guard (`NoPermissionGuard`), an ambiguous or missing policy constant, a key
- * outside a `@UseGuards(...)` policy, or a guard list without `requiredPermissionFlags` (bare `WorkspaceAuthGuard`) yields
+ * outside a `@UseGuards(...)` policy, or a guard list without `requiredPermissionFlags` (a bare authn guard) yields
  * nothing, as does a guard factory whose `canActivate` body is vacuous (`guardIndex`). Key and constant NAMES never decide.
- * A permission-guard FACTORY over static flags (`SettingsPermissionGuard(Flag.X)`) contributes its flags ONLY when its
+ * A permission-guard FACTORY over static flags (`XPermissionGuard(Flag.X)`) contributes its flags ONLY when its
  * `canActivate` body is `proven_enforced` over a privilege subject (`guardIndex`, C6-P1); an unresolved / unproven body never
- * does, and the caller keeps only governance flags (`isGovernanceFlag`: member capabilities such as `VIEWS` never bind).
+ * does. Flag NAMES never decide either: the caller drops every flag a repo role preset grants to a non-privileged role
+ * (`memberGrantedFlags`, a structural AST scan with the role vocabulary injected), so a member-held capability never binds.
  * `authPrincipals` (the principal kinds a policy admits, e.g. session vs. API-key bearer) is carried as metadata. REST routes
  * take the framework mount prefix (`policy-framework-prefixes.ts`) when the caller supplies a resolver.
  */
 
+import ts from 'typescript'
 import type { GuardVerdictIndex } from './guard-body-liveness.ts'
 
-/**
- * Product-capability flag tokens: a flag naming a feature or tool (`PermissionFlagType.AI`, `WORKFLOWS`, `VIEWS`, `UPLOAD_FILE`,
- * `EXPORT_CSV`, `SEND_EMAIL_TOOL`) gates a capability that default non-admin roles hold by design, never a governance surface.
- * A `SETTINGS` token flips it back: a flag that configures a capability (`AI_SETTINGS`) is a settings permission.
- */
-const CAPABILITY_FLAG_TOKENS: ReadonlySet<string> = new Set([
-  'AI',
-  'CHAT',
-  'WORKFLOW',
-  'WORKFLOWS',
-  'VIEW',
-  'VIEWS',
-  'UPLOAD',
-  'DOWNLOAD',
-  'EXPORT',
-  'IMPORT',
-  'SEND',
-  'CONNECT',
-  'CONNECTED',
-  'TOOL',
-  'TOOLS',
-  'FILE',
-  'FILES',
-  'CSV',
-  'EMAIL',
-])
-const SETTINGS_FLAG_TOKENS: ReadonlySet<string> = new Set(['SETTING', 'SETTINGS'])
-/** A flag that guards governance (settings / security / access management), not a product capability every member holds. */
-export function isGovernanceFlag(flag: string): boolean {
-  const tokens = flag
-    .toUpperCase()
-    .split(/[^A-Z0-9]+/)
-    .filter(Boolean)
-  if (tokens.some(x => SETTINGS_FLAG_TOKENS.has(x))) return true
-  return tokens.length > 0 && !tokens.some(x => CAPABILITY_FLAG_TOKENS.has(x))
-}
-/** Bare flag of one static factory argument (`PermissionFlagType.WORKSPACE` -> `WORKSPACE`, `'billing:manage'`), else undefined. */
+/** Bare flag of one static factory argument (`Flag.X` -> `X`, `'scope:verb'`), else undefined. */
 export function staticFlagOf(item: string): string | undefined {
   const fm = FLAG_ITEM_RE.exec(item.trim())
   return fm ? (fm[1] ?? fm[3]) : undefined
@@ -63,7 +28,7 @@ export function staticFlagOf(item: string): string | undefined {
 
 const OPT_OUT_GUARD_RE = /^(?:No|Public|Custom|Optional|Skip|Anonymous)(?=[A-Z])\w*Guard$/
 const FLAG_KEY = 'requiredPermissionFlags'
-/** Static flag item: an enum member (`PermissionFlagType.SECURITY` -> `SECURITY`) or a string literal (`'billing:manage'`). */
+/** Static flag item: an enum member (`Flag.X` -> `X`) or a string literal (`'scope:verb'`). */
 const FLAG_ITEM_RE = /^(?:[A-Z]\w*(?:\.\w+)*\.(\w+)|(['"])([\w:. -]+)\2)$/
 /** One top-level `key: value` property of an object literal (quoted keys allowed). */
 const PROP_RE = /^(['"]?)([A-Za-z_$][\w$]*)\1\s*:\s*([\s\S]+)$/
@@ -477,7 +442,7 @@ export function extractNestPermissionFlagHits(
         const restUnresolved =
           !gql && (prefix === undefined || sub === undefined || mount === undefined)
         // A proven factory alone binds only a mounted REST key: the extractor's own guard shape already keys GraphQL and
-        // unmounted routes (`nestGuardShape`), so a second premise there would only duplicate it.
+        // unmounted routes (`nestGuardShape`, same member-grant predicate), so a second premise there would only duplicate it.
         const declared = (owner?.policyFlags.length ?? 0) + guardPolicyFlags.length > 0
         if (
           member &&
@@ -503,4 +468,125 @@ export function extractNestPermissionFlagHits(
     if (hits.length) out.push({ rel: f.rel, hits })
   }
   return out
+}
+
+/** Role vocabulary of the extractor (injected: this module carries no role or flag word list of its own). */
+export interface FlagGrantRoleTools {
+  readonly rolesInArgs: (text: string) => string[]
+  readonly privRoles: (roles: readonly string[]) => string[]
+}
+/** Text of a static property key (`MEMBER`, `'member'`, computed `[Role.MEMBER]`), else undefined. */
+const propertyKeyText = (name: ts.PropertyName, sf: ts.SourceFile): string | undefined =>
+  ts.isComputedPropertyName(name)
+    ? name.expression.getText(sf)
+    : ts.isIdentifier(name) || ts.isStringLiteral(name)
+      ? name.text
+      : undefined
+/** A static scalar initializer (`'Member'`, `Role.MEMBER`) a preset may carry as its role identity. */
+const isStaticScalar = (e: ts.Expression): boolean =>
+  ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e) || ts.isPropertyAccessExpression(e)
+/** Roles a flag array is granted to: its property key, else its object's static scalar siblings; `[]` when unattributed. */
+function presetRoles(
+  arr: ts.ArrayLiteralExpression,
+  sf: ts.SourceFile,
+  tools: FlagGrantRoleTools,
+): string[] {
+  const prop = arr.parent
+  if (!ts.isPropertyAssignment(prop) || prop.initializer !== arr) return []
+  const byKey = tools.rolesInArgs(propertyKeyText(prop.name, sf) ?? '')
+  if (byKey.length) return byKey
+  const siblings = prop.parent.properties.flatMap(p =>
+    p !== prop && ts.isPropertyAssignment(p) && isStaticScalar(p.initializer)
+      ? [p.initializer.getText(sf)]
+      : [],
+  )
+  return tools.rolesInArgs(siblings.join(','))
+}
+/**
+ * A requirement-shaped flag list (never a grant): inside a decorator (`@UseGuards(..)`, `@RequirePermissions([..])`), a
+ * declarative policy's `requiredPermissionFlags`, or a direct call argument (`hasAll(ctx, [..])`, `Guard([..])`).
+ */
+function isRequirementList(arr: ts.ArrayLiteralExpression): boolean {
+  const parent = arr.parent
+  if (
+    (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+    parent.arguments?.includes(arr)
+  )
+    return true
+  if (
+    ts.isPropertyAssignment(parent) &&
+    parent.initializer === arr &&
+    ts.isIdentifier(parent.name) &&
+    parent.name.text === FLAG_KEY
+  )
+    return true
+  for (let n: ts.Node | undefined = parent; n && !ts.isSourceFile(n); n = n.parent)
+    if (ts.isDecorator(n)) return true
+  return false
+}
+interface FlagList {
+  readonly flags: readonly string[]
+  /** Granted to a non-privileged (or unattributed) role: never proof of admin exclusivity. */
+  readonly grant: boolean
+}
+/** Every static, non-requirement flag array literal of one file (TypeScript AST) with its preset attribution. */
+function flagLists(f: FlagSource, tools: FlagGrantRoleTools): FlagList[] {
+  const out: FlagList[] = [],
+    sf = ts.createSourceFile(f.rel, f.text, ts.ScriptTarget.Latest, true)
+  const visit = (node: ts.Node): void => {
+    if (ts.isArrayLiteralExpression(node) && node.elements.length > 0 && !isRequirementList(node)) {
+      const flags = node.elements.map(e => staticFlagOf(e.getText(sf)))
+      if (flags.every(x => x !== undefined)) {
+        const roles = presetRoles(node, sf, tools)
+        out.push({
+          flags: flags as string[],
+          grant: !roles.length || tools.privRoles(roles).length < roles.length,
+        })
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return out
+}
+/** True when `name` occurs in `text` as a whole identifier / token (not inside a longer one). */
+const hasToken = (text: string, name: string): boolean => {
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length))
+    if (isIdentAt(text, at, name)) return true
+  return false
+}
+/** Member-grant predicate over static permission flags (`memberFlagGrants`), carried on the extractor's guard index. */
+export type MemberFlagGrants = (flag: string) => boolean
+/** Guard verdict index plus the repo's structural member grants (absent: no flag ever certifies a role, fail closed). */
+export type FlagGrantIndex = GuardVerdictIndex & { readonly memberGranted?: MemberFlagGrants }
+/**
+ * Lazy predicate: does some repo role preset grant `flag` to a non-privileged role? By TypeScript AST over the files that
+ * carry the flag token: every static flag array literal (`[Flag.A, 'b:c']`) that is not requirement-shaped
+ * (`isRequirementList`) is a grant UNLESS its role attribution (`presetRoles`: the property key, e.g. `{ ADMIN: [..] }` /
+ * `{ [Role.OWNER]: [..] }`, else static scalar siblings, e.g. `{ label: 'Admin', flags: [..] }`) resolves to privileged
+ * roles only. An unattributed listing (`const FLAGS = [..]`) is no proof of admin exclusivity, so it counts as a grant
+ * (0-FP direction). Flag and constant NAMES never decide; per-file parses and per-flag answers are memoized.
+ */
+export function memberFlagGrants(
+  files: readonly FlagSource[],
+  tools: FlagGrantRoleTools,
+): MemberFlagGrants {
+  const parsed = new Map<FlagSource, readonly FlagList[]>(),
+    memo = new Map<string, boolean>()
+  return flag => {
+    let hit = memo.get(flag)
+    if (hit !== undefined) return hit
+    hit = false
+    for (const f of files) {
+      if (!hasToken(f.text, flag)) continue
+      let lists = parsed.get(f)
+      if (!lists) parsed.set(f, (lists = flagLists(f, tools)))
+      if (lists.some(l => l.grant && l.flags.includes(flag))) {
+        hit = true
+        break
+      }
+    }
+    memo.set(flag, hit)
+    return hit
+  }
 }

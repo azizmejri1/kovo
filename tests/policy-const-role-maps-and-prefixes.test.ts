@@ -172,6 +172,30 @@ test('P: camelCase `teamRole: { in: MAP[K] }` filter in a server-only service bi
   assert.deepEqual(premiseRoles(viaArray, TEAM_OP), [['owner']])
 })
 
+test('P: filter key and tested-expression NAMES never decide; a filter of any size binds structurally', () => {
+  // A neutral key over a structurally resolved all-privileged constant binds like `teamRole:`.
+  const neutral = diskModelOf(service(`tier: { in: TEAM_ROLE_PERMISSIONS_MAP['MANAGE_TEAM'] }`))
+  assert.deepEqual(premiseRoles(neutral, TEAM_OP), [['owner', 'admin']])
+  // > 4096 chars of sibling filter entries between `where: {` and the key: no char-window cliff.
+  const wide = Array.from({ length: 200 }, (_, i) => `field${i}: { not: null },`).join(' ')
+  const big = diskModelOf(
+    service(`${wide} teamRole: { in: TEAM_ROLE_PERMISSIONS_MAP['MANAGE_TEAM'] }`),
+  )
+  assert.ok(wide.length > 4096)
+  assert.deepEqual(
+    premiseRoles(big, TEAM_OP),
+    [['owner', 'admin']],
+    'a large where filter still binds',
+  )
+  const bigPayload = diskModelOf(
+    service(`${wide} teamRole: { in: TEAM_ROLE_PERMISSIONS_MAP['MANAGE_TEAM'] }`, 'data'),
+  )
+  assert.deepEqual(premiseRoles(bigPayload, TEAM_OP), [], 'a large write payload is never a filter')
+  // A role-ish key over an unresolved constant never binds by its name.
+  const unresolved = diskModelOf(service(`memberRoles: { in: UNKNOWN_ROLE_SET }`))
+  assert.deepEqual(premiseRoles(unresolved, TEAM_OP), [])
+})
+
 test('N: member-admitting, undefined, or write-payload map filters mint no premise (0 FP)', () => {
   for (const filter of [
     `teamRole: { in: TEAM_ROLE_PERMISSIONS_MAP['VIEW_TEAM'] }`,
@@ -204,6 +228,25 @@ test('P / N: `MAP[K].includes(x.role)` guards only with an all-privileged entry 
     .filter(p => p.operationHint.includes('deleteTeamAction'))
     .map(p => [...p.requiredRoles])
   assert.deepEqual(roles, [['owner', 'admin']])
+  // The tested expression's name never decides: a structurally resolved constant set binds over any operand.
+  const files = includesAction('MANAGE_TEAM', `throw new ForbiddenError('forbidden')`)
+  const rel = 'apps/web/src/app/settings/actions.ts'
+  const neutral = modelOf({ ...files, [rel]: files[rel]!.replace('member.role)', 'member.kind)') })
+  assert.deepEqual(
+    neutral.rolePremises
+      .filter(p => p.operationHint.includes('deleteTeamAction'))
+      .map(p => [...p.requiredRoles]),
+    [['owner', 'admin']],
+  )
+  const unresolved = modelOf({
+    ...files,
+    [rel]: files[rel]!.replace(`TEAM_ROLE_PERMISSIONS_MAP['MANAGE_TEAM']`, 'ADMIN_ROLES'),
+  })
+  assert.equal(
+    unresolved.rolePremises.filter(p => p.operationHint.includes('deleteTeamAction')).length,
+    0,
+    'an undefined constant named like a role set never binds',
+  )
   for (const [key, deny] of [
     ['VIEW_TEAM', `throw new ForbiddenError('forbidden')`],
     ['MANAGE_TEAM', `throw new ValidationError('bad input')`],
@@ -336,14 +379,38 @@ test('ambiguous / excluded mount prefixes fail closed or keep the bare route', (
   ])
 })
 
-test('canActivate-proven factory binds the mounted key; member capabilities and unproven bodies never do', () => {
-  const proven = modelOf(nestApp('SettingsPermissionGuard(PermissionFlagType.WORKSPACE)', MAIN))
+/** Repo role presets: the member role is granted VIEWS, the admin role WORKSPACE (attribution by sibling label / key). */
+const PRESETS = {
+  'packages/server/src/roles/standard-roles.ts': `
+export const STANDARD_ROLES = [
+  { label: 'Member', permissionFlags: [PermissionFlagType.VIEWS] },
+  { label: 'Admin', permissionFlags: [PermissionFlagType.WORKSPACE, PermissionFlagType.VIEWS] },
+]
+export const BY_ROLE = { [WorkspaceRole.OWNER]: [PermissionFlagType.WORKSPACE] }`,
+}
+
+test('canActivate-proven factory binds the mounted key; member-granted flags and unproven bodies never do', () => {
+  const proven = modelOf(
+    nestApp('SettingsPermissionGuard(PermissionFlagType.WORKSPACE)', MAIN, PRESETS),
+  )
   assert.deepEqual(premiseRoles(proven, 'PATCH /rest/metadata/views/:id'), [['admin']])
-  const capability = modelOf(nestApp('SettingsPermissionGuard(PermissionFlagType.VIEWS)', MAIN))
+  const capability = modelOf(
+    nestApp('SettingsPermissionGuard(PermissionFlagType.VIEWS)', MAIN, PRESETS),
+  )
   assert.equal(
     capability.rolePremises.length,
     0,
-    'a member capability flag (VIEWS) never implies admin',
+    'a flag a repo preset grants to the member role never implies admin',
+  )
+  const unattributed = modelOf(
+    nestApp('SettingsPermissionGuard(PermissionFlagType.WORKSPACE)', MAIN, {
+      'packages/server/src/flags.ts': 'export const SHOWN_FLAGS = [PermissionFlagType.WORKSPACE]',
+    }),
+  )
+  assert.equal(
+    unattributed.rolePremises.length,
+    0,
+    'an unattributed listing is no proof of admin exclusivity',
   )
   const files = nestApp('SettingsPermissionGuard(PermissionFlagType.WORKSPACE)', MAIN)
   const { ['packages/server/src/guards/settings-permission.guard.ts']: _body, ...unproven } = files
@@ -352,6 +419,52 @@ test('canActivate-proven factory binds the mounted key; member capabilities and 
     0,
     'no canActivate body on disk: no premise (C6-P1)',
   )
+})
+
+test('@Module -> controller mapping is AST-based: long decorator / comment runs bind, dynamic or split modules fail closed', () => {
+  const noise = Array.from(
+    { length: 12 },
+    (_, i) => `/* module note ${i}: wiring kept for docs */`,
+  ).join('\n')
+  const longModule = [
+    `@Module({ controllers: [AdminController] })`,
+    noise,
+    `@SetMetadata('scope', 'internal-admin-surface-for-operations')`,
+    `// trailing comment between the decorator stack and the class keyword`,
+    `export class AdminModule {}`,
+  ].join('\n')
+  assert.ok(longModule.indexOf('export class') - longModule.indexOf(')') > 500)
+  const base = [
+    { rel: 'packages/server/src/main.ts', text: `app.setGlobalPrefix('rest')` },
+    {
+      rel: 'packages/server/src/app.module.ts',
+      text: `RouterModule.register([{ path: 'admin', module: AdminModule }])`,
+    },
+    { rel: 'packages/server/src/admin/admin.module.ts', text: longModule },
+  ]
+  const ctrl = (r: ReturnType<typeof buildMountPrefixResolver>): string | undefined =>
+    r('packages/server/src/admin/admin.controller.ts', 'AdminController', 'users')
+  assert.equal(
+    ctrl(buildMountPrefixResolver(base)),
+    'rest/admin',
+    '>500 chars of decorators / comments',
+  )
+  const dynamic = buildMountPrefixResolver([
+    ...base,
+    {
+      rel: 'packages/server/src/x.module.ts',
+      text: `@Module(buildModuleOptions())\nexport class XModule {}`,
+    },
+  ])
+  assert.equal(ctrl(dynamic), undefined, 'a dynamic @Module hides its controllers: fail closed')
+  const split = buildMountPrefixResolver([
+    ...base,
+    {
+      rel: 'packages/server/src/legacy.module.ts',
+      text: `@Module({ controllers: [AdminController] })\nexport class LegacyModule {}`,
+    },
+  ])
+  assert.equal(ctrl(split), undefined, 'one controller under two mounts is ambiguous')
 })
 
 // ---- 3. composed tRPC routers ----------------------------------------------------------------------------------------

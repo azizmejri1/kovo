@@ -243,7 +243,8 @@ test('negative (0 FP): auth-only member mutations / queries never resolve an adm
 test('negative (0 FP): opt-out guards and a guard body not on disk bind nothing', () => {
   assert.equal(
     nestGuardShape('SettingsPermissionGuard(PermissionFlagType.WORKSPACE)').adminDefault,
-    true,
+    false,
+    'no proven canActivate body and no member-grant evidence: never a role (fail closed)',
   )
   for (const optOut of ['NoPermissionGuard', 'CustomPermissionGuard']) {
     const resolver = WORKSPACE_RESOLVER.replace(

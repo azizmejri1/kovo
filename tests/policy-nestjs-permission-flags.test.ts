@@ -236,7 +236,24 @@ test('SettingsPermissionGuard(PermissionFlagType.SECURITY) binds admin with its 
   )
 })
 
-test('negative (0 FP): user-tier capability flags (PermissionFlagType.AI / WORKFLOWS / tools) never bind an admin premise', () => {
+/** Repo role preset granting member-tier capabilities to the member role (structural attribution by its `label`). */
+const MEMBER_PRESET = `
+export const STANDARD_ROLES = [
+  {
+    label: 'Member',
+    permissionFlags: [
+      PermissionFlagType.AI,
+      PermissionFlagType.WORKFLOWS,
+      PermissionFlagType.VIEWS,
+      PermissionFlagType.UPLOAD_FILE,
+      PermissionFlagType.EXPORT_CSV,
+      PermissionFlagType.SEND_EMAIL_TOOL,
+    ],
+  },
+  { label: 'Admin', permissionFlags: [PermissionFlagType.ROLES, PermissionFlagType.SECURITY] },
+]`
+
+test('negative (0 FP): flags a repo preset grants to the member role never bind an admin premise', () => {
   for (const flags of [
     'PermissionFlagType.AI',
     'PermissionFlagType.WORKFLOWS',
@@ -248,12 +265,18 @@ test('negative (0 FP): user-tier capability flags (PermissionFlagType.AI / WORKF
       'src/agent-chat/agent-chat-channel.resolver.ts': resolver(
         `WorkspaceAuthGuard, AccessPolicyGuard(${policy(flags)})`,
       ),
+      'src/roles/standard-roles.ts': MEMBER_PRESET,
     })
     assert.deepEqual(adminHints(m), [], flags)
   }
+  // Flag names never decide: without a member preset the same capability flag is admin-exclusive by repo structure.
+  const noPreset = modelOf({
+    'src/ws/ws.resolver.ts': resolver(`AccessPolicyGuard(${policy('PermissionFlagType.VIEWS')})`),
+  })
+  assert.deepEqual(adminHints(noPreset), ['POST /graphql#gql:mutation:updateWorkspace'])
 })
 
-test('governance flags keep their admin premise: SECURITY, AI_SETTINGS, a mixed list, and SettingsPermissionGuard(WORKSPACE)', () => {
+test('flags no member preset grants keep their admin premise: SECURITY, AI_SETTINGS, a mixed list, a proven factory', () => {
   for (const flags of [
     'PermissionFlagType.SECURITY',
     'PermissionFlagType.AI_SETTINGS',
@@ -261,6 +284,7 @@ test('governance flags keep their admin premise: SECURITY, AI_SETTINGS, a mixed 
   ]) {
     const m = modelOf({
       'src/ws/ws.resolver.ts': resolver(`AccessPolicyGuard(${policy(flags)})`),
+      'src/roles/standard-roles.ts': MEMBER_PRESET,
     })
     assert.deepEqual(adminHints(m), ['POST /graphql#gql:mutation:updateWorkspace'], flags)
   }
@@ -268,6 +292,7 @@ test('governance flags keep their admin premise: SECURITY, AI_SETTINGS, a mixed 
     'src/ws/ws.resolver.ts': resolver(
       `AccessPolicyGuard(${policy('PermissionFlagType.AI, PermissionFlagType.ROLES')})`,
     ),
+    'src/roles/standard-roles.ts': MEMBER_PRESET,
   })
   const p = mixed.rolePremises.find(x => x.requiredRoles.includes('admin'))!
   assert.match(p.evidenceSummary, /requiredPermissionFlags ROLES requires admin/)
