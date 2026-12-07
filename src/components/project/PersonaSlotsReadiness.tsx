@@ -22,8 +22,17 @@ export function PersonaSlotsReadiness({ slots }: { slots: ProjectLoaderData['per
             <span className="text-[12px] font-semibold text-fg">{row.label}</span>
             <Badge variant={row.ready ? 'ok' : 'warn'}>{row.ready ? 'Ready' : 'Missing'}</Badge>
           </div>
-          <span className="min-w-0 truncate font-mono text-[11.5px] text-fg-muted" title={row.value}>{row.value}</span>
-          {!row.ready && <span className="text-[11.5px] text-fg-subtle [overflow-wrap:anywhere]">{row.hint}</span>}
+          <span
+            className="min-w-0 truncate font-mono text-[11.5px] text-fg-muted"
+            title={row.value}
+          >
+            {row.value}
+          </span>
+          {!row.ready && (
+            <span className="text-[11.5px] text-fg-subtle [overflow-wrap:anywhere]">
+              {row.hint}
+            </span>
+          )}
         </div>
       ))}
     </div>

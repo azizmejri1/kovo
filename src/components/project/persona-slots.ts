@@ -29,7 +29,10 @@ const GAP_HINT: Record<NonNullable<Slot['missing']>, string> = {
 export function personaSlotRows(slots: Slots): PersonaSlotRow[] {
   return SLOT_ORDER.map(({ key, label }) => {
     const slot = slots[key]
-    const value = slot.handle === null ? 'Not filled' : [slot.handle, slot.roleLabel, slot.tenantRef].filter(Boolean).join(' · ')
+    const value =
+      slot.handle === null
+        ? 'Not filled'
+        : [slot.handle, slot.roleLabel, slot.tenantRef].filter(Boolean).join(' · ')
     return {
       key,
       label,
