@@ -172,6 +172,24 @@ describe('lossless compaction anchors', () => {
     assert.ok(compactor.stats().sourceCalls >= 10)
   })
 
+  it('worker seams record pushed source calls, forget them on fold and emit amnesia rereads', () => {
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const compactor = createContextCompactor({
+      triggerTokens: 100_000,
+      keepRecentFloorTurns: 1,
+      ...workerCompactorSeams((kind, detail) => events.push([kind, detail]), 'swarm.compactor'),
+    })
+    const read = { path: 'src/items/service.ts', startLine: 1, endLine: 40 }
+    compactor.push(1, 'read', [entry('a1', 'read_source', read, 'x'.repeat(400))])
+    compactor.push(2, 'tail', [entry('a2', 'grep_source', { pattern: 'q' }, 'x'.repeat(400))])
+    assert.equal(compactor.stats().sourceCalls, 2)
+    assert.equal(compactor.compactEmergency(), true)
+    assert.ok(compactor.stats().compactionForgets >= 1, 'fold must forget the evicted read')
+    compactor.push(3, 'reread', [entry('a3', 'read_source', read, 'x')])
+    assert.equal(compactor.stats().amnesiaRereads, 1)
+    assert.equal(events.filter(([k]) => k === 'swarm.compactor.amnesia_rereads').length, 1)
+  })
+
   it('counts anchor-scan subtrees past COMPACTOR_ANCHOR_SCAN_DEPTH and surfaces them on the fold event', () => {
     const events: Array<[string, Readonly<Record<string, unknown>>]> = []
     const compactor = createContextCompactor({

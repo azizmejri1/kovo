@@ -366,7 +366,8 @@ export const createWorkerSourceBudget = (): SourceCallBudgetState => ({
 })
 
 /**
- * Worker compactor seams shared by the swarm hunters and the Code Auditor: a source budget, `<prefix>.folded` /
+ * Worker compactor seams shared by the swarm hunters and the Code Auditor: a compactor-owned source budget (fed by
+ * `push()` from every source-tool call the worker loop pushes; folds forget evicted signatures in it), `<prefix>.folded` /
  * `<prefix>.amnesia_rereads` telemetry, and `compactor.lossless_anchor_folds` on every anchor-pinning fold.
  */
 export function workerCompactorSeams(
