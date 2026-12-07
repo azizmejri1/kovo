@@ -94,6 +94,8 @@ const REASONS = {
   answer_in_baseline: 'stored mode: baseline render already carries a challenge answer',
   eval_request_carries_expr:
     'stored mode: eval request carries the expression (reflection, not stored)',
+  operand_outside_expr:
+    'stored mode: a request carries a challenge operand outside its expression (app arithmetic)',
 } as const
 
 export type ComputeExprReasonCode = keyof typeof REASONS
@@ -439,6 +441,14 @@ function evaluateStoredComputeExpr(input: ComputeExprStoredInput): ComputeExprVe
   if (unsent) return no('challenge_not_sent', unsent.storeExchange)
   const replayed = [A, B].find(c => carries(c.evalExchange, c.expr))
   if (replayed) return no('eval_request_carries_expr', replayed.evalExchange)
+  // Operands may reach the server only inside a stored expression: bare operands (eval query/headers or a field
+  // beside the expression) let a clean app compute the product without evaluating anything (R3-05 C27-W1-K1).
+  const exprViews = [A, B].flatMap(c => echoViews(c.expr))
+  const bare = exs.find(e => {
+    const v = exprViews.reduce((t, x) => t.split(x).join(' '), echoViews(requestText(e)).at(-1)!)
+    return [...A.factors, ...B.factors].some(f => containsBoundedNumber(v, f))
+  })
+  if (bare) return no('operand_outside_expr', bare)
   if (
     answers.some(n => C.literal.includes(n)) ||
     !carries(C.storeExchange, C.literal) ||

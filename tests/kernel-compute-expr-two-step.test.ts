@@ -88,6 +88,52 @@ describe('compute_expr two-step stored corpus pins (@kernel)', () => {
   }
 })
 
+const BARE_PATH = join(
+  ROOT,
+  'tests',
+  'parity',
+  'corpus',
+  'r3-05-compute-expr-stored-bare-operand-fp.json',
+)
+const bare = JSON.parse(readFileSync(BARE_PATH, 'utf8')) as StoredCase
+
+describe('compute_expr stored bare-operand R3-05 review pins (@kernel)', () => {
+  it('is a rejecting FP case whose pins all reject on operand custody', () => {
+    assert.equal(bare.id, 'r3-05-compute-expr-stored-bare-operand-fp')
+    assert.equal(bare.side, 'fp')
+    assert.equal(bare.expected.confirmed, false)
+    assert.deepEqual(bare.covers.files, ['src/server/kernel/oracles/compute-expr.ts'])
+    assert.ok(bare.storedPins.length >= 3)
+    assert.ok(bare.storedPins.every(p => p.side === 'fp'))
+  })
+
+  for (const p of bare.storedPins) {
+    it(`fp ${p.id} -> ${p.expected.reasonCode}`, () => {
+      const v = evaluateComputeExprOracle(p.input)
+      assert.equal(v.reasonCode, p.expected.reasonCode, `${p.id}: ${v.reason}`)
+      assert.equal(v.confirmed, false, p.id)
+      assert.equal(v.rejectedBy, p.expected.reasonCode)
+    })
+  }
+
+  it('keeps form-encoded and percent-bearing (ERB-style) store expressions confirmable', () => {
+    const form = mutate(i => {
+      for (const c of [i.challengeA, i.challengeB!]) {
+        delete c.storeExchange.requestJson
+        c.storeExchange.requestBody = `body=${encodeURIComponent(c.expr)}`
+      }
+    })
+    assert.equal(evaluateComputeExprOracle(form).reasonCode, 'confirmed')
+    const erb = mutate(i => {
+      for (const c of [i.challengeA, i.challengeB!]) {
+        c.expr = `<%= ${c.factors[0]}*${c.factors[1]} %>`
+        c.storeExchange.requestJson = { body: c.expr }
+      }
+    })
+    assert.equal(evaluateComputeExprOracle(erb).reasonCode, 'confirmed')
+  })
+})
+
 describe('compute_expr two-step stored edge guards (@kernel)', () => {
   it('confirms the clean twin and returns a frozen verdict', () => {
     const v = evaluateComputeExprOracle(twin())

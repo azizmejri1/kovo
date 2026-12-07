@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 91,
-    "totalBytes": 2721600,
+    "totalBytes": 2722270,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -183,7 +183,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/compute-expr.ts": {
-      "bytes": 21300,
+      "bytes": 21970,
       "longLines": 0,
       "maxLineLength": 113,
       "is2xxCopies": 0,

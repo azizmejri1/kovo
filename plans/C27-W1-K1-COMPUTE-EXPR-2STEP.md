@@ -16,10 +16,20 @@
 ## Reason codes added
 
 `origin_mismatch`, `order_violation`, `inert_control_missing`, `inert_control_evaluated`, `answer_in_baseline`,
-`eval_request_carries_expr` (existing codes reused: `single_challenge_only`, `answer_in_request`, `raw_expression_echoed`,
+`eval_request_carries_expr`, `operand_outside_expr` (existing codes reused: `single_challenge_only`, `answer_in_request`, `raw_expression_echoed`,
 `challenge_not_distinct`, `stale_answer_cross_talk`, `route_mismatch`, `challenge_not_sent`, `control_not_ok`, `probe_not_ok`).
 
 ## Follow-ups (off-lease)
 
 - Host wiring: `verify/inline/non-authz-dispatch.ts` types `compute_expr` input as `ComputeExprInput`; a host store→render
   choreography must build `ComputeExprStoredInput` before the stored mode is reachable from live `Execution`.
+
+## Independent R3-05 review (claude-opus-5-5)
+
+- Finding (closed): a clean, non-evaluating app that multiplies **bare** challenge operands (eval request query/headers, or
+  plain fields beside the stored expression) rendered both products and confirmed. Fix: every cited request's fully decoded
+  view, with every challenge expression view stripped, must carry no digit-bounded operand (`operand_outside_expr`).
+  Pinned by `tests/parity/corpus/r3-05-compute-expr-stored-bare-operand-fp.json`.
+- Residual (pre-existing, off-scope): same-exchange mode accepts the same bare-operand-beside-expression shape.
+- Residual (custody, host wiring): an answer planted through an uncited exchange and rendered on an id-collapsed eval route
+  cannot be seen by the pure oracle; the host store->render choreography must cite a gap-free ledger window.
