@@ -13,7 +13,7 @@ import {
   extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
   isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
-import { evaluateDisposableTwin, twinReadbackBound } from './intra-tenant-rbac-twin.ts'
+import { disposableTwinProbe, evaluateDisposableTwin, twinReadbackBound } from './intra-tenant-rbac-twin.ts'
 import {
   buildOracleFactGraph, canonicalBodyText, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
   normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
@@ -189,10 +189,11 @@ function verifyPrivilegedControl(
   if ((fa && fa === normStr(probe.credentialFingerprint)) || (k && k === credKey(pf))) {
     return bad('same_principal_credential_fingerprint')
   }
-  // C26-W2: a distinct-entity REST DELETE control (plain resource premise) must be an attested disposable twin.
-  const dt = allowTwin && sameTenant && pf.method === 'DELETE' && pf.transport === 'rest' && !sameConcreteTarget(privF, pf)
+  // C26-W2 / R3-05 F6: a distinct-entity REST DELETE or RPC mutation control (plain premise) must be an attested twin.
+  const dt = allowTwin && sameTenant && disposableTwinProbe(pf) && !sameConcreteTarget(privF, pf) && !twin(privF)
     ? evaluateDisposableTwin(graph, priv, privF, probe, pf, tenant) : null
-  if (dt && !dt.ok) return bad(dt.code)
+  // A non-twin-shaped RPC control keeps the legacy same-target verdict code.
+  if (dt && !dt.ok) return bad(pf.transport !== 'rest' && dt.code === 'disposable_twin_operation_mismatch' ? 'invalid_privileged_control' : dt.code)
   const sameTarget = dt !== null || (sameTenant ? sameConcreteTarget(privF, pf) || twin(privF)
     : privF.origin === pf.origin && privF.operationKey === pf.operationKey)
   if (!sameTarget) {
@@ -367,7 +368,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
         if (usedPeerControl) return peerFail()
         const err = checkUnlock(before, after); if (err) return err
       } else {
-        const delEffect = delProbe && (!dTwin || twinReadbackBound(bFact, probeFact)) && isOk(bFact)
+        const delEffect = delProbe && (!dTwin || twinReadbackBound(bFact, probeFact, dTwin)) && isOk(bFact)
           && sameConcreteTarget(bFact, aFact)
           && (isNotFoundOutcome(aFact) || aFact.semanticOutcome === 'not_found' || isGraphqlNullDelete(before, bFact, after, aFact))
         // R3-05 review: a twin control proves only target delete custody (never marker / enum-role readbacks).
