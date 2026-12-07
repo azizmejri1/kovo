@@ -394,7 +394,8 @@ describe('Code Auditor reasoning pool', () => {
     ]
     const { pool, reasoningGov: gov } = bindCodeAuditorReasoningPool(
       profiles,
-      { budgetUsd: budgetUsd ?? undefined, durationMs: runDurationMs },
+      { budgetUsd: budgetUsd ?? undefined },
+      runDurationMs,
       metrics,
       resolveProfilePoolForRole,
     )

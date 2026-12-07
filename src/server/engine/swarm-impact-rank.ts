@@ -434,7 +434,8 @@ export function orderSinkHypothesesByImpact<H extends { readonly kind: string }>
  */
 export function bindCodeAuditorReasoningPool(
   profiles: readonly ResolvedModelProfile[],
-  run: { readonly budgetUsd?: unknown; readonly durationMs?: number },
+  run: { readonly budgetUsd?: unknown },
+  runDurationMs: number | undefined,
   metrics: { readonly costUsd: number },
   resolvePool: (
     role: 'tactical',
@@ -448,7 +449,7 @@ export function bindCodeAuditorReasoningPool(
     tacticalProfiles: pool.length,
     budgetUsd: Number.isFinite(budget) ? budget : null,
     spentUsd: () => metrics.costUsd,
-    ...(run.durationMs !== undefined ? { runDurationMs: run.durationMs } : {}),
+    ...(runDurationMs !== undefined ? { runDurationMs } : {}),
   })
   return { pool, reasoningGov }
 }
