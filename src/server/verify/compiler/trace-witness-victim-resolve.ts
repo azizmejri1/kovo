@@ -1,6 +1,7 @@
 /**
  * Victim setup back-resolution & readback selection helpers for witness replay planning:
- *   1. `samePathVictimWrite` — client-named REST upsert back-resolution on exact terminal path.
+ *   1. `samePathVictimWrite` — client-named REST upsert back-resolution on exact terminal path (opaque Server Action
+ *      writes resolve through `opaqueActionVictimWrite`: same page-route shape + shared action-body argument id).
  *   2. `parentScopedChildVictimWrite` — parent-container cascade back-resolution for destructive terminals.
  *   3. `sharedCascadeParentIds` + `findVictimParentOwnershipRead` — victim parent-ownership prelude discovery.
  *   4. `selectWitnessReadback` — setup-id-bound, parent-scoped, and anchored-before-unanchored readback selection.
@@ -40,6 +41,7 @@ import {
   stringBodyLeaves,
 } from './trace-witness-seed-slots.ts'
 import { collectSetupReadbackEcho, type SetupReadbackEcho } from './trace-witness-readback-echo.ts'
+import { opaqueActionVictimWrite } from './trace-witness-action-backsetup.ts'
 
 const UPSERT_METHODS: ReadonlySet<string> = new Set(['PUT', 'PATCH', 'POST'])
 // Shorter body strings (enums, flags) echo by coincidence.
@@ -272,7 +274,8 @@ export const requestCarriesId = (s: TraceStep, id: string): boolean =>
   id.length > 0 && hasToken(entityRequestText(s), id)
 
 /**
- * Back-resolve an uncited victim setup write: direct minted-id match -> same-path upsert -> parent-scoped child create.
+ * Back-resolve an uncited victim setup write: direct minted-id match -> same-path upsert -> opaque-action body-arg match
+ * -> parent-scoped child create.
  * Free-text creates rank ahead of read-shaped (list / lookup) Flight Server Actions, whose responses echo existing ids.
  */
 export function resolveVictimBackSetup(args: {
@@ -298,7 +301,8 @@ export function resolveVictimBackSetup(args: {
   }
   const direct =
     earlier.find(s => mintedOf(s).some(v => carried.has(v))) ??
-    samePathVictimWrite(personas, terminal, earlier)
+    samePathVictimWrite(personas, terminal, earlier) ??
+    opaqueActionVictimWrite({ personas, terminal, earlierLatestFirst: earlier, attackerOwned })
   if (direct) return direct
   const victimReadSteps = [
     ...steps.filter(s => s.persona !== terminal.persona && s !== terminal),

@@ -13,12 +13,16 @@
  *     BLOCKED_KERNEL_REVIEW — it never poisons the rest of the batch;
  *   - every non-test/non-doc tip also runs the 8-Rule Opus seam gate (scripts/opus-diff-review.mjs)
  *     IN PARALLEL with the gate (~0s added wall-clock); un-overridden P0 findings eject only the blamed
- *     branch(es) as BLOCKED_OPUS_REVIEW and the clean rest re-runs; timeouts degrade to DEGRADED_ASYNC;
+ *     branch(es) as BLOCKED_OPUS_REVIEW and the clean rest re-runs; timeouts degrade to DEGRADED_ASYNC.
+ *     A branch whose `refs/notes/premerge-opus-review` PASS note is bound to its exact tree SHA AND the
+ *     exact base SHA skips only that redundant seam review (any mismatch -> full review, fail-closed);
+ *   - `--from-queue` claims every ready ticket of scripts/lib/merge-train-queue.mjs (pinned to the
+ *     claimed SHAs) and settles each claim from this run's verdicts (the rolling single-consumer train);
  *   - every landed SHA is exactly the gated SHA (stamped with a `refs/notes/merge-gate` PASS note so
  *     .githooks/reference-transaction accepts it). When <base> moved (our own earlier landing or an
  *     external push) the group is re-merged on the new base and re-gated before it lands.
  *
- * Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] [--base main]
+ * Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] | --from-queue [--base main]
  *          [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--sync-warm-farm] [--dry-run] [--no-opus-review] [--json]
  * Env:   KOVO_NO_OPUS_REVIEW=1        same as --no-opus-review
  *        KOVO_MERGE_AUTO_PUSH=1       same as --push
@@ -42,6 +46,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_TIMEOUT_SEC as OPUS_TIMEOUT_SEC, appendQueue, changedProdFiles } from './opus-diff-review.mjs'
 import { BUILD_SHA_STAMP, UI_BUILD_INPUT_RE_SRC } from './sync-remote-main.mjs'
 import { loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
+import { applyBatchResults, dequeueReadyBatch, describeRedLock, releaseClaims, verifyPremergeReview } from './lib/merge-train-queue.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
@@ -49,7 +54,7 @@ export const REMOTE_UNREACHABLE = 75
 const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
 const FALLBACK_ID = { GIT_AUTHOR_NAME: 'kovo-merge-batch', GIT_AUTHOR_EMAIL: 'merge-batch@kovo.local', GIT_COMMITTER_NAME: 'kovo-merge-batch', GIT_COMMITTER_EMAIL: 'merge-batch@kovo.local' }
 
-export const USAGE = `Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] [--base main]
+export const USAGE = `Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] | --from-queue [--base main]
          [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--sync-warm-farm] [--dry-run]
          [--no-opus-review] [--json]
 
@@ -59,6 +64,7 @@ runs ONE gate, fast-forwards <base> on PASS, and on FAIL bisects both halves in 
 until the guilty branch(es) are isolated.
 
   --base <ref>          branch to fast-forward (default: main)
+  --from-queue          claim every ready ticket of the rolling merge-train queue (scripts/lib/merge-train-queue.mjs)
   --remote-gate <mode>  auto (pool node, local fallback) | force (remote only) | off (local only)
   --clear-red-lock      allow running while main-red.lock exists; removed after a PASS landing
   --push                git push origin <base> after a PASS landing (also KOVO_MERGE_AUTO_PUSH=1;
@@ -447,9 +453,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
 
   // --- Step 1: preflight ------------------------------------------------------------------------
   const lockFile = join(opts.stateDir, 'main-red.lock')
-  const redWhy = () => {
-    try { return readFileSync(lockFile, 'utf8').trim().split('\n')[0].slice(0, 120) } catch { return 'lock vanished' }
-  }
+  const redWhy = () => describeRedLock(lockFile) // reason + structured failed_jobs / failed_tests
   const blockRed = (group, ctx) => {
     const note = `${ctx} (${redWhy()}); ${opts.base} not moved — fix base and re-run with --clear-red-lock`
     for (const b of group) set(b.name, 'BLOCKED_RED_MAIN', b.sha, note)
@@ -465,7 +469,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   if (!startBase) throw new Error(`base ref '${opts.base}' does not resolve to a commit`)
   const pending = []
   for (const name of branchNames) {
-    const sha = revParse(repo, name)
+    const sha = revParse(repo, rawOpts.pins?.[name] || name) // --from-queue: exactly the claimed SHA
     if (!sha) set(name, 'MISSING', '', 'branch does not resolve')
     else if (isAncestor(repo, sha, startBase)) set(name, 'NOOP', sha, `already in ${opts.base}`)
     else pending.push({ name, sha })
@@ -495,6 +499,12 @@ export async function runMergeBatch(rawOpts, deps = {}) {
       git(repo, ['worktree', 'remove', '--force', wt], { allowFail: true })
       rmSync(wt, { recursive: true, force: true })
     }
+  }
+
+  // Tree+base-bound premerge review notes clear ONLY the redundant seam review; gate + R3-05 always run.
+  for (const b of opts.opusReview ? candidates : []) {
+    const opusReviewSha = rawOpts.opusReviewShas?.[b.name] || null
+    if (verifyPremergeReview({ repo, branchSha: b.sha, baseSha: startBase, opusReviewSha }).ok) opusCleared.set(b.sha, 'PREMERGE_NOTE')
   }
 
   // --- Step 2/3: speculative gate + parallel binary bisect ----------------------------------------
@@ -676,19 +686,43 @@ export function parseArgs(argv) {
     else if (a === '--dry-run') o.dryRun = true
     else if (a === '--no-opus-review') o.opusReview = false
     else if (a === '--json') o.json = true
+    else if (a === '--from-queue') o.fromQueue = true
     else if (a.startsWith('-')) throw new Error(`unknown flag: ${a}`)
     else o.branches.push(a)
   }
   if (!['auto', 'force', 'off'].includes(o.remoteGate)) throw new Error(`invalid --remote-gate '${o.remoteGate}' (expected auto|force|off)`)
-  if (!o.help && !o.branches.length) throw new Error('at least one branch is required')
+  if (o.fromQueue && o.branches.length) throw new Error('--from-queue takes no explicit branches')
+  if (!o.help && !o.fromQueue && !o.branches.length) throw new Error('at least one branch is required')
   return o
+}
+
+/**
+ * Rolling-train consumer: atomically claim every ready queue ticket, run ONE batch pinned to the claimed
+ * SHAs, then settle each claim from its verdict. A crash before verdicts returns the claims to the queue.
+ */
+export async function runQueuedBatch(o, deps = {}, queueOpts = {}) {
+  const claimed = dequeueReadyBatch(queueOpts)
+  if (!claimed.length) {
+    return { base: o.base || 'main', dryRun: !!o.dryRun, gateCalls: 0, landings: 0, elapsedMs: 0, results: [], merged: [], failed: [],
+      opusFindings: [], queue: { dequeued: 0, settled: null } }
+  }
+  const pins = Object.fromEntries(claimed.map((c) => [c.branch, c.sha]))
+  const opusReviewShas = Object.fromEntries(claimed.filter((c) => c.opusReviewSha).map((c) => [c.branch, c.opusReviewSha]))
+  let s
+  try {
+    s = await runMergeBatch({ ...o, branches: claimed.map((c) => c.branch), pins, opusReviewShas }, deps)
+  } catch (err) {
+    releaseClaims(claimed, queueOpts)
+    throw err
+  }
+  return { ...s, queue: { dequeued: claimed.length, settled: applyBatchResults(claimed, s.results, queueOpts) } }
 }
 
 async function main(argv) {
   let o
   try { o = parseArgs(argv) } catch (e) { process.stderr.write(`merge-batch: ${e.message}\n${USAGE}`); return 2 }
   if (o.help) { process.stdout.write(USAGE); return 0 }
-  const s = await runMergeBatch(o)
+  const s = o.fromQueue ? await runQueuedBatch(o) : await runMergeBatch(o)
   process.stdout.write(o.json ? `${JSON.stringify(s)}\n` : formatTable(s))
   return s.results.every((r) => ['MERGED', 'WOULD_MERGE', 'NOOP'].includes(r.status)) ? 0 : 1
 }

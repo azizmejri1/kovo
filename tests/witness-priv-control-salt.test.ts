@@ -707,8 +707,13 @@ test('loopback: deleteOneGroup on consumed id settles as preflight_privileged_co
   assert.equal(run.out.rejectedBy, 'witness_replay')
   assert.equal(run.out.nextHint, nextHintFor('privileged_control_rejected'))
   assert.notEqual(run.out.nextHint, nextHintFor('no_such_failure_code'))
-  assert.equal(run.privSends, 1, 'id-only consumed target fails in 1 send with no retry')
-  assert.match(String(run.out.reason), /rejected as org_a_admin \(HTTP 200, not_found/)
+  // A structural GraphQL delete never replays against the probe target: no twin fixture -> fail closed unsent.
+  assert.equal(
+    run.privSends,
+    0,
+    'delete-shaped privileged control is never sent against the target',
+  )
+  assert.match(String(run.out.reason), /as org_a_admin would consume the probe target/)
 
   const reports: Array<{ status?: string; proofGapReason?: string }> = []
   const settled = settleVerifyFindingRejection(

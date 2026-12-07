@@ -7,10 +7,14 @@
  * whose body equals the probe's except the probe's host-marker leaves, swapped for a benign marker-free scalar. When the only
  * same-target candidates differ in marker-bearing leaves but fail that strict swap (e.g. a non-benign replacement), the
  * kernel's resulting `missing_privileged_control` is named `priv_control_marker_conflict` (actionable hint).
- * C26-W2: for a REST DELETE probe, a distinct-entity control is admitted only through the kernel's own
- * `evaluateDisposableTwin` over the host-complete transcript (same template, transcript-attested twin mints).
+ * C26-W2 / R3-05 F6: for a REST DELETE or multiplexed RPC mutation probe, a distinct-entity control is admitted only through
+ * the kernel's own `disposableTwinProbe` + `evaluateDisposableTwin` over the host-complete transcript (same template /
+ * one entity-id body leaf, transcript-attested twin mints).
  */
-import { evaluateDisposableTwin } from '../../kernel/oracles/intra-tenant-rbac-twin.ts'
+import {
+  disposableTwinProbe,
+  evaluateDisposableTwin,
+} from '../../kernel/oracles/intra-tenant-rbac-twin.ts'
 import {
   buildOracleFactGraph,
   normStr,
@@ -112,7 +116,7 @@ export const privControlMarkerConflictReason = (): string =>
   `${PRIV_CONTROL_MARKER_CONFLICT}: every same-operation privileged control differs from the non-REST probe in its host ` +
   'readback-marker body beyond a benign marker-leaf swap; the kernel requires an otherwise identical body and a probe-only marker'
 
-/** Kernel's own disposable-twin predicate for a REST DELETE probe, judged over the host-complete transcript. */
+/** Kernel's own disposable-twin predicate (REST DELETE / RPC mutation probe), judged over the host-complete transcript. */
 function disposableTwinParity<T extends OracleExchangeLike>(
   probe: T,
   transcript: readonly T[] | undefined,
@@ -123,8 +127,7 @@ function disposableTwinParity<T extends OracleExchangeLike>(
     : [...transcript, probe]
   const graph = buildOracleFactGraph(all)
   const pF = graph.exchangesById.get(oracleFactId(probe))
-  if (!graph.integrity.ok || !pF || pF.method !== 'DELETE' || pF.transport !== 'rest')
-    return () => false
+  if (!graph.integrity.ok || !pF || !disposableTwinProbe(pF)) return () => false
   const tenant = normStr(probe.actorTenant)
   return control => {
     const cF = graph.exchangesById.get(oracleFactId(control))

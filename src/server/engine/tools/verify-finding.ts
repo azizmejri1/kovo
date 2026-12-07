@@ -32,6 +32,10 @@ import type { HostFactLog } from '../../host-fact-log.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
 import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import {
+  operationBoundPremises,
+  type HostRestrictedFieldPremise,
+} from '../../verify/compiler/non-authz-mass-assign-premise.ts'
+import {
   hostScriptProofVulnClass,
   isNonAuthzOracle,
   NON_AUTHZ_ORACLE_FAMILY,
@@ -224,9 +228,7 @@ export interface VerifyFindingDeps extends VerifyFindingHostClaimDeps {
   readonly allowedOrigins?: readonly string[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   /** Host-verified restricted-field premises for the `mass_assignment` premise gate (static extractor facts). */
-  readonly restrictedFieldPremises?: Parameters<
-    typeof verifyNonAuthzFinding
-  >[0]['restrictedFieldPremises']
+  readonly restrictedFieldPremises?: readonly HostRestrictedFieldPremise[] // unbound / unverified ones never bind
   /** Phase-0 live Server Actions threaded into the on-demand policy model (`autoResolvedRolePremises`). */
   readonly runtimeServerActions?: VerifyFindingPremiseDeps['runtimeServerActions']
   readonly privilegedPersona?: string
@@ -607,9 +609,7 @@ async function dispatchVerifyFinding(
       transport: deps.transport,
       writerPersonas: lowPrivWriterPersonas(deps.personas),
       writerAuthorityOf: vaultWriterAuthority(deps.personas),
-      ...(deps.restrictedFieldPremises
-        ? { restrictedFieldPremises: deps.restrictedFieldPremises }
-        : {}),
+      restrictedFieldPremises: operationBoundPremises(deps.restrictedFieldPremises),
       ...(deps.runScriptProof ? { runScriptProof: deps.runScriptProof } : {}),
       ...(deps.sink ? { sink: deps.sink } : {}),
       ...(deps.secrets ? { secrets: deps.secrets } : {}),

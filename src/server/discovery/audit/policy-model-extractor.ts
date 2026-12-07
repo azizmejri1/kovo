@@ -25,6 +25,7 @@ import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGu
 import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
 import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape, decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
 import { acceptsTargetInput, namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
+import { cleanlyUnguardedOperation } from './policy-unresolved-callers.ts' // unresolved imported callee: never cleanly unguarded
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameBinder, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
@@ -761,9 +762,8 @@ export function extractPolicyModel(input: {
       const guardTier = schemaGuarded(u) ? 'role_perm' : guardStrengthTierOf(u.guards) // own declarative policy premise
       const tier: GuardStrengthTier = guardTier === 'none' && hasAuthnMarker(linesOf(u.file), u) ? 'authn_only' : guardTier
       guardTierCounts[tier] += 1
-      // Cleanly unguarded only: an opaque deny, an ambiguous binding, or an unproven named guard stays unbound (fail closed).
-      const hint = (tier === 'none' || tier === 'authn_only') && !u.ambiguous && !u.denySignal ? u.routeHint : undefined
-      if (hint && !namesUnprovenGuard(linesOf(u.file) ?? [], u, guardIndex)) unguardedOps.add(canonicalRoleOperationKey(hint))
+      const hint = cleanlyUnguardedOperation(u, tier, callee, () => namesUnprovenGuard(linesOf(u.file) ?? [], u, guardIndex))
+      if (hint) unguardedOps.add(canonicalRoleOperationKey(hint))
       if (tier === 'role_perm' || tier === 'owner_only' || u.ambiguous || u.denySignal || leadIds.has(`${u.file}:${u.start}`)) continue
       const verb = verbOf(u.name), privileged = isPriv(u)
       const sensitivity = privileged ? 'privileged_action' as const : verb === 'read' && PRIV_OBJECT_RE.test(`${u.name} ${u.resource}`) && !SELF_SERVICE_RE.test(u.name) ? 'privileged_read' as const : isMutation(u) ? 'mutation' as const : undefined

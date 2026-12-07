@@ -29,7 +29,8 @@ export interface PolicyModelOperations {
     readonly routeHint?: string
     readonly guardStrengthTier: string
   }>
-  /** Canonical keys of every route-bound handler extracted with no restricting guard (no deny / ambiguity signal). */
+  /** Canonical keys of every route-bound handler extracted with no restricting guard (no deny / ambiguity signal, no
+   * unproven named guard, no unresolved imported callee). When present it is the ONE authoritative unguarded set. */
   readonly unguardedOperations?: readonly string[]
 }
 
@@ -40,6 +41,13 @@ const DYNAMIC_PARAM_SEG_RE = /^(?::[A-Za-z_]\w*|\{[^}]+\}|\[\[?(?:\.\.\.)?[^\]]+
 const UNRESTRICTED_TIERS: ReadonlySet<string> = new Set(['none', 'authn_only'])
 /** The extractor's guard tier for a restricting guard that names no privileged role (`policy-model-extractor.ts`). */
 const WEAK_PERM_TIER = 'weak_perm'
+/** tRPC carries queries on `GET` and mutations on `POST`; the procedure path alone identifies the RPC. */
+const TRPC_WIRE_METHODS: ReadonlySet<string> = new Set(['GET', 'POST'])
+/** Method parity of a tRPC operation key against a probe: `ANY`, the same method, or either tRPC wire method. */
+export const trpcMethodParity = (keyMethod: string, probeMethod: string): boolean =>
+  keyMethod === 'ANY' ||
+  keyMethod === probeMethod ||
+  (TRPC_WIRE_METHODS.has(keyMethod) && TRPC_WIRE_METHODS.has(probeMethod))
 
 /** Concrete id-shaped value: digit-bearing, not a `v1` / `v2.1` version tag (the kernel's lattice-subject shape, no vocabulary). */
 export function isConcreteIdValue(v: string): boolean {
@@ -125,7 +133,7 @@ export function operationKeyMatchesProbe(
     if (!m) return false
     const pMethod = m[1]?.toUpperCase(),
       pProc = m[2]!.trim()
-    if (pMethod && pMethod !== 'ANY' && pMethod !== probeReq.key.method) return false
+    if (pMethod && !trpcMethodParity(pMethod, probeReq.key.method)) return false
     return trpcProcMatches(pProc, probeProc, hintRes)
   }
   if (probeReq.transport === 'jsonrpc' || probeReq.transport === 'ws') {
@@ -162,8 +170,10 @@ export const premiseMatchesProbe = (p: IntraTenantRolePremise, probeReq: Decoded
   )
 
 /** Read-only operation index of one extracted policy model: every role premise is guarded; route-bound handlers whose guard tier
- * carries no restricting guard (tier leads plus `unguardedOperations`, e.g. unguarded plain reads that are never tier leads) are
- * unguarded (a weak permission guard still restricts, so it stays guarded; guarded always wins). */
+ * carries no restricting guard are unguarded (a weak permission guard still restricts, so it stays guarded; guarded always wins).
+ * The unguarded side is the extractor's `unguardedOperations` (which also covers unguarded plain reads that are never tier leads
+ * and already drops unproven named guards / unresolved imported callees); a model without it falls back to unrestricted-tier
+ * leads. A tier lead is never unguarded on its own when that list is present (fail closed: it stays `op_unbound`). */
 export function buildPolicyOperationIndex(
   model: PolicyModelOperations | null | undefined,
 ): PolicyOperationIndex {
@@ -177,7 +187,8 @@ export function buildPolicyOperationIndex(
     const key = lead.routeHint?.trim()
     if (!key) continue
     const unrestricted = UNRESTRICTED_TIERS.has(lead.guardStrengthTier)
-    ;(unrestricted ? unguarded : guarded).add(key)
+    if (!unrestricted) guarded.add(key)
+    else if (!model.unguardedOperations) unguarded.add(key)
     if (lead.guardStrengthTier === WEAK_PERM_TIER) weak.add(key)
     else if (!unrestricted) stronger.add(key)
   }

@@ -8,15 +8,18 @@ import {
   fchmodSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
+  statfsSync,
   unlinkSync,
   writeSync,
 } from 'node:fs'
 import type { Stats } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseUnifiedDiff } from '../../unified-diff.ts'
 
@@ -39,7 +42,70 @@ function shouldSkipCopy(name: string, isDir: boolean): boolean {
   return EXCLUDED_FILE_PATTERNS.some(pattern => pattern.test(name))
 }
 
-export function copySanitizedRepo(srcDir: string, destDir: string, rootReal: string): void {
+/** Linux `statfs(2)` f_type of a RAM-backed tmpfs mount (`TMPFS_MAGIC`, linux/magic.h). */
+const TMPFS_FS_TYPE = 0x01021994
+
+/**
+ * Disk-backed Kovo scratch root (`~/.cache/kovo/tmp`, owner-only). Lab repo staging, Gate-6 patch
+ * work/backup trees and crash-recovery records live here instead of the RAM-backed `/tmp` tmpfs, so a
+ * multi-GB monorepo never competes with the lab containers for host memory.
+ */
+export function resolveKovoTmpDir(home: string = homedir()): string {
+  const dir = join(home, '.cache', 'kovo', 'tmp')
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? 'mkdir failed'
+    throw new Error(
+      `Kovo scratch directory ${dir} is not writable (${code}); point HOME at a writable disk.`,
+    )
+  }
+  return dir
+}
+
+/** I/O accounting for one staged tree: `reflinked` files share extents with the source (btrfs/xfs CoW). */
+interface RepoStageStats {
+  files: number
+  bytes: number
+  reflinked: number
+  copied: number
+  /** errno of the first refused reflink; the rest of the tree uses a plain copy. */
+  reflinkFallbackCode?: string
+}
+
+function newRepoStageStats(): RepoStageStats {
+  return { files: 0, bytes: 0, reflinked: 0, copied: 0 }
+}
+
+/** CoW reflink copy (`COPYFILE_FICLONE_FORCE`) with a transparent counted fallback to a plain copy. */
+function copyFileCow(srcPath: string, dstPath: string, size: number, stats: RepoStageStats): void {
+  stats.files += 1
+  stats.bytes += size
+  if (stats.reflinkFallbackCode === undefined) {
+    try {
+      copyFileSync(srcPath, dstPath, fsConstants.COPYFILE_FICLONE_FORCE)
+      stats.reflinked += 1
+      return
+    } catch (err) {
+      stats.reflinkFallbackCode = (err as NodeJS.ErrnoException).code ?? 'reflink_failed'
+    }
+  }
+  copyFileSync(srcPath, dstPath, fsConstants.COPYFILE_FICLONE)
+  stats.copied += 1
+}
+
+/** Bytes of `dir`'s tree held in RAM: the staged size when `dir` sits on tmpfs, else 0. */
+function tmpfsResidentBytes(dir: string, stagedBytes: number): number {
+  return statfsSync(dir).type === TMPFS_FS_TYPE ? stagedBytes : 0
+}
+
+/** Symlink-free CoW copy of a tree; `sanitize` also drops VCS/credential directories and secret files. */
+export function copyTreeCow(
+  srcDir: string,
+  destDir: string,
+  opts: { sanitize: boolean },
+  stats: RepoStageStats = newRepoStageStats(),
+): RepoStageStats {
   mkdirSync(destDir, { recursive: true, mode: 0o755 })
   // Ensure world-readable directory traversal so --cap-drop ALL (no CAP_DAC_OVERRIDE) containers can read /app.
   chmodSync(destDir, 0o755)
@@ -47,25 +113,43 @@ export function copySanitizedRepo(srcDir: string, destDir: string, rootReal: str
     const srcPath = join(srcDir, entry)
     const dstPath = join(destDir, entry)
     const st = lstatSync(srcPath)
-    if (st.isSymbolicLink()) {
-      try {
-        const targetReal = realpathSync(srcPath)
-        const rel = relative(rootReal, targetReal)
-        if (rel.startsWith('..') || rel.includes(`${sep}..${sep}`)) continue
-      } catch {
-        continue
-      }
-      continue
-    }
     if (st.isDirectory()) {
-      if (shouldSkipCopy(entry, true)) continue
-      copySanitizedRepo(srcPath, dstPath, rootReal)
+      if (opts.sanitize && shouldSkipCopy(entry, true)) continue
+      copyTreeCow(srcPath, dstPath, opts, stats)
     } else if (st.isFile()) {
-      if (shouldSkipCopy(entry, false)) continue
-      copyFileSync(srcPath, dstPath)
+      if (opts.sanitize && shouldSkipCopy(entry, false)) continue
+      copyFileCow(srcPath, dstPath, st.size, stats)
       chmodSync(dstPath, st.mode & 0o111 ? 0o755 : 0o644)
     }
   }
+  return stats
+}
+
+/** Sanitized, symlink-free CoW copy of a target repository (symlinks are never staged). */
+function copySanitizedRepo(srcDir: string, destDir: string): RepoStageStats {
+  return copyTreeCow(srcDir, destDir, { sanitize: true })
+}
+
+/** Telemetry detail for `lab.sandbox_staged` / Gate-6 staging: proves the copy stayed off tmpfs. */
+export function repoStageDetail(dir: string, stats: RepoStageStats): Record<string, unknown> {
+  return {
+    files: stats.files,
+    bytes: stats.bytes,
+    reflinked: stats.reflinked,
+    copied: stats.copied,
+    ...(stats.reflinkFallbackCode ? { reflinkFallbackCode: stats.reflinkFallbackCode } : {}),
+    tmpfsBytes: tmpfsResidentBytes(dir, stats.bytes),
+  }
+}
+
+/** Stage a sanitized CoW copy of `repoReal` under the disk-backed scratch root. */
+export function stageSanitizedRepo(
+  repoReal: string,
+  prefix: string,
+  scratchRoot: string = resolveKovoTmpDir(),
+): { dir: string; detail: Record<string, unknown> } {
+  const dir = mkdtempSync(join(scratchRoot, prefix))
+  return { dir, detail: repoStageDetail(dir, copySanitizedRepo(repoReal, dir)) }
 }
 
 /** lstat that treats a missing entry as absent but surfaces every other failure as unsafe. */

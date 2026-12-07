@@ -24,6 +24,7 @@ import {
   type RepoSourceIndex,
 } from '../discovery/audit/data-access-obligations.ts'
 import { walkRelRoots } from '../discovery/audit/sink-callgraph-binder.ts'
+import { projectStaticSurfaceIndex } from '../discovery/audit/sink-digest.ts'
 import { collectPhpFieldAuthorityFacts } from '../discovery/audit/orm-adapters/php-laravel-eloquent.ts'
 import {
   collectGoFieldAuthorityFacts,
@@ -63,6 +64,7 @@ import type { ScaCorrelationResult } from '../engine/sca-config-correlator.ts'
 import { acquireStaticRouteProjection } from '../engine/static-route-projection.ts'
 import { resolveDataAccessObligationScanBudgets } from '../run-safety-budgets.ts'
 import { readLabProvisioning } from '../runtime/lab/lab-persona-provisioner.ts'
+import { bindRunFunnelLedger } from '../storage/repos/run-funnel-ledger.ts'
 import type { Run } from '../store.ts'
 import {
   buildHostRolePremisesFromPolicy,
@@ -144,7 +146,8 @@ export function buildSessionStaticSurface(
   input: BuildSessionStaticSurfaceInput,
 ): SessionStaticSurface {
   const { graph, run, assignmentId, repoDir } = input
-  if (!repoDir || graph.signal.aborted) return emptySurface()
+  const funnel = bindRunFunnelLedger(run.id, graph.storage) // the swarm's unit ledger flushes through it (black-box too)
+  if (!repoDir || graph.signal.aborted) return { ...emptySurface(), release: funnel.release }
   const event = (kind: string, message: string, detail: Record<string, unknown>): void => {
     graph.storage.event(run.id, kind, message, { assignmentId, ...detail })
   }
@@ -336,6 +339,7 @@ export function buildSessionStaticSurface(
     graph.signal.removeEventListener('abort', onRunAbort)
     scaAbort.abort()
     releaseProjection?.()
+    funnel.release()
   }
   const serverActions = pairStaticServerActions(actions, routeIr)
   const surface: SessionStaticSurface = {
@@ -354,6 +358,8 @@ export function buildSessionStaticSurface(
     sca,
     release,
   }
+  const staticIndex = projectStaticSurfaceIndex(routeIrStage.value, sinkReport, premiseIndex)
+  funnel.persistStaticSurface(staticIndex, event)
   event('session.static_surface.built', 'Run session static surface built', {
     ...repoCoverage(repoDir, routeIr),
     routeIrRecords: routeIr.length,

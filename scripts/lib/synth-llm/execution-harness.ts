@@ -131,15 +131,37 @@ export interface SynthExecutionResult {
 const V9_WORKER_TITLE = 'Option 7 v9 Engine'
 const TERMINAL = new Set(['complete', 'failed', 'stopped', 'budget_paused'])
 
-async function waitTerminal(
-  storage: Store,
+/** Finite ceiling for a run that keeps making progress, as a multiple of the idle `timeoutMs`. */
+const PROGRESS_CEILING_FACTOR = 6
+const PROGRESS_PROBE_MS = 250
+
+/**
+ * Wait for a terminal run status. `timeoutMs` is an IDLE budget: it restarts whenever the run appends events, so a
+ * CPU-starved run (oversubscribed CI host) that is still progressing is not scored mid-flight as a spurious
+ * `I3:non_terminal_status`, while a hung run (no new events) still fails after `timeoutMs`. A progressing run is
+ * bounded by `PROGRESS_CEILING_FACTOR * timeoutMs` wall time.
+ */
+export async function waitSynthRunTerminal(
+  storage: Pick<Store, 'client' | 'run'>,
   runId: string,
   timeoutMs: number,
 ): Promise<ReturnType<Store['run']>> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  const progress = storage.client.prepare('SELECT COUNT(*) AS n FROM events WHERE run_id = ?')
+  const eventCount = () => Number((progress.get(runId) as { n: number } | undefined)?.n ?? 0)
+  const started = Date.now()
+  const ceiling = started + timeoutMs * PROGRESS_CEILING_FACTOR
+  let idleDeadline = started + timeoutMs
+  let lastCount = eventCount()
+  const probeMs = Math.max(1, Math.min(PROGRESS_PROBE_MS, Math.floor(timeoutMs / 4)))
+  let nextProbe = started + probeMs
+  for (let now = started; now < idleDeadline && now < ceiling; now = Date.now()) {
     const cur = storage.run(runId)
     if (TERMINAL.has(cur.status)) return cur
+    if (now >= nextProbe) {
+      nextProbe = now + probeMs
+      const count = eventCount()
+      if (count !== lastCount) [lastCount, idleDeadline] = [count, now + timeoutMs]
+    }
     await delay(20)
   }
   return storage.run(runId)
@@ -340,7 +362,7 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
       runtime,
     })
     execution.start()
-    const run = await waitTerminal(storage, setup.runId, input.timeoutMs ?? 20_000)
+    const run = await waitSynthRunTerminal(storage, setup.runId, input.timeoutMs ?? 20_000)
     const elapsedMs = Date.now() - started
     await stopExecution(execution as never)
     execution = null

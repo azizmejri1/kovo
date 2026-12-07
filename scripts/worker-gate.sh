@@ -40,6 +40,8 @@
 #                                        # incremental tsc; NO fast suites, NO vite build. Never
 #                                        # authoritative: merge-stream.sh always runs the full gate.
 #   KOVO_GATE_FULL=1 scripts/worker-gate.sh  # forces full fast gate (disables narrow scoping)
+#   scripts/worker-gate.sh --shard <k>/<n>   # gate shard: fast-test shard k/n (static/tsc/unwired only on k=1)
+#   scripts/worker-gate.sh --sharded-nodes   # 2-node sharded gate (KOVO_GATE_SHARD_NODES=2, remote-sharded-gate.mjs)
 #   scripts/worker-gate.sh --scope=graph     # opt-in reverse-import-graph scoping (KOVO_GATE_GRAPH_SCOPE=1)
 #
 # Fail-fast (full mode): static checks, tsc, and check-unwired run concurrently with the fast
@@ -79,6 +81,9 @@ PRINT_PARALLELISM=0
 PREFLIGHT=0
 GRAPH_SCOPE="${KOVO_GATE_GRAPH_SCOPE:-0}"
 SLICE_ARGS=()
+GATE_SHARD=""
+SHARD_NODES="${KOVO_GATE_SHARD_NODES:-0}"
+ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --full) FULL=1; FORCE_FULL_SCOPE=1; shift;;
@@ -89,6 +94,8 @@ while [[ $# -gt 0 ]]; do
     --app|--class|--seed|--split) SLICE_ARGS+=("$1" "${2:?}"); shift 2;;
     --print-static-checks) PRINT_STATIC_CHECKS=1; shift;;
     --print-parallelism) PRINT_PARALLELISM=1; shift;;
+    --shard) GATE_SHARD="${2:?--shard requires <k>/<n>}"; shift 2;;
+    --sharded-nodes) SHARD_NODES=2; shift;;
     -h|--help) sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d'; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
@@ -97,6 +104,13 @@ done
 if (( PREFLIGHT == 1 )) && (( FULL == 1 || ${#SLICE_ARGS[@]} > 0 )); then
   echo "worker-gate: --preflight cannot be combined with --full or a targeted slice" >&2
   exit 2
+fi
+SHARD_K=1
+if [[ -n "$GATE_SHARD" ]]; then
+  [[ "$GATE_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && (( BASH_REMATCH[1] <= BASH_REMATCH[2] )) \
+    && (( PREFLIGHT == 0 && FULL == 0 && ${#SLICE_ARGS[@]} == 0 )) \
+    || { echo "worker-gate: --shard needs <k>/<n> (1 <= k <= n) and no --preflight/--full/slice" >&2; exit 2; }
+  SHARD_K="${BASH_REMATCH[1]}"
 fi
 
 cd "$ROOT"
@@ -256,8 +270,9 @@ gate_parallelism_plan() {
   if [[ -n "${KOVO_FAST_TEST_JOBS:-}" ]]; then
     GATE_FAST_JOBS="$KOVO_FAST_TEST_JOBS"
     GATE_FAST_JOBS_SOURCE="env"
-  elif (( GATE_LOW_CPU == 1 )); then
-    reserve=$(( cpus / 4 ))
+  elif (( GATE_LOW_CPU == 1 )) || [[ "${KOVO_POOL_REMOTE:-0}" == "1" && "${KOVO_POOL_JOB_KIND:-}" == *-gate ]]; then
+    # Gate leased on a headless pool node (pool-exec env): min(24, cpus - 4), still <= 1 job / 1.5 GiB.
+    reserve=$(( cpus / 4 )); (( GATE_LOW_CPU == 1 )) || reserve=4
     (( reserve >= 1 )) || reserve=1
     GATE_FAST_JOBS=$(( cpus - reserve ))
     (( GATE_FAST_JOBS >= 2 )) || GATE_FAST_JOBS=2
@@ -265,7 +280,7 @@ gate_parallelism_plan() {
     mem_jobs=$(( mem / 1536 ))
     (( mem_jobs >= 1 )) || mem_jobs=1
     (( GATE_FAST_JOBS <= mem_jobs )) || GATE_FAST_JOBS="$mem_jobs"
-    GATE_FAST_JOBS_SOURCE="low-cpu-guard"
+    GATE_FAST_JOBS_SOURCE="low-cpu-guard"; (( GATE_LOW_CPU == 1 )) || GATE_FAST_JOBS_SOURCE="headless-pool-node"
   else
     GATE_FAST_JOBS=""
     GATE_FAST_JOBS_SOURCE="run-fast-tests-default"
@@ -293,14 +308,18 @@ if (( PRINT_PARALLELISM == 1 )); then
     "${GATE_TSC_HEAP_MB:-null}" "$GATE_TSC_HEAP_SOURCE"
   exit 0
 fi
-if [[ "$GATE_FAST_JOBS_SOURCE" == "low-cpu-guard" ]]; then
-  export KOVO_FAST_TEST_JOBS="$GATE_FAST_JOBS"
-fi
+[[ "$GATE_FAST_JOBS_SOURCE" =~ ^(low-cpu-guard|headless-pool-node)$ ]] && export KOVO_FAST_TEST_JOBS="$GATE_FAST_JOBS"
 
 if (( PRINT_STATIC_CHECKS == 1 )); then
   static_checks_declare
   printf '%s\n' "${STATIC_SPECS[@]}"
   exit 0
+fi
+# 2-node sharded gate: hand the whole run to the orchestrator (it re-invokes this script per shard with
+# KOVO_GATE_SHARD_CHILD=1, or once unsharded when fewer than 2 pool nodes are eligible).
+if [[ "$SHARD_NODES" == "2" && -z "$GATE_SHARD" && "${KOVO_GATE_SHARD_CHILD:-0}" != "1" && -f scripts/lib/remote-sharded-gate.mjs ]] \
+  && (( PRINT_PLAN == 0 && PREFLIGHT == 0 && FULL == 0 && ${#SLICE_ARGS[@]} == 0 )); then
+  exec node scripts/lib/remote-sharded-gate.mjs "${ORIG_ARGS[@]}"
 fi
 
 # Guard the coordinator's primary checkout on main: a subagent writing here instead of its worktree
@@ -326,12 +345,10 @@ SCOPE_PLAN_JSON="$(
 const { execFileSync, spawnSync } = require('node:child_process');
 const { existsSync, lstatSync, readFileSync, readdirSync } = require('node:fs');
 const { join } = require('node:path');
-
 const root = process.env.ROOT_DIR || process.cwd();
 const forceFull = process.env.FORCE_FULL_SCOPE === '1';
 const sliceCount = Number(process.env.SLICE_COUNT || '0');
 const explicitBase = (process.env.KOVO_GATE_BASE_REF || process.env.KOVO_CONTRACT_BASE || '').trim();
-
 function git(...args) {
   return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd: root,
@@ -339,7 +356,6 @@ function git(...args) {
     stdio: ['ignore', 'pipe', 'ignore'],
   }).trim();
 }
-
 function gitOk(...args) {
   try {
     return git(...args);
@@ -347,7 +363,6 @@ function gitOk(...args) {
     return null;
   }
 }
-
 function fullPlan(reason, extra = {}) {
   return {
     mode: 'full',
@@ -361,7 +376,6 @@ function fullPlan(reason, extra = {}) {
     ...(extra.graphEligible ? { graphEligible: true } : {}),
   };
 }
-
 // A FULL verdict caused only by the changed PATHS (not forced/slice/git/base failures) may be
 // re-planned by the opt-in reverse-import graph (`scripts/lib/test-impact.ts` re-applies every
 // fail-closed rule itself). Any selector failure keeps the FULL plan.
@@ -405,7 +419,6 @@ function applyGraphScope(plan) {
     },
   };
 }
-
 function classify() {
   if (forceFull) {
     return fullPlan('forced full gate (KOVO_GATE_FULL=1 or --full)');
@@ -413,7 +426,6 @@ function classify() {
   if (sliceCount > 0) {
     return fullPlan('targeted slice requested');
   }
-
   let baseSha = null;
   if (explicitBase) {
     baseSha = gitOk('rev-parse', '--verify', `${explicitBase}^{commit}`);
@@ -436,7 +448,6 @@ function classify() {
       return fullPlan('base commit could not be determined');
     }
   }
-
   const changedSet = new Set();
   const addLines = (raw) => {
     if (!raw) return;
@@ -445,7 +456,6 @@ function classify() {
       if (f) changedSet.add(f);
     }
   };
-
   // Committed diff against base (two-dot when baseSha is ancestor of HEAD, else merge-base diff).
   let committedDiff = null;
   if (gitOk('merge-base', '--is-ancestor', baseSha, 'HEAD') !== null) {
@@ -457,7 +467,6 @@ function classify() {
     return fullPlan('failed to compute git diff against base', { baseRef: baseSha });
   }
   addLines(committedDiff);
-
   // Staged, unstaged, and untracked non-ignored working-tree changes.
   // Ignore ephemeral directory symlinks (`node_modules`, `worker/node_modules`, `build`)
   // created by `merge-stream.sh`/worktree setups (git's trailing-slash `.gitignore` rules
@@ -483,12 +492,10 @@ function classify() {
       changedSet.add(f);
     }
   }
-
   const changedFiles = [...changedSet].sort();
   if (changedFiles.length === 0) {
     return fullPlan('empty changed-file list', { baseRef: baseSha, changedFiles });
   }
-
   // Load confirmation-kernel manifest if present (fail-closed guard).
   const kernelFiles = new Set();
   const manifestPath = join(root, 'scripts', 'kernel-manifest.json');
@@ -504,7 +511,6 @@ function classify() {
       return fullPlan('failed to parse scripts/kernel-manifest.json', { baseRef: baseSha, changedFiles });
     }
   }
-
   const DENIED_PREFIXES = [
     'src/',
     'scripts/',
@@ -526,12 +532,10 @@ function classify() {
   const ALLOWED_NON_CODE_ROOT_RE = /^(?:[^/]+\.md|LICENSE(?:\.[^/]+)?|\.gitignore|\.dockerignore|\.env\.example|\.editorconfig|\.gitattributes|\.nvmrc|\.node-version|CODEOWNERS|CITATION\.cff)$/i;
   const NON_CODE_DIR_PREFIXES = ['.github/', 'docs/', 'plans/', '.agents/', '.opencode/'];
   const NON_CODE_MARKDOWN_RE = /\.md$/i;
-
   const touchedTests = [];
   const nonCodeFiles = [];
   let hasTsFiles = false;
   let touchesArchitectureDoc = false;
-
   for (const f of changedFiles) {
     if (kernelFiles.has(f)) {
       return fullPlan(`touches confirmation-kernel file: ${f}`, { baseRef: baseSha, changedFiles });
@@ -553,7 +557,6 @@ function classify() {
       hasTsFiles = true;
       continue;
     }
-
     // Strict allowlist for non-code paths. Agent skill/hook docs (`.agents/**`, `.opencode/**`)
     // and Markdown anywhere else are non-code; Markdown under a DENIED_PREFIXES root (notably the
     // runtime prompt skills `src/skills/*.md`, and benchmark/local-lab specs read by harnesses)
@@ -564,7 +567,6 @@ function classify() {
       (inAllowedNonCodeDir && !CODE_EXT_RE.test(f)) ||
       ALLOWED_NON_CODE_ROOT_RE.test(f) ||
       NON_CODE_MARKDOWN_RE.test(f);
-
     if (!isAllowedNonCode) {
       return fullPlan(`path outside narrow allowlist: ${f}`, { baseRef: baseSha, changedFiles });
     }
@@ -573,7 +575,6 @@ function classify() {
     }
     nonCodeFiles.push(f);
   }
-
   // Doc-pinned suites: a narrow non-code diff still runs (scoped, no tsc) every top-level
   // tests/*.test.ts that reads a touched non-code file by literal path (`'.agents/skills/x/SKILL.md'`)
   // or by path segments (`join(ROOT, '.agents', 'skills', 'x', 'SKILL.md')`), so a doc/skill edit can
@@ -606,7 +607,6 @@ function classify() {
     }
   }
   const scopedTestFiles = [...touchedTests, ...docPinnedTests];
-
   // Note on check-unwired.ts: it scans `src/`, `scripts/`, `worker/`, `tests/`, `scripts/unwired-baseline.json`,
   // and `ARCHITECTURE.md`; its pass/fail verdict only depends on `src/`, `scripts/`, `worker/`,
   // `scripts/unwired-baseline.json`, and `ARCHITECTURE.md` (tests/** never change cycles, unwired exports, or
@@ -625,7 +625,6 @@ function classify() {
     docPinnedTestFiles: docPinnedTests,
   };
 }
-
 process.stdout.write(JSON.stringify(applyGraphScope(classify())));
 EOF
 )"
@@ -663,6 +662,9 @@ if (( PREFLIGHT == 1 )); then
   # check-prod-deps still runs and scans build/server/** only when it already exists.
   FAST_TEST_MODE="skip"
 fi
+# Secondary gate shard: only its fast-test shard; shard 1 owns static/trailer/tsc/unwired/prod-deps (+ any scoped set).
+SKIP_WHY=""; (( SHARD_K == 1 )) || { RUN_TSC=0; RUN_UNWIRED=0; SKIP_WHY="owned by gate shard 1"; }
+(( SHARD_K == 1 )) || [[ "$FAST_TEST_MODE" == "full" ]] || FAST_TEST_MODE="skip"
 
 gate_t0="$(date +%s)"
 fail=0
@@ -711,9 +713,8 @@ phase_summary() {
 step "gate scope"
 echo "mode=${SCOPE_MODE} (${SCOPE_REASON})"
 echo "parallelism: cpus=${GATE_CPUS} mem=${GATE_MEM_MB}MB ci=${GATE_CI} low_cpu=${GATE_LOW_CPU} fast_jobs=${GATE_FAST_JOBS:-auto} (${GATE_FAST_JOBS_SOURCE}) tsc_heap=${GATE_TSC_HEAP_MB:-inherit}MB (${GATE_TSC_HEAP_SOURCE})"
-if (( PREFLIGHT == 1 )); then
-  echo "preflight=1 (static + trailer + tsc + unwired only; fast suites and vite build skipped; NOT a merge gate)"
-fi
+[[ -z "$GATE_SHARD" ]] || echo "worker-gate shard: ${GATE_SHARD} (static/tsc/unwired run only on shard 1)"
+(( PREFLIGHT == 1 )) && echo "preflight=1 (static + trailer + tsc + unwired only; fast suites and vite build skipped; NOT a merge gate)"
 
 GATE_LOG_DIR="$(mktemp -d "${TMPDIR}/kovo-worker-gate-XXXXXX")"
 
@@ -788,6 +789,8 @@ static_checks_launch() {
 }
 static_checks_report() {
   local i rc rcf static_failed=0 static_passed=0
+  (( SHARD_K == 1 )) || { step "static checks"; echo "SKIPPED (${SKIP_WHY})"; }
+  (( SHARD_K == 1 )) || { phase_record SKIPPED "static checks (${SKIP_WHY})"; return 0; }
   for i in "${!STATIC_LABELS[@]}"; do
     rc="${CHK_RC[static-$i]:-}"
     rcf="$GATE_LOG_DIR/static-$i.rc"
@@ -927,11 +930,20 @@ tsc_validate_local_buildinfo() {
   return 0
 }
 
+# Warm reuse (`.sha` = commit last typechecked at): a valid local buildinfo stamped at an ancestor of HEAD that descends
+# from the seed's stamp is at least as warm as the seed, so a newer-mtime seed never clobbers it (unstamped: mtime rule).
+tsc_local_warm() {
+  local l s
+  l="$(head -n1 "${TSC_LOCAL_BUILDINFO}.sha" 2>/dev/null)"; s="$(head -n1 "${TSC_CACHE_FILE}.sha" 2>/dev/null)"
+  [[ "$l" =~ ^[0-9a-f]{40}$ && "$s" =~ ^[0-9a-f]{40}$ ]] && tsc_buildinfo_valid "$TSC_LOCAL_BUILDINFO" || return 1
+  git merge-base --is-ancestor "$l" HEAD 2>/dev/null && git merge-base --is-ancestor "$s" "$l" 2>/dev/null
+}
+tsc_should_seed() {
+  [[ -f "$TSC_CACHE_FILE" ]] && [[ ! -f "$TSC_LOCAL_BUILDINFO" || "$TSC_CACHE_FILE" -nt "$TSC_LOCAL_BUILDINFO" ]] && ! tsc_local_warm
+}
 run_typecheck_incremental() {
   # Heap for tsc only (never leaks into the static checks / fast suites); see gate_parallelism_plan.
-  if [[ -n "${GATE_TSC_HEAP_MB:-}" ]]; then
-    export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=${GATE_TSC_HEAP_MB}"
-  fi
+  [[ -n "${GATE_TSC_HEAP_MB:-}" ]] && export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=${GATE_TSC_HEAP_MB}"
   if [[ "$TSC_INCREMENTAL" == "0" ]]; then
     npm run check
     return $?
@@ -945,11 +957,11 @@ run_typecheck_incremental() {
   # A degenerate seed (no TS `version` or an EMPTY `fileNames`, e.g. a test fixture stub promoted into
   # the host cache) is rejected WITHOUT touching a valid local buildinfo: it used to replace a warm
   # local cache and force a cold ~35-50s typecheck on every gate.
-  if [[ -f "$TSC_CACHE_FILE" ]] && [[ ! -f "$TSC_LOCAL_BUILDINFO" || "$TSC_CACHE_FILE" -nt "$TSC_LOCAL_BUILDINFO" ]]; then
+  if tsc_should_seed; then
+    rm -f "${TSC_LOCAL_BUILDINFO}.sha"
     node - "$ROOT" "$TSC_CACHE_FILE" "$TSC_LOCAL_BUILDINFO" <<'EOF' 2>/dev/null || tsc_validate_local_buildinfo
 const fs = require('node:fs');
 const path = require('node:path');
-
 const [rootDir, seedFile, localFile] = process.argv.slice(2);
 const raw = fs.readFileSync(seedFile, 'utf8');
 const data = JSON.parse(raw);
@@ -957,14 +969,12 @@ if (!data || typeof data !== 'object' || !Array.isArray(data.fileNames) || data.
     || typeof data.version !== 'string' || data.version.length === 0) {
   process.exit(1);
 }
-
 const localDir = path.dirname(localFile);
 const toPosix = (p) => p.split(path.sep).join('/');
 const nmPath = path.join(rootDir, 'node_modules');
 const wnmPath = path.join(rootDir, 'worker', 'node_modules');
 const nmRel = fs.existsSync(nmPath) ? toPosix(path.relative(localDir, fs.realpathSync(nmPath))) : null;
 const wnmRel = fs.existsSync(wnmPath) ? toPosix(path.relative(localDir, fs.realpathSync(wnmPath))) : null;
-
 if (nmRel || wnmRel) {
   data.fileNames = data.fileNames.map((entry) => {
     if (typeof entry !== 'string') return entry;
@@ -979,7 +989,6 @@ if (nmRel || wnmRel) {
     return entry;
   });
 }
-
 const tmpFile = `${localFile}.tmp.${process.pid}`;
 fs.writeFileSync(tmpFile, JSON.stringify(data));
 fs.renameSync(tmpFile, localFile);
@@ -1020,14 +1029,10 @@ watch_check() {
 
 # A synchronous wiring-invariant failure above is already a static failure: do not even start
 # the fast suites (fail-fast), but still run every other static check so all issues are printed.
-if (( fail != 0 )); then
-  FAILFAST_REASON="wiring invariant"
-fi
+(( fail != 0 )) && FAILFAST_REASON="wiring invariant"
 
 if (( RUN_TSC == 1 )); then
-  if [[ "$TSC_INCREMENTAL" != "0" && -f "$TSC_CACHE_FILE" ]] && [[ ! -f "$TSC_LOCAL_BUILDINFO" || "$TSC_CACHE_FILE" -nt "$TSC_LOCAL_BUILDINFO" ]]; then
-    TSC_SEEDED=1
-  fi
+  [[ "$TSC_INCREMENTAL" != "0" ]] && tsc_should_seed && TSC_SEEDED=1
   bg_launch "$GATE_LOG_DIR/tsc.log" "$GATE_LOG_DIR/tsc.rc" run_typecheck_incremental
   tsc_pid=$BG_LAST_PID
   watch_check tsc "typecheck" "$tsc_pid" "$GATE_LOG_DIR/tsc.rc"
@@ -1050,13 +1055,13 @@ if [[ "$FAST_TEST_MODE" == "scoped" ]]; then
   for tf in "${SCOPED_TEST_FILES[@]}"; do
     FAST_SEL_ARGS+=(--file "$tf")
   done
+elif [[ -n "$GATE_SHARD" ]]; then
+  FAST_SEL_ARGS=(--shard "$GATE_SHARD")
 fi
 FAST_NOW_ARGS=("${FAST_SEL_ARGS[@]}")
 FAST_RUN_NOW=0
 FAST_RUN_LATE=0
-if [[ "$FAST_TEST_MODE" == "full" ]] || [[ "$FAST_TEST_MODE" == "scoped" && ${#SCOPED_TEST_FILES[@]} -gt 0 ]]; then
-  FAST_RUN_NOW=1
-fi
+[[ "$FAST_TEST_MODE" == "full" ]] || [[ "$FAST_TEST_MODE" == "scoped" && ${#SCOPED_TEST_FILES[@]} -gt 0 ]] && FAST_RUN_NOW=1
 
 # Partition the selected suites into build consumers (late) and everything else (now). A full
 # run first takes the whole-corpus inventory (`--check-only --shard 1/1`): that pass performs the
@@ -1067,7 +1072,7 @@ fast_partition_for_prebuild() {
   local list="$GATE_LOG_DIR/fast-selected.files" tf
   local early="$GATE_LOG_DIR/fast-now.files" late="$GATE_LOG_DIR/fast-late.files"
   if [[ "$FAST_TEST_MODE" == "full" ]]; then
-    bash scripts/run-fast-tests.sh --check-only --json --shard 1/1 --quarantine tests/QUARANTINE.json \
+    bash scripts/run-fast-tests.sh --check-only --json --shard "${GATE_SHARD:-1/1}" --quarantine tests/QUARANTINE.json \
       >"$GATE_LOG_DIR/fast-inventory.json" 2>"$GATE_LOG_DIR/fast-inventory.err" || return 1
     node -e '
       const j = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
@@ -1122,15 +1127,13 @@ prebuild_harvest() {
     if (( FAST_RUN_LATE == 1 )); then FAST_LATE_SKIPPED=1; fi
     return 0
   fi
-  if [[ ! -s "$GATE_LOG_DIR/build.rc" ]] && kill -0 "$PREBUILD_PID" 2>/dev/null; then
-    return 0
-  fi
+  [[ ! -s "$GATE_LOG_DIR/build.rc" ]] && kill -0 "$PREBUILD_PID" 2>/dev/null && return 0
   wait "$PREBUILD_PID" 2>/dev/null
   if [[ -s "$GATE_LOG_DIR/build.rc" ]]; then PREBUILD_RC="$(<"$GATE_LOG_DIR/build.rc")"; else PREBUILD_RC="125"; fi
   PREBUILD_STATE="done"
   PREBUILD_DONE_S="$(date +%s)"
-  bg_launch "$GATE_LOG_DIR/prod-deps.log" "$GATE_LOG_DIR/prod-deps.rc" "${PROD_DEPS_CMD[@]}"
-  watch_check prod-deps "$PROD_DEPS_LABEL" "$BG_LAST_PID" "$GATE_LOG_DIR/prod-deps.rc"
+  (( SHARD_K > 1 )) || bg_launch "$GATE_LOG_DIR/prod-deps.log" "$GATE_LOG_DIR/prod-deps.rc" "${PROD_DEPS_CMD[@]}"
+  (( SHARD_K > 1 )) || watch_check prod-deps "$PROD_DEPS_LABEL" "$BG_LAST_PID" "$GATE_LOG_DIR/prod-deps.rc"
   if (( FAST_RUN_LATE == 1 )); then
     bg_launch "$GATE_LOG_DIR/fast-late.log" "$GATE_LOG_DIR/fast-late.rc" "${FAST_CMD[@]}" "${FAST_LATE_ARGS[@]}"
     fast_late_pid=$BG_LAST_PID
@@ -1139,7 +1142,7 @@ prebuild_harvest() {
 }
 
 # Static checks start after the fast suites so the longest (LPT-first) suites claim CPUs at t=0.
-static_checks_launch
+(( SHARD_K > 1 )) || static_checks_launch
 
 # Fail-fast supervisor: poll rc files; on the first static/tsc/unwired failure kill the fast-suite
 # process group at once, give sibling checks FAILFAST_GRACE_S to report, then abort stragglers.
@@ -1187,15 +1190,11 @@ while :; do
     fast_alive=0
   fi
 
-  if (( pending == 0 && fast_alive == 0 )) && [[ "$PREBUILD_STATE" != "running" ]]; then
-    break
-  fi
+  (( pending == 0 && fast_alive == 0 )) && [[ "$PREBUILD_STATE" != "running" ]] && break
   if (( pending == 1 && PREFLIGHT == 0 )) && [[ -n "$FAILFAST_REASON" ]] \
     && (( $(now_ms) - failfast_t0 >= FAILFAST_GRACE_S * 1000 )); then
     for key in "${CHK_KEYS[@]}"; do
-      if [[ -z "${CHK_RC[$key]:-}" && ! -s "${CHK_RCFILE[$key]}" ]]; then
-        kill_group "${CHK_PID[$key]}"
-      fi
+      [[ -z "${CHK_RC[$key]:-}" && ! -s "${CHK_RCFILE[$key]}" ]] && kill_group "${CHK_PID[$key]}"
     done
     for key in "${CHK_KEYS[@]}"; do
       [[ -n "${CHK_RC[$key]:-}" ]] && continue
@@ -1241,7 +1240,7 @@ fi
 static_checks_report
 
 # check-prod-deps deferred behind the background prebuild (registered via watch_check on launch).
-if (( PREBUILD_BG == 1 )); then
+if (( PREBUILD_BG == 1 && SHARD_K == 1 )); then
   prod_deps_rc="${CHK_RC[prod-deps]:-ABORTED}"
   step "$PROD_DEPS_LABEL"
   [[ -f "$GATE_LOG_DIR/prod-deps.log" ]] && cat "$GATE_LOG_DIR/prod-deps.log"
@@ -1260,7 +1259,7 @@ fi
 
 step "typecheck"
 if (( RUN_TSC == 0 )); then
-  echo "typecheck: SKIPPED (narrow non-TS diff: ${CHANGED_FILE_COUNT} files)"
+  echo "typecheck: SKIPPED (${SKIP_WHY:-narrow non-TS diff: ${CHANGED_FILE_COUNT} files})"
   phase_record SKIPPED "typecheck"
 else
   cat "$GATE_LOG_DIR/tsc.log"
@@ -1276,13 +1275,14 @@ else
     phase_record PASS "typecheck" "" "$GATE_LOG_DIR/tsc.rc.t"
     if [[ "$TSC_INCREMENTAL" != "0" ]]; then
       echo "PASS: typecheck (incremental${TSC_SEEDED:+, seeded=${TSC_SEEDED}})"
-      # Atomically refresh host seed cache when running cleanly on main.
+      tsc_buildinfo_valid "$TSC_LOCAL_BUILDINFO" && git rev-parse --verify HEAD >"${TSC_LOCAL_BUILDINFO}.sha" 2>/dev/null
+      # Atomically refresh host seed cache (+ its `.sha` stamp) when running cleanly on main.
       if tsc_buildinfo_valid "$TSC_LOCAL_BUILDINFO" && [[ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" == "main" ]]; then
         if [[ -z "$(git status --porcelain --untracked-files=no 2>/dev/null | head -1)" ]]; then
           if mkdir -p "$(dirname "$TSC_CACHE_FILE")" 2>/dev/null; then
             tmp_cache="${TSC_CACHE_FILE}.tmp.$$"
             if cp "$TSC_LOCAL_BUILDINFO" "$tmp_cache" 2>/dev/null && mv -f "$tmp_cache" "$TSC_CACHE_FILE" 2>/dev/null; then
-              :
+              cp "${TSC_LOCAL_BUILDINFO}.sha" "${TSC_CACHE_FILE}.sha" 2>/dev/null || rm -f "${TSC_CACHE_FILE}.sha"
             else
               rm -f "$tmp_cache" 2>/dev/null || true
             fi
@@ -1297,7 +1297,7 @@ fi
 
 step "unwired-export / cycle / doc-citation ratchet"
 if (( RUN_UNWIRED == 0 )); then
-  echo "unwired-export ratchet: SKIPPED (narrow diff does not touch src/, scripts/, worker/, or ARCHITECTURE.md)"
+  echo "unwired-export ratchet: SKIPPED (${SKIP_WHY:-narrow diff does not touch src/, scripts/, worker/, or ARCHITECTURE.md})"
   phase_record SKIPPED "unwired-export ratchet"
 else
   cat "$GATE_LOG_DIR/unwired.log"
@@ -1319,8 +1319,8 @@ if (( PREFLIGHT == 1 )); then
   echo "fast-tests: SKIPPED (--preflight; merge-stream.sh runs them on the merged tree)"
   phase_record SKIPPED "fast behavioral suites (--preflight)"
 elif [[ "$FAST_TEST_MODE" == "skip" ]]; then
-  echo "fast-tests: SKIPPED (narrow non-code diff)"
-  phase_record SKIPPED "fast behavioral suites (narrow non-code diff)"
+  echo "fast-tests: SKIPPED (${SKIP_WHY:-narrow non-code diff})"
+  phase_record SKIPPED "fast behavioral suites (${SKIP_WHY:-narrow non-code diff})"
 elif (( FAST_KILLED == 1 || FAST_LATE_SKIPPED == 1 )); then
   [[ -f "$GATE_LOG_DIR/fast.log" ]] && tail -5 "$GATE_LOG_DIR/fast.log"
   echo "fast-tests: KILLED (fail-fast after '${FAILFAST_REASON}' failed; fix the static failure and re-run)" >&2
@@ -1334,9 +1334,7 @@ else
   fi
   # Failing-phase log for the summary tail: the build-consumer run when it is the one that failed.
   fast_phase_log="$GATE_LOG_DIR/fast.log"
-  if [[ ! -f "$fast_phase_log" ]] || [[ -n "$fast_late_pid" && "${fast_late_rc:-0}" != "0" ]]; then
-    fast_phase_log="$GATE_LOG_DIR/fast-late.log"
-  fi
+  [[ ! -f "$fast_phase_log" ]] || [[ -n "$fast_late_pid" && "${fast_late_rc:-0}" != "0" ]] && fast_phase_log="$GATE_LOG_DIR/fast-late.log"
   if (( fast_rc != 0 )); then
     echo "FAILED: fast behavioral suites / quarantine / orphan check" >&2
     fail=1

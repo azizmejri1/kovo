@@ -213,3 +213,27 @@ export function resolveSwarmCrudUnitTurnCap(
   if (scaled <= ceiling) return { cap: scaled, scaled, clampedBy: null }
   return { cap: ceiling, scaled, clampedBy: runShare < b.max ? 'run_fraction' : 'max' }
 }
+
+/**
+ * C27 W1: agentic runs launch the swarm at `T=0` and stream the `$0` pre-swarm Autorize stage CONCURRENTLY
+ * (`startAsyncPreSwarmStream`). Its sweep/replay slot stop trips once it has spent this fraction of the run window
+ * that remained at launch; kernel confirmation of already-found anomalies honours only the run stop. Never silent: the
+ * trip emits `pre_swarm.wallclock_ceiling_reached` (ceiling, window, elapsed) and the stage reports
+ * `PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON` as its `stopReason`. `--no-llm` (sole driver) never applies it.
+ */
+export const PRE_SWARM_MAX_WALLCLOCK_FRACTION = 0.2
+export const PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON = 'pre_swarm_wallclock_ceiling'
+
+export interface PreSwarmWallclockCeiling {
+  /** Wall-clock ms the concurrent pre-swarm sweep/replay may spend (`Infinity` for an unbounded run window). */
+  readonly ceilingMs: number
+  /** Run window (ms to the run deadline) the ceiling was scaled from. */
+  readonly windowMs: number
+}
+
+/** Concurrent pre-swarm wall-clock ceiling scaled to the remaining run window (see above). Pure. */
+export function resolvePreSwarmWallclockCeiling(windowMs: number): PreSwarmWallclockCeiling {
+  if (!Number.isFinite(windowMs)) return { ceilingMs: Number.POSITIVE_INFINITY, windowMs }
+  const window = Math.max(0, Math.floor(windowMs))
+  return { ceilingMs: Math.floor(window * PRE_SWARM_MAX_WALLCLOCK_FRACTION), windowMs: window }
+}

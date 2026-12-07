@@ -7,9 +7,9 @@
  */
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { prepareVerifyScript, stripCodeFences } from '../../core/ports/runtime-execution-ports.ts'
 import { redact } from '../../redact.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
@@ -482,14 +482,33 @@ export async function verifyScript(options: VerifyScriptOptions): Promise<Verify
 const RESULT_FILE_MAX_BYTES = 1024 * 1024
 const SCRIPT_OUTPUT_MAX_BYTES = 512 * 1024
 
-function copySdkFiles(sdkDir: string, targetDir: string) {
+/**
+ * Host-process SDK copy shared by every local candidate: each attempt dir symlinks `kovo_verify.ts` to it, so the
+ * child's module realpath is stable and an inherited `NODE_COMPILE_CACHE` reuses the type-stripped SDK compile
+ * (~150 KB) instead of re-parsing it in every candidate child. The copy is byte-compared with the source before each
+ * attempt and rewritten on drift, so a candidate that edits it cannot leak into the next attempt.
+ */
+let sharedSdkDir: string | null = null
+
+function linkSdkFiles(sdkDir: string, targetDir: string) {
   if (!existsSync(sdkDir)) throw new Error('kovo_verify SDK directory is missing.')
   const file = 'kovo_verify.ts'
   const source = join(sdkDir, file)
   if (!existsSync(source)) throw new Error('kovo_verify.ts SDK file is missing.')
   if (statSync(source).size > 256 * 1024) throw new Error('SDK file exceeds the size limit.')
-  copyFileSync(source, join(targetDir, basename(file)))
-  chmodSync(join(targetDir, basename(file)), 0o644)
+  const sourceBytes = readFileSync(source)
+  if (!sharedSdkDir) {
+    const dir = mkdtempSync(join(tmpdir(), 'kovo-verify-sdk-'))
+    process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
+    sharedSdkDir = dir
+  }
+  mkdirSync(sharedSdkDir, { recursive: true, mode: 0o700 })
+  const shared = join(sharedSdkDir, file)
+  if (!existsSync(shared) || !readFileSync(shared).equals(sourceBytes)) {
+    rmSync(shared, { force: true })
+    writeFileSync(shared, sourceBytes, { mode: 0o444 })
+  }
+  symlinkSync(shared, join(targetDir, file))
 }
 
 
@@ -565,7 +584,7 @@ export async function runCandidateLocally(
   const dir = mkdtempSync(join(tmpdir(), 'kovo-verify-candidate-'))
   const resultPath = join(dir, 'result.json')
   try {
-    copySdkFiles(options.sdkDir, dir)
+    linkSdkFiles(options.sdkDir, dir)
     const scriptPath = join(dir, 'candidate.ts')
     const preparedCode = prepareVerifyScript(candidate.code, 'ts', candidate.title)
     writeFileSync(scriptPath, preparedCode, { mode: 0o600 })

@@ -528,7 +528,7 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
         # Never stamp the current BASE_SHA from an older failed run: when the failed run's headSha is a
         # strict ancestor of BASE_SHA (a newer commit has no run yet / fixed it), do not lock. The lock
         # records the failed run's own headSha (fallback BASE_SHA when gh omits it) and is written
-        # atomically (tmp + mv) so concurrent readers never see a partial file.
+        # atomically (tmp + mv) with structured failed_jobs=/failed_tests= (repair dispatch) so readers never see a partial file.
         ci_stale=0
         if [[ -n "$ci_head_sha" && "$ci_head_sha" != "$BASE_SHA" ]] \
           && git -C "$REPO_ROOT" merge-base --is-ancestor "$ci_head_sha" "$BASE_SHA" 2>/dev/null; then
@@ -549,11 +549,11 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
             rm -f -- "$LOCK_FILE"
           fi
         elif [[ "$ci_conclusion" == "failure" ]] && (( ci_stale == 0 )); then
-          mkdir -p "$STATE_DIR"
+          mkdir -p "$STATE_DIR"; ci_lock_tmp="${LOCK_FILE}.tmp.$$"
           ci_reason="CI verify.yml run #${ci_run_id:-unknown} concluded failure on ${BASE_REF}"
-          ci_lock_tmp="${LOCK_FILE}.tmp.$$"
           printf 'locked_at=%s\nbase=%s\nsha=%s\nreason=%s\nsource=ci_check\n' \
             "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BASE_REF" "${ci_head_sha:-$BASE_SHA}" "$ci_reason" >"$ci_lock_tmp"
+          node "${SCRIPT_DIR}/lib/merge-train-queue.mjs" red-lock-fields --run "${ci_run_id:-}" --gh "$GH_BIN" >>"$ci_lock_tmp" || true
           mv -f -- "$ci_lock_tmp" "$LOCK_FILE"
         elif [[ "$ci_conclusion" == "failure" ]]; then
           echo "merge-stream: notice — ignoring failed CI run #${ci_run_id:-unknown} on older commit ${ci_head_sha:0:8} (ancestor of ${BASE_SHA:0:8})" >&2

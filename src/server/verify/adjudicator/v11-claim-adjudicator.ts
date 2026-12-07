@@ -27,6 +27,7 @@ import {
   captureFlowCanarySnapshot, captureIntraTenantRbacSnapshot, captureTenancyCanarySnapshot, saveKernelInputSnapshot,
   type KernelInputSnapshotV1, type KisPersona, type KisStoreLike,
 } from '../replay/kernel-input-snapshot.ts'
+import { matchHostRolePremise } from '../inline/role-premise-matcher.ts'
 
 /** K2a field-scope RLS claim: the kernel derives the mint object identity itself (never from the claim). */
 export interface V11FieldScopeRlsClaim {
@@ -571,11 +572,11 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
   if (!probe || !probeFact) {
     return v11Outcome(ctx, { ...rbacBase, confirmed: false, rejectedBy: 'probe_exchange_unrecorded', reason: 'probe exchange is not host-recorded' })
   }
-  const probeOp = decodeProtocolRequest({
+  const probeReq = decodeProtocolRequest({
     origin: probeFact.origin, method: probeFact.method, path: probeFact.pathAndQuery, headers: probeFact.requestHeaders,
     ...(probeFact.rawRequestBody !== null ? { body: probeFact.rawRequestBody } : {}),
-  }).operationKey
-  const premise = ctx.hostRolePremises?.find(p => p.operationKey === probeOp) ?? null
+  })
+  const premise = matchHostRolePremise(ctx.hostRolePremises, probeReq) // protocol-aware, re-keyed onto the probe
   const opt = <K extends string>(k: K, v: IntraTenantRbacExchange | undefined): Partial<Record<K, IntraTenantRbacExchange>> =>
     (v ? { [k]: v } as Record<K, IntraTenantRbacExchange> : {})
   const rbacIn: IntraTenantRbacInput = {
