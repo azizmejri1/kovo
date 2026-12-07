@@ -23,11 +23,17 @@ test('entity-key scan: a short header binds its entity key without a truncation 
 
 test('entity-key scan: a long body after a closed header is not a truncation', () => {
   const body = Array.from({ length: POLICY_ENTITY_KEY_SCAN_LINES * 2 }, () => '  work()')
-  assert.deepEqual(scan(['async rename(name: string) {', ...body, '}']), { accepts: false, cuts: 0 })
+  assert.deepEqual(scan(['async rename(name: string) {', ...body, '}']), {
+    accepts: false,
+    cuts: 0,
+  })
 })
 
 test('entity-key scan: a header cut by the cap before its group closes fails closed and reports the cut', () => {
-  const params = Array.from({ length: POLICY_ENTITY_KEY_SCAN_LINES + 5 }, (_, i) => `  p${i}: string,`)
+  const params = Array.from(
+    { length: POLICY_ENTITY_KEY_SCAN_LINES + 5 },
+    (_, i) => `  p${i}: string,`,
+  )
   const lines = ['async update(', ...params, '  teamId: string,', ') {', '}']
   assert.deepEqual(scan(lines), { accepts: false, cuts: 1 })
 })
