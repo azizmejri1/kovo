@@ -10,6 +10,12 @@
  *
  * Every string is redacted (named secrets + credential header/key heuristics) and bounded before it reaches
  * disk. Writes are best-effort and serialized: a failure is reported once and never disrupts the scan loop.
+ *
+ * Batched WAL commits (C26): queued turns flush as ONE `storage.commit` (a single `BEGIN IMMEDIATE ... COMMIT`, one
+ * commit seq per turn) every `TRANSCRIPT_BATCH_FLUSH_MS` or `TRANSCRIPT_BATCH_MAX_ROWS` rows, so 24–32 concurrent
+ * workers never contend on single-row write transactions. `flush()` / `close()` drain the pending batch at once, and
+ * the window timer stays referenced so a worker exiting with queued turns still commits them first
+ * (`turnsUsed > 0 => durableTranscriptTurns > 0`).
  */
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -134,6 +140,18 @@ export function unwoundCallEntry(callId: string, action: { readonly tool: string
  */
 export const MAX_TRANSCRIPT_STRING_CHARS = 64_000 // kovo-cap: physical:TRANSCRIPT_STRING_OOM_GUARD
 const MAX_ARG_DEPTH = 8
+// kovo-cap: batched WAL commit window (ms) and rows per transaction; a full batch commits at once, never dropped
+export const TRANSCRIPT_BATCH_FLUSH_MS = 50
+export const TRANSCRIPT_BATCH_MAX_ROWS = 16
+/** Telemetry event of the writer's batched WAL commits (emitted on `close()`). */
+export const TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT = 'transcript.batched_wal_commits'
+
+/** Batched WAL commit accounting (`transcript.batched_wal_commits`). */
+export interface TranscriptBatchStats {
+  readonly commits: number
+  readonly rows: number
+  readonly maxBatchRows: number
+}
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,160}$/
 
 export interface V9DurableTranscriptWriterOptions {
@@ -145,6 +163,8 @@ export interface V9DurableTranscriptWriterOptions {
   readonly secrets?: readonly NamedSecret[]
   /** Called at most once with a concise diagnostic when opening or writing the transcript fails. */
   readonly onError?: (message: string) => void
+  /** Structured telemetry sink (`transcript.batched_wal_commits` on close). */
+  readonly onTelemetry?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
   readonly now?: () => number
 }
 
@@ -156,6 +176,8 @@ export interface V9DurableTranscriptWriter {
   flush(): Promise<void>
   /** Number of turns committed so far. */
   turnsWritten(): number
+  /** Batched WAL commit accounting so far. */
+  batchStats(): TranscriptBatchStats
   /** Flush and close the durable storage (idempotent; never rejects). */
   close(): Promise<void>
 }
@@ -241,36 +263,72 @@ export function createV9DurableTranscriptWriter(options: V9DurableTranscriptWrit
     ]
   }
 
+  type TurnData = { assetId: string; branchId: string; turn: number; turnsExecuted: number }
+  type PendingTurn = { model: Array<Record<string, unknown>>; data: TurnData; turnsExecuted: number }
+  let pending: PendingTurn[] = []
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const batch = { commits: 0, rows: 0, maxBatchRows: 0 }
+
+  /** Commit every pending turn in ONE transaction (one commit seq per turn, so read order never depends on ties). */
+  const drain = (): void => {
+    if (timer) { clearTimeout(timer); timer = null }
+    if (pending.length === 0) return
+    const rows = pending
+    pending = []
+    queue = queue.then(async () => {
+      const handle = await opened
+      if (!handle || disabled) return
+      const batches = []
+      for (const row of rows) {
+        const id = await handle.storage.mintId<EntryId>()
+        const model = row.model as unknown as Message[]
+        batches.push([{
+          type: 'entry' as const,
+          value: { id, conversationId: handle.conversationId, kind: 'v9.option7.turn', model, data: row.data },
+        }])
+      }
+      const res = await handle.storage.commit(batches, () => undefined, BACKGROUND_CONTEXT)
+      written += res.stored
+      batch.commits += 1
+      batch.rows += res.stored
+      batch.maxBatchRows = Math.max(batch.maxBatchRows, res.stored)
+      if (res.stored < rows.length) throw new Error(`commit refused ${rows.length - res.stored} of ${rows.length} turns`)
+    }).catch(err => {
+      const span = `${rows[0]!.turnsExecuted}..${rows[rows.length - 1]!.turnsExecuted}`
+      fail(`could not persist turns ${span}: ${errorMessage(err)}`)
+    })
+  }
+
   const recordTurn = (record: Option7TurnRecord): void => {
     if (disabled || closed) return
     let model: Array<Record<string, unknown>> | null
     try { model = buildMessages(record) } catch (err) { fail(`could not encode turn ${record.turnsExecuted}: ${errorMessage(err)}`); return }
     if (!model) return
     const data = { assetId: record.assetId, branchId: record.branchId, turn: record.turn, turnsExecuted: record.turnsExecuted }
-    queue = queue.then(async () => {
-      const handle = await opened
-      if (!handle || disabled) return
-      const id = await handle.storage.mintId<EntryId>()
-      await handle.storage.commit([[{
-        type: 'entry', value: { id, conversationId: handle.conversationId, kind: 'v9.option7.turn', model: model as unknown as Message[], data },
-      }]], () => undefined, BACKGROUND_CONTEXT)
-      written += 1
-    }).catch(err => fail(`could not persist turn ${record.turnsExecuted}: ${errorMessage(err)}`))
+    pending.push({ model, data, turnsExecuted: record.turnsExecuted })
+    // Referenced timer: a process with queued turns stays alive until the window commits them.
+    if (pending.length >= TRANSCRIPT_BATCH_MAX_ROWS) drain()
+    else timer ??= setTimeout(drain, TRANSCRIPT_BATCH_FLUSH_MS)
   }
 
-  const flush = (): Promise<void> => queue.then(() => undefined, () => undefined)
+  const flush = (): Promise<void> => {
+    drain()
+    return queue.then(() => undefined, () => undefined)
+  }
   let closing: Promise<void> | null = null
   return {
     sessionPath,
     recordTurn,
     flush,
     turnsWritten: () => written,
+    batchStats: () => ({ ...batch }),
     close: () => {
       closed = true
       closing ??= flush().then(async () => {
+        if (batch.commits > 0) options.onTelemetry?.(TRANSCRIPT_BATCHED_WAL_COMMITS_EVENT, { sessionId: options.sessionId, ...batch })
         const handle = await opened
         await handle?.storage.close(BACKGROUND_CONTEXT)
-      }).catch(() => undefined)
+      }).catch(err => fail(`could not close durable transcript: ${errorMessage(err)}`))
       return closing
     },
   }

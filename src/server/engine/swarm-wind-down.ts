@@ -18,6 +18,18 @@ import type { SwarmWorkerSummary } from './swarm-worker.ts'
 
 /** Share of the run's wall-clock / USD budget after which the swarm winds down (flush + verify, no new exploration). */
 export const SWARM_WIND_DOWN_BUDGET_FRACTION = 0.8
+// kovo-cap: wall-clock tail bound; exploration never freezes for more than the final 3 minutes of a run window
+export const SWARM_WIND_DOWN_MAX_TAIL_MS = 180_000
+
+/**
+ * Pure: the wall-clock share at which a `windowMs` run winds down — `max(0.8 * window, window - 3m) / window`. Short
+ * (<= 15m) runs keep the `0.8` fraction; on 30m / 60m runs the tail is bounded to the final 3 minutes instead of
+ * freezing exploration for 6m / 12m.
+ */
+export function boundedWindDownFraction(windowMs: number, base = SWARM_WIND_DOWN_BUDGET_FRACTION): number {
+  if (!Number.isFinite(windowMs) || windowMs <= 0) return base
+  return Math.max(windowMs * base, windowMs - SWARM_WIND_DOWN_MAX_TAIL_MS) / windowMs
+}
 
 /** Run-level budget consumption the coordinator polls (each share is `null` when the run has no such budget). */
 export interface SwarmRunProgress {
@@ -25,6 +37,8 @@ export interface SwarmRunProgress {
   readonly wallClock: number | null
   /** Spent share of the run USD budget. */
   readonly spend: number | null
+  /** Bounded-tail wall-clock threshold; present only when it lifts the threshold above the base fraction (> 15m runs). */
+  readonly wallClockThreshold?: number
 }
 
 export type SwarmWindDownTrigger = 'wall_clock' | 'spend'
@@ -54,7 +68,8 @@ export function resolveSwarmRunProgress(input: {
     budgetUsd !== undefined && budgetUsd > 0 && spentUsd !== undefined
       ? finiteShare(spentUsd / budgetUsd)
       : null
-  return { wallClock, spend }
+  const tail = boundedWindDownFraction(window)
+  return { wallClock, spend, ...(tail > SWARM_WIND_DOWN_BUDGET_FRACTION ? { wallClockThreshold: tail } : {}) }
 }
 
 /** Pure: the most-consumed budget at or past `threshold`, or `null` while every budget is below it. */
@@ -62,14 +77,16 @@ export function swarmWindDownTrigger(
   progress: SwarmRunProgress,
   threshold: number = SWARM_WIND_DOWN_BUDGET_FRACTION,
 ): SwarmWindDownState | null {
-  const candidates: Array<[SwarmWindDownTrigger, number | null]> = [
-    ['wall_clock', finiteShare(progress.wallClock)],
-    ['spend', finiteShare(progress.spend)],
+  // The wall clock honors the bounded tail (never a longer freeze than `SWARM_WIND_DOWN_MAX_TAIL_MS`); spend does not.
+  const tail = finiteShare(progress.wallClockThreshold)
+  const candidates: Array<[SwarmWindDownTrigger, number | null, number]> = [
+    ['wall_clock', finiteShare(progress.wallClock), Math.max(threshold, tail ?? 0)],
+    ['spend', finiteShare(progress.spend), threshold],
   ]
   let best: SwarmWindDownState | null = null
-  for (const [trigger, share] of candidates) {
-    if (share === null || share < threshold || (best && share <= best.fraction)) continue
-    best = { trigger, fraction: Math.round(share * 1000) / 1000, threshold }
+  for (const [trigger, share, bar] of candidates) {
+    if (share === null || share < bar || (best && share <= best.fraction)) continue
+    best = { trigger, fraction: Math.round(share * 1000) / 1000, threshold: bar }
   }
   return best
 }

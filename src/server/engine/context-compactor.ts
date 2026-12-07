@@ -18,6 +18,10 @@
  *     parallel entry, entity IDs, response shapes, audited source notes, and the model's deductions, fitted into ONE
  *     priority-ordered `maxSummaryChars` budget (`renderWorkingSetSummary`) with explicit `omitted` counts. Exchanges
  *     that age out of the index fold into an aggregated `METHOD status principal xN` ledger (never silently dropped).
+ *   - Pins four NON-evictable structured anchors across every fold (`LosslessAnchors`, rendered verbatim after the memo):
+ *     active `captureId` / `hostExchangeId` / `scriptRunId` handles (`{ opKey, status, persona }`), active `setupVictim`
+ *     handles, the last verify / prove rejection tuples (`{ opKey, failedStage, reasonCode }`, so a worker never
+ *     resubmits a rejected shape after a fold), and a compact `read_source` digest (paths + line ranges).
  *   - Re-allows folded source calls in the branch stall guard (`forgetSourceCallSignatures`) and counts `amnesiaRereads`
  *     whenever a folded source-call signature is re-issued after the fold.
  *
@@ -37,6 +41,7 @@ import {
 } from './branch-compaction.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { Option7TurnEntry } from './live-transcript-writer.ts'
+import { operationShapeKey } from './swarm-unverified-guard.ts'
 import {
   createEvictedSourceSignatures,
   forgetSourceCallSignatures,
@@ -70,6 +75,297 @@ const SUMMARY_TARGET_SHARE = 0.2
 const LEDGER_ROWS_RENDERED = 32
 const LEDGER_LABEL = 'Older exchanges summarized (not individually indexed; re-run to cite)'
 
+// kovo-cap: render:lossless anchors pinned across folds (LRU-evicted oldest first; evictions counted, never silent)
+export const LOSSLESS_ANCHOR_LIMITS = Object.freeze({
+  handles: 64,
+  victims: 32,
+  rejections: 12,
+  readFiles: 64,
+  rangesPerFile: 6,
+})
+/** Seam event emitted on every fold that pinned at least one lossless anchor. */
+export const LOSSLESS_ANCHOR_FOLD_EVENT = 'compactor.lossless_anchor_folds'
+const ANCHOR_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
+const ANCHOR_SCAN_DEPTH = 4
+
+/** An active citable wire handle (`captureId`, `hostExchangeId` / `exchangeId`, or `scriptRunId`). */
+export interface LosslessHandleAnchor {
+  readonly id: string
+  readonly kind: 'capture' | 'exchange' | 'script'
+  readonly opKey: string
+  readonly status?: number
+  readonly persona?: string
+}
+
+/** An active `ctx.setupVictim` handle (benign seeded victim entity). */
+export interface LosslessVictimAnchor {
+  readonly entityId: string
+  readonly createExchangeId?: string
+  readonly kind?: string
+  readonly persona?: string
+}
+
+/** One verify / prove rejection: the exact shape a worker must not resubmit after a fold. */
+export interface LosslessRejectionTuple {
+  readonly opKey: string
+  readonly failedStage: string
+  readonly reasonCode: string
+}
+
+export interface LosslessReadFileAnchor {
+  readonly path: string
+  readonly ranges: readonly string[]
+}
+
+export interface LosslessAnchors {
+  readonly handles: readonly LosslessHandleAnchor[]
+  readonly victims: readonly LosslessVictimAnchor[]
+  readonly rejections: readonly LosslessRejectionTuple[]
+  readonly readFiles: readonly LosslessReadFileAnchor[]
+  /** Anchors pushed out by the bounded LRU (counted, never silently dropped). */
+  readonly evicted: number
+}
+
+export interface LosslessAnchorLedger {
+  observe(entries: readonly Option7TurnEntry[]): void
+  /** The pinned handle for a cited id (continuation / rejection op-key resolution). */
+  resolveHandle(id: string): LosslessHandleAnchor | undefined
+  /** `opKey` of a verify / prove call's cited trace (`*` when the trace names no host-known operation). */
+  opKeyOf(args: Readonly<Record<string, unknown>>, result?: Readonly<Record<string, unknown>>): string
+  snapshot(): LosslessAnchors
+}
+
+const VERIFY_TOOLS: ReadonlySet<string> = new Set(['verify_finding', 'verify_claim', 'kovo_verify'])
+const isVerifyTool = (tool: string): boolean => VERIFY_TOOLS.has(tool) || tool.startsWith('prove_')
+const strOf = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() ? v.trim() : undefined
+const idOf = (v: unknown): string | undefined => {
+  const s = typeof v === 'number' && Number.isFinite(v) ? String(v) : strOf(v)
+  return s && ANCHOR_ID_RE.test(s) ? s : undefined
+}
+const statusOf = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined
+const lastStr = (v: unknown): string | undefined =>
+  Array.isArray(v) ? strOf([...v].reverse().find(x => typeof x === 'string')) : undefined
+
+/** `origin METHOD /shape` of a wire node (concrete ids folded), or `undefined` without method + path. */
+function nodeOpKey(
+  node: Readonly<Record<string, unknown>>,
+  args: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const method = strOf(node.method) ?? strOf(args.method)
+  const rawPath =
+    strOf(node.path) ?? strOf(node.pathTemplate) ?? strOf(node.url) ?? strOf(args.path)
+  if (!method || !rawPath) return undefined
+  let origin = strOf(node.origin) ?? strOf(args.origin)
+  let path = rawPath
+  if (URL.canParse(rawPath)) {
+    const u = new URL(rawPath)
+    origin = u.origin
+    path = u.pathname
+  }
+  const shape = operationShapeKey(method, path.split('?')[0]!.split('#')[0]! || '/')
+  return origin ? `${origin.toLowerCase()} ${shape}` : shape
+}
+
+const lruSet = <K, V>(map: Map<K, V>, key: K, value: V, cap: number): number => {
+  map.delete(key)
+  map.set(key, value)
+  let evicted = 0
+  for (const k of map.keys()) {
+    if (map.size <= cap) break
+    map.delete(k)
+    evicted += 1
+  }
+  return evicted
+}
+
+function mergeRange(ranges: string[], range: string, cap: number): string[] {
+  const next = [...ranges.filter(r => r !== range), range]
+  return next.slice(Math.max(0, next.length - cap))
+}
+
+/** Bounded, non-evictable structured anchors maintained on EVERY pushed turn (rendered into every fold summary). */
+export function createLosslessAnchorLedger(): LosslessAnchorLedger {
+  const L = LOSSLESS_ANCHOR_LIMITS
+  const handles = new Map<string, LosslessHandleAnchor>()
+  const victims = new Map<string, LosslessVictimAnchor>()
+  const rejections = new Map<string, LosslessRejectionTuple>()
+  const readFiles = new Map<string, string[]>()
+  let evicted = 0
+
+  const addHandle = (h: LosslessHandleAnchor): void => {
+    evicted += lruSet(handles, h.id, h, L.handles)
+  }
+  const visit = (node: unknown, args: Readonly<Record<string, unknown>>, depth: number): void => {
+    if (depth > ANCHOR_SCAN_DEPTH || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, args, depth + 1)
+      return
+    }
+    const rec = node as Record<string, unknown>
+    const opKey = nodeOpKey(rec, args) ?? '*'
+    const status = statusOf(rec.status)
+    const persona = strOf(rec.persona) ?? strOf(rec.principalId) ?? strOf(args.persona)
+    const facts = { opKey, ...(status ? { status } : {}), ...(persona ? { persona } : {}) }
+    const capture = idOf(rec.captureId)
+    if (capture) addHandle({ id: capture, kind: 'capture', ...facts })
+    const exchange = idOf(rec.hostExchangeId) ?? idOf(rec.exchangeId)
+    if (exchange) addHandle({ id: exchange, kind: 'exchange', ...facts })
+    const entityId = idOf(rec.entityId)
+    if (entityId && (idOf(rec.createExchangeId) || rec.canary !== undefined)) {
+      const createExchangeId = idOf(rec.createExchangeId)
+      const kind = strOf(rec.kind)
+      const victim: LosslessVictimAnchor = {
+        entityId,
+        ...(createExchangeId ? { createExchangeId } : {}),
+        ...(kind ? { kind } : {}),
+        ...(persona ? { persona } : {}),
+      }
+      evicted += lruSet(victims, `${kind ?? ''}|${entityId}`, victim, L.victims)
+    }
+    for (const value of Object.values(rec)) visit(value, args, depth + 1)
+  }
+
+  const ledger: LosslessAnchorLedger = {
+    observe(entries) {
+      for (const e of entries) {
+        const args = isRecord(e.arguments) ? e.arguments : {}
+        const parsed = safeJsonParse<unknown>(e.result, undefined)
+        const result = isRecord(parsed) ? parsed : undefined
+        if (e.tool === 'read_source') {
+          const path = strOf(args.path) ?? strOf(args.file)
+          if (path) {
+            const start = typeof args.startLine === 'number' ? args.startLine : 1
+            const end = typeof args.endLine === 'number' ? args.endLine : undefined
+            const range = end !== undefined ? `${start}-${end}` : `${start}-`
+            const prev = readFiles.get(path) ?? []
+            evicted += lruSet(readFiles, path, mergeRange(prev, range, L.rangesPerFile), L.readFiles)
+          }
+        }
+        if (!result) continue
+        visit(result, args, 0)
+        const runId = idOf(result.scriptRunId)
+        if (runId && Array.isArray(result.exchanges)) {
+          const last = [...result.exchanges].reverse().find(isRecord)
+          const opKey = last ? (nodeOpKey(last, args) ?? '*') : '*'
+          addHandle({ id: runId, kind: 'script', opKey })
+        }
+        const rejected = result.verified === false || result.confirmed === false
+        if (isVerifyTool(e.tool) && rejected) {
+          const failedStage =
+            strOf(result.failureCode) ?? strOf(result.failedStage) ?? strOf(result.error) ?? 'rejected'
+          const reasonCode = strOf(result.rejectedBy) ?? strOf(result.errorCode) ?? failedStage
+          const tuple = { opKey: ledger.opKeyOf(args, result), failedStage, reasonCode }
+          const key = `${tuple.opKey}|${tuple.failedStage}|${tuple.reasonCode}`
+          evicted += lruSet(rejections, key, tuple, L.rejections)
+        }
+      }
+    },
+    resolveHandle: id => handles.get(id),
+    opKeyOf(args, result) {
+      const np = result && isRecord(result.nonProgress) ? strOf(result.nonProgress.endpoint) : undefined
+      if (np && np !== '*') return np
+      const cited = [
+        strOf(args.scriptRunId),
+        strOf(args.terminalExchangeId),
+        lastStr(args.attackerSteps),
+        lastStr(args.exchangeIds),
+        strOf(args.captureId),
+      ]
+      for (const id of cited) {
+        const h = id ? handles.get(id) : undefined
+        if (h && h.opKey !== '*') return h.opKey
+      }
+      const reproducer = Array.isArray(args.reproducer) ? args.reproducer : []
+      const step = reproducer[reproducer.length - 1]
+      return (isRecord(step) && nodeOpKey(step, {})) || '*'
+    },
+    snapshot: () => ({
+      handles: [...handles.values()],
+      victims: [...victims.values()],
+      rejections: [...rejections.values()],
+      readFiles: [...readFiles.entries()].map(([path, ranges]) => ({ path, ranges })),
+      evicted,
+    }),
+  }
+  return ledger
+}
+
+/** Compact, model-visible rendering of the pinned anchors (empty sections omitted). */
+export function renderLosslessAnchors(a: LosslessAnchors): string[] {
+  const lines: string[] = []
+  if (a.handles.length > 0) {
+    const rows = a.handles.map(h =>
+      [h.id, h.kind, h.opKey, h.status, h.persona && `as ${h.persona}`].filter(Boolean).join(' '),
+    )
+    lines.push(`Pinned handles (cite verbatim): ${rows.join('; ')}`)
+  }
+  if (a.victims.length > 0) {
+    const rows = a.victims.map(v =>
+      [v.kind, v.entityId, v.createExchangeId && `created by ${v.createExchangeId}`, v.persona && `as ${v.persona}`]
+        .filter(Boolean)
+        .join(' '),
+    )
+    lines.push(`Pinned setupVictim handles: ${rows.join('; ')}`)
+  }
+  if (a.rejections.length > 0) {
+    const rows = a.rejections.map(r => `${r.opKey} -> ${r.failedStage} (${r.reasonCode})`)
+    lines.push(`Rejected verify shapes (do NOT resubmit unchanged): ${rows.join('; ')}`)
+  }
+  if (a.readFiles.length > 0) {
+    const rows = a.readFiles.map(f => `${f.path}:${f.ranges.join(',')}`)
+    lines.push(`Source already read: ${rows.join('; ')}`)
+  }
+  return lines
+}
+
+/** Per-fold anchor counts (`compactor.lossless_anchor_folds` detail). */
+export interface LosslessAnchorFoldCounts {
+  readonly handles: number
+  readonly victims: number
+  readonly rejections: number
+  readonly readFiles: number
+  readonly evicted: number
+}
+
+const anchorCounts = (a: LosslessAnchors): LosslessAnchorFoldCounts => ({
+  handles: a.handles.length,
+  victims: a.victims.length,
+  rejections: a.rejections.length,
+  readFiles: a.readFiles.length,
+  evicted: a.evicted,
+})
+
+/** A fresh source-call budget a worker hands its compactor (folded signatures are re-allowed in it). */
+export const createWorkerSourceBudget = (): SourceCallBudgetState => ({
+  totalCalls: 0,
+  repeats: new Map(),
+  wireProgressResets: 0,
+  stallRefusals: 0,
+  compactionForgets: 0,
+})
+
+/**
+ * Worker compactor seams shared by the swarm hunters and the Code Auditor: a source budget, `<prefix>.folded` /
+ * `<prefix>.amnesia_rereads` telemetry, and `compactor.lossless_anchor_folds` on every anchor-pinning fold.
+ */
+export function workerCompactorSeams(
+  emit: (kind: string, detail: Readonly<Record<string, unknown>>) => void,
+  prefix: string,
+): Pick<ContextCompactorOptions, 'sourceBudget' | 'onFold' | 'onAmnesiaReread'> {
+  return {
+    sourceBudget: createWorkerSourceBudget(),
+    onFold: ev => {
+      emit(`${prefix}.folded`, { ...ev })
+      const pinned = ev.anchors.handles + ev.anchors.victims + ev.anchors.rejections + ev.anchors.readFiles
+      if (pinned > 0)
+        emit(LOSSLESS_ANCHOR_FOLD_EVENT, { compactions: ev.compactions, pinned, ...ev.anchors })
+    },
+    onAmnesiaReread: () => emit(`${prefix}.amnesia_rereads`, {}),
+  }
+}
+
 export type ContextFoldReason = 'high_water' | 'emergency'
 
 export interface ContextFoldEvent {
@@ -82,6 +378,8 @@ export interface ContextFoldEvent {
   readonly pinnedExchangeIds: number
   readonly forgottenSourceCalls: number
   readonly omitted: Readonly<Partial<Record<SummarySection, number>>>
+  /** Lossless anchors pinned into this fold's summary (never evicted by the summary budget). */
+  readonly anchors: LosslessAnchorFoldCounts
 }
 
 export interface ContextTurnUsage {
@@ -101,6 +399,10 @@ export interface ContextCompactorStats {
   readonly bytesPerToken: number
   readonly cachedInputTokens: number
   readonly outputTokens: number
+  /** Source calls metered into the worker's `sourceBudget` (0 without one). */
+  readonly sourceCalls: number
+  /** Folded source-call signatures re-allowed in the worker's `sourceBudget`. */
+  readonly compactionForgets: number
 }
 
 export interface ContextCompactorOptions {
@@ -127,6 +429,8 @@ export interface ContextCompactor {
   compactEmergency(): boolean
   messages(): ContextMessage[]
   stats(): ContextCompactorStats
+  /** The pinned lossless anchors (handles, victims, rejection tuples, read-file digest). */
+  anchors(): LosslessAnchorLedger
 }
 
 interface VerbatimTurn {
@@ -219,6 +523,7 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
   const evictedSources = createEvictedSourceSignatures()
   const pinned = new Set<string>()
   const ledger = new Map<string, number>()
+  const anchors = createLosslessAnchorLedger()
   let index: BranchExchangeIndexEntry[] = []
   let memo: WorkingSetMemo = emptyWorkingSetMemo()
   let summary: ContextMessage | undefined
@@ -293,10 +598,16 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
       `[host] Context fold #${compactions}: ${evictedTurns} earlier turn(s) (latest folded: ${range}) were folded ` +
       'into this structured summary; the turns below are verbatim. Cite exchangeIds / scriptRunIds listed here verbatim.'
     const ledgerLine = renderLedger(ledger)
+    const pinnedAnchors = anchors.snapshot()
     if (summary) trackedBytes -= messageBytes(summary)
     summary = {
       role: 'user',
-      content: [head, ...rendered.lines, ...(ledgerLine ? [ledgerLine] : [])].join('\n'),
+      content: [
+        head,
+        ...rendered.lines,
+        ...renderLosslessAnchors(pinnedAnchors),
+        ...(ledgerLine ? [ledgerLine] : []),
+      ].join('\n'),
     }
     trackedBytes += messageBytes(summary) - folded.reduce((n, t) => n + t.bytes, 0)
     options.onFold?.({
@@ -309,6 +620,7 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
       pinnedExchangeIds: pinned.size,
       forgottenSourceCalls: forgotten,
       omitted: rendered.omitted,
+      anchors: anchorCounts(pinnedAnchors),
     })
     return true
   }
@@ -326,7 +638,14 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
           isRecord(e.arguments) ? e.arguments : {},
         )
         if (signature) options.onAmnesiaReread?.(signature)
+        const budget = options.sourceBudget
+        if (budget && isSourceCallTool(e.tool)) {
+          const sig = sourceCallSignature(e.tool, isRecord(e.arguments) ? e.arguments : {})
+          budget.totalCalls += 1
+          budget.repeats.set(sig, (budget.repeats.get(sig) ?? 0) + 1)
+        }
       }
+      anchors.observe(entries)
       const messages = buildTurnMessages(text, entries)
       const bytes = messages.reduce((n, m) => n + messageBytes(m), 0)
       turns.push({ turn, messages, bytes, sourceSignatures: sourceSignaturesOf(messages) })
@@ -372,6 +691,9 @@ export function createContextCompactor(options: ContextCompactorOptions): Contex
       bytesPerToken,
       cachedInputTokens,
       outputTokens,
+      sourceCalls: options.sourceBudget?.totalCalls ?? 0,
+      compactionForgets: options.sourceBudget?.compactionForgets ?? 0,
     }),
+    anchors: () => anchors,
   }
 }

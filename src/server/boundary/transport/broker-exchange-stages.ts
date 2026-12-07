@@ -16,6 +16,8 @@ import {
 import { type NamedSecret, redact, redactHeaders } from '../../redact.ts'
 import { classifyTargetClass, type TargetClass } from '../../target-load-policy.ts'
 import { isServerActionApplicationError, isServerActionPost } from './breaker-status-exemptions.ts'
+import { detectSessionExpiry } from '../auth/persona-auth.ts'
+import { PersonaSessionKeeper } from '../auth/session-expiry.ts'
 import { type GlobalKillSwitch, KillSwitchTrippedError } from '../../kill-switch.ts'
 import type { ExchangeCtx } from './spi.ts'
 import { bodyPreviewLimit } from './wire-helpers.ts'
@@ -44,6 +46,7 @@ import {
   type PublicAddress,
   type PublicObservation,
   type RawHttpResponse,
+  routeCircuitKey,
   type RouteScope,
   routeScopeForHop,
   type WireCredentialProvenance,
@@ -51,6 +54,11 @@ import {
 import { sha256Hex } from './broker-ephemeral-tokens.ts'
 import { BrokerWsBase } from './broker-ws.ts'
 import type { Grant, JarKeyScope, RequestBroker } from './broker.ts'
+
+/** Seam event of every request-context soft-200 RPC session-expiry detection (keeper decision attached). */
+export const SOFT200_RPC_REAUTH_CHECKED_EVENT = 'broker.soft200_rpc_reauth_checked'
+/** Next.js RPC redirect headers that gate the request-context soft-200 check (cheap pre-filter). */
+const RPC_REDIRECT_HEADERS = ['x-action-redirect', 'x-nextjs-redirect'] as const
 
 export const csrfCookieNameRegex = /^(?:xsrf-token|csrf[_-]?token|_csrf|csrf)$/i
 const csrfInputNameRegex =
@@ -518,9 +526,44 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
     )
   }
 
+  /** Run-wide persona session health + single-flight refresh (lazily created per broker). */
+  private personaKeeper: PersonaSessionKeeper | undefined
+
+  protected personaSessionKeeper(): PersonaSessionKeeper {
+    this.personaKeeper ??= new PersonaSessionKeeper()
+    return this.personaKeeper
+  }
+
   /**
-   * Session-expiry auto-refresh: when the response shows an expired persona session, invoke the
-   * rate-limited re-auth (or isolated re-mint) callback once. `null` when no refresh applies.
+   * Request-context soft-200 RPC expiry (Next.js action / RSC redirect to login, structural SPA login shell on a data
+   * request): only `2xx` answers that carry an RPC redirect header or an HTML body are decoded (cheap pre-filter).
+   */
+  private soft200RpcExpired(s: ExchangeHopState, req: BrokerHttpRequest, grant: Grant, personaHandle: string): boolean {
+    const { status, headers, body } = s.response
+    if (status < 200 || status >= 300) return false
+    const lower = new Set(Object.keys(headers ?? {}).map(k => k.toLowerCase()))
+    const html = (body ?? '').trimStart().startsWith('<')
+    if (!html && !RPC_REDIRECT_HEADERS.some(h => lower.has(h))) return false
+    const persona = grant.personas?.get(personaHandle)
+    return detectSessionExpiry({
+      status,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      requestOrigin: s.url.origin,
+      loginUrl: persona?.loginConfig?.loginUrl ?? null,
+      request: {
+        method: req.method,
+        pathAndQuery: `${s.url.pathname}${s.url.search}`,
+        headers: s.cleanHeaders,
+        ...(req.body !== undefined ? { body: req.body } : {}),
+      },
+    }).expired
+  }
+
+  /**
+   * Session-expiry auto-refresh: when the response shows an expired persona session (status / redirect / protocol
+   * envelope, or a request-context soft-200 RPC expiry the `PersonaSessionKeeper` judges unexpected), invoke the
+   * rate-limited re-auth (or isolated re-mint) callback once — single-flighted per persona. `null` when no refresh applies.
    */
   protected async refreshExchangePersona(
     s: ExchangeHopState,
@@ -529,16 +572,35 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
     reauthAttempted: boolean | undefined,
   ): Promise<Awaited<ReturnType<RequestBroker['refreshPersonaHeadersForRetry']>> | null> {
     const { personaHandle } = s
-    if (
-      s.includePersona &&
-      personaHandle &&
-      !req.authMutation &&
-      !reauthAttempted &&
-      (s.effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler) &&
-      !s.deadline.aborted &&
-      this.shouldAutoReauthOnResponse(s.response, s.url, personaHandle, grant)
-    ) {
-      return this.refreshPersonaHeadersForRetry({
+    const handler = s.effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler
+    if (!s.includePersona || !personaHandle || req.authMutation || reauthAttempted || !handler || s.deadline.aborted)
+      return null
+    const keeper = this.personaSessionKeeper()
+    const runKey = this.resolveScopeRunKey(req, grant)
+    const personaKey = `${runKey}\0${personaHandle}`
+    const template = routeCircuitKey(s.url.origin, s.hopRouteTemplate)
+    const trigger = this.shouldAutoReauthOnResponse(s.response, s.url, personaHandle, grant)
+      ? 'status'
+      : this.soft200RpcExpired(s, req, grant, personaHandle)
+        ? 'soft200'
+        : null
+    if (trigger === null) {
+      if (s.response.status >= 200 && s.response.status < 300) keeper.noteSuccess(personaKey, template)
+      return null
+    }
+    const decision = keeper.gate(personaKey, template, trigger)
+    if (trigger === 'soft200') {
+      const storage = this.options.storage ?? grant.storage
+      storage?.event?.(
+        runKey === 'default' ? null : runKey,
+        SOFT200_RPC_REAUTH_CHECKED_EVENT,
+        `Soft-200 RPC session expiry for persona "${personaHandle}" (${decision.reason}).`,
+        { persona: personaHandle, status: s.response.status, ...decision, ...keeper.stats() },
+      )
+    }
+    if (!decision.refresh) return null
+    const { result, joined } = await keeper.refresh(personaKey, () =>
+      this.refreshPersonaHeadersForRetry({
         req,
         grant,
         initialOrigin: s.initialOrigin,
@@ -546,9 +608,11 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
         personaHandle,
         isolatedKey: s.effectivePersona.isolatedKey,
         jar: s.jar,
-      })
-    }
-    return null
+      }),
+    )
+    // A joiner's jar was not cleared by the shared refresh: drop its stale refreshed cookies too.
+    if (joined && result.ok) this.clearRefreshedJarCookies(s.jar, result.rebuilt ?? null)
+    return result
   }
 
   /** Capture response Set-Cookie / CSRF sources into the session jar (retired/transient values are redacted). */
