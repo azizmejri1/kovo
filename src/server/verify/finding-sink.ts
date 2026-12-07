@@ -77,8 +77,6 @@ interface ConfirmedOutcomeBase {
    */
   readonly opId?: string
   readonly vulnClass: string
-  /** Host-typed data class of the confirmed effect (structural confirmer provenance; feeds CVSS calibration). */
-  readonly effectDataClass?: EffectDataClass
   readonly sourceOrigins: readonly string[]
   readonly finding: ConfirmedFindingCopy
   /** Durable receipt artifact (JSON-serialized by the sink under a per-kind `<prefix>:<findingId>` key). */
@@ -336,6 +334,26 @@ function resolveFindingAttribution(
   return { attribution, operationKey, opId }
 }
 
+/** Host-custody outcome kinds: their receipt rows are built by host confirmers, never copied from worker claims. */
+const HOST_CUSTODY_OUTCOME_KINDS: ReadonlySet<ConfirmedOutcome['kind']> = new Set([
+  'kernel',
+  'matrix_tenancy',
+  'corroborated',
+])
+
+/**
+ * Structural data class of a confirmed effect, read from the live receipt only: a host-custody outcome whose
+ * host-confirmed receipt carries the closed-enum `secret_disclosed` oracle event is `sensitive`. Worker-built
+ * (`script_proof`) or unconfirmed receipts yield `undefined` (the verified-class default applies), so worker
+ * assertions can never raise a score. Exact enum-code membership only; no word-list matching.
+ */
+function effectDataClassOf(outcome: ConfirmedOutcome): EffectDataClass | undefined {
+  if (!HOST_CUSTODY_OUTCOME_KINDS.has(outcome.kind)) return undefined
+  if (outcome.receipt.verification?.confirmed !== true) return undefined
+  const events = outcome.receipt.receipt?.oracleEvents ?? []
+  return events.includes('secret_disclosed') ? 'sensitive' : undefined
+}
+
 /**
  * C27-E01: attach the deterministic CVSS v3.1 vector/score of a confirmed outcome and calibrate its severity to the
  * CVSS band. Inputs are host-verified only (kernel class, terminal method, receipt role/tenant provenance, typed
@@ -349,12 +367,13 @@ function calibrateFindingCvss(
   const receipt: Partial<ReplayProofReceiptRow['receipt']> = outcome.receipt.receipt ?? {}
   const verification: Partial<ReplayProofReceiptRow['verification']> =
     outcome.receipt.verification ?? {}
+  const effectDataClass = effectDataClassOf(outcome)
   const cvss = deriveVerifiedCvss31({
     vulnClass: verification.vulnClass || outcome.vulnClass,
     method: receipt.target?.method || outcome.method,
     authenticatedActor: Boolean(receipt.requiredRole || receipt.resourceTenant),
     crossTenant: Boolean(receipt.resourceTenant),
-    ...(outcome.effectDataClass ? { effectDataClass: outcome.effectDataClass } : {}),
+    ...(effectDataClass ? { effectDataClass } : {}),
   })
   if (!cvss) return outcome.finding
   trace?.count('finding.cvss_v31.calibrated')

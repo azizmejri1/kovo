@@ -6,8 +6,8 @@
  *   - receipt privilege provenance (`requiredRole` / `resourceTenant` => an authenticated actor, `PR:L`);
  *   - receipt tenant provenance (`resourceTenant` => the effect crossed a tenant authority, `S:C` on tenancy classes);
  *   - the confirmed effect's data class (`carrier` / `sensitive` / `metadata`), taken from typed host provenance
- *     (`effectDataClass`) when the confirmer supplies it, else from the registered taxonomy alias the kernel verified
- *     (`CLASS_DATA_DEFAULTS`, an exact-key table). No English word-list matching ever runs over the class label.
+ *     (`effectDataClass`) when `FindingSink` derives it from a host-custody receipt, else from the registered
+ *     taxonomy alias the kernel verified (`CLASS_DATA_DEFAULTS`, an exact-key table). No English word-list matching ever runs over the class label.
  * Worker-asserted provenance fields can only LOWER a score (PR:N -> PR:L), so they never inflate severity.
  * Unmapped classes return `null`: the finding keeps its producer severity and stays visibly uncalibrated.
  */
@@ -35,7 +35,7 @@ export interface VerifiedCvssInput {
   readonly authenticatedActor: boolean
   /** Receipt provenance: the confirmed effect landed on a resource of another tenant. */
   readonly crossTenant: boolean
-  /** Typed host provenance: the confirmer's structural data class of the effect (overrides the class default). */
+  /** Typed host provenance: structural data class derived from the host-custody receipt (overrides the class default). */
   readonly effectDataClass?: EffectDataClass
 }
 

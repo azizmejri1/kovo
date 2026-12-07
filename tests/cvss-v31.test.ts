@@ -394,19 +394,28 @@ test('FindingSink.confirm calibrates from outcome fields when an untyped produce
   assert.equal(row?.severity, 'medium')
 })
 
-test('FindingSink.confirm threads the typed effect data class into calibration', async t => {
+test('FindingSink.confirm derives the effect data class structurally from the host-custody receipt', async t => {
   const { sink, findingOf } = await sinkHarness(t)
-  const ref = sink.confirm({
-    ...writeOutcome(
-      'bola',
-      { requiredRole: 'member', resourceTenant: 'org_b' },
-      '/api/sessions/s_1',
-    ),
-    effectDataClass: 'carrier',
+  const provenance = { requiredRole: 'member', resourceTenant: 'org_b' }
+  const baseline = sink.confirm(writeOutcome('bola', provenance, '/api/notes/n_1'))
+  const metadataScore = findingOf(baseline.findingId)?.cvssScore
+  const disclosed = { ...provenance, oracleEvents: ['cross_tenant_read', 'secret_disclosed'] }
+  const hostSensitive = sink.confirm(writeOutcome('bola', disclosed, '/api/files/f_2'))
+  const sensitiveRow = findingOf(hostSensitive.findingId)
+  assert.ok(
+    (sensitiveRow?.cvssScore ?? 0) > (metadataScore ?? 0),
+    'host secret_disclosed raises the data class',
+  )
+  assert.equal(sensitiveRow?.cvssVector, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:N/I:H/A:N')
+  const workerScript = sink.confirm({
+    ...writeOutcome('bola', disclosed, '/api/tasks/t_3'),
+    kind: 'script_proof',
   })
-  const row = findingOf(ref.findingId)
-  assert.equal(row?.cvssVector, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N')
-  assert.equal(row?.severity, 'high')
+  assert.equal(
+    findingOf(workerScript.findingId)?.cvssScore,
+    metadataScore,
+    'worker-built script_proof receipts never raise the data class',
+  )
 })
 
 function sarifFinding(overrides: Partial<SarifFindingInput>): SarifFindingInput {
