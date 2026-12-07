@@ -112,6 +112,10 @@ const ALL_ORACLE_SET: ReadonlySet<string> = new Set(ALL_VERIFY_FINDING_ORACLES)
 /** Witness-replayed AuthZ oracle: the kernel verdict covers the `broken-access-control` cell. */
 export const isAuthzVerifyFindingOracle = (oracle: string): boolean => AUTHZ_ORACLE_IDS.has(oracle)
 
+/** Host-minted non-AuthZ oracles settle only from the Mode D script that mints their pair / dose / challenge. */
+const HOST_MINTED_SCRIPT_ONLY_NOTE =
+  'sqli_boolean, sqli_error, nosqli, blind_time_*, ssti, cmdi, code_eval: Mode D script only via ctx.prove.booleanDiff / ' +
+  'timingDiff / injection (omit exchangeIds/scriptRunId/reproducer: any of them beside script drops it).'
 /** Byte-stable operating rule rendered in system prompts (`check-seam-reachability.ts` C3a contract). */
 export const VERIFY_FINDING_PROMPT_RULE =
   '- Single verdict tool: verify_finding({"exchangeIds":[...]} | {"scriptRunId":"..."} | {"reproducer":[...]} | {"oracle":"...","script":"..."}). ' +
@@ -125,6 +129,7 @@ export const VERIFY_FINDING_PROMPT_RULE =
   'anti_abuse_parity (exchangeIds [...invalidBurst, validControl]). ' +
   'Non-AuthZ: ssti, cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi). ' +
   'missing_authentication (CWE-306): script only, omit oracle (Mode D recipe below). ' +
+  `${HOST_MINTED_SCRIPT_ONLY_NOTE} ` +
   'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.\n' +
   SCRIPT_MODE_D_PROVE_IDIOM +
   VERIFY_FINDING_MODE_D_PROVE_GUIDE
@@ -145,6 +150,7 @@ export const VERIFY_FINDING_PI_TOOL = {
     'cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, ' +
     'jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi. ' +
     'missing_authentication (CWE-306): script only, omit oracle (anonymous sibling 401/403 guard + ctx.prove.isolation with probePersona: null). ' +
+    `${HOST_MINTED_SCRIPT_ONLY_NOTE} ` +
     'Rejections are non-fatal: read failureCode + nextHint.',
   parameters: obj({
     exchangeIds: opt(arr(str())),

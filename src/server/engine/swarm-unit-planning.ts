@@ -2,13 +2,17 @@
  * Swarm work-unit planning primitives (split from `swarm-blackboard.ts`, which re-exports the tier table and signal
  * type): structural unit tiers, per-origin planned modules, static-op minting, bounded protocol-family chunking, and
  * signal re-ranking. `planSwarmWorkUnits` (blackboard) composes them. Also the `bp/*` Exploit Blueprint unit brief
- * (`blueprintBrief`) and the compute_expr Mode D proof recipe the blueprint / `hyp/expression_eval/*` hunters carry.
+ * (`blueprintBrief`) and the compute_expr / query_differential Mode D proof recipes the blueprint and
+ * `hyp/expression_eval/*` / `hyp/query_injection/*` hunters carry.
  */
 import { SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
-import { INJECTION_SCRIPT_EXAMPLE } from '../verify/inline/differential-arg-shaping.ts'
+import {
+  BOOLEAN_DIFF_SCRIPT_EXAMPLE,
+  INJECTION_SCRIPT_EXAMPLE,
+} from '../verify/inline/differential-arg-shaping.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
 import type { SwarmExploitBlueprint } from './swarm-blackboard.ts'
 import {
@@ -209,6 +213,41 @@ export const computeExprProveRecipe = (oracle: ComputeExprOracle = 'ssti'): stri
   'Pass query params in structured query: { ... } objects (or top-level shared query) so special characters are encoded; ' +
   'you may omit control to auto-derive the benign control arm from probe.'
 
+/** Host-minted boolean-pair oracles (`query_differential` family) a Mode D `ctx.prove.booleanDiff` script settles. */
+export type QueryDiffOracle = 'sqli_boolean' | 'nosqli'
+const QUERY_DIFF_FAMILY = 'query_differential'
+
+/**
+ * `query_differential` oracle of a blueprint's vulnClass / oracle id: `nosqli` keeps its oracle; `sqli_boolean` and
+ * `sqli_error` (an error-only probe can never confirm) both settle through the host-stamped `sqli_boolean` pair.
+ */
+export function queryDiffOracleOf(vulnClass: string, oracleId?: string): QueryDiffOracle | null {
+  for (const raw of [vulnClass, oracleId?.split(' ')[0]]) {
+    const t = raw?.trim().toLowerCase() ?? ''
+    if (
+      !Object.hasOwn(NON_AUTHZ_ORACLE_FAMILY, t) ||
+      NON_AUTHZ_ORACLE_FAMILY[t] !== QUERY_DIFF_FAMILY
+    )
+      continue
+    return t === 'nosqli' ? 'nosqli' : 'sqli_boolean'
+  }
+  return null
+}
+
+/**
+ * Mode D query_differential proof recipe: only `ctx.prove.booleanDiff` inside ONE `verify_finding({ oracle, script })`
+ * mints and stamps the host boolean pair, so cited exchangeIds, a sandbox scriptRunId or a reproducer cannot settle it
+ * (and any of them beside `script` wins handle precedence and drops the script).
+ */
+export const queryDiffProveRecipe = (oracle: QueryDiffOracle = 'sqli_boolean'): string =>
+  `Mode D recipe (query_differential): verify_finding({ oracle: "${oracle}", script }) ONLY - omit exchangeIds, ` +
+  'scriptRunId and reproducer (any of them beside script drops the script; they carry no host boolean-pair stamp). ' +
+  "Prefer the 1-template form: await ctx.prove.booleanDiff({ method, path: '/<route>', persona: '<non-owner>', " +
+  "booleanBase: '<valid>', json: { items: [{ '<f>': '{{bool}}' }] } }) (exactly one {{bool}} leaf; nested JSON " +
+  `stays in place), or the 3-arm form ${BOOLEAN_DIFF_SCRIPT_EXAMPLE}. {{boolTrue}}/{{boolFalse}} already carry ` +
+  'base + delimiter + predicate + comment, so never wrap placeholders in extra combinators or comments. ' +
+  'Never settle it with a run_sandbox_script scriptRunId.'
+
 const MAX_SUMMARY_CHARS = 240 // kovo-cap: render:blackboard-summary-excerpt
 /** Bounded blackboard / brief excerpt (explicit `…` suffix when clipped). */
 export const clipSummary = (value: string): string =>
@@ -222,6 +261,7 @@ const clipRequestShape = (value: string): string =>
 export function blueprintBrief(b: SwarmExploitBlueprint): string {
   const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
   const ceOracle = computeExprOracleOf(b.vulnClass, b.oracleId)
+  const qdOracle = ceOracle ? null : queryDiffOracleOf(b.vulnClass, b.oracleId)
   return [
     `Exploit Blueprint (white-box Code Auditor, ${b.vulnClass}): ${b.method} ${b.endpoint} on ${b.origin} reaches ` +
       `sink ${sink}.`,
@@ -235,8 +275,11 @@ export function blueprintBrief(b: SwarmExploitBlueprint): string {
       : ceOracle
         ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${ceOracle}", script }); ` +
           `${computeExprProveRecipe(ceOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
-        : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
-          'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
+        : qdOracle
+          ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${qdOracle}", script }); ` +
+            `${queryDiffProveRecipe(qdOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
+          : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
+            'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
   ]
     .filter(Boolean)
     .join('\n')

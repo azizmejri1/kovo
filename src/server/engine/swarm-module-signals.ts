@@ -6,6 +6,7 @@
  *   - `renderModuleFocusLeads`: the bounded focus block a module hunter's kickoff carries.
  *   - `MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE`: the CWE-306 `hyp/authentication/*` hunter rule (one Mode D script).
  *   - `EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE`: the compute_expr `hyp/expression_eval/*` hunter rule (one Mode D script).
+ *   - `QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE`: the query_differential `hyp/query_injection/*` hunter rule (Mode D).
  */
 import { SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX } from '../run-safety-budgets.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
@@ -19,7 +20,7 @@ import {
   type SwarmWhiteBoxSignal,
   type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
-import { computeExprProveRecipe } from './swarm-unit-planning.ts'
+import { computeExprProveRecipe, queryDiffProveRecipe } from './swarm-unit-planning.ts'
 
 /** Mutating REST methods (Tier-1 `proto/rest` cluster counting, unguarded static mutation signals). */
 export const REST_MUTATING_METHODS: ReadonlySet<string> = new Set([
@@ -59,6 +60,20 @@ export const EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE =
   'caller data reaches the evaluator, then submit ONE Mode D verify_finding({ oracle, script }) calling ' +
   `ctx.prove.injection (never the AuthZ victim/attacker/readback proof). ${computeExprProveRecipe('ssti')} On reject, ` +
   'follow its nextHint and retry. Call complete() only after a verify_finding verdict for every hypothesis.'
+
+/** `hyp/query_injection/*`: the query_differential (SQLi / NoSQLi boolean pair) sink-hypothesis units. */
+export const isQueryInjectionHypothesisUnit = (module: string): boolean =>
+  module.startsWith(`${SWARM_HYPOTHESIS_UNIT_PREFIX}query_injection/`)
+
+/**
+ * query_differential `hyp/query_injection/*` hunter rule: only `ctx.prove.booleanDiff` inside ONE Mode D script mints
+ * the host-stamped boolean pair, so a sandbox scriptRunId, cited exchanges or a reproducer can never settle it.
+ */
+export const QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE =
+  'Query-injection unit (query_differential, white-box): for each dossier hypothesis, confirm with read_source that ' +
+  'caller data reaches the query builder, then submit ONE Mode D verify_finding({ oracle, script }) calling ' +
+  `ctx.prove.booleanDiff (never a separate run_sandbox_script proof). ${queryDiffProveRecipe('sqli_boolean')} ` +
+  'On reject, follow its nextHint and retry. Call complete() only after a verify_finding verdict for every hypothesis.'
 
 /**
  * Host-known swarm priority signals (C17 work-unit ranking): white-box role premises + guard asymmetries (tier 0),

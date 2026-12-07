@@ -74,7 +74,9 @@ import {
   EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE,
   isExpressionEvalHypothesisUnit,
   isMissingAuthHypothesisUnit,
+  isQueryInjectionHypothesisUnit,
   MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE,
+  QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE,
   renderModuleFocusLeads,
   REST_MUTATING_METHODS,
 } from './swarm-module-signals.ts'
@@ -325,7 +327,9 @@ export function buildSwarmHunterPrompt(
       ? MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE
       : isExpressionEvalHypothesisUnit(spec.focus!.module)
         ? EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE
-        : HYPOTHESIS_UNIT_KICKOFF_RULE
+        : isQueryInjectionHypothesisUnit(spec.focus!.module)
+          ? QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE
+          : HYPOTHESIS_UNIT_KICKOFF_RULE
     : protocolUnit
       ? PROTOCOL_UNIT_KICKOFF_RULE
       : spec.focus

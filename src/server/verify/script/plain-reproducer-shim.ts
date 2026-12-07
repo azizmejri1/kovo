@@ -78,7 +78,9 @@ export const NON_AUTHZ_PROVE_SDK_METHODS = Object.freeze([
 ] as const)
 export type NonAuthzProveSdkMethod = (typeof NON_AUTHZ_PROVE_SDK_METHODS)[number]
 const NON_AUTHZ_PROVE_GUIDE_ARGS: Readonly<Record<NonAuthzProveSdkMethod, string>> = Object.freeze({
-  booleanDiff: '{control, variant} (SQLi/NoSQLi boolean pairs)',
+  booleanDiff:
+    "{method, path, persona: '<non-owner>', booleanBase: '<valid>', json: {..: '{{bool}}'}} 1-template or 3-arm " +
+    '{{boolBase}}/{{boolTrue}}/{{boolFalse}} (SQLi/NoSQLi boolean pairs; Mode D script only)',
   timingDiff: '{control, variant} with {{delayToken}} (blind time SQLi/CMDi doses)',
   injection: '{control, probe} with {{expr}} (SSTI/CMDi/code eval: 2 host-minted math challenges)',
   oob:

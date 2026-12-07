@@ -29,6 +29,7 @@ import {
   chunkOversizedFamilies,
   clipSummary,
   computeExprProveRecipe,
+  queryDiffProveRecipe,
   mintStaticOpModules,
   noteModule,
   plannedModuleBrief,
@@ -304,7 +305,9 @@ function planHypothesisUnits(
           `following the dossier request shape and guarded sibling; ${MISSING_AUTH_PROVE_RECIPE}`
         : g.family === 'expression_eval'
           ? ` ${computeExprProveRecipe('ssti')}`
-          : ''),
+          : g.family === 'query_injection'
+            ? ` ${queryDiffProveRecipe('sqli_boolean')}`
+            : ''),
   }))
 }
 
