@@ -290,6 +290,25 @@ export const CODE_AUDITOR_CALLCHAIN_CLOSURE_WALK = Object.freeze({
 } as const)
 
 /**
+ * C30 `read_call_chain` pack ceilings (OOM + model-context guards; the tool-result byte fit trims further). Every cut is
+ * counted on the pack as `packTruncated` (dropped items per bound) and on `swarm.code_auditor.callchain_truncated`:
+ * `maxSliceLines` lines per returned slice (`read_source` pages the rest), `maxHopFanout` resolved callees / callers
+ * per frontier function, `maxHopNodes` hop nodes per direction, `maxArgTextChars` display chars per call argument
+ * (taint is judged on the full text), `maxClosureFiles` files parsed into the import-closure graph,
+ * `maxDefinitionsPerSymbol` definitions resolved per called name, and `maxCallSitesPerSymbol` call sites scanned per
+ * callee when walking callers.
+ */
+export const CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS = Object.freeze({
+  maxSliceLines: 160,
+  maxHopFanout: 8,
+  maxHopNodes: 32,
+  maxArgTextChars: 80,
+  maxClosureFiles: 96,
+  maxDefinitionsPerSymbol: 64,
+  maxCallSitesPerSymbol: 256,
+} as const)
+
+/**
  * C29 W0A resource-grouped Autorize unit coalescing (`planAutorizeWorkUnits`): single-op Tier-0 dossiers group by
  * `(origin, transport, resourcePrefix)` (the first `resourcePrefixDepth` static path segments) into units of
  * `[minOpsPerUnit, maxOpsPerUnit]` operations; sparse resource groups of one origin x transport pool together. Never

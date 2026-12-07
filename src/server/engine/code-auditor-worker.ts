@@ -289,8 +289,16 @@ interface MissionLoopState {
   readonly toolResultBytes: number
 }
 
-/** Record every repo file a read inspected, on the mission and the run-wide Gate A read anchor. */
-function recordReads(state: MissionLoopState, action: SwarmWorkerAction, result: string): void {
+/**
+ * Record every repo file a read inspected, on the mission and the run-wide Gate A read anchor, and count a
+ * `read_call_chain` pack its bounds cut (`packTruncated`) on `swarm.code_auditor.callchain_truncated`.
+ */
+function recordReads(
+  opts: RunCodeAuditorOptions,
+  state: MissionLoopState,
+  action: SwarmWorkerAction,
+  result: string,
+): void {
   const files: string[] = []
   const path = text(action.path) ?? text(action.file)
   if (path && (action.tool === READ_SOURCE_TOOL.name || action.tool === REPO_SEARCH_TOOL.name))
@@ -301,12 +309,18 @@ function recordReads(state: MissionLoopState, action: SwarmWorkerAction, result:
         filesRead?: unknown
         path?: unknown
         totalLines?: unknown
+        packTruncated?: unknown
       }
       if (Array.isArray(out.filesRead))
         files.push(...out.filesRead.filter(f => typeof f === 'string'))
       // Gate A bounds a blueprint's `sinkLine` by the line count the auditor's own read reported.
       if (typeof out.path === 'string' && Number.isInteger(out.totalLines))
         state.run.admission.fileLineCounts.set(posixRepoPath(out.path), out.totalLines as number)
+      if (out.packTruncated && typeof out.packTruncated === 'object')
+        opts.host.onEvent('swarm.code_auditor.callchain_truncated', {
+          workerId: opts.workerId,
+          ...(out.packTruncated as Record<string, unknown>),
+        })
     } catch {
       /* a non-JSON / malformed result carries no read anchors or line counts */
     }
@@ -334,7 +348,7 @@ async function executeMissionAction(
     return serveEmitBlueprint(host, state.run.admission, state.scope, action)
   if (action.tool === REPO_SEARCH_TOOL.name) {
     const result = serveRepoSearch(host.knowledge, action, state.toolResultBytes)
-    recordReads(state, action, result)
+    recordReads(opts, state, action, result)
     return result
   }
   if (action.tool === COMPLETE_TOOL.name) {
@@ -371,7 +385,7 @@ async function executeMissionAction(
     // The auditor's own id reaches the executor (one audited-file ledger identity across every mission worker).
     const outcome = await opts.executeSource(workerId, action)
     const result = typeof outcome === 'string' ? outcome : outcome.result
-    recordReads(state, action, result)
+    recordReads(opts, state, action, result)
     return result
   } catch (err) {
     if (host.isRunStop(err)) throw err

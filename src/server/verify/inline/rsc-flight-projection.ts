@@ -31,12 +31,15 @@
  * Canary-guided retention (`opts.anchors`: host-minted canaries / target entity ids): a deep App Router page whose
  * props count exceeds `maxCollectedProps` is scanned up to `maxAnchorScanProps`, then projected to ONLY the subtrees
  * carrying an anchor (anchor props + ancestor chain first, then descendants), capped at `maxCollectedProps`, so the
- * target record is never silently dropped behind unrelated layout props. Without an anchor-bearing subtree the
- * projection still fails closed with the truncation counter.
+ * target record is never silently dropped behind unrelated layout props. Every such retention reports
+ * `verify.witness_replay.rsc_flight_projection_anchor_retained` (unanchored props were cut, never silently). Without an
+ * anchor-bearing subtree the projection still fails closed with the truncation counter.
  */
 import { RSC_FLIGHT_PROJECTION_BUDGETS } from '../../run-safety-budgets.ts'
 
-export type RscFlightProjectionCounter = 'verify.witness_replay.rsc_flight_projection_truncated'
+export type RscFlightProjectionCounter =
+  | 'verify.witness_replay.rsc_flight_projection_truncated'
+  | 'verify.witness_replay.rsc_flight_projection_anchor_retained'
 export interface RscFlightProjection {
   readonly rscProps: readonly Record<string, unknown>[]
   /**
@@ -55,6 +58,8 @@ const MIN_ANCHOR_CHARS = 4
 
 const TRUNCATED_COUNTER: RscFlightProjectionCounter =
   'verify.witness_replay.rsc_flight_projection_truncated'
+const ANCHOR_RETAINED_COUNTER: RscFlightProjectionCounter =
+  'verify.witness_replay.rsc_flight_projection_anchor_retained'
 const FLIGHT_MEDIA_TYPE = 'text/x-component'
 /** Row id is 1-8 hex digits; an empty id is a React id-less hint / timing row (`:HL[...]`, `:N<ms>`). */
 const ROW_HEAD_RE = /^([0-9a-fA-F]{0,8}):/
@@ -355,6 +360,7 @@ export function projectRscFlightProps(
     if (all.rscProps.length <= maxCollectedProps) return all
     const kept = retainAnchoredSubtrees(all, opts.anchors ?? [])
     if (!kept) throw new ProjectionTruncated()
+    onTruncated?.(ANCHOR_RETAINED_COUNTER) // unanchored props past `maxCollectedProps` were cut
     return kept
   } catch (err) {
     if (err instanceof ProjectionTruncated) {

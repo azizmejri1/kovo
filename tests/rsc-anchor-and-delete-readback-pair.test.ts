@@ -75,8 +75,11 @@ test('(a) over-cap page keeps ONLY the anchor-bearing subtree when anchors are g
     undefined,
   )
   assert.deepEqual(counters, ['verify.witness_replay.rsc_flight_projection_truncated'])
-  const guided = projectRscFlightProps(FLIGHT, body, undefined, { anchors: [canary] })
+  const guided = projectRscFlightProps(FLIGHT, body, c => counters.push(c), { anchors: [canary] })
   assert.ok(guided, 'anchor-guided retention keeps the target record')
+  assert.deepEqual(counters.slice(1), [
+    'verify.witness_replay.rsc_flight_projection_anchor_retained',
+  ])
   assert.ok(guided.rscProps.length <= RSC_FLIGHT_PROJECTION_BUDGETS.maxCollectedProps)
   assert.ok(guided.rscProps.some(p => p.title === canary))
   assert.ok(

@@ -23,7 +23,7 @@
  * Claim leases renew on every worker turn; Pass-2 frontier units mint every 90s or when the queue runs low.
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
-import { planAutorizeWorkUnits } from './autorize-handoff.ts'
+import { AUTORIZE_UNIT_COALESCE_GROUPS, planAutorizeWorkUnits } from './autorize-handoff.ts'
 import { armedRunSeedSurface } from './seed-surface.ts'
 import {
   BRANCH_ECONOMY_HARD_CEILINGS,
@@ -187,7 +187,9 @@ export class SwarmCoordinator {
       ...(seedOnly
         ? {}
         : {
-            leadUnits: planAutorizeWorkUnits(opts.origins, opts.autorizeDossiers ?? []),
+            leadUnits: planAutorizeWorkUnits(opts.origins, opts.autorizeDossiers ?? [], {
+              onCoalesced: group => this.event(AUTORIZE_UNIT_COALESCE_GROUPS, { ...group }),
+            }),
             hypotheses: opts.knowledge.surface.sinkHypotheses,
             protocols: swarmProtocolClusters(opts.knowledge, opts.routes),
           }),

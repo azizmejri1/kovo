@@ -7,6 +7,9 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, test } from 'node:test'
+import { CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import { isComputePoolRegistered } from '../src/server/core/ports/runtime-discovery.ts'
+import { scanGrepSourceTree } from '../src/server/discovery/providers/phase0/untrusted-task-worker-entry.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import {
   executeReadCallChain,
@@ -51,7 +54,7 @@ type Pack = {
   }>
   callers?: Array<{ name: string; file: string; hop: number; via?: string }>
   siblingSignatures: Array<{ name: string; guards: string[]; route?: string }>
-  closureTruncated?: { walk: boolean; closureFiles: boolean }
+  packTruncated?: Record<string, number>
   truncated?: boolean
   totalBytes?: number
   shownBytes?: number
@@ -342,6 +345,20 @@ describe('read_call_chain context pack', () => {
     assert.equal(arg.text.length, 80)
   })
 
+  test('pack bounds are counted on packTruncated (callee fan-out), never a silently partial pack', () => {
+    const { maxHopFanout } = CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS
+    const names = Array.from({ length: maxHopFanout + 3 }, (_, i) => `step${i}`)
+    const root = repo({
+      'src/h.ts': `export function handler(id: string) {\n${names.map(n => `  ${n}(id)\n`).join('')}}\n`,
+      'src/s.ts': names.map(n => `export function ${n}(q: string) {\n  return q\n}\n`).join(''),
+    })
+    const pack = run({ repoDir: root }, { file: 'src/h.ts', symbol: 'handler', depth: 1 })
+    assert.equal(pack.callees!.length, maxHopFanout)
+    assert.deepEqual(pack.packTruncated, { calleeFanout: 3 })
+    const small = run({ repoDir: root }, { file: 'src/s.ts', symbol: 'step0', depth: 1 })
+    assert.equal(small.packTruncated, undefined, 'an uncut pack carries no truncation record')
+  })
+
   test('fitPagedToolResult enforces the tool-result byte budget with structured truncation metadata', () => {
     const body = (): string =>
       Array.from({ length: 30 }, (_, j) => `  const x${j} = '${'y'.repeat(60)}'`).join('\n')
@@ -387,10 +404,30 @@ describe('grep_source off the event loop (host-compute lane)', () => {
       ),
     )
 
-  test('without a registered compute pool the bounded in-process scan answers identically', async () => {
+  test('without a registered compute pool a literal scan fails closed (never a silent on-loop re-scan)', async t => {
+    if (isComputePoolRegistered()) return t.skip('a batch peer already registered the compute pool')
     const root = grepRepo()
-    const args = { query: 'needle-1', pageSize: 10 }
-    assert.equal(await executeGrepSourceAsync(root, args), executeGrepSource(root, args))
+    const out = JSON.parse(await executeGrepSourceAsync(root, { query: 'needle-1' })) as {
+      ok: boolean
+      errorCode: string
+    }
+    assert.deepEqual([out.ok, out.errorCode], [false, 'COMPUTE_POOL_UNAVAILABLE'])
+  })
+
+  test('a scan start outside the canonical root is a typed refusal, not an error-message match', () => {
+    const root = grepRepo()
+    const req = {
+      canonicalRoot: join(root, 'pkg0'),
+      start: root,
+      query: 'needle',
+      offset: 0,
+      pageSize: 5,
+      maxFiles: 10,
+      maxFileBytes: 4096,
+      maxRetained: 10,
+      maxSnippetChars: 80,
+    }
+    assert.deepEqual(scanGrepSourceTree(req), { refused: 'PATH_OUTSIDE_REPO' })
   })
 
   test('literal scans run on the worker lane without blocking the event loop and match the sync result', async () => {

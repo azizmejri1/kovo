@@ -23,10 +23,12 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { compileLinearRegex, MAX_REGEX_VM_STEPS } from './source-regex.ts'
-import { runComputeTask, UntrustedComputeAbortedError, type ComputeTaskRoute } from '../core/ports/runtime-discovery.ts'
+import {
+  isComputePoolRegistered, runComputeTask, UntrustedComputeAbortedError, type ComputeTaskRoute,
+} from '../core/ports/runtime-discovery.ts'
 import {
   isLikelyBinarySource as isLikelyBinary, scanGrepSourceTree, SOURCE_EXCLUDED_DIRS as EXCLUDED_DIRS,
-  type GrepSourceScanRequest, type GrepSourceScanResult,
+  type GrepSourceScanRefusal, type GrepSourceScanRequest, type GrepSourceScanResult,
 } from '../discovery/providers/phase0/untrusted-task-worker-entry.ts'
 
 export interface AuthXRayCodeSlice {
@@ -455,11 +457,16 @@ function scanGrepSourceInProcess(plan: GrepPlan): { scan: GrepSourceScanResult; 
   }
   try {
     const scan = scanGrepSourceTree(plan.scan, matchLine, () => budget.steps > MAX_REGEX_VM_STEPS)
+    if (scan.refused) return grepOutsideRepoError()
     return { scan, regexExhausted: budget.steps > MAX_REGEX_VM_STEPS }
   } catch {
     return grepTraversalError(plan)
   }
 }
+
+const grepOutsideRepoError = (): string =>
+  sourceError('grep_source', 'PATH_OUTSIDE_REPO', 'Resolved path escapes the repository root.',
+    'Pass a relative path strictly inside the repository.')
 
 function renderGrepSource(plan: GrepPlan, scan: GrepSourceScanResult, regexExhausted: boolean, resultBudget: ToolResultBudget): string {
   const { query, regexMode } = plan, { offset, pageSize } = plan.scan
@@ -510,25 +517,27 @@ export interface GrepSourceAsyncOptions extends ToolResultBudget {
 /**
  * `grep_source` with the literal scan (the default mode) off the Node event loop on the `host-compute` worker lane, so
  * concurrent auditors scanning thousands of files never stall the host. Regex queries compile to the step-budgeted VM
- * and stay in process (the discovery worker layer cannot load the engine VM). With no compute pool registered (isolated
- * unit tests) the same bounded in-process scan runs; a pool timeout / saturation is a structured tool error, never a
- * silent synchronous re-scan on the event loop.
+ * and stay in process (the discovery worker layer cannot load the engine VM). A missing compute pool (composition-root
+ * misconfiguration), a pool timeout or saturation is a structured tool error, never a silent synchronous re-scan on
+ * the event loop.
  */
 export async function executeGrepSourceAsync(repoDir: string, args: GrepSourceArgs, opts: GrepSourceAsyncOptions = {}): Promise<string> {
   const plan = planGrepSource(repoDir, args)
   if (typeof plan === 'string') return plan
   if (plan.regexMode) return executeGrepSource(repoDir, args, opts)
-  let scan: GrepSourceScanResult
+  if (!isComputePoolRegistered()) {
+    return sourceError('grep_source', 'COMPUTE_POOL_UNAVAILABLE', 'No off-loop compute pool is registered for literal grep_source scans.',
+      'Use grep_source with regex: true, or read_source on a known file.')
+  }
+  let scan: GrepSourceScanResult | GrepSourceScanRefusal
   try {
-    scan = await runComputeTask<GrepSourceScanResult>('grep_source', { ...plan.scan, softDeadlineMs: GREP_SOURCE_SOFT_DEADLINE_MS },
+    scan = await runComputeTask<GrepSourceScanResult | GrepSourceScanRefusal>('grep_source',
+      { ...plan.scan, softDeadlineMs: GREP_SOURCE_SOFT_DEADLINE_MS },
       { timeoutMs: GREP_SOURCE_TASK_TIMEOUT_MS, ...(opts.signal ? { signal: opts.signal } : {}) }, GREP_SOURCE_ROUTE)
   } catch (err) {
-    const unregistered = err instanceof UntrustedComputeAbortedError && opts.signal?.aborted !== true
-      && err.message.startsWith('No untrusted compute pool registered')
-    if (unregistered) return executeGrepSource(repoDir, args, opts)
     return grepWorkerError(plan, err, opts.signal)
   }
-  return renderGrepSource(plan, scan, false, opts)
+  return scan.refused ? grepOutsideRepoError() : renderGrepSource(plan, scan, false, opts)
 }
 
 function grepWorkerError(plan: GrepPlan, err: unknown, signal: AbortSignal | undefined): string {
@@ -543,10 +552,6 @@ function grepWorkerError(plan: GrepPlan, err: unknown, signal: AbortSignal | und
   if (name === 'UntrustedComputeQueueFullError') {
     return sourceError('grep_source', 'GREP_BUSY', 'The off-loop grep lane is saturated by concurrent scans.',
       'Retry shortly, or narrow pathPrefix so the scan finishes faster.')
-  }
-  if (name === 'UntrustedComputeWorkerError' && err instanceof Error && err.message.includes('escapes the repository root')) {
-    return sourceError('grep_source', 'PATH_OUTSIDE_REPO', 'Resolved path escapes the repository root.',
-      'Pass a relative path strictly inside the repository.')
   }
   return grepTraversalError(plan)
 }

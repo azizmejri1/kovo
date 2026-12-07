@@ -35,6 +35,7 @@ const C29_C30_SWARM_SEAM_COUNTERS = [
   'swarm.code_auditor.mission_started',
   'swarm.code_auditor.variant_minted',
   'swarm.code_auditor.variant_truncated',
+  'swarm.code_auditor.callchain_truncated',
   'swarm.code_auditor.blueprint_skeptic',
   'swarm.blueprint_gate.evaluated',
   'swarm.blueprint_gate.refuted_patterns_recorded',

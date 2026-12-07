@@ -5,8 +5,8 @@
  * sibling-handler table.
  *
  * Graph source: a per-call polyglot `CodeGraphPort` over the anchor file's bounded import closure (forward imports,
- * importers, same-directory siblings) from the `policy-source-walk` index; a walk the budget cut reports
- * `closureTruncated` (never a silently partial graph). Every included file is re-read through the `repoDir` jail
+ * importers, same-directory siblings) from the `policy-source-walk` index. Every `CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS` /
+ * closure-walk cut is counted on the pack as `packTruncated` (never a silently partial graph or pack). Every included file is re-read through the `repoDir` jail
  * (`loadJailedSourceLines` / `readJailedSourceWindow`: no traversal, absolute paths or symlink escapes) and secret
  * paths are never included. `filesRead` lists every returned file so the caller records them as read anchors.
  */
@@ -14,7 +14,10 @@ import type { Tool } from '@earendil-works/pi-ai'
 import { int, obj, oneOf, opt, str } from '@earendil-works/pi-schema'
 import { posix } from 'node:path'
 import { blockEnd } from '../discovery/audit/policy-callee-guards.ts'
-import { CODE_AUDITOR_CALLCHAIN_CLOSURE_WALK } from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
+  CODE_AUDITOR_CALLCHAIN_CLOSURE_WALK,
+  CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS as B,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
 import { buildPolicySourceIndex } from '../discovery/audit/policy-source-walk.ts'
 import { createPolyglotCodeGraph, type CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import type { RouteGuardIRRecord } from '../discovery/route-ir/types.ts'
@@ -59,16 +62,25 @@ type PackItem = { readonly section: Section; readonly entry: object; readonly fi
 type Read = (rel: string) => readonly string[] | undefined
 type Step = (n: HopNode) => HopNode[]
 
-// kovo-cap: physical:CALLCHAIN_SLICE_LINES — lines per returned slice (handler / guard / hop body); read_source pages the rest
-const MAX_SLICE_LINES = 160
-// kovo-cap: physical:CALLCHAIN_FANOUT — resolved callees / callers per frontier function (one hop)
-const MAX_HOP_FANOUT = 8
-// kovo-cap: physical:CALLCHAIN_NODES — hop nodes per direction (OOM + context guard; the byte fit trims further)
-const MAX_PACK_NODES = 32
-// kovo-cap: physical:CALLCHAIN_ARG_TEXT — display chars per call argument (taint is judged on the full text)
-const MAX_ARG_TEXT_CHARS = 80
-// kovo-cap: physical:CALLCHAIN_CLOSURE_FILES — files parsed into the import-closure fallback graph
-const MAX_CLOSURE_FILES = 96
+/** Items each pack bound dropped in one call (`packTruncated`; `closureWalk` = 1 when the repo walk was cut). */
+type CutKey =
+  | 'closureWalk'
+  | 'closureFiles'
+  | 'calleeFanout'
+  | 'callerFanout'
+  | 'callSites'
+  | 'hopNodes'
+  | 'definitions'
+type Cuts = Record<CutKey, number>
+const noCuts = (): Cuts => ({
+  closureWalk: 0,
+  closureFiles: 0,
+  calleeFanout: 0,
+  callerFanout: 0,
+  callSites: 0,
+  hopNodes: 0,
+  definitions: 0,
+})
 const CLOSURE_BUDGETS = {
   ...CODE_AUDITOR_CALLCHAIN_CLOSURE_WALK,
   maxObligations: 0,
@@ -115,9 +127,21 @@ function bodySpan(file: string, lines: readonly string[], line: number): Span {
   return { file, startLine: start, endLine: Math.max(start, end) }
 }
 
+/** Definitions of `name`, `preferFile` first, bounded by `maxDefinitionsPerSymbol` (cut definitions are counted). */
+function definitionsOf(graph: CodeGraphPort, cuts: Cuts, name: string, preferFile: string) {
+  const all = graph.findDefinitions(name, { limit: B.maxDefinitionsPerSymbol + 1 })
+  const ordered = [
+    ...all.filter(d => d.file === preferFile),
+    ...all.filter(d => d.file !== preferFile),
+  ]
+  const found = ordered.slice(0, B.maxDefinitionsPerSymbol)
+  cuts.definitions += all.length - found.length
+  return found
+}
+
 /** First non-class definition of `name` readable through the jail, preferring `preferFile`. */
-function defSpan(graph: CodeGraphPort, read: Read, name: string, preferFile: string) {
-  const found = graph.findDefinitions(name, { limit: 8 })
+function defSpan(graph: CodeGraphPort, read: Read, cuts: Cuts, name: string, preferFile: string) {
+  const found = definitionsOf(graph, cuts, name, preferFile)
   const defs = found.filter(d => d.kind !== 'class' && read(d.file))
   const def = defs.find(d => d.file === preferFile) ?? defs[0]
   return def ? { def, span: bodySpan(def.file, read(def.file)!, def.line) } : undefined
@@ -147,12 +171,7 @@ function importSpecs(file: string, text: string): string[] {
  * Import-closure fallback graph: forward imports (plus same-directory package siblings) of the anchor file and the
  * files importing it, `depth` levels each way, over the bounded server-first `policy-source-walk` index.
  */
-type ClosureGraph = {
-  readonly graph: CodeGraphPort
-  /** Which bound cut the closure: the repo walk budget and/or the closure file cap (never silently partial). */
-  readonly truncated?: { readonly walk: boolean; readonly closureFiles: boolean }
-}
-function closureGraph(repoDir: string, rel: string, depth: number): ClosureGraph {
+function closureGraph(repoDir: string, rel: string, depth: number, cuts: Cuts): CodeGraphPort {
   const index = buildPolicySourceIndex(repoDir, CLOSURE_BUDGETS)
   const text = new Map(index.files.map(f => [f.rel, f.text] as const))
   const all = [...text.keys()]
@@ -166,20 +185,24 @@ function closureGraph(repoDir: string, rel: string, depth: number): ClosureGraph
     forward.set(f, out)
     return out
   }
-  const picked = new Set([rel, ...all.filter(f => dirOf(f) === dirOf(rel))])
-  let frontier = [rel]
-  let capped = false
-  for (let d = 0; d < depth && frontier.length > 0 && picked.size < MAX_CLOSURE_FILES; d += 1) {
-    const importers = all.filter(g => frontier.some(f => edges(g).includes(f)))
-    frontier = [...frontier.flatMap(edges), ...importers].filter(f => !picked.has(f))
-    for (const f of frontier)
-      if (picked.size < MAX_CLOSURE_FILES) picked.add(f)
-      else capped = true
+  const picked = new Set([rel])
+  const pick = (fs: readonly string[]): void => {
+    for (const f of fs)
+      if (picked.has(f)) continue
+      else if (picked.size < B.maxClosureFiles) picked.add(f)
+      else cuts.closureFiles += 1
   }
+  pick(all.filter(f => dirOf(f) === dirOf(rel)))
+  let frontier = [rel]
+  for (let d = 0; d < depth && frontier.length > 0; d += 1) {
+    const importers = all.filter(g => frontier.some(f => edges(g).includes(f)))
+    frontier = [...new Set([...frontier.flatMap(edges), ...importers])].filter(f => !picked.has(f))
+    pick(frontier)
+    frontier = frontier.filter(f => picked.has(f))
+  }
+  if (index.truncated) cuts.closureWalk = 1
   const files = [...picked].flatMap(p => (text.has(p) ? [{ path: p, content: text.get(p)! }] : []))
-  const graph = createPolyglotCodeGraph('', { files })
-  const cut = index.truncated || capped
-  return cut ? { graph, truncated: { walk: index.truncated, closureFiles: capped } } : { graph }
+  return createPolyglotCodeGraph('', { files })
 }
 
 /** Positional arguments of the call whose name starts at `col` (top-level commas on one line). */
@@ -190,7 +213,7 @@ function callArgs(line: string, col: number, callerParams: ReadonlySet<string>):
     if (depth === 0 && (ch === ',' || ch === ')')) {
       const full = cur.trim()
       const fromCallerParam = (full.match(IDENT_RE) ?? []).some(i => callerParams.has(i))
-      const text = full.slice(0, MAX_ARG_TEXT_CHARS)
+      const text = full.slice(0, B.maxArgTextChars)
       const cut = text.length < full.length ? { textTruncated: true as const } : {}
       if (full) out.push({ pos: out.length, text, fromCallerParam, ...cut })
       cur = ''
@@ -204,7 +227,7 @@ function callArgs(line: string, col: number, callerParams: ReadonlySet<string>):
 }
 
 /** One hop of callees resolved through the polyglot graph (same-file definitions first). */
-function polyCallees(graph: CodeGraphPort, read: Read, from: HopNode): HopNode[] {
+function polyCallees(graph: CodeGraphPort, read: Read, cuts: Cuts, from: HopNode): HopNode[] {
   const lines = read(from.file) ?? []
   const sig = /\(([^)]*)\)/.exec(lines[from.startLine - 1] ?? '')?.[1] ?? ''
   const params = new Set(sig.match(IDENT_RE) ?? [])
@@ -212,24 +235,35 @@ function polyCallees(graph: CodeGraphPort, read: Read, from: HopNode): HopNode[]
   for (let ln = from.startLine + 1; ln <= from.endLine; ln += 1) {
     for (const m of (lines[ln - 1] ?? '').matchAll(CALL_RE)) {
       const name = m[1]!
-      if (NOT_CALLS.has(name) || seen.has(name) || out.length >= MAX_HOP_FANOUT) continue
+      if (NOT_CALLS.has(name) || seen.has(name)) continue
       seen.add(name)
-      const hit = defSpan(graph, read, name, from.file)
+      const hit = defSpan(graph, read, cuts, name, from.file)
+      if (!hit) continue
+      if (out.length >= B.maxHopFanout) {
+        cuts.calleeFanout += 1
+        continue
+      }
       const args = callArgs(lines[ln - 1]!, m.index, params)
-      if (hit) out.push({ ...hit.span, name, hop: from.hop + 1, via: `${from.file}:${ln}`, args })
+      out.push({ ...hit.span, name, hop: from.hop + 1, via: `${from.file}:${ln}`, args })
     }
   }
   return out
 }
 
 /** One hop of callers: each call site of `to.name`, widened to its enclosing definition when the graph names one. */
-function polyCallers(graph: CodeGraphPort, read: Read, to: HopNode): HopNode[] {
+function polyCallers(graph: CodeGraphPort, read: Read, cuts: Cuts, to: HopNode): HopNode[] {
   const out: HopNode[] = []
-  for (const site of graph.findCallers(to.name, { limit: MAX_HOP_FANOUT * 2 })) {
+  const sites = graph.findCallers(to.name, { limit: B.maxCallSitesPerSymbol + 1 })
+  cuts.callSites += Math.max(0, sites.length - B.maxCallSitesPerSymbol)
+  for (const site of sites.slice(0, B.maxCallSitesPerSymbol)) {
     const lines = read(site.file)
     const inside = site.file === to.file && site.line >= to.startLine && site.line <= to.endLine
-    if (!lines || inside || out.length >= MAX_HOP_FANOUT) continue
-    const defs = site.caller ? graph.findDefinitions(site.caller) : []
+    if (!lines || inside) continue
+    if (out.length >= B.maxHopFanout) {
+      cuts.callerFanout += 1
+      continue
+    }
+    const defs = site.caller ? definitionsOf(graph, cuts, site.caller, site.file) : []
     const def = defs.filter(d => d.file === site.file && d.line <= site.line).at(-1)
     const span = def ? bodySpan(site.file, lines, def.line) : bodySpan(site.file, lines, site.line)
     const name = def?.symbol ?? site.caller ?? `${site.file}:${site.line}`
@@ -246,12 +280,18 @@ const boundRecords = (ctx: ReadCallChainContext, h: Span): RouteGuardIRRecord[] 
   })
 
 /** Guard bodies: RouteGuardIR `guardOrigins` of the bound records + the CodeGraph middleware / decorator chain. */
-function guardSpans(graph: CodeGraphPort, read: Read, h: HopNode, bound: RouteGuardIRRecord[]) {
+function guardSpans(
+  graph: CodeGraphPort,
+  read: Read,
+  cuts: Cuts,
+  h: HopNode,
+  bound: RouteGuardIRRecord[],
+) {
   const chain = graph.traceMiddlewareChain(h.file, h.name).map(s => ({ ...s, label: s.name }))
   const out: Array<{ label: string; span: Span }> = [] // label + resolved body span
   for (const g of [...bound.flatMap(r => r.guardOrigins ?? []), ...chain]) {
     const at = read(g.file),
-      hit = defSpan(graph, read, lastIdent(g.label), g.file)
+      hit = defSpan(graph, read, cuts, lastIdent(g.label), g.file)
     const span = hit?.span ?? (at && bodySpan(g.file, at, g.line))
     if (span && !out.some(o => spanKey(o.span) === spanKey(span))) out.push({ ...g, span })
   }
@@ -271,16 +311,18 @@ function siblingRows(ctx: ReadCallChainContext, h: Span, bound: readonly RouteGu
     }))
 }
 
-/** Breadth-first hop expansion from `seed` up to `depth`. */
-function walkHops(seed: HopNode, depth: number, step: Step) {
+/** Breadth-first hop expansion from `seed` up to `depth`; nodes past `maxHopNodes` are counted, never expanded. */
+function walkHops(seed: HopNode, depth: number, step: Step, cuts: Cuts) {
   const out: HopNode[] = []
   const seen = new Set([spanKey(seed)])
   let frontier = [seed]
-  for (let hop = 0; hop < depth && frontier.length > 0 && out.length < MAX_PACK_NODES; hop += 1) {
-    frontier = frontier.flatMap(step).filter(n => !seen.has(spanKey(n)) && !!seen.add(spanKey(n)))
+  for (let hop = 0; hop < depth && frontier.length > 0; hop += 1) {
+    const next = frontier.flatMap(step).filter(n => !seen.has(spanKey(n)) && !!seen.add(spanKey(n)))
+    frontier = next.slice(0, Math.max(0, B.maxHopNodes - out.length))
+    cuts.hopNodes += next.length - frontier.length
     out.push(...frontier)
   }
-  return out.slice(0, MAX_PACK_NODES)
+  return out
 }
 
 type Target = { rel: string; lines: readonly string[]; symbol: string | undefined; anchor: number }
@@ -315,20 +357,20 @@ export function executeReadCallChain(ctx: ReadCallChainContext, args: ReadCallCh
   const direction = d === 'callers' || d === 'both' ? d : 'callees'
   const depth = intIn(args.depth, 1, 4) ?? 2
   const read = jailedLines(ctx.repoDir)
-  let built: ClosureGraph | undefined
-  const closure = (): ClosureGraph => (built ??= closureGraph(ctx.repoDir, rel, depth))
-  const graph = (): CodeGraphPort => closure().graph
+  const cuts = noCuts()
+  let built: CodeGraphPort | undefined
+  const graph = (): CodeGraphPort => (built ??= closureGraph(ctx.repoDir, rel, depth, cuts))
   const callName = lastIdent(/[\w$]+\s*\(/.exec(lines[anchor - 1] ?? '')?.[0] ?? 'handler')
   const handler: HopNode = { ...bodySpan(rel, lines, anchor), name: symbol ?? callName, hop: 0 }
   const bound = boundRecords(ctx, handler)
-  const down = (n: HopNode) => polyCallees(graph(), read, n)
-  const up = (n: HopNode) => polyCallers(graph(), read, n)
-  const callees = direction === 'callers' ? [] : walkHops(handler, depth, down)
-  const callers = direction === 'callees' ? [] : walkHops(handler, depth, up)
+  const down = (n: HopNode) => polyCallees(graph(), read, cuts, n)
+  const up = (n: HopNode) => polyCallers(graph(), read, cuts, n)
+  const callees = direction === 'callers' ? [] : walkHops(handler, depth, down, cuts)
+  const callers = direction === 'callees' ? [] : walkHops(handler, depth, up, cuts)
 
   const maxBytes = src.resolveToolResultBytes(ctx.toolResultBytes, CALL_PACK_DEFAULT_BYTES)
   const sliceOf = (s: Span, bytes: number) => {
-    const endLine = Math.min(s.endLine, s.startLine + MAX_SLICE_LINES - 1)
+    const endLine = Math.min(s.endLine, s.startLine + B.maxSliceLines - 1)
     const window = { startLine: s.startLine, endLine, maxContentBytes: bytes }
     const r = src.readJailedSourceWindow(ctx.repoDir, s.file, window)
     if (!r.ok) return undefined
@@ -337,7 +379,7 @@ export function executeReadCallChain(ctx: ReadCallChainContext, args: ReadCallCh
   }
   const itemBytes = Math.max(1024, Math.floor(maxBytes / 4))
   const items: PackItem[] = []
-  for (const g of guardSpans(graph(), read, handler, bound)) {
+  for (const g of guardSpans(graph(), read, cuts, handler, bound)) {
     const slice = sliceOf(g.span, itemBytes)
     const entry = slice && { label: g.label, ...slice }
     if (entry) items.push({ section: 'guards', entry, file: entry.file })
@@ -355,6 +397,9 @@ export function executeReadCallChain(ctx: ReadCallChainContext, args: ReadCallCh
   const handlerSlice = sliceOf(handler, Math.max(1024, Math.floor(maxBytes / 2)))
   if (!handlerSlice) return fail('READ_ERROR', `Unable to slice '${rel}'.`, 'Use read_source.')
 
+  const cutEntries = Object.entries(cuts).filter(([, n]) => n > 0)
+  const packTruncated =
+    cutEntries.length > 0 ? { packTruncated: Object.fromEntries(cutEntries) } : {}
   const { result } = src.fitPagedToolResult(items, maxBytes, (shown, meta) => {
     const pick = (s: Section) => shown.filter(i => i.section === s).map(i => i.entry)
     const files = new Set([handlerSlice.file, ...shown.flatMap(i => (i.file ? [i.file] : []))])
@@ -365,7 +410,7 @@ export function executeReadCallChain(ctx: ReadCallChainContext, args: ReadCallCh
       ...(direction !== 'callers' ? { callees: pick('callees') } : {}),
       ...(direction !== 'callees' ? { callers: pick('callers') } : {}),
       siblingSignatures: pick('siblingSignatures'),
-      ...(built?.truncated ? { closureTruncated: built.truncated } : {}),
+      ...packTruncated,
       ...meta,
       ...trimmed,
     }

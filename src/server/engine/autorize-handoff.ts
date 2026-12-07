@@ -12,7 +12,7 @@
  * Pure structural logic over host-recorded state (never a model claim, zero app vocabulary).
  */
 import { SWARM_AUTORIZE_COALESCE } from '../core/budgets/run-safety-budgets-swarm.ts'
-import type { CapturedWireVaultPort, SeamTrace } from '../core/ports/run-graph.ts'
+import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import type { CapturedAnomalyTag } from '../verify/rpc/explore-rpc-captured.ts'
 import type { ExploreProtocolFrame } from '../verify/rpc/explore-rpc-protocol.ts'
 import type { LiveWireAnomaly } from './app-knowledge-briefing.ts'
@@ -101,6 +101,12 @@ function dossierBlock(d: AutorizeAnomalyDossier): string {
 
 /** Seam counter: multi-operation Autorize units created by resource-grouped coalescing. */
 export const AUTORIZE_UNIT_COALESCE_GROUPS = 'swarm.unit_coalesce.autorize_groups_created'
+
+/** One multi-operation Autorize unit created by resource-grouped coalescing. */
+interface AutorizeCoalescedGroup {
+  readonly module: string
+  readonly operations: number
+}
 
 /** One captured operation (origin x transport x operation) with every unconfirmed dossier on it. */
 interface AutorizeOpEntry {
@@ -212,13 +218,13 @@ function coalescedUnit(pack: readonly AutorizeOpEntry[], used: Set<string>): Swa
 /**
  * Tier-0 units over every in-scope unconfirmed dossier, coalesced per `(origin, transport, resourcePrefix)` into dense
  * `SWARM_AUTORIZE_COALESCE` operation units (first-seen origin x transport order). Every operation's dossiers land in
- * exactly one brief; a lone operation keeps its legacy single-op unit. Multi-op units count on
- * `swarm.unit_coalesce.autorize_groups_created` when a seam trace is supplied.
+ * exactly one brief; a lone operation keeps its legacy single-op unit. Each multi-op unit is reported through
+ * `onCoalesced` (the swarm coordinator emits it as `swarm.unit_coalesce.autorize_groups_created`).
  */
 export function planAutorizeWorkUnits(
   origins: readonly string[],
   dossiers: readonly AutorizeAnomalyDossier[],
-  opts: { readonly trace?: Pick<SeamTrace, 'count'> } = {},
+  opts: { readonly onCoalesced?: (group: AutorizeCoalescedGroup) => void } = {},
 ): SwarmWorkUnit[] {
   const inScope = new Set(origins.map(o => o.toLowerCase()))
   const ops = new Map<string, AutorizeOpEntry>()
@@ -243,10 +249,10 @@ export function planAutorizeWorkUnits(
     partitions.set(key, [...(partitions.get(key) ?? []), e])
   }
   const used = new Set<string>()
-  const units = [...partitions.values()]
-    .flatMap(packAutorizeOps)
-    .map(pack => (pack.length === 1 ? singleOpUnit(pack[0]!) : coalescedUnit(pack, used)))
-  const groups = units.filter(u => !ops.has(u.claimKey)).length
-  if (groups > 0) opts.trace?.count(AUTORIZE_UNIT_COALESCE_GROUPS, groups)
-  return units
+  return [...partitions.values()].flatMap(packAutorizeOps).map(pack => {
+    if (pack.length === 1) return singleOpUnit(pack[0]!)
+    const unit = coalescedUnit(pack, used)
+    opts.onCoalesced?.({ module: unit.module, operations: pack.length })
+    return unit
+  })
 }

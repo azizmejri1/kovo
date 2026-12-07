@@ -117,7 +117,13 @@ export interface GrepSourceScanRequest {
 }
 
 /** Page window + counters of one scan (`reachable` = retained matches, `totalMatches` keeps counting past retention). */
+/** A scan the jail refused (typed, never inferred from an error message): `req.start` resolves outside the root. */
+export interface GrepSourceScanRefusal {
+  readonly refused: 'PATH_OUTSIDE_REPO'
+}
+
 export interface GrepSourceScanResult {
+  readonly refused?: undefined
   readonly page: readonly string[]
   readonly reachable: number
   readonly totalMatches: number
@@ -131,18 +137,18 @@ const insideRoot = (root: string, candidate: string): boolean =>
 
 /**
  * Prioritized, fair-shared scan (`selectWorkspaceFiles`) of every eligible file under `req.start`. `matchLine` defaults
- * to the case-insensitive literal matcher; `halt` lets a step-budgeted matcher stop the scan early. Throws when
- * `req.start` cannot be traversed or escapes `req.canonicalRoot` (realpath re-checked here, defence in depth).
+ * to the case-insensitive literal matcher; `halt` lets a step-budgeted matcher stop the scan early. A `req.start` that
+ * escapes `req.canonicalRoot` (realpath re-checked here, defence in depth) is a typed `PATH_OUTSIDE_REPO` refusal;
+ * throws only when `req.start` cannot be traversed.
  */
 export function scanGrepSourceTree(
   req: GrepSourceScanRequest,
   matchLine?: (line: string) => boolean,
   halt: () => boolean = () => false,
-): GrepSourceScanResult {
+): GrepSourceScanResult | GrepSourceScanRefusal {
   const root = realpathSync(req.canonicalRoot),
     start = realpathSync(req.start)
-  if (!insideRoot(root, start))
-    throw new Error('grep_source start path escapes the repository root')
+  if (!insideRoot(root, start)) return { refused: 'PATH_OUTSIDE_REPO' }
   const needle = req.query.toLowerCase()
   const match = matchLine ?? ((line: string): boolean => line.toLowerCase().includes(needle))
   const deadline =

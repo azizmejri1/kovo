@@ -24,6 +24,8 @@ import {
   missionUsdCap,
   missionWorkerCap,
 } from '../src/server/engine/code-auditor-scheduler.ts'
+import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import { runSwarm } from '../src/server/engine/swarm-coordinator.ts'
 import {
   AUTORIZE_UNIT_COALESCE_GROUPS,
   autorizeResourcePrefix,
@@ -325,8 +327,8 @@ describe('resource-grouped Autorize unit coalescing', () => {
     assert.equal(ds.length, 46)
     ds.push({ ...dossier('rest', 'GET', '/api/r0/:id/sub0'), status: 'confirmed' })
     ds.push(dossier('rest', 'GET', '/api/r0/:id/out', 'http://other.test'))
-    const trace = createSeamTrace()
-    const units = planAutorizeWorkUnits([ORIGIN], ds, { trace })
+    const groups: Array<{ module: string; operations: number }> = []
+    const units = planAutorizeWorkUnits([ORIGIN], ds, { onCoalesced: g => void groups.push(g) })
     assert.ok(units.length >= 6 && units.length <= 10, `46 ops -> ${units.length} units`)
     const { minOpsPerUnit: lo, maxOpsPerUnit: hi } = SWARM_AUTORIZE_COALESCE
     for (const u of units) {
@@ -345,17 +347,51 @@ describe('resource-grouped Autorize unit coalescing', () => {
     }
     assert.ok(!briefs.includes(`dossier dossier-${ds.length - 1} `), 'confirmed dossier excluded')
     assert.ok(!briefs.includes('other.test'), 'out-of-scope origin excluded')
-    assert.equal(trace.get(AUTORIZE_UNIT_COALESCE_GROUPS), units.length)
+    assert.deepEqual(
+      groups.map(g => g.module),
+      units.map(u => u.module),
+      'every multi-op unit is reported once',
+    )
+  })
+
+  it('the swarm coordinator emits one autorize_groups_created event per coalesced unit', async () => {
+    const ds = Array.from({ length: 6 }, (_, i) => dossier('rest', 'GET', `/api/coal/:id/s${i}`))
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    let turns = 0
+    await runSwarm({
+      runId: 'run_autorize_coalesce_seam',
+      origins: [ORIGIN],
+      routes: [],
+      knowledge: buildAppKnowledgeIndex({ routes: [] }),
+      autorizeDossiers: ds,
+      driver: async req => ({
+        actions: [{ tool: 'complete', callId: `c_${req.workerId}`, reason: 'done' }],
+      }),
+      executeTool: async () => '{"ok":true}',
+      transcript: {
+        recordTurn: () => void (turns += 1),
+        flush: async () => undefined,
+        turnsWritten: () => turns,
+      },
+      maxTotalTurns: 50,
+      onEvent: (kind, detail) => void events.push([kind, detail]),
+    })
+    const groups = events.filter(([k]) => k === AUTORIZE_UNIT_COALESCE_GROUPS).map(([, d]) => d)
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0]!.operations, 6)
   })
 
   it('keeps the legacy single-op unit for a lone operation (streamed dossiers)', () => {
     const d = dossier('rest', 'GET', '/api/solo/:id')
-    const trace = createSeamTrace()
-    const [u, ...rest] = planAutorizeWorkUnits([ORIGIN], [d, { ...d, dossierId: 'dup' }], { trace })
+    const groups: unknown[] = []
+    const onCoalesced = (g: unknown) => void groups.push(g)
+    const [u, ...rest] = planAutorizeWorkUnits([ORIGIN], [d, { ...d, dossierId: 'dup' }], {
+      onCoalesced,
+    })
     assert.equal(rest.length, 0)
     assert.equal(u!.module, autorizeUnitModuleOf(d))
     assert.ok(u!.brief?.includes('dossier dup '))
-    assert.equal(trace.get(AUTORIZE_UNIT_COALESCE_GROUPS), 0)
+    assert.equal(groups.length, 0)
     assert.equal(
       autorizeResourcePrefix({ pathTemplate: '/api/trpc/router.proc?batch=1' }),
       'api/trpc',
