@@ -9,7 +9,8 @@
  */
 export const GO_REQUEST_READS: readonly RegExp[] = [
   /\.(?:Params?|ParamsInt(?:64)?|QueryParams?|DefaultQuery|GetQuery|QueryArray|QueryMap)\s*\(/,
-  /\.(?:PostForm|PostFormValue|PostFormArray|DefaultPostForm|GetPostForm|FormValue|FormFile|PathValue)\s*\(/,
+  /\.(?:PostForm|PostFormValue|PostFormArray|DefaultPostForm|GetPostForm)\s*\(/,
+  /\.(?:FormValue|FormFile|PathValue)\s*\(/,
   /\b(?:c|ctx|r|req)\.Query\s*\(/,
   /\.Req\.(?:URL|FormValue|Form|PostForm)\b|\b(?:r|req)\.(?:URL|Form|PostForm|MultipartForm)\b/,
   /\bchi\.URLParam\s*\(|\bmux\.Vars\s*\(/,
