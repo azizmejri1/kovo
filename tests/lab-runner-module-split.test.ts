@@ -80,6 +80,8 @@ const FACADE_VALUE_EXPORTS = [
   'labStateDir',
   'normalizeImageRepository',
   'parseAndSanitizeComposeYaml',
+  // C27 W2: non-constructing shared-runner peek (`ctx.prove.fileBoundary` sentinel lookup).
+  'peekSharedLabRunner',
   'prepareIastTelemetryDir',
   'pruneLabTelemetryDirs',
   'readLabRunRecord',
@@ -98,6 +100,8 @@ const FACADE_VALUE_EXPORTS = [
 /** Every LabRunner method reachable on instances before the split (own + inherited prototype chain). */
 const LAB_RUNNER_METHODS = [
   'constructor',
+  // C27 W2: host view of the run's out-of-root FS sentinels (`ctx.prove.fileBoundary`).
+  'fsSentinelFor',
   'getTarget',
   'launchServiceContainer',
   'listTargets',
