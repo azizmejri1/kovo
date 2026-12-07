@@ -362,11 +362,19 @@ test('oob_callback confirms only a delivered callback that post-dates the carrie
     receivedAtMs: 30_000,
     injectedAtMs: 1_000,
     latencyMs: 29_000,
+    custodyBoundary: { tier: 'response_secret_readback', probeExchangeId: 'ex-inject' },
   })))
   assert.equal(confirmed.failure, undefined, confirmed.failure?.message ?? "unexpected failure")
   assert.equal(confirmed.result.verification.rule, 'oob')
   assert.equal(confirmed.result.confirmed, true)
   assert.deepEqual(confirmed.result.oobEventIds, ['sub-1'])
+
+  // R3-05: the same delivered callback without a host-forwarded K4 boundary tier is a blind webhook shape.
+  const blind = await runFloorRecipe(floorRecipe('oob_callback', oobArgs()), oobDeps(() => ({
+    id: 'sub-1b', token: CANARY, targetOrigin: ORIGIN, delivered: true, receivedAtMs: 30_000, injectedAtMs: 1_000,
+  })))
+  assert.equal(blind.result.confirmed, false)
+  assert.match(blind.result.verification.reason, /oob_external_blind_webhook_only/)
 
   const missing = await runFloorRecipe(floorRecipe('oob_callback', oobArgs()), oobDeps(() => null))
   assert.equal(missing.result.confirmed, false)

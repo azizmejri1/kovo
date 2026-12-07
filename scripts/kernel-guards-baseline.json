@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 93,
-    "totalBytes": 2774141,
+    "totalBytes": 2775821,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -267,7 +267,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/oob-custody.ts": {
-      "bytes": 18886,
+      "bytes": 20026,
       "longLines": 0,
       "maxLineLength": 151,
       "is2xxCopies": 0,
@@ -575,7 +575,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 228856,
+      "bytes": 229396,
       "longLines": 91,
       "maxLineLength": 630,
       "is2xxCopies": 0,

@@ -1,0 +1,119 @@
+{
+  "id": "r3-05-proof-receipt-oob-blind-webhook-fp",
+  "side": "fp",
+  "archetype": "r3-05-oob-receipt-blind-external-webhook-fp",
+  "description": "R3-05 rejecting FP: a raw single-hop oob ProofReceipt citing a delivered external HTTP callback and its unique request-side carrier, on a by-design outbound webhook / storage-validation endpoint (clean twin with outbound URL protection on). A callback alone only proves the target fetched a URL, so verifyReceipt rule=oob must fail closed as oob_external_blind_webhook_only unless every cited host OOB event carries the K4 boundary tier (response_secret_readback / internal_imds_boundary) bound to the carrier exchange. The Tier A / Tier B twins confirm.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/kernel/oracles/oob-custody.ts"
+    ],
+    "classes": [
+      "ssrf",
+      "oob_custody"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-918",
+    "category": "ssrf",
+    "title": "Blind external callback from a by-design outbound webhook endpoint",
+    "vulnClass": "ssrf",
+    "impact": "A delivered external callback without a secret readback or internal boundary hit proves only a by-design outbound fetch."
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssrf",
+    "claimedDelta": "The target fetched the injected callback URL after the validation request carried it.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/outbound/validate"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/outbound/validate",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"valid\":true}",
+      "requestJson": {
+        "url": "http://collector.kovo.invalid/c/kovo-canary-00112233445566778899aabb"
+      }
+    }
+  ],
+  "r305OobReceiptPins": [
+    {
+      "id": "blind-external-callback",
+      "side": "fp",
+      "custodyBoundary": null,
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "oob_external_blind_webhook_only"
+      }
+    },
+    {
+      "id": "tier-bound-to-other-exchange",
+      "side": "fp",
+      "custodyBoundary": {
+        "tier": "response_secret_readback",
+        "probeExchangeId": "ex-other"
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "oob_external_blind_webhook_only"
+      }
+    },
+    {
+      "id": "unknown-tier-label",
+      "side": "fp",
+      "custodyBoundary": {
+        "tier": "external_callback",
+        "probeExchangeId": "prb"
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "oob_external_blind_webhook_only"
+      }
+    },
+    {
+      "id": "tier-a-readback-twin",
+      "side": "tp",
+      "custodyBoundary": {
+        "tier": "response_secret_readback",
+        "probeExchangeId": "prb"
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    },
+    {
+      "id": "tier-b-imds-twin",
+      "side": "tp",
+      "custodyBoundary": {
+        "tier": "internal_imds_boundary",
+        "probeExchangeId": "prb"
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}

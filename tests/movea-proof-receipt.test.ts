@@ -758,6 +758,8 @@ test('R2-H-11/H-6: OOB rejects response-only echoes, ambiguous carriers, pre-sta
     delivered: true,
     stage: 'immediate',
     receivedAtMs: 1_700_000_001_500,
+    // Host-forwarded K4 boundary tier (R3-05): blind callbacks without it fail closed.
+    custodyBoundary: { tier: 'internal_imds_boundary', probeExchangeId: 'ex-req' },
   }
   const signedEvent: ReceiptOobEvent = {
     ...baseEvent,

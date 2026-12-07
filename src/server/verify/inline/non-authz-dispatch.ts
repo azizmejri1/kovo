@@ -25,7 +25,11 @@ import {
   type ComputeExprStoredInput,
   type ComputeExprVulnClass,
 } from '../../kernel/oracles/compute-expr.ts'
-import { evaluateOobCustody, type OobCustodyInput } from '../../kernel/oracles/oob-custody.ts'
+import {
+  evaluateOobCustody,
+  type OobBoundaryTier,
+  type OobCustodyInput,
+} from '../../kernel/oracles/oob-custody.ts'
 import {
   evaluateProtocolStateOracle,
   type ProtocolStateOracleRequest,
@@ -85,6 +89,8 @@ export interface NonAuthzCustodyOutcome {
   readonly witnessId: string | null
   /** Evidence the oracle still needs (empty on confirm). */
   readonly missingEvidence: readonly string[]
+  /** `oob_custody` only: K4 boundary tier of a confirmed verdict (forwarded to the host OOB event attestation). */
+  readonly boundaryTier?: OobBoundaryTier | null
 }
 
 /** Relay one kernel verdict (`confirmed` / `reason` pass through verbatim) into the normalized outcome. */
@@ -120,7 +126,10 @@ export function dispatchNonAuthzCustody(req: NonAuthzCustodyRequest): NonAuthzCu
     }
     case 'oob_custody': {
       const v = evaluateOobCustody(req.input)
-      return outcome(f, v.oracle, v, v.reasonCode, v.probeExchangeId)
+      return {
+        ...outcome(f, v.oracle, v, v.reasonCode, v.probeExchangeId),
+        boundaryTier: v.boundaryTier,
+      }
     }
     case 'browser_exec': {
       const v = evaluateBrowserExec(req.input)

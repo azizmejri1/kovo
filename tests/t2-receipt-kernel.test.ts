@@ -966,6 +966,8 @@ test('H-20: buildAgentScriptReceipt builds and verifies OOB receipts via buildOo
     receivedAtMs: 1180,
     injectedAtMs: 1020,
     latencyMs: 160,
+    // R3-05: host-forwarded K4 boundary tier (stamped only from a confirmed `evaluateOobCustody`).
+    custodyBoundary: { tier: 'response_secret_readback', probeExchangeId: 'ex-inject' },
   }
   const builtWithEvents = buildAgentScriptReceipt({
     origin: ORIGIN,
@@ -982,7 +984,8 @@ test('H-20: buildAgentScriptReceipt builds and verifies OOB receipts via buildOo
   assert.equal(verEvents.confirmed, true, verEvents.reason)
   assert.equal(verEvents.rule, 'oob')
 
-  // Positive 2: via host `op: 'oob'` mint + wait transcript records (without separate oobEvents array)
+  // R3-05: host `op: 'oob'` mint + wait records alone (no K4 boundary tier) build the receipt, but a blind external
+  // callback is a by-design webhook shape and fails closed as `oob_external_blind_webhook_only`.
   const builtFromTranscript = buildAgentScriptReceipt({
     origin: ORIGIN,
     title: 'Blind XXE external entity callback',
@@ -994,7 +997,8 @@ test('H-20: buildAgentScriptReceipt builds and verifies OOB receipts via buildOo
   assert.deepEqual(builtFromTranscript.receipt.oobEventIds, ['sub-oob-1'])
   assert.deepEqual(builtFromTranscript.receipt.exchangeIds, ['ex-mint', 'ex-inject', 'ex-wait'])
   const verTranscript = verifyReceipt(builtFromTranscript.receipt, builtFromTranscript.transcript)
-  assert.equal(verTranscript.confirmed, true, verTranscript.reason)
+  assert.equal(verTranscript.confirmed, false)
+  assert.match(verTranscript.reason, /oob_external_blind_webhook_only/)
 
   // Negative 1: Undelivered callback returns null (fails closed)
   const undeliveredWait: ScriptProofExchange = {

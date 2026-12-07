@@ -177,7 +177,9 @@ test('M0 receipt: an OOB callback confirms only when a cited exchange carried th
       requestJson: { url: `http://relay.invalid/c/${token}` },
       json: { status: 'queued' },
     }), { carrierText: `POST /v1/integrations/webhook-test\n{"url":"http://relay.invalid/c/${token}"}` })],
-    oobEvents: [{ id: 'sub-1', canaryId: 'c-1', token, targetOrigin: 'http://127.0.0.1:7777', delivered: true, stage: 'late', receivedAtMs: 30_000, latencyMs: 30_000 }],
+    oobEvents: [{
+      id: 'sub-1', canaryId: 'c-1', token, targetOrigin: 'http://127.0.0.1:7777', delivered: true, stage: 'late', receivedAtMs: 30_000,
+      latencyMs: 30_000, custodyBoundary: { tier: 'internal_imds_boundary', probeExchangeId: 'ex-inject' } }],
   }
   const confirmed = verifyReceipt(receipt, transcript)
   assert.equal(confirmed.confirmed, true, confirmed.reason)
@@ -660,7 +662,7 @@ test('M0: legacy http_chain replay is retired; verifyReplaySpec and retestReplay
 // Cut 2 — pending_oob promotion becomes a runtime_confirmed finding
 // ============================================================================
 
-test('M0: a late pending_oob callback for an SSRF canary becomes a runtime_confirmed finding', async (t) => {
+test('M0: a late blind pending_oob callback for an SSRF canary never becomes a confirmed finding', async (t) => {
   const storage = makeStore(t)
   const origin = 'http://127.0.0.1:7777'
   const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 2 })
@@ -769,14 +771,12 @@ test('M0: a late pending_oob callback for an SSRF canary becomes a runtime_confi
     .filter(row => row.runId === runId)
   const ssrfRows = rows.filter(row => row.finding.cwe === 'CWE-918')
   const xxeRows = rows.filter(row => row.finding.cwe === 'CWE-611')
-  assert.equal(ssrfRows.length, 1, 'exactly one receipt-confirmed SSRF finding')
-  assert.equal(xxeRows.length, 1, 'the XXE promotion coexists with the SSRF finding')
-  assert.equal(ssrfRows[0]!.finding.status, 'confirmed')
-  assert.equal(ssrfRows[0]!.verificationTier, 'runtime_confirmed')
-  assert.equal(ssrfRows[0]!.replaySpecId, null, 'a receipt-only finding keeps replay_spec_id null')
-  assert.ok(ssrfRows[0]!.finding.exchangeIds?.includes(carrier.id))
-  assert.match(ssrfRows[0]!.finding.verification ?? '', /ProofReceipt/)
-  assert.ok(xxeRows[0]!.finding.exchangeIds?.includes(xxeCarrier.id))
+  // R3-05: late blind external callbacks carry no K4 boundary tier, so neither promotion confirms a finding
+  // (`oob_external_blind_webhook_only`); genuine SSRF/XXE confirm only through the `oob_custody` kernel path.
+  assert.equal(ssrfRows.filter(row => row.finding.status === 'confirmed').length, 0, 'blind SSRF callback never confirms')
+  assert.equal(xxeRows.filter(row => row.finding.status === 'confirmed').length, 0, 'blind XXE callback never confirms')
+  void carrier
+  void xxeCarrier
 })
 
 test('M0: a promotion without a carrying exchange or for a non-probe canary never becomes a finding', async (t) => {

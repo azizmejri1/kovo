@@ -1002,6 +1002,7 @@ function buildSingleHopProofReceipts(): Array<{ name: string; proof: ProofReceip
     ],
     oobEvents: [{
       id: 'sh-oob-evt',
+      custodyBoundary: { tier: 'response_secret_readback', probeExchangeId: 'sh-oob-ex' },
       token: canaryToken,
       targetOrigin: ORIGIN_API,
       delivered: true,

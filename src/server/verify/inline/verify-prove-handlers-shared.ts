@@ -5,6 +5,7 @@
  */
 import type { ArmProvenance } from '../../evidence-provenance.ts'
 import type { NonceBinding } from '../../nonce-ledger.ts'
+import type { OobReceiptCustodyBoundary } from '../../kernel/oracles/oob-custody.ts'
 import { NEXT_ACTION_HEADER } from '../../core/http/next-flight.ts'
 import { isReservedEvidenceRole } from '../../host-fact-log.ts'
 import {
@@ -68,6 +69,8 @@ export interface ProveHandlerHost {
   /** Host-attested clean-session flag for a recorded exchange (`undefined` when the host cannot attest). */
   exchangeCleanSession?(exchangeId: string): boolean | undefined
   runOob(args: Record<string, unknown>): Promise<unknown>
+  /** R3-05: stamp a confirmed K4 boundary tier onto the host-signed OOB events of `token` (host-only, never RPC). */
+  attestOobCustodyBoundary?(token: string, boundary: OobReceiptCustodyBoundary): void
   /** Seeded non-privileged persona handles named by `oob_privileged_persona_forbidden` rejections (capped + overflow). */
   oobEligiblePersonas?(): { handles: readonly string[]; omitted: number }
   runRace(args: Record<string, unknown>, nonce: string): Promise<unknown>

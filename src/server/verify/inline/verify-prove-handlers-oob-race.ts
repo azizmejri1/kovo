@@ -308,6 +308,18 @@ export async function handleProveOob(
   const kernelCustody = injection
     ? settleOobKernelCustody(host, oobVulnClass, canary, [inertTwin, injection])
     : null
+  // R3-05: forward K4's boundary tier to the host OOB events of this token so the single-hop `oob` receipt rule
+  // (which rejects blind external callbacks) sees the same host-attested boundary the kernel proved.
+  if (
+    kernelCustody?.confirmed &&
+    kernelCustody.boundaryTier &&
+    kernelCustody.witnessId === injection?.exchangeId
+  ) {
+    host.attestOobCustodyBoundary?.(handle.token, {
+      tier: kernelCustody.boundaryTier,
+      probeExchangeId: kernelCustody.witnessId,
+    })
+  }
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!subscription.subscriptionId) missing.add('pending_oob_subscription')
   if (injectionError) missing.add('injection')

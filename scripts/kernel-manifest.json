@@ -541,7 +541,9 @@
       "matchedExports": [
         "evaluateOobCustody"
       ],
-      "reachableFrom": []
+      "reachableFrom": [
+        "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
+      ]
     },
     {
       "file": "src/server/kernel/oracles/protocol-state-helpers.ts",
