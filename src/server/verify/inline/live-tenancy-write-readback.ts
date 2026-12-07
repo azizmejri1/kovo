@@ -9,6 +9,7 @@
 import type { TenancyCanaryExchange, TenancyCanaryMode } from '../../kernel/index.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import { sameConcretePathAndQuery } from './live-tenancy-baseline-helpers.ts'
+import { isOpaqueReadbackAnchor } from './live-tenancy-opaque-readback.ts'
 
 type Ex = TenancyCanaryExchange
 interface ReadbackPair {
@@ -147,6 +148,8 @@ export function afterReadFor(
  * A Next.js Server Action is opaque on the wire (`isReadOperation` is always false), so in write mode a victim
  * Server Action exchange also serves as a readback when it is structurally not the probe's action, not the victim
  * create that minted the canary, carries no victim canary in its request, and has a post-probe 2xx same-target twin.
+ * Its `beforeRead` side must also pass `isOpaqueReadbackAnchor` (2xx, echoes the victim canary): a non-echoing
+ * navigation / list action is never bound, so with no echoing action readback the echoing create stays the anchor.
  */
 export function pickTenancyReadbackPair(p: {
   readonly mode: TenancyCanaryMode
@@ -181,6 +184,9 @@ export function pickTenancyReadbackPair(p: {
     )
   }
   const readLike = (ex: Ex): boolean => p.isRead(ex) || isActionReadback(ex)
+  // Before side: an opaque action anchors only when it echoes the victim canary (never a non-echoing page action).
+  const beforeLike = (ex: Ex): boolean =>
+    p.isRead(ex) || (isActionReadback(ex) && isOpaqueReadbackAnchor(ex, p.canary, p))
   const readAfter = (before: Ex): Ex | undefined =>
     allExchanges.find(
       ex =>
@@ -194,7 +200,7 @@ export function pickTenancyReadbackPair(p: {
     const after = readAfter(before)
     return after ? { beforeRead: before, afterRead: after } : null
   }
-  const own = readLike(anchor) ? pairOf(anchor) : null
+  const own = beforeLike(anchor) ? pairOf(anchor) : null
   if (own) return own
   const reads = allExchanges
     .filter(
@@ -202,7 +208,7 @@ export function pickTenancyReadbackPair(p: {
         norm(ex.actorPersona) === norm(anchor.actorPersona) &&
         seqOf(ex) < seqOf(probe) &&
         isOk(ex) &&
-        readLike(ex),
+        beforeLike(ex),
     )
     .reverse()
   const echoing = p.canary ? reads.filter(ex => p.echoes(ex, p.canary)) : []
