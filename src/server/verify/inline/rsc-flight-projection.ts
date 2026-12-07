@@ -5,7 +5,9 @@
  * `["$", <tag>, <key>, <props>]`, frequently nested past the depth / size limits of downstream JSON consumers. This
  * module walks the stream once and flattens every component props object into a shallow `rscProps` array, so record
  * fields (ids, labels, foreign-key ids) land at depth 2-5. Values are never invented: each emitted object is a copy
- * of the stream's own props with nested element tuples omitted (after their own props were collected).
+ * of the stream's own props with nested element tuples omitted (after their own props were collected). The element
+ * nesting itself is kept as `rscChildren` links (parent props -> nearest collected descendant props) so a consumer can
+ * scope an entity element's own id together with the record fields its descendant elements render.
  *
  * Fail-closed (returns `undefined`):
  *   - silently (no telemetry) for a non-`text/x-component` media type, malformed / truncated row framing, a Flight
@@ -28,6 +30,11 @@ import { RSC_FLIGHT_PROJECTION_BUDGETS } from '../../run-safety-budgets.ts'
 export type RscFlightProjectionCounter = 'verify.witness_replay.rsc_flight_projection_truncated'
 export interface RscFlightProjection {
   readonly rscProps: readonly Record<string, unknown>[]
+  /**
+   * Element nesting of `rscProps`: each collected props object -> the props objects of its nearest collected
+   * descendant elements (children-only structural wrappers are transparent). Same object references as `rscProps`.
+   */
+  readonly rscChildren: ReadonlyMap<Record<string, unknown>, readonly Record<string, unknown>[]>
 }
 
 const TRUNCATED_COUNTER: RscFlightProjectionCounter =
@@ -126,6 +133,11 @@ function isElementTuple(v: Json[]): boolean {
 
 class PropsCollector {
   readonly rscProps: Record<string, unknown>[] = []
+  readonly rscChildren = new Map<Record<string, unknown>, Record<string, unknown>[]>()
+  /** Open element / row scopes: each collects the props objects of its nearest collected descendant elements. */
+  private readonly frames: Record<string, unknown>[][] = []
+  /** Top-level collected elements of each resolved row, re-linked into every later referencing scope. */
+  private readonly rowKids = new Map<string, Record<string, unknown>[]>()
   private readonly memo = new Map<string, unknown>()
   private readonly inProgress = new Set<string>()
   private visits = 0
@@ -136,13 +148,26 @@ class PropsCollector {
   }
 
   resolveRow(id: string, elemDepth: number, nest: number): unknown {
-    if (this.memo.has(id)) return this.memo.get(id)
+    if (this.memo.has(id)) {
+      this.link(this.rowKids.get(id) ?? [])
+      return this.memo.get(id)
+    }
     if (this.inProgress.has(id)) throw new ProjectionRejected()
     this.inProgress.add(id)
+    this.frames.push([])
     const out = this.copy(this.rows.get(id)!, elemDepth, nest + 1)
+    const kids = this.frames.pop()!
     this.inProgress.delete(id)
     this.memo.set(id, out)
+    this.rowKids.set(id, kids)
+    this.link(kids)
     return out
+  }
+
+  /** Links `kids` into the innermost open scope (no-op at top level). */
+  private link(kids: readonly Record<string, unknown>[]): void {
+    const top = this.frames.at(-1)
+    if (top) for (const k of kids) if (!top.includes(k)) top.push(k)
   }
 
   /** Copies `v` with refs resolved; element tuples collect their props and come back as `OMIT`. */
@@ -193,15 +218,22 @@ class PropsCollector {
   private element(tuple: Json[], elemDepth: number, nest: number): typeof OMIT {
     if (elemDepth > RSC_FLIGHT_PROJECTION_BUDGETS.maxPropsDepth) throw new ProjectionTruncated()
     let props: unknown = tuple[3]
+    this.frames.push([])
     if (typeof props === 'string') props = this.copyString(props, elemDepth, nest)
     else if (isPlainObject(props)) props = this.copyObject(props, elemDepth, nest)
-    if (!isPlainObject(props as Json)) return OMIT
-    const copied = props as Record<string, unknown>
-    if (Object.keys(copied).length === 0) return OMIT
+    const kids = this.frames.pop()!
+    const copied = isPlainObject(props as Json) ? (props as Record<string, unknown>) : null
+    // Structural wrappers (no props of their own) pass their descendants up to the enclosing element.
+    if (!copied || Object.keys(copied).length === 0) {
+      this.link(kids)
+      return OMIT
+    }
+    this.link([copied])
     if (this.rscProps.includes(copied)) return OMIT
     if (this.rscProps.length >= RSC_FLIGHT_PROJECTION_BUDGETS.maxCollectedProps)
       throw new ProjectionTruncated()
     this.rscProps.push(copied)
+    if (kids.length > 0) this.rscChildren.set(copied, kids)
     return OMIT
   }
 }
@@ -226,7 +258,9 @@ export function projectRscFlightProps(
     if (isRootActionEnvelope(rows.get('0'))) return undefined
     const collector = new PropsCollector(rows)
     for (const id of rows.keys()) collector.resolveRow(id, 0, 0)
-    return collector.rscProps.length > 0 ? { rscProps: collector.rscProps } : undefined
+    return collector.rscProps.length > 0
+      ? { rscProps: collector.rscProps, rscChildren: collector.rscChildren }
+      : undefined
   } catch (err) {
     if (err instanceof ProjectionTruncated) {
       onTruncated?.(TRUNCATED_COUNTER)

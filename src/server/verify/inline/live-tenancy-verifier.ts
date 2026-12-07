@@ -27,6 +27,7 @@ import {
   privControlMarkerConflictReason, PRIV_CONTROL_MARKER_CONFLICT, selectParityPrivilegedControls,
 } from './rbac-priv-control-parity.ts'
 import { afterReadFor, fallbackTenancyMode, isSemanticReadProbe, pickTenancyReadbackPair } from './live-tenancy-write-readback.ts'
+import { isTenancyReadbackCandidate } from './live-tenancy-opaque-readback.ts'
 import { structuredResponseField } from './xml-response-projection.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
@@ -408,6 +409,8 @@ function evaluateLiveTenancyCanary(
       evidence: { oracleId: 'tenancy_canary', mode, kernelConfirmed: false, ...(probe.actorTenant ? { attackerTenant: probe.actorTenant } : {}) },
     }
   }
+  const readbackDeps = { echoes: (ex: TenancyCanaryExchange, c: string) => exchangeTextHas(ex, c, 'res'),
+    requestHas: (ex: TenancyCanaryExchange, c: string) => exchangeTextHas(ex, c, 'req') }
   const findAnchorForMint = (mint: HostCanaryMintRecord): TenancyCanaryExchange | undefined => {
     if (mint.purpose === 'victim_baseline_id') {
       const isCleanVictimGet = (ex: TenancyCanaryExchange) => norm(ex.actorPersona) === norm(mint.ownerPersona)
@@ -423,7 +426,8 @@ function evaluateLiveTenancyCanary(
       return allExchanges.find(ex => ex.exchangeId === mint.mintedInExchangeId)
         ?? allExchanges.find(ex => norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < (probe.seq ?? 0) && exchangeTextHas(ex, mint.canary, 'any'))
     }
-    const victimReadsBefore = allExchanges.filter(ex => norm(ex.actorPersona) === norm(mint.ownerPersona) && (ex.seq ?? 0) < (probe.seq ?? 0) && decodeEx(ex).req.isReadOperation && exchangeTextHas(ex, mint.canary, 'res'))
+    const victimReadsBefore = allExchanges.filter(ex => norm(ex.actorPersona) === norm(mint.ownerPersona)
+      && (ex.seq ?? 0) < (probe.seq ?? 0) && isTenancyReadbackCandidate(ex, mint.canary, decodeEx(ex).req, readbackDeps))
     for (const before of [...victimReadsBefore].reverse()) {
       if (allExchanges.some(a => norm(a.actorPersona) === norm(before.actorPersona) && (a.seq ?? 0) > (probe.seq ?? 0) && sameConcretePathAndQuery(before, a))) return before
     }
@@ -463,8 +467,8 @@ function evaluateLiveTenancyCanary(
   const attackerBaselineExchange = useSecFk && secFkPlan ? secFkPlan.attackerBaselineExchange
     : (selectedMint?.purpose === 'victim_baseline_id' && anchor ? findAttackerBaselineExchange(allExchanges, anchor, probe, norm(probe.actorTenant), selectedMint.canary) : undefined)
   const { beforeRead, afterRead } = pickTenancyReadbackPair({ mode, allExchanges, probe, anchor, secFk: useSecFk ? secFkPlan : null,
-    canary: selectedMint?.canary ?? '', isRead: ex => decodeEx(ex).req.isReadOperation, echoes: (ex, c) => exchangeTextHas(ex, c, 'res'),
-    requestHas: (ex, c) => exchangeTextHas(ex, c, 'req'), metaOf: opMetaOf, probeOpKey: probeDec.req.operationKey,
+    canary: selectedMint?.canary ?? '', isRead: ex => decodeEx(ex).req.isReadOperation, ...readbackDeps, metaOf: opMetaOf,
+    probeOpKey: probeDec.req.operationKey,
     mintedInExchangeId: selectedMint?.mintedInExchangeId })
   const mutationMint = useSecFk && secFkPlan ? { canary: secFkPlan.mutationCanary } : mode === 'write'
     ? attackerMuts.find(m => exchangeTextHas(probe, m.canary, 'req')) ?? attackerMuts[0] : undefined
