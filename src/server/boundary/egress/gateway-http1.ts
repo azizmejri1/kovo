@@ -222,7 +222,10 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
 
   const socketPath = options.socketPath
   if (socketPath !== undefined && (url.protocol !== 'http:' || !isAbsolute(socketPath))) {
-    throw new EgressDeniedError('scheme_blocked', 'Unix-socket egress requires plain http: and an absolute socket path.')
+    throw new EgressDeniedError(
+      'scheme_blocked',
+      'Unix-socket egress requires plain http: and an absolute socket path.',
+    )
   }
 
   const ksBound = bindEgressKillSwitchSignal(ks, options.signal, tenantId)
