@@ -301,7 +301,10 @@ export function resolveVictimBackSetup(args: {
   const mintedOf = (s: TraceStep): string[] => {
     const walk = extractFlightAwareJsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders)
     if (walk.truncated) args.onTruncated?.('back_resolve_minted', s.fact.exchangeId)
-    return [...walk.leaves.values()].filter(v => !requestCarriesId(s, v)).map(v => v.trim()).filter(Boolean)
+    return [...walk.leaves.values()]
+      .filter(v => !requestCarriesId(s, v))
+      .map(v => v.trim())
+      .filter(Boolean)
   }
   const direct =
     earlier.find(s => mintedOf(s).some(v => carried.has(v))) ??
