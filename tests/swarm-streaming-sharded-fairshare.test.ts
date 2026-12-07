@@ -184,7 +184,7 @@ describe('domain-sharded Code Auditors', () => {
     assert.deepEqual(deduped, [ownOf(s0)])
   })
 
-  it('a large surface\'s shard launches join ONE CAM mission run (no duplicate audit, no shard directive)', async () => {
+  it("a large surface's shard launches join ONE CAM mission run (no duplicate audit, no shard directive)", async () => {
     const groups = ['alpha', 'beta', 'gamma', 'delta']
     const routes = Array.from({ length: 320 }, (_, i) => route('GET', `/${groups[i % 4]}/op${i}`))
     const events: { kind: string; detail: Record<string, unknown> }[] = []

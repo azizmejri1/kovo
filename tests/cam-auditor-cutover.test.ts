@@ -16,8 +16,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
-import { buildAppKnowledgeIndex, type AppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
-import { attachCodeAuditorRuntime, type CodeAuditorRuntime } from '../src/server/engine/code-auditor-cam.ts'
+import {
+  buildAppKnowledgeIndex,
+  type AppKnowledgeIndex,
+} from '../src/server/engine/app-knowledge-index.ts'
+import {
+  attachCodeAuditorRuntime,
+  type CodeAuditorRuntime,
+} from '../src/server/engine/code-auditor-cam.ts'
 import { READ_CALL_CHAIN_TOOL } from '../src/server/engine/code-auditor-callchain-pack.ts'
 import { CODE_AUDITOR_MISSION_SYSTEM_PREFIX } from '../src/server/engine/code-auditor-missions.ts'
 import {
@@ -29,7 +35,10 @@ import {
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import { executeInvestigatorAction } from '../src/server/engine/option7-tools.ts'
 import { SwarmBlackboard, type SwarmWorkUnit } from '../src/server/engine/swarm-blackboard.ts'
-import { defaultSwarmContextBudget, type SwarmWorkerAction } from '../src/server/engine/swarm-worker.ts'
+import {
+  defaultSwarmContextBudget,
+  type SwarmWorkerAction,
+} from '../src/server/engine/swarm-worker.ts'
 import {
   investigatorToolNames,
   PARALLEL_SAFE_READ_TOOLS,
@@ -56,8 +65,10 @@ const FILES: Record<string, string> = {
     '  return db.orders.find(req.params.id)',
     '}',
   ].join('\n'),
-  'src/routes/admin.ts': 'export function deleteUser(req, res) {\n  return db.users.delete(req.body.id)\n}\n',
-  'src/settings/actions.ts': "'use server'\nexport async function saveSettings(input) {\n  return db.settings.save(input)\n}\n",
+  'src/routes/admin.ts':
+    'export function deleteUser(req, res) {\n  return db.users.delete(req.body.id)\n}\n',
+  'src/settings/actions.ts':
+    "'use server'\nexport async function saveSettings(input) {\n  return db.settings.save(input)\n}\n",
 }
 for (const [rel, text] of Object.entries(FILES)) {
   mkdirSync(dirname(join(REPO, rel)), { recursive: true })
@@ -91,7 +102,13 @@ function knowledgeOf(withSurface: boolean): AppKnowledgeIndex {
           sinkHypotheses: [],
           serverActions: { sourceOnly: [] },
           advisoryPolicyLeads: [
-            { id: 'gl_admin', kind: 'guard_level', file: 'src/routes/admin.ts', line: 1, operationHint: 'deleteUser' },
+            {
+              id: 'gl_admin',
+              kind: 'guard_level',
+              file: 'src/routes/admin.ts',
+              line: 1,
+              operationHint: 'deleteUser',
+            },
           ],
         }
       : null,
@@ -102,9 +119,15 @@ const missionOf = (req: CodeAuditorTurnRequest): string =>
   /^Mission (\S+) /.exec(String(req.messages[0]?.content ?? ''))?.[1] ?? '?'
 /** `@ file:line` target files named in a mission kickoff. */
 const kickoffFiles = (req: CodeAuditorTurnRequest): string[] => [
-  ...new Set([...String(req.messages[0]?.content ?? '').matchAll(/@ ([^\s:]+):\d+/g)].map(m => m[1]!)),
+  ...new Set(
+    [...String(req.messages[0]?.content ?? '').matchAll(/@ ([^\s:]+):\d+/g)].map(m => m[1]!),
+  ),
 ]
-const read = (path: string): SwarmWorkerAction => ({ tool: 'read_source', callId: `r_${path}`, path })
+const read = (path: string): SwarmWorkerAction => ({
+  tool: 'read_source',
+  callId: `r_${path}`,
+  path,
+})
 const done: SwarmWorkerAction = { tool: 'complete', callId: 'done', summary: 'checked' }
 
 interface CamRun {
@@ -160,8 +183,14 @@ async function runCam(
 describe('CAM mission planning + Coverage Gate', () => {
   it('plans Tier A/B/C missions behind the frozen prefix; advisory leads reach Tier B, never role premises', async () => {
     const knowledge = knowledgeOf(true)
-    assert.deepEqual(knowledge.advisoryPolicyLeads?.map(l => l.id), ['gl_admin'])
-    assert.ok(!knowledge.surface.rolePremises.some(p => p.leadId === 'gl_admin'), 'advisory lead is no premise')
+    assert.deepEqual(
+      knowledge.advisoryPolicyLeads?.map(l => l.id),
+      ['gl_admin'],
+    )
+    assert.ok(
+      !knowledge.surface.rolePremises.some(p => p.leadId === 'gl_admin'),
+      'advisory lead is no premise',
+    )
     const refused = new Set<string>()
     const run = await runCam(knowledge, req => {
       // First turn: a premature complete() (refused once by the Coverage Gate); then read the targets and finish.
@@ -173,15 +202,24 @@ describe('CAM mission planning + Coverage Gate', () => {
     const byTier = planned?.byTier as Record<string, number>
     assert.ok(byTier.A >= 1 && byTier.B >= 1 && byTier.C >= 1, JSON.stringify(byTier))
     assert.equal(planned?.advisoryLeads, 1)
-    for (const req of run.requests) assert.ok(req.system.startsWith(CODE_AUDITOR_MISSION_SYSTEM_PREFIX))
+    for (const req of run.requests)
+      assert.ok(req.system.startsWith(CODE_AUDITOR_MISSION_SYSTEM_PREFIX))
     const missions = new Set(run.requests.map(missionOf))
-    assert.ok([...missions].some(m => m.startsWith('A/')) && [...missions].some(m => m.startsWith('C/')))
+    assert.ok(
+      [...missions].some(m => m.startsWith('A/')) && [...missions].some(m => m.startsWith('C/')),
+    )
     for (const [branch, results] of run.results)
       if (results[0]?.includes('PREMATURE_COMPLETE')) refused.add(branch)
-    assert.ok(refused.size >= 1, 'a mission with unchecked targets has its first complete() refused')
+    assert.ok(
+      refused.size >= 1,
+      'a mission with unchecked targets has its first complete() refused',
+    )
     assert.equal(run.summary.stopReason, 'complete')
     const finished = run.events.filter(e => e.kind === 'swarm.code_auditor.mission_finished')
-    assert.equal(run.summary.turnsUsed, finished.reduce((n, e) => n + Number(e.detail.turnsUsed), 0))
+    assert.equal(
+      run.summary.turnsUsed,
+      finished.reduce((n, e) => n + Number(e.detail.turnsUsed), 0),
+    )
     const all = run.events.find(e => e.kind === 'swarm.code_auditor.missions_finished')?.detail
     assert.equal(all?.incomplete, 0)
   })
@@ -206,7 +244,11 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
         })
         if (mission.startsWith('A/')) {
           if (req.turn === 1) return [bp('src/mw/auth.ts')]
-          if (req.turn === 2) return [read('src/mw/auth.ts'), bp('src/mw/auth.ts', { traceChain: ['src/mw/auth.ts:2'] })]
+          if (req.turn === 2)
+            return [
+              read('src/mw/auth.ts'),
+              bp('src/mw/auth.ts', { traceChain: ['src/mw/auth.ts:2'] }),
+            ]
           return [done]
         }
         if (mission.startsWith('C/') && req.turn === 1)
@@ -218,17 +260,24 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
         skeptic: {
           complete: async q => {
             skepticCalls.push(q.user)
-            return { text: '{"decision":"refute","counterLine":"src/mw/auth.ts:3","reason":"session check dominates"}' }
+            return {
+              text: '{"decision":"refute","counterLine":"src/mw/auth.ts:3","reason":"session check dominates"}',
+            }
           },
         },
       },
     )
-    const tierA = [...run.results].find(([b]) => run.requests.some(r => r.workerId === b && missionOf(r).startsWith('A/')))
+    const tierA = [...run.results].find(([b]) =>
+      run.requests.some(r => r.workerId === b && missionOf(r).startsWith('A/')),
+    )
     assert.ok(tierA, 'a Tier-A mission ran')
     assert.ok(tierA[1].some(r => r.includes('UNREAD_SINK_FILE')))
     assert.ok(tierA[1].some(r => r.includes('SKEPTIC_REFUTED')))
     assert.equal(skepticCalls.length, 1, 'only the high-value Tier-A candidate faced the skeptic')
-    assert.ok(skepticCalls[0]!.includes('src/mw/auth.ts lines'), 'the skeptic saw jailed slices only')
+    assert.ok(
+      skepticCalls[0]!.includes('src/mw/auth.ts lines'),
+      'the skeptic saw jailed slices only',
+    )
     assert.equal(run.units.length, 1, 'the Tier-C blueprint on a read file enqueued (no skeptic)')
     assert.match(run.units[0]!.brief ?? '', /src\/routes\/orders\.ts:5/)
   })
@@ -259,15 +308,28 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
         fetchText: async url => {
           fetched.push(url)
           return url.endsWith('/settings')
-            ? { status: 200, text: '<html><script src="/_next/static/chunks/app/settings/page-1.js"></script></html>' }
-            : { status: 200, text: `(0,a.createServerReference)("${id}",a.callServer,void 0,a.findSourceMapURL,"saveSettings")` }
+            ? {
+                status: 200,
+                text: '<html><script src="/_next/static/chunks/app/settings/page-1.js"></script></html>',
+              }
+            : {
+                status: 200,
+                text: `(0,a.createServerReference)("${id}",a.callServer,void 0,a.findSourceMapURL,"saveSettings")`,
+              }
         },
       },
     )
-    assert.deepEqual(fetched, [`${ORIGIN}/settings`, `${ORIGIN}/_next/static/chunks/app/settings/page-1.js`])
+    assert.deepEqual(fetched, [
+      `${ORIGIN}/settings`,
+      `${ORIGIN}/_next/static/chunks/app/settings/page-1.js`,
+    ])
     assert.equal(run.units.length, 1)
     assert.ok(run.units[0]!.brief?.includes(`header Next-Action: ${id}`))
-    assert.ok(run.events.some(e => e.kind === 'swarm.code_auditor.next_action_paired' && e.detail.paired === true))
+    assert.ok(
+      run.events.some(
+        e => e.kind === 'swarm.code_auditor.next_action_paired' && e.detail.paired === true,
+      ),
+    )
   })
 })
 
@@ -305,18 +367,33 @@ describe('CAM Tier-D variant sweeps', () => {
         return [done]
       },
       {
-        codeGraph: () => ({
-          findCallers: (symbol: string) =>
-            symbol === 'loadOrder'
-              ? [
-                  { file: 'src/routes/admin.ts', line: 2, caller: 'deleteUser', callee: symbol, language: 'typescript' },
-                  { file: 'src/routes/orders.ts', line: 5, caller: 'route', callee: symbol, language: 'typescript' },
-                ]
-              : [],
-        }) as never,
+        codeGraph: () =>
+          ({
+            findCallers: (symbol: string) =>
+              symbol === 'loadOrder'
+                ? [
+                    {
+                      file: 'src/routes/admin.ts',
+                      line: 2,
+                      caller: 'deleteUser',
+                      callee: symbol,
+                      language: 'typescript',
+                    },
+                    {
+                      file: 'src/routes/orders.ts',
+                      line: 5,
+                      caller: 'route',
+                      callee: symbol,
+                      language: 'typescript',
+                    },
+                  ]
+                : [],
+          }) as never,
       },
     )
-    const minted = run.events.find(e => e.kind === 'swarm.code_auditor.variant_minted' && e.detail.minted === true)
+    const minted = run.events.find(
+      e => e.kind === 'swarm.code_auditor.variant_minted' && e.detail.minted === true,
+    )
     assert.ok(minted, 'a Tier-D variant mission was minted')
     const variant = run.requests.find(r => missionOf(r).startsWith('D/variant/'))
     assert.ok(variant, 'the variant mission was leased')
@@ -337,7 +414,12 @@ describe('auditor tool surface: read_call_chain, off-loop grep, parallel reads',
       sandbox_repl: false,
     })
     assert.ok(!hunters.includes('read_call_chain'), 'hunter surfaces are unchanged')
-    assert.deepEqual([...PARALLEL_SAFE_READ_TOOLS].sort(), ['code_graph', 'grep_source', 'read_call_chain', 'read_source'])
+    assert.deepEqual([...PARALLEL_SAFE_READ_TOOLS].sort(), [
+      'code_graph',
+      'grep_source',
+      'read_call_chain',
+      'read_source',
+    ])
   })
 
   it('consecutive reads run concurrently; other calls stay ordered; results keep call order', async () => {
@@ -359,15 +441,26 @@ describe('auditor tool surface: read_call_chain, off-loop grep, parallel reads',
     })
     assert.deepEqual(results, ['slow', 'fast', 'emit', 'chain'])
     assert.ok(log.indexOf('start:fast') < log.indexOf('end:slow'), 'the two reads overlapped')
-    assert.ok(log.indexOf('start:emit') > log.indexOf('end:slow'), 'the emit waited for the read batch')
+    assert.ok(
+      log.indexOf('start:emit') > log.indexOf('end:slow'),
+      'the emit waited for the read batch',
+    )
     const settled: string[] = []
     await assert.rejects(
-      runTurnActionsOrdered([{ tool: 'read_source' }, { tool: 'complete' }], async a => {
-        if (a.tool === 'complete') throw new Error('stop')
-        return 'ok'
-      }, settled),
+      runTurnActionsOrdered(
+        [{ tool: 'read_source' }, { tool: 'complete' }],
+        async a => {
+          if (a.tool === 'complete') throw new Error('stop')
+          return 'ok'
+        },
+        settled,
+      ),
     )
-    assert.deepEqual(settled, ['ok'], 'results before the failing call are kept for unwound accounting')
+    assert.deepEqual(
+      settled,
+      ['ok'],
+      'results before the failing call are kept for unwound accounting',
+    )
   })
 
   it('executeInvestigatorAction dispatches read_call_chain and the off-loop grep_source', async () => {

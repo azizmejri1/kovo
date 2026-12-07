@@ -8,9 +8,7 @@
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS,
-} from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import { SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import {
   buildAppKnowledgeIndex,
@@ -196,7 +194,6 @@ describe('compiled request shape + entrypoint reach every auditor surface', () =
     assert.ok(auth?.entry.summary.includes('[guarded sibling: POST /api/files]'))
     assert.ok(!auth?.entry.summary.includes(' entry='), 'a co-located entrypoint is not repeated')
   })
-
 })
 
 // ---- hunter compute_expr Mode D parity ----

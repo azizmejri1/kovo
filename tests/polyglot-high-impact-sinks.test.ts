@@ -41,7 +41,13 @@ const sitesOf = (root: string) =>
   compileSinkSites({
     repoDir: root,
     budgets: resolveCodeAuditorSinkScanBudgets({ env: {} }),
-    extraSkipDirs: new Set(['generated', '__generated__', 'generated-metadata', '__stories__', 'stories']),
+    extraSkipDirs: new Set([
+      'generated',
+      '__generated__',
+      'generated-metadata',
+      '__stories__',
+      'stories',
+    ]),
   }).sites
 /** `line:class` of every site in `file`. */
 const linesIn = (root: string, file: string): string[] =>
