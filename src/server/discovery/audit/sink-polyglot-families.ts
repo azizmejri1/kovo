@@ -8,12 +8,14 @@
  *   - `template_expression_eval`: caller data reaching an expression / template evaluator;
  *   - outbound SSRF, tenant-context header and step-up omission (the original single-hop pass).
  * Go / PHP bodies use the `sink-family-sql-polyglot.ts` query tables, and every handler line also runs the
- * `sink-high-impact-families.ts` classifier (route-bound `high_impact` leads, deduped against the sites above).
+ * `sink-high-impact-families.ts` classifier (route-bound `high_impact` leads, deduped against the sites above); Go
+ * handlers also follow bounded helper hops (`sink-go-helper-hops.ts`: receiver methods, struct-field services).
  * Template documents (Velocity `.vm`, FreeMarker `.ftl`, JSP, wiki `.xml` pages) live in `sink-template-family.ts`.
  * Every table is framework / language grammar (API names), never an application noun. Hypotheses are leads.
  */
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
+import * as gh from './sink-go-helper-hops.ts'
 import * as sql from './sink-family-sql-polyglot.ts'
 import * as hi from './sink-high-impact-families.ts'
 import { argOf, firstSink } from './sink-template-family.ts'
@@ -87,6 +89,7 @@ export const POLY_REQUEST =
       'r.URL.Query c.Query( c.PostForm( FormValue( @RequestParam req.query req.body'.split(' '),
     )
     .concat('r.URL.Path c.Param('.split(' '))
+    .concat('chi.URLParam( mux.Vars( c.QueryParam( c.Params( .PathValue('.split(' '))
 /** Query APIs whose string argument is SQL / HQL text (ActiveRecord + Arel, JDBC / JPA / Hibernate, DB-API). */
 const RB_QUERY = '.where .order .reorder .having .group .joins .select .pluck .from .find_by_sql'
   .split(' ')
@@ -315,7 +318,7 @@ function scopeSites(
   return { sites: out, fragments, dynamicSink }
 }
 
-/** Caller-bound parameter names of a Java / Python / Ruby signature (`String expr` -> `expr`; `self` excluded). */
+/** Caller-bound parameter names of a Java / Python / Ruby signature (`String expr` -> `expr`; `self` excluded; Go: `gh`). */
 function signatureParams(body: readonly string[]): Set<string> {
   // The declaration's own parameter list opens on its first non-annotation line (`def show` has none).
   const at = body.findIndex(l => !/^\s*@/.test(l))
@@ -410,6 +413,11 @@ export function polyglotEntry(
   const reqVars = new Set(
     body.filter(l => has(l, POLY_REQUEST)).map(l => assigned.exec(l)?.[1] ?? ''),
   )
+  // Go: receiver-skipping params, multi-return (`v, err :=`) / bind-target taint and injected-carrier reads.
+  const params = lang === 'go' ? gh.goSignatureParams(body) : signatureParams(body)
+  const goTaint =
+    lang === 'go' ? gh.goEntryTaint(body, params, l => has(l, POLY_REQUEST)) : undefined
+  for (const v of goTaint?.requested ?? []) reqVars.add(v)
   body.forEach((l, k) => {
     const sink = POLY_OUTBOUND.find(s => outboundAt(l, s) >= 0)
     const arg = sink ? outboundArgs(statementAt(body, k), outboundAt(l, sink), sink) : ''
@@ -427,7 +435,7 @@ export function polyglotEntry(
       emit('unchecked_tenant_header', at, start + k + 1, [h], why)
     }
   })
-  const caller = new Set([...signatureParams(body), ...[...reqVars].filter(Boolean)])
+  const caller = new Set([...(goTaint?.caller ?? params), ...reqVars].filter(Boolean))
   const own = scopeSites(body, start + 1, lang, caller)
   const sites = own.sites.map(s => ({ ...s, at }))
   for (const hop of hopFiles(body, lang, files, file)) {
@@ -457,6 +465,10 @@ export function polyglotEntry(
   const scope = { file, depth: 0, name }
   const range = { from: start + 1, to: start + body.length }
   hi.scopeHighImpact(scope, lines, range, { caller, guardText: body.join('\n') }, emit)
+  if (goTaint) {
+    const entry = { file, line: start, end: start + body.length - 1, name }
+    gh.goHelperHops(entry, files, caller, l => has(l, POLY_REQUEST), emit)
+  }
   const checks = body.filter(l => l.includes('(') && !has(norm(l), FACTOR_KEYS)).map(norm)
   if (!has(lower, FACTOR_KEYS) || !/false|nil|none|null/i.test(lower)) return true
   if (checks.some(l => has(l, STEP_UP_CALL))) return true

@@ -5,7 +5,8 @@
  *   - Python / Go route-table records whose handler lives apart from the declaration (Django `path(.., views.fn)`,
  *     `Api.as_view()`, DRF `router.register(.., ViewSet)`, Go `r.Get(path, mw.., hs.Handler)`) resolve LEXICALLY to the
  *     handler body: the view function, each HTTP-verb / viewset-action method of a class-based view (one record per
- *     verb, so a CBV `get` is no mutation and its `post` is), or the Go function / method the registration names.
+ *     verb, so a CBV `get` is no mutation and its `post` is), or the Go function / method the registration names
+ *     (leading / trailing middleware skipped, `s.Field.Method` struct-field method expressions resolved by type).
  * Resolution is total and conservative: an ambiguous or missing symbol leaves the record unchanged (unresolved).
  * Every table below is framework grammar (HTTP verbs, DRF action / generic-view names), never an application noun.
  */
@@ -13,6 +14,7 @@ import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import * as cg from './sink-callgraph-binder.ts'
 import { dottedModuleSegment } from './dotted-module-path.ts'
+import { goFieldMethod, goIndexOf } from './sink-go-helper-hops.ts'
 import { handlerBody } from './sink-polyglot-families.ts'
 
 /** SDL root fields with no IR record bind to a same-named resolver member (AST, see {@link cg.resolverMemberLine}). */
@@ -159,6 +161,36 @@ function handlerRef(expr: string, go: boolean): string | undefined {
     e = next
   }
   return undefined
+}
+
+/**
+ * The handler among a Go registration's non-path arguments: middleware may lead (Gin / Macaron) or trail (Echo), so
+ * the LAST reference that resolves to a non-factory declaration wins (`mw.Auth(next) echo.HandlerFunc` is skipped);
+ * bare references outrank ones unwrapped from a call (`middleware.KeyAuth(validator)`). A dotted struct-field
+ * method expression (`s.Field.Method`) binds through the field's declared type first.
+ */
+function goHandlerOf(
+  args: readonly string[],
+  from: string,
+  files: ReadonlyMap<string, string>,
+): { readonly file: string; readonly line: number } | undefined {
+  const ix = goIndexOf(files)
+  const resolve = (ref: string): { readonly file: string; readonly line: number } | undefined => {
+    const parts = ref.split('.')
+    const viaField =
+      parts.length >= 3 ? goFieldMethod(files, parts.at(-2)!, parts.at(-1)!) : undefined
+    if (viaField) return { file: viaField.file, line: viaField.line + 1 }
+    return resolveSym(symbolsOf(files), ref, from, ['func'])
+  }
+  const factory = (s: { readonly file: string; readonly line: number }): boolean =>
+    ix.fns.some(f => f.file === s.file && f.line === s.line - 1 && f.returnsHandler)
+  const picks = args.map(a => {
+    const ref = handlerRef(a, true)
+    const sym = ref ? resolve(ref) : undefined
+    return sym && !factory(sym) ? { sym, bare: /^[A-Za-z_][\w.]*$/.test(a.trim()) } : undefined
+  })
+  const live = picks.filter(p => p !== undefined)
+  return (live.filter(p => p.bare).at(-1) ?? live.at(-1))?.sym
 }
 
 /** Unique symbol for `ref`: same directory first, then a module hint matching the file / directory stem. */
@@ -319,8 +351,7 @@ export function expandPolyglotRecord(
   const text = files.get(rec.sourceFile) ?? ''
   const args = declArgs(text, rec.line, go ? goOpen : pyOpen)
   if (go) {
-    const ref = handlerRef(args[args.length - 1] ?? '', true)
-    const fn = ref ? resolveSym(symbolsOf(files), ref, rec.sourceFile, ['func']) : undefined
+    const fn = goHandlerOf(args.slice(1), rec.sourceFile, files)
     return fn ? [derive(rec, rec.method, fn.file, fn.line)] : [rec]
   }
   if (rec.framework !== 'django') return [rec]
