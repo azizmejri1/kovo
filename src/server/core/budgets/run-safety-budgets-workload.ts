@@ -477,3 +477,83 @@ export function resolveUnifiedPolicyWalkMaxFiles(input: UnifiedPolicyWalkInput):
     input.hardCeiling,
   )
 }
+
+// ---- C26 W1: workload-scaled pre-swarm hydration + WorldState catalog / backfill ceilings ----
+
+/**
+ * Static-obligation fallback sweep (owner-persona hydration of uncovered ops before the swarm): request ceiling
+ * `clamp(round(discoveredOps * perDiscoveredOp), minRequests, maxRequests)`, run `localConcurrency` wide when every
+ * approved origin is loopback / local-lab and `externalConcurrency` wide when any is external (the broker's per-origin
+ * in-flight + RPS caps still bound the wire). Hitting the ceiling with targets left unsent is reported
+ * (`autorize.static_sweep.budget_truncated`).
+ */
+// kovo-cap: physical:STATIC_OBLIGATION_FALLBACK_BUDGET (owner hydration requests; workload-scaled, reported on hit)
+export const STATIC_OBLIGATION_FALLBACK_BUDGET = Object.freeze({
+  perDiscoveredOp: 0.6,
+  minRequests: 96,
+  maxRequests: 360,
+  localConcurrency: 6,
+  externalConcurrency: 2,
+} as const)
+
+export interface ResolvedStaticObligationFallbackBudget {
+  readonly maxRequests: number
+  readonly concurrency: number
+  readonly discoveredOps: number
+  /** Unclamped `round(discoveredOps * perDiscoveredOp)`. */
+  readonly scaled: number
+  readonly targetClass: 'external' | 'local'
+}
+
+/** Static-obligation fallback request ceiling + lane width (see `STATIC_OBLIGATION_FALLBACK_BUDGET`). Pure. */
+export function resolveStaticObligationFallbackBudget(input: {
+  readonly discoveredOps: number
+  readonly anyExternalOrigin: boolean
+}): ResolvedStaticObligationFallbackBudget {
+  const b = STATIC_OBLIGATION_FALLBACK_BUDGET
+  const discoveredOps = Math.floor(finiteNonNegative(input.discoveredOps))
+  const scaled = Math.round(discoveredOps * b.perDiscoveredOp)
+  return {
+    maxRequests: Math.max(b.minRequests, Math.min(b.maxRequests, scaled)),
+    concurrency: input.anyExternalOrigin ? b.externalConcurrency : b.localConcurrency,
+    discoveredOps,
+    scaled,
+    targetClass: input.anyExternalOrigin ? 'external' : 'local',
+  }
+}
+
+/**
+ * Run `WireTemplateCatalog` exemplar ceiling (memory guard over the Plane-2 view; Plane-1 stays byte-bounded):
+ * `clamp(max(floor, observedOps * perObservedOp), floor, hardMax)`, so a 500+-op monorepo keeps one exemplar per
+ * (persona, op) instead of evicting at a fixed micro-cap. A full catalog evicts by keep-score and reports the first
+ * eviction / rejection (`v9.worldstate.catalog_truncated`).
+ */
+// kovo-cap: physical:WIRE_CATALOG_EXEMPLAR_BUDGET (Plane-2 exemplar memory guard; scaled by observed ops, reported)
+export const WIRE_CATALOG_EXEMPLAR_BUDGET = Object.freeze({
+  floor: 600,
+  perObservedOp: 2,
+  hardMax: 2048,
+} as const)
+
+/** Workload-scaled catalog exemplar ceiling for `observedOps` distinct (origin, operation) identities. Pure. */
+export function resolveWireCatalogExemplarBudget(observedOps: number): number {
+  const b = WIRE_CATALOG_EXEMPLAR_BUDGET
+  const scaled = Math.floor(finiteNonNegative(observedOps)) * b.perObservedOp
+  return Math.max(b.floor, Math.min(b.hardMax, scaled))
+}
+
+/**
+ * Seam-build backfill of the run catalog from stored (redacted) exchanges: at most `maxRows` newest rows. The store
+ * serves `searchExchanges` in pages of at most `storePageRows` (its own row clamp), so the backfill fans out one page
+ * per approved origin when the run-wide page saturates; a saturated page or a reached ceiling is reported
+ * (`v9.worldstate.backfill_truncated`).
+ */
+// kovo-cap: physical:STORED_EXCHANGE_BACKFILL_BUDGET (seam-build backfill rows; store page clamp mirrored, reported)
+export const STORED_EXCHANGE_BACKFILL_BUDGET = Object.freeze({
+  maxRows: 600,
+  storePageRows: 100,
+} as const)
+
+/** Endpoint rows the v9 engine loads as its base route set when the seam carries none (reported when reached). */
+// kovo-cap: physical:ENGINE_LIST_ENDPOINTS_BUDGET (base route rows; `v9.engine.endpoints_truncated` when reached)
+export const ENGINE_LIST_ENDPOINTS_BUDGET = Object.freeze({ maxRows: 2000 } as const)

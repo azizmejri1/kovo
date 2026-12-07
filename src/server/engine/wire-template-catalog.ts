@@ -38,6 +38,7 @@ import {
   type NamedSecret,
 } from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
+import { WireCatalogCapacity, type WireCatalogStats } from './wire-catalog-capacity.ts'
 import {
   CapturedWireVault,
   CSRF_HEADER_NAMES,
@@ -110,11 +111,6 @@ export interface WireExemplarCaptureInput {
   readonly secrets?: readonly NamedSecret[]
 }
 
-/**
- * Catalog memory guard. Reaching it never silently drops later routes: richness-based eviction (below) keeps the
- * richest, most distinct method+path+auth+status exemplars and counts every eviction / rejection in `stats()`.
- */
-const DEFAULT_MAX_EXEMPLARS = 200 // kovo-cap: physical:WIRE_CATALOG_MEMORY_GUARD
 /** GraphQL query skeleton ceiling: large enough for real fragment-heavy documents, bounded against OOM. */
 const MAX_QUERY_CHARS = 4_096 // kovo-cap: physical:WIRE_QUERY_SKELETON_OOM_GUARD
 /**
@@ -481,16 +477,6 @@ function exemplarRichness(ex: WireExemplar): number {
   return score
 }
 
-/** Eviction / rejection accounting: a full catalog never drops an exemplar without counting it. */
-interface WireCatalogStats {
-  readonly size: number
-  readonly maxExemplars: number
-  /** Stored exemplars displaced by a richer / more distinct newcomer. */
-  readonly evicted: number
-  /** Newcomers refused because every stored exemplar kept a higher keep-score. */
-  readonly rejected: number
-}
-
 const routeIdentity = (ex: WireExemplar): string => `${ex.origin}|${ex.method}|${ex.pathTemplate}`
 const authIdentity = (ex: WireExemplar): string =>
   `${routeIdentity(ex)}|${ex.personaLabel.toLowerCase()}`
@@ -523,7 +509,8 @@ export class WireTemplateCatalog {
   /** Single-source-of-truth view: indexes Plane-1 `captureId`s in `this.vault` (zero duplicate wire storage). */
   private readonly projectedIds = new Map<string, string>()
   private readonly projectionCache = new WeakMap<CapturedWireFrame, WireExemplar>()
-  private readonly maxExemplars: number
+  /** Workload-scaled exemplar ceiling + eviction / rejection accounting (`WIRE_CATALOG_EXEMPLAR_BUDGET`). */
+  private readonly capacity: WireCatalogCapacity
   private readonly listeners = new Set<(exemplar: WireExemplar) => void>()
   private readonly runtime: RuntimeEnv
   private readonly scope = new RunScope()
@@ -531,8 +518,6 @@ export class WireTemplateCatalog {
   private pendingSecrets: readonly NamedSecret[] = []
   private lastIndexedResult: WireExemplar | null = null
   private lastRecordedAt: number | null = null
-  private evicted = 0
-  private rejected = 0
   /** The run's Plane-1 lossless store; every capture lands here and is projected on read. */
   readonly vault: CapturedWireVault
 
@@ -543,7 +528,7 @@ export class WireTemplateCatalog {
       readonly vault?: CapturedWireVault
     } = {},
   ) {
-    this.maxExemplars = Math.max(16, opts.maxExemplars ?? DEFAULT_MAX_EXEMPLARS)
+    this.capacity = new WireCatalogCapacity(opts.maxExemplars)
     this.runtime = opts.runtime ?? defaultRuntimeEnv()
     this.vault = opts.vault ?? new CapturedWireVault({ runtime: this.runtime })
     for (const frame of this.vault.listReplayable()) this.indexFrame(frame, [])
@@ -556,6 +541,7 @@ export class WireTemplateCatalog {
       unsubscribeVault()
       this.projectedIds.clear()
       this.listeners.clear()
+      this.capacity.clear()
       this.vault.dispose()
     })
   }
@@ -602,7 +588,9 @@ export class WireTemplateCatalog {
       }
       return prev
     }
-    if (this.projectedIds.size >= this.maxExemplars && !this.makeRoomFor(exemplar)) return null
+    this.capacity.observe(frame.origin, frame.operationKey)
+    if (this.projectedIds.size >= this.capacity.maxExemplars && !this.makeRoomFor(exemplar))
+      return null
     this.projectedIds.set(key, frame.captureId)
     this.lastRecordedAt = this.runtime.now()
     for (const fn of this.listeners) fn(exemplar)
@@ -613,14 +601,14 @@ export class WireTemplateCatalog {
     return this.liveExemplars().length
   }
 
-  /** Structured capacity telemetry (size, ceiling, evictions, rejections). */
+  /** Structured capacity telemetry (size, ceiling, observed ops, evictions, rejections). */
   stats(): WireCatalogStats {
-    return {
-      size: this.size,
-      maxExemplars: this.maxExemplars,
-      evicted: this.evicted,
-      rejected: this.rejected,
-    }
+    return this.capacity.stats(this.size)
+  }
+
+  /** Fires once, on the first eviction or rejection (at once when already truncated), with its `stats()`. */
+  onTruncated(listener: (stats: WireCatalogStats) => void): void {
+    if (!this.scope.disposed) this.capacity.onTruncated(listener)
   }
 
   /**
@@ -642,7 +630,7 @@ export class WireTemplateCatalog {
       bump(counts, authIdentity(ex), 1)
       bump(counts, statusIdentity(ex), 1)
     }
-    if (entries.length < this.maxExemplars) return true
+    if (entries.length < this.capacity.maxExemplars) return true
     let victimKey: string | undefined
     let victimScore = Number.POSITIVE_INFINITY
     for (const [key, ex] of entries) {
@@ -653,11 +641,11 @@ export class WireTemplateCatalog {
       }
     }
     if (victimKey === undefined || keepScore(candidate, counts, false) <= victimScore) {
-      this.rejected += 1
+      this.capacity.note('rejected', () => this.size)
       return false
     }
     this.projectedIds.delete(victimKey)
-    this.evicted += 1
+    this.capacity.note('evicted', () => this.size)
     return true
   }
 

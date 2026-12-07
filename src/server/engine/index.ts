@@ -5,6 +5,7 @@
  * unified `verify_finding` + parallel Lane 0 `$0`-LLM `matrix_sweep` + `V9DurableTranscriptWriter`
  * into live `Execution` runs with zero pipeline flags and zero legacy dual paths.
  */
+import { ENGINE_LIST_ENDPOINTS_BUDGET } from '../core/budgets/run-safety-budgets-workload.ts'
 import { readEngineRunConfig } from '../core/config/index.ts'
 import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
 import { attestSiblingRolePremise } from '../discovery/audit/sibling-role-attestation.ts'
@@ -361,6 +362,19 @@ export function composeV9ShouldStop(
   }
 }
 
+/** The run's stored endpoints as base routes, bounded by `ENGINE_LIST_ENDPOINTS_BUDGET` (reported when exceeded). */
+function storedBaseRoutes(seam: V9Option7ExecutionSeam, runId: string): Option7EngineDeps['routes'] {
+  const { maxRows } = ENGINE_LIST_ENDPOINTS_BUDGET
+  // kovo-cap: physical:ENGINE_LIST_ENDPOINTS_BUDGET (one probe row past the ceiling detects truncation)
+  const rows = seam.storage.listEndpoints(runId, { limit: maxRows + 1 })
+  if (rows.length > maxRows) {
+    seam.storage.event(runId, 'v9.engine.endpoints_truncated', `v9 engine base routes truncated at ${maxRows} stored endpoints.`, {
+      maxRows,
+    })
+  }
+  return routesFromEndpoints(rows.slice(0, maxRows))
+}
+
 function routesFromEndpoints(
   endpoints: ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>,
 ): Option7EngineDeps['routes'] {
@@ -521,7 +535,7 @@ async function runV9EngineBody(
   runRef: V9Option7RunRef,
   startedAt: number,
 ): Promise<Option7RunResult> {
-  const baseRoutes = rawSeam.routes ?? routesFromEndpoints(rawSeam.storage.listEndpoints(runRef.id, { limit: 400 }))
+  const baseRoutes = rawSeam.routes ?? storedBaseRoutes(rawSeam, runRef.id)
   const seed = applySeedSurface(rawSeam.storage, runRef.id, baseRoutes, resolveAllowedOriginsForPlan(rawSeam, baseRoutes))
   const seam = seed?.only ? seedSurfaceOnlySeam(rawSeam, seed) : rawSeam
   const routes = seed ? seed.routes : baseRoutes

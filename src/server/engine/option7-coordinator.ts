@@ -21,6 +21,7 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeStaticSurface,
 } from './app-knowledge-index.ts'
+import { ArmedExchangeIndex } from './armed-exchange-index.ts'
 import { autorizeLiveWireAnomalies, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
@@ -208,7 +209,8 @@ class SwarmEngineSession implements Option7ToolContext {
   private readonly whiteBox: boolean
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly mintedValues = new Set<string>()
-  private readonly exchangeIds = new Set<string>()
+  /** O(1) `exchangeId` / `hostExchangeId` index beside the append-only `exchanges` log (no per-call linear scans). */
+  readonly exchangeIndex = new ArmedExchangeIndex()
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private liveRoutes: readonly GridRoute[] = []
   private exchangeSeq = 0
@@ -639,8 +641,7 @@ class SwarmEngineSession implements Option7ToolContext {
   recordExchange(input: Parameters<Option7ToolContext['recordExchange']>[0]): string {
     const seq = ++this.exchangeSeq
     const rawHostId = typeof input.hostExchangeId === 'string' ? input.hostExchangeId.trim() : ''
-    const exchangeId = rawHostId && !this.exchangeIds.has(rawHostId) ? rawHostId : `ex_${seq}`
-    this.exchangeIds.add(exchangeId)
+    const exchangeId = rawHostId && !this.exchangeIndex.has(rawHostId) ? rawHostId : `ex_${seq}`
     const rec: ArmedExchangeRecord = {
       exchangeId,
       ...(rawHostId ? { hostExchangeId: rawHostId } : {}),
@@ -664,6 +665,7 @@ class SwarmEngineSession implements Option7ToolContext {
       ...(input.responseBody !== undefined ? { responseBody: input.responseBody } : {}),
     }
     this.exchanges.push(rec)
+    this.exchangeIndex.add(rec)
     return exchangeId
   }
 

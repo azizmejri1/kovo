@@ -22,9 +22,11 @@ import type {
 } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
-import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
+import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import type { NamedSecret } from '../redact.ts'
+import { resolveStaticObligationFallbackBudget } from '../core/budgets/run-safety-budgets-workload.ts'
 import { resolveMatrixSweepUnboundFallbackCap } from '../run-safety-budgets.ts'
+import { classifyTargetClass } from '../target-load-policy.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import type { AutorizeReplayTransport } from './autorize-replay.ts'
 import {
@@ -47,6 +49,7 @@ import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-l
 import { resolveMatrixSweepActors } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import { OwnerProbeRunner } from './static-obligation-sweep-probe.ts'
 import { staticRouteProjectionFor } from './static-route-projection.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 
@@ -77,6 +80,8 @@ export interface StaticObligationSweepDeps {
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
   readonly now?: () => number
+  /** Run-event sink: reports `autorize.static_sweep.budget_truncated` when the request ceiling leaves targets unsent. */
+  readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
 }
 
 export interface StaticObligationSweepResult {
@@ -113,8 +118,6 @@ const STATIC_ASSET_EXTS = new Set([
   'eot',
   'pdf',
 ])
-// kovo-cap: physical:HEADLESS_FALLBACK_REQUEST_CEILING
-const MAX_FALLBACK_REQUESTS = 48
 // kovo-cap: physical:OBLIGATION_ROUTE_HINT_READ_CAP
 const MAX_OBLIGATION_FILE_READ_BYTES = 8_192
 
@@ -588,68 +591,29 @@ export async function runStaticObligationSweep(
     }
   }
 
+  const budget = resolveStaticObligationFallbackBudget({
+    discoveredOps:
+      enrichedRoutes.length +
+      (deps.sdlOperations?.length ?? 0) +
+      (deps.runtimeServerActions?.length ?? 0),
+    anyExternalOrigin: [...allowed].some(
+      o => classifyTargetClass(o, { allowLocalLab: true }) === 'external',
+    ),
+  })
   const stopped = (): boolean =>
     Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
-  let requestsSent = 0
-  let framesCaptured = 0
-
-  const probeOwner = async (
-    origin: string,
-    method: string,
-    path: string,
-    headers: Readonly<Record<string, string>>,
-    body?: string,
-  ): Promise<{ readonly ok: boolean; readonly responseBody?: string }> => {
-    if (stopped() || requestsSent >= MAX_FALLBACK_REQUESTS) return { ok: false }
-    requestsSent += 1
-    const res = await deps.transport({
-      origin,
-      method,
-      pathAndQuery: path,
-      headers,
-      ...(body !== undefined ? { body } : {}),
-      persona: victimOwner.id,
-      ...(method !== 'GET' && method !== 'HEAD' ? { csrfBind: true } : {}),
-    })
-    if (!res || !is2xx(res.status))
-      return { ok: false, ...(res ? { responseBody: res.responseBody } : {}) }
-    const decReq = decodeProtocolRequest({
-      origin,
-      method,
-      path,
-      headers,
-      ...(body !== undefined ? { body } : {}),
-    })
-    const decRes = decodeProtocolResponse(decReq, {
-      status: res.status,
-      headers: res.responseHeaders,
-      body: res.responseBody,
-    })
-    if (decRes.outcome !== 'ok') return { ok: false, responseBody: res.responseBody }
-    const frame = deps.vault.record({
-      origin,
-      method,
-      path,
-      requestHeaders: headers,
-      ...(body !== undefined ? { requestBody: body } : {}),
-      responseStatus: res.status,
-      responseHeaders: res.responseHeaders,
-      responseBody: res.responseBody,
-      personaLabel: victimOwner.id,
-      hostExchangeId: res.hostExchangeId,
-      ...(deps.secrets ? { secrets: deps.secrets } : {}),
-    })
-    if (frame) {
-      framesCaptured += 1
-      coveredOps.add(frame.operationKey)
-      if (method === 'GET') {
-        coveredGetPaths.add(`${origin}|${path.split('?')[0] ?? path}`)
-        coveredGetPaths.add(`${origin}|${frame.pathTemplate}`)
-      }
-      deps.personaLedger?.ingestCapturedFrame(frame, deps.secrets)
-    }
-    return { ok: true, responseBody: res.responseBody }
-  }
+  const runner = new OwnerProbeRunner({
+    vault: deps.vault,
+    transport: deps.transport,
+    ...(deps.personaLedger !== undefined ? { personaLedger: deps.personaLedger } : {}),
+    ...(deps.secrets ? { secrets: deps.secrets } : {}),
+    ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
+    ownerId: victimOwner.id,
+    budget,
+    stopped,
+    coveredOps,
+    coveredGetPaths,
+  })
 
   // Pass 1: uncovered static REST collections, tRPC GET procedures, GraphQL SDL queries.
   const pass1: SeedTarget[] = [
@@ -668,26 +632,17 @@ export async function runStaticObligationSweep(
       coveredOps,
     ),
   ]
-  for (const target of pass1) {
-    if (stopped() || requestsSent >= MAX_FALLBACK_REQUESTS) break
-    const first = await probeOwner(
-      target.origin,
-      target.method,
-      target.path,
-      target.headers,
-      target.body,
-    )
-    if (
-      !first.ok &&
-      target.retryBody &&
-      first.responseBody &&
-      (first.responseBody.includes('Cannot query field') ||
-        first.responseBody.includes('edges') ||
-        first.responseBody.includes('Connection'))
-    ) {
-      await probeOwner(target.origin, target.method, target.path, target.headers, target.retryBody)
-    }
-  }
+  await runner.runPass(pass1, async target => {
+    const first = await runner.send(target)
+    const { retryBody } = target
+    const reply = first.responseBody ?? ''
+    const shapeMiss =
+      reply.includes('Cannot query field') ||
+      reply.includes('edges') ||
+      reply.includes('Connection')
+    if (first.ok || !retryBody || !shapeMiss) return [first]
+    return [first, await runner.send({ ...target, body: retryBody })]
+  })
 
   // Pass 1.5: paired Next.js Server Actions hydrated with victim entity IDs harvested in Pass 1.
   const nextActions = collectPairedNextActionTargets({
@@ -703,19 +658,13 @@ export async function runStaticObligationSweep(
       .filter(f => f.method.toUpperCase() === 'GET' && is2xx(f.status))
       .map(f => f.pathAndQuery),
   })
-  for (const target of nextActions) {
-    if (stopped() || requestsSent >= MAX_FALLBACK_REQUESTS) break
-    const first = await probeOwner(
-      target.origin,
-      target.method,
-      target.path,
-      target.headers,
-      target.body,
-    )
-    if (!first.ok && target.retryBody) {
-      await probeOwner(target.origin, target.method, target.path, target.headers, target.retryBody)
-    }
-  }
+  await runner.runPass(nextActions, async target => {
+    const first = await runner.send(target)
+    const { retryBody } = target
+    return !first.ok && retryBody
+      ? [first, await runner.send({ ...target, body: retryBody })]
+      : [first]
+  })
 
   // Pass 2: materialize uncovered parameterized GET detail routes using harvested victim entity IDs.
   // Entity-matched routes run first; speculative (unbound) routes are capped via `resolveMatrixSweepUnboundFallbackCap`.
@@ -758,16 +707,16 @@ export async function runStaticObligationSweep(
       ;(boundEntry ? boundDetails : unboundDetails).push({ origin: o, path: concrete })
     }
     const unboundCap = resolveMatrixSweepUnboundFallbackCap(boundDetails.length)
-    for (const item of [...boundDetails, ...unboundDetails.slice(0, unboundCap)]) {
-      if (stopped() || requestsSent >= MAX_FALLBACK_REQUESTS) break
-      await probeOwner(item.origin, 'GET', item.path, jsonHdrs)
-    }
+    await runner.runPass([...boundDetails, ...unboundDetails.slice(0, unboundCap)], async item => [
+      await runner.send({ origin: item.origin, method: 'GET', path: item.path, headers: jsonHdrs }),
+    ])
   }
 
+  runner.reportTruncation()
   return {
-    activated: requestsSent > 0,
-    requestsSent,
-    framesCaptured,
+    activated: runner.requestsSent > 0,
+    requestsSent: runner.requestsSent,
+    framesCaptured: runner.framesCaptured,
     enrichedRoutesCount: enrichedRoutes.length,
     elapsedMs: Math.max(0, now() - startedAt),
   }
