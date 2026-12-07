@@ -142,12 +142,12 @@ function socketIoEvent(text: string | undefined): { event: string; args: unknown
   return { event: `${ns}${arr[0]}`, args: arr.slice(1) }
 }
 
-/** GraphQL-over-WS `subscribe` / `start` frame -> `msg:<type>:gql:<op>` (no `#`) with variables as args; `null` when not GraphQL. */
+/** GraphQL-over-WS `subscribe` / `start` frame -> `msg:<type>|gql:<op>` (`|` is no type char) with variables as args; `null` when not GraphQL. */
 function wsGraphqlOp(req: ProtocolRequestView, type: string | null, frame: Record<string, unknown>): CodecRequestMatch | null {
   const payload = frame.payload
   if (type === null || !isRecord(payload) || (typeof payload.query !== 'string' && !isRecord(payload.extensions))) return null
   const gql = decodeGraphqlRequest({ ...req, method: 'POST', query: {}, headers: {}, bodyText: undefined, bodyJson: payload })
-  return gql ? { ...gql, opId: `msg:${type}:${gql.opId}`, isReadOperation: false, method: 'WS' } : null
+  return gql ? { ...gql, opId: `msg:${type}|${gql.opId}`, isReadOperation: false, method: 'WS' } : null
 }
 
 /** True for a WebSocket exchange: pseudo-method `WS`, or an `Upgrade: websocket` handshake. */
@@ -156,7 +156,7 @@ export function isWebSocketRequest(req: ProtocolRequestView): boolean {
 }
 
 /**
- * WebSocket frame -> distinct non-read sub-operation: `msg:jsonrpc:<method>`, `msg:subscribe:gql:<op>`, Socket.IO `msg:<evt>`,
+ * WebSocket frame -> distinct non-read sub-operation: `msg:jsonrpc:<method>`, `msg:subscribe|gql:<op>`, Socket.IO `msg:<evt>`,
  * else `msg:<type>` (`msg:handshake` for an empty upgrade body, `msg:unknown` for opaque frames).
  */
 export function decodeWsRequest(req: ProtocolRequestView): CodecRequestMatch {

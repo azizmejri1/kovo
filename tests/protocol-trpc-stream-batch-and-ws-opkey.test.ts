@@ -5,6 +5,8 @@
  *   batch replies, so an anonymous control that already reads the operation vetoes the same-operation variant.
  * - GraphQL-over-WS opIds must stay `PROTOCOL_OP_ID_RE`-shaped so `mintOperationKey` / `splitOperationSuffix`
  *   round-trip them losslessly and distinct subscriptions never collapse to a bare `WS /graphql` identity.
+ * - R3-05 review: the `|` separator is outside the WS frame-type grammar, so a plain frame whose type spells the
+ *   subscription opId tail (decoy frame-type alias) never shares the subscription's kernel operationKey.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -16,6 +18,10 @@ import {
   type ProtocolRequestInput,
 } from '../src/server/protocol/operation-ir.ts'
 import { mintOperationKey, splitOperationSuffix } from '../src/server/protocol/operation-key.ts'
+import {
+  buildEvidenceFactGraph,
+  verifyControlBeforeProbe,
+} from '../src/server/kernel/fact-graph/index.ts'
 
 interface PinExchange {
   readonly id: string
@@ -119,7 +125,7 @@ describe('BH31-03 GraphQL-over-WS opIds round-trip through the canonical operati
 
   test('opId carries no fragment separator and keeps the GraphQL operation', () => {
     assert.equal(added.transport, 'ws')
-    assert.match(added.opId, /^msg:subscribe:gql:/)
+    assert.match(added.opId, /^msg:subscribe\|gql:/)
     assert.ok(!added.opId.includes('#'))
   })
 
@@ -188,10 +194,65 @@ describe('BH31 rejecting FP parity pins are bound to the codec identity fixes', 
     )
     assert.notEqual(pubKey, prbKey)
     assert.equal(twinKey, prbKey)
-    assert.match(prbKey, /^WS \/graphql#msg:subscribe:gql:/)
+    assert.match(prbKey, /^WS \/graphql#msg:subscribe\|gql:/)
     assert.equal(
       protocolOperationsOverlapForPublicVeto(reqOf(pub), resOf(pub), reqOf(prb), resOf(prb)),
       false,
     )
+  })
+})
+
+describe('R3-05 review: a decoy frame type never aliases a GraphQL-over-WS subscription', () => {
+  const pin = loadPin('r305-bh31-ws-decoy-frame-type-opkey-alias-fp')
+  const decoy = exOf(pin, 'anon_decoy'),
+    prb = exOf(pin, 'hop2_prb')
+
+  test('the pin is a rejecting FP case', () => {
+    assert.deepEqual([pin.side, pin.expected.confirmed], ['fp', false])
+  })
+
+  test('decoy frame and real subscription decode to distinct kernel operation keys', () => {
+    const [d, p] = [decoy, prb].map(e => decodeProtocolRequest(reqOf(e)))
+    assert.equal(d!.transport, 'ws')
+    assert.ok(p!.opId.startsWith('msg:subscribe|gql:subscription:'))
+    assert.notEqual(d!.operationKey, p!.operationKey)
+    assert.notEqual(mintOperationKey(d!), mintOperationKey(p!))
+    for (const type of [
+      'subscribe:gql:subscription:documentEdited',
+      'subscribe|gql:subscription:documentEdited',
+    ]) {
+      const forged = decodeProtocolRequest({
+        method: 'WS',
+        path: '/graphql',
+        body: { id: '9', type },
+      })
+      assert.notEqual(forged.operationKey, p!.operationKey, type)
+    }
+  })
+
+  test('verifyControlBeforeProbe rejects the decoy denial as an operation mismatch', () => {
+    const raw = (e: PinExchange, seq: number, arm: 'control' | 'probe', actorPersona: string) => ({
+      exchangeId: e.id,
+      seq,
+      arm,
+      actorPersona,
+      origin: 'https://app.example.test',
+      cleanSession: true,
+      method: e.method,
+      pathAndQuery: e.pathAndQuery,
+      requestJson: e.requestJson,
+      status: e.status,
+      responseHeaders: e.responseHeaders ?? {},
+      responseBody: e.body,
+    })
+    const graph = buildEvidenceFactGraph({
+      exchanges: [raw(decoy, 1, 'control', 'anonymous'), raw(prb, 2, 'probe', 'user_b')],
+    })
+    const res = verifyControlBeforeProbe(graph, {
+      controlExchangeId: 'anon_decoy',
+      probeExchangeId: 'hop2_prb',
+    })
+    assert.equal(res.ok, false)
+    if (!res.ok) assert.equal(res.rejectedBy, 'control_operation_mismatch')
   })
 })

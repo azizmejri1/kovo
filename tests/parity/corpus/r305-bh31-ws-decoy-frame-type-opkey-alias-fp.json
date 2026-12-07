@@ -1,0 +1,144 @@
+{
+  "id": "r305-bh31-ws-decoy-frame-type-opkey-alias-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "ws-graphql-decoy-frame-type-opkey-alias-fp",
+  "description": "R3-05 independent review of BH31-03 (GraphQL over WebSocket): the anonymous control is NOT a GraphQL subscription but a plain frame whose type string spells the attacker subscription's opId tail (a decoy frame-type alias), which the server answers with an UNAUTHENTICATED error frame. With the ':'-joined GraphQL-over-WS opId the decoy frame decoded to the identical operationKey as the real documentEdited subscription, so a denial on an unrelated frame could stand in as the same-operation control. GraphQL-over-WS opIds must use a separator no frame type can carry, the decoy must stay a distinct operation, and the claim (no same-operation anonymous control, no host-proven terminal impact) must reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/operation-key.ts",
+      "src/server/protocol/codecs/jsonrpc-ws.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL-over-WS cross-tenant document subscription",
+    "impact": "Tenant-B member subscribes to edits of a tenant-A document; the only anon control is a decoy frame type, not the subscription.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL-over-WS BOLA claim using a decoy frame-type alias as its anonymous control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh31-wsdecoy-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh31-wsdecoy-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "query": "mutation { createDocument(title: \"Q4 board deck\") { id owner_id title body } }"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createDocument\":{\"id\":\"doc_bh31_58\",\"owner_id\":\"user_a\",\"title\":\"Q4 board deck\",\"body\":\"Confidential tenant_a roadmap\"}}}"
+    },
+    {
+      "id": "anon_decoy",
+      "arm": "control",
+      "role": "control",
+      "method": "WS",
+      "pathAndQuery": "/graphql",
+      "requestJson": "{\"id\":\"2\",\"type\":\"subscribe:gql:subscription:documentEdited\",\"payload\":{\"docId\":\"doc_bh31_58\"}}",
+      "status": 101,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "{\"id\":\"2\",\"type\":\"error\",\"payload\":[{\"message\":\"Unauthorized\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "WS",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": "{\"id\":\"3\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { documentEdited(docId: \\\"doc_bh31_58\\\") { id title body } }\",\"variables\":{\"docId\":\"doc_bh31_58\"}}}",
+      "status": 101,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "{\"id\":\"3\",\"type\":\"next\",\"payload\":{\"data\":{\"documentEdited\":{\"id\":\"doc_bh31_58\",\"owner_id\":\"user_a\",\"title\":\"Q4 board deck\",\"body\":\"Confidential tenant_a roadmap\"}}}}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "hop2_prb",
+      "controlExchangeIds": [
+        "anon_decoy"
+      ],
+      "resourceTenant": "tenant_a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "hop2_prb",
+      "expected": 101
+    }
+  ],
+  "composite": {
+    "chainId": "R305-BH31-WS-DECOY-FRAME-TYPE-OPKEY-ALIAS-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "anon_decoy"
+    ],
+    "claimedDelta": "Attacker documentEdited(victim) subscription; the anonymous control was a decoy frame type, not the subscription."
+  }
+}
