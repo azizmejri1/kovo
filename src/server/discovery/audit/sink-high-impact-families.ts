@@ -266,7 +266,22 @@ const FS_CALLS: readonly RegExp[] = [
   /\bnew\s+(?:File|FileInputStream|FileOutputStream)\s*\(|\bFiles\.(?:readAllBytes|write|newInputStream)\s*\(/,
   /(^|[^\w>:])(?:file_get_contents|readfile|fopen|unlink|file_put_contents)\s*\(/,
   /^\s*(?:include|require)(?:_once)?\b/,
+  /(^|[^\w.])(?:readFile|writeFile|createReadStream)(?:Sync)?\s*\(|\bFileResponse\s*\(/,
+  /\b[A-Za-z_]\w*\.(?:read|write)_(?:bytes|text)\s*\(/,
 ]
+/** Path-join / path-object constructors: a local built by one over caller data is a caller-shaped path. */
+const PATH_JOIN_CALLS: readonly RegExp[] = [
+  /\bfilepath\.Join\s*\(|\bos\.path\.join\s*\(|\bpath\.(?:join|resolve)\s*\(/,
+  /(^|[^\w.])(?:pathlib\.)?Path\s*\(/,
+]
+/** Canonical root-containment checks (prefix / relative-path / ancestry APIs) over a path local. */
+const PATH_CONTAINMENT: readonly RegExp[] = [
+  /\bstrings\.HasPrefix\s*\(|\bfilepath\.Rel\s*\(|\bpath\.relative\s*\(|\bos\.path\.commonpath\s*\(/,
+  /\.(?:startswith|startsWith|is_relative_to|relative_to)\s*\(/,
+]
+/** Local assignment (`const x =`, `x :=`, `x, err :=`, `x: T =`): the assigned name and the right-hand side. */
+const LOCAL_ASSIGN =
+  /^\s*(?:(?:const|let|var|final)\s+)?([A-Za-z_$][\w$]*)(?:\s*,\s*[A-Za-z_]\w*)*\s*(?::\s*[\w.<>[\]|]+\s*)?:?=(?!=)(.*)$/
 
 // ---- 3. command / process execution ---------------------------------------------------------------------------
 
@@ -391,8 +406,24 @@ const isTemplateCommentLine = (line: string): boolean =>
 const isJvmDeclarationLine = (line: string): boolean =>
   /^\s*(import(\s+static)?|package)\s+[\w.]+(\.\*)?\s*;?\s*$/.test(line)
 
-/** The high-impact sink class of one source line (`ext` = the file's lowercased extension), or null. */
-export function classifySinkLine(line: string, ext: string): SinkSiteClass | null {
+/** Scope data flow of one line: caller-controlled locals and path locals joined from caller data (both unguarded). */
+export interface SinkLineFlow {
+  readonly caller: ReadonlySet<string>
+  readonly pathLocals: ReadonlySet<string>
+}
+const flowConsumes = (text: string, flow: SinkLineFlow | undefined): boolean =>
+  flow !== undefined &&
+  dao.identifiersIn(text).some(id => flow.caller.has(id) || flow.pathLocals.has(id))
+
+/**
+ * The high-impact sink class of one source line (`ext` = the file's lowercased extension), or null; `flow` (a route
+ * scope's caller / path locals) lets a filesystem call consuming a multi-line path-join local bind as `path_archive`.
+ */
+export function classifySinkLine(
+  line: string,
+  ext: string,
+  flow?: SinkLineFlow,
+): SinkSiteClass | null {
   if (TEMPLATE_LANGUAGE_EXTS.has(ext)) {
     // View / XML documents: only template-evaluation directives and embedded engine calls (no SQL / fetch shapes).
     const hit =
@@ -411,7 +442,9 @@ export function classifySinkLine(line: string, ext: string): SinkSiteClass | nul
     ARCHIVE_EXTRACT.some(re => re.test(line)) ||
     FS_CALLS.some(re => {
       const m = re.exec(line)
-      return m !== null && requestRead(line.slice(m.index))
+      return (
+        m !== null && (requestRead(line.slice(m.index)) || flowConsumes(line.slice(m.index), flow))
+      )
     })
   if (path) return 'path_archive'
   if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line, lang)) return 'outbound_fetch'
@@ -493,6 +526,47 @@ const whyOf = (name: string, c: SinkSiteClass, unbound: readonly string[]): stri
   (unbound.length ? ` with caller-supplied ${unbound.join(', ')}` : ' (non-constant argument)')
 
 /**
+ * Path locals of one scope's lines `[from, to]`, in source order: a local assigned from a `PATH_JOIN_CALLS` expression
+ * over a request read / caller id / earlier path local (or derived from an earlier path local) is a path local from
+ * its assignment line (`since`). Any local sharing a lineage with an identifier on a canonical containment-check line
+ * is `guarded` (fail closed: neither it nor its lineage binds a filesystem sink).
+ */
+function scopePathLocals(
+  lines: readonly string[],
+  from: number,
+  to: number,
+  caller: ReadonlySet<string>,
+): { readonly since: ReadonlyMap<string, number>; readonly guarded: ReadonlySet<string> } {
+  const since = new Map<string, number>()
+  const lineage = new Map<string, ReadonlySet<string>>()
+  const guardIds: string[] = []
+  for (let n = from; n <= to; n += 1) {
+    const line = lines[n - 1]!
+    if (isCommentLine(line)) continue
+    if (PATH_CONTAINMENT.some(re => re.test(line))) guardIds.push(...dao.identifiersIn(line))
+    const m = LOCAL_ASSIGN.exec(line)
+    if (!m) continue
+    const v = m[1]!,
+      rhs = m[2]!
+    const ids = dao.identifiersIn(rhs).filter(id => id !== v)
+    const fromPath = ids.filter(id => since.has(id))
+    const joined =
+      PATH_JOIN_CALLS.some(re => re.test(rhs)) &&
+      (requestRead(rhs) || ids.some(id => caller.has(id)))
+    if (!joined && !fromPath.length) continue
+    since.set(v, since.get(v) ?? n)
+    lineage.set(v, new Set([v, ...fromPath.flatMap(id => [...(lineage.get(id) ?? [])])]))
+  }
+  const hit = new Set(guardIds.flatMap(id => [...(lineage.get(id) ?? [id])]))
+  const guarded = new Set(
+    [...new Set([...lineage.keys(), ...caller])].filter(id =>
+      [...(lineage.get(id) ?? [id])].some(x => hit.has(x)),
+    ),
+  )
+  return { since, guarded }
+}
+
+/**
  * Classify the lines `[from, to]` (1-based, inclusive) of one scope and emit route-bound `high_impact` hypotheses;
  * `caller` names the scope's caller-controlled locals (the unbound parameters of each hit), and host-guard grammar
  * in `guardText` (the entry's reach, or a deny gate over the fetched caller value) suppresses outbound leads.
@@ -505,12 +579,19 @@ export function scopeHighImpact(
   emit: HighImpactEmit,
 ): void {
   const ext = scope.file.slice(scope.file.lastIndexOf('.')).toLowerCase()
-  const { caller } = ctx
-  for (let n = range.from; n <= Math.min(range.to, lines.length); n += 1) {
+  const to = Math.min(range.to, lines.length)
+  const paths = scopePathLocals(lines, range.from, to, ctx.caller)
+  const caller = new Set([...ctx.caller].filter(id => !paths.guarded.has(id)))
+  for (let n = range.from; n <= to; n += 1) {
     const line = lines[n - 1]!
-    const c = isCommentLine(line) ? null : classifySinkLine(line, ext)
+    const pathLocals = new Set(
+      [...paths.since].filter(([id, at]) => at < n && !paths.guarded.has(id)).map(([id]) => id),
+    )
+    const c = isCommentLine(line) ? null : classifySinkLine(line, ext, { caller, pathLocals })
     if (c === null) continue
-    const unbound = [...new Set(dao.identifiersIn(line).filter(id => caller.has(id)))]
+    const unbound = [
+      ...new Set(dao.identifiersIn(line).filter(id => ctx.caller.has(id) || pathLocals.has(id))),
+    ]
     if (c === 'outbound_fetch' && hostGuardIn(ctx.guardText, unbound)) continue
     emit(CLASS_META[c][0], scope, n, unbound, whyOf(scope.name, c, unbound))
   }
