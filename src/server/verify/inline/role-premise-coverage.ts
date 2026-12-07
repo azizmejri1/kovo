@@ -4,17 +4,23 @@
  * ONE matcher binds a canonical operation key (`METHOD /path[#opId]`) to a decoded probe per transport, for the live RBAC
  * verifier's host role premises and for the read-only `PolicyOperationIndex` that classifies a premise miss as `op_guarded`
  * (a restricting guard / role premise is attached), `op_unguarded` (no restricting guard: authn-only or none) or
- * `op_unbound`. Purely structural: no vocabulary, no caps of its own (bounded by the policy extractor's finite caps).
+ * `op_unbound`. A guarded match additionally carries a `PremiseBasis`: `role_premise` (a privileged-role premise binds) or
+ * `weak_perm_only` (only a weak permission guard binds, e.g. an ownership guard naming no privileged role, so a member is
+ * expected to reach it). Purely structural: no vocabulary, no caps of its own (bounded by the policy extractor's finite caps).
  */
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import type { RecordedRequestExchange } from '../compiler/trace-proof-compiler-types.ts'
 
 export type PremiseCoverage = 'op_guarded' | 'op_unguarded' | 'op_unbound'
+/** Why an `op_guarded` probe is guarded: a privileged-role premise binds, or only a weak (role-less) permission guard does. */
+export type PremiseBasis = 'role_premise' | 'weak_perm_only'
 /** Canonical operation keys of the run's extracted policy model, split by whether a restricting guard is attached. */
 export interface PolicyOperationIndex {
   readonly guarded: readonly string[]
   readonly unguarded: readonly string[]
+  /** Subset of `guarded`: weak-permission-tier lead keys that are not also a role-premise operation (present when non-empty). */
+  readonly weakPermOnly?: readonly string[]
 }
 /** Structural subset of the extractor's `PolicyModel` the index consumes. */
 export interface PolicyModelOperations {
@@ -32,6 +38,8 @@ export const GRAPHQL_PLACEHOLDER_PATH = '/graphql'
 const DYNAMIC_PARAM_SEG_RE = /^(?::[A-Za-z_]\w*|\{[^}]+\}|\[\[?(?:\.\.\.)?[^\]]+\]\]?)$/
 /** Guard tiers that carry no restricting guard (the handler is reachable by any authenticated / anonymous caller). */
 const UNRESTRICTED_TIERS: ReadonlySet<string> = new Set(['none', 'authn_only'])
+/** The extractor's guard tier for a restricting guard that names no privileged role (`policy-model-extractor.ts`). */
+const WEAK_PERM_TIER = 'weak_perm'
 
 /** Concrete id-shaped value: digit-bearing, not a `v1` / `v2.1` version tag (the kernel's lattice-subject shape, no vocabulary). */
 export function isConcreteIdValue(v: string): boolean {
@@ -160,14 +168,22 @@ export function buildPolicyOperationIndex(
   model: PolicyModelOperations | null | undefined,
 ): PolicyOperationIndex {
   if (!model) return { guarded: [], unguarded: [] }
-  const guarded = new Set(model.rolePremises.map(p => p.operationHint.trim()).filter(Boolean)),
-    unguarded = new Set<string>()
+  const premised = new Set(model.rolePremises.map(p => p.operationHint.trim()).filter(Boolean)),
+    guarded = new Set(premised),
+    unguarded = new Set<string>(),
+    weak = new Set<string>()
   for (const lead of model.guardLevelLeads) {
     const key = lead.routeHint?.trim()
-    if (key) (UNRESTRICTED_TIERS.has(lead.guardStrengthTier) ? unguarded : guarded).add(key)
+    if (!key) continue
+    ;(UNRESTRICTED_TIERS.has(lead.guardStrengthTier) ? unguarded : guarded).add(key)
+    if (lead.guardStrengthTier === WEAK_PERM_TIER && !premised.has(key)) weak.add(key)
   }
   for (const op of model.unguardedOperations ?? []) if (op.trim()) unguarded.add(op.trim())
-  return { guarded: [...guarded], unguarded: [...unguarded].filter(k => !guarded.has(k)) }
+  return {
+    guarded: [...guarded],
+    unguarded: [...unguarded].filter(k => !guarded.has(k)),
+    ...(weak.size > 0 ? { weakPermOnly: [...weak] } : {}),
+  }
 }
 
 /** Structural coverage of one probe: guarded wins over unguarded (fail-closed), nothing binding is `op_unbound`. */
@@ -182,16 +198,28 @@ export function classifyPremiseCoverage(
     : 'op_unbound'
 }
 
-/** `classifyPremiseCoverage` over a recorded host exchange (wire request decoded host-side, never LLM-supplied). */
-export function classifyExchangePremiseCoverage(
-  ex: Pick<
-    RecordedRequestExchange,
-    'origin' | 'method' | 'pathAndQuery' | 'requestHeaders' | 'requestBody'
-  >,
+/** Premise basis of one probe: `null` unless `op_guarded`; `weak_perm_only` only when a weak-only key binds and NO other
+ * guarded key (a role premise, or a non-weak restricting lead) does: any role-premise match wins (fail-closed). */
+function classifyPremiseBasis(
+  probeReq: DecodedRequest,
   policyIndex: PolicyOperationIndex | null | undefined,
-): PremiseCoverage {
+): PremiseBasis | null {
+  if (classifyPremiseCoverage(probeReq, policyIndex) !== 'op_guarded') return null
+  const weak = new Set(policyIndex!.weakPermOnly ?? [])
+  const binds = (k: string): boolean => operationKeyMatchesProbe(k, probeReq)
+  if (policyIndex!.guarded.some(k => !weak.has(k) && binds(k))) return 'role_premise'
+  return [...weak].some(binds) ? 'weak_perm_only' : 'role_premise'
+}
+
+/** The structural request shape a recorded host exchange carries (wire request, never LLM-supplied). */
+export type RecordedRequestShape = Pick<
+  RecordedRequestExchange,
+  'origin' | 'method' | 'pathAndQuery' | 'requestHeaders' | 'requestBody'
+>
+/** Decode one recorded host exchange into its Operation IR request (the ONE decode every exchange classifier shares). */
+export function decodeRecordedRequest(ex: RecordedRequestShape): DecodedRequest {
   const [path = '/', query] = ex.pathAndQuery.split(/\?(.*)/s, 2)
-  const req = decodeProtocolRequest({
+  return decodeProtocolRequest({
     origin: ex.origin,
     method: ex.method,
     path,
@@ -199,5 +227,20 @@ export function classifyExchangePremiseCoverage(
     ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
     ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}),
   })
-  return classifyPremiseCoverage(req, policyIndex)
+}
+
+/** `classifyPremiseCoverage` over a recorded host exchange (wire request decoded host-side, never LLM-supplied). */
+export function classifyExchangePremiseCoverage(
+  ex: RecordedRequestShape,
+  policyIndex: PolicyOperationIndex | null | undefined,
+): PremiseCoverage {
+  return classifyPremiseCoverage(decodeRecordedRequest(ex), policyIndex)
+}
+
+/** `classifyPremiseBasis` over a recorded host exchange. */
+export function classifyExchangePremiseBasis(
+  ex: RecordedRequestShape,
+  policyIndex: PolicyOperationIndex | null | undefined,
+): PremiseBasis | null {
+  return classifyPremiseBasis(decodeRecordedRequest(ex), policyIndex)
 }

@@ -13,6 +13,7 @@ import {
   isClassifiedRejectCode,
 } from '../verify/leads/reject-lattice.ts'
 import {
+  classifyExchangePremiseBasis,
   classifyExchangePremiseCoverage,
   type PolicyOperationIndex,
   type PremiseCoverage,
@@ -134,6 +135,9 @@ export interface VerifyFindingRejectSettlement {
   readonly operationKey: string | null
   /** RBAC only: structural policy coverage of the terminal operation (`op_guarded | op_unguarded | op_unbound`). */
   readonly premiseCoverage?: PremiseCoverage
+  /** RBAC `op_guarded` only, set when just a weak (role-less) permission guard binds: feeds the hunter pivot memo. Never
+   * changes the reason / class / cell (the attempt stays a `premise_gap` follow-up). */
+  readonly premiseBasis?: 'weak_perm_only'
 }
 
 /**
@@ -229,6 +233,9 @@ export function settleVerifyFindingRejection(
     oracle === RBAC_ORACLE && !preflight && termEx
       ? classifyExchangePremiseCoverage(termEx, policyIndex)
       : undefined
+  const weakPermOnly =
+    premiseCoverage === 'op_guarded' &&
+    classifyExchangePremiseBasis(termEx!, policyIndex) === 'weak_perm_only'
   const r: Omit<V9RejectedVerify, 'origin' | 'method' | 'path'> = {
     vulnClass: family,
     // AuthZ (incl. the omitted-oracle default) covers the access-control cell; non-AuthZ families are class names.
@@ -254,6 +261,7 @@ export function settleVerifyFindingRejection(
     failedStage,
     operationKey: target ? leadOperationKey(target.method, target.path) : null,
     ...(premiseCoverage ? { premiseCoverage } : {}),
+    ...(weakPermOnly ? { premiseBasis: 'weak_perm_only' as const } : {}),
   }
   if (!target) {
     tap?.observe({
