@@ -8,15 +8,6 @@ import { describe, test, type TestContext } from 'node:test'
 import { type Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { parseDependencyManifests, parsePomDependencies } from '../src/server/cve-broker.ts'
 import {
-  analyzeSinkBackwardPaths,
-  type CallGraphEdge,
-  callGraphFromProgramGraph,
-  type CallGraphIndex,
-  type CallGraphNode,
-  projectSecuritySpecSchema,
-  resolveSuspectEntrypoint,
-} from '../src/server/discovery/audit/semantic-audit.ts'
-import {
   type CodeToRuntimeHypothesis,
   deriveCodeToRuntimeHypotheses,
   extractProgramGraph,
@@ -300,49 +291,6 @@ describe('program graph extraction (formerly v6-graph)', () => {
 
       const shallow = resolveRouteSinkPaths(graph, { maxDepth: 2 })
       assert.equal(shallow.length, 0, 'maxDepth is configurable and bounds the reverse traversal')
-    })
-
-    test('multi-hop resolveSuspectEntrypoint walks controller/service/repository edges beyond one hop', () => {
-      const node = (
-        id: string,
-        kind: CallGraphNode['kind'],
-        file: string,
-        line: number,
-        symbol: string,
-        extra: Partial<CallGraphNode> = {},
-      ): CallGraphNode => ({ id, kind, file, line, symbol, guards: [], sanitizers: [], calls: [], ...extra })
-      const nodes: CallGraphNode[] = [
-        node('ep', 'entrypoint', 'src/routes/orders.ts', 4, 'listOrders', { routePath: '/orders', httpMethod: 'GET' }),
-        node('ctrl', 'function', 'src/controllers/order.ts', 2, 'listOrdersCtrl'),
-        node('svc', 'function', 'src/services/order.ts', 2, 'readOrders'),
-        node('repo', 'function', 'src/repos/order.ts', 2, 'selectOrders'),
-        node('sink', 'sink', 'src/repos/order.ts', 5, 'db.query', { sinkKind: 'db_query' }),
-      ]
-      const edges: CallGraphEdge[] = [
-        { fromId: 'ep', toId: 'ctrl', file: 'src/routes/orders.ts', line: 4 },
-        { fromId: 'ctrl', toId: 'svc', file: 'src/controllers/order.ts', line: 2 },
-        { fromId: 'svc', toId: 'repo', file: 'src/services/order.ts', line: 2 },
-        { fromId: 'repo', toId: 'sink', file: 'src/repos/order.ts', line: 5 },
-      ]
-      const graph: CallGraphIndex = {
-        repo: 'acme/api',
-        filesScanned: 4,
-        nodes,
-        edges,
-        analyzerSource: 'worker_analyzer',
-      }
-      const resolved = resolveSuspectEntrypoint(graph, { file: 'src/repos/order.ts', line: 5 }, undefined, { maxHops: 7 })
-      assert.ok(resolved)
-      assert.equal(resolved.routePath, '/orders')
-      assert.equal(resolved.httpMethod, 'GET')
-      assert.equal(resolved.matchedBy, 'reverse')
-
-      const spec = projectSecuritySpecSchema.parse({ repo: 'acme/api', generatedAt: 1 })
-      const paths = analyzeSinkBackwardPaths(graph, spec, { maxDepth: 7 })
-      assert.equal(paths.length, 1)
-      assert.equal(paths[0].sinkKind, 'db_query')
-      assert.equal(paths[0].callChain.length, 5)
-      assert.equal(analyzeSinkBackwardPaths(graph, spec, { maxDepth: 1 }).length, 0)
     })
 
     test('emits admin, tenant-scope and recent-diff code-to-runtime hypotheses', () => {
@@ -1028,68 +976,11 @@ describe('program graph -> Phase-0 discovery wiring (formerly v6-graphwire)', ()
     })
   })
 
-  describe('v6 graphwire: multi-hop SAST binding', () => {
-    const chainFiles = [
-      {
-        path: 'src/routes/orders.ts',
-        content: [
-          'const router = express.Router()',
-          "router.patch('/orders/:id', handleOrderPatch)",
-          'module.exports = router',
-        ].join('\n'),
-      },
-      {
-        path: 'src/controllers/order.ts',
-        content: [
-          'export async function handleOrderPatch(req, res) {',
-          '  return loadOrderProfile(req.body.orderId)',
-          '}',
-        ].join('\n'),
-      },
-      {
-        path: 'src/services/order.ts',
-        content: [
-          'export async function loadOrderProfile(orderId) {',
-          '  return findOrderRow(orderId)',
-          '}',
-        ].join('\n'),
-      },
-      {
-        path: 'src/repos/order.ts',
-        content: [
-          'export async function findOrderRow(orderId) {',
-          "  return db.query('select * from orders where id = ' + orderId)",
-          '}',
-        ].join('\n'),
-      },
-    ]
-
-    test('a 4-hop suspect resolves through the Program Graph edges', () => {
-      const graph = extractProgramGraph({ files: chainFiles })
-      const callGraph = callGraphFromProgramGraph(graph, { repo: 'acme/app' })
-      const viaCallGraph = resolveSuspectEntrypoint(callGraph, { file: 'src/repos/order.ts', line: 2 })
-      assert.ok(viaCallGraph)
-      assert.equal(viaCallGraph.routePath, '/orders/:id')
-      assert.equal(viaCallGraph.httpMethod, 'PATCH')
-      assert.equal(viaCallGraph.matchedBy, 'reverse', 'resolution walks repository -> service -> controller -> route')
-
-      const viaProgramGraph = resolveSuspectEntrypoint(undefined, { file: 'src/repos/order.ts', line: 2 }, undefined, {
-        programGraph: graph,
-        maxHops: 8,
-      })
-      assert.ok(viaProgramGraph)
-      assert.equal(viaProgramGraph.routePath, '/orders/:id')
-      assert.deepEqual(viaProgramGraph.paramNames, ['id'])
-
-      const tooShallow = resolveSuspectEntrypoint(callGraph, { file: 'src/repos/order.ts', line: 2 }, undefined, { maxHops: 2 })
-      assert.equal(tooShallow, null, 'hop budget bounds the reverse walk')
-    })
-
+  describe('v6 graphwire: missing repo graph fallback', () => {
     test('falls back cleanly when no repo graph is available', async (t) => {
       assert.equal(extractRepoProgramGraph({ origins: ['https://app.graphwire.test'] }), null)
       const emptyDir = makeRepoDir(t, 'graphwire-empty-')
       assert.equal(extractRepoProgramGraph({ reposDir: emptyDir, origins: ['https://app.graphwire.test'] }), null)
-      assert.equal(resolveSuspectEntrypoint(undefined, { file: 'src/app.ts', line: 1 }), null)
 
       const origin = 'https://app.graphwire.test'
       const { result, endpoints } = await runStaticRecon({ t, origin, openapi: OPENAPI_SPEC })

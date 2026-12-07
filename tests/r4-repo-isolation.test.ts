@@ -25,7 +25,6 @@ import {
 } from '../src/server/remediation/github-repo-sync.ts'
 import { runStaticAstProofRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import { runVariantSweepForFinding } from '../src/server/discovery/audit/semantic-audit.ts'
 import {
   LinuxWorkerBackend,
   buildWarmPoolPolicy,
@@ -367,9 +366,8 @@ test('R4-H-8: omitted runId and warmPoolPolicy fail closed by staging a private 
   assert.equal(existsSync(runASnapDir), true, 'Run A snapshot remains intact')
 })
 
-test('R4-H-8: production callers thread explicit runId into verifyStaticAst, openSession, and verifyBaselineJob', async () => {
+test('R4-H-8: production callers thread explicit runId into verifyStaticAst and verifyBaselineJob', async () => {
   const observedAstOpts: Array<WorkerSessionOptions | undefined> = []
-  const observedOpenOpts: Array<WorkerSessionOptions | undefined> = []
 
   const stubBackend: WorkerBackend = {
     run: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
@@ -388,9 +386,8 @@ test('R4-H-8: production callers thread explicit runId into verifyStaticAst, ope
         durationMs: 1,
       }
     },
-    openSession: async (_id, _signal, opts) => {
-      observedOpenOpts.push(opts)
-      throw new Error('stop_after_open_session')
+    openSession: async () => {
+      throw new Error('openSession not expected')
     },
   }
 
@@ -430,44 +427,7 @@ test('R4-H-8: production callers thread explicit runId into verifyStaticAst, ope
   assert.equal(observedAstOpts[0]?.runId, 'run-ast-threaded')
   assert.equal(observedAstOpts[0]?.reposDir, '/tmp/fake-repos')
 
-  // 2. semantic-audit.ts: runVariantSweepForFinding threads ctx.run.id into openSession.
-  const baseAuditCtx = {
-    run: {
-      id: 'run-sweep-threaded',
-      projectId: 'proj-1',
-      goal: 'audit',
-      goalRevision: 1,
-      scopeRevision: 1,
-      capabilityTier: 2 as const,
-      budgetUsd: 5,
-      spentUsd: 0,
-      budgetRequests: 100,
-      spentRequests: 0,
-    },
-    approvedOrigins: ['https://app.test'],
-    reposDir: '/tmp/fake-repos',
-    mountedRepos: ['acme/app'],
-    backend: stubBackend,
-    signal: AbortSignal.timeout(5_000),
-  }
-  await assert.rejects(
-    () => runVariantSweepForFinding(baseAuditCtx, {
-      finding: {
-        id: 'f-1',
-        origin: 'https://app.test',
-        title: 'Test',
-        cwe: 'CWE-89',
-        category: 'injection',
-        severity: 'high',
-        status: 'confirmed',
-        codeLocations: [{ repo: 'acme/app', file: 'handler.ts', startLine: 1, endLine: 2 }],
-      },
-    }),
-    /stop_after_open_session/,
-  )
-  assert.equal(observedOpenOpts.at(-1)?.runId, 'run-sweep-threaded')
-
-  // 3. exec-verify.ts: verifyBaselineJob threads runId: run.id into backend.run().
+  // 2. exec-verify.ts: verifyBaselineJob threads runId: run.id into backend.run().
   const execVerifySrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
   assert.match(
     execVerifySrc,

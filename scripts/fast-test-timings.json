@@ -390,7 +390,6 @@
   "tests/seam-fix-tools-prompts.test.ts": 500,
   "tests/secondary-fk-routing.test.ts": 600,
   "tests/security-entry-guards.test.ts": 11300,
-  "tests/semantic-audit-split.test.ts": 300,
   "tests/semantic-retest-outcome.test.ts": 300,
   "tests/serve-bootstrap-tofu.test.ts": 300,
   "tests/shadow-ci-sentinel.test.ts": 100,

@@ -720,7 +720,6 @@ describe('discovery engine providers and detectors', () => {
     ['src/server/phase0-recon.ts', 'src/server/discovery/providers/phase0-recon.ts'],
     ['src/server/phase0-sibling-verbs.ts', 'src/server/discovery/providers/phase0-sibling-verbs.ts'],
     ['src/server/deterministic-engine.ts', 'src/server/discovery/detectors/deterministic-engine.ts'],
-    ['src/server/semantic-audit.ts', 'src/server/discovery/audit/semantic-audit.ts'],
     ['src/server/coverage-gaps.ts', 'src/server/discovery/audit/coverage-gaps.ts'],
   ]
 

@@ -18,7 +18,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, test } from 'node:test'
-import { type ProjectSecuritySpec, scoreAndBuildSuspects } from '../src/server/discovery/audit/semantic-audit.ts'
 import {
   buildCodeDataflowSlice,
   CODE_DATAFLOW_SLICE_MAX_BYTES,
@@ -854,36 +853,6 @@ describe('white-box-first program analysis and typed chain hops (formerly v7-m2-
       const serialized = JSON.stringify({ leads, staticLeads: graph.staticLeads, hypotheses: deriveCodeToRuntimeHypotheses(graph) })
       assert.ok(!serialized.includes(SYNTH_SECRET_JWT), 'JWT secret literal must never appear in leads/hypotheses')
       assert.ok(!serialized.includes(SYNTH_SECRET_KEY), 'API key literal must never appear in leads/hypotheses')
-
-      // Wire into semantic-audit.ts scoreAndBuildSuspects
-      const emptySpec: ProjectSecuritySpec = {
-        repo: 'synth-monorepo',
-        languages: ['typescript'],
-        frameworks: ['express'],
-        ormLibraries: [],
-        authLibraries: [],
-        sources: [],
-        authTenantGuards: [],
-        sanitizers: [],
-        sinks: [],
-        businessInvariants: [],
-        generatedAt: Date.now(),
-        usedLlm: false,
-      }
-      const suspects = scoreAndBuildSuspects({
-        repo: 'synth-monorepo',
-        approvedOrigins: ['https://app.synth.local'],
-        spec: emptySpec,
-        dynamicFindings: [],
-        backwardPaths: [],
-        programGraph: graph,
-        liveEndpoints: [{ method: 'POST', path: '/v1/payouts/:id/approve' }],
-      })
-      assert.ok(suspects.some(s => s.routeOrAction === '/v1/payouts/:id/approve' && s.cwe === 'CWE-862'))
-      assert.ok(suspects.some(s => s.file === 'config/.env.production' && s.cwe === 'CWE-798'))
-      assert.ok(suspects.some(s => s.file === 'infra/k8s/worker-deployment.yaml' && s.cwe === 'CWE-250'))
-      assert.ok(!JSON.stringify(suspects).includes(SYNTH_SECRET_JWT))
-      assert.ok(!JSON.stringify(suspects).includes(SYNTH_SECRET_KEY))
     })
   })
 

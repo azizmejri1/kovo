@@ -4,7 +4,6 @@
  * - Single-denial auth fallback (no global discoveryPersona wipe) & followed-redirect protectedPaths + param harvesting
  * - ProgramGraph shared-router multi-prefix expansion, unresolved mount warnings, explicit `unmapped` origins,
  *   and first-class cross-service (`client_call`) + async (`async_dispatch`) edge extraction
- * - SemanticAudit structured analyzer warning diagnostics (replacing silent catch swallowing)
  *
  * Strictly synthetic fixtures (zero benchmark literals).
  */
@@ -468,7 +467,4 @@ describe('Q5.3: ProgramGraph shared-router mounts, unresolved warnings & cross-s
     const crossAsyncSink = sinkPaths.find(p => p.route.path === '/api/orders' && p.sinkKind === 'command' && p.sinkFile === 'services/worker/consumer.ts')
     assert.ok(crossAsyncSink, 'expected resolveRouteSinkPaths to trace POST /api/orders -> async_dispatch -> worker command sink')
   })
-})
-
-describe('Q5.4: SemanticAudit structured analyzer warning diagnostics', () => {
 })

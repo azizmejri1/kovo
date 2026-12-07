@@ -44,7 +44,6 @@ import { orderProfiles } from '../src/server/runtime/llm/provider.ts'
 import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { buildSarifLog } from '../src/server/sarif-export.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
-import { extractProjectSecuritySpecAndRules, runValidatedDynamicRulesInWorker } from '../src/server/discovery/audit/semantic-audit.ts'
 import { Store } from '../src/server/store.ts'
 import { probeDifferential, runSafeTemplates } from '../src/server/surface-engine.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
@@ -1147,44 +1146,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   // --- Feature 13: 3-Stage Offline Semantic Audit Pipeline ---
-
-  test('T1-13a: Stage-1 ProjectSecuritySpec schema captures sources, authGuards, sanitizers, sinks, invariants', async (t) => {
-    assert.equal(await dockerAvailable(), true, 'Docker daemon is required for Stage-1 semantic audit')
-    const backend = new LinuxWorkerBackend()
-    const repoDir = makeTempDir(t, 'kovo-v4-s1-spec-')
-    const appDir = join(repoDir, 'app')
-    mkdirSync(join(appDir, 'src'), { recursive: true })
-    writeFileSync(join(appDir, 'src/auth.ts'), `export function requireSession(req: any) { return req.session }`)
-    writeFileSync(join(appDir, 'src/db.ts'), `export function runUnsafe(prisma: any, id: string) { return prisma.$queryRawUnsafe("SELECT * FROM invoices WHERE id=" + id) }`)
-    const session = await backend.openSession(randomUUID(), AbortSignal.timeout(30_000), { reposDir: repoDir })
-    t.after(() => session.close())
-    const signal = AbortSignal.timeout(60_000)
-    const stage1 = await extractProjectSecuritySpecAndRules({ signal } as never, 'app', session, { enableLlm: false })
-    assert.ok(stage1.spec.sources.length >= 1, 'ProjectSecuritySpec must capture HTTP request sources')
-    assert.ok(stage1.spec.authTenantGuards.some(g => g.patterns.includes('requireSession')), 'Expected custom requireSession guard')
-    assert.ok(stage1.spec.sanitizers.length >= 1, 'Expected numeric coercion sanitizers')
-    assert.ok(stage1.spec.sinks.some(s => s.patterns.some(p => p.includes('$queryRawUnsafe'))), 'Expected raw SQL sink inference')
-    assert.ok(stage1.spec.businessInvariants.some(i => i.requiredGuard === 'requireSession'), 'Expected tenant/auth dominance invariant')
-    assert.ok(stage1.rules.some(r => r.spec.id.includes('queryrawunsafe')), 'Expected a generated raw-SQL dynamic rule')
-  })
-
-  test('T1-13b: Stage-1 generates dynamic Opengrep rule YAML from custom ORM/auth wrapper spec', async (t) => {
-    assert.equal(await dockerAvailable(), true, 'Docker daemon is required for dynamic Opengrep rule audit')
-    const backend = new LinuxWorkerBackend()
-    const repoDir = makeTempDir(t, 'kovo-v4-s1-dyn-')
-    const appDir = join(repoDir, 'app')
-    mkdirSync(join(appDir, 'src'), { recursive: true })
-    writeFileSync(join(appDir, 'src/handler.ts'), `export function handle(req: any, customDb: any) { return customDb.unsafeExec("SELECT * FROM users WHERE q=" + req.query.q) }`)
-    const session = await backend.openSession(randomUUID(), AbortSignal.timeout(30_000), { reposDir: repoDir })
-    t.after(() => session.close())
-    const signal = AbortSignal.timeout(60_000)
-    const stage1 = await extractProjectSecuritySpecAndRules({ signal } as never, 'app', session, { enableLlm: false })
-    const rule = stage1.rules.find(r => r.spec.id.includes('unsafeexec'))
-    assert.ok(rule, 'Expected generated dynamic rule for customDb.unsafeExec')
-    assert.match(rule.yaml, /unsafeExec/, 'Dynamic rule YAML must target the custom ORM wrapper')
-    const dynFindings = await runValidatedDynamicRulesInWorker(session, 'app', stage1.rules, signal)
-    assert.ok(dynFindings.some(f => f.file.includes('handler.ts')), 'Dynamic rule must match custom ORM wrapper inside --network none worker')
-  })
 
   test('T1-13d: Stage-3 git-history security miner filters security-fix commits and ignores docs commits', async (t) => {
     const repoDir = makeTempDir(t, 'kovo-v4-git-miner-')
@@ -4125,24 +4086,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   })
 
   // --- Feature 13: 3-Stage Offline Semantic Audit Pipeline ---
-
-  test('T2-13a: Stage-1 infers custom ORM/auth middleware wrappers into ProjectSecuritySpec', async (t) => {
-    assert.equal(await dockerAvailable(), true, 'Docker daemon required for T2-13a')
-    const backend = new LinuxWorkerBackend()
-    const repoDir = makeTempDir(t, 'kovo-v4-iris-')
-    const appDir = join(repoDir, 'app')
-    mkdirSync(join(appDir, 'src'), { recursive: true })
-    writeFileSync(join(appDir, 'src/auth.ts'), `export function requireOrgMembership(req: any) { return req.user?.orgId }`)
-    writeFileSync(join(appDir, 'src/db.ts'), `export function rawSql(prisma: any, q: string) { return prisma.$queryRawUnsafe("SELECT * FROM orgs WHERE q=" + q) }`)
-    const session = await backend.openSession(randomUUID(), AbortSignal.timeout(30_000), { reposDir: repoDir })
-    t.after(() => session.close())
-    const signal = AbortSignal.timeout(60_000)
-    const stage1 = await extractProjectSecuritySpecAndRules({ signal } as never, 'app', session, { enableLlm: false })
-    assert.ok(stage1.spec.authTenantGuards.some(g => g.name === 'requireOrgMembership' && g.kind === 'tenant_scope'), 'Expected custom tenant guard inference')
-    assert.ok(stage1.spec.sinks.some(s => s.patterns.some(p => p.includes('$queryRawUnsafe'))), 'Expected custom raw SQL sink inference')
-    assert.ok(stage1.spec.businessInvariants.some(i => i.requiredGuard === 'requireOrgMembership'), 'Expected guard dominance invariant')
-    assert.ok(stage1.rules.some(r => r.spec.id.includes('queryrawunsafe')), 'Expected generated dynamic rule for raw SQL wrapper')
-  })
 
   test('T2-13b: Stage-2 sinkpoint-backward interprocedural traversal traces entrypoint -> helper -> SQL sink across 2 files', async (t) => {
     assert.equal(await dockerAvailable(), true, 'Docker daemon required for T2-13b')

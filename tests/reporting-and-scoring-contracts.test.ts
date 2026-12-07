@@ -29,17 +29,6 @@ import {
   extractSpecDedupeFields,
 } from '../src/server/core/dedup/dedupe.ts'
 import type { DedupeCandidate, ExistingFindingRef } from '../src/server/core/dedup/dedupe.ts'
-import {
-  analyzeSinkBackwardPaths,
-  codeAuditSuspectLocationKey,
-  dedupeCodeAuditSuspects,
-} from '../src/server/discovery/audit/semantic-audit.ts'
-import type {
-  CallGraphIndex,
-  CallGraphNode,
-  ProjectSecuritySpec,
-  SemanticAuditSuspect,
-} from '../src/server/discovery/audit/semantic-audit.ts'
 import { baseFields } from '../src/server/floor-heuristics.ts'
 import { assessHttpChainProofStrength } from '../src/server/kernel/floor/recipe-verdicts.ts'
 import {
@@ -57,7 +46,6 @@ import {
 import type { ImpactInput, ImpactStep } from '../src/server/oracle-invariants.ts'
 import { HostMintedOracle, receiptRuleFor, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ReceiptTranscript, ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
-import type { CodeAuditSuspectData } from '../src/server/runtime/agent/agent-session.ts'
 import { Store } from '../src/server/store.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { TranscriptStore } from '../src/server/verify/rpc/verify-rpc.ts'
@@ -908,108 +896,6 @@ describe('static audit and CVE range matching', () => {
     assert.ok(stringGuard.every(p => p.dominatingGuards.length === 0))
   })
 
-  // ---------------------------------------------------------------------------
-  // 2. Semantic audit graph-level separation
-  // ---------------------------------------------------------------------------
-
-  function node(partial: Partial<CallGraphNode> & Pick<CallGraphNode, 'id' | 'symbol'>): CallGraphNode {
-    return {
-      file: 'src/app.ts',
-      line: 1,
-      kind: 'function',
-      guards: [],
-      sanitizers: [],
-      calls: [],
-      ...partial,
-    }
-  }
-
-  function graph(nodes: CallGraphNode[], edges: CallGraphIndex['edges']): CallGraphIndex {
-    return { repo: 'app', filesScanned: nodes.length, nodes, edges, analyzerSource: 'worker_analyzer' }
-  }
-
-  const emptySpec = { sinks: [] } as unknown as ProjectSecuritySpec
-
-  test('M1-static T4: semantic backward paths keep auth and injection findings independent', () => {
-    const g = graph([
-      node({ id: 'ep-admin', symbol: 'GET /api/admin', kind: 'entrypoint', routePath: '/api/admin', sanitizers: ['parseInt'] }),
-      node({ id: 'sink-route', symbol: 'handler', kind: 'sink', sinkKind: 'api_route' }),
-      node({ id: 'ep-sql', symbol: 'GET /api/reports', kind: 'entrypoint', routePath: '/api/reports', guards: ['requireAuth'] }),
-      node({ id: 'sink-sql', symbol: 'runQuery', kind: 'sink', sinkKind: 'db_query' }),
-    ], [
-      { fromId: 'ep-admin', toId: 'sink-route', file: 'src/app.ts', line: 1 },
-      { fromId: 'ep-sql', toId: 'sink-sql', file: 'src/app.ts', line: 10 },
-    ])
-
-    const paths = analyzeSinkBackwardPaths(g, emptySpec)
-    const authPath = paths.find(p => p.routeOrAction === '/api/admin')
-    assert.ok(authPath)
-    assert.equal(authPath.isAuthUnguarded, true, 'parseInt must not substitute for an auth guard')
-    assert.equal(authPath.isInjectionUnsanitized, false)
-
-    const sqlPath = paths.find(p => p.routeOrAction === '/api/reports')
-    assert.ok(sqlPath)
-    assert.equal(sqlPath.isAuthUnguarded, false, 'requireAuth satisfies the auth check')
-    assert.equal(sqlPath.isInjectionUnsanitized, true, 'requireAuth must not sanitize a SQL sink')
-    assert.equal(sqlPath.isUnguardedPath, true)
-  })
-
-  // ---------------------------------------------------------------------------
-  // 3. dependsOnFactIds and suspect dedupe
-  // ---------------------------------------------------------------------------
-
-  function suspect(overrides: Partial<SemanticAuditSuspect> = {}): SemanticAuditSuspect {
-    const data: CodeAuditSuspectData = {
-      subkind: 'code_audit_suspect',
-      repo: 'app',
-      file: 'src/routes/orders.ts',
-      line: 10,
-      routeOrAction: '/api/orders',
-      authCheck: 'missing',
-      ownershipCheck: 'missing',
-      sinkKind: 'db_query',
-      hypothesis: 'SQL sink reached without sanitizer.',
-      recommendedTier: 2,
-    }
-    return {
-      id: 'suspect-1',
-      fingerprint: 'fp-1',
-      stage: 'stage2_backward_taint',
-      origin: 'https://app.m1test.example',
-      repo: data.repo,
-      file: data.file,
-      line: data.line,
-      routeOrAction: data.routeOrAction,
-      authCheck: data.authCheck,
-      ownershipCheck: data.ownershipCheck,
-      sinkKind: data.sinkKind,
-      severity: 'high',
-      priorityScore: 72,
-      recommendedTier: 2,
-      specialistProfile: 'injection-parser-specialist',
-      hypothesis: data.hypothesis,
-      data,
-      ...overrides,
-    }
-  }
-
-  test('M1-static T6: code-audit suspects dedupe by (repo, file, line, sinkKind)', () => {
-    const base = suspect()
-    const facts = [
-      { id: 'fact-1', data: base.data },
-      { id: 'fact-2', data: { ...base.data } },
-      { id: 'fact-3', data: { ...base.data, line: 11 } },
-      { id: 'fact-4', data: { ...base.data, sinkKind: 'outbound_fetch' } },
-    ]
-    const deduped = dedupeCodeAuditSuspects(facts)
-    assert.deepEqual(deduped.map(f => f.id), ['fact-1', 'fact-3', 'fact-4'])
-    assert.equal(
-      codeAuditSuspectLocationKey({ repo: 'app', file: 'src/a.ts', line: 3, sinkKind: 'api_route' }),
-      'app|src/a.ts|3|api_route',
-    )
-    // Facts without a file location fall back to their own id (never collapse).
-    assert.equal(dedupeCodeAuditSuspects([{ id: 'a', data: {} }, { id: 'b', data: {} }]).length, 2)
-  })
 })
 
 // Consolidated from tests/v5-integrate-port-dedupe.test.ts.
