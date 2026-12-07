@@ -23,6 +23,10 @@ import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import type { ExpressionConstructFamily } from '../../proof-receipt.ts'
 import { asRecord } from '../../verify-claims.ts'
 import {
+  agreedControlVariantShared,
+  expandSingleTemplateBooleanArgs,
+} from './boolean-diff-placeholder-shaping.ts'
+import {
   cleanPersona,
   describeArgKeys,
   paramMapFromArmArgs,
@@ -173,8 +177,18 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
     const objectAlias = slot === 'baseline' ? undefined : OBJECT_ONLY_ALIASES[slot]
     return objectAlias && asRecord(args[objectAlias]) ? args[objectAlias] : undefined
   }
-  const control = armOf('control')
-  const variant = armOf('variant')
+  const shared = sharedRequest(args)
+  let workArgs = args
+  let control = armOf('control')
+  let variant = armOf('variant')
+  if (!present(control) && !present(variant)) {
+    const expanded = expandSingleTemplateBooleanArgs(args, shared)
+    if (expanded) {
+      workArgs = expanded
+      control = expanded.control
+      variant = expanded.variant
+    }
+  }
   if (!present(control) || !present(variant)) {
     return {
       ok: false,
@@ -185,15 +199,44 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
         '{ path|url, method, json|body, headers, persona }, or just its JSON body.',
     }
   }
-  const shared = sharedRequest(args)
-  const baseline = armOf('baseline')
+  const workShared = workArgs === args ? shared : sharedRequest(workArgs)
+  const shapedControl = shapeArm(control, workShared)
+  const shapedVariant = shapeArm(variant, workShared)
+  const baseline = workArgs === args ? armOf('baseline') : (workArgs.baseline ?? armOf('baseline'))
+  let shapedBaseline: unknown
+  if (present(baseline)) {
+    const { shared: baseShared, agreedOrigin } = agreedControlVariantShared(
+      workShared,
+      shapedControl,
+      shapedVariant,
+      baseline,
+    )
+    shapedBaseline = shapeArm(baseline, baseShared)
+    const sbRec = asRecord(shapedBaseline)
+    if (agreedOrigin && sbRec && sbRec.origin === undefined) {
+      const targetStr = String(
+        sbRec.url ?? sbRec.path ?? sbRec.pathAndQuery ?? sbRec.endpoint ?? sbRec.route ?? '',
+      )
+      if (!/^https?:\/\//i.test(targetStr)) shapedBaseline = { ...sbRec, origin: agreedOrigin }
+    }
+  }
+  const baseObj = asRecord(workArgs.booleanBase)
+  const shapedBooleanBase =
+    baseObj &&
+    Object.keys(baseObj).length > 0 &&
+    !hasAny(baseObj, TARGET_KEYS) &&
+    !hasAny(baseObj, ['method']) &&
+    hasAny(workShared, TARGET_KEYS)
+      ? shapeArm(baseObj, workShared)
+      : undefined
   return {
     ok: true,
     args: {
-      ...args,
-      control: shapeArm(control, shared),
-      variant: shapeArm(variant, shared),
-      ...(present(baseline) ? { baseline: shapeArm(baseline, shared) } : {}),
+      ...workArgs,
+      control: shapedControl,
+      variant: shapedVariant,
+      ...(present(baseline) ? { baseline: shapedBaseline } : {}),
+      ...(shapedBooleanBase !== undefined ? { booleanBase: shapedBooleanBase } : {}),
     },
   }
 }
