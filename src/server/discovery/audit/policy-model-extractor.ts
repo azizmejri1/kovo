@@ -21,11 +21,10 @@ import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../
 import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { buildPolicySourceIndex, withUnifiedPolicyWalk } from './policy-source-walk.ts' // server-first 50k walk: backend guards first
 import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
-import { bindsCallerSubject } from './policy-caller-subject.ts' // structural self-service subject (caller identity)
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
 import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape, decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
-import { namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
+import { acceptsTargetInput, namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameBinder, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
@@ -77,7 +76,7 @@ export interface GuardLevelLead {
   readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
   readonly enclosingSymbol: string; readonly operationHint: string; readonly verb: string; readonly guardStrengthTier: GuardStrengthTier
   readonly sensitivity: 'privileged_action' | 'privileged_read' | 'mutation'; readonly routeHint?: string; readonly nextActionId?: string
-  readonly callerSubject?: boolean // body binds a value to the caller's own auth identity (self-service subject)
+  readonly targetInput?: boolean // params / input schema let the client select the target (structural)
 }
 export interface PolicyModel {
   readonly rules: readonly PolicyRule[]; readonly roleHierarchy: readonly string[]; readonly resourcePolicies: readonly ResourcePolicySummary[]
@@ -773,7 +772,7 @@ export function extractPolicyModel(input: {
         resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
         operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
         ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
-        ...(bindsCallerSubject(linesOf(u.file) ?? [], u.start, u.end) ? { callerSubject: true } : {}) })
+        ...(acceptsTargetInput(linesOf(u.file) ?? [], u.start, u.end) ? { targetInput: true } : {}) })
     }
   }
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)

@@ -185,6 +185,8 @@ function attestedSibling(
 }
 
 const GQL_MUTATION_RE = /#gql:mutation:([\w$]+)$/
+/** Route path parameter segment (`/:id`, `/{id}`, `/[id]`). */
+const ROUTE_PARAM_RE = /\/[:{[]/
 /** tRPC procedure mutation key (`POST /api/trpc/<router>.<proc>`): group 1 router path, group 2 procedure. */
 const TRPC_PROC_RE = /^POST \/api\/trpc\/([\w$-]+(?:\.[\w$-]+)*)\.([\w$-]+)$/
 /** Admin-or-higher guarded sibling mutations a multiplexed group needs before it attests the weak target. */
@@ -309,7 +311,8 @@ function singleClassFile(model: PremiseModel, file: string): boolean {
 /**
  * Multiplexed resource-group siblings for the mutation `key` (GraphQL resolver, tRPC router, Server Action module). 0-FP:
  * binds ONLY when (a) >= 2 DISTINCT admin-or-higher guarded sibling mutations sit in the same group; (b) the target does
- * not bind its write to the caller's own auth identity (`callerSubject`, structural); (c) the target has no own verified premise (any role, incl. member) and no role / ownership guard tier (only `none` / `authn_only`); and
+ * selects a client-chosen entity (`targetInput`, or a route path parameter; structural, never names); (c) the target
+ * has no own verified premise (any role, incl. member) and no role / ownership guard tier (only `none` / `authn_only`); and
  * (d) the floor is the LEAST privileged role among the counted siblings. Never on a query / read.
  */
 function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSiblings | undefined {
@@ -333,7 +336,7 @@ function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSibli
   )
     return undefined
   const lead = weakLeadFor(model, key, kind, gql ?? trpc?.[2] ?? action!)
-  if (!lead || lead.callerSubject) return undefined
+  if (!lead || !(lead.targetInput || ROUTE_PARAM_RE.test(lead.routeHint ?? ''))) return undefined
   const opId = gql ?? trpc?.[2] ?? lead.enclosingSymbol
   const g = { kind, lead, opId, ...(trpc ? { router: trpc[1]! } : {}) }
   const byOp = new Map<string, ExtractedRolePremise>()

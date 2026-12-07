@@ -14,7 +14,7 @@
  * {@link MAX_CALLEE_HOPS} call edges from the handler. Only distinctive compound helper names resolve by bare name;
  * ambiguous names (several reachable definition files), unresolvable imports, and conditional calls never resolve
  * (0-FP direction). Language grammar only, no target-app identifiers. Hitting the per-handler ceiling is reported
- * (`capped`), never silent; cross-file / transitive / injected bindings are counted (`transitiveBound`).
+ * (`capped`), never silent.
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
@@ -27,7 +27,7 @@ import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, 
 export const MAX_CALLEE_GUARDS_PER_UNIT = 8
 /** Call edges followed from a handler (handler -> A -> B -> guarded C = 3) and import-closure levels searched per edge. */
 export const MAX_CALLEE_HOPS = 3 // kovo-cap: physical:callee-hop-depth (call edges + import-closure levels per edge)
-/** `tsconfig.json` / `jsconfig.json` bytes read for alias resolution (larger configs are skipped and counted). */
+/** `tsconfig.json` / `jsconfig.json` bytes read for alias resolution (larger configs are skipped: no alias, fail closed). */
 const MAX_ALIAS_CONFIG_BYTES = 1024 * 1024 // kovo-cap: physical:alias-config-read-bytes
 const INDEX_STEMS: ReadonlySet<string> = new Set(['index', '__init__', 'mod', 'main', 'init'])
 /** Distinctive helper names only (`assertAdminPermission`, `require_team_role`): bare verbs (`delete`, `update`) never resolve. */
@@ -60,10 +60,6 @@ export interface CalleeGuardOptions {
 export interface CalleeGuardResult<U> {
   readonly byUnit: Map<U, CalleeGuardHit[]>
   readonly capped: boolean
-  /** `policy.transitive_import_guards_bound`: handler guards bound across files, through helper hops, or via DI. */
-  readonly transitiveBound: number
-  /** Alias configs skipped (oversize / unreadable): structured truncation telemetry. */
-  readonly aliasConfigsSkipped: number
   /** Privileged roles a bare call `ref(..)` from `file` (TS / JS) inherits through the same resolution (`[]` if unbound). */
   readonly rolesOfCall: (file: string, ref: string) => readonly string[]
 }
@@ -100,24 +96,23 @@ const sameModulePath = (mod: string, imp: string): boolean =>
 /** Lazily built TS / JS import graph over the files the callee search touches (+ barrels), with alias configs from disk. */
 function tsImportGraph(
   rels: ReadonlySet<string>, fileText: ReadonlyMap<string, string>, repoRoot: string | undefined,
-): { readonly graph: ImportGraph; readonly skipped: number } {
+): ImportGraph {
   const sources = [...rels].sort().flatMap(rel => {
     const text = fileText.get(rel)
     return text === undefined ? [] : [{ path: rel, sf: ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, false) }]
   })
   const configs: RouteIRSourceFile[] = [], dirs = new Set<string>([''])
-  let skipped = 0
   for (const rel of rels) for (let d = dirOf(rel); d && !dirs.has(d); d = dirOf(d)) dirs.add(d)
   for (const d of repoRoot ? dirs : []) {
     for (const name of ['tsconfig.json', 'jsconfig.json']) {
       const abs = join(repoRoot!, d, name)
       if (!existsSync(abs)) continue
       const st = statSync(abs, { throwIfNoEntry: false })
-      if (!st?.isFile() || st.size > MAX_ALIAS_CONFIG_BYTES) { skipped += 1; continue }
+      if (!st?.isFile() || st.size > MAX_ALIAS_CONFIG_BYTES) continue
       configs.push({ path: d ? `${d}/${name}` : name, content: readFileSync(abs, 'utf8') })
     }
   }
-  return { graph: buildImportGraph(sources, configs), skipped }
+  return buildImportGraph(sources, configs)
 }
 
 /** Last statement-level line index set of `body` (lines at the body's base indentation: never inside a branch / callback). */
@@ -167,7 +162,7 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
   }
   const byUnit = new Map<U, CalleeGuardHit[]>()
   if (byName.size === 0 && byMethod.size === 0)
-    return { byUnit, capped: false, transitiveBound: 0, aliasConfigsSkipped: 0, rolesOfCall: () => [] }
+    return { byUnit, capped: false, rolesOfCall: () => [] }
   const linesCache = new Map<string, readonly string[]>(), importCache = new Map<string, ReadonlySet<string>>()
   const linesOf = (rel: string): readonly string[] => {
     let ls = linesCache.get(rel)
@@ -220,12 +215,12 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
     ;[fb, fm] = [nb, nm]
   }
   const touches = (u: U): boolean => isDef.has(u) || callsInto(u, bare, di)
-  let graphState: ReturnType<typeof tsImportGraph> | undefined
+  let graphState: ImportGraph | undefined
   const graph = (): ImportGraph => {
-    if (graphState) return graphState.graph
+    if (graphState) return graphState
     const tsRels = new Set(units.filter(u => TS_LIKE_RE.test(u.file) && touches(u)).map(u => u.file))
     for (const [rel, text] of fileText) if (TS_LIKE_RE.test(rel) && BARREL_RE.test(text)) tsRels.add(rel)
-    return (graphState = tsImportGraph(tsRels, fileText, opts.repoRoot)).graph
+    return (graphState = tsImportGraph(tsRels, fileText, opts.repoRoot))
   }
   const closures = new Map<string, ReadonlySet<string>>()
   const closureOf = (rel: string): ReadonlySet<string> => {
@@ -294,13 +289,12 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
     }
     if (!derived.length) break
   }
-  let capped = false, transitiveBound = 0
+  let capped = false
   for (const u of units) {
     if (!u.handlerLike) continue
     const hits: CalleeGuardHit[] = []
     for (const { ref, defs } of edgesOf(u, false)) {
       if (hits.length >= MAX_CALLEE_GUARDS_PER_UNIT) { capped = true; break }
-      if (defs[0]!.unit.file !== u.file || defs.some(d => d.hops > 1) || ref.includes('.')) transitiveBound += 1
       const text = `${ref} -> ${defs[0]!.text}`.slice(0, 160)
       hits.push({ ref: ref.split('.').pop()!, roles: rankRoles(defs.flatMap(d => d.roles)), text })
     }
@@ -311,7 +305,7 @@ export function collectCalleeGuards<U extends CalleeUnitLike>(
     const pick = reachByName(caller, ref, byName.get(ref) ?? [])
     return pick.length && new Set(pick.map(d => d.unit.file)).size === 1 ? rankRoles(pick.flatMap(d => d.roles)) : []
   }
-  return { byUnit, capped, transitiveBound, aliasConfigsSkipped: graphState?.skipped ?? 0, rolesOfCall }
+  return { byUnit, capped, rolesOfCall }
 }
 
 /**

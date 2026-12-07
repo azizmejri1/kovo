@@ -233,53 +233,27 @@ interface Candidate {
   readonly tier: number
 }
 
-/** Structured, secret-free truncation telemetry of one policy walk (counts and the ceiling that stopped it; no paths). */
-export interface PolicySourceWalkTruncation {
-  readonly reason:
-    | 'none'
-    | 'max_files'
-    | 'max_total_bytes'
-    | 'enumeration_bytes'
-    | 'unreadable_root'
-  readonly candidates: number
-  readonly maxFiles: number
-  /** Directories / files the walk could not list or read (permission / race): counted, never silently dropped. */
-  readonly unreadable: number
-}
-/** Policy walk index: the shared `RepoSourceIndex` shape plus its truncation telemetry. */
-export interface PolicySourceIndex extends RepoSourceIndex {
-  readonly truncation: PolicySourceWalkTruncation
-}
-
 /** Bounded, symlink-free, secret-free, server-first repo-root source walk for the policy-model extractor. */
 export function buildPolicySourceIndex(
   repoRoot: string,
   budgets: DataAccessObligationScanBudgets,
-): PolicySourceIndex {
-  const stop = (
-    reason: PolicySourceWalkTruncation['reason'],
-    candidates: number,
-    unreadable: number,
-  ) => ({ reason, candidates, maxFiles: budgets.maxFiles, unreadable }) as const
+): RepoSourceIndex {
   let root: string
   try {
     root = realpathSync(repoRoot)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === undefined) throw err
-    return { files: [], truncated: false, bytesRead: 0, truncation: stop('unreadable_root', 0, 1) }
+    return { files: [], truncated: false, bytesRead: 0 }
   }
   const candidates: Candidate[] = []
   let pathBytes = 0,
-    truncated = false,
-    unreadable = 0,
-    reason: PolicySourceWalkTruncation['reason'] = 'none'
+    truncated = false
   const visit = (abs: string, rel: string, depth: number): void => {
     if (truncated) return
     let entries: Dirent[]
     try {
       entries = readdirSync(abs, { withFileTypes: true })
     } catch (err) {
-      unreadable += 1 // counted in `truncation.unreadable`
       if ((err as NodeJS.ErrnoException).code === undefined) throw err
       return
     }
@@ -287,7 +261,6 @@ export function buildPolicySourceIndex(
     for (const name of orderRepoWalkEntries([...byName.keys()])) {
       if (pathBytes >= budgets.maxTotalBytes) {
         truncated = true
-        reason = 'enumeration_bytes'
         return
       }
       const e = byName.get(name)!
@@ -323,7 +296,6 @@ export function buildPolicySourceIndex(
   for (const c of [...candidates].sort((a, b) => a.tier - b.tier || a.order - b.order)) {
     if (picked.length >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) {
       truncated = true
-      reason = picked.length >= budgets.maxFiles ? 'max_files' : 'max_total_bytes'
       break
     }
     const st = lstatSync(c.abs, { throwIfNoEntry: false })
@@ -332,7 +304,6 @@ export function buildPolicySourceIndex(
     try {
       text = readFileSync(c.abs, 'utf8')
     } catch (err) {
-      unreadable += 1 // counted in `truncation.unreadable`
       if ((err as NodeJS.ErrnoException).code === undefined) throw err
       continue
     }
@@ -343,7 +314,7 @@ export function buildPolicySourceIndex(
   const files = picked
     .sort((a, b) => a.order - b.order)
     .map(({ rel, ext, text }) => ({ rel, ext, text }))
-  return { files, truncated, bytesRead, truncation: stop(reason, candidates.length, unreadable) }
+  return { files, truncated, bytesRead }
 }
 
 /** One App Router dynamic dir segment (`[id]`; catch-all `[...x]` never fills one page segment). */

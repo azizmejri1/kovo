@@ -228,9 +228,16 @@ const trpcRouter = (target: string): Files => ({
     `export const userRouter = router({`,
     `  deleteUser: adminProcedure.input(z.string()).mutation(({ ctx, input }) => ctx.db.user.delete({ where: { id: input } })),`,
     `  disableUserAccount: adminProcedure.input(z.string()).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: input }, data: { disabled: true } })),`,
+    // Self-service twins carry no client-selected entity key (input schema / callback params); the caller-bound record is
+    // read through an opaque helper, so only the structural parameter shape (never a caller-identity name) decides.
     target === 'updateOwnProfile'
-      ? `  ${target}: protectedProcedure.input(z.object({ name: z.string() })).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: ctx.user.id }, data: { name: input.name } })),`
-      : `  ${target}: protectedProcedure.input(z.object({ id: z.string(), name: z.string() })).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: input.id }, data: { name: input.name } })),`,
+      ? `  ${target}: protectedProcedure.input(z.object({ name: z.string() }))` +
+          `.mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: currentOf(ctx) }, data: { name: input.name } })),`
+      : target === 'touchOwnSession'
+        ? `  ${target}: protectedProcedure` +
+          `.mutation(({ ctx }) => ctx.db.session.update({ where: { id: currentOf(ctx) }, data: { seen: true } })),`
+        : `  ${target}: protectedProcedure.input(z.object({ id: z.string(), name: z.string() }))` +
+          `.mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: input.id }, data: { name: input.name } })),`,
     `})`,
   ),
 })
@@ -244,10 +251,13 @@ test('tRPC router: a weakly guarded mutation attests its >= 2 admin sibling proc
   if (v.kernelPremise?.kind === 'whitebox_guard') assert.equal(v.kernelPremise.scope, 'target')
 })
 
-test('0 FP: a self-service tRPC mutation beside admin siblings yields no admin premise', () => {
-  const m = modelOf(trpcRouter('updateOwnProfile'))
-  assert.equal(resolveVerifiedRolePremise(m, 'POST /api/trpc/user.updateOwnProfile'), undefined)
-  assert.deepEqual(adminPremises(m, 'POST /api/trpc/user.updateOwnProfile'), [])
+test('0 FP: a tRPC mutation without an entity-key input beside admin siblings yields no admin premise', () => {
+  for (const target of ['updateOwnProfile', 'touchOwnSession']) {
+    const m = modelOf(trpcRouter(target)),
+      key = `POST /api/trpc/user.${target}`
+    assert.equal(resolveVerifiedRolePremise(m, key), undefined, target)
+    assert.deepEqual(adminPremises(m, key), [], target)
+  }
 })
 
 const ACTION_ADMIN = (name: string): string =>
@@ -343,7 +353,7 @@ test('GraphQL resolver group relaxes the file stem only for a single resolver cl
             ? `  async ${op}(@Context() ctx: GqlContext) {`
             : `  async ${op}(@Args('id') id: string) {`,
           op === 'updateProfile'
-            ? `    return this.users.${op}(ctx.req.user.id)`
+            ? `    return this.users.${op}(currentOf(ctx))`
             : `    return this.users.${op}(id)`,
           `  }`,
         ),
@@ -365,7 +375,7 @@ test('GraphQL resolver group relaxes the file stem only for a single resolver cl
   })
   const v = resolveVerifiedRolePremise(m, 'POST /graphql#gql:mutation:renameAccount')
   assert.equal(v?.requiredRole, 'admin', JSON.stringify(m.rolePremises.map(p => p.operationHint)))
-  // A self-service mutation in the same class never inherits the admin floor.
+  // A mutation without an entity-key parameter in the same class never inherits the admin floor.
   const self = modelOf({
     'src/core/core.resolver.ts': resolver('updateProfile'),
     'src/auth/admin.guard.ts': guard,

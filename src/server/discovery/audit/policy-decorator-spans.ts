@@ -6,7 +6,12 @@
  * `@Mutation` / `@Get` route decorator is lost) and its nested properties for handlers. These helpers scan by bracket balance
  * instead (strings and `//` comments stripped), bounded by `MAX_DECORATOR_SPAN_LINES`.
  */
-import { enclosingSymbolAt, type SymbolStyle } from './data-access-obligations.ts'
+import {
+  balancedSlice,
+  enclosingSymbolAt,
+  identifiersIn,
+  type SymbolStyle,
+} from './data-access-obligations.ts'
 import { classRoutePrefix, namesNonVacuousGuard, stripStrings } from './policy-callee-guards.ts'
 import type { GuardVerdictIndex } from './guard-body-liveness.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
@@ -228,4 +233,45 @@ export function ownSchemaPremiseMatcher(
   return u =>
     at.has(`${u.file}:${u.start}`) ||
     (u.routeHint !== undefined && ops.has(canonicalRoleOperationKey(u.routeHint)))
+}
+
+/** Entity-key identifier by naming shape (`id`, `userId`, `team_id`, `orgID`, plurals): a convention, not a vocabulary. */
+function isEntityKey(name: string): boolean {
+  const n = name.endsWith('s') ? name.slice(0, -1) : name
+  return n === 'id' || n.endsWith('_id') || n.endsWith('ID') || (n.length > 2 && n.endsWith('Id'))
+}
+
+// kovo-cap: physical:entity-key-header-scan (a handler's own parameter list / input schema; bounded, fail closed)
+const ENTITY_KEY_SCAN_LINES = 40
+/**
+ * A parameter (optionally decorated WITH arguments, so never an argument-less injected `@X()` value) annotated with a
+ * declared PascalCase type: an opaque client input object whose fields (possibly an entity key) are not visible here.
+ */
+const OPAQUE_INPUT_PARAM_RE = /(?:^|,)\s*(?:@[\w$]+\(\s*[^)\s][^)]*\)\s*)?[\w$]+\??\s*:\s*[A-Z]/
+
+/**
+ * Can the 1-based `[start, end]` handler's client select WHICH record it writes? Structural: the first parenthesised
+ * group that is not a decorator argument list (its parameter list, or a tRPC `.input(..)` schema; an inline callback
+ * group descends to the callback's own parameters) names an entity-key identifier or takes an opaque typed input object.
+ * A handler whose visible input proves no entity key writes an implicit record (caller-bound or global) and is never the
+ * over-permissive target of a privileged sibling group (fail closed).
+ */
+export function acceptsTargetInput(lines: readonly string[], start: number, end: number): boolean {
+  const from = Math.max(0, start - 1)
+  const text = lines
+    .slice(from, Math.min(lines.length, end, from + ENTITY_KEY_SCAN_LINES))
+    .join('\n')
+  for (let i = text.indexOf('('); i >= 0; i = text.indexOf('(', i + 1)) {
+    let j = i
+    while (j > 0 && /[\w$]/.test(text[j - 1]!)) j -= 1
+    if (text[j - 1] === '@') {
+      i += balancedSlice(text, i).length + 1 // skip the whole decorator argument list
+      continue
+    }
+    const group = balancedSlice(text, i),
+      inner = group.trimStart().replace(/^async\s*/, '')
+    const params = inner.startsWith('(') ? balancedSlice(inner, 0) : group
+    return identifiersIn(params).some(isEntityKey) || OPAQUE_INPUT_PARAM_RE.test(params)
+  }
+  return false
 }
