@@ -11,6 +11,7 @@
  *     privileged canonical read under that id carries the minted canary. When the cited write yields no id at all, the
  *     run `RunEntityFactory` pre-seeds a fresh benign entity as the privileged persona and the claim binds to it.
  */
+import { randomBytes } from 'node:crypto'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
@@ -423,10 +424,29 @@ async function verifyStepUpClaim(
   const cited = decodedStateValue(rbFact, segs)
   if (typeof cited === 'boolean' && cited !== true)
     return reject('step_up_factor_inactive', 'Cited readback shows the factor flag is not active.')
-  const v = shapeStepUpProbeVariants(probeFact, factorField, mutateJsonPath)
-  if (!v) return reject('step_up_factor_unshapeable', 'Could not shape factor variants.')
+  const v0 = shapeStepUpProbeVariants(probeFact, factorField, mutateJsonPath)
+  if (!v0) return reject('step_up_factor_unshapeable', 'Could not shape factor variants.')
   const mintPlan = resolveStepUpMintPlan(deps, facts, probeFact, rbFact, actor, factorField)
   const log = createHostFactLog()
+  // identity_rebind: when the probe's JSON body carries the CURRENT state string (pre-read), every arm gets a fresh
+  // host canary there instead (keeps any `@` suffix) so the kernel sees a value the before readback never held.
+  const pre = typeof cited === 'boolean' ? null : await sendArm(log, deps, rbFact, actor)
+  const cur = pre ? decodedStateValue(pre, segs) : null
+  const q = typeof cur === 'string' && cur.trim() ? JSON.stringify(cur) : null
+  const at = typeof cur === 'string' ? cur.indexOf('@') : -1
+  const suffix = at >= 0 ? (cur as string).slice(at) : ''
+  const rebound =
+    q && probeFact.rawRequestBody?.includes(q)
+      ? `kovo${randomBytes(6).toString('hex')}${suffix}`
+      : null
+  const swap = (b?: string) =>
+    b !== undefined && rebound ? b.split(q!).join(JSON.stringify(rebound)) : b
+  const v = {
+    ...v0,
+    wrongBody: swap(v0.wrongBody),
+    factorlessBody: swap(v0.factorlessBody),
+    unauthBody: swap(v0.unauthBody),
+  }
   const wBase: ArmOverrides = {
     headers: v.wrongHeaders,
     ...(v.wrongBody !== undefined ? { body: v.wrongBody } : {}),
@@ -472,7 +492,19 @@ async function verifyStepUpClaim(
   if (typeof bVal === 'boolean' && bVal !== true)
     return reject('step_up_factor_inactive', 'Before readback shows the factor flag is not active.')
   const gone = after.status === 404 || after.status === 410 || after.status === 401 || aVal === null
-  const effect = bVal === true && (aVal === false || !gone) ? 'factor_removal' : 'resource_deletion'
+  const valueFx =
+    typeof bVal !== 'boolean' &&
+    !gone &&
+    (typeof aVal === 'string' || typeof aVal === 'number') &&
+    aVal !== bVal
+  const effect =
+    bVal === true && (aVal === false || !gone)
+      ? 'factor_removal'
+      : !valueFx
+        ? 'resource_deletion'
+        : rebound && aVal === rebound
+          ? 'identity_rebind'
+          : 'secret_rotation'
   const request = stepUpBypassCustodyRequest({
     effect,
     statePath: segs,
