@@ -1,14 +1,17 @@
 /**
  * Gate B of blueprint admission: a stateless, 1-turn fresh Flash skeptic (~$0.002 per candidate).
  *
- * The skeptic sees ONLY jailed source slices (`readJailedSourceWindow`, total `<= sliceBudgetBytes`, 4-8 KB) around
- * the auditor's cited `traceChain` and `guardChain` locations, and is asked to FALSIFY the claim by citing one
+ * The skeptic sees ONLY jailed source slices (`readJailedSourceWindow`, total `<= sliceBudgetBytes`, registered in
+ * `CODE_AUDITOR_SKEPTIC_BOUNDS`) around the auditor's cited `traceChain` and `guardChain` locations (locations the budget
+ * could not show are counted as `omittedLocations`, never silently dropped), and is asked to FALSIFY the claim by citing one
  * all-path dominating guard, predicate, or sanitizer line. A refutation counts only when its `counterLine` is a line
  * it was actually shown (anti-hallucination: an uncited or out-of-slice refutation admits). Any LLM timeout, error,
  * or unparseable answer fails safe to `admit` (`failSafe: true`): the live kernel still decides every finding, so the
  * skeptic can only shed noise, never suppress a lead on its own failure.
  */
+import { CODE_AUDITOR_SKEPTIC_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { readJailedSourceWindow } from './source-tools.ts'
+import { swarmErrorText } from './swarm-blackboard.ts'
 
 export interface SkepticLocation {
   readonly file: string
@@ -43,15 +46,9 @@ export interface SkepticDecision {
   readonly failSafe?: true
   readonly costUsd: number
   readonly sliceBytes: number
+  /** Cited locations the slice budget could not show (budget exhausted or the window overran what was left). */
+  readonly omittedLocations: number
 }
-
-export const CODE_AUDITOR_SKEPTIC_BOUNDS = Object.freeze({
-  sliceBudgetBytes: 8 * 1024,
-  sliceRadiusLines: 12, // kovo-cap: physical:SKEPTIC_SLICE_WINDOW
-  timeoutMs: 20_000,
-  maxOutputTokens: 300, // kovo-cap: physical:SKEPTIC_ONE_TURN_OUTPUT
-  reasonChars: 240, // kovo-cap: render:skeptic-reason
-})
 
 export const CODE_AUDITOR_SKEPTIC_SYSTEM: string =
   'You are a skeptical reviewer in an authorized defensive code audit. You get one claim that a code path is ' +
@@ -68,8 +65,8 @@ interface Slice {
   readonly content: string
 }
 
-/** Jailed slices around every cited location (deduped, budgeted; unreadable locations are skipped). */
-export function collectSkepticSlices(repoDir: string, claim: SkepticClaim): Slice[] {
+/** Jailed slices around every cited location (deduped, budgeted; unreadable locations are skipped, cut ones counted). */
+function collectSkepticSlices(repoDir: string, claim: SkepticClaim) {
   const b = CODE_AUDITOR_SKEPTIC_BOUNDS
   const locs: SkepticLocation[] = [
     ...(claim.guardChain ?? []),
@@ -77,13 +74,17 @@ export function collectSkepticSlices(repoDir: string, claim: SkepticClaim): Slic
     ...(claim.sinkLine ? [{ file: claim.sinkFile, line: claim.sinkLine }] : []),
   ]
   const slices: Slice[] = []
-  let used = 0
+  let used = 0,
+    omitted = 0
   const covered = (l: SkepticLocation) =>
     slices.some(s => s.file === l.file && l.line >= s.startLine && l.line <= s.endLine)
   for (const loc of locs) {
     if (!loc.file || !Number.isInteger(loc.line) || loc.line < 1 || covered(loc)) continue
     const remaining = b.sliceBudgetBytes - used
-    if (remaining <= 0) break
+    if (remaining <= 0) {
+      omitted += 1
+      continue
+    }
     const read = readJailedSourceWindow(repoDir, loc.file, {
       startLine: Math.max(1, loc.line - b.sliceRadiusLines),
       endLine: loc.line + b.sliceRadiusLines,
@@ -91,7 +92,10 @@ export function collectSkepticSlices(repoDir: string, claim: SkepticClaim): Slic
     })
     if (!read.ok) continue
     const bytes = Buffer.byteLength(read.content, 'utf8')
-    if (bytes > remaining) continue
+    if (bytes > remaining) {
+      omitted += 1
+      continue
+    }
     used += bytes
     slices.push({
       file: read.relPath,
@@ -100,7 +104,7 @@ export function collectSkepticSlices(repoDir: string, claim: SkepticClaim): Slic
       content: read.content,
     })
   }
-  return slices
+  return { slices, omitted }
 }
 
 function renderSkepticUser(claim: SkepticClaim, slices: readonly Slice[]): string {
@@ -135,12 +139,13 @@ function parseAnswer(text: string): Record<string, unknown> | undefined {
   }
 }
 
-const admitFailSafe = (reason: string, costUsd: number, sliceBytes: number): SkepticDecision => ({
+type SliceStats = Pick<SkepticDecision, 'sliceBytes' | 'omittedLocations'>
+const admitFailSafe = (reason: string, costUsd: number, stats: SliceStats): SkepticDecision => ({
   decision: 'admit',
   reason,
   failSafe: true,
   costUsd,
-  sliceBytes,
+  ...stats,
 })
 
 /** Run Gate B on one candidate. Never throws. */
@@ -149,10 +154,11 @@ export async function runFlashSkeptic(
   deps: { readonly repoDir: string; readonly llm: SkepticLlmPort; readonly timeoutMs?: number },
 ): Promise<SkepticDecision> {
   const b = CODE_AUDITOR_SKEPTIC_BOUNDS
-  const slices = collectSkepticSlices(deps.repoDir, claim)
+  const { slices, omitted } = collectSkepticSlices(deps.repoDir, claim)
   const sliceBytes = slices.reduce((n, s) => n + Buffer.byteLength(s.content, 'utf8'), 0)
+  const stats: SliceStats = { sliceBytes, omittedLocations: omitted }
   if (slices.length === 0)
-    return admitFailSafe('no readable source slice for the cited chain', 0, 0)
+    return admitFailSafe('no readable source slice for the cited chain', 0, stats)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? b.timeoutMs)
   timer.unref?.()
@@ -177,19 +183,15 @@ export async function runFlashSkeptic(
     costUsd = Math.max(0, answer.costUsd ?? 0)
   } catch (err) {
     const why = controller.signal.aborted ? 'timeout' : 'error'
-    return admitFailSafe(
-      `skeptic ${why}: ${String((err as Error)?.message ?? err).slice(0, 80)}`,
-      0,
-      sliceBytes,
-    )
+    return admitFailSafe(`skeptic ${why}: ${swarmErrorText(err, b.errorChars)}`, 0, stats)
   } finally {
     clearTimeout(timer)
   }
   const parsed = parseAnswer(text)
-  if (!parsed) return admitFailSafe('unparseable skeptic answer', costUsd, sliceBytes)
+  if (!parsed) return admitFailSafe('unparseable skeptic answer', costUsd, stats)
   const reason =
     typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, b.reasonChars) : ''
-  if (parsed.decision !== 'refute') return { decision: 'admit', reason, costUsd, sliceBytes }
+  if (parsed.decision !== 'refute') return { decision: 'admit', reason, costUsd, ...stats }
   const counter = parseLocation(parsed.counterLine)
   const shown =
     counter &&
@@ -197,7 +199,7 @@ export async function runFlashSkeptic(
       s => s.file === counter.file && counter.line >= s.startLine && counter.line <= s.endLine,
     )
   if (!counter || !shown) {
-    return admitFailSafe('refutation cited no line from the provided slices', costUsd, sliceBytes)
+    return admitFailSafe('refutation cited no line from the provided slices', costUsd, stats)
   }
-  return { decision: 'refute', reason, counterLine: counter, costUsd, sliceBytes }
+  return { decision: 'refute', reason, counterLine: counter, costUsd, ...stats }
 }

@@ -92,7 +92,7 @@ export function jsClose(text: string, open: number): number {
   return -1
 }
 /** Leading / trailing line and block comments (and whitespace) stripped from one item. */
-export const stripItemComments = (item: string): string =>
+const stripItemComments = (item: string): string =>
   item
     .replace(/^(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, '')
     .replace(/(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+$/, '')

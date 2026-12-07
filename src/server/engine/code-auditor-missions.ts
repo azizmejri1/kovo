@@ -17,6 +17,7 @@ import {
   type RelationLensId,
 } from './code-auditor-lenses.ts'
 import type { GuardContract, RefutedBlueprintPattern } from './swarm-blueprint-gate.ts'
+import { isMutatingMethod } from './swarm-route-shape.ts'
 
 export type CodeAuditorMissionTier = 'A' | 'B' | 'C' | 'D'
 export type CamTransport = 'rest' | 'next-action' | 'trpc' | 'graphql'
@@ -98,7 +99,6 @@ const LENSES_AUTHZ = lensIdsOf('sibling_guard_diff privilege_ceiling global_iden
 const LENSES_C = lensIdsOf(
   'sibling_guard_diff global_identifier_write derived_read_scope step_up_absent',
 )
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'QUERY', 'SUBSCRIPTION'])
 const MONOREPO_ROOTS = new Set(['apps', 'packages', 'services', 'libs', 'modules'])
 const transportOf = (p: CamRouteRecord['protocol']): CamTransport =>
   p === 'http' ? 'rest' : p === 'server_action' ? 'next-action' : p
@@ -110,7 +110,6 @@ export const codeAuditorMissionPriority = (tier: CodeAuditorMissionTier, weight:
 /** Repo-relative POSIX path (no leading `./`). */
 const trimDotSlash = (p: string): string => p.replace(/^\.?\/+/, '')
 export const posixRepoPath = (p: string): string => trimDotSlash(p.trim().replaceAll('\\', '/'))
-export const isMutatingMethod = (method: string): boolean => !READ_METHODS.has(method.toUpperCase())
 
 /** `[packageLabel, segments within the package]`: strips a monorepo `apps|packages/<pkg>` prefix. */
 function splitPackage(file: string): [string, string[]] {

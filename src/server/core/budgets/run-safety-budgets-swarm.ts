@@ -229,7 +229,7 @@ export const SWARM_LANE_SHARES = Object.freeze({
  * open-ended hunter lease). Every unit gets its work class's base lease plus at most ONE `progressRenewalTurns` renewal
  * (on the first kernel confirmation); `maxConsecutiveNonConfirmingVerify` non-confirming
  * `verify_finding` verdicts in a row trip the unit-wide circuit breaker. Never silent: every yield is counted on
- * `swarm.scheduler.lease_yielded`.
+ * `swarm.worker.lease_yielded`.
  */
 export const SWARM_WORK_CLASS_LEASES = Object.freeze({
   hypHighSpt: 30,
@@ -265,7 +265,9 @@ export const SWARM_BURN_RATE_PACER = Object.freeze({
  * governor is wired). Each mission runs at most `missionMaxTurns` turns and passes the Coverage Gate once it checked
  * `missionMinReadFraction` of its targets; one root cause holds at most `maxBlueprintsPerRootCause` unconfirmed
  * blueprints. A Tier-D variant seed packs its call sites into at most `maxVariantMissionsPerSeed` missions (sites past
- * that ceiling are reported as `overflowCallSites` on `swarm.code_auditor.variant_truncated`).
+ * that ceiling are reported as `overflowCallSites` on `swarm.code_auditor.variant_truncated`). Mission leasing pauses
+ * once the hunter blueprint queue reaches `max(blueprintQueueHighFloor, blueprintQueueHighPerSlot * poolCap)` and
+ * resumes at `max(blueprintQueueLowFloor, poolCap)` (hysteresis; each flip emits `mission_paused` / `mission_resumed`).
  */
 export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   minSlots: 2,
@@ -275,6 +277,24 @@ export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   missionMinReadFraction: 0.75,
   maxBlueprintsPerRootCause: 3,
   maxVariantMissionsPerSeed: 8,
+  blueprintQueueHighFloor: 16,
+  blueprintQueueHighPerSlot: 2,
+  blueprintQueueLowFloor: 8,
+} as const)
+
+/**
+ * C30 Gate-B Flash skeptic (`engine/code-auditor-skeptic.ts`): at most `sliceBudgetBytes` of jailed source around the
+ * cited chain (`sliceRadiusLines` either side of each location; cited locations the budget could not show are counted on
+ * the decision as `omittedLocations` and on `swarm.code_auditor.blueprint_skeptic`), one `maxOutputTokens` turn within
+ * `timeoutMs`, a `reasonChars` reason and an `errorChars` failure note.
+ */
+export const CODE_AUDITOR_SKEPTIC_BOUNDS = Object.freeze({
+  sliceBudgetBytes: 8 * 1024,
+  sliceRadiusLines: 12,
+  timeoutMs: 20_000,
+  maxOutputTokens: 300,
+  reasonChars: 240,
+  errorChars: 200,
 } as const)
 
 /**

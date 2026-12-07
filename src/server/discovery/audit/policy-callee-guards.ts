@@ -388,7 +388,7 @@ function rolesArgCtx(before: string): boolean {
   return !!m && !NON_GUARD_CALLEE_RE.test(m[1]!) && !/\b(?:data|values|create|update|set)\s*:/.test(m[0])
 }
 /** Restriction context of a role-set key: plural `roles` also as a guard-call argument, any other key only in a query filter. */
-export const roleKeyContext = (key: string, before: string): boolean => (key === 'roles' ? rolesArgCtx(before) : inWhereCtx(before))
+const roleKeyContext = (key: string, before: string): boolean => (key === 'roles' ? rolesArgCtx(before) : inWhereCtx(before))
 /**
  * Interpret one `role(s):` key match (groups: 1 key, 2 `{ in: [..] }`, 3 `[..]`, 4 value, 5 map key). Singular `role:` counts
  * only inside a query filter; plural `roles:` also as a guard-call argument. A constant-map lookup (`SOME_MAP['MANAGE_X']`) is

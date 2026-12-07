@@ -18,7 +18,6 @@ import {
   SWARM_WORK_CLASS_LEASES,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { resolveCodeAuditorUsdCeiling } from '../src/server/core/budgets/run-safety-budgets-llm.ts'
-import { createSeamTrace } from '../src/server/core/ports/run-graph.ts'
 import {
   CODE_AUDITOR_SCHEDULER_BOUNDS,
   missionUsdCap,
@@ -62,7 +61,6 @@ const unit = (module: string, spt?: number): LaneQueueUnit => ({
 
 describe('4-lane fair-share scheduler', () => {
   it('admits all 20 hyp units across every SPT tier (SPT desc) during a heavy bp burst', () => {
-    const trace = createSeamTrace()
     const deficits = createLaneDeficits()
     const spts = Array.from({ length: 20 }, (_, i) => (i * 7) % 18)
     const queue: LaneQueueUnit[] = spts.map((spt, i) => unit(`hyp/family-${i}/cluster`, spt))
@@ -70,7 +68,7 @@ describe('4-lane fair-share scheduler', () => {
     const admitted: LaneQueueUnit[] = []
     for (let pick = 0; pick < 40; pick++) {
       for (let k = 0; k < 3; k++) queue.push(unit(`bp/blueprint-${bpSeq++}`))
-      const sel = selectNextLaneUnit(queue, deficits, trace)
+      const sel = selectNextLaneUnit(queue, deficits)
       assert.ok(sel)
       queue.splice(sel.index, 1)
       admitted.push(sel.unit)
@@ -87,7 +85,6 @@ describe('4-lane fair-share scheduler', () => {
       [...order].sort((a, b) => b - a),
       'hyp lane drains SPT desc',
     )
-    assert.equal(trace.get('swarm.scheduler.lane_admitted'), 40)
   })
 
   it('converges to the lane shares when every lane has work, and steals empty-lane share', () => {
@@ -139,7 +136,6 @@ describe('finite work-class turn leases', () => {
   })
 
   it('exhausts at the base lease; grants exactly one progress renewal', () => {
-    const trace = createSeamTrace()
     const run = (s: TurnLeaseState, turns: number): TurnLeaseState => {
       for (let i = 0; i < turns; i++) s = advanceTurnLease(s, { kind: 'turn' })
       return s
@@ -148,7 +144,7 @@ describe('finite work-class turn leases', () => {
       createTurnLeaseState({ module: 'autorize/rest/op' }),
       SWARM_WORK_CLASS_LEASES.autorize,
     )
-    assert.deepEqual(evaluateTurnLease(s, {}, trace), {
+    assert.deepEqual(evaluateTurnLease(s, {}), {
       action: 'yield',
       reason: 'lease_exhausted',
       turnsRemaining: 0,
@@ -163,13 +159,12 @@ describe('finite work-class turn leases', () => {
     s = run(s, turnLeaseLimit(s) - 6)
     assert.equal(evaluateTurnLease(s).action, 'continue')
     s = run(s, 1)
-    assert.equal(evaluateTurnLease(s, {}, trace).reason, 'lease_exhausted')
+    assert.equal(evaluateTurnLease(s, {}).reason, 'lease_exhausted')
     const stale = advanceTurnLease(createTurnLeaseState({ module: 'bp/b2' }), {
       kind: 'verify',
       confirmed: false,
     })
     assert.equal(stale.renewed, false, 'a non-confirming verdict is not progress')
-    assert.equal(trace.get('swarm.scheduler.lease_yielded'), 2)
   })
 
   it('trips the non-confirming verify breaker; a confirmation resets it; wind-down preempts at 80%', () => {

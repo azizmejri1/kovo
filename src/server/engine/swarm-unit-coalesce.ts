@@ -11,11 +11,10 @@
 import { SWARM_AUTORIZE_COALESCE } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { SwarmObservation, SwarmPlanRoute, SwarmWorkUnit } from './swarm-blackboard.ts'
 import { swarmModuleIsDead, type SwarmUnitTrack } from './swarm-unit-planning.ts'
-import { routeShapeOf } from './swarm-route-shape.ts'
+import { isMutatingMethod, routeShapeOf } from './swarm-route-shape.ts'
 
 const COALESCIBLE_TRACKS: ReadonlySet<SwarmUnitTrack> = new Set<SwarmUnitTrack>(['rest', 'proto'])
 /** HTTP safe methods (RFC 9110): every other method (or an `isMutation` route) is a mutating endpoint. */
-const SAFE_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 interface MicroEndpoint {
   readonly endpoint: string
@@ -31,7 +30,7 @@ function singleEndpointModules(
     const key = `${r.origin} ${routeShapeOf(r.pathTemplate).module}`
     const method = (r.method ?? 'GET').toUpperCase()
     const endpoint = `${method} ${r.pathTemplate}`
-    const mutating = r.isMutation === true || !SAFE_HTTP_METHODS.has(method)
+    const mutating = r.isMutation === true || isMutatingMethod(method)
     out.set(
       key,
       out.has(key) && out.get(key)?.endpoint !== endpoint ? null : { endpoint, mutating },

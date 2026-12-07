@@ -11,13 +11,13 @@ import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import {
   CODE_AUDITOR_MISSION_BOUNDS,
   codeAuditorMissionPriority,
-  isMutatingMethod,
   posixRepoPath,
   type CamStaticSurface,
   type CodeAuditorMission,
   type CodeAuditorMissionTarget,
 } from './code-auditor-missions.ts'
 import type { GuardContract } from './swarm-blueprint-gate.ts'
+import { isMutatingMethod } from './swarm-route-shape.ts'
 
 /** A confirmed finding's vulnerable helper (the symbol the sink sits in or the trace passed through). */
 export interface VariantSeedFinding {

@@ -21,6 +21,17 @@ const GQL_OP_FAMILY: Readonly<Record<string, string>> = {
   subscription: 'subscriptions',
 }
 export const TRPC_SEGMENT = 'trpc'
+/** Read-only operation verbs across transports: the HTTP safe methods plus GraphQL `QUERY` / `SUBSCRIPTION` op kinds. */
+const READ_OPERATION_METHODS: ReadonlySet<string> = new Set([
+  'GET',
+  'HEAD',
+  'OPTIONS',
+  'QUERY',
+  'SUBSCRIPTION',
+])
+/** The one mutating-vs-read verb split for swarm units and Code Auditor missions (every other verb mutates). */
+export const isMutatingMethod = (method: string): boolean =>
+  !READ_OPERATION_METHODS.has(method.toUpperCase())
 
 export interface SwarmRouteShape {
   readonly module: string

@@ -39,7 +39,10 @@ import {
 import { runFlashSkeptic, type SkepticLlmPort } from '../src/server/engine/code-auditor-skeptic.ts'
 import { pairNextActionOnDemand } from '../src/server/engine/next-action-on-demand.ts'
 import { mintVariantSweepMission } from '../src/server/engine/code-auditor-variant-mission.ts'
-import { CODE_AUDITOR_POOL_BOUNDS } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import {
+  CODE_AUDITOR_POOL_BOUNDS,
+  CODE_AUDITOR_SKEPTIC_BOUNDS,
+} from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeCallSite } from '../src/server/discovery/graph/code-graph-port.ts'
 
 const route = (
@@ -324,6 +327,29 @@ describe('elastic mission scheduler', () => {
   })
 })
 
+describe('mission worker failures are never silent', () => {
+  it('a failing mission carries its error on requeued / incomplete and on the leftover', async () => {
+    const plan = planCodeAuditorMissions({ entries: [] }, monorepoSurface())
+    const events: Array<Record<string, unknown>> = []
+    const scheduler = new ElasticMissionScheduler({
+      missions: plan.missions.slice(0, 1),
+      runBudgetUsd: 100,
+      poolCap: 2,
+      blueprintQueueDepth: () => 0,
+      onEvent: e => void events.push({ ...e }),
+      runMission: async () => {
+        throw new Error('worker transport reset')
+      },
+    })
+    const result = await scheduler.run()
+    const requeued = events.find(e => e.kind === 'requeued')
+    const incomplete = events.find(e => e.kind === 'incomplete')
+    assert.equal(requeued?.error, 'worker transport reset')
+    assert.deepEqual([incomplete?.reason, incomplete?.error], ['error', 'worker transport reset'])
+    assert.equal(result.incomplete[0]?.error, 'worker transport reset')
+  })
+})
+
 describe('two-gate blueprint admission', () => {
   const repoDir = mkdtempSync(join(tmpdir(), 'kovo-cam-gate-'))
   after(() => rmSync(repoDir, { recursive: true, force: true }))
@@ -444,6 +470,21 @@ describe('two-gate blueprint admission', () => {
     })
     assert.equal(refute.decision, 'refute')
     assert.deepEqual(refute.counterLine, { file: 'src/mw/check.ts', line: 2 })
+  })
+
+  it('Gate B counts cited locations the slice budget could not show (omittedLocations)', async () => {
+    const wide = Array.from({ length: 90 }, (_, i) => `const v${i} = '${'x'.repeat(300)}'`).join(
+      '\n',
+    )
+    write('src/wide/a.ts', wide)
+    const chain = [13, 40, 67].map(line => ({ file: 'src/wide/a.ts', line }))
+    const out = await runFlashSkeptic(
+      { vulnClass: 'idor', sinkFile: 'src/wide/a.ts', traceChain: chain },
+      { repoDir, llm: llm('{"decision":"admit","reason":"r"}') },
+    )
+    assert.ok(out.sliceBytes <= CODE_AUDITOR_SKEPTIC_BOUNDS.sliceBudgetBytes)
+    assert.ok(out.omittedLocations >= 1, JSON.stringify(out))
+    assert.equal((await runFlashSkeptic(claim, { repoDir, llm: llm('{}') })).omittedLocations, 0)
   })
 
   it('Gate B fails safe to admit on errors, timeouts, and uncited refutations', async () => {

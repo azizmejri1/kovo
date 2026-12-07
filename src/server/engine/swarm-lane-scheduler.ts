@@ -8,13 +8,13 @@
  *   - `resolveBurnRatePoolWidth`: widens the active hunter pool toward `SWARM_BURN_RATE_PACER.maxWidth` while spend lags
  *     the paced target burn and the provider 429 rate is zero, never past the `LlmConcurrencyGovernor` limit.
  *
- * Never silent: every admission is counted on `swarm.scheduler.lane_admitted` when a seam trace is supplied.
+ * Never silent: swarm admission (`swarm-unit-admission.ts`) emits every pick as `swarm.scheduler.lane_admitted` (a
+ * registered seam counter).
  */
 import {
   SWARM_BURN_RATE_PACER,
   SWARM_LANE_SHARES,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
-import type { SeamTrace } from '../core/ports/run-graph.ts'
 import { SWARM_BLUEPRINT_UNIT_PREFIX, SWARM_HYPOTHESIS_UNIT_PREFIX } from './swarm-blackboard.ts'
 
 export type SwarmLane = keyof typeof SWARM_LANE_SHARES
@@ -81,7 +81,6 @@ function laneHead(
 export function selectNextLaneUnit<U extends LaneQueueUnit>(
   queue: readonly U[],
   deficits: LaneDeficits,
-  trace?: Pick<SeamTrace, 'count'>,
 ): LaneSelection<U> | null {
   const byLane = new Map<SwarmLane, number[]>()
   queue.forEach((u, i) => {
@@ -101,7 +100,6 @@ export function selectNextLaneUnit<U extends LaneQueueUnit>(
   }
   deficits[winner] -= total
   const index = laneHead(queue, byLane.get(winner)!, winner)
-  trace?.count('swarm.scheduler.lane_admitted')
   return {
     unit: queue[index]!,
     index,

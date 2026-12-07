@@ -28,9 +28,10 @@
  * Language grammar only, zero target-app identifiers; every scan is bounded by the enclosing statement / file.
  */
 import { maskDeadCode } from './guard-body-liveness.ts'
-import { deniesOnMatch, roleKeyContext } from './policy-callee-guards.ts'
+import { deniesOnMatch } from './policy-callee-guards.ts'
 import { buildConstRoleMapIndex, type ConstRoleMapIndex } from './policy-const-role-maps.ts'
-import { allowSetRoles, roleKeyPre } from './policy-role-sets.ts' // every token privileged, else no role
+import { allowSetRoles } from './policy-role-sets.ts' // every token privileged, else no role
+import { NON_CALLER_PARAMS } from './privilege-tier-lattice.ts'
 
 /** Role / deny vocabulary of the extractor (injected so this module carries no word list of its own). */
 export interface CallArgRoleTools {
@@ -519,12 +520,27 @@ function inWhereFilter(mk: string, enclosing: Int32Array, at: number): boolean {
 }
 
 /**
- * Fail-closed constant role-set guards (`policy-const-role-maps.ts`): a filter key whose value is a constant-map lookup or a
+ * Object-literal argument of a discarded guard call (`await checkAccess({ .., roles: MAP['K'] })`): the call's result is
+ * dropped, so it can only act by throwing — an assertion over the argument. A call on a framework context / response
+ * parameter (`res.json({ .. })`) is never one. Purely structural: the key and callee NAMES never decide.
+ */
+function discardedGuardArg(mk: string, at: number): boolean {
+  const call = enclosingCall(mk, at)
+  if (!call || call.path.length !== 1 || mk[call.path[0]!] !== '{') return false
+  const head = chainStart(mk, call.calleeStart)
+  const root =
+    /^[A-Za-z_$][\w$]*/.exec(mk.slice(head, call.calleeStart + call.callee.length))?.[0] ?? ''
+  return (
+    !NON_CALLER_PARAMS.has(root) && DISCARDED_LEAD_RE.test(mk.slice(statementStart(mk, head), head))
+  )
+}
+
+/**
+ * Fail-closed constant role-set guards (`policy-const-role-maps.ts`): any key whose value is a constant-map lookup or a
  * constant array that resolves to an all-privileged role set (single repo-wide definition; any member-tier entry, spread or
- * ambiguous definition resolves to nothing). A plain `role(s): MAP[K]` keeps the line-local rule's context
- * (`roleKeyContext`); every other form must sit inside a `where:` filter object (`inWhereFilter`). Also a negated
- * `if (!MAP['K'].includes(x))` / `if (!SET.has(x))` with an authorization-deny consequent. Identifier names never decide.
- * Forms the line-local rule already reads (`role(s): IDENT`) are skipped here.
+ * ambiguous definition resolves to nothing), sitting inside a `where:` filter object (`inWhereFilter`) or in the object
+ * argument of a discarded guard call (`discardedGuardArg`). Also a negated `if (!MAP['K'].includes(x))` /
+ * `if (!SET.has(x))` with an authorization-deny consequent. Key, callee and tested-expression names never decide.
  */
 function constRoleSetGuards<U extends CallArgUnitLike>(
   files: readonly CallArgSourceFile[],
@@ -555,20 +571,13 @@ function constRoleSetGuards<U extends CallArgUnitLike>(
     }
     for (const m of src.matchAll(CONST_KEY_RE)) {
       const key = m[1]!,
-        basic = key === 'role' || key === 'roles',
         lookup = m[5] ?? m[6]
       if (mk[m.index] !== src[m.index]) continue
-      if (basic && lookup === undefined && !m[2]) continue // the line-local rule reads it
       const roles = maps.lookup(m[3]!, lookup)?.roles ?? []
       if (roles.length === 0) continue
-      const line = src.slice(0, m.index).split('\n').length - 1,
-        col = m.index - src.lastIndexOf('\n', m.index - 1) - 1
-      const before = `${roleKeyPre(lines, line)}${(lines[line] ?? '').slice(0, col)}`
-      // A plain `role(s): MAP[K]` keeps the line-local rule's context; every other form must sit inside a `where:` filter.
       const ctx =
-        basic && lookup !== undefined && !m[2]
-          ? roleKeyContext(key, before)
-          : inWhereFilter(mk, (enclosing ??= bracketParents(mk)), m.index)
+        inWhereFilter(mk, (enclosing ??= bracketParents(mk)), m.index) ||
+        discardedGuardArg(mk, m.index)
       if (!ctx) continue
       push(m.index, roles, `${key}: ${m[3]}${lookup ? `[${lookup}]` : ''}`)
     }

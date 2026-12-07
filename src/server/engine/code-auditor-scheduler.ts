@@ -6,11 +6,12 @@
  *     `minWorkers..maxWorkers` (2..8) — the remaining >= 70% of permits stay reserved for live hunters;
  *   - spend: mission spend (plus the running per-mission average for in-flight missions) `<= missionUsdShare` (40%)
  *     of the run USD budget (`$3.20` of `$8.00`);
- *   - backpressure: leasing pauses once the hunter blueprint queue reaches `HIGH = max(16, 2 * poolCap)` and resumes
- *     only after it drains to `LOW = max(8, poolCap)` (hysteresis);
+ *   - backpressure: leasing pauses once the hunter blueprint queue reaches the registered high watermark
+ *     (`CODE_AUDITOR_POOL_BOUNDS`, `blueprintWatermarks`) and resumes only after it drains to the low one (hysteresis);
  *   - wall clock: no lease after `deadlineAt`.
  * A mission passes the Coverage Gate when `checkedTargets / assignedTargets >= 0.75` or it spent `missionMaxTurns`
- * turns; otherwise it is re-queued once. `stop()` is a clean wind-down: no new leases, active missions finish their
+ * turns; otherwise (or when its worker failed: the error text rides on the `requeued` / `incomplete` event and the
+ * leftover) it is re-queued once. `stop()` is a clean wind-down: no new leases, active missions finish their
  * trace. `holdOpen` keeps an idle (empty queue, nothing active) scheduler from resolving while late Tier-D
  * enqueues can still arrive; it re-checks on every `poke()` and each `pollMs`. Missions left unaudited by a USD /
  * wall-clock cutoff are reported for the `auditor_missions_incomplete` coverage gap (`auditorMissionsIncompleteEvent`).
@@ -18,6 +19,7 @@
 import { resolveCodeAuditorUsdCeiling } from '../core/budgets/run-safety-budgets-llm.ts'
 import { CODE_AUDITOR_POOL_BOUNDS as POOL } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeAuditorMission, CodeAuditorMissionTier } from './code-auditor-missions.ts'
+import { swarmErrorText } from './swarm-blackboard.ts'
 
 /** Pool / turn / coverage bounds come from the registered `CODE_AUDITOR_POOL_BOUNDS` (one registry, no copies). */
 export const CODE_AUDITOR_SCHEDULER_BOUNDS = Object.freeze({
@@ -47,11 +49,14 @@ export type MissionSchedulerEvent =
       readonly kind: 'leased' | 'completed' | 'requeued'
       readonly missionId: string
       readonly attempt: number
+      /** Set on a `requeued` mission whose worker failed (never a silent coverage miss). */
+      readonly error?: string
     }
   | {
       readonly kind: 'incomplete'
       readonly missionId: string
       readonly reason: 'coverage' | 'error'
+      readonly error?: string
     }
   | { readonly kind: 'paused' | 'resumed'; readonly queueDepth: number }
   | { readonly kind: 'stopped'; readonly reason: MissionStopReason }
@@ -76,6 +81,8 @@ export interface MissionLeftover {
   readonly id: string
   readonly tier: CodeAuditorMissionTier
   readonly reason: 'coverage' | 'error' | 'unleased'
+  /** The mission worker's failure (`reason: 'error'`). */
+  readonly error?: string
 }
 
 export interface MissionSchedulerResult {
@@ -86,9 +93,11 @@ export interface MissionSchedulerResult {
   readonly stoppedBy?: MissionStopReason
 }
 
+/** Blueprint-queue hysteresis watermarks from the registered `CODE_AUDITOR_POOL_BOUNDS`, scaled by the hunter pool. */
 export const blueprintWatermarks = (poolCap: number): { high: number; low: number } => {
   const cap = Math.max(0, Math.floor(poolCap))
-  return { high: Math.max(16, 2 * cap), low: Math.max(8, cap) }
+  const high = Math.max(POOL.blueprintQueueHighFloor, POOL.blueprintQueueHighPerSlot * cap)
+  return { high, low: Math.max(POOL.blueprintQueueLowFloor, cap) }
 }
 
 /** Mission USD cap: the registered Code Auditor share of the run budget (`Infinity` when unbudgeted). */
@@ -224,7 +233,8 @@ export class ElasticMissionScheduler {
     this.active.add(mission.id)
     this.maxConcurrent = Math.max(this.maxConcurrent, this.active.size)
     this.opts.onEvent?.({ kind: 'leased', missionId: mission.id, attempt })
-    const settle = (outcome: MissionRunOutcome | undefined) => {
+    const settle = (outcome: MissionRunOutcome | undefined, failure?: unknown) => {
+      const error = outcome ? {} : { error: swarmErrorText(failure) }
       this.active.delete(mission.id)
       this.finishedRuns += 1
       this.spentUsd += Math.max(0, outcome?.costUsd ?? 0)
@@ -233,15 +243,20 @@ export class ElasticMissionScheduler {
         this.opts.onEvent?.({ kind: 'completed', missionId: mission.id, attempt })
       } else if (attempt < CODE_AUDITOR_SCHEDULER_BOUNDS.attemptsPerMission) {
         this.enqueue(mission, attempt + 1)
-        this.opts.onEvent?.({ kind: 'requeued', missionId: mission.id, attempt: attempt + 1 })
+        this.opts.onEvent?.({
+          kind: 'requeued',
+          missionId: mission.id,
+          attempt: attempt + 1,
+          ...error,
+        })
       } else {
         const reason = outcome ? 'coverage' : 'error'
-        this.leftovers.push({ id: mission.id, tier: mission.tier, reason })
-        this.opts.onEvent?.({ kind: 'incomplete', missionId: mission.id, reason })
+        this.leftovers.push({ id: mission.id, tier: mission.tier, reason, ...error })
+        this.opts.onEvent?.({ kind: 'incomplete', missionId: mission.id, reason, ...error })
       }
       this.pump()
     }
-    this.opts.runMission(mission, attempt).then(settle, () => settle(undefined))
+    this.opts.runMission(mission, attempt).then(settle, (err: unknown) => settle(undefined, err))
   }
 
   private finish(): void {

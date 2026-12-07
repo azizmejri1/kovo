@@ -178,9 +178,14 @@ test('N6: the same builder call as a data: payload value never yields a premise'
   assert.deepEqual(premiseRoles(modelOf(serviceAndRouter('data', 0)), TRPC_OP), [])
 })
 
-test('N7: a call opener beyond the lookback bound fails closed', () => {
+test('P7: a constant role map deep inside a where-builder binds structurally (no lookback cliff, key name irrelevant)', () => {
   const pad = POLICY_ROLE_KEY_SCAN_BUDGETS.maxCallOpenerLookbackLines + 4
-  assert.deepEqual(premiseRoles(modelOf(serviceAndRouter('where', pad)), TRPC_OP), [])
+  assert.deepEqual(premiseRoles(modelOf(serviceAndRouter('where', pad)), TRPC_OP), [['admin']])
+  assert.deepEqual(
+    premiseRoles(modelOf(serviceAndRouter('data', pad)), TRPC_OP),
+    [],
+    'payload stays unbound',
+  )
 })
 
 test('P2 / N2: single-line roles: allow set through a guard-call object argument', () => {

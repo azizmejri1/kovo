@@ -14,7 +14,10 @@
  * run-scoped `WeakMap` keyed by the run's `AppKnowledgeIndex` (`attachCodeAuditorRuntime`); one CAM run per
  * `SwarmBlackboard`, so a second auditor launch on the same board joins it instead of re-auditing the surface.
  */
-import { CODE_AUDITOR_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
+  CODE_AUDITOR_POOL_BOUNDS,
+  CODE_AUDITOR_SKEPTIC_BOUNDS,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { AdmittedBlueprint, BlueprintAdmission } from './code-auditor-emit.ts'
@@ -39,7 +42,7 @@ import {
   type MissionRunOutcome,
   type MissionSchedulerResult,
 } from './code-auditor-scheduler.ts'
-import { CODE_AUDITOR_SKEPTIC_BOUNDS, type SkepticLlmPort } from './code-auditor-skeptic.ts'
+import type { SkepticLlmPort } from './code-auditor-skeptic.ts'
 import { mintVariantSweepMission, type VariantSeed } from './code-auditor-variant-mission.ts'
 import type { CodeAuditorTurnDriver } from './code-auditor-worker.ts'
 import type { OnDemandFetchText } from './next-action-on-demand.ts'

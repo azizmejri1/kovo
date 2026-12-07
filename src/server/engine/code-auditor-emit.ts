@@ -345,6 +345,7 @@ export async function serveEmitBlueprint(
       decision: verdict.decision,
       failSafe: verdict.failSafe === true,
       sliceBytes: verdict.sliceBytes,
+      omittedLocations: verdict.omittedLocations,
       costUsd: verdict.costUsd,
     })
     if (verdict.decision === 'refute') {

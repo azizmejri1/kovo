@@ -7,15 +7,14 @@
  *   - a unit-wide circuit breaker after `maxConsecutiveNonConfirmingVerify` non-confirming verdicts in a row;
  *   - the active-hunter wind-down preemption signal once the run window reaches `SWARM_HUNTER_WIND_DOWN_RUN_FRACTION`.
  *
- * Pure state transitions over host-observed events (never a model claim). Never silent: each yield is counted on
- * `swarm.scheduler.lease_yielded` when a seam trace is supplied.
+ * Pure state transitions over host-observed events (never a model claim). Never silent: the worker lease gate
+ * (`swarm-worker-lease.ts`) emits every yield as `swarm.worker.lease_yielded` (a registered seam counter).
  */
 import {
   SWARM_FAIR_SCHEDULING_BUDGETS,
   SWARM_HUNTER_WIND_DOWN_RUN_FRACTION,
   SWARM_WORK_CLASS_LEASES,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
-import type { SeamTrace } from '../core/ports/run-graph.ts'
 import { SWARM_PROTOCOL_UNIT_PREFIX } from './swarm-blackboard.ts'
 import { swarmLaneOf } from './swarm-lane-scheduler.ts'
 
@@ -127,7 +126,6 @@ export function advanceTurnLease(state: TurnLeaseState, event: TurnLeaseEvent): 
 export function evaluateTurnLease(
   state: TurnLeaseState,
   ctx: { readonly runElapsedFraction?: number } = {},
-  trace?: Pick<SeamTrace, 'count'>,
 ): TurnLeaseDecision {
   const turnsRemaining = Math.max(0, turnLeaseLimit(state) - state.turnsUsed)
   const fraction = ctx.runElapsedFraction ?? 0
@@ -140,6 +138,5 @@ export function evaluateTurnLease(
           ? 'wind_down'
           : null
   if (reason === null) return { action: 'continue', reason, turnsRemaining }
-  trace?.count('swarm.scheduler.lease_yielded')
   return { action: 'yield', reason, turnsRemaining }
 }
