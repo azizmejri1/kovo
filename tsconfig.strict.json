@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "incremental": true,
+    "tsBuildInfoFile": ".kovo/tsc-strict.tsbuildinfo",
+    "noEmit": true
+  },
+  "include": [
+    "src/server/protocol/**/*.ts",
+    "src/server/kernel/**/*.ts",
+    "src/server/proof-kernel/**/*.ts",
+    "src/server/verify/**/*.ts",
+    "src/server/boundary/**/*.ts",
+    "src/server/storage/**/*.ts"
+  ],
+  "exclude": ["**/*.test.ts"]
+}

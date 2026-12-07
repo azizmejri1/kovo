@@ -10,7 +10,6 @@ import { chmodSync, chownSync, existsSync, lstatSync, mkdtempSync, realpathSync,
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { z } from 'zod'
-import type { AnalyzerName } from '../../../../worker/analyzers.ts'
 import { isSensitiveRepoEntry } from '../../safety-primitives.ts'
 import { resolveAppAsset } from '../app-paths.ts'
 import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, type PtcExecRequest, type PtcExecResult } from '../tools/ptc-rpc.ts'
@@ -179,7 +178,7 @@ export interface WorkerSession extends Partial<AsyncDisposable> {
   readonly ptcHostDir?: string
   stage(name: string, content: string, signal: AbortSignal): Promise<string>
   exec(command: string, outputs: string[], signal: AbortSignal, timeoutMs?: number): Promise<WorkerResult>
-  analyze(tool: AnalyzerName, args: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>
+  analyze(tool: WorkerProtocol.AnalyzerName, args: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>
   sast(req: SastScanRequest, signal: AbortSignal): Promise<SastScanResult>
   runScript(req: OfflineScriptRequest, signal: AbortSignal): Promise<OfflineScriptResult>
   /** Layer-3 `kovo_verify` script; claims are oracle-checked host-side. */

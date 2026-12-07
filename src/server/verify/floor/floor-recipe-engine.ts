@@ -20,7 +20,7 @@
  * Siblings: `-tier1`, `-results`, `-runner-support`, `-replay-steps`, `-cache`, `-auth`, `-auth-runner`.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { diffResponse } from '../../../../worker/analyzers.ts'
+import { diffResponse } from '../../core/text/response-diff.ts'
 import type { StateChangeApprovalContext } from '../../boundary/transport/approval-judge.ts'
 import { rolePrivilegeRank } from '../../floor-heuristics.ts'
 import { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET, brokerFloorRecipeDeps, cut3FloorRecipe, floorRecipe, runCut3Recipe, runFloorRecipe } from './floor-recipes.ts'
