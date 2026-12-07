@@ -1,7 +1,4 @@
-/**
- * Pure R3-05 kernel oracle family `protocol-state` (sync, zero-I/O, fail-closed): JWT/OAuth, CSRF, serial-twin race,
- * authority-twin mass assignment and step-up bypass (one `=====` section each). No clock, randomness or regexes.
- */
+/** Pure R3-05 kernel oracle family `protocol-state` (sync, zero-I/O, fail-closed; no clock, randomness or regexes). */
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { foldStatus } from '../support/typed-outcome.ts'
@@ -471,14 +468,11 @@ const isExplicitDenial = (ex: H.ProtocolExchange): boolean => {
 }
 
 const filled = (v: unknown): v is string | number => (typeof v === 'string' && v.trim() !== '') || Number.isFinite(v)
-/** Leaf of `root` or raw-body substring. */
+/** Leaf or raw-body substring. */
 const carries = (v: string | number, root: unknown, raw?: string): boolean =>
   H.leafPathsEqual(root, v).length > 0 || (typeof v === 'string' && !!raw?.includes(v))
 
-/**
- * Effect: flag `true -> false`; gone (404/410, same-cred 401, `null`); rotation: new leaf the probe returned, unseen
- * pre-probe and not client-sent; rebind: new leaf the probe sent, absent before.
- */
+/** Effect: flag off; gone; rotation = fresh probe-returned leaf; rebind = probe-sent leaf absent before. */
 function stepUpPersisted(
   input: StepUpFactorBypassInput,
   sp: H.JsonPath,
@@ -494,10 +488,12 @@ function stepUpPersisted(
     if (!b.found || (rot && !filled(b.value))) return 'before_not_active'
     const v = a.value
     if (!H.isAccepted(after) || !a.found || !filled(v) || v === b.value) return 'state_not_persisted'
-    const sent = carries(v, probe.requestJson) || (typeof v === 'string' && probe.pathAndQuery.includes(encodeURIComponent(v)))
-    if (!rot) return typeof v === 'string' && sent && !carries(v, data[0], before.responseBody) ? null : 'state_not_persisted'
-    const seen = prior.some(x => carries(v, x.responseJson, x.responseBody))
-    return sent || seen || !carries(v, probe.responseJson, probe.responseBody) ? 'rotation_not_fresh' : null
+    // R3-05: reflected after-readback vetoes; numbers bind at statePath.
+    const sends = (x: StepUpArm) => carries(v, x.requestJson) || (typeof v === 'string' && x.pathAndQuery.includes(encodeURIComponent(v)))
+    if (sends(after)) return 'state_not_persisted'
+    if (!rot) return typeof v === 'string' && sends(probe) && !carries(v, data[0], before.responseBody) ? null : 'state_not_persisted'
+    const minted = typeof v === 'string' ? carries(v, probe.responseJson, probe.responseBody) : H.readPath(probe.responseJson, sp).value === v
+    return !minted || sends(probe) || prior.some(x => carries(v, x.responseJson, x.responseBody)) ? 'rotation_not_fresh' : null
   }
   if (input.effect === 'factor_removal') {
     if (!b.found || b.value !== true) return 'before_not_active'
