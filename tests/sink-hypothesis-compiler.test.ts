@@ -64,6 +64,8 @@ const SHARED: Readonly<Record<string, string>> = {
   'apps/web/package.json': JSON.stringify({ name: 'web', dependencies: { '@mono/lib': '*' } }),
   'apps/web/src/lib/safe-action.ts':
     'export const authActionClient: any = {}\nexport const prisma: any = {}\n',
+  // Schema-declared natural key: identity merges locate rows by `@unique` columns, never by field-name vocabulary.
+  'prisma/schema.prisma': 'model User {\n  id    String @id\n  email String @unique\n}\n',
 }
 
 const VULN: Readonly<Record<string, string>> = {
@@ -120,7 +122,9 @@ export const inviteMember = authActionClient
   })
 `,
   'apps/web/src/actions/security-actions.ts': `'use server'
+import { authenticator } from 'otplib'
 import { authActionClient, prisma } from '../lib/safe-action'
+export const newFactorSecret = () => authenticator.generateSecret()
 export const disableTwoFactor = authActionClient.action(async ({ ctx }) => {
   await prisma.user.update({ where: { id: ctx.user.id }, data: { twoFactorEnabled: false, twoFactorSecret: null } })
 })
@@ -228,8 +232,11 @@ export const createItemAction = authActionClient
     "['ADMIN']",
   ),
   'apps/web/src/actions/security-actions.ts': `'use server'
+import { authenticator } from 'otplib'
 import { authActionClient, prisma } from '../lib/safe-action'
-declare function verifyTotpCode(userId: string, code: string): Promise<void>
+async function verifyTotpCode(secret: string, code: string) {
+  if (!authenticator.verify({ token: code, secret })) throw new Error('denied')
+}
 export const disableTwoFactor = authActionClient.action(async ({ parsedInput, ctx }) => {
   await verifyTotpCode(ctx.user.id, parsedInput.code)
   await prisma.user.update({ where: { id: ctx.user.id }, data: { twoFactorEnabled: false, twoFactorSecret: null } })
@@ -547,6 +554,7 @@ app.get('/reports', async (req, res) => {
   const callbackRepo = (call: string) =>
     compile(
       repo({
+        'prisma/schema.prisma': 'model User {\n  id    String @id\n  email String @unique\n}\n',
         'src/app/api/auth/callback/route.ts': `declare function getUserByEmail(email: string): Promise<{ id: string } | null>
 declare function linkIdentity(input: object): Promise<void>
 declare function notify(input: object): Promise<void>
@@ -691,7 +699,8 @@ describe('sink call-graph binder: structural deny-gate shapes (no callee-name gr
     }
     visit(sf)
     assert.ok(found, `call ${target} present`)
-    return denyGateShape(found)
+    // Caller taint by provenance (request + the routed id); `uid` is an untainted context value, never a name match.
+    return denyGateShape(found, new Set(['req', 'id']))
   }
   it('classifies assertion / decision / lookup gates by shape', () => {
     assert.deepEqual(shapeOf('await guardDoc(id, uid)', 'guardDoc'), {

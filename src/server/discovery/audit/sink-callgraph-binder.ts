@@ -1,218 +1,55 @@
 /**
  * C21 sink call-graph binder: a syntax-only (`ts.createSourceFile`, never a type checker) bounded walk from one
- * entrypoint handler through 0-2 import / call hops into the service functions that reach ORM / HTTP / auth sinks.
+ * entrypoint handler through 0-4 import / call hops (route -> controller -> service -> helper -> ORM) into the service
+ * functions that reach ORM / HTTP / auth sinks, plus upward guard-body reach (`guard-predicate-ast.ts`).
  *
  * Module resolution reuses the route-IR `ImportGraph` (relative specifiers, `tsconfig` / `jsconfig` `paths`, barrels)
  * and adds workspace-package specifiers (`@scope/lib`, `@scope/lib/sub`) from every `package.json` under the repo root,
  * so a monorepo app reaches its shared packages without an app-boundary block. Caller taint is carried positionally
- * across hops (entry params -> callee params, object-literal args -> destructured params). Also hosts the
- * privilege-tier lattice shared by the policy extractor and the sink compiler. No eval, no network, bounded fan-out.
+ * across hops (entry params -> callee params, object-literal args -> destructured params). Re-exports the
+ * privilege-tier lattice (`privilege-tier-lattice.ts`). No eval, no network, bounded fan-out.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import ts from 'typescript'
+import { SINK_CALLGRAPH_REACH_BUDGETS } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import { MAX_SINK_CALL_DEPTH, SINK_REACH_FANOUT_MAX } from '../../run-safety-budgets.ts'
 import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
 import type { RouteIRSourceFile } from '../route-ir/types.ts'
-
-// ---- privilege-tier lattice -------------------------------------------------------------------------------------
-
-/** Ordered privilege tiers (weakest first): `public < authenticated < tenant_member < tenant_admin_or_owner < step_up_mfa`. */
-const TIER_RANK = {
-  public: 0,
-  authenticated: 1,
-  tenant_member: 2,
-  tenant_admin_or_owner: 3,
-  step_up_mfa: 4,
-} as const
-export type PrivilegeTier = keyof typeof TIER_RANK
-export const tierRank = (t: PrivilegeTier): number => TIER_RANK[t]
-
-/**
- * Canonical role ladder supplied by the caller (the policy extractor owns all role vocabulary): `roles` is ordered most
- * privileged first and every rank `<= adminRank` is `tenant_admin_or_owner`, every lower rank `tenant_member`.
- */
-export interface RoleLadder {
-  readonly roles: readonly string[]
-  readonly adminRank: number
-}
-/**
- * Structural guard evidence (AST shape, never identifier vocabulary):
- * - `role`: a role literal / guard identifier, ranked ONLY against the caller's {@link RoleLadder};
- * - `identity_gate`: a deny gate on the caller's identity alone (presence of a 0/1-reference lookup result) -> `authenticated`;
- * - `resource_binding`: a deny gate on a lookup binding >= 2 caller references (identity x resource) -> `tenant_member`;
- * - `step_up`: a host-classified second-factor check -> `step_up_mfa`;
- * - `capability_gate`: a guard factory pinned to a fixed capability (`Guard(Flag.X)`) -> `tenant_admin_or_owner`.
- */
-export type GuardEvidence =
-  | { readonly kind: 'role'; readonly token: string }
-  | { readonly kind: 'identity_gate' | 'resource_binding' | 'step_up' | 'capability_gate' }
-const EVIDENCE_TIER: Readonly<Record<Exclude<GuardEvidence['kind'], 'role'>, PrivilegeTier>> = {
-  identity_gate: 'authenticated',
-  resource_binding: 'tenant_member',
-  step_up: 'step_up_mfa',
-  capability_gate: 'tenant_admin_or_owner',
-}
-const norm = (s: string): string => s.toLowerCase().split('_').join('').split('-').join('')
-
-/** Strongest privilege tier evidenced by structural guard evidence (no second role vocabulary here). */
-export function privilegeTierOf(
-  evidence: readonly GuardEvidence[],
-  ladder: RoleLadder,
-): PrivilegeTier {
-  let best: PrivilegeTier = 'public'
-  const raise = (t: PrivilegeTier): void => {
-    if (tierRank(t) > tierRank(best)) best = t
-  }
-  for (const ev of evidence) {
-    if (ev.kind !== 'role') {
-      raise(EVIDENCE_TIER[ev.kind])
-      continue
-    }
-    const t = norm(ev.token)
-    const rank = t ? ladder.roles.findIndex(k => t.includes(k)) : -1
-    if (rank >= 0) raise(rank <= ladder.adminRank ? 'tenant_admin_or_owner' : 'tenant_member')
-  }
-  return best
-}
-
-const stripTrivia = (e: ts.Expression): ts.Expression => {
-  let cur = e
-  while (ts.isParenthesizedExpression(cur) || ts.isAwaitExpression(cur) || ts.isAsExpression(cur))
-    cur = cur.expression
-  return cur
-}
-const isLiteralArg = (a: ts.Expression): boolean =>
-  ts.isStringLiteralLike(a) || ts.isNumericLiteral(a) || ts.isTemplateExpression(a)
-/**
- * Evidence of a guard lookup call: any literal argument (a permission / action string such as a policy key) is OPAQUE
- * (no tier evidence, the caller stays conservative); >= 2 reference arguments bind identity x resource; fewer gate
- * on identity alone.
- */
-export function lookupCallEvidence(c: ts.CallExpression): GuardEvidence[] {
-  if (c.arguments.some(isLiteralArg)) return []
-  const refs = c.arguments.filter(a => !ts.isObjectLiteralExpression(a) && !isFn(a)).length
-  return [{ kind: refs >= 2 ? 'resource_binding' : 'identity_gate' }]
-}
-/** A guard factory label whose args are all literals / enum members (`Guard(Flag.X)`) pins a fixed capability. */
-function guardLabelEvidence(label: string): GuardEvidence[] {
-  const sf = ts.createSourceFile('guard.ts', `(${label})`, ts.ScriptTarget.Latest, true)
-  const st = sf.statements[0]
-  const e = st && ts.isExpressionStatement(st) ? stripTrivia(st.expression) : undefined
-  if (!e || !ts.isCallExpression(e) || e.arguments.length === 0) return []
-  const fixed = (a: ts.Expression): boolean =>
-    isLiteralArg(a) ||
-    isLiteralList(a) ||
-    (ts.isPropertyAccessExpression(a) && ts.isIdentifier(a.expression))
-  return e.arguments.every(fixed) ? [{ kind: 'capability_gate' }] : []
-}
-/** Route-level guard-chain evidence: each label as a role token (+ capability gate), plus an identity gate when non-empty. */
-export function guardChainEvidence(chain: readonly string[]): GuardEvidence[] {
-  const ev = chain.flatMap((token): GuardEvidence[] => [
-    { kind: 'role', token },
-    ...guardLabelEvidence(token),
-  ])
-  return ev.length ? [...ev, { kind: 'identity_gate' }] : ev
-}
-const PRESENCE_OPS: ReadonlySet<ts.SyntaxKind> = new Set([
-  ts.SyntaxKind.EqualsEqualsEqualsToken,
-  ts.SyntaxKind.EqualsEqualsToken,
-])
-/** Operand of a presence test: `!x` / `x == null` / `x === undefined` (else undefined). */
-function presenceOperand(cond: ts.Expression): ts.Expression | undefined {
-  const c = stripTrivia(cond)
-  if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken)
-    return stripTrivia(c.operand)
-  if (!ts.isBinaryExpression(c) || !PRESENCE_OPS.has(c.operatorToken.kind)) return undefined
-  const nullish = (x: ts.Expression): boolean =>
-    x.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(x) && x.text === 'undefined')
-  return nullish(c.right) ? stripTrivia(c.left) : nullish(c.left) ? stripTrivia(c.right) : undefined
-}
-/** A statement that denies: `throw`, or a `return` / block ending in one (incl. `return res.status(..)`). */
-const denies = (st: ts.Statement): boolean =>
-  ts.isThrowStatement(st) ||
-  ts.isReturnStatement(st) ||
-  (ts.isBlock(st) && st.statements.some(x => ts.isThrowStatement(x) || ts.isReturnStatement(x)))
-
-/** Structural shape of a call whose outcome can only deny the request (see {@link denyGateShape}). */
-export interface DenyGateCall {
-  readonly shape: 'assertion' | 'decision' | 'lookup'
-  /** >= 2 reference arguments: the gate binds identity x resource (not identity alone). */
-  readonly bindsResource: boolean
-}
-const isLiteralList = (a: ts.Expression): boolean =>
-  ts.isArrayLiteralExpression(a) && a.elements.length > 0 && a.elements.every(isLiteralArg)
-/** The function / source-file scope a call lives in (where its result binding can be deny-tested). */
-const scopeOf = (n: ts.Node): ts.Node =>
-  ts.findAncestor(n.parent, x => isFn(x) || ts.isSourceFile(x)) ?? n.getSourceFile()
-/**
- * Deny-gate shape of `c`, purely from syntax (never callee-name grammar):
- *  - `assertion`: the result is discarded (`await assertX(a, b)` as a statement) and the call binds caller state:
- *    >= 2 reference arguments, or >= 1 reference plus a literal / literal-list token (`requireRole(u, ['ADMIN'])`).
- *    Object-literal (ORM `where` / `data`) and callback arguments are never references;
- *  - `decision`: the call sits inside the condition of an `if` that denies (`if (!(await svc.canEdit(d, u))) throw`);
- *  - `lookup`: the call initializes a local that a deny gate in the same scope presence-tests (`if (!m) throw`).
- */
-export function denyGateShape(c: ts.CallExpression): DenyGateCall | undefined {
-  const refs = c.arguments.filter(
-    a => !ts.isObjectLiteralExpression(a) && !isFn(a) && !isLiteralArg(a) && !isLiteralList(a),
-  ).length
-  const bindsResource = refs >= 2
-  const gate = ts.findAncestor(c, ts.isIfStatement)
-  if (
-    gate &&
-    c.pos >= gate.expression.pos &&
-    c.end <= gate.expression.end &&
-    denies(gate.thenStatement)
-  )
-    return { shape: 'decision', bindsResource }
-  let p: ts.Node = c.parent
-  while (ts.isAwaitExpression(p) || ts.isParenthesizedExpression(p) || ts.isAsExpression(p))
-    p = p.parent
-  if (ts.isExpressionStatement(p)) {
-    const tokens = c.arguments.length - refs
-    return bindsResource || (refs >= 1 && tokens >= 1)
-      ? { shape: 'assertion', bindsResource }
-      : undefined
-  }
-  if (!ts.isVariableDeclaration(p) || !ts.isIdentifier(p.name)) return undefined
-  const local = p.name.text
-  let tested = false
-  const visit = (n: ts.Node): void => {
-    if (tested) return
-    if (ts.isIfStatement(n) && denies(n.thenStatement)) {
-      const op = presenceOperand(n.expression)
-      if (op && ts.isIdentifier(op) && op.text === local) tested = true
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(scopeOf(c))
-  return tested ? { shape: 'lookup', bindsResource } : undefined
-}
-
-/** One deny gate (`if (<cond>) throw|return`) with the structural evidence of the lookup it tests. */
-interface DenyGate {
-  readonly gate: ts.IfStatement
-  readonly evidence: readonly GuardEvidence[]
-}
-/**
- * Every deny gate under `root`: a presence-tested operand bound to a lookup call earlier in the same window yields
- * {@link lookupCallEvidence}; a decision call tested directly (`if (!(await policy.check(u)))`) or an operand that does
- * not resolve inside `root` yields no evidence (conservative).
- */
-function denyGates(root: ts.Node): DenyGate[] {
+import {
+  analyzeGuardAndWherePredicates,
+  reachGuardBodies,
+  type GuardBodyResolver,
+  type GuardPredicateReport,
+} from './guard-predicate-ast.ts'
+import * as ptl from './privilege-tier-lattice.ts'
+import { isFn, NON_CALLER_PARAMS, recordReachedTaint } from './privilege-tier-lattice.ts'
+export { consumesTaint } from './guard-predicate-ast.ts'
+export {
+  denyGateShape,
+  guardChainEvidence,
+  lookupCallEvidence,
+  privilegeTierOf,
+  tierRank,
+  type DenyGateCall,
+  type GuardEvidence,
+  type PrivilegeTier,
+  type RoleLadder,
+} from './privilege-tier-lattice.ts'
+/** Every deny gate under `root` with the {@link lookupCallEvidence} of the presence-tested local (else none). */
+function denyGates(root: ts.Node): Array<{ gate: ts.IfStatement; evidence: ptl.GuardEvidence[] }> {
   const inits = new Map<string, ts.Expression>()
-  const out: DenyGate[] = []
+  const out: Array<{ gate: ts.IfStatement; evidence: ptl.GuardEvidence[] }> = []
   const visit = (n: ts.Node): void => {
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer)
-      inits.set(n.name.text, stripTrivia(n.initializer))
-    if (ts.isIfStatement(n) && denies(n.thenStatement)) {
+      inits.set(n.name.text, ptl.stripTrivia(n.initializer))
+    if (ts.isIfStatement(n) && ptl.denies(n.thenStatement)) {
       // Only presence of a LOOKED-UP ROW is interpretable; a decision call inside the condition is opaque policy.
-      const op = presenceOperand(n.expression)
+      const op = ptl.presenceOperand(n.expression)
       const src = op && ts.isIdentifier(op) ? inits.get(op.text) : undefined
       out.push({
         gate: n,
-        evidence: src && ts.isCallExpression(src) ? lookupCallEvidence(src) : [],
+        evidence: src && ts.isCallExpression(src) ? ptl.lookupCallEvidence(src) : [],
       })
     }
     ts.forEachChild(n, visit)
@@ -221,28 +58,23 @@ function denyGates(root: ts.Node): DenyGate[] {
   return out
 }
 
-/** Tier of one gate: its lookup evidence plus every identifier / string-literal NODE in it, ranked only on `ladder`. */
-function gateTier(g: DenyGate, ladder: RoleLadder): PrivilegeTier {
-  const roles: GuardEvidence[] = []
-  const visit = (n: ts.Node): void => {
-    if (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) roles.push({ kind: 'role', token: n.text })
-    ts.forEachChild(n, visit)
-  }
-  visit(g.gate)
-  return privilegeTierOf([...roles, ...g.evidence], ladder)
-}
-
 /**
- * Residual text of a JS/TS handler body once every WEAK deny gate (an `authenticated` / `tenant_member` tier gate) is
- * excised (syntax-only AST). The caller re-tests its own deny grammar on the residue: whatever survives (an
- * admin/owner-tier gate, an opaque policy decision, a deny outside any interpretable gate) stays a veto.
+ * Residual handler text once every WEAK deny gate (`authenticated` / `tenant_member` tier: lookup evidence plus each
+ * identifier / string literal ranked only on `ladder`) is excised; what survives stays a veto for the caller.
  */
-export function residualDenyText(body: string, ladder: RoleLadder): string {
+export function residualDenyText(body: string, ladder: ptl.RoleLadder): string {
   const sf = ts.createSourceFile('deny.ts', body, ts.ScriptTarget.Latest, true)
   let out = '',
     at = 0
   for (const g of denyGates(sf)) {
-    const tier = gateTier(g, ladder)
+    const roles: ptl.GuardEvidence[] = []
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) || ts.isStringLiteralLike(n))
+        roles.push({ kind: 'role', token: n.text })
+      ts.forEachChild(n, visit)
+    }
+    visit(g.gate)
+    const tier = ptl.privilegeTierOf([...roles, ...g.evidence], ladder)
     const start = g.gate.getStart(sf)
     if (start < at || (tier !== 'authenticated' && tier !== 'tenant_member')) continue
     out += body.slice(at, start)
@@ -251,37 +83,9 @@ export function residualDenyText(body: string, ladder: RoleLadder): string {
   return out + body.slice(at)
 }
 
-/**
- * Does `n` consume a caller value in `names` along a TAINTED path? Bare references match by name; a member leaf
- * (`input.id`) only under a tainted root, so a principal path (`workspace.id`) never matches. Key slots never match.
- */
-export function consumesTaint(
-  n: ts.Node,
-  names: ReadonlySet<string>,
-  tainted: ReadonlySet<string>,
-): boolean {
-  let hit = false
-  const visit = (x: ts.Node): void => {
-    if (hit) return
-    const p = x.parent
-    if (ts.isIdentifier(x) && names.has(x.text) && p) {
-      if (ts.isPropertyAccessExpression(p) && p.name === x) {
-        let root: ts.Expression = p.expression
-        while (
-          ts.isPropertyAccessExpression(root) ||
-          ts.isElementAccessExpression(root) ||
-          ts.isNonNullExpression(root) ||
-          ts.isParenthesizedExpression(root)
-        )
-          root = root.expression
-        hit = ts.isIdentifier(root) && tainted.has(root.text)
-      } else hit = !(ts.isPropertyAssignment(p) && p.name === x)
-    }
-    ts.forEachChild(x, visit)
-  }
-  visit(n)
-  return hit
-}
+/** Effective call-graph walk: the sink-scan widening, never below the central ceilings. */
+const REACH_DEPTH = Math.max(MAX_SINK_CALL_DEPTH, SINK_CALLGRAPH_REACH_BUDGETS.maxDepth)
+const REACH_FANOUT = Math.max(SINK_REACH_FANOUT_MAX, SINK_CALLGRAPH_REACH_BUDGETS.fanoutMax)
 
 // ---- repo files + resolution --------------------------------------------------------------------------------------
 
@@ -360,21 +164,28 @@ export interface SinkCallGraph {
     rel: string,
     line: number,
   ): { readonly node: ts.FunctionLikeDeclaration; readonly name: string } | undefined
-  /** Entry + callee functions within {@link MAX_SINK_CALL_DEPTH} levels, with positional caller taint. */
+  /** Entry + callee functions within {@link REACH_DEPTH} levels, with positional caller taint. */
   reach(rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[]
-  /** Entrypoints whose reach set hit {@link SINK_REACH_FANOUT_MAX} (structured truncation telemetry). */
+  /** Entrypoints whose reach set hit {@link REACH_FANOUT} (structured truncation telemetry). */
   fanoutTruncatedEntries(): number
   /** Property names of the decorated DTO classes (`@InputType` / class-validator) bound by `fn`'s input parameters. */
   inputDtoKeys(rel: string, fn: ts.FunctionLikeDeclaration): string[]
+  /**
+   * Upward guard bodies of `guardChain` (resolved from `rel`) + `reached` functions: caller-chosen disjunctions, and -
+   * given a `sink` (node + its caller taint) - deny gates split by whether their parameter lineage binds the sink.
+   */
+  guardPredicates(
+    rel: string,
+    guardChain: readonly string[],
+    reached: readonly ReachedFn[],
+    opts?: { readonly sink?: GuardPredicateSink },
+  ): GuardPredicateReport
 }
 
 interface ImportRef {
   readonly spec: string
   readonly imported: string
 }
-const NON_CALLER_PARAMS: ReadonlySet<string> = new Set(
-  'ctx context res reply response next session info h c'.split(' '),
-)
 /** Framework input decorators: the ONLY decorated parameters carrying caller data (never `@AuthUser`-style principals). */
 const INPUT_PARAM_DECORATORS: ReadonlySet<string> = new Set('Args Body Param Query'.split(' '))
 const decoratorNames = (n: ts.Node): string[] =>
@@ -389,11 +200,6 @@ const isCallerParam = (p: ts.ParameterDeclaration): boolean =>
   decoratorNames(p).length === 0 || isInputParam(p)
 const lineOf = (sf: ts.SourceFile, pos: number): number =>
   sf.getLineAndCharacterOfPosition(pos).line + 1
-const isFn = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
-  ts.isFunctionDeclaration(n) ||
-  ts.isFunctionExpression(n) ||
-  ts.isArrowFunction(n) ||
-  ts.isMethodDeclaration(n)
 
 /** `constructor(private readonly svc: Service)` -> `svc` -> `Service` (NestJS-style injected collaborators). */
 const ctorTypes = (cls: ts.ClassLikeDeclaration | undefined): Map<string, string> => {
@@ -489,6 +295,38 @@ export function resolverMemberLine(
   }
   visit(sf)
   return line
+}
+
+/** Forward taint through `const x = <tainted>` / `const { a } = <tainted>` declarations in source order. */
+function propagate(fn: ts.FunctionLikeDeclaration, seed: Set<string>): Set<string> {
+  const visit = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && n.initializer && taintOf(n.initializer, seed))
+      for (const b of bindingNames(n.name)) seed.add(b)
+    ts.forEachChild(n, visit)
+  }
+  if (fn.body) visit(fn.body)
+  return seed
+}
+/** The sink a guard-predicate report splits deny-gate lineage against. */
+export type GuardPredicateSink = { readonly node: ts.Node; readonly tainted: ReadonlySet<string> }
+/** Upward guard bodies of `chain` (via `resolve`) plus the `reached` functions -> disjunctive-scope + lineage report. */
+function guardPredicateReport(
+  bodies: readonly ts.FunctionLikeDeclaration[],
+  reached: readonly ReachedFn[],
+  sink: GuardPredicateSink | undefined,
+): GuardPredicateReport {
+  const scopes = [...bodies.map(node => ({ node })), ...reached]
+  return analyzeGuardAndWherePredicates({ scopes, guardBodies: bodies.length, sink })
+}
+/** Guard bodies per `rel` + chain, resolved once per call graph (every sink of an entry shares them). */
+function guardBodiesMemo(resolver: (rel: string) => GuardBodyResolver) {
+  const memo = new Map<string, readonly ts.FunctionLikeDeclaration[]>()
+  return (rel: string, chain: readonly string[]): readonly ts.FunctionLikeDeclaration[] => {
+    const key = `${rel}\u0000${chain.join('\u0000')}`
+    const hit = memo.get(key) ?? reachGuardBodies(chain, resolver(rel))
+    memo.set(key, hit)
+    return hit
+  }
 }
 
 /** `package.json` / `tsconfig.json` via the TS JSONC parser (comments tolerated; malformed -> `{}`). */
@@ -654,16 +492,6 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       name: member!,
     }))
   }
-  /** Forward taint through `const x = <tainted>` / `const { a } = <tainted>` declarations in source order. */
-  const propagate = (fn: ts.FunctionLikeDeclaration, seed: Set<string>): Set<string> => {
-    const visit = (n: ts.Node): void => {
-      if (ts.isVariableDeclaration(n) && n.initializer && taintOf(n.initializer, seed))
-        for (const b of bindingNames(n.name)) seed.add(b)
-      ts.forEachChild(n, visit)
-    }
-    if (fn.body) visit(fn.body)
-    return seed
-  }
   const entryFunctionAt = (
     rel: string,
     line: number,
@@ -726,14 +554,14 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     let capped = false
     for (let i = 0; i < out.length && !capped; i += 1) {
       const cur = out[i]!
-      if (cur.depth >= MAX_SINK_CALL_DEPTH - 1 || !cur.node.body) continue
+      if (cur.depth >= REACH_DEPTH - 1 || !cur.node.body) continue
       const sf = sourceFile(cur.file)!,
         cls = ts.findAncestor(cur.node, ts.isClassLike)
       const visit = (n: ts.Node): void => {
         if (ts.isCallExpression(n)) {
           for (const t of calleeTargets(cur.file, n, cls)) {
             if (seen.has(t.fn)) continue
-            if (out.length >= SINK_REACH_FANOUT_MAX) {
+            if (out.length >= REACH_FANOUT) {
               capped = true
               continue
             }
@@ -773,6 +601,7 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       visit(cur.node.body)
     }
     if (capped) fanoutTruncated += 1
+    for (const r of out) recordReachedTaint(r.node, r.tainted)
     return out
   }
   const inputDtoKeys = (rel: string, fn: ts.FunctionLikeDeclaration): string[] => {
@@ -787,6 +616,10 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     }
     return out
   }
+  const guardBodies = guardBodiesMemo(rel => (ident, member) => {
+    const t = fileOfIdent(rel, ident)
+    return t && t.name !== '*' ? declsNamed(t.file, member ?? t.name) : []
+  })
   return {
     files: texts,
     sourceFile,
@@ -794,5 +627,7 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     reach,
     fanoutTruncatedEntries: () => fanoutTruncated,
     inputDtoKeys,
+    guardPredicates: (rel, chain, reached, opts) =>
+      guardPredicateReport(guardBodies(rel, chain), reached, opts?.sink),
   }
 }

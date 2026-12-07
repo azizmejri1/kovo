@@ -14,6 +14,7 @@
  */
 import ts from 'typescript'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
+import { recordGuardLabelClip, ROUTE_IR_GUARD_LABEL_BUDGETS } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import type { GuardSite, HttpFileFacts, HttpFramework, HttpRouteFact, HttpUnitFact, HttpUseFact, MountArg, PathPiece } from './import-graph.ts'
 import { joinRoutePath } from './import-graph.ts'
 import type { RouteIRFramework, RouteIRParamLocation, RouteIRParamSlot, RouteIRProtocol } from './types.ts'
@@ -66,7 +67,7 @@ const INPUT_CONTAINERS: ReadonlyMap<string, RouteIRParamLocation> = new Map([['b
 const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
   ['Param', 'path'], ['Query', 'query'], ['Body', 'body'], ['Args', 'body'],
 ])
-const LABEL_MAX_CHARS = 96
+const LABEL_MAX_CHARS = ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars // clips are counted (`recordGuardLabelClip`)
 /** Hono request validator / body targets (`c.req.valid('form')`) -> slot location. */
 const VALID_TARGETS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
   ['form', 'body'], ['json', 'body'], ['query', 'query'], ['param', 'path'],
@@ -155,12 +156,15 @@ class FileWalker {
     if (ts.isCallExpression(e) && keepArgs && e.arguments.length > 0) {
       const text = e.getText(this.sf).replace(/\s+/g, '')
       if (text.length <= LABEL_MAX_CHARS) return text
+      recordGuardLabelClip()
     }
     if (ts.isCallExpression(e)) return this.label(e.expression)
     if (isFnLike(e)) return `inline@L${this.line(e)}`
     if (ts.isAwaitExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) return this.label(e.expression)
     const text = e.getText(this.sf).replace(/\s+/g, '')
-    return text.length <= LABEL_MAX_CHARS ? text : `expr@L${this.line(e)}`
+    if (text.length <= LABEL_MAX_CHARS) return text
+    recordGuardLabelClip()
+    return `expr@L${this.line(e)}`
   }
 
   flatten(args: readonly ts.Expression[]): ts.Expression[] {
@@ -661,7 +665,11 @@ function builderChainGuards(e: ts.Expression | undefined, sf: ts.SourceFile): st
   const out: string[] = []
   let cur: ts.Expression | undefined = e
   while (cur && ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
-    if (cur.expression.name.text === 'use') for (const a of cur.arguments) out.unshift(a.getText(sf).slice(0, LABEL_MAX_CHARS))
+    for (const a of cur.expression.name.text === 'use' ? cur.arguments : []) {
+      const text = a.getText(sf)
+      if (text.length > LABEL_MAX_CHARS) recordGuardLabelClip()
+      out.unshift(text.slice(0, LABEL_MAX_CHARS))
+    }
     cur = cur.expression.expression
   }
   if (cur && ts.isIdentifier(cur)) out.unshift(cur.text)
