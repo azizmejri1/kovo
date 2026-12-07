@@ -46,6 +46,8 @@ import {
   type RscReadbackLatch,
 } from './trace-witness-rsc-readback.ts'
 import { replaySetupWithRecovery, victimSetupFailure } from './trace-witness-setup-retry.ts'
+import { planPrivControlSalt, sendPrivilegedControl } from './trace-witness-priv-control.ts'
+import { saltNonce } from './trace-witness-unique-slots.ts'
 import { seedVictimViaFactory } from './trace-witness-factory-seed.ts'
 import { preludeStepLearnsIds, resolveBaselineMintId } from './witness-replayer-mint-guard.ts'
 import {
@@ -575,22 +577,32 @@ async function runRound(
   if (ambiguous) return ambiguous
   const ids = idRebindings(plan.terminal.tpl, ctx.idMap)
   const mutation = selectMutationCanaryBinding(plan, ids, mutationCanary)
-  const probe = compileWith(plan.terminal.tpl, [...ids, ...mutation])
+  let probe = compileWith(plan.terminal.tpl, [...ids, ...mutation])
   const readback = plan.baselineRead ? null : readbackFrame(plan, ctx.idMap)
   const rbPersona = plan.secondaryFk
     ? (plan.secondaryFk.readback?.persona ?? plan.terminal.persona)
     : plan.victimPersona
-  const control = mutation.length > 0 ? compileWith(plan.terminal.tpl, ids) : probe
+  const rbac = plan.witnessMode === 'rbac_setup_free' || input.oracle === 'intra_tenant_rbac_bfla'
+  const privSaltBase = {
+    step: plan.terminal,
+    idBindings: ids,
+    mutationBindings: mutation,
+    canary: mutationCanary,
+    nonce: saltNonce(),
+  }
+  const upfrontSalt =
+    rbac && mutation.length > 0 ? planPrivControlSalt(privSaltBase).controlBindings : []
+  const control =
+    mutation.length > 0 ? compileWith(plan.terminal.tpl, [...ids, ...upfrontSalt]) : probe
   // Anon control on the privileged control's recorded schema-valid scalar (a pre-guard validator would 400 a synthetic
   // placeholder); the canary is still stripped and credentials dropped either way.
   const reuseControl =
     mutation.length > 0 &&
     !plan.anonKeepsMutation &&
     canReuseControlScalarForAnon(plan.terminal.tpl, mutation)
-  const anon = anonControl(
-    reuseControl ? control : probe,
-    plan.anonKeepsMutation ? null : mutationCanary,
-  )
+  const buildAnon = (c: CompileVariantResult, p: CompileVariantResult) =>
+    anonControl(reuseControl ? c : p, plan.anonKeepsMutation ? null : mutationCanary)
+  let anon = buildAnon(control, probe)
   const termVals = carriedValues([plan.terminal])
   const consumed = [...ctx.caps].filter(([v]) => termVals.has(v)).map(([, h]) => h)
   const steps: Array<[WitnessArm | null, CompileVariantResult | null, string | null]> = []
@@ -609,7 +621,6 @@ async function runRound(
   const isDelete = plan.mode === 'delete'
   const rsc = needsRscReadbackUpgrade(plan)
   const rscLatch: RscReadbackLatch = { probes: 0 }
-  const rbac = plan.witnessMode === 'rbac_setup_free' || input.oracle === 'intra_tenant_rbac_bfla'
   const skipActionReadback =
     plan.mode === 'read' &&
     !(plan.readback
@@ -627,7 +638,8 @@ async function runRound(
   // RBAC delete brackets the probe: a `whitebox_guard` premise binds a post-probe denial, a delete-effect premise
   // (`org_delete`) a pre-probe one; denied (non-2xx) anon exchanges never count as intervening mutations.
   if (!isDelete || rbac) steps.push(['anon_control', anon, null])
-  for (const [arm, frame, persona] of steps) {
+  for (const [arm, rawFrame, persona] of steps) {
+    const frame = arm === 'attacker_probe' ? probe : arm === 'anon_control' ? anon : rawFrame
     if (!frame) {
       const msg = `no protocol-safe ${arm} frame for ${plan.terminal.tpl.decoded.transport} write ${plan.terminal.tpl.operationKey}`
       return fail('readback_unavailable', msg, plan.terminal.tpl.operationKey)
@@ -641,6 +653,24 @@ async function runRound(
         : arm === null
           ? stepCreds(plan, plan.secondaryFk?.victimBaseline, persona)
           : []
+    if (arm === 'privileged_control') {
+      const res = await sendPrivilegedControl({
+        ctx,
+        plan,
+        persona: persona!,
+        control: frame,
+        probe,
+        upfrontControlBindings: upfrontSalt,
+        salt: privSaltBase,
+      })
+      if (isFailure(res)) return res
+      if (res.resalted) {
+        probe = res.probe
+        anon = buildAnon(res.control, res.probe)
+      }
+      arms[arm] = res.fact.exchangeId
+      continue
+    }
     const fact =
       isRb && rsc
         ? await sendRscReadback(ctx, rscLatch, frame, persona, creds)
