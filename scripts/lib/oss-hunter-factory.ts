@@ -15,12 +15,18 @@
  */
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { DockerRunner } from '../../src/server/lab-runner.ts'
+import {
+  LAB_FS_SENTINEL_FILE_ENV,
+  writeLabFsSentinelDescriptor,
+} from '../../src/server/runtime/lab/lab-fs-sentinel-handoff.ts'
 import type {
   LabAirgapVerification,
+  LabFsSentinelMount,
   LabTargetHandle,
   StartLabTargetParams,
 } from '../../src/server/runtime/lab/lab-runner-types.ts'
@@ -172,20 +178,37 @@ function placeTarget(opts: FactoryOptions): Placement {
     : { action: 'wait', reason: parsed.reason ?? 'unknown', source: 'pool-scheduler' }
 }
 
+/**
+ * Run the scan child. The lab's FS sentinels reach it as a host-only 0600 descriptor (`KOVO_LAB_FS_SENTINEL_FILE`,
+ * never the secret itself) that the child adopts only when its primary origin is this lab's origin.
+ */
 function runScan(
   cmd: string,
   handle: LabTargetHandle,
   runId: string,
+  sentinel: LabFsSentinelMount,
 ): { exitCode: number; stdout: string } {
   const rendered = cmd.replaceAll('{origin}', handle.origin).replaceAll('{runId}', runId)
-  const res = spawnSync('sh', ['-c', rendered], {
-    encoding: 'utf8',
-    timeout: SCAN_TIMEOUT_MS,
-    maxBuffer: SCAN_STDOUT_BYTES,
-    env: { ...process.env, KOVO_LAB_ORIGIN: handle.origin, KOVO_LAB_RUN_ID: runId },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  })
-  return { exitCode: res.status ?? FAIL_EXIT, stdout: res.stdout ?? '' }
+  // Inside the 0700 sentinel host dir (only `read` + `write/` are bind-mounted), so it never enters a container.
+  const descriptorPath = join(sentinel.hostDir, 'handoff.json')
+  writeLabFsSentinelDescriptor(descriptorPath, sentinel, handle.origin)
+  try {
+    const res = spawnSync('sh', ['-c', rendered], {
+      encoding: 'utf8',
+      timeout: SCAN_TIMEOUT_MS,
+      maxBuffer: SCAN_STDOUT_BYTES,
+      env: {
+        ...process.env,
+        KOVO_LAB_ORIGIN: handle.origin,
+        KOVO_LAB_RUN_ID: runId,
+        [LAB_FS_SENTINEL_FILE_ENV]: descriptorPath,
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    return { exitCode: res.status ?? FAIL_EXIT, stdout: res.stdout ?? '' }
+  } finally {
+    rmSync(descriptorPath, { force: true })
+  }
 }
 
 /** Live local path: onboard -> optional scan -> post-scan air-gap re-proof -> FS sentinel check -> stop + cleanup. */
@@ -209,7 +232,7 @@ async function scanLocal(
     Object.assign(row, { runId, origin: onboarded.handle.origin, airgap: onboarded.handle.airgap })
     let stdout = ''
     if (opts.scanCmd) {
-      const scan = runScan(opts.scanCmd, onboarded.handle, runId)
+      const scan = runScan(opts.scanCmd, onboarded.handle, runId, onboarded.sentinel)
       stdout = scan.stdout
       row.scanExitCode = scan.exitCode
     }
