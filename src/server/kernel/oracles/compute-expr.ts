@@ -1,6 +1,7 @@
 /**
  * C13-S1 `compute-expr` oracle (pure, sync, fail-closed) for `ssti` / `cmdi` / `code_eval`: two independent
  * host-minted products (>= 6 digits) answered in their own 2xx responses after a clean prior benign control.
+ * C27-W1-K1 `mode: 'stored'`: each challenge is persisted by a store exchange and evaluated on a later render.
  */
 import { foldOutcome, outcomeIsOk, type OutcomeExchange } from '../support/typed-outcome.ts'
 
@@ -29,10 +30,37 @@ export interface ComputeExprControl {
 }
 
 export interface ComputeExprInput {
+  readonly mode?: 'same_exchange'
   readonly vulnClass: ComputeExprVulnClass
   readonly challengeA: ComputeExprChallenge
   readonly challengeB: ComputeExprChallenge
   readonly benignControl: ComputeExprControl
+}
+
+/** Stored/workflow challenge: `storeExchange` persists `expr`; a later same-origin `evalExchange` renders it. */
+export interface ComputeExprStoredChallenge {
+  readonly expr: string
+  readonly factors: readonly [string, string]
+  readonly expected: string
+  readonly storeExchange: ComputeExprExchange
+  readonly evalExchange: ComputeExprExchange
+}
+
+/** Inert literal stored then rendered on the same workflow BEFORE any challenge store (round-trips verbatim). */
+export interface ComputeExprStoredControl {
+  readonly literal: string
+  readonly storeExchange: ComputeExprExchange
+  readonly evalExchange: ComputeExprExchange
+}
+
+export interface ComputeExprStoredInput {
+  readonly mode: 'stored'
+  readonly vulnClass: ComputeExprVulnClass
+  readonly challengeA: ComputeExprStoredChallenge
+  readonly challengeB?: ComputeExprStoredChallenge
+  readonly inertControl?: ComputeExprStoredControl
+  /** Eval-route render captured before any challenge store (must carry neither answer). */
+  readonly baselineRender: ComputeExprExchange
 }
 
 /** Reason code (machine contract) -> fixed human-facing reason. */
@@ -57,6 +85,15 @@ const REASONS = {
   stale_answer_cross_talk: 'earlier response already carries the later answer',
   challenge_unsolved: 'no challenge answer evaluated',
   single_challenge_only: 'only one independent challenge evaluated',
+  origin_mismatch: 'stored mode: every exchange needs one shared http(s) origin',
+  order_violation:
+    'stored mode: baseline + inert control precede challenge stores; store precedes eval',
+  inert_control_missing:
+    'stored mode: inert literal must be stored and rendered verbatim (not reflected)',
+  inert_control_evaluated: 'stored mode: inert control render already carries a challenge answer',
+  answer_in_baseline: 'stored mode: baseline render already carries a challenge answer',
+  eval_request_carries_expr:
+    'stored mode: eval request carries the expression (reflection, not stored)',
 } as const
 
 export type ComputeExprReasonCode = keyof typeof REASONS
@@ -250,7 +287,9 @@ function wellFormedExchange(ex: unknown): ex is ComputeExprExchange {
 }
 
 /** Structural challenge check; returns a reject code or `null`. */
-function challengeDefect(c: ComputeExprChallenge): ComputeExprReasonCode | null {
+function challengeDefect(
+  c: Pick<ComputeExprChallenge, 'expr' | 'factors' | 'expected'>,
+): ComputeExprReasonCode | null {
   const [a, b] = Array.isArray(c.factors) ? c.factors : []
   if (!nonEmpty(c.expr) || !isDigits(c.expected) || typeof a !== 'string' || typeof b !== 'string')
     return 'malformed_input'
@@ -275,8 +314,13 @@ function challengeDefect(c: ComputeExprChallenge): ComputeExprReasonCode | null 
 }
 
 /** Evaluate the `compute_expr` custody differential (first defect wins). */
-export function evaluateComputeExprOracle(input: ComputeExprInput): ComputeExprVerdict {
+export function evaluateComputeExprOracle(
+  input: ComputeExprInput | ComputeExprStoredInput,
+): ComputeExprVerdict {
   if (!input || typeof input !== 'object') return verdict('malformed_input', null)
+  if (input.mode === 'stored') return evaluateStoredComputeExpr(input)
+  if (input.mode !== undefined && input.mode !== 'same_exchange')
+    return verdict('malformed_input', null)
   const { challengeA: A, challengeB: B, benignControl: C } = input
   const vc = VULN_CLASSES.has(input.vulnClass) ? input.vulnClass : null
   const no = (code: ComputeExprReasonCode, ex: ComputeExprExchange): ComputeExprVerdict =>
@@ -328,4 +372,102 @@ export function evaluateComputeExprOracle(input: ComputeExprInput): ComputeExprV
   if (solved.length === 0) return no('challenge_unsolved', A.exchange)
   if (solved.length === 1) return no('single_challenge_only', (solved[0] === A ? B : A).exchange)
   return verdict('confirmed', B.exchange.exchangeId, vc)
+}
+
+const ORIGIN_RE = /^https?:\/\/[^/?#\s@]+$/
+
+/** Lowercased `scheme://host[:port]` or `null` (missing / not a bare http(s) origin). */
+function normOrigin(ex: ComputeExprExchange): string | null {
+  const o = typeof ex.origin === 'string' ? ex.origin.trim().toLowerCase() : ''
+  return ORIGIN_RE.test(o) ? o : null
+}
+
+/** Route shape: method + path segments, digit-bearing (id) segments collapsed so per-object renders match. */
+const routeShape = (ex: ComputeExprExchange): string =>
+  routeKey(ex)
+    .split('/')
+    .map(seg => ([...seg].some(ch => isDigitCode(ch.charCodeAt(0))) ? ':id' : seg))
+    .join('/')
+
+/** Two-step stored/workflow custody differential (first defect wins); witness on confirm is B's eval. */
+function evaluateStoredComputeExpr(input: ComputeExprStoredInput): ComputeExprVerdict {
+  const { challengeA: A, challengeB: B, inertControl: C, baselineRender: base } = input
+  const vc = VULN_CLASSES.has(input.vulnClass) ? input.vulnClass : null
+  const no = (code: ComputeExprReasonCode, ex: ComputeExprExchange | null): ComputeExprVerdict =>
+    verdict(code, ex?.exchangeId ?? null, vc)
+  if (!vc || !A || !wellFormedExchange(A.storeExchange) || !wellFormedExchange(A.evalExchange))
+    return no('malformed_input', null)
+  if (!wellFormedExchange(base)) return no('malformed_input', null)
+  if (!B) return no('single_challenge_only', A.evalExchange)
+  if (!C || !nonEmpty(C.literal)) return no('inert_control_missing', null)
+  const steps = [C, A, B]
+  const exs = [base, ...steps.flatMap(s => [s.storeExchange, s.evalExchange])]
+  if (!exs.every(wellFormedExchange)) return no('malformed_input', null)
+  if (new Set(exs.map(e => e.exchangeId)).size !== exs.length)
+    return no('duplicate_exchange', B.evalExchange)
+  const oversize = exs.find(
+    e => Math.max(responseText(e).length, requestText(e).length) > MAX_BODY_CHARS,
+  )
+  if (oversize) return no('input_over_cap', oversize)
+  for (const c of [A, B]) {
+    const d = challengeDefect(c)
+    if (d) return no(d, c.evalExchange)
+  }
+  const [eA, eB] = [A.expected, B.expected]
+  const operands = new Set([...A.factors, ...B.factors])
+  if (A.expr === B.expr || operands.size !== 4 || eA.includes(eB) || eB.includes(eA))
+    return no('challenge_not_distinct', B.evalExchange)
+  const origin = normOrigin(base)
+  const offOrigin = exs.find(e => origin === null || normOrigin(e) !== origin)
+  if (offOrigin) return no('origin_mismatch', offOrigin)
+  const offRoute =
+    steps.find(s => routeShape(s.storeExchange) !== routeShape(C.storeExchange))?.storeExchange ??
+    exs.find(e => !steps.some(s => s.storeExchange === e) && routeShape(e) !== routeShape(base))
+  if (offRoute) return no('route_mismatch', offRoute)
+  const firstStore = Math.min(A.storeExchange.seq, B.storeExchange.seq)
+  const misordered =
+    steps.find(s => !(s.storeExchange.seq < s.evalExchange.seq))?.evalExchange ??
+    (base.seq < firstStore ? null : base) ??
+    (C.evalExchange.seq < firstStore ? null : C.evalExchange)
+  if (misordered) return no('order_violation', misordered)
+  const answers = [eA, eB]
+  const carries = (ex: ComputeExprExchange, lit: string): boolean =>
+    echoViews(requestText(ex)).some(v => v.includes(lit))
+  const tainted = exs.find(e => answers.some(n => carries(e, n)))
+  if (tainted) return no('answer_in_request', tainted)
+  const unsent = [A, B].find(c => !carries(c.storeExchange, c.expr))
+  if (unsent) return no('challenge_not_sent', unsent.storeExchange)
+  const replayed = [A, B].find(c => carries(c.evalExchange, c.expr))
+  if (replayed) return no('eval_request_carries_expr', replayed.evalExchange)
+  if (
+    answers.some(n => C.literal.includes(n)) ||
+    !carries(C.storeExchange, C.literal) ||
+    carries(C.evalExchange, C.literal) ||
+    !responseText(C.evalExchange).includes(C.literal)
+  )
+    return no('inert_control_missing', C.evalExchange)
+  const notOk = (ex: ComputeExprExchange): boolean => !outcomeIsOk(foldOutcome(ex))
+  const badCtl = [base, C.storeExchange, C.evalExchange].find(notOk)
+  if (badCtl) return no('control_not_ok', badCtl)
+  if (answers.some(n => responseText(base).includes(n))) return no('answer_in_baseline', base)
+  const ctlHit = [C.storeExchange, C.evalExchange].find(e =>
+    answers.some(n => responseText(e).includes(n)),
+  )
+  if (ctlHit) return no('inert_control_evaluated', ctlHit)
+  const failed = [A, B].flatMap(c => [c.storeExchange, c.evalExchange]).find(notOk)
+  if (failed) return no('probe_not_ok', failed)
+  const echoed = [A, B].find(c =>
+    rawExpressionEchoExplainsOutput(responseText(c.evalExchange), c.expr, c.expected),
+  )
+  if (echoed) return no('raw_expression_echoed', echoed.evalExchange)
+  // An answer visible before its own challenge was stored is static/coincidental, not evaluation.
+  const stale = exs.find(e =>
+    [A, B].some(c => e.seq < c.storeExchange.seq && responseText(e).includes(c.expected)),
+  )
+  if (stale) return no('stale_answer_cross_talk', stale)
+  const solved = [A, B].filter(c => containsBoundedNumber(responseText(c.evalExchange), c.expected))
+  if (solved.length === 0) return no('challenge_unsolved', A.evalExchange)
+  if (solved.length === 1)
+    return no('single_challenge_only', (solved[0] === A ? B : A).evalExchange)
+  return verdict('confirmed', B.evalExchange.exchangeId, vc)
 }
