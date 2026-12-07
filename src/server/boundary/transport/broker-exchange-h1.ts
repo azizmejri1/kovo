@@ -35,6 +35,7 @@ import {
 } from './broker-jar.ts'
 import { BrokerH2ExchangeBase } from './broker-exchange-h2.ts'
 import type { Grant, RequestBroker } from './broker.ts'
+import { shouldBlockSessionDestructiveLogout } from './session-destructive-path.ts'
 
 type PreparedHttp = ReturnType<RequestBroker['prepareHttpRequest']>
 type H1Options = Parameters<RequestBroker['executePreparedHttp']>[4]
@@ -468,11 +469,22 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
           'The response could not be followed within the redirect limit.',
         )
       }
+      let nextUrl: URL
       try {
-        s.url = new URL(location, s.url)
+        nextUrl = new URL(location, s.url)
       } catch {
         return this.denyH1Hop(s, req, grant, 'The redirect destination is invalid.')
       }
+      // Never follow a persona-carrying same-origin hop into logout / signout: the 3xx stays the final
+      // recorded exchange so the live persona session is not revoked by a redirect (shared admission predicate).
+      const blockLogoutHop = shouldBlockSessionDestructiveLogout({
+        hasPersona: s.includePersona && nextUrl.origin === s.initialOrigin,
+        pathname: nextUrl.pathname,
+        allowSessionDestructive: req.allowSessionDestructive === true,
+        hasAuthMutation: Boolean(req.authMutation),
+      })
+      if (blockLogoutHop) return
+      s.url = nextUrl
       // Local-lab containment: Tier-3 auto-approval is bound to the isolated lab origin, so a
       // redirect must never carry it to an external host — even if that host was (mis)scoped.
       if (s.localLab && !isLocalLabAutoApprovalOrigin(s.url.origin)) {

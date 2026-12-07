@@ -585,8 +585,13 @@ function evaluateLiveIntraTenantRbac(
       ? inferHostRoleDefiningPremise({ probe, probeReq: probeDec.req, requiredRole: inferredRequiredRole, readbackField: rawMarkerField })
       : null)
   const isDeleteEffect = premise?.kind === 'role_defining_mutation' && (premise.effectKind === 'org_delete' || premise.effectKind === 'owner_invite_or_remove')
+  // A joined `members[].role` in the readback is the role field only when the probe mutates a role or the premise is
+  // role-defining; otherwise (e.g. a `team.update` rename) the readback keeps the marker / default field.
+  const probeMutatesRole = responseHasRoleField(probe.requestBody) || responseHasRoleField(probeDec.req.args)
+  const roleReadback = responseHasRoleField(afterRead?.responseJson) && (probeMutatesRole || premise?.kind === 'role_defining_mutation')
+  const roleChangePremise = premise?.kind === 'role_defining_mutation' && premise.effectKind === 'role_change'
   const readbackField = rawMarkerField
-    ?? (!readbackMarker && !useUnlock && !isDeleteEffect && afterRead && (responseHasRoleField(afterRead.responseJson) || (premise?.kind === 'role_defining_mutation' && premise.effectKind === 'role_change')) ? 'role' : null)
+    ?? (!readbackMarker && !useUnlock && !isDeleteEffect && afterRead && (roleReadback || roleChangePremise) ? 'role' : null)
   const anonExchanges = allExchanges.filter(ex => ex.actorPersona === null)
   const explicitControl = input.controlExchangeId ? allExchanges.find(ex => ex.exchangeId === input.controlExchangeId) : undefined
   const controlExchanges = [...(explicitControl ? [explicitControl] : []),

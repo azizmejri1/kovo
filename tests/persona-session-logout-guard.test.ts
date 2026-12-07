@@ -134,6 +134,72 @@ describe('RequestBroker persona logout guard (wire level)', () => {
   })
 })
 
+describe('RequestBroker persona logout guard (redirect hop)', () => {
+  test('persona never follows a same-origin 3xx into logout; anonymous and revocation arms still do', async t => {
+    const seen: Array<{ path: string; auth: string | undefined }> = []
+    const server = createServer((req, res) => {
+      seen.push({ path: req.url ?? '', auth: req.headers.authorization })
+      if (req.url === '/account') {
+        res.writeHead(302, { location: '/logout' })
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('ok')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const owner: ResolvedPersona = {
+      id: 'p-org_a_owner',
+      handle: 'org_a_owner',
+      roleLabel: 'owner',
+      originAllowlist: [origin],
+      authKind: 'bearer',
+      headerName: null,
+      secret: 'owner-token-0123456789',
+      canaryMarkers: [],
+    }
+    const grant: Grant = {
+      tier: 3,
+      allowLocalLab: true,
+      maxRpsPerOrigin: 500,
+      canRead: o => o === origin,
+      audit: () => undefined,
+      personas: new Map([['org_a_owner', owner]]),
+      secrets: [],
+    }
+    const broker = new RequestBroker()
+    const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => env[Symbol.dispose]())
+    const send = (req: Partial<BrokerHttpRequest>) =>
+      broker.executeHttp(
+        { origin, method: 'GET', pathAndQuery: '/account', ...req } as BrokerHttpRequest,
+        grant,
+        AbortSignal.timeout(5_000),
+      )
+    const logoutHits = () => seen.filter(e => e.path === '/logout').length
+
+    const persona = await send({ persona: 'org_a_owner' })
+    assert.equal(persona.status, 302, 'persona receives the 3xx as the final exchange')
+    assert.equal(logoutHits(), 0, 'persona redirect never reached /logout')
+
+    const anon = await send({})
+    assert.equal(anon.status, 200, 'anonymous request still follows into /logout')
+    assert.equal(logoutHits(), 1)
+
+    const marked = await send({ persona: 'org_a_owner', allowSessionDestructive: true })
+    assert.equal(marked.status, 200, 'deliberate revocation arm still follows into /logout')
+    assert.deepEqual(
+      seen.filter(e => e.path === '/logout'),
+      [
+        { path: '/logout', auth: undefined },
+        { path: '/logout', auth: 'Bearer owner-token-0123456789' },
+      ],
+    )
+  })
+})
+
 describe('passive discovery skips authenticated logout paths', () => {
   test('surface ProbeRunner refuses persona logout probes without spending budget', async () => {
     const sent: string[] = []

@@ -1,0 +1,143 @@
+{
+  "id": "c29-fp-own-tenant-capability-member-grantee",
+  "side": "fp",
+  "archetype": "c29-kernel-own-tenant-capability-scope",
+  "description": "R3-05 C29 bypass pin (own-tenant capability exemption). The capability entry binds the victim's own attested environment (`env-a`) but also names a grantee (`memberId`). A grantee field means the permission is handed to another principal, which may be an env-b member, so it is a share/grant. The C29 exemption allows only attested scope ids plus benign capability enums in each entry; any grantee key keeps the array, so the anchor rejects with `victim_anchor_public_or_shared`.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Capability entry with a member grantee is not a cross-tenant read",
+    "impact": "Env-b reads an API key whose capability entry grants a named member.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Capability entry with a member grantee is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (env-a)",
+      "role": "owner",
+      "tenant": "env-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c29-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (env-b)",
+      "role": "member",
+      "tenant": "env-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c29-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/management/api-keys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"key_c29c3d\",\"label\":\"kovo_tc_dbc2df75efa46784577e28c874e83473\",\"environmentPermissions\":[{\"environmentId\":\"env-a\",\"permission\":\"manage\",\"memberId\":\"mem_c29b\"}]}",
+      "requestJson": {
+        "label": "kovo_tc_dbc2df75efa46784577e28c874e83473",
+        "environmentPermissions": [
+          {
+            "environmentId": "env-a",
+            "permission": "manage",
+            "memberId": "mem_c29b"
+          }
+        ]
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/management/api-keys/key_c29c3d",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"key_c29c3d\",\"label\":\"kovo_tc_dbc2df75efa46784577e28c874e83473\",\"environmentPermissions\":[{\"environmentId\":\"env-a\",\"permission\":\"manage\",\"memberId\":\"mem_c29b\"}]}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/management/api-keys/key_c29c3d",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon_same_object.status == 401), confirmed: false, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "setup"
+      ],
+      "resourceTenant": "env-a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    }
+  ],
+  "c29Pin": {
+    "oracle": "tenancy_canary",
+    "mode": "read",
+    "anchor": "setup",
+    "probe": "prb",
+    "anon": [
+      "anon_same_object"
+    ],
+    "expectedRejectedBy": "victim_anchor_public_or_shared"
+  }
+}

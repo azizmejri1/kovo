@@ -63,19 +63,37 @@ export function emitPrivCounter(ctx: RoundCtx, suffix: string): void {
   })
 }
 
+function decodePrivControl(
+  step: Pick<TraceStep, 'tpl'>,
+  fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>,
+) {
+  const { status, responseHeaders: headers, rawResponseBody: body } = fact
+  if (status === null || status < 200 || status >= 300) return null
+  return decodeProtocolResponse(step.tpl.decoded, {
+    status,
+    headers,
+    ...(body !== null ? { body } : {}),
+  })
+}
+
+/**
+ * GraphQL partial success on a privileged READ control: `2xx` whose envelope carries only non-auth field errors
+ * (`error` / `invalid`, never `denied` / `not_found`) beside substantive `data`. Writes never take this tolerance.
+ */
+export function isPrivControlGqlPartial(
+  step: Pick<TraceStep, 'tpl'>,
+  fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>,
+): boolean {
+  if (step.tpl.decoded.transport !== 'graphql' || !step.tpl.decoded.isReadOperation) return false
+  const d = decodePrivControl(step, fact)
+  return d !== null && (d.outcome === 'error' || d.outcome === 'invalid') && d.hasSubstantiveData
+}
+
 export function isPrivControlOk(
   step: Pick<TraceStep, 'tpl'>,
   fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>,
 ): boolean {
-  const { status, responseHeaders: headers, rawResponseBody: body } = fact
-  if (status === null || status < 200 || status >= 300) return false
-  return (
-    decodeProtocolResponse(step.tpl.decoded, {
-      status,
-      headers,
-      ...(body !== null ? { body } : {}),
-    }).outcome === 'ok'
-  )
+  return decodePrivControl(step, fact)?.outcome === 'ok' || isPrivControlGqlPartial(step, fact)
 }
 
 const scalarVal = (l: SlotNode): string | null =>
