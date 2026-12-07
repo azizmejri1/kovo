@@ -10,6 +10,8 @@ import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts
 import { projectRunFindings, type OperatorTriageOverlay } from '../src/findings-view.ts'
 import { formatUnverifiedLeadsJson, selectStoredLeads, selectUnverifiedLeads } from '../src/server/app/export/leads-export.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
+import { autoCertifyAdvisoriesForRun, runAdvisoryCli } from '../src/server/app/cli/advisory-cli.ts'
+import { loadKnownAdvisoriesFile, type KnownAdvisoryRecord } from '../src/server/app/export/advisory-export.ts'
 import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type SeedSurfaceLead } from '../src/server/engine/index.ts'
 import { Execution, productionTurnTimeouts } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
@@ -53,6 +55,10 @@ export interface CliOptions {
   seedSurfacePath?: string
   /** `--seed-surface-only`: run ONLY the seeded leads (no white-box pre-pass, matrix sweep, browser crawl, or hunters). */
   seedSurfaceOnly: boolean
+  /** `--advisory-out <dir>`: Gate-6 auto-certify + local human-review advisory bundle per confirmed CVSS >= 7.0 finding. */
+  advisoryOut?: string
+  /** `--known-advisories <file>`: offline OSV/GHSA records for the advisory duplicate check (needs --advisory-out). */
+  knownAdvisoriesPath?: string
   help: boolean
 }
 
@@ -116,6 +122,9 @@ export function formatCliHelp(): string {
     '                             brokered verification + the confirmation kernel. Not with --no-llm',
     '  --seed-surface-only        With --seed-surface: probe ONLY the seeded leads (skips white-box pre-pass, matrix sweep,',
     '                             browser crawl, and background hunters) and finish when they settle',
+    '  --advisory-out <dir>       Gate-6 auto-certify + write local GitHub PVR advisory bundles for confirmed',
+    '                             CVSS >= 7.0 findings (human review only; never submitted). See "kovo advisory --help"',
+    '  --known-advisories <file>  Offline OSV/GHSA JSON records for the advisory duplicate check',
     '  -h, --help                 Show this help message',
     '',
     'Exit Codes:',
@@ -297,6 +306,14 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         opts.outputDir = resolve(nextValue(arg, i))
         i++
         break
+      case '--advisory-out':
+        opts.advisoryOut = resolve(nextValue(arg, i))
+        i++
+        break
+      case '--known-advisories':
+        opts.knownAdvisoriesPath = resolve(nextValue(arg, i))
+        i++
+        break
       case '--goal':
         opts.goal = nextValue(arg, i).trim()
         i++
@@ -316,6 +333,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     }
   }
 
+  if (opts.knownAdvisoriesPath && !opts.advisoryOut) throw new Error('--known-advisories requires --advisory-out <dir>.')
   if (opts.seedSurfaceOnly && !opts.seedSurfacePath) throw new Error('--seed-surface-only requires --seed-surface <json>.')
   if (opts.seedSurfacePath && opts.noLlm) throw new Error('--seed-surface drives the agentic engine\'s Lead Market; it cannot be combined with --no-llm.')
   return opts
@@ -721,6 +739,7 @@ export function hardenCliProcess(options?: {
 
 export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   assertCliObjectPrototypeIntegrity()
+  if (argv[0] === 'advisory') return runAdvisoryCli(argv.slice(1))
   let opts: CliOptions
   try {
     opts = parseCliArgs(argv)
@@ -796,6 +815,15 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       console.error(`[kovo] ${err instanceof Error ? err.message : String(err)}`)
       return 1
     }
+  }
+
+  // Offline OSV/GHSA dedupe input: validate fail-fast before touching SQLite.
+  let knownAdvisories: KnownAdvisoryRecord[] | undefined
+  try {
+    knownAdvisories = opts.knownAdvisoriesPath ? loadKnownAdvisoriesFile(opts.knownAdvisoriesPath) : undefined
+  } catch (err) {
+    console.error(`[kovo] --known-advisories: ${err instanceof Error ? err.message : String(err)}`)
+    return 1
   }
 
   mkdirSync(opts.outputDir, { recursive: true, mode: 0o700 })
@@ -969,6 +997,11 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       finalRun = storage.run(runId)
     }
 
+    // Gate-6 auto-certification runs before engine.stop() so the patch workflow still has its backend + lab.
+    const advisory = opts.advisoryOut ? await autoCertifyAdvisoriesForRun({
+      engine, storage, runId, outDir: opts.advisoryOut, ...(knownAdvisories ? { knownAdvisories } : {}),
+    }) : null
+
     await engine.stop()
 
     const detail = storage.runDetail(runId)
@@ -1010,6 +1043,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       sarifPath: sarifOut,
       diffScopes,
       // Stage-ablation runs are NOT full scans; the summary says so explicitly.
+      ...(advisory ? { advisory } : {}),
       ...(seedLeads ? { seedSurface: { leads: seedLeads.length, only: opts.seedSurfaceOnly } } : {}),
     }
     writeFileSync(join(opts.outputDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n', { mode: 0o600 })

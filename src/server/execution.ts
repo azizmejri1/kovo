@@ -101,8 +101,30 @@ export * from './orchestration/assignments/exec-dispatch.ts'
 import { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 import { getExecutionRegistry } from './orchestration/execution-run-lifecycle.ts'
 import { ExecutionScheduling } from './orchestration/execution-scheduling.ts'
+import { cvssV31Severity } from '../shared/cvss-v31.ts'
 
 type Active = ExecActiveJob
+
+/**
+ * Single authoritative Gate-6 advisory band: a runtime-confirmed, non-superseded finding whose calibrated CVSS v3.1
+ * score rates High or Critical (>= 7.0, `cvssV31Severity`). Medium metadata bugs never enter the upstream queue.
+ */
+export function isGate6AdvisoryEligible(f: {
+  status: string; cvssScore?: number | null; supersededByFindingId?: string | null; verificationStatus?: string | null
+}): boolean {
+  if (f.status !== 'confirmed' || f.supersededByFindingId) return false
+  if (f.verificationStatus != null && f.verificationStatus !== 'runtime_confirmed') return false
+  if (typeof f.cvssScore !== 'number' || !Number.isFinite(f.cvssScore)) return false
+  const band = cvssV31Severity(f.cvssScore)
+  return band === 'high' || band === 'critical'
+}
+/** Gate-6 certified patch: the post-patch dynamic retest no longer reproduces and the reviewer did not reject/withhold it. */
+export function isGate6CertifiedPatch(p: Pick<PatchProposal, 'status' | 'dynamicRetestVerdict'> | null | undefined): boolean {
+  return Boolean(p && p.dynamicRetestVerdict === 'fixed' && (p.status === 'draft' || p.status === 'approved'))
+}
+export type Gate6AdvisoryExportResult = { status: 'exported'; bundleId: string; bundleDir: string } | { status: 'skipped'; reason: string }
+/** Local human-review advisory exporter injected by the app layer (`exportAdvisoryBundle`); never an upstream submission. */
+export type Gate6AdvisoryExporter = (certified: { runId: string; findingId: string; patch: PatchProposal }) => Gate6AdvisoryExportResult
 type CoordinatorTask = ExecCoordinatorTask
 
 export function createBroker(options: {
@@ -1079,6 +1101,27 @@ export class Execution extends ExecutionScheduling {
     }
 
     return saved
+  }
+
+  /**
+   * Gate-6 auto-certification for confirmed CVSS >= 7.0 findings (`isGate6AdvisoryEligible`): run the verified patch
+   * workflow (Gate-6 lab retest when a lab is up), then hand the proposal to the configured local advisory exporter.
+   * Below-band findings return `null` untouched; nothing is ever submitted upstream.
+   */
+  async autoCertifyHighSeverityPatch(runId: string, findingId: string, exportBundle: Gate6AdvisoryExporter, signal?: AbortSignal) {
+    const row = findPatchableFindingRow(this.storage, runId, findingId)
+    const cvssScore = row.finding.cvssScore
+    const gate = {
+      status: row.status, cvssScore, supersededByFindingId: row.supersededByFindingId, verificationStatus: row.verificationClass,
+    }
+    if (!isGate6AdvisoryEligible(gate)) return null
+    const patch = await this.runPatchWorkflow(runId, findingId, undefined, signal)
+    const bundle = exportBundle({ runId, findingId, patch })
+    this.safeEvent(runId, 'remediation.gate6.auto_certified', `Gate-6 auto-certification ran for a CVSS ${cvssScore} finding.`, {
+      findingId, cvssScore, patchId: patch.id, patchStatus: patch.status, dynamicRetestVerdict: patch.dynamicRetestVerdict,
+      certified: isGate6CertifiedPatch(patch), bundle: bundle.status === 'exported' ? bundle.bundleId : null, autoSubmitted: false,
+    })
+    return { patch, bundle }
   }
 
   private completeWorker(
