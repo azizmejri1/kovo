@@ -91,6 +91,50 @@ function isWafBlockedExchange(status: number, respHeaders: Record<string, string
 }
 
 /**
+ * `capped_out` / `auditor_missions_incomplete`: a USD or wall-clock cutoff stopped the Code-Auditor mission scheduler
+ * with Tier A/B/C/D missions still unaudited (`auditor.missions_incomplete` events). One gap per cutoff kind.
+ */
+function collectAuditorMissionGaps(
+  runEvents: ReadonlyArray<{ id: number; kind: string; message: string; detail?: Record<string, unknown> | null }>,
+  defaultOrigin: string,
+  secrets: readonly NamedSecret[],
+  zdr: boolean,
+): CoverageGapEntry[] {
+  const byCutoff = new Map<string, { missions: number; eventIds: number[]; tiers: Map<string, number> }>()
+  for (const ev of runEvents) {
+    if (ev.kind !== 'auditor.missions_incomplete') continue
+    const detail = ev.detail ?? {}
+    const cutoff = typeof detail.cutoff === 'string' && detail.cutoff.trim() ? detail.cutoff.trim() : 'budget'
+    const bucket = byCutoff.get(cutoff) ?? { missions: 0, eventIds: [], tiers: new Map<string, number>() }
+    const missions = typeof detail.missions === 'number' && detail.missions > 0 ? Math.floor(detail.missions) : 1
+    bucket.missions += missions
+    bucket.eventIds.push(ev.id)
+    const byTier = detail.byTier && typeof detail.byTier === 'object' ? detail.byTier as Record<string, unknown> : {}
+    for (const [tier, n] of Object.entries(byTier)) {
+      if (typeof n === 'number' && n > 0) bucket.tiers.set(tier, (bucket.tiers.get(tier) ?? 0) + n)
+    }
+    byCutoff.set(cutoff, bucket)
+  }
+  return [...byCutoff].map(([cutoff, b]) => {
+    const tiers = [...b.tiers].sort().map(([tier, n]) => `tier ${tier}=${n}`).join(', ')
+    return {
+      kind: 'capped_out' as const,
+      origin: defaultOrigin,
+      vulnClass: 'all',
+      stage: 'auditor_missions_incomplete',
+      count: b.missions,
+      summary: scrub(
+        `Code auditor left ${b.missions} mission(s) unaudited at the ${cutoff} cutoff${tiers ? ` (${tiers})` : ''}.`,
+        secrets,
+        zdr,
+      ),
+      exchangeIds: [],
+      eventIds: [...new Set(b.eventIds)],
+    }
+  })
+}
+
+/**
  * Derive an honest, structured `CoverageGapReport` from real persisted run telemetry.
  * Every reported gap cites actual exchange IDs, event IDs, or discovered endpoint records.
  */
@@ -402,7 +446,7 @@ export function buildCoverageGapReport(
 
   // 6. capped_out: structured floor/planner cap events keyed per (origin, method, route, class).
   gaps.push(...collectCappedOutGaps({ runEvents, runFacts, inScope, defaultOrigin, secrets, zdr }))
-
+  gaps.push(...collectAuditorMissionGaps(runEvents, defaultOrigin, secrets, zdr))
   // 7. host_skipped: structured host skip / origin quarantine events keyed per (origin, method, route, class).
   const hostSkippedByKey = new Map<string, {
     origin: string
