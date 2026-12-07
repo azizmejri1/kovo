@@ -39,18 +39,55 @@ export interface AgentScriptProofOutcomeInput {
  * Session drift = an authenticated persona whose session demonstrably died: it got a 401 and no 2xx anywhere in the
  * attempt. A persona that also got a 2xx is still live, so its 401 is an access decision (RBAC denial), not drift.
  * Patch retest stays fail-closed independently (`assessRetestHealth` runs over every raw exchange).
+ *
+ * Only shared-session exchanges can witness drift: a `control` arm runs on a separately minted isolated session
+ * (`resolveIsolatedSessionKey`), so its 401 says nothing about the shared persona session. `isDriftWitness` narrows
+ * the witnesses further (e.g. to a non-AuthZ claim's own probe/injection arm); 2xx liveness still counts everywhere.
  */
-export function hasUnrecoveredAuthenticated401(list: readonly ScriptProofExchange[]): boolean {
+export function hasUnrecoveredAuthenticated401(
+  list: readonly ScriptProofExchange[],
+  isDriftWitness: (ex: ScriptProofExchange) => boolean = isSharedSessionExchange,
+): boolean {
   const denied = new Set<string>()
   const live = new Set<string>()
   for (const ex of list) {
     const handle = ex.personaHandle?.trim()
     if (!handle) continue
-    if (ex.status === 401) denied.add(handle)
+    if (ex.status === 401) {
+      if (isSharedSessionExchange(ex) && isDriftWitness(ex)) denied.add(handle)
+    }
     else if (typeof ex.status === 'number' && ex.status >= 200 && ex.status < 300) live.add(handle)
   }
   return [...denied].some(handle => !live.has(handle))
 }
+
+const isSharedSessionExchange = (ex: ScriptProofExchange): boolean => ex.sessionRole !== 'control'
+
+/**
+ * Drift witness for an attempt whose claims are ALL non-AuthZ `ctx.prove.*` claims: only the claims' own
+ * probe/injection exchanges (referenced ids, or a declared `probe` arm). An unrelated 401 elsewhere must not
+ * overwrite the host proof handler's concrete missing evidence (`oob_callback_hit`, `kernel_custody:*`).
+ */
+function nonAuthzProbeArmWitness(
+  claims: readonly Record<string, unknown>[],
+): ((ex: ScriptProofExchange) => boolean) | undefined {
+  if (claims.length === 0 || !claims.every(isNonAuthzProofClaim)) return undefined
+  const ids = new Set<string>()
+  for (const claim of claims) {
+    for (const key of PROBE_ARM_CLAIM_KEYS) {
+      const value = claim[key]
+      for (const id of Array.isArray(value) ? value : [value]) if (typeof id === 'string') ids.add(id)
+    }
+  }
+  return ex => ex.sessionRole === 'probe' || ids.has(ex.exchangeId)
+}
+const PROBE_ARM_CLAIM_KEYS = [
+  'probeExchangeId',
+  'exchangeId',
+  'exchangeIds',
+  'variantExchangeIds',
+  'burstExchangeIds',
+] as const
 
 export function buildAgentScriptProofOutcome(
   input: AgentScriptProofOutcomeInput,
@@ -133,7 +170,10 @@ function unconfirmedOutcome(input: AgentScriptProofOutcomeInput): AgentScriptPro
       att.failures.some(f => f.startsWith('composite_receipt:')),
     )
     const drifted =
-      hasUnrecoveredAuthenticated401(exchanges) ||
+      hasUnrecoveredAuthenticated401(
+        exchanges,
+        nonAuthzProbeArmWitness(latestCapture?.claims ?? []),
+      ) ||
       verdict.attempts.some(att => att.nonceMismatch || !att.signaturesValid)
     const fallbackOrigin =
       exchanges.find(exchange => exchange.sessionRole === 'probe')?.origin ??

@@ -30,7 +30,14 @@ import {
   handleUniversalProve,
   type UniversalProveHost,
 } from '../src/server/verify/rpc/universal-prove-handlers.ts'
-import { hasUnrecoveredAuthenticated401 } from '../src/server/verify/script/agent-script-proof-outcome.ts'
+import { createEgressSanitizer } from '../src/server/boundary/egress/sanitizer.ts'
+import type { VerifyVerdict } from '../src/server/verify/rpc/verify-rpc.ts'
+import {
+  buildAgentScriptProofOutcome,
+  hasUnrecoveredAuthenticated401,
+  type AgentScriptProofOutcomeInput,
+} from '../src/server/verify/script/agent-script-proof-outcome.ts'
+import type { AgentScriptAttemptCapture } from '../src/server/verify/script/agent-script-proof-types.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
 
 const SETTINGS = '/api/v1/admin/settings'
@@ -247,6 +254,117 @@ describe('scoped session-drift detection', () => {
   it('a persona with only 401s is still drift; anonymous 401s never are', () => {
     assert.equal(hasUnrecoveredAuthenticated401([ex('p_high', 200), ex('p_low', 401)]), true)
     assert.equal(hasUnrecoveredAuthenticated401([ex(null, 401), ex('p_low', 200)]), false)
+  })
+})
+
+const roleEx = (persona: string, status: number, sessionRole: string): ScriptProofExchange =>
+  ({ personaHandle: persona, status, sessionRole }) as ScriptProofExchange
+
+describe('control arms never witness shared-session drift', () => {
+  it('a control-only 401 (isolated control session) is not session drift', () => {
+    assert.equal(hasUnrecoveredAuthenticated401([roleEx('p_low', 401, 'control')]), false)
+  })
+  it('an unrecovered 401 on a probe / setup / unlabelled arm is still drift', () => {
+    assert.equal(hasUnrecoveredAuthenticated401([roleEx('p_low', 401, 'probe')]), true)
+    assert.equal(hasUnrecoveredAuthenticated401([roleEx('p_low', 401, 'setup')]), true)
+    assert.equal(hasUnrecoveredAuthenticated401([ex('p_low', 401)]), true)
+  })
+})
+
+type DriftRow = { id: string; persona: string; status: number; role: string; op?: string }
+
+/** Unconfirmed `oracle_failed` outcome over a real host fact log (no live network). */
+function driftOutcome(rows: DriftRow[], claims: Record<string, unknown>[], missing: string[]) {
+  const log = new HostFactLog()
+  for (const r of rows) {
+    log.recordExchange({
+      exchangeId: r.id,
+      ...(r.op ? { op: r.op } : {}),
+      origin: 'http://app.test',
+      method: 'POST',
+      pathAndQuery: '/api/v1/fetch',
+      status: r.status,
+      requestHeaders: {},
+      responseHeaders: { 'content-type': 'application/json' },
+      rawResponseBody: '{}',
+      actor: r.persona,
+      sessionRole: r.role,
+    } as Parameters<HostFactLog['recordExchange']>[0])
+  }
+  const cap = {
+    claims,
+    transcript: { size: 0, list: () => [] },
+    factLog: log,
+    hostTranscript: null,
+    composites: [],
+    evaluateSingleHop: () => ({ confirmed: false, reason: 'n/a', singleHop: null }),
+    title: null,
+    severity: null,
+    description: null,
+  } as unknown as AgentScriptAttemptCapture
+  const attempt = {
+    attempt: 1 as const, nonce: 'n', exitCode: 0, durationMs: 1, oraclePassed: false, failures: [], claimCount: 1,
+    exchangeCount: rows.length, transcriptDigest: 'd', signaturesValid: true, causal: [], title: null,
+    nonceMismatch: false, rejectedBy: 'oob', missingEvidence: missing, transcriptSummary: [],
+  }
+  const verdict: VerifyVerdict = {
+    confirmed: false, reason: 'oracle_failed', detail: 'Verification oracle rejected the claims.',
+    attempts: [attempt], disagreements: [], claimTitle: null, rejectedBy: 'oob', missingEvidence: missing,
+    transcriptSummary: [],
+  }
+  const input: AgentScriptProofOutcomeInput = {
+    params: { targetOrigins: ['http://app.test'] } as unknown as AgentScriptProofOutcomeInput['params'],
+    verdict,
+    attempts: new Map([[1, cap]]),
+    a1: cap,
+    a2: undefined,
+    latestCapture: cap,
+    workerSanitizer: createEgressSanitizer(),
+    transcriptDigests: [],
+    sealedCapabilities: [],
+    transcriptRecords: [],
+    hostTranscript: null,
+  }
+  return buildAgentScriptProofOutcome(input).verdict
+}
+
+describe('Mode-D non-AuthZ prove.oob keeps its diagnostics over unrelated 401s', () => {
+  const oobClaim = { kind: 'oob', exchangeId: 'mint', expectHit: true }
+  const mint: DriftRow = { id: 'mint', persona: 'p_low', status: 200, role: 'setup', op: 'oob' }
+  const missing = ['oob_callback_hit']
+
+  it('control-only 401 does not relabel the oob failure session_drifted', () => {
+    const v = driftOutcome(
+      [{ id: 'ctl', persona: 'p_high', status: 401, role: 'control' }],
+      [oobClaim],
+      missing,
+    )
+    assert.equal(v.confirmed, false)
+    assert.equal(v.reason, 'oracle_failed')
+    assert.deepEqual(v.missingEvidence, ['oob_callback_hit'])
+  })
+
+  it('an unrelated (non-probe-arm) 401 preserves oob_callback_hit instead of session_drifted', () => {
+    const v = driftOutcome(
+      [{ id: 'side', persona: 'p_high', status: 401, role: 'setup' }, { ...mint, persona: 'p_low' }],
+      [oobClaim],
+      missing,
+    )
+    assert.equal(v.confirmed, false)
+    assert.equal(v.reason, 'oracle_failed')
+    assert.notEqual(v.reason, 'session_drifted')
+    assert.deepEqual(v.missingEvidence, ['oob_callback_hit'])
+    assert.match(v.detail, /missing-evidence: oob_callback_hit/)
+  })
+
+  it('an unrecovered injection/probe-arm 401 with no 2xx is still session_drifted', () => {
+    const v = driftOutcome(
+      [{ id: 'inj', persona: 'p_low', status: 401, role: 'probe' }],
+      [oobClaim],
+      missing,
+    )
+    assert.equal(v.confirmed, false)
+    assert.equal(v.reason, 'session_drifted')
   })
 })
 
