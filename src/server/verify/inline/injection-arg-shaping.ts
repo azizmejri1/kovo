@@ -3,6 +3,7 @@
  *   - Canonical expression placeholder normalization (raw + percent-encoded `{{expr}}` / `{{operandA}}` / `{{operandB}}`)
  *   - Query-string `#` -> `%23` encoding so URL parsing never silently truncates template probes at `#`
  *   - `params` -> `query` alias promotion and top-level / `request` shared `query` inheritance
+ *   - Path-segment `{{expr}}` shaping for path-routed template engines (`/render/{{expr}}` -> `/render/<literal>`)
  *   - Single-template auto-control expansion (Form 1: omitted `control`; Form 2: top-level/template request;
  *     Form 3: bare scalar `control` literal) strictly fail-closed on != 1 placeholder leaf
  *   - Zero-conflict absent dispatch-guard alignment on query arms (leaves any conflict/extra key/body mismatch untouched)
@@ -264,6 +265,11 @@ type ExprPlaceholderLeaf =
   | { readonly kind: 'query_array'; readonly key: string; readonly index: number }
   | { readonly kind: 'path_query'; readonly pathKey: string | null; readonly entryIndex: number }
   | {
+      readonly kind: 'path_segment'
+      readonly pathKey: string | null
+      readonly segmentIndex: number
+    }
+  | {
       readonly kind: 'json'
       readonly bodyKey: BodyKey
       readonly wasString: boolean
@@ -320,7 +326,13 @@ function scanPathString(
 ): void {
   const qIdx = rawPath.indexOf('?')
   const basePath = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath
-  if (hasCanonicalExprPlaceholder(basePath)) out.push({ kind: 'unsupported' })
+  // Path-routed template engines (`/render/{{expr}}`): the placeholder may own one path segment safely.
+  const segments = basePath.split('/')
+  for (let idx = 0; idx < segments.length; idx += 1) {
+    if (hasCanonicalExprPlaceholder(segments[idx]!)) {
+      out.push({ kind: 'path_segment', pathKey, segmentIndex: idx })
+    }
+  }
   if (qIdx < 0) return
   const entries = [...new URLSearchParams(rawPath.slice(qIdx + 1)).entries()]
   for (let idx = 0; idx < entries.length; idx += 1) {
@@ -407,6 +419,17 @@ function replaceQueryEntryInPath(rawPath: string, entryIndex: number, literal: s
   return `${basePath}?${new URLSearchParams(entries).toString()}`
 }
 
+function replacePathSegmentInPath(rawPath: string, segmentIndex: number, literal: string): string {
+  const qIdx = rawPath.indexOf('?')
+  const basePath = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath
+  const suffix = qIdx >= 0 ? rawPath.slice(qIdx) : ''
+  const segments = basePath.split('/')
+  if (segmentIndex < 0 || segmentIndex >= segments.length) return rawPath
+  if (!hasCanonicalExprPlaceholder(segments[segmentIndex]!)) return rawPath
+  segments[segmentIndex] = encodeURIComponent(literal)
+  return `${segments.join('/')}${suffix}`
+}
+
 function replaceSingleLeaf(
   arm: unknown,
   leaf: ExprPlaceholderLeaf,
@@ -414,9 +437,11 @@ function replaceSingleLeaf(
 ): unknown | null {
   if (leaf.kind === 'unsupported') return null
   if (typeof arm === 'string') {
-    return leaf.kind === 'path_query' && leaf.pathKey === null
-      ? replaceQueryEntryInPath(arm, leaf.entryIndex, literal)
-      : null
+    if (leaf.kind === 'path_query' && leaf.pathKey === null)
+      return replaceQueryEntryInPath(arm, leaf.entryIndex, literal)
+    if (leaf.kind === 'path_segment' && leaf.pathKey === null)
+      return replacePathSegmentInPath(arm, leaf.segmentIndex, literal)
+    return null
   }
   const rec = asPlainRecord(arm)
   if (!rec) return null
@@ -436,6 +461,17 @@ function replaceSingleLeaf(
       literal,
     )
     return clone
+  }
+  if (leaf.kind === 'path_segment') {
+    if (leaf.pathKey) {
+      clone[leaf.pathKey] = replacePathSegmentInPath(
+        String(clone[leaf.pathKey]),
+        leaf.segmentIndex,
+        literal,
+      )
+      return clone
+    }
+    return null
   }
   if (leaf.kind === 'json') {
     const root = leaf.wasString ? parseJsonSafe(clone[leaf.bodyKey]) : clone[leaf.bodyKey]

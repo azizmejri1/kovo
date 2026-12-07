@@ -48,6 +48,13 @@ import {
 import { evaluateTimingDose, type TimingDoseInput } from '../../kernel/oracles/timing-dose.ts'
 import type { TranscriptStore } from '../../verify-claims.ts'
 import { parseJsonSafe } from './verify-prove-handlers-shared.ts'
+import {
+  runUploadBrowserChoreo,
+  shapeBrowserExecCustodyFromUpload,
+  type RunUploadBrowserChoreoArgs,
+  type UploadBrowserChoreoEvidence,
+  type UploadBrowserChoreoResult,
+} from './upload-browser-choreo.ts'
 
 export type NonAuthzOracleFamily =
   | 'compute_expr'
@@ -467,11 +474,22 @@ export interface CustodyBrowserTrace {
   readonly origin: string
   readonly timestampMs?: number
   readonly actorPersona?: string | null
+  /**
+   * Optional host-recorded upload→render choreography evidence (C27 W0D). Live scans that ran
+   * `runUploadBrowserChoreo` attach it here so this custody shape claims the real per-run sink nonce,
+   * binding install/invocation, witnesses and clean twin instead of a nonce-less placeholder.
+   */
+  readonly upload?: UploadBrowserChoreoEvidence | null
 }
 
 /**
- * Shape the browser-exec request for one adjudicated trace. The trace records sink names only: no isolated
- * binding install, no per-run sink nonce, no witness record and no clean-twin navigation, so none is claimed.
+ * Shape the browser-exec request for one adjudicated trace.
+ *
+ * With host-recorded upload→render evidence (run-bound, same origin) the REAL per-run sink nonce, binding
+ * install/invocation, sink witnesses and same-page clean twin are shaped by
+ * {@link shapeBrowserExecCustodyFromUpload}. Without it the trace only records sink names: no isolated binding
+ * install, no per-run sink nonce and no clean-twin navigation, so none is claimed (the kernel rejects fail-closed
+ * naming the missing custody) — the dead `nonce: ''` stub is never presented as custody.
  */
 export function browserExecCustodyRequest(args: {
   readonly runId: string
@@ -480,6 +498,14 @@ export function browserExecCustodyRequest(args: {
   readonly pathAndQuery: string
   readonly trace: CustodyBrowserTrace
 }): NonAuthzCustodyRequest {
+  const upload = args.trace.upload
+  if (
+    upload &&
+    upload.runId === args.runId &&
+    normalizeCustodyOrigin(upload.targetOrigin) === normalizeCustodyOrigin(args.targetOrigin)
+  ) {
+    return shapeBrowserExecCustodyFromUpload(upload)
+  }
   const at = args.trace.timestampMs ?? Number.NaN
   const vulnClass = BROWSER_EXEC_CLASSES.has(args.vulnClass) ? args.vulnClass : 'xss_dom'
   return {
@@ -504,6 +530,24 @@ export function browserExecCustodyRequest(args: {
       },
       cleanTwin: null,
     },
+  }
+}
+
+/**
+ * Live upload→render custody seam: run the Playwright choreography once and return its host evidence, shaped
+ * `browser_exec` request and structured event (the caller relays the request through the untouched kernel).
+ */
+export async function uploadBrowserExecCustodyRequest(
+  args: RunUploadBrowserChoreoArgs,
+): Promise<UploadBrowserChoreoResult> {
+  return runUploadBrowserChoreo(args)
+}
+
+const normalizeCustodyOrigin = (value: string): string => {
+  try {
+    return new URL(value).origin
+  } catch {
+    return value.trim().toLowerCase()
   }
 }
 

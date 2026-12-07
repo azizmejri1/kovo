@@ -26,19 +26,35 @@ import {
 
 const maxMultipartBytes = 256 * 1024
 const maxMultipartParts = 16
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
 export const crossOriginSensitiveHeaders: ReadonlySet<string> = CREDENTIAL_HEADERS
 const postToGetContentHeaders = new Set(['content-type', 'content-encoding', 'content-length'])
 
+/** Strictly decode one `contentBase64` payload (canonical base64 only; never a lossy re-encode). */
+function decodeBinaryPart(part: BrokerMultipartPart, index: number): Buffer | null {
+  if (part.contentBase64 === undefined) return null
+  const raw = part.contentBase64.trim()
+  if (!raw || !BASE64_RE.test(raw)) {
+    throw new BrokerDenied(`Invalid multipart contentBase64 encoding on part ${index}.`)
+  }
+  const bytes = Buffer.from(raw, 'base64')
+  if (bytes.length === 0 || bytes.toString('base64') !== raw) {
+    throw new BrokerDenied(`Invalid multipart contentBase64 payload on part ${index}.`)
+  }
+  return bytes
+}
+
 export function encodeMultipartParts(parts: readonly BrokerMultipartPart[]): {
   contentType: string
-  body: string
+  body: string | Buffer
 } {
   if (parts.length === 0 || parts.length > maxMultipartParts) {
     throw new BrokerDenied(`multipartParts must contain between 1 and ${maxMultipartParts} parts.`)
   }
+  const binaries: Array<Buffer | null> = []
   let totalBytes = 0
-  for (const part of parts) {
+  for (const [index, part] of parts.entries()) {
     if (!part.name || /[\r\n\0"]/.test(part.name) || part.name.length > 128) {
       throw new BrokerDenied('Invalid multipart part name.')
     }
@@ -48,35 +64,52 @@ export function encodeMultipartParts(parts: readonly BrokerMultipartPart[]): {
     if (!part.contentType || /[\r\n\0]/.test(part.contentType) || part.contentType.length > 128) {
       throw new BrokerDenied('Invalid multipart contentType.')
     }
-    const serialized = `${part.name}\n${part.filename ?? ''}\n${part.contentType}\n${part.content}`
+    const binary = decodeBinaryPart(part, index)
+    if ((binary === null) === (part.content === undefined)) {
+      throw new BrokerDenied('Multipart part requires exactly one of content or contentBase64.')
+    }
+    binaries.push(binary)
+    const text = binary ? `${binary.toString('utf8')}\n${binary.toString('latin1')}` : part.content!
+    const serialized = `${part.name}\n${part.filename ?? ''}\n${part.contentType}\n${text}`
     if (hasDestructiveContent(serialized)) {
       throw new BrokerDenied('Multipart upload blocked by Kovo destructive-payload denylist.')
     }
     if (containsWebshellSignature(serialized)) {
       throw new BrokerDenied('Multipart upload blocked by Kovo webshell signature filter.')
     }
-    totalBytes += Buffer.byteLength(part.content, 'utf8')
+    totalBytes += binary ? binary.byteLength : Buffer.byteLength(part.content!, 'utf8')
     if (totalBytes > maxMultipartBytes) {
       throw new BrokerDenied(`Multipart upload exceeds Kovo 256 KiB limit (${totalBytes} bytes).`)
     }
   }
 
   const boundary = `----KovoBoundary${randomBytes(12).toString('hex')}`
-  const chunks: string[] = []
-  for (const part of parts) {
-    chunks.push(`--${boundary}\r\n`)
+  const headerOf = (part: BrokerMultipartPart): string => {
     const disposition = part.filename
       ? `Content-Disposition: form-data; name="${part.name}"; filename="${part.filename}"\r\n`
       : `Content-Disposition: form-data; name="${part.name}"\r\n`
-    chunks.push(disposition)
-    chunks.push(`Content-Type: ${part.contentType}\r\n\r\n`)
-    chunks.push(part.content)
-    chunks.push('\r\n')
+    return `--${boundary}\r\n${disposition}Content-Type: ${part.contentType}\r\n\r\n`
   }
-  chunks.push(`--${boundary}--\r\n`)
+  const hasBinary = binaries.some(b => b !== null)
+  if (!hasBinary) {
+    const chunks: string[] = []
+    for (const part of parts) {
+      chunks.push(headerOf(part), part.content!, '\r\n')
+    }
+    chunks.push(`--${boundary}--\r\n`)
+    return { contentType: `multipart/form-data; boundary=${boundary}`, body: chunks.join('') }
+  }
+  // Binary parts are serialized as raw bytes (a Buffer body), never re-encoded through UTF-8.
+  const chunks: Buffer[] = []
+  for (const [index, part] of parts.entries()) {
+    chunks.push(Buffer.from(headerOf(part), 'utf8'))
+    const binary = binaries[index]
+    chunks.push(binary ?? Buffer.from(part.content!, 'utf8'), Buffer.from('\r\n', 'utf8'))
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'))
   return {
     contentType: `multipart/form-data; boundary=${boundary}`,
-    body: chunks.join(''),
+    body: Buffer.concat(chunks),
   }
 }
 

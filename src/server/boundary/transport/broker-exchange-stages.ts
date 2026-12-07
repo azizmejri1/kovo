@@ -642,7 +642,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
     s: ExchangeHopState,
     grant: Grant,
     method: BrokerHttpRequest['method'],
-    body: string | undefined,
+    body: string | Buffer | undefined,
   ): void {
     if (s.jar) {
       const jarDelta = this.storeJarCookiesAndCsrf(
@@ -652,7 +652,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
         s.obs.mediaType,
         s.vaultCookies,
         this.options.storage ?? grant.storage,
-        this.isMutatingMethod(method, body),
+        this.isMutatingMethod(method, typeof body === 'string' ? body : undefined),
       )
       s.extraSecrets.push(...jarDelta.retiredSecrets, ...jarDelta.transientSecrets)
     }

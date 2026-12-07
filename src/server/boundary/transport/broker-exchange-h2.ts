@@ -224,7 +224,8 @@ export abstract class BrokerH2ExchangeBase extends BrokerExchangeStagesBase {
           options: {
             method: req.method,
             headers: s.outboundHeaders,
-            body: s.prepared.preparedBody,
+            // Same single bridge as H1: a Buffer binary multipart body is written verbatim by the dialer.
+            body: s.prepared.preparedBody as string | undefined,
             maxBodyBytes: maxResponseBytes,
             readBody: true,
             rejectUnauthorized: this.options.rejectUnauthorized ?? true,
