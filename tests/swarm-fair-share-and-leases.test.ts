@@ -389,10 +389,10 @@ describe('Gate-A blueprint admission', () => {
       maxTotalTurns: 200,
       onEvent: (kind, detail) => void events.push([kind, detail]),
     })
-    const rejected = events.filter(([k]) => k === 'swarm.code_auditor.blueprint_gate_a_rejected')
+    const gated = events.filter(([k]) => k === 'swarm.blueprint_gate.evaluated')
     assert.deepEqual(
-      rejected.map(([, d]) => d.reason),
-      ['UNREAD_SINK_FILE'],
+      gated.map(([, d]) => d.reason ?? 'admitted'),
+      ['admitted', 'UNREAD_SINK_FILE'],
     )
     assert.equal(hunts.length, 1, 'only the read-anchored blueprint reached a hunter')
     assert.equal(result.blueprintVerification.launched, 1)

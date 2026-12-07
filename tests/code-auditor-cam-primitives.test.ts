@@ -39,6 +39,7 @@ import {
 import { runFlashSkeptic, type SkepticLlmPort } from '../src/server/engine/code-auditor-skeptic.ts'
 import { pairNextActionOnDemand } from '../src/server/engine/next-action-on-demand.ts'
 import { mintVariantSweepMission } from '../src/server/engine/code-auditor-variant-mission.ts'
+import { CODE_AUDITOR_POOL_BOUNDS } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeCallSite } from '../src/server/discovery/graph/code-graph-port.ts'
 
 const route = (
@@ -237,18 +238,9 @@ describe('elastic mission scheduler', () => {
     assert.equal(missionWorkerCap(undefined), 2)
     assert.equal(missionWorkerCap(10), 3)
     assert.equal(missionWorkerCap(100), 8)
-    assert.equal(
-      missionCoverageMet({ assignedTargets: 4, checkedTargets: 3, turnsUsed: 2, costUsd: 0 }),
-      true,
-    )
-    assert.equal(
-      missionCoverageMet({ assignedTargets: 4, checkedTargets: 2, turnsUsed: 2, costUsd: 0 }),
-      false,
-    )
-    assert.equal(
-      missionCoverageMet({ assignedTargets: 4, checkedTargets: 0, turnsUsed: 24, costUsd: 0 }),
-      true,
-    )
+    assert.equal(missionCoverageMet({ assignedTargets: 4, checkedTargets: 3, turnsUsed: 2 }), true)
+    assert.equal(missionCoverageMet({ assignedTargets: 4, checkedTargets: 2, turnsUsed: 2 }), false)
+    assert.equal(missionCoverageMet({ assignedTargets: 4, checkedTargets: 0, turnsUsed: 24 }), true)
   })
 
   it('pauses on the HIGH watermark, resumes at LOW, and respects <= 30% of governor permits', async () => {
@@ -382,12 +374,10 @@ describe('two-gate blueprint admission', () => {
     assert.equal(!dead.admitted && dead.reason, 'DEAD_MODULE')
   })
 
-  it('Gate A enriches captureId and saturates at 3 unconfirmed blueprints per root cause', () => {
-    const s = state({
-      captureFor: (m, e) => (m === 'PATCH' && e === '/items/:id' ? 'cap-1' : undefined),
-    })
+  it('Gate A normalizes the sink path and saturates at 3 unconfirmed blueprints per root cause', () => {
+    const s = state()
     const first = admitBlueprintGateA(candidate({ sinkFile: './src/items/handler.ts' }), s)
-    assert.ok(first.admitted && first.enriched && first.blueprint.captureId === 'cap-1')
+    assert.ok(first.admitted)
     assert.equal(first.admitted && first.blueprint.sinkFile, 'src/items/handler.ts')
     assert.ok(admitBlueprintGateA(candidate({ endpoint: '/items/:id/a' }), s).admitted)
     assert.ok(admitBlueprintGateA(candidate({ endpoint: '/items/:id/b' }), s).admitted)
@@ -527,6 +517,27 @@ describe('on-demand Next-Action pairing', () => {
     )
     assert.equal(!already.paired && already.reason, 'already_paired')
   })
+
+  it('a chunk fetch budget cut reports truncation, and failed fetches are counted (never export_not_found)', async () => {
+    const refs = Array.from(
+      { length: 20 },
+      (_, i) => `<script src="/_next/static/chunks/c${i}.js"></script>`,
+    )
+    const many = await pairNextActionOnDemand(
+      { origin: 'http://app.test', page: '/settings', exportName: 'saveSettings' },
+      {
+        fetchText: async url =>
+          url.endsWith('/settings')
+            ? { status: 200, text: `<html>${refs.join('')}</html>` }
+            : url.endsWith('c0.js')
+              ? undefined
+              : { status: 503, text: '' },
+      },
+    )
+    assert.ok(!many.paired)
+    assert.equal(many.reason, 'chunk_budget_exhausted')
+    assert.ok(many.unsearchedChunks > 0 && many.failedFetches === many.fetches - 1)
+  })
 })
 
 describe('Tier-D variant sweep missions', () => {
@@ -564,12 +575,14 @@ describe('Tier-D variant sweep missions', () => {
       helperSymbol: 'loadRecord',
     }
     const res = mintVariantSweepMission(seed, surface, graph, minted)
-    assert.equal(res.mission?.tier, 'D')
-    assert.equal(res.mission?.targets.length, 2, 'the confirmed site itself is excluded')
-    assert.ok(res.mission!.files.includes('packages/rpc/src/routers/items.ts'))
-    assert.ok(res.mission!.targets.some(t => t.method === 'POST' || t.method === 'GET'))
+    const [mission] = res.missions
+    assert.equal(res.missions.length, 1)
+    assert.equal(mission?.tier, 'D')
+    assert.equal(mission?.targets.length, 2, 'the confirmed site itself is excluded')
+    assert.ok(mission!.files.includes('packages/rpc/src/routers/items.ts'))
+    assert.ok(mission!.targets.some(t => t.method === 'POST' || t.method === 'GET'))
     const plan = planCodeAuditorMissions({ entries: [] }, surface)
-    assert.ok(plan.missions.every(m => m.priority < res.mission!.priority))
+    assert.ok(plan.missions.every(m => m.priority < mission!.priority))
     assert.equal(mintVariantSweepMission(seed, surface, graph, minted).reason, 'duplicate')
     const guardSeed = {
       kind: 'guard_contract' as const,
@@ -582,7 +595,7 @@ describe('Tier-D variant sweep missions', () => {
       },
     }
     const viaGuard = mintVariantSweepMission(guardSeed, surface, graph, minted)
-    assert.equal(viaGuard.mission?.targets.length, 3)
+    assert.equal(viaGuard.missions[0]?.targets.length, 3)
     const none = mintVariantSweepMission(
       { ...guardSeed, contract: { ...guardSeed.contract, guardSymbol: 'nobody' } },
       surface,
@@ -590,5 +603,41 @@ describe('Tier-D variant sweep missions', () => {
       minted,
     )
     assert.equal(none.reason, 'no_callers')
+  })
+
+  it('packs every call site past one mission bound into further Tier-D missions, reporting the ceiling overflow', () => {
+    const per = CODE_AUDITOR_MISSION_BOUNDS.opsPerMission
+    const ceiling = CODE_AUDITOR_POOL_BOUNDS.maxVariantMissionsPerSeed
+    const sites = per * ceiling + 5
+    const many = Array.from({ length: sites }, (_, i): CodeCallSite => ({
+      callee: 'loadRecord',
+      language: 'typescript',
+      file: `packages/rpc/src/routers/r${String(i).padStart(4, '0')}.ts`,
+      line: 7,
+    }))
+    const seed = {
+      kind: 'finding' as const,
+      vulnClass: 'idor',
+      sinkFile: 'apps/api/src/modules/alpha/alpha.repo.ts',
+      sinkLine: 40,
+      helperSymbol: 'loadRecord',
+    }
+    const res = mintVariantSweepMission(seed, surface, { findCallers: () => many }, new Set())
+    assert.equal(res.missions.length, ceiling)
+    assert.equal(new Set(res.missions.map(m => m.id)).size, ceiling, 'mission ids stay unique')
+    assert.equal(res.missions.flatMap(m => m.targets).length, per * ceiling)
+    assert.equal(res.overflowCallSites, 5, 'sites past the registered ceiling are reported')
+    const small = mintVariantSweepMission(
+      { ...seed, sinkFile: 'other.ts' },
+      surface,
+      { findCallers: () => many.slice(0, per + 1) },
+      new Set(),
+    )
+    assert.deepEqual(
+      small.missions.map(m => m.targets.length),
+      [per, 1],
+      'the 17th call site rides a second mission instead of being dropped',
+    )
+    assert.equal(small.overflowCallSites, 0)
   })
 })

@@ -153,7 +153,6 @@ describe('finite work-class turn leases', () => {
     })
     s = run(createTurnLeaseState({ module: 'bp/b1' }), 5)
     s = advanceTurnLease(s, { kind: 'verify', confirmed: true })
-    s = advanceTurnLease(s, { kind: 'cross_actor_anomaly', novel: true })
     s = advanceTurnLease(s, { kind: 'verify', confirmed: true })
     assert.equal(
       turnLeaseLimit(s),
@@ -164,10 +163,10 @@ describe('finite work-class turn leases', () => {
     s = run(s, 1)
     assert.equal(evaluateTurnLease(s, {}, trace).reason, 'lease_exhausted')
     const stale = advanceTurnLease(createTurnLeaseState({ module: 'bp/b2' }), {
-      kind: 'cross_actor_anomaly',
-      novel: false,
+      kind: 'verify',
+      confirmed: false,
     })
-    assert.equal(stale.renewed, false, 'a repeat anomaly is not progress')
+    assert.equal(stale.renewed, false, 'a non-confirming verdict is not progress')
     assert.equal(trace.get('swarm.scheduler.lease_yielded'), 2)
   })
 

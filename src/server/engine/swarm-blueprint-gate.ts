@@ -3,13 +3,12 @@
  * `code-auditor-skeptic.ts`). Deterministic, allocation-light, no I/O (< 1 ms per candidate):
  *
  *   1. Read-anchor: the blueprint's `sinkFile` must be a repo-relative path inside `repoDir` that the auditor actually
- *      read this session (`state.readFiles`), and `sinkLine` must fall inside the file's known line count
- *      (`UNREAD_SINK_FILE` / `SINK_OUTSIDE_REPO` / `SINK_LINE_OUT_OF_BOUNDS`).
+ *      read this session (`state.readFiles`), and `sinkLine` must fall inside the file's line count as the auditor's
+ *      `read_source` reported it (`UNREAD_SINK_FILE` / `SINK_OUTSIDE_REPO` / `SINK_LINE_OUT_OF_BOUNDS`).
  *   2. Dead-module filter: the endpoint's live module only ever answered 404 (`DEAD_MODULE`).
- *   3. Wire auto-enrichment: a captured live exchange for `(method, endpoint)` stamps its `captureId`.
- *   4. Root-cause saturation: at most `maxUnconfirmedPerRootCause` unconfirmed blueprints per `(sinkFile, vulnClass)`
+ *   3. Root-cause saturation: at most `maxUnconfirmedPerRootCause` unconfirmed blueprints per `(sinkFile, vulnClass)`
  *      (`ROOT_CAUSE_SATURATED`); a live confirmation releases its slot.
- *   5. Clean-twin damper: a `(sinkFile, vulnClass)` the live hunter already refuted (`RefutedBlueprintPattern`) is
+ *   4. Clean-twin damper: a `(sinkFile, vulnClass)` the live hunter already refuted (`RefutedBlueprintPattern`) is
  *      rejected `ROOT_CAUSE_REFUTED` unless the auditor cites a NEW `guardFile` or `evidenceKind`.
  *
  * Gate A never decides a finding; it only bounds which leads the live hunters spend permits on.
@@ -28,7 +27,6 @@ export interface BlueprintCandidate {
   readonly sinkLine?: number
   readonly guardFile?: string
   readonly evidenceKind?: string
-  readonly captureId?: string
   readonly emittedBy: string
 }
 
@@ -64,7 +62,6 @@ export type BlueprintGateAResult =
       readonly admitted: true
       readonly blueprint: BlueprintCandidate
       readonly rootCauseKey: string
-      readonly enriched: boolean
     }
   | { readonly admitted: false; readonly reason: BlueprintGateAReason; readonly detail: string }
 
@@ -72,12 +69,10 @@ export interface BlueprintGateAState {
   readonly repoDir: string
   /** Repo-relative paths the auditor read this session (leading `./` tolerated). */
   readonly readFiles: ReadonlySet<string>
-  /** Known line counts of read files (absent = line bounds unchecked beyond `>= 1`). */
+  /** Line counts of read files (`read_source` `totalLines`; a file without one is bounded below only). */
   readonly fileLineCounts?: ReadonlyMap<string, number>
   /** `swarmModuleIsDead` bound to the run's observations. */
   readonly isDeadEndpoint?: (origin: string, endpoint: string) => boolean
-  /** Captured live wire for `(method, endpoint)` (`CapturedWireVault` lookup). */
-  readonly captureFor?: (method: string, endpoint: string) => string | undefined
   readonly ledger: BlueprintGateLedger
 }
 
@@ -144,13 +139,22 @@ export class BlueprintGateLedger {
     this.units.set(claimKey, { rootCauseKey, pattern })
   }
 
-  /** A blueprint hunter settled: a confirmation or a live refutation releases the slot; a refutation damps it. */
-  noteOutcome(claimKey: string, outcome: BlueprintVerificationOutcome): void {
+  /**
+   * A blueprint hunter settled: a confirmation or a live refutation releases the slot; a refutation damps it. Returns
+   * the pattern a live refutation recorded (the caller counts it on `swarm.blueprint_gate.refuted_patterns_recorded`).
+   */
+  noteOutcome(
+    claimKey: string,
+    outcome: BlueprintVerificationOutcome,
+  ): RefutedBlueprintPattern | undefined {
     const unit = this.units.get(claimKey)
-    if (!unit || outcome === 'inconclusive') return
+    if (!unit || outcome === 'inconclusive') return undefined
     this.units.delete(claimKey)
     this.noteResolved(unit.rootCauseKey)
-    if (outcome === 'refuted') this.noteRefuted({ ...unit.pattern, reason: 'live_refuted' })
+    if (outcome !== 'refuted') return undefined
+    const pattern = { ...unit.pattern, reason: 'live_refuted' }
+    this.noteRefuted(pattern)
+    return pattern
   }
 
   refutedPatterns(): RefutedBlueprintPattern[] {
@@ -221,14 +225,6 @@ export function admitBlueprintGateA(
       `${unconfirmed} unconfirmed blueprints already target this root cause; wait for a live verdict`,
     )
   }
-  const captureId =
-    candidate.captureId ?? state.captureFor?.(candidate.method.toUpperCase(), candidate.endpoint)
-  const enriched = !candidate.captureId && captureId !== undefined
   state.ledger.noteAdmitted(rootCauseKey)
-  return {
-    admitted: true,
-    rootCauseKey,
-    enriched,
-    blueprint: { ...candidate, sinkFile, ...(captureId ? { captureId } : {}) },
-  }
+  return { admitted: true, rootCauseKey, blueprint: { ...candidate, sinkFile } }
 }

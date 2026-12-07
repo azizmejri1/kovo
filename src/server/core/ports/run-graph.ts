@@ -32,14 +32,12 @@ const C29_C30_SWARM_SEAM_COUNTERS = [
   'swarm.scheduler.lease_yielded',
   'swarm.unit_coalesce.autorize_groups_created',
   'swarm.code_auditor.missions_planned',
-  'swarm.code_auditor.missions_claimed',
-  'swarm.code_auditor.callchain_packs_served',
-  'swarm.code_auditor.guard_contracts_published',
-  'swarm.code_auditor.variant_missions_minted',
-  'swarm.code_auditor.skeptic_evaluated',
+  'swarm.code_auditor.mission_started',
+  'swarm.code_auditor.variant_minted',
+  'swarm.code_auditor.variant_truncated',
+  'swarm.code_auditor.blueprint_skeptic',
   'swarm.blueprint_gate.evaluated',
   'swarm.blueprint_gate.refuted_patterns_recorded',
-  'swarm.source.host_compute_greps',
 ] as const
 
 /** Structured seam-edge counters (blueprint §5 E7–E9) recorded on `RunGraph.trace`. */

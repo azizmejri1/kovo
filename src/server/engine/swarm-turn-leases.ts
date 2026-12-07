@@ -2,8 +2,8 @@
  * C29 W0A universal finite work-class turn leases (replace the CRUD-only unit turn cap and the open-ended hunter lease).
  * Every claimed unit resolves ONE finite lease from its work class (`SWARM_WORK_CLASS_LEASES`):
  *
- *   - one progress-gated `+progressRenewalTurns` renewal, granted on the first kernel confirmation or novel cross-actor
- *     anomaly (never a second time);
+ *   - one progress-gated `+progressRenewalTurns` renewal, granted on the first kernel confirmation (never a second
+ *     time);
  *   - a unit-wide circuit breaker after `maxConsecutiveNonConfirmingVerify` non-confirming verdicts in a row;
  *   - the active-hunter wind-down preemption signal once the run window reaches `SWARM_HUNTER_WIND_DOWN_RUN_FRACTION`.
  *
@@ -75,9 +75,8 @@ export function resolveWorkClassLease(unit: LeaseUnit): WorkClassLease {
 
 /** One brief line telling the hunter its finite lease (rendered into host-authored unit briefs). */
 export const renderWorkClassLeaseLine = (lease: WorkClassLease): string =>
-  `Turn lease: ${lease.baseTurns} turns (${lease.workClass}); +${lease.renewalTurns} once on a kernel confirmation or ` +
-  `novel cross-actor anomaly; ${lease.maxConsecutiveNonConfirmingVerify} non-confirming verify_finding verdicts in a ` +
-  'row end the unit.'
+  `Turn lease: ${lease.baseTurns} turns (${lease.workClass}); +${lease.renewalTurns} once on a kernel confirmation; ` +
+  `${lease.maxConsecutiveNonConfirmingVerify} non-confirming verify_finding verdicts in a row end the unit.`
 
 export interface TurnLeaseState {
   readonly lease: WorkClassLease
@@ -89,7 +88,6 @@ export interface TurnLeaseState {
 export type TurnLeaseEvent =
   | { readonly kind: 'turn' }
   | { readonly kind: 'verify'; readonly confirmed: boolean }
-  | { readonly kind: 'cross_actor_anomaly'; readonly novel: boolean }
 
 export type TurnLeaseYieldReason = 'lease_exhausted' | 'non_confirming_verify_breaker' | 'wind_down'
 
@@ -110,7 +108,7 @@ export const createTurnLeaseState = (unit: LeaseUnit): TurnLeaseState => ({
 export const turnLeaseLimit = (s: TurnLeaseState): number =>
   s.lease.baseTurns + (s.renewed ? s.lease.renewalTurns : 0)
 
-/** Apply one host-observed event. Progress (confirmation / novel anomaly) grants the renewal at most once. Pure. */
+/** Apply one host-observed event. Progress (a kernel confirmation) grants the renewal at most once. Pure. */
 export function advanceTurnLease(state: TurnLeaseState, event: TurnLeaseEvent): TurnLeaseState {
   switch (event.kind) {
     case 'turn':
@@ -119,8 +117,6 @@ export function advanceTurnLease(state: TurnLeaseState, event: TurnLeaseEvent): 
       return event.confirmed
         ? { ...state, renewed: true, consecutiveNonConfirmingVerify: 0 }
         : { ...state, consecutiveNonConfirmingVerify: state.consecutiveNonConfirmingVerify + 1 }
-    case 'cross_actor_anomaly':
-      return event.novel ? { ...state, renewed: true } : state
   }
 }
 

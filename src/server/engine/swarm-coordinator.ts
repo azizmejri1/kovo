@@ -668,7 +668,11 @@ export class SwarmCoordinator {
       this.blackboard.releaseClaim(key, item.spec.workerId, summary.stopReason)
       const outcome = blueprintVerificationOutcome(summary)
       this.blueprintUnits.recordOutcome(key, outcome)
-      this.blackboard.blueprintGate.noteOutcome(key, outcome)
+      const refuted = this.blackboard.blueprintGate.noteOutcome(key, outcome)
+      if (refuted)
+        this.event('swarm.blueprint_gate.refuted_patterns_recorded', {
+          vulnClass: refuted.vulnClass,
+        })
       if (item.unit) this.unitLedger.completed(item.unit, summary)
     }
     this.event('worker_finished', {

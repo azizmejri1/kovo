@@ -227,7 +227,7 @@ export const SWARM_LANE_SHARES = Object.freeze({
 /**
  * C29 W0A finite work-class turn leases (`engine/swarm-turn-leases.ts`, replacing the CRUD-only unit turn cap and the
  * open-ended hunter lease). Every unit gets its work class's base lease plus at most ONE `progressRenewalTurns` renewal
- * (on a kernel confirmation or a novel cross-actor anomaly); `maxConsecutiveNonConfirmingVerify` non-confirming
+ * (on the first kernel confirmation); `maxConsecutiveNonConfirmingVerify` non-confirming
  * `verify_finding` verdicts in a row trip the unit-wide circuit breaker. Never silent: every yield is counted on
  * `swarm.scheduler.lease_yielded`.
  */
@@ -264,7 +264,8 @@ export const SWARM_BURN_RATE_PACER = Object.freeze({
  * `swarm-blueprint-gate.ts` read): `governorShare` of the LLM governor limit, clamped to `maxSlots` (`minSlots` when no
  * governor is wired). Each mission runs at most `missionMaxTurns` turns and passes the Coverage Gate once it checked
  * `missionMinReadFraction` of its targets; one root cause holds at most `maxBlueprintsPerRootCause` unconfirmed
- * blueprints.
+ * blueprints. A Tier-D variant seed packs its call sites into at most `maxVariantMissionsPerSeed` missions (sites past
+ * that ceiling are reported as `overflowCallSites` on `swarm.code_auditor.variant_truncated`).
  */
 export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   minSlots: 2,
@@ -273,6 +274,19 @@ export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   missionMaxTurns: 24,
   missionMinReadFraction: 0.75,
   maxBlueprintsPerRootCause: 3,
+  maxVariantMissionsPerSeed: 8,
+} as const)
+
+/**
+ * C30 `read_call_chain` import-closure walk: each call indexes the repo through the bounded, secret-free
+ * `policy-source-walk` (server-first order) to build the anchor file's import closure. A walk these ceilings cut is
+ * reported on the pack as `closureTruncated` (never a silently partial graph); `read_source` / `grep_source` page on.
+ */
+export const CODE_AUDITOR_CALLCHAIN_CLOSURE_WALK = Object.freeze({
+  maxFiles: 4_000,
+  maxFileBytes: 256 * 1024,
+  maxTotalBytes: 24 * 1024 * 1024,
+  maxDepth: 16,
 } as const)
 
 /**

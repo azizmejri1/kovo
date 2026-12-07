@@ -143,6 +143,8 @@ async function runCam(
   script: (req: CodeAuditorTurnRequest, board: SwarmBlackboard) => readonly SwarmWorkerAction[],
   runtime: Omit<CodeAuditorRuntime, 'repoDir'> = {},
   onBoard: (board: SwarmBlackboard) => void = () => undefined,
+  /** `read_source` `totalLines` the fake executor reports (omitted by default). */
+  totalLines?: number,
 ): Promise<CamRun> {
   const requests: CodeAuditorTurnRequest[] = []
   const results = new Map<string, string[]>()
@@ -153,7 +155,7 @@ async function runCam(
   onBoard(blackboard)
   attachCodeAuditorRuntime(knowledge, { repoDir: REPO, ...runtime })
   const sourceRead = async (_w: string, action: SwarmWorkerAction) =>
-    JSON.stringify({ ok: true, path: action.path, lines: ['1: export {}'] })
+    JSON.stringify({ ok: true, path: action.path, lines: ['1: export {}'], totalLines })
   const summary = await runCodeAuditorLoop({
     workerId: 'code_auditor-1',
     toolNames: codeAuditorToolNames({ code_graph: false }),
@@ -282,6 +284,26 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
     )
     assert.equal(run.units.length, 1, 'the Tier-C blueprint on a read file enqueued (no skeptic)')
     assert.match(run.units[0]!.brief ?? '', /src\/routes\/orders\.ts:5/)
+  })
+
+  it("Gate A bounds sinkLine by the line count the auditor's own read_source reported", async () => {
+    const emit = (sinkLine: number): SwarmWorkerAction => ({
+      ...{ tool: 'emit_blueprint', callId: `bp_${sinkLine}`, vulnClass: 'idor', method: 'GET' },
+      ...{ endpoint: `/api/orders/${sinkLine}`, sinkFile: 'src/routes/orders.ts', sinkLine },
+    })
+    const run = await runCam(
+      knowledgeOf(false),
+      req => (req.turn === 1 ? [read('src/routes/orders.ts'), emit(40), emit(5)] : [done]),
+      {},
+      () => undefined,
+      6,
+    )
+    const results = [...run.results.values()].flat()
+    assert.ok(
+      results.some(r => r.includes('SINK_LINE_OUT_OF_BOUNDS')),
+      results.join('\n'),
+    )
+    assert.equal(run.units.length, 1, 'only the in-bounds blueprint was enqueued')
   })
 
   it('pairs a source-only Server Action export with its live Next-Action id before enqueue', async () => {

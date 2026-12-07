@@ -38,8 +38,18 @@ export type NextActionPairResult =
     }
   | {
       readonly paired: false
-      readonly reason: 'already_paired' | 'page_unreachable' | 'no_chunk_refs' | 'export_not_found'
+      /** `chunk_budget_exhausted`: `maxChunkFetches` cut the search (truncation, never reported as absent). */
+      readonly reason:
+        | 'already_paired'
+        | 'page_unreachable'
+        | 'no_chunk_refs'
+        | 'export_not_found'
+        | 'chunk_budget_exhausted'
       readonly fetches: number
+      /** Fetches that failed (transport error or HTTP >= 400); counted, never silently dropped. */
+      readonly failedFetches: number
+      /** Uncached chunks left unsearched by the fetch budget. */
+      readonly unsearchedChunks: number
     }
 
 const NEXT_ACTION_ON_DEMAND_BOUNDS = Object.freeze({
@@ -59,26 +69,34 @@ function chunkUrlOf(origin: string, pageUrl: string, ref: string): string | unde
   }
 }
 
+/** Fetch failure (transport error -> `undefined`, or HTTP >= 400) is counted by the caller, never thrown. */
+const failed = (res: { readonly status: number } | undefined): boolean => !res || res.status >= 400
+
 /** Pair one source-only export with its live `Next-Action` hash (never throws). */
 export async function pairNextActionOnDemand(
   target: OnDemandActionTarget,
   deps: NextActionPairerDeps,
 ): Promise<NextActionPairResult> {
-  if (target.actionId) return { paired: false, reason: 'already_paired', fetches: 0 }
+  let fetches = 0,
+    failedFetches = 0
+  const miss = (
+    reason: Extract<NextActionPairResult, { paired: false }>['reason'],
+    unsearched = 0,
+  ) => ({ paired: false, reason, fetches, failedFetches, unsearchedChunks: unsearched }) as const
+  if (target.actionId) return miss('already_paired')
   const b = NEXT_ACTION_ON_DEMAND_BOUNDS
-  let fetches = 0
   let pageUrl: string
   try {
     pageUrl = new URL(target.page, target.origin).toString()
   } catch {
-    return { paired: false, reason: 'page_unreachable', fetches }
+    return miss('page_unreachable') // malformed page route: nothing was fetched
   }
   const page = await deps
     .fetchText(pageUrl, { maxBytes: b.maxPageBytes, timeoutMs: b.timeoutMs })
     .catch(() => undefined)
   fetches += 1
-  if (!page || page.status >= 400 || !page.text)
-    return { paired: false, reason: 'page_unreachable', fetches }
+  if (failed(page)) failedFetches += 1
+  if (failed(page) || !page?.text) return miss('page_unreachable')
   const urls = [
     ...new Set(
       extractNextPageChunkRefs(page.text)
@@ -86,26 +104,33 @@ export async function pairNextActionOnDemand(
         .filter((u): u is string => Boolean(u)),
     ),
   ]
-  if (urls.length === 0) return { paired: false, reason: 'no_chunk_refs', fetches }
+  if (urls.length === 0) return miss('no_chunk_refs')
   // Cached chunks first: a pairing that costs zero extra requests wins.
   const ordered = [...urls].sort(
     (x, y) => Number(Boolean(deps.chunkCache?.(y))) - Number(Boolean(deps.chunkCache?.(x))),
   )
-  let chunkFetches = 0
+  let chunkFetches = 0,
+    unsearched = 0
   for (const url of ordered) {
     let code = deps.chunkCache?.(url)
     if (code === undefined) {
-      if (chunkFetches >= b.maxChunkFetches) break
+      if (chunkFetches >= b.maxChunkFetches) {
+        unsearched += 1
+        continue
+      }
       chunkFetches += 1
       fetches += 1
       const res = await deps
         .fetchText(url, { maxBytes: b.maxChunkBytes, timeoutMs: b.timeoutMs })
         .catch(() => undefined)
-      if (!res || res.status >= 400) continue
-      code = res.text
+      if (failed(res)) {
+        failedFetches += 1
+        continue
+      }
+      code = res!.text
     }
     const hit = extractNextServerActionRefs(code).find(r => r.exportName === target.exportName)
     if (hit) return { paired: true, actionId: hit.actionId, chunkUrl: url, fetches }
   }
-  return { paired: false, reason: 'export_not_found', fetches }
+  return unsearched > 0 ? miss('chunk_budget_exhausted', unsearched) : miss('export_not_found')
 }

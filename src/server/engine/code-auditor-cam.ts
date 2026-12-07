@@ -14,6 +14,7 @@
  * run-scoped `WeakMap` keyed by the run's `AppKnowledgeIndex` (`attachCodeAuditorRuntime`); one CAM run per
  * `SwarmBlackboard`, so a second auditor launch on the same board joins it instead of re-auditing the surface.
  */
+import { CODE_AUDITOR_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { AdmittedBlueprint, BlueprintAdmission } from './code-auditor-emit.ts'
@@ -34,6 +35,7 @@ import {
   ElasticMissionScheduler,
   missionUsdCap,
   missionWorkerCap,
+  type MissionCoverageOutcome,
   type MissionRunOutcome,
   type MissionSchedulerResult,
 } from './code-auditor-scheduler.ts'
@@ -75,7 +77,10 @@ export const codeAuditorRuntimeOf = (knowledge: AppKnowledgeIndex): CodeAuditorR
 
 /** Shared run state of one CAM run (admission ledger, read anchors, the scheduler for Tier-D enqueues). */
 export interface CamRunState {
-  readonly admission: BlueprintAdmission & { readonly readFiles: Set<string> }
+  readonly admission: BlueprintAdmission & {
+    readonly readFiles: Set<string>
+    readonly fileLineCounts: Map<string, number>
+  }
   readonly runtime: CodeAuditorRuntime
   readonly plan: CodeAuditorMissionPlan
   readonly guardContracts: GuardContract[]
@@ -192,7 +197,7 @@ export interface CamSchedulerInput {
     state: CamRunState,
     mission: CodeAuditorMission,
     attempt: number,
-  ) => Promise<MissionRunOutcome>
+  ) => Promise<MissionCoverageOutcome>
   readonly onEvent: (kind: string, detail: Readonly<Record<string, unknown>>) => void
   /** Blueprint units the swarm queued but no hunter has taken yet (hold-open for their Tier-D sweeps). */
   readonly blueprintsQueued: () => number
@@ -245,6 +250,7 @@ export async function runCamScheduler(
       repoDir: runtime.repoDir,
       ledger: blackboard.blueprintGate,
       readFiles: new Set<string>(),
+      fileLineCounts: new Map<string, number>(),
       admitted: new Map(),
       ...(runtime.skeptic ? { skeptic: runtime.skeptic } : {}),
       ...(runtime.fetchText ? { fetchText: runtime.fetchText } : {}),
@@ -288,7 +294,7 @@ export async function runCamScheduler(
           assignedTargets: mission.targets.length,
           checkedTargets: 0,
           turnsUsed: 0,
-          costUsd: 0,
+          costUsd: 0, // never leased: no spend
         }
       }
       active += 1
@@ -329,13 +335,20 @@ export async function runCamScheduler(
           break
         }
         const res = mintVariantSweepMission(seed, { routeIr }, graph, minted)
-        if (res.mission) scheduler.enqueue(res.mission)
+        for (const mission of res.missions) scheduler.enqueue(mission)
         onEvent('swarm.code_auditor.variant_minted', {
           seedKind: seed.kind,
-          minted: res.mission !== undefined,
-          overflowCallSites: res.overflowCallSites,
+          minted: res.missions.length > 0,
+          missions: res.missions.length,
           ...(res.reason ? { reason: res.reason } : {}),
         })
+        if (res.overflowCallSites > 0) {
+          onEvent('swarm.code_auditor.variant_truncated', {
+            seedKind: seed.kind,
+            overflowCallSites: res.overflowCallSites,
+            limit: CODE_AUDITOR_POOL_BOUNDS.maxVariantMissionsPerSeed,
+          })
+        }
       }
     }),
   ]

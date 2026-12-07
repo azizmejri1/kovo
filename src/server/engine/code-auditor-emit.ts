@@ -111,6 +111,8 @@ export interface BlueprintAdmission {
   readonly ledger: BlueprintGateLedger
   /** Repo-relative files read by any mission worker this run (Gate A read anchor). */
   readonly readFiles: ReadonlySet<string>
+  /** `read_source`-reported line counts of those files (Gate A `sinkLine` upper bound). */
+  readonly fileLineCounts: ReadonlyMap<string, number>
   readonly skeptic?: SkepticLlmPort
   readonly fetchText?: OnDemandFetchText
   /** Admitted blueprint `METHOD endpoint` -> its Tier-D seed (helper symbol / sink) for live-confirmation minting. */
@@ -212,7 +214,13 @@ async function resolveActionId(
   host.onEvent('swarm.code_auditor.next_action_paired', {
     paired: res.paired,
     fetches: res.fetches,
-    ...(res.paired ? {} : { reason: res.reason }),
+    ...(res.paired
+      ? {}
+      : {
+          reason: res.reason,
+          failedFetches: res.failedFetches,
+          unsearchedChunks: res.unsearchedChunks,
+        }),
   })
   return res.paired ? { actionId: res.actionId } : {}
 }
@@ -304,15 +312,18 @@ export async function serveEmitBlueprint(
     {
       repoDir: admission.repoDir,
       readFiles: admission.readFiles,
+      fileLineCounts: admission.fileLineCounts,
       isDeadEndpoint: (o, e) =>
         swarmModuleIsDead(host.blackboard.observationsFor(o), o, routeModuleOf(e)),
       ledger: admission.ledger,
     },
   )
-  if (!gateA.admitted) {
-    host.onEvent('swarm.code_auditor.blueprint_gate_a_rejected', { workerId, reason: gateA.reason })
-    return fail(gateA.reason, gateA.detail)
-  }
+  host.onEvent('swarm.blueprint_gate.evaluated', {
+    workerId,
+    admitted: gateA.admitted,
+    ...(gateA.admitted ? {} : { reason: gateA.reason }),
+  })
+  if (!gateA.admitted) return fail(gateA.reason, gateA.detail)
   const { rootCauseKey } = gateA
   const traceChain = locationsOf(action.traceChain)
   const guardChain = locationsOf(action.guardChain)

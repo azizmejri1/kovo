@@ -56,7 +56,7 @@ import {
 import {
   CODE_AUDITOR_SCHEDULER_BOUNDS,
   missionCoverageMet,
-  type MissionRunOutcome,
+  type MissionCoverageOutcome,
 } from './code-auditor-scheduler.ts'
 import { createContextCompactor, workerCompactorSeams } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
@@ -295,13 +295,20 @@ function recordReads(state: MissionLoopState, action: SwarmWorkerAction, result:
   const path = text(action.path) ?? text(action.file)
   if (path && (action.tool === READ_SOURCE_TOOL.name || action.tool === REPO_SEARCH_TOOL.name))
     files.push(path)
-  if (action.tool === READ_CALL_CHAIN_TOOL.name) {
+  if (action.tool === READ_CALL_CHAIN_TOOL.name || action.tool === READ_SOURCE_TOOL.name) {
     try {
-      const pack = JSON.parse(result) as { filesRead?: unknown }
-      if (Array.isArray(pack.filesRead))
-        files.push(...pack.filesRead.filter(f => typeof f === 'string'))
+      const out = JSON.parse(result) as {
+        filesRead?: unknown
+        path?: unknown
+        totalLines?: unknown
+      }
+      if (Array.isArray(out.filesRead))
+        files.push(...out.filesRead.filter(f => typeof f === 'string'))
+      // Gate A bounds a blueprint's `sinkLine` by the line count the auditor's own read reported.
+      if (typeof out.path === 'string' && Number.isInteger(out.totalLines))
+        state.run.admission.fileLineCounts.set(posixRepoPath(out.path), out.totalLines as number)
     } catch {
-      /* a malformed pack carries no read anchors */
+      /* a non-JSON / malformed result carries no read anchors or line counts */
     }
   }
   for (const f of files) {
@@ -310,11 +317,11 @@ function recordReads(state: MissionLoopState, action: SwarmWorkerAction, result:
   }
 }
 
-const missionOutcome = (state: MissionLoopState): MissionRunOutcome => ({
+/** Coverage + turns of one mission; its USD spend is metered by the CAM scheduler (`runCamScheduler`). */
+const missionOutcome = (state: MissionLoopState): MissionCoverageOutcome => ({
   assignedTargets: state.mission.targets.length,
   checkedTargets: missionCoverage(state.mission, state.reads),
   turnsUsed: state.turnsUsed,
-  costUsd: 0,
 })
 
 async function executeMissionAction(
@@ -422,7 +429,7 @@ async function runCodeAuditorMission(
   mission: CodeAuditorMission,
   attempt: number,
   tally: CamTally,
-): Promise<MissionRunOutcome> {
+): Promise<MissionCoverageOutcome> {
   const { host, contextBudget: budget } = opts
   const workerId = `${opts.workerId}:m${++tally.missions}`
   const driver = run.runtime.driver ?? opts.driver
@@ -604,13 +611,11 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
   const inflight = activeCamRun(host.blackboard)
   if (inflight) {
     host.onEvent('swarm.code_auditor.cam_joined', { workerId })
-    const joined = (await inflight.catch(() => undefined)) as CodeAuditorSummary | undefined
-    return {
-      workerId,
-      turnsUsed: 0,
-      blueprintsEmitted: 0,
-      stopReason: joined?.stopReason ?? 'complete',
-    }
+    // A run stop the owning launch rethrows reaches this launch too (same outcome on both paths, never erased).
+    const joined = (await inflight) as CodeAuditorSummary
+    const { stopReason, terminationReason } = joined
+    const base = { workerId, turnsUsed: 0, blueprintsEmitted: 0, stopReason }
+    return terminationReason !== undefined ? { ...base, terminationReason } : base
   }
   return claimCamRun(host.blackboard, runCam(opts))
 }

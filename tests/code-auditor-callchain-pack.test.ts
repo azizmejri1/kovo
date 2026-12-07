@@ -1,5 +1,5 @@
 /**
- * `read_call_chain` context pack (TS sink-graph reach, polyglot import-closure fallback, repo jail, byte budget) and the
+ * `read_call_chain` context pack (polyglot import closure incl. parent-relative TS imports, repo jail, byte budget) and the
  * off-event-loop `grep_source` scan on the `host-compute` worker lane.
  */
 import assert from 'node:assert/strict'
@@ -7,11 +7,6 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, test } from 'node:test'
-import { buildSinkCallGraph } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
-import {
-  createPolyglotCodeGraph,
-  type CodeGraphPort,
-} from '../src/server/discovery/graph/code-graph-port.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import {
   executeReadCallChain,
@@ -52,12 +47,11 @@ type Pack = {
     endLine: number
     text: string
     via?: string
-    params?: Array<{ name: string; tainted: boolean }>
-    args?: Array<{ pos: number; fromCallerParam: boolean }>
+    args?: Array<{ pos: number; text: string; fromCallerParam: boolean; textTruncated?: true }>
   }>
   callers?: Array<{ name: string; file: string; hop: number; via?: string }>
   siblingSignatures: Array<{ name: string; guards: string[]; route?: string }>
-  graph: string
+  closureTruncated?: { walk: boolean; closureFiles: boolean }
   truncated?: boolean
   totalBytes?: number
   shownBytes?: number
@@ -111,17 +105,9 @@ const TS_REPO: Record<string, string> = {
   ].join('\n'),
 }
 
+/** The production context: the session's route + guard IR (the import closure is built per call). */
 function tsContext(root: string, extra: Partial<ReadCallChainContext> = {}): ReadCallChainContext {
-  const files = Object.entries(TS_REPO)
-    .filter(([rel]) => rel.endsWith('.ts'))
-    .map(([rel, text]) => ({ rel, text }))
-  return {
-    repoDir: root,
-    sinkGraph: buildSinkCallGraph(root, files),
-    codeGraph: createPolyglotCodeGraph(root),
-    routeGuards: extractRouteGuardIR({ root }).records,
-    ...extra,
-  }
+  return { repoDir: root, routeGuards: extractRouteGuardIR({ root }).records, ...extra }
 }
 
 describe('read_call_chain context pack', () => {
@@ -146,7 +132,6 @@ describe('read_call_chain context pack', () => {
     const root = repo(TS_REPO)
     const pack = run(tsContext(root), { file: 'src/routes/admin.ts', line: 5, depth: 3 })
     assert.equal(pack.ok, true)
-    assert.equal(pack.graph, 'sink-call-graph')
     assert.equal(pack.handler.file, 'src/routes/admin.ts')
     assert.ok(
       pack.handler.startLine <= 5 && pack.handler.endLine >= 7,
@@ -164,8 +149,9 @@ describe('read_call_chain context pack', () => {
     assert.equal(repoFn.hop, 2)
     assert.equal(svc.file, 'src/services/user-service.ts')
     assert.equal(repoFn.file, 'src/repo/user-repo.ts')
-    assert.deepEqual(svc.params, [{ name: 'id', tainted: true }])
-    assert.deepEqual(repoFn.params, [{ name: 'userId', tainted: true }])
+    // Positional caller taint: each hop's argument is fed by the calling function's own parameter.
+    assert.deepEqual(svc.args, [{ pos: 0, text: 'req.params.id', fromCallerParam: true }])
+    assert.deepEqual(repoFn.args, [{ pos: 0, text: 'id', fromCallerParam: true }])
     assert.ok(
       !pack.callees!.some(c => c.name === 'listUsers'),
       'sibling handler callees never leak into the pack',
@@ -236,7 +222,6 @@ describe('read_call_chain context pack', () => {
     })
     const pack = run({ repoDir: root }, { file: 'app/routes.py', symbol: 'profile', depth: 3 })
     assert.equal(pack.ok, true, JSON.stringify(pack))
-    assert.equal(pack.graph, 'import-closure')
     assert.equal(pack.handler.startLine, 6)
     assert.equal(pack.handler.endLine, 8)
     const load = pack.callees!.find(c => c.name === 'load_profile')
@@ -314,7 +299,7 @@ describe('read_call_chain context pack', () => {
     assert.deepEqual(back.filesRead, ['handlers/orders.go', 'store/orders.go'])
   })
 
-  test('repo jail: traversal, absolute, symlink escapes and secret paths are rejected; escaping graph hits are dropped', () => {
+  test('repo jail: traversal, absolute, symlink escapes, secret paths and symlinked definitions stay out', () => {
     const outside = repo({ 'secret.ts': 'export function leaked() {\n  return 1\n}\n' })
     const root = repo({
       ...TS_REPO,
@@ -331,37 +316,30 @@ describe('read_call_chain context pack', () => {
       'SYMLINK_ESCAPE',
       'SECRET_PATH',
     ])
-    const hostile: CodeGraphPort = {
-      findDefinitions: symbol =>
-        symbol === 'leaked'
-          ? [
-              {
-                symbol,
-                kind: 'function',
-                language: 'typescript',
-                file: '../' + outside.split('/').at(-1) + '/secret.ts',
-                line: 1,
-              },
-            ]
-          : [],
-      findCallers: () => [],
-      resolveRouteHandler: () => [],
-      traceMiddlewareChain: () => [],
-      stats: () => ({ filesIndexed: 0, symbolsIndexed: 0, languages: [], truncated: false }),
-    }
-    const pack = run(
-      { repoDir: root, codeGraph: hostile },
+    // `leaked` is defined only behind the symlink: the symlink-free closure walk never resolves or returns it.
+    const raw = executeReadCallChain(
+      { repoDir: root },
       { file: 'src/uses-outside.ts', symbol: 'caller' },
     )
+    const pack = JSON.parse(raw) as Pack
     assert.equal(pack.ok, true)
     assert.deepEqual(pack.callees, [])
     assert.deepEqual(pack.filesRead, ['src/uses-outside.ts'])
-    assert.ok(
-      !executeReadCallChain(
-        { repoDir: root, codeGraph: hostile },
-        { file: 'src/uses-outside.ts', symbol: 'caller' },
-      ).includes('return 1'),
-    )
+    assert.ok(!raw.includes('return 1'))
+  })
+
+  test('a long call argument is display-clipped but keeps its caller-param taint (textTruncated)', () => {
+    const pad = `'${'x'.repeat(100)}'`
+    const root = repo({
+      'src/h.ts': `import { sink } from './s'\nexport function handler(id: string) {\n  return sink(${pad} + id)\n}\n`,
+      'src/s.ts': 'export function sink(q: string) {\n  return q\n}\n',
+    })
+    const pack = run({ repoDir: root }, { file: 'src/h.ts', symbol: 'handler', depth: 1 })
+    const arg = pack.callees!.find(c => c.name === 'sink')?.args?.[0]
+    assert.ok(arg, JSON.stringify(pack.callees))
+    assert.equal(arg.fromCallerParam, true, 'taint is judged on the full argument text')
+    assert.equal(arg.textTruncated, true)
+    assert.equal(arg.text.length, 80)
   })
 
   test('fitPagedToolResult enforces the tool-result byte budget with structured truncation metadata', () => {
@@ -378,12 +356,7 @@ describe('read_call_chain context pack', () => {
       ...Object.fromEntries(steps.map((s, i) => [`src/s${i}.ts`, s])),
     }
     const root = repo(sources)
-    const files = Object.entries(sources).map(([rel, text]) => ({ rel, text }))
-    const ctx: ReadCallChainContext = {
-      repoDir: root,
-      sinkGraph: buildSinkCallGraph(root, files),
-      toolResultBytes: 6000,
-    }
+    const ctx: ReadCallChainContext = { repoDir: root, toolResultBytes: 6000 }
     const full = run(
       { ...ctx, toolResultBytes: 64_000 },
       { file: 'src/h.ts', symbol: 'handler', depth: 1 },

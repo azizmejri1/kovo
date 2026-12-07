@@ -37,6 +37,9 @@ export interface MissionRunOutcome {
   readonly costUsd: number
 }
 
+/** What a mission worker reports; the scheduler-side wrapper meters its USD spend (`costUsd`). */
+export type MissionCoverageOutcome = Omit<MissionRunOutcome, 'costUsd'>
+
 export type MissionStopReason = 'usd' | 'wall_clock' | 'stop'
 
 export type MissionSchedulerEvent =
@@ -100,7 +103,7 @@ export function missionWorkerCap(governorLimit: number | undefined): number {
   return Math.max(1, Math.min(b.maxWorkers, share))
 }
 
-export function missionCoverageMet(o: MissionRunOutcome): boolean {
+export function missionCoverageMet(o: MissionCoverageOutcome): boolean {
   const b = CODE_AUDITOR_SCHEDULER_BOUNDS
   if (o.turnsUsed >= b.missionMaxTurns) return true
   if (o.assignedTargets <= 0) return true
