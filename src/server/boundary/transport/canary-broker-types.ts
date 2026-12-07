@@ -283,6 +283,11 @@ export interface CanaryListenerOptions {
   httpHandler?: (req: IncomingMessage, res: ServerResponse) => void
   /** Internal metadata base URL (`KOVO_OOB_IMDS_BASE_URL`); honored only for private/internal hosts. */
   imdsBaseUrl?: string
+  /**
+   * Bind the separate internal metadata listener alongside the callback listener (env fallback:
+   * `KOVO_OOB_IMDS_HOST` / `KOVO_OOB_IMDS_PORT` / `KOVO_OOB_IMDS_ADVERTISE_HOST`).
+   */
+  imds?: CanaryImdsListenerOptions
 }
 
 /** Bind options for the separate internal metadata listener. */

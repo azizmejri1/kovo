@@ -33,7 +33,12 @@ import type {
 } from './canary-broker-relay.ts'
 import { createSecondOrderSurfaceIndex } from './canary-broker-surfaces.ts'
 import { oobRelayModulePort, type CanaryRow } from '../../core/ports/storage-boundary-ports.ts'
-import { canaryImdsBaseUrl, canaryListenerHosts, canaryUrlHost } from '../../core/config/canary-host.ts'
+import {
+  canaryImdsBaseUrl,
+  canaryImdsListenerConfig,
+  canaryListenerHosts,
+  canaryUrlHost,
+} from '../../core/config/canary-host.ts'
 import { attempt, stageFault, stageOk } from '../../core/result/stage-result.ts'
 import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
 import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
@@ -490,6 +495,9 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
         ...(options.dnsProvider ? { dnsProvider: options.dnsProvider } : {}),
       })
     }
+
+    const imdsListener = canaryImdsListenerConfig(options.imds)
+    if (imdsListener && !this.imdsServer) await this.startImdsListener(imdsListener)
 
     return this.listenerInfo()
   }

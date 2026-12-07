@@ -104,3 +104,24 @@ export function canaryUrlHost(boundAddress: string, advertiseHost: string): stri
 export function canaryImdsBaseUrl(override?: string): string | null {
   return (override ?? process.env.KOVO_OOB_IMDS_BASE_URL)?.trim() || null
 }
+
+/**
+ * Internal metadata listener bind config (`KOVO_OOB_IMDS_HOST` / `KOVO_OOB_IMDS_PORT` / `KOVO_OOB_IMDS_ADVERTISE_HOST`).
+ * Explicit `override` wins; returns null (no internal listener) when neither the override nor any env knob is set.
+ * A malformed port fails fast instead of silently binding an ephemeral port.
+ */
+export function canaryImdsListenerConfig(
+  override?: { host?: string; port?: number; advertiseHost?: string },
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { host?: string; port?: number; advertiseHost?: string } | null {
+  if (override) return override
+  const host = env.KOVO_OOB_IMDS_HOST?.trim() || undefined
+  const rawPort = env.KOVO_OOB_IMDS_PORT?.trim() || undefined
+  const advertiseHost = env.KOVO_OOB_IMDS_ADVERTISE_HOST?.trim() || undefined
+  if (!host && !rawPort && !advertiseHost) return null
+  const port = rawPort === undefined ? 0 : Number(rawPort)
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) {
+    throw new Error('KOVO_OOB_IMDS_PORT must be an integer TCP port (0-65535).')
+  }
+  return { ...(host ? { host } : {}), port, ...(advertiseHost ? { advertiseHost } : {}) }
+}

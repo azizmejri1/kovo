@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { isPrivateOrInternalHost } from '../src/server/boundary/transport/canary-broker-listeners.ts'
+import { canaryImdsListenerConfig } from '../src/server/core/config/canary-host.ts'
 import '../src/server/storage/oob-relay.ts'
 
 const ORIGIN = 'https://target.example'
@@ -115,4 +116,57 @@ test('internal listener ignores a carrier token minted for a different run', asy
   assert.equal(res.status, 200)
   assert.equal(imdsHits(broker, target.token), 1)
   assert.equal(broker.checkCanary(foreign.token).hit, false, 'cross-run carrier is not attributed')
+})
+
+test('startListener wires the internal metadata listener from options.imds (production seam)', async t => {
+  const broker = new CanaryBroker()
+  t.after(async () => {
+    await broker.stop()
+    broker.closeOob()
+  })
+  const info = await broker.startListener({
+    host: '127.0.0.1',
+    port: 0,
+    imds: { host: '127.0.0.1', port: 0 },
+  })
+  assert.equal(info.imdsRunning, true)
+  const imdsBase = broker.imdsBaseUrl()
+  assert.ok(imdsBase && info.localBaseUrl && imdsBase !== info.localBaseUrl)
+  const target = broker.getImdsMetadataTarget('run-seam')
+  assert.ok(target)
+  assert.ok(target.metadataBaseUrl.startsWith(`${imdsBase}/i/`))
+  const external = await get(`${info.localBaseUrl}/i/${target.token}${CREDS_PATH}`)
+  assert.equal(external.status, 404)
+  assert.equal(imdsHits(broker, target.token), 0)
+})
+
+test('canaryImdsListenerConfig: override wins, env knobs opt in, unset stays off, bad port fails fast', () => {
+  assert.equal(canaryImdsListenerConfig(undefined, {}), null)
+  assert.deepEqual(
+    canaryImdsListenerConfig({ host: '10.0.0.5' }, { KOVO_OOB_IMDS_HOST: '127.0.0.1' }),
+    {
+      host: '10.0.0.5',
+    },
+  )
+  assert.deepEqual(
+    canaryImdsListenerConfig(undefined, {
+      KOVO_OOB_IMDS_HOST: ' 127.0.0.1 ',
+      KOVO_OOB_IMDS_PORT: '9180',
+    }),
+    {
+      host: '127.0.0.1',
+      port: 9180,
+    },
+  )
+  assert.deepEqual(
+    canaryImdsListenerConfig(undefined, { KOVO_OOB_IMDS_ADVERTISE_HOST: 'kovo-imds.internal' }),
+    {
+      port: 0,
+      advertiseHost: 'kovo-imds.internal',
+    },
+  )
+  assert.throws(
+    () => canaryImdsListenerConfig(undefined, { KOVO_OOB_IMDS_PORT: 'nope' }),
+    /KOVO_OOB_IMDS_PORT/,
+  )
 })
