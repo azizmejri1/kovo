@@ -19,10 +19,7 @@ import {
   type PolicyModel,
 } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import type { NextServerActionBinding } from '../src/server/discovery/audit/policy-schema-premises.ts'
-import {
-  MULTIPLEXED_SIBLING_COUNTER,
-  resolveVerifiedRolePremise,
-} from '../src/server/discovery/audit/sibling-role-attestation.ts'
+import { resolveVerifiedRolePremise } from '../src/server/discovery/audit/sibling-role-attestation.ts'
 import { withUnifiedPolicyWalk } from '../src/server/discovery/audit/policy-source-walk.ts'
 import { POLICY_REPO_WALK_MAX_FILES } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
 import { resolvePolicyModelScanBudget } from '../src/server/run-safety-budgets.ts'
@@ -231,7 +228,9 @@ const trpcRouter = (target: string): Files => ({
     `export const userRouter = router({`,
     `  deleteUser: adminProcedure.input(z.string()).mutation(({ ctx, input }) => ctx.db.user.delete({ where: { id: input } })),`,
     `  disableUserAccount: adminProcedure.input(z.string()).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: input }, data: { disabled: true } })),`,
-    `  ${target}: protectedProcedure.input(z.object({ id: z.string(), name: z.string() })).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: input.id }, data: { name: input.name } })),`,
+    target === 'updateOwnProfile'
+      ? `  ${target}: protectedProcedure.input(z.object({ name: z.string() })).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: ctx.user.id }, data: { name: input.name } })),`
+      : `  ${target}: protectedProcedure.input(z.object({ id: z.string(), name: z.string() })).mutation(({ ctx, input }) => ctx.db.user.update({ where: { id: input.id }, data: { name: input.name } })),`,
     `})`,
   ),
 })
@@ -319,22 +318,16 @@ test('colliding Server Action export names bind by the unique (pageRoute, action
   assert.ok(!shared.rolePremises.some(p => p.operationHint.includes('#next-action:')))
 })
 
-// ---- 4. live-trace counters, relaxed resolver class group, unified walk budget -----------------------------------
+// ---- 4. multiplexed sibling binding, relaxed resolver class group, unified walk budget ----------------------------
 
-test('structured counters: transitive import guards bound and multiplexed sibling premises are tagged', () => {
-  const m = modelOf(
-    barrelRepo(
-      `ctx.user.role !== 'ADMIN'`,
-      `import { resolveBillingWorkspace } from '@/lib/authz'`,
-    ),
-  )
-  assert.ok((m.counters?.transitiveBound ?? 0) >= 1, JSON.stringify(m.counters))
-  assert.equal(m.counters?.walk?.reason, 'none')
+test('multiplexed tRPC sibling group binds a kernel target premise on the unguarded mutation', () => {
   const v = resolveVerifiedRolePremise(
     modelOf(trpcRouter('updateUserName')),
     'POST /api/trpc/user.updateUserName',
   )
-  assert.equal(v?.telemetryCounter, MULTIPLEXED_SIBLING_COUNTER)
+  assert.equal(v?.kind, 'sibling_handler_premise')
+  if (v?.kernelPremise?.kind === 'whitebox_guard') assert.equal(v.kernelPremise.scope, 'target')
+  else assert.fail('expected a whitebox_guard kernel premise')
 })
 
 test('GraphQL resolver group relaxes the file stem only for a single resolver class whose stem names no operation', () => {
@@ -346,8 +339,12 @@ test('GraphQL resolver group relaxes the file stem only for a single resolver cl
         lines(
           op === target ? `  @UseGuards(AuthGuard)` : `  @UseGuards(AuthGuard, AdminGuard)`,
           `  @Mutation(() => UserEntity)`,
-          `  async ${op}(@Args('id') id: string) {`,
-          `    return this.users.${op}(id)`,
+          op === 'updateProfile'
+            ? `  async ${op}(@Context() ctx: GqlContext) {`
+            : `  async ${op}(@Args('id') id: string) {`,
+          op === 'updateProfile'
+            ? `    return this.users.${op}(ctx.req.user.id)`
+            : `    return this.users.${op}(id)`,
           `  }`,
         ),
       ),

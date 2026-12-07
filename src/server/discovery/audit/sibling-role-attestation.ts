@@ -26,7 +26,6 @@ import {
   privRoles,
   rankRoles,
   ROLE_RANK,
-  SELF_SERVICE_RE,
   type ExtractedRolePremise,
   type GuardLevelLead,
   type PolicyModel,
@@ -138,8 +137,6 @@ export interface VerifiedRolePremise {
   readonly evidenceSummary: string
   /** Kernel-bindable host guard premise (multiplexed sibling group only; keyed on the canonical operation). */
   readonly kernelPremise?: AttestedRolePremise
-  /** Structured live-trace counter of the binding path (`policy.multiplexed_sibling_premises_bound`). */
-  readonly telemetryCounter?: typeof MULTIPLEXED_SIBLING_COUNTER
 }
 /**
  * Path-parameter-agnostic shape of a canonical key (`:id`, `{id}`, `<id>`, `[id]` segments collapse to `:id`). A GraphQL
@@ -192,8 +189,6 @@ const GQL_MUTATION_RE = /#gql:mutation:([\w$]+)$/
 const TRPC_PROC_RE = /^POST \/api\/trpc\/([\w$-]+(?:\.[\w$-]+)*)\.([\w$-]+)$/
 /** Admin-or-higher guarded sibling mutations a multiplexed group needs before it attests the weak target. */
 const MULTIPLEXED_GROUP_MIN = 2
-/** `policy.multiplexed_sibling_premises_bound`: structured counter tag carried by every multiplexed group premise. */
-export const MULTIPLEXED_SIBLING_COUNTER = 'policy.multiplexed_sibling_premises_bound'
 /** Resource stem of a resolver file (`workspace-member.resolver.ts` -> `workspacemember`). */
 const fileStem = (file: string): string =>
   (basename(file).split('.')[0] ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -313,9 +308,8 @@ function singleClassFile(model: PremiseModel, file: string): boolean {
 
 /**
  * Multiplexed resource-group siblings for the mutation `key` (GraphQL resolver, tRPC router, Server Action module). 0-FP:
- * binds ONLY when (a) >= 2 DISTINCT admin-or-higher guarded sibling mutations sit in the same group; (b) the target is
- * not a self-service subject (`SELF_SERVICE_RE`: own profile / password / invite acceptance ..); (c) the target has no
- * own verified premise (any role, incl. member) and no role / ownership guard tier (only `none` / `authn_only`); and
+ * binds ONLY when (a) >= 2 DISTINCT admin-or-higher guarded sibling mutations sit in the same group; (b) the target does
+ * not bind its write to the caller's own auth identity (`callerSubject`, structural); (c) the target has no own verified premise (any role, incl. member) and no role / ownership guard tier (only `none` / `authn_only`); and
  * (d) the floor is the LEAST privileged role among the counted siblings. Never on a query / read.
  */
 function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSiblings | undefined {
@@ -339,7 +333,7 @@ function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSibli
   )
     return undefined
   const lead = weakLeadFor(model, key, kind, gql ?? trpc?.[2] ?? action!)
-  if (!lead || SELF_SERVICE_RE.test(lead.enclosingSymbol)) return undefined
+  if (!lead || lead.callerSubject) return undefined
   const opId = gql ?? trpc?.[2] ?? lead.enclosingSymbol
   const g = { kind, lead, opId, ...(trpc ? { router: trpc[1]! } : {}) }
   const byOp = new Map<string, ExtractedRolePremise>()
@@ -408,7 +402,6 @@ function multiplexedSiblingPremise(
       `${g.siblings.length} sibling ${GROUP_NOUN[g.kind]}(s) on ${g.group} (${names.join(', ')}) enforce ${g.floor}; ` +
       `${g.opId} enforces no role guard`,
     kernelPremise,
-    telemetryCounter: MULTIPLEXED_SIBLING_COUNTER,
   }
 }
 

@@ -21,7 +21,6 @@ import { join, posix } from 'node:path'
 import ts from 'typescript'
 import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
 import type { RouteIRSourceFile } from '../route-ir/types.ts'
-import type { PolicySourceWalkTruncation } from './policy-source-walk.ts'
 import { collectGuardBodyVerdicts, isVacuousGuardLabel, type GuardBodyEvidence, type GuardVerdictIndex } from './guard-body-liveness.ts'
 
 /** Per-handler ceiling on resolved callee guards (scan stays linear; hitting it marks the policy model `truncated`). */
@@ -69,21 +68,6 @@ export interface CalleeGuardResult<U> {
   readonly rolesOfCall: (file: string, ref: string) => readonly string[]
 }
 
-/** C26 structured policy-model counters: `policy.transitive_import_guards_bound`, skipped alias configs, walk truncation. */
-export interface PolicyModelCounters {
-  readonly transitiveBound: number
-  readonly aliasConfigsSkipped: number
-  readonly walk?: PolicySourceWalkTruncation | undefined
-}
-
-/** Counters of one extraction: callee bindings plus the policy walk's truncation telemetry (when it walked the repo). */
-export const policyModelCounters = (
-  callee: Pick<CalleeGuardResult<unknown>, 'transitiveBound' | 'aliasConfigsSkipped'>, index: object,
-): PolicyModelCounters => ({
-  transitiveBound: callee.transitiveBound,
-  aliasConfigsSkipped: callee.aliasConfigsSkipped,
-  walk: (index as { readonly truncation?: PolicySourceWalkTruncation }).truncation,
-})
 const dirOf = (rel: string): string => rel.slice(0, Math.max(0, rel.lastIndexOf('/')))
 /** Module path a non-TS file is imported by (`app/services/authz`; `__init__` / `index` / `mod` -> its dir), lowercased. */
 function modulePathOf(rel: string, lang: string): string {

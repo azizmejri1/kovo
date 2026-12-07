@@ -24,8 +24,9 @@ const CHAIN_CONTINUATION_RE = /^\s*\??\./
 /** `const name = (param: T) => <chain>`: a role-parameterized procedure factory (group 1 name, group 2 parameter). */
 const FACTORY_DEF_RE =
   /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=\s*(?:async\s+)?\(\s*([A-Za-z_$][\w$]*)\s*(?::[^)]*)?\)\s*(?::[^=]*)?=>/
-/** Membership test of a role read against a list (`allowed.includes(ctx.membership.role)`): group 1 the list identifier. */
-const LIST_ROLE_CHECK_RE = /!\s*([A-Za-z_$][\w$]*)\.includes\(\s*[\w$.?]*\brole\s*\)/i
+/** Negated membership test against a list (`!allowed.includes(ctx.x.y)`): group 1 the list identifier (syntax only). */
+const LIST_MEMBERSHIP_CHECK_RE =
+  /!\s*([A-Za-z_$][\w$]*)\.includes\(\s*[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\s*\)/
 /** The `return next()` / `return opts.next()` line closing a middleware body (its indentation is the body's statement level). */
 const NEXT_RETURN_RE = /^\s*return\s+(?:await\s+)?(?:[\w$]+\.)?next\s*\(/
 
@@ -148,12 +149,12 @@ export function collectBuilderGuardRoles(
   return { roles, truncatedDefinitions, factories }
 }
 
-/** `const f = (allowed) => p.use(..)` whose body denies when the role read is NOT in `allowed` (deny-backed parameter list). */
+/** `const f = (allowed) => p.use(..)` whose body denies when a context read is NOT in the `allowed` parameter (deny-backed parameter list). */
 function paramGuardedFactory(lines: readonly string[], start: number, end: number): boolean {
   const param = FACTORY_DEF_RE.exec(lines[start] ?? '')?.[2]
   for (let k = start; param && k <= end; k += 1) {
     const l = lines[k] ?? '',
-      m = LIST_ROLE_CHECK_RE.exec(l)
+      m = LIST_MEMBERSHIP_CHECK_RE.exec(l)
     if (
       m?.[1] === param &&
       deniesOnMatch(l.slice(0, m.index), l.slice(m.index), lines.slice(k + 1, k + 5).join('\n'))

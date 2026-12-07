@@ -21,7 +21,8 @@ import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../
 import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { buildPolicySourceIndex, withUnifiedPolicyWalk } from './policy-source-walk.ts' // server-first 50k walk: backend guards first
 import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles } from './policy-callee-guards.ts'
-import { isOptOutGuard, nestGuardShape, policyModelCounters, type PolicyModelCounters } from './policy-callee-guards.ts'
+import { isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
+import { bindsCallerSubject } from './policy-caller-subject.ts' // structural self-service subject (caller identity)
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
 import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape, decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
@@ -77,6 +78,7 @@ export interface GuardLevelLead {
   readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
   readonly enclosingSymbol: string; readonly operationHint: string; readonly verb: string; readonly guardStrengthTier: GuardStrengthTier
   readonly sensitivity: 'privileged_action' | 'privileged_read' | 'mutation'; readonly routeHint?: string; readonly nextActionId?: string
+  readonly callerSubject?: boolean // body binds a value to the caller's own auth identity (self-service subject)
 }
 export interface PolicyModel {
   readonly rules: readonly PolicyRule[]; readonly roleHierarchy: readonly string[]; readonly resourcePolicies: readonly ResourcePolicySummary[]
@@ -87,7 +89,6 @@ export interface PolicyModel {
   readonly guardTierCounts: Readonly<Record<GuardStrengthTier, number>>
   readonly truncated: boolean; readonly filesScanned: number
   readonly unguardedOperations?: readonly string[] // canonical keys of route-bound handlers with no restricting guard
-  readonly counters?: PolicyModelCounters // C26 structured live-trace counters (+ walk truncation telemetry)
 }
 // ---- role vocabulary ------------------------------------------------------------------------------------------
 
@@ -249,7 +250,7 @@ const GENERIC_STEMS: ReadonlySet<string> = new Set(
 const PRIV_VERB_RE = /delete|destroy|remove|purge|revoke|ban|suspend|promote|demote|transfer|invite|grant|archive|impersonat/i
 const PRIV_OBJECT_RE = /role|billing|subscription|setting|permission|member|owner|admin|danger|plan/i
 /** Self-service flows (accept an invite, leave a team, edit own profile) are never privileged sibling candidates. */
-export const SELF_SERVICE_RE = /accept|decline|leave|join|self|profile|password|login|logout|register|signup|verify|confirm|^me$|^own/i
+const SELF_SERVICE_RE = /accept|decline|leave|join|self|profile|password|login|logout|register|signup|verify|confirm|^me$|^own/i
 /**
  * Clearly privileged tenant-level actions (grammar only, no app identifiers): tenant teardown (`deleteOrg`,
  * `destroy_workspace`, `OrganizationsController#destroy`), role / permission change, ownership transfer, and
@@ -772,7 +773,7 @@ export function extractPolicyModel(input: {
       rankedLeads[premiseFiles.has(u.file) ? 0 : 1].push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang,
         resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
         operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
-        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}) })
+        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}), ...(bindsCallerSubject(linesOf(u.file) ?? [], u.start, u.end) ? { callerSubject: true } : {}) })
     }
   }
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
@@ -795,6 +796,5 @@ export function extractPolicyModel(input: {
   return {
     rules, roleHierarchy: rankRoles(rules.map(r => r.role).filter(r => ROLE_RANK.includes(r))), resourcePolicies, missingGuardLeads, rolePremises,
     guardLevelLeads, guardTierCounts, truncated, filesScanned: index.files.length, unguardedOperations,
-    counters: policyModelCounters(callee, index),
   }
 }
