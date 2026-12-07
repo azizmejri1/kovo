@@ -24,7 +24,6 @@ import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { AdmittedBlueprint, BlueprintAdmission } from './code-auditor-emit.ts'
 import { RELATION_LENS_IDS } from './code-auditor-lenses.ts'
 import {
-  CODE_AUDITOR_MISSION_BOUNDS,
   planCodeAuditorMissions,
   posixRepoPath,
   renderMissionKickoff,
@@ -165,7 +164,7 @@ export function renderCamKickoff(
       : `- source-only action ${a.exportName ?? '?'} page ${a.page ?? '?'} (pass exportName + page)`,
   )
   // The action list shares the mission kickoff byte budget (overflow counted; repo_search pages the rest).
-  const room = Math.max(0, CODE_AUDITOR_MISSION_BOUNDS.kickoffBytes - base.bytes)
+  const room = Math.max(0, CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - base.bytes)
   let used = 0
   const kept = lines.filter(l => (used += Buffer.byteLength(l, 'utf8') + 1) <= room)
   const omitted = lines.length - kept.length
@@ -173,7 +172,7 @@ export function renderCamKickoff(
     omitted > 0 ? [`(${omitted} more action(s): repo_search kinds=["server_action"])`] : []
   const entry =
     kept.length > 0 ? ['Server Actions declared in mission files:', ...kept, ...tail] : []
-  return { ...base, kickoff: [base.kickoff, ...entry].join('\n') }
+  return { ...base, kickoff: [base.kickoff, ...entry].join('\n'), actionsOmitted: omitted }
 }
 
 /** Mission coverage: a target is checked once its file was read (or a blueprint was admitted on it). */

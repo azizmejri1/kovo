@@ -6,8 +6,9 @@
  *   - Tier C: sub-module cohorts over EVERY operation (mutations and reads; REST, Server Actions, tRPC, GraphQL):
  *     monorepo `apps|packages/<pkg>` roots and single-child directory chains are stripped structurally.
  *   - Tier D: variant sweeps minted at run time (`code-auditor-variant-mission.ts`).
- * `renderMissionKickoff` renders the per-mission kickoff (`<= kickoffBytes`) behind the frozen shared system prefix.
+ * `renderMissionKickoff` renders the per-mission kickoff (`<= CODE_AUDITOR_POOL_BOUNDS.kickoffBytes`) behind the frozen shared system prefix.
  */
+import { CODE_AUDITOR_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import type { RouteGuardIRRecord } from '../discovery/route-ir/types.ts'
 import type { AppKnowledgeEntry } from './app-knowledge-index.ts'
@@ -86,7 +87,6 @@ export interface CodeAuditorMissionPlan {
 export const CODE_AUDITOR_MISSION_BOUNDS = Object.freeze({
   opsPerMission: 16, // kovo-cap: physical:CAM_MISSION_CONTEXT_WINDOW
   filesPerTrustMission: 3, // kovo-cap: physical:CAM_MISSION_CONTEXT_WINDOW
-  kickoffBytes: 12 * 1024,
 })
 
 const KICKOFF_NOTICE_RESERVE_BYTES = 96
@@ -334,7 +334,7 @@ const targetLine = (t: CodeAuditorMissionTarget): string =>
     .filter(Boolean)
     .join(' ')
 
-/** Render one mission's kickoff (`<= kickoffBytes`), citing only contracts / refutations touching its files. */
+/** Render one mission's kickoff (`<= CODE_AUDITOR_POOL_BOUNDS.kickoffBytes`), citing only contracts / refutations touching its files. */
 export function renderMissionKickoff(
   mission: CodeAuditorMission,
   guardContracts: readonly GuardContract[],
@@ -358,7 +358,7 @@ export function renderMissionKickoff(
     ...refuted.map(p => `- ${p.vulnClass} @ ${at(p.sinkFile)}${p.reason ? `: ${p.reason}` : ''}`),
   ]
   // Reserve room for the omission notice so a trimmed kickoff always says so.
-  let room = CODE_AUDITOR_MISSION_BOUNDS.kickoffBytes - KICKOFF_NOTICE_RESERVE_BYTES
+  let room = CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - KICKOFF_NOTICE_RESERVE_BYTES
   const kept = lines.filter(line => {
     const size = Buffer.byteLength(line, 'utf8') + 1
     if (size > room) return false

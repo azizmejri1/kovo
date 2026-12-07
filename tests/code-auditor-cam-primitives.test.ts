@@ -43,6 +43,7 @@ import {
 } from '../src/server/engine/next-action-on-demand.ts'
 import { mintVariantSweepMission } from '../src/server/engine/code-auditor-variant-mission.ts'
 import { resolveCodeAuditorTurnCeiling } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import { resolveSwarmGlobalTurnCeiling } from '../src/server/engine/option7-coordinator.ts'
 import {
   CODE_AUDITOR_POOL_BOUNDS,
   CODE_AUDITOR_SKEPTIC_BOUNDS,
@@ -212,7 +213,7 @@ describe('code-auditor mission planner', () => {
     ]
     const kickoffs = plan.missions.map(m => renderMissionKickoff(m, contracts, refuted))
     for (const k of kickoffs) {
-      assert.ok(k.bytes <= CODE_AUDITOR_MISSION_BOUNDS.kickoffBytes, `bytes=${k.bytes}`)
+      assert.ok(k.bytes <= CODE_AUDITOR_POOL_BOUNDS.kickoffBytes, `bytes=${k.bytes}`)
       assert.equal(k.systemPrefix, CODE_AUDITOR_MISSION_SYSTEM_PREFIX)
     }
     const trust = kickoffs[plan.missions.findIndex(m => m.tier === 'A')]!
@@ -303,6 +304,30 @@ describe('elastic mission scheduler', () => {
     assert.equal(ev?.kind, 'auditor.missions_incomplete')
     assert.equal(ev?.detail.reason, 'auditor_missions_incomplete')
     assert.equal(ev?.detail.missions, plan.missions.length - result.completed.length)
+  })
+
+  it('sizes the coordinator CAM turn share from the same short window as the turn driver', () => {
+    const startedAt = 1_000_000
+    const deadline = startedAt + 120_000
+    const driver = resolveSwarmGlobalTurnCeiling({
+      maxDurationMs: 120_000,
+      deadlineMs: deadline,
+      nowMs: startedAt + 30_000,
+      budgetUsd: 8,
+    })
+    assert.equal(driver.maxTurns, 480)
+    const coordinator = resolveSwarmGlobalTurnCeiling({
+      maxDurationMs: deadline - startedAt,
+      deadlineMs: deadline,
+      nowMs: startedAt,
+      budgetUsd: 8,
+    })
+    assert.equal(coordinator.maxTurns, driver.maxTurns)
+    assert.equal(
+      resolveCodeAuditorTurnCeiling(coordinator.maxTurns),
+      192,
+      'missionTurnCap <= 40% of 480',
+    )
   })
 
   it('caps mission turns at 40% of the run turn budget at $0/turn, leaving >= 60% for hunters', async () => {

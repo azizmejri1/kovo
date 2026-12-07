@@ -15,9 +15,18 @@ import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
 import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import {
   APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
+  resolveSwarmTurnWindow,
   resolveV9GlobalTurnBudget,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
 } from '../run-safety-budgets.ts'
+import type { SwarmTurnWindowInput } from '../core/budgets/run-safety-budgets-workload.ts'
+
+/** The swarm's global turn ceiling: ONE derivation for the v9 turn driver and the coordinator's CAM pool share. */
+export function resolveSwarmGlobalTurnCeiling(input: SwarmTurnWindowInput & { readonly budgetUsd?: number }) {
+  const window = resolveSwarmTurnWindow(input)
+  const usd = input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}
+  return { window, maxTurns: resolveV9GlobalTurnBudget({ maxDurationMs: window.windowMs, ...usd }).maxTurns }
+}
 import {
   buildAppKnowledgeIndex,
   type AppKnowledgeIndex,
@@ -433,10 +442,18 @@ class SwarmEngineSession implements Option7ToolContext {
         return { result }
       }
 
+      // Same window as the turn driver: the run duration (deadline - start) when known, so the CAM share never
+      // exceeds the driver's global ceiling on short windows.
+      const { deadlineMs, runStartedAtMs, budgetUsd } = this.deps
       const maxTotalTurns =
         this.deps.maxTotalTurns ??
-        resolveV9GlobalTurnBudget({
-          ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
+        resolveSwarmGlobalTurnCeiling({
+          ...(deadlineMs !== undefined && runStartedAtMs !== undefined
+            ? { maxDurationMs: deadlineMs - runStartedAtMs }
+            : {}),
+          deadlineMs: deadlineMs ?? this.now(),
+          nowMs: runStartedAtMs ?? this.now(),
+          ...(budgetUsd !== undefined ? { budgetUsd } : {}),
         }).maxTurns
       const poolMax = Math.min(
         RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency,

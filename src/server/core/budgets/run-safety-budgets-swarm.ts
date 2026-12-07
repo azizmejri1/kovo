@@ -270,7 +270,9 @@ export const SWARM_BURN_RATE_PACER = Object.freeze({
  * resumes at `max(blueprintQueueLowFloor, poolCap)` (hysteresis; each flip emits `mission_paused` / `mission_resumed`).
  * Mission turns share the run's global `maxTotalTurns`: the pool may spend at most `runTurnFraction` of it (matching the
  * 40% USD share, so >= 60% stays reserved for live hunters), floored at one full mission (`missionMaxTurns`) and never
- * above `maxTotalTurns` (`resolveCodeAuditorTurnCeiling`; the scheduler stops with `turn_budget`).
+ * above `maxTotalTurns` (`resolveCodeAuditorTurnCeiling`; the scheduler stops with `turn_budget`). A mission kickoff
+ * (targets + contracts + paired Server Actions) renders within `kickoffBytes`; dropped lines are counted as
+ * `kickoffOmitted` / `actionsOmitted` on `swarm.code_auditor.mission_started`.
  */
 export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   minSlots: 2,
@@ -284,6 +286,7 @@ export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
   blueprintQueueHighPerSlot: 2,
   blueprintQueueLowFloor: 8,
   runTurnFraction: 0.4,
+  kickoffBytes: 12 * 1024, // kovo-cap: physical:CAM_MISSION_CONTEXT_WINDOW
 } as const)
 
 /** CAM mission turn ceiling for a run's global turn budget (`Infinity` when the run has no finite turn budget). Pure. */

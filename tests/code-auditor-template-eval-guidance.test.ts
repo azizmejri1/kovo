@@ -14,9 +14,9 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import { EMIT_BLUEPRINT_TOOL } from '../src/server/engine/code-auditor-emit.ts'
 import {
   CODE_AUDITOR_TOOL_NAMES,
-  EMIT_BLUEPRINT_TOOL,
   runCodeAuditorLoop,
   type CodeAuditorTurnRequest,
 } from '../src/server/engine/code-auditor-worker.ts'

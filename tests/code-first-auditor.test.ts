@@ -15,8 +15,8 @@ import {
   buildAppKnowledgeIndex,
   type AppKnowledgeIndex,
 } from '../src/server/engine/app-knowledge-index.ts'
+import { CODE_AUDITOR_BLUEPRINTS_EMITTED } from '../src/server/engine/code-auditor-emit.ts'
 import {
-  CODE_AUDITOR_BLUEPRINTS_EMITTED,
   CODE_AUDITOR_TOOL_NAMES,
   runCodeAuditorLoop,
   type CodeAuditorHost,

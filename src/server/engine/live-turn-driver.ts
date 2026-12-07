@@ -16,7 +16,7 @@ import {
 } from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import {
-  ASSISTANT_TURN_TEXT_MAX_CHARS, ASSISTANT_TURN_THINKING_MAX_CHARS, resolveSwarmTurnWindow, resolveV9GlobalTurnBudget,
+  ASSISTANT_TURN_TEXT_MAX_CHARS, ASSISTANT_TURN_THINKING_MAX_CHARS,
   TOOL_ARGUMENTS_ERROR_MAX_CHARS,
 } from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
@@ -30,7 +30,7 @@ import { attachAssistantOutput, markTextOnlySettle } from './live-transcript-wri
 import { estimatePromptTokens } from './prompt-budget.ts'
 import { attachTurnUsage } from './swarm-worker.ts'
 import { createHash } from 'node:crypto'
-import { terminatedTurn, type InvestigatorAction, type Option7TurnDriver, type Option7TurnRequest } from './option7-coordinator.ts'
+import { resolveSwarmGlobalTurnCeiling, terminatedTurn, type InvestigatorAction, type Option7TurnDriver, type Option7TurnRequest } from './option7-coordinator.ts'
 import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { RUN_SANDBOX_SCRIPT_PI_TOOL } from './sandbox-repl.ts'
@@ -101,17 +101,6 @@ const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalToke
 /** True for empty-tool turns whose prompts must never poison normal exploration turns. */
 export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 'toolNames'>): boolean {
   return req.toolNames.length === 0
-}
-
-/**
- * Global v9 turn safety ceiling scaled to the run window AND USD budget (`resolveV9GlobalTurnBudget`) so the budget
- * and wall-clock deadline govern the run; omitting `budgetUsd` keeps the legacy duration-only curve.
- */
-export function computeV9MaxGlobalTurns(maxDurationMs?: number, budgetUsd?: number): number {
-  return resolveV9GlobalTurnBudget({
-    ...(maxDurationMs !== undefined ? { maxDurationMs } : {}),
-    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-  }).maxTurns
 }
 
 /** Provider tool schemas (declared once in the tool registry; a static list so the seam guard resolves every name). */
@@ -526,10 +515,11 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     } catch { /* telemetry is additive */ }
   }
   // Swarm-start turn window: pre-swarm wall clock never shrinks the turn ceiling (the deadline still stops each turn).
-  const turnWindow = resolveSwarmTurnWindow({ maxDurationMs: deps.maxDurationMs, deadlineMs: deps.deadlineMs, nowMs: Date.now() })
-  const turnWindowMs = turnWindow.windowMs
   const turnBudgetUsd = deps.budgetUsd ?? Number(deps.run.budgetUsd)
-  const maxGlobalTurns = computeV9MaxGlobalTurns(turnWindowMs, turnBudgetUsd)
+  const { window: turnWindow, maxTurns: maxGlobalTurns } = resolveSwarmGlobalTurnCeiling({
+    maxDurationMs: deps.maxDurationMs, deadlineMs: deps.deadlineMs, nowMs: Date.now(), budgetUsd: turnBudgetUsd,
+  })
+  const turnWindowMs = turnWindow.windowMs
   if (turnWindow.preSwarmShrinkAbsorbed) {
     try {
       deps.storage.event(deps.run.id, 'v9.turn_budget.swarm_window', `Option 7 v9 turn ceiling sized from the swarm window (${maxGlobalTurns} turns), not the ${turnWindow.remainingMs}ms left after pre-swarm stages.`, {

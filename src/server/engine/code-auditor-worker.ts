@@ -36,7 +36,6 @@ import {
 import {
   AUTH_STATE_MACHINE_LANE,
   BLUEPRINT_PROOF_PATHS,
-  CODE_AUDITOR_BLUEPRINTS_EMITTED,
   EMIT_BLUEPRINT_TOOL,
   EXPRESSION_EVAL_ORACLE,
   fail,
@@ -86,8 +85,6 @@ import type {
   SwarmWorkerTurnResult,
   TurnTerminationReason,
 } from './swarm-worker.ts'
-
-export { CODE_AUDITOR_BLUEPRINTS_EMITTED, EMIT_BLUEPRINT_TOOL }
 
 /** Run capabilities that widen the auditor's read-only surface (`code_graph` only when the run has a code graph). */
 export interface CodeAuditorToolGates {
@@ -467,6 +464,7 @@ async function runCodeAuditorMission(
     targets: mission.targets.length,
     kickoffBytes: kick.bytes,
     kickoffOmitted: kick.omitted,
+    actionsOmitted: kick.actionsOmitted,
   })
   const kickoff: ContextMessage = {
     role: 'user',
