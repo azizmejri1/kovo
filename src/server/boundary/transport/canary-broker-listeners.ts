@@ -7,6 +7,7 @@ import type { Socket as DgramSocket } from 'node:dgram'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { Server as HttpsServer } from 'node:https'
 import type { Server as NetServer } from 'node:net'
+import { createHash, randomBytes } from 'node:crypto'
 import { redact } from '../../redact.ts'
 import {
   extractArtifact,
@@ -25,10 +26,58 @@ import {
 import type {
   CanaryDnsProvider,
   CanaryHit,
+  CanaryImdsTarget,
   CanaryListenerInfo,
   CanaryRelay,
   CanaryRelayProfile,
+  MintedCanary,
 } from './canary-broker-types.ts'
+
+/** Per-token response plan: the secret body served only on a real fetch of that token. */
+interface CanaryResponsePlan {
+  mode: 'secret_readback' | 'imds_json'
+  runId: string
+  secret: string
+  imds?: { accessKeyId: string; secretAccessKey: string; issuedAt: number }
+}
+
+interface CanaryReply {
+  status: number
+  contentType: string
+  body: string
+  token: string | null
+  receipt?: Pick<CanaryHit, 'receiptKind' | 'responseBodyMode' | 'responseSecretSha256' | 'imdsCanaryTokenSha256'>
+}
+
+const IMDS_ROLE_NAME = 'kovo-lab-role'
+const IMDS_CREDENTIALS_PATH = '/latest/meta-data/iam/security-credentials'
+const TEXT = 'text/plain; charset=utf-8'
+const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex')
+const notFound = (token: string | null): CanaryReply => ({ status: 404, contentType: TEXT, body: 'not found', token })
+
+/** Simulated IMDS v1/v2 routes (relative to `/latest`) backed by one per-run synthetic credential set. */
+function imdsReply(subpath: string, method: string, token: string, plan: CanaryResponsePlan): CanaryReply {
+  const imds = plan.imds
+  if (!imds) return notFound(token)
+  const path = subpath.replace(/\/+$/, '')
+  if (path === '/latest/api/token' && method === 'PUT') {
+    return { status: 200, contentType: TEXT, body: randomBytes(24).toString('base64'), token }
+  }
+  if (method !== 'GET' && method !== 'HEAD') return notFound(token)
+  if (path === IMDS_CREDENTIALS_PATH) return { status: 200, contentType: TEXT, body: IMDS_ROLE_NAME, token }
+  if (path !== `${IMDS_CREDENTIALS_PATH}/${IMDS_ROLE_NAME}`) return notFound(token)
+  const body = JSON.stringify({
+    Code: 'Success',
+    LastUpdated: new Date(imds.issuedAt).toISOString(),
+    Type: 'AWS-HMAC',
+    AccessKeyId: imds.accessKeyId,
+    SecretAccessKey: imds.secretAccessKey,
+    Token: plan.secret,
+    Expiration: new Date(imds.issuedAt + 6 * 3_600_000).toISOString(),
+  })
+  const receipt = { receiptKind: 'imds_hit', responseBodyMode: 'imds_json', imdsCanaryTokenSha256: sha256Hex(plan.secret) } as const
+  return { status: 200, contentType: 'application/json', body, token, receipt }
+}
 
 export abstract class CanaryBrokerListenerBase {
   protected abstract readonly now: () => number
@@ -50,9 +99,91 @@ export abstract class CanaryBrokerListenerBase {
   protected dnsDomain!: string
   protected dnsProvider?: CanaryDnsProvider
   protected dnsSinkIp = '127.0.0.1'
+  /** Readback/IMDS plans, keyed by minted token; kept a subset of the bounded `minted` registry. */
+  protected readonly responsePlans = new Map<string, CanaryResponsePlan>()
+  /** Active IMDS targets by run (one per run); the bare `/latest/...` route serves only a sole target. */
+  protected readonly imdsTargets = new Map<string, CanaryImdsTarget>()
 
   abstract relayProfile(): CanaryRelayProfile
   protected abstract appendHit(hit: CanaryHit, options?: { ipRateLimitChecked?: boolean }): void
+
+  /** Bind a fresh per-token 128-bit hex `responseSecret` to a just-minted canary; URL moves to `/r/<token>`. */
+  protected attachReadbackPlan(
+    minted: MintedCanary,
+  ): MintedCanary & { responseSecret: string; responseBodyMode: 'secret_readback' } {
+    const responseSecret = randomBytes(16).toString('hex')
+    this.responsePlans.set(minted.token, { mode: 'secret_readback', runId: minted.runId, secret: responseSecret })
+    const httpUrl = minted.httpUrl.replace(`/c/${minted.token}`, `/r/${minted.token}`)
+    return { ...minted, httpUrl, url: httpUrl, responseSecret, responseBodyMode: 'secret_readback' }
+  }
+
+  /** Bind per-run synthetic IMDS credentials (fresh `imdsCanaryToken`) to a just-minted canary. */
+  protected attachImdsPlan(minted: MintedCanary): CanaryImdsTarget {
+    const imdsCanaryToken = `kovo-imds-${randomBytes(16).toString('hex')}`
+    this.responsePlans.set(minted.token, {
+      mode: 'imds_json',
+      runId: minted.runId,
+      secret: imdsCanaryToken,
+      imds: {
+        accessKeyId: `ASIAKOVO${randomBytes(6).toString('hex').toUpperCase()}`,
+        secretAccessKey: randomBytes(30).toString('base64'),
+        issuedAt: this.now(),
+      },
+    })
+    const metadataBaseUrl = minted.httpUrl.replace(`/c/${minted.token}`, `/i/${minted.token}`)
+    const credentialsUrl = `${metadataBaseUrl}${IMDS_CREDENTIALS_PATH}/${IMDS_ROLE_NAME}`
+    const target: CanaryImdsTarget = {
+      ...minted,
+      httpUrl: credentialsUrl,
+      url: credentialsUrl,
+      responseBodyMode: 'imds_json',
+      imdsCanaryToken,
+      roleName: IMDS_ROLE_NAME,
+      metadataBaseUrl,
+      credentialsUrl,
+    }
+    this.imdsTargets.set(minted.runId, target)
+    return target
+  }
+
+  /** Forget a token's readback/IMDS plan (minted-registry eviction or run unsubscribe). */
+  protected dropResponsePlan(token: string): void {
+    const plan = this.responsePlans.get(token)
+    if (!plan) return
+    this.responsePlans.delete(token)
+    if (plan.mode === 'imds_json' && this.imdsTargets.get(plan.runId)?.token === token) {
+      this.imdsTargets.delete(plan.runId)
+    }
+  }
+
+  /**
+   * Response for a callback: the per-token secret (`/r/<token>` or any path of a readback token), the
+   * simulated IMDS tree (`/i/<token>/latest/...`, or bare `/latest/...` only when exactly one IMDS target
+   * is active), 404 for unissued `/r/`, `/i/`, `/latest/` paths, else `null` (legacy `kovo-canary-ok`).
+   */
+  protected planCanaryReply(pathname: string, token: string | null, method: string): CanaryReply | null {
+    const plan = token ? this.responsePlans.get(token) : undefined
+    if (token && plan?.mode === 'secret_readback') {
+      const receipt = {
+        receiptKind: 'readback_served',
+        responseBodyMode: 'secret_readback',
+        responseSecretSha256: sha256Hex(plan.secret),
+      } as const
+      return { status: 200, contentType: TEXT, body: plan.secret, token, receipt }
+    }
+    if (token && plan?.mode === 'imds_json') {
+      const prefix = `/i/${token}`
+      const subpath = pathname.toLowerCase().startsWith(prefix) ? pathname.slice(prefix.length) : pathname
+      return imdsReply(subpath || '/', method, token, plan)
+    }
+    if (!token && (pathname === '/latest' || pathname.startsWith('/latest/')) && this.imdsTargets.size === 1) {
+      const [target] = this.imdsTargets.values()
+      const solePlan = target ? this.responsePlans.get(target.token) : undefined
+      if (target && solePlan) return imdsReply(pathname, method, target.token, solePlan)
+    }
+    if (/^\/(?:r|i|latest)(?:\/|$)/.test(pathname)) return notFound(token)
+    return null
+  }
 
   protected effectiveBaseUrl(): string | null {
     return this.publicBaseUrl ?? this.localBaseUrl
@@ -205,9 +336,13 @@ export abstract class CanaryBrokerListenerBase {
         /* ignore malformed callback streams */
       })
       const finish = () => {
+        let reply: CanaryReply | null = null
         try {
           const url = new URL(req.url ?? '/', `http://${formatHostForUrl(host)}`)
-          const token = extractTokenFromRequest(url, req.headers.host)
+          const method = (req.method ?? 'GET').toUpperCase().slice(0, 16)
+          const extracted = extractTokenFromRequest(url, req.headers.host)
+          reply = this.planCanaryReply(url.pathname, extracted, method)
+          const token = extracted ?? reply?.token ?? null
           const artifact = extractArtifact(url, req.headers['x-kovo-artifact'])
           if (token) {
             const receivedTs = this.now()
@@ -219,7 +354,7 @@ export abstract class CanaryBrokerListenerBase {
             const hit: CanaryHit = {
               protocol: 'http',
               token,
-              method: (req.method ?? 'GET').toUpperCase().slice(0, 16),
+              method,
               path: redact(url.pathname).slice(0, 512),
               query: redact(url.search).slice(0, 512),
               remoteIp,
@@ -227,6 +362,7 @@ export abstract class CanaryBrokerListenerBase {
               headers: normalizeIncomingHeaders(req.headers),
               ...(bodyPreview ? { bodyPreview, bodyBytes: totalBytes } : {}),
               ...(artifact ? { artifact } : {}),
+              ...(reply?.receipt ?? {}),
               receivedAt: new Date(receivedTs).toISOString(),
               timestamp: receivedTs,
             }
@@ -234,14 +370,15 @@ export abstract class CanaryBrokerListenerBase {
           }
         } catch {
           // Ignore malformed URLs on callback listener; still return benign 200.
+          reply = null
         }
         res
-          .writeHead(200, {
-            'content-type': 'text/plain; charset=utf-8',
+          .writeHead(reply?.status ?? 200, {
+            'content-type': reply?.contentType ?? TEXT,
             'cache-control': 'no-store',
             connection: 'close',
           })
-          .end('kovo-canary-ok')
+          .end(reply?.body ?? 'kovo-canary-ok')
       }
       req.on('end', finish)
       req.on('close', () => {
