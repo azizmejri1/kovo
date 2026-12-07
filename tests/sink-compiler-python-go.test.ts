@@ -575,7 +575,7 @@ def fetch_remote_data(url):
 
 def load_tasks(request):
     target = request.data.get("url")
-    validate_url(target)
+    _check_host(target)
     return _download(target)
 
 

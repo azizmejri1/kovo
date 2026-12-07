@@ -87,18 +87,64 @@ export const tierOfKind = (kind: string): { readonly cvssPotentialTier?: CvssPot
 export const norm = (s: string): string => s.toLowerCase().replace(/[_.-]/g, '')
 export const has = (text: string, toks: readonly string[]): boolean =>
   toks.some(t => text.includes(t))
-/** Outbound host-guard evidence (allowlist / pinning / private-address block): suppresses every outbound lead. */
-export const URL_GUARD =
-  'allowlist allowedhost allowedorigin isallowed validateurl safeurl isprivate ssrf'
-    .split(' ')
-    .concat('assertpublic hostallow whitelist pinned'.split(' '))
+/**
+ * Outbound host-guard grammar (stdlib / framework API shapes only, never identifier vocabulary): IP-address
+ * classification, URL validation filters, and a parsed URL's host component compared / looked up in a set.
+ */
+const HOST_GUARD_CALLS: readonly RegExp[] = [
+  /\bipaddress\.ip_(?:address|network|interface)\s*\(|\.is_(?:private|loopback|link_local|reserved|global)\b/,
+  /\bnet\.(?:isIP|isIPv4|isIPv6)\s*\(|\bnew\s+(?:net\.)?BlockList\s*\(|\bipaddr\.(?:parse|process)\s*\(/,
+  /\bnet\.(?:ParseIP|ParseCIDR|LookupIP)\s*\(|\bnetip\.Parse(?:Addr|Prefix)\s*\(/,
+  /\.(?:IsPrivate|IsLoopback|IsLinkLocalUnicast|IsUnspecified)\s*\(\s*\)/,
+  /\bIPAddr\.new\s*\(|\.(?:private|loopback|link_local)\?/,
+  /\bInetAddress\.(?:getByName|getAllByName)\s*\(|\.is(?:SiteLocal|Loopback|LinkLocal|AnyLocal)Address\s*\(/,
+  /\bfilter_var\s*\([^)]*\bFILTER_(?:VALIDATE_URL|VALIDATE_IP|FLAG_NO_PRIV_RANGE|FLAG_NO_RES_RANGE)\b/,
+]
+/** A parsed URL's host component (`new URL(u).hostname`, `urlparse(u).netloc`, `u.Hostname()`, `getHost()`, ...). */
+const HOST_READ =
+  /\.(?:hostname|host|netloc)\b(?!\s*=[^=])|\.(?:Hostname|getHost)\s*\(\s*\)|\.Host\b(?!\s*=[^=])|\bPHP_URL_HOST\b|\[\s*['"]host['"]\s*\]/
+/** Equality / membership / suffix operators and conditional heads a host read may sit in. */
+const HOST_CHECK =
+  /[!=]==?|\bnot\s+in\b|\s\bin\s|\.(?:has|includes|contains|endsWith|endswith|ends_with)\s*\(|\binclude\?\s*\(|\bend_with\?\s*\(|\bin_array\s*\(|\bstrings\.HasSuffix\s*\(|^\s*(?:if|elif|unless|assert|when)\b|\bif\s*\(/
+/** A negated predicate call gating its first argument (`if !f(u) {`, `if (!f(u))`, `if not f(u):`, `unless f(u)`). */
+const NEGATED_GATE =
+  /^\s*(?:if\s*\(?\s*(?:!|not\s+)|unless\s+)[\w.$]+\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]/
 
-/** Request-derived identifiers an outbound URL argument may mention (literal-only URLs are never sinks). */
-const REQUEST_TOKENS: ReadonlySet<string> = new Set(
-  'req request params query body args form input url uri target link callback webhook'
-    .split(' ')
-    .concat('endpoint host src href redirect dest destination feed image avatar'.split(' ')),
-)
+/**
+ * Host-guard evidence in `text`: an IP-classification / URL-filter stdlib call, a parsed host component (directly or
+ * via a local bound from it) checked by equality / membership / suffix / a conditional, or, for each `urlVars` name, a
+ * negated predicate gate over that exact value (`if !f(u) {`, `if not f(u):`).
+ */
+export function hostGuardIn(text: string, urlVars: readonly string[] = []): boolean {
+  const lines = text.split('\n')
+  if (lines.some(l => HOST_GUARD_CALLS.some(re => re.test(l)))) return true
+  const hostLocals = new Set<string>()
+  for (const l of lines) {
+    const m = HOST_READ.exec(l)
+    if (!m) continue
+    if (HOST_CHECK.test(l)) return true
+    const bind = /([A-Za-z_$][\w$]*)\s*:?=(?!=)/.exec(l.slice(0, m.index))
+    if (bind) hostLocals.add(bind[1]!)
+  }
+  const isLocalCheck = (l: string): boolean =>
+    HOST_CHECK.test(l) && dao.identifiersIn(l).some(id => hostLocals.has(id))
+  if (hostLocals.size && lines.some(l => !HOST_READ.test(l) && isLocalCheck(l))) return true
+  const gated = new Set(lines.map(l => NEGATED_GATE.exec(l)?.[1]).filter(v => v !== undefined))
+  return urlVars.some(v => gated.has(v))
+}
+
+/**
+ * Constant-origin outbound arguments: a URL template / concatenation / format string whose literal head already names
+ * the scheme + host, or an environment / SCREAMING_CASE constant root. Anything else non-literal is caller-shaped.
+ */
+const CONSTANT_ORIGIN: readonly RegExp[] = [
+  /^(?:[fr]|f?r)?[`"']\w+:\/\/[^/`"'$#{%]+\//,
+  /^(?:fmt\.Sprintf|String\.format|sprintf)\s*\(\s*["']\w+:\/\/[^/"'%]+\//,
+  /^(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|os\.Getenv|ENV\s*[[.]|System\.getenv|getenv\s*\()/,
+  /^[A-Z][A-Z0-9_]*\b(?![.(])/,
+  /^(?:`\$\{|[fr]?["']\{|["']#\{)[A-Z][A-Z0-9_]*\}/,
+]
+
 /** Direct request reads across the six stacks (Express / Flask / Django / Rails / Laravel / net/http / Gin / Servlet). */
 const REQUEST_READS: readonly RegExp[] = [
   /\b(?:req|request|ctx)\.(?:body|query|params|args|form|files)\b/,
@@ -107,14 +153,6 @@ const REQUEST_READS: readonly RegExp[] = [
   /\bgetParameter\s*\(|\br\.(?:FormValue|PostFormValue|URL)\b|\bc\.(?:Param|Query|PostForm|FormFile)\s*\(/,
 ]
 const requestRead = (text: string): boolean => REQUEST_READS.some(re => re.test(text))
-function requestDerived(args: string): boolean {
-  if (requestRead(args)) return true
-  const words = args.split(/[^A-Za-z_]+/).map(w => w.toLowerCase())
-  if (words.some(w => REQUEST_TOKENS.has(w) || [...REQUEST_TOKENS].some(t => w.endsWith(`_${t}`))))
-    return true
-  return /[a-z](Url|Uri|Host|Endpoint|Target|Link)\b/.test(args)
-}
-
 /** Call argument text after `at` (the index just past the call's `(`): balanced when the call closes on the line. */
 const argsFrom = (line: string, at: number): string =>
   dao.balancedSlice(line, at - 1) || line.slice(at)
@@ -302,16 +340,25 @@ const OUTBOUND_FETCH: readonly RegExp[] = [
 /** Client-rendered component files: an outbound fetch there runs in the browser, never a server-side fetcher. */
 const CLIENT_COMPONENT_EXTS: ReadonlySet<string> = new Set(['.tsx', '.jsx', '.vue', '.svelte'])
 
-function isOutboundFetchSink(line: string): boolean {
-  for (const re of OUTBOUND_FETCH) {
+/**
+ * The fetched URL argument is caller-shaped: a direct request read anywhere in the call, or a first argument that is
+ * neither a constant literal nor a constant-origin URL / environment / SCREAMING_CASE constant (structural, no names).
+ */
+function callerShapedUrl(line: string, m: RegExpExecArray, lang: sql.SinkLang): boolean {
+  const end = m.index + m[0].length
+  const rest = line.slice(end)
+  if (requestRead(rest)) return true
+  const inner = m[0].endsWith('(') ? argsFrom(line, end) : rest
+  const first = (topArgs(inner)[0] ?? '').replace(/[\s);]+$/, '')
+  const arg = first || (/\bnew\s+URL\s*\(([^)]*)\)/.exec(m[0])?.[1] ?? '').trim()
+  return arg !== '' && !isConstant(arg, lang) && !CONSTANT_ORIGIN.some(re => re.test(arg))
+}
+
+function isOutboundFetchSink(line: string, lang: sql.SinkLang): boolean {
+  return OUTBOUND_FETCH.some(re => {
     const m = re.exec(line)
-    if (!m) continue
-    const args = line.slice(m.index + m[0].length).trimStart()
-    // A pure constant URL literal (no interpolation) is not request-derived.
-    if (/^(["'])[^"'`]*\1\s*[,)]/.test(args) || /^`[^`$]*`\s*[,)]/.test(args)) continue
-    if (requestDerived(args.replace(/\bCURLOPT_URL\b/, ''))) return true
-  }
-  return false
+    return m !== null && callerShapedUrl(line, m, lang)
+  })
 }
 
 // ---- 5. auth / session / token state transitions --------------------------------------------------------------
@@ -367,7 +414,7 @@ export function classifySinkLine(line: string, ext: string): SinkSiteClass | nul
       return m !== null && requestRead(line.slice(m.index))
     })
   if (path) return 'path_archive'
-  if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line)) return 'outbound_fetch'
+  if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line, lang)) return 'outbound_fetch'
   return isAuthStateSink(line) ? 'auth_state' : null
 }
 
@@ -447,8 +494,8 @@ const whyOf = (name: string, c: SinkSiteClass, unbound: readonly string[]): stri
 
 /**
  * Classify the lines `[from, to]` (1-based, inclusive) of one scope and emit route-bound `high_impact` hypotheses;
- * `caller` names the scope's caller-controlled locals (the unbound parameters of each hit), and host-guard evidence
- * anywhere in `guardText` (the entry's reach) suppresses outbound leads exactly like the SSRF family.
+ * `caller` names the scope's caller-controlled locals (the unbound parameters of each hit), and host-guard grammar
+ * in `guardText` (the entry's reach, or a deny gate over the fetched caller value) suppresses outbound leads.
  */
 export function scopeHighImpact(
   scope: { readonly file: string; readonly depth: number; readonly name: string },
@@ -458,13 +505,13 @@ export function scopeHighImpact(
   emit: HighImpactEmit,
 ): void {
   const ext = scope.file.slice(scope.file.lastIndexOf('.')).toLowerCase()
-  const hostGuarded = has(norm(ctx.guardText), URL_GUARD)
   const { caller } = ctx
   for (let n = range.from; n <= Math.min(range.to, lines.length); n += 1) {
     const line = lines[n - 1]!
     const c = isCommentLine(line) ? null : classifySinkLine(line, ext)
-    if (c === null || (c === 'outbound_fetch' && hostGuarded)) continue
+    if (c === null) continue
     const unbound = [...new Set(dao.identifiersIn(line).filter(id => caller.has(id)))]
+    if (c === 'outbound_fetch' && hostGuardIn(ctx.guardText, unbound)) continue
     emit(CLASS_META[c][0], scope, n, unbound, whyOf(scope.name, c, unbound))
   }
 }

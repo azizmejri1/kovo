@@ -176,7 +176,7 @@ const EQ_OPS = new Set([
 ])
 // kovo-cap: render:per-hypothesis code slice (lines before / total lines / chars per line) and summary chars in the briefing
 const RENDER = { before: 6, lines: 30, lineChars: 200, summaryChars: 240 } as const
-const { norm, has, URL_GUARD, STEP_UP_CALL, FACTOR_KEYS, isTenantHeader } = pf
+const { norm, has, hostGuardIn, STEP_UP_CALL, FACTOR_KEYS, isTenantHeader } = pf
 /** A structural deny gate (`cg.denyGateShape`) that is not itself an ORM data operation (`repo.update(id, data)`). */
 const gateCall = (c: ts.CallExpression, op: string): cg.DenyGateCall | undefined =>
   PK_OPS.has(op) || WRITE_OPS.has(op) ? undefined : cg.denyGateShape(c)
@@ -443,7 +443,7 @@ function headerFamily(e: Entry, g: cg.SinkCallGraph, extra: ReadonlySet<string>,
 }
 
 function ssrfFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
-  if (e.reached.some(r => has(norm(r.node.getText(g.sourceFile(r.file)!)), URL_GUARD))) return
+  if (e.reached.some(r => hostGuardIn(r.node.getText(g.sourceFile(r.file)!)))) return
   for (const { r, sf, c, callee } of sitesOf(e, g)) {
     const a = c.arguments[0]
     if (!OUTBOUND.has(callee) || !a) continue

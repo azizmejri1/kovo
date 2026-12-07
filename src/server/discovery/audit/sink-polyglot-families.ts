@@ -38,8 +38,8 @@ export type PolyEmit = (
 ) => void
 
 /** Token matching + the outbound host-guard grammar are shared with the high-impact classifier (one definition). */
-export { has, norm, URL_GUARD } from './sink-high-impact-families.ts'
-const { has, norm, URL_GUARD } = hi
+export { has, hostGuardIn, norm } from './sink-high-impact-families.ts'
+const { has, hostGuardIn, norm } = hi
 /** Matched against CALLEE names only (a `totpSecret: null` data key is the sink, never the check). */
 export const STEP_UP_CALL =
   'totp otp authenticator verifytwofactor verify2fa verifycode reauthenticat'
@@ -403,7 +403,8 @@ export function polyglotEntry(
   const body = handlerBody(lines, start)
   const at = { file, depth: 0 }
   const lang = langOf(file)
-  const lower = norm(body.join('\n'))
+  const bodyText = body.join('\n')
+  const lower = norm(bodyText)
   const assigned = /^\s*(?:var\s+|let\s+|final\s+)?(\$?[A-Za-z_]\w*)\s*:?=/
   const reqVars = new Set(
     body.filter(l => has(l, POLY_REQUEST)).map(l => assigned.exec(l)?.[1] ?? ''),
@@ -412,7 +413,7 @@ export function polyglotEntry(
     const sink = POLY_OUTBOUND.find(s => outboundAt(l, s) >= 0)
     const arg = sink ? outboundArgs(statementAt(body, k), outboundAt(l, sink), sink) : ''
     const bound = dao.identifiersIn(arg).filter(id => reqVars.has(id))
-    if (sink && !has(lower, URL_GUARD) && (bound.length || has(arg, POLY_REQUEST))) {
+    if (sink && !hostGuardIn(bodyText, bound) && (bound.length || has(arg, POLY_REQUEST))) {
       const why = `${sink.slice(0, -1)} in ${name} fetches a caller-supplied URL without a host allowlist`
       emit('outbound_ssrf_sink', at, start + k + 1, bound.length ? bound : ['request'], why)
     }

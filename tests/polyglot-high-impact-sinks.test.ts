@@ -16,7 +16,11 @@ import {
   compileSinkSites,
   type CompiledSinkHypothesis,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
-import { sinkClassOfKind } from '../src/server/discovery/audit/sink-high-impact-families.ts'
+import {
+  classifySinkLine,
+  hostGuardIn,
+  sinkClassOfKind,
+} from '../src/server/discovery/audit/sink-high-impact-families.ts'
 import type { RouteGuardIRRecord } from '../src/server/discovery/route-ir/types.ts'
 import {
   buildCodeAuditorSinkIndex,
@@ -361,5 +365,51 @@ describe('Code Auditor sink map = projection of the sink compiler (one authorita
       .split('\n')
       .find(l => l.startsWith('- '))
     assert.equal(first, `- ${go}:${auth.line} auth_state`)
+  })
+})
+
+describe('outbound host-guard + caller-URL evidence is structural API grammar, never identifier vocabulary', () => {
+  it('stdlib IP classification / URL filters / parsed-host checks guard; word-named calls alone never do', () => {
+    const guards = [
+      'if ipaddress.ip_address(socket.gethostbyname(h)).is_private:\n    raise ValueError()',
+      'if (net.isIP(host) !== 0) return res.status(400).end()',
+      'ip := net.ParseIP(h)\nif ip.IsPrivate() {\n\treturn\n}',
+      'raise "x" if IPAddr.new(Resolv.getaddress(h)).private?',
+      'if (InetAddress.getByName(h).isSiteLocalAddress()) throw new IllegalArgumentException();',
+      'if (!filter_var($u, FILTER_VALIDATE_URL)) { abort(400); }',
+      'if (!HOSTS.has(new URL(u).hostname)) return res.status(400).end()',
+      'host = urlparse(u).hostname\nif host not in HOSTS:\n    abort(400)',
+    ]
+    for (const g of guards) assert.equal(hostGuardIn(g), true, g)
+    const words = [
+      'allowlist(u)',
+      'isAllowedHost(u)',
+      'validate_url(u)',
+      'whitelist = load()',
+      'safeUrl(u)',
+    ]
+    for (const w of words) assert.equal(hostGuardIn(w), false, w)
+    // An opaque predicate is a guard only as a deny gate over the exact fetched value.
+    assert.equal(hostGuardIn('if not check(u):\n    return None', ['u']), true)
+    assert.equal(hostGuardIn('if not check(other):\n    return None', ['u']), false)
+    assert.equal(hostGuardIn('check(u)', ['u']), false)
+  })
+
+  it('any non-constant URL argument is caller-shaped; constant-origin / env / CONSTANT roots are not', () => {
+    for (const [line, ext] of [
+      ['  const r = await fetch(x)', '.ts'],
+      ['    resp = requests.get(q, timeout=5)', '.py'],
+      ['\tresp, err := http.Get(v)', '.go'],
+    ] as const)
+      assert.equal(classifySinkLine(line, ext), 'outbound_fetch', line)
+    for (const [line, ext] of [
+      ["  const r = await fetch('https://api.example.com/v1')", '.ts'],
+      ['  const r = await fetch(`https://api.example.com/v1/${id}`)', '.ts'],
+      ['  const r = await fetch(`${API_BASE}/v1/${id}`)', '.ts'],
+      ['  const r = await fetch(process.env.HOOK)', '.ts'],
+      ['    resp = requests.get(f"https://api.example.com/{id}")', '.py'],
+      ['\tresp, err := http.Get(fmt.Sprintf("https://api.example.com/%s", id))', '.go'],
+    ] as const)
+      assert.equal(classifySinkLine(line, ext), null, line)
   })
 })

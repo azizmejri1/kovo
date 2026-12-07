@@ -186,7 +186,8 @@ export function pythonHelperSsrf(
     imports.set(from.file, b)
     return resolveCallee(files, from.file, b, m[1]!)
   }
-  const isGuard = (text: string): boolean => pf.has(pf.norm(text), pf.URL_GUARD)
+  const isGuard = (text: string, vars: ReadonlySet<string> = new Set()): boolean =>
+    pf.hostGuardIn(text, [...vars])
   const visited = new Set<string>([fnKey(root)])
   const walk = (scope: Scope): void => {
     const body = bodyOf(scope.fn)
@@ -194,7 +195,7 @@ export function pythonHelperSsrf(
     // A host allowlist / private-address check in this body (every caller on the chain passed the same check) or in a
     // validator it calls stops the trace: a guarded chain binds nothing.
     const validators = [...text.matchAll(CALL)].map(m => calleeOf(scope.fn, m)).filter(f => !!f)
-    if (isGuard(text) || validators.some(f => isGuard(bodyOf(f).join('\n')))) return
+    if (isGuard(text, scope.tainted) || validators.some(f => isGuard(bodyOf(f).join('\n')))) return
     const tainted = new Set(scope.tainted)
     // The bare request object carries caller data; `request.user` / `request.session` are server-side state.
     const carries = (t: string): string[] =>
