@@ -3,7 +3,10 @@
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import type { Phase0OriginCtx, Phase0RunCtx } from '../src/server/discovery/providers/phase0/context.ts'
+import type {
+  Phase0OriginCtx,
+  Phase0RunCtx,
+} from '../src/server/discovery/providers/phase0/context.ts'
 import {
   phase0OriginReadHelpers,
   selectStratifiedCrawlPersonas as reexportedSelector,
@@ -18,7 +21,12 @@ import {
 
 const ORIGIN = 'https://app.example.test'
 
-const persona = (handle: string, privilege: string, tenantRef?: string, roleLabel = ''): PersonaMetadataInput => ({
+const persona = (
+  handle: string,
+  privilege: string,
+  tenantRef?: string,
+  roleLabel = '',
+): PersonaMetadataInput => ({
   handle,
   privilege,
   tenantRef: tenantRef ?? null,
@@ -33,9 +41,7 @@ const TRIPLE: readonly PersonaMetadataInput[] = [
 
 /** Crawl-time selection for one origin through the real `phase0OriginReadHelpers` persona spine. */
 function crawlSelection(personas: readonly PersonaMetadataInput[]): string[] {
-  const grantPersonas = new Map(
-    personas.map(p => [p.handle, { ...p, originAllowlist: [ORIGIN] }]),
-  )
+  const grantPersonas = new Map(personas.map(p => [p.handle, { ...p, originAllowlist: [ORIGIN] }]))
   const run = {
     host: { scoreEndpointRisk: () => 0, STATIC_ASSET_RE: /$^/ },
     storage: {},
@@ -47,13 +53,19 @@ function crawlSelection(personas: readonly PersonaMetadataInput[]): string[] {
     params: { personas: personas.map(p => p.handle) },
     dynamicParams: new Map(),
   } as unknown as Phase0RunCtx
-  const oc = { origin: ORIGIN, rejectedPersonas: new Set<string>(), evidenceFor: () => undefined } as unknown as Phase0OriginCtx
+  const oc = {
+    origin: ORIGIN,
+    rejectedPersonas: new Set<string>(),
+    evidenceFor: () => undefined,
+  } as unknown as Phase0OriginCtx
   phase0OriginReadHelpers(run, oc)
   return stratifiedCrawlPersonasFor(oc)
 }
 
 const slotHandles = (slots: StratifiedPersonaSlots): string[] =>
-  [slots.ownerA.handle, slots.memberA.handle, slots.ownerB.handle].filter((h): h is string => h !== null)
+  [slots.ownerA.handle, slots.memberA.handle, slots.ownerB.handle].filter(
+    (h): h is string => h !== null,
+  )
 
 /** Parity: whenever an owner is selected, the filled slots are exactly the crawler's stratified set, in order. */
 function assertCrawlParity(personas: readonly PersonaMetadataInput[]): StratifiedPersonaSlots {
@@ -97,7 +109,12 @@ describe('stratified persona readiness slots', () => {
     const personas = [
       ...TRIPLE,
       persona('org_c_owner_revoked', 'revoked', 'org-c'),
-      { handle: 'dual_member', privilege: 'member', tenants: ['org-a', 'org-c'], roleLabel: 'Member' },
+      {
+        handle: 'dual_member',
+        privilege: 'member',
+        tenants: ['org-a', 'org-c'],
+        roleLabel: 'Member',
+      },
     ]
     const slots = assertCrawlParity(personas)
     assert.deepEqual(slotHandles(slots), ['org_a_owner', 'org_a_member', 'org_b_owner'])
@@ -109,7 +126,8 @@ describe('stratified persona readiness slots', () => {
 
   test('missing personas and missing privilege are distinguished', () => {
     const none = assertCrawlParity([])
-    for (const slot of [none.ownerA, none.memberA, none.ownerB]) assert.equal(slot.missing, 'missing_persona')
+    for (const slot of [none.ownerA, none.memberA, none.ownerB])
+      assert.equal(slot.missing, 'missing_persona')
     const membersOnly = assertCrawlParity([TRIPLE[0]!])
     assert.equal(membersOnly.ownerA.missing, 'privilege')
     assert.equal(membersOnly.memberA.handle, 'org_a_member')
@@ -121,7 +139,11 @@ describe('stratified persona readiness slots', () => {
   })
 
   test('slots expose only non-secret metadata keys', () => {
-    const secretBearing = TRIPLE.map(p => ({ ...p, headerName: 'Authorization', credentialId: 'cred-1' }))
+    const secretBearing = TRIPLE.map(p => ({
+      ...p,
+      headerName: 'Authorization',
+      credentialId: 'cred-1',
+    }))
     const slots = stratifiedPersonaSlots(secretBearing)
     for (const slot of [slots.ownerA, slots.memberA, slots.ownerB]) {
       assert.deepEqual(Object.keys(slot).sort(), ['handle', 'missing', 'roleLabel', 'tenantRef'])
