@@ -13,8 +13,8 @@
  *     token) throws at construction: a scan that asked for the bridge fails fast instead of silently running without.
  */
 import { readFileSync } from 'node:fs'
-import { request, type IncomingMessage } from 'node:http'
 import { isAbsolute } from 'node:path'
+import { EgressGateway } from '../../boundary/egress/gateway.ts'
 
 export const CLI_BRIDGE_PROVIDER_NAMES = ['claude', 'codex', 'gemini'] as const
 export type CliBridgeProviderName = (typeof CLI_BRIDGE_PROVIDER_NAMES)[number]
@@ -119,28 +119,16 @@ type Transport = { kind: 'reply'; reply: RawReply } | { kind: 'fail'; reason: st
 const reasonCode = (v: unknown, fallback: string): string =>
   typeof v === 'string' && REASON_RE.test(v) ? v : fallback
 
-function readReply(res: IncomingMessage): Promise<Transport> {
-  return new Promise(resolve => {
-    const chunks: Buffer[] = []
-    let size = 0
-    res.on('data', (c: Buffer) => {
-      size += c.length
-      if (size > MAX_RESPONSE_BYTES) {
-        res.destroy()
-        return resolve({ kind: 'fail', reason: 'bridge_response_too_large' })
-      }
-      chunks.push(c)
-    })
-    res.on('error', () => resolve({ kind: 'fail', reason: 'bridge_unreachable' }))
-    res.on('end', () => {
-      try {
-        const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        resolve({ kind: 'reply', reply: { status: res.statusCode ?? 0, body } })
-      } catch {
-        resolve({ kind: 'fail', reason: 'invalid_bridge_response' })
-      }
-    })
-  })
+/** The bridge is host-local: loopback TCP, or a Unix socket the gateway dials instead of this address. */
+const LOOPBACK = { address: '127.0.0.1', family: 4 } as const
+
+function parseReply(status: number, body: string, truncated: boolean): Transport {
+  if (truncated) return { kind: 'fail', reason: 'bridge_response_too_large' }
+  try {
+    return { kind: 'reply', reply: { status, body: JSON.parse(body) as unknown } }
+  } catch {
+    return { kind: 'fail', reason: 'invalid_bridge_response' }
+  }
 }
 
 /** Create a bridge client; throws on an invalid address or a missing token (fail fast on misconfiguration). */
@@ -152,57 +140,43 @@ export function createCliBridgeClient(opts: {
 }): CliBridgeClient {
   const target = parseCliBridgeAddr(opts.addr)
   const token = readCliBridgeToken(opts.tokenFile, opts.env)
-  const where =
-    target.kind === 'unix'
-      ? { socketPath: target.socketPath }
-      : { host: '127.0.0.1', port: target.port }
+  const origin = target.kind === 'unix' ? 'http://localhost' : `http://127.0.0.1:${target.port}`
 
-  const call = (
+  const call = async (
     method: 'GET' | 'POST',
     path: string,
     body: unknown,
     timeoutMs: number,
     signal?: AbortSignal,
-  ): Promise<Transport> =>
-    new Promise(resolve => {
-      if (signal?.aborted) return resolve({ kind: 'fail', reason: 'aborted' })
-      const payload = body === undefined ? undefined : JSON.stringify(body)
-      let settled = false
-      const done = (t: Transport): void => {
-        if (settled) return
-        settled = true
-        signal?.removeEventListener('abort', onAbort)
-        resolve(t)
-      }
-      const req = request(
-        {
-          ...where,
-          method,
-          path,
-          headers: {
-            authorization: `Bearer ${token}`,
-            ...(payload !== undefined
-              ? {
-                  'content-type': 'application/json',
-                  'content-length': Buffer.byteLength(payload),
-                }
-              : {}),
-          },
+  ): Promise<Transport> => {
+    if (signal?.aborted) return { kind: 'fail', reason: 'aborted' }
+    const payload = body === undefined ? undefined : JSON.stringify(body)
+    const timeout = AbortSignal.timeout(timeoutMs)
+    try {
+      const res = await EgressGateway.egressRawHttp1(new URL(path, origin), LOOPBACK, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(payload !== undefined
+            ? {
+                'content-type': 'application/json',
+                'content-length': String(Buffer.byteLength(payload)),
+              }
+            : {}),
         },
-        res => void readReply(res).then(done),
-      )
-      const onAbort = (): void => {
-        req.destroy()
-        done({ kind: 'fail', reason: 'aborted' })
-      }
-      signal?.addEventListener('abort', onAbort, { once: true })
-      req.setTimeout(timeoutMs, () => {
-        req.destroy()
-        done({ kind: 'fail', reason: 'bridge_timeout' })
+        ...(payload !== undefined ? { body: payload } : {}),
+        readBody: true,
+        maxBodyBytes: MAX_RESPONSE_BYTES,
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        ...(target.kind === 'unix' ? { socketPath: target.socketPath } : {}),
       })
-      req.on('error', () => done({ kind: 'fail', reason: 'bridge_unreachable' }))
-      req.end(payload)
-    })
+      return parseReply(res.status, res.body, res.bodyTruncated)
+    } catch {
+      // Fixed reason codes only: transport errors can carry the socket path / address.
+      if (signal?.aborted) return { kind: 'fail', reason: 'aborted' }
+      return { kind: 'fail', reason: timeout.aborted ? 'bridge_timeout' : 'bridge_unreachable' }
+    }
+  }
 
   return {
     telemetryProvider: 'custom',

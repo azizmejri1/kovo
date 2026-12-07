@@ -104,6 +104,7 @@ export const EGRESS_CALL_ALLOWLIST: Readonly<Record<string, number>> = Object.fr
   'src/server/egress-gateway.ts': Number.POSITIVE_INFINITY,
   'src/server/broker.ts': Number.POSITIVE_INFINITY,
   'src/server/runtime/llm/provider.ts': Number.POSITIVE_INFINITY,
+  'src/server/runtime/llm/cli-bridge-client.ts': 1,
   'src/server/persona-auth.ts': Number.POSITIVE_INFINITY,
   'src/server/verify-rpc.ts': 0,
 })
