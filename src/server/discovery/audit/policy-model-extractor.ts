@@ -20,8 +20,7 @@
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { buildPolicySourceIndex, withUnifiedPolicyWalk } from './policy-source-walk.ts' // server-first 50k walk: backend guards first
-import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles } from './policy-callee-guards.ts'
-import { isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
+import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, expandCalleeHelperFiles, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { bindsCallerSubject } from './policy-caller-subject.ts' // structural self-service subject (caller identity)
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
@@ -773,7 +772,8 @@ export function extractPolicyModel(input: {
       rankedLeads[premiseFiles.has(u.file) ? 0 : 1].push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang,
         resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
         operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
-        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}), ...(bindsCallerSubject(linesOf(u.file) ?? [], u.start, u.end) ? { callerSubject: true } : {}) })
+        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}),
+        ...(bindsCallerSubject(linesOf(u.file) ?? [], u.start, u.end) ? { callerSubject: true } : {}) })
     }
   }
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
