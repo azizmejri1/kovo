@@ -366,7 +366,9 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
   const ghsa = {
     summary: finding.title,
     description: advisoryMarkdown(bundleId, finding, score, band, repo, gate6, dedupe),
-    ...(finding.cvssVector && vectorMatchesBand ? { cvss_vector_string: finding.cvssVector } : { severity: band }),
+    ...(finding.cvssVector && vectorMatchesBand
+      ? { cvss_vector_string: finding.cvssVector }
+      : { severity: band }),
     cwe_ids: cweIds,
     vulnerabilities: [
       {
