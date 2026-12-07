@@ -255,30 +255,106 @@ const ARCHIVE_EXTRACT: readonly RegExp[] = [
   /\b(?:new\s+File|Paths\.get|Path\.of|\.resolve)\s*\([^;]*\.(?:getName|getOriginalFilename)\(\)/,
   /\bmove_uploaded_file\s*\([^)]*\[\s*['"]name['"]\s*\]/,
 ]
-/** Filesystem reads / writes / downloads: sinks when the path argument carries a direct request read. */
-const FS_CALLS: readonly RegExp[] = [
-  /\bfs(?:\.promises)?\.(?:read|write|append)File(?:Sync)?\s*\(/,
-  /\bfs\.create(?:Read|Write)Stream\s*\(|\bfs\.(?:unlink|rm)(?:Sync)?\s*\(/,
-  /\bres\.(?:sendFile|download)\s*\(|\bsend_(?:file|from_directory)\s*\(/,
-  /(^|[^\w.])open\s*\(/,
-  /\b(?:os\.(?:Open|OpenFile|Create|ReadFile|WriteFile|Remove)|ioutil\.ReadFile|http\.ServeFile)\s*\(/,
-  /\bFile\.(?:read|open|write|delete)\b|\bsend_file\b/,
-  /\bnew\s+(?:File|FileInputStream|FileOutputStream)\s*\(|\bFiles\.(?:readAllBytes|write|newInputStream)\s*\(/,
-  /(^|[^\w>:])(?:file_get_contents|readfile|fopen|unlink|file_put_contents)\s*\(/,
-  /^\s*(?:include|require)(?:_once)?\b/,
-  /(^|[^\w.])(?:readFile|writeFile|createReadStream)(?:Sync)?\s*\(|\bFileResponse\s*\(/,
-  /\b[A-Za-z_]\w*\.(?:read|write)_(?:bytes|text)\s*\(/,
+/**
+ * Filesystem reads / writes / downloads: sinks when the PATH operand carries a direct request read or a caller / path
+ * local. `path` = the path argument indices (default `[0]`), `'receiver'` (path-object methods), or `'line'` (paren-less
+ * Ruby / PHP forms, whose operand is the rest of the line unless a parenthesised argument list follows).
+ */
+interface FsApi {
+  readonly re: RegExp
+  readonly path?: readonly number[] | 'receiver' | 'line'
+}
+const FS_CALLS: readonly FsApi[] = [
+  { re: /\bfs(?:\.promises)?\.(?:read|write|append)File(?:Sync)?\s*\(/ },
+  { re: /\bfs\.create(?:Read|Write)Stream\s*\(|\bfs\.(?:unlink|rm)(?:Sync)?\s*\(/ },
+  { re: /\bres\.(?:sendFile|download)\s*\(|\bsend_file\s*\(/ },
+  { re: /\bsend_from_directory\s*\(/, path: [0, 1] },
+  { re: /(^|[^\w.])open\s*\(/ },
+  { re: /\b(?:os\.(?:Open|OpenFile|Create|ReadFile|WriteFile|Remove)|ioutil\.ReadFile)\s*\(/ },
+  { re: /\bhttp\.ServeFile\s*\(/, path: [2] },
+  { re: /\bFile\.(?:read|open|write|delete)\b|\bsend_file\b/, path: 'line' },
+  { re: /\bnew\s+(?:File|FileInputStream|FileOutputStream)\s*\(/, path: [0, 1] },
+  { re: /\bFiles\.(?:readAllBytes|write|newInputStream)\s*\(/ },
+  { re: /(^|[^\w>:])(?:file_get_contents|readfile|fopen|unlink|file_put_contents)\s*\(/ },
+  { re: /^\s*(?:include|require)(?:_once)?\b/, path: 'line' },
+  { re: /(^|[^\w.])(?:readFile|writeFile|createReadStream)(?:Sync)?\s*\(|\bFileResponse\s*\(/ },
+  { re: /\b[A-Za-z_]\w*\.(?:read|write)_(?:bytes|text)\s*\(/, path: 'receiver' },
 ]
 /** Path-join / path-object constructors: a local built by one over caller data is a caller-shaped path. */
 const PATH_JOIN_CALLS: readonly RegExp[] = [
   /\bfilepath\.Join\s*\(|\bos\.path\.join\s*\(|\bpath\.(?:join|resolve)\s*\(/,
   /(^|[^\w.])(?:pathlib\.)?Path\s*\(/,
 ]
-/** Canonical root-containment checks (prefix / relative-path / ancestry APIs) over a path local. */
-const PATH_CONTAINMENT: readonly RegExp[] = [
-  /\bstrings\.HasPrefix\s*\(|\bfilepath\.Rel\s*\(|\bpath\.relative\s*\(|\bos\.path\.commonpath\s*\(/,
-  /\.(?:startswith|startsWith|is_relative_to|relative_to)\s*\(/,
+/**
+ * Canonical root-containment checks over a path operand: the receiver (`.startsWith`), the first argument
+ * (`strings.HasPrefix`), or every argument (`path.relative` / `filepath.Rel`, which resolve / clean both sides).
+ * `lexical` checks compare raw text, so they only guard an operand normalized on the line or in its lineage.
+ */
+interface ContainmentApi {
+  readonly re: RegExp
+  readonly operand: 'receiver' | 'first' | 'args'
+  readonly lexical: boolean
+}
+const PATH_CONTAINMENT: readonly ContainmentApi[] = [
+  { re: /\bstrings\.HasPrefix\s*\(|\bos\.path\.commonpath\s*\(/g, operand: 'first', lexical: true },
+  { re: /\bfilepath\.Rel\s*\(|\bpath\.relative\s*\(/g, operand: 'args', lexical: false },
+  {
+    re: /\.(?:startswith|startsWith|is_relative_to|relative_to)\s*\(/g,
+    operand: 'receiver',
+    lexical: true,
+  },
 ]
+/** Path canonicalizers (`..` / symlink resolution) that make a lexical prefix check a real containment check. */
+const PATH_NORMALIZER =
+  /\b(?:realpath|abspath|normpath|toRealPath|getCanonicalPath)\b|\.(?:resolve|normalize)\s*\(|\bfilepath\.(?:Clean|Abs|EvalSymlinks)\s*\(/
+/** Quoted literals reduced to their interpolations (`${x}`, `#{x}`, PHP `$x`, f-string `{x}`); prose words dropped. */
+const QUOTED = /(?:(?<![\w$])([fF]))?(['"`])((?:\\.|(?!\2)[^\\])*)\2/g
+const operandIds = (text: string): string[] =>
+  dao.identifiersIn(
+    text
+      .replace(
+        QUOTED,
+        (_m, f: string | undefined, _q: string, body: string) =>
+          ` ${(body.match(f ? /\{[^}]*\}/g : /[$#]\{[^}]*\}|\$\w+/g) ?? []).join(' ')} `,
+      )
+      .replace(/\.\s*[A-Za-z_$][\w$]*/g, ''),
+  )
+/** The receiver expression ending at `end` (identifier / member chain with balanced call / index groups). */
+function receiverBefore(line: string, end: number): string {
+  let i = end
+  while (i > 0) {
+    const ch = line[i - 1]!
+    if (ch === ')' || ch === ']') {
+      const open = ch === ')' ? '(' : '['
+      let depth = 0
+      while (i > 0) {
+        i -= 1
+        if (line[i] === ch) depth += 1
+        else if (line[i] === open && (depth -= 1) === 0) break
+      }
+    } else if (/[\w$.]/.test(ch)) i -= 1
+    else break
+  }
+  return line.slice(i, end)
+}
+/** Checked operands (with their normalizer verdict) of every containment call on one line. */
+function containmentOperands(
+  line: string,
+): { readonly ids: string[]; readonly lexical: boolean; readonly normalized: boolean }[] {
+  return PATH_CONTAINMENT.flatMap(api =>
+    [...line.matchAll(api.re)].map(m => {
+      const end = m.index + m[0].length
+      const args = topArgs(argsFrom(line, end))
+      const text =
+        api.operand === 'receiver'
+          ? receiverBefore(line, m.index)
+          : api.operand === 'first'
+            ? (args[0] ?? '')
+            : args.join(',')
+      return { ids: operandIds(text), lexical: api.lexical, normalized: PATH_NORMALIZER.test(text) }
+    }),
+  )
+}
 /** Local assignment (`const x =`, `x :=`, `x, err :=`, `x: T =`): the assigned name and the right-hand side. */
 const LOCAL_ASSIGN =
   /^\s*(?:(?:const|let|var|final)\s+)?([A-Za-z_$][\w$]*)(?:\s*,\s*[A-Za-z_]\w*)*\s*(?::\s*[\w.<>[\]|]+\s*)?:?=(?!=)(.*)$/
@@ -411,9 +487,27 @@ export interface SinkLineFlow {
   readonly caller: ReadonlySet<string>
   readonly pathLocals: ReadonlySet<string>
 }
-const flowConsumes = (text: string, flow: SinkLineFlow | undefined): boolean =>
-  flow !== undefined &&
-  dao.identifiersIn(text).some(id => flow.caller.has(id) || flow.pathLocals.has(id))
+/** The path operand text of one filesystem call match (see `FsApi.path`). */
+function fsPathOperand(line: string, api: FsApi, m: RegExpExecArray): string {
+  const end = m.index + m[0].length
+  if (api.path === 'receiver') return receiverBefore(line, m[0].lastIndexOf('.') + m.index)
+  const lead = m[0].endsWith('(') ? '' : /^\s*\(/.exec(line.slice(end))?.[0]
+  if (lead === undefined) return line.slice(m.index)
+  const args = topArgs(argsFrom(line, end + lead.length))
+  const at = api.path === undefined || api.path === 'line' ? [0] : api.path
+  return at.map(i => args[i] ?? '').join(',')
+}
+/** The call's path operand carries a direct request read or a caller / path local (literal words / members ignored). */
+function fsPathTainted(line: string, api: FsApi, flow: SinkLineFlow | undefined): boolean {
+  const m = api.re.exec(line)
+  if (m === null) return false
+  const text = fsPathOperand(line, api, m)
+  if (requestRead(text)) return true
+  return (
+    flow !== undefined &&
+    operandIds(text).some(id => flow.caller.has(id) || flow.pathLocals.has(id))
+  )
+}
 
 /**
  * The high-impact sink class of one source line (`ext` = the file's lowercased extension), or null; `flow` (a route
@@ -440,12 +534,7 @@ export function classifySinkLine(
   if (isCommandSink(line, lang)) return 'command_exec'
   const path =
     ARCHIVE_EXTRACT.some(re => re.test(line)) ||
-    FS_CALLS.some(re => {
-      const m = re.exec(line)
-      return (
-        m !== null && (requestRead(line.slice(m.index)) || flowConsumes(line.slice(m.index), flow))
-      )
-    })
+    FS_CALLS.some(api => fsPathTainted(line, api, flow))
   if (path) return 'path_archive'
   if (!CLIENT_COMPONENT_EXTS.has(ext) && isOutboundFetchSink(line, lang)) return 'outbound_fetch'
   return isAuthStateSink(line) ? 'auth_state' : null
@@ -528,42 +617,53 @@ const whyOf = (name: string, c: SinkSiteClass, unbound: readonly string[]): stri
 /**
  * Path locals of one scope's lines `[from, to]`, in source order: a local assigned from a `PATH_JOIN_CALLS` expression
  * over a request read / caller id / earlier path local (or derived from an earlier path local) is a path local from
- * its assignment line (`since`). Any local sharing a lineage with an identifier on a canonical containment-check line
- * is `guarded` (fail closed: neither it nor its lineage binds a filesystem sink).
+ * its assignment line (`since`). A canonical containment check whose checked operand (receiver / path argument) names
+ * a local guards that local's lineage from the check's line on (`guardedAt`: only later sinks are suppressed); a
+ * lexical prefix check counts only over an operand normalized on the check or by the local's own assignment.
  */
 function scopePathLocals(
   lines: readonly string[],
   from: number,
   to: number,
   caller: ReadonlySet<string>,
-): { readonly since: ReadonlyMap<string, number>; readonly guarded: ReadonlySet<string> } {
+): {
+  readonly since: ReadonlyMap<string, number>
+  readonly guardedAt: ReadonlyMap<string, number>
+} {
   const since = new Map<string, number>()
   const lineage = new Map<string, ReadonlySet<string>>()
-  const guardIds: string[] = []
+  const normalized = new Set<string>()
+  const guards: { readonly at: number; readonly hit: ReadonlySet<string> }[] = []
+  const lineageOf = (id: string): readonly string[] => [...(lineage.get(id) ?? [id])]
   for (let n = from; n <= to; n += 1) {
     const line = lines[n - 1]!
     if (isCommentLine(line)) continue
-    if (PATH_CONTAINMENT.some(re => re.test(line))) guardIds.push(...dao.identifiersIn(line))
+    for (const op of containmentOperands(line)) {
+      const ids = op.lexical && !op.normalized ? op.ids.filter(id => normalized.has(id)) : op.ids
+      if (ids.length) guards.push({ at: n, hit: new Set(ids.flatMap(lineageOf)) })
+    }
     const m = LOCAL_ASSIGN.exec(line)
     if (!m) continue
     const v = m[1]!,
       rhs = m[2]!
     const ids = dao.identifiersIn(rhs).filter(id => id !== v)
-    const fromPath = ids.filter(id => since.has(id))
-    const joined =
-      PATH_JOIN_CALLS.some(re => re.test(rhs)) &&
-      (requestRead(rhs) || ids.some(id => caller.has(id)))
+    // A path local re-bound over itself (`p = filepath.Clean(p)`) keeps its lineage and takes the new normalization.
+    const fromPath = dao.identifiersIn(rhs).filter(id => since.has(id))
+    const join = PATH_JOIN_CALLS.some(re => re.test(rhs))
+    const joined = join && (requestRead(rhs) || ids.some(id => caller.has(id)))
     if (!joined && !fromPath.length) continue
     since.set(v, since.get(v) ?? n)
-    lineage.set(v, new Set([v, ...fromPath.flatMap(id => [...(lineage.get(id) ?? [])])]))
+    lineage.set(v, new Set([v, ...fromPath.flatMap(lineageOf)]))
+    const aliasOfNormalized = !join && fromPath.some(id => normalized.has(id))
+    if (PATH_NORMALIZER.test(rhs) || aliasOfNormalized) normalized.add(v)
+    else normalized.delete(v)
   }
-  const hit = new Set(guardIds.flatMap(id => [...(lineage.get(id) ?? [id])]))
-  const guarded = new Set(
-    [...new Set([...lineage.keys(), ...caller])].filter(id =>
-      [...(lineage.get(id) ?? [id])].some(x => hit.has(x)),
-    ),
-  )
-  return { since, guarded }
+  const guardedAt = new Map<string, number>()
+  for (const id of new Set([...lineage.keys(), ...caller])) {
+    const at = guards.filter(g => lineageOf(id).some(x => g.hit.has(x))).map(g => g.at)
+    if (at.length) guardedAt.set(id, Math.min(...at))
+  }
+  return { since, guardedAt }
 }
 
 /**
@@ -581,11 +681,12 @@ export function scopeHighImpact(
   const ext = scope.file.slice(scope.file.lastIndexOf('.')).toLowerCase()
   const to = Math.min(range.to, lines.length)
   const paths = scopePathLocals(lines, range.from, to, ctx.caller)
-  const caller = new Set([...ctx.caller].filter(id => !paths.guarded.has(id)))
   for (let n = range.from; n <= to; n += 1) {
     const line = lines[n - 1]!
+    const open = (id: string): boolean => !((paths.guardedAt.get(id) ?? n) < n)
+    const caller = new Set([...ctx.caller].filter(open))
     const pathLocals = new Set(
-      [...paths.since].filter(([id, at]) => at < n && !paths.guarded.has(id)).map(([id]) => id),
+      [...paths.since].filter(([id, at]) => at < n && open(id)).map(([id]) => id),
     )
     const c = isCommentLine(line) ? null : classifySinkLine(line, ext, { caller, pathLocals })
     if (c === null) continue
