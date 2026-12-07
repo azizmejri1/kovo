@@ -55,7 +55,11 @@ import {
   type AuxCredMintStep,
 } from './trace-witness-cred-mints.ts'
 import { discoverTenantHeaders, templateOf } from './trace-witness-tenant-headers.ts'
-import { attributeCredentialActor } from './trace-witness-cred-actor.ts'
+import {
+  attributeCredentialActor,
+  attributedActorOf,
+  withHopCredReuse,
+} from './trace-witness-cred-actor.ts'
 import { sameTenant, selectPrivilegedPersona, tenantOf } from './trace-witness-priv-persona.ts'
 import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
@@ -497,7 +501,7 @@ function withAuxCredMints(
     excluded: new Set([...cited, ...plan.hops.map(h => h.fact.exchangeId)]),
     templateOf: f => templateOf(f, allow),
   })
-  if (aux !== 'over_limit') return { ...plan, ...aux }
+  if (aux !== 'over_limit') return { ...plan, ...withHopCredReuse(plan, consumers, aux) }
   const oracleId = input.oracle ?? 'witness_replay'
   input.emitTelemetryCounter?.({
     type: 'swarm.verify_finding.telemetry_counter',
@@ -665,6 +669,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       templateOf: f => templateOf(f, allow),
       onSecondaryFkScanTruncated: witnessSecondaryFkScanSink(input),
       mutationSlotValue: mutationSlotValueOf(terminal),
+      attributeActor: f => attributedActorOf(input, f),
     },
     hopCreds,
   )

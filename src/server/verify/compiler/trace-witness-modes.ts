@@ -85,6 +85,8 @@ export interface ModePlanContext {
   readonly onSecondaryFkScanTruncated?: ScanTruncatedSink | undefined
   /** Recorded value of the terminal slot the replay overwrites with the mutation canary (readback echo ranking). */
   readonly mutationSlotValue?: string | null
+  /** Fail-closed minted-credential persona of an uncited `anon` fact (`attributedActorOf`; injected, no import cycle). */
+  readonly attributeActor?: (fact: Readonly<HostExchangeFact>) => string | null
 }
 
 export interface TenantEntityRef {
@@ -355,8 +357,15 @@ function collectPool(ctx: ModePlanContext) {
   const cited = new Set(ctx.steps.map(s => s.fact.exchangeId))
   const pool = [...ctx.steps]
   for (const f of ctx.sourceLog.orderedExchanges()) {
-    if (f.actor && ctx.personas.has(f.actor) && !cited.has(f.exchangeId))
-      pool.push({ fact: f, persona: f.actor, tpl: ctx.templateOf(f) })
+    if (cited.has(f.exchangeId)) continue
+    // Uncited `anon` reads sending only a persona-minted credential act as that persona (fail-closed attribution).
+    const actor = ctx.attributeActor?.(f) ?? f.actor
+    if (actor && ctx.personas.has(actor))
+      pool.push({
+        fact: actor === f.actor ? f : { ...f, actor },
+        persona: actor,
+        tpl: ctx.templateOf(f),
+      })
   }
   const attT = tOf(ctx.personas, ctx.terminal.persona)
   const carried = terminalCarried(ctx)

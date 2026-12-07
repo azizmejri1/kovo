@@ -16,8 +16,13 @@
  */
 import { CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import type { HostExchangeFact } from '../../host-fact-log.ts'
-import { detectHopMintedCredentialRef, findUncitedMintHop } from './trace-witness-modes.ts'
-import type { ReplayTraceInput, TraceStep } from './trace-witness-plan.ts'
+import type { AuxCredPlan } from './trace-witness-cred-mints.ts'
+import {
+  detectHopMintedCredentialRef,
+  findUncitedMintHop,
+  type HopCredentialBinding,
+} from './trace-witness-modes.ts'
+import type { ReplayTraceInput, TracePlan, TraceStep } from './trace-witness-plan.ts'
 import { templateOf } from './trace-witness-tenant-headers.ts'
 
 type Fact = Readonly<HostExchangeFact>
@@ -92,13 +97,45 @@ function mintingPersonaOf(input: AttributionInput, fact: Fact): string | null {
 }
 
 /**
+ * The approved, tenant-known persona that minted every credential header of an `anon` fact (cited OR uncited, e.g. a
+ * same-key read-back), else `null` (fail closed; non-`anon` facts and an `anon` persona never attribute).
+ */
+export function attributedActorOf(input: AttributionInput, fact: Fact): string | null {
+  if (input.personas.has(ANON_PRINCIPAL) || fact.actor !== ANON_PRINCIPAL) return null
+  return mintingPersonaOf(input, fact)
+}
+
+/**
  * Re-attribute cited `anon` facts whose every credential header was minted by exactly one approved, tenant-known
  * persona; every other fact (and every ambiguous one) is returned unchanged.
  */
 export function attributeCredentialActor(input: AttributionInput, facts: readonly Fact[]): Fact[] {
-  if (input.personas.has(ANON_PRINCIPAL)) return [...facts]
   return facts.map(f => {
-    const persona = f.actor === ANON_PRINCIPAL ? mintingPersonaOf(input, f) : null
+    const persona = attributedActorOf(input, f)
     return persona ? { ...f, actor: persona } : f
   })
+}
+
+/**
+ * Same-persona reuse of promoted / cited hop credentials: a non-hop consumer replayed as the terminal persona (e.g. a
+ * secondary-FK read-back sending the API key the promoted hop minted) binds the hop's sealed `cap:hop_<k>:*` handle
+ * (only handles the hop replay seals each round) instead of replaying with the credential stripped. Hop bindings win
+ * per header over auxiliary mints; other personas and `anon_control` never receive them.
+ */
+export function withHopCredReuse(
+  plan: Pick<TracePlan, 'hops' | 'terminal' | 'hopCredentialBindings'>,
+  consumers: readonly TraceStep[],
+  aux: AuxCredPlan,
+): AuxCredPlan {
+  const out = new Map(aux.stepCredBindings)
+  const sealed = new Set(plan.hopCredentialBindings.map(b => b.handle))
+  for (const c of consumers) {
+    if (c.persona !== plan.terminal.persona || plan.hops.includes(c)) continue
+    const own = detectHopMintedCredentialRef(plan.hops, c).filter(b => sealed.has(b.handle))
+    if (own.length === 0) continue
+    const covered = new Set(own.map(b => b.headerName))
+    const rest = (out.get(c.fact.exchangeId) ?? []).filter(b => !covered.has(b.headerName))
+    out.set(c.fact.exchangeId, [...own, ...rest])
+  }
+  return { ...aux, stepCredBindings: out }
 }
