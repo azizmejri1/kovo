@@ -39,6 +39,9 @@ import { applyRailsRouteTable } from './policy-ruby-routes.ts' // Rails routes.r
 import { collectJaxRsRoutes } from './policy-java-routes.ts' // JAX-RS @Path resources (+ implementing bodies) -> METHOD /full/path
 import { JAVA_RAILS_PREFILTER_RE, javaMethodOverridesClassSecurity, javaRailsGuardRules } from './policy-java-rails-extractors.ts'
 import { createPolicyRoleIndex, declaresPolicyClass, isPolicyClassName, isSelfScopePolicyMethod } from './policy-class-scope.ts' // class-scoped policy keys + self_scope
+import { chainDeclAt, collectRoutes, isRouteLine, joinPath, resKey, ROUTE_FILE_RE, trpcRouterDirInfo, trpcRouterName, type RouteEntry } from './policy-surface-cohorts.ts'
+import { extractSurfaceCohortLeads, type GuardStrengthTier, type SurfaceCohortLead, type SurfaceCohortUnit } from './policy-surface-cohorts.ts'
+export type { GuardStrengthTier, SurfaceCohortLead } from './policy-surface-cohorts.ts'
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
   | 'role_procedure' | 'policy_authorize' | 'before_action' | 'middleware' | 'policy_method' | 'permission_class' | 'dependency'
@@ -67,11 +70,6 @@ export interface MissingRoleGuardLead {
   readonly confidence: 'high' | 'medium'; readonly reason: 'role_defining_mutation' | 'privileged_sibling_divergence'
   readonly routeHint?: string; readonly nextActionId?: string; readonly rolePremise: ExtractedRolePremise
 }
-/**
- * v11 recall-biased guard strength ladder per handler (weakest first). Upstream lead signal ONLY: it never creates or
- * relaxes a kernel `whitebox_guard` / sibling role premise (those stay conservative in `rolePremises`).
- */
-export type GuardStrengthTier = 'none' | 'authn_only' | 'weak_perm' | 'role_perm' | 'owner_only'
 /** One sensitive handler (privileged action / privileged read / mutation) whose guard is weaker than a role check. */
 export interface GuardLevelLead {
   readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
@@ -88,6 +86,7 @@ export interface PolicyModel {
   readonly guardTierCounts: Readonly<Record<GuardStrengthTier, number>>
   readonly truncated: boolean; readonly filesScanned: number
   readonly unguardedOperations?: readonly string[] // canonical keys of route-bound handlers with no restricting guard
+  readonly cohortLeads?: readonly SurfaceCohortLead[] // advisory cross-file cohort leads (never kernel premises)
 }
 // ---- role vocabulary ------------------------------------------------------------------------------------------
 
@@ -97,7 +96,10 @@ export const ROLE_RANK: readonly string[] = [
 ]
 /** Canonical tier ladder for the C21 lattice: ranks at or above `admin` are `tenant_admin_or_owner`. */
 export const ROLE_LADDER: RoleLadder = { roles: ROLE_RANK, adminRank: ROLE_RANK.indexOf('admin') }
-const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
+/** Strict lattice tiers: owner / superadmin (4) > admin (3) > sub_admin (2.5) > member (2) > viewer (1). */
+const LATTICE_TIER: Readonly<Record<string, number>> = { superadmin: 4, owner: 4, admin: 3, manager: 2.5, maintainer: 2.5, moderator: 2.5,
+  staff: 2.5, billing: 2, editor: 2, member: 2, viewer: 1, guest: 1 }
+const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(ROLE_RANK.filter(r => (LATTICE_TIER[r] ?? 0) >= 2.5)) // sub_admin and above
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
 const roleOf = (token: string): string | undefined => {
@@ -294,35 +296,12 @@ const CONTROL_KW_RE = /^(?:if|for|while|switch|catch|return|super|constructor)$/
 const NEXT_DYNAMIC_SEG_RE = /^\[\[?(?:\.\.\.)?[^\]]+\]\]?$/
 const NEXT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const normNextSeg = (s: string): string => (NEXT_DYNAMIC_SEG_RE.test(s) ? ':id' : s)
-const trpcRouterName = (raw: string): string => raw.replace(/Router$/, '').replace(/[-_](?:router|routes?)$/i, '')
-const NON_GROUP_DIRS: ReadonlySet<string> = new Set([
-  'src', 'app', 'apps', 'packages', 'server', 'api', 'trpc', 'routers', 'router', 'routes', 'procedures',
-  'controllers', 'handlers', 'resolvers', 'endpoints', 'actions', 'utils', 'lib', 'helpers', 'middleware', 'shared', 'common', 'types',
-])
-function trpcRouterDirInfo(rel: string): { readonly dir: string; readonly routerName: string; readonly resource: string } | undefined {
-  const parts = rel.split('/').filter(Boolean)
-  if (parts.length < 2) return undefined
-  const dir = parts.slice(0, -1).join('/'), parent = parts[parts.length - 2]!
-  if (/^[\w-]+[-_]router$/i.test(parent)) {
-    const routerName = trpcRouterName(parent)
-    return { dir, routerName, resource: resKey(routerName) }
-  }
-  const gp = parts.length >= 3 ? parts[parts.length - 3]!.toLowerCase() : ''
-  const inGroupDir = gp === 'routers' || gp === 'router' || parts.slice(0, -1).some(s => s.toLowerCase() === 'trpc')
-  if (inGroupDir && !NON_GROUP_DIRS.has(parent.toLowerCase())) {
-    const routerName = trpcRouterName(parent)
-    return { dir, routerName, resource: resKey(routerName) }
-  }
-  return undefined
-}
-const resKey = (s: string): string => s.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
 const normRes = (cls: string): string => resKey(cls.replace(RES_SUFFIX_RE, '')) || resKey(cls)
 function fileRes(rel: string): string {
   const parts = rel.split('/'), stem = (parts[parts.length - 1] ?? '').replace(/\.[^.]+$/, '')
     .replace(/[._-]?(?:controller|handlers?|router|routes?|views?|resolver|api|endpoints?|actions?|procedures?|service)$/i, '')
   return resKey(!stem || GENERIC_STEMS.has(stem.toLowerCase()) ? (parts[parts.length - 2] ?? stem) : stem)
 }
-const joinPath = (a = '', b = ''): string => `/${[a, b].map(s => s.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`
 
 function multiLineTsMethodName(lines: readonly string[], i: number): string | undefined {
   const m = TS_MULTILINE_METHOD_RE.exec(lines[i] ?? '')
@@ -335,15 +314,6 @@ function multiLineTsMethodName(lines: readonly string[], i: number): string | un
   return undefined
 }
 
-/** Declaration (`export const X = client`) heading the leading-dot method chain that continues on line `i`. */
-function chainDeclAt(lines: readonly string[], i: number): { readonly name: string; readonly line: number } | undefined {
-  for (let j = i - 1; j >= 0; j -= 1) {
-    const m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=(?![=>])/.exec(lines[j] ?? '')
-    if (m) return { name: m[1]!, line: j }
-    if (!/^\s*\??\./.test(lines[j] ?? '') && !/^\s*[)\]}]/.test(lines[j] ?? '')) return undefined
-  }
-  return undefined
-}
 interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string
   readonly deco: number; readonly prefix: string | undefined }
 interface Unit {
@@ -457,35 +427,6 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   return { file: f.rel, lang, units, classGuards }
 }
 
-interface RouteEntry { readonly hint: string; readonly guards: Guard[] }
-const RAILS_ROUTE_RE = /\b(get|post|put|patch|delete)\s+['"]([^'"]+)['"]\s*,\s*to:\s*['"]([\w/]+)#(\w+)['"]/
-const LARAVEL_ROUTE_RE = /Route::(get|post|put|patch|delete|any)\(\s*['"]([^'"]+)['"]\s*,\s*\[\s*(\w+)::class\s*,\s*['"](\w+)['"]\s*\]\s*\)(.*)$/
-const GENERIC_ROUTE_RE = /\.(get|post|put|patch|delete|Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE|HandleFunc|Handle)\(\s*['"`](\/[^'"`]*)['"`]\s*,(.*)/
-const isRouteLine = (l: string): boolean => RAILS_ROUTE_RE.test(l) || LARAVEL_ROUTE_RE.test(l) || GENERIC_ROUTE_RE.test(l)
-const ROUTE_FILE_RE = /Route::|routes\.draw|\.(?:get|post|put|patch|delete|Get|Post|Put|Patch|Delete|HandleFunc|Handle)\(\s*['"`]\//
-
-/** Route registrations (Rails / Laravel / Express / Go) keyed `resource#action` and `#handler`, with route-level + group guards. */
-function collectRoutes(f: RepoSourceFile, lang: PolicyLanguage, into: Map<string, RouteEntry[]>): void {
-  const lines = f.text.split('\n'), scopes: Array<{ minDepth: number; guards: Guard[] }> = []
-  let depth = 0
-  lines.forEach((l, i) => {
-    const before = depth, gs = detectGuards(l, lang, i + 1)
-    const rails = RAILS_ROUTE_RE.exec(l), lara = rails ? null : LARAVEL_ROUTE_RE.exec(l), gen = rails || lara ? null : GENERIC_ROUTE_RE.exec(l)
-    for (const ch of stripStrings(l)) { if (ch === '{') depth += 1; else if (ch === '}') depth -= 1 }
-    while (scopes.length && depth < scopes[scopes.length - 1]!.minDepth) scopes.pop()
-    const active = scopes.flatMap(s => s.guards)
-    const add = (key: string, method: string, path: string, own: Guard[]): void => {
-      const list = into.get(key) ?? []
-      const verb = method.toUpperCase().replace('HANDLEFUNC', 'ANY').replace('HANDLE', 'ANY')
-      list.push({ hint: `${verb} ${path}`, guards: [...active, ...own] }); into.set(key, list)
-    }
-    if (rails) add(`${resKey(rails[3]!.split('/').pop()!)}#${rails[4]!.toLowerCase()}`, rails[1]!, rails[2]!, gs)
-    else if (lara) add(`${normRes(lara[3]!)}#${lara[4]!.toLowerCase()}`, lara[1]!, joinPath('', lara[2]!), detectGuards(lara[5] ?? '', lang, i + 1))
-    else if (gen) { const h = identifiersIn(gen[3] ?? '').pop(); if (h) add(`#${h.toLowerCase()}`, gen[1]!, gen[2]!, gs) }
-    else if (gs.length && /\b(?:group|Group|use|Use)\s*\(/.test(l)) scopes.push({ minDepth: depth > before ? before + 1 : before, guards: gs })
-  })
-}
-
 /** JAX-RS resource methods -> routed units (Allman-style bodies the line parser misses become units); annotation guards only. */
 function applyJaxRsRoutes(parsed: ParsedFile[], files: readonly RepoSourceFile[]): void {
   const textOf = new Map(files.map(f => [f.rel, f.text]))
@@ -572,7 +513,7 @@ export function extractPolicyModel(input: {
   const lim = withUnifiedPolicyWalk(resolvePolicyModelScanBudget({ env, ...overrides }), env, input.limits?.maxFiles)
   const index = input.index ?? (input.repoRoot ? buildPolicySourceIndex(input.repoRoot, lim.walk) : undefined)
   if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], guardLevelLeads: [], guardTierCounts: emptyTierCounts(), truncated: false, filesScanned: 0 }
-  const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
+  const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry<Guard>[]>()
   let truncated = index.truncated
   const trpcKeys = collectTrpcRouterKeys(index.files)
   const guardIndex = withMixinFactoryVerdicts(collectVacuousGuardNames(index.files), collectMixinFactoryVerdicts(index.files))
@@ -580,7 +521,7 @@ export function extractPolicyModel(input: {
   for (const f of index.files) {
     const lang = LANG_BY_EXT[f.ext]
     if (!lang) continue
-    if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, lang, routes)
+    if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, (t, n) => detectGuards(t, lang, n), normRes, routes)
     if (hasGuardWords(f.text) || isHandlerPath(f.rel) || declaresPolicyClass(f.text)) parsed.push(parseFile(f, lang, trpcKeys))
   }
   expandCalleeHelperFiles(index.files, parsed, privRoles, f => LANG_BY_EXT[f.ext] && parseFile(f, LANG_BY_EXT[f.ext]!, trpcKeys))
@@ -757,11 +698,15 @@ export function extractPolicyModel(input: {
   const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
   const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles), cutScan = () => { truncated = true }
   const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []], unguardedOps = new Set<string>()
+  const cohortUnits: SurfaceCohortUnit[] = [] // cross-file cohort projection (advisory leads only)
   for (const hs of groups.values()) {
     for (const u of hs) {
       const guardTier = schemaGuarded(u) ? 'role_perm' : guardStrengthTierOf(u.guards) // own declarative policy premise
       const tier: GuardStrengthTier = guardTier === 'none' && hasAuthnMarker(linesOf(u.file), u) ? 'authn_only' : guardTier
       guardTierCounts[tier] += 1
+      const read = !isMutation(u) && (verbOf(u.name) === 'read' || /^GET |#gql:query:/.test(u.routeHint ?? '')) // cohort projection:
+      if (!u.ambiguous) cohortUnits.push({ ...u, line: u.start, read, tier: u.denySignal && tier === 'none' ? 'weak_perm' : tier,
+        guardRoles: u.guards.map(g => privRoles(g.roles)).filter(r => r.length > 0), authoritySurface: u.mutatesRole || isTenantPriv(u) })
       const hint = cleanlyUnguardedOperation(u, tier, callee, () => namesUnprovenGuard(linesOf(u.file) ?? [], u, guardIndex))
       if (hint) unguardedOps.add(canonicalRoleOperationKey(hint))
       if (tier === 'role_perm' || tier === 'owner_only' || u.ambiguous || u.denySignal || leadIds.has(`${u.file}:${u.start}`)) continue
@@ -778,6 +723,9 @@ export function extractPolicyModel(input: {
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
   const unguardedOperations = [...unguardedOps].slice(0, lim.maxGuardLevelLeads) // same finite cap as the tier leads
   if (guardLevelLeads.length < allGuardLevelLeads.length || unguardedOperations.length < unguardedOps.size) truncated = true
+  const cohortTools = { latticeTierOf: (r: string) => LATTICE_TIER[r], leadId: fnv, linesOf, maxLeads: lim.maxGuardLevelLeads }
+  const cohort = extractSurfaceCohortLeads(cohortUnits, cohortTools)
+  if (cohort.truncated) truncated = true // advisory cross-file cohort leads: never pushed into `rolePremises`
   // CanCanCan ability rows (`can :manage, Project if user.admin?`) are rules without a handler unit.
   for (const f of index.files) {
     if (f.ext !== '.rb' || !/^\s*can\s+:/m.test(f.text)) continue
@@ -794,6 +742,6 @@ export function extractPolicyModel(input: {
   }
   return {
     rules, roleHierarchy: rankRoles(rules.map(r => r.role).filter(r => ROLE_RANK.includes(r))), resourcePolicies, missingGuardLeads, rolePremises,
-    guardLevelLeads, guardTierCounts, truncated, filesScanned: index.files.length, unguardedOperations,
+    guardLevelLeads, guardTierCounts, truncated, filesScanned: index.files.length, unguardedOperations, cohortLeads: cohort.leads,
   }
 }

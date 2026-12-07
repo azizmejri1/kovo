@@ -150,6 +150,20 @@ const ROW_IDENTIFIER_TOKENS: ReadonlySet<string> = new Set(['id', 'ids', 'uuid',
 export function isRowIdentifierKey(name: string): boolean {
   return isFkLikeField(name) || ROW_IDENTIFIER_TOKENS.has(walkTokensOf(name).at(-1) ?? '')
 }
+/** Globally unique (tenant-less) lookup keys: a mutating lookup by one needs a dominating tenant predicate. */
+const GLOBAL_IDENTIFIER_TOKENS: ReadonlySet<string> = new Set(['email', 'username', 'handle', 'phone', 'login', 'externalid'])
+export const isGlobalIdentifierKey = (name: string, uniques: ReadonlySet<string> = new Set()): boolean =>
+  GLOBAL_IDENTIFIER_TOKENS.has(name.toLowerCase().replace(/[_-]/g, '')) || uniques.has(name.toLowerCase())
+const UNIQUE_FIELD_RES: readonly RegExp[] = [/^[ \t]*(\w+)[ \t]+\w+[?[\]]*[ \t][^\n]*@unique\b/gm, // Prisma `@unique`
+  /^[ \t]*(\w+)[ \t]*=[^\n]*\bunique[ \t]*=[ \t]*True\b/gm, /@Column\(\s*\{[^}]*\bunique\s*:\s*true[^}]*\}\s*\)\s*(?:readonly\s+)?(\w+)/g]
+/** Field names a schema declares unique: Prisma `@unique`, SQLAlchemy / Django `unique=True`, TypeORM `{ unique: true }`. */
+export function schemaUniqueFields(files: Iterable<readonly [string, string]>): ReadonlySet<string> {
+  const out = new Set<string>()
+  for (const [, text] of files) {
+    if (text.includes('unique')) for (const re of UNIQUE_FIELD_RES) for (const m of text.matchAll(re)) out.add(m[1]!.toLowerCase())
+  }
+  return out
+}
 
 /** Strict tenant stems over predicate NAMES (keys / kwargs / columns), splitting `__` lookups and compound `_` keys. */
 export function tenantStemsOfNames(names: readonly string[]): string[] {
@@ -197,14 +211,12 @@ export function mergeTenantModels(models: readonly TenantModelInfo[]): SchemaTen
 }
 
 // ---- shared lexical helpers (adapters) ---------------------------------------------------------------------------
-
 /** 1-based line number of `index` in `text`. */
 export function lineAt(text: string, index: number): number {
   let line = 1
   for (let i = 0; i < index && i < text.length; i += 1) if (text.charCodeAt(i) === 10) line += 1
   return line
 }
-
 /** Precomputed line starts for fast repeated `index -> line` lookups on one file. */
 export function lineIndexer(text: string): (index: number) => number {
   const starts = [0]
@@ -215,9 +227,7 @@ export function lineIndexer(text: string): (index: number) => number {
     return lo + 1
   }
 }
-
 const CLOSERS: Readonly<Record<string, string>> = { '(': ')', '{': '}', '[': ']' }
-
 /** Balanced bracket slice starting at the opener at `open` (string-literal aware, bounded); `''` when unbalanced. */
 export function balancedSlice(text: string, open: number, maxChars = 6_000): string {
   const opener = text[open], closer = opener ? CLOSERS[opener] : undefined
