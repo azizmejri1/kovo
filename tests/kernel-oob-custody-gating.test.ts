@@ -81,6 +81,41 @@ describe('oob_custody boundary-tier corpus pins (@kernel)', () => {
   }
 })
 
+describe('oob_custody Tier B IMDS attribution review pins (@kernel)', () => {
+  const review = JSON.parse(
+    readFileSync(
+      join(ROOT, 'tests', 'parity', 'corpus', 'r3-05-oob-custody-imds-attribution-fp.json'),
+      'utf8',
+    ),
+  ) as BoundaryCase
+
+  it('is a rejecting FP case on the oob oracle file with only FP pins', () => {
+    assert.equal(review.side, 'fp')
+    assert.equal(review.expected.confirmed, false)
+    assert.deepEqual(review.covers.files, [OOB_FILE])
+    assert.ok(review.oobBoundaryPins.length >= 3)
+    assert.ok(review.oobBoundaryPins.every(p => p.side === 'fp' && !p.expected.confirmed))
+  })
+
+  for (const p of review.oobBoundaryPins) {
+    it(`FP ${p.id}`, () => {
+      const v = evaluateOobCustody(p.input)
+      assert.deepEqual({ confirmed: v.confirmed, reasonCode: v.reasonCode }, p.expected, v.reason)
+      assert.equal(v.boundaryTier, null)
+    })
+  }
+
+  it('the stray-hit pins differ from the Tier B twin only in their IMDS receipts', () => {
+    const twin = pin('k4-tier-b-imds-twin')
+    for (const p of review.oobBoundaryPins) {
+      const { boundary: pb, ...pr } = p.input
+      const { boundary: tb, ...tr } = twin
+      assert.deepEqual(pr, tr, p.id)
+      assert.deepEqual({ ...pb, imdsReceipts: [] }, { ...tb, imdsReceipts: [] }, p.id)
+    }
+  })
+})
+
 describe('oob_custody boundary-tier edge guards (@kernel)', () => {
   it('labels the proven tier and nulls it on every rejection', () => {
     assert.equal(

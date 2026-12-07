@@ -54,13 +54,13 @@ export interface OobBoundaryReceipt {
   readonly servedSecretSha256: string
 }
 
-/** Boundary-tier evidence: the host transcript planes of the probe / control plus broker receipts. */
+/** Boundary-tier evidence: host transcript planes of probe / control plus broker receipts. */
 export interface OobBoundaryEvidence {
-  /** Tier A: host-held per-token 128-bit hex `responseSecret` and the broker's `readback_served` receipt. */
+  /** Tier A: host-held 128-bit hex `responseSecret` + broker `readback_served` receipt. */
   readonly readback?: { readonly responseSecret: string; readonly receipt: OobBoundaryReceipt } | null
-  /** Tier B: every broker receipt on the run's simulated IMDS / internal sentinel token over the watch. */
+  /** Tier B: every broker receipt on the run's IMDS sentinel token over the watch. */
   readonly imdsReceipts?: readonly OobBoundaryReceipt[]
-  /** Every request plane of the probe exchange (line, headers, body) as the host recorded it. */
+  /** Every request plane of the probe (line, headers, body) as host-recorded. */
   readonly probeRequestText: string
   readonly probeResponseBody: string
   readonly controlRequestText: string
@@ -337,20 +337,19 @@ function readbackTier(b: OobBoundaryEvidence, input: OobCustodyInput, ctrl: OobC
   return b.probeResponseBody.toLowerCase().includes(secret) ? { code: 'ok', tier: 'response_secret_readback' } : null
 }
 
-/** Tier B: an attested `imds_hit` inside the probe window and none inside the inert control's watch. */
+/** Tier B: all `imds_hit`s in the probe window (run-shared sentinel: stray hits void attribution), none in control. */
 function imdsTier(b: OobBoundaryEvidence, input: OobCustodyInput, ctrl: OobCarrierArm): TierResult | null {
   const rs = b.imdsReceipts
   if (rs === undefined || (Array.isArray(rs) && rs.length === 0)) return null
   if (!Array.isArray(rs) || rs.length > MAX_BOUNDARY_RECEIPTS) return { code: 'oob_imds_unattested' }
   const p = input.probe
   const end = p.endedAtMs + (input.graceMs ?? FALLBACK_GRACE_MS)
-  let inProbe = false
   for (const r of rs) {
-    if (!receiptOk(r, 'imds_hit', input, ctrl)) return { code: 'oob_imds_unattested' }
+    if (!receiptOk(r, 'imds_hit', input, ctrl) || r.token === p.token) return { code: 'oob_imds_unattested' }
     if (r.receivedAtMs >= ctrl.startedAtMs && r.receivedAtMs <= ctrl.observedUntilMs) return { code: 'oob_imds_control_overlap' }
-    if (r.receivedAtMs > p.startedAtMs && r.receivedAtMs <= end) inProbe = true
+    if (!(r.receivedAtMs > p.startedAtMs && r.receivedAtMs <= end)) return { code: 'oob_imds_unattested' }
   }
-  return inProbe ? { code: 'ok', tier: 'internal_imds_boundary' } : { code: 'oob_imds_unattested' }
+  return { code: 'ok', tier: 'internal_imds_boundary' }
 }
 
 /** First proven tier (A before B); otherwise the most specific tier failure, else the blind-webhook veto. */
