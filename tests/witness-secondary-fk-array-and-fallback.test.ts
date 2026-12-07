@@ -283,6 +283,11 @@ test('Mode 3 nested-DTO array FK Server Action confirms on the vulnerable twin; 
       personas,
       transport,
     })
+    // A clean twin whose only remaining readback is the action's HTML page fails closed at the `RSC: 1` upgrade.
+    if (!replay.ok && twin !== 'vuln') {
+      assert.equal(replay.failureCode, 'readback_unavailable', `${twin}: ${JSON.stringify(replay)}`)
+      continue
+    }
     assert.ok(replay.ok, `${twin}: ${JSON.stringify(replay)}`)
     assert.equal(replay.witnessMode, 'secondary_fk_write')
     const r0 = replay.rounds[0]!

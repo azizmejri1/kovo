@@ -6,18 +6,17 @@ import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
-import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
+import type { CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import {
   VERIFY_PAYLOAD_MAX_LEAF_DEPTH,
   WITNESS_RESPONSE_MAX_JSON_LEAVES,
 } from '../../run-safety-budgets.ts'
-import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
+import { CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import {
   detectHopMintedCredentialRef,
   extractFlightAwareJsonLeaves,
   findUncitedMintHop,
-  NON_TENANT_HEADERS,
   planAuthzWitnessMode,
   type AuthzWitnessMode,
   type BaselineReadPlan,
@@ -45,8 +44,16 @@ import {
 } from './trace-witness-seed-slots.ts'
 import {
   failsUnplannedSecondaryFk,
+  mutationSlotValueOf,
   witnessSecondaryFkScanSink,
 } from './trace-witness-slot-helpers.ts'
+import {
+  AUX_CRED_MINT_LIMIT_COUNTER,
+  findStaticCredHeader,
+  planAuxCredMints,
+  type AuxCredMintStep,
+} from './trace-witness-cred-mints.ts'
+import { discoverTenantHeaders, templateOf } from './trace-witness-tenant-headers.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
 import {
   gatherVictimReadbackEcho,
@@ -74,8 +81,6 @@ export const MAX_ATTACKER_HOPS = 4
 export const MAX_JSON_LEAVES = WITNESS_RESPONSE_MAX_JSON_LEAVES
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
-const isNonBrokerCredHeader = (name: string): boolean =>
-  CREDENTIAL_HEADERS.has(name) && name.startsWith('x-')
 export const ANON_PRINCIPAL = 'anon'
 
 export type WitnessArm =
@@ -205,6 +210,9 @@ export interface TracePlan {
   readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
   readonly anchor: TraceStep | null
   readonly factorySeed: FactorySeedPlan | null
+  /** Same-persona `x-*` credential mints replayed first each round, bound per consumer step (`cap:aux_<k>:<path>`). */
+  readonly auxCredMints: readonly AuxCredMintStep[]
+  readonly stepCredBindings: ReadonlyMap<string, readonly HopCredentialBinding[]>
 }
 
 const SECONDARY_FK_UNPLANNABLE =
@@ -226,30 +234,6 @@ export const isFailure = (v: unknown): v is WitnessReplayFailure =>
 const segments = (p: string): string[] => p.split(/[./[\]]+/).filter(Boolean)
 const requestText = (s: TraceStep): string =>
   `${s.fact.pathAndQuery}\n${s.fact.rawRequestBody ?? ''}`
-
-function templateOf(
-  fact: Readonly<HostExchangeFact>,
-  allow?: ReadonlySet<string>,
-): CompiledRequestTemplate {
-  const headers: Record<string, string> = {}
-  const attested = new Set<string>()
-  for (const [k, v] of Object.entries(fact.requestHeaders)) {
-    const lower = k.toLowerCase()
-    if (BROKER_OWNED_HEADERS.has(lower)) continue
-    headers[k] = v
-    if (allow?.has(lower) && !CREDENTIAL_HEADERS.has(lower)) attested.add(lower)
-  }
-  const body =
-    fact.rawRequestBody !== null && fact.rawRequestBody.length > 0 ? fact.rawRequestBody : undefined
-  return decodeTemplate({
-    origin: fact.origin,
-    method: fact.method,
-    path: fact.pathAndQuery,
-    headers,
-    ...(body !== undefined ? { body } : {}),
-    ...(attested.size > 0 ? { allowHeaderNames: attested } : {}),
-  })
-}
 
 export interface JsonLeafWalk {
   readonly leaves: Map<string, string>
@@ -348,65 +332,6 @@ interface PlanSteps {
   readonly hops: readonly TraceStep[]
 }
 
-function discoverTenantHeaders(input: ReplayTraceInput) {
-  const allow = new Set<string>()
-  const byTenant = new Map<string, Map<string, string>>()
-  const put = (t: string, h: string, v: string) => {
-    if (!t || !v || CREDENTIAL_HEADERS.has(h)) return
-    const m = byTenant.get(t) ?? byTenant.set(t, new Map()).get(t)!
-    if (!m.has(h)) m.set(h, v)
-  }
-  for (const h of [...(input.allowHeaderNames ?? []), ...(input.observedTenantHeaders ?? [])]) {
-    const lc = h.trim().toLowerCase()
-    if (lc && !CREDENTIAL_HEADERS.has(lc)) allow.add(lc)
-  }
-  for (const r of input.personaLedger?.listTenantHeaders() ?? []) {
-    const lc = r.headerName.trim().toLowerCase()
-    if (lc && !CREDENTIAL_HEADERS.has(lc) && allow.add(lc))
-      put(r.tenant.trim().toLowerCase(), lc, r.value.trim())
-  }
-  const perHdr = new Map<string, Map<string, Set<string>>>()
-  for (const f of input.sourceLog.orderedExchanges()) {
-    const t = f.actor ? tenantOf(input, f.actor) : ''
-    if (!t) continue
-    for (const [k, rawV] of Object.entries(f.requestHeaders)) {
-      const lc = k.trim().toLowerCase()
-      if (!rawV.trim() || NON_TENANT_HEADERS.has(lc)) continue
-      const tm = perHdr.get(lc) ?? perHdr.set(lc, new Map()).get(lc)!
-      ;(tm.get(t) ?? tm.set(t, new Set()).get(t)!).add(rawV.trim())
-    }
-  }
-  for (const [lc, tm] of perHdr) {
-    const uniq = [...tm.values()].filter(s => s.size === 1).map(s => [...s][0]!)
-    if (tm.size >= 2 && new Set(uniq).size >= 2) allow.add(lc)
-    const claimed = new Set(uniq)
-    for (const [t, vs] of tm) {
-      const own = vs.size === 1 ? [...vs] : [...vs].filter(v => !claimed.has(v))
-      if (own.length === 1) put(t, lc, own[0]!)
-    }
-  }
-  return { allow: allow.size > 0 ? allow : undefined, tenantHeadersByTenant: byTenant }
-}
-
-function findStaticCredHeader(
-  step: TraceStep,
-  bindings: readonly HopCredentialBinding[],
-  personas: ReadonlyMap<string, ResolvedPersona>,
-): string | null {
-  const p = personas.get(step.persona)
-  const owned = new Set(
-    [p?.headerName, ...Object.keys(p?.extraHeaders ?? {})].map(s => (s ?? '').trim().toLowerCase()),
-  )
-  const bound = new Set(
-    bindings.filter(b => b.consumerExchangeId === step.fact.exchangeId).map(b => b.headerName),
-  )
-  for (const [k, v] of Object.entries(step.fact.requestHeaders)) {
-    const lc = k.trim().toLowerCase()
-    if (v.trim() && isNonBrokerCredHeader(lc) && !owned.has(lc) && !bound.has(lc)) return lc
-  }
-  return null
-}
-
 function terminalFailure(
   terminalId: string | undefined,
   facts: readonly Readonly<HostExchangeFact>[],
@@ -492,6 +417,42 @@ function isSetupFreeAdminMutation(
       ...(body !== null ? { body } : {}),
     }).outcome === 'ok'
   )
+}
+
+/**
+ * Finalize a plan (no anchor / factory seed unless set) and attach auxiliary `x-*` credential mints for its non-hop
+ * replay steps; fails closed over the round cap.
+ */
+function withAuxCredMints(
+  input: ReplayTraceInput,
+  cited: ReadonlySet<string>,
+  allow: ReadonlySet<string> | undefined,
+  partial: Omit<TracePlan, 'auxCredMints' | 'stepCredBindings' | 'anchor' | 'factorySeed'> &
+    Partial<TracePlan>,
+): TracePlan | WitnessReplayFailure {
+  const plan = { anchor: null, factorySeed: null, ...partial }
+  const base = plan.secondaryFk ?? plan.baselineRead
+  const consumers = [
+    ...plan.prelude.filter(s => !plan.hops.includes(s)),
+    ...[plan.readback, base?.victimBaseline, base?.attackerBaseline].filter(s => s != null),
+  ]
+  const aux = planAuxCredMints({
+    sourceLog: input.sourceLog,
+    personas: input.personas,
+    consumers,
+    excluded: new Set([...cited, ...plan.hops.map(h => h.fact.exchangeId)]),
+    templateOf: f => templateOf(f, allow),
+  })
+  if (aux !== 'over_limit') return { ...plan, ...aux }
+  const oracleId = input.oracle ?? 'witness_replay'
+  input.emitTelemetryCounter?.({
+    type: 'swarm.verify_finding.telemetry_counter',
+    counter: AUX_CRED_MINT_LIMIT_COUNTER,
+    oracleId,
+  })
+  const msg =
+    'session-minted x-* credentials of replayed victim/baseline steps need more mint steps than the round cap'
+  return fail('capability_unbound', msg, plan.terminal.tpl.operationKey)
 }
 
 export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFailure {
@@ -640,6 +601,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       tenantEntities: input.personaLedger?.list?.() ?? [],
       templateOf: f => templateOf(f, allow),
       onSecondaryFkScanTruncated: witnessSecondaryFkScanSink(input),
+      mutationSlotValue: mutationSlotValueOf(terminal),
     },
     hopCreds,
   )
@@ -652,24 +614,23 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     : terminal.fact.method.toUpperCase() === 'DELETE' && !decision.secondaryFk
       ? 'delete'
       : 'write'
-  const mkPlan = (victimPersona: string, extra: Partial<TracePlan>): TracePlan => ({
-    terminal,
-    hops,
-    prelude: hops,
-    readback: null,
-    victimPersona,
-    privilegedPersona: priv,
-    anonKeepsMutation: false,
-    mode,
-    witnessMode: decision.witnessMode,
-    baselineRead: null,
-    secondaryFk: null,
-    hopCredentialBindings: hopCreds,
-    seedSlots: new Map(),
-    anchor: null,
-    factorySeed: null,
-    ...extra,
-  })
+  const mkPlan = (v: string, extra: Partial<TracePlan>) =>
+    withAuxCredMints(input, cited, allow, {
+      terminal,
+      hops,
+      prelude: hops,
+      readback: null,
+      victimPersona: v,
+      privilegedPersona: priv,
+      anonKeepsMutation: false,
+      mode,
+      witnessMode: decision.witnessMode,
+      baselineRead: null,
+      secondaryFk: null,
+      hopCredentialBindings: hopCreds,
+      seedSlots: new Map(),
+      ...extra,
+    })
   const anchorBase = decision.secondaryFk?.victimBaseline ?? decision.baselineRead?.victimBaseline
   if (anchorBase) {
     const baseErr = overLimit([anchorBase])
@@ -684,7 +645,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   if (decision.witnessMode === 'rbac_setup_free' && priv)
     return mkPlan(priv, { readback: pickReadback(input, steps, terminal, [], priv, allow) })
-  const makeFactoryPlan = (factorySeed: FactorySeedPlan): TracePlan => {
+  const makeFactoryPlan = (factorySeed: FactorySeedPlan) => {
     const victimPersona = factorySeed.victimPersona
     const bound = [factorySeed.targetValue]
     const readback = pickReadback(input, steps, terminal, [], victimPersona, allow, [], bound)

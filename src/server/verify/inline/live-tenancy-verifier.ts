@@ -64,6 +64,8 @@ export interface LiveTenancyVerifierInput {
   readonly onTenancyCanaryEvaluated?: (i: TenancyCanaryInput, v: TenancyCanaryVerdict) => void // KIS tap: confirmed AND rejected
   /** R3 sink: a secondary-FK body / readback walk hit `SECONDARY_FK_SCAN_BUDGETS` (structured counter, never silent). */
   readonly onSecondaryFkScanTruncated?: (counter: string) => void
+  /** R3 sink: an RSC page Flight props projection hit `RSC_FLIGHT_PROJECTION_BUDGETS` (fails closed, never silent). */
+  readonly onRscFlightTruncated?: (counter: string) => void
 }
 export interface LiveTenancyVerificationOutcome {
   readonly confirmed: boolean; readonly oracleId: LiveTenancyOracleId; readonly rejectedBy: string | null; readonly reason: string
@@ -194,7 +196,9 @@ function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): 
   }
   return map
 }
-function toKernelExchange(ex: RecordedRequestExchange, seq: number, dir: ReadonlyMap<string, HostPersonaIdentity>): TenancyCanaryExchange & IntraTenantRbacExchange {
+function toKernelExchange(
+  ex: RecordedRequestExchange, seq: number, dir: ReadonlyMap<string, HostPersonaIdentity>, onRsc?: (counter: string) => void,
+): TenancyCanaryExchange & IntraTenantRbacExchange {
   const pKey = norm(ex.persona), ident = pKey && pKey !== 'anon' && pKey !== 'anonymous' ? dir.get(pKey) ?? null : null
   const { path, query } = parsePathAndQuery(ex.pathAndQuery), reqBody = ex.requestJson !== undefined ? ex.requestJson : ex.requestBody
   return {
@@ -203,7 +207,7 @@ function toKernelExchange(ex: RecordedRequestExchange, seq: number, dir: Readonl
     ...(reqBody !== undefined ? { requestBody: reqBody } : {}), status: ex.status,
     ...(ex.responseHeaders ? { responseHeaders: ex.responseHeaders } : {}),
     ...(typeof ex.responseBody === 'string' ? { responseBody: ex.responseBody } : {}),
-    ...structuredResponseField(ex),
+    ...structuredResponseField(ex, onRsc),
     actorPersona: ident ? ident.handle : null, actorTenant: ident ? ident.tenant : null, actorRole: ident ? ident.role : null,
   }
 }
@@ -679,7 +683,8 @@ function evaluateLiveIntraTenantRbac(
 }
 /** Evaluate a live host-brokered exchange transcript against `evaluateTenancyCanary` or `evaluateIntraTenantRbac`. */
 export function evaluateLiveTenancyOrRbac(input: LiveTenancyVerifierInput): LiveTenancyVerificationOutcome {
-  const dir = buildPersonaDirectory(input.personas), allExchanges = input.recordedExchanges.map((ex, idx) => toKernelExchange(ex, idx + 1, dir))
+  const dir = buildPersonaDirectory(input.personas)
+  const allExchanges = input.recordedExchanges.map((ex, idx) => toKernelExchange(ex, idx + 1, dir, input.onRscFlightTruncated))
   const probe = input.terminalExchangeId ? allExchanges.find(ex => ex.exchangeId === input.terminalExchangeId) : allExchanges[allExchanges.length - 1]
   if (!probe || (input.oracle === 'tenancy_canary' && probe.actorPersona === null)) return { confirmed: false, oracleId: input.oracle, rejectedBy: probe ? 'missing_authenticated_probe' : 'missing_probe_exchange', reason: probe ? 'missing_authenticated_probe: the terminal exchange is anonymous/unattributed (no authenticated attacker probe reached the target); send the cross-tenant probe as an attacker persona' : 'terminal probe exchange is absent from the host broker transcript',
     vulnClass: input.oracle === 'tenancy_canary' ? 'cross_tenant_data_access' : 'bfla', operationKey: null, exchangeIds: [], evidence: { oracleId: input.oracle, kernelConfirmed: false } }

@@ -463,6 +463,31 @@ function findVictimReadbackPair(
   return {}
 }
 
+/**
+ * Diagnostic-preserving executed readback pair (Priority 3, only when the strict clean attacker pair and the victim pair
+ * are both absent): the latest same-path attacker `(before, after)` read pair straddling the probe, preferring an
+ * `after` that echoes the mutation canary. Never relaxes a kernel check: the untouched kernel evaluates the REAL pair
+ * (`baseline_object_in_attacker_collection`, `secondary_fk_not_persisted_in_object`, ...) instead of a masking
+ * `missing_before_readback` when the replay did execute both readbacks.
+ */
+function findExecutedAttackerReadPair(
+  allExchanges: readonly TenancyCanaryExchange[],
+  probeSeq: number,
+  isAttRead: (ex: TenancyCanaryExchange) => boolean,
+  mutationCanary: string,
+): { beforeRead?: TenancyCanaryExchange; afterRead?: TenancyCanaryExchange } {
+  const before = allExchanges.filter(ex => isAttRead(ex) && (ex.seq ?? 0) < probeSeq)
+  const after = allExchanges.filter(ex => isAttRead(ex) && (ex.seq ?? 0) > probeSeq)
+  let loose: { beforeRead: TenancyCanaryExchange; afterRead: TenancyCanaryExchange } | undefined
+  for (const b of [...before].reverse()) {
+    const pairs = after.filter(a => samePair(b, a))
+    const echo = pairs.find(a => exHasToken(a, mutationCanary, 'res'))
+    if (echo) return { beforeRead: b, afterRead: echo }
+    if (!loose && pairs[0]) loose = { beforeRead: b, afterRead: pairs[0] }
+  }
+  return loose ?? {}
+}
+
 /** Resolve host-derived `secondary_fk_write` evidence from a recorded exchange transcript (fail-closed, zero LLM trust). */
 export function resolveSecondaryFkWritePlan(params: {
   readonly allExchanges: readonly TenancyCanaryExchange[]
@@ -557,6 +582,10 @@ export function resolveSecondaryFkWritePlan(params: {
         norm(mint.ownerTenant),
         mutMint.canary,
       ))
+    const diagnostic = beforeRead
+      ? {}
+      : findExecutedAttackerReadPair(allExchanges, probeSeq, isAttRead, mutMint.canary)
+    if (diagnostic.beforeRead) ({ beforeRead, afterRead } = diagnostic)
     const recordSt: ScanState = { truncated: false, seen: new WeakSet() }
     const readbackRecord = afterRead
       ? findCanaryRecord(afterRead.responseJson, mutMint.canary, recordSt)
@@ -577,8 +606,8 @@ export function resolveSecondaryFkWritePlan(params: {
       ...(afterRead ? { afterReadExchange: afterRead } : {}),
       complete: Boolean(anchor && attBase && beforeRead && afterRead),
     }
-    if (plan.complete) return plan
-    if (!fallback) fallback = plan
+    if (plan.complete && !diagnostic.beforeRead) return plan
+    if (!fallback || (plan.complete && !fallback.complete)) fallback = plan
   }
   return fallback
 }

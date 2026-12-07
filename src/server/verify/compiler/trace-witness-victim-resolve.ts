@@ -14,6 +14,7 @@ import { baselineIdKeyKind } from '../inline/live-tenancy-baseline-helpers.ts'
 import {
   extractFlightAwareJsonLeaves,
   isEntityRefSlotValue,
+  isHtmlStep,
   type LeafTruncationSink,
   parseJsonOrFlight,
 } from './trace-witness-modes.ts'
@@ -21,7 +22,6 @@ import type { TraceStep } from './trace-witness-plan.ts'
 import {
   bestFamilyRead,
   carriedValues,
-  collectSetupReadbackEcho,
   isOkReadbackStep,
   isOkSetupWrite,
   isPatchableLeaf,
@@ -31,8 +31,8 @@ import {
   mintedEntityIdsOf,
   pickEchoingReadback,
   stringBodyLeaves,
-  type SetupReadbackEcho,
 } from './trace-witness-seed-slots.ts'
+import { collectSetupReadbackEcho, type SetupReadbackEcho } from './trace-witness-readback-echo.ts'
 
 const UPSERT_METHODS: ReadonlySet<string> = new Set(['PUT', 'PATCH', 'POST'])
 // Shorter body strings (enums, flags) echo by coincidence.
@@ -523,7 +523,13 @@ export function selectWitnessReadback(args: SelectReadbackArgs): TraceStep | nul
     (!rest ? reads.find(s => samePath(s) && structuredOk(s)) : undefined) ??
     (isNextAction ? latestPreferring(reads.filter(isStructuredOkRead), anchored) : undefined)
   if (unanchoredCited) return unanchoredCited
-  return rest
-    ? ([...logged].reverse().find(s => isOkStatus(s) && samePath(s)) ?? null)
-    : bestFamilyRead(terminal, logged, anchored)
+  if (rest) return [...logged].reverse().find(s => isOkStatus(s) && samePath(s)) ?? null
+  const family = bestFamilyRead(terminal, logged, anchored)
+  if (family || !isNextAction) return family
+  // Server Action on an App Router page: only the same-path 2xx victim `text/html` page GET remains; the replayer
+  // re-reads it as `RSC: 1` Flight (`needsRscReadbackUpgrade`) and fails closed when no Flight props come back.
+  const termPath = terminal.fact.pathAndQuery.split('?', 1)[0]
+  const isPage = (s: TraceStep) =>
+    isOkStatus(s) && isHtmlStep(s) && s.fact.pathAndQuery.split('?', 1)[0] === termPath
+  return [...reads, ...logged].reverse().find(isPage) ?? null
 }

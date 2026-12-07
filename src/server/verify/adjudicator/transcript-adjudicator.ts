@@ -86,7 +86,7 @@ export interface AdjudicateTranscriptInput {
   readonly mode?: LiveTenancyVerifyMode
   readonly vulnClassHint?: string
   readonly factLog?: HostFactLog | null; readonly hostTranscript?: HostSignedTranscript | null
-  readonly onSecondaryFkScanTruncated?: (counter: string) => void // secondary-FK scan-budget truncation telemetry sink
+  readonly onSecondaryFkScanTruncated?: (counter: string) => void // scan-budget truncation sink (secondary-FK + RSC Flight props)
   readonly runId?: string
   readonly recordedExchanges?: readonly RecordedRequestExchange[]
   readonly personas?: ReadonlyMap<string, ResolvedPersona>
@@ -222,7 +222,6 @@ const REASON_FALLBACK_SLOTS: ReadonlyArray<readonly [MissingFactSlot, readonly s
   ['denied_control', ['missing clean denied control']],
   ['preflight_replay', ['preflight', 'is not a succeeding probe exchange']],
 ]
-
 const WRITE_DELETE_SEED_CODES: ReadonlySet<string> = new Set(['missing_victim_seed_canary', 'victim_mint_unbound']); /** Secondary-FK write class hints (`secondary_fk_bola`, `secondary-fk write`, `foreign_key_injection`, `fk_bola`, ...). */ export const SECONDARY_FK_HINT_RE = /secondary[_\s-]?fk|foreign[_\s-]?key|(?:^|[_\s-])fk[_\s-](?:bola|write|binding|injection)/
 
 /** Map a kernel `rejectedBy` code and/or structured reason into a typed `MissingFactSlot`. */
@@ -487,6 +486,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
       ...(input.onSecondaryFkScanTruncated ? { onSecondaryFkScanTruncated: input.onSecondaryFkScanTruncated } : {}),
+      ...(input.onSecondaryFkScanTruncated ? { onRscFlightTruncated: input.onSecondaryFkScanTruncated } : {}),
       ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}), ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
     })
     const tenancyMode = typeof out.evidence.mode === 'string' ? out.evidence.mode : (input.mode ?? null)

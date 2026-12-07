@@ -27,8 +27,8 @@ import {
   type TraceStep,
 } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import { collectSetupReadbackEcho } from '../src/server/verify/compiler/trace-witness-readback-echo.ts'
 import {
-  collectSetupReadbackEcho,
   mintedEntityIdsOf,
   seedSlotsOf,
 } from '../src/server/verify/compiler/trace-witness-seed-slots.ts'
