@@ -12,6 +12,7 @@
  *   - `RecipeBook`: up to `MAX_RECIPES_PER_KIND` recipes per kind, observed creates ahead of catalog exemplars ahead of
  *     static specs; a vault frame replaces a lower-ranked recipe with the same `recipeKey`; overflow is counted.
  */
+import { ENTITY_FACTORY_MAX_LEAF_WALK_DEPTH } from '../core/budgets/run-safety-budgets-entity-factory.ts'
 import type { CapturedWireFrame } from '../core/ports/run-graph.ts'
 import { decodeProtocolRequest } from '../protocol/index.ts'
 import { BidirectionalSlotCodec } from '../protocol/slot-codec.ts'
@@ -28,6 +29,7 @@ import {
   protocolHeadersOfFrame,
   rankCanaryLeaves,
   type ReadbackWire,
+  recordParseBodyTruncation,
 } from './entity-factory-polyglot.ts'
 import { inferEntityKindFromPath } from './persona-object-ledger.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
@@ -35,7 +37,6 @@ import type { WireExemplar } from './wire-template-catalog.ts'
 // kovo-cap: physical:FACTORY_RECIPES_PER_KIND — create recipes retained per entity kind (each failed recipe costs bounded
 // setup sends at mint time); overflow is counted in `fixture.recipes_truncated`, never silent.
 export const MAX_RECIPES_PER_KIND = 8
-const MAX_LEAF_WALK_DEPTH = 12
 const CANARY_PLACEHOLDER = '{{canary}}'
 export const ID_PLACEHOLDER = '{id}'
 const CREATE_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
@@ -132,11 +133,16 @@ export const kindOf = (raw: string): string => inferEntityKindFromPath(`/${raw}`
 export const ok2xx = (s: number): boolean => s >= 200 && s < 300
 export { escPtr }
 
-/** Every string / finite-number leaf with its JSON pointer (bounded depth). */
+/** Every string / finite-number leaf with its JSON pointer (bounded depth; a clipped walk counts as a truncated body). */
 export function jsonLeaves(root: unknown): JsonLeaf[] {
   const out: JsonLeaf[] = []
+  let clipped = false
   const walk = (node: unknown, ptr: string, depth: number, inArray: boolean): void => {
-    if (depth > MAX_LEAF_WALK_DEPTH || node === null || typeof node !== 'object') return
+    if (node === null || typeof node !== 'object') return
+    if (depth > ENTITY_FACTORY_MAX_LEAF_WALK_DEPTH) {
+      clipped = true
+      return
+    }
     const arr = Array.isArray(node)
     const entries: Array<[string, unknown]> = arr
       ? node.map((v, i): [string, unknown] => [String(i), v])
@@ -149,6 +155,7 @@ export function jsonLeaves(root: unknown): JsonLeaf[] {
     }
   }
   walk(root, '', 0, false)
+  if (clipped) recordParseBodyTruncation()
   return out
 }
 

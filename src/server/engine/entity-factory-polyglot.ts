@@ -55,6 +55,10 @@ const MAX_PARSE_BYTES = ENTITY_FACTORY_PARSE_BUDGETS.maxParseBodyBytes
 let parseBodyTruncations = 0
 /** Process-monotonic count of bodies over `ENTITY_FACTORY_PARSE_BUDGETS.maxParseBodyBytes` (factory reports deltas). */
 export const parseBodyTruncationCount = (): number => parseBodyTruncations
+/** Count one body whose decode was clipped (byte ceiling or leaf-walk depth ceiling). */
+export const recordParseBodyTruncation = (): void => {
+  parseBodyTruncations += 1
+}
 const FORM_PLACEHOLDER = 'kovo'
 const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
 const codec = new BidirectionalSlotCodec()
@@ -151,7 +155,7 @@ export function parseJsonOrFlightBody(
 ): unknown {
   if (!text) return undefined
   if (text.length > MAX_PARSE_BYTES) {
-    parseBodyTruncations += 1
+    recordParseBodyTruncation()
     return undefined
   }
   const ct = headers ? (headerOf(headers, 'content-type') ?? '') : ''

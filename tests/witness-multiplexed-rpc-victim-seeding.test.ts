@@ -18,8 +18,12 @@ import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import type { WorldSetupRequest, WorldSetupResponse } from '../src/server/engine/engine-types.ts'
-import { ENTITY_FACTORY_PARSE_BUDGETS } from '../src/server/core/budgets/run-safety-budgets-entity-factory.ts'
+import {
+  ENTITY_FACTORY_MAX_LEAF_WALK_DEPTH,
+  ENTITY_FACTORY_PARSE_BUDGETS,
+} from '../src/server/core/budgets/run-safety-budgets-entity-factory.ts'
 import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
+import { jsonLeaves } from '../src/server/engine/entity-factory-recipes.ts'
 import {
   parseBodyTruncationCount,
   parseJsonOrFlightBody,
@@ -474,4 +478,22 @@ test('oversized factory body decode is counted in fixture.parse_body_truncated, 
   assert.equal(parseJsonOrFlightBody(`{"a":"${'x'.repeat(max)}"}`), undefined)
   assert.deepEqual(parseJsonOrFlightBody('{"a":1}'), { a: 1 })
   assert.equal(parseBodyTruncationCount() - before, 1)
+})
+
+test('factory leaf walk clipped at the depth ceiling is counted in fixture.parse_body_truncated, never silent', () => {
+  const nest = (depth: number): unknown => {
+    let node: unknown = { leaf: 'deep' }
+    for (let i = 0; i < depth; i += 1) node = { n: node }
+    return { top: 'shallow', n: node }
+  }
+  const before = parseBodyTruncationCount()
+  const shallow = jsonLeaves(nest(ENTITY_FACTORY_MAX_LEAF_WALK_DEPTH - 2))
+  assert.deepEqual(shallow.map(l => l.value).sort(), ['deep', 'shallow'])
+  assert.equal(parseBodyTruncationCount() - before, 0)
+  const deep = jsonLeaves(nest(ENTITY_FACTORY_MAX_LEAF_WALK_DEPTH + 4))
+  assert.deepEqual(
+    deep.map(l => l.value),
+    ['shallow'],
+  )
+  assert.equal(parseBodyTruncationCount() - before, 1, 'one clipped walk counts once')
 })
