@@ -42,6 +42,7 @@ import { mutateJsonPath } from '../src/server/verify/compiler/trace-to-kernel.ts
 import { shapeStepUpProbeVariants } from '../src/server/verify/inline/step-up-shaping.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
+import { readOnlyPremises } from './helpers/mass-assign-premise.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -632,7 +633,11 @@ test('mass_assignment: a non-2xx benign control write is a structured schema dia
       bodyText: JSON.stringify(body),
     }
   }
-  const out = await choreographMassAssignment([read, write], log, transport)
+  // Host-verified restricted-field premise on the written field, so the fail-closed premise gate passes and the
+  // benign control write is actually issued (the diagnostic under test).
+  const out = await choreographMassAssignment([read, write], log, transport, [], {
+    premises: readOnlyPremises('PUT', '/api/profile', ['role']),
+  })
   assert.equal(out.ok, false)
   assert.ok(
     !out.ok && /was rejected \(HTTP 400, input schema validation\)/.test(out.reason),
