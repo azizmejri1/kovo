@@ -28,8 +28,9 @@
  * Language grammar only, zero target-app identifiers; every scan is bounded by the enclosing statement / file.
  */
 import { maskDeadCode } from './guard-body-liveness.ts'
-import { deniesOnMatch } from './policy-callee-guards.ts'
-import { allowSetRoles } from './policy-role-sets.ts' // every token privileged, else no role
+import { deniesOnMatch, roleKeyContext } from './policy-callee-guards.ts'
+import { buildConstRoleMapIndex, type ConstRoleMapIndex } from './policy-const-role-maps.ts'
+import { allowSetRoles, roleKeyPre } from './policy-role-sets.ts' // every token privileged, else no role
 
 /** Role / deny vocabulary of the extractor (injected so this module carries no word list of its own). */
 export interface CallArgRoleTools {
@@ -66,6 +67,16 @@ const ROLE_SET_KEY_TEST_RE = /\b(?:roles|[a-z]\w*Roles?)\s*:/
 const ROLE_ARRAY_RE =
   /\[\s*((?:'[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+)(?:\s*,\s*(?:'[\w-]+'|"[\w-]+"|[A-Z]\w*(?:\.\w+)+))*)\s*,?\s*\]/g
 const ROLE_ARRAY_TEST_RE = /\[\s*['"A-Z]/
+/**
+ * Role-set key over a constant lookup or a filter set (group 1 key, 2 `{ in:` wrapper, 3 constant, 4 bracket key, 6 dot key,
+ * 7 array opener): `roles: MAP['K']`, `teamRole: { in: MAP.K }`, `orgRole: { in: PRIVILEGED }`, `memberRoles: [..]`.
+ */
+const CONST_KEY_RE =
+  /\b([a-z][\w$]*)\s*:\s*(\{\s*in\s*:\s*)?(?:([A-Z][\w$]*)(?:\s*\[\s*(['"])([\w-]+)\4\s*\]|\.([A-Z][\w$]*))?(?![\w$.[(])|(\[))/g
+const SET_KEY_NAME_RE = /^(?:roles?|[a-z][\w$]*Roles?)$/
+/** Negated membership test over a constant lookup: `if (!MAP['K'].includes(m.role))` (group 1 constant, 3 / 4 key). */
+const CONST_INCLUDES_RE =
+  /\bif\s*\(\s*!\s*([A-Z][\w$]*)(?:\s*\[\s*(['"])([\w-]+)\2\s*\]|\.([A-Z][\w$]*))?\s*\.includes\(\s*[\w$?.]*\.\w*[rR]ole\w*\s*\)\s*\)/g
 const PAYLOAD_KEY_RE = /^(?:data|values|create|update|set|where)$/
 const CONTROL_RE = /^(?:if|for|while|switch|catch|return)$/
 const IDENT_CHAR_RE = /[\w$]/
@@ -459,5 +470,97 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
       ])
     }
   }
+  constRoleSetGuards(files, byFile, liveLines, buildConstRoleMapIndex(files, tools), tools, out)
   return out
+}
+
+/**
+ * True when offset `at` sits inside a query-filter object (`where: { .. }`, `where: buildX({ .. })`), reached only through
+ * object / array literals; a write-payload key (`data:`) or any other call / block opener on the way out is not a filter.
+ */
+function inWhereFilter(mk: string, at: number): boolean {
+  for (let k = at - 1, depth = 0; k >= 0 && at - k < 4096; k -= 1) {
+    const c = mk[k]
+    if (c === ')' || c === ']' || c === '}') depth += 1
+    else if (c === '(' || c === '[' || c === '{') {
+      if (depth > 0) {
+        depth -= 1
+        continue
+      }
+      if (c === '[') continue
+      const prev = prevNonSpace(mk, k)
+      if (c === '(') {
+        const id = identBefore(mk, k),
+          lead = id ? prevNonSpace(mk, chainStart(mk, id.start)) : -1
+        return mk[lead] === ':' && identBefore(mk, lead)?.name === 'where'
+      }
+      if (mk[prev] === ':') {
+        const key = identBefore(mk, prev)?.name ?? ''
+        if (key === 'where') return true
+        if (PAYLOAD_KEY_RE.test(key)) return false
+      } else if (mk[prev] !== '(' && mk[prev] !== ',' && mk[prev] !== '[') return false
+    }
+  }
+  return false
+}
+
+/**
+ * Fail-closed constant role-set guards (`policy-const-role-maps.ts`): a role-set key whose value is a constant-map lookup,
+ * a constant array, or (camelCase filter keys) a literal set. A plain `role(s): MAP[K]` keeps the line-local rule's context
+ * (`roleKeyContext`); every other form must sit inside a `where:` filter object (`inWhereFilter`). Also a negated
+ * `if (!MAP['K'].includes(x.role))` with an authorization-deny consequent. Forms the
+ * line-local rule already reads (`role(s): [..]`, `role(s): { in: [..] }`, `role(s): IDENT`) are skipped here.
+ */
+function constRoleSetGuards<U extends CallArgUnitLike>(
+  files: readonly CallArgSourceFile[],
+  byFile: ReadonlyMap<string, U[]>,
+  liveLines: (rel: string) => readonly string[],
+  maps: ConstRoleMapIndex,
+  tools: CallArgRoleTools,
+  out: Map<U, CallArgRoleGuard[]>,
+): void {
+  for (const f of files) {
+    const owners = byFile.get(f.rel)
+    if (!owners || !TS_EXT_RE.test(f.ext) || !/[rR]oles?\s*:|\.includes\(/.test(f.text)) continue
+    const lines = liveLines(f.rel),
+      src = lines.join('\n'),
+      mk = maskSource(src)
+    const push = (at: number, roles: readonly string[], text: string): void => {
+      const line = src.slice(0, at).split('\n').length
+      const unit = owners
+        .filter(u => u.deco <= line && line <= u.end)
+        .sort((x, y) => y.deco - x.deco)[0]
+      if (unit) out.set(unit, [...(out.get(unit) ?? []), { line, roles, text }])
+    }
+    for (const m of src.matchAll(CONST_KEY_RE)) {
+      const key = m[1]!,
+        basic = key === 'role' || key === 'roles',
+        lookup = m[5] ?? m[6]
+      if (mk[m.index] !== src[m.index] || !SET_KEY_NAME_RE.test(key)) continue
+      if (basic && lookup === undefined && (!m[2] || m[7])) continue // the line-local rule reads it
+      const open = m[7] ? m.index + m[0].length - 1 : -1
+      const roles = m[7]
+        ? allowSetRoles(src.slice(open + 1, Math.max(open + 1, closeOf(mk, open))), tools)
+        : (maps.lookup(m[3]!, lookup)?.roles ?? [])
+      if (roles.length === 0) continue
+      const line = src.slice(0, m.index).split('\n').length - 1,
+        col = m.index - src.lastIndexOf('\n', m.index - 1) - 1
+      const before = `${roleKeyPre(lines, line)}${(lines[line] ?? '').slice(0, col)}`
+      // A plain `role(s): MAP[K]` keeps the line-local rule's context; every other form must sit inside a `where:` filter.
+      const ctx =
+        basic && lookup !== undefined && !m[2]
+          ? roleKeyContext(key, before)
+          : inWhereFilter(mk, m.index)
+      if (!ctx) continue
+      push(m.index, roles, `${key}: ${m[3] ?? 'set'}${lookup ? `[${lookup}]` : ''}`)
+    }
+    for (const m of src.matchAll(CONST_INCLUDES_RE)) {
+      const lookup = m[3] ?? m[4],
+        ifOpen = m.index + m[0].indexOf('(')
+      if (mk[m.index] !== src[m.index]) continue
+      const hit = maps.lookup(m[1]!, lookup)
+      if (hit && negatedIfDenies(src, mk, lines, ifOpen, tools))
+        push(m.index, hit.roles, `${m[1]}${lookup ? `[${lookup}]` : ''}.includes(..)`)
+    }
+  }
 }

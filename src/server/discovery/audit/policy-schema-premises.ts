@@ -21,7 +21,8 @@ import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
 import { deniesOnMatch, indentOf } from './policy-callee-guards.ts'
 import type { GuardVerdictIndex } from './guard-body-liveness.ts'
-import { extractNestPermissionFlagHits } from './policy-nest-permission-flags.ts'
+import { buildMountPrefixResolver } from './policy-framework-prefixes.ts'
+import { extractNestPermissionFlagHits, isGovernanceFlag } from './policy-nest-permission-flags.ts'
 import { pairServerActionHolders } from './policy-source-walk.ts'
 
 // ---- operation keys (one formatter per multiplexed transport) ------------------------------------------------------
@@ -620,44 +621,6 @@ export function extractSchemaRolePremises(
 }
 
 /**
- * Product-capability flag tokens: a flag naming a feature or tool (`PermissionFlagType.AI`, `WORKFLOWS`, `VIEWS`, `UPLOAD_FILE`,
- * `EXPORT_CSV`, `SEND_EMAIL_TOOL`) gates a capability that default non-admin roles hold by design (Twenty grants `Member`
- * `canAccessAllTools` / `canAccessAllAgentChatChannels`), never a governance surface. A `SETTINGS` token flips it back: a flag that
- * configures a capability (`AI_SETTINGS`) is a settings permission.
- */
-const CAPABILITY_FLAG_TOKENS: ReadonlySet<string> = new Set([
-  'AI',
-  'CHAT',
-  'WORKFLOW',
-  'WORKFLOWS',
-  'VIEW',
-  'VIEWS',
-  'UPLOAD',
-  'DOWNLOAD',
-  'EXPORT',
-  'IMPORT',
-  'SEND',
-  'CONNECT',
-  'CONNECTED',
-  'TOOL',
-  'TOOLS',
-  'FILE',
-  'FILES',
-  'CSV',
-  'EMAIL',
-])
-const SETTINGS_FLAG_TOKENS: ReadonlySet<string> = new Set(['SETTING', 'SETTINGS'])
-/** A flag that guards governance (settings / security / access management), not a product capability every member holds. */
-function isGovernanceFlag(flag: string): boolean {
-  const tokens = flag
-    .toUpperCase()
-    .split(/[^A-Z0-9]+/)
-    .filter(Boolean)
-  if (tokens.some(x => SETTINGS_FLAG_TOKENS.has(x))) return true
-  return tokens.length > 0 && !tokens.some(x => CAPABILITY_FLAG_TOKENS.has(x))
-}
-
-/**
  * NestJS resolver / controller methods behind a static `requiredPermissionFlags` access policy (role injected via tools). The policy
  * requires ALL its flags, so it binds admin when at least one flag is a governance flag; a list of capability flags only
  * (`[PermissionFlagType.AI]`) binds nothing (0-FP: user-tier feature flags never imply admin). `guardIndex` drops vacuous guards.
@@ -669,7 +632,8 @@ function nestPermissionFlagPremises(
 ): SchemaRolePremise[] {
   const role = t.privRoles(t.rolesInArgs('ADMIN'))[0]
   if (!role) return []
-  return extractNestPermissionFlagHits(files, guardIndex).flatMap(({ rel, hits }) =>
+  const mount = buildMountPrefixResolver(files) // `setGlobalPrefix` / `RouterModule` mounts: concrete wire keys
+  return extractNestPermissionFlagHits(files, guardIndex, mount).flatMap(({ rel, hits }) =>
     hits.flatMap(h => {
       const governance = h.flags.filter(isGovernanceFlag)
       if (!governance.length) return []
@@ -684,10 +648,9 @@ function nestPermissionFlagPremises(
           file: rel,
           line: h.line,
           evidenceSummary:
-            `nest ${h.gql?.kind ?? 'route'} ${h.method} requiredPermissionFlags ${governance.join('|')} requires ${role}`.slice(
-              0,
-              200,
-            ),
+            `nest ${h.gql?.kind ?? 'route'} ${h.method} requiredPermissionFlags ${governance.join('|')} requires ${role}${
+              h.authPrincipals ? ` principals ${h.authPrincipals.join('|')}` : ''
+            }`.slice(0, 200),
         },
       ]
     }),
