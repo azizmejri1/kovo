@@ -565,7 +565,8 @@ async function dispatchVerifyFinding(
   deps: VerifyFindingDeps,
 ): Promise<VerifyFindingOutcome> {
   const given = args.oracle?.trim()
-  const oracle = given && !ALL_ORACLE_SET.has(given) ? (normalizeQueryDiffAlias(given) ?? given) : given
+  const oracle =
+    given && !ALL_ORACLE_SET.has(given) ? (normalizeQueryDiffAlias(given) ?? given) : given
   const scriptOnly = oracle ? scriptOnlyOracleRoute(oracle, ALL_ORACLE_SET) : null
   if (scriptOnly) {
     // CWE-306 (anon sibling guard + control/probe pair) and account takeover (host B, N, T, R) settle only via script.
