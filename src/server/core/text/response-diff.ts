@@ -35,7 +35,11 @@ const RESPONSE_DIFF_MAX_TOKENS = 1500
 const SPA_CATCHALL_SIMILARITY = 0.85
 
 function bodyTokenSet(body: string): Set<string> {
-  const words = body.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/)
+  const words = body
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
   return new Set(words.filter(word => word.length > 2).slice(0, RESPONSE_DIFF_MAX_TOKENS))
 }
 
@@ -51,7 +55,10 @@ function isHtml200(side: ResponseDiffSide): boolean {
 }
 
 /** Compare a control response against a variant; flags a likely SPA catch-all shell. */
-export function diffResponse(control: ResponseDiffSide, probe: ResponseDiffSide): ResponseDiffSummary {
+export function diffResponse(
+  control: ResponseDiffSide,
+  probe: ResponseDiffSide,
+): ResponseDiffSummary {
   const controlBody = control.body ?? ''
   const probeBody = probe.body ?? ''
   const tokenSimilarity = jaccardSimilarity(bodyTokenSet(controlBody), bodyTokenSet(probeBody))
@@ -62,6 +69,7 @@ export function diffResponse(control: ResponseDiffSide, probe: ResponseDiffSide)
     mediaTypeChanged: control.mediaType !== probe.mediaType,
     lengthDelta: probeBody.length - controlBody.length,
     tokenSimilarity,
-    likelySpaCatchall: isHtml200(control) && isHtml200(probe) && tokenSimilarity >= SPA_CATCHALL_SIMILARITY,
+    likelySpaCatchall:
+      isHtml200(control) && isHtml200(probe) && tokenSimilarity >= SPA_CATCHALL_SIMILARITY,
   }
 }

@@ -90,11 +90,20 @@ export function evaluateStrictScope(input: {
   }
   regressions.sort((a, b) => a.file.localeCompare(b.file))
   improved.sort((a, b) => a.file.localeCompare(b.file))
-  return { ok: leakedFiles.length === 0 && regressions.length === 0, leakedFiles, regressions, improved, rootsDiags, transitiveDiags }
+  return {
+    ok: leakedFiles.length === 0 && regressions.length === 0,
+    leakedFiles,
+    regressions,
+    improved,
+    rootsDiags,
+    transitiveDiags,
+  }
 }
 
 /** Serialize a baseline from current counts (zero-count files omitted, keys sorted). */
-export function buildStrictScopeBaseline(counts: Readonly<Record<string, number>>): StrictScopeBaseline {
+export function buildStrictScopeBaseline(
+  counts: Readonly<Record<string, number>>,
+): StrictScopeBaseline {
   const files: Record<string, number> = {}
   for (const file of Object.keys(counts).sort()) {
     const count = counts[file] ?? 0
@@ -103,7 +112,8 @@ export function buildStrictScopeBaseline(counts: Readonly<Record<string, number>
   return {
     version: 1,
     generator: `node scripts/${TAG}.ts --update-baseline`,
-    description: 'Per-file diagnostic counts under tsconfig.strict.json. Down-only ratchet: counts may only fall.',
+    description:
+      'Per-file diagnostic counts under tsconfig.strict.json. Down-only ratchet: counts may only fall.',
     files,
   }
 }
@@ -126,29 +136,40 @@ function formatDiagnostic(diagnostic: ts.Diagnostic): string {
 
 function parseStrictConfig(configPath: string): ts.ParsedCommandLine {
   const configErrors: ts.Diagnostic[] = []
-  const parsed = ts.getParsedCommandLineOfConfigFile(configPath, {}, {
-    ...ts.sys,
-    onUnRecoverableConfigFileDiagnostic: diagnostic => configErrors.push(diagnostic),
-  })
+  const parsed = ts.getParsedCommandLineOfConfigFile(
+    configPath,
+    {},
+    {
+      ...ts.sys,
+      onUnRecoverableConfigFileDiagnostic: diagnostic => configErrors.push(diagnostic),
+    },
+  )
   if (!parsed || configErrors.length > 0) {
-    throw new Error(`cannot parse ${configPath}: ${configErrors.map(formatDiagnostic).join('; ') || 'unknown error'}`)
+    throw new Error(
+      `cannot parse ${configPath}: ${configErrors.map(formatDiagnostic).join('; ') || 'unknown error'}`,
+    )
   }
-  if (parsed.errors.length > 0) throw new Error(`${configPath}: ${parsed.errors.map(formatDiagnostic).join('; ')}`)
-  if (parsed.fileNames.length === 0) throw new Error(`${configPath}: include matched zero root files`)
+  if (parsed.errors.length > 0)
+    throw new Error(`${configPath}: ${parsed.errors.map(formatDiagnostic).join('; ')}`)
+  if (parsed.fileNames.length === 0)
+    throw new Error(`${configPath}: include matched zero root files`)
   return parsed
 }
 
-export function runStrictScope(options: {
-  rootDir?: string
-  configPath?: string
-  baselinePath?: string
-  updateBaseline?: boolean
-} = {}): StrictScopeReport {
+export function runStrictScope(
+  options: {
+    rootDir?: string
+    configPath?: string
+    baselinePath?: string
+    updateBaseline?: boolean
+  } = {},
+): StrictScopeReport {
   const started = Date.now()
   const rootDir = resolve(options.rootDir ?? join(fileURLToPath(import.meta.url), '../..'))
   const configPath = resolve(rootDir, options.configPath ?? DEFAULT_CONFIG)
   const baselinePath = resolve(rootDir, options.baselinePath ?? DEFAULT_BASELINE)
-  const toRepo = (file: string) => relative(rootDir, isAbsolute(file) ? file : resolve(rootDir, file)).replaceAll('\\', '/')
+  const toRepo = (file: string) =>
+    relative(rootDir, isAbsolute(file) ? file : resolve(rootDir, file)).replaceAll('\\', '/')
 
   const parsed = parseStrictConfig(configPath)
   const buildInfo = parsed.options.tsBuildInfoFile
@@ -162,7 +183,10 @@ export function runStrictScope(options: {
     host,
   })
 
-  const sourceFiles = program.getSourceFiles().map(sf => toRepo(sf.fileName)).filter(f => !f.includes('node_modules/'))
+  const sourceFiles = program
+    .getSourceFiles()
+    .map(sf => toRepo(sf.fileName))
+    .filter(f => !f.includes('node_modules/'))
   const rootFiles = new Set(parsed.fileNames.map(toRepo))
   const counts: Record<string, number> = {}
   const diagnostics = [
@@ -181,7 +205,12 @@ export function runStrictScope(options: {
   program.emit()
 
   const existingBaseline = loadBaseline(baselinePath)
-  const evaluation = evaluateStrictScope({ sourceFiles, rootFiles, counts, baseline: existingBaseline ?? {} })
+  const evaluation = evaluateStrictScope({
+    sourceFiles,
+    rootFiles,
+    counts,
+    baseline: existingBaseline ?? {},
+  })
   const report: StrictScopeReport = {
     ...evaluation,
     files: sourceFiles.length,
@@ -230,12 +259,17 @@ function parseArgs(argv: readonly string[]): {
 }
 
 function printReport(r: StrictScopeReport): void {
-  for (const file of r.leakedFiles) console.log(`FAIL [leak] ${file}: worker/analyzers/** must not enter the strict scope`)
+  for (const file of r.leakedFiles)
+    console.log(`FAIL [leak] ${file}: worker/analyzers/** must not enter the strict scope`)
   for (const reg of r.regressions) {
-    console.log(`FAIL [ratchet] ${reg.file}: ${reg.current} strict diagnostic(s) > baseline ${reg.baseline}`)
+    console.log(
+      `FAIL [ratchet] ${reg.file}: ${reg.current} strict diagnostic(s) > baseline ${reg.baseline}`,
+    )
   }
   if (r.improved.length > 0 && !r.wroteBaseline) {
-    console.log(`NOTE: ${r.improved.length} file(s) below baseline — lower via: node scripts/${TAG}.ts --update-baseline`)
+    console.log(
+      `NOTE: ${r.improved.length} file(s) below baseline — lower via: node scripts/${TAG}.ts --update-baseline`,
+    )
   }
   if (r.wroteBaseline) console.log(`wrote ${r.wroteBaseline}`)
   const status = r.ok ? 'PASS' : 'FAIL'
@@ -255,7 +289,9 @@ export function main(): void {
     process.exit(2)
   }
   if (opts.help) {
-    console.log(`Usage: node scripts/${TAG}.ts [--json] [--update-baseline] [--root <dir>] [--config <p>] [--baseline <p>]`)
+    console.log(
+      `Usage: node scripts/${TAG}.ts [--json] [--update-baseline] [--root <dir>] [--config <p>] [--baseline <p>]`,
+    )
     return
   }
   try {

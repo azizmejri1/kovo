@@ -15,22 +15,25 @@ import { diffResponse as workerDiffResponse } from '../worker/analyzers/inspecto
 function withFixtureRepo(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-strict-scope-'))
   try {
-    writeFileSync(join(dir, 'tsconfig.strict.json'), JSON.stringify({
-      compilerOptions: {
-        target: 'ES2022',
-        module: 'ESNext',
-        moduleResolution: 'bundler',
-        lib: ['ES2022'],
-        types: [],
-        strict: true,
-        noUncheckedIndexedAccess: true,
-        exactOptionalPropertyTypes: true,
-        incremental: true,
-        tsBuildInfoFile: '.kovo/tsc-strict.tsbuildinfo',
-        noEmit: true,
-      },
-      include: ['src/**/*.ts'],
-    }))
+    writeFileSync(
+      join(dir, 'tsconfig.strict.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          lib: ['ES2022'],
+          types: [],
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          incremental: true,
+          tsBuildInfoFile: '.kovo/tsc-strict.tsbuildinfo',
+          noEmit: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    )
     fn(dir)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -92,7 +95,10 @@ describe('strict scope down-only ratchet', () => {
   })
 
   test('baseline serialization drops zero-count files and sorts keys', () => {
-    assert.deepEqual(buildStrictScopeBaseline({ 'z.ts': 1, 'a.ts': 0, 'm.ts': 2 }).files, { 'm.ts': 2, 'z.ts': 1 })
+    assert.deepEqual(buildStrictScopeBaseline({ 'z.ts': 1, 'a.ts': 0, 'm.ts': 2 }).files, {
+      'm.ts': 2,
+      'z.ts': 1,
+    })
   })
 
   test('--update-baseline lowers counts but refuses to raise them (fixture program)', () => {
@@ -119,14 +125,33 @@ describe('strict scope down-only ratchet', () => {
 })
 
 describe('host response-diff parity with the worker diff-response analyzer', () => {
-  const cases: Array<[string, Parameters<typeof hostDiffResponse>[0], Parameters<typeof hostDiffResponse>[1]]> = [
+  const cases: Array<
+    [string, Parameters<typeof hostDiffResponse>[0], Parameters<typeof hostDiffResponse>[1]]
+  > = [
     ['empty sides', {}, {}],
-    ['spa shell twins', { status: 200, body: '<html><div id="root">App shell loading</div></html>', mediaType: 'text/html' },
-      { status: 200, body: '<html><div id="root">App shell loading</div></html>', mediaType: 'text/html; charset=utf-8' }],
-    ['status + media change', { status: 404, body: 'not found here', mediaType: 'text/plain' },
-      { status: 200, body: '{"items":[{"name":"widget"}]}', mediaType: 'application/json' }],
-    ['partial overlap', { status: 200, body: 'alpha beta gamma delta', mediaType: 'text/html' },
-      { status: 200, body: 'alpha beta epsilon zeta theta', mediaType: 'text/html' }],
+    [
+      'spa shell twins',
+      {
+        status: 200,
+        body: '<html><div id="root">App shell loading</div></html>',
+        mediaType: 'text/html',
+      },
+      {
+        status: 200,
+        body: '<html><div id="root">App shell loading</div></html>',
+        mediaType: 'text/html; charset=utf-8',
+      },
+    ],
+    [
+      'status + media change',
+      { status: 404, body: 'not found here', mediaType: 'text/plain' },
+      { status: 200, body: '{"items":[{"name":"widget"}]}', mediaType: 'application/json' },
+    ],
+    [
+      'partial overlap',
+      { status: 200, body: 'alpha beta gamma delta', mediaType: 'text/html' },
+      { status: 200, body: 'alpha beta epsilon zeta theta', mediaType: 'text/html' },
+    ],
   ]
   for (const [name, control, probe] of cases) {
     test(name, () => {
