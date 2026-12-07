@@ -27,8 +27,9 @@ import type { EgressRawHttp1Options } from './gateway.ts'
 
 const RAW_WIRE_PATH_BY_URL = new WeakMap<URL, string>()
 
+/** Node `http.request` accepts only `\u0021-\u00ff` request-target bytes (else `ERR_UNESCAPED_CHARACTERS` on write). */
 const isValidRawWirePath = (rawPath: string): boolean =>
-  rawPath.startsWith('/') && !rawPath.startsWith('//') && !/[\r\n\0]/.test(rawPath)
+  rawPath.startsWith('/') && !rawPath.startsWith('//') && !/[^\u0021-\u00ff]/.test(rawPath)
 
 /**
  * Bind an admission-approved raw wire request-target to an ephemeral per-hop `URL` instance.
@@ -36,7 +37,9 @@ const isValidRawWirePath = (rawPath: string): boolean =>
  */
 export function bindRawWirePath(url: URL, rawPath: string): URL {
   if (!isValidRawWirePath(rawPath)) {
-    throw new Error('Raw wire path must be a single-slash origin-form path without CR/LF/NUL.')
+    throw new Error(
+      'Raw wire path must be a single-slash origin-form path of visible \\u0021-\\u00ff characters.',
+    )
   }
   RAW_WIRE_PATH_BY_URL.set(url, rawPath)
   return url

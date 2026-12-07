@@ -122,7 +122,8 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
     const contract = admitScopeContract(classified)
     if (isAdmissionDecision(contract)) return contract
     const decision = admitStateChange(classified, contract)
-    if (decision.allowed && allowRawWirePath && !/[\x00-\x20\x7f]/.test(prelude.rawPath)) {
+    // The target-URL stage already denied raw wire paths outside the request-target range: never silently drop.
+    if (decision.allowed && allowRawWirePath) {
       return { ...decision, rawPath: prelude.rawPath }
     }
     return decision
@@ -393,12 +394,10 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
     if (
       ((allowRawWirePath || !rawIsAbsolute) && !rawPath.startsWith('/')) ||
       rawPath.startsWith('//') ||
-      (allowRawWirePath &&
-        (rawPath.startsWith('/\\') ||
-          rawPath.includes('#') ||
-          (rawHasUnsafePath && / /.test(rawPath)))) ||
+      (allowRawWirePath && (rawPath.startsWith('/\\') || rawPath.includes('#'))) ||
       rawPath.length > MAX_ADMISSION_PATH_LENGTH ||
-      (allowRawWirePath ? /[\x00-\x1f\x7f]/ : /[\r\n\0]/).test(rawPath)
+      // Raw wire targets fail closed outside Node's visible request-target range (space, controls, DEL, > 0xff).
+      (allowRawWirePath ? /[^\u0021-\u007e\u0080-\u00ff]/ : /[\r\n\0]/).test(rawPath)
     ) {
       return build(
         'deny',

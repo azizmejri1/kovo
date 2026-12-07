@@ -3,6 +3,7 @@
  * credentials (logged only as their `cap:*` handles), record into the round's isolated fact log, and replay the
  * plan's auxiliary `x-*` credential mints at the very start of a round.
  */
+import { admissionDenialCode } from '../../boundary/transport/admission-denial.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import {
   compileControlEnvelope,
@@ -102,6 +103,9 @@ export async function transmit(
     })
     return { req: { ...req, headers: loggedHeaders }, res, consumedCreds }
   } catch (err) {
+    const denied = admissionDenialCode(err)
+    if (denied)
+      return fail('admission_denied', `host admission denied: ${denied}`, req.operationKey)
     const msg = err instanceof Error ? err.message : String(err)
     return fail('transport_error', msg, req.operationKey)
   }

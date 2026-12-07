@@ -385,9 +385,12 @@ export function normalizeRunKey(runId?: string | null): string {
 }
 
 export class BrokerDenied extends Error {
-  constructor(message: string) {
+  /** Closed-enum admission reason (`malformed_path`, `out_of_scope`, ...) when the denial came from admission. */
+  readonly reasonCode: string | undefined
+  constructor(message: string, reasonCode?: string) {
     super(message)
     this.name = 'BrokerDenied'
+    this.reasonCode = reasonCode
   }
 }
 
@@ -403,7 +406,10 @@ export interface GrantScopeCheck {
   readonly advanceToRevision?: number
 }
 export const toBrokerDenied = (rejection: BrokerRejection): BrokerDenied =>
-  new BrokerDenied(rejection.message)
+  new BrokerDenied(
+    rejection.message,
+    typeof rejection.meta?.reasonCode === 'string' ? rejection.meta.reasonCode : undefined,
+  )
 
 /** `scope: 'route'` = only that (origin, method, route[, Server Action]) is cooling down; siblings stay reachable. */
 export class BrokerCircuitOpen extends Error {

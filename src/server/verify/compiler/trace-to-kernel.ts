@@ -187,6 +187,7 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Cite a victim read/query (recorded after the attacker write) that returns the mutated or created object.',
   transport_error:
     'The target was unreachable during witness replay; retry once the origin responds.',
+  admission_denied: 'Host admission refused the replay (policy, not an outage): fix, not retry.',
   public_route_or_anon_canary_leak:
     'The anonymous control also succeeded: the route is public, not an isolation bypass.',
   probe_not_ok_or_empty_data:

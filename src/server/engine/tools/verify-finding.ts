@@ -92,6 +92,14 @@ import {
   type ScriptWitnessFallback,
 } from '../../verify/adjudicator/script-proof-adjudication.ts'
 import {
+  RAW_WIRE_REPLAY_HINT,
+  RAW_WIRE_REPLAY_UNSUPPORTED,
+  rawWireExchangeCount,
+  reproducerTransportFailure,
+  type ReproducerFailure,
+  witnessFallbackIds,
+} from './verify-finding-replay-guards.ts'
+import {
   UNIVERSAL_PROVE_SDK_METHODS,
   VERIFY_FINDING_MODE_D_PROVE_GUIDE,
 } from '../../verify/script/plain-reproducer-shim.ts'
@@ -268,13 +276,6 @@ interface ExecutedStep {
   readonly status: number
   readonly headers: Readonly<Record<string, string>>
   readonly bodyText: string | null
-}
-export interface ReproducerFailure {
-  readonly ok: false
-  readonly failureCode: 'reproducer_step_ref_unresolved' | 'transport_error'
-  /** Secret-free metadata only: step index, the caller's own placeholder, status, media kind, KEY paths (never values). */
-  readonly detail: string
-  readonly nextHint: string
 }
 
 /** `.data[0].id` -> `['data', 0, 'id']`; prototype keys fail closed (`null`). */
@@ -454,13 +455,8 @@ async function recordReproducer(
         headers: res.headers ?? {},
         bodyText: res.bodyText ?? null,
       })
-    } catch {
-      return {
-        ok: false,
-        failureCode: 'transport_error',
-        detail: `step ${stepIndex}: transport failed before a response was recorded`,
-        nextHint: nextHintFor('transport_error'),
-      }
+    } catch (err) {
+      return reproducerTransportFailure(err, stepIndex)
     }
   }
   return ids
@@ -628,6 +624,9 @@ async function dispatchVerifyFinding(
       'None of the cited exchanges exist in this session.',
       trace.mode,
     )
+  // Raw-wire (prove.fileBoundary) exchanges cannot be re-sent through ordinary transport: fail closed, never replay.
+  if (rawWireExchangeCount(deps.factLog, trace.ids) > 0)
+    return reject(RAW_WIRE_REPLAY_UNSUPPORTED, RAW_WIRE_REPLAY_HINT, trace.mode)
   return settleWitnessReplay(args, deps, deps.factLog, trace.ids, trace.mode, oracle)
 }
 
@@ -714,10 +713,8 @@ async function verifyScriptTrace(
     const key = c?.trim().toLowerCase() ?? ''
     return isNonAuthzOracle(key) ? NON_AUTHZ_ORACLE_FAMILY[key] : undefined
   }
-  const res = requireQueryDifferentialCustody(raw, [
-    familyOf(explicitHint),
-    familyOf(raw.vulnClass),
-  ])
+  const families = [familyOf(explicitHint), familyOf(raw.vulnClass)]
+  const res = requireQueryDifferentialCustody(raw, families)
   deps.emit?.({
     type: 'swarm.verify_finding.kernel_evaluations',
     oracleId: hint,
@@ -726,7 +723,12 @@ async function verifyScriptTrace(
   })
   const fallback = res.confirmed
     ? undefined
-    : witnessFallbackIds(res.witnessFallback, deps.allowedOrigins)
+    : witnessFallbackIds(res.witnessFallback, {
+        allowedOrigins: deps.allowedOrigins,
+        script,
+        oracleArg: args.oracle?.trim(),
+        nonAuthzFamily: families.find(Boolean),
+      })
   if (fallback) {
     const authzOracle = oracle && isAuthzVerifyFindingOracle(oracle) ? oracle : undefined
     // The fresh transcript log misses invites the session sent earlier: scan the run log for tenant poisoning too.
@@ -773,20 +775,4 @@ function hostScriptOracleLabel(hostVulnClass: string): string {
     : bugClass === 'authz_rbac'
       ? 'intra_tenant_rbac_bfla'
       : hostVulnClass
-}
-
-/** Signed transcript exchanges eligible for the Mode D witness fallback (allowed origins only when the seam scopes them). */
-function witnessFallbackIds(
-  fb: ScriptWitnessFallback | undefined,
-  allowedOrigins: readonly string[] | undefined,
-): { factLog: HostFactLog; ids: readonly string[] } | undefined {
-  if (!fb) return undefined
-  const allowed = allowedOrigins?.length
-    ? new Set(allowedOrigins.map(o => o.trim().toLowerCase()))
-    : null
-  const ids = fb.factLog
-    .orderedExchanges(fb.exchangeIds)
-    .filter(f => !allowed || allowed.has(f.origin.trim().toLowerCase()))
-    .map(f => f.exchangeId)
-  return ids.length > 0 ? { factLog: fb.factLog, ids } : undefined
 }

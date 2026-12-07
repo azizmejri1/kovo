@@ -150,6 +150,7 @@ export type WitnessReplayFailureCode =
   | 'frame_compile_failed'
   | 'readback_unavailable'
   | 'transport_error'
+  | 'admission_denied'
   | 'attacker_step_invalid'
   | 'capability_unbound'
   | 'entity_slot_ambiguous'
