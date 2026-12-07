@@ -84,8 +84,6 @@ export interface ConfirmAutorizeAnomaliesDeps {
   /** Streams every unconfirmed dossier as it settles (pre-swarm -> `SwarmBlackboard` Tier-0 units). */
   readonly onDossier?: (dossier: AutorizeAnomalyDossier) => void
   readonly now?: () => number
-  /** Attempt lanes per stage; default `resolveAutorizePoolConcurrency(anomaly origins)`. */
-  readonly concurrency?: number
 }
 
 export interface ConfirmAutorizeAnomaliesResult {
@@ -145,8 +143,7 @@ export async function confirmAutorizeAnomalies(
     dossiers.push(d)
     if (d.status !== 'confirmed') deps.onDossier?.(d)
   }
-  const lanes =
-    deps.concurrency ?? resolveAutorizePoolConcurrency(deps.anomalies.map(a => a.origin))
+  const lanes = resolveAutorizePoolConcurrency(deps.anomalies.map(a => a.origin))
   const stopped = (): boolean =>
     Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
   const sandbox = createProposerSandbox({
