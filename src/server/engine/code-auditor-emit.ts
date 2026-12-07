@@ -231,6 +231,7 @@ async function resolveActionId(
           unsearchedChunks: res.unsearchedChunks,
         }),
     ...(res.cacheRefused ? { cacheRefused: res.cacheRefused } : {}),
+    ...(res.truncatedBytes ? { truncatedBytes: true } : {}),
   })
   return res.paired ? { actionId: res.actionId } : {}
 }

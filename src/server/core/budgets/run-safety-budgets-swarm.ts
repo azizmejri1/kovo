@@ -358,6 +358,19 @@ export const CODE_AUDITOR_PAIR_CHUNK_CACHE = Object.freeze({
 } as const)
 
 /**
+ * C30 on-demand `Next-Action` pairing fetch bounds (`engine/next-action-on-demand.ts`): one page `GET` of at most
+ * `maxPageBytes`, then at most `maxChunkFetches` uncached client chunks of at most `maxChunkBytes` each, every fetch
+ * aborted after `timeoutMs`. Never silent: a body that reaches its byte bound sets `truncatedBytes` and a fetch-budget
+ * cut reports `chunk_budget_exhausted` + `unsearchedChunks`, both on `swarm.code_auditor.next_action_paired`.
+ */
+export const NEXT_ACTION_ON_DEMAND_BOUNDS = Object.freeze({
+  maxPageBytes: 512 * 1024, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_PAGE_BYTES (reports truncatedBytes)
+  maxChunkBytes: 2 * 1024 * 1024, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_CHUNK_BYTES (reports truncatedBytes)
+  maxChunkFetches: 12, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_REQUESTS
+  timeoutMs: 8_000, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_TIMEOUT
+} as const)
+
+/**
  * C29 W0A resource-grouped Autorize unit coalescing (`planAutorizeWorkUnits`): single-op Tier-0 dossiers group by
  * `(origin, transport, resourcePrefix)` (the first `resourcePrefixDepth` static path segments) into units of
  * `[minOpsPerUnit, maxOpsPerUnit]` operations; sparse resource groups of one origin x transport pool together. Never

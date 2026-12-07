@@ -10,7 +10,7 @@ import { isLocalLabAllowed } from '../core/config/index.ts'
 import { isSeamCounter } from '../core/ports/run-graph.ts'
 import { resolveSandboxReplPoolSize, SANDBOX_REPL_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-llm.ts'
 import { parseBoundedBudgetEnv } from '../core/budgets/run-safety-budgets-bounds.ts'
-import { resolveSurfaceScaledConcurrency, SWARM_SURFACE_SCALED_CONCURRENCY } from '../core/budgets/run-safety-budgets-swarm.ts'
+import { SWARM_SURFACE_SCALED_CONCURRENCY } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { resolvePoolMinContextWindow, resolveProviderRuntimePolicy } from '../provider-runtime-policy.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
 import {
@@ -277,6 +277,8 @@ type LiveSeamSession = LiveRunSession & {
 interface LiveSeamHandoff {
   readonly preSwarm?: Option7PreSwarmHandoff
   readonly executed?: readonly RecordedRequestExchange[]
+  /** Asset pool width the caller resolved (`resolveV9AssetConcurrency`); absent -> the run's worker concurrency. */
+  readonly assetConcurrency?: number
 }
 
 /** Live Server Action id -> export name over the runtime actions and the static surface's live pairings. */
@@ -285,13 +287,9 @@ function liveSeamActionExports(session: LiveSeamSession): Map<string, string> {
   return liveActionExportNames([...session.runtimeServerActions, ...paired])
 }
 
-/** REPL pool width of a live seam: the session's surface-scaled swarm slots (the asset pool width it resolves to). */
-function liveSeamReplCapacity(session: LiveSeamSession): number {
-  const asset = resolveSurfaceScaledConcurrency({
-    endpoints: session.routes.length, sdlOperations: session.sdlOperations.length,
-    serverActions: session.runtimeServerActions.length, origins: session.approvedOrigins.length,
-  }).slots
-  return resolveLiveSandboxReplCapacity(session.run.workerConcurrency, asset)
+/** REPL pool width of a live seam: the ONE asset pool width the session resolved (never re-derived here). */
+function liveSeamReplCapacity(session: LiveSeamSession, assetConcurrency: number | undefined): number {
+  return resolveLiveSandboxReplCapacity(session.run.workerConcurrency, assetConcurrency ?? session.run.workerConcurrency)
 }
 
 /**
@@ -433,7 +431,7 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
         ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
         // One warm slot per concurrent hunter (slots open lazily): sized to the surface-scaled swarm width, so a 16-32
         // hunter swarm is never serialized behind the run's base worker count (operator env override still wins).
-        capacity: liveSeamReplCapacity(session),
+        capacity: liveSeamReplCapacity(session, handoff.assetConcurrency),
         onSeamEvent: ev => onEvent(ev.name, `Sandbox REPL script completed (ok=${ev.ok}, exchanges=${ev.exchangeCount})`, { ...ev }),
       })
     : null

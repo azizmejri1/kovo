@@ -47,6 +47,7 @@ import { resolveSwarmGlobalTurnCeiling } from '../src/server/engine/option7-coor
 import {
   CODE_AUDITOR_POOL_BOUNDS,
   CODE_AUDITOR_SKEPTIC_BOUNDS,
+  NEXT_ACTION_ON_DEMAND_BOUNDS,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeCallSite } from '../src/server/discovery/graph/code-graph-port.ts'
 
@@ -671,6 +672,29 @@ describe('on-demand Next-Action pairing', () => {
     assert.ok(!many.paired)
     assert.equal(many.reason, 'chunk_budget_exhausted')
     assert.ok(many.unsearchedChunks > 0 && many.failedFetches === many.fetches - 1)
+  })
+
+  it('a page or chunk body at its byte bound reports truncatedBytes (never silent)', async () => {
+    const target = { origin: 'http://app.test', page: '/settings', exportName: 'saveSettings' }
+    const bigChunk = chunk + ' '.repeat(NEXT_ACTION_ON_DEMAND_BOUNDS.maxChunkBytes)
+    const clipped = await pairNextActionOnDemand(target, {
+      fetchText: async url =>
+        url.endsWith('/settings')
+          ? { status: 200, text: pageHtml }
+          : { status: 200, text: bigChunk },
+    })
+    assert.ok(clipped.paired && clipped.truncatedBytes === true)
+    const bigPage = pageHtml + ' '.repeat(NEXT_ACTION_ON_DEMAND_BOUNDS.maxPageBytes)
+    const clippedPage = await pairNextActionOnDemand(target, {
+      fetchText: async url =>
+        url.endsWith('/settings') ? { status: 200, text: bigPage } : { status: 200, text: chunk },
+    })
+    assert.ok(clippedPage.paired && clippedPage.truncatedBytes === true)
+    const whole = await pairNextActionOnDemand(target, {
+      fetchText: async url =>
+        url.endsWith('/settings') ? { status: 200, text: pageHtml } : { status: 200, text: chunk },
+    })
+    assert.equal(whole.truncatedBytes, undefined)
   })
 })
 

@@ -156,7 +156,7 @@ export function createLlmTurnSource(
           clampedBy: asset.surface.clampedBy,
         },
       )
-      const seam = buildV9LiveSeam(session, { executed })
+      const seam = buildV9LiveSeam(session, { executed, assetConcurrency: asset.concurrency })
       const factLog = seam.swarmRuntime?.factLog
       const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
       if (withFloor && !factLog)

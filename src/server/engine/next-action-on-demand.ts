@@ -6,7 +6,10 @@
  * `maxChunkFetches` / `maxChunkBytes` and cached (bounded by `CODE_AUDITOR_PAIR_CHUNK_CACHE`). Chunk parsing reuses the discovery primitives
  * (`extractNextPageChunkRefs`, `extractNextServerActionRefs`); nothing here invents action ids.
  */
-import { CODE_AUDITOR_PAIR_CHUNK_CACHE } from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
+  CODE_AUDITOR_PAIR_CHUNK_CACHE,
+  NEXT_ACTION_ON_DEMAND_BOUNDS,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
 import { extractNextPageChunkRefs } from '../discovery/next-page-chunk-harvest.ts'
 import { extractNextServerActionRefs } from '../discovery/nextjs-server-actions.ts'
 
@@ -59,6 +62,8 @@ export type NextActionPairResult =
       readonly fetches: number
       /** Fetched chunks the run cache bounds refused to keep (truncation; omitted when zero). */
       readonly cacheRefused?: number
+      /** A fetched page or chunk body reached its byte bound (truncation; omitted when none did). */
+      readonly truncatedBytes?: boolean
     }
   | {
       readonly paired: false
@@ -75,14 +80,8 @@ export type NextActionPairResult =
       /** Uncached chunks left unsearched by the fetch budget. */
       readonly unsearchedChunks: number
       readonly cacheRefused?: number
+      readonly truncatedBytes?: boolean
     }
-
-const NEXT_ACTION_ON_DEMAND_BOUNDS = Object.freeze({
-  maxPageBytes: 512 * 1024,
-  maxChunkBytes: 2 * 1024 * 1024,
-  maxChunkFetches: 12, // kovo-cap: physical:NEXT_ACTION_ON_DEMAND_REQUESTS
-  timeoutMs: 8_000,
-})
 
 /** Same-origin absolute URL of a chunk ref; `undefined` for cross-origin refs. */
 function chunkUrlOf(origin: string, pageUrl: string, ref: string): string | undefined {
@@ -97,6 +96,10 @@ function chunkUrlOf(origin: string, pageUrl: string, ref: string): string | unde
 /** Fetch failure (transport error -> `undefined`, or HTTP >= 400) is counted by the caller, never thrown. */
 const failed = (res: { readonly status: number } | undefined): boolean => !res || res.status >= 400
 
+/** A body that reached its fetch byte bound may be clipped: reported as `truncatedBytes`, never silent. */
+const atByteBound = (body: string | undefined, maxBytes: number): boolean =>
+  body !== undefined && (body.length >= maxBytes || Buffer.byteLength(body, 'utf8') >= maxBytes)
+
 /** Pair one source-only export with its live `Next-Action` hash (never throws). */
 export async function pairNextActionOnDemand(
   target: OnDemandActionTarget,
@@ -104,8 +107,12 @@ export async function pairNextActionOnDemand(
 ): Promise<NextActionPairResult> {
   let fetches = 0,
     failedFetches = 0,
-    cacheRefused = 0
-  const refused = () => (cacheRefused > 0 ? { cacheRefused } : {})
+    cacheRefused = 0,
+    truncatedBytes = false
+  const truncation = () => ({
+    ...(cacheRefused > 0 ? { cacheRefused } : {}),
+    ...(truncatedBytes ? { truncatedBytes } : {}),
+  })
   const miss = (
     reason: Extract<NextActionPairResult, { paired: false }>['reason'],
     unsearched = 0,
@@ -116,7 +123,7 @@ export async function pairNextActionOnDemand(
       fetches,
       failedFetches,
       unsearchedChunks: unsearched,
-      ...refused(),
+      ...truncation(),
     }) as const
   if (target.actionId) return miss('already_paired')
   const b = NEXT_ACTION_ON_DEMAND_BOUNDS
@@ -131,6 +138,7 @@ export async function pairNextActionOnDemand(
     .catch(() => undefined)
   fetches += 1
   if (failed(page)) failedFetches += 1
+  if (atByteBound(page?.text, b.maxPageBytes)) truncatedBytes = true
   if (failed(page) || !page?.text) return miss('page_unreachable')
   const urls = [
     ...new Set(
@@ -163,10 +171,12 @@ export async function pairNextActionOnDemand(
         continue
       }
       code = res!.text
+      if (atByteBound(code, b.maxChunkBytes)) truncatedBytes = true
       if (cache && !cacheChunk(cache, url, code)) cacheRefused += 1
     }
     const hit = extractNextServerActionRefs(code).find(r => r.exportName === target.exportName)
-    if (hit) return { paired: true, actionId: hit.actionId, chunkUrl: url, fetches, ...refused() }
+    if (hit)
+      return { paired: true, actionId: hit.actionId, chunkUrl: url, fetches, ...truncation() }
   }
   return unsearched > 0 ? miss('chunk_budget_exhausted', unsearched) : miss('export_not_found')
 }
