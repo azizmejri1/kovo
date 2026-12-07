@@ -1,0 +1,442 @@
+/**
+ * RPC privileged-control twin choreography (hermetic, in-process transport, <5s):
+ *   1. delete replay mode comes from structural op shape (REST `DELETE`, RPC delete verb position), never only the
+ *      HTTP method, so a `POST` RPC delete routes to the disposable twin and never replays against the probe target;
+ *   2. sibling kind hints rank factory seed -> slot stem -> op-name entity (transport prefix / verb position dropped)
+ *      and a single failing recipe moves on to the next hint;
+ *   3. a zero-mutation control answered `404`/`410` is `target_consumed`: sibling twin retry, never the salt path;
+ *   4. planned privileged credentials are minted before factory dispatch; an unmintable one fails `capability_unbound`.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
+import type { VerifyTelemetryCounterEvent } from '../src/server/verify/compiler/trace-to-kernel.ts'
+import type { WitnessEntityFactoryPort } from '../src/server/verify/compiler/trace-witness-factory-seed.ts'
+import { createKindIdRegistry } from '../src/server/verify/compiler/trace-witness-kind-idmap.ts'
+import type { HopCredentialBinding } from '../src/server/verify/compiler/trace-witness-modes.ts'
+import {
+  isDeleteOperation,
+  rpcOpNameParts,
+  type TracePlan,
+  type TraceStep,
+} from '../src/server/verify/compiler/trace-witness-plan.ts'
+import { sendPrivilegedControl } from '../src/server/verify/compiler/trace-witness-priv-control.ts'
+import { findSiblingTarget } from '../src/server/verify/compiler/trace-witness-priv-twin.ts'
+import { compileWith, type RoundCtx } from '../src/server/verify/compiler/trace-witness-round-io.ts'
+import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+
+const ORIGIN = 'https://app.example.test'
+const TARGET = '6f1c2b9e-4a7d-4c1e-9b3a-0d2e5f8a7c11'
+const json = { 'content-type': 'application/json' }
+
+function personas(): Map<string, ResolvedPersona> {
+  const mk = (handle: string, privilege: string): ResolvedPersona =>
+    ({
+      id: `p_${handle}`,
+      handle,
+      roleLabel: handle,
+      tenantRef: 'tenant-1',
+      privilege,
+      originAllowlist: [ORIGIN],
+      authKind: 'bearer',
+      headerName: 'Authorization',
+      secret: `tok-${handle}`,
+      canaryMarkers: [],
+    }) as ResolvedPersona
+  return new Map([
+    ['t_hi', mk('t_hi', 'owner')],
+    ['t_lo', mk('t_lo', 'member')],
+  ])
+}
+
+type Wire = Parameters<LiveChoreographTransport>[0]
+type Handler = (req: Wire, body: Record<string, unknown>) => { status: number; body: unknown }
+
+function fakeTransport(handler: Handler, sent: Wire[]): LiveChoreographTransport {
+  let n = 0
+  return async req => {
+    sent.push(req)
+    n += 1
+    const raw = typeof req.body === 'string' && req.body ? req.body : '{}'
+    const out = handler(req, JSON.parse(raw) as Record<string, unknown>)
+    return {
+      status: out.status,
+      exchangeId: `ex_${n}`,
+      headers: json,
+      bodyText: JSON.stringify(out.body),
+    }
+  }
+}
+
+function rpcStep(method: string, params: Record<string, unknown>, path = '/rpc') {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+  const log = new HostFactLog()
+  const fact = log.recordExchange({
+    exchangeId: 'src_1',
+    origin: ORIGIN,
+    method: 'POST',
+    pathAndQuery: path,
+    status: 200,
+    requestHeaders: json,
+    rawRequestBody: body,
+    responseHeaders: json,
+    rawResponseBody: JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ok: true } }),
+    actor: 't_lo',
+  })
+  const tpl = decodeTemplate({ origin: ORIGIN, method: 'POST', path, headers: json, body })
+  return { log, step: { fact, persona: 't_lo', tpl } satisfies TraceStep }
+}
+
+function planOf(step: TraceStep, extra: Partial<TracePlan> = {}): TracePlan {
+  return {
+    terminal: step,
+    hops: [],
+    prelude: [],
+    readback: null,
+    victimPersona: 't_hi',
+    privilegedPersona: 't_hi',
+    anonKeepsMutation: false,
+    mode: 'write',
+    witnessMode: 'rbac_setup_free',
+    baselineRead: null,
+    secondaryFk: null,
+    hopCredentialBindings: [],
+    seedSlots: new Map(),
+    anchor: null,
+    factorySeed: null,
+    auxCredMints: [],
+    stepCredBindings: new Map(),
+    ...extra,
+  }
+}
+
+function ctxOf(
+  log: HostFactLog,
+  transport: LiveChoreographTransport,
+  factory: WitnessEntityFactoryPort | null,
+  counters: VerifyTelemetryCounterEvent[],
+): RoundCtx {
+  return {
+    input: {
+      sourceLog: log,
+      exchangeIds: ['src_1'],
+      personas: personas(),
+      transport,
+      entityFactory: factory,
+      oracle: 'intra_tenant_rbac_bfla',
+      emitTelemetryCounter: ev => counters.push(ev),
+    },
+    log: new HostFactLog(),
+    idMap: new Map(),
+    idPaths: new Map(),
+    ambiguous: new Map(),
+    pinned: new Set(),
+    kindIds: createKindIdRegistry(),
+    caps: new Map(),
+    sealedHopCreds: new Map(),
+    recovery: { seedOverrides: new Map(), uniqueSlots: new Map() },
+  }
+}
+
+/** Factory whose recipes are keyed by kind; `fail` kinds return a real (non-`no_recipe`) failure. */
+function factoryOf(ok: ReadonlySet<string>, failing: ReadonlySet<string>, kinds: string[]) {
+  let seq = 0
+  const port: WitnessEntityFactoryPort = {
+    async mintAndBind(persona, kind, purpose, _planId, opts) {
+      kinds.push(kind)
+      if (failing.has(kind)) return { ok: false, reasonCode: 'create_failed', status: 500 }
+      if (!ok.has(kind)) return { ok: false, reasonCode: 'no_recipe' }
+      const canary = opts.mintCanary(persona, purpose)
+      const res = await opts.transport({
+        origin: ORIGIN,
+        method: 'POST',
+        path: '/factory/create',
+        headers: json,
+        body: JSON.stringify({ title: canary }),
+        principalId: persona,
+      })
+      if (res.status !== 201) return { ok: false, reasonCode: 'create_failed', status: res.status }
+      seq += 1
+      const entityId = `9a8b7c6d-0000-4000-8000-00000000000${seq}`
+      return { ok: true, handle: { entityId, canary, createExchangeId: res.exchangeId } }
+    },
+  }
+  return port
+}
+
+const counterHit = (cs: VerifyTelemetryCounterEvent[], suffix: string) =>
+  cs.some(c => c.counter.endsWith(suffix))
+
+test('delete replay mode is structural: POST RPC delete ops are delete-shaped, other ops are not', () => {
+  const del = (method: string, path: string, body?: string) =>
+    isDeleteOperation(
+      decodeTemplate({ origin: ORIGIN, method, path, headers: json, ...(body ? { body } : {}) }),
+      method,
+    )
+  const rpc = (m: string) =>
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: m, params: { id: TARGET } })
+  assert.equal(del('POST', '/rpc', rpc('deleteProject')), true)
+  assert.equal(del('POST', '/rpc', rpc('project.remove')), true)
+  assert.equal(
+    del('POST', '/rpc', rpc('project_destroy')),
+    false,
+    'snake leaf: verb is the leading word',
+  )
+  assert.equal(del('POST', '/rpc', rpc('destroy_project')), true)
+  assert.equal(del('POST', '/rpc', rpc('project.update')), false)
+  assert.equal(del('POST', '/rpc', rpc('getProject')), false, 'read ops never delete')
+  assert.equal(
+    del('POST', '/api/trpc/project.delete', JSON.stringify({ json: { id: TARGET } })),
+    true,
+  )
+  const gql = JSON.stringify({ query: `mutation { deleteProject(id: "${TARGET}") { id } }` })
+  assert.equal(del('POST', '/graphql', gql), true)
+  assert.equal(del('DELETE', `/api/projects/${TARGET}`), true)
+  assert.equal(
+    del('POST', `/api/projects/${TARGET}/delete-preview`),
+    false,
+    'REST keeps HTTP method semantics',
+  )
+  assert.deepEqual(rpcOpNameParts('trpc:workspace.projectMember.delete')?.entity, [
+    'project_member',
+    'member',
+    'workspace',
+  ])
+  assert.deepEqual(rpcOpNameParts('gql:mutation:deleteProjectMember'), {
+    verb: 'delete',
+    entity: ['project_member', 'member'],
+  })
+  assert.equal(rpcOpNameParts('POST /api/x'), null)
+  assert.equal(rpcOpNameParts('jsonrpc:batch:a,b'), null)
+})
+
+test('RPC sibling kind hints rank slot stem then op-name entity, and a failing recipe falls through', async () => {
+  const { log, step } = rpcStep('archiveProjectItem', { itemId: TARGET })
+  const target = findSiblingTarget(step, planOf(step), [], [])
+  assert.ok(target, 'body id slot is the sibling target')
+  assert.equal(target.kindHints[0], 'item', 'slot stem outranks op-name entity')
+  assert.equal(
+    target.kindHints[1],
+    'project_item',
+    'op-name entity (verb position dropped) ranks next',
+  )
+  assert.ok(
+    !target.kindHints.includes('rpc'),
+    'RPC endpoint path segments are transport, never kinds',
+  )
+  assert.ok(!target.kindHints.includes('archive'), 'verb position dropped')
+
+  const sent: Wire[] = []
+  const consumed = new Set([TARGET])
+  const transport = fakeTransport((req, body) => {
+    if (req.path === '/factory/create') return { status: 201, body: { ok: true } }
+    const id = String((body.params as Record<string, unknown> | undefined)?.itemId ?? '')
+    if (consumed.has(id))
+      return { status: 404, body: { jsonrpc: '2.0', id: 1, error: { code: 404, message: 'gone' } } }
+    consumed.add(id)
+    return { status: 200, body: { jsonrpc: '2.0', id: 1, result: { archived: id } } }
+  }, sent)
+  const kinds: string[] = []
+  const counters: VerifyTelemetryCounterEvent[] = []
+  const factory = factoryOf(new Set(['project_item']), new Set(['item']), kinds)
+  const ctx = ctxOf(log, transport, factory, counters)
+  const control = compileWith(step.tpl, [])
+  const res = await sendPrivilegedControl({
+    ctx,
+    plan: planOf(step),
+    persona: 't_hi',
+    control,
+    probe: control,
+    upfrontControlBindings: [],
+    salt: { step, idBindings: [], mutationBindings: [], canary: null, nonce: 'c0ffee01' },
+  })
+  assert.ok(!('ok' in res), JSON.stringify(res))
+  assert.equal(res.fact.status, 200)
+  assert.deepEqual(
+    kinds.slice(0, 2),
+    ['item', 'project_item'],
+    'failed recipe continues to the next hint',
+  )
+  assert.ok(counterHit(counters, 'priv_control_sibling_mint_failed.create_failed'))
+  assert.ok(counterHit(counters, 'priv_control.sibling_entity_minted'))
+  assert.ok(
+    !res.fact.rawRequestBody?.includes(TARGET),
+    'control retried on the sibling, never the target',
+  )
+  assert.ok(!counterHit(counters, 'priv_control_salt_slot_cap_hit'))
+})
+
+test('zero-mutation 404 is target_consumed: sibling twin retry, no salt, and no_recipe detail passes through', async () => {
+  const { log, step } = rpcStep('archiveProject', { projectId: TARGET })
+  const gone = () => ({
+    status: 404,
+    body: { jsonrpc: '2.0', id: 1, error: { code: 404, message: 'gone' } },
+  })
+  const sent: Wire[] = []
+  const counters: VerifyTelemetryCounterEvent[] = []
+  const transport = fakeTransport(gone, sent)
+  const control = compileWith(step.tpl, [])
+  const args = {
+    plan: planOf(step),
+    persona: 't_hi',
+    control,
+    probe: control,
+    upfrontControlBindings: [],
+    salt: { step, idBindings: [], mutationBindings: [], canary: null, nonce: 'c0ffee02' },
+  }
+  const kinds: string[] = []
+  const noRecipe = factoryOf(new Set(), new Set(), kinds)
+  const res = await sendPrivilegedControl({
+    ...args,
+    ctx: ctxOf(log, transport, noRecipe, counters),
+  })
+  assert.ok('ok' in res && res.failureCode === 'privileged_control_rejected', JSON.stringify(res))
+  assert.match(res.detail, /target_consumed/)
+  assert.match(res.detail, /sibling twin no_recipe/)
+  assert.ok(kinds.length > 0, 'sibling twin path attempted on 404')
+  assert.equal(sent.length, 1, 'only the original control was sent; no salted retry')
+  assert.ok(counterHit(counters, 'priv_control_target_consumed'))
+
+  const failing = factoryOf(new Set(), new Set(['project']), [])
+  const res2 = await sendPrivilegedControl({ ...args, ctx: ctxOf(log, transport, failing, []) })
+  assert.ok('ok' in res2)
+  assert.match(res2.detail, /sibling twin mint_failed:create_failed/)
+})
+
+test('POST RPC delete routes to a disposable twin, never the probe target', async () => {
+  const { log, step } = rpcStep('deleteProject', { projectId: TARGET })
+  const sent: Wire[] = []
+  const transport = fakeTransport((req, body) => {
+    if (req.path === '/factory/create') return { status: 201, body: { ok: true } }
+    const id = String((body.params as Record<string, unknown> | undefined)?.projectId ?? '')
+    return { status: 200, body: { jsonrpc: '2.0', id: 1, result: { deleted: id } } }
+  }, sent)
+  const counters: VerifyTelemetryCounterEvent[] = []
+  const factory = factoryOf(new Set(['project']), new Set(), [])
+  const control = compileWith(step.tpl, [])
+  const res = await sendPrivilegedControl({
+    ctx: ctxOf(log, transport, factory, counters),
+    plan: planOf(step, { mode: 'delete' }),
+    persona: 't_hi',
+    control,
+    probe: control,
+    upfrontControlBindings: [],
+    salt: { step, idBindings: [], mutationBindings: [], canary: null, nonce: 'c0ffee03' },
+  })
+  assert.ok(!('ok' in res), JSON.stringify(res))
+  assert.ok(counterHit(counters, 'priv_control_delete_disposable_twin'))
+  assert.ok(
+    sent.every(r => !String(r.body ?? '').includes(TARGET)),
+    'probe target never sent by the control',
+  )
+
+  // No factory: fail closed unsent.
+  const sent2: Wire[] = []
+  const res2 = await sendPrivilegedControl({
+    ctx: ctxOf(
+      log,
+      fakeTransport(() => ({ status: 200, body: {} }), sent2),
+      null,
+      [],
+    ),
+    plan: planOf(step, { mode: 'delete' }),
+    persona: 't_hi',
+    control,
+    probe: control,
+    upfrontControlBindings: [],
+    salt: { step, idBindings: [], mutationBindings: [], canary: null, nonce: 'c0ffee04' },
+  })
+  assert.ok('ok' in res2 && res2.failureCode === 'privileged_control_rejected')
+  assert.equal(sent2.length, 0)
+})
+
+test('planned privileged credentials are minted before factory dispatch; an unmintable one fails closed', async () => {
+  const { log, step } = rpcStep('deleteProject', { projectId: TARGET })
+  const mintLog = new HostFactLog()
+  const mintFact = mintLog.recordExchange({
+    exchangeId: 'src_mint',
+    origin: ORIGIN,
+    method: 'POST',
+    pathAndQuery: '/auth/step-up',
+    status: 200,
+    requestHeaders: json,
+    rawRequestBody: '{}',
+    responseHeaders: json,
+    rawResponseBody: JSON.stringify({ token: 'stp_recorded' }),
+    actor: 't_hi',
+  })
+  const mintTpl = decodeTemplate({
+    origin: ORIGIN,
+    method: 'POST',
+    path: '/auth/step-up',
+    headers: json,
+    body: '{}',
+  })
+  const binding: HopCredentialBinding = {
+    hopIndex: 0,
+    consumerExchangeId: 'src_1',
+    headerName: 'x-step-token',
+    rawHeaderName: 'X-Step-Token',
+    prefix: '',
+    suffix: '',
+    jsonPath: '/token',
+    handle: 'cap:aux_0:token',
+  }
+  let issued = 0
+  const sent: Wire[] = []
+  const transport = fakeTransport((req, body) => {
+    if (req.path === '/auth/step-up') return { status: 200, body: { token: `stp_${++issued}` } }
+    const step = req.headers['X-Step-Token'] ?? ''
+    if (!step.startsWith('stp_')) return { status: 403, body: { error: 'step_up_required' } }
+    if (req.path === '/factory/create') return { status: 201, body: { ok: true } }
+    const id = String((body.params as Record<string, unknown> | undefined)?.projectId ?? '')
+    return { status: 200, body: { jsonrpc: '2.0', id: 1, result: { deleted: id } } }
+  }, sent)
+  const auxCredMints = [
+    { step: { fact: mintFact, persona: 't_hi', tpl: mintTpl }, bindings: [binding] },
+  ]
+  const control = compileWith(step.tpl, [])
+  const base = {
+    persona: 't_hi',
+    control,
+    probe: control,
+    upfrontControlBindings: [],
+    salt: { step, idBindings: [], mutationBindings: [], canary: null, nonce: 'c0ffee05' },
+  }
+  const factory = factoryOf(new Set(['project']), new Set(), [])
+  const ctx = ctxOf(log, transport, factory, [])
+  const res = await sendPrivilegedControl({
+    ...base,
+    ctx,
+    plan: planOf(step, { mode: 'delete', auxCredMints }),
+  })
+  assert.ok(!('ok' in res), JSON.stringify(res))
+  assert.equal(sent[0]?.path, '/auth/step-up', 'credential minted before the factory create')
+  const create = sent.find(r => r.path === '/factory/create')
+  assert.equal(
+    create?.headers['X-Step-Token'],
+    'stp_1',
+    'factory create carries the privileged credential',
+  )
+  assert.equal(ctx.sealedHopCreds.get(binding.handle), 'stp_1')
+
+  // Planned binding with no mint step: capability_unbound, and the factory never sends unauthenticated.
+  const sent2: Wire[] = []
+  const unminted = planOf(step, {
+    mode: 'delete',
+    auxCredMints: [],
+    stepCredBindings: new Map([['src_1', [binding]]]),
+    terminal: { ...step, persona: 't_hi' },
+  })
+  const ctx2 = ctxOf(
+    log,
+    fakeTransport(() => ({ status: 200, body: {} }), sent2),
+    factory,
+    [],
+  )
+  const res2 = await sendPrivilegedControl({ ...base, ctx: ctx2, plan: unminted })
+  assert.ok('ok' in res2 && res2.failureCode === 'capability_unbound', JSON.stringify(res2))
+  assert.equal(sent2.length, 0)
+})

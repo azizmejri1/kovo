@@ -73,8 +73,45 @@ import {
 
 export { carriedValues, CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
-/** Tenancy-kernel replay mode: a bodyless `DELETE` terminal settles on the kernel's `delete` branch (no mutation canary). */
+/** Tenancy-kernel replay mode: a delete-shaped terminal settles on the kernel's `delete` branch (no mutation canary). */
 export type TraceReplayMode = 'read' | 'write' | 'delete'
+
+// Closed CRUD delete-effect grammar for the verb position of an RPC op name (no authz vocabulary).
+const DELETE_EFFECT_VERBS: ReadonlySet<string> = new Set(['delete', 'remove', 'destroy'])
+const opWords = (s: string): string[] =>
+  s
+    .replace(/([a-z\d])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[_-]+/)
+    .filter(Boolean)
+
+/**
+ * Verb position + entity words (nearest first) of a single RPC op name, transport prefix (`trpc:`, `gql:mutation:`)
+ * dropped: `deleteProject` / `delete_project` (leading word), `project.delete` (trailing dotted segment).
+ * `null` for REST (`METHOD /path`) and batch op ids.
+ */
+export function rpcOpNameParts(
+  opId: string,
+): { readonly verb: string; readonly entity: string[] } | null {
+  const leaf = opId.split(':').at(-1) ?? ''
+  if (!leaf || /[\s,#]/.test(leaf)) return null
+  const segs = leaf.split(/[./]/).filter(Boolean).map(opWords)
+  const last = segs.pop() ?? []
+  if (last.length === 0) return null
+  const head = last.length > 1 ? [last.slice(1)] : []
+  const entity = [...head, ...segs.reverse()].flatMap(w => [
+    w.join('_'),
+    ...(w.length > 1 ? [w.at(-1)!] : []),
+  ])
+  return { verb: last[0]!, entity }
+}
+
+/** Structural delete effect: REST `DELETE`, or a non-read, non-batch RPC op whose verb position is a delete verb. */
+export function isDeleteOperation(tpl: CompiledRequestTemplate, method: string): boolean {
+  if (tpl.decoded.isReadOperation || tpl.decoded.isBatch) return false
+  if (tpl.decoded.transport === 'rest') return method.toUpperCase() === 'DELETE'
+  return DELETE_EFFECT_VERBS.has(rpcOpNameParts(tpl.decoded.opId)?.verb ?? '')
+}
 export const WITNESS_REPLAY_ROUNDS = 2
 // kovo-cap: physical:WITNESS_REPLAY_EGRESS_GUARD — cited exchanges re-executed per round (bounds target egress).
 export const MAX_TRACE_EXCHANGES = 32
@@ -629,7 +666,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
   const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation
     ? 'read'
-    : terminal.fact.method.toUpperCase() === 'DELETE' && !decision.secondaryFk
+    : isDeleteOperation(terminal.tpl, terminal.fact.method) && !decision.secondaryFk
       ? 'delete'
       : 'write'
   const mkPlan = (v: string, extra: Partial<TracePlan>) =>
