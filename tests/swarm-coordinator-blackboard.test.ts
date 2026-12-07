@@ -232,7 +232,7 @@ describe('SwarmBlackboard', () => {
         .map(e => route(A, e.method!, e.pathTemplate!)),
       swarmModuleSignals(index),
     )
-    // Weighted fair share (3:2:2:2:1): plain GET surface yields to protocol mutations without being starved behind them.
+    // Weighted fair share within the CRUD share: plain GET surface yields to protocol mutations without being starved behind them.
     const at = (module: string) => units.findIndex(u => u.module === module)
     assert.ok(at('static/a') > at('graphql/mutations'))
     const focus = renderModuleFocusLeads(index, { origin: A, module: 'graphql/mutations' })
@@ -245,7 +245,7 @@ describe('SwarmBlackboard', () => {
     assert.equal(renderModuleFocusLeads(index, { origin: A, module: 'static/a' }), '')
   })
 
-  it('never schedules repo-wide wb-audit units; hyp/* units follow the first origin-coverage wave', () => {
+  it('never schedules repo-wide wb-audit units; hyp/* units lead ahead of the origin-coverage wave', () => {
     const routes = [route(A, 'POST', '/orders'), route(B, 'GET', '/b-static')]
     const hypothesis = {
       id: 'sink_1',
@@ -259,7 +259,7 @@ describe('SwarmBlackboard', () => {
     const planned = planSwarmWorkUnits([A, B], routes, [], { hypotheses: [hypothesis] })
     assert.deepEqual(
       planned.map(u => `${u.origin}|${u.module}`),
-      [`${A}|orders`, `${B}|b-static`, `${A}|hyp/orm_tenant_scope/orders`],
+      [`${A}|hyp/orm_tenant_scope/orders`, `${A}|orders`, `${B}|b-static`],
     )
     assert.ok(planned.every(u => !u.module.startsWith('wb-audit/')))
     assert.deepEqual(planSwarmWorkUnits([], routes, [], { hypotheses: [hypothesis] }), [])

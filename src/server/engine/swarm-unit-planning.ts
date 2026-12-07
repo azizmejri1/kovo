@@ -22,6 +22,14 @@ import type {
   SwarmWorkUnit,
 } from './swarm-blackboard.ts'
 import {
+  impactAdmissionEvent,
+  isHighImpactTrack,
+  mergeImpactFirst,
+  SwarmImpactAdmissionCounter,
+  type ImpactTrack,
+  type SwarmImpactAdmissionEvent,
+} from './swarm-impact-rank.ts'
+import {
   chunkProtocolFamily,
   isRouteTemplate,
   protocolChunkBrief,
@@ -342,18 +350,24 @@ export function swarmModuleIsDead(
 }
 
 /**
- * Weighted fair-share scheduling track of a planned unit: `autorize` (pre-swarm Tier-0 dossiers), `policy-lead`
- * (role-guard lead modules), `proto` (protocol clusters + protocol-mutation modules), `blueprint` (white-box `hyp/*`
- * sink hypotheses) and `rest` (plain REST / read surface).
+ * Weighted fair-share scheduling track of a planned unit. High-impact: `high_impact_sink` (crawled-space live-bound
+ * white-box `hyp/*` sink hypotheses) and `blueprint` (other `hyp/*` sink hypotheses). CRUD sweeps: `autorize` (pre-swarm
+ * Tier-0 dossiers), `policy-lead` (role-guard lead modules), `proto` (protocol clusters + protocol-mutation modules)
+ * and `rest` (plain REST / read surface).
  */
-export type SwarmUnitTrack = 'autorize' | 'policy-lead' | 'proto' | 'blueprint' | 'rest'
+export type SwarmUnitTrack = ImpactTrack
 
-/** Fair-share weights `autorize : policy-lead : proto : blueprint : rest` = 3:2:2:2:1 (declaration order breaks ties). */
+/**
+ * Fair-share weights `high_impact_sink : blueprint : autorize : policy-lead : proto : rest` = 15:9:3:2:2:1: the two
+ * high-impact tracks hold 24/32 = `SWARM_HIGH_IMPACT_MIN_SHARE` of the slots (declaration order breaks ties).
+ * `interleaveImpactFirst` additionally enforces that share on every prefix.
+ */
 export const SWARM_TRACK_WEIGHTS: Readonly<Record<SwarmUnitTrack, number>> = Object.freeze({
+  high_impact_sink: 15,
+  blueprint: 9,
   autorize: 3,
   'policy-lead': 2,
   proto: 2,
-  blueprint: 2,
   rest: 1,
 })
 
@@ -396,11 +410,28 @@ export function interleaveFairShare<T>(tracks: Partial<Record<SwarmUnitTrack, re
   }
 }
 
-/** Re-interleave a live unit queue (in place) after `added` units join it; untracked units ride the `rest` track. */
+/**
+ * Impact-first merge of tracked units: high-impact tracks (`high_impact_sink`, `blueprint`) and CRUD tracks each
+ * fair-share interleave, then `mergeImpactFirst` keeps >= `SWARM_HIGH_IMPACT_MIN_SHARE` of every prefix high-impact.
+ * `leadCrud` (first-wave origin coverage) heads the CRUD stream, so it never preempts a Tier-0 `hyp/*` unit.
+ */
+export function interleaveImpactFirst<T>(
+  tracks: Partial<Record<SwarmUnitTrack, readonly T[]>>,
+  leadCrud: readonly T[] = [],
+): T[] {
+  const high: Partial<Record<SwarmUnitTrack, readonly T[]>> = {}
+  const crud: Partial<Record<SwarmUnitTrack, readonly T[]>> = {}
+  for (const [t, items] of Object.entries(tracks) as Array<[SwarmUnitTrack, readonly T[]]>)
+    (isHighImpactTrack(t) ? high : crud)[t] = items
+  return mergeImpactFirst(interleaveFairShare(high), [...leadCrud, ...interleaveFairShare(crud)])
+}
+
+/** Re-interleave a live unit queue (in place, impact-first) after `added` units join it; untracked units ride `rest`. */
 export function requeueFairShare(queue: SwarmWorkUnit[], added: readonly SwarmWorkUnit[]): void {
   const tracks: Partial<Record<SwarmUnitTrack, SwarmWorkUnit[]>> = {}
-  for (const u of [...queue, ...added]) (tracks[u.track ?? 'rest'] ??= []).push(u)
-  queue.splice(0, queue.length, ...interleaveFairShare(tracks))
+  for (const u of [...queue, ...added])
+    (tracks[u.track ?? 'rest'] ??= []).push({ ...u, track: u.track ?? 'rest' })
+  queue.splice(0, queue.length, ...interleaveImpactFirst(tracks))
 }
 
 /** A worked unit retryable on Pass 2 once new host seed knowledge (recipes + attested tenants) lands on the board. */
@@ -536,6 +567,7 @@ export class SwarmFrontierLedger {
   private readonly recovered = new Set<string>()
   private readonly retryable: Pass2RetryCandidate[] = []
   private readonly retried = new Set<string>()
+  private readonly impact = new SwarmImpactAdmissionCounter()
   renewals = 0
   minted = 0
   private readonly board: SwarmFrontierBoard
@@ -555,15 +587,25 @@ export class SwarmFrontierLedger {
     return this.holders.size
   }
 
-  noteClaimed(workerId: string, unit: SwarmWorkUnit): void {
+  /** A planned unit was claimed (launched with `maxTurns`); returns its `swarm.scheduler.*` event, if any. */
+  noteClaimed(
+    workerId: string,
+    unit: SwarmWorkUnit,
+    maxTurns: number,
+  ): SwarmImpactAdmissionEvent | null {
     this.holders.set(workerId, unit)
+    return impactAdmissionEvent(unit, this.impact.admit(unit), maxTurns)
   }
 
-  /** A claim holder finished; an unconfirmed `autorize` / `policy-lead` lead unit becomes a Pass-2 retry candidate. */
+  /**
+   * A claim holder finished; an unconfirmed lead unit (`autorize` / `policy-lead`) or high-impact unit (`hyp/*` on the
+   * `high_impact_sink` / `blueprint` tracks) becomes a Pass-2 retry candidate.
+   */
   noteFinished(workerId: string, confirmed: boolean): void {
     const unit = this.holders.get(workerId)
     this.holders.delete(workerId)
-    const lead = unit?.track === 'autorize' || unit?.track === 'policy-lead'
+    const lead =
+      unit?.track === 'autorize' || unit?.track === 'policy-lead' || isHighImpactTrack(unit?.track)
     if (unit && lead && !confirmed && !this.retried.has(unit.claimKey))
       this.retryable.push({ unit, seedMark: this.seedMark() })
   }

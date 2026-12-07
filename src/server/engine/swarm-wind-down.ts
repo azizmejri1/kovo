@@ -4,9 +4,10 @@
  * Two host primitives the `SwarmCoordinator` drives so a wall-clock / USD cutoff never silently loses the run's
  * highest-value queued work:
  *
- *   - `BlueprintUnitQueue` replaces the FIFO `bp/*` queue: the next unit served is the one with the highest expected
- *     signal density (a never-verified endpoint first, then a never-verified vulnerability class), while blueprints on
- *     an endpoint a hunter already verified WITHOUT a kernel confirmation (refuted) or that already confirmed rank last.
+ *   - `BlueprintUnitQueue` replaces the FIFO `bp/*` queue: the next unit served is the one with the best CVSS potential
+ *     tier (`rankBlueprintByImpact`: severity band of the class, then pre-auth reach), then the highest expected signal
+ *     density (a never-verified endpoint first, then a never-verified vulnerability class), while blueprints on an
+ *     endpoint a hunter already verified WITHOUT a kernel confirmation (refuted) or that already confirmed rank last.
  *     Ties keep emission order (the auditor streams highest-risk first).
  *   - `swarmWindDownTrigger` latches a soft wind-down once the run's elapsed wall-clock or spent USD crosses
  *     `SWARM_WIND_DOWN_BUDGET_FRACTION`: the Code Auditor stops exploring, flushes its pending high-confidence blueprints
@@ -14,6 +15,11 @@
  */
 import type { SwarmExploitBlueprint, SwarmWorkUnit } from './swarm-blackboard.ts'
 import type { SwarmRunResult } from './swarm-coordinator.ts'
+import {
+  cvssPotentialTier,
+  rankBlueprintByImpact,
+  type BlueprintImpactKey,
+} from './swarm-impact-rank.ts'
 import type { SwarmWorkerSummary } from './swarm-worker.ts'
 
 /** Share of the run's wall-clock / USD budget after which the swarm winds down (flush + verify, no new exploration). */
@@ -113,6 +119,8 @@ interface QueuedBlueprint {
   readonly unit: SwarmWorkUnit
   readonly endpoint: string
   readonly vulnClass: string
+  /** CVSS potential tier (`cvssPotentialTier`; 0 = best). */
+  readonly tier: number
   readonly seq: number
 }
 
@@ -141,9 +149,10 @@ export interface BlueprintQueueStats {
 }
 
 /**
- * Signal-density priority queue of streamed `bp/*` units. `take()` serves (in order): a never-verified endpoint with a
- * never-verified vulnerability class, a never-verified endpoint, a never-verified class, any other unverified
- * endpoint, an endpoint that already confirmed, and finally an endpoint a hunter already refuted. Ties keep FIFO.
+ * Impact-first priority queue of streamed `bp/*` units (`rankBlueprintByImpact`). Unsettled endpoints serve by CVSS
+ * potential tier, then signal density: a never-verified endpoint with a never-verified vulnerability class, a
+ * never-verified endpoint, a never-verified class, any other unverified endpoint; then an endpoint that already
+ * confirmed, and finally an endpoint a hunter already refuted. Ties keep FIFO.
  */
 export class BlueprintUnitQueue {
   private readonly queue: QueuedBlueprint[] = []
@@ -161,14 +170,18 @@ export class BlueprintUnitQueue {
 
   push(
     unit: SwarmWorkUnit,
-    blueprint?: Pick<SwarmExploitBlueprint, 'method' | 'endpoint' | 'vulnClass'>,
+    blueprint?: Pick<
+      SwarmExploitBlueprint,
+      'method' | 'endpoint' | 'vulnClass' | 'oracleId' | 'authGap'
+    >,
   ): void {
     const endpoint = blueprint
       ? `${unit.origin} ${blueprint.method.toUpperCase()} ${blueprint.endpoint}`
       : unit.claimKey
     const vulnClass = blueprint?.vulnClass ?? (unit.module.split('/')[2] || unit.module)
     this.byModule.set(unit.claimKey, { endpoint, vulnClass })
-    this.queue.push({ unit, endpoint, vulnClass, seq: this.seq++ })
+    const tier = cvssPotentialTier(blueprint ?? { vulnClass })
+    this.queue.push({ unit, endpoint, vulnClass, tier, seq: this.seq++ })
   }
 
   private rank(b: QueuedBlueprint): number {
@@ -181,21 +194,22 @@ export class BlueprintUnitQueue {
     return freshClass ? 2 : 3
   }
 
-  /** Index + rank of the unit `take()` would serve next (`idx: -1` when empty); ties keep FIFO. */
+  /** Index + signal-density rank of the unit `take()` would serve next (`idx: -1` when empty); ties keep FIFO. */
   private bestIndex(): { readonly idx: number; readonly rank: number } {
     let idx = -1
-    let rank = Number.POSITIVE_INFINITY
+    let best: BlueprintImpactKey | null = null
     for (let i = 0; i < this.queue.length; i += 1) {
-      const r = this.rank(this.queue[i]!)
-      if (r < rank) {
-        rank = r
+      const b = this.queue[i]!
+      const key: BlueprintImpactKey = { novelty: this.rank(b), tier: b.tier, seq: b.seq }
+      if (best === null || rankBlueprintByImpact(key, best) < 0) {
+        best = key
         idx = i
       }
     }
-    return { idx, rank }
+    return { idx, rank: best?.novelty ?? Number.POSITIVE_INFINITY }
   }
 
-  /** Signal-density rank of the next unit `take()` would serve (0 = fresh endpoint + class), `null` when empty. */
+  /** Signal-density rank of the unit `take()` serves next (0 = fresh endpoint + class), `null` when empty. */
   peekBestRank(): number | null {
     const { idx, rank } = this.bestIndex()
     return idx < 0 ? null : rank

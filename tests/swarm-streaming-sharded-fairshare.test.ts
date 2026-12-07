@@ -6,7 +6,7 @@
  *     their lane count (polite width on any external origin);
  *   - a large repo shards the Code Auditor into 2..4 domain workers that share ONE deduplicated audited-file ledger;
  *   - turn heartbeats keep a deep unit's claim past the 5m lease (no theft) while a silent holder lapses and is recovered;
- *   - 86 `autorize/*` units cannot starve `blueprint` / `proto` units (3:2:2:2:1 weighted fair share);
+ *   - 86 `autorize/*` units cannot starve `blueprint` / `proto` units (impact-first: `hyp/*` units lead, CRUD tracks fair-share the rest);
  *   - Pass-2 frontier refresh mints units for newly observed live modules and retries unconfirmed leads once;
  *   - pre-swarm streamed units buffer without a swarm and are admitted (claim-key deduped) once one subscribes.
  */
@@ -247,8 +247,8 @@ describe('heartbeat-renewed claim leases', () => {
     const ledger = new SwarmFrontierLedger(board)
     assert.ok(board.tryClaim({ origin: A, module: 'deep', workerId: 'hunter-1' }))
     assert.ok(board.tryClaim({ origin: A, module: 'stalled', workerId: 'hunter-2' }))
-    ledger.noteClaimed('hunter-1', deep)
-    ledger.noteClaimed('hunter-2', stalled)
+    ledger.noteClaimed('hunter-1', deep, 24)
+    ledger.noteClaimed('hunter-2', stalled, 24)
     for (nowMs = 60_000; nowMs <= 9 * 60_000; nowMs += 60_000)
       assert.ok(ledger.heartbeat('hunter-1'))
     assert.equal(
@@ -286,7 +286,7 @@ describe('weighted fair-share track scheduling', () => {
     unboundParams: ['q'],
   })
 
-  it('86 autorize units cannot starve blueprint / proto units (3:2:2:2:1)', () => {
+  it('86 autorize units cannot starve hyp/* / proto units; hyp/* units lead impact-first', () => {
     const lead = Array.from({ length: 86 }, (_, i) => unit(`autorize/rest/op${i}`))
     const units = planSwarmWorkUnits([A], [route('GET', '/home')], [], {
       leadUnits: lead,
@@ -300,12 +300,19 @@ describe('weighted fair-share track scheduling', () => {
         mutations: 2,
       })),
     })
-    const firstTen = units.slice(1, 11)
-    const count = (track: string) => firstTen.filter(u => u.track === track).length
-    assert.equal(units[0]?.module, 'home', 'the origin-coverage wave still leads')
-    assert.equal(count('autorize'), 4)
-    assert.equal(count('blueprint'), 3)
-    assert.equal(count('proto'), 3)
+    const highImpact = (u: { track?: string }) =>
+      u.track === 'high_impact_sink' || u.track === 'blueprint'
+    assert.ok(units.slice(0, 3).every(highImpact), 'Tier-0 hyp/* units lead (no CRUD preemption)')
+    assert.equal(units[3]?.module, 'home', 'the origin-coverage wave heads the CRUD share')
+    assert.equal(
+      units.slice(0, 5).filter(highImpact).length,
+      4,
+      'every hyp/* unit runs in the first wave',
+    )
+    assert.ok(
+      units.slice(0, 15).some(u => u.track === 'proto'),
+      'proto units are not starved',
+    )
     const lastNonAutorize = units.findLastIndex(u => u.track !== 'autorize')
     assert.ok(lastNonAutorize < 25, `non-autorize work drains early (last at ${lastNonAutorize})`)
     assert.equal(units.filter(u => u.track === 'autorize').length, 86, 'no unit dropped')
@@ -319,7 +326,20 @@ describe('weighted fair-share track scheduling', () => {
       blueprint: ['b1', 'b2'],
       rest: ['r1'],
     })
-    assert.deepEqual(order, ['a1', 'p1', 'x1', 'b1', 'a2', 'r1', 'x2', 'b2', 'a3', 'a4'])
+    assert.deepEqual(order, ['b1', 'a1', 'b2', 'p1', 'x1', 'x2', 'r1', 'a2', 'a3', 'a4'])
+  })
+
+  it('high-impact tracks hold >= 75% of the steady-state weighted share', () => {
+    const order = interleaveFairShare({
+      high_impact_sink: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8'],
+      blueprint: ['b1', 'b2', 'b3', 'b4', 'b5'],
+      autorize: ['a1', 'a2'],
+      'policy-lead': ['p1'],
+      proto: ['x1'],
+      rest: ['r1'],
+    })
+    const high = order.slice(0, 16).filter(m => m.startsWith('h') || m.startsWith('b')).length
+    assert.ok(high / 16 >= 0.75, `high-impact share ${high}/16`)
   })
 })
 
@@ -329,7 +349,7 @@ describe('Pass-2 frontier + pre-swarm streaming', () => {
     const ledger = new SwarmFrontierLedger(board)
     const lead = unit('autorize/rest/orders', 'autorize')
     ledger.admit([lead, unit('home')])
-    ledger.noteClaimed('hunter-1', lead)
+    ledger.noteClaimed('hunter-1', lead, 24)
     ledger.noteFinished('hunter-1', false)
     board.ingestObservation({
       source: 'request_broker',

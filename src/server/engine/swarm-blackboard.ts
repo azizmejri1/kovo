@@ -23,6 +23,7 @@ import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.ts'
 import { orderHypothesisUnitsByFamilyDiversity } from './swarm-hypothesis-unit-order.ts'
+import { hypothesisImpactTracks } from './swarm-impact-rank.ts'
 import {
   applySignals,
   blueprintBrief,
@@ -31,7 +32,7 @@ import {
   computeExprProveRecipe,
   queryDiffProveRecipe,
   mintStaticOpModules,
-  interleaveFairShare,
+  interleaveImpactFirst,
   noteModule,
   plannedModuleBrief,
   planProtocolUnits,
@@ -177,7 +178,7 @@ export interface SwarmWorkUnit {
   readonly routeModule?: string
   /** Max `structuralPriorityTier` (0..17) of the hypotheses a `hyp/*` unit binds (fair `bp/*` admission). */
   readonly structuralPriorityTier?: number
-  /** Weighted fair-share scheduling track (`interleaveFairShare`); untracked units ride `rest`. */
+  /** Impact-first fair-share scheduling track (`interleaveImpactFirst`); untracked units ride `rest`. */
   readonly track?: SwarmUnitTrack
 }
 
@@ -374,9 +375,9 @@ function routeTier(r: SwarmPlanRoute, family: string | undefined): SwarmUnitTier
  * per-origin rank, then origin order — so policy-lead / protocol-mutation modules run before plain GET surface.
  * Route-less origins get `/`. Signals re-rank existing modules; only `staticOp` signals with no live module mint
  * work (`mintStaticOpModules`). Protocol families past `SWARM_MAX_OPS_PER_PROTOCOL_UNIT` ops split into bounded
- * op-domain chunks. Observed all-404 modules rank after every live module. After the first origin-coverage wave, the
- * tracks (`autorize` lead units, `policy-lead` / `proto` / `rest` route modules by tier, Tier-1 `proto/*` clusters,
- * Tier-0 `hyp/*` `blueprint` units) merge by weighted fair share (`interleaveFairShare`, 3:2:2:2:1).
+ * op-domain chunks. Observed all-404 modules rank after every live module. Tracks merge impact-first
+ * (`interleaveImpactFirst`): Tier-0 `hyp/*` units (`high_impact_sink` / `blueprint`) hold >= 75% of every prefix; the
+ * first origin-coverage wave heads the CRUD share (`autorize`, `policy-lead` / `proto` / `rest`, `proto/*` clusters).
  */
 export function planSwarmWorkUnits(
   origins: readonly string[],
@@ -454,18 +455,18 @@ export function planSwarmWorkUnits(
     track: routeTierTrack(c.rank),
   })
   for (const c of rest) (routeTracks[routeTierTrack(c.rank)] ??= []).push(tracked(c))
-  return [
-    ...firstRound.map(tracked),
-    ...interleaveFairShare({
+  return interleaveImpactFirst(
+    {
       ...routeTracks,
       autorize: withTrack(plan.leadUnits ?? [], 'autorize'),
-      blueprint: withTrack(hypothesisUnits, 'blueprint'),
+      ...hypothesisImpactTracks(hypothesisUnits),
       proto: [
         ...withTrack(planProtocolUnits(origins, plan.protocols ?? []), 'proto'),
         ...(routeTracks.proto ?? []),
       ],
-    }),
-  ]
+    },
+    firstRound.map(tracked),
+  )
 }
 
 export class SwarmBlackboard {

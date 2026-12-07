@@ -225,3 +225,14 @@ export const LLM_CONCURRENCY_GOVERNOR_BOUNDS = Object.freeze({
   decreaseCooldownMs: 1_000,
   permitMaxHoldMs: 2 * LLM_TURN_TIMEOUT_BOUNDS.maxTotalTimeoutMs,
 } as const)
+
+/**
+ * C27 W0B: Code Auditor `reasoning` pool ceilings (`buildV9LiveSeam` -> `ReasoningPoolGovernor`). Only Code Auditor
+ * shards ever route to a distinct reasoning profile (hunters stay 100% on the tactical / Flash pool). A shard past
+ * `CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD` reasoning turns, or a run whose reasoning-turn spend (an upper bound:
+ * all run spend observed while any reasoning turn was in flight) reaches `CODE_AUDITOR_REASONING_USD_FRACTION` of the
+ * run USD budget, demotes to the tactical pool. Never silent: each demotion (per shard + reason) emits
+ * `swarm.code_auditor.reasoning_pool_truncated`.
+ */
+export const CODE_AUDITOR_REASONING_USD_FRACTION = 0.2
+export const CODE_AUDITOR_REASONING_MAX_TURNS_PER_SHARD = 24

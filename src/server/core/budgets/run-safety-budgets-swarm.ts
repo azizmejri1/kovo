@@ -101,6 +101,17 @@ export const SWARM_FAIR_SCHEDULING_BUDGETS = Object.freeze({
 })
 
 /**
+ * C27 W0B impact-first scheduling (`swarm-impact-rank.ts`): at least `SWARM_HIGH_IMPACT_MIN_SHARE` of every planned /
+ * re-queued unit prefix goes to high-impact work (`high_impact_sink` + `blueprint` `hyp/*` tracks) while any remains,
+ * and a CRUD sweep unit (`autorize` / `policy-lead` / `proto` / `rest`) runs at most `SWARM_CRUD_UNIT_TURN_CAP` turns.
+ * Never silent: each capped CRUD launch emits `swarm.scheduler.crud_unit_turn_capped` and every high-impact launch
+ * emits `swarm.scheduler.high_impact_slot_admitted` (track, running share).
+ */
+export const SWARM_HIGH_IMPACT_MIN_SHARE = 0.75
+// kovo-cap: physical:SWARM_CRUD_UNIT_TURN_CAP (per CRUD sweep worker; each capped launch emits crud_unit_turn_capped)
+export const SWARM_CRUD_UNIT_TURN_CAP = 12
+
+/**
  * C26 W0: surface-density-scaled swarm worker slots. `base + floor(effectiveOps / opsPerSlot)` where
  * `effectiveOps = endpoints + sdlOperations + serverActions`, capped at `singleOriginMax` for single-origin loopback /
  * local-lab runs and `multiOriginMax` for multi-origin or explicitly overridden runs. `hardMax` is the absolute pool

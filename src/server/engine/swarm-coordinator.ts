@@ -69,6 +69,7 @@ import {
   type SwarmWindDownState,
 } from './swarm-wind-down.ts'
 import { admitNextSwarmWorker, countBy } from './swarm-unit-admission.ts'
+import { unitTurnCap } from './swarm-impact-rank.ts'
 import {
   requeueFairShare,
   subscribePreSwarmUnits,
@@ -512,8 +513,12 @@ export class SwarmCoordinator {
       const brief =
         unit.brief ??
         `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
-      const spec = this.spec('hunter', brief, swarmUnitFocus(unit, key))
-      return { spec, claimOnLaunch: true, unit }
+      const base = this.spec('hunter', brief, swarmUnitFocus(unit, key))
+      return {
+        spec: { ...base, maxTurns: unitTurnCap(unit, base.maxTurns) },
+        claimOnLaunch: true,
+        unit,
+      }
     }
     return null
   }
@@ -620,7 +625,10 @@ export class SwarmCoordinator {
         workerId: spec.workerId,
       })
       if (!claim) return
-      if (item.unit) this.frontier.noteClaimed(spec.workerId, item.unit)
+      const admitted = item.unit
+        ? this.frontier.noteClaimed(spec.workerId, item.unit, spec.maxTurns)
+        : null
+      if (admitted) this.event(admitted.kind, admitted.detail)
     } else if (focus) {
       this.blackboard.markOriginVisited(focus.origin)
     }

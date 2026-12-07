@@ -3,8 +3,8 @@
  *
  * Built from the host-known protocol surface: route-bound sink hypotheses, unpremised AuthZ anomalies (compiled
  * `missing_authentication` hypotheses first, carrying the guarded sibling and request-shape hint when the compiler
- * recorded them), mutating static HTTP routes with lead-targeted routes first (so a plain REST / upload handler is
- * never crowded out by a large RPC surface), paired Server Actions, and tRPC / GraphQL operations. Every row carries only
+ * recorded them), mutating static HTTP routes impact-first (sink-bound, then guard-asymmetry targets, then routine
+ * CRUD, so a plain REST / upload handler is never crowded out by a large RPC surface), paired Server Actions, and tRPC / GraphQL operations. Every row carries only
  * structural facts (`method path`, `operationKey`, `file:line`, guard names): zero source text.
  */
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
@@ -13,6 +13,8 @@ import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
 import { operationRouteKey, sinkHypothesisLane } from './code-auditor-nudges.ts'
 import type { PromptLane } from './prompt-budget.ts'
+import { sinkHypothesisRisk } from './swarm-blackboard.ts'
+import { orderSinkHypothesesByImpact } from './swarm-impact-rank.ts'
 
 const at = (file: string | undefined, line: number | undefined): string =>
   file ? ` @ ${file}${line !== undefined && line > 0 ? `:${line}` : ''}` : ''
@@ -47,15 +49,21 @@ function missingAuthAnomaly(h: CompiledSinkHypothesis): string {
     .join(' ')
 }
 
-/** Routes a structured lead already targets: guard-asymmetry entries and compiled sink hypotheses (`METHOD /path`). */
-function leadTargetedRoutes(knowledge: AppKnowledgeIndex): ReadonlySet<string> {
-  const out = new Set<string>()
-  for (const e of knowledge.entries)
-    if (e.kind === 'guard_asymmetry' && e.method && e.pathTemplate)
-      out.add(`${e.method.toUpperCase()} ${e.pathTemplate}`)
-  for (const h of knowledge.surface.sinkHypotheses) out.add(operationRouteKey(h.operationKey))
+/**
+ * Impact tier of each lead-targeted route (`METHOD /path`, lower = first): 0 = a compiled sink hypothesis binds the
+ * route (injection / template / SSRF / upload / sandbox sinks reached from a live handler), 1 = a guard-asymmetry entry
+ * targets it. Untargeted (routine CRUD) routes are absent and rank last.
+ */
+function leadTargetedRouteTiers(knowledge: AppKnowledgeIndex): ReadonlyMap<string, number> {
+  const out = new Map<string, number>()
+  for (const h of knowledge.surface.sinkHypotheses) out.set(operationRouteKey(h.operationKey), 0)
+  for (const e of knowledge.entries) {
+    const key = e.method && e.pathTemplate ? `${e.method.toUpperCase()} ${e.pathTemplate}` : null
+    if (e.kind === 'guard_asymmetry' && key && !out.has(key)) out.set(key, 1)
+  }
   return out
 }
+const UNTARGETED_ROUTE_TIER = 2
 
 const isAnonymousByDesign = (method: string, pathTemplate: string): boolean =>
   isPublicOrStaticAssetPath(pathTemplate) ||
@@ -71,20 +79,21 @@ const isAnonymousByDesign = (method: string, pathTemplate: string): boolean =>
   })
 
 /**
- * Mutating static HTTP routes (auth-infra / public paths excluded): routes a guard-asymmetry entry or sink hypothesis
- * targets first, then index order. Each row renders the entry summary (framework, method, path, guard chain) forward.
+ * Mutating static HTTP routes (auth-infra / public paths excluded), impact-first: sink-bound routes, then
+ * guard-asymmetry targets, then routine CRUD handlers (index order within a tier). Each row renders the entry summary
+ * (framework, method, path, guard chain) forward.
  */
 function httpMutationRows(knowledge: AppKnowledgeIndex): string[] {
-  const targeted = leadTargetedRoutes(knowledge)
-  const rows: { readonly lead: boolean; readonly row: string }[] = []
+  const targeted = leadTargetedRouteTiers(knowledge)
+  const rows: { readonly tier: number; readonly row: string }[] = []
   for (const e of knowledge.entries) {
     const method = e.method?.toUpperCase()
     if (e.kind !== 'static_route' || !method || !e.pathTemplate) continue
     if (!MUTATING_HTTP_METHODS.has(method) || isAnonymousByDesign(method, e.pathTemplate)) continue
-    const lead = targeted.has(`${method} ${e.pathTemplate}`)
-    rows.push({ lead, row: `${e.summary}${at(e.file, e.line)}` })
+    const tier = targeted.get(`${method} ${e.pathTemplate}`) ?? UNTARGETED_ROUTE_TIER
+    rows.push({ tier, row: `${e.summary}${at(e.file, e.line)}` })
   }
-  return rows.sort((a, b) => Number(b.lead) - Number(a.lead)).map(r => r.row)
+  return rows.sort((a, b) => a.tier - b.tier).map(r => r.row)
 }
 
 /** Index lanes: sink hypotheses, AuthZ anomalies, HTTP mutations, Server Actions (paired first), tRPC / GraphQL ops. */
@@ -127,9 +136,11 @@ export function entrypointIndexLanes(knowledge: AppKnowledgeIndex): PromptLane[]
       op => `graphql ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field} @ ${op.mount}`,
     ),
   ]
-  // Tier 1 (sink hypotheses + unpremised anomalies) fills before the tier-2 static inventories can crowd it out.
+  // Tier 1 (sink hypotheses + unpremised anomalies) fills before the tier-2 static inventories can crowd it out; sink
+  // hypotheses render impact-first (pre-auth reach, then structural sink risk) so the lane budget keeps them.
+  const sinkHypotheses = orderSinkHypothesesByImpact(surface.sinkHypotheses, sinkHypothesisRisk)
   return [
-    sinkHypothesisLane(knowledge),
+    sinkHypothesisLane({ ...knowledge, surface: { ...surface, sinkHypotheses } }),
     {
       id: 'auditor_authz_anomalies',
       priority: 1,
