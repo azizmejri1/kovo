@@ -21,7 +21,15 @@
 /** `ps -eo` column list both probes use. */
 export const HEAVY_PS_ARGS = Object.freeze(['-eo', 'pgid=,stat=,args='])
 
-export const HEAVY_KINDS = Object.freeze(['tsc', 'nodeTest', 'docker', 'chromium', 'claude', 'tooling', 'gate'])
+export const HEAVY_KINDS = Object.freeze([
+  'tsc',
+  'nodeTest',
+  'docker',
+  'chromium',
+  'claude',
+  'tooling',
+  'gate',
+])
 
 const PROGRAM_KIND = Object.freeze({
   tsc: 'tsc',
@@ -38,7 +46,8 @@ const PROGRAM_KIND = Object.freeze({
   'run-fast-tests': 'gate',
   'run-static-checks': 'gate',
 })
-const IDLE_DAEMON_RE = /^(?:dockerd|docker-proxy|containerd|containerd-shim.*|tailscaled|sshd.*|buildkitd)$/
+const IDLE_DAEMON_RE =
+  /^(?:dockerd|docker-proxy|containerd|containerd-shim.*|tailscaled|sshd.*|buildkitd)$/
 const LAUNCHER_RE = /^(?:node|nodejs|npx|env|bash|sh|dash|zsh)$/
 const SHELL_RE = /^(?:bash|sh|dash|zsh)$/
 const SHELL_INLINE_RE = /^-[A-Za-z]*c[A-Za-z]*$/
@@ -48,7 +57,7 @@ const VALUE_FLAG_RE =
 const STRUCTURED_LINE_RE = /^(\d+)\s+([A-Za-z<+]+)\s+(\S.*)$/
 const MAX_LAUNCHER_HOPS = 4
 
-const programName = (tok) =>
+const programName = tok =>
   String(tok)
     .replace(/.*\//, '')
     .replace(/\.(?:sh|mjs|cjs|js|ts)$/, '')
@@ -61,8 +70,9 @@ export function classifyHeavyArgs(tokens) {
     if (IDLE_DAEMON_RE.test(name)) return null
     if (!LAUNCHER_RE.test(name)) {
       const kind = PROGRAM_KIND[name] ?? null
-      if (kind === 'chromium' && tokens.some((t) => t.startsWith('--type='))) return null
-      if (name === 'esbuild' && tokens.some((t) => t === '--service' || t.startsWith('--service='))) return null
+      if (kind === 'chromium' && tokens.some(t => t.startsWith('--type='))) return null
+      if (name === 'esbuild' && tokens.some(t => t === '--service' || t.startsWith('--service=')))
+        return null
       return kind
     }
     const shell = SHELL_RE.test(name)
@@ -82,7 +92,16 @@ export function classifyHeavyArgs(tokens) {
 
 /** Count heavy process groups from `ps -eo pgid=,stat=,args=` output. */
 export function countHeavyProcesses(psText) {
-  const counts = { tsc: 0, nodeTest: 0, docker: 0, chromium: 0, claude: 0, tooling: 0, gate: 0, total: 0 }
+  const counts = {
+    tsc: 0,
+    nodeTest: 0,
+    docker: 0,
+    chromium: 0,
+    claude: 0,
+    tooling: 0,
+    gate: 0,
+    total: 0,
+  }
   const groups = new Set()
   String(psText)
     .split('\n')
