@@ -4,7 +4,9 @@
  *
  *   - `selectNextLaneUnit`: smooth weighted deficit round-robin across the `hyp` / `bp` / `autorize` / `sweep` lanes
  *     (`SWARM_LANE_SHARES`). Only non-empty lanes accrue credit, so an empty lane's share is stolen by the others. The
- *     `hyp` lane admits EVERY structural priority tier, highest SPT first (no SPT floor lockout).
+ *     `hyp` lane admits EVERY structural priority tier, highest SPT first (no SPT floor lockout). Pass-1 before Pass-2:
+ *     while ANY untouched Pass-1 unit is queued, Pass-2 retries (`pass: 2`) are invisible to every lane, so a retry can
+ *     never preempt fresh surface. The `sweep` lane orders by track (`policy-lead` > `proto` > other, FIFO within).
  *   - `resolveBurnRatePoolWidth`: widens the active hunter pool toward `SWARM_BURN_RATE_PACER.maxWidth` while spend lags
  *     the paced target burn and the provider 429 rate is zero, never past the `LlmConcurrencyGovernor` limit.
  *
@@ -42,6 +44,12 @@ export function swarmLaneOf(module: string): SwarmLane {
 export interface LaneQueueUnit {
   readonly module: string
   readonly structuralPriorityTier?: number
+  /** Scheduling pass (omitted = Pass 1). Pass-2 retries only run once no Pass-1 unit is queued. */
+  readonly pass?: 1 | 2
+  /** Planned scheduling track (`SwarmUnitTrack`); orders the `sweep` lane. */
+  readonly track?: string
+  /** Pinned ahead of the lane's track order (auto-spawned sibling-sweep / `spawn_worker` workers). */
+  readonly laneHead?: boolean
 }
 
 /** Mutable per-run deficit credits (one per lane). */
@@ -61,29 +69,55 @@ export interface LaneSelection<U extends LaneQueueUnit> {
 const sptOf = (u: LaneQueueUnit): number =>
   Number.isFinite(u.structuralPriorityTier) ? (u.structuralPriorityTier as number) : 0
 
-/** Head of one lane: highest SPT first for `hyp` (FIFO on ties), FIFO for every other lane. */
+/** `sweep` lane track precedence (lower first): pinned spawns, `policy-lead`, `proto`, then every other track. */
+const SWEEP_TRACK_RANK: Readonly<Record<string, number>> = Object.freeze({
+  'policy-lead': 1,
+  proto: 2,
+})
+const SWEEP_OTHER_RANK = 3
+
+const sweepRankOf = (u: LaneQueueUnit): number =>
+  u.laneHead
+    ? 0
+    : u.track !== undefined
+      ? (SWEEP_TRACK_RANK[u.track] ?? SWEEP_OTHER_RANK)
+      : SWEEP_OTHER_RANK
+
+/**
+ * Head of one lane: highest SPT first for `hyp`, track precedence for `sweep` (`sweepRankOf`), FIFO for the other
+ * lanes and on every tie.
+ */
 function laneHead(
   queue: readonly LaneQueueUnit[],
   indices: readonly number[],
   lane: SwarmLane,
 ): number {
-  if (lane !== 'hyp') return indices[0]!
+  if (lane !== 'hyp' && lane !== 'sweep') return indices[0]!
+  const better =
+    lane === 'hyp'
+      ? (i: number, j: number) => sptOf(queue[i]!) > sptOf(queue[j]!)
+      : (i: number, j: number) => sweepRankOf(queue[i]!) < sweepRankOf(queue[j]!)
   let best = indices[0]!
-  for (const i of indices) if (sptOf(queue[i]!) > sptOf(queue[best]!)) best = i
+  for (const i of indices) if (better(i, best)) best = i
   return best
 }
+
+const isPass1 = (u: LaneQueueUnit): boolean => (u.pass ?? 1) === 1
 
 /**
  * Pick the next unit to admit (`null` on an empty queue). Smooth weighted round-robin: every non-empty lane gains its
  * share, the lane with the most credit wins and pays back the total eligible share, so admissions converge to the lane
- * shares renormalized over the non-empty lanes.
+ * shares renormalized over the non-empty lanes. Only Pass-1 units are eligible while any is queued (on ANY lane), so a
+ * lane holding only Pass-2 retries is treated as empty until Pass 1 drains.
  */
 export function selectNextLaneUnit<U extends LaneQueueUnit>(
   queue: readonly U[],
   deficits: LaneDeficits,
 ): LaneSelection<U> | null {
+  const pass1Only = queue.some(isPass1)
   const byLane = new Map<SwarmLane, number[]>()
   queue.forEach((u, i) => {
+    if (pass1Only && !isPass1(u)) return
     const lane = swarmLaneOf(u.module)
     const list = byLane.get(lane) ?? []
     list.push(i)

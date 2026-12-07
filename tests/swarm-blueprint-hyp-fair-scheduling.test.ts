@@ -156,9 +156,12 @@ async function runBurst(input: {
   readonly quarantined?: ReadonlySet<string>
   /** Cross the wind-down threshold while the first planned hunter holds the slot. */
   readonly windDown?: boolean
+  /** Extra plain sweep route templates planned on every origin. */
+  readonly extraPaths?: readonly string[]
 }) {
   const origins = input.origins ?? [A]
-  const routes = origins.map(o => route(o, 'GET', '/api/reports/:id'))
+  const paths = ['/api/reports/:id', ...(input.extraPaths ?? [])]
+  const routes = origins.flatMap(o => paths.map(p => route(o, 'GET', p)))
   const knowledge = buildAppKnowledgeIndex({
     routes,
     staticSurface: {
@@ -380,10 +383,16 @@ describe('admitNextSwarmWorker (pure lane pick)', () => {
         u.module === 'hyp/query_injection/viewb/doc' ? null : u.module,
       onEvent: () => undefined,
     }
-    assert.equal(admitNextSwarmWorker(ctx), 'hyp/query_injection/viewe/doc')
-    assert.ok(
-      units.every(u => !u.module.startsWith('hyp/')),
-      'the skipped unit was consumed',
+    const total = units.length
+    const picks: string[] = []
+    for (let p = admitNextSwarmWorker(ctx); p !== null; p = admitNextSwarmWorker(ctx)) picks.push(p)
+    assert.ok(picks.includes('hyp/query_injection/viewe/doc'), picks.join(', '))
+    assert.ok(!picks.includes('hyp/query_injection/viewb/doc'), 'the skipped unit never launches')
+    assert.equal(units.length, 0, 'the skipped unit was consumed')
+    assert.equal(
+      picks.length,
+      total - 1,
+      'the skip never ends a call empty-handed: the next pick ran',
     )
   })
 
@@ -416,8 +425,13 @@ describe('SwarmCoordinator 4-lane fair-share admission', () => {
     const { launched, lanes, bpModules } = await runBurst({ hyps: ALL_HYPS, burst: BURST })
     assert.equal(
       launched[0],
+      'api/reports',
+      'the sweep lane (largest share) holds the first planned slot',
+    )
+    assert.equal(
+      launched[1],
       'hyp/expression_eval/viewa/doc',
-      'the top-tier hyp/* holds the first planned slot',
+      'the top-tier hyp/* takes the next slot',
     )
     const hypOrder = launched.filter(m => m.startsWith('hyp/'))
     assert.equal(hypOrder.length, ALL_HYPS.length, 'every hypothesis tier launched')
@@ -454,17 +468,20 @@ describe('SwarmCoordinator 4-lane fair-share admission', () => {
       hyps: [GUARDED_EXACT_ALT, GUARDED_EXACT],
       burst: ['sqli', 'sqli'],
       windDown: true,
+      extraPaths: ['/api/billing/:id'],
     })
     assert.ok(
       events.some(([k]) => k === 'swarm.wind_down.entered'),
       'the run wound down',
     )
-    assert.equal(launched[0], 'hyp/expression_eval/viewa/doc')
+    assert.equal(launched[0], 'api/reports', 'pre-wind-down: the sweep lane holds the first slot')
     assert.deepEqual(
       [...launched.slice(1)].sort(),
-      [...bpModules, 'hyp/query_injection/viewb/doc'].sort(),
+      [...bpModules, 'hyp/expression_eval/viewa/doc', 'hyp/query_injection/viewb/doc'].sort(),
     )
-    assert.ok(!launched.includes('api/reports'), 'the plain sweep unit is skipped once wound down')
+    assert.ok(!launched.includes('api/billing'), 'the plain sweep unit is skipped once wound down')
+    const skipped = events.find(([k]) => k === 'swarm.wind_down.planned_units_skipped')?.[1]
+    assert.deepEqual(skipped?.byModuleKind, { api: 1 }, 'the skipped sweep unit is counted')
   })
 
   it('quarantined hyp/* units are skipped and the blueprints launch in the same pump cycle', async () => {

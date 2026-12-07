@@ -81,19 +81,20 @@ export const SWARM_FAIR_SCHEDULING_BUDGETS = Object.freeze({
  * turns. Never silent: each capped CRUD launch emits `swarm.scheduler.crud_unit_turn_capped` (with the cap resolution)
  * and every high-impact launch emits `swarm.scheduler.high_impact_slot_admitted` (track, running share).
  */
-export const SWARM_HIGH_IMPACT_MIN_SHARE = 0.75
+export const SWARM_HIGH_IMPACT_MIN_SHARE = 0.45
 
 /**
  * Workload-scaled CRUD sweep unit turn cap (`resolveSwarmCrudUnitTurnCap`). `defaultTurns` holds up to the surface at
  * which the single-origin hunter pool saturates (`(singleOriginMax - base) * opsPerSlot` discovered ops = 720); past it
  * each CRUD unit covers proportionally more surface, so the cap grows linearly with `discoveredOps`. A single CRUD unit
  * never takes more than `runTurnFraction` of the run's global turn budget, floored at `min` (the global budget still
- * governs) and bounded by the finite `max` runaway ceiling. A standard 15m run (1080 turns, <= 720 ops) resolves 12.
+ * governs) and bounded by the finite `max` runaway ceiling (C30: 20, so one early read-only lead cannot burn the turns of
+ * the downstream units). A standard 15m run (1080 turns, <= 720 ops) resolves 12.
  */
 export const SWARM_CRUD_UNIT_TURN_BUDGET = Object.freeze({
   min: 8,
   defaultTurns: 12,
-  max: 36, // kovo-cap: physical:SWARM_CRUD_UNIT_TURN_CEILING (per CRUD sweep worker; clamps report crud_unit_turn_capped)
+  max: 20, // kovo-cap: physical:SWARM_CRUD_UNIT_TURN_CEILING (per CRUD sweep worker; clamps report crud_unit_turn_capped)
   runTurnFraction: 0.04,
 })
 
@@ -215,33 +216,36 @@ export function resolvePreSwarmWallclockCeiling(windowMs: number): PreSwarmWallc
 /**
  * C29 W0A 4-lane fair-share hunter scheduler (`engine/swarm-lane-scheduler.ts`): weighted deficit round-robin shares of
  * the `hyp/*` (every structural priority tier, ordered SPT desc), `bp/*`, `autorize/*` and sweep (everything else)
- * lanes. An empty lane's share is redistributed to the non-empty lanes (work stealing). Shares sum to 1.
+ * lanes. An empty lane's share is redistributed to the non-empty lanes (work stealing). Shares sum to 1. C30: `sweep`
+ * holds the largest share (`policy-lead` > `proto` > `rest` inside it) and Pass-1 units always run before any Pass-2
+ * retry, so speculative `hyp/*` retries can never starve untouched Pass-1 CRUD surface.
  */
 export const SWARM_LANE_SHARES = Object.freeze({
-  hyp: 0.4,
-  bp: 0.3,
-  autorize: 0.18,
-  sweep: 0.12,
+  hyp: 0.25,
+  bp: 0.25,
+  autorize: 0.2,
+  sweep: 0.3,
 } as const)
 
 /**
  * C29 W0A finite work-class turn leases (`engine/swarm-turn-leases.ts`, replacing the CRUD-only unit turn cap and the
  * open-ended hunter lease). Every unit gets its work class's base lease plus at most ONE `progressRenewalTurns` renewal
  * (on the first kernel confirmation); `maxConsecutiveNonConfirmingVerify` non-confirming
- * `verify_finding` verdicts in a row trip the unit-wide circuit breaker. Never silent: every yield is counted on
+ * `verify_finding` verdicts in a row trip the unit-wide circuit breaker. C30 tightens the `hyp` / `scout` leases so one
+ * speculative unit cannot hold a hunter slot for long. Never silent: every yield is counted on
  * `swarm.worker.lease_yielded`.
  */
 export const SWARM_WORK_CLASS_LEASES = Object.freeze({
-  hypHighSpt: 30,
-  hyp: 24,
+  hypHighSpt: 22,
+  hyp: 16,
   bp: 20,
-  scout: 18,
+  scout: 16,
   autorize: 16,
   proto: 18,
   rest: 14,
   siblingSweep: 12,
   progressRenewalTurns: 10,
-  maxConsecutiveNonConfirmingVerify: 6,
+  maxConsecutiveNonConfirmingVerify: 5,
 } as const)
 
 /** Run-window fraction past which active hunters receive the wind-down preemption signal (finish, never start). */

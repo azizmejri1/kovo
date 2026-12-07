@@ -85,7 +85,7 @@ type LaneCandidate = LaneQueueUnit & { readonly source: LaneSource }
 /** One lane-selection view: pending spawns head the `sweep` lane, then planned units, then the best `bp/*` unit. */
 function laneCandidates<T>(ctx: SwarmAdmissionContext<T>): LaneCandidate[] {
   const out: LaneCandidate[] = []
-  if (ctx.pendingCount() > 0) out.push({ module: '', source: { from: 'pending' } })
+  if (ctx.pendingCount() > 0) out.push({ module: '', laneHead: true, source: { from: 'pending' } })
   ctx.units.forEach((u, at) => {
     if (!ctx.windingDown || isWindDownAdmissibleModule(u.module))
       out.push({ ...laneUnitView(u), source: { from: 'unit', at } })
@@ -97,6 +97,8 @@ function laneCandidates<T>(ctx: SwarmAdmissionContext<T>): LaneCandidate[] {
 
 const laneUnitView = (u: SwarmWorkUnit): LaneQueueUnit => ({
   module: u.module,
+  ...(u.pass !== undefined ? { pass: u.pass } : {}),
+  ...(u.track !== undefined ? { track: u.track } : {}),
   ...(u.structuralPriorityTier !== undefined
     ? { structuralPriorityTier: u.structuralPriorityTier }
     : {}),

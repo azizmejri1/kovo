@@ -27,7 +27,7 @@ import { BlueprintGateLedger } from './swarm-blueprint-gate.ts'
 import { coalesceMicroUnits } from './swarm-unit-coalesce.ts'
 import {
   applySignals,
-  blueprintBrief,
+  blueprintWorkUnit,
   chunkOversizedFamilies,
   clipSummary,
   hypothesisUnitRecipe,
@@ -182,6 +182,8 @@ export interface SwarmWorkUnit {
   readonly track?: SwarmUnitTrack
   /** Claim keys of the single-endpoint micro-units a coalesced unit also covers (`coalesceMicroUnits`). */
   readonly coalescedClaimKeys?: readonly string[]
+  /** Scheduling pass: `2` = a Pass-2 retry (`mintPass2FrontierUnits`); omitted = Pass 1 (runs first on every lane). */
+  readonly pass?: 1 | 2
 }
 
 /** Prefix of the streaming Code Auditor's Exploit Blueprint units (claimed ahead of every planned unit). */
@@ -527,13 +529,7 @@ export class SwarmBlackboard {
       return { enqueued: false, reason: 'ceiling', limit: this.limits.maxBlueprints }
     this.blueprints.add(key)
     const module = `${SWARM_BLUEPRINT_UNIT_PREFIX}${this.blueprints.size}/${blueprint.vulnClass}`
-    const unit: SwarmWorkUnit = {
-      origin: blueprint.origin,
-      module,
-      claimKey: swarmClaimKey(blueprint.origin, module),
-      brief: blueprintBrief(blueprint),
-      routeModule: routeModuleOf(blueprint.endpoint),
-    }
+    const unit = blueprintWorkUnit(blueprint, module)
     this.emit({ kind: 'blueprint_enqueued', unit, blueprint })
     for (const cb of this.blueprintListeners) this.safely(() => cb(unit, blueprint))
     return { enqueued: true, unit }
