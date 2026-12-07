@@ -287,7 +287,9 @@ test('inverted terminal: a cited victim readback re-plans on the attacker write 
   assert.equal(p.terminal.fact.exchangeId, c.write)
   assert.equal(p.terminal.persona, 'org_b_owner')
   assert.equal(p.victimPersona, 'org_a_owner')
-  assert.equal(p.mode, 'write')
+  // An id-only cross-tenant write (no free-text slot to carry a mutation canary) resolves the destructive
+  // state-deletion lane at plan time (C29 W1: the replayer no longer flips `write` -> `delete` itself).
+  assert.equal(p.mode, 'delete')
   assert.equal(p.anchor?.fact.exchangeId, c.create)
   assert.deepEqual(seedsOf(p), { [c.create]: ['body.title'] })
   assert.ok(p.readback && [c.before, c.after].includes(p.readback.fact.exchangeId))

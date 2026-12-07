@@ -678,7 +678,7 @@ describe('C21 physical budget ceilings', async () => {
   it('registers generous OOM ceilings', () => {
     assert.equal(b.NEXT_ACTIONS_PER_CHUNK_MAX, 500)
     assert.equal(b.NEXT_ACTIONS_PER_ORIGIN_MAX, 2_000)
-    assert.equal(b.MAX_SINK_CALL_DEPTH, 3)
+    assert.equal(b.MAX_SINK_CALL_DEPTH, 5)
     assert.equal(b.APP_KNOWLEDGE_BRIEFING_MAX_CHARS, 64_000)
   })
 })

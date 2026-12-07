@@ -36,7 +36,7 @@ export interface SkepticLlmPort {
   complete(req: SkepticLlmRequest): Promise<{ readonly text: string; readonly costUsd?: number }>
 }
 
-export interface SkepticVerdict {
+export interface SkepticDecision {
   readonly decision: 'admit' | 'refute'
   readonly reason: string
   readonly counterLine?: SkepticLocation
@@ -135,7 +135,7 @@ function parseAnswer(text: string): Record<string, unknown> | undefined {
   }
 }
 
-const admitFailSafe = (reason: string, costUsd: number, sliceBytes: number): SkepticVerdict => ({
+const admitFailSafe = (reason: string, costUsd: number, sliceBytes: number): SkepticDecision => ({
   decision: 'admit',
   reason,
   failSafe: true,
@@ -147,7 +147,7 @@ const admitFailSafe = (reason: string, costUsd: number, sliceBytes: number): Ske
 export async function runFlashSkeptic(
   claim: SkepticClaim,
   deps: { readonly repoDir: string; readonly llm: SkepticLlmPort; readonly timeoutMs?: number },
-): Promise<SkepticVerdict> {
+): Promise<SkepticDecision> {
   const b = CODE_AUDITOR_SKEPTIC_BOUNDS
   const slices = collectSkepticSlices(deps.repoDir, claim)
   const sliceBytes = slices.reduce((n, s) => n + Buffer.byteLength(s.content, 'utf8'), 0)

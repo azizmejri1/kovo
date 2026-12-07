@@ -93,7 +93,7 @@ export type TurnLeaseEvent =
 
 export type TurnLeaseYieldReason = 'lease_exhausted' | 'non_confirming_verify_breaker' | 'wind_down'
 
-export interface TurnLeaseVerdict {
+export interface TurnLeaseDecision {
   readonly action: 'continue' | 'yield'
   readonly reason: TurnLeaseYieldReason | null
   readonly turnsRemaining: number
@@ -132,7 +132,7 @@ export function evaluateTurnLease(
   state: TurnLeaseState,
   ctx: { readonly runElapsedFraction?: number } = {},
   trace?: Pick<SeamTrace, 'count'>,
-): TurnLeaseVerdict {
+): TurnLeaseDecision {
   const turnsRemaining = Math.max(0, turnLeaseLimit(state) - state.turnsUsed)
   const fraction = ctx.runElapsedFraction ?? 0
   const reason: TurnLeaseYieldReason | null =
