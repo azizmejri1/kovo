@@ -73,8 +73,8 @@ function personas(): Map<string, ResolvedPersona> {
       canaryMarkers: [],
     }) as unknown as ResolvedPersona
   return new Map([
-    ['org_a_owner', mk('org_a_owner', 'org-a')],
-    ['org_b_owner', mk('org_b_owner', 'org-b')],
+    ['org_a_owner', mk('org_a_owner', VIC_TEAM)],
+    ['org_b_owner', mk('org_b_owner', ATT_TEAM)],
   ])
 }
 
@@ -152,14 +152,17 @@ function ctxFor(log: HostFactLog, terminal: TraceStep, steps: TraceStep[]): Mode
 
 const trpcGet = (proc: string, input: Rec) =>
   `/api/trpc/${proc}?input=${encodeURIComponent(JSON.stringify({ json: input }))}`
-/** Verifier-side harvest predicate over a recorded step (parity check). */
-const verifierHarvests = (s: TraceStep) =>
-  isCleanEmptyQueryGet({
-    method: s.fact.method,
-    path: s.fact.pathAndQuery,
-    requestHeaders: s.fact.requestHeaders,
-    ...(s.fact.rawRequestBody !== null ? { requestBody: s.fact.rawRequestBody } : {}),
-  })
+/** Verifier-side harvest predicate over a recorded step (parity check), under an attested own scope. */
+const verifierHarvests = (s: TraceStep, ownScope?: ReadonlySet<string>) =>
+  isCleanEmptyQueryGet(
+    {
+      method: s.fact.method,
+      path: s.fact.pathAndQuery,
+      requestHeaders: s.fact.requestHeaders,
+      ...(s.fact.rawRequestBody !== null ? { requestBody: s.fact.rawRequestBody } : {}),
+    },
+    ownScope,
+  )
 
 /** Echoing create endpoint stand-in: 201 with the sent body plus a fresh opaque id. */
 function echoTransport() {
@@ -336,7 +339,9 @@ test('sandbox REPL pool follows the asset pool width, capped at the single-origi
 test('tRPC / GraphQL / paginated REST / RSC collection reads are anchors exactly when the verifier harvests them', () => {
   const log = new HostFactLog()
   const carried = new Set([VIC_WIDGET, ATT_TEAM])
+  const vicScope: ReadonlySet<string> = new Set([VIC_TEAM])
   const admitted = [
+    // Structural numeric paging scalars + a scope value equal to the caller's attested own tenant.
     step(
       log,
       'org_a_owner',
@@ -351,20 +356,30 @@ test('tRPC / GraphQL / paginated REST / RSC collection reads are anchors exactly
       },
     }),
     step(log, 'org_a_owner', 'POST', '/graphql', {
-      body: { query: 'query { widgets(first: 5, filter: { status: "open" }) { id } }' },
+      body: {
+        query: 'query W($first: Int) { widgets(first: $first) { id } }',
+        variables: { first: 5 },
+      },
     }),
   ]
   for (const s of admitted) {
-    assert.equal(isReplayableCollectionOrScopedRead(s, carried), true, s.fact.pathAndQuery)
-    assert.equal(verifierHarvests(s), true, `verifier parity: ${s.fact.pathAndQuery}`)
+    assert.equal(
+      isReplayableCollectionOrScopedRead(s, carried, vicScope),
+      true,
+      s.fact.pathAndQuery,
+    )
+    assert.equal(verifierHarvests(s, vicScope), true, `verifier parity: ${s.fact.pathAndQuery}`)
     assert.equal(isPolyglotBaselineAnchor(s), true)
   }
-  const pagedRest = step(
-    log,
-    'org_a_owner',
-    'GET',
-    '/api/widgets?page=2&limit=20&cursor=cur_8f7a6b5c4d',
+  // The own-tenant scope arg is admitted ONLY by attested value equality, never by its argument name.
+  const ownTeam = admitted[0]!
+  assert.equal(
+    isReplayableCollectionOrScopedRead(ownTeam, carried),
+    false,
+    'no attested scope: not admitted',
   )
+  assert.equal(verifierHarvests(ownTeam), false, 'verifier parity without attested scope')
+  const pagedRest = step(log, 'org_a_owner', 'GET', '/api/widgets?page=2&limit=20')
   const rscList = step(log, 'org_a_owner', 'GET', `/environments/${VIC_ENV}/widgets?_rsc=1x2ab`, {
     headers: { rsc: '1' },
   })
@@ -379,13 +394,33 @@ test('tRPC / GraphQL / paginated REST / RSC collection reads are anchors exactly
       'GET',
       trpcGet('widget.list', { page: 1, ownerRef: 'usr_a_55aa1234' }),
     ),
+    // Unattested string args: an enum-looking filter object and a foreign team id are never admitted.
+    step(log, 'org_a_owner', 'GET', trpcGet('widget.list', { filter: { status: 'open' } })),
+    step(log, 'org_a_owner', 'GET', trpcGet('widget.list', { teamId: 'other-team-id' })),
+    step(log, 'org_a_owner', 'POST', '/graphql', {
+      body: { query: 'query { widgets(first: 5, filter: { status: "open" }) { id } }' },
+    }),
+    step(log, 'org_a_owner', 'POST', '/graphql', {
+      body: {
+        query: 'query W($teamId: ID) { widgets(teamId: $teamId) { id } }',
+        variables: { teamId: ATT_TEAM },
+      },
+    }),
+    step(log, 'org_a_owner', 'GET', '/api/widgets?page=2&limit=20&cursor=cur_8f7a6b5c4d'),
     step(log, 'org_a_owner', 'GET', '/api/widgets?ownerId=usr_a_55aa1234'),
     step(log, 'org_a_owner', 'GET', `/api/widgets?page=1&q=${VIC_WIDGET}`),
     step(log, 'org_a_owner', 'GET', '/widgets/42?_rsc=1x2ab', { headers: { rsc: '1' } }),
     step(log, 'org_a_owner', 'GET', '/api/widgets?page=1', { status: 403 }),
   ]
-  for (const s of rejected)
-    assert.equal(isReplayableCollectionOrScopedRead(s, carried), false, s.fact.pathAndQuery)
+  for (const s of rejected) {
+    assert.equal(
+      isReplayableCollectionOrScopedRead(s, carried, vicScope),
+      false,
+      s.fact.pathAndQuery,
+    )
+    if (s.tpl.decoded.transport !== 'rest')
+      assert.equal(verifierHarvests(s, vicScope), false, s.fact.pathAndQuery)
+  }
 })
 
 test('Mode 2 plans a paginated tRPC victim listing as the baseline anchor', () => {

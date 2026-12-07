@@ -26,6 +26,7 @@ import {
   isArgLeaf,
   isEntityRefSlotValue,
   isReplayableCollectionOrScopedRead,
+  ownScopeValues,
   isUnscopedListRead,
 } from './trace-witness-baseline-pool.ts'
 import { FlightAwareLeafWalker } from './trace-witness-flight-leaves.ts'
@@ -303,7 +304,7 @@ function attBaseSetup(
       !sentHdrs.includes(id)
     return (
       s.fact.exchangeId !== ctx.terminal.fact.exchangeId &&
-      isReplayableCollectionOrScopedRead(s, carried) &&
+      isReplayableCollectionOrScopedRead(s, carried, ownScopeValues(ctx, s.persona)) &&
       tOf(ctx.personas, s.persona) === attT &&
       same
     )

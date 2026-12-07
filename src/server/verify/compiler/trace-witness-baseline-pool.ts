@@ -2,12 +2,13 @@
  * Polyglot Mode 2 / Mode 3 baseline pool (pure, zero transport): which recorded victim / attacker reads the witness
  * planner may replay as a collection baseline anchor, in parity with the verifier's `isCleanEmptyQueryGet` harvest.
  *
- *   - REST / Next.js App Router RSC Flight collection GETs: bodyless reads whose query carries only paging / enum args
- *     (`?page=1&limit=20`, `?_rsc=<cache key>`); the replayer drops the query (`canonicalBaseline`), so the replayed
- *     anchor is the empty-query collection read the verifier harvests. An RSC read of a dynamic detail route
- *     (`/<collection>/[id]`) is never a collection anchor.
+ *   - REST / Next.js App Router RSC Flight collection GETs: bodyless reads whose query args carry no baseline-shaped id
+ *     or terminal value (`?page=1&limit=20`; an RSC `?_rsc=<cache key>`); the replayer drops the query
+ *     (`canonicalBaseline`), so the replayed anchor is the empty-query collection read the verifier harvests. An RSC
+ *     read of a dynamic detail route (`/<collection>/[id]`) is never a collection anchor.
  *   - tRPC / GraphQL / RPC reads are replayed as recorded, so they are admitted exactly when the verifier's shared
- *     `isCleanEmptyQueryGet` admits the recorded envelope (empty input, tenant-scope refs, paging / enum-filter args).
+ *     `isCleanEmptyQueryGet` admits the recorded envelope (empty input, numeric / boolean scalars, or values equal to
+ *     the reading persona's attested own tenant scope — `ownScopeValues`; never an argument-name wordlist).
  *
  * Also the Mode 3 Flight positional-argument FK adapter: a top-level Server Action argument (`[<envId>, { name }]`)
  * holding an opaque id that the page route also carries is an FK of the route's preceding collection segment.
@@ -20,7 +21,6 @@ import { isHostMarkerToken } from '../inline/choreograph-primitives.ts'
 import {
   baselineIdKeyKind,
   isCleanEmptyQueryGet,
-  isCollectionPagingArgKey,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
 import type { ModePlanContext } from './trace-witness-modes.ts'
@@ -86,31 +86,51 @@ export const isArgLeaf = (l: SlotNode) =>
   l.value !== null &&
   l.value !== undefined
 
-const isCleanEmptyGet = (f: Readonly<HostExchangeFact>) =>
-  isCleanEmptyQueryGet({
-    method: f.method,
-    path: f.pathAndQuery,
-    requestHeaders: f.requestHeaders,
-    ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}),
-  })
+const isCleanEmptyGet = (f: Readonly<HostExchangeFact>, ownScope?: ReadonlySet<string>) =>
+  isCleanEmptyQueryGet(
+    {
+      method: f.method,
+      path: f.pathAndQuery,
+      requestHeaders: f.requestHeaders,
+      ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}),
+    },
+    ownScope,
+  )
+
+/**
+ * Attested caller-own scope values of a persona: its vault tenant ref, the tenant header values attested for that
+ * tenant, and persona-ledger container ids the tenant owns. A read argument equal to one of these scopes the listing
+ * to the caller's OWN tenant (structural value equality; never guessed from the argument name).
+ */
+export function ownScopeValues(ctx: ModePlanContext, persona: string): ReadonlySet<string> {
+  const t = tenantOf(ctx.personas, persona)
+  const out = new Set<string>()
+  if (!t) return out
+  const ref = ctx.personas.get(persona)?.tenantRef?.trim()
+  if (ref) out.add(ref)
+  for (const v of ctx.tenantHeadersByTenant.get(t)?.values() ?? []) if (v.trim()) out.add(v.trim())
+  for (const e of ctx.tenantEntities ?? [])
+    if (norm(e.tenant) === t && e.resourceId.trim()) out.add(e.resourceId.trim())
+  return out
+}
 
 /** A Next.js App Router RSC Flight navigation read (`RSC: 1`). */
 export const isRscFlightRead = (s: TraceStep): boolean => headerOf(s.fact, 'rsc') === '1'
 
 /**
- * Clean victim/attacker baseline for the witness planner: a 2xx read that is either a clean empty-query read or whose
- * query / tRPC / GraphQL arguments carry NO baseline-shaped id and NO target entity / FK value of the terminal
- * (`terminalCarried`), so the listing is not scoped to the record under test. Shared low-cardinality format / enum /
- * pagination args (`?media=json`, `type:"DOCUMENT"`, `page`, `perPage`) keep the listing eligible; `exempt` leaves
- * (canonicalized-away REST paging / RSC cache args) are never vetted.
+ * Clean victim/attacker baseline for the witness planner: a 2xx read that is either a clean empty-query read (under
+ * the reader's attested `ownScope`) or whose query / tRPC / GraphQL arguments carry NO baseline-shaped id and NO target
+ * entity / FK value of the terminal (`terminalCarried`), so the listing is not scoped to the record under test.
+ * `exempt` leaves (canonicalized-away RSC cache args) are never vetted.
  */
 export function isUnscopedListRead(
   s: TraceStep,
   terminalCarried: ReadonlySet<string>,
   exempt: (leaf: SlotNode) => boolean = () => false,
+  ownScope?: ReadonlySet<string>,
 ): boolean {
   if (!isOk(s.fact) || !s.tpl.decoded.isReadOperation) return false
-  if (isCleanEmptyGet(s.fact)) return true
+  if (isCleanEmptyGet(s.fact, ownScope)) return true
   if (Object.keys(s.fact.requestHeaders).some(k => norm(k) === 'range')) return false
   return s.tpl.tree.leaves.every(l => {
     if (!isArgLeaf(l) || exempt(l)) return true
@@ -120,27 +140,23 @@ export function isUnscopedListRead(
 }
 
 /**
- * Mode 2 / Mode 3 baseline anchor across protocols (see module doc). REST: an unscoped bodyless read whose paging /
- * enum query args (and an RSC collection read's cache key) are canonicalized away at replay. Non-REST: the verifier's
- * shared clean-read predicate over the recorded envelope. An RSC read of a dynamic detail route never qualifies.
+ * Mode 2 / Mode 3 baseline anchor across protocols (see module doc). REST: an unscoped bodyless read whose vetted
+ * query args (and an RSC collection read's cache key) are canonicalized away at replay. Non-REST: the verifier's
+ * shared clean-read predicate over the recorded envelope under the reader's attested `ownScope`. An RSC read of a
+ * dynamic detail route never qualifies.
  */
 export function isReplayableCollectionOrScopedRead(
   s: TraceStep,
   terminalCarried: ReadonlySet<string>,
+  ownScope?: ReadonlySet<string>,
 ): boolean {
   const rsc = isRscFlightRead(s)
   if (rsc && endsWithDynamicSegment(s.tpl.decoded.key.pathTemplate)) return false
   const rest = s.tpl.decoded.transport === 'rest'
-  const canonicalized = (l: SlotNode): boolean => {
-    const key = l.path.split('.').at(-1) ?? ''
-    return (
-      rest &&
-      l.location === 'query' &&
-      (isCollectionPagingArgKey(key) || (rsc && RSC_CACHE_KEY_RE.test(key)))
-    )
-  }
-  if (!isUnscopedListRead(s, terminalCarried, canonicalized)) return false
-  if (isCleanEmptyGet(s.fact)) return true
+  const canonicalized = (l: SlotNode): boolean =>
+    rest && rsc && l.location === 'query' && RSC_CACHE_KEY_RE.test(l.path.split('.').at(-1) ?? '')
+  if (!isUnscopedListRead(s, terminalCarried, canonicalized, ownScope)) return false
+  if (isCleanEmptyGet(s.fact, ownScope)) return true
   return rest && !(s.fact.rawRequestBody ?? '').trim()
 }
 
@@ -186,7 +202,10 @@ export function collectBaselinePool(ctx: ModePlanContext) {
     if (seen.has(id) || s.fact.seq >= ctx.terminal.fact.seq || s.persona === ctx.terminal.persona)
       return false
     if (ctx.hops.includes(s) || !vt || vt === attT) return false
-    return isReplayableCollectionOrScopedRead(s, carried) && Boolean(seen.add(id))
+    return (
+      isReplayableCollectionOrScopedRead(s, carried, ownScopeValues(ctx, s.persona)) &&
+      Boolean(seen.add(id))
+    )
   })
   return { pool, candidates, carried }
 }

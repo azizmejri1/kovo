@@ -273,12 +273,10 @@ type LiveSeamSession = LiveRunSession & {
     readonly serverActions: { readonly live?: readonly { readonly action: RuntimeServerAction }[] }
   }
 }
-/** Finished pre-swarm `$0` stage handoff plus the resolved swarm asset pool width. */
+/** Finished pre-swarm `$0` stage handoff. */
 interface LiveSeamHandoff {
   readonly preSwarm?: Option7PreSwarmHandoff
   readonly executed?: readonly RecordedRequestExchange[]
-  /** Resolved Crown-Jewel asset pool width (`resolveV9AssetConcurrency`); the REPL pool is sized to match it. */
-  readonly assetConcurrency?: number
 }
 
 /** Live Server Action id -> export name over the runtime actions and the static surface's live pairings. */
@@ -287,9 +285,9 @@ function liveSeamActionExports(session: LiveSeamSession): Map<string, string> {
   return liveActionExportNames([...session.runtimeServerActions, ...paired])
 }
 
-/** REPL pool width of a live seam: the resolved asset pool width, else the session's surface-scaled swarm slots. */
-function liveSeamReplCapacity(session: LiveSeamSession, assetConcurrency: number | undefined): number {
-  const asset = assetConcurrency ?? resolveSurfaceScaledConcurrency({
+/** REPL pool width of a live seam: the session's surface-scaled swarm slots (the asset pool width it resolves to). */
+function liveSeamReplCapacity(session: LiveSeamSession): number {
+  const asset = resolveSurfaceScaledConcurrency({
     endpoints: session.routes.length, sdlOperations: session.sdlOperations.length,
     serverActions: session.runtimeServerActions.length, origins: session.approvedOrigins.length,
   }).slots
@@ -433,9 +431,9 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
         assignmentId: assignment.id,
         runId: run.id,
         ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
-        // One warm slot per concurrent hunter (slots open lazily): sized to the resolved asset pool width, so a 16-32
+        // One warm slot per concurrent hunter (slots open lazily): sized to the surface-scaled swarm width, so a 16-32
         // hunter swarm is never serialized behind the run's base worker count (operator env override still wins).
-        capacity: liveSeamReplCapacity(session, handoff.assetConcurrency),
+        capacity: liveSeamReplCapacity(session),
         onSeamEvent: ev => onEvent(ev.name, `Sandbox REPL script completed (ok=${ev.ok}, exchanges=${ev.exchangeCount})`, { ...ev }),
       })
     : null

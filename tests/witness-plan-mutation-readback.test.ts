@@ -929,7 +929,7 @@ function seamCtx(log: HostFactLog, terminal: TraceStep, steps: TraceStep[]): Mod
   }
 }
 
-test('Mode 2 plans a GraphQL list only when the verifier can harvest it (paging args yes, id-scoped args no)', () => {
+test('Mode 2 plans a GraphQL list only when the verifier can harvest it (numeric scalars yes, string / id args no)', () => {
   const target = 'doc_7f3a9c21'
   const gql = (query: string, variables?: Rec) => ({ query, ...(variables ? { variables } : {}) })
   const listing = { data: { docs: [{ id: target, title: 'Roadmap draft' }] } }
@@ -954,6 +954,11 @@ test('Mode 2 plans a GraphQL list only when the verifier can harvest it (paging 
     planFor({ first: 5, ownerRef: 'usr_a_55aa1234' }),
     null,
     'an id-scoped GraphQL envelope is never a clean anchor',
+  )
+  assert.equal(
+    planFor({ first: 5, filter: { status: 'open' } }),
+    null,
+    'an unattested string filter argument is never a clean anchor',
   )
   assert.ok(planFor(undefined), 'an unfiltered GraphQL list is a clean Mode 2 anchor')
 })
