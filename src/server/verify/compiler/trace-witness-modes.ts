@@ -12,15 +12,22 @@ import { WITNESS_RESPONSE_MAX_JSON_LEAVES } from '../../run-safety-budgets.ts'
 import {
   baselineIdKeyKind,
   extractBaselineObjectIds,
-  isCleanEmptyQueryGet,
   isValidBaselineId,
 } from '../inline/live-tenancy-baseline-helpers.ts'
-import { isHostMarkerToken } from '../inline/choreograph-primitives.ts'
 import {
   extractChildFkRefValues,
   type ScanTruncatedSink,
 } from '../inline/live-tenancy-secondary-fk-plan.ts'
 import type { VerifyTelemetryCounterEvent } from './trace-to-kernel.ts'
+import {
+  collectBaselinePool,
+  endsWithDynamicSegment,
+  flightPositionalFkField,
+  isArgLeaf,
+  isEntityRefSlotValue,
+  isReplayableCollectionOrScopedRead,
+  isUnscopedListRead,
+} from './trace-witness-baseline-pool.ts'
 import { FlightAwareLeafWalker } from './trace-witness-flight-leaves.ts'
 import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
 import {
@@ -29,6 +36,8 @@ import {
   isArrayElementSlot,
   slotPropertyKey,
 } from './trace-witness-slot-key.ts'
+
+export { endsWithDynamicSegment, isEntityRefSlotValue, isUnscopedListRead }
 
 export type AuthzWitnessMode =
   | 'victim_seed'
@@ -123,25 +132,6 @@ const reqBlob = (f: Readonly<HostExchangeFact>) => `${f.pathAndQuery}\n${f.rawRe
 const alnum = (s: string) => norm(s).replace(/[^a-z0-9]/g, '')
 const pathSegsOf = (f: Readonly<HostExchangeFact>) =>
   (f.pathAndQuery.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)
-
-// @syntactic-regex: wire-grammar — API version path segment (`v1`, `v2`, `v1.0`), never a resource identifier.
-const PATH_VERSION_SEG_RE = /^v\d+(?:\.\d+)?$/i
-
-/**
- * Target-entity / FK slot value (the ONE predicate the planner, Mode 2 list vetting, and factory seeding share): a
- * digit-bearing path segment, or a query / body baseline-shaped id or id-keyed scalar (`id`, `surveyId`; integer PKs).
- * Low-cardinality format / enum / pagination args (`media=json`, `type:"DOCUMENT"`, `perPage=20`) never qualify.
- */
-export function isEntityRefSlotValue(slot: Pick<SlotNode, 'location' | 'path' | 'value'>): boolean {
-  if (typeof slot.value !== 'string' && typeof slot.value !== 'number') return false
-  const v = String(slot.value)
-  if (!v || v.trim() !== v || v.length > 128 || !/^[A-Za-z0-9_.:~-]+$/.test(v)) return false
-  // A host-written marker (`kovo_rb_*` / `kovo_tc_*`) is free text the agent seeded, never an entity ref.
-  if (isHostMarkerToken(v)) return false
-  // Path segments need a digit: procedure / route words (`doc.byId`, `conversations`) and API versions (`v1`) are never entity refs.
-  if (slot.location === 'path') return /\d/.test(v) && !PATH_VERSION_SEG_RE.test(v)
-  return isValidBaselineId(v) || baselineIdKeyKind(slotPropertyKey(slot.path)) !== null
-}
 
 function isFlight(raw: string, hdrs?: Readonly<Record<string, string>> | null): boolean {
   for (const [k, v] of Object.entries(hdrs ?? {})) {
@@ -288,99 +278,12 @@ export function detectHopMintedCredentialRef(
   return out
 }
 
-const isCleanEmptyGet = (f: Readonly<HostExchangeFact>) =>
-  isCleanEmptyQueryGet({
-    method: f.method,
-    path: f.pathAndQuery,
-    requestHeaders: f.requestHeaders,
-    ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}),
-  })
-const isArgLeaf = (l: SlotNode) =>
-  l.mutable &&
-  l.kind === 'scalar' &&
-  (l.location === 'query' || l.location === 'body') &&
-  l.meta?.protocolControl !== true &&
-  l.meta?.flightSentinel !== true &&
-  l.meta?.flightControlPart !== true &&
-  l.value !== null &&
-  l.value !== undefined
-
-/**
- * Clean victim/attacker baseline for the witness planner: a 2xx read that is either an empty-query GET or whose query /
- * tRPC / GraphQL arguments carry NO baseline-shaped id and NO target entity / FK value of the terminal
- * (`terminalTargets`), so the listing is not scoped to the record under test. Shared low-cardinality format / enum /
- * pagination args (`?media=json`, `type:"DOCUMENT"`, `page`, `perPage`) keep the listing eligible.
- */
-export function isUnscopedListRead(s: TraceStep, terminalCarried: ReadonlySet<string>): boolean {
-  if (!isOk(s.fact) || !s.tpl.decoded.isReadOperation) return false
-  if (isCleanEmptyGet(s.fact)) return true
-  if (Object.keys(s.fact.requestHeaders).some(k => norm(k) === 'range')) return false
-  return s.tpl.tree.leaves.every(l => {
-    if (!isArgLeaf(l)) return true
-    const v = String(l.value)
-    return !isValidBaselineId(v.trim()) && !terminalCarried.has(v) && !terminalCarried.has(v.trim())
-  })
-}
-
-/**
- * Mode 2 / Mode 3 baseline anchor, in parity with the verifier's `isCleanEmptyQueryGet` anchor harvest: an unscoped
- * listing that replays as a clean empty-input read. Only a bodyless REST GET query is canonicalized away at replay
- * (`canonicalBaseline`); a tRPC / GraphQL envelope is replayed as recorded, so any non-empty argument (`first: 5`)
- * would leave the verifier without a victim anchor. Such a listing is never planned, leaving the seed / factory modes.
- */
-function isReplayableBaselineAnchor(s: TraceStep, terminalCarried: ReadonlySet<string>): boolean {
-  if (!isUnscopedListRead(s, terminalCarried)) return false
-  if (isCleanEmptyGet(s.fact)) return true
-  return s.tpl.decoded.transport === 'rest' && !(s.fact.rawRequestBody ?? '').trim()
-}
-
 /** Terminal request text plus the values of attested tenant headers it sent (header-carried ids). */
 function terminalReqBlob(ctx: ModePlanContext): string {
   const hdrs = Object.entries(ctx.terminal.fact.requestHeaders)
     .filter(([k, v]) => ctx.allowedTenantHeaders.has(norm(k)) && isValidBaselineId(v.trim()))
     .map(([, v]) => v.trim())
   return [reqBlob(ctx.terminal.fact), ...hdrs].join('\n')
-}
-
-/** Target entity / FK values the terminal carries in its patchable query/body/path slots, plus attested tenant headers. */
-function terminalCarried(ctx: ModePlanContext): Set<string> {
-  const out = new Set<string>()
-  for (const l of ctx.terminal.tpl.tree.leaves) {
-    if (l.mutable && l.kind === 'scalar' && isEntityRefSlotValue(l)) out.add(String(l.value))
-  }
-  for (const [k, v] of Object.entries(ctx.terminal.fact.requestHeaders))
-    if (ctx.allowedTenantHeaders.has(norm(k)) && v.trim()) out.add(v.trim())
-  return out
-}
-
-function collectPool(ctx: ModePlanContext) {
-  const cited = new Set(ctx.steps.map(s => s.fact.exchangeId))
-  const pool = [...ctx.steps]
-  for (const f of ctx.sourceLog.orderedExchanges()) {
-    if (cited.has(f.exchangeId)) continue
-    // Uncited `anon` reads sending only a persona-minted credential act as that persona (fail-closed attribution).
-    const actor = ctx.attributeActor?.(f) ?? f.actor
-    if (actor && ctx.personas.has(actor))
-      pool.push({
-        fact: actor === f.actor ? f : { ...f, actor },
-        persona: actor,
-        tpl: ctx.templateOf(f),
-      })
-  }
-  const attT = tOf(ctx.personas, ctx.terminal.persona)
-  const carried = terminalCarried(ctx)
-  const seen = new Set<string>()
-  const candidates = [...pool].reverse().filter(s => {
-    const id = s.fact.exchangeId
-    const vt = tOf(ctx.personas, s.persona)
-    if (seen.has(id) || s.fact.seq >= ctx.terminal.fact.seq || s.persona === ctx.terminal.persona)
-      return false
-    return (
-      !ctx.hops.includes(s) &&
-      Boolean(vt && vt !== attT && isReplayableBaselineAnchor(s, carried) && seen.add(id))
-    )
-  })
-  return { pool, candidates, carried }
 }
 
 function attBaseSetup(
@@ -400,7 +303,7 @@ function attBaseSetup(
       !sentHdrs.includes(id)
     return (
       s.fact.exchangeId !== ctx.terminal.fact.exchangeId &&
-      isReplayableBaselineAnchor(s, carried) &&
+      isReplayableCollectionOrScopedRead(s, carried) &&
       tOf(ctx.personas, s.persona) === attT &&
       same
     )
@@ -485,7 +388,7 @@ export function planBaselineReadArms(ctx: ModePlanContext): BaselineReadPlan | n
   if (!ctx.terminal.tpl.decoded.isReadOperation) return null
   const termReq = terminalReqBlob(ctx)
   const termRes = ctx.terminal.fact.rawResponseBody ?? ''
-  const { pool, candidates, carried: termCarried } = collectPool(ctx)
+  const { pool, candidates, carried: termCarried } = collectBaselinePool(ctx)
   for (const cand of candidates) {
     const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
     const carried = extractBaselineObjectIds(json).filter(id => termReq.includes(id))
@@ -508,7 +411,9 @@ export function secondaryFkWriteSlots(tpl: CompiledRequestTemplate): {
   readonly fkLeaves: readonly SlotNode[]
   readonly hasCanarySlot: boolean
 } {
-  const fkLeaves = tpl.tree.leaves.filter(l => fkBodySlotField(l) !== null)
+  const fkLeaves = tpl.tree.leaves.filter(
+    l => fkBodySlotField(l) !== null || flightPositionalFkField(l, tpl) !== null,
+  )
   const hasCanarySlot = tpl.tree.leaves.some(
     l =>
       isArgLeaf(l) &&
@@ -530,12 +435,6 @@ export const isHtmlStep = (s: TraceStep): boolean => {
 const pathOnly = (f: Readonly<HostExchangeFact>): string => f.pathAndQuery.split('?', 1)[0] ?? ''
 const barePath = (f: Readonly<HostExchangeFact>): string =>
   (f.pathAndQuery.split(/[?#]/)[0] ?? '/').replace(/\/+$/, '') || '/'
-
-/** True when a route template ends with a dynamic parameter segment (`:id`, `{id}`, `[id]`). */
-export function endsWithDynamicSegment(pathTemplate: string): boolean {
-  const last = (pathTemplate.split(/[?#]/)[0] ?? '').split('/').filter(Boolean).at(-1) ?? ''
-  return last.startsWith(':') || last.startsWith('{') || last.startsWith('[')
-}
 
 function isOkWriteStep(s: TraceStep): boolean {
   if (!isOk(s.fact) || s.tpl.decoded.isReadOperation) return false
@@ -674,7 +573,7 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
   if (term.tpl.decoded.isReadOperation) return null
   const { fkLeaves, hasCanarySlot } = secondaryFkWriteSlots(term.tpl)
   if (fkLeaves.length === 0 || !hasCanarySlot) return null
-  const { pool, candidates, carried } = collectPool(ctx)
+  const { pool, candidates, carried } = collectBaselinePool(ctx)
   const ordered = [...pool].sort((a, b) => a.fact.seq - b.fact.seq)
   const okReads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
   const attT = tOf(ctx.personas, term.persona)
@@ -693,7 +592,8 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
     const baseIds = new Set(extractBaselineObjectIds(json))
     for (const leaf of fkLeaves) {
       const fkId = String(leaf.value).trim()
-      const fields = fkRelationFields(leaf)
+      const positional = flightPositionalFkField(leaf, term.tpl)
+      const fields = positional ? [positional] : fkRelationFields(leaf)
       const scanOpts = { onScanTruncated: ctx.onSecondaryFkScanTruncated }
       let fkRefs: string[] = []
       const childField = fields.find(f => {
