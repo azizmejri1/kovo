@@ -63,7 +63,11 @@ import {
 import { sameTenant, selectPrivilegedPersona, tenantOf } from './trace-witness-priv-persona.ts'
 import { pickCapturedReadback, type CapturedReadTemplate } from './trace-witness-readback-family.ts'
 import { settleSeedMiss } from './trace-witness-terminal-retarget.ts'
-import { factorySeedFallbackApplies, rbacSetupFreeTargetIds, withResolvedReplayMode } from './trace-witness-plan-mode.ts'
+import {
+  factorySeedFallbackApplies,
+  rbacSetupFreeTargetIds,
+  withResolvedReplayMode,
+} from './trace-witness-plan-mode.ts'
 import {
   gatherVictimReadbackEcho,
   finalizeSeededPlan,
@@ -678,10 +682,12 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   )
   const fkGate = { planned: decision.secondaryFk, terminal, hasVictimSeedSetup, attackerOwned }
   // Factory-seed fallback whenever no recorded victim setup binds the terminal (not only when no victim exists).
-  const factoryFallback = () => (factorySeedFallbackApplies(input, seedBound) ? factorySeedOf() : null)
+  const factoryFallback = () =>
+    factorySeedFallbackApplies(input, seedBound) ? factorySeedOf() : null
   const fkUnplannable = failsUnplannedSecondaryFk(input, fkGate)
   const fkSeed = fkUnplannable ? factoryFallback() : null
-  if (fkUnplannable && !fkSeed) return fail('secondary_fk_unplannable', SECONDARY_FK_UNPLANNABLE, key)
+  if (fkUnplannable && !fkSeed)
+    return fail('secondary_fk_unplannable', SECONDARY_FK_UNPLANNABLE, key)
   // A Mode 3 secondary-FK plan keeps `write` (its mutation canary rides the FK write; the kernel mode is overridden).
   const mode: TraceReplayMode = terminal.tpl.decoded.isReadOperation
     ? 'read'
@@ -718,7 +724,18 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     })
   }
   if (decision.witnessMode === 'rbac_setup_free' && priv)
-    return mkPlan(priv, { readback: pickReadback(input, steps, terminal, [], priv, allow, [], rbacSetupFreeTargetIds(terminal)) })
+    return mkPlan(priv, {
+      readback: pickReadback(
+        input,
+        steps,
+        terminal,
+        [],
+        priv,
+        allow,
+        [],
+        rbacSetupFreeTargetIds(terminal),
+      ),
+    })
   const makeFactoryPlan = (factorySeed: FactorySeedPlan) => {
     const victimPersona = factorySeed.victimPersona
     const bound = [factorySeed.targetValue]

@@ -11,7 +11,12 @@
  */
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
 import { extractFlightAwareJsonLeaves } from './trace-witness-modes.ts'
-import type { ReplayTraceInput, TracePlan, TraceReplayMode, TraceStep } from './trace-witness-plan.ts'
+import type {
+  ReplayTraceInput,
+  TracePlan,
+  TraceReplayMode,
+  TraceStep,
+} from './trace-witness-plan.ts'
 import { resolveWitnessReplayMode } from './trace-witness-rsc-anchor.ts'
 import { isOkReadbackStep, nextActionReadEchoedSeeds } from './trace-witness-seed-slots.ts'
 import { slotPropertyKey } from './trace-witness-slot-key.ts'
@@ -19,7 +24,13 @@ import { slotPropertyKey } from './trace-witness-slot-key.ts'
 type ModeInput = Pick<ReplayTraceInput, 'personas' | 'oracle'>
 type ModePlan = Pick<
   TracePlan,
-  'mode' | 'secondaryFk' | 'witnessMode' | 'terminal' | 'seedSlots' | 'factorySeed' | 'victimPersona'
+  | 'mode'
+  | 'secondaryFk'
+  | 'witnessMode'
+  | 'terminal'
+  | 'seedSlots'
+  | 'factorySeed'
+  | 'victimPersona'
 >
 
 const tenantKey = (input: ModeInput, persona: string | null): string =>

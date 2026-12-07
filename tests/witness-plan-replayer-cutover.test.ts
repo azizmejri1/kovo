@@ -110,7 +110,11 @@ test('plan-time mode: cross-tenant id-only write resolves delete; free-text / sa
 test('factory-seed fallback fires on !seedBound, never without a wired factory', () => {
   const factory = { entityFactory: {} as never }
   assert.equal(factorySeedFallbackApplies(factory, false), true)
-  assert.equal(factorySeedFallbackApplies(factory, true), false, 'a bound recorded victim setup wins')
+  assert.equal(
+    factorySeedFallbackApplies(factory, true),
+    false,
+    'a bound recorded victim setup wins',
+  )
   assert.equal(factorySeedFallbackApplies({ entityFactory: null }, false), false)
   assert.equal(factorySeedFallbackApplies({}, false), false)
 })
