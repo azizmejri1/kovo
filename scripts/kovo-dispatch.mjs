@@ -38,8 +38,10 @@
  * scripts/lib/kovo-dispatch-merge.mjs. `--auto-repair <N>` hot-resumes mechanical merge bounces and
  * `--dag <dag.json>` runs an eager dependency DAG (scripts/lib/kovo-dispatch-dag.mjs). `--target-branch <ref>`
  * (+ `--promote-main`) lands jobs on an integration branch instead of main; a transient `<synthetic>` exit-42
- * frame (safetyStops 0) retries once; tight (>= 720L) cited files get a headroom warning
- * (scripts/lib/kovo-dispatch-helpers.mjs).
+ * frame (safetyStops 0) retries once (research too: its out-of-repo handoff is relayed back through the job log);
+ * tight (>= 720L) cited files get a headroom warning (scripts/lib/kovo-dispatch-helpers.mjs).
+ * Claude jobs (`--job-kind`) pass the usage-quota lane gate (scripts/lib/pool-disk-quota.mjs) before dispatch;
+ * `--target-mirror <dir>` runs a read-only research/review audit inside an external repo mirror (local only).
  *
  * Zero dependencies. Pure helpers are exported for hermetic tests; the CLI runs only when executed.
  * Exit: 0 all clean; 42 when the only failures are exit-42 handoffs; 2 usage; else first failure.
@@ -51,7 +53,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { ensureKovoTmpEnv, KOVO_TMPDIR_SHELL_PRELUDE, resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { buildClaudeInvocation, HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from './dispatch-worker.mjs'
+import { buildClaudeInvocation, HANDOFF_EXIT_CODE, HANDOFF_FILENAME, RESEARCH_HANDOFF_DIRNAME } from './dispatch-worker.mjs'
 import { registerWorkerExit, registerWorkerStart, runDispatch } from './dispatch-worker.mjs'
 import { DEFAULT_AUTO_REPAIR, MAX_AUTO_REPAIR, parseDagManifest, repairMergeFailedRow, runDagDispatch } from './lib/kovo-dispatch-dag.mjs'
 import { DEFAULT_RED_LOCK_WAIT_SEC, MAX_RED_LOCK_WAIT_SEC } from './lib/kovo-dispatch-dag.mjs'
@@ -65,7 +67,9 @@ import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/d
 import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
 import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
 import { syntheticRetryPool, targetBranchProblem, targetLockDir } from './lib/kovo-dispatch-helpers.mjs'
-import { PoolConfigError, REMOTE_PATH_PREFIX, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
+import { JOB_PROFILES, PoolConfigError, REMOTE_PATH_PREFIX, WAIT_EXIT_CODE, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
+import { QUOTA_LANES, defaultQuotaLane, quotaAdmission, readUsageQuota } from './lib/pool-disk-quota.mjs'
+import { MirrorSpecError, resolveTargetMirror } from './lib/oss-mirror-cache.mjs'
 import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, createInflightLedger, poolOffByEnv, runBatch } from './run-batch.mjs'
 import { POOL_UNAVAILABLE_EXIT_CODE } from './run-batch.mjs'
 
@@ -83,6 +87,10 @@ export const READ_ONLY_MODES = Object.freeze(['research', 'review'])
 export const DEFAULT_MODE = 'implement'
 export const POOL_CHOICES = Object.freeze(['auto', 'local', 'remote'])
 export const JOB_KIND = 'coding-worker'
+/** Claude-backed pool job kinds a dispatch may declare (`--job-kind`); `--target-mirror` audits default to code-audit. */
+export const DISPATCH_JOB_KINDS = Object.freeze(Object.keys(JOB_PROFILES).filter((k) => JOB_PROFILES[k].requiresClaude))
+/** worker-exec relays a research handoff record (written outside the repo) through the job log on this line. */
+export const RESEARCH_HANDOFF_MARKER = '[kovo-dispatch] RESEARCH_HANDOFF b64='
 export const BRANCH_PREFIX = 'agents/'
 /** Prompts travel inside the job command (one SSH argv string; Linux MAX_ARG_STRLEN = 128 KiB). */
 export const MAX_PROMPT_BYTES = 48 * 1024
@@ -97,12 +105,12 @@ const STREAM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA_RE = /^[0-9a-f]{40}$/
 /** Local-only resume tip handoff (older worker-exec versions ignore unknown env, unlike unknown flags). */
 const RESUME_TIP_ENV = 'KOVO_RESUME_TIP'
-const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kernelReview'])
+const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kernelReview', 'targetMirror', 'jobKind', 'lane'])
 
 export const USAGE = `Usage:
   node scripts/kovo-dispatch.mjs --stream <name> --prompt-file <path> [--model opus|fable]
       [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge]
-      [--kernel-review] [--timeout-sec <n>] [--dry-run]
+      [--kernel-review] [--timeout-sec <n>] [--dry-run] [--target-mirror <dir>] [--job-kind <kind>] [--lane <lane>]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
       [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
       [--target-branch <ref> [--promote-main]]
@@ -117,7 +125,15 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
   --mode <m>             implement (default): own worktree + branch agents/<stream>;
                          research | review: read-only (Read,Grep,Glob), no commits.
   --out <path>           research/review: write the worker's final result text here (local path).
-  --batch <jobs.json>    JSON array of {"stream", "promptFile", "model"?, "mode"?, "out"?, "kernelReview"?}; relative
+  --target-mirror <dir>  research/review: run the read-only worker INSIDE this external repo mirror (e.g. a
+                         $HOME/.cache/kovo/oss-mirrors/<slug>/<sha> checkout); pins the job local. Default kind code-audit.
+  --job-kind <kind>      Pool job kind for placement + quota (${DISPATCH_JOB_KINDS.join(' | ')}; default ${JOB_KIND}).
+  --lane <lane>          Usage-quota lane: ${Object.keys(QUOTA_LANES).join(' | ')} (default: review -> r305-review,
+                         else standard). ~/.config/kovo/usage-quota.json tiers: full (weekly > 25% and 5h > 20%) runs
+                         every lane; priority_and_r305 (weekly 10-25%) runs r305-review + priority; r305_only (< 10%)
+                         runs only r305-review. A gated job is not spawned: STATUS quota-gated:<tier>, exit ${WAIT_EXIT_CODE}.
+  --batch <jobs.json>    JSON array of {"stream", "promptFile", "model"?, "mode"?, "out"?, "kernelReview"?,
+                         "targetMirror"?, "jobKind"?, "lane"?}; relative
                          paths resolve against the manifest's directory. Unknown keys are rejected.
   --dag <dag.json>       Dependency DAG: --batch fields plus "id"? (default stream), "dependsOn"?: [ids],
                          "autoMerge"? (per-job override) or a local {"id", "cmd", "dependsOn"?} shell job.
@@ -153,7 +169,7 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
   Path preflight: backticked src/ scripts/ tests/ packages/ paths in a brief that are not tracked at
                          HEAD but uniquely match a tracked file get a "## Path Preflight Notes" section;
                          cited src/ scripts/ files at >= 720 lines get a "## File-Size Headroom Warning".
-  Transient retry: an implement/review exit 42 whose ${HANDOFF_FILENAME} reason is only
+  Transient retry: an implement/review/research exit 42 whose ${HANDOFF_FILENAME} reason is only
                          model-mismatch:assistant:<synthetic> with safetyStops 0 is re-run ONCE (on the other
                          pool node when possible) before surfacing 42; safetyStops > 0 never retries.
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
@@ -203,7 +219,14 @@ export function normalizeJob(raw, { baseDir = process.cwd(), where = 'job' } = {
   if (raw.kernelReview !== undefined && typeof raw.kernelReview !== 'boolean') {
     throw new KovoDispatchUsageError(`${where} (${stream}): kernelReview must be a boolean`)
   }
+  if (raw.jobKind !== undefined) choice(`${where} (${stream}) jobKind`, raw.jobKind, DISPATCH_JOB_KINDS)
+  if (raw.lane !== undefined) choice(`${where} (${stream}) lane`, raw.lane, Object.keys(QUOTA_LANES))
+  const mirrorAt = { baseDir, where, stream }
+  const targetMirror = raw.targetMirror === undefined ? undefined : normalizeTargetMirror(raw.targetMirror, mode, mirrorAt)
   return {
+    ...(targetMirror ? { targetMirror } : {}),
+    ...(raw.jobKind !== undefined ? { jobKind: raw.jobKind } : {}),
+    ...(raw.lane !== undefined ? { lane: raw.lane } : {}),
     stream,
     promptFile: resolve(baseDir, promptFile),
     model,
@@ -213,7 +236,19 @@ export function normalizeJob(raw, { baseDir = process.cwd(), where = 'job' } = {
   }
 }
 
+/** `--target-mirror`: read-only modes only; an existing local directory (resolved against `baseDir`). */
+function normalizeTargetMirror(dir, mode, { baseDir, where, stream }) {
+  if (!READ_ONLY_MODES.includes(mode)) throw new KovoDispatchUsageError(`${where} (${stream}): targetMirror only applies to research/review`)
+  try {
+    return resolveTargetMirror(dir, { cwd: baseDir })
+  } catch (err) {
+    if (!(err instanceof MirrorSpecError)) throw err
+    throw new KovoDispatchUsageError(`${where} (${stream}): ${err.message}`)
+  }
+}
+
 const SINGLE_FLAGS = { '--stream': 'stream', '--prompt-file': 'promptFile', '--model': 'model', '--mode': 'mode', '--out': 'out' }
+Object.assign(SINGLE_FLAGS, { '--target-mirror': 'targetMirror', '--job-kind': 'jobKind', '--lane': 'lane' })
 
 function intFlag(flag, v, min, max) {
   if (!/^\d{1,7}$/.test(v) || Number(v) < min || Number(v) > max) {
@@ -413,7 +448,7 @@ export function buildWorkerArgv({ mode, model, worktree, promptFile }) {
  * Remote nodes source the Anthropic env + mise shims; KOVO_DISPATCH_CLAUDE_BIN resolves to claude on PATH.
  * TMPDIR / KOVO_TMPDIR default to `$HOME/.cache/kovo/tmp` on whichever node runs it.
  */
-export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, promptB64, resumeTip = null }) {
+export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, promptB64, resumeTip = null, targetMirror = null }) {
   const args = [
     'worker-exec',
     '--stream', stream,
@@ -421,6 +456,7 @@ export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, p
     '--model', model,
     '--base', baseSha,
     ...(localWorktree ? ['--local-worktree', localWorktree] : []),
+    ...(targetMirror ? ['--target-mirror', targetMirror] : []),
     '--prompt-b64', promptB64,
   ]
   if (resumeTip && !SHA_RE.test(resumeTip)) throw new KovoDispatchUsageError(`resume tip must be a commit sha: ${resumeTip}`)
@@ -443,6 +479,7 @@ export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, p
  */
 export function localPinReason(job, ctx, { pool } = {}) {
   if (!ctx.selfInHead) return `${SELF_REL} is not committed in HEAD (remote worktrees would lack it)`
+  if (job.targetMirror) return `target mirror ${job.targetMirror} is a local read-only directory`
   if (job.mode !== 'implement') return null
   const branch = `${BRANCH_PREFIX}${job.stream}`
   const wt = ctx.worktreeByBranch.get(branch)
@@ -475,14 +512,16 @@ export function buildJobPlan(job, ctx, opts = {}) {
   const branch = implement ? `${BRANCH_PREFIX}${job.stream}` : null
   const pin = pool === 'local' ? null : localPinReason(job, ctx, { pool })
   if (pool === 'remote' && pin) throw new KovoDispatchUsageError(`${job.stream}: --pool remote impossible: ${pin}`)
-  const localWorktree = implement ? ctx.worktreeByBranch.get(branch) ?? join(ctx.worktreesDir, job.stream) : ctx.repoRoot
+  const readOnlyDir = job.targetMirror ?? ctx.repoRoot
+  const localWorktree = implement ? ctx.worktreeByBranch.get(branch) ?? join(ctx.worktreesDir, job.stream) : readOnlyDir
+  const kind = job.jobKind ?? (job.targetMirror ? 'code-audit' : JOB_KIND)
   const remoteEligible = pool !== 'local' && !pin
   const resume = resumeFor(branch, ctx, remoteEligible)
   const remoteBaseRef = resume?.branchTipSha ?? ctx.headSha
   const promptB64 = Buffer.from(prompt, 'utf8').toString('base64')
   const cmd = buildJobCommand({
     stream: job.stream, mode: job.mode, model: job.model, baseSha: ctx.headSha, localWorktree: implement ? localWorktree : null, promptB64,
-    resumeTip: resume?.branchTipSha ?? null,
+    resumeTip: resume?.branchTipSha ?? null, targetMirror: job.targetMirror ?? null,
   })
   return {
     stream: job.stream,
@@ -490,7 +529,9 @@ export function buildJobPlan(job, ctx, opts = {}) {
     model: job.model,
     claudeModel: alias,
     expectedModel,
-    kind: JOB_KIND,
+    kind,
+    lane: job.lane ?? defaultQuotaLane(job.mode),
+    ...(job.targetMirror ? { targetMirror: job.targetMirror } : {}),
     baseSha: ctx.headSha,
     branch,
     promptFile: job.promptFile,
@@ -539,7 +580,7 @@ export function buildJobPlan(job, ctx, opts = {}) {
       name: job.stream,
       cmd,
       cwd: ctx.repoRoot,
-      kind: JOB_KIND,
+      kind,
       repoDir: ctx.repoRoot,
       remoteBaseRef,
       remoteBundle: remoteEligible,
@@ -665,6 +706,7 @@ function parseWorkerExecArgs(argv) {
     else if (flag === '--local-worktree') o.localWorktree = val()
     else if (flag === '--prompt-b64') o.promptB64 = val()
     else if (flag === '--resume-tip') o.resumeTip = val()
+    else if (flag === '--target-mirror') o.targetMirror = val()
     else throw new KovoDispatchUsageError(`worker-exec: unknown option ${flag}`)
   }
   if (!o.stream || !STREAM_RE.test(o.stream) || !o.mode || !o.model || !SHA_RE.test(o.base ?? '') || !o.promptB64) {
@@ -672,6 +714,8 @@ function parseWorkerExecArgs(argv) {
   }
   if (o.mode === 'implement' && !o.localWorktree) throw new KovoDispatchUsageError('worker-exec: implement needs --local-worktree')
   if (o.resumeTip !== undefined && !SHA_RE.test(o.resumeTip)) throw new KovoDispatchUsageError('worker-exec: --resume-tip needs a commit sha')
+  const mirrorAt = { baseDir: '/', where: 'worker-exec', stream: o.stream }
+  if (o.targetMirror !== undefined) o.targetMirror = normalizeTargetMirror(o.targetMirror, o.mode, mirrorAt)
   return o
 }
 
@@ -765,7 +809,7 @@ export async function runWorkerExec(argv, deps = {}) {
     }
   }
 
-  let worktree = cwd
+  let worktree = o.targetMirror ?? cwd // read-only audits run inside the external repo mirror
   if (o.mode === 'implement' && !remote) {
     worktree = o.localWorktree
     if (resolveResumeTip(o, env)) {
@@ -835,6 +879,9 @@ export async function runWorkerExec(argv, deps = {}) {
     lines.push(rescueRemoteWorktree(worktree, { stream: o.stream, exitCode, git: deps.git }))
     transportExit = 0 // remote-exec pulls commits back only on exit 0; the RESCUE marker carries the real code
   }
+  // Research handoffs live outside the repo (on whichever node ran): relay the record for the <synthetic> retry.
+  const researchHandoff = o.mode === 'research' && exitCode === HANDOFF_EXIT_CODE ? readOr(res.handoffPath, null) : null
+  if (researchHandoff) stdout.write(`${RESEARCH_HANDOFF_MARKER}${Buffer.from(researchHandoff, 'utf8').toString('base64')}\n`)
   stdout.write(captured)
   for (const l of lines) stdout.write(`${l}\n`)
   stdout.write(`${DONE_PREFIX} status=${statusForExit(exitCode)} exit=${exitCode} stream=${o.stream} mode=${o.mode} model=${expectedModel} node=${node}${lines.some((l) => l.startsWith(RESCUE_MARKER)) ? ' rescued=1' : ''}\n`)
@@ -990,9 +1037,20 @@ async function executePlan(plan, opts, deps) {
   }
 }
 
-/** Where a job's exit 42 leaves its handoff locally (research writes a unique file outside the repo: never retried). */
-function handoffPathFor(job) {
-  return job.mode === 'research' ? null : join(job.local.worktree, HANDOFF_FILENAME)
+/**
+ * Where a job's exit 42 leaves its handoff locally. Research writes a unique record OUTSIDE the repo on the node
+ * that ran it; worker-exec relays it on RESEARCH_HANDOFF_MARKER and it is materialized here, so research keeps its
+ * handoff path (and its one transient `<synthetic>` retry) on local and remote nodes alike.
+ */
+export function handoffPathFor(job, row, env = process.env) {
+  if (job.mode !== 'research') return join(job.local.worktree, HANDOFF_FILENAME)
+  const line = readOr(row?.log, '').split('\n').findLast((l) => l.startsWith(RESEARCH_HANDOFF_MARKER))
+  if (!line) return null
+  const dir = join(resolveKovoTmpDir(env), RESEARCH_HANDOFF_DIRNAME)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const path = join(dir, `${job.stream}-${process.pid}-dispatch${HANDOFF_FILENAME}`)
+  writeFileSync(path, Buffer.from(line.slice(RESEARCH_HANDOFF_MARKER.length).trim(), 'base64').toString('utf8'), { mode: 0o600 })
+  return path
 }
 
 /**
@@ -1000,8 +1058,8 @@ function handoffPathFor(job) {
  * safetyStops 0 (genuine safety stops keep the Opus -> Gemini Neon -> OpenCode ladder). The retry prefers
  * the other pool node; a remote retry with no eligible node (pool-unavailable) falls back to local.
  */
-async function retryTransientSynthetic(res, plan, opts, deps, { planFor, startedAt, say }) {
-  if (opts.noSyntheticRetry) return res
+async function retryTransientSynthetic(res, plan, opts, deps, { planFor, startedAt, say, env }) {
+  if (opts.noSyntheticRetry || !plan) return res
   const planRetry = (job, pool) => {
     const o = { ...opts, jobs: [job], pool, noSyntheticRetry: true }
     try {
@@ -1016,7 +1074,7 @@ async function retryTransientSynthetic(res, plan, opts, deps, { planFor, started
     const pj = plan.jobs.find((j) => j.stream === row.stream)
     const job = opts.jobs.find((j) => j.stream === row.stream)
     if (row.exit !== HANDOFF_EXIT_CODE || !pj || !job) continue
-    const path = handoffPathFor(pj)
+    const path = handoffPathFor(pj, row, env)
     const record = readFreshHandoff(path, { notBefore: startedAt })
     const { retry, verdict } = classifySyntheticHandoff(record)
     say(`[kovo-dispatch] SYNTHETIC_CHECK job=${row.stream} verdict=${verdict} safety_stops=${record?.safetyStops ?? '-'}`)
@@ -1074,15 +1132,36 @@ async function landRowsOnTarget(res, plan, deps, { env, say }) {
   return changed ? { exitCode: finalExitCode(res.rows.map((r) => r.exit)), rows: res.rows } : res
 }
 
-/** executePlan + the single transient `<synthetic>` retry + integration-branch landings. */
+/**
+ * Usage-quota lane gate: Claude jobs whose lane the current tier excludes are never spawned and surface as
+ * `quota-gated:<tier>` rows (exit WAIT_EXIT_CODE); the admitted jobs are re-planned and run. Non-Claude kinds pass.
+ */
+export function applyQuotaGate(plan, opts, { env, say, planFor, readQuota = readUsageQuota }) {
+  const quota = readQuota({ env })
+  const refused = plan.jobs.filter((j) => !quotaAdmission({ jobKind: j.kind, lane: j.lane, quota }).ok)
+  if (refused.length === 0) return { plan, opts, rows: [] }
+  const pct = (v) => (v == null ? '-' : `${v}%`)
+  const rows = refused.map((j) => {
+    say(`[kovo-dispatch] QUOTA_GATED job=${j.stream} kind=${j.kind} lane=${j.lane} tier=${quota.tier} weekly=${pct(quota.weeklyPct)}`)
+    return { stream: j.stream, mode: j.mode, model: j.model, branch: j.branch, node: null, exit: WAIT_EXIT_CODE,
+      detail: `quota-gated:${quota.tier}`, merge: null, out: null, worktree: null, log: null, tail: '' }
+  })
+  const keep = { ...opts, jobs: opts.jobs.filter((j) => !refused.some((r) => r.stream === j.stream)) }
+  return { plan: keep.jobs.length ? planFor(keep) : null, opts: keep, rows }
+}
+
+/** Quota gate + executePlan + the single transient `<synthetic>` retry + integration-branch landings. */
 async function executeDispatch(plan, opts, deps, planFor) {
   const env = ensureKovoTmpEnv(deps.env ?? process.env)
   const stderr = deps.stderr ?? process.stderr
   const say = (l) => stderr.write(`${l}\n`)
   const startedAt = Date.now()
-  let res = await executePlan(plan, opts, deps)
-  res = await retryTransientSynthetic(res, plan, opts, deps, { planFor, startedAt, say })
-  return landRowsOnTarget(res, plan, deps, { env, say })
+  const gate = applyQuotaGate(plan, opts, { env, say, planFor, readQuota: deps.readUsageQuota })
+  let res = gate.plan ? await executePlan(gate.plan, gate.opts, deps) : { exitCode: 0, rows: [] }
+  res = await retryTransientSynthetic(res, gate.plan, gate.opts, deps, { planFor, startedAt, say, env })
+  res = gate.plan ? await landRowsOnTarget(res, gate.plan, deps, { env, say }) : res
+  const rows = [...res.rows, ...gate.rows]
+  return gate.rows.length ? { exitCode: finalExitCode(rows.map((r) => r.exit)), rows } : res
 }
 
 /** --promote-main: ONE authoritative merge-stream.sh of the fully wired integration branch, only when all jobs are green. */

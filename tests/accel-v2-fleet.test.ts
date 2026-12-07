@@ -1,5 +1,5 @@
 /**
- * oss-fleet-split.mjs (2-worker OSS warm-farm fleet split) + verify-flip-gates.sh BuildKit image-input sha.
+ * oss-fleet-split.mjs (leased OSS warm-farm fleet across the workers) + verify-flip-gates.sh BuildKit image-input sha.
  * Hermetic and fast: no ssh, no Docker, no network. Remote calls go through an injected in-process exec.
  */
 import { describe, it, after } from 'node:test'
@@ -55,6 +55,18 @@ function fakeExec(byScan: Scripted, calls: string[] = []) {
   }
 }
 const okSync = async () => ({ ok: true })
+/** Hermetic stand-in for the flash-scan lease placer: the planned worker when it is a candidate, else the first. */
+function fakePlacer(log: string[] = []) {
+  return {
+    gc: async () => [],
+    place: async ({ preferred, workers }: { preferred: string; workers: string[] }) => {
+      const node = workers.includes(preferred) ? preferred : workers[0]!
+      log.push(`place:${node}`)
+      return { node, host: node, leaseId: `lease-${log.length}` }
+    },
+    release: (slot: { leaseId: string }) => log.push(`release:${slot.leaseId}`),
+  }
+}
 const opts = (extra: Record<string, unknown> = {}) => ({ ...fleet.parseArgs([]), ...extra })
 
 describe('oss-fleet-split: partitioning + dry-run', () => {
@@ -95,6 +107,9 @@ describe('oss-fleet-split: partitioning + dry-run', () => {
     assert.throws(() => fleet.parseArgs(['--targets', 'a;rm -rf ~']), fleet.FleetUsageError)
     assert.throws(() => fleet.parseArgs(['--workers', 'w1,w1']), fleet.FleetUsageError)
     assert.throws(() => fleet.parseArgs(['--budget-usd', '0']), fleet.FleetUsageError)
+    assert.throws(() => fleet.parseArgs(['--budget-usd', '10.5']), fleet.FleetUsageError)
+    assert.throws(() => fleet.parseArgs(['--duration-min', '46']), fleet.FleetUsageError)
+    assert.deepEqual([fleet.parseArgs([]).budgetUsd, fleet.parseArgs([]).durationMin], [8, 30])
     assert.equal(
       spawnSync(process.execPath, [FLEET, '--bogus', 'x'], { encoding: 'utf8' }).status,
       2,
@@ -109,7 +124,19 @@ describe('oss-fleet-split: scorecard aggregation + clean-twin gate', () => {
       { formbricks: { confirmed: 2, costUsd: 1.5 }, xwiki: { confirmed: 1, whyConfirmed: 3 } },
       calls,
     )
-    const card = await fleet.runFleet(opts(), { exec, sync: okSync, env: {} })
+    const leases: string[] = []
+    const card = await fleet.runFleet(opts(), {
+      exec,
+      sync: okSync,
+      env: {},
+      placer: fakePlacer(leases),
+    })
+    assert.equal(
+      leases.filter(l => l.startsWith('place:')).length,
+      8,
+      'every target takes a flash-scan lease',
+    )
+    assert.equal(leases.filter(l => l.startsWith('release:')).length, 8, 'every lease is released')
     assert.equal(card.passed, true)
     assert.equal(fleet.scorecardExitCode(card), 0)
     assert.equal(card.totalTargets, 8)
@@ -129,7 +156,12 @@ describe('oss-fleet-split: scorecard aggregation + clean-twin gate', () => {
 
   it('exits non-zero when a clean twin reports confirmed > 0', async () => {
     const exec = fakeExec({ 'grafana-twin': { confirmed: 0, whyConfirmed: 1 } })
-    const card = await fleet.runFleet(opts({ withTwins: true }), { exec, sync: okSync, env: {} })
+    const card = await fleet.runFleet(opts({ withTwins: true }), {
+      exec,
+      sync: okSync,
+      env: {},
+      placer: fakePlacer(),
+    })
     assert.equal(card.cleanTwinFp, 1)
     assert.equal(card.passed, false)
     assert.equal(fleet.scorecardExitCode(card), 1)
@@ -140,16 +172,33 @@ describe('oss-fleet-split: scorecard aggregation + clean-twin gate', () => {
       exec: fakeExec({ 'twenty-twin': { fail: 'timeout' } }),
       sync: okSync,
       env: {},
+      placer: fakePlacer(),
     })
     assert.deepEqual(failed.failedTargets, ['twenty:twin'])
     assert.equal(failed.cleanTwinUnknown, 1)
     assert.equal(fleet.scorecardExitCode(failed), 1)
-    const noSync = await fleet.runFleet(opts(), {
+    const oneSynced = await fleet.runFleet(opts(), {
       exec: fakeExec({}),
       sync: async (h: string) => ({ ok: h !== 'kovo-worker-2' }),
       env: {},
+      placer: fakePlacer(),
     })
-    assert.equal(noSync.failedTargets.length, 4)
+    assert.equal(
+      oneSynced.failedTargets.length,
+      0,
+      'an unsynced worker is never a placement candidate',
+    )
+    assert.deepEqual(
+      oneSynced.lanes.map((l: { worker: string }) => l.worker),
+      ['kovo-worker-1'],
+    )
+    const noSync = await fleet.runFleet(opts(), {
+      exec: fakeExec({}),
+      sync: async () => ({ ok: false }),
+      env: {},
+      placer: fakePlacer(),
+    })
+    assert.equal(noSync.failedTargets.length, 8)
     assert.equal(fleet.scorecardExitCode(noSync), 1)
   })
 })

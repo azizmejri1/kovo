@@ -297,7 +297,8 @@ describe('BH7-07 a clean job whose job-done hook crashed fails closed', () => {
       ['--stream', 'h', '--prompt-file', brief, '--auto-merge', '--pool', 'local'],
       {
         cwd: repo,
-        env: { ...process.env, KOVO_POOL_OFF: '', CI: '' },
+        // Isolated state dir: the live ~/.config/kovo/usage-quota.json tier must not gate this hermetic job.
+        env: { ...process.env, KOVO_POOL_OFF: '', CI: '', KOVO_STATE_DIR: join(root, 'state') },
         loadPoolConfig: () => [],
         runBatch: async (opts: any) => ({
           jobs: opts.jobs.map((j: any) => ({
