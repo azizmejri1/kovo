@@ -56,11 +56,18 @@ function briefingSections(
       section: 'sink_hypotheses',
       title:
         'Route-bound sink hypotheses (white-box, risk-ranked; kernel leads until verified live)',
-      rows: surface.sinkHypotheses.map(
-        h =>
-          `${h.kind} ${h.operationKey} -> ${h.file}:${h.line} (hops=${h.hops}` +
-          `${h.unboundParams.length > 0 ? `; unbound ${h.unboundParams.join(',')}` : ''}; oracle ${h.suggestedOracle})`,
-      ),
+      rows: surface.sinkHypotheses.map(h => {
+        const sink = `${h.file}:${h.line}`
+        const distinctEntry =
+          h.entrypointFile && (h.entrypointFile !== h.file || h.entrypointLine !== h.line)
+        const loc = distinctEntry ? `${h.entrypointFile}:${h.entrypointLine} -> ${sink}` : sink
+        return (
+          `${h.kind} ${h.operationKey} -> ${loc} (hops=${h.hops}` +
+          `${h.unboundParams.length > 0 ? `; unbound ${h.unboundParams.join(',')}` : ''}; oracle ${h.suggestedOracle}` +
+          `${h.guardedSibling ? `; guarded sibling: ${h.guardedSibling}` : ''}` +
+          `${h.requestShapeHint ? `; request shape: ${h.requestShapeHint}` : ''})`
+        )
+      }),
     },
     {
       section: 'role_premises',

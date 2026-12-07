@@ -32,6 +32,7 @@ import {
   routeModuleOf,
   sinkHypothesisRisk,
   sinkHypothesisTransport,
+  SWARM_BLUEPRINT_UNIT_PREFIX,
 } from './swarm-blackboard.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
@@ -48,11 +49,18 @@ export interface UnitSinkDossier {
 const moduleBinds = (a: string, b: string): boolean =>
   a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
 
-/** Hypotheses a work unit owns: its `hyp/*` group, its `proto/*` transport, or the route module they bind to. */
+/**
+ * Hypotheses a work unit owns: its `hyp/*` group, its `proto/*` transport, or the route module they bind to (a `bp/*`
+ * blueprint unit binds through its endpoint's `routeModule`; none without one).
+ */
 function unitHypotheses(
   index: Pick<AppKnowledgeIndex, 'surface'>,
-  module: string,
+  focusModule: string,
+  routeModule?: string,
 ): readonly CompiledSinkHypothesis[] {
+  const blueprint = focusModule.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX)
+  if (blueprint && routeModule === undefined) return []
+  const module = blueprint ? routeModule! : focusModule
   if (isHypothesisUnitModule(module))
     return index.surface.sinkHypotheses.filter(h => hypothesisUnitModuleOf(h) === module)
   const transport = protocolUnitTransport(module)
@@ -70,10 +78,10 @@ function unitHypotheses(
  */
 export function buildUnitSinkDossier(
   index: Pick<AppKnowledgeIndex, 'surface'>,
-  focus: { readonly module: string; readonly origin?: string },
+  focus: { readonly module: string; readonly origin?: string; readonly routeModule?: string },
   maxChars: number = APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
 ): UnitSinkDossier {
-  const bound = unitHypotheses(index, focus.module)
+  const bound = unitHypotheses(index, focus.module, focus.routeModule)
   if (bound.length === 0) return { text: '', total: 0, listed: 0, truncated: 0 }
   const head = `Sink dossier for ${focus.module} (${bound.length} route-bound hypothesis(es); prove or refute each live):`
   const blocks: string[] = []

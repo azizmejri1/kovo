@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { compileSinkHypotheses } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import {
   allocateCodeSlices,
+  requestShapeHintRank,
   sliceAllocationOrder,
   type SliceCandidate,
 } from '../src/server/discovery/audit/sink-hypothesis-slices.ts'
@@ -113,6 +114,34 @@ describe('rank-then-allocate code slices', () => {
       order.map(c => c.id),
       ['hinted', 'wide', 'shallow-a', 'shallow-b', 'deep', 'unrouted'],
     )
+  })
+
+  it('a concrete dispatch guard outranks a free-param hint and fewer hops at equal tier (allocation parity)', () => {
+    const tpl = { kind: 'template_expression_eval', routeMatchTier: 2 as const }
+    const guarded = cand({
+      ...tpl,
+      id: 'guarded',
+      file: 'z/Entry.xml',
+      hops: 1,
+      requestShapeHint: 'GET query params: fmt=feed, q=<expr>',
+    })
+    const free = cand({
+      ...tpl,
+      id: 'free',
+      file: 'a/Free.xml',
+      hops: 0,
+      requestShapeHint: 'GET query params: action=<expr>',
+    })
+    assert.equal(requestShapeHintRank(guarded.requestShapeHint), 2)
+    assert.equal(requestShapeHintRank(free.requestShapeHint), 1)
+    assert.equal(requestShapeHintRank(undefined), 0)
+    const out = allocateCodeSlices([free, guarded], () => 'x'.repeat(100), 150)
+    assert.deepEqual(
+      [...out.slices.keys()],
+      ['guarded'],
+      'the guarded site wins the tight slice budget',
+    )
+    assert.equal(out.slicesDropped, 1)
   })
 
   it('allocates round-robin across kinds and stays deterministic', () => {

@@ -1,8 +1,16 @@
 /**
  * Swarm work-unit planning primitives (split from `swarm-blackboard.ts`, which re-exports the tier table and signal
  * type): structural unit tiers, per-origin planned modules, static-op minting, bounded protocol-family chunking, and
- * signal re-ranking. `planSwarmWorkUnits` (blackboard) composes them.
+ * signal re-ranking. `planSwarmWorkUnits` (blackboard) composes them. Also the `bp/*` Exploit Blueprint unit brief
+ * (`blueprintBrief`) and the compute_expr Mode D proof recipe the blueprint / `hyp/expression_eval/*` hunters carry.
  */
+import { SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS } from '../core/budgets/run-safety-budgets-swarm.ts'
+import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
+import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
+import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
+import { INJECTION_SCRIPT_EXAMPLE } from '../verify/inline/differential-arg-shaping.ts'
+import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
+import type { SwarmExploitBlueprint } from './swarm-blackboard.ts'
 import {
   chunkProtocolFamily,
   isRouteTemplate,
@@ -158,3 +166,73 @@ export function applySignals(
 export const plannedModuleBrief = (origin: string, m: PlannedModule): string | undefined =>
   m.brief ??
   (m.minted > 0 ? staticModuleBrief(origin, m.module, m.minted, [...m.ops.keys()]) : undefined)
+
+/** A `compute_expr` oracle id (`ssti` / `code_eval` / `cmdi`). */
+export type ComputeExprOracle = NonNullable<ReturnType<typeof normalizeComputeExprAlias>>
+const COMPUTE_EXPR_FAMILY = 'compute_expr'
+
+/**
+ * The `compute_expr` oracle a blueprint label names (vulnClass, else the first token of `oracleId`), resolved only
+ * through the runtime oracle table + the compute-expression alias table; the bare family id defaults to `ssti`.
+ */
+export function computeExprOracleOf(
+  vulnClass?: string,
+  oracleId?: string,
+): ComputeExprOracle | null {
+  for (const raw of [vulnClass, oracleId?.split(' ')[0]]) {
+    const t = raw?.trim().toLowerCase() ?? ''
+    if (
+      Object.hasOwn(NON_AUTHZ_ORACLE_FAMILY, t) &&
+      NON_AUTHZ_ORACLE_FAMILY[t] === COMPUTE_EXPR_FAMILY
+    )
+      return t as ComputeExprOracle
+    const alias = normalizeComputeExprAlias(t)
+    if (alias) return alias
+    if (t === COMPUTE_EXPR_FAMILY) return 'ssti'
+  }
+  return null
+}
+
+/**
+ * Mode D compute_expr proof recipe: only `ctx.prove.injection` inside ONE `verify_finding({ oracle, script })` mints the
+ * host-custody arithmetic challenges (a sandbox scriptRunId cannot settle compute_expr).
+ */
+export const computeExprProveRecipe = (oracle: ComputeExprOracle = 'ssti'): string =>
+  `Mode D recipe (compute_expr): verify_finding({ oracle: "${oracle}", script }) whose script calls ` +
+  `${INJECTION_SCRIPT_EXAMPLE} with vulnClass: '${oracle}' (control = benign literal, probe = expression in the same ` +
+  'slot; the host mints the arithmetic challenges). Never settle it with a run_sandbox_script scriptRunId. Send every ' +
+  'k=v dispatch-guard param from `request shape:` on BOTH the control and probe arms; if the primary route wraps or ' +
+  'escapes the output in a page shell, retry each listed `alternate routes:` route.'
+
+const MAX_SUMMARY_CHARS = 240 // kovo-cap: render:blackboard-summary-excerpt
+/** Bounded blackboard / brief excerpt (explicit `…` suffix when clipped). */
+export const clipSummary = (value: string): string =>
+  value.length > MAX_SUMMARY_CHARS ? `${value.slice(0, MAX_SUMMARY_CHARS)}…` : value
+const clipRequestShape = (value: string): string =>
+  value.length > SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS
+    ? `${value.slice(0, SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS)}…[truncated]`
+    : value
+
+/** Host-authored hunter brief of a `bp/*` Exploit Blueprint unit (proof path chosen by the blueprint's oracle class). */
+export function blueprintBrief(b: SwarmExploitBlueprint): string {
+  const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
+  const ceOracle = computeExprOracleOf(b.vulnClass, b.oracleId)
+  return [
+    `Exploit Blueprint (white-box Code Auditor, ${b.vulnClass}): ${b.method} ${b.endpoint} on ${b.origin} reaches ` +
+      `sink ${sink}.`,
+    b.authGap ? `Auth gap: ${clipSummary(b.authGap)}` : '',
+    b.requestShape ? `Request shape: ${clipRequestShape(b.requestShape)}` : '',
+    b.oracleId ? `Suggested oracle: ${b.oracleId}` : '',
+    b.rationale ? `Rationale: ${clipSummary(b.rationale)}` : '',
+    isMissingAuthClass(b.vulnClass) || isMissingAuthClass(b.oracleId?.split(' ')[0])
+      ? `Confirm the handler with read_source, then submit ONE Mode D verify_finding({ script }); ${MISSING_AUTH_PROVE_RECIPE} ` +
+        'On reject follow its nextHint. complete() only after a verify_finding verdict.'
+      : ceOracle
+        ? `Confirm the sink with read_source, then submit ONE Mode D verify_finding({ oracle: "${ceOracle}", script }); ` +
+          `${computeExprProveRecipe(ceOracle)} On reject follow its nextHint. complete() only after a verify_finding verdict.`
+        : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
+          'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}

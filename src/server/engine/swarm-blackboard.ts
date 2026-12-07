@@ -15,10 +15,12 @@
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
-import { routeMatchTierOf } from '../discovery/audit/sink-hypothesis-slices.ts'
+import {
+  requestShapeHintRank,
+  routeMatchTierOf,
+} from '../discovery/audit/sink-hypothesis-slices.ts'
 import type { RouteMatchTier } from '../discovery/audit/sink-template-compile.ts'
 import { MAX_SINK_CALL_DEPTH, SWARM_MAX_BLUEPRINT_UNITS } from '../run-safety-budgets.ts'
-import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
 import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
 import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
@@ -26,7 +28,10 @@ import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.t
 import { orderHypothesisUnitsByFamilyDiversity } from './swarm-hypothesis-unit-order.ts'
 import {
   applySignals,
+  blueprintBrief,
   chunkOversizedFamilies,
+  clipSummary,
+  computeExprProveRecipe,
   mintStaticOpModules,
   noteModule,
   plannedModuleBrief,
@@ -117,7 +122,6 @@ export type SwarmBlackboardLimits = {
   readonly [K in keyof typeof DEFAULT_SWARM_BLACKBOARD_LIMITS]: number
 }
 export const DEFAULT_SWARM_CLAIM_LEASE_MS = 10 * 60_000
-const MAX_SUMMARY_CHARS = 240 // kovo-cap: render:blackboard-summary-excerpt
 
 export interface SwarmBlackboardOptions {
   readonly limits?: Partial<SwarmBlackboardLimits>
@@ -149,8 +153,6 @@ export function swarmErrorText(err: unknown, maxChars = 200): string {
 }
 
 export const swarmClaimKey = (origin: string, module: string): string => `${origin}::${module}`
-const clip = (value: string): string =>
-  value.length > MAX_SUMMARY_CHARS ? `${value.slice(0, MAX_SUMMARY_CHARS)}…` : value
 
 export interface SwarmWorkUnit {
   readonly origin: string
@@ -158,6 +160,8 @@ export interface SwarmWorkUnit {
   readonly claimKey: string
   /** Host-authored brief of a `hyp/*` / `proto/*` unit (route-module units use the generic hunt brief). */
   readonly brief?: string
+  /** Route module of a `bp/*` unit's endpoint (binds the compiled sink dossier to the blueprint hunter). */
+  readonly routeModule?: string
 }
 
 /** Prefix of the streaming Code Auditor's Exploit Blueprint units (claimed ahead of every planned unit). */
@@ -194,25 +198,6 @@ export type SwarmBlueprintListener = (unit: SwarmWorkUnit, blueprint: SwarmExplo
 export const blueprintCanonicalKey = (
   b: Pick<SwarmExploitBlueprint, 'method' | 'endpoint' | 'vulnClass' | 'sinkFile'>,
 ): string => `${b.method.toUpperCase()} ${b.endpoint}|${b.vulnClass}|${b.sinkFile}`
-
-function blueprintBrief(b: SwarmExploitBlueprint): string {
-  const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
-  return [
-    `Exploit Blueprint (white-box Code Auditor, ${b.vulnClass}): ${b.method} ${b.endpoint} on ${b.origin} reaches ` +
-      `sink ${sink}.`,
-    b.authGap ? `Auth gap: ${clip(b.authGap)}` : '',
-    b.requestShape ? `Request shape: ${clip(b.requestShape)}` : '',
-    b.oracleId ? `Suggested oracle: ${b.oracleId}` : '',
-    b.rationale ? `Rationale: ${clip(b.rationale)}` : '',
-    isMissingAuthClass(b.vulnClass) || isMissingAuthClass(b.oracleId?.split(' ')[0])
-      ? `Confirm the handler with read_source, then submit ONE Mode D verify_finding({ script }); ${MISSING_AUTH_PROVE_RECIPE} ` +
-        'On reject follow its nextHint. complete() only after a verify_finding verdict.'
-      : 'Confirm the sink with read_source, prove it live with a control vs. variant run_sandbox_script, and submit the ' +
-        'scriptRunId to verify_finding; on reject follow its nextHint. complete() only after a verify_finding verdict.',
-  ]
-    .filter(Boolean)
-    .join('\n')
-}
 
 /** Prefix of the Tier-0 white-box sink-hypothesis units (one per sink family x route cluster). */
 export const SWARM_HYPOTHESIS_UNIT_PREFIX = 'hyp/'
@@ -253,9 +238,6 @@ const ENTRYPOINT_TRANSPORT: Readonly<Record<string, SwarmProtocolTransport>> = {
 export const sinkHypothesisTransport = (h: Pick<SwarmSinkHypothesisRef, 'entrypointKind'>) =>
   ENTRYPOINT_TRANSPORT[h.entrypointKind] ?? 'rest'
 
-/** A concrete static `k=v` dispatch-guard predicate in a request-shape hint (never a free `k=<expr>` param). */
-const DISPATCH_GUARD_RE = /[A-Za-z_]\w*=[^<\s,;]+/
-
 /**
  * Structural risk score of a sink hypothesis (higher first), lexicographic by construction: route evidence tier (exact
  * Phase-0 live route > same-space > cross-space projection > offline `template:<file>`), then the request-shape hint
@@ -270,7 +252,7 @@ export function sinkHypothesisRisk(
   >,
 ): number {
   const base = h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops)
-  const hint = !h.requestShapeHint ? 0 : DISPATCH_GUARD_RE.test(h.requestShapeHint) ? 2 : 1
+  const hint = requestShapeHintRank(h.requestShapeHint)
   return routeMatchTierOf(h) * 3 + hint + Math.floor((base / (base + 1)) * 1000) / 1000
 }
 
@@ -325,7 +307,9 @@ function planHypothesisUnits(
       (g.family === 'authentication' || g.kinds.has('missing_authentication')
         ? ` CWE-306: confirm the missing identity check with read_source, then submit ONE Mode D verify_finding({ script }) ` +
           `following the dossier request shape and guarded sibling; ${MISSING_AUTH_PROVE_RECIPE}`
-        : ''),
+        : g.family === 'expression_eval'
+          ? ` ${computeExprProveRecipe('ssti')}`
+          : ''),
   }))
 }
 
@@ -560,6 +544,7 @@ export class SwarmBlackboard {
       module,
       claimKey: swarmClaimKey(blueprint.origin, module),
       brief: blueprintBrief(blueprint),
+      routeModule: routeModuleOf(blueprint.endpoint),
     }
     this.emit({ kind: 'blueprint_enqueued', unit, blueprint })
     for (const cb of this.blueprintListeners) this.safely(() => cb(unit, blueprint))
@@ -632,7 +617,7 @@ export class SwarmBlackboard {
     const held = this.claims.get(key)
     if (!held || held.workerId !== workerId) return false
     this.claims.delete(key)
-    this.emit({ kind: 'work_released', claim: held, outcome: clip(outcome) })
+    this.emit({ kind: 'work_released', claim: held, outcome: clipSummary(outcome) })
     return true
   }
 
@@ -653,7 +638,7 @@ export class SwarmBlackboard {
   recordConfirmedFinding(finding: SwarmConfirmedFinding): boolean {
     if (this.findings.has(finding.findingId)) return false
     if (!this.admit('findings', this.findings.size, 'maxFindings')) return false
-    const stored = { ...finding, summary: clip(finding.summary) }
+    const stored = { ...finding, summary: clipSummary(finding.summary) }
     this.findings.set(finding.findingId, stored)
     this.visited.add(finding.origin)
     this.emit({ kind: 'finding_confirmed', finding: stored })
@@ -669,7 +654,7 @@ export class SwarmBlackboard {
   recordAntipattern(key: string, summary: string): SwarmAntipattern | null {
     const prev = this.antipatterns.get(key)
     if (!prev && !this.admit('antipatterns', this.antipatterns.size, 'maxAntipatterns')) return null
-    const next = { key, summary: clip(summary), count: (prev?.count ?? 0) + 1 }
+    const next = { key, summary: clipSummary(summary), count: (prev?.count ?? 0) + 1 }
     this.antipatterns.set(key, next)
     this.emit({ kind: 'antipattern_recorded', antipattern: next })
     return next
@@ -685,7 +670,9 @@ export class SwarmBlackboard {
       this.observations.shift()
       this.noteTruncation('observations', this.limits.maxObservations)
     }
-    const stored = observation.note ? { ...observation, note: clip(observation.note) } : observation
+    const stored = observation.note
+      ? { ...observation, note: clipSummary(observation.note) }
+      : observation
     this.observations.push(stored)
     this.visited.add(observation.origin)
     this.emit({ kind: 'observation_ingested', observation: stored })

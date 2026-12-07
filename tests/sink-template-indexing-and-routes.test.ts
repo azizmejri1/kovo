@@ -366,6 +366,51 @@ describe('template sinks: include budgets and truncation telemetry', () => {
     assert.equal(out.sites[0]!.entrypointFile, 'Chain/C0.xml')
   })
 
+  it('admits a same-mount sibling action serving an unindexed page of a known space (structural, clean-twin safe)', () => {
+    const files = {
+      ...VULN,
+      'pkg-ui/src/main/resources/SpaceB/Other.xml': page('SpaceB', 'Other', 'Hi'),
+    }
+    const livePaths = [
+      '/app/view/SpaceA/Home',
+      '/app/get/SpaceB/UnindexedWidget',
+      '/app/static/SpaceB/app.js',
+      '/app/get/Unknown/Page',
+      '/foreign/get/SpaceB/UnindexedWidget',
+    ]
+    const [h] = evalsOf(compileRepo(files, livePaths))
+    assert.equal(h?.operationKey, 'http:GET /app/view/SpaceA/DocEntry')
+    assert.equal(h?.routeMatchTier, 2)
+    const hint = h?.requestShapeHint ?? ''
+    assert.ok(hint.includes('alternate routes: /app/get/SpaceA/DocEntry'), hint)
+    assert.ok(!hint.includes('/app/static/') && !hint.includes('/foreign/'), hint)
+    const twin = evalsOf(compileRepo(files, ['/app/view/SpaceA/Home', '/app/get/Unknown/Page']))[0]
+    assert.ok(
+      !(twin?.requestShapeHint ?? '').includes('alternate routes'),
+      'an unknown space admits no sibling',
+    )
+  })
+
+  it('ranks alternate sibling actions by live support, not lexical order, under the route budget', () => {
+    const files = {
+      ...VULN,
+      'pkg-ui/src/main/resources/SpaceB/Other.xml': page('SpaceB', 'Other', 'Hi'),
+    }
+    const oneOffs = ['aaa', 'bbb', 'ccc', 'ddd'].map(v => `/app/${v}/SpaceB/Other`)
+    const raw = [1, 2, 3, 4].map(i => `/app/raw/SpaceB/Page${i}`)
+    const livePaths = ['/app/view/SpaceA/Home', ...oneOffs, ...raw]
+    const out = compileTemplateSites({ repoDir: repo(files), livePaths })
+    const site = out.sites.find(s => s.kind === 'template_expression_eval')
+    assert.equal(site?.operationKey, 'http:GET /app/view/SpaceA/DocEntry')
+    assert.ok(
+      site?.requestShapeHint?.includes('alternate routes: /app/raw/SpaceA/DocEntry'),
+      site?.requestShapeHint ?? '',
+    )
+    assert.ok(TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate < oneOffs.length + 2)
+    assert.equal(out.bindTruncated, true)
+    assert.equal(compileRepo(files, livePaths).templateBindTruncated, true)
+  })
+
   it('more matching live routes than maxLiveRoutesPerTemplate reports truncation', () => {
     const verbs = ['get', 'view', 'edit', 'save', 'preview']
     const many = verbs.map(v => `/app/${v}/SpaceA/DocEntry`)

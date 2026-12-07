@@ -53,6 +53,7 @@ import {
   isHypothesisUnitModule,
   isProtocolUnitModule,
   sinkHypothesisTransport,
+  SWARM_BLUEPRINT_UNIT_PREFIX,
   swarmErrorText,
   type SwarmProtocolCluster,
   type SwarmProtocolTransport,
@@ -70,6 +71,8 @@ import {
 import { splitTextOnlyTurn, SWARM_IDLE_TURN_NUDGE } from './swarm-text-only-turn.ts'
 import { createVerifyNonProgressTracker } from './swarm-verify-non-progress.ts'
 import {
+  EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE,
+  isExpressionEvalHypothesisUnit,
   isMissingAuthHypothesisUnit,
   MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE,
   renderModuleFocusLeads,
@@ -84,7 +87,17 @@ export interface SwarmWorkerFocus {
   readonly origin: string
   readonly module: string
   readonly claimKey?: string
+  /** `bp/*` blueprint unit: its endpoint's route module (selects the compiled sink dossier). */
+  readonly routeModule?: string
 }
+
+/** Hunter focus of a claimed work unit (forwards a `bp/*` unit's endpoint route module to its sink dossier). */
+export const swarmUnitFocus = (unit: SwarmWorkUnit, claimKey: string): SwarmWorkerFocus => ({
+  origin: unit.origin,
+  module: unit.module,
+  claimKey,
+  ...(unit.routeModule ? { routeModule: unit.routeModule } : {}),
+})
 
 export interface SwarmWorkerSpec {
   readonly workerId: string
@@ -301,15 +314,18 @@ export function buildSwarmHunterPrompt(
   const focus = spec.focus ? `Focus: ${spec.focus.module} on ${spec.focus.origin}.` : ''
   const hypothesisUnit = spec.focus !== undefined && isHypothesisUnitModule(spec.focus.module)
   const protocolUnit = spec.focus !== undefined && isProtocolUnitModule(spec.focus.module)
+  const blueprintUnit = spec.focus?.module.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX) === true
   const leads =
-    spec.focus && !hypothesisUnit && !protocolUnit
+    spec.focus && !hypothesisUnit && !protocolUnit && !blueprintUnit
       ? renderModuleFocusLeads(knowledge, spec.focus)
       : ''
   const dossier = spec.focus ? buildUnitSinkDossier(knowledge, spec.focus) : null
   const rule = hypothesisUnit
     ? isMissingAuthHypothesisUnit(spec.focus!.module)
       ? MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE
-      : HYPOTHESIS_UNIT_KICKOFF_RULE
+      : isExpressionEvalHypothesisUnit(spec.focus!.module)
+        ? EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE
+        : HYPOTHESIS_UNIT_KICKOFF_RULE
     : protocolUnit
       ? PROTOCOL_UNIT_KICKOFF_RULE
       : spec.focus
