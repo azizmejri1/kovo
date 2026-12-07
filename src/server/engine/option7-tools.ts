@@ -18,6 +18,7 @@ import {
 } from '../protocol/index.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
+import type { ArmedExchangeIndex } from './armed-exchange-index.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import {
   assertPersonaOriginScope,
@@ -140,6 +141,8 @@ export interface Option7ToolContext {
   readonly ledger: ResourceIsolationLedger
   readonly vault: Map<string, { value: string; transport: GridCapabilityTransport }>
   readonly exchanges: ArmedExchangeRecord[]
+  /** O(1) `exchangeId` / `hostExchangeId` -> record index over `exchanges` (resolve refs here, never by linear scan). */
+  readonly exchangeIndex: ArmedExchangeIndex
   readonly capabilityNodes: CapabilityNodeRecord[]
   readonly scriptRunExchanges: Map<string, readonly string[]>
   readonly exchangeArm?: NonProbeArm

@@ -14,7 +14,8 @@ import {
 } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
 import { ArmedExchangeIndex } from '../src/server/engine/armed-exchange-index.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
-import type { ArmedExchangeRecord } from '../src/server/engine/option7-tools.ts'
+import { executeInspectExchange } from '../src/server/engine/option7-tool-executors.ts'
+import { parseResponseJson, type ArmedExchangeRecord } from '../src/server/engine/option7-tools.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { hydrateWireCatalogFromStoredExchanges } from '../src/server/engine/run-world-state.ts'
 import { runStaticObligationSweep } from '../src/server/engine/static-obligation-sweep.ts'
@@ -297,4 +298,52 @@ test('ArmedExchangeIndex resolves references exactly like the first-match linear
       ref,
     )
   }
+})
+
+test('inspect_exchange resolves exchange references through the session exchange index', () => {
+  const index = new ArmedExchangeIndex()
+  const rec: ArmedExchangeRecord = {
+    ...{ exchangeId: 'ex_5', hostExchangeId: 'hx-5', seq: 5, origin: LOCAL },
+    ...{ method: 'GET', path: '/api/docs/d-5', status: 200, personaId: 'org-a:owner' },
+  }
+  index.add(rec)
+  // The append log is deliberately empty: only the O(1) index can resolve the alias to its record.
+  const ctx = { exchanges: [], exchangeIndex: index } as unknown as Parameters<
+    typeof executeInspectExchange
+  >[0]
+  const spilledIds: string[] = []
+  const spill = (id: string) => {
+    spilledIds.push(id)
+    return id === 'hx-5'
+      ? {
+          ...{
+            method: 'GET',
+            path: '/api/docs/d-5',
+            origin: LOCAL,
+            status: 200,
+            principalId: 'org-a:owner',
+          },
+          ...{
+            responseHeaders: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: 'd-5' }),
+          },
+        }
+      : undefined
+  }
+  const out = JSON.parse(
+    executeInspectExchange(ctx, { exchangeId: 'hx-5' }, parseResponseJson, spill),
+  ) as {
+    exchangeId?: string
+    principalId?: string
+  }
+  assert.equal(out.exchangeId, 'ex_5')
+  assert.equal(out.principalId, 'org-a:owner')
+  assert.deepEqual(spilledIds, ['hx-5'])
+  const unknown = executeInspectExchange(
+    ctx,
+    { exchangeId: 'never-recorded' },
+    parseResponseJson,
+    spill,
+  )
+  assert.match(unknown, /UNKNOWN_EXCHANGE_ID/)
 })

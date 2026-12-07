@@ -20,6 +20,7 @@ import {
   resolveReproducerCaptureSteps,
   type CapturedForkSources,
 } from '../src/server/engine/captured-fork-source.ts'
+import { ArmedExchangeIndex } from '../src/server/engine/armed-exchange-index.ts'
 import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { createLiveEntityFactory } from '../src/server/engine/live-adapters.ts'
 import { executeInspectExchange } from '../src/server/engine/option7-tool-executors.ts'
@@ -415,7 +416,11 @@ test('inspect_exchange falls back to the durable run exchange record on a body-r
     status: 200,
     personaId: 'vic',
   }
-  const ctx = { exchanges: [ring] } as unknown as Parameters<typeof executeInspectExchange>[0]
+  const exchangeIndex = new ArmedExchangeIndex()
+  exchangeIndex.add(ring as unknown as Parameters<ArmedExchangeIndex['add']>[0])
+  const ctx = { exchanges: [ring], exchangeIndex } as unknown as Parameters<
+    typeof executeInspectExchange
+  >[0]
   const spilled = (id: string) =>
     id === 'hx-old' || id === 'hx-evicted'
       ? {
