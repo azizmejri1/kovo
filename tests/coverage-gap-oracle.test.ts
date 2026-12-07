@@ -105,6 +105,44 @@ describe('paired candidate parsing + triangulation', () => {
   })
 })
 
+describe('canonical taxonomy triangulation', () => {
+  it('pairs synonym vulnClass / sinkFamily spellings from the two auditors on one canonical key', () => {
+    const fable = oracle.parseAuditCandidates(
+      fenced([cand({ vulnClass: 'ssrf', sinkFamily: 'http_client_fetch' })]),
+    ).candidates
+    const opus = oracle.parseAuditCandidates(
+      fenced([
+        cand({ vulnClass: 'server_side_request_forgery', sinkFamily: 'outbound_http_fetch' }),
+      ]),
+    ).candidates
+    const out = oracle.triangulateCandidates({ fable, opus })
+    assert.equal(out.length, 1)
+    assert.equal(out[0].agreement, 'paired')
+    assert.equal(out[0].key, 'app/controllers/orders.rb:OrdersController#show:ssrf')
+    assert.equal(out[0].vulnClass, 'ssrf')
+    assert.equal(out[0].sinkFamily, 'outbound_http_fetch')
+  })
+
+  it('canonicalizes raw (unvalidated) candidates inside triangulation too', () => {
+    const out = oracle.triangulateCandidates({
+      fable: [cand({ vulnClass: 'insecure_direct_object_reference' })],
+      opus: [cand({ vulnClass: 'broken_object_level_authorization', sinkFamily: 'file_read' })],
+    })
+    assert.equal(out.length, 1)
+    assert.equal(out[0].agreement, 'paired')
+    assert.equal(out[0].vulnClass, 'idor')
+  })
+
+  it('keeps unknown snake_case codes and embeds the canonical enums in the auditor contract', () => {
+    const v = oracle.validateCandidate(cand({ vulnClass: 'idor_read', sinkFamily: 'orm_lookup' }))
+    assert.equal(v.candidate.vulnClass, 'idor_read')
+    assert.equal(v.candidate.sinkFamily, 'orm_lookup')
+    const prompt = oracle.buildCandidateAuditPrompt({ system: 'S', cohort: 'train' })
+    assert.ok(prompt.includes('ssrf') && prompt.includes('outbound_http_fetch'))
+    assert.ok(!prompt.includes('server_side_request_forgery'))
+  })
+})
+
 describe('2x cold-boot + patch-diff promotion gate', () => {
   const [candidate] = oracle.triangulateCandidates({ fable: [cand()], opus: [cand()] })
   const check = (receipt: unknown) =>

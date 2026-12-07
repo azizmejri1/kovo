@@ -22,6 +22,11 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import {
+  CANONICAL_SINK_FAMILIES,
+  CANONICAL_VULN_CLASSES,
+  canonicalizeVulnClass,
+} from './coverage-gap-types.mjs'
 import { fail, isObj } from './fingerprint-ledger.mjs'
 import {
   assertOfflineAuditAllowed,
@@ -63,11 +68,24 @@ const STAGE_TASKS = Object.freeze({
   ],
 })
 
+/**
+ * Auditor output contract for the taxonomy fields: the exact canonical enum lists, so paired auditors
+ * (Fable 5.2 + Opus 5.5) emit identical keys and triangulate / cluster without synonym splits.
+ */
+export const TAXONOMY_OUTPUT_CONTRACT = Object.freeze([
+  '"vulnClass" MUST be one of these canonical codes when any fits:',
+  `${CANONICAL_VULN_CLASSES.join(', ')}.`,
+  '"sinkFamily" MUST be one of these canonical codes when any fits:',
+  `${CANONICAL_SINK_FAMILIES.join(', ')}.`,
+  'Only when none fits, use a new short snake_case code; never a synonym of a listed code.',
+])
+
 /** Secret-free gap tuple: code-shaped fields only; `count` must be a non-negative integer. */
 function sanitizeGap(gap) {
   if (!isObj(gap)) throw fail('--gap: expected a JSON object')
   const out = {}
   for (const k of GAP_CODE_FIELDS) if (gap[k] !== undefined) out[k] = sanitizeCode(gap[k])
+  if (out.vulnClass) out.vulnClass = sanitizeCode(canonicalizeVulnClass(out.vulnClass))
   if (!out.vulnClass || !out.reasonCode)
     throw fail('--gap: needs `vulnClass` and `reasonCode` codes')
   if (gap.count !== undefined) {

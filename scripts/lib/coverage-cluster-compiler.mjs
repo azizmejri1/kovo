@@ -34,6 +34,7 @@ import {
   COVERAGE_CLUSTER_SCHEMA,
   GAP_DIFF_SCHEMA,
   LOSS_STAGES,
+  canonicalizeSinkFamily,
   cvssOf,
   dominant,
   findLeaks,
@@ -131,7 +132,10 @@ export function classifyGroundTruthLoss(gtEntry, funnelSnapshot) {
       method: outMethod,
       pathTemplate:
         template ?? firstTemplate ?? (gtEntry.pathTemplate === undefined ? 'none' : 'redacted'),
-      sinkFamily: code(gtEntry.sinkFamily ?? sinkFamilyOf(gtEntry.vulnClass), 'other'),
+      sinkFamily: code(
+        canonicalizeSinkFamily(gtEntry.sinkFamily ?? sinkFamilyOf(gtEntry.vulnClass)),
+        'other',
+      ),
     }
     const check = validateGapDiffRecord(rec)
     if (!check.ok) throw fail(`internal gap-diff record invalid: ${check.errors.join(',')}`, 2)
@@ -235,11 +239,13 @@ export function compileCoverageClusters(lossRecords, opts = {}) {
     const v = validateGapDiffRecord(r)
     if (!v.ok) throw fail(`lossRecords[${i}] invalid: ${v.errors.join(',')}`)
   })
+  // Synonym sink families (`http_client_fetch` vs `outbound_http_fetch`) must share one cluster key.
+  const records = lossRecords.map(r => ({ ...r, sinkFamily: canonicalizeSinkFamily(r.sinkFamily) }))
 
   const stageCounts = Object.fromEntries([...LOSS_STAGES, CONVERTED].map(s => [s, 0]))
   const groups = new Map()
   let unlocatable = 0
-  for (const r of lossRecords) {
+  for (const r of records) {
     stageCounts[r.failedStage] += 1
     if (r.failedStage === CONVERTED) continue
     if (r.reasonCode === UNLOCATABLE) {

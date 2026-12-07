@@ -293,6 +293,48 @@ describe('compileCoverageClusters', () => {
     ])
   })
 
+  it('clusters synonym sink families across apps under one canonical sinkFamily key', () => {
+    const loss = (repo: string, sinkFamily: string) => ({
+      schema: 'kovo.gap-diff/v1',
+      fingerprint: `gt-${repo}`,
+      repo,
+      vulnClass: 'ssrf',
+      cvss: 8,
+      failedStage: 'S3_PREFLIGHT_REJECT',
+      reasonCode: 'premise_gap',
+      oracleId: 'oob_callback',
+      method: 'POST',
+      pathTemplate: '/api/webhooks',
+      sinkFamily,
+    })
+    const report = compiler.compileCoverageClusters([
+      loss('acme-shop', 'http_client_fetch'),
+      loss('beta-crm', 'outbound_http_fetch'),
+      loss('gamma-wiki', 'HTTP-Client-Request'),
+    ])
+    assert.deepEqual(types.validateCoverageClusterReport(report).errors, [])
+    assert.equal(report.singleAppDiagnostics.length, 0)
+    assert.equal(report.actionableClusters.length, 1)
+    const [c] = report.actionableClusters
+    assert.equal(c.sinkFamily, 'outbound_http_fetch')
+    assert.equal(c.distinctAppsCount, 3)
+    assert.ok(c.clusterId.includes(':outbound_http_fetch:'))
+    assert.ok(c.exemplars.every((e: any) => e.sinkFamily === 'outbound_http_fetch'))
+  })
+
+  it('canonicalizes known taxonomy synonyms and preserves unknown snake_case codes', () => {
+    assert.equal(types.canonicalizeVulnClass('server_side_request_forgery'), 'ssrf')
+    assert.equal(types.canonicalizeVulnClass('Insecure-Direct-Object-Reference'), 'idor')
+    assert.equal(types.canonicalizeVulnClass('broken_object_level_authorization'), 'idor')
+    assert.equal(types.canonicalizeVulnClass('idor_read'), 'idor_read')
+    assert.equal(types.canonicalizeSinkFamily('file_read'), 'filesystem_read')
+    assert.equal(types.canonicalizeSinkFamily('http_client_request'), 'outbound_http_fetch')
+    assert.equal(types.canonicalizeSinkFamily('graphql_resolver'), 'graphql_resolver')
+    assert.equal(types.canonicalizeSinkFamily(undefined), '')
+    for (const c of types.CANONICAL_VULN_CLASSES) assert.equal(types.canonicalizeVulnClass(c), c)
+    for (const c of types.CANONICAL_SINK_FAMILIES) assert.equal(types.canonicalizeSinkFamily(c), c)
+  })
+
   it('refuses minApps < 2 and invalid loss records', () => {
     assert.throws(() => compiler.compileCoverageClusters([], { minApps: 1 }), /minApps/)
     assert.throws(

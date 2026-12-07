@@ -273,3 +273,159 @@ export function leadingCode(reason) {
     typeof reason === 'string' ? /^([a-z][a-z0-9_.-]{2,63})(?=$|[:\s(])/.exec(reason.trim()) : null
   return m ? m[1] : null
 }
+
+/* ---------------- canonical coverage taxonomy ---------------- */
+
+/**
+ * Canonical `vulnClass` codes. Auditor models emit free-form synonyms for the same class; every
+ * pipeline stage keys on `canonicalizeVulnClass()` so paired triangulation and cross-app clusters
+ * never split on spelling. Unknown snake_case codes pass through unchanged (never dropped).
+ */
+export const CANONICAL_VULN_CLASSES = Object.freeze([
+  'idor',
+  'bfla',
+  'tenant_isolation',
+  'privilege_escalation',
+  'mass_assignment',
+  'missing_authentication',
+  'broken_authentication',
+  'csrf',
+  'sqli',
+  'nosql_injection',
+  'command_injection',
+  'ssti',
+  'xxe',
+  'ldap_injection',
+  'insecure_deserialization',
+  'xss',
+  'ssrf',
+  'open_redirect',
+  'path_traversal',
+  'unrestricted_file_upload',
+  'race_condition',
+  'business_logic',
+])
+
+/** Canonical `sinkFamily` codes (the concrete sink the weakness reaches). */
+export const CANONICAL_SINK_FAMILIES = Object.freeze([
+  'object_lookup',
+  'authorization_check',
+  'authentication_check',
+  'session_token',
+  'sql_query',
+  'nosql_query',
+  'os_command',
+  'template_render',
+  'xml_parse',
+  'ldap_query',
+  'deserialization',
+  'html_render',
+  'outbound_http_fetch',
+  'redirect',
+  'filesystem_read',
+  'filesystem_write',
+  'file_upload',
+  'object_storage_access',
+])
+
+/** Exact known synonym -> canonical code (keys are already in `normalizeTaxonomyCode` form). */
+const VULN_CLASS_SYNONYMS = Object.freeze({
+  insecure_direct_object_reference: 'idor',
+  insecure_direct_object_references: 'idor',
+  broken_object_level_authorization: 'idor',
+  bola: 'idor',
+  broken_function_level_authorization: 'bfla',
+  cross_tenant_access: 'tenant_isolation',
+  tenant_isolation_bypass: 'tenant_isolation',
+  mass_assign: 'mass_assignment',
+  overposting: 'mass_assignment',
+  missing_auth: 'missing_authentication',
+  missing_authn: 'missing_authentication',
+  unauthenticated_access: 'missing_authentication',
+  cross_site_request_forgery: 'csrf',
+  sql_injection: 'sqli',
+  nosqli: 'nosql_injection',
+  os_command_injection: 'command_injection',
+  cmdi: 'command_injection',
+  shell_injection: 'command_injection',
+  server_side_template_injection: 'ssti',
+  template_injection: 'ssti',
+  xml_external_entity: 'xxe',
+  xml_external_entities: 'xxe',
+  xml_external_entity_injection: 'xxe',
+  unsafe_deserialization: 'insecure_deserialization',
+  deserialization: 'insecure_deserialization',
+  cross_site_scripting: 'xss',
+  server_side_request_forgery: 'ssrf',
+  unvalidated_redirect: 'open_redirect',
+  url_redirection: 'open_redirect',
+  directory_traversal: 'path_traversal',
+  file_path_traversal: 'path_traversal',
+  arbitrary_file_upload: 'unrestricted_file_upload',
+  unrestricted_upload: 'unrestricted_file_upload',
+  toctou: 'race_condition',
+  business_logic_flaw: 'business_logic',
+})
+
+const SINK_FAMILY_SYNONYMS = Object.freeze({
+  orm_object_lookup: 'object_lookup',
+  db_object_lookup: 'object_lookup',
+  record_lookup: 'object_lookup',
+  sql_execution: 'sql_query',
+  raw_sql_query: 'sql_query',
+  sql_exec: 'sql_query',
+  nosql_find: 'nosql_query',
+  command_execution: 'os_command',
+  shell_exec: 'os_command',
+  shell_command: 'os_command',
+  process_spawn: 'os_command',
+  template_rendering: 'template_render',
+  server_side_template: 'template_render',
+  xml_parser: 'xml_parse',
+  xml_parsing: 'xml_parse',
+  object_deserialization: 'deserialization',
+  unsafe_deserialization: 'deserialization',
+  html_output: 'html_render',
+  html_response: 'html_render',
+  outbound_http_request: 'outbound_http_fetch',
+  http_client_fetch: 'outbound_http_fetch',
+  http_client_request: 'outbound_http_fetch',
+  http_fetch: 'outbound_http_fetch',
+  url_fetch: 'outbound_http_fetch',
+  server_side_fetch: 'outbound_http_fetch',
+  http_redirect: 'redirect',
+  url_redirect: 'redirect',
+  file_read: 'filesystem_read',
+  fs_read: 'filesystem_read',
+  file_system_read: 'filesystem_read',
+  local_file_read: 'filesystem_read',
+  file_write: 'filesystem_write',
+  fs_write: 'filesystem_write',
+  file_system_write: 'filesystem_write',
+  upload_handler: 'file_upload',
+  object_storage_key: 'object_storage_access',
+  object_storage_read: 'object_storage_access',
+  s3_object_key: 'object_storage_access',
+})
+
+/** Lower-case, trimmed, whitespace/hyphen runs -> `_` (non-strings -> ''). */
+export function normalizeTaxonomyCode(value) {
+  return typeof value === 'string'
+    ? value
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_')
+    : ''
+}
+
+/** Known synonym -> canonical `vulnClass`; any other code is returned normalized, never dropped. */
+export function canonicalizeVulnClass(value) {
+  const v = normalizeTaxonomyCode(value)
+  return Object.hasOwn(VULN_CLASS_SYNONYMS, v) ? VULN_CLASS_SYNONYMS[v] : v
+}
+
+/** Known synonym -> canonical `sinkFamily`; any other code is returned normalized, never dropped. */
+export function canonicalizeSinkFamily(value) {
+  const v = normalizeTaxonomyCode(value)
+  return Object.hasOwn(SINK_FAMILY_SYNONYMS, v) ? SINK_FAMILY_SYNONYMS[v] : v
+}

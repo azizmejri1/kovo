@@ -20,6 +20,8 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { TAXONOMY_OUTPUT_CONTRACT } from './audit-prompt-builder.mjs'
+import { canonicalizeSinkFamily, canonicalizeVulnClass } from './coverage-gap-types.mjs'
 import { fail, fingerprintOf, isObj } from './fingerprint-ledger.mjs'
 import { upsertGroundTruthRecord, validateGroundTruthRecord } from './ground-truth-schema.mjs'
 
@@ -47,6 +49,7 @@ const CANDIDATE_TASK = [
   '"line": positive integer, "symbol": enclosing function or handler name,',
   '"routeShape": "METHOD /path/{param}" template or null, "expectedCvssMin": number 0-10,',
   '"controlHypothesis": one sentence naming the missing or bypassable control}.',
+  ...TAXONOMY_OUTPUT_CONTRACT,
 ]
 
 /** Candidate-audit prompt; `frame` = `{ system, cohort }` from the firewall-checked prompt builder. */
@@ -69,8 +72,9 @@ const isRelPath = f =>
 export function validateCandidate(raw) {
   if (!isObj(raw)) return { ok: false, errors: ['not_an_object'] }
   const errors = []
-  const vulnClass = typeof raw.vulnClass === 'string' ? raw.vulnClass.trim().toLowerCase() : ''
-  const sinkFamily = typeof raw.sinkFamily === 'string' ? raw.sinkFamily.trim().toLowerCase() : ''
+  // Canonical taxonomy keys: model synonyms (`server_side_request_forgery`) collapse to one code.
+  const vulnClass = canonicalizeVulnClass(raw.vulnClass)
+  const sinkFamily = canonicalizeSinkFamily(raw.sinkFamily)
   const file = typeof raw.file === 'string' ? raw.file.trim().replace(/^\.\//, '') : ''
   const symbol = typeof raw.symbol === 'string' ? raw.symbol.trim() : ''
   const route = raw.routeShape
@@ -134,14 +138,20 @@ export function parseAuditCandidates(text) {
 }
 
 /**
- * Dedup + triangulate per-model candidate lists (`{ fable: [...], opus: [...] }`). Same key ->
+ * Dedup + triangulate per-model candidate lists (`{ fable: [...], opus: [...] }`) on canonical
+ * `vulnClass` / `sinkFamily` codes (synonyms from either model share one key). Same key ->
  * one merged candidate: lowest line, conservative (lowest) CVSS floor, first non-null route shape.
  * Output order: paired before single, then by key (deterministic).
  */
 export function triangulateCandidates(byModel) {
   const merged = new Map()
   for (const source of Object.keys(AUDIT_MODELS)) {
-    for (const c of byModel?.[source] ?? []) {
+    for (const raw of byModel?.[source] ?? []) {
+      const c = {
+        ...raw,
+        vulnClass: canonicalizeVulnClass(raw.vulnClass),
+        sinkFamily: canonicalizeSinkFamily(raw.sinkFamily),
+      }
       const key = candidateKey(c)
       const prev = merged.get(key)
       if (!prev) {
