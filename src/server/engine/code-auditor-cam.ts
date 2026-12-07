@@ -21,6 +21,7 @@ import {
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
+import type { CodeAuditorBackendRuntime } from './code-auditor-backend.ts'
 import type { AdmittedBlueprint, BlueprintAdmission } from './code-auditor-emit.ts'
 import { RELATION_LENS_IDS } from './code-auditor-lenses.ts'
 import {
@@ -55,6 +56,8 @@ export interface CodeAuditorRuntime {
   /** The raw reasoning-pool driver on the auditor surface (mission workers never inherit shard prompt wrappers). */
   readonly driver?: CodeAuditorTurnDriver
   readonly skeptic?: SkepticLlmPort
+  /** Dual-role frontier backend (`code-auditor-backend.ts`); absent => every mission rides `driver` (default). */
+  readonly backend?: CodeAuditorBackendRuntime
   readonly fetchText?: OnDemandFetchText
   readonly runBudgetUsd?: number
   readonly spentUsd?: () => number
@@ -281,6 +284,7 @@ export async function runCamScheduler(
     missionUsdCap: Number.isFinite(runBudgetUsd) ? missionUsdCap(runBudgetUsd) : null,
     missionTurnCap: Number.isFinite(turnCap) ? turnCap : null,
     skepticGate: runtime.skeptic ? CODE_AUDITOR_SKEPTIC_BOUNDS.timeoutMs : null,
+    backend: runtime.backend?.kind ?? 'default',
   })
   // Blueprint-queue depth (backpressure): enqueued `bp/*` units not yet claimed by a hunter.
   const pending = new Set<string>()
