@@ -237,3 +237,115 @@ export function resolvePreSwarmWallclockCeiling(windowMs: number): PreSwarmWallc
   const window = Math.max(0, Math.floor(windowMs))
   return { ceilingMs: Math.floor(window * PRE_SWARM_MAX_WALLCLOCK_FRACTION), windowMs: window }
 }
+
+/**
+ * C29 W0A 4-lane fair-share hunter scheduler (`engine/swarm-lane-scheduler.ts`): weighted deficit round-robin shares of
+ * the `hyp/*` (every structural priority tier, ordered SPT desc), `bp/*`, `autorize/*` and sweep (everything else)
+ * lanes. An empty lane's share is redistributed to the non-empty lanes (work stealing). Shares sum to 1.
+ */
+export const SWARM_LANE_SHARES = Object.freeze({
+  hyp: 0.4,
+  bp: 0.3,
+  autorize: 0.18,
+  sweep: 0.12,
+} as const)
+
+/**
+ * C29 W0A finite work-class turn leases (`engine/swarm-turn-leases.ts`, replacing the CRUD-only unit turn cap and the
+ * open-ended hunter lease). Every unit gets its work class's base lease plus at most ONE `progressRenewalTurns` renewal
+ * (on a kernel confirmation or a novel cross-actor anomaly); `maxConsecutiveNonConfirmingVerify` non-confirming
+ * `verify_finding` verdicts in a row trip the unit-wide circuit breaker. Never silent: every yield is counted on
+ * `swarm.scheduler.lease_yielded`.
+ */
+export const SWARM_WORK_CLASS_LEASES = Object.freeze({
+  hypHighSpt: 30,
+  hyp: 24,
+  bp: 20,
+  scout: 18,
+  autorize: 16,
+  proto: 18,
+  rest: 14,
+  siblingSweep: 12,
+  progressRenewalTurns: 10,
+  maxConsecutiveNonConfirmingVerify: 6,
+} as const)
+
+/** Run-window fraction past which active hunters receive the wind-down preemption signal (finish, never start). */
+export const SWARM_HUNTER_WIND_DOWN_RUN_FRACTION = 0.8
+
+/**
+ * C29 W0A burn-rate pacer (`resolveBurnRatePoolWidth`): while observed spend lags the paced target burn (`targetUsd`,
+ * capped by the run budget, spread linearly over the run window) by more than `lagRatio` and the provider 429 rate is
+ * `0`, the active pool widens by `stepSlots` up to `maxWidth`, never past the `LlmConcurrencyGovernor` limit.
+ */
+export const SWARM_BURN_RATE_PACER = Object.freeze({
+  targetUsd: 8,
+  maxWidth: 32,
+  stepSlots: 4,
+  lagRatio: 0.85,
+} as const)
+
+/**
+ * C30 W0 Code Auditor mission pool: `governorShare` of the LLM governor limit, clamped to `[minSlots, maxSlots]`, with
+ * queue hysteresis (grow one slot while queued missions exceed `queueHighWaterFactor` x active slots, shrink one while
+ * they fall below `queueLowWaterFactor` x active slots). Each mission runs at most `missionMaxTurns` turns and must
+ * read `missionMinReadFraction` of its call-chain pack before emitting; one root cause mints at most
+ * `maxBlueprintsPerRootCause` blueprints.
+ */
+export const CODE_AUDITOR_POOL_BOUNDS = Object.freeze({
+  minSlots: 2,
+  maxSlots: 8,
+  governorShare: 0.3,
+  missionMaxTurns: 24,
+  missionMinReadFraction: 0.75,
+  queueHighWaterFactor: 2,
+  queueLowWaterFactor: 1,
+  maxBlueprintsPerRootCause: 3,
+} as const)
+
+export interface AuditorPoolConcurrencyInput {
+  /** Current `LlmConcurrencyGovernor` in-flight limit. */
+  readonly governorLimit: number
+  /** Missions waiting for an auditor slot. */
+  readonly queuedMissions: number
+  /** Auditor slots currently active (defaults to `minSlots`). */
+  readonly activeSlots?: number
+}
+
+export interface AuditorPoolConcurrency {
+  readonly slots: number
+  /** Governor-share cap in `[minSlots, maxSlots]`. */
+  readonly cap: number
+  readonly reason: 'grow' | 'shrink' | 'hold' | 'capped'
+}
+
+/** Code Auditor mission pool width with queue hysteresis (see `CODE_AUDITOR_POOL_BOUNDS`). Pure. */
+export function resolveAuditorPoolConcurrency(
+  input: AuditorPoolConcurrencyInput,
+): AuditorPoolConcurrency {
+  const b = CODE_AUDITOR_POOL_BOUNDS
+  const share = Math.floor(nonNegInt(input.governorLimit) * b.governorShare)
+  const cap = Math.max(b.minSlots, Math.min(b.maxSlots, share))
+  const active = Math.max(b.minSlots, Math.min(cap, nonNegInt(input.activeSlots ?? b.minSlots)))
+  const queued = nonNegInt(input.queuedMissions)
+  if (queued > active * b.queueHighWaterFactor) {
+    return active < cap
+      ? { slots: active + 1, cap, reason: 'grow' }
+      : { slots: cap, cap, reason: 'capped' }
+  }
+  if (queued < active * b.queueLowWaterFactor && active > b.minSlots)
+    return { slots: active - 1, cap, reason: 'shrink' }
+  return { slots: active, cap, reason: 'hold' }
+}
+
+/**
+ * C29 W0A resource-grouped Autorize unit coalescing (`planAutorizeWorkUnits`): single-op Tier-0 dossiers group by
+ * `(origin, transport, resourcePrefix)` (the first `resourcePrefixDepth` static path segments) into units of
+ * `[minOpsPerUnit, maxOpsPerUnit]` operations; sparse resource groups of one origin x transport pool together. Never
+ * lossy: every operation keeps its full dossier block in exactly one unit brief.
+ */
+export const SWARM_AUTORIZE_COALESCE = Object.freeze({
+  minOpsPerUnit: 4,
+  maxOpsPerUnit: 8,
+  resourcePrefixDepth: 2,
+} as const)

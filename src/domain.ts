@@ -24,7 +24,7 @@ export const maxBudgetRequests = 250_000
 export const defaultMaxRpsPerOrigin = 10
 export const maxRpsPerOriginCeiling = 200
 export const defaultWorkerConcurrency = 6
-export const maxWorkerConcurrency = 16
+export const maxWorkerConcurrency = 32
 
 export const capabilityTiers = [0, 1, 2, 3] as const
 export type CapabilityTier = typeof capabilityTiers[number]
