@@ -65,6 +65,7 @@ import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RE
 import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
 import { mergeFailureDetail, resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
 import { runMergeStream, runPreGateOxfmtAll, withMergeLock } from './lib/kovo-dispatch-results.mjs'
+import { branchStartTip, rescueWipSubject, withSeamContractPreamble } from './lib/kovo-dispatch-velocity.mjs'
 import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
 import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
 import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
@@ -113,7 +114,7 @@ export const USAGE = `Usage:
   node scripts/kovo-dispatch.mjs --stream <name> --prompt-file <path> [--model opus|fable]
       [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge | --enqueue-merge]
       [--kernel-review] [--preflight-review] [--timeout-sec <n>] [--dry-run] [--target-mirror <dir>] [--job-kind <kind>]
-      [--lane <lane>]
+      [--lane <lane>] [--no-seam-preamble]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
       [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
       [--target-branch <ref> [--promote-main]] [--preflight-review] [--enqueue-merge]
@@ -155,6 +156,8 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
                          fast tests, conflict / moved main) rebase agents/<stream> onto main and re-dispatch a
                          focused repair worker on the same local worktree, then re-merge, up to n times
                          (default ${DEFAULT_AUTO_REPAIR} with --auto-merge; 0 disables). Red main / R3-05 kernel review never repair.
+                         BLOCKED_OPUS_REVIEW with structured P0 findings repairs at most once (else it stops).
+  --no-seam-preamble     Do not append the 8-Rule seam-contract checklist to implement briefs.
   --kernel-review        implement jobs that exit 0 and touch scripts/kernel-manifest.json files: a fresh
                          independent claude-opus-5-5 session runs the R3-05 review on agents/<stream>, then
                          check-kernel-review.ts (--base main and --fail-on-pending) must pass, else the job
@@ -254,7 +257,7 @@ function normalizeTargetMirror(dir, mode, { baseDir, where, stream }) {
 const SINGLE_FLAGS = { '--stream': 'stream', '--prompt-file': 'promptFile', '--model': 'model', '--mode': 'mode', '--out': 'out' }
 Object.assign(SINGLE_FLAGS, { '--target-mirror': 'targetMirror', '--job-kind': 'jobKind', '--lane': 'lane' })
 const BOOL_FLAGS = { '--dry-run': 'dryRun', '--auto-merge': 'autoMerge', '--kernel-review': 'kernelReview' }
-Object.assign(BOOL_FLAGS, { '--promote-main': 'promoteMain' }, PREMERGE_FLAGS)
+Object.assign(BOOL_FLAGS, { '--promote-main': 'promoteMain', '--no-seam-preamble': 'noSeamPreamble' }, PREMERGE_FLAGS)
 
 function intFlag(flag, v, min, max) {
   if (!/^\d{1,7}$/.test(v) || Number(v) < min || Number(v) > max) {
@@ -507,7 +510,7 @@ function resumeFor(branch, ctx, remoteEligible) {
 
 /** Pure plan for one job. `prompt` is the brief text. */
 export function buildJobPlan(job, ctx, opts = {}) {
-  const { prompt, pool = 'auto', autoMerge = false, kernelReview = false, pathPreflight = [], fileSizeWarnings = [] } = opts
+  const { prompt, pool = 'auto', autoMerge = false, kernelReview = false, pathPreflight = [], fileSizeWarnings = [], seamPreamble } = opts
   const promptBytes = Buffer.byteLength(prompt, 'utf8')
   if (promptBytes === 0) throw new KovoDispatchUsageError(`${job.stream}: prompt file ${job.promptFile} is empty`)
   if (promptBytes > MAX_PROMPT_BYTES) throw new KovoDispatchUsageError(`${job.stream}: prompt is ${promptBytes} bytes (max ${MAX_PROMPT_BYTES}); trim the brief and point at files instead`)
@@ -580,6 +583,7 @@ export function buildJobPlan(job, ctx, opts = {}) {
     kernelReview: implement && Boolean(job.kernelReview ?? kernelReview),
     ...(pathPreflight.length ? { pathPreflight } : {}),
     ...(fileSizeWarnings.length ? { fileSizeWarnings } : {}),
+    ...(seamPreamble && implement ? { seamPreamble: seamPreamble.applied ? 'applied' : `skipped:${seamPreamble.reason}` } : {}),
     runBatchJob: {
       name: job.stream,
       cmd,
@@ -629,8 +633,9 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
     }
     tracked ??= indexTrackedFiles(listTrackedFiles(ctx.repoRoot))
     const pre = preflightPrompt(prompt, tracked, countLines)
+    const seam = withSeamContractPreamble(pre.prompt, { mode: job.mode, disabled: opts.noSeamPreamble, maxBytes: MAX_PROMPT_BYTES })
     const { pool, kernelReview } = opts
-    const jp = buildJobPlan(job, ctx, { ...pre, pool, autoMerge: mainMerge, kernelReview })
+    const jp = buildJobPlan(job, ctx, { ...pre, prompt: seam.prompt, pool, autoMerge: mainMerge, kernelReview, seamPreamble: seam })
     const lock = target ? targetLockDir(ctx.commonDir, target) : null
     if (!target || !opts.autoMerge || jp.mode !== 'implement') return jp
     return { ...jp, targetMerge: { into: target, lock, gate: 'none (promotion gates)' } }
@@ -739,7 +744,7 @@ function rescueRemoteWorktree(wt, { stream, exitCode, git = defaultGit }) {
   let committed = false
   if (git(wt, ['diff', '--cached', '--quiet']).code !== 0) {
     const ident = git(wt, ['config', 'user.email']).stdout ? [] : ['-c', 'user.name=kovo-dispatch', '-c', 'user.email=kovo-dispatch@localhost']
-    const msg = `wip(${stream}): preserve remote worktree after worker exit ${exitCode} (kovo-dispatch rescue)`
+    const msg = rescueWipSubject(stream, exitCode)
     committed = git(wt, [...ident, 'commit', '--no-verify', '-q', '-m', msg]).code === 0
   }
   let handoffB64 = '-'
@@ -964,11 +969,14 @@ async function executePlan(plan, opts, deps) {
   const ctxFile = join(tmp, 'ctx.json')
   const git = deps.git ?? defaultGit
   for (const j of plan.jobs) prepareResume(j, { git, say: (l) => stderr.write(`${l}\n`) })
+  const oversize = plan.jobs.filter((j) => j.seamPreamble === 'skipped:max-prompt-bytes')
+  for (const j of oversize) stderr.write(`[kovo-dispatch] SEAM_PREAMBLE_SKIPPED job=${j.stream} reason=max-prompt-bytes\n`)
   const jobCtx = Object.fromEntries(
     plan.jobs.map((j) => [
       j.stream,
       { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null,
         autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred), ...premergeJobCtx(j, plan.premerge),
+        startTip: j.branch ? branchStartTip(plan.repoRoot, j.branch, git) : null,
         ...(j.resume?.detachDuringRemote ? { resume: { branch: j.branch, worktree: j.resume.worktree } } : {}) },
     ]),
   )
@@ -1009,7 +1017,7 @@ async function executePlan(plan, opts, deps) {
       return {
         stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending),
         node: bj.node ?? hook?.node, exit, detail, merge: hook?.merge ?? null, out: hook?.out ?? null,
-        worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '',
+        worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '', opusFindings: hook?.merge?.opusFindings ?? null,
       }
     })
     const pending = rows.filter((r) => r.mergePending && r.exit === 0)
@@ -1020,6 +1028,7 @@ async function executePlan(plan, opts, deps) {
       )
       for (const r of pending) {
         r.merge = merges[r.branch] ?? { exit: 1, line: 'merge: no result' }
+        r.opusFindings = r.merge.opusFindings ?? null // structured BLOCKED_OPUS_REVIEW P0s for --auto-repair
         stderr.write(`[kovo-dispatch] MERGE_DONE job=${r.stream} exit=${r.merge.exit} ${r.merge.line}\n`)
         if (r.merge.exit !== 0) {
           r.exit = r.merge.exit
