@@ -58,7 +58,9 @@ export const isExpressionEvalHypothesisUnit = (module: string): boolean =>
 export const EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE =
   'Expression-evaluation unit (compute_expr, white-box): for each dossier hypothesis, confirm with read_source that ' +
   'caller data reaches the evaluator, then submit ONE Mode D verify_finding({ oracle, script }) calling ' +
-  `ctx.prove.injection (never the AuthZ victim/attacker/readback proof). ${computeExprProveRecipe('ssti')} On reject, ` +
+  'ctx.prove.injection (never the AuthZ victim/attacker/readback proof). Prefer { captureId, slot } from a ' +
+  'captured 2xx exchange over hand-built raw arms so cookies, CSRF, content-type, and sibling params stay exact. ' +
+  `${computeExprProveRecipe('ssti')} On reject, ` +
   'follow its nextHint and retry. Call complete() only after a verify_finding verdict for every hypothesis.'
 
 /** `hyp/query_injection/*`: the query_differential (SQLi / NoSQLi boolean pair) sink-hypothesis units. */
@@ -72,7 +74,9 @@ export const isQueryInjectionHypothesisUnit = (module: string): boolean =>
 export const QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE =
   'Query-injection unit (query_differential, white-box): for each dossier hypothesis, confirm with read_source that ' +
   'caller data reaches the query builder, then submit ONE Mode D verify_finding({ oracle, script }) calling ' +
-  `ctx.prove.booleanDiff (never a separate run_sandbox_script proof). ${queryDiffProveRecipe('sqli_boolean')} ` +
+  'ctx.prove.booleanDiff (never a separate run_sandbox_script proof). Prefer { captureId, slot } from a captured ' +
+  '2xx exchange over hand-built raw arms so booleanBase, cookies, CSRF, content-type, and sibling params are ' +
+  `extracted verbatim and host-stamped automatically. ${queryDiffProveRecipe('sqli_boolean')} ` +
   'On reject, follow its nextHint and retry. Call complete() only after a verify_finding verdict for every hypothesis.'
 
 /**

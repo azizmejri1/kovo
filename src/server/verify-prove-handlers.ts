@@ -38,13 +38,21 @@ import {
   paramMapFromArmArgs,
   checkArmIdentityParity,
 } from './verify/inline/verify-prove-handlers-shared.ts'
-import { checkTranscriptPrivilegedPersona } from './verify/inline/boolean-diff-style-ladder.ts'
+import { replaceParam } from './verify/inline/boolean-diff-arm-normalizer.ts'
 import {
+  checkTranscriptPrivilegedPersona,
+  rejectDifferential,
+} from './verify/inline/boolean-diff-style-ladder.ts'
+import {
+  CAPTURED_SLOT_HOST_PAIR_COUNTER,
+  emitCapturedSlotProved,
   finishBooleanDifferential,
   finishTimingDifferential,
+  lookupCapturedExchange,
   prepareBooleanPlan,
   prepareTimingPlan,
   withDifferentialDiagnostics,
+  type CapturedSlotOrigin,
   type DifferentialArms,
 } from './verify/inline/verify-prove-handlers-differential.ts'
 import {
@@ -77,12 +85,188 @@ export {
 export { handleProveOob, handleProveRace } from './verify/inline/verify-prove-handlers-oob-race.ts'
 export { handleProveSignedUrlMint } from './verify/inline/verify-prove-handlers-signed-url.ts'
 
+const cleanArgStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+
+function resolveCapturedSlot(host: ProveHandlerHost, rawArgs: Record<string, unknown>) {
+  const hit = lookupCapturedExchange(host, rawArgs)
+  if (!hit || !hit.ok) return hit
+  const { captureId, rawSlot: raw, arm } = hit.seed
+  const params = paramMapFromArmArgs(arm)
+  const lc = raw.toLowerCase()
+  const alt =
+    lc.startsWith('query:') || lc.startsWith('query.')
+      ? raw.slice(6)
+      : lc.startsWith('body.')
+        ? `body:${raw.slice(5)}`
+        : !lc.startsWith('body:')
+          ? `body:${raw}`
+          : ''
+  let paramKey: string | null = null
+  for (const c of alt ? [raw, alt] : [raw]) {
+    if (Object.hasOwn(params, c)) {
+      paramKey = c
+      break
+    }
+    if (!c.startsWith('body:')) continue
+    const rest = c.slice(5)
+    for (const v of [
+      `body:${rest.replace(/(?:^|\.)(\d+)(?=\.|$)/g, '[$1]')}`,
+      `body:${rest.replace(/\[(\d+)\]/g, '.$1').replace(/^\./, '')}`,
+    ]) {
+      if (Object.hasOwn(params, v)) {
+        paramKey = v
+        break
+      }
+    }
+    if (paramKey) break
+  }
+  if (!paramKey && !/[.:[]/.test(raw)) {
+    const m = Object.keys(params).filter(
+      k => k === `body:${raw}` || (k.startsWith('body:') && k.endsWith(`.${raw}`)),
+    )
+    if (m.length === 1) paramKey = m[0]!
+  }
+  if (!paramKey) {
+    return {
+      ok: false as const,
+      rejectedBy: 'captured_slot_not_found',
+      missing: 'captured_slot',
+      reason: `Slot "${String(raw).slice(0, 64)}" not found (${Object.keys(params).join(', ') || 'none'}).`,
+    }
+  }
+  const baseValue = params[paramKey] ?? ''
+  if (!baseValue.trim()) {
+    return {
+      ok: false as const,
+      rejectedBy: 'boolean_base_mismatch',
+      missing: 'boolean_base_value_parity',
+      reason: `Captured slot "${paramKey}" is empty.`,
+    }
+  }
+  return {
+    ok: true as const,
+    arm,
+    captured: { captureId, slot: paramKey, baseValue },
+  }
+}
+
+function expandCapturedDifferential(
+  host: ProveHandlerHost,
+  rawArgs: Record<string, unknown>,
+  mode: 'boolean' | 'timing',
+):
+  | {
+      readonly ok: true
+      readonly args: Record<string, unknown>
+      readonly captured?: CapturedSlotOrigin
+    }
+  | { readonly ok: false; readonly response: Record<string, unknown> } {
+  const hasArms =
+    rawArgs.control != null ||
+    rawArgs.variant != null ||
+    rawArgs.trueArm != null ||
+    rawArgs.falseArm != null ||
+    rawArgs.probe != null
+  if (hasArms) return { ok: true, args: rawArgs }
+  const res = resolveCapturedSlot(host, rawArgs)
+  if (!res) return { ok: true, args: rawArgs }
+  if (!res.ok) {
+    return {
+      ok: false,
+      response: rejectDifferential(host, mode, res.rejectedBy, res.missing, res.reason, null),
+    }
+  }
+  const { headers: _h, persona: _p, as: _a, as_persona: _ap, ...rest } = rawArgs
+  if (mode === 'timing') {
+    const ctlTpl = cleanArgStr(rawArgs.controlTemplate) || '{{delayToken}}'
+    const varTpl = cleanArgStr(rawArgs.variantTemplate ?? rawArgs.probeTemplate) || '{{delayToken}}'
+    return {
+      ok: true,
+      captured: res.captured,
+      args: {
+        ...rest,
+        timingFamily: rawArgs.timingFamily ?? rawArgs.timing_family ?? 'sqli',
+        control: replaceParam(res.arm, res.captured.slot, ctlTpl),
+        variant: replaceParam(res.arm, res.captured.slot, varTpl),
+      },
+    }
+  }
+  return {
+    ok: true,
+    captured: res.captured,
+    args: {
+      ...rest,
+      booleanBase: res.captured.baseValue,
+      baseline: replaceParam(res.arm, res.captured.slot, '{{boolBase}}'),
+      control: replaceParam(res.arm, res.captured.slot, '{{boolTrue}}'),
+      variant: replaceParam(res.arm, res.captured.slot, '{{boolFalse}}'),
+    },
+  }
+}
+
+function expandCapturedInjection(
+  host: ProveHandlerHost,
+  rawArgs: Record<string, unknown>,
+):
+  | {
+      readonly ok: true
+      readonly args: Record<string, unknown>
+      readonly captured?: CapturedSlotOrigin
+    }
+  | { readonly ok: false; readonly response: Record<string, unknown> } {
+  const hasArms =
+    rawArgs.control != null ||
+    rawArgs.probe != null ||
+    rawArgs.variant != null ||
+    rawArgs.controlArm != null ||
+    rawArgs.probeArm != null ||
+    rawArgs.controlBody != null ||
+    rawArgs.probeBody != null
+  if (hasArms) return { ok: true, args: rawArgs }
+  const res = resolveCapturedSlot(host, rawArgs)
+  if (!res) return { ok: true, args: rawArgs }
+  if (!res.ok) {
+    return {
+      ok: false,
+      response: host.scrubRecord({
+        ok: false,
+        confirmed: false,
+        endpoint: '',
+        evaluated: false,
+        claims: [],
+        rejectedBy: res.rejectedBy,
+        missingEvidence: [res.missing],
+        reason: res.reason,
+        transcriptSummary: [],
+      }),
+    }
+  }
+  const { headers: _h, persona: _p, as: _a, as_persona: _ap, ...rest } = rawArgs
+  const controlVal =
+    cleanArgStr(rawArgs.controlValue ?? rawArgs.benignLiteral) || res.captured.baseValue
+  const probeTpl =
+    cleanArgStr(rawArgs.probeTemplate ?? rawArgs.probeValue ?? rawArgs.expressionTemplate) ||
+    '{{expr}}'
+  return {
+    ok: true,
+    captured: res.captured,
+    args: {
+      ...rest,
+      control: replaceParam(res.arm, res.captured.slot, controlVal),
+      probe: replaceParam(res.arm, res.captured.slot, probeTpl),
+    },
+  }
+}
+
 export async function handleProveDifferential(
   host: ProveHandlerHost,
   rawArgs: Record<string, unknown>,
   nonce: string,
 ): Promise<unknown> {
-  const shaped = shapeDifferentialArgs(rawArgs)
+  const rawMode: 'boolean' | 'timing' = rawArgs.mode === 'timing' ? 'timing' : 'boolean'
+  const expanded = expandCapturedDifferential(host, rawArgs, rawMode)
+  if (!expanded.ok) return expanded.response
+  const shaped = shapeDifferentialArgs(expanded.args)
   if (!shaped.ok) throw new Error(shaped.error)
   const args = shaped.args
   const mode: 'boolean' | 'timing' = args.mode === 'timing' ? 'timing' : 'boolean'
@@ -228,6 +412,7 @@ export async function handleProveDifferential(
     controlIds: controlExchanges.map(ex => ex.exchangeId),
     variantIds: variantExchanges.map(ex => ex.exchangeId),
     ...(p.booleanPairResolution ? { booleanPairResolution: p.booleanPairResolution } : {}),
+    ...(expanded.captured ? { capturedSlot: expanded.captured } : {}),
   }
   const verdict = (
     mode === 'timing'
@@ -243,25 +428,115 @@ export async function handleProveDifferential(
   )
 }
 
-export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Record<string, unknown>, nonce: string): Promise<unknown> {
-  const shaped = shapeInjectionArgs(rawArgs) // arm aliases + shared request fields + bare-object arms (one shape table)
+async function runImpactInjectionFallback(
+  host: ProveHandlerHost,
+  nonce: string,
+  session: string,
+  rawControl: unknown,
+  rawProbe: unknown,
+  workerExpected: string,
+  vulnClass: string | undefined,
+  message: string | undefined,
+): Promise<unknown> {
+  const controlArgs = normalizeArmTarget(host.defaultOrigin, rawControl, {
+    sessionGroupRole: 'control',
+    session,
+  })
+  const probeArgs = normalizeArmTarget(host.defaultOrigin, rawProbe, {
+    sessionGroupRole: 'probe',
+    session,
+  })
+  if (workerExpected.length > 0) {
+    const control = await host.runHttpExchange(controlArgs, nonce)
+    const probe = await host.runHttpExchange(probeArgs, nonce)
+    return host.scrubRecord({
+      ok: false,
+      confirmed: false,
+      lead: true,
+      endpoint: probe.pathAndQuery,
+      control,
+      probe,
+      claims: [],
+      evaluated: false,
+      rejectedBy: 'worker_chosen_marker_rejected',
+      missingEvidence: ['host_minted_expression_oracle'],
+      transcriptSummary: [proofEntry('control', control), proofEntry('probe', probe)],
+    })
+  }
+  const probeReqBody =
+    typeof probeArgs.body === 'string'
+      ? (parseJsonSafe(probeArgs.body) ?? probeArgs.body)
+      : undefined
+  const control = await host.runHttpExchange(controlArgs, nonce, hostAssignedStamp('control'))
+  const probe = await host.runHttpExchange(probeArgs, nonce, hostAssignedStamp('probe'))
+  const impactClaim: Extract<VerifyClaim, { kind: 'impact' }> = {
+    kind: 'impact',
+    impactClass: 'injection',
+    ...(vulnClass ? { vulnClass } : {}),
+    controlExchangeIds: [control.exchangeId],
+    probeExchangeId: probe.exchangeId,
+    ...(probeReqBody !== undefined ? { requestBody: probeReqBody } : {}),
+    ...(message ? { message } : {}),
+  }
+  const check = evaluateClaim(host.transcript, impactClaim, {
+    factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }),
+  })
+  const missingEvidence = check.passed ? [] : describeMissingEvidence(check)
+  return host.scrubRecord({
+    ok: check.passed,
+    confirmed: check.passed,
+    endpoint: probe.pathAndQuery,
+    control,
+    probe,
+    claim: impactClaim,
+    claims: [impactClaim],
+    evaluated: false,
+    rejectedBy: check.passed ? null : 'impact',
+    missingEvidence,
+    transcriptSummary: [proofEntry('control', control), proofEntry('probe', probe)],
+  })
+}
+
+export async function handleProveInjection(
+  host: ProveHandlerHost,
+  rawArgs: Record<string, unknown>,
+  nonce: string,
+): Promise<unknown> {
+  const expanded = expandCapturedInjection(host, rawArgs)
+  if (!expanded.ok) return expanded.response
+  const shaped = shapeInjectionArgs(expanded.args) // arm aliases + shared request fields + bare-object arms (one shape table)
   if (!shaped.ok) throw new Error(shaped.error)
   const args = shaped.args
-  const rawControl = args.control, rawProbe = args.probe
+  const rawControl = args.control,
+    rawProbe = args.probe
   const session = typeof args.session === 'string' && args.session ? args.session : 'injection-diff'
   const expectedRaw = args.expectedOutput ?? args.expected_output
   const workerExpected = typeof expectedRaw === 'string' ? expectedRaw.trim() : ''
-  const rawFamily = String(args.expressionFamily ?? args.expression_family ?? '').trim().toLowerCase()
+  const rawFamily = String(args.expressionFamily ?? args.expression_family ?? '')
+    .trim()
+    .toLowerCase()
   const vulnRaw = args.vulnClass ?? args.vuln_class
   const vulnClass = typeof vulnRaw === 'string' && vulnRaw.trim() ? vulnRaw.trim() : undefined
   const message = typeof args.message === 'string' && args.message ? args.message : undefined
   const intent = injectionExpressionIntent(rawFamily, vulnClass)
-  const hasExprPlaceholder = hasAnyPlaceholder(rawProbe, ['{{expr}}', '{{operandA}}', '{{operandB}}'])
+  const hasExprPlaceholder = hasAnyPlaceholder(rawProbe, [
+    '{{expr}}',
+    '{{operandA}}',
+    '{{operandB}}',
+  ])
   // Fail fast: a compute-expression class confirms only through host-minted challenges, never the impact fallback.
-  const preflight = (rejectedBy: string, missing: string, reason: string, endpoint = '') => host.scrubRecord({
-    ok: false, confirmed: false, endpoint, evaluated: false, claims: [], rejectedBy, missingEvidence: [missing], reason,
-    transcriptSummary: [],
-  })
+  const preflight = (rejectedBy: string, missing: string, reason: string, endpoint = '') =>
+    host.scrubRecord({
+      ok: false,
+      confirmed: false,
+      endpoint,
+      evaluated: false,
+      claims: [],
+      rejectedBy,
+      missingEvidence: [missing],
+      reason,
+      transcriptSummary: [],
+    })
   if (intent.computeIntent && !hasExprPlaceholder && workerExpected.length === 0) {
     return preflight(
       'compute_expr_placeholder_missing',
@@ -277,18 +552,36 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
   if (rawFamily || hasExprPlaceholder) {
     const family: ExpressionConstructFamily = intent.family
     const exprBind = proveMintBinding(host)
-    const ch1: HostMintedExpressionChallenge = defaultHostMintedOracle.mintExpressionChallenge(family, '*', exprBind)
-    let ch2: HostMintedExpressionChallenge = defaultHostMintedOracle.mintExpressionChallenge(family, '*', exprBind)
-    if (ch2.expectedOutput === ch1.expectedOutput) ch2 = defaultHostMintedOracle.mintExpressionChallenge(family, '*', exprBind)
+    const ch1: HostMintedExpressionChallenge = defaultHostMintedOracle.mintExpressionChallenge(
+      family,
+      '*',
+      exprBind,
+    )
+    let ch2: HostMintedExpressionChallenge = defaultHostMintedOracle.mintExpressionChallenge(
+      family,
+      '*',
+      exprBind,
+    )
+    if (ch2.expectedOutput === ch1.expectedOutput)
+      ch2 = defaultHostMintedOracle.mintExpressionChallenge(family, '*', exprBind)
     const renderChallenge = (spec: unknown, ch: HostMintedExpressionChallenge) =>
       renderTemplateStrings(spec, {
         '{{expr}}': ch.expressionSyntax,
         '{{operandA}}': String(ch.operandA),
         '{{operandB}}': String(ch.operandB),
       })
-    const controlArgs = normalizeArmTarget(host.defaultOrigin, rawControl, { sessionGroupRole: 'control', session })
-    const probeArgs1 = normalizeArmTarget(host.defaultOrigin, renderChallenge(rawProbe, ch1), { sessionGroupRole: 'probe', session })
-    const probeArgs2 = normalizeArmTarget(host.defaultOrigin, renderChallenge(rawProbe, ch2), { sessionGroupRole: 'probe', session })
+    const controlArgs = normalizeArmTarget(host.defaultOrigin, rawControl, {
+      sessionGroupRole: 'control',
+      session,
+    })
+    const probeArgs1 = normalizeArmTarget(host.defaultOrigin, renderChallenge(rawProbe, ch1), {
+      sessionGroupRole: 'probe',
+      session,
+    })
+    const probeArgs2 = normalizeArmTarget(host.defaultOrigin, renderChallenge(rawProbe, ch2), {
+      sessionGroupRole: 'probe',
+      session,
+    })
     const parity1 = checkArmIdentityParity(host.defaultOrigin, controlArgs, probeArgs1)
     const parity2 = checkArmIdentityParity(host.defaultOrigin, controlArgs, probeArgs2)
     if (!parity1.ok || !parity2.ok) {
@@ -314,9 +607,15 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
 
     const benignLiteral = paramMapFromArmArgs(controlArgs)[parity1.differingParam] ?? ''
     if (!benignLiteral.trim()) {
-      const why = `The control arm's ${parity1.differingParam} value is empty; send a benign literal in the slot the probe ` +
+      const why =
+        `The control arm's ${parity1.differingParam} value is empty; send a benign literal in the slot the probe ` +
         'wraps around {{expr}}. No request was sent.'
-      return preflight('compute_expr_control_literal_empty', 'benign_control_literal', why, String(probeArgs1.path ?? ''))
+      return preflight(
+        'compute_expr_control_literal_empty',
+        'benign_control_literal',
+        why,
+        String(probeArgs1.path ?? ''),
+      )
     }
 
     // R4-C-2 / R3-16: Bind full target/arm tuple and stamp per-exchange `hostExpressionChallenge` + provenance.
@@ -325,12 +624,29 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
     const boundCh1 = defaultHostMintedOracle.bindExpressionChallenge(ch1, exprBind1, 'probe1')
     const boundCh2 = defaultHostMintedOracle.bindExpressionChallenge(ch2, exprBind2, 'probe2')
     const control = await host.runHttpExchange(controlArgs, nonce, hostAssignedStamp('control'))
-    const probe1 = await host.runHttpExchange(probeArgs1, nonce, { hostExpressionChallenge: boundCh1, armProvenance: 'host_assigned', hostAssignedArm: 'probe' })
-    const probe2 = await host.runHttpExchange(probeArgs2, nonce, { hostExpressionChallenge: boundCh2, armProvenance: 'host_assigned', hostAssignedArm: 'probe' })
+    const probe1 = await host.runHttpExchange(probeArgs1, nonce, {
+      hostExpressionChallenge: boundCh1,
+      armProvenance: 'host_assigned',
+      hostAssignedArm: 'probe',
+    })
+    const probe2 = await host.runHttpExchange(probeArgs2, nonce, {
+      hostExpressionChallenge: boundCh2,
+      armProvenance: 'host_assigned',
+      hostAssignedArm: 'probe',
+    })
     const control2 = await host.runHttpExchange(controlArgs, nonce, hostAssignedStamp('control'))
-    const exBind1 = { ...exprBind1, exchangeId: probe1.exchangeId }, exBind2 = { ...exprBind2, exchangeId: probe2.exchangeId }
-    const exCh1 = defaultHostMintedOracle.bindExpressionChallenge(boundCh1, exBind1, probe1.exchangeId)
-    const exCh2 = defaultHostMintedOracle.bindExpressionChallenge(boundCh2, exBind2, probe2.exchangeId)
+    const exBind1 = { ...exprBind1, exchangeId: probe1.exchangeId },
+      exBind2 = { ...exprBind2, exchangeId: probe2.exchangeId }
+    const exCh1 = defaultHostMintedOracle.bindExpressionChallenge(
+      boundCh1,
+      exBind1,
+      probe1.exchangeId,
+    )
+    const exCh2 = defaultHostMintedOracle.bindExpressionChallenge(
+      boundCh2,
+      exBind2,
+      probe2.exchangeId,
+    )
     host.transcript.updateHostStamps(probe1.exchangeId, { hostExpressionChallenge: exCh1 })
     host.transcript.updateHostStamps(probe2.exchangeId, { hostExpressionChallenge: exCh2 })
     const transcriptSummary = [
@@ -339,45 +655,73 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
       proofEntry('probe', probe2),
       proofEntry('control', control2),
     ]
-    const derivedClass = family === 'cmdi' ? 'command_injection' : family === 'sqli' ? 'sqli_error' : family === 'ssti' ? 'ssti' : 'injection'
+    const derivedClass =
+      family === 'cmdi'
+        ? 'command_injection'
+        : family === 'sqli'
+          ? 'sqli_error'
+          : family === 'ssti'
+            ? 'ssti'
+            : 'injection'
     const rawCtrl1 = host.transcript.body(control.exchangeId) ?? control.body
     const rawCtrl2 = host.transcript.body(control2.exchangeId) ?? control2.body
     const rawProbe1 = host.transcript.body(probe1.exchangeId) ?? probe1.body
     const rawProbe2 = host.transcript.body(probe2.exchangeId) ?? probe2.body
-    const rec1 = host.transcript.get(probe1.exchangeId)
-    const rec2 = host.transcript.get(probe2.exchangeId)
-    const check1 = verifyHostExpressionProbe({
-      probeRequest: {
-        pathAndQuery: rec1?.request?.pathAndQuery ?? String(probeArgs1.path ?? ''),
-        requestBody: host.transcript.requestBody(probe1.exchangeId) ?? (typeof probeArgs1.body === 'string' ? probeArgs1.body : null),
-        requestHeaders: rec1?.request?.headers ?? (asRecord(probeArgs1.headers) as Record<string, string> | null),
-      },
-      probeBody: rawProbe1, probeStatus: probe1.status, controlBodies: [rawCtrl1, rawCtrl2],
-      stampedChallenge: rec1?.hostExpressionChallenge ?? exCh1, expectedChallengeId: exCh1.challengeId, vulnClass: derivedClass, binding: exBind1,
-    })
-    const check2 = verifyHostExpressionProbe({
-      probeRequest: {
-        pathAndQuery: rec2?.request?.pathAndQuery ?? String(probeArgs2.path ?? ''),
-        requestBody: host.transcript.requestBody(probe2.exchangeId) ?? (typeof probeArgs2.body === 'string' ? probeArgs2.body : null),
-        requestHeaders: rec2?.request?.headers ?? (asRecord(probeArgs2.headers) as Record<string, string> | null),
-      },
-      probeBody: rawProbe2, probeStatus: probe2.status, controlBodies: [rawCtrl1, rawCtrl2],
-      stampedChallenge: rec2?.hostExpressionChallenge ?? exCh2, expectedChallengeId: exCh2.challengeId, vulnClass: derivedClass, binding: exBind2,
-    })
-    const crossIsolated = !rawProbe1.includes(ch2.expectedOutput) && !rawProbe2.includes(ch1.expectedOutput)
+    const verifyArm = (
+      ex: ProveHttpExchangeResult,
+      armArgs: Record<string, unknown>,
+      rawBody: string,
+      exCh: HostMintedExpressionChallenge,
+      binding: typeof exBind1,
+    ) => {
+      const rec = host.transcript.get(ex.exchangeId)
+      return verifyHostExpressionProbe({
+        probeRequest: {
+          pathAndQuery: rec?.request?.pathAndQuery ?? String(armArgs.path ?? ''),
+          requestBody:
+            host.transcript.requestBody(ex.exchangeId) ??
+            (typeof armArgs.body === 'string' ? armArgs.body : null),
+          requestHeaders:
+            rec?.request?.headers ?? (asRecord(armArgs.headers) as Record<string, string> | null),
+        },
+        probeBody: rawBody,
+        probeStatus: ex.status,
+        controlBodies: [rawCtrl1, rawCtrl2],
+        stampedChallenge: rec?.hostExpressionChallenge ?? exCh,
+        expectedChallengeId: exCh.challengeId,
+        vulnClass: derivedClass,
+        binding,
+      })
+    }
+    const check1 = verifyArm(probe1, probeArgs1, rawProbe1, exCh1, exBind1)
+    const check2 = verifyArm(probe2, probeArgs2, rawProbe2, exCh2, exBind2)
+    const crossIsolated =
+      !rawProbe1.includes(ch2.expectedOutput) && !rawProbe2.includes(ch1.expectedOutput)
     const varying = ch1.expectedOutput !== ch2.expectedOutput
-    const all2xx = [control, control2, probe1, probe2].every(ex => ex.status >= 200 && ex.status < 300)
+    const all2xx = [control, control2, probe1, probe2].every(
+      ex => ex.status >= 200 && ex.status < 300,
+    )
     // C13 S5: the pure compute-expr kernel oracle is the confirming authority (benign literal = control's slot value).
     const custodyEx = (ex: ProveHttpExchangeResult) => custodyExchangeOf(host.transcript, ex)
-    const kernelCustody = dispatchNonAuthzCustody(computeExprCustodyRequest({
-      vulnClass: computeExprVulnClassOf(family),
-      benignLiteral,
-      control: custodyEx(control),
-      challenges: [
-        { ...ch1, expressionCarrier: renderedExpressionCarrier(rawProbe, ch1), exchange: custodyEx(probe1) },
-        { ...ch2, expressionCarrier: renderedExpressionCarrier(rawProbe, ch2), exchange: custodyEx(probe2) },
-      ],
-    }))
+    const kernelCustody = dispatchNonAuthzCustody(
+      computeExprCustodyRequest({
+        vulnClass: computeExprVulnClassOf(family),
+        benignLiteral,
+        control: custodyEx(control),
+        challenges: [
+          {
+            ...ch1,
+            expressionCarrier: renderedExpressionCarrier(rawProbe, ch1),
+            exchange: custodyEx(probe1),
+          },
+          {
+            ...ch2,
+            expressionCarrier: renderedExpressionCarrier(rawProbe, ch2),
+            exchange: custodyEx(probe2),
+          },
+        ],
+      }),
+    )
     const missing = new Set<string>()
     if (!all2xx) missing.add('control_and_probe_2xx')
     if (!varying) missing.add('varying_host_operands')
@@ -397,13 +741,16 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
       controlIds: [control.exchangeId, control2.exchangeId],
       probeIds: [probe1.exchangeId, probe2.exchangeId],
       hostMintedChallengeIds: [ch1.challengeId, ch2.challengeId],
-      message: message ?? `Host-minted ${family} evaluated-expression differential verified across 2 randomized challenges`,
+      message:
+        message ??
+        `Host-minted ${family} evaluated-expression differential verified across 2 randomized challenges`,
     }
     // R4-C-2: NEVER return `expectedOutput` (or plaintext operands/expressionSyntax) to the worker.
     const publicChallenges = [
       { challengeId: ch1.challengeId, family: ch1.family, mintedAtMs: ch1.mintedAtMs },
       { challengeId: ch2.challengeId, family: ch2.family, mintedAtMs: ch2.mintedAtMs },
     ]
+    if (ok && expanded.captured) emitCapturedSlotProved(host, derivedClass)
     return host.scrubRecord({
       ok,
       confirmed: ok,
@@ -413,74 +760,39 @@ export async function handleProveInjection(host: ProveHandlerHost, rawArgs: Reco
       probe2,
       control2,
       hostMintedChallenges: publicChallenges,
+      ...(ok && expanded.captured
+        ? {
+            capturedSlotCustody: {
+              captureId: expanded.captured.captureId,
+              slot: expanded.captured.slot,
+              baseValue: expanded.captured.baseValue,
+              counter: CAPTURED_SLOT_HOST_PAIR_COUNTER,
+            },
+          }
+        : {}),
       kernelCustody,
       claim: hostClaim,
       claims: [hostClaim],
       evaluated: ok,
       rejectedBy: ok ? null : 'injection_differential',
       missingEvidence,
-      ...(ok ? {} : { reason: computeExprRejectionReason(family, kernelCustody.reasonCode, missingEvidence) }),
+      ...(ok
+        ? {}
+        : {
+            reason: computeExprRejectionReason(family, kernelCustody.reasonCode, missingEvidence),
+          }),
       transcriptSummary,
     })
   }
 
-  // R2-C-6: Reject worker-chosen `expectedOutput` markers; downgrade plain `body_contains` pairs
-  // to an unconfirmed lead rather than confirming injection on arbitrary page differences.
-  if (workerExpected.length > 0) {
-    const controlArgs = normalizeArmTarget(host.defaultOrigin, rawControl, { sessionGroupRole: 'control', session })
-    const probeArgs = normalizeArmTarget(host.defaultOrigin, rawProbe, { sessionGroupRole: 'probe', session })
-    const control = await host.runHttpExchange(controlArgs, nonce)
-    const probe = await host.runHttpExchange(probeArgs, nonce)
-    return host.scrubRecord({
-      ok: false,
-      confirmed: false,
-      lead: true,
-      endpoint: probe.pathAndQuery,
-      control,
-      probe,
-      claims: [],
-      evaluated: false,
-      rejectedBy: 'worker_chosen_marker_rejected',
-      missingEvidence: ['host_minted_expression_oracle'],
-      transcriptSummary: [
-        proofEntry('control', control),
-        proofEntry('probe', probe),
-      ],
-    })
-  }
-
-  const controlArgs = normalizeArmTarget(host.defaultOrigin, rawControl, { sessionGroupRole: 'control', session })
-  const probeArgs = normalizeArmTarget(host.defaultOrigin, rawProbe, { sessionGroupRole: 'probe', session })
-  const probeReqBody = typeof probeArgs.body === 'string' ? (parseJsonSafe(probeArgs.body) ?? probeArgs.body) : undefined
-  const control = await host.runHttpExchange(controlArgs, nonce, hostAssignedStamp('control'))
-  const probe = await host.runHttpExchange(probeArgs, nonce, hostAssignedStamp('probe'))
-  const transcriptSummary = [
-    proofEntry('control', control),
-    proofEntry('probe', probe),
-  ]
-
-  const impactClaim: Extract<VerifyClaim, { kind: 'impact' }> = {
-    kind: 'impact',
-    impactClass: 'injection',
-    ...(vulnClass ? { vulnClass } : {}),
-    controlExchangeIds: [control.exchangeId],
-    probeExchangeId: probe.exchangeId,
-    ...(probeReqBody !== undefined ? { requestBody: probeReqBody } : {}),
-    ...(message ? { message } : {}),
-  }
-  const check = evaluateClaim(host.transcript, impactClaim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
-  const missingEvidence = check.passed ? [] : describeMissingEvidence(check)
-  return host.scrubRecord({
-    ok: check.passed,
-    confirmed: check.passed,
-    endpoint: probe.pathAndQuery,
-    control,
-    probe,
-    claim: impactClaim,
-    claims: [impactClaim],
-    evaluated: false,
-    rejectedBy: check.passed ? null : 'impact',
-    missingEvidence,
-    transcriptSummary,
-  })
+  return runImpactInjectionFallback(
+    host,
+    nonce,
+    session,
+    rawControl,
+    rawProbe,
+    workerExpected,
+    vulnClass,
+    message,
+  )
 }
