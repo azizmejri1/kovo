@@ -46,17 +46,30 @@ interface CanaryReply {
   contentType: string
   body: string
   token: string | null
-  receipt?: Pick<CanaryHit, 'receiptKind' | 'responseBodyMode' | 'responseSecretSha256' | 'imdsCanaryTokenSha256'>
+  receipt?: Pick<
+    CanaryHit,
+    'receiptKind' | 'responseBodyMode' | 'responseSecretSha256' | 'imdsCanaryTokenSha256'
+  >
 }
 
 const IMDS_ROLE_NAME = 'kovo-lab-role'
 const IMDS_CREDENTIALS_PATH = '/latest/meta-data/iam/security-credentials'
 const TEXT = 'text/plain; charset=utf-8'
 const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex')
-const notFound = (token: string | null): CanaryReply => ({ status: 404, contentType: TEXT, body: 'not found', token })
+const notFound = (token: string | null): CanaryReply => ({
+  status: 404,
+  contentType: TEXT,
+  body: 'not found',
+  token,
+})
 
 /** Simulated IMDS v1/v2 routes (relative to `/latest`) backed by one per-run synthetic credential set. */
-function imdsReply(subpath: string, method: string, token: string, plan: CanaryResponsePlan): CanaryReply {
+function imdsReply(
+  subpath: string,
+  method: string,
+  token: string,
+  plan: CanaryResponsePlan,
+): CanaryReply {
   const imds = plan.imds
   if (!imds) return notFound(token)
   const path = subpath.replace(/\/+$/, '')
@@ -64,7 +77,8 @@ function imdsReply(subpath: string, method: string, token: string, plan: CanaryR
     return { status: 200, contentType: TEXT, body: randomBytes(24).toString('base64'), token }
   }
   if (method !== 'GET' && method !== 'HEAD') return notFound(token)
-  if (path === IMDS_CREDENTIALS_PATH) return { status: 200, contentType: TEXT, body: IMDS_ROLE_NAME, token }
+  if (path === IMDS_CREDENTIALS_PATH)
+    return { status: 200, contentType: TEXT, body: IMDS_ROLE_NAME, token }
   if (path !== `${IMDS_CREDENTIALS_PATH}/${IMDS_ROLE_NAME}`) return notFound(token)
   const body = JSON.stringify({
     Code: 'Success',
@@ -75,7 +89,11 @@ function imdsReply(subpath: string, method: string, token: string, plan: CanaryR
     Token: plan.secret,
     Expiration: new Date(imds.issuedAt + 6 * 3_600_000).toISOString(),
   })
-  const receipt = { receiptKind: 'imds_hit', responseBodyMode: 'imds_json', imdsCanaryTokenSha256: sha256Hex(plan.secret) } as const
+  const receipt = {
+    receiptKind: 'imds_hit',
+    responseBodyMode: 'imds_json',
+    imdsCanaryTokenSha256: sha256Hex(plan.secret),
+  } as const
   return { status: 200, contentType: 'application/json', body, token, receipt }
 }
 
@@ -112,7 +130,11 @@ export abstract class CanaryBrokerListenerBase {
     minted: MintedCanary,
   ): MintedCanary & { responseSecret: string; responseBodyMode: 'secret_readback' } {
     const responseSecret = randomBytes(16).toString('hex')
-    this.responsePlans.set(minted.token, { mode: 'secret_readback', runId: minted.runId, secret: responseSecret })
+    this.responsePlans.set(minted.token, {
+      mode: 'secret_readback',
+      runId: minted.runId,
+      secret: responseSecret,
+    })
     const httpUrl = minted.httpUrl.replace(`/c/${minted.token}`, `/r/${minted.token}`)
     return { ...minted, httpUrl, url: httpUrl, responseSecret, responseBodyMode: 'secret_readback' }
   }
@@ -161,7 +183,11 @@ export abstract class CanaryBrokerListenerBase {
    * simulated IMDS tree (`/i/<token>/latest/...`, or bare `/latest/...` only when exactly one IMDS target
    * is active), 404 for unissued `/r/`, `/i/`, `/latest/` paths, else `null` (legacy `kovo-canary-ok`).
    */
-  protected planCanaryReply(pathname: string, token: string | null, method: string): CanaryReply | null {
+  protected planCanaryReply(
+    pathname: string,
+    token: string | null,
+    method: string,
+  ): CanaryReply | null {
     const plan = token ? this.responsePlans.get(token) : undefined
     if (token && plan?.mode === 'secret_readback') {
       const receipt = {
@@ -173,10 +199,16 @@ export abstract class CanaryBrokerListenerBase {
     }
     if (token && plan?.mode === 'imds_json') {
       const prefix = `/i/${token}`
-      const subpath = pathname.toLowerCase().startsWith(prefix) ? pathname.slice(prefix.length) : pathname
+      const subpath = pathname.toLowerCase().startsWith(prefix)
+        ? pathname.slice(prefix.length)
+        : pathname
       return imdsReply(subpath || '/', method, token, plan)
     }
-    if (!token && (pathname === '/latest' || pathname.startsWith('/latest/')) && this.imdsTargets.size === 1) {
+    if (
+      !token &&
+      (pathname === '/latest' || pathname.startsWith('/latest/')) &&
+      this.imdsTargets.size === 1
+    ) {
       const [target] = this.imdsTargets.values()
       const solePlan = target ? this.responsePlans.get(target.token) : undefined
       if (target && solePlan) return imdsReply(pathname, method, target.token, solePlan)

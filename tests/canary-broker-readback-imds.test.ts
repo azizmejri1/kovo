@@ -44,7 +44,10 @@ test('readback tokens serve isolated per-token 128-bit secrets with a hashed rec
   assert.equal(check.hits[0]?.receiptKind, 'readback_served')
   assert.equal(check.hits[0]?.responseBodyMode, 'secret_readback')
   assert.equal(check.hits[0]?.responseSecretSha256, sha256(a.responseSecret))
-  assert.ok(!JSON.stringify(check.hits).includes(a.responseSecret), 'raw secret never stored in receipts')
+  assert.ok(
+    !JSON.stringify(check.hits).includes(a.responseSecret),
+    'raw secret never stored in receipts',
+  )
 })
 
 test('unknown or unissued readback/IMDS paths return 404 and no secret', async t => {
@@ -81,7 +84,10 @@ test('air-gapped IMDS responder serves per-run synthetic credentials and records
   assert.ok(v2.text.length > 0)
   const roles = await get(`${target.metadataBaseUrl}/latest/meta-data/iam/security-credentials/`)
   assert.equal(roles.text, target.roleName)
-  assert.equal(broker.checkCanary(target.token).hits.some(hit => hit.receiptKind === 'imds_hit'), false)
+  assert.equal(
+    broker.checkCanary(target.token).hits.some(hit => hit.receiptKind === 'imds_hit'),
+    false,
+  )
 
   const creds = await get(target.credentialsUrl)
   assert.equal(creds.status, 200)
@@ -97,7 +103,10 @@ test('air-gapped IMDS responder serves per-run synthetic credentials and records
   assert.equal(JSON.parse(bare.text).Token, target.imdsCanaryToken)
   const other = broker.getImdsMetadataTarget('run-imds-b')
   assert.notEqual(other.imdsCanaryToken, target.imdsCanaryToken)
-  assert.equal((await get(`${base}/latest/meta-data/iam/security-credentials/${target.roleName}`)).status, 404)
+  assert.equal(
+    (await get(`${base}/latest/meta-data/iam/security-credentials/${target.roleName}`)).status,
+    404,
+  )
   assert.equal(JSON.parse((await get(other.credentialsUrl)).text).Token, other.imdsCanaryToken)
   assert.equal((await get(`${target.metadataBaseUrl}/latest/unknown`)).status, 404)
 })
@@ -107,7 +116,10 @@ test('legacy OOB canaries keep the kovo-canary-ok callback contract', async t =>
   broker.issueReadbackToken('run-legacy', 'ssrf-readback', ORIGIN)
   const canary = broker.mintCanary('run-legacy', 'ssrf-probe', ORIGIN)
   assert.equal(canary.responseSecret, undefined)
-  assert.deepEqual(await get(`${canary.httpUrl}?g_art=legacy`), { status: 200, text: 'kovo-canary-ok' })
+  assert.deepEqual(await get(`${canary.httpUrl}?g_art=legacy`), {
+    status: 200,
+    text: 'kovo-canary-ok',
+  })
   assert.deepEqual(await get(`${base}/anything`), { status: 200, text: 'kovo-canary-ok' })
   const check = broker.checkCanary(canary.token, { runId: 'run-legacy' })
   assert.equal(check.hit, true)
