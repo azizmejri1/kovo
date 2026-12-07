@@ -5,7 +5,9 @@
  *   2. sibling kind hints rank factory seed -> slot stem -> op-name entity (transport prefix / verb position dropped)
  *      and a single failing recipe moves on to the next hint;
  *   3. a zero-mutation control answered `404`/`410` is `target_consumed`: sibling twin retry, never the salt path;
- *   4. planned privileged credentials are minted before factory dispatch; an unmintable one fails `capability_unbound`.
+ *   4. planned privileged credentials are minted before factory dispatch; an unmintable one fails `capability_unbound`;
+ *   5. a structured record-not-found (ORM / RPC error code on a `500`) routes to the sibling twin, never the salt
+ *      path, while an unrelated `500` crash fails closed `non_retryable` with no sibling mint.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -439,4 +441,114 @@ test('planned privileged credentials are minted before factory dispatch; an unmi
   const res2 = await sendPrivilegedControl({ ...base, ctx: ctx2, plan: unminted })
   assert.ok('ok' in res2 && res2.failureCode === 'capability_unbound', JSON.stringify(res2))
   assert.equal(sent2.length, 0)
+})
+
+const notFoundEnvelopes: ReadonlyArray<[string, unknown]> = [
+  [
+    'orm code under rpc error data',
+    { code: -32603, message: 'Internal error', data: { code: 'P2025' } },
+  ],
+  [
+    'rpc NOT_FOUND code under error data',
+    { code: -32603, message: 'Internal error', data: { code: 'NOT_FOUND' } },
+  ],
+  [
+    'sqlstate no_data under error cause',
+    { code: -32603, message: 'Internal error', cause: { sqlState: '02000' } },
+  ],
+]
+
+for (const [label, error] of notFoundEnvelopes) {
+  test(`RPC update 500 with ${label} routes to the sibling twin and succeeds, never salted`, async () => {
+    const { log, step } = rpcStep('updateProject', { projectId: TARGET, title: 'Alpha' })
+    const sent: Wire[] = []
+    const transport = fakeTransport((req, body) => {
+      if (req.path === '/factory/create') return { status: 201, body: { ok: true } }
+      const id = String((body.params as Record<string, unknown> | undefined)?.projectId ?? '')
+      if (id === TARGET) return { status: 500, body: { jsonrpc: '2.0', id: 1, error } }
+      return { status: 200, body: { jsonrpc: '2.0', id: 1, result: { updated: id } } }
+    }, sent)
+    const kinds: string[] = []
+    const counters: VerifyTelemetryCounterEvent[] = []
+    const factory = factoryOf(new Set(['project']), new Set(), kinds)
+    const control = compileWith(step.tpl, [])
+    const res = await sendPrivilegedControl({
+      ctx: ctxOf(log, transport, factory, counters),
+      plan: planOf(step),
+      persona: 't_hi',
+      control,
+      probe: control,
+      upfrontControlBindings: [],
+      salt: {
+        step,
+        idBindings: [],
+        mutationBindings: [{ slotPath: 'body.params.title', value: 'kovo-canary' }],
+        canary: 'kovo-canary',
+        nonce: 'c0ffee06',
+      },
+    })
+    assert.ok(!('ok' in res), JSON.stringify(res))
+    assert.equal(res.fact.status, 200)
+    assert.equal(res.resalted, false, 'record-not-found never takes the salt path')
+    assert.ok(kinds.includes('project'), 'sibling twin minted')
+    assert.ok(
+      !res.fact.rawRequestBody?.includes(TARGET),
+      'control succeeded on the sibling, not the target',
+    )
+    const rpcSends = sent.filter(r => r.path === '/rpc')
+    assert.equal(rpcSends.length, 2, 'original control + one sibling control')
+    assert.ok(!counterHit(counters, 'priv_control_salt_slot_cap_hit'))
+    assert.ok(!counterHit(counters, 'priv_control_conflict_retry_exhausted'))
+  })
+}
+
+test('RPC update 500 internal crash fails closed non_retryable: no sibling mint, no retry, no salt', async () => {
+  const crashes: unknown[] = [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: -32603, message: 'Internal error', data: { code: 'ERR_UNHANDLED' } },
+    },
+    { jsonrpc: '2.0', id: 1, error: { code: -32603, message: 'Internal error' } },
+    { code: 'P2002', message: 'Internal error' },
+    // A denial code anywhere in the envelope vetoes a sibling-shaped not-found code.
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: 'FORBIDDEN', message: 'Internal error', data: { code: 'P2025' } },
+    },
+  ]
+  for (const crash of crashes) {
+    const { log, step } = rpcStep('updateProject', { projectId: TARGET, title: 'Alpha' })
+    const sent: Wire[] = []
+    const transport = fakeTransport(req => {
+      if (req.path === '/factory/create') return { status: 201, body: { ok: true } }
+      return { status: 500, body: crash }
+    }, sent)
+    const kinds: string[] = []
+    const counters: VerifyTelemetryCounterEvent[] = []
+    const control = compileWith(step.tpl, [])
+    const res = await sendPrivilegedControl({
+      ctx: ctxOf(log, transport, factoryOf(new Set(['project']), new Set(), kinds), counters),
+      plan: planOf(step),
+      persona: 't_hi',
+      control,
+      probe: control,
+      upfrontControlBindings: [],
+      salt: {
+        step,
+        idBindings: [],
+        mutationBindings: [{ slotPath: 'body.params.title', value: 'kovo-canary' }],
+        canary: 'kovo-canary',
+        nonce: 'c0ffee07',
+      },
+    })
+    const tag = JSON.stringify(crash)
+    assert.ok('ok' in res && res.failureCode === 'privileged_control_rejected', tag)
+    assert.match(res.detail, /target refused privileged replay/, tag)
+    assert.doesNotMatch(res.detail, /record_not_found|target_consumed/, tag)
+    assert.equal(kinds.length, 0, `no sibling mint on an unrelated crash: ${tag}`)
+    assert.equal(sent.length, 1, `only the original control was sent: ${tag}`)
+    assert.ok(!counterHit(counters, 'priv_control_target_consumed'), tag)
+  }
 })

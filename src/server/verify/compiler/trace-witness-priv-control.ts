@@ -16,7 +16,8 @@
  * `glue`, never refuted, never a lead). The detail names the replaying persona and decoded outcome. A same-path
  * delete (REST `DELETE` or a structural RPC delete op) is never replayed as the privileged control (it would consume
  * the probe target): it uses a host-minted disposable twin sibling instead, else fails closed unsent. A zero-mutation
- * control answered `404`/`410` is `target_consumed`: it retries on a sibling twin, never the salt path.
+ * control answered `404`/`410` is `target_consumed`: it retries on a sibling twin, never the salt path. A structured
+ * record-not-found (`isRecordNotFoundOutcome`, e.g. an ORM not-found envelope on a `500`) routes the same way.
  */
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
@@ -53,6 +54,7 @@ import {
 } from './trace-witness-priv-twin.ts'
 import { hasToken, isIdentifierLiteral } from './trace-witness-seed-slots.ts'
 import { slotPropertyKey } from './trace-witness-slot-key.ts'
+import { isRecordNotFoundOutcome } from './trace-witness-outcome-classify.ts'
 import { templateOf } from './trace-witness-tenant-headers.ts'
 import {
   isRetryableSetupConflict,
@@ -65,8 +67,6 @@ export {
   PRIV_CONTROL_SIBLING_MINTED_COUNTER,
 } from './trace-witness-priv-twin.ts'
 const COLLISION_STATUSES: ReadonlySet<number> = new Set([400, 404, 409, 410, 422])
-/** A zero-mutation privileged control answered with these targeted the already-consumed probe object. */
-const TARGET_CONSUMED_STATUSES: ReadonlySet<number> = new Set([404, 410])
 
 // kovo-cap: physical:PRIV_CONTROL_SIBLING_SALT_SLOTS_GUARD — sibling body slots salted per privileged-control conflict retry (truncation emits verify.witness_replay.priv_control_salt_slot_cap_hit).
 const MAX_PRIV_CONTROL_SIBLING_SLOTS = 3
@@ -278,7 +278,7 @@ function isPrivControlCollision(
   fact: Pick<HostExchangeFact, 'status' | 'responseHeaders' | 'rawResponseBody'>,
 ): boolean {
   if (fact.status !== null && COLLISION_STATUSES.has(fact.status)) return true
-  return isRetryableSetupConflict(step, fact)
+  return isRetryableSetupConflict(step, fact) || isRecordNotFoundOutcome(step, fact)
 }
 
 function isSameTenantPair(ctx: RoundCtx, a: string, b: string): boolean {
@@ -337,8 +337,9 @@ function citesIdentifierSlot(step: Pick<TraceStep, 'tpl'>, errorBody: string): b
   })
 }
 
+/** A zero-mutation control answered record-not-found (`404`/`410` or a structured envelope) hit a gone target. */
 const isTargetConsumed = (r: RejectionFacts): boolean =>
-  r.mutationCount === 0 && r.fact.status !== null && TARGET_CONSUMED_STATUSES.has(r.fact.status)
+  r.mutationCount === 0 && isRecordNotFoundOutcome(r.step, r.fact)
 
 /** `sibling`: why the sibling twin path did not settle (`no_recipe`, `mint_failed:<code>`, `none`). */
 function rejectionDetail(
@@ -352,6 +353,9 @@ function rejectionDetail(
     return `${head}target_consumed (zero-mutation control hit a gone target)${tail}`
   if (r.mutationCount === 0) {
     return `${head}target already consumed or operation is non-idempotent (empty mutation)${tail}`
+  }
+  if (reason === 'non_retryable' && isRecordNotFoundOutcome(r.step, r.fact)) {
+    return `${head}record_not_found (control target filtered or gone)${tail}`
   }
   if (reason === 'non_retryable') return `${head}target refused privileged replay${tail}`
   return citesIdentifierSlot(r.step, r.fact.rawResponseBody ?? '')
@@ -548,11 +552,11 @@ export async function sendPrivilegedControl(
     } else sibNote = siblingOutcomeToken(sib)
   }
   const facts = { opKey, persona, step, fact: first, mutationCount: mutationBindings.length }
-  // `target_consumed` never salts: the sibling twin path above is the only recovery for a gone target.
+  // `target_consumed` / record-not-found never salts: the sibling twin path above is the only recovery.
   if (isTargetConsumed(facts)) emitPrivCounter(ctx, 'priv_control_target_consumed')
   if (
     step.tpl.decoded.isReadOperation ||
-    isTargetConsumed(facts) ||
+    isRecordNotFoundOutcome(step, first) ||
     !isRetryableSetupConflict(step, first)
   ) {
     const detail = rejectionDetail(facts, 'non_retryable', sibNote)
