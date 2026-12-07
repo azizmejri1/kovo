@@ -13,7 +13,7 @@ import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import type { RequestBroker } from '../../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { CredentialProvenanceStore } from '../../core/auth/credential-provenance.ts'
-import { createRunScopePort, createSeamTrace } from '../../core/ports/run-graph.ts'
+import { createRunScopePort, createSeamTrace, type SeamTrace } from '../../core/ports/run-graph.ts'
 import { categoryToOwaspCoverageCategory } from '../../coverage-category.ts'
 import { getRunCanaryRegistry } from '../../engine/entity-factory.ts'
 import {
@@ -86,13 +86,13 @@ function createCoverageRecorder(
 }
 
 /** The run's ONE finding sink: bound exactly once by `openRunSession`; a second bind fails fast. */
-function createFindingSinkSlot(storage: Store, run: Run): RunFindingSinkSlot {
+function createFindingSinkSlot(storage: Store, run: Run, trace: SeamTrace): RunFindingSinkSlot {
   let sink: FindingSink | null = null
   return {
     bind(deps) {
       if (sink)
         throw new Error(`RunGraph ${run.id}: FindingSink is already bound (one sink per run).`)
-      sink = createFindingSink({ storage, run, ...deps })
+      sink = createFindingSink({ storage, run, trace, ...deps })
       return sink
     },
     get bound() {
@@ -149,7 +149,7 @@ export function composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
     originBudgetBreaker: new HostTimeoutBreaker(deps.hostTimeouts),
     personaLedger: new PersonaObjectLedger(),
     frontierStore: { db: storage.client, runId },
-    findingSink: createFindingSinkSlot(storage, run),
+    findingSink: createFindingSinkSlot(storage, run, trace),
     exchangeRecorder: { record: input => recordWireExchange(storage, { run, ...input }) },
     tenantCustodyLease: createTenantCustodyLease(),
     capturedWireVault,

@@ -3,6 +3,7 @@
  * and the canonical rule id used by every failing SARIF result.
  */
 import type { Finding, OwaspCategory } from '../../../domain.ts'
+import { cvssV31Severity } from '../../../shared/cvss-v31.ts'
 import { OWASP_CATEGORY_LABELS, resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import type { SarifFindingInput } from './sarif-export-types.ts'
 
@@ -66,12 +67,34 @@ const CATEGORY_TO_CWE: Record<string, { cwe: string; name: string }> = {
   'llm-ai-security': { cwe: 'CWE-77', name: 'Prompt / AI Tool Injection' },
 }
 
-export const SEVERITY_TO_SCORE: Record<Finding['severity'], string> = {
-  critical: '9.5',
-  high: '8.0',
-  medium: '5.5',
-  low: '3.0',
-  informational: '1.0',
+/**
+ * Lowest CVSS v3.1 score inside each qualitative band: the never-inflating `security-severity` of a legacy finding
+ * that carries no calibrated `cvssScore` (or whose operator-overridden severity left its CVSS band).
+ */
+const UNCALIBRATED_BAND_FLOOR: Readonly<Record<Finding['severity'], number>> = {
+  critical: 9,
+  high: 7,
+  medium: 4,
+  low: 0.1,
+  informational: 0,
+}
+
+/**
+ * SARIF `security-severity` (numeric string, one decimal): the finding's deterministic CVSS v3.1 base score when it
+ * falls in the effective severity band, else the band floor.
+ */
+export function sarifSecuritySeverity(
+  finding: Pick<SarifFindingInput, 'cvssScore'>,
+  effectiveSeverity: Finding['severity'],
+): string {
+  const score = finding.cvssScore
+  const calibrated =
+    typeof score === 'number' &&
+    Number.isFinite(score) &&
+    score >= 0 &&
+    score <= 10 &&
+    cvssV31Severity(score) === effectiveSeverity
+  return (calibrated ? score : UNCALIBRATED_BAND_FLOOR[effectiveSeverity]).toFixed(1)
 }
 
 export function severityToSarifLevel(severity: Finding['severity']): 'error' | 'warning' | 'note' {

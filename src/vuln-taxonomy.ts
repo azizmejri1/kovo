@@ -860,6 +860,13 @@ const UNCLASSIFIED_ATTRIBUTION: VulnProofAttribution = Object.freeze({
   remediation: 'Review the verified transcript and classify this receipt class in src/vuln-taxonomy.ts before applying class-specific remediation.',
 })
 
+/** Registered taxonomy key (normalized id/alias) of a class label, or `null` when it is not a registered class. */
+export function vulnTaxonomyKey(vulnClass: string | null | undefined): string | null {
+  if (!vulnClass || typeof vulnClass !== 'string') return null
+  const key = normalizeSnakeKey(vulnClass)
+  return key && TAXONOMY_BY_SNAKE_KEY.has(key) ? key : null
+}
+
 /** Resolve any receipt/finding vulnerability class label to its canonical taxonomy entry. */
 export function lookupVulnTaxonomy(vulnClass: string | null | undefined): VulnTaxonomyEntry | null {
   if (!vulnClass || typeof vulnClass !== 'string') return null

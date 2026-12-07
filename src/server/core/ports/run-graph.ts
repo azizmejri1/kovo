@@ -61,6 +61,7 @@ const SEAM_COUNTERS = [
   'seam.lead.confirmed_observed',
   'seam.lead.settled',
   'seam.lead.event_dropped',
+  'finding.cvss_v31.calibrated',
   ...C22_LLM_SEAM_COUNTERS,
 ] as const
 export type SeamCounter = (typeof SEAM_COUNTERS)[number]
