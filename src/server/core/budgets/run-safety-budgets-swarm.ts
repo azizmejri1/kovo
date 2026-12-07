@@ -69,3 +69,17 @@ export const SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS = 640
  * Captured frames are only request templates — the replayer re-executes the winner live in each isolated round.
  */
 export const WITNESS_CAPTURED_READBACK_MAX_CANDIDATES = 128
+
+/**
+ * Template sink hypothesis code-slice header line ceilings (`renderHypothesisCodeSlice`): own declared prolog (XML lead
+ * lines + trailing pre-body lines, or the first non-empty lines of a plain template), the nearest enclosing block opener
+ * and the multi-hop entry document's prolog. Never silent: a clipped header is counted per hypothesis under
+ * `sliceHeadersTruncated` and reported on `session.sink_compiler.hypotheses_bound`.
+ */
+export const TEMPLATE_SLICE_HEADER_BUDGETS = {
+  prolog: 6,
+  prologLead: 2,
+  plainProlog: 4,
+  opener: 1,
+  entry: 3,
+} as const

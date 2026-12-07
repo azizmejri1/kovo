@@ -129,6 +129,8 @@ export interface CompiledSinkReport {
   readonly slicesDropped: number
   /** Entrypoints whose call reach hit `SINK_REACH_FANOUT_MAX` (deeper callees were not inspected). */
   readonly reachFanoutTruncated: number
+  /** Kept template code slices whose declared header was clipped by `TEMPLATE_SLICE_HEADER_BUDGETS`. */
+  readonly sliceHeadersTruncated: number
 }
 
 /** kind -> [family, suggested kernel oracle]. */
@@ -737,15 +739,19 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     const extra = { ...shape, routeMatchTier: t.routeMatchTier }
     mk(ref)(t.kind, { file: t.file, depth: t.hops }, t.line, t.unbound, t.why, extra)
   }
+  const headerClipped = new Set<string>()
   const sliceOf = (h: CompiledSinkHypothesis): string =>
     renderHypothesisCodeSlice(
       h,
       g.files.get(h.file) ?? templateFiles.get(h.file) ?? '',
       templateFiles.get(h.entrypointFile),
       RENDER,
+      () => headerClipped.add(h.id),
     )
   const alloc = allocateCodeSlices([...out.values()], sliceOf, APP_KNOWLEDGE_BRIEFING_MAX_CHARS)
   const slicesDropped = alloc.slicesDropped
+  // Dropped slices are already counted under `slicesDropped`; count header clips on kept slices only.
+  const sliceHeadersTruncated = [...headerClipped].filter(id => alloc.slices.has(id)).length
   const order = (a: CompiledSinkHypothesis, b: CompiledSinkHypothesis): number =>
     a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || (a.kind < b.kind ? -1 : 1)
   const hypotheses = [...out.values()]
@@ -760,7 +766,8 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     templates.truncated ||
     templates.oversizeSkipped > 0 ||
     slicesDropped > 0 ||
-    reachFanoutTruncated > 0
+    reachFanoutTruncated > 0 ||
+    sliceHeadersTruncated > 0
   return {
     hypotheses,
     entrypoints: entries.length,
@@ -777,5 +784,6 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     templateSitesUnrouted: templates.sites.length - routed,
     slicesDropped,
     reachFanoutTruncated,
+    sliceHeadersTruncated,
   }
 }

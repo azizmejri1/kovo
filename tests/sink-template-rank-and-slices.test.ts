@@ -20,7 +20,10 @@ import {
   structuralPriorityTier,
   type SliceCandidate,
 } from '../src/server/discovery/audit/sink-hypothesis-slices.ts'
-import { compileTemplateSites } from '../src/server/discovery/audit/sink-template-compile.ts'
+import {
+  ALTERNATE_ROUTES_HINT_MARKER,
+  compileTemplateSites,
+} from '../src/server/discovery/audit/sink-template-compile.ts'
 import { templateSites } from '../src/server/discovery/audit/sink-template-family.ts'
 import { orderSinkHypothesesByFamilyDiversity } from '../src/server/engine/app-knowledge-index.ts'
 import {
@@ -32,6 +35,7 @@ import {
   APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
   MAX_SINK_CALL_DEPTH,
   resolveDataAccessObligationScanBudgets,
+  TEMPLATE_SINK_SCAN_BUDGETS,
 } from '../src/server/run-safety-budgets.ts'
 
 const roots: string[] = []
@@ -386,6 +390,57 @@ describe('header-preserving template code slice', () => {
     assert.equal(plain, doc().split('\n').slice(79, 109).join('\n'))
   })
 
+  it('header ceilings that drop declared prolog lines fire onHeaderTruncated (never silent)', () => {
+    let fired = 0
+    const clipped = renderHypothesisCodeSlice(
+      { ...h, entrypointKind: 'template' },
+      doc(),
+      undefined,
+      RENDER,
+      () => (fired += 1),
+    )
+    assert.ok(clipped.includes('<dialect>calc-v2</dialect>'))
+    assert.equal(
+      fired,
+      1,
+      'a 20-line declared XML prolog exceeds TEMPLATE_SLICE_HEADER_BUDGETS.prolog',
+    )
+    const short = doc()
+      .split('\n')
+      .map((l, i) => (i >= 3 && i < 18 ? '' : l))
+      .join('\n')
+    renderHypothesisCodeSlice({ ...h, entrypointKind: 'template' }, short, undefined, RENDER, () =>
+      assert.fail('a prolog within budget is not truncation'),
+    )
+    const head = Array.from({ length: 6 }, (_, i) => `## header ${i}`)
+    const vm = [...head, '', ...Array.from({ length: 40 }, (_, i) => `body ${i}`), '$x'].join('\n')
+    const plain = {
+      file: 'tpl/a.vm',
+      line: 48,
+      entrypointFile: 'tpl/a.vm',
+      entrypointKind: 'template',
+    }
+    let plainFired = false
+    renderHypothesisCodeSlice(plain, vm, undefined, RENDER, () => (plainFired = true))
+    assert.equal(plainFired, true, 'a 6-line leading plain header exceeds plainProlog')
+    const brief = ['## one', '## two', '', ...vm.split('\n').slice(7)].join('\n')
+    renderHypothesisCodeSlice({ ...plain, line: 44 }, brief, undefined, RENDER, () =>
+      assert.fail('a 2-line leading header is not truncation'),
+    )
+  })
+
+  it('a clipped compiled template header is reported as sliceHeadersTruncated', () => {
+    const meta = Array.from({ length: 12 }, (_, i) => `<meta${i}>x</meta${i}>`).join('\n')
+    const filler = Array.from({ length: 40 }, (_, i) => `line ${i}`)
+    const text =
+      `<?xml version="1.1" encoding="UTF-8"?>\n<document>\n<web>SpaceA</web>\n<name>Deep</name>\n${meta}\n` +
+      `<content>${velocity(...filler, '#set ($t = $request.text)', '$t')}</content>\n</document>\n`
+    const out = compileSinkHypotheses({ repoDir: repo({ 'SpaceA/Deep.xml': text }), routeIr: [] })
+    assert.equal(out.hypotheses.length, 1)
+    assert.equal(out.sliceHeadersTruncated, 1)
+    assert.equal(out.truncated, true, 'header clipping is structured truncation')
+  })
+
   it('a deep compiled template sink carries its prolog in codeSlice', () => {
     const filler = Array.from({ length: 60 }, (_, i) => `line ${i}`)
     const text =
@@ -444,6 +499,31 @@ describe('per-cause template truncation telemetry', () => {
     const out = compileSinkHypotheses({ repoDir: repo({ 'SpaceA/Feed.xml': feed }), routeIr: [] })
     assert.equal(out.truncated, false)
     assert.equal(out.oversizeSkipped, 0)
+    assert.equal(out.sliceHeadersTruncated, 0)
+  })
+
+  it('merged alternates across one (operationKey, kind) group past the route budget set bindTruncated', () => {
+    const files = { 'x/page.vm': '#evaluate($request.q)\n', 'y/page.vm': '#evaluate($request.q)\n' }
+    const own = (dir: string): string[] => ['m', 'n', 'o'].map(p => `/${p}/${dir}/page`)
+    const livePaths = ['/a/page.vm', ...own('x'), ...own('y')]
+    const max = TEMPLATE_SINK_SCAN_BUDGETS.maxLiveRoutesPerTemplate
+    assert.equal(1 + own('x').length, max, 'each document alone fits the live-route budget')
+    const out = compileTemplateSites({ repoDir: repo(files), livePaths })
+    const evals = out.sites.filter(s => s.kind === 'template_expression_eval')
+    assert.equal(evals.length, 1, 'both documents share one (operationKey, kind) slot')
+    assert.equal(evals[0]!.operationKey, 'http:GET /a/page.vm')
+    const hint = evals[0]!.requestShapeHint ?? ''
+    const alternates = hint.slice(hint.indexOf(ALTERNATE_ROUTES_HINT_MARKER)).split(',').length
+    assert.equal(alternates, max - 1, hint)
+    assert.equal(out.bindTruncated, true)
+    assert.equal(out.truncated, true)
+    const report = compileSinkHypotheses({ repoDir: repo(files), routeIr: [], livePaths })
+    assert.equal(report.templateBindTruncated, true)
+    const fits = compileTemplateSites({
+      repoDir: repo({ 'x/page.vm': files['x/page.vm'] }),
+      livePaths,
+    })
+    assert.equal(fits.bindTruncated, false, 'a single document within budget is not truncated')
   })
 })
 

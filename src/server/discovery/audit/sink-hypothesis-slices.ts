@@ -12,6 +12,7 @@
  *   5. deterministic `file:line` (then id).
  * No vocabulary: only operation-key shape, hint presence and counts.
  */
+import { TEMPLATE_SLICE_HEADER_BUDGETS as HEADER } from '../../run-safety-budgets.ts'
 import {
   ALTERNATE_ROUTES_HINT_MARKER,
   ROUTE_MATCH_TIER,
@@ -142,8 +143,6 @@ export interface CodeSliceRender {
   readonly lines: number
   readonly lineChars: number
 }
-/** Header ceilings of a template slice: own prolog, enclosing block opener, multi-hop entry prolog. */
-const HEADER = { prolog: 6, prologLead: 2, plainProlog: 4, opener: 1, entry: 3 } as const
 /** XML template document body opener (wiki page documents keep their declared prolog above it). */
 const XML_BODY_OPEN = '<content>'
 /** Script / macro block opener (template-language grammar: a non-closing wiki macro or a macro definition). */
@@ -156,23 +155,39 @@ const nonEmptyIdx = (lines: readonly string[], from: number, to: number): number
   return out
 }
 
-/** Declared-prolog line indexes (< `limit`): XML lead + trailing pre-body lines, else the first non-empty lines. */
-function prologIdx(rel: string, lines: readonly string[], limit: number, max: number): number[] {
+interface PrologPick {
+  readonly idx: readonly number[]
+  /** Declared header lines were dropped by a `TEMPLATE_SLICE_HEADER_BUDGETS` ceiling. */
+  readonly clipped: boolean
+}
+
+/**
+ * Declared-prolog line indexes (< `limit`): XML lead + trailing pre-body lines, else the first non-empty lines. The
+ * declared header of a plain template is its leading contiguous non-empty run (a blank line ends it).
+ */
+function prologIdx(rel: string, lines: readonly string[], limit: number, max: number): PrologPick {
   const body = rel.toLowerCase().endsWith('.xml')
     ? lines.findIndex(l => l.includes(XML_BODY_OPEN))
     : -1
-  if (body < 0 || body >= limit)
-    return nonEmptyIdx(lines, 0, limit).slice(0, Math.min(max, HEADER.plainProlog))
+  if (body < 0 || body >= limit) {
+    const all = nonEmptyIdx(lines, 0, limit)
+    const idx = all.slice(0, Math.min(max, HEADER.plainProlog))
+    let head = 0
+    while (head < all.length && all[head] === all[0]! + head) head += 1
+    return { idx, clipped: head > idx.length }
+  }
   const pre = nonEmptyIdx(lines, 0, body + 1).filter(i => !lines[i]!.trimStart().startsWith('<?'))
   const lead = pre.slice(0, Math.min(HEADER.prologLead, max))
   const tail = max > lead.length ? pre.slice(lead.length).slice(lead.length - max) : []
-  return [...lead, ...tail]
+  const idx = [...lead, ...tail]
+  return { idx, clipped: idx.length < pre.length }
 }
 
 /**
  * `<= render.lines` source lines around a sink. Non-template hypotheses: the plain `[line - before, +lines)` window.
  * Template hypotheses past the top keep their declared prolog, the nearest enclosing block opener and (multi-hop) the
  * entry document's prolog, so the hunter sees the document's actual dialect. Structural only (zero vocabulary).
+ * `onHeaderTruncated` fires once when a header ceiling (`TEMPLATE_SLICE_HEADER_BUDGETS`) drops declared header lines.
  */
 export function renderHypothesisCodeSlice(
   h: {
@@ -184,6 +199,7 @@ export function renderHypothesisCodeSlice(
   text: string,
   entryText: string | undefined,
   render: CodeSliceRender,
+  onHeaderTruncated?: () => void,
 ): string {
   const clip = (l: string): string =>
     l.length > render.lineChars ? `${l.slice(0, render.lineChars)}…` : l
@@ -196,14 +212,16 @@ export function renderHypothesisCodeSlice(
       .join('\n')
   if (h.entrypointKind !== 'template') return plain(render.lines)
   const entry = entryText !== undefined && h.entrypointFile !== h.file ? entryText.split('\n') : []
-  const entryLines = prologIdx(h.entrypointFile, entry, entry.length, HEADER.entry).map(
-    i => entry[i]!,
-  )
-  const own = from > 0 ? prologIdx(h.file, lines, from, HEADER.prolog) : []
+  const entryPick = prologIdx(h.entrypointFile, entry, entry.length, HEADER.entry)
+  const entryLines = entryPick.idx.map(i => entry[i]!)
+  const ownPick = from > 0 ? prologIdx(h.file, lines, from, HEADER.prolog) : undefined
+  const own = ownPick?.idx ?? []
   let opener = -1
   for (let i = from - 1; i > (own.at(-1) ?? -1) && opener < 0; i -= 1)
     if (BLOCK_OPENER_RE.test(lines[i]!)) opener = i
-  const kept = [...own, ...(opener >= 0 ? [opener] : [])].slice(0, HEADER.prolog + HEADER.opener)
+  const picked = [...own, ...(opener >= 0 ? [opener] : [])]
+  const kept = picked.slice(0, HEADER.prolog + HEADER.opener)
+  if (entryPick.clipped || ownPick?.clipped || kept.length < picked.length) onHeaderTruncated?.()
   if (kept.length === 0 && entryLines.length === 0) return plain(render.lines)
   const header = [
     ...(entryLines.length > 0 ? [`// entry header (${h.entrypointFile})`, ...entryLines] : []),

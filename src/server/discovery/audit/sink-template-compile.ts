@@ -326,7 +326,7 @@ export interface TemplateCompileResult {
   readonly truncated: boolean
   /** Template walk hit its file / byte ceiling (later documents were never read). */
   readonly walkTruncated: boolean
-  /** Include-hop, include fan-out, macro-closure or live-route fan-out ceiling was hit while binding a site. */
+  /** Include-hop, include fan-out, macro-closure, live-route or merged-alternate fan-out ceiling hit while binding. */
   readonly bindTruncated: boolean
   /** Template documents skipped for exceeding the per-file byte ceiling (never scanned). */
   readonly oversizeSkipped: number
@@ -348,7 +348,7 @@ type TemplateSiteDraft = Pick<
 function dedupeByOperation(
   drafts: readonly TemplateSiteDraft[],
   maxRoutes: number,
-): CompiledTemplateSite[] {
+): { readonly sites: CompiledTemplateSite[]; readonly truncated: boolean } {
   const rank = (a: TemplateSiteDraft, b: TemplateSiteDraft): number =>
     b.routeMatchTier - a.routeMatchTier ||
     Number(b.guards.length > 0) - Number(a.guards.length > 0) ||
@@ -359,7 +359,8 @@ function dedupeByOperation(
     const key = `${d.operationKey}|${d.site.kind}`
     groups.set(key, [...(groups.get(key) ?? []), d])
   }
-  return [...groups.values()].map(group => {
+  let truncated = false
+  const sites = [...groups.values()].map(group => {
     const [rep, ...rest] = [...group].sort(rank)
     const { site } = rep!
     const { entrypointFile, entrypointLine, hops, operationKey, routeMatchTier } = rep!
@@ -368,9 +369,10 @@ function dedupeByOperation(
     const unbound = [...new Set([site, ...rest.map(d => d.site)].flatMap(x => x.unbound))]
     // Alternates merge across the group (never only the representative's); the primary route is never an alternate.
     const primary = operationKey.slice(operationKey.indexOf(' ') + 1)
-    const alternates = [...new Set(group.flatMap(d => d.alternates))]
-      .filter(r => r !== primary)
-      .slice(0, Math.max(0, maxRoutes - 1))
+    const merged = [...new Set(group.flatMap(d => d.alternates))].filter(r => r !== primary)
+    const alternates = merged.slice(0, Math.max(0, maxRoutes - 1))
+    // A merged-alternate cut is live-route fan-out truncation too (never silent: ORs into `bindTruncated`).
+    truncated ||= merged.length > alternates.length
     const hint = shapeHintOf(guards, unbound, alternates)
     return {
       ...site,
@@ -380,6 +382,7 @@ function dedupeByOperation(
       ...(hint ? { requestShapeHint: hint } : {}),
     }
   })
+  return { sites, truncated }
 }
 
 /** Template documents under the deployed roots, walked with the obligation scan budgets (bounded, total). */
@@ -437,7 +440,9 @@ export function compileTemplateSites(input: {
       })
     }
   }
-  const sites = dedupeByOperation(raw, maxRoutes)
+  const deduped = dedupeByOperation(raw, maxRoutes)
+  const sites = deduped.sites
+  bindTruncated ||= deduped.truncated
   const walkTruncated = walked.truncated
   const truncated = walkTruncated || bindTruncated
   return { sites, files: texts, truncated, walkTruncated, bindTruncated, oversizeSkipped }
