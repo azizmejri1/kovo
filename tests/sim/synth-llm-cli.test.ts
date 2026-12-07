@@ -121,7 +121,8 @@ const failoverRun = early(replayRun.catch(() => undefined).then(() => cli(['run'
 // K=3 full Execution runs in one child (~13s standalone): under gate load this case alone can pass the default 25s
 // case timeout, so it carries an explicit budget well inside the 55s file budget (the rest of the file overlaps it).
 // CI doubles the file budget (run-fast-tests.sh CI_TIMEOUT_SCALE), so this case budget scales with it.
-const DETERMINISM_BUDGET_MS = 45_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
+const DETERMINISM_BUDGET_MS =
+  45_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
 test(
   'run --verify-determinism 3: K/K byte-identical tape SHA-256, 0 confirmed, invariants green',
   { timeout: DETERMINISM_BUDGET_MS },

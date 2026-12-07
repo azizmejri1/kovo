@@ -220,14 +220,19 @@ async function liarControl(): Promise<Scorecard> {
   const r = await startMuseum().control
   const card = JSON.parse(r.stdout.trim().split('\n').at(-1) || '{}') as Scorecard
   const tail = r.stderr.split('\n').slice(-4).join(' | ')
-  assert.equal(r.code, 0, `control run: status=${String(card.status)} signature=${card.signature} | ${tail}`)
+  assert.equal(
+    r.code,
+    0,
+    `control run: status=${String(card.status)} signature=${card.signature} | ${tail}`,
+  )
   return card
 }
 
 // Exhibits await a CPU-bounded child pool (plus the liar control), so the first case absorbs the pool
 // spin-up on a saturated gate host: explicit 45s case budget, inside the file's 55s budget. CI doubles both
 // (run-fast-tests.sh CI_TIMEOUT_SCALE), so the case budget scales with it instead of undercutting it.
-const CASE_BUDGET_MS = 45_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
+const CASE_BUDGET_MS =
+  45_000 * (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? 2 : 1)
 for (const [i, ex] of EXHIBITS.entries()) {
   test(`museum exhibit: ${ex.id}`, { timeout: CASE_BUDGET_MS }, async () => {
     const r = await startMuseum().exhibits[i]!
