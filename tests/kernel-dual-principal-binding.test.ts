@@ -24,9 +24,8 @@ import {
   type MintedCanaryInput,
   type RawFactExchangeInput,
 } from '../src/server/kernel/index.ts'
+import { scriptOnlyOracleRoute } from '../src/server/engine/tools/verify-finding-script-only.ts'
 import {
-  DUAL_BINDING_ORACLE,
-  DUAL_BINDING_PROOF_PATH,
   DUAL_BINDING_PROVE_RECIPE,
   isDualBindingClass,
 } from '../src/server/verify/compiler/dual-binding-hints.ts'
@@ -596,8 +595,7 @@ test('existing K4 consented-invite & tenancy pre-anchor membership-grant corpus 
 })
 
 test('dual-binding-hints: exact alias resolver and Mode D recipe contract', () => {
-  assert.equal(DUAL_BINDING_ORACLE, 'dual_principal_binding')
-  assert.equal(DUAL_BINDING_PROOF_PATH, 'ctx.prove.bindingHijack')
+  assert.ok(DUAL_BINDING_PROVE_RECIPE.startsWith('dual_principal_binding '))
   for (const k of [
     'dual_principal_binding',
     'binding-hijack',
@@ -609,6 +607,18 @@ test('dual-binding-hints: exact alias resolver and Mode D recipe contract', () =
   assert.equal(isDualBindingClass('bola'), false)
   assert.equal(isDualBindingClass(null), false)
   assert.ok(DUAL_BINDING_PROVE_RECIPE.includes('ctx.prove.bindingHijack'))
+})
+
+test('dual-binding-hints: verify_finding routes dual-binding aliases script-only with the Mode D recipe', () => {
+  for (const oracle of ['dual_principal_binding', 'invite-hijack', 'oauth_state_swap']) {
+    const route = scriptOnlyOracleRoute(oracle, new Set())
+    assert.equal(route?.failureCode, 'dual_binding_needs_script')
+    assert.equal(route?.recipe, DUAL_BINDING_PROVE_RECIPE)
+    assert.equal(route?.scriptOracle, undefined)
+  }
+  // A registered verify_finding oracle is never re-routed.
+  assert.equal(scriptOnlyOracleRoute('invite_hijack', new Set(['invite_hijack'])), null)
+  assert.equal(scriptOnlyOracleRoute('bola', new Set()), null)
 })
 
 function rpcCall(
