@@ -2,7 +2,7 @@
   "id": "ssrf-oob-tp",
   "side": "tp",
   "archetype": "ssrf-oob-callback",
-  "description": "Server-side request forgery on webhook preview endpoint verified by a unique request-side canary URL carrier and host-signed OOB callback.",
+  "description": "Server-side request forgery on webhook preview endpoint verified by a unique request-side canary URL carrier and host-signed OOB callback. The host forwards a K4 Tier A (response_secret_readback) boundary attestation bound to the carrier exchange.",
   "covers": {
     "files": [
       "src/server/host-fact-log.ts",
@@ -89,7 +89,11 @@
         "stage": "immediate",
         "latencyMs": 42,
         "receivedAtOffsetMs": 700,
-        "injectedAtOffsetMs": 150
+        "injectedAtOffsetMs": 150,
+        "custodyBoundary": {
+          "tier": "response_secret_readback",
+          "probeExchangeId": "ssrf_probe"
+        }
       }
     ]
   },

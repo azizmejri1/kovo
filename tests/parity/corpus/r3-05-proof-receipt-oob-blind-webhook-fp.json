@@ -21,7 +21,7 @@
     "impact": "A delivered external callback without a secret readback or internal boundary hit proves only a by-design outbound fetch."
   },
   "paths": {
-    "replay": false,
+    "replay": true,
     "floorReceipt": false,
     "evaluateClaims": false,
     "composite": false,
@@ -35,7 +35,19 @@
     "vulnClass": "ssrf",
     "claimedDelta": "The target fetched the injected callback URL after the validation request carried it.",
     "targetMethod": "POST",
-    "targetPathAndQuery": "/api/outbound/validate"
+    "targetPathAndQuery": "/api/outbound/validate",
+    "oobEvents": [
+      {
+        "id": "oob-evt-r305-1",
+        "canaryId": "can-r305-1",
+        "token": "kovo-canary-00112233445566778899aabb",
+        "delivered": true,
+        "stage": "immediate",
+        "latencyMs": 40,
+        "receivedAtOffsetMs": 650,
+        "injectedAtOffsetMs": 150
+      }
+    ]
   },
   "personas": [],
   "exchanges": [
@@ -57,6 +69,9 @@
       }
     }
   ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps.prb.status, expected: \"host-attested K4 boundary tier on every cited OOB callback\" }"
+  },
   "r305OobReceiptPins": [
     {
       "id": "blind-external-callback",

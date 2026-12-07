@@ -222,6 +222,8 @@ interface ParityCase {
       latencyMs?: number
       receivedAtOffsetMs: number
       injectedAtOffsetMs?: number
+      /** R3-05 K4: host-memory boundary attestation (never part of the signed callback record). */
+      custodyBoundary?: ReceiptOobEvent['custodyBoundary']
     }>
     browserTraces?: Array<{
       id: string
@@ -1829,7 +1831,11 @@ test('path parity [verifyReceipt]: verifies all manifest receipt classes offline
         receivedAtMs: baseTs + evt.receivedAtOffsetMs,
         ...(evt.injectedAtOffsetMs !== undefined ? { injectedAtMs: baseTs + evt.injectedAtOffsetMs } : {}),
       }
-      return { ...baseEvt, callbackSignature: signOobCallback(baseEvt, SIGNING_KEY) }
+      return {
+        ...baseEvt,
+        callbackSignature: signOobCallback(baseEvt, SIGNING_KEY),
+        ...(evt.custodyBoundary ? { custodyBoundary: evt.custodyBoundary } : {}),
+      }
     })
 
     const browserTraces: ReceiptBrowserTrace[] = (pr.browserTraces ?? []).map(tr => ({

@@ -188,25 +188,47 @@ describe('Track D Cut 1: graduated floor recipes via Track A2 Tier-1 primitives'
       controlToken,
       controlJsonBody: { url: `http://127.0.0.1/${controlToken}` },
     }
+    // Host exchange recorder: the injection exchange is the last one recorded before the relay lookup.
+    let exchangeSeq = 0
+    let lastExchangeId = ''
+    const recordExchange = () => (lastExchangeId = `ex-d1-oob-${++exchangeSeq}`)
+    const oobDeps = (runId: string, oob: NonNullable<FloorRecipeDeps['oob']>) =>
+      brokerFloorRecipeDeps({ broker, grant, signal: AbortSignal.timeout(5_000), origin: ORIGIN, runId, recordExchange, oob })
     // Test-local host canary relay: only tokens in `triggeredTokens` are delivered, post-dating injection.
+    // R3-05 (K4): a delivered callback carries the host-attested Tier A readback bound to the injection exchange.
     const relayFor = (triggeredTokens: Set<string>, tsOffsetMs = 10): NonNullable<FloorRecipeDeps['oob']> => async ({ token, injectedAtMs }) =>
       triggeredTokens.has(token)
-        ? { id: `oob-${token.slice(0, 12)}`, callbackId: `oob:${token.slice(0, 16)}`, token, targetOrigin: ORIGIN, delivered: true, stage: 'immediate', receivedAtMs: Date.now() + tsOffsetMs, injectedAtMs: injectedAtMs ?? Date.now() }
+        ? {
+            id: `oob-${token.slice(0, 12)}`, callbackId: `oob:${token.slice(0, 16)}`, token, targetOrigin: ORIGIN,
+            delivered: true, stage: 'immediate',
+            receivedAtMs: Date.now() + tsOffsetMs, injectedAtMs: injectedAtMs ?? Date.now(),
+            custodyBoundary: { tier: 'response_secret_readback', probeExchangeId: lastExchangeId },
+          }
         : null
 
     // TP: only probe token observed on independent OOB relay
-    const tp = await executeFloorRecipeById('oob_callback', args, brokerFloorRecipeDeps({ broker, grant, signal: AbortSignal.timeout(5_000), origin: ORIGIN, runId: 'run-d1-oob-tp', oob: relayFor(new Set([probeToken])) }))
+    const tp = await executeFloorRecipeById('oob_callback', args, oobDeps('run-d1-oob-tp', relayFor(new Set([probeToken]))))
     assert.equal(tp.result.confirmed, true, JSON.stringify(tp.failure))
     assert.equal(tp.primitive?.primitive, 'oob_and_execution_witness')
     assert.equal(tp.primitive?.satisfied, true)
 
     // FP 1: reflected canary in HTTP response, ZERO OOB relay callback
-    const fpReflected = await executeFloorRecipeById('oob_callback', args, brokerFloorRecipeDeps({ broker, grant, signal: AbortSignal.timeout(5_000), origin: ORIGIN, runId: 'run-d1-oob-refl', oob: relayFor(new Set()) }))
+    const fpReflected = await executeFloorRecipeById('oob_callback', args, oobDeps('run-d1-oob-refl', relayFor(new Set())))
     assert.equal(fpReflected.result.confirmed, false)
 
     // FP 2: control canary also fired on relay
-    const fpControlFired = await executeFloorRecipeById('oob_callback', args, brokerFloorRecipeDeps({ broker, grant, signal: AbortSignal.timeout(5_000), origin: ORIGIN, runId: 'run-d1-oob-ctrl', oob: relayFor(new Set([probeToken, controlToken])) }))
+    const controlRelay = relayFor(new Set([probeToken, controlToken]))
+    const fpControlFired = await executeFloorRecipeById('oob_callback', args, oobDeps('run-d1-oob-ctrl', controlRelay))
     assert.equal(fpControlFired.result.confirmed, false)
+
+    // FP 3 (R3-05 K4): the same delivered callback without a host-attested boundary tier is a blind webhook shape.
+    const blindRelay: NonNullable<FloorRecipeDeps['oob']> = async (query) => {
+      const event = await relayFor(new Set([probeToken]))(query)
+      return event ? { ...event, custodyBoundary: undefined } : null
+    }
+    const fpBlind = await executeFloorRecipeById('oob_callback', args, oobDeps('run-d1-oob-blind', blindRelay))
+    assert.equal(fpBlind.result.confirmed, false)
+    assert.match(fpBlind.failure?.message ?? '', /oob_external_blind_webhook_only/)
   })
 })
 
