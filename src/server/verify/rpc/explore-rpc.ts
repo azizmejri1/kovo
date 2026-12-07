@@ -53,6 +53,13 @@ import type { HostFactLog } from '../../host-fact-log.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { redact } from '../../redact.ts'
+import {
+  liveCaptureInputOf,
+  observedScanTelemetry,
+  type ExploreLiveCaptureSink,
+  type ObservedRequest,
+  type ObservedScan,
+} from './explore-rpc-observed.ts'
 import { asRecord } from '../../verify-claims.ts'
 import { isGrantorPrivilege, markTenantPairTainted } from '../compiler/trace-witness-replayer.ts'
 import type { VerifyTranscriptRecord } from '../../verify-claims.ts'
@@ -121,9 +128,9 @@ const BODY_PREVIEW_CHARS = 2048
 // kovo-cap: render:echoed unsupported-op label in the RPC error
 const MAX_SAFE_OP_CHARS = 40
 // kovo-cap: physical:per-call decode window over the newest recorded exchanges (ctx.world / ctx.actions)
-const MAX_OBSERVED_SCAN = 2000
+const MAX_OBSERVED_SCAN = 8000
 // kovo-cap: render:distinct routes / actions listed to the script
-const MAX_WORLD_ROUTES = 200
+const MAX_WORLD_ROUTES = 1000
 // kovo-cap: render:newest exchange ids listed by ctx.world()
 const MAX_RECENT_EXCHANGES = 25
 // kovo-cap: render:host-known resource ids listed per persona by ctx.ids()
@@ -175,6 +182,8 @@ export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   /** Run `RunEntityFactory` behind `ctx.setupVictim` (absent => `entity_factory_unavailable`, never a silent no-op). */
   readonly entityFactory?: ExploreEntityFactoryPort | null
   readonly onSeamEvent?: (event: ExploreSeamEvent) => void
+  /** Run Plane-1 sink for 2xx REPL exchanges (vault + ledger); absent => fact-log mirroring only. */
+  readonly onLiveCapture?: ExploreLiveCaptureSink
 }
 
 /** One broker exchange as returned to the exploring script / model (worker-scrubbed). */
@@ -200,33 +209,6 @@ interface ExplorePersonaSummary {
   readonly privilege: string | null
 }
 
-/** Host-recorded request plane needed to describe the observed world (fact log or own transcript). */
-interface ObservedRequest {
-  readonly id: string
-  readonly origin: string
-  readonly method: string
-  readonly pathAndQuery: string
-  readonly status: number | null
-  readonly persona: string | null
-  readonly headers: Readonly<Record<string, string>>
-  readonly body: string | null
-  readonly responseBody: string | null
-}
-
-/** Newest-last decode window plus explicit truncation facts (a `MAX_OBSERVED_SCAN` hit is never silent). */
-interface ObservedScan {
-  readonly items: readonly ObservedRequest[]
-  readonly totalObserved: number
-  readonly truncated: boolean
-}
-
-/** Structured scan-cap telemetry echoed by `ctx.world()` / `ctx.actions()`. */
-const observedScanTelemetry = (scan: ObservedScan) => ({
-  totalObservedExchanges: scan.totalObserved,
-  scannedObservedExchanges: scan.items.length,
-  truncatedObservedExchanges: scan.truncated ? scan.totalObserved - scan.items.length : 0,
-})
-
 const nonEmpty = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
 /** Deterministic capability slot name from a selector path (handle-safe charset). */
@@ -240,7 +222,9 @@ function sealSlotOf(jsonPath: string): string {
 
 export class ExploreRpcServer extends VerifyRpcServer {
   private readonly explore: ExploreRpcServerOptions
-  private readonly exchangeLog: ExploreExchangeSummary[] = []
+  private exchangeLog: ExploreExchangeSummary[] = []
+  /** Cursor of `exchangeLog[0]`: the log keeps only the current lease window (see `exchangeCursor`). */
+  private logBase = 0
   private readonly recordedIds = new Set<string>()
   /** `exchangeId + jsonPath` → minted handle, so re-sealing the same value is idempotent (bounded by seal budgets). */
   private readonly sealedSelectors = new Map<string, string>()
@@ -262,14 +246,20 @@ export class ExploreRpcServer extends VerifyRpcServer {
     )
   }
 
-  /** Monotonic position in the exchange log (pass to `exchangesSince` to slice one script run). */
+  /**
+   * Monotonic position in the exchange log (pass to `exchangesSince` to slice one script run). Read once per pooled lease
+   * at script start: entries before it were already returned to the previous lease, so the log is reset to bound memory.
+   */
   get exchangeCursor(): number {
-    return this.exchangeLog.length
+    this.logBase += this.exchangeLog.length
+    this.exchangeLog = []
+    return this.logBase
   }
 
   /** Re-scrubbed on read so values sealed after an exchange was recorded never leak in its preview. */
   exchangesSince(cursor: number): ExploreExchangeSummary[] {
-    return this.exchangeLog.slice(Math.max(0, cursor)).map(e => this.scrubRecord(e))
+    const from = Math.max(0, cursor - this.logBase)
+    return this.exchangeLog.slice(from).map(e => this.scrubRecord(e))
   }
 
   /** Worker-plane redaction (persona secrets, sealed capabilities, generic secret shapes) for caller output. */
@@ -729,6 +719,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
       this.recordedIds.add(rec.exchangeId)
       this.exchangeLog.push(this.summarize(rec))
       this.mirrorToFactLog(rec)
+      this.mirrorLiveCapture(rec)
       count += 1
     }
     if (count > 0)
@@ -752,6 +743,18 @@ export class ExploreRpcServer extends VerifyRpcServer {
       bodyPreview: redact(this.workerBodyDigest(raw).scrubbedBody.slice(0, BODY_PREVIEW_CHARS)),
       ...(rec.error ? { error: this.scrub(rec.error).slice(0, 300) } : {}),
     })
+  }
+
+  /** Every 2xx REPL exchange enters the run's Plane-1 vault + ledger through the injected `onLiveCapture` sink. */
+  private mirrorLiveCapture(rec: VerifyTranscriptRecord): void {
+    const sink = this.explore.onLiveCapture
+    const response =
+      this.rawBodies.get(rec.exchangeId) ?? this.transcript.body(rec.exchangeId) ?? null
+    const request = this.exchangeProvenance.get(rec.exchangeId)?.rawRequestBody
+    const input = sink
+      ? liveCaptureInputOf(rec, { request, response }, t => this.scrubKernel(t))
+      : null
+    if (input) sink!(input)
   }
 
   private mirrorToFactLog(rec: VerifyTranscriptRecord): void {

@@ -423,6 +423,7 @@ function recordV9Exchange(
       responseHeaders: res.respHeaders,
       responseBody: res.body,
       personaLabel: ownerPersona,
+      hostExchangeId: saved.id,
       secrets,
     })
     registerBaselineIdsFromExchange(e.hostMintLedger, {

@@ -126,8 +126,9 @@ test('C11 factory: randomized nested field names + parent FK recursion bind the 
   assert.equal(h.createHasEchoJson, true)
   assert.deepEqual([h.scope, h.planId, h.persona, h.tenant, h.purpose, h.entityKind], ['proof_plan', 'plan-1', ATTACKER, 'org-b', 'victim_seed', 'gadget'])
   assert.ok(Object.isFrozen(h))
-  // Requests: hangar (1, single slot) + gadget multi-slot probe (400) + enum leaf (400) + label leaf (201).
-  assert.equal(out.requests, 4)
+  // Requests: hangar (1, single slot) + gadget multi-slot probe (400) + label leaf (201): value-shape ranking tries the
+  // free-text label before the closed-set enum leaf, so the rejected enum slot costs no per-leaf send.
+  assert.equal(out.requests, 3)
   assert.ok(out.requests <= MAX_ECHO_LEAVES)
   assert.ok(ledger.query({ ownerPersona: ATTACKER, entityKind: 'hangar' }).some(e => e.resourceId === parentId && e.scope === 'proof_plan'))
   assert.ok(ledger.query({ ownerPersona: ATTACKER, entityKind: 'gadget' }).some(e => e.canaryMarker === h.canary))

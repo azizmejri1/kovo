@@ -503,7 +503,7 @@ test('helper SDK: personas, protocol-shaped nextAction/trpc/gql, actions + world
 
 test('ctx.world / ctx.actions surface the observed-exchange scan cap instead of silently slicing', async () => {
   const { pool, factLog } = harness()
-  const seeded = 2_005
+  const seeded = 8_005
   for (let i = 0; i < seeded; i++)
     factLog.recordExchange({
       exchangeId: `seed_${i}`,
@@ -529,8 +529,8 @@ test('ctx.world / ctx.actions surface the observed-exchange scan cap instead of 
     const out = await runSandboxScript(pool, { code }, signal())
     assert.equal(out.ok, true, out.error ?? out.stderr)
     const r = out.result as { world: number[]; actions: number[] }
-    assert.deepEqual(r.world, [seeded, seeded, 2_000, seeded - 2_000])
-    assert.deepEqual(r.actions, [seeded, 2_000, seeded - 2_000])
+    assert.deepEqual(r.world, [seeded, seeded, 8_000, seeded - 8_000])
+    assert.deepEqual(r.actions, [seeded, 8_000, seeded - 8_000])
   } finally {
     await pool.close()
   }

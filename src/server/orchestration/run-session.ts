@@ -41,7 +41,8 @@ import {
 } from '../engine/live-adapters.ts'
 import { normalizeHttpMethod } from '../engine/live-bootstrap.ts'
 import type { WorldSetupTransport } from '../engine/engine-types.ts'
-import type { RunEntityFactory, StaticCreateRecipe } from '../engine/entity-factory.ts'
+import type { RunEntityFactory } from '../engine/entity-factory.ts'
+import { capturedWireTierCounters, sealCapturedWirePhase0 } from '../engine/captured-wire-vault.ts'
 import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
 import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
 import {
@@ -60,6 +61,10 @@ import { closeRunSession } from './run-session-close.ts'
 import { createRunSessionLeadEscrow, observeLeadConfirmed } from './run-session-leads.ts'
 import { adoptV9RunWorldState } from '../engine/run-world-state.ts'
 import { buildSessionStaticSurface, type SessionStaticSurface } from './session-static-surface.ts'
+import {
+  serverActionExportNames,
+  staticCreateRecipesFromSurface,
+} from './run-session-static-recipes.ts'
 
 type TurnSourceKind = 'llm' | 'null'
 
@@ -223,6 +228,9 @@ export function openRunSession(
     personaLedger,
   })
   hydratePersonaLedgerFromStorage(personaLedger, storage, run.id, secrets)
+  // Phase 0 is over once the session opens: its captures stay pinned (Tier 0) against later probe churn.
+  sealCapturedWirePhase0(graph.capturedWireVault)
+  emitVaultTiers(graph, run.id, assignment.id, 'sealed')
   for (const frame of graph.capturedWireVault.listReplayable()) {
     personaLedger.ingestCapturedFrame(frame, secrets)
   }
@@ -263,20 +271,29 @@ export function openRunSession(
     catalog: wireCatalog,
     transport: createSessionSetupTransport(graph, run.id, assignment.id, grant, secrets, metrics),
     allowedOrigins: approvedOrigins,
+    actionExports: serverActionExportNames(statics),
   })
-  const mutationTemplatesView = {
-    listTemplates: () => graph.capturedWireVault.listTemplates().filter(f => f.isMutation),
-  }
+  const sdlOperations = mergeGraphqlSdlOperations(
+    statics.diskSdlOperations,
+    runtimeCatalogs.sdlOperations,
+  )
+  // Full-vault view: writes become create recipes, reads feed by-id / collection readback learning.
   entityFactory.learnFromVault(
-    mutationTemplatesView,
-    staticCreateRecipesFromSurface(statics, primaryOrigin),
+    graph.capturedWireVault,
+    staticCreateRecipesFromSurface(
+      statics,
+      primaryOrigin,
+      graph.capturedWireVault.listReplayable(),
+      sdlOperations.filter(op => op.type === 'Mutation').map(op => op.field),
+    ),
   )
   const unsubscribeVault = graph.capturedWireVault.onRecord(frame => {
     const ingested = personaLedger.ingestCapturedFrame(frame, secrets)
     if (ingested.headersAdded > 0) emitTenantHeaders()
-    if (frame.isMutation && frame.status >= 200 && frame.status < 400) {
-      entityFactory.learnFromVault(mutationTemplatesView)
-    }
+    if (frame.isMutation && frame.status >= 200 && frame.status < 400)
+      entityFactory.learnFromVault(graph.capturedWireVault)
+    else if (!frame.isMutation && frame.status >= 200 && frame.status < 300)
+      entityFactory.learnFromVault(graph.capturedWireVault, [], { readback: frame })
   })
   // C19 W1 (C19-E1): ONE silent review-lead escrow per session, identical for both turn sources (the sink's confirm
   // hook above only fires once the session is open).
@@ -286,6 +303,7 @@ export function openRunSession(
     if (closed) return
     closed = true
     unsubscribeVault()
+    emitVaultTiers(graph, run.id, assignment.id, 'closed')
     statics.release()
     closeRunSession(session, input, disposeClones, releaseLiveClaim)
   }
@@ -320,10 +338,7 @@ export function openRunSession(
     sinkHypotheses: statics.sinkHypotheses,
     reviewLeadEscrow,
     autorizeDossiers,
-    sdlOperations: mergeGraphqlSdlOperations(
-      statics.diskSdlOperations,
-      runtimeCatalogs.sdlOperations,
-    ),
+    sdlOperations,
     turnSource: source.kind,
     get closed() {
       return closed
@@ -374,8 +389,6 @@ function digestSession(session: RunSession): RunSessionDigest {
     entityFactoryBound: typeof session.entityFactory.mintAndBind === 'function',
   }
 }
-
-const STATIC_PARAM_RE = /(?::[A-Za-z_]|\[|\{)/
 
 /** Broker-backed setup transport for `RunSession.entityFactory` (routes through host breaker + exchange recorder). */
 function createSessionSetupTransport(
@@ -435,59 +448,27 @@ function createSessionSetupTransport(
   }
 }
 
-/** Structural static create recipes from `SessionStaticSurface` (HTTP POST + paired Next.js Server Actions). */
-function staticCreateRecipesFromSurface(
-  surface: SessionStaticSurface,
-  primaryOrigin: string,
-): StaticCreateRecipe[] {
-  const origin = primaryOrigin.trim().toLowerCase()
-  if (!origin.startsWith('http://') && !origin.startsWith('https://')) return []
-  const out: StaticCreateRecipe[] = []
-  const seen = new Set<string>()
-  for (const rec of surface.routeIr) {
-    if (rec.protocol !== 'http' || rec.method.toUpperCase() !== 'POST') continue
-    const path = rec.pathTemplate.split('?')[0]?.trim() ?? ''
-    if (!path.startsWith('/') || STATIC_PARAM_RE.test(path)) continue
-    const bodySlots = rec.paramSlots.filter(s => s.location === 'body')
-    if (bodySlots.length === 0) continue
-    const key = `POST ${path}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    const payload = Object.fromEntries(bodySlots.map(s => [s.name, 'kovo']))
-    out.push({
-      origin,
-      method: 'POST',
-      path,
-      body: JSON.stringify(payload),
-      contentType: 'application/json',
-    })
-  }
-  for (const live of surface.serverActions.live) {
-    const actionId = live.action.actionId?.trim()
-    if (!actionId || !live.source) continue
-    const irRec = surface.routeIr.find(
-      r =>
-        r.protocol === 'server_action' &&
-        r.sourceFile === live.source!.file &&
-        r.line === live.source!.line,
+/** Secret-free Plane-1 vault tier telemetry (`vault.phase0_evictions` must stay 0) at Phase-0 seal and session close. */
+function emitVaultTiers(
+  graph: LiveRunGraph,
+  runId: string,
+  assignmentId: string,
+  stage: 'sealed' | 'closed',
+): void {
+  const counters = capturedWireTierCounters(graph.capturedWireVault)
+  if (!counters) return
+  try {
+    graph.storage.event(
+      runId,
+      'autorize.vault.tiers',
+      `Plane-1 vault ${stage}: ${counters['vault.frames_pinned']} pinned frame(s), ${counters['vault.phase0_evictions']} Phase-0 eviction(s).`,
+      { assignmentId, stage, ...counters },
     )
-    const bodySlots = (irRec?.paramSlots ?? []).filter(s => s.location === 'body')
-    if (bodySlots.length === 0) continue
-    const page = (live.action.pageRoute ?? live.action.pagePath ?? '/').trim() || '/'
-    const key = `POST ${page}#next-action:${actionId}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    const payload = Object.fromEntries(bodySlots.map(s => [s.name, 'kovo']))
-    out.push({
-      origin: live.action.origin?.trim().toLowerCase() || origin,
-      method: 'POST',
-      path: page,
-      body: JSON.stringify([payload]),
-      contentType: 'text/plain;charset=UTF-8',
-      protocolHeaders: { 'next-action': actionId },
-    })
+  } catch (err) {
+    console.warn(
+      `[run-session] vault tier telemetry skipped: ${err instanceof Error ? err.name : 'error'}`,
+    )
   }
-  return out
 }
 
 /** Emit secret-free `autorize.ledger.tenant_headers_hydrated` whenever observed tenant headers grow above 0. */

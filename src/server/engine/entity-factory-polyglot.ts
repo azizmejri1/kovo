@@ -12,10 +12,22 @@
  *   - Entity-id literals: values the vault already classified as entity ids (FKs, duplicate sources) are never canary
  *     slots, so a `duplicate*` create cannot overwrite its source id with a canary.
  */
+import { extractNextActionFlightData } from '../core/http/next-flight.ts'
 import type { CapturedWireFrame } from '../core/ports/run-graph.ts'
 import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../protocol/slot-codec.ts'
+import { baselineIdKeyKind } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import {
+  isClosedSetLeaf,
+  isIdentifierLiteral,
+  seedRejection,
+} from '../verify/compiler/trace-witness-seed-slots.ts'
+import { isNestedUnderOwnIdObject } from '../verify/compiler/trace-witness-target-alignment.ts'
 import type { EntityRecipe } from './engine-types.ts'
-import { inferEntityKindFromPath } from './persona-object-ledger.ts'
+import {
+  entityKindFromActionExport,
+  inferEntityKindFromPath,
+  TENANT_CONTEXT_HEADER_RE,
+} from './persona-object-ledger.ts'
 import type { RedactedBodySkeleton, WireProtocolHeaders } from './wire-template-catalog.ts'
 
 /** Protocol framing headers a replayed create / readback must carry verbatim (never credentials). */
@@ -25,6 +37,21 @@ export const PROTOCOL_HEADER_NAMES: readonly string[] = [
   'x-trpc-source',
   'apollo-require-preflight',
 ]
+/** Response media a protocol negotiates through `Accept` (Next.js Flight, GraphQL-over-HTTP): replayed verbatim. */
+const NEGOTIATED_ACCEPT_MEDIA: readonly string[] = [
+  'text/x-component',
+  'application/graphql-response+json',
+]
+const FLIGHT_ACCEPT = 'text/x-component'
+const QUERY_CANARY_TARGETS: ReadonlySet<string> = new Set([
+  'query_json',
+  'query_graphql_inline_arg',
+])
+// @syntactic-regex: wire-grammar — React Flight row prefix (`<hex id>:`) on every non-empty line of an RSC payload.
+const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
+const FLIGHT_MEDIA = Object.freeze({ 'content-type': FLIGHT_ACCEPT })
+// kovo-cap: physical:FACTORY_PARSE_BYTES — response bodies decoded for echo / id binding (OOM guard).
+const MAX_PARSE_BYTES = 256 * 1024
 const FORM_PLACEHOLDER = 'kovo'
 const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
 const codec = new BidirectionalSlotCodec()
@@ -58,7 +85,12 @@ function headerOf(headers: Readonly<Record<string, string>>, name: string): stri
   return undefined
 }
 
-/** Protocol framing headers of a captured frame (content-type included; credentials never captured). */
+/**
+ * Replayed framing headers of a captured frame: protocol headers (content-type included), tenant-context headers
+ * (`TENANT_CONTEXT_HEADER_RE`, rebound to the minting persona's tenant at mint time), and a protocol-negotiated `Accept`
+ * (`text/x-component` / `application/graphql-response+json`). A Next-Action frame always replays `Accept:
+ * text/x-component` (a JSON `Accept` makes Server Actions answer a non-Flight page); credentials are never captured.
+ */
 export function protocolHeadersOfFrame(
   headers: Readonly<Record<string, string>>,
 ): Record<string, string> {
@@ -67,18 +99,166 @@ export function protocolHeadersOfFrame(
     const v = headerOf(headers, name)
     if (v) out[name] = v
   }
+  for (const [k, v] of Object.entries(headers)) {
+    const name = k.trim().toLowerCase()
+    if (TENANT_CONTEXT_HEADER_RE.test(name) && v.trim()) out[name] = v.trim()
+  }
+  const accept = headerOf(headers, 'accept')
+  if (accept && NEGOTIATED_ACCEPT_MEDIA.some(m => accept.toLowerCase().includes(m)))
+    out.accept = accept
+  else if (out['next-action']) out.accept = FLIGHT_ACCEPT
   return out
 }
 
-/** Entity kind of a frame (multiplexed frames carry their canonical `opId` after `#` in `operationKey`). */
+/** `Accept` a setup send carries: the replayed header verbatim, Flight for Next-Actions, else JSON. */
+export function acceptFor(headers: Readonly<Record<string, string>> | undefined): string {
+  const h = headers ?? {}
+  return headerOf(h, 'accept') ?? (headerOf(h, 'next-action') ? FLIGHT_ACCEPT : 'application/json')
+}
+
+/**
+ * Entity kind of a frame (multiplexed frames carry their canonical `opId` after `#` in `operationKey`); a Next-Action
+ * frame whose action id the static surface names (`actionExports`: action id -> export name) takes the export's entity.
+ */
 export function frameEntityKind(
-  f: Pick<CapturedWireFrame, 'operationKey' | 'pathTemplate'>,
+  f: Pick<CapturedWireFrame, 'operationKey' | 'pathTemplate'> &
+    Partial<Pick<CapturedWireFrame, 'requestHeaders'>>,
+  actionExports?: ReadonlyMap<string, string>,
 ): string {
+  const actionId = f.requestHeaders ? headerOf(f.requestHeaders, 'next-action') : undefined
+  const fromExport = actionId
+    ? entityKindFromActionExport(actionExports?.get(actionId.toLowerCase()))
+    : null
+  if (fromExport) return fromExport
   const hash = f.operationKey.indexOf('#')
   return inferEntityKindFromPath(
     f.pathTemplate,
     hash >= 0 ? f.operationKey.slice(hash + 1) : undefined,
   )
+}
+
+/**
+ * Response body -> JSON value: a `text/x-component` response is decoded as React Flight FIRST (length-prefixed
+ * `T<hexlen>,` text rows span lines, so a per-line row check would reject them), then JSON, then a header-less Flight
+ * stream whose every line is a row.
+ */
+export function parseJsonOrFlightBody(
+  text: string | null | undefined,
+  headers?: Readonly<Record<string, string>> | null,
+): unknown {
+  if (!text || text.length > MAX_PARSE_BYTES) return undefined
+  const ct = headers ? (headerOf(headers, 'content-type') ?? '') : ''
+  if (ct.toLowerCase().startsWith(FLIGHT_ACCEPT)) return extractNextActionFlightData(headers, text)
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    // Non-JSON bodies (HTML / empty / Flight without a content-type) are expected: try header-less Flight rows.
+    const rows = text.split(/\r?\n/).filter(Boolean)
+    return rows.length > 0 && rows.every(l => FLIGHT_ROW_RE.test(l))
+      ? extractNextActionFlightData(FLIGHT_MEDIA, text)
+      : undefined
+  }
+}
+
+const isTokenChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_-]/.test(c)
+
+/**
+ * Whole-token presence of an entity id in request text (path + body): `1` never matches inside `?batch=1`, `12` or
+ * `id_1x`, so a minted integer PK is not mistaken for a value the request already carried.
+ */
+export function hasRequestEntityToken(sent: string, id: string): boolean {
+  if (!id) return false
+  const text = sent.replace(/([?&])batch=(?:1|true)(?=&|$|\n)/g, '$1')
+  for (let at = text.indexOf(id); at >= 0; at = text.indexOf(id, at + 1)) {
+    if (!isTokenChar(text[at - 1]) && !isTokenChar(text[at + id.length])) return true
+  }
+  return false
+}
+
+/** Candidate canary leaf: mutable string in the body, or inside query JSON / GraphQL inline args (never path / plain query). */
+export function isCanaryLeaf(tree: SlotTree, l: SlotNode): boolean {
+  if (!l.mutable || typeof l.value !== 'string' || l.meta?.flightSentinel === true) return false
+  return (
+    l.location === 'body' || QUERY_CANARY_TARGETS.has(tree.framing.targets.get(l.path)?.kind ?? '')
+  )
+}
+
+/** Root-entity leaves ahead of leaves nested under a child object carrying its own id (stable otherwise). */
+export const rootEntityFirst = (leaves: readonly SlotNode[]): SlotNode[] =>
+  [...leaves].sort(
+    (a, b) =>
+      Number(isNestedUnderOwnIdObject(a, leaves)) - Number(isNestedUnderOwnIdObject(b, leaves)),
+  )
+
+/**
+ * Free-text canary slots of a request, ranked by VALUE SHAPE (never by key name): candidate leaves whose value is not an
+ * id ref / URL / email / numeral / timestamp (`seedRejection`), not a closed-set enum literal (`isClosedSetLeaf`) and not
+ * a vault-classified entity id; prose-shaped values ahead of code-identifier literals, root entity ahead of nested
+ * children. `[]` = the request has no slot a create could carry a canary in (a read-only action / lookup).
+ */
+export function rankCanaryLeaves(
+  tree: SlotTree,
+  idLiterals: ReadonlySet<string> = new Set(),
+): SlotNode[] {
+  const ranked = rootEntityFirst(tree.leaves).filter(
+    l =>
+      isCanaryLeaf(tree, l) &&
+      !idLiterals.has(String(l.value)) &&
+      seedRejection(l) === null &&
+      !isClosedSetLeaf(l),
+  )
+  return ranked
+    .map((l, i) => ({ l, i, ident: isIdentifierLiteral(String(l.value)) ? 1 : 0 }))
+    .sort((a, b) => a.ident - b.ident || a.i - b.i)
+    .map(x => x.l)
+}
+
+/**
+ * Self-id first ranking of freshly minted response ids, by the KEY SHAPE of the JSON pointer's last segment: a self id
+ * key (`id`, `uid`, `uuid`) first, then `<kind>Id` / `<kind>_id`, then other id-ref keys, then any other value (metadata
+ * integers such as a `version` counter last). Stable within a rank.
+ */
+export function rankMintedResponseIds<T extends { readonly pointer: string }>(
+  leaves: readonly T[],
+  entityKind: string,
+): T[] {
+  const kind = entityKind.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const rank = (l: T): number => {
+    const key = l.pointer.split('/').at(-1) ?? ''
+    const shape = baselineIdKeyKind(key)
+    if (shape === 'self') return 0
+    if (shape === 'ref')
+      return kind &&
+        key
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '')
+          .startsWith(kind)
+        ? 1
+        : 2
+    return 3
+  }
+  return leaves
+    .map((l, i) => ({ l, i, r: rank(l) }))
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .map(x => x.l)
+}
+
+/**
+ * A captured Next-Action frame that cannot seed a create: no free-text canary slot (`rankCanaryLeaves` empty), or a
+ * Flight LIST payload (array result) echoing none of the request's leaves (a listing / lookup action, not a create).
+ */
+export function isReadOnlyActionFrame(
+  f: CapturedWireFrame,
+  idLiterals: ReadonlySet<string>,
+): boolean {
+  if (f.transport !== 'next-action') return false
+  const tree = frameTree(f)
+  const slots = rankCanaryLeaves(tree, idLiterals)
+  if (slots.length === 0) return true
+  const payload = parseJsonOrFlightBody(f.rawResponseBody, f.responseHeaders)
+  if (!Array.isArray(payload)) return false
+  const body = f.rawResponseBody ?? ''
+  return !slots.some(l => String(l.value).length >= 3 && body.includes(String(l.value)))
 }
 
 const scalarText = (l: SlotNode): string | undefined =>
@@ -163,7 +343,7 @@ export function learnReadbackWire(
     if (leaf) return wireOf(tree, leaf.path, typeof leaf.value === 'number')
   }
   const sent = `${create.pathAndQuery}\n${create.rawRequestBody ?? ''}`
-  const minted = create.entityIds.filter(id => !sent.includes(id))
+  const minted = create.entityIds.filter(id => !hasRequestEntityToken(sent, id))
   if (minted.length === 0) return null
   const listing = frames.find(
     r =>
