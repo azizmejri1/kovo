@@ -21,7 +21,7 @@ import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import type { CompileVariantResult, VariantBinding } from '../../protocol/request-compiler.ts'
 import type { SlotNode, SlotValue } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
-import { planAuxCredMints } from './trace-witness-cred-mints.ts'
+import { AUX_CRED_MINT_LIMIT_COUNTER, planAuxCredMints } from './trace-witness-cred-mints.ts'
 import {
   singularizeSegment,
   type FactorySetupRequest,
@@ -60,6 +60,9 @@ import {
 } from './trace-witness-unique-slots.ts'
 
 export const PRIV_CONTROL_SIBLING_MINTED_COUNTER = 'priv_control.sibling_entity_minted'
+/** `verify.witness_replay.priv_control_sibling_mint_failed.<reasonCode>`: factory mint failed (not `no_recipe`). */
+export const PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER = 'priv_control_sibling_mint_failed'
+const REASON_CODE_RE = /^[a-z][a-z0-9_]{0,47}$/
 const COLLISION_STATUSES: ReadonlySet<number> = new Set([400, 404, 409, 410, 422])
 
 // kovo-cap: physical:PRIV_CONTROL_SIBLING_SALT_SLOTS_GUARD — sibling body slots salted per privileged-control conflict retry (truncation emits verify.witness_replay.priv_control_salt_slot_cap_hit).
@@ -122,7 +125,6 @@ export interface SendPrivilegedControlResult {
   readonly control: CompileVariantResult
   readonly probe: CompileVariantResult
   readonly resalted: boolean
-  readonly siblingEntityId?: string
 }
 
 /** Sealed aux credentials of `persona` across planned steps and `plan.auxCredMints` (deduped by header). */
@@ -198,7 +200,16 @@ async function resolvePrivControlCreds(
     excluded: new Set(),
     templateOf: f => templateOf(f),
   })
-  if (aux === 'over_limit' || aux.auxCredMints.length === 0) return []
+  if (aux === 'over_limit') {
+    ctx.input.emitTelemetryCounter?.({
+      type: 'swarm.verify_finding.telemetry_counter',
+      counter: AUX_CRED_MINT_LIMIT_COUNTER,
+      oracleId: ctx.input.oracle ?? 'witness_replay',
+    })
+    const msg = `privileged control as ${persona} needs more session-minted x-* credential mint steps than the round cap`
+    return fail('capability_unbound', msg, step.tpl.operationKey)
+  }
+  if (aux.auxCredMints.length === 0) return []
   for (const [i, { step: mintStep, bindings }] of aux.auxCredMints.entries()) {
     const sent = await transmit(ctx, compileWith(mintStep.tpl, []), mintStep.persona)
     if (isFailure(sent)) return sent
@@ -334,9 +345,9 @@ type SiblingDispatchOutcome =
       readonly status: 'sent'
       readonly fact: Readonly<HostExchangeFact>
       readonly control: CompileVariantResult
-      readonly siblingEntityId: string
     }
   | { readonly status: 'no_recipe' }
+  | { readonly status: 'mint_failed'; readonly reasonCode: string }
 
 async function mintAndSendSiblingControl(
   ctx: RoundCtx,
@@ -384,7 +395,11 @@ async function mintAndSendSiblingControl(
       siblingId = out.handle.entityId
       break
     }
-    if (out.reasonCode !== 'no_recipe') return { status: 'no_recipe' }
+    if (out.reasonCode !== 'no_recipe') {
+      const reasonCode = REASON_CODE_RE.test(out.reasonCode) ? out.reasonCode : 'other'
+      emitPrivCounter(ctx, `${PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER}.${reasonCode}`)
+      return { status: 'mint_failed', reasonCode }
+    }
   }
   if (!siblingId) return { status: 'no_recipe' }
   ctx.input.emitTelemetryCounter?.({
@@ -409,7 +424,7 @@ async function mintAndSendSiblingControl(
   const siblingControl = compileWith(step.tpl, siblingBindings)
   const fact = await send(ctx, siblingControl, persona, undefined, creds)
   if (isFailure(fact)) return fact
-  return { status: 'sent', fact, control: siblingControl, siblingEntityId: siblingId }
+  return { status: 'sent', fact, control: siblingControl }
 }
 
 function isSameTenantPair(ctx: RoundCtx, a: string, b: string): boolean {
@@ -633,7 +648,6 @@ export async function sendPrivilegedControl(
           control: sib.control,
           probe: input.probe,
           resalted: false,
-          siblingEntityId: sib.siblingEntityId,
         }
       }
       const sibFacts = {
@@ -675,7 +689,6 @@ export async function sendPrivilegedControl(
           control: sib.control,
           probe: input.probe,
           resalted: false,
-          siblingEntityId: sib.siblingEntityId,
         }
       }
       if (!isRetryableSetupConflict(step, sib.fact)) {

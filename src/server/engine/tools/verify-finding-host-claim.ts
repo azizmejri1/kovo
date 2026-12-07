@@ -73,7 +73,6 @@ export interface HostClaimArgs {
   readonly terminalExchangeId?: string
   readonly factorField?: string
   readonly statePath?: string
-  readonly mintCaptureId?: string
   readonly fieldPath?: string
   readonly title?: string
   readonly handlerRef?: string
@@ -311,37 +310,13 @@ function findStepUpMintBindings(
 }
 
 function resolveStepUpMintPlan(
-  args: HostClaimArgs,
   deps: VerifyFindingHostClaimDeps,
   facts: readonly Readonly<HostExchangeFact>[],
   probeFact: Readonly<HostExchangeFact>,
   rbFact: Readonly<HostExchangeFact>,
   actor: string,
   factorField: string,
-): StepUpMintPlan | null | (KernelVerdictRejected & { mode: VerifyFindingMode }) {
-  const explicitId = args.mintCaptureId?.trim() ?? ''
-  if (explicitId) {
-    const mintFact = deps.factLog.getExchange(explicitId)
-    if (!mintFact) {
-      return reject(
-        'step_up_mint_not_found',
-        'mintCaptureId was not found in the session fact log.',
-      )
-    }
-    if (
-      mintFact.exchangeId === probeFact.exchangeId ||
-      mintFact.origin !== probeFact.origin ||
-      mintFact.actor !== actor ||
-      isSafe(mintFact) ||
-      !ok2xx(mintFact)
-    ) {
-      return reject(
-        'step_up_mint_invalid',
-        'mintCaptureId must be a 2xx mutating exchange by the probing persona on the same origin.',
-      )
-    }
-    return { mintFact, bindings: findStepUpMintBindings(mintFact, probeFact, factorField) }
-  }
+): StepUpMintPlan | null {
   const seen = new Set<string>()
   const candidates = [...[...facts].reverse(), ...[...deps.factLog.orderedExchanges()].reverse()]
   for (const m of candidates) {
@@ -427,17 +402,14 @@ async function verifyStepUpClaim(
   if (segs.length === 0) return reject('state_path_missing', 'Pass statePath.')
   const facts = deps.factLog.orderedExchanges(ids)
   if (facts.length === 0) return reject('trace_not_found', 'No cited exchanges exist in session.')
-  const explicitMint = args.mintCaptureId?.trim()
-    ? deps.factLog.getExchange(args.mintCaptureId.trim())
-    : undefined
   const probeFact =
     (args.terminalExchangeId ? deps.factLog.getExchange(args.terminalExchangeId) : undefined) ??
-    [...facts].reverse().find(f => f !== explicitMint && !isSafe(f)) ??
+    [...facts].reverse().find(f => !isSafe(f)) ??
     facts.at(-1)!
   const rbFact =
-    facts.find(f => f !== probeFact && f !== explicitMint && isSafe(f)) ??
+    facts.find(f => f !== probeFact && isSafe(f)) ??
     resolveStepUpReadback(deps.factLog, probeFact, segs) ??
-    facts.find(f => f !== probeFact && f !== explicitMint)
+    facts.find(f => f !== probeFact)
   if (!rbFact)
     return reject(
       'step_up_trace_incomplete',
@@ -453,8 +425,7 @@ async function verifyStepUpClaim(
     return reject('step_up_factor_inactive', 'Cited readback shows the factor flag is not active.')
   const v = shapeStepUpProbeVariants(probeFact, factorField, mutateJsonPath)
   if (!v) return reject('step_up_factor_unshapeable', 'Could not shape factor variants.')
-  const mintPlan = resolveStepUpMintPlan(args, deps, facts, probeFact, rbFact, actor, factorField)
-  if (mintPlan && 'verified' in mintPlan) return mintPlan
+  const mintPlan = resolveStepUpMintPlan(deps, facts, probeFact, rbFact, actor, factorField)
   const log = createHostFactLog()
   const wBase: ArmOverrides = {
     headers: v.wrongHeaders,

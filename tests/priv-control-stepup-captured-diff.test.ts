@@ -4,8 +4,8 @@
  *      sibling entity isolation via `RunEntityFactory` (up-front & on 409/422 collision) with
  *      `priv_control.sibling_entity_minted`, and fail-closed `plan.mode === 'delete'`.
  *   2. Polyglot Flight array (`[{...}]`) & SuperJSON (`{ json, meta: { values } }`) `step-up-shaping.ts`
- *      plus per-arm upstream single-use token re-minting in `verifyStepUpClaim` (explicit `mintCaptureId`
- *      and auto-detected mint hop) with `step_up.polyglot_mint_arms_executed` and clean-twin `0` FP.
+ *      plus per-arm upstream single-use token re-minting in `verifyStepUpClaim` (structurally auto-detected
+ *      upstream mint hop) with `step_up.polyglot_mint_arms_executed` and clean-twin `0` FP.
  *   3. `{ captureId, slot }` auto-base custody in `handleProveDifferential` / `handleProveInjection`
  *      (resolving `host.capturedTemplate` OR `host.transcript`, preserving cookies/CSRF/content-type/siblings,
  *      stamping `HostMintedBooleanPairChallenge`, emitting `differential.captured_slot_host_pair_proved`, `0` FP)
@@ -45,6 +45,7 @@ import { createKindIdRegistry } from '../src/server/verify/compiler/trace-witnes
 import type { TracePlan, TraceStep } from '../src/server/verify/compiler/trace-witness-plan.ts'
 import {
   personaCreds,
+  PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER,
   PRIV_CONTROL_SIBLING_MINTED_COUNTER,
   sendPrivilegedControl,
 } from '../src/server/verify/compiler/trace-witness-priv-control.ts'
@@ -503,8 +504,55 @@ test('sendPrivilegedControl isolates non-delete one-shot REST mutations via RunE
     salt: { step: step2, idBindings: [], mutationBindings: [], canary: null, nonce: 'a1b2c3d4' },
   })
   assert.equal('ok' in sibRes, false, JSON.stringify(sibRes))
-  assert.equal((sibRes as { siblingEntityId?: string }).siblingEntityId, 'tkt_2')
+  assert.ok(!('ok' in sibRes) && sibRes.fact.status === 200, JSON.stringify(sibRes))
+  assert.equal(
+    sibRes.fact.pathAndQuery,
+    '/api/tickets/tkt_2/claim',
+    'control targets the minted sibling',
+  )
+  assert.ok(
+    ctx2.log.orderedExchanges().some(f => f.method === 'POST' && f.pathAndQuery === '/api/tickets'),
+    'sibling create exchange recorded in the round log',
+  )
   assert.ok(counters2.some(c => c.counter === PRIV_CONTROL_SIBLING_MINTED_COUNTER))
+
+  // A real (non-`no_recipe`) factory failure is surfaced with its reasonCode, never rewritten to `no_recipe`.
+  const failCounters: VerifyTelemetryCounterEvent[] = []
+  const failingFactory: WitnessEntityFactoryPort = {
+    async mintAndBind() {
+      return { ok: false, reasonCode: 'create_failed', status: 500 }
+    },
+  }
+  const failRes = await sendPrivilegedControl({
+    ctx: {
+      ...ctx2,
+      log: new HostFactLog(),
+      input: {
+        ...ctx2.input,
+        entityFactory: failingFactory,
+        emitTelemetryCounter: ev => failCounters.push(ev),
+      },
+    },
+    plan: plan2,
+    persona: 't_hi',
+    control: compiled2,
+    probe: compiled2,
+    upfrontControlBindings: [],
+    salt: { step: step2, idBindings: [], mutationBindings: [], canary: null, nonce: 'b2c3d4e5' },
+  })
+  assert.ok(
+    'ok' in failRes && failRes.failureCode === 'privileged_control_rejected',
+    JSON.stringify(failRes),
+  )
+  assert.ok(
+    failCounters.some(
+      c =>
+        c.counter ===
+        `verify.witness_replay.${PRIV_CONTROL_SIBLING_MINT_FAILED_COUNTER}.create_failed`,
+    ),
+    JSON.stringify(failCounters),
+  )
+  assert.ok(!failCounters.some(c => c.counter === PRIV_CONTROL_SIBLING_MINTED_COUNTER))
 
   // `plan.mode === 'delete'` remains strictly fail-closed even when `entityFactory` is available.
   const delCounters: VerifyTelemetryCounterEvent[] = []
@@ -611,11 +659,10 @@ test('step-up-shaping traverses array-rooted RSC Flight and SuperJSON envelopes 
   assert.equal(Object.hasOwn(JSON.parse(soleVariants.factorlessBody!) as Rec, 'meta'), false)
 })
 
-test('verifyStepUpClaim re-mints single-use upstream tokens per arm (explicit mintCaptureId & auto-detect, SuperJSON & Flight, 0 FP)', async t => {
+test('verifyStepUpClaim re-mints single-use upstream tokens per arm (auto-detected upstream mint, SuperJSON & Flight, 0 FP)', async t => {
   const runStepUp = async (opts: {
     readonly mode: 'vulnerable' | 'enforced'
     readonly wire: 'superjson' | 'flight'
-    readonly explicitMintId: boolean
   }) => {
     let mfaEnabled = true
     let tokSeq = 1
@@ -734,7 +781,6 @@ test('verifyStepUpClaim re-mints single-use upstream tokens per arm (explicit mi
         factorField: 'totpCode',
         statePath: 'mfaEnabled',
         terminalExchangeId: probe.id,
-        ...(opts.explicitMintId ? { mintCaptureId: mint.id } : {}),
       },
       {
         factLog: log,
@@ -749,8 +795,8 @@ test('verifyStepUpClaim re-mints single-use upstream tokens per arm (explicit mi
     return { verdict, mintCallsDelta: mintCalls - mintCallsBefore, counters }
   }
 
-  // SuperJSON + explicit mintCaptureId: confirms vulnerable, rejects enforced (0 FP), mints 3 arms.
-  const sjVuln = await runStepUp({ mode: 'vulnerable', wire: 'superjson', explicitMintId: true })
+  // SuperJSON + auto-detected upstream mint: confirms vulnerable, rejects enforced (0 FP), mints 3 arms.
+  const sjVuln = await runStepUp({ mode: 'vulnerable', wire: 'superjson' })
   assert.equal(sjVuln.verdict.verified, true, JSON.stringify(sjVuln.verdict))
   assert.equal(
     sjVuln.mintCallsDelta,
@@ -758,15 +804,15 @@ test('verifyStepUpClaim re-mints single-use upstream tokens per arm (explicit mi
     're-mints fresh single-use token for wrong, unauth, and probe',
   )
   assert.ok(sjVuln.counters.some(c => c.counter === STEP_UP_POLYGLOT_MINT_ARMS_COUNTER))
-  const sjClean = await runStepUp({ mode: 'enforced', wire: 'superjson', explicitMintId: true })
+  const sjClean = await runStepUp({ mode: 'enforced', wire: 'superjson' })
   assert.equal(sjClean.verdict.verified, false, JSON.stringify(sjClean.verdict))
 
-  // Array-rooted RSC Flight + auto-detected upstream mint (no mintCaptureId): confirms vulnerable, rejects enforced (0 FP).
-  const flVuln = await runStepUp({ mode: 'vulnerable', wire: 'flight', explicitMintId: false })
+  // Array-rooted RSC Flight + auto-detected upstream mint: confirms vulnerable, rejects enforced (0 FP).
+  const flVuln = await runStepUp({ mode: 'vulnerable', wire: 'flight' })
   assert.equal(flVuln.verdict.verified, true, JSON.stringify(flVuln.verdict))
   assert.equal(flVuln.mintCallsDelta, 3)
   assert.ok(flVuln.counters.some(c => c.counter === STEP_UP_POLYGLOT_MINT_ARMS_COUNTER))
-  const flClean = await runStepUp({ mode: 'enforced', wire: 'flight', explicitMintId: false })
+  const flClean = await runStepUp({ mode: 'enforced', wire: 'flight' })
   assert.equal(flClean.verdict.verified, false, JSON.stringify(flClean.verdict))
 })
 
