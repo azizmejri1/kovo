@@ -11,7 +11,10 @@ import {
   isAuthTakeoverClass,
 } from '../verify/compiler/auth-takeover-hints.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
-import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
+import {
+  normalizeComputeExprAlias,
+  normalizeQueryDiffAlias,
+} from '../verify/compiler/non-authz-script-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
 import {
   BOOLEAN_DIFF_SCRIPT_EXAMPLE,
@@ -248,6 +251,8 @@ const QUERY_DIFF_FAMILY = 'query_differential'
 export function queryDiffOracleOf(vulnClass: string, oracleId?: string): QueryDiffOracle | null {
   for (const raw of [vulnClass, oracleId?.split(' ')[0]]) {
     const t = raw?.trim().toLowerCase() ?? ''
+    const alias = normalizeQueryDiffAlias(t)
+    if (alias) return alias
     if (
       !Object.hasOwn(NON_AUTHZ_ORACLE_FAMILY, t) ||
       NON_AUTHZ_ORACLE_FAMILY[t] !== QUERY_DIFF_FAMILY

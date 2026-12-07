@@ -45,6 +45,7 @@ import {
   verifyNonAuthzFinding,
   type NonAuthzScriptProofResult,
 } from '../../verify/compiler/non-authz-trace-verify.ts'
+import { normalizeQueryDiffAlias } from '../../verify/compiler/non-authz-script-hints.ts'
 import { requireQueryDifferentialCustody } from '../../verify/compiler/query-differential-script-gate.ts'
 import {
   HOST_CLAIM_ORACLES,
@@ -563,7 +564,8 @@ async function dispatchVerifyFinding(
   args: VerifyFindingArgs,
   deps: VerifyFindingDeps,
 ): Promise<VerifyFindingOutcome> {
-  const oracle = args.oracle?.trim()
+  const given = args.oracle?.trim()
+  const oracle = given && !ALL_ORACLE_SET.has(given) ? (normalizeQueryDiffAlias(given) ?? given) : given
   const scriptOnly = oracle ? scriptOnlyOracleRoute(oracle, ALL_ORACLE_SET) : null
   if (scriptOnly) {
     // CWE-306 (anon sibling guard + control/probe pair) and account takeover (host B, N, T, R) settle only via script.

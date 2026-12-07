@@ -24,7 +24,10 @@ import { lookupVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { NonAuthzLeafDepthExceededError } from '../compiler/non-authz-choreo-primitives.ts'
 import { NonAuthzHostCustodyMissingError } from '../compiler/non-authz-host-custody.ts'
-import { normalizeComputeExprAlias } from '../compiler/non-authz-script-hints.ts'
+import {
+  normalizeComputeExprAlias,
+  normalizeQueryDiffAlias,
+} from '../compiler/non-authz-script-hints.ts'
 import {
   buildNonAuthzCustodyFromFactLog,
   isNonAuthzOracle,
@@ -63,7 +66,7 @@ export function scriptNonAuthzCustodyOracleFor(
   vulnClass: string | null | undefined,
 ): NonAuthzOracleId | null {
   const raw = normalizeClassLabel(vulnClass)
-  const key = normalizeComputeExprAlias(raw) ?? raw
+  const key = normalizeComputeExprAlias(raw) ?? normalizeQueryDiffAlias(raw) ?? raw
   if (!key || !isNonAuthzOracle(key) || !HOST_STAMPED_FAMILIES.has(NON_AUTHZ_ORACLE_FAMILY[key]!))
     return null
   const family = NON_AUTHZ_ORACLE_FAMILY[key]

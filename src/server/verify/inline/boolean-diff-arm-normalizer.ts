@@ -11,6 +11,7 @@ import {
   stripBooleanPredicateSuffix,
 } from '../../proof-kernel/boolean-differential.ts'
 import { asRecord } from '../../verify-claims.ts'
+import { normalizeQueryDiffAlias } from '../compiler/non-authz-script-hints.ts'
 import {
   canonicalizeBooleanPlaceholders,
   checkBaselineArmIdentityParity,
@@ -716,7 +717,8 @@ export function normalizeBooleanDiffArgs(
     hasAnyPlaceholder(args.control, BOOLEAN_PLACEHOLDERS) ||
     hasAnyPlaceholder(args.variant, BOOLEAN_PLACEHOLDERS) ||
     (args.baseline != null && hasAnyPlaceholder(args.baseline, BOOLEAN_PLACEHOLDERS))
-  const requireHostPair = exp !== null || hasPh || QD_CLASSES.has(vc)
+  const requireHostPair =
+    exp !== null || hasPh || QD_CLASSES.has(vc) || normalizeQueryDiffAlias(vc) !== null
   if ((cP && !vP) || (!cP && vP)) {
     const pred = cP ?? vP!
     const other = cP ? vVal : cVal

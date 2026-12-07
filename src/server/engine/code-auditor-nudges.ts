@@ -32,7 +32,10 @@ import {
   isAuthTakeoverClass,
 } from '../verify/compiler/auth-takeover-hints.ts'
 import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
-import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
+import {
+  normalizeComputeExprAlias,
+  normalizeQueryDiffAlias,
+} from '../verify/compiler/non-authz-script-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
 import type { NonAuthzOracleFamily } from '../verify/inline/non-authz-dispatch.ts'
 import {
@@ -283,6 +286,7 @@ const classSinkFamily = (label: string | undefined): string | undefined => {
   if (!label) return undefined
   const key = label.trim().toLowerCase()
   if (normalizeComputeExprAlias(key) !== null) return 'expression_eval'
+  if (normalizeQueryDiffAlias(key) !== null) return CUSTODY_SINK_FAMILY.query_differential
   if (isMissingAuthClass(key)) return 'authentication'
   if (isAuthTakeoverClass(key)) return HIGH_IMPACT_SINK_FAMILY
   return Object.hasOwn(NON_AUTHZ_ORACLE_FAMILY, key)
