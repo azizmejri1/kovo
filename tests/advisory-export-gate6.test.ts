@@ -20,7 +20,7 @@ import {
   listExportedAdvisoryBundles,
   normalizeKnownAdvisories,
 } from '../src/server/app/export/advisory-export.ts'
-import { Execution, isGate6AdvisoryEligible } from '../src/server/execution.ts'
+import { Execution, gate6AdvisoryBand, isGate6AdvisoryEligible } from '../src/server/execution.ts'
 import { Store, type PatchProposal } from '../src/server/store.ts'
 import { parseCliArgs } from '../scripts/cli.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
@@ -391,4 +391,80 @@ test('offline OSV/GHSA dedupe flags package + CWE overlap and the CLI re-exports
   assert.equal(listedOut.runId, runId)
   assert.ok(listedOut.bundles.length >= 1)
   assert.ok(listedOut.bundles.every(b => b.findingId === highId && b.autoSubmitted === false))
+})
+
+test('BH24-01 band gate honors operator triage: false_positive, accepted_risk, and below-High overrides excluded', () => {
+  const base = { status: 'confirmed', cvssScore: 9.1 }
+  assert.equal(gate6AdvisoryBand(base), 'critical')
+  for (const status of ['false_positive', 'accepted_risk']) {
+    assert.equal(isGate6AdvisoryEligible({ ...base, operatorTriage: { status } }), false, status)
+  }
+  for (const severityOverride of ['low', 'medium', 'informational', 'info']) {
+    assert.equal(
+      isGate6AdvisoryEligible({ ...base, operatorTriage: { status: 'open', severityOverride } }),
+      false,
+      severityOverride,
+    )
+  }
+  assert.equal(
+    gate6AdvisoryBand({ ...base, operatorTriage: { status: 'confirmed_by_operator', severityOverride: 'high' } }),
+    'high',
+  )
+  // An override never lifts a sub-High CVSS score into the advisory queue.
+  assert.equal(
+    isGate6AdvisoryEligible({ status: 'confirmed', cvssScore: 5.0, operatorTriage: { severityOverride: 'critical' } }),
+    false,
+  )
+})
+
+test('BH24-01 triaged findings never patch or bundle; a High re-band exports the effective severity', async t => {
+  const { dir, storage, runId, highId } = await fixture(t)
+  const extraIds = ['FP item read', 'Accepted risk item read', 'Downgraded item read'].map(title => {
+    const run = storage.run(runId)
+    const worker = storage.makeWorker(run, 'verification', run.candidates[0]!, title, 'fixture')
+    const id = randomUUID()
+    const s = storage.createReplaySpec(run, worker, id, spec(title), [ORIGIN], {
+      verifiedInline: true,
+      lastVerificationDiff: CONFIRMED_FEEDBACK,
+    })
+    const vector = 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'
+    storage.upsertChainFinding(run, run.candidates[0]!.id, finding(id, title, 9.8, vector), s.id, [ORIGIN])
+    return id
+  })
+  const [fpId, arId, lowId] = extraIds as [string, string, string]
+  storage.findingsRepo.triageFinding(fpId, { status: 'false_positive' }, { runId })
+  storage.findingsRepo.triageFinding(arId, { status: 'accepted_risk' }, { runId })
+  storage.findingsRepo.triageFinding(lowId, { severityOverride: 'low' }, { runId })
+  storage.findingsRepo.triageFinding(highId, { severityOverride: 'critical' }, { runId })
+
+  const host = {
+    storage,
+    runPatchWorkflow: async () => assert.fail('triaged findings must not reach the patch workflow'),
+    safeEvent: () => undefined,
+  }
+  const engine = {
+    autoCertifyHighSeverityPatch: Execution.prototype.autoCertifyHighSeverityPatch.bind(
+      host as unknown as Execution,
+    ),
+  }
+  const exportFails = () => assert.fail('triaged findings must not export')
+  for (const id of extraIds) {
+    assert.equal(await engine.autoCertifyHighSeverityPatch(runId, id, exportFails), null, id)
+  }
+
+  const outDir = join(dir, 'advisories')
+  for (const id of extraIds) {
+    assert.deepEqual(exportAdvisoryBundle({ storage, runId, findingId: id, patch: null, outDir }), {
+      status: 'skipped',
+      reason: 'below_cvss_high_band_or_unconfirmed',
+    })
+  }
+  const exported = exportAdvisoryBundle({ storage, runId, findingId: highId, patch: null, outDir })
+  assert.equal(exported.status, 'exported')
+  assert.equal(exported.summary?.severity, 'critical', 'operator re-band wins over the 8.1 CVSS band')
+  const files = readBundle(exported.status === 'exported' ? exported.bundleDir : '')
+  const ghsa = JSON.parse(files['ghsa-advisory.json']!)
+  assert.equal(ghsa.severity, 'critical')
+  assert.equal(ghsa.cvss_vector_string, undefined, 'a contradicting raw vector is not emitted')
+  assert.equal(JSON.parse(files['disclosure-target.json']!).finding.severity, 'critical')
 })

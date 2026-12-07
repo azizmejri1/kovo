@@ -24,8 +24,9 @@ import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { isSensitiveHttpHeaderName } from '../../../secret-redaction.ts'
 import { cvssV31Severity } from '../../../shared/cvss-v31.ts'
 import { personaSecrets, resolveRunPersonas } from '../../boundary/custody/vault.ts'
+import type { TriagedFinding } from '../../core/dedup/finding-codec.ts'
 import {
-  isGate6AdvisoryEligible,
+  gate6AdvisoryBand,
   isGate6CertifiedPatch,
   type Gate6AdvisoryExportResult,
 } from '../../execution.ts'
@@ -327,11 +328,14 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
   const { storage, runId, findingId, patch } = input
   const finding = storage.runDetail(runId).findings.find(f => f.id === findingId)
   if (!finding) return { status: 'skipped', reason: 'finding_not_found' }
-  if (!isGate6AdvisoryEligible(finding) || typeof finding.cvssScore !== 'number') {
+  // BH24-01: the triage-aware band — `false_positive` / `accepted_risk` / `severityOverride` below High never export.
+  const band = gate6AdvisoryBand(finding as TriagedFinding)
+  if (!band || typeof finding.cvssScore !== 'number') {
     return { status: 'skipped', reason: 'below_cvss_high_band_or_unconfirmed' }
   }
   const score = finding.cvssScore
-  const band = cvssV31Severity(score) === 'critical' ? 'critical' : 'high'
+  // An operator override that re-bands the finding wins over the raw vector so GHSA never contradicts SARIF.
+  const vectorMatchesBand = cvssV31Severity(score) === band
   const run = storage.run(runId)
   const secrets: NamedSecret[] = personaSecrets(
     resolveRunPersonas(storage, run.projectId, run.approvedPersonaIds),
@@ -362,7 +366,7 @@ export function exportAdvisoryBundle(input: ExportAdvisoryBundleInput): Advisory
   const ghsa = {
     summary: finding.title,
     description: advisoryMarkdown(bundleId, finding, score, band, repo, gate6, dedupe),
-    ...(finding.cvssVector ? { cvss_vector_string: finding.cvssVector } : { severity: band }),
+    ...(finding.cvssVector && vectorMatchesBand ? { cvss_vector_string: finding.cvssVector } : { severity: band }),
     cwe_ids: cweIds,
     vulnerabilities: [
       {

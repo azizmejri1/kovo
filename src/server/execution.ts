@@ -101,23 +101,13 @@ export * from './orchestration/assignments/exec-dispatch.ts'
 import { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 import { getExecutionRegistry } from './orchestration/execution-run-lifecycle.ts'
 import { ExecutionScheduling } from './orchestration/execution-scheduling.ts'
-import { cvssV31Severity } from '../shared/cvss-v31.ts'
 
 type Active = ExecActiveJob
 
-/**
- * Single authoritative Gate-6 advisory band: a runtime-confirmed, non-superseded finding whose calibrated CVSS v3.1
- * score rates High or Critical (>= 7.0, `cvssV31Severity`). Medium metadata bugs never enter the upstream queue.
- */
-export function isGate6AdvisoryEligible(f: {
-  status: string; cvssScore?: number | null; supersededByFindingId?: string | null; verificationStatus?: string | null
-}): boolean {
-  if (f.status !== 'confirmed' || f.supersededByFindingId) return false
-  if (f.verificationStatus != null && f.verificationStatus !== 'runtime_confirmed') return false
-  if (typeof f.cvssScore !== 'number' || !Number.isFinite(f.cvssScore)) return false
-  const band = cvssV31Severity(f.cvssScore)
-  return band === 'high' || band === 'critical'
-}
+/** BH24-01: the one triage-aware Gate-6 advisory band (`false_positive`/`accepted_risk`/`severityOverride` honored). */
+export { gate6AdvisoryBand, isGate6AdvisoryEligible } from './core/dedup/gate6-advisory-band.ts'
+import { isGate6AdvisoryEligible } from './core/dedup/gate6-advisory-band.ts'
+import type { TriagedFinding } from './core/dedup/finding-codec.ts'
 /** Gate-6 certified patch: the post-patch dynamic retest no longer reproduces and the reviewer did not reject/withhold it. */
 export function isGate6CertifiedPatch(p: Pick<PatchProposal, 'status' | 'dynamicRetestVerdict'> | null | undefined): boolean {
   return Boolean(p && p.dynamicRetestVerdict === 'fixed' && (p.status === 'draft' || p.status === 'approved'))
@@ -1109,10 +1099,12 @@ export class Execution extends ExecutionScheduling {
    * Below-band findings return `null` untouched; nothing is ever submitted upstream.
    */
   async autoCertifyHighSeverityPatch(runId: string, findingId: string, exportBundle: Gate6AdvisoryExporter, signal?: AbortSignal) {
-    const row = findPatchableFindingRow(this.storage, runId, findingId)
-    const cvssScore = row.finding.cvssScore
+    const row = findFindingRow(this.storage, runId, findingId)
+    if (!row) throw new Error('Finding not found.')
+    const { cvssScore, operatorTriage } = row.finding as TriagedFinding // BH24-01: operator triage gates the band too
     const gate = {
       status: row.status, cvssScore, supersededByFindingId: row.supersededByFindingId, verificationStatus: row.verificationClass,
+      operatorTriage,
     }
     if (!isGate6AdvisoryEligible(gate)) return null
     const patch = await this.runPatchWorkflow(runId, findingId, undefined, signal)
