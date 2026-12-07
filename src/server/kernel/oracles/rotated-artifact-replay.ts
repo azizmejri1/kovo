@@ -24,7 +24,7 @@ export interface RotatedArtifactReplayClaim {
   readonly rotatedArtifact2: string
   readonly bogusArtifact: string
   readonly redeem1DurationMs?: number | null
-  readonly liveReadControlExchangeId?: string
+  readonly liveReadControlExchangeId: string
 }
 
 export interface RotatedArtifactReplayInput {
@@ -102,9 +102,10 @@ const isMintOk = (ex: FactExchange): boolean => {
   if (outcomeIsOk(o)) return !ex.hasTypedDenialError && !ex.isJobStub
   return outcomeIsRedirect(o) && o.kind === 'redirect' && o.redirect !== 'auth_sink'
 }
+// 429 is not a validation verdict.
 const isDeniedOutcome = (ex: FactExchange): boolean => {
   const o = foldOutcome(ex)
-  return outcomeIsClientRejection(o) || (o.kind === 'redirect' && o.redirect === 'auth_sink')
+  return (o.kind !== 'throttled' && outcomeIsClientRejection(o)) || (o.kind === 'redirect' && o.redirect === 'auth_sink')
 }
 
 function addMapSet(map: Map<string, Set<string>>, k: string, v: string): void {
@@ -257,16 +258,15 @@ function checkRotationSlotBinding(
 function checkSequentialTiming(
   redeem1: FactExchange, redeem2: FactExchange, claimDur: number | null | undefined, ctx: Ctx,
 ): RotatedArtifactReplayVerdict | null {
+  // No timestamps or redeem1 duration => overlap unprovable.
   const t1 = redeem1.timestampMs, t2 = redeem2.timestampMs
-  if ((t1 === null) !== (t2 === null)) return reject('concurrent_not_sequential', 'incomplete timestamps on redeem1/redeem2', ctx)
-  if (t1 === null || t2 === null) return null
+  if (t1 === null || t2 === null) return reject('concurrent_not_sequential', 'missing timestamps on redeem1/redeem2', ctx)
   const rawDur = claimDur ?? (redeem1 as { readonly durationMs?: unknown }).durationMs
-  if (rawDur !== undefined && rawDur !== null && (typeof rawDur !== 'number' || !Number.isFinite(rawDur) || rawDur < 0)) {
-    return reject('concurrent_not_sequential', 'invalid redeem1 durationMs', ctx)
+  if (typeof rawDur !== 'number' || !Number.isFinite(rawDur) || rawDur < 0) {
+    return reject('concurrent_not_sequential', 'missing or invalid redeem1 durationMs', ctx)
   }
-  const dur = typeof rawDur === 'number' && rawDur > 0 ? rawDur : null
-  return (dur !== null ? t2 < t1 + dur : t2 <= t1)
-    ? reject('concurrent_not_sequential', 'redeem2 overlapped or matched redeem1 timestamp', ctx)
+  return t2 <= t1 + rawDur
+    ? reject('concurrent_not_sequential', 'redeem2 started before redeem1 completed', ctx)
     : null
 }
 
@@ -342,7 +342,7 @@ export function evaluateRotatedArtifactReplayOracle(input: RotatedArtifactReplay
   }
   if (!isCleanOk(redeem1)) return reject('redeem1_not_successful', 'redeem1 did not return a clean 2xx', ctx)
   const rotated1 = trimVal(claim.rotatedArtifact1)
-  if (!isStrongArtifact(rotated1) || rotated1 === artifact) {
+  if (!isStrongArtifact(rotated1) || rotated1.includes(artifact)) {
     return reject('rotation_not_declared', 'redeem1 did not rotate X to a distinct fresh X1', ctx)
   }
   const r1Idx = indexResponseArtifacts(redeem1)
@@ -366,7 +366,7 @@ export function evaluateRotatedArtifactReplayOracle(input: RotatedArtifactReplay
   if (isDeniedOutcome(redeem2)) return reject('rotation_enforced', 'redeem2 replay of rotated X was denied', ctx)
   if (!isCleanOk(redeem2)) return reject('redeem2_not_successful', 'redeem2 did not return a clean 2xx', ctx)
   const rotated2 = trimVal(claim.rotatedArtifact2)
-  if (!isStrongArtifact(rotated2) || rotated2 === artifact || rotated2 === rotated1) {
+  if (!isStrongArtifact(rotated2) || rotated2.includes(artifact) || rotated2.includes(rotated1)) {
     return reject('replay_not_fresh_mint', 'redeem2 did not mint a fresh X2 distinct from X and X1', ctx)
   }
   const r2Idx = indexResponseArtifacts(redeem2)
@@ -410,16 +410,12 @@ export function evaluateRotatedArtifactReplayOracle(input: RotatedArtifactReplay
   if (!bogusPaired) return reject('bogus_control_not_paired', 'bogusCtrl must differ from redeem1 only at X', ctx)
   if (!isDeniedOutcome(bogus)) return reject('artifact_not_validated', 'paired bogus-artifact control not denied', ctx)
 
-  // (5) Liveness self-read strictly using X2 returns clean 2xx (and route is not publicly readable).
+  // (5) Liveness self-read strictly using X2 returns clean 2xx (and route is not publicly readable);
+  // any other strong credential atom could be what authenticated.
   if (!liveRead.isReadOperation) return reject('readback_not_read', 'liveRead must be a read operation', ctx)
-  const liveAtoms = authHeaderAtoms(liveRead)
-  const priorAtoms = new Set<string>([artifact, rotated1])
-  for (const ex of graph.exchanges) {
-    if (ex.seq >= redeem2.seq) continue
-    for (const a of credAtoms(ex)) priorAtoms.add(a)
-    for (const a of authHeaderAtoms(ex)) if (a.length >= MIN_PRIOR_CRED_LEN) priorAtoms.add(a)
-  }
-  if (!liveAtoms.includes(rotated2) || liveAtoms.some(a => priorAtoms.has(a)) || !isCleanOk(liveRead) || liveRead.isMasked) {
+  const liveAtoms = [...authHeaderAtoms(liveRead), ...credAtoms(liveRead)]
+  const foreignAtom = liveAtoms.some(a => a !== rotated2 && a.length >= MIN_PRIOR_CRED_LEN)
+  if (!liveAtoms.includes(rotated2) || foreignAtom || !isCleanOk(liveRead) || liveRead.isMasked) {
     return reject('minted_credential_not_live', 'self-read strictly with X2 did not return clean 2xx', ctx)
   }
   const sameLiveRoute = (ex: FactExchange): boolean =>
@@ -428,11 +424,11 @@ export function evaluateRotatedArtifactReplayOracle(input: RotatedArtifactReplay
   if (graph.exchanges.some(ex => sameLiveRoute(ex) && isCleanOk(ex))) {
     return reject('anon_public_veto', 'liveRead endpoint succeeded anonymously', ctx)
   }
-  if (typeof claim.liveReadControlExchangeId === 'string' && claim.liveReadControlExchangeId.trim()) {
-    const liveCtrl = get(claim.liveReadControlExchangeId.trim())
-    if (!liveCtrl || !sameLiveRoute(liveCtrl) || !isDeniedOutcome(liveCtrl)) {
-      return reject('anon_public_veto', 'unauthenticated control on liveRead was missing or not denied', ctx)
-    }
+  // Denied anonymous liveRead control is mandatory.
+  const liveCtrlId = trimVal(claim.liveReadControlExchangeId)
+  const liveCtrl = liveCtrlId ? get(liveCtrlId) : undefined
+  if (!liveCtrl || !sameLiveRoute(liveCtrl) || !isDeniedOutcome(liveCtrl)) {
+    return reject('anon_public_veto', 'unauthenticated control on liveRead was missing or not denied', ctx)
   }
   return buildVerdict(true, null, 'rotated artifact X sequentially replayed after rotation to X1, minting live X2', ctx)
 }

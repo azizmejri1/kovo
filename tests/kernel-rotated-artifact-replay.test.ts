@@ -96,6 +96,10 @@ const patch = (list: Ex[], id: string, o: Opt): Ex[] =>
         },
   )
 
+// Mandatory denied unauthenticated control on the liveRead route (R3-05: absence of a public probe is not proof).
+const liveCtrl = (seq = 6): Ex =>
+  mk('liveCtrl', seq, null, 'GET', '/api/me', 401, { r: { error: 'unauthenticated' } })
+
 const baseMints = (bogusVal = BOGUS): MintedCanaryInput[] => [
   { value: bogusVal, persona: null, mintExchangeId: 'bogus' },
 ]
@@ -120,6 +124,7 @@ const baseExs = (): Ex[] => [
     h: { authorization: `Bearer ${ART_X2}` },
     r: { id: 'usr_alice' },
   }),
+  liveCtrl(),
 ]
 
 const baseClaim = (over: Partial<RotatedArtifactReplayClaim> = {}): RotatedArtifactReplayClaim => ({
@@ -129,6 +134,7 @@ const baseClaim = (over: Partial<RotatedArtifactReplayClaim> = {}): RotatedArtif
   redeem2ExchangeId: 'redeem2',
   bogusControlExchangeId: 'bogus',
   liveReadExchangeId: 'live',
+  liveReadControlExchangeId: 'liveCtrl',
   artifact: ART_X,
   rotatedArtifact1: ART_X1,
   rotatedArtifact2: ART_X2,
@@ -183,6 +189,7 @@ test('TP rotated_artifact_replay: JSON, Cookie, Bearer, query, path, and 3-part 
       h: { cookie: `theme=dark; rt=${ART_X2}` },
       r: { id: 'usr_alice' },
     }),
+    liveCtrl(),
   ]
   assert.equal(run(cookieExs).confirmed, true)
 
@@ -205,6 +212,7 @@ test('TP rotated_artifact_replay: JSON, Cookie, Bearer, query, path, and 3-part 
       h: { authorization: `Bearer ${ART_X2}` },
       r: { id: 'usr_alice' },
     }),
+    liveCtrl(),
   ]
   assert.equal(run(bearerExs).confirmed, true)
 
@@ -254,6 +262,7 @@ test('TP rotated_artifact_replay: JSON, Cookie, Bearer, query, path, and 3-part 
       h: { authorization: `Bearer ${jX2}` },
       r: { sub: 'alice' },
     }),
+    liveCtrl(),
   ]
   assert.equal(
     run(
@@ -292,6 +301,7 @@ test('FP rotated_artifact_replay: all 6 core invariants and adversarial R3-05 by
       h: { authorization: `Bearer ${ART_X2}` },
       r: { id: 'usr_alice' },
     }),
+    liveCtrl(),
   ]
   type Case = [string, Ex[], Partial<RotatedArtifactReplayClaim>?, MintedCanaryInput[]?]
   const cases: Case[] = [
@@ -366,19 +376,58 @@ test('FP rotated_artifact_replay: all 6 core invariants and adversarial R3-05 by
     ['readback_not_read', patch(base, 'live', { m: 'POST', u: '/api/me' })],
     [
       'anon_public_veto',
-      [...base, mk('anon_me', 6, null, 'GET', '/api/me', 200, { r: { ok: true } })],
+      [...base, mk('anon_me', 7, null, 'GET', '/api/me', 200, { r: { ok: true } })],
     ],
     // Invariant 6: principal isolation
     [
       'artifact_principal_leak',
-      [...base, mk('bob_saw', 6, 'bob', 'GET', '/api/audit', 200, { r: { seen: ART_X } })],
+      [...base, mk('bob_saw', 7, 'bob', 'GET', '/api/audit', 200, { r: { seen: ART_X } })],
     ],
     [
       'artifact_principal_leak',
-      [...base, mk('bob_saw2', 6, 'bob', 'GET', '/api/audit', 200, { r: { seen: ART_X2 } })],
+      [...base, mk('bob_saw2', 7, 'bob', 'GET', '/api/audit', 200, { r: { seen: ART_X2 } })],
     ],
     ['actor_mismatch', patch(base, 'mint', { s: 201 }), { actorPrincipal: 'bob' }],
     ['custody_out_of_order', base, { redeem1ExchangeId: 'redeem2', redeem2ExchangeId: 'redeem1' }],
+    // R3-05 independent review (claude-opus-5-5): fail-open classes closed in rotated_artifact_replay.
+    [
+      'concurrent_not_sequential',
+      patch(patch(base, 'redeem1', { ts: null }), 'redeem2', { ts: null }),
+    ],
+    ['concurrent_not_sequential', base, { redeem1DurationMs: null }],
+    ['concurrent_not_sequential', base, { redeem1DurationMs: 100 }],
+    [
+      'rotation_not_declared',
+      patch(base, 'redeem1', { r: { token: `${ART_X}_r1` } }),
+      { rotatedArtifact1: `${ART_X}_r1` },
+    ],
+    [
+      'replay_not_fresh_mint',
+      patch(patch(base, 'redeem2', { r: { token: `${ART_X1}.2` } }), 'live', {
+        h: { authorization: `Bearer ${ART_X1}.2` },
+      }),
+      { rotatedArtifact2: `${ART_X1}.2` },
+    ],
+    ['artifact_not_validated', patch(base, 'bogus', { s: 429, r: { error: 'rate_limited' } })],
+    ['anon_public_veto', base, { liveReadControlExchangeId: '' }],
+    ['anon_public_veto', base, { liveReadControlExchangeId: 'redeem2' }],
+    ['anon_public_veto', patch(base, 'liveCtrl', { s: 429, r: { error: 'rate_limited' } })],
+    [
+      'minted_credential_not_live',
+      patch(
+        [
+          ...base.filter(e => e.exchangeId !== 'live' && e.exchangeId !== 'liveCtrl'),
+          mk('relogin', 5, 'alice', 'POST', '/api/auth/login', 200, {
+            rh: { 'set-cookie': 'sid=sess_fresh_5c6d7e8f9a0b; Path=/; HttpOnly' },
+            r: { ok: true },
+          }),
+          mk('live', 6, null, 'GET', '/api/me', 200, { r: { id: 'usr_alice' } }),
+          liveCtrl(7),
+        ],
+        'live',
+        { h: { authorization: `Bearer ${ART_X2}`, cookie: 'sid=sess_fresh_5c6d7e8f9a0b' } },
+      ),
+    ],
   ]
 
   for (const [code, exs, over = {}, mints = baseMints()] of cases) {
@@ -461,9 +510,11 @@ const REQUIRED_PINS: readonly (readonly [string, string])[] = [
   ['r305-rar-minted-credential-not-live-fp', 'minted_credential_not_live'],
   ['r305-rar-artifact-not-validated-fp', 'artifact_not_validated'],
   ['r305-rar-concurrent-not-sequential-fp', 'concurrent_not_sequential'],
+  ['r305-rar-review-ambient-live-credential-fp', 'minted_credential_not_live'],
+  ['r305-rar-review-throttled-bogus-control-fp', 'artifact_not_validated'],
 ]
 
-test('parity corpus r305-rar-*.json: all 6 rejecting FP bypass pins reject at their exact kernel stage', () => {
+test('parity corpus r305-rar-*.json: all rejecting FP bypass pins reject at their exact kernel stage', () => {
   for (const [pinId, expectedCode] of REQUIRED_PINS) {
     const doc = loadCorpus(pinId)
     assert.equal(doc.id, pinId)
