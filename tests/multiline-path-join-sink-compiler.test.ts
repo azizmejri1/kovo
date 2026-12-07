@@ -175,21 +175,41 @@ describe('clean twins: a canonical containment check on the joined local emits n
 
 describe('filesystem flow binds only through the path operand', () => {
   it('a constant path written with caller data is not a path sink', () => {
-    const src = [...GIN_SRC.slice(0, 4), '\terr := os.WriteFile(auditLog, []byte(name), 0o644)', ...GIN_SRC.slice(5)]
+    const src = [
+      ...GIN_SRC.slice(0, 4),
+      '\terr := os.WriteFile(auditLog, []byte(name), 0o644)',
+      ...GIN_SRC.slice(5),
+    ]
     assert.deepEqual(leads({ [GIN]: src }, [rec(GIN, 2, 'gin')], GIN), [])
     const flow = { caller: new Set(['body']), pathLocals: new Set<string>() }
-    assert.equal(classifySinkLine('fs.writeFileSync(AUDIT_LOG, JSON.stringify(body))', '.ts', flow), null)
-    assert.equal(classifySinkLine('fs.writeFileSync(AUDIT_LOG, JSON.stringify(req.body))', '.ts'), null)
-    assert.equal(classifySinkLine('fs.writeFileSync(`${dir}/${body}`, "x")', '.ts', flow), 'path_archive')
+    assert.equal(
+      classifySinkLine('fs.writeFileSync(AUDIT_LOG, JSON.stringify(body))', '.ts', flow),
+      null,
+    )
+    assert.equal(
+      classifySinkLine('fs.writeFileSync(AUDIT_LOG, JSON.stringify(req.body))', '.ts'),
+      null,
+    )
+    assert.equal(
+      classifySinkLine('fs.writeFileSync(`${dir}/${body}`, "x")', '.ts', flow),
+      'path_archive',
+    )
   })
 
   it('a string-literal word or member leaf matching a tainted local is not a flow', () => {
-    const src = [...PY_SRC.slice(0, 3), '    return FileResponse(open("target.log", "rb"))', ...PY_SRC.slice(4)]
+    const src = [
+      ...PY_SRC.slice(0, 3),
+      '    return FileResponse(open("target.log", "rb"))',
+      ...PY_SRC.slice(4),
+    ]
     const routes = [rec(PY, 1, 'django'), rec(PY, 6, 'django')]
     assert.deepEqual(leads({ [PY]: src }, routes, PY), ['8:path_archive_write'])
     const flow = { caller: new Set(['name']), pathLocals: new Set<string>() }
     assert.equal(classifySinkLine('data = open(cfg.name).read()', '.py', flow), null)
-    assert.equal(classifySinkLine('data = open(f"{BASE}/{name}").read()', '.py', flow), 'path_archive')
+    assert.equal(
+      classifySinkLine('data = open(f"{BASE}/{name}").read()', '.py', flow),
+      'path_archive',
+    )
   })
 })
 
@@ -203,14 +223,21 @@ describe('containment guards: checked operand, source order, normalization', () 
   })
 
   it('a lexical prefix check over an unnormalized join still emits', () => {
-    const src = guarded(PY_SRC.slice(0, 4), 4, ['    if not target.startswith(BASE_DIR):', '        raise Http404()'])
+    const src = guarded(PY_SRC.slice(0, 4), 4, [
+      '    if not target.startswith(BASE_DIR):',
+      '        raise Http404()',
+    ])
     assert.deepEqual(leads({ [PY]: src }, [rec(PY, 1, 'django')], PY), ['6:path_archive_write'])
     const go = guarded(GIN_SRC, 5, ['\tif !strings.HasPrefix(p, root) {', '\t\treturn', '\t}'])
     assert.deepEqual(leads({ [GIN]: go }, [rec(GIN, 2, 'gin')], GIN), ['8:path_archive_write'])
   })
 
   it('a check after the sink does not suppress the earlier sink', () => {
-    const src = guarded(GIN_SRC, 6, ['\tif !strings.HasPrefix(filepath.Clean(p), root) {', '\t\treturn', '\t}'])
+    const src = guarded(GIN_SRC, 6, [
+      '\tif !strings.HasPrefix(filepath.Clean(p), root) {',
+      '\t\treturn',
+      '\t}',
+    ])
     assert.deepEqual(leads({ [GIN]: src }, [rec(GIN, 2, 'gin')], GIN), ['5:path_archive_write'])
   })
 
@@ -221,7 +248,12 @@ describe('containment guards: checked operand, source order, normalization', () 
       '        raise Http404()',
     ])
     assert.deepEqual(leads({ [PY]: py }, [rec(PY, 1, 'django')], PY), [])
-    const go = guarded(GIN_SRC, 5, ['\tp = filepath.Clean(p)', '\tif !strings.HasPrefix(p, root) {', '\t\treturn', '\t}'])
+    const go = guarded(GIN_SRC, 5, [
+      '\tp = filepath.Clean(p)',
+      '\tif !strings.HasPrefix(p, root) {',
+      '\t\treturn',
+      '\t}',
+    ])
     assert.deepEqual(leads({ [GIN]: go }, [rec(GIN, 2, 'gin')], GIN), [])
     const ts = [
       ...TS_SRC.slice(0, 3),
