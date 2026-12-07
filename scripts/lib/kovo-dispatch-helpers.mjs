@@ -230,7 +230,10 @@ const HANDOFF_SKEW_MS = 5000
 export function classifySyntheticHandoff(record) {
   const parsed = parseHandoffRecord(record)
   if (!parsed.ok)
-    return { retry: false, verdict: parsed.why === 'handoff-missing' ? 'no-handoff' : 'invalid-handoff' }
+    return {
+      retry: false,
+      verdict: parsed.why === 'handoff-missing' ? 'no-handoff' : 'invalid-handoff',
+    }
   switch (parsed.stopKind) {
     case 'transient_synthetic':
       return { retry: true, verdict: 'transient-synthetic' }

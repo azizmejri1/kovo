@@ -592,7 +592,9 @@ describe('summary-time exit-42 salvage', () => {
     ['an empty legacy record', { handoff: '{}' }, 'handoff-legacy-v1'],
     [
       'a legacy v1 safety-stop record (reason text is never inspected)',
-      { handoff: JSON.stringify({ reason: 'safety_stops:1', safetyStops: 1, fallbackCredit: null }) },
+      {
+        handoff: JSON.stringify({ reason: 'safety_stops:1', safetyStops: 1, fallbackCredit: null }),
+      },
       'handoff-legacy-v1',
     ],
   ] as const) {

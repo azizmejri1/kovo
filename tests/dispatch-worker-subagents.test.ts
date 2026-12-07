@@ -34,7 +34,10 @@ interface SubagentModule {
     prompt: string,
     ctx: { worktree: string; readFile: (p: string) => string; baseline: unknown },
   ): { text: string }
-  classifyDispatchOutcome(facts: Record<string, unknown>): { stopKind: string; salvageEligible: boolean }
+  classifyDispatchOutcome(facts: Record<string, unknown>): {
+    stopKind: string
+    salvageEligible: boolean
+  }
   runDispatch(
     options: Record<string, unknown>,
     deps: Record<string, unknown>,

@@ -249,7 +249,8 @@ export function readSalvageHandoff(path) {
   }
   const parsed = parseHandoffRecord(raw)
   if (!parsed.ok) return { ok: false, why: parsed.why }
-  if (!parsed.salvageEligible) return { ok: false, why: `handoff-not-salvageable:${parsed.stopKind}`, stop: parsed.stopKind }
+  if (!parsed.salvageEligible)
+    return { ok: false, why: `handoff-not-salvageable:${parsed.stopKind}`, stop: parsed.stopKind }
   return { ok: true, why: 'handoff-ok', stop: parsed.stopKind }
 }
 

@@ -346,12 +346,20 @@ describe('transient <synthetic> retry classifier', () => {
     )
     assert.equal(h.classifySyntheticHandoff(rec({ fallbackCredit: 3 })).retry, false)
     assert.equal(
-      h.classifySyntheticHandoff(rec({ stopKind: 'fallback_credit', modelMismatch: 0, fallbackCredit: 3 }))
-        .verdict,
+      h.classifySyntheticHandoff(
+        rec({ stopKind: 'fallback_credit', modelMismatch: 0, fallbackCredit: 3 }),
+      ).verdict,
       'fallback-credit',
     )
-    const legacy = { reason: 'model-mismatch:assistant:<synthetic>', safetyStops: 0, fallbackCredit: null }
-    assert.deepEqual(h.classifySyntheticHandoff(legacy), { retry: false, verdict: 'invalid-handoff' })
+    const legacy = {
+      reason: 'model-mismatch:assistant:<synthetic>',
+      safetyStops: 0,
+      fallbackCredit: null,
+    }
+    assert.deepEqual(h.classifySyntheticHandoff(legacy), {
+      retry: false,
+      verdict: 'invalid-handoff',
+    })
     assert.equal(h.classifySyntheticHandoff(null).verdict, 'no-handoff')
   })
 
