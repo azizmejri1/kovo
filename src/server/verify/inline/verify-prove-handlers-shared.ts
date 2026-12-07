@@ -254,22 +254,33 @@ function targetShapeError(raw: unknown): Error {
   )
 }
 
-/** Append a plain-object `query` (scalar or scalar-array values, URL-encoded) to the arm path. */
+/** Merge a plain-object `query` (scalar or scalar-array values, URL-encoded) onto the arm path, replacing colliding keys. */
 function withQueryObject<T extends { path: string }>(
   target: T,
   query: Record<string, unknown> | null,
 ): T {
   if (!query) return target
-  const params = new URLSearchParams()
+  const incoming: Array<readonly [string, string]> = []
+  const overriddenKeys = new Set<string>()
   for (const [k, v] of Object.entries(query)) {
     for (const item of Array.isArray(v) ? v : [v]) {
-      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
-        params.append(k, String(item))
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        incoming.push([k, String(item)])
+        overriddenKeys.add(k)
+      }
     }
   }
-  const qs = params.toString()
-  if (!qs) return target
-  return { ...target, path: `${target.path}${target.path.includes('?') ? '&' : '?'}${qs}` }
+  if (incoming.length === 0) return target
+  const qIdx = target.path.indexOf('?')
+  const merged = new URLSearchParams()
+  if (qIdx >= 0) {
+    for (const [k, v] of new URLSearchParams(target.path.slice(qIdx + 1)).entries()) {
+      if (!overriddenKeys.has(k)) merged.append(k, v)
+    }
+  }
+  for (const [k, v] of incoming) merged.append(k, v)
+  const basePath = qIdx >= 0 ? target.path.slice(0, qIdx) : target.path
+  return { ...target, path: `${basePath}?${merged.toString()}` }
 }
 
 export function normalizeArmTarget(

@@ -27,6 +27,16 @@ import {
   expandSingleTemplateBooleanArgs,
 } from './boolean-diff-placeholder-shaping.ts'
 import {
+  alignAbsentControlQueryParams,
+  canonicalizeExpressionPlaceholders,
+  encodeQueryHashInPath,
+  expandSingleTemplateInjectionArgs,
+  extractSharedQuery,
+  mergeSharedQuery,
+  normalizeParamsAlias,
+  resolveInjectionArmCandidates,
+} from './injection-arg-shaping.ts'
+import {
   cleanPersona,
   describeArgKeys,
   paramMapFromArmArgs,
@@ -241,32 +251,33 @@ export function shapeDifferentialArgs(args: Record<string, unknown>): ShapedDiff
   }
 }
 
-const INJECTION_ARM_ALIASES: Readonly<Record<'control' | 'probe', readonly string[]>> =
-  Object.freeze({
-    control: ['control', 'controlArm', 'control_arm'],
-    probe: ['probe', 'probeArm', 'probe_arm', 'variant'],
-  })
-const INJECTION_BODY_ALIASES: Readonly<Record<'control' | 'probe', readonly string[]>> =
-  Object.freeze({
-    control: ['controlBody', 'control_body'],
-    probe: ['probeBody', 'probe_body'],
-  })
-
 /**
  * Normalize a `prove.injection` call to `{ control, probe }` request arms sharing the top-level request, or explain
  * the accepted shape. Body-only arms (`controlBody` / `probeBody`) inherit the shared route, method and persona.
  */
 export function shapeInjectionArgs(args: Record<string, unknown>): ShapedDifferentialArgs {
   const present = (v: unknown): boolean => v !== undefined && v !== null
-  const armOf = (slot: 'control' | 'probe'): unknown => {
-    const alias = INJECTION_ARM_ALIASES[slot].find(k => present(args[k]))
-    if (alias) return args[alias]
-    const bodyKey = INJECTION_BODY_ALIASES[slot].find(k => args[k] !== undefined)
-    return bodyKey ? { body: args[bodyKey] } : undefined
+  const normArgs = normalizeParamsAlias(args)
+  const shared = sharedRequest(normArgs)
+  const sharedQuery = extractSharedQuery(normArgs)
+  const prepArm = (arm: unknown, canon: boolean): unknown => {
+    const base = canon ? canonicalizeExpressionPlaceholders(arm) : arm
+    const pre = asRecord(base) ? normalizeParamsAlias(base as Record<string, unknown>) : base
+    const shaped = shapeArm(pre, shared, true)
+    const post = asRecord(shaped) ? normalizeParamsAlias(shaped as Record<string, unknown>) : shaped
+    return encodeQueryHashInPath(mergeSharedQuery(post, sharedQuery))
   }
-  const control = armOf('control')
-  const probe = armOf('probe')
-  if (!present(control) || !present(probe)) {
+  const { control: rawControl, probe: rawProbe } = resolveInjectionArmCandidates(normArgs)
+  const shapedProbe = present(rawProbe) ? prepArm(rawProbe, true) : undefined
+  const expanded = expandSingleTemplateInjectionArgs(
+    normArgs,
+    shared,
+    sharedQuery,
+    shapedProbe,
+    rawControl,
+  )
+  if (expanded) return { ok: true, args: { ...normArgs, ...expanded } }
+  if (!present(rawControl) || !present(rawProbe)) {
     return {
       ok: false,
       error:
@@ -275,15 +286,8 @@ export function shapeInjectionArgs(args: Record<string, unknown>): ShapedDiffere
         `[${describeArgKeys(args)}]. Example: ${INJECTION_SCRIPT_EXAMPLE}.`,
     }
   }
-  const shared = sharedRequest(args)
-  return {
-    ok: true,
-    args: {
-      ...args,
-      control: shapeArm(control, shared, true),
-      probe: shapeArm(probe, shared, true),
-    },
-  }
+  const control = alignAbsentControlQueryParams(prepArm(rawControl, false), shapedProbe)
+  return { ok: true, args: { ...normArgs, control, probe: shapedProbe } }
 }
 
 /** Class labels whose `prove.injection` proof is a host-minted compute-expression differential (`{{expr}}` required). */

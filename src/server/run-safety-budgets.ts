@@ -580,7 +580,7 @@ export const SINK_REACH_FANOUT_MAX = 64
 export const TEMPLATE_SINK_SCAN_BUDGETS = {
   maxIncludeHops: 4,
   maxIncludeCallersPerTemplate: 8,
-  maxLiveRoutesPerTemplate: 4,
+  maxLiveRoutesPerTemplate: 8,
   maxTaintPasses: 2,
 } as const
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
