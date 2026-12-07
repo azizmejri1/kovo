@@ -269,7 +269,9 @@ export function assertV9ModelConfigured(
  */
 export function buildV9LiveSeam(
   session: LiveRunSession & {
-    readonly staticSurface?: AppKnowledgeStaticSurface & { readonly policyOperationIndex?: PolicyOperationIndex }
+    readonly staticSurface?: AppKnowledgeStaticSurface & Pick<LiveVerifyFindingDeps, 'restrictedFieldPremises'> & {
+      readonly policyOperationIndex?: PolicyOperationIndex
+    }
   },
   handoff: { readonly preSwarm?: Option7PreSwarmHandoff; readonly executed?: readonly RecordedRequestExchange[] } = {},
 ): V9Option7ExecutionSeam {
@@ -474,6 +476,7 @@ export function buildV9LiveSeam(
         : {}),
       transport: verifyFindingTransport, // never follows redirects: a 307 -> login IS the anon control's denial
       sink: findingSink, secrets, hostRolePremises: [...hostRolePremises],
+      restrictedFieldPremises: session.staticSurface?.restrictedFieldPremises ?? [], // mass_assignment premise gate
       ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
       // Mode A/B ssrf / xxe / blind_oob: the run's canary broker is the host OOB collector (receipts + run binding).
       oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),

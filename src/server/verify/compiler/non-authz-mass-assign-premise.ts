@@ -16,9 +16,44 @@ import { isAuthenticatedActor } from './non-authz-readback-select.ts'
 import { pathOnly, samePath, type ScalarLeaf } from './non-authz-choreo-primitives.ts'
 import type { WriterPersona } from './non-authz-mass-assign-session.ts'
 
+/**
+ * Host premise as supplied by static discovery: model-bound white-box premises carry `target: null` (no operation
+ * binding yet) and `derived_recompute` facts carry undischarged `pendingConjuncts`. Neither ever binds a write.
+ */
+export type HostRestrictedFieldPremise = Unbound<RestrictedFieldPremise>
+type Unbound<P> = P extends RestrictedFieldPremise
+  ? Omit<P, 'target'> & {
+      readonly target: RestrictedFieldPremise['target'] | null
+      readonly pendingConjuncts?: readonly string[]
+    }
+  : never
+
+/** Operation-bound, host-verified premise with every conjunct discharged (malformed / unbound input: `false`). */
+export function isOperationBoundPremise(
+  p: HostRestrictedFieldPremise | null | undefined,
+): p is RestrictedFieldPremise {
+  const t: unknown = p?.target
+  return (
+    p?.hostVerified === true &&
+    typeof t === 'object' &&
+    t !== null &&
+    typeof (t as { method?: unknown }).method === 'string' &&
+    typeof (t as { pathTemplate?: unknown }).pathTemplate === 'string' &&
+    Array.isArray(p.fieldPath) &&
+    (p.pendingConjuncts === undefined ||
+      (Array.isArray(p.pendingConjuncts) && p.pendingConjuncts.length === 0))
+  )
+}
+
+/** Kernel-shaped premises among host premises (unbound / unverified / malformed ones are dropped: fail closed). */
+export const operationBoundPremises = (
+  premises: readonly HostRestrictedFieldPremise[] | null | undefined,
+): RestrictedFieldPremise[] =>
+  Array.isArray(premises) ? premises.filter(isOperationBoundPremise) : []
+
 /** Host premise sources (static extractor facts + the run's tenancy-canary mint ledger). */
 export interface MassPremiseSources {
-  readonly premises?: readonly RestrictedFieldPremise[]
+  readonly premises?: readonly HostRestrictedFieldPremise[]
   readonly mintLedger?: readonly HostCanaryMintRecord[]
   /** Vault-backed writer authority for a principal (never LLM arguments). */
   readonly writerAuthorityOf?: (principalId: string) => WriterAuthority | null
@@ -68,9 +103,8 @@ export function bindRestrictedPremise(
   const method = write.method.trim().toUpperCase()
   const path = pathOnly(write.pathAndQuery)
   const opId = multiplexedOpId(write)
-  const declared = (sources.premises ?? []).find(
+  const declared = operationBoundPremises(sources.premises).find(
     p =>
-      p.hostVerified === true &&
       p.target.method.trim().toUpperCase() === method &&
       templateMatches(p.target.pathTemplate, path) &&
       (opId === null || p.target.opId === opId) &&
