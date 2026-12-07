@@ -21,7 +21,6 @@ import { authFamily, type AuthHypothesisExtra } from './sink-auth-family.ts'
 import * as hi from './sink-high-impact-families.ts'
 import * as sei from './sink-entry-index.ts'
 import { goHelperHopTruncatedEntries } from './sink-go-helper-hops.ts'
-import { guardLabelClipCount } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import * as pf from './sink-polyglot-families.ts'
 import * as ps from './sink-polyglot-scope.ts'
 import * as py from './sink-python-helper-hops.ts'
@@ -148,8 +147,6 @@ export interface CompiledSinkReport {
   readonly goHelperHopTruncated: number
   /** Kept template code slices whose declared header was clipped by `TEMPLATE_SLICE_HEADER_BUDGETS`. */
   readonly sliceHeadersTruncated: number
-  /** Process-monotonic route-IR guard labels clipped at `ROUTE_IR_GUARD_LABEL_BUDGETS` (diff successive reports). */
-  readonly guardLabelClips: number
 }
 
 /** kind -> [family, suggested kernel oracle]. */
@@ -485,6 +482,5 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     reachFanoutTruncated,
     goHelperHopTruncated,
     sliceHeadersTruncated,
-    guardLabelClips: guardLabelClipCount(),
   }
 }

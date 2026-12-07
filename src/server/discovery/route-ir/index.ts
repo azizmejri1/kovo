@@ -445,6 +445,7 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
       colocatedServerActions: actions.colocated,
       unresolvedTrpcRefs: trpc.unresolved,
       parseFailures,
+      guardLabelClips: facts.reduce((n, f) => n + f.guardLabelClips, 0),
     },
   }
 }

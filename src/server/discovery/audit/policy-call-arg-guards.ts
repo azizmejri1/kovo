@@ -31,7 +31,6 @@ import { maskDeadCode } from './guard-body-liveness.ts'
 import { deniesOnMatch } from './policy-callee-guards.ts'
 import { buildConstRoleMapIndex, type ConstRoleMapIndex } from './policy-const-role-maps.ts'
 import { allowSetRoles } from './policy-role-sets.ts' // every token privileged, else no role
-import { NON_CALLER_PARAMS } from './privilege-tier-lattice.ts'
 
 /** Role / deny vocabulary of the extractor (injected so this module carries no word list of its own). */
 export interface CallArgRoleTools {
@@ -520,18 +519,43 @@ function inWhereFilter(mk: string, enclosing: Int32Array, at: number): boolean {
 }
 
 /**
- * Object-literal argument of a discarded guard call (`await checkAccess({ .., roles: MAP['K'] })`): the call's result is
- * dropped, so it can only act by throwing — an assertion over the argument. A call on a framework context / response
- * parameter (`res.json({ .. })`) is never one. Purely structural: the key and callee NAMES never decide.
+ * Names the function scopes enclosing offset `at` bind as parameters (`(req, res) => {`, `function h({ ctx, input }) {`,
+ * `res => {`): each enclosing block opener after `=>` / a closed parameter list contributes its declared bindings.
  */
-function discardedGuardArg(mk: string, at: number): boolean {
+function enclosingParamNames(mk: string, enclosing: Int32Array, at: number): Set<string> {
+  const out = new Set<string>()
+  for (let k = enclosing[at]!; k >= 0; k = enclosing[k]!) {
+    if (mk[k] !== '{') continue
+    let end = prevNonSpace(mk, k)
+    const arrow = mk.slice(end - 1, end + 1) === '=>'
+    if (arrow) end = prevNonSpace(mk, end - 1)
+    if (mk[end] === ')') {
+      const open = enclosing[end]!
+      for (const [i, part] of topLevelParts(mk, open + 1, end).entries())
+        for (const [, name] of paramSlots(part, i) ?? []) out.add(name)
+    } else if (arrow) {
+      const id = identBefore(mk, end + 1)
+      if (id) out.add(id.name)
+    }
+  }
+  return out
+}
+
+/**
+ * Object-literal argument of a discarded guard call (`await checkAccess({ .., roles: MAP['K'] })`): the call's result is
+ * dropped, so it can only act by throwing — an assertion over the argument. By binding provenance only: a call rooted at
+ * a parameter of an enclosing function (a request / response argument: `res.json({ .. })`) is never one, whatever the
+ * parameter is named. Key, callee and parameter NAMES never decide.
+ */
+function discardedGuardArg(mk: string, enclosing: Int32Array, at: number): boolean {
   const call = enclosingCall(mk, at)
   if (!call || call.path.length !== 1 || mk[call.path[0]!] !== '{') return false
   const head = chainStart(mk, call.calleeStart)
   const root =
     /^[A-Za-z_$][\w$]*/.exec(mk.slice(head, call.calleeStart + call.callee.length))?.[0] ?? ''
   return (
-    !NON_CALLER_PARAMS.has(root) && DISCARDED_LEAD_RE.test(mk.slice(statementStart(mk, head), head))
+    !enclosingParamNames(mk, enclosing, call.open).has(root) &&
+    DISCARDED_LEAD_RE.test(mk.slice(statementStart(mk, head), head))
   )
 }
 
@@ -575,9 +599,8 @@ function constRoleSetGuards<U extends CallArgUnitLike>(
       if (mk[m.index] !== src[m.index]) continue
       const roles = maps.lookup(m[3]!, lookup)?.roles ?? []
       if (roles.length === 0) continue
-      const ctx =
-        inWhereFilter(mk, (enclosing ??= bracketParents(mk)), m.index) ||
-        discardedGuardArg(mk, m.index)
+      enclosing ??= bracketParents(mk)
+      const ctx = inWhereFilter(mk, enclosing, m.index) || discardedGuardArg(mk, enclosing, m.index)
       if (!ctx) continue
       push(m.index, roles, `${key}: ${m[3]}${lookup ? `[${lookup}]` : ''}`)
     }

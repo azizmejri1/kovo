@@ -23,7 +23,7 @@ import {
   type GuardPredicateReport,
 } from './guard-predicate-ast.ts'
 import * as ptl from './privilege-tier-lattice.ts'
-import { isFn, NON_CALLER_PARAMS, recordReachedTaint } from './privilege-tier-lattice.ts'
+import { callerParamNames, isFn, recordReachedTaint } from './privilege-tier-lattice.ts'
 export { consumesTaint } from './guard-predicate-ast.ts'
 export {
   denyGateShape,
@@ -536,17 +536,7 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
   const reach = (rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[] => {
     const sf0 = sourceFile(rel)
     if (!sf0) return []
-    const seed = new Set(
-      entry.parameters
-        .filter(isCallerParam)
-        .flatMap(p => bindingNames(p.name))
-        .filter(n => !NON_CALLER_PARAMS.has(n)),
-    )
-    for (const p of entry.parameters)
-      if (ts.isObjectBindingPattern(p.name))
-        for (const el of p.name.elements)
-          if (ts.isIdentifier(el.name) && NON_CALLER_PARAMS.has(el.name.text))
-            seed.delete(el.name.text)
+    const seed = new Set(entry.parameters.filter(isCallerParam).flatMap(callerParamNames))
     const out: ReachedFn[] = [
       { file: rel, name, node: entry, depth: 0, tainted: propagate(entry, seed) },
     ]

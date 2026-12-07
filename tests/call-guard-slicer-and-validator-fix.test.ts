@@ -11,7 +11,6 @@ import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import ts from 'typescript'
 import {
-  guardLabelClipCount,
   ROUTE_IR_GUARD_LABEL_BUDGETS,
   SINK_CALLGRAPH_REACH_BUDGETS,
 } from '../src/server/core/budgets/run-safety-budgets-sink-scan.ts'
@@ -19,7 +18,10 @@ import {
   analyzeGuardAndWherePredicates,
   reachGuardBodies,
 } from '../src/server/discovery/audit/guard-predicate-ast.ts'
-import { denyGateShape } from '../src/server/discovery/audit/privilege-tier-lattice.ts'
+import {
+  callerParamNames,
+  denyGateShape,
+} from '../src/server/discovery/audit/privilege-tier-lattice.ts'
 import { buildSinkCallGraph } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 
@@ -74,18 +76,29 @@ describe('validator false-dominance: resource binding needs principal x caller t
       undefined,
     )
   })
-  it('a principal / session root plus a caller target binds the resource', () => {
+  it('a caller-untainted root plus a caller target binds the resource (taint provenance, never names)', () => {
+    const tainted = new Set(['input', 'environmentId'])
+    const verify = 'await verifyUserAccess(session.userId, environmentId)'
+    assert.deepEqual(shapeOf(verify, 'verifyUserAccess', tainted), {
+      shape: 'assertion',
+      bindsResource: true,
+    })
     assert.deepEqual(
-      shapeOf('await verifyUserAccess(session.userId, environmentId)', 'verifyUserAccess'),
+      shapeOf('await checkAccess(ctx.user.id, input.webhookId)', 'checkAccess', tainted),
       {
         shape: 'assertion',
         bindsResource: true,
       },
     )
-    assert.deepEqual(shapeOf('await checkAccess(ctx.user.id, input.webhookId)', 'checkAccess'), {
-      shape: 'assertion',
-      bindsResource: true,
-    })
+    // R2: the same `session` / `ctx` roots are caller data once tainted; a name never makes a principal.
+    const all = new Set(['input', 'environmentId', 'session', 'ctx'])
+    assert.notEqual(shapeOf(verify, 'verifyUserAccess', all)?.bindsResource, true)
+    // Fail-closed: with provenance absent nothing is a principal, so nothing binds a resource.
+    assert.notEqual(shapeOf(verify, 'verifyUserAccess')?.bindsResource, true)
+    assert.notEqual(
+      shapeOf('await checkAccess(ctx.user.id, input.webhookId)', 'checkAccess')?.bindsResource,
+      true,
+    )
   })
   it('two caller references with no principal root never bind (unverified 2-arg inference deleted)', () => {
     const tainted = new Set(['input', 'environmentId', 'webhookId'])
@@ -157,6 +170,22 @@ describe('validator false-dominance: resource binding needs principal x caller t
   })
 })
 
+describe('entry caller taint seeding (structural, zero parameter-name vocabulary)', () => {
+  const params = (src: string): string[][] => {
+    const sf = ts.createSourceFile('e.ts', src, ts.ScriptTarget.Latest, true)
+    const fn = sf.statements[0] as ts.FunctionDeclaration
+    return fn.parameters.map(callerParamNames)
+  }
+  it('a destructured input container is caller data; its sibling bindings are framework context', () => {
+    assert.deepEqual(params('function h({ ctx, input }) {}'), [['input']])
+    assert.deepEqual(params('function h({ next, body: b, ctx }) {}'), [['b']])
+  })
+  it('positional / container-free parameters are caller data whatever they are named (R2)', () => {
+    assert.deepEqual(params('function h(session, ctx, res) {}'), [['session'], ['ctx'], ['res']])
+    assert.deepEqual(params('function h({ ctx, session }) {}'), [['ctx', 'session']])
+  })
+})
+
 const disjunctive = (text: string, tainted?: ReadonlySet<string>): boolean => {
   const sf = ts.createSourceFile('p.ts', `(${text})`, ts.ScriptTarget.Latest, true)
   return analyzeGuardAndWherePredicates({ scopes: [{ node: sf, tainted }] }).disjunctive.length > 0
@@ -167,7 +196,13 @@ describe('disjunctive OR-branch analyzer (AST taint provenance, zero name vocabu
     const where = 'db.doc.findMany({ where: { OR: [{ userId }, { teamId }] } })'
     assert.equal(disjunctive(where, new Set(['userId', 'teamId'])), true)
     assert.equal(disjunctive(where, new Set(['teamId'])), true) // the untainted `userId` arm is context
-    assert.equal(disjunctive('({ teamId: input.teamId ?? ctx.teamId })'), true)
+    const inFn = (e: string): string => `function h(input, ctx) { return ${e} }`
+    assert.equal(
+      disjunctive(inFn('({ teamId: input.teamId ?? ctx.teamId })'), new Set(['input'])),
+      true,
+    )
+    // Fail-closed: no taint, no principal side, so a nullish fallback is never classified as mixed.
+    assert.equal(disjunctive(inFn('({ teamId: input.teamId ?? ctx.teamId })')), false)
     assert.equal(
       disjunctive('({ where: { $or: [{ ownerId: ctx.user.id }, { id: input.id }] } })'),
       true,
@@ -309,7 +344,6 @@ describe('registered guard decorator label ceiling', () => {
   })
   it('counts a guard label clipped past the registered ceiling (never silent)', () => {
     const flags = Array.from({ length: 40 }, (_, i) => `PermissionFlag.SETTING_${i}`).join(', ')
-    const before = guardLabelClipCount()
     const res = extractRouteGuardIR({
       files: new Map([
         [
@@ -322,6 +356,9 @@ describe('registered guard decorator label ceiling', () => {
     const rec = res.records.find(r => r.opKey === 'http:GET /big')
     assert.ok(rec)
     assert.ok(rec.guardChain.every(l => l.length <= ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars))
-    assert.ok(guardLabelClipCount() > before)
+    assert.ok(res.diagnostics.guardLabelClips > 0)
+    // Per-extraction, never process-global: a later clip-free extraction reports zero (no bleed across runs).
+    const clean = extractRouteGuardIR({ files: new Map([['src/a.ts', `export const x = 1\n`]]) })
+    assert.equal(clean.diagnostics.guardLabelClips, 0)
   })
 })
