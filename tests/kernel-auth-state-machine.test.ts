@@ -320,22 +320,129 @@ type CorpusCase = {
   claim: AuthStateMachineClaim
 }
 const corpusDir = join(dirname(fileURLToPath(import.meta.url)), 'parity', 'corpus')
-test('parity corpus r3-05-auth-state-machine-fp: every rejecting pin rejects, the rotated TP twin confirms', () => {
-  const doc = JSON.parse(
-    readFileSync(resolve(corpusDir, 'r3-05-auth-state-machine-fp.json'), 'utf8'),
-  ) as {
-    side: string
-    expected: { confirmed: boolean }
-    covers: { files: string[] }
-    authStateMachine: { cases: CorpusCase[] }
+const OPUS_PIN = 'r3-05-auth-state-machine-opus-echoed-session-fp'
+for (const pin of ['r3-05-auth-state-machine-fp', OPUS_PIN])
+  test(`parity corpus ${pin}: rejecting pins reject, TP twins confirm`, () => {
+    const doc = JSON.parse(readFileSync(resolve(corpusDir, `${pin}.json`), 'utf8')) as {
+      id: string
+      side: string
+      expected: { confirmed: boolean }
+      covers: { files: string[] }
+      authStateMachine: { cases: CorpusCase[] }
+    }
+    assert.equal(doc.id, pin)
+    assert.equal(doc.side, 'fp')
+    assert.equal(doc.expected.confirmed, false)
+    assert.ok(doc.covers.files.includes('src/server/kernel/oracles/auth-state-machine.ts'))
+    for (const c of doc.authStateMachine.cases) {
+      const graph = buildEvidenceFactGraph({ exchanges: c.exchanges, mintedCanaries: [] })
+      const res = evaluateAuthStateMachineOracle({ graph, claim: c.claim })
+      assert.equal(res.confirmed, c.expected.confirmed, `${c.id}: ${res.rejectedBy} ${res.reason}`)
+      if (c.expected.rejectedBy) assert.equal(res.rejectedBy, c.expected.rejectedBy, c.id)
+    }
+  })
+
+// ---------------------------------------------------------------- independent R3-05 review (opus) bypass pins
+test('R3-05 opus: echoed attacker-supplied session is not a host-attested rotation', () => {
+  const echo = { code: 'inv-code-1', sid: ROT }
+  const exs = [
+    base(),
+    { ...ctl(), requestJson: echo, requestBody: JSON.stringify(echo) },
+    step({
+      requestJson: { ...echo, role: 'admin' },
+      requestBody: JSON.stringify({ ...echo, role: 'admin' }),
+      ...setCookie,
+    }),
+    read({ requestHeaders: rotHdr }),
+  ]
+  expectReject(run(exs), 'credential_swap_unattested')
+})
+test('R3-05 opus: negative control must differ from the transition only by the flawed parameter', () => {
+  const badCred = { ...ctl(), requestHeaders: { authorization: 'Bearer expired-session-0000' } }
+  expectReject(run([base(), badCred, step(), read()]), 'control_not_paired')
+  const noCode = { ...ctl(), requestJson: {}, requestBody: '{}' }
+  expectReject(run([base(), noCode, step(), read()]), 'control_not_paired')
+  const valueParam = run(tp(), { flawedParameter: 'admin' })
+  assert.equal(valueParam.confirmed, true, `${valueParam.rejectedBy}: ${valueParam.reason}`)
+})
+test('R3-05 opus: soft-200 baseline / transition errors and readback-only headers fail closed', () => {
+  const soft = {
+    responseJson: { error: 'unavailable', code: 'INTERNAL' },
+    responseBody: '{"error":"unavailable","code":"INTERNAL"}',
   }
-  assert.equal(doc.side, 'fp')
-  assert.equal(doc.expected.confirmed, false)
-  assert.ok(doc.covers.files.includes('src/server/kernel/oracles/auth-state-machine.ts'))
-  for (const c of doc.authStateMachine.cases) {
-    const graph = buildEvidenceFactGraph({ exchanges: c.exchanges, mintedCanaries: [] })
-    const res = evaluateAuthStateMachineOracle({ graph, claim: c.claim })
-    assert.equal(res.confirmed, c.expected.confirmed, `${c.id}: ${res.rejectedBy} ${res.reason}`)
-    if (c.expected.rejectedBy) assert.equal(res.rejectedBy, c.expected.rejectedBy, c.id)
-  }
+  expectReject(
+    run([{ ...base(), status: 200, ...soft }, ctl(), step(), read()]),
+    'baseline_already_authorized',
+  )
+  expectReject(run([base(), ctl(), step(soft), read()]), 'transition_not_successful')
+  const hdr = { authorization: ATT, 'x-org-role': 'owner' }
+  expectReject(
+    run([base(), ctl(), step(), read({ requestHeaders: hdr })]),
+    'readback_shape_mismatch',
+  )
+})
+test('R3-05 opus: confounding accept, approval link via indirect id, and victim token hand-off', () => {
+  const acc = ex(
+    'acc',
+    3,
+    'mallory',
+    'POST',
+    '/invitations/accept',
+    200,
+    { code: 'inv-code-1' },
+    { ok: true },
+  )
+  const shift = (e: Ex): Ex => ({ ...e, seq: e.seq + 10 })
+  expectReject(
+    run([base(), ctl(), acc, ...[step(), read()].map(shift)]),
+    'confounding_transition_in_window',
+  )
+  const me = ex('me', 1, 'mallory', 'GET', '/me', 200, undefined, {
+    id: 'u_8812ab',
+    teamId: 'team_77x',
+  })
+  const appr = ex(
+    'appr',
+    2,
+    'alice',
+    'GET',
+    '/teams/team_77x/join-requests/u_8812ab/approve',
+    200,
+    undefined,
+    { ok: true },
+  )
+  expectReject(run([me, appr, ...tp().map(shift)]), 'victim_consent_present')
+  const tok = { code: 'tk_99xx88yyzz' }
+  const vt = ex('vt', 0, 'alice', 'GET', '/admin/tokens', 200, undefined, { token: tok.code })
+  const handed = [
+    vt,
+    base(),
+    { ...ctl(), requestJson: tok, requestBody: JSON.stringify(tok) },
+    step({
+      requestJson: { ...tok, role: 'admin' },
+      requestBody: JSON.stringify({ ...tok, role: 'admin' }),
+    }),
+    read(),
+  ]
+  expectReject(run(handed), 'cross_principal_handoff')
+})
+test('R3-05 opus identity-binding: echoed session and victim device-approval GET still reject', () => {
+  const echoed = ibBase(
+    {
+      pathAndQuery: `/oauth/callback?state=st_8c1f02&code=cd_4a2e77&sid=${ROT}`,
+      responseHeaders: { 'set-cookie': `sid=${ROT}` },
+    },
+    { requestHeaders: rotHdr },
+  )
+  expectReject(ibRun(echoed) as never, 'binding_credential_mismatch')
+  const exs = [
+    ibBase()[0]!,
+    ex('appr', 2, 'alice', 'GET', '/device/approve?user_code=WDJB-MJHT', 200, undefined, {
+      ok: true,
+    }),
+    ...ibBase({ pathAndQuery: '/oauth/device/token?device_code=dvc-opaque-long-value' })
+      .slice(1)
+      .map(e => ({ ...e, seq: e.seq + 1 })),
+  ]
+  expectReject(ibRun(exs) as never, 'victim_consent_present')
 })

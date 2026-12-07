@@ -33,7 +33,7 @@ export interface IdentityBindingVerdict {
 }
 
 const MIN_CANARY_LEN = 12, MIN_ATOM_LEN = 8, STRONG_ATOM_LEN = 12, MIN_IDENT_LEN = 4, MAX_IDENT_LEN = 128, MAX_DEPTH = 6, MAX_ITEMS = 64
-const CRED_HDRS: readonly string[] = ['authorization', 'cookie', 'x-api-key', 'x-auth-token']
+export const CRED_HDRS: readonly string[] = ['authorization', 'cookie', 'x-api-key', 'x-auth-token']
 const TOKEN_HDRS: readonly string[] = [...CRED_HDRS, 'origin', 'referer']
 const SELF_READ_HDRS: ReadonlySet<string> = new Set((
   'host content-length content-type accept accept-encoding accept-language connection user-agent date cache-control pragma '
@@ -42,6 +42,8 @@ const SELF_READ_HDRS: ReadonlySet<string> = new Set((
 const IDENT_KEYS: ReadonlySet<string> = new Set('id uid sub email username login handle slug userid accountid memberid'.split(' '))
 const CONSENT_RE = /(?:invit|accept|approv|consent|grant|share|collaborat|member|delegat|link|connect|authori[sz]|join|transfer|imperson|act-?as|redeem)/
 const CONSENT2_RE = /(?:confirm|allow|activat|pair|device)/
+/** Action verbs: a consent-shaped GET on such a route (device / join approval link) is a consent act, not recon. */
+const ACTION_RE = /(?:accept|approv|consent|confirm|allow|activat|pair|join|redeem|authori[sz]|imperson|act-?as|delegat|transfer|promot|elevat)/
 const BINDING_RE = /(?:link|connect|oauth|callback|invit|accept|join|bind|sso|saml|oidc|merge|associat|claim|consent|authori[sz]|identit|redeem|token)/
 const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'POST'])
 
@@ -77,14 +79,19 @@ export function credAtoms(ex: FactExchange): string[] {
 export const credKey = (ex: FactExchange): string => CRED_HDRS.map(h => ex.requestHeaders[h] ?? '').join('\u0000')
 const credSurface = (ex: FactExchange): string => `${serialize(ex.requestHeaders)}\n${responseText(ex)}`
 const shape = (ex: FactExchange, cred = credKey(ex)): string => [ex.origin, ex.method, ex.pathAndQuery, reqBody(ex), cred].join('\u0000')
-/** Rotated C': every strong R atom F did not present is minted verbatim in F's response (Set-Cookie / JSON token). */
-function rotationAttested(f: FactExchange, r: FactExchange): boolean {
-  const held = new Set(credAtoms(f)), minted = responseText(f), sent = serialize(f.requestHeaders)
-  const fresh = credAtoms(r).filter(a => !held.has(a))
-  return held.size > 0 && fresh.length > 0 && fresh.every(a => a.length >= STRONG_ATOM_LEN && minted.includes(a) && !sent.includes(a))
+/** Rotated C': every strong R atom F did not present is minted verbatim in F's response (Set-Cookie / JSON token), never
+ * supplied on F's or any earlier request (echoed attacker token) and never seen in a response before F. */
+export function rotationAttested(graph: EvidenceFactGraph, f: FactExchange, r: FactExchange): boolean {
+  const held = new Set(credAtoms(f)), fresh = credAtoms(r).filter(a => !held.has(a))
+  const prior = (x: FactExchange, a: string): boolean => x.seq <= f.seq
+    && (hasReflectionInRequest(x, a) || serialize(x.requestHeaders).includes(a) || (x.seq < f.seq && responseText(x).includes(a)))
+  return held.size > 0 && fresh.length > 0
+    && fresh.every(a => a.length >= STRONG_ATOM_LEN && responseText(f).includes(a) && !graph.exchanges.some(x => prior(x, a)))
 }
+/** Consent-shaped read without an action verb (members / invitations list): recon unless it targets the flow. */
+export const isRecon = (ex: FactExchange): boolean => ex.isReadOperation && !ACTION_RE.test(`${pathOnly(ex)} ${ex.opId.toLowerCase()}`)
 /** Consent exchanges on F's target: name the attacker or victim object, hit F's operation, or hand F an artifact. */
-function bindingTargets(graph: EvidenceFactGraph, attacker: string, f: FactExchange, objectId: string | null, c: string) {
+export function bindingTargets(graph: EvidenceFactGraph, attacker: string, f: FactExchange, objectId: string | null, c: string) {
   const idents = new Set<string>([attacker, c, ...(objectId ? [objectId] : [])])
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor !== attacker || ex.seq >= f.seq) continue
@@ -98,7 +105,7 @@ function bindingTargets(graph: EvidenceFactGraph, attacker: string, f: FactExcha
     || [...artifacts(ex)].some(t => hasReflectionInRequest(f, t))
 }
 /** Token-shaped artifacts (>= 2 digits and letters) an exchange holds or was issued. */
-const artifacts = (ex: FactExchange): Set<string> => new Set([...credAtoms(ex), ...(responseText(ex).match(/[\w-]{8,}/g) ?? [])]
+export const artifacts = (ex: FactExchange): Set<string> => new Set([...credAtoms(ex), ...(responseText(ex).match(/[\w-]{8,}/g) ?? [])]
   .filter(t => /\d\D*\d/.test(t) && /[a-z][^a-z]*[a-z]/i.test(t)))
 
 function victimIdentifiers(graph: EvidenceFactGraph, victim: string, c: string, extra: readonly string[], objectId: string | null): Set<string> {
@@ -185,7 +192,7 @@ export function evaluateIdentityBindingOracle(input: IdentityBindingInput): Iden
   const atoms = credAtoms(r)
   if (atoms.length === 0 || !atoms.some(a => a.length >= STRONG_ATOM_LEN)) return reject('credential_weak', 'R lacks strong C', ctx)
   const rotated = credKey(f) !== credKey(r)
-  if (rotated && !rotationAttested(f, r)) return reject('binding_credential_mismatch', 'F not under C and C not minted by F', ctx)
+  if (rotated && !rotationAttested(graph, f, r)) return reject('binding_credential_mismatch', 'F not under C and C not minted by F', ctx)
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor === attacker) continue
     if (atoms.some(a => credSurface(ex).includes(a))) {
@@ -252,7 +259,7 @@ export function evaluateIdentityBindingOracle(input: IdentityBindingInput): Iden
   const onBinding = bindingTargets(graph, attacker, f, mint.objectId, c)
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor === attacker || !isConsentShaped(ex)) continue
-    if (ex.isReadOperation && !onBinding(ex)) continue
+    if (isRecon(ex) && !onBinding(ex)) continue
     return reject(ex.canonicalActor === victim ? 'victim_consent_present' : 'third_party_consent_present',
       'non-attacker consent', ctx)
   }

@@ -10,7 +10,10 @@
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { hasReflectionInRequest, isHttp2xx, isHttpDeniedOrNotFound } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
-import { credAtoms, credKey, isConsentShaped, pathOnly, reqBody, responseText, serialize } from './identity-binding.ts'
+import {
+  artifacts, bindingTargets, CRED_HDRS, credAtoms, credKey, isConsentShaped, isRecon, pathOnly, reqBody, responseText, rotationAttested,
+  serialize,
+} from './identity-binding.ts'
 
 export interface AuthStateMachineClaim {
   readonly attackerPrincipal: string
@@ -36,8 +39,13 @@ export interface AuthStateMachineVerdict {
 }
 
 const STRONG_ATOM_LEN = 12, MIN_PARAM_LEN = 3
+const CRED_SET: ReadonlySet<string> = new Set(CRED_HDRS), NO_SKIP: ReadonlySet<string> = new Set()
 /** Role / elevation transitions are consent-shaped here on top of the identity-binding consent vocabulary. */
 const ELEVATION_RE = /(?:promot|role|elevat)/
+/** Per-request volatile headers excluded from control / readback parity. */
+const VOLATILE_HDRS: ReadonlySet<string> = new Set(
+  'date x-request-id x-correlation-id traceparent tracestate content-length idempotency-key x-csrf-token x-xsrf-token'.split(' '),
+)
 
 type Ctx = { attacker?: string; b?: FactExchange; t?: FactExchange; n?: FactExchange; r?: FactExchange; rotated?: boolean }
 
@@ -48,10 +56,23 @@ const sameShape = (a: FactExchange, b: FactExchange): boolean =>
   sameOp(a, b) && a.pathAndQuery === b.pathAndQuery && reqBody(a) === reqBody(b)
 const isCleanOk = (ex: FactExchange): boolean =>
   isHttp2xx(ex.status) && ex.semanticOutcome === 'ok' && !ex.hasTypedDenialError && !ex.isMasked && !ex.isJobStub
+/** Authorization denial only: a soft-200 error / invalid body is not a denied baseline or control. */
 const isDenied = (ex: FactExchange): boolean => isHttpDeniedOrNotFound(ex.status) || ex.hasTypedDenialError
-  || (isHttp2xx(ex.status) && ex.semanticOutcome !== 'ok')
+  || (isHttp2xx(ex.status) && (ex.semanticOutcome === 'denied' || ex.semanticOutcome === 'not_found'))
 const consentOrElevation = (ex: FactExchange): boolean =>
   isConsentShaped(ex) || ELEVATION_RE.test(pathOnly(ex)) || (!ex.isReadOperation && ELEVATION_RE.test(reqBody(ex).toLowerCase()))
+/** Canonical request minus the flawed parameter (key or value) and `skip` headers: N must equal T but for the parameter. */
+function requestSig(ex: FactExchange, param: string, skip: ReadonlySet<string>): string {
+  const d = param.toLowerCase()
+  const keep = ([k, v]: readonly [string, unknown]): boolean => k.toLowerCase() !== d && !(typeof v === 'string' && v.toLowerCase() === d)
+  const strip = (v: unknown, depth: number): unknown => depth > 6 ? v : Array.isArray(v) ? v.map(x => strip(x, depth + 1))
+    : isRec(v) ? Object.entries(v).filter(keep).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, strip(x, depth + 1)]) : v
+  const pairs = (q: string): string[] => [...new URLSearchParams(q)].filter(keep).map(kv => kv.join('=')).sort()
+  const q = ex.pathAndQuery.split('#', 1)[0] ?? '', qi = q.indexOf('?')
+  const hdrs = Object.entries(ex.requestHeaders).filter(([k]) => !skip.has(k) && !VOLATILE_HDRS.has(k)).filter(keep).sort()
+  return serialize([pathOnly(ex), qi < 0 ? [] : pairs(q.slice(qi + 1)),
+    ex.requestJson !== undefined ? strip(ex.requestJson, 0) : pairs(ex.requestBody ?? ''), hdrs])
+}
 /** Request keys (JSON, form, query) plus the raw parameter reflection. */
 function carriesParam(ex: FactExchange, param: string): boolean {
   const keys = new Set<string>()
@@ -99,7 +120,9 @@ export function evaluateAuthStateMachineOracle(input: AuthStateMachineInput): Au
   if (n.seq >= r.seq) return reject('control_after_readback', 'negative control not before readback', ctx)
 
   // Baseline denied; readback the same shape and clean.
-  if (!sameShape(b, r)) return reject('readback_shape_mismatch', 'readback differs from baseline request', ctx)
+  if (!sameShape(b, r) || requestSig(b, '\u0000', CRED_SET) !== requestSig(r, '\u0000', CRED_SET)) {
+    return reject('readback_shape_mismatch', 'readback differs from baseline request', ctx)
+  }
   if (isCleanOk(b) || !isDenied(b)) return reject('baseline_already_authorized', 'baseline not denied', ctx)
   if (!r.isReadOperation) return reject('readback_not_read', 'readback is not a read', ctx)
   if (!isCleanOk(r)) return reject('readback_not_ok', 'readback not a clean 2xx', ctx)
@@ -108,31 +131,25 @@ export function evaluateAuthStateMachineOracle(input: AuthStateMachineInput): Au
   if (!isHttp2xx(t.status) && !(typeof t.status === 'number' && t.status >= 300 && t.status < 400)) {
     return reject('transition_not_successful', 'transition not 2xx/3xx', ctx)
   }
-  if (t.hasTypedDenialError) return reject('transition_not_successful', 'transition carries typed denial', ctx)
+  if (t.hasTypedDenialError || (isHttp2xx(t.status) && t.semanticOutcome !== 'ok')) {
+    return reject('transition_not_successful', 'transition carries a denial or soft-200 error', ctx)
+  }
   if (!carriesParam(t, param)) return reject('transition_missing_flawed_parameter', 'transition lacks flawed parameter', ctx)
   if (!sameOp(n, t)) return reject('control_not_paired', 'control is not the same transition', ctx)
   if (carriesParam(n, param)) return reject('control_carries_flawed_parameter', 'control includes flawed parameter', ctx)
   if (isCleanOk(n) || !isDenied(n)) return reject('control_not_denied', 'transition without flawed parameter succeeded', ctx)
-  if (n.seq > t.seq && n.seq < r.seq && credKey(n) !== credKey(t)) return reject('control_not_paired', 'control credential differs', ctx)
+  if (requestSig(n, param, NO_SKIP) !== requestSig(t, param, NO_SKIP)) {
+    return reject('control_not_paired', 'control differs from transition beyond the flawed parameter', ctx)
+  }
+  if (credKey(t) !== credKey(b)) return reject('credential_swap_unattested', 'transition not under baseline credential', ctx)
 
   // Credential custody: R under B's credential or a rotated C' minted verbatim by T and never presented to T.
   const rAtoms = credAtoms(r)
   if (!rAtoms.some(a => a.length >= STRONG_ATOM_LEN)) return reject('credential_weak', 'readback lacks strong credential', ctx)
   const rotated = credKey(b) !== credKey(r)
   ctx = { ...ctx, rotated }
-  if (rotated) {
-    const held = new Set(credAtoms(b)), fresh = rAtoms.filter(a => !held.has(a))
-    const minted = responseText(t), sent = serialize(t.requestHeaders)
-    if (held.size === 0 || credKey(t) !== credKey(b)) {
-      return reject('credential_swap_unattested', 'transition not under baseline credential', ctx)
-    }
-    if (fresh.length === 0 || !fresh.every(a => a.length >= STRONG_ATOM_LEN && minted.includes(a) && !sent.includes(a))) {
-      return reject('credential_swap_unattested', 'rotated credential not minted by transition', ctx)
-    }
-    const seenBefore = (x: FactExchange): boolean => fresh.some(a => responseText(x).includes(a) || serialize(x.requestHeaders).includes(a))
-    if (graph.exchanges.some(x => x.seq < t.seq && seenBefore(x))) {
-      return reject('credential_swap_unattested', 'rotated credential predates transition', ctx)
-    }
+  if (rotated && !rotationAttested(graph, t, r)) {
+    return reject('credential_swap_unattested', 'rotated credential not minted fresh by transition', ctx)
   }
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor === attacker) continue
@@ -145,10 +162,26 @@ export function evaluateAuthStateMachineOracle(input: AuthStateMachineInput): Au
   if (graph.exchanges.some(x => x.canonicalActor !== attacker && x.seq > b.seq && x.seq < r.seq)) {
     return reject('foreign_activity_in_window', 'non-attacker exchange between baseline and readback', ctx)
   }
+  // T is the only non-denied attacker state change in the window (no confounding accept / approval link).
+  if (graph.exchanges.some(x => x !== t && x.seq > b.seq && x.seq < r.seq && !isRecon(x) && !isDenied(x))) {
+    return reject('confounding_transition_in_window', 'another attacker state change between baseline and readback', ctx)
+  }
+  const onFlow = bindingTargets(graph, attacker, t, null, attacker)
   for (const ex of graph.exchanges) {
     if (ex.canonicalActor === attacker || ex.seq >= r.seq || !consentOrElevation(ex)) continue
-    if (ex.isReadOperation && !hasReflectionInRequest(ex, attacker) && !sameOp(ex, t)) continue
+    if (isRecon(ex) && !onFlow(ex) && !sameOp(ex, t)) continue
     return reject(ex.canonicalActor === null ? 'anon_consent_present' : 'victim_consent_present', 'non-attacker consent', ctx)
+  }
+  // Zero hand-off: no non-attacker artifact reaches a custody request unless the attacker was issued it first.
+  const issued = (a: string, s: number): boolean => graph.exchanges.some(y => y.canonicalActor === attacker && y.seq < s
+    && responseText(y).includes(a) && !hasReflectionInRequest(y, a))
+  for (const x of graph.exchanges) {
+    if (x.canonicalActor === attacker || x.seq >= r.seq) continue
+    for (const a of artifacts(x)) {
+      if ([t, n, r].some(y => y.seq > x.seq && hasReflectionInRequest(y, a) && !issued(a, y.seq))) {
+        return reject('cross_principal_handoff', 'non-attacker artifact handed to a custody step', ctx)
+      }
+    }
   }
   return verdict(true, null, 'denied baseline became authorized only via the flawed transition parameter', ctx)
 }
