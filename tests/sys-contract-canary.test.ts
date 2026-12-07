@@ -1848,7 +1848,7 @@ test('Check 16: non-AuthZ script hints <-> staged-SDK ctx.prove.* <-> host diffe
 test('Check 17: C26 W1 — every ctx.prove.* RPC op forks { captureId }; http_send / reproducer fork captures', async () => {
   const PROVE_RPC_OPS = ['prove.accessBoundary', 'prove.isolation', 'prove.persistedMutation', 'prove.mutation', 'prove.headerContract',
     'prove.revocation', 'prove.conservation', 'prove.differential', 'prove.oob', 'prove.race', 'prove.injection', 'prove.signedUrlMint',
-    'prove.fileBoundary', 'prove.authTakeover', 'prove.bindingHijack']
+    'prove.fileBoundary', 'prove.authTakeover', 'prove.bindingHijack', 'prove.artifactReplay']
   for (const m of UNIVERSAL_PROVE_SDK_METHODS) assert.ok(PROVE_RPC_OPS.includes(UNIVERSAL_PROVE_OPS[m]), `ctx.prove.${m} op is covered`)
   const rpc = new VerifyRpcServer({
     broker: new RequestBroker({ transportConfig: { http2: false } }),

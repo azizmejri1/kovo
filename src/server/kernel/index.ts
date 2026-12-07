@@ -27,6 +27,7 @@ import { evaluateFieldScopeRls } from './oracles/field-scope-rls.ts'
 import { evaluateFlowCanary } from './oracles/flow-canary.ts'
 import { evaluateIdentityBindingOracle } from './oracles/identity-binding.ts'
 import { evaluateIntraTenantRbac } from './oracles/intra-tenant-rbac.ts'
+import { evaluateRotatedArtifactReplayOracle } from './oracles/rotated-artifact-replay.ts'
 import { evaluateScaCorroboratedCve } from './oracles/sca-corroborated-cve.ts'
 import { evaluateSignedUrlUploadPolicy } from './oracles/signed-url-upload-policy.ts'
 import { evaluateTenancyCanary } from './oracles/tenancy-canary.ts'
@@ -54,6 +55,7 @@ export * from './oracles/intra-tenant-rbac.ts'
 export {
   evaluateStepUpFactorBypass, type ProtocolReadArm, type StepUpArm, type StepUpFactorBypassInput, type StepUpFactorState,
 } from './oracles/protocol-state.ts'
+export * from './oracles/rotated-artifact-replay.ts'
 export * from './oracles/sca-corroborated-cve.ts'
 export * from './oracles/signed-url-upload-policy.ts'
 export * from './oracles/tenancy-canary.ts'
@@ -91,6 +93,7 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateFlowCanary: typeof evaluateFlowCanary
   readonly evaluateDualPrincipalBindingOracle: typeof evaluateDualPrincipalBindingOracle
   readonly evaluateIdentityBindingOracle: typeof evaluateIdentityBindingOracle
+  readonly evaluateRotatedArtifactReplayOracle: typeof evaluateRotatedArtifactReplayOracle
   readonly evaluateUniversalImpact: typeof evaluateUniversalImpact
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
 }
@@ -193,6 +196,8 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       assertSynchronousVerdict(evaluateDualPrincipalBindingOracle(...args), 'kernel.evaluateDualPrincipalBindingOracle'),
     evaluateIdentityBindingOracle: (...args: Parameters<typeof evaluateIdentityBindingOracle>) =>
       assertSynchronousVerdict(evaluateIdentityBindingOracle(...args), 'kernel.evaluateIdentityBindingOracle'),
+    evaluateRotatedArtifactReplayOracle: (...args: Parameters<typeof evaluateRotatedArtifactReplayOracle>) =>
+      assertSynchronousVerdict(evaluateRotatedArtifactReplayOracle(...args), 'kernel.evaluateRotatedArtifactReplayOracle'),
     evaluateUniversalImpact: (...args: Parameters<typeof evaluateUniversalImpact>) =>
       assertSynchronousVerdict(evaluateUniversalImpact(...args), 'kernel.evaluateUniversalImpact'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
