@@ -152,21 +152,18 @@ export const BASELINE_SOURCE_TEXT_REGEX_ASSERTS: Readonly<Record<string, number>
   'tests/r2-22-dedup-perms.test.ts': 3,
   'tests/r3-browser-session.test.ts': 5,
   'tests/r3-chromium-sandbox.test.ts': 6,
-  'tests/r3-graph-host.test.ts': 2,
   'tests/r3-node-hardening.test.ts': 15,
   'tests/r3-scope-ranking.test.ts': 4,
   'tests/r3-ui-curl.test.ts': 2,
   'tests/r4-gate6-retest.test.ts': 4,
   'tests/r4-host-compute.test.ts': 3,
-  'tests/r4-orchestration-lifecycle.test.ts': 3,
   'tests/r4-repo-isolation.test.ts': 2,
   'tests/step-status-agreement.test.ts': 2,
   'tests/suite-arch-engine-and-runtime.test.ts': 2,
   'tests/suite-arch-platform-and-boundaries.test.ts': 5,
   'tests/suite-arch-sdk-prompts-and-closeout.test.ts': 8,
-  'tests/suite-audit-proof-and-lab.test.ts': 9,
-  'tests/suite-fix-m2-budgets-and-prompts.test.ts': 16,
-  'tests/suite-r2-provider-policy-verify-and-worker.test.ts': 5,
+  'tests/suite-fix-m2-budgets-and-prompts.test.ts': 11,
+  'tests/suite-r2-provider-policy-verify-and-worker.test.ts': 4,
   'tests/suite-v5-security-lab-and-repo.test.ts': 9,
   'tests/sys-contract-canary.test.ts': 6,
   'tests/sys-q2-repo-tools.test.ts': 6,
@@ -183,12 +180,12 @@ export const BASELINE_SOURCE_TEXT_REGEX_ASSERTS: Readonly<Record<string, number>
   'tests/ux-wave-run-controls.test.ts': 17,
   'tests/ux-wave-settings-auth.test.ts': 11,
   'tests/ux-zero-persona-warn.test.ts': 2,
-  'tests/v4-e2e-tiers.test.ts': 41,
-  'tests/v4-m3-worker-sast-templates.test.ts': 8,
-  'tests/v5-m1-wiring-correctness.test.ts': 15,
+  'tests/v4-e2e-tiers.test.ts': 40,
+  'tests/v4-m3-worker-sast-templates.test.ts': 7,
+  'tests/v5-m1-wiring-correctness.test.ts': 14,
   'tests/v6-coordinator.test.ts': 1,
-  'tests/v7-confirm-consistency.test.ts': 3,
-  'tests/v7-proofreceipt.test.ts': 9,
+  'tests/v7-confirm-consistency.test.ts': 2,
+  'tests/v7-proofreceipt.test.ts': 8,
   'tests/v8-composite-receipt.test.ts': 2,
   'tests/v8-invariant-synthesizer.test.ts': 1,
   'tests/v8-m2-soundness-fixes.test.ts': 3,
@@ -196,10 +193,9 @@ export const BASELINE_SOURCE_TEXT_REGEX_ASSERTS: Readonly<Record<string, number>
   'tests/v8-q26-provenance-soundness.test.ts': 6,
   'tests/v8-q27-fix-binding.test.ts': 13,
   'tests/v8-q27-fix-sdk-ergo.test.ts': 3,
-  'tests/v8-q34-verify-binding.test.ts': 9,
-  'tests/v8-sdk-adoption.test.ts': 3,
+  'tests/v8-q34-verify-binding.test.ts': 2,
+  'tests/v8-sdk-adoption.test.ts': 1,
   'tests/v8-sdk-strict-camel.test.ts': 4,
-  'tests/v8-wire-graph.test.ts': 1,
   'tests/wavea-route-template.test.ts': 3,
 })
 
@@ -229,7 +225,7 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/path-parity.test.ts': 1,
   'tests/r2-22-dedup-perms.test.ts': 7,
   'tests/r3-browser-session.test.ts': 2,
-  'tests/r3-graph-host.test.ts': 3,
+  'tests/r3-graph-host.test.ts': 2,
   'tests/r3-oracle-invariants.test.ts': 2,
   'tests/r3-scope-ranking.test.ts': 2,
   'tests/r3-ui-curl.test.ts': 5,
@@ -238,9 +234,8 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/r4-oracle-invariants.test.ts': 1,
   'tests/suite-arch-engine-and-runtime.test.ts': 15,
   'tests/suite-arch-platform-and-boundaries.test.ts': 18,
-  'tests/suite-arch-sdk-prompts-and-closeout.test.ts': 4,
-  'tests/suite-audit-proof-and-lab.test.ts': 1,
-  'tests/suite-fix-m2-budgets-and-prompts.test.ts': 8,
+  'tests/suite-arch-sdk-prompts-and-closeout.test.ts': 2,
+  'tests/suite-fix-m2-budgets-and-prompts.test.ts': 4,
   'tests/suite-gate-scoping-and-reachability.test.ts': 1,
   'tests/suite-persona-identity-and-approvals.test.ts': 1,
   'tests/suite-r2-provider-policy-verify-and-worker.test.ts': 10,
@@ -258,7 +253,7 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/ux-wave-settings-auth.test.ts': 1,
   'tests/ux-zero-persona-warn.test.ts': 2,
   'tests/v4-e2e-tiers.test.ts': 1,
-  'tests/v5-m1-wiring-correctness.test.ts': 12,
+  'tests/v5-m1-wiring-correctness.test.ts': 10,
   'tests/v6-coordinator-wire.test.ts': 6,
   'tests/v6-coordinator.test.ts': 5,
   'tests/v7-confirm-consistency.test.ts': 1,
@@ -270,13 +265,13 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/v8-frontier-scheduler.test.ts': 1,
   'tests/v8-invariant-synthesizer.test.ts': 1,
   'tests/v8-patch-retest.test.ts': 1,
-  'tests/v8-q27-fix-sdk-ergo.test.ts': 5,
+  'tests/v8-q27-fix-sdk-ergo.test.ts': 2,
   'tests/v8-sdk-adoption.test.ts': 1,
-  'tests/v8-sdk-strict-camel.test.ts': 7,
+  'tests/v8-sdk-strict-camel.test.ts': 3,
   'tests/v8-wire-graph.test.ts': 3,
   'tests/v9-shared-worker-rpc.test.ts': 1,
   'tests/wavea-route-template.test.ts': 8,
-  'tests/wavea-skills-kovo.test.ts': 9,
+  'tests/wavea-skills-kovo.test.ts': 4,
 })
 
 /**
@@ -305,10 +300,10 @@ export const BASELINE_TICKET_PREFIX_FILES: Readonly<Record<string, number>> = Ob
   'v3': 2,
   'v4': 7,
   'v5': 4,
-  'v6': 4,
+  'v6': 3,
   'v7': 10,
-  'v8': 30,
-  'v9': 11,
+  'v8': 29,
+  'v9': 7,
 })
 
 /**
@@ -323,7 +318,7 @@ export const ACTIVE_WAVE_TICKET_PREFIXES: readonly string[] = Object.freeze(['t2
  * Monotone ceiling on total LOC pins (`src.split('\n').length` over `src/**` text) across test files.
  * May ONLY decrease; regenerate with `--print-baseline`.
  */
-export const BASELINE_TOTAL_LOC_PINS: number = 47
+export const BASELINE_TOTAL_LOC_PINS: number = 45
 
 const TICKET_PREFIX_RE = /^([a-z]{1,4}\d+[a-z]?)-/
 /** `<letters><digits>` stems that are vocabulary, not tickets. */
