@@ -288,6 +288,161 @@ test('@kernel c26w2 adversarial twin variants fail closed (attestation, binding,
 })
 
 // ------------------------------------------------------------------------------------------------
+// R3-05 independent review (claude-opus-5-5): bypass variants that confirmed at 991d0c60f
+// ------------------------------------------------------------------------------------------------
+
+const REVIEW_CORPUS = join(
+  dirname(fileURLToPath(import.meta.url)),
+  'parity/corpus/r3-05-disposable-twin-opus-patch-as-create-fp.json',
+)
+const REVIEW_MARK = 'kovo_rb_c26w2review0a1b2c3d4e'
+type Patch = (e: Ex) => Ex | null
+const swap = <V>(v: V, a: string, b: string): V =>
+  JSON.parse(JSON.stringify(v).split(a).join(b)) as V
+function patchRows(inp: IntraTenantRbacInput, f: Patch): IntraTenantRbacInput {
+  const m = (e: Ex): Ex => f(e) ?? e
+  return {
+    ...inp,
+    probeExchange: m(inp.probeExchange),
+    privilegedControlExchange: m(inp.privilegedControlExchange!),
+    beforeReadExchange: m(inp.beforeReadExchange!),
+    afterReadExchange: m(inp.afterReadExchange!),
+    anonExchanges: inp.anonExchanges!.map(m),
+    transcript: inp.transcript!.map(m),
+  }
+}
+/** Spread seqs x10 and splice extra host-recorded rows into the transcript (seq order). */
+function withRows(inp: IntraTenantRbacInput, extra: Ex[]): IntraTenantRbacInput {
+  const s = patchRows(inp, e => ({ ...e, seq: e.seq! * 10 }))
+  return { ...s, transcript: [...s.transcript!, ...extra].sort((a, b) => a.seq! - b.seq!) }
+}
+/** Same clean twin on numeric ids under `/api/orgs/<org>/projects` (the template folds both to `:id`). */
+function numericTwin(twinOrg: string): IntraTenantRbacInput {
+  const inp = patchRows(twinInput(), e => {
+    const tgt = swap(swap(e, `/api/projects/${T}`, '/api/orgs/11/projects/2222'), T, '2222')
+    const tw = swap(
+      swap(tgt, `/api/projects/${W}`, `/api/orgs/${twinOrg}/projects/4444`),
+      W,
+      '4444',
+    )
+    const org = e.exchangeId === 'mint_priv' ? twinOrg : '11'
+    return e.method === 'POST' ? { ...tw, path: `/api/orgs/${org}/projects` } : tw
+  })
+  return { ...inp, premise: { ...inp.premise!, operationKey: 'DELETE /api/orgs/:id/projects/:id' } }
+}
+const resp = (e: Ex, json: unknown): Ex => ({
+  ...e,
+  responseJson: json,
+  responseBody: JSON.stringify(json),
+})
+
+const REVIEW_VARIANTS: Readonly<Record<string, readonly [IntraTenantRbacInput, string | null]>> = {
+  // Attacker-owned pre-existing target: an admin PATCH echo is its earliest mention, not a fresh create.
+  'r3-05-disposable-twin-opus-patch-as-create-fp': [
+    patchRows(twinInput(), e =>
+      e.exchangeId === 'mint_target' ? { ...e, method: 'PATCH', path: `/api/projects/${T}` } : null,
+    ),
+    'disposable_twin_unattested',
+  ],
+  // Twin deleted under another org: numeric parents fold to `:id`, so only literal paths bind the parent.
+  'r3-05-disposable-twin-opus-cross-parent-fp': [
+    numericTwin('33'),
+    'disposable_twin_operation_mismatch',
+  ],
+  // Another collection's create echoes the target as a nested foreign key.
+  'r3-05-disposable-twin-opus-fk-echo-create-fp': [
+    patchRows(twinInput(), e =>
+      e.exchangeId === 'mint_target'
+        ? resp({ ...e, path: '/api/comments' }, { id: 'cmt_0001', project: { id: T } })
+        : null,
+    ),
+    'disposable_twin_unattested',
+  ],
+  // Client-chosen id (upsert of an entity that may pre-exist): never server-minted.
+  'r3-05-disposable-twin-opus-client-chosen-id-fp': [
+    patchRows(twinInput(), e =>
+      e.exchangeId === 'mint_target' ? { ...e, requestBody: { id: T, name: 'Q3 roadmap' } } : null,
+    ),
+    'disposable_twin_unattested',
+  ],
+  // The attacker already knew the id (request mention) before the "create".
+  'r3-05-disposable-twin-opus-pre-knowledge-fp': [
+    withRows(twinInput(), [
+      ex('pre', 5, 'member', 'POST', '/api/search', 204, undefined, { q: T }),
+    ]),
+    'disposable_twin_unattested',
+  ],
+  // Ownership handed to the attacker between the target's create and the probe.
+  'r3-05-disposable-twin-opus-ownership-transfer-fp': [
+    withRows(twinInput(), [
+      ex(
+        'xfer',
+        35,
+        'admin',
+        'PATCH',
+        `/api/projects/${T}`,
+        200,
+        { id: T, ownerId: 'org-a:member' },
+        {
+          ownerId: 'org-a:member',
+        },
+      ),
+    ]),
+    'disposable_twin_unattested',
+  ],
+  // Readback aliased off the target through an encoded dot segment.
+  'r3-05-disposable-twin-opus-dot-segment-readback-fp': [
+    patchRows(twinInput(), e =>
+      e.exchangeId === 'before' || e.exchangeId === 'after'
+        ? { ...e, path: `/api/projects/${T}/%2e%2e/prj_other_0001` }
+        : null,
+    ),
+    'readback_operation_mismatch',
+  ],
+  // Twin control + header-carried host marker: the marker readback branch never proves a delete.
+  'r3-05-disposable-twin-opus-header-marker-fp': [
+    {
+      ...patchRows(twinInput(), e =>
+        e.exchangeId === 'probe'
+          ? { ...e, requestHeaders: { ...e.requestHeaders, 'x-delete-reason': REVIEW_MARK } }
+          : e.exchangeId === 'after'
+            ? resp({ ...e, status: 200 }, { id: T, reason: REVIEW_MARK })
+            : null,
+      ),
+      readbackMarker: REVIEW_MARK,
+      readbackField: 'reason',
+    },
+    'readback_operation_mismatch',
+  ],
+  // Twin DELETE with a different request body is a different operation.
+  'r3-05-disposable-twin-opus-body-drift-fp': [
+    patchRows(twinInput(), e =>
+      e.exchangeId === 'priv' ? { ...e, requestBody: { purge: true } } : null,
+    ),
+    'disposable_twin_operation_mismatch',
+  ],
+  // Numeric ids under the same parent still confirm (0 TP loss).
+  'r3-05-disposable-twin-opus-numeric-same-parent-tp': [numericTwin('11'), null],
+}
+
+test('@kernel c26w2 R3-05 review pins: every review bypass rejects with its code; the numeric TP confirms', () => {
+  const pins = (JSON.parse(readFileSync(REVIEW_CORPUS, 'utf8')) as { c26w2Pins: Pin[] }).c26w2Pins
+  assert.deepEqual(
+    pins.map(p => p.id),
+    Object.keys(REVIEW_VARIANTS),
+  )
+  for (const p of pins) {
+    const [input, code] = REVIEW_VARIANTS[p.id]!
+    assert.deepEqual(p.input, JSON.parse(JSON.stringify(input)), `${p.id} drifted from its builder`)
+    assert.equal(p.side, code === null ? 'tp' : 'fp', p.id)
+    assert.equal(p.expectedRejectedBy, code ?? undefined, p.id)
+    const v = evaluateIntraTenantRbac(p.input)
+    assert.equal(v.confirmed, code === null, `${p.id}: ${v.reason}`)
+    assert.equal(v.rejectedBy, code, `${p.id}: ${v.reason}`)
+  }
+})
+
+// ------------------------------------------------------------------------------------------------
 // Hermetic loopback: host choreography + kernel end to end
 // ------------------------------------------------------------------------------------------------
 

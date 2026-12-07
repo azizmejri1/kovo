@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 91,
-    "totalBytes": 2711582,
+    "totalBytes": 2714276,
     "over35KB": 11,
     "over160CharLines": 478,
     "is2xxCopies": 0,
@@ -239,14 +239,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-twin.ts": {
-      "bytes": 4292,
+      "bytes": 6744,
       "longLines": 0,
-      "maxLineLength": 120,
+      "maxLineLength": 126,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac.ts": {
-      "bytes": 34191,
+      "bytes": 34433,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,

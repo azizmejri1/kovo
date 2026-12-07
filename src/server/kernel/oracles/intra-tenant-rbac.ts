@@ -367,9 +367,11 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
         if (usedPeerControl) return peerFail()
         const err = checkUnlock(before, after); if (err) return err
       } else {
-        const delEffect = delProbe && (!dTwin || twinReadbackBound(bFact, dTwin)) && isOk(bFact)
+        const delEffect = delProbe && (!dTwin || twinReadbackBound(bFact, probeFact)) && isOk(bFact)
           && sameConcreteTarget(bFact, aFact)
           && (isNotFoundOutcome(aFact) || aFact.semanticOutcome === 'not_found' || isGraphqlNullDelete(before, bFact, after, aFact))
+        // R3-05 review: a twin control proves only target delete custody (never marker / enum-role readbacks).
+        if (dTwin && !delEffect) return fail('readback_operation_mismatch', 'twin control needs target delete custody', evRb)
         const roleField = (input.readbackField ?? 'role').trim()
         const isRoleFieldReq = Boolean(input.readbackField && ROLE_FIELD_RE.test(input.readbackField))
         if (!delEffect && deleteEffectProbe && !input.readbackMarker?.trim() && !(usedPeerControl && isRoleFieldReq)

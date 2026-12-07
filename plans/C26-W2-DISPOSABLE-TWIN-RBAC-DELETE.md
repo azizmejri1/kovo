@@ -30,4 +30,17 @@ Anything else fails closed unsent with `privileged_control_rejected` (`priv_cont
 
 ## R3-05 independent review
 
-Pending: independent fresh-session claude-opus-5-5 review (raw diff + oracle spec, bypass-variant authoring).
+Independent fresh-session `claude-opus-5-5` review (raw diff + oracle spec): 10 bypass variants confirmed at `991d0c60f`
+and are now rejected (pins in `tests/parity/corpus/r3-05-disposable-twin-opus-patch-as-create-fp.json` `c26w2Pins`):
+
+| Bypass | Root cause at `991d0c60f` | Hardening (reject code) |
+|--------|---------------------------|-------------------------|
+| PATCH-as-create / FK-echo create / client-chosen id | any non-read 2xx whose response carried the id counted as the "fresh create" | create = server-minted `POST` to the delete's own collection, id absent from the request, id is the response's primary id (`disposable_twin_unattested`) |
+| Pre-knowledge | earliest mention ignored request mentions | request path/body mentions count as mentions (`disposable_twin_unattested`) |
+| Ownership transfer between mint and probe | no custody check before the readback window | no non-denied mutation may reference a fixture between its create and its consuming DELETE (`disposable_twin_unattested`) |
+| Cross-parent twin (`/orgs/33/...` vs `/orgs/11/...`) | `pathTemplate` folds numeric / UUID / hex parents to `:id` | decoded literal paths equal modulo the single id slot (`disposable_twin_operation_mismatch`) |
+| Body drift | request body not compared | identical request body (`disposable_twin_operation_mismatch`) |
+| Encoded dot-segment readback alias | readback bound by "has a target segment" | dot / encoded-slash / malformed segments fail closed; before-readback is the probe's exact literal resource path (`readback_operation_mismatch`) |
+| Header-marker readback with a twin control | twin fell through to marker / enum-role readbacks | a twin control confirms only through target delete custody (`readback_operation_mismatch`) |
+
+A numeric same-parent twin TP pin confirms (0 TP loss); the hermetic loopback still confirms through a factory-minted twin.
