@@ -60,16 +60,11 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
-import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
-import type { GridRoute } from './proxy-grid.ts'
 import {
   isHypothesisUnitModule,
   isProtocolUnitModule,
-  sinkHypothesisTransport,
   SWARM_BLUEPRINT_UNIT_PREFIX,
   swarmErrorText,
-  type SwarmProtocolCluster,
-  type SwarmProtocolTransport,
   type SwarmWorkUnit,
   type SwarmBlackboard,
   type SwarmConfirmedFinding,
@@ -83,6 +78,12 @@ import {
 } from './swarm-unverified-guard.ts'
 import { splitTextOnlyTurn, SWARM_IDLE_TURN_NUDGE } from './swarm-text-only-turn.ts'
 import { createVerifyNonProgressTracker } from './swarm-verify-non-progress.ts'
+import type { TurnLeaseYieldReason, WorkClassLease } from './swarm-turn-leases.ts'
+import {
+  createWorkerLeaseGate,
+  workerLeaseKickoffLine,
+  type WorkerLeaseTurnGate,
+} from './swarm-worker-lease.ts'
 import {
   EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE,
   isExpressionEvalHypothesisUnit,
@@ -91,10 +92,10 @@ import {
   MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE,
   QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE,
   renderModuleFocusLeads,
-  REST_MUTATING_METHODS,
 } from './swarm-module-signals.ts'
 
 export { renderModuleFocusLeads, swarmModuleSignals } from './swarm-module-signals.ts'
+export { swarmProtocolClusters } from './swarm-protocol-clusters.ts'
 
 export type SwarmWorkerRole = 'scout' | 'hunter' | 'sibling_sweep'
 
@@ -119,8 +120,12 @@ export interface SwarmWorkerSpec {
   readonly role: SwarmWorkerRole
   readonly brief: string
   readonly focus?: SwarmWorkerFocus
-  /** Finite runaway backstop only (`SWARM_WORKER_RUNAWAY_TURN_BACKSTOP`); never the governing termination signal. */
+  /** Hard turn ceiling of the loop (the finite lease's `maxTurns`, or an explicit override; runaway-backstop clamped). */
   readonly maxTurns: number
+  /** C29 finite work-class turn lease (coordinator-stamped): renewal, verify breaker and wind-down preemption. */
+  readonly lease?: WorkClassLease
+  /** Launched before the swarm wound down: receives the active-hunter wind-down preemption signal. */
+  readonly windDownPreemptible?: boolean
   readonly parentId?: string
 }
 
@@ -197,6 +202,8 @@ export interface SwarmWorkerHost {
   isOriginQuarantined(origin: string): boolean
   /** True once the run's shared LLM-turn budget is spent (the worker stops before its next turn). */
   turnBudgetExhausted(): boolean
+  /** Run-elapsed fraction for the lease wind-down preemption (`hunterWindDownFraction`); `null` without run budgets. */
+  runWindDownFraction?(): number | null
   /** B3: run-stop errors (budget / abort / deadline) unwind the turn instead of being folded into `TOOL_FAILED`. */
   isRunStop?(err: unknown): boolean
   readonly signal?: AbortSignal
@@ -212,6 +219,8 @@ export type SwarmWorkerStopReason =
   | 'turn_budget'
   /** The turn driver terminated the turn (run deadline / abort / budget): the whole swarm stops. */
   | 'terminated'
+  /** Preempted by the run wind-down after its wrap-up turn (finite lease `wind_down` yield). */
+  | 'wind_down'
 
 export interface SwarmWorkerSummary {
   readonly workerId: string
@@ -223,6 +232,8 @@ export interface SwarmWorkerSummary {
   readonly stopReason: SwarmWorkerStopReason
   /** Set iff `stopReason === 'terminated'`: the driver's concrete reason (the coordinator stops on run stops only). */
   readonly terminationReason?: TurnTerminationReason
+  /** Set when the finite work-class lease ended the worker (exhausted, verify breaker, or wind-down). */
+  readonly leaseYield?: TurnLeaseYieldReason
 }
 
 /**
@@ -352,7 +363,16 @@ export function buildSwarmHunterPrompt(
   return {
     kickoff: {
       role: 'user',
-      content: [knowledge.turnOneBriefing, header, focus, leads, dossier?.text, rule, spec.brief]
+      content: [
+        knowledge.turnOneBriefing,
+        header,
+        focus,
+        leads,
+        dossier?.text,
+        rule,
+        spec.brief,
+        workerLeaseKickoffLine(spec.lease, spec.brief),
+      ]
         .filter(Boolean)
         .join('\n'),
     },
@@ -599,12 +619,20 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     })
   }
   const stallLimit = Math.max(1, opts.stallTurns ?? OPTION7_BRANCH_STALL_TURNS)
+  const preempt = spec.windDownPreemptible === true
+  const lease = spec.lease
+    ? createWorkerLeaseGate({
+        lease: spec.lease,
+        windDownFraction: () => (preempt ? (host.runWindDownFraction?.() ?? null) : null),
+        seam,
+      })
+    : null
   const state: LoopState = {
     spawned: 0,
     confirmed: 0,
     completed: false,
     guard: createUnverifiedAnomalyGuard(host.knowledge.surface.rolePremises, host.personas),
-    nonProgress: createVerifyNonProgressTracker(seam),
+    nonProgress: createVerifyNonProgressTracker(seam, undefined, lease?.noteVerdict),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
     anchors: compactor.anchors(),
     continuation: scanContinuationLedgerFor(host.blackboard),
@@ -618,6 +646,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
   const summary = (
     stopReason: SwarmWorkerStopReason,
     terminationReason?: TurnTerminationReason,
+    leaseYield?: TurnLeaseYieldReason,
   ): SwarmWorkerSummary => ({
     workerId: spec.workerId,
     role: spec.role,
@@ -627,6 +656,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     spawned: state.spawned,
     stopReason,
     ...(terminationReason !== undefined ? { terminationReason } : {}),
+    ...(leaseYield !== undefined ? { leaseYield } : {}),
   })
   const emit = (turn: number, entries: Option7TurnEntry[], text?: string, thinking?: string) => {
     const record = {
@@ -650,9 +680,12 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     if (host.signal?.aborted) return summary('aborted')
     if (host.turnBudgetExhausted()) return summary('turn_budget')
     if (spec.focus && host.isOriginQuarantined(spec.focus.origin)) return summary('quarantined')
+    const gate: WorkerLeaseTurnGate = lease?.beforeTurn() ?? { stop: false }
+    if (gate.stop) return summary(gate.stopReason, undefined, gate.leaseYield)
+    const nudge = [idle > 0 ? SWARM_IDLE_TURN_NUDGE : '', gate.notice ?? ''].filter(Boolean)
     const live: ContextMessage = {
       role: 'user',
-      content: `Live blackboard (turn ${turn}):\n${host.blackboard.renderDigest()}${idle > 0 ? `\n${SWARM_IDLE_TURN_NUDGE}` : ''}`,
+      content: [`Live blackboard (turn ${turn}):`, host.blackboard.renderDigest(), ...nudge].join('\n'),
     }
     let res: SwarmWorkerTurnResult | undefined
     while (res === undefined) {
@@ -686,6 +719,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     }
     opts.onDriverOutcome?.({ ok: true })
     turnsUsed += 1
+    lease?.noteTurn()
     // A text-only turn (synthetic settle) is idle, never a completion: durable nudge row, zero executed actions.
     const { textOnly, actions, entries } = splitTextOnlyTurn(res.actions, nextCallId)
     // B3: a stop / budget / abort unwinding mid-turn still flushes this durable turn (unexecuted calls recorded)
@@ -729,51 +763,4 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     if (textOnly) seam('swarm.worker.idle_nudge', { turn, idle })
   }
   return summary('max_turns')
-}
-
-/**
- * Host-known protocol clusters (Tier-1 `proto/*` units), counts only: Server Actions (live + source-only), tRPC
- * procedures, GraphQL operations (on the first origin that carries a GraphQL mount), and mutating REST routes when
- * white-box REST sink hypotheses exist.
- */
-export function swarmProtocolClusters(
-  index: AppKnowledgeIndex,
-  routes: readonly GridRoute[],
-): SwarmProtocolCluster[] {
-  const cells = new Map<
-    string,
-    { origin: string; transport: SwarmProtocolTransport; ops: number; muts: number }
-  >()
-  const add = (origin: string, transport: SwarmProtocolTransport, mutation: boolean): void => {
-    if (!origin) return
-    const key = `${origin}|${transport}`
-    const c = cells.get(key) ?? { origin, transport, ops: 0, muts: 0 }
-    c.ops += 1
-    if (mutation) c.muts += 1
-    cells.set(key, c)
-  }
-  for (const a of index.surface.serverActions) add(a.origin, 'next-action', true)
-  for (const t of index.surface.trpcProcedures) add(t.origin, 'trpc', t.kind === 'mutation')
-  const gqlMounts = new Set(index.surface.graphqlMounts)
-  const gqlOrigin = routes.find(r =>
-    gqlMounts.has((r.pathTemplate.split('?')[0] ?? '').trim()),
-  )?.origin
-  for (const op of index.surface.graphqlOperations)
-    add(gqlOrigin ?? '', 'graphql', op.type === 'Mutation')
-  // REST is already partitioned into route-module units: a `proto/rest` cluster only hunts white-box REST sinks.
-  const restSinks = index.surface.sinkHypotheses.some(h => sinkHypothesisTransport(h) === 'rest')
-  for (const r of restSinks ? routes : []) {
-    const path = r.pathTemplate
-    const protocol =
-      path.includes('#') || isTrpcPath(path) || gqlMounts.has(path.split('?')[0] ?? '')
-    if (r.isAuthInfra || protocol) continue
-    const mutation = r.isMutation === true || REST_MUTATING_METHODS.has(r.method.toUpperCase())
-    if (mutation) add(r.origin, 'rest', true)
-  }
-  return [...cells.values()].map(c => ({
-    origin: c.origin,
-    transport: c.transport,
-    operations: c.ops,
-    mutations: c.muts,
-  }))
 }

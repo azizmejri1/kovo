@@ -6,9 +6,10 @@
  *   (a) the `$0`-LLM Autorize + matrix-sweep stage already finished inside `RunSession` (C24): its kernel-confirmed
  *       findings are on the blackboard and every unconfirmed `AutorizeAnomalyDossier` is a Tier-0 `autorize/*` unit;
  *   (b) one World & Auth Scout worker (no turn choke and no escrow park: hunters never wait on it);
- *   (c) an elastic Hunter-Verifier pool (C17-E11) over origin/module work units, interleaved
- *       round-robin across origins so the first wave reaches every in-scope origin. T=0 seeds the
- *       floor (default 8); the first served turn opens the ceiling (default 16).
+ *   (c) an elastic Hunter-Verifier pool (C17-E11) over origin/module work units admitted by the C29 4-lane fair-share
+ *       scheduler (`admitNextSwarmWorker`). T=0 seeds the floor (default 8); the first served turn opens the launch
+ *       width, which the burn-rate pacer (`SwarmBurnRatePacer`) widens while spend lags, inside the LLM governor limit.
+ *       Every worker runs under its finite work-class turn lease (`resolveSwarmWorkerLease`).
  *
  * `spawn_worker` is truly async (enqueue, return an ID now; the child runs when a slot frees). Every
  * kernel-confirmed finding fans out ONE Sibling-Sweep worker per origin/module/oracle (C17-E12). All
@@ -17,15 +18,12 @@
  * durable transcript sink; `transcriptInvariantOk` reports `turnsUsed > 0 => durableTranscriptTurns > 0`.
  *
  * White-box runs (`codeAuditor` set) launch read-only streaming Code Auditors at T=0 beside the scout (2..4 domain
- * shards on a large repo, one otherwise): every streamed Exploit Blueprint becomes a `bp/*` unit claimed ahead of planned
- * units. Claim leases renew on every worker turn; Pass-2 frontier units mint every 90s or when the queue runs low.
+ * shards on a large repo, one otherwise): every streamed Exploit Blueprint that clears Gate A (`SwarmBlueprintGateA`)
+ * becomes a `bp/*` unit on the `bp` lane. Claim leases renew on every worker turn; Pass-2 frontier units mint every 90s
+ * or when the queue runs low.
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
-import {
-  AUTORIZE_HANDOFF_TIER0_UNITS,
-  isAutorizeUnitModule,
-  planAutorizeWorkUnits,
-} from './autorize-handoff.ts'
+import { planAutorizeWorkUnits } from './autorize-handoff.ts'
 import { armedRunSeedSurface } from './seed-surface.ts'
 import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
 import {
@@ -40,8 +38,6 @@ import {
   swarmClaimKey,
   swarmErrorText,
   swarmModuleIsDead,
-  isHypothesisUnitModule,
-  isProtocolUnitModule,
   type SwarmConfirmedFinding,
   type SwarmExploitBlueprint,
   type SwarmWorkUnit,
@@ -63,12 +59,19 @@ import { CODE_AUDITOR_TOOL_NAMES, type CodeAuditorSummary } from './code-auditor
 import {
   BlueprintUnitQueue,
   blueprintVerificationOutcome,
+  hunterWindDownFraction,
   renderAuditorWindDownNotice,
   swarmWindDownTrigger,
   type SwarmRunProgress,
   type SwarmWindDownState,
 } from './swarm-wind-down.ts'
-import { admitNextSwarmWorker, countBy } from './swarm-unit-admission.ts'
+import { admitNextSwarmWorker, createSwarmAdmissionState } from './swarm-unit-admission.ts'
+import {
+  resolveSwarmWorkerLease,
+  SWARM_POOL_WIDTH_PACED_EVENT,
+  SwarmBurnRatePacer,
+} from './swarm-hunter-pacing.ts'
+import { SwarmBlueprintGateA } from './swarm-blueprint-admission.ts'
 import { SwarmUnitTelemetry, swarmDropAccounting } from './swarm-unit-telemetry.ts'
 import {
   requeueFairShare,
@@ -78,6 +81,7 @@ import {
 } from './swarm-unit-planning.ts'
 import {
   aggregateAuditorSummaries,
+  emitSwarmLaunchTelemetry,
   planAuditorShards,
   renderRouteCatalog,
   runCodeAuditorShard,
@@ -99,7 +103,7 @@ export type {
 const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
 const DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY =
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency
-/** Finite single-conversation runaway backstop (480 = the branch economy hard ceiling), never a per-worker budget. */
+/** Finite single-conversation runaway backstop (480 = the branch economy hard ceiling) behind every finite lease. */
 export const SWARM_WORKER_RUNAWAY_TURN_BACKSTOP = BRANCH_ECONOMY_HARD_CEILINGS.maxTurns
 
 interface PendingWorker {
@@ -118,7 +122,9 @@ export class SwarmCoordinator {
   private readonly units: SwarmWorkUnit[]
   /** Streamed Code Auditor `bp/*` units (signal-density ranked), claimed ahead of every planned unit. */
   private readonly blueprintUnits = new BlueprintUnitQueue()
-  private readonly admissionState = { consecutiveBlueprints: 0 }
+  private readonly admissionState = createSwarmAdmissionState()
+  private readonly pacer: SwarmBurnRatePacer
+  private readonly gateA: SwarmBlueprintGateA
   /** Latched soft wind-down (run wall-clock / USD share crossed the threshold). */
   private windDown: SwarmWindDownState | null = null
   private auditorsActive = 0
@@ -171,6 +177,8 @@ export class SwarmCoordinator {
       opts.hunterPoolMax ?? DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY,
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
+    this.pacer = new SwarmBurnRatePacer(this.poolMax)
+    this.gateA = new SwarmBlueprintGateA(this.blackboard, (kind, detail) => this.event(kind, detail))
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
     // Tier-0 `hyp/*` units come straight from the session's route-bound sink hypotheses and Tier-1 `proto/*` units
     // from the protocol surface (never on a `--seed-surface-only` ablation run, which scopes the swarm to the seeded
@@ -201,10 +209,15 @@ export class SwarmCoordinator {
       spawnWorker: req => this.spawnWorker(req),
       isOriginQuarantined: origin => this.isQuarantined(origin),
       turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
+      runWindDownFraction: () => {
+        const progress = this.sampleProgress()
+        return progress ? hunterWindDownFraction(progress) : null
+      },
       isRunStop: err => this.isRunStop(err),
       signal: this.abort.signal,
     }
     this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
+    if (opts.onConfirmedFinding) this.blackboard.onConfirmedFinding(opts.onConfirmedFinding)
     this.blackboard.onBlueprintUnit((unit, bp) => this.queueBlueprintUnit(unit, bp))
     const discoveredOps = opts.knowledge.entries.length
     this.frontier = new SwarmFrontierLedger(this.blackboard, this.maxTotalTurns, discoveredOps)
@@ -266,35 +279,9 @@ export class SwarmCoordinator {
     if (this.started) return
     this.started = true
     this.event('swarm_started', { origins: this.opts.origins.length, units: this.units.length })
-    // Structured truncation telemetry for the run-wide Turn-1 briefing every worker kickoff leads with.
-    const briefing = this.opts.knowledge.briefingStats
-    this.event('swarm.turn_one_briefing', {
-      chars: briefing.chars,
-      listed: { ...briefing.listed },
-      truncated: { ...briefing.truncated },
-      charBudgetHit: briefing.charBudgetHit,
-      graphqlMounts: [...this.opts.knowledge.surface.graphqlMounts],
-    })
-    const hypothesisUnits = this.units.filter(u => isHypothesisUnitModule(u.module))
-    this.event('swarm.hypothesis_units.scheduled', {
-      units: hypothesisUnits.length,
-      hypotheses: this.opts.knowledge.surface.sinkHypotheses.length,
-      byFamily: countBy(hypothesisUnits, u => u.module.split('/')[1] ?? ''),
-    })
-    const protocolUnits = this.units.filter(u => isProtocolUnitModule(u.module))
-    this.event('swarm.protocol_units.scheduled', {
-      units: protocolUnits.length,
-      byTransport: countBy(protocolUnits, u => u.module.split('/')[1] ?? ''),
-    })
-    const autorizeUnits = this.units.filter(u => isAutorizeUnitModule(u.module))
-    this.autorizeUnits = autorizeUnits.length
-    // Seam counter: emitted only when the handoff actually scheduled Tier-0 work (a zero count never reads as wired).
-    if (autorizeUnits.length > 0)
-      this.event(AUTORIZE_HANDOFF_TIER0_UNITS, {
-        units: autorizeUnits.length,
-        dossiers: this.opts.autorizeDossiers?.length ?? 0,
-        byTransport: countBy(autorizeUnits, u => u.module.split('/')[1] ?? ''),
-      })
+    this.autorizeUnits = emitSwarmLaunchTelemetry(this.units, this.opts, (kind, detail) =>
+      this.event(kind, detail),
+    )
     if (this.abort.signal.aborted) return this.checkIdle()
     const brief =
       this.opts.scoutBrief ??
@@ -303,6 +290,7 @@ export class SwarmCoordinator {
     this.spawnAuditors()
     this.frontierTimer = setInterval(() => {
       this.refreshFrontier('interval')
+      this.paceHunterPool()
       this.pump()
     }, SWARM_PASS2_REFRESH_MS)
     this.frontierTimer.unref?.()
@@ -413,15 +401,9 @@ export class SwarmCoordinator {
    * pending blueprints and hands off, and queued blueprint units (signal-density ranked) keep winning every free slot.
    */
   private checkWindDown(): SwarmWindDownState | null {
-    if (this.windDown || !this.opts.runProgress || this.abort.signal.aborted) return this.windDown
-    let progress: SwarmRunProgress
-    try {
-      progress = this.opts.runProgress()
-    } catch (err) {
-      this.event('swarm.wind_down.progress_failed', { error: swarmErrorText(err) })
-      return null
-    }
-    const state = swarmWindDownTrigger(progress)
+    if (this.windDown || this.abort.signal.aborted) return this.windDown
+    const progress = this.sampleProgress()
+    const state = progress ? swarmWindDownTrigger(progress) : null
     if (!state) return null
     this.windDown = state
     this.event('swarm.wind_down.entered', {
@@ -437,17 +419,39 @@ export class SwarmCoordinator {
     return state
   }
 
+  /** Spec of one worker under its finite work-class lease (an explicit per-worker override still caps the loop). */
   private spec(
     role: SwarmWorkerSpec['role'],
     brief: string,
     focus?: SwarmWorkerFocus,
+    unit?: SwarmWorkUnit,
   ): SwarmWorkerSpec {
     const workerId = `${role}-${++this.seq}`
+    const crud = this.frontier.crudTurnCap
+    const lease = resolveSwarmWorkerLease({ role, ...(focus ? { module: focus.module } : {}), unit, crud })
     const maxTurns = Math.min(
-      this.opts.maxTurnsPerWorker ?? SWARM_WORKER_RUNAWAY_TURN_BACKSTOP,
+      this.opts.maxTurnsPerWorker ?? lease.maxTurns,
       SWARM_WORKER_RUNAWAY_TURN_BACKSTOP,
     )
-    return { workerId, role, brief, maxTurns, ...(focus ? { focus } : {}) }
+    const preemptible = this.windDown === null
+    const base = { workerId, role, brief, maxTurns, lease, windDownPreemptible: preemptible }
+    return { ...base, ...(focus ? { focus } : {}) }
+  }
+
+  /** One run-progress sample (`null` without the seam; a failing seam is reported, never thrown into scheduling). */
+  private sampleProgress(): SwarmRunProgress | null {
+    try {
+      return this.opts.runProgress?.() ?? null
+    } catch (err) {
+      this.event('swarm.wind_down.progress_failed', { error: swarmErrorText(err) })
+      return null
+    }
+  }
+
+  /** Burn-rate pacer tick (Pass-2 cadence): widen while spend lags, narrow on throttling, inside the governor. */
+  private paceHunterPool(): void {
+    const paced = this.rampOpen ? this.pacer.sample(this.sampleProgress()) : null
+    if (paced) this.event(SWARM_POOL_WIDTH_PACED_EVENT, { ...paced, baseWidth: this.poolMax })
   }
 
   private turnBudgetLeft(): number {
@@ -463,12 +467,12 @@ export class SwarmCoordinator {
     return hit
   }
 
-  /** Elastic cap: T=0 seeds the floor; the first served turn (target responsive) opens the ceiling. */
+  /** Elastic cap: T=0 seeds the floor; the first served turn opens the burn-rate paced width (>= launch width). */
   private poolCap(): number {
-    return this.rampOpen ? this.poolMax : this.poolMin
+    return this.rampOpen ? this.pacer.width : this.poolMin
   }
 
-  /** Per free slot: blueprints fairly interleaved with live-bound `hyp/*`, then sweeps, then planned units. */
+  /** Per free slot: one 4-lane fair-share pick over `hyp/*`, `bp/*`, `autorize/*` and sweep (+ pending) work. */
   private pump(): void {
     if (this.started && this.units.length + this.pending.length < this.poolCap())
       this.refreshFrontier('queue_low')
@@ -478,8 +482,9 @@ export class SwarmCoordinator {
         blueprints: this.blueprintUnits,
         units: this.units,
         windingDown: this.windDown !== null,
+        pendingCount: () => this.pending.length,
         takePending: () => this.pending.shift(),
-        claimUnit: take => this.claimUnit(take),
+        claimUnit: unit => this.claimUnit(unit),
         onEvent: (kind, detail) => this.event(kind, detail),
       })
       if (!next) break
@@ -488,40 +493,32 @@ export class SwarmCoordinator {
     this.checkIdle()
   }
 
-  private claimUnit(take: () => SwarmWorkUnit | undefined): PendingWorker | null {
-    for (let unit = take(); unit; unit = take()) {
-      if (this.isQuarantined(unit.origin)) {
-        this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })
-        continue
-      }
-      // Broker traffic observed since planning: an all-404 module waits once behind the remaining live units.
-      const key = unit.claimKey ?? swarmClaimKey(unit.origin, unit.module)
-      if (
-        !this.demotedDead.has(key) &&
-        this.units.length > 0 &&
-        swarmModuleIsDead(this.blackboard.observationsFor(unit.origin), unit.origin, unit.module)
-      ) {
-        this.demotedDead.add(key)
-        this.units.push(unit)
-        this.event('unit_demoted_dead_module', { origin: unit.origin, module: unit.module })
-        continue
-      }
-      const brief =
-        unit.brief ??
-        `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
-      const base = this.spec('hunter', brief, swarmUnitFocus(unit, key))
-      return {
-        spec: { ...base, maxTurns: this.frontier.unitTurnCap(unit, base.maxTurns) },
-        claimOnLaunch: true,
-        unit,
-      }
+  /** Claim one taken unit; `null` = skipped (quarantined origin, or an all-404 module demoted behind live work). */
+  private claimUnit(unit: SwarmWorkUnit): PendingWorker | null {
+    if (this.isQuarantined(unit.origin)) {
+      this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })
+      return null
     }
-    return null
+    // Broker traffic observed since planning: an all-404 module waits once behind the remaining live units.
+    const key = unit.claimKey ?? swarmClaimKey(unit.origin, unit.module)
+    if (
+      !this.demotedDead.has(key) &&
+      this.units.length > 0 &&
+      swarmModuleIsDead(this.blackboard.observationsFor(unit.origin), unit.origin, unit.module)
+    ) {
+      this.demotedDead.add(key)
+      this.units.push(unit)
+      this.event('unit_demoted_dead_module', { origin: unit.origin, module: unit.module })
+      return null
+    }
+    const brief =
+      unit.brief ?? `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
+    return { spec: this.spec('hunter', brief, swarmUnitFocus(unit, key), unit), claimOnLaunch: true, unit }
   }
 
-  /** A streamed blueprint: ranked ahead of planned units and pumped now (a free slot claims it immediately). */
+  /** A streamed blueprint that clears Gate A joins the `bp` lane and is pumped now. */
   private queueBlueprintUnit(unit: SwarmWorkUnit, blueprint: SwarmExploitBlueprint): void {
-    if (this.abort.signal.aborted) return
+    if (this.abort.signal.aborted || !this.gateA.admit(unit, blueprint)) return
     this.blueprintUnits.push(this.unitLedger.planned(unit), blueprint)
     this.event('swarm.blueprint_unit.queued', {
       origin: unit.origin,
@@ -558,7 +555,7 @@ export class SwarmCoordinator {
         workerId,
         driver: launch.driver,
         ...(launch.toolNames ? { toolNames: launch.toolNames } : {}),
-        executeSource: this.opts.executeTool,
+        executeSource: this.gateA.trackAuditor(workerId, this.opts.executeTool),
         host: {
           blackboard: this.blackboard,
           knowledge: this.opts.knowledge,
@@ -622,9 +619,8 @@ export class SwarmCoordinator {
       })
       if (!claim) return
       if (item.unit) this.unitLedger.claimed(item.unit, spec.workerId)
-      const admitted = item.unit
-        ? this.frontier.noteClaimed(spec.workerId, item.unit, spec.maxTurns)
-        : null
+      const admitted =
+        item.unit && spec.lease ? this.frontier.noteClaimed(spec.workerId, item.unit, spec.lease) : null
       if (admitted) this.event(admitted.kind, admitted.detail)
     } else if (focus) {
       this.blackboard.markOriginVisited(focus.origin)
@@ -675,7 +671,9 @@ export class SwarmCoordinator {
     const key = item.spec.focus?.claimKey
     if (key && item.claimOnLaunch) {
       this.blackboard.releaseClaim(key, item.spec.workerId, summary.stopReason)
-      this.blueprintUnits.recordOutcome(key, blueprintVerificationOutcome(summary))
+      const outcome = blueprintVerificationOutcome(summary)
+      this.blueprintUnits.recordOutcome(key, outcome)
+      this.gateA.noteOutcome(key, outcome)
       if (item.unit) this.unitLedger.completed(item.unit, summary)
     }
     this.event('worker_finished', {
@@ -685,6 +683,7 @@ export class SwarmCoordinator {
         ? { terminationReason: summary.terminationReason }
         : {}),
       turns: summary.turnsUsed,
+      ...(summary.leaseYield !== undefined ? { leaseYield: summary.leaseYield } : {}),
     })
     this.observeTermination(summary)
     this.pump()

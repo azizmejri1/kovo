@@ -13,6 +13,7 @@
  *     `SWARM_WIND_DOWN_BUDGET_FRACTION`: the Code Auditor stops exploring, flushes its pending high-confidence blueprints
  *     and hands off to live verification, so blueprints are verified before the cutoff instead of dropped with the queue.
  */
+import { SWARM_HUNTER_WIND_DOWN_RUN_FRACTION } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { SwarmExploitBlueprint, SwarmWorkUnit } from './swarm-blackboard.ts'
 import type { SwarmRunResult } from './swarm-coordinator.ts'
 import {
@@ -48,6 +49,16 @@ export interface SwarmRunProgress {
   readonly spend: number | null
   /** Bounded-tail wall-clock threshold; present only when it lifts the threshold above the base fraction (> 15m runs). */
   readonly wallClockThreshold?: number
+  /** Absolute burn sample (burn-rate pool pacer input); present only when the run has a wall-clock window. */
+  readonly burn?: SwarmBurnSample
+}
+
+/** Absolute spend / clock of the run (`resolveBurnRatePoolWidth` input). */
+export interface SwarmBurnSample {
+  readonly spentUsd: number
+  readonly elapsedMs: number
+  readonly windowMs: number
+  readonly budgetUsd?: number
 }
 
 export type SwarmWindDownTrigger = 'wall_clock' | 'spend'
@@ -78,12 +89,42 @@ export function resolveSwarmRunProgress(input: {
       ? finiteShare(spentUsd / budgetUsd)
       : null
   const tail = boundedWindDownFraction(window)
+  const burn: SwarmBurnSample | null =
+    window > 0 && start !== undefined
+      ? {
+          spentUsd: spentUsd !== undefined && Number.isFinite(spentUsd) ? Math.max(0, spentUsd) : 0,
+          elapsedMs: Math.max(0, nowMs - start),
+          windowMs: window,
+          ...(budgetUsd !== undefined && budgetUsd > 0 ? { budgetUsd } : {}),
+        }
+      : null
   return {
     wallClock,
     spend,
     ...(tail > SWARM_WIND_DOWN_BUDGET_FRACTION ? { wallClockThreshold: tail } : {}),
+    ...(burn ? { burn } : {}),
   }
 }
+
+/**
+ * Pure: the run-elapsed fraction fed to the active-hunter turn-lease wind-down preemption (`evaluateTurnLease`). The
+ * wall-clock share is rescaled so the bounded-tail threshold (`wallClockThreshold`, > 15m runs) lands exactly on
+ * `SWARM_HUNTER_WIND_DOWN_RUN_FRACTION` (active hunters are preempted together with the swarm wind-down, never minutes
+ * earlier); spend counts as-is. `null` when the run has neither budget.
+ */
+export function hunterWindDownFraction(progress: SwarmRunProgress): number | null {
+  const wall = finiteShare(progress.wallClock)
+  const bar = Math.max(SWARM_WIND_DOWN_BUDGET_FRACTION, finiteShare(progress.wallClockThreshold) ?? 0)
+  const scaledWall = wall === null ? null : (wall * SWARM_HUNTER_WIND_DOWN_RUN_FRACTION) / bar
+  const spend = finiteShare(progress.spend)
+  if (scaledWall === null) return spend
+  return spend === null ? scaledWall : Math.max(scaledWall, spend)
+}
+
+/** Wrap-up notice injected into a preempted hunter's final turn (finish in-flight verification, start nothing new). */
+export const HUNTER_WIND_DOWN_NOTICE =
+  'RUN WIND-DOWN: this is your final turn. Start no new exploration. Call verify_finding now for every anomaly you ' +
+  'already observed (cite its scriptRunId or exchangeIds), then call complete().'
 
 /** Pure: the most-consumed budget at or past `threshold`, or `null` while every budget is below it. */
 export function swarmWindDownTrigger(
@@ -207,6 +248,12 @@ export class BlueprintUnitQueue {
       }
     }
     return { idx, rank: best?.novelty ?? Number.POSITIVE_INFINITY }
+  }
+
+  /** The unit `take()` would serve next (not removed), `undefined` when empty. */
+  peek(): SwarmWorkUnit | undefined {
+    const { idx } = this.bestIndex()
+    return idx < 0 ? undefined : this.queue[idx]!.unit
   }
 
   /** Signal-density rank of the unit `take()` serves next (0 = fresh endpoint + class), `null` when empty. */

@@ -39,10 +39,10 @@ import {
   isHighImpactTrack,
   mergeImpactFirst,
   SwarmImpactAdmissionCounter,
-  unitTurnCap,
   type ImpactTrack,
   type SwarmImpactAdmissionEvent,
 } from './swarm-impact-rank.ts'
+import type { WorkClassLease } from './swarm-turn-leases.ts'
 import {
   chunkProtocolFamily,
   isRouteTemplate,
@@ -666,15 +666,10 @@ export class SwarmFrontierLedger {
     })
   }
 
-  /** Worker turn cap of a planned unit: CRUD sweeps at `crudTurnCap`, everything else at `workerCap`. */
-  unitTurnCap(unit: SwarmWorkUnit, workerCap: number): number {
-    return unitTurnCap(unit, workerCap, this.crudTurnCap)
-  }
-
-  /** Mark units known; returns the ones not seen before. */
+  /** Mark units (and every module a coalesced unit covers) known; returns the ones not seen before. */
   admit(units: readonly SwarmWorkUnit[]): SwarmWorkUnit[] {
     const fresh = units.filter(u => !this.known.has(u.claimKey))
-    for (const u of fresh) this.known.add(u.claimKey)
+    for (const u of fresh) for (const k of [u.claimKey, ...(u.coalescedClaimKeys ?? [])]) this.known.add(k)
     return fresh
   }
 
@@ -682,14 +677,14 @@ export class SwarmFrontierLedger {
     return this.holders.size
   }
 
-  /** A planned unit was claimed (launched with `maxTurns`); returns its `swarm.scheduler.*` event, if any. */
+  /** A planned unit was claimed (launched under `lease`); returns its `swarm.scheduler.*` event, if any. */
   noteClaimed(
     workerId: string,
     unit: SwarmWorkUnit,
-    maxTurns: number,
+    lease: WorkClassLease,
   ): SwarmImpactAdmissionEvent | null {
     this.holders.set(workerId, unit)
-    return impactAdmissionEvent(unit, this.impact.admit(unit), maxTurns, this.crudTurnCap)
+    return impactAdmissionEvent(unit, this.impact.admit(unit), lease, this.crudTurnCap)
   }
 
   /**
