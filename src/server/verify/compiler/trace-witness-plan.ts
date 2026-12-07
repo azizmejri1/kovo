@@ -565,9 +565,10 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       Boolean(terminal.tpl.decoded.opId) &&
       s.tpl.decoded.opId === terminal.tpl.decoded.opId)
   const witnesses = before.filter(s => sameOp(s) && sameTenant(input, s.persona, terminal.persona))
-  const privPick = selectPrivilegedPersona(input, terminal, witnesses)
+  const uncitedSameOp = () =>
+    uncitedSteps(input, terminal, cited, allow, f => f.seq < terminal.fact.seq).filter(sameOp)
+  const privPick = selectPrivilegedPersona(input, terminal, witnesses, uncitedSameOp)
   if (privPick.inverted) return fail('privileged_control_rejected', privPick.inverted, key)
-  const priv = privPick.persona
   const candidates = before.filter(s => !witnesses.includes(s))
   const okWrite = (s: TraceStep) => !s.tpl.decoded.isReadOperation && isOkSetupWrite(s)
   let attackerOwnedCache: Set<string> | null = null
@@ -640,6 +641,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       : mintedValues(s).some(v => termVals.has(v))
   // An unbound victim write (no setup response emits a value the terminal carries) never blocks Mode 2/3 planning.
   const seedBound = setup.some(binds)
+  const priv = allSeeds.size > 0 ? privPick.persona : privPick.setupFree()
   const samePriv = Boolean(priv && sameTenant(input, priv, terminal.persona))
   const hasSetupFreeRbac =
     samePriv &&

@@ -10,9 +10,12 @@
  * a candidate (latest same-op same-tenant witness, then the run's `privilegedPersona`) must strictly outrank the
  * terminal persona. Unknown ranks keep the previous selection unchanged. When no candidate qualifies and a known-rank
  * witness does not outrank the terminal, planning fails closed BEFORE any network call with an actionable detail.
+ * With no cited witness and no same-tenant run persona, an uncited higher-rank witness is back-resolved
+ * (`trace-witness-priv-backresolve.ts`).
  */
 import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import type { ReplayTraceInput, TraceStep } from './trace-witness-plan.ts'
+import { backresolvePrivilegedPersona } from './trace-witness-priv-backresolve.ts'
 
 export const tenantOf = (input: ReplayTraceInput, persona: string): string =>
   input.personas.get(persona)?.tenantRef?.trim().toLowerCase() ?? ''
@@ -32,19 +35,28 @@ export interface PrivilegedPersonaPick {
   readonly persona: string | null
   /** Fail-closed detail when the cited witness does not outrank the terminal persona (inverted citation). */
   readonly inverted: string | null
+  /**
+   * Privileged persona when the plan has NO seeded victim setup (setup-free RBAC): `persona`, or (no cited witness and
+   * no same-tenant run persona) an uncited same-tenant strictly-higher-rank witness. Fail closed: unchanged `persona`.
+   */
+  readonly setupFree: () => string | null
 }
 
 export function selectPrivilegedPersona(
   input: ReplayTraceInput,
   terminal: TraceStep,
   witnesses: readonly TraceStep[],
+  uncitedSameOp: () => readonly TraceStep[] = () => [],
 ): PrivilegedPersonaPick {
   const witness = witnesses.at(-1)?.persona ?? null
   const fallback =
     input.privilegedPersona && input.privilegedPersona !== terminal.persona
       ? input.privilegedPersona
       : null
-  if (!rankGuarded(input.oracle)) return { persona: witness ?? fallback, inverted: null }
+  if (!rankGuarded(input.oracle)) {
+    const legacy = witness ?? fallback
+    return { persona: legacy, inverted: null, setupFree: () => legacy }
+  }
   const termRank = rankOf(input, terminal.persona)
   // Only a same-tenant known-rank candidate can be proven not to outrank the terminal; anything else keeps legacy order.
   const outranks = (p: string): boolean => {
@@ -52,10 +64,15 @@ export function selectPrivilegedPersona(
     return termRank < 0 || r < 0 || !sameTenant(input, p, terminal.persona) || r > termRank
   }
   const persona = [witness, fallback].find(p => p !== null && outranks(p)) ?? null
-  if (persona !== null || witness === null) return { persona, inverted: null }
+  // No cited witness and no same-tenant run fallback: setup-free planning back-resolves an uncited higher-rank witness.
+  const setupFree =
+    witness === null && (persona === null || !sameTenant(input, persona, terminal.persona))
+      ? () => backresolvePrivilegedPersona(input, terminal, uncitedSameOp) ?? persona
+      : () => persona
+  if (persona !== null || witness === null) return { persona, inverted: null, setupFree }
   const inverted =
     `privileged control witness ${witness} (rank ${rankOf(input, witness)}) does not outrank terminal ` +
     `${terminal.persona} (rank ${termRank}) for ${terminal.tpl.operationKey}; cite the lower-ranked persona's ` +
     'exchange as the terminal probe and the higher-ranked persona as the earlier privileged witness'
-  return { persona: null, inverted }
+  return { persona: null, inverted, setupFree: () => null }
 }
