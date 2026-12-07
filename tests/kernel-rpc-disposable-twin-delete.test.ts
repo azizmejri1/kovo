@@ -28,7 +28,7 @@ const O = 'http://127.0.0.1'
 const T = 'prj_target_7c1d'
 const W = 'prj_twin_9f3a'
 const ACTION = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
-type Who = 'admin' | 'member' | 'anon'
+type Who = 'admin' | 'member' | 'viewer' | 'anon'
 const PERSONA: Readonly<Record<Who, Partial<Ex>>> = {
   admin: {
     actorPersona: 'org-a:admin',
@@ -44,6 +44,13 @@ const PERSONA: Readonly<Record<Who, Partial<Ex>>> = {
     credentialFingerprint: 'fp-member',
     requestHeaders: { cookie: 'sid=rpc-twin-member' },
   },
+  viewer: {
+    actorPersona: 'org-a:viewer',
+    actorTenant: 'org-a',
+    actorRole: 'viewer',
+    credentialFingerprint: 'fp-viewer',
+    requestHeaders: { cookie: 'sid=rpc-twin-viewer' },
+  },
   anon: { actorPersona: null, actorTenant: null, actorRole: null },
 }
 
@@ -57,6 +64,9 @@ interface Knobs {
   readonly mintPrivPath?: string
   readonly readbackId?: string
   readonly afterOk?: boolean
+  /** Readback principals (default: the admin for both). */
+  readonly beforeWho?: Who
+  readonly afterWho?: Who
 }
 
 const trpcRes = (json: unknown) => ({ result: { data: { json } } })
@@ -169,12 +179,12 @@ function rpcTwinInput(k: Knobs = {}): IntraTenantRbacInput {
       : p === 'trpc'
         ? { json: { name } }
         : { name }
-  const read = (id: string, seq: number, ok: boolean): Ex =>
+  const read = (id: string, seq: number, ok: boolean, who: Who = 'admin'): Ex =>
     p === 'trpc'
       ? ex(
           id,
           seq,
-          'admin',
+          who,
           'GET',
           `/api/trpc/project.byId?input=${encodeURIComponent(JSON.stringify({ json: { id: rb } }))}`,
           ok ? 200 : 404,
@@ -184,7 +194,7 @@ function rpcTwinInput(k: Knobs = {}): IntraTenantRbacInput {
         ? ex(
             id,
             seq,
-            'admin',
+            who,
             'POST',
             '/graphql',
             200,
@@ -199,7 +209,7 @@ function rpcTwinInput(k: Knobs = {}): IntraTenantRbacInput {
         : ex(
             id,
             seq,
-            'admin',
+            who,
             'GET',
             `/api/projects/${rb}`,
             ok ? 200 : 404,
@@ -223,7 +233,7 @@ function rpcTwinInput(k: Knobs = {}): IntraTenantRbacInput {
       (k.privBody ?? (id => deleteBody(p, id)))(W),
       k.privPath,
     ),
-    read('before', 4, true),
+    read('before', 4, true, k.beforeWho),
     del(
       'anon_pre',
       5,
@@ -233,7 +243,7 @@ function rpcTwinInput(k: Knobs = {}): IntraTenantRbacInput {
       deleteBody(p, T),
     ),
     del('probe', 6, 'member', 200, okRes(T), deleteBody(p, T)),
-    read('after', 7, k.afterOk ?? false),
+    read('after', 7, k.afterOk ?? false, k.afterWho),
   ]
   const by = (id: string) => rows.find(r => r.exchangeId === id)!
   const probe = by('probe')
@@ -393,4 +403,77 @@ test('@kernel rpc twin host parity: live verifier admits exactly the kernel-admi
       JSON.stringify({ ...k, privBody: k.privBody?.(W) }),
     )
   }
+})
+
+const REVIEW_CORPUS = join(
+  dirname(fileURLToPath(import.meta.url)),
+  'parity/corpus/r3-05-rpc-disposable-twin-opus-readback-principal-fp.json',
+)
+/**
+ * R3-05 independent review (claude-opus-5-5): twin delete custody must be read by ONE named non-attacker principal session.
+ * A same-tenant persona without visibility 404s on a target the soft-200 probe never touched; a split / attacker session
+ * readback proves only that session's view, never the target's custody loss.
+ */
+const REVIEW_VARIANTS: Readonly<Record<string, readonly [Knobs, string | null]>> = {
+  'r3-05-rpc-disposable-twin-opus-readback-principal-fp': [
+    { afterWho: 'viewer' },
+    'readback_operation_mismatch',
+  ],
+  'r3-05-rpc-disposable-twin-opus-split-session-fp': [
+    { afterWho: 'member' },
+    'readback_operation_mismatch',
+  ],
+  'r3-05-rpc-disposable-twin-opus-attacker-readback-fp': [
+    { beforeWho: 'member', afterWho: 'member' },
+    'readback_operation_mismatch',
+  ],
+  'r3-05-rpc-disposable-twin-opus-graphql-viewer-fp': [
+    { proto: 'graphql', afterWho: 'viewer' },
+    'readback_operation_mismatch',
+  ],
+  // One non-attacker session (the viewer) observing 200 -> not-found still confirms (0 TP loss).
+  'r3-05-rpc-disposable-twin-opus-same-viewer-session-tp': [
+    { beforeWho: 'viewer', afterWho: 'viewer' },
+    null,
+  ],
+}
+
+test('@kernel rpc twin R3-05 review pins: twin custody readback is one non-attacker principal session', () => {
+  const c = JSON.parse(readFileSync(REVIEW_CORPUS, 'utf8')) as { rpcTwinReviewPins: Pin[] }
+  assert.deepEqual(
+    c.rpcTwinReviewPins.map(p => p.id),
+    Object.keys(REVIEW_VARIANTS),
+  )
+  for (const p of c.rpcTwinReviewPins) {
+    const [k, code] = REVIEW_VARIANTS[p.id]!
+    assert.deepEqual(p.input, JSON.parse(JSON.stringify(rpcTwinInput(k))), `${p.id}: builder drift`)
+    assert.equal(p.side, code === null ? 'tp' : 'fp', p.id)
+    assert.equal(p.expectedRejectedBy, code ?? undefined, p.id)
+    const v = evaluateIntraTenantRbac(p.input)
+    assert.equal(v.confirmed, code === null, `${p.id}: ${v.reason}`)
+    assert.equal(v.rejectedBy, code, `${p.id}: ${v.reason}`)
+  }
+})
+
+test('@kernel REST twin shares the review readback binding: a no-visibility persona 404 never proves custody', () => {
+  const rest = join(
+    dirname(fileURLToPath(import.meta.url)),
+    'parity/corpus/r3-05-disposable-twin-rbac-delete-fp.json',
+  )
+  const tp = (JSON.parse(readFileSync(rest, 'utf8')) as { c26w2Pins: Pin[] }).c26w2Pins.find(
+    p => p.side === 'tp',
+  )!
+  assert.equal(evaluateIntraTenantRbac(tp.input).confirmed, true)
+  const viewer = PERSONA.viewer
+  const swapped = JSON.parse(JSON.stringify(tp.input)) as IntraTenantRbacInput
+  const afterId = swapped.afterReadExchange!.exchangeId
+  for (const row of [
+    swapped.afterReadExchange!,
+    ...swapped.transcript!.filter(r => r.exchangeId === afterId),
+  ]) {
+    Object.assign(row, viewer)
+  }
+  const v = evaluateIntraTenantRbac(swapped)
+  assert.equal(v.confirmed, false, v.reason)
+  assert.equal(v.rejectedBy, 'readback_operation_mismatch')
 })

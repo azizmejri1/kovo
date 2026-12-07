@@ -20,3 +20,14 @@ delete (`team.delete` vs `project.delete`), client-chosen body id on the target'
 id leaf), plus the confirming clean tRPC TP. `tests/kernel-rpc-disposable-twin-delete.test.ts` adds GraphQL and Next-Action
 TPs, enum / boolean leaf drift, shape / arity drift, a different GraphQL mutation field, mixed create operations, a readback
 bound to the twin, a surviving target, and host/kernel parity for every case.
+
+## R3-05 independent review (claude-opus-5-5)
+
+- Closed: the twin custody readback was not bound to a principal (REST and RPC alike). A no-op soft-200 probe confirmed when
+  the admin read the target before and a same-tenant persona without visibility (or the attacker) read it after (`404`).
+  `twinReadbackBound` now requires before + after to be one named session (same canonical actor + credential key) that is
+  not the attacker. Pins: `tests/parity/corpus/r3-05-rpc-disposable-twin-opus-readback-principal-fp.json`
+  (`rpcTwinReviewPins`) + a REST assertion in `tests/kernel-rpc-disposable-twin-delete.test.ts`.
+- Residual (pre-existing, both transports, premise-trust class): a target minted by a peer but owned by or representing the
+  attacker (a create that assigns the attacker as owner, or the attacker's own membership row) still confirms when its
+  removal 404s for the admin. The kernel cannot bind the attacker's app-level identity to the mint request.

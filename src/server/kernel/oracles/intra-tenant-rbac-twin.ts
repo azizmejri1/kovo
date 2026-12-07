@@ -164,9 +164,16 @@ export function evaluateDisposableTwin(
 /**
  * The before readback must be a 2xx read of the probe's own literal resource path (never the twin, never aliased). An RPC
  * probe has no resource path: the read must name the target (never the twin) and return it as a subject on the same origin.
+ * R3-05 review: before + after = ONE named non-attacker session (never a no-visibility persona's 404 or attacker's view).
  */
-export const twinReadbackBound = (bFact: FactExchange, pf: FactExchange, t: { targetId: string; privId: string }): boolean => {
+export const twinReadbackBound = (
+  bFact: FactExchange, aFact: FactExchange, pf: FactExchange, t: { targetId: string; privId: string },
+): boolean => {
   if (!bFact.isReadOperation || !ok2xx(bFact)) return false
+  const who = bFact.canonicalActor, k = credKey(bFact)
+  if (who === null || who !== aFact.canonicalActor || k !== credKey(aFact) || who === pf.canonicalActor || (k && k === credKey(pf))) {
+    return false
+  }
   if (pf.transport !== 'rest') {
     return bFact.origin === pf.origin && reqMentions(bFact, t.targetId) && !reqMentions(bFact, t.privId)
       && collectSubjectIds(bFact.responseJson).has(t.targetId)
