@@ -5,6 +5,7 @@
  *     and mint swarm work units (`planSwarmWorkUnits`).
  *   - `renderModuleFocusLeads`: the bounded focus block a module hunter's kickoff carries.
  *   - `MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE`: the CWE-306 `hyp/authentication/*` hunter rule (one Mode D script).
+ *   - `EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE`: the compute_expr `hyp/expression_eval/*` hunter rule (one Mode D script).
  */
 import { SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX } from '../run-safety-budgets.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
@@ -18,6 +19,7 @@ import {
   type SwarmWhiteBoxSignal,
   type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
+import { computeExprProveRecipe } from './swarm-unit-planning.ts'
 
 /** Mutating REST methods (Tier-1 `proto/rest` cluster counting, unguarded static mutation signals). */
 export const REST_MUTATING_METHODS: ReadonlySet<string> = new Set([
@@ -43,6 +45,20 @@ export const MISSING_AUTH_HYPOTHESIS_KICKOFF_RULE =
   "the dossier's `request shape:` says and use its `guarded sibling:` route as the anonymous 401/403 guard. " +
   `${MISSING_AUTH_PROVE_RECIPE} On reject, follow its nextHint and retry. Call complete() only after a ` +
   'verify_finding verdict for every hypothesis.'
+
+/** `hyp/expression_eval/*`: the compute_expr (template / expression evaluation) sink-hypothesis units. */
+export const isExpressionEvalHypothesisUnit = (module: string): boolean =>
+  module.startsWith(`${SWARM_HYPOTHESIS_UNIT_PREFIX}expression_eval/`)
+
+/**
+ * compute_expr `hyp/expression_eval/*` hunter rule: only `ctx.prove.injection` inside ONE Mode D script mints the
+ * host-custody arithmetic challenges, so a sandbox scriptRunId or cited exchanges can never settle these hypotheses.
+ */
+export const EXPRESSION_EVAL_HYPOTHESIS_KICKOFF_RULE =
+  'Expression-evaluation unit (compute_expr, white-box): for each dossier hypothesis, confirm with read_source that ' +
+  'caller data reaches the evaluator, then submit ONE Mode D verify_finding({ oracle, script }) calling ' +
+  `ctx.prove.injection (never the AuthZ victim/attacker/readback proof). ${computeExprProveRecipe('ssti')} On reject, ` +
+  'follow its nextHint and retry. Call complete() only after a verify_finding verdict for every hypothesis.'
 
 /**
  * Host-known swarm priority signals (C17 work-unit ranking): white-box role premises + guard asymmetries (tier 0),

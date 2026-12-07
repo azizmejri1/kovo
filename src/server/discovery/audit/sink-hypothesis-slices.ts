@@ -6,7 +6,7 @@
  * first, ranked structurally, and the budget is allocated round-robin across hypothesis kinds in rank order:
  *   1. route evidence tier: exact Phase-0 live route > same-space projection > cross-space projection > unrouted
  *      (`template:<file>`); a non-template operation key is a Phase-0 operation (exact) unless unrouted;
- *   2. a request-shape hint (dispatch guards / framing) before none;
+ *   2. a concrete `k=v` dispatch guard before a free request-shape hint (framing / `p=<expr>`) before none;
  *   3. more caller-controlled unbound names first;
  *   4. fewer call / include hops first;
  *   5. deterministic `file:line` (then id).
@@ -48,12 +48,20 @@ export const routeMatchTierOf = (
   h.routeMatchTier ??
   (isLiveBoundOperation(h.operationKey) ? ROUTE_MATCH_TIER.exact : ROUTE_MATCH_TIER.unrouted)
 
+/** A concrete `k=v` dispatch guard (a literal value, never a `<expr>` placeholder) inside a request-shape hint. */
+export const DISPATCH_GUARD_RE = /[A-Za-z_]\w*=[^<\s,;]+/
+
+/** Request-shape hint strength: 2 = concrete dispatch guard, 1 = free hint only, 0 = no hint. */
+export function requestShapeHintRank(hint: string | undefined): 0 | 1 | 2 {
+  if (!hint) return 0
+  return DISPATCH_GUARD_RE.test(hint) ? 2 : 1
+}
+
 /** Structural slice priority (negative = `a` first). */
 export function compareSliceCandidates(a: SliceCandidate, b: SliceCandidate): number {
-  const flag = (x: boolean): number => (x ? 0 : 1)
   return (
     routeMatchTierOf(b) - routeMatchTierOf(a) ||
-    flag(a.requestShapeHint !== undefined) - flag(b.requestShapeHint !== undefined) ||
+    requestShapeHintRank(b.requestShapeHint) - requestShapeHintRank(a.requestShapeHint) ||
     b.unboundParams.length - a.unboundParams.length ||
     a.hops - b.hops ||
     (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) ||

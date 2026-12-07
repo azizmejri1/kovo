@@ -56,6 +56,7 @@ import {
   runSwarmWorkerLoop,
   swarmModuleSignals,
   swarmProtocolClusters,
+  swarmUnitFocus,
   type SwarmContextBudget,
   type SwarmSpawnRequest,
   type SwarmSpawnResult,
@@ -542,8 +543,7 @@ export class SwarmCoordinator {
       const brief =
         unit.brief ??
         `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
-      const focus: SwarmWorkerFocus = { origin: unit.origin, module: unit.module, claimKey: key }
-      return { spec: this.spec('hunter', brief, focus), claimOnLaunch: true }
+      return { spec: this.spec('hunter', brief, swarmUnitFocus(unit, key)), claimOnLaunch: true }
     }
     return null
   }

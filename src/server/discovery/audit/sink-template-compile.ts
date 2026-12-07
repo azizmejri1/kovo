@@ -184,7 +184,17 @@ function normLive(p: string): LivePath {
 const coordSuffix = (d: TemplateDoc): string | undefined =>
   d.space && d.page ? `/${[...d.space.split('.'), d.page].join('/')}` : undefined
 
-/** Prefixes `P` where a sibling page `P/<space>/<page>` (or a space root `P/<space>/`) is live. */
+/** A live path whose last segment carries a file extension (a static asset, never a template-served page). */
+const ASSET_LEAF_RE = /\.[a-z0-9]{1,5}$/i
+const isAssetPath = (path: string): boolean =>
+  ASSET_LEAF_RE.test(path.slice(path.lastIndexOf('/') + 1))
+
+/**
+ * Prefixes `P` where a sibling page `P/<space>/<page>` (or a space root `P/<space>/`) is live (pass 1), plus same-mount
+ * sibling actions (pass 2): a live `<parent>/<action>/<known space>/<leaf>` at the same mount parent and segment depth as
+ * a pass-1 prefix admits `<parent>/<action>` even when `<leaf>` is not an indexed document (runtime / virtual page).
+ * Purely structural: static assets, unknown spaces and foreign mounts are never admitted by pass 2.
+ */
 function siblingPrefixes(idx: DocIndex, live: readonly LivePath[]): string[] {
   const pages = new Set(idx.docs.flatMap(d => coordSuffix(d) ?? []))
   const spaces = new Set(
@@ -198,6 +208,21 @@ function siblingPrefixes(idx: DocIndex, live: readonly LivePath[]): string[] {
       const prefix = segs.slice(0, i).join('/')
       if (pages.has(tail) || (p.slash && prefix && spaces.has(tail)))
         out.add(prefix ? `/${prefix}` : '')
+    }
+  }
+  const mounts = new Map<string, { readonly parent: string; readonly depth: number }>()
+  for (const prefix of out) {
+    const segs = prefix.split('/').filter(Boolean)
+    const parent = `/${segs.slice(0, -1).join('/')}`
+    if (segs.length >= 2) mounts.set(`${parent}|${segs.length}`, { parent, depth: segs.length })
+  }
+  for (const p of live) {
+    if (isAssetPath(p.path)) continue
+    const segs = p.path.split('/').filter(Boolean)
+    for (const { parent, depth } of mounts.values()) {
+      if (segs.length < depth + 2 || `/${segs.slice(0, depth - 1).join('/')}` !== parent) continue
+      if (spaces.has(`/${segs.slice(depth, -1).join('/')}`))
+        out.add(`/${segs.slice(0, depth).join('/')}`)
     }
   }
   return [...out]
@@ -226,9 +251,18 @@ function liveRoutesOf(entry: TemplateDoc, idx: DocIndex, live: readonly LivePath
     const space = suffix.slice(0, suffix.lastIndexOf('/'))
     const crawled = (prefix: string): boolean =>
       live.some(p => p.path === `${prefix}${space}` || p.path.startsWith(`${prefix}${space}/`))
+    // Structural support: distinct non-asset live paths under the prefix (the most-exercised sibling actions survive
+    // the alternate-route budget instead of being evicted by lex-earlier one-off prefixes).
+    const pagePaths = [...new Set(live.filter(p => !isAssetPath(p.path)).map(p => p.path))]
+    const support = (prefix: string): number =>
+      pagePaths.filter(p => p.startsWith(`${prefix}/`)).length
     const ranked = sorted(siblingPrefixes(idx, live))
-      .map(prefix => ({ route: `${prefix}${suffix}`, same: crawled(prefix) }))
-      .sort((a, b) => Number(b.same) - Number(a.same))
+      .map(prefix => ({
+        route: `${prefix}${suffix}`,
+        same: crawled(prefix),
+        support: support(prefix),
+      }))
+      .sort((a, b) => Number(b.same) - Number(a.same) || b.support - a.support)
     if (ranked.length === 0) return UNROUTED
     const tier = ranked[0]!.same ? ROUTE_MATCH_TIER.same_space : ROUTE_MATCH_TIER.projected
     return { routes: ranked.map(r => r.route), tier }

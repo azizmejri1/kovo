@@ -15,6 +15,7 @@
  * the tools, and only the idle stall ends it. A first `complete()` with zero blueprints and no repo sweep (or no read of any
  * host sink hypothesis) is refused once with a reminder; every `AUDITOR_DRY_STREAK_NUDGE_TURNS` turns without a new
  * blueprint the host injects an emission checkpoint naming unread seeds (`code-auditor-nudges.ts`).
+ * After blueprints stream, untouched live-bound sink families are named on every live turn and refuse one `complete()`.
  *
  * Two audit tracks run interleaved: Track 1 diffs auth / tenant / role middleware across sibling handlers (AuthZ,
  * BOLA / BFLA, CWE-306) and Track 2 traces user input into SQL / template / outbound-fetch / file / command sinks. The
@@ -42,8 +43,13 @@ import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
 import { entrypointIndexLanes } from './code-auditor-entrypoint-lanes.ts'
 import {
   dryStreakNudge,
+  emittedSinkFamiliesForBlueprint,
+  FAMILY_COVERAGE_NUDGE_EVENT,
+  familyCoverageReminder,
+  foldEndpointQuery,
   isDryStreakCheckpoint,
   recordAuditorReadFile,
+  unauditedFamilyRefusal,
   unauditedHypothesisTargets,
 } from './code-auditor-nudges.ts'
 import { createContextCompactor } from './context-compactor.ts'
@@ -403,13 +409,14 @@ function serveEmitBlueprint(
   workerId: string,
   host: CodeAuditorHost,
   action: SwarmWorkerAction,
-  counter: { emitted: number },
+  counter: { emitted: number; readonly emittedFamilies: Set<string> },
 ): string {
   const vulnClass = text(action.vulnClass)
     ?.toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
   const method = text(action.method)?.toUpperCase()
-  const endpoint = text(action.endpoint)?.split('?')[0]
+  const rawEndpoint = text(action.endpoint)
+  const endpoint = foldEndpointQuery(rawEndpoint, undefined).endpoint
   const sinkFile = text(action.sinkFile)
   if (!vulnClass || !method || !/^[A-Z]+$/.test(method) || !endpoint?.startsWith('/') || !sinkFile)
     return fail(
@@ -427,10 +434,11 @@ function serveEmitBlueprint(
   const pairing = resolveEntrypointPairing(host, action, vulnClass)
   if ('error' in pairing) return pairing.error
   const line = action.sinkLine
+  const shape = foldEndpointQuery(rawEndpoint, pairing.requestShape).requestShape
   const optional = {
     ...(typeof line === 'number' && Number.isInteger(line) && line > 0 ? { sinkLine: line } : {}),
     ...(text(action.authGap) ? { authGap: text(action.authGap) } : {}),
-    ...(pairing.requestShape ? { requestShape: pairing.requestShape } : {}),
+    ...(shape ? { requestShape: shape } : {}),
     ...(pairing.oracleId ? { oracleId: pairing.oracleId } : {}),
     ...(text(action.rationale) ? { rationale: text(action.rationale) } : {}),
   }
@@ -453,6 +461,9 @@ function serveEmitBlueprint(
   }
   const { unit } = outcome
   counter.emitted += 1
+  const covered = { vulnClass, oracleId: text(action.oracleId), endpoint, sinkFile, method }
+  for (const f of emittedSinkFamiliesForBlueprint(host.knowledge, covered))
+    counter.emittedFamilies.add(f)
   host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {
     workerId,
     emitted: counter.emitted,
@@ -470,6 +481,9 @@ interface AuditorLoopState {
   prematureCompleteRefused: boolean
   /** Repo files inspected through `read_source` / `repo_search` (premature-complete + dry-streak seed filter). */
   readonly readFiles: Set<string>
+  /** Sink families covered by accepted blueprints / already reported as untouched (per-family coverage steering). */
+  readonly emittedFamilies: Set<string>
+  readonly surfacedFamilies: Set<string>
   readonly toolResultBytes: number
 }
 
@@ -491,11 +505,12 @@ async function executeAuditorAction(
   if (action.tool === COMPLETE_TOOL.name) {
     const unsearched = state.repoSearches === 0 && state.greps < AUDITOR_SWEEP_FLOOR_GREPS
     const unaudited = unauditedHypothesisTargets(host.knowledge, state.readFiles)
-    if (
-      state.emitted === 0 &&
-      (unsearched || unaudited.total > 0) &&
-      !state.prematureCompleteRefused
-    ) {
+    const zeroEmit = state.emitted === 0 && (unsearched || unaudited.total > 0)
+    // After >= 1 blueprint: one refusal while a live-bound sink family stays untouched (second complete() accepted).
+    const families = state.prematureCompleteRefused
+      ? null
+      : unauditedFamilyRefusal(host.knowledge, state)
+    if ((zeroEmit || families) && !state.prematureCompleteRefused) {
       state.prematureCompleteRefused = true
       host.onEvent('swarm.code_auditor.premature_complete_refused', {
         workerId,
@@ -503,7 +518,11 @@ async function executeAuditorAction(
         greps: state.greps,
         unauditedHypotheses: unaudited.total,
         unauditedHypothesesOverflow: unaudited.overflow,
+        ...(families
+          ? { unauditedFamilies: families.total, unauditedFamiliesOverflow: families.overflow }
+          : {}),
       })
+      if (!zeroEmit && families) return fail('PREMATURE_COMPLETE', families.reason)
       return fail(
         'PREMATURE_COMPLETE',
         [
@@ -595,6 +614,8 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     greps: 0,
     prematureCompleteRefused: false,
     readFiles: new Set<string>(),
+    emittedFamilies: new Set<string>(),
+    surfacedFamilies: new Set<string>(),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
@@ -639,10 +660,19 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
       return summary('complete')
     }
     if (windDown !== null) flushFrom = state.emitted
+    const coverage = familyCoverageReminder(host.knowledge, state)
+    if (coverage?.event)
+      host.onEvent(FAMILY_COVERAGE_NUDGE_EVENT, {
+        workerId,
+        turn,
+        emitted: state.emitted,
+        ...coverage.event,
+      })
     const live: ContextMessage = {
       role: 'user',
       content: [
         `Audit turn ${turn}: ${state.emitted} blueprint(s) streamed.`,
+        coverage?.text,
         windDown,
         nudge,
         host.blackboard.renderDigest(),
@@ -716,6 +746,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
         state.readFiles,
         turnsSinceEmit,
         state.emitted,
+        state.emittedFamilies,
       )
       nudge = checkpoint.text
       host.onEvent('swarm.code_auditor.emission_nudge', {

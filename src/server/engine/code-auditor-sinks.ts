@@ -17,6 +17,7 @@ import {
   type RepoSourceFile,
   type RepoSourceIndex,
 } from '../discovery/audit/data-access-obligations.ts'
+import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import {
   TEMPLATE_LANGUAGE_EXTS,
   TEMPLATE_SKIP_FILENAMES,
@@ -716,17 +717,50 @@ function interleaveByClass(sinks: readonly CodeAuditorSinkSite[]): CodeAuditorSi
   )
 }
 
+/** Compiled non-AuthZ sink hypothesis kind -> lexical sink class (keyed by compiler kind ids). */
+const HYPOTHESIS_SINK_CLASS: Readonly<Record<string, CodeAuditorSinkClass>> = {
+  template_expression_eval: 'template_eval',
+  dynamic_sql_query: 'sql_interpolation',
+  outbound_ssrf_sink: 'outbound_fetch',
+}
+
+type PrioritizedSinkHypothesis = Pick<CompiledSinkHypothesis, 'kind' | 'file' | 'line'>
+
+/**
+ * Route-bound compiled hypotheses (already risk-ranked) lead the lexical walk: one site per file, then the
+ * class-interleaved walk minus any `file:line` already shown, so a routed template is never buried by unrouted ones.
+ */
+function rankedSites(
+  sinks: readonly CodeAuditorSinkSite[],
+  prioritized: readonly PrioritizedSinkHypothesis[],
+): CodeAuditorSinkSite[] {
+  const seenFiles = new Set<string>()
+  const seen = new Set<string>()
+  const lead: CodeAuditorSinkSite[] = []
+  for (const h of prioritized) {
+    const sinkClass = HYPOTHESIS_SINK_CLASS[h.kind]
+    if (!sinkClass || seenFiles.has(h.file)) continue
+    seenFiles.add(h.file)
+    seen.add(`${h.file}:${h.line}`)
+    lead.push({ file: h.file, line: h.line, sinkClass })
+  }
+  return [...lead, ...interleaveByClass(sinks).filter(s => !seen.has(`${s.file}:${s.line}`))]
+}
+
 /** Compact `file:line class` render for the auditor's system prefix; empty string when nothing was found. */
-export function renderCodeAuditorSinkIndex(index: CodeAuditorSinkIndex): string {
+export function renderCodeAuditorSinkIndex(
+  index: CodeAuditorSinkIndex,
+  prioritizedHypotheses: readonly PrioritizedSinkHypothesis[] = [],
+): string {
   if (index.sinks.length === 0 && index.guardAsymmetries.length === 0) return ''
   const max = SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX
   const out: string[] = [
     `## Pre-indexed sink map ($0 static scan of ${index.filesScanned} files${index.truncated ? ', walk truncated' : ''}; ` +
       'leads only: trace input -> sink before emitting)',
   ]
-  if (index.sinks.length > 0) {
-    out.push(`### Dangerous sink call-sites (${index.sinks.length})`)
-    const ordered = interleaveByClass(index.sinks)
+  const ordered = rankedSites(index.sinks, prioritizedHypotheses)
+  if (ordered.length > 0) {
+    out.push(`### Dangerous sink call-sites (${ordered.length})`)
     out.push(...ordered.slice(0, max).map(s => `- ${s.file}:${s.line} ${s.sinkClass}`))
     if (ordered.length > max) out.push(`- …+${ordered.length - max} more (grep_source)`)
   }

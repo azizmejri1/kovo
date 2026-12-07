@@ -8,10 +8,23 @@
  * text), and the nudge cadence is a checkpoint, never a turn cap.
  */
 import {
+  AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
+  AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
+import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
+import {
+  isLiveBoundOperation,
+  requestShapeHintRank,
+} from '../discovery/audit/sink-hypothesis-slices.ts'
+import {
   AUDITOR_DRY_STREAK_NUDGE_TURNS,
   AUDITOR_NUDGE_SEED_LIMIT,
   AUDITOR_REFUSAL_TARGET_LIMIT,
 } from '../run-safety-budgets.ts'
+import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
+import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
+import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
+import type { NonAuthzOracleFamily } from '../verify/inline/non-authz-dispatch.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { PromptLane } from './prompt-budget.ts'
 import type { SwarmWorkerAction } from './swarm-worker.ts'
@@ -63,16 +76,24 @@ interface AuditorSeed {
   readonly file: string
   readonly line: number
   readonly files: readonly string[]
+  /** Compiled request shape (dispatch guards / alternate routes), rendered verbatim so the blueprint can reuse it. */
+  readonly requestShapeHint?: string
+  /** Sink family of a hypothesis seed (groups the per-family coverage reminder / refusal). */
+  readonly family?: string
 }
 
+const seedOf = (h: CompiledSinkHypothesis): AuditorSeed => ({
+  kind: h.kind,
+  operationKey: h.operationKey,
+  file: h.entrypointFile || h.file,
+  line: h.entrypointFile ? h.entrypointLine : h.line,
+  files: [h.entrypointFile, h.file].filter(Boolean),
+  ...(h.requestShapeHint ? { requestShapeHint: h.requestShapeHint } : {}),
+  family: h.family,
+})
+
 const hypothesisSeeds = (knowledge: AppKnowledgeIndex): AuditorSeed[] =>
-  knowledge.surface.sinkHypotheses.map(h => ({
-    kind: h.kind,
-    operationKey: h.operationKey,
-    file: h.entrypointFile || h.file,
-    line: h.entrypointFile ? h.entrypointLine : h.line,
-    files: [h.entrypointFile, h.file].filter(Boolean),
-  }))
+  knowledge.surface.sinkHypotheses.map(seedOf)
 
 /** Host-known Track 1 / Track 2 seeds, risk order: sink hypotheses, guard asymmetries, unverified role premises. */
 function auditorSeeds(knowledge: AppKnowledgeIndex): AuditorSeed[] {
@@ -101,7 +122,8 @@ function auditorSeeds(knowledge: AppKnowledgeIndex): AuditorSeed[] {
 }
 
 const renderSeed = (s: AuditorSeed): string =>
-  `${s.kind} ${s.operationKey || '(unnamed)'} @ ${loc(s.file, s.line)}`
+  `${s.kind} ${s.operationKey || '(unnamed)'} @ ${loc(s.file, s.line)}` +
+  (s.requestShapeHint ? ` [request shape: ${s.requestShapeHint}]` : '')
 
 const unreadSeeds = (
   seeds: readonly AuditorSeed[],
@@ -139,22 +161,35 @@ export interface DryStreakNudge {
   readonly truncated: boolean
 }
 
-/** Actionable emission checkpoint text (unread seeds cited only while zero blueprints were streamed). */
+/**
+ * Actionable emission checkpoint text: unread seeds while zero blueprints were streamed; afterwards the untouched
+ * live-bound sink families (`unauditedFamilyTargets`), else the plain checkpoint.
+ */
 export function dryStreakNudge(
   knowledge: AppKnowledgeIndex,
   readFiles: ReadonlySet<string>,
   turnsSinceEmit: number,
   emitted: number,
+  emittedFamilies: ReadonlySet<string>,
 ): DryStreakNudge {
-  if (emitted > 0)
+  if (emitted > 0) {
+    const text =
+      `Checkpoint: ${turnsSinceEmit} turns since your last blueprint (${emitted} streamed). Stream the next ` +
+      'closed trace with emit_blueprint now, switch to the other audit track, or call complete() if both tracks ' +
+      'are exhausted.'
+    const untouched = unauditedFamilyTargets(
+      knowledge,
+      readFiles,
+      emittedFamilies,
+      AUDITOR_NUDGE_SEED_LIMIT,
+    )
+    if (untouched.totalFamilies === 0) return { text, totalUnreadSeeds: 0, truncated: false }
     return {
-      text:
-        `Checkpoint: ${turnsSinceEmit} turns since your last blueprint (${emitted} streamed). Stream the next ` +
-        'closed trace with emit_blueprint now, switch to the other audit track, or call complete() if both tracks ' +
-        'are exhausted.',
-      totalUnreadSeeds: 0,
-      truncated: false,
+      text: `${text} ${renderFamilyTargets(untouched)}`,
+      totalUnreadSeeds: untouched.totalFamilies,
+      truncated: untouched.truncated,
     }
+  }
   const unread = unreadSeeds(auditorSeeds(knowledge), readFiles)
   const seeds = unread.slice(0, AUDITOR_NUDGE_SEED_LIMIT).map(renderSeed)
   const overflow = unread.length - seeds.length
@@ -174,4 +209,190 @@ export function dryStreakNudge(
     totalUnreadSeeds: unread.length,
     truncated: unread.length > AUDITOR_NUDGE_SEED_LIMIT,
   }
+}
+
+/** `METHOD /path` of a structured operation key (`http:POST /a`, `server_action:POST /p#action:x` -> `POST /a`, `POST /p`). */
+export const operationRouteKey = (operationKey: string): string =>
+  (operationKey.replace(/^[a-z_]+:/, '').split('#')[0] ?? '').trim()
+
+/** Runtime custody family -> compiled sink family (keyed by the `NON_AUTHZ_ORACLE_FAMILY` value ids, no vocabulary). */
+const CUSTODY_SINK_FAMILY: Readonly<Partial<Record<NonAuthzOracleFamily, string>>> = {
+  compute_expr: 'expression_eval',
+  query_differential: 'query_injection',
+  timing_dose: 'query_injection',
+  oob_custody: 'outbound_ssrf',
+}
+
+const classSinkFamily = (label: string | undefined): string | undefined => {
+  if (!label) return undefined
+  const key = label.trim().toLowerCase()
+  if (normalizeComputeExprAlias(key) !== null) return 'expression_eval'
+  if (isMissingAuthClass(key)) return 'authentication'
+  return Object.hasOwn(NON_AUTHZ_ORACLE_FAMILY, key)
+    ? CUSTODY_SINK_FAMILY[NON_AUTHZ_ORACLE_FAMILY[key]!]
+    : undefined
+}
+
+/**
+ * Compiled sink families an accepted blueprint covers: every hypothesis sharing its sink file (sink or entrypoint)
+ * or its `METHOD /path` route, plus the family its vulnClass / oracleId routes to through the runtime oracle tables.
+ */
+export function emittedSinkFamiliesForBlueprint(
+  knowledge: AppKnowledgeIndex,
+  bp: {
+    readonly vulnClass: string
+    readonly oracleId?: string
+    readonly endpoint: string
+    readonly sinkFile: string
+    readonly method?: string
+  },
+): readonly string[] {
+  const sink = new Set([normPath(bp.sinkFile)])
+  const route = bp.method ? `${bp.method.toUpperCase()} ${bp.endpoint}` : undefined
+  const out = new Set<string>()
+  for (const h of knowledge.surface.sinkHypotheses)
+    if (
+      wasRead(sink, h.file) ||
+      wasRead(sink, h.entrypointFile) ||
+      operationRouteKey(h.operationKey) === route
+    )
+      out.add(h.family)
+  for (const label of [bp.vulnClass, bp.oracleId]) {
+    const family = classSinkFamily(label)
+    if (family) out.add(family)
+  }
+  return [...out]
+}
+
+/**
+ * Live-bound sink families the auditor has not touched (no blueprint of the family, none of its hypotheses' files
+ * read), in surface order. Each shown family carries its riskiest hypothesis plus its best concrete dispatch-guarded
+ * one when distinct; at most `limit` families are shown (`overflow` / `truncated` count the rest, never silent).
+ */
+export function unauditedFamilyTargets(
+  knowledge: AppKnowledgeIndex,
+  readFiles: ReadonlySet<string>,
+  emittedFamilies: ReadonlySet<string>,
+  limit: number,
+) {
+  const byFamily = new Map<string, CompiledSinkHypothesis[]>()
+  for (const h of knowledge.surface.sinkHypotheses)
+    if (isLiveBoundOperation(h.operationKey))
+      byFamily.set(h.family, [...(byFamily.get(h.family) ?? []), h])
+  const untouched = [...byFamily].filter(
+    ([family, hs]) =>
+      !emittedFamilies.has(family) &&
+      !hs.some(h => wasRead(readFiles, h.file) || wasRead(readFiles, h.entrypointFile)),
+  )
+  const shownGroups = untouched.slice(0, Math.max(0, limit))
+  const seeds = shownGroups.flatMap(([, hs]) => {
+    // Surface order is already risk-ranked within a family: the first member is the riskiest.
+    const pair = [hs[0], hs.find(h => requestShapeHintRank(h.requestShapeHint) === 2)]
+    return pair
+      .filter((h, i): h is CompiledSinkHypothesis => !!h && pair.indexOf(h) === i)
+      .map(seedOf)
+  })
+  const overflow = untouched.length - shownGroups.length
+  return {
+    families: shownGroups.map(([family]) => family),
+    totalFamilies: untouched.length,
+    seeds,
+    shown: shownGroups.length,
+    overflow,
+    truncated: overflow > 0,
+  }
+}
+
+type FamilyTargets = ReturnType<typeof unauditedFamilyTargets>
+
+const renderFamilyTargets = (t: FamilyTargets): string =>
+  `Unaudited live-bound sink families: ${t.families
+    .map(
+      f =>
+        `${f} (${t.seeds
+          .filter(s => s.family === f)
+          .map(renderSeed)
+          .join('; ')})`,
+    )
+    .join(
+      ', ',
+    )}${t.overflow > 0 ? ` …+${t.overflow} more via repo_search kinds [sink_hypothesis]` : ''}. ` +
+  'Read their entrypoint / sink files and emit_blueprint for each closed trace.'
+
+/** Per-family coverage steering state the auditor loop tracks. */
+export interface FamilyCoverageState {
+  readonly emitted: number
+  readonly readFiles: ReadonlySet<string>
+  /** Sink families covered by accepted blueprints (`emittedSinkFamiliesForBlueprint`). */
+  readonly emittedFamilies: ReadonlySet<string>
+  /** Untouched families already reported on `swarm.code_auditor.family_coverage_nudge`. */
+  readonly surfacedFamilies: Set<string>
+}
+
+export const FAMILY_COVERAGE_NUDGE_EVENT = 'swarm.code_auditor.family_coverage_nudge'
+
+/**
+ * Live-turn coverage reminder (null below `AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS` streamed blueprints or when every
+ * live-bound family is touched). `event` is set only when the shown set names a newly surfaced family.
+ */
+export function familyCoverageReminder(
+  knowledge: AppKnowledgeIndex,
+  state: FamilyCoverageState,
+): { readonly text: string; readonly event: Readonly<Record<string, unknown>> | null } | null {
+  if (state.emitted < AUDITOR_UNAUDITED_FAMILY_TRIGGER_EMITS) return null
+  const t = unauditedFamilyTargets(
+    knowledge,
+    state.readFiles,
+    state.emittedFamilies,
+    AUDITOR_UNAUDITED_FAMILY_REMINDER_MAX,
+  )
+  if (t.totalFamilies === 0) return null
+  const fresh = t.families.filter(f => !state.surfacedFamilies.has(f))
+  for (const f of fresh) state.surfacedFamilies.add(f)
+  const event = fresh.length
+    ? {
+        untouchedFamilies: t.totalFamilies,
+        shownFamilies: t.shown,
+        overflow: t.overflow,
+        truncated: t.truncated,
+      }
+    : null
+  return { text: renderFamilyTargets(t), event }
+}
+
+/**
+ * Per-family one-shot premature `complete()` refusal reason after >= 1 blueprint: non-null while a live-bound sink
+ * family stays untouched (top `AUDITOR_REFUSAL_TARGET_LIMIT` families rendered; `overflow` counts the rest).
+ */
+export function unauditedFamilyRefusal(
+  knowledge: AppKnowledgeIndex,
+  state: FamilyCoverageState,
+): { readonly total: number; readonly overflow: number; readonly reason: string } | null {
+  if (state.emitted === 0) return null
+  const t = unauditedFamilyTargets(
+    knowledge,
+    state.readFiles,
+    state.emittedFamilies,
+    AUDITOR_REFUSAL_TARGET_LIMIT,
+  )
+  if (t.totalFamilies === 0) return null
+  const reason =
+    `${state.emitted} blueprint(s) streamed but ${t.totalFamilies} live-bound sink family(ies) were never audited. ` +
+    `${renderFamilyTargets(t)} Then call complete() again.`
+  return { total: t.totalFamilies, overflow: t.overflow, reason }
+}
+
+/**
+ * Fold an endpoint's raw `?k=v` query (never silently dropped) into the blueprint request shape as `query <raw>`,
+ * unless the shape already carries it. The endpoint itself stays normalized without the query.
+ */
+export function foldEndpointQuery(
+  rawEndpoint: string | undefined,
+  requestShape: string | undefined,
+): { readonly endpoint: string | undefined; readonly requestShape: string | undefined } {
+  const q = rawEndpoint?.indexOf('?') ?? -1
+  const endpoint = q >= 0 ? rawEndpoint!.slice(0, q) : rawEndpoint
+  const rawQuery = q >= 0 ? rawEndpoint!.slice(q + 1).trim() : ''
+  if (!rawQuery || requestShape?.includes(rawQuery)) return { endpoint, requestShape }
+  return { endpoint, requestShape: [requestShape, `query ${rawQuery}`].filter(Boolean).join('; ') }
 }

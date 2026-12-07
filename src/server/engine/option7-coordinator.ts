@@ -16,7 +16,11 @@ import {
   resolveV9GlobalTurnBudget,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
 } from '../run-safety-budgets.ts'
-import { buildAppKnowledgeIndex, type AppKnowledgeStaticSurface } from './app-knowledge-index.ts'
+import {
+  buildAppKnowledgeIndex,
+  type AppKnowledgeIndex,
+  type AppKnowledgeStaticSurface,
+} from './app-knowledge-index.ts'
 import { autorizeLiveWireAnomalies, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
@@ -438,7 +442,7 @@ class SwarmEngineSession implements Option7ToolContext {
         executeTool,
         transcript,
         blackboard,
-        codeAuditor: this.codeAuditorLaunch(turnDriverFor),
+        codeAuditor: this.codeAuditorLaunch(turnDriverFor, knowledge.surface.sinkHypotheses),
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,
@@ -536,23 +540,28 @@ class SwarmEngineSession implements Option7ToolContext {
    */
   private codeAuditorLaunch(
     turnDriverFor: (role: 'reasoning', toolNames: readonly string[]) => CodeAuditorTurnDriver,
+    sinkHypotheses: AppKnowledgeIndex['surface']['sinkHypotheses'],
   ): { driver: CodeAuditorTurnDriver; toolNames: readonly string[] } | null {
     if (!this.whiteBox) return null
     const toolNames = assertCodeAuditorToolSurface(
       codeAuditorToolNames({ code_graph: this.activeToolNames.includes('code_graph') }),
     )
-    return { driver: this.withSinkIndex(turnDriverFor('reasoning', toolNames)), toolNames }
+    return { driver: this.withSinkIndex(turnDriverFor('reasoning', toolNames), sinkHypotheses), toolNames }
   }
 
   /** Run-level stop (abort / deadline / budget) behind an empty turn; `request_aborted` for a stage-scoped abort. */
   /**
    * White-box only: one `$0` deterministic pre-scan of the repo (dangerous sink call-sites + sibling auth-guard
    * asymmetry, `file:line class` only) appended to the Code Auditor's byte-stable system prefix (hunters never see it).
+   * Risk-ranked compiled sink hypotheses lead the lexical walk sites so routed template sinks are never buried.
    */
-  private withSinkIndex(driver: CodeAuditorTurnDriver): CodeAuditorTurnDriver {
+  private withSinkIndex(
+    driver: CodeAuditorTurnDriver,
+    sinkHypotheses: AppKnowledgeIndex['surface']['sinkHypotheses'],
+  ): CodeAuditorTurnDriver {
     const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
     const index = buildCodeAuditorSinkIndex(repoDir)
-    const rendered = renderCodeAuditorSinkIndex(index)
+    const rendered = renderCodeAuditorSinkIndex(index, sinkHypotheses)
     this.deps.onEvent?.('swarm.code_auditor.sink_index', `Code Auditor sink index (${index.sinks.length} sink(s))`, {
       sinks: index.sinks.length,
       guardAsymmetries: index.guardAsymmetries.length,

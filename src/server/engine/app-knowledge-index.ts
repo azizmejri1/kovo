@@ -181,12 +181,20 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
   // Sink hypotheses lead the index (risk-ranked): kernel leads with the sink `file:line`, never findings.
   for (const h of surface.sinkHypotheses) {
     const params = h.unboundParams.length > 0 ? ` unbound=${h.unboundParams.join(',')}` : ''
+    // Entrypoint, guarded sibling and dispatch-guard request shape reach architectureMap + repo_search verbatim.
+    const distinctEntry =
+      h.entrypointFile && (h.entrypointFile !== h.file || h.entrypointLine !== h.line)
+    const entry = distinctEntry ? ` entry=${h.entrypointFile}:${h.entrypointLine}` : ''
+    const sibling = h.guardedSibling ? ` [guarded sibling: ${h.guardedSibling}]` : ''
+    const shape = h.requestShapeHint ? ` [request shape: ${h.requestShapeHint}]` : ''
     drafts.push({
       id: `sink:${h.id}`,
       kind: 'sink_hypothesis',
       module: routeModuleOf(h.operationKey),
       ...at(h.file, h.line),
-      summary: `${h.kind} ${h.operationKey} hops=${h.hops}${params} oracle=${h.suggestedOracle}: ${h.summary}`,
+      summary:
+        `${h.kind} ${h.operationKey}${entry} hops=${h.hops}${params} oracle=${h.suggestedOracle}: ` +
+        `${h.summary}${sibling}${shape}`,
     })
   }
   for (const r of input.routes) {
@@ -608,7 +616,13 @@ function surfaceRolePremises(
 export function orderSinkHypothesesByFamilyDiversity<
   T extends Pick<
     CompiledSinkHypothesis,
-    'id' | 'family' | 'hops' | 'unboundParams' | 'operationKey'
+    | 'id'
+    | 'family'
+    | 'hops'
+    | 'unboundParams'
+    | 'operationKey'
+    | 'requestShapeHint'
+    | 'routeMatchTier'
   >,
 >(hs: readonly T[]): T[] {
   const groups = hs.map(h => ({

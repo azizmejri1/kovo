@@ -11,7 +11,7 @@ import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-
 import { isPublicOrStaticAssetPath } from '../invariant-runtime-parity.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
-import { sinkHypothesisLane } from './code-auditor-nudges.ts'
+import { operationRouteKey, sinkHypothesisLane } from './code-auditor-nudges.ts'
 import type { PromptLane } from './prompt-budget.ts'
 
 const at = (file: string | undefined, line: number | undefined): string =>
@@ -46,10 +46,6 @@ function missingAuthAnomaly(h: CompiledSinkHypothesis): string {
     .filter(Boolean)
     .join(' ')
 }
-
-/** `METHOD /path` of a structured operation key (`http:POST /a`, `server_action:POST /p#action:x` -> `POST /a`, `POST /p`). */
-const operationRouteKey = (operationKey: string): string =>
-  (operationKey.replace(/^[a-z_]+:/, '').split('#')[0] ?? '').trim()
 
 /** Routes a structured lead already targets: guard-asymmetry entries and compiled sink hypotheses (`METHOD /path`). */
 function leadTargetedRoutes(knowledge: AppKnowledgeIndex): ReadonlySet<string> {
@@ -131,6 +127,7 @@ export function entrypointIndexLanes(knowledge: AppKnowledgeIndex): PromptLane[]
       op => `graphql ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field} @ ${op.mount}`,
     ),
   ]
+  // Tier 1 (sink hypotheses + unpremised anomalies) fills before the tier-2 static inventories can crowd it out.
   return [
     sinkHypothesisLane(knowledge),
     {
@@ -142,21 +139,21 @@ export function entrypointIndexLanes(knowledge: AppKnowledgeIndex): PromptLane[]
     },
     {
       id: 'auditor_http_mutations',
-      priority: 1,
+      priority: 2,
       header: `## Mutating HTTP routes, lead-targeted first (Track 1 seeds) (${mutations.length})`,
       items: mutations,
       reach: 'repo_search kinds [static_route]',
     },
     {
       id: 'auditor_server_actions',
-      priority: 1,
+      priority: 2,
       header: `## Server Actions: export -> Next-Action id (${actions.length})`,
       items: actions,
       reach: 'repo_search kinds [server_action]',
     },
     {
       id: 'auditor_rpc_operations',
-      priority: 1,
+      priority: 2,
       header: `## tRPC / GraphQL operations (${operations.length})`,
       items: operations,
       reach: 'repo_search kinds [live_route, sdl_operation]',
