@@ -5,8 +5,9 @@
  *   - the confirmed terminal's HTTP method (read vs. state-changing effect);
  *   - receipt privilege provenance (`requiredRole` / `resourceTenant` => an authenticated actor, `PR:L`);
  *   - receipt tenant provenance (`resourceTenant` => the effect crossed a tenant authority, `S:C` on tenancy classes);
- *   - data sensitivity typed by the confirmation kernel's own key vocabulary (`effect-typing.ts`
- *     `SENSITIVE_DATA_KEY_RE` / `SESSION_TOK_RE`) over the verified class tokens.
+ *   - the confirmed effect's data class (`carrier` / `sensitive` / `metadata`), taken from typed host provenance
+ *     (`effectDataClass`) when the confirmer supplies it, else from the registered taxonomy alias the kernel verified
+ *     (`CLASS_DATA_DEFAULTS`, an exact-key table). No English word-list matching ever runs over the class label.
  * Worker-asserted provenance fields can only LOWER a score (PR:N -> PR:L), so they never inflate severity.
  * Unmapped classes return `null`: the finding keeps its producer severity and stays visibly uncalibrated.
  */
@@ -17,8 +18,13 @@ import {
   type CvssV31Components,
   type CvssV31Severity,
 } from '../../shared/cvss-v31.ts'
-import { lookupVulnTaxonomy } from '../../vuln-taxonomy.ts'
-import { SENSITIVE_DATA_KEY_RE, SESSION_TOK_RE } from '../kernel/oracles/effect-typing.ts'
+import { lookupVulnTaxonomy, vulnTaxonomyKey } from '../../vuln-taxonomy.ts'
+
+/**
+ * Data class of a confirmed terminal effect: a session / bearer carrier (account-takeover grade), sensitive data
+ * (secrets, credentials, financial fields), or plain record metadata.
+ */
+export type EffectDataClass = 'carrier' | 'sensitive' | 'metadata'
 
 export interface VerifiedCvssInput {
   /** Kernel-verified vulnerability class (receipt `verification.vulnClass`, else the outcome class). */
@@ -29,6 +35,8 @@ export interface VerifiedCvssInput {
   readonly authenticatedActor: boolean
   /** Receipt provenance: the confirmed effect landed on a resource of another tenant. */
   readonly crossTenant: boolean
+  /** Typed host provenance: the confirmer's structural data class of the effect (overrides the class default). */
+  readonly effectDataClass?: EffectDataClass
 }
 
 export interface VerifiedCvss31 {
@@ -40,9 +48,9 @@ export interface VerifiedCvss31 {
 
 interface ProfileContext {
   readonly write: boolean
-  /** A verified class token names sensitive data (secrets, credentials, financial fields). */
+  /** The effect's data class is sensitive (secrets, credentials, financial fields). */
   readonly sensitive: boolean
-  /** A verified class token names a session / bearer carrier (account-takeover grade). */
+  /** The effect's data class is a session / bearer carrier (account-takeover grade). */
   readonly carrier: boolean
   readonly authenticatedActor: boolean
   readonly crossTenant: boolean
@@ -138,11 +146,25 @@ const CLASS_PROFILES: Readonly<Record<string, Profile>> = {
   prompt_injection: () => ({ PR: 'L', C: 'L', I: 'L' }),
 }
 
-const classTokens = (vulnClass: string): string[] =>
-  vulnClass
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
+/**
+ * Registered taxonomy aliases (exact normalized keys, see `vulnTaxonomyKey`) whose verified class itself names the
+ * effect's data class. Every other registered class defaults to `metadata`.
+ */
+export const CLASS_DATA_DEFAULTS: Readonly<Record<string, EffectDataClass>> = Object.freeze({
+  cross_tenant_secret_read: 'sensitive',
+  secret_disclosure: 'sensitive',
+  secret_disclosed: 'sensitive',
+  secret_leak: 'sensitive',
+})
+
+const effectDataClassOf = (input: VerifiedCvssInput): EffectDataClass => {
+  if (input.effectDataClass) return input.effectDataClass
+  const key = vulnTaxonomyKey(input.vulnClass)
+  return (
+    (key !== null && Object.hasOwn(CLASS_DATA_DEFAULTS, key) && CLASS_DATA_DEFAULTS[key]) ||
+    'metadata'
+  )
+}
 
 /**
  * Derive the deterministic CVSS v3.1 base vector + score of a kernel-confirmed finding, or `null` when its class has
@@ -152,11 +174,11 @@ export function deriveVerifiedCvss31(input: VerifiedCvssInput): VerifiedCvss31 |
   const entry = lookupVulnTaxonomy(input.vulnClass)
   const profile = entry ? CLASS_PROFILES[entry.id] : undefined
   if (!profile) return null
-  const tokens = classTokens(input.vulnClass)
+  const dataClass = effectDataClassOf(input)
   const ctx: ProfileContext = {
     write: !READ_ONLY_METHODS.has(input.method.trim().toUpperCase()),
-    sensitive: tokens.some(t => SENSITIVE_DATA_KEY_RE.test(t)),
-    carrier: tokens.some(t => SESSION_TOK_RE.test(t)),
+    sensitive: dataClass === 'sensitive',
+    carrier: dataClass === 'carrier',
     authenticatedActor: input.authenticatedActor,
     crossTenant: input.crossTenant,
   }

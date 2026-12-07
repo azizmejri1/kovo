@@ -37,7 +37,7 @@ import {
   type Store,
 } from '../store.ts'
 import type { SeamTrace } from '../core/ports/run-graph.ts'
-import { deriveVerifiedCvss31 } from './cvss-v31.ts'
+import { deriveVerifiedCvss31, type EffectDataClass } from './cvss-v31.ts'
 
 export type ConfirmedOutcomeKind = 'kernel' | 'script_proof' | 'matrix_tenancy' | 'corroborated'
 
@@ -77,6 +77,8 @@ interface ConfirmedOutcomeBase {
    */
   readonly opId?: string
   readonly vulnClass: string
+  /** Host-typed data class of the confirmed effect (structural confirmer provenance; feeds CVSS calibration). */
+  readonly effectDataClass?: EffectDataClass
   readonly sourceOrigins: readonly string[]
   readonly finding: ConfirmedFindingCopy
   /** Durable receipt artifact (JSON-serialized by the sink under a per-kind `<prefix>:<findingId>` key). */
@@ -336,8 +338,8 @@ function resolveFindingAttribution(
 
 /**
  * C27-E01: attach the deterministic CVSS v3.1 vector/score of a confirmed outcome and calibrate its severity to the
- * CVSS band. Inputs are host-verified only (kernel class, terminal method, receipt role/tenant provenance); an
- * unmapped class keeps the producer severity uncalibrated.
+ * CVSS band. Inputs are host-verified only (kernel class, terminal method, receipt role/tenant provenance, typed
+ * effect data class); an unmapped class keeps the producer severity uncalibrated.
  */
 function calibrateFindingCvss(
   outcome: ConfirmedOutcome,
@@ -352,6 +354,7 @@ function calibrateFindingCvss(
     method: receipt.target?.method || outcome.method,
     authenticatedActor: Boolean(receipt.requiredRole || receipt.resourceTenant),
     crossTenant: Boolean(receipt.resourceTenant),
+    ...(outcome.effectDataClass ? { effectDataClass: outcome.effectDataClass } : {}),
   })
   if (!cvss) return outcome.finding
   trace?.count('finding.cvss_v31.calibrated')

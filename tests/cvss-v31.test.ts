@@ -19,8 +19,13 @@ import {
 import { createSeamTrace } from '../src/server/core/ports/run-graph.ts'
 import { buildSarifLog, type SarifFindingInput } from '../src/server/sarif-export.ts'
 import { Store } from '../src/server/store.ts'
-import { deriveVerifiedCvss31, type VerifiedCvssInput } from '../src/server/verify/cvss-v31.ts'
+import {
+  CLASS_DATA_DEFAULTS,
+  deriveVerifiedCvss31,
+  type VerifiedCvssInput,
+} from '../src/server/verify/cvss-v31.ts'
 import { createFindingSink, type ConfirmedOutcome } from '../src/server/verify/finding-sink.ts'
+import { lookupVulnTaxonomy, vulnTaxonomyKey } from '../src/vuln-taxonomy.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 import { withEnv } from './helpers/with-env.ts'
 
@@ -204,6 +209,53 @@ test('deriveVerifiedCvss31: every true critical/high class scores >= 7.0', () =>
   }
 })
 
+test('deriveVerifiedCvss31: data class comes from typed provenance or the registered alias, never label words', () => {
+  for (const [key, dataClass] of Object.entries(CLASS_DATA_DEFAULTS)) {
+    assert.equal(vulnTaxonomyKey(key), key, `${key} is a registered, normalized taxonomy key`)
+    assert.ok(
+      deriveVerifiedCvss31({
+        vulnClass: key,
+        method: 'GET',
+        authenticatedActor: true,
+        crossTenant: false,
+      }),
+    )
+    assert.notEqual(dataClass, 'metadata', `${key}: metadata is the implicit default`)
+  }
+  // Registered aliases whose label merely contains data-ish words stay metadata without typed provenance.
+  for (const vulnClass of [
+    'internal_token_exfiltration',
+    'ledger_overcredit',
+    'cross_tenant_admin_takeover',
+  ]) {
+    assert.ok(lookupVulnTaxonomy(vulnClass), vulnClass)
+    assert.equal(Object.hasOwn(CLASS_DATA_DEFAULTS, vulnClass), false, vulnClass)
+  }
+  const crossTenantWrite = {
+    vulnClass: 'bola',
+    method: 'PATCH',
+    authenticatedActor: true,
+    crossTenant: true,
+  }
+  assert.equal(verified(crossTenantWrite).score, 5.0)
+  const takeover = verified({ ...crossTenantWrite, effectDataClass: 'carrier' })
+  assert.equal(takeover.vector, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N')
+  assert.equal(takeover.score, 8.1)
+  const sensitiveRead = verified({
+    vulnClass: 'bola',
+    crossTenant: true,
+    effectDataClass: 'sensitive',
+  })
+  assert.equal(sensitiveRead.score, 7.7)
+  const typedMetadata = verified({
+    vulnClass: 'cross_tenant_secret_read',
+    crossTenant: true,
+    effectDataClass: 'metadata',
+  })
+  assert.equal(typedMetadata.score, 5.0, 'typed provenance overrides the class default')
+  assert.equal(verified({ vulnClass: 'Cross-Tenant Secret Read', crossTenant: true }).score, 7.7)
+})
+
 test('deriveVerifiedCvss31: unmapped classes stay uncalibrated', () => {
   assert.equal(
     deriveVerifiedCvss31({
@@ -340,6 +392,21 @@ test('FindingSink.confirm calibrates from outcome fields when an untyped produce
   const row = findingOf(ref.findingId)
   assert.equal(row?.cvssVector, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N')
   assert.equal(row?.severity, 'medium')
+})
+
+test('FindingSink.confirm threads the typed effect data class into calibration', async t => {
+  const { sink, findingOf } = await sinkHarness(t)
+  const ref = sink.confirm({
+    ...writeOutcome(
+      'bola',
+      { requiredRole: 'member', resourceTenant: 'org_b' },
+      '/api/sessions/s_1',
+    ),
+    effectDataClass: 'carrier',
+  })
+  const row = findingOf(ref.findingId)
+  assert.equal(row?.cvssVector, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N')
+  assert.equal(row?.severity, 'high')
 })
 
 function sarifFinding(overrides: Partial<SarifFindingInput>): SarifFindingInput {
