@@ -160,6 +160,34 @@ describe('OSS corpus cohort firewall', () => {
     assert.equal(twin.cohort, 'clean_twin')
   })
 
+  it('keeps permanent held-out provenance so graduated repos never re-enter train or clean_twin', () => {
+    const m = manifestAt(100)
+    corpus.pinCohort(m, 'acme/sealed-app', 'held_out_sealed')
+    const graduated = corpus.pinCohort(m, 'acme/sealed-app', 'graduated_eval')
+    assert.equal(graduated.wasHeldOut, true)
+    assert.throws(() => corpus.pinCohort(m, 'acme/sealed-app', 'train'), /cohort firewall/)
+    assert.equal(m.repos['acme/sealed-app'].cohort, 'graduated_eval')
+
+    assert.equal(
+      corpus.assignRepo(m, 'acme/cve-app', { cve: true, env: SALT_ENV }).wasHeldOut,
+      true,
+    )
+    corpus.pinCohort(m, 'acme/cve-app', 'graduated_eval')
+    assert.throws(() => corpus.pinCohort(m, 'acme/cve-app', 'clean_twin'), /cohort firewall/)
+    assert.equal(corpus.pinCohort(m, 'acme/cve-app', 'graduated_eval').wasHeldOut, true)
+
+    // Legacy manifests: a graduated_eval entry without the marker still cannot be demoted.
+    m.repos['acme/legacy-grad'] = { cohort: 'graduated_eval', pinned: true }
+    assert.throws(() => corpus.pinCohort(m, 'acme/legacy-grad', 'train'), /cohort firewall/)
+    // The marker survives a manifest round-trip and is backfilled for held-out entries on load.
+    const path = join(ROOT, 'provenance-manifest.json')
+    m.repos['acme/legacy-sealed'] = { cohort: 'held_out_sealed' }
+    writeFileSync(path, JSON.stringify(m))
+    const loaded = corpus.loadManifest(path)
+    assert.equal(loaded.repos['acme/sealed-app'].wasHeldOut, true)
+    assert.equal(loaded.repos['acme/legacy-sealed'].wasHeldOut, true)
+  })
+
   it('defaults the standalone Flash budget to $8.00 / 30m with a $10.00 / 45m ceiling', () => {
     assert.deepEqual(corpus.resolveFlashBudget(), {
       usdPerRepo: 8,

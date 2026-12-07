@@ -10,7 +10,9 @@
  *
  * Firewall (fail-closed): offline code-review audits (gap-analysis / fix-diff authoring) refuse any
  * `held_out_*` repo and any repo not yet in the manifest; a held-out repo can only be promoted to
- * `graduated_eval`, never re-pinned into `train` / `clean_twin`.
+ * `graduated_eval`, never re-pinned into `train` / `clean_twin`. Held-out provenance is permanent: any
+ * repo ever assigned/pinned held-out carries `wasHeldOut: true` across every later pin, and neither it
+ * nor any `graduated_eval` repo can be demoted into `train` / `clean_twin`.
  *
  * Standalone Flash scan budget (documented pool config): `$8.00/repo` default, `$10.00/repo` ceiling,
  * 30m default / 45m ceiling. Requests above a ceiling fail fast; they are never silently clamped.
@@ -44,6 +46,10 @@ const STATE_DIR = process.env.KOVO_STATE_DIR || join(homedir(), '.config', 'kovo
 const DEFAULT_MANIFEST = join(STATE_DIR, 'oss-corpus-manifest.json')
 
 export const isHeldOut = cohort => HELD_OUT_COHORTS.has(cohort)
+/** Cohorts a held-out (or graduated) repo must never be (re-)pinned into. */
+const TRAINING_COHORTS = new Set(['train', 'clean_twin'])
+/** Permanent held-out provenance: currently held-out, or marked as ever held-out. */
+const hasHeldOutProvenance = entry => isHeldOut(entry?.cohort) || entry?.wasHeldOut === true
 
 /** Canonical lower-case `owner/name` (or bare `name`) slug; anything else fails fast. */
 export function normalizeSlug(raw) {
@@ -80,6 +86,9 @@ export function loadManifest(path) {
   for (const [slug, entry] of Object.entries(raw.repos)) {
     if (!isObj(entry) || !COHORTS.includes(entry.cohort))
       throw fail(`corrupt corpus manifest: repo ${normalizeSlug(slug)} has no valid cohort`, 2)
+    if ('wasHeldOut' in entry && entry.wasHeldOut !== true)
+      throw fail(`corrupt corpus manifest: repo ${normalizeSlug(slug)} has invalid wasHeldOut`, 2)
+    if (isHeldOut(entry.cohort)) entry.wasHeldOut = true
   }
   const pct = raw.heldOutPct
   const heldOutPct = Number.isInteger(pct) && pct >= 0 && pct <= 100 ? pct : DEFAULT_HELD_OUT_PCT
@@ -121,19 +130,27 @@ export function assignRepo(
     cohort = heldOut ? (cve ? 'held_out_cve' : 'held_out_sealed') : 'train'
   }
   const entry = { cohort, assignedAt: new Date().toISOString() }
+  if (isHeldOut(cohort)) entry.wasHeldOut = true
   if (cleanTwinOf) entry.cleanTwinOf = normalizeSlug(cleanTwinOf)
   manifest.repos[slug] = entry
   return { slug, ...entry, created: true }
 }
 
-/** Explicit cohort pin; held-out repos may only graduate to `graduated_eval`. */
+/**
+ * Explicit cohort pin; held-out repos may only graduate to `graduated_eval`, and a repo with held-out
+ * provenance (`wasHeldOut`) or in `graduated_eval` can never be demoted into `train` / `clean_twin`.
+ */
 export function pinCohort(manifest, rawSlug, cohort) {
   const slug = normalizeSlug(rawSlug)
   if (!COHORTS.includes(cohort)) throw fail(`--cohort must be ${COHORTS.join('|')}`)
   const prev = manifest.repos[slug]
   if (prev && isHeldOut(prev.cohort) && !isHeldOut(cohort) && cohort !== 'graduated_eval')
     throw fail(`cohort firewall: a held-out repo can only graduate to graduated_eval`)
+  const sealedProvenance = hasHeldOutProvenance(prev) || prev?.cohort === 'graduated_eval'
+  if (sealedProvenance && TRAINING_COHORTS.has(cohort))
+    throw fail(`cohort firewall: a held-out or graduated repo can never re-enter ${cohort}`)
   const entry = { ...prev, cohort, pinned: true, assignedAt: new Date().toISOString() }
+  if (hasHeldOutProvenance(prev) || isHeldOut(cohort)) entry.wasHeldOut = true
   manifest.repos[slug] = entry
   return { slug, ...entry }
 }
