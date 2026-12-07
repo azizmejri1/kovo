@@ -42,8 +42,10 @@ import {
 import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
 import { entrypointIndexLanes } from './code-auditor-entrypoint-lanes.ts'
 import {
+  coLocatedHypothesesForBlueprint,
   dryStreakNudge,
   emittedSinkFamiliesForBlueprint,
+  emittedTargetsOf,
   FAMILY_COVERAGE_NUDGE_EVENT,
   familyCoverageReminder,
   foldEndpointQuery,
@@ -52,6 +54,7 @@ import {
   recordEmittedTargets,
   unauditedFamilyRefusal,
   unauditedHypothesisTargets,
+  type EmittedFamilyTargets,
 } from './code-auditor-nudges.ts'
 import { createContextCompactor } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
@@ -412,7 +415,7 @@ function serveEmitBlueprint(
   workerId: string,
   host: CodeAuditorHost,
   action: SwarmWorkerAction,
-  counter: Pick<AuditorLoopState, 'emitted' | 'emittedFamilies' | 'emittedFiles' | 'emittedRoutes'>,
+  counter: AuditorLoopState,
 ): string {
   const vulnClass = text(action.vulnClass)
     ?.toLowerCase()
@@ -464,17 +467,30 @@ function serveEmitBlueprint(
   }
   const { unit } = outcome
   counter.emitted += 1
-  const covered = { vulnClass, oracleId: text(action.oracleId), endpoint, sinkFile, method }
-  for (const f of emittedSinkFamiliesForBlueprint(host.knowledge, covered))
-    counter.emittedFamilies.add(f)
-  recordEmittedTargets(counter, { sinkFile, method, endpoint })
+  const proofPath = text(action.proofPath)
+  const covered = { vulnClass, oracleId: pairing.oracleId, proofPath, endpoint, sinkFile, method }
+  const families = emittedSinkFamiliesForBlueprint(host.knowledge, covered)
+  for (const f of families) counter.emittedFamilies.add(f)
+  recordEmittedTargets(counter, { sinkFile, method, endpoint, families }, host.knowledge)
+  const coLocated = coLocatedHypothesesForBlueprint(
+    host.knowledge,
+    covered,
+    emittedTargetsOf(counter),
+    families,
+  )
   host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {
     workerId,
     emitted: counter.emitted,
     vulnClass,
     module: unit.module,
   })
-  return ok({ enqueued: true, unit: unit.module, emitted: counter.emitted })
+  return ok({
+    enqueued: true,
+    unit: unit.module,
+    emitted: counter.emitted,
+    ...(coLocated.items.length > 0 ? { coLocatedHypotheses: coLocated.items } : {}),
+    ...(coLocated.overflow > 0 ? { coLocatedOverflow: coLocated.overflow } : {}),
+  })
 }
 
 interface AuditorLoopState {
@@ -491,6 +507,9 @@ interface AuditorLoopState {
   /** Accepted blueprints' sink files / `METHOD /path` routes (residual dispatch-guarded sink coverage). */
   readonly emittedFiles: Set<string>
   readonly emittedRoutes: Set<string>
+  /** Family-scoped emitted targets + co-located files read only around another family's emit. */
+  readonly emittedByFamily: Map<string, EmittedFamilyTargets>
+  readonly pendingSiblingReads: Set<string>
   readonly toolResultBytes: number
 }
 
@@ -503,7 +522,7 @@ async function executeAuditorAction(
   if (action.tool === EMIT_BLUEPRINT_TOOL.name)
     return serveEmitBlueprint(workerId, host, action, state)
   if (action.tool === READ_SOURCE_TOOL.name || action.tool === REPO_SEARCH_TOOL.name)
-    recordAuditorReadFile(state.readFiles, action)
+    recordAuditorReadFile(state.readFiles, action, state.pendingSiblingReads)
   if (action.tool === REPO_SEARCH_TOOL.name) {
     state.repoSearches += 1
     return serveRepoSearch(host.knowledge, action, state.toolResultBytes)
@@ -625,6 +644,8 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
     surfacedFamilies: new Set<string>(),
     emittedFiles: new Set<string>(),
     emittedRoutes: new Set<string>(),
+    emittedByFamily: new Map(),
+    pendingSiblingReads: new Set<string>(),
     toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
   }
   let turnsUsed = 0,
@@ -756,7 +777,7 @@ export async function runCodeAuditorLoop(opts: RunCodeAuditorOptions): Promise<C
         turnsSinceEmit,
         state.emitted,
         state.emittedFamilies,
-        { files: state.emittedFiles, routes: state.emittedRoutes },
+        emittedTargetsOf(state),
       )
       nudge = checkpoint.text
       host.onEvent('swarm.code_auditor.emission_nudge', {

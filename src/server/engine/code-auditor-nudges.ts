@@ -29,25 +29,55 @@ import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { normalizeComputeExprAlias } from '../verify/compiler/non-authz-script-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
 import type { NonAuthzOracleFamily } from '../verify/inline/non-authz-dispatch.ts'
+import {
+  UNIVERSAL_PROVE_SDK_METHODS,
+  type NonAuthzProveSdkMethod,
+} from '../verify/script/plain-reproducer-shim.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { PromptLane } from './prompt-budget.ts'
 import type { SwarmWorkerAction } from './swarm-worker.ts'
 
 const normPath = (p: string): string => p.trim().replace(/^\.?\/+/, '')
 
-/** Record the repo file a `read_source` (`path`) / `repo_search` (`file`) call inspected. */
-export function recordAuditorReadFile(readFiles: Set<string>, action: SwarmWorkerAction): void {
-  for (const key of ['path', 'file'] as const) {
-    const value = action[key]
-    if (typeof value === 'string' && value.trim()) readFiles.add(normPath(value))
-  }
-}
-
 const wasRead = (readFiles: ReadonlySet<string>, file: string | undefined): boolean => {
   if (!file) return false
   const f = normPath(file)
   for (const r of readFiles) if (r === f || r.endsWith(`/${f}`) || f.endsWith(`/${r}`)) return true
   return false
+}
+
+/** `<family>|<file>` key of a co-located file read only around a blueprint emit for a DIFFERENT family. */
+const siblingReadKey = (family: string, file: string): string => `${family}|${normPath(file)}`
+
+/** Drop every pending sibling-read key (optionally of one family) whose file matches `files`. */
+function clearPendingSiblingReads(
+  pending: Set<string>,
+  files: ReadonlySet<string>,
+  family?: string,
+): void {
+  for (const key of pending) {
+    const at = key.indexOf('|')
+    if ((family === undefined || key.slice(0, at) === family) && wasRead(files, key.slice(at + 1)))
+      pending.delete(key)
+  }
+}
+
+/**
+ * Record the repo file a `read_source` (`path`) / `repo_search` (`file`) call inspected; a fresh read of a co-located
+ * file clears its pending sibling-family reminder (the auditor re-inspected it for every family on it).
+ */
+export function recordAuditorReadFile(
+  readFiles: Set<string>,
+  action: SwarmWorkerAction,
+  pendingSiblingReads?: Set<string>,
+): void {
+  for (const key of ['path', 'file'] as const) {
+    const value = action[key]
+    if (typeof value !== 'string' || !value.trim()) continue
+    readFiles.add(normPath(value))
+    if (pendingSiblingReads)
+      clearPendingSiblingReads(pendingSiblingReads, new Set([normPath(value)]))
+  }
 }
 
 const loc = (file: string, line: number): string => (line > 0 ? `${file}:${line}` : file)
@@ -239,58 +269,157 @@ const classSinkFamily = (label: string | undefined): string | undefined => {
     : undefined
 }
 
+/** Staged non-AuthZ `ctx.prove.*` method -> compiled sink family (keyed by the SDK method ids, no vocabulary). */
+const PROOF_PATH_SINK_FAMILY: Readonly<Record<NonAuthzProveSdkMethod, string>> = {
+  booleanDiff: 'query_injection',
+  timingDiff: 'query_injection',
+  injection: 'expression_eval',
+  oob: 'outbound_ssrf',
+}
+const NON_AUTHZ_SINK_FAMILIES: ReadonlySet<string> = new Set(Object.values(PROOF_PATH_SINK_FAMILY))
+const AUTHZ_PROOF_PATHS: ReadonlySet<string> = new Set(UNIVERSAL_PROVE_SDK_METHODS)
+const PROVE_REF = 'prove.'
+
+/** `ctx.prove.booleanDiff` / `prove.booleanDiff` / `booleanDiff` -> `booleanDiff`. */
+const proofMethodOf = (token: string): string => {
+  const at = token.lastIndexOf(PROVE_REF)
+  return at >= 0 ? token.slice(at + PROVE_REF.length) : token
+}
+const proofPathFamily = (method: string): string | undefined =>
+  Object.hasOwn(PROOF_PATH_SINK_FAMILY, method)
+    ? PROOF_PATH_SINK_FAMILY[method as NonAuthzProveSdkMethod]
+    : undefined
+
+/** Families a label names: its leading class token plus any `ctx.prove.<method>` it carries (`x via ctx.prove.y`). */
+function labelSinkFamilies(label: string | undefined): string[] {
+  const tokens = label?.trim().split(/\s+/) ?? []
+  const lead = classSinkFamily(tokens[0])
+  const proofs = tokens
+    .filter(t => t.includes(PROVE_REF))
+    .map(t => proofPathFamily(proofMethodOf(t)))
+  return [lead, ...proofs].filter((f): f is string => !!f)
+}
+
+interface BlueprintTarget {
+  readonly endpoint: string
+  readonly sinkFile: string
+  readonly method?: string
+}
+
+/** Hypotheses sharing a blueprint's sink file (as sink or entrypoint) or its `METHOD /path` (incl. alternates). */
+function blueprintCoLocated(
+  knowledge: AppKnowledgeIndex,
+  bp: BlueprintTarget,
+): CompiledSinkHypothesis[] {
+  const sink = new Set([normPath(bp.sinkFile)])
+  const route = bp.method ? `${bp.method.toUpperCase()} ${bp.endpoint}` : undefined
+  return knowledge.surface.sinkHypotheses.filter(
+    h =>
+      wasRead(sink, h.file) ||
+      wasRead(sink, h.entrypointFile) ||
+      (route !== undefined && hypothesisRouteKeys(h).includes(route)),
+  )
+}
+
 /**
- * Compiled sink families an accepted blueprint covers: every hypothesis sharing its sink file (sink or entrypoint)
- * or its `METHOD /path` route, plus the family its vulnClass / oracleId routes to through the runtime oracle tables.
+ * Compiled sink families an accepted blueprint covers: the families its vulnClass / oracleId / proofPath route to
+ * through the runtime oracle + SDK tables ONLY (a co-located hypothesis of another family is never credited). With
+ * no explicit family, every hypothesis sharing its sink file or route — minus non-AuthZ sink families when the
+ * proof path is an AuthZ `ctx.prove.*` method.
  */
 export function emittedSinkFamiliesForBlueprint(
   knowledge: AppKnowledgeIndex,
-  bp: {
+  bp: BlueprintTarget & {
     readonly vulnClass: string
     readonly oracleId?: string
-    readonly endpoint: string
-    readonly sinkFile: string
-    readonly method?: string
+    readonly proofPath?: string
   },
 ): readonly string[] {
-  const sink = new Set([normPath(bp.sinkFile)])
-  const route = bp.method ? `${bp.method.toUpperCase()} ${bp.endpoint}` : undefined
+  const proof = bp.proofPath?.trim() ? proofMethodOf(bp.proofPath.trim()) : undefined
+  const explicit = new Set([
+    ...labelSinkFamilies(bp.vulnClass),
+    ...labelSinkFamilies(bp.oracleId),
+    ...(proof && proofPathFamily(proof) ? [proofPathFamily(proof)!] : []),
+  ])
+  if (explicit.size > 0) return [...explicit]
+  const authz = proof !== undefined && AUTHZ_PROOF_PATHS.has(proof)
   const out = new Set<string>()
-  for (const h of knowledge.surface.sinkHypotheses)
-    if (
-      wasRead(sink, h.file) ||
-      wasRead(sink, h.entrypointFile) ||
-      operationRouteKey(h.operationKey) === route
-    )
-      out.add(h.family)
-  for (const label of [bp.vulnClass, bp.oracleId]) {
-    const family = classSinkFamily(label)
-    if (family) out.add(family)
-  }
+  for (const h of blueprintCoLocated(knowledge, bp))
+    if (!authz || !NON_AUTHZ_SINK_FAMILIES.has(h.family)) out.add(h.family)
   return [...out]
+}
+
+/** Family-scoped sink files / `METHOD /path` routes accepted blueprints cover. */
+export interface EmittedFamilyTargets {
+  readonly files: Set<string>
+  readonly routes: Set<string>
 }
 
 /** Sink files (`sinkFile`) and `METHOD /path` routes accepted blueprints already cover. */
 export interface EmittedTargets {
   readonly files?: ReadonlySet<string>
   readonly routes?: ReadonlySet<string>
+  /** Family-scoped emitted files / routes; when present, coverage is checked ONLY for the hypothesis' family. */
+  readonly byFamily?: ReadonlyMap<string, EmittedFamilyTargets>
+  /** `<family>|<file>` keys read only around a blueprint emit for a DIFFERENT family (cleared on re-read). */
+  readonly pendingSiblingReads?: ReadonlySet<string>
 }
 const NO_TARGETS: ReadonlySet<string> = new Set()
 
-/** Record an accepted blueprint's normalized sink file and `METHOD /path` route. */
+/**
+ * Record an accepted blueprint's normalized sink file and `METHOD /path` route (flat and per covered family). A
+ * co-located hypothesis of another family whose file was already read becomes a pending sibling read, so that read
+ * no longer counts as auditing that family until the file is re-read or the family is emitted.
+ */
 export function recordEmittedTargets(
-  state: { readonly emittedFiles: Set<string>; readonly emittedRoutes: Set<string> },
-  bp: { readonly sinkFile: string; readonly method: string; readonly endpoint: string },
+  state: {
+    readonly emittedFiles: Set<string>
+    readonly emittedRoutes: Set<string>
+    readonly emittedByFamily?: Map<string, EmittedFamilyTargets>
+    readonly pendingSiblingReads?: Set<string>
+    readonly readFiles?: ReadonlySet<string>
+  },
+  bp: BlueprintTarget & { readonly method: string; readonly families?: readonly string[] },
+  knowledge?: AppKnowledgeIndex,
 ): void {
-  state.emittedFiles.add(normPath(bp.sinkFile))
-  state.emittedRoutes.add(`${bp.method.toUpperCase()} ${bp.endpoint}`)
+  const file = normPath(bp.sinkFile)
+  const route = `${bp.method.toUpperCase()} ${bp.endpoint}`
+  state.emittedFiles.add(file)
+  state.emittedRoutes.add(route)
+  const families = bp.families ?? []
+  for (const fam of families) {
+    const t = state.emittedByFamily?.get(fam) ?? {
+      files: new Set<string>(),
+      routes: new Set<string>(),
+    }
+    t.files.add(file)
+    t.routes.add(route)
+    state.emittedByFamily?.set(fam, t)
+    if (state.pendingSiblingReads)
+      clearPendingSiblingReads(state.pendingSiblingReads, new Set([file]), fam)
+  }
+  const { pendingSiblingReads: pending, readFiles } = state
+  if (!knowledge || !pending || !readFiles || families.length === 0) return
+  const scoped: EmittedTargets = { byFamily: state.emittedByFamily ?? new Map() }
+  for (const h of blueprintCoLocated(knowledge, bp)) {
+    if (families.includes(h.family) || isHypothesisEmitted(h, scoped)) continue
+    for (const f of [h.file, h.entrypointFile])
+      if (f && wasRead(readFiles, f)) pending.add(siblingReadKey(h.family, f))
+  }
 }
 
-const isHypothesisRead = (h: CompiledSinkHypothesis, readFiles: ReadonlySet<string>): boolean =>
-  wasRead(readFiles, h.file) || wasRead(readFiles, h.entrypointFile)
+/** A file of the hypothesis was read for ITS family (not only around another family's co-located emit). */
+const isHypothesisReadForFamily = (
+  h: CompiledSinkHypothesis,
+  readFiles: ReadonlySet<string>,
+  t?: EmittedTargets,
+): boolean =>
+  [h.file, h.entrypointFile].some(
+    f => !!f && wasRead(readFiles, f) && !t?.pendingSiblingReads?.has(siblingReadKey(h.family, f)),
+  )
 
 /** `GET /a`, `GET /b` from the compiled `alternate routes: /a, /b` request-shape segment (structural delimiter). */
-const alternateRoutesOf = (h: CompiledSinkHypothesis): string[] => {
+const alternateRoutesOf = (h: Pick<CompiledSinkHypothesis, 'requestShapeHint'>): string[] => {
   const hint = h.requestShapeHint ?? ''
   const at = hint.indexOf(ALTERNATE_ROUTES_HINT_MARKER)
   if (at < 0) return []
@@ -302,10 +431,25 @@ const alternateRoutesOf = (h: CompiledSinkHypothesis): string[] => {
     .map(r => `GET ${r}`)
 }
 
-/** A blueprint already covers the hypothesis: its sink / entry file, its primary route or a listed alternate route. */
+/**
+ * Route keys a hypothesis binds: an offline template keeps its exact `template:<file>` key; a live-bound one its
+ * `METHOD /path` plus every compiled `alternate routes:` entry (single source for co-location matching).
+ */
+export const hypothesisRouteKeys = (
+  h: Pick<CompiledSinkHypothesis, 'operationKey' | 'requestShapeHint'>,
+): readonly string[] =>
+  isLiveBoundOperation(h.operationKey)
+    ? [...new Set([operationRouteKey(h.operationKey), ...alternateRoutesOf(h)])]
+    : [h.operationKey]
+
+/**
+ * A blueprint already covers the hypothesis: its sink / entry file, its primary route or a listed alternate route —
+ * family-scoped when `byFamily` is tracked (a co-located blueprint of another family never clears it).
+ */
 const isHypothesisEmitted = (h: CompiledSinkHypothesis, t: EmittedTargets | undefined): boolean => {
-  const files = t?.files ?? NO_TARGETS
-  const routes = t?.routes ?? NO_TARGETS
+  const scoped = t?.byFamily ? t.byFamily.get(h.family) : t
+  const files = scoped?.files ?? NO_TARGETS
+  const routes = scoped?.routes ?? NO_TARGETS
   return (
     wasRead(files, h.file) ||
     wasRead(files, h.entrypointFile) ||
@@ -350,18 +494,20 @@ export function unauditedFamilyTargets(
   const untouched: FamilyTargetGroup[] = []
   const residual: FamilyTargetGroup[] = []
   for (const [family, hs] of byFamily) {
-    if (!emittedFamilies.has(family) && !hs.some(h => isHypothesisRead(h, readFiles))) {
-      // Surface order is already risk-ranked within a family: the first member is the riskiest.
-      const pair = [hs[0], hs.find(h => requestShapeHintRank(h.requestShapeHint) === 2)]
-      const hyps = pair.filter((h, i): h is CompiledSinkHypothesis => !!h && pair.indexOf(h) === i)
-      untouched.push({ family, key: family, hyps, hidden: 0 })
+    const readFor = (h: CompiledSinkHypothesis) =>
+      isHypothesisReadForFamily(h, readFiles, emittedTargets)
+    if (!emittedFamilies.has(family) && !hs.some(readFor)) {
+      // Surface order is already risk-ranked within a family: the riskiest member, then its dispatch-guarded ones.
+      const guardedRest = hs.filter(
+        (h, i) => i > 0 && requestShapeHintRank(h.requestShapeHint) === 2,
+      )
+      const candidates = [hs[0]!, ...guardedRest]
+      const hyps = candidates.slice(0, AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY)
+      untouched.push({ family, key: family, hyps, hidden: candidates.length - hyps.length })
       continue
     }
     const unread = hs.filter(
-      h =>
-        isCrawledConcreteGuarded(h) &&
-        !isHypothesisRead(h, readFiles) &&
-        !isHypothesisEmitted(h, emittedTargets),
+      h => isCrawledConcreteGuarded(h) && !readFor(h) && !isHypothesisEmitted(h, emittedTargets),
     )
     const hyps = unread.slice(0, AUDITOR_UNAUDITED_GUARDED_SEEDS_PER_FAMILY)
     if (hyps.length > 0)
@@ -407,14 +553,62 @@ export interface FamilyCoverageState {
   /** Sink files / `METHOD /path` routes of accepted blueprints (residual dispatch-guarded coverage). */
   readonly emittedFiles?: ReadonlySet<string>
   readonly emittedRoutes?: ReadonlySet<string>
+  /** Family-scoped emitted targets + pending co-located sibling reads (`recordEmittedTargets`). */
+  readonly emittedByFamily?: ReadonlyMap<string, EmittedFamilyTargets>
+  readonly pendingSiblingReads?: ReadonlySet<string>
   /** Surface keys (`family` / `family:guarded`) already reported on `swarm.code_auditor.family_coverage_nudge`. */
   readonly surfacedFamilies: Set<string>
 }
 
-const emittedTargetsOf = (state: FamilyCoverageState): EmittedTargets => ({
+/** Coverage targets of the loop state (flat, family-scoped and pending sibling reads). */
+export const emittedTargetsOf = (
+  state: Omit<
+    FamilyCoverageState,
+    'emitted' | 'readFiles' | 'emittedFamilies' | 'surfacedFamilies'
+  >,
+): EmittedTargets => ({
   ...(state.emittedFiles ? { files: state.emittedFiles } : {}),
   ...(state.emittedRoutes ? { routes: state.emittedRoutes } : {}),
+  ...(state.emittedByFamily ? { byFamily: state.emittedByFamily } : {}),
+  ...(state.pendingSiblingReads ? { pendingSiblingReads: state.pendingSiblingReads } : {}),
 })
+
+/** Structured (zero source text) co-located sibling-family hypothesis surfaced on an `emit_blueprint` reply. */
+export interface CoLocatedHypothesisItem {
+  readonly family: string
+  readonly kind: string
+  readonly operationKey: string
+  readonly sink: string
+  readonly suggestedOracle: string
+  readonly requestShape?: string
+}
+
+/**
+ * Live-bound hypotheses sharing a just-emitted blueprint's sink file / route whose family the blueprint did not cover
+ * and no blueprint of that family emitted yet (top `AUDITOR_NUDGE_SEED_LIMIT`; `overflow` counts the rest).
+ */
+export function coLocatedHypothesesForBlueprint(
+  knowledge: AppKnowledgeIndex,
+  bp: BlueprintTarget,
+  emittedTargets: EmittedTargets,
+  coveredFamilies: readonly string[],
+): { readonly items: readonly CoLocatedHypothesisItem[]; readonly overflow: number } {
+  const open = blueprintCoLocated(knowledge, bp).filter(
+    h =>
+      isLiveBoundOperation(h.operationKey) &&
+      !coveredFamilies.includes(h.family) &&
+      !isHypothesisEmitted(h, emittedTargets),
+  )
+  const items = open.slice(0, AUDITOR_NUDGE_SEED_LIMIT).map(h => ({
+    family: h.family,
+    kind: h.kind,
+    operationKey: h.operationKey,
+    sink: loc(h.file, h.line),
+    suggestedOracle: h.suggestedOracle,
+    ...(h.requestShapeHint ? { requestShape: h.requestShapeHint } : {}),
+  }))
+  return { items, overflow: open.length - items.length }
+}
 
 export const FAMILY_COVERAGE_NUDGE_EVENT = 'swarm.code_auditor.family_coverage_nudge'
 
