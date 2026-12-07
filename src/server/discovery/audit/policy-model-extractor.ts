@@ -20,10 +20,13 @@
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import { enclosingSymbolAt, identifiersIn, jsDeclarations, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle } from './data-access-obligations.ts'
 import { buildPolicySourceIndex } from './policy-source-walk.ts' // server-first walk: backend guards read before UI/tests
-import { blockEnd, classRoutePrefix, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
+import { blockEnd, collectCalleeGuards, collectMixinFactoryVerdicts, decoratorRoutePath } from './policy-callee-guards.ts'
+import { dropVacuousGuards, isOptOutGuard, nestGuardShape } from './policy-callee-guards.ts'
 import { deniesOnMatch, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, stripStrings, trpcProcedureEnd, unanchoredRouteHint, withMixinFactoryVerdicts } from './policy-callee-guards.ts'
 import { collectVacuousGuardNames, maskDeadCode, type GuardVerdictIndex } from './guard-body-liveness.ts'
-import { decoratorArgSpanLines, decoratorGroupStart, multiLineUseGuardsSpans, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
+import { classDecoratorGroupStart, classDecoratorRoutePrefix, decoratorArgSpanLines, decoratorLineShape } from './policy-decorator-spans.ts'
+import { decoratorGroupStart, decoratorTexts, multiLineUseGuardsSpans } from './policy-decorator-spans.ts'
+import { namesUnprovenGuard, ownSchemaPremiseMatcher } from './policy-decorator-spans.ts'
 import { canonicalRoleOperationKey } from './policy-schema-premises.ts' // C25: canonical OperationKey for every premise
 import { BOOLEAN_FLAG_READ_RE, booleanFlagGuardPart, buildServerActionMap, extractSchemaRolePremises, nestGqlOperationHint, readOpenApiSpecFiles, serverActionNameKey, serverActionOperationHint, type NextServerActionBinding, type SchemaRoleTools } from './policy-schema-premises.ts'
 export { bindServerActionsToPolicyLeads, type NextServerActionBinding } from './policy-schema-premises.ts'
@@ -83,6 +86,7 @@ export interface PolicyModel {
   /** Handler count per guard strength tier (every handler, incl. reads), for recall telemetry. */
   readonly guardTierCounts: Readonly<Record<GuardStrengthTier, number>>
   readonly truncated: boolean; readonly filesScanned: number
+  readonly unguardedOperations?: readonly string[] // canonical keys of route-bound handlers with no restricting guard
 }
 // ---- role vocabulary ------------------------------------------------------------------------------------------
 
@@ -297,7 +301,6 @@ const NON_GROUP_DIRS: ReadonlySet<string> = new Set([
   'src', 'app', 'apps', 'packages', 'server', 'api', 'trpc', 'routers', 'router', 'routes', 'procedures',
   'controllers', 'handlers', 'resolvers', 'endpoints', 'actions', 'utils', 'lib', 'helpers', 'middleware', 'shared', 'common', 'types',
 ])
-
 function trpcRouterDirInfo(rel: string): { readonly dir: string; readonly routerName: string; readonly resource: string } | undefined {
   const parts = rel.split('/').filter(Boolean)
   if (parts.length < 2) return undefined
@@ -314,7 +317,6 @@ function trpcRouterDirInfo(rel: string): { readonly dir: string; readonly router
   }
   return undefined
 }
-
 const resKey = (s: string): string => s.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
 const normRes = (cls: string): string => resKey(cls.replace(RES_SUFFIX_RE, '')) || resKey(cls)
 function fileRes(rel: string): string {
@@ -344,7 +346,8 @@ function chainDeclAt(lines: readonly string[], i: number): { readonly name: stri
   }
   return undefined
 }
-interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string; readonly prefix?: string }
+interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string
+  readonly deco: number; readonly prefix: string | undefined }
 interface Unit {
   readonly name: string; readonly file: string; readonly lang: PolicyLanguage; readonly start: number; readonly end: number; readonly deco: number
   readonly cls?: string; readonly resource: string; readonly isPrivate: boolean; readonly policyClass: boolean; handlerLike: boolean
@@ -361,9 +364,8 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   lines.forEach((l, i) => {
     const m = CLASS_RE.exec(l.replace(/\bclass\s+(?:\w+::)+/, 'class ')) // Ruby `class A::B::C` -> `C`
     if (!m || (lang === 'typescript' && /^\s*\*|\/\//.test(l))) return
-    let prefix: string | undefined
-    for (let j = i - 1; j >= 0 && i - j <= 6 && /^\s*(@|#\[|$)/.test(lines[j] ?? ''); j -= 1) prefix ??= classRoutePrefix(lines[j] ?? '')
-    classes.push({ name: m[1]!, start: i, end: blockEnd(lines, i, brace), ext: m[2] ?? '', ...(prefix !== undefined ? { prefix } : {}) })
+    const deco = classDecoratorGroupStart(lines, i, brace, style), prefix = classDecoratorRoutePrefix(lines, deco, i)
+    classes.push({ name: m[1]!, start: i, end: blockEnd(lines, i, brace), ext: m[2] ?? '', deco, prefix })
   })
   const classAt = (i: number): ClassInfo | undefined => classes.filter(c => c.start < i && i <= c.end).sort((a, b) => b.start - a.start)[0]
   const privateMarks = lang === 'ruby' ? lines.flatMap((l, i) => (/^\s*(?:private|protected)\s*$/.test(l) ? [i] : [])) : []
@@ -382,7 +384,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
   const inDecoArgs = lang === 'typescript' ? decoratorArgSpanLines(lines) : undefined
   for (let i = 0, lastEnd = -1; i < lines.length; i += 1) {
     if (i <= lastEnd || inDecoArgs?.[i]) continue // nested decorator properties (`authPrincipals: {`) are never handlers
-    const raw = lines[i] ?? '', c = classAt(i), ast = /^\s*@/.test(raw) ? undefined : astDecls.find(d => d.line === i + 1)
+    const raw = lines[i] ?? '', c = classAt(i), ast = /^\s*@/.test(raw) ? undefined : astDecls.find(d => (d.nameLine ?? d.line) === i + 1)
     let name = ast?.name ?? enclosingSymbolAt([raw], 1, style).name
     if (name === '(module)' && lang === 'typescript' && c) name = multiLineTsMethodName(lines, i) ?? '(module)'
     if (name === '(module)' || (lang === 'typescript' && /^\s*(?:if|for|while|switch|catch|return)\b/.test(raw))) continue
@@ -390,11 +392,8 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     if (chainHead) name = chainHead.name
     const isTrpcProc = lang === 'typescript' && /\b\w*procedure\b/i.test(raw)
     const end = Math.max(isTrpcProc ? trpcProcedureEnd(lines, i) : blockEnd(lines, i, brace), (ast?.endLine ?? 0) - 1)
-    const deco = decoratorGroupStart(lines, chainHead?.line ?? i, c ? c.start : -1, 24, brace, (t, k) => {
-      const decoAbove = lines.slice(Math.max(0, k - 11), k).some(x => /^\s*@/.test(x))
-      const continuation = decoAbove && !/[;{}]$/.test(t) && enclosingSymbolAt([t], 1, style).name === '(module)'
-      return /^(?:@|#)/.test(t) || t === '' || (brace && (/^(?:\*|\/)/.test(t) || continuation))
-    }) // bracket-balanced: `{` / `}` inside a multi-line `@UseGuards(Policy({ .. }))` never truncates the group
+    // bracket-balanced: `{` / `}` inside a multi-line `@UseGuards(Policy({ .. }))` never truncates the group
+    const deco = decoratorGroupStart(lines, chainHead?.line ?? i, c ? c.start : -1, 24, brace, decoratorLineShape(lines, style, brace))
     const cls = c?.name ?? (lang === 'go' ? GO_RECV_RE.exec(raw.trim())?.[1] : undefined)
     const isCtor = CTOR_NAMES.has(name)
     lastEnd = end
@@ -404,7 +403,7 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
     const isPrivate = /^(?:private|protected)\b|^#/.test(t0) || (lang === 'python' && name.startsWith('_'))
       || privateMarks.some(p => p < i && (!c || p > c.start))
     let routeHint: string | undefined
-    for (const l of lines.slice(deco, i + 1)) {
+    for (const { text: l } of decoratorTexts(lines, deco, i + 1)) { // multi-line `@Patch(\n ':id',\n)` spans joined
       const m = ROUTE_DECO_RE.exec(l)
       if (m) { const p = decoratorRoutePath(l, c?.prefix); if (p !== undefined) routeHint = `${(m[1] ?? m[2] ?? 'ANY').toUpperCase().replace('ROUTE', 'ANY').replace('ALL', 'ANY')} ${p}`; break }
     }
@@ -445,12 +444,8 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMa
       const only = actionFilter(lines[i] ?? '', 'only'), except = actionFilter(lines[i] ?? '', 'except')
       for (const g of gs) classGuards.push({ cls: c.name, g: { ...g, ...(only ? { only } : {}), ...(except ? { except } : {}) } })
     }
-    for (let j = c.start - 1; j >= 0 && c.start - j <= 24; j -= 1) {
-      const t = (lines[j] ?? '').trim()
-      const decoAbove = lines.slice(Math.max(0, j - 12), j).some(x => /^\s*@/.test(x))
-      if (!/^(?:@|#\[|$)/.test(t) && !(brace && decoAbove && !/[;{}]$/.test(t))) break
-      scoped(j, lineGuards[j] ?? [])
-    }
+    for (let j = c.deco; j < c.start; j += 1) scoped(j, lineGuards[j] ?? []) // bracket-balanced class decorator group
+    if (inDecoArgs) for (const g of multiLineUseGuardsSpans(lines, c.deco, c.start)) scoped(g.line, detectGuards(g.text, lang, g.line + 1))
     for (let i = c.start + 1; i <= c.end; i += 1) {
       if (covered[i]) continue
       const ba = /\bbefore_action\s+:(\w+[!?]?)/.exec(lines[i] ?? '')
@@ -536,7 +531,7 @@ function hasAuthnMarker(lines: readonly string[] | undefined, u: Pick<Unit, 'dec
   if (!u.cls) return false
   const classIdx = lines.findIndex(l => l.includes(`class ${u.cls}`))
   if (classIdx < 0) return false
-  for (let i = classIdx - 1; i >= Math.max(0, classIdx - 6) && (lines[i] ?? '').trim().startsWith('@'); i -= 1) if (AUTHN_MARKER_RE.test(lines[i] ?? '')) return true
+  for (let i = classDecoratorGroupStart(lines, classIdx, true); i < classIdx; i += 1) if (AUTHN_MARKER_RE.test(lines[i] ?? '')) return true
   for (let i = classIdx; i < Math.min(lines.length, from, classIdx + 40); i += 1) {
     if (i > classIdx && CLASS_MEMBER_START_RE.test(lines[i] ?? '')) break
     if (AUTHN_MARKER_RE.test(lines[i] ?? '')) return true
@@ -699,6 +694,7 @@ export function extractPolicyModel(input: {
     || (!SELF_SERVICE_RE.test(u.name) && (PRIV_VERB_RE.test(u.name) || (PRIV_OBJECT_RE.test(u.name) && !['read', 'manage'].includes(verbOf(u.name)))))
   const isMutation = (u: Unit): boolean => u.mutatesRole || (verbOf(u.name) !== 'read' && (u.isServerAction || verbOf(u.name) !== 'manage'))
     || Boolean(u.routeHint && (u.routeHint.includes('#gql:mutation:') || u.routeHint.startsWith('POST /api/trpc/') || u.routeHint.includes('#next-action:')))
+    || /^(?:POST|PUT|PATCH|DELETE)\s+\/[^\s#]*$/i.test(u.routeHint ?? '') // REST mutation verb (never a multiplexed `#op` key)
   const pushPremise = (raw: ExtractedRolePremise): ExtractedRolePremise => { // C25: canonical OperationKey at extraction time
     const p = { ...raw, operationHint: canonicalRoleOperationKey(raw.operationHint) }
     if (rolePremises.length < lim.maxPremises) rolePremises.push(p); else truncated = true
@@ -760,12 +756,15 @@ export function extractPolicyModel(input: {
   const guardTierCounts = emptyTierCounts(), leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
   const premiseFiles = new Set(rolePremises.filter(p => p.kind !== 'sibling_handler_premise').map(p => p.file))
   const schemaGuarded = ownSchemaPremiseMatcher(rolePremises, privRoles)
-  const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []]
+  const rankedLeads: [GuardLevelLead[], GuardLevelLead[]] = [[], []], unguardedOps = new Set<string>()
   for (const hs of groups.values()) {
     for (const u of hs) {
       const guardTier = schemaGuarded(u) ? 'role_perm' : guardStrengthTierOf(u.guards) // own declarative policy premise
       const tier: GuardStrengthTier = guardTier === 'none' && hasAuthnMarker(linesOf(u.file), u) ? 'authn_only' : guardTier
       guardTierCounts[tier] += 1
+      // Cleanly unguarded only: an opaque deny, an ambiguous binding, or an unproven named guard stays unbound (fail closed).
+      const hint = (tier === 'none' || tier === 'authn_only') && !u.ambiguous && !u.denySignal ? u.routeHint : undefined
+      if (hint && !namesUnprovenGuard(linesOf(u.file) ?? [], u, guardIndex)) unguardedOps.add(canonicalRoleOperationKey(hint))
       if (tier === 'role_perm' || tier === 'owner_only' || u.ambiguous || u.denySignal || leadIds.has(`${u.file}:${u.start}`)) continue
       const verb = verbOf(u.name), privileged = isPriv(u)
       const sensitivity = privileged ? 'privileged_action' as const : verb === 'read' && PRIV_OBJECT_RE.test(`${u.name} ${u.resource}`) && !SELF_SERVICE_RE.test(u.name) ? 'privileged_read' as const : isMutation(u) ? 'mutation' as const : undefined
@@ -777,7 +776,8 @@ export function extractPolicyModel(input: {
     }
   }
   const allGuardLevelLeads = rankedLeads.flat(), guardLevelLeads = allGuardLevelLeads.slice(0, lim.maxGuardLevelLeads)
-  if (guardLevelLeads.length < allGuardLevelLeads.length) truncated = true
+  const unguardedOperations = [...unguardedOps].slice(0, lim.maxGuardLevelLeads) // same finite cap as the tier leads
+  if (guardLevelLeads.length < allGuardLevelLeads.length || unguardedOperations.length < unguardedOps.size) truncated = true
   // CanCanCan ability rows (`can :manage, Project if user.admin?`) are rules without a handler unit.
   for (const f of index.files) {
     if (f.ext !== '.rb' || !/^\s*can\s+:/m.test(f.text)) continue
@@ -794,6 +794,6 @@ export function extractPolicyModel(input: {
   }
   return {
     rules, roleHierarchy: rankRoles(rules.map(r => r.role).filter(r => ROLE_RANK.includes(r))), resourcePolicies, missingGuardLeads, rolePremises,
-    guardLevelLeads, guardTierCounts, truncated, filesScanned: index.files.length,
+    guardLevelLeads, guardTierCounts, truncated, filesScanned: index.files.length, unguardedOperations,
   }
 }

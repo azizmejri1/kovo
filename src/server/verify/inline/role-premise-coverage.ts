@@ -23,6 +23,8 @@ export interface PolicyModelOperations {
     readonly routeHint?: string
     readonly guardStrengthTier: string
   }>
+  /** Canonical keys of every route-bound handler extracted with no restricting guard (no deny / ambiguity signal). */
+  readonly unguardedOperations?: readonly string[]
 }
 
 /** The policy extractor's minted default GraphQL transport path (`policy-schema-premises.ts` `gqlOperationHint`). */
@@ -152,7 +154,8 @@ export const premiseMatchesProbe = (p: IntraTenantRolePremise, probeReq: Decoded
   )
 
 /** Read-only operation index of one extracted policy model: every role premise is guarded; route-bound handlers whose guard tier
- * carries no restricting guard are unguarded (a weak permission guard still restricts, so it stays guarded). */
+ * carries no restricting guard (tier leads plus `unguardedOperations`, e.g. unguarded plain reads that are never tier leads) are
+ * unguarded (a weak permission guard still restricts, so it stays guarded; guarded always wins). */
 export function buildPolicyOperationIndex(
   model: PolicyModelOperations | null | undefined,
 ): PolicyOperationIndex {
@@ -163,6 +166,7 @@ export function buildPolicyOperationIndex(
     const key = lead.routeHint?.trim()
     if (key) (UNRESTRICTED_TIERS.has(lead.guardStrengthTier) ? unguarded : guarded).add(key)
   }
+  for (const op of model.unguardedOperations ?? []) if (op.trim()) unguarded.add(op.trim())
   return { guarded: [...guarded], unguarded: [...unguarded].filter(k => !guarded.has(k)) }
 }
 
