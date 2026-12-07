@@ -139,6 +139,56 @@ describe('Socket.IO route IR', () => {
     assert.equal(sio(res).length, 3)
   })
 
+  test('long fluent chains resolve in linear time (no exponential role recursion)', () => {
+    const links = Array.from({ length: 60 }, (_, i) => `.m${i}()`).join('')
+    const started = performance.now()
+    const res = run({
+      'server.ts': `
+        import { Server } from 'socket.io'
+        import { builder } from './builder'
+        const io = new Server()
+        const built = builder${links}
+        io.on('connection', socket => { socket.on('save', (doc) => built${links}) })`,
+      'builder.ts': `export const builder = { m0: () => builder }`,
+    })
+    const elapsed = performance.now() - started
+    assert.equal(find(res, '/', 'save').sourceFile, 'server.ts')
+    assert.ok(elapsed < 200, `60-link fluent chain took ${elapsed.toFixed(1)}ms`)
+  })
+
+  test('0 FP guard attribution: middleware never crosses servers or dynamic namespaces', () => {
+    const res = run({
+      'admin-ws.ts': `
+        import { Server } from 'socket.io'
+        import { requireAdmin } from './auth'
+        const io = new Server(4001)
+        io.use(requireAdmin)
+        io.on('connection', socket => { socket.on('banUser', (id) => {}) })`,
+      'public-ws.ts': `
+        import { Server } from 'socket.io'
+        const io = new Server(4002)
+        io.on('connection', socket => { socket.on('deleteRoom', (room) => {}) })`,
+      'dyn-ws.ts': `
+        import { Server } from 'socket.io'
+        import { auth } from './auth'
+        export function mount(nsA: string, nsB: string) {
+          const io = new Server(4003)
+          const guarded = io.of(nsA)
+          guarded.use(auth)
+          guarded.on('connection', socket => { socket.on('guardedOp', () => {}) })
+          io.of(nsA).use(auth)
+          io.of(nsB).on('connection', socket => { socket.on('openOp', () => {}) })
+        }`,
+      'auth.ts': `
+        export function requireAdmin(socket: unknown, next: () => void) { next() }
+        export function auth(socket: unknown, next: () => void) { next() }`,
+    })
+    assert.deepEqual(find(res, '/', 'banUser').guardChain, ['requireAdmin'])
+    assert.deepEqual(find(res, '/', 'deleteRoom').guardChain, [])
+    assert.deepEqual(find(res, '*', 'guardedOp').guardChain, ['auth'])
+    assert.deepEqual(find(res, '*', 'openOp').guardChain, [])
+  })
+
   test('0 FP: EventEmitter / socket.io-client listeners never become Socket.IO routes', () => {
     const emitterOnly = run({
       'stream.js': `
