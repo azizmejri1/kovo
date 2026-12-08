@@ -66,6 +66,12 @@ import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobL
 import { mergeFailureDetail, resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
 import { runMergeStream, runPreGateOxfmtAll, withMergeLock } from './lib/kovo-dispatch-results.mjs'
 import { branchStartTip, rescueWipSubject, withSeamContractPreamble } from './lib/kovo-dispatch-velocity.mjs'
+import {
+  checkpointDirtyResumes,
+  checkpointWorktree,
+  createProgressPassthrough,
+  timeoutCheckpointSubject,
+} from './lib/kovo-dispatch-timeout-rescue.mjs'
 import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
 import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
 import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
@@ -738,15 +744,13 @@ function resolveResumeTip(o, env) {
   return v
 }
 
-/** Commit whatever a failed remote implement worker left (never the handoff file / module symlinks). */
+const CHECKPOINT_EXCLUDES = Object.freeze([HANDOFF_FILENAME, 'node_modules', 'worker/node_modules'])
+
+/** Commit whatever a failed / timed-out implement worker left (never the handoff file / module symlinks). */
 function rescueRemoteWorktree(wt, { stream, exitCode, git = defaultGit }) {
-  git(wt, ['add', '-A', '--', '.', `:(exclude)${HANDOFF_FILENAME}`, ':(exclude)node_modules', ':(exclude)worker/node_modules'])
-  let committed = false
-  if (git(wt, ['diff', '--cached', '--quiet']).code !== 0) {
-    const ident = git(wt, ['config', 'user.email']).stdout ? [] : ['-c', 'user.name=kovo-dispatch', '-c', 'user.email=kovo-dispatch@localhost']
-    const msg = rescueWipSubject(stream, exitCode)
-    committed = git(wt, [...ident, 'commit', '--no-verify', '-q', '-m', msg]).code === 0
-  }
+  // A SIGTERM'd (timed-out) worker aborts with ABORT_EXIT_CODE: checkpoint it like any other failure.
+  const subject = exitCode === ABORT_EXIT_CODE ? timeoutCheckpointSubject(stream) : rescueWipSubject(stream, exitCode)
+  const { committed } = checkpointWorktree(wt, { subject, git, excludes: CHECKPOINT_EXCLUDES })
   let handoffB64 = '-'
   const hp = join(wt, HANDOFF_FILENAME)
   if (existsSync(hp)) handoffB64 = Buffer.from(readFileSync(hp, 'utf8'), 'utf8').toString('base64')
@@ -846,8 +850,7 @@ export async function runWorkerExec(argv, deps = {}) {
   const onSignal = () => controller.abort()
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
-  let captured = ''
-  const capture = { write: (chunk) => ((captured += String(chunk)), true) }
+  const capture = createProgressPassthrough(stdout) // PROGRESS heartbeats stream live; the rest prints at exit
   let handle = null
   let res = { exitCode: 1 }
   try {
@@ -885,14 +888,14 @@ export async function runWorkerExec(argv, deps = {}) {
     ;(deps.workerExecOxfmt ?? runWorkerExecOxfmt)(worktree, oxfmtDeps)
   }
   let transportExit = exitCode
-  if (remote && o.mode === 'implement' && exitCode !== 0 && exitCode !== ABORT_EXIT_CODE) {
+  if (o.mode === 'implement' && exitCode !== 0 && (remote || exitCode === ABORT_EXIT_CODE)) {
     lines.push(rescueRemoteWorktree(worktree, { stream: o.stream, exitCode, git: deps.git }))
-    transportExit = 0 // remote-exec pulls commits back only on exit 0; the RESCUE marker carries the real code
+    if (remote) transportExit = 0 // the RESCUE marker carries the real code
   }
   // Research handoffs live outside the repo (on whichever node ran): relay the record for the <synthetic> retry.
   const researchHandoff = o.mode === 'research' && exitCode === HANDOFF_EXIT_CODE ? readOr(res.handoffPath, null) : null
   if (researchHandoff) stdout.write(`${RESEARCH_HANDOFF_MARKER}${Buffer.from(researchHandoff, 'utf8').toString('base64')}\n`)
-  stdout.write(captured)
+  stdout.write(capture.text())
   for (const l of lines) stdout.write(`${l}\n`)
   stdout.write(`${DONE_PREFIX} status=${statusForExit(exitCode)} exit=${exitCode} stream=${o.stream} mode=${o.mode} model=${expectedModel} node=${node}${lines.some((l) => l.startsWith(RESCUE_MARKER)) ? ' rescued=1' : ''}\n`)
   return transportExit
@@ -1269,6 +1272,8 @@ export async function runKovoDispatch(argv, deps = {}) {
 function planForCwd(cwd, env, deps) {
   return (o) => {
     const ctx = resolveRepoContext(cwd, { env, git: deps.git })
+    const say = (l) => (deps.stderr ?? process.stderr).write(`${l}\n`)
+    checkpointDirtyResumes(o, ctx, { branchPrefix: BRANCH_PREFIX, git: deps.git ?? defaultGit, excludes: CHECKPOINT_EXCLUDES, say })
     return buildDispatchPlan(o, o.targetBranch ? targetContext(ctx, o.targetBranch, deps.git ?? defaultGit) : ctx)
   }
 }

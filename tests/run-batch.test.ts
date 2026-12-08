@@ -565,7 +565,7 @@ describe('run-batch: remote git-bundle SSH dispatch', () => {
     assert.equal(wts.length, 1)
   })
 
-  it('does NOT pull back commits when remote job exits non-zero (preserves exit 42 handoff)', async () => {
+  it('pulls back commits when a remote job exits non-zero (exit 42 handoff preserved, commits never lost)', async () => {
     const { localRepo, remoteHome } = makeLocalAndRemoteRepos()
     const { sshPath, scpPath } = makeFakeSshScp(remoteHome, 'ok')
     const errChunks: string[] = []
@@ -577,7 +577,7 @@ describe('run-batch: remote git-bundle SSH dispatch', () => {
             cmd: 'echo partial > p.txt && git config user.name Test && git config user.email test@example.com && git add p.txt && git commit -q -m partial && exit 42',
             kind: 'coding-worker',
             repoDir: localRepo,
-            remoteBranch: 'agents/should-not-pull',
+            remoteBranch: 'agents/pulled-on-42',
             remoteRepoDir: '~/guardian-lab/repo',
           },
         ],
@@ -598,7 +598,7 @@ describe('run-batch: remote git-bundle SSH dispatch', () => {
     )
     assert.equal(r.exitCode, 42)
     assert.match(errChunks.join(''), /HANDOFF_IMMEDIATE job=cw42 exit=42/)
-    assert.equal(git(localRepo, 'branch', '--list', 'agents/should-not-pull'), '')
+    assert.equal(git(localRepo, 'log', '-1', '--format=%s', 'agents/pulled-on-42'), 'partial')
   })
 
   it('auto-falls back to local execution under --pool auto if remote SSH becomes unreachable', async () => {
