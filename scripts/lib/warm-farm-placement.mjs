@@ -8,8 +8,8 @@
  *    (`perNodeScanSlots`: 2 nodes -> 2 + 2). `reserveSlot` counts live ledger leases of the same slot
  *    family per node (pool-leases.json, cross-process) plus this process's own in-flight slots, and only
  *    then runs pool-scheduler `selectNode` (load + disk + container admission) over the open nodes, with
- *    every ramping lease's container reservation folded in (`withContainerReservations`) and the same
- *    `inflightWeight` ramp as run-batch and pool-daemon, inside ONE canonical pool-leases
+ *    every ramping lease's container reservation folded in (`withContainerReservations`) and the shared
+ *    turbo in-flight fold (pool-headroom `leaseInflight`) of every placement path, inside ONE canonical pool-leases
  *    `transactPlacement` that records the lease with its profile's container weight.
  *  - Standing cap: a topology node's `maxStandingContainers` refuses a probed node whose resting warm
  *    containers (`standingWarmContainers`) exceed it (`standing_containers_over_cap`, surfaced in the
@@ -23,8 +23,9 @@
 import { hostname } from 'node:os'
 import {
   DEFAULT_JOB_KIND,
-  inflightWeight,
   leaseTtlMs,
+  loadPoolConfig,
+  probePool,
   resolveProfile,
   selectNode,
 } from '../pool-scheduler.mjs'
@@ -161,7 +162,7 @@ export function reserveSlot({
     return overCap.length > 0 ? { ...d, rejected: [...overCap, ...(d.rejected ?? [])] } : d
   }
   const lease = () => leaseSpec(jobKind, ttlMs)
-  const res = transactPlacement({ ...leaseOpts, now, weight: inflightWeight, select, lease })
+  const res = transactPlacement({ ...leaseOpts, now, jobKind, select, lease })
   return { decision: res.decision, lease: res.lease }
 }
 
@@ -245,9 +246,32 @@ export function startLeaseRenewal(slot, { leaseOpts = {}, intervalMs, onError } 
   }
 }
 
+/** A `node --test` process (per-file child or `--test` execArgv): never SSH-probes the operator pool. */
+const underTestRunner = env =>
+  !!(env.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT) ||
+  process.execArgv.some(a => a === '--test' || a.startsWith('--test='))
+
+/**
+ * Default `holdFarmNodeSlot` probe: a fresh probePool of `target` (its pool-registry entry, else a bare headless
+ * ssh entry; THIS machine's own node is probed locally), so standing-cap / headroom / container admission apply.
+ * Hermetic under the test runner (same rule as the topology loader and pool-leases): tests inject `probe`.
+ */
+function farmNodeProbe(target, self, env) {
+  if (underTestRunner(env)) return null
+  const entry = loadPoolConfig({ env }).find(n => n.name === target) ?? {
+    name: target,
+    host: target,
+    local: false,
+    interactive: false,
+  }
+  const probed = target === self ? { ...entry, local: true } : entry
+  return () => probePool({ nodes: [probed] })
+}
+
 /**
  * Hold a renewable `jobKind` slot on a warm-farm node: `node` (an ssh target), else THIS machine's topology
- * node. Off-topology targets run unleased (`slot: null`). Resolves `{ held, slot, reason, release }`;
+ * node. Off-topology targets run unleased (`slot: null`). Admission probes the node every attempt
+ * (`farmNodeProbe` unless the caller injects `probe`). Resolves `{ held, slot, reason, release }`;
  * `release()` stops renewal and drops the lease (idempotent).
  */
 export async function holdFarmNodeSlot({
@@ -255,13 +279,22 @@ export async function holdFarmNodeSlot({
   node = null,
   env = process.env,
   jobKind = 'warm-farm',
+  probe,
   ...rest
 }) {
   const nodes = headlessNodes(topology)
-  const target = node ?? localPoolNode(topology, env)
+  const self = localPoolNode(topology, env)
+  const target = node ?? self
   if (!target || !nodes.includes(target)) return { held: true, slot: null, release() {} }
   const perNodeCap = perNodeScanSlots(nodes.length)
-  const slot = await acquireSlot({ nodes: [target], jobKind, perNodeCap, topology, ...rest })
+  const slot = await acquireSlot({
+    nodes: [target],
+    jobKind,
+    perNodeCap,
+    topology,
+    ...rest,
+    probe: probe ?? farmNodeProbe(target, self, env),
+  })
   if (!slot.node) return { held: false, slot: null, reason: slot.reason, release() {} }
   const renewal = startLeaseRenewal(slot, { leaseOpts: rest.leaseOpts })
   return { held: true, slot, release: () => renewal.stop() }

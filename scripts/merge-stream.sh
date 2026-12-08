@@ -98,7 +98,7 @@
 #   KOVO_MERGE_AUTO_PUSH     Set to 1 for --push
 #   KOVO_MERGE_AUTO_SYNC_FARM Set to 1 for --sync-warm-farm
 #   KOVO_SYNC_WARM_FARM_BIN  Override the --sync-warm-farm script (default: scripts/sync-warm-farm.sh)
-#   KOVO_WARM_FARM_HOST      Host for --sync-warm-farm (sync-warm-farm.sh default: kovo-worker-1)
+#   KOVO_WARM_FARM_HOST      Single host for --sync-warm-farm (unset: sync-warm-farm.sh --all-pool, every headless node)
 #
 # Concurrency (speculative pre-gate): the gate runs WITHOUT any serial lock (parallel merge-stream /
 # merge-batch runs gate concurrently). Single-branch mode records SPEC_BASE (= `<base>` at start), merges
@@ -940,8 +940,10 @@ prepare_build() {
   return "$build_rc"
 }
 
-# resolve_remote_gate_host: returns "local" or a remote SSH host alias for the merged-tree gate.
+# resolve_remote_gate_host [exclude]: returns "local" or a remote SSH host alias for the merged-tree gate
+# (a leased `pick`; `exclude` skips one node/host, used for the sibling retry after an unreachable remote gate).
 resolve_remote_gate_host() {
+  local exclude="${1:-}"
   if [[ "$REMOTE_GATE_MODE" == "local" ]]; then
     echo "local"
     return 0
@@ -966,7 +968,8 @@ resolve_remote_gate_host() {
   # records no lease); a non-transient wait (no_eligible_node, unparsable output) gates locally at once.
   while :; do
     set +e
-    pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --lease-pid "$$" --json 2>/dev/null)"
+    pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --lease-pid "$$" --json \
+      ${exclude:+--exclude-node "$exclude"} 2>/dev/null)"
     set -e
     # One parse -> action, leaseId, remote host, wait reason, best=<node>:<pct> (\x1f keeps empty fields).
     fields="$(PICK_JSON="$pick_json" node -e '
@@ -1035,6 +1038,23 @@ run_remote_gate() {
   fi
   set -e
   stop_merge_gate_heartbeat
+  return "$rc"
+}
+
+# run_remote_gate_or_sibling <host> <base_sha> <merged_sha> <label>: run_remote_gate; on exit 75 (unreachable)
+# in auto mode, ONE sibling node from a fresh leased pick excluding <host> (the dead node's lease is released
+# first) before the caller's local fallback. REMOTE_GATE_HOST = the host that ran last.
+run_remote_gate_or_sibling() {
+  local rc=0 sibling=""
+  REMOTE_GATE_HOST="$1"
+  run_remote_gate "$@" || rc=$?
+  (( rc == 75 )) && [[ "$REMOTE_GATE_MODE" == "auto" ]] || return "$rc"
+  sibling="$(resolve_remote_gate_host "$1")"
+  [[ "$sibling" != "local" && "$sibling" != "$1" ]] || return "$rc"
+  echo "merge-stream: notice — remote gate on '$1' unreachable; retrying on sibling '${sibling}'" >&2
+  REMOTE_GATE_HOST="$sibling"
+  rc=0
+  run_remote_gate "$sibling" "${@:2}" || rc=$?
   return "$rc"
 }
 
@@ -1547,7 +1567,8 @@ if (( TRAIN == 1 )); then
     gate_target="$(resolve_remote_gate_host)"
     if [[ "$gate_target" != "local" ]]; then
       echo "== merge-train: gate #${TRAIN_GATE_RUNS} on remote host ${gate_target} (${BASE_REF}@${CUR_BASE:0:8} + [${label}] -> ${BUILT_TIP:0:8})" >&2
-      JSON_OUT=1 run_remote_gate "$gate_target" "$CUR_BASE" "$BUILT_TIP" "$label" || rg_rc=$?
+      JSON_OUT=1 run_remote_gate_or_sibling "$gate_target" "$CUR_BASE" "$BUILT_TIP" "$label" || rg_rc=$?
+      gate_target="$REMOTE_GATE_HOST"
       if (( rg_rc == 0 )); then
         ran_remote=1
       elif (( rg_rc == 75 )); then
@@ -1767,7 +1788,8 @@ if [[ "$gate_target" != "local" ]]; then
     printf '== merge-stream: running fast gate on remote host %s (%s + %s -> %s)\n' \
       "$gate_target" "$BASE_REF" "${STREAM_REF:-$BASE_REF}" "${MERGED_SHA:0:8}"
   fi
-  run_remote_gate "$gate_target" "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}" || gate_rc=$?
+  run_remote_gate_or_sibling "$gate_target" "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}" || gate_rc=$?
+  gate_target="$REMOTE_GATE_HOST"
   if (( gate_rc == 0 )); then
     gate_ran_remote=1
     early_layer1_start "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}"

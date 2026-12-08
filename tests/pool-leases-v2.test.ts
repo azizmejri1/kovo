@@ -187,6 +187,27 @@ describe('pool-leases v2 ledger', () => {
   })
 })
 
+describe('run-batch placement journal', () => {
+  it('run-batch wait decisions carry the jobKind in pool-events.jsonl', () => {
+    const dir = tmp()
+    const events = join(dir, 'pool-events.jsonl')
+    const ledger = rbl.createInflightLedger({
+      path: join(dir, 'pool-leases.json'),
+      env: { KOVO_POOL_EVENTS_PATH: events },
+    })
+    const res = ledger.place({ name: 'gate', kind: 'merge-gate' }, { nodes: [] })
+    assert.equal(res.decision.action, 'wait')
+    const journal = readFileSync(events, 'utf8')
+      .trim()
+      .split('\n')
+      .map(l => JSON.parse(l))
+    assert.deepEqual(
+      journal.map(e => [e.type, e.jobKind]),
+      [['wait', 'merge-gate']],
+    )
+  })
+})
+
 describe('pool-daemon over the shared ledger', () => {
   const daemons: Array<{ stop: () => Promise<void> }> = []
   after(async () => {

@@ -299,15 +299,20 @@ describe('merge-batch landing guards (red main, build reuse, pool leases)', () =
     assert.equal(mb.buildReusable(env.repo, base, env.git('rev-parse', 'ui')).ok, false)
   })
 
-  /** Fake pool-scheduler pick/release; returns the release calls. */
-  function fakePool(pick: Record<string, unknown>) {
+  /** Fake pool-scheduler pick/release: replies in order (the last repeats); records pick pins + releases. */
+  function fakePool(...replies: Record<string, unknown>[]) {
     const released: string[] = []
+    const picks: string[][] = []
     const spawnSync = (_bin: string, argv: string[]) => {
-      if (argv[1] === 'pick') return { status: 0, stdout: `${JSON.stringify(pick)}\n` }
+      if (argv[1] === 'pick') {
+        picks.push(argv.slice(argv.indexOf('--json') + 1))
+        const pick = replies.length > 1 ? replies.shift() : replies[0]
+        return { status: 0, stdout: `${JSON.stringify(pick)}\n` }
+      }
       if (argv[1] === 'release') { released.push(argv[argv.indexOf('--lease-id') + 1]); return { status: 0, stdout: '' } }
       throw new Error(`unexpected pool-scheduler call: ${argv.join(' ')}`)
     }
-    return { released, spawnSync }
+    return { released, picks, spawnSync }
   }
 
   test('merge-gate pool lease is released after a remote gate and after a local fallback', async (t) => {
@@ -328,13 +333,49 @@ describe('merge-batch landing guards (red main, build reuse, pool leases)', () =
     assert.deepEqual([r1.ok, r1.host], [true, 'w1'])
     assert.deepEqual(remote.released, ['L1'])
 
-    // Remote unreachable (75) -> local fallback; lease still released exactly once.
-    const fb = fakePool({ action: 'place', local: false, host: 'w2', leaseId: 'L2' })
+    // Remote unreachable (75) -> no sibling placeable -> local fallback; every lease released exactly once.
+    const fb = fakePool(
+      { action: 'place', local: false, host: 'w2', leaseId: 'L2' },
+      { action: 'wait', reason: 'no_eligible_node' },
+    )
     const rcs = [mb.REMOTE_UNREACHABLE, 0]
     const g2 = mb.makeDefaultGate(opts, { spawnSync: fb.spawnSync, runLogged: async () => rcs.shift() })
     const r2 = await g2({ baseSha, tipSha, label: 'lbl', hint: 'any' })
     assert.deepEqual([r2.ok, r2.host], [true, 'local'])
     assert.deepEqual(fb.released, ['L2'])
+    assert.deepEqual(fb.picks, [[], ['--exclude-node', 'w2']], 'the sibling pick skips the unreachable node')
+
+    // Remote unreachable (75) -> sibling headless node gates it; the dead node's lease goes first.
+    const sib = fakePool(
+      { action: 'place', local: false, host: 'w1', leaseId: 'L5' },
+      { action: 'place', local: false, host: 'w3', leaseId: 'L6' },
+    )
+    const sibRcs = [mb.REMOTE_UNREACHABLE, 0]
+    const hosts: string[] = []
+    const gs = mb.makeDefaultGate(opts, {
+      spawnSync: sib.spawnSync,
+      runLogged: async (_c: string, args: string[]) => (hosts.push(args[args.indexOf('--host') + 1]), sibRcs.shift()),
+    })
+    const rs = await gs({ baseSha, tipSha, label: 'lbl', hint: 'any' })
+    assert.deepEqual([rs.ok, rs.host], [true, 'w3'])
+    assert.deepEqual(hosts, ['w1', 'w3'])
+    assert.deepEqual(sib.released, ['L5', 'L6'])
+
+    // Bisect pin: a leased pick on the pinned node (never a lease-less blind placement).
+    const pin = fakePool({ action: 'place', local: false, host: 'w2', leaseId: 'L7' })
+    const gp = mb.makeDefaultGate(opts, { spawnSync: pin.spawnSync, runLogged: async () => 0 })
+    const rp = await gp({ baseSha, tipSha, label: 'lbl', hint: 'remote', host: 'w2' })
+    assert.deepEqual([rp.ok, rp.host], [true, 'w2'])
+    assert.deepEqual(pin.picks, [['--node-name', 'w2']])
+    assert.deepEqual(pin.released, ['L7'])
+
+    // A `local` bisect half also holds a merge-gate lease on the local node.
+    const lpin = fakePool({ action: 'place', local: true, host: '', node: 'local', leaseId: 'L8' })
+    const gl = mb.makeDefaultGate(opts, { spawnSync: lpin.spawnSync, runLogged: async () => 0 })
+    const rl = await gl({ baseSha, tipSha, label: 'lbl', hint: 'local' })
+    assert.deepEqual([rl.ok, rl.host], [true, 'local'])
+    assert.deepEqual(lpin.picks, [['--node-name', 'local']])
+    assert.deepEqual(lpin.released, ['L8'])
 
     // Local placement still records a lease -> released; gate failure releases too.
     const loc = fakePool({ action: 'place', local: true, host: 'local', leaseId: 'L3' })
