@@ -2,6 +2,7 @@
  * Bounded 3-style candidate ladder and preflight helpers for `prove.boolean_or_timing_diff`
  * (`ctx.prove.booleanDiff` / `ctx.prove.timingDiff`).
  */
+import booleanDiffStylesJson from './boolean-diff-styles.data.json' with { type: 'json' }
 import { mintHostBooleanPair, type BooleanPairStyle } from '../../kernel/support/boolean-pair.ts'
 import {
   normalizeStructuralTokens,
@@ -35,6 +36,7 @@ import {
   locatePlaceholderLeaf,
   parseExplicitBooleanStyle,
   privilegedPersonaRejectionResponse,
+  VALID_BOOLEAN_STYLES,
   unresolvedBooleanStyleVerdict,
   type BooleanPairCandidateEntry,
   type BooleanPairCandidateOutcome,
@@ -61,21 +63,80 @@ import {
   type ProveHttpExchangeResult,
 } from './verify-prove-handlers-shared.ts'
 
-/** Common LLM synonyms for the canonical `booleanStyle` values (keys are separator-normalized). */
-const BOOLEAN_STYLE_SYNONYMS: Readonly<Record<string, BooleanPairStyle>> = {
-  string: 'single_quote',
-  single_quoted: 'single_quote',
-  singlequote: 'single_quote',
-  double_quoted: 'double_quote',
-  doublequote: 'double_quote',
-  number: 'numeric',
-  int: 'numeric',
-  integer: 'numeric',
+const CATALOG_SCHEMA = 'kovo-boolean-diff-styles/v1'
+const PAIR_FIELDS = ['baseValue', 'trueValue', 'falseValue', 'trueSuffix', 'falseSuffix'] as const
+
+function bad(where: string, problem: string): never {
+  throw new Error(`Invalid boolean-diff style catalog: ${where} ${problem}`)
+}
+const isOneOf = <T extends string>(allowed: readonly T[], v: unknown): v is T =>
+  typeof v === 'string' && (allowed as readonly string[]).includes(v)
+
+/** Object with exactly `keys` (unknown or missing keys fail closed). */
+function exactRecord(v: unknown, where: string, keys: readonly string[]) {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) bad(where, 'must be an object')
+  for (const k of Object.keys(v)) if (!keys.includes(k)) bad(where, `has unknown key "${k}"`)
+  for (const k of keys) if (!Object.hasOwn(v, k)) bad(where, `is missing key "${k}"`)
+  return v as Record<string, unknown>
 }
 
-export const BOOLEAN_STYLE_INVALID_HINT =
-  'Omit booleanStyle to let the host try single_quote -> double_quote -> numeric automatically, ' +
-  "or pass one of: 'numeric' | 'single_quote' | 'double_quote' (a sink kind such as order_by only orders the ladder)."
+/** Non-empty array of exact records keyed by unique non-empty string `id`s. */
+function idEntries(v: unknown, at: string, keys: readonly string[]) {
+  if (!Array.isArray(v) || v.length === 0) bad(at, 'must be a non-empty array')
+  const seen = new Set<string>()
+  return v.map((entry: unknown, i) => {
+    const where = `${at}[${i}]`
+    const rec = exactRecord(entry, where, keys)
+    const id = rec.id
+    if (typeof id !== 'string' || id === '') bad(where, 'id must be a non-empty string')
+    if (seen.has(id)) bad(where, `duplicates id "${id}"`)
+    seen.add(id)
+    return { rec, id, where }
+  })
+}
+
+/** Fail-closed validator for `boolean-diff-styles.data.json`; throws a descriptive Error on any violation. */
+export function parseBooleanDiffStyleCatalog(raw: unknown) {
+  const root = exactRecord(raw, 'root', ['schema', 'styles', 'templatePlaceholders', 'invalidHint'])
+  if (root.schema !== CATALOG_SCHEMA) bad('schema', `must be "${CATALOG_SCHEMA}"`)
+  const synonyms: Record<string, BooleanPairStyle> = {}
+  const styles = idEntries(root.styles, 'styles', ['id', 'synonyms'])
+  for (const { rec, id, where } of styles) {
+    if (!isOneOf(VALID_BOOLEAN_STYLES, id)) bad(where, `id "${id}" is not a boolean pair style`)
+    if (!Array.isArray(rec.synonyms)) bad(where, 'synonyms must be an array')
+    for (const syn of rec.synonyms as unknown[]) {
+      if (typeof syn !== 'string' || !/^[a-z][a-z0-9_]*$/.test(syn)) bad(where, 'bad synonym')
+      if (Object.hasOwn(synonyms, syn) || isOneOf(VALID_BOOLEAN_STYLES, syn)) {
+        bad(where, `repeats synonym "${syn}"`)
+      }
+      synonyms[syn] = id
+    }
+  }
+  const phs = idEntries(root.templatePlaceholders, 'templatePlaceholders', [
+    'id',
+    'token',
+    'pairField',
+  ])
+  const templatePlaceholders = phs.map(({ rec: { token, pairField }, id, where }) => {
+    if (typeof token !== 'string' || token === id || !token.includes(id)) {
+      bad(where, `token must wrap the variable "${id}"`)
+    }
+    if (!isOneOf(PAIR_FIELDS, pairField)) bad(where, 'pairField is not a boolean pair field')
+    return { token, pairField }
+  })
+  for (const f of PAIR_FIELDS) {
+    const n = templatePlaceholders.filter(p => p.pairField === f).length
+    if (n !== 1) bad('templatePlaceholders', `must bind pairField "${f}" exactly once (got ${n})`)
+  }
+  const hint = root.invalidHint
+  if (typeof hint !== 'string' || hint.trim() === '') bad('invalidHint', 'must be non-empty')
+  for (const { id } of styles) if (!hint.includes(`'${id}'`)) bad('invalidHint', `omits '${id}'`)
+  return { synonyms, templatePlaceholders, invalidHint: hint }
+}
+
+const BOOLEAN_DIFF_STYLE_CATALOG = parseBooleanDiffStyleCatalog(booleanDiffStylesJson)
+
+export const BOOLEAN_STYLE_INVALID_HINT = BOOLEAN_DIFF_STYLE_CATALOG.invalidHint
 
 /** `style: null` + `sinkAlias` = run the bounded 3-style ladder in the alias's preferred order. */
 export type BooleanStyleArgParse =
@@ -103,9 +164,8 @@ export function normalizeBooleanStyleArg(raw: unknown): BooleanStyleArgParse {
       .replace(/[\s-]+/g, '_')
     const sinkAlias = booleanStyleSinkAlias(folded)
     if (sinkAlias) return { ok: true, style: null, sinkAlias }
-    candidate = Object.hasOwn(BOOLEAN_STYLE_SYNONYMS, folded)
-      ? BOOLEAN_STYLE_SYNONYMS[folded]
-      : folded
+    const { synonyms } = BOOLEAN_DIFF_STYLE_CATALOG
+    candidate = Object.hasOwn(synonyms, folded) ? synonyms[folded] : folded
   }
   const parsed = parseExplicitBooleanStyle(candidate)
   if (parsed.ok) return parsed
@@ -422,13 +482,9 @@ export function prepareBooleanCandidate(
         defaultHostMintedOracle.mintBooleanPair(b, { ...o, binding: mintBinding }),
     },
   })
-  const repl: Record<string, string> = {
-    '{{boolBase}}': booleanPair.baseValue,
-    '{{boolTrue}}': booleanPair.trueValue,
-    '{{boolFalse}}': booleanPair.falseValue,
-    '{{boolTrueSuffix}}': booleanPair.trueSuffix,
-    '{{boolFalseSuffix}}': booleanPair.falseSuffix,
-  }
+  const repl: Record<string, string> = Object.fromEntries(
+    BOOLEAN_DIFF_STYLE_CATALOG.templatePlaceholders.map(p => [p.token, booleanPair[p.pairField]]),
+  )
   const baseControlArgs = normalizeArmTarget(
     host.defaultOrigin,
     renderTemplateStrings(args.control, repl),

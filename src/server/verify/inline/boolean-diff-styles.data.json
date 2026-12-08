@@ -1,0 +1,16 @@
+{
+  "schema": "kovo-boolean-diff-styles/v1",
+  "styles": [
+    { "id": "single_quote", "synonyms": ["string", "single_quoted", "singlequote"] },
+    { "id": "double_quote", "synonyms": ["double_quoted", "doublequote"] },
+    { "id": "numeric", "synonyms": ["number", "int", "integer"] }
+  ],
+  "templatePlaceholders": [
+    { "id": "boolBase", "token": "{{boolBase}}", "pairField": "baseValue" },
+    { "id": "boolTrue", "token": "{{boolTrue}}", "pairField": "trueValue" },
+    { "id": "boolFalse", "token": "{{boolFalse}}", "pairField": "falseValue" },
+    { "id": "boolTrueSuffix", "token": "{{boolTrueSuffix}}", "pairField": "trueSuffix" },
+    { "id": "boolFalseSuffix", "token": "{{boolFalseSuffix}}", "pairField": "falseSuffix" }
+  ],
+  "invalidHint": "Omit booleanStyle to let the host try single_quote -> double_quote -> numeric automatically, or pass one of: 'numeric' | 'single_quote' | 'double_quote' (a sink kind such as order_by only orders the ladder)."
+}
