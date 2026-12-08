@@ -98,11 +98,19 @@ services:
       #      (e.g. `KOVO_HOST_SCRATCH_DIR=/tmp/kovo-scratch`).
       #   3. Mount `${KOVO_HOST_SCRATCH_DIR}:/scratch` below.
       # KOVO_HOST_SCRATCH_DIR: ${KOVO_HOST_SCRATCH_DIR:-}
+      # Optional Dual-Role Code Auditor host CLI bridge (default OFF; see the bridge volume below). Put the bearer
+      # token `scripts/kovo-cli-bridge.mjs` wrote to its `--token-file` in `.env`; it is never shown in the UI or logs.
+      # KOVO_CLI_BRIDGE_TOKEN: ${KOVO_CLI_BRIDGE_TOKEN:-}
     volumes:
       - kovo_data:/data
       - kovo_scratch:/scratch
       # Bind-mount alternative (see comment above):
       # - ${KOVO_HOST_SCRATCH_DIR}:/scratch
+      # Optional host CLI bridge (Settings -> Code Auditor backend -> Local Host CLI Bridge). Start the bridge on
+      # the host with `--socket /run/kovo-cli-bridge/bridge.sock` (mode 0600), uncomment this line and the
+      # token above, then use bridge address `unix:///run/kovo-cli-bridge/bridge.sock`. The socket is owner-only,
+      # so the bridge must run as the container's UID (10001). Mounts only the socket directory: no docker.sock.
+      # - /run/kovo-cli-bridge:/run/kovo-cli-bridge:ro
     networks:
       - default
       - docker_socket_net
