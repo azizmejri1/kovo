@@ -23,7 +23,13 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { loadPoolConfig } from '../pool-scheduler.mjs'
 import { leasesDisabled, readLeaseSnapshot } from './pool-leases.mjs'
-import { computeClusterSkew, formatPoolEvents, formatPoolLeases, formatPoolTop, readPoolEvents } from './pool-events.mjs'
+import {
+  computeClusterSkew,
+  formatPoolEvents,
+  formatPoolLeases,
+  formatPoolTop,
+  readPoolEvents,
+} from './pool-events.mjs'
 
 /** Local processes that prove the room is working (incl. remote-only jobs driven from this host). */
 export const LIVENESS_PROC_RE = new RegExp(
@@ -63,8 +69,21 @@ const alive = pid => {
 
 /** Autonomous lease state + live-job counts (the former inline block of parallel-pulse.sh). */
 export function computeLeaseLiveness({ stateDir, nowMs, procJobs = 0, poolLeases = 0 }) {
-  const out = { state: 'none', reason: null, goal: null, untilIso: null, remainingMinutes: null, queued: 0, nextItem: null }
-  Object.assign(out, { activeWorkers: 0, activeJobMarkers: 0, activeProcJobs: procJobs, activePoolLeases: poolLeases })
+  const out = {
+    state: 'none',
+    reason: null,
+    goal: null,
+    untilIso: null,
+    remainingMinutes: null,
+    queued: 0,
+    nextItem: null,
+  }
+  Object.assign(out, {
+    activeWorkers: 0,
+    activeJobMarkers: 0,
+    activeProcJobs: procJobs,
+    activePoolLeases: poolLeases,
+  })
   out.idleViolation = false
   let lease
   try {
@@ -76,25 +95,38 @@ export function computeLeaseLiveness({ stateDir, nowMs, procJobs = 0, poolLeases
   const untilMs = lease && typeof lease.untilIso === 'string' ? Date.parse(lease.untilIso) : NaN
   if (!lease || typeof lease !== 'object' || Array.isArray(lease) || !Number.isFinite(untilMs)) {
     out.state = 'invalid'
-    out.reason = !lease || typeof lease !== 'object' || Array.isArray(lease) ? 'unparseable JSON object' : 'missing/invalid untilIso'
+    out.reason =
+      !lease || typeof lease !== 'object' || Array.isArray(lease)
+        ? 'unparseable JSON object'
+        : 'missing/invalid untilIso'
     return out
   }
-  const queue = Array.isArray(lease.nextQueue) ? lease.nextQueue.filter(q => typeof q === 'string' && q.trim()) : []
+  const queue = Array.isArray(lease.nextQueue)
+    ? lease.nextQueue.filter(q => typeof q === 'string' && q.trim())
+    : []
   const goal = typeof lease.goal === 'string' ? lease.goal : null
-  Object.assign(out, { goal, untilIso: lease.untilIso, queued: queue.length, nextItem: queue[0] ?? null })
+  Object.assign(out, {
+    goal,
+    untilIso: lease.untilIso,
+    queued: queue.length,
+    nextItem: queue[0] ?? null,
+  })
   const cap = Number(lease.spendCapUsd)
   const spent = Number(lease.spentUsd)
   if (lease.goalMet === true) out.reason = 'goal met'
   else if (nowMs >= untilMs) out.reason = 'expired'
-  else if (Number.isFinite(cap) && Number.isFinite(spent) && spent >= cap) out.reason = 'budget exhausted'
-  else if (typeof lease.blocker === 'string' && lease.blocker.trim()) Object.assign(out, { state: 'blocked', reason: 'external blocker' })
+  else if (Number.isFinite(cap) && Number.isFinite(spent) && spent >= cap)
+    out.reason = 'budget exhausted'
+  else if (typeof lease.blocker === 'string' && lease.blocker.trim())
+    Object.assign(out, { state: 'blocked', reason: 'external blocker' })
   else out.state = 'active'
   if (out.state === 'none') return out
   out.remainingMinutes = Math.max(0, Math.floor((untilMs - nowMs) / 60000))
   try {
     const reg = JSON.parse(readFileSync(join(stateDir, 'worker-registry.json'), 'utf8'))
     for (const w of Object.values(reg?.workers || {})) {
-      if (w?.status === 'running' && Number.isInteger(w.pid) && w.pid > 0 && alive(w.pid)) out.activeWorkers++
+      if (w?.status === 'running' && Number.isInteger(w.pid) && w.pid > 0 && alive(w.pid))
+        out.activeWorkers++
     }
   } catch (e) {
     if (e?.code !== 'ENOENT') out.registryError = e?.name ?? 'Error'
@@ -118,13 +150,21 @@ export function loadWarmFarmTopology(stateDir) {
   try {
     raw = JSON.parse(readFileSync(join(stateDir, 'warm-farm-topology.json'), 'utf8'))
   } catch (e) {
-    return { caps: {}, appToNode: {}, present: false, ...(e?.code === 'ENOENT' ? {} : { error: e?.name ?? 'Error' }) }
+    return {
+      caps: {},
+      appToNode: {},
+      present: false,
+      ...(e?.code === 'ENOENT' ? {} : { error: e?.name ?? 'Error' }),
+    }
   }
   const caps = {}
   for (const [node, v] of Object.entries(raw?.nodes ?? {})) {
-    if (Number.isInteger(v?.maxStandingContainers) && v.maxStandingContainers >= 0) caps[node] = v.maxStandingContainers
+    if (Number.isInteger(v?.maxStandingContainers) && v.maxStandingContainers >= 0)
+      caps[node] = v.maxStandingContainers
   }
-  const appToNode = Object.fromEntries(Object.entries(raw?.appToNode ?? {}).filter(([, n]) => typeof n === 'string'))
+  const appToNode = Object.fromEntries(
+    Object.entries(raw?.appToNode ?? {}).filter(([, n]) => typeof n === 'string'),
+  )
   return { caps, appToNode, present: true }
 }
 
@@ -132,40 +172,65 @@ export function loadWarmFarmTopology(stateDir) {
 export function computeClusterAlerts(skew, nodes, topology = { caps: {}, appToNode: {} }) {
   const alerts = []
   const add = (code, line) => alerts.push({ code, line })
-  const headless = nodes.filter(n => !n.interactive).map(n => [n.name, skew.jobsByNode[n.name] ?? 0])
+  const headless = nodes
+    .filter(n => !n.interactive)
+    .map(n => [n.name, skew.jobsByNode[n.name] ?? 0])
   if (headless.length > 1) {
     const sorted = [...headless].sort((a, b) => b[1] - a[1])
     const [hi, lo] = [sorted[0], sorted.at(-1)]
     if (skew.headlessSkew >= SKEW_ALERT_RATIO && hi[1] - lo[1] >= SKEW_ALERT_MIN_DELTA) {
       const spread = `${hi[0]} ${hi[1]}j vs ${lo[0]} ${lo[1]}j`
       const fix = `place the next batch with --pool auto; check ${lo[0]} is online`
-      add('CLUSTER_SKEW', `ACTION CLUSTER_SKEW: headlessSkew=${skew.headlessSkew} (${spread}) — ${fix}`)
+      add(
+        'CLUSTER_SKEW',
+        `ACTION CLUSTER_SKEW: headlessSkew=${skew.headlessSkew} (${spread}) — ${fix}`,
+      )
     }
   }
   const p95 = skew.queueWaitMs.p95
   if (p95 !== null && p95 >= QUEUE_WAIT_ALERT_MS) {
     const over = `p95=${Math.round(p95 / 60_000)}m over ${skew.queueWaitMs.n} placements`
-    add('CLUSTER_QUEUE_WAIT', `ACTION CLUSTER_QUEUE_WAIT: placement queue wait ${over} — pool saturated; shed or defer heavy kinds`)
+    add(
+      'CLUSTER_QUEUE_WAIT',
+      `ACTION CLUSTER_QUEUE_WAIT: placement queue wait ${over} — pool saturated; shed or defer heavy kinds`,
+    )
   }
   for (const [node, psi] of Object.entries(skew.psi)) {
     const hot = Object.keys(PSI_ALERT).filter(k => (psi[k] ?? 0) >= PSI_ALERT[k])
-    if (hot.length) add('CLUSTER_PSI', `WARN CLUSTER_PSI: ${node} pressure ${hot.map(k => `${k}=${psi[k]}`).join(' ')} (some avg10 %)`)
+    if (hot.length)
+      add(
+        'CLUSTER_PSI',
+        `WARN CLUSTER_PSI: ${node} pressure ${hot.map(k => `${k}=${psi[k]}`).join(' ')} (some avg10 %)`,
+      )
   }
   for (const [node, total] of Object.entries(skew.containersByNode)) {
     const cap = topology.caps[node]
     if (cap === undefined && total > 0) {
-      add('CONTAINERS_UNCAPPED', `ACTION CONTAINERS_UNCAPPED: ${node} runs ${total} containers, no maxStandingContainers in topology`)
+      add(
+        'CONTAINERS_UNCAPPED',
+        `ACTION CONTAINERS_UNCAPPED: ${node} runs ${total} containers, no maxStandingContainers in topology`,
+      )
     } else if (cap !== undefined && total > cap) {
-      add('CONTAINERS_OVER_CAP', `ACTION CONTAINERS_OVER_CAP: ${node} runs ${total}/${cap} containers — GC per hygiene Playbook F`)
+      add(
+        'CONTAINERS_OVER_CAP',
+        `ACTION CONTAINERS_OVER_CAP: ${node} runs ${total}/${cap} containers — GC per hygiene Playbook F`,
+      )
     }
     for (const app of Object.keys(skew.appsByNode[node] ?? {})) {
       const home = topology.appToNode[app]
-      if (home && home !== node) add('CONTAINERS_MISPLACED', `WARN CONTAINERS_MISPLACED: ${app} runs on ${node} (topology home ${home})`)
+      if (home && home !== node)
+        add(
+          'CONTAINERS_MISPLACED',
+          `WARN CONTAINERS_MISPLACED: ${app} runs on ${node} (topology home ${home})`,
+        )
     }
   }
   if (skew.unleasedPlacements > 0) {
     const n = skew.unleasedPlacements
-    add('UNLEASED_PLACEMENTS', `ACTION UNLEASED_PLACEMENTS: ${n} placement(s) bypassed the lease ledger — use --pool auto`)
+    add(
+      'UNLEASED_PLACEMENTS',
+      `ACTION UNLEASED_PLACEMENTS: ${n} placement(s) bypassed the lease ledger — use --pool auto`,
+    )
   }
   return alerts
 }
@@ -176,7 +241,9 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
   const report = { errors: [] }
   let nodes = []
   try {
-    nodes = loadPoolConfig({ env: scoped }).filter(n => !n.disabled).map(n => ({ name: n.name, interactive: !!n.interactive }))
+    nodes = loadPoolConfig({ env: scoped })
+      .filter(n => !n.disabled)
+      .map(n => ({ name: n.name, interactive: !!n.interactive }))
   } catch (e) {
     report.errors.push(`pool config: ${e?.name ?? 'Error'}`)
   }
@@ -186,7 +253,9 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
   } catch (e) {
     report.errors.push(`pool leases: ${e?.name ?? 'Error'}`)
   }
-  for (const l of leases) if (l.node && !nodes.some(n => n.name === l.node)) nodes.push({ name: l.node, interactive: false })
+  for (const l of leases)
+    if (l.node && !nodes.some(n => n.name === l.node))
+      nodes.push({ name: l.node, interactive: false })
   let journal = { events: [], malformed: 0, truncated: false }
   try {
     journal = readPoolEvents({ env: scoped, sinceMs: nowMs - 30 * 60_000 })
@@ -200,7 +269,11 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
     nodes,
     liveLeases: leases.length,
     ...skew,
-    events: { n: journal.events.length, malformed: journal.malformed, truncated: journal.truncated },
+    events: {
+      n: journal.events.length,
+      malformed: journal.malformed,
+      truncated: journal.truncated,
+    },
     topology: { present: topology.present, caps: topology.caps },
     alerts: computeClusterAlerts(skew, nodes, topology),
     bar: formatPoolTop(skew, nodes),
@@ -213,12 +286,24 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
 export function renderPulseText({ lease: l = {}, cluster: c } = {}) {
   const out = []
   if (l.state === 'active' || l.state === 'blocked') {
-    const jobs = (l.activeWorkers || 0) + (l.activeJobMarkers || 0) + (l.activeProcJobs || 0) + (l.activePoolLeases || 0)
+    const jobs =
+      (l.activeWorkers || 0) +
+      (l.activeJobMarkers || 0) +
+      (l.activeProcJobs || 0) +
+      (l.activePoolLeases || 0)
     const tag = l.state === 'active' ? 'ACTIVE' : 'BLOCKED'
-    out.push(`autonomous_lease=${tag} (until=${l.untilIso}, remaining=${l.remainingMinutes}m, queued=${l.queued}, live_workers=${jobs})`)
+    out.push(
+      `autonomous_lease=${tag} (until=${l.untilIso}, remaining=${l.remainingMinutes}m, queued=${l.queued}, live_workers=${jobs})`,
+    )
     if (l.idleViolation) {
-      out.push(`ACTION LEASE_IDLE_VIOLATION: active autonomous lease has 0 active workers — ${IDLE_ACTION}`)
-      out.push(l.nextItem ? `  next: ${l.nextItem}` : '  nextQueue empty — dispatch the top kovo-why reject')
+      out.push(
+        `ACTION LEASE_IDLE_VIOLATION: active autonomous lease has 0 active workers — ${IDLE_ACTION}`,
+      )
+      out.push(
+        l.nextItem
+          ? `  next: ${l.nextItem}`
+          : '  nextQueue empty — dispatch the top kovo-why reject',
+      )
     }
   } else if (l.state === 'invalid') {
     out.push(`autonomous_lease=invalid (${l.reason || 'unknown'}) — fix autonomous-lease.json`)
@@ -228,9 +313,11 @@ export function renderPulseText({ lease: l = {}, cluster: c } = {}) {
   if (!c) return [...out, 'cluster: unavailable (pulse-cluster report failed)']
   out.push(c.bar, `pool leases (${c.liveLeases} live):`, ...c.leaseLines)
   for (const a of c.alerts) out.push(a.line)
-  if (c.alerts.some(a => a.code === 'CLUSTER_QUEUE_WAIT')) out.push('recent pool events:', ...c.recentEventLines)
+  if (c.alerts.some(a => a.code === 'CLUSTER_QUEUE_WAIT'))
+    out.push('recent pool events:', ...c.recentEventLines)
   for (const e of c.errors) out.push(`WARN cluster: ${e} — telemetry partial`)
-  if (c.events.malformed > 0) out.push(`WARN cluster: ${c.events.malformed} malformed pool-events.jsonl line(s) skipped`)
+  if (c.events.malformed > 0)
+    out.push(`WARN cluster: ${c.events.malformed} malformed pool-events.jsonl line(s) skipped`)
   return out
 }
 
@@ -238,8 +325,10 @@ function cliPulse(argv) {
   const arg = k => argv[argv.indexOf(k) + 1]
   const stateDir = resolve(arg('--state-dir'))
   const nowEpoch = Number(arg('--now-epoch'))
-  const nowMs = (Number.isFinite(nowEpoch) && nowEpoch > 0 ? nowEpoch : Math.floor(Date.now() / 1000)) * 1000
-  const ps = () => execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
+  const nowMs =
+    (Number.isFinite(nowEpoch) && nowEpoch > 0 ? nowEpoch : Math.floor(Date.now() / 1000)) * 1000
+  const ps = () =>
+    execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
   const procJobs = argv.includes('--skip-proc-scan') ? 0 : countLivenessProcs(ps())
   const cluster = buildClusterReport({ stateDir, nowMs })
   const lease = computeLeaseLiveness({ stateDir, nowMs, procJobs, poolLeases: cluster.liveLeases })
@@ -248,10 +337,16 @@ function cliPulse(argv) {
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const [cmd, ...rest] = process.argv.slice(2)
-  if (cmd === 'pulse' && rest.includes('--state-dir')) process.stdout.write(`${JSON.stringify(cliPulse(rest))}\n`)
-  else if (cmd === 'render') process.stdout.write(`${renderPulseText(JSON.parse(readFileSync(0, 'utf8') || '{}')).join('\n')}\n`)
+  if (cmd === 'pulse' && rest.includes('--state-dir'))
+    process.stdout.write(`${JSON.stringify(cliPulse(rest))}\n`)
+  else if (cmd === 'render')
+    process.stdout.write(
+      `${renderPulseText(JSON.parse(readFileSync(0, 'utf8') || '{}')).join('\n')}\n`,
+    )
   else {
-    process.stderr.write('usage: pulse-cluster.mjs pulse --state-dir <dir> --now-epoch <s> [--skip-proc-scan] | render < json\n')
+    process.stderr.write(
+      'usage: pulse-cluster.mjs pulse --state-dir <dir> --now-epoch <s> [--skip-proc-scan] | render < json\n',
+    )
     process.exitCode = 2
   }
 }

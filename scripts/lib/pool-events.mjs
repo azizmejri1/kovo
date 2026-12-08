@@ -17,7 +17,15 @@
  * Zero dependencies.
  */
 
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs'
+import {
+  appendFileSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  statSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -32,7 +40,10 @@ const PSI_KEYS = ['cpu', 'mem', 'io']
 
 export function poolEventsPath(env = process.env) {
   if (env.KOVO_POOL_EVENTS_PATH) return env.KOVO_POOL_EVENTS_PATH
-  return join(env.KOVO_STATE_DIR || join(env.HOME || homedir(), '.config', 'kovo'), 'pool-events.jsonl')
+  return join(
+    env.KOVO_STATE_DIR || join(env.HOME || homedir(), '.config', 'kovo'),
+    'pool-events.jsonl',
+  )
 }
 
 export function poolEventsDisabled(env = process.env) {
@@ -64,10 +75,21 @@ export function sanitizePoolEvent(raw, now = Date.now()) {
   if (!raw || typeof raw !== 'object' || !POOL_EVENT_TYPES.includes(raw.type)) return null
   const ts = raw.ts === undefined ? now : nonNeg(raw.ts)
   if (ts === undefined) return null
-  const ev = { v: POOL_EVENTS_VERSION, ts, type: raw.type, node: name(raw.node), jobKind: name(raw.jobKind) }
-  ev.leaseId = typeof raw.leaseId === 'string' && LEASE_ID_RE.test(raw.leaseId) ? raw.leaseId : undefined
+  const ev = {
+    v: POOL_EVENTS_VERSION,
+    ts,
+    type: raw.type,
+    node: name(raw.node),
+    jobKind: name(raw.jobKind),
+  }
+  ev.leaseId =
+    typeof raw.leaseId === 'string' && LEASE_ID_RE.test(raw.leaseId) ? raw.leaseId : undefined
   ev.leased = typeof raw.leased === 'boolean' ? raw.leased : undefined
-  Object.assign(ev, { queueWaitMs: nonNeg(raw.queueWaitMs), psi: sanitizePsi(raw.psi), byApp: sanitizeByApp(raw.byApp) })
+  Object.assign(ev, {
+    queueWaitMs: nonNeg(raw.queueWaitMs),
+    psi: sanitizePsi(raw.psi),
+    byApp: sanitizeByApp(raw.byApp),
+  })
   for (const k of Object.keys(ev)) if (ev[k] === undefined) delete ev[k]
   return ev
 }
@@ -95,7 +117,12 @@ export function appendPoolEvent(event, { env = process.env, path, now = Date.now
  * Tail the journal: `{ events, malformed, truncated }` (oldest first). Missing file = no events.
  * Only the last `tailBytes` are read; a partial first line in that window is skipped, never parsed.
  */
-export function readPoolEvents({ env = process.env, path, sinceMs = 0, tailBytes = DEFAULT_TAIL_BYTES } = {}) {
+export function readPoolEvents({
+  env = process.env,
+  path,
+  sinceMs = 0,
+  tailBytes = DEFAULT_TAIL_BYTES,
+} = {}) {
   const p = path ?? poolEventsPath(env)
   let fd
   try {
@@ -149,20 +176,30 @@ function percentile(sorted, q) {
  * - containersByApp / containersByNode / psi: from the latest `probe` event per node in the window.
  * - unleasedPlacements: `place` events with `leased: false` (placements that bypassed the lease ledger).
  */
-export function computeClusterSkew({ nodes = [], leases = [], events = [], now = Date.now(), windowMs = 30 * 60_000 } = {}) {
+export function computeClusterSkew({
+  nodes = [],
+  leases = [],
+  events = [],
+  now = Date.now(),
+  windowMs = 30 * 60_000,
+} = {}) {
   const jobsByNode = {}
   for (const n of nodes) jobsByNode[n.name] = 0
   for (const l of leases) if (l?.node) jobsByNode[l.node] = (jobsByNode[l.node] ?? 0) + 1
   const headless = nodes.filter(n => !n.interactive).map(n => jobsByNode[n.name] ?? 0)
   const hMax = headless.length ? Math.max(...headless) : 0
   const hMin = headless.length ? Math.min(...headless) : 0
-  const headlessSkew = hMax > 0 && headless.length > 1 ? Math.round(((hMax - hMin) / hMax) * 100) / 100 : 0
+  const headlessSkew =
+    hMax > 0 && headless.length > 1 ? Math.round(((hMax - hMin) / hMax) * 100) / 100 : 0
   const recent = events.filter(e => now - e.ts <= windowMs)
-  const waits = recent.filter(e => e.type === 'place' && e.queueWaitMs !== undefined).map(e => e.queueWaitMs)
+  const waits = recent
+    .filter(e => e.type === 'place' && e.queueWaitMs !== undefined)
+    .map(e => e.queueWaitMs)
   waits.sort((a, b) => a - b)
   const latestProbe = {}
   for (const e of recent) {
-    if (e.type === 'probe' && e.node && (!latestProbe[e.node] || latestProbe[e.node].ts <= e.ts)) latestProbe[e.node] = e
+    if (e.type === 'probe' && e.node && (!latestProbe[e.node] || latestProbe[e.node].ts <= e.ts))
+      latestProbe[e.node] = e
   }
   const containersByApp = {}
   const containersByNode = {}
@@ -182,7 +219,12 @@ export function computeClusterSkew({ nodes = [], leases = [], events = [], now =
     jobsByNode,
     headlessJobs: headless.reduce((a, b) => a + b, 0),
     headlessSkew,
-    queueWaitMs: { n: waits.length, p50: percentile(waits, 0.5), p95: percentile(waits, 0.95), max: waits.at(-1) ?? null },
+    queueWaitMs: {
+      n: waits.length,
+      p50: percentile(waits, 0.5),
+      p95: percentile(waits, 0.95),
+      max: waits.at(-1) ?? null,
+    },
     containersByApp,
     containersByNode,
     appsByNode,
