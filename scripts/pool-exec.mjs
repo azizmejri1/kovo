@@ -8,8 +8,8 @@
  *     [--no-dirty] [--no-daemon] [--ssh-timeout-ms <ms>] [--pull-artifact <remoteRel>:<localPath>]...
  *     [--oss-mirror <https-url>@<sha>] -- <command...>
  *
- * Acquires a compute lease from pool-daemon (falling back to direct pool-scheduler.mjs if the
- * daemon is unavailable). On `local`, executes directly. On a remote node (e.g. kovo-worker-1),
+ * Acquires a pool-leases.json v2 placement lease through pool-daemon (or directly through the same
+ * ledger when the daemon is unavailable / --no-daemon); the lease is heartbeated and released. On `local`, executes directly. On a remote node (e.g. kovo-worker-1),
  * ships HEAD via secret-free git bundle + optional dirty working-tree patch via scp, executes
  * inside an isolated temp worktree under ~/guardian-lab/repo with symlinked node_modules,
  * streams stdout/stderr live, cleans up, releases the lease, and exits with the exact exit code.
@@ -47,7 +47,6 @@ import {
   probePool,
   remotePathExpr,
   resolveProfile,
-  selectNode,
   shellQuote,
   sshExec,
   validateRemoteRepoDir,
@@ -75,8 +74,8 @@ export const USAGE = `Usage:
       [--no-dirty] [--no-daemon] [--ssh-timeout-ms <ms>] [--pull-artifact <remoteRel>:<localPath>]...
       [--oss-mirror <https-url>@<sha>] -- <command...>
 
-Runs <command...> transparently on the highest-headroom compute pool node via pool-daemon
-(or pool-scheduler.mjs fallback), shipping HEAD + optional dirty diff patch over git bundle + scp.
+Runs <command...> transparently on the highest-headroom compute pool node via a pool-leases.json lease
+(pool-daemon, or direct ledger placement), shipping HEAD + optional dirty diff patch over git bundle + scp.
 --pull-artifact (repeatable): worktree-relative file copied back after the command (SQLite WAL checkpointed,
   SHA-256 verified, then the remote temp dir is removed); a failed pull turns a green command into exit 1.
 --oss-mirror: hydrate $HOME/.cache/kovo/oss-mirrors/<slug>/<sha> on the placed node (read-only, shared) and
@@ -614,38 +613,8 @@ export async function runPoolExec({
   let lease = null
   const deadline = Date.now() + Math.max(0, waitSec) * 1000
   for (;;) {
-    if (useDaemon || deps.acquireLease) {
-      lease = await acquireFn(leaseOpts)
-    } else {
-      const nodes = loadPoolConfig({ env })
-      const state = deps.probePool ? await deps.probePool(nodes) : await probePool({ nodes, sshTimeoutMs })
-      const filtered = effectiveNodeReq === 'auto'
-        ? state.nodes
-        : state.nodes.filter((n) => n.name === effectiveNodeReq || n.host === effectiveNodeReq)
-      const decision = selectNode({ nodes: filtered }, job)
-      lease = decision.action === 'place'
-        ? {
-            ok: true,
-            action: 'place',
-            leaseId: null,
-            fallback: true,
-            node: decision.node,
-            local: Boolean(decision.local),
-            ...(decision.host ? { host: decision.host } : {}),
-            effectiveFreeRatio: decision.effectiveFreeRatio,
-            headroom: decision.headroom,
-          }
-        : {
-            ok: false,
-            action: 'wait',
-            leaseId: null,
-            fallback: true,
-            reason: decision.reason,
-            bestHeadroom: decision.bestHeadroom,
-            bestNode: decision.bestNode,
-            rejected: decision.rejected,
-          }
-    }
+    // --no-daemon still records a pool-leases lease (direct ledger placement); there is no lease-less path.
+    lease = await acquireFn({ ...leaseOpts, useDaemon })
     if (lease?.ok) break
     if (Date.now() >= deadline) {
       return {
@@ -660,13 +629,23 @@ export async function runPoolExec({
     await new Promise((r) => setTimeout(r, Math.min(1000, Math.max(50, deadline - Date.now()))))
   }
 
+  const leaseRef = { via: lease.via, host: daemonHost, port: daemonPort, env }
   let hbTimer = null
   if (lease.leaseId && ttlSec >= 6) {
     const intervalMs = Math.max(2000, Math.floor((ttlSec * 1000) / 3))
+    let lostWarned = false
     hbTimer = setInterval(() => {
-      heartbeatFn(lease.leaseId, { ttlSec, host: daemonHost, port: daemonPort, env }).catch(() => {
-        // Best-effort lease heartbeat; lease will renew on next tick or expire naturally.
-      })
+      Promise.resolve(heartbeatFn(lease.leaseId, { ...leaseRef, ttlSec }))
+        .then((hb) => {
+          if (hb?.ok === false && hb.error === 'lease_not_found' && !lostWarned) {
+            lostWarned = true
+            stderr?.write?.(`[pool-exec] warn: lease ${lease.leaseId} on ${lease.node} was pruned while the job runs\n`)
+          }
+        })
+        .catch((err) => {
+          // Transient daemon/ledger error: the next tick retries before the TTL (3x the interval) lapses.
+          stderr?.write?.(`[pool-exec] warn: lease heartbeat failed (${err?.code ?? err?.message ?? err})\n`)
+        })
     }, intervalMs)
     hbTimer.unref?.()
   }
@@ -721,8 +700,9 @@ export async function runPoolExec({
   } finally {
     if (hbTimer) clearInterval(hbTimer)
     if (lease?.leaseId) {
-      await releaseFn(lease.leaseId, { host: daemonHost, port: daemonPort, env }).catch(() => {
-        // Best-effort lease release; daemon TTL auto-expires if unreachable.
+      await Promise.resolve(releaseFn(lease.leaseId, leaseRef)).catch((err) => {
+        // The lease's owner PID (this process) exits next, so the ledger prunes it anyway.
+        stderr?.write?.(`[pool-exec] warn: lease release failed (${err?.code ?? err?.message ?? err})\n`)
       })
     }
   }

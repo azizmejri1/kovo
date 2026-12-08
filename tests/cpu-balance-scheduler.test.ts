@@ -84,16 +84,22 @@ describe('pool-leases: cross-process ledger', () => {
     })
     assert.match(lease.id, /^pl-/)
     const disk = JSON.parse(readFileSync(path, 'utf8'))
-    assert.equal(disk.version, 1)
+    assert.equal(disk.version, 2)
     assert.deepEqual(Object.keys(disk.leases[0]).sort(), [
+      'caller',
+      'containers',
       'cores',
       'expiresAt',
       'id',
       'jobKind',
       'node',
+      'pgid',
       'pid',
+      'pidStart',
       'ramGb',
+      'renewedAt',
       'startedAt',
+      'ttlMs',
     ])
     assert.deepEqual(disk.lastPlacedAt, { 'kovo-worker-1': now })
     const snap = leases.readLeaseSnapshot({ path, now: now + 1 })
@@ -161,6 +167,9 @@ describe('pool-leases: cross-process ledger', () => {
       false,
     )
     assert.equal(leases.leasesDisabled({}), false)
+    // --test-isolation=none batches carry no NODE_TEST_CONTEXT: the `--test` execArgv still disables.
+    assert.equal(leases.leasesDisabled({}, ['--test', '--test-isolation=none']), true)
+    assert.equal(leases.leasesDisabled({ KOVO_POOL_LEASES_PATH: path }, ['--test']), false)
     // KOVO_STATE_DIR places the default ledger; KOVO_POOL_LEASES_PATH overrides it.
     const stateDir = dirname(path)
     seedLease({ env: { KOVO_STATE_DIR: stateDir }, now: Date.now() }, 'local', spec)
@@ -196,7 +205,7 @@ describe('pool-leases: cross-process ledger', () => {
     assert.equal(disk.leases[0].expiresAt - disk.leases[0].startedAt, 15 * 60_000)
     assert.equal(pool.leaseTtlMs('merge-gate'), 5 * 60_000)
     assert.equal(pool.leaseTtlMs('worker-gate'), 5 * 60_000)
-    assert.equal(pool.leaseTtlMs('bench-scan'), 10 * 60_000)
+    assert.equal(pool.leaseTtlMs('bench-scan'), 30 * 60_000)
     // --dry-run / --no-lease see the leases but never record one.
     const dry = pool.pickWithLeases(state, { job: 'coding-worker', dryRun: true }, { path })
     assert.equal(dry.lease, null)
