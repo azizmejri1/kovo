@@ -14,7 +14,12 @@
 import { lstatSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import type { ArtifactId, BlobRef, RunId, SessionId } from '../../shared/brands.ts'
-import { parseArtifactId, parseBlobRef, parseRunId, parseSessionId } from '../core/ids/custody-ids.ts'
+import {
+  parseArtifactId,
+  parseBlobRef,
+  parseRunId,
+  parseSessionId,
+} from '../core/ids/custody-ids.ts'
 import type { GcLivenessSnapshot } from './repos/evidence-pins.ts'
 import { emptyOrphanSweepReport } from './storage-maintenance-reports.ts'
 import type { OrphanSweepReport } from './storage-maintenance-reports.ts'
@@ -52,11 +57,16 @@ interface CustodyLiveness {
 }
 
 /** Every id must parse: a protective set with a non-custody token aborts the sweep before any deletion. */
-function strictCustodySet<T>(raw: Iterable<string>, parse: (v: unknown) => T | null, label: string): Set<T> {
+function strictCustodySet<T>(
+  raw: Iterable<string>,
+  parse: (v: unknown) => T | null,
+  label: string,
+): Set<T> {
   const out = new Set<T>()
   for (const value of raw) {
     const id = parse(value)
-    if (id === null) throw new TypeError(`GC liveness ${label} holds a non-custody id (orphan sweep aborted).`)
+    if (id === null)
+      throw new TypeError(`GC liveness ${label} holds a non-custody id (orphan sweep aborted).`)
     out.add(id)
   }
   return out
@@ -75,7 +85,11 @@ function parsedCustodySet<T>(raw: Iterable<string>, parse: (v: unknown) => T | n
 function custodyLiveness(snapshot: GcLivenessSnapshot): CustodyLiveness {
   return {
     protectedRunIds: strictCustodySet(snapshot.protectedRunIds, parseRunId, 'protectedRunIds'),
-    activeSessionIds: strictCustodySet(snapshot.activeSessionIds, parseSessionId, 'activeSessionIds'),
+    activeSessionIds: strictCustodySet(
+      snapshot.activeSessionIds,
+      parseSessionId,
+      'activeSessionIds',
+    ),
     liveRunIds: parsedCustodySet(snapshot.liveRunIds, parseRunId),
     liveSessionIds: parsedCustodySet(snapshot.liveSessionIds, parseSessionId),
     liveTenantSegments: snapshot.liveTenantSegments,
@@ -473,14 +487,7 @@ function sweepUnreferencedArtifactSubtree<T>(
       continue
     }
     if (info.isDirectory()) {
-      const emptied = sweepUnreferencedArtifactSubtree(
-        host,
-        full,
-        cutoffMs,
-        refs,
-        report,
-        true,
-      )
+      const emptied = sweepUnreferencedArtifactSubtree(host, full, cutoffMs, refs, report, true)
       if (emptied) removedAnyChild = true
       else remaining += 1
     } else if (info.isFile()) {

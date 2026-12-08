@@ -35,7 +35,10 @@ function resolveRepoPath(
   const rel = stripped.replace(/^\/+/, '')
   if (rel.split(/[\\/]+/).includes('..'))
     throw new Error('ctx.repos path escapes the repository snapshot.')
-  const relPosix = rel.split(/[\\/]+/).filter(seg => seg !== '' && seg !== '.').join('/')
+  const relPosix = rel
+    .split(/[\\/]+/)
+    .filter(seg => seg !== '' && seg !== '.')
+    .join('/')
   const abs = mintScopedRepoPath(resolve(dir), relPosix, {
     isSecretPath: isSecretWorkspacePath,
     allowSecretDirList: listing,

@@ -7,7 +7,14 @@
 import { extname } from 'node:path'
 
 const SECRET_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.key', '.pem', '.pat', '.salt', '.p12', '.pfx', '.jks', '.keystore',
+  '.key',
+  '.pem',
+  '.pat',
+  '.salt',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
 ])
 
 const SECRET_EXACT_BASENAMES: ReadonlySet<string> = new Set([
@@ -28,7 +35,8 @@ const SECRET_EXACT_BASENAMES: ReadonlySet<string> = new Set([
   'secrets.yaml',
 ])
 
-const SECRET_CREDENTIAL_FILE_RE = /(?:^|[._-])credentials(?:$|\.(?:json|ya?ml|toml|ini|cfg|conf|txt|xml|properties|env|bak)$)|\.(?:credentials|secret|secrets)$/i
+const SECRET_CREDENTIAL_FILE_RE =
+  /(?:^|[._-])credentials(?:$|\.(?:json|ya?ml|toml|ini|cfg|conf|txt|xml|properties|env|bak)$)|\.(?:credentials|secret|secrets)$/i
 const SECRET_DIR_SEGMENT_RE = /^(?:\.?credentials|\.secrets)$/i
 
 /** True when one directory segment names a credential / secrets directory. */

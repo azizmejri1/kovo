@@ -149,7 +149,10 @@ describe('orphan sweep keeps RunId and SessionId liveness disjoint', () => {
       { protectedRunIds: new Set(['run_active', '../escape']) },
       { activeSessionIds: new Set(['sess active']) },
     ]) {
-      assert.throws(() => sweepOrphansWithSnapshot(host(tmp), snapshot(overrides), NOW), /non-custody id/)
+      assert.throws(
+        () => sweepOrphansWithSnapshot(host(tmp), snapshot(overrides), NOW),
+        /non-custody id/,
+      )
       assert.equal(existsSync(join(tmp, 'scratch/stale_tmp/f')), true)
       assert.equal(existsSync(join(tmp, `artifacts/tenant_a/blobs/aa/${BLOB_DEAD}.txt`)), true)
     }
