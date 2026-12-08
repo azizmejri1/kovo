@@ -146,6 +146,11 @@ static_checks_declare() {
   static_check "exhaustive union switch lint" node scripts/check-exhaustive.ts
   static_check "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
   static_check "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
+  # EXPERIMENT-HARNESS-ARCH b (<1s, parser-only): src/server/experiments/** structural invariants only (manifest,
+  # 1-way fence, no cross-experiment imports, no private kernel imports); count/ageDays/loc are informational.
+  if [[ -f scripts/check-experiments.ts ]]; then
+    static_check "experiment quarantine guard (structural invariants + inventory)" node scripts/check-experiments.ts
+  fi
   static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
   static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
   # Semantic-regex / semantic-wordlist ban + per-file downward-only ratchet + identifier tombstones (<1.5s,
