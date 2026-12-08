@@ -5,6 +5,7 @@
  * them into the ordered host actions a model turn would have issued (a host `read_source` anchor ahead of each
  * `emit_blueprint`), so every candidate walks the identical Gate A + Gate B admission path.
  */
+import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import {
   CODE_AUDITOR_POOL_BOUNDS,
@@ -78,6 +79,26 @@ const EMIT_ARG_KEYS: readonly string[] = Object.keys(
 )
 
 /** The bridge's opaque snapshot id for the run's repo checkout (its directory name), when it is a valid id. */
+/** Bridge task-ID contract: ASCII-safe, `<= 128` chars (the bridge rejects ids > 200 with `invalid_task_id`). */
+const BRIDGE_TASK_ID_MAX = 128
+const BRIDGE_TASK_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
+const BRIDGE_TASK_ID_HASH_HEX = 16
+
+/**
+ * Deterministic bridge task ID for a mission ID. Ids already matching the bridge-safe charset pass through
+ * unchanged; anything else becomes `<slug>~<sha256-16>` of the ORIGINAL id. `~` is outside the pass-through
+ * charset, so a rewritten id can never collide with a pass-through id, and distinct originals differ by hash.
+ */
+export function bridgeTaskId(missionId: string): string {
+  if (BRIDGE_TASK_ID_RE.test(missionId)) return missionId
+  const hash = createHash('sha256').update(missionId).digest('hex').slice(0, BRIDGE_TASK_ID_HASH_HEX)
+  const slug = missionId
+    .replace(/[^A-Za-z0-9._:-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, BRIDGE_TASK_ID_MAX - BRIDGE_TASK_ID_HASH_HEX - 1)
+  return `${slug || 'mission'}~${hash}`
+}
+
 const snapshotIdOf = (repoDir: string): string | undefined => {
   const id = repoDir ? basename(repoDir) : ''
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : undefined
@@ -187,7 +208,7 @@ export function bridgeMissionRunner(
     const origins = `In-scope origins: ${input.origins.join(', ') || '(none)'}`
     const res = await client.runReadOnlyAgent(
       {
-        taskId: input.mission.id,
+        taskId: bridgeTaskId(input.mission.id),
         provider: config.provider,
         ...(config.model ? { model: config.model } : {}),
         systemPrompt: [CODE_AUDITOR_MISSION_SYSTEM_PREFIX, BRIDGE_OUTPUT_RULES, origins].join('\n'),

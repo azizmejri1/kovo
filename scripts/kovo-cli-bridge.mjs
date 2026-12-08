@@ -8,15 +8,21 @@
  * `--token-file` (or taken from `KOVO_CLI_BRIDGE_TOKEN`) and is never printed.
  */
 import { randomBytes } from 'node:crypto'
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
   CLI_BRIDGE_PROVIDERS,
   createCliBridgeServer,
   listenCliBridge,
 } from './lib/cli-bridge-core.mjs'
+
+/** Default concurrent missions: two concurrent scans x 8 frontier missions fit without `bridge_busy`. */
+export const DEFAULT_MAX_CONCURRENCY = 16
+/** Hard ceiling (matches the core's clamp). */
+export const MAX_CONCURRENCY_CEILING = 16 // kovo-cap: physical:CLI_BRIDGE_MAX_CONCURRENCY
 
 const USAGE = `Usage: node scripts/kovo-cli-bridge.mjs (--socket <path> | --port <n>) [options]
 
@@ -29,7 +35,7 @@ Options:
   --snapshots-root <dir>   Directory holding repo snapshots (default: \${KOVO_DATA_DIR:-~/.kovo}/scratch)
   --token-file <path>      Write the per-launch bearer token here (mode 0600). Required unless
                            KOVO_CLI_BRIDGE_TOKEN (>= 32 chars) is set.
-  --max-concurrency <n>    Concurrent missions (1..16, default 4)
+  --max-concurrency <n>    Concurrent missions (1..16, default 16; env KOVO_CLI_BRIDGE_MAX_CONCURRENCY)
   -h, --help               Show this help
 
 Docker example (socket mount; no CLI credentials enter the container):
@@ -38,8 +44,16 @@ Docker example (socket mount; no CLI credentials enter the container):
              -v ~/.kovo/cli-bridge.token:/run/kovo/cli-bridge.token:ro ... kovo
 `
 
-/** @param {string[]} argv */
-function parseBridgeArgs(argv) {
+/** @param {string} raw @param {string} label */
+function parseConcurrency(raw, label) {
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENCY_CEILING)
+    throw new Error(`${label} must be an integer 1..${MAX_CONCURRENCY_CEILING}`)
+  return n
+}
+
+/** @param {string[]} argv @param {Record<string, string | undefined>} [env] */
+export function parseBridgeArgs(argv, env = process.env) {
   const { values } = parseArgs({
     args: argv,
     strict: true,
@@ -62,14 +76,13 @@ function parseBridgeArgs(argv) {
       throw new Error('--port must be an integer 0..65535')
     port = Number(values.port)
   }
-  /** @type {number | undefined} */
-  let maxConcurrency
-  if (values['max-concurrency'] !== undefined) {
-    const n = Number(values['max-concurrency'])
-    if (!Number.isInteger(n) || n < 1 || n > 16)
-      throw new Error('--max-concurrency must be an integer 1..16')
-    maxConcurrency = n
-  }
+  const envConcurrency = env.KOVO_CLI_BRIDGE_MAX_CONCURRENCY?.trim()
+  const maxConcurrency =
+    values['max-concurrency'] !== undefined
+      ? parseConcurrency(values['max-concurrency'], '--max-concurrency')
+      : envConcurrency
+        ? parseConcurrency(envConcurrency, 'KOVO_CLI_BRIDGE_MAX_CONCURRENCY')
+        : DEFAULT_MAX_CONCURRENCY
   return {
     help: false,
     socket: values.socket ? resolve(values.socket) : undefined,
@@ -153,7 +166,9 @@ async function main() {
   )
 }
 
-main().catch(err => {
+const invokedDirectly =
+  process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+if (invokedDirectly) main().catch(err => {
   const code = /** @type {{ code?: string }} */ (err)?.code
   process.stderr.write(
     `[kovo-cli-bridge] fatal: ${code ?? (err instanceof Error ? err.message : String(err))}\n`,
