@@ -20,7 +20,7 @@
  *    linearly to 0% at LAUNCH_CPU_DECAY_MS (45s): by then load1 / the heavy census carry the job, so nothing is
  *    deducted twice. RAM keeps the INFLIGHT_RAMP_MS -> INFLIGHT_RESIDUAL curve (working sets grow after launch).
  *  - Headless gate floor: GATE_JOB_KINDS on headless nodes are admitted down to HEADLESS_GATE_FLOOR (15% actual
- *    headroom, 8 free cores, 8 GiB free RAM) and prefer any headless node at that floor over `local`.
+ *    headroom, 4 free cores, 8 GiB free RAM; 4 cores so the 15% ratio binds first on 32-core workers) and prefer any headless node at that floor over `local`.
  *
  * Admission (`admissionRefusal`): online -> capabilities -> `headlessOnly` kinds never land on interactive nodes
  * (`headless_only`) -> disk floor (pool-disk-quota.mjs `diskAdmission`) -> Docker container ceiling (active ephemeral
@@ -62,7 +62,7 @@ export const GATE_JOB_KINDS = Object.freeze(['merge-gate', 'worker-gate', 'kvm-c
  * Headless gate admission floor: actual headroom ratio and free cores (CPU is elastic: the need is min(profile, floor)),
  * plus a free-RAM minimum (RAM is not elastic: the need is max(profile, floor), so a 16 GiB KVM cert still needs 16).
  */
-export const HEADLESS_GATE_FLOOR = Object.freeze({ ratio: 0.15, cores: 8, ramGb: 8 })
+export const HEADLESS_GATE_FLOOR = Object.freeze({ ratio: 0.15, cores: 4, ramGb: 8 })
 /** Transient capacity waits: callers wait / apply their progress floor instead of failing the job. */
 export const CAPACITY_WAIT_REASONS = Object.freeze([
   'pool_saturated',

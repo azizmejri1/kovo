@@ -194,12 +194,12 @@ describe('(c) headless gate admission floor (15%)', () => {
     )
   })
 
-  it('below the floor, or without 8 free cores / the RAM a kind needs, a gate still waits', () => {
+  it('below the floor, or without 4 free cores / the RAM a kind needs, a gate still waits', () => {
     assert.equal(
       pool.selectNode([headlessAt('kovo-worker-1', 0.1)], 'merge-gate').reason,
       'pool_saturated',
     )
-    const small = node('kovo-worker-1', { nproc: 16, load1: 8 }) // 5.6 free cores (41%)
+    const small = node('kovo-worker-1', { nproc: 8, load1: 3 }) // 3.8 free cores (56%)
     assert.equal(pool.selectNode([small], 'worker-gate').reason, 'insufficient_cores')
     // RAM is not elastic: a 16 GiB KVM cert needs 16 GiB free even at a healthy ratio.
     const lowRam = headlessAt('kovo-worker-1', 0.5, { memTotalKb: 40 * GB, memAvailKb: 20 * GB })

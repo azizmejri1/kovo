@@ -260,12 +260,13 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
     assert.equal(r1.node, 'kovo-worker-1')
     assert.ok(r1.leaseId)
 
-    // Second cross-room lease (10 cores): kovo-worker-1 now has 7.2/27.2 (~26%, below the headless-first 30% bar and
-    // too small for 10 cores) vs local 13.2/19.2 (~69%) -> picks local!
+    // Second cross-room lease (10 cores, non-gate kind so the 15% headless gate floor does not apply): kovo-worker-1
+    // now has 7.2/27.2 (~26%, below the headless-first 30% bar and too small for 10 cores) vs local 13.2/19.2 (~69%)
+    // -> picks local!
     const r2 = await fetch(`${info.baseUrl}/lease`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ caller: 'room-b', jobKind: 'worker-gate', cores: 10, ramGb: 8, ttlSec: 60 }),
+      body: JSON.stringify({ caller: 'room-b', jobKind: 'generic', cores: 10, ramGb: 8, ttlSec: 60 }),
     }).then((r) => r.json())
     assert.equal(r2.ok, true)
     assert.equal(r2.node, 'local')

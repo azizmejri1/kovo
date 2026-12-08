@@ -349,7 +349,7 @@ describe('headlessOnly tier, right-sized gates, and wait reasons', () => {
       'insufficient_cores',
       'insufficient_ram',
     ])
-    const small = node('kovo-worker-1', { nproc: 16, load1: 8 }) // 13.6 usable, 5.6 free (41%)
+    const small = node('kovo-worker-1', { nproc: 8, load1: 3 }) // 6.8 usable, 3.8 free (56%)
     const cores = pool.selectNode([small], 'kvm-cert')
     assert.deepEqual(
       [cores.action, cores.reason, cores.bestNode],
@@ -359,8 +359,10 @@ describe('headlessOnly tier, right-sized gates, and wait reasons', () => {
     assert.equal(pool.selectNode([lowRam], 'kvm-cert').reason, 'insufficient_ram')
     const saturated = node('kovo-worker-1', { load1: 25 })
     assert.equal(pool.selectNode([saturated], 'generic').reason, 'pool_saturated')
-    const nearly = node('kovo-worker-1', { load1: 20 }) // 26% headroom: below the healthy bar
-    assert.equal(pool.selectNode([nearly], 'kvm-cert').reason, 'pool_saturated')
+    // 26% headroom (7.2 free cores) is below the healthy bar but above the 15% / 4-core headless gate floor.
+    const nearly = node('kovo-worker-1', { load1: 20 })
+    assert.equal(pool.selectNode([nearly], 'kvm-cert').action, 'place')
+    assert.equal(pool.selectNode([saturated], 'kvm-cert').reason, 'pool_saturated')
   })
 
   it('every kind honours the disk floor: 8 GiB for any job, 25 GiB for Docker kinds', () => {

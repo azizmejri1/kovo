@@ -6,7 +6,7 @@
  *    `active-jobs/` markers, live pool placement leases, and local job processes matching
  *    LIVENESS_PROC_RE. Remote-only work (`kovo-dispatch` → `pool-scheduler remote-exec`, `recall-feeder`)
  *    has no local worker process, so it is matched explicitly and never trips a false LEASE_IDLE_VIOLATION.
- *  - Cluster: jobsByNode / headlessSkew / queueWaitMs / containersByNode / PSI from `pool-leases.json` +
+ *  - Cluster: jobsByNode / headlessSkew / queueWaitMs / containersByNode / containersByApp / PSI from `pool-leases.json` +
  *    `pool-events.jsonl` (scripts/lib/pool-events.mjs), checked against the warm-farm topology resolved by
  *    the ONE canonical loader (scripts/lib/warm-farm-topology.mjs `loadWarmFarmTopology`: env override,
  *    `nodes.<n>.apps` + `appToNode`, DEFAULT_TOPOLOGY fallback, fail-closed validation), plus ACTION alerts.
@@ -169,6 +169,23 @@ function topologyCaps(topology) {
 }
 
 /**
+ * `{ [app]: { node, nodeStanding, nodeCap } }` for every pinned topology app: its home node, the standing warm
+ * containers that node's latest probe reports (null = unprobed in the window), and the node's standing cap.
+ * Probes count standing containers per node, so co-homed apps share their node's count (attribution, not a split).
+ */
+export function containersByApp(topology, containersByNode) {
+  const out = {}
+  for (const [node, v] of Object.entries(topology?.nodes ?? {}))
+    for (const app of v.apps)
+      out[app] = {
+        node,
+        nodeStanding: containersByNode[node]?.standing ?? null,
+        nodeCap: v.maxStandingContainers ?? null,
+      }
+  return out
+}
+
+/**
  * ACTION/WARN alert lines for a skew snapshot (`computeClusterSkew`). Container alerts compare each node's
  * standing count with the canonical topology (`loadWarmFarmTopology` shape); skipped when topology is null.
  */
@@ -280,6 +297,7 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
       truncated: journal.truncated,
     },
     topology: { source: topology?.source ?? topologyError, caps: topologyCaps(topology) },
+    containersByApp: containersByApp(topology, skew.containersByNode),
     alerts: computeClusterAlerts(skew, nodes, topology),
     bar: formatPoolTop(skew, nodes),
     leaseLines: formatPoolLeases(leases, nowMs),
