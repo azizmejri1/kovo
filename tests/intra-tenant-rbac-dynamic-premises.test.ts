@@ -390,6 +390,10 @@ test('@kernel c32 corpus pins: all 7 FP files + R3-05 review pins exist and ever
     reviewFiles.includes('r305-c32-review-idless-alive-forged-subject-fp.json'),
     'missing re-review #2 P0 id-less memberAlive FP pin',
   )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-foreign-id-alive-forged-subject-fp.json'),
+    'missing final P0 foreign-id memberAlive FP pin',
+  )
 
   for (const file of [...fpFiles, ...reviewFiles]) {
     const doc = JSON.parse(readFileSync(join(CORPUS_DIR, file), 'utf8')) as C32CorpusFile
@@ -1436,7 +1440,7 @@ test('@kernel re-review #2 P0/P1: fail-closed memberAlive identity, multi-key pr
     `nested user.id alive must confirm: ${nestedUserAlive.rejectedBy}`,
   )
 
-  const nestedDataAlive = evaluateIntraTenantRbac(
+  const nestedDataBareId = evaluateIntraTenantRbac(
     makeSiblingEntityInput({
       memberAlive: ex({
         exchangeId: 'member_alive',
@@ -1448,11 +1452,78 @@ test('@kernel re-review #2 P0/P1: fail-closed memberAlive identity, multi-key pr
       }),
     }),
   )
+  assert.equal(nestedDataBareId.confirmed, false)
+  assert.equal(nestedDataBareId.rejectedBy, 'sibling_entity_not_bound_by_probe')
+
+  const nestedDataAlive = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/session',
+        status: 200,
+        responseJson: { data: { id: 'u_member3', role: 'member' } },
+      }),
+    }),
+  )
   assert.equal(
     nestedDataAlive.confirmed,
     true,
-    `nested data.id alive must confirm: ${nestedDataAlive.rejectedBy}`,
+    `nested data.id+role alive must confirm: ${nestedDataAlive.rejectedBy}`,
   )
+
+  const explicitUserIdAlive = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/session',
+        status: 200,
+        responseJson: { data: { userId: 'u_member3' } },
+      }),
+    }),
+  )
+  assert.equal(
+    explicitUserIdAlive.confirmed,
+    true,
+    `explicit userId alive must confirm: ${explicitUserIdAlive.rejectedBy}`,
+  )
+
+  // Final P0: entity-param alive GET /api/users/u_owner1 -> {id, role} rejects even with principal shape,
+  // and conflicting self-ID across same-cred transcript principal reads fails closed.
+  const entityParamPrincipalAlive = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/users/u_owner1',
+        status: 200,
+        responseJson: { id: 'u_owner1', role: 'owner' },
+      }),
+      premiseOverrides: { actorSubject: 'u_owner1' },
+    }),
+  )
+  assert.equal(entityParamPrincipalAlive.confirmed, false)
+
+  const conflictingSelfSweep = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      extraTranscript: [
+        ex({
+          exchangeId: 'member_profile_conflict',
+          seq: 10,
+          method: 'GET',
+          path: '/api/account',
+          status: 200,
+          responseJson: { userId: 'u_other_principal' },
+        }),
+      ],
+    }),
+  )
+  assert.equal(conflictingSelfSweep.confirmed, false)
+  assert.equal(conflictingSelfSweep.rejectedBy, 'sibling_entity_not_bound_by_probe')
 
   // P1: Scope B sub-resource create POST /api/projects/prj_1/tickets fails closed (non-canonical item route + multi-key minted ID + ID-less body).
   const makeScopeB = (opts: {

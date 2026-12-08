@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 100,
-    "totalBytes": 2885761,
+    "totalBytes": 2887259,
     "over35KB": 11,
     "over160CharLines": 477,
     "is2xxCopies": 0,
@@ -274,7 +274,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-premises.ts": {
-      "bytes": 30612,
+      "bytes": 32110,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,

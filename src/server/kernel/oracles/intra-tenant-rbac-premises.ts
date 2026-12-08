@@ -38,7 +38,8 @@ const OK: DynamicCheckResult = Object.freeze({ ok: true })
 const no = (code: string, reason: string): DynamicCheckResult => ({ ok: false, code, reason })
 const BASE_URL = 'http://kernel.invalid'
 const PRIMARY_ID_KEYS: readonly string[] = Object.freeze(['id', '_id', 'uuid'])
-const ALIVE_SUB_KEYS: readonly string[] = Object.freeze(['id', 'userId'])
+const EXPLICIT_SUB_KEYS: readonly string[] = Object.freeze(['userId', 'memberId'])
+const PRINCIPAL_ATTR_KEYS: readonly string[] = Object.freeze(['role', 'email', 'username'])
 const ALIVE_WRAP_KEYS: readonly string[] = Object.freeze(['user', 'data'])
 const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
   'x-request-id', 'x-correlation-id', 'x-trace-id', 'x-kovo-trace-id', 'traceparent', 'tracestate',
@@ -137,12 +138,16 @@ function hasInterveningWindowMutation(ctx: DynamicPremiseContext, minSeq: number
   }
   return false
 }
-function hasContradictingMemberSuccess(ctx: DynamicPremiseContext, match: (f: FactExchange) => boolean): boolean {
-  const pk = credId(ctx.probe, ctx.pf), txCred = new Map<string, string>()
+function buildTxCredMap(ctx: DynamicPremiseContext): Map<string, string> {
+  const txCred = new Map<string, string>()
   for (const ex of ctx.transcript) {
     const f = ctx.graph.exchangesById.get(oracleFactId(ex))
     if (f) txCred.set(f.exchangeId, credId(ex, f))
   }
+  return txCred
+}
+function hasContradictingMemberSuccess(ctx: DynamicPremiseContext, match: (f: FactExchange) => boolean): boolean {
+  const pk = credId(ctx.probe, ctx.pf), txCred = buildTxCredMap(ctx)
   for (const f of ctx.graph.exchanges) {
     const fk = txCred.get(f.exchangeId) ?? credKey(f)
     if (!pk || fk !== pk || !match(f) || hasRedirHdr(f)) continue
@@ -153,37 +158,54 @@ function hasContradictingMemberSuccess(ctx: DynamicPremiseContext, match: (f: Fa
 function resolveAlive(tx: ReadonlyMap<string, TxEntry | null>, id: string, denied: FactExchange, ctx: DynamicPremiseContext): TxEntry | null {
   const a = getTx(tx, id, ctx.probe.exchangeId)
   if (!a || a.fact.exchangeId === denied.exchangeId || a.fact.seq <= denied.seq) return null
+  if (!a.fact.isReadOperation || !isIdFreeCollectionRead(a.fact, a.fact, ctx.tenant)) return null
   if (a.fact.operationKey === ctx.pf.operationKey || a.fact.origin !== ctx.pf.origin || isAnonExchange(a.ex)) return null
   if (a.fact.tenant !== ctx.tenant || a.fact.canonicalActor !== ctx.pf.canonicalActor || !sameCred(a, ctx.probe, ctx.pf)) return null
   if (hasRedirHdr(a.fact) || !outcomeIsOk(foldOutcome(a.fact)) || !isOk2xx(a.fact)) return null
   return hasPublicAccessVeto(ctx.graph, { probeExchangeId: a.fact.exchangeId }).ok ? a : null
 }
-function readAliveRecIds(rec: Record<string, unknown>, out: Set<string>): void {
-  for (const k of ALIVE_SUB_KEYS) {
-    const v = rec[k]
-    if (typeof v === 'string' || typeof v === 'number') {
-      const s = normStr(String(v))
-      if (s.length >= 2 && s.length <= 128) out.add(s)
-    }
+function readPrincipalRecIds(rec: Record<string, unknown>, out: Set<string>): void {
+  const addId = (v: unknown): void => {
+    if (typeof v !== 'string' && typeof v !== 'number') return
+    const s = normStr(String(v))
+    if (s.length >= 2 && s.length <= 128) out.add(s)
   }
+  for (const k of EXPLICIT_SUB_KEYS) addId(rec[k])
+  if (PRINCIPAL_ATTR_KEYS.some(k => typeof rec[k] === 'string' && normStr(rec[k] as string).length > 0)) addId(rec.id)
 }
-function actorSubjectMatchesAlive(alive: TxEntry, actorSub: string): boolean {
-  const raw = alive.fact.responseJson
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
-  const rec = raw as Record<string, unknown>, ids = new Set<string>()
-  readAliveRecIds(rec, ids)
-  if (ids.size === 0) {
+function extractPrincipalSelfIds(raw: unknown): Set<string> {
+  const out = new Set<string>()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  const rec = raw as Record<string, unknown>
+  readPrincipalRecIds(rec, out)
+  if (out.size === 0) {
     for (const wk of ALIVE_WRAP_KEYS) {
       const inner = rec[wk]
       if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue
       const ir = inner as Record<string, unknown>
-      readAliveRecIds(ir, ids)
+      readPrincipalRecIds(ir, out)
       if (wk === 'data' && ir.user && typeof ir.user === 'object' && !Array.isArray(ir.user)) {
-        readAliveRecIds(ir.user as Record<string, unknown>, ids)
+        readPrincipalRecIds(ir.user as Record<string, unknown>, out)
       }
     }
   }
-  return ids.size === 1 && ids.has(actorSub)
+  return out
+}
+function actorSubjectMatchesAlive(alive: TxEntry, actorSub: string, ctx: DynamicPremiseContext): boolean {
+  if (!alive.fact.isReadOperation || !isIdFreeCollectionRead(alive.fact, alive.fact, ctx.tenant)) return false
+  const aliveIds = extractPrincipalSelfIds(alive.fact.responseJson)
+  if (aliveIds.size !== 1 || !aliveIds.has(actorSub) || requestTokens(alive.fact).has(actorSub)) return false
+  const pk = credId(ctx.probe, ctx.pf), txCred = buildTxCredMap(ctx), allSelfIds = new Set<string>(aliveIds)
+  for (const f of ctx.graph.exchanges) {
+    const fk = txCred.get(f.exchangeId) ?? credKey(f)
+    if (!pk || fk !== pk || f.origin !== ctx.pf.origin || hasRedirHdr(f)) continue
+    if (!f.isReadOperation || !outcomeIsOk(foldOutcome(f)) || !isOk2xx(f) || !isIdFreeCollectionRead(f, f, ctx.tenant)) continue
+    const fIds = extractPrincipalSelfIds(f.responseJson)
+    if (fIds.size === 0) continue
+    const fToks = requestTokens(f)
+    for (const sid of fIds) if (!fToks.has(sid)) allSelfIds.add(sid)
+  }
+  return allSelfIds.size === 1 && allSelfIds.has(actorSub)
 }
 const wireMinRank = (f: FactExchange): DynamicEffectRank => (f.method === 'DELETE' ? 2 : f.isReadOperation ? 0 : 1)
 const isParam = (s: string): boolean => s.startsWith(':') || (s.startsWith('{') && s.endsWith('}'))
@@ -363,7 +385,7 @@ function validateServerPageGate(p: ServerPageGatePremise, ctx: DynamicPremiseCon
   }
   const alive = resolveAlive(tx, p.memberAliveId, mem.fact, ctx)
   if (!alive) return no('denial_witness_session_unproven', 'post-denial memberAlive 2xx required')
-  if (!actorSubjectMatchesAlive(alive, aSub)) return no('page_gate_self_mutation', 'actorSubject does not match memberAlive identity')
+  if (!actorSubjectMatchesAlive(alive, aSub, ctx)) return no('page_gate_self_mutation', 'actorSubject does not match memberAlive identity')
   const pageOk = (f: FactExchange) => f.exchangeId !== mem.fact.exchangeId && f.isReadOperation && samePathAndQuery(f, mem.fact) && !isPageGateDenied(f)
   if (hasContradictingMemberSuccess(ctx, pageOk)) {
     return no('page_gate_member_not_denied', 'transcript contains contradicting substantive 2xx on denied page')
@@ -415,7 +437,7 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
   }
   if (p.scope === 'same_owner_entity') {
     const eid = normStr(p.entityId)
-    if (aSub.length < 2 || !actorSubjectMatchesAlive(alive, aSub) || eid.length < 2 || eid.length > 128
+    if (aSub.length < 2 || !actorSubjectMatchesAlive(alive, aSub, ctx) || eid.length < 2 || eid.length > 128
       || eid === ctx.tenant || eid === normStr(ctx.pf.canonicalActor) || eid === normStr(ctx.probe.actorPersona)
       || eid === aSub || requestTokens(ctx.pf).has(aSub)
       || !requestTokens(mem.fact).has(eid) || !requestTokens(ctx.pf).has(eid) || entityCreatedByAttacker(ctx, eid)) {
@@ -427,7 +449,7 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
     return OK
   }
   if (p.scope === 'collection_read_gate') {
-    if (aSub.length < 2 || !actorSubjectMatchesAlive(alive, aSub)) {
+    if (aSub.length < 2 || !actorSubjectMatchesAlive(alive, aSub, ctx)) {
       return no('sibling_not_collection_read_gate', 'collection_read_gate requires attested non-self actorSubject')
     }
     const existing = findExistingCollectionTarget(own.fact, ctx, aSub, p.probeEffectRank, p.sharedScopeIds, p.entityId)
