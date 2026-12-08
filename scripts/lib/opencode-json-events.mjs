@@ -12,7 +12,7 @@
 /** Bounded tail kept for both the parsed assistant text and the raw fallback. */
 export const OPENCODE_RESULT_TAIL_CHARS = 8000
 
-const tail = (s) => (s.length > OPENCODE_RESULT_TAIL_CHARS ? s.slice(-OPENCODE_RESULT_TAIL_CHARS) : s)
+const tail = s => (s.length > OPENCODE_RESULT_TAIL_CHARS ? s.slice(-OPENCODE_RESULT_TAIL_CHARS) : s)
 
 /** Parse one stdout line into an OpenCode event, or null when it is not a JSON event object. */
 export function parseOpencodeEventLine(line) {
@@ -47,7 +47,7 @@ export function createOpencodeResultCollector() {
   let raw = ''
   let parsed = ''
   let sawEvent = false
-  const consume = (line) => {
+  const consume = line => {
     const event = parseOpencodeEventLine(line)
     if (!event) return
     sawEvent = true
