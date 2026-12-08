@@ -1400,16 +1400,16 @@ refresh_tsc_seed() {
   return 0
 }
 
-# sync_priorities: refresh the AUTO:LIVE block of priorities.md right after BASE_REF moved
+# sync_priorities: refresh the machine-generated live-status.md right after BASE_REF moved
 # (scripts/sync-priorities.mjs, ~50ms, $0 LLM). Best-effort: never fails or slows the merge.
-# An overridden KOVO_GATE_STATE_DIR (tests/sandboxes) keeps the output beside that state dir
-# instead of the real ~/.config/kovo/priorities.md.
+# Curated plans in priorities.md are never touched. An overridden KOVO_GATE_STATE_DIR
+# (tests/sandboxes) keeps the output beside that state dir instead of ~/.config/kovo/live-status.md.
 sync_priorities() {
   local script="${REPO_ROOT}/scripts/sync-priorities.mjs"
   local -a out_args=()
   [[ -f "$script" ]] && command -v node >/dev/null 2>&1 || return 0
   if [[ -n "${KOVO_GATE_STATE_DIR:-}" && -z "${KOVO_STATE_DIR:-}" ]]; then
-    out_args=(--out "${STATE_DIR}/priorities.md")
+    out_args=(--out "${STATE_DIR}/live-status.md")
   fi
   node "$script" --quiet --repo "$REPO_ROOT" "${out_args[@]}" </dev/null >/dev/null || true
   return 0

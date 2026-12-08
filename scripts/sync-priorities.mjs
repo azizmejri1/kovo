@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 /**
- * Deterministic auto-sync for the live status block of `~/.config/kovo/priorities.md`.
+ * Deterministic auto-sync of the machine-generated `~/.config/kovo/live-status.md`.
  *
- * Rewrites ONLY the fenced `<!-- AUTO:LIVE-START --> ... <!-- AUTO:LIVE-END -->` block from
- * ground truth (git `main` + recent merges + merge-gate note, `agents/*` worktrees, the
- * `worker-registry.json` written by `scripts/dispatch-worker.mjs`, `tests/QUARANTINE.json`,
- * and `main-red.lock`). Everything outside the markers (curated strategy) is preserved
- * verbatim. Writes are atomic (`<file>.tmp.<pid>` + chmod 0600 + rename). $0 LLM, zero deps.
+ * Renders live status from ground truth (git `main` + recent merges + merge-gate note, active
+ * `agents/*` worktrees, the `worker-registry.json` written by `scripts/dispatch-worker.mjs`,
+ * `tests/QUARANTINE.json`, and `main-red.lock`). Dead `+0 | clean` merged branches are omitted
+ * (one summary line). Curated strategy + `## Plan ...` checklists live in `priorities.md`, which
+ * this sync never touches; completed plans go to `priorities-archive.md` via
+ * `--archive-completed`. Back-compat: an explicit `--out` file that already carries
+ * `<!-- AUTO:LIVE-START --> ... <!-- AUTO:LIVE-END -->` markers has only that block spliced.
+ * Writes are atomic (`<file>.tmp.<pid>` + chmod 0600 + rename). $0 LLM, zero deps.
  * Triggered by `merge-stream.sh` (after a PASS fast-forward) and `dispatch-worker.mjs`
  * (worker start/exit). Never fails its caller: errors go to stderr and the CLI exits 0.
  * Usage: node scripts/sync-priorities.mjs [--out <path>] [--repo <path>] [--registry <path>] [--quiet]
- * Env: KOVO_STATE_DIR (default ~/.config/kovo; holds priorities.md + worker-registry.json),
+ *        node scripts/sync-priorities.mjs --archive-completed <priorities.md> [--archive-out <archive.md>]
+ * Env: KOVO_STATE_DIR (default ~/.config/kovo; holds live-status.md + worker-registry.json),
  *      KOVO_GATE_STATE_DIR (main-red.lock dir), KOVO_PRIORITIES_SYNC=0 (kill switch).
  */
 import { execFile } from 'node:child_process'
@@ -28,6 +32,9 @@ export const STALE_PRUNE_MS = 15 * 60 * 1000
 /** Finished (`done`/`handoff`/`failed`) entries are pruned after 2 hours. */
 export const FINISHED_PRUNE_MS = 2 * 60 * 60 * 1000
 export const RECENT_MERGES = 8
+/** `handoff` / `failed` workers stay visible in the streams table for this long after finishing. */
+export const ACTIVE_FINISHED_MS = 24 * 60 * 60 * 1000
+export const LIVE_STATUS_TITLE = '# Kovo Live Status'
 const DEFAULT_REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 export function kovoStateDir(env = process.env) {
@@ -36,7 +43,7 @@ export function kovoStateDir(env = process.env) {
 export function defaultPaths(env = process.env) {
   const state = kovoStateDir(env)
   const gate = env.KOVO_GATE_STATE_DIR || join(env.HOME || homedir(), '.config', 'kovo')
-  return { out: join(state, 'priorities.md'), registry: join(state, 'worker-registry.json'), redLock: join(gate, 'main-red.lock') }
+  return { out: join(state, 'live-status.md'), registry: join(state, 'worker-registry.json'), redLock: join(gate, 'main-red.lock') }
 }
 
 export function readJson(path) {
@@ -119,6 +126,16 @@ export function summarizeQuarantine(q, { kernelRe = null, cutoff = KERNEL_EXPIRY
 }
 
 /** Replace only the fenced block; prepend it when the file is empty or lacks markers. */
+export function hasLiveMarkers(text) {
+  const s = String(text ?? '').indexOf(LIVE_START)
+  return s >= 0 && String(text).indexOf(LIVE_END, s + LIVE_START.length) >= 0
+}
+
+/** Full standalone `live-status.md` document (no markers, nothing curated). */
+export function renderLiveDocument(body) {
+  return `${LIVE_STATUS_TITLE}\n\n${body.trim()}\n`
+}
+
 export function replaceLiveBlock(existing, body) {
   const block = `${LIVE_START}\n${body.trim()}\n${LIVE_END}`
   const text = existing ?? ''
@@ -207,13 +224,31 @@ export function fmtStamp(now) {
 }
 const STATUS_RANK = { running: 0, 'exited (stale pid)': 1, handoff: 2, failed: 3, done: 4 }
 
+/**
+ * A stream row is active when its worker is running (or just lost its PID), it carries unmerged
+ * commits or uncommitted edits, or its worker handed off / failed within ACTIVE_FINISHED_MS.
+ * Everything else is a dead `+0 | clean` merged branch and is omitted from the table.
+ */
+export function isActiveStream(row, now) {
+  const e = row.reg
+  if (e?.status === 'running' || e?.status === 'exited (stale pid)') return true
+  if (row.ahead > 0 || row.dirty === true) return true
+  if (e?.status === 'handoff' || e?.status === 'failed') {
+    const t = Date.parse(e.finishedAt ?? e.updatedAt ?? e.startedAt ?? '')
+    return Number.isFinite(t) && now - t <= ACTIVE_FINISHED_MS
+  }
+  return false
+}
+
 export function renderLiveBlock(data) {
   const { now, main, commits, worktrees, registry, quarantine: q, redLocked } = data
   const origin = main.originSha ? `${main.ahead ?? '?'} commits ahead of \`origin/main\` \`${main.originSha}\`` : 'no `origin/main`'
   const gate = main.gatePass === true ? 'merge-gate PASS' : main.gatePass === false ? 'merge-gate note (not PASS)' : 'no merge-gate note'
   const cliff = q.earliest ? `, next expiry \`${q.earliest}\` ×${q.earliestCount}` : ''
   const lines = [
-    `*Auto-synced ${fmtStamp(now)} by \`scripts/sync-priorities.mjs\` — do not hand-edit inside AUTO:LIVE markers · \`main\` = \`${main.sha ?? '?'}\` (${origin}, ${gate}) · \`main-red.lock\`: **${redLocked ? 'LOCKED' : 'CLEAR'}** · Quarantines: \`${q.total}\` total (\`${q.kernel}\` kernel${cliff})*`,
+    `*Auto-synced ${fmtStamp(now)} by \`scripts/sync-priorities.mjs\` — machine-generated, do not hand-edit · ` +
+      `\`main\` = \`${main.sha ?? '?'}\` (${origin}, ${gate}) · \`main-red.lock\`: **${redLocked ? 'LOCKED' : 'CLEAR'}** · ` +
+      `Quarantines: \`${q.total}\` total (\`${q.kernel}\` kernel${cliff})*`,
     '',
     `### Recent \`main\` History (last ${commits.length}, first-parent)`,
     '| SHA | When | Stream | Summary |',
@@ -226,13 +261,15 @@ export function renderLiveBlock(data) {
   }
   const regEntries = Object.entries(registry.workers)
   const used = new Set()
-  const rows = worktrees.map((w) => {
+  const all = worktrees.map((w) => {
     const hit = regEntries.find(([key, e]) => e.branch === w.branch || key === w.stream)
     if (hit) used.add(hit[0])
     return { stream: w.stream, reg: hit?.[1], ahead: w.ahead, dirty: w.dirty, ct: w.ct }
   })
-  for (const [key, e] of regEntries) if (!used.has(key)) rows.push({ stream: e.stream ?? key, reg: e, ahead: null, dirty: null, ct: null })
+  for (const [key, e] of regEntries) if (!used.has(key)) all.push({ stream: e.stream ?? key, reg: e, ahead: null, dirty: null, ct: null })
   const rank = (r) => (r.reg ? STATUS_RANK[r.reg.status] ?? 5 : 6)
+  const rows = all.filter((r) => isActiveStream(r, now))
+  const omitted = all.length - rows.length
   rows.sort((a, b) => rank(a) - rank(b) || a.stream.localeCompare(b.stream))
   const running = rows.filter((r) => r.reg?.status === 'running').length
   const mergeable = rows.filter((r) => r.dirty === false && r.ahead > 0).length
@@ -246,6 +283,7 @@ export function renderLiveBlock(data) {
     lines.push(`| **\`${cell(r.stream, 60)}\`** | ${worker} | ${status} | ${r.ahead == null || Number.isNaN(r.ahead) ? '—' : `+${r.ahead}`} | ${tree} | ${fmtAge(r.ct, now)} |`)
   }
   if (rows.length === 0) lines.push('| — | — | none | — | — | — |')
+  if (omitted > 0) lines.push('', `_Omitted ${omitted} merged +0/clean branch${omitted === 1 ? '' : 'es'}._`)
   const caps = [q.maxTotal != null && `cap ${q.maxTotal}`, q.maxKernel != null && `kernel-verdict cap ${q.maxKernel}`].filter(Boolean).join(', ')
   lines.push(
     '',
@@ -256,7 +294,11 @@ export function renderLiveBlock(data) {
   return lines.join('\n')
 }
 
-/** Collect, render, and atomically rewrite the fenced block. Returns `{ out, wrote }`. */
+/**
+ * Collect, render, and atomically write `live-status.md`. An existing `--out` file with
+ * AUTO:LIVE markers keeps the legacy splice (only the fenced block changes); anything else is
+ * rewritten as a standalone document. Returns `{ out, wrote }`.
+ */
 export async function syncPriorities(opts = {}) {
   const out = opts.out ?? defaultPaths().out
   const data = await collect(opts)
@@ -266,15 +308,88 @@ export async function syncPriorities(opts = {}) {
   } catch (err) {
     if (err?.code !== 'ENOENT') throw err
   }
-  const next = replaceLiveBlock(existing, renderLiveBlock(data))
+  const body = renderLiveBlock(data)
+  const next = hasLiveMarkers(existing) ? replaceLiveBlock(existing, body) : renderLiveDocument(body)
   if (next === existing) return { out, wrote: false }
   writeFileAtomic(out, next)
   return { out, wrote: true }
 }
 
+export const ARCHIVE_TITLE = '# Kovo Priorities Archive'
+
+/** Remove a legacy fenced AUTO:LIVE block (and its surrounding blank lines) from curated text. */
+export function stripLiveBlock(text) {
+  const src = String(text ?? '')
+  if (!hasLiveMarkers(src)) return src
+  const s = src.indexOf(LIVE_START)
+  const e = src.indexOf(LIVE_END, s + LIVE_START.length) + LIVE_END.length
+  const head = src.slice(0, s).replace(/\s+$/, '')
+  const tail = src.slice(e).replace(/^\s+/, '')
+  return head && tail ? `${head}\n\n${tail}` : head || tail
+}
+
+/**
+ * Split curated markdown into `## ...` (level <= 2) sections, ignoring headings inside code
+ * fences. Plan sections are complete when an `Exit Gate` checklist item is `[x]` and no
+ * `- [ ]` item remains. Same heading/checkbox grammar as the parallel-pulse follow-through.
+ */
+export function splitPlanSections(text) {
+  const lines = String(text ?? '').split('\n')
+  const sections = [{ title: null, plan: false, lines: [] }]
+  let fence = false
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence
+    const h = fence ? null : /^#{1,2}\s+(.*?)\s*#*\s*$/.exec(line)
+    if (h) sections.push({ title: h[1], plan: /^plan\b/i.test(h[1]), lines: [] })
+    sections[sections.length - 1].lines.push(line)
+  }
+  for (const sec of sections) {
+    const items = sec.lines.map((l) => /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(l)).filter(Boolean)
+    const exitDone = items.some((m) => m[1] !== ' ' && /^exit\s+gate\b/i.test(m[2].replace(/[`*_]/g, '')))
+    sec.complete = sec.plan && exitDone && items.every((m) => m[1] !== ' ')
+  }
+  return sections
+}
+
+/**
+ * Strip any legacy AUTO:LIVE block from `prioritiesPath` and move every completed `## Plan ...`
+ * section (Exit Gate `[x]`, zero `- [ ]`) to the end of `archivePath`. Active plans and curated
+ * prose stay untouched. Archive is written first so an interrupted run never loses a plan.
+ */
+export function archiveCompletedPlans(prioritiesPath, archivePath = join(dirname(prioritiesPath), 'priorities-archive.md')) {
+  const original = readFileSync(prioritiesPath, 'utf8')
+  const strippedLive = hasLiveMarkers(original)
+  const sections = splitPlanSections(stripLiveBlock(original))
+  const done = sections.filter((sec) => sec.complete)
+  const keep = sections.filter((sec) => !sec.complete)
+  const trimBlock = (sec) => sec.lines.join('\n').replace(/\s+$/, '')
+  const archiveBlock = (sec) => trimBlock(sec).replace(/\n+-{3,}$/, '')
+  if (done.length > 0) {
+    let archive = ''
+    try {
+      archive = readFileSync(archivePath, 'utf8')
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+    }
+    const base = archive.trim() ? archive.replace(/\s+$/, '') : ARCHIVE_TITLE
+    writeFileAtomic(archivePath, `${base}\n\n${done.map(archiveBlock).join('\n\n')}\n`)
+  }
+  const kept = keep.map(trimBlock).filter((b) => b.trim()).join('\n\n')
+  const next = kept ? `${kept.replace(/\n{3,}/g, '\n\n')}\n` : ''
+  const wrote = next !== original
+  if (wrote) writeFileAtomic(prioritiesPath, next)
+  return { priorities: prioritiesPath, archive: archivePath, archived: done.map((sec) => sec.title), strippedLive, wrote }
+}
+
 export function parseCliArgs(argv) {
   const opts = { quiet: false }
-  const flags = { '--out': 'out', '--repo': 'repo', '--registry': 'registry' }
+  const flags = {
+    '--out': 'out',
+    '--repo': 'repo',
+    '--registry': 'registry',
+    '--archive-completed': 'archiveCompleted',
+    '--archive-out': 'archiveOut',
+  }
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--quiet') opts.quiet = true
     else if (flags[argv[i]] && i + 1 < argv.length) opts[flags[argv[i]]] = resolve(argv[++i])
@@ -288,7 +403,14 @@ async function main() {
   try {
     if (process.env.KOVO_PRIORITIES_SYNC === '0') return
     const opts = parseCliArgs(process.argv.slice(2))
-    // Hermetic guard: a node:test child never touches the real ~/.config/kovo/priorities.md.
+    if (opts.archiveOut && !opts.archiveCompleted) throw new Error('--archive-out requires --archive-completed')
+    if (opts.archiveCompleted) {
+      const r = archiveCompletedPlans(opts.archiveCompleted, opts.archiveOut)
+      const live = r.strippedLive ? ', stripped AUTO:LIVE' : ''
+      if (!opts.quiet) process.stdout.write(`[sync-priorities] archived ${r.archived.length} completed plan(s) to ${r.archive}${live}\n`)
+      return
+    }
+    // Hermetic guard: a node:test child never touches the real ~/.config/kovo/live-status.md.
     if (!opts.out && !process.env.KOVO_STATE_DIR && process.env.NODE_TEST_CONTEXT) return
     const { out, wrote } = await syncPriorities(opts)
     if (!opts.quiet) process.stdout.write(`[sync-priorities] ${wrote ? 'updated' : 'unchanged'} ${out} in ${Date.now() - started}ms\n`)
