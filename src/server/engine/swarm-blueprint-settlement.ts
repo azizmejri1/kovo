@@ -12,7 +12,7 @@
  * raw bodies or probe strings) launches a repair hunter: the receipt leads its Turn-1 kickoff and its loop is clamped to
  * `BLUEPRINT_REPAIR_TURN_CEILING` turns.
  */
-import { REFUTED_KERNEL_REJECT_CODES } from '../verify/leads/refuted-reject-codes.ts'
+import { isRefutedKernelCode, turn0RefutationEvidence } from './blueprint-recipe-executor.ts'
 import { SWARM_BLUEPRINT_UNIT_PREFIX, type SwarmWorkUnit } from './swarm-blackboard.ts'
 import { blueprintVerificationOutcome } from './swarm-wind-down.ts'
 import type { SwarmWorkerSummary } from './swarm-worker.ts'
@@ -66,27 +66,9 @@ export const BLUEPRINT_HUNTER_REPAIR_EVENT = 'swarm.blueprint.hunter_repair_laun
 // kovo-cap: physical:BLUEPRINT_REPAIR_TURNS repair hunters fix one failing recipe stage, never re-explore the unit
 export const BLUEPRINT_REPAIR_TURN_CEILING = 8
 
-/** Probe statuses that are the target's own authorization denial (a 400 / 404 / 5xx is no refutation). */
-const DENIAL_STATUSES: ReadonlySet<number> = new Set([401, 403])
-const GRAPHQL_FORBIDDEN = 'FORBIDDEN'
-
-const isRefutedCode = (code: unknown): code is string =>
-  typeof code === 'string' &&
-  Object.prototype.hasOwnProperty.call(REFUTED_KERNEL_REJECT_CODES, code.trim().toLowerCase())
-
-/** Pure: the genuine denial a Turn-0 receipt recorded, `null` for a ceremony / schema / transport failure. */
-export function turn0RefutationEvidence(
-  diag: BlueprintTurn0Diagnostic | undefined,
-): BlueprintRefutationEvidence | null {
-  if (!diag) return null
-  if (typeof diag.probeStatus === 'number' && DENIAL_STATUSES.has(diag.probeStatus))
-    return { source: 'turn0', kind: 'http_denial', code: `http_${diag.probeStatus}` }
-  if (diag.graphqlErrorCode?.trim().toUpperCase() === GRAPHQL_FORBIDDEN)
-    return { source: 'turn0', kind: 'graphql_forbidden', code: GRAPHQL_FORBIDDEN }
-  if (isRefutedCode(diag.reasonCode))
-    return { source: 'turn0', kind: 'kernel_refuted', code: diag.reasonCode.trim().toLowerCase() }
-  return null
-}
+// The ONE genuine-denial rule (`turn0RefutationEvidence`) + refuted-code membership live in the cycle-free executor
+// leaf (`blueprint-recipe-executor.ts`) so its `refuted_clean` derives from the same predicate; re-exported here.
+export { turn0RefutationEvidence }
 
 /** Pure: a rejected hunter `verify_finding` whose structured code is refuted-class, else `null`. */
 export function hunterRefutationEvidence(
@@ -96,7 +78,7 @@ export function hunterRefutationEvidence(
   if (tool !== 'verify_finding') return null
   const out = parseToolSummary(result)
   if (!out || out.verified === true || out.confirmed === true) return null
-  const code = [out.failureCode, out.rejectedBy].find(isRefutedCode)
+  const code = [out.failureCode, out.rejectedBy].find(isRefutedKernelCode)
   return code ? { source: 'hunter', kind: 'kernel_refuted', code: code.trim().toLowerCase() } : null
 }
 

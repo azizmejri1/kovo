@@ -219,7 +219,10 @@ export class SwarmBlueprintTurn0Lane {
       try {
         if (!res || res.outcome === 'repair_fallback')
           return to.repair(res ? withTurn0Receipt(unit, res) : unit)
-        to.settled(this.noteSettled(res))
+        const settled = this.noteSettled(res)
+        // Unproven refutation: demoted to a repair fallback carrying its receipt (never damped as `live_refuted`).
+        if (settled === null) return to.repair(withTurn0Receipt(unit, { ...res, outcome: 'repair_fallback' }))
+        to.settled(settled)
       } catch (err) {
         this.opts.emit('swarm.blueprint.turn0_settle_failed', {
           module: unit.module,
@@ -229,11 +232,22 @@ export class SwarmBlueprintTurn0Lane {
     })
   }
 
-  private noteSettled(res: BlueprintTurn0Result): 'confirmed' | 'refuted' {
+  /**
+   * Fail closed: a non-confirmed unit settles `refuted` ONLY on non-null `turn0RefutationEvidence` (the one genuine-denial
+   * rule); `null` evidence never damps the unit as `live_refuted` and hands it to a repair hunter instead.
+   */
+  private noteSettled(res: BlueprintTurn0Result): 'confirmed' | 'refuted' | null {
     const confirmed = res.outcome === 'confirmed'
+    const evidence = confirmed ? null : turn0RefutationEvidence(res.diagnostic)
+    if (!confirmed && !evidence) {
+      this.opts.emit('swarm.blueprint.turn0_refutation_unproven', {
+        module: res.module,
+        reasonCode: res.diagnostic?.reasonCode ?? null,
+      })
+      return null
+    }
     const outcome = confirmed ? 'confirmed' : 'refuted'
     this.settled[outcome] += 1
-    const evidence = confirmed ? null : turn0RefutationEvidence(res.diagnostic)
     this.opts.emit(BLUEPRINT_OUTCOME_SETTLED_EVENT, {
       module: res.module,
       outcome,
@@ -241,7 +255,7 @@ export class SwarmBlueprintTurn0Lane {
       confirmedFindings: confirmed ? 1 : 0,
       refutationSource: confirmed ? null : 'turn0',
       refutationKind: evidence?.kind ?? null,
-      refutationCode: evidence?.code ?? res.diagnostic?.reasonCode ?? null,
+      refutationCode: evidence?.code ?? null,
     })
     return outcome
   }
