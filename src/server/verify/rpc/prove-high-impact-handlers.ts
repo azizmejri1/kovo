@@ -30,7 +30,7 @@ import {
   type FileBoundaryMode,
   type FileBoundarySentinelSpec,
 } from '../../kernel/oracles/file-boundary.ts'
-import { defaultHostMintedOracle, type HostMintedExpressionChallenge } from '../../proof-receipt.ts'
+import type { HostMintedExpressionChallenge } from '../../proof-receipt.ts'
 import { injectionExpressionIntent } from '../inline/differential-arg-shaping.ts'
 import {
   computeExprVulnClassOf,
@@ -39,6 +39,7 @@ import {
 } from '../inline/non-authz-dispatch.ts'
 import { fileBoundarySentinelGate } from './file-boundary-sentinel-gate.ts'
 import { resolveProveCaptures } from './prove-capture-fork.ts'
+import { mintStoredChallengePair } from './stored-challenge-mint.ts'
 import {
   HOST_RAW_WIRE_PATH,
   armArgs,
@@ -74,8 +75,6 @@ const FILE_MODES: ReadonlySet<string> = new Set([
 
 // kovo-cap: physical:STORED_EXPR_INERT_LITERAL_CHARS — letters-only inert literal (never digits: no operand / answer overlap).
 const INERT_LITERAL_CHARS = 12
-// kovo-cap: physical:STORED_EXPR_MINT_ATTEMPTS — re-mints until challenge B shares no operand with challenge A.
-const MINT_ATTEMPTS = 8
 const ALPHABET = 'abcdefghijklmnopqrstuvwxyz'
 
 /** High-impact ops served here (dispatched by `VerifyRpcServer` next to `handleUniversalProve`). */
@@ -654,19 +653,6 @@ function computeExchange(host: UniversalProveHost, id: string): ComputeExprExcha
   }
 }
 
-/** Two independent host-minted challenges sharing no operand (the stored kernel requires 4 distinct factors). */
-function mintChallengePair(
-  family: ReturnType<typeof injectionExpressionIntent>['family'],
-  runId: string,
-): readonly [HostMintedExpressionChallenge, HostMintedExpressionChallenge] {
-  const a = defaultHostMintedOracle.mintExpressionChallenge(family, '*', { runId })
-  for (let i = 0; i < MINT_ATTEMPTS; i++) {
-    const b = defaultHostMintedOracle.mintExpressionChallenge(family, '*', { runId })
-    if (new Set([a.operandA, a.operandB, b.operandA, b.operandB]).size === 4) return [a, b]
-  }
-  throw new Error('Could not mint two independent expression challenges.')
-}
-
 const exprVars = (ch: HostMintedExpressionChallenge): Record<string, string> => ({
   '{{expr}}': ch.expressionSyntax,
   '{{operandA}}': String(ch.operandA),
@@ -695,7 +681,8 @@ async function storedInjectionRound(
   const lit = { '{{expr}}': literal, '{{operandA}}': literal, '{{operandB}}': literal }
   const ctlStore = await store(lit, 'control')
   const ctlEval = await render('control')
-  const pair = mintChallengePair(intent.family, host.legacyHost.runId)
+  const controls = [base, ctlStore, ctlEval].map(id => computeExchange(host, id))
+  const pair = mintStoredChallengePair(intent.family, host.legacyHost.runId, controls)
   const arms: { ch: HostMintedExpressionChallenge; storeId: string; evalId: string }[] = []
   for (const ch of pair) {
     const storeId = await store(exprVars(ch), 'probe')
