@@ -1,0 +1,9 @@
+{
+  "id": "lead-coordinator",
+  "owner": "coordinator",
+  "createdAt": "2026-12-07T00:00:00Z",
+  "hypothesis": "An event-driven Lead Coordinator that reads a shared typed facts/leads board (auth quirks, confirmed patterns, chained leads, global middleware, dead ends) and steers investigator slices (chain slices, variant sweeps, reprioritization, cold-area retirement, early stop) converts more cross-module chains into kernel-proven findings per USD than independent slices.",
+  "winMetric": "kernel-confirmed findings per USD on dev targets at 0 clean-twin FP, strictly above the default engine on the same arena race",
+  "killCriterion": "no confirmed-per-USD lift over the default engine across two consecutive arena races, or any clean-twin FP",
+  "status": "active"
+}

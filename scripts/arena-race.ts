@@ -3,13 +3,16 @@
  * arena-race: head-to-head engine arena over the warm-farm cluster (EXPERIMENT-HARNESS-ARCH b).
  *
  *   node scripts/arena-race.ts --engines <e1,e2,...> --apps <a1,a2,...> [--twins <t1,t2,...>]
- *        [--budget 4] [--dry-run] [--local] [--out <json>]
+ *        [--budget 4] [--target-urls <app=url,...>] [--repo-dir <dir>] [--dry-run] [--local] [--out <json>]
  *
  * Engines: `default` (the production engine via `kovo-bench`) plus quarantined experiments, each resolved by a
  * single slug through `src/server/experiments/registry.ts` (experiments never compose). Every experiment dir is
  * validated by `scripts/check-experiments.ts` first and its inventory (count / ageDays / loc) is printed.
  * Placement: every app / twin runs on its topology home node (`scripts/lib/warm-farm-topology.mjs`); `--local`
  * runs on this host instead. `--budget` is the USD cap per (engine, target) cell.
+ * Live experiment cells run in-process: `createKovoScanRuntime` (`src/server/app/kovo-scan-runtime-adapter.ts`) binds the
+ * six `KovoScanRuntime` ports against the target's `--target-urls` base URL (a target that is itself an http(s) URL
+ * needs no mapping), then `engine.run(rt, cfg)` executes; `--repo-dir` turns on the path-jailed white-box repo port.
  *
  * Scorecard: `ENGINE | CONFIRMED | NON_AUTHZ | TWIN_FP | 2XX% | OPS | TURNS | $/FINDING | WALL_S` with a strict
  * clean-twin veto — any engine with >= 1 confirmed finding on a clean twin is disqualified, whatever its recall.
@@ -24,6 +27,8 @@ import type {
   KovoEngine,
   KovoEngineResult,
 } from '../src/server/core/ports/kovo-scan-runtime.ts'
+import { createKovoScanRuntime } from '../src/server/app/kovo-scan-runtime-adapter.ts'
+import '../src/server/experiments/lead-coordinator/index.ts'
 import {
   listExperimentEngines,
   registerExperimentEngine,
@@ -46,6 +51,9 @@ export interface ArenaOptions {
   apps: string[]
   twins: string[]
   budgetUsd: number
+  /** Base URL per arena target for in-process experiment cells (`app=url`). */
+  targetUrls: Record<string, string>
+  repoDir: string | null
   dryRun: boolean
   local: boolean
   out: string | null
@@ -86,6 +94,8 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
     apps: [],
     twins: [],
     budgetUsd: DEFAULT_BUDGET_USD,
+    targetUrls: {},
+    repoDir: null,
     dryRun: false,
     local: false,
     out: null,
@@ -102,7 +112,14 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
     else if (a === '--twins') opts.twins = csv(val())
     else if (a === '--budget') opts.budgetUsd = Number(val())
     else if (a === '--out') opts.out = val()
-    else if (a === '--dry-run') opts.dryRun = true
+    else if (a === '--repo-dir') opts.repoDir = val()
+    else if (a === '--target-urls') {
+      for (const pair of csv(val())) {
+        const eq = pair.indexOf('=')
+        if (eq <= 0) throw new ArenaUsageError(`--target-urls entry '${pair}' must be <app>=<url>`)
+        opts.targetUrls[pair.slice(0, eq)] = pair.slice(eq + 1)
+      }
+    } else if (a === '--dry-run') opts.dryRun = true
     else if (a === '--local') opts.local = true
     else throw new ArenaUsageError(`unknown argument ${a}`)
   }
@@ -286,6 +303,33 @@ export function resultFromBenchJson(step: ArenaStep, json: unknown): KovoEngineR
   }
 }
 
+/** Base URL of an in-process experiment cell: an explicit `--target-urls` mapping, else the target itself if a URL. */
+export function experimentTargetUrl(opts: ArenaOptions, target: string): string {
+  const url = opts.targetUrls[target] ?? (/^https?:\/\//.test(target) ? target : null)
+  if (url === null)
+    throw new ArenaUsageError(
+      `experiment cell '${target}' needs --target-urls ${target}=<base url>`,
+    )
+  return url
+}
+
+/** Live experiment cell: bind the host runtime and run the resolved engine in-process (always disposed). */
+export async function runExperimentStep(
+  step: ArenaStep,
+  opts: ArenaOptions,
+): Promise<KovoEngineResult> {
+  const url = experimentTargetUrl(opts, step.target)
+  const { engine } = resolveExperimentEngine(step.engineId)
+  const rt = createKovoScanRuntime({ target: url, repoDir: opts.repoDir })
+  try {
+    const result = await engine.run(rt, { target: url, budgetUsd: step.budgetUsd })
+    console.error(`${step.engineId}@${step.target}: runtime ${JSON.stringify(rt.counters())}`)
+    return { ...result, engineId: step.engineId, target: step.target }
+  } finally {
+    rt.dispose()
+  }
+}
+
 function runStep(step: ArenaStep): KovoEngineResult {
   const outPath = `/tmp/kovo-arena-${process.pid}-${step.engineId}-${step.target}.json`
   const cmd = [...step.benchCmd!, '--out', outPath]
@@ -327,13 +371,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       if (opts.out) writeFileSync(opts.out, `${JSON.stringify(doc, null, 2)}\n`)
       return 0
     }
-    const unbound = [...new Set(plan.filter(s => s.benchCmd === null).map(s => s.engineId))]
-    if (unbound.length > 0) {
-      throw new ArenaUsageError(
-        `experiment engine(s) ${unbound.join(', ')} have no live KovoScanRuntime host binding yet; use --dry-run`,
-      )
-    }
-    const results = plan.map(runStep)
+    for (const s of plan) if (s.benchCmd === null) experimentTargetUrl(opts, s.target)
+    const results: KovoEngineResult[] = []
+    for (const s of plan)
+      results.push(s.benchCmd === null ? await runExperimentStep(s, opts) : runStep(s))
     const rows = buildScoreRows(results, opts.twins)
     console.log(formatArenaScorecard(rows))
     if (opts.out)
