@@ -24,10 +24,6 @@ import {
   resolvePreSwarmWallclockCeiling,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
-import {
-  AsyncPreSwarmChannel,
-  settleAsyncPreSwarm,
-} from '../src/server/engine/async-pre-swarm-handoff.ts'
 import type { Option7PreSwarmHandoff } from '../src/server/engine/option7-types.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { swarmClaimKey, type SwarmWorkUnit } from '../src/server/engine/swarm-blackboard.ts'
@@ -35,7 +31,10 @@ import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-c
 import { publishPreSwarmUnits } from '../src/server/engine/swarm-unit-planning.ts'
 import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
 import { openRunSession, runRunSession } from '../src/server/orchestration/run-session.ts'
-import { startAsyncPreSwarmStream } from '../src/server/orchestration/run-session-pre-swarm.ts'
+import {
+  PreSwarmStream,
+  startAsyncPreSwarmStream,
+} from '../src/server/orchestration/run-session-pre-swarm.ts'
 import {
   createLlmTurnSource,
   createNullTurnSource,
@@ -95,7 +94,7 @@ describe('engine: T=0 swarm launch beside a slow concurrent pre-swarm stage', ()
   it('launches before the stage settles, admits mid-run streamed units, then settles the handoff', async () => {
     const breaker = { check: () => ({ quarantined: false }) }
     const stage = deferred<Option7PreSwarmHandoff>()
-    const channel = new AsyncPreSwarmChannel(Date.now())
+    const channel = new PreSwarmStream(breaker, Date.now())
     channel.track(stage.promise)
     let stageSettled = false
     void channel.settled().then(() => void (stageSettled = true))
@@ -138,7 +137,7 @@ describe('engine: T=0 swarm launch beside a slow concurrent pre-swarm stage', ()
     const swarm = await swarmRun
     assert.ok(swarm.turnsUsed > 0)
     const settledEvents: Record<string, unknown>[] = []
-    const settlement = await settleAsyncPreSwarm(channel, breaker, (kind, _m, detail) => {
+    const settlement = await channel.settle((kind, _m, detail) => {
       if (kind === 'swarm.pre_swarm_async_settled') settledEvents.push(detail)
     })
     assert.deepEqual(settlement.handoff, emptyHandoff())
@@ -150,19 +149,19 @@ describe('engine: T=0 swarm launch beside a slow concurrent pre-swarm stage', ()
   it('a crashed stage settles without an unhandled rejection, rethrows, and counts late units', async () => {
     const breaker = { check: () => ({ quarantined: false }) }
     const stage = deferred<Option7PreSwarmHandoff>()
-    const channel = new AsyncPreSwarmChannel(Date.now())
+    const channel = new PreSwarmStream(breaker, Date.now())
     channel.track(stage.promise)
     stage.reject(new Error('stage crashed'))
     await new Promise(resolve => setImmediate(resolve)) // a bare rejection would surface here
     const detail: Record<string, unknown>[] = []
-    const settling = settleAsyncPreSwarm(channel, breaker, (_k, _m, d) => void detail.push(d))
+    const settling = channel.settle((_k, _m, d) => void detail.push(d))
     await assert.rejects(settling, /stage crashed/)
     assert.equal(detail[0]?.ok, false)
 
-    const late = new AsyncPreSwarmChannel(Date.now())
+    const late = new PreSwarmStream(breaker, Date.now())
     const lateStage = deferred<Option7PreSwarmHandoff>()
     late.track(lateStage.promise)
-    const lateSettle = settleAsyncPreSwarm(late, breaker, () => undefined)
+    const lateSettle = late.settle(() => undefined)
     publishPreSwarmUnits(breaker, [unit('autorize/rest/late')])
     lateStage.resolve(emptyHandoff())
     assert.equal(
@@ -173,7 +172,7 @@ describe('engine: T=0 swarm launch beside a slow concurrent pre-swarm stage', ()
   })
 
   it('buffers confirmed outcomes until the engine subscribes', () => {
-    const channel = new AsyncPreSwarmChannel(0)
+    const channel = new PreSwarmStream({}, 0)
     const outcome = { oracleId: 'tenancy_canary' } as never
     channel.confirm({ outcome, findingId: 'f1' })
     const seen: (string | null)[] = []

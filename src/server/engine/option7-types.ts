@@ -198,6 +198,43 @@ export interface Option7PreSwarmHandoff {
   readonly autorizeDossiers: readonly AutorizeAnomalyDossier[]
 }
 
+/** One kernel-confirmed (already persisted) pre-swarm outcome. */
+export interface PreSwarmConfirmed {
+  readonly outcome: MatrixTenancyCorroborationOutcome
+  readonly findingId: string | null
+}
+
+export type PreSwarmOutcome =
+  | { readonly ok: true; readonly handoff: Option7PreSwarmHandoff }
+  | { readonly ok: false; readonly error: unknown }
+
+export interface PreSwarmSettlement {
+  readonly handoff: Option7PreSwarmHandoff | null
+  /** Streamed units the drained swarm could no longer admit (published after it went idle). */
+  readonly unadmittedUnits: number
+}
+
+/**
+ * C32 W1: the typed live handle of the agentic pre-swarm stage that streams CONCURRENTLY with the T=0 swarm
+ * (`startAsyncPreSwarmStream`), handed to the engine as `Option7EngineDeps.preSwarm` (no side channel). Unconfirmed
+ * dossiers ride the run's swarm unit stream; kernel-confirmed outcomes reach the engine live through
+ * `subscribeConfirmed` (buffered until it subscribes); `settle` holds the drained run open until the stage settles,
+ * counts late units, emits `swarm.pre_swarm_async_settled` and rethrows a crashed stage. `settled` never rejects.
+ */
+export interface PreSwarmHandle {
+  readonly kind: 'stream'
+  settled(): Promise<PreSwarmOutcome>
+  subscribeConfirmed(sink: (confirmed: PreSwarmConfirmed) => void): () => void
+  settle(
+    onEvent: (kind: string, message: string, detail: Record<string, unknown>) => void,
+  ): Promise<PreSwarmSettlement>
+}
+
+/** Narrow `Option7EngineDeps.preSwarm` to the live concurrent-stage handle (vs a frozen handoff). */
+export const isPreSwarmHandle = (
+  p: Option7PreSwarmHandoff | PreSwarmHandle | null | undefined,
+): p is PreSwarmHandle => p != null && 'kind' in p && p.kind === 'stream'
+
 export interface Option7EngineDeps {
   readonly runId: string
   readonly routes: readonly GridRoute[]
@@ -241,8 +278,11 @@ export interface Option7EngineDeps {
   readonly personaLedger?: PersonaObjectLedger | null
   /** The run's Plane-1 captured wire: Turn-1 `trpcSuperjson`, REPL templates, `http_send` / reproducer forks. */
   readonly capturedWireVault?: Pick<CapturedWireVaultPort, 'listTemplates' | 'getById'> | null
-  /** The pre-swarm `$0` stage result (`RunSession`); absent = no shared stage ran (unit harnesses). */
-  readonly preSwarm?: Option7PreSwarmHandoff | null
+  /**
+   * The pre-swarm `$0` stage: a frozen result, or the live concurrent-stage handle (agentic `RunSession`); absent = no
+   * shared stage ran (unit harnesses).
+   */
+  readonly preSwarm?: Option7PreSwarmHandoff | PreSwarmHandle | null
   readonly credentialProvenance?: CredentialProvenanceStore | null
   /** C17 live seams: shared broker HostFactLog, pooled SandboxReplPool, unified `verify_finding`, host breaker, personas. */
   readonly factLog?: HostFactLog | null

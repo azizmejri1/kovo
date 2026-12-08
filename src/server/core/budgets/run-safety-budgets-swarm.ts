@@ -214,6 +214,40 @@ export function resolvePreSwarmWallclockCeiling(windowMs: number): PreSwarmWallc
 }
 
 /**
+ * C32 W1: hard Plane-1 pre-swarm deadlines, enforced by a real child `AbortSignal` (never only a polled slot stop), so
+ * a tarpit / slow origin can never hold the concurrent stage (sweep, replay AND kernel confirmation) past
+ * `stageMaxMs`; the coverage-gap seed sweep gets its own shorter child signal. On a trip the stage reports
+ * `PRE_SWARM_STAGE_DEADLINE_STOP_REASON`; a clean settle emits `pre_swarm.stage_settled_within_ceiling`.
+ */
+export const PRE_SWARM_STAGE_DEADLINES = Object.freeze({
+  stageMaxMs: 120_000, // kovo-cap: physical:PRE_SWARM_STAGE_HARD_DEADLINE (stopReason pre_swarm_stage_deadline)
+  seedSweepMaxMs: 45_000, // kovo-cap: physical:PRE_SWARM_SEED_SWEEP_DEADLINE (stopReason pre_swarm_stage_deadline)
+} as const)
+export const PRE_SWARM_STAGE_DEADLINE_STOP_REASON = 'pre_swarm_stage_deadline'
+
+export interface PreSwarmStageDeadlines {
+  /** Hard stage deadline (ms from stage start; `Infinity` = only the run signal bounds it). */
+  readonly stageMs: number
+  /** Seed-sweep child deadline (ms from stage start, never above `stageMs`). */
+  readonly seedSweepMs: number
+}
+
+/**
+ * Stage + seed-sweep deadlines from the stage's wall-clock ceiling: the concurrent (agentic) stage is clamped to
+ * `stageMaxMs`; the `--no-llm` sole-driver stage keeps its run window (`ceilingMs` = ms to the run deadline). Pure.
+ */
+export function resolvePreSwarmStageDeadlines(
+  ceilingMs: number,
+  concurrent: boolean,
+): PreSwarmStageDeadlines {
+  const base = Number.isFinite(ceilingMs)
+    ? Math.max(0, Math.floor(ceilingMs))
+    : Number.POSITIVE_INFINITY
+  const stageMs = concurrent ? Math.min(base, PRE_SWARM_STAGE_DEADLINES.stageMaxMs) : base
+  return { stageMs, seedSweepMs: Math.min(stageMs, PRE_SWARM_STAGE_DEADLINES.seedSweepMaxMs) }
+}
+
+/**
  * C32 2-lane fair-share hunter scheduler (`engine/swarm-lane-scheduler.ts`): weighted deficit round-robin shares of the
  * `leads` lane (Code Auditor `bp/*` blueprints + Plane-1 differential leads) and the `surface` lane (unprobed mutations
  * first, then high-impact `0`-hop sinks and the rest). An empty lane's share is redistributed to the other (work

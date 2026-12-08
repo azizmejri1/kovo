@@ -16,7 +16,6 @@ import {
   type MatrixSweepResult,
 } from '../engine/index.ts'
 import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
-import { attachAsyncPreSwarm } from '../engine/async-pre-swarm-handoff.ts'
 import {
   armedRunCodeAuditorBackend,
   disarmRunCodeAuditorBackend,
@@ -32,6 +31,8 @@ import {
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
 import {
+  emptyPreSwarmConfirm,
+  emptyPreSwarmSweep,
   runSessionPreSwarmStage,
   sessionEventSink,
   startAsyncPreSwarmStream,
@@ -169,8 +170,8 @@ async function driveLiveEngine(
 ): Promise<void> {
   recordSessionProtocolSurface(session)
   // C27 W1: the shared `$0` Autorize + matrix-sweep stage streams CONCURRENTLY with the T=0 swarm launch (units ride
-  // the run's swarm unit stream; confirmed outcomes + the settled handoff ride the channel the engine settles before
-  // the session closes). A `--seed-surface-only` ablation scopes the run to its seeded lead, so it skips the floor.
+  // the run's swarm unit stream; confirmed outcomes + the settled handoff ride the typed `PreSwarmHandle` the engine
+  // receives as `deps.preSwarm` and settles before the session closes). A `--seed-surface-only` ablation scopes the run to its seeded lead, so it skips the floor.
   // Its exchanges close coverage with the swarm's.
   const executed: RecordedRequestExchange[] = []
   const asset = resolveV9AssetConcurrency(
@@ -196,16 +197,10 @@ async function driveLiveEngine(
     executed,
     assetConcurrency: asset.concurrency,
   })
-  const factLog = seam.swarmRuntime?.factLog
   const withFloor = armedRunSeedSurface(session.run.id)?.only !== true
-  if (withFloor && !factLog)
-    throw new Error(
-      'Live seam has no run fact log; the concurrent pre-swarm stage cannot hand off.',
-    )
-  const preSwarm = withFloor && factLog ? startAsyncPreSwarmStream(session, executed) : null
-  if (preSwarm && factLog) attachAsyncPreSwarm(factLog, preSwarm)
+  const preSwarm = withFloor ? startAsyncPreSwarmStream(session, executed) : null
   const started = maybeRunV9Option7Engine(
-    { ...seam, assetConcurrency: asset.concurrency },
+    { ...seam, assetConcurrency: asset.concurrency, ...(preSwarm ? { preSwarm } : {}) },
     session.run,
   )
   if (started === null) {
@@ -278,26 +273,9 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
   const onEvent = sessionEventSink(session)
   const shouldStop = (): string | null =>
     signal.aborted ? 'aborted' : Date.now() >= session.deadlineMs ? 'timed_out' : null
-  let sweep: MatrixSweepResult = {
-    sweepId: 'v10-matrix-sweep:empty',
-    slotsPlanned: 0,
-    slotsExecuted: 0,
-    anomaliesFound: 0,
-    leadsProduced: [],
-    anomalies: [],
-    confirmedCount: 0,
-    elapsedMs: 0,
-    aborted: false,
-  }
-  let confirm: MatrixSweepConfirmResult = {
-    confirmed: [],
-    findingIds: [],
-    remainingLeads: [],
-    attempted: 0,
-    rejected: 0,
-    rejectedReasons: [],
-    elapsedMs: 0,
-  }
+  // Defaults for a session the shared stage skipped (no approved origins / aborted): no anomalies, so no leads.
+  let sweep: MatrixSweepResult = emptyPreSwarmSweep('v10-matrix-sweep:empty')
+  let confirm: MatrixSweepConfirmResult = emptyPreSwarmConfirm()
   let completedCleanly = false
   const executed: RecordedRequestExchange[] = []
   try {

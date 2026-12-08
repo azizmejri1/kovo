@@ -18,14 +18,24 @@
  * Every kernel-confirmed outcome persists through the session `FindingSink`. Agentic sessions
  * (`reserveForInvestigator`) meter sweep/replay under the pre-investigator request ceiling
  * (`withPrepassRequestCeiling`) and yield a confirmation grace window before the run deadline
- * (`resolveMatrixSweepConfirmReserveMs`); confirming already-found anomalies honours only the run stop.
+ * (`resolveMatrixSweepConfirmReserveMs`).
+ *
+ * C32 W1: the whole stage runs under a real child `AbortSignal` (`resolvePreSwarmStageDeadlines`: the concurrent agentic
+ * stage is clamped to `PRE_SWARM_STAGE_DEADLINES.stageMaxMs`) passed to EVERY broker call, replay and confirmation;
+ * the seed sweep gets its own shorter child signal and never auto-re-authenticates (`disableAutoReauth`), so a wrong
+ * mount answering 200 + an auth error can never start a re-login storm. Every unconfirmed anomaly (including the ones
+ * a deadline-cut confirmation never reached) is streamed as a dossier and reported as a differential lead.
  */
 import {
   confirmAutorizeAnomalies,
   type AutorizeAnomalyDossier,
   type ConfirmAutorizeAnomaliesResult,
 } from '../engine/autorize-confirm.ts'
-import { planAutorizeWorkUnits } from '../engine/autorize-handoff.ts'
+import {
+  autorizeDifferentialLeads,
+  planAutorizeWorkUnits,
+  unreachedAnomalyDossiers,
+} from '../engine/autorize-handoff.ts'
 import { executeAutorizeReplay, type AutorizeReplayTransport } from '../engine/autorize-replay.ts'
 import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
 import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
@@ -35,10 +45,17 @@ import type {
   MatrixSweepResult,
   MatrixSweepTelemetry,
   Option7PreSwarmHandoff,
+  PreSwarmConfirmed,
+  PreSwarmHandle,
+  PreSwarmOutcome,
+  PreSwarmSettlement,
 } from '../engine/option7-types.ts'
-import { AsyncPreSwarmChannel } from '../engine/async-pre-swarm-handoff.ts'
 import { runStaticObligationSweep } from '../engine/static-obligation-sweep.ts'
-import { publishPreSwarmUnits, withTrack } from '../engine/swarm-unit-planning.ts'
+import {
+  publishPreSwarmUnits,
+  subscribePreSwarmUnits,
+  withTrack,
+} from '../engine/swarm-unit-planning.ts'
 import {
   MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON,
   PREPASS_REQUEST_CEILING_STOP_REASON,
@@ -46,7 +63,9 @@ import {
   withPrepassRequestCeiling,
 } from '../run-safety-budgets.ts'
 import {
+  PRE_SWARM_STAGE_DEADLINE_STOP_REASON,
   PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON,
+  resolvePreSwarmStageDeadlines,
   resolvePreSwarmWallclockCeiling,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
@@ -56,15 +75,24 @@ import {
 } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import type { RunSession } from './run-session.ts'
 
+interface SessionTransportOptions {
+  /** The stage's (or seed sweep's) child deadline signal: every broker call aborts with it. */
+  readonly signal: AbortSignal
+  /** Seed probes never trigger a persona re-login on an auth-shaped reply. */
+  readonly disableAutoReauth?: boolean
+  readonly onRequest?: () => void
+}
+
 function autorizeSessionTransport(
   session: RunSession,
   executed: RecordedRequestExchange[],
-  onRequest?: () => void,
+  opts: SessionTransportOptions,
 ): AutorizeReplayTransport {
   const { graph, run, assignment, grant, secrets, metrics } = session
+  const { signal, onRequest } = opts
   const breaker = graph.originBudgetBreaker
   const hooks = {
-    aborted: () => graph.signal.aborted,
+    aborted: () => signal.aborted,
     emitQuarantined: (msg: string, detail: Record<string, string | number>) => {
       try {
         graph.storage.event(run.id, 'host.quarantined', msg, {
@@ -89,12 +117,13 @@ function autorizeSessionTransport(
             ...(req.body !== undefined ? { body: req.body } : {}),
             ...(req.persona ? { persona: req.persona } : {}),
             ...(req.csrfBind ? { csrfBind: true } : {}),
+            ...(opts.disableAutoReauth ? { disableAutoReauth: true } : {}),
             assignmentId: assignment.id,
             timeoutMs: breaker.requestTimeoutMs,
             secrets,
           },
           grant,
-          graph.signal,
+          signal,
         ),
       )
       metrics.probesSent += 1
@@ -202,18 +231,36 @@ function countReasons(reasons: readonly string[]): Record<string, number> {
   return out
 }
 
-function toPreSwarmConfirm(res: ConfirmAutorizeAnomaliesResult | null): MatrixSweepConfirmResult {
-  if (!res) {
-    return {
-      confirmed: [],
-      findingIds: [],
-      remainingLeads: [],
-      attempted: 0,
-      rejected: 0,
-      rejectedReasons: [],
-      elapsedMs: 0,
-    }
+/** The confirm summary of a stage that attempted nothing. */
+export function emptyPreSwarmConfirm(): MatrixSweepConfirmResult {
+  return {
+    confirmed: [],
+    findingIds: [],
+    remainingLeads: [],
+    attempted: 0,
+    rejected: 0,
+    rejectedReasons: [],
+    elapsedMs: 0,
   }
+}
+
+/** The sweep summary of a stage that probed nothing (zero anomalies, hence zero differential leads). */
+export function emptyPreSwarmSweep(sweepId: string): MatrixSweepResult {
+  return {
+    sweepId,
+    slotsPlanned: 0,
+    slotsExecuted: 0,
+    anomaliesFound: 0,
+    leadsProduced: [],
+    anomalies: [],
+    confirmedCount: 0,
+    elapsedMs: 0,
+    aborted: false,
+  }
+}
+
+function toPreSwarmConfirm(res: ConfirmAutorizeAnomaliesResult | null): MatrixSweepConfirmResult {
+  if (!res) return emptyPreSwarmConfirm()
   return {
     confirmed: res.confirmed,
     findingIds: res.findingIds,
@@ -231,11 +278,13 @@ export interface RunSessionPreSwarmOptions {
   readonly reserveForInvestigator: boolean
   /** Extra sweep/replay slot stop (the concurrent stream's wall-clock ceiling); confirmation never honours it. */
   readonly slotStop?: () => string | null
+  /**
+   * The concurrent stream's wall-clock ceiling: the stage's hard child deadline is clamped to it and to
+   * `PRE_SWARM_STAGE_DEADLINES.stageMaxMs`. Absent (`--no-llm` sole driver) = the run window.
+   */
+  readonly stageCeilingMs?: number
   /** Each kernel-confirmed outcome as it persists (the concurrent stream's live engine channel). */
-  readonly onConfirmed?: (confirmed: {
-    readonly outcome: MatrixTenancyCorroborationOutcome
-    readonly findingId: string | null
-  }) => void
+  readonly onConfirmed?: (confirmed: PreSwarmConfirmed) => void
 }
 
 export interface RunSessionPreSwarmResult {
@@ -285,14 +334,73 @@ export async function runSessionPreSwarmStage(
   return result
 }
 
+/** A child deadline signal of `parent` (`Infinity` = the parent itself); `dispose` clears its timer (no leak). */
+function childDeadlineSignal(
+  parent: AbortSignal,
+  ms: number,
+): { readonly signal: AbortSignal; readonly dispose: () => void } {
+  if (!Number.isFinite(ms)) return { signal: parent, dispose: () => undefined }
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(PRE_SWARM_STAGE_DEADLINE_STOP_REASON), Math.max(0, ms))
+  timer.unref?.()
+  return { signal: AbortSignal.any([parent, ctl.signal]), dispose: () => clearTimeout(timer) }
+}
+
 async function runPreSwarmStage(
   session: RunSession,
   executed: RecordedRequestExchange[],
   opts: RunSessionPreSwarmOptions,
   onDossier: ((dossier: AutorizeAnomalyDossier) => void) | undefined,
 ): Promise<RunSessionPreSwarmResult> {
+  const concurrent = opts.stageCeilingMs !== undefined
+  const deadlines = resolvePreSwarmStageDeadlines(
+    opts.stageCeilingMs ?? session.deadlineMs - Date.now(),
+    concurrent,
+  )
+  const stage = childDeadlineSignal(session.graph.signal, deadlines.stageMs)
+  const seed = childDeadlineSignal(stage.signal, deadlines.seedSweepMs)
+  const startedAt = Date.now()
+  try {
+    const result = await runPreSwarmStageBody(session, executed, opts, onDossier, {
+      stage: stage.signal,
+      seed: seed.signal,
+    })
+    const elapsedMs = Math.max(0, Date.now() - startedAt)
+    const tripped = stage.signal.aborted && !session.graph.signal.aborted
+    if (result.sweep === null) return result
+    const finite = (ms: number) => (Number.isFinite(ms) ? ms : null)
+    sessionEventSink(session)(
+      tripped ? 'pre_swarm.stage_deadline_reached' : 'pre_swarm.stage_settled_within_ceiling',
+      tripped
+        ? `Pre-swarm stage hit its ${deadlines.stageMs}ms hard deadline; unconfirmed anomalies ride as leads.`
+        : `Pre-swarm stage settled in ${elapsedMs}ms within its ceiling.`,
+      {
+        turnSource: session.turnSource,
+        concurrent,
+        elapsedMs,
+        stageMs: finite(deadlines.stageMs),
+        seedSweepMs: finite(deadlines.seedSweepMs),
+        seedSweepDeadlineReached: seed.signal.aborted && !stage.signal.aborted,
+        stopReason: result.sweep?.stopReason ?? null,
+      },
+    )
+    return result
+  } finally {
+    seed.dispose()
+    stage.dispose()
+  }
+}
+
+async function runPreSwarmStageBody(
+  session: RunSession,
+  executed: RecordedRequestExchange[],
+  opts: RunSessionPreSwarmOptions,
+  onDossier: ((dossier: AutorizeAnomalyDossier) => void) | undefined,
+  signals: { readonly stage: AbortSignal; readonly seed: AbortSignal },
+): Promise<RunSessionPreSwarmResult> {
   const { graph, run, assignment, secrets, findingSink } = session
-  const { storage, signal } = graph
+  const { storage } = graph
+  const signal = signals.stage
   const confirmed: { outcome: MatrixTenancyCorroborationOutcome; findingId: string | null }[] = []
   const handoff = (sweep: MatrixSweepResult | null): Option7PreSwarmHandoff => ({
     matrixSweep: sweep,
@@ -304,7 +412,10 @@ async function runPreSwarmStage(
   }
   const startedAt = Date.now()
   const runStop = (): string | null =>
-    signal.aborted ? 'aborted' : Date.now() >= session.deadlineMs ? 'timed_out' : null
+    graph.signal.aborted ? 'aborted' : Date.now() >= session.deadlineMs ? 'timed_out' : null
+  // Every stage consumer (sweep, replay AND confirmation) honours the hard stage deadline, never only the run stop.
+  const stageStop = (): string | null =>
+    runStop() ?? (signal.aborted ? PRE_SWARM_STAGE_DEADLINE_STOP_REASON : null)
   const onEvent = sessionEventSink(session)
   const onConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => {
     const persisted = persistMatrixTenancyFinding({
@@ -321,13 +432,19 @@ async function runPreSwarmStage(
     return persisted
   }
 
-  const budget = opts.reserveForInvestigator ? investigatorReserve(session, runStop, onEvent) : null
-  const budgetStop = budget?.shouldStop ?? runStop
+  const budget = opts.reserveForInvestigator
+    ? investigatorReserve(session, stageStop, onEvent)
+    : null
+  const budgetStop = budget?.shouldStop ?? stageStop
   const extraStop = opts.slotStop
   const slotStop = extraStop ? (): string | null => budgetStop() ?? extraStop() : budgetStop
   let laneRequests = 0
-  const transport = autorizeSessionTransport(session, executed, () => {
-    laneRequests += 1
+  const onRequest = () => void (laneRequests += 1)
+  const transport = autorizeSessionTransport(session, executed, { signal, onRequest })
+  const seedTransport = autorizeSessionTransport(session, executed, {
+    signal: signals.seed,
+    disableAutoReauth: true,
+    onRequest,
   })
 
   const vault = graph.capturedWireVault
@@ -341,10 +458,11 @@ async function runPreSwarmStage(
     sdlOperations: session.sdlOperations,
     runtimeServerActions: session.runtimeServerActions,
     repoDir: session.repoDir,
+    staticRouteIr: session.staticSurface.routeIr,
     allowedOrigins: session.approvedOrigins,
-    transport,
+    transport: seedTransport,
     secrets,
-    signal,
+    signal: signals.seed,
     shouldStop: slotStop,
     onEvent,
   })
@@ -389,18 +507,27 @@ async function runPreSwarmStage(
           hostRolePremises: session.hostRolePremises,
           canaryRunId: graph.canaryRegistry.runId,
           signal,
-          shouldStop: runStop,
+          shouldStop: stageStop,
           onEvent,
           onConfirmed,
           ...(onDossier ? { onDossier } : {}),
         })
       : null
 
-  if (autorizeConfirm) session.autorizeDossiers.push(...autorizeConfirm.dossiers)
+  // 100% of unconfirmed anomalies survive: the ones confirmation never reached stream as dossiers too.
+  const unreached = unreachedAnomalyDossiers(
+    replay?.anomalies ?? [],
+    autorizeConfirm?.dossiers ?? [],
+  )
+  for (const d of unreached) onDossier?.(d)
+  const stageDossiers = [...(autorizeConfirm?.dossiers ?? []), ...unreached]
+  session.autorizeDossiers.push(...stageDossiers)
+  const leadsProduced = autorizeDifferentialLeads(stageDossiers)
   const factoryCounters = session.entityFactory.snapshotCounters()
 
-  const stopReason = slotStop() ?? (replay?.aborted || signal.aborted ? 'aborted' : 'completed')
-  const confirm = toPreSwarmConfirm(autorizeConfirm)
+  const stopReason =
+    slotStop() ?? (replay?.aborted || graph.signal.aborted ? 'aborted' : 'completed')
+  const confirm = { ...toPreSwarmConfirm(autorizeConfirm), remainingLeads: leadsProduced }
   const slotsPlanned = fallback.requestsSent + (replay?.framesConsidered ?? 0)
   const slotsExecuted = fallback.requestsSent + (replay?.armsSent ?? 0)
   const anomaliesFound = replay?.anomalies.length ?? 0
@@ -410,7 +537,7 @@ async function runPreSwarmStage(
     slotsPlanned,
     slotsExecuted,
     anomaliesFound,
-    leadsProduced: [],
+    leadsProduced,
     anomalies: (replay?.anomalies ?? []).map(a => ({
       origin: a.origin,
       method: a.method,
@@ -420,7 +547,7 @@ async function runPreSwarmStage(
     seededObjectsCount: factoryCounters['fixture.mints_ok'],
     enrichedRoutesCount: fallback.enrichedRoutesCount,
     elapsedMs,
-    aborted: Boolean(replay?.aborted || signal.aborted),
+    aborted: Boolean(replay?.aborted || graph.signal.aborted),
     slotsTotal: slotsPlanned,
     slotsProbed: slotsExecuted,
     slotsUnreached: 0,
@@ -449,6 +576,19 @@ async function runPreSwarmStage(
     },
   }
 
+  if (anomaliesFound > 0)
+    onEvent(
+      'pre_swarm.differential_leads_emitted',
+      `Pre-swarm emitted ${leadsProduced.length} differential lead(s) for unconfirmed anomalies.`,
+      {
+        turnSource: session.turnSource,
+        leads: leadsProduced.length,
+        anomaliesFound,
+        confirmed: confirm.confirmed.length,
+        unreachedDossiers: unreached.length,
+        stopReason,
+      },
+    )
   onEvent('autorize.pre_swarm.completed', summaryNote, {
     turnSource: session.turnSource,
     fallbackActivated: fallback.activated,
@@ -486,7 +626,7 @@ async function runPreSwarmStage(
       confirmed: confirm.confirmed.length,
       rejectedReasons: countReasons(confirm.rejectedReasons),
       helperFaults: confirm.helperFaults?.length ?? 0,
-      remainingLeads: 0,
+      remainingLeads: leadsProduced.length,
       autorizeDossiers: session.autorizeDossiers.length,
     },
   )
@@ -517,20 +657,102 @@ function investigatorReserve(
   })
 }
 
+type ConfirmedSink = (confirmed: PreSwarmConfirmed) => void
+
+/**
+ * The live `PreSwarmHandle` of one concurrent pre-swarm stage (C32 W1: handed to the engine as
+ * `Option7EngineDeps.preSwarm`, never through a side channel). `runKey` is the run's swarm unit stream key (the host
+ * breaker): units published after the swarm drained are counted at `settle`.
+ */
+export class PreSwarmStream implements PreSwarmHandle {
+  readonly kind = 'stream' as const
+  private readonly backlog: PreSwarmConfirmed[] = []
+  private sink: ConfirmedSink | null = null
+  private outcome: Promise<PreSwarmOutcome> | null = null
+  private readonly runKey: object
+  private readonly startedAtMs: number
+  private readonly now: () => number
+
+  constructor(runKey: object, startedAtMs: number, now: () => number = Date.now) {
+    this.runKey = runKey
+    this.startedAtMs = startedAtMs
+    this.now = now
+  }
+
+  /** Bind the running stage; its rejection is captured as an outcome (never an unhandled rejection). */
+  track(stage: Promise<Option7PreSwarmHandoff>): void {
+    if (this.outcome) throw new Error('PreSwarmStream already tracks a pre-swarm stage.')
+    this.outcome = stage.then(
+      (handoff): PreSwarmOutcome => ({ ok: true, handoff }),
+      (error: unknown): PreSwarmOutcome => ({ ok: false, error }),
+    )
+  }
+
+  settled(): Promise<PreSwarmOutcome> {
+    if (!this.outcome) throw new Error('PreSwarmStream settled before a stage was tracked.')
+    return this.outcome
+  }
+
+  /** A kernel-confirmed (already persisted) outcome; buffered until the engine subscribes. */
+  confirm(confirmed: PreSwarmConfirmed): void {
+    if (this.sink) this.sink(confirmed)
+    else this.backlog.push(confirmed)
+  }
+
+  subscribeConfirmed(sink: ConfirmedSink): () => void {
+    this.sink = sink
+    for (const c of this.backlog.splice(0)) sink(c)
+    return () => {
+      if (this.sink === sink) this.sink = null
+    }
+  }
+
+  async settle(onEvent: StageEvent): Promise<PreSwarmSettlement> {
+    let unadmittedUnits = 0
+    const unsubscribe = subscribePreSwarmUnits(
+      this.runKey,
+      units => void (unadmittedUnits += units.length),
+    )
+    const waitStartedAt = this.now()
+    let outcome: PreSwarmOutcome
+    try {
+      outcome = await this.settled()
+    } finally {
+      unsubscribe()
+    }
+    const handoff = outcome.ok ? outcome.handoff : null
+    onEvent(
+      'swarm.pre_swarm_async_settled',
+      `Concurrent pre-swarm stage settled (${outcome.ok ? 'ok' : 'failed'}).`,
+      {
+        ok: outcome.ok,
+        waitedAfterSwarmMs: Math.max(0, this.now() - waitStartedAt),
+        elapsedMs: Math.max(0, this.now() - this.startedAtMs),
+        confirmed: handoff?.confirmed.length ?? 0,
+        dossiers: handoff?.autorizeDossiers.length ?? 0,
+        leads: handoff?.matrixSweep?.leadsProduced.length ?? 0,
+        unadmittedUnits,
+      },
+    )
+    if (!outcome.ok) throw outcome.error
+    return { handoff, unadmittedUnits }
+  }
+}
+
 /**
  * C27 W1: launch the ONE shared pre-swarm stage WITHOUT blocking the agentic swarm's `T=0` launch. The stage runs with
  * `reserveForInvestigator` (Tier-0 dossiers stream onto the run's swarm unit stream as they settle) and its sweep/replay
  * slots stop at `PRE_SWARM_MAX_WALLCLOCK_FRACTION` of the remaining run window (truncation telemetry:
- * `pre_swarm.wallclock_ceiling_reached`). The returned channel is the stage's ONLY output: kernel-confirmed outcomes
- * reach the engine live through it, and its settled handoff carries the matrix-sweep summary (`stopReason`) the engine
- * merges (`settleAsyncPreSwarm`); the stage itself emits `autorize.pre_swarm.completed` + `v10.matrix_sweep.lane_summary`.
- * `--no-llm` keeps the synchronous `runSessionPreSwarmStage` (it is the sole driver there).
+ * `pre_swarm.wallclock_ceiling_reached`); C32 W1 adds the hard child-signal deadline (`<= stageMaxMs`) over the whole
+ * stage. The returned typed handle is the stage's ONLY output (the engine receives it as `Option7EngineDeps.preSwarm`):
+ * kernel-confirmed outcomes reach the engine live through it, and its settled handoff carries the matrix-sweep summary
+ * (`stopReason`, `leadsProduced`) the engine merges. `--no-llm` keeps the synchronous `runSessionPreSwarmStage`.
  */
 export function startAsyncPreSwarmStream(
   session: RunSession,
   executed: RecordedRequestExchange[],
   now: () => number = Date.now,
-): AsyncPreSwarmChannel {
+): PreSwarmStream {
   const startedAt = now()
   const { ceilingMs, windowMs } = resolvePreSwarmWallclockCeiling(session.deadlineMs - startedAt)
   const onEvent = sessionEventSink(session)
@@ -548,7 +770,7 @@ export function startAsyncPreSwarmStream(
     }
     return PRE_SWARM_WALLCLOCK_CEILING_STOP_REASON
   }
-  const channel = new AsyncPreSwarmChannel(startedAt)
+  const stream = new PreSwarmStream(session.graph.originBudgetBreaker, startedAt, now)
   onEvent(
     'pre_swarm.async_stream_started',
     'Pre-swarm stage streams concurrently with the T=0 swarm launch.',
@@ -560,8 +782,9 @@ export function startAsyncPreSwarmStream(
   const stage = runSessionPreSwarmStage(session, executed, {
     reserveForInvestigator: true,
     slotStop: wallclockStop,
-    onConfirmed: c => channel.confirm(c),
+    stageCeilingMs: ceilingMs,
+    onConfirmed: c => stream.confirm(c),
   })
-  channel.track(stage.then(r => r.handoff))
-  return channel
+  stream.track(stage.then(r => r.handoff))
+  return stream
 }
