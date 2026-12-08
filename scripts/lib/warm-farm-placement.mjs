@@ -74,7 +74,8 @@ export function perNodeScanSlots(nodeCount, total = WARM_FARM_PARALLEL_SCANS) {
 
 /**
  * Topology lanes: each target goes to its home node when that node is a worker; an unpinned target (or one
- * whose home is not a worker) spills to the least-loaded worker (ties: worker order). One lane per worker.
+ * whose home is not a worker) spills to the least-loaded worker (ties: worker order). One lane per worker
+ * that ends up with targets; workers with nothing to run (e.g. an app-less node) get no lane.
  */
 export function planTopologyLanes(targets, workers, topology) {
   const lanes = workers.map(worker => ({ worker, targets: [] }))
@@ -87,7 +88,7 @@ export function planTopologyLanes(targets, workers, topology) {
   }
   for (const t of spill)
     lanes.reduce((a, b) => (b.targets.length < a.targets.length ? b : a)).targets.push(t)
-  return lanes
+  return lanes.filter(l => l.targets.length > 0)
 }
 
 /** The local machine's pool node (`KOVO_POOL_NODE`, else the hostname) when it is a topology node. */

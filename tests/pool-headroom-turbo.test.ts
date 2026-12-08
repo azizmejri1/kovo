@@ -443,7 +443,10 @@ describe('merge-gate placement: bounded wait + lease heartbeat', async () => {
       renew: () => (++calls < 3 ? { id: 'pl-x' } : null),
       log: (m: string) => logs.push(m),
     })
-    await new Promise(r => setTimeout(r, 60))
+    // Poll for the stop instead of a fixed sleep: timers lag under a loaded gate (5ms ticks can slip past 60ms).
+    const deadline = Date.now() + 5_000
+    while (logs.length === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 5))
+    await new Promise(r => setTimeout(r, 30)) // a few more intervals: a stopped heartbeat must not renew again
     stop()
     assert.equal(calls, 3)
     assert.equal(logs.length, 1)
