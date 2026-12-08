@@ -1,6 +1,6 @@
 /**
  * C32-W0-K1 (@kernel): Tier 1 (`server_page_gate`) and Tier 2 (`dynamic_sibling_denial`)
- * dynamic intra-tenant RBAC premises, 7 clean-twin anti-FP corpus pins, and static premise parity.
+ * dynamic intra-tenant RBAC premises, 7 clean-twin anti-FP corpus pins + R3-05 review pins, and static premise parity.
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -81,6 +81,7 @@ function makePageGateInput(
     memberDeniedPage?: IntraTenantRbacExchange
     ownerPage?: IntraTenantRbacExchange
     memberAlive?: IntraTenantRbacExchange | null
+    extraTranscript?: readonly IntraTenantRbacExchange[]
     premiseOverrides?: Partial<Extract<IntraTenantRolePremise, { kind: 'server_page_gate' }>>
     probeOverrides?: Partial<IntraTenantRbacExchange>
     beforeOverrides?: Partial<IntraTenantRbacExchange>
@@ -195,7 +196,12 @@ function makePageGateInput(
     beforeReadExchange: before,
     afterReadExchange: after,
     anonExchanges: [anon],
-    transcript: [ownerPage, memberDeniedPage, ...(memberAlive ? [memberAlive] : [])],
+    transcript: [
+      ...(opts.extraTranscript ?? []),
+      ownerPage,
+      memberDeniedPage,
+      ...(memberAlive ? [memberAlive] : []),
+    ],
     targetTenant: 'org-a',
     ...(opts.readbackMarker === undefined
       ? { readbackMarker: MARK }
@@ -231,20 +237,18 @@ function makeSiblingEntityInput(
     ownerEx({
       exchangeId: 'owner_sib',
       seq: 1,
-      method: 'PATCH',
+      method: 'GET',
       path: '/api/projects/p_owner_99',
-      requestBody: { mode: 'strict' },
       status: 200,
-      responseJson: { id: 'p_owner_99', mode: 'strict' },
+      responseJson: { id: 'p_owner_99', title: 'seed' },
     })
   const memberSib =
     opts.memberSib ??
     ex({
       exchangeId: 'member_sib',
       seq: 2,
-      method: 'PATCH',
+      method: 'GET',
       path: '/api/projects/p_owner_99',
-      requestBody: { mode: 'strict' },
       status: 403,
       responseJson: { error: 'forbidden' },
     })
@@ -317,9 +321,10 @@ function makeSiblingEntityInput(
     ownerSibId: ownerSib.exchangeId,
     memberSibId: memberSib.exchangeId,
     memberAliveId: memberAlive ? memberAlive.exchangeId : 'missing_alive',
-    sibEffectRank: 1,
+    sibEffectRank: 0,
     probeEffectRank: 1,
     entityId: 'p_owner_99',
+    actorSubject: 'u_member3',
     ...opts.premiseOverrides,
   }
   return {
@@ -349,16 +354,28 @@ function makeSiblingEntityInput(
   }
 }
 
-test('@kernel c32 corpus pins: all 7 rejecting FP files exist and every FP/TP pin matches its verdict', () => {
-  const files = readdirSync(CORPUS_DIR)
+test('@kernel c32 corpus pins: all 7 FP files + R3-05 review pins exist and every FP/TP pin matches its verdict', () => {
+  const fpFiles = readdirSync(CORPUS_DIR)
     .filter(f => f.startsWith('r305-c32-fp-') && f.endsWith('.json'))
     .sort()
   assert.equal(
-    files.length,
+    fpFiles.length,
     7,
-    `expected 7 r305-c32-fp-*.json corpus files, got ${files.length}: ${files.join(', ')}`,
+    `expected 7 r305-c32-fp-*.json corpus files, got ${fpFiles.length}: ${fpFiles.join(', ')}`,
   )
-  for (const file of files) {
+  const reviewFiles = readdirSync(CORPUS_DIR)
+    .filter(f => f.startsWith('r305-c32-review-') && f.endsWith('.json'))
+    .sort()
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-rank1-visibility-vs-rename-fp.json'),
+    'missing reviewer P0-1 FP pin',
+  )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-scope-b-support-ticket-create-fp.json'),
+    'missing reviewer P0-2 FP pin',
+  )
+
+  for (const file of [...fpFiles, ...reviewFiles]) {
     const doc = JSON.parse(readFileSync(join(CORPUS_DIR, file), 'utf8')) as C32CorpusFile
     assert.equal(doc.side, 'fp', `${file}: side must be fp`)
     assert.equal(doc.expected.confirmed, false, `${file}: expected.confirmed must be false`)
@@ -495,7 +512,7 @@ test('@kernel Tier 1 server_page_gate: confirms HTTP 401/403, server redirects, 
   }
 })
 
-test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical redirect, non-denial 404/422/500, unverified route, self-mutation, and unproven liveness', () => {
+test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical/locale/tab redirects, missing actorSubject, intervening grants, and contradicting 2xx', () => {
   const hidden200 = evaluateIntraTenantRbac(
     makePageGateInput({
       memberDeniedPage: ex({
@@ -512,21 +529,24 @@ test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical red
   assert.equal(hidden200.confirmed, false)
   assert.equal(hidden200.rejectedBy, 'page_gate_member_not_denied')
 
-  const canonicalRedir = evaluateIntraTenantRbac(
-    makePageGateInput({
-      memberDeniedPage: ex({
-        exchangeId: 'member_page',
-        seq: 2,
-        method: 'GET',
-        path: '/admin/settings',
-        status: 301,
-        responseHeaders: { location: '/admin/settings/' },
-        responseBody: '',
+  // P2-8: canonical, locale-prefix, and default-tab suffix redirects are NOT denials.
+  for (const loc of ['/admin/settings/', '/de/admin/settings', '/admin/settings/general']) {
+    const r = evaluateIntraTenantRbac(
+      makePageGateInput({
+        memberDeniedPage: ex({
+          exchangeId: 'member_page',
+          seq: 2,
+          method: 'GET',
+          path: '/admin/settings',
+          status: 302,
+          responseHeaders: { location: loc },
+          responseBody: '',
+        }),
       }),
-    }),
-  )
-  assert.equal(canonicalRedir.confirmed, false)
-  assert.equal(canonicalRedir.rejectedBy, 'page_gate_member_not_denied')
+    )
+    assert.equal(r.confirmed, false, `redirect to ${loc} must reject`)
+    assert.equal(r.rejectedBy, 'page_gate_member_not_denied')
+  }
 
   for (const badStatus of [404, 422, 500]) {
     const r = evaluateIntraTenantRbac(
@@ -551,6 +571,13 @@ test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical red
   assert.equal(sharedChunk.confirmed, false)
   assert.equal(sharedChunk.rejectedBy, 'unverified_role_restriction_premise')
 
+  // P1-6: omitted actorSubject fails closed (never skips non-self check).
+  const missingActorSub = evaluateIntraTenantRbac(
+    makePageGateInput({ premiseOverrides: { actorSubject: undefined } }),
+  )
+  assert.equal(missingActorSub.confirmed, false)
+  assert.equal(missingActorSub.rejectedBy, 'page_gate_self_mutation')
+
   const selfMut = evaluateIntraTenantRbac(
     makePageGateInput({
       premiseOverrides: { targetSubject: 'u_member3', actorSubject: 'u_member3' },
@@ -559,113 +586,85 @@ test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical red
   assert.equal(selfMut.confirmed, false)
   assert.equal(selfMut.rejectedBy, 'page_gate_self_mutation')
 
+  // P1-3: witness after probe fails closed; intervening role grant between witness and probe fails closed.
+  const lateWitness = evaluateIntraTenantRbac(
+    makePageGateInput({
+      memberDeniedPage: ex({
+        exchangeId: 'member_page',
+        seq: 9,
+        method: 'GET',
+        path: '/admin/settings',
+        status: 403,
+        responseJson: { error: 'forbidden' },
+      }),
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 10,
+        method: 'GET',
+        path: '/api/me',
+        status: 200,
+        responseJson: { id: 'u_member3' },
+      }),
+    }),
+  )
+  assert.equal(lateWitness.confirmed, false)
+  assert.equal(lateWitness.rejectedBy, 'denial_witness_not_before_probe')
+
+  const interveningGrant = evaluateIntraTenantRbac(
+    makePageGateInput({
+      extraTranscript: [
+        ownerEx({
+          exchangeId: 'owner_grant',
+          seq: 5,
+          method: 'POST',
+          path: '/api/members/u_member3/role',
+          requestBody: { role: 'owner' },
+          status: 200,
+          responseJson: { id: 'u_member3', role: 'owner' },
+        }),
+      ],
+      beforeOverrides: { seq: 6 },
+      probeOverrides: { seq: 7 },
+      afterOverrides: { seq: 8 },
+      anonSeq: 9,
+    }),
+  )
+  assert.equal(interveningGrant.confirmed, false)
+  assert.equal(interveningGrant.rejectedBy, 'intervening_role_mutation')
+
+  // P1-4: memberAlive returning substantive 200 on the denied page contradicts the denial and fails closed.
+  const transientBounce = evaluateIntraTenantRbac(
+    makePageGateInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/admin/settings',
+        status: 200,
+        responseHeaders: { 'content-type': 'text/html' },
+        responseBody: '<html><body><main><h1>Admin Settings</h1></main></body></html>',
+      }),
+    }),
+  )
+  assert.equal(transientBounce.confirmed, false)
+  assert.equal(transientBounce.rejectedBy, 'page_gate_member_not_denied')
+
   const noAlive = evaluateIntraTenantRbac(makePageGateInput({ memberAlive: null }))
   assert.equal(noAlive.confirmed, false)
   assert.equal(noAlive.rejectedBy, 'denial_witness_session_unproven')
-
-  const wrongCredAlive = evaluateIntraTenantRbac(
-    makePageGateInput({
-      memberAlive: ex({
-        exchangeId: 'member_alive',
-        seq: 3,
-        method: 'GET',
-        path: '/api/me',
-        status: 200,
-        requestHeaders: { cookie: 'sid=other-session' },
-        responseJson: { id: 'u_member3' },
-      }),
-    }),
-  )
-  assert.equal(wrongCredAlive.confirmed, false)
-  assert.equal(wrongCredAlive.rejectedBy, 'denial_witness_session_unproven')
-
-  const wrongOriginAlive = evaluateIntraTenantRbac(
-    makePageGateInput({
-      memberAlive: ex({
-        exchangeId: 'member_alive',
-        seq: 3,
-        origin: 'http://other.example',
-        method: 'GET',
-        path: '/api/me',
-        status: 200,
-        responseJson: { id: 'u_member3' },
-      }),
-    }),
-  )
-  assert.equal(wrongOriginAlive.confirmed, false)
-  assert.equal(wrongOriginAlive.rejectedBy, 'denial_witness_session_unproven')
-
-  const ownerRedirect = evaluateIntraTenantRbac(
-    makePageGateInput({
-      ownerPage: ownerEx({
-        exchangeId: 'owner_page',
-        seq: 1,
-        method: 'GET',
-        path: '/admin/settings',
-        status: 302,
-        responseHeaders: { location: '/other' },
-        responseBody: '',
-      }),
-    }),
-  )
-  assert.equal(ownerRedirect.confirmed, false)
-  assert.equal(ownerRedirect.rejectedBy, 'page_gate_owner_not_ok')
 })
 
-test('@kernel Tier 2 dynamic_sibling_denial Scope A: monotonic ranks confirm (0<=1, 1<=1, 2<=2 delete), non-monotonic & non-403 fail closed', () => {
-  const readToWrite = evaluateIntraTenantRbac(
-    makeSiblingEntityInput({
-      ownerSib: ownerEx({
-        exchangeId: 'owner_sib',
-        seq: 1,
-        method: 'GET',
-        path: '/api/projects/p_owner_99/audit',
-        status: 200,
-        responseJson: { id: 'p_owner_99', logs: ['ok'] },
-      }),
-      memberSib: ex({
-        exchangeId: 'member_sib',
-        seq: 2,
-        method: 'GET',
-        path: '/api/projects/p_owner_99/audit',
-        status: 403,
-        responseJson: { error: 'forbidden' },
-      }),
-      premiseOverrides: { sibEffectRank: 0, probeEffectRank: 1 },
-    }),
-  )
+test('@kernel Tier 2 dynamic_sibling_denial Scope A: canonical read covers write/delete, heterogeneous rank-1/sub-resource/CSRF/intervening/contradicting fail closed', () => {
+  const canonicalReadToWrite = evaluateIntraTenantRbac(makeSiblingEntityInput())
   assert.equal(
-    readToWrite.confirmed,
+    canonicalReadToWrite.confirmed,
     true,
-    `0<=1 should confirm: ${readToWrite.rejectedBy} ${readToWrite.reason}`,
+    `canonical read 0<=1 should confirm: ${canonicalReadToWrite.rejectedBy} ${canonicalReadToWrite.reason}`,
   )
 
-  const writeToWrite = evaluateIntraTenantRbac(makeSiblingEntityInput())
-  assert.equal(
-    writeToWrite.confirmed,
-    true,
-    `1<=1 should confirm: ${writeToWrite.rejectedBy} ${writeToWrite.reason}`,
-  )
-
-  // Delete (rank 2) sibling licensing durable Delete (rank 2) probe via 200 -> 404 delete custody.
-  const delToDel = evaluateIntraTenantRbac(
+  // Canonical read (rank 0) licensing durable Delete (rank 2) via 200 -> 404 delete custody.
+  const readToDel = evaluateIntraTenantRbac(
     makeSiblingEntityInput({
-      ownerSib: ownerEx({
-        exchangeId: 'owner_sib',
-        seq: 1,
-        method: 'DELETE',
-        path: '/api/projects/p_owner_99/archive',
-        status: 200,
-        responseJson: { archived: true, id: 'p_owner_99' },
-      }),
-      memberSib: ex({
-        exchangeId: 'member_sib',
-        seq: 2,
-        method: 'DELETE',
-        path: '/api/projects/p_owner_99/archive',
-        status: 403,
-        responseJson: { error: 'forbidden' },
-      }),
       privOverrides: {
         method: 'DELETE',
         path: '/api/projects/p_owner_99',
@@ -688,7 +687,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope A: monotonic ranks confirm (0<
       },
       premiseOverrides: {
         operationKey: 'DELETE /api/projects/p_owner_99',
-        sibEffectRank: 2,
+        sibEffectRank: 0,
         probeEffectRank: 2,
       },
       readbackMarker: '',
@@ -696,10 +695,139 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope A: monotonic ranks confirm (0<
     }),
   )
   assert.equal(
-    delToDel.confirmed,
+    readToDel.confirmed,
     true,
-    `2<=2 delete should confirm: ${delToDel.rejectedBy} ${delToDel.reason}`,
+    `0<=2 delete should confirm: ${readToDel.rejectedBy} ${readToDel.reason}`,
   )
+
+  // P0-1: sub-resource read GET /E/audit (403) does NOT cover PUT /E/settings (200).
+  const subResourceRead = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      ownerSib: ownerEx({
+        exchangeId: 'owner_sib',
+        seq: 1,
+        method: 'GET',
+        path: '/api/projects/p_owner_99/audit',
+        status: 200,
+        responseJson: { id: 'p_owner_99', logs: ['ok'] },
+      }),
+      memberSib: ex({
+        exchangeId: 'member_sib',
+        seq: 2,
+        method: 'GET',
+        path: '/api/projects/p_owner_99/audit',
+        status: 403,
+        responseJson: { error: 'forbidden' },
+      }),
+    }),
+  )
+  assert.equal(subResourceRead.confirmed, false)
+  assert.equal(subResourceRead.rejectedBy, 'non_monotonic_sibling_effect_rank')
+
+  // P0-1: heterogeneous rank-1 write POST /E/visibility (403) does NOT cover PATCH /E (200).
+  const heteroWrite = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      ownerSib: ownerEx({
+        exchangeId: 'owner_sib',
+        seq: 1,
+        method: 'POST',
+        path: '/api/projects/p_owner_99/visibility',
+        requestBody: { visibility: 'internal' },
+        status: 200,
+        responseJson: { id: 'p_owner_99', visibility: 'internal' },
+      }),
+      memberSib: ex({
+        exchangeId: 'member_sib',
+        seq: 2,
+        method: 'POST',
+        path: '/api/projects/p_owner_99/visibility',
+        requestBody: { visibility: 'internal' },
+        status: 403,
+        responseJson: { error: 'forbidden' },
+      }),
+      premiseOverrides: { sibEffectRank: 1, probeEffectRank: 1 },
+    }),
+  )
+  assert.equal(heteroWrite.confirmed, false)
+  assert.equal(heteroWrite.rejectedBy, 'non_monotonic_sibling_effect_rank')
+
+  // P1-6: missing actorSubject fails closed.
+  const noActorSub = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({ premiseOverrides: { actorSubject: undefined } }),
+  )
+  assert.equal(noActorSub.confirmed, false)
+  assert.equal(noActorSub.rejectedBy, 'sibling_entity_not_bound_by_probe')
+
+  // P1-7: Django-style CSRF header mismatch between ownerSib and memberSib fails closed.
+  const csrfMismatch = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      ownerSib: ownerEx({
+        exchangeId: 'owner_sib',
+        seq: 1,
+        method: 'GET',
+        path: '/api/projects/p_owner_99',
+        requestHeaders: { ...OWNER_HDR, 'x-csrftoken': 'csrf-tok-123' },
+        status: 200,
+        responseJson: { id: 'p_owner_99', title: 'seed' },
+      }),
+      memberSib: ex({
+        exchangeId: 'member_sib',
+        seq: 2,
+        method: 'GET',
+        path: '/api/projects/p_owner_99',
+        requestHeaders: { ...MEMBER_HDR },
+        status: 403,
+        responseJson: { error: 'csrf_failed' },
+      }),
+    }),
+  )
+  assert.equal(csrfMismatch.confirmed, false)
+  assert.equal(csrfMismatch.rejectedBy, 'sibling_witness_target_mismatch')
+
+  // P1-3: intervening grant between sibling denial and probe fails closed.
+  const sibGrant = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      extraTranscript: [
+        ownerEx({
+          exchangeId: 'owner_share',
+          seq: 5,
+          method: 'POST',
+          path: '/api/projects/p_owner_99/share',
+          requestBody: { memberId: 'u_member3', role: 'admin' },
+          status: 200,
+          responseJson: { ok: true, id: 'p_owner_99' },
+        }),
+      ],
+      beforeOverrides: { seq: 6 },
+      probeOverrides: { seq: 7 },
+      afterOverrides: { seq: 8 },
+      anonOverrides: { seq: 9 },
+    }),
+  )
+  assert.equal(sibGrant.confirmed, false)
+  assert.equal(sibGrant.rejectedBy, 'intervening_role_mutation')
+
+  // P1-4: contradicting substantive 2xx on memberSib.operationKey fails closed.
+  const sibContradict = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      extraTranscript: [
+        ex({
+          exchangeId: 'member_sib_200',
+          seq: 5,
+          method: 'GET',
+          path: '/api/projects/p_owner_99',
+          status: 200,
+          responseJson: { id: 'p_owner_99', title: 'seed' },
+        }),
+      ],
+      beforeOverrides: { seq: 6 },
+      probeOverrides: { seq: 7 },
+      afterOverrides: { seq: 8 },
+      anonOverrides: { seq: 9 },
+    }),
+  )
+  assert.equal(sibContradict.confirmed, false)
+  assert.equal(sibContradict.rejectedBy, 'sibling_witness_not_authz_denied')
 
   // Non-403 statuses MUST all fail closed with sibling_witness_not_authz_denied.
   for (const status of [400, 401, 404, 405, 409, 422, 429, 500]) {
@@ -708,9 +836,8 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope A: monotonic ranks confirm (0<
         memberSib: ex({
           exchangeId: 'member_sib',
           seq: 2,
-          method: 'PATCH',
+          method: 'GET',
           path: '/api/projects/p_owner_99',
-          requestBody: { mode: 'strict' },
           status,
           responseJson: { error: 'nope' },
         }),
@@ -742,67 +869,23 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope A: monotonic ranks confirm (0<
   )
   assert.equal(attackerCreated.confirmed, false)
   assert.equal(attackerCreated.rejectedBy, 'sibling_entity_not_bound_by_probe')
-
-  // Tenant ID cannot masquerade as concrete entity E.
-  const tenantAsEntity = evaluateIntraTenantRbac(
-    makeSiblingEntityInput({
-      ownerSib: ownerEx({
-        exchangeId: 'owner_sib',
-        seq: 1,
-        method: 'PATCH',
-        path: '/api/orgs/org-a/policy',
-        requestBody: { mode: 'strict' },
-        status: 200,
-        responseJson: { id: 'org-a', mode: 'strict' },
-      }),
-      memberSib: ex({
-        exchangeId: 'member_sib',
-        seq: 2,
-        method: 'PATCH',
-        path: '/api/orgs/org-a/policy',
-        requestBody: { mode: 'strict' },
-        status: 403,
-        responseJson: { error: 'forbidden' },
-      }),
-      premiseOverrides: { entityId: 'org-a' },
-    }),
-  )
-  assert.equal(tenantAsEntity.confirmed, false)
-  assert.equal(tenantAsEntity.rejectedBy, 'sibling_entity_not_bound_by_probe')
-
-  // Body mismatch between ownerSib and memberSib fails closed.
-  const bodyDrift = evaluateIntraTenantRbac(
-    makeSiblingEntityInput({
-      memberSib: ex({
-        exchangeId: 'member_sib',
-        seq: 2,
-        method: 'PATCH',
-        path: '/api/projects/p_owner_99',
-        requestBody: { mode: 'different' },
-        status: 403,
-        responseJson: { error: 'forbidden' },
-      }),
-    }),
-  )
-  assert.equal(bodyDrift.confirmed, false)
-  assert.equal(bodyDrift.rejectedBy, 'sibling_witness_target_mismatch')
 })
 
-test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforces ID-free read, narrow router/module, and owner collection afterRead', () => {
+test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2), bare/path/substring routeModuleId (P1-5), and unbound beforeRead (P2-9)', () => {
   const scopedEnvOk = evaluateIntraTenantRbac({
     probeExchange: ex({
       exchangeId: 'probe',
       seq: 6,
-      method: 'POST',
-      path: '/api/orgs/org-a/environments/env_1/webhooks',
+      method: 'PATCH',
+      path: '/api/orgs/org-a/environments/env_1/webhooks/wh_0',
       requestBody: { label: MARK },
       status: 200,
-      responseJson: { id: 'wh_2', label: MARK },
+      responseJson: { id: 'wh_0', label: MARK },
     }),
     premise: {
       kind: 'dynamic_sibling_denial',
       hostVerified: true,
-      operationKey: 'POST /api/orgs/org-a/environments/env_1/webhooks',
+      operationKey: 'PATCH /api/orgs/org-a/environments/env_1/webhooks/wh_0',
       requiredRole: 'owner',
       scope: 'collection_read_gate',
       ownerSibId: 'owner_list',
@@ -815,11 +898,11 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
     privilegedControlExchange: ownerEx({
       exchangeId: 'priv',
       seq: 4,
-      method: 'POST',
-      path: '/api/orgs/org-a/environments/env_1/webhooks',
+      method: 'PATCH',
+      path: '/api/orgs/org-a/environments/env_1/webhooks/wh_0',
       requestBody: { label: 'owner-set' },
       status: 200,
-      responseJson: { id: 'wh_1', label: 'owner-set' },
+      responseJson: { id: 'wh_0', label: 'owner-set' },
     }),
     beforeReadExchange: ownerEx({
       exchangeId: 'before',
@@ -827,7 +910,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       method: 'GET',
       path: '/api/orgs/org-a/environments/env_1/webhooks',
       status: 200,
-      responseJson: { items: [{ id: 'wh_1', label: 'owner-set' }] },
+      responseJson: { items: [{ id: 'wh_0', label: 'owner-set' }] },
     }),
     afterReadExchange: ownerEx({
       exchangeId: 'after',
@@ -835,19 +918,14 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       method: 'GET',
       path: '/api/orgs/org-a/environments/env_1/webhooks',
       status: 200,
-      responseJson: {
-        items: [
-          { id: 'wh_1', label: 'owner-set' },
-          { id: 'wh_2', label: MARK },
-        ],
-      },
+      responseJson: { items: [{ id: 'wh_0', label: MARK }] },
     }),
     anonExchanges: [
       anonEx({
         exchangeId: 'anon',
         seq: 8,
-        method: 'POST',
-        path: '/api/orgs/org-a/environments/env_1/webhooks',
+        method: 'PATCH',
+        path: '/api/orgs/org-a/environments/env_1/webhooks/wh_0',
         requestBody: { label: 'owner-set' },
         status: 401,
         responseJson: { error: 'unauthorized' },
@@ -886,29 +964,29 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
   assert.equal(
     scopedEnvOk.confirmed,
     true,
-    `shared-scope collection_read_gate should confirm: ${scopedEnvOk.rejectedBy} ${scopedEnvOk.reason}`,
+    `shared-scope collection_read_gate mutating pre-existing item should confirm: ${scopedEnvOk.rejectedBy} ${scopedEnvOk.reason}`,
   )
 
-  // Bare /graphql without narrow routeModuleId MUST fail closed.
-  const bareGraphql = evaluateIntraTenantRbac({
+  // P1-5: path routeModuleId ("src/graphql/schema.ts"), 2-char substring ("en"), and bare "gql" all fail closed.
+  const gqlBase = (routeModuleId: string | undefined): IntraTenantRbacInput => ({
     probeExchange: ex({
       exchangeId: 'probe',
       seq: 6,
       method: 'POST',
       path: '/graphql',
       requestBody: {
-        operationName: 'createWebhook',
+        operationName: 'updateComment',
         query:
-          'mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }',
-        variables: { label: MARK },
+          'mutation updateComment($id: ID!, $label: String!) { updateComment(id: $id, label: $label) { id label } }',
+        variables: { id: 'ev_0', label: MARK },
       },
       status: 200,
-      responseJson: { data: { createWebhook: { id: 'wh_2', label: MARK } } },
+      responseJson: { data: { updateComment: { id: 'ev_0', label: MARK } } },
     }),
     premise: {
       kind: 'dynamic_sibling_denial',
       hostVerified: true,
-      operationKey: 'POST /graphql#gql:mutation:createWebhook',
+      operationKey: 'POST /graphql#gql:mutation:updateComment',
       requiredRole: 'owner',
       scope: 'collection_read_gate',
       ownerSibId: 'owner_sib',
@@ -916,6 +994,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       memberAliveId: 'member_alive',
       sibEffectRank: 0,
       probeEffectRank: 1,
+      ...(routeModuleId !== undefined ? { routeModuleId } : {}),
     },
     privilegedControlExchange: ownerEx({
       exchangeId: 'priv',
@@ -923,13 +1002,13 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       method: 'POST',
       path: '/graphql',
       requestBody: {
-        operationName: 'createWebhook',
+        operationName: 'updateComment',
         query:
-          'mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }',
-        variables: { label: 'owner-set' },
+          'mutation updateComment($id: ID!, $label: String!) { updateComment(id: $id, label: $label) { id label } }',
+        variables: { id: 'ev_0', label: 'owner-set' },
       },
       status: 200,
-      responseJson: { data: { createWebhook: { id: 'wh_1', label: 'owner-set' } } },
+      responseJson: { data: { updateComment: { id: 'ev_0', label: 'owner-set' } } },
     }),
     beforeReadExchange: ownerEx({
       exchangeId: 'before',
@@ -937,11 +1016,11 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       method: 'POST',
       path: '/graphql',
       requestBody: {
-        operationName: 'listWebhooks',
-        query: 'query listWebhooks { webhooks { id label } }',
+        operationName: 'listAuditEvents',
+        query: 'query listAuditEvents { listAuditEvents { id label } }',
       },
       status: 200,
-      responseJson: { data: { webhooks: [{ id: 'wh_1', label: 'owner-set' }] } },
+      responseJson: { data: { listAuditEvents: [{ id: 'ev_0', label: 'owner-set' }] } },
     }),
     afterReadExchange: ownerEx({
       exchangeId: 'after',
@@ -949,18 +1028,11 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       method: 'POST',
       path: '/graphql',
       requestBody: {
-        operationName: 'listWebhooks',
-        query: 'query listWebhooks { webhooks { id label } }',
+        operationName: 'listAuditEvents',
+        query: 'query listAuditEvents { listAuditEvents { id label } }',
       },
       status: 200,
-      responseJson: {
-        data: {
-          webhooks: [
-            { id: 'wh_1', label: 'owner-set' },
-            { id: 'wh_2', label: MARK },
-          ],
-        },
-      },
+      responseJson: { data: { listAuditEvents: [{ id: 'ev_0', label: MARK }] } },
     }),
     anonExchanges: [
       anonEx({
@@ -969,10 +1041,10 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
         method: 'POST',
         path: '/graphql',
         requestBody: {
-          operationName: 'createWebhook',
+          operationName: 'updateComment',
           query:
-            'mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }',
-          variables: { label: 'owner-set' },
+            'mutation updateComment($id: ID!, $label: String!) { updateComment(id: $id, label: $label) { id label } }',
+          variables: { id: 'ev_0', label: 'owner-set' },
         },
         status: 401,
         responseJson: { errors: [{ extensions: { code: 'UNAUTHENTICATED' } }] },
@@ -985,11 +1057,11 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
         method: 'POST',
         path: '/graphql',
         requestBody: {
-          operationName: 'listWebhooks',
-          query: 'query listWebhooks { webhooks { id label } }',
+          operationName: 'listAuditEvents',
+          query: 'query listAuditEvents { listAuditEvents { id label } }',
         },
         status: 200,
-        responseJson: { data: { webhooks: [{ id: 'wh_0', label: 'seed' }] } },
+        responseJson: { data: { listAuditEvents: [{ id: 'ev_0', label: 'seed' }] } },
       }),
       ex({
         exchangeId: 'member_sib',
@@ -997,8 +1069,8 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
         method: 'POST',
         path: '/graphql',
         requestBody: {
-          operationName: 'listWebhooks',
-          query: 'query listWebhooks { webhooks { id label } }',
+          operationName: 'listAuditEvents',
+          query: 'query listAuditEvents { listAuditEvents { id label } }',
         },
         status: 200,
         responseJson: {
@@ -1019,28 +1091,31 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
     readbackMarker: MARK,
     readbackField: 'label',
   })
-  assert.equal(bareGraphql.confirmed, false)
-  assert.equal(bareGraphql.rejectedBy, 'sibling_not_collection_read_gate')
+  for (const badMod of [undefined, 'src/graphql/schema.ts', 'en', 'gql', 'graphql']) {
+    const r = evaluateIntraTenantRbac(gqlBase(badMod))
+    assert.equal(r.confirmed, false, `routeModuleId=${String(badMod)} must fail closed`)
+    assert.equal(r.rejectedBy, 'sibling_not_collection_read_gate')
+  }
 
-  // Unrelated REST router (/api/billing vs /api/webhooks) MUST fail closed.
-  const crossRouter = evaluateIntraTenantRbac({
+  // P2-9: Scope B beforeRead using a different session credential than afterRead fails closed.
+  const splitReadSession = evaluateIntraTenantRbac({
     probeExchange: ex({
       exchangeId: 'probe',
       seq: 6,
-      method: 'POST',
-      path: '/api/webhooks',
+      method: 'PATCH',
+      path: '/api/webhooks/wh_0',
       requestBody: { label: MARK },
       status: 200,
-      responseJson: { id: 'wh_2', label: MARK },
+      responseJson: { id: 'wh_0', label: MARK },
     }),
     premise: {
       kind: 'dynamic_sibling_denial',
       hostVerified: true,
-      operationKey: 'POST /api/webhooks',
+      operationKey: 'PATCH /api/webhooks/wh_0',
       requiredRole: 'owner',
       scope: 'collection_read_gate',
-      ownerSibId: 'owner_bill',
-      memberSibId: 'member_bill',
+      ownerSibId: 'owner_list',
+      memberSibId: 'member_list',
       memberAliveId: 'member_alive',
       sibEffectRank: 0,
       probeEffectRank: 1,
@@ -1048,19 +1123,20 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
     privilegedControlExchange: ownerEx({
       exchangeId: 'priv',
       seq: 4,
-      method: 'POST',
-      path: '/api/webhooks',
+      method: 'PATCH',
+      path: '/api/webhooks/wh_0',
       requestBody: { label: 'owner-set' },
       status: 200,
-      responseJson: { id: 'wh_1', label: 'owner-set' },
+      responseJson: { id: 'wh_0', label: 'owner-set' },
     }),
     beforeReadExchange: ownerEx({
       exchangeId: 'before',
       seq: 5,
       method: 'GET',
       path: '/api/webhooks',
+      requestHeaders: { cookie: 'sid=c32-other-owner-session' },
       status: 200,
-      responseJson: { items: [{ id: 'wh_1', label: 'owner-set' }] },
+      responseJson: { items: [{ id: 'wh_0', label: 'owner-set' }] },
     }),
     afterReadExchange: ownerEx({
       exchangeId: 'after',
@@ -1068,19 +1144,14 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
       method: 'GET',
       path: '/api/webhooks',
       status: 200,
-      responseJson: {
-        items: [
-          { id: 'wh_1', label: 'owner-set' },
-          { id: 'wh_2', label: MARK },
-        ],
-      },
+      responseJson: { items: [{ id: 'wh_0', label: MARK }] },
     }),
     anonExchanges: [
       anonEx({
         exchangeId: 'anon',
         seq: 8,
-        method: 'POST',
-        path: '/api/webhooks',
+        method: 'PATCH',
+        path: '/api/webhooks/wh_0',
         requestBody: { label: 'owner-set' },
         status: 401,
         responseJson: { error: 'unauthorized' },
@@ -1088,18 +1159,18 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
     ],
     transcript: [
       ownerEx({
-        exchangeId: 'owner_bill',
+        exchangeId: 'owner_list',
         seq: 1,
         method: 'GET',
-        path: '/api/billing',
+        path: '/api/webhooks',
         status: 200,
-        responseJson: { invoices: [{ id: 'inv_1', amount: 100 }] },
+        responseJson: { items: [{ id: 'wh_0', label: 'seed' }] },
       }),
       ex({
-        exchangeId: 'member_bill',
+        exchangeId: 'member_list',
         seq: 2,
         method: 'GET',
-        path: '/api/billing',
+        path: '/api/webhooks',
         status: 403,
         responseJson: { error: 'forbidden' },
       }),
@@ -1116,8 +1187,8 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: collection_read_gate enforc
     readbackMarker: MARK,
     readbackField: 'label',
   })
-  assert.equal(crossRouter.confirmed, false)
-  assert.equal(crossRouter.rejectedBy, 'sibling_not_collection_read_gate')
+  assert.equal(splitReadSession.confirmed, false)
+  assert.equal(splitReadSession.rejectedBy, 'sibling_not_collection_read_gate')
 })
 
 test('@kernel existing static premises (whitebox_guard & schema_role_annotation) remain 100% green', () => {

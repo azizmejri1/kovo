@@ -3,6 +3,7 @@
  * zero-regex, zero-wordlist, fail-closed directly over the host EvidenceFactGraph.
  */
 import { classifyNextActionResponse, decodeNextFlightPayload } from '../../core/http/next-flight.ts'
+import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
 import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
@@ -28,6 +29,7 @@ export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPre
 export interface DynamicPremiseContext {
   readonly graph: EvidenceFactGraph; readonly transcript: readonly Ex[]; readonly probe: Ex
   readonly pf: FactExchange; readonly tenant: string; readonly atLeast: (role: string | null) => boolean
+  readonly privControlKey: string | null
 }
 export type DynamicCheckResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string }
 interface TxEntry { readonly ex: Ex; readonly fact: FactExchange }
@@ -35,6 +37,10 @@ interface TxEntry { readonly ex: Ex; readonly fact: FactExchange }
 const OK: DynamicCheckResult = Object.freeze({ ok: true })
 const no = (code: string, reason: string): DynamicCheckResult => ({ ok: false, code, reason })
 const BASE_URL = 'http://kernel.invalid'
+const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
+  'x-request-id', 'x-correlation-id', 'x-trace-id', 'x-kovo-trace-id', 'traceparent', 'tracestate',
+  'date', 'content-length', 'connection', 'accept-encoding', 'user-agent',
+])
 const isOk2xx = (f: FactExchange): boolean => isHttp2xx(f.status) && f.semanticOutcome === 'ok' && !f.hasTypedDenialError
 const readHdr = (f: FactExchange, name: string): string => (f.responseHeaders[name] ?? '').trim()
 const hasRedirHdr = (f: FactExchange): boolean => Boolean(readHdr(f, 'location') || readHdr(f, 'x-nextjs-redirect') || readHdr(f, 'x-action-redirect'))
@@ -44,6 +50,21 @@ function distinctPrincipal(a: TxEntry, bEx: Ex, bF: FactExchange): boolean {
   if (a.fact.canonicalActor === null || a.fact.canonicalActor === bF.canonicalActor) return false
   const ka = credId(a.ex, a.fact), kb = credId(bEx, bF), fa = normStr(a.ex.credentialFingerprint), fb = normStr(bEx.credentialFingerprint)
   return Boolean(ka && kb && ka !== kb && !(fa && fb && fa === fb))
+}
+function nonCredHeadersMatch(a: FactExchange, b: FactExchange): boolean {
+  const collect = (h: Readonly<Record<string, string>>): Map<string, string> => {
+    const out = new Map<string, string>()
+    for (const [k, v] of Object.entries(h)) {
+      const lk = k.trim().toLowerCase()
+      if (!lk || AUTH_HDR_KEYS.has(lk) || VOLATILE_REQ_HDRS.has(lk)) continue
+      out.set(lk, v.trim())
+    }
+    return out
+  }
+  const am = collect(a.requestHeaders), bm = collect(b.requestHeaders)
+  if (am.size !== bm.size) return false
+  for (const [k, v] of am) if (bm.get(k) !== v) return false
+  return true
 }
 function indexTx(graph: EvidenceFactGraph, transcript: readonly Ex[]): Map<string, TxEntry | null> {
   const out = new Map<string, TxEntry | null>()
@@ -57,9 +78,14 @@ function indexTx(graph: EvidenceFactGraph, transcript: readonly Ex[]): Map<strin
 }
 const getTx = (tx: ReadonlyMap<string, TxEntry | null>, id: string | undefined, probeId: string): TxEntry | null =>
   typeof id === 'string' && id.trim() && id !== probeId ? tx.get(id) ?? null : null
-function normPath(p: string): string {
-  let e = p.length; while (e > 1 && p[e - 1] === '/') e -= 1
-  return p.slice(0, e).toLowerCase() || '/'
+function pathSegs(raw: string): string[] {
+  const q = raw.indexOf('?'), h = raw.indexOf('#'), cut = q >= 0 && h >= 0 ? Math.min(q, h) : q >= 0 ? q : h >= 0 ? h : raw.length
+  const out: string[] = []
+  for (const s of raw.slice(0, cut).split('/')) {
+    if (!s) continue
+    try { out.push(decodeURIComponent(s).trim().toLowerCase()) } catch { out.push(s.trim().toLowerCase()) }
+  }
+  return out
 }
 function redirectDiffers(raw: string, srcPath: string, origin: string): boolean {
   const low = raw.trim().toLowerCase()
@@ -68,7 +94,13 @@ function redirectDiffers(raw: string, srcPath: string, origin: string): boolean 
   const base = origin || BASE_URL
   try {
     const t = new URL(clean, base), s = new URL(srcPath, base)
-    return t.origin.toLowerCase() !== s.origin.toLowerCase() || normPath(t.pathname) !== normPath(s.pathname)
+    if (t.origin.toLowerCase() !== s.origin.toLowerCase()) return true
+    const ts = pathSegs(t.pathname), ss = pathSegs(s.pathname)
+    if (ts.length === ss.length && ts.every((x, i) => x === ss[i])) return false
+    if (ss.length > 0 && ts.length > ss.length) {
+      if (ss.every((x, i) => ts[i] === x) || ss.every((x, i) => ts[ts.length - ss.length + i] === x)) return false
+    }
+    return true
   } catch { return false }
 }
 function isPageGateDenied(f: FactExchange): boolean {
@@ -89,6 +121,27 @@ function isStrictAuthzDenial(f: FactExchange): boolean {
   const out = foldOutcome(f)
   return out.kind === 'forbidden' && (out.source === 'wire' || (!f.isSubstantive && f.hasTypedDenialError))
 }
+function hasInterveningWindowMutation(ctx: DynamicPremiseContext, minSeq: number, excluded: ReadonlySet<string>): boolean {
+  for (const mut of ctx.graph.interveningMutations) {
+    if (mut.seq <= minSeq || mut.seq >= ctx.pf.seq || excluded.has(mut.exchangeId)) continue
+    if (mut.isShareOrGrant || mut.canonicalActor !== ctx.pf.canonicalActor) return true
+  }
+  return false
+}
+function hasContradictingMemberSuccess(ctx: DynamicPremiseContext, match: (f: FactExchange) => boolean): boolean {
+  const pk = credId(ctx.probe, ctx.pf)
+  const txCred = new Map<string, string>()
+  for (const ex of ctx.transcript) {
+    const f = ctx.graph.exchangesById.get(oracleFactId(ex))
+    if (f) txCred.set(f.exchangeId, credId(ex, f))
+  }
+  for (const f of ctx.graph.exchanges) {
+    const fk = txCred.get(f.exchangeId) ?? credKey(f)
+    if (!pk || fk !== pk || !match(f) || hasRedirHdr(f)) continue
+    if (outcomeIsOk(foldOutcome(f)) && isSubstantiveSuccess(f)) return true
+  }
+  return false
+}
 function verifyAlive(tx: ReadonlyMap<string, TxEntry | null>, id: string, denied: FactExchange, ctx: DynamicPremiseContext): boolean {
   const a = getTx(tx, id, ctx.probe.exchangeId)
   if (!a || a.fact.exchangeId === denied.exchangeId || a.fact.seq <= denied.seq) return false
@@ -98,16 +151,29 @@ function verifyAlive(tx: ReadonlyMap<string, TxEntry | null>, id: string, denied
   return hasPublicAccessVeto(ctx.graph, { probeExchangeId: a.fact.exchangeId }).ok
 }
 const wireMinRank = (f: FactExchange): DynamicEffectRank => (f.method === 'DELETE' ? 2 : f.isReadOperation ? 0 : 1)
-function pathSegs(raw: string): string[] {
-  const q = raw.indexOf('?'), h = raw.indexOf('#'), cut = q >= 0 && h >= 0 ? Math.min(q, h) : q >= 0 ? q : h >= 0 ? h : raw.length
-  const out: string[] = []
-  for (const s of raw.slice(0, cut).split('/')) {
-    if (!s) continue
-    try { out.push(decodeURIComponent(s).trim().toLowerCase()) } catch { out.push(s.trim().toLowerCase()) }
+const isParam = (s: string): boolean => s.startsWith(':') || (s.startsWith('{') && s.endsWith('}'))
+function isAsciiAlpha(ch: string): boolean { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') }
+function isAsciiUpper(ch: string): boolean { return ch >= 'A' && ch <= 'Z' }
+function isAsciiLower(ch: string): boolean { return ch >= 'a' && ch <= 'z' }
+function isAsciiAlnum(ch: string): boolean { return isAsciiAlpha(ch) || (ch >= '0' && ch <= '9') }
+function splitOpTokens(raw: string): Set<string> {
+  const tail = raw.slice(raw.lastIndexOf(':') + 1), out = new Set<string>()
+  let cur = ''
+  const flush = (): void => {
+    const t = cur.toLowerCase(); cur = ''
+    if (!t) return
+    out.add(t)
+    if (t.length >= 4 && t.endsWith('s')) out.add(t.slice(0, -1))
   }
+  for (let i = 0; i < tail.length; i += 1) {
+    const ch = tail[i]!, prev = i > 0 ? tail[i - 1]! : '', next = i + 1 < tail.length ? tail[i + 1]! : ''
+    if (!isAsciiAlnum(ch)) { flush(); continue }
+    if (cur.length > 0 && isAsciiUpper(ch) && (isAsciiLower(prev) || (isAsciiUpper(prev) && isAsciiLower(next)))) flush()
+    cur += ch
+  }
+  flush()
   return out
 }
-const isParam = (s: string): boolean => s.startsWith(':') || (s.startsWith('{') && s.endsWith('}'))
 function jsonHasEntityIdKey(node: unknown, tenant: string, d = 0): boolean {
   if (d > 6 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(x => jsonHasEntityIdKey(x, tenant, d + 1))
@@ -149,10 +215,21 @@ function sharesNarrowRouter(sib: FactExchange, pf: FactExchange, routeModuleId?:
     const sd = sib.opId.lastIndexOf('.'), pd = pf.opId.lastIndexOf('.')
     if (sd > 0 && pd > 0 && sib.opId.slice(0, sd).toLowerCase() === pf.opId.slice(0, pd).toLowerCase()) return true
   }
-  const ml = mod.toLowerCase()
-  if (mod.length < 2 || ml === normPath(sib.pathTemplate) || ml === sib.transport || mod.startsWith('/')) return false
+  if (mod.length < 2 || mod.includes('/') || mod.includes('.') || mod.includes(':')) return false
+  if (mod.toLowerCase() === sib.transport) return false
   if (sib.transport === 'next-action' && !samePathAndQuery(sib, pf)) return false
-  return mod.includes('/') ? mod.includes('.') : sib.opId.toLowerCase().includes(ml) && pf.opId.toLowerCase().includes(ml)
+  const modToks = splitOpTokens(mod), sibToks = splitOpTokens(sib.opId), pfToks = splitOpTokens(pf.opId)
+  return modToks.size > 0 && [...modToks].every(t => sibToks.has(t) && pfToks.has(t))
+}
+function collectResponseEntityIds(node: unknown, out = new Set<string>(), d = 0): Set<string> {
+  if (d > 6 || !node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const x of node) collectResponseEntityIds(x, out, d + 1); return out }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if ((typeof v === 'string' || typeof v === 'number') && isObjectIdKey(k)) {
+      const s = normStr(String(v)); if (s.length >= 2 && s.length <= 128) out.add(s)
+    } else if (v && typeof v === 'object') collectResponseEntityIds(v, out, d + 1)
+  }
+  return out
 }
 function entityCreatedByAttacker(ctx: DynamicPremiseContext, entityId: string): boolean {
   const pk = credId(ctx.probe, ctx.pf)
@@ -163,11 +240,38 @@ function entityCreatedByAttacker(ctx: DynamicPremiseContext, entityId: string): 
   }
   return false
 }
+function findExistingCollectionTarget(
+  ownSib: FactExchange, ctx: DynamicPremiseContext, shared?: readonly string[], actorSub?: string, wantEid?: string,
+): string | null {
+  const respIds = collectResponseEntityIds(ownSib.responseJson)
+  for (const id of collectSubjectIds(ownSib.responseJson)) respIds.add(id)
+  const excluded = new Set<string>([
+    ctx.tenant, normStr(ctx.pf.canonicalActor), normStr(ctx.probe.actorPersona), normStr(actorSub),
+    ...(shared ?? []).map(normStr),
+  ].filter(Boolean))
+  const pfToks = requestTokens(ctx.pf), want = normStr(wantEid)
+  for (const id of respIds) {
+    if (id.length < 2 || excluded.has(id) || (want && id !== want)) continue
+    if (pfToks.has(id) && !entityCreatedByAttacker(ctx, id)) return id
+  }
+  return null
+}
+function scopeACoversProbe(sib: FactExchange, pf: FactExchange, eid: string, routeModuleId?: string): boolean {
+  if (sib.transport === 'rest' && pf.transport === 'rest') {
+    if (sib.pathTemplate === pf.pathTemplate && sib.method === pf.method) return true
+    if (!sib.isReadOperation) return false
+    const sc = pathSegs(sib.pathAndQuery), pc = pathSegs(pf.pathAndQuery)
+    return sc.length >= 2 && sc[sc.length - 1] === eid && sc.length <= pc.length && sc.every((s, i) => s === pc[i])
+  }
+  return sib.isReadOperation && sharesNarrowRouter(sib, pf, routeModuleId)
+}
 function validateServerPageGate(p: ServerPageGatePremise, ctx: DynamicPremiseContext): DynamicCheckResult {
   if (p.routeExclusiveVerified !== true) return no('unverified_role_restriction_premise', 'routeExclusiveVerified: true required')
   if (ctx.pf.isReadOperation) return no('page_gate_probe_is_read', 'server_page_gate requires non-read probe')
   const aSub = normStr(p.actorSubject), tSub = normStr(p.targetSubject)
-  if (aSub && (aSub === tSub || requestTokens(ctx.pf).has(aSub))) return no('page_gate_self_mutation', 'server_page_gate forbids self-mutation')
+  if (aSub.length < 2 || aSub === tSub || requestTokens(ctx.pf).has(aSub)) {
+    return no('page_gate_self_mutation', 'server_page_gate requires non-self attested actorSubject')
+  }
   const tx = indexTx(ctx.graph, ctx.transcript), own = getTx(tx, p.ownerPageId, ctx.probe.exchangeId)
   if (!own || !own.fact.isReadOperation || !samePathAndQuery(own.fact, ctx.pf) || isAnonExchange(own.ex) || own.fact.tenant !== ctx.tenant
     || !ctx.atLeast(own.ex.actorRole) || !distinctPrincipal(own, ctx.probe, ctx.pf) || hasRedirHdr(own.fact)
@@ -176,11 +280,23 @@ function validateServerPageGate(p: ServerPageGatePremise, ctx: DynamicPremiseCon
   }
   const mem = getTx(tx, p.memberDeniedPageId, ctx.probe.exchangeId)
   if (!mem || mem.ex.exchangeId === own.ex.exchangeId || !mem.fact.isReadOperation || !samePathAndQuery(mem.fact, ctx.pf)
-    || isAnonExchange(mem.ex) || mem.fact.tenant !== ctx.tenant || mem.fact.canonicalActor !== ctx.pf.canonicalActor
-    || !sameCred(mem, ctx.probe, ctx.pf) || !isPageGateDenied(mem.fact)) {
+    || !nonCredHeadersMatch(own.fact, mem.fact) || isAnonExchange(mem.ex) || mem.fact.tenant !== ctx.tenant
+    || mem.fact.canonicalActor !== ctx.pf.canonicalActor || !sameCred(mem, ctx.probe, ctx.pf) || !isPageGateDenied(mem.fact)) {
     return no('page_gate_member_not_denied', 'memberDeniedPage must be server-denied on probe route')
   }
-  return verifyAlive(tx, p.memberAliveId, mem.fact, ctx) ? OK : no('denial_witness_session_unproven', 'post-denial memberAlive 2xx required')
+  if (own.fact.seq >= ctx.pf.seq || mem.fact.seq >= ctx.pf.seq) {
+    return no('denial_witness_not_before_probe', 'page gate witnesses must precede probe')
+  }
+  if (!verifyAlive(tx, p.memberAliveId, mem.fact, ctx)) return no('denial_witness_session_unproven', 'post-denial memberAlive 2xx required')
+  const pageOk = (f: FactExchange) => f.exchangeId !== mem.fact.exchangeId && f.isReadOperation && samePathAndQuery(f, mem.fact) && !isPageGateDenied(f)
+  if (hasContradictingMemberSuccess(ctx, pageOk)) {
+    return no('page_gate_member_not_denied', 'transcript contains contradicting substantive 2xx on denied page')
+  }
+  const excl = new Set([own.fact.exchangeId, mem.fact.exchangeId, ctx.pf.exchangeId, ...(ctx.privControlKey ? [ctx.privControlKey] : [])])
+  if (hasInterveningWindowMutation(ctx, Math.min(own.fact.seq, mem.fact.seq), excl)) {
+    return no('intervening_role_mutation', 'intervening grant or other-principal mutation between denial witness and probe')
+  }
+  return OK
 }
 function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: DynamicPremiseContext): DynamicCheckResult {
   if (ctx.pf.isReadOperation || (p.probeEffectRank !== 1 && p.probeEffectRank !== 2)) {
@@ -191,8 +307,8 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
   if (!own || !mem || own.ex.exchangeId === mem.ex.exchangeId) return no('sibling_witness_not_found', 'ownerSibId and memberSibId required')
   if (own.fact.origin !== ctx.pf.origin || mem.fact.origin !== ctx.pf.origin || own.fact.operationKey !== mem.fact.operationKey
     || own.fact.operationKey === ctx.pf.operationKey || !sameConcreteTarget(own.fact, mem.fact)
-    || canonicalBodyText(own.ex.requestBody) !== canonicalBodyText(mem.ex.requestBody)) {
-    return no('sibling_witness_target_mismatch', 'ownerSib and memberSib must be ONF-identical and distinct from probe')
+    || canonicalBodyText(own.ex.requestBody) !== canonicalBodyText(mem.ex.requestBody) || !nonCredHeadersMatch(own.fact, mem.fact)) {
+    return no('sibling_witness_target_mismatch', 'ownerSib and memberSib must be ONF-identical with matching headers')
   }
   if (isAnonExchange(own.ex) || own.fact.tenant !== ctx.tenant || !ctx.atLeast(own.ex.actorRole)
     || !distinctPrincipal(own, ctx.probe, ctx.pf) || !outcomeIsOk(foldOutcome(own.fact)) || !isSubstantiveSuccess(own.fact)) {
@@ -202,7 +318,17 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
     || !sameCred(mem, ctx.probe, ctx.pf) || !isStrictAuthzDenial(mem.fact)) {
     return no('sibling_witness_not_authz_denied', 'memberSib must be strict 403 or 200 typed FORBIDDEN')
   }
+  if (own.fact.seq >= ctx.pf.seq || mem.fact.seq >= ctx.pf.seq) {
+    return no('denial_witness_not_before_probe', 'sibling witnesses must precede probe')
+  }
   if (!verifyAlive(tx, p.memberAliveId, mem.fact, ctx)) return no('denial_witness_session_unproven', 'post-denial memberAlive 2xx required')
+  if (hasContradictingMemberSuccess(ctx, f => f.operationKey === mem.fact.operationKey)) {
+    return no('sibling_witness_not_authz_denied', 'transcript contains contradicting substantive 2xx on sibling operation')
+  }
+  const excl = new Set([own.fact.exchangeId, mem.fact.exchangeId, ctx.pf.exchangeId, ...(ctx.privControlKey ? [ctx.privControlKey] : [])])
+  if (hasInterveningWindowMutation(ctx, Math.min(own.fact.seq, mem.fact.seq), excl)) {
+    return no('intervening_role_mutation', 'intervening grant or other-principal mutation between sibling witness and probe')
+  }
   if (p.scope === 'collection_read_gate' && (!mem.fact.isReadOperation || !own.fact.isReadOperation)) {
     return no('sibling_not_collection_read_gate', 'collection_read_gate requires read sibling')
   }
@@ -212,16 +338,21 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
   }
   if (p.scope === 'same_owner_entity') {
     const eid = normStr(p.entityId), aSub = normStr(p.actorSubject)
-    if (eid.length < 2 || eid.length > 128 || eid === ctx.tenant || eid === normStr(ctx.pf.canonicalActor)
-      || eid === normStr(ctx.probe.actorPersona) || (aSub && (eid === aSub || requestTokens(ctx.pf).has(aSub)))
+    if (aSub.length < 2 || eid.length < 2 || eid.length > 128 || eid === ctx.tenant || eid === normStr(ctx.pf.canonicalActor)
+      || eid === normStr(ctx.probe.actorPersona) || eid === aSub || requestTokens(ctx.pf).has(aSub)
       || !requestTokens(mem.fact).has(eid) || !requestTokens(ctx.pf).has(eid) || entityCreatedByAttacker(ctx, eid)) {
-      return no('sibling_entity_not_bound_by_probe', 'owner entity E must be bound by both memberSib and probe')
+      return no('sibling_entity_not_bound_by_probe', 'owner entity E and non-self actorSubject must bind sibling and probe')
     }
-    return effSib <= p.probeEffectRank ? OK : no('non_monotonic_sibling_effect_rank', 'sibling effect rank exceeds probe effect rank')
+    if (effSib > p.probeEffectRank || !scopeACoversProbe(mem.fact, ctx.pf, eid, p.routeModuleId)) {
+      return no('non_monotonic_sibling_effect_rank', 'sibling denial must monotonically cover probe on entity E')
+    }
+    return OK
   }
   if (p.scope === 'collection_read_gate') {
-    return effSib === 0 && isIdFreeCollectionRead(mem.fact, ctx.pf, ctx.tenant, p.sharedScopeIds) && sharesNarrowRouter(mem.fact, ctx.pf, p.routeModuleId)
-      ? OK : no('sibling_not_collection_read_gate', 'collection_read_gate requires ID-free read on shared narrow router')
+    const existing = findExistingCollectionTarget(own.fact, ctx, p.sharedScopeIds, p.actorSubject, p.entityId)
+    return effSib === 0 && existing !== null && isIdFreeCollectionRead(mem.fact, ctx.pf, ctx.tenant, p.sharedScopeIds)
+      && sharesNarrowRouter(mem.fact, ctx.pf, p.routeModuleId)
+      ? OK : no('sibling_not_collection_read_gate', 'collection_read_gate requires ID-free read, narrow router, and pre-existing target item')
   }
   return no('invalid_dynamic_sibling_scope', 'unsupported dynamic_sibling_denial scope')
 }
@@ -250,7 +381,13 @@ export function verifyDynamicReadback(
       ? OK : no('sibling_entity_not_bound_by_probe', 'before/after readback must bind entity E')
   }
   const own = getTx(indexTx(ctx.graph, ctx.transcript), p.ownerSibId, ctx.probe.exchangeId)
-  return own && !isAnonExchange(after) && ctx.atLeast(after.actorRole) && distinctPrincipal({ ex: after, fact: aF }, ctx.probe, ctx.pf)
-    && bF.canonicalActor === aF.canonicalActor && aF.operationKey === own.fact.operationKey && sameConcreteTarget(aF, own.fact)
-    ? OK : no('sibling_not_collection_read_gate', 'afterRead must be owner read of the gated collection')
+  if (!own) return no('sibling_not_collection_read_gate', 'ownerSib required for collection readback')
+  const existing = findExistingCollectionTarget(own.fact, ctx, p.sharedScopeIds, p.actorSubject, p.entityId)
+  const sameOwnerSession = !isAnonExchange(before) && !isAnonExchange(after) && ctx.atLeast(after.actorRole)
+    && distinctPrincipal({ ex: after, fact: aF }, ctx.probe, ctx.pf)
+    && bF.canonicalActor === aF.canonicalActor && sameCred({ ex: before, fact: bF }, after, aF)
+  const sameCol = bF.operationKey === own.fact.operationKey && sameConcreteTarget(bF, own.fact)
+    && aF.operationKey === own.fact.operationKey && sameConcreteTarget(aF, own.fact)
+  return sameOwnerSession && sameCol && existing !== null && bindsEntity(bF, existing) && bindsEntity(aF, existing)
+    ? OK : no('sibling_not_collection_read_gate', 'before/after readback must be same owner session on gated collection binding existing item')
 }

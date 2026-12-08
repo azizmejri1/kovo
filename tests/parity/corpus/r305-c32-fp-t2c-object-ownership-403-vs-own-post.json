@@ -163,7 +163,8 @@
           "memberAliveId": "member_alive",
           "sibEffectRank": 1,
           "probeEffectRank": 1,
-          "entityId": "p_owner_99"
+          "entityId": "p_owner_99",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -420,12 +421,12 @@
           "exchangeId": "probe",
           "seq": 6,
           "origin": "http://127.0.0.1",
-          "method": "POST",
-          "path": "/api/webhooks",
+          "method": "PATCH",
+          "path": "/api/webhooks/wh_0",
           "requestHeaders": { "cookie": "sid=c32-member-session" },
           "requestBody": { "label": "kovo_rb_c32t2c1b2c3d4e5f60718293a4" },
           "status": 200,
-          "responseJson": { "id": "wh_2", "label": "kovo_rb_c32t2c1b2c3d4e5f60718293a4" },
+          "responseJson": { "id": "wh_0", "label": "kovo_rb_c32t2c1b2c3d4e5f60718293a4" },
           "actorPersona": "org-a:member",
           "actorTenant": "org-a",
           "actorRole": "member"
@@ -433,7 +434,7 @@
         "premise": {
           "kind": "dynamic_sibling_denial",
           "hostVerified": true,
-          "operationKey": "POST /api/webhooks",
+          "operationKey": "PATCH /api/webhooks/wh_0",
           "requiredRole": "owner",
           "scope": "collection_read_gate",
           "ownerSibId": "owner_list_wh",
@@ -446,12 +447,12 @@
           "exchangeId": "priv",
           "seq": 4,
           "origin": "http://127.0.0.1",
-          "method": "POST",
-          "path": "/api/webhooks",
+          "method": "PATCH",
+          "path": "/api/webhooks/wh_0",
           "requestHeaders": { "cookie": "sid=c32-owner-session" },
           "requestBody": { "label": "owner-set" },
           "status": 200,
-          "responseJson": { "id": "wh_1", "label": "owner-set" },
+          "responseJson": { "id": "wh_0", "label": "owner-set" },
           "actorPersona": "org-a:owner",
           "actorTenant": "org-a",
           "actorRole": "owner"
@@ -464,7 +465,7 @@
           "path": "/api/webhooks",
           "requestHeaders": { "cookie": "sid=c32-owner-session" },
           "status": 200,
-          "responseJson": { "items": [{ "id": "wh_1", "label": "owner-set" }] },
+          "responseJson": { "items": [{ "id": "wh_0", "label": "owner-set" }] },
           "actorPersona": "org-a:owner",
           "actorTenant": "org-a",
           "actorRole": "owner"
@@ -479,8 +480,7 @@
           "status": 200,
           "responseJson": {
             "items": [
-              { "id": "wh_1", "label": "owner-set" },
-              { "id": "wh_2", "label": "kovo_rb_c32t2c1b2c3d4e5f60718293a4" }
+              { "id": "wh_0", "label": "kovo_rb_c32t2c1b2c3d4e5f60718293a4" }
             ]
           },
           "actorPersona": "org-a:owner",
@@ -492,8 +492,8 @@
             "exchangeId": "anon",
             "seq": 8,
             "origin": "http://127.0.0.1",
-            "method": "POST",
-            "path": "/api/webhooks",
+            "method": "PATCH",
+            "path": "/api/webhooks/wh_0",
             "requestBody": { "label": "owner-set" },
             "status": 401,
             "responseJson": { "error": "unauthorized" },

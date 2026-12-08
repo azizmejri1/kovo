@@ -163,7 +163,8 @@
           "memberAliveId": "member_alive",
           "sibEffectRank": 2,
           "probeEffectRank": 1,
-          "entityId": "p_owner_99"
+          "entityId": "p_owner_99",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -297,7 +298,8 @@
           "memberAliveId": "member_alive",
           "sibEffectRank": 1,
           "probeEffectRank": 1,
-          "entityId": "p_owner_99"
+          "entityId": "p_owner_99",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -431,7 +433,8 @@
           "memberAliveId": "member_alive",
           "sibEffectRank": 2,
           "probeEffectRank": 2,
-          "entityId": "p_owner_99"
+          "entityId": "p_owner_99",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -559,12 +562,13 @@
           "operationKey": "PUT /api/projects/p_owner_99/settings",
           "requiredRole": "owner",
           "scope": "same_owner_entity",
-          "ownerSibId": "owner_patch_sib",
-          "memberSibId": "member_patch_sib",
+          "ownerSibId": "owner_read_sib",
+          "memberSibId": "member_read_sib",
           "memberAliveId": "member_alive",
-          "sibEffectRank": 1,
+          "sibEffectRank": 0,
           "probeEffectRank": 1,
-          "entityId": "p_owner_99"
+          "entityId": "p_owner_99",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -623,27 +627,25 @@
         ],
         "transcript": [
           {
-            "exchangeId": "owner_patch_sib",
+            "exchangeId": "owner_read_sib",
             "seq": 1,
             "origin": "http://127.0.0.1",
-            "method": "PATCH",
+            "method": "GET",
             "path": "/api/projects/p_owner_99",
             "requestHeaders": { "cookie": "sid=c32-owner-session" },
-            "requestBody": { "mode": "strict" },
             "status": 200,
-            "responseJson": { "id": "p_owner_99", "mode": "strict" },
+            "responseJson": { "id": "p_owner_99", "title": "seed" },
             "actorPersona": "org-a:owner",
             "actorTenant": "org-a",
             "actorRole": "owner"
           },
           {
-            "exchangeId": "member_patch_sib",
+            "exchangeId": "member_read_sib",
             "seq": 2,
             "origin": "http://127.0.0.1",
-            "method": "PATCH",
+            "method": "GET",
             "path": "/api/projects/p_owner_99",
             "requestHeaders": { "cookie": "sid=c32-member-session" },
-            "requestBody": { "mode": "strict" },
             "status": 403,
             "responseJson": { "error": "forbidden" },
             "actorPersona": "org-a:member",

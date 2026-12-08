@@ -229,12 +229,12 @@
           "path": "/graphql",
           "requestHeaders": { "cookie": "sid=c32-member-session" },
           "requestBody": {
-            "operationName": "createWebhook",
-            "query": "mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }",
-            "variables": { "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" }
+            "operationName": "updateWebhook",
+            "query": "mutation updateWebhook($id: ID!, $label: String!) { updateWebhook(id: $id, label: $label) { id label } }",
+            "variables": { "id": "wh_0", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" }
           },
           "status": 200,
-          "responseJson": { "data": { "createWebhook": { "id": "wh_2", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" } } },
+          "responseJson": { "data": { "updateWebhook": { "id": "wh_0", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" } } },
           "actorPersona": "org-a:member",
           "actorTenant": "org-a",
           "actorRole": "member"
@@ -242,7 +242,7 @@
         "premise": {
           "kind": "dynamic_sibling_denial",
           "hostVerified": true,
-          "operationKey": "POST /graphql#gql:mutation:createWebhook",
+          "operationKey": "POST /graphql#gql:mutation:updateWebhook",
           "requiredRole": "owner",
           "scope": "collection_read_gate",
           "ownerSibId": "owner_sib",
@@ -260,12 +260,12 @@
           "path": "/graphql",
           "requestHeaders": { "cookie": "sid=c32-owner-session" },
           "requestBody": {
-            "operationName": "createWebhook",
-            "query": "mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }",
-            "variables": { "label": "owner-set" }
+            "operationName": "updateWebhook",
+            "query": "mutation updateWebhook($id: ID!, $label: String!) { updateWebhook(id: $id, label: $label) { id label } }",
+            "variables": { "id": "wh_0", "label": "owner-set" }
           },
           "status": 200,
-          "responseJson": { "data": { "createWebhook": { "id": "wh_1", "label": "owner-set" } } },
+          "responseJson": { "data": { "updateWebhook": { "id": "wh_0", "label": "owner-set" } } },
           "actorPersona": "org-a:owner",
           "actorTenant": "org-a",
           "actorRole": "owner"
@@ -279,7 +279,7 @@
           "requestHeaders": { "cookie": "sid=c32-owner-session" },
           "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
           "status": 200,
-          "responseJson": { "data": { "webhooks": [{ "id": "wh_1", "label": "owner-set" }] } },
+          "responseJson": { "data": { "webhooks": [{ "id": "wh_0", "label": "owner-set" }] } },
           "actorPersona": "org-a:owner",
           "actorTenant": "org-a",
           "actorRole": "owner"
@@ -296,8 +296,7 @@
           "responseJson": {
             "data": {
               "webhooks": [
-                { "id": "wh_1", "label": "owner-set" },
-                { "id": "wh_2", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" }
+                { "id": "wh_0", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" }
               ]
             }
           },
@@ -313,9 +312,9 @@
             "method": "POST",
             "path": "/graphql",
             "requestBody": {
-              "operationName": "createWebhook",
-              "query": "mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }",
-              "variables": { "label": "owner-set" }
+              "operationName": "updateWebhook",
+              "query": "mutation updateWebhook($id: ID!, $label: String!) { updateWebhook(id: $id, label: $label) { id label } }",
+              "variables": { "id": "wh_0", "label": "owner-set" }
             },
             "status": 401,
             "responseJson": { "errors": [{ "extensions": { "code": "UNAUTHENTICATED" } }] },
