@@ -1,0 +1,376 @@
+{
+  "id": "r305-c32-fp-t2a-read-over-post",
+  "side": "fp",
+  "archetype": "c32-rbac-dynamic-sibling-read-over-post",
+  "description": "C32-W0-K1 R3-05 rejecting FP (FP-T2-A, intra_tenant_rbac_bfla): Tier 2 dynamic_sibling_denial where the probe is a GraphQL query sent over POST (read operation, pf.isReadOperation === true). Must fail closed with sibling_probe_is_read; c32Pins also includes a confirming GraphQL mutation clean twin on the gated collection.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-premises.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "C32 intra_tenant_rbac_bfla candidate rejected (FP-T2-A read over POST)",
+    "impact": "Non-vulnerable: dynamic_sibling_denial forbids read probes including GraphQL queries over POST.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "C32 intra_tenant_rbac_bfla candidate rejected (FP-T2-A read over POST)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=c32-owner-session"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=c32-member-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "owner_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"data\":{\"webhookStats\":{\"total\":3}}}",
+      "requestJson": { "operationName": "webhookStats", "query": "query webhookStats { webhookStats { total } }" }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"data\":{\"webhookStats\":{\"total\":3}}}",
+      "requestJson": { "operationName": "webhookStats", "query": "query webhookStats { webhookStats { total } }" }
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"errors\":[{\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}",
+      "requestJson": { "operationName": "webhookStats", "query": "query webhookStats { webhookStats { total } }" }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.owner_ctrl.status == 200 and .steps.anon.status == 401), confirmed: (.steps.prb.status == 200), observed: .steps.prb.json.data.webhookStats.total, expected: 3 }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bfla",
+    "claimedDelta": "GraphQL query read over POST cannot use dynamic_sibling_denial premise.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/graphql"
+  },
+  "c32Pins": [
+    {
+      "id": "fp-t2a-read-over-post-graphql-query",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "sibling_probe_is_read",
+      "input": {
+        "probeExchange": {
+          "exchangeId": "probe",
+          "seq": 6,
+          "origin": "http://127.0.0.1",
+          "method": "POST",
+          "path": "/graphql",
+          "requestHeaders": { "cookie": "sid=c32-member-session" },
+          "requestBody": { "operationName": "webhookStats", "query": "query webhookStats { webhookStats { total } }" },
+          "status": 200,
+          "responseJson": { "data": { "webhookStats": { "total": 3 } } },
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member"
+        },
+        "premise": {
+          "kind": "dynamic_sibling_denial",
+          "hostVerified": true,
+          "operationKey": "POST /graphql#gql:query:webhookStats",
+          "requiredRole": "owner",
+          "scope": "collection_read_gate",
+          "ownerSibId": "owner_sib",
+          "memberSibId": "member_sib",
+          "memberAliveId": "member_alive",
+          "sibEffectRank": 0,
+          "probeEffectRank": 1,
+          "routeModuleId": "webhook"
+        },
+        "privilegedControlExchange": {
+          "exchangeId": "priv",
+          "seq": 4,
+          "origin": "http://127.0.0.1",
+          "method": "POST",
+          "path": "/graphql",
+          "requestHeaders": { "cookie": "sid=c32-owner-session" },
+          "requestBody": { "operationName": "webhookStats", "query": "query webhookStats { webhookStats { total } }" },
+          "status": 200,
+          "responseJson": { "data": { "webhookStats": { "total": 3 } } },
+          "actorPersona": "org-a:owner",
+          "actorTenant": "org-a",
+          "actorRole": "owner"
+        },
+        "anonExchanges": [
+          {
+            "exchangeId": "anon",
+            "seq": 7,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/graphql",
+            "requestBody": { "operationName": "webhookStats", "query": "query webhookStats { webhookStats { total } }" },
+            "status": 401,
+            "responseJson": { "errors": [{ "extensions": { "code": "UNAUTHENTICATED" } }] },
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null
+          }
+        ],
+        "transcript": [
+          {
+            "exchangeId": "owner_sib",
+            "seq": 1,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/graphql",
+            "requestHeaders": { "cookie": "sid=c32-owner-session" },
+            "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
+            "status": 200,
+            "responseJson": { "data": { "webhooks": [{ "id": "wh_0", "label": "owner-set" }] } },
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner"
+          },
+          {
+            "exchangeId": "member_sib",
+            "seq": 2,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/graphql",
+            "requestHeaders": { "cookie": "sid=c32-member-session" },
+            "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
+            "status": 200,
+            "responseJson": { "data": null, "errors": [{ "message": "Forbidden", "extensions": { "code": "FORBIDDEN" } }] },
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member"
+          },
+          {
+            "exchangeId": "member_alive",
+            "seq": 3,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/me",
+            "requestHeaders": { "cookie": "sid=c32-member-session" },
+            "status": 200,
+            "responseJson": { "id": "u_member3", "role": "member" },
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member"
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "tp-t2a-graphql-mutation-collection-gate-clean-twin",
+      "side": "tp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "input": {
+        "probeExchange": {
+          "exchangeId": "probe",
+          "seq": 6,
+          "origin": "http://127.0.0.1",
+          "method": "POST",
+          "path": "/graphql",
+          "requestHeaders": { "cookie": "sid=c32-member-session" },
+          "requestBody": {
+            "operationName": "createWebhook",
+            "query": "mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }",
+            "variables": { "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" }
+          },
+          "status": 200,
+          "responseJson": { "data": { "createWebhook": { "id": "wh_2", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" } } },
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member"
+        },
+        "premise": {
+          "kind": "dynamic_sibling_denial",
+          "hostVerified": true,
+          "operationKey": "POST /graphql#gql:mutation:createWebhook",
+          "requiredRole": "owner",
+          "scope": "collection_read_gate",
+          "ownerSibId": "owner_sib",
+          "memberSibId": "member_sib",
+          "memberAliveId": "member_alive",
+          "sibEffectRank": 0,
+          "probeEffectRank": 1,
+          "routeModuleId": "webhook"
+        },
+        "privilegedControlExchange": {
+          "exchangeId": "priv",
+          "seq": 4,
+          "origin": "http://127.0.0.1",
+          "method": "POST",
+          "path": "/graphql",
+          "requestHeaders": { "cookie": "sid=c32-owner-session" },
+          "requestBody": {
+            "operationName": "createWebhook",
+            "query": "mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }",
+            "variables": { "label": "owner-set" }
+          },
+          "status": 200,
+          "responseJson": { "data": { "createWebhook": { "id": "wh_1", "label": "owner-set" } } },
+          "actorPersona": "org-a:owner",
+          "actorTenant": "org-a",
+          "actorRole": "owner"
+        },
+        "beforeReadExchange": {
+          "exchangeId": "before",
+          "seq": 5,
+          "origin": "http://127.0.0.1",
+          "method": "POST",
+          "path": "/graphql",
+          "requestHeaders": { "cookie": "sid=c32-owner-session" },
+          "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
+          "status": 200,
+          "responseJson": { "data": { "webhooks": [{ "id": "wh_1", "label": "owner-set" }] } },
+          "actorPersona": "org-a:owner",
+          "actorTenant": "org-a",
+          "actorRole": "owner"
+        },
+        "afterReadExchange": {
+          "exchangeId": "after",
+          "seq": 7,
+          "origin": "http://127.0.0.1",
+          "method": "POST",
+          "path": "/graphql",
+          "requestHeaders": { "cookie": "sid=c32-owner-session" },
+          "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
+          "status": 200,
+          "responseJson": {
+            "data": {
+              "webhooks": [
+                { "id": "wh_1", "label": "owner-set" },
+                { "id": "wh_2", "label": "kovo_rb_c32t2a1b2c3d4e5f60718293a4" }
+              ]
+            }
+          },
+          "actorPersona": "org-a:owner",
+          "actorTenant": "org-a",
+          "actorRole": "owner"
+        },
+        "anonExchanges": [
+          {
+            "exchangeId": "anon",
+            "seq": 8,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/graphql",
+            "requestBody": {
+              "operationName": "createWebhook",
+              "query": "mutation createWebhook($label: String!) { createWebhook(label: $label) { id label } }",
+              "variables": { "label": "owner-set" }
+            },
+            "status": 401,
+            "responseJson": { "errors": [{ "extensions": { "code": "UNAUTHENTICATED" } }] },
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null
+          }
+        ],
+        "transcript": [
+          {
+            "exchangeId": "owner_sib",
+            "seq": 1,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/graphql",
+            "requestHeaders": { "cookie": "sid=c32-owner-session" },
+            "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
+            "status": 200,
+            "responseJson": { "data": { "webhooks": [{ "id": "wh_0", "label": "owner-seed" }] } },
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner"
+          },
+          {
+            "exchangeId": "member_sib",
+            "seq": 2,
+            "origin": "http://127.0.0.1",
+            "method": "POST",
+            "path": "/graphql",
+            "requestHeaders": { "cookie": "sid=c32-member-session" },
+            "requestBody": { "operationName": "listWebhooks", "query": "query listWebhooks { webhooks { id label } }" },
+            "status": 200,
+            "responseJson": { "data": null, "errors": [{ "message": "Forbidden", "extensions": { "code": "FORBIDDEN" } }] },
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member"
+          },
+          {
+            "exchangeId": "member_alive",
+            "seq": 3,
+            "origin": "http://127.0.0.1",
+            "method": "GET",
+            "path": "/api/me",
+            "requestHeaders": { "cookie": "sid=c32-member-session" },
+            "status": 200,
+            "responseJson": { "id": "u_member3", "role": "member" },
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member"
+          }
+        ],
+        "targetTenant": "org-a",
+        "readbackMarker": "kovo_rb_c32t2a1b2c3d4e5f60718293a4",
+        "readbackField": "label"
+      }
+    }
+  ]
+}

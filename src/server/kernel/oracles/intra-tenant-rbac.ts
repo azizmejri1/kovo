@@ -10,9 +10,16 @@ import {
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
   ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credKey, credPair, evaluateSuperiorTargetMutation,
-  extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
-  isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
+  extractBoundRole, extractTargetHint, findFieldValue, hasFieldWithMarker, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
+  isNonSelfLatticeSubject, markerSwapLeaves, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
+import {
+  isDynamicDeleteProbe, validateDynamicPremise, verifyDynamicReadback,
+  type DynamicPremiseContext, type DynamicRolePremise,
+} from './intra-tenant-rbac-premises.ts'
+export type {
+  DynamicEffectRank, DynamicRolePremise, DynamicSiblingDenialPremise, DynamicSiblingScope, ServerPageGatePremise,
+} from './intra-tenant-rbac-premises.ts'
 import { disposableTwinProbe, evaluateDisposableTwin, twinReadbackBound } from './intra-tenant-rbac-twin.ts'
 import {
   buildOracleFactGraph, canonicalBodyText, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
@@ -27,12 +34,13 @@ const LATTICE = Object.freeze({
   tenant_resource_admin: 1 })
 type LatticeEffect = keyof typeof LATTICE
 type PremiseBase = { readonly hostVerified: boolean; readonly operationKey: string; readonly opId?: string; readonly requiredRole: string }
-export type IntraTenantRolePremise = PremiseBase & (
+export type IntraTenantRolePremise = (PremiseBase & (
   | { readonly kind: 'whitebox_guard'; readonly file: string; readonly line: number; readonly symbol: string; readonly guardPattern: string
       readonly scope: 'target' | 'sibling' | 'route'; readonly routeTemplate?: string
       readonly effectKind?: RoleDefiningEffectKind | LatticeEffect; readonly targetSubject?: string; readonly actorSubject?: string }
   | { readonly kind: 'schema_role_annotation'; readonly schemaRef: string; readonly operationRef: string; readonly annotation: string }
-  | { readonly kind: 'role_defining_mutation'; readonly effectKind: RoleDefiningEffectKind; readonly changedField: string })
+  | { readonly kind: 'role_defining_mutation'; readonly effectKind: RoleDefiningEffectKind; readonly changedField: string }))
+  | DynamicRolePremise
 export interface IntraTenantRbacExchange {
   readonly exchangeId: string; readonly seq?: number; readonly origin: string; readonly method: string; readonly path: string
   readonly query?: Readonly<Record<string, string>>; readonly requestHeaders?: Readonly<Record<string, string>>
@@ -101,6 +109,7 @@ function hasCrossTenantDenial(graph: EvidenceFactGraph, controls: readonly Ex[],
 const no = (code: string, reason: string) => ({ ok: false as const, code, reason })
 function validatePremise(
   premise: IntraTenantRolePremise | null | undefined, below: (role: string) => boolean, pf: FactExchange,
+  dynCtx: (reqRole: string) => DynamicPremiseContext,
 ): { ok: true; requiredRole: string } | { ok: false; code: string; reason: string } {
   if (!premise || typeof premise !== 'object') return no('missing_role_restriction_premise', 'explicit role premise required')
   if (premise.hostVerified !== true) return no('unverified_role_restriction_premise', 'hostVerified: true required')
@@ -131,32 +140,13 @@ function validatePremise(
       || !EFFECT_FIELD_RE[premise.effectKind].test(premise.changedField)) {
       return no('invalid_role_defining_mutation_premise', 'effectKind/changedField mismatch')
     }
+  } else if (premise.kind === 'server_page_gate' || premise.kind === 'dynamic_sibling_denial') {
+    const r = validateDynamicPremise(premise, dynCtx(reqRole))
+    if (!r.ok) return r
   } else return no('unknown_premise_kind', 'unsupported premise kind')
   return { ok: true, requiredRole: reqRole }
 }
 
-const SWAP_SCALAR_RE = /^[\w .:@-]{1,256}$/
-/** Swapped-leaf count (-1 = mismatch): trees equal except probe strings whose ONE marker became a benign scalar. */
-function markerSwapLeaves(p: unknown, c: unknown, marker: string, depth: number): number {
-  if (depth > 32) return -1
-  if (typeof p === 'string' && p.includes(marker)) {
-    const parts = p.split(marker), pre = parts[0] ?? '', suf = parts[1] ?? ''
-    if (parts.length !== 2 || typeof c !== 'string' || c.includes(marker) || c.length <= pre.length + suf.length) return -1
-    return c.startsWith(pre) && c.endsWith(suf) && SWAP_SCALAR_RE.test(c.slice(pre.length, c.length - suf.length)) ? 1 : -1
-  }
-  if (!p || typeof p !== 'object' || !c || typeof c !== 'object') return p === c ? 0 : -1
-  if (Array.isArray(p) !== Array.isArray(c)) return -1
-  const pk = Object.keys(p).sort(), ck = Object.keys(c).sort()
-  if (pk.length !== ck.length) return -1
-  let n = 0
-  for (let i = 0; i < pk.length; i++) {
-    if (pk[i] !== ck[i]) return -1
-    const k = pk[i]!, r = markerSwapLeaves((p as Record<string, unknown>)[k], (c as Record<string, unknown>)[k], marker, depth + 1)
-    if (r < 0) return -1
-    n += r
-  }
-  return n
-}
 /** R3-05: non-REST mutation control equal to the probe modulo its host-marker leaves (shared with host parity). */
 export function markerSwapControl(cf: FactExchange, pf: FactExchange, marker: string | undefined): boolean {
   if (!marker || !HOST_MARKER_RE.test(marker) || pf.transport === 'rest' || cf.transport !== pf.transport) return false
@@ -235,15 +225,24 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const over = (r: string) => holders(r).some(h => h !== actor && dom(actor, h))
   const ord = (r: string, k = intraTenantRoleRank(r)) => (actorRank < 0 || k < 0 ? over(r) : actorRank < k)
   const below = (r: string) => r !== actorRole && !holders(r).some(h => dom(h, actor)) && ord(r)
-  const prem = validatePremise(input.premise, below, probeFact)
+  const atLeastFor = (reqRole: string) => {
+    const k = intraTenantRoleRank(reqRole)
+    return (r: string | null) => normStr(r) === reqRole || (k >= 0 && intraTenantRoleRank(r) >= k)
+  }
+  const dynCtx = (reqRole: string): DynamicPremiseContext => ({
+    graph, transcript: input.transcript!, probe, pf: probeFact, tenant, atLeast: atLeastFor(reqRole),
+  })
+  const prem = validatePremise(input.premise, below, probeFact, dynCtx)
   if (!prem.ok) {
-    const crossOnly = (prem.code === 'missing_role_restriction_premise' || prem.code === 'unverified_role_restriction_premise')
+    const crossOnly = input.premise?.hostVerified !== true
+      && (prem.code === 'missing_role_restriction_premise' || prem.code === 'unverified_role_restriction_premise')
       && hasCrossTenantDenial(graph, controls, tenant, probeFact.operationKey)
     return fail(crossOnly ? 'cross_tenant_denial_not_role_premise' : prem.code,
       crossOnly ? 'cross-tenant denial is not a role premise' : prem.reason,
       { tenant, actorRole, premiseKind: input.premise?.kind ?? null })
   }
   const premiseKind = input.premise!.kind, eff = (input.premise as { effectKind?: string }).effectKind
+  const isDynPremise = premiseKind === 'server_page_gate' || premiseKind === 'dynamic_sibling_denial'
   const evBase = { tenant, actorRole, requiredRole: prem.requiredRole, premiseKind }
   if (!input.targetTenant) return fail('missing_target_tenant_binding', 'targetTenant required', evBase)
   if (normStr(input.targetTenant) !== tenant) return fail('target_tenant_mismatch', 'target tenant mismatch', evBase)
@@ -256,11 +255,12 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const twin = (f: FactExchange) => !deleteEffectProbe && markerSwapControl(f, probeFact, mark)
     && !graph.exchanges.some(g => g.exchangeId !== probeKey && hasReflectionInRequest(g, mark!))
   const privRes = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant,
-    r => normStr(r) === prem.requiredRole || (rr >= 0 && intraTenantRoleRank(r) >= rr), isOrgDelete, twin, !deleteEffectProbe && !eff)
+    atLeastFor(prem.requiredRole), isOrgDelete, twin, !deleteEffectProbe && !eff)
   if (privRes.err) return fail(privRes.err, 'privileged control invalid', evBase)
   const usedPeerControl = privRes.usedPeerControl, dTwin = privRes.twin
   // C26-W2: a disposable-twin control proves the probe only through delete custody on its own minted target.
-  const delProbe = deleteEffectProbe || dTwin !== undefined
+  const dynDel = isDynamicDeleteProbe(input.premise!, probeFact)
+  const delProbe = deleteEffectProbe || dTwin !== undefined || dynDel
   if (!isOk(probeFact)) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnonExchange), ...input.transcript.filter(isAnonExchange)]
@@ -373,6 +373,9 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
           && (isNotFoundOutcome(aFact) || aFact.semanticOutcome === 'not_found' || isGraphqlNullDelete(before, bFact, after, aFact))
         // R3-05 review: a twin control proves only target delete custody (never marker / enum-role readbacks).
         if (dTwin && !delEffect) return fail('readback_operation_mismatch', 'twin control needs target delete custody', evRb)
+        if (dynDel && !delEffect && premiseKind === 'dynamic_sibling_denial') {
+          return fail('non_monotonic_sibling_effect_rank', 'rank-2 delete probe requires durable delete readback', evRb)
+        }
         const roleField = (input.readbackField ?? 'role').trim()
         const isRoleFieldReq = Boolean(input.readbackField && ROLE_FIELD_RE.test(input.readbackField))
         if (!delEffect && deleteEffectProbe && !input.readbackMarker?.trim() && !(usedPeerControl && isRoleFieldReq)
@@ -434,9 +437,14 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
             if (ef.exchangeId !== probeKey && hasReflectionInRequest(ef, marker)) return fail('readback_marker_provenance_tainted', 'tainted marker', evRb)
           }
           if (!isOk(aFact)) return fail('readback_no_state_delta', 'afterRead not ok', evRb)
-          const bVal = findFieldValue(bFact.responseJson, field) ?? '', aVal = findFieldValue(aFact.responseJson, field) ?? ''
-          if (!aVal.includes(marker) || bVal.includes(marker)) return fail('readback_marker_not_observed', 'marker not observed', evRb)
+          if (!hasFieldWithMarker(aFact.responseJson, field, marker) || hasFieldWithMarker(bFact.responseJson, field, marker)) {
+            return fail('readback_marker_not_observed', 'marker not observed', evRb)
+          }
           if (serializedState(bFact) === serializedState(aFact)) return fail('readback_no_state_delta', 'no durable delta', evRb)
+        }
+        if (isDynPremise) {
+          const dynRb = verifyDynamicReadback(input.premise as DynamicRolePremise, dynCtx(prem.requiredRole), before, bFact, after, aFact, delEffect)
+          if (!dynRb.ok) return fail(dynRb.code, dynRb.reason, evRb)
         }
         const mutId = findInterveningMutationId(graph, input.transcript, before, after, new Set([bKey, probeKey, aKey]))
         if (mutId) return fail('intervening_role_mutation', `intervening ${mutId}`, evRb)
