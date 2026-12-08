@@ -135,6 +135,16 @@ export function headlessNodes(topology) {
     .map(([name]) => name)
 }
 
+/** `{ [node]: maxStandingContainers }` for every headless node that sets a standing-container cap. */
+export function standingContainerCaps(topology) {
+  const caps = {}
+  for (const name of headlessNodes(topology)) {
+    const cap = topology.nodes[name].maxStandingContainers
+    if (cap !== null && cap !== undefined) caps[name] = cap
+  }
+  return caps
+}
+
 /** Every pinned app, grouped by home node in topology order. */
 export function topologyApps(topology) {
   return headlessNodes(topology).flatMap(n => topology.nodes[n].apps)

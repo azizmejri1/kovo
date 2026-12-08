@@ -282,6 +282,76 @@ describe('renewable slot leases (cross-process ledger)', () => {
     assert.equal(settled.decision.action, 'place', 'after the ramp only the probed count binds')
   })
 
+  test('topology maxStandingContainers gates node eligibility (over-cap node refused + surfaced)', t => {
+    const leaseOpts = { path: join(tempDir(t), 'pool-leases.json') }
+    const node = (name: string, standing: number | null) => ({
+      name,
+      host: name,
+      online: true,
+      load1: 0,
+      load5: 0,
+      nproc: 32,
+      memTotalKb: 256 * 1024 * 1024,
+      memAvailKb: 240 * 1024 * 1024,
+      hasClaude: true,
+      hasDocker: true,
+      hasKvm: true,
+      heavyProcs: null,
+      diskAvailGb: 500,
+      activeContainers: (standing ?? 0) + 1,
+      standingWarmContainers: standing,
+      activeEphemeralContainers: 1,
+    })
+    const capped = (cap: number | undefined) =>
+      topo.parseTopology({
+        schema: topo.TOPOLOGY_SCHEMA,
+        nodes: {
+          'box-a': { apps: ['alpha'], role: 'headless', maxStandingContainers: cap },
+          'box-b': { apps: ['beta'], role: 'headless' },
+          desk: { apps: [], role: 'interactive', maxStandingContainers: 1 },
+        },
+      })
+    assert.deepEqual(topo.standingContainerCaps(capped(10)), { 'box-a': 10 })
+    const spec = { nodes: ['box-a'], jobKind: 'warm-farm', perNodeCap: 4, leaseOpts }
+    const crowded = { nodes: [node('box-a', 12)] }
+    // Same probed node, same ledger: only the topology cap differs.
+    const uncapped = place.reserveSlot({ ...spec, state: crowded, topology: capped(undefined) })
+    assert.equal(uncapped.decision.action, 'place', 'no cap: 12 resting containers are admitted')
+    place.startLeaseRenewal({ leaseId: uncapped.lease.id, ttlMs: MIN }, { leaseOpts }).stop()
+    const over = place.reserveSlot({ ...spec, state: crowded, topology: capped(10) })
+    assert.equal(over.decision.action, 'wait')
+    assert.equal(over.decision.reason, 'standing_containers_over_cap')
+    assert.deepEqual(over.decision.rejected, [
+      { node: 'box-a', reason: 'standing_containers_over_cap', standing: 12, cap: 10 },
+    ])
+    assert.equal(over.lease, null)
+    assert.deepEqual(readLedger(leaseOpts.path), [], 'an over-cap node records no lease')
+    const atCap = place.reserveSlot({
+      ...spec,
+      state: { nodes: [node('box-a', 10)] },
+      topology: capped(10),
+    })
+    assert.equal(atCap.decision.action, 'place', 'at the cap is still eligible')
+    place.startLeaseRenewal({ leaseId: atCap.lease.id, ttlMs: MIN }, { leaseOpts }).stop()
+    const unknown = place.reserveSlot({
+      ...spec,
+      state: { nodes: [node('box-a', null)] },
+      topology: capped(1),
+    })
+    assert.equal(unknown.decision.action, 'place', 'an unknown standing reading never refuses')
+    place.startLeaseRenewal({ leaseId: unknown.lease.id, ttlMs: MIN }, { leaseOpts }).stop()
+    // Two candidates: the over-cap home spills to the uncapped node, and the refusal stays visible.
+    const spill = place.reserveSlot({
+      ...spec,
+      nodes: ['box-a', 'box-b'],
+      state: { nodes: [node('box-a', 12), node('box-b', 12)] },
+      topology: capped(10),
+    })
+    assert.equal(spill.decision.action, 'place')
+    assert.equal(spill.decision.node, 'box-b')
+    assert.equal(spill.decision.rejected[0].reason, 'standing_containers_over_cap')
+  })
+
   test('withFarmNodeLease: pool node leased + released; off-topology node runs unleased', async t => {
     const leaseOpts = { path: join(tempDir(t), 'pool-leases.json') }
     const topology = topo.DEFAULT_TOPOLOGY

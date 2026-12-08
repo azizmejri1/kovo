@@ -8,8 +8,12 @@
  *    (`perNodeScanSlots`: 2 nodes -> 2 + 2). `reserveSlot` counts live ledger leases of the same slot
  *    family per node (pool-leases.json, cross-process) plus this process's own in-flight slots, and only
  *    then runs pool-scheduler `selectNode` (load + disk + container admission) over the open nodes, with
- *    every ramping lease's container reservation folded in (`withContainerReservations`, as run-batch and
- *    pool-daemon do), and records the lease with its profile's container weight.
+ *    every ramping lease's container reservation folded in (`withContainerReservations`) and the same
+ *    `inflightWeight` ramp as run-batch and pool-daemon, inside ONE canonical pool-leases
+ *    `transactPlacement` that records the lease with its profile's container weight.
+ *  - Standing cap: a topology node's `maxStandingContainers` refuses a probed node whose resting warm
+ *    containers (`standingWarmContainers`) exceed it (`standing_containers_over_cap`, surfaced in the
+ *    decision's `rejected`); an unknown reading never refuses (pool-disk-quota convention).
  *  - Leases are renewable: `startLeaseRenewal` heartbeats the SAME lease in place every TTL/3 through the
  *    canonical `renewPlacementLease` (startedAt, ramp weight, container reservation and least-recently-placed
  *    order are untouched); only a lease already pruned under us is re-recorded on the same node.
@@ -17,14 +21,26 @@
  * Zero dependencies beyond pool-scheduler / pool-leases.
  */
 import { hostname } from 'node:os'
-import { DEFAULT_JOB_KIND, leaseTtlMs, resolveProfile, selectNode } from '../pool-scheduler.mjs'
+import {
+  DEFAULT_JOB_KIND,
+  inflightWeight,
+  leaseTtlMs,
+  resolveProfile,
+  selectNode,
+} from '../pool-scheduler.mjs'
 import {
   releasePlacementLease,
   renewPlacementLease,
   transactPlacement,
   withContainerReservations,
 } from './pool-leases.mjs'
-import { assertNoRemoteDockerHost, headlessNodes, homeNodeFor } from './warm-farm-topology.mjs'
+import {
+  assertNoRemoteDockerHost,
+  headlessNodes,
+  homeNodeFor,
+  loadWarmFarmTopology,
+  standingContainerCaps,
+} from './warm-farm-topology.mjs'
 
 export const WARM_FARM_VERIFY_CONCURRENCY = 4
 export const WARM_FARM_PARALLEL_SCANS = 4
@@ -101,9 +117,19 @@ const leaseSpec = (jobKind, ttlMs) => {
   }
 }
 
+/** Refusal for a probed node holding more resting warm containers than its topology cap (null = admitted / unknown). */
+function standingCapRefusal(node, cap) {
+  const standing = node?.standingWarmContainers
+  if (!(cap > 0) || !Number.isFinite(standing) || standing <= cap) return null
+  return { node: node.name, reason: 'standing_containers_over_cap', standing, cap }
+}
+
 /**
- * ONE locked reserve: open nodes = candidates under `perNodeCap` (ledger leases vs `localActive`, whichever
- * is larger), then `selectNode` over `state` (probePool result) when given, else the first open node.
+ * ONE locked reserve through the canonical pool-leases `transactPlacement`: open nodes = candidates under
+ * `perNodeCap` (ledger leases vs `localActive`, whichever is larger); with `state` (a probePool result) the
+ * open probed nodes minus any over its topology `maxStandingContainers` go through pool-scheduler `selectNode`
+ * with ramping container reservations folded in; without `state` (an unprobed pinned node) the slot cap is
+ * the only admission. `topology` defaults to the live warm-farm topology.
  * Returns `{ decision, lease }`; a ledger error propagates (callers fail the placement closed).
  */
 export function reserveSlot({
@@ -113,21 +139,29 @@ export function reserveSlot({
   ttlMs = leaseTtlMs(jobKind),
   state = null,
   localActive = {},
+  topology = null,
   leaseOpts = {},
 }) {
-  assertNoRemoteDockerHost(leaseOpts.env ?? process.env)
+  const env = leaseOpts.env ?? process.env
+  assertNoRemoteDockerHost(env)
+  const caps = standingContainerCaps(topology ?? loadWarmFarmTopology({ env }))
   const now = leaseOpts.now ?? Date.now()
   const select = ({ inflightByNode, lastPlacedAt, leases }) => {
     const used = countSlotLeases(leases, jobKind)
     const open = nodes.filter(n => Math.max(used[n] ?? 0, localActive[n] ?? 0) < perNodeCap)
     if (open.length === 0) return { action: 'wait', reason: 'node_slots_full' }
-    if (!state) return { action: 'place', node: open[0], host: open[0] }
+    if (!state) return { action: 'place', node: open[0], host: open[0], unprobed: true }
     const probed = (state.nodes ?? []).filter(n => open.includes(n.name))
-    const pool = { nodes: withContainerReservations(probed, leases, now) }
-    return selectNode(pool, jobKind, inflightByNode, { lastPlacedAt })
+    const overCap = probed.map(n => standingCapRefusal(n, caps[n.name])).filter(Boolean)
+    const admitted = probed.filter(n => !overCap.some(r => r.node === n.name))
+    if (overCap.length > 0 && admitted.length === 0)
+      return { action: 'wait', reason: 'standing_containers_over_cap', rejected: overCap }
+    const pool = { nodes: withContainerReservations(admitted, leases, now) }
+    const d = selectNode(pool, jobKind, inflightByNode, { lastPlacedAt })
+    return overCap.length > 0 ? { ...d, rejected: [...overCap, ...(d.rejected ?? [])] } : d
   }
   const lease = () => leaseSpec(jobKind, ttlMs)
-  const res = transactPlacement({ ...leaseOpts, now, select, lease })
+  const res = transactPlacement({ ...leaseOpts, now, weight: inflightWeight, select, lease })
   return { decision: res.decision, lease: res.lease }
 }
 
@@ -227,7 +261,7 @@ export async function holdFarmNodeSlot({
   const target = node ?? localPoolNode(topology, env)
   if (!target || !nodes.includes(target)) return { held: true, slot: null, release() {} }
   const perNodeCap = perNodeScanSlots(nodes.length)
-  const slot = await acquireSlot({ nodes: [target], jobKind, perNodeCap, ...rest })
+  const slot = await acquireSlot({ nodes: [target], jobKind, perNodeCap, topology, ...rest })
   if (!slot.node) return { held: false, slot: null, reason: slot.reason, release() {} }
   const renewal = startLeaseRenewal(slot, { leaseOpts: rest.leaseOpts })
   return { held: true, slot, release: () => renewal.stop() }
