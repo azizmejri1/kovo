@@ -24,8 +24,9 @@
  *                              `forbiddenEdges`), and (b) an SCC that is not a subset of a baselined SCC
  *                              (a layer newly pulled into a cycle) fails. A single all-layer baseline
  *                              SCC therefore no longer blesses arbitrary new back edges;
- *   7. new-file size cap     — newly authored (non-ledger-moved) files under layered `src/server/<layer>/`
- *                              dirs must stay <= `fileCaps.default` lines (except `fileCaps.data` globs).
+ *   7. file-size telemetry   — INFORMATIONAL ONLY (`FILE-SIZE-CAP: b`): files under layered `src/server/<layer>/`
+ *                              dirs above `fileCaps.default` lines (except `fileCaps.data` globs) are reported in
+ *                              `fileSizeAdvisories`; they never become violations or affect the exit code.
  *
  * Ledger-recorded pure re-export shims (D3 = A) are tolerated: their forwarding edges to their recorded
  * `to` targets are exempt, and edges INTO a shim are followed through to the shim's re-export targets.
@@ -174,7 +175,6 @@ export type ViolationKind =
   | 'forbidden-edge'
   | 'layer-cycle'
   | 'layer-cycle-edge'
-  | 'file-cap'
   | 'schema'
 
 export interface Violation {
@@ -204,6 +204,15 @@ export interface CheckLayerBoundariesOptions {
   readonly allowCycleAdd?: boolean
 }
 
+/** Informational file-size report row (never a violation). */
+export interface FileSizeAdvisory {
+  readonly file: string
+  readonly lines: number
+  readonly threshold: number
+  /** Recorded in `scripts/path-moves.json` as a move target (legacy file). */
+  readonly ledgerMoved: boolean
+}
+
 export interface LayerBoundaryReport {
   readonly ok: boolean
   readonly filesScanned: number
@@ -223,6 +232,8 @@ export interface LayerBoundaryReport {
   /** Where the cycle-edge allowance came from (`forbiddenEdges` = legacy baseline without `cycleEdges`). */
   readonly cycleEdgeSource: 'cycleEdges' | 'forbiddenEdges' | 'none'
   readonly warnings: string[]
+  /** Informational file-size telemetry (`> fileCaps.default` lines); never affects `ok`. */
+  readonly fileSizeAdvisories: FileSizeAdvisory[]
   readonly wroteBaseline?: string
   readonly durationMs: number
 }
@@ -416,7 +427,8 @@ function scanEdges(
   return [...merged.values()].sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to))
 }
 
-function checkFileCaps(ctx: ScanContext, files: readonly string[], texts: ReadonlyMap<string, string>, violations: Violation[], warnings: string[]): void {
+function fileSizeAdvisories(ctx: ScanContext, files: readonly string[], texts: ReadonlyMap<string, string>): FileSizeAdvisory[] {
+  const out: FileSizeAdvisory[] = []
   const serverLayerDirs = new Set<string>()
   for (const def of Object.values(ctx.map.layers)) {
     for (const g of def.globs) { const m = LAYERED_SERVER_RE.exec(g); if (m) serverLayerDirs.add(m[1]!) }
@@ -427,11 +439,9 @@ function checkFileCaps(ctx: ScanContext, files: readonly string[], texts: Readon
     if (matchesAnyGlob(file, ctx.map.fileCaps.data)) continue
     const lines = countLines(texts.get(file)!)
     if (lines <= ctx.map.fileCaps.default) continue
-    const moved = ctx.ledger.moves.some(mv => mv.to === file)
-    const detail = `${lines} lines > fileCaps.default ${ctx.map.fileCaps.default}`
-    if (moved) warnings.push(`${file}: ${detail} (ledger-moved legacy file; split before Wave 4)`)
-    else violations.push({ kind: 'file-cap', file, detail })
+    out.push({ file, lines, threshold: ctx.map.fileCaps.default, ledgerMoved: ctx.ledger.moves.some(mv => mv.to === file) })
   }
+  return out
 }
 
 function serializeBaseline(edges: readonly BaselineEdge[], cycles: readonly (readonly string[])[], cycleEdges: readonly LayerCycleEdge[]): string {
@@ -537,8 +547,8 @@ export function checkLayerBoundaries(options: CheckLayerBoundariesOptions = {}):
   const currentCycleKeys = new Set(cycleEdges.map(layerPairKey))
   const staleBaselineCycleEdges = (baseline?.cycleEdges ?? []).filter(e => !currentCycleKeys.has(layerPairKey(e))).map(e => ({ ...e }))
 
-  // 7. New-file size cap inside layered src/server/<layer>/ dirs.
-  checkFileCaps(ctx, files, texts, violations, warnings)
+  // 7. Informational file-size telemetry inside layered src/server/<layer>/ dirs (never a violation).
+  const sizeAdvisories = fileSizeAdvisories(ctx, files, texts)
 
   let wroteBaseline: string | undefined
   if (options.writeBaseline) {
@@ -573,6 +583,7 @@ export function checkLayerBoundaries(options: CheckLayerBoundariesOptions = {}):
     staleBaselineCycleEdges: wroteBaseline ? [] : staleBaselineCycleEdges,
     cycleEdgeSource,
     warnings,
+    fileSizeAdvisories: sizeAdvisories,
     wroteBaseline,
     durationMs: Date.now() - t0,
   }
@@ -616,6 +627,10 @@ function printReport(r: LayerBoundaryReport): void {
   )
   for (const v of r.violations) console.error(`FAIL [${v.kind}] ${v.file ? `${v.file}${v.line ? `:${v.line}` : ''}: ` : ''}${v.detail}`)
   for (const w of r.warnings) console.log(`WARN ${w}`)
+  for (const a of r.fileSizeAdvisories) {
+    const legacy = a.ledgerMoved ? '; ledger-moved legacy file' : ''
+    console.log(`INFO [file-size] ${a.file}: ${a.lines} lines > ${a.threshold} (informational${legacy})`)
+  }
   if (r.staleBaselineEdges.length > 0 || r.staleBaselineCycles.length > 0 || r.staleBaselineCycleEdges.length > 0) {
     console.log(
       `NOTE: ${r.staleBaselineEdges.length} baselined edge(s), ${r.staleBaselineCycles.length} baselined cycle(s) and ` +

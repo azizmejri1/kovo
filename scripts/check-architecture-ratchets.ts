@@ -4,7 +4,7 @@
  *
  * One pass over every non-test `src/server/**` source file feeds five monotone DOWNWARD-only ratchets, each a
  * per-key count compared against `scripts/architecture-ratchets-baseline.json` (a key missing from the baseline
- * has allowance 0, except `effectiveLines`, whose implicit allowance is `EFFECTIVE_LINE_CAP`):
+ * has allowance 0), plus informational file-size telemetry that never fails (`FILE-SIZE-CAP: b`):
  *
  *   G2 compositionRoot — per file outside `src/server/app/`: `new <RootService>(` constructions of run-scoped
  *                        composition-root services (`ROOT_SERVICES`), `registerRunDisposer(` calls, and
@@ -16,11 +16,13 @@
  *                        constant initialised with `new Set(` or a string-literal array (one tool registry).
  *   G5 envReads        — per file (minus `src/server/{app,core}/config/**`): `process.env` tokens.
  *      envDefaults     — the subset `= process.env` capturing the whole env (default params / aliases).
- *   G7 packedLines     — per file: physical lines >= `PACKED_LINE_CHARS` chars (line packing games the 800L cap).
- *      effectiveLines  — per `src/server/engine/**` file: `max(lines, ceil(bytes / EFFECTIVE_BYTES_PER_LINE))`,
- *                        recorded only above `EFFECTIVE_LINE_CAP`.
  *
- * Text metrics skip whole-line comments (`//`, `/*`, ` *`); G7 counts raw physical lines. Counts below baseline
+ *   Telemetry (report `telemetry`, informational only — never a violation, never in the baseline):
+ *      packedLines     — per file: physical lines >= `PACKED_LINE_CHARS` chars.
+ *      effectiveLines  — per file: `max(lines, ceil(bytes / EFFECTIVE_BYTES_PER_LINE))`, recorded only above
+ *                        `EFFECTIVE_LINE_CAP` (a reporting threshold, not a cap).
+ *
+ * Text metrics skip whole-line comments (`//`, `/*`, ` *`); telemetry counts raw physical lines. Counts below baseline
  * are reported as lowerable (PASS); `--update-baseline` rewrites the baseline to the current counts and refuses
  * (exit 1) while any count exceeds its allowance. A missing baseline is only bootstrapped by `--update-baseline`.
  *
@@ -38,23 +40,26 @@ export const BASELINE_REL = 'scripts/architecture-ratchets-baseline.json'
 export const SCAN_ROOT = 'src/server'
 export const COMPOSITION_ROOT_PREFIX = 'src/server/app/'
 export const TOOL_REGISTRY_PREFIX = 'src/server/engine/tools/'
-export const ENGINE_PREFIX = 'src/server/engine/'
 export const ENV_CONFIG_PREFIXES: readonly string[] = Object.freeze(['src/server/app/config/', 'src/server/core/config/'])
 export const PACKED_LINE_CHARS = 300
 export const EFFECTIVE_BYTES_PER_LINE = 100
-/** Mirrors `scripts/layer-map.json#fileCaps.default`. */
-export const EFFECTIVE_LINE_CAP = 800
+/** Informational reporting threshold (mirrors `scripts/layer-map.json#fileCaps.default`); never fails CI. */
+export const EFFECTIVE_LINE_CAP = 2000
 export const ROOT_SERVICES: readonly string[] = Object.freeze([
   'RequestBroker', 'CanaryBroker', 'OobRelay', 'HostTimeoutBreaker', 'CredentialProvenanceStore', 'PersonaObjectLedger',
   'WireTemplateCatalog', 'Option7C12Runtime', 'AssetFrontier', 'EvidenceBus', 'ProxyGrid',
 ])
 export const TRACKED_DEP_INTERFACES: readonly string[] = Object.freeze(['Option7EngineDeps', 'V9Option7ExecutionSeam', 'RunGraph'])
 
-export const METRICS = ['compositionRoot', 'optionalDeps', 'toolNameSets', 'envReads', 'envDefaults', 'packedLines', 'effectiveLines'] as const
+export const METRICS = ['compositionRoot', 'optionalDeps', 'toolNameSets', 'envReads', 'envDefaults'] as const
 export type Metric = (typeof METRICS)[number]
 export type RatchetCounts = Record<Metric, Record<string, number>>
+/** Informational file-size telemetry metrics: computed and reported, never compared against a baseline. */
+export const TELEMETRY_METRICS = ['packedLines', 'effectiveLines'] as const
+export type TelemetryMetric = (typeof TELEMETRY_METRICS)[number]
+export type FileSizeTelemetry = Record<TelemetryMetric, Record<string, number>>
 const GUARD_OF: Readonly<Record<Metric, string>> = {
-  compositionRoot: 'G2', optionalDeps: 'G3', toolNameSets: 'G4', envReads: 'G5', envDefaults: 'G5', packedLines: 'G7', effectiveLines: 'G7',
+  compositionRoot: 'G2', optionalDeps: 'G3', toolNameSets: 'G4', envReads: 'G5', envDefaults: 'G5',
 }
 const HINT_OF: Readonly<Record<Metric, string>> = {
   compositionRoot: 'construct run-scoped services / register disposers in the composition root (src/server/app/)',
@@ -62,8 +67,6 @@ const HINT_OF: Readonly<Record<Metric, string>> = {
   toolNameSets: 'import the single tool registry instead of re-declaring a tool-name set',
   envReads: 'read configuration through src/server/{app,core}/config and pass it in',
   envDefaults: 'inject the env/config explicitly instead of defaulting to process.env',
-  packedLines: `split lines >= ${PACKED_LINE_CHARS} chars; packing lines games the ${EFFECTIVE_LINE_CAP}-line cap`,
-  effectiveLines: `split the module (effective lines = max(lines, ceil(bytes / ${EFFECTIVE_BYTES_PER_LINE})))`,
 }
 
 const SOURCE_FILE_RE = /\.(?:ts|tsx|mts|cts)$/
@@ -94,6 +97,8 @@ export interface RatchetReport {
   readonly current: RatchetCounts
   readonly totals: Record<Metric, number>
   readonly violations: RatchetViolation[]
+  /** Informational file-size telemetry (`packedLines`, `effectiveLines > EFFECTIVE_LINE_CAP`); never fails. */
+  readonly telemetry: FileSizeTelemetry
   /** Keys whose baseline allowance exceeds the current count (run --update-baseline). */
   readonly lowerable: { metric: Metric; key: string; baseline: number; current: number }[]
   readonly durationMs: number
@@ -150,6 +155,7 @@ export function optionalMemberCounts(file: string, text: string, names: Readonly
 interface ScanResult {
   readonly filesScanned: number
   readonly counts: RatchetCounts
+  readonly telemetry: FileSizeTelemetry
   readonly firstLine: Map<string, number>
   readonly missingInterfaces: string[]
 }
@@ -157,6 +163,7 @@ interface ScanResult {
 /** Scan `<root>/src/server/**` and compute every ratchet metric. */
 export function scanArchitecture(root: string): ScanResult {
   const counts = emptyCounts()
+  const telemetry: FileSizeTelemetry = { packedLines: {}, effectiveLines: {} }
   const firstLine = new Map<string, number>()
   const files = collectFiles(root)
   const tracked = new Set(TRACKED_DEP_INTERFACES)
@@ -176,7 +183,7 @@ export function scanArchitecture(root: string): ScanResult {
     const wantEnv = !ENV_CONFIG_PREFIXES.some(p => file.startsWith(p)) && text.includes('process.env')
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]!
-      if (line.length >= PACKED_LINE_CHARS) bump('packedLines', file, 1, i + 1)
+      if (line.length >= PACKED_LINE_CHARS) telemetry.packedLines[file] = (telemetry.packedLines[file] ?? 0) + 1
       if (!(wantRoot || wantTools || wantEnv) || COMMENT_LINE_RE.test(line)) continue
       if (wantRoot) {
         bump('compositionRoot', file, countMatches(ROOT_NEW_RE, line) + countMatches(RUN_DISPOSER_RE, line) + countMatches(CANARY_FALLBACK_RE, line), i + 1)
@@ -187,20 +194,18 @@ export function scanArchitecture(root: string): ScanResult {
         bump('envDefaults', file, countMatches(ENV_DEFAULT_RE, line), i + 1)
       }
     }
-    if (file.startsWith(ENGINE_PREFIX)) {
-      const effective = Math.max(physicalLines, Math.ceil(Buffer.byteLength(text, 'utf8') / EFFECTIVE_BYTES_PER_LINE))
-      if (effective > EFFECTIVE_LINE_CAP) counts.effectiveLines[file] = effective
-    }
+    const effective = Math.max(physicalLines, Math.ceil(Buffer.byteLength(text, 'utf8') / EFFECTIVE_BYTES_PER_LINE))
+    if (effective > EFFECTIVE_LINE_CAP) telemetry.effectiveLines[file] = effective
     if (ifaceRe.test(text)) {
       for (const [name, n] of optionalMemberCounts(file, text, tracked)) counts.optionalDeps[name] = (counts.optionalDeps[name] ?? 0) + n
     }
   }
   const missingInterfaces = TRACKED_DEP_INTERFACES.filter(n => counts.optionalDeps[n] === undefined)
-  return { filesScanned: files.length, counts, firstLine, missingInterfaces }
+  return { filesScanned: files.length, counts, telemetry, firstLine, missingInterfaces }
 }
 
 function allowanceOf(metric: Metric, baseline: RatchetCounts, key: string): number {
-  return baseline[metric][key] ?? (metric === 'effectiveLines' ? EFFECTIVE_LINE_CAP : 0)
+  return baseline[metric][key] ?? 0
 }
 
 /** Compare a scan against the baseline: any count above its allowance is a violation. */
@@ -232,10 +237,12 @@ export function checkArchitectureRatchets(root: string, baseline: RatchetCounts)
       if (current < base && !scan.missingInterfaces.includes(key)) lowerable.push({ metric, key, baseline: base, current })
     }
   }
-  // effectiveLines totals count over-cap files (summing line counts is meaningless); every other metric sums hits.
-  const total = (m: Metric): number => m === 'effectiveLines' ? Object.keys(scan.counts[m]).length : Object.values(scan.counts[m]).reduce((x, y) => x + y, 0)
+  const total = (m: Metric): number => Object.values(scan.counts[m]).reduce((x, y) => x + y, 0)
   const totals = Object.fromEntries(METRICS.map(m => [m, total(m)])) as Record<Metric, number>
-  return { ok: violations.length === 0, filesScanned: scan.filesScanned, current: scan.counts, totals, violations, lowerable, durationMs: Date.now() - t0 }
+  return {
+    ok: violations.length === 0, filesScanned: scan.filesScanned, current: scan.counts, totals, violations,
+    telemetry: scan.telemetry, lowerable, durationMs: Date.now() - t0,
+  }
 }
 
 export function readBaseline(path: string): RatchetCounts {
@@ -258,8 +265,8 @@ export function renderBaseline(counts: RatchetCounts): string {
     version: 1,
     description:
       `Generated by scripts/${TAG}.ts --update-baseline. Monotone DOWNWARD ratchet (G2 composition root, G3 optional DI-bag ` +
-      'fields, G4 duplicate tool-name sets, G5 process.env reads, G7 packed lines / effective lines): counts may only fall; ' +
-      'any key above its allowance fails CI (missing keys allow 0; effectiveLines allows the 800-line cap).',
+      'fields, G4 duplicate tool-name sets, G5 process.env reads): counts may only fall; any key above its allowance ' +
+      'fails CI (missing keys allow 0). File size (packed / effective lines) is informational telemetry only.',
   }
   for (const metric of METRICS) {
     // Per-file maps drop zero rows; tracked DI-bag interfaces keep explicit zeros (their allowance stays visible).
@@ -275,6 +282,13 @@ function argValue(argv: readonly string[], flag: string): string | undefined {
   const v = argv[i + 1]
   if (!v || v.startsWith('--')) throw new Error(`${flag} requires a value`)
   return v
+}
+
+/** Informational only: files above the effective-line reporting threshold. Never affects the exit code. */
+function printTelemetry(t: FileSizeTelemetry): void {
+  for (const [file, lines] of Object.entries(t.effectiveLines).sort(([a], [b]) => a.localeCompare(b))) {
+    console.log(`  INFO [file-size] ${file}: ${lines} effective lines > ${EFFECTIVE_LINE_CAP} (informational; consider splitting)`)
+  }
 }
 
 function printViolations(violations: readonly RatchetViolation[]): void {
@@ -317,7 +331,10 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   else if (report.ok) {
     const totals = METRICS.map(m => `${m}=${report.totals[m]}`).join(' ')
     const lower = report.lowerable.length > 0 ? `; ${report.lowerable.length} baseline entr${report.lowerable.length === 1 ? 'y' : 'ies'} lowerable (run --update-baseline)` : ''
-    console.log(`${TAG}: PASS (${report.durationMs}ms; ${report.filesScanned} files; ${totals})${lower}`)
+    const sized = `packedLines=${Object.keys(report.telemetry.packedLines).length} files, ` +
+      `effectiveLines>${EFFECTIVE_LINE_CAP}=${Object.keys(report.telemetry.effectiveLines).length} files`
+    console.log(`${TAG}: PASS (${report.durationMs}ms; ${report.filesScanned} files; ${totals}; telemetry: ${sized})${lower}`)
+    printTelemetry(report.telemetry)
   } else {
     console.error(`${TAG}: FAIL — ${report.violations.length} ratchet violation(s) (baseline ${BASELINE_REL} only moves down)`)
     printViolations(report.violations)

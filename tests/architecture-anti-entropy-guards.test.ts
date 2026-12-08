@@ -1,6 +1,7 @@
 /**
  * Architecture anti-entropy guards: `scripts/check-architecture-ratchets.ts` (G2 composition root, G3 optional
- * DI-bag fields, G4 duplicate tool-name sets, G5 process.env reads, G7 packed / effective lines) and the
+ * DI-bag fields, G4 duplicate tool-name sets, G5 process.env reads; packed / effective lines are informational
+ * file-size telemetry only, `FILE-SIZE-CAP: b`) and the
  * edge-level inter-layer cycle enforcement in `scripts/check-layer-boundaries.ts` (G1).
  *
  * The real repo must pass both; synthetic temp repos prove every ratchet fails closed on a fresh regression.
@@ -90,19 +91,30 @@ describe('architecture ratchets fail closed on fresh regressions', () => {
     assert.deepEqual(baseline.optionalDeps, { Option7EngineDeps: 1, RunGraph: 0, V9Option7ExecutionSeam: 1 })
   })
 
-  test('G7: a new 320-char packed line fails; an engine module packed past the effective-line cap fails', () => {
+  test('file size is telemetry only: packed lines and > 800 / > 2000-line files never fail, > 2000 is surfaced', () => {
+    assert.equal(EFFECTIVE_LINE_CAP, 2000)
     const { root, baseline } = ratchetRepo()
     put(root, 'src/server/core/plain.ts', `export const PLAIN = 1\nexport const PACKED = '${'x'.repeat(320)}'\n`)
-    const r = checkArchitectureRatchets(root, baseline)
-    assert.deepEqual(metricsOf(r), ['G7:packedLines'])
-    assert.equal(r.violations[0]!.line, 2)
-
-    const { root: root2, baseline: baseline2 } = ratchetRepo()
+    put(root, 'src/server/core/mid.ts', 'export const M = 1\n'.repeat(1200))
+    put(root, 'src/server/discovery/huge.ts', 'export const H = 1\n'.repeat(EFFECTIVE_LINE_CAP + 50))
     const chunk = `export const A = '${'y'.repeat(250)}'\n`
-    put(root2, 'src/server/engine/dense.ts', chunk.repeat(Math.ceil((EFFECTIVE_LINE_CAP * 100) / chunk.length) + 10))
-    const r2 = checkArchitectureRatchets(root2, baseline2)
-    assert.deepEqual(metricsOf(r2), ['G7:effectiveLines'])
-    assert.ok(r2.violations[0]!.current > EFFECTIVE_LINE_CAP)
+    put(root, 'src/server/engine/dense.ts', chunk.repeat(Math.ceil((EFFECTIVE_LINE_CAP * 100) / chunk.length) + 10))
+    const r = checkArchitectureRatchets(root, baseline)
+    assert.equal(r.ok, true, JSON.stringify(r.violations))
+    assert.deepEqual(r.violations, [])
+    assert.equal(r.telemetry.packedLines['src/server/core/plain.ts'], 1)
+    assert.deepEqual(Object.keys(r.telemetry.effectiveLines).sort(), ['src/server/discovery/huge.ts', 'src/server/engine/dense.ts'])
+    assert.equal(r.telemetry.effectiveLines['src/server/discovery/huge.ts'], EFFECTIVE_LINE_CAP + 50)
+    assert.equal('src/server/core/mid.ts' in r.telemetry.effectiveLines, false, '1200 lines is below the 2000-line reporting threshold')
+    const log = console.log
+    const lines: string[] = []
+    console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }
+    try {
+      assert.equal(ratchetMain(['--root', root]), 0)
+    } finally {
+      console.log = log
+    }
+    assert.ok(lines.some(l => /INFO \[file-size\] src\/server\/discovery\/huge\.ts/.test(l)), lines.join('\n'))
   })
 
   test('G5: a new `= process.env` default parameter fails (envReads + envDefaults); config dirs are exempt', () => {
@@ -159,10 +171,10 @@ describe('architecture ratchets fail closed on fresh regressions', () => {
     try {
       assert.equal(ratchetMain(['--root', root, '--update-baseline']), 0)
       assert.equal(readBaseline(join(root, BASELINE_REL)).optionalDeps.Option7EngineDeps, 0)
-      put(root, 'src/server/core/plain.ts', `export const P = '${'z'.repeat(400)}'\n`)
+      put(root, 'src/server/core/plain.ts', 'export const P = 1\nexport const read = (): string | undefined => process.env.KOVO_X\n')
       assert.equal(ratchetMain(['--root', root, '--update-baseline']), 1)
       assert.equal(ratchetMain(['--root', root]), 1)
-      assert.deepEqual(readBaseline(join(root, BASELINE_REL)).packedLines, {})
+      assert.deepEqual(readBaseline(join(root, BASELINE_REL)).envReads, {})
     } finally {
       console.log = log
       console.error = err
@@ -202,7 +214,7 @@ describe('layer boundaries enforce cycles at edge level', () => {
       legacyAssign: {},
       entrypoints: ['worker/**'],
       seams: REAL_SEAMS,
-      fileCaps: { default: 800, data: [] },
+      fileCaps: { default: 2000, data: [] },
       maxFlatServerFiles: 0,
     }))
     put(root, 'scripts/layer-baseline.json', JSON.stringify({ version: 1, ...baseline }))
